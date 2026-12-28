@@ -167,7 +167,7 @@ TEST_F(MarkupServiceTest, OnlyTheNewestUnusedFreeTagCanBeRemoved)
     EXPECT_FALSE(Service.RemoveTag(Components::kMarkupStatusProblem));
 }
 
-// A world reset (a scene load that replaces the world) restarts entity versions, so the
+// A world reset (a scene load that replaces the world) can restart entity versions, so the
 // next scene's entity can carry an old handle: the reset drops the world's notes and
 // revision. A new world, even at a dead one's address, starts with none.
 TEST_F(MarkupServiceTest, AWorldResetOrANewWorldStartsWithNoNotes)

@@ -3,11 +3,16 @@
 #include "InspectorRegistry.h"
 
 #include "Components/Animation/ValueCurve.h"
+#include "ECS/Component/ComponentFieldRegistry.h"
+#include "ECS/ECSTemplates.h"
 #include "Editor/Entities/EditorECSHelpers.h"
+#include "Inspectors/DefaultComponentInspector.h"
 #include "Inspectors/InspectorComponent/InspectorComponentRowHelpers.h"
 #include "Inspectors/InspectorDragHelpers.h"
 #include "Inspectors/InspectorUIHelpers.h"
+#include "Logger/Logger.h"
 #include "Mathematics/Interpolation.h"
+#include "Types/ParseNumber.h"
 #include "UI/StyleProperties.h"
 #include "UI/EditorIcons.h"
 #include "UI/UIEvents.h"
@@ -26,9 +31,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace GameEngine
@@ -36,19 +46,31 @@ namespace GameEngine
 namespace
 {
 
-std::vector<Dropdown::Option> BuildTargetOptions()
+std::span<const ECS::EnumNameValue> ReflectedTargetEnumNames()
 {
-    return {
-        {"0", "None"},
-        {"1", "Transform · Position · X"},
-        {"2", "Transform · Position · Y"},
-        {"3", "Transform · Position · Z"},
-        {"4", "Transform · Scale · X"},
-        {"5", "Transform · Scale · Y"},
-        {"6", "Transform · Scale · Z"},
-        {"7", "Light · Intensity"},
-        {"8", "Post Process · Blend Weight"},
-    };
+    const ECS::FieldInfo* field =
+        ECS::ComponentFieldRegistry::FindField(ECS::GetComponentTypeId<Components::ValueCurve>(), "Target");
+    return field ? field->EnumNames : std::span<const ECS::EnumNameValue>{};
+}
+
+std::vector<Dropdown::Option> BuildTargetOptions(std::span<const ECS::EnumNameValue> enumNames)
+{
+    std::vector<Dropdown::Option> options;
+    options.reserve(enumNames.size());
+    for (const ECS::EnumNameValue& entry : enumNames)
+        options.push_back({std::to_string(entry.Value), EnumDisplayName(entry)});
+    return options;
+}
+
+int TargetOptionIndex(std::span<const ECS::EnumNameValue> enumNames, Components::ValueCurveTarget target)
+{
+    const auto rawTarget = static_cast<std::int64_t>(target);
+    for (std::size_t index = 0; index < enumNames.size(); ++index)
+    {
+        if (enumNames[index].Value == rawTarget)
+            return static_cast<int>(index);
+    }
+    return -1;
 }
 
 std::vector<Dropdown::Option> BuildShapeModeOptions()
@@ -834,10 +856,10 @@ void RegisterValueCurveInspector()
                     ECS::World* world = getWorld ? getWorld() : nullptr;
                     if (!world) return;
 
-                    int modeValue = 0;
-                    try { modeValue = std::stoi(value); }
-                    catch (...) { return; }
-                    const auto mode = modeValue == static_cast<int>(Components::ValueCurveShapeMode::CubicBezier)
+                    const std::optional<int64_t> parsedMode = ParseInt(value);
+                    if (!parsedMode)
+                        return;
+                    const auto mode = *parsedMode == static_cast<int64_t>(Components::ValueCurveShapeMode::CubicBezier)
                         ? Components::ValueCurveShapeMode::CubicBezier
                         : Components::ValueCurveShapeMode::KeyCurve;
                     const bool showBezier = mode == Components::ValueCurveShapeMode::CubicBezier;
@@ -885,33 +907,41 @@ void RegisterValueCurveInspector()
                 },
                 "In Play mode, write the curve's value into the target property");
 
-            static const std::vector<Dropdown::Option> kTargetOptions = BuildTargetOptions();
+            const std::span<const ECS::EnumNameValue> targetEnumNames = ReflectedTargetEnumNames();
+            if (targetEnumNames.empty())
+            {
+                Logger::Log::Error("ValueCurveInspector: ValueCurve::Target has no reflected enumerators; "
+                                   "rebuild component reflection.");
+            }
+            const std::vector<Dropdown::Option> targetOptions = BuildTargetOptions(targetEnumNames);
             Dropdown* targetDropdown = InspectorUI::AddDropdownRow(
-                ctx.Parent, "Target", kTargetOptions, static_cast<int>(curve->Target),
+                ctx.Parent, "Target", targetOptions, TargetOptionIndex(targetEnumNames, curve->Target),
                 "In Play mode, with Apply To Target on, the curve's value sets this property. "
                 "Start Value and End Value set its range.");
-            targetDropdown->SetOnValueChanged(
-                [getWorld, entity, notifications, undo](const std::string& value)
-                {
-                    ECS::World* world = getWorld ? getWorld() : nullptr;
-                    if (!world) return;
+            if (targetDropdown)
+            {
+                targetDropdown->SetOnValueChanged(
+                    [getWorld, entity, notifications, undo](const std::string& value)
+                    {
+                        ECS::World* world = getWorld ? getWorld() : nullptr;
+                        if (!world) return;
 
-                    int target = 0;
-                    try { target = std::stoi(value); }
-                    catch (...) { return; }
+                        const std::optional<int64_t> parsedTarget = ParseInt(value);
+                        if (!parsedTarget)
+                            return;
+                        const std::span<const ECS::EnumNameValue> enumNames = ReflectedTargetEnumNames();
+                        const auto match = std::find_if(
+                            enumNames.begin(), enumNames.end(),
+                            [parsed = *parsedTarget](const ECS::EnumNameValue& entry) { return entry.Value == parsed; });
+                        if (match == enumNames.end())
+                            return;
+                        const auto selectedTarget = static_cast<Components::ValueCurveTarget>(match->Value);
 
-                    CommitComponentWithUndo<Components::ValueCurve>(
-                        world, entity, notifications, undo, "Change Value Curve Target",
-                        [target](Components::ValueCurve& c)
-                        {
-                            constexpr int kMinTarget = static_cast<int>(Components::ValueCurveTarget::None);
-                            constexpr int kMaxTarget =
-                                static_cast<int>(Components::ValueCurveTarget::PostProcessWeight);
-                            if (target < kMinTarget || target > kMaxTarget)
-                                return;
-                            c.Target = static_cast<Components::ValueCurveTarget>(target);
-                        });
-                });
+                        CommitComponentWithUndo<Components::ValueCurve>(
+                            world, entity, notifications, undo, "Change Value Curve Target",
+                            [selectedTarget](Components::ValueCurve& curve) { curve.Target = selectedTarget; });
+                    });
+            }
         });
 }
 

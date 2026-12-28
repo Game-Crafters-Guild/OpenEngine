@@ -58,6 +58,7 @@ struct SceneShape
     std::string_view value = "1";
     bool comments = false;
     std::string_view headerExtra;
+    bool componentPerLine = false;
 };
 
 std::string MakeScene(const SceneShape& shape)
@@ -72,7 +73,10 @@ std::string MakeScene(const SceneShape& shape)
         {
             if (shape.comments)
                 text += "    \t   \r\n";
-            text += std::format("{}.f{} = {}\n", shape.component, line, shape.value);
+            if (shape.componentPerLine)
+                text += std::format("{}{}.f = {}\n", shape.component, line, shape.value);
+            else
+                text += std::format("{}.f{} = {}\n", shape.component, line, shape.value);
         }
     }
     return text;
@@ -108,6 +112,30 @@ TEST(SceneParseRequests, AComponentLineCopiesOnlyWhatTheDocumentKeeps)
     longValues.value = kLongValue;
     EXPECT_EQ(ParseRequests(MakeScene(longValues)) - ParseRequests(MakeScene(shortNames)),
               static_cast<std::uint64_t>(shortNames.entities * shortNames.lines));
+}
+
+// Five more fields cost the same on either side of a storage growth boundary, even where
+// the debug standard library allocates for each string.
+TEST(SceneParseRequests, ShortFieldsDoNotGrowComponentStorageInSteps)
+{
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    const auto requests = [](int lines) { return ParseRequests(MakeScene({.lines = lines})); };
+    const auto six = requests(6);
+    EXPECT_EQ(requests(11) - six, six - requests(1));
+}
+
+// Give each component one field. Stay below the inline limit so that only the owning
+// component list can grow in steps.
+TEST(SceneParseRequests, ShortEntitiesDoNotGrowTheirComponentListInSteps)
+{
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    const auto requests = [](int lines) {
+        return ParseRequests(MakeScene({.lines = lines, .componentPerLine = true}));
+    };
+    const auto four = requests(4);
+    EXPECT_EQ(requests(7) - four, four - requests(1));
 }
 
 // The sections and the entities are counted before they are stored: two entities more cost the same
@@ -159,6 +187,69 @@ TEST(SceneParseRequests, ATupleOrAListIsSplitInPlace)
     EXPECT_EQ(valueRequests("(1, 2, 3, 4)"), 1u + 4u * item);
     EXPECT_EQ(threeItems, 1u + 3u * item);
 #endif
+}
+
+TEST(SceneParseParity, InterleavedFieldsKeepTheirOrderAcrossStorageGrowth)
+{
+    std::string text = "[scene version=1]\n[entity id=\"a\"]\nPath.X = first\n";
+    for (int i = 0; i < 17; ++i)
+        text += std::format("Tag{}\nPath.f{} = {}\n", i, i, i);
+    text += "Tag1.X = other\npATH . x = last\nnot a tag\n[entity id=\"b\"]\nPath.X = next\n";
+
+    SceneDoc doc;
+    std::string error;
+    ASSERT_TRUE(ParseDocument(kFile, text, doc, &error)) << error;
+    ASSERT_EQ(doc.entities.size(), 2u);
+    const auto& components = doc.entities[0].components;
+    ASSERT_EQ(components.size(), 18u);
+    EXPECT_EQ(components.front().originalName, "Path");
+    const auto& fields = components.front().props;
+    ASSERT_EQ(fields.size(), 18u);
+    EXPECT_EQ(fields.front().second.originalKey, "x");
+    EXPECT_EQ(fields.front().second.value, "last");
+    EXPECT_EQ(fields.front().second.line, 39);
+    EXPECT_EQ(fields.back().first, "f16");
+    EXPECT_TRUE(components[1].props.empty());
+    ASSERT_EQ(components[2].props.size(), 1u);
+    EXPECT_EQ(components[2].props[0].second.value, "other");
+    ASSERT_EQ(doc.entities[0].unreadLines.size(), 1u);
+    EXPECT_EQ(doc.entities[0].unreadLines.front().first, 40);
+    ASSERT_EQ(doc.entities[1].components.size(), 1u);
+    ASSERT_EQ(doc.entities[1].components[0].props.size(), 1u);
+    EXPECT_EQ(doc.entities[1].components[0].props[0].second.value, "next");
+}
+
+TEST(SceneParseParity, LongSectionsKeepTheFirstFieldPositionAndLastWritePerComponent)
+{
+    std::string text = "[scene version=1]\n[entity id=\"a\"]\nPath.Point0.X = first\n";
+    for (int i = 1; i < 256; ++i)
+        text += std::format("Path.Point{}.X = {}\n", i, i);
+    text += "Marker\nOther.Label = label\nOther.Point0.X = other\npATH . pOINT0.x = last\n";
+    text += "[entity id=\"b\"]\nPath.Point0.X = next\n";
+    for (int i = 1; i < 256; ++i)
+        text += std::format("Path.Point{}.X = {}\n", i, i);
+
+    SceneDoc doc;
+    std::string error;
+    ASSERT_TRUE(ParseDocument(kFile, text, doc, &error)) << error;
+    ASSERT_EQ(doc.entities.size(), 2u);
+    const auto& components = doc.entities[0].components;
+    ASSERT_EQ(components.size(), 3u);
+    EXPECT_EQ(components[0].originalName, "Path");
+    const auto& fields = components[0].props;
+    ASSERT_EQ(fields.size(), 256u);
+    EXPECT_EQ(fields.front().first, "point0.x");
+    EXPECT_EQ(fields.front().second.originalKey, "pOINT0.x");
+    EXPECT_EQ(fields.front().second.value, "last");
+    EXPECT_EQ(fields.front().second.line, 262);
+    EXPECT_EQ(fields.back().first, "point255.x");
+    EXPECT_TRUE(components[1].props.empty());
+    ASSERT_EQ(components[2].props.size(), 2u);
+    EXPECT_EQ(components[2].props.front().second.value, "label");
+    EXPECT_EQ(components[2].props.back().second.value, "other");
+    ASSERT_EQ(doc.entities[1].components.size(), 1u);
+    ASSERT_EQ(doc.entities[1].components[0].props.size(), 256u);
+    EXPECT_EQ(doc.entities[1].components[0].props.front().second.value, "next");
 }
 
 // Texts the corpus lacked: what each parses to is fixed here.
@@ -226,7 +317,7 @@ TEST(SceneParseParity, OddTextsParseToTheirKnownDocument)
               "refused line 1: Content before header at line 1\n--\n"
               "refused line 2: Invalid section header at line 2\n--\n"
               "refused line 1: Unknown section [blueprint] at line 1. Rename it to [prefab] and the source file to "
-              ".prefab, or run migrate_blueprints_to_prefabs.py on the project.\n--\n");
+              ".prefab, or run convert_project.py on the project.\n--\n");
 }
 
 // Each tag of the [hierarchy_ui] lists is trimmed, and an empty tag is dropped.
@@ -283,7 +374,8 @@ TEST(SceneParseParity, EdgeTextsParseToTheirKnownDocument)
               "doc prefab false name [w] version 1 tick -\nentity [e] parent - line 6\n  component [name] [Name]\n"
               "    [value] = [1] line 11 key [value]\n  unread 8 [\x0C]\n  unread 9 [\x0B]\n"
               "  unread 10 [\xC2\xA0]\nhierarchy_ui false\neditor_camera false 0 0 0 0 0 0 false\n--\n"
-              "refused line 1: Content before header at line 1\n--\ndoc prefab false name [t] version 1 tick 7\n"
+              "refused line 1: The section header at line 1 does not end with ']'. Correct the line, then load again\n--\n"
+              "doc prefab false name [t] version 1 tick 7\n"
               "resource [r] [r] path [a.prefab] guid [g] line 2\nembed [m] [m] type [material] guid [] line 18\n"
               "    [BaseColor] = [1] line 19 key []\n    [basecolor] = [2] line 20 key []\n"
               "entity [e] parent [p] line 3\n  component [name] [Name]\n    [value] = [\"y\"] line 5 key [Value]\n"

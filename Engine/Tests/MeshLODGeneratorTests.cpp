@@ -5,13 +5,14 @@
 #include "Assets/ModelAsset.h"
 #include "AssetCore/GUID.h"
 #include "Engine/Rendering/MeshLODThresholds.h"
+#include "Engine/Rendering/PrimitiveGenerator.h"
+#include "Mathematics/Geometry.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -22,8 +23,8 @@
 #include <random>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
+#include "MeshWindingSummary.h"
 #include "StagedTestPaths.h"
 
 #if defined(GE_HAVE_MESHOPTIMIZER)
@@ -70,15 +71,19 @@ uint32 MaxIndex(const Vector<uint32>& indices) {
     return m;
 }
 
-// Grid plane tagged as skinned: single-joint rigid bind so IsSkinned() is true.
-Mesh MakeSkinnedGridPlane(uint32 n) {
-    Mesh mesh = MakeGridPlane(n);
+// Binds every vertex rigidly to joint 0, so IsSkinned() is true.
+void BindToOneJoint(Mesh& mesh) {
     mesh.Skinned = true;
     const size_t verts = mesh.Vertices.size();
     mesh.Joints0.assign(verts * 4, 0);
     mesh.Weights0.assign(verts * 4, 0.0f);
     for (size_t v = 0; v < verts; ++v)
-        mesh.Weights0[v * 4] = 1.0f; // full influence on joint 0
+        mesh.Weights0[v * 4] = 1.0f;
+}
+
+Mesh MakeSkinnedGridPlane(uint32 n) {
+    Mesh mesh = MakeGridPlane(n);
+    BindToOneJoint(mesh);
     return mesh;
 }
 
@@ -254,18 +259,6 @@ TEST(MeshLODGenerator, IntoFillsParallelErrorAndSloppyOffByOne) {
     // parallel arrays stay the same size (LOD0's error is implicit).
     EXPECT_EQ(mesh.ExtraLODErrors.size(), mesh.ExtraLODs.size());
     EXPECT_EQ(mesh.ExtraLODSloppy.size(), mesh.ExtraLODs.size());
-}
-
-TEST(MeshLODGenerator, SkinnedSkipPredicate) {
-    Mesh rigid = MakeGridPlane(16);
-    Mesh skinned = MakeSkinnedGridPlane(16);
-    ASSERT_FALSE(rigid.IsSkinned());
-    ASSERT_TRUE(skinned.IsSkinned());
-    // Rigid always generates; skinned only when explicitly opted in.
-    EXPECT_TRUE(ShouldGenerateLODsForMesh(rigid, /*generateSkinned*/ false));
-    EXPECT_TRUE(ShouldGenerateLODsForMesh(rigid, /*generateSkinned*/ true));
-    EXPECT_FALSE(ShouldGenerateLODsForMesh(skinned, /*generateSkinned*/ false));
-    EXPECT_TRUE(ShouldGenerateLODsForMesh(skinned, /*generateSkinned*/ true));
 }
 
 // A UV-seam duplicate column must not tear open during simplification. Because
@@ -512,7 +505,8 @@ TEST(MeshLODGenerator, PruneDropsSmallComponentOnlyAtCoarseLevels) {
 // though the far level's generous TargetError (0.35) would license deleting it
 // under v6's coupled pruning. Pins the defect class: vine
 // garlands and window-decoration cascades (0.34 of mesh extent) vanishing at
-// mid tiers.
+// mid tiers. A continuation level may drop it: its measured distance to LOD0
+// prices the loss (MeshLODContinuationTests.cpp).
 TEST(MeshLODGenerator, PruneNeverEatsComponentsAboveItsOwnBudget) {
     if (!IsMeshLODGenerationAvailable()) GTEST_SKIP() << "meshoptimizer not compiled in";
     uint32 detailBase = 0;
@@ -521,11 +515,95 @@ TEST(MeshLODGenerator, PruneNeverEatsComponentsAboveItsOwnBudget) {
     config.AllowSloppy = false;
     const MeshLODs lods = GenerateMeshLODs(mesh, config);
     ASSERT_GT(lods.LodCount(), 2u);
-    for (uint32 lod = 1; lod < lods.LodCount(); ++lod) {
+    for (uint32 lod = 1; lod < lods.LodCount() - lods.ContinuationLevelCount; ++lod) {
         ASSERT_EQ(lods.LodSloppy[lod], 0u);
         EXPECT_TRUE(AnyIndexAtOrAbove(lods.LodIndices[lod], detailBase))
             << "LOD" << lod << " deleted a structurally-sized component";
     }
+}
+
+namespace {
+
+// Appends a closed sphere of its own to `mesh`.
+void AppendSphere(Mesh& mesh, const Mathematics::Vector3& center, float radius, uint32 segments, uint32 rings) {
+    const Mesh sphere = Engine::Renderer::PrimitiveGenerator::GenerateSphere(radius, segments, rings);
+    const uint32 base = static_cast<uint32>(mesh.Vertices.size());
+    for (Vertex vertex : sphere.Vertices) {
+        for (int axis = 0; axis < 3; ++axis)
+            vertex.Position[axis] += center[axis];
+        mesh.Vertices.push_back(vertex);
+    }
+    for (uint32 index : sphere.Indices)
+        mesh.Indices.push_back(base + index);
+}
+
+// The largest axis extent of the triangles of `indices` whose vertices lie in [firstVertex, endVertex); 0 for none.
+float DrawnExtent(const Mesh& mesh, const Vector<uint32>& indices, uint32 firstVertex, uint32 endVertex) {
+    Mathematics::AABB drawn = Mathematics::AABB::Empty();
+    for (uint32 index : indices)
+        if (index >= firstVertex && index < endVertex)
+            drawn.Expand(TestUtils::VertexPosition(mesh.Vertices[index]));
+    const Mathematics::Vector3 extent = drawn.IsEmpty() ? Mathematics::Vector3{} : drawn.max - drawn.min;
+    return std::max({extent.x, extent.y, extent.z});
+}
+
+} // namespace
+
+// A character's eyes are closed pieces far inside the prune budget: 1.8 % of the body here, about 1,000 triangles each. A
+// skinned mesh keeps them, near their size, at every level.
+TEST(MeshLODGenerator, ASkinnedBodyKeepsItsEyesAtEveryLevel) {
+    if (!IsMeshLODGenerationAvailable()) GTEST_SKIP() << "meshoptimizer not compiled in";
+    constexpr float kEyeSize = 1.8f;
+    Mesh body;
+    AppendSphere(body, {0.0f, 0.0f, 0.0f}, 50.0f, 128, 80);
+    const uint32 leftEye = static_cast<uint32>(body.Vertices.size());
+    AppendSphere(body, {-8.0f, 10.0f, 48.5f}, 0.5f * kEyeSize, 32, 16);
+    const uint32 rightEye = static_cast<uint32>(body.Vertices.size());
+    AppendSphere(body, {8.0f, 10.0f, 48.5f}, 0.5f * kEyeSize, 32, 16);
+    const uint32 end = static_cast<uint32>(body.Vertices.size());
+    BindToOneJoint(body);
+
+    const MeshLODs lods = GenerateMeshLODs(body, {});
+    ASSERT_EQ(lods.LodCount(), 4u);
+    for (uint32 lod = 1; lod < lods.LodCount(); ++lod) {
+        EXPECT_GT(DrawnExtent(body, lods.LodIndices[lod], leftEye, rightEye), 0.8f * kEyeSize) << "LOD" << lod;
+        EXPECT_GT(DrawnExtent(body, lods.LodIndices[lod], rightEye, end), 0.8f * kEyeSize) << "LOD" << lod;
+    }
+}
+
+// A wing whose chain continues below its configured levels, with a claw of 1.8 % of its size in front of it. The first
+// continuation level still draws the claw near its size.
+TEST(MeshLODGenerator, AContinuationLevelOfASkinnedMeshKeepsASmallPiece) {
+    if (!IsMeshLODGenerationAvailable()) GTEST_SKIP() << "meshoptimizer not compiled in";
+    constexpr uint32 kCells = 96;
+    constexpr float kClawSize = 1.8f;
+    Mesh wing;
+    for (uint32 row = 0; row <= kCells; ++row) {
+        for (uint32 column = 0; column <= kCells; ++column) {
+            Vertex vertex{};
+            vertex.Position[0] = 100.0f * static_cast<float>(column) / static_cast<float>(kCells) - 50.0f;
+            vertex.Position[1] = 100.0f * static_cast<float>(row) / static_cast<float>(kCells) - 50.0f;
+            vertex.Position[2] = std::sin(0.3f * vertex.Position[0]) * std::sin(0.3f * vertex.Position[1]);
+            vertex.Normal[2] = 1.0f;
+            wing.Vertices.push_back(vertex);
+        }
+    }
+    for (uint32 row = 0; row < kCells; ++row) {
+        for (uint32 column = 0; column < kCells; ++column) {
+            const uint32 low = row * (kCells + 1u) + column;
+            const uint32 high = low + kCells + 1u;
+            wing.Indices.insert(wing.Indices.end(), {low, low + 1u, high, low + 1u, high + 1u, high});
+        }
+    }
+    const uint32 claw = static_cast<uint32>(wing.Vertices.size());
+    AppendSphere(wing, {-8.0f, 10.0f, 5.0f}, 0.5f * kClawSize, 24, 12);
+    const uint32 end = static_cast<uint32>(wing.Vertices.size());
+    BindToOneJoint(wing);
+
+    const MeshLODs lods = GenerateMeshLODs(wing, {});
+    ASSERT_GT(lods.ContinuationLevelCount, 0u) << "the chain must continue, or this proves nothing";
+    const uint32 firstContinuation = lods.LodCount() - lods.ContinuationLevelCount;
+    EXPECT_GT(DrawnExtent(wing, lods.LodIndices[firstContinuation], claw, end), 0.8f * kClawSize);
 }
 
 namespace {
@@ -663,7 +741,7 @@ TEST(MeshLODGenerator, PrunedSourceBelowLevelBudgetKeepsSloppyOut) {
         << "the coarsest budget must overshoot the pruned source for the clamp to bind";
 
     const MeshLODs lods = GenerateMeshLODs(mesh, config);
-    const uint32 last = lods.LodCount() - 1u;
+    const uint32 last = lods.LodCount() - lods.ContinuationLevelCount - 1u;
     ASSERT_EQ(last, 3u)
         << "the level under test must be the ratio-0.06 one — the only sloppy-eligible "
            "level in this config; a shorter chain would satisfy every check below vacuously";
@@ -1011,9 +1089,9 @@ TEST(SilhouetteHonesty, LossMeasuresVanishedSheetAndCleanLevelMeasuresZero) {
     EXPECT_LT(loss, 0.7f);
 }
 
-// The fold contract (her defect-1/2 class): in-plane shrinkage of an open
-// sheet costs the position quadric ~nothing, so the achieved error must carry
-// the silhouette mismatch instead — every emitted quality level satisfies
+// The fold contract: in-plane shrinkage of an open sheet costs the position
+// quadric ~nothing, so the achieved error must carry the silhouette mismatch
+// instead — every emitted quality level satisfies
 // err >= kSilhouetteErrorScale * loss. Two disjoint cards at a 25% target
 // cannot keep their combined outline (each card is already two triangles), so
 // the fold is exercised, not vacuously true.
@@ -1056,12 +1134,11 @@ TEST(SilhouetteHonesty, HonestCoarseningMeasuresNearZero) {
 }
 
 // Two-sided card content (foliage presets, cloth) must keep REAL quality mid
-// levels. Iteration 3 first tried Protecting co-located wedge groups with
-// opposed normals; on a two-sided sheet EVERY group is such a pair, so the
-// whole surface locked, the quality path could not reach any ratio target, and
-// slot 1 fell through to the 2-6 triangle sloppy shell — measured on the gate
-// corpus's vine presets, which is exactly the "the vines are missing" defect it
-// was meant to cure. This pins the outcome that matters: the near slot carries
+// levels. Protecting co-located wedge groups with
+// opposed normals fails here: on a two-sided sheet EVERY group is such a pair, so the
+// whole surface locks, the quality path reaches no ratio target, and
+// slot 1 falls through to the 2-6 triangle sloppy shell, which draws about
+// a fifth of the card. This pins the outcome that matters: the near slot carries
 // real geometry, not a shell.
 TEST(WedgeNormalRepoint, TwoSidedSheetKeepsRealQualityMidLevels) {
     if (!IsMeshLODGenerationAvailable()) GTEST_SKIP() << "meshoptimizer not compiled in";
@@ -1074,8 +1151,8 @@ TEST(WedgeNormalRepoint, TwoSidedSheetKeepsRealQualityMidLevels) {
         << "slot 1 of a two-sided sheet is a sloppy shell — the quality path is "
            "over-constrained on card content";
     EXPECT_LT(lods.LodIndices[1].size(), lods.LodIndices[0].size());
-    // ...and it still draws the sheet: the shell it replaced retained a fifth of
-    // the card area, which is what "the vines are missing" looks like.
+    // ...and it still draws the sheet: a sloppy shell retains a fifth of
+    // the card area.
     EXPECT_GT(SurfaceArea(mesh, lods.LodIndices[1]),
               0.8 * SurfaceArea(mesh, lods.LodIndices[0]))
         << "slot 1 lost most of the sheet's surface area";
@@ -1491,6 +1568,46 @@ TEST(SloppyShell, OptionalStreamMeshSkipsSloppyLevel) {
     }
     EXPECT_GT(lods.SloppyLevelsSkippedForStreams, 0u)
         << "the forfeited far shell must be counted, not silently dropped";
+}
+
+// A generated level carries no joints, weights or UV1 of its own, so a skinned or UV1 mesh gets no own-vertex level.
+TEST(SloppyShell, SkinnedOrUv1MeshGetsNoOwnVertexLevel) {
+    if (!IsMeshLODGenerationAvailable()) GTEST_SKIP() << "meshoptimizer not compiled in";
+    for (const bool skinned : {true, false}) {
+        SCOPED_TRACE(skinned ? "skinned" : "uv1");
+        Mesh mesh = MakeSeamedCylinder(48, 2);
+        if (skinned) {
+            mesh.Skinned = true;
+            mesh.Joints0.assign(mesh.Vertices.size() * 4u, uint16(0));
+            mesh.Weights0.assign(mesh.Vertices.size() * 4u, 0.25f);
+        } else {
+            mesh.TexCoords1.assign(mesh.Vertices.size() * 2u, 0.5f);
+        }
+        ASSERT_TRUE(mesh.CarriesLevelStreams());
+        const MeshLODs lods = GenerateMeshLODs(mesh, {});
+        for (uint32 lod = 1; lod < lods.LodCount(); ++lod)
+            EXPECT_TRUE(lods.LodVertices[lod].empty()) << "level " << lod;
+        if (!skinned)
+            EXPECT_GT(lods.SloppyLevelsSkippedForStreams, 0u) << "the skipped shell is counted";
+    }
+}
+
+// When one level of a mesh with blend shapes owns its vertices, the upload draws LOD0 alone. Such a mesh gets no shell,
+// and the upload draws every level it has.
+TEST(SloppyShell, AStaticMeshWithBlendShapesKeepsItsChainAtUpload) {
+    if (!IsMeshLODGenerationAvailable()) GTEST_SKIP() << "meshoptimizer not compiled in";
+    Mesh plain = MakeGridPlane(12);
+    GenerateMeshLODsInto(plain, {});
+    ASSERT_TRUE(plain.HasOwnVertexLODs()) << "without blend shapes the grid gets a shell";
+
+    Mesh shaped = MakeGridPlane(12);
+    MorphTarget target;
+    target.VertexIndices = {40u};
+    target.PositionDeltas = {0.0f, 1.0f, 0.0f};
+    shaped.MorphTargets.push_back(target);
+    GenerateMeshLODsInto(shaped, {});
+    EXPECT_GT(shaped.LODCount(), 1u);
+    EXPECT_EQ(ResolveMeshLODGeometry(shaped).LevelCount, shaped.LODCount());
 }
 
 // Regeneration discipline: a generated own-vertex chain must regenerate (the
@@ -2084,7 +2201,7 @@ TEST(AuthoredLODGeneration, GenerateSkipsAuthoredSubmeshWithoutClearing) {
     meshes.push_back(MakeGridPlane(16)); // generatable
     model.SetMeshesForTest(std::move(meshes));
 
-    model.GenerateLODs(MeshLODConfig{}, /*generateSkinned=*/false);
+    model.GenerateLODs(MeshLODConfig{});
 
     // Authored submesh: chain intact, not regenerated, not cleared.
     EXPECT_TRUE(model.GetMesh(0).HasAuthoredLODs());
@@ -2099,6 +2216,26 @@ TEST(AuthoredLODGeneration, GenerateSkipsAuthoredSubmeshWithoutClearing) {
     {
         EXPECT_GT(model.GetMesh(1).ExtraLODs.size(), 0u);
     }
+}
+
+// A model with the default settings generates levels for its skinned mesh. An authored chain on a skinned mesh stays.
+TEST(AuthoredLODGeneration, ASkinnedMeshGetsItsLevelsWithTheDefaultSettings) {
+    if (!IsMeshLODGenerationAvailable()) GTEST_SKIP() << "meshoptimizer not compiled in";
+    struct Restore { LODImportSettings Value; ~Restore() { SetLODImportSettings(Value); } } restore{GetLODImportSettings()};
+    LODImportSettings settings;
+    settings.AutoGenerateOnImport = true; // the default that the editor and the Player seed
+    SetLODImportSettings(settings);
+
+    Mesh authored = MakeAuthoredMesh();
+    BindToOneJoint(authored);
+    ModelAsset model(GUID::Generate(), "character.glb");
+    model.SetMeshesForTest({MakeSkinnedGridPlane(64), authored});
+    model.PostLoad();
+
+    ASSERT_TRUE(model.GetMesh(0).IsSkinned());
+    EXPECT_GE(model.GetMesh(0).LODCount(), MeshLODConfig::kMaxLODs);
+    EXPECT_TRUE(model.GetMesh(1).HasAuthoredLODs());
+    EXPECT_EQ(model.GetMesh(1).ExtraLODs, authored.ExtraLODs);
 }
 
 // --- Phase C2a: authored-LOD import sources ------------------------------
@@ -2811,6 +2948,50 @@ TEST(FbxLodCoverage, WorldDistanceIsExact) {
               2.0f * projScaleY / (8.0f * 0.5f));
 }
 
+// A level node that is a further placement of a mesh another node draws plainly: the
+// chain takes a copy of the level and the plain node keeps drawing the mesh.
+TEST(FbxLodGroupAssembly, ALevelMeshThatAnotherNodeDrawsPlainlyStaysAtThatNode) {
+    Vector<Mesh> meshes;
+    meshes.push_back(MakeMsftSubmesh("Tree", 1, 0, 5u));
+    Mesh rock = MakeMsftSubmesh("Rock", 0, 0, 3u);
+    rock.ExtraPlacements.emplace_back().SourceNodeIndex = 2;
+    meshes.push_back(std::move(rock));
+
+    const uint32 removed = AssembleFbxLodGroupChains(
+        meshes, {MakeFbxGroup(1, {2}, {50.0f}, /*relative=*/true)}, "test");
+
+    EXPECT_EQ(removed, 0u);
+    ASSERT_EQ(meshes.size(), 2u);
+    ASSERT_EQ(meshes[0].ExtraLODVertices.size(), 1u);
+    EXPECT_EQ(meshes[0].ExtraLODVertices[0].size(), 3u);
+    EXPECT_EQ(meshes[1].SourceNodeIndex, 0);
+    EXPECT_TRUE(meshes[1].ExtraPlacements.empty());
+    EXPECT_EQ(meshes[1].Vertices.size(), 3u);
+}
+
+// A level mesh whose own node is the level node and that another node also draws: that
+// node takes the mesh's own place with its transforms, so the part stays where it is.
+TEST(FbxLodGroupAssembly, ALevelMeshDrawnFirstAtTheLevelNodeMovesToItsOtherNode) {
+    Vector<Mesh> meshes;
+    meshes.push_back(MakeMsftSubmesh("Tree", 1, 0, 5u));
+    Mesh rock = MakeMsftSubmesh("Rock", 2, 0, 3u);
+    MeshPlacement& plain = rock.ExtraPlacements.emplace_back();
+    plain.SourceNodeIndex = 0;
+    plain.SourceNodeTransform[13] = 7.0f;
+    plain.SourceNodeLocalTransform[13] = 4.0f;
+    meshes.push_back(std::move(rock));
+
+    EXPECT_EQ(AssembleFbxLodGroupChains(meshes, {MakeFbxGroup(1, {2}, {50.0f}, /*relative=*/true)}, "test"),
+              0u);
+
+    ASSERT_EQ(meshes.size(), 2u);
+    ASSERT_EQ(meshes[0].ExtraLODVertices.size(), 1u);
+    EXPECT_EQ(meshes[1].SourceNodeIndex, 0);
+    EXPECT_TRUE(meshes[1].ExtraPlacements.empty());
+    EXPECT_EQ(meshes[1].SourceNodeTransform[13], 7.0f);
+    EXPECT_EQ(meshes[1].SourceNodeLocalTransform[13], 4.0f);
+}
+
 TEST(FbxLodGroupAssembly, RelativeChainWithCoverage) {
     Vector<Mesh> meshes;
     meshes.push_back(MakeMsftSubmesh("pPlatonic1", 0, 0, 4u));  // LOD0 = node 0
@@ -2866,7 +3047,7 @@ TEST(FbxLodGroupAssembly, ExpandedLowerBoundsKeepSourceSwitchDistance) {
     // but the model aggregate must still be rebuilt from its actual envelope.
     ModelAsset model(GUID::Generate(), "bounds.fbx");
     model.SetMeshesForTest(meshes);
-    model.GenerateLODs(MeshLODConfig{}, false);
+    model.GenerateLODs(MeshLODConfig{});
     float minimum[3], maximum[3]; model.GetBoundingBox(minimum, maximum);
     EXPECT_FLOAT_EQ(maximum[0], 9.0f);
     EXPECT_FLOAT_EQ(minimum[0], -9.0f);
@@ -2884,7 +3065,7 @@ TEST(MeshLODGenerator, ModelMeshHashesMatchTheMeshesAfterTheLoadAndAfterARegener
 
     MeshLODConfig twoLevels{};
     twoLevels.LodCount = 2;
-    model.GenerateLODs(twoLevels, /*generateSkinned=*/false);
+    model.GenerateLODs(twoLevels);
     const uint64 regenerated = ComputeMeshContentHash(model.GetMesh(0));
     ASSERT_NE(regenerated, loaded) << "the regeneration did not change the mesh";
     const std::span<const uint64> hashes = model.GetMeshContentHashes();
@@ -2923,6 +3104,14 @@ Vector<std::array<uint32, 3>> SortedTriangles(const Vector<uint32>& indices) {
 float CacheMissRatio(const Vector<uint32>& indices, size_t vertexCount) {
     return meshopt_analyzeVertexCache(indices.data(), indices.size(), vertexCount,
                                       kAnalyzedCacheSize, 0, 0).acmr;
+}
+
+// The bound for a level of `indices`. A coarse level uses most of its vertices in one or two triangles, so
+// no order reaches kOrderedCacheMissRatioBound; it gets the ratio of meshopt's own order of its triangles.
+float LevelCacheMissRatioBound(const Vector<uint32>& indices, size_t vertexCount) {
+    Vector<uint32> ordered(indices.size());
+    meshopt_optimizeVertexCache(ordered.data(), indices.data(), indices.size(), vertexCount);
+    return std::max(kOrderedCacheMissRatioBound, CacheMissRatio(ordered, vertexCount));
 }
 #endif
 
@@ -2977,7 +3166,8 @@ TEST(MeshLODGenerator, ModelLoadShipsEveryLevelInVertexCacheOrder) {
         const bool ownVertices = level < shippedGenerated.ExtraLODVertices.size() &&
                                  !shippedGenerated.ExtraLODVertices[level].empty();
         if (!ownVertices) {
-            EXPECT_LE(CacheMissRatio(shipped, shippedGenerated.Vertices.size()), kOrderedCacheMissRatioBound)
+            EXPECT_LE(CacheMissRatio(shipped, shippedGenerated.Vertices.size()),
+                      LevelCacheMissRatioBound(shipped, shippedGenerated.Vertices.size()))
                 << "generated level " << level + 1;
         }
         EXPECT_EQ(SortedTriangles(shipped), SortedTriangles(expectedGenerated.ExtraLODs[level]))
@@ -3013,7 +3203,7 @@ TEST(MeshLODGenerator, LevelsAModelGeneratesShipInVertexCacheOrder) {
         << "the fixture is not shuffled";
     ModelAsset model(GUID::Generate(), "regenerated.fbx");
     model.SetMeshesForTest({shuffled});
-    ASSERT_GT(model.GenerateLODs(MeshLODConfig{}, /*generateSkinned=*/false), 1u);
+    ASSERT_GT(model.GenerateLODs(MeshLODConfig{}), 1u);
 
     const Mesh& regenerated = model.GetMesh(0);
     size_t checkedLevels = 0;
@@ -3023,7 +3213,8 @@ TEST(MeshLODGenerator, LevelsAModelGeneratesShipInVertexCacheOrder) {
         if (ownVertices)
             continue;
         EXPECT_LE(CacheMissRatio(regenerated.ExtraLODs[level], regenerated.Vertices.size()),
-                  kOrderedCacheMissRatioBound) << "regenerated level " << level + 1;
+                  LevelCacheMissRatioBound(regenerated.ExtraLODs[level], regenerated.Vertices.size()))
+            << "regenerated level " << level + 1;
         ++checkedLevels;
     }
     EXPECT_GT(checkedLevels, 0u) << "no index-only level was checked";
@@ -3301,50 +3492,49 @@ TEST(MeshLODGeneratorCancel, ModelGenerateStopsAtCancelledSubmesh) {
 
     ModelAsset control(GUID{}, "cancel-control.glb");
     control.SetMeshesForTest(meshes);
-    ASSERT_GT(control.GenerateLODs(cfg, /*generateSkinned*/ false), 1u);
+    ASSERT_GT(control.GenerateLODs(cfg), 1u);
 
     ModelAsset model(GUID{}, "cancel-fixture.glb");
     model.SetMeshesForTest(meshes);
     auto cancel = std::make_shared<std::atomic<bool>>(true);
     ScopedAssetDecodeCancellation ctx(cancel);
-    EXPECT_EQ(model.GenerateLODs(cfg, /*generateSkinned*/ false), 1u);
+    EXPECT_EQ(model.GenerateLODs(cfg), 1u);
     for (uint32 i = 0; i < model.GetMeshCount(); ++i)
         EXPECT_TRUE(model.GetMesh(i).ExtraLODs.empty()) << "submesh " << i;
 }
 
-// The tests above only prove the flag is read BEFORE the first level — a poll
-// hoisted out of the loop would satisfy them. This one cancels once
-// simplification is already under way, which is the case per-level polling
-// exists for. The assertion is structural (strictly fewer levels), not a timing
-// ratio, so it does not rest on how long any one level took.
+// The tests above only prove that the flag is read BEFORE the first level; a
+// poll moved out of the loop passes them. This one sets the flag as level 1
+// starts, so only the poll before level 2 can see it, on every machine.
+namespace {
+void CancelAsLevelOneStarts(uint32 lod) {
+    if (lod == 1)
+        CurrentAssetDecodeCancellation()->store(true, std::memory_order_release);
+}
+} // namespace
+
 TEST(MeshLODGeneratorCancel, PreemptsGenerationInProgress) {
     if (!IsMeshLODGenerationAvailable()) GTEST_SKIP() << "meshoptimizer not compiled in";
 
     const Mesh mesh = MakeGridPlane(96);
     const MeshLODConfig cfg;
-
-    const auto start = std::chrono::steady_clock::now();
     const MeshLODs control = GenerateMeshLODs(mesh, cfg);
-    const double controlMs =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-    ASSERT_GT(control.LodCount(), 1u) << "fixture must generate levels for this test to mean anything";
-
-    // Instrument check: the cancel has to land inside the run, so the run must
-    // outlast the delay below by a clear margin. A fast build is not a defect in
-    // the poll, so skip rather than fail.
-    if (controlMs < 20.0)
-        GTEST_SKIP() << "control generation too short to interrupt: " << controlMs << "ms";
+    ASSERT_GE(control.LodCount(), 3u) << "fixture must build a level after level 1 for this test to mean anything";
 
     auto cancel = std::make_shared<std::atomic<bool>>(false);
     ScopedAssetDecodeCancellation ctx(cancel);
-    std::thread canceller([&] {
-        std::this_thread::sleep_for(std::chrono::microseconds(static_cast<int64>(controlMs * 250.0)));
-        cancel->store(true, std::memory_order_release);
-    });
+    SetLevelStartHookForTest(&CancelAsLevelOneStarts);
     const MeshLODs cancelled = GenerateMeshLODs(mesh, cfg);
-    canceller.join();
+    SetLevelStartHookForTest(nullptr);
+    ASSERT_TRUE(cancel->load()) << "the hook never ran, so the generator built no level 1";
 
-    EXPECT_LT(cancelled.LodCount(), control.LodCount())
-        << "a cancel arriving mid-generation must cut the chain short (control "
-        << control.LodCount() << " levels in " << controlMs << "ms)";
+    // Level 1 was already under way when the flag was set: it completes and is
+    // kept as the control builds it. The poll before level 2 ends the chain.
+    ASSERT_EQ(cancelled.LodCount(), 2u)
+        << "a cancel set while level 1 runs must end the chain after level 1 (control "
+        << control.LodCount() << " levels)";
+    EXPECT_EQ(cancelled.LodIndices[1], control.LodIndices[1]);
+    EXPECT_EQ(cancelled.LodErrors[1], control.LodErrors[1]);
+    EXPECT_EQ(cancelled.LodSloppy[1], control.LodSloppy[1]);
+    EXPECT_EQ(cancelled.LodVertices[1].size(), control.LodVertices[1].size());
 }

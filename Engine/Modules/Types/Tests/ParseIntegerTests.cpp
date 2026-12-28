@@ -1,9 +1,15 @@
+#include <Types/FormatNumber.h>
 #include <Types/ParseNumber.h>
 
+#include <cstdint>
 #include <limits>
+#include <string>
+#include <vector>
 
 #include <gtest/gtest.h>
 
+using GameEngine::AppendHexBytes;
+using GameEngine::ParseHexBytes;
 using GameEngine::ParseInt;
 using GameEngine::ParseUnsigned;
 
@@ -38,4 +44,25 @@ TEST(ParseIntegerTests, ParseUnsignedReadsHexDigitsOfEitherCaseInBase16)
     EXPECT_EQ(ParseUnsigned("ffffffffffffffff", 16), std::numeric_limits<uint64_t>::max());
     for (const char* text : {"", "0x4c", "4g", "-1"})
         EXPECT_FALSE(ParseUnsigned(text, 16).has_value()) << "'" << text << "'";
+}
+
+TEST(ParseIntegerTests, ParseHexBytesReadsBackWhatAppendHexBytesWrites)
+{
+    const std::vector<std::uint8_t> bytes = {0x00, 0x0a, 0x7f, 0xff};
+    std::string text;
+    AppendHexBytes(text, bytes);
+    std::vector<std::uint8_t> read;
+    ASSERT_TRUE(ParseHexBytes(text, read));
+    EXPECT_EQ(read, bytes);
+    ASSERT_TRUE(ParseHexBytes("7FfF", read));
+    EXPECT_EQ(read, (std::vector<std::uint8_t>{0x7f, 0xff}));
+    ASSERT_TRUE(ParseHexBytes("", read));
+    EXPECT_TRUE(read.empty());
+}
+
+TEST(ParseIntegerTests, ParseHexBytesRefusesAnOddCountAndABadDigit)
+{
+    std::vector<std::uint8_t> read;
+    for (const char* text : {"0", "00f", "00zz", "0x0a", " 0a0", "-1", "+1"})
+        EXPECT_FALSE(ParseHexBytes(text, read)) << "'" << text << "'";
 }

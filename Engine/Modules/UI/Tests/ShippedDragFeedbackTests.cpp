@@ -1,7 +1,9 @@
 // What a drag shows over the rows, as the editor ships it: the overlay of the UI module
 // (DragDropOverlay) under the editor theme's sheets. A refused drop's reason sits under and right of
-// the pointer, clear of the row under it, on an opaque plate that holds every line of the reason.
+// the pointer, clear of the row under it, on an opaque plate that holds every line of the reason. A drag
+// keeps both when the window gets a new root.
 
+#include "ElementOverwrittenWhenFreed.h"
 #include "IsolatedUIFixture.h"
 #include "UIRgTestHarness.h"
 
@@ -50,7 +52,7 @@ std::string ReadShippedSheet(const char* relative)
 
 // A row-shaped drop target that refuses every drop with a long reason and reports its span, as a
 // tree row does.
-class RefusingRow final : public UIElement, public UI::Interaction::IDropTarget
+class RefusingRow : public UIElement, public UI::Interaction::IDropTarget
 {
   public:
     bool AcceptsPayload(UI::Interaction::PayloadTypeId) const override { return true; }
@@ -111,8 +113,18 @@ class DragOverRowFixture
         m_Rg = std::make_unique<UiRgHarness>(m_Device);
         Ui = std::make_unique<UIManager>(m_Device);
         Ui->SetLayoutSizeOverride(800, 600);
+        SetRootWithRow();
+        if (sheets == Sheets::EditorTheme)
+            Ui->AddStylesheet(std::make_shared<const Stylesheet>(sheet));
+        Frames(2);
+        return true;
+    }
+
+    // Gives the window a new tree with the row in it. The tree that was there is destroyed.
+    void SetRootWithRow()
+    {
         auto root = std::make_unique<UIElement>();
-        auto row = std::make_unique<RefusingRow>();
+        auto row = std::make_unique<UITesting::OverwrittenWhenFreed<RefusingRow>>();
         Row = row.get();
         Row->Style()
             .Set(Style::Position, PositionType::Absolute)
@@ -122,10 +134,6 @@ class DragOverRowFixture
             .Set(Style::Height, StyleLength::Px(kRowHeight));
         root->AddChild(std::move(row));
         Ui->SetRoot(std::move(root));
-        if (sheets == Sheets::EditorTheme)
-            Ui->AddStylesheet(std::make_shared<const Stylesheet>(sheet));
-        Frames(2);
-        return true;
     }
 
     // Starts a drag of a payload named `label` and holds the pointer at (x, y).
@@ -134,6 +142,11 @@ class DragOverRowFixture
         UI::Interaction::DragPayload payload = UI::Interaction::DragPayload::Create(1);
         payload.DisplayLabel = label;
         Ui->GetDragDropManager()->BeginDrag(std::move(payload));
+        HoldPointerAt(x, y);
+    }
+
+    void HoldPointerAt(float x, float y)
+    {
         Ui->OnMouseMove(x, y);
         Frames(4);
     }
@@ -209,6 +222,29 @@ class TwoRowProvider final : public TreeChangeTrackingProvider
     bool IsExpandable(TreeId id) const override { return id == 1; }
 };
 
+// Gives the tree a ghost and a reason plate whose memory a stale pointer cannot take for live ones. The overlay
+// adopts those that it finds in the tree, and adds the parts that they lack.
+void AddFeedbackOverwrittenWhenFreed(UIElement& root)
+{
+    using Element = UITesting::OverwrittenWhenFreed<UIElement>;
+    using Text = UITesting::OverwrittenWhenFreed<Label>;
+    auto ghost = std::make_unique<Element>();
+    ghost->SetId("ui-dnd-ghost");
+    auto ghostIcon = std::make_unique<Element>();
+    ghostIcon->SetId("ui-dnd-ghost-icon");
+    ghost->AddChild(std::move(ghostIcon));
+    auto ghostText = std::make_unique<Text>();
+    ghostText->SetId("ui-dnd-ghost-text");
+    ghost->AddChild(std::move(ghostText));
+    root.AddChild(std::move(ghost));
+    auto plate = std::make_unique<Element>();
+    plate->SetId("ui-dnd-tooltip");
+    auto reason = std::make_unique<Text>();
+    reason->SetId("ui-dnd-tooltip-text");
+    plate->AddChild(std::move(reason));
+    root.AddChild(std::move(plate));
+}
+
 #define DRAG_OVER_ROW_FIXTURE(fx, sheets)                                                                              \
     DragOverRowFixture fx;                                                                                             \
     {                                                                                                                  \
@@ -271,6 +307,36 @@ TEST(ShippedDragFeedbackTests, TheGhostIsOpaqueUnderThePointerWithTheReasonUnder
     EXPECT_EQ(ghost->GetResolvedStyle().Visual.BackgroundColor >> 24, 0xFFu) << "the rows show through the ghost";
     EXPECT_GE(plate->GetLayoutY(), ghost->GetLayoutY() + ghost->GetLayoutHeight() - kTolerance)
         << "the reason covers the ghost";
+    fixture.Ui->GetDragDropManager()->CancelDrag();
+}
+
+// A new root destroys the old tree with the ghost, the reason's plate and the row under the pointer. The drag goes
+// on in the new tree with all three.
+TEST(ShippedDragFeedbackTests, ADragShowsItsGhostAndReasonInTheNewTreeAfterTheRootIsReplaced)
+{
+    DRAG_OVER_ROW_FIXTURE(fixture, Sheets::ModuleDefaultsOnly);
+    const float pointerX = 120.0f;
+    const float pointerY = kRowTop + 4.0f;
+    AddFeedbackOverwrittenWhenFreed(*fixture.Ui->GetRootElement());
+    fixture.DragTo("State Patrol", pointerX, pointerY);
+    const UIElement::WeakRef<> oldGhost = UIElement::MakeWeakRef(fixture.Find("ui-dnd-ghost"_sid));
+    const UIElement::WeakRef<> oldPlate = UIElement::MakeWeakRef(fixture.Find("ui-dnd-tooltip"_sid));
+    ASSERT_EQ(fixture.Find("ui-dnd-ghost-text"_sid)->GetTextContent(), "State Patrol")
+        << "the overlay did not adopt the test's ghost; the test is vacuous";
+    ASSERT_EQ(fixture.Find("ui-dnd-tooltip-text"_sid)->GetTextContent(), kLongReason)
+        << "the overlay did not adopt the test's plate; the test is vacuous";
+
+    fixture.SetRootWithRow();
+    ASSERT_EQ(oldGhost.Get(), nullptr) << "the old ghost outlived its tree; the test is vacuous";
+    ASSERT_EQ(oldPlate.Get(), nullptr) << "the old plate outlived its tree; the test is vacuous";
+    fixture.HoldPointerAt(pointerX, pointerY);
+
+    const auto* ghostText = dynamic_cast<const Label*>(fixture.Find("ui-dnd-ghost-text"_sid));
+    const auto* reasonText = dynamic_cast<const Label*>(fixture.Find("ui-dnd-tooltip-text"_sid));
+    ASSERT_NE(ghostText, nullptr) << "the new tree has no ghost";
+    ASSERT_NE(reasonText, nullptr) << "the new tree has no reason";
+    EXPECT_EQ(ghostText->GetText(), "State Patrol");
+    EXPECT_EQ(reasonText->GetText(), kLongReason);
     fixture.Ui->GetDragDropManager()->CancelDrag();
 }
 

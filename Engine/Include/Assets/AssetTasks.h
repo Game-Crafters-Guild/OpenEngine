@@ -4,7 +4,6 @@
 #include "AssetCore/AssetTypes.h"
 #include "AssetCore/GUID.h"
 #include "Assets/AssetLoadStep.h"
-#include "JobSystem/TaskHandle.h"
 #include "Types/ByteBuffer.h"
 #include "Types/Types.h"
 #include <atomic>
@@ -16,43 +15,20 @@
 namespace GameEngine
 {
 
-// Use fully qualified JobSystem types to avoid conflicts
-
 // Forward declarations
 class AssetIOService;
 class AssetManager;
 class AssetRegistry;
 
 /**
- * @brief Removes one asset from the AssetManager: the job that
- * WorkStealingThreadPool::Submit runs on a worker.
- *
- * Throws when the unload fails, so the task handle reports Failed.
- * Cancel it through the TaskHandle that Submit returns.
- */
-class AssetUnloadTask
-{
-  public:
-    AssetUnloadTask(const GUID& assetGuid, AssetManager& assetManager);
-
-    void operator()() const;
-
-  private:
-    GUID m_AssetGuid;
-    AssetManager& m_AssetManager;
-};
-
-/**
- * @brief Builds the per-asset load pipeline: blocking read on the
- * AssetIOService, then one merged processing+registration job submitted to
- * the JobSystem at JobPriority::Background (read-then-submit — no
- * dependency-graph edges).
+ * @brief Builds the per-asset load pipeline: the reads of the AssetIOService,
+ * then one merged processing+registration job on the JobSystem (read, then
+ * queue: no dependency-graph edges).
  */
 class AssetBatchCoordinator
 {
   public:
-    AssetBatchCoordinator(AssetManager& assetManager, JobSystem::WorkStealingThreadPool& jobSystem,
-                          AssetIOService& ioService);
+    AssetBatchCoordinator(AssetManager& assetManager, AssetIOService& ioService);
 
     /**
      * @brief Kick off the read -> Background-decode pipeline for one asset.
@@ -61,36 +37,23 @@ class AssetBatchCoordinator
      * and non-blocking, safe to call inline from the submitting thread.
      *
      * Exactly one of the callbacks eventually fires:
-     * - onComplete with the decode job's terminal handle. The handle's result
-     *   is the loaded asset, or null when processing failed.
-     * - onFailure when no decode job could run (read failure, cancellation,
-     *   AssetIOService stopped, JobSystem shutdown gate) or when the decode
-     *   job was cancelled.
+     * - onComplete with the loaded asset, or null when processing failed.
+     * - onFailure when no decode ran (read failure, cancellation,
+     *   AssetIOService stopped) or when the decode threw.
      *
      * cancelRequested is the in-flight entry's cancel flag (null = not
      * cancellable): a load whose flag is set is withdrawn at the earliest
      * checkpoint — before the read is queued, when a reader claims it, before
-     * the decode is submitted, or inside the decode job before the asset is
-     * registered.
-     *
-     * The decode job's TaskHandle is recorded on the AssetManager's in-flight
-     * entry (the load's cancellation surface).
+     * the decode is queued, or inside the decode before the asset is
+     * registered. AssetIOService::CancelRequest withdraws it while it is queued.
      */
-    void LoadAsset(const AssetMetadata& metadata, AssetLoadPriority priority,
+    void LoadAsset(const AssetMetadata& metadata, std::shared_ptr<const std::atomic<AssetLoadPriority>> priority,
                    std::shared_ptr<std::atomic<bool>> cancelRequested,
-                   Function<void(const JobSystem::TaskHandle&)> onComplete,
+                   Function<void(const SharedPtr<Asset>&)> onComplete,
                    Function<void(const String&)> onFailure);
-
-    /**
-     * @brief Unload single asset
-     * @param assetGuid Asset to unload
-     * @return TaskHandle for tracking unload completion
-     */
-    JobSystem::TaskHandle UnloadAsset(const GUID& assetGuid);
 
   private:
     AssetManager& m_AssetManager;
-    JobSystem::WorkStealingThreadPool& m_JobSystem;
     AssetIOService& m_IOService;
 };
 
@@ -114,8 +77,10 @@ SharedPtr<Asset> DecodeAssetPayload(AssetManager& assetManager, const GUID& asse
                                     const std::shared_ptr<std::atomic<bool>>& cancelRequested = {});
 
 /// AssetIOService::ReadRequest::NextLoadStep of a load or reload of `metadata`: its parser's
-/// AssetParser::NextLoadStep with the asset registry; null when no parser takes the path.
-Function<AssetLoadStep(AssetLoadState&)> MakeLoadStep(AssetManager& assetManager, const AssetMetadata& metadata);
+/// AssetParser::NextLoadStep with the asset registry; null when no parser takes the path. `heldPayload` is
+/// the AssetLoadState::HeldPayload of a reload.
+Function<AssetLoadStep(AssetLoadState&)> MakeLoadStep(AssetManager& assetManager, const AssetMetadata& metadata,
+                                                      String heldPayload = {});
 
 /**
  * @brief Asset task performance monitor for optimization and debugging

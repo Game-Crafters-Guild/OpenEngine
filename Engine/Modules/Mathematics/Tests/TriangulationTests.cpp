@@ -2,6 +2,7 @@
 
 #include "Mathematics/Angle.h"
 #include "Mathematics/Geometry.h"
+#include "Memory/AllocationCountScope.h"
 
 #include <gtest/gtest.h>
 
@@ -12,16 +13,22 @@
 #include <cstdint>
 #include <numeric>
 #include <set>
+#include <span>
 #include <utility>
 #include <vector>
 
 using GameEngine::Mathematics::BridgeHole;
 using GameEngine::Mathematics::EarClip;
+using GameEngine::Mathematics::EarClipLinked;
+using GameEngine::Mathematics::EarClipMesh;
 using GameEngine::Mathematics::EarClipTolerances;
 using GameEngine::Mathematics::EarClipDetail::FlipAllToDelaunay;
+using GameEngine::Mathematics::FlipToDelaunay;
+using GameEngine::Mathematics::LinkTriangles;
 using GameEngine::Mathematics::PointInPolygon;
 using GameEngine::Mathematics::PolygonDoubledSignedArea;
 using GameEngine::Mathematics::ShouldFlipForDelaunay;
+using GameEngine::Mathematics::SplitTriangleAtPoint;
 using GameEngine::Mathematics::Vector2;
 
 namespace
@@ -152,6 +159,34 @@ TEST(EarClip, TheTrianglesOfOutlinesWithArcsMeetTheDelaunayRule)
     }
 }
 
+TEST(EarClip, ReusingAPolygonMeshKeepsTheCornerOrderAndNeighborsWithoutHeapRequests)
+{
+    using Triangle = std::array<std::uint32_t, 3>;
+    EarClipMesh mesh;
+    std::vector<std::uint32_t> outline;
+    for (const auto& points : {SquareWithRoundedRoad(), ThinCurvedBand(), RegularPolygon(3, 1.0f)})
+    {
+        const auto polygon = Sequence(points.size());
+        std::vector<std::uint32_t> flat;
+        EarClip(points, polygon, flat);
+        std::vector<Triangle> expected;
+        for (std::size_t i = 0; i < flat.size(); i += 3)
+            expected.push_back({flat[i], flat[i + 1], flat[i + 2]});
+        outline = polygon;
+        EarClipLinked(points, outline, mesh);
+        outline = polygon;
+        std::uint64_t requests = 0;
+        {
+            GameEngine::Memory::AllocationCountScope scope(GameEngine::Memory::CountWindow::ThisThread);
+            EarClipLinked(points, outline, mesh);
+            requests = scope.Count();
+        }
+        EXPECT_EQ(mesh.Triangles, expected);
+        EXPECT_EQ(mesh.Neighbors, LinkTriangles(expected));
+        EXPECT_EQ(requests, 0u) << points.size() << " corners";
+    }
+}
+
 // A rectangle's two ear-clipped triangles already meet the rule (its corners lie on one circle):
 // no side flips.
 TEST(EarClip, ARectanglesTrianglesStayAsClipped)
@@ -175,11 +210,14 @@ TEST(EarClip, TheFlipsEndForCornersOnOneCircle)
     ExpectDelaunay(polygon, triangles);
 
     const std::vector<Vector2> large = RegularPolygon(10000, 1.0f);
-    std::vector<std::uint32_t> fan;
+    EarClipMesh fan;
     for (std::uint32_t i = 1; i + 1 < large.size(); ++i)
-        fan.insert(fan.end(), {0u, i, i + 1u});
+        fan.Triangles.push_back({0u, i, i + 1u});
     EXPECT_LT(SecondsFor([&] { FlipAllToDelaunay(large, fan, EarClipTolerances{}.MinDoubledArea); }), kMaxSeconds);
-    ExpectDelaunay(large, fan);
+    std::vector<std::uint32_t> flipped;
+    for (const auto& triangle : fan.Triangles)
+        flipped.insert(flipped.end(), triangle.begin(), triangle.end());
+    ExpectDelaunay(large, flipped);
 }
 
 // The rule flips a side only when both triangles after the flip are wider than the minimum: a quad
@@ -313,4 +351,32 @@ TEST(EarClip, ACornerOnAnEarsDiagonalBlocksTheEar)
         const Vector2 centroid = (h[triangles[t]] + h[triangles[t + 1]] + h[triangles[t + 2]]) * (1.0f / 3.0f);
         EXPECT_TRUE(PointInPolygon(centroid, h)) << "triangle " << t / 3 << " lies outside the outline";
     }
+}
+
+// A point inside one of a square's two triangles, near the side they share, splits its triangle into
+// three with the links of a new link pass. The flips that follow turn the shared side to the point.
+TEST(SplitTriangleAtPoint, TheThreeTrianglesKeepTheirLinksAndFlipToDelaunay)
+{
+    constexpr std::uint32_t kPoint = 4u;
+    const std::vector<Vector2> points{{0, 0}, {4, 0}, {4, 4}, {0, 4}, {2.2f, 1.8f}};
+    std::vector<std::array<std::uint32_t, 3>> triangles{{0u, 1u, 2u}, {0u, 2u, 3u}};
+    std::vector<std::array<std::uint32_t, 3>> neighbors = LinkTriangles(triangles);
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> pending;
+
+    SplitTriangleAtPoint(triangles, neighbors, 0u, kPoint, pending);
+    ASSERT_EQ(triangles.size(), 4u);
+    EXPECT_EQ(pending.size(), 3u);
+    EXPECT_EQ(neighbors, LinkTriangles(triangles));
+
+    FlipToDelaunay(points, triangles, neighbors, pending, EarClipTolerances{}.MinDoubledArea);
+    EXPECT_EQ(neighbors, LinkTriangles(triangles));
+    std::vector<std::uint32_t> corners;
+    for (const std::array<std::uint32_t, 3>& triangle : triangles)
+    {
+        corners.insert(corners.end(), triangle.begin(), triangle.end());
+        EXPECT_NE(std::find(triangle.begin(), triangle.end(), kPoint), triangle.end())
+            << "a triangle does not reach the point";
+    }
+    ExpectCovers(points, corners, PolygonDoubledSignedArea(std::span<const Vector2>(points).first(4)));
+    ExpectDelaunay(points, corners);
 }

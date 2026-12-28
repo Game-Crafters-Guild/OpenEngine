@@ -10,12 +10,10 @@
 #include "ECS/ECS.h"
 #include "ECS/SwapGenerationGuard.h"
 #include "Engine/Rendering/FarRepresentation/FarRepresentationPlacement.h"
+#include "Engine/Rendering/MeshGPUChangeReader.h"
 #include "Types/FlatMap.h"
-#include "Types/ScopedSubscription.h"
 
-#include <atomic>
 #include <cstddef>
-#include <memory>
 #include <span>
 #include <utility>
 
@@ -160,6 +158,8 @@ class FarPlacementResults
     bool ImpostorOn(const GUID& model);
     // Reads every kept switch again; true when one changed.
     bool SwitchesChanged();
+    // Forgets the node counts of each model whose meshes changed; true when a placement or a part draws one of them.
+    bool MeshesChanged();
     void Rebuild(ECS::World& world);
     void TrackPlacements(const ECS::World& world, std::span<const FarPlacementParts> placements,
                          std::span<const FarUnplacedPart> outside);
@@ -187,9 +187,7 @@ class FarPlacementResults
     // count it was read at. A part's model counts too: the model's list counts parts outside a placed model (4f).
     FlatMap<GUID, bool> m_Impostor;
     uint64 m_MetaValueChanges = 0;
-    // Set by the mesh registry's reload event, on any thread, with the registry's lock held.
-    std::shared_ptr<std::atomic<bool>> m_MeshesChanged;
-    ScopedSubscription m_MeshSubscription;
+    Rendering::MeshGPUChangeReader m_MeshChanges;
     // Sorted by identity; read only while m_HasBuildRanks.
     Vector<FarCombinationRank> m_BuildRanks;
     bool m_HasBuildRanks = false;

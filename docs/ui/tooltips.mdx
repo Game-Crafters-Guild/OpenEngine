@@ -97,7 +97,7 @@ void SetTooltipTemplate(std::string layoutPath, TooltipBinder binder);
 ```cpp title="A build button with a template tooltip"
 void SetLabel(GameEngine::UIElement& tooltip, GameEngine::StringId id, const char* text)
 {
-    if (auto* label = dynamic_cast<GameEngine::Label*>(tooltip.FindById(id)))
+    if (GameEngine::Label* label = tooltip.FindById<GameEngine::Label>(id).Get())
         label->SetText(text);
 }
 
@@ -131,15 +131,18 @@ The tooltip is made of these elements. Style them with their classes.
 | `.tooltip-wrapper` | The outer element that the engine places. Do not give it a size or a position. |
 | `.tooltip` | The bubble: its background, border, corner radius, padding and shadow. |
 | `.tooltip-text` | The label of a text tooltip. |
+| `.popover-arrow` | The arrow, a `PopoverArrow` that the engine places on the edge of the bubble that faces the element. Do not give it a size or a position. |
 
 While the bubble shows a template, it holds the children of the layout's root element, and it also has the classes of that root element. Use them to style the bubble of one template apart from the others, for example `.command-tooltip`.
 
-The arrow is not an element. It takes its look from the bubble:
+The arrow is a part of the bubble's shape ([Joined shapes](joined-shapes.mdx)). The bubble paints both as one shape:
 
 - The fill of the arrow is the `background-color` of `.tooltip`.
-- The outline of the arrow is the border color of `.tooltip`, at the border width of the edge that the arrow sits on.
-- The arrow covers the border of the bubble where the two meet, so the bubble and the arrow show one outline.
+- One outline goes around the bubble and its arrow. On the arrow, it has the border color and the border width of the edge that the arrow sits on.
+- There is no line across the base of the arrow. Each pixel shows the background once and the border once, so a translucent background shows the same in the arrow as in the bubble.
+- A `box-shadow` on the bubble goes around the arrow too.
 - The fill of the arrow reaches 8 px past the edge of the bubble and is 9 px wide where it meets the bubble. The border goes around the fill, so a wider border makes the arrow larger and keeps the fill the same size. The tip is 8 px from the element, or from its anchor.
+- With a `dotted` or `dashed` border, the dots or dashes run along the edges of the bubble and stop at the base of the arrow. The two sides of the arrow take a solid line in the border color and border width of the edge that the arrow sits on.
 
 ```css title="A framed card with a gold border, and its arrow"
 .tooltip {
@@ -156,15 +159,13 @@ The arrow is not an element. It takes its look from the bubble:
 }
 ```
 
-Give the bubble an opaque background. The outline of the arrow is a triangle under its fill, so a translucent background lets the border color show through the arrow: at a background alpha of 0.85, the arrow shows 15 percent of the border color and the bubble shows none. With a transparent background, the arrow is a solid triangle in the border color. A `box-shadow` on the bubble does not go around the arrow.
-
 The rules that style a tooltip come from the global stylesheets and from the stylesheets of the element's document. A game document styles its tooltips and their templates in its own stylesheet, the one its `UIDocument` names.
 
 Without a rule, the bubble is dark gray with a gray border and light text. These colors are variables that a theme can set: `--ui_color_tooltip`, `--ui_color_tooltip_border` and `--ui_color_tooltip_text`.
 
 ## Point a popup at its control
 
-A popup that opens from a control, such as a settings panel under a toolbar button, uses `PopoverArrow` for its arrow. Make the arrow a child of the popup, and put its box just outside the edge of the popup that faces the control. The arrow takes the fill and the border of the popup, in the same way as the tooltip arrow.
+A popup that opens from a control, such as a settings panel under a toolbar button, uses `PopoverArrow` for its arrow. Make the arrow a child of the popup, and put its box just outside the edge of the popup that faces the control. The arrow is a part of the popup's shape: the popup paints it with its fill, its border and its shadow, in the same way as the tooltip arrow. A popup can have more than one arrow.
 
 ```xml title="A panel that opens below its button"
 <uielement class="settings-panel">
@@ -176,7 +177,7 @@ A popup that opens from a control, such as a settings panel under a toolbar butt
 ```css title="The arrow's box, against the top edge of the panel"
 .settings-arrow {
     position: absolute;
-    top: -10px;
+    top: -11px;
     left: 40px;
     width: 20px;
     height: 10px;
@@ -187,4 +188,8 @@ A popup that opens from a control, such as a settings panel under a toolbar butt
 |---|---|
 | `side` | The direction that the tip points: `up` (the default), `down`, `left` or `right`. |
 
-The arrow runs from the outside of the popup's border to the far edge of its box, and its tip is at the middle of that edge. As for any absolute element, `top` and `left` measure from the inside of the popup's border: with `top: -10px` and a 1 px border, the tip is 9 px above the popup, so the arrow is the height of its box minus the border width. Move the box along the edge, with `left` or `top`, to point the arrow at the control.
+The base of the arrow is the edge of its box that is nearest the popup, and its tip is at the middle of the far edge. Put the near edge on the outside of the popup's border. As for any absolute element, `top` and `left` measure from the inside of the popup's border: with a 1 px border, `top: -11px` and `height: 10px` put the base on the border and the tip 10 px above the popup. Move the box along the edge, with `left` or `top`, to point the arrow at the control.
+
+A popup that places its arrow from code calls `PopoverArrow::PointAt(along)`, with `along` in px from the popup's left outer edge (an arrow up or down) or its top outer edge (an arrow left or right). The tip lies at `along` and the base on the popup's outer edge, whatever the popup's border width, from the first frame the popup shows. A value past either end of the edge stops at that end, so the arrow always touches the popup. The arrow's `width` and `height` come from its style. A popup that works out the size in code calls `PopoverArrow::SetSize` before `PointAt`, and the size counts at once. A popup that follows a moving control can call `PointAt` every frame: after the first frame, the arrow adds no layout pass.
+
+A `transform` on the arrow moves, sizes and turns its piece of the popup's shape: `translate()` moves the tip, along the edge or away from it, `scale()` sizes the arrow about its `transform-origin`, `rotate()` turns it and `skew()` slants it, also while a `transition` runs.

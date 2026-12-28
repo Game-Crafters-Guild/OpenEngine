@@ -5,12 +5,22 @@ using GameEngine.Scripting;
 public class ExitProbe : GameSystem
 {
     private int m_Updates;
+    private bool m_HasLoadedScene;
 
     public override void OnUpdate(float deltaTime)
     {
         ++m_Updates;
         Console.WriteLine("EXIT_PROBE_UPDATE " + m_Updates);
-        if (m_Updates != 3)
+        // A run that loads another scene gets ten seconds of paced frames, so that the load can end.
+        string sceneToLoad = Environment.GetEnvironmentVariable("EXIT_PROBE_SCENE");
+        bool loadsScene = !string.IsNullOrEmpty(sceneToLoad);
+        bool waitsForReveal = Environment.GetEnvironmentVariable("EXIT_PROBE_SCENE_TIME") == "AfterReveal";
+        if (loadsScene && !m_HasLoadedScene && !(waitsForReveal && SceneLoader.IsLoading()))
+        {
+            m_HasLoadedScene = true;
+            SceneLoader.Load(sceneToLoad);
+        }
+        if (m_Updates != (loadsScene ? 600 : 3))
             return;
 
         switch (Environment.GetEnvironmentVariable("EXIT_PROBE_MODE"))

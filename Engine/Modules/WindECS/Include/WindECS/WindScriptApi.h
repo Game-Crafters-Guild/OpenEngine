@@ -2,7 +2,7 @@
 
 // The Wind script API: what a game reads of the scene's wind. Every marked declaration is generated into
 // the C# class Wind; a native script calls the same functions. Velocities are in meters per second in world
-// axes. A game sets the wind on the scene's SceneWind component.
+// axes. A game sets the wind with global and local Wind Volumes.
 
 #include "Mathematics/Vector3.h"
 #include "Mathematics/WorldPosition.h"

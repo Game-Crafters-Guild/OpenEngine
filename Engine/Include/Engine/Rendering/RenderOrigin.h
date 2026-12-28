@@ -166,7 +166,7 @@ inline Mathematics::Matrix4x4 SectorLocalMatrix(const ::GameEngine::Components::
 
 // The world model matrix of a GPUInstance: the sector-local `matrix` with the packed sector's
 // origin added in float, so the translation has the float spacing of the world position (about
-// 31 mm at 300 km). DDGI and the ray-traced shadow mask drop an instance past kMaxSaneWorldUnits.
+// 31 mm at 300 km). Callers using world space drop instances past kMaxTracedInstanceUnits.
 inline Mathematics::Matrix4x4 ComposeWorldModelMatrix(const Mathematics::Matrix4x4& matrix, uint32 sectorP0,
                                                       uint32 sectorP1)
 {
@@ -178,6 +178,46 @@ inline Mathematics::Matrix4x4 ComposeWorldModelMatrix(const Mathematics::Matrix4
     out[3][1] = matrix[3][1] + origin.y;
     out[3][2] = matrix[3][2] + origin.z;
     return out;
+}
+
+/// Maximum anchor-relative matrix element or bounding radius admitted into a traced structure.
+inline constexpr float32 kMaxTracedInstanceUnits = 1.0e6f;
+
+/// Moves a sector-local model matrix from `(sectorP0, sectorP1)` into `anchorSector`.
+/// Computes the sector delta in double and returns `matrix` bit-for-bit when sectors match.
+inline Mathematics::Matrix4x4 ComposeModelMatrixRelativeTo(const Mathematics::Matrix4x4& matrix, uint32 sectorP0,
+                                                           uint32 sectorP1,
+                                                           const Mathematics::Vector3Int& anchorSector)
+{
+    Mathematics::Vector3Int sector;
+    Rendering::UnpackSector(sectorP0, sectorP1, sector.x, sector.y, sector.z);
+    if (sector == anchorSector)
+        return matrix;
+    return PremultiplyTranslationBySectorDelta(matrix, sector, anchorSector);
+}
+
+/// Composes a GPUInstance matrix relative to `anchorSector`, rejecting non-finite values
+/// or magnitudes at or above `kMaxTracedInstanceUnits` relative to `anchorSector`.
+inline bool ComposeTracedInstanceMatrix(const Rendering::GPUInstance& instance,
+                                        const Mathematics::Vector3Int& anchorSector,
+                                        Mathematics::Matrix4x4& outMatrix)
+{
+    if (!std::isfinite(instance.boundingRadius) || instance.boundingRadius < 0.0f ||
+        instance.boundingRadius >= kMaxTracedInstanceUnits)
+    {
+        return false;
+    }
+    const Mathematics::Matrix4x4 relative =
+        ComposeModelMatrixRelativeTo(instance.transform, instance.sectorPacked[0], instance.sectorPacked[1],
+                                     anchorSector);
+    const float32* elements = relative.Data();
+    for (int32 i = 0; i < 16; ++i)
+    {
+        if (!std::isfinite(elements[i]) || std::fabs(elements[i]) >= kMaxTracedInstanceUnits)
+            return false;
+    }
+    outMatrix = relative;
+    return true;
 }
 
 // Fill the camera-relative fields (viewRel, viewProjRel, sector) from the full-world view,

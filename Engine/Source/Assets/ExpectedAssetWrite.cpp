@@ -24,6 +24,9 @@ void ExpectedAssetWrite::Report(const std::filesystem::path& written)
         m_Assets.ReportExpectedWrite(written);
         return;
     }
+    // The files behind a link belong to its target.
+    if (FileSystem::IsLink(written))
+        return;
     for (const std::filesystem::path& file : FileSystem::ListFilesUnder(written))
         m_Assets.ReportExpectedWrite(file);
 }

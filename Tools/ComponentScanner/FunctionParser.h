@@ -17,12 +17,13 @@ struct DeclarationProblem
 };
 
 // Where a declaration sits: the namespaces around it ("GameEngine::Input::Script"), the class
-// it is a member of (empty at namespace scope), and whether it is inside a function body or
-// another brace block that is neither a namespace nor a class.
+// it is a member of (empty at namespace scope), whether one of the namespaces has no name, and
+// whether it is inside a function body or another brace block that is neither a namespace nor a class.
 struct DeclarationScope
 {
     std::string Namespace;
     std::string Class;
+    bool InUnnamedNamespace = false;
     bool InOtherBlock = false;
 };
 

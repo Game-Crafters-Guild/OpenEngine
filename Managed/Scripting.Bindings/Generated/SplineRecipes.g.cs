@@ -34,8 +34,14 @@ namespace GameEngine.Scripting
         {
         }
 
+        /// <summary>
+        /// The entity that carries the recipe.
+        /// </summary>
         [FieldOffset(0)]
         public Entity Recipe;
+        /// <summary>
+        /// Where its build stands.
+        /// </summary>
         [FieldOffset(8)]
         public BuildState State;
     }

@@ -7,6 +7,7 @@
 #include "Types/Types.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 
@@ -87,6 +88,10 @@ inline float32 ClampNonNegativeFinite(float32 value)
     return std::isfinite(value) ? std::max(value, 0.0f) : 0.0f;
 }
 
+/// End of each complete ring in the shared index buffer, innermost first.
+/// The layer count matches GE_OCEAN_GEOMETRY_LOD_COUNT in ocean_ring_layout.glsl.
+using OceanRingIndexCounts = std::array<uint32, 8>;
+
 // Cells per side of one camera-following ring tile, for each unit of
 // GeometryUpSampleFactor / GeometryDownSampleFactor. The count is kept even so
 // the 2x snap and the morph onto the coarser grid stay exact.
@@ -151,6 +156,13 @@ struct OceanUnderwaterSettings
     float ReflectedCaustics_Strength = 0.0f;
     float ReflectedCaustics_Height = 2.5f;
     float ReflectedCaustics_Falloff = 0.45f;
+    // What the underwater pass and the light shafts take while OwnColors is on, in place of DeepColor,
+    // SubSurfaceShallowCol, DepthFogDensity and DepthFogStartDistance. The colors hold their intensity.
+    bool OwnColors = false;
+    ColorLinear DeepColor = {0.05f, 0.07f, 0.20f, 1.0f};
+    ColorLinear ShallowColor = {0.42f, 0.75f, 0.69f, 1.0f};
+    Mathematics::Vector3 FogDensity = {0.9f, 0.3f, 0.35f};
+    float FogStartDistance = 0.0f;
 };
 
 // Per-frame ocean parameters uploaded to the surface vertex/fragment shaders via
@@ -168,7 +180,7 @@ struct OceanParamsGPU
     float32 ChoppyScale = 1.0f;
     float32 FresnelPower = 5.0f;
     uint32 WaveMode = 1; // OceanWaveMode::FFT; the extraction overwrites this
-    uint32 FFTCascadeCount = 0; // active FFT cascades sampled by the surface (0 = none yet)
+    uint32 FFTCascadeCount = 0; // physical FFT layer count for the wavelength filter (0 selects Gerstner)
 
     float32 _DeadSkyColor[4] = {0.0f, 0.0f, 0.0f, 0.0f};   // pad: mirrors _uDeadSkyColor in ocean_common.glsl
     ColorLinear FoamColor = {1.0f, 0.996f, 0.972f, 1.0f};   // whitecap color (the reference _FoamWhiteColor)
@@ -234,7 +246,7 @@ struct OceanParamsGPU
     // Scalar lane 2: subsurface lobe terms (ambient base, sun lobe gain, lobe
     // falloff exponent) + specular reflection intensity.
     float32 SubSurfaceBase = 0.0f;
-    float32 SubSurfaceSun = 1.7f;
+    float32 SubSurfaceSun = 0.2f;
     float32 SubSurfaceSunFallOff = 5.0f;
     float32 Specular = 1.0f;
 
@@ -246,10 +258,10 @@ struct OceanParamsGPU
     uint32 PlanarReflections = 0;
 
     // Scalar lane 4: sky directionality exponent and how strongly the planar
-    // capture replaces the procedural reflected sky, padded to the lane.
+    // capture replaces the procedural reflected sky, then the number of global FFT layers to sum.
     float32 SkyDirectionality = 1.0f;
     float32 PlanarReflectionStrength = 1.0f;
-    float32 _SurfacePad0 = 0.0f;
+    uint32 FFTLayersToSum = kOceanFFTCascades;
     float32 _SurfacePad1 = 0.0f;
 
     // --- Refraction / depth-fog transparency (Phase 4) ---
@@ -996,7 +1008,7 @@ static_assert(sizeof(OceanWaveMaskParamsGPU) ==
                       (kMaxOceanWaveMaskSources + kMaxOceanWaveMaskPolygons) * 16,
               "OceanWaveMaskParamsGPU must be std140 (scalar lanes + cascade + wave-mask lists + phases)");
 
-// Maximum dynamic-wave impulses injected into the sim in one frame. Each is a
+// Maximum dynamic-wave impulses injected into the sim in one step. Each is a
 // circular footprint depositing a vertical displacement. The cap keeps the std140
 // UBO bounded; extra impulses are ignored.
 inline constexpr uint32 kMaxOceanWaveImpulses = 16;

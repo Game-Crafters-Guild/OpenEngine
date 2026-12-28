@@ -1,162 +1,110 @@
-#include "VersionControl/SceneDiff/SceneDiff.h"
+#include "VersionControl/SceneDiff/SceneDiffVcs.h"
 
-#include "Editor/Vcs/EditorVcsProviderRegistry.h"
+#include "FileSystem/FileIdentity.h"
+#include "FileSystem/SharedFileRead.h"
+#include "Logger/Logger.h"
+#include "Types/PathUtils.h"
 #include "VCSIntegration/IVCSIntegration.h"
-#include "VCSIntegration/VCSFileStatus.h"
-#include "Types/FlatMap.h"
+#include "VCSIntegration/VCSOperationHelpers.h"
 
-#include <fstream>
-#include <mutex>
-#include <sstream>
+#include <chrono>
+#include <system_error>
+#include <utility>
 
 namespace GameEngine::Editor
 {
 namespace
 {
-// A base read costs a provider process. Every answer, an empty one too, is
-// memoized on the active provider, the file's size and write time, and the file
-// status. A base that moves with none of these changing keeps the old answer.
-struct CachedSceneDiff
+double MillisecondsSince(std::chrono::steady_clock::time_point start)
 {
-    std::string ProviderTypeId;
-    std::uintmax_t Size = 0;
-    std::filesystem::file_time_type WriteTime{};
-    // A commit moves the base revision and leaves the file as it is; most commits
-    // show as a status change, such as Modified to Clean.
-    VCSFileStatus Status = VCSFileStatus::Clean;
-    std::vector<SceneObjectDiff> Objects;
-};
-
-std::mutex g_CacheMutex;
-FlatMap<std::string, CachedSceneDiff> g_Cache;
-
-bool TryGetFileIdentity(const std::filesystem::path& path, std::uintmax_t& outSize,
-                        std::filesystem::file_time_type& outWriteTime)
-{
-    std::error_code ec;
-    outSize = std::filesystem::file_size(path, ec);
-    if (ec)
-        return false;
-    outWriteTime = std::filesystem::last_write_time(path, ec);
-    return !ec;
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 }
 
-bool TryGetCurrentStatus(const std::filesystem::path& scenePath, VCSFileStatus& outStatus)
+bool IsStillValid(const SceneChangesInputs& inputs, const SceneDiffSource& now)
 {
-    EditorVcsProviderDescriptor provider;
-    if (!EditorVcsProviderRegistry::Get().TryGetActiveProvider(provider) ||
-        !provider.Integration)
-        return false;
-    outStatus = provider.Integration().GetFileStatus(scenePath);
-    return true;
+    if (!inputs.Known || *inputs.Known == now)
+        return inputs.Known.has_value();
+    // A provider reports Clean before its first poll and right after a save. When the load found changes under such a
+    // Clean, the Modified of the next poll tells nothing new.
+    SceneDiffSource confirmed = *inputs.Known;
+    confirmed.Status = VCSFileStatus::Modified;
+    return inputs.KnownNamesChanges && inputs.Known->Status == VCSFileStatus::Clean && confirmed == now;
 }
 
-bool IsCurrent(const CachedSceneDiff& entry, const std::string& providerTypeId, std::uintmax_t size,
-               std::filesystem::file_time_type writeTime, VCSFileStatus status)
+// The base content of the scene. Empty content for a file that version control does not hold yet: every provider has
+// an empty base for it. nullopt when no base is available, which is no diff and never a scene of added entities.
+std::optional<std::string> ReadBaseContent(const EditorVcsProviderDescriptor& provider, VCSFileStatus status,
+                                           const std::filesystem::path& filePath, const std::atomic<bool>& abort)
 {
-    return entry.ProviderTypeId == providerTypeId && entry.Size == size &&
-           entry.WriteTime == writeTime && entry.Status == status;
+    if (status == VCSFileStatus::Added || status == VCSFileStatus::Unversioned)
+        return std::string{};
+    if (!provider.GetBaseContent)
+        return std::nullopt;
+    std::optional<std::string> content;
+    // Binds `abort` to the provider's process, so a newer request does not wait for this one.
+    (void)VCS::RunRemoteCommand(abort, [&]
+                                {
+                                    content = provider.GetBaseContent(filePath);
+                                    return content.has_value();
+                                });
+    return content;
 }
 
-std::vector<SceneObjectDiff> BuildFromProvider(const EditorVcsProviderDescriptor& provider,
-                                               VCSFileStatus status,
-                                               const std::filesystem::path& scenePath)
+SceneChanges ReadSceneChanges(const EditorVcsProviderDescriptor& provider, const LoadedSceneChanges& loaded,
+                              const std::atomic<bool>& abort)
 {
-    if (status == VCSFileStatus::Ignored || status == VCSFileStatus::NotConfigured)
+    const VCSFileStatus status = loaded.Source.Status;
+    if (!loaded.Source.File || loaded.FilePath.extension() != ".scene" || status == VCSFileStatus::Ignored ||
+        status == VCSFileStatus::NotConfigured)
         return {};
 
-    std::ifstream file(scenePath, std::ios::binary);
-    if (!file.is_open())
+    const auto baseStart = std::chrono::steady_clock::now();
+    const std::optional<std::string> base = ReadBaseContent(provider, status, loaded.FilePath, abort);
+    const double baseMs = MillisecondsSince(baseStart);
+    if (!base || abort.load(std::memory_order_acquire))
         return {};
-    std::ostringstream current;
-    current << file.rdbuf();
-    // An added or unversioned file has an empty base in every provider. A tracked
-    // file needs a base read; an unavailable base is no diff, never a full-file add.
-    const bool hasEmptyBaseline = status == VCSFileStatus::Added ||
-                                  status == VCSFileStatus::Unversioned;
-    if (!hasEmptyBaseline && !provider.GetBaseContent)
+
+    const auto readStart = std::chrono::steady_clock::now();
+    std::string current;
+    if (!ReadFileTextShared(loaded.FilePath, current) || abort.load(std::memory_order_acquire))
         return {};
-    const std::string original = hasEmptyBaseline ? std::string{}
-                                                   : provider.GetBaseContent(scenePath);
-    if (original.empty() && !hasEmptyBaseline)
+    const double readMs = MillisecondsSince(readStart);
+
+    const auto compareStart = std::chrono::steady_clock::now();
+    SceneChanges changes = FindSceneChanges(*base, current, abort);
+    if (abort.load(std::memory_order_acquire))
         return {};
-    return BuildSceneDiff(original, current.str());
+    Logger::Log::Debug("Scene diff: {} has {} changed entities, {} sections parsed (base read {:.0f} ms, file read "
+                       "{:.0f} ms, compare {:.0f} ms)",
+                       PathToUtf8(loaded.FilePath.filename()), changes.Entities.size(), changes.ParsedSections, baseMs,
+                       readMs, MillisecondsSince(compareStart));
+    return changes;
 }
 } // namespace
 
-std::vector<SceneObjectDiff> LoadVersionControlledSceneDiff(const std::filesystem::path& scenePath)
+std::filesystem::path ResolveSceneFilePath(const std::filesystem::path& scenePath)
 {
-    if (scenePath.empty() || scenePath.extension() != ".scene")
-        return {};
-
-    EditorVcsProviderDescriptor provider;
-    if (!EditorVcsProviderRegistry::Get().TryGetActiveProvider(provider) ||
-        !provider.Integration)
-        return {};
-    // Every provider answers status from its polled snapshot, with no process.
-    const VCSFileStatus status = provider.Integration().GetFileStatus(scenePath);
-
-    std::uintmax_t size = 0;
-    std::filesystem::file_time_type writeTime{};
-    const bool hasIdentity = TryGetFileIdentity(scenePath, size, writeTime);
-    const std::string key = scenePath.generic_string();
-
-    if (hasIdentity)
-    {
-        std::lock_guard<std::mutex> lock(g_CacheMutex);
-        const CachedSceneDiff* cached = g_Cache.Find(key);
-        if (cached && IsCurrent(*cached, provider.TypeId, size, writeTime, status))
-            return cached->Objects;
-    }
-
-    std::vector<SceneObjectDiff> objects = BuildFromProvider(provider, status, scenePath);
-    if (!hasIdentity)
-        return objects;
-
-    CachedSceneDiff entry;
-    entry.ProviderTypeId = provider.TypeId;
-    entry.Size = size;
-    entry.WriteTime = writeTime;
-    entry.Status = status;
-    entry.Objects = objects;
-    std::lock_guard<std::mutex> lock(g_CacheMutex);
-    g_Cache.InsertOrAssign(key, std::move(entry));
-    return objects;
+    std::error_code error;
+    std::filesystem::path resolved = std::filesystem::canonical(scenePath, error);
+    return error ? scenePath : resolved;
 }
 
-void InvalidateVersionControlledSceneDiffCache()
+LoadedSceneChanges LoadSceneChanges(const SceneChangesInputs& inputs, const std::atomic<bool>& abort)
 {
-    std::lock_guard<std::mutex> lock(g_CacheMutex);
-    g_Cache.Clear();
-}
+    LoadedSceneChanges loaded;
+    loaded.FilePath = ResolveSceneFilePath(inputs.ScenePath);
+    loaded.Source.ProviderTypeId = inputs.Provider.TypeId;
+    // Every provider answers from the snapshot of its last status poll, with no process.
+    loaded.Source.Status = inputs.Provider.Integration().GetFileStatus(loaded.FilePath);
+    // Read before the content, so a write during the load shows as a new source at the next check.
+    loaded.Source.File = FileSystem::ReadFileFacts(loaded.FilePath);
+    if (IsStillValid(inputs, loaded.Source))
+        return loaded;
 
-bool InvalidateVersionControlledSceneDiffsWhoseStatusChanged()
-{
-    // Status comes from the provider's cached snapshot, so an idle poll — the
-    // common case, since the broadcast fires whether or not anything changed —
-    // costs no process here and no refresh downstream.
-    std::vector<std::pair<std::string, VCSFileStatus>> current;
-    {
-        std::lock_guard<std::mutex> lock(g_CacheMutex);
-        current.reserve(g_Cache.Size());
-        for (const auto& [path, entry] : g_Cache)
-            current.emplace_back(path, entry.Status);
-    }
-
-    std::vector<std::string> stale;
-    for (const auto& [path, cachedStatus] : current)
-    {
-        VCSFileStatus status = VCSFileStatus::Clean;
-        if (TryGetCurrentStatus(path, status) && status != cachedStatus)
-            stale.push_back(path);
-    }
-    if (stale.empty())
-        return false;
-
-    std::lock_guard<std::mutex> lock(g_CacheMutex);
-    for (const std::string& path : stale)
-        g_Cache.Erase(path);
-    return true;
+    auto changes = std::make_unique<const SceneChanges>(ReadSceneChanges(inputs.Provider, loaded, abort));
+    if (!abort.load(std::memory_order_acquire))
+        loaded.Changes = std::move(changes);
+    return loaded;
 }
 
 } // namespace GameEngine::Editor

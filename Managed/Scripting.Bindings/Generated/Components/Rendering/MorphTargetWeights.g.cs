@@ -11,7 +11,7 @@ using System.Runtime.InteropServices;
 
 namespace GameEngine.Scripting
 {
-    [StructLayout(LayoutKind.Explicit, Size = 576)]
+    [StructLayout(LayoutKind.Explicit, Size = 312)]
     [BuiltInComponent("GameEngine::Components::MorphTargetWeights")]
     public partial struct MorphTargetWeights : IComponent
     {
@@ -35,46 +35,31 @@ namespace GameEngine.Scripting
         [FieldOffset(4)]
         public WeightsArray Weights;
 
-        [InlineArray(64)]
-        public struct AppliedWeightsArray
-        {
-            private float m_Element;
-        }
-
         [FieldOffset(260)]
-        public AppliedWeightsArray AppliedWeights;
+        private uint m_SourceMeshId;
 
-        [FieldOffset(516)]
-        public uint Version;
+        [FieldOffset(264)]
+        private ulong m_SourceMeshGpuHandleId;
 
-        [FieldOffset(520)]
-        public uint AppliedVersion;
-
-        [FieldOffset(524)]
-        public uint SourceMeshId;
-
-        [FieldOffset(528)]
-        public ulong SourceMeshGpuHandleId;
-
-        [FieldOffset(536)]
-        public ulong RuntimeMeshGpuHandleId;
+        [FieldOffset(272)]
+        private ulong m_RuntimeMeshGpuHandleId;
 
         [InlineArray(16)]
-        public struct SourceModelGuidArray
+        private struct SourceModelGuidArray
         {
             private byte m_Element;
         }
 
-        [FieldOffset(544)]
-        public SourceModelGuidArray SourceModelGuid;
+        [FieldOffset(280)]
+        private SourceModelGuidArray m_SourceModelGuid;
 
         [InlineArray(16)]
-        public struct RuntimeModelGuidArray
+        private struct RuntimeModelGuidArray
         {
             private byte m_Element;
         }
 
-        [FieldOffset(560)]
-        public RuntimeModelGuidArray RuntimeModelGuid;
+        [FieldOffset(296)]
+        private RuntimeModelGuidArray m_RuntimeModelGuid;
     }
 }

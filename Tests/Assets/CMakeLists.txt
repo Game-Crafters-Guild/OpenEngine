@@ -20,12 +20,19 @@ set(ASSET_TEST_SOURCES
     AssetDecodeGateTests.cpp
     AssetDecodeCancellationTests.cpp
     AssetDecodeInputReadTests.cpp
+    MountedContentAssetReadTests.cpp
+    MaterialRoadFromPackedContentTests.cpp
     AssetRegistryWholeFileHashTests.cpp
+    ${CMAKE_SOURCE_DIR}/Tests/ScopedFileRangeHold.cpp
+    FolderWithoutAssetsTests.cpp
+    UnreadFolderScanTests.cpp
     AsyncAssetReloadTests.cpp
+    AssetMemoryUsageTests.cpp
     InlineReloadDeferralTests.cpp
     ParserRegistryExtensionDispatchTests.cpp
     AssetLoadPipelineTests.cpp
     AssetRedirectKeyTests.cpp
+    AssetRenameOwnerThreadTests.cpp
     AssetTypeLoadingTests.cpp
     AssetErrorHandlingTests.cpp
     Complete4StagePipelineIntegrationTest.cpp
@@ -39,6 +46,7 @@ set(ASSET_TEST_SOURCES
     AssetDbParallelLoadTests.cpp
     AssetDbStoreLoadTests.cpp
     AssetRootSeparationTests.cpp
+    AssetSaveAfterAFailedReloadTests.cpp
     FoldedPathIndexTests.cpp
     AssetDbLegacyPathNormalizationTests.cpp
     AssetDbIgnoresMetaSidecarsTests.cpp
@@ -46,9 +54,11 @@ set(ASSET_TEST_SOURCES
     TerrainMaterialLibraryAssetTests.cpp
     NavSurfaceAssetTests.cpp
     DayCycleProfileAssetTests.cpp
+    AssetRegistryCompoundNameTests.cpp
     AiOptionSetAssetTypeTests.cpp
     AiStateTreeAssetTypeTests.cpp
     AssetDbHardeningTests.cpp
+    AssetDbRedirectSourcesTests.cpp
     AssetDbDerivedReconcileTests.cpp
     AssetDbDerivedRedirectTests.cpp
     AssetDbGhostRetentionTests.cpp
@@ -57,6 +67,11 @@ set(ASSET_TEST_SOURCES
     EmbeddedImageContentTests.cpp
     AssetDbCaseIdentityTests.cpp
     AssetDbJournalGrowthTests.cpp
+    AssetDbFileJoinTests.cpp
+    AssetDbBranchChangeTests.cpp
+    AssetDbOrderTests.cpp
+    AssetOrders/MergedOrders.cpp
+    AssetOrders/OrderedProject.cpp
     AssetDbSharedStoreTests.cpp
     AssetDbPublishTests.cpp
     AssetTransientResidencyTests.cpp
@@ -67,17 +82,23 @@ set(ASSET_TEST_SOURCES
     MaterialAssetExtensionRegistrationTests.cpp
     MaterialAssetParsingTests.cpp
     FileWatcherExclusionTests.cpp
+    FileWatcherChangeRecordsTests.cpp
+    FileWatcherFolderEventsTests.cpp
     SafeSaveRenameTests.cpp
+    SaveWithBackupTests.cpp
     PathNormalizationTests.cpp
     OverlappingSourceRemapTests.cpp
     AssetStaleFailureTests.cpp
     PackageSystemTests.cpp
     PackageDistributionTests.cpp
     PackageManagementActionsTests.cpp
+    PackageIdentityAcrossStartsTests.cpp
     PackageStoredIdentityTests.cpp
+    PackageUpdateOrderTests.cpp
     BuildShippableContentTests.cpp
     BuildRenderPipelineCollectionTests.cpp
     BuildSceneCollectionTests.cpp
+    CssFontFamiliesTests.cpp
     BuildDefaultUIFontCollectionTests.cpp
     BuildUIControlAssetCollectionTests.cpp
     WebExportContentTests.cpp
@@ -85,6 +106,9 @@ set(ASSET_TEST_SOURCES
     ModelReferenceCollectionTests.cpp
     FbxLoaderOptionsTests.cpp
     NonAsciiPathScanTests.cpp
+    AssetNameOnDiskTests.cpp
+    AssetTwinFilesTests.cpp
+    DeepFolderRegistrationTests.cpp
     AssetIgnoreFileReloadTests.cpp
     TextAssetLineEndTests.cpp
     # The thread count of this process; its header includes no platform header.
@@ -111,6 +135,7 @@ target_compile_features(AssetSystemTests PUBLIC cxx_std_20)
 # #340). Headers propagate via Engine's re-exported INTERFACE.
 target_link_libraries(AssetSystemTests PRIVATE
     Engine
+    FileSystemTestSupport
     AssetDatabaseSqlite
     GameEngine.Native
     GTest::GTest
@@ -155,8 +180,7 @@ add_custom_command(TARGET AssetSystemTests POST_BUILD
 )
 
 # Add test discovery for CTest
-include(GoogleTest)
-gtest_discover_tests(AssetSystemTests)
+ge_discover_tests(AssetSystemTests)
 
 # Performance Benchmark Tests (separate executable for performance testing)
 add_executable(AssetPerformanceBenchmarks
@@ -192,7 +216,7 @@ ge_set_output_tests(AssetPerformanceBenchmarks)
 ge_stage_runtime_dependencies(AssetPerformanceBenchmarks)
 
 # Add performance test discovery
-gtest_discover_tests(AssetPerformanceBenchmarks)
+ge_discover_tests(AssetPerformanceBenchmarks)
 
 # Custom test targets for different test categories
 add_custom_target(run_asset_tests
@@ -250,7 +274,7 @@ target_include_directories(FileWatcherExclusionTests PRIVATE
 )
 ge_set_output_tests(FileWatcherExclusionTests)
 ge_stage_runtime_dependencies(FileWatcherExclusionTests)
-gtest_discover_tests(FileWatcherExclusionTests)
+ge_discover_tests(FileWatcherExclusionTests)
 
 # FilePattern + FileWatchingService subscription tests. Standalone executable rather
 # than part of AssetSystemTests, so these keep building and running when something
@@ -266,4 +290,4 @@ target_include_directories(FilePatternTests PRIVATE
 )
 ge_set_output_tests(FilePatternTests)
 ge_stage_runtime_dependencies(FilePatternTests)
-gtest_discover_tests(FilePatternTests)
+ge_discover_tests(FilePatternTests)

@@ -4,6 +4,7 @@
 #include "Rendering/Core/RenderGraph/RGTypes.h"
 #include "Rendering/Passes/FinalizeContract.h"
 #include "Video/AsyncVideoRecorder.h"
+#include "Video/MovieFrameQueue.h"
 
 #include <chrono>
 #include <cstdint>
@@ -42,7 +43,9 @@ namespace Editor
 class GameViewMovieCapture
 {
 public:
-    explicit GameViewMovieCapture(Engine::Renderer::RenderServices* renderServices);
+    // Each recording encodes as one job on `encodeChannel` (the engine's "Video encode" channel). The channel must
+    // outlive the capture.
+    GameViewMovieCapture(Engine::Renderer::RenderServices* renderServices, JobSystem::JobChannel& encodeChannel);
 
     GameViewMovieCapture(const GameViewMovieCapture&) = delete;
     GameViewMovieCapture& operator=(const GameViewMovieCapture&) = delete;
@@ -89,13 +92,16 @@ public:
     uint32_t GetWidth() const { return m_MovieOptions ? m_MovieOptions->width : 0u; }
     uint32_t GetHeight() const { return m_MovieOptions ? m_MovieOptions->height : 0u; }
     double GetFps() const { return m_MovieOptions ? m_MovieOptions->fps : 0.0; }
-    uint64_t GetFramesWritten() const { return m_MovieFramesWritten; }
+    uint64_t GetFramesWritten() const { return m_MovieFrames.FramesWritten(); }
     void SetStatusCallback(std::function<void(const std::string&)> callback) { m_MovieStatusCallback = std::move(callback); }
 
     // Drains finished readbacks into the encoder. The Game View's RenderGraph
     // declare calls this once per frame; RenderGraph frames have no other poll
     // site.
     void Poll();
+    // Counts one rendered frame of the Game View. A movie readback that waits
+    // MovieFrameQueue::kMaxFramesWithoutPicture rendered frames ends the recording.
+    void OnFrameRendered();
     // Declares this frame's encode+readback passes for `source` (the texture
     // the Game View presents). Applies capture backpressure so the recording
     // stays gapless when the encoder falls behind. No-op unless capturing.
@@ -116,6 +122,10 @@ public:
                           Rendering::Passes::FinalizeInputSpace sourceSpace, float debandLsb,
                           Rendering::TextureFormat presentedFormat);
 
+    // The writer's failure text with its hardware-encoder fix stated as the
+    // Movie Recorder panel's own control.
+    static std::string WithEditorEncoderAdvice(std::string writerError);
+
 private:
     friend struct GameViewMovieCaptureTestAccess;
 
@@ -126,6 +136,13 @@ private:
     // The recorder's terminal failure text, or the generic encoder-stopped
     // message when none exists. For the rejected-submit paths.
     std::string MovieFailureMessage();
+    // The recorder's finish callback, on the encoder thread. A failed recording
+    // sends the status callback the writer's text with the panel's own fix.
+    static void ReportFinishedRecording(const std::string& path,
+                                        uint64_t framesWritten,
+                                        const std::function<void(const std::string&)>& statusCallback,
+                                        bool ok,
+                                        const std::string& finalMessage);
     bool EnsureMovieRecorder(uint32_t width, uint32_t height);
     // By value: callers pass m_MovieFinishMessage, which this function clears.
     void FinishMovieRecording(std::string message);
@@ -148,6 +165,7 @@ private:
     void WaitForPendingMovieData();
 
     Engine::Renderer::RenderServices* m_RenderServices = nullptr; // non-owning
+    JobSystem::JobChannel& m_EncodeChannel;
 
     std::optional<Video::VideoWriterOptions> m_MovieOptions;
     std::shared_ptr<Video::AsyncVideoRecorder> m_MovieRecorder;
@@ -160,9 +178,8 @@ private:
     // A frame the encoder couldn't accept yet (queue full); resubmitted next poll
     // before draining new readbacks so frame order is preserved.
     std::optional<Video::OwnedVideoFrame> m_PendingMovieEncodeFrame;
-    uint64_t m_MovieFrameLimit = 0;
-    uint64_t m_MovieFramesScheduled = 0;
-    uint64_t m_MovieFramesWritten = 0;
+    // Frames declared, dropped and written; says when the recording ends.
+    Video::MovieFrameQueue m_MovieFrames{0, 0};
     uint32_t m_MovieWarmupFramesRemaining = 0;
     bool m_MovieAudioCaptureArmed = false;
     bool m_MovieQueueExhausted = false;

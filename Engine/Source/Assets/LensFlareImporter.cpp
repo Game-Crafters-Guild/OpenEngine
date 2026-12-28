@@ -1,6 +1,7 @@
 #include "Assets/LensFlareImporter.h"
 #include "FileSystem/SharedFileRead.h"
 #include "Assets/LensFlareTypes.h"
+#include "Types/PathUtils.h"
 
 #include <nlohmann/json.hpp>
 
@@ -32,7 +33,7 @@ bool WriteFile(const std::filesystem::path& path, const std::string& text, std::
     if (!out.is_open())
     {
         if (err)
-            *err = "Cannot open output for writing: " + path.string();
+            *err = "Cannot open output for writing: " + PathToNativeUtf8(path);
         return false;
     }
     out << text;
@@ -142,14 +143,14 @@ bool ImportAtlas(const std::filesystem::path& sourceTexturePackerJson,
     const std::string body = ReadFile(sourceTexturePackerJson);
     if (body.empty())
     {
-        Fail(outError, "Cannot read atlas source: " + sourceTexturePackerJson.string());
+        Fail(outError, "Cannot read atlas source: " + PathToNativeUtf8(sourceTexturePackerJson));
         return false;
     }
 
     json doc = json::parse(body, nullptr, /*allow_exceptions*/ false);
     if (doc.is_discarded() || !doc.is_object() || !doc.contains("frames"))
     {
-        Fail(outError, "Atlas source is not valid TexturePacker JSON: " + sourceTexturePackerJson.string());
+        Fail(outError, "Atlas source is not valid TexturePacker JSON: " + PathToNativeUtf8(sourceTexturePackerJson));
         return false;
     }
 
@@ -207,7 +208,7 @@ bool ImportFlare(const std::filesystem::path& sourceFlareDocument,
     const std::string raw = ReadFile(sourceFlareDocument);
     if (raw.empty())
     {
-        Fail(outError, "Cannot read flare source: " + sourceFlareDocument.string());
+        Fail(outError, "Cannot read flare source: " + PathToNativeUtf8(sourceFlareDocument));
         return false;
     }
 
@@ -220,7 +221,7 @@ bool ImportFlare(const std::filesystem::path& sourceFlareDocument,
                                 (doc["meta"].contains("Elements") || doc["meta"].contains("GlobalScale"));
     if (!looksLikeFlare)
     {
-        Fail(outError, "Flare source is not a recognized flare document: " + sourceFlareDocument.string());
+        Fail(outError, "Flare source is not a recognized flare document: " + PathToNativeUtf8(sourceFlareDocument));
         return false;
     }
     const json& meta = doc["meta"];
@@ -416,7 +417,7 @@ int ImportFolder(const std::filesystem::path& sourceDir, const std::filesystem::
     std::vector<FlareSrc> flares;
 
     const auto stripName = [](const fs::path& p) {
-        std::string n = p.stem().string();
+        std::string n = PathToNativeUtf8(p.stem());
         n.erase(std::remove_if(n.begin(), n.end(), [](unsigned char c) { return std::isspace(c); }),
                 n.end());
         return n;
@@ -482,8 +483,8 @@ int ImportFolder(const std::filesystem::path& sourceDir, const std::filesystem::
     std::vector<ImportedAtlas> imported;
     for (const AtlasSrc& a : atlases)
     {
-        const fs::path pngOut = outputDir / (a.Name + ".png");
-        const fs::path atlasOut = outputDir / (a.Name + ".flareatlas");
+        const fs::path pngOut = outputDir / PathFromUtf8(a.Name + ".png");
+        const fs::path atlasOut = outputDir / PathFromUtf8(a.Name + ".flareatlas");
         fs::copy_file(a.Png, pngOut, fs::copy_options::overwrite_existing, ec);
         if (ec)
         {
@@ -524,7 +525,7 @@ int ImportFolder(const std::filesystem::path& sourceDir, const std::filesystem::
             outReport.push_back({f.Doc, {}, "no atlas imported to bind against", false});
             continue;
         }
-        const fs::path flareOut = outputDir / (f.Name + ".lensflare");
+        const fs::path flareOut = outputDir / PathFromUtf8(f.Name + ".lensflare");
         std::string err;
         if (!ImportFlare(f.Doc, best->Ref, flareOut, &err, &best->Sprites))
         {

@@ -14,6 +14,7 @@ namespace GameEngine
 {
 namespace Platform
 {
+struct KeyStroke;
 
 struct FileDragEvent;
 #if defined(_WIN32)
@@ -44,6 +45,17 @@ struct WindowDesc
     // When false, the window becomes visible without activation, so the program
     // in use keeps the keyboard focus. Focus() still activates the window.
     bool FocusOnShow = true;
+
+    // When false, the window is created without a title bar and border. macOS keeps such a
+    // window at a position outside every monitor; it moves a window with a title bar onto one.
+    bool Decorated = true;
+
+    // When true, the window is created with the top-left corner of its client area at X, Y
+    // in screen coordinates, so it never shows at another place. When false, the platform
+    // places it. Wayland and the web ignore the position.
+    bool HasPosition = false;
+    int X = 0;
+    int Y = 0;
 };
 
 /// Call every member on the main thread: GLFW and the web canvas need it.
@@ -55,7 +67,7 @@ class Window
     using CursorEnterHandler = std::function<void(bool entered)>; // true when cursor enters window, false on leave
     using FocusHandler = std::function<void(bool focused)>;
     using CharHandler = std::function<void(unsigned int codepoint)>;
-    using KeyHandler = std::function<void(int key, int action, int mods)>;
+    using KeyHandler = std::function<void(const KeyStroke& key, int action, int mods)>;
     using PositionHandler = std::function<void(int x, int y)>;
     using RefreshHandler = std::function<void()>;
     using FramebufferSizeHandler = std::function<void(int width, int height)>;

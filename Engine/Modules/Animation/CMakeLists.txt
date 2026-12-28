@@ -20,6 +20,7 @@ set(ANIMATION_SOURCES
     Source/TimelineAsset.cpp
     Source/TimelineSerializer.cpp
     Source/BoneMask.cpp
+    Source/ClipSampling.cpp
     Source/HumanBone.cpp
     Source/Humanoid/HumanoidImport.cpp
     Source/Humanoid/HumanoidNameMatcher.cpp
@@ -38,8 +39,8 @@ set(ANIMATION_SOURCES
     Source/RootMotionExtractor.cpp
     Source/Skeleton/ClipChannelBones.cpp
     Source/Skeleton/SkeletonData.cpp
-    Source/Skeleton/SkeletonModifierStack.cpp
     Source/Skeleton/SkeletonProfile.cpp
+    Source/Swing/SwingChainSolver.cpp
     Source/SpriteFrames.cpp
     Source/TweenService.cpp
     Source/VRM1Importer.cpp

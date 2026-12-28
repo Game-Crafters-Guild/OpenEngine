@@ -8,6 +8,8 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -52,10 +54,15 @@ using FileChangeCallback = Function<void(const FileChangeEvent&)>;
 /**
  * @brief Cross-platform file system watcher.
  *
- * After the platform loses change events, the lost changes arrive later as ordinary
- * per-file events from a rescan, with no event of their own for the loss; on any
- * platform a directory created, renamed or deleted can arrive as per-file events
- * instead of one event for the directory, and a change can occasionally be heard twice.
+ * Each file under a directory that is created or deleted has an event of its own, on every
+ * platform; the directory itself can have one too. A directory renamed can arrive as one event
+ * for the directory or as per-file events. After the platform loses change events, the lost changes
+ * arrive later as ordinary per-file events from a rescan, with no event of their own for the loss.
+ * A change can occasionally be heard twice.
+ *
+ * A file is reported Deleted only when the watcher looked at its path and no file was there, after a scan that
+ * could read its folder. In each other case the watcher does not know, and it reports nothing: a root that is gone
+ * or not mounted, a folder that cannot be read, a link that points to nothing. The next scan looks again.
  */
 class FileWatcher
 {
@@ -129,6 +136,17 @@ class FileWatcher
     }
 
   private:
+    // The snapshot key. Outside Windows it is the path's native text, so a poll finds an entry by the walk's
+    // text and makes no std::filesystem::path (libstdc++ allocates in each one). On Windows it is the path.
+#ifdef PLATFORM_WINDOWS
+    using PolledFileKey = std::filesystem::path;
+#else
+    using PolledFileKey = std::string;
+#endif
+    struct PolledFile;
+    struct AppearedFile;
+    struct PendingDeletedEvent;
+
     /**
      * @brief Platform-specific watching implementation
      */
@@ -180,20 +198,30 @@ class FileWatcher
     /**
      * @brief Notify a change the platform reported itself, after recording it in the
      * snapshot, so a later rescan reports only the changes whose events were lost.
+     * A Created file that a held Deleted waits for is reported as Renamed. A folder that is
+     * created or deleted is reported with each file in it, and so is a renamed one whose new
+     * path is gone again.
      */
-    void NotifyReportedChange(const FileChangeEvent& event);
+    void NotifyReportedChange(FileChangeEvent event);
 
     /**
      * @brief Move the snapshot entries of the files under a renamed directory to its
      * new path.
+     * @return The moved files, relative to the directory.
      */
-    void MoveSnapshotEntriesUnder(const std::filesystem::path& oldDirectory,
-                                  const std::filesystem::path& newDirectory);
+    std::vector<std::filesystem::path> MoveSnapshotEntriesUnder(const std::filesystem::path& oldDirectory,
+                                                                const std::filesystem::path& newDirectory);
 
     /**
-     * @brief Drop the snapshot entries of the files under a deleted directory.
+     * @brief Drop the snapshot entries of the files under a deleted folder, and hold a Deleted event for each file.
      */
-    void EraseSnapshotEntriesUnder(const std::filesystem::path& directory);
+    void HoldDeletedEventsUnder(const FileChangeEvent& deletedFolder);
+
+    /**
+     * @brief Read a folder that was created or renamed, and report each file in it that subscribers did not hear of.
+     * A walk that fails leaves a rescan owed to RetryOwedLostEventsRescan.
+     */
+    void ReportFilesOfNewFolder(const FileChangeEvent& folder);
 
     /**
      * @brief React to the platform reporting that change events were lost (its
@@ -205,10 +233,21 @@ class FileWatcher
     void RescanAfterLostEvents();
 
     /**
-     * @brief Walk again for a lost-events rescan whose walk failed, if one is owed
+     * @brief PollOnce for a caller that is not on the poll timer. A walk that fails leaves
+     * a rescan owed to RetryOwedLostEventsRescan.
+     */
+    void ScanWholeTree();
+
+    /**
+     * @brief Ask for one more rescan, one poll interval from now (RetryOwedLostEventsRescan).
+     */
+    void OweRescan();
+
+    /**
+     * @brief Walk again for a rescan that is owed (m_LostEventsRescanOwed), if one is
      * and the last walk for it is at least one poll interval old. The Windows loop
      * and the notice loop wait until that walk is due and call it, until a walk
-     * succeeds. The polling backend owes nothing: every poll walks the tree.
+     * succeeds. The polling backend does not call it: its next poll reads the whole tree.
      */
     void RetryOwedLostEventsRescan();
 
@@ -223,8 +262,14 @@ class FileWatcher
      *        the extension and excluded-directory filters, with its last write time.
      * @return false when the watcher was asked to stop before the walk finished.
      */
-    bool ForEachWatchedFile(
-        FunctionRef<void(const std::filesystem::path&, std::filesystem::file_time_type)> visit);
+    bool ForEachWatchedFile(FunctionRef<void(const PolledFileKey&, std::filesystem::file_time_type)> visit);
+
+    /**
+     * @brief Visit each watched file in one folder under the root (the root when empty),
+     * and in its subfolders when wholeSubtree. A folder that does not exist has no files.
+     */
+    bool ForEachWatchedFileUnder(const std::filesystem::path& folder, bool wholeSubtree,
+                                 FunctionRef<void(const PolledFileKey&, std::filesystem::file_time_type)> visit);
 
     /**
      * @brief One polling scan: diffs the tree against the previous scan and
@@ -233,16 +278,79 @@ class FileWatcher
     void PollOnce();
 
     /**
+     * @brief Start a new scan: nothing of the last one is left.
+     */
+    void BeginScan();
+
+    /**
+     * @brief Record a file that no subscriber heard of, for ReportAppearedFiles.
+     */
+    void RecordAppearedFile(const PolledFileKey& path, std::filesystem::file_time_type lastWrite);
+
+    /**
      * @brief Compare one file that the scan found with the snapshot. Record a change
      *        for ReportScanChanges and change no snapshot entry.
      */
-    void RecordScannedFile(const std::filesystem::path& path, std::filesystem::file_time_type lastWrite);
+    void RecordScannedFile(const PolledFileKey& path, std::filesystem::file_time_type lastWrite);
 
     /**
      * @brief Report the changes of a complete scan and apply them to the snapshot.
      * With inScanFoldersOnly, a snapshot file outside m_ScanFolders is not gone: the scan did not read it.
      */
     void ReportScanChanges(bool inScanFoldersOnly);
+
+    /**
+     * @brief The parts of ReportScanChanges: the files with another write time, the files that this scan
+     * missed, and the files at a new path, which can be a held Deleted's file.
+     */
+    void ReportModifiedFiles();
+    void ReportGoneFiles(bool inScanFoldersOnly);
+    void ReportAppearedFiles();
+
+    /**
+     * @brief The file of the current scan that is `file` after a move from `oldPath`, or null.
+     */
+    AppearedFile* FindNewPathOf(const PolledFileKey& oldPath, const PolledFile& file);
+
+    /**
+     * @brief Report that the file at `oldPath` is now at the path of `moved`.
+     */
+    void ReportMove(const std::filesystem::path& oldPath, AppearedFile& moved);
+
+    /**
+     * @brief Hold a Deleted event until it is certain (see PendingDeletedEvent). `file` is what
+     * the snapshot held for the path.
+     */
+    void HoldDeletedEvent(const FileChangeEvent& event, const PolledFile& file);
+
+    /**
+     * @brief End the held Deleted of the file that is now at `newPath`, and return its old path.
+     */
+    std::optional<std::filesystem::path> TakeHeldDeletedOf(const std::filesystem::path& newPath,
+                                                           const PolledFile& file);
+
+    /**
+     * @brief Whether the watcher has looked for a new path of the file of a held Deleted, or has tried often enough.
+     */
+    bool IsNewPathRuledOut(const PendingDeletedEvent& held) const;
+
+    /**
+     * @brief Take the held Deleted events that are due and certain. A file that is not certainly deleted goes back
+     *        into the snapshot, and one more scan looks at it again.
+     */
+    std::vector<FileChangeEvent> TakeCertainDeletes();
+
+    /**
+     * @brief Whether the root is there and is the folder that was scanned. The folder of a volume that is not
+     *        mounted is empty and is on another volume.
+     */
+    bool IsWatchedTreeThere();
+
+    /**
+     * @brief Read the whole tree once when a held Deleted is due and its file can have a new path
+     * in a folder that no scan has read since.
+     */
+    void LookForNewPathsOfDueDeletes();
 
     /**
      * @brief Sleep until the next poll is due, the watcher is stopping, or the
@@ -339,15 +447,7 @@ class FileWatcher
     /**
      * @brief Whether a snapshot path is in a folder that the current scan reads.
      */
-    bool IsInScanFolders(const std::filesystem::path& path) const;
-
-    /**
-     * @brief Visit each watched file in one folder under the root (the root when empty),
-     * and in its subfolders when wholeSubtree. A folder that does not exist has no files.
-     */
-    bool ForEachWatchedFileUnder(
-        const std::filesystem::path& folder, bool wholeSubtree,
-        FunctionRef<void(const std::filesystem::path&, std::filesystem::file_time_type)> visit);
+    bool IsInScanFolders(std::string_view text) const;
 #endif
 
     /**
@@ -436,18 +536,26 @@ class FileWatcher
     // events it reports, an event for a directory moving or dropping the entries
     // of the files under it, and diffs a rescan against it when the platform
     // says events were lost. The identity pairs a path that vanished with one that
-    // appeared in the same scan into a single Renamed event. It is read when a
-    // path is first seen and again when its timestamp changes, because a
-    // safe-save replaces the file behind the path and with it the identity.
-    // Watcher thread only.
+    // appears in the same scan, or in a later one while its Deleted is held, into
+    // a single Renamed event. It is read when a path is first seen and again when
+    // its timestamp changes, because a safe-save replaces the file behind the path
+    // and with it the identity. Watcher thread only.
     struct PolledFile
     {
         std::filesystem::file_time_type LastWrite;
         FileIdentity Identity;
-        // The number of the last scan that found the file.
+        // The number of the last scan that found the file. 0 when only the first snapshot or an event did.
         uint64 LastScan;
+
+        // Whether a file at another path is this file after a move. An inode is not unique over time: ext4 and
+        // xfs hand a deleted file's inode to the next file created. rename() keeps the write time and a new file
+        // has a new one, so the time is part of the match. A file that was moved and then written is no match.
+        bool IsMovedTo(const PolledFile& other) const
+        {
+            return Identity.Valid && Identity == other.Identity && LastWrite == other.LastWrite;
+        }
     };
-    using PolledFileMap = FastHashMap<std::filesystem::path, PolledFile>;
+    using PolledFileMap = FastHashMap<PolledFileKey, PolledFile>;
     PolledFileMap m_PolledFiles;
 
     // The state of one scan, kept from scan to scan so that a scan of a tree
@@ -460,15 +568,17 @@ class FileWatcher
     };
     struct AppearedFile
     {
-        std::filesystem::path Path;
+        PolledFileKey Path;
         PolledFile Scanned;
         bool IsRenameTarget;
     };
     uint64 m_ScanNumber = 0;
+    // The number of the last scan that read the whole tree.
+    uint64 m_LastWholeScan = 0;
     std::vector<ModifiedFile> m_ScanModified;
     // Files that are not in the snapshot, in walk order. Their Created events wait
     // until the scan is complete: a file with the identity of a file that went in
-    // the same scan is that file's new name, not a new file.
+    // this scan, or that a held Deleted waits for, is that file's new name, not a new file.
     std::vector<AppearedFile> m_ScanAppeared;
     FastHashMap<FileIdentity, size_t> m_ScanAppearedByIdentity;
 #ifndef PLATFORM_WINDOWS
@@ -476,12 +586,14 @@ class FileWatcher
     // The relative path that the excluded-directory rules read.
     String m_ExclusionScratch;
 #endif
+    // The volume of the root when it last had an entry.
+    uint64 m_TreeVolume = 0;
     // Whether the watch root was absent on the previous poll, so its going and
     // coming back are each logged once instead of every poll. A missing root is
     // a state (an asset mount mid-restage), not an error. Watcher thread only.
     bool m_WatchDirectoryMissing = false;
-    // Whether a lost-events rescan's walk failed and none has succeeded since,
-    // so the changes it was to report are still unreported. Watcher thread only.
+    // Whether a lost-events rescan's walk failed, or a file could not be checked, and no walk
+    // has succeeded since: a change can still be unreported. Watcher thread only.
     bool m_LostEventsRescanOwed = false;
     // When an owed rescan last walked. A walk of a large tree takes
     // hundreds of milliseconds, so an owed rescan walks at most once per poll
@@ -499,20 +611,25 @@ class FileWatcher
     // batch, so it can't be detected by lookahead. Deleted events are held
     // briefly so the follow-up event can cancel them; only a Deleted that
     // survives the hold is a real deletion.
+    // A move to another folder is seen the same way: the file goes from one folder before
+    // it comes in the other. A new path with the file's identity ends the hold as a rename.
+    // Folders are read one after the other, so the hold also waits for one scan of the
+    // whole tree that started after the file was missed. While a folder cannot be read,
+    // that scan fails, so the wait ends after kMaxScansOfAHold scans.
     struct PendingDeletedEvent
     {
         FileChangeEvent Event;
+        // The file at the path before it went. A deleted folder has no identity.
+        PolledFile File;
+        // The scan that missed the file, or the last scan before the platform reported the deletion.
+        uint64 MissedInScan;
         std::chrono::steady_clock::time_point Deadline;
+        // The scans of the whole tree that started after the file was missed.
+        uint32 ScansStarted = 0;
     };
     static constexpr std::chrono::milliseconds kDeletedEventHold{200};
+    static constexpr uint32 kMaxScansOfAHold = 5;
     HashMap<std::filesystem::path, PendingDeletedEvent> m_PendingDeletedEvents;
-
-#ifdef PLATFORM_WINDOWS
-    // Windows rename events arrive as OLD_NAME then NEW_NAME. We pair them so the
-    // callback receives a single Renamed event with oldPath populated.
-    std::filesystem::path m_PendingRenameOldPath;
-    bool m_HasPendingRenameOldPath = false;
-#endif
 
     DISALLOW_COPY_AND_ASSIGN(FileWatcher);
 

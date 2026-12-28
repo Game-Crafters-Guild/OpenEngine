@@ -10,6 +10,7 @@
 #include "Diagnostics/FramePhase/FramePhaseRecorder.h"
 #include "Display/WindowSwapchainResize.h"
 #include "EditorContext.h"
+#include "Engine/Rendering/Pipeline/PipelineFrameResources.h"
 #include "Platform/ContextMenu.h"
 #include "Platform/Window.h"
 #include "Rendering/Camera/CameraTypes.h"
@@ -22,9 +23,11 @@
 #include "UI/UIManager.h"
 #include "CssInspector/CssInspector.h"
 #include "Panels/ProjectPicker/ProjectPickerModal.h"
+#include "Assets/AssetCreation.h"
 #include "Assets/Polyhaven/PolyhavenDownloadManager.h"
 #include "Panels/PlayModeChangeReviewModal.h"
 #include "SceneView/MountedViewPanels.h"
+#include "Editor/Application/MainWindowTitleScene.h"
 #include "Editor/RenderGraphTickRegistry.h"
 #include "Editor/Registries/EditorServiceRegistry.h"
 #include "Editor/Registries/StatusBarItemRegistry.h"
@@ -86,7 +89,9 @@ namespace Startup
 {
 struct EditorCommandLineArgs;
 } // namespace Startup
+class ReplayRefusalNotice;
 class UndoRedoService;
+class BrokenSettingsNotice;
 class EditorChangeNotifications;
 class MarkupEditorBridge;
 struct EditorPanelDescriptor;        // fwd (EditorSDK panel registry)
@@ -99,8 +104,10 @@ class WindowDockingController;
 class ColorPickerPresenter;
 class SceneThumbnailCapture;
 class PackageManagerController;
+class UndoTrashSweep;
 class MovieRecorderController;
 class PlayModeManager;
+class PlayModeFullscreen;
 class PlayModeGameViewFocus;
 class GameViewPointerLock;
 class WindowCursorLock;
@@ -120,6 +127,10 @@ class RenderDeviceContext;
 namespace Input
 {
 class InputSystem;
+}
+namespace ECS
+{
+class ComponentLayoutReloadMigrator;
 }
 
 class MissingAssetTracker;
@@ -165,6 +176,12 @@ class EditorApplication : public Application
     };
 
     explicit EditorApplication(const ApplicationConfig& config);
+    /// The notice that a start without a project shows in front of the project picker. Call it before Initialize.
+    void SetStartupNotice(std::string title, std::string text)
+    {
+        m_StartupNoticeTitle = std::move(title);
+        m_StartupNoticeText = std::move(text);
+    }
     ~EditorApplication() override;
 
     // Configure Editor-specific command line options after construction but before Initialize().
@@ -188,7 +205,7 @@ class EditorApplication : public Application
     void SyncHiDpiPlatformSettingsFromPreferences();
 
     // Actions callable from native menu handlers
-    /// Prompt to save dirty scene, graph and script documents; true when quitting is deferred.
+    /// Asks to save the scene and each other document with unsaved edits; true when the quit waits for the answer.
     bool TryInterceptQuitForDirtyScene();
     void ResetLayoutToDefault();
     /// Show or activate the named panel in the main editor window.
@@ -212,12 +229,16 @@ class EditorApplication : public Application
 
     // Switches the open project: the boot auto-load, and OpenPickedProject once the scene is saved
     // or discarded.
-    // outgoingChangesDiscarded: the user chose Don't Save for the outgoing scene, so the
-    // project's startup scene replaces it without asking again.
+    // outgoingChangesDiscarded: the user chose Don't Save for the outgoing scene, so its close
+    // keeps no backup of the changes.
     void SetProjectFolder(const std::filesystem::path& projectPath, bool outgoingChangesDiscarded);
     // The picker's choice: asks to save a dirty scene first, then switches; Cancel keeps the
     // current project.
     void OpenPickedProject(const std::filesystem::path& projectPath);
+    // Gives the world and every window the physics, pipeline, rendering and HDR settings of the project's file.
+    void ApplyProjectSettings(const std::filesystem::path& projectRoot);
+    // A person repaired a settings file of the open project: takes its settings into what holds a copy of them.
+    void TakeRepairedSettings(const std::filesystem::path& file);
     void RequestHdrOutputRefreshForAllWindows();
     // Re-apply the project settings file's renderer knobs (MSAA, AA mode, TAAU
     // render scale, render-scale mode + dynamic target, mesh LOD) to every
@@ -272,6 +293,7 @@ class EditorApplication : public Application
         std::unique_ptr<class SceneViewController> scene;
         std::array<std::unique_ptr<class SceneViewController>, 3> sceneQuadViews;
         std::unique_ptr<class GameViewController> gameView;
+        std::vector<Engine::Renderer::Pipeline::ViewTargetsRG> viewTargets;
         // The Scene View and Game View panels in this window's dock, for per-frame callers.
         Editor::MountedViewPanels mountedViewPanels;
         DockingManager* docking = nullptr;
@@ -363,7 +385,7 @@ class EditorApplication : public Application
     // UI replay window resize hook: used by UiReplayRunner's windowResize event.
     bool ResizeUiReplayWindow(std::uint32_t windowIndex, std::uint32_t width, std::uint32_t height, std::string* outError);
 
-    // Helper for debug/profiling hotkeys (F2): format a perf line similar to the SceneView overlay.
+    // One perf line similar to the SceneView overlay, for the log that GE_PERF_DUMP_EVERY_N asks for.
     std::string BuildPerfDumpLine() const;
 
     // Shared editor context (services, assets root)
@@ -378,7 +400,10 @@ class EditorApplication : public Application
 
     // Shared editor services (document-scoped for now).
     std::unique_ptr<Editor::UndoRedoService> m_UndoRedo;
+    std::unique_ptr<Editor::ReplayRefusalNotice> m_ReplayRefusalNotice;
     std::unique_ptr<Editor::EditorChangeNotifications> m_ChangeNotifications;
+    std::unique_ptr<Editor::BrokenSettingsNotice> m_BrokenSettingsNotice;
+    EventSubscription m_RepairedSettingsSubscription;
     std::unique_ptr<Editor::MarkupEditorBridge> m_MarkupBridge;
     std::unique_ptr<Editor::SceneEditorController> m_SceneEditor;
     // The quit prompt's Don't Save answer for the scene, recorded when that quit is requested. False for every
@@ -388,11 +413,19 @@ class EditorApplication : public Application
     std::unique_ptr<Editor::PlayModeManager> m_PlayMode;
     // Moves the keyboard focus to the Game View at Play and back at Stop.
     std::unique_ptr<Editor::PlayModeGameViewFocus> m_PlayModeGameViewFocus;
+    // Collapses the main dock layout to the Game View while playing in fullscreen.
+    std::unique_ptr<Editor::PlayModeFullscreen> m_PlayFullscreen;
     // Shows m_PlayMode's entry gate.
     class PlayModeEntryModal* m_PlayEntryModal = nullptr; // owned by UI tree
     std::unique_ptr<Editor::MovieRecorderController> m_MovieRecorder;
+    // Per-frame render-graph participants registered by services and panels. Declared after
+    // m_Windows and before m_EditorServices and m_PanelStorage so participants die before
+    // their tick registry, and both die before the windows' RenderServices.
+    Editor::RenderGraphTickRegistry m_RenderGraphTicks;
     Editor::EditorServiceRegistry m_EditorServices;
     std::unique_ptr<MissingAssetTracker> m_MissingAssetTracker;
+    // Keeps the records of the files that each model made true when the model is renamed or moved.
+    EventSubscription m_MadeFileRecordsSubscription;
 
     // Separate InputSystem for gameplay code — only receives events when
     // play mode is active and a Game View tab is showing. Mouse position is
@@ -451,6 +484,8 @@ class EditorApplication : public Application
     // were wired to; Update() re-wires when the engine workspace root changes
     // (project open/switch).
     std::filesystem::path m_WiredProjectRoot;
+    // One for the session: a world that a project switch cleared keeps the column sizes of the project before.
+    std::unique_ptr<ECS::ComponentLayoutReloadMigrator> m_ComponentLayoutMigrator;
     // The bottom bar's scripts status (C# and C++); polled for the C# side in Update().
     std::unique_ptr<Editor::ScriptStatusIndicator> m_ScriptStatus;
     uint32_t m_StartupFrameCount = 0;
@@ -483,6 +518,9 @@ class EditorApplication : public Application
     // Project package mounts, resolution, and Package Manager panel wiring
     // (mounts change only on project open/close; see the controller).
     std::unique_ptr<Editor::PackageManagerController> m_Packages;
+
+    // Clears the undo copies of ended sessions when a project opens.
+    std::unique_ptr<Editor::UndoTrashSweep> m_UndoTrashSweep;
 
     // HDR/display-output policy (swapchain re-spec, settle windows, SDR-white
     // poll). Never reset during shutdown: monitor-changed callbacks can fire
@@ -536,6 +574,9 @@ class EditorApplication : public Application
     // Polyhaven background download manager (placeholder entity → full model replacement).
     std::unique_ptr<PolyhavenDownloadManager> m_DownloadManager;
 
+    // Makes the material export forget a model's slot files when the model or one of the files changes.
+    Editor::ExportedMaterialsWatch m_ExportedMaterialsWatch;
+
     // Modal shown when play/build/save is triggered while downloads are active.
     class DownloadInProgressModal* m_DownloadModal = nullptr; // owned by UI tree
 
@@ -545,11 +586,6 @@ class EditorApplication : public Application
 
     // Intro video player (modal mounted on the main window root; opened via toolbar info button).
     EditorVideoPlayerController m_VideoPlayer;
-
-    // Per-frame render-graph participants registered by panels through
-    // EditorContext. Drained once per window per frame; the application never
-    // learns what is in it.
-    Editor::RenderGraphTickRegistry m_RenderGraphTicks;
 
     // The status bar's registered items, updated every frame; the application never learns
     // what they are.
@@ -598,6 +634,10 @@ class EditorApplication : public Application
     void ExportAllLayoutPresetsInteractive();
     void ImportLayoutPresetsInteractive();
     void SyncLayoutPresetToolbar();
+    // Adds the presets of the project's file to the list.
+    void AppendSavedLayoutPresets(const nlohmann::json& saved);
+    // Takes the list from the project's file again. The panels stay where they are.
+    void ReloadLayoutPresetList();
     void ShowTabContextMenu(const std::string& panelId, float x, float y, Platform::Window* window);
     // Every dockspace calls this after a rebuild, before layout, so no frame shows an Inspector tab without its lock.
     void MountInspectorTabLocks();
@@ -615,17 +655,11 @@ class EditorApplication : public Application
     // and, when play has stopped, play fullscreen and the inspector.
     void OnPlayModeStateChanged(Editor::PlayModeState state);
 
-    // Play mode presentation flags (Game View fullscreen play).
-    bool m_PlayFullscreenOnEnter = false; // controlled by top toolbar fullscreen toggle
-    bool m_PlayFullscreenActive = false;  // true while play mode has expanded layout
-    int m_PlayFullscreenFocusFrames = 0;
-    std::unique_ptr<DockNode> m_PlayPrevDockLayout; // saved dock layout for fullscreen play
     std::filesystem::path m_CurrentAssetPreviewPath;
     bool m_CurrentAssetPreviewEnabled = false;
 
     // Fullscreen helpers (implemented in EditorApplication_Fullscreen.cpp).
-    std::unique_ptr<DockNode> CloneCurrentDockLayout() const;
-    void SetDockLayoutFromClone(const DockNode* src);
+    void InitializePlayModeFullscreen();
     void EnterPlayFullscreen();
     void ExitPlayFullscreen();
     void RequestEnterPlayFullscreenAndPlay();
@@ -702,6 +736,8 @@ class EditorApplication : public Application
         double presentMs       = 0.0;
         bool sceneViewportReady = false; // a Scene View pane shows an image this frame
     };
+    void RenderWindows();
+
     // Shared per-window RenderGraph render sequence: world views → thumbnails → UI
     // composite → terminal encode → execute → present.
     // passiveUi=true skips interactive input dispatch and UI replay (used by
@@ -749,10 +785,10 @@ class EditorApplication : public Application
     // Undock a panel from the main window into a new floating window (PoC)
     void UndockToFloatingWindow(const std::string& panelId);
 
-    // Heavy UI/asset-browser refresh after project open; queued so SetProjectFolder returns quickly
-    // (avoids stalling the modal callback and nested UI work on the same stack).
+    // The end of a project switch: the startup scene, then the panels and the thumbnails. Queued so SetProjectFolder
+    // returns quickly (avoids stalling the modal callback and nested UI work on the same stack).
     void ApplyProjectFolderUiAsync(const std::filesystem::path& projectPath,
-                                   const std::filesystem::path& newAssetRoot, bool outgoingChangesDiscarded);
+                                   const std::filesystem::path& newAssetRoot);
 
     // What a project switch still needs once its asset sources have finished
     // ejecting. Unmounting the old packages and rebinding the project source
@@ -765,23 +801,28 @@ class EditorApplication : public Application
         std::filesystem::path OldAssetRoot;
         std::filesystem::path OldDbFile;
         std::filesystem::path OldCacheRoot;
-        bool OutgoingChangesDiscarded = false;
     };
 
     // The second half of SetProjectFolder: everything that may only run once
     // the project source points at the new root.
     void FinishProjectFolderSwitch(const ProjectSwitch& pending);
 
-    // The failure half: put the project source back on the old root, remount
-    // the old project's packages, and let the picker go.
+    // The failure half: put the project source back on the old root, then
+    // ReturnToOutgoingProject.
     void RollBackProjectFolderSwitch(const ProjectSwitch& pending);
 
-    // Set while a switch is between its two halves. A second request in that
-    // window would race the first over the same source, so it is refused with a
-    // log line. If the switch never completes — the only way being an eject
-    // whose loads never resolve, which the asset manager reports once after a
-    // few seconds — the flag stays set and the picker keeps its loading state:
-    // the project does not open, and nothing else in the editor stops.
+    // Remounts the old project's packages, lets the picker go, and opens the
+    // scene that the switch closed.
+    void ReturnToOutgoingProject();
+
+    // Set from the close of the first scene to ApplyProjectFolderUiAsync or
+    // ReturnToOutgoingProject. A second request in that window would race the
+    // first over the same source, so it is refused with a log line. If the
+    // switch never completes — the only way being an eject whose loads never
+    // resolve, which the asset manager reports once after a few seconds — the
+    // flag stays set and the picker keeps its loading state: the project does
+    // not open, and no scene opens and Play does not start until the editor
+    // restarts (SceneEditorController::CloseSceneForProjectSwitch).
     bool m_ProjectSwitchPending = false;
 
     // Point the native C++ hot-reload manager at a project (loads the staged SDK manifest,
@@ -803,11 +844,9 @@ class EditorApplication : public Application
 
     std::string m_LastMainWindowTitle;
     bool m_LastSaveDirty = false;
-    std::optional<std::filesystem::path> m_LastTitleScenePath;
-    // Watched separately from the path: a document with no path still has a name
-    // (an untitled scene, or the file a failed open names), and consecutive
-    // failures move only this one.
-    std::optional<std::string> m_LastTitleSceneDisplayName;
+    // The scene's path and given name, watched apart: a document with no path still has a name
+    // (an untitled scene, or the file a failed open names), and consecutive failures move only the name.
+    Editor::MainWindowTitleScene m_TitleScene;
 
     // Bottom-bar status refresh (1 Hz tick in Update): the Vulkan validation badge, which stays
     // an empty label at zero errors.
@@ -833,6 +872,11 @@ class EditorApplication : public Application
     // Implemented in EditorApplication_Boot.cpp.
     bool ShouldIdleWorldPathForProjectPicker() const;
     void SyncWorldPathForProjectPicker();
+    // The picker comes back when the person closes the notice about a project.
+    void ShowPickerAfterNotice();
+    void ShowStartupNotice();
+    std::string m_StartupNoticeTitle;
+    std::string m_StartupNoticeText; // empty: the start shows no notice
     void QueueDeferredStartupScene();
     void TryOpenDeferredStartupScene();
     bool m_WorldPathIdledForProjectPicker = false;

@@ -1,6 +1,6 @@
 ---
-title: Folder menu items
-description: Add an item to the Assets panel's folder menu from an Editor-kind package module, and report a file that it created or could not create.
+title: Folder and asset menu items
+description: Add an item to the Assets panel's folder menu or file menu from an Editor-kind package module, and report a file that it created or could not create.
 ---
 
 The Assets panel shows a menu when the user right-clicks a folder, or the empty area of the list. An Editor-kind package module can add its own items to that menu, for example a Create item for an asset type of the package. See [native C++ scripting](../scripting/native-cpp-scripting.mdx#project-layout) for package modules and their kinds.
@@ -17,7 +17,7 @@ struct EditorDirectoryMenuItemDescriptor
     std::string Path;
     int32_t Priority = 0;
     std::string Icon;
-    std::function<EditorDirectoryItemOutcome(const std::filesystem::path& folder)> Action;
+    std::function<EditorMenuItemOutcome(const std::filesystem::path& folder)> Action;
 };
 
 class EditorMenuRegistry
@@ -38,15 +38,15 @@ class EditorMenuRegistry
 
 ## Say what the item did
 
-The `Action` returns an `EditorDirectoryItemOutcome`. The outcome has no default value. Make it with one of the three functions below, so that the panel always knows what happened.
+The `Action` returns an `EditorMenuItemOutcome`. The outcome has no default value. Make it with one of the three functions below, so that the panel always knows what happened.
 
 ```cpp title="Editor/Registries/EditorMenuRegistry.h"
-class EditorDirectoryItemOutcome
+class EditorMenuItemOutcome
 {
   public:
-    static EditorDirectoryItemOutcome Created(std::filesystem::path file);
-    static EditorDirectoryItemOutcome NoFile();
-    static EditorDirectoryItemOutcome CreateFailed();
+    static EditorMenuItemOutcome Created(std::filesystem::path file);
+    static EditorMenuItemOutcome NoFile();
+    static EditorMenuItemOutcome CreateFailed();
 };
 ```
 
@@ -76,9 +76,9 @@ The `Action` gets only the folder. The editor's file-create functions and its un
 
 namespace
 {
-GameEngine::Editor::EditorDirectoryItemOutcome CreateDialogue(const std::filesystem::path& folder)
+GameEngine::Editor::EditorMenuItemOutcome CreateDialogue(const std::filesystem::path& folder)
 {
-    using GameEngine::Editor::EditorDirectoryItemOutcome;
+    using GameEngine::Editor::EditorMenuItemOutcome;
     const std::filesystem::path file = folder / "NewDialogue.dialogue";
     errno = 0;
     std::ofstream out(file, std::ios::binary | std::ios::trunc);
@@ -86,7 +86,7 @@ GameEngine::Editor::EditorDirectoryItemOutcome CreateDialogue(const std::filesys
     out << "{ \"name\": \"NewDialogue\", \"lines\": [] }\n";
     out.close();
     if (!out.fail())
-        return EditorDirectoryItemOutcome::Created(file);
+        return EditorMenuItemOutcome::Created(file);
 
     const int error = errno;
     if (opened)
@@ -99,7 +99,7 @@ GameEngine::Editor::EditorDirectoryItemOutcome CreateDialogue(const std::filesys
         "Create Dialogue: could not create \"{}\" in {}: {}. Make sure that you can write to the folder and that "
         "the disk has free space, then try again.",
         file.filename().string(), folder.string(), std::generic_category().message(error));
-    return EditorDirectoryItemOutcome::CreateFailed();
+    return EditorMenuItemOutcome::CreateFailed();
 }
 } // namespace
 
@@ -111,3 +111,30 @@ void RegisterDialogueMenuItems()
 ```
 
 Call `RegisterDialogueMenuItems` once, when the module loads. The example writes over a file with the same name; check for one first and pick another name when your item must keep it.
+
+## Asset menu items
+
+An asset menu item is an item of the Assets panel's context menu on files. Register it with `RegisterAssetMenuItem` when the module loads:
+
+```cpp
+struct EditorAssetMenuItemDescriptor
+{
+    std::string Path;     // "Item" or "Submenu/Item", as for a folder item
+    int32_t Priority = 0;
+    std::string Icon;     // an EditorIcons path, or empty
+    std::function<bool(std::span<const std::filesystem::path> files)> AppliesTo;
+    std::function<EditorMenuItemOutcome(std::span<const std::filesystem::path> files, UndoRedoService* undo)> Action;
+};
+```
+
+`files` are the selected files, or the file that the menu opened on when nothing else is selected. `AppliesTo` decides whether the item shows for those files. It runs on the UI thread each time the menu opens, so keep it cheap: look at the names and the extensions, not into the files. `Action` runs the item on the same files. `undo` is the undo history of the panel that runs the item; it can be null. The `Action` returns an `EditorMenuItemOutcome`, as a folder item does, and a failed create names the folder of the first file.
+
+When the module unloads, its asset menu items go with it, as its folder items do.
+
+```cpp title="Add Create > Flipbook from Textures for two or more textures"
+GameEngine::Editor::EditorMenuRegistry::Get().RegisterAssetMenuItem(
+    {"Create/Flipbook from Textures", 0, GameEngine::EditorIcons::kSparkles,
+     [](std::span<const std::filesystem::path> files) { return files.size() >= 2; },
+     [](std::span<const std::filesystem::path> files, GameEngine::Editor::UndoRedoService* undo)
+     { return GameEngine::Editor::EditorMenuItemOutcome::Created(WriteFlipbook(files, undo)); }});
+```

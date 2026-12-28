@@ -245,7 +245,8 @@ TEST(TooltipTemplateTests, ATemplateTooltipMountsBindsAndMeasuresBeforeItsFirstV
     EXPECT_EQ(binds, 2) << "the binder runs once each time the tooltip shows";
     const UIElement* bubble = fixture.Find("ui-tooltip");
     ASSERT_NE(bubble, nullptr);
-    EXPECT_EQ(bubble->GetChildren().size(), 3u) << "the bubble holds the hidden label and one copy of the template";
+    EXPECT_EQ(bubble->GetChildren().size(), 4u)
+        << "the bubble holds the hidden label, its arrow and one copy of the template";
 }
 
 // The tooltip hides, then shows again for the same element: the template mounts and binds again.
@@ -336,10 +337,18 @@ TEST(TooltipTemplateTests, TheBubbleAndItsTemplateTakeTheSourceDocumentsStyleshe
     EXPECT_EQ(title->GetResolvedStyle().Visual.Color, 0xFFFFD060u) << "the document's .tip-title rule";
     EXPECT_EQ(bubble->GetResolvedStyle().Visual.BackgroundColor, 0xFF2A1C10u) << "the document's .tooltip rule";
 
-    const UI::UIPrimitive* border = fixture.Manager().PeekTooltipArrowForTesting(0);
-    const UI::UIPrimitive* fill = fixture.Manager().PeekTooltipArrowForTesting(1);
-    ASSERT_NE(border, nullptr) << "no arrow emitted";
-    ASSERT_NE(fill, nullptr) << "a bordered bubble's arrow is a border triangle and a fill triangle";
-    EXPECT_EQ(border->FillColor, UI::PackFromARGB(0xFFD4A020u)) << "the arrow takes the document's border";
-    EXPECT_EQ(fill->FillColor, UI::PackFromARGB(0xFF2A1C10u)) << "the arrow takes the document's background";
+    // The bubble paints its arrow as part of its own box: the joined box has the document's colors.
+    const UI::UIPrimitive* box = nullptr;
+    for (uint16_t index = 0; const UI::UIPrimitive* primitive = fixture.Manager().PeekPrimitiveForTesting(*bubble, index);
+         ++index)
+    {
+        if ((primitive->ModeAndFlags & UI::kPrimShapePartsBit) != 0u)
+        {
+            box = primitive;
+            break;
+        }
+    }
+    ASSERT_NE(box, nullptr) << "the bubble paints no arrow";
+    EXPECT_EQ(box->BorderColor, UI::PackFromARGB(0xFFD4A020u)) << "the arrow takes the document's border";
+    EXPECT_EQ(box->FillColor, UI::PackFromARGB(0xFF2A1C10u)) << "the arrow takes the document's background";
 }

@@ -2,7 +2,7 @@
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/Pipeline/PipelineTypes.h"
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 #include "Platform/Shell.h"
 
 #include <gtest/gtest.h>
@@ -57,7 +57,7 @@ class ShadowFilterComputeTest : public ::testing::Test
 
     void SetUp() override
     {
-        m_Device = CreateVulkanDeviceFast();
+        m_Device = MakeHeadlessDevice();
         if (!m_Device)
             GTEST_SKIP() << "No Vulkan device available";
         std::ifstream input(GameEngine::Platform::GetExecutablePath().parent_path() /

@@ -7,8 +7,10 @@
 #include "Engine/Build/PackagedGameLayout.h"
 #include "Engine/Hosting/RuntimeHost.h"
 #include "EngineTestShaderSetup.h"
+#include "Platform/Window.h"
 #include "Rendering/Common/Utils.h"
 #include "Scripting/ScriptsConfig.h"
+#include "WindowOutsideEveryMonitor.h"
 
 #include <cstdint>
 #include <fstream>
@@ -51,6 +53,13 @@ RuntimeHostDesc MakeRuntimeHostTestDesc(const char* title, std::string renderPip
     desc.VSync = false;
     desc.AllowFaultInjectionFromEnvironment = true;
     desc.RenderPipeline = std::move(renderPipeline);
+    // The window shows on no monitor: it has no title bar, so macOS does not move it onto one. The monitor
+    // query can start the window system. It stops again, so the host starts it in the order of the Player.
+    desc.Decorated = false;
+    desc.HasWindowPosition = true;
+    desc.WindowX = XRightOfEveryMonitor();
+    desc.WindowY = 0;
+    Platform::Window::Terminate();
     return desc;
 }
 

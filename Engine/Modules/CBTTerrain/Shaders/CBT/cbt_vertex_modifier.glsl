@@ -60,15 +60,13 @@ vec3 CBT_DrawnCornerChainPosition(vec3 pos, vec3 sector, bool deep)
 // GE_SHARED_CBT_DRAWN_CORNER_END
 
 #if defined(CBT_DRAW_HEIGHT_CHAIN)
-// The height a planar corner at world `pos` and terrain `uv` draws at: the chain level of its distance
-// from the CBT camera, or the cached height `pos.y` where the rule asks for level 0, the chain is off
-// (scale 0: the sphere, the atlas and paged arms, the narrow heap) or the chain was built for another
-// lattice than the bound one. A pure function of (uv, pos, the frame's eye), so every facet that
-// shares the corner draws it at one height.
+// The height of a planar corner at world `pos`, terrain `uv`: the chain level of its distance from the CBT camera,
+// or the cached height `pos.y` at level 0, with no chain (lattice 0) or a chain of another lattice. A pure function
+// of (uv, pos, the frame's eye), so every facet that shares the corner draws it at one height.
 float CBT_DrawnCornerHeight(vec3 pos, vec2 uv)
 {
     CBTDrawLevelParamsData p = gCbtDrawLevel.Params;
-    if (!(p.eye.w > 0.0) || gCbtChain.Words[0] != p.lattice.x)
+    if (p.lattice.x == 0u || !(p.eye.w > 0.0) || gCbtChain.Words[0] != p.lattice.x)
         return pos.y;
     precise float d = distance(pos, p.eye.xyz);
     float lambda = CBT_ChainLevel(d, p.eye.w);
@@ -128,5 +126,17 @@ void ModifyVertex(inout VertexOutput v, inout InstanceData inst)
     // the rasterizer keeps a distance >= 0 (uv at or inside the extent).
     gl_ClipDistance[0] = gCbtDrawLevel.Params.surfaceExtent.x - uv.x;
     gl_ClipDistance[1] = gCbtDrawLevel.Params.surfaceExtent.y - uv.y;
+    // A probe face's far terrain draw clips the planar ground under the water's surface
+    // (farDraw.y = 1 at world Y farDraw.z): a face draws no ocean and cuts a water mesh at its far plane,
+    // so the cube keeps the sky's floor there.
+    float worldY = deep ? float(v.sector.y) * GE_SECTOR_SIZE + v.position.y : v.position.y;
+    bool clipsWater = gCbtDrawLevel.Params.farDraw.y > 0.0 && vd.meta.w > -0.5;
+    gl_ClipDistance[2] = clipsWater ? worldY - gCbtDrawLevel.Params.farDraw.z : 1.0;
+#endif
+#if defined(CBT_DRAW_HEIGHT_CHAIN)
+    // A reflection probe face's far terrain draw has no far plane: NDC depth farDraw.x / w is behind every other
+    // draw of the face and keeps the depth order of the far terrain.
+    if (gCbtDrawLevel.Params.farDraw.x > 0.0)
+        v.clipDepth = gCbtDrawLevel.Params.farDraw.x;
 #endif
 }

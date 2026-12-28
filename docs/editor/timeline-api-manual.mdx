@@ -28,7 +28,7 @@ flowchart TB
   subgraph Assets["Asset pipeline"]
     TF[".timeline file"]
     TA["TimelineAsset\ncompiled once per load"]
-    AWP -->|OpenTimeline / SaveCurrentTimeline| TF
+    AWP -->|OpenAnimationAssetPath / SaveCurrentTimeline| TF
     TF -->|LoadTimelineFromJson| TA
   end
 
@@ -179,7 +179,13 @@ The loader checks every field and refuses a file that it cannot read exactly. Th
 - a `schemaVersion` other than `1`, such as `1.9`;
 - a `componentCount` outside 1 to 4, or one that differs from the count of numbers in the key's `value`.
 
-The `editorOnly` object at the root belongs to the editor; the run time skips it. Keys at the same time keep the order they have in the file.
+An `editorOnly` object belongs to the editor; the run time skips it. Keys at the same time keep the order they have in the file. The editor refuses a field that it does not know there too, because its next save would drop it:
+
+| Object | Fields |
+|---|---|
+| `editorOnly` of the root | `videoTracks`: the video tracks. Each one has the form of a track with the type `video`, and `row`, its row in the window from 0, when a video track is not behind all other tracks. Without `row` it stands behind them. Its clips have no `assetType`, and they hold `linkedMediaGroupGuid` and `linkedMediaOffsetSeconds` beside their other fields |
+| `editorOnly` of a track | `syncLinkedVideo` (default `true`) and `syncMode` (`lock` \| `keepOffset`, default `lock`): how the sounds of the track follow the videos that they are linked to |
+| `editorOnly` of a clip | `linkedMediaGroupGuid`: the group that links a sound to its video. `linkedMediaOffsetSeconds`: how many seconds after the video the sound starts; negative when it starts before |
 
 #### Root
 
@@ -394,9 +400,9 @@ void TickTimeline(float deltaTimeSeconds);
 
 | Method | Description |
 |---|---|
-| `OpenTimeline(path)` | Load `.timeline` into editor model |
+| `OpenAnimationAssetPath(path)` | Open a `.timeline`, `.clipset` or `.anim` file; false when the window asks about unsaved changes first |
 | `SaveCurrentTimeline()` | Save bound timeline file |
-| `OpenClipSet(path)` / `SaveCurrentClipSet()` | Clip-set assets |
+| `SaveCurrentClipSet()` | Save bound clip-set file |
 | `SetCurrentClip(const AnimationClip*)` | Feed dope sheet / curves (single clip) |
 | `OpenAnimation(path)` / `SaveCurrentClip()` | Animation clip workflow |
 | `HasUnsavedChanges()` | Clip, timeline, or clipset dirty |
@@ -518,7 +524,7 @@ TimelineApi.SetMethodListener((entity, method, args) => { /* method track */ });
 ```
 
 :::tip[Editor → runtime serialization]
-`SaveTimelineDocumentFromCompositeModel` converts `TimeCompositeModel` to `Animation::Timeline` and writes via `SaveTimelineToJson`. Editor-only video tracks are preserved under `editorOnly.videoTracks`. Load uses `LoadTimelineFromJson` + merge.
+`SaveTimelineDocumentFromCompositeModel` converts `TimeCompositeModel` to `Animation::Timeline` and writes via `SaveTimelineToJson`. The video tracks and the links of sounds to them, which only the editor uses, are in the `editorOnly` objects. Load uses `LoadTimelineFromJson` and then reads these objects.
 :::
 
 :::caution[Remaining limitations]

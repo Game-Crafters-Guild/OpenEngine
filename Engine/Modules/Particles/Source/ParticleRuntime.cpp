@@ -1,7 +1,9 @@
 #include "Particles/ParticleRuntime.h"
 
+#include "Mathematics/Interpolation.h"
 #include "Mathematics/Matrix4x4.h"
 #include "Mathematics/Quaternion.h"
+#include "Particles/Processors/ParticleTrailProcessor.h"
 
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
@@ -75,6 +77,53 @@ bool SplitTransform(const Mathematics::Matrix4x4& transform, TransformParts& par
     return true;
 }
 
+// Whether SplitTransform splits `transform`: no axis has collapsed.
+bool CanSplit(const Mathematics::Matrix4x4& transform)
+{
+    for (int axis = 0; axis < 3; ++axis)
+        if (!(glm::length(glm::vec3(transform[axis])) >= kSmallestScale))
+            return false;
+    return true;
+}
+
+// The position `t` of the way from `previous` to `current`: a straight line for transforms that split, the blend of the
+// matrices for others. TransformBetween places the emitter and its targets with it, and a tick at rest the emitter.
+glm::vec3 TranslationBetween(const glm::mat4& previous, const glm::mat4& current, float t, bool split)
+{
+    if (split)
+        return glm::mix(glm::vec3(previous[3]), glm::vec3(current[3]), t);
+    return glm::vec3(previous[3] + (current[3] - previous[3]) * t);
+}
+
+// The transform `t` of the way from `previous` to `current`. Position moves in a straight line, rotation turns at a
+// constant rate along the shorter arc and scale changes linearly, so what spins between two frames keeps its size.
+Mathematics::Matrix4x4 TransformBetween(const Mathematics::Matrix4x4& previous, const Mathematics::Matrix4x4& current,
+                                        float t)
+{
+    TransformParts from;
+    TransformParts to;
+    if (!SplitTransform(previous, from) || !SplitTransform(current, to))
+        // A collapsed axis has no rotation to turn through: blend the matrices themselves.
+        return Mathematics::Matrix4x4(previous.GetGLM() + (current.GetGLM() - previous.GetGLM()) * t);
+    const glm::quat rotation = Mathematics::Quaternion::Slerp(from.Rotation, to.Rotation, t).GetGLM();
+    const glm::mat3 linear = glm::mat3_cast(rotation);
+    const glm::vec3 scale = glm::mix(from.Scale, to.Scale, t);
+    Mathematics::Matrix4x4 between;
+    for (int axis = 0; axis < 3; ++axis)
+        between[axis] = glm::vec4(linear[axis] * scale[axis], 0.0f);
+    between[3] = glm::vec4(TranslationBetween(previous.GetGLM(), current.GetGLM(), t, true), 1.0f);
+    return between;
+}
+
+Vector3 TranslationOf(const Mathematics::Matrix4x4& transform)
+{
+    return {transform[3].x, transform[3].y, transform[3].z};
+}
+
+// An emission that is due within this many seconds after a frame's ticks counts as due in them: it covers the
+// rounding of the emission clock over the ticks and Emit's own tolerance.
+constexpr double kRestMargin = 1e-4;
+
 // The emitter's scale in world units per emitter unit: its longest axis.
 float EmitterScale(const Mathematics::Matrix4x4& transform)
 {
@@ -119,6 +168,22 @@ bool IsFinite(const Vector3& vector)
 {
     return std::isfinite(vector.x) && std::isfinite(vector.y) && std::isfinite(vector.z);
 }
+
+// The seconds that a frame of `deltaTime` moves the emitter's clock, 0 while it is paused.
+double SimulatedSeconds(const ParticleSimulationInput& input, double deltaTime)
+{
+    const double speed = std::isfinite(input.SpeedScale) ? std::max(0.0, input.SpeedScale) : 1.0;
+    if (!std::isfinite(deltaTime) || deltaTime <= 0.0)
+        return 0.0;
+    return std::min(deltaTime * speed, kMaxFrameTime);
+}
+
+// The ticks that a frame of `seconds` runs without a fixed tick rate.
+uint32 VariableTicks(double seconds)
+{
+    return static_cast<uint32>(
+        std::clamp(std::ceil(seconds / kVariableStep), 1.0, static_cast<double>(kMaxStepsPerFrame)));
+}
 } // namespace
 
 void ParticleEventSink::Kill(uint32 index, const CollisionHit* hit)
@@ -159,8 +224,11 @@ bool ParticleRuntime::Rebind(std::shared_ptr<const CompiledParticleStack> stack)
 {
     if (!m_Stack || !stack || stack->Channels != m_Stack->Channels || stack->Phases.size() != m_Stack->Phases.size() ||
         stack->Emission.size() != m_Stack->Emission.size() || stack->HasTrails != m_Stack->HasTrails ||
-        (stack->HasTrails && stack->Trail.Points != m_Stack->Trail.Points))
+        (stack->HasTrails && stack->TrailPoints != m_Stack->TrailPoints))
         return false;
+    // Another processor may name another slot: its target starts at rest where it is.
+    m_PreviousTargets = {};
+    m_TargetFramesBefore = {};
     m_Stack = std::move(stack);
     return true;
 }
@@ -172,7 +240,7 @@ void ParticleRuntime::Configure()
     m_Channels.Configure(m_Stack ? m_Stack->Channels : 0, capacity);
     m_Scratch.Configure(capacity);
     if (m_Stack && m_Stack->HasTrails)
-        m_Trails.Configure(2 * capacity, std::clamp(m_Stack->Trail.Points, 2u, kMaxTrailPoints));
+        m_Trails.Configure(2 * capacity, std::clamp(m_Stack->TrailPoints, 2u, kMaxTrailPoints));
     else
         m_Trails.Configure(0, 0);
     m_Flags.assign(capacity, 0);
@@ -198,6 +266,7 @@ void ParticleRuntime::Configure()
 
 void ParticleRuntime::ResetState(uint32 seed)
 {
+    ++m_Revision;
     m_Channels.Clear();
     m_Trails.Clear();
     std::fill(m_Flags.begin(), m_Flags.end(), uint8{0});
@@ -238,8 +307,10 @@ void ParticleRuntime::UpdateFrame(const ParticleSimulationInput& input)
     MoveOrigin(input);
     m_Frame.SimulationOrigin = m_SimulationOrigin;
     SetFrameTransform(EmitterTransform(input));
+    SetTargets(input, 1.0);
     m_Frame.LocalSpace = input.LocalSpace;
     m_Frame.Planar = input.Planar;
+    m_Frame.LongestTick = static_cast<float>(input.FixedFps ? TickDuration(input) : kVariableStep);
     m_Frame.Seed = m_Seed;
     m_Frame.Elapsed = m_Elapsed;
     m_Collision = input.Collision;
@@ -259,6 +330,7 @@ void ParticleRuntime::MoveOrigin(const ParticleSimulationInput& input)
 {
     if (input.SimulationOrigin == m_SimulationOrigin)
         return;
+    ++m_Revision;
     const Vector3 offset = m_SimulationOrigin - input.SimulationOrigin;
     m_SimulationOrigin = input.SimulationOrigin;
     if (!input.LocalSpace)
@@ -278,6 +350,12 @@ void ParticleRuntime::MoveOrigin(const ParticleSimulationInput& input)
         request.Position = request.Position + offset;
     m_TickOrigin = m_TickOrigin + offset;
     m_PreviousTransform[3] += glm::vec4(offset.x, offset.y, offset.z, 0.0f);
+    for (auto& target : m_PreviousTargets)
+        target.Transform[3] += glm::vec4(offset.x, offset.y, offset.z, 0.0f);
+    m_FrameBefore.SimulationOrigin = m_SimulationOrigin;
+    m_FrameBefore.Origin = m_FrameBefore.Origin + offset;
+    for (auto& target : m_TargetFramesBefore)
+        target.Origin = target.Origin + offset;
 }
 
 void ParticleRuntime::SetFrameTransform(const Mathematics::Matrix4x4& transform)
@@ -296,39 +374,101 @@ void ParticleRuntime::SetFrameTransform(const Mathematics::Matrix4x4& transform)
 
 void ParticleRuntime::SetFrameBetweenFrames(const Mathematics::Matrix4x4& current, double fraction)
 {
-    const float t = static_cast<float>(std::clamp(fraction, 0.0, 1.0));
-    TransformParts from;
-    TransformParts to;
-    if (!SplitTransform(m_PreviousTransform, from) || !SplitTransform(current, to))
-    {
-        // A collapsed axis has no rotation to turn through: blend the matrices themselves.
-        const glm::mat4& previous = m_PreviousTransform.GetGLM();
-        SetFrameTransform(Mathematics::Matrix4x4(previous + (current.GetGLM() - previous) * t));
-        return;
-    }
-    // Position moves in a straight line, rotation turns at a constant rate along the shorter arc and
-    // scale changes linearly, so an emitter spinning between two frames keeps its shape's size.
-    const glm::quat rotation = Mathematics::Quaternion::Slerp(from.Rotation, to.Rotation, t).GetGLM();
-    const glm::mat3 linear = glm::mat3_cast(rotation);
-    const glm::vec3 scale = glm::mix(from.Scale, to.Scale, t);
-    const glm::vec3 translation = glm::mix(from.Translation, to.Translation, t);
-    Mathematics::Matrix4x4 between;
-    for (int axis = 0; axis < 3; ++axis)
-        between[axis] = glm::vec4(linear[axis] * scale[axis], 0.0f);
-    between[3] = glm::vec4(translation, 1.0f);
-    SetFrameTransform(between);
+    SetFrameTransform(TransformBetween(m_PreviousTransform, current, Math::Clamp01(static_cast<float>(fraction))));
 }
 
 void ParticleRuntime::RestartMotion(const ParticleSimulationInput& input)
 {
     m_PreviousTransform = EmitterTransform(input);
     m_TickOrigin = m_Frame.Origin;
+    m_HasFrameBefore = false;
+    KeepTargets(input);
+}
+
+// The entity of target slot `slot`; null for an empty slot and for one that no processor names.
+const ParticleTargetInput* ParticleRuntime::FindTarget(const ParticleSimulationInput& input, uint32 slot) const
+{
+    const bool named = (m_Stack->TargetSlots >> slot & 1u) != 0;
+    return named && slot < input.Targets.size() && input.Targets[slot].IsSet ? &input.Targets[slot] : nullptr;
+}
+
+// Places the targets `fraction` of the way from where they were in the previous frame to where they are now.
+void ParticleRuntime::SetTargets(const ParticleSimulationInput& input, double fraction)
+{
+    m_Frame.Targets = {};
+    if (m_Stack->TargetSlots == 0)
+        return;
+    const float t = Math::Clamp01(static_cast<float>(fraction));
+    for (uint32 slot = 0; slot < m_TargetFrames.size(); ++slot)
+    {
+        auto& frame = m_TargetFrames[slot];
+        const ParticleTargetInput* target = FindTarget(input, slot);
+        frame.IsSet = target != nullptr;
+        if (!target)
+            continue;
+        const auto transform = t < 1.0f && m_PreviousTargets[slot].IsSet
+                                   ? TransformBetween(m_PreviousTargets[slot].Transform, target->Transform, t)
+                                   : target->Transform;
+        for (int axis = 0; axis < 3; ++axis)
+            frame.Axis[axis] = {transform[axis].x, transform[axis].y, transform[axis].z};
+        frame.Origin = TranslationOf(transform);
+    }
+    m_Frame.Targets = m_TargetFrames;
+}
+
+// Makes this frame's targets the ones that the next frame's ticks start from.
+void ParticleRuntime::KeepTargets(const ParticleSimulationInput& input)
+{
+    if (m_Stack->TargetSlots == 0)
+        return;
+    for (uint32 slot = 0; slot < m_PreviousTargets.size(); ++slot)
+    {
+        const ParticleTargetInput* target = FindTarget(input, slot);
+        m_PreviousTargets[slot] = target ? *target : ParticleTargetInput{};
+        // A target that is gone for a frame without a tick starts at rest when it comes back.
+        if (!target)
+            m_TargetFramesBefore[slot].IsSet = false;
+    }
+}
+
+// A target that jumped has no way between its two places: the frame's ticks see it where it is now. The bound is
+// the emitter's, so an effect takes the same moves of both for jumps.
+void ParticleRuntime::RestartJumpedTargets(const ParticleSimulationInput& input)
+{
+    if (m_Stack->TargetSlots == 0)
+        return;
+    const float bound = kTeleportDistance * EmitterScale(EmitterTransform(input));
+    for (uint32 slot = 0; slot < m_PreviousTargets.size(); ++slot)
+    {
+        const ParticleTargetInput* target = FindTarget(input, slot);
+        auto& previous = m_PreviousTargets[slot];
+        if (target && previous.IsSet &&
+            (target->MotionCut || (TranslationOf(target->Transform) - TranslationOf(previous.Transform)).Length() > bound))
+        {
+            previous.IsSet = false;
+            m_TargetFramesBefore[slot].IsSet = false;
+        }
+    }
+}
+
+// Makes the tick that ends now the one that the next tick begins from.
+void ParticleRuntime::KeepTickFrame()
+{
+    m_FrameBefore = m_Frame;
+    m_FrameBefore.Targets = {};
+    if (m_Stack->TargetSlots != 0)
+    {
+        m_TargetFramesBefore = m_TargetFrames;
+        m_FrameBefore.Targets = m_TargetFramesBefore;
+    }
+    m_HasFrameBefore = true;
 }
 
 void ParticleRuntime::TrimTo(uint32 count)
 {
     if (m_Channels.Count() <= count)
         return;
+    ++m_Revision;
     if (m_Channels.Has(ParticleChannel::TrailSlot))
     {
         const auto slots = m_Channels.Get<uint32>(ParticleChannel::TrailSlot);
@@ -384,10 +524,12 @@ void ParticleRuntime::Advance(const ParticleSimulationInput& input, double delta
         // Prewarm runs in bounded chunks over the first frames instead of stalling one frame.
         ContinueSeek(input, m_Prewarm, kPrewarmTicksPerFrame, kPrewarmBudgetSeconds);
         RestartMotion(input);
+        if (!m_Prewarm.Pending)
+            StartAtPhase(input);
         return;
     }
-    const double speed = std::isfinite(input.SpeedScale) ? std::max(0.0, input.SpeedScale) : 1.0;
-    if (!std::isfinite(deltaTime) || deltaTime <= 0.0 || speed == 0.0)
+    const double scaled = SimulatedSeconds(input, deltaTime);
+    if (scaled == 0.0)
     {
         // Paused time does not pass: a move made in it is not motion, so the emitter runs again at rest
         // where it is and lays no particles along the move.
@@ -396,29 +538,28 @@ void ParticleRuntime::Advance(const ParticleSimulationInput& input, double delta
     }
     const Mathematics::Matrix4x4& current = EmitterTransform(input);
     const Vector3 previousOrigin{m_PreviousTransform[3].x, m_PreviousTransform[3].y, m_PreviousTransform[3].z};
-    // A jump no emitter makes in one frame (a pooled effect placed again, an owner that respawned) is
-    // a teleport: the frame's particles start at the new place with the emitter at rest.
-    if ((m_Frame.Origin - previousOrigin).Length() > kTeleportDistance * EmitterScale(current))
+    // A cut, or a jump no emitter makes in one frame (a pooled effect placed again, an owner that respawned),
+    // is a teleport: the frame's particles start at the new place with the emitter at rest.
+    if (input.MotionCut || (m_Frame.Origin - previousOrigin).Length() > kTeleportDistance * EmitterScale(current))
         RestartMotion(input);
+    RestartJumpedTargets(input);
     const Vector3 startOrigin{m_PreviousTransform[3].x, m_PreviousTransform[3].y, m_PreviousTransform[3].z};
     m_Frame.Velocity = (m_Frame.Origin - startOrigin) * static_cast<float>(1.0 / deltaTime);
-    const double scaled = std::min(deltaTime * speed, kMaxFrameTime);
     // Each tick sees the emitter where it was when that tick ended, between the previous frame's
     // transform and this one's, so the ticks of one frame do not share where the frame ends and a
     // moving emitter leaves the same particles at every display rate.
     if (input.FixedFps == 0u)
     {
         const double accepted = std::min(scaled, kMaxVariableFrame);
-        const auto steps = static_cast<uint32>(
-            std::clamp(std::ceil(accepted / kVariableStep), 1.0, static_cast<double>(kMaxStepsPerFrame)));
+        const uint32 steps = VariableTicks(accepted);
+        const auto dt = static_cast<float>(accepted / steps);
+        const bool rests = RestsFor(input, steps * static_cast<double>(dt));
         for (uint32 step = 0; step < steps; ++step)
-        {
-            SetFrameBetweenFrames(current, static_cast<double>(step + 1) / steps);
-            Tick(input, static_cast<float>(accepted / steps));
-        }
+            AdvanceTick(input, current, static_cast<double>(step + 1) / steps, dt, rests);
         SetFrameTransform(current);
         m_PreviousTransform = current;
-        m_StepsLastFrame = steps;
+        KeepTargets(input);
+        m_StepsLastFrame = rests ? 0u : steps;
         m_DroppedTime += scaled - accepted;
         m_Accumulator = 0.0;
         m_Interpolation = 1.0f;
@@ -426,24 +567,55 @@ void ParticleRuntime::Advance(const ParticleSimulationInput& input, double delta
     }
     const double tick = TickDuration(input);
     const double carried = m_Accumulator;
+    const double available = TicksDue(tick, scaled);
     m_Accumulator += scaled;
-    const double available = std::floor((m_Accumulator + tick * 1e-6) / tick);
     const auto steps = static_cast<uint32>(std::min(available, static_cast<double>(kMaxStepsPerFrame)));
+    const auto dt = static_cast<float>(tick);
+    const bool rests = RestsFor(input, steps * static_cast<double>(dt));
     for (uint32 step = 0; step < steps; ++step)
-    {
-        SetFrameBetweenFrames(current, (static_cast<double>(step + 1) * tick - carried) / scaled);
-        Tick(input, static_cast<float>(tick));
-    }
+        AdvanceTick(input, current, (static_cast<double>(step + 1) * tick - carried) / scaled, dt, rests);
     SetFrameTransform(current);
     m_PreviousTransform = current;
+    KeepTargets(input);
     // An emitter that does not emit lays no particles along its move, also when no tick ends the frame:
     // the next tick's particles spread from where it emits again.
     if (!input.Emitting)
         m_TickOrigin = m_Frame.Origin;
-    m_StepsLastFrame = steps;
+    m_StepsLastFrame = rests ? 0u : steps;
     m_DroppedTime += std::max(0.0, available - steps) * tick;
     m_Accumulator = std::max(0.0, m_Accumulator - available * tick);
     m_Interpolation = input.Interpolate ? static_cast<float>(std::clamp(m_Accumulator / tick, 0.0, 1.0)) : 1.0f;
+}
+
+// Moves the clock ahead by the emitter's phase after its prewarm. The time that the prewarm left over stays in the
+// clock, so the next tick comes less than one tick early and never late. Without a fixed rate, each frame ticks.
+void ParticleRuntime::StartAtPhase(const ParticleSimulationInput& input)
+{
+    if (input.FixedFps == 0u)
+        return;
+    const double tick = TickDuration(input);
+    m_Accumulator += input.TickPhase * tick;
+    m_Interpolation = input.Interpolate ? static_cast<float>(std::min(m_Accumulator / tick, 1.0)) : 1.0f;
+}
+
+// The complete fixed ticks of `tick` seconds that the clock holds after `seconds` more.
+double ParticleRuntime::TicksDue(double tick, double seconds) const
+{
+    return std::floor((m_Accumulator + seconds + tick * 1e-6) / tick);
+}
+
+uint64 ParticleRuntime::ParticleStepsDue(const ParticleSimulationInput& input, double deltaTime) const
+{
+    if (!m_Stack)
+        return 0;
+    if (m_Prewarm.Pending || (!m_Initialized && input.PrewarmSeconds > 0.0))
+        return uint64{kPrewarmTicksPerFrame} * m_Capacity;
+    const double seconds = SimulatedSeconds(input, deltaTime);
+    if (seconds == 0.0)
+        return 0;
+    const double ticks = input.FixedFps == 0u ? VariableTicks(std::min(seconds, kMaxVariableFrame))
+                                              : std::min<double>(TicksDue(TickDuration(input), seconds), kMaxStepsPerFrame);
+    return static_cast<uint64>(ticks) * std::max(m_Channels.Count(), 1u);
 }
 
 void ParticleRuntime::Step(const ParticleSimulationInput& input)
@@ -540,8 +712,72 @@ Vector3 ParticleRuntime::InterpolatedPosition(uint32 index) const
     return previous + (current - previous) * m_Interpolation;
 }
 
+// The earliest emission clock time at which an emission processor can spawn a particle or change its state, within
+// its active window; infinity when none ever does again. A processor that cannot tell is due now.
+double ParticleRuntime::NextEmissionTime()
+{
+    double next = std::numeric_limits<double>::infinity();
+    for (size_t index = 0; index < m_Stack->Emission.size(); ++index)
+    {
+        const auto& processor = m_Stack->Emission[index];
+        if (processor.Bounded && m_EmissionAge >= processor.End)
+            continue;
+        ParticleEmissionContext context;
+        context.Parameters = processor.Parameters;
+        context.Begin = processor.Bounded ? std::max(m_EmissionAge, static_cast<double>(processor.Start)) : m_EmissionAge;
+        context.State = m_EmissionState.data() + index * kEmissionStateSlots;
+        context.Seed = m_Seed;
+        context.ProcessorId = processor.Id;
+        context.EmitterSpeed = m_Frame.Velocity.Length();
+        const double time = processor.Descriptor->NextEmission ? processor.Descriptor->NextEmission(context) : context.Begin;
+        // A time that is not a number comes from a faulty processor: it counts as due now, so the emitter stays awake.
+        if (std::isnan(time))
+            return m_EmissionAge;
+        // Emit sees a window that ends at End, and its own tolerance can reach past it.
+        if (processor.Bounded && time > processor.End + kRestMargin)
+            continue;
+        next = std::min(next, time);
+    }
+    return next;
+}
+
+// Whether the frame's ticks, `span` seconds of them, have nothing to do: no particle or trail lives, no spawn waits,
+// and no emission falls due. Such ticks change nothing but the clocks.
+bool ParticleRuntime::RestsFor(const ParticleSimulationInput& input, double span)
+{
+    if (m_Channels.Count() > 0 || m_Trails.ActiveCount() > 0 || !m_Requests.empty())
+        return false;
+    return !input.Emitting || NextEmissionTime() > m_EmissionAge + span + kRestMargin;
+}
+
+// Runs one tick that ends `fraction` of the way from the previous frame's transform to `current`. A tick at rest
+// moves only what the tick would move with nothing to simulate: the clocks, the place emission spreads from, and
+// the game events, which reach no particle.
+void ParticleRuntime::AdvanceTick(const ParticleSimulationInput& input, const Mathematics::Matrix4x4& current,
+                                  double fraction, float dt, bool rests)
+{
+    if (!rests)
+    {
+        SetFrameBetweenFrames(current, fraction);
+        SetTargets(input, fraction);
+        Tick(input, dt);
+        return;
+    }
+    const float t = Math::Clamp01(static_cast<float>(fraction));
+    const bool split = CanSplit(m_PreviousTransform) && CanSplit(current);
+    const glm::vec3 origin = TranslationBetween(m_PreviousTransform.GetGLM(), current.GetGLM(), t, split);
+    m_LastTickSeconds = dt;
+    m_Frame.Elapsed = m_Elapsed;
+    m_ExternalEvents.clear();
+    if (input.Emitting)
+        m_EmissionAge += dt;
+    m_TickOrigin = {origin.x, origin.y, origin.z};
+    m_Elapsed += dt;
+}
+
 void ParticleRuntime::Tick(const ParticleSimulationInput& input, float dt)
 {
+    ++m_Revision;
     m_LastTickSeconds = dt;
     m_Frame.Elapsed = m_Elapsed;
     SnapshotPrevious();
@@ -559,16 +795,23 @@ void ParticleRuntime::Tick(const ParticleSimulationInput& input, float dt)
     Integrate(dt);
     RunUpdate(ParticleUpdateOrder::AfterIntegration, dt);
     ResolveTransitions();
-    ProcessMotionRules(dt);
-    ResolveTransitions();
-    ProcessAgeRules();
-    ResolveTransitions();
+    if (m_Stack->HasMotionRules)
+    {
+        ProcessMotionRules(dt);
+        ResolveTransitions();
+    }
+    if (m_Stack->HasAgeRules)
+    {
+        ProcessAgeRules();
+        ResolveTransitions();
+    }
     ProcessDeaths();
     Compact();
     Spawn(input, dt);
     m_TickOrigin = m_Frame.Origin;
     m_Elapsed += dt;
     m_Trails.Expire(m_Elapsed);
+    KeepTickFrame();
 }
 
 void ParticleRuntime::SnapshotPrevious()
@@ -632,6 +875,7 @@ void ParticleRuntime::RunProcessors(std::span<const CompiledProcessor> processor
         ParticleProcessorContext context{.Channels = m_Channels,
                                          .Particles = particles,
                                          .Emitter = m_Frame,
+                                         .EmitterBefore = m_HasFrameBefore && dt > 0.0f ? &m_FrameBefore : nullptr,
                                          .DeltaTime = dt,
                                          .ProcessorId = processor.Id,
                                          .ProcessorOrdinal = processor.Ordinal,
@@ -707,12 +951,6 @@ void ParticleRuntime::ProcessExternalEvents()
 
 void ParticleRuntime::ProcessMotionRules(float dt)
 {
-    bool anyRules = false;
-    for (const auto& phase : m_Stack->Phases)
-        anyRules |= !phase.RulesFor(ParticleEventTrigger::Distance).empty() ||
-                    !phase.RulesFor(ParticleEventTrigger::Interval).empty();
-    if (!anyRules)
-        return;
     const uint32 count = m_Channels.Count();
     const auto phaseOf = m_Channels.Phases();
     const auto positions = m_Channels.Positions();

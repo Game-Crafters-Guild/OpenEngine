@@ -19,6 +19,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -196,10 +197,86 @@ TEST_F(DDGIUberMaterialBakeTest, UndeclaredSurfaceReadsTheLegacyLanes)
     EXPECT_EQ(GameEngine::Rendering::LegacyLaneByteOffset(*lane), 0u);
 }
 
+// The software lane's emitter-proxy shadow walk passes a triangle whose record has Transmission set. A glass
+// material (the Transmission keyword) sets it; the same surface without the keyword is the opaque control.
+TEST_F(DDGIUberMaterialBakeTest, AGlassMaterialBakesTransmissionAndAnOpaqueOneDoesNot)
+{
+    MaterialDocument doc{};
+    doc.schemaVersion = 3;
+    doc.materialName = "Glass";
+    doc.lightingModel = "StandardPBR";
+    doc.surfaceShader = "Surfaces/standard_pbr.glsl";
+    doc.properties["enableTransmission"] = true;
+    Material* glass = m_Registry.Register(GUID::Generate(), doc);
+    ASSERT_NE(glass, nullptr);
+    ASSERT_TRUE(IsTransmissiveMaterial(*glass));
+    Material* opaque = Register("Surfaces/standard_pbr.glsl");
+    ASSERT_NE(opaque, nullptr);
+    ASSERT_FALSE(IsTransmissiveMaterial(*opaque));
+
+    EXPECT_FLOAT_EQ(BakeUberMaterial(glass, nullptr).Transmission, 1.0f);
+    EXPECT_FLOAT_EQ(BakeUberMaterial(opaque, nullptr).Transmission, 0.0f);
+}
+
+TEST_F(DDGIUberMaterialBakeTest, UndeclaredSurfaceWithDeclaringVertexModifierReadsLegacyLanes)
+{
+    const auto table = std::make_shared<const ShaderPropertyTable>(BuildShaderPropertyTable(
+        {ShaderPropertySource{"", "Surfaces/standard_pbr.glsl", ShaderPropertyOrigin::Surface},
+         ShaderPropertySource{"// @property bool enabled default=false\n"
+                              "// @property float amount default=0\n"
+                              "// @property vec3 direction default=1,0,0\n",
+                              "wind_mod.glsl", ShaderPropertyOrigin::VertexModifier}}));
+    ASSERT_FALSE(table->Rejected()) << table->Errors.front().Message;
+
+    Material* mat = Register("Surfaces/standard_pbr.glsl");
+    ASSERT_NE(mat, nullptr);
+    SetVector(*mat, "baseColor", {0.1f, 0.2f, 0.3f, 0.4f});
+    mat->SetFloat(HashStringId("metallic"), 0.6f);
+    mat->SetFloat(HashStringId("roughness"), 0.7f);
+    SetVector(*mat, "emissive", {1.0f, 0.5f, 0.25f});
+    mat->SetFloat(HashStringId("emissionLuminance"), 203.0f);
+    mat->SetDeclaredProperties(table);
+
+    const SceneBvh::UberMaterial baked = BakeUberMaterial(mat, nullptr);
+    EXPECT_FLOAT_EQ(baked.BaseColorR, 0.1f);
+    EXPECT_FLOAT_EQ(baked.BaseColorG, 0.2f);
+    EXPECT_FLOAT_EQ(baked.BaseColorB, 0.3f);
+    EXPECT_FLOAT_EQ(baked.Opacity, 0.4f);
+    EXPECT_FLOAT_EQ(baked.Metalness, 0.6f);
+    EXPECT_FLOAT_EQ(baked.Roughness, 0.7f);
+
+    const DDGIEmissive expected = ComputeDDGIEmissive(ColorLinear(1.0f, 0.5f, 0.25f), 203.0f);
+    EXPECT_FLOAT_EQ(baked.EmissiveR, expected.Color.r);
+}
+
 TEST_F(DDGIUberMaterialBakeTest, NullMaterialBakesTheNeutralRecord)
 {
     const SceneBvh::UberMaterial baked = BakeUberMaterial(nullptr, nullptr);
     const SceneBvh::UberMaterial neutral{};
     EXPECT_EQ(0, std::memcmp(&baked, &neutral, sizeof(baked)))
         << "a null material must bake the default record, not a read through null";
+}
+
+// The software lane reads the albedo uv rows as row 0 = [18], [26], [20] and row 1 = [27], [19], [21]
+// (ddgi_trace_sw.comp) and applies them as GE_TransformUV does in the main pass. No device: the bake
+// reads only the material's CPU state.
+TEST(DDGIUberMaterialPack, ATurnedScaledMovedUvTransformBakesTheRowsTheSoftwareTraceReads)
+{
+    // Turned 90 degrees, scaled 2 x 3 and moved: u' = 3 v + 0.25, v' = -2 u + 0.5.
+    Material material = Material::TestFactory::Create(GUID::Generate(), "TurnedUv", 0u);
+    material.SetTextureTransform(TextureSlot::kAlbedo,
+                                 std::array<float, 8>{0.0f, 3.0f, 0.25f, 0.0f, -2.0f, 0.0f, 0.5f, 0.0f});
+
+    const SceneBvh::UberMaterial baked = BakeUberMaterial(&material, nullptr);
+    std::array<float, SceneBvh::kUberMaterialStrideFloats> record{};
+    std::memcpy(record.data(), &baked, sizeof(baked));
+    const std::array<float, 3> row0{record[18], record[26], record[20]};
+    const std::array<float, 3> row1{record[27], record[19], record[21]};
+    const auto transformU = [&](float u, float v) { return row0[0] * u + row0[1] * v + row0[2]; };
+    const auto transformV = [&](float u, float v) { return row1[0] * u + row1[1] * v + row1[2]; };
+
+    EXPECT_FLOAT_EQ(transformU(1.0f, 0.0f), 0.25f) << "corner (1, 0)";
+    EXPECT_FLOAT_EQ(transformV(1.0f, 0.0f), -1.5f) << "corner (1, 0)";
+    EXPECT_FLOAT_EQ(transformU(0.0f, 1.0f), 3.25f) << "corner (0, 1)";
+    EXPECT_FLOAT_EQ(transformV(0.0f, 1.0f), 0.5f) << "corner (0, 1)";
 }

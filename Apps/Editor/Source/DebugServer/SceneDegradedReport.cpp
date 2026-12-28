@@ -1,5 +1,7 @@
 #include "SceneDegradedReport.h"
 
+#include "Types/PathUtils.h"
+
 #include <algorithm>
 #include <cstddef>
 #include <utility>
@@ -27,14 +29,14 @@ nlohmann::json BuildSceneDegradedReport(const std::optional<SceneLoadDegraded>& 
                                            {"component", skip.component},
                                            {"field", skip.field},
                                            {"message", skip.message},
-                                           {"file", skip.file.string()},
+                                           {"file", PathToNativeUtf8(skip.file)},
                                            {"line", skip.line},
                                            {"preserved", skip.preserved}});
         }
     }
 
     return nlohmann::json{
-        {"path", atLoad->DocumentPath.string()},
+        {"path", PathToNativeUtf8(atLoad->DocumentPath)},
         {"loadTimeCount", atLoad->SkippedCount()},
         {"outstandingCount", outstanding.has_value() ? outstanding->SkippedCount() : std::size_t{0}},
         {"droppedCount", outstanding.has_value() ? outstanding->DroppedCount() : std::size_t{0}},

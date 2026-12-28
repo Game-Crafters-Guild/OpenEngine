@@ -3,6 +3,7 @@
 #include "Input/InputSystem.h"
 #include "Input/KeyCodes.h"
 #include "Mathematics/VectorPrinting.h"
+#include "Platform/KeyStroke.h"
 
 #include <gtest/gtest.h>
 
@@ -12,6 +13,7 @@
 
 using namespace GameEngine::Input;
 using GameEngine::Mathematics::Vector2;
+using GameEngine::Platform::KeyStroke;
 
 namespace
 {
@@ -1111,6 +1113,21 @@ TEST(InputSystemTests, ProducesTextInputCoversEveryCharacterProducingKey)
     EXPECT_FALSE(ProducesTextInput(kKeyCode_LeftShift));
 }
 
+TEST(InputSystemTests, CtrlWithAltIsHeldButIsNoShortcut)
+{
+    EXPECT_TRUE(IsPrimaryShortcutModifier(kModControl));
+    EXPECT_TRUE(IsPrimaryShortcutModifier(kModControl | kModShift));
+    EXPECT_TRUE(IsPrimaryShortcutModifier(kModSuper | kModAlt)) << "Command with Option is a shortcut on macOS";
+    EXPECT_FALSE(IsPrimaryShortcutModifier(kModAlt));
+    // AltGr on Windows.
+    EXPECT_FALSE(IsPrimaryShortcutModifier(kModControl | kModAlt));
+    EXPECT_FALSE(IsPrimaryShortcutModifier(kModControl | kModAlt | kModShift));
+
+    // The pan of the Scene View is a drag with both.
+    EXPECT_TRUE(IsPrimaryModifierHeld(kModControl | kModAlt));
+    EXPECT_FALSE(IsPrimaryModifierHeld(kModAlt | kModShift));
+}
+
 TEST(InputSystemTests, ComposesTextInputSplitsAltChordsByPlatform)
 {
     // A plain or shifted keystroke composes on every platform; a
@@ -1135,6 +1152,16 @@ TEST(InputSystemTests, ComposesTextInputSplitsAltChordsByPlatform)
     EXPECT_FALSE(ComposesTextInput(kKeyCode_F, kModAlt));
     EXPECT_FALSE(ComposesTextInput(kKeyCode_F, kModAlt | kModShift));
 #endif
+
+    // AltGr types letters, and arrives as Ctrl with Alt on Windows and in its browsers only.
+#if defined(_WIN32) || defined(__EMSCRIPTEN__)
+    constexpr bool kCtrlWithAltComposes = true;
+#else
+    constexpr bool kCtrlWithAltComposes = false;
+#endif
+    EXPECT_EQ(ComposesTextInput(kKeyCode_S, kModControl | kModAlt), kCtrlWithAltComposes);
+    EXPECT_EQ(ComposesTextInput(kKeyCode_S, kModControl | kModAlt | kModShift), kCtrlWithAltComposes);
+    EXPECT_FALSE(ComposesTextInput(kKeyCode_Left, kModControl | kModAlt));
 }
 
 // --- Gameplay-sink claims ---------------------------------------------------
@@ -1530,6 +1557,50 @@ TEST(InputSystemTests, HostReservedKeysFollowTheFlaggedActionsCurrentBindings)
 
     input.SetContextEnabled(kTestContext, false);
     EXPECT_FALSE(input.IsHostReservedKey(kKeyB, kModAlt));
+}
+
+// On a German keyboard the key at the place Y prints Z, and the key at the place Z prints Y. A binding with Ctrl is the
+// printed letter for the action, the reservation and the claim alike.
+TEST(InputSystemTests, ABindingWithControlNamesThePrintedKeyAndABareOneThePlace)
+{
+    constexpr KeyStroke kPrintedZ{kKeyCode_Y, kKeyCode_Z};
+    constexpr KeyStroke kPrintedY{kKeyCode_Z, kKeyCode_Y};
+    InputSystem input{SinkRole::Gameplay};
+    ActionBinding ctrlZ{DeviceType::Keyboard, kKeyCode_Z, 1.0f};
+    ctrlZ.requiredMods = ModifierFlags::Control;
+    ActionBinding bareZ{DeviceType::Keyboard, kKeyCode_Z, 1.0f};
+    bareZ.forbiddenMods = ModifierFlags::Control;
+    ActionBinding ctrlAltZ{DeviceType::Keyboard, kKeyCode_Z, 1.0f};
+    ctrlAltZ.requiredMods = ModifierFlags::Control | ModifierFlags::Alt;
+    input.RegisterAction(kTestContext, {kTestAction, {ctrlZ}, false, /*hostReserved=*/true});
+    input.RegisterAction(kTestContext, {kPlainAction, {bareZ, ctrlAltZ}, false});
+    input.PushContext(kTestContext);
+
+    EXPECT_FALSE(input.IsHostReservedKey(kPrintedY, kModControl));
+    EXPECT_FALSE(input.OnKey(kPrintedY, kKeyActionPress, kModControl)) << "no binding names Ctrl+Y";
+    EXPECT_TRUE(input.IsHostReservedKey(kPrintedZ, kModControl));
+    EXPECT_TRUE(input.OnKey(kPrintedZ, kKeyActionPress, kModControl));
+    input.Update(0.016f);
+    EXPECT_TRUE(input.WasActionTriggered(kTestAction));
+    EXPECT_FALSE(input.WasActionTriggered(kPlainAction));
+    EXPECT_TRUE(input.IsKeyDown(kKeyCode_Y)) << "a held key is a place";
+    EXPECT_FALSE(input.IsKeyDown(kKeyCode_Z));
+    input.OnKey(kPrintedZ, kKeyActionRelease, kModControl);
+    input.Update(0.016f);
+    EXPECT_TRUE(input.GetActionState(kTestAction).justReleased);
+
+    EXPECT_TRUE(input.OnKey(kPrintedY, kKeyActionPress, 0));
+    input.Update(0.016f);
+    EXPECT_TRUE(input.WasActionTriggered(kPlainAction));
+    EXPECT_FALSE(input.WasActionTriggered(kTestAction));
+    input.OnKey(kPrintedY, kKeyActionRelease, 0);
+    input.Update(0.016f);
+
+    // AltGr arrives as Ctrl with Alt and types letters.
+    EXPECT_TRUE(input.OnKey(kPrintedY, kKeyActionPress, kModControl | kModAlt));
+    input.Update(0.016f);
+    EXPECT_TRUE(input.WasActionTriggered(kPlainAction)) << "Ctrl with Alt names a place";
+    EXPECT_FALSE(input.WasActionTriggered(kTestAction));
 }
 
 TEST(InputSystemTests, KeyBindingQueryDoesNotClaimInputOrMutateActionState)
@@ -2012,6 +2083,222 @@ TEST(InputSystemTests, ResetStateForgetsEveryPad)
     EXPECT_FALSE(input.IsGamepadConnected(kFirstPad));
     EXPECT_FALSE(input.IsGamepadConnected(kSecondPad));
     EXPECT_FLOAT_EQ(input.GetGamepadAxis(kFirstPad, GamepadAxis::LeftX), 0.0f);
+}
+
+namespace
+{
+
+constexpr ActionId kKeyOrPadAction = HashInput("KeyOrPadAction");
+
+// The three button answers of one action, compared as one value so a failure
+// prints all of them.
+struct ActionEdges
+{
+    bool pressed = false;
+    bool justPressed = false;
+    bool justReleased = false;
+
+    bool operator==(const ActionEdges&) const = default;
+};
+
+void PrintTo(const ActionEdges& edges, std::ostream* out)
+{
+    *out << "{pressed=" << edges.pressed << " justPressed=" << edges.justPressed
+         << " justReleased=" << edges.justReleased << "}";
+}
+
+constexpr ActionEdges kIdle{false, false, false};
+constexpr ActionEdges kPress{true, true, false};
+constexpr ActionEdges kHold{true, false, false};
+constexpr ActionEdges kRelease{false, false, true};
+
+// Ends the frame and reads the action as a game does after it.
+ActionEdges EdgesAfterUpdate(InputSystem& input, ActionId action = kPadAction)
+{
+    input.Update(0.016f);
+    const ActionState state = input.GetActionState(action);
+    return {state.pressed, state.justPressed, state.justReleased};
+}
+
+// Binds A of the first pad to kPadAction, as BindGamepadButton does.
+void BindPadA(InputSystem& input, ActionId action = kPadAction)
+{
+    input.BindKey(kPadContext, action, {DeviceType::Gamepad, Code(GamepadButton::A), 1.0f});
+    input.PushContext(kPadContext);
+}
+
+// Routes one poll into `input` as Application::RouteGamepadPoll does.
+void RoutePoll(GamepadEdgeTracker& tracker, InputSystem& input, const GamepadFrame& frame)
+{
+    tracker.Report(
+        frame,
+        [&input](int slot, const float* axes, int axisCount, bool connected)
+        { input.OnGamepadState(slot, axes, axisCount, connected); },
+        [&input](int slot, GamepadButton button, bool down) { input.OnGamepadButton(slot, Code(button), down); });
+}
+
+} // namespace
+
+TEST(InputSystemTests, GamepadActionReportsPressHoldAndReleaseOnceEach)
+{
+    InputSystem input;
+    BindPadA(input);
+    GamepadEdgeTracker tracker;
+    RoutePoll(tracker, input, PadFrame(kFirstPad));
+    ASSERT_EQ(EdgesAfterUpdate(input), kIdle);
+
+    RoutePoll(tracker, input, PadFrame(kFirstPad, {GamepadButton::A}));
+    EXPECT_EQ(EdgesAfterUpdate(input), kPress);
+    EXPECT_TRUE(input.WasActionTriggered(kPadAction));
+
+    RoutePoll(tracker, input, PadFrame(kFirstPad, {GamepadButton::A}));
+    EXPECT_EQ(EdgesAfterUpdate(input), kHold);
+
+    RoutePoll(tracker, input, PadFrame(kFirstPad));
+    EXPECT_EQ(EdgesAfterUpdate(input), kRelease);
+
+    RoutePoll(tracker, input, PadFrame(kFirstPad));
+    EXPECT_EQ(EdgesAfterUpdate(input), kIdle);
+}
+
+TEST(InputSystemTests, GamepadPressAndReleaseInOneFrameReportBothEdges)
+{
+    InputSystem input;
+    BindPadA(input);
+    const float axes[kGamepadAxisCount] = {};
+    input.OnGamepadState(kFirstPad, axes, kGamepadAxisCount, /*connected=*/true);
+
+    // OnGamepadButton can take both halves of a tap before one Update. Both edges
+    // stand, as for a key.
+    input.OnGamepadButton(kFirstPad, Code(GamepadButton::A), /*down=*/true);
+    input.OnGamepadButton(kFirstPad, Code(GamepadButton::A), /*down=*/false);
+    EXPECT_EQ(EdgesAfterUpdate(input), (ActionEdges{false, true, true}));
+    EXPECT_EQ(EdgesAfterUpdate(input), kIdle);
+}
+
+// The rule is the one two keys of an action follow: each binding reports its own
+// edges and the hold is any binding held. So a second binding that goes down
+// while the first is held presses the action again, and one that comes up
+// releases it while the action stays held.
+TEST(InputSystemTests, KeyAndGamepadBindingsOfOneActionEachReportTheirOwnEdges)
+{
+    InputSystem input;
+    input.BindKey(kPadContext, kKeyOrPadAction, {DeviceType::Keyboard, kKeyA, 1.0f});
+    BindPadA(input, kKeyOrPadAction);
+    const float axes[kGamepadAxisCount] = {};
+    input.OnGamepadState(kFirstPad, axes, kGamepadAxisCount, /*connected=*/true);
+
+    input.OnKey(kKeyA, kKeyActionPress, /*mods=*/0);
+    EXPECT_EQ(EdgesAfterUpdate(input, kKeyOrPadAction), kPress);
+    input.OnGamepadButton(kFirstPad, Code(GamepadButton::A), /*down=*/true);
+    EXPECT_EQ(EdgesAfterUpdate(input, kKeyOrPadAction), kPress) << "the pad goes down while the key is held";
+    input.OnGamepadButton(kFirstPad, Code(GamepadButton::A), /*down=*/false);
+    EXPECT_EQ(EdgesAfterUpdate(input, kKeyOrPadAction), (ActionEdges{true, false, true}))
+        << "the pad comes up while the key is held";
+
+    input.OnKey(kKeyA, kKeyActionRelease, /*mods=*/0);
+    input.OnGamepadButton(kFirstPad, Code(GamepadButton::A), /*down=*/true);
+    EXPECT_EQ(EdgesAfterUpdate(input, kKeyOrPadAction), (ActionEdges{true, true, true}))
+        << "the key comes up as the pad goes down";
+    input.OnKey(kKeyA, kKeyActionPress, /*mods=*/0);
+    EXPECT_EQ(EdgesAfterUpdate(input, kKeyOrPadAction), kPress) << "the key goes down while the pad is held";
+    input.OnKey(kKeyA, kKeyActionRelease, /*mods=*/0);
+    EXPECT_EQ(EdgesAfterUpdate(input, kKeyOrPadAction), (ActionEdges{true, false, true}))
+        << "the key comes up while the pad is held";
+}
+
+TEST(InputSystemTests, GamepadLeavingWhileHeldReleasesTheActionOnce)
+{
+    InputSystem input;
+    BindPadA(input);
+    GamepadEdgeTracker tracker;
+    RoutePoll(tracker, input, PadFrame(kFirstPad));
+    RoutePoll(tracker, input, PadFrame(kFirstPad, {GamepadButton::A}));
+    ASSERT_EQ(EdgesAfterUpdate(input), kPress);
+
+    // The poll releases A and then reports the slot empty, both before Update:
+    // the release still reaches the action though the pad is gone.
+    RoutePoll(tracker, input, GamepadFrame{});
+    EXPECT_EQ(EdgesAfterUpdate(input), kRelease);
+    RoutePoll(tracker, input, GamepadFrame{});
+    EXPECT_EQ(EdgesAfterUpdate(input), kIdle);
+}
+
+TEST(InputSystemTests, GamepadReconnectingPressesTheActionOnlyForANewPress)
+{
+    InputSystem input;
+    BindPadA(input);
+    GamepadEdgeTracker tracker;
+    RoutePoll(tracker, input, PadFrame(kFirstPad));
+    RoutePoll(tracker, input, GamepadFrame{});
+    ASSERT_EQ(EdgesAfterUpdate(input), kIdle);
+
+    // The pad comes back with A already down: nothing pressed it here.
+    RoutePoll(tracker, input, PadFrame(kFirstPad, {GamepadButton::A}));
+    EXPECT_EQ(EdgesAfterUpdate(input), kIdle);
+    RoutePoll(tracker, input, PadFrame(kFirstPad));
+    EXPECT_EQ(EdgesAfterUpdate(input), kIdle) << "the release of a hold the sink never took is no edge";
+
+    RoutePoll(tracker, input, PadFrame(kFirstPad, {GamepadButton::A}));
+    EXPECT_EQ(EdgesAfterUpdate(input), kPress);
+}
+
+TEST(InputSystemTests, FocusLossReleasesAHeldGamepadActionOnceAndTheHoldIsNotPressedAgain)
+{
+    InputSystem input;
+    BindPadA(input);
+    GamepadEdgeTracker tracker;
+    RoutePoll(tracker, input, PadFrame(kFirstPad));
+    RoutePoll(tracker, input, PadFrame(kFirstPad, {GamepadButton::A}));
+    ASSERT_EQ(EdgesAfterUpdate(input), kPress);
+
+    input.OnWindowFocus(false);
+    EXPECT_EQ(EdgesAfterUpdate(input), kRelease) << "the reset releases A as it releases a held key";
+
+    // The player still holds A across the reset and lets go later.
+    RoutePoll(tracker, input, PadFrame(kFirstPad, {GamepadButton::A}));
+    EXPECT_EQ(EdgesAfterUpdate(input), kIdle);
+    RoutePoll(tracker, input, PadFrame(kFirstPad));
+    EXPECT_EQ(EdgesAfterUpdate(input), kIdle);
+}
+
+TEST(InputSystemTests, PausedGameplaySinkReleasesAHeldGamepadActionAndTakesNoNewPress)
+{
+    InputSystem input{SinkRole::Gameplay};
+    BindPadA(input);
+    const float axes[kGamepadAxisCount] = {};
+    input.OnGamepadState(kFirstPad, axes, kGamepadAxisCount, /*connected=*/true);
+    ASSERT_TRUE(input.OnGamepadButton(kFirstPad, Code(GamepadButton::A), /*down=*/true));
+    ASSERT_EQ(EdgesAfterUpdate(input), kPress);
+
+    input.SetClaimsSuspended(true);
+    input.OnGamepadButton(kFirstPad, Code(GamepadButton::A), /*down=*/false);
+    EXPECT_EQ(EdgesAfterUpdate(input), kRelease);
+    EXPECT_FALSE(input.OnGamepadButton(kFirstPad, Code(GamepadButton::A), /*down=*/true));
+    EXPECT_EQ(EdgesAfterUpdate(input), kIdle);
+}
+
+TEST(InputSystemTests, ChordedGamepadPressIsJudgedByTheModifiersHeldAtThePress)
+{
+    InputSystem input;
+    ActionBinding shiftA{DeviceType::Gamepad, Code(GamepadButton::A), 1.0f};
+    shiftA.requiredMods = ModifierFlags::Shift;
+    input.BindKey(kPadContext, kPadAction, shiftA);
+    input.PushContext(kPadContext);
+    const float axes[kGamepadAxisCount] = {};
+    input.OnGamepadState(kFirstPad, axes, kGamepadAxisCount, /*connected=*/true);
+
+    // Shift leaves before the frame is read: the press keeps its chord, the hold
+    // does not, as for a chorded mouse button.
+    input.OnKey(kKeyCode_LeftShift, kKeyActionPress, kModShift);
+    input.OnGamepadButton(kFirstPad, Code(GamepadButton::A), /*down=*/true);
+    input.OnKey(kKeyCode_LeftShift, kKeyActionRelease, /*mods=*/0);
+    EXPECT_EQ(EdgesAfterUpdate(input), (ActionEdges{false, true, false}));
+    input.OnGamepadButton(kFirstPad, Code(GamepadButton::A), /*down=*/false);
+    EXPECT_EQ(EdgesAfterUpdate(input), kRelease);
+
+    input.OnGamepadButton(kFirstPad, Code(GamepadButton::A), /*down=*/true);
+    EXPECT_EQ(EdgesAfterUpdate(input), kIdle) << "a press without Shift is not the chord";
 }
 
 // The movement a frame reads is what arrived before its Update, and it stays the

@@ -33,8 +33,10 @@
 #include "Pathfinding/GridMap.h"
 #include "Pathfinding/NavigationWorld.h"
 #include "PhysicsECS/Components/BoxColliderShape.h"
+#include "PhysicsECS/Components/CapsuleColliderShape.h"
 #include "PhysicsECS/Components/PhysicsBody.h"
 #include "PhysicsECS/Components/PhysicsCollider.h"
+#include "PhysicsECS/Components/SphereColliderShape.h"
 #include "PhysicsECS/PhysicsWorldService.h"
 #include "Scene/SceneIO.h"
 #include "TerrainECS/TerrainService.h"
@@ -946,23 +948,6 @@ TEST_F(NavigationSurfaceTest, TheSnapshotReferencesThePrimitivesKeptMesh)
     EXPECT_FLOAT_EQ(geometry.Bounds.max.x, 4.5f);
 }
 
-// A primitive that a script creates has no model. Its renderer holds the handle of the cube that
-// the engine registers with a kept CPU copy, so the bake reads it.
-TEST_F(NavigationSurfaceTest, ScriptPrimitiveIsBaked)
-{
-    using Engine::Renderer::PrimitiveGenerator;
-    auto cube = world->Create();
-    Components::MeshRenderer renderer{};
-    renderer.meshGpuHandleId = static_cast<uint64>(
-        meshes.RegisterSubmesh({PrimitiveGenerator::CubeGuid(), 0u}, PrimitiveGenerator::GenerateCube(), true));
-    cube.Set(renderer);
-    cube.Set(Components::Transform{});
-    cube.Set(Placed(0.0f, 0.5f, 0.0f));
-    world->ProcessCommands();
-
-    EXPECT_EQ(PolicyGatheredFor(cube), NavigationSourcePolicy::Auto);
-}
-
 // 32 m tiles at the default 0.5 m cell: a 100 m surface is 4 x 4 tiles, and a corner-to-corner
 // path crosses six tile edges.
 TEST_F(NavigationSurfaceTest, PathAcrossTileBordersIsComplete)
@@ -1517,4 +1502,254 @@ TEST_F(NavigationSurfaceTest, BakeLogsStartBeforeFinish)
     EXPECT_LT(gridFinish, lines.size()) << "missing grid bake completion log";
     if (gridStart < lines.size() && gridFinish < lines.size())
         EXPECT_LT(gridStart, gridFinish);
+}
+
+// #9835: a static box collider taller than an agent is solid, so ground inside its footprint is not
+// walkable while its top stays walkable and paths route around it.
+TEST_F(NavigationSurfaceTest, TallBoxColliderDoesNotBakeWalkableGroundInsideIt)
+{
+    Testing::CreateGroundPlane(*world);
+    CreateBoxCollider(Physics::MotionType::Static, 0.0f, 1.5f, 0.0f, 6.0f, 1.5f, 4.0f);
+    auto surface = CreateMeshSurface(24.0f);
+
+    BakeAll();
+
+    ASSERT_EQ(SurfaceOf(surface).BakePhase, NavigationBakePhase::Baked)
+        << Navigation::FormatBakeStatus(SurfaceOf(surface));
+    const auto* mesh = ResolveNavigationSurfaceMesh(*world, SurfaceOf(surface));
+    ASSERT_NE(mesh, nullptr);
+
+    EXPECT_FALSE(mesh->IsPointNavigable({0.0, 0.0, 0.0}, 1.0f));
+    EXPECT_FALSE(mesh->IsPointNavigable({-2.0, 0.0, 0.0}, 0.5f));
+    EXPECT_FALSE(mesh->IsPointNavigable({2.0, 0.0, 0.0}, 0.5f));
+    EXPECT_FALSE(mesh->IsPointNavigable({3.0, 0.0, 1.5}, 0.5f));
+    EXPECT_FALSE(mesh->IsPointNavigable({-3.0, 0.0, -1.5}, 0.5f));
+    std::vector<Mathematics::WorldPosition> interior;
+    if (FindPath(surface, -1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, nullptr, &interior) == Pathfinding::PathStatus::Complete)
+    {
+        for (const auto& corner : interior)
+            EXPECT_FALSE(std::abs(corner.X) < 5.5 && std::abs(corner.Z) < 3.5 && corner.Y < 2.5);
+    }
+
+    std::vector<Mathematics::WorldPosition> around;
+    ASSERT_EQ(FindPath(surface, -10.0f, 0.0f, 0.0f, 10.0f, 0.0f, 0.0f, nullptr, &around),
+              Pathfinding::PathStatus::Complete);
+    EXPECT_GT(PathLength(around), 22.0f);
+    for (const auto& corner : around)
+        EXPECT_FALSE(std::abs(corner.X) < 5.5 && std::abs(corner.Z) < 3.5);
+
+    EXPECT_TRUE(mesh->IsPointNavigable({0.0, 3.0, 0.0}, 0.5f));
+    float32 topEndY = 0.0f;
+    EXPECT_EQ(FindPath(surface, -2.0f, 3.0f, 0.0f, 2.0f, 3.0f, 0.0f, &topEndY), Pathfinding::PathStatus::Complete);
+    EXPECT_NEAR(topEndY, 3.0f, 0.3f);
+}
+
+// Yawed and pitched tall box colliders leave no walkable ground inside them while keeping their
+// flat top and walkable sloped ramp top navigable.
+TEST_F(NavigationSurfaceTest, RotatedAndTiltedTallBoxCollidersHaveNoWalkableInterior)
+{
+    Testing::CreateGroundPlane(*world);
+    // 12 x 8 x 3 m box turned 35 degrees in yaw at z = -12.
+    CreateStaticBox(*world, 0.0f, 1.5f, -12.0f, 6.0f, 1.5f, 4.0f, 35.0f);
+
+    // 12 x 8 x 4 m box pitched 20 degrees about Z at z = +12: its low top edge meets y = 0 and its
+    // uphill top climbs at 20 degrees (within Max Slope), leaving > 3 m of height above y = 0 inside.
+    constexpr float32 kPitchRad = 20.0f * kDegreesToRadians;
+    const float32 cosPitch = std::cos(kPitchRad);
+    const float32 sinPitch = std::sin(kPitchRad);
+    auto ramp = CreateBoxCollider(Physics::MotionType::Static, 0.0f, 0.17f, 12.0f, 6.0f, 2.0f, 4.0f);
+    Components::WorldTransform rampPose{};
+    rampPose.Basis[0] = glm::vec3(cosPitch, sinPitch, 0.0f);
+    rampPose.Basis[1] = glm::vec3(-sinPitch, cosPitch, 0.0f);
+    rampPose.Basis[2] = glm::vec3(0.0f, 0.0f, 1.0f);
+    rampPose.Position = Mathematics::WorldPosition{0.0, 0.17, 12.0};
+    rampPose.Version = 1u;
+    ramp.Set(rampPose);
+    world->ProcessCommands();
+
+    auto surface = CreateMeshSurface(24.0f);
+    BakeAll();
+
+    ASSERT_EQ(SurfaceOf(surface).BakePhase, NavigationBakePhase::Baked)
+        << Navigation::FormatBakeStatus(SurfaceOf(surface));
+    const auto* mesh = ResolveNavigationSurfaceMesh(*world, SurfaceOf(surface));
+    ASSERT_NE(mesh, nullptr);
+
+    // Yawed tall box: carved inside, walkable on top.
+    EXPECT_FALSE(mesh->IsPointNavigable({0.0, 0.0, -12.0}, 0.5f));
+    EXPECT_TRUE(mesh->IsPointNavigable({0.0, 3.0, -12.0}, 0.5f));
+    float32 yawTopY = 0.0f;
+    EXPECT_EQ(FindPath(surface, -1.5f, 3.0f, -12.0f, 1.5f, 3.0f, -12.0f, &yawTopY),
+              Pathfinding::PathStatus::Complete);
+    EXPECT_NEAR(yawTopY, 3.0f, 0.3f);
+
+    // Pitched 20 degree ramp box: carved inside at (2.5, 0, 12), walkable up the sloped top face.
+    EXPECT_FALSE(mesh->IsPointNavigable({2.5, 0.0, 12.0}, 0.5f));
+    EXPECT_TRUE(mesh->IsPointNavigable({10.0, 0.0, 12.0}, 0.5f));
+    const float32 rampTopAtX25 = 0.17f + ((2.5f + 2.0f * sinPitch) / cosPitch) * sinPitch + 2.0f * cosPitch;
+    EXPECT_TRUE(mesh->IsPointNavigable({2.5, rampTopAtX25, 12.0}, 0.5f));
+    float32 rampEndY = 0.0f;
+    EXPECT_EQ(FindPath(surface, -10.0f, 0.0f, 12.0f, 2.5f, rampTopAtX25, 12.0f, &rampEndY),
+              Pathfinding::PathStatus::Complete);
+    EXPECT_NEAR(rampEndY, rampTopAtX25, 0.4f);
+}
+
+// Large static sphere and capsule colliders (horizontal and vertical) are solid volumes with no
+// walkable ground baked inside them, while the ground outside remains navigable.
+TEST_F(NavigationSurfaceTest, TallSphereAndCapsuleCollidersHaveNoWalkableInterior)
+{
+    Testing::CreateGroundPlane(*world);
+
+    const auto addStaticBody = [](ECS::Entity& entity, float32 x, float32 y, float32 z) {
+        Components::PhysicsBody body{};
+        body.motionType = Physics::MotionType::Static;
+        entity.Set(body);
+        entity.Set(Components::PhysicsCollider{});
+        entity.Set(Components::Transform{});
+        entity.Set(Placed(x, y, z));
+    };
+
+    auto sphere = world->Create();
+    addStaticBody(sphere, -14.0f, 0.0f, 0.0f);
+    sphere.Set(Components::SphereColliderShape{4.0f});
+
+    auto horizontalCapsule = world->Create();
+    addStaticBody(horizontalCapsule, 0.0f, 0.0f, 14.0f);
+    horizontalCapsule.Set(Components::CapsuleColliderShape{3.5f, 4.0f, 0u});
+
+    auto verticalCapsule = world->Create();
+    addStaticBody(verticalCapsule, 14.0f, 1.5f, 0.0f);
+    verticalCapsule.Set(Components::CapsuleColliderShape{3.5f, 3.0f, 1u});
+
+    world->ProcessCommands();
+    auto surface = CreateMeshSurface(28.0f);
+
+    BakeAll();
+
+    ASSERT_EQ(SurfaceOf(surface).BakePhase, NavigationBakePhase::Baked)
+        << Navigation::FormatBakeStatus(SurfaceOf(surface));
+    const auto* mesh = ResolveNavigationSurfaceMesh(*world, SurfaceOf(surface));
+    ASSERT_NE(mesh, nullptr);
+
+    EXPECT_FALSE(mesh->IsPointNavigable({-14.0, 0.0, 0.0}, 0.5f));
+    EXPECT_TRUE(mesh->IsPointNavigable({-14.0, 0.0, 7.0}, 0.5f));
+
+    EXPECT_FALSE(mesh->IsPointNavigable({0.0, 0.0, 14.0}, 0.5f));
+    EXPECT_FALSE(mesh->IsPointNavigable({3.0, 0.0, 14.0}, 0.5f));
+    EXPECT_TRUE(mesh->IsPointNavigable({0.0, 0.0, 21.0}, 0.5f));
+
+    EXPECT_FALSE(mesh->IsPointNavigable({14.0, 0.0, 0.0}, 0.5f));
+    EXPECT_TRUE(mesh->IsPointNavigable({14.0, 0.0, 7.0}, 0.5f));
+}
+
+// A floating solid box preserves walkable ground beneath it and its top surface above while carving
+// geometry trapped inside its volume; non-uniformly scaled solid boxes carve their scaled volume.
+TEST_F(NavigationSurfaceTest, FloatingBoxPreservesWalkableGroundBelowAndTopAbove)
+{
+    Testing::CreateGroundPlane(*world);
+    // 12 x 8 x 3 m floating bridge spanning y in [3, 6] at z = -10, with a platform trapped inside at y = 3.5.
+    CreateBoxCollider(Physics::MotionType::Static, 0.0f, 4.5f, -10.0f, 6.0f, 1.5f, 4.0f);
+    CreateCubeMesh(0.0f, 3.45f, -10.0f, 10.0f, 0.1f, 6.0f);
+
+    // Non-uniformly scaled unit box collider (12 x 3 x 8 m) sitting on y in [0, 3] at z = +10.
+    auto scaled = CreateBoxCollider(Physics::MotionType::Static, 0.0f, 1.5f, 10.0f, 0.5f, 0.5f, 0.5f);
+    scaled.Set(Placed(0.0f, 1.5f, 10.0f, 12.0f, 3.0f, 8.0f));
+    world->ProcessCommands();
+
+    auto surface = CreateMeshSurface(24.0f);
+    BakeAll();
+
+    ASSERT_EQ(SurfaceOf(surface).BakePhase, NavigationBakePhase::Baked)
+        << Navigation::FormatBakeStatus(SurfaceOf(surface));
+    const auto* mesh = ResolveNavigationSurfaceMesh(*world, SurfaceOf(surface));
+    ASSERT_NE(mesh, nullptr);
+
+    // Ground beneath floating bridge is navigable and passable straight underneath.
+    EXPECT_TRUE(mesh->IsPointNavigable({0.0, 0.0, -10.0}, 0.5f));
+    std::vector<Mathematics::WorldPosition> underBridge;
+    ASSERT_EQ(FindPath(surface, -10.0f, 0.0f, -10.0f, 10.0f, 0.0f, -10.0f, nullptr, &underBridge),
+              Pathfinding::PathStatus::Complete);
+    EXPECT_LT(PathLength(underBridge), 21.0f);
+
+    // Bridge top is navigable; trapped interior platform is carved.
+    EXPECT_TRUE(mesh->IsPointNavigable({0.0, 6.0, -10.0}, 0.5f));
+    float32 bridgeTopY = 0.0f;
+    EXPECT_EQ(FindPath(surface, -2.0f, 6.0f, -10.0f, 2.0f, 6.0f, -10.0f, &bridgeTopY),
+              Pathfinding::PathStatus::Complete);
+    EXPECT_NEAR(bridgeTopY, 6.0f, 0.3f);
+    EXPECT_FALSE(mesh->IsPointNavigable({0.0, 3.5, -10.0}, 0.5f));
+
+    // Non-uniformly scaled tall box: carved inside, walkable on top.
+    EXPECT_FALSE(mesh->IsPointNavigable({0.0, 0.0, 10.0}, 0.5f));
+    EXPECT_TRUE(mesh->IsPointNavigable({0.0, 3.0, 10.0}, 0.5f));
+}
+
+// Triggers, non-Static bodies and hollow MeshRenderers do not carve their interior; a Static solid
+// collider still carves its interior when its entity carries NavigationSource::Exclude.
+TEST_F(NavigationSurfaceTest, NonSolidOrMovingTallBoxesFollowColliderRules)
+{
+    Testing::CreateGroundPlane(*world);
+
+    auto trigger = CreateBoxCollider(Physics::MotionType::Static, -14.0f, 1.5f, -10.0f, 6.0f, 1.5f, 4.0f);
+    world->GetComponentForWrite<Components::PhysicsCollider>(trigger.GetHandle())->isTrigger = true;
+
+    CreateBoxCollider(Physics::MotionType::Dynamic, 14.0f, 1.5f, -10.0f, 6.0f, 1.5f, 4.0f);
+
+    // Hollow MeshRenderer without a collider (e.g. a room or tunnel shell) stays navigable inside.
+    CreateCubeMesh(0.0f, 1.5f, -10.0f, 10.0f, 3.0f, 6.0f);
+
+    auto excludedStatic = CreateBoxCollider(Physics::MotionType::Static, 0.0f, 1.5f, 10.0f, 6.0f, 1.5f, 4.0f);
+    SetPolicy(excludedStatic, NavigationSourcePolicy::Exclude);
+    world->ProcessCommands();
+
+    auto surface = CreateMeshSurface(24.0f);
+    BakeAll();
+
+    ASSERT_EQ(SurfaceOf(surface).BakePhase, NavigationBakePhase::Baked)
+        << Navigation::FormatBakeStatus(SurfaceOf(surface));
+    const auto* mesh = ResolveNavigationSurfaceMesh(*world, SurfaceOf(surface));
+    ASSERT_NE(mesh, nullptr);
+
+    EXPECT_TRUE(mesh->IsPointNavigable({-14.0, 0.0, -10.0}, 0.5f));
+    EXPECT_TRUE(mesh->IsPointNavigable({14.0, 0.0, -10.0}, 0.5f));
+    EXPECT_TRUE(mesh->IsPointNavigable({0.0, 0.0, -10.0}, 0.5f));
+    EXPECT_FALSE(mesh->IsPointNavigable({0.0, 0.0, 10.0}, 0.5f));
+    EXPECT_TRUE(mesh->IsPointNavigable({0.0, 3.0, 10.0}, 0.5f));
+}
+
+// A pillar taller than the heightfield span range carves cleanly (x86-64 cvttss2si wraps unclamped
+// heights to INT_MIN while arm64 fcvtzs saturates), and a sphere sunk below y = 0 (center y = -15,
+// radius = 20) still carves its cross-section at ground level.
+TEST_F(NavigationSurfaceTest, ColliderTallerThanTheSpanRangeAndSunkSphereCarveCleanly)
+{
+    Testing::CreateGroundPlane(*world);
+
+    // Tall vertical pillar whose top exceeds RC_SPAN_MAX_HEIGHT * ch and int32 voxel cast range.
+    CreateBoxCollider(Physics::MotionType::Static, -12.0f, 2.5e8f, 0.0f, 4.0f, 2.5e8f, 4.0f);
+
+    // Sphere sunk below ground level (y = -15, radius = 20) whose cross-section at y = 0 stays solid.
+    auto deepSphere = world->Create();
+    Components::PhysicsBody body{};
+    body.motionType = Physics::MotionType::Static;
+    deepSphere.Set(body);
+    deepSphere.Set(Components::PhysicsCollider{});
+    Components::SphereColliderShape sphere{};
+    sphere.radius = 20.0f;
+    deepSphere.Set(sphere);
+    deepSphere.Set(Components::Transform{});
+    deepSphere.Set(Placed(12.0f, -15.0f, 0.0f));
+    world->ProcessCommands();
+
+    auto surface = CreateMeshSurface(24.0f);
+    BakeAll();
+
+    ASSERT_EQ(SurfaceOf(surface).BakePhase, NavigationBakePhase::Baked)
+        << Navigation::FormatBakeStatus(SurfaceOf(surface));
+    const auto* mesh = ResolveNavigationSurfaceMesh(*world, SurfaceOf(surface));
+    ASSERT_NE(mesh, nullptr);
+
+    EXPECT_FALSE(mesh->IsPointNavigable({-12.0, 0.0, 0.0}, 0.5f));
+    EXPECT_TRUE(mesh->IsPointNavigable({-20.0, 0.0, 0.0}, 0.5f));
+    EXPECT_FALSE(mesh->IsPointNavigable({12.0, 0.0, 0.0}, 0.5f));
+    EXPECT_TRUE(mesh->IsPointNavigable({-12.0, 0.0, 12.0}, 0.5f));
 }

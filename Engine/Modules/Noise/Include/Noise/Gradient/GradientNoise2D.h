@@ -21,6 +21,7 @@
 // (mirrored by the wind's gust shader), the 2D and 3D fractal sums in
 // FractalNoise.h, and the interleaved gradient noise of a pixel in
 // InterleavedGradientNoise.h (the twin of interleaved_gradient_noise.glsl).
+// Gradient/GradientCurl3DRow.h samples the curl of 3D gradient noise at eight points at a time.
 //
 // Deliberately NOT here, because each is pinned bit-for-bit to its own GPU
 // mirror and folding it in would change what that mirror is compared against:

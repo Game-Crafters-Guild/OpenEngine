@@ -1,6 +1,7 @@
 #include "Terrain/TerrainInView/NewPlanetFrame.h"
 
 #include "Components/Terrain/Terrain.h"
+#include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
 #include "SceneView/SceneViewFraming.h"
 

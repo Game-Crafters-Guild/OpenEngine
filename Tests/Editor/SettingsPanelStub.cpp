@@ -10,6 +10,7 @@
 //   - Editor::ShouldSuppressEditorShortcutActions (SceneEditorController)
 //   - Editor::ItemResizeGestureBindings, ItemResizeGestureCatalogEntry,
 //     ShortcutBindingsSaved and FormatShortcutBinding (ItemSizeSlider's tooltip)
+//   - Editor::FormatShortcutBinding (the Terrain Brush bar's keys)
 // Catalog lookup needs SettingsStore. The stub catalog matches no key and
 // gives no label, which keeps TransformTool tests off the catalog path; a
 // test binds one entry with TestStubs::ScopedCatalogShortcut.
@@ -47,6 +48,19 @@ namespace GameEngine
                 return bound;
             }
 
+            struct NamedKey
+            {
+                int Key = 0;
+                std::string Name;
+            };
+
+            // The key that a live ScopedKeyName names; empty with none.
+            std::optional<NamedKey>& Named()
+            {
+                static std::optional<NamedKey> named;
+                return named;
+            }
+
             bool IsBound(const char* groupLabel, const char* displayName)
             {
                 const std::optional<BoundShortcut>& bound = Bound();
@@ -64,6 +78,17 @@ namespace GameEngine
         TestStubs::ScopedCatalogShortcut::~ScopedCatalogShortcut()
         {
             Bound().reset();
+        }
+
+        TestStubs::ScopedKeyName::ScopedKeyName(int key, std::string name)
+        {
+            assert(!Named() && "one ScopedKeyName lives at a time");
+            Named() = NamedKey{key, std::move(name)};
+        }
+
+        TestStubs::ScopedKeyName::~ScopedKeyName()
+        {
+            Named().reset();
         }
 
         bool MatchesCatalogShortcut(const char* groupLabel, const char* displayName, int key, int mods)
@@ -101,9 +126,9 @@ namespace GameEngine
             return saved;
         }
 
-        std::string FormatShortcutBinding(int, int)
+        std::string FormatShortcutBinding(int keyCode, int)
         {
-            return {};
+            return Named() && Named()->Key == keyCode ? Named()->Name : std::string(1, static_cast<char>(keyCode));
         }
     } // namespace Editor
 }

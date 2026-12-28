@@ -17,13 +17,10 @@
 # behavioural edit to an overlay port bumps its "port-version". An unbumped
 # edit is invisible to vcpkg and to this guard alike.
 #
-# ORDERING: ge_check_overlay_port_freshness() must run after every
-# configure-time installer has finished:
-#   1. the vcpkg toolchain's manifest install, which runs inside project()
-#      when VCPKG_MANIFEST_INSTALL=ON, and
-#   2. verify_dependencies() (cmake/Dependencies.cmake), which runs a manifest
-#      install into the build tree's own vcpkg_installed unless
-#      GE_SKIP_VCPKG_VERIFY=ON.
+# ORDERING: ge_check_overlay_port_freshness() must run after the vcpkg
+# toolchain's manifest install, which runs inside project() when
+# VCPKG_MANIFEST_INSTALL=ON. A configure whose packages are current does not
+# install (cmake/VcpkgInstallStamp.cmake), and this guard still compares.
 # Called any earlier it would compare against the pre-install state and fail a
 # perfectly good fresh configure.
 
@@ -220,8 +217,7 @@ function(ge_check_overlay_port_freshness)
             if(ownInstallRoot)
                 set(fixText
                     "  Fix: reconfigure with manifest installs enabled so vcpkg upgrades the port:\n"
-                    "      cmake --preset <this preset> -DVCPKG_MANIFEST_INSTALL=ON\n"
-                    "  (and without -DGE_SKIP_VCPKG_VERIFY=ON, which also suppresses installs).")
+                    "      cmake --preset <this preset> -DVCPKG_MANIFEST_INSTALL=ON")
             else()
                 # A redirected root conventionally sits at
                 # <source>/build/<preset>/vcpkg_installed; when that shape

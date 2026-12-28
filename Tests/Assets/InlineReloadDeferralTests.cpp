@@ -10,6 +10,8 @@
 #include "Assets/AssetManager.h"
 #include "FileSystem/FileReadQueue.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "Memory/AllocationCountScope.h"
+#include "Memory/Testing/EngineAllocationsCounted.h"
 #include "TestTempDir.h"
 
 #include <algorithm>
@@ -47,7 +49,7 @@ class InlineReloadTestAsset final : public Asset
 
     bool Load() override
     {
-        std::ifstream in(GetPath(), std::ios::binary);
+        std::ifstream in(GetPath().OnDisk(), std::ios::binary);
         if (!in.is_open())
             return false;
         return Apply(std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()));
@@ -146,7 +148,7 @@ class InlineReloadFixture
                 return std::static_pointer_cast<Asset>(
                     std::make_shared<InlineReloadTestAsset>(metadata.Guid, metadata.Path));
             },
-            "InlineReloadTest", 100);
+            100);
         Registered = Manager->GetAssetTypeRegistry().RegisterAssetType(registration);
     }
 
@@ -182,6 +184,24 @@ class InlineReloadFixture
 };
 
 } // namespace
+
+TEST(InlineReloadDeferral, WarmIdleUpdateDoesNotAllocate)
+{
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+
+    InlineReloadFixture fx("ge_inline_reload_idle");
+    ASSERT_TRUE(fx.Initialized);
+    ASSERT_TRUE(fx.Registered);
+    ASSERT_TRUE(fx.Manager->IsHotReloadEnabled());
+
+    fx.Manager->Update();
+    const Memory::AllocationCountScope probe(Memory::CountWindow::ThisThread);
+    fx.Manager->Update();
+    const uint64 allocations = probe.Count();
+
+    EXPECT_EQ(allocations, 0u);
+}
 
 // A truncate-then-write save is seen as an empty file first. Reloading from it
 // would replace a live payload with nothing, so the reload defers — and a

@@ -20,6 +20,7 @@
 #include <fstream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace GameEngine
 {
@@ -98,18 +99,15 @@ class SceneIncludeExpansionTests : public ::testing::Test
     }
 
     // Loads a top scene, Direct.scene, whose second line is `includeLine`, then a scene whose subscene, Area.scene,
-    // has the same second line. Expects each load to refuse the include of `shown` as outside the project's assets.
+    // has the same second line. Expects each file to be refused, because the include of `shown` is outside the
+    // project's assets.
     void ExpectRefusedInTopSceneAndSubscene(const std::string& includeLine, const std::string& shown,
                                             std::string_view linkTarget = {})
     {
         const std::string text = "[scene name=\"Included\" version=1]\n" + includeLine + "\n";
         EXPECT_EQ(LoadError(Write("Direct.scene", text)), OutsideError("Direct.scene", "Direct.scene", shown, linkTarget));
         Write("Area.scene", text);
-        EXPECT_EQ(LoadError(Write("Top.scene", "[scene name=\"Top\" version=1]\n"
-                                               "[resource id=\"area\" path=\"Area.scene\"]\n"
-                                               "[subscene id=\"area\" source=\"area\"]\n"
-                                               "enabled = true\n")),
-                  OutsideError("Area.scene", "Area.scene", shown, linkTarget));
+        EXPECT_EQ(ErrorOfTheSubscene("Area.scene"), OutsideError("Area.scene", "Area.scene", shown, linkTarget));
     }
 
     std::filesystem::path Write(const std::string& file, std::string_view text)
@@ -143,6 +141,31 @@ class SceneIncludeExpansionTests : public ::testing::Test
                std::to_string(loaded.Error->line) + ": " + loaded.Error->message;
     }
 
+    // The error in the load report of `scene`, which places one file that does not load, as LoadError gives it. The row
+    // says before it what the scene has not: `effect`.
+    std::string ErrorOfThePlacedFile(const std::filesystem::path& scene, const std::string& effect)
+    {
+        const auto loaded = Load(scene);
+        const std::vector<Scene::SceneDegradation::Skip>& rows = loaded.Degradation.skips;
+        if (!loaded || rows.size() != 1 || !rows[0].message.starts_with(effect))
+        {
+            ADD_FAILURE() << (!loaded           ? loaded.Error->message
+                              : rows.size() == 1 ? rows[0].message
+                                                 : std::to_string(rows.size()) + " rows");
+            return {};
+        }
+        return rows[0].message.substr(effect.size());
+    }
+
+    // The same for a scene with the subscene `area`.
+    std::string ErrorOfTheSubscene(const std::string& area)
+    {
+        return ErrorOfThePlacedFile(
+            Write("Top.scene", "[scene name=\"Top\" version=1]\n[resource id=\"area\" path=\"" + area +
+                                   "\"]\n[subscene id=\"area\" source=\"area\"]\nenabled = true\n"),
+            "the subscene has no objects, because its file did not load: ");
+    }
+
     // The count of the world's entities named `name`.
     std::size_t CountNamed(std::string_view name)
     {
@@ -160,11 +183,7 @@ class SceneIncludeExpansionTests : public ::testing::Test
         const std::string text = "[scene name=\"Included\" version=1]\n" + std::string(includeLine) + "\n";
         EXPECT_EQ(LoadError(Write("Direct.scene", text)), expected("Direct.scene"));
         Write("Area.scene", text);
-        EXPECT_EQ(LoadError(Write("Top.scene", "[scene name=\"Top\" version=1]\n"
-                                               "[resource id=\"area\" path=\"Area.scene\"]\n"
-                                               "[subscene id=\"area\" source=\"area\"]\n"
-                                               "enabled = true\n")),
-                  expected("Area.scene"));
+        EXPECT_EQ(ErrorOfTheSubscene("Area.scene"), expected("Area.scene"));
     }
 
     std::filesystem::path m_Folder;
@@ -244,6 +263,26 @@ TEST_F(SceneIncludeExpansionTests, AMissingIncludeInASubsceneFailsAsInATopScene)
                                              " names Missing.scene, which cannot be read. Restore the file, or "
                                              "remove the [include], then load again.";
                                   });
+}
+
+// The path in the [include] line of a backup is relative to the scene, and the line itself is in the backup: the error
+// names the file that holds the line to remove.
+TEST_F(SceneIncludeExpansionTests, AMissingIncludeInABackupNamesTheBackup)
+{
+    const std::string text = "[scene name=\"Yard\" version=1]\n[include path=\"Shared/Missing.scene\"]\n";
+    Scene::SceneReadOptions options{};
+    options.ProjectRoot = m_Folder;
+    options.AssetResolver = &m_Resolver;
+    options.CopyOf = Write("Scenes/Yard.scene", text);
+    const std::filesystem::path backup = Write("Backups/Yard.backup.scene", text);
+    const Scene::SceneReadResult read = Scene::ReadSceneDocument(backup, options);
+
+    ASSERT_FALSE(read);
+    EXPECT_EQ(read.Error->file, backup);
+    EXPECT_EQ(read.Error->line, 2);
+    EXPECT_EQ(read.Error->message, "The [include] on line 2 of Backups/Yard.backup.scene names "
+                                   "Scenes/Shared/Missing.scene, which cannot be read. Restore the file, or remove "
+                                   "the [include], then load again.");
 }
 
 // An include path in code page 437 (0x82 for e-acute) is not UTF-8 text: the parse stops at its line with the
@@ -430,15 +469,16 @@ TEST_F(SceneIncludeExpansionTests, AnIncludeThroughAFolderLinkToItsOwnParentIsAC
                   ". Remove the [include] on line 2 of Top.scene, which closes the loop.");
 }
 
-// An [include] by an absolute path to a file outside the project stops the load of a top scene and of a subscene.
-// The error names the file by its name only: no path of the user's machine goes into the log.
+// An [include] by an absolute path to a file outside the project: a top scene with it does not load, and a subscene
+// with it has no objects. The error names the file by its name only: no path of the user's machine goes into the log.
 TEST_F(SceneIncludeExpansionTests, AnIncludeByAnAbsolutePathOutsideTheProjectFails)
 {
     const std::string shared = (m_Outside / "Shared.scene").lexically_normal().generic_string();
     ExpectRefusedInTopSceneAndSubscene("[include path=\"" + shared + "\"]", "Shared.scene");
 }
 
-// An [include] that climbs out of the project with `..` stops the load of a top scene and of a subscene.
+// An [include] that climbs out of the project with `..`: a top scene with it does not load, and a subscene with it has
+// no objects.
 TEST_F(SceneIncludeExpansionTests, AnIncludeThatClimbsOutOfTheProjectFails)
 {
     ExpectRefusedInTopSceneAndSubscene("[include path=\"../" + PathToUtf8(m_Outside.filename()) + "/Shared.scene\"]",
@@ -452,20 +492,20 @@ TEST_F(SceneIncludeExpansionTests, AnIncludeOfAFolderWhoseNameStartsWithTheProje
                                        "Shared.scene");
 }
 
-// A prefab file that a scene places stops the load at its own [include] of a file outside the project.
+// A prefab file with an [include] of a file outside the project: an instance of it has no parts.
 TEST_F(SceneIncludeExpansionTests, APrefabFileThatIncludesAFileOutsideTheProjectFails)
 {
     Write("Outer.prefab", "[prefab version=1]\n[include path=\"../" + PathToUtf8(m_Outside.filename()) +
                               "/Shared.scene\"]\n[entity id=\"root\"]\n");
-    EXPECT_EQ(LoadError(Write("Top.scene", "[scene name=\"Top\" version=1]\n"
-                                           "[resource id=\"outer\" path=\"Outer.prefab\"]\n"
-                                           "[prefab id=\"outer\" source=\"outer\"]\n")),
+    EXPECT_EQ(ErrorOfThePlacedFile(Write("Top.scene", "[scene name=\"Top\" version=1]\n"
+                                                      "[resource id=\"outer\" path=\"Outer.prefab\"]\n"
+                                                      "[prefab id=\"outer\" source=\"outer\"]\n"),
+                                   "the instance has no parts, because its prefab did not load: "),
               OutsideError("Outer.prefab", "Outer.prefab", "Shared.scene"));
 }
 
-// A scene follows an [include] into a mounted package. A subscene that the package holds stops the load at its
-// own [include] that climbs out of the package and the project. The error names the package file relative to the
-// package folder.
+// A scene follows an [include] into a mounted package. The file of a subscene in the package does not load, because its
+// own [include] climbs out of the package and the project. The error names the include relative to the package folder.
 TEST_F(SceneIncludeExpansionTests, AnIncludeIntoAMountedPackageIsFollowedAndAPackageFileThatClimbsOutFails)
 {
     std::ofstream(m_Package / "Shared.scene", std::ios::binary) << kSharedScene;
@@ -476,14 +516,12 @@ TEST_F(SceneIncludeExpansionTests, AnIncludeIntoAMountedPackageIsFollowedAndAPac
     const std::filesystem::path area = (m_Package / "Area.scene").lexically_normal();
     std::ofstream(area, std::ios::binary) << "[scene name=\"Area\" version=1]\n[include path=\"../" +
                                                  PathToUtf8(m_Outside.filename()) + "/Shared.scene\"]\n";
-    EXPECT_EQ(LoadError(Write("Top.scene", "[scene name=\"Top\" version=1]\n[resource id=\"area\" path=\"" +
-                                               area.generic_string() +
-                                               "\"]\n[subscene id=\"area\" source=\"area\"]\nenabled = true\n")),
-              OutsideError(PathToUtf8(area.lexically_relative(m_Folder)), "Area.scene", "Shared.scene"));
+    EXPECT_EQ(ErrorOfTheSubscene(area.generic_string()), OutsideError(PathToUtf8(area), "Area.scene", "Shared.scene"));
 }
 
-// A folder link in the project leads outside it. The file that the link resolves to decides, so the [include]
-// stops the load of a top scene and of a subscene, and the error says that the path leads through a link.
+// A folder link in the project leads outside it. The file that the link resolves to decides, so a top scene
+// with the [include] does not load, a subscene with it has no objects, and the error says that the path leads through a
+// link.
 TEST_F(SceneIncludeExpansionTests, AnIncludeThroughAFolderLinkThatLeadsOutOfTheProjectFails)
 {
     std::error_code ec;

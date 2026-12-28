@@ -140,9 +140,9 @@ std::shared_ptr<RGReadbackTicket> SunGlareReportPass::Declare(ViewDeclare& d, Su
             ops.Store = RenderGraph::RGStoreOp::Store;
             ops.Clear.Color = ColorLinear(-1.0f, -1.0f, -1.0f, -1.0f);
             p.AttachColor(0, texels, ops);
-            p.Read(transmittance, RenderGraph::RGTextureRead::Sampled);
+            p.Read(transmittance, RenderGraph::RGTextureRead::SampledVertex);
             if (depth.IsValid())
-                p.Read(depth, RenderGraph::RGTextureRead::Sampled);
+                p.Read(depth, RenderGraph::RGTextureRead::SampledVertex);
             if (casters.IsValid())
                 p.Read(casters, RenderGraph::RGBufferRead::Storage);
             else if (castersStandIn.Graph.IsValid())

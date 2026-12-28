@@ -54,12 +54,13 @@ void Blend2Node::Evaluate(EvaluationContext& ctx, AnimationPose& outPose)
         return;
     }
 
-    AnimationPose poseA;
-    AnimationPose poseB;
-    EvaluateAtWeight(*m_InputA, ctx, 1.0f - m_Weight, poseA);
-    EvaluateAtWeight(*m_InputB, ctx, m_Weight, poseB);
+    // Each input gets an empty pose, as a new pose would be, so a channel it does not write reads its rest value.
+    m_TempPoseA.Resize(0);
+    m_TempPoseB.Resize(0);
+    EvaluateAtWeight(*m_InputA, ctx, 1.0f - m_Weight, m_TempPoseA);
+    EvaluateAtWeight(*m_InputB, ctx, m_Weight, m_TempPoseB);
 
-    AnimationPose::Blend(poseA, poseB, m_Weight, outPose);
+    AnimationPose::Blend(m_TempPoseA, m_TempPoseB, m_Weight, outPose);
 }
 
 } // namespace Animation

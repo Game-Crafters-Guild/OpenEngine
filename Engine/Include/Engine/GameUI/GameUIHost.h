@@ -3,6 +3,7 @@
 #include "AssetCore/GUID.h"
 #include "Assets/AssetManager.h" // AssetLoadHandle
 #include "Mathematics/Vector2.h"
+#include "Platform/KeyStroke.h"
 #include "Types/StringId.h"
 #include "UI/UITargetSpace.h"
 
@@ -90,6 +91,11 @@ class GameUIHost
     bool OnMouseButton(int button, bool pressed, int mods);
     bool OnScroll(Mathematics::Vector2 delta);
 
+    // The number of presses that a HUD control acted on (OnMouseButton answered true). A chrome
+    // element that points this host gives it a press inside its own dispatch, which does not
+    // report the answer; the window router reads the answer from a change of this count.
+    uint64_t GetTakenPressCount() const { return m_TakenPressCount; }
+
     // The source's primary button at the moment a gesture is cancelled. Held makes
     // the host swallow the release that follows, so raw MouseUp handlers never see
     // an orphan release and no press can arm controls until the source lets go.
@@ -120,7 +126,7 @@ class GameUIHost
     // clicked away from; a HUD field the player cannot leave keeps every
     // movement key. The answer is still the focused control's — an Escape
     // nothing acted on travels on to the game.
-    bool OnKey(int key, int action, int mods);
+    bool OnKey(const Platform::KeyStroke& key, int action, int mods);
 
     // The character half of a keystroke. Its producing key is offered first and
     // gated on the same answer, so a control that claimed the key never sees the
@@ -323,6 +329,7 @@ class GameUIHost
     bool m_PrimaryDown = false;   // last primary-button state, to emit edge events
     bool m_PointerWasOver = false; // last frame had a pointer; clears hover on the over→off edge
     bool m_WaitForPrimaryRelease = false;
+    uint64_t m_TakenPressCount = 0;
     uint64_t m_PointerBindGeneration = 0;
     uint64_t m_PointerRootInstanceId = 0;
     bool m_NeverClearTarget = false; // host composites onto a non-owned target → always Load

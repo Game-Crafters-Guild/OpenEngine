@@ -55,13 +55,13 @@ bool ReadScaleMagnitude(const Material& mat, const std::string& name, float& mag
 
 float DeformedCullRadius(const Rendering::GPUInstance& instance, std::span<const float> deformationMargins)
 {
-    if (instance.materialIndex >= deformationMargins.size())
-        return instance.boundingRadius;
-    const float margin = deformationMargins[instance.materialIndex];
-    if (!(margin > 0.0f))
+    const float margin =
+        instance.materialIndex < deformationMargins.size() ? deformationMargins[instance.materialIndex] : 0.0f;
+    const float reach = (margin > 0.0f ? margin : 0.0f) + Rendering::PoseReach(instance);
+    if (!(reach > 0.0f))
         return instance.boundingRadius;
     return instance.boundingRadius +
-           margin * ::GameEngine::Rendering::MatrixUtils::LargestAxisScale(instance.transform.Data());
+           reach * ::GameEngine::Rendering::MatrixUtils::LargestAxisScale(instance.transform.Data());
 }
 
 DeformationMargin ResolveDeformationMargin(const Material& mat)

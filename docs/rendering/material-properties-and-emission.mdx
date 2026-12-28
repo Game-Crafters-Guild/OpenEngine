@@ -81,7 +81,7 @@ The named setters find each property's offset from the shader's reflection data.
 
 ## Emission
 
-A standard surface emits `emissiveMap x emissive x emissionLuminance`, in the shape of OpenPBR's `emission_color x emission_luminance`. `emissionLuminance` is in nits: 203 nits is reference white and reads as scene-linear 1.0, so an emitter at 203 nits shows as white on an SDR display, and SDR clips brighter emitters while HDR output keeps their headroom. An unassigned `emissiveMap` reads as white, so the color alone drives emission. The defaults are a white `emissive` color and an `emissionLuminance` of 0, so a material that sets neither emits nothing. Assigning an emissive map in the material inspector sets a zero luminance to 203 nits and a black color to white in the same edit, so the map shows at once. DDGI shades emissive hits with the same rule. The importers map their files onto it:
+A standard surface emits `emissiveMap x emissive x emissionLuminance`, in the shape of OpenPBR's `emission_color x emission_luminance`. `emissionLuminance` is in nits: 203 nits is reference white and reads as scene-linear 1.0, so an emitter at 203 nits shows as white on an SDR display, and SDR clips brighter emitters while HDR output keeps their headroom. An unassigned `emissiveMap` reads as white, so the color alone drives emission. The defaults are a white `emissive` color and an `emissionLuminance` of 0, so a material that sets neither emits nothing. Assigning an emissive map in the material inspector sets a zero luminance to 203 nits and a black color to white in the same edit, so the map shows at once. DDGI shades emissive hits with the same rule. DDGI reads only the front face of a single-sided surface: its back face emits nothing and reflects no light into the probes. To light both sides, set `"doubleSided": true` on the material. The importers map their files onto it:
 
 | Source | `emissiveMap` | `emissive` | `emissionLuminance` |
 |---|---|---|---|
@@ -91,9 +91,9 @@ A standard surface emits `emissiveMap x emissive x emissionLuminance`, in the sh
 
 ### Emissive exposure weight
 
-A physical emitter in nits goes through the view's exposure like every other light, so auto exposure that adapts to a bright scene darkens it: a lamp at 203 nits reads as white at night and almost black at noon. `emissiveExposureWeight` (the inspector's Emissive Exposure Weight, 0 to 1) sets how far a standard surface's emission follows the exposure. After the exposure, the tone mapper receives the emission times `exposure^weight`, where `exposure` is the view's linear exposure scale:
+A physical emitter in nits goes through the view's exposure like every other light, so auto exposure that adapts to a bright scene darkens it: a lamp at 203 nits reads as white at night and almost black at noon. `emissiveExposureWeight` (the inspector's Emissive Exposure Weight, 0 to 1) sets how far a standard surface's emission follows the exposure. Particles read the same key: a lit particle for its emission, and an unlit particle for its color and emission, from an Unlit material only and with a default of 0 (see [Lighting](particles.mdx#lighting)). After the exposure, the tone mapper receives the emission times `exposure^weight`, where `exposure` is the view's linear exposure scale:
 
-- **1**, the default, is physical: the emission brightens and darkens with exposure like every light.
+- **1**, a surface's default, is physical: the emission brightens and darkens with exposure like every light.
 - **0** shows the emission at its authored brightness whatever the exposure: a 203-nit sign reads as reference white at noon and at night. Use it for signs, screens, glows, and stylized lamps that must stay readable.
 - Values between follow the exposure part of the way, interpolating in log exposure: 0.5 moves the emission one stop for every two stops the exposure moves.
 

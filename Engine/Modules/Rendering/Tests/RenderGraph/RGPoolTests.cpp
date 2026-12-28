@@ -2,19 +2,26 @@
 // IDevice (headless Vulkan): reuse, frame-age eviction, bounded growth, deferred
 // destruction, the invisible-view age-out, and cross-frame state carry.
 
+#include "LogCapture.h"
+#include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "Rendering/Core/RenderGraph/RGResourcePool.h"
 #include "Rendering/Core/RenderGraph/RGTransientPool.h"
 #include "Tests/RenderGraph/RGTestDevice.h"
 #include "Tests/ScopedEnvVar.h"
+#if defined(RENDERING_HAS_VULKAN)
+#include "Vulkan/VulkanDevice/VulkanDevice.h"
+#endif
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <memory>
 #include <string>
 #include <vector>
 
 using namespace GameEngine::Rendering;     // TextureDesc/BufferDesc/handles/enums/IDevice
 using namespace GameEngine::Rendering::RenderGraph; // RenderGraph pools
+using GameEngine::Rendering::RenderGraph::Test::FramePools;
 using GameEngine::Rendering::RenderGraph::Test::MakeHeadlessDevice;
 using GameEngine::Rendering::Tests::ScopedEnvVar;
 
@@ -702,4 +709,411 @@ TEST(RGResourcePool, ResizingOnePooledTextureLeavesTheOtherEntrysMipViewsUntouch
     for (uint32_t mip = 0; mip < 7; ++mip)
         EXPECT_EQ(pool.GetOrCreateMipView(b, mip), viewsB[mip])
             << "the neighbour's views were freed by the resized entry's retire";
+}
+
+#if defined(RENDERING_HAS_VULKAN)
+namespace
+{
+class FailingCreateDevice final : public VulkanDevice
+{
+  public:
+    bool FailCreateTexture = false;
+    bool FailCreateBuffer = false;
+    uint32_t CreateTextureCalls = 0;
+    uint32_t CreateBufferCalls = 0;
+    uint32_t InvalidTextureDestroys = 0;
+    uint32_t InvalidBufferDestroys = 0;
+
+    TextureHandle CreateTexture(const TextureDesc& desc) override
+    {
+        ++CreateTextureCalls;
+        if (FailCreateTexture)
+            return INVALID_TEXTURE_HANDLE;
+        return VulkanDevice::CreateTexture(desc);
+    }
+
+    BufferHandle CreateBuffer(const BufferDesc& desc) override
+    {
+        ++CreateBufferCalls;
+        if (FailCreateBuffer)
+            return INVALID_BUFFER_HANDLE;
+        return VulkanDevice::CreateBuffer(desc);
+    }
+
+    void DestroyTexture(TextureHandle handle) override
+    {
+        if (!handle.IsValid())
+            ++InvalidTextureDestroys;
+        VulkanDevice::DestroyTexture(handle);
+    }
+
+    void DestroyBuffer(BufferHandle handle) override
+    {
+        if (!handle.IsValid())
+            ++InvalidBufferDestroys;
+        VulkanDevice::DestroyBuffer(handle);
+    }
+};
+
+std::unique_ptr<FailingCreateDevice> MakeFailingCreateDevice()
+{
+    DeviceDesc dd{};
+    dd.preferredAPI = GraphicsAPI::Vulkan;
+    dd.enableDynamicRendering = true;
+    dd.enableSwapchain = false;
+    auto dev = std::make_unique<FailingCreateDevice>();
+    if (!dev->Initialize(dd))
+        return nullptr;
+    return dev;
+}
+} // namespace
+#endif
+
+TEST(RGResourcePool, FailedNewTextureIsNotCachedAndRetriesOnRecovery)
+{
+#if defined(RENDERING_HAS_VULKAN)
+    auto dev = MakeFailingCreateDevice();
+    if (!dev)
+        GTEST_SKIP() << "no headless Vulkan device available";
+
+    {
+        RGResourcePool pool(dev.get());
+        dev->FailCreateTexture = true;
+
+        bool fresh = true;
+        const TextureHandle failed = pool.GetOrCreateTexture("History", Tex(256, 256), 0, &fresh);
+        EXPECT_FALSE(failed.IsValid());
+        EXPECT_FALSE(fresh) << "a failed allocation created no fresh physical";
+        EXPECT_EQ(pool.Size(), 0u) << "a failed texture must not enter the pool";
+        EXPECT_EQ(pool.BytesInPool(), 0u) << "a failed texture must not account phantom bytes";
+        EXPECT_EQ(pool.DeferredCount(), 0u);
+        size_t entryCount = 0;
+        pool.ForEachEntry([&](const RGResourcePool::EntryInfo&) { ++entryCount; });
+        EXPECT_EQ(entryCount, 0u);
+
+        dev->FailCreateTexture = false;
+        const uint32_t createsBeforeRetry = dev->CreateTextureCalls;
+        fresh = false;
+        const TextureHandle recovered = pool.GetOrCreateTexture("History", Tex(256, 256), 1, &fresh);
+        EXPECT_TRUE(recovered.IsValid()) << "same desc must retry after failure instead of serving a cached invalid handle";
+        EXPECT_EQ(dev->CreateTextureCalls, createsBeforeRetry + 1u);
+        EXPECT_TRUE(fresh);
+        EXPECT_EQ(pool.Size(), 1u);
+        EXPECT_GT(pool.BytesInPool(), 0u);
+
+        dev->FailCreateTexture = true;
+        fresh = true;
+        EXPECT_FALSE(pool.GetOrCreateTexture("Unrecovered", Tex(64, 64), 2, &fresh).IsValid());
+        EXPECT_FALSE(fresh);
+        EXPECT_EQ(pool.Size(), 1u);
+    }
+    EXPECT_EQ(dev->InvalidTextureDestroys, 0u) << "pool teardown must not destroy invalid texture handles";
+#else
+    GTEST_SKIP() << "Vulkan backend not compiled";
+#endif
+}
+
+TEST(RGResourcePool, FailedTextureResizeKeepsOldLiveEntryAndRetriesOnRecovery)
+{
+#if defined(RENDERING_HAS_VULKAN)
+    auto dev = MakeFailingCreateDevice();
+    if (!dev)
+        GTEST_SKIP() << "no headless Vulkan device available";
+
+    {
+        RGResourcePool pool(dev.get());
+        const TextureHandle h0 = pool.GetOrCreateTexture("HiZ", MipChainTex(64, 64, 4), 0);
+        ASSERT_TRUE(h0.IsValid());
+        pool.RequireTextureUsage("HiZ", TextureUsage::TransferSrc);
+        const TextureHandle h1 = pool.GetOrCreateTexture("HiZ", MipChainTex(64, 64, 4), 1);
+        ASSERT_TRUE(h1.IsValid());
+        ASSERT_NE(h1, h0);
+        pool.TickPoolElements(/*frame=*/3, /*maxIdle=*/100, /*framesInFlight=*/2);
+        ASSERT_EQ(pool.DeferredCount(), 0u);
+
+        pool.MarkTextureInitialized("HiZ");
+        pool.SetState("HiZ", ResourceState::ShaderResource);
+        const TextureViewHandle v1 = pool.GetOrCreateMipView(h1, 1);
+        ASSERT_TRUE(v1.IsValid());
+        const uint64_t bytesBefore = pool.BytesInPool();
+
+        dev->FailCreateTexture = true;
+        bool fresh = true;
+        const TextureHandle failed = pool.GetOrCreateTexture("HiZ", MipChainTex(128, 128, 5), 4, &fresh);
+        EXPECT_FALSE(failed.IsValid());
+        EXPECT_FALSE(fresh);
+        EXPECT_EQ(pool.Size(), 1u);
+        EXPECT_EQ(pool.BytesInPool(), bytesBefore) << "failed resize must keep the old live entry's byte count";
+        EXPECT_EQ(pool.DeferredCount(), 0u) << "failed resize must not retire the live physical";
+        EXPECT_EQ(pool.GetState("HiZ"), ResourceState::ShaderResource) << "failed resize must keep the live entry's state";
+        EXPECT_EQ(pool.GetOrCreateMipView(h1, 1), v1) << "failed resize must keep the live entry's mip views";
+
+        uint64_t recordedLastUsed = 0;
+        pool.ForEachEntry([&](const RGResourcePool::EntryInfo& e) { recordedLastUsed = e.LastUsedFrame; });
+        EXPECT_EQ(recordedLastUsed, 1u) << "failed resize must not bump LastUsedFrame";
+
+        fresh = true;
+        EXPECT_EQ(pool.GetOrCreateTexture("HiZ", MipChainTex(64, 64, 4), 5, &fresh), h1)
+            << "reverting to the old desc reuses the live physical";
+        EXPECT_FALSE(fresh);
+
+        dev->FailCreateTexture = false;
+        fresh = false;
+        const TextureHandle h2 = pool.GetOrCreateTexture("HiZ", MipChainTex(128, 128, 5), 6, &fresh);
+        EXPECT_TRUE(h2.IsValid());
+        EXPECT_NE(h2, h1);
+        EXPECT_TRUE(fresh);
+        EXPECT_EQ(pool.DeferredCount(), 1u) << "old physical retires once the replacement succeeds";
+        EXPECT_GT(pool.BytesInPool(), bytesBefore);
+        EXPECT_EQ(pool.GetState("HiZ"), ResourceState::Undefined);
+        EXPECT_FALSE(pool.GetOrCreateMipView(h1, 1).IsValid());
+
+        pool.RequireTextureUsage("HiZ", TextureUsage::TransferSrc);
+        EXPECT_EQ(pool.GetOrCreateTexture("HiZ", MipChainTex(128, 128, 5), 7), h2)
+            << "RequiredUsage must survive a failed resize";
+        EXPECT_EQ(pool.DeferredCount(), 1u);
+    }
+    EXPECT_EQ(dev->InvalidTextureDestroys, 0u) << "pool teardown must not destroy invalid texture handles";
+#else
+    GTEST_SKIP() << "Vulkan backend not compiled";
+#endif
+}
+
+TEST(RGResourcePool, FailedNewBufferIsNotCachedAndRetriesOnRecovery)
+{
+#if defined(RENDERING_HAS_VULKAN)
+    auto dev = MakeFailingCreateDevice();
+    if (!dev)
+        GTEST_SKIP() << "no headless Vulkan device available";
+
+    {
+        RGResourcePool pool(dev.get());
+        dev->FailCreateBuffer = true;
+
+        bool zeroInit = true;
+        const BufferHandle failed = pool.GetOrCreateBuffer("View0.Mean", Buf(64), 0, &zeroInit);
+        EXPECT_FALSE(failed.IsValid());
+        EXPECT_FALSE(zeroInit) << "a failed allocation created no fresh physical";
+        EXPECT_EQ(pool.Size(), 0u) << "a failed buffer must not enter the pool";
+        EXPECT_EQ(pool.BytesInPool(), 0u) << "a failed buffer must not account phantom bytes";
+        EXPECT_EQ(pool.DeferredCount(), 0u);
+
+        dev->FailCreateBuffer = false;
+        const uint32_t createsBeforeRetry = dev->CreateBufferCalls;
+        zeroInit = false;
+        const BufferHandle recovered = pool.GetOrCreateBuffer("View0.Mean", Buf(64), 1, &zeroInit);
+        EXPECT_TRUE(recovered.IsValid()) << "same desc must retry after failure instead of serving a cached invalid handle";
+        EXPECT_EQ(dev->CreateBufferCalls, createsBeforeRetry + 1u);
+        EXPECT_TRUE(zeroInit);
+        EXPECT_EQ(pool.Size(), 1u);
+        EXPECT_EQ(pool.BytesInPool(), 64u);
+
+        dev->FailCreateBuffer = true;
+        zeroInit = true;
+        EXPECT_FALSE(pool.GetOrCreateBuffer("Unrecovered", Buf(32), 2, &zeroInit).IsValid());
+        EXPECT_FALSE(zeroInit);
+        EXPECT_EQ(pool.Size(), 1u);
+    }
+    EXPECT_EQ(dev->InvalidBufferDestroys, 0u) << "pool teardown must not destroy invalid buffer handles";
+#else
+    GTEST_SKIP() << "Vulkan backend not compiled";
+#endif
+}
+
+TEST(RGResourcePool, FailedBufferResizeKeepsOldLiveEntryAndRetriesOnRecovery)
+{
+#if defined(RENDERING_HAS_VULKAN)
+    auto dev = MakeFailingCreateDevice();
+    if (!dev)
+        GTEST_SKIP() << "no headless Vulkan device available";
+
+    {
+        RGResourcePool pool(dev.get());
+        constexpr uint64_t kKey = 0x5EEDu;
+        const BufferHandle b0 = pool.GetOrCreateBuffer("View0.Mean", Buf(16), 0);
+        ASSERT_TRUE(b0.IsValid());
+        pool.MarkBufferZeroFilled("View0.Mean");
+        pool.SetState("View0.Mean", ResourceState::UnorderedAccess);
+        pool.SetBufferContentKey("View0.Mean", kKey);
+
+        dev->FailCreateBuffer = true;
+        bool zeroInit = true;
+        const BufferHandle failed = pool.GetOrCreateBuffer("View0.Mean", Buf(32), 1, &zeroInit);
+        EXPECT_FALSE(failed.IsValid());
+        EXPECT_FALSE(zeroInit);
+        EXPECT_EQ(pool.Size(), 1u);
+        EXPECT_EQ(pool.BytesInPool(), 16u) << "failed resize must keep the old live entry's byte count";
+        EXPECT_EQ(pool.DeferredCount(), 0u) << "failed resize must not retire the live physical";
+        EXPECT_EQ(pool.GetState("View0.Mean"), ResourceState::UnorderedAccess);
+        EXPECT_EQ(pool.GetBufferContentKey("View0.Mean"), kKey) << "failed resize must keep the live entry's content key";
+
+        uint64_t recordedLastUsed = 0;
+        pool.ForEachEntry([&](const RGResourcePool::EntryInfo& e) { recordedLastUsed = e.LastUsedFrame; });
+        EXPECT_EQ(recordedLastUsed, 0u) << "failed resize must not bump LastUsedFrame";
+
+        zeroInit = true;
+        EXPECT_EQ(pool.GetOrCreateBuffer("View0.Mean", Buf(16), 2, &zeroInit), b0)
+            << "reverting to the old desc reuses the live physical";
+        EXPECT_FALSE(zeroInit);
+        EXPECT_EQ(pool.GetBufferContentKey("View0.Mean"), kKey);
+
+        dev->FailCreateBuffer = false;
+        zeroInit = false;
+        const BufferHandle b1 = pool.GetOrCreateBuffer("View0.Mean", Buf(32), 3, &zeroInit);
+        EXPECT_TRUE(b1.IsValid());
+        EXPECT_NE(b1, b0);
+        EXPECT_TRUE(zeroInit);
+        EXPECT_EQ(pool.DeferredCount(), 1u) << "old physical retires once the replacement succeeds";
+        EXPECT_EQ(pool.BytesInPool(), 32u);
+        EXPECT_EQ(pool.GetState("View0.Mean"), ResourceState::Undefined);
+        EXPECT_EQ(pool.GetBufferContentKey("View0.Mean"), 0u);
+    }
+    EXPECT_EQ(dev->InvalidBufferDestroys, 0u) << "pool teardown must not destroy invalid buffer handles";
+#else
+    GTEST_SKIP() << "Vulkan backend not compiled";
+#endif
+}
+
+#if defined(RENDERING_HAS_VULKAN)
+namespace
+{
+TextureDesc StorageTex(uint32_t size)
+{
+    TextureDesc desc = Tex(size, size);
+    desc.usage |= static_cast<uint32_t>(TextureUsage::UnorderedAccess);
+    return desc;
+}
+
+void DeclareStorageWrite(RGFrame& frame, RGTexture target)
+{
+    frame.AddComputePass(
+        "WriteTexture", 0,
+        [target](RGPassBuilder& p)
+        {
+            p.Write(target);
+            p.PreventCulling();
+        },
+        [](RGContext&) {});
+}
+
+void DeclareKeyedWrite(RGFrame& frame, RGBuffer target, uint64_t key)
+{
+    frame.AddComputePass(
+        "WriteBuffer", 0,
+        [target](RGPassBuilder& p)
+        {
+            p.Write(target);
+            p.CommitsContentKey(target);
+            p.PreventCulling();
+        },
+        [target, key](RGContext& ctx) { ctx.CommitContentKey(target, key); });
+}
+} // namespace
+#endif
+
+// A frame whose resize failed never touches the old physical, so what the pool holds of it stays: the layout, the
+// arm of a texture that no frame filled yet, the arm of a buffer that no frame zero-filled, and the key of a buffer's
+// content.
+TEST(RGResourcePool, AFrameThatRunsAfterAFailedResizeLeavesTheOldEntryAsItWas)
+{
+#if defined(RENDERING_HAS_VULKAN)
+    auto dev = MakeFailingCreateDevice();
+    if (!dev)
+        GTEST_SKIP() << "no headless Vulkan device available";
+    FramePools pools(dev.get());
+    RGFrame frame(dev.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+    constexpr uint64_t kOldKey = 0x01Du;
+    constexpr uint64_t kNewKey = 0x2E2u;
+
+    frame.BeginFrame(0);
+    const RGTexture history = frame.ImportPersistentTexture("History", StorageTex(64));
+    const RGBuffer mean = frame.ImportPersistentBuffer("Mean", Buf(16));
+    const TextureHandle oldTexture = frame.PhysicalTexture(history);
+    ASSERT_TRUE(oldTexture.IsValid());
+    DeclareStorageWrite(frame, history);
+    frame.AddComputePass(
+        "ReadTexture", 0,
+        [history](RGPassBuilder& p)
+        {
+            p.Read(history);
+            p.PreventCulling();
+        },
+        [](RGContext&) {});
+    DeclareKeyedWrite(frame, mean, kOldKey);
+    frame.Execute();
+    ASSERT_EQ(pools.Persistent.GetState("History"), ResourceState::ShaderResource);
+    ASSERT_EQ(pools.Persistent.GetBufferContentKey("Mean"), kOldKey);
+
+    frame.BeginFrame(1);
+    dev->FailCreateTexture = true;
+    dev->FailCreateBuffer = true;
+    const RGTexture failedHistory = frame.ImportPersistentTexture("History", StorageTex(128));
+    const RGBuffer failedMean = frame.ImportPersistentBuffer("Mean", Buf(32));
+    dev->FailCreateTexture = false;
+    dev->FailCreateBuffer = false;
+    ASSERT_FALSE(frame.PhysicalTexture(failedHistory).IsValid());
+    EXPECT_EQ(frame.PersistentBufferContentKey(failedMean), 0u) << "the frame has no buffer that holds the old content";
+    DeclareStorageWrite(frame, failedHistory);
+    frame.MarkPersistentTextureInitialized(failedHistory);
+    frame.AddBufferZeroInit(failedMean, "ZeroInit");
+    DeclareKeyedWrite(frame, failedMean, kNewKey);
+    frame.Execute();
+
+    EXPECT_EQ(pools.Persistent.GetState("History"), ResourceState::ShaderResource)
+        << "the next barrier of the old texture would start from a layout that it does not have";
+    EXPECT_EQ(pools.Persistent.GetBufferContentKey("Mean"), kOldKey)
+        << "the old buffer does not hold what the failed frame computed";
+
+    frame.BeginFrame(2);
+    bool fresh = false;
+    const RGTexture again = frame.ImportPersistentTexture("History", StorageTex(64), &fresh);
+    EXPECT_EQ(frame.PhysicalTexture(again), oldTexture);
+    EXPECT_TRUE(fresh) << "no frame that ran filled the old texture";
+    bool needsZeroInit = false;
+    (void)frame.ImportPersistentBuffer("Mean", Buf(16), &needsZeroInit);
+    EXPECT_TRUE(needsZeroInit) << "no frame that ran zero-filled the old buffer";
+#else
+    GTEST_SKIP() << "Vulkan backend not compiled";
+#endif
+}
+
+// The pool holds no entry for a new texture whose creation failed, so a frame that uses it has nothing to write back,
+// and the log gets no line in each frame about a name that the pool does not know.
+TEST(RGResourcePool, AFrameThatRunsAfterAFailedNewImportWritesNothingBack)
+{
+#if defined(RENDERING_HAS_VULKAN)
+    auto dev = MakeFailingCreateDevice();
+    if (!dev)
+        GTEST_SKIP() << "no headless Vulkan device available";
+    FramePools pools(dev.get());
+    RGFrame frame(dev.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+
+    GameEngine::TestLog::ScopedUninitializedLoggerRestore loggerRestore;
+    std::vector<std::string> log;
+    bool ran = false;
+    {
+        GameEngine::TestLog::ScopedLogCapture capture(&log, Logger::LogLevel::Warning);
+        frame.BeginFrame(0);
+        dev->FailCreateTexture = true;
+        const RGTexture history = frame.ImportPersistentTexture("History", StorageTex(64));
+        dev->FailCreateTexture = false;
+        frame.RequireTransferUsage(history, TextureUsage::TransferSrc);
+        frame.AddComputePass(
+            "ReadTexture", 0,
+            [history](RGPassBuilder& p)
+            {
+                p.Read(history);
+                p.PreventCulling();
+            },
+            [&ran](RGContext&) { ran = true; });
+        frame.Execute();
+        Logger::Log::Flush();
+    }
+    EXPECT_TRUE(ran);
+    EXPECT_EQ(pools.Persistent.Size(), 0u);
+    for (const std::string& line : log)
+        EXPECT_EQ(line.find("unknown resource"), std::string::npos) << line;
+#else
+    GTEST_SKIP() << "Vulkan backend not compiled";
+#endif
 }

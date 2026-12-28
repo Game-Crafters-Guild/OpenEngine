@@ -9,6 +9,7 @@ namespace GameEngine::Particles
 // One factory per built-in processor, each defined in that processor's own file.
 ParticleProcessorDescriptor MakePropertyProcessorDescriptor();
 ParticleProcessorDescriptor MakeAccelerationProcessorDescriptor();
+ParticleProcessorDescriptor MakeAttractProcessorDescriptor();
 ParticleProcessorDescriptor MakeDragProcessorDescriptor();
 ParticleProcessorDescriptor MakeLimitSpeedProcessorDescriptor();
 ParticleProcessorDescriptor MakeNoiseProcessorDescriptor();

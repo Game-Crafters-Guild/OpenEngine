@@ -28,9 +28,9 @@ enum class TextureAlphaContent : uint8 {
 TextureAlphaContent ProbeTextureAlphaFromBytes(const uint8* bytes, size_t size,
                                                std::string_view extensionHint = {});
 
-/// Reads a bounded prefix of the file (enough for every recognized header)
-/// and forwards to ProbeTextureAlphaFromBytes. Unreadable files report
-/// MaybeAlpha.
+/// Reads a bounded prefix of the file (enough for every recognized header),
+/// from the game's packed content first, else the disk, and forwards to
+/// ProbeTextureAlphaFromBytes. Unreadable files report MaybeAlpha.
 TextureAlphaContent ProbeTextureFileAlpha(const std::filesystem::path& path);
 
 } // namespace GameEngine

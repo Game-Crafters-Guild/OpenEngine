@@ -4,7 +4,7 @@
 // normals integrate the SAME sector mask; both include distance falloff.
 // Original sweep ported from SpartanEngine (license below). The depth guide,
 // filtered mip sampling, sector moment integration and temporal path are engine code.
-// Output: rgba16f, rgb = world bent normal, a = visibility (1 = unoccluded).
+// Output: rgba8, rgb = encoded world bent normal, a = visibility (1 = unoccluded).
 // References: Jimenez et al. 2016; Therrien et al. 2023 visibility bitmasks.
 //
 // -----------------------------------------------------------------------------
@@ -30,7 +30,7 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform sampler2D uDepth;
-layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D uAO;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D uAO;
 layout(set = 0, binding = 2) uniform sampler2D uGuide;
 layout(set = 0, binding = 3) uniform sampler2D uDepthMips;
 #include "AmbientOcclusion/gtao_geometry.glsl"
@@ -65,18 +65,29 @@ void main()
     float raw = guide.z;
     if (raw <= 0.0 || pc.aoRadius <= 0.0)
     {
-        imageStore(uAO, pix, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(uAO, pix, kGtaoClearEncoded);
         return;
     }
     vec3 position = GE_GtaoPosition(uv, raw);
-    vec3 normal = GE_GtaoNormal(uDepth, uv, position);
-    vec3 v = GE_GtaoViewVector(position);
     vec2 texel = 1.0 / vec2(fullSize);
     // At centre depth, independent of silhouette neighbours and valid for
     // perspective/orthographic projection and non-square pixel footprints.
     vec2 pixelSize = vec2(length(GE_GtaoPosition(uv + vec2(texel.x, 0.0), raw) - position),
                           length(GE_GtaoPosition(uv + vec2(0.0, texel.y), raw) - position));
     vec2 radiusPixels = pc.aoRadius / max(pixelSize, vec2(1e-5));
+    // Skip and smoothly fade distant geometry whose world-space AO radius projects
+    // under a few pixels, where snapped 1-pixel taps only jitter and sparkle.
+    const float kFarFadeStartPx = 1.5;
+    const float kFarFadeEndPx = 4.0;
+    float maxRadiusPx = max(radiusPixels.x, radiusPixels.y);
+    if (maxRadiusPx <= kFarFadeStartPx)
+    {
+        imageStore(uAO, pix, kGtaoClearEncoded);
+        return;
+    }
+    float farFade = smoothstep(kFarFadeStartPx, kFarFadeEndPx, maxRadiusPx);
+    vec3 normal = GE_GtaoNormal(uDepth, uv, position);
+    vec3 v = GE_GtaoViewVector(position);
     float rotation = GE_GtaoInterleavedGradientNoise(vec2(pix) + float(pc.noiseFrame) * vec2(5.588238));
     float jitter = fract(rotation * 1.6180339887);
     float visibleIntegral = 0.0;
@@ -103,20 +114,37 @@ void main()
         {
             float t = (float(step) + jitter) / float(pc.steps);
             vec2 offsetPixels = round(mix(minS, 1.0, t * t) * omega);
-            // Keep fine contact taps at mip zero; distant taps use a filtered
-            // footprint rather than unrelated full-res point samples.
-            float lod = clamp(floor(log2(max(length(offsetPixels), 1.0))) - 3.0,
-                              0.0, float(textureQueryLevels(uDepthMips) - 1));
-            vec2 mipSize = vec2(textureSize(uDepthMips, int(lod)));
+            float distPx = length(offsetPixels);
+            // Sample full-resolution raw depth directly for near taps; distant taps
+            // sample the half-resolution filtered depth pyramid.
+            bool useFullDepth = distPx < 16.0;
+            float lod = 0.0;
+            vec2 sampleSize = vec2(fullSize);
+            if (!useFullDepth)
+            {
+                lod = clamp(floor(log2(distPx)) - 4.0,
+                            0.0, float(textureQueryLevels(uDepthMips) - 1));
+                sampleSize = vec2(textureSize(uDepthMips, int(lod)));
+            }
             for (int sideIndex = 0; sideIndex < 2; ++sideIndex)
             {
                 float side = sideIndex == 0 ? 1.0 : -1.0;
                 vec2 tapUV = uv + side * offsetPixels * texel;
                 if (!GE_GtaoInside(tapUV)) continue;
-                tapUV = (floor(tapUV * mipSize) + 0.5) / mipSize;
-                float z = textureLod(uDepthMips, tapUV, lod).r;
-                if (z <= 0.0) continue;
-                vec3 delta = GE_GtaoPosition(tapUV, GE_GtaoRawDepth(z)) - position;
+                tapUV = (floor(tapUV * sampleSize) + 0.5) / sampleSize;
+                float rawTap = 0.0;
+                if (useFullDepth)
+                {
+                    rawTap = textureLod(uDepth, tapUV, 0.0).r;
+                    if (rawTap <= 0.0) continue;
+                }
+                else
+                {
+                    float z = textureLod(uDepthMips, tapUV, lod).r;
+                    if (z <= 0.0) continue;
+                    rawTap = GE_GtaoRawDepth(z);
+                }
+                vec3 delta = GE_GtaoPosition(tapUV, rawTap) - position;
                 float distance = length(delta);
                 if (distance <= 1e-6 || distance >= pc.aoRadius) continue;
                 // Coplanar/below-surface samples cannot block this hemisphere.
@@ -141,10 +169,11 @@ void main()
         bent += projectedLength * (tangent * moments.y + v * moments.z);
     }
     float visibility = totalIntegral > 1e-6 ? clamp(visibleIntegral / totalIntegral, 0.0, 1.0) : 1.0;
-    visibility = pow(visibility, pc.aoIntensity);
+    visibility = mix(1.0, pow(visibility, pc.aoIntensity), farFade);
     vec3 bentView = anyOcclusion && dot(bent, bent) > 1e-8 ? normalize(bent) : normal;
     // Numerical quadrature must not point below the receiving hemisphere.
     bentView = normalize(bentView - normal * min(dot(bentView, normal), 0.0) + normal * 1e-5);
+    bentView = normalize(mix(normal, bentView, farFade));
     vec3 bent_world = normalize(transpose(mat3(ge_viewRel)) * bentView);
 #if defined(GE_COMPAT_PROFILE)
     if (any(notEqual(bent_world, bent_world)) || any(greaterThan(abs(bent_world), vec3(3.402823e38))) ||
@@ -153,8 +182,8 @@ void main()
     if (any(isnan(bent_world)) || any(isinf(bent_world)) || isnan(visibility))
 #endif
     {
-        imageStore(uAO, pix, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(uAO, pix, kGtaoClearEncoded);
         return;
     }
-    imageStore(uAO, pix, vec4(bent_world, visibility));
+    imageStore(uAO, pix, GE_GtaoEncode(bent_world, visibility));
 }

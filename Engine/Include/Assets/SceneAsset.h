@@ -8,8 +8,7 @@ namespace GameEngine
 
 // Human-readable scene text: a scene (.scene, AssetType::Scene) or a prefab (.prefab,
 // AssetType::Prefab), which share one grammar. This is primarily an editor-authoring format.
-// Runtime loading is performed by Scene::ReadSceneInto which consumes the file
-// and instantiates entities into an ECS World.
+// SceneLoader reads the scene file itself and makes its entities in a world.
 class SceneAsset final : public Asset
 {
   public:

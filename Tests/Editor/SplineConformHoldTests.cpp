@@ -15,20 +15,27 @@
 #include "Engine/Rendering/PrimitiveGenerator.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Picking/EditorPickProviders.h"
+#include "Picking/ScenePick.h"
+#include "SceneView/SplineTool/SplineDrapeCache.h"
+#include "SplineRecipes/Paving/PavedRoads.h"
 #include "SplineRecipes/RecipeBuildStates.h"
 #include "SplineRecipes/RecipeControllers.h"
 #include "SplineRecipes/SplineExtrudeController.h"
 #include "SplineRecipes/SplineFenceController.h"
 #include "SplineRecipes/SplinePlacementController.h"
 #include "SplineRecipes/SplineSurfaceConform.h"
+#include "SplineRecipes/Wake/RecipeSignals.h"
+#include "SettledConformRay.h"
 #include "SharedHeadlessDevice.h"
 #include "SplineECS/SplineNetwork.h"
 #include "SplineECS/SplineService.h"
+#include "StoppedClock.h"
 
 #include "PendingBvhGrid.h"
 
 #include <algorithm>
 #include <iterator>
+#include <span>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -36,8 +43,8 @@
 using namespace PendingBvhGrid;
 using GameEngine::SplineRecipes::ConformHold;
 using GameEngine::SplineRecipes::ConformMissTally;
-using GameEngine::SplineRecipes::ConformRayDown;
 using GameEngine::SplineRecipes::HoldForPendingBvh;
+using GameEngine::SplineRecipes::Test::SettledConformRayDown;
 
 namespace
 {
@@ -177,6 +184,21 @@ class SplineConformHoldTests : public PendingBvhGridTest
     }
 
     static constexpr GameEngine::uint64 kSettleUpdates = 10u;
+    // The requests for the scene TLAS in one settled update with no workers: the wait of UpdateUntilSettled, then the
+    // read of the signals and their request for the next update. A rebuild asks once more.
+    static constexpr GameEngine::uint64 kRequestsPerSettledUpdate = 3u;
+
+    // One update of `controller` alone, inside the signals of an update, as RecipeControllers runs it.
+    template <class Controller, class... Paving>
+    void UpdateAlone(Controller& controller, GameEngine::Engine::Renderer::RenderServices& renderServices,
+                     float deltaSeconds, const Paving&... paving)
+    {
+        m_Signals.BeginUpdate(m_World, controller.RecipeCount());
+        controller.Update(m_World, &renderServices, renderServices.GetMeshGPURegistry(), deltaSeconds, m_States,
+                          m_Signals, paving...);
+        m_Signals.EndUpdate(m_World);
+        m_World.ProcessCommands();
+    }
 
     // Enough updates of a fence or a placement controller for a change to settle, a held
     // rebuild included.
@@ -184,11 +206,10 @@ class SplineConformHoldTests : public PendingBvhGridTest
     void UpdateUntilSettled(Controller& controller, GameEngine::Engine::Renderer::RenderServices& renderServices)
     {
         constexpr float kFrameSeconds = 0.3f;
-        GameEngine::SplineRecipes::RecipeBuildStates states;
         for (GameEngine::uint64 i = 0; i < kSettleUpdates; ++i)
         {
-            controller.Update(m_World, renderServices, kFrameSeconds, states);
-            m_World.ProcessCommands();
+            GameEngine::Scene::GetSceneTlas(m_World).WaitCurrent(m_World); // RecipeControllers keeps it current
+            UpdateAlone(controller, renderServices, kFrameSeconds);
         }
     }
 
@@ -238,6 +259,8 @@ class SplineConformHoldTests : public PendingBvhGridTest
     bool m_OwnsSplines = false;
     // The render services of a test that builds pieces; TearDown shuts them down.
     GameEngine::Engine::Renderer::RenderServices m_RenderServices;
+    GameEngine::SplineRecipes::RecipeBuildStates m_States;
+    GameEngine::SplineRecipes::RecipeSignals m_Signals;
     const GUID m_BoxGuid = GUID::Generate();
     GameEngine::SharedPtr<GameEngine::ModelAsset> m_Box;
 
@@ -256,7 +279,7 @@ TEST_F(SplineConformHoldTests, AConformOverAMeshWithAPendingBvhHoldsAndLandsWhen
     const Vector3 sample(3.1f, 0.0f, -2.7f);
     GameEngine::SplineRecipes::ConformMissTally whilePending;
     Vector3 hit;
-    EXPECT_FALSE(GameEngine::SplineRecipes::ConformRayDown(m_World, GameEngine::Mathematics::WorldPosition{}, sample, {}, hit, nullptr, &whilePending))
+    EXPECT_FALSE(SettledConformRayDown(m_World, GameEngine::Mathematics::WorldPosition{}, sample, hit, nullptr, &whilePending))
         << "the conform waited for the BVH or landed on the mesh's box";
     EXPECT_EQ(whilePending.PendingBvh, 1u);
     EXPECT_EQ(whilePending.Misses, 0u) << "a pending mesh was reported as no ground";
@@ -266,12 +289,43 @@ TEST_F(SplineConformHoldTests, AConformOverAMeshWithAPendingBvhHoldsAndLandsWhen
 
     ASSERT_NE(MeshBvhCache::Instance().GetOrBuild(m_Guid, 0, Grid()), nullptr);
     GameEngine::SplineRecipes::ConformMissTally published;
-    ASSERT_TRUE(GameEngine::SplineRecipes::ConformRayDown(m_World, GameEngine::Mathematics::WorldPosition{}, sample, {}, hit, nullptr, &published));
+    ASSERT_TRUE(SettledConformRayDown(m_World, GameEngine::Mathematics::WorldPosition{}, sample, hit, nullptr, &published));
     EXPECT_NEAR(hit.y, SurfaceHeight(sample.x, sample.z), 0.01f);
     EXPECT_EQ(published.PendingBvh, 0u);
     EXPECT_FALSE(HoldForPendingBvh(published, GameEngine::ECS::EntityHandle{7u, 1u}, hold));
     EXPECT_FALSE(hold.Held);
     EXPECT_FALSE(hold.Reported) << "the next hold would not be logged";
+}
+
+// The overlay's line over such a mesh is measured again in each pass until the BVH is published, and then lies on it.
+TEST_F(SplineConformHoldTests, ADrapeOverAMeshWithAPendingBvhLiesOnItWhenItIsPublished)
+{
+    const GameEngine::ECS::EntityHandle entity = CreateExtrudeAcrossTheGrid();
+    const auto spline = *m_World.GetComponent<Components::SplineComponent>(entity);
+    auto& splines = GameEngine::SplineECS::SplineService::Get();
+    const GameEngine::SplineECS::SplineHandle handle(spline.SplineDataIndex, spline.SplineDataGeneration);
+    GameEngine::Editor::SceneTools::SplineDrapeCache cache(&GameEngine::TestUtils::StoppedClock);
+    const auto runPass = [&]
+    {
+        cache.BeginPass(nullptr);
+        cache.Request(m_World, splines, entity, spline, *splines.GetSplineData(handle), WorldPosition{},
+                      GameEngine::Mathematics::Matrix4x4::Identity(), /*wantEdges=*/false, /*selected=*/false);
+        cache.CastRays(m_World);
+    };
+    runPass();
+    GameEngine::SplineRecipes::ConformMissTally afterThePass;
+    Vector3 hit;
+    SettledConformRayDown(m_World, WorldPosition{}, Vector3(0.0f, 0.0f, 0.5f), hit, nullptr, &afterThePass);
+    ASSERT_EQ(afterThePass.PendingBvh, 1u) << "the BVH was there before the pass: the case is void";
+
+    ASSERT_NE(MeshBvhCache::Instance().GetOrBuild(m_Guid, 0, Grid()), nullptr);
+    for (int pass = 0; pass < 4; ++pass)
+        runPass();
+    const std::vector<Vector3>& line = cache.DrapeOf(entity).Polylines.Center;
+    ASSERT_GE(line.size(), 2u);
+    for (const Vector3& point : line)
+        EXPECT_NEAR(point.y, SurfaceHeight(point.x, point.z) + GameEngine::Editor::SceneTools::kDrapeSurfaceLiftMetres, 0.01f)
+            << "at x " << point.x;
 }
 
 TEST_F(SplineConformHoldTests, AConformOverAPickProviderEntityGivesNoHit)
@@ -285,8 +339,27 @@ TEST_F(SplineConformHoldTests, AConformOverAPickProviderEntityGivesNoHit)
     Picking::EditorPickProviderRegistry::Get().Register(kConformTestProviderType, std::move(provider));
 
     Vector3 hit;
-    EXPECT_FALSE(GameEngine::SplineRecipes::ConformRayDown(m_World, GameEngine::Mathematics::WorldPosition{}, Vector3(101.0f, 0.0f, 1.0f), {}, hit))
+    EXPECT_FALSE(SettledConformRayDown(m_World, GameEngine::Mathematics::WorldPosition{}, Vector3(101.0f, 0.0f, 1.0f), hit))
         << "the conform landed on an editor pick provider's mesh, which a Player has no provider for";
+}
+
+// A pick that leaves generated entities out passes through the mesh of a pick provider when its entity is one.
+TEST_F(SplineConformHoldTests, APickThatLeavesGeneratedEntitiesOutPassesThroughAPickProvidersMesh)
+{
+    ASSERT_NE(MeshBvhCache::Instance().GetOrBuild(m_Guid, 0, Grid()), nullptr);
+    s_ProviderEntity = CreateBareEntityAt(100.0f, 0.0f);
+    s_ProviderModel = m_Guid;
+    s_ProviderWorld = &m_World;
+    Picking::EditorPickProvider provider;
+    provider.Enumerate = &EnumerateTestProvider;
+    Picking::EditorPickProviderRegistry::Get().Register(kConformTestProviderType, std::move(provider));
+    m_World.AddComponentImmediate(s_ProviderEntity, Components::RuntimeOnlyEntity{});
+    const WorldRay down = WorldRayDownAt(101.0f, 1.0f);
+
+    PickOptions options;
+    ASSERT_EQ(Picking::PickScene(down, m_World, options).Best.Entity, s_ProviderEntity);
+    options.IncludeGenerated = false;
+    EXPECT_FALSE(Picking::PickScene(down, m_World, options).Hit);
 }
 
 TEST_F(SplineConformHoldTests, AConformOverARendererWithNoCpuMeshGivesNoHit)
@@ -297,7 +370,7 @@ TEST_F(SplineConformHoldTests, AConformOverARendererWithNoCpuMeshGivesNoHit)
     m_World.AddComponentImmediate(runtime, renderer);
 
     Vector3 hit;
-    EXPECT_FALSE(GameEngine::SplineRecipes::ConformRayDown(m_World, GameEngine::Mathematics::WorldPosition{}, Vector3(-99.0f, 0.0f, 1.0f), {}, hit))
+    EXPECT_FALSE(SettledConformRayDown(m_World, GameEngine::Mathematics::WorldPosition{}, Vector3(-99.0f, 0.0f, 1.0f), hit))
         << "the conform landed on the top of a renderer's box";
 }
 
@@ -312,19 +385,17 @@ TEST_F(SplineConformHoldTests, AnExtrudeHeldByAPendingBvhBuildsOnTheUpdateAfterI
     ASSERT_TRUE(m_RenderServices.Initialize(device));
     CreateExtrudeAcrossTheGrid();
     GameEngine::SplineRecipes::SplineExtrudeController controller;
-    GameEngine::SplineRecipes::RecipeBuildStates states;
     const GameEngine::SplineRecipes::PavingRoadTrims trims;
+    const GameEngine::SplineRecipes::PavedRoads noRoads{trims};
 
-    controller.Update(m_World, m_RenderServices, 0.0f, states, trims, {}, {});
-    m_World.ProcessCommands();
+    UpdateAlone(controller, m_RenderServices, 0.0f, noRoads);
     EXPECT_EQ(CountGeneratedChunks(), 0u) << "the held rebuild built pieces over the pending mesh";
 
     ASSERT_NE(MeshBvhCache::Instance().GetOrBuild(m_Guid, 0, Grid()), nullptr);
-    controller.Update(m_World, m_RenderServices, 0.0f, states, trims, {}, {});
-    m_World.ProcessCommands();
+    UpdateAlone(controller, m_RenderServices, 0.0f, noRoads);
     EXPECT_GT(CountGeneratedChunks(), 0u) << "the held recipe never built once the BVH was published";
 
-    controller.Shutdown(m_World, &m_RenderServices);
+    controller.Shutdown(m_World, &m_RenderServices.GetMeshGPURegistry());
 }
 
 // A road edited while the paved region it enters waits for a pending BVH keeps its strip until the
@@ -338,7 +409,7 @@ TEST_F(SplineConformHoldTests, ARoadEditedWhileItsPavedRegionIsHeldKeepsItsStrip
     const bool ownsNetwork = !GameEngine::SplineECS::SplineNetwork::IsInitialized();
     if (ownsNetwork)
         GameEngine::SplineECS::SplineNetwork::Initialize();
-    GameEngine::SplineRecipes::RecipeControllers controllers;
+    GameEngine::SplineRecipes::RecipeControllers controllers(m_RenderServices.GetMeshGPURegistry());
 
     // The square paves over the terrain-only ground (none here) first: the grid's BVH stays unasked.
     const GameEngine::ECS::EntityHandle square =
@@ -407,7 +478,8 @@ TEST_F(SplineConformHoldTests, AFenceRidesAMeshThatArrivesUnderItAfterItsFirstBu
     recipe.Parts[0] = {Components::ModelRef(RegisterBox()), Components::SplineFencePartKind::Span};
     const GameEngine::ECS::EntityHandle fence = CreateRecipeAcrossTheGrid(recipe);
 
-    GameEngine::SplineRecipes::SplineFenceController controller;
+    GameEngine::SplineRecipes::SplinePieceModelCache modelCache;
+    GameEngine::SplineRecipes::SplineFenceController controller(modelCache);
     UpdateUntilSettled(controller, m_RenderServices);
     const std::vector<std::vector<double>> beforeTheMesh = PiecePosesUnder(fence);
     ASSERT_FALSE(beforeTheMesh.empty()) << "the fence built no pieces";
@@ -415,19 +487,21 @@ TEST_F(SplineConformHoldTests, AFenceRidesAMeshThatArrivesUnderItAfterItsFirstBu
     AddSlabUnderTheRun();
     UpdateUntilSettled(controller, m_RenderServices);
     const std::vector<std::vector<double>> afterTheMesh = PiecePosesUnder(fence);
-    // A settled fence requests the scene TLAS once per update and casts no conform ray.
+    // A settled fence asks for no scene TLAS of its own, so it does not rebuild and casts no conform ray.
     const GameEngine::uint64 requestsBefore = GameEngine::Scene::GetSceneTlas(m_World).GetRequestCountForTesting();
     UpdateUntilSettled(controller, m_RenderServices);
-    EXPECT_EQ(GameEngine::Scene::GetSceneTlas(m_World).GetRequestCountForTesting() - requestsBefore, kSettleUpdates);
-    controller.Shutdown(m_World, &m_RenderServices);
+    EXPECT_EQ(GameEngine::Scene::GetSceneTlas(m_World).GetRequestCountForTesting() - requestsBefore,
+              kSettleUpdates * kRequestsPerSettledUpdate);
+    controller.Shutdown(m_World, &m_RenderServices.GetMeshGPURegistry());
     m_World.ProcessCommands();
 
-    GameEngine::SplineRecipes::SplineFenceController firstBuild;
+    GameEngine::SplineRecipes::SplinePieceModelCache firstBuildCache;
+    GameEngine::SplineRecipes::SplineFenceController firstBuild(firstBuildCache);
     UpdateUntilSettled(firstBuild, m_RenderServices);
     const std::vector<std::vector<double>> builtOverTheMesh = PiecePosesUnder(fence);
     EXPECT_NE(builtOverTheMesh, beforeTheMesh) << "positive control: the fence does not reach the mesh";
     EXPECT_EQ(afterTheMesh, builtOverTheMesh) << "the fence kept the ground it measured before the mesh arrived";
-    firstBuild.Shutdown(m_World, &m_RenderServices);
+    firstBuild.Shutdown(m_World, &m_RenderServices.GetMeshGPURegistry());
 }
 
 // Tiles placed along a spline conform to the meshes under them. A mesh that arrives under a
@@ -443,7 +517,8 @@ TEST_F(SplineConformHoldTests, APlacementRidesAMeshThatArrivesUnderItAfterItsFir
     recipe.StraightPool[0] = Components::ModelRef(RegisterBox());
     const GameEngine::ECS::EntityHandle row = CreateRecipeAcrossTheGrid(recipe);
 
-    GameEngine::SplineRecipes::SplinePlacementController controller;
+    GameEngine::SplineRecipes::SplinePieceModelCache modelCache;
+    GameEngine::SplineRecipes::SplinePlacementController controller(modelCache);
     UpdateUntilSettled(controller, m_RenderServices);
     const std::vector<std::vector<double>> beforeTheMesh = PiecePosesUnder(row);
     ASSERT_FALSE(beforeTheMesh.empty()) << "the placement built no tiles";
@@ -451,14 +526,16 @@ TEST_F(SplineConformHoldTests, APlacementRidesAMeshThatArrivesUnderItAfterItsFir
     AddSlabUnderTheRun();
     UpdateUntilSettled(controller, m_RenderServices);
     const std::vector<std::vector<double>> afterTheMesh = PiecePosesUnder(row);
-    // A settled row requests the scene TLAS once per update and casts no conform ray.
+    // A settled row asks for no scene TLAS of its own, so it does not rebuild and casts no conform ray.
     const GameEngine::uint64 requestsBefore = GameEngine::Scene::GetSceneTlas(m_World).GetRequestCountForTesting();
     UpdateUntilSettled(controller, m_RenderServices);
-    EXPECT_EQ(GameEngine::Scene::GetSceneTlas(m_World).GetRequestCountForTesting() - requestsBefore, kSettleUpdates);
+    EXPECT_EQ(GameEngine::Scene::GetSceneTlas(m_World).GetRequestCountForTesting() - requestsBefore,
+              kSettleUpdates * kRequestsPerSettledUpdate);
     controller.Shutdown(m_World);
     m_World.ProcessCommands();
 
-    GameEngine::SplineRecipes::SplinePlacementController firstBuild;
+    GameEngine::SplineRecipes::SplinePieceModelCache firstBuildCache;
+    GameEngine::SplineRecipes::SplinePlacementController firstBuild(firstBuildCache);
     UpdateUntilSettled(firstBuild, m_RenderServices);
     const std::vector<std::vector<double>> builtOverTheMesh = PiecePosesUnder(row);
     EXPECT_NE(builtOverTheMesh, beforeTheMesh) << "positive control: the tiles do not reach the mesh";
@@ -466,38 +543,41 @@ TEST_F(SplineConformHoldTests, APlacementRidesAMeshThatArrivesUnderItAfterItsFir
     firstBuild.Shutdown(m_World);
 }
 
-// One update of the extrude recipes requests the scene TLAS once, however many of them conform
-// to the scene.
-TEST_F(SplineConformHoldTests, AnExtrudeUpdateRequestsTheSceneTlasOnceForAllItsRecipes)
+// An update of the recipes requests the scene TLAS as often for many recipes that conform to the scene as for one.
+TEST_F(SplineConformHoldTests, TheRequestsForTheSceneTlasDoNotGrowWithTheRecipes)
 {
     constexpr int kUpdates = 10;
     constexpr int kSteadyUpdates = 4;
-    constexpr float kFrameSeconds = 0.3f;
     GameEngine::Rendering::IDevice* device = SharedHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "no Vulkan device available";
     ASSERT_TRUE(m_RenderServices.Initialize(device));
     ASSERT_NE(MeshBvhCache::Instance().GetOrBuild(m_Guid, 0, Grid()), nullptr);
-    CreateExtrudeAcrossTheGrid();
-    CreateExtrudeAcrossTheGrid();
-    GameEngine::SplineRecipes::SplineExtrudeController controller;
-    GameEngine::SplineRecipes::RecipeBuildStates states;
-    const GameEngine::SplineRecipes::PavingRoadTrims trims;
-    for (int i = 0; i < kUpdates; ++i)
-    {
-        controller.Update(m_World, m_RenderServices, kFrameSeconds, states, trims, {}, {});
-        m_World.ProcessCommands();
-    }
-    ASSERT_GT(CountGeneratedChunks(), 0u) << "the recipes never built";
-
+    const bool ownsNetwork = !GameEngine::SplineECS::SplineNetwork::IsInitialized();
+    if (ownsNetwork)
+        GameEngine::SplineECS::SplineNetwork::Initialize();
+    GameEngine::SplineRecipes::RecipeControllers controllers(m_RenderServices.GetMeshGPURegistry());
     const GameEngine::Scene::SceneTlas& tlas = GameEngine::Scene::GetSceneTlas(m_World);
-    const GameEngine::uint64 requestsBefore = tlas.GetRequestCountForTesting();
-    for (int i = 0; i < kSteadyUpdates; ++i)
+    const auto requestsOfSteadyUpdates = [&]
     {
-        controller.Update(m_World, m_RenderServices, kFrameSeconds, states, trims, {}, {});
-        m_World.ProcessCommands();
-    }
-    EXPECT_EQ(tlas.GetRequestCountForTesting() - requestsBefore, static_cast<GameEngine::uint64>(kSteadyUpdates));
+        for (int i = 0; i < kUpdates; ++i)
+            UpdateRecipes(controllers, m_RenderServices);
+        const GameEngine::uint64 before = tlas.GetRequestCountForTesting();
+        for (int i = 0; i < kSteadyUpdates; ++i)
+            UpdateRecipes(controllers, m_RenderServices);
+        return tlas.GetRequestCountForTesting() - before;
+    };
 
-    controller.Shutdown(m_World, &m_RenderServices);
+    CreateExtrudeAcrossTheGrid();
+    const GameEngine::uint64 withOne = requestsOfSteadyUpdates();
+    const size_t chunksOfOne = CountGeneratedChunks();
+    ASSERT_GT(chunksOfOne, 0u) << "the recipe never built";
+    EXPECT_GT(withOne, 0u) << "nobody keeps the tree current";
+    CreateExtrudeAcrossTheGrid();
+    EXPECT_EQ(requestsOfSteadyUpdates(), withOne);
+    EXPECT_GT(CountGeneratedChunks(), chunksOfOne) << "the second recipe never built";
+
+    controllers.ReleaseSceneScoped(m_World, &m_RenderServices);
+    if (ownsNetwork)
+        GameEngine::SplineECS::SplineNetwork::Shutdown();
 }

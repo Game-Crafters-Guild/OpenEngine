@@ -1,5 +1,5 @@
 #include "SecretStore/SystemSecretStore.h"
-#include "Utf8ToWide_Win32.h"
+#include "Platform/WideText.h"
 
 #include <windows.h>
 #include <wincred.h>

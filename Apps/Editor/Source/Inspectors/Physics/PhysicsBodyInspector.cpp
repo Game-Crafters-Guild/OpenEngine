@@ -1,9 +1,12 @@
 #include "Inspectors/Physics/PhysicsBodyInspector.h"
 
+#include "Editor/Entities/EditorComponentTraits.h"
 #include "InspectorRegistry.h"
+#include "Inspectors/InspectorDragHelpers.h"
 #include "Inspectors/InspectorUIHelpers.h"
 
 #include "ECS/ECSTemplates.h" // brings in ECS::World definition (via Entity.h)
+#include "PhysicsECS/Components/KinematicBody.h"
 #include "PhysicsECS/Components/PhysicsBody.h"
 #include "PhysicsECS/Components/PhysicsColliderOwner.h"
 
@@ -16,6 +19,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 namespace GameEngine
@@ -190,10 +194,10 @@ class PhysicsBodyInspectorSection final : public UIElement
 
         // Motion type: an integer field, 0 = Static, 1 = Kinematic, 2 = Dynamic.
         {
-            UIElement* row = InspectorPhysicsUI::AddRow(this);
-            InspectorPhysicsUI::AddLabel(row, "Motion Type", "0 = Static, 1 = Kinematic, 2 = Dynamic");
-            UIElement* field = InspectorPhysicsUI::AddFieldContainer(row);
-            m_MotionType = InspectorPhysicsUI::AddInt(field, static_cast<int>(body->motionType));
+            UIElement* row = InspectorUI::AddRow(this);
+            InspectorUI::AddLabel(row, "Motion Type", "0 = Static, 1 = Kinematic, 2 = Dynamic");
+            UIElement* field = InspectorUI::AddFieldContainer(row);
+            m_MotionType = InspectorUI::AddInt(field, static_cast<int>(body->motionType));
             m_MotionType->SetOnValueChanging([this](int v) { OnMotionTypeChanging(v); });
             m_MotionType->SetOnValueChanged([this](int v) { OnMotionTypeChanged(v); });
             InspectorPhysicsUI::CancelEditOnEscape(*m_MotionType, m_Undo, m_ActiveEdit);
@@ -247,17 +251,20 @@ class PhysicsBodyInspectorSection final : public UIElement
                     "Bounciness coefficient (0 = no bounce, 1 = fully elastic)");
 
         // Flags
-        AddToggleRow("Allow Sleep", body->allowSleep, m_AllowSleep,
-                     [this](bool v) { if (!m_RefreshingFromWorld) OnAllowSleepChanged(v); },
-                     "Allow the physics engine to deactivate this body when at rest");
+        m_AllowSleep = InspectorDrag::AddToggleRow(
+            this, "Allow Sleep", body->allowSleep,
+            [this](bool v) { if (!m_RefreshingFromWorld) OnAllowSleepChanged(v); },
+            "Allow the physics engine to deactivate this body when at rest");
 
-        AddToggleRow("Start Awake", body->startAwake, m_StartAwake,
-                     [this](bool v) { if (!m_RefreshingFromWorld) OnStartAwakeChanged(v); },
-                     "Start the simulation with this body active");
+        m_StartAwake = InspectorDrag::AddToggleRow(
+            this, "Start Awake", body->startAwake,
+            [this](bool v) { if (!m_RefreshingFromWorld) OnStartAwakeChanged(v); },
+            "Start the simulation with this body active");
 
-        AddToggleRow("Continuous CCD", body->continuousCollision, m_ContinuousCollision,
-                     [this](bool v) { if (!m_RefreshingFromWorld) OnContinuousCollisionChanged(v); },
-                     "Enable continuous collision detection for fast-moving bodies");
+        m_ContinuousCollision = InspectorDrag::AddToggleRow(
+            this, "Continuous CCD", body->continuousCollision,
+            [this](bool v) { if (!m_RefreshingFromWorld) OnContinuousCollisionChanged(v); },
+            "Enable continuous collision detection for fast-moving bodies");
 
         if (ctx.SimulationRefreshCallbacks)
             ctx.SimulationRefreshCallbacks->push_back([this]() { RefreshFromWorld(); });
@@ -326,23 +333,13 @@ class PhysicsBodyInspectorSection final : public UIElement
     template <typename ChangingFn, typename ChangedFn>
     void AddFloatRow(const std::string& label, float initial, FloatField*& outField, ChangingFn&& onChanging, ChangedFn&& onChanged, const char* tooltip = nullptr)
     {
-        UIElement* row = InspectorPhysicsUI::AddRow(this);
-        InspectorPhysicsUI::AddLabel(row, label, tooltip);
-        UIElement* field = InspectorPhysicsUI::AddFieldContainer(row);
-        outField = InspectorPhysicsUI::AddFloat(field, initial);
+        UIElement* row = InspectorUI::AddRow(this);
+        InspectorUI::AddLabel(row, label, tooltip);
+        UIElement* field = InspectorUI::AddFieldContainer(row);
+        outField = InspectorUI::AddFloat(field, initial);
         outField->SetOnValueChanging(std::forward<ChangingFn>(onChanging));
         outField->SetOnValueChanged(std::forward<ChangedFn>(onChanged));
         InspectorPhysicsUI::CancelEditOnEscape(*outField, m_Undo, m_ActiveEdit);
-    }
-
-    template <typename ChangedFn>
-    void AddToggleRow(const std::string& label, bool initial, Toggle*& outToggle, ChangedFn&& onChanged, const char* tooltip = nullptr)
-    {
-        UIElement* row = InspectorPhysicsUI::AddRow(this);
-        InspectorPhysicsUI::AddLabel(row, label, tooltip);
-        UIElement* field = InspectorPhysicsUI::AddFieldContainer(row);
-        outToggle = InspectorPhysicsUI::AddToggle(field, initial);
-        outToggle->SetOnValueChanged(std::forward<ChangedFn>(onChanged));
     }
 
     UndoRedoService::SnapshotTarget MakeSnapshotTarget() const
@@ -502,6 +499,12 @@ class PhysicsBodyInspectorSection final : public UIElement
 
 void RegisterPhysicsBodyInspector()
 {
+    // PhysicsInitSystem derives KinematicBody from PhysicsBody::motionType; an author never edits it.
+    Editor::EditorComponentTraits kinematicBodyTraits;
+    kinematicBodyTraits.HideInInspector = true;
+    Editor::EditorComponentTraitsRegistry::Get().Register(ECS::GetComponentTypeId<Components::KinematicBody>(),
+                                                          std::move(kinematicBodyTraits));
+
     InspectorFn fn = [](const InspectorContext& ctx)
     {
         if (!ctx.Parent || !ctx.World || !ctx.Entity.IsValid())

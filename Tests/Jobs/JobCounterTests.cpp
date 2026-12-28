@@ -4,8 +4,7 @@
 // stack-lifetime (UAF-pattern) churn, reuse across waves, filtered
 // participation (workers execute ONLY same-counter tasks), nested
 // counters, external-thread joins, Run-vs-Shutdown, and the slice-1-pattern
-// strand detector across the new consumption path (500ms backstop disabled —
-// a lost wakeup cannot hide inside the scheduler tail).
+// strand detector across the consumption path (backstop past the hang guard).
 
 #include "JobSystem/JobChannel.h"
 #include "JobSystem/JobCounter.h"
@@ -17,6 +16,7 @@
 
 #include "HeldWorkers.h"
 #include "LatencyBudget.h"
+#include "LostWakeGuard.h"
 #include "TestPlatform.h"
 
 #include <gtest/gtest.h>
@@ -257,6 +257,19 @@ std::string DescribeRecordedRequests(const Memory::Testing::ScopedAllocationReco
     return lines;
 }
 
+// The forks from one WaitUntilEveryQueueIsEmpty to the next in the counted loops of the fork tests. They publish 128
+// queue visits, which fit in the blocks that a lane starts with.
+constexpr int kForksPerWait = 16;
+
+// Returns when each published task has left its queue, so no worker holds a slot of a queue: the counts go down after
+// the slot is free. A worker that stalls with a slot makes the publishers take blocks (LaneQueues), which is not the
+// steady state that a test counts. A job can call it: a task that runs is not counted.
+void WaitUntilEveryQueueIsEmpty(const JobSystem::WorkStealingThreadPool& pool)
+{
+    while (pool.GetApproximateQueueSize() != 0 || pool.GetBackgroundQueuedForTests() != 0)
+        std::this_thread::yield();
+}
+
 // Flags and results of AskOnAWorkerWhenTheWindowOpens.
 struct WorkerAsk
 {
@@ -385,6 +398,8 @@ TEST(JobCounterTest, ForkOnAFreshCounterAllocatesNothingAfterWarmup)
         const Memory::AllocationCountScope allocations(Memory::CountWindow::Process);
         for (int i = 0; i < kForks; ++i)
         {
+            if (i % kForksPerWait == 0)
+                WaitUntilEveryQueueIsEmpty(pool);
             fork(false);
         }
         forkAllocations = allocations.Count();
@@ -531,6 +546,8 @@ TEST_P(JobCounterForkFromAWorkerTest, AllocatesNothingAfterWarmup)
         const Memory::AllocationCountScope allocations(Memory::CountWindow::Process);
         for (int i = 0; i < kForks; ++i)
         {
+            if (i % kForksPerWait == 0)
+                WaitUntilEveryQueueIsEmpty(pool);
             runJob(true);
         }
         forkAllocations = allocations.Count();
@@ -797,6 +814,8 @@ TEST(JobCounterTest, AForkFromABlockingThreadAllocatesNothingAfterWarmup)
                 const Memory::AllocationCountScope allocations(Memory::CountWindow::ThisThread);
                 for (int i = 0; i < kForks; ++i)
                 {
+                    if (i % kForksPerWait == 0)
+                        WaitUntilEveryQueueIsEmpty(pool);
                     fork();
                 }
                 forkAllocations = allocations.Count();
@@ -2197,46 +2216,59 @@ TEST(JobCounterStressTest, LeftoverStubsCoexistWithFreshRuns)
               static_cast<uint64_t>(kIterations) * (kPhase1Fanout + kFreshRuns));
 }
 
-// Strand detector for the JobCounter path: the Wait caller runs its own queued jobs, so a fork
-// strands only when the caller leaves a queued job to the workers and the wake for it is lost.
-// With the ~1 ms backstop raised to kStressBackstopUs, the strand lasts until a sleeper's backstop fires.
+namespace {
+
+// The forks of the strand storm. A fork that never returns keeps this state alive on its thread.
+struct StrandStorm
+{
+    std::atomic<uint64_t> Sink{0};
+    std::mt19937 Rng{0x5EED5};
+    double WorstUs = 0.0;
+    // Declared last: its destructor joins the workers while the state above still exists.
+    JobSystem::WorkStealingThreadPool Pool{4};
+
+    void RunForks(int forks)
+    {
+        std::uniform_int_distribution<int> gapUs(0, 200);
+        for (int i = 0; i < forks; ++i)
+        {
+            const auto t0 = SteadyClock::now();
+            JobSystem::JobCounter counter;
+            Pool.Run([this] { Sink.fetch_add(1, std::memory_order_relaxed); }, counter);
+            Pool.Run([this] { Sink.fetch_add(1, std::memory_order_relaxed); }, counter);
+            Pool.Wait(counter);
+            WorstUs = std::max(WorstUs, ElapsedUs(t0, SteadyClock::now()));
+            BusyWaitUs(gapUs(Rng));
+        }
+    }
+};
+
+} // namespace
+
+// Strand detector for the JobCounter path. The waiter runs each of its jobs that no worker has claimed, so a
+// lost worker wake strands no fork. A lost wake of the waiter does: its wait has no backstop, so the fork ends
+// at the hang guard.
 TEST(JobCounterStrandTest, NoBackstopRescueUnderStorm)
 {
-    JobSystem::WorkStealingThreadPool pool(4);
-    pool.SetSleepBackstopForTest(kStressBackstopUs);
+    constexpr int kRounds = 300;
+    constexpr int kForksPerRound = 100;
+    auto storm = std::make_unique<StrandStorm>();
+    storm->Pool.SetSleepBackstopForTest(kBackstopPastHangGuardUs);
     const LatencyBudget budget = ReadLatencyBudget();
-
-    constexpr int kIterations = 30000;
-    std::mt19937 rng(0x5EED5);
-    std::uniform_int_distribution<int> gapUs(0, 200);
-
-    std::atomic<uint64_t> sink{0};
-    double worstUs = 0.0;
-    int over100ms = 0;
-    for (int i = 0; i < kIterations; ++i)
+    for (int round = 0; round < kRounds; ++round)
     {
-        const auto t0 = SteadyClock::now();
-        JobSystem::JobCounter counter;
-        pool.Run([&sink] { sink.fetch_add(1, std::memory_order_relaxed); }, counter);
-        pool.Run([&sink] { sink.fetch_add(1, std::memory_order_relaxed); }, counter);
-        pool.Wait(counter);
-        const double us = ElapsedUs(t0, SteadyClock::now());
-        worstUs = std::max(worstUs, us);
-        if (us > 100000.0)
+        if (!ForkReturnsInTime([raw = storm.get()] { raw->RunForks(kForksPerRound); }))
         {
-            ++over100ms;
+            ADD_FAILURE() << "a fork of round " << round << " never returned: the wake of its waiter was lost";
+            // Leaked: the forking thread still refers to it.
+            storm.release();
+            return;
         }
-        BusyWaitUs(gapUs(rng));
     }
 
-    std::printf("[JobCounterStrand] iters=%d worst=%.1fus over100ms=%d\n", kIterations, worstUs,
-                over100ms);
-    // A lost wakeup holds the fork until a sleeper's backstop fires. Scheduler tails on a
-    // loaded machine pass 100 ms but stay under kLostWakeupLineUs, so only the latency line reads the load.
-    EXPECT_LT(worstUs, kLostWakeupLineUs)
-        << "a fork sample at the backstop with the rescue disabled is a lost wakeup";
-    ExpectWithinBudget(worstUs, kStressLatencyLineUs, budget, "JobCounterStrand worst fork");
-    EXPECT_EQ(sink.load(), static_cast<uint64_t>(kIterations) * 2);
+    std::printf("[JobCounterStrand] forks=%d worst=%.1fus\n", kRounds * kForksPerRound, storm->WorstUs);
+    ExpectWithinBudget(storm->WorstUs, kStressLatencyLineUs, budget, "JobCounterStrand worst fork");
+    EXPECT_EQ(storm->Sink.load(), static_cast<uint64_t>(kRounds) * kForksPerRound * 2);
 }
 
 namespace {

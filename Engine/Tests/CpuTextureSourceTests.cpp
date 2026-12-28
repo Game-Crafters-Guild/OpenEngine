@@ -12,6 +12,8 @@
 #include "Engine/Rendering/Pipeline/RenderPipeline.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/TextureService.h"
+#include "Memory/AllocationCountScope.h"
+#include "Memory/Testing/EngineAllocationsCounted.h"
 #include "NativeScripting/UserSystemRegistry.h"
 #include "Components/Navigation/NavigationAgent.h"
 #include "PathfindingECS/Components/NavigationAgentState.h"
@@ -28,6 +30,7 @@
 #include "Rendering/Utils/TextureUploadHelpers.h"
 #include "Scripting/NativePostSimulationSystem.h"
 #include "Source/Vulkan/VulkanDevice/VulkanDevice.h"
+#include "TestUserSystem.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -211,6 +214,36 @@ TEST_F(CpuTextureTest, OwnedLatestRevisionUploadsOnceForAllViews)
     EXPECT_EQ(Device.Submits, after);
 }
 
+TEST_F(CpuTextureTest, SteadyPublicationReusesStorageAndKeepsLastUploadUntilFlush)
+{
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+
+    auto source = Sources.Create(Desc());
+    Sources.ObserveWorld(Desc().Scope);
+    std::array<std::byte, 8> pixels{};
+    Params previous{};
+    for (uint8_t frame = 1; frame <= 5; ++frame)
+    {
+        pixels.fill(std::byte{frame});
+        const Params params{float(frame), -20, 256, 128};
+        Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        const bool published = source.Publish(2, 2, pixels, Bytes(params));
+        const auto requests = scope.Count();
+        ASSERT_TRUE(published);
+        if (frame > 2)
+            EXPECT_EQ(requests, 0u) << "frame " << int(frame);
+        if (frame > 1)
+            EXPECT_EQ(std::memcmp(Binding().Parameters.data(), &previous, sizeof(previous)), 0);
+
+        Sources.Flush(Device);
+        ASSERT_TRUE(Binding().Texture.IsValid());
+        EXPECT_EQ(Read(Binding()), std::vector<std::byte>(8, std::byte{frame}));
+        EXPECT_EQ(std::memcmp(Binding().Parameters.data(), &params, sizeof(params)), 0);
+        previous = params;
+    }
+}
+
 TEST_F(CpuTextureTest, FailedStagingAndCommandCreationRetainPixelsAndMetadata)
 {
     auto source = Sources.Create(Desc());
@@ -377,6 +410,14 @@ TEST_F(CpuTextureTest, DeviceReprovisionDiscardsDeadHandlesAndReuploadsRetainedB
     EXPECT_NE(Binding().Texture, old.Texture);
     EXPECT_EQ(Read(Binding()), std::vector<std::byte>(data.begin(), data.end()));
     EXPECT_EQ(std::memcmp(Binding().Parameters.data(), &params, sizeof(params)), 0);
+
+    const Params next{9, 10, 11, 12};
+    data.fill(std::byte{42});
+    ASSERT_TRUE(source.Publish(2, 2, data, Bytes(next)));
+    EXPECT_EQ(std::memcmp(Binding().Parameters.data(), &params, sizeof(params)), 0);
+    Sources.Flush(Device);
+    EXPECT_EQ(Read(Binding()), std::vector<std::byte>(data.begin(), data.end()));
+    EXPECT_EQ(std::memcmp(Binding().Parameters.data(), &next, sizeof(next)), 0);
 }
 
 TEST_F(CpuTextureTest, ScalarAndRgbaImagesDoNotRequireMetadata)
@@ -690,7 +731,6 @@ TEST_F(CpuTextureTest, ActualNavigationThenLateHookUploadsItsFirstRevisionInTheS
     agent.Acceleration = 100.f;
     agent.StoppingDistance = .3f;
     agent.Radius = .25f;
-    agent.AgentId = static_cast<uint32>(actor.GetHandle().Bits());
     Components::NavigationAgentState nav;
     nav.NavMapIndex = sourceMap.Index;
     nav.NavMapGeneration = sourceMap.Generation;
@@ -715,8 +755,6 @@ TEST_F(CpuTextureTest, ActualNavigationThenLateHookUploadsItsFirstRevisionInTheS
         float InputX = 0, PresentedX = 0;
         unsigned Posts = 0;
         Publisher(RenderServices* services, ECS::EntityHandle actor) : Services(services), Actor(actor) {}
-        const char* Name() const override { return "LateVisibility"; }
-        bool HasPostSimulation() const override { return true; }
         void OnStart(ECS::World&) override {}
         void OnDestroy(ECS::World&) override {}
         void OnUpdate(ECS::World& world, float) override
@@ -737,7 +775,7 @@ TEST_F(CpuTextureTest, ActualNavigationThenLateHookUploadsItsFirstRevisionInTheS
             EXPECT_TRUE(Lease.Publish(1, 1, std::array{std::byte{17}, std::byte{255}}, Bytes(parameters)));
         }
     } publisher(&services, actor.GetHandle());
-    ns::RegisterUserSystem(&publisher);
+    const ns::ScopedUserSystem registration(publisher, {.Name = "LateVisibility", .HasPostSimulation = true});
     ns::StartUserSystems(world);
     ns::TickUserSystems(world, .1f);
     // This is the real early drain: the late publisher has no lease yet.

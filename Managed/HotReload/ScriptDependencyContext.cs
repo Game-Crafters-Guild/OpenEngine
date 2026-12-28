@@ -179,7 +179,7 @@ namespace GameEngine.HotReload
                 Version? engineVersion = EngineVersion(engineAssemblies, name);
                 if (engineVersion != null && staged.Version != null && staged.Version != engineVersion)
                 {
-                    Console.Error.WriteLine(
+                    Console.WriteLine(
                         $"[Scripts] The project's packages stage {name} {staged.Version}, but the engine already uses {name} {engineVersion}: scripts get the engine's version. Reference version {engineVersion} to compile against what runs.");
                 }
                 return true;

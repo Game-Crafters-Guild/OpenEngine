@@ -1,5 +1,6 @@
 #include "Logger/Backtrace.h"
 #include "Logger/CrashDump.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <atomic>
@@ -39,23 +40,6 @@ namespace
 // On Linux they look like:
 //   "./Editor(_ZN9GameEngine3BarEv+0x24) [0x100001234]"
 // We best-effort parse a human-friendly {module, symbol} pair and demangle.
-std::string DemangleIfCxx(const char* mangled)
-{
-    if (!mangled || !*mangled)
-        return {};
-    int status = 0;
-    char* demangled = abi::__cxa_demangle(mangled, nullptr, nullptr, &status);
-    if (status == 0 && demangled)
-    {
-        std::string out(demangled);
-        std::free(demangled);
-        return out;
-    }
-    if (demangled)
-        std::free(demangled);
-    return std::string(mangled);
-}
-
 void ParseSymbolLineApple(const char* line, BacktraceFrame& out)
 {
     // skip leading frame index and whitespace
@@ -88,7 +72,7 @@ void ParseSymbolLineApple(const char* line, BacktraceFrame& out)
     else
         mangled.assign(symStart);
 
-    out.Symbol = DemangleIfCxx(mangled.c_str());
+    out.Symbol = DemangleSymbol(mangled.c_str());
 }
 
 #endif
@@ -175,6 +159,86 @@ void WalkFromContext(CONTEXT& context, std::span<std::uint64_t> frames, int& cou
     }
 }
 
+// The file name of the module that holds `address`; empty when none does, or when its path is cut at MAX_PATH.
+std::string ModuleNameAt(std::uintptr_t address)
+{
+    HMODULE module = nullptr;
+    wchar_t path[MAX_PATH];
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(address), &module))
+        return {};
+    const DWORD length = GetModuleFileNameW(module, path, MAX_PATH);
+    if (length == 0 || length == MAX_PATH)
+        return {};
+    return GameEngine::PathToUtf8(std::filesystem::path(path).filename());
+}
+
+// A SYMBOL_INFO with room for a name.
+struct SymbolBuffer
+{
+    static constexpr ULONG kMostNameLength = 511;
+    SymbolBuffer()
+    {
+        Info().SizeOfStruct = sizeof(SYMBOL_INFO);
+        Info().MaxNameLen = kMostNameLength;
+    }
+    SYMBOL_INFO& Info() { return *reinterpret_cast<SYMBOL_INFO*>(Bytes); }
+
+    alignas(SYMBOL_INFO) char Bytes[sizeof(SYMBOL_INFO) + kMostNameLength + 1]{};
+};
+
+void SetSourceLine(BacktraceFrame& frame, const IMAGEHLP_LINEW64& line)
+{
+    const std::u8string file = std::filesystem::path(line.FileName).generic_u8string();
+    frame.File.assign(file.begin(), file.end());
+    frame.Line = static_cast<int>(line.LineNumber);
+}
+
+// The function that holds `address`, without those that the compiler put into it. The caller holds DbgHelpMutex().
+BacktraceFrame FrameHolding(DWORD64 address)
+{
+    const HANDLE process = GetCurrentProcess();
+    BacktraceFrame frame;
+    frame.Address = static_cast<std::uintptr_t>(address);
+    frame.Module = ModuleNameAt(frame.Address);
+    SymbolBuffer symbol;
+    if (SymFromAddr(process, address, nullptr, &symbol.Info()))
+        frame.Symbol = symbol.Info().Name;
+    IMAGEHLP_LINEW64 line{.SizeOfStruct = sizeof(line)};
+    DWORD lineOffset = 0;
+    if (SymGetLineFromAddrW64(process, address, &lineOffset, &line) && line.FileName)
+        SetSourceLine(frame, line);
+    return frame;
+}
+
+// Appends the frames at `address`: the functions that the compiler put there, from the innermost, then the one that
+// holds them. The caller holds DbgHelpMutex().
+void AppendFramesAt(DWORD64 address, std::vector<BacktraceFrame>& frames)
+{
+    BacktraceFrame holder = FrameHolding(address); // loads the debug data that the calls below read
+    const HANDLE process = GetCurrentProcess();
+    SymbolBuffer symbol;
+    IMAGEHLP_LINEW64 line{.SizeOfStruct = sizeof(line)};
+    DWORD lineOffset = 0;
+    DWORD context = 0;
+    DWORD frameIndex = 0;
+    DWORD inlined = SymAddrIncludeInlineTrace(process, address);
+    if (inlined > 0 && !SymQueryInlineTrace(process, address, 0, address, address, &context, &frameIndex))
+        inlined = 0;
+    for (; inlined > 0; --inlined, ++context)
+    {
+        BacktraceFrame frame;
+        frame.Address = holder.Address;
+        frame.Module = holder.Module;
+        if (SymFromInlineContext(process, address, context, nullptr, &symbol.Info()))
+            frame.Symbol = symbol.Info().Name;
+        if (SymGetLineFromInlineContextW(process, address, context, 0, &lineOffset, &line) && line.FileName)
+            SetSourceLine(frame, line);
+        frames.push_back(std::move(frame));
+    }
+    frames.push_back(std::move(holder));
+}
+
 // All thread stacks, the memory they point to and the globals, without the size of all memory.
 constexpr MINIDUMP_TYPE kReferencedMemoryDump = static_cast<MINIDUMP_TYPE>(
     MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithDataSegs | MiniDumpWithHandleData | MiniDumpWithThreadInfo |
@@ -197,23 +261,46 @@ std::mutex& DbgHelpMutex()
     return s_Mutex;
 }
 
+std::string DemangleSymbol(const char* symbol)
+{
+    if (!symbol || !*symbol)
+        return {};
+#if defined(__APPLE__) || defined(__linux__)
+    int status = 0;
+    char* demangled = abi::__cxa_demangle(symbol, nullptr, nullptr, &status);
+    if (status == 0 && demangled)
+    {
+        std::string out(demangled);
+        std::free(demangled);
+        return out;
+    }
+    if (demangled)
+        std::free(demangled);
+#endif
+    return std::string(symbol);
+}
+
 #if defined(_WIN32)
 void LoadDbgHelpModules()
 {
     // Guarded by DbgHelpMutex(), which the caller holds.
     static bool s_Started = false;
     HANDLE process = GetCurrentProcess();
-    const std::wstring searchPath = LoadedModuleSearchPath(process);
     if (!s_Started)
     {
         s_Started = true;
-        // SYMOPT_IGNORE_CVREC: a module with no PDB in the search path gets export names only.
-        SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES | SYMOPT_IGNORE_CVREC);
-        if (SymInitializeW(process, searchPath.c_str(), TRUE))
+        if (StartDbgHelpSession(process))
             return;
     }
-    SymSetSearchPathW(process, searchPath.c_str());
+    SymSetSearchPathW(process, LoadedModuleSearchPath(process).c_str());
     SymRefreshModuleList(process);
+}
+
+bool StartDbgHelpSession(void* process)
+{
+    // SYMOPT_IGNORE_CVREC: a module with no PDB in the search path gets export names only.
+    SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES | SYMOPT_IGNORE_CVREC);
+    return SymInitializeW(process, LoadedModuleSearchPath(process).c_str(), TRUE) != FALSE;
 }
 #endif
 
@@ -281,7 +368,6 @@ std::vector<BacktraceFrame> CaptureBacktrace(int maxFrames, int skipFrames)
     std::lock_guard<std::mutex> dbghelpLock(DbgHelpMutex());
 
     static std::atomic<bool> s_symInitialized{false};
-    HANDLE process = GetCurrentProcess();
     if (!s_symInitialized.exchange(true))
         LoadDbgHelpModules();
 
@@ -291,43 +377,8 @@ std::vector<BacktraceFrame> CaptureBacktrace(int maxFrames, int skipFrames)
     const int count = std::min<int>(captured, maxFrames);
     out.reserve(static_cast<size_t>(count));
 
-    alignas(SYMBOL_INFO) char symBuf[sizeof(SYMBOL_INFO) + 512];
-    SYMBOL_INFO* symbol = reinterpret_cast<SYMBOL_INFO*>(symBuf);
-    symbol->MaxNameLen = 511;
-    symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
-
     for (int i = 0; i < count; ++i)
-    {
-        BacktraceFrame f;
-        f.Address = reinterpret_cast<std::uintptr_t>(addrs[i]);
-
-        if (SymFromAddr(process, static_cast<DWORD64>(f.Address), nullptr, symbol))
-            f.Symbol = symbol->Name;
-
-        IMAGEHLP_LINE64 line{};
-        line.SizeOfStruct = sizeof(line);
-        DWORD disp = 0;
-        if (SymGetLineFromAddr64(process, static_cast<DWORD64>(f.Address), &disp, &line))
-        {
-            if (line.FileName)
-                f.File = line.FileName;
-            f.Line = static_cast<int>(line.LineNumber);
-        }
-
-        HMODULE mod = nullptr;
-        if (GetModuleHandleEx(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                               reinterpret_cast<LPCSTR>(addrs[i]), &mod))
-        {
-            char modName[MAX_PATH];
-            if (GetModuleFileNameA(mod, modName, MAX_PATH))
-            {
-                const char* base = std::strrchr(modName, '\\');
-                f.Module = base ? std::string(base + 1) : std::string(modName);
-            }
-        }
-
-        out.push_back(std::move(f));
-    }
+        out.push_back(FrameHolding(reinterpret_cast<DWORD64>(addrs[i])));
     return out;
 
 #else
@@ -354,8 +405,22 @@ int CaptureBacktraceFromContext(_CONTEXT& context, std::span<std::uint64_t> fram
     return count;
 }
 
-CrashDumpResult WriteCrashDump(const std::filesystem::path& file, _EXCEPTION_POINTERS* exception,
-                               CrashDumpMemory memory)
+std::vector<BacktraceFrame> ResolveBacktrace(std::span<const std::uint64_t> stack)
+{
+    std::lock_guard<std::mutex> dbghelpLock(DbgHelpMutex());
+    LoadDbgHelpModules(); // a module of the stack can be newer than the module list of the session
+    std::vector<BacktraceFrame> frames;
+    for (std::size_t i = 0; i < stack.size(); ++i)
+        // A return address can be the first byte after its function, so the byte before it names the caller.
+        AppendFramesAt(stack[i] - (i == 0 ? 0u : 1u), frames);
+    return frames;
+}
+
+namespace
+{
+// The minidump of `process` for `exception` (null: the calling point, or no fault) into `file`.
+CrashDumpResult WriteDumpFile(const std::filesystem::path& file, HANDLE process, DWORD processId,
+                              MINIDUMP_EXCEPTION_INFORMATION* exception, CrashDumpMemory memory)
 {
     const MINIDUMP_TYPE dumpType =
         memory == CrashDumpMemory::AllInDebugBuilds ? kDebugBuildDump : kReferencedMemoryDump;
@@ -364,16 +429,10 @@ CrashDumpResult WriteCrashDump(const std::filesystem::path& file, _EXCEPTION_POI
     if (handle == INVALID_HANDLE_VALUE)
         return {CrashDumpOutcome::FileNotCreated, static_cast<uint32_t>(::GetLastError())};
 
-    MINIDUMP_EXCEPTION_INFORMATION exceptionInfo{};
-    exceptionInfo.ThreadId = ::GetCurrentThreadId();
-    exceptionInfo.ExceptionPointers = exception;
-    exceptionInfo.ClientPointers = FALSE;
-
     // A fault handler must not wait: a thread that holds the lock can be the one that faulted.
     std::mutex& dbgHelp = DbgHelpMutex();
     const bool locked = dbgHelp.try_lock();
-    const BOOL written = ::MiniDumpWriteDump(::GetCurrentProcess(), ::GetCurrentProcessId(), handle, dumpType,
-                                             exception ? &exceptionInfo : nullptr, nullptr, nullptr);
+    const BOOL written = ::MiniDumpWriteDump(process, processId, handle, dumpType, exception, nullptr, nullptr);
     const DWORD error = written ? ERROR_SUCCESS : ::GetLastError();
     if (locked)
         dbgHelp.unlock();
@@ -382,6 +441,30 @@ CrashDumpResult WriteCrashDump(const std::filesystem::path& file, _EXCEPTION_POI
     if (!written)
         return {CrashDumpOutcome::DumpNotWritten, static_cast<uint32_t>(error)};
     return {CrashDumpOutcome::Written, 0};
+}
+} // namespace
+
+CrashDumpResult WriteCrashDump(const std::filesystem::path& file, _EXCEPTION_POINTERS* exception,
+                               CrashDumpMemory memory)
+{
+    MINIDUMP_EXCEPTION_INFORMATION exceptionInfo{};
+    exceptionInfo.ThreadId = ::GetCurrentThreadId();
+    exceptionInfo.ExceptionPointers = exception;
+    exceptionInfo.ClientPointers = FALSE;
+    return WriteDumpFile(file, ::GetCurrentProcess(), ::GetCurrentProcessId(), exception ? &exceptionInfo : nullptr,
+                         memory);
+}
+
+CrashDumpResult WriteCrashDumpOfProcess(const std::filesystem::path& file, const CrashDumpTarget& target,
+                                        CrashDumpMemory memory)
+{
+    MINIDUMP_EXCEPTION_INFORMATION exceptionInfo{};
+    exceptionInfo.ThreadId = target.ThreadId;
+    exceptionInfo.ExceptionPointers = reinterpret_cast<EXCEPTION_POINTERS*>(target.ExceptionPointers);
+    // The pointers are addresses in the memory of the target.
+    exceptionInfo.ClientPointers = TRUE;
+    return WriteDumpFile(file, static_cast<HANDLE>(target.Process), target.ProcessId,
+                         target.ExceptionPointers != 0 ? &exceptionInfo : nullptr, memory);
 }
 #endif
 

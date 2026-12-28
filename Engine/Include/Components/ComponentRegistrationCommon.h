@@ -12,12 +12,12 @@
 // (Tools/ComponentScanner/ReflectionEmitter.cpp). A macro defined in one header and not the
 // other is a compile error in generated code.
 //
-// Place GE_REGISTER_COMPONENT_* and the metadata macros in a .cpp, never a header:
-// GE_REFLECT defines an explicit specialization of Reflection<T>, which must have
-// exactly one definition.
+// Place GE_REGISTER_COMPONENT_* and the metadata macros in a .cpp when you can. A header registers the component again in
+// each file that includes it. Keep all macros of one component in one file: each registration removes the marks, flags,
+// ranges, labels and tooltips that another file gave it.
 
 #include "ECS/ECS.h"                    // GetComponentTypeId<T>, Component concept, ComponentTypeId
-#include "ECS/Reflection.h"             // GE_REFLECT_BEGIN/_FIELD/_END, FieldFlags, EnumNameValue, GE_PP_CONCAT
+#include "ECS/Reflection.h"             // GE_REFLECT_BEGIN/_FIELD/_END, FieldFlags, EnumNameValue, GE_PP_RUN_AT_LOAD
 #include "ECS/Component/ComponentFieldRegistry.h" // ComponentFieldRegistry
 #include "ECS/Component/ComponentTypeName.h"      // ComponentTypeName<T>
 #include "ECS/Component/ComponentFactory.h"       // ComponentFactory::RegisterDefaultBytes
@@ -25,6 +25,7 @@
 #include "Components/MathReflectionTraits.h"  // Vector2/3/4 + Quaternion -> Vec/Quat field types
 #include "Components/RenderLayerMaskReflectionTraits.h"  // Rendering::RenderLayerMask -> RenderLayerMask field type
 
+#include <cstdint>
 #include <limits>  // generated code passes std::numeric_limits<float>::infinity() for an open range maximum
 #include <span>
 #include <string>
@@ -62,10 +63,11 @@ inline bool RegisterReflectedBlobComponent(bool addable)
     {
         // Handler, field table and factory share one id: GetComponentTypeId<T>() is the id RegisterBlobComponent
         // derives. Only blob handlers are re-owned; a typed handler keeps its old image until a typed registrar
-        // replaces it. Keep the registered size until the reload migrator repacks the live columns.
+        // replaces it. A type that a module owns keeps its size until the reload migrator repacks the live columns.
         const auto* registered = ECS::ComponentRegistry::GetComponentInfo(id);
+        const bool hasOwner = registered && registered->Module.IsSet();
         ECS::ComponentRegistry::RegisterBlobComponent(std::string(ECS::ComponentTypeName<T>()),
-                                                      registered ? registered->Size : sizeof(T));
+                                                      hasOwner ? registered->Size : sizeof(T));
         // Always record the default bytes so hot-reload migration runs even on hidden (NO_ADD)
         // components; `addable` only gates whether it appears in the Add Component menu.
         const T defaults{};
@@ -133,6 +135,15 @@ inline bool MarkComponentEditorOnly()
     return true;
 }
 
+// Mark a reflected structure as a part of other components. Must run after the component is registered. Returns true to
+// seed a file-scope static. Emitted by the scanner for a structure that a field of another component holds.
+template <class T>
+inline bool MarkComponentHeldByOthers()
+{
+    ECS::ComponentFieldRegistry::SetComponentHeldByOthers(ECS::GetComponentTypeId<T>());
+    return true;
+}
+
 // Mark a reflected component as one a script may not write (engine-owned or engine-internal);
 // `writer` is the system that writes it, a string literal. Must run after the component is
 // registered. Returns true to seed a file-scope static. Emitted by the scanner for components
@@ -148,11 +159,16 @@ inline bool MarkComponentScriptWrite(ECS::ScriptWrite access, std::string_view w
 // enumerator name (integer fallback) and the inspector can show a dropdown. Must run after the
 // component is registered. Returns true to seed a file-scope static. Emitted by the scanner for
 // fields whose type is an enum it discovered, paired with the constexpr table it also emits.
-template <class T>
-inline bool RegisterReflectedFieldEnum(std::string_view fieldName,
+// IsNamedType is false when the compiler found that the field's type is not the enum `enumName` of the
+// table: the field then keeps its number, and the log says so.
+template <class T, bool IsNamedType>
+inline bool RegisterReflectedFieldEnum(std::string_view fieldName, std::string_view enumName,
                                        std::span<const ECS::EnumNameValue> table)
 {
-    ECS::ComponentFieldRegistry::SetFieldEnum(ECS::GetComponentTypeId<T>(), fieldName, table);
+    if constexpr (IsNamedType)
+        ECS::ComponentFieldRegistry::SetFieldEnum(ECS::GetComponentTypeId<T>(), fieldName, table);
+    else
+        ECS::ComponentFieldRegistry::ReportFieldEnumMismatch(ECS::GetComponentTypeId<T>(), fieldName, enumName);
     return true;
 }
 
@@ -179,10 +195,8 @@ inline bool RegisterReflectedFieldEnum(std::string_view fieldName,
 // type's GE_REGISTER_COMPONENT line; the field is matched by name. Used to keep a
 // field out of the inspector or block set_component from writing it.
 #define GE_REFLECT_FIELD_FLAGS(TypeName, FieldName, Flags)                         \
-    namespace {                                                                    \
-    [[maybe_unused]] const bool GE_PP_CONCAT(ge_field_flags_, __LINE__) =          \
-        ::GameEngine::Components::SetReflectedFieldFlags<TypeName>(#FieldName, (Flags)); \
-    }
+    GE_PP_RUN_AT_LOAD(bool, ge_field_flags_,                                       \
+        ::GameEngine::Components::SetReflectedFieldFlags<TypeName>(#FieldName, (Flags)))
 
 // GE_REFLECT_FIELD_TRANSIENT(Type, Field) — mark a reflected field as runtime-only so the scene
 // serializer skips it (the value is rebuilt at runtime, e.g. a live physics body handle). Place
@@ -193,65 +207,58 @@ inline bool RegisterReflectedFieldEnum(std::string_view fieldName,
 // GE_REFLECT_FIELD_TOOLTIP(Type, Field, TooltipText) — attach editor tooltip text
 // to one reflected field. TooltipText should be a string literal or static storage.
 #define GE_REFLECT_FIELD_TOOLTIP(TypeName, FieldName, TooltipText)                 \
-    namespace {                                                                    \
-    [[maybe_unused]] const bool GE_PP_CONCAT(ge_field_tooltip_, __LINE__) =        \
-        ::GameEngine::Components::SetReflectedFieldTooltip<TypeName>(#FieldName, (TooltipText)); \
-    }
+    GE_PP_RUN_AT_LOAD(bool, ge_field_tooltip_,                                     \
+        ::GameEngine::Components::SetReflectedFieldTooltip<TypeName>(#FieldName, (TooltipText)))
 
 // GE_REFLECT_FIELD_LABEL(Type, Field, LabelText) — the words the editor's row shows for one
 // reflected field instead of its identifier as words. The scanner emits it for "// @ge-label".
 #define GE_REFLECT_FIELD_LABEL(TypeName, FieldName, LabelText)                     \
-    namespace {                                                                    \
-    [[maybe_unused]] const bool GE_PP_CONCAT(ge_field_label_, __LINE__) =          \
-        ::GameEngine::Components::SetReflectedFieldLabel<TypeName>(#FieldName, (LabelText)); \
-    }
+    GE_PP_RUN_AT_LOAD(bool, ge_field_label_,                                       \
+        ::GameEngine::Components::SetReflectedFieldLabel<TypeName>(#FieldName, (LabelText)))
 
 // GE_REFLECT_FIELD_RANGE(Type, Field, Min, Max) — bind inspector bounds to one
 // reflected float field; the float row clamps edits to [Min, Max]. Pass
 // std::numeric_limits<float>::infinity() as Max for an open maximum. The scanner
 // emits this for fields carrying a range marker comment (MarkerScanner.cs).
 #define GE_REFLECT_FIELD_RANGE(TypeName, FieldName, MinValue, MaxValue)            \
-    namespace {                                                                    \
-    [[maybe_unused]] const bool GE_PP_CONCAT(ge_field_range_, __LINE__) =          \
-        ::GameEngine::Components::SetReflectedFieldRange<TypeName>(#FieldName, (MinValue), (MaxValue)); \
-    }
+    GE_PP_RUN_AT_LOAD(bool, ge_field_range_,                                       \
+        ::GameEngine::Components::SetReflectedFieldRange<TypeName>(#FieldName, (MinValue), (MaxValue)))
 
 // GE_REFLECT_COMPONENT_DONOTSERIALIZE(Type) — exclude a reflected component from scene save/load
 // (runtime/derived state). Place AFTER the type's GE_REGISTER_COMPONENT line. The scanner emits
 // this for components carrying a "// [DoNotSerialize]" marker comment.
 #define GE_REFLECT_COMPONENT_DONOTSERIALIZE(TypeName)                              \
-    namespace {                                                                    \
-    [[maybe_unused]] const bool GE_PP_CONCAT(ge_donotserialize_, __LINE__) =       \
-        ::GameEngine::Components::MarkComponentDoNotSerialize<TypeName>();         \
-    }
+    GE_PP_RUN_AT_LOAD(bool, ge_donotserialize_,                                    \
+        ::GameEngine::Components::MarkComponentDoNotSerialize<TypeName>())
 
 // GE_REFLECT_COMPONENT_EDITORONLY(Type) — strip a reflected component from game exports: its
 // lines leave every staged scene and the entity keeps its other components (SceneExportStrip.h).
 // Place AFTER the type's GE_REGISTER_COMPONENT line. The scanner emits this for components
 // carrying a "// @ge-editor-only" marker comment.
 #define GE_REFLECT_COMPONENT_EDITORONLY(TypeName)                                  \
-    namespace {                                                                    \
-    [[maybe_unused]] const bool GE_PP_CONCAT(ge_editoronly_, __LINE__) =           \
-        ::GameEngine::Components::MarkComponentEditorOnly<TypeName>();             \
-    }
+    GE_PP_RUN_AT_LOAD(bool, ge_editoronly_,                                        \
+        ::GameEngine::Components::MarkComponentEditorOnly<TypeName>())
+
+// GE_REFLECT_COMPONENT_HELD_BY_OTHERS(Type) — a structure that a field of another component holds and that no entity
+// adds on its own: a component of the same short name has that name in a scene. Place AFTER the type's
+// GE_REGISTER_COMPONENT line. The scanner emits this for each such structure.
+#define GE_REFLECT_COMPONENT_HELD_BY_OTHERS(TypeName)                              \
+    GE_PP_RUN_AT_LOAD(bool, ge_heldbyothers_,                                      \
+        ::GameEngine::Components::MarkComponentHeldByOthers<TypeName>())
 
 // GE_REFLECT_COMPONENT_ENGINE_OWNED(Type, "writer") / GE_REFLECT_COMPONENT_ENGINE_INTERNAL(Type,
 // "writer") — a script may not write the component (the scripting ABI's SetComponentBytesFromScript
 // refuses it and names the writer). Place AFTER the type's GE_REGISTER_COMPONENT line. The scanner
 // emits these for a struct-level "// @ge-readonly <writer>" or "// @ge-engine-internal <writer>".
 #define GE_REFLECT_COMPONENT_ENGINE_OWNED(TypeName, Writer)                        \
-    namespace {                                                                    \
-    [[maybe_unused]] const bool GE_PP_CONCAT(ge_engineowned_, __LINE__) =          \
+    GE_PP_RUN_AT_LOAD(bool, ge_engineowned_,                                       \
         ::GameEngine::Components::MarkComponentScriptWrite<TypeName>(              \
-            ::GameEngine::ECS::ScriptWrite::EngineOwned, (Writer));                \
-    }
+            ::GameEngine::ECS::ScriptWrite::EngineOwned, (Writer)))
 
 #define GE_REFLECT_COMPONENT_ENGINE_INTERNAL(TypeName, Writer)                     \
-    namespace {                                                                    \
-    [[maybe_unused]] const bool GE_PP_CONCAT(ge_engineinternal_, __LINE__) =       \
+    GE_PP_RUN_AT_LOAD(bool, ge_engineinternal_,                                    \
         ::GameEngine::Components::MarkComponentScriptWrite<TypeName>(              \
-            ::GameEngine::ECS::ScriptWrite::EngineInternal, (Writer));             \
-    }
+            ::GameEngine::ECS::ScriptWrite::EngineInternal, (Writer)))
 
 // Enum value-name tables. C++ can't reflect enumerator names before C++26, so the build-time
 // ComponentScanner — which sees the enum declaration — emits one constexpr table per enum used by a
@@ -263,6 +270,10 @@ inline bool RegisterReflectedFieldEnum(std::string_view fieldName,
 //         GE_REFLECT_ENUM_TABLE_VALUE("Directional", 0)
 //         GE_REFLECT_ENUM_TABLE_VALUE("Point", 1)
 //     GE_REFLECT_ENUM_TABLE_END()
+//     GE_REFLECT_ENUM_CHECK_BEGIN(LightType)
+//         GE_REFLECT_ENUM_CHECK_VALUE(Directional)
+//         GE_REFLECT_ENUM_CHECK_VALUE(Point)
+//     GE_REFLECT_ENUM_CHECK_END()
 //     ...
 //     GE_REFLECT_ENUM_FIELD(GameEngine::Components::Light, Type, LightType)
 //
@@ -280,11 +291,33 @@ inline bool RegisterReflectedFieldEnum(std::string_view fieldName,
 
 #define GE_REFLECT_ENUM_TABLE_END() }; }
 
-// GE_REFLECT_ENUM_FIELD(Type, Field, TableId) — bind a reflected field to an enum table emitted
-// above. Place AFTER the type's GE_REGISTER_COMPONENT line; the field is matched by name.
-#define GE_REFLECT_ENUM_FIELD(TypeName, FieldName, TableId)                        \
-    namespace {                                                                    \
-    [[maybe_unused]] const bool GE_PP_CONCAT(ge_enum_field_, __LINE__) =           \
-        ::GameEngine::Components::RegisterReflectedFieldEnum<TypeName>(            \
-            #FieldName, ::GeEnumTables::TableId);                                  \
+// The check of a table, with a VALUE line for each line of it in the same order: true when the field's type is an enum
+// with each enumerator and its value. The scanner reads text and can find another enum of that name, so the compiler
+// decides. The suffix keeps the name of the function apart from a macro such as Yield() in the Windows headers.
+#define GE_REFLECT_ENUM_CHECK_BEGIN(TableId)                                       \
+    namespace GeEnumChecks {                                                       \
+    template <class GeCheckedType>                                                 \
+    constexpr bool TableId##Check()                                                \
+    {                                                                              \
+        bool isSame = ::std::is_enum_v<GeCheckedType>;                             \
+        [[maybe_unused]] const ::GameEngine::ECS::EnumNameValue* entry = ::GeEnumTables::TableId;
+
+#define GE_REFLECT_ENUM_CHECK_VALUE(Enumerator)                                    \
+        if constexpr (requires { static_cast<::std::int64_t>(GeCheckedType::Enumerator); }) \
+            isSame = isSame && static_cast<::std::int64_t>(GeCheckedType::Enumerator) == (entry++)->Value; \
+        else                                                                       \
+            isSame = false;
+
+#define GE_REFLECT_ENUM_CHECK_END()                                                \
+        return isSame;                                                             \
+    }                                                                              \
     }
+
+// GE_REFLECT_ENUM_FIELD(Type, Field, TableId) — bind a reflected field to an enum table emitted
+// above, when the check of the table accepts the field's type (for an array, the type of its elements).
+// Place AFTER the type's GE_REGISTER_COMPONENT line; the field is matched by name.
+#define GE_REFLECT_ENUM_FIELD(TypeName, FieldName, TableId)                        \
+    GE_PP_RUN_AT_LOAD(bool, ge_enum_field_,                                        \
+        ::GameEngine::Components::RegisterReflectedFieldEnum<                      \
+            TypeName, ::GeEnumChecks::TableId##Check<::std::remove_all_extents_t<decltype(TypeName::FieldName)>>()>( \
+            #FieldName, #TableId, ::GeEnumTables::TableId))

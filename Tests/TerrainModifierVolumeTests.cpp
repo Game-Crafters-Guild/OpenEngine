@@ -2843,6 +2843,188 @@ TEST(TerrainErosion, GulliesRunAcrossTheGradientNotAlongIt)
         << rough.Across << " vs along " << rough.Along;
 }
 
+namespace
+{
+
+// The tiled-stream fixture's relief noise, with an amplitude of 1, at `along` on the line `across`. The line runs
+// in x when `alongX` is true, else in z.
+float32 FixtureErodedHeight(float32 edgeRounding, float32 along, float32 across, bool alongX)
+{
+    using namespace GameEngine::TerrainECS::Erosion;
+
+    ErosionParams params{};
+    params.Strength = 0.6f;
+    params.Octaves = 3u;
+    params.Frequency = 1.6f;
+    params.Detail = 0.55f;
+    params.GullyWeight = 0.4f;
+    params.EdgeRounding = edgeRounding;
+    params.Fade = 0.55f;
+    constexpr float32 kBaseFrequency = 1.0f / 256.0f;
+    constexpr uint32 kSeed = 1207u;
+    const float32 x = alongX ? along : across;
+    const float32 z = alongX ? across : along;
+    return ErodedFBMNoise2D({{0.0f, 0.0f}, {x, z}}, kBaseFrequency, 1.0f, 4u, kSeed, 2.0f, 0.45f, params);
+}
+
+// The test lines: 12 positions across, each run along x and along z for 384 m.
+constexpr int32 kErosionTestLines = 12;
+constexpr int32 kErosionTestLineMeters = 384;
+
+float32 ErosionTestLineAcross(int32 line)
+{
+    return 7.3f + 31.0f * static_cast<float32>(line);
+}
+
+// The largest height jump of FixtureErodedHeight on the test lines. Every 1 m step of a line is cut in half 14
+// times, and each cut keeps the half that changes more: a continuous height ends near 0 there, a step keeps its
+// own size.
+float32 LargestErodedHeightJump(float32 edgeRounding)
+{
+    constexpr int32 kCuts = 14;
+
+    float32 largest = 0.0f;
+    for (int32 line = 0; line < kErosionTestLines; ++line)
+    {
+        const float32 across = ErosionTestLineAcross(line);
+        for (const bool alongX : {true, false})
+        {
+            for (int32 meter = 0; meter < kErosionTestLineMeters; ++meter)
+            {
+                float32 start = static_cast<float32>(meter);
+                float32 width = 1.0f;
+                float32 low = FixtureErodedHeight(edgeRounding, start, across, alongX);
+                float32 high = FixtureErodedHeight(edgeRounding, start + width, across, alongX);
+                for (int32 cut = 0; cut < kCuts; ++cut)
+                {
+                    width *= 0.5f;
+                    const float32 middle = FixtureErodedHeight(edgeRounding, start + width, across, alongX);
+                    if (std::abs(middle - low) >= std::abs(high - middle))
+                    {
+                        high = middle;
+                    }
+                    else
+                    {
+                        start += width;
+                        low = middle;
+                    }
+                }
+                largest = std::max(largest, std::abs(high - low));
+            }
+        }
+    }
+    return largest;
+}
+
+// The steepest rises of FixtureErodedHeight on the test lines, read from samples 1 cm apart.
+struct ErodedHeightRises
+{
+    float32 QuarterMeter = 0.0f;
+    float32 Centimeter = 0.0f;
+};
+
+ErodedHeightRises SteepestErodedHeightRises(float32 edgeRounding)
+{
+    constexpr float32 kSpacing = 0.01f;
+    constexpr int32 kSamplesPerQuarterMeter = 25;
+    constexpr int32 kSamples = kErosionTestLineMeters * 100 + 1;
+
+    ErodedHeightRises steepest;
+    std::vector<float32> heights(kSamples);
+    for (int32 line = 0; line < kErosionTestLines; ++line)
+    {
+        const float32 across = ErosionTestLineAcross(line);
+        for (const bool alongX : {true, false})
+        {
+            for (int32 sample = 0; sample < kSamples; ++sample)
+                heights[sample] =
+                    FixtureErodedHeight(edgeRounding, kSpacing * static_cast<float32>(sample), across, alongX);
+            for (int32 sample = 0; sample + 1 < kSamples; ++sample)
+            {
+                steepest.Centimeter = std::max(steepest.Centimeter, std::abs(heights[sample + 1] - heights[sample]));
+                if (sample + kSamplesPerQuarterMeter < kSamples)
+                    steepest.QuarterMeter = std::max(
+                        steepest.QuarterMeter, std::abs(heights[sample + kSamplesPerQuarterMeter] - heights[sample]));
+            }
+        }
+    }
+    return steepest;
+}
+
+// How far the middle step of four lattice heights in a row exceeds the larger of its two neighboring steps.
+float32 LatticeLedge(float32 before, float32 start, float32 end, float32 after)
+{
+    return std::abs(end - start) - std::max(std::abs(start - before), std::abs(after - end));
+}
+
+// The ledges of FixtureErodedHeight on a 1 m lattice over a 512 m square: steps that exceed the larger of their two
+// neighboring steps by more than 0.2 m on the fixture's 7 m relief. A thin crease or a step reads as a ledge there.
+int32 ErodedLatticeLedges(float32 edgeRounding)
+{
+    constexpr std::size_t kSide = 513;
+    constexpr float32 kLedge = 0.2f / 7.0f;
+
+    std::vector<float32> heights(kSide * kSide);
+    for (std::size_t row = 0; row < kSide; ++row)
+        for (std::size_t column = 0; column < kSide; ++column)
+            heights[row * kSide + column] =
+                FixtureErodedHeight(edgeRounding, static_cast<float32>(column) - 256.0f,
+                                    static_cast<float32>(row) - 256.0f, true);
+    int32 ledges = 0;
+    for (std::size_t line = 0; line < kSide; ++line)
+        for (std::size_t cell = 1; cell + 2 < kSide; ++cell)
+        {
+            const float32* row = &heights[line * kSide + cell];
+            const float32* column = &heights[cell * kSide + line];
+            ledges += LatticeLedge(row[-1], row[0], row[1], row[2]) > kLedge ? 1 : 0;
+            ledges += LatticeLedge(*(column - kSide), column[0], column[kSide], column[2 * kSide]) > kLedge ? 1 : 0;
+        }
+    return ledges;
+}
+
+} // namespace
+
+// A gully's own slope steers the next, finer octave, and at edge rounding below 1 that steer is a hard sign, so
+// the finer octave's direction jumps at each ridge and crease of the coarser one. The finer octave must fade out
+// there, and not in a narrow ramp: the height keeps a crease but never a wall inside one sample.
+TEST(TerrainErosion, EveryEdgeRoundingCarvesAContinuousHeight)
+{
+    // With an amplitude of 1, a continuous height cut to 1/16384 m changes by about 2e-5, and the step of a hard
+    // sign is about 0.3.
+    constexpr float32 kLargestJump = 1e-3f;
+    // Twice the steepest 25 cm rise of the noise with no step (0.074, at edge rounding 1 with no fade). The fade
+    // at a tenth of its width rises 0.13 to 0.26.
+    constexpr float32 kSteepestQuarterMeterRise = 0.15f;
+    // Twice the largest 1 cm change of the noise with no step (0.0030). The fade reaches 0.0039; at a fifth of
+    // its width it reaches 0.014 to 0.016.
+    constexpr float32 kLargestCentimeterChange = 0.006f;
+    for (const float32 rounding : {0.0f, 0.35f, 0.5f, 1.0f})
+    {
+        const float32 jump = LargestErodedHeightJump(rounding);
+        EXPECT_LT(jump, kLargestJump) << "the eroded height has a step of " << jump << " at edge rounding "
+                                      << rounding;
+        const ErodedHeightRises rises = SteepestErodedHeightRises(rounding);
+        EXPECT_LT(rises.QuarterMeter, kSteepestQuarterMeterRise)
+            << "the eroded height rises " << rises.QuarterMeter << " in 25 cm at edge rounding " << rounding
+            << ": a ramp that steep draws as a wall on a 1 m lattice";
+        EXPECT_LT(rises.Centimeter, kLargestCentimeterChange)
+            << "the eroded height changes " << rises.Centimeter << " in 1 cm at edge rounding " << rounding
+            << ": the fade's ramp is narrower than the noise's own steepest slope allows";
+    }
+}
+
+// At edge rounding 1 the finer gullies cross a coarser ridge with no crease of their own, so the fade's own crease
+// is the only one there. The fade widens toward rounding 1, so that crease adds no ledges that the 1 m lattice
+// draws as beads.
+TEST(TerrainErosion, EdgeRoundingOneAddsNoLedgesAlongTheCoarserRidges)
+{
+    // The noise with no fade has 2035 ledges here; the fade at a width of 0.3 at rounding 1 has 2696.
+    constexpr int32 kMostLedges = 2100;
+    const int32 ledges = ErodedLatticeLedges(1.0f);
+    EXPECT_LE(ledges, kMostLedges) << "the eroded ground at edge rounding 1 has " << ledges
+                                   << " ledges of 0.2 m on a 1 m lattice";
+}
+
 // The gullies far from the origin are the gullies of the exact point: a frame anchored 4 sectors out reads what
 // the world frame reads at the same place. The point and the power-of-two frequency keep both coordinates exact.
 TEST(TerrainErosion, AFramePointFarFromTheOriginCarvesTheGulliesOfItsWorldPoint)
@@ -3165,7 +3347,7 @@ TEST(TerrainEffectRegistry, StampDeclinesForAbsentAndNonEffectTypes)
 // ---------------------------------------------------------------------------
 //
 // Built to terrain-authoring-design.html §5.1 (the shape row: "infinite
-// footprint, weight 1 everywhere") plus its review finding SF-12, which is the
+// footprint, weight 1 everywhere") plus the
 // part that collides with shipped machinery: the gather, dirty-rect diff,
 // streamed-tile eligibility and GPU-bake check are all AABB-driven, so a global
 // volume carries an INFINITE world AABB and every one of them includes it

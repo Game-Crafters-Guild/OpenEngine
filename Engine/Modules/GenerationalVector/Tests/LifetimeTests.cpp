@@ -2,7 +2,10 @@
 #include <GenerationalVector/GenerationalVector.hpp>
 
 #include <algorithm>
+#include <array>
+#include <cstdint>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <vector>
 
@@ -49,6 +52,37 @@ struct BalanceCounted {
     }
     ~BalanceCounted() { ++Destroyed; }
 };
+
+// Payloads with an alignment above that of std::max_align_t, as a SIMD vector has. No byte is padding.
+template <std::size_t Alignment>
+struct alignas(Alignment) OverAligned {
+    std::array<int, Alignment / sizeof(int)> Values{};
+
+    explicit OverAligned(int value) { Values.fill(value); }
+    int Value() const { return Values.back(); }
+};
+
+struct alignas(16) OverAlignedOwner {
+    std::array<std::unique_ptr<int>, 16 / sizeof(std::unique_ptr<int>)> Values;
+
+    explicit OverAlignedOwner(int value) { Values.back() = std::make_unique<int>(value); }
+    int Value() const { return *Values.back(); }
+};
+
+template <typename Element>
+void ExpectAlignedElementsAfterGrowth() {
+    GenerationalVector::GenerationalVector<Element> container;
+    std::vector<GenerationalVector::Handle> handles;
+    for (int i = 0; i < 100; ++i) {
+        handles.push_back(container.Create(Element(i)));
+        // Each growth moves the storage, so the address is read after each Create.
+        const Element* element = container.Get(handles.back());
+        EXPECT_EQ(reinterpret_cast<std::uintptr_t>(element) % alignof(Element), 0u) << "element " << i;
+    }
+
+    for (int i = 0; i < 100; ++i)
+        EXPECT_EQ(container[handles[i]].Value(), i);
+}
 
 int BalanceCounted::Constructed = 0;
 int BalanceCounted::Destroyed = 0;
@@ -188,4 +222,71 @@ TEST(GenerationalVectorLifetime, MaxGenerationSlotRetiresInsteadOfWrapping) {
     EXPECT_FALSE(manager.IsAlive(first));
     EXPECT_FALSE(manager.IsAlive(atMax));
     EXPECT_TRUE(manager.IsAlive(next));
+}
+
+// A handle kept across a Clear never resolves again, and the slots are reused
+// under new generations.
+TEST(GenerationalVectorLifetime, ClearKeepsGenerationsSoAHandleKeptAcrossItNeverResolvesAgain) {
+    GenerationalVector::GenerationalVector<int> container;
+    const auto kept = container.Create(1);
+    const auto freed = container.Create(2);
+    container.Destroy(freed);
+    container.Clear();
+    EXPECT_EQ(container.Size(), 0u);
+    EXPECT_EQ(container.Get(kept), nullptr);
+
+    const auto first = container.Create(3);
+    const auto second = container.Create(4);
+    for (const auto created : {first, second}) {
+        EXPECT_LT(created.Index(), 2u) << "a slot from before the Clear is reused";
+        EXPECT_NE(created, kept);
+        EXPECT_NE(created, freed);
+    }
+    EXPECT_EQ(container.Get(kept), nullptr);
+    EXPECT_EQ(container.Get(freed), nullptr);
+    ASSERT_NE(container.Get(second), nullptr);
+    EXPECT_EQ(*container.Get(second), 4);
+}
+
+// A moved-from manager starts over empty: no live handle, an alive count of 0.
+TEST(GenerationalVectorLifetime, AMovedFromManagerStartsOverEmpty) {
+    GenerationalVector::GenerationalManager source;
+    const auto first = source.Create();
+    const auto second = source.Create();
+    GenerationalVector::GenerationalManager target(std::move(source));
+    EXPECT_EQ(source.AliveCount(), 0u);
+    EXPECT_FALSE(source.IsAlive(first));
+    EXPECT_TRUE(target.IsAlive(first));
+    EXPECT_TRUE(target.IsAlive(second));
+    EXPECT_EQ(target.AliveCount(), 2u);
+
+    GenerationalVector::GenerationalManager assigned;
+    assigned = std::move(target);
+    EXPECT_EQ(target.AliveCount(), 0u);
+    EXPECT_EQ(assigned.AliveCount(), 2u);
+}
+
+TEST(GenerationalVectorLifetime, ClearRetiresALiveSlotAtTheLastGeneration) {
+    GenerationalVector::GenerationalManager manager;
+    const auto first = manager.Create();
+    constexpr auto kMaxGeneration =
+        std::numeric_limits<GenerationalVector::Handle::GenerationType>::max();
+    GenerationalVector::GenerationalManagerTestAccess::SetSlotGeneration(
+        manager, first.Index(), kMaxGeneration);
+    const GenerationalVector::Handle atMax(first.Index(), kMaxGeneration);
+    ASSERT_TRUE(manager.IsAlive(atMax));
+
+    manager.Clear();
+    EXPECT_FALSE(manager.IsAlive(atMax));
+    EXPECT_EQ(manager.AliveCount(), 0u);
+
+    const auto next = manager.Create();
+    EXPECT_NE(next.Index(), first.Index());
+    EXPECT_FALSE(manager.IsAlive(atMax));
+}
+
+TEST(GenerationalVectorLifetime, AnOverAlignedElementIsAlignedAfterGrowth) {
+    ExpectAlignedElementsAfterGrowth<OverAligned<16>>();
+    ExpectAlignedElementsAfterGrowth<OverAligned<64>>();
+    ExpectAlignedElementsAfterGrowth<OverAlignedOwner>();
 }

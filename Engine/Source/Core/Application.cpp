@@ -8,6 +8,7 @@
 #include "Input/Gamepad/GamepadPoller.h"
 #include "Input/InputSystem.h"
 #include "Platform/ApplicationScriptApi.h"
+#include "Platform/Environment.h"
 #include "Platform/Thread.h"
 #include "Platform/Window.h"
 #include "Core/CpuProfiler.h"
@@ -16,6 +17,8 @@
 #include "Core/Time.h"
 #include "Memory/FrameJoinedScope.h"
 #include "Memory/FrameMemory.h"
+#include "Scene/SceneDoc.h"
+#include "Types/PathUtils.h"
 #include <algorithm>
 #include <chrono>
 #include <optional>
@@ -36,16 +39,7 @@ namespace
     // spamming logs in normal runs.
     inline bool IsFrameTraceEnabled()
     {
-        static bool s_Enabled = []() {
-            const char* env = std::getenv("GE_FRAME_TRACE");
-            if (!env || !*env)
-            {
-                return false;
-            }
-
-            // Treat "0" as explicit off; anything else enables tracing.
-            return !(env[0] == '0' && env[1] == '\0');
-        }();
+        static const bool s_Enabled = GameEngine::Platform::EnvironmentSwitchEnabled("GE_FRAME_TRACE", false);
         return s_Enabled;
     }
 }
@@ -97,16 +91,16 @@ bool Application::Initialize() {
 	    #if LOGGER_ENABLE_FILE_LOGGING
 	        // Optional file logging controlled via GE_LOGFILE environment variable.
 	        // This is primarily used by the Editor to capture IoL Console.WriteLine output.
-	        const char* logFileEnv = std::getenv("GE_LOGFILE");
-	        if (logFileEnv && *logFileEnv) {
+	        const std::optional<std::filesystem::path> logFile = Platform::EnvironmentPath("GE_LOGFILE");
+	        if (logFile) {
 	            Logger::FileSink::Config fileCfg;
-	            fileCfg.filename = logFileEnv;
+	            fileCfg.path = *logFile;
 	            fileCfg.append = true;
 	            fileCfg.minLevel = logCfg.GlobalMinLevel;
 	            fileCfg.includeTimestamp = true;
 	            fileCfg.includeSource = logCfg.EnableSourceLocation;
 	            Logger::Log::AddSink(std::make_unique<Logger::FileSink>(fileCfg));
-	            Logger::Log::Info("File logging enabled: {}", fileCfg.filename);
+	            Logger::Log::Info("File logging enabled: {}", PathToNativeUtf8(*logFile));
 	        }
 	    #endif // LOGGER_ENABLE_FILE_LOGGING
     }
@@ -118,8 +112,13 @@ bool Application::Initialize() {
     // flag it writes is read unsynchronized by ranges on every thread.
     GameEngine::Profiling::InitializeNvtx();
 
+    // A game reads no editor-only component from its scenes.
+    Scene::SetReadsEditorOnlyComponents(m_Config.EnableEditor);
+
 	    // Initialize engine
 	    if (!EngineCore::GetInstance().Initialize(m_Config)) {
+        // The engine did not start, so Shutdown will not run to restore scene reading.
+        Scene::SetReadsEditorOnlyComponents(true);
         Logger::Log::Error("Failed to initialize engine");
         return false;
     }
@@ -214,7 +213,10 @@ void Application::Shutdown() {
     
     // Shutdown engine
     EngineCore::GetInstance().Shutdown();
-    
+
+    // A read after the application, as an editor or a tool makes it, keeps the editor-only components.
+    Scene::SetReadsEditorOnlyComponents(true);
+
     m_Initialized = false;
     Logger::Log::Info("Application shutdown complete");
 }
@@ -392,14 +394,6 @@ bool Application::Tick() {
 	                             MsBetween(tPoll0, tRen1));
 	        }
 
-	        // Optional CPU profiler: dump on request (hotkey-controlled by editor).
-	        // We dump here (before sleep) so the report reflects actual work, not throttling.
-	        GameEngine::Profiling::CpuProfiler::Get().EndFrameAndTryDumpToLog(
-	            [](std::string_view line)
-	            {
-	                Logger::Log::Info("{}", line);
-	            });
-
 	        if (trace)
 	        {
 	            Logger::Log::Debug(
@@ -441,27 +435,25 @@ bool Application::Tick() {
 
         if (targetFps > 0.0)
         {
-            const double targetFrameTime = 1.0 / targetFps;
-            // Measure the *current* frame time since UpdateTiming() (start of this loop iteration).
-            const auto now = std::chrono::high_resolution_clock::now();
-            const double frameTime = std::chrono::duration<double>(now - m_LastFrameTime).count();
-            if (frameTime < targetFrameTime)
+            using Clock = FrameDeadline::Clock;
+            const auto period = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / targetFps));
+            const Clock::time_point waitBegin = Clock::now();
+            const Clock::time_point deadline = m_FrameDeadline.Next(m_LastFrameTime, waitBegin, period);
+            if (waitBegin < deadline)
             {
-                const double remaining = targetFrameTime - frameTime;
-                const auto tSleep0 = std::chrono::high_resolution_clock::now();
                 // A plain sleep on a coarse timer (common on Windows) rounds up to ~15.6 ms.
                 // Sleep most of the remainder on a precise timer, then yield for the tail.
-                if (remaining > 0.002)
-                {
-                    Platform::SleepPrecise(std::chrono::duration<double>(remaining - 0.001));
-                }
-                while (std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - m_LastFrameTime).count() < targetFrameTime)
-                {
+                const std::chrono::duration<double> remaining = deadline - waitBegin;
+                if (remaining.count() > 0.002)
+                    Platform::SleepPrecise(remaining - std::chrono::milliseconds(1));
+                while (Clock::now() < deadline)
                     std::this_thread::yield();
-                }
-                const auto tSleep1 = std::chrono::high_resolution_clock::now();
-                phases.SleepMs = MsBetween(tSleep0, tSleep1);
+                phases.SleepMs = MsBetween(waitBegin, Clock::now());
             }
+        }
+        else
+        {
+            m_FrameDeadline.Reset();
         }
 
         // Publish last-frame phases for consumers (Editor overlay, diagnostics).

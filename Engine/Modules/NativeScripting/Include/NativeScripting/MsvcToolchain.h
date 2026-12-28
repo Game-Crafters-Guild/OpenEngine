@@ -8,15 +8,17 @@
 // and the NativeAOT publish read as environment edits (cl.exe needs INCLUDE/LIB/PATH).
 // Other platforms: Ninja-on-PATH only (the compiler environment is ambient), no env batch.
 //
-// Warmed ASYNCHRONOUSLY at manager init (vswhere + vcvars take a couple seconds), so it is
-// ready before the first user build. Until it is ready — or if no Ninja / MSVC env is
-// found — the build falls back to the platform default generator (Visual Studio on Windows).
+// Warmed ASYNCHRONOUSLY at manager init. vcvars is a chain of about 40 process starts: seconds on an idle PC, more
+// than a minute on a busy one. A build waits for a search that still runs. When the search ends without a Ninja or an
+// MSVC env, builds use the platform default generator (Visual Studio on Windows).
 
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #include "JobSystem/TaskHandle.h"
@@ -33,16 +35,28 @@ namespace GameEngine
 namespace NativeScripting
 {
 
+// What a search for the fast-build toolchain found.
+struct ToolchainSearchResult
+{
+    std::filesystem::path NinjaExe;
+    std::filesystem::path EnvBatch; // the captured MSVC environment; empty on non-Windows
+    std::string Failure;            // why the search has no whole result, without the last period; empty: it has one
+};
+
 class MsvcToolchain
 {
 public:
+    // The time that one probe (vswhere, vcvars) gets. Far above the longest run on a busy PC, about 100 s.
+    static constexpr std::chrono::minutes kProbeLimit{5};
+
     MsvcToolchain();
     ~MsvcToolchain();
 
     // Start detection as a job of the "MSVC detection" channel, which holds no compute worker. Without a
     // job system, POSIX detects on this thread and Windows does not detect. cacheDir holds the env batch
     // (empty: the OS temp dir). Call once at init, and again only after JoinWarm (asserted).
-    void WarmAsync(JobSystem::WorkStealingThreadPool* jobSystem, std::filesystem::path cacheDir = {});
+    void WarmAsync(JobSystem::WorkStealingThreadPool* jobSystem, std::filesystem::path cacheDir = {},
+                   std::chrono::milliseconds probeLimit = kProbeLimit);
 
     // True once detection completed AND a usable Ninja (+ MSVC env on Windows) was found.
     bool NinjaReady() const { return m_NinjaReady.load(std::memory_order_acquire); }
@@ -53,14 +67,18 @@ public:
         return !m_WarmStarted.load(std::memory_order_acquire) || m_DetectionComplete.load(std::memory_order_acquire);
     }
 
-    // Block (on a build job, never the UI thread) until the one-time async detection
-    // finishes, up to `timeout`. Returns NinjaReady(). If no warm was started (no job system,
-    // e.g. tests) it returns immediately. This closes the startup race where the first user
-    // build kicks before WarmAsync finishes vcvars and would otherwise fall back to the slow
-    // default generator for that one build.
-    bool WaitUntilReady(std::chrono::milliseconds timeout) const;
+    // Blocks a build or export thread, never the UI thread, until the detection ends or `isCanceled` returns true.
+    // Returns NinjaReady(), and at once when no detection runs. The probe limit ends a detection that hangs.
+    bool WaitForDetection(const std::function<bool()>& isCanceled) const;
 
-    // Cancel the running detection (its probe child is terminated), join it and release the channel;
+    // Why a completed detection is not ready, and what the user does about it.
+    std::string DescribeWhatIsMissing() const;
+
+    // True when a completed detection has no whole result: a probe reached its limit, or the search threw or could not
+    // write. False when it looked everywhere and found nothing.
+    bool DetectionFailed() const;
+
+    // Cancel the running detection (the shell of its probe is ended), join it and release the channel;
     // a canceled detection reports NinjaReady() false. Call before this object or its job system is
     // destroyed: Detect() uses `this`, and a channel must not outlive its job system.
     void JoinWarm();
@@ -72,16 +90,21 @@ public:
     // build reads them (ReadEnvBatchEdits). Empty on non-Windows and before a capture.
     std::vector<Platform::EnvironmentEdit> CompilerEnvironment() const;
 
+    // Test seam: `search` stands in for the search of each later WarmAsync with a job system, on the detection's
+    // thread; its argument is true once JoinWarm cancels. An empty function restores the real search.
+    using Search = std::function<ToolchainSearchResult(const std::function<bool()>& isCanceled)>;
+    static void SetSearchForTests(Search search);
+
 private:
-    void Detect(std::filesystem::path cacheDir); // the "MSVC detection" job; on POSIX without a job system, the caller's thread
+    // The "MSVC detection" job; on POSIX without a job system, on the caller's thread.
+    void Detect(const Search& search);
 
     mutable std::mutex m_Mutex;
     std::atomic<bool> m_WarmStarted{false};      // a detection job was submitted
     std::atomic<bool> m_DetectionComplete{false}; // Detect() ran to completion (found, not found or canceled)
     std::atomic<bool> m_CancelRequested{false};   // set by JoinWarm; terminates the running probe
     std::atomic<bool> m_NinjaReady{false};
-    std::filesystem::path m_NinjaExe;  // guarded by m_Mutex
-    std::filesystem::path m_EnvBatch;  // guarded by m_Mutex
+    ToolchainSearchResult m_Found; // guarded by m_Mutex
     std::unique_ptr<JobSystem::JobChannel> m_DetectionChannel; // from WarmAsync until JoinWarm
     JobSystem::TaskHandle m_WarmTask;  // valid while a detection job may be in flight
 };

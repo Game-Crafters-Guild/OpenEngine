@@ -4,7 +4,6 @@
 #include "Particles/ParticleProcessor/ParticleProcessorRegistry.h"
 #include "Particles/ParticleStack/ParticleStackDocument.h"
 #include "Particles/Processors/ParticleEventProcessor.h"
-#include "Particles/Processors/ParticleTrailProcessor.h"
 #include "Types/StringId.h"
 #include "Types/Types.h"
 
@@ -73,10 +72,15 @@ struct CompiledParticleStack
     uint32 EntryPhase = 0;
     std::vector<CompiledProcessor> Emission;
     ParticleChannelMask Channels = 0;
+    /// The emitter's target slots that a processor follows or measures a distance to, bit n for slot n.
+    uint32 TargetSlots = 0;
     float Lifetime = 1.0f;
     bool HasTrails = false;
-    ParticleTrailParameters Trail{};
+    /// The most points that a Trail processor of the stack keeps. Each trail holds its own lifetime (ParticleTrailStore).
+    uint32 TrailPoints = 0;
     bool HasLights = false;
+    bool HasMotionRules = false; // Distance or interval in any phase.
+    bool HasAgeRules = false;    // Particle or phase age in any phase.
 
     /// Index of the phase with `id`, or Phases.size().
     uint32 PhaseIndex(uint32 id) const;

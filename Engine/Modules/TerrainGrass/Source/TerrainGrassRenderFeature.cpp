@@ -21,10 +21,12 @@
 #include "Engine/Rendering/Material.h"
 #include "Engine/Rendering/MaterialRegistry.h"
 #include "Engine/Rendering/MaterialSystem.h"
+#include "Engine/Rendering/Pipeline/ViewMotionVectors.h"
 #include "Engine/Rendering/PipelineVariantCache.h"
 #include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/SkyRenderFeature.h"
+#include "Engine/Rendering/ViewTemporalHistory.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/BarrierMapping.h"
 #include "Rendering/Core/CommandList.h"
@@ -82,6 +84,12 @@ struct BladeVertex
     float Side = 0.0f;
     float T = 0.0f;
 };
+
+std::array<uint32, kGrassLodCount> BladeLodSegments(uint32 bladeSegments)
+{
+    // The far blade keeps the same wind and silhouette with at most two segments.
+    return {bladeSegments, std::min(bladeSegments, 2u)};
+}
 
 // The blade draws' layout as VertexAttributeFlags: none of the mesh streams. The blade vertex (BladeVertex)
 // rides the colour pipeline's own vertex input, which the prepass heads copy, and the instances are fetched
@@ -205,6 +213,10 @@ Rendering::DescriptorSetLayoutDesc MakeGrassWindDescriptorSetLayout()
         {4, Rendering::DescriptorType::StorageBuffer, 1, Rendering::kShaderStageCompute, "GrassWindVolumes",
          Rendering::kDescriptorBindingReadOnlyStorage},
         {5, Rendering::DescriptorType::UniformBuffer, 1, Rendering::kShaderStageCompute, "GrassWindParamsBuffer"},
+        {6, Rendering::DescriptorType::StorageBuffer, 1, Rendering::kShaderStageCompute, "GrassPreviousWindVolumes",
+         Rendering::kDescriptorBindingReadOnlyStorage},
+        {7, Rendering::DescriptorType::StorageBuffer, 1, Rendering::kShaderStageCompute, "PreviousTerrainParamsBuffer",
+         Rendering::kDescriptorBindingReadOnlyStorage},
     };
     return layout;
 }
@@ -353,14 +365,15 @@ public:
         return true;
     }
 
-    // The pinned pipeline of a mode's camera-prepass head. The blade's vertex modifier fetches the instance it
-    // places from set 2, so the head is vertex-modified: the material's published depth variant (its fragment
-    // stage as `head` asks) re-interned with the colour pipeline's own vertex input, as the colour pipeline is
-    // re-interned from the material's, and alpha-to-coverage on where the colour pipeline has it. It draws
-    // with the colour draw's layout and binds the sets its pipeline declares. Invalid until the device has
-    // built that pipeline for the view's prepass (the variant compile and the build are requested on the
-    // first miss; a build that failed is not retried).
-    struct PrepassHeadPipeline
+    // The pinned pipeline of one of a mode's two heads: its camera-prepass head or its motion head. The
+    // blade's vertex modifier fetches the instance it places from set 2, so a head is vertex-modified: the
+    // material's published depth or motion variant (its fragment stage as the head asks) re-interned with the
+    // colour pipeline's own vertex input, as the colour pipeline is re-interned from the material's, and
+    // alpha-to-coverage on where the colour pipeline has it (the prepass head only). It draws with the colour
+    // draw's layout and binds the sets its pipeline declares. Invalid until the device has built that pipeline
+    // for the head's pass (the variant compile and the build are requested on the first miss; a build that
+    // failed is not retried).
+    struct HeadPipeline
     {
         Rendering::GraphicsPipelineId Pipeline{};
         const Rendering::ShaderMeta* Meta = nullptr;
@@ -370,16 +383,19 @@ public:
         Rendering::VertexAttributeFlags VertexFlags = Rendering::VertexAttributeFlags::None;
     };
 
-    PrepassHeadPipeline ResolvePrepassHeadPipeline(GrassDrawMode mode, Engine::Renderer::Material& material,
-                                                   GrassPrepassHead head, Rendering::GraphicsPipelineId colourPipeline,
-                                                   Rendering::IDevice& device, Rendering::ViewId viewId)
+    // `pass` is the camera prepass or the deforming-motion pass, whose head is the motion variant of the same
+    // vertex stage (its fragment evaluates the surface only where the surface discards: GRASS_DITHER).
+    HeadPipeline ResolveHeadPipeline(GrassDrawMode mode, Engine::Renderer::Material& material, GrassPrepassHead head,
+                                     Rendering::GraphicsPipelineId colourPipeline, Rendering::IDevice& device,
+                                     Rendering::ViewId viewId, Engine::Renderer::DepthPassType pass,
+                                     const Rendering::PipelineFormatKey& passFormats)
     {
         using namespace Engine::Renderer;
         // Discard and AlphaToCoverage compose the depth variant's fragment stage: it evaluates the surface,
         // which discards (GRASS_DITHER) or writes the alpha the hardware turns into coverage (GRASS_A2C).
         const Rendering::MaterialKeyword keywords =
             ChooseDepthHeadPipeline(ForwardProducerPrepassKeywords(m_RenderServices.GetWorldPassKeywords(viewId)),
-                                    DepthPassType::Prepass, /*alphaTest=*/head != GrassPrepassHead::DepthOnly,
+                                    pass, /*alphaTest=*/head != GrassPrepassHead::DepthOnly,
                                     /*vertexModified=*/true, /*sharedDepthOffered=*/false,
                                     /*writesReliefDepth=*/false, /*shadesAlongRay=*/false)
                 .Keywords;
@@ -390,26 +406,58 @@ public:
             Rendering::FrontFace::CounterClockwise);
         if (!variant)
             return {};
-        PinnedPrepassHead& pinned = m_PrepassHeadPipelines[static_cast<uint32>(mode)];
+        const bool motion = pass == DepthPassType::DeformationMotion;
+        PinnedHead& pinned = (motion ? m_MotionHeadPipelines : m_PrepassHeadPipelines)[static_cast<uint32>(mode)];
         if (pinned.Source != variant->PipelineId || pinned.ColourPipeline != colourPipeline || !pinned.Pipeline.IsValid())
         {
-            const auto* base = device.LookupGraphicsPipeline(variant->PipelineId);
-            const auto* colour = device.LookupGraphicsPipeline(colourPipeline);
-            if (!base || !colour)
+            Rendering::GraphicsPipelineDesc gd;
+            Rendering::GraphicsPipelineDesc colour;
+            if (!device.CopyGraphicsPipeline(variant->PipelineId, gd) ||
+                !device.CopyGraphicsPipeline(colourPipeline, colour))
                 return {};
-            Rendering::GraphicsPipelineDesc gd = *base;
-            gd.VertexBindings = colour->VertexBindings;
-            gd.VertexAttributes = colour->VertexAttributes;
-            gd.ColorBlend.alphaToCoverageEnable = head == GrassPrepassHead::AlphaToCoverage;
+            gd.VertexBindings = std::move(colour.VertexBindings);
+            gd.VertexAttributes = std::move(colour.VertexAttributes);
+            gd.ColorBlend.alphaToCoverageEnable = !motion && head == GrassPrepassHead::AlphaToCoverage;
             pinned.Pipeline = device.InternGraphicsPipeline(std::move(gd));
             pinned.Source = variant->PipelineId;
             pinned.ColourPipeline = colourPipeline;
         }
-        if (!variants.EnsureConcreteWarm(material, pinned.Pipeline,
-                                         m_RenderServices.Views().GetViewPrepassFormatKey(viewId)))
+        if (!variants.EnsureConcreteWarm(material, pinned.Pipeline, passFormats))
             return {};
         return {pinned.Pipeline, variant->VariantMeta.get(), static_cast<uint32>(variant->SetLayouts.size()),
                 keywords, vertexFlags};
+    }
+
+    // The motion head of a mode: the colour draw's blades in the deforming-motion pass, which tests them
+    // against the final view depth. None where that pass cannot write (the compatibility profile, a
+    // multisampled view) and for Blend, whose blades write no depth.
+    HeadPipeline ResolveMotionHeadPipeline(GrassDrawMode mode, Engine::Renderer::Material& material,
+                                           GrassPrepassHead head, Rendering::GraphicsPipelineId colourPipeline,
+                                           Rendering::IDevice& device, Rendering::ViewId viewId,
+                                           const Rendering::PipelineFormatKey& worldFormats)
+    {
+        if (mode == GrassDrawMode::Blend || m_RenderServices.GetProfile().IsCompat() ||
+            worldFormats.RasterizationSamples != 1u)
+            return {};
+        const auto motionFormats = Engine::Renderer::Pipeline::DeformationMotionFormatKey(worldFormats.DepthFormat);
+        if (!motionFormats)
+            return {};
+        return ResolveHeadPipeline(mode, material, head, colourPipeline, device, viewId,
+                                   Engine::Renderer::DepthPassType::DeformationMotion, *motionFormats);
+    }
+
+    // The colour draw `cmd` drawn through a head's pipeline: the same record, instance pool and bindings,
+    // so the head places every blade where the colour draw does.
+    static Engine::Renderer::DrawCommand WithHeadPipeline(const Engine::Renderer::DrawCommand& cmd,
+                                                          const HeadPipeline& head)
+    {
+        Engine::Renderer::DrawCommand headCmd = cmd;
+        headCmd.VertexFlags = head.VertexFlags;
+        headCmd.InternedPipeline = head.Pipeline;
+        headCmd.PipelineMeta = head.Meta;
+        headCmd.PipelineSetCount = head.SetCount;
+        headCmd.PassKeywords = head.Keywords;
+        return headCmd;
     }
 
     bool DrawsPrepassHeads(Rendering::ViewId viewId) const
@@ -426,11 +474,10 @@ public:
         auto& pipelineVersion = m_PipelineMaterialVersions[static_cast<uint32>(mode)];
         if (!pipelineId.IsValid() || pipelineVersion != material.GetVersion())
         {
-            const auto* base = device.LookupGraphicsPipeline(material.GetGraphicsPipelineId());
-            if (!base)
+            Rendering::GraphicsPipelineDesc gd;
+            if (!device.CopyGraphicsPipeline(material.GetGraphicsPipelineId(), gd))
                 return {};
 
-            Rendering::GraphicsPipelineDesc gd = *base;
             gd.VertexBindings = {{0, sizeof(BladeVertex), 0}};
             gd.VertexAttributes = {{0, 0, Rendering::Format::R32G32_FLOAT, 0}};
             // Alpha-to-coverage is pipeline state, not a material-document input, so
@@ -641,11 +688,15 @@ public:
         // The prepass head this mode's draws carry (GrassPrepassHead), with its pipeline once the device has
         // built it. Without one the colour draws write their own depth (Blend: none, ever).
         const GrassPrepassHead headKind = ResolveGrassPrepassHead(mode, m_Feature.GetOpaqueDepthPass());
-        const PrepassHeadPipeline head =
+        const HeadPipeline head =
             headKind == GrassPrepassHead::None
-                ? PrepassHeadPipeline{}
-                : ResolvePrepassHeadPipeline(mode, *material, headKind, pipelineId, *device, ctx.ViewId);
+                ? HeadPipeline{}
+                : ResolveHeadPipeline(mode, *material, headKind, pipelineId, *device, ctx.ViewId,
+                                      Engine::Renderer::DepthPassType::Prepass,
+                                      m_RenderServices.Views().GetViewPrepassFormatKey(ctx.ViewId));
         const bool drawsHeads = head.Pipeline.IsValid();
+        const HeadPipeline motionHead =
+            ResolveMotionHeadPipeline(mode, *material, headKind, pipelineId, *device, ctx.ViewId, worldFormats);
         // The blades receive neither GTAO nor the screen-space contact shadows (the colour draw is the
         // base pipeline), so their heads do not occlude those passes either: they join the view depth
         // after DepthResolve took the occluders' copy those passes read.
@@ -725,20 +776,13 @@ public:
             cmd.IndirectCountOffset = 0;
             cmd.Bindings = drawBindings;
 
-            // The head draws the same LOD record over the same instance pool and bindings, so it places every
-            // blade where the colour draw does.
-            Engine::Renderer::DrawCommand headCmd{};
-            if (drawsHeads)
-            {
-                headCmd = cmd;
-                headCmd.VertexFlags = head.VertexFlags;
-                headCmd.InternedPipeline = head.Pipeline;
-                headCmd.PipelineMeta = head.Meta;
-                headCmd.PipelineSetCount = head.SetCount;
-                headCmd.PassKeywords = head.Keywords;
-            }
+            const Engine::Renderer::DrawCommand headCmd =
+                drawsHeads ? WithHeadPipeline(cmd, head) : Engine::Renderer::DrawCommand{};
             m_RenderServices.EmitForwardCommand(ctx.ViewId, cmd, forwardDepth, drawsHeads ? &headCmd : nullptr);
             scratch.DrawsPrepassHeads |= drawsHeads;
+            if (motionHead.Pipeline.IsValid())
+                m_RenderServices.EmitDepthCommand(ctx.ViewId, Engine::Renderer::DepthPassType::DeformationMotion,
+                                                  WithHeadPipeline(cmd, motionHead));
         }
 
         {
@@ -772,13 +816,15 @@ private:
     uint32 m_PipelineMaterialVersions[kGrassDrawModeCount] = {};
     // Each mode's prepass head pipeline, with the depth variant and the colour pipeline it was derived from: a
     // republished variant or a re-interned colour pipeline has a new id, which re-derives the head.
-    struct PinnedPrepassHead
+    struct PinnedHead
     {
         Rendering::GraphicsPipelineId Source{};
         Rendering::GraphicsPipelineId ColourPipeline{};
         Rendering::GraphicsPipelineId Pipeline{};
     };
-    PinnedPrepassHead m_PrepassHeadPipelines[kGrassDrawModeCount] = {};
+    PinnedHead m_PrepassHeadPipelines[kGrassDrawModeCount] = {};
+    // Each mode's motion head pipeline, derived the same way from its motion variant.
+    PinnedHead m_MotionHeadPipelines[kGrassDrawModeCount] = {};
     // An insert or a reallocation moves the entries (the nothrow moves below make a reallocation move, not
     // copy), and a moved vector keeps its heap block, so the emitted spans stay valid.
     static_assert(std::is_nothrow_move_constructible_v<ViewScratch> && std::is_nothrow_move_assignable_v<ViewScratch>);
@@ -859,11 +905,15 @@ void TerrainGrassRenderFeature::EnsureForwardContributor(
     m_ForwardContributor = std::make_unique<TerrainGrassForwardContributor>(*this, terrainFeature, rs);
     m_RegisteredOn = &rs;
 
-    auto* contributor = m_ForwardContributor.get();
     m_ForwardProducer = rs.RegisterForwardEmit(
-        [contributor](Engine::Renderer::ForwardEmitContext& ctx)
+        [this, &terrainFeature](Engine::Renderer::ForwardEmitContext& ctx)
         {
-            contributor->EmitForwardCommands(ctx);
+            // Forward emission can precede graph declaration. Capture the buffers and draw
+            // ranges of this frame, including the first frame after a mesh edit.
+            const uint32 paramsSlot = terrainFeature.GetLastTerrainParamsSlot();
+            if (m_Initialized && ctx.Device == m_Device && terrainFeature.GetTerrainGrassActiveCount(paramsSlot) != 0u)
+                EnsureBladeMesh(terrainFeature, paramsSlot);
+            m_ForwardContributor->EmitForwardCommands(ctx);
         });
 }
 
@@ -941,27 +991,18 @@ struct GrassShaderLocation
     std::filesystem::path EngineShaders;
 };
 
-// The staged grass compute sources under the install assets root's Shaders directory; nullopt
-// when the placement kernel is not staged there.
-// `cookedPrograms` is a device that ingests ahead-of-time cooked WGSL (no shader compiler at
-// runtime): the programs are staged beside the executable (Tools/Web/builtin_shader_cook.py), the
-// same move CBTKernelSet makes for the terrain kernels, and only the program directory is needed.
+// The installed grass compute sources, in the packed file or on disk; nullopt when the placement kernel is not
+// installed. With `cookedPrograms` the device takes cooked WGSL (Tools/Web/builtin_shader_cook.py) and only the
+// program folder is needed.
 std::optional<GrassShaderLocation> FindGrassShaderLocation(bool cookedPrograms)
 {
-    namespace fs = std::filesystem;
-    const fs::path shaders = ApplicationPaths::GetInstallAssetsRoot() / "Shaders";
-    std::error_code ec;
-    if (cookedPrograms)
-    {
-        const fs::path programDir = shaders / "TerrainGrass";
-        if (!fs::exists(programDir / "terrain_grass_place.comp.wgsl", ec))
-            return std::nullopt;
-        return GrassShaderLocation{programDir, {}};
-    }
-    GrassShaderLocation location{shaders / "TerrainGrass", shaders};
-    if (!fs::exists(location.Dir / "terrain_grass_place.comp", ec))
+    const std::filesystem::path programDir = ApplicationPaths::FindInstalledShaderFolder(
+        "TerrainGrass", cookedPrograms ? "terrain_grass_place.comp.wgsl" : "terrain_grass_place.comp");
+    if (programDir.empty())
         return std::nullopt;
-    return location;
+    if (cookedPrograms)
+        return GrassShaderLocation{programDir, {}};
+    return GrassShaderLocation{programDir, programDir.parent_path()};
 }
 
 // Compiles `program` and interns its pipeline. Builds no backend pipeline.
@@ -1063,13 +1104,15 @@ bool TerrainGrassRenderFeature::InternComputePipelines(Engine::Renderer::RenderS
     }
     // The classify, plan and place programs share one set: the plan writes the cell ranges into it and the
     // placement reads them back.
-    const Rendering::DescriptorSetLayoutDesc placeLayout = MakeGrassPlaceDescriptorSetLayout(compat);
-    return InternGrassComputePipeline(*m_Device, *location, kGrassClassifyProgram, placeLayout, compat,
+    m_PlaceSet.layout = MakeGrassPlaceDescriptorSetLayout(compat);
+    m_WindSet.layout = MakeGrassWindDescriptorSetLayout();
+    return InternGrassComputePipeline(*m_Device, *location, kGrassClassifyProgram, m_PlaceSet.layout, compat,
                                       m_ClassifyPipelineId)
-           && InternGrassComputePipeline(*m_Device, *location, kGrassPlanProgram, placeLayout, compat, m_PlanPipelineId)
-           && InternGrassComputePipeline(*m_Device, *location, kGrassPlaceProgram, placeLayout, compat,
+           && InternGrassComputePipeline(*m_Device, *location, kGrassPlanProgram, m_PlaceSet.layout, compat,
+                                         m_PlanPipelineId)
+           && InternGrassComputePipeline(*m_Device, *location, kGrassPlaceProgram, m_PlaceSet.layout, compat,
                                          m_ComputePipelineId)
-           && InternGrassComputePipeline(*m_Device, *location, kGrassWindProgram, MakeGrassWindDescriptorSetLayout(),
+           && InternGrassComputePipeline(*m_Device, *location, kGrassWindProgram, m_WindSet.layout,
                                          compat, m_WindPipelineId);
 }
 
@@ -1344,6 +1387,8 @@ bool TerrainGrassRenderFeature::EnsurePlacementBuffersForViewRG(
     // instance binding, and it is emitted before the placement pass executes. One resolve per
     // view per frame is what makes the two agree by construction.
     const uint32 paramsSlot = terrainFeature.GetLastTerrainParamsSlot();
+    // A first declaration can precede registration of the forward contributor.
+    EnsureBladeMesh(terrainFeature, paramsSlot);
     // Carried into the exec, which binds this slot's SSBO rather than re-reading the ring: the
     // budget bound below is computed over that array's summary, and a bound computed over one
     // array while the cells are classified against another is not a bound at all.
@@ -1514,7 +1559,7 @@ bool TerrainGrassRenderFeature::ShouldSkipPlacement(TerrainECS::TerrainRenderFea
                                                          buffers.TerrainMaterialScratch);
     inputs.TerrainParams = buffers.TerrainParamsScratch;
     inputs.TerrainMaterials = buffers.TerrainMaterialScratch;
-    inputs.TerrainContentEpoch = terrainFeature.GetGrassPlacementContentEpoch();
+    inputs.TerrainContentEpoch = terrainFeature.ContentVersion();
 
     SurfacePageSource surface{};
     if (pages != nullptr)
@@ -1530,6 +1575,8 @@ bool TerrainGrassRenderFeature::ShouldSkipPlacement(TerrainECS::TerrainRenderFea
         inputs.PageWindowSerial = pages->ChangeSerialOver(surface.Terrain, window);
     }
     inputs.SurfacePlanes = surface.SurfacePlanes;
+    buffers.PlacedTerrain = {inputs.TerrainContentEpoch, inputs.SurfacePageIdentity, inputs.PageDeviceEpoch,
+                             inputs.PageWindowSerial};
 
     // The indirect fields the CPU seeds INSIDE the placement pass; an elided frame does not re-seed
     // them, so a blade-mesh rebuild or a capacity change has to be visible here. Gathered word by
@@ -1619,11 +1666,45 @@ void TerrainGrassRenderFeature::ZeroBladeWindForView(Rendering::RenderGraph::RGC
     buffers.BladeWindZeroed = true;
 }
 
+TerrainGrassRenderFeature::PreviousEndpoint TerrainGrassRenderFeature::ResolvePreviousEndpoint(
+    const TerrainECS::TerrainRenderFeature& terrainFeature, Rendering::ViewId viewId, uint32 frameIndex,
+    uint64 graphFrameIndex, const Engine::Renderer::ViewTemporalSample* previousFrame)
+{
+    auto* scratch = m_PlacementScratch.Find(viewId);
+    if (!scratch || !m_Device)
+        return {};
+    PlacementBuffers& buffers = scratch->Frames[frameIndex];
+    GrassEndpointRecord current{};
+    current.FrameIndex = graphFrameIndex;
+    current.ParamsSlot = buffers.ParamsSlot;
+    current.ParamsExtractionFrame = terrainFeature.GetTerrainParamsExtractionFrame(buffers.ParamsSlot);
+    current.Terrain = buffers.PlacedTerrain;
+    const std::optional<GrassEndpointRecord> previous = m_MotionHistory.Advance(
+        viewId, current, previousFrame ? std::optional<uint64>(previousFrame->FrameIndex) : std::nullopt);
+
+    // The deforming-motion pass declares after the grass, so whether it drew for the view in the previous frame
+    // stands for this frame. A view it does not draw for (no reader of the motion vectors, a letterboxed,
+    // multisampled or compatibility view) pays for no previous lean.
+    PreviousEndpoint endpoint{};
+    endpoint.Valid = previousFrame && previousFrame->DeformationMotionDrawn && previous.has_value() &&
+                     GrassPreviousEndpointUsable(*previous, current,
+                                                 terrainFeature.GetTerrainParamsExtractionFrame(previous->ParamsSlot));
+    endpoint.ParamsSlot = endpoint.Valid ? previous->ParamsSlot : current.ParamsSlot;
+    if (buffers.DrawParamsUBO.IsValid())
+    {
+        const uint32 valid = endpoint.Valid ? 1u : 0u;
+        m_Device->UpdateBuffer(buffers.DrawParamsUBO, offsetof(GrassDrawParamsGPU, PreviousEndpointValid),
+                               sizeof(valid), &valid);
+    }
+    return endpoint;
+}
+
 void TerrainGrassRenderFeature::DispatchBladeWindForView(Rendering::RenderGraph::RGContext& ctx,
                                                          Engine::Renderer::RenderServices& rs,
                                                          TerrainECS::TerrainRenderFeature& terrainFeature,
                                                          Rendering::ViewId viewId, uint32 frameIndex,
-                                                         float32 timeSeconds)
+                                                         float32 timeSeconds, float32 prevTimeSeconds,
+                                                         const PreviousEndpoint& previous)
 {
     Rendering::CommandList* cmd = ctx.Cmd;
     Rendering::IDevice* device = ctx.GetDevice();
@@ -1646,18 +1727,30 @@ void TerrainGrassRenderFeature::DispatchBladeWindForView(Rendering::RenderGraph:
     // made, the pass does not dispatch.
     const auto& windVolumes = terrainFeature.GrassWindVolumes();
     const Rendering::BufferHandle windVolumeBuffer = windVolumes.Buffer(paramsSlot);
-    if (!windVolumeBuffer.IsValid())
+    const Rendering::BufferHandle previousWindVolumeBuffer = windVolumes.Buffer(previous.ParamsSlot);
+    if (!windVolumeBuffer.IsValid() || !previousWindVolumeBuffer.IsValid())
         return;
+    // The terrain table of the previous element holds the wind settings the previous lean takes. Without one, the
+    // previous lean takes this frame's settings.
+    uint32 previousParamsCount = terrainFeature.GetTerrainParamsCount(previous.ParamsSlot);
+    Rendering::BufferHandle previousParamsSSBO = terrainFeature.GetTerrainParamsSSBO(previous.ParamsSlot);
+    if (previousParamsCount == 0 || !previousParamsSSBO.IsValid())
+    {
+        previousParamsCount = terrainParamsCount;
+        previousParamsSSBO = paramsSSBO;
+    }
 
     GrassWindParamsGPU params{};
     params.TimeSeconds = timeSeconds;
+    params.PrevTimeSeconds = prevTimeSeconds;
+    params.ResolvePrevious = previous.Valid ? 1u : 0u;
+    params.Scene = windVolumes.SceneWind(paramsSlot);
+    params.PrevScene = windVolumes.SceneWind(previous.ParamsSlot);
+    params.VolumeMask = (windVolumes.Count(paramsSlot) ? 1u : 0u) |
+                        (windVolumes.Count(previous.ParamsSlot) ? 2u : 0u);
     m_Device->UpdateBuffer(buffers->WindParamsUBO, 0, sizeof(params), &params);
 
-    Rendering::DescriptorSetDesc dsDesc{};
-    dsDesc.layout = MakeGrassWindDescriptorSetLayout();
-    dsDesc.transient = true;
-    dsDesc.debugName = "TerrainGrassWind_DS";
-    const Rendering::DescriptorSetHandle ds = device->CreateDescriptorSet(dsDesc);
+    const Rendering::DescriptorSetHandle ds = device->CreateDescriptorSet(m_WindSet);
     if (!ds.IsValid())
         return;
     const uint32 capacity = buffers->Plan.Capacity;
@@ -1672,6 +1765,11 @@ void TerrainGrassRenderFeature::DispatchBladeWindForView(Rendering::RenderGraph:
                                        static_cast<size_t>(std::max(1u, windVolumes.Count(paramsSlot)))
                                            * sizeof(Rendering::WindVolumeGPU));
     device->UpdateBufferBinding(ds, 5, buffers->WindParamsUBO, 0, sizeof(GrassWindParamsGPU));
+    device->UpdateStorageBufferBinding(ds, 6, previousWindVolumeBuffer, 0,
+                                       static_cast<size_t>(std::max(1u, windVolumes.Count(previous.ParamsSlot)))
+                                           * sizeof(Rendering::WindVolumeGPU));
+    device->UpdateStorageBufferBinding(ds, 7, previousParamsSSBO, 0,
+                                       static_cast<size_t>(previousParamsCount) * sizeof(Terrain::TerrainGPUParams));
 
     cmd->SetPipeline(m_WindPipeline);
     cmd->BindDescriptorSet(0, ds, m_WindPipeline);
@@ -1748,7 +1846,6 @@ void TerrainGrassRenderFeature::DispatchPlacementBody(
                               paramsSlot, terrainParamsCount, activeGrassCount);
         return;
     }
-    EnsureBladeSegments(terrainFeature.GetTerrainGrassMaxBladeSegments(paramsSlot));
 
     const auto paramsSSBO = terrainFeature.GetTerrainParamsSSBO(paramsSlot);
     if (!paramsSSBO.IsValid())
@@ -1798,17 +1895,14 @@ void TerrainGrassRenderFeature::DispatchPlacementBody(
     m_Device->UpdateBuffer(buffers->PlaceParamsUBO, 0, sizeof(place), &place);
 
     // The draw's copy of the same fit scale, written from the same plan in the same place, so the
-    // two stages cannot be given different ideas of where the field ends.
-    GrassDrawParamsGPU draw{};
-    draw.RangeFitScale = place.CameraPos[3] > 0.0f ? place.CameraPos[3] : 1.0f;
-    m_Device->UpdateBuffer(buffers->DrawParamsUBO, 0, sizeof(draw), &draw);
+    // two stages cannot be given different ideas of where the field ends. Only the scale: the
+    // previous endpoint's validity is ResolvePreviousEndpoint's, written also when this pass is elided.
+    const float rangeFitScale = place.CameraPos[3] > 0.0f ? place.CameraPos[3] : 1.0f;
+    m_Device->UpdateBuffer(buffers->DrawParamsUBO, offsetof(GrassDrawParamsGPU, RangeFitScale), sizeof(rangeFitScale),
+                           &rangeFitScale);
 
     const bool compat = rs.GetProfile().IsCompat();
-    Rendering::DescriptorSetDesc dsDesc{};
-    dsDesc.layout = MakeGrassPlaceDescriptorSetLayout(compat);
-    dsDesc.transient = true;
-    dsDesc.debugName = "TerrainGrassPlace_DS";
-    auto ds = device->CreateDescriptorSet(dsDesc);
+    auto ds = device->CreateDescriptorSet(m_PlaceSet);
     if (!ds.IsValid())
     {
         m_PlacementStats.RecordDropout(viewId, Dropout::ZeroGrass);
@@ -1998,14 +2092,21 @@ TerrainGrassRenderFeature::EnsureSurfaceBinding(TerrainECS::TerrainPageFeature* 
     return out;
 }
 
-void TerrainGrassRenderFeature::EnsureBladeSegments(uint32 bladeSegments)
+void TerrainGrassRenderFeature::EnsureBladeMesh(const TerrainECS::TerrainRenderFeature& terrainFeature, uint32 paramsSlot)
 {
-    bladeSegments = std::clamp(bladeSegments,
-        Components::kMinTerrainGrassBladeSegments,
-        Components::kMaxTerrainGrassBladeSegments);
-    if (bladeSegments == m_BladeSegments && m_BladeVB.IsValid() && m_BladeIB.IsValid())
-        return;
-    CreateBladeMesh(bladeSegments);
+    const uint32 bladeSegments = std::clamp(terrainFeature.GetTerrainGrassMaxBladeSegments(paramsSlot),
+        Components::kMinTerrainGrassBladeSegments, Components::kMaxTerrainGrassBladeSegments);
+    if (bladeSegments != m_BladeSegments || !m_BladeVB.IsValid() || !m_BladeIB.IsValid())
+        CreateBladeMesh(bladeSegments);
+
+    const auto lodSegments = BladeLodSegments(m_BladeSegments);
+    // GrassBladeHalfWidth is zero at the tip, even with the pixel floor, so the last triangle
+    // joins two coincident vertices. A single active card row sets MinBladeWidth to zero and
+    // needs the full quad. Keep the shared buffers intact when the draw ranges change.
+    const auto summary = terrainFeature.GetTerrainGrassPlacementSummary(paramsSlot);
+    const uint32 omittedIndices = summary.MinBladeWidth > 0.0f ? 3u : 0u;
+    for (uint32 lod = 0; lod < kGrassLodCount; ++lod)
+        m_BladeLods[lod].IndexCount = lodSegments[lod] * 6u - omittedIndices;
 }
 
 void TerrainGrassRenderFeature::CreateBladeMesh(uint32 bladeSegments)
@@ -2026,16 +2127,7 @@ void TerrainGrassRenderFeature::CreateBladeMesh(uint32 bladeSegments)
     m_BladeLods = {};
     m_BladeSegments = 0;
 
-    // LOD 1 is a fixed two-segment blade: six vertices against LOD 0's (BladeSegments + 1) * 2,
-    // which is half at the shipped BladeSegments of 5. It keeps the silhouette and the wind lean
-    // readable on that reduced geometry; the vertex modifier animates it from the same wind field
-    // as LOD 0, so the far field gusts with the near one.
-    constexpr uint32 kLod1Segments = 2u;
-    const uint32 lodSegments[kGrassLodCount] = {
-        bladeSegments,
-        std::min(bladeSegments, kLod1Segments),
-    };
-
+    const auto lodSegments = BladeLodSegments(bladeSegments);
     std::vector<BladeVertex> vertices;
     std::vector<uint32> indices;
     for (uint32 lod = 0; lod < kGrassLodCount; ++lod)
@@ -2167,23 +2259,33 @@ void TerrainGrassRenderFeature::OnFrameStreamRetiredRG(Rendering::RenderGraph::R
     m_PlacementStats.OnFrameStreamRetired(frame);
 }
 
-// SCOPED to the placement-stats ring, whose slots are persistently MAPPED: a
-// rebuild frees them and the cached pointers dangle, so reading one afterwards is
-// a use-after-free that generational handles do not catch.
-//
-// This is NOT a device-recovery fix for grass. The blade VB/IB, the surface-params
-// and placement-params UBOs and the per-view placement buffers are still dead after a
-// rebuild and have no re-create path here — the gap RenderServices records at its
-// feature fan-out remains open for this feature. Whoever closes it for the placement
-// buffers must go through EnsurePlacementBuffers, whose `buffers = {}` clears
-// PlacementBuffers::SeededConstants and the slot's elision gate along with the handles:
-// a slot that kept either over a fresh buffer would seed nothing and then elide onto
-// content that no longer exists.
+// The rebuild freed every buffer and concrete pipeline the grass holds: forget them, never destroy them. The gates
+// clear, so the node's next declare runs Initialize and the lazy paths make the rest; the interned ids survive. Each
+// placement slot is reset whole, as EnsurePlacementBuffers resets it: its fast path reads IsValid() alone.
 void TerrainGrassRenderFeature::OnDeviceRebuilt(Rendering::IDevice* device)
 {
     if (!device)
         return;
     m_PlacementStats.OnDeviceRebuilt(device);
+    m_Initialized = false;
+    m_BladeVB = {};
+    m_BladeIB = {};
+    m_BladeLods = {};
+    m_BladeSegments = 0;
+    for (Rendering::BufferHandle& ubo : m_SurfaceParamsUBO)
+        ubo = {};
+    m_DefaultPageTable = {};
+    m_ClassifyPipeline = {};
+    m_PlanPipeline = {};
+    m_ComputePipeline = {};
+    m_WindPipeline = {};
+    m_ComputePipelineAttempted = false;
+    for (auto& [viewId, scratch] : m_PlacementScratch)
+    {
+        for (PlacementBuffers& buffers : scratch.Frames)
+            buffers = {};
+    }
+    m_DeferredDestroys.clear();
 }
 
 } // namespace GameEngine::TerrainGrass

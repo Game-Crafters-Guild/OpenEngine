@@ -36,7 +36,7 @@
 // sixth row is covered here the moment it exists.
 //
 // What that leaves untested is stated rather than implied: AddPresetComponentsCommand
-// lives in InspectorPanel.cpp, which no test target compiles. Its terrain branch
+// lives in InspectorPanel.cpp, and no test runs it. Its terrain branch
 // is now three assignments and two notifications over ApplyTerrainAreaPreset,
 // which is covered below; the notification wiring itself is editor-runtime only.
 namespace

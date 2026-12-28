@@ -23,6 +23,7 @@
 #include "LogCapture.h"
 #include "Logger/CallbackSink.h"
 #include "Logger/Logger.h"
+#include "Types/Fnv1a.h"
 #include "Types/PathUtils.h"
 #include "UI/StyleProperties.h"
 #include "UI/UIElement.h"
@@ -349,6 +350,30 @@ TEST(ThumbnailServiceRouting, ARepeatedRequestForASmallImageIsAnsweredThroughThe
     EXPECT_EQ(repeat.Results[0], "capture.png");
 }
 
+// A video in a folder whose name holds a Greek and a Hebrew letter, which no single-byte code page holds together,
+// is asked for with no throw, and its extraction ends with one answer: empty, because the file is not a video.
+TEST(VideoThumbnailHandler, AVideoInAFolderWithLettersOfTwoScriptsIsRequestedWithNoThrow)
+{
+    const auto root = MakeTempRoot("videoutf8");
+    const auto source = root / "Assets" / GameEngine::PathFromUtf8("\xCE\xA9\xD7\x90") / "clip.mp4";
+    std::filesystem::create_directories(source.parent_path());
+    std::ofstream(source, std::ios::binary) << "not a video";
+
+    Recorder answered;
+    {
+        // Declared after what its jobs use, so that its destructor ends them while those still exist.
+        JobSystem::WorkStealingThreadPool pool{1};
+        VideoThumbnailHandler handler(pool);
+        handler.SetCacheRoot(root / "Thumbnails");
+        std::string immediate;
+        EXPECT_NO_THROW(immediate = handler.GetOrRequest(source, 128, answered.Callback()));
+        EXPECT_TRUE(immediate.empty());
+        ASSERT_TRUE(answered.WaitForCount(1)) << "the extraction never answered";
+    }
+    ASSERT_EQ(answered.Results.size(), 1u);
+    EXPECT_TRUE(answered.Results[0].empty());
+}
+
 // A request for a video repeated while the first request's frame is extracted waits for that extraction:
 // each of the two is answered exactly once, when it ends, and a request after the end starts its own. The
 // only worker of the pool is held until both requests are made, so the second one meets the extraction.
@@ -510,6 +535,21 @@ TEST(FolderBakeReport, DescribesProgressThenOutcome)
               "says why. 3 listed files are not on disk: refresh the folder");
 }
 
+// The status line names files whose names hold Hebrew letters and a CJK letter, which no single-byte Windows code
+// page holds together, in UTF-8. Without UTF-8 as the active code page, a conversion through the code page throws.
+TEST(FolderBakeReport, NamesFilesOutsideTheCodePageInUtf8)
+{
+    GameEngine::FolderBakeReport report;
+    report.Queued = 2;
+    report.Generated = 1;
+    // The folder: four Hebrew letters. The model: a CJK letter and four Hebrew letters.
+    report.Failed = {std::filesystem::path("Assets") / GameEngine::PathFromUtf8("\xD7\x90\xD7\x91\xD7\x92\xD7\x93") /
+                     GameEngine::PathFromUtf8("\xE4\xB8\xAD\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D.fbx")};
+    EXPECT_EQ(GameEngine::DescribeFolderBakeReport(report),
+              "Thumbnails: 1 generated, 0 already current. Could not generate "
+              "\xE4\xB8\xAD\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D.fbx; the log says why");
+}
+
 // Tiles served from their PNG queue their models for slot release, and the next
 // frame frees the queue even when no window ticks thumbnails (a browser that
 // shows only baked tiles never creates one); the queue must not grow per bind.
@@ -540,6 +580,79 @@ TEST(ThumbnailServiceRouting, WithNoAssetsRootAnImageFallsBackToItsAbsolutePath)
     ThumbnailService service(&assets);
     const auto image = MakeTempRoot("noroot") / "Assets" / "icon.png";
     EXPECT_EQ(service.GetOrRequest(image, 64, nullptr), image.generic_string());
+}
+
+// The fallback answers UTF-8 text: an image in a folder whose name holds a Greek and a Hebrew letter, which no
+// single-byte code page holds together, answers its path below the root, or its absolute path with no root, and the
+// request does not throw.
+TEST(ThumbnailServiceRouting, AnImageInAFolderWithLettersOfTwoScriptsFallsBackToItsPathAsUtf8)
+{
+    const auto root = MakeTempRoot("utf8fallback") / "Assets";
+    const std::string belowRoot = "\xCE\xA9\xD7\x90/icon.png";
+    const auto image = root / GameEngine::PathFromUtf8(belowRoot);
+    AssetManager assets;
+
+    ThumbnailService underRoot(&assets);
+    underRoot.SetAssetsRoot(root);
+    std::string answer;
+    EXPECT_NO_THROW(answer = underRoot.GetOrRequest(image, 64, nullptr));
+    EXPECT_EQ(answer, belowRoot);
+
+    ThumbnailService noRoot(&assets);
+    EXPECT_NO_THROW(answer = noRoot.GetOrRequest(image, 64, nullptr));
+    EXPECT_EQ(answer, GameEngine::PathToUtf8(image));
+}
+
+// A material in a folder whose name holds four Hebrew letters and a CJK letter, which no single-byte code page holds
+// together, gets the engine name of its preview, and the request does not throw. This test is red only on a machine
+// whose code page is not UTF-8.
+TEST(ThumbnailServiceRouting, AMaterialInAFolderOutsideTheCodePageGetsItsPreviewName)
+{
+    ServiceFixture fixture("utf8material");
+    fixture.Service.RegisterHandler(GameEngine::AssetType::Model,
+                                    std::make_unique<GameEngine::ModelThumbnailHandler>(&fixture.Assets, nullptr));
+    const auto source = fixture.Root / "Assets" / GameEngine::PathFromUtf8("\xD7\x90\xD7\x91\xD7\x92\xD7\x93\xE4\xB8\xAD") /
+                        GameEngine::PathFromUtf8("\xE4\xB8\xAD.material");
+    const GameEngine::GUID guid = RegisterSource(fixture, source);
+
+    std::string answer;
+    EXPECT_NO_THROW(answer = fixture.Service.GetOrRequest(source, 512, nullptr));
+    EXPECT_NE(answer.find(guid.ToCompactString()), std::string::npos) << answer;
+}
+
+// A .glsl in the same folder takes the shader-graph branch of the request, and the request does not throw. This test
+// is red only on a machine whose code page is not UTF-8.
+TEST(ThumbnailServiceRouting, AGlslInAFolderOutsideTheCodePageDoesNotThrow)
+{
+    ServiceFixture fixture("utf8glsl");
+    fixture.Service.RegisterHandler(GameEngine::AssetType::Model,
+                                    std::make_unique<GameEngine::ModelThumbnailHandler>(&fixture.Assets, nullptr));
+    const auto source = fixture.Root / "Assets" / GameEngine::PathFromUtf8("\xD7\x90\xD7\x91\xD7\x92\xD7\x93\xE4\xB8\xAD") /
+                        GameEngine::PathFromUtf8("\xE4\xB8\xAD.glsl");
+    RegisterSource(fixture, source);
+
+    EXPECT_NO_THROW(fixture.Service.GetOrRequest(source, 512, nullptr));
+}
+
+// A scene's screenshot is named by the FNV-1a 64 of the scene path's native UTF-8 text. On Windows an ASCII scene
+// keeps its earlier name; a scene in a folder whose name holds a Greek and a Hebrew letter finds its screenshot,
+// and the request does not throw.
+TEST(ThumbnailServiceRouting, ASceneInAFolderWithLettersOfTwoScriptsFindsItsScreenshot)
+{
+    ServiceFixture fixture("utf8scene");
+    const auto asciiScene = fixture.Root / "Assets" / "level.scene";
+    const auto asciiShot = fixture.CacheRoot /
+                           ("scenethumb_" + std::to_string(GameEngine::Hashing::Fnv1a64(asciiScene.string())) + ".png");
+    ASSERT_TRUE(WriteTestPng(asciiShot, 4, 4));
+    EXPECT_EQ(fixture.Service.GetOrRequest(asciiScene, 128, nullptr), GameEngine::PathToUtf8(asciiShot));
+
+    const auto scene = fixture.Root / "Assets" / GameEngine::PathFromUtf8("\xCE\xA9\xD7\x90") / "level.scene";
+    const std::uint64_t sceneHash = GameEngine::Hashing::Fnv1a64(GameEngine::PathToNativeUtf8(scene));
+    const auto shot = fixture.CacheRoot / ("scenethumb_" + std::to_string(sceneHash) + ".png");
+    ASSERT_TRUE(WriteTestPng(shot, 4, 4));
+    std::string answer;
+    EXPECT_NO_THROW(answer = fixture.Service.GetOrRequest(scene, 128, nullptr));
+    EXPECT_EQ(answer, GameEngine::PathToUtf8(shot));
 }
 
 // An image under the assets root answers its path below the root without a leading separator, also
@@ -905,9 +1018,11 @@ TEST(ThumbnailServiceRouting, FallbackIconsFollowAssetTypeExtensionMap)
     EXPECT_EQ(fixture.Service.GetOrRequest(assets / "clip.mp4", 64, nullptr), "Icons/videocam.svg");
     EXPECT_EQ(fixture.Service.GetOrRequest(assets / "clip.webm", 64, nullptr), "Icons/videocam.svg");
 
-    // Large image previews (>128 px) follow AssetType::Texture (.dds, .exr) and exclude unmapped formats (.gif, .webp).
-    EXPECT_EQ(fixture.Service.GetOrRequest(assets / "albedo.dds", 512, nullptr), "albedo.dds");
+    // Large image previews (>128 px) follow AssetType::Texture (.ktx2, .exr) and exclude unmapped formats (.dds, .gif, .webp).
+    EXPECT_EQ(fixture.Service.GetOrRequest(assets / "albedo.ktx2", 512, nullptr), "albedo.ktx2");
     EXPECT_EQ(fixture.Service.GetOrRequest(assets / "sky.exr", 512, nullptr), "sky.exr");
+    EXPECT_TRUE(fixture.Service.GetOrRequest(assets / "albedo.dds", 512, nullptr).empty());
+    EXPECT_TRUE(fixture.Service.GetOrRequest(assets / "albedo.dds", 64, nullptr).empty());
     EXPECT_TRUE(fixture.Service.GetOrRequest(assets / "anim.gif", 512, nullptr).empty());
     EXPECT_TRUE(fixture.Service.GetOrRequest(assets / "photo.webp", 512, nullptr).empty());
 }

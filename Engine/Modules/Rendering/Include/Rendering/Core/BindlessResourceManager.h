@@ -187,6 +187,15 @@ class BindlessResourceManager
     void UpdateBindlessTexture(BindlessTextureHandle handle, const BindlessTextureDesc& desc);
     void DestroyBindlessTexture(BindlessTextureHandle handle);
 
+    /// Gives every element of a texture array that no texture holds a defined texture: element 0
+    /// (the "not set" index) at once, and each element whose park ends from then on. A shader that
+    /// reads a zero or stale index then reads `texture`, not a descriptor that was never written or
+    /// that names a destroyed view. `binding` is the texture array of `set`.
+    void SetVacantTexture(DescriptorSetHandle set, uint32_t binding, TextureHandle texture);
+    /// Ends each park whose frames are over. Call it once per frame, after the device's BeginFrame:
+    /// a park then ends framesInFlight + 1 frames after its destroy, not at a later allocation.
+    void RetireExpiredFrees();
+
     // Bindless buffer management
     BindlessBufferHandle CreateBindlessBuffer(const BindlessBufferDesc& desc);
     void UpdateBindlessBuffer(BindlessBufferHandle handle, const BindlessBufferDesc& desc);

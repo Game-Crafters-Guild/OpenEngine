@@ -7,6 +7,9 @@ that is not in normalized form fails, also when the toolchain is missing. A diff
 moved (naga/tint/glslc version bump) or a shader/include changed — both are
 events a human should look at, not absorb silently. Regenerate deliberately
 with --update after verifying the cause.
+
+Additional production shaders must pass the Web validators without
+pinning their generated source to a snapshot.
 """
 
 from __future__ import annotations
@@ -44,6 +47,13 @@ kCases = [
     "Engine/Modules/Rendering/Shaders/sun_glare_casters.comp",
     "Engine/Modules/Rendering/Shaders/depth_copy.comp",
     "Engine/Modules/TerrainGrass/Shaders/TerrainGrass/terrain_grass_plan.comp",
+]
+
+# The tiled foam barrier must remain uniform. Spray exercises the unsigned
+# displacement band arithmetic in the shared ocean include.
+kValidationCases = [
+    "Engine/Modules/Rendering/Shaders/Ocean/ocean_foam_sim.comp",
+    "Engine/Modules/Rendering/Shaders/Ocean/ocean_spray_gpu_sim.comp",
 ]
 
 
@@ -99,6 +109,8 @@ def main() -> int:
     failures = []
     with tempfile.TemporaryDirectory() as tempdir:
         out_dir = Path(tempdir)
+        for case in kValidationCases:
+            Cook(kRepo / case, out_dir)
         for case in kCases:
             cooked = Cook(kRepo / case, out_dir)
             snapshot = kGolden / cooked.name
@@ -121,7 +133,7 @@ def main() -> int:
         print("GOLDEN FAILURES:\n" + "\n".join(failures), file=sys.stderr)
         return 1
     if not args.update:
-        print(f"golden OK ({len(kCases)} snapshots match)")
+        print(f"golden OK ({len(kCases)} snapshots match, {len(kValidationCases)} validation checks)")
     return 0
 
 

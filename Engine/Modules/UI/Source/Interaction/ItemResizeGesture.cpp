@@ -16,7 +16,7 @@ void SetItemResizeGestureMatcher(ItemResizeGestureMatcher matcher)
 
 bool MatchesItemResizeGesture(int modifiers)
 {
-    return g_Matcher ? g_Matcher(modifiers) : Input::IsPrimaryShortcutModifier(modifiers);
+    return g_Matcher ? g_Matcher(modifiers) : Input::IsPrimaryModifierHeld(modifiers);
 }
 
 } // namespace GameEngine::UI

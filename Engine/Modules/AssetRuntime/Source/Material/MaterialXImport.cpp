@@ -1,5 +1,6 @@
 #include "Assets/MaterialXImport.h"
 #include "Assets/AssetRegistry.h"
+#include "Types/PathUtils.h"
 
 #include "AssetCore/GUID.h"
 #include "Logger/Logger.h"
@@ -306,7 +307,7 @@ MtlxTextures TraceSurfaceTextures(const pugi::xml_node& root, const pugi::xml_no
 
 } // namespace
 
-bool ParseMaterialX(const std::string& xml, const std::filesystem::path& mtlxPath,
+bool ParseMaterialX(const std::string& xml, const std::filesystem::path& mtlxPath, const std::filesystem::path& sourceRoot,
                     AssetRegistry* registry, MaterialDocument& outDoc, std::vector<std::string>& errors)
 {
     pugi::xml_document xmlDoc;
@@ -434,11 +435,27 @@ bool ParseMaterialX(const std::string& xml, const std::filesystem::path& mtlxPat
         p["enableCoatNormal"] = true; // compile in the CoatNormal keyword (shades the coat lobe about coatNormalMap)
     for (const MtlxTextureBinding& b : tex.bindings)
     {
-        const std::string absPath = (mtlxPath.parent_path() / b.file).lexically_normal().string();
+        const std::optional<std::filesystem::path> file = PathFromUtf8IfValid(b.file);
+        if (!file)
+        {
+            Logger::Log::Warning("MaterialX '{}': the image path of {} is not UTF-8 text, so its texture is not imported. "
+                                 "Save the .mtlx file as UTF-8 and import it again.",
+                                 outDoc.materialName, b.slot);
+            continue;
+        }
+        const AuthoredPathJoin join = JoinAuthoredPath(mtlxPath, b.file, mtlxPath.parent_path(), sourceRoot);
+        if (!join.Refusal.empty())
+        {
+            Logger::Log::Warning("MaterialX '{}': {} The texture of {} is not imported.", outDoc.materialName,
+                                 join.Refusal, b.slot);
+            continue;
+        }
+        const std::filesystem::path& texturePath = join.File;
+        const std::string absPath = PathToNativeUtf8(texturePath);
         std::string ref = absPath;
         if (registry)
         {
-            GUID guid = registry->GetOrCreateAssetGUID(absPath);
+            GUID guid = registry->GetOrCreateAssetGUID(texturePath);
             if (!guid.IsNull())
                 ref = guid.ToString();
             else

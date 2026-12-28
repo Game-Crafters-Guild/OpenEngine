@@ -6,6 +6,8 @@
 #include "WebGpuSwapchain.h"
 #include "WebGpuUnsupported.h"
 
+#include "../Vulkan/VulkanDriverModulePin.h"
+
 #include "Logger/Logger.h"
 
 #if defined(__EMSCRIPTEN__)
@@ -250,6 +252,7 @@ bool WebGpuDevice::CreateInstance(const DeviceDesc& desc)
         Logger::Log::Error("WebGpuDevice: wgpuCreateInstance failed");
         return false;
     }
+    PinVulkanDriverModules();
     if (!m_SupportsSpirv)
     {
         Logger::Log::Warning("WebGpuDevice: SPIR-V shader ingestion unavailable; shaders must be cooked to WGSL");
@@ -586,6 +589,8 @@ void WebGpuDevice::PopulateCapabilities()
     caps.maxComputeSharedMemorySize = m_DeviceLimits.maxComputeWorkgroupStorageSize;
     caps.maxTextureDimension2D = m_DeviceLimits.maxTextureDimension2D;
     caps.maxTextureArrayLayers = m_DeviceLimits.maxTextureArrayLayers;
+    // A WebGPU render attachment view covers a single layer.
+    caps.maxRenderTargetArrayLayers = 1u;
     caps.maxTextureDimension3D = m_DeviceLimits.maxTextureDimension3D;
     // WebGPU core guarantees 4x MSAA only.
     caps.maxMSAASamples = 4;
@@ -605,12 +610,6 @@ void WebGpuDevice::PopulateCapabilities()
     caps.textureCopyRowPitchAlignment = kWebGpuCopyBytesPerRowAlignment;
     // Core WebGPU has no 16-bit UNORM color formats (texture-formats-tier1).
     caps.supportsUnorm16TextureFormats = false;
-
-    // No render-pass resolve-mode selection exists in WebGPU: colour resolves
-    // are averaged and depth/stencil resolves are unavailable.
-    caps.supportedDepthResolveModes = 0;
-    caps.supportedStencilResolveModes = 0;
-    caps.supportsIndependentStencilResolve = false;
 
     caps.preferredDepthAndStencilFormat =
         wgpuDeviceHasFeature(m_Device, WGPUFeatureName_Depth32FloatStencil8) != 0
@@ -1202,6 +1201,12 @@ void WebGpuDevice::SetVsync(bool vsync)
             swapchain->SetVsync(*this, vsync);
         }
     });
+}
+
+bool WebGpuDevice::IsPresentDisplayPaced() const
+{
+    const WebGpuSwapchain* swapchain = GetSwapchain(m_ActiveWindowTarget);
+    return swapchain != nullptr && swapchain->IsDisplayPaced();
 }
 
 WebGpuSwapchain* WebGpuDevice::GetSwapchain(WindowTargetHandle target)

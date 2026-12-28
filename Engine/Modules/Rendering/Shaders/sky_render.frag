@@ -19,10 +19,10 @@ layout(set = 0, binding = 0) uniform SkyUBO
     vec3  moonDirectionWS;    float moonIntensity;
     float moonAngularRadius;
     float skyRotateAroundZenithRadians;
-    float moonUboPad1;
+    float staticExposure;     // the exposure the tonemap applies while Auto exposure does not resolve
     float moonUboPad2;
     vec3  sunColor;           float sunIntensity;
-    float timeOfDayHours;     float skyPad0;
+    float timeOfDayHours;     float autoExposureResolves; // 1: the exposure history is current (SkyUBOGPU)
     float viewportAspect;     float tanHalfFovY;
     vec2  viewportResolution; float nightSkyBlend; float skyTimeSeconds;
     vec4  starModel;    // x = limiting magnitude, y = highlight compression, z = scintillation, w = twinkle speed
@@ -42,8 +42,9 @@ layout(set = 0, binding = 1) uniform sampler2D uSkyViewLUT;
 
 layout(set = 0, binding = 3) uniform sampler2D uTransLUT;
 layout(set = 0, binding = 4) uniform sampler2D uMoonFullTexture;
-// The view's exposure state (ExposureHistory). Scene colour is stored at the frame's
-// pre-exposure P, so everything this pass writes is multiplied by P with the sky's own trim.
+// The view's exposure state (ExposureHistory). Scene colour is stored at the frame's pre-exposure P, so
+// everything this pass writes is multiplied by P with the sky's own trim. This pass runs before this
+// frame's metering, so its resolved exposure is the previous frame's, one frame behind the tonemap.
 #define GE_EXPOSURE_HISTORY_BINDING 5
 #include "Includes/exposure_history.glsl"
 
@@ -344,8 +345,10 @@ void RenderOrthoBackdrop(vec2 ndc)
             vec4 moonAlbedo = GE_TAP_LOD0(uMoonFullTexture, moonUv);
             // The backdrop's disc frame is the screen's: right, and up (moon UV runs down it).
             vec3 sunInDisc = GE_MoonSunInDiscFrame(normalize(uSky.sunDirectionWS), moonDir, basisRight, basisUp);
+            float viewExposure = GE_ResolveExposureScale(uSky.staticExposure, int(uSky.autoExposureResolves),
+                                                         uExposure.exposureScale);
             col += GE_MoonDiscRadiance(moonAlbedo, moonUv, diskDist, sunInDisc, uSky.moonIntensity,
-                                       uSky.moonUboPad2) *
+                                       uSky.moonUboPad2, viewExposure) *
                    moonHorizonMask * moonAboveHorizon;
         }
     }
@@ -467,8 +470,10 @@ void main()
 
             // The planet hides the disc where the view ray meets it (transmittance 0), and the
             // air reddens and dims it at moonrise exactly as it does the sun.
+            float viewExposure = GE_ResolveExposureScale(uSky.staticExposure, int(uSky.autoExposureResolves),
+                                                         uExposure.exposureScale);
             moonRadiance = GE_MoonDiscRadiance(moonAlbedo, moonUv, tDisk, sunInDisc, uSky.moonIntensity,
-                                               uSky.moonUboPad2) *
+                                               uSky.moonUboPad2, viewExposure) *
                            transmittance;
             moonCover = GE_MoonDiscCover(tDisk, moonAlbedo.a);
         }

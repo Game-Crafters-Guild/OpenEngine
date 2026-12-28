@@ -5,6 +5,42 @@
 namespace GameEngine::Engine::Renderer
 {
 
+namespace
+{
+
+Platform::ThermalState NormalizeThermalState(Platform::ThermalState state)
+{
+    switch (state)
+    {
+        case Platform::ThermalState::Fair:
+        case Platform::ThermalState::Serious:
+        case Platform::ThermalState::Critical:
+            return state;
+        case Platform::ThermalState::Unknown:
+        case Platform::ThermalState::Nominal:
+        default:
+            return Platform::ThermalState::Nominal;
+    }
+}
+
+Platform::ThermalState StepUpThermalState(Platform::ThermalState state)
+{
+    switch (state)
+    {
+        case Platform::ThermalState::Critical:
+            return Platform::ThermalState::Serious;
+        case Platform::ThermalState::Serious:
+            return Platform::ThermalState::Fair;
+        case Platform::ThermalState::Fair:
+        case Platform::ThermalState::Nominal:
+        case Platform::ThermalState::Unknown:
+        default:
+            return Platform::ThermalState::Nominal;
+    }
+}
+
+}  // namespace
+
 void DDGISolveBudget::Shrink()
 {
     m_RaysPerTick = std::max(kRaysPerTickMin,
@@ -13,8 +49,36 @@ void DDGISolveBudget::Shrink()
     m_Cooldown = kShrinkCooldownTicks;
 }
 
-void DDGISolveBudget::Tick(float frameDtMs)
+void DDGISolveBudget::UpdateThermalState(float frameDtMs, Platform::ThermalState thermalState)
 {
+    const Platform::ThermalState effectiveState = NormalizeThermalState(thermalState);
+    if (effectiveState > m_ActiveThermalState)
+    {
+        m_ActiveThermalState = effectiveState;
+        m_ThermalRecoveryMs = 0.0f;
+        return;
+    }
+    if (effectiveState == m_ActiveThermalState)
+    {
+        m_ThermalRecoveryMs = 0.0f;
+        return;
+    }
+    // Count only accepted non-pause solve ticks toward the step-up hold.
+    if (frameDtMs > 0.0f && frameDtMs < kPauseDtMs)
+    {
+        m_ThermalRecoveryMs += frameDtMs;
+        if (m_ThermalRecoveryMs >= kThermalRecoveryHoldMs)
+        {
+            m_ActiveThermalState = StepUpThermalState(m_ActiveThermalState);
+            m_ThermalRecoveryMs = 0.0f;
+        }
+    }
+}
+
+void DDGISolveBudget::Tick(float frameDtMs, Platform::ThermalState thermalState)
+{
+    UpdateThermalState(frameDtMs, thermalState);
+
     if (frameDtMs >= kPauseDtMs)
     {
         // A debugger break or host stall says nothing about solve pressure.

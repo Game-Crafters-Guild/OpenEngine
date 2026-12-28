@@ -28,7 +28,7 @@ std::string RigSourceLabel(const Components::SkeletonRef& rig)
     if (assetManager
         && assetManager->GetRegistry().TryGetAssetMetadata(rig.sourceModelGuid.ToGuid(), metadata)
         && !metadata.Path.empty())
-        return metadata.Path.filename().string();
+        return metadata.Path.OnDisk().filename().string();
     return rig.sourceModelGuid.ToGuid().ToString();
 }
 

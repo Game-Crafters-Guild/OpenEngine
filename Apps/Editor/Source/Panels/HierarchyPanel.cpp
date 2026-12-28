@@ -68,7 +68,6 @@
 #include "Inspectors/RenderLayers/RenderLayerField.h"
 #include "Editor/Entities/EditorComponentTraits.h"
 #include "Editor/Hierarchy/HierarchyEntity/HierarchyEntityIcon.h"
-#include "Editor/Hierarchy/HierarchyOrdering.h"
 #include "Editor/Hierarchy/HierarchyNavigationBar.h"
 #include "Editor/Settings/FbxImportSettings.h"
 #include "Editor/Entities/SpriteEntityFactory.h"
@@ -94,6 +93,7 @@
 #include "Terrain/TerrainEntityProvisioning.h"
 #include "Thumbnails/IThumbnailProvider.h"
 #include "Thumbnails/ModelThumbnail/ModelThumbnailHandler.h"
+#include "Types/PathUtils.h"
 #include "UI/Controls/Label.h"
 #include "UI/Controls/Dropdown.h"
 #include "UI/Controls/MaskField.h"
@@ -131,8 +131,6 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <limits>
@@ -150,19 +148,6 @@ namespace GameEngine
 namespace
 {
 
-// Kill switch (design §5): GE_HIERARCHY_INCREMENTAL=0 restores the pre-incremental
-// full-Refresh Update path exactly. Default ON. Read once per process. Prefix-'0' convention
-// matches ECS::ChangeFilter::Enabled (any value beginning with '0' disables).
-bool HierarchyIncrementalEnabled()
-{
-    static const bool enabled = []()
-    {
-        const char* v = std::getenv("GE_HIERARCHY_INCREMENTAL");
-        return !(v && v[0] == '0');
-    }();
-    return enabled;
-}
-
 // RAII: force a bool flag true for the current scope and restore its prior value on exit
 // (exception-safe). Used to keep selection-undo suppressed across a programmatic selection
 // change / structural refresh even if a callee throws — otherwise a std::bad_alloc mid-refresh
@@ -179,6 +164,7 @@ struct ScopedFlag
 
 } // namespace
 
+using Components::MakeName;
 using Components::MeshRenderer;
 using Components::Name;
 using Components::Parent;
@@ -274,33 +260,20 @@ bool IsLoadRecentSceneCommand(uint32_t cmd)
 std::string BuildRecentSceneMenuLabel(const std::filesystem::path& scenePath,
                                       const std::unordered_map<std::string, size_t>& fileNameCounts)
 {
-    std::string label = scenePath.filename().string();
+    std::string label = PathToNativeUtf8(scenePath.filename());
     if (label.empty())
-        label = scenePath.string();
+        label = PathToNativeUtf8(scenePath);
 
     auto it = fileNameCounts.find(label);
     if (it != fileNameCounts.end() && it->second > 1)
     {
-        const std::string parent = scenePath.parent_path().filename().string();
+        const std::string parent = PathToNativeUtf8(scenePath.parent_path().filename());
         if (!parent.empty())
             label += " (" + parent + ")";
     }
 
     std::replace(label.begin(), label.end(), '/', '-');
     return label;
-}
-
-inline Name MakeName(const std::string& text)
-{
-    Name n{};
-    std::memset(n.value, 0, sizeof(n.value));
-    if (text.empty())
-        return n;
-    const size_t maxCopy = sizeof(n.value) - 1;
-    const size_t toCopy = std::min(maxCopy, text.size());
-    std::memcpy(n.value, text.data(), toCopy);
-    n.value[toCopy] = '\0';
-    return n;
 }
 
 inline Transform MakeIdentityTransform()
@@ -636,6 +609,15 @@ std::string SelectedEntityNames(const ECS::World* world, const std::vector<UI::I
     }
     return Editor::HistoryValueFormatter::ObjectList(names);
 }
+
+// True for a picture that a drop on the Hierarchy places as an entity.
+bool IsPlacedPictureFile(const std::filesystem::path& file)
+{
+    const std::string extension = LowerCaseExtension(file);
+    return extension == ".png" || extension == ".jpg" || extension == ".jpeg" || extension == ".hdr" ||
+           extension == ".exr";
+}
+
 } // namespace
 
 HierarchyPanel::HierarchyPanel()
@@ -671,23 +653,14 @@ HierarchyPanel::HierarchyPanel()
     m_World = world;
     m_Provider = std::make_unique<HierarchyDataProvider>(world);
     m_Tree->SetDataProvider(m_Provider.get());
-    // Seed the incremental baselines here too: the constructor binds a world directly (SetWorld
-    // isn't guaranteed to run first), and default-0 generations would read as a swap-gen gap > 1
-    // on the very first Update and force a spurious full Refresh.
-    m_LastWorldStructuralVersion = world ? world->GetStructuralChangeVersion() : 0;
-    ArmValueChangeGate();
-    ReseedIncrementalBaselines();
+    m_LastLifecycleResetGen = world ? world->GetLifecycleResetGeneration() : 0;
     // Defer the initial hierarchy build until after startup/world mutation finishes.
     // Some startup paths clear/reseed the world shortly after UI creation; rebuilding while the
     // ECS is mid-mutation can lead to iterator/pointer invalidation.
     this->PostAction([this]()
                      {
-                         if (m_Provider)
-                             m_Provider->Rebuild();
-                         // Re-seed against the world the provider was just rebuilt from.
-                         m_LastWorldStructuralVersion = m_World ? m_World->GetStructuralChangeVersion() : 0;
-                         ArmValueChangeGate();
-                         ReseedIncrementalBaselines();
+                         if (m_Provider && m_Tree)
+                             m_Provider->Sync(*m_Tree);
                          if (m_Tree)
                              m_Tree->RefreshFromProvider(); });
 
@@ -696,6 +669,9 @@ HierarchyPanel::HierarchyPanel()
                                   {
                                       if (!m_Selection)
                                           return;
+
+                                      if (m_World && !m_SuppressSelectionUndo && !m_SkipOnSelectEntity)
+                                          m_SelectionClaimedResetGen = m_World->GetLifecycleResetGeneration();
 
                                       // Capture current selection for undo/redo.
                                       UI::Interaction::ItemId anchorAfter = m_Selection->GetAnchor();
@@ -843,7 +819,7 @@ HierarchyPanel::HierarchyPanel()
 
 	        // The provider's child lists are the tree the rows show.
 	        auto childrenOf = [this](ECS::EntityHandle parent) { return m_Provider->ChildrenOf(parent); };
-	        Editor::ApplyHierarchyEntityIconClasses(m_World, row, handle, childrenOf);
+	        const GUID modelBelow = Editor::ApplyHierarchyEntityIconClasses(m_World, row, handle, childrenOf);
 
             // Keep the preview icon separate from the title so it can have its own
             // hover state.  TreeView rows are pooled, so create the child once and
@@ -971,15 +947,13 @@ HierarchyPanel::HierarchyPanel()
                    the Inspector header and the Bookmarks row. The row keeps its
                    own copy of the kind class for IsCssGlyphEntity and the
                    row-level rules. */
-                Editor::ApplyHierarchyEntityIconClassesToIcon(m_World, previewIconEl, handle, childrenOf);
+                Editor::CopyHierarchyEntityIconClassesToIcon(*row, *previewIconEl);
 
                 Editor::ApplyHierarchyLightIconTint(*m_World, handle, *previewIconEl);
 
                 // CSS-only rows (empties, terrain, ocean, physics, etc.) never show a
                 // thumbnail, so skip the model-GUID subtree scan below. Consult the single
-                // authoritative list rather than duplicating it here — a stale copy that
-                // omitted 'hierarchy-entity-empty' made every empty row scan its subtree
-                // twice per bind (once in ApplyHierarchyEntityIconClasses, once below).
+                // authoritative list rather than duplicating it here.
                 const bool useCssEntityIcon = Editor::EntityIconIsCssOnly(*row);
 
                 if (!useCssEntityIcon)
@@ -995,7 +969,7 @@ HierarchyPanel::HierarchyPanel()
                             UIManager* mgr = GetOwnerManager();
                             if (mgr)
                             {
-                                std::string pathStr = thumbPath.string();
+                                std::string pathStr = PathToUtf8(thumbPath);
                                 GUID thumbGuid = mgr->BackgroundImages().ResolvePath(pathStr);
                                 if (!thumbGuid.IsNull())
                                 {
@@ -1033,15 +1007,18 @@ HierarchyPanel::HierarchyPanel()
                     {
                         // Sprite: show the bound albedo texture as the icon. Fall back to
                         // the CSS sprite icon (via class) when the texture can't be resolved.
-                        const std::filesystem::path spritePath =
-                            Editor::TryResolveSpriteAlbedoTexturePath(m_World, handle, m_Context->Assets);
+                        Editor::SpriteAlbedoTexture sprite =
+                            Editor::TryResolveSpriteAlbedoTexture(m_World, handle, m_Context->Assets);
+                        const std::filesystem::path& spritePath = sprite.Path;
+                        if (sprite.MaterialLoad.valid())
+                            m_RowActivity.AwaitIconAsset(id, std::move(sprite.MaterialLoad));
                         std::error_code ec;
                         if (!spritePath.empty() && std::filesystem::exists(spritePath, ec))
                         {
                             UIManager* mgr = GetOwnerManager();
                             if (mgr)
                             {
-                                const std::string pathStr = spritePath.string();
+                                const std::string pathStr = PathToUtf8(spritePath);
                                 const GUID bgGuid = mgr->BackgroundImages().ResolvePath(pathStr);
                                 if (!bgGuid.IsNull())
                                 {
@@ -1075,8 +1052,10 @@ HierarchyPanel::HierarchyPanel()
                     else
                     {
                         // Check entity itself or its children for a model asset (submesh models
-                        // have MeshRenderer on children, not the parent).
-                        const GUID modelGuid = Editor::FindModelGuidForEntityOrChildren(m_World, handle, childrenOf);
+                        // have MeshRenderer on children, not the parent). A group's icon already found it.
+                        const GUID modelGuid =
+                            modelBelow.IsNull() ? Editor::FindModelGuidForEntityOrChildren(m_World, handle, childrenOf)
+                                                : modelBelow;
                         if (!modelGuid.IsNull() &&
                             m_Context && m_Context->Thumbnails && !m_Context->UIReplayActive)
                             {
@@ -1402,17 +1381,8 @@ HierarchyPanel::HierarchyPanel()
         if (!m_Window)
             return;
 
-        if (m_VcsController && Editor::IsGhostTreeId(id))
-        {
-            m_VcsController->ShowGhostContextMenu(id, x, y);
+        if (m_VcsController && m_VcsController->ShowContextMenu(id, x, y))
             return;
-        }
-
-        if (m_VcsController && m_VcsController->IsVcsRowControlPoint(x, y))
-        {
-            m_VcsController->ShowLockContextMenu(id, x, y);
-            return;
-        }
 
         if (!m_ContextMenu)
         {
@@ -1582,7 +1552,7 @@ HierarchyPanel::HierarchyPanel()
         {
             std::unordered_map<std::string, size_t> fileNameCounts;
             for (const auto& scenePath : m_ContextMenuRecentScenes)
-                ++fileNameCounts[scenePath.filename().string()];
+                ++fileNameCounts[PathToNativeUtf8(scenePath.filename())];
 
             for (size_t i = 0; i < m_ContextMenuRecentScenes.size(); ++i)
             {
@@ -1633,6 +1603,8 @@ HierarchyPanel::HierarchyPanel()
         // measures its rows and scrolls sideways. The refresh re-runs the row
         // layout; without it nothing re-measures until an unrelated relayout.
         m_Tree->SetHorizontalScrollEnabled(true);
+        // A game that spawns in Play adds rows above the ones that the user reads or renames.
+        m_Tree->SetHoldsRowsInView(true);
         m_Tree->RefreshFromProvider();
     }
 
@@ -1763,14 +1735,14 @@ void HierarchyPanel::HandleTreeDrop(const UI::Interaction::DropRequest& req)
                 {
                     NotifyWorldStructure(m_ChangeNotifications, m_World);
                     if (m_Provider)
-                        m_Provider->Rebuild();
+                        m_Provider->Sync(*m_Tree);
                     m_Tree->RefreshFromProvider();
                     SelectEntity(skybox);
                 }
                 return;
             }
 
-            const AssetType assetType = GetAssetTypeFromExtension(texPath.extension().string());
+            const AssetType assetType = GetAssetTypeFromExtension(PathToNativeUtf8(texPath.extension()));
             if (assetType == AssetType::Texture)
             {
                 auto& am = *m_Context->Assets;
@@ -1860,34 +1832,19 @@ void HierarchyPanel::HandleTreeDrop(const UI::Interaction::DropRequest& req)
             if (absPath.empty())
                 continue;
 
-            const std::string ext = absPath.extension().string();
+            const std::string ext = PathToNativeUtf8(absPath.extension());
             if (GetAssetTypeFromExtension(ext) == AssetType::LensFlareDefinition && m_Context->Assets)
             {
                 const GUID flareGuid = m_Context->Assets->ResolveAssetGuid(absPath);
                 if (!flareGuid.IsNull())
                 {
-                    ECS::EntityHandle flareEntity = m_World->CreateEntity();
+                    const ECS::EntityHandle flareEntity = Editor::MakeSceneEntity(
+                        *m_World, PathToNativeUtf8(absPath.stem()), MakeIdentityTransform(), parent);
                     if (flareEntity.IsValid())
                     {
-                        Components::Name name{};
-                        const std::string stem = absPath.stem().string();
-                        std::strncpy(name.value, stem.c_str(), sizeof(name.value) - 1);
-                        m_World->AddComponentImmediate(flareEntity, name);
-
-                        Components::Transform transform{};
-                        transform.SetIdentity();
-                        m_World->AddComponentImmediate(flareEntity, transform);
-
                         Components::LensFlareSource source{};
                         source.Flare.Set(flareGuid);
                         m_World->AddComponentImmediate(flareEntity, source);
-
-                        if (parent.IsValid())
-                        {
-                            Parent p{};
-                            p.Entity = parent;
-                            m_World->AddComponentImmediate(flareEntity, p);
-                        }
 
                         lastCreated = flareEntity;
                         droppedRoots.push_back(flareEntity);
@@ -1924,7 +1881,7 @@ void HierarchyPanel::HandleTreeDrop(const UI::Interaction::DropRequest& req)
                             if (!modelAsset || !modelAsset->IsLoaded())
                                 return;
 
-                            const std::string name = absPath.stem().string();
+                            const std::string name = PathToNativeUtf8(absPath.stem());
                             auto result = Engine::Renderer::ModelEntityFactory::CreateFromModel(
                                 *ctx->RenderServices, *world, *modelAsset, assetGuid, name,
                                 Editor::GetFbxModelEntityFactoryOptions(absPath));
@@ -1946,11 +1903,12 @@ void HierarchyPanel::HandleTreeDrop(const UI::Interaction::DropRequest& req)
                                                  childScale.z * parentInvScale.z);
                                 }
                             }
+                            Editor::GivePlacesToNewRows(*world, std::span(&result.rootEntity, 1));
 
                             if (ctx->OnSceneDirty)
                                 ctx->OnSceneDirty();
                         },
-                        absPath.filename().string());
+                        PathToNativeUtf8(absPath.filename()));
                     continue;
                 }
             }
@@ -1964,6 +1922,7 @@ void HierarchyPanel::HandleTreeDrop(const UI::Interaction::DropRequest& req)
                 if (root.IsValid())
                 {
                     lastCreated = root;
+                    Editor::GivePlacesToNewRows(*m_World, std::span(&root, 1));
                     droppedRoots.push_back(root);
                 }
                 continue;
@@ -1973,7 +1932,7 @@ void HierarchyPanel::HandleTreeDrop(const UI::Interaction::DropRequest& req)
         }
 
         if (m_Provider)
-            m_Provider->Rebuild();
+            m_Provider->Sync(*m_Tree);
         m_Tree->RefreshFromProvider();
         if (lastCreated.IsValid())
             SelectEntity(lastCreated);
@@ -2009,7 +1968,7 @@ void HierarchyPanel::HandleTreeDrop(const UI::Interaction::DropRequest& req)
             {
                 NotifyWorldStructure(m_ChangeNotifications, m_World);
                 if (m_Provider)
-                    m_Provider->Rebuild();
+                    m_Provider->Sync(*m_Tree);
                 m_Tree->RefreshFromProvider();
                 SelectEntity(lastSkybox);
             }
@@ -2071,8 +2030,7 @@ void HierarchyPanel::HandleTreeDrop(const UI::Interaction::DropRequest& req)
             }
             if (!mainFilePath.empty() && m_Context->Assets && m_Context->RenderServices)
             {
-                const std::string ext = mainFilePath.extension().string();
-                const bool isModel = (ext == ".glb" || ext == ".gltf" || ext == ".obj" || ext == ".fbx");
+                const bool isModel = Editor::IsPlacedModelFile(mainFilePath);
 
                 if (isModel)
                 {
@@ -2096,7 +2054,6 @@ void HierarchyPanel::HandleTreeDrop(const UI::Interaction::DropRequest& req)
                             {
                                 Editor::ExportModelMaterials(mainFilePath, assetGuid, result.submeshEntities, *m_World, am);
                                 createdEntity = result.rootEntity;
-                                Editor::AppendUnorderedRootsToHierarchyEnd(*m_World, std::span(&createdEntity, 1));
                                 Logger::Log::Info("HierarchyPanel: dropped model '{}' (tree)", item.slug);
                                 if (dropParent.IsValid())
                                 {
@@ -2121,7 +2078,7 @@ void HierarchyPanel::HandleTreeDrop(const UI::Interaction::DropRequest& req)
                     else
                     {
                         Logger::Log::Warning("HierarchyPanel: ResolveAssetGuid null for '{}' path={} (tree)",
-                            item.slug, mainFilePath.string());
+                            item.slug, PathToNativeUtf8(mainFilePath));
                     }
                 }
             }
@@ -2203,7 +2160,7 @@ void HierarchyPanel::HandleTreeDrop(const UI::Interaction::DropRequest& req)
             m_Context->OnSceneDirty();
 
         if (m_Provider)
-            m_Provider->Rebuild();
+            m_Provider->Sync(*m_Tree);
         m_Tree->RefreshFromProvider();
 
         if (lastCreated.IsValid())
@@ -2299,8 +2256,7 @@ void HierarchyPanel::HandleTreeDrop(const UI::Interaction::DropRequest& req)
             m_World,
             m_ChangeNotifications,
             moved,
-            std::move(states.Before),
-            std::move(states.After));
+            std::move(states));
         m_Undo->CommitAlreadyApplied(std::move(cmd),
             Editor::WorldStructureNotifier(m_ChangeNotifications, m_World));
     }
@@ -2308,7 +2264,7 @@ void HierarchyPanel::HandleTreeDrop(const UI::Interaction::DropRequest& req)
         NotifyWorldStructure(m_ChangeNotifications, m_World);
 
     if (m_Provider)
-        m_Provider->Rebuild();
+        m_Provider->Sync(*m_Tree);
     m_Tree->RefreshFromProvider();
 
     // A reorder/reparent selects the moved entities — the tree defers click-selection to
@@ -2369,22 +2325,13 @@ void HierarchyPanel::DeleteSelectedEntities()
     }
     // Delete, deselect and (on undo) reselect as one undo step: a single Ctrl+Z brings the
     // entities back and restores the selection, and redo deletes and deselects again.
-    // ApplySelectionProgrammatic records no selection undo of its own, and the deferred Refresh
-    // the delete's structure notification posts is guarded the same way, so no stray
-    // HierarchySelectionCommand lands on top.
+    // ApplySelection records no selection undo of its own and tells the listeners the whole
+    // selection, and the deferred Refresh the delete's structure notification posts is guarded the
+    // same way, so no stray HierarchySelectionCommand lands on top.
     const std::vector<UI::Interaction::ItemId> selectionBefore = m_Selection->GetSelection();
     const UI::Interaction::ItemId anchorBefore = m_Selection->GetAnchor();
-    auto applySelection = [this](const std::vector<UI::Interaction::ItemId>& ids, UI::Interaction::ItemId anchor)
-    {
-        ApplySelectionProgrammatic(ids, anchor);
-        if (m_OnSelectEntity)
-        {
-            ScopedFlag suppress(m_SuppressSelectionUndo);
-            m_OnSelectEntity(ids.empty() ? ECS::EntityHandle{} : Editor::DecodeHierarchyTreeId(static_cast<TreeId>(anchor)));
-        }
-    };
-    auto onDeleted = [applySelection]() { applySelection({}, 0); };
-    auto onRevived = [applySelection, selectionBefore, anchorBefore]() { applySelection(selectionBefore, anchorBefore); };
+    auto onDeleted = [this]() { ApplySelection({}, 0); };
+    auto onRevived = [this, selectionBefore, anchorBefore]() { ApplySelection(selectionBefore, anchorBefore); };
     Editor::DeleteHierarchySelection(*m_World, m_Undo, m_ChangeNotifications, selected, std::move(onDeleted),
                                      std::move(onRevived));
 }
@@ -2466,9 +2413,9 @@ void HierarchyPanel::DuplicateSelectedEntities()
         }
 
         // Redo re-selects the clones; Undo restores the pre-duplicate selection —
-        // both as part of THIS undo entry, mirroring the delete path. The
-        // applySelection callback suppresses its own selection-undo so no stray
-        // HierarchySelectionCommand lands on top.
+        // both as part of THIS undo entry, mirroring the delete path. ApplySelection
+        // records no selection undo of its own, so no stray HierarchySelectionCommand
+        // lands on top, and it tells the listeners the whole selection.
         std::vector<UI::Interaction::ItemId> selectionBefore = m_Selection->GetSelection();
         UI::Interaction::ItemId anchorBefore = m_Selection->GetAnchor();
         std::vector<UI::Interaction::ItemId> cloneIds;
@@ -2476,23 +2423,9 @@ void HierarchyPanel::DuplicateSelectedEntities()
         for (const auto& nr : newRoots)
             cloneIds.push_back(Editor::EncodeHierarchyTreeId(nr));
 
-        auto applySelection = [this](const std::vector<UI::Interaction::ItemId>& ids,
-                                     UI::Interaction::ItemId anchor)
-        {
-            ApplySelectionProgrammatic(ids, anchor);
-            if (m_OnSelectEntity)
-            {
-                ScopedFlag suppress(m_SuppressSelectionUndo);
-                if (ids.empty())
-                    m_OnSelectEntity({});
-                else
-                    m_OnSelectEntity(Editor::DecodeHierarchyTreeId(static_cast<TreeId>(anchor)));
-            }
-        };
-        auto onClonesRestored = [applySelection, cloneIds]()
-        { applySelection(cloneIds, cloneIds.front()); };
-        auto onClonesRemoved = [applySelection, selectionBefore, anchorBefore]()
-        { applySelection(selectionBefore, anchorBefore); };
+        auto onClonesRestored = [this, cloneIds]() { ApplySelection(cloneIds, cloneIds.front()); };
+        auto onClonesRemoved = [this, selectionBefore, anchorBefore]()
+        { ApplySelection(selectionBefore, anchorBefore); };
 
         const std::string undoName = (newRoots.size() > 1) ? "Duplicate Entities" : "Duplicate Entity";
         m_Undo->CommitAlreadyApplied(std::make_unique<Editor::DuplicateEntitiesCommand>(
@@ -2619,10 +2552,6 @@ bool HierarchyPanel::HandleCommand(std::uint32_t cmd)
         if (hasParent)
             parentComp.Entity = m_ContextTargetEntity;
 
-        ECS::EntityHandle h = world->CreateEntity();
-        if (!h.IsValid())
-            return;
-
         Transform xf = MakeIdentityTransform();
         if (withLight && lightType == Components::LightType::Directional)
         {
@@ -2634,12 +2563,10 @@ bool HierarchyPanel::HandleCommand(std::uint32_t cmd)
                     Components::kDefaultDirectionalLightEulerZDeg),
                 Mathematics::Vector3{1.0f, 1.0f, 1.0f});
         }
-        Name nm = MakeName(displayName);
-
-        world->AddComponentImmediate(h, xf);
-        world->AddComponentImmediate(h, nm);
-        if (hasParent)
-            world->AddComponentImmediate(h, parentComp);
+        const Name nm = MakeName(displayName);
+        const ECS::EntityHandle h = Editor::MakeSceneEntity(*world, displayName, xf, parentComp.Entity);
+        if (!h.IsValid())
+            return;
 
         MeshRenderer mr{};
         if (withRenderer)
@@ -2803,9 +2730,6 @@ bool HierarchyPanel::HandleCommand(std::uint32_t cmd)
                 world->AddComponentImmediate(h, capsule);
         }
 
-        const Components::HierarchyOrder hierarchyOrder = Editor::NextHierarchyOrderAtBottom(world);
-        world->AddComponentImmediate(h, hierarchyOrder);
-
         if (m_Undo)
         {
             auto cmdObj = std::make_unique<CreateEntityCommand>(
@@ -2833,7 +2757,7 @@ bool HierarchyPanel::HandleCommand(std::uint32_t cmd)
                 sphere,
                 withCapsuleShape,
                 capsule,
-                hierarchyOrder);
+                *world->GetComponent<Components::HierarchyOrder>(h));
             m_Undo->CommitAlreadyApplied(std::move(cmdObj),
                 Editor::WorldStructureNotifier(m_ChangeNotifications, world));
         }
@@ -2858,7 +2782,10 @@ bool HierarchyPanel::HandleCommand(std::uint32_t cmd)
         pluginCtx.TargetEntity = m_ContextTargetEntity;
         pluginCtx.HasTargetEntity = m_ContextTargetEntity.IsValid() && m_World && m_World->IsValid(m_ContextTargetEntity);
         if (pluginCtx.HasTargetEntity)
+        {
             pluginCtx.TargetEntities = ContextTargetEntities();
+            pluginCtx.EditWindows = m_EditWindows.ScopeFor(m_World, m_ContextTargetEntity);
+        }
         pluginCtx.EditorCtx = m_Context;
         pluginCtx.ChangeNotifications = m_ChangeNotifications;
         pluginCtx.Undo = m_Undo;
@@ -2927,23 +2854,16 @@ bool HierarchyPanel::HandleCommand(std::uint32_t cmd)
         if (hasParent)
             parentComp.Entity = m_ContextTargetEntity;
 
-        ECS::EntityHandle h = world->CreateEntity();
-        if (!h.IsValid())
-            return;
-
         const bool is2D = m_Context && m_Context->IsSceneView2D && m_Context->IsSceneView2D();
         Transform xf = MakeIdentityTransform();
-        Name nm = MakeName("Particle Emitter");
+        const Name nm = MakeName("Particle Emitter");
         const Components::ParticleEmitter3D emitter =
             is2D ? Components::MakeParticleEmitter2DDefaults() : Components::ParticleEmitter3D{};
-        const Components::HierarchyOrder hierarchyOrder = Editor::NextHierarchyOrderAtBottom(world);
-
-        world->AddComponentImmediate(h, xf);
-        world->AddComponentImmediate(h, nm);
-        if (hasParent)
-            world->AddComponentImmediate(h, parentComp);
+        const ECS::EntityHandle h = Editor::MakeSceneEntity(*world, nm.View(), xf, parentComp.Entity);
+        if (!h.IsValid())
+            return;
         world->AddComponentImmediate(h, emitter);
-        world->AddComponentImmediate(h, hierarchyOrder);
+        const Components::HierarchyOrder hierarchyOrder = *world->GetComponent<Components::HierarchyOrder>(h);
 
         if (m_Undo)
         {
@@ -2981,24 +2901,17 @@ bool HierarchyPanel::HandleCommand(std::uint32_t cmd)
         if (hasParent)
             parentComp.Entity = m_ContextTargetEntity;
 
-        ECS::EntityHandle h = world->CreateEntity();
-        if (!h.IsValid())
-            return;
-
         Transform xf = Transform::FromTRS(
             Mathematics::WorldPosition{},
             Mathematics::Quaternion{},
             Mathematics::Vector3{100.0f, 100.0f, 100.0f});
-        Name nm = MakeName("Reflection Probe");
+        const Name nm = MakeName("Reflection Probe");
         Components::ReflectionProbe probe{};
-        const Components::HierarchyOrder hierarchyOrder = Editor::NextHierarchyOrderAtBottom(world);
-
-        world->AddComponentImmediate(h, xf);
-        world->AddComponentImmediate(h, nm);
-        if (hasParent)
-            world->AddComponentImmediate(h, parentComp);
+        const ECS::EntityHandle h = Editor::MakeSceneEntity(*world, nm.View(), xf, parentComp.Entity);
+        if (!h.IsValid())
+            return;
         world->AddComponentImmediate(h, probe);
-        world->AddComponentImmediate(h, hierarchyOrder);
+        const Components::HierarchyOrder hierarchyOrder = *world->GetComponent<Components::HierarchyOrder>(h);
 
         if (m_Undo)
         {
@@ -3069,13 +2982,10 @@ bool HierarchyPanel::HandleCommand(std::uint32_t cmd)
         if (!world)
             return true;
 
-        ECS::EntityHandle h = world->CreateEntity();
+        const ECS::EntityHandle h = Editor::MakeSceneEntity(*world, "Ocean", MakeIdentityTransform());
         if (!h.IsValid())
             return true;
 
-        world->AddComponentImmediate(h, MakeIdentityTransform());
-        world->AddComponentImmediate(h, MakeName("Ocean"));
-        world->AddComponentImmediate(h, Editor::NextHierarchyOrderAtBottom(world));
         world->AddComponentImmediate(h, Components::OceanSurface{});
         world->AddComponentImmediate(h, Components::OceanWaveSpectrum{});
 
@@ -3124,22 +3034,19 @@ bool HierarchyPanel::HandleCommand(std::uint32_t cmd)
         if (!world)
             return true;
 
-        ECS::EntityHandle h = world->CreateEntity();
-        if (!h.IsValid())
-            return true;
-
         // Sized by its transform (DDGIVolume.h), and a unit cube would be a
         // 1 m probe grid — too small to light anything on first placement.
         // Spawn at 10 m per side so a fresh volume covers a room-sized space
         // and is immediately visible in the scene view; the scale gizmo takes
         // it from there.
         constexpr float kDefaultVolumeSize = 10.0f;
-        world->AddComponentImmediate(
-            h, Transform::FromTRS(Mathematics::WorldPosition{}, Quaternion{},
-                                  Vector3{kDefaultVolumeSize, kDefaultVolumeSize, kDefaultVolumeSize}));
-        world->AddComponentImmediate(h, MakeName("DDGI Volume"));
+        const ECS::EntityHandle h = Editor::MakeSceneEntity(
+            *world, "DDGI Volume",
+            Transform::FromTRS(Mathematics::WorldPosition{}, Quaternion{},
+                               Vector3{kDefaultVolumeSize, kDefaultVolumeSize, kDefaultVolumeSize}));
+        if (!h.IsValid())
+            return true;
         world->AddComponentImmediate(h, Components::DDGIVolume{});
-        world->AddComponentImmediate(h, Editor::NextHierarchyOrderAtBottom(world));
 
         if (m_Selection)
             m_Selection->SetSingle(Editor::EncodeHierarchyTreeId(h));
@@ -3159,14 +3066,11 @@ bool HierarchyPanel::HandleCommand(std::uint32_t cmd)
         if (!world)
             return true;
 
-        ECS::EntityHandle h = world->CreateEntity();
+        const ECS::EntityHandle h = Editor::MakeSceneEntity(*world, "Post Process Volume", MakeIdentityTransform());
         if (!h.IsValid())
             return true;
 
-        world->AddComponentImmediate(h, MakeIdentityTransform());
-        world->AddComponentImmediate(h, MakeName("Post Process Volume"));
         world->AddComponentImmediate(h, Components::PostProcessVolume{});
-        world->AddComponentImmediate(h, Editor::NextHierarchyOrderAtBottom(world));
 
         if (m_Selection)
             m_Selection->SetSingle(Editor::EncodeHierarchyTreeId(h));
@@ -3186,14 +3090,11 @@ bool HierarchyPanel::HandleCommand(std::uint32_t cmd)
         if (!world)
             return true;
 
-        ECS::EntityHandle h = world->CreateEntity();
+        const ECS::EntityHandle h = Editor::MakeSceneEntity(*world, "Wind Volume", MakeIdentityTransform());
         if (!h.IsValid())
             return true;
 
-        world->AddComponentImmediate(h, MakeIdentityTransform());
-        world->AddComponentImmediate(h, MakeName("Wind Volume"));
         world->AddComponentImmediate(h, Components::WindVolume{});
-        world->AddComponentImmediate(h, Editor::NextHierarchyOrderAtBottom(world));
 
         if (m_Selection)
             m_Selection->SetSingle(Editor::EncodeHierarchyTreeId(h));
@@ -3438,52 +3339,20 @@ void HierarchyPanel::SetChangeNotifications(Editor::EditorChangeNotifications* n
                              });
         });
 
-    // Label text comes from Name; inspector edits notify Commit without always sending
-    // WorldStructureChanged (e.g. while typing). Incremental path: this is Tier 1 — update the
-    // one label + Subset rebind (ApplyRenamed), no full rebuild. Legacy path (kill switch OFF):
-    // the coalesced full label rebuild, byte-identical to before.
-    const ECS::ComponentTypeId nameTypeId = ECS::GetComponentTypeId<Components::Name>();
+    // A rename shows also while a scene builds, when Update leaves the rows alone.
     m_NameChangedSub = m_ChangeNotifications->SubscribeComponentChanged(
         [this](const Editor::EditorChangeNotifications::ComponentChangedEvent& e)
         {
-            if (e.world != m_World || e.componentType != nameTypeId)
+            if (e.world != m_World || e.componentType != ECS::GetComponentTypeId<Components::Name>() ||
+                e.kind == Editor::EditorChangeNotifications::ChangeKind::Preview)
                 return;
-            if (e.kind == Editor::EditorChangeNotifications::ChangeKind::Preview)
-                return;
-            if (HierarchyIncrementalEnabled())
-            {
-                // Defer (avoid re-entrancy while the world is mid-mutation), then apply the
-                // per-entity rename. Idempotent with the Changed<Name> scan lane.
-                const ECS::EntityHandle entity = e.entity;
-                this->PostAction([this, entity]()
-                                 {
-                                     if (m_Tree && m_Provider)
-                                     {
-                                         m_Provider->ApplyRenamed(entity);
-                                         m_Provider->FlushPendingResorts(); // single rename: resort now
-                                         if (!m_CurrentSearchText.empty())
-                                         {
-                                             const std::string query = m_CurrentSearchText;
-                                             ApplySearchFilter(query);
-                                         }
-                                     }
-                                 });
-                return;
-            }
-            // Legacy: coalesced full label rebuild (bypasses m_RefreshQueued so it never swallows
-            // a pending structure refresh; m_NameRebuildQueued keeps Update()'s Changed<Name> scan
-            // from scheduling a second rebuild for the same commit).
-            if (m_NameRebuildQueued)
-                return;
-            m_NameRebuildQueued = true;
             this->PostAction([this]()
                              {
-                                 m_NameRebuildQueued = false;
-                                 if (!m_Tree || !m_Provider)
+                                 if (!m_World || !m_Tree || !m_Provider)
                                      return;
-                                 ArmValueChangeGate();
-                                 m_Provider->Rebuild();
-                                 m_Tree->RefreshFromProvider(); });
+                                 SyncRows();
+                                 // The tree narrows its rows only when all change, and the old name can be the widest.
+                                 m_Provider->MarkAllChanged(); });
         });
 }
 
@@ -3650,13 +3519,8 @@ std::vector<ECS::EntityHandle> HierarchyPanel::ResolveRowActionTargets(
 void HierarchyPanel::SetWorld(ECS::World* world)
 {
     m_World = world;
-    // Seed the poll baseline to the world we're about to rebuild against, so the first Update()
-    // after a world swap doesn't spuriously rebuild an already-current provider. The change gate
-    // needs the same seeding: version streams are per-World, so a gate carried across a swap
-    // would compare against the wrong stream (a stale high value silently filters everything).
-    m_LastWorldStructuralVersion = world ? world->GetStructuralChangeVersion() : 0;
-    ArmValueChangeGate();
-    ReseedIncrementalBaselines();
+    m_SelectionClaimedResetGen.reset();
+    m_LastLifecycleResetGen = world ? world->GetLifecycleResetGeneration() : 0;
     if (!m_Tree)
         return;
     if (!m_Provider)
@@ -3668,11 +3532,8 @@ void HierarchyPanel::SetWorld(ECS::World* world)
     m_Tree->SetDataProvider(m_Provider.get());
     this->PostAction([this]()
                      {
-                         if (m_Provider)
-                         {
-                             ArmValueChangeGate();
-                             m_Provider->Rebuild();
-                         }
+                         if (m_Provider && m_Tree)
+                             m_Provider->Sync(*m_Tree);
                          if (m_Tree)
                          {
                              RefreshSceneDiffDecorations();
@@ -3695,20 +3556,6 @@ void HierarchyPanel::SetGhostRows(std::vector<GhostRow> rows)
     m_Provider->SetGhostRows(std::move(providerRows));
 }
 
-void HierarchyPanel::SetSceneDiffProvider(
-    std::function<std::vector<Editor::SceneObjectDiff>()> provider)
-{
-    if (m_VcsController)
-        m_VcsController->SetSceneDiffProvider(std::move(provider));
-}
-
-void HierarchyPanel::SetScenePathProvider(
-    std::function<std::optional<std::filesystem::path>()> provider)
-{
-    if (m_VcsController)
-        m_VcsController->SetScenePathProvider(std::move(provider));
-}
-
 void HierarchyPanel::SetSceneDiffIndicatorToggle(std::function<void()> toggle)
 {
     if (m_VcsController)
@@ -3721,13 +3568,9 @@ void HierarchyPanel::RefreshSceneDiffDecorations()
         m_VcsController->Refresh();
 }
 
-void HierarchyPanel::ArmValueChangeGate()
-{
-    m_ValueChangeGate.LastRunVersion = m_World ? m_World->GetGlobalSystemVersion() : 0;
-}
-
 void HierarchyPanel::Update()
 {
+    m_EditWindows.Update(m_Context && m_Context->PlayMode && m_Context->PlayMode->IsPlayingOrPaused());
     if (!m_World || !m_Provider || !m_Tree)
         return;
 
@@ -3736,40 +3579,8 @@ void HierarchyPanel::Update()
     if (m_VcsController)
         m_VcsController->Update();
 
-    // Kill switch (design §5): OFF restores the pre-incremental full-Refresh path exactly.
-    if (!HierarchyIncrementalEnabled())
-    {
-        UpdateLegacyFullRebuild();
-        return;
-    }
-
-    // Review F4: the incremental path is load-bearing on Removed<Parent> lifecycle
-    // events — a Parent-component remove is invisible to both the identity diff
-    // (membership unchanged) and the Changed<Parent> scan (the entity left the
-    // Parent archetype) — and on the swap-generation gap-heal. Both are silently
-    // dead on a world that never called EnableLifecycleEvents<Parent> (registration
-    // is primary-world-only, Engine.cpp), so take the always-correct legacy path
-    // there. Evaluated per Update: the bound world can swap.
-    if (!m_World->IsLifecycleEventsEnabledFor(ECS::GetComponentTypeId<Components::Parent>()))
-    {
-        UpdateLegacyFullRebuild();
-        return;
-    }
-
-    // Poll the world's structural-change version. Advance the baseline regardless of which
-    // path services the change (mirrors the legacy path).
-    bool structuralMoved = false;
-    const std::size_t worldVersion = m_World->GetStructuralChangeVersion();
-    if (worldVersion != m_LastWorldStructuralVersion)
-    {
-        m_LastWorldStructuralVersion = worldVersion;
-        structuralMoved = true;
-    }
-
-    // LifecycleEvents Q4 (World::Clear / scene swap): reset-generation change ⇒ full Rebuild.
-    // A scene load fires a Commit notification too, so if a full Refresh is already queued let it
-    // service the swap (avoids a double rebuild); just advance the reset baseline so we don't
-    // re-trigger — the queued Refresh reseeds every incremental baseline.
+    // World::Clear and a scene swap: a Refresh, which also restores the scene's hierarchy state. A scene load
+    // sends a Commit notification too, so a queued Refresh serves the swap.
     if (m_World->GetLifecycleResetGeneration() != m_LastLifecycleResetGen)
     {
         if (m_RefreshQueued)
@@ -3777,20 +3588,13 @@ void HierarchyPanel::Update()
             m_LastLifecycleResetGen = m_World->GetLifecycleResetGeneration();
             return;
         }
-        Refresh(false);
+        Refresh(true);
         return;
     }
 
-    // A deferred scene build resolves entities across frames, bumping the world's
-    // structural version EVERY frame (the pump AddComponentImmediate's mesh/skeleton/
-    // bounds/WorldTransform components). Servicing that here would re-run the
-    // incremental diff + re-request every visible row's model thumbnail each frame
-    // over the whole 21k-entity scene — starving the pump and doubling load
-    // wall-clock. Hold the per-frame incremental churn while a build runs. This sits
-    // AFTER the reset-generation rebuild above, so the world SWAP still rebuilds the
-    // tree once (the new scene's rows appear immediately, not the previous scene's);
-    // only the topology-irrelevant per-frame render-component adds are deferred. The
-    // build's completion fires a structural Commit that reconciles the tree.
+    // A deferred scene build adds components to entities over many frames. A row whose components change is bound
+    // again and asks for its model thumbnail, so the rows wait for the build's end, whose Commit notification
+    // refreshes them. The check comes after the reset above: the rows of the new scene show at once.
     if (m_Context && m_Context->SceneBuildProgress)
     {
         uint64_t processed = 0;
@@ -3799,270 +3603,60 @@ void HierarchyPanel::Update()
             return;
     }
 
-    // Cadence guard: a swap-generation gap > 1 means at least one lifecycle-event window was
-    // discarded unseen (panel hidden — EditorPanelManager skips zero-dim panels — or throttled).
-    // A parent-component REMOVE that happened in a missed window is not rediscoverable by the
-    // identity diff (membership unchanged) nor the Changed<Parent> scan (the entity left the
-    // Parent archetype), so the safe heal is the always-correct full Rebuild (design §2
-    // "gap > 1 ⇒ full rebuild").
-    //
-    // Deliberately NOT ECS::SwapGenerationGuard (compare-then-assign, consumed once per run at
-    // entry): here the baseline is owned by the heal, not by the check.
-    //   - The miss path does not assign — Refresh() reseeds via ReseedIncrementalBaselines()
-    //     only once the Rebuild has re-established provider truth, so a gap keeps re-detecting
-    //     until a Rebuild actually lands (sticky miss until healed).
-    //   - The earlier returns (kill switch, lifecycle-disabled world, reset-generation deferral)
-    //     skip this check on purpose: the gap accrued across those frames is what turns re-entry
-    //     into the gap>1 full-Rebuild heal.
-    //   - SetWorld() seeds the baseline to the new world's current generation (its posted Rebuild
-    //     is the world-switch recovery); the shared guard's world pairing would report a miss and
-    //     force a second full rebuild on every world swap.
-    const uint64 swapGen = m_World->GetLifecycleSwapGeneration();
-    if (swapGen - m_LastLifecycleSwapGen > 1)
-    {
-        Refresh(false);
-        return;
-    }
-    m_LastLifecycleSwapGen = swapGen;
+    SyncRows();
+}
 
-    // Editor command paths own their own deferred full Refresh (it carries selection/scene-UI
-    // semantics), so defer to them exactly as the legacy path did. The pending Refresh re-seeds
-    // all incremental baselines.
+void HierarchyPanel::SyncRows()
+{
+    // A queued Refresh reads the same changes, with its own selection and scene-UI handling.
     if (m_RefreshQueued)
         return;
 
-    // --- Incremental maintenance (design §2 Tier 1+2) ---
-    // Tracks whether any lane touched provider state this frame; gates the Debug parity check
-    // so idle frames don't pay a full Rebuild (unused outside Debug).
-    [[maybe_unused]] bool incrementalTouched = structuralMoved;
-
-    // Entity create/destroy: the identity diff is the authority (no entity-level events exist)
-    // and the correctness backstop.
-    bool anyDestroyed = false;
-    if (structuralMoved)
-    {
-        const auto diff = m_Provider->ApplyIdentityDiff();
-        anyDestroyed = diff.AnyDestroyed;
-        // A switch or an eye tag asks for no rebuild: m_RowActivity repaints those rows.
-        if (diff.AsksForRebuild())
-        {
-            Refresh(false);
-            return;
-        }
-    }
-
-    // Reparent-move budget (F1): a no-op ApplyReparented is O(1), but each real move is an
-    // O(sibling-list) insert+erase — a mass reparent would be O(N^2). Count real moves; past the
-    // threshold, stop applying and full-rebuild. Chunk-granular over-reports (no-ops) don't count.
-    std::size_t reparentMoves = 0;
-    bool escalateReparent = false;
-    const ECS::ComponentTypeId parentTypeId = ECS::GetComponentTypeId<Components::Parent>();
-    auto tryReparent = [&](ECS::EntityHandle e)
-    {
-        if (escalateReparent)
-            return;
-        incrementalTouched = true;
-        if (m_Provider->ApplyReparented(e) && ++reparentMoves > HierarchyDataProvider::kIncrementalDeltaMax)
-            escalateReparent = true;
-    };
-
-    // Reparent by Parent component add/remove: Removed<Parent> is the only INCREMENTAL detector
-    // for a parent-remove (the entity leaves the Parent archetype so the Changed<Parent> scan
-    // below can't see it, and the diff sees no membership change). It matters on mixed frames
-    // (a membership delta present, so F3(a) above didn't escalate); a pure parent add/remove
-    // frame is already caught by the F3(a) full Refresh. Added<Parent> is redundant with the scan
-    // but idempotent. A destroy's signature-Removed no-ops (entity no longer tracked).
-    for (ECS::EntityHandle e : m_World->GetRemoved(parentTypeId))
-        tryReparent(e);
-    for (ECS::EntityHandle e : m_World->GetAdded(parentTypeId))
-        tryReparent(e);
-    if (escalateReparent)
-    {
-        Refresh(false); // reseeds gate + baselines
-        return;
-    }
-
-    // Value-write lanes (data-only Set<Parent> / Set<Name> / Set<HierarchyOrder> — the #390 gate):
-    // the chunk column is stamped but no structural bump and no notification fire, so only these
-    // read-only Changed<> scans catch them. All three share m_ValueChangeGate against last frame's
-    // baseline; re-arm once at the end (ChangeGate contract: entry-sample before reading,
-    // write-back after) — this is the incremental path's gate re-arm.
-    if (ECS::ChangeFilter::Enabled())
-    {
-        const uint64 entryVersion = m_World->GetGlobalSystemVersion();
-
-        // A written HierarchyOrder reorders siblings and no incremental lane recomputes order, so
-        // rebuild. An archetype move stamps the column too; OrderMoved reads false for those rows.
-        bool orderChanged = false;
-        {
-            // The hierarchy lists every entity, so every scan behind it opts
-            // back into the rows the enable model hides.
-            auto scan = m_World->Query<ECS::Read<Components::HierarchyOrder>>();
-            scan.IncludeDisabled();
-            scan.Changed<Components::HierarchyOrder>(m_ValueChangeGate);
-            scan.Each([this, &orderChanged](ECS::EntityHandle e, const Components::HierarchyOrder&)
-                      { orderChanged = orderChanged || m_Provider->OrderMoved(e); });
-        }
-        if (orderChanged)
-        {
-            Refresh(false); // reseeds gate + baselines
-            return;
-        }
-
-        {
-            auto scan = m_World->Query<ECS::Read<Components::Parent>>();
-            scan.IncludeDisabled();
-            scan.Changed<Components::Parent>(m_ValueChangeGate);
-            scan.Each([&](ECS::EntityHandle e, const Components::Parent&) { tryReparent(e); });
-        }
-        if (escalateReparent)
-        {
-            Refresh(false); // reseeds gate + baselines
-            return;
-        }
-        {
-            auto scan = m_World->Query<ECS::Read<Components::Name>>();
-            scan.IncludeDisabled();
-            scan.Changed<Components::Name>(m_ValueChangeGate);
-            scan.Each([&](ECS::EntityHandle e, const Components::Name&)
-                      { incrementalTouched = true; m_Provider->ApplyRenamed(e); });
-        }
-        m_ValueChangeGate.LastRunVersion = entryVersion;
-    }
-
-    // Coalesced rename resorts (F2): sort each sibling list a rename touched exactly once, after
-    // all rename candidates are processed (so N renames into one list cost one SortGroup).
-    m_Provider->FlushPendingResorts();
-
-    if (reparentMoves > 0)
-    {
-        if (m_VcsController)
-            m_VcsController->RefreshLiveState();
-        else
-            m_Tree->RefreshFromProvider();
-    }
-
+    const HierarchyDataProvider::SyncResult rows = m_Provider->Sync(*m_Tree);
 #if !defined(NDEBUG) && !defined(GE_DEBUGFAST)
-    // Behavioral-parity assertion (Debug config only — see the provider method). Only after a
-    // batch that touched provider state, so idle frames don't rebuild-per-frame.
-    if (incrementalTouched)
+    if (rows.AnyRowDiffers())
         m_Provider->DebugVerifyAgainstRebuild();
 #endif
 
-    // Selection revalidation for vanished rows: route through the same helper Refresh() uses,
-    // under the same undo-suppression flag (a delete-driven selection change must not record its
-    // own selection-undo — the triggering edit already owns the undo step).
-    if (anyDestroyed)
+    // Refresh uses the same helper under the same flag: the edit behind the lost rows owns the undo step. A world
+    // that loses unselected entities in each frame asks for no walk of the tree here.
+    if ((rows.Rebuilt || rows.RowsLost > 0) && SelectionHoldsDeadEntity())
     {
         ScopedFlag suppress(m_SuppressSelectionUndo);
         RevalidateAndSyncSelection();
     }
-    if (incrementalTouched && !m_CurrentSearchText.empty())
+    // A component search can list an entity by its enable state or its Scene View eye. They change no row, but a
+    // row whose entity got or lost a component was compared.
+    if ((rows.AnyRowDiffers() || rows.RowsCompared > 0) && !m_CurrentSearchText.empty())
     {
         const std::string query = m_CurrentSearchText;
         ApplySearchFilter(query);
     }
 }
 
-void HierarchyPanel::UpdateLegacyFullRebuild()
-{
-    bool structuralMoved = false;
-    const std::size_t worldVersion = m_World->GetStructuralChangeVersion();
-    if (worldVersion != m_LastWorldStructuralVersion)
-    {
-        // The world's entity set changed since the last rebuild. Advance the baseline regardless
-        // of which path services the refresh (see the dispatch below).
-        m_LastWorldStructuralVersion = worldVersion;
-        structuralMoved = true;
-    }
-    bool needsRefresh = structuralMoved;
-
-    // A script Set<Parent> or Set<Name> stamps the column but bumps no structural version and sends no
-    // editor notification, so the poll above misses it. The probes compare one uint64 per chunk and touch
-    // no entity. They are skipped when a refresh is due, because Refresh() re-arms the gate.
-    if (!needsRefresh && ECS::ChangeFilter::Enabled())
-    {
-        const uint64 entryVersion = m_World->GetGlobalSystemVersion();
-        bool valueChanged = false;
-        {
-            auto scan = m_World->Query<ECS::Read<Components::Parent>>();
-            scan.IncludeDisabled();
-            valueChanged = scan.ColumnChangedSince<Components::Parent>(m_ValueChangeGate);
-        }
-        if (!valueChanged)
-        {
-            auto scan = m_World->Query<ECS::Read<Components::Name>>();
-            scan.IncludeDisabled();
-            valueChanged = scan.ColumnChangedSince<Components::Name>(m_ValueChangeGate);
-        }
-        // Entry-sample write-back either way (ChangeGate contract): if nothing changed, no
-        // stamp exists in (gate, entry]; if a refresh runs below, it consumes everything up
-        // to its own entry and stamps landing during it compare greater next frame.
-        m_ValueChangeGate.LastRunVersion = entryVersion;
-        needsRefresh = valueChanged;
-    }
-
-    if (!needsRefresh)
-        return;
-    // If an EditorChangeNotifications refresh is already queued (the mutation came through the
-    // editor command layer), let that deferred Refresh service it against the live world;
-    // otherwise the mutation arrived from a path that doesn't notify (IPC bulk spawn, scripts,
-    // gameplay), so rebuild here.
-    if (m_RefreshQueued)
-        return;
-    // A pending Name-label rebuild may only absorb scan-driven refreshes: it is a bare provider
-    // rebuild without Refresh()'s selection revalidation and undo suppression, which structural
-    // changes (e.g. a non-notifying delete landing in the same frame as a rename commit) require.
-    if (m_NameRebuildQueued && !structuralMoved)
-        return;
-    Refresh(false);
-}
-
-void HierarchyPanel::ReseedIncrementalBaselines()
-{
-    if (!m_World)
-    {
-        m_LastLifecycleResetGen = 0;
-        m_LastLifecycleSwapGen = 0;
-        return;
-    }
-    m_LastLifecycleResetGen = m_World->GetLifecycleResetGeneration();
-    m_LastLifecycleSwapGen = m_World->GetLifecycleSwapGeneration();
-}
-
 void HierarchyPanel::Refresh(bool restoreHierarchyUiFromSceneAfterCommit)
 {
     if (!m_Tree || !m_Provider)
         return;
-    // The rebuild rebinds every row.
+    // The refresh rebinds every row.
     m_EntityRename.Cancel();
     // A world-change-driven refresh may drop the selected row (e.g. after a delete) or
     // otherwise re-sync selection. That selection change is a consequence of the world
     // edit, not a user selection action, so it must not record its own selection-undo
     // command — otherwise the triggering edit (delete/undo/redo) needs an extra Ctrl+Z.
     // This refresh is deferred (PostAction from the world-structure-changed notify), so a
-    // synchronous suppress at the call site can't cover it; guard the whole rebuild here.
+    // synchronous suppress at the call site can't cover it; guard the whole refresh here.
     // ScopedFlag restores even if a callee throws, so a mid-refresh bad_alloc can't leave
     // selection-undo permanently suppressed.
     ScopedFlag suppress(m_SuppressSelectionUndo);
-    // This rebuild reads the current world state, so consume pending Parent/Name value
-    // stamps up front — Update()'s change scan must not schedule another refresh for
-    // anything at-or-before this point.
-    ArmValueChangeGate();
-    m_Provider->Rebuild();
-    // A full Rebuild re-establishes provider truth against the current world, so re-seed the
-    // incremental baselines to match (kill switch OFF keeps the legacy path byte-identical —
-    // those baselines are never read there). The provider re-seeds its own position index inside
-    // Rebuild; this covers the panel-side generation/version baselines.
-    if (HierarchyIncrementalEnabled())
-    {
-        m_LastWorldStructuralVersion = m_World ? m_World->GetStructuralChangeVersion() : 0;
-        ReseedIncrementalBaselines();
-    }
+    m_Provider->Sync(*m_Tree);
+    // The edit behind this refresh can change what a held row shows with no change that the rows track, for
+    // example the model of a MeshRenderer.
+    m_Provider->MarkAllChanged();
+    m_LastLifecycleResetGen = m_World ? m_World->GetLifecycleResetGeneration() : 0;
     // Full VCS refresh, not just a tree repaint: a structural commit — undo
-    // and redo included — changes which baseline-only entities are live, and
-    // ghost rows are only re-evaluated by ReloadDiffCache. The diff itself is
-    // memoized on file identity, so this costs no provider process.
+    // and redo included — changes which baseline-only entities are live, which
+    // decides the ghost rows. It loads no diff.
     if (m_VcsController)
         m_VcsController->Refresh();
     if (restoreHierarchyUiFromSceneAfterCommit)
@@ -4192,6 +3786,15 @@ void HierarchyPanel::RestoreStashedSelectionAfterPlayModeTransition()
     const PlayModeSelectionStash stash = std::move(*m_PlayModeSelectionStash);
     m_PlayModeSelectionStash.reset();
     ApplySelectionFromPlayModeStash(stash);
+}
+
+bool HierarchyPanel::SelectionHoldsDeadEntity() const
+{
+    const std::vector<UI::Interaction::ItemId> selected = GetSelectionItemIds();
+    return std::any_of(selected.begin(), selected.end(), [this](UI::Interaction::ItemId id)
+                       {
+        const ECS::EntityHandle entity = Editor::DecodeHierarchyTreeId(static_cast<TreeId>(id));
+        return id != kRootId && entity.IsValid() && !m_World->IsValid(entity); });
 }
 
 void HierarchyPanel::RevalidateAndSyncSelection()
@@ -4346,6 +3949,22 @@ void HierarchyPanel::RestoreHierarchyUiFromSceneAfterSceneCommit()
                     m_Tree->SetExpanded(tid, true);
             }
         }
+    }
+
+    if (m_SelectionClaimedResetGen.has_value() &&
+        *m_SelectionClaimedResetGen == m_World->GetLifecycleResetGeneration())
+    {
+        for (const UI::Interaction::ItemId itemId : m_Selection->GetSelection())
+        {
+            const TreeId treeId = static_cast<TreeId>(itemId);
+            if (treeId == 0 || treeId == kRootId)
+                continue;
+            const ECS::EntityHandle entity = Editor::DecodeHierarchyTreeId(treeId);
+            if (entity.IsValid() && m_World->IsValid(entity))
+                ExpandAncestors(entity);
+        }
+        m_Tree->RefreshFromProvider();
+        return;
     }
 
     m_Tree->RefreshFromProvider();
@@ -4610,7 +4229,7 @@ void HierarchyPanel::CommitDropStep(const std::vector<ECS::EntityHandle>& droppe
         Editor::SceneViewDropUndoCommand::NameFor(*m_World, droppedRoots), m_World, m_ChangeNotifications,
         droppedRoots, selectionBefore, anchorBefore, GetSelectionItemIds(), GetSelectionAnchor(),
         [this](const std::vector<UI::Interaction::ItemId>& ids, UI::Interaction::ItemId anchor)
-        { ApplySelectionProgrammatic(ids, anchor); }),
+        { ApplySelection(ids, anchor); }),
         Editor::WorldStructureNotifier(m_ChangeNotifications, m_World));
 }
 
@@ -4621,7 +4240,7 @@ void HierarchyPanel::DeferFileDrop(const std::filesystem::path& assetPath, const
         return;
     Editor::RunWhenAssetLoaded(*m_Context->Assets, assetGuid, AssetLoadPriority::High, this, m_World,
         [this, assetPath, assetGuid, entityName]() { FinishFileDrop(assetPath, assetGuid, entityName); },
-        assetPath.filename().string());
+        PathToNativeUtf8(assetPath.filename()));
 }
 
 bool HierarchyPanel::FinishTreeTextureDrop(const std::filesystem::path& texturePath, ECS::EntityHandle parent)
@@ -4647,7 +4266,7 @@ bool HierarchyPanel::FinishTreeTextureDrop(const std::filesystem::path& textureP
     if (m_Context->OnSceneDirty)
         m_Context->OnSceneDirty();
     if (m_Provider)
-        m_Provider->Rebuild();
+        m_Provider->Sync(*m_Tree);
     m_Tree->RefreshFromProvider();
     SelectEntity(sprite);
     return true;
@@ -4658,7 +4277,7 @@ void HierarchyPanel::DeferTreeTextureDrop(const std::filesystem::path& texturePa
 {
     Editor::RunWhenAssetLoaded(*m_Context->Assets, textureGuid, AssetLoadPriority::High, this, m_World,
         [this, texturePath, parent]() { FinishTreeTextureDrop(texturePath, parent); },
-        texturePath.filename().string());
+        PathToNativeUtf8(texturePath.filename()));
 }
 
 void HierarchyPanel::FinishFileDrop(const std::filesystem::path& assetPath, const GUID& assetGuid,
@@ -4670,31 +4289,22 @@ void HierarchyPanel::FinishFileDrop(const std::filesystem::path& assetPath, cons
     if (!m_Context || !m_World || !m_Context->Assets)
         return;
     auto& am = *m_Context->Assets;
-    const std::string ext = assetPath.extension().string();
-    const bool isTexture = (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".hdr" || ext == ".exr");
-    const bool isModel = (ext == ".glb" || ext == ".gltf" || ext == ".obj" || ext == ".fbx");
+    const std::string ext = LowerCaseExtension(assetPath);
+    const bool isTexture = IsPlacedPictureFile(assetPath);
+    const bool isModel = Editor::IsPlacedModelFile(assetPath);
     const bool isLensFlare = GetAssetTypeFromExtension(ext) == AssetType::LensFlareDefinition;
     SharedPtr<Asset> asset = am.GetAsset(assetGuid);
 
     ECS::EntityHandle createdEntity{};
     if (isLensFlare)
     {
-        createdEntity = m_World->CreateEntity();
+        createdEntity = Editor::MakeSceneEntity(*m_World, PathToNativeUtf8(assetPath.stem()), MakeIdentityTransform());
         if (createdEntity.IsValid())
         {
-            Components::Name name{};
-            const std::string stem = assetPath.stem().string();
-            std::strncpy(name.value, stem.c_str(), sizeof(name.value) - 1);
-            m_World->AddComponentImmediate(createdEntity, name);
-
-            Components::Transform transform{};
-            transform.SetIdentity();
-            m_World->AddComponentImmediate(createdEntity, transform);
-
             Components::LensFlareSource source{};
             source.Flare.Set(assetGuid);
             m_World->AddComponentImmediate(createdEntity, source);
-            Logger::Log::Info("HierarchyPanel: dropped lens flare '{}'", assetPath.string());
+            Logger::Log::Info("HierarchyPanel: dropped lens flare '{}'", PathToNativeUtf8(assetPath));
         }
     }
     else if (isModel)
@@ -4709,8 +4319,7 @@ void HierarchyPanel::FinishFileDrop(const std::filesystem::path& assetPath, cons
             {
                 Editor::ExportModelMaterials(assetPath, assetGuid, result.submeshEntities, *m_World, am);
                 createdEntity = result.rootEntity;
-                Editor::AppendUnorderedRootsToHierarchyEnd(*m_World, std::span(&createdEntity, 1));
-                Logger::Log::Info("HierarchyPanel: dropped model '{}'", assetPath.string());
+                Logger::Log::Info("HierarchyPanel: dropped model '{}'", PathToNativeUtf8(assetPath));
             }
         }
     }
@@ -4726,36 +4335,19 @@ void HierarchyPanel::FinishFileDrop(const std::filesystem::path& assetPath, cons
             if (spriteResult.IsValid())
             {
                 createdEntity = spriteResult;
-                Logger::Log::Info("HierarchyPanel: dropped texture '{}'", assetPath.string());
+                Logger::Log::Info("HierarchyPanel: dropped texture '{}'", PathToNativeUtf8(assetPath));
             }
         }
     }
 
     if (createdEntity.IsValid())
     {
-        // Assign HierarchyOrder so the entity appears at the bottom of the tree.
-        int32_t maxOrder = 0;
-        std::vector<ECS::EntityHandle> alive;
-        m_World->GetAliveEntitiesSnapshot(alive);
-        for (const auto& h : alive)
-        {
-            if (auto* o = m_World->GetComponent<Components::HierarchyOrder>(h))
-            {
-                if (o->order > maxOrder)
-                    maxOrder = o->order;
-            }
-        }
-
-        Components::HierarchyOrder ho{};
-        ho.order = ++maxOrder;
-        m_World->AddComponentImmediate(createdEntity, ho);
-
         NotifyWorldStructure(m_ChangeNotifications, m_World);
         if (m_Context && m_Context->OnSceneDirty)
             m_Context->OnSceneDirty();
 
         if (m_Provider)
-            m_Provider->Rebuild();
+            m_Provider->Sync(*m_Tree);
         m_Tree->RefreshFromProvider();
         SelectEntity(createdEntity);
     }
@@ -4773,9 +4365,9 @@ void HierarchyPanel::PerformDrop(const UI::Interaction::DropRequest& request)
             return;
 
         const std::filesystem::path& assetPath = pathsPl->paths[0];
-        const std::string ext = assetPath.extension().string();
-        const bool isTexture = (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".hdr" || ext == ".exr");
-        const bool isModel = (ext == ".glb" || ext == ".gltf" || ext == ".obj" || ext == ".fbx");
+        const std::string ext = LowerCaseExtension(assetPath);
+        const bool isTexture = IsPlacedPictureFile(assetPath);
+        const bool isModel = Editor::IsPlacedModelFile(assetPath);
         const bool isLensFlare = GetAssetTypeFromExtension(ext) == AssetType::LensFlareDefinition;
 
         if (GetAssetTypeFromExtension(ext) == AssetType::Prefab && m_Context->Assets)
@@ -4788,7 +4380,7 @@ void HierarchyPanel::PerformDrop(const UI::Interaction::DropRequest& request)
             if (!root.IsValid())
                 return;
             if (m_Provider)
-                m_Provider->Rebuild();
+                m_Provider->Sync(*m_Tree);
             m_Tree->RefreshFromProvider();
             SelectEntity(root);
             CommitDropStep({root}, selectionBefore, anchorBefore);
@@ -4808,10 +4400,10 @@ void HierarchyPanel::PerformDrop(const UI::Interaction::DropRequest& request)
         // never waits for an import or a cook. A lens flare needs only its GUID.
         if (isLensFlare || am.IsAssetLoaded(assetGuid))
         {
-            FinishFileDrop(assetPath, assetGuid, assetPath.stem().string());
+            FinishFileDrop(assetPath, assetGuid, PathToNativeUtf8(assetPath.stem()));
             return;
         }
-        DeferFileDrop(assetPath, assetGuid, assetPath.stem().string());
+        DeferFileDrop(assetPath, assetGuid, PathToNativeUtf8(assetPath.stem()));
         return;
     }
 
@@ -4867,26 +4459,11 @@ void HierarchyPanel::PerformDrop(const UI::Interaction::DropRequest& request)
             {
                 NotifyWorldStructure(m_ChangeNotifications, m_World);
                 if (m_Provider)
-                    m_Provider->Rebuild();
+                    m_Provider->Sync(*m_Tree);
                 m_Tree->RefreshFromProvider();
                 SelectEntity(lastCreated);
             }
             return;
-        }
-
-        // Find the highest HierarchyOrder among existing entities so new drops appear at the bottom.
-        int32_t maxOrder = 0;
-        {
-            std::vector<ECS::EntityHandle> alive;
-            m_World->GetAliveEntitiesSnapshot(alive);
-            for (const auto& h : alive)
-            {
-                if (auto* o = m_World->GetComponent<Components::HierarchyOrder>(h))
-                {
-                    if (o->order > maxOrder)
-                        maxOrder = o->order;
-                }
-            }
         }
 
         for (const auto& item : items)
@@ -4906,9 +4483,8 @@ void HierarchyPanel::PerformDrop(const UI::Interaction::DropRequest& request)
             }
             if (!mainFilePath.empty() && m_Context->Assets && m_Context->RenderServices)
             {
-                const std::string ext = mainFilePath.extension().string();
-                const bool isModel = (ext == ".glb" || ext == ".gltf" || ext == ".obj" || ext == ".fbx");
-                const bool isTexture = (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".hdr" || ext == ".exr");
+                const bool isModel = Editor::IsPlacedModelFile(mainFilePath);
+                const bool isTexture = IsPlacedPictureFile(mainFilePath);
 
                 if (isModel)
                 {
@@ -4932,7 +4508,6 @@ void HierarchyPanel::PerformDrop(const UI::Interaction::DropRequest& request)
                             {
                                 Editor::ExportModelMaterials(mainFilePath, assetGuid, result.submeshEntities, *m_World, am);
                                 createdEntity = result.rootEntity;
-                                Editor::AppendUnorderedRootsToHierarchyEnd(*m_World, std::span(&createdEntity, 1));
                                 Logger::Log::Info("HierarchyPanel: dropped model '{}' (panel)", item.slug);
                             }
                             else
@@ -4944,7 +4519,7 @@ void HierarchyPanel::PerformDrop(const UI::Interaction::DropRequest& request)
                     else
                     {
                         Logger::Log::Warning("HierarchyPanel: ResolveAssetGuid null for '{}' path={} (panel)",
-                                             item.slug, mainFilePath.string());
+                                             item.slug, PathToNativeUtf8(mainFilePath));
                     }
                 }
                 else if (isTexture)
@@ -5010,11 +4585,8 @@ void HierarchyPanel::PerformDrop(const UI::Interaction::DropRequest& request)
 
             if (createdEntity.IsValid())
             {
-                // Assign HierarchyOrder so the entity appears at the bottom of the tree.
-                Components::HierarchyOrder ho{};
-                ho.order = ++maxOrder;
-                m_World->AddComponentImmediate(createdEntity, ho);
                 lastCreated = createdEntity;
+                Editor::GivePlacesToNewRows(*m_World, std::span(&createdEntity, 1));
             }
         }
 
@@ -5023,7 +4595,7 @@ void HierarchyPanel::PerformDrop(const UI::Interaction::DropRequest& request)
             m_Context->OnSceneDirty();
 
         if (m_Provider)
-            m_Provider->Rebuild();
+            m_Provider->Sync(*m_Tree);
         m_Tree->RefreshFromProvider();
         if (lastCreated.IsValid())
             SelectEntity(lastCreated);
@@ -5064,6 +4636,26 @@ void HierarchyPanel::ApplySelectionStep(HierarchyPanel& panel, const SelectionSt
         panel.m_Tree->SyncSelectionVisuals();
     }
     panel.m_SuppressSelectionUndo = false;
+}
+
+void HierarchyPanel::ApplySelection(const std::vector<UI::Interaction::ItemId>& ids, UI::Interaction::ItemId anchor)
+{
+    if (!m_Selection || !m_Tree || !m_World)
+        return;
+
+    m_SelectionClaimedResetGen = m_World->GetLifecycleResetGeneration();
+    const TreeId anchorId = static_cast<TreeId>(anchor);
+    const ECS::EntityHandle anchorEntity =
+        (anchorId != 0 && anchorId != kRootId) ? Editor::DecodeHierarchyTreeId(anchorId) : ECS::EntityHandle{};
+    const bool reveal = anchorEntity.IsValid() && m_World->IsValid(anchorEntity);
+    if (reveal)
+        ExpandAncestors(anchorEntity);
+
+    // The selection-changed callback of the tree tells the listeners, as for a click.
+    ApplySelectionStep(*this, {ids, anchor});
+
+    if (reveal)
+        m_Tree->ScrollToItem(anchorId);
 }
 
 void HierarchyPanel::ApplySelectionProgrammatic(const std::vector<UI::Interaction::ItemId>& ids,
@@ -5148,6 +4740,8 @@ void HierarchyPanel::SyncSelectionWithSceneViewPick(ECS::EntityHandle entity)
         m_Selection->SetSingle(static_cast<UI::Interaction::ItemId>(tid));
     }
 
+    m_SelectionClaimedResetGen = m_World->GetLifecycleResetGeneration();
+
     m_Tree->RefreshFromProvider();
     m_Tree->SyncSelectionVisuals();
 
@@ -5195,6 +4789,8 @@ void HierarchyPanel::SelectEntities(const std::vector<ECS::EntityHandle>& entiti
     if (ids.empty())
         return;
 
+    m_SelectionClaimedResetGen = m_World->GetLifecycleResetGeneration();
+
     // Reveal the most recent valid pick (the scene view's primary is the last
     // entry): expand its ancestors before the refresh, scroll after.
     ECS::EntityHandle reveal{};
@@ -5214,56 +4810,22 @@ void HierarchyPanel::SelectEntity(ECS::EntityHandle entity)
     if (!m_Provider || !m_Tree || !m_World || !m_World->IsValid(entity))
         return;
 
-    // A structure change posts its refresh to the next UI drain. Until then the rows are those of the
-    // old world, so rebuild them here: a select of an entity made in the same action finds its row.
-    if (m_RefreshQueued)
+    // A structure change or world reset can precede the next UI drain, so bring the rows up to date before the
+    // test for the entity's row. The queued refresh then finds no change, and still serves the selection and search.
+    if (m_RefreshQueued || m_World->GetLifecycleResetGeneration() != m_LastLifecycleResetGen)
     {
-        m_Provider->Rebuild();
+        m_Provider->Sync(*m_Tree);
         m_Tree->RefreshFromProvider();
     }
+    if (!m_Provider->HasRow(entity))
+        return;
 
-    // Find the TreeId for this entity by traversing the tree
-    TreeId targetTid = Editor::EncodeHierarchyTreeId(entity);
-
-    // Helper lambda to recursively search for the entity
-    std::function<bool(TreeId)> searchTree = [&](TreeId tid) -> bool
-    {
-        if (tid == targetTid)
-        {
-            // Found it - select this entity
-            if (m_Selection)
-            {
-                m_Selection->SetSingle(tid);
-            }
-            m_Tree->RefreshFromProvider();
-
-            // Also trigger selection callback
-            if (m_OnSelectEntity)
-            {
-                m_OnSelectEntity(entity);
-            }
-            return true;
-        }
-
-        // Search children
-        int childCount = m_Provider->GetChildCount(tid);
-        for (int i = 0; i < childCount; ++i)
-        {
-            TreeId childId = m_Provider->GetChildId(tid, i);
-            if (searchTree(childId))
-                return true;
-        }
-        return false;
-    };
-
-    // Search from all roots
-    int rootCount = m_Provider->GetRootCount();
-    for (int i = 0; i < rootCount; ++i)
-    {
-        TreeId rootId = m_Provider->GetRootId(i);
-        if (searchTree(rootId))
-            break;
-    }
+    if (m_Selection)
+        m_Selection->SetSingle(Editor::EncodeHierarchyTreeId(entity));
+    m_SelectionClaimedResetGen = m_World->GetLifecycleResetGeneration();
+    m_Tree->RefreshFromProvider();
+    if (m_OnSelectEntity)
+        m_OnSelectEntity(entity);
 }
 
 } // namespace GameEngine

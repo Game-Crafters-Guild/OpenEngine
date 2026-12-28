@@ -5,17 +5,49 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
 layout(rgba16f, set = 0, binding = 0) uniform writeonly image3D uOutHistory;
-layout(set = 0, binding = 1) uniform sampler3D uCurrentIntegrated;
+layout(set = 0, binding = 1) uniform sampler3D uCurrentLighting;
 layout(set = 0, binding = 3) uniform sampler3D uPreviousHistory;
 
 vec4 FogSampleCurrentClamped(vec3 coord)
 {
-    return texture(uCurrentIntegrated, clamp(coord, vec3(0.0), vec3(1.0)));
+    return texture(uCurrentLighting, clamp(coord, vec3(0.0), vec3(1.0)));
 }
 
 float FogTemporalLuminance(vec3 rgb)
 {
     return dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+}
+
+// Trilinearly sample history in premultiplied (S = J * sigma, sigma) space so
+// sub-froxel reprojection across density edges cannot manufacture in-scattered light.
+vec4 FogSamplePreviousHistoryPremultiplied(vec3 uvw, ivec3 gridDim, vec3 fallbackRadiance)
+{
+    vec3 fCoord = uvw * vec3(gridDim) - vec3(0.5);
+    ivec3 p0 = ivec3(floor(fCoord));
+    vec3 frac = clamp(fCoord - vec3(p0), vec3(0.0), vec3(1.0));
+    ivec3 maxCoord = max(gridDim - ivec3(1), ivec3(0));
+
+    vec3 accInScatter = vec3(0.0);
+    float accSigma = 0.0;
+    for (int dz = 0; dz <= 1; ++dz)
+    {
+        float wz = (dz == 0) ? (1.0 - frac.z) : frac.z;
+        for (int dy = 0; dy <= 1; ++dy)
+        {
+            float wyz = wz * ((dy == 0) ? (1.0 - frac.y) : frac.y);
+            for (int dx = 0; dx <= 1; ++dx)
+            {
+                float w = wyz * ((dx == 0) ? (1.0 - frac.x) : frac.x);
+                ivec3 texel = clamp(p0 + ivec3(dx, dy, dz), ivec3(0), maxCoord);
+                vec4 tap = max(texelFetch(uPreviousHistory, texel, 0), vec4(0.0));
+                accInScatter += w * (tap.rgb * tap.a);
+                accSigma += w * tap.a;
+            }
+        }
+    }
+
+    vec3 histJ = (accSigma > 1.0e-6) ? (accInScatter / accSigma) : fallbackRadiance;
+    return vec4(histJ, accSigma);
 }
 
 void main()
@@ -26,7 +58,7 @@ void main()
         return;
 
     vec3 coord = (vec3(gid) + vec3(0.5)) / max(fog.uGridParams.xyz, vec3(1.0));
-    vec4 current = texture(uCurrentIntegrated, coord);
+    vec4 current = max(texture(uCurrentLighting, coord), vec4(0.0));
 
     bool historyValid = fog.uJitterParams.y > 0.5;
     if (!historyValid || fog.uVolumeParams.z <= 0.0)
@@ -55,6 +87,7 @@ void main()
 
     bool inside = prevUv.x >= 0.0 && prevUv.x <= 1.0 &&
                   prevUv.y >= 0.0 && prevUv.y <= 1.0 &&
+                  prevDistance >= 0.0 && prevDistance <= fog.uVolumeParams.x &&
                   prevSlice >= 0.0 && prevSlice <= 1.0 &&
                   prevNdc.z >= 0.0 && prevNdc.z <= 1.0;
 
@@ -64,7 +97,8 @@ void main()
         return;
     }
 
-    vec4 previous = texture(uPreviousHistory, vec3(prevUv, prevSlice));
+    vec4 previous = FogSamplePreviousHistoryPremultiplied(vec3(prevUv, prevSlice), grid, current.rgb);
+    float rawPreviousDensity = max(previous.a, 0.0);
     vec3 texelSize = 1.0 / max(fog.uGridParams.xyz, vec3(1.0));
     vec4 minCurrent = current;
     vec4 maxCurrent = current;
@@ -75,7 +109,7 @@ void main()
     {
         for (int x = -1; x <= 1; ++x)
         {
-            vec4 neighbor = FogSampleCurrentClamped(coord + vec3(vec2(x, y) * texelSize.xy, 0.0));
+            vec4 neighbor = max(FogSampleCurrentClamped(coord + vec3(vec2(x, y) * texelSize.xy, 0.0)), vec4(0.0));
             minCurrent = min(minCurrent, neighbor);
             maxCurrent = max(maxCurrent, neighbor);
             if (x != 0 || y != 0)
@@ -87,8 +121,8 @@ void main()
             }
         }
     }
-    vec4 nearSlice = FogSampleCurrentClamped(coord - vec3(0.0, 0.0, texelSize.z));
-    vec4 farSlice = FogSampleCurrentClamped(coord + vec3(0.0, 0.0, texelSize.z));
+    vec4 nearSlice = max(FogSampleCurrentClamped(coord - vec3(0.0, 0.0, texelSize.z)), vec4(0.0));
+    vec4 farSlice = max(FogSampleCurrentClamped(coord + vec3(0.0, 0.0, texelSize.z)), vec4(0.0));
     minCurrent = min(minCurrent, min(nearSlice, farSlice));
     maxCurrent = max(maxCurrent, max(nearSlice, farSlice));
     float nearLum = FogTemporalLuminance(nearSlice.rgb);
@@ -98,8 +132,9 @@ void main()
     lumCount += 2.0;
 
     vec4 currentRange = maxCurrent - minCurrent;
-    vec4 clampPadding = max(currentRange * 0.35, vec4(0.015, 0.015, 0.015, 0.01));
-    previous = clamp(previous, minCurrent - clampPadding, maxCurrent + clampPadding);
+    vec4 clampPadding = max(currentRange * 0.35, vec4(0.015, 0.015, 0.015, 0.0)) +
+                        current * vec4(0.0, 0.0, 0.0, 0.05);
+    previous = max(clamp(previous, minCurrent - clampPadding, maxCurrent + clampPadding), vec4(0.0));
 
     float blend = clamp(fog.uVolumeParams.z, 0.0, 0.99);
     float cameraMotion = length(fog.uCameraPos.xyz - fog.uPrevCameraPos.xyz);
@@ -113,18 +148,24 @@ void main()
     float previousLum = FogTemporalLuminance(previous.rgb);
     float currentLum = FogTemporalLuminance(current.rgb);
     float historyDelta = abs(previousLum - currentLum) / max(max(previousLum, currentLum), 0.02);
+    float densityDelta = abs(rawPreviousDensity - current.a) /
+                         max(max(rawPreviousDensity, current.a), 1.0e-4);
     float variancePressure = smoothstep(0.12, 0.75, localContrast);
     float lightingPressure = smoothstep(0.12, 0.65, historyDelta);
+    float densityPressure = smoothstep(0.10, 0.50, densityDelta);
     float localLightPressure = clamp(fog.uHeightParams.z, 0.0, 1.0);
     blend *= exp(-cameraMotion * 0.15);
     blend *= mix(1.0, 0.08, reprojectionStress);
     blend *= mix(1.0, 0.28, variancePressure);
     blend *= mix(1.0, 0.12, lightingPressure);
+    blend *= mix(1.0, 0.15, densityPressure);
     blend *= mix(1.0, 0.35, localLightPressure * max(lightingPressure, reprojectionStress));
-    vec4 accumulated = mix(current, previous, blend);
-
-    // Never let history increase opacity beyond the fresh integration result.
-    // Alpha stores transmittance: a larger value means less opacity.
-    accumulated.a = clamp(max(accumulated.a, current.a), 0.0, 1.0);
+    // Absolute froxel (radiance, extinction) at P = 1; composite applies pre-exposure.
+    // Blend the premultiplied in-scatter S = J * sigma and the extinction sigma, so that the blend
+    // stays between the in-scatter of its two inputs.
+    float sigmaBlend = mix(current.a, previous.a, blend);
+    vec3 inScatterBlend = mix(current.rgb * current.a, previous.rgb * previous.a, blend);
+    vec3 jBlend = (sigmaBlend > 1.0e-6) ? (inScatterBlend / sigmaBlend) : current.rgb;
+    vec4 accumulated = vec4(max(jBlend, vec3(0.0)), max(sigmaBlend, 0.0));
     imageStore(uOutHistory, gid, accumulated);
 }

@@ -1,13 +1,13 @@
 #pragma once
 
 #include "UI/UIElement.h"
+#include "UnityImportJobs.h"
 
 #include <atomic>
 #include <filesystem>
 #include <functional>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace GameEngine {
@@ -59,7 +59,7 @@ public:
                            std::filesystem::path assetDbPath);
     void SetOnOpenScene(std::function<void(const std::filesystem::path&)> cb) { m_OnOpenScene = std::move(cb); }
     // Synchronous "register these freshly moved files with the project now"
-    // hook. Invoked on the modal's worker thread after the move pass; the
+    // hook. Invoked on the modal's import job after the move pass; the
     // modal keeps its "Open scene" buttons back until it returns.
     void SetOnAssetsChanged(std::function<void(const std::vector<std::filesystem::path>&)> cb) { m_OnAssetsChanged = std::move(cb); }
 
@@ -78,7 +78,13 @@ private:
     void OnCancel();
     void Dismiss();
 
-    // Worker-thread entry points (run RunConverterHosted); results marshaled
+    // Queues a phase on the import's channel. When the job system refuses it,
+    // shows an error and clears Busy.
+    bool StartPhase(std::function<void()> phase);
+    // Import job: logs the failure of a phase that threw, then clears Busy and
+    // shows the error on the UI thread.
+    void OnPhaseFailed(const std::string& reason);
+    // Import-job entry points (run RunConverterHosted); results marshaled
     // back to the UI thread via PostAction.
     void StartListScenes(const std::filesystem::path& bundle);
     void PopulateSceneList(const std::string& inventoryJson);
@@ -90,7 +96,7 @@ private:
     // Finalize chain after a successful conversion. The UI thread only
     // snapshots inputs and answers the overwrite prompt; every filesystem
     // phase (collision scan, move pass, stage cleanup, registration) runs on
-    // the worker thread — unbounded IO on the UI thread starves the message
+    // an import job — unbounded IO on the UI thread starves the message
     // pump (Windows AppHang class).
     void CollisionCheckAndMove();
     void OnCollisionScanDone(std::filesystem::path dest,
@@ -98,7 +104,7 @@ private:
                              std::vector<UnityImportOutput> outputs,
                              std::vector<UnityImportSceneResult> scenes,
                              std::vector<std::filesystem::path> collisions);
-    // Worker-thread entry: move pass + stage cleanup + registration.
+    // Import-job entry: move pass + stage cleanup + registration.
     void FinalizeMoveAndRegister(std::filesystem::path dest,
                                  std::filesystem::path stageAssets,
                                  std::vector<UnityImportOutput> outputs,
@@ -130,14 +136,8 @@ private:
     std::filesystem::path m_StageDir;      // tmp <cache>/UnityImport/<id>
     std::filesystem::path m_StageAssetsDir; // <stage>/assets (converter output root)
 
-    // Worker + cross-thread progress/result (guarded by m_Mutex).
-    std::thread m_Worker;
+    // Cross-thread progress/result (guarded by m_Mutex).
     std::atomic<bool> m_Busy{false};
-    // Cooperative cancel for the hosted converter: checked at every converter
-    // output line. Set only on destruction today (editor shutdown no longer
-    // waits out a long conversion); there is deliberately no mid-conversion
-    // cancel button — the subprocess path never had one either.
-    std::atomic<bool> m_CancelRequested{false};
     std::mutex m_Mutex;
     std::string m_ProgressPhase;
     std::string m_ProgressDetail;
@@ -156,7 +156,7 @@ private:
     long long m_TexCopied = 0;
     long long m_TexUnresolved = 0;
     long long m_ModelsSeeded = 0;   // unique pack FBX extracted (summary models.seeded)
-    // True from the move pass until the OnAssetsChanged registration worker
+    // True from the move pass until the OnAssetsChanged registration job
     // finishes; RefreshOpenSceneRow holds the open-scene buttons back while set.
     bool m_RegistrationPending = false;
 
@@ -190,6 +190,11 @@ private:
         std::string Guid;
     };
     std::vector<SceneRow> m_SceneRows;
+
+    // The import's phases. Declared last so that it is destroyed first: its
+    // teardown waits for a phase in flight while the members it writes live.
+    // Its cancel flag is set only at teardown; there is no cancel button.
+    UnityImportJobs m_Jobs;
 };
 
 } // namespace GameEngine

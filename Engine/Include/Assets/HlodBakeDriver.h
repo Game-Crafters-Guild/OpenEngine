@@ -30,9 +30,10 @@ namespace Hlod {
 std::filesystem::path ResolveHlodCacheFile(AssetManager& assetManager,
                                             const std::filesystem::path& scenePath);
 
-// Resolve the grid + admission config from the scene's first enabled HLODVolume
-// (v1: presence of one enabled volume is the scene-level opt-in; the first one
-// applies globally). Returns false when the scene carries no enabled volume.
+// Resolve the grid + admission config from the scene's HLODVolume (v1: presence of
+// one enabled volume is the scene-level opt-in; of several, the one that the
+// Hierarchy lists first applies globally). Returns false when the scene carries no
+// enabled volume.
 // Shared by the bake and by the scene-load reconcile, which recomputes the
 // expected .gehlod ConfigHash from it so a stale bake is rejected instead of
 // silently drawing old proxy geometry.
@@ -52,8 +53,8 @@ struct BakeDriverResult {
     uint32      SkippedMembers = 0; // gather exclusions (skinned/morph/unresolved/...)
 };
 
-// Bake `world`'s HLOD clusters to `outPath`. Reads the first enabled HLODVolume
-// for the grid + benefit + VB-budget config (v1: one volume applies globally).
+// Bake `world`'s HLOD clusters to `outPath`. Reads the HLODVolume of
+// ResolveHlodVolumeConfig for the grid + benefit + VB-budget config.
 // Returns NoVolume without touching outPath when no enabled volume is present,
 // so a scene that never opted in pays nothing and writes nothing.
 BakeDriverResult BakeHlodForWorld(GameEngine::ECS::World& world,

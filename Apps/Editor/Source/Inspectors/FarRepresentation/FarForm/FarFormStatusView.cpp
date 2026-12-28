@@ -466,7 +466,7 @@ std::string FarFormStatusView::MaterialName(const GUID& material)
 {
     if (material.IsNull())
         return "Not drawn";
-    // The registry folds paths to lower case, so the material's own name comes first.
+    // A material can have another name than its file.
     Engine::Renderer::RenderServices* services = EngineCore::GetInstance().GetRenderServices();
     const Engine::Renderer::Material* registered = services ? services->Materials().Registry().Find(material) : nullptr;
     if (registered && !registered->GetName().empty())
@@ -477,7 +477,7 @@ std::string FarFormStatusView::MaterialName(const GUID& material)
         if (!metadata.Name.empty())
             return metadata.Name;
         if (!metadata.Path.empty())
-            return metadata.Path.stem().string();
+            return metadata.Path.OnDisk().stem().string();
     }
     return kMissingMaterial;
 }

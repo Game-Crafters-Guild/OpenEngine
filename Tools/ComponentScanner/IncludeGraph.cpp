@@ -73,6 +73,15 @@ std::vector<const IncludedHeader*> IncludeGraph::Closure(const fs::path& file, c
     return closure;
 }
 
+std::vector<const IncludedHeader*> IncludeGraph::ReadHeaders() const
+{
+    std::vector<const IncludedHeader*> headers;
+    for (const auto& [file, node] : m_Nodes)
+        if (node)
+            headers.push_back(&node->Header);
+    return headers;
+}
+
 std::vector<IncludeGraph::Node*> IncludeGraph::Resolve(const fs::path& folder, const std::vector<std::string>& lines)
 {
     std::vector<Node*> includes;

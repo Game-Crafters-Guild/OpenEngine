@@ -1,0 +1,7 @@
+<!-- The control point list of the Spline inspector (Inspectors/Spline/PointList/SplinePointList.cpp): the rows of the
+     points in view, then the name and the values of the selected point. The ids are the contract with that file. -->
+<UIElement class="spline-point-column">
+  <ListView id="SplinePointListRows" class="spline-point-list-rows" />
+  <Label id="SplinePointListHeading" class="spline-point-heading" />
+  <UIElement id="SplinePointListValues" class="spline-point-column" />
+</UIElement>

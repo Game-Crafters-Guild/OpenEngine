@@ -58,7 +58,8 @@ void RegisterSceneAutoSaveSettingsCategory(std::function<void(bool)> onEnabledCh
     SettingsFieldDescriptor enabled;
     enabled.Label = "Autosave Backup Copy";
     enabled.Tooltip = "While a saved scene has unsaved changes, writes a backup of it in the project's "
-                      ".Editor/Backups folder at each interval. After a crash, the next open offers to restore it.";
+                      ".Editor/Backups folder at each interval in which something changed, and at least every ten "
+                      "minutes. After a crash, the next open offers to restore it.";
     enabled.SectionHeader = "Autosave";
     enabled.PrefKey = kSceneAutoSaveEnabledPrefKey;
     SettingsFieldDescriptor::ToggleField toggle;
@@ -69,7 +70,7 @@ void RegisterSceneAutoSaveSettingsCategory(std::function<void(bool)> onEnabledCh
 
     SettingsFieldDescriptor interval;
     interval.Label = "Interval (seconds)";
-    interval.Tooltip = "How often autosave writes the backup of a scene that has unsaved changes.";
+    interval.Tooltip = "How often autosave looks for changes and writes the backup.";
     interval.PrefKey = kSceneAutoSaveIntervalPrefKey;
     SettingsFieldDescriptor::SliderField slider;
     slider.DefaultValue = static_cast<float>(kSceneAutoSaveIntervalDefaultSeconds);

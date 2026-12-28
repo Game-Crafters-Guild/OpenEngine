@@ -7,6 +7,20 @@ namespace GameEngine.CoreBridge;
 
 internal sealed class EngineLogWriter : TextWriter
 {
+    // Values of GE_LogLevel in ScriptingABI.h.
+    internal const int kInfoLevel = 2;
+    private const int kWarnLevel = 3;
+    internal const int kErrorLevel = 4;
+
+    // The GE_Log level of every record that this writer sends.
+    private readonly int m_Level;
+
+    /// <summary>Creates a writer that sends each write to the native log at <paramref name="level"/>.</summary>
+    internal EngineLogWriter(int level)
+    {
+        m_Level = level;
+    }
+
     private static TextWriter? s_prevOut;
     private static TextWriter? s_prevErr;
     [ThreadStatic] private static bool s_inLog;
@@ -54,7 +68,7 @@ internal sealed class EngineLogWriter : TextWriter
         {
             var beforeType = Console.Out?.GetType().FullName ?? "<null>";
             s_prevOut = Console.Out;
-            Console.SetOut(new EngineLogWriter());
+            Console.SetOut(new EngineLogWriter(kInfoLevel));
             var afterType = Console.Out?.GetType().FullName ?? "<null>";
             Trace($"Install: redirecting Console.Out {beforeType} -> {afterType}, redirectError={redirectError}");
         }
@@ -68,7 +82,7 @@ internal sealed class EngineLogWriter : TextWriter
             {
                 var beforeErr = Console.Error?.GetType().FullName ?? "<null>";
                 s_prevErr = Console.Error;
-                Console.SetError(new EngineLogWriter());
+                Console.SetError(new EngineLogWriter(kErrorLevel));
                 var afterErr = Console.Error?.GetType().FullName ?? "<null>";
                 Trace($"Install: redirecting Console.Error {beforeErr} -> {afterErr}");
             }
@@ -169,8 +183,7 @@ internal sealed class EngineLogWriter : TextWriter
                     if (!s_reportedFallback)
                     {
                         s_reportedFallback = true;
-                        const int kWarnLevel = 3; // GE_Log_Warn
-                            string diag = "[CoreBridge] EngineLogWriter: using direct GE_Log fallback (no engine instance binding). " +
+                        string diag = "[CoreBridge] EngineLogWriter: using direct GE_Log fallback (no engine instance binding). " +
                                          "Check CoreBridge engine instance registration if this persists.";
                         int diagLen = utf8.GetByteCount(diag);
                         byte[] diagBytes = System.Buffers.ArrayPool<byte>.Shared.Rent(diagLen);
@@ -206,24 +219,24 @@ internal sealed class EngineLogWriter : TextWriter
     public override void Write(string? value)
     {
         if (string.IsNullOrEmpty(value)) return;
-        LogInternal(2, value); // Info by default
+        LogInternal(m_Level, value);
     }
 
     public override void WriteLine(string? value)
     {
         if (string.IsNullOrEmpty(value)) return;
-        LogInternal(2, value + Environment.NewLine); // ensure newline
+        LogInternal(m_Level, value + Environment.NewLine); // ensure newline
     }
 
     public override void Write(char value)
     {
-        LogInternal(2, value.ToString());
+        LogInternal(m_Level, value.ToString());
     }
 
     public override void Write(char[]? buffer, int index, int count)
     {
         if (buffer == null || count <= 0) return;
-        LogInternal(2, new string(buffer, index, count));
+        LogInternal(m_Level, new string(buffer, index, count));
     }
 }
 

@@ -6,7 +6,6 @@
 #include "FileSystem/FileIdentity.h"
 #include "FileSystem/FileReadQueue.h"
 #include "FileSystem/NoFileIoScope.h"
-#include "JobSystem/TaskHandle.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Logger/Logger.h"
 #include "Memory/Testing/EngineAllocationsCounted.h"
@@ -26,6 +25,7 @@
 #include <functional>
 #include <future>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <thread>
@@ -97,7 +97,7 @@ class AssetIOServiceTest : public ::testing::Test
         std::shared_ptr<std::promise<Vector<uint8>>> BytesPromise = std::make_shared<std::promise<Vector<uint8>>>();
         std::shared_ptr<std::promise<String>> FailurePromise = std::make_shared<std::promise<String>>();
         std::shared_ptr<std::atomic<int>> FailureCount = std::make_shared<std::atomic<int>>(0);
-        std::shared_ptr<std::atomic<int>> SubmittedCount = std::make_shared<std::atomic<int>>(0);
+        std::shared_ptr<std::atomic<int>> DecodeCount = std::make_shared<std::atomic<int>>(0);
         std::future<Vector<uint8>> Bytes = BytesPromise->get_future();
         std::future<String> Failure = FailurePromise->get_future();
     };
@@ -108,9 +108,11 @@ class AssetIOServiceTest : public ::testing::Test
         AssetIOService::ReadRequest request;
         request.AssetGuid = metadata.Guid;
         request.Metadata = metadata;
-        request.Priority = priority;
-        request.ProcessData = [bytesPromise = capture.BytesPromise](ByteBuffer data) -> SharedPtr<Asset>
+        request.Priority = std::make_shared<std::atomic<AssetLoadPriority>>(priority);
+        request.ProcessData = [bytesPromise = capture.BytesPromise,
+                               decodeCount = capture.DecodeCount](ByteBuffer data) -> SharedPtr<Asset>
         {
+            decodeCount->fetch_add(1);
             bytesPromise->set_value(Vector<uint8>(data.begin(), data.end()));
             return SharedPtr<Asset>{};
         };
@@ -119,8 +121,6 @@ class AssetIOServiceTest : public ::testing::Test
             if (failureCount->fetch_add(1) == 0)
                 failurePromise->set_value(error);
         };
-        request.OnSubmitted = [submittedCount = capture.SubmittedCount](const JobSystem::TaskHandle&)
-        { submittedCount->fetch_add(1); };
         return request;
     }
 
@@ -172,9 +172,9 @@ class AssetIOServiceTest : public ::testing::Test
             pool.EnqueueWork([running, block = hold.Blocker()] { running->fetch_add(1); block(); });
     }
 
-    static bool AwaitAtLeast(const std::atomic<int>& count, int target)
+    static bool AwaitAtLeast(const std::atomic<int>& count, int target, std::chrono::milliseconds limit = kResultTimeout)
     {
-        const auto deadline = std::chrono::steady_clock::now() + kResultTimeout;
+        const auto deadline = std::chrono::steady_clock::now() + limit;
         while (count.load() < target && std::chrono::steady_clock::now() < deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         return count.load() >= target;
@@ -245,7 +245,7 @@ class AssetIOServiceTest : public ::testing::Test
         AssetIOService::ReadRequest request;
         request.Metadata = MakeMetadata(path, content.size(), textureWork ? AssetType::Texture : AssetType::Unknown);
         request.AssetGuid = request.Metadata.Guid;
-        request.Priority = priority;
+        request.Priority = std::make_shared<std::atomic<AssetLoadPriority>>(priority);
         request.ProcessData = [atDecode = std::move(atDecode)](ByteBuffer) -> SharedPtr<Asset>
         {
             atDecode();
@@ -389,7 +389,7 @@ TEST_F(AssetIOServiceTest, HigherPriorityReadsClaimedFirstUnderSaturatedQueue)
     const std::string content = "priority probe";
     std::mutex orderMutex;
     std::vector<AssetLoadPriority> claimOrder;
-    std::atomic<int> submitted{0};
+    std::atomic<int> decoded{0};
     std::atomic<int> unexpectedFailures{0};
 
     const AssetLoadPriority priorities[] = {AssetLoadPriority::Low, AssetLoadPriority::Normal,
@@ -402,13 +402,13 @@ TEST_F(AssetIOServiceTest, HigherPriorityReadsClaimedFirstUnderSaturatedQueue)
         AssetIOService::ReadRequest request;
         request.AssetGuid = GameEngine::GUID::Generate();
         request.Metadata = MakeMetadata(path, content.size());
-        request.Priority = priority;
-        request.ProcessData = [](ByteBuffer) -> SharedPtr<Asset> { return SharedPtr<Asset>{}; };
-        request.OnSubmitted = [&orderMutex, &claimOrder, &submitted, priority](const JobSystem::TaskHandle&)
+        request.Priority = std::make_shared<std::atomic<AssetLoadPriority>>(priority);
+        request.ProcessData = [&orderMutex, &claimOrder, &decoded, priority](ByteBuffer) -> SharedPtr<Asset>
         {
             std::lock_guard<std::mutex> lock(orderMutex);
             claimOrder.push_back(priority);
-            submitted.fetch_add(1);
+            decoded.fetch_add(1);
+            return SharedPtr<Asset>{};
         };
         request.OnFailure = [&unexpectedFailures](const String&) { unexpectedFailures.fetch_add(1); };
         service->SubmitRead(std::move(request));
@@ -417,7 +417,7 @@ TEST_F(AssetIOServiceTest, HigherPriorityReadsClaimedFirstUnderSaturatedQueue)
     gateRead.Release();
 
     const auto deadline = std::chrono::steady_clock::now() + kResultTimeout;
-    while (submitted.load() < 4 && std::chrono::steady_clock::now() < deadline)
+    while (decoded.load() < 4 && std::chrono::steady_clock::now() < deadline)
     {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
@@ -445,7 +445,7 @@ TEST_F(AssetIOServiceTest, StopFailsTheClaimedReadAndTheQueuedReadsOnce)
 
     const std::string content = "queued behind gate";
     std::atomic<int> failures{0};
-    std::atomic<int> submissions{0};
+    std::atomic<int> decodes{0};
     constexpr int kQueuedReads = 5;
     std::array<std::atomic<int>, kQueuedReads> failuresOf{};
     for (int i = 0; i < kQueuedReads; ++i)
@@ -456,8 +456,11 @@ TEST_F(AssetIOServiceTest, StopFailsTheClaimedReadAndTheQueuedReadsOnce)
         AssetIOService::ReadRequest request;
         request.AssetGuid = GameEngine::GUID::Generate();
         request.Metadata = MakeMetadata(path, content.size());
-        request.ProcessData = [](ByteBuffer) -> SharedPtr<Asset> { return SharedPtr<Asset>{}; };
-        request.OnSubmitted = [&submissions](const JobSystem::TaskHandle&) { submissions.fetch_add(1); };
+        request.ProcessData = [&decodes](ByteBuffer) -> SharedPtr<Asset>
+        {
+            decodes.fetch_add(1);
+            return SharedPtr<Asset>{};
+        };
         request.OnFailure = [&failures, &failuresOf, i](const String&)
         {
             failures.fetch_add(1);
@@ -474,9 +477,8 @@ TEST_F(AssetIOServiceTest, StopFailsTheClaimedReadAndTheQueuedReadsOnce)
 
     // The claimed read resolved before Stop() returned.
     ASSERT_EQ(gateCapture.Failure.wait_for(std::chrono::milliseconds(0)), std::future_status::ready);
-    EXPECT_EQ(failures.load() + submissions.load(), kQueuedReads)
-        << "every queued read must resolve exactly once through one of the callbacks";
-    EXPECT_EQ(submissions.load(), 0) << "reads queued behind the gate must not be claimed after Stop";
+    EXPECT_EQ(failures.load(), kQueuedReads) << "every queued read must fail before Stop returns";
+    EXPECT_EQ(decodes.load(), 0) << "reads queued behind the gate must not be claimed after Stop";
     for (const std::atomic<int>& failed : failuresOf)
         EXPECT_EQ(failed.load(), 1) << "a queued read did not fail exactly once";
     EXPECT_EQ(AwaitFreeDecodeSlots(gate), gate->MaxWorkers()) << "a slot was not given back";
@@ -484,7 +486,7 @@ TEST_F(AssetIOServiceTest, StopFailsTheClaimedReadAndTheQueuedReadsOnce)
 
 // Stop takes back every load that does not run now: a load whose read is in flight, a load whose
 // first step waits behind held workers and loads not yet admitted. Each fails once with the stop
-// text before Stop returns, and none submits a decode, then or later. Stop waits for no read and no worker.
+// text before Stop returns, and none decodes, then or later. Stop waits for no read and no worker.
 TEST_F(AssetIOServiceTest, StopTakesBackEveryChainWithEveryWorkerHeld)
 {
     // Four workers: a decode gate of two slots, so one load reads, one waits for a worker, two wait for a slot.
@@ -510,11 +512,11 @@ TEST_F(AssetIOServiceTest, StopTakesBackEveryChainWithEveryWorkerHeld)
             sum += capture.FailureCount->load();
         return sum;
     };
-    const auto submissions = [&captures]
+    const auto decodes = [&captures]
     {
         int sum = 0;
         for (const CapturedRead& capture : captures)
-            sum += capture.SubmittedCount->load();
+            sum += capture.DecodeCount->load();
         return sum;
     };
 
@@ -531,12 +533,12 @@ TEST_F(AssetIOServiceTest, StopTakesBackEveryChainWithEveryWorkerHeld)
 
     bool stopReturned = false;
     int failuresAtStop = 0;
-    int submissionsAtStop = 0;
+    int decodesAtStop = 0;
     {
         StopOnAThread stop(*loads);
         stopReturned = stop.Returned.wait_for(kResultTimeout) == std::future_status::ready;
         failuresAtStop = failures();
-        submissionsAtStop = submissions();
+        decodesAtStop = decodes();
         workers.Release();
         read.Release();
     }
@@ -549,9 +551,9 @@ TEST_F(AssetIOServiceTest, StopTakesBackEveryChainWithEveryWorkerHeld)
     EXPECT_TRUE(workersHeld) << "the pool's workers were not all held";
     EXPECT_TRUE(stopReturned) << "Stop waited for a read in flight or a held worker";
     EXPECT_EQ(failuresAtStop, kLoads) << "Stop returned before every load failed";
-    EXPECT_EQ(submissionsAtStop, 0) << "a load submitted its decode during Stop";
+    EXPECT_EQ(decodesAtStop, 0) << "a load decoded during Stop";
     EXPECT_EQ(failures(), kLoads) << "a load failed again after Stop";
-    EXPECT_EQ(submissions(), 0) << "a load submitted its decode after Stop";
+    EXPECT_EQ(decodes(), 0) << "a load decoded after Stop";
     for (CapturedRead& capture : captures)
     {
         EXPECT_EQ(capture.FailureCount->load(), 1);
@@ -590,7 +592,7 @@ TEST_F(AssetIOServiceTest, AReadThatEndsAfterStopRunsNoDecodeAndNoCallback)
     EXPECT_TRUE(stopReturned) << "Stop waited for the read in flight";
     EXPECT_EQ(failuresAtStop, 1) << "Stop returned before the load failed";
     EXPECT_EQ(capture.FailureCount->load(), 1) << "the read's end called back again";
-    EXPECT_EQ(capture.SubmittedCount->load(), 0) << "the read's end submitted a decode";
+    EXPECT_EQ(capture.DecodeCount->load(), 0) << "the read's end ran a decode";
     EXPECT_EQ(capture.Bytes.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout)
         << "the read's end ran the decode";
 }
@@ -620,7 +622,7 @@ TEST_F(AssetIOServiceTest, AChainWhoseReadFailsReleasesItsSlotAndFailsTheLoad)
     const String error = failing.Failure.get();
     EXPECT_NE(error.find("Failed to read file"), String::npos) << error;
     EXPECT_NE(error.find("the disk went away"), String::npos) << error;
-    EXPECT_EQ(failing.SubmittedCount->load(), 0);
+    EXPECT_EQ(failing.DecodeCount->load(), 0);
     ASSERT_EQ(next.Bytes.wait_for(kResultTimeout), std::future_status::ready)
         << "the next request was not admitted after the failed read";
     EXPECT_EQ(AwaitFreeDecodeSlots(), service->GetDecodeGate()->MaxWorkers()) << "the failed read kept its slot";
@@ -742,7 +744,7 @@ TEST_F(AssetIOServiceTest, AChainPastFourBatchesFails)
     const String error = capture.Failure.get();
     EXPECT_NE(error.find("more than 4 batches"), String::npos) << error;
     EXPECT_EQ(steps->load(), static_cast<int>(kMaxBatchesPerLoad) + 1);
-    EXPECT_EQ(capture.SubmittedCount->load(), 0);
+    EXPECT_EQ(capture.DecodeCount->load(), 0);
     EXPECT_EQ(AwaitFreeDecodeSlots(), service->GetDecodeGate()->MaxWorkers()) << "the failed load kept its slot";
 }
 
@@ -784,7 +786,7 @@ TEST_F(AssetIOServiceTest, StopDuringALaterBatchFailsTheLoadOnceAndRunsNoFurther
     jobSystem.reset();
     EXPECT_EQ(steps->load(), 2) << "a step ran after Stop took the chain back";
     EXPECT_EQ(capture.FailureCount->load(), 1);
-    EXPECT_EQ(capture.SubmittedCount->load(), 0);
+    EXPECT_EQ(capture.DecodeCount->load(), 0);
     EXPECT_NE(capture.Bytes.wait_for(std::chrono::seconds(0)), std::future_status::ready);
 }
 
@@ -817,7 +819,7 @@ TEST_F(AssetIOServiceTest, ACancelDuringALaterBatchFailsTheLoadOnceAndRunsNoFurt
     ASSERT_EQ(read.Entered.wait_for(kResultTimeout), std::future_status::ready) << "the second batch was not read";
 
     cancel->store(true);
-    EXPECT_FALSE(service->CancelRequest(metadata.Guid, cancel)) << "a claimed load is not in the queue";
+    EXPECT_FALSE(service->CancelRequest(cancel)) << "a claimed load is not in the queue";
     read.Release();
 
     ASSERT_EQ(capture.Failure.wait_for(kResultTimeout), std::future_status::ready) << "the cancelled load did not fail";
@@ -825,7 +827,7 @@ TEST_F(AssetIOServiceTest, ACancelDuringALaterBatchFailsTheLoadOnceAndRunsNoFurt
     EXPECT_EQ(AwaitFreeDecodeSlots(), service->GetDecodeGate()->MaxWorkers()) << "a slot was not given back";
     EXPECT_EQ(steps->load(), 2) << "a step ran after the cancel";
     EXPECT_EQ(capture.FailureCount->load(), 1);
-    EXPECT_EQ(capture.SubmittedCount->load(), 0);
+    EXPECT_EQ(capture.DecodeCount->load(), 0);
 }
 
 // A step that throws fails its load once with the exception's text: no decode, the slot comes back, and the
@@ -853,13 +855,13 @@ TEST_F(AssetIOServiceTest, ALoadStepThatThrowsFailsTheLoadOnceAndTheNextLoadRuns
     ASSERT_EQ(next.Bytes.wait_for(kResultTimeout), std::future_status::ready) << "the next load did not run";
     EXPECT_EQ(AwaitFreeDecodeSlots(), service->GetDecodeGate()->MaxWorkers()) << "a slot was not given back";
     EXPECT_EQ(thrown.FailureCount->load(), 1);
-    EXPECT_EQ(thrown.SubmittedCount->load(), 0);
+    EXPECT_EQ(thrown.DecodeCount->load(), 0);
 }
 
 namespace
 {
-// One load on an inline pool whose step reads the facts of `path`, which the no-file mark forbids.
-void LoadWithAStepThatReadsTheDisk(const std::filesystem::path& path)
+// One load of `path` on an inline pool, whose step calls `inStep` with the service.
+void LoadWithAStepThatCalls(const std::filesystem::path& path, std::function<void(AssetIOService&)> inStep)
 {
     auto pool = std::make_unique<JobSystem::WorkStealingThreadPool>(0);
     auto queue = std::make_unique<FileSystem::FileReadQueue>(*pool);
@@ -869,9 +871,9 @@ void LoadWithAStepThatReadsTheDisk(const std::filesystem::path& path)
     request.Metadata = MakeMetadata(path, 7);
     request.AssetGuid = request.Metadata.Guid;
     request.ProcessData = [](ByteBuffer) { return SharedPtr<Asset>{}; };
-    request.NextLoadStep = [path](AssetLoadState& state)
+    request.NextLoadStep = [&loads, inStep = std::move(inStep)](AssetLoadState& state)
     {
-        (void)FileSystem::ReadFileFacts(path);
+        inStep(loads);
         return ReadTheAssetThenDecode(state);
     };
     loads.SubmitRead(std::move(request));
@@ -891,8 +893,26 @@ TEST(AssetIOServiceLoadStep, ALoadStepThatTouchesTheDiskAsserts)
     const auto dir = TestUtils::MakeUniqueTempDirectory("asset_load_step_test");
     std::filesystem::create_directories(dir);
     WriteFile(dir / "touched.bin", "touched");
-    EXPECT_DEATH(LoadWithAStepThatReadsTheDisk(dir / "touched.bin"),
+    EXPECT_DEATH(LoadWithAStepThatCalls(dir / "touched.bin", [&](AssetIOService&)
+                                        { (void)FileSystem::ReadFileFacts(dir / "touched.bin"); }),
                  "ReadFileFacts reads a file's facts inside a NoFileIoScope mark");
+    std::filesystem::remove_all(dir);
+}
+
+// A load step that runs a load asserts (Debug): with its own load it would wait for itself. The load here is one that
+// the service does not know, so without the assert the step goes on and the test fails.
+TEST(AssetIOServiceLoadStep, ALoadStepThatRunsALoadAsserts)
+{
+#ifdef NDEBUG
+    GTEST_SKIP() << "the rule asserts only where assert is live";
+#endif
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    const auto dir = TestUtils::MakeUniqueTempDirectory("asset_load_step_test");
+    std::filesystem::create_directories(dir);
+    WriteFile(dir / "runs_a_load.bin", "runs");
+    EXPECT_DEATH(LoadWithAStepThatCalls(dir / "runs_a_load.bin", [](AssetIOService& loads)
+                                        { (void)loads.RunLoadOnThisThread(std::make_shared<std::atomic<bool>>(false)); }),
+                 "RunLoadOnThisThread runs inside a NextLoadStep");
     std::filesystem::remove_all(dir);
 }
 
@@ -1015,7 +1035,7 @@ TEST(AssetIOServiceLoadStep, AStartAndALoadStartNoThread)
     std::filesystem::remove_all(dir);
 }
 
-// Stop waits for a step that runs now: the step that submits a decode is held inside OnSubmitted.
+// Stop waits for a step that runs now, and the load then fails once and does not decode.
 TEST_F(AssetIOServiceTest, StopWaitsForAStepThatIsRunning)
 {
     const std::string content = "held in its step";
@@ -1025,23 +1045,38 @@ TEST_F(AssetIOServiceTest, StopWaitsForAStepThatIsRunning)
     Hold step;
     CapturedRead capture;
     auto request = MakeCapturedRequest(MakeMetadata(path, content.size()), capture);
-    request.OnSubmitted = [block = step.Blocker()](const JobSystem::TaskHandle&) { block(); };
+    request.NextLoadStep = [block = step.Blocker()](AssetLoadState& state) -> AssetLoadStep
+    {
+        if (state.AssetBytes.has_value())
+            block();
+        return ReadTheAssetThenDecode(state);
+    };
     service->SubmitRead(std::move(request));
     const bool stepHeld = step.Entered.wait_for(kResultTimeout) == std::future_status::ready;
+    // Stop takes this load back, so its failure shows that the service is stopped before the step ends.
+    Hold read;
+    HoldReadsOf(*readQueue, "taken_back.bin", read);
+    CapturedRead takenBack;
+    WriteFile(testDir / "taken_back.bin", "taken back");
+    service->SubmitRead(MakeCapturedRequest(MakeMetadata(testDir / "taken_back.bin", 10), takenBack));
 
+    bool stopped = false;
     bool returnedWhileHeld = true;
     bool returnedAfterRelease = false;
     {
         StopOnAThread stop(*service);
+        stopped = AwaitAtLeast(*takenBack.FailureCount, 1);
         returnedWhileHeld = stop.Returned.wait_for(std::chrono::milliseconds(100)) == std::future_status::ready;
         step.Release();
         returnedAfterRelease = stop.Returned.wait_for(kResultTimeout) == std::future_status::ready;
     }
 
-    EXPECT_TRUE(stepHeld) << "the load never submitted its decode";
+    EXPECT_TRUE(stepHeld) << "the load never reached the step after its read";
+    EXPECT_TRUE(stopped) << "Stop took no load back";
     EXPECT_FALSE(returnedWhileHeld) << "Stop returned while a step ran";
     EXPECT_TRUE(returnedAfterRelease) << "Stop did not return after the step ended";
-    EXPECT_EQ(capture.FailureCount->load(), 0) << "Stop took back a load whose step ran";
+    EXPECT_EQ(capture.FailureCount->load(), 1) << "the load did not fail once";
+    EXPECT_EQ(capture.DecodeCount->load(), 0) << "the load decoded on a stopped service";
 }
 
 #if GE_DEBUG_INSTRUMENTATION
@@ -1126,7 +1161,7 @@ TEST_F(AssetIOServiceTest, StopWaitsForAThreadThatPutsAChainStepOnThePool)
     EXPECT_FALSE(returnedWhileHeld) << "Stop returned while a thread was putting a chain step on the pool";
     EXPECT_TRUE(returnedAfterRelease) << "Stop did not return after the thread left EnqueueWork";
     EXPECT_EQ(capture.FailureCount->load(), 1) << "Stop did not fail the load it took back exactly once";
-    EXPECT_EQ(capture.SubmittedCount->load(), 0) << "a load submitted its decode after Stop";
+    EXPECT_EQ(capture.DecodeCount->load(), 0) << "a load decoded after Stop";
 }
 #endif
 
@@ -1209,7 +1244,7 @@ TEST_F(AssetIOServiceTest, AReadSubmitThatThrowsFailsTheLoadOnceWhileStopRuns)
     EXPECT_NE(capture.Failure.get().find("threw"), String::npos);
     EXPECT_EQ(failuresAtStop, 1) << "Stop took back and failed a load whose step was ending it";
     EXPECT_TRUE(stopReturned) << "Stop did not return after the load ended";
-    EXPECT_EQ(capture.SubmittedCount->load(), 0);
+    EXPECT_EQ(capture.DecodeCount->load(), 0);
 }
 
 // Stop does not return while a step is inside the read queue's Submit: the owner destroys the queue
@@ -1232,10 +1267,12 @@ TEST_F(AssetIOServiceTest, StopWaitsForAStepInsideTheReadQueueSubmit)
                        { loads->SubmitRead(MakeCapturedRequest(MakeMetadata(path, content.size()), capture)); });
     const bool readHeld = read.Entered.wait_for(kResultTimeout) == std::future_status::ready;
 
+    bool failedWhileHeld = false;
     bool returnedWhileHeld = true;
     bool returnedAfterRelease = false;
     {
         StopOnAThread stop(*loads);
+        failedWhileHeld = AwaitAtLeast(*capture.FailureCount, 1);
         returnedWhileHeld = stop.Returned.wait_for(std::chrono::milliseconds(100)) == std::future_status::ready;
         read.Release();
         returnedAfterRelease = stop.Returned.wait_for(kResultTimeout) == std::future_status::ready;
@@ -1246,18 +1283,18 @@ TEST_F(AssetIOServiceTest, StopWaitsForAStepInsideTheReadQueueSubmit)
     pool->Shutdown();
 
     EXPECT_TRUE(readHeld) << "the load's read never reached the read queue";
+    EXPECT_TRUE(failedWhileHeld) << "Stop did not take the load back while its read ran";
     EXPECT_FALSE(returnedWhileHeld) << "Stop returned while a step was inside the read queue's Submit";
     EXPECT_TRUE(returnedAfterRelease) << "Stop did not return after the step left Submit";
     EXPECT_EQ(capture.FailureCount->load(), 1) << "Stop did not fail the load it took back exactly once";
-    EXPECT_EQ(capture.SubmittedCount->load(), 0) << "a load submitted its decode after Stop";
+    EXPECT_EQ(capture.DecodeCount->load(), 0) << "a load decoded after Stop";
 }
 
-// Where load i of a nested set submits load i + 1: in its decode, or in its OnSubmitted callback,
-// which runs inside the chain's step.
+// Where load i of a nested set submits load i + 1: in its decode, or in its OnDecoded callback.
 enum class NextLoadFrom
 {
     Decode,
-    Submitted,
+    Decoded,
 };
 
 struct NestedLoads
@@ -1304,9 +1341,9 @@ static NestedLoads LoadNestedOnAnInlinePool(const std::filesystem::path& dir, in
                         submit(level + 1);
                     return SharedPtr<Asset>{};
                 };
-                request.OnSubmitted = [&, level, last](const JobSystem::TaskHandle&)
+                request.OnDecoded = [&, level, last](const SharedPtr<Asset>&)
                 {
-                    if (!last && from == NextLoadFrom::Submitted)
+                    if (!last && from == NextLoadFrom::Decoded)
                         submit(level + 1);
                 };
                 request.OnFailure = [&result](const String&) { ++result.Failures; };
@@ -1350,11 +1387,11 @@ TEST_F(AssetIOServiceTest, NestedDecodesOnAnInlinePoolReadAtDepthForty)
     EXPECT_EQ(loads.Failures, 0);
 }
 
-// OnSubmitted runs inside the chain's step: a read it submits must not wait for a lock the step holds.
+// OnDecoded runs inside the chain's decode job: a read it submits must not wait for a lock the job holds.
 TEST_F(AssetIOServiceTest, ADecodeContinuationSubmittingAReadOnAnInlinePoolDoesNotDeadlock)
 {
-    const NestedLoads loads = LoadNestedOnAnInlinePool(testDir, 2, NextLoadFrom::Submitted);
-    EXPECT_EQ(loads.Decoded, 2) << "the load submitted from OnSubmitted did not decode its file's bytes";
+    const NestedLoads loads = LoadNestedOnAnInlinePool(testDir, 2, NextLoadFrom::Decoded);
+    EXPECT_EQ(loads.Decoded, 2) << "the load submitted from OnDecoded did not decode its file's bytes";
     EXPECT_EQ(loads.Failures, 0);
 }
 
@@ -1536,7 +1573,7 @@ TEST_F(AssetIOServiceTest, CancelRequestRemovesQueuedRead)
     request.CancelRequested = cancelFlag;
     service->SubmitRead(std::move(request));
 
-    EXPECT_TRUE(service->CancelRequest(metadata.Guid, cancelFlag)) << "the read must still be queued behind the gate";
+    EXPECT_TRUE(service->CancelRequest(cancelFlag)) << "the read must still be queued behind the gate";
     gateRead.Release();
 
     ASSERT_EQ(capture.Failure.wait_for(std::chrono::milliseconds(0)), std::future_status::ready)
@@ -1545,7 +1582,7 @@ TEST_F(AssetIOServiceTest, CancelRequestRemovesQueuedRead)
     EXPECT_EQ(capture.Bytes.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout)
         << "a cancelled queued read must never reach ProcessData";
     EXPECT_EQ(capture.FailureCount->load(), 1);
-    EXPECT_EQ(capture.SubmittedCount->load(), 0);
+    EXPECT_EQ(capture.DecodeCount->load(), 0);
 
     // The service stays healthy for later reads.
     const std::string afterContent = "still serving";
@@ -1586,7 +1623,7 @@ TEST_F(AssetIOServiceTest, CancelRequestOnlyRemovesMatchingGeneration)
 
     const auto staleFlag = std::make_shared<std::atomic<bool>>(true);
     EXPECT_EQ(service->GetQueuedReadCount(), 1u) << "the newer load's read must still be queued behind the gate";
-    EXPECT_FALSE(service->CancelRequest(metadata.Guid, staleFlag))
+    EXPECT_FALSE(service->CancelRequest(staleFlag))
         << "a stale generation's cancel must not touch the newer load's queued read";
     gateRead.Release();
 
@@ -1613,7 +1650,7 @@ TEST_F(AssetIOServiceTest, CancelledClaimedReadIsDiscardedBeforeDecodeSubmit)
     service->SubmitRead(std::move(request));
 
     ASSERT_EQ(AwaitQueueDepth(0), 0u) << "the read was never claimed";
-    EXPECT_FALSE(service->CancelRequest(metadata.Guid, cancelFlag))
+    EXPECT_FALSE(service->CancelRequest(cancelFlag))
         << "a claimed read must not be withdrawable from the queue";
     cancelFlag->store(true, std::memory_order_release);
 
@@ -1624,7 +1661,7 @@ TEST_F(AssetIOServiceTest, CancelledClaimedReadIsDiscardedBeforeDecodeSubmit)
     ASSERT_EQ(capture.Failure.wait_for(kResultTimeout), std::future_status::ready);
     EXPECT_NE(capture.Failure.get().find("cancelled"), String::npos);
     EXPECT_EQ(capture.Bytes.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout)
-        << "a cancelled request must never submit its decode continuation";
+        << "a cancelled request must never decode";
 }
 
 // CancelRequest stops the read of a claimed chain: a read in its save window ends before its next try,
@@ -1648,34 +1685,517 @@ TEST_F(AssetIOServiceTest, CancelRequestStopsTheReadOfAClaimedChain)
     service->SubmitRead(std::move(request));
     ASSERT_EQ(firstTry.Entered.wait_for(kResultTimeout), std::future_status::ready) << "the read never started";
 
-    EXPECT_FALSE(service->CancelRequest(metadata.Guid, cancelFlag)) << "a claimed read is not in the queue";
+    EXPECT_FALSE(service->CancelRequest(cancelFlag)) << "a claimed read is not in the queue";
     firstTry.Release();
 
     ASSERT_EQ(capture.Failure.wait_for(kResultTimeout), std::future_status::ready);
     EXPECT_NE(capture.Failure.get().find("cancelled"), String::npos) << "the read ran its save window to the end";
     EXPECT_EQ(tries->load(), 1) << "the read was tried again after the cancel";
-    EXPECT_EQ(capture.SubmittedCount->load(), 0);
+    EXPECT_EQ(capture.DecodeCount->load(), 0);
+}
+
+// A load of its own flag on a service of its own, with every worker of its pool held: no job of the load can run,
+// so only RunLoadOnThisThread can end it. The flag is the load's identity.
+struct TakenLoad
+{
+    JobSystem::WorkStealingThreadPool Pool{2}; // a decode gate of one slot
+    FileSystem::FileReadQueue Reads{Pool};
+    AssetIOService Service;
+    std::shared_ptr<std::atomic<bool>> Flag = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<std::atomic<int>> Decodes = std::make_shared<std::atomic<int>>(0);
+    std::shared_ptr<std::atomic<int>> Failures = std::make_shared<std::atomic<int>>(0);
+    std::shared_ptr<std::atomic<int>> ReadTries = std::make_shared<std::atomic<int>>(0);
+    std::shared_ptr<std::atomic<std::thread::id>> DecodeThread = std::make_shared<std::atomic<std::thread::id>>();
+    std::shared_ptr<std::atomic<bool>> GotTheFile = std::make_shared<std::atomic<bool>>(false);
+    std::atomic<std::thread::id> Caller{}; // the thread of the latest CallerThread
+
+    TakenLoad() { Service.Start(Reads); }
+    ~TakenLoad()
+    {
+        Service.Stop();
+        Reads.SetBeforeReadHookForTests({});
+        Pool.Shutdown();
+    }
+
+    // Counts each try of a read, and holds the first one at `firstTry` when it is given.
+    void CountReads(std::function<void()> firstTry = {})
+    {
+        Reads.SetBeforeReadHookForTests(
+            [tries = ReadTries, firstTry = std::move(firstTry)](const FileSystem::FileRead&)
+            {
+                if (tries->fetch_add(1) == 0 && firstTry)
+                    firstTry();
+            });
+    }
+
+    AssetIOService::ReadRequest Request(const std::filesystem::path& path)
+    {
+        const std::string content = "taken by a caller";
+        WriteFile(path, content);
+        AssetIOService::ReadRequest request;
+        request.Metadata = MakeMetadata(path, content.size());
+        request.AssetGuid = request.Metadata.Guid;
+        request.CancelRequested = Flag;
+        request.ProcessData = [this, content](ByteBuffer data) -> SharedPtr<Asset>
+        {
+            Decodes->fetch_add(1);
+            DecodeThread->store(std::this_thread::get_id());
+            GotTheFile->store(std::string(data.begin(), data.end()) == content);
+            return SharedPtr<Asset>{};
+        };
+        request.OnFailure = [failures = Failures](const String&) { failures->fetch_add(1); };
+        return request;
+    }
+
+    bool DecodedOnceOnThisThread() const
+    {
+        return Decodes->load() == 1 && Failures->load() == 0 && GotTheFile->load() &&
+               DecodeThread->load() == std::this_thread::get_id();
+    }
+};
+
+// RunLoadOnThisThread(load) on a thread of its own; Ran is ready when it returns.
+struct CallerThread
+{
+    std::promise<bool> RanPromise;
+    std::future<bool> Ran = RanPromise.get_future();
+    std::thread Thread;
+
+    explicit CallerThread(TakenLoad& load)
+        : Thread(
+              [this, &load]
+              {
+                  load.Caller.store(std::this_thread::get_id());
+                  RanPromise.set_value(load.Service.RunLoadOnThisThread(load.Flag));
+              })
+    {
+    }
+    ~CallerThread() { Thread.join(); }
+};
+
+// A thread that needs a load which waits for a slot of the decode gate reads and decodes it itself, with every
+// worker held and every slot taken.
+TEST_F(AssetIOServiceTest, ACallerRunsALoadThatWaitsForADecodeSlot)
+{
+    TakenLoad load;
+    Tests::HeldWorkers workers(load.Pool);
+    AssetIOService::ReadRequest first = load.Request(testDir / "holds_the_slot.bin");
+    first.CancelRequested = nullptr;
+    load.Service.SubmitRead(std::move(first));
+    load.Service.SubmitRead(load.Request(testDir / "waits_for_a_slot.bin"));
+    ASSERT_EQ(load.Service.GetQueuedReadCount(), 1u) << "the second load has a slot";
+
+    EXPECT_TRUE(load.Service.RunLoadOnThisThread(load.Flag));
+    EXPECT_TRUE(load.DecodedOnceOnThisThread());
+    EXPECT_EQ(load.Service.GetQueuedReadCount(), 0u) << "the load is still in the queue";
+    EXPECT_FALSE(load.Service.RunLoadOnThisThread(load.Flag)) << "the load ran twice";
+}
+
+// A load whose first step waits for a worker runs on the caller, and its decode slot goes to the next request at
+// once. The step job that is still in the pool then does nothing.
+TEST_F(AssetIOServiceTest, ACallerRunsALoadWhoseFirstStepWaitsForAWorker)
+{
+    size_t queuedDuringTheDecode = 1; // outlives the pool: a decode on a worker writes it too
+    TakenLoad load;
+    {
+        Tests::HeldWorkers workers(load.Pool);
+        AssetIOService::ReadRequest request = load.Request(testDir / "waits_for_a_worker.bin");
+        request.ProcessData = [&load, &queuedDuringTheDecode, decode = std::move(request.ProcessData)](ByteBuffer data)
+        {
+            queuedDuringTheDecode = load.Service.GetQueuedReadCount();
+            return decode(std::move(data));
+        };
+        load.Service.SubmitRead(std::move(request));
+        auto next = std::make_shared<std::atomic<int>>(0);
+        load.Service.SubmitRead(CountedRequest(testDir / "next_request.bin", false, AssetLoadPriority::Normal,
+                                               load.Failures, [next] { next->fetch_add(1); }));
+        ASSERT_EQ(load.Service.GetQueuedReadCount(), 1u) << "the load has no slot, or both have one";
+
+        EXPECT_TRUE(load.Service.RunLoadOnThisThread(load.Flag));
+        EXPECT_TRUE(load.DecodedOnceOnThisThread());
+        EXPECT_EQ(queuedDuringTheDecode, 0u) << "the slot of the load did not admit the next request before the decode";
+    }
+    load.Service.Stop();
+    load.Pool.Shutdown(); // runs the jobs still queued
+    EXPECT_EQ(load.Decodes->load(), 1) << "the load's own step job decoded it again";
+}
+
+// A load whose read is in flight on the read queue is read again by the caller; the read in flight ends unseen.
+TEST_F(AssetIOServiceTest, ACallerReadsTheFileOfALoadWhoseReadIsInFlight)
+{
+    TakenLoad load;
+    Hold read;
+    load.CountReads(read.Blocker());
+    load.Service.SubmitRead(load.Request(testDir / "read_in_flight.bin"));
+    ASSERT_EQ(read.Entered.wait_for(kResultTimeout), std::future_status::ready) << "the read never started";
+
+    EXPECT_TRUE(load.Service.RunLoadOnThisThread(load.Flag));
+    EXPECT_TRUE(load.DecodedOnceOnThisThread());
+    read.Release();
+    load.Service.Stop();
+    load.Pool.Shutdown();
+    EXPECT_EQ(load.Decodes->load(), 1) << "the read in flight decoded the load again";
+    EXPECT_EQ(load.Failures->load(), 0) << "the read in flight failed the load";
+}
+
+// A take stops the batch in flight: the read that runs ends, and the batch's next file is not read.
+TEST_F(AssetIOServiceTest, ATakeStopsTheBatchInFlightAtItsNextFile)
+{
+    TakenLoad load;
+    Hold read;
+    load.CountReads(read.Blocker());
+    const std::filesystem::path besides = testDir / "besides.bin";
+    WriteFile(besides, "besides");
+    AssetIOService::ReadRequest request = load.Request(testDir / "two_files.bin");
+    request.NextLoadStep = [besides](AssetLoadState& state) -> AssetLoadStep
+    {
+        if (state.AssetBytes.has_value())
+            return {};
+        return {.ReadAsset = true, .Files = {{.Path = besides}}};
+    };
+    load.Service.SubmitRead(std::move(request));
+    ASSERT_EQ(read.Entered.wait_for(kResultTimeout), std::future_status::ready) << "the batch never started";
+
+    EXPECT_TRUE(load.Service.RunLoadOnThisThread(load.Flag));
+    EXPECT_TRUE(load.DecodedOnceOnThisThread());
+    read.Release();
+    // The batch would read its next file at once. A shutdown of the pool ends a batch too, so it comes after this wait.
+    EXPECT_FALSE(AwaitAtLeast(*load.ReadTries, 4, std::chrono::milliseconds(200)))
+        << "the batch in flight read on after the take";
+    load.Service.Stop();
+    load.Pool.Shutdown();
+    EXPECT_EQ(load.ReadTries->load(), 3);
+}
+
+// A worker claims the load after the caller looked at it and before the caller takes it. The caller that lost leaves
+// the load alone: the reads of the worker's step end whole, and the load decodes.
+TEST_F(AssetIOServiceTest, ATakeThatLosesToAWorkerStopsNoRead)
+{
+    TakenLoad load;
+    Hold step;
+    step.Release(); // tells that the step runs, and holds nothing
+    auto readsEnded = std::make_shared<std::atomic<int>>(0);
+    load.Reads.SetAfterReadHookForTests([readsEnded](const FileSystem::FileRead&, const FileSystem::FileReadResult&)
+                                        { readsEnded->fetch_add(1); });
+    AssetIOService::ReadRequest request = load.Request(testDir / "lost_take.bin");
+    request.NextLoadStep = [tell = step.Blocker()](AssetLoadState& state) -> AssetLoadStep
+    {
+        tell();
+        return ReadTheAssetThenDecode(state);
+    };
+    Tests::HeldWorkers workers(load.Pool);
+    load.Service.SubmitRead(std::move(request));
+
+    bool claimed = false;
+    bool readEnded = false;
+    load.Service.SetBeforeTakeHookForTests(
+        [&, looks = 0]() mutable
+        {
+            ++looks;
+            if (looks == 1)
+            {
+                workers.Release();
+                claimed = step.Entered.wait_for(kResultTimeout) == std::future_status::ready;
+            }
+            else if (looks == 2) // the step has submitted its read: no other take comes before the read ends
+                readEnded = AwaitAtLeast(*readsEnded, 1);
+        });
+    (void)load.Service.RunLoadOnThisThread(load.Flag);
+    load.Service.SetBeforeTakeHookForTests({});
+
+    EXPECT_TRUE(claimed) << "no worker claimed the load";
+    EXPECT_TRUE(readEnded) << "the take that lost stopped the read";
+    EXPECT_TRUE(Tests::WaitUntil([&] { return load.Decodes->load() + load.Failures->load() > 0; }, kResultTimeout));
+    EXPECT_EQ(load.Failures->load(), 0) << "a load that nobody cancelled failed";
+    EXPECT_EQ(load.Decodes->load(), 1);
+}
+
+// The load of `load` with its decode queued behind held workers: the step after its read puts the jobs that hold
+// the workers in front of the Background decode. The flag lets the workers go; null when the decode never queued.
+static std::shared_ptr<std::atomic<bool>> QueueTheDecodeBehindHeldWorkers(TakenLoad& load,
+                                                                          const std::filesystem::path& path)
+{
+    auto release = std::make_shared<std::atomic<bool>>(false);
+    auto held = std::make_shared<std::atomic<int>>(0);
+    load.CountReads();
+    AssetIOService::ReadRequest request = load.Request(path);
+    request.NextLoadStep = [&pool = load.Pool, held, release](AssetLoadState& state) -> AssetLoadStep
+    {
+        if (state.AssetBytes.has_value())
+            for (size_t i = 0; i < pool.GetWorkerCount(); ++i)
+                pool.EnqueueWork(
+                    [held, release]
+                    {
+                        held->fetch_add(1);
+                        Tests::WaitUntil([release] { return release->load(); }, kHoldTimeout);
+                    });
+        return ReadTheAssetThenDecode(state);
+    };
+    load.Service.SubmitRead(std::move(request));
+    // The worker of the step holds no job until its step has queued the decode.
+    const int workers = static_cast<int>(load.Pool.GetWorkerCount());
+    return Tests::WaitUntil([&] { return held->load() == workers; }, kResultTimeout) ? release : nullptr;
+}
+
+// A decode that waits for a worker runs on the caller, with the bytes that the load already read.
+TEST_F(AssetIOServiceTest, ACallerRunsAQueuedDecodeAndReadsNoFileAgain)
+{
+    TakenLoad load;
+    const std::shared_ptr<std::atomic<bool>> release =
+        QueueTheDecodeBehindHeldWorkers(load, testDir / "decode_queued.bin");
+    ASSERT_NE(release, nullptr) << "the decode was never queued behind the held workers";
+    ASSERT_EQ(load.Decodes->load(), 0);
+
+    EXPECT_TRUE(load.Service.RunLoadOnThisThread(load.Flag));
+    EXPECT_TRUE(load.DecodedOnceOnThisThread());
+    EXPECT_EQ(load.ReadTries->load(), 1) << "the caller read the file again";
+    release->store(true);
+    load.Service.Stop();
+    load.Pool.Shutdown();
+    EXPECT_EQ(load.Decodes->load(), 1) << "the load's own decode job decoded it again";
+}
+
+// CancelRequest takes a queued decode back at once: the load fails once on the cancelling thread, its slot is free
+// and the decode never runs.
+TEST_F(AssetIOServiceTest, CancelRequestTakesBackAQueuedDecode)
+{
+    TakenLoad load;
+    const std::shared_ptr<std::atomic<bool>> release =
+        QueueTheDecodeBehindHeldWorkers(load, testDir / "cancelled_decode.bin");
+    ASSERT_NE(release, nullptr) << "the decode was never queued behind the held workers";
+
+    EXPECT_TRUE(load.Service.CancelRequest(load.Flag)) << "the queued decode was not taken back";
+    EXPECT_EQ(load.Failures->load(), 1) << "the load did not fail on the cancelling thread";
+    EXPECT_EQ(AwaitFreeDecodeSlots(load.Service.GetDecodeGate()), 1u) << "the slot was not given back";
+    release->store(true);
+    load.Service.Stop();
+    load.Pool.Shutdown();
+    EXPECT_EQ(load.Decodes->load(), 0) << "a cancelled decode ran";
+    EXPECT_EQ(load.Failures->load(), 1) << "the load failed again";
+}
+
+// A caller that finds a step of its load running waits for the end of the step, then takes the load: each read off
+// the caller's thread is held, so only the caller can end the load.
+TEST_F(AssetIOServiceTest, ACallerWaitsForTheStepThatRunsAndThenRunsTheLoad)
+{
+    TakenLoad load;
+    Hold step;
+    Hold read;
+    load.Reads.SetBeforeReadHookForTests(
+        [&load, block = read.Blocker()](const FileSystem::FileRead&)
+        {
+            if (load.Caller.load() != std::this_thread::get_id())
+                block();
+        });
+    AssetIOService::ReadRequest request = load.Request(testDir / "step_runs.bin");
+    request.NextLoadStep = [block = step.Blocker(), first = std::make_shared<std::atomic<bool>>(true)](
+                               AssetLoadState& state) -> AssetLoadStep
+    {
+        if (first->exchange(false))
+            block();
+        return ReadTheAssetThenDecode(state);
+    };
+    load.Service.SubmitRead(std::move(request));
+    ASSERT_EQ(step.Entered.wait_for(kResultTimeout), std::future_status::ready) << "the step never ran";
+
+    bool returnedDuringTheStep = true;
+    std::future_status afterTheStep = std::future_status::timeout;
+    bool ran = false;
+    {
+        CallerThread caller(load);
+        returnedDuringTheStep = caller.Ran.wait_for(std::chrono::milliseconds(100)) == std::future_status::ready;
+        step.Release();
+        afterTheStep = caller.Ran.wait_for(kResultTimeout);
+        read.Release();
+        ran = caller.Ran.get();
+    }
+    EXPECT_FALSE(returnedDuringTheStep) << "the caller left a load that no thread ran after its step";
+    EXPECT_EQ(afterTheStep, std::future_status::ready) << "the caller waited for the read in flight";
+    EXPECT_TRUE(ran);
+    EXPECT_EQ(load.Decodes->load(), 1);
+}
+
+// A caller does not take a load that decodes: it returns at once, and waits for the load itself.
+TEST_F(AssetIOServiceTest, ACallerLeavesALoadThatDecodes)
+{
+    TakenLoad load;
+    Hold decode;
+    AssetIOService::ReadRequest request = load.Request(testDir / "decodes_now.bin");
+    request.ProcessData = [decodes = load.Decodes, block = decode.Blocker()](ByteBuffer) -> SharedPtr<Asset>
+    {
+        decodes->fetch_add(1);
+        block();
+        return SharedPtr<Asset>{};
+    };
+    load.Service.SubmitRead(std::move(request));
+    ASSERT_EQ(decode.Entered.wait_for(kResultTimeout), std::future_status::ready) << "the decode never ran";
+
+    EXPECT_FALSE(load.Service.RunLoadOnThisThread(load.Flag));
+    decode.Release();
+    load.Service.Stop();
+    load.Pool.Shutdown();
+    EXPECT_EQ(load.Decodes->load(), 1);
+}
+
+// Two callers of one load: the first runs it, the second leaves it to the first, though the first waits for its
+// read. The load decodes once and its file is read once.
+TEST_F(AssetIOServiceTest, TwoCallersOfOneLoadRunItOnce)
+{
+    TakenLoad load;
+    Tests::HeldWorkers workers(load.Pool);
+    Hold read;
+    load.CountReads(read.Blocker());
+    load.Service.SubmitRead(load.Request(testDir / "two_callers.bin"));
+    bool readHeld = false;
+    std::future_status secondReturned = std::future_status::timeout;
+    bool firstRan = false;
+    bool secondRan = true;
+    {
+        CallerThread first(load);
+        readHeld = read.Entered.wait_for(kResultTimeout) == std::future_status::ready;
+        CallerThread second(load);
+        secondReturned = second.Ran.wait_for(kResultTimeout);
+        read.Release();
+        firstRan = first.Ran.get();
+        secondRan = second.Ran.get();
+    }
+    EXPECT_TRUE(readHeld) << "the first caller never read the file";
+    EXPECT_EQ(secondReturned, std::future_status::ready) << "the second caller waited inside the service";
+    EXPECT_TRUE(firstRan);
+    EXPECT_FALSE(secondRan) << "the second caller took the load from the first";
+    EXPECT_EQ(load.Decodes->load(), 1);
+    EXPECT_EQ(load.ReadTries->load(), 1);
+}
+
+// Stop takes back a load that a caller reads: the load fails once before the read ends, and does not decode. Stop
+// returns only after the caller has left the read queue, which the owner destroys after Stop.
+TEST_F(AssetIOServiceTest, StopTakesBackALoadThatACallerReads)
+{
+    TakenLoad load;
+    Tests::HeldWorkers workers(load.Pool);
+    Hold read;
+    load.CountReads(read.Blocker());
+    load.Service.SubmitRead(load.Request(testDir / "stopped_caller.bin"));
+    bool readHeld = false;
+    bool failedDuringTheRead = false;
+    bool returnedDuringTheRead = true;
+    bool returnedAfterTheRead = false;
+    bool ran = false;
+    {
+        CallerThread caller(load);
+        readHeld = read.Entered.wait_for(kResultTimeout) == std::future_status::ready;
+        StopOnAThread stop(load.Service);
+        failedDuringTheRead = AwaitAtLeast(*load.Failures, 1);
+        returnedDuringTheRead = stop.Returned.wait_for(std::chrono::milliseconds(100)) == std::future_status::ready;
+        read.Release();
+        returnedAfterTheRead = stop.Returned.wait_for(kResultTimeout) == std::future_status::ready;
+        ran = caller.Ran.get();
+    }
+    EXPECT_TRUE(readHeld) << "the caller never read the file";
+    EXPECT_TRUE(failedDuringTheRead) << "Stop did not take the load back";
+    EXPECT_FALSE(returnedDuringTheRead) << "Stop returned while the caller used the read queue";
+    EXPECT_TRUE(returnedAfterTheRead) << "Stop did not return after the read";
+    EXPECT_TRUE(ran) << "the caller did not report the load as resolved";
+    EXPECT_EQ(load.Failures->load(), 1);
+    EXPECT_EQ(load.Decodes->load(), 0) << "a load decoded on a stopped service";
+}
+
+// A caller that waits for a step returns when the step fails its load, before OnFailure ends: a callback of the
+// owner can wait for a lock that the caller holds.
+TEST_F(AssetIOServiceTest, ACallerDoesNotWaitForTheFailureCallbackOfAStep)
+{
+    TakenLoad load;
+    Hold step;
+    Hold failure;
+    AssetIOService::ReadRequest request = load.Request(testDir / "step_fails.bin");
+    request.NextLoadStep = [block = step.Blocker()](AssetLoadState&) -> AssetLoadStep
+    {
+        block();
+        throw std::runtime_error("the step fails");
+    };
+    request.OnFailure = [failures = load.Failures, block = failure.Blocker()](const String&)
+    {
+        failures->fetch_add(1);
+        block();
+    };
+    load.Service.SubmitRead(std::move(request));
+    ASSERT_EQ(step.Entered.wait_for(kResultTimeout), std::future_status::ready) << "the step never ran";
+
+    std::future_status duringOnFailure = std::future_status::timeout;
+    bool ran = true;
+    {
+        CallerThread caller(load);
+        EXPECT_EQ(caller.Ran.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout)
+            << "the caller left a load whose step runs";
+        step.Release();
+        EXPECT_EQ(failure.Entered.wait_for(kResultTimeout), std::future_status::ready) << "the load did not fail";
+        duringOnFailure = caller.Ran.wait_for(kResultTimeout);
+        failure.Release();
+        // A caller that missed the failure stays in its wait until the service changes: other loads wake it, so the
+        // test fails and does not hang.
+        while (caller.Ran.wait_for(std::chrono::milliseconds(100)) != std::future_status::ready)
+        {
+            AssetIOService::ReadRequest other = load.Request(testDir / "wakes_the_caller.bin");
+            other.CancelRequested = nullptr;
+            load.Service.SubmitRead(std::move(other));
+        }
+        ran = caller.Ran.get();
+    }
+    EXPECT_EQ(duringOnFailure, std::future_status::ready) << "the caller waited for OnFailure to end";
+    EXPECT_FALSE(ran);
+    EXPECT_EQ(load.Failures->load(), 1);
+}
+
+// A decode that throws fails its load once with the reason and gives its slot back.
+TEST_F(AssetIOServiceTest, ADecodeThatThrowsFailsTheLoadOnce)
+{
+    CapturedRead capture;
+    const auto path = testDir / "decode_throws.bin";
+    WriteFile(path, "throws");
+    auto request = MakeCapturedRequest(MakeMetadata(path, 6), capture);
+    request.ProcessData = [](ByteBuffer) -> SharedPtr<Asset> { throw std::runtime_error("the bytes are bad"); };
+    auto decoded = std::make_shared<std::atomic<int>>(0);
+    request.OnDecoded = [decoded](const SharedPtr<Asset>&) { decoded->fetch_add(1); };
+    service->SubmitRead(std::move(request));
+
+    ASSERT_EQ(capture.Failure.wait_for(kResultTimeout), std::future_status::ready);
+    EXPECT_NE(capture.Failure.get().find("the bytes are bad"), String::npos);
+    EXPECT_EQ(AwaitFreeDecodeSlots(), service->GetDecodeGate()->MaxWorkers()) << "a slot was not given back";
+    EXPECT_EQ(capture.FailureCount->load(), 1);
+    EXPECT_EQ(decoded->load(), 0) << "OnDecoded ran for a decode that threw";
 }
 
 TEST_F(AssetIOServiceTest, EmptyFileGetsOneRetryTickBeforeFailing)
 {
-    // Opened-mid-write tolerance: a truncate-then-write save can be observed
-    // as an opened-but-empty file. The read gives the writer one retry tick
-    // (10ms) before failing; content arriving within the tick is returned.
+    // A save that truncates, then writes, can show an empty file. The read gives the writer one retry tick before
+    // it fails; content that arrives before the retry is returned. The test writes the content after the first try
+    // read the empty file and before the retry, so a busy machine cannot move the write past the tick.
     const std::string content = "written after the empty observation";
     const auto path = testDir / "empty_then_written.txt";
     WriteFile(path, ""); // exists but empty (mid-write observation)
 
+    Hold firstTryRead;
+    auto firstTryWasEmpty = std::make_shared<std::atomic<bool>>(false);
+    readQueue->SetAfterReadHookForTests(
+        [firstTryWasEmpty, block = firstTryRead.Blocker(), tries = std::make_shared<std::atomic<int>>(0)](
+            const FileSystem::FileRead& read, const FileSystem::FileReadResult& result)
+        {
+            if (read.Path->filename() != "empty_then_written.txt" || tries->fetch_add(1) != 0)
+                return;
+            firstTryWasEmpty->store(result.Status == FileSystem::FileReadStatus::Complete && result.Bytes.Size() == 0);
+            block();
+        });
+
     CapturedRead capture;
     service->SubmitRead(MakeCapturedRequest(MakeMetadata(path, content.size()), capture));
+    ASSERT_EQ(firstTryRead.Entered.wait_for(kResultTimeout), std::future_status::ready) << "the read never started";
+    EXPECT_TRUE(firstTryWasEmpty->load()) << "the first try did not read the empty file";
 
-    // Write-temp-then-rename immediately: if the reader already observed the
-    // empty file, the retry tick picks the content up; if it has not claimed
-    // yet, the first read simply succeeds. Atomic rename avoids a partial-
-    // content observation (which would trip the size-mismatch check instead).
+    // Atomic rename avoids a partial-content observation (which would trip the size-mismatch check instead).
     const auto tmpPath = testDir / "empty_then_written.txt.tmp";
     WriteFile(tmpPath, content);
     std::filesystem::rename(tmpPath, path);
+    firstTryRead.Release();
 
     if (capture.Bytes.wait_for(kResultTimeout) != std::future_status::ready)
     {
@@ -1979,8 +2499,8 @@ int NormalJobsStartedBeforeTheDecode(AssetLoadPriority priority, const std::file
     service.Start(reads);
     std::atomic<int> normalQueued{0};
     std::atomic<int> normalStarted{0};
-    std::atomic<int> queuedAtSubmit{-1};
-    std::atomic<int> startedAtSubmit{-1};
+    std::atomic<int> queuedAtStep{-1};
+    std::atomic<int> startedAtStep{-1};
     std::atomic<int> startedBeforeDecode{-1};
 
     const std::string content = "decode lane";
@@ -1989,11 +2509,16 @@ int NormalJobsStartedBeforeTheDecode(AssetLoadPriority priority, const std::file
     AssetIOService::ReadRequest request;
     request.AssetGuid = GameEngine::GUID::Generate();
     request.Metadata = MakeMetadata(path, content.size());
-    request.Priority = priority;
-    request.NextLoadStep = [&pool, &normalQueued, &normalStarted](AssetLoadState& state) -> AssetLoadStep
+    request.Priority = std::make_shared<std::atomic<AssetLoadPriority>>(priority);
+    // The step holds the one worker until it has queued the decode.
+    request.NextLoadStep = [&](AssetLoadState& state) -> AssetLoadStep
     {
         if (state.AssetBytes.has_value())
+        {
             QueueNormalJobs(pool, normalQueued, normalStarted);
+            queuedAtStep.store(normalQueued.load());
+            startedAtStep.store(normalStarted.load());
+        }
         return ReadTheAssetThenDecode(state);
     };
     request.ProcessData = [&normalStarted, &startedBeforeDecode](ByteBuffer) -> SharedPtr<Asset>
@@ -2001,17 +2526,12 @@ int NormalJobsStartedBeforeTheDecode(AssetLoadPriority priority, const std::file
         startedBeforeDecode.store(normalStarted.load());
         return SharedPtr<Asset>{};
     };
-    request.OnSubmitted = [&](const JobSystem::TaskHandle&)
-    {
-        queuedAtSubmit.store(normalQueued.load());
-        startedAtSubmit.store(normalStarted.load());
-    };
     service.SubmitRead(std::move(request));
     EXPECT_TRUE(Tests::WaitUntil(
         [&] { return startedBeforeDecode.load() >= 0 && normalStarted.load() == kQueuedNormalJobs; }, kResultTimeout))
         << "the decode or the queued Normal jobs never ran";
-    EXPECT_EQ(queuedAtSubmit.load(), kQueuedNormalJobs) << "the Normal jobs were not all queued before the decode";
-    EXPECT_EQ(startedAtSubmit.load(), 0) << "a Normal job started before the decode was queued";
+    EXPECT_EQ(queuedAtStep.load(), kQueuedNormalJobs) << "the Normal jobs were not all queued before the decode";
+    EXPECT_EQ(startedAtStep.load(), 0) << "a Normal job started before the decode was queued";
     service.Stop();
     pool.Shutdown();
     return startedBeforeDecode.load();
@@ -2037,7 +2557,7 @@ int NormalJobsStartedBeforeTheFirstStep(AssetLoadPriority priority, const std::f
         AssetIOService::ReadRequest request;
         request.AssetGuid = GameEngine::GUID::Generate();
         request.Metadata = MakeMetadata(path, content.size());
-        request.Priority = priority;
+        request.Priority = std::make_shared<std::atomic<AssetLoadPriority>>(priority);
         request.NextLoadStep = [&normalStarted, &startedBeforeStep](AssetLoadState& state) -> AssetLoadStep
         {
             if (!state.AssetBytes.has_value())
@@ -2077,7 +2597,7 @@ LanePushes LanePushesOfOneLoad(AssetLoadPriority priority, const std::filesystem
     AssetIOService::ReadRequest request;
     request.AssetGuid = GameEngine::GUID::Generate();
     request.Metadata = MakeMetadata(path, content.size());
-    request.Priority = priority;
+    request.Priority = std::make_shared<std::atomic<AssetLoadPriority>>(priority);
     request.ProcessData = [&decoded](ByteBuffer) -> SharedPtr<Asset>
     {
         decoded.store(true);
@@ -2146,6 +2666,39 @@ TEST(AssetIOServiceReadLane, ALoadSomethingWaitsOnPutsEveryJobInTheAwaitedLane)
     EXPECT_EQ(pushes.Awaited, 3u);
     EXPECT_EQ(pushes.Normal, 0u);
     EXPECT_EQ(pushes.Background, 0u);
+    std::filesystem::remove_all(testDir);
+}
+
+// A load that is raised while it waits for a decode slot puts every job in the Awaited lane. The load that has the
+// slot puts its three into the Background lane.
+TEST(AssetIOServiceReadLane, ALoadRaisedInTheQueuePutsEveryJobInTheAwaitedLane)
+{
+    const auto testDir = TestUtils::MakeUniqueTempDirectory("asset_io_lane_test");
+    std::filesystem::create_directories(testDir);
+    {
+        TakenLoad load;
+        std::optional<Tests::HeldWorkers> workers(std::in_place, load.Pool);
+        const auto before = load.Pool.GetStatistics();
+        AssetIOService::ReadRequest first = load.Request(testDir / "has_the_slot.bin");
+        first.CancelRequested = nullptr;
+        load.Service.SubmitRead(std::move(first));
+        const auto priority = std::make_shared<std::atomic<AssetLoadPriority>>(AssetLoadPriority::Low);
+        AssetIOService::ReadRequest raised = load.Request(testDir / "raised.bin");
+        raised.Priority = priority;
+        load.Service.SubmitRead(std::move(raised));
+        ASSERT_EQ(load.Service.GetQueuedReadCount(), 1u) << "the second load has a slot";
+
+        priority->store(AssetLoadPriority::Awaited);
+        load.Service.RequeueRaisedLoad(load.Flag);
+        EXPECT_EQ(load.Service.GetQueuedReadCount(), 1u) << "the raise lost the request or queued it twice";
+        workers.reset();
+        EXPECT_TRUE(Tests::WaitUntil([&load] { return load.Decodes->load() == 2; }, kResultTimeout));
+        const auto after = load.Pool.GetStatistics();
+        EXPECT_EQ(after.AwaitedPushes - before.AwaitedPushes, 3u);
+        EXPECT_EQ(after.GlobalPushes - before.GlobalPushes, 0u);
+        EXPECT_EQ(after.BackgroundPushes - before.BackgroundPushes, 3u);
+        EXPECT_EQ(load.Failures->load(), 0);
+    }
     std::filesystem::remove_all(testDir);
 }
 

@@ -1,0 +1,25 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "Water/water_optics.glsl"
+
+// Evaluates the glow of the water's underside seen from below (WaterUndersideGlow) for each case the test gives,
+// one case per three rows.
+layout(local_size_x = 1) in;
+layout(std430, set = 0, binding = 0) writeonly buffer UndersideGlowProbeResult
+{
+    vec4 results[]; // rgb = the glow
+};
+layout(std430, set = 0, binding = 1) readonly buffer UndersideGlowProbeInput
+{
+    vec4 rows[]; // per case: rgb = the shallow tint, a = the window; rgb = the sun's hue; rgb = the sky's light
+};
+
+void main()
+{
+    for (int i = 0; i < results.length(); ++i)
+    {
+        vec4 tint = rows[i * 3];
+        results[i] = vec4(WaterUndersideGlow(tint.rgb, rows[i * 3 + 1].rgb, tint.a, rows[i * 3 + 2].rgb), 0.0);
+    }
+}

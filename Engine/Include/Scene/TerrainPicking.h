@@ -7,6 +7,7 @@
 #include "Mathematics/Vector3F64.h"
 #include "Mathematics/WorldPosition.h"
 #include "Mathematics/WorldRay.h"
+#include "Scene/SceneRaycast.h"
 #include "Types/Types.h"
 
 #include <algorithm>
@@ -22,13 +23,13 @@ namespace GameEngine::Scene
 struct TerrainPickHit
 {
     GameEngine::ECS::EntityHandle Entity{};
-    // The hit in world meters. On a planar terrain it is the ray's origin plus the march's offset,
+    // The hit in world meters. On a planar terrain it is the ray's origin plus the hit's offset,
     // added in double. On a planet it is the planet's center plus the offset solved in double.
     Mathematics::WorldPosition    Point{};
     Mathematics::Vector3          WorldNormal{};
     // The distance along the ray, in units of the direction's length, measured from the ray's exact origin.
     float32                       Distance = 0.0f;
-    // The height came from a page coarser than the finest: the finest page there was not on the CPU.
+    // The height or the normal came from a page coarser than the finest: a finest page there was not on the CPU.
     bool                          CoarseHeight = false;
 };
 
@@ -38,9 +39,36 @@ struct TerrainPickHit
 inline constexpr uint32 kTerrainMarchSteps = 512u;
 inline constexpr uint32 kTerrainMarchRefineIters = 8u;
 
-// Marches a heightfield inside its AABB and returns the first surface crossing: `outT` in the ray's own
-// parameter units (the direction need not be unit), at most `tMax`, and `outPos`. The ray, the AABB, `outPos`
-// and sampleHeight(x, z, outY) are in one frame; sampleHeight is false where the terrain has no height.
+namespace Detail
+{
+// The first t of [tEnter, tExit] where a vertical ray is at or below the ground: `tEnter` when it starts there,
+// up or down, else the crossing of a ray that comes down. One height answers for the whole ray, so the crossing
+// is exact.
+template <typename SampleHeightFn>
+inline bool IntersectGroundUnderVerticalRay(const Mathematics::Ray3D& ray, float32 tEnter, float32 tExit,
+                                            SampleHeightFn& sampleHeight, float32& outT, Mathematics::Vector3& outPos)
+{
+    float32 groundY = 0.0f;
+    if (!sampleHeight(ray.origin.x, ray.origin.z, groundY))
+        return false;
+    float32 t = tEnter;
+    if (ray.origin.y + ray.direction.y * tEnter > groundY)
+    {
+        if (!(ray.direction.y < 0.0f))
+            return false;
+        t = (groundY - ray.origin.y) / ray.direction.y;
+        if (t > tExit)
+            return false;
+    }
+    outT = t;
+    outPos = ray.origin + ray.direction * t;
+    return true;
+}
+} // namespace Detail
+
+// Finds the first crossing of a heightfield inside its AABB: `outT` in the ray's own units, at most `tMax`, and
+// `outPos`. A vertical ray reads the one height under it, any other ray marches. The ray, the AABB, `outPos` and
+// sampleHeight(x, z, outY) are in one frame; sampleHeight is false where the terrain has no height.
 template <typename SampleHeightFn>
 inline bool MarchTerrainSurface(const Mathematics::Ray3D& ray,
                                 const Mathematics::Vector3& aabbMin,
@@ -69,6 +97,10 @@ inline bool MarchTerrainSurface(const Mathematics::Ray3D& ray,
     }
     if (tEnter > tExit)
         return false; // ray misses the terrain's bounding box entirely
+
+    // Only exact zeros count as vertical: a slope of any size moves the ray over ground of other heights.
+    if (ray.direction.x == 0.0f && ray.direction.z == 0.0f)
+        return Detail::IntersectGroundUnderVerticalRay(ray, tEnter, tExit, sampleHeight, outT, outPos);
 
     const float32 span = tExit - tEnter;
     const float32 stepSize = span / static_cast<float32>(kTerrainMarchSteps);
@@ -256,12 +288,13 @@ struct DrawnPlanetHeight
     float32 operator()(float32 dx, float32 dy, float32 dz);
 };
 
-// Casts `ray` at the terrain and returns the closest hit within `maxDistance`. A planar terrain is marched
-// in the frame of the ray's exact origin. A planet is solved in the frame of its center against the
-// displaced sphere it draws, never against its residual heightfield, which is not drawn.
+// Casts `ray` at the terrain and returns the closest hit within `maxDistance`. A planar terrain is tested in the frame
+// of the ray's exact origin; `heights` is what a planar hit on a coarse height page does. A planet is solved in the
+// frame of its center against the displaced sphere it draws, never against its residual heightfield.
 bool RaycastTerrain(const Mathematics::WorldRay& ray,
                     GameEngine::ECS::World& world,
                     float32 maxDistance,
+                    TerrainPickHeights heights,
                     TerrainPickHit& outHit);
 
 }

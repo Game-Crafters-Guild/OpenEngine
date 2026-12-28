@@ -1142,10 +1142,9 @@ std::vector<CenterSample> GradeRamp(float32 degrees, float32 run, uint32 sampleC
 
 } // namespace
 
-// Racking is a her-ruled behaviour: a racked span follows the grade it climbs,
-// however steep. These two are the guard against a degeneracy escape quietly
-// becoming a style limit — the same regression a 35-degree threshold produced,
-// where a 45-degree run went level with its ends 0.83 m off both post bases.
+// A racked span follows the grade it climbs, however steep. These two are the
+// guard against a degeneracy escape quietly becoming a style limit: with a
+// 35-degree threshold a 45-degree run goes level, its ends 0.83 m off both post bases.
 TEST(FenceLayout, RackedSpansStillFollowSteepGradesAndJoinTheirPosts)
 {
     const FencePieceBounds piece = PanelPiece();
@@ -2209,7 +2208,7 @@ FenceLayoutResult FixtureUnsatisfiableStretch(uint32 arms)
 // A level arc of `radius` metres turning `degrees` toward +X from the origin,
 // heading +Z, sampled every `step` metres of arc. Chords of a curve are shorter
 // than the arc they cut, so a fill of whole walls closes each run at a stretch
-// other than 1 — the geometry the owner's castle wall is built on.
+// other than 1 — the geometry of a curved castle wall.
 std::vector<CenterSample> LevelArc(float32 radius, float32 degrees, float32 step)
 {
     const float32 arc = radius * degrees * Mathematics::Pi / 180.0f;

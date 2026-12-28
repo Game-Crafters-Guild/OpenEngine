@@ -44,14 +44,14 @@ TEST(MeshLODGeometry, KeepsReferenceCenterAndShrinksWhenLowerGeometryChanges) {
 
 TEST(MeshLODGeometry, IndexOnlyAndBeyondCapacityBlocksDoNotGrowBounds) {
     Mesh m = BoundsMesh();
-    for (uint32 i = 1; i < MeshLODConfig::kMaxLODs; ++i) {
+    for (uint32 i = 1; i < MeshLODConfig::kMaxChainLODs; ++i) {
         m.ExtraLODs.push_back({0, 1, 2});
         m.ExtraLODVertices.emplace_back();
     }
     AddOwn(m, 900.0f);
     m.ExtraLODVertices.back()[0].Position[0] = std::numeric_limits<float>::quiet_NaN();
     const auto g = ResolveMeshLODGeometry(m);
-    EXPECT_EQ(g.LevelCount, MeshLODConfig::kMaxLODs);
+    EXPECT_EQ(g.LevelCount, MeshLODConfig::kMaxChainLODs);
     EXPECT_EQ(g.Issue, MeshLODGeometryIssue::None);
     EXPECT_FLOAT_EQ(g.Bounds.halfExtents.x, 2.0f);
 }
@@ -120,7 +120,7 @@ TEST(MeshLODGeometry, EmptyBaseIndicesCannotAdmitLowerOnlyGeometry) {
     ModelAsset model(GUID::Generate(), "empty-base.fbx");
     m.AuthoredLODs = true;
     model.SetMeshesForTest({m});
-    model.GenerateLODs(MeshLODConfig{}, false);
+    model.GenerateLODs(MeshLODConfig{});
     float minimum[3], maximum[3]; model.GetBoundingBox(minimum, maximum);
     EXPECT_FLOAT_EQ(minimum[0], 0.0f);
     EXPECT_FLOAT_EQ(maximum[0], 0.0f);

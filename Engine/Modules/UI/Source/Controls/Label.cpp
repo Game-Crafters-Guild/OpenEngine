@@ -5,7 +5,7 @@
 namespace GameEngine
 {
 
-void Label::SetText(const std::string& t)
+void Label::SetText(std::string_view t)
 {
     if (m_Text == t)
         return;

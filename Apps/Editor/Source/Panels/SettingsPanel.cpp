@@ -1,4 +1,6 @@
 #include "Panels/SettingsPanel.h"
+#include "Panels/SettingsDialogs/SettingsImportModal.h"
+#include "Panels/SettingsDialogs/ShortcutConflictModal.h"
 #include "Editor/Settings/SettingsTreeDataProvider.h"
 #include "Mathematics/Interpolation.h"
 #include "Platform/SystemMetrics.h"
@@ -7,7 +9,6 @@
 #include "Panels/HierarchyPanel.h"
 #include "EditorApplication/EditorApplication.h"
 #include "EditorContext.h"
-#include "Editor/Assets/AssetRelativePath.h"
 #include "Editor/Settings/BuildFolderDefaults.h"
 #include "Editor/Shortcuts/EditorShortcuts.h"
 #include "Editor/Settings/EditorSettingsRegistry.h"
@@ -39,6 +40,7 @@
 #include <cstring>
 #include <cmath>
 #include <filesystem>
+#include <format>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -47,15 +49,18 @@
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 
 #include "Core/Engine.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Logger/Logger.h"
 #include "Editor/Settings/BuildSettingsStore.h"
 #include "Editor/Settings/CurveEditorSettings.h"
+#include "Editor/Settings/SettingsFiles.h"
 #include "Editor/Settings/SettingsStore.h"
 #include "Editor/Settings/SettingsSectionBreak.h"
 #include "Editor/Settings/SettingsTextFieldRow.h"
+#include "Editor/Settings/UserSettingsFile.h"
 #include "Editor/Vcs/EditorVcsProviderRegistry.h"
 #include "VCSIntegration/IVCSIntegration.h"
 #include "Types/StringId.h"
@@ -64,6 +69,7 @@
 #include "Input/InputSystem.h"
 #include "EditorInputActions.h"
 #include "Assets/AssetManager.h"
+#include "Assets/AssetPathKey.h"
 #include "Assets/MeshLODGenerator.h"
 #include "UI/EditorTags.h"
 #include "UI/EditorUIFontSettings.h"
@@ -77,6 +83,7 @@
 #include "AssetCore/AssetTypes.h"
 #include "Thumbnails/ModelThumbnail/ModelThumbnailHandler.h"
 #include "Platform/Display.h"
+#include "Platform/KeyStroke.h"
 #include "Platform/Window.h"
 #include "Rendering/Core/Device.h"
 #include "UI/Controls/CurveField.h"
@@ -191,7 +198,6 @@ namespace
 // Settings colours are SDR: the picker's HDR intensity multiplier stays at 1.
 static constexpr float kSettingsColorIntensity = 1.0f;
 
-using Editor::TryMakeAssetRelativePathString;
 
 std::string FormatPxValue(float px)
 {
@@ -223,13 +229,13 @@ void AddDoubleClickReset(Label* label, std::function<void()> onReset)
 }
 
 EditorContext* g_SettingsUndoContext = nullptr;
-std::weak_ptr<bool> g_SettingsPanelLifetime;
+std::function<void()> g_RefreshSettingsPage;
 
-bool IsSettingsPanelAlive()
+struct SettingsLabelDrag
 {
-    auto alive = g_SettingsPanelLifetime.lock();
-    return alive && *alive;
-}
+    std::string UndoName;
+    bool Previewed = false;
+};
 
 class SettingsValueCommand final : public Editor::IEditorCommand
 {
@@ -306,17 +312,21 @@ void WireSettingsFloatLabelDrag(EditorContext* context,
         };
     }
 
+    field->SetValueRange(minValue, maxValue);
     auto lastCommitted = std::make_shared<float>(normalize(field->GetValue()));
-    auto undoName = std::make_shared<std::string>(actionName ? actionName : "Change Setting");
+    auto drag = std::make_shared<SettingsLabelDrag>();
+    drag->UndoName = actionName ? actionName : "Change Setting";
     field->SetValue(*lastCommitted);
 
-    auto preview = [field, normalize, applyValue]() {
+    auto preview = [field, normalize, applyValue, drag]() {
+        drag->Previewed = true;
         const float value = normalize(field->GetValue());
         field->SetValue(value);
         applyValue(value);
     };
 
-    auto commit = [context, field, undoName, normalize, applyValue, lastCommitted]() {
+    auto commit = [context, field, drag, normalize, applyValue, lastCommitted]() {
+        drag->Previewed = false;
         const float before = *lastCommitted;
         const float after = normalize(field->GetValue());
         field->SetValue(after);
@@ -325,17 +335,26 @@ void WireSettingsFloatLabelDrag(EditorContext* context,
 
         CommitSettingsFloatUndo(
             context,
-            undoName->c_str(),
+            drag->UndoName.c_str(),
             before,
             after,
-            [applyValue, normalize, lastCommitted](float value) {
+            [weakField = UIElement::MakeWeakRef(field), refresh = g_RefreshSettingsPage,
+             applyValue, normalize, lastCommitted](float value) {
                 const float normalized = normalize(value);
+                if (auto* liveField = weakField.Get())
+                    liveField->SetValueWithoutNotify(normalized);
                 applyValue(normalized);
                 *lastCommitted = normalized;
+                if (!weakField.Get() && refresh)
+                    refresh();
             });
     };
 
-    field->SetOnValueChanging([preview](const float&) { preview(); });
+    // Only a label drag writes previews to storage. Escape during typing must leave it untouched.
+    field->SetOnCancel([drag, applyValue, lastCommitted]() {
+        if (std::exchange(drag->Previewed, false))
+            applyValue(*lastCommitted);
+    });
     field->SetOnValueChanged([commit](const float&) { commit(); });
 
     InspectorDrag::SetupLabelDragFloat(
@@ -368,17 +387,21 @@ void WireSettingsIntLabelDrag(EditorContext* context,
         };
     }
 
+    field->SetRange(minValue, maxValue);
     auto lastCommitted = std::make_shared<int>(normalize(field->GetValue()));
-    auto undoName = std::make_shared<std::string>(actionName ? actionName : "Change Setting");
+    auto drag = std::make_shared<SettingsLabelDrag>();
+    drag->UndoName = actionName ? actionName : "Change Setting";
     field->SetValue(*lastCommitted);
 
-    auto preview = [field, normalize, applyValue]() {
+    auto preview = [field, normalize, applyValue, drag]() {
+        drag->Previewed = true;
         const int value = normalize(field->GetValue());
         field->SetValue(value);
         applyValue(value);
     };
 
-    auto commit = [context, field, undoName, normalize, applyValue, lastCommitted]() {
+    auto commit = [context, field, drag, normalize, applyValue, lastCommitted]() {
+        drag->Previewed = false;
         const int before = *lastCommitted;
         const int after = normalize(field->GetValue());
         field->SetValue(after);
@@ -387,17 +410,26 @@ void WireSettingsIntLabelDrag(EditorContext* context,
 
         CommitSettingsIntUndo(
             context,
-            undoName->c_str(),
+            drag->UndoName.c_str(),
             before,
             after,
-            [applyValue, normalize, lastCommitted](int value) {
+            [weakField = UIElement::MakeWeakRef(field), refresh = g_RefreshSettingsPage,
+             applyValue, normalize, lastCommitted](int value) {
                 const int normalized = normalize(value);
+                if (auto* liveField = weakField.Get())
+                    liveField->SetValueWithoutNotify(normalized);
                 applyValue(normalized);
                 *lastCommitted = normalized;
+                if (!weakField.Get() && refresh)
+                    refresh();
             });
     };
 
-    field->SetOnValueChanging([preview](const int&) { preview(); });
+    // Only a label drag writes previews to storage. Escape during typing must leave it untouched.
+    field->SetOnCancel([drag, applyValue, lastCommitted]() {
+        if (std::exchange(drag->Previewed, false))
+            applyValue(*lastCommitted);
+    });
     field->SetOnValueChanged([commit](const int&) { commit(); });
 
     InspectorDrag::SetupLabelDragInt(
@@ -680,10 +712,13 @@ struct SettingsSliderRow
 // Creates a settings row with slider and editable value on the right; double-click label resets to default
 SettingsSliderRow CreateSettingsSliderRow(
     const SettingsSliderConfig& config,
-    ScrollView* contentBody)
+    UIElement* parent)
 {
+    if (!parent)
+        return {};
+
     SettingsSliderRow result;
-    
+
     auto section = std::make_unique<UIElement>();
     section->AddClass("settings-row");
     result.section = section.get();
@@ -721,10 +756,11 @@ SettingsSliderRow CreateSettingsSliderRow(
             currentValue = static_cast<float>(stored);
     }
     currentValue = std::clamp(currentValue, config.minValue, config.maxValue);
-    
+
     slider->SetValue(currentValue);
+    valueField->SetValueRange(config.minValue, config.maxValue);
     valueField->SetValue(currentValue);
-    
+
     // Seed live state from the stored value. Opening a page is not an edit, so
     // a row that persists inside onValueChanged routes its apply through
     // onSeed and is never asked to write here.
@@ -755,16 +791,20 @@ SettingsSliderRow CreateSettingsSliderRow(
         }
     };
 
-    auto applyCommittedValue = [sliderPtr, valueFieldPtr, onChanged, persistValue, minVal, maxVal](float value) {
+    // An Undo can outlive the page that contained the row.
+    auto applyCommittedValue = [weakSlider = UIElement::MakeWeakRef(sliderPtr),
+                                weakField = UIElement::MakeWeakRef(valueFieldPtr),
+                                refresh = g_RefreshSettingsPage, onChanged, persistValue, minVal, maxVal](float value) {
         const float clamped = std::clamp(value, minVal, maxVal);
-        if (IsSettingsPanelAlive())
-        {
-            sliderPtr->SetValue(clamped);
-            valueFieldPtr->SetValue(clamped);
-        }
+        if (auto* liveSlider = weakSlider.Get())
+            liveSlider->SetValueWithoutNotify(clamped);
+        if (auto* liveField = weakField.Get())
+            liveField->SetValueWithoutNotify(clamped);
         if (onChanged)
             onChanged(clamped);
         persistValue(clamped);
+        if (!weakField.Get() && refresh)
+            refresh();
         return clamped;
     };
 
@@ -772,12 +812,21 @@ SettingsSliderRow CreateSettingsSliderRow(
     // live callback runs per drag tick; onValueChanged is reserved for commit
     // (release/field entry), so persistence and undo work cannot stall the thumb.
     slider->SetOnValueChanging([valueFieldPtr, onChanging](const float& value) {
-        valueFieldPtr->SetValue(value);
+        valueFieldPtr->SetValueWithoutNotify(value);
         if (onChanging)
             onChanging(value);
     });
-    
-    slider->SetOnValueChanged([applyCommittedValue, lastCommitted, undoName](const float& value) {
+
+    // The slider can call a persisting setter while dragged. Moving its thumb
+    // for typed input must not submit the edit or create an Undo step.
+    valueField->SetOnValueChanging([sliderPtr](const float& value) {
+        sliderPtr->SetValueWithoutNotify(value);
+    });
+    valueField->SetOnCancel([sliderPtr, valueFieldPtr]() {
+        sliderPtr->SetValueWithoutNotify(valueFieldPtr->GetValue());
+    });
+
+    auto commit = [applyCommittedValue, lastCommitted, undoName](const float& value) {
         const float before = *lastCommitted;
         const float after = applyCommittedValue(value);
         *lastCommitted = after;
@@ -789,29 +838,9 @@ SettingsSliderRow CreateSettingsSliderRow(
             [applyCommittedValue, lastCommitted](float undoValue) {
                 *lastCommitted = applyCommittedValue(undoValue);
             });
-    });
-
-    // Editable field -> slider (live: move the slider visually as the user
-    // types, without committing to preferences or firing onChanged)
-    valueField->SetOnValueChanging([sliderPtr, minVal, maxVal](const float& value) {
-        float clamped = std::max(minVal, std::min(maxVal, value));
-        sliderPtr->SetValue(clamped);
-    });
-
-    // Editable field -> slider (on commit: parse, clamp, apply, save)
-    valueField->SetOnValueChanged([applyCommittedValue, lastCommitted, undoName](const float& value) {
-        const float before = *lastCommitted;
-        const float after = applyCommittedValue(value);
-        *lastCommitted = after;
-        CommitSettingsFloatUndo(
-            g_SettingsUndoContext,
-            undoName.c_str(),
-            before,
-            after,
-            [applyCommittedValue, lastCommitted](float undoValue) {
-                *lastCommitted = applyCommittedValue(undoValue);
-            });
-    });
+    };
+    slider->SetOnValueChanged(commit);
+    valueField->SetOnValueChanged(commit);
 
     InspectorDrag::SetupLabelDragSlider(labelPtr, sliderPtr, nullptr, nullptr, defaultVal);
 
@@ -819,151 +848,15 @@ SettingsSliderRow CreateSettingsSliderRow(
     section->AddChild(std::move(label));
     section->AddChild(std::move(slider));
     section->AddChild(std::move(valueField));
-    
-    if (contentBody)
-        contentBody->AddContent(std::move(section));
-    
+
+    parent->AddChild(std::move(section));
+
     return result;
 }
 
-// Overload for UIElement parent (uses AddChild instead of AddContent)
-SettingsSliderRow CreateSettingsSliderRow(
-    const SettingsSliderConfig& config,
-    UIElement* parent)
+SettingsSliderRow CreateSettingsSliderRow(const SettingsSliderConfig& config, ScrollView* contentBody)
 {
-    SettingsSliderRow result;
-    
-    auto section = std::make_unique<UIElement>();
-    section->AddClass("settings-row");
-    result.section = section.get();
-
-    auto label = std::make_unique<Label>();
-    label->SetText(config.labelText);
-    if (!config.tooltip.empty())
-        label->SetTooltip(config.tooltip);
-    label->AddClass("settings-row-label");
-    Label* labelPtr = label.get();
-
-    auto slider = std::make_unique<Slider>();
-    result.slider = slider.get();
-    slider->AddClass("settings-row-slider");
-    slider->SetTrackPaddingPx(0.0f);
-    slider->SetShowValueBubble(true);
-    slider->SetMin(config.minValue);
-    slider->SetMax(config.maxValue);
-    slider->SetStep(config.step);
-
-    auto valueField = std::make_unique<FloatField>();
-    result.valueField = valueField.get();
-    valueField->AddClass("settings-row-value");
-    InspectorDrag::ApplySliderFloatValueFieldStyle(valueField.get());
-
-    // Load from preferences or use default
-    float currentValue = config.initialValue.value_or(config.defaultValue);
-    if (!config.prefKey.empty())
-    {
-        auto prefs = Editor::OpenEditorPreferences();
-        std::string err;
-        prefs.Load(&err);
-        double stored = currentValue;
-        if (prefs.TryGetDouble(config.prefKey, stored))
-            currentValue = static_cast<float>(stored);
-    }
-    currentValue = std::clamp(currentValue, config.minValue, config.maxValue);
-    
-    slider->SetValue(currentValue);
-    valueField->SetValue(currentValue);
-    
-    // Seed live state from the stored value; see the ScrollView overload above.
-    if (config.onSeed)
-        config.onSeed(currentValue);
-    else if (config.onValueChanged)
-        config.onValueChanged(currentValue);
-
-    Slider* sliderPtr = slider.get();
-    FloatField* valueFieldPtr = valueField.get();
-    auto onChanging = config.onValueChanging;
-    auto onChanged = config.onValueChanged;
-    std::string prefKey = config.prefKey;
-    const float minVal = config.minValue;
-    const float maxVal = config.maxValue;
-    const float defaultVal = config.defaultValue;
-    const std::string undoName = "Change " + config.labelText;
-    auto lastCommitted = std::make_shared<float>(currentValue);
-
-    auto persistValue = [prefKey](float value) {
-        if (!prefKey.empty())
-        {
-            auto prefs = Editor::OpenEditorPreferences();
-            std::string err;
-            prefs.Load(&err);
-            prefs.SetDouble(prefKey, value);
-            prefs.Save(&err);
-        }
-    };
-
-    auto applyCommittedValue = [sliderPtr, valueFieldPtr, onChanged, persistValue, minVal, maxVal](float value) {
-        const float clamped = std::clamp(value, minVal, maxVal);
-        if (IsSettingsPanelAlive())
-        {
-            sliderPtr->SetValue(clamped);
-            valueFieldPtr->SetValue(clamped);
-        }
-        if (onChanged)
-            onChanged(clamped);
-        persistValue(clamped);
-        return clamped;
-    };
-
-    slider->SetOnValueChanging([valueFieldPtr, onChanging](const float& value) {
-        valueFieldPtr->SetValue(value);
-        if (onChanging)
-            onChanging(value);
-    });
-    
-    slider->SetOnValueChanged([applyCommittedValue, lastCommitted, undoName](const float& value) {
-        const float before = *lastCommitted;
-        const float after = applyCommittedValue(value);
-        *lastCommitted = after;
-        CommitSettingsFloatUndo(
-            g_SettingsUndoContext,
-            undoName.c_str(),
-            before,
-            after,
-            [applyCommittedValue, lastCommitted](float undoValue) {
-                *lastCommitted = applyCommittedValue(undoValue);
-            });
-    });
-
-    valueField->SetOnValueChanging([sliderPtr, minVal, maxVal](const float& value) {
-        float clamped = std::clamp(value, minVal, maxVal);
-        sliderPtr->SetValue(clamped);
-    });
-
-    valueField->SetOnValueChanged([applyCommittedValue, lastCommitted, undoName](const float& value) {
-        const float before = *lastCommitted;
-        const float after = applyCommittedValue(value);
-        *lastCommitted = after;
-        CommitSettingsFloatUndo(
-            g_SettingsUndoContext,
-            undoName.c_str(),
-            before,
-            after,
-            [applyCommittedValue, lastCommitted](float undoValue) {
-                *lastCommitted = applyCommittedValue(undoValue);
-            });
-    });
-
-    InspectorDrag::SetupLabelDragSlider(labelPtr, sliderPtr, nullptr, nullptr, defaultVal);
-
-    section->AddChild(std::move(label));
-    section->AddChild(std::move(slider));
-    section->AddChild(std::move(valueField));
-    
-    if (parent)
-        parent->AddChild(std::move(section));
-    
-    return result;
+    return CreateSettingsSliderRow(config, contentBody ? contentBody->GetViewport() : nullptr);
 }
 
 }
@@ -976,7 +869,6 @@ SettingsPanel::SettingsPanel()
     : DockPanel("Settings")
     , m_UIAccentColor(UI::AccentStyleHelper::kDefaultAccentColor)
 {
-    g_SettingsPanelLifetime = m_LifetimeToken;
     AddClass("settings-panel");
 
     // Create data providers
@@ -1007,6 +899,13 @@ SettingsPanel::SettingsPanel()
             SyncCameraSettingsControls();
         });
 
+    m_RepairedSubscription = Editor::SettingsFiles::Repaired().Subscribe(
+        [](const std::filesystem::path&)
+        {
+            if (g_RefreshSettingsPage)
+                g_RefreshSettingsPage();
+        });
+
     // Restore user-set vertical tree pane height (0 = auto-size to content).
     {
         auto prefs = Editor::OpenEditorPreferences();
@@ -1025,7 +924,10 @@ SettingsPanel::~SettingsPanel()
     if (m_LifetimeToken)
         *m_LifetimeToken = false;
     if (g_SettingsUndoContext == m_EditorContext)
+    {
         g_SettingsUndoContext = nullptr;
+        g_RefreshSettingsPage = {};
+    }
 
     // Ensure we don't leave stale pointers in the global registry when this panel is destroyed.
     if (m_SearchBar)
@@ -1174,6 +1076,13 @@ void SettingsPanel::CreateTreeView(UIElement* parent)
     m_TreeView->SetExpanded(static_cast<TreeId>(SettingsCategory::ProjectSettings), true);
     m_TreeView->SetExpanded(static_cast<TreeId>(SettingsCategory::UserSettings), true);
     m_TreeView->SetExpanded(static_cast<TreeId>(SettingsCategory::UI), true);
+    if (m_TreeDataProvider)
+    {
+        FlatSet<TreeId> current;
+        current.Insert(static_cast<TreeId>(m_CurrentCategory));
+        for (TreeId ancestor : m_TreeDataProvider->GetAncestorIdsToExpandForNodes(current))
+            m_TreeView->SetExpanded(ancestor, true);
+    }
     m_TreeView->RefreshFromProvider();
 
     // Forward arrow/page/home/end keys to the category tree from anywhere in the
@@ -2282,7 +2191,7 @@ void SettingsPanel::ApplySavedRowGapStyles(UIManager* ui)
 
     double indent = 0.0;
     double gap = 4.0;
-    double labelWidth = 37.0;
+    double labelWidth = InspectorUI::kDefaultInspectorLabelWidthPercent;
     prefs.TryGetDouble("ui.inspectorRowIndent", indent);
     prefs.TryGetDouble("ui.inspectorRowGap", gap);
     prefs.TryGetDouble("ui.inspectorLabelWidth", labelWidth);
@@ -2493,7 +2402,7 @@ void SettingsPanel::OnPostLayout()
             prefs.Load(&err);
             double indent = 0.0;
             double gap = 4.0;
-            double labelWidth = 37.0;
+            double labelWidth = InspectorUI::kDefaultInspectorLabelWidthPercent;
             prefs.TryGetDouble("ui.inspectorRowIndent", indent);
             prefs.TryGetDouble("ui.inspectorRowGap", gap);
             prefs.TryGetDouble("ui.inspectorLabelWidth", labelWidth);
@@ -2910,46 +2819,13 @@ void SettingsPanel::ClearContentPane()
 
 void SettingsPanel::RequestShowCategory(SettingsCategory category)
 {
-    // Expand parent(s) so the category row is visible in the tree
-    if (m_TreeView)
+    // Expand parent(s) so the category row is visible in the tree.
+    if (m_TreeView && m_TreeDataProvider)
     {
-        if (category == SettingsCategory::AudioSettings || category == SettingsCategory::Camera ||
-            category == SettingsCategory::Animation || category == SettingsCategory::Input ||
-            category == SettingsCategory::Physics ||
-            category == SettingsCategory::AssetImport ||
-            category == SettingsCategory::Rendering || category == SettingsCategory::HDROutput ||
-            category == SettingsCategory::Tags ||
-            category == SettingsCategory::VersionControl)
-        {
-            m_TreeView->SetExpanded(static_cast<TreeId>(SettingsCategory::ProjectSettings), true);
-        }
-        if (IsVcsProviderCategory(category))
-        {
-            m_TreeView->SetExpanded(static_cast<TreeId>(SettingsCategory::ProjectSettings), true);
-            m_TreeView->SetExpanded(static_cast<TreeId>(SettingsCategory::VersionControl), true);
-        }
-        if (const auto groupRoot = RegistryGroupRoot(category))
-        {
-            m_TreeView->SetExpanded(static_cast<TreeId>(*groupRoot), true);
-            const auto categories = Editor::EditorSettingsRegistry::Get().Snapshot();
-            const auto index = RegistryIndex(category, categories);
-            if (index && categories[*index].Group == Editor::SettingsCategoryGroup::UI)
-                m_TreeView->SetExpanded(static_cast<TreeId>(SettingsCategory::UI), true);
-        }
-        if (category == SettingsCategory::UIAppearance ||
-            category == SettingsCategory::UIFontSizes || category == SettingsCategory::UITrees ||
-            category == SettingsCategory::UIAssets || category == SettingsCategory::UIInspector ||
-            category == SettingsCategory::UIHiDpi)
-        {
-            m_TreeView->SetExpanded(static_cast<TreeId>(SettingsCategory::UserSettings), true);
-            m_TreeView->SetExpanded(static_cast<TreeId>(SettingsCategory::UI), true);
-        }
-        else if (category == SettingsCategory::Script || category == SettingsCategory::UI ||
-            category == SettingsCategory::Shortcuts || category == SettingsCategory::Gizmo ||
-            category == SettingsCategory::GridAndSnapping)
-        {
-            m_TreeView->SetExpanded(static_cast<TreeId>(SettingsCategory::UserSettings), true);
-        }
+        FlatSet<TreeId> target;
+        target.Insert(static_cast<TreeId>(category));
+        for (TreeId ancestor : m_TreeDataProvider->GetAncestorIdsToExpandForNodes(target))
+            m_TreeView->SetExpanded(ancestor, true);
         m_TreeView->RefreshFromProvider();
     }
     // Select the category in the tree and show its content
@@ -2965,23 +2841,8 @@ void SettingsPanel::RequestShowCategory(SettingsCategory category)
 
 void SettingsPanel::RequestShowRegistryCategory(std::string_view categoryId)
 {
-    const auto categories = Editor::EditorSettingsRegistry::Get().Snapshot();
-    for (size_t i = 0; i < categories.size(); ++i)
-    {
-        if (categories[i].CategoryId == categoryId)
-        {
-            SettingsCategory target =
-                static_cast<SettingsCategory>(kRegistrySettingsCategoryBase + i);
-            if (categories[i].Group == Editor::SettingsCategoryGroup::VersionControl)
-                target = SettingsCategory::VersionControl;
-            else if (categories[i].Group == Editor::SettingsCategoryGroup::UIAppearance)
-                target = SettingsCategory::UIAppearance;
-            else if (categories[i].Group == Editor::SettingsCategoryGroup::SceneView)
-                target = SettingsCategory::Camera;
-            RequestShowCategory(target);
-            return;
-        }
-    }
+    if (const auto category = SettingsTreeDataProvider::ResolvePageId(categoryId))
+        RequestShowCategory(*category);
 }
 
 void SettingsPanel::ShowCategoryContent(SettingsCategory category)
@@ -2990,6 +2851,17 @@ void SettingsPanel::ShowCategoryContent(SettingsCategory category)
     
     if (!m_ContentHeader || !m_ContentBody)
         return;
+
+    // Undo can outlive a row. Reload its replacement and the page's saved values after dispatch.
+    g_RefreshSettingsPage = [weak = UIElement::MakeWeakRef(this), category]() {
+        if (auto* panel = weak.Get())
+        {
+            panel->PostAction([panel, category]() {
+                if (!panel->m_ShowingSearchResults && panel->m_CurrentCategory == category)
+                    panel->ShowCategoryContent(category);
+            });
+        }
+    };
 
     // Update header
     const char* headerText = "Settings";
@@ -4786,45 +4658,37 @@ void SettingsPanel::CreateUIAssetsContent()
         m_GridIconSizeField = valueField.get();
         valueField->AddClass("settings-row-value");
         InspectorDrag::ApplySliderFloatValueFieldStyle(valueField.get());
-        valueField->SetValue(m_GridIconSizeValue);
+        valueField->SetValueRange(slider->GetMin(), slider->GetMax());
+        valueField->SetValue(slider->GetValue());
         FloatField* valueFieldPtr = valueField.get();
         Slider* sliderPtr = slider.get();
 
-        auto applySize = [this, valueFieldPtr](float value)
+        // Let the slider snap to the grid's step. Keep the typed text intact until commit.
+        auto previewSize = [this, sliderPtr](float value)
         {
-            const float clamped = std::clamp(value, 32.0f, 4096.0f);
-            if (valueFieldPtr)
-                valueFieldPtr->SetValueWithoutNotify(clamped);
+            sliderPtr->SetValueWithoutNotify(value);
+            const float size = sliderPtr->GetValue();
             if (m_GridIconSizeUpdating)
-                return clamped;
-            m_GridIconSizeValue = clamped;
+                return size;
+            m_GridIconSizeValue = size;
             if (m_OnGridIconSizeChanged)
-                m_OnGridIconSizeChanged(clamped);
-            return clamped;
+                m_OnGridIconSizeChanged(size);
+            return size;
         };
-        slider->SetOnValueChanging([applySize](const float& value) { applySize(value); });
-        slider->SetOnValueChanged([this, applySize](const float& value) { 
-            const float clamped = applySize(value);
-            // Save only on drag end
+        auto commitSize = [this, previewSize, valueFieldPtr](const float& value)
+        {
+            const float size = previewSize(value);
+            valueFieldPtr->SetValueWithoutNotify(size);
             if (m_OnGridIconSizeFinalized)
-                m_OnGridIconSizeFinalized(clamped);
+                m_OnGridIconSizeFinalized(size);
+        };
+        slider->SetOnValueChanging([previewSize, valueFieldPtr](const float& value)
+        {
+            valueFieldPtr->SetValueWithoutNotify(previewSize(value));
         });
-        valueField->SetOnValueChanging([sliderPtr, applySize](const float& value) {
-            const float clamped = std::clamp(value, 32.0f, 4096.0f);
-            if (sliderPtr)
-                sliderPtr->SetValueWithoutNotify(clamped);
-            applySize(clamped);
-        });
-        valueField->SetOnValueChanged([this, sliderPtr, valueFieldPtr, applySize](const float& value) {
-            const float clamped = std::clamp(value, 32.0f, 4096.0f);
-            if (sliderPtr)
-                sliderPtr->SetValueWithoutNotify(clamped);
-            if (valueFieldPtr)
-                valueFieldPtr->SetValueWithoutNotify(clamped);
-            applySize(clamped);
-            if (m_OnGridIconSizeFinalized)
-                m_OnGridIconSizeFinalized(clamped);
-        });
+        slider->SetOnValueChanged(commitSize);
+        valueField->SetOnValueChanging(previewSize);
+        valueField->SetOnValueChanged(commitSize);
         // Match GridView default icon size and SettingsPanel::m_GridIconSizeValue initial value.
         const float kDefaultGridIconSize = 80.0f;
         InspectorDrag::SetupLabelDragSlider(
@@ -6197,7 +6061,7 @@ void SettingsPanel::CreateUIInspectorContent()
         slider->SetValue(indent);
 
         float gap = 4.0f;
-        float labelWidth = 37.0f;
+        float labelWidth = InspectorUI::kDefaultInspectorLabelWidthPercent;
         {
             auto prefs = Editor::OpenEditorPreferences();
             std::string err;
@@ -6219,7 +6083,8 @@ void SettingsPanel::CreateUIInspectorContent()
         Slider* sliderPtr = slider.get();
 
         auto getLabelWidth = [this]() {
-            return m_InspectorLabelWidthSlider ? m_InspectorLabelWidthSlider->GetValue() : 37.0f;
+            return m_InspectorLabelWidthSlider ? m_InspectorLabelWidthSlider->GetValue()
+                                               : InspectorUI::kDefaultInspectorLabelWidthPercent;
         };
 
         auto applyIndent = [this, getLabelWidth](float value) {
@@ -6311,7 +6176,8 @@ void SettingsPanel::CreateUIInspectorContent()
         Slider* sliderPtr = slider.get();
 
         auto getLabelWidth2 = [this]() {
-            return m_InspectorLabelWidthSlider ? m_InspectorLabelWidthSlider->GetValue() : 37.0f;
+            return m_InspectorLabelWidthSlider ? m_InspectorLabelWidthSlider->GetValue()
+                                               : InspectorUI::kDefaultInspectorLabelWidthPercent;
         };
 
         auto applyGap = [this, getLabelWidth2](float value) {
@@ -6383,8 +6249,7 @@ void SettingsPanel::CreateUIInspectorContent()
         slider->SetMax(60.0f);
         slider->SetStep(1.0f);
 
-        const float kDefaultLabelWidth = 37.0f;
-        float labelWidth = kDefaultLabelWidth;
+        float labelWidth = InspectorUI::kDefaultInspectorLabelWidthPercent;
         {
             auto prefs = Editor::OpenEditorPreferences();
             std::string err;
@@ -6452,7 +6317,7 @@ void SettingsPanel::CreateUIInspectorContent()
             m_InspectorLabelWidthSlider,
             nullptr,
             nullptr,
-            kDefaultLabelWidth);
+            InspectorUI::kDefaultInspectorLabelWidthPercent);
 
         section->AddChild(std::move(slider));
         section->AddChild(std::move(valueField));
@@ -6982,7 +6847,7 @@ void SettingsPanel::CreateCameraSettingsContent()
     // Scene View pick mode: exact entity under the cursor vs model-instance root.
     {
         SettingsToggleConfig config;
-        config.labelText = "Exact Pick Mode (T)";
+        config.labelText = "Exact Pick Mode (" + Editor::FormatShortcutBinding(Input::kKeyCode_T, 0) + ")";
         config.defaultValue = settings.GetExactPickMode();
 
         config.prefKey.clear();
@@ -8890,6 +8755,7 @@ void SettingsPanel::CreateRenderingSettingsContent()
         {
             const auto guids = reg.GetAssetsByType(AssetType::RenderPipeline);
             options.reserve((size_t)guids.size() + 2);
+            const std::string pipelineKey = AssetPathKey(PathFromUtf8(pipelinePathStr));
 
             for (const GUID& g : guids)
             {
@@ -8898,9 +8764,12 @@ void SettingsPanel::CreateRenderingSettingsContent()
                     continue;
                 if (md.Type != AssetType::RenderPipeline)
                     continue;
-                const std::string rel = TryMakeAssetRelativePathString(am, md.Path);
+                const std::string rel = reg.GetPathInSource(md.Path);
                 if (rel.empty())
                     continue;
+                // The setting can name the file in other letters.
+                if (AssetPathKey(PathFromUtf8(rel)) == pipelineKey)
+                    pipelinePathStr = rel;
                 // Display label: strip directory prefix and .rendergraph extension.
                 std::string displayName = PathToUtf8(PathFromUtf8(rel).stem());
                 // Active pipeline in white, others in gray.
@@ -8986,7 +8855,7 @@ void SettingsPanel::CreateRenderingSettingsContent()
             // Apply live.
             if (auto* rs = EngineCore::GetInstance().GetRenderServices())
             {
-                rs->Spine().SetActiveRenderPipelinePath(std::filesystem::path(value));
+                rs->Spine().SetActiveRenderPipelinePath(PathFromUtf8(value));
             }
         });
 
@@ -9009,7 +8878,7 @@ void SettingsPanel::CreateRenderingSettingsContent()
                 const auto& assetRoot = EngineCore::GetInstance().GetAssetManager().GetAssetRoot();
                 if (assetRoot.empty())
                     return;
-                pingAsset(assetRoot / value);
+                pingAsset(assetRoot / PathFromUtf8(value));
             });
             row->AddChild(std::move(pingBtn));
         }
@@ -9063,7 +8932,7 @@ void SettingsPanel::CreateRenderingSettingsContent()
 
             if (auto* rs = EngineCore::GetInstance().GetRenderServices())
             {
-                rs->Spine().SetActiveRenderPipelinePath(std::filesystem::path(value));
+                rs->Spine().SetActiveRenderPipelinePath(PathFromUtf8(value));
             }
 
             if (pipelineDropdown)
@@ -10011,181 +9880,6 @@ std::string TagArgbToHex(uint32_t argb)
     return std::string(buf);
 }
 
-// Builds the Reassign / Swap / Add alternate / Cancel confirmation overlay
-// and parents it to \p host. The overlay removes itself on click or Esc.
-// Callbacks fire exactly once; the overlay owns its own lifetime. Pass an
-// empty std::function for \p onAddAlternate or \p onSwap to hide the
-// corresponding button (used when the conflicting action is hardcoded and
-// can't coexist, or when there is no previous binding to trade).
-void ShowShortcutConflictModal(UIElement* host,
-                               const std::string& title,
-                               const std::string& message,
-                               const std::string& reassignLabel,
-                               std::function<void()> onReassign,
-                               std::function<void()> onSwap,
-                               std::function<void()> onAddAlternate,
-                               std::function<void()> onCancel)
-{
-    if (!host)
-        return;
-
-    auto overlay = std::make_unique<UIElement>();
-    UIElement* overlayRaw = overlay.get();
-    overlay->SetOverlayLayer(OverlayLayer::BlockingDialog);
-    overlay->Style()
-        .Set(Style::Position, PositionType::Absolute)
-        .Set(Style::PositionLeft, StyleLength::Px(0.0f))
-        .Set(Style::PositionTop, StyleLength::Px(0.0f))
-        .Set(Style::Width, StyleLength::Percent(100.0f))
-        .Set(Style::Height, StyleLength::Percent(100.0f))
-        .Set(Style::ZIndex, 10000)
-        .Set(Style::BackgroundColor, (uint32_t)0x99000000)
-        .Set(Style::Display, DisplayMode::Flex)
-        .Set(Style::AlignItems, AlignItems::Center)
-        .Set(Style::JustifyContent, JustifyContent::Center)
-        .Set(Style::PointerEvents, true);
-
-    auto window = std::make_unique<UIElement>();
-    window->AddClass("shortcut-conflict-window");
-    window->Style()
-        .Set(Style::Display, DisplayMode::Flex)
-        .Set(Style::FlexDir, FlexDirection::Column)
-        .Set(Style::BackgroundColor, (uint32_t)0xFF252526)
-        .Set(Style::BorderWidth, Box4{1, 1, 1, 1})
-        .Set(Style::BorderColor, BorderColorsTRBL{0xFF3A3A3A, 0xFF3A3A3A, 0xFF3A3A3A, 0xFF3A3A3A})
-        .Set(Style::BorderRadius, CornerRadiiTLTRBRBL{10, 10, 10, 10})
-        .Set(Style::Width, StyleLength::Px(500.0f))
-        .Set(Style::MaxWidth, StyleLength::Percent(85.0f))
-        .Set(Style::OverflowProp, Overflow::Hidden);
-
-    // Header
-    {
-        auto header = std::make_unique<UIElement>();
-        header->AddClass("shortcut-conflict-header");
-        header->Style()
-            .Set(Style::PaddingTop, StyleLength::Px(16.0f))
-            .Set(Style::PaddingRight, StyleLength::Px(20.0f))
-            .Set(Style::PaddingBottom, StyleLength::Px(14.0f))
-            .Set(Style::PaddingLeft, StyleLength::Px(20.0f))
-            .Set(Style::BackgroundColor, (uint32_t)0xFF1E1E1E)
-            .Set(Style::BorderBottomWidth, 1.0f)
-            .Set(Style::BorderBottomColor, (uint32_t)0xFF2E2E2E);
-        auto titleLabel = std::make_unique<Label>();
-        titleLabel->SetText(title);
-        titleLabel->Style()
-            .Set(Style::Color, (uint32_t)0xFFEDEDED)
-            .Set(Style::FontSize, StyleLength::Px(16.0f))
-            .Set(Style::FontWeight, 600);
-        header->AddChild(std::move(titleLabel));
-        window->AddChild(std::move(header));
-    }
-
-    // Body
-    {
-        auto content = std::make_unique<UIElement>();
-        content->AddClass("shortcut-conflict-body");
-        content->Style()
-            .Set(Style::PaddingTop, StyleLength::Px(20.0f))
-            .Set(Style::PaddingRight, StyleLength::Px(20.0f))
-            .Set(Style::PaddingBottom, StyleLength::Px(20.0f))
-            .Set(Style::PaddingLeft, StyleLength::Px(20.0f));
-        auto msg = std::make_unique<Label>();
-        msg->SetText(message);
-        msg->Style()
-            .Set(Style::Color, (uint32_t)0xFFCFCFCF)
-            .Set(Style::FontSize, StyleLength::Px(13.0f));
-        content->AddChild(std::move(msg));
-        window->AddChild(std::move(content));
-    }
-
-    auto sharedOnReassign = std::make_shared<std::function<void()>>(std::move(onReassign));
-    auto sharedOnSwap = std::make_shared<std::function<void()>>(std::move(onSwap));
-    auto sharedOnAdd = std::make_shared<std::function<void()>>(std::move(onAddAlternate));
-    auto sharedOnCancel = std::make_shared<std::function<void()>>(std::move(onCancel));
-    auto fired = std::make_shared<bool>(false);
-
-    auto close = [overlayRaw, fired](const std::shared_ptr<std::function<void()>>& cb)
-    {
-        if (*fired)
-            return;
-        *fired = true;
-        if (cb && *cb)
-            (*cb)();
-        if (auto* parent = overlayRaw->GetParent())
-            parent->RemoveChild(overlayRaw);
-    };
-
-    const bool showAdd = sharedOnAdd && *sharedOnAdd;
-    const bool showSwap = sharedOnSwap && *sharedOnSwap;
-
-    // Footer
-    {
-        auto footer = std::make_unique<UIElement>();
-        footer->AddClass("shortcut-conflict-footer");
-        footer->Style()
-            .Set(Style::Display, DisplayMode::Flex)
-            .Set(Style::FlexDir, FlexDirection::Row)
-            .Set(Style::JustifyContent, JustifyContent::FlexEnd)
-            .Set(Style::Gap, StyleLength::Px(8.0f))
-            .Set(Style::PaddingTop, StyleLength::Px(14.0f))
-            .Set(Style::PaddingRight, StyleLength::Px(20.0f))
-            .Set(Style::PaddingBottom, StyleLength::Px(14.0f))
-            .Set(Style::PaddingLeft, StyleLength::Px(20.0f))
-            .Set(Style::BackgroundColor, (uint32_t)0xFF1E1E1E)
-            .Set(Style::BorderTopWidth, 1.0f)
-            .Set(Style::BorderTopColor, (uint32_t)0xFF2E2E2E);
-
-        auto cancel = std::make_unique<Button>();
-        cancel->SetText("Cancel");
-        cancel->AddClass("secondary");
-        cancel->RegisterEventHandler(kEventButtonClick, [close, sharedOnCancel](UIEvent&) { close(sharedOnCancel); });
-        footer->AddChild(std::move(cancel));
-
-        if (showSwap)
-        {
-            auto swap = std::make_unique<Button>();
-            swap->SetText("Swap");
-            swap->AddClass("secondary");
-            swap->RegisterEventHandler(kEventButtonClick, [close, sharedOnSwap](UIEvent&) { close(sharedOnSwap); });
-            footer->AddChild(std::move(swap));
-        }
-
-        if (showAdd)
-        {
-            auto add = std::make_unique<Button>();
-            add->SetText("Add alternate");
-            add->AddClass("secondary");
-            add->RegisterEventHandler(kEventButtonClick, [close, sharedOnAdd](UIEvent&) { close(sharedOnAdd); });
-            footer->AddChild(std::move(add));
-        }
-
-        auto reassign = std::make_unique<Button>();
-        reassign->SetText(reassignLabel.empty() ? std::string("Reassign") : reassignLabel);
-        reassign->AddClass("primary");
-        reassign->RegisterEventHandler(kEventButtonClick, [close, sharedOnReassign](UIEvent&) { close(sharedOnReassign); });
-        footer->AddChild(std::move(reassign));
-
-        window->AddChild(std::move(footer));
-    }
-
-    overlay->RegisterEventHandler(kEventKeyDown, [close, sharedOnReassign, sharedOnCancel](UIEvent& e)
-    {
-        if (e.Key == Input::kKeyCode_Escape)
-        {
-            e.Handled = true;
-            close(sharedOnCancel);
-        }
-        else if (e.Key == Input::kKeyCode_Enter)
-        {
-            e.Handled = true;
-            close(sharedOnReassign);
-        }
-    });
-
-    overlay->AddChild(std::move(window));
-    host->AddChild(std::move(overlay));
-}
-
 // Small Button subclass that captures the next key event when armed and
 // reports the captured binding via a callback. Clicking the button arms it;
 // the next non-modifier key press fires the callback and disarms.
@@ -10918,7 +10612,7 @@ void SettingsPanel::CreateShortcutsSettingsContent()
         return;
 
     using Editor::ApplyShortcutBindings;
-    using Editor::FindShortcutConflict;
+    using Editor::FindShortcutConflicts;
     using Editor::FormatShortcutBinding;
     using Editor::GetShortcutCatalog;
     using Editor::LoadShortcutBindings;
@@ -10929,6 +10623,13 @@ void SettingsPanel::CreateShortcutsSettingsContent()
     m_ContentBody->AddContent(MakeSettingsInfoCard(
         "Click a shortcut to rebind (up to two modifiers + one key). "
         "Press Esc to cancel. For Scroll bindings, click then scroll the wheel."));
+
+    m_KeyboardLayoutChanged = Platform::KeyboardLayoutChanged().Subscribe([this] {
+        PostAction([this] {
+            if (m_CurrentCategory == SettingsCategory::Shortcuts)
+                ShowCategoryContent(SettingsCategory::Shortcuts);
+        });
+    });
 
     Input::InputSystem* input = nullptr;
     if (auto* engine = &EngineCore::GetInstance())
@@ -11055,9 +10756,7 @@ void SettingsPanel::CreateShortcutsSettingsContent()
             }
             else
             {
-                std::vector<ShortcutBinding> bindings = LoadShortcutBindings(prefs, *entry);
-                if (bindings.empty())
-                    bindings = Editor::DefaultShortcutBindings(*entry);
+                const std::vector<ShortcutBinding> bindings = LoadShortcutBindings(prefs, *entry);
                 const bool isDefault = bindings == Editor::DefaultShortcutBindings(*entry);
 
                 const ShortcutCatalogEntry* entryPtr = entry;
@@ -11089,12 +10788,11 @@ void SettingsPanel::CreateShortcutsSettingsContent()
                     refreshAll();
                 };
 
-                // Build one capture button per bound binding. The first one
-                // carries the "modified" highlight when the row differs
-                // from its default.
-                for (size_t slotIdx = 0; slotIdx < bindings.size(); ++slotIdx)
+                // One capture button per binding. An action without a shortcut has one that reads
+                // "Unbound". The "modified" highlight marks a row that differs from its default.
+                for (size_t slotIdx = 0; slotIdx < std::max<size_t>(bindings.size(), 1); ++slotIdx)
                 {
-                    const ShortcutBinding slotChord = bindings[slotIdx];
+                    const ShortcutBinding slotChord = bindings.empty() ? ShortcutBinding{} : bindings[slotIdx];
                     const size_t capturedIdx = slotIdx;
 
                     auto button = std::make_unique<ShortcutCaptureButton>();
@@ -11107,6 +10805,10 @@ void SettingsPanel::CreateShortcutsSettingsContent()
                         button->Style().Set(Style::MarginLeft, StyleLength::Px(6.0f));
                     if (!isDefault)
                         button->AddClass("modified");
+                    const bool isAltGr = (slotChord.mods & Input::kModControl) != 0 &&
+                                         Input::ComposesTextInput(slotChord.key, slotChord.mods);
+                    if (isAltGr)
+                        button->SetTooltip("May not run while you type in a text field: AltGr types with these keys.");
 
                     ShortcutCaptureButton* buttonRaw = button.get();
 
@@ -11132,148 +10834,93 @@ void SettingsPanel::CreateShortcutsSettingsContent()
                             return;
                         }
 
-                        // Build the "current" list we're editing so we can
-                        // decide whether the new binding duplicates another
-                        // slot in the same action or collides elsewhere.
-                        std::vector<ShortcutBinding> updated = bindings;
-                        if (capturedIdx >= updated.size())
-                            updated.push_back({key, mods});
-                        else
-                            updated[capturedIdx] = {key, mods};
-
-                        // Same-action duplicate: silently drop the redundant
-                        // slot and treat the action as having one binding.
-                        for (size_t i = 0; i < updated.size(); ++i)
+                        const ShortcutBinding wanted{key, mods};
+                        const std::vector<const ShortcutCatalogEntry*> conflicts =
+                            FindShortcutConflicts(*entryPtr, key, mods);
+                        if (conflicts.empty())
                         {
-                            for (size_t j = i + 1; j < updated.size();)
-                            {
-                                if (updated[i] == updated[j])
-                                    updated.erase(updated.begin() + static_cast<std::ptrdiff_t>(j));
-                                else
-                                    ++j;
-                            }
-                        }
-
-                        const ShortcutCatalogEntry* conflict = FindShortcutConflict(*entryPtr, key, mods);
-                        if (!conflict)
-                        {
-                            persistAndApply(updated);
+                            persistAndApply(Editor::WithShortcutInSlot(bindings, capturedIdx, wanted));
                             return;
                         }
 
                         buttonRaw->SetText(FormatShortcutBinding(key, mods));
 
                         const std::string chordText = FormatShortcutBinding(key, mods);
-                        std::string msg = chordText + " is already used by \"" +
-                                          conflict->displayName + "\" in " + conflict->groupLabel + ".";
-                        if (conflict->readOnly)
-                            msg += "\n\nThat shortcut is hardcoded and can't be unassigned.";
+                        const auto hardcoded =
+                            std::find_if(conflicts.begin(), conflicts.end(),
+                                         [](const ShortcutCatalogEntry* conflict) { return conflict->readOnly; });
+                        const bool conflictReadOnly = hardcoded != conflicts.end();
+                        std::string msg;
+                        if (conflictReadOnly)
+                            msg = std::format("{} is already used by {}.\n\n"
+                                              "That shortcut is hardcoded and can't be unassigned.",
+                                              chordText, Editor::NameShortcutActions({&*hardcoded, 1}));
+                        else if (conflicts.size() > 1)
+                            msg = std::format("{} is already used by:\n{}\n\n"
+                                              "What would you like to do? Reassign takes it from all of them.",
+                                              chordText, Editor::NameShortcutActions(conflicts));
                         else
-                            msg += "\n\nWhat would you like to do?";
-
-                        const ShortcutCatalogEntry* conflictPtr = conflict;
-                        const bool conflictReadOnly = conflict->readOnly;
+                            msg = std::format("{} is already used by {}.\n\nWhat would you like to do?", chordText,
+                                              Editor::NameShortcutActions(conflicts));
 
                         auto onCancel = [refreshAll]() { refreshAll(); };
 
                         if (conflictReadOnly)
                         {
-                            ShowShortcutConflictModal(
-                                modalHost,
-                                "Shortcut already in use",
-                                msg,
-                                "OK",
-                                onCancel,
-                                /*onSwap=*/{},
-                                /*onAddAlternate=*/{},
-                                onCancel);
+                            modalHost->AddChild(std::make_unique<ShortcutConflictModal>(ShortcutConflictModal::Question{
+                                .Title = "Shortcut already in use",
+                                .Message = msg,
+                                .ReassignLabel = "OK",
+                                .Reassign = onCancel,
+                                .Swap = {},
+                                .AddAlternate = {},
+                                .Cancel = onCancel}));
                             return;
                         }
 
-                        auto onReassign = [persistAndApply, conflictPtr, input, updated]()
+                        auto takeFromOthers = [entryPtr, conflicts, input, capturedIdx, wanted, refreshAll](
+                                                  const std::optional<ShortcutBinding>& inReturn)
                         {
-                            // Strip the binding from the other action: load its
-                            // bindings, drop any that match the one we're
-                            // stealing, then re-persist.
                             auto store = Editor::OpenEditorPreferences();
                             store.Load(nullptr);
-                            auto otherChords = LoadShortcutBindings(store, *conflictPtr);
-                            const ShortcutBinding stolen = updated.back();
-                            otherChords.erase(
-                                std::remove_if(otherChords.begin(), otherChords.end(),
-                                               [&](const ShortcutBinding& c) { return c == stolen; }),
-                                otherChords.end());
-                            SaveShortcutBindings(store, *conflictPtr, otherChords);
+                            Editor::TakeShortcut(store, *entryPtr, capturedIdx, wanted, conflicts, inReturn);
                             store.Save(nullptr);
                             if (input)
-                                ApplyShortcutBindings(*input, *conflictPtr, otherChords);
-                            persistAndApply(updated);
+                            {
+                                for (const ShortcutCatalogEntry* giver : conflicts)
+                                    ApplyShortcutBindings(*input, *giver, LoadShortcutBindings(store, *giver));
+                                ApplyShortcutBindings(*input, *entryPtr, LoadShortcutBindings(store, *entryPtr));
+                            }
+                            refreshAll();
                         };
+                        auto onReassign = [takeFromOthers]() { takeFromOthers(std::nullopt); };
 
-                        auto onAddAlternate = [persistAndApply, bindings, key, mods]()
+                        auto onAddAlternate = [persistAndApply, bindings, wanted]()
                         {
                             // Append the new binding as an additional slot on
                             // THIS action without touching the conflicting
                             // action — both actions end up firing on the
                             // same binding. This is the "two keys doing the
                             // same action" escape hatch.
-                            std::vector<ShortcutBinding> withExtra = bindings;
-                            withExtra.push_back({key, mods});
-                            persistAndApply(withExtra);
+                            persistAndApply(Editor::WithShortcutInSlot(bindings, bindings.size(), wanted));
                         };
 
-                        // Swap is only meaningful when the slot being edited
-                        // previously held a real binding we can hand over.
-                        const bool canSwap = capturedIdx < bindings.size() &&
-                                             !(bindings[capturedIdx].key == 0 && bindings[capturedIdx].mods == 0);
+                        // Swap needs a binding to give in return, and one action that gets it.
                         std::function<void()> onSwap;
-                        if (canSwap)
+                        if (capturedIdx < bindings.size() && bindings[capturedIdx].key != 0 && conflicts.size() == 1)
                         {
-                            const ShortcutBinding prevChord = bindings[capturedIdx];
-                            onSwap = [persistAndApply, conflictPtr, input, updated, prevChord]()
-                            {
-                                // Steal the new binding from the conflicting
-                                // action and give it our previous binding in
-                                // return. The other action keeps any
-                                // additional slots it already had.
-                                auto store = Editor::OpenEditorPreferences();
-                                store.Load(nullptr);
-                                auto otherChords = LoadShortcutBindings(store, *conflictPtr);
-                                const ShortcutBinding stolen = updated.back();
-                                for (auto& c : otherChords)
-                                {
-                                    if (c == stolen)
-                                        c = prevChord;
-                                }
-                                // Dedup in case the previous binding was
-                                // already in the other action's list.
-                                for (size_t i = 0; i < otherChords.size(); ++i)
-                                {
-                                    for (size_t j = i + 1; j < otherChords.size();)
-                                    {
-                                        if (otherChords[i] == otherChords[j])
-                                            otherChords.erase(otherChords.begin() + static_cast<std::ptrdiff_t>(j));
-                                        else
-                                            ++j;
-                                    }
-                                }
-                                SaveShortcutBindings(store, *conflictPtr, otherChords);
-                                store.Save(nullptr);
-                                if (input)
-                                    ApplyShortcutBindings(*input, *conflictPtr, otherChords);
-                                persistAndApply(updated);
-                            };
+                            const ShortcutBinding previous = bindings[capturedIdx];
+                            onSwap = [takeFromOthers, previous]() { takeFromOthers(previous); };
                         }
 
-                        ShowShortcutConflictModal(
-                            modalHost,
-                            "Shortcut already in use",
-                            msg,
-                            "Reassign",
-                            onReassign,
-                            onSwap,
-                            onAddAlternate,
-                            onCancel);
+                        modalHost->AddChild(std::make_unique<ShortcutConflictModal>(ShortcutConflictModal::Question{
+                            .Title = "Shortcut already in use",
+                            .Message = msg,
+                            .ReassignLabel = "Reassign",
+                            .Reassign = onReassign,
+                            .Swap = onSwap,
+                            .AddAlternate = onAddAlternate,
+                            .Cancel = onCancel}));
                     });
 
                     trailing->AddChild(std::move(button));
@@ -11292,8 +10939,6 @@ void SettingsPanel::CreateShortcutsSettingsContent()
                             std::vector<ShortcutBinding> reduced = bindings;
                             if (capturedIdx < reduced.size())
                                 reduced.erase(reduced.begin() + static_cast<std::ptrdiff_t>(capturedIdx));
-                            if (reduced.empty())
-                                reduced.push_back({0, 0});
                             persistAndApply(reduced);
                         });
                         trailing->AddChild(std::move(removeButton));
@@ -12228,41 +11873,6 @@ void SettingsPanel::ClearSearchResults()
 // User Settings export / import
 // ---------------------------------------------------------------------------
 
-namespace
-{
-
-struct SettingsExportGroup
-{
-    const char* label;
-    const char* storeKey;      // "editorPreferences" or "userProjectSettings"
-    std::vector<std::string> prefixes;
-    bool exactMatch = false;   // match full key instead of prefix when true
-};
-
-static const SettingsExportGroup kExportGroups[] = {
-    {"UI Appearance",    "editorPreferences",    {"ui.", "curveEditor."}},
-    {"Scene View",       "editorPreferences",    {"sceneView."}},
-    {"Gizmo Settings",   "editorPreferences",    {"gizmo."}},
-    {"Node Graph",       "editorPreferences",    {"nodeGraph."}},
-    {"Keyboard Shortcuts", "editorPreferences", {"shortcuts."}},
-    {"Script Editor",    "editorPreferences",    {"script."}},
-    {"Tooltips & Text",  "editorPreferences",    {"tooltip.", "text.", "graphics."}},
-    {"General",          "editorPreferences",    {"startup.", "editor.", "onlineAssets."}},
-    {"Camera Bookmarks", "userProjectSettings",  {"cameraBookmarks", "defaultCameraBookmark"}, true},
-};
-
-static bool KeyMatchesGroup(const std::string& key, const SettingsExportGroup& group)
-{
-    for (const auto& prefix : group.prefixes)
-    {
-        if (group.exactMatch ? (key == prefix) : key.starts_with(prefix))
-            return true;
-    }
-    return false;
-}
-
-} // namespace
-
 void SettingsPanel::ExportUserSettings()
 {
     const auto savePath = Platform::SaveFile("UserSettings.usersettings.json",
@@ -12270,48 +11880,18 @@ void SettingsPanel::ExportUserSettings()
     if (savePath.empty())
         return;
 
-    nlohmann::json exportDoc;
-    exportDoc["exportVersion"] = 1;
-
-    // Editor-global preferences
-    {
-        auto prefs = Editor::OpenEditorPreferences();
-        prefs.Load();
-        nlohmann::json prefsJson = nlohmann::json::object();
-        for (auto& [k, v] : prefs.Json().items())
-        {
-            if (k == "schemaVersion")
-                continue;
-            prefsJson[k] = v;
-        }
-        exportDoc["editorPreferences"] = std::move(prefsJson);
-    }
-
-    // Per-project user settings (camera bookmarks, etc.)
-    const auto& workspaceRoot = EngineCore::GetInstance().GetWorkspaceRoot();
-    if (!workspaceRoot.empty())
-    {
-        auto userProj = Editor::OpenUserProjectSettings(workspaceRoot);
-        userProj.Load();
-        nlohmann::json userProjJson = nlohmann::json::object();
-        for (auto& [k, v] : userProj.Json().items())
-        {
-            if (k == "schemaVersion")
-                continue;
-            userProjJson[k] = v;
-        }
-        exportDoc["userProjectSettings"] = std::move(userProjJson);
-    }
-
     try
     {
+        // The open empties the file, so the text comes first.
+        const std::string text =
+            Editor::MakeUserSettingsDocument(EngineCore::GetInstance().GetWorkspaceRoot()).dump(2);
         std::ofstream out(savePath, std::ios::binary | std::ios::trunc);
         if (!out.is_open())
         {
             LOG_ERROR("SettingsPanel: failed to open export file: {}", PathToUtf8(savePath));
             return;
         }
-        out << exportDoc.dump(2);
+        out << text;
     }
     catch (const std::exception& ex)
     {
@@ -12338,225 +11918,25 @@ void SettingsPanel::ShowImportUserSettingsModal(const std::filesystem::path& imp
         return;
     }
 
-    // Determine which groups have data in the file
-    struct PresentGroup
-    {
-        size_t index;   // into kExportGroups
-        bool enabled;   // checkbox state
-    };
-    std::vector<PresentGroup> presentGroups;
-
-    for (size_t i = 0; i < std::size(kExportGroups); ++i)
-    {
-        const auto& group = kExportGroups[i];
-        if (!exportDoc.contains(group.storeKey))
-            continue;
-        const auto& storeJson = exportDoc[group.storeKey];
-        if (!storeJson.is_object())
-            continue;
-        for (auto& [key, val] : storeJson.items())
-        {
-            if (KeyMatchesGroup(key, group))
-            {
-                presentGroups.push_back({i, true});
-                break;
-            }
-        }
-    }
-
-    if (presentGroups.empty())
+    const std::vector<const Editor::UserSettingsGroup*> groups = Editor::FindUserSettingsGroups(exportDoc);
+    if (groups.empty())
         return;
+    std::vector<std::string> labels;
+    for (const Editor::UserSettingsGroup* group : groups)
+        labels.emplace_back(group->Label);
 
-    // ---- Build modal overlay ------------------------------------------------
-    UIElement* panelHost = this;
-
-    auto overlay = std::make_unique<UIElement>();
-    UIElement* overlayRaw = overlay.get();
-    overlay->SetOverlayLayer(OverlayLayer::BlockingDialog);
-    overlay->Style()
-        .Set(Style::Position, PositionType::Absolute)
-        .Set(Style::PositionLeft, StyleLength::Px(0.0f))
-        .Set(Style::PositionTop, StyleLength::Px(0.0f))
-        .Set(Style::Width, StyleLength::Percent(100.0f))
-        .Set(Style::Height, StyleLength::Percent(100.0f))
-        .Set(Style::ZIndex, 10000)
-        .Set(Style::BackgroundColor, (uint32_t)0x99000000)
-        .Set(Style::Display, DisplayMode::Flex)
-        .Set(Style::AlignItems, AlignItems::Center)
-        .Set(Style::JustifyContent, JustifyContent::Center)
-        .Set(Style::PointerEvents, true);
-
-    auto window = std::make_unique<UIElement>();
-    window->Style()
-        .Set(Style::Display, DisplayMode::Flex)
-        .Set(Style::FlexDir, FlexDirection::Column)
-        .Set(Style::BackgroundColor, (uint32_t)0xFF252526)
-        .Set(Style::BorderWidth, Box4{1, 1, 1, 1})
-        .Set(Style::BorderColor, BorderColorsTRBL{0xFF3A3A3A, 0xFF3A3A3A, 0xFF3A3A3A, 0xFF3A3A3A})
-        .Set(Style::BorderRadius, CornerRadiiTLTRBRBL{10, 10, 10, 10})
-        .Set(Style::Width, StyleLength::Px(400.0f))
-        .Set(Style::MaxWidth, StyleLength::Percent(85.0f))
-        .Set(Style::OverflowProp, Overflow::Hidden);
-
-    // Header
-    {
-        auto header = std::make_unique<UIElement>();
-        header->Style()
-            .Set(Style::PaddingTop, StyleLength::Px(16.0f))
-            .Set(Style::PaddingRight, StyleLength::Px(20.0f))
-            .Set(Style::PaddingBottom, StyleLength::Px(14.0f))
-            .Set(Style::PaddingLeft, StyleLength::Px(20.0f))
-            .Set(Style::BackgroundColor, (uint32_t)0xFF1E1E1E)
-            .Set(Style::BorderBottomWidth, 1.0f)
-            .Set(Style::BorderBottomColor, (uint32_t)0xFF2E2E2E);
-        auto titleLabel = std::make_unique<Label>();
-        titleLabel->SetText("Import Settings");
-        titleLabel->Style()
-            .Set(Style::Color, (uint32_t)0xFFEDEDED)
-            .Set(Style::FontSize, StyleLength::Px(16.0f))
-            .Set(Style::FontWeight, 600);
-        header->AddChild(std::move(titleLabel));
-        window->AddChild(std::move(header));
-    }
-
-    // Scrollable checkbox list
-    auto listScroll = std::make_unique<ScrollView>();
-    listScroll->Style()
-        .Set(Style::MaxHeight, StyleLength::Px(280.0f))
-        .Set(Style::PaddingTop, StyleLength::Px(8.0f))
-        .Set(Style::PaddingBottom, StyleLength::Px(8.0f))
-        .Set(Style::PaddingLeft, StyleLength::Px(20.0f))
-        .Set(Style::PaddingRight, StyleLength::Px(20.0f));
-
-    // Keep live checkbox pointers so the footer can read them
-    std::vector<Checkbox*> checkboxPtrs;
-    checkboxPtrs.reserve(presentGroups.size());
-
-    for (auto& pg : presentGroups)
-    {
-        const auto& group = kExportGroups[pg.index];
-
-        auto row = std::make_unique<UIElement>();
-        row->Style()
-            .Set(Style::Display, DisplayMode::Flex)
-            .Set(Style::FlexDir, FlexDirection::Row)
-            .Set(Style::AlignItems, AlignItems::Center)
-            .Set(Style::PaddingTop, StyleLength::Px(6.0f))
-            .Set(Style::PaddingBottom, StyleLength::Px(6.0f));
-
-        auto cb = std::make_unique<Checkbox>();
-        cb->SetText(group.label);
-        cb->SetChecked(true);
-        checkboxPtrs.push_back(cb.get());
-        row->AddChild(std::move(cb));
-        listScroll->AddContent(std::move(row));
-    }
-    window->AddChild(std::move(listScroll));
-
-    // Footer
-    auto fired = std::make_shared<bool>(false);
-    auto close = [overlayRaw, fired]()
-    {
-        if (*fired) return;
-        *fired = true;
-        if (auto* parent = overlayRaw->GetParent())
-            parent->RemoveChild(overlayRaw);
-    };
-
-    // Capture data needed by the import action
-    auto sharedDoc     = std::make_shared<nlohmann::json>(std::move(exportDoc));
-    auto sharedGroups  = std::make_shared<std::vector<PresentGroup>>(std::move(presentGroups));
-    auto sharedCbs     = std::make_shared<std::vector<Checkbox*>>(std::move(checkboxPtrs));
-
-    {
-        auto footer = std::make_unique<UIElement>();
-        footer->Style()
-            .Set(Style::Display, DisplayMode::Flex)
-            .Set(Style::FlexDir, FlexDirection::Row)
-            .Set(Style::JustifyContent, JustifyContent::FlexEnd)
-            .Set(Style::Gap, StyleLength::Px(8.0f))
-            .Set(Style::PaddingTop, StyleLength::Px(14.0f))
-            .Set(Style::PaddingRight, StyleLength::Px(20.0f))
-            .Set(Style::PaddingBottom, StyleLength::Px(14.0f))
-            .Set(Style::PaddingLeft, StyleLength::Px(20.0f))
-            .Set(Style::BackgroundColor, (uint32_t)0xFF1E1E1E)
-            .Set(Style::BorderTopWidth, 1.0f)
-            .Set(Style::BorderTopColor, (uint32_t)0xFF2E2E2E);
-
-        auto cancelBtn = std::make_unique<Button>();
-        cancelBtn->SetText("Cancel");
-        cancelBtn->AddClass("secondary");
-        cancelBtn->RegisterEventHandler(kEventButtonClick, [close](UIEvent&) { close(); });
-        footer->AddChild(std::move(cancelBtn));
-
-        auto importBtn = std::make_unique<Button>();
-        importBtn->SetText("Import");
-        importBtn->RegisterEventHandler(kEventButtonClick, [this, close, sharedDoc, sharedGroups, sharedCbs](UIEvent&)
+    AddChild(std::make_unique<SettingsImportModal>(
+        labels,
+        [this, exportDoc = std::move(exportDoc), groups](const std::vector<bool>& isChosen)
         {
-            close();
-
-            auto prefsStore = Editor::OpenEditorPreferences();
-            prefsStore.Load();
-            const auto& workspaceRoot = EngineCore::GetInstance().GetWorkspaceRoot();
-            auto userProjStore = workspaceRoot.empty()
-                                     ? std::optional<Editor::SettingsStore>{}
-                                     : std::optional<Editor::SettingsStore>{Editor::OpenUserProjectSettings(workspaceRoot)};
-            if (userProjStore)
-                userProjStore->Load();
-
-            bool prefsModified    = false;
-            bool userProjModified = false;
-
-            for (size_t i = 0; i < sharedGroups->size(); ++i)
-            {
-                if (!(*sharedCbs)[i]->IsChecked())
-                    continue;
-
-                const auto& group = kExportGroups[(*sharedGroups)[i].index];
-                if (!sharedDoc->contains(group.storeKey))
-                    continue;
-                const auto& storeJson = (*sharedDoc)[group.storeKey];
-                if (!storeJson.is_object())
-                    continue;
-
-                const bool inUserProj = (std::string_view(group.storeKey) == "userProjectSettings");
-
-                for (auto& [key, val] : storeJson.items())
-                {
-                    if (!KeyMatchesGroup(key, group))
-                        continue;
-
-                    if (inUserProj)
-                    {
-                        if (userProjStore)
-                        {
-                            userProjStore->SetJson(key, val);
-                            userProjModified = true;
-                        }
-                    }
-                    else
-                    {
-                        prefsStore.SetJson(key, val);
-                        prefsModified = true;
-                    }
-                }
-            }
-
-            if (prefsModified)
-                prefsStore.Save();
-            if (userProjModified && userProjStore)
-                userProjStore->Save();
-
-            // Refresh current panel view so controls show imported values
+            std::vector<const Editor::UserSettingsGroup*> chosenGroups;
+            for (size_t i = 0; i < groups.size(); ++i)
+                if (isChosen[i])
+                    chosenGroups.push_back(groups[i]);
+            Editor::ImportUserSettings(exportDoc, chosenGroups, EngineCore::GetInstance().GetWorkspaceRoot());
+            // The controls of the page show the imported values.
             ShowCategoryContent(m_CurrentCategory);
-        });
-        footer->AddChild(std::move(importBtn));
-
-        window->AddChild(std::move(footer));
-    }
-
-    overlay->AddChild(std::move(window));
-    panelHost->AddChild(std::move(overlay));
+        }));
 }
 
 } // namespace GameEngine

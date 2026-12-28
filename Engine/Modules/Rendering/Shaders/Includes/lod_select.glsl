@@ -20,6 +20,8 @@ const uint kLodHistoryFar = GE_LOD_HISTORY_FAR;
 // The level scan and the coverage it compares. The engine compiles this block as C++ too
 // (ViewLodPolicy::LevelAtRadius), so float literals take the f suffix and C++ computes in float.
 const uint kLodTightClassBit = GE_LOD_TIGHT_CLASS_BIT;
+const uint kLodErrorOnlyShift = GE_LOD_ERROR_ONLY_SHIFT;
+const uint kLodErrorOnlyMask = GE_LOD_ERROR_ONLY_MASK;
 const float kLodThresholdCeil = float(GE_LOD_THRESHOLD_CEIL);
 const float kLodThresholdDescendFactor = float(GE_LOD_THRESHOLD_DESCEND_FACTOR);
 
@@ -46,6 +48,7 @@ float ge_LodCoverage(float sliceCoverage, float lodCoverageScale, float biasLog2
 // The finest level that clears both its error switch point and its density need: the coarser of the two
 // picks when no level draws more indices than the one before. The descend clamp runs on the error points
 // only, so a density need is never halved. A flagged slot is screen-space error, converted and capped.
+// The density need applies only before the error-only levels, so only an error switch point reaches one.
 uint ge_ScanLOD(uint meshIndex, uint lodCount, uint lodFlags, float sseScaleCeil, float coverage,
                 float sseToCoverage, float sseToCoverageTight, float densityToCoverage)
 {
@@ -54,6 +57,8 @@ uint ge_ScanLOD(uint meshIndex, uint lodCount, uint lodFlags, float sseScaleCeil
         sseScale = sseScaleCeil;
 
     uint lod = lodCount - 1u;
+    uint errorOnly = (lodFlags >> kLodErrorOnlyShift) & kLodErrorOnlyMask;
+    uint densityReach = lod - min(errorOnly, lod);
     float prevErrorEff = 3.402823e38f; // FLT_MAX: no predecessor
     for (uint level = 0u; level < lodCount; ++level) {
         float errorEff = ge_LodSlotThreshold(meshIndex, level);
@@ -63,7 +68,7 @@ uint ge_ScanLOD(uint meshIndex, uint lodCount, uint lodFlags, float sseScaleCeil
             errorEff = prevErrorEff * kLodThresholdDescendFactor;
         prevErrorEff = errorEff;
         float eff = errorEff;
-        if (densityToCoverage > 0.0f)
+        if (densityToCoverage > 0.0f && level < densityReach)
             eff = max(eff, ge_LodSqrtTrianglesOverPi(meshIndex, level) * densityToCoverage);
         if (coverage >= eff) { lod = level; break; }
     }

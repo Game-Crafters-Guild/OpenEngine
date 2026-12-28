@@ -39,6 +39,7 @@ class WebGpuSwapchain
 
     bool Resize(WebGpuDevice& device, uint32_t width, uint32_t height);
     void SetVsync(WebGpuDevice& device, bool vsync);
+    bool IsDisplayPaced() const { return m_Vsync || m_UncappedPresentMode == WGPUPresentMode_Fifo; }
 
     // Acquires the frame's surface texture and repoints the slot at it.
     bool Acquire(WebGpuDevice& device);

@@ -1,14 +1,4 @@
-// The DDGI material map atlas feeds BOTH trace lanes, and the two must shade a
-// hit identically or their images stop being comparable (DDGIMaterialMapAtlas.h).
-// This pins the parts of that contract that live in GLSL and have no CPU
-// surface to link against — the same artifact-under-test approach as
-// DDGIReflectionParallaxTests.
-//
-// The metallic-roughness layer is the one worth a gate: without it a glTF
-// material with the default metallicFactor of 1 and a metallic map reads as a
-// metal in the probe trace while the raster surface renders it dielectric, so
-// every hit bounces nothing and the probe field holds only sky. That failure
-// is silent — GI stays "on", the scene just loses its colour bounce.
+// Verifies the baked diffuse + emissive material map atlas contract shared by both GI trace lanes.
 #include <gtest/gtest.h>
 
 #include <filesystem>
@@ -42,22 +32,29 @@ TEST(DDGIMaterialMapContractTests, DefaultRecordBindsNoMapOnAnyLayer)
     const GameEngine::Engine::Renderer::DDGIMaterialMapAtlas::MaterialRecord record{};
     EXPECT_EQ(record.AlbedoLayer, GameEngine::Engine::Renderer::DDGIMaterialMapAtlas::kNoLayer);
     EXPECT_EQ(record.EmissiveLayer, GameEngine::Engine::Renderer::DDGIMaterialMapAtlas::kNoLayer);
-    EXPECT_EQ(record.MetallicLayer, GameEngine::Engine::Renderer::DDGIMaterialMapAtlas::kNoLayer)
-        << "a fresh record must keep the flat metallic factor, or every unbound material reads "
-           "layer 0's blue channel as its metalness";
+    EXPECT_FLOAT_EQ(record.AlphaCutoff, 0.0f);
 }
 
-TEST(DDGIMaterialMapContractTests, SoftwareRecordReservesTheMetalnessMapSlot)
+TEST(DDGIMaterialMapContractTests, AtlasGeometryAndTierCapsMatchDesignBudgets)
 {
-    // ddgi_trace_sw.comp reads the metallic-roughness layer from packed slot
-    // 15 of the uber-material record; the packer memcpys the struct, so the
-    // field's byte offset IS the slot.
-    EXPECT_EQ(offsetof(GameEngine::SceneBvh::UberMaterial, MetalnessMapLayer), 15u * sizeof(float));
+    using Atlas = GameEngine::Engine::Renderer::DDGIMaterialMapAtlas;
+    EXPECT_EQ(Atlas::kLayerSize, 64u);
+    EXPECT_EQ(Atlas::kMipCount, 7u);
+    EXPECT_EQ(Atlas::kBytesPerLayer, 21844u);
+    EXPECT_LE(static_cast<uint64_t>(Atlas::kTier3MaxLayers) * Atlas::kBytesPerLayer, 16ull * 1024ull * 1024ull);
+    EXPECT_LE(static_cast<uint64_t>(Atlas::kTier2MaxLayers) * Atlas::kBytesPerLayer, 8ull * 1024ull * 1024ull);
+    EXPECT_LE(static_cast<uint64_t>(Atlas::kTier1MaxLayers) * Atlas::kBytesPerLayer, 4ull * 1024ull * 1024ull);
+    EXPECT_LE(static_cast<uint64_t>(Atlas::kTier0MaxLayers) * Atlas::kBytesPerLayer, 2ull * 1024ull * 1024ull);
+}
+
+TEST(DDGIMaterialMapContractTests, SoftwareRecordReservesDiffuseAndEmissiveSlots)
+{
+    EXPECT_EQ(offsetof(GameEngine::SceneBvh::UberMaterial, EncodedDiffuseMean), 15u * sizeof(float));
     EXPECT_EQ(offsetof(GameEngine::SceneBvh::UberMaterial, AlbedoMapLayer), 12u * sizeof(float));
     EXPECT_EQ(offsetof(GameEngine::SceneBvh::UberMaterial, EmissiveMapLayer), 16u * sizeof(float));
 }
 
-TEST(DDGIMaterialMapContractTests, BothTraceLanesApplyTheMetallicMap)
+TEST(DDGIMaterialMapContractTests, BothTraceLanesResolveBakedDiffuseAndMipLod)
 {
 #ifndef GE_RENDERER_REPO_ROOT
     GTEST_SKIP() << "GE_RENDERER_REPO_ROOT not defined (dev-only shader-source anchor)";
@@ -66,28 +63,24 @@ TEST(DDGIMaterialMapContractTests, BothTraceLanesApplyTheMetallicMap)
         ReadShaderSource("Engine/Modules/Rendering/Shaders/Includes/ddgi_hit_shade.glsl");
     const std::string hw = ReadShaderSource("Engine/Modules/Rendering/Shaders/ddgi_trace_hw.comp");
     const std::string sw = ReadShaderSource("Engine/Modules/Rendering/Shaders/ddgi_trace_sw.comp");
+    const std::string cacheShade = ReadShaderSource("Engine/Modules/Rendering/Shaders/gi_cache_shade.comp");
     ASSERT_FALSE(hitShade.empty());
     ASSERT_FALSE(hw.empty());
     ASSERT_FALSE(sw.empty());
+    ASSERT_FALSE(cacheShade.empty());
 
-    // The helper samples the glTF metallic channel (blue), the same channel
-    // Surfaces/standard_pbr.glsl multiplies the factor by.
-    EXPECT_NE(hitShade.find("float GE_DDGIApplyMetallicMap(float metallicFactor, float layer, vec2 uv)"),
-              std::string::npos);
-    EXPECT_NE(hitShade.find("textureLod(ge_ddgiMapAtlas, vec3(uv, layer), 0.0).b;"), std::string::npos)
-        << "metalness must come from the map's blue channel (glTF packing)";
+    EXPECT_NE(hitShade.find("vec3 GE_DDGIUnpackMeanDiffuse(float encoded)"), std::string::npos);
+    EXPECT_NE(hitShade.find("vec3 GE_DDGIResolveDiffuseAlbedo("), std::string::npos);
+    EXPECT_NE(hitShade.find("vec3 GE_DDGIApplyEmissiveMapLod("), std::string::npos);
 
-    // Hardware lane: the map table's z lane, keyed by the same materialIndex.
-    EXPECT_NE(hw.find("GE_DDGIApplyMetallicMap(GE_DDGIMatMetalRough(mat).x, maps.Layers.z, mapUV)"),
-              std::string::npos)
-        << "the hardware lane no longer multiplies the metallic factor by its map";
-    // Software lane: packed slot 15 (UberMaterial::MetalnessMapLayer).
-    EXPECT_NE(sw.find("ge_ddgiSwPacked[materialRecord + 15u], mapUV)"), std::string::npos)
-        << "the software lane no longer reads the metalness map layer from slot 15";
+    EXPECT_NE(hw.find("GE_DDGIResolveDiffuseAlbedo("), std::string::npos)
+        << "the hardware lane must resolve baked diffuse and overflow fallback via GE_DDGIResolveDiffuseAlbedo";
+    EXPECT_NE(sw.find("GE_DDGIResolveDiffuseAlbedo("), std::string::npos)
+        << "the software lane must resolve baked diffuse and overflow fallback via GE_DDGIResolveDiffuseAlbedo";
 
-    // Neither lane may feed the raw factor to the Lambert term any more.
-    EXPECT_EQ(hw.find("GE_DDGIDiffuseAlbedo(albedo, GE_DDGIMatMetalRough(mat).x);"), std::string::npos);
-    EXPECT_EQ(sw.find("GE_DDGIDiffuseAlbedo(albedo, ge_ddgiSwPacked[materialRecord + 4u]);"),
-              std::string::npos);
+    EXPECT_NE(hw.find("GE_GICacheEvaluateRadiance("), std::string::npos)
+        << "the hardware lane must evaluate cached radiance via GIWorldRadianceCache";
+    EXPECT_NE(cacheShade.find("GE_GILightGridLocateCell("), std::string::npos)
+        << "ShadeSurfacePoint (gi_cache_shade.comp) must evaluate local lights via GIWorldLightGrid";
 #endif
 }

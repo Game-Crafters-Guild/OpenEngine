@@ -8,12 +8,21 @@ namespace GameEngine::TerrainECS
 // The tests' access to the private members of TerrainModifierSystem.
 struct TerrainModifierSystemTestAccess
 {
+    // Stores walls of the test's own on `tiled`, as a landed measure does, which moves the revision on.
+    static void StoreFlattenWalls(TiledTerrainData& tiled, std::vector<FlattenWall> walls)
+    {
+        TerrainModifierSystem::StoreFlattenWalls(tiled, std::move(walls));
+    }
+
     // The inputs of the system's stack with an empty footprint. The tests read only the stack, so the height scale
     // is not set.
     static void FillBakeInputsWithTheStack(const TerrainModifierSystem& system, ModifierBakeInputs& inputs)
     {
         FillModifierBakeInputs({}, kHeightScaleNotSet, /*terrainOriginY*/ 0.0f, system.m_Stack, inputs);
     }
+
+    // The stack of the last gather.
+    static std::shared_ptr<const ModifierStack> StackOf(const TerrainModifierSystem& system) { return system.m_Stack; }
 
     // Registers the system's grass gate on `tracker`, as Update does on the engine's tracker.
     static void ReportLoadingWork(TerrainModifierSystem& system, SceneLoadTracker& tracker)

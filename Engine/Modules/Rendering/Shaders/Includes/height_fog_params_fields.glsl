@@ -1,4 +1,4 @@
-// The HeightFogParams UBO field list: std140, 368 bytes, mirrored on the C++ side by
+// The HeightFogParams UBO field list: std140, 384 bytes, mirrored on the C++ side by
 // HeightFogParamsUBO (HeightFogParamsUBO.h). Included inside the block declaration so the layout
 // is written once:
 //   layout(set = 0, binding = N, std140) uniform HeightFogParamsBlock
@@ -78,3 +78,5 @@ vec4 noiseOriginFraction[3];
 // The forward fog counts only the part of the camera ray where dot(xyz, p) + w >= 0, p relative to the
 // view's render origin. All zero: the whole ray.
 vec4 startPlane;
+// The optical depth of the sky fill at the horizon (HeightFogSkyHorizonOpticalDepth, HeightFogParamsUBO.cpp).
+float skyHorizonOpticalDepth;

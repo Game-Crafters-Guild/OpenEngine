@@ -60,6 +60,21 @@ enum class ActivationMode : uint8
     DontActivate,
 };
 
+/// The pose of a body and the user data (BodySettings::userData) it was made with.
+struct BodyPose
+{
+    uint64 userData = 0;
+    Transform pose{};
+};
+
+/// What PhysicsWorld::GetMovingBodyPoses does with its record of the bodies that SetBodyTransform moved.
+/// PhysicsStepSystem clears it before each step; every other caller keeps it.
+enum class MovedBodyRecord : uint8
+{
+    Keep,
+    Clear,
+};
+
 // Collision layers are kept small (0..31 recommended) so masks can stay 32-bit.
 using CollisionLayer = uint16;
 

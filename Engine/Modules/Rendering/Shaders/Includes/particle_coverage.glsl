@@ -24,6 +24,16 @@ bool GE_ParticleDrawsNothing(float opacity)
     return opacity <= 0.0;
 }
 
+// The next frame's share of the color, `blend` (0 to 1) of the way between two frames of a sheet, where the draw's
+// blend scales the color by the alpha: each frame gives its color by its alpha, so a frame that is clear there gives
+// none, and the sprite shows the crossfade of its two frames. Where both are clear the color does not show.
+float GE_ParticleNextFrameColorShare(float alpha, float nextAlpha, float blend)
+{
+    float next = nextAlpha * blend;
+    float both = alpha * (1.0 - blend) + next;
+    return both > 0.0 ? next / both : blend;
+}
+
 // The factor a particle's colour or emission takes for its near-camera fade: the fade to the power the
 // particle renderer derives from the material's blend (NearFadeColorExponent, ParticleMaterials.cpp,
 // which states the rule per blend): 0 where the alpha already fades the colour as far as it should or

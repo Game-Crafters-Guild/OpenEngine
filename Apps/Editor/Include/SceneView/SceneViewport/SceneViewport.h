@@ -69,6 +69,10 @@ public:
     void TickOverlays();
     /// The pane's rotation gizmo, or null when the layout has none.
     const UIElement* GetRotationGizmo() const;
+    /// Ends the active tool's hover when the pointer moves onto a control on `layer`, the view overlay layer on this
+    /// pane (ViewOverlayHost::PublishViewport). The layer stops each move on its controls, so the pane gets none of
+    /// them. A second call with the same layer does nothing.
+    void WatchOverlayLayer(UIElement& layer);
     /// Makes this pane the host's active pane and clears the keyboard focus, so the camera keys go to the
     /// editor's input actions. A press in the pane or on its rotation gizmo calls it. While another pane of the
     /// same host drags, the pane does not become active; the focus is cleared all the same.
@@ -129,6 +133,7 @@ private:
     void OnMouseMove(UIEvent& ev);
     void OnMouseEnter(UIEvent& ev);
     void OnMouseLeave(UIEvent& ev);
+    void OnPointerOntoOverlayLayer();
     void OnScroll(UIEvent& ev);
     void OnKeyDown(UIEvent& ev);
     void OnKeyUp(UIEvent& ev);
@@ -178,6 +183,7 @@ private:
     SceneViewMeasureOverlay* m_MeasureOverlay = nullptr; // not owned
     SceneViewRulerOverlay* m_RulerOverlay = nullptr; // not owned
     ViewportRotationGizmo* m_RotationGizmo = nullptr; // not owned
+    WeakRef<UIElement> m_WatchedOverlayLayer;
     // Declared last, so it is destroyed first: it removes its preview through the binding.
     std::unique_ptr<SceneViewportDrop> m_Drop;
 };

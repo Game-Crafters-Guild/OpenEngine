@@ -93,7 +93,7 @@ struct UnityImportEditorModuleRegistrar
                  // the editor so path-form scene references (seeded
                  // Models_Unity FBX, staged source textures) resolve at open
                  // instead of racing the FileWatcher debounce. Runs on the
-                 // modal's worker thread.
+                 // modal's import job.
                  modal->SetOnAssetsChanged([](const std::vector<std::filesystem::path>& movedFiles) {
                      const size_t failed =
                          Editor::EditorSceneCommands::Get().RegisterImportedAssets(movedFiles);

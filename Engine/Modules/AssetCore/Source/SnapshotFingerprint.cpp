@@ -53,7 +53,6 @@ std::string SnapshotFingerprint::ReadHash(const std::filesystem::path& path, int
     if (!in.IsOpen())
         return {};
 
-    // A sample whose seek fails stays empty; its offset is hashed all the same.
     const std::vector<Sample> plan = HashSamples(size, prefixFormMaxFileBytes);
     uint64_t totalBytes = 0;
     for (const Sample& sample : plan)
@@ -65,10 +64,12 @@ std::string SnapshotFingerprint::ReadHash(const std::filesystem::path& path, int
     {
         uint8_t* const sampleBytes = next;
         next += plan[i].Bytes;
-        if (plan[i].Bytes == 0 || !in.SeekTo(plan[i].Offset))
+        if (plan[i].Bytes == 0)
             continue;
-        const int64_t got = in.Read(sampleBytes, static_cast<size_t>(plan[i].Bytes));
-        samples[i] = {sampleBytes, static_cast<size_t>(std::max<int64_t>(got, 0))};
+        const int64_t got = in.SeekTo(plan[i].Offset) ? in.Read(sampleBytes, plan[i].Bytes) : -1;
+        if (got < 0)
+            return {};
+        samples[i] = {sampleBytes, static_cast<size_t>(got)};
     }
     return FoldHash(size, prefixFormMaxFileBytes, samples);
 }

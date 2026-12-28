@@ -79,6 +79,8 @@ inline VkAccessFlags TranslateResourceAccessMask(uint64_t maskVal)
         flags |= VK_ACCESS_TRANSFER_WRITE_BIT;
     if (has(AccessMask::IndirectCommandRead))
         flags |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    if (has(AccessMask::UniformRead))
+        flags |= VK_ACCESS_UNIFORM_READ_BIT;
 
     return flags;
 }
@@ -192,60 +194,6 @@ inline VkResolveModeFlagBits TranslateResolveModeToVulkan(RenderPassDesc::Resolv
         return VK_RESOLVE_MODE_MAX_BIT;
     }
     return VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-}
-
-// Map Vulkan resolve flags to engine capability bits (for IDevice::GetCapabilities)
-inline uint32_t TranslateVulkanResolveModesToEngine(VkResolveModeFlags vkFlags)
-{
-    uint32_t engineFlags = 0;
-    if (vkFlags & VK_RESOLVE_MODE_SAMPLE_ZERO_BIT)
-        engineFlags |= ResolveModeToBit(RenderPassDesc::ResolveMode::SampleZero);
-    if (vkFlags & VK_RESOLVE_MODE_AVERAGE_BIT)
-        engineFlags |= ResolveModeToBit(RenderPassDesc::ResolveMode::Average);
-    if (vkFlags & VK_RESOLVE_MODE_MIN_BIT)
-        engineFlags |= ResolveModeToBit(RenderPassDesc::ResolveMode::Min);
-    if (vkFlags & VK_RESOLVE_MODE_MAX_BIT)
-        engineFlags |= ResolveModeToBit(RenderPassDesc::ResolveMode::Max);
-    return engineFlags;
-}
-
-// Helper to check if a Vulkan capability flag matches an engine-level request (which is mapped to engine bits)
-// This converts the Vulkan bit (e.g. VK_RESOLVE_MODE_AVERAGE_BIT) to its corresponding engine bit,
-// then checks if that bit is present in the device's engine-level capability mask.
-inline bool CheckResolveModeSupport(const RenderingDeviceCapabilities& caps, VkResolveModeFlagBits mode)
-{
-    uint32_t requiredEngineBit = 0;
-    // Note: We use the engine bit conversion logic manually here because TranslateVulkanResolveModesToEngine takes a mask, not a single bit.
-    if (mode == VK_RESOLVE_MODE_SAMPLE_ZERO_BIT)
-        requiredEngineBit = ResolveModeToBit(RenderPassDesc::ResolveMode::SampleZero);
-    else if (mode == VK_RESOLVE_MODE_AVERAGE_BIT)
-        requiredEngineBit = ResolveModeToBit(RenderPassDesc::ResolveMode::Average);
-    else if (mode == VK_RESOLVE_MODE_MIN_BIT)
-        requiredEngineBit = ResolveModeToBit(RenderPassDesc::ResolveMode::Min);
-    else if (mode == VK_RESOLVE_MODE_MAX_BIT)
-        requiredEngineBit = ResolveModeToBit(RenderPassDesc::ResolveMode::Max);
-
-    // Resolve mode NONE or unknown mode: treat as unsupported here and let callers
-    // handle special cases explicitly.
-    if (requiredEngineBit == 0)
-        return false;
-
-    // Check against both depth and stencil capabilities. Callers that care about a
-    // specific aspect should use the more specific helpers below.
-    uint32_t unionCaps = caps.supportedDepthResolveModes | caps.supportedStencilResolveModes;
-    return (unionCaps & requiredEngineBit) != 0;
-}
-
-inline bool CheckDepthResolveSupport(const RenderingDeviceCapabilities& caps, VkResolveModeFlagBits mode)
-{
-    uint32_t requiredEngineBit = TranslateVulkanResolveModesToEngine(mode);
-    return (caps.supportedDepthResolveModes & requiredEngineBit) != 0;
-}
-
-inline bool CheckStencilResolveSupport(const RenderingDeviceCapabilities& caps, VkResolveModeFlagBits mode)
-{
-    uint32_t requiredEngineBit = TranslateVulkanResolveModesToEngine(mode);
-    return (caps.supportedStencilResolveModes & requiredEngineBit) != 0;
 }
 
 // Pipeline state conversions

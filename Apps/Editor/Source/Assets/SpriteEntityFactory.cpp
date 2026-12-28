@@ -6,16 +6,16 @@
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
 #include "Assets/TextureAsset.h"
-#include "Components/Name.h"
 #include "Components/Rendering/MeshRenderer.h"
 #include "Components/Transform.h"
+#include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
 #include "Editor/Entities/EntityMaterialTextureAssign.h"
+#include "Editor/Hierarchy/HierarchyOrdering.h"
 #include "Engine/Rendering/PrimitiveGenerator.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Logger/Logger.h"
-
-#include <cstring>
+#include "Types/PathUtils.h"
 
 namespace GameEngine::Editor
 {
@@ -68,16 +68,6 @@ ECS::EntityHandle CreateSpriteEntityFromTexture(
     const float texW = static_cast<float>(texture->GetWidth());
     const float texH = static_cast<float>(texture->GetHeight());
 
-    ECS::EntityHandle e = world.CreateEntity();
-    if (!e.IsValid())
-        return {};
-
-    Components::Name nm{};
-    std::memset(nm.value, 0, sizeof(nm.value));
-    const std::string stem = texturePath.stem().string();
-    std::strncpy(nm.value, stem.c_str(), sizeof(nm.value) - 1);
-    world.AddComponentImmediate(e, nm);
-
     // Plane primitive is 1x1 in XZ with Y+ normal. Use 1 world unit per texel
     // so dropped sprites render at native size in pixel-perfect 2D at 1x zoom
     // (1 world unit = 1 physical pixel).
@@ -101,7 +91,9 @@ ECS::EntityHandle CreateSpriteEntityFromTexture(
         xf.SetScale(scaleX, 1.0f, scaleZ);
         xf.Position = Mathematics::WorldPosition::FromVector3(worldPos);
     }
-    world.AddComponentImmediate(e, xf);
+    const ECS::EntityHandle e = MakeSceneEntity(world, PathToUtf8(texturePath.stem()), xf);
+    if (!e.IsValid())
+        return {};
 
     const GUID meshGuid = Engine::Renderer::PrimitiveGenerator::PlaneSpriteUvGuid();
     const GUID defaultMatGuid = Engine::Renderer::PrimitiveGenerator::DefaultMaterialGuid();

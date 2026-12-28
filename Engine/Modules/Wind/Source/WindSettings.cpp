@@ -6,10 +6,16 @@
 namespace GameEngine::Wind
 {
 
-Mathematics::Vector3 WindSettings::GroundVelocity() const
+Mathematics::Vector2 WindLayer::Velocity() const
 {
     const Math::SinAndCos direction = Math::SinCos(Mathematics::ToRadians(BlowsTowardDegrees));
-    return Mathematics::Vector3(direction.Cos * SpeedMetersPerSecond, 0.0f, direction.Sin * SpeedMetersPerSecond);
+    return Mathematics::Vector2(direction.Cos * SpeedMetersPerSecond, direction.Sin * SpeedMetersPerSecond);
+}
+
+Mathematics::Vector3 WindSettings::GroundVelocity() const
+{
+    const auto velocity = WindLayer{0.0f, BlowsTowardDegrees, SpeedMetersPerSecond}.Velocity();
+    return Mathematics::Vector3(velocity.x, VerticalSpeed, velocity.y);
 }
 
 } // namespace GameEngine::Wind

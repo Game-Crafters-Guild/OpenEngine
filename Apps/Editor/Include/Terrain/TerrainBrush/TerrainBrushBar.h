@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ECS/ECS.h"
+#include "Events/Event.h"
 #include "Terrain/TerrainBrush/TerrainBrushSettings.h"
 #include "UI/Controls/Dropdown.h"
 #include "UI/UIElement.h"
@@ -33,11 +34,13 @@ public:
     /// The most lines a form may take.
     static constexpr int kMaxLines = 3;
 
-    /// A hand modifier the target list offers: the zone a pick pins, and its name in the Hierarchy.
+    /// A hand modifier the target list offers: the zone a pick pins, its name in the Hierarchy, and the name of its
+    /// terrain when that is not the terrain under the brush (empty on the terrain under the brush).
     struct Modifier
     {
         ECS::EntityHandle Zone;
         std::string Name;
+        std::string Terrain;
         bool operator==(const Modifier&) const = default;
     };
 
@@ -49,8 +52,9 @@ public:
 
     /// Shows the bound settings without changing them, and where the next stroke goes: `surface` is what it writes;
     /// on a hand zone `target` is the zone the next stroke writes, named `targetName`, both empty when it makes a new
-    /// one; `materialName` names the material a Paint stroke paints. A pin that is not `target` reads as out of
-    /// reach. On a planet the target list is off and reads "Planet", and Paint is disabled. Cheap when nothing changed.
+    /// one; `materialName` names the material a Paint stroke paints. A pin that is not `target` reads as outside
+    /// its area, or names its terrain when that is another terrain. On a planet the target list is off and reads
+    /// "Planet", and Paint is disabled. On a subscene it reads "Nothing here". Cheap when nothing changed.
     void Refresh(SceneTools::TerrainStrokeSurface surface, ECS::EntityHandle target, std::string_view targetName,
                  std::string_view materialName);
 
@@ -85,6 +89,8 @@ private:
         bool operator==(const StateInputs&) const = default;
     };
 
+    // Writes the tooltips with a key, and lets the next Refresh write those that depend on the brush.
+    void ShowKeys();
     void ShowMode();
     void ShowModeNames();
     void ShowStrength();
@@ -140,7 +146,8 @@ private:
     ECS::EntityHandle m_ShownPin{};
     ECS::EntityHandle m_ShownTargetZone{};
     bool m_ShownTargetValid = false;
-    // The header in three parts, and the list width it was fitted to: "Auto: " + the name + ": out of reach".
+    // The header in three parts, and the list width it was fitted to: "Auto: " + the name + " (outside its area)"
+    // or " on " + its terrain.
     std::string m_HeaderPrefix;
     std::string m_HeaderName;
     std::string m_HeaderSuffix;
@@ -163,6 +170,7 @@ private:
     uint64_t m_FittedContentVersion = 0;
     int m_Form = 0;
     uint64_t m_ContentVersion = 0;
+    EventSubscription m_KeyboardLayoutChanged;
 };
 
 } // namespace GameEngine::Editor

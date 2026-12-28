@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include "Mathematics/Vector2.h"
+#include "Platform/KeyStroke.h"
 #include "Types/StringId.h"
 #include <vector>
 
@@ -121,12 +122,12 @@ class IRawInputSink
     virtual ~IRawInputSink() = default;
 
     /// A key press, repeat or release from the platform.
-    /// @param key    Engine key code (KeyCodes.h).
+    /// @param key    The key's place and what the layout prints there (engine key codes, KeyCodes.h).
     /// @param action kKeyActionPress, kKeyActionRepeat or kKeyActionRelease.
     /// @param mods   Platform modifier mask (kModShortcutMask bits) as held when
     ///               the event was generated.
     /// @return Whether this sink consumed a press; releases always answer false.
-    virtual bool OnKey(int key, int action, int mods) = 0;
+    virtual bool OnKey(const Platform::KeyStroke& key, int action, int mods) = 0;
     virtual void OnChar(unsigned int codepoint) = 0;
     /// A mouse button transition. Pointer entries carry the platform's modifier
     /// mask for the same reason keys do: a chorded binding cannot be judged
@@ -168,8 +169,8 @@ class IRawInputSink
     /// @param axisCount    Number of entries in `axes`.
     /// @param connected    Whether a pad occupies the slot.
     virtual void OnGamepadState(int gamepadIndex, const float* axes, int axisCount, bool connected) = 0;
-    /// A gamepad button transition, differenced from the per-frame poll. A pad
-    /// carries no modifiers, so there is no mask to judge a chord against.
+    /// A gamepad button transition, differenced from the per-frame poll. A pad has no
+    /// modifiers of its own: a chorded binding is judged by the keyboard modifiers this sink holds.
     /// @param gamepadIndex Slot index (0 is the first pad).
     /// @param button       Gamepad button code (GamepadCodes.h).
     /// @param down         True for a press, false for a release.
@@ -305,10 +306,11 @@ class InputSystem : public IRawInputSink
     // Match the current keyboard bindings of one action in an enabled context.
     // This queries binding configuration only: no polling claims, frame-state
     // changes, or callbacks. Context stack priority does not disable bindings.
-    bool MatchesKeyBinding(const ContextId& context, const ActionId& action, KeyCode key, int mods) const;
+    bool MatchesKeyBinding(const ContextId& context, const ActionId& action, const Platform::KeyStroke& key,
+                           int mods) const;
     // True when a hostReserved action of any enabled context is bound to this
     // key and modifier set. Same side-effect-free query as MatchesKeyBinding.
-    bool IsHostReservedKey(KeyCode key, int mods) const;
+    bool IsHostReservedKey(const Platform::KeyStroke& key, int mods) const;
     void RemoveAction(const ContextId& context, const ActionId& id);
 
     void BindKey(const ContextId& context, const ActionId& id, const ActionBinding& binding);
@@ -338,7 +340,7 @@ class InputSystem : public IRawInputSink
     bool DeserializeBindingsFromJson(const std::string& json);
 
     // IRawInputSink implementation (called from Platform::Window)
-    bool OnKey(int key, int action, int mods) override;
+    bool OnKey(const Platform::KeyStroke& key, int action, int mods) override;
     void OnChar(unsigned int codepoint) override;
     bool OnMouseButton(int button, bool down, int mods) override;
     void OnMouseMove(Mathematics::Vector2 position) override;

@@ -162,7 +162,7 @@ AssetKind ResolveAssetKind(AssetManager* assets, const GUID& guid)
     AssetMetadata metadata{};
     if (!assets || !assets->GetRegistry().TryGetAssetMetadata(guid, metadata))
         return AssetKind::Raster;
-    std::string extension = metadata.Path.extension().string();
+    std::string extension = PathToNativeUtf8(metadata.Path.OnDisk().extension());
     std::transform(extension.begin(), extension.end(), extension.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     if (extension != ".svg")
@@ -294,8 +294,11 @@ GUID BackgroundImageCache::ResolvePath(const std::string& path, const std::strin
     if (path.empty() || !m_Assets)
         return GUID::Null();
 
-    const std::string norm = UIUtil::NormalizeCssUrlPath(path);
-    if (norm.empty())
+    const std::string normalized = UIUtil::NormalizeCssUrlPath(path);
+    if (normalized.empty())
+        return GUID::Null();
+    const std::optional<std::filesystem::path> assetPath = PathFromUtf8IfValid(normalized);
+    if (!assetPath)
         return GUID::Null();
 
     // Source-aware resolution: when CSS specified `url("editor:path")` or
@@ -303,13 +306,13 @@ GUID BackgroundImageCache::ResolvePath(const std::string& path, const std::strin
     // priority fallback). Let AssetManager register the file as part of
     // resolving the GUID; this covers first-run editor assets whose registry
     // entries do not exist yet immediately after a fresh build.
-    const GUID guid = sourceAlias.empty() ? m_Assets->ResolveAssetGuid(norm)
-                                          : m_Assets->ResolveAssetGuid(norm, sourceAlias);
+    const GUID guid = sourceAlias.empty() ? m_Assets->ResolveAssetGuid(*assetPath)
+                                          : m_Assets->ResolveAssetGuid(*assetPath, sourceAlias);
     if (!guid.IsNull())
     {
         StorePathGuid(m_State->PathToGuid, path, sourceAlias, guid);
-        if (norm != path)
-            StorePathGuid(m_State->PathToGuid, norm, sourceAlias, guid);
+        if (normalized != path)
+            StorePathGuid(m_State->PathToGuid, normalized, sourceAlias, guid);
     }
     return guid;
 }

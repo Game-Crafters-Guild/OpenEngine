@@ -3,10 +3,13 @@
 
 #include "DayCycleEditorTestFixture.h"
 
+#include "Assets/AssetFileLook.h"
+#include "Assets/FollowedAssetPath.h"
 #include "Components/Rendering/Light.h"
 #include "Components/Rendering/PostProcessVolume.h"
 #include "Components/Transform.h"
 #include "DayCycle/DayCycleAxis.h"
+#include "DayCycle/DayCycleProfile/DayCycleProfileControls.h"
 #include "DayCycle/DayCycleScrub.h"
 #include "DayCycle/DayCycleWindow/DayCycleWindow.h"
 #include "Editor/Entities/EditorECSHelpers.h"
@@ -14,13 +17,42 @@
 #include "Mathematics/Quaternion.h"
 #include "Mathematics/Vector3.h"
 #include "Mathematics/WorldPosition.h"
+#include "Memory/AllocationCountScope.h"
+#include "Memory/Testing/EngineAllocationsCounted.h"
+#include "Panels/SaveSceneChangesModal.h"
 #include "UI/Controls/CurveField.h"
+#include "UI/UIManager.h"
+#include "UnsavedDocuments/UnsavedDocumentOwner.h"
+
+#include "SceneViewNoticeRecorder.h"
+#include "ScopedReadOnlyFile.h"
 
 #include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <span>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
 
 using namespace GameEngine;
 using namespace GameEngine::Editor;
 using namespace GameEngine::DayCycleEditorTesting;
+
+namespace
+{
+// The Marsh profile of another person, in which the second key of the first track has this value.
+std::string PulledMarsh(float value)
+{
+    DayCycleProfileData profile;
+    std::string error;
+    EXPECT_TRUE(ParseDayCycleProfile(kMarshProfile, profile, error)) << error;
+    profile.Tracks.front().Keys.Keys[1].Value = value;
+    return WriteDayCycleProfile(profile);
+}
+} // namespace
 
 // The window opens the shipped Default by its place in the editor source; the asset browser hands the
 // inspector the same file under the path the registry stores. Both are one profile, so one copy.
@@ -32,7 +64,8 @@ TEST_F(DayCycleEditorTests, TheWindowAndTheInspectorOpenTheShippedDefaultAsOneCo
     UIElement inspector;
     BuildInspector(inspector, asset);
     EXPECT_EQ(DayCycleWorkingCopy::MostRecent().get(), window.GetProfile().get())
-        << "the inspector opened a second copy of " << asset.GetPath() << " beside " << window.GetProfile()->GetPath();
+        << "the inspector opened a second copy of " << asset.GetPath().Shown() << " beside "
+        << window.GetProfile()->GetPath();
 }
 
 // An edit on either surface is the other's: one undo step, one unsaved mark, one profile. The window's
@@ -65,7 +98,7 @@ TEST_F(DayCycleEditorTests, TheInspectorAndTheWindowShareOneWorkingCopy)
     // One Save, from either surface, clears the mark on both.
     Undo.Redo();
     std::string error;
-    ASSERT_TRUE(window.GetProfile()->Save(error)) << error;
+    ASSERT_EQ(window.GetProfile()->Save(error), DocumentSave::Saved) << error;
     EXPECT_FALSE(HasText(inspector, "Unsaved changes"));
     DayCycleProfileData saved;
     ASSERT_TRUE(ParseDayCycleProfile(ReadText(Root / "Project" / "DayCycles" / "Marsh.daycycle.json"), saved, error))
@@ -92,6 +125,478 @@ TEST_F(DayCycleEditorTests, SaveACopyMovesTheEditsIntoTheCopy)
     EXPECT_EQ(copy->GetData().Name, "Default copy") << "the copy reads like the shipped profile";
     EXPECT_EQ(copy->GetPath().filename(), "Default copy.daycycle.json");
     EXPECT_EQ(DayCycleWorkingCopy::MostRecent().get(), copy.get());
+}
+
+// The question before a quit names each unsaved profile. Its Save writes the project's profile in place and the edits
+// of a shipped one into a copy, as the question says, and gives the reason for each that is not saved. Another project
+// without a save drops the edits.
+TEST_F(DayCycleEditorTests, TheQuestionBeforeAQuitIsForTheProfilesToo)
+{
+    std::string error;
+    const std::filesystem::path marshFile = WriteProjectProfile(kMarshProfile);
+    const std::shared_ptr<DayCycleWorkingCopy> marsh = DayCycleWorkingCopy::Open(Assets, marshFile, error);
+    ASSERT_NE(marsh, nullptr) << error;
+    const std::shared_ptr<DayCycleWorkingCopy> shipped = DayCycleWorkingCopy::Open(Assets, ShippedDefault(), error);
+    ASSERT_NE(shipped, nullptr) << error;
+    const auto edit = [this](DayCycleWorkingCopy& profile, float value)
+    {
+        DayCycleProfileData edited = profile.GetData();
+        edited.Tracks.front().Keys.Keys[1].Value = value;
+        profile.Commit(edited, "Edit", &Undo);
+    };
+    EXPECT_TRUE(NamesOfAllUnsavedDocuments().empty());
+    edit(*marsh, -2.0f);
+    edit(*shipped, -2.0f);
+    EXPECT_EQ(NamesOfAllUnsavedDocuments(),
+              (std::vector<std::string>{"Marsh.daycycle.json", "Default.daycycle.json (as a copy in the project)"}));
+
+    UIElement root;
+    std::vector<std::string> notSaved;
+    const auto save = [&](UIElement* questionRoot)
+    { SaveAllUnsavedDocuments(questionRoot, [&](std::vector<std::string> texts) { notSaved = std::move(texts); }); };
+    {
+        const TestUtils::ScopedReadOnlyFile readOnly(marshFile);
+        save(&root);
+    }
+    ASSERT_EQ(notSaved.size(), 1u);
+    EXPECT_NE(notSaved.front().find("'Marsh.daycycle.json' was not saved"), std::string::npos) << notSaved.front();
+    EXPECT_EQ(NamesOfAllUnsavedDocuments(), std::vector<std::string>{"Marsh.daycycle.json"});
+    EXPECT_TRUE(std::filesystem::exists(marshFile.parent_path() / "Default copy.daycycle.json"));
+
+    save(&root);
+    EXPECT_TRUE(notSaved.empty());
+    DayCycleProfileData saved;
+    ASSERT_TRUE(ParseDayCycleProfile(ReadText(marshFile), saved, error)) << error;
+    EXPECT_FLOAT_EQ(saved.Tracks.front().Keys.Keys[1].Value, -2.0f);
+
+    // Nobody read a question, so the text says where the edits of the shipped profile are.
+    edit(*shipped, -2.0f);
+    save(nullptr);
+    ASSERT_EQ(notSaved.size(), 1u);
+    EXPECT_NE(notSaved.front().find("Default copy1.daycycle.json"), std::string::npos) << notSaved.front();
+
+    edit(*marsh, -3.0f);
+    DiscardAllUnsavedDocuments();
+    EXPECT_TRUE(NamesOfAllUnsavedDocuments().empty());
+    EXPECT_EQ(DayCycleWorkingCopy::MostRecent(), nullptr);
+}
+
+// The user renames the file of a profile that has unsaved edits. The save writes them under the new name.
+TEST_F(DayCycleEditorTests, TheSaveFollowsAProfileThatTheUserRenamed)
+{
+    std::string error;
+    const std::filesystem::path marshFile = WriteProjectProfile(kMarshProfile);
+    const std::shared_ptr<DayCycleWorkingCopy> marsh = DayCycleWorkingCopy::Open(Assets, marshFile, error);
+    ASSERT_NE(marsh, nullptr) << error;
+    DayCycleProfileData edited = marsh->GetData();
+    edited.Tracks.front().Keys.Keys[1].Value = -2.0f;
+    marsh->Commit(edited, "Edit", &Undo);
+
+    const std::filesystem::path fenFile = marshFile.parent_path() / "Fen.daycycle.json";
+    std::filesystem::rename(marshFile, fenFile);
+    const AssetRename move{Assets.ResolveAssetGuid(marshFile), marshFile, fenFile};
+    Assets.AssetsRenamed.Invoke(std::span(&move, 1u));
+    EXPECT_EQ(NamesOfAllUnsavedDocuments(), std::vector<std::string>{"Fen.daycycle.json"});
+    EXPECT_EQ(marsh->Save(error), DocumentSave::Saved) << error;
+    EXPECT_FALSE(std::filesystem::exists(marshFile)) << "the profile is back under its old name";
+    DayCycleProfileData saved;
+    ASSERT_TRUE(ParseDayCycleProfile(ReadText(fenFile), saved, error)) << error;
+    EXPECT_FLOAT_EQ(saved.Tracks.front().Keys.Keys[1].Value, -2.0f);
+}
+
+// A pull changed the file of a profile with an unsaved edit. Each save asks first: Save, and the save before a quit.
+// Without a screen the edit goes into a new profile, and the profile shows its file again.
+TEST_F(DayCycleEditorTests, ASaveDoesNotReplaceAProfileThatChangedOnDisk)
+{
+    std::string error;
+    const std::filesystem::path file = WriteProjectProfile(kMarshProfile);
+    const std::shared_ptr<DayCycleWorkingCopy> marsh = DayCycleWorkingCopy::Open(Assets, file, error);
+    ASSERT_NE(marsh, nullptr) << error;
+    DayCycleProfileData edited = marsh->GetData();
+    edited.Tracks.front().Keys.Keys[1].Value = -2.0f;
+    marsh->Commit(edited, "Edit", &Undo);
+    const std::string pulled = PulledMarsh(-3.0f);
+    std::ofstream(file, std::ios::binary | std::ios::trunc) << pulled;
+
+    EXPECT_EQ(marsh->Save(error), DocumentSave::ChangedOnDisk);
+    UIElement window;
+    int ends = 0;
+    SaveAllUnsavedDocuments(&window, [&ends](std::vector<std::string>) { ++ends; });
+    auto* question = dynamic_cast<SaveSceneChangesModal*>(window.FindById(HashStringId("ChangedFileQuestion")));
+    ASSERT_NE(question, nullptr);
+    question->ChooseCancel();
+    EXPECT_EQ(ends, 0);
+    EXPECT_EQ(ReadText(file), pulled);
+
+    std::vector<std::string> texts;
+    SaveAllUnsavedDocuments(nullptr, [&](std::vector<std::string> given) { ++ends; texts = std::move(given); });
+    EXPECT_EQ(ends, 1);
+    ASSERT_EQ(texts.size(), 1u);
+    EXPECT_NE(texts.front().find("in the new profile"), std::string::npos) << texts.front();
+    EXPECT_EQ(ReadText(file), pulled);
+    EXPECT_FLOAT_EQ(marsh->GetData().Tracks.front().Keys.Keys[1].Value, -3.0f);
+    EXPECT_FLOAT_EQ(DayCycleWorkingCopy::MostRecent()->GetData().Tracks.front().Keys.Keys[1].Value, -2.0f);
+    EXPECT_TRUE(NamesOfAllUnsavedDocuments().empty());
+}
+
+TEST_F(DayCycleEditorTests, ReplaceWritesTheEditsOverTheProfileThatChangedOnDisk)
+{
+    std::string error;
+    const std::filesystem::path file = WriteProjectProfile(kMarshProfile);
+    const std::shared_ptr<DayCycleWorkingCopy> marsh = DayCycleWorkingCopy::Open(Assets, file, error);
+    ASSERT_NE(marsh, nullptr) << error;
+    DayCycleProfileData edited = marsh->GetData();
+    edited.Tracks.front().Keys.Keys[1].Value = -2.0f;
+    marsh->Commit(edited, "Edit", &Undo);
+    std::ofstream(file, std::ios::binary | std::ios::trunc) << PulledMarsh(-3.0f);
+
+    UIElement window;
+    int ends = 0;
+    SaveAllUnsavedDocuments(&window, [&ends](std::vector<std::string>) { ++ends; });
+    auto* question = dynamic_cast<SaveSceneChangesModal*>(window.FindById(HashStringId("ChangedFileQuestion")));
+    ASSERT_NE(question, nullptr);
+    question->ChooseDontSave();
+    EXPECT_EQ(ends, 1);
+    DayCycleProfileData saved;
+    ASSERT_TRUE(ParseDayCycleProfile(ReadText(file), saved, error)) << error;
+    EXPECT_FLOAT_EQ(saved.Tracks.front().Keys.Keys[1].Value, -2.0f);
+}
+
+// A profile without unsaved edits takes the text of its file. An undo of the edit from before does not put the old
+// profile back, so a save changes no value of the pull.
+TEST_F(DayCycleEditorTests, AnUndoKeepsTheProfileThatCameFromOutsideUntilTheUserGivesItUp)
+{
+    std::string error;
+    const std::filesystem::path file = WriteProjectProfile(kMarshProfile);
+    const std::shared_ptr<DayCycleWorkingCopy> marsh = DayCycleWorkingCopy::Open(Assets, file, error);
+    ASSERT_NE(marsh, nullptr) << error;
+    const auto value = [&marsh] { return marsh->GetData().Tracks.front().Keys.Keys[1].Value; };
+    const float before = value();
+    DayCycleProfileData edited = marsh->GetData();
+    edited.Tracks.front().Keys.Keys[1].Value = -2.0f;
+    marsh->Commit(edited, "Edit", &Undo);
+    ASSERT_EQ(marsh->Save(error), DocumentSave::Saved) << error;
+
+    std::ofstream(file, std::ios::binary | std::ios::trunc) << PulledMarsh(-3.0f);
+    const GUID guid = Assets.ResolveAssetGuid(file);
+    Assets.FilesChanged.Invoke(std::span(&guid, 1u));
+    for (int read = 0; read < 2; ++read)
+    {
+        EXPECT_FLOAT_EQ(value(), -2.0f);
+        std::this_thread::sleep_for(AssetFileLook::kInterval);
+        TakeNewTextsOfAllDocuments(&Undo);
+    }
+    EXPECT_FLOAT_EQ(value(), -3.0f);
+    EXPECT_FALSE(marsh->IsDirty());
+
+    EXPECT_FALSE(Undo.Undo());
+    EXPECT_FLOAT_EQ(value(), -3.0f);
+    EXPECT_FALSE(marsh->IsDirty());
+    ASSERT_TRUE(Undo.GetRefusal().has_value());
+    EXPECT_TRUE(Undo.ReplayAnyway(*Undo.GetRefusal()));
+    EXPECT_FLOAT_EQ(value(), before);
+    EXPECT_TRUE(Undo.Redo());
+    EXPECT_FLOAT_EQ(value(), -3.0f);
+}
+
+// The user drags a key against the limit of its track, so the profile shows the data of its file. A pull waits for the
+// end of the drag, because the next step of the drag would write the keys from before over it.
+TEST_F(DayCycleEditorTests, AProfileThatTheUserDragsTakesTheNewTextAfterTheDrag)
+{
+    std::string error;
+    const std::filesystem::path file = WriteProjectProfile(kMarshProfile);
+    const std::shared_ptr<DayCycleWorkingCopy> marsh = DayCycleWorkingCopy::Open(Assets, file, error);
+    ASSERT_NE(marsh, nullptr) << error;
+    const auto value = [&marsh] { return marsh->GetData().Tracks.front().Keys.Keys[1].Value; };
+    const DayCycleProfileData atLimit = marsh->GetData();
+    marsh->Preview(atLimit);
+    ASSERT_FALSE(marsh->IsDirty());
+
+    std::ofstream(file, std::ios::binary | std::ios::trunc) << PulledMarsh(-3.0f);
+    const GUID guid = Assets.ResolveAssetGuid(file);
+    Assets.FilesChanged.Invoke(std::span(&guid, 1u));
+    const auto takeNewTexts = []
+    {
+        for (int read = 0; read < 2; ++read)
+        {
+            std::this_thread::sleep_for(AssetFileLook::kInterval);
+            TakeNewTextsOfAllDocuments(nullptr);
+        }
+    };
+    takeNewTexts();
+    EXPECT_FLOAT_EQ(value(), -1.5f) << "the pull came into the drag";
+
+    marsh->Commit(atLimit, "Edit", &Undo);
+    takeNewTexts();
+    EXPECT_FLOAT_EQ(value(), -3.0f);
+}
+
+// The Save button of the Day Cycle window. A second pull comes while the question about the first one is open, and the
+// user did not see it, so Replace asks again.
+TEST_F(DayCycleEditorTests, TheSaveButtonAsksAgainWhenASecondPullComesBeforeTheAnswer)
+{
+    std::string error;
+    const std::filesystem::path file = WriteProjectProfile(kMarshProfile);
+    const std::shared_ptr<DayCycleWorkingCopy> marsh = DayCycleWorkingCopy::Open(Assets, file, error);
+    ASSERT_NE(marsh, nullptr) << error;
+    UIManager manager{nullptr};
+    manager.SetRoot(std::make_unique<UIElement>());
+    UIElement& window = *manager.GetRootElement();
+    AddDayCycleSaveButton(window, marsh, {});
+    DayCycleProfileData edited = marsh->GetData();
+    edited.Tracks.front().Keys.Keys[1].Value = -2.0f;
+    marsh->Commit(edited, "Edit", &Undo);
+
+    std::ofstream(file, std::ios::binary | std::ios::trunc) << PulledMarsh(-3.0f);
+    All<Button>(window).front()->TriggerClick();
+    auto* question = dynamic_cast<SaveSceneChangesModal*>(window.FindById(HashStringId("ChangedFileQuestion")));
+    ASSERT_TRUE(question && question->IsVisible());
+    const std::string secondPull = PulledMarsh(-4.0f);
+    std::ofstream(file, std::ios::binary | std::ios::trunc) << secondPull;
+
+    question->ChooseDontSave();
+    EXPECT_EQ(ReadText(file), secondPull) << "the answer was about another text";
+    EXPECT_TRUE(question->IsVisible());
+    EXPECT_TRUE(marsh->IsDirty());
+
+    question->ChooseDontSave();
+    EXPECT_FALSE(question->IsVisible());
+    EXPECT_FALSE(marsh->IsDirty());
+    DayCycleProfileData saved;
+    ASSERT_TRUE(ParseDayCycleProfile(ReadText(file), saved, error)) << error;
+    EXPECT_FLOAT_EQ(saved.Tracks.front().Keys.Keys[1].Value, -2.0f);
+}
+
+// The Inspector builds its rows again while the question about the file waits. Reload from Disk still only reloads, and a
+// file that is gone by then gets a notice, because the caption beside Save is gone too.
+TEST_F(DayCycleEditorTests, ReloadSavesNothingAfterTheInspectorBuiltItsRowsAgain)
+{
+    std::string error;
+    const std::filesystem::path file = WriteProjectProfile(kMarshProfile);
+    const std::shared_ptr<DayCycleWorkingCopy> marsh = DayCycleWorkingCopy::Open(Assets, file, error);
+    ASSERT_NE(marsh, nullptr) << error;
+    UIManager manager{nullptr};
+    manager.SetRoot(std::make_unique<UIElement>());
+    UIElement& window = *manager.GetRootElement();
+    auto inspectorRows = std::make_unique<UIElement>();
+    UIElement& rows = *inspectorRows;
+    window.AddChild(std::move(inspectorRows));
+    AddDayCycleSaveButton(rows, marsh, {});
+    DayCycleProfileData edited = marsh->GetData();
+    edited.Tracks.front().Keys.Keys[1].Value = -2.0f;
+    marsh->Commit(edited, "Edit", &Undo);
+
+    std::ofstream(file, std::ios::binary | std::ios::trunc) << PulledMarsh(-3.0f);
+    All<Button>(rows).front()->TriggerClick();
+    auto* question = dynamic_cast<SaveSceneChangesModal*>(window.FindById(HashStringId("ChangedFileQuestion")));
+    ASSERT_TRUE(question && question->IsVisible());
+    rows.RemoveAllChildren();
+    std::filesystem::remove(file);
+    TestStubs::LastSceneViewNotice().clear();
+
+    question->ChooseSave();
+    EXPECT_FALSE(std::filesystem::exists(file)) << "the reload wrote the edits into a new file";
+    EXPECT_TRUE(marsh->IsDirty());
+    EXPECT_NE(TestStubs::LastSceneViewNotice().find("Could not read"), std::string::npos)
+        << TestStubs::LastSceneViewNotice();
+}
+
+// A pull reports the file of a profile with unsaved edits. The look at the file waits for the next save, and each frame
+// until then costs no write of the profile as text.
+TEST_F(DayCycleEditorTests, AProfileWithEditsWaitsForTheSaveWithoutWorkInEachFrame)
+{
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << "this build does not count allocations";
+    std::string error;
+    const std::filesystem::path file = WriteProjectProfile(kMarshProfile);
+    const std::shared_ptr<DayCycleWorkingCopy> marsh = DayCycleWorkingCopy::Open(Assets, file, error);
+    ASSERT_NE(marsh, nullptr) << error;
+    DayCycleProfileData edited = marsh->GetData();
+    edited.Tracks.front().Keys.Keys[1].Value = -2.0f;
+    marsh->Commit(edited, "Edit", &Undo);
+    const GUID guid = Assets.ResolveAssetGuid(file);
+    Assets.FilesChanged.Invoke(std::span(&guid, 1u));
+
+    {
+        const Memory::AllocationCountScope control(Memory::CountWindow::ThisThread);
+        (void)WriteDayCycleProfile(edited);
+        ASSERT_GT(control.Count(), 0u);
+    }
+    const Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+    marsh->TakeNewText();
+    EXPECT_TRUE(marsh->IsDirty());
+    EXPECT_EQ(scope.Count(), 0u);
+}
+
+// A delete takes the file of an open profile, and the save of the profile writes it again. The profile then follows a
+// rename as before.
+TEST_F(DayCycleEditorTests, AProfileWhoseDeletedFileIsWrittenAgainFollowsARename)
+{
+    std::string error;
+    const std::filesystem::path marshFile = WriteProjectProfile(kMarshProfile);
+    const std::filesystem::path fenFile = marshFile.parent_path() / "Fen.daycycle.json";
+    const std::shared_ptr<DayCycleWorkingCopy> marsh = DayCycleWorkingCopy::Open(Assets, marshFile, error);
+    ASSERT_NE(marsh, nullptr) << error;
+    FollowedAssetPath::DeletedPaths deleted;
+    std::filesystem::remove(marshFile);
+    deleted.Hold(&Assets, marshFile);
+    ASSERT_EQ(DayCycleWorkingCopy::Open(Assets, marshFile, error), marsh) << error;
+
+    ASSERT_EQ(marsh->Save(error), DocumentSave::Saved) << error;
+    std::filesystem::rename(marshFile, fenFile);
+    const AssetRename move{GUID::Generate(), marshFile, fenFile};
+    Assets.AssetsRenamed.Invoke(std::span(&move, 1u));
+    EXPECT_EQ(marsh->GetPath(), fenFile);
+}
+
+// A delete takes the file of a profile with unsaved edits, and the user gives its name to another profile. The window
+// opens that one with its own content, and the save of the first one leaves it. When the name is free again, the save
+// writes the edits.
+TEST_F(DayCycleEditorTests, AProfileIsNotSavedOverTheOneThatTookItsDeletedName)
+{
+    std::string error;
+    const std::filesystem::path marshFile = WriteProjectProfile(kMarshProfile);
+    const std::shared_ptr<DayCycleWorkingCopy> marsh = DayCycleWorkingCopy::Open(Assets, marshFile, error);
+    ASSERT_NE(marsh, nullptr) << error;
+    DayCycleProfileData edited = marsh->GetData();
+    edited.Tracks.front().Keys.Keys[1].Value = -2.0f;
+    marsh->Commit(edited, "Edit", &Undo);
+
+    const std::filesystem::path bogFile = marshFile.parent_path() / "Bog.daycycle.json";
+    std::string bogText = kMarshProfile;
+    bogText.replace(bogText.find("Marsh"), 5, "Bog");
+    std::ofstream(bogFile, std::ios::binary) << bogText;
+    ASSERT_FALSE(Assets.ResolveAssetGuid(bogFile).IsNull());
+    std::filesystem::remove(marshFile);
+    Assets.UnregisterAssetPath(marshFile);
+    FollowedAssetPath::DeletedPaths deleted;
+    deleted.Hold(&Assets, marshFile);
+    std::filesystem::rename(bogFile, marshFile);
+    ASSERT_TRUE(Assets.RenameAssetPath(bogFile, marshFile));
+
+    const std::shared_ptr<DayCycleWorkingCopy> bog = DayCycleWorkingCopy::Open(Assets, marshFile, error);
+    ASSERT_NE(bog, nullptr) << error;
+    EXPECT_EQ(bog->GetData().Name, "Bog");
+    EXPECT_EQ(marsh->Save(error), DocumentSave::Failed);
+    EXPECT_NE(error.find("Another file has the name 'Marsh.daycycle.json' now"), std::string::npos) << error;
+    EXPECT_EQ(ReadText(marshFile), bogText);
+
+    std::filesystem::rename(marshFile, bogFile);
+    ASSERT_TRUE(Assets.RenameAssetPath(marshFile, bogFile));
+    EXPECT_EQ(bog->GetPath(), bogFile);
+    EXPECT_EQ(marsh->Save(error), DocumentSave::Saved) << error;
+    DayCycleProfileData saved;
+    ASSERT_TRUE(ParseDayCycleProfile(ReadText(marshFile), saved, error)) << error;
+    EXPECT_FLOAT_EQ(saved.Tracks.front().Keys.Keys[1].Value, -2.0f);
+}
+
+namespace
+{
+float SecondKeyOf(const DayCycleProfileData& profile)
+{
+    return profile.Tracks.front().Keys.Keys[1].Value;
+}
+
+// Gives the second key of `profile` the value and saves the profile as a copy.
+std::shared_ptr<DayCycleWorkingCopy> SaveACopyWith(DayCycleWorkingCopy& profile, float value, UndoRedoService& undo)
+{
+    DayCycleProfileData edited = profile.GetData();
+    edited.Tracks.front().Keys.Keys[1].Value = value;
+    profile.Commit(edited, "Edit", &undo);
+    std::string error;
+    std::shared_ptr<DayCycleWorkingCopy> copy = profile.SaveCopy(error);
+    EXPECT_NE(copy, nullptr) << error;
+    return copy;
+}
+
+// The second key in the file of `profile` after an edit of the description and a save.
+float SecondKeyInTheFileAfterASave(DayCycleWorkingCopy& profile, UndoRedoService& undo)
+{
+    DayCycleProfileData edited = profile.GetData();
+    edited.Description = "The next edit";
+    profile.Commit(edited, "Edit", &undo);
+    std::string error;
+    (void)profile.Save(error);
+    EXPECT_EQ(error, "");
+    DayCycleProfileData saved;
+    EXPECT_TRUE(ParseDayCycleProfile(ReadText(profile.GetPath()), saved, error)) << error;
+    EXPECT_EQ(saved.Description, "The next edit") << "the save wrote nothing";
+    return saved.Tracks.empty() ? 0.0f : SecondKeyOf(saved);
+}
+} // namespace
+
+// The user renames a copy of the shipped profile and makes a new copy, which gets the old name. Each file has its own
+// profile in the editor.
+TEST_F(DayCycleEditorTests, ANewProfileWithTheOldNameOfARenamedOneIsAnotherProfile)
+{
+    std::string error;
+    const std::shared_ptr<DayCycleWorkingCopy> shipped = DayCycleWorkingCopy::Open(Assets, ShippedDefault(), error);
+    ASSERT_NE(shipped, nullptr) << error;
+    const std::shared_ptr<DayCycleWorkingCopy> first = SaveACopyWith(*shipped, -2.0f, Undo);
+    ASSERT_NE(first, nullptr);
+    const std::filesystem::path oldFile = first->GetPath();
+    const std::filesystem::path fenFile = oldFile.parent_path() / "Fen.daycycle.json";
+    std::filesystem::rename(oldFile, fenFile);
+    ASSERT_TRUE(Assets.RenameAssetPath(oldFile, fenFile));
+
+    const std::shared_ptr<DayCycleWorkingCopy> second = SaveACopyWith(*shipped, -3.0f, Undo);
+    ASSERT_NE(second, nullptr);
+    EXPECT_NE(second, first) << "the window shows the renamed profile";
+    EXPECT_EQ(second->GetPath().filename(), oldFile.filename());
+    EXPECT_FLOAT_EQ(SecondKeyOf(second->GetData()), -3.0f);
+    EXPECT_EQ(DayCycleWorkingCopy::Open(Assets, fenFile, error), first) << "one file has two profiles";
+    EXPECT_FLOAT_EQ(SecondKeyOf(first->GetData()), -2.0f);
+}
+
+// The user saves a copy of the shipped profile, uses it in a scene and deletes its file. The next copy gets the name
+// again. The window shows what is in the new file, and an edit and a save keep it. The scene's profile has it too.
+TEST_F(DayCycleEditorTests, ACopyWithTheNameOfADeletedOneIsReadFromItsOwnFile)
+{
+    std::string error;
+    const std::shared_ptr<DayCycleWorkingCopy> shipped = DayCycleWorkingCopy::Open(Assets, ShippedDefault(), error);
+    ASSERT_NE(shipped, nullptr) << error;
+    const std::shared_ptr<DayCycleWorkingCopy> first = SaveACopyWith(*shipped, -2.0f, Undo);
+    ASSERT_NE(first, nullptr);
+    const std::filesystem::path file = first->GetPath();
+    const auto used =
+        std::dynamic_pointer_cast<DayCycleProfile>(Assets.LoadAssetAsync(Assets.ResolveAssetGuid(file)).get());
+    ASSERT_NE(used, nullptr);
+    std::filesystem::remove(file);
+    Assets.UnregisterAssetPath(file);
+    FollowedAssetPath::DeletedPaths deleted;
+    deleted.Hold(&Assets, file);
+
+    const std::shared_ptr<DayCycleWorkingCopy> second = SaveACopyWith(*shipped, -3.0f, Undo);
+    ASSERT_NE(second, nullptr);
+    ASSERT_EQ(second->GetPath(), file);
+    EXPECT_FLOAT_EQ(SecondKeyOf(second->GetData()), -3.0f) << "the window shows the deleted copy";
+    EXPECT_FLOAT_EQ(SecondKeyOf(*used->GetData()), -3.0f) << "the scene has the deleted copy";
+    EXPECT_FLOAT_EQ(SecondKeyInTheFileAfterASave(*second, Undo), -3.0f) << "the save lost the edits of the new copy";
+}
+
+// The same when another program deleted the file, while the editor still has the first copy open with unsaved edits.
+TEST_F(DayCycleEditorTests, ACopyWithTheNameOfOneThatAnotherProgramDeletedIsAnotherProfile)
+{
+    std::string error;
+    const std::shared_ptr<DayCycleWorkingCopy> shipped = DayCycleWorkingCopy::Open(Assets, ShippedDefault(), error);
+    ASSERT_NE(shipped, nullptr) << error;
+    const std::shared_ptr<DayCycleWorkingCopy> first = SaveACopyWith(*shipped, -2.0f, Undo);
+    ASSERT_NE(first, nullptr);
+    const std::filesystem::path file = first->GetPath();
+    DayCycleProfileData edited = first->GetData();
+    edited.Description = "An edit of the first copy";
+    first->Commit(edited, "Edit", &Undo);
+    std::filesystem::remove(file);
+    Assets.UnregisterAssetPath(file); // as the file watcher reports it
+
+    const std::shared_ptr<DayCycleWorkingCopy> second = SaveACopyWith(*shipped, -3.0f, Undo);
+    ASSERT_NE(second, nullptr);
+    ASSERT_EQ(second->GetPath(), file);
+    EXPECT_NE(second, first) << "the window shows the deleted copy";
+    EXPECT_FLOAT_EQ(SecondKeyOf(second->GetData()), -3.0f);
+    (void)first->Save(error);
+    EXPECT_NE(error, "") << "the edits of the deleted copy are in the new file";
+    EXPECT_FLOAT_EQ(SecondKeyInTheFileAfterASave(*second, Undo), -3.0f) << "the save lost the edits of the new copy";
 }
 
 // A project switch closes the copies: the window then shows the new project's Default, never the old

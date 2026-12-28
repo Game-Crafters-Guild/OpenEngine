@@ -8,8 +8,10 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -41,6 +43,23 @@ SteamDeckInstallSettings HostileInstall()
     install.RemoteDirectory = "~/Games/" + kHostileName;
     install.SteamShortcut = false;
     return install;
+}
+
+std::vector<std::string> SortedFileNames(const std::filesystem::path& folder)
+{
+    std::vector<std::string> names;
+    for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(folder))
+        names.push_back(PathToUtf8(entry.path().filename()));
+    std::ranges::sort(names);
+    return names;
+}
+
+std::string ReadText(const std::filesystem::path& path)
+{
+    std::ifstream file(path, std::ios::binary);
+    std::ostringstream text;
+    text << file.rdbuf();
+    return text.str();
 }
 
 } // namespace
@@ -102,9 +121,61 @@ TEST(SteamDeckToolLaunches, EachPathAndNameIsOneArgumentAsWritten)
                                          {"GE_STEAMDECK_RENDER_PIPELINE", "Forward"},
                                          {"GE_STEAMDECK_GAME_NAME", kHostileName}}));
 
-    // The install script fills the name on the Deck by the Desktop Entry rules: the package's entry holds no name.
-    EXPECT_NE(kSteamDeckDesktopEntry.find("\nName=__APP_NAME__\n"), std::string_view::npos);
-    EXPECT_NE(kSteamDeckDesktopEntry.find("\nExec=\"__INSTALL_DIR__/__APP_NAME__\"\n"), std::string_view::npos);
+    // The install script fills the name on the Deck by the Desktop Entry rules: the package's entry holds no name. The
+    // Exec= line names the package's launcher as its file is named.
+    const std::string entry = SteamDeckDesktopEntry("Tower $5 & %OS%");
+    EXPECT_NE(entry.find("\nName=__APP_NAME__\n"), std::string::npos);
+    EXPECT_NE(entry.find("\nExec=\"__INSTALL_DIR__/Tower $5 & %OS%\"\n"), std::string::npos);
+}
+
+// The launcher takes the file-safe game name, apart from each file of the package also where only letter case differs.
+TEST(SteamDeckToolLaunches, TheLauncherTakesAFileSafeNameThatNoFileOfThePackageHas)
+{
+    const std::vector<std::string> package = {"Player", "launch.sh", "game.config", "Assets", "icon.png",
+                                              "gameengine-player.desktop"};
+    EXPECT_EQ(SteamDeckLauncherFileName("Rogue's Tower", package), "Rogue's Tower");
+    EXPECT_EQ(SteamDeckLauncherFileName("Player", package), "Player game");
+    EXPECT_EQ(SteamDeckLauncherFileName("player", package), "player game");
+    EXPECT_EQ(SteamDeckLauncherFileName("launch.sh", package), "launch.sh game");
+    EXPECT_EQ(SteamDeckLauncherFileName("Game.Config", package), "Game.Config game");
+    EXPECT_EQ(SteamDeckLauncherFileName("../x", package), "_x");
+    EXPECT_EQ(SteamDeckLauncherFileName("a/b", package), "a_b");
+
+    std::vector<std::string> withSuffixTaken = package;
+    withSuffixTaken.push_back("PLAYER GAME");
+    EXPECT_EQ(SteamDeckLauncherFileName("Player", withSuffixTaken), "Player game 2");
+}
+
+// A package made from an earlier package holds the earlier launcher: the new launcher replaces it under the wanted
+// name. A file of the game that only has the wanted name stays as it is.
+TEST(SteamDeckToolLaunches, ALauncherFromAnEarlierPackageIsReplacedNotKeptBesideTheNewOne)
+{
+    TestUtils::ScopedTempDir package(TestUtils::MakeUniqueTempDirectory("SteamDeckLauncher"));
+    const std::filesystem::path& folder = package.Path();
+    const std::vector<std::string> towerPackage = {"Tower", "gameengine-player.desktop"};
+    ASSERT_EQ(WriteSteamDeckDesktopEntryAndLauncher(folder, "Tower"), "Tower");
+    const std::string launcher = ReadText(folder / "Tower");
+    EXPECT_EQ(WriteSteamDeckDesktopEntryAndLauncher(folder, "Tower"), "Tower");
+    EXPECT_EQ(SortedFileNames(folder), towerPackage);
+    EXPECT_EQ(ReadText(folder / "Tower"), launcher);
+
+    const std::vector<std::string> castlePackage = {"Castle", "gameengine-player.desktop"};
+    EXPECT_EQ(WriteSteamDeckDesktopEntryAndLauncher(folder, "Castle"), "Castle");
+    EXPECT_EQ(SortedFileNames(folder), castlePackage);
+    EXPECT_NE(ReadText(folder / "gameengine-player.desktop").find("\nExec=\"__INSTALL_DIR__/Castle\"\n"),
+              std::string::npos);
+
+    std::filesystem::remove(folder / "Castle");
+    {
+        std::ofstream gameFile(folder / "Castle", std::ios::binary);
+        gameFile << "game data\n";
+    }
+    const std::vector<std::string> clashPackage = {"Castle", "Castle game", "gameengine-player.desktop"};
+    EXPECT_EQ(WriteSteamDeckDesktopEntryAndLauncher(folder, "Castle"), "Castle game");
+    EXPECT_EQ(WriteSteamDeckDesktopEntryAndLauncher(folder, "Castle"), "Castle game");
+    EXPECT_EQ(SortedFileNames(folder), clashPackage);
+    EXPECT_EQ(ReadText(folder / "Castle"), "game data\n");
+    EXPECT_EQ(ReadText(folder / "Castle game"), launcher);
 }
 
 #if !defined(_WIN32)

@@ -109,7 +109,8 @@ public:
     static FileWatchingService& GetInstance();
     
     /**
-     * @brief Subscribe to file changes matching a pattern
+     * @brief Subscribe to file changes matching a pattern. A rename from a path that matches to one
+     *        that does not is a Deleted of the old path for the subscription.
      * @param pattern File pattern to match. An empty Directory is refused: it
      *        matches no file, so the call is a programming error rather than a
      *        watch. The refusal is logged once and nothing is registered.
@@ -208,6 +209,12 @@ private:
      * @brief Handle file change event from underlying FileWatcher
      */
     void OnFileChanged(const FileChangeEvent& event);
+
+    /**
+     * @brief Call each subscription that is still active. Call it with m_Mutex not held.
+     */
+    void InvokeSubscriptions(const std::vector<std::shared_ptr<Subscription>>& subscriptions,
+                             const FileChangeEvent& event);
     
     /**
      * @brief Get or create directory watcher.

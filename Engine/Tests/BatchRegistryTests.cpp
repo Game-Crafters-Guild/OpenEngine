@@ -11,10 +11,11 @@
 #include "Rendering/Core/GPUInstanceDepthClass.h"
 #include "Rendering/Core/GPUScene.h"
 
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 #include <random>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 using namespace GameEngine;
@@ -133,6 +134,48 @@ TEST(BatchRegistryUnit, UpdateMovesCountBetweenBatches)
     EXPECT_EQ(reg.Counts().at(BatchRegistry::MakeKey(2u, 2u)).Total(), 1u);
 }
 
+// The revision moves with every count change and with nothing else, and two registries never share one.
+TEST(BatchRegistryUnit, RevisionMovesOnlyWhenACountChanges)
+{
+    BatchRegistry reg;
+    BatchRegistry other;
+    EXPECT_NE(reg.Revision(), 0u);
+    EXPECT_NE(reg.Revision(), other.Revision()) << "two registries share a revision";
+
+    reg.OnInstanceAdded(1u, 1u, /*mirrored=*/false);
+    uint64_t revision = reg.Revision();
+    EXPECT_EQ(reg.Revision(), revision) << "a read moved the revision";
+    reg.OnInstanceUpdated(1u, 1u, /*oldMirrored=*/false, 1u, 1u, /*newMirrored=*/false);
+    reg.OnInstanceAdded(0xFFFFFFFFu, 1u, /*mirrored=*/false);
+    reg.OnInstanceRemoved(0xFFFFFFFFu, 1u, /*mirrored=*/false);
+    EXPECT_EQ(reg.Revision(), revision) << "a call that changes no count moved the revision";
+
+    const auto expectMoved = [&reg, &revision](const char* change)
+    {
+        EXPECT_NE(reg.Revision(), revision) << change;
+        revision = reg.Revision();
+    };
+    reg.OnInstanceAdded(1u, 1u, /*mirrored=*/true);
+    expectMoved("add");
+    reg.OnInstanceUpdated(1u, 1u, /*oldMirrored=*/true, 2u, 1u, /*newMirrored=*/true);
+    expectMoved("update to another batch");
+    reg.OnInstanceRemoved(2u, 1u, /*mirrored=*/true);
+    expectMoved("remove");
+    reg.Clear();
+    expectMoved("clear");
+}
+
+// A move gives the counts and their revision to the target, and the emptied source reads as changed.
+TEST(BatchRegistryUnit, AMovedFromRegistryGetsANewRevision)
+{
+    BatchRegistry source;
+    source.OnInstanceAdded(1u, 1u, /*mirrored=*/false);
+    const uint64_t revision = source.Revision();
+    BatchRegistry target(std::move(source));
+    EXPECT_EQ(target.Revision(), revision) << "the target holds the same counts";
+    EXPECT_NE(source.Revision(), revision) << "the emptied source keeps the revision of the counts it gave away";
+}
+
 // ---- GPUScene integration (mutator hook placement) --------------------------
 
 class GPUSceneBatchRegistryTest : public ::testing::Test
@@ -140,7 +183,7 @@ class GPUSceneBatchRegistryTest : public ::testing::Test
   protected:
     void SetUp() override
     {
-        m_Device = CreateVulkanDeviceFast();
+        m_Device = MakeHeadlessDevice();
         if (!m_Device)
         {
             GTEST_SKIP() << "No Vulkan device available";

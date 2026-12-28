@@ -4,6 +4,7 @@
 
 #include <cassert>
 #include <limits>
+#include <utility>
 #include <vector>
 
 namespace GenerationalVector {
@@ -22,8 +23,20 @@ public:
     // Non-copyable but movable
     GenerationalManager(const GenerationalManager&) = delete;
     GenerationalManager& operator=(const GenerationalManager&) = delete;
-    GenerationalManager(GenerationalManager&&) = default;
-    GenerationalManager& operator=(GenerationalManager&&) = default;
+    GenerationalManager(GenerationalManager&& other) noexcept
+        : m_Generations(std::move(other.m_Generations)), m_FreeList(std::move(other.m_FreeList)),
+          m_AliveCount(other.m_AliveCount) {
+        other.ResetMovedFrom();
+    }
+    GenerationalManager& operator=(GenerationalManager&& other) noexcept {
+        if (this != &other) {
+            m_Generations = std::move(other.m_Generations);
+            m_FreeList = std::move(other.m_FreeList);
+            m_AliveCount = other.m_AliveCount;
+            other.ResetMovedFrom();
+        }
+        return *this;
+    }
 
     /**
      * @brief Create a new handle
@@ -45,15 +58,7 @@ public:
         if (!IsAlive(handle)) {
             return;
         }
-        const Handle::IndexType index = handle.Index();
-        m_Generations[index].Alive = false;
-        --m_AliveCount;
-        // Retire an exhausted slot instead of wrapping, so no generation
-        // repeats on the same index.
-        if (m_Generations[index].Generation != std::numeric_limits<Handle::GenerationType>::max()) {
-            ++m_Generations[index].Generation;
-            FreeSlot(index);
-        }
+        Release(handle.Index());
     }
 
     /**
@@ -107,12 +112,16 @@ public:
     }
 
     /**
-     * @brief Clear all handles, making them invalid
+     * @brief Release every live handle as Destroy does; the generations stay, so no handle
+     * from before a Clear is alive after it and no later Create returns one. The table keeps
+     * one entry per slot ever created; the call is O(slots).
      */
     void Clear() {
-        m_Generations.clear();
-        m_FreeList.clear();
-        m_AliveCount = 0;
+        for (size_t index = 0; index < m_Generations.size(); ++index) {
+            if (m_Generations[index].Alive) {
+                Release(static_cast<Handle::IndexType>(index));
+            }
+        }
     }
 
 private:
@@ -140,6 +149,26 @@ private:
 
     void FreeSlot(Handle::IndexType index) {
         m_FreeList.push_back(index);
+    }
+
+    // Only for a manager whose storage was moved out: the new owner answers for
+    // every handle this one handed out, so this one starts over empty.
+    void ResetMovedFrom() {
+        m_Generations.clear();
+        m_FreeList.clear();
+        m_AliveCount = 0;
+    }
+
+    // Marks a live slot dead, then advances its generation and frees it, or
+    // retires an exhausted slot instead of wrapping, so no generation repeats
+    // on the same index.
+    void Release(Handle::IndexType index) {
+        m_Generations[index].Alive = false;
+        --m_AliveCount;
+        if (m_Generations[index].Generation != std::numeric_limits<Handle::GenerationType>::max()) {
+            ++m_Generations[index].Generation;
+            FreeSlot(index);
+        }
     }
 };
 

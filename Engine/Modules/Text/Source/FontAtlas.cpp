@@ -102,10 +102,6 @@ bool FontAtlas::LoadFontBytes(const unsigned char* bytes, size_t size, unsigned 
     {
         m_IsFixedWidth = (face->face_flags & FT_FACE_FLAG_FIXED_WIDTH) != 0;
     }
-    // Invalidate ASCII fast caches (face/size changed).
-    m_AsciiCacheValid = false;
-    m_AsciiKerningValid = false;
-    m_AsciiCachePixelSize = 0;
 #if defined(GE_HAVE_HARFBUZZ)
     m_HbFont.CreateFromFT(m_FtFace.Face());
     {
@@ -133,23 +129,23 @@ bool FontAtlas::LoadFontBytes(const unsigned char* bytes, size_t size, unsigned 
 #endif
 }
 
-// Shared shaping helper: sets atlas size, syncs HarfBuzz, runs shaping (HarfBuzz / ASCII fast path / FT fallback).
+// Shared shaping helper: sets atlas size, syncs HarfBuzz, runs shaping (HarfBuzz, or the FT path without a shaper).
 // letterSpacingPx (render px) is folded into xAdv at every cluster end, the
 // last one included, so callers consuming the advances see tracked pen
 // positions without further handling and their sum is the measured width.
 // Non-zero spacing also suppresses optional ligatures, so the tracked and
 // untracked glyph runs are not the same run.
 // Returns the geometry scale factor (pixelSize / atlasPixelSize).
-float FontAtlas::ShapeGlyphs(std::string_view utf8, float pixelSize, bool preferFastAscii,
-                             ShapingOutput& out, float letterSpacingPx)
+float FontAtlas::ShapeGlyphs(std::string_view utf8, float pixelSize, ShapingOutput& out, float letterSpacingPx,
+                             Detail::ParagraphDirection paragraphDirection)
 {
     out.Clear();
 
 #if !defined(GE_HAVE_FREETYPE)
     (void)utf8;
     (void)pixelSize;
-    (void)preferFastAscii;
     (void)letterSpacingPx;
+    (void)paragraphDirection;
     return 1.0f;
 #else
     if (!m_FtFace.IsValid())
@@ -172,158 +168,184 @@ float FontAtlas::ShapeGlyphs(std::string_view utf8, float pixelSize, bool prefer
     // them, exact to a ulp. ls == 0 keeps the untracked math byte-identical.
     const float lsAtlas = (geometryScale != 0.0f) ? letterSpacingPx / geometryScale : 0.0f;
 
-    auto isSimpleAscii = [](std::string_view s) -> bool
-    {
-        for (unsigned char c : s)
-        {
-            if (c >= 0x80)
-                return false;
-            if (c < 0x20 && c != '\n')
-                return false;
-        }
-        return true;
-    };
+    const Detail::ParagraphDirection baseDir = paragraphDirection;
 
 #if defined(GE_HAVE_HARFBUZZ)
-    const bool allowFastAscii = preferFastAscii && isSimpleAscii(utf8);
-    if (m_HbFont.Get() && !allowFastAscii)
+    if (m_HbFont.Get())
     {
-        hb_buffer_t* s_HbBuf = Detail::GetThreadLocalHBBuffer();
-        hb_buffer_add_utf8(s_HbBuf, utf8.data(), (int)utf8.size(), 0, (int)utf8.size());
-        Detail::HBDirScript r = Detail::DetectDirScriptUtf8(utf8);
-        if (r.script != HB_SCRIPT_INVALID)
-        {
-            hb_buffer_set_direction(s_HbBuf, r.dir);
-            hb_buffer_set_script(s_HbBuf, r.script);
-            if (r.lang)
-                hb_buffer_set_language(s_HbBuf, hb_language_from_string(r.lang, -1));
-            out.isRTL = (r.dir == HB_DIRECTION_RTL);
-        }
-        else
-        {
-            hb_buffer_guess_segment_properties(s_HbBuf);
-            out.isRTL = (hb_buffer_get_direction(s_HbBuf) == HB_DIRECTION_RTL);
-        }
+        static thread_local Detail::BidiRunLayout s_BidiRuns;
+        Detail::ScopedBidiRunTrim trimGuard{s_BidiRuns};
+        Detail::ResolveBidiRunsUtf8(utf8, s_BidiRuns, baseDir);
+        out.isRTL = s_BidiRuns.IsRightToLeft;
+        out.Reserve(utf8.size());
+
         hb_feature_t features[2];
         const unsigned featureCount = Detail::LetterSpacingFeatures(letterSpacingPx, features);
-        hb_shape(m_HbFont.Get(), s_HbBuf, featureCount ? features : nullptr, featureCount);
-        unsigned count = 0;
-        const hb_glyph_position_t* pos = hb_buffer_get_glyph_positions(s_HbBuf, &count);
-        const hb_glyph_info_t* infos = hb_buffer_get_glyph_infos(s_HbBuf, &count);
-        out.Reserve(count);
-        for (unsigned i = 0; i < count; ++i)
-        {
-            out.glyphIds.push_back(infos[i].codepoint);
-            float adv = pos[i].x_advance / 64.0f;
-            // Tracking on the last glyph of each cluster, the run's final
-            // cluster included: the advance the caller lays out with must be
-            // the same advance the measure path reports.
-            if (i + 1 == count || infos[i + 1].cluster != infos[i].cluster)
-                adv += lsAtlas;
-            out.xAdv.push_back(adv);
-            out.xOff.push_back(pos[i].x_offset / 64.0f);
-            out.yOff.push_back(pos[i].y_offset / 64.0f);
-        }
-    }
-#endif
-    // ASCII fast path
-    if (out.glyphIds.empty() && preferFastAscii && isSimpleAscii(utf8))
-    {
         FT_Face face = m_FtFace.Face();
-        if (face)
+        for (const size_t runIndex : s_BidiRuns.VisualOrder)
         {
-            if (!m_AsciiCacheValid || m_AsciiCachePixelSize != atlasSize)
+            const Detail::ShapedRunSpan& run = s_BidiRuns.LogicalRuns[runIndex];
+            if (run.ByteEnd <= run.ByteStart)
+                continue;
+            hb_buffer_t* s_HbBuf = Detail::GetThreadLocalHBBuffer();
+            hb_buffer_add_utf8(s_HbBuf, utf8.data(), static_cast<int>(utf8.size()),
+                               static_cast<unsigned>(run.ByteStart),
+                               static_cast<int>(run.ByteEnd - run.ByteStart));
+            Detail::ConfigureHBBufferForRun(s_HbBuf, run);
+            hb_shape(m_HbFont.Get(), s_HbBuf, featureCount ? features : nullptr, featureCount);
+            unsigned count = 0;
+            const hb_glyph_position_t* pos = hb_buffer_get_glyph_positions(s_HbBuf, &count);
+            const hb_glyph_info_t* infos = hb_buffer_get_glyph_infos(s_HbBuf, &count);
+            for (unsigned i = 0; i < count; ++i)
             {
-                m_AsciiCachePixelSize = atlasSize;
-                for (uint32_t c = 0; c < 128; ++c)
-                {
-                    const uint32_t gid = (uint32_t)FT_Get_Char_Index(face, (FT_ULong)c);
-                    m_AsciiGid[c] = gid;
-                    float adv = 0.0f;
-                    if (gid != 0 && FT_Load_Glyph(face, gid, FT_LOAD_DEFAULT) == 0)
-                        adv = face->glyph->advance.x / 64.0f;
-                    m_AsciiAdvancePx[c] = adv;
-                }
-                m_AsciiCacheValid = true;
-                m_AsciiKerningValid = false;
-            }
-            if (!m_AsciiKerningValid)
-            {
-                m_AsciiKernPx.fill(0.0f);
-                if (FT_HAS_KERNING(face))
-                {
-                    for (uint32_t a = 0; a < 128; ++a)
-                    {
-                        const uint32_t ga = m_AsciiGid[a];
-                        if (ga == 0)
-                            continue;
-                        for (uint32_t b = 0; b < 128; ++b)
-                        {
-                            const uint32_t gb = m_AsciiGid[b];
-                            if (gb == 0)
-                                continue;
-                            FT_Vector kv{};
-                            if (FT_Get_Kerning(face, ga, gb, FT_KERNING_DEFAULT, &kv) == 0)
-                                m_AsciiKernPx[a * 128 + b] = kv.x / 64.0f;
-                        }
-                    }
-                }
-                m_AsciiKerningValid = true;
-            }
-            out.Reserve(utf8.size());
-            out.xOff.assign(utf8.size(), 0.0f);
-            out.yOff.assign(utf8.size(), 0.0f);
-            unsigned char prev = 0;
-            bool havePrev = false;
-            for (unsigned char c : utf8)
-            {
-                if (c >= 0x80)
-                    break;
-                const uint32_t gid = m_AsciiGid[c];
-                out.glyphIds.push_back(gid);
-                // One ASCII char = one cluster, so every advance carries a gap.
-                float adv = m_AsciiAdvancePx[c] + lsAtlas;
-                if (havePrev)
-                    adv += m_AsciiKernPx[(uint32_t)prev * 128 + (uint32_t)c];
+                // HarfBuzz hides default-ignorable code points itself. A control or
+                // separator that the face has no glyph for is hidden via ShapedGlyphId.
+                out.glyphIds.push_back(Detail::ShapedGlyphId(utf8, infos[i]));
+                float adv = Detail::ShapedGlyphAdvanceAtlas(face, utf8, infos[i], pos[i]);
+                // Tracking on the last glyph of each cluster, the run's final
+                // cluster included: the advance the caller lays out with must be
+                // the same advance the measure path reports.
+                if (i + 1 == count || infos[i + 1].cluster != infos[i].cluster)
+                    adv += lsAtlas;
                 out.xAdv.push_back(adv);
-                prev = c;
-                havePrev = true;
+                out.xOff.push_back(pos[i].x_offset / 64.0f);
+                out.yOff.push_back(pos[i].y_offset / 64.0f);
             }
         }
     }
-    // FT fallback: no HarfBuzz, no ASCII cache
+#else
+    if (baseDir == Detail::ParagraphDirection::RTL)
+        out.isRTL = true;
+    else if (baseDir == Detail::ParagraphDirection::LTR)
+        out.isRTL = false;
+    else
+        out.isRTL = Detail::DetectParagraphRightToLeftUtf8(utf8);
+#endif
+    // No HarfBuzz font: one glyph for each code point.
     if (out.glyphIds.empty())
-    {
-        out.Reserve(utf8.size());
-        out.xOff.assign(utf8.size(), 0.0f);
-        out.yOff.assign(utf8.size(), 0.0f);
-        for (unsigned char c : utf8)
-        {
-            uint32_t gid = FT_Get_Char_Index(m_FtFace.Face(), c);
-            out.glyphIds.push_back(gid);
-            float adv = 0.0f;
-            if (FT_Load_Glyph(m_FtFace.Face(), gid, FT_LOAD_DEFAULT) == 0)
-                adv = m_FtFace.Face()->glyph->advance.x / 64.0f;
-            out.xAdv.push_back(adv);
-        }
-        // This path emits one glyph per BYTE, but the pseudo-cluster the
-        // measure path counts is a CODEPOINT, so the gap lands on the last byte
-        // of each one. Anything else makes a no-HarfBuzz build track multibyte
-        // text wider in shaping than it measured it.
-        for (size_t i = 0; i < out.xAdv.size(); ++i)
-        {
-            const bool lastByteOfCodepoint =
-                (i + 1 == utf8.size()) || (((unsigned char)utf8[i + 1] & 0xC0u) != 0x80u);
-            if (lastByteOfCodepoint)
-                out.xAdv[i] += lsAtlas;
-        }
-    }
+        Detail::ShapeCodePointsWithoutShaper(m_FtFace.Face(), utf8, lsAtlas, out);
     return geometryScale;
 #endif
 }
 
+#if defined(GE_HAVE_FREETYPE)
+namespace
+{
+// The advance of the face's glyph for `codePoint` at the face's current size, in pixels;
+// false when the face has no glyph for it.
+bool CharacterAdvanceAtlas(FT_Face face, char32_t codePoint, float& outAdvance)
+{
+    const FT_UInt glyphId = FT_Get_Char_Index(face, static_cast<FT_ULong>(codePoint));
+    if (glyphId == 0 || FT_Load_Glyph(face, glyphId, FT_LOAD_DEFAULT) != 0)
+        return false;
+    outAdvance = face->glyph->advance.x / 64.0f;
+    return true;
+}
+
+// The advance HarfBuzz gives a space separator that the face lacks (its fallback space widths):
+// a fraction of the em, a digit's or a period's width, or the face's own space. False for every
+// other code point.
+bool FallbackSpaceAdvanceAtlas(FT_Face face, char32_t codePoint, float& outAdvance)
+{
+    const float em = static_cast<float>(face->size->metrics.x_ppem);
+    switch (codePoint)
+    {
+    case U'\u0020':
+    case U'\u00A0':
+        return CharacterAdvanceAtlas(face, U' ', outAdvance);
+    case U'\u2001': // em quad
+    case U'\u2003': // em space
+    case U'\u3000': // ideographic space
+        outAdvance = em;
+        return true;
+    case U'\u2000': // en quad
+    case U'\u2002': // en space
+        outAdvance = em / 2.0f;
+        return true;
+    case U'\u2004': // three-per-em space
+        outAdvance = em / 3.0f;
+        return true;
+    case U'\u2005': // four-per-em space
+        outAdvance = em / 4.0f;
+        return true;
+    case U'\u2006': // six-per-em space
+        outAdvance = em / 6.0f;
+        return true;
+    case U'\u2009': // thin space
+        outAdvance = em / 5.0f;
+        return true;
+    case U'\u200A': // hair space
+        outAdvance = em / 16.0f;
+        return true;
+    case U'\u205F': // medium mathematical space: 4/18 em
+        outAdvance = em * 4.0f / 18.0f;
+        return true;
+    case U'\u2007': // figure space: the width of a digit
+        for (char32_t digit = U'0'; digit <= U'9'; ++digit)
+        {
+            if (CharacterAdvanceAtlas(face, digit, outAdvance))
+                return true;
+        }
+        return false;
+    case U'\u2008': // punctuation space: the width of a period
+        return CharacterAdvanceAtlas(face, U'.', outAdvance) || CharacterAdvanceAtlas(face, U',', outAdvance);
+    case U'\u202F': // narrow no-break space: half the face's space
+        if (!CharacterAdvanceAtlas(face, U' ', outAdvance))
+            return false;
+        outAdvance /= 2.0f;
+        return true;
+    default:
+        return false;
+    }
+}
+} // namespace
+
+Detail::UnshapedGlyph Detail::LookUpGlyphWithoutShaper(FT_Face face, char32_t codePoint)
+{
+    if (IsHiddenByShaperCodePoint(codePoint))
+        return {kHiddenGlyphId, 0.0f};
+    UnshapedGlyph glyph{};
+    glyph.GlyphId = FT_Get_Char_Index(face, static_cast<FT_ULong>(codePoint));
+    if (glyph.GlyphId == 0)
+    {
+        float spaceAdvance = 0.0f;
+        if (FallbackSpaceAdvanceAtlas(face, codePoint, spaceAdvance))
+            return {kHiddenGlyphId, spaceAdvance};
+    }
+    if (FT_Load_Glyph(face, glyph.GlyphId, FT_LOAD_DEFAULT) == 0)
+        glyph.AdvanceAtlas = face->glyph->advance.x / 64.0f;
+    if (glyph.GlyphId == 0 && IsInvisibleCodePoint(codePoint))
+        glyph.GlyphId = kHiddenGlyphId;
+    glyph.AdvanceAtlas = ResolveMissingGlyphAdvanceAtlas(face, glyph.GlyphId, glyph.AdvanceAtlas);
+    return glyph;
+}
+
+void Detail::ShapeCodePointsWithoutShaper(FT_Face face, std::string_view utf8, float lsAtlas, ShapingOutput& out)
+{
+    out.Reserve(out.glyphIds.size() + utf8.size());
+    for (size_t byte = 0; byte < utf8.size();)
+    {
+        const DecodedCodePoint codePoint = DecodeCodePointUtf8(utf8, byte);
+        const UnshapedGlyph glyph = LookUpGlyphWithoutShaper(face, codePoint.Value);
+        out.glyphIds.push_back(glyph.GlyphId);
+        out.xAdv.push_back(glyph.AdvanceAtlas + lsAtlas);
+        out.xOff.push_back(0.0f);
+        out.yOff.push_back(0.0f);
+        byte += codePoint.ByteLength;
+    }
+}
+#endif
+
 void FontAtlas::ShapeText(std::string_view utf8, float pixelSize, ShapeResult& out,
                           uint32_t color, float letterSpacingPx)
+{
+    ShapeTextWithParagraphDirection(utf8, pixelSize, out, color, letterSpacingPx,
+                                    Detail::ParagraphDirection::Auto);
+}
+
+void FontAtlas::ShapeTextWithParagraphDirection(std::string_view utf8, float pixelSize, ShapeResult& out,
+                                                uint32_t color, float letterSpacingPx,
+                                                Detail::ParagraphDirection paragraphDirection)
 {
     out.Clear();
 #if !defined(GE_HAVE_FREETYPE)
@@ -331,6 +353,7 @@ void FontAtlas::ShapeText(std::string_view utf8, float pixelSize, ShapeResult& o
     (void)pixelSize;
     (void)color;
     (void)letterSpacingPx;
+    (void)paragraphDirection;
     return;
 #else
     if (!m_FtFace.IsValid())
@@ -338,7 +361,7 @@ void FontAtlas::ShapeText(std::string_view utf8, float pixelSize, ShapeResult& o
 
     const unsigned rasterPx = RasterPixelSize(pixelSize);
     static thread_local ShapingOutput shaped;
-    const float geometryScale = ShapeGlyphs(utf8, pixelSize, false, shaped, letterSpacingPx);
+    const float geometryScale = ShapeGlyphs(utf8, pixelSize, shaped, letterSpacingPx, paragraphDirection);
     const unsigned atlasSize = (m_AtlasPixelSize > 0) ? m_AtlasPixelSize : rasterPx;
 
     // Line metrics (in render pixels) — the exact design-unit metrics, not
@@ -351,13 +374,13 @@ void FontAtlas::ShapeText(std::string_view utf8, float pixelSize, ShapeResult& o
         out.metrics.descender = lm.descender;
         out.metrics.height = lm.height;
         out.metrics.baseline = out.metrics.ascender;
+        out.metrics.isRightToLeft = shaped.isRTL;
     }
 
     const auto& glyphIds = shaped.glyphIds;
     const auto& xAdv = shaped.xAdv;
     const auto& xOff = shaped.xOff;
     const auto& yOff = shaped.yOff;
-    const bool isRTL = shaped.isRTL;
 
     // Partition glyphs into field vs color and ensure atlas contains them.
     // Thread-local vectors avoid per-call heap allocation.
@@ -371,7 +394,7 @@ void FontAtlas::ShapeText(std::string_view utf8, float pixelSize, ShapeResult& o
         fieldIds.reserve(glyphIds.size());
         for (uint32_t gid : glyphIds)
         {
-            if (gid == 0) { fieldIds.push_back(gid); continue; }
+            if (gid == 0 || gid == kHiddenGlyphId) { fieldIds.push_back(gid); continue; }
             if (FT_Load_Glyph(m_FtFace.Face(), gid, FT_LOAD_COLOR | FT_LOAD_RENDER) == 0)
             {
                 FT_GlyphSlot g = m_FtFace.Face()->glyph;
@@ -399,40 +422,9 @@ void FontAtlas::ShapeText(std::string_view utf8, float pixelSize, ShapeResult& o
     // Em-to-screen conversion uses the requested fractional render size.
     const float emScale = std::max(1.0f, pixelSize);
 
-    // Compute RTL shift (only needed for RTL text)
-    float runMinX = 1e30f, runMaxX = -1e30f;
-    if (isRTL)
-    {
-        float pen = 0.0f;
-        for (size_t i = 0; i < glyphIds.size(); ++i)
-        {
-            uint32_t gid = glyphIds[i];
-            const SlugGlyphInfo* slugInfo = nullptr;
-            { auto it = m_SlugGlyphs.find(gid); if (it != m_SlugGlyphs.end()) slugInfo = &it->second; }
-            const GlyphInfo* colorInfo = nullptr;
-            { auto it = m_ColorGlyphsById.find(gid); if (it != m_ColorGlyphsById.end()) colorInfo = &it->second; }
-            if (slugInfo && slugInfo->HBandCount > 0)
-            {
-                float gx0Local = pen + xOff[i] + slugInfo->EmXMin * emScale / geometryScale;
-                float gx1Local = pen + xOff[i] + slugInfo->EmXMax * emScale / geometryScale;
-                runMinX = std::min(runMinX, gx0Local);
-                runMaxX = std::max(runMaxX, gx1Local);
-            }
-            else if (colorInfo)
-            {
-                float gx0Local = pen + xOff[i] + colorInfo->bearingX;
-                float gx1Local = gx0Local + colorInfo->width;
-                runMinX = std::min(runMinX, gx0Local);
-                runMaxX = std::max(runMaxX, gx1Local);
-            }
-            pen += xAdv[i];
-        }
-        if (!(runMinX < runMaxX)) { runMinX = 0.0f; runMaxX = 0.0f; }
-    }
-    // RTL extent is in atlas-size pixels; scale to render pixels.
-    const float rtlShift = isRTL ? (-runMaxX * geometryScale) : 0.0f;
-
-    // Y-down: baselineY is ascender below the top-left origin
+    // Y-down: baselineY is ascender below the top-left origin.
+    // Visual glyphs always advance left-to-right across [0, metrics.width]; callers
+    // read metrics.isRightToLeft to align RTL runs against the box's right start edge.
     const float baselineY = out.metrics.ascender;
 
     out.glyphs.reserve(glyphIds.size());
@@ -449,14 +441,14 @@ void FontAtlas::ShapeText(std::string_view utf8, float pixelSize, ShapeResult& o
         const bool glyphIsColor = (colorInfo && !slugInfo);
         const bool hasSlugCurves = slugInfo && slugInfo->HBandCount > 0;
 
-        // Skip whitespace glyphs (no curves and no color bitmap)
+        // Skip glyphs with no curves and no color bitmap: whitespace and kHiddenGlyphId.
         if (!hasSlugCurves && !glyphIsColor)
         {
             penX += xAdv[i] * geometryScale;
             continue;
         }
 
-        float baseX = rtlShift + penX + xOff[i] * geometryScale;
+        float baseX = penX + xOff[i] * geometryScale;
         float baseY_glyph = baselineY + yOff[i] * geometryScale;
 
         GlyphPlacement gp{};

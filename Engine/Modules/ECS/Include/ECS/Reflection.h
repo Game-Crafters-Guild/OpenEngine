@@ -24,6 +24,7 @@
 // FieldTypeTraits<T> — see FieldTypeTraits below.
 
 #include "ECS/Component/ComponentTypeName.h"
+#include "Memory/ProcessLifetimeName.h"
 #include "Types/Color.h"
 
 #include <cstddef>
@@ -80,6 +81,9 @@ enum class FieldTypeId : std::uint16_t
     // Mathematics::WorldPosition: three doubles in meters, one 24-byte element
     // (Components/MathReflectionTraits.h).
     WorldPosition = 23,
+    // Memory::ProcessLifetimeText: a pointer to a text of any length. Opaque bytes for each writer. A dump gives the
+    // text.
+    Text = 24,
 };
 
 // Per-field editor/runtime policy. Orthogonal to FieldTypeId and defaulted to
@@ -187,6 +191,12 @@ template <>
 struct FieldTypeTraits<EntityHandle>
 {
     static constexpr FieldTypeId kType = FieldTypeId::EntityHandle;
+};
+
+template <>
+struct FieldTypeTraits<Memory::ProcessLifetimeText>
+{
+    static constexpr FieldTypeId kType = FieldTypeId::Text;
 };
 
 // Map a C++ field type to its FieldTypeId.
@@ -302,7 +312,7 @@ constexpr std::uint16_t FieldAssetCategoryOf()
 // Byte width of a single element of a FieldTypeId. Used by consumers to derive
 // array counts: count = FieldInfo::Size / FieldElementSize(Type).
 //
-// Returns 0 for opaque types (Unknown / Bytes): consumers MUST treat a 0 result
+// Returns 0 for opaque types (Unknown / Bytes / Text): consumers MUST treat a 0 result
 // as "one Size-byte span" and never divide by it (see ReflectionJson's guard).
 constexpr std::uint32_t FieldElementSize(FieldTypeId type)
 {
@@ -332,6 +342,7 @@ constexpr std::uint32_t FieldElementSize(FieldTypeId type)
         case FieldTypeId::WorldPosition: return 24;
         case FieldTypeId::Unknown:
         case FieldTypeId::Bytes:
+        case FieldTypeId::Text:
         default:                       return 0;
     }
 }
@@ -365,6 +376,7 @@ constexpr std::string_view FieldTypeName(FieldTypeId type)
         case FieldTypeId::Bytes:           return "Bytes";
         case FieldTypeId::RenderLayerMask: return "RenderLayerMask";
         case FieldTypeId::WorldPosition:   return "WorldPosition";
+        case FieldTypeId::Text:            return "Text";
         case FieldTypeId::Unknown:         break;
     }
     return "Unknown";
@@ -423,6 +435,29 @@ constexpr std::uint32_t GetReflectionVersion()
 #define GE_PP_EXPAND(x) x
 #define GE_PP_CONCAT(a, b) GE_PP_CONCAT_(a, b)
 #define GE_PP_CONCAT_(a, b) a##b
+
+// Clang 22 and later report __COUNTER__ as an extension of C2y under -Wpedantic. An older Clang does not know the name of that
+// warning, so it gets no pragma.
+#if defined(__clang__)
+#if __has_warning("-Wc2y-extensions")
+#define GE_PP_COUNTER_WARNING_OFF _Pragma("clang diagnostic push") _Pragma("clang diagnostic ignored \"-Wc2y-extensions\"")
+#define GE_PP_COUNTER_WARNING_ON _Pragma("clang diagnostic pop")
+#endif
+#endif
+#if !defined(GE_PP_COUNTER_WARNING_OFF)
+#define GE_PP_COUNTER_WARNING_OFF
+#define GE_PP_COUNTER_WARNING_ON
+#endif
+
+// Runs the last argument, an expression of the type `Type`, when the static variables of the file initialize. The counter gives
+// two of these on the same line number of two headers different names. The unnamed namespace gives each file a variable of its
+// own, so a number that differs between the files that include a header breaks no rule.
+#define GE_PP_RUN_AT_LOAD(Type, Prefix, ...)                                       \
+    namespace {                                                                    \
+    GE_PP_COUNTER_WARNING_OFF                                                      \
+    [[maybe_unused]] const Type GE_PP_CONCAT(Prefix, __COUNTER__) = __VA_ARGS__;   \
+    GE_PP_COUNTER_WARNING_ON                                                       \
+    }
 
 // Count variadic args (1..64).
 #define GE_PP_COUNT(...) GE_PP_EXPAND(GE_PP_COUNT_(__VA_ARGS__, GE_PP_COUNT_RSEQ()))

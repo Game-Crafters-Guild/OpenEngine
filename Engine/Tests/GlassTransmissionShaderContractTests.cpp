@@ -171,6 +171,43 @@ TEST(GlassTransmissionShaderContract, BeerLambertPathLengthUsesTheSphereChord)
         << "the absorption path length must be the sphere chord, not a flat 2 * thick";
 }
 
+// Both lookups take their share from the function that GlassScreenTapShaderTest measures on the device, at the place
+// where they read the color; only the read itself is clamped to the screen.
+TEST(GlassTransmissionShaderContract, EachScreenTapTakesItsShareAtThePlaceThatItReads)
+{
+    const std::string source = LoadShaderWithoutComments(kIbl);
+    ASSERT_FALSE(source.empty()) << "ibl.glsl not found via GE_RENDERER_REPO_ROOT";
+
+    const std::string packed = StripWhitespace(source);
+    EXPECT_NE(packed.find("floatssEdgeFade=GE_GlassScreenTapShare(ssUV);"), std::string::npos)
+        << "the thin tap's share must be GE_GlassScreenTapShare at the point that the tap reads";
+    EXPECT_NE(packed.find("ssBg=textureLod(ge_sceneColor,clamp(ssUV,0.0,1.0),0.0)"), std::string::npos)
+        << "the thin tap must read the color where its share was taken";
+    EXPECT_NE(packed.find("floatexitShare=GE_GlassScreenTapShare(uvE);"), std::string::npos)
+        << "the exit tap's share must be GE_GlassScreenTapShare at the point that the tap reads";
+    EXPECT_NE(packed.find("vec2tapUV=clamp(uvE,0.0,1.0);"), std::string::npos)
+        << "the exit tap must read where its share was taken";
+    EXPECT_NE(packed.find("GE_EyeDepthFromRaw(texelFetch(ge_sceneDepth,GE_ScreenTexel(tapUV),0).r,tapUV)"),
+              std::string::npos)
+        << "the exit tap must be tested against the depth at the point that it reads";
+    EXPECT_NE(packed.find("exitBg=textureLod(ge_sceneColor,tapUV,0.0)"), std::string::npos)
+        << "the exit tap must read the color where its share was taken";
+}
+
+// The exit tap brings its share with it: the thin tap's share says nothing about it.
+TEST(GlassTransmissionShaderContract, AnAcceptedExitTapCoversTheThinTapByItsOwnShare)
+{
+    const std::string source = LoadShaderWithoutComments(kIbl);
+    ASSERT_FALSE(source.empty()) << "ibl.glsl not found via GE_RENDERER_REPO_ROOT";
+
+    const std::string packed = StripWhitespace(source);
+    const std::size_t accepted = packed.find("if(sceneEye>=fragEye){");
+    ASSERT_NE(accepted, std::string::npos) << "the thick path must reject an exit tap in front of the glass";
+    const std::size_t covers = packed.find("GE_CoverGlassScreenTap(ssBg,ssEdgeFade,exitBg,exitShare);", accepted);
+    ASSERT_NE(covers, std::string::npos) << "an accepted exit tap must bring its share with its color";
+    EXPECT_LT(covers, packed.find('}', accepted)) << "a rejected exit tap must leave the thin tap as it is";
+}
+
 // A refractive surface is the lens, not the receiver.
 TEST(GlassTransmissionShaderContract, RefractiveSurfacesReceiveNoGlassCaustic)
 {

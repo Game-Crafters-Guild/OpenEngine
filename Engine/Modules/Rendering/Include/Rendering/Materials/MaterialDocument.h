@@ -72,6 +72,8 @@ struct MaterialShaderGraphPublicProperty
     std::string GraphName;
     std::string Type;
     std::vector<std::string> MaterialPropertyKeys;
+
+    bool operator==(const MaterialShaderGraphPublicProperty&) const = default;
 };
 
 struct MaterialDocument
@@ -163,8 +165,8 @@ struct MaterialDocument
     // the composed shader never declares/reads the color varying and vertexColor
     // stays constant white (its baseColor AND opacity multiplies become no-ops).
     // General authoring control for imported assets whose meshes carry baked color
-    // layers a shader never intends to consume (e.g. Synty FBX "spirit" gradients,
-    // which no Synty shader graph samples). Off by default — absent = old behavior.
+    // layers a shader never intends to consume (e.g. gradients
+    // that no shader graph of the kit samples). Off by default — absent = old behavior.
     bool ignoreVertexColor = false;
     // True when imported from a foreign material format (e.g. MaterialX/.mtlx) that maps onto our
     // fixed StandardPBR shader: the inspector locks the shader controls; the editable subset is the
@@ -208,5 +210,8 @@ struct MaterialDocument
     // stored in flipbookColumns/Rows/Fps). Drives inspector labels and hides the
     // aliased keys from the built-in property list.
     std::vector<MaterialShaderGraphPublicProperty> shaderGraphPublicProperties;
+
+    /// Two documents are equal when every field is equal. The comparison allocates nothing.
+    bool operator==(const MaterialDocument&) const = default;
 };
 } // namespace GameEngine

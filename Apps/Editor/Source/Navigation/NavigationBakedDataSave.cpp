@@ -1,5 +1,6 @@
 #include "Navigation/NavigationBakedDataSave.h"
 
+#include "Assets/AssetPathKey.h"
 #include "Editor/Entities/EntityDisplayName.h"
 
 #include "Assets/AssetManager.h"
@@ -14,14 +15,20 @@
 #include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
 #include "PathfindingECS/Navigation.h"
+#include "Scene/SceneIO.h"
+#include "Scene/SceneValue.h"
 #include "Types/FlatSet.h"
 #include "Types/Fnv1a.h"
+#include "Types/ParseNumber.h"
 #include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 #include "UI/Controls/MarkdownText.h"
 
 #include <algorithm>
+#include <cstddef>
+#include <filesystem>
 #include <format>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -34,42 +41,44 @@ namespace
 // view without scrolling. A cut always hides two entries or more; the editor log has the full list.
 constexpr std::size_t kEntriesShownInCutList = 6;
 
-// Preserves the asset root's spelling (including any symbolic link in the root) while taking the
-// on-disk letter case beneath it, so writes, ExpectWrite, and registry registration match the
-// file watcher under a linked project root.
-std::filesystem::path PathWithOnDiskCaseUnderSource(const std::filesystem::path& path, const AssetManager& assets)
+constexpr std::string_view kBakedDataExtension = ".navsurface";
+
+// The hex digits of a scene tag's FNV-1a hash in the name of a baked data file.
+constexpr std::size_t kTagHashDigits = 16;
+
+// The baked data file with `identity` in its name, beside `scenePath` and named after it.
+std::filesystem::path BakedDataFile(const std::filesystem::path& scenePath, std::string_view identity)
 {
-    const std::filesystem::path onDiskTarget = FileSystem::PathAsOnDisk(path);
-    const std::filesystem::path assetRoot = assets.GetAssetRoot();
-    if (!assetRoot.empty())
-    {
-        std::string relative;
-        if (AssetRegistry::TryComputeCanonicalRelativePath(FileSystem::PathAsOnDisk(assetRoot), onDiskTarget, relative))
-            return assetRoot / PathFromUtf8(relative);
-    }
-    if (!path.parent_path().empty() && !onDiskTarget.filename().empty())
-        return path.parent_path() / onDiskTarget.filename();
-    return path;
+    std::filesystem::path name = scenePath.stem();
+    name += std::format("-{}{}", identity, kBakedDataExtension);
+    return scenePath.parent_path() / name;
 }
 
-// The file name a surface's baked data takes beside `scenePath`: the scene's name, then the
-// surface's scene tag (16 hex digits of its FNV-1a) once it has one, else a new GUID.
+// The file a surface's baked data takes beside `scenePath`. Its identity is the surface's scene tag
+// (the hex digits of its FNV-1a) once it has one, else a new GUID.
 std::filesystem::path BakedDataFileFor(ECS::World& world, ECS::EntityHandle entity, const std::filesystem::path& scenePath)
 {
     const auto* tag = world.GetComponent<Components::SceneEntityTag>(entity);
-    const std::string identity = tag && !tag->View().empty() ? std::format("{:016x}", Hashing::Fnv1a64(tag->View()))
-                                                             : GUID::Generate().ToString();
-    return scenePath.parent_path() / (scenePath.stem().string() + "-" + identity + ".navsurface");
+    const std::string identity =
+        tag && !tag->View().empty() ? std::format("{:0{}x}", Hashing::Fnv1a64(tag->View()), kTagHashDigits)
+                                    : GUID::Generate().ToString();
+    return BakedDataFile(scenePath, identity);
 }
 
-// True when `stem` is a name BakedDataFileFor gives under `prefix`: the prefix, then a tag's 16 hex
-// digits or a GUID's 36 characters. Compared without case.
-bool IsSceneFileName(const std::string& stem, const std::string& prefix)
+// True when `file` is one that BakedDataFileFor gives beside `scenePath`. What stands after the name of the scene must
+// be an identity, because the name of another scene can start with this one. Compared as keys of the registry, which
+// folds the letter case of an asset's path in any alphabet.
+bool IsBakedDataFileOf(const std::filesystem::path& file, const std::filesystem::path& scenePath)
 {
-    if (!ToLowerAscii(stem).starts_with(ToLowerAscii(prefix)))
+    const std::string key = AssetPathKey(file);
+    std::string start = AssetPathKey(BakedDataFile(scenePath, {}));
+    start.resize(start.size() - kBakedDataExtension.size());
+    if (!key.starts_with(start) || !key.ends_with(kBakedDataExtension))
         return false;
-    const size_t identity = stem.size() - prefix.size();
-    return identity == 16 || identity == 36;
+    const std::string_view identity =
+        std::string_view(key).substr(start.size(), key.size() - start.size() - kBakedDataExtension.size());
+    const bool isTagHash = identity.size() == kTagHashDigits && ParseUnsigned(identity, /*base=*/16).has_value();
+    return isTagHash || Scene::IsGuidText(identity);
 }
 
 // The file a surface's baked data goes to. The file its BakedData names is kept when it is this
@@ -79,19 +88,16 @@ bool IsSceneFileName(const std::string& stem, const std::string& prefix)
 std::filesystem::path BakedDataTarget(ECS::World& world, ECS::EntityHandle entity,
                                       const Components::NavigationSurface& surface,
                                       const std::filesystem::path& scenePath, AssetRegistry& registry,
-                                      const AssetManager& assets, FlatSet<std::string>& claimed)
+                                      FlatSet<std::string>& claimed)
 {
     AssetMetadata metadata{};
-    const std::string prefix = scenePath.stem().string() + "-";
     if (!surface.BakedData.IsNull() && registry.TryGetAssetMetadata(surface.BakedData.ToGuid(), metadata) &&
-        LowerCaseExtension(metadata.Path) == ".navsurface" &&
-        ToLowerAscii(metadata.Path.parent_path().generic_string()) == ToLowerAscii(scenePath.parent_path().generic_string()) &&
-        IsSceneFileName(metadata.Path.stem().string(), prefix) && claimed.Insert(ToLowerAscii(metadata.Path.generic_string())))
-        return PathWithOnDiskCaseUnderSource(metadata.Path, assets);
+        IsBakedDataFileOf(metadata.Path, scenePath) && claimed.Insert(AssetPathKey(metadata.Path)))
+        return metadata.Path;
     std::filesystem::path target = BakedDataFileFor(world, entity, scenePath);
-    while (!claimed.Insert(ToLowerAscii(target.generic_string())))
-        target = scenePath.parent_path() / (prefix + GUID::Generate().ToString() + ".navsurface");
-    return PathWithOnDiskCaseUnderSource(target, assets);
+    while (!claimed.Insert(AssetPathKey(target)))
+        target = BakedDataFile(scenePath, GUID::Generate().ToString());
+    return AssetPath(target).WithNameOnDisk();
 }
 
 bool SameBytes(const std::filesystem::path& file, const std::vector<uint8>& bytes)
@@ -100,12 +106,16 @@ bool SameBytes(const std::filesystem::path& file, const std::vector<uint8>& byte
     return ReadFileBytesShared(file, existing) && std::ranges::equal(existing, bytes);
 }
 
-std::vector<ECS::EntityHandle> SortedNavigationSurfaces(ECS::World& world)
+// The navigation surfaces that a save of `world` handles. A save writes no reference into a subscene, so a surface that
+// came with one is not here: a save of its own scene writes its data.
+std::vector<ECS::EntityHandle> SavedNavigationSurfaces(ECS::World& world)
 {
     std::vector<ECS::EntityHandle> surfaces;
     world.Query<ECS::Read<Components::NavigationSurface>>().Each(
         [&surfaces](ECS::EntityHandle entity, const Components::NavigationSurface&)
         { surfaces.push_back(entity); });
+    std::erase_if(surfaces, [&world](ECS::EntityHandle entity)
+                  { return Scene::IsEntityOfSubscene(world, entity); });
     // Entity order, so the first of two surfaces that name one file keeps it.
     std::sort(surfaces.begin(), surfaces.end());
     return surfaces;
@@ -191,20 +201,16 @@ std::vector<std::string> FormatWriteFailureBulletLines(const std::vector<WriteFa
     return lines;
 }
 
-// Project-relative path with on-disk letter case for notices, matching the Assets panel;
-// falls back to the full UTF-8 path when outside the project and asset roots.
+// `target` relative to the project for notices, as the Assets panel shows it; the whole path when it is outside of the
+// project and of the asset root.
 std::string DisplayPathForNotice(const std::filesystem::path& target, const AssetManager& assets)
 {
-    const std::filesystem::path onDiskTarget = FileSystem::PathAsOnDisk(target);
     std::string relative;
     const std::filesystem::path& workspaceRoot = EngineCore::GetInstance().GetWorkspaceRoot();
-    if (!workspaceRoot.empty() &&
-        AssetRegistry::TryComputeCanonicalRelativePath(FileSystem::PathAsOnDisk(workspaceRoot), onDiskTarget, relative))
+    if (AssetRegistry::TryComputeCanonicalRelativePath(workspaceRoot, target, relative) ||
+        AssetRegistry::TryComputeCanonicalRelativePath(assets.GetAssetRoot(), target, relative))
         return relative;
-    if (AssetRegistry::TryComputeCanonicalRelativePath(FileSystem::PathAsOnDisk(assets.GetAssetRoot()), onDiskTarget,
-                                                       relative))
-        return relative;
-    return PathToUtf8(onDiskTarget);
+    return PathToUtf8(target);
 }
 
 std::string FormatWriteFailureLog(std::string_view displayName, std::string_view fullPath)
@@ -309,7 +315,7 @@ std::string FormatSaveWarningsNoticeMarkdown(const std::vector<WriteFailureEntry
 std::vector<BakingSurfaceEntry> DescribeBakingNavigationSurfaces(ECS::World& world)
 {
     std::vector<BakingSurfaceEntry> baking;
-    for (const ECS::EntityHandle entity : SortedNavigationSurfaces(world))
+    for (const ECS::EntityHandle entity : SavedNavigationSurfaces(world))
     {
         const auto& surface = *world.GetComponent<Components::NavigationSurface>(entity);
         if (IsBakingMeshSurface(surface))
@@ -373,7 +379,7 @@ NavigationBakedDataSaveReport WriteNavigationBakedDataForSave(ECS::World& world,
                                                               AssetManager& assets)
 {
     AssetRegistry& registry = assets.GetRegistry();
-    const std::vector<ECS::EntityHandle> surfaces = SortedNavigationSurfaces(world);
+    const std::vector<ECS::EntityHandle> surfaces = SavedNavigationSurfaces(world);
     std::vector<WriteFailureEntry> writeFailures;
     std::vector<BakingSurfaceEntry> bakingSkipped;
     FlatSet<std::string> claimed;
@@ -390,14 +396,14 @@ NavigationBakedDataSaveReport WriteNavigationBakedDataForSave(ECS::World& world,
             continue;
         }
         const std::filesystem::path target =
-            BakedDataTarget(world, entity, surface, scenePath, registry, assets, claimed);
+            BakedDataTarget(world, entity, surface, scenePath, registry, claimed);
         if (!SameBytes(target, bytes))
         {
             auto write = assets.ExpectWrite(target);
             if (!FileSystem::ReplaceFileContents(target, {reinterpret_cast<const char*>(bytes.data()), bytes.size()}))
             {
                 const std::string displayName = EntityDisplayName(world, entity);
-                Logger::Log::Warning("{}", FormatWriteFailureLog(displayName, PathToUtf8(FileSystem::PathAsOnDisk(target))));
+                Logger::Log::Warning("{}", FormatWriteFailureLog(displayName, PathToUtf8(target)));
                 writeFailures.push_back({displayName, DisplayPathForNotice(target, assets)});
                 continue;
             }

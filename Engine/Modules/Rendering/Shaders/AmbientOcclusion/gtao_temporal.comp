@@ -24,7 +24,7 @@ layout(set = 0, binding = 8) uniform sampler2D uSweep;
 layout(set = 0, binding = 1) uniform sampler2D uDepth;
 layout(set = 0, binding = 2) uniform sampler2D uHistory;
 layout(set = 0, binding = 3) uniform sampler2D uHistorySurface;
-layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D uAOOut;
+layout(set = 0, binding = 4, rgba8) uniform writeonly image2D uAOOut;
 layout(set = 0, binding = 6) uniform sampler2D uGuide;
 layout(set = 0, binding = 5, rg32f) uniform writeonly image2D uSurfaceOut;
 #include "AmbientOcclusion/gtao_geometry.glsl"
@@ -67,12 +67,13 @@ const float kRunMaxSamples = 8.0;
 const uint kRunBits = 0xFu;
 const uint kRunSideBit = 0x8u;
 const uint kRunFramesMask = 0x7u;
-// 2^-14, the smallest normal half-precision value.
-const float kSmallestNormalHalf = 6.103515625e-05;
-// The rounding noise repeats after this many frames; the offset keeps it apart
-// from the sweep's own rotation, which reads the same noise.
+// The rounding noise repeats after this many frames; distinct offsets keep the
+// four channels apart from each other and from the sweep's own rotation.
 const uint kRoundingFramePeriod = 256u;
-const vec2 kRoundingNoiseOffset = vec2(47.0, 17.0);
+const vec2 kRoundingNoiseOffsetR = vec2(73.0, 29.0);
+const vec2 kRoundingNoiseOffsetG = vec2(11.0, 61.0);
+const vec2 kRoundingNoiseOffsetB = vec2(89.0, 43.0);
+const vec2 kRoundingNoiseOffsetA = vec2(47.0, 17.0);
 // Reprojected motion, in full-resolution pixels per frame, that halves the
 // count bound; the bound is what keeps a fast pan from smearing old AO.
 const float kMotionHalfCountPixels = 4.6;
@@ -114,19 +115,11 @@ uint nextRun(uint previous, float offset, float deadZone)
     return side | frames;
 }
 
-// The history stores visibility in half precision: 11 significant bits, a step
-// of 1/2048 just below 1. A 1/kMaxSamples update is smaller than one step, and
-// the store's own rounding mode is the implementation's (NVIDIA truncates), so
-// a plain store stalls or drifts the mean by up to kMaxSamples steps. Rounding
-// here instead, up or down with the probability of the remainder and noise that
-// changes every frame, stores an exact half value: the mean is unbiased and a
-// texel at rest moves by at most one step.
-float roundToHalfPrecision(float visibility, float noise)
+// Quantizes a normalized channel to an exact unorm8 step with stochastic rounding
+// so the running mean stays unbiased and moves by at most one step at rest.
+float roundToUnorm8(float value, float noise)
 {
-    float quantum = exp2(floor(log2(max(visibility, kSmallestNormalHalf))) - 10.0);
-    float below = floor(visibility / quantum) * quantum;
-    float rounded = below + (noise < (visibility - below) / quantum ? quantum : 0.0);
-    return clamp(rounded, 0.0, 1.0);
+    return clamp(floor(clamp(value, 0.0, 1.0) * 255.0 + noise) / 255.0, 0.0, 1.0);
 }
 
 void main()
@@ -138,10 +131,10 @@ void main()
     vec3 guide = GE_GtaoGuide(uGuide, pix, fullSize);
     vec2 uv = guide.xy;
     float raw = guide.z;
-    vec4 current = texelFetch(uCurrent, pix, 0);
+    vec4 current = GE_GtaoDecode(texelFetch(uCurrent, pix, 0));
     if (raw <= 0.0)
     {
-        imageStore(uAOOut, pix, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(uAOOut, pix, kGtaoClearEncoded);
         imageStore(uSurfaceOut, pix, vec4(0.0));
         return;
     }
@@ -192,7 +185,7 @@ void main()
                     float w = (x == 0 ? 1.0 - fraction.x : fraction.x)
                             * (y == 0 ? 1.0 - fraction.y : fraction.y)
                             * (1.0 - smoothstep(0.002, 0.01, dz));
-                    history += texelFetch(uHistory, tap, 0) * w;
+                    history += GE_GtaoDecode(texelFetch(uHistory, tap, 0)) * w;
                     historySamples += unpackSamples(surface.y) * w;
                     confidence += w;
                     if (w > runWeight)
@@ -245,7 +238,7 @@ void main()
                     float motion = length((prevUV - uv) * vec2(fullSize));
                     float bound = kMaxSamples * exp2(-motion / kMotionHalfCountPixels);
                     historySamples = min(historySamples * min(confidence, 1.0), bound);
-                    // A missing half-res surface is represented by the zero bent
+                    // A missing sub-res surface is represented by the zero bent
                     // sentinel. Do not import another surface's bent normal there.
                     if (dot(current.rgb, current.rgb) > 1e-4 && dot(history.rgb, normal) > 0.0)
                     {
@@ -256,10 +249,17 @@ void main()
             }
         }
     }
-    result.rgb = dot(result.rgb, result.rgb) > 1e-8 ? normalize(result.rgb) : vec3(0.0);
-    float noise = GE_GtaoInterleavedGradientNoise(vec2(pix) + kRoundingNoiseOffset
-                                                  + float(pc.frameIndex % kRoundingFramePeriod) * vec2(5.588238));
-    result.a = roundToHalfPrecision(result.a, noise);
+    bool hasBentNormal = dot(result.rgb, result.rgb) > 1e-8;
+    result.rgb = hasBentNormal ? normalize(result.rgb) : vec3(0.0);
+    vec4 encoded = GE_GtaoEncode(result.rgb, result.a);
+    vec2 noiseBase = vec2(pix) + float(pc.frameIndex % kRoundingFramePeriod) * vec2(5.588238);
+    if (hasBentNormal)
+    {
+        encoded.r = roundToUnorm8(encoded.r, GE_GtaoInterleavedGradientNoise(noiseBase + kRoundingNoiseOffsetR));
+        encoded.g = roundToUnorm8(encoded.g, GE_GtaoInterleavedGradientNoise(noiseBase + kRoundingNoiseOffsetG));
+        encoded.b = roundToUnorm8(encoded.b, GE_GtaoInterleavedGradientNoise(noiseBase + kRoundingNoiseOffsetB));
+    }
+    encoded.a = roundToUnorm8(encoded.a, GE_GtaoInterleavedGradientNoise(noiseBase + kRoundingNoiseOffsetA));
     imageStore(uSurfaceOut, pix, vec4(packDepth(raw, run), packSurface(normal, samples), 0.0, 0.0));
-    imageStore(uAOOut, pix, result);
+    imageStore(uAOOut, pix, encoded);
 }

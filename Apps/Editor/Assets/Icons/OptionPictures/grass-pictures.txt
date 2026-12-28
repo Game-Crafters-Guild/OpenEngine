@@ -1,27 +1,30 @@
 The grass pictures in this folder, 144 x 96 PNG each (shown at 72 x 48 logical pixels), are crops of
 the editor's Scene View, taken through its render-graph readback (take_screenshot --target viewport,
-a 3067 x 900 frame).
+a 2294 x 1138 frame).
 
 Scene: the Basic3D project template with a terrain added (Terrain BaseSource Flat, 256 x 256 m
-centered on the origin, no material) and TerrainGrass at its defaults. Sky Environment:
-TimeOfDayHours 10, AnimateTimeOfDay false; the Post Process Volume as the template ships it.
+centered on the origin, no material). Set Terrain Grass > Wind Strength to 0 before picking the
+presets to hold every blade still. Keep the template's global Wind Volume at 8 m/s toward
+(-0.8011436, 0, -0.5984721), with no local volumes. Sky Environment:
+TimeOfDayHours 10, AnimateTimeOfDay false, IblIntensity 1; on the global Post Process Volume remove
+Volumetric Clouds and Color Grade and reset Bloom Effect to its defaults. The grid plane is hidden.
 Scene View camera: position (0, 0.15, -131.5), 3.5 m outside the terrain's edge at z -128, yaw 90
 (facing +Z, into the field), pitch 3, vertical field of view 60 degrees, the view's default auto
 exposure; gizmos off. The field is seen side on, so the blades stand against the sky and their height
 reads at the picture's size.
 
-grass-<preset>.png: the preset picked from the Preset list. A 360 x 240 crop with its top-left
-corner at (1300, 282) in the frame, scaled to 144 x 96 (Lanczos) with no gain. The crop ends on the
+grass-<preset>.png: the preset picked from the Preset list. A 456 x 304 crop with its top-left
+corner at (852, 357) in the frame, scaled to 144 x 96 (Lanczos) with no gain. The crop ends on the
 terrain's front edge, above the gray ground past it, and its top row holds Steppe's tallest tips.
 
-Build: 037e7e83a5 (grass-stylized.png: 13ef4b1e9f). Retake a picture when its preset's values change.
+Build: 197da5ce99. Retake a picture when its preset's values change.
 
 The values each picture was taken with, one line per picture: the preset picked, the gain, then
 every look dial of the preset, keyed by the scene file's TerrainGrass field names (colors as the
 stored sRGB word in hex, auto for the automatic root color).
 TerrainGrassPresetRowTests compares these lines to the preset table, so a preset whose values change
 fails the test until its picture is retaken and its line updated.
-grass-meadow.png: preset=Meadow gain=1 rootColor=auto tipColor=FF79954D backlightColor=FFBCCE61 bladesPerSquareMeter=21 clumpSize=1.1 clumpHeightVariance=0.3 clumpAlignment=0.45 clumpTaper=0.35 bladeHeight=0.72 bladeWidth=0.036 bladeTilt=0.25 bladeBend=0.35 bladeTwist=0.25 bladeTaperStart=0.6 tuftFan=0.25 randomScale=0.35 windRestingLean=0.12 windFlutterAmount=0.16 windFlutterSpeed=2.2 brightness=1 randomBrightness=0.42 hueVariation=0.45 rootFadeStart=0 rootFadeEnd=0.275 groundingStrength=1 groundTintHeight=0.5 canopyShade=1 translucency=0.7
-grass-lawn.png: preset=Lawn gain=1 rootColor=auto tipColor=FF6C8E4B backlightColor=FFAAC859 bladesPerSquareMeter=64 clumpSize=1.1 clumpHeightVariance=0.3 clumpAlignment=0.45 clumpTaper=0.35 bladeHeight=0.4 bladeWidth=0.024 bladeTilt=0.1 bladeBend=0.35 bladeTwist=0.25 bladeTaperStart=0.6 tuftFan=0.25 randomScale=0.35 windRestingLean=0.12 windFlutterAmount=0.16 windFlutterSpeed=2.2 brightness=1 randomBrightness=0.42 hueVariation=0.45 rootFadeStart=0 rootFadeEnd=0.275 groundingStrength=1 groundTintHeight=0.5 canopyShade=1 translucency=0.7
-grass-steppe.png: preset=Steppe gain=1 rootColor=auto tipColor=FFA29B61 backlightColor=FFCEC581 bladesPerSquareMeter=12 clumpSize=1.1 clumpHeightVariance=0.3 clumpAlignment=0.45 clumpTaper=0.35 bladeHeight=0.9 bladeWidth=0.02 bladeTilt=0.35 bladeBend=0.35 bladeTwist=0.25 bladeTaperStart=0.6 tuftFan=0.25 randomScale=0.35 windRestingLean=0.12 windFlutterAmount=0.16 windFlutterSpeed=2.2 brightness=1 randomBrightness=0.42 hueVariation=0.45 rootFadeStart=0 rootFadeEnd=0.275 groundingStrength=1 groundTintHeight=0.5 canopyShade=1 translucency=0.7
-grass-stylized.png: preset=Stylized gain=1 rootColor=FF4C702E tipColor=FF507338 backlightColor=FF708E54 bladesPerSquareMeter=128 clumpSize=1.8 clumpHeightVariance=0.45 clumpAlignment=0.3 clumpTaper=0.35 bladeHeight=0.5 bladeWidth=0.032 bladeTilt=0.2 bladeBend=0.25 bladeTwist=0.1 bladeTaperStart=0.55 tuftFan=0.15 randomScale=0.3 windRestingLean=0.19 windFlutterAmount=0.1 windFlutterSpeed=2.2 brightness=1 randomBrightness=0.1 hueVariation=0.035 rootFadeStart=0 rootFadeEnd=0.3 groundingStrength=1 groundTintHeight=0.5 canopyShade=0.85 translucency=0.35
+grass-meadow.png: preset=Meadow gain=1 rootColor=auto tipColor=FF79954D backlightColor=FFBCCE61 bladesPerSquareMeter=21 clumpSize=1.1 clumpHeightVariance=0.3 clumpAlignment=0.45 clumpTaper=0.35 bladeHeight=0.72 bladeWidth=0.036 bladeTilt=0.25 bladeBend=0.35 bladeTwist=0.25 bladeTaperStart=0.6 tuftFan=0.25 randomScale=0.35 windRestingLean=0.12 windFlutterAmount=0.16 windFlutterSpeed=2.2 brightness=1 randomBrightness=0.42 hueVariation=0.45 rootFadeStart=0 rootFadeEnd=0.275 groundingStrength=1 groundTintHeight=0.5 canopyShade=1 translucency=0.7 lightBlendHeight=0.75
+grass-lawn.png: preset=Lawn gain=1 rootColor=auto tipColor=FF6C8E4B backlightColor=FFAAC859 bladesPerSquareMeter=64 clumpSize=1.1 clumpHeightVariance=0.3 clumpAlignment=0.45 clumpTaper=0.35 bladeHeight=0.4 bladeWidth=0.024 bladeTilt=0.1 bladeBend=0.35 bladeTwist=0.25 bladeTaperStart=0.6 tuftFan=0.25 randomScale=0.35 windRestingLean=0.12 windFlutterAmount=0.16 windFlutterSpeed=2.2 brightness=1 randomBrightness=0.42 hueVariation=0.45 rootFadeStart=0 rootFadeEnd=0.275 groundingStrength=1 groundTintHeight=0.5 canopyShade=1 translucency=0.7 lightBlendHeight=0.75
+grass-steppe.png: preset=Steppe gain=1 rootColor=auto tipColor=FFA29B61 backlightColor=FFCEC581 bladesPerSquareMeter=12 clumpSize=1.1 clumpHeightVariance=0.3 clumpAlignment=0.45 clumpTaper=0.35 bladeHeight=0.9 bladeWidth=0.02 bladeTilt=0.35 bladeBend=0.35 bladeTwist=0.25 bladeTaperStart=0.6 tuftFan=0.25 randomScale=0.35 windRestingLean=0.12 windFlutterAmount=0.16 windFlutterSpeed=2.2 brightness=1 randomBrightness=0.42 hueVariation=0.45 rootFadeStart=0 rootFadeEnd=0.275 groundingStrength=1 groundTintHeight=0.5 canopyShade=1 translucency=0.7 lightBlendHeight=0.75
+grass-stylized.png: preset=Stylized gain=1 rootColor=FF4C702E tipColor=FF507338 backlightColor=FF708E54 bladesPerSquareMeter=128 clumpSize=1.8 clumpHeightVariance=0.45 clumpAlignment=0.3 clumpTaper=0.35 bladeHeight=0.5 bladeWidth=0.032 bladeTilt=0.2 bladeBend=0.25 bladeTwist=0.1 bladeTaperStart=0.55 tuftFan=0.15 randomScale=0.3 windRestingLean=0.19 windFlutterAmount=0.1 windFlutterSpeed=2.2 brightness=1 randomBrightness=0.1 hueVariation=0.035 rootFadeStart=0 rootFadeEnd=0.3 groundingStrength=1 groundTintHeight=0.5 canopyShade=0.85 translucency=0.35 lightBlendHeight=1

@@ -12,6 +12,7 @@
 #include "Components/Transform.h"
 #include "Logger/Logger.h"
 #include "Mathematics/Geometry.h"
+#include "Types/PathUtils.h"
 
 #include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h"
@@ -111,7 +112,7 @@ uint32 HlodRuntime::ReconcileScene(GameEngine::ECS::World& world,
         Logger::Log::Info(
             "Hlod: '{}' exists but the scene has no enabled HLODVolume — bake ignored, "
             "members render directly (re-run Bake HLOD after re-adding a volume)",
-            cacheFile.string());
+            PathToNativeUtf8(cacheFile));
         return 0u;
     }
     const uint64 expectConfigHash = ComputeHlodConfigHash(volumeConfig);
@@ -123,21 +124,21 @@ uint32 HlodRuntime::ReconcileScene(GameEngine::ECS::World& world,
             "Hlod: STALE bake '{}' rejected (config/version mismatch: the LOD cook "
             "semantics or the HLODVolume config changed since it was baked) — members "
             "render directly. Re-run Bake HLOD to restore proxies.",
-            cacheFile.string());
+            PathToNativeUtf8(cacheFile));
         return 0u;
     }
     if (status == HlodCacheStatus::FormatMismatch) {
         Logger::Log::Warning(
             "Hlod: '{}' was baked in another .gehlod format version and is not read; members render "
             "directly. Re-run Bake HLOD to restore proxies.",
-            cacheFile.string());
+            PathToNativeUtf8(cacheFile));
         return 0u;
     }
     if (status == HlodCacheStatus::NotHlodFile || status == HlodCacheStatus::Corrupt) {
         Logger::Log::Warning(
             "Hlod: '{}' is not a readable .gehlod file; members render directly. Re-run Bake HLOD to "
             "replace it.",
-            cacheFile.string());
+            PathToNativeUtf8(cacheFile));
         return 0u;
     }
     if (status != HlodCacheStatus::Hit || baked.Clusters.empty())
@@ -232,7 +233,7 @@ uint32 HlodRuntime::ReconcileScene(GameEngine::ECS::World& world,
     Logger::Log::Info(
         "Hlod: reconciled {} runtime clusters ({} stale, {} missing members) from '{}'",
         m_Clusters.size(), reconciled.StaleClusters, reconciled.TotalMissingMembers,
-        cacheFile.string());
+        PathToNativeUtf8(cacheFile));
 
     return static_cast<uint32>(m_Clusters.size());
 }

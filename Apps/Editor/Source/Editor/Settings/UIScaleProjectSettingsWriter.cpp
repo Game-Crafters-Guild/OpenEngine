@@ -9,6 +9,12 @@
 namespace GameEngine::Editor
 {
 
+UI::UIScaleSettings LoadUIScaleProjectSettings(const std::filesystem::path& workspaceRoot)
+{
+    return UIScaleProjectSettings::ReadFrom(
+        ReadProjectSettingsGroup(workspaceRoot, UIScaleProjectSettings::kUIScaleKey));
+}
+
 bool SaveUIScaleProjectSettings(const std::filesystem::path& workspaceRoot,
                                 const UI::UIScaleSettings& settings)
 {

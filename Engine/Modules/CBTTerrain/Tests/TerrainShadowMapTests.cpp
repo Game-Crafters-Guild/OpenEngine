@@ -1,10 +1,11 @@
-// The terrain's sun-space clearance map (terrain_shadow.glsl, terrain_shadow_bake.comp,
-// TerrainShadowGrid): the shared shader block runs here on the host, extracted from the shader the
-// GPU compiles, so these tests execute the bake's per-sample steps and the receivers' lookup rather
-// than a copy of them.
+// The terrain's sun-space clearance map (terrain_shadow.glsl, terrain_shadow_scan.comp,
+// terrain_shadow_bake.comp, TerrainShadowGrid): the shared shader block runs here on the host,
+// extracted from the shader the GPU compiles, so these tests execute the bake's per-sample steps and
+// the receivers' lookup rather than a copy of them.
 //
-// - The bake emulates terrain_shadow_bake.comp's structure exactly (256 runs of 16 samples, the
-//   run maxima, the Hillis-Steele suffix scan over the runs, the downwind walk) around the block's
+// - The bake emulates both steps of the scan of a line exactly (terrain_shadow_scan.comp: 256 runs of
+//   16 samples, the run maxima, the Hillis-Steele suffix scan over the runs; terrain_shadow_bake.comp:
+//   the same suffix scan over a tile of 64 samples, then the next tile's carry) around the block's
 //   functions, and stores floats where the GPU stores RG16F: half rounding moves a clearance by about
 //   0.1 % of its value, which matters only where the clearance is near zero, at a shadow's edge,
 //   which the comparisons exclude.
@@ -24,6 +25,9 @@
 #include <cmath>
 #include <cstdio>
 #include <functional>
+#include <limits>
+#include <set>
+#include <utility>
 #include <vector>
 
 namespace
@@ -34,6 +38,10 @@ using GameEngine::CBTTerrain::kTerrainShadowLineCapacity;
 using GameEngine::CBTTerrain::kTerrainShadowMaxSide;
 using GameEngine::CBTTerrain::TerrainShadowDirtyLines;
 using GameEngine::CBTTerrain::TerrainShadowExtent;
+using GameEngine::CBTTerrain::TerrainShadowFieldDirtyRange;
+using GameEngine::CBTTerrain::TerrainShadowFieldLevels;
+using GameEngine::CBTTerrain::TerrainShadowFieldRange;
+using GameEngine::CBTTerrain::TerrainShadowFieldSide;
 using GameEngine::CBTTerrain::TerrainShadowGrid;
 using GameEngine::CBTTerrain::TerrainShadowLines;
 using GameEngine::CBTTerrain::TerrainShadowMapSide;
@@ -104,11 +112,14 @@ struct ClearanceMap
 
 // The reads the shader block takes from its includer, bound to the test's current field and map.
 const HeightField* gField = nullptr;
+uint32_t gGroundReads = 0;
 const ClearanceMap* gMap = nullptr;
 
 namespace Shader
 {
+using GameEngine::GlslShim::abs;
 using GameEngine::GlslShim::acos;
+using GameEngine::GlslShim::ceil;
 using GameEngine::GlslShim::clamp;
 using GameEngine::GlslShim::dot;
 using GameEngine::GlslShim::length;
@@ -117,7 +128,9 @@ using GameEngine::GlslShim::max;
 using GameEngine::GlslShim::min;
 using GameEngine::GlslShim::mix;
 using GameEngine::GlslShim::pow;
+using GameEngine::GlslShim::smoothstep;
 using GameEngine::GlslShim::sqrt;
+using GameEngine::GlslShim::uint;
 using GameEngine::GlslShim::vec2;
 using GameEngine::GlslShim::vec4;
 
@@ -132,6 +145,7 @@ float GE_TerrainShadowReadMapGround(vec2 gridCoord)
 }
 float GE_TerrainShadowReadGround(float x, float z)
 {
+    ++gGroundReads;
     return gField->Sample(x, z);
 }
 #define GE_TERRAIN_SHADOW_READS_TERRAIN 1
@@ -161,55 +175,85 @@ Shader::GE_TerrainShadowGrid ShaderGrid(const TerrainShadowGrid& grid, const Hei
 
 constexpr uint32_t kRunLength = 16u;
 constexpr uint32_t kRuns = 256u;
-static_assert(kRunLength * kRuns == kTerrainShadowLineCapacity, "the kernel's line capacity");
+constexpr uint32_t kTileSamples = 64u;
+constexpr uint32_t kTilesPerLine = 64u;
+static_assert(kRunLength * kRuns == kTerrainShadowLineCapacity, "the first step's line capacity");
+static_assert(kTileSamples * kTilesPerLine == kTerrainShadowLineCapacity, "the second step's line capacity");
 
-// terrain_shadow_bake.comp for `lines` of the grid, writing into `map` (allocated by the caller);
-// `tanLower` is the grid's TanLowerEdge.
+// terrain_shadow_bake_steps.glsl SuffixCarry: carry[i] becomes the highest of carry[i..], which lie `spacing` apart.
+template <size_t Count>
+void SuffixCarry(const Shader::GE_TerrainShadowGrid& g, float tanLower, uint32_t spacing,
+                 std::array<Shader::vec4, Count>& carry)
+{
+    for (uint32_t offset = 1u; offset < Count; offset <<= 1u)
+    {
+        const std::array<Shader::vec4, Count> read = carry;
+        for (uint32_t i = 0; i + offset < Count; ++i)
+            carry[i] = Shader::GE_TerrainShadowHigherCarry(
+                read[i], Shader::GE_TerrainShadowCarryDownwind(g, read[i + offset],
+                                                               static_cast<float>(offset * spacing), tanLower));
+    }
+}
+
+// terrain_shadow_scan.comp for `line`: each tile's carry.
+std::array<Shader::vec4, kTilesPerLine> ScanLine(const Shader::GE_TerrainShadowGrid& g, float tanLower, float line)
+{
+    std::array<Shader::vec4, kRuns> runs{};
+    for (uint32_t run = 0; run < kRuns; ++run)
+    {
+        runs[run] = Shader::GE_TerrainShadowCasterCarry(Shader::kGE_TerrainShadowNoCaster);
+        for (uint32_t i = 0; i < kRunLength; ++i)
+        {
+            const float k = static_cast<float>(run * kRunLength + i);
+            const float caster = Shader::GE_TerrainShadowCasterAndGround(g, k, line, /*needGround=*/false).x;
+            runs[run] = Shader::GE_TerrainShadowHigherCarry(
+                runs[run], Shader::GE_TerrainShadowCarryDownwind(g, Shader::GE_TerrainShadowCasterCarry(caster),
+                                                                 static_cast<float>(i), tanLower));
+        }
+    }
+    SuffixCarry(g, tanLower, kRunLength, runs);
+    std::array<Shader::vec4, kTilesPerLine> carries{};
+    for (uint32_t tile = 0; tile < kTilesPerLine; ++tile)
+        carries[tile] = runs[tile * (kTileSamples / kRunLength)];
+    return carries;
+}
+
+// Both steps for `lines` of the grid, writing into `map` (allocated by the caller); `tanLower` is the grid's
+// TanLowerEdge.
 void Bake(const Shader::GE_TerrainShadowGrid& g, float tanLower, TerrainShadowLines lines, ClearanceMap& map)
 {
     const Shader::vec4 noCaster = Shader::GE_TerrainShadowCasterCarry(Shader::kGE_TerrainShadowNoCaster);
+    const auto stored = [&](uint32_t k) { return static_cast<float>(k) <= g.SamplesU - 1.0f; };
     for (uint32_t line = lines.First; line < lines.First + lines.Count; ++line)
     {
         const float lineF = static_cast<float>(line);
-        std::array<Shader::vec4, kRuns> runTop{};
-        for (uint32_t run = 0; run < kRuns; ++run)
+        const std::array<Shader::vec4, kTilesPerLine> carries = ScanLine(g, tanLower, lineF);
+        for (uint32_t tile = 0; tile < kTilesPerLine && stored(tile * kTileSamples); ++tile)
         {
-            Shader::vec4 top = noCaster;
-            for (uint32_t i = 0; i < kRunLength; ++i)
+            std::array<float, kTileSamples> ground{};
+            std::array<Shader::vec4, kTileSamples> carry{};
+            carry.fill(noCaster);
+            for (uint32_t i = 0; i < kTileSamples && stored(tile * kTileSamples + i); ++i)
             {
-                const float caster =
-                    Shader::GE_TerrainShadowCasterAndGround(g, static_cast<float>(run * kRunLength + i), lineF).x;
-                top = Shader::GE_TerrainShadowHigherCarry(
-                    top, Shader::GE_TerrainShadowCarryDownwind(g, Shader::GE_TerrainShadowCasterCarry(caster),
-                                                               static_cast<float>(i), tanLower));
+                const Shader::vec2 cg = Shader::GE_TerrainShadowCasterAndGround(
+                    g, static_cast<float>(tile * kTileSamples + i), lineF, /*needGround=*/true);
+                carry[i] = Shader::GE_TerrainShadowCasterCarry(cg.x);
+                ground[i] = cg.y;
             }
-            runTop[run] = top;
-        }
-        for (uint32_t offset = 1u; offset < kRuns; offset <<= 1u)
-        {
-            std::array<Shader::vec4, kRuns> merged = runTop;
-            for (uint32_t run = 0; run + offset < kRuns; ++run)
-                merged[run] = Shader::GE_TerrainShadowHigherCarry(
-                    runTop[run], Shader::GE_TerrainShadowCarryDownwind(
-                                     g, runTop[run + offset], static_cast<float>(offset * kRunLength), tanLower));
-            runTop = merged;
-        }
-        for (uint32_t run = 0; run < kRuns; ++run)
-        {
-            Shader::vec4 carry = run + 1u < kRuns ? runTop[run + 1u] : noCaster;
-            for (int i = static_cast<int>(kRunLength) - 1; i >= 0; --i)
+            SuffixCarry(g, tanLower, 1u, carry);
+            const Shader::vec4 beyond = tile + 1u < kTilesPerLine ? carries[tile + 1u] : noCaster;
+            for (uint32_t i = 0; i < kTileSamples && stored(tile * kTileSamples + i); ++i)
             {
-                const uint32_t k = run * kRunLength + static_cast<uint32_t>(i);
-                const Shader::vec2 cg = Shader::GE_TerrainShadowCasterAndGround(g, static_cast<float>(k), lineF);
-                const Shader::vec4 seen = Shader::GE_TerrainShadowCarryDownwind(g, carry, 1.0f, tanLower);
-                if (static_cast<float>(k) <= g.SamplesU - 1.0f)
-                {
-                    const Shader::vec2 value = Shader::GE_TerrainShadowSampleValue(g, seen, cg.y, tanLower);
-                    map.Texels[static_cast<size_t>(line) * map.Side + k] = value.x;
-                    map.Distances[static_cast<size_t>(line) * map.Side + k] = value.y;
-                    map.Ground[static_cast<size_t>(line) * map.Side + k] = cg.y;
-                }
-                carry = Shader::GE_TerrainShadowHigherCarry(Shader::GE_TerrainShadowCasterCarry(cg.x), seen);
+                Shader::vec4 seen =
+                    Shader::GE_TerrainShadowCarryDownwind(g, beyond, static_cast<float>(kTileSamples - i), tanLower);
+                if (i + 1u < kTileSamples)
+                    seen = Shader::GE_TerrainShadowHigherCarry(
+                        Shader::GE_TerrainShadowCarryDownwind(g, carry[i + 1u], 1.0f, tanLower), seen);
+                const size_t texel = static_cast<size_t>(line) * map.Side + tile * kTileSamples + i;
+                const Shader::vec2 value = Shader::GE_TerrainShadowSampleValue(g, seen, ground[i], tanLower);
+                map.Texels[texel] = value.x;
+                map.Distances[texel] = value.y;
+                map.Ground[texel] = ground[i];
             }
         }
     }
@@ -422,10 +466,60 @@ TEST(TerrainShadowMap, MatchesTheMarchAwayFromTheEdge)
     }
 }
 
-// The bake's scan (the runs, their suffix combination, the walk) stores, at every sample of every
-// line, the brute-force maximum over the casters upwind of it: top(k) = max over j > k of
-// (h(j) - (j - k) * texel * tan(elevation)), less the ground at k; and the distance to the j that
-// attains it, (j - k) * texel, wherever one caster attains it clearly.
+// The first step reads the casters alone, the second every sample; the rotated corners still need their clamped ground.
+TEST(TerrainShadowMap, OnlyReceiversAndCastersReadTheHeightField)
+{
+    gGroundReads = 0;
+    const Scene s = BakeScene(Ridge(), 45.0f, 15.0f);
+    const uint32_t receivers = s.Grid.SamplesU * s.Grid.SamplesV;
+    uint32_t casters = 0;
+    for (uint32_t line = 0; line < s.Grid.SamplesV; ++line)
+        for (uint32_t k = 0; k < s.Grid.SamplesU; ++k)
+        {
+            const auto p =
+                Shader::GE_TerrainShadowGridPoint(s.ShaderG, {static_cast<float>(k), static_cast<float>(line)});
+            if (Shader::GE_TerrainShadowOnTerrain(s.ShaderG, p.x, p.y) > 0.5f)
+                ++casters;
+        }
+
+    ASSERT_GT(casters, 0u);
+    ASSERT_LT(casters, receivers);
+    EXPECT_EQ(gGroundReads, receivers + casters);
+}
+
+// A tile's 256 threads store its 64 samples by 4 lines once each. A SIMD group of 8 to 32 threads stores into two
+// 4 by 4 texel blocks that touch, a group of 64 threads into four.
+TEST(TerrainShadowMap, NeighboringThreadsStoreOneBlockOfTheMap)
+{
+    constexpr uint32_t kThreads = kTileSamples * Shader::kGE_TerrainShadowBlockLines;
+    std::array<uint32_t, kThreads> stores{};
+    for (uint32_t thread = 0; thread < kThreads; ++thread)
+    {
+        const uint32_t sample = Shader::GE_TerrainShadowStoredSample(thread, kTileSamples);
+        ASSERT_LT(sample, kThreads);
+        ++stores[sample];
+    }
+    for (uint32_t sample = 0; sample < kThreads; ++sample)
+        EXPECT_EQ(stores[sample], 1u) << "line " << sample / kTileSamples << ", sample " << sample % kTileSamples;
+
+    const std::pair<uint32_t, uint32_t> kBlocksOfGroup[] = {{8u, 2u}, {16u, 2u}, {32u, 2u}, {64u, 4u}};
+    for (const auto& [threads, expected] : kBlocksOfGroup)
+        for (uint32_t group = 0; group < kThreads / threads; ++group)
+        {
+            std::set<std::pair<uint32_t, uint32_t>> blocks;
+            for (uint32_t i = 0; i < threads; ++i)
+            {
+                const uint32_t sample = Shader::GE_TerrainShadowStoredSample(group * threads + i, kTileSamples);
+                blocks.insert({sample % kTileSamples / 4u, sample / kTileSamples / 4u});
+            }
+            EXPECT_EQ(blocks.size(), expected) << threads << " threads, group " << group;
+        }
+}
+
+// The bake's scan (the runs, their suffix combination, each tile's own and the next tile's carry) stores, at
+// every sample of every line, the brute-force maximum over the casters upwind of it: top(k) = max over j > k
+// of (h(j) - (j - k) * texel * tan(elevation)), less the ground at k; and the distance to the j that attains
+// it, (j - k) * texel, wherever one caster attains it clearly.
 TEST(TerrainShadowMap, ScanEqualsTheBruteForceMaximum)
 {
     const Scene s = BakeScene(Cone(), 30.0f, 15.0f);
@@ -439,8 +533,8 @@ TEST(TerrainShadowMap, ScanEqualsTheBruteForceMaximum)
         std::vector<float> ground(s.Grid.SamplesU);
         for (uint32_t k = 0; k < s.Grid.SamplesU; ++k)
         {
-            const Shader::vec2 cg = Shader::GE_TerrainShadowCasterAndGround(s.ShaderG, static_cast<float>(k),
-                                                                            static_cast<float>(line));
+            const Shader::vec2 cg = Shader::GE_TerrainShadowCasterAndGround(
+                s.ShaderG, static_cast<float>(k), static_cast<float>(line), /*needGround=*/true);
             caster[k] = cg.x;
             ground[k] = cg.y;
         }
@@ -565,6 +659,418 @@ TEST(TerrainShadowMap, NoGridWithoutALowEnoughSun)
     EXPECT_FALSE(ComputeTerrainShadowGrid(extent, below, 0.0f).has_value());
     EXPECT_FALSE(ComputeTerrainShadowGrid(extent, zenith, 0.0f).has_value());
     EXPECT_TRUE(ComputeTerrainShadowGrid(extent, high, 0.0f).has_value());
+}
+
+namespace
+{
+// A 1024 m terrain at 1 m cells (1 m map texels) whose casters stand up to 200 m above a receiver.
+TerrainShadowExtent HoldExtent()
+{
+    TerrainShadowExtent extent{1024.0f, 1024.0f, 1024u, 1024u};
+    extent.HeightRange = 200.0f;
+    return extent;
+}
+
+bool Holds(float azimuthDeg, float elevationDeg, float turnedAzimuthDeg, float turnedElevationDeg)
+{
+    const TerrainShadowExtent extent = HoldExtent();
+    const auto baked = ComputeTerrainShadowGrid(extent, TowardSun(azimuthDeg, elevationDeg), 0.0f);
+    const auto now = ComputeTerrainShadowGrid(extent, TowardSun(turnedAzimuthDeg, turnedElevationDeg), 0.0f);
+    return baked && now &&
+           GameEngine::CBTTerrain::TerrainShadowTipMoveTexels(*baked, *now, extent) <
+               GameEngine::CBTTerrain::kTerrainShadowHoldTexels;
+}
+
+float Degrees(double radians)
+{
+    return static_cast<float>(radians * 180.0 / GameEngine::Mathematics::Pi);
+}
+} // namespace
+
+// The map keeps its baked sun while the tip of the longest shadow moves by less than a quarter texel: at 30 degrees
+// a 200 m caster's shadow is 346 m long, so an azimuth turn moves its tip 346 m per radian and an elevation step
+// 200 / sin^2(30 deg) = 800 m per radian.
+TEST(TerrainShadowMap, AHeldGridBreaksWhenTheLongestShadowMovesAQuarterTexel)
+{
+    EXPECT_TRUE(Holds(40.0f, 30.0f, 40.0f, 30.0f));
+    EXPECT_TRUE(Holds(40.0f, 30.0f, 40.0f + Degrees(0.5e-3), 30.0f)) << "0.17 m";
+    EXPECT_FALSE(Holds(40.0f, 30.0f, 40.0f + Degrees(1.0e-3), 30.0f)) << "0.35 m";
+    EXPECT_TRUE(Holds(40.0f, 30.0f, 40.0f, 30.0f + Degrees(0.2e-3))) << "0.16 m";
+    EXPECT_FALSE(Holds(40.0f, 30.0f, 40.0f, 30.0f + Degrees(0.4e-3))) << "0.32 m";
+}
+
+// A shadow longer than the terrain's diagonal (1448 m) leaves the terrain: at 5 degrees the tip stays at the
+// diagonal, so an elevation step moves no shadow on the terrain and only an azimuth turn breaks the hold.
+TEST(TerrainShadowMap, AShadowLongerThanTheTerrainHoldsUnderAnElevationStep)
+{
+    EXPECT_TRUE(Holds(40.0f, 5.0f, 40.0f, 5.5f));
+    EXPECT_TRUE(Holds(40.0f, 5.0f, 40.0f + Degrees(1.0e-4), 5.0f)) << "0.14 m";
+    EXPECT_FALSE(Holds(40.0f, 5.0f, 40.0f + Degrees(3.0e-4), 5.0f)) << "0.43 m";
+}
+
+// The sun disc's lower edge casts the longer shadow, so it breaks the hold first.
+TEST(TerrainShadowMap, TheSunDiscsLowerEdgeBreaksTheHold)
+{
+    const TerrainShadowExtent extent = HoldExtent();
+    // The lower edge 10 degrees under a 30 degree centre: its 200 m shadow is 550 m long against 346 m.
+    const float tanHalfAngle = std::tan(10.0f * GameEngine::Mathematics::Pi / 180.0f);
+    const auto baked = ComputeTerrainShadowGrid(extent, TowardSun(40.0f, 30.0f), tanHalfAngle);
+    const auto turned = ComputeTerrainShadowGrid(extent, TowardSun(40.0f + Degrees(0.6e-3), 30.0f), tanHalfAngle);
+    ASSERT_TRUE(baked && turned);
+    EXPECT_TRUE(Holds(40.0f, 30.0f, 40.0f + Degrees(0.6e-3), 30.0f)) << "the centre's tip moves 0.21 m";
+    EXPECT_GE(GameEngine::CBTTerrain::TerrainShadowTipMoveTexels(*baked, *turned, extent),
+              GameEngine::CBTTerrain::kTerrainShadowHoldTexels)
+        << "the edge's 0.33 m";
+}
+
+// The tip move is measured in texels of the baked grid, for the longer of the centre's and the lower edge's shadows,
+// and grids of two texels never compare.
+TEST(TerrainShadowMap, TheTipMoveIsInTexelsOfTheBakedGrid)
+{
+    const TerrainShadowExtent extent = HoldExtent();
+    const auto baked = ComputeTerrainShadowGrid(extent, TowardSun(40.0f, 30.0f), 0.0f);
+    const auto turned = ComputeTerrainShadowGrid(extent, TowardSun(40.0f + Degrees(1.0e-3), 30.0f), 0.0f);
+    ASSERT_TRUE(baked && turned);
+    // 346 m of shadow per radian of azimuth, 1 m texels.
+    EXPECT_NEAR(GameEngine::CBTTerrain::TerrainShadowTipMoveTexels(*baked, *turned, extent), 0.346f, 2.0e-3f);
+    EXPECT_EQ(GameEngine::CBTTerrain::TerrainShadowTipMoveTexels(*baked, *baked, extent), 0.0f);
+    TerrainShadowGrid coarser = *turned;
+    coarser.Texel *= 2.0f;
+    EXPECT_TRUE(std::isinf(GameEngine::CBTTerrain::TerrainShadowTipMoveTexels(*baked, coarser, extent)));
+}
+
+// The parts of a spread bake every line once, in order, and none holds more than ceil(lines / parts) lines.
+TEST(TerrainShadowMap, TheSpreadsPartsCoverEveryLineOnce)
+{
+    using GameEngine::CBTTerrain::TerrainShadowSpreadPart;
+    for (const uint32_t samplesV : {1u, 7u, 65u, 4096u})
+        for (uint32_t parts = 1u; parts <= GameEngine::CBTTerrain::kTerrainShadowSpreadMaxParts; ++parts)
+        {
+            const uint32_t bound = (samplesV + parts - 1u) / parts;
+            uint32_t next = 0u;
+            uint32_t count = 0u;
+            for (TerrainShadowLines part = TerrainShadowSpreadPart(samplesV, parts, next); part.Count > 0u;
+                 part = TerrainShadowSpreadPart(samplesV, parts, next))
+            {
+                EXPECT_EQ(part.First, next);
+                EXPECT_LE(part.Count, bound);
+                next = part.First + part.Count;
+                ++count;
+            }
+            EXPECT_EQ(next, samplesV) << samplesV << " lines in " << parts;
+            EXPECT_LE(count, parts) << samplesV << " lines in " << parts;
+        }
+}
+
+namespace
+{
+using GameEngine::CBTTerrain::PlanTerrainShadowBake;
+using GameEngine::CBTTerrain::TerrainShadowBakeAction;
+using GameEngine::CBTTerrain::TerrainShadowSunSample;
+
+constexpr float kPlanElevationDeg = 30.0f;
+constexpr float kPlanAzimuthDeg = 40.0f;
+
+// The azimuth step, in degrees, that moves the hold terrain's shadow tip `texels` at kPlanElevationDeg.
+float AzimuthStepFor(float texels)
+{
+    const TerrainShadowExtent extent = HoldExtent();
+    constexpr float kProbeDeg = 0.01f;
+    const auto from = ComputeTerrainShadowGrid(extent, TowardSun(kPlanAzimuthDeg, kPlanElevationDeg), 0.0f);
+    const auto to = ComputeTerrainShadowGrid(extent, TowardSun(kPlanAzimuthDeg + kProbeDeg, kPlanElevationDeg), 0.0f);
+    return texels * kProbeDeg / GameEngine::CBTTerrain::TerrainShadowTipMoveTexels(*from, *to, extent);
+}
+
+// The grid of the hold terrain for the sun at `frame` of a sun that turns `stepDeg` of azimuth a frame from frame 0.
+TerrainShadowGrid SteadyGrid(float stepDeg, float frame)
+{
+    return *ComputeTerrainShadowGrid(HoldExtent(), TowardSun(kPlanAzimuthDeg + stepDeg * frame, kPlanElevationDeg),
+                                     0.0f);
+}
+
+std::vector<TerrainShadowSunSample> SteadyHistory(float stepDeg)
+{
+    std::vector<TerrainShadowSunSample> history;
+    for (uint32_t frame = 0; frame < GameEngine::CBTTerrain::kTerrainShadowSunHistory; ++frame)
+        history.push_back({TowardSun(kPlanAzimuthDeg + stepDeg * static_cast<float>(frame), kPlanElevationDeg), frame});
+    return history;
+}
+} // namespace
+
+// A sun that moves its shadow r texels a frame (r below two holds) bakes over min(W, 8) frames, W = 1 + floor(2 x
+// hold / r) the frames in which a map stays within the hold of it, and for the sun at the middle of those frames:
+// P - 1 + (W - 1) / 2 frames after the newest. The published map here leaves the hold in the frame of the swap.
+TEST(TerrainShadowMap, ASteadySunsSpreadBakesForTheMiddleOfItsMapsLife)
+{
+    using GameEngine::CBTTerrain::kTerrainShadowHoldTexels;
+    const TerrainShadowExtent extent = HoldExtent();
+    const float newest = static_cast<float>(GameEngine::CBTTerrain::kTerrainShadowSunHistory - 1u);
+    for (const float rate : {0.07f, 0.11f, 0.2f, 0.3f, 0.4f})
+    {
+        const float stepDeg = AzimuthStepFor(rate);
+        const uint32_t life = 1u + static_cast<uint32_t>(std::floor(2.0f * kTerrainShadowHoldTexels / rate));
+        const uint32_t parts = std::min(life, GameEngine::CBTTerrain::kTerrainShadowSpreadMaxParts);
+        // The published map's sun: a hold behind the sun half a frame before the swap.
+        const float publishedFrame = newest + static_cast<float>(parts) - 1.5f - kTerrainShadowHoldTexels / rate;
+        const auto plan =
+            PlanTerrainShadowBake(SteadyHistory(stepDeg), SteadyGrid(stepDeg, publishedFrame), extent, 0.0f);
+        EXPECT_EQ(plan.Action, TerrainShadowBakeAction::Spread) << rate;
+        EXPECT_EQ(plan.Parts, parts) << rate;
+        const float middle = newest + static_cast<float>(parts - 1u) + 0.5f * static_cast<float>(life - 1u);
+        const auto baked = ComputeTerrainShadowGrid(extent, plan.TowardSun, 0.0f);
+        ASSERT_TRUE(baked.has_value());
+        EXPECT_LT(GameEngine::CBTTerrain::TerrainShadowTipMoveTexels(SteadyGrid(stepDeg, middle), *baked, extent),
+                  1.0e-2f)
+            << rate << ": the spread bakes for the sun at the middle of its map's life";
+
+        // One frame earlier the published map still holds through the swap: no spread yet.
+        const auto early =
+            PlanTerrainShadowBake(SteadyHistory(stepDeg), SteadyGrid(stepDeg, publishedFrame + 1.0f), extent, 0.0f);
+        EXPECT_EQ(early.Action, TerrainShadowBakeAction::Hold) << rate;
+    }
+}
+
+// A single step after a standing sun shows motion in one half of the history only: the spread bakes for the newest
+// sun, and its parts keep the published map within the jump bound until the swap at the step's rate.
+TEST(TerrainShadowMap, AStepOfTheSunGetsNoLead)
+{
+    const TerrainShadowExtent extent = HoldExtent();
+    const float stepDeg = AzimuthStepFor(0.3f);
+    std::vector<TerrainShadowSunSample> history = SteadyHistory(0.0f);
+    history.back().TowardSun = TowardSun(kPlanAzimuthDeg + stepDeg, kPlanElevationDeg);
+    const auto plan = PlanTerrainShadowBake(history, SteadyGrid(0.0f, 0.0f), extent, 0.0f);
+    EXPECT_EQ(plan.Action, TerrainShadowBakeAction::Spread);
+    EXPECT_EQ(plan.TowardSun.x, history.back().TowardSun.x);
+    EXPECT_EQ(plan.TowardSun.y, history.back().TowardSun.y);
+    EXPECT_EQ(plan.TowardSun.z, history.back().TowardSun.z);
+    EXPECT_GE(plan.Parts, 2u);
+    // The step's rate over the newer half (8 frames): 0.3 / 8 texel a frame from 0.3.
+    EXPECT_LT(0.3f + 0.3f / 8.0f * static_cast<float>(plan.Parts - 2u), GameEngine::CBTTerrain::kTerrainShadowJumpTexels);
+    EXPECT_GE(0.3f + 0.3f / 8.0f * static_cast<float>(plan.Parts - 1u), GameEngine::CBTTerrain::kTerrainShadowJumpTexels)
+        << "the most parts that fit";
+}
+
+// A sun that stops after a steady turn shows motion in the older half of the history only: it gets no lead. A
+// published map inside the hold of the stopped sun stays, and a map past the hold spreads for the stopped sun.
+TEST(TerrainShadowMap, ASunThatStopsGetsNoLead)
+{
+    const TerrainShadowExtent extent = HoldExtent();
+    constexpr float kRate = 0.05f;
+    const float stepDeg = AzimuthStepFor(kRate);
+    // The older half turns kRate texels a frame to the middle sample; the newer half stands at it.
+    const uint32_t middle = (GameEngine::CBTTerrain::kTerrainShadowSunHistory - 1u) / 2u;
+    std::vector<TerrainShadowSunSample> history = SteadyHistory(stepDeg);
+    for (uint32_t frame = middle; frame < history.size(); ++frame)
+        history[frame].TowardSun = history[middle].TowardSun;
+    const float stopped = static_cast<float>(middle);
+
+    const auto held = PlanTerrainShadowBake(history, SteadyGrid(stepDeg, stopped - 0.18f / kRate), extent, 0.0f);
+    EXPECT_EQ(held.Action, TerrainShadowBakeAction::Hold) << "0.18 texel behind the stopped sun";
+
+    const auto plan = PlanTerrainShadowBake(history, SteadyGrid(stepDeg, stopped - 0.32f / kRate), extent, 0.0f);
+    EXPECT_EQ(plan.Action, TerrainShadowBakeAction::Spread) << "0.32 texel behind the stopped sun";
+    EXPECT_GE(plan.Parts, 2u);
+    EXPECT_EQ(plan.TowardSun.x, history.back().TowardSun.x) << "the spread bakes for the stopped sun";
+    EXPECT_EQ(plan.TowardSun.y, history.back().TowardSun.y);
+    EXPECT_EQ(plan.TowardSun.z, history.back().TowardSun.z);
+}
+
+// A sun that stands, or a history of one frame, has no motion: the map bakes again at a hold, over the most parts.
+TEST(TerrainShadowMap, AStandingSunBakesAtAHoldOverTheMostParts)
+{
+    const TerrainShadowExtent extent = HoldExtent();
+    const float stepDeg = AzimuthStepFor(0.3f);
+    const TerrainShadowGrid published = SteadyGrid(stepDeg, -1.0f);
+    const std::vector<TerrainShadowSunSample> standing = SteadyHistory(0.0f);
+    for (const size_t samples : {size_t(1u), standing.size()})
+    {
+        const std::span<const TerrainShadowSunSample> history(standing.data(), samples);
+        const auto plan = PlanTerrainShadowBake(history, published, extent, 0.0f);
+        EXPECT_EQ(plan.Action, TerrainShadowBakeAction::Spread) << samples;
+        EXPECT_EQ(plan.Parts, GameEngine::CBTTerrain::kTerrainShadowSpreadMaxParts) << samples;
+        EXPECT_EQ(plan.TowardSun.x, standing.back().TowardSun.x) << samples;
+        EXPECT_EQ(plan.TowardSun.z, standing.back().TowardSun.z) << samples;
+        const auto held = PlanTerrainShadowBake(history, SteadyGrid(stepDeg, -0.5f), extent, 0.0f);
+        EXPECT_EQ(held.Action, TerrainShadowBakeAction::Hold) << samples << ": 0.15 texel";
+    }
+}
+
+// A sun that moves its shadow two holds or more a frame leaves a map's hold within one frame: every bake takes one.
+TEST(TerrainShadowMap, ASunPastTwoHoldsAFrameBakesEveryLine)
+{
+    const TerrainShadowExtent extent = HoldExtent();
+    const float stepDeg = AzimuthStepFor(0.6f);
+    const std::vector<TerrainShadowSunSample> history = SteadyHistory(stepDeg);
+    const float newest = static_cast<float>(history.size() - 1u);
+    const auto plan = PlanTerrainShadowBake(history, SteadyGrid(stepDeg, newest - 0.5f), extent, 0.0f);
+    EXPECT_EQ(plan.Action, TerrainShadowBakeAction::AllLines);
+    EXPECT_EQ(plan.TowardSun.x, history.back().TowardSun.x);
+    EXPECT_EQ(plan.TowardSun.z, history.back().TowardSun.z);
+}
+
+
+namespace
+{
+// A slot 16 m wide and 40 m deep across a 64 m terrain at 1 m cells: the plateau at 40 m, the floor at 0 from
+// x = 25 to x = 40, and each wall one cell wide (about 88 degrees), so no map sample lies on a wall.
+constexpr float kSlotDepthM = 40.0f;
+
+HeightField Slot()
+{
+    return MakeField(64u, 64.0f, [](float x, float) { return (x > 24.5f && x < 40.5f) ? 0.0f : kSlotDepthM; });
+}
+
+// Receivers on the face of the slot's wall that faces the sun (x from 40 to 41), on the terrain's own surface
+// at the field's height, away from the sides: the march's verdict, and the map's.
+struct WallVerdicts
+{
+    size_t Compared = 0;
+    size_t DarkWhereLit = 0;
+    size_t LitWhereDark = 0;
+    size_t Shadowed = 0;
+};
+
+WallVerdicts CompareWallWithMarch(const Scene& s, float azimuthDeg, float elevationDeg)
+{
+    // A receiver within this height of the march's own edge on its column is the edge; it is not counted.
+    constexpr float kEdgeBandM = 1.0f;
+    const HeightField& f = s.Field;
+    WallVerdicts verdicts;
+    for (float z = 16.0f; z <= 48.0f; z += 0.25f)
+    {
+        for (float x = 40.02f; x < 41.0f; x += 0.02f)
+        {
+            const float y = f.Sample(x, z);
+            const float march = MarchLit(f, azimuthDeg, elevationDeg, x, y, z, true, kCrestMarchStepsPerCell);
+            const float edgeStep = kEdgeBandM / kSlotDepthM; // the wall rises kSlotDepthM across one cell
+            const float lower = x - edgeStep;
+            const float upper = x + edgeStep;
+            const float below = MarchLit(f, azimuthDeg, elevationDeg, lower, f.Sample(lower, z), z, true,
+                                         kCrestMarchStepsPerCell);
+            const float above = MarchLit(f, azimuthDeg, elevationDeg, upper, f.Sample(upper, z), z, true,
+                                         kCrestMarchStepsPerCell);
+            if (below != march || above != march)
+                continue;
+            ++verdicts.Compared;
+            verdicts.Shadowed += march < 0.5f ? 1u : 0u;
+            const float read = MapLit(s, x, y, z, true);
+            verdicts.DarkWhereLit += read < march ? 1u : 0u;
+            verdicts.LitWhereDark += read > march ? 1u : 0u;
+        }
+    }
+    return verdicts;
+}
+} // namespace
+
+// The terrain's own surface on a wall that rises across less than one map texel takes the sun's shadow at its own
+// height: the shadow's edge on the wall is the line the march finds, not the map's grid. Read on the field, every
+// point of a wall column took one verdict, and the edge became a comb of teeth along the texels.
+TEST(TerrainShadowMap, AWallTheMapDoesNotHoldIsShadowedAtItsOwnHeight)
+{
+    const std::array<float, 3> azimuths = {160.0f, 180.0f, 205.0f};
+    const std::array<float, 2> elevations = {30.0f, 50.0f};
+    for (float azimuth : azimuths)
+    {
+        for (float elevation : elevations)
+        {
+            const Scene s = BakeScene(Slot(), azimuth, elevation);
+            const WallVerdicts verdicts = CompareWallWithMarch(s, azimuth, elevation);
+            EXPECT_GT(verdicts.Shadowed, verdicts.Compared / 10u)
+                << "azimuth " << azimuth << " elevation " << elevation << ": too little of the wall in shadow";
+            EXPECT_LT(verdicts.Shadowed, verdicts.Compared - verdicts.Compared / 10u)
+                << "azimuth " << azimuth << " elevation " << elevation << ": too little of the wall lit";
+            EXPECT_LE(verdicts.DarkWhereLit, verdicts.Compared / 100u)
+                << "azimuth " << azimuth << " elevation " << elevation << ": " << verdicts.DarkWhereLit << " of "
+                << verdicts.Compared << " wall receivers are dark where the march lights them";
+            EXPECT_LE(verdicts.LitWhereDark, verdicts.Compared / 100u)
+                << "azimuth " << azimuth << " elevation " << elevation << ": " << verdicts.LitWhereDark << " of "
+                << verdicts.Compared << " wall receivers are lit where the march shadows them";
+        }
+    }
+}
+
+// A coarse far facet stands off the field by a few meters on relief that the map holds. Its shadow stays the
+// field's, so it does not follow the facets: the read 3 m under or over the field equals the read on the field,
+// on rolling hills (slopes up to about 45 degrees) and on steeper ridges (up to about 55 degrees).
+TEST(TerrainShadowMap, AFacetOffTheFieldOnHeldReliefReadsTheField)
+{
+    constexpr float kFacetOffsetM = 3.0f;
+    const std::array<float, 5> azimuths = {0.0f, 30.0f, 45.0f, 90.0f, 200.0f};
+    const std::array<float, 2> elevations = {5.0f, 15.0f};
+    const HeightField hills = MakeField(64u, 64.0f, [](float x, float z) {
+        return 6.0f + 3.0f * std::sin(x * 0.16f) * std::cos(z * 0.13f) + 1.5f * std::sin(z * 0.31f + 1.0f);
+    });
+    // Ridges along z: 4.55 m x (2 pi / 20 m) = tan(55 degrees) on their steepest line.
+    const HeightField ridges =
+        MakeField(64u, 64.0f, [](float x, float) { return 10.0f + 4.55f * std::sin(x * 0.314f); });
+    const std::array<std::pair<const char*, const HeightField*>, 2> fields = {std::pair{"hills", &hills},
+                                                                              std::pair{"ridges", &ridges}};
+    for (const auto& [name, field] : fields)
+    {
+        for (float azimuth : azimuths)
+        {
+            for (float elevation : elevations)
+            {
+                const Scene s = BakeScene(*field, azimuth, elevation);
+                size_t differ = 0;
+                size_t compared = 0;
+                for (float z = 1.0f; z < 63.0f; z += 0.5f)
+                {
+                    for (float x = 1.0f; x < 63.0f; x += 0.5f)
+                    {
+                        const float ground = s.Field.Sample(x, z);
+                        const float onField = MapLit(s, x, ground, z, true);
+                        differ += MapLit(s, x, ground - kFacetOffsetM, z, true) != onField ? 1u : 0u;
+                        differ += MapLit(s, x, ground + kFacetOffsetM, z, true) != onField ? 1u : 0u;
+                        compared += 2u;
+                    }
+                }
+                EXPECT_EQ(differ, 0u) << name << " azimuth " << azimuth << " elevation " << elevation << ": " << differ
+                                      << " of " << compared << " off-field reads differ from the field";
+            }
+        }
+    }
+}
+
+// The terrain's own surface on a wall takes a shadow that has no step from one receiver to the next: across a move
+// of 0.1 mm along the wall's face, its margin under the shadow volume changes by at most 0.1 m and its verdict does
+// not flip. The face's own slope moves the margin by 4 mm over that move.
+TEST(TerrainShadowMap, AWallsShadowHasNoStepBetweenNeighboringReceivers)
+{
+    constexpr float kMoveM = 1.0e-4f;
+    constexpr float kStepBoundM = 0.1f;
+    constexpr float kElevationDeg = 65.0f;
+    const std::array<float, 2> azimuths = {160.0f, 205.0f};
+    for (float azimuth : azimuths)
+    {
+        const Scene s = BakeScene(Slot(), azimuth, kElevationDeg);
+        gField = &s.Field;
+        gMap = &s.Map;
+        const auto margin = [&s](float x, float z) {
+            return Shader::GE_TerrainShadowMargin(s.ShaderG, x, s.Field.Sample(x, z), z, 1.0f).x;
+        };
+        size_t steps = 0;
+        size_t flips = 0;
+        float largest = 0.0f;
+        for (float z = 16.0f; z <= 48.0f; z += 0.02f)
+        {
+            for (float x = 39.6f; x <= 41.4f; x += 0.02f)
+            {
+                const float here = margin(x, z);
+                for (const float next : {margin(x + kMoveM, z), margin(x, z + kMoveM)})
+                {
+                    const float step = std::abs(next - here);
+                    if (step <= kStepBoundM)
+                        continue;
+                    ++steps;
+                    largest = std::max(largest, step);
+                    flips += (here > 0.0f) != (next > 0.0f) ? 1u : 0u;
+                }
+            }
+        }
+        EXPECT_EQ(steps, 0u) << "azimuth " << azimuth << ": " << steps << " steps above " << kStepBoundM
+                             << " m, the largest " << largest << " m, " << flips << " of them flip the verdict";
+    }
 }
 
 namespace
@@ -930,4 +1436,213 @@ TEST(TerrainShadowMap, LitFieldShowsACastShadowOnFlatGroundAsItIs)
     const Scene ahead = BakeScene(PlainBesideAWall(60.0f, 64.0f), 0.0f, kGrazingSunElevationDeg); // toward +X
     const GrazingCase aheadEye{"flat ground in a cast shadow, sun ahead of the eye", 0.0f, 4.0f, 0.0f, 1.2f};
     ExpectCastShadowShownAsItIs(ReadGrazing(ahead, aheadEye));
+}
+
+namespace
+{
+// CPU mirror of terrain_shadow_field_lit.comp's 2 x 2 reduction, full or over dirtyRows.
+void BuildTerrainShadowLitFieldMipChain(uint32_t mapSide, uint32_t samplesU, const std::vector<float>& clearance,
+                                        std::vector<std::vector<float>>& mips, TerrainShadowLines dirtyRows, bool full)
+{
+    const uint32_t side0 = TerrainShadowFieldSide(mapSide);
+    const uint32_t levels = TerrainShadowFieldLevels(mapSide);
+    if (full)
+    {
+        mips.resize(levels);
+        for (uint32_t l = 0u; l < levels; ++l)
+        {
+            const uint32_t s = std::max(side0 >> l, 1u);
+            mips[l].assign(static_cast<size_t>(s) * s, 0.0f);
+        }
+    }
+    const TerrainShadowLines activeCols{0u, samplesU};
+    for (uint32_t l = 0u; l < levels; ++l)
+    {
+        const uint32_t targetSide = std::max(side0 >> l, 1u);
+        const TerrainShadowFieldRange xRange =
+            full ? TerrainShadowFieldRange{0u, targetSide} : TerrainShadowFieldDirtyRange(mapSide, activeCols, l);
+        const TerrainShadowFieldRange yRange =
+            full ? TerrainShadowFieldRange{0u, targetSide} : TerrainShadowFieldDirtyRange(mapSide, dirtyRows, l);
+        if (xRange.Empty() || yRange.Empty())
+            break;
+        for (uint32_t y = yRange.First; y < yRange.End; ++y)
+            for (uint32_t x = xRange.First; x < xRange.End; ++x)
+            {
+                float sum = 0.0f;
+                if (l == 0u)
+                {
+                    for (uint32_t dy = 0u; dy < 2u; ++dy)
+                        for (uint32_t dx = 0u; dx < 2u; ++dx)
+                        {
+                            const uint32_t sx = 2u * x + dx;
+                            const uint32_t sy = 2u * y + dy;
+                            sum += (sx < samplesU) ? clearance[static_cast<size_t>(sy) * mapSide + sx] : 1.0f;
+                        }
+                }
+                else
+                {
+                    const uint32_t srcSide = std::max(side0 >> (l - 1u), 1u);
+                    const uint32_t last = srcSide - 1u;
+                    const auto& src = mips[l - 1u];
+                    for (uint32_t dy = 0u; dy < 2u; ++dy)
+                        for (uint32_t dx = 0u; dx < 2u; ++dx)
+                        {
+                            const uint32_t sx = std::min(2u * x + dx, last);
+                            const uint32_t sy = std::min(2u * y + dy, last);
+                            sum += src[static_cast<size_t>(sy) * srcSide + sx];
+                        }
+                }
+                mips[l][static_cast<size_t>(y) * targetSide + x] = 0.25f * sum;
+            }
+    }
+}
+} // namespace
+
+// TerrainShadowFieldDirtyRange matches the exact minimal 2 x 2 mip reduction of terrain_shadow_field_lit.comp
+// across even and odd map sides, handles boundary inputs, and cuts a 4-line sculpt on a 4096 map to 514 groups.
+TEST(TerrainShadowMap, LitFieldDirtyRangeMatchesExactReductionAndCutsWorkgroups)
+{
+    // Degenerate, empty, out-of-range and overflow-safe bounds.
+    EXPECT_EQ(TerrainShadowFieldSide(0u), 0u);
+    EXPECT_EQ(TerrainShadowFieldSide(1u), 0u);
+    EXPECT_EQ(TerrainShadowFieldLevels(0u), 0u);
+    EXPECT_EQ(TerrainShadowFieldLevels(1u), 0u);
+    EXPECT_TRUE(TerrainShadowFieldDirtyRange(0u, {0u, 1u}, 0u).Empty());
+    EXPECT_TRUE(TerrainShadowFieldDirtyRange(1u, {0u, 1u}, 0u).Empty());
+    EXPECT_TRUE(TerrainShadowFieldDirtyRange(64u, {10u, 0u}, 0u).Empty());
+    EXPECT_TRUE(TerrainShadowFieldDirtyRange(64u, {64u, 4u}, 0u).Empty());
+    EXPECT_TRUE(TerrainShadowFieldDirtyRange(64u, {0u, 64u}, TerrainShadowFieldLevels(64u)).Empty());
+    EXPECT_EQ(TerrainShadowFieldDirtyRange(64u, {60u, std::numeric_limits<uint32_t>::max()}, 0u),
+              (TerrainShadowFieldRange{30u, 32u}));
+
+    // At the 4096 cap (level 0 = 2048, 12 levels), a 4-line sculpt dispatches groupsY = 1 at every level.
+    constexpr uint32_t kGroupSide = 8u;
+    const uint32_t capSide = TerrainShadowFieldSide(kTerrainShadowMaxSide);
+    const uint32_t capLevels = TerrainShadowFieldLevels(kTerrainShadowMaxSide);
+    ASSERT_EQ(capSide, 2048u);
+    ASSERT_EQ(capLevels, 12u);
+
+    uint64_t fullGroups = 0;
+    uint64_t aligned4Groups = 0;
+    uint64_t straddled4Groups = 0;
+    for (uint32_t level = 0u; level < capLevels; ++level)
+    {
+        const uint32_t levelSide = std::max(capSide >> level, 1u);
+        const uint32_t fullAxis = (levelSide + kGroupSide - 1u) / kGroupSide;
+        fullGroups += static_cast<uint64_t>(fullAxis) * fullAxis;
+
+        const TerrainShadowFieldRange aligned = TerrainShadowFieldDirtyRange(kTerrainShadowMaxSide, {500u, 4u}, level);
+        const uint32_t alignedY = (aligned.Count() + kGroupSide - 1u) / kGroupSide;
+        EXPECT_EQ(alignedY, 1u) << "level " << level;
+        aligned4Groups += static_cast<uint64_t>(fullAxis) * alignedY;
+
+        const TerrainShadowFieldRange straddled =
+            TerrainShadowFieldDirtyRange(kTerrainShadowMaxSide, {501u, 4u}, level);
+        const uint32_t straddledY = (straddled.Count() + kGroupSide - 1u) / kGroupSide;
+        EXPECT_EQ(straddledY, 1u) << "level " << level;
+        straddled4Groups += static_cast<uint64_t>(fullAxis) * straddledY;
+    }
+    EXPECT_EQ(fullGroups, 87384u);
+    EXPECT_EQ(aligned4Groups, 514u);
+    EXPECT_EQ(straddled4Groups, 514u);
+    // Straddling an even boundary [501, 505) touches 3 rows at level 0 ([250, 253)), 2 at level 1 ([125, 127)).
+    EXPECT_EQ(TerrainShadowFieldDirtyRange(kTerrainShadowMaxSide, {501u, 4u}, 0u),
+              (TerrainShadowFieldRange{250u, 253u}));
+    EXPECT_EQ(TerrainShadowFieldDirtyRange(kTerrainShadowMaxSide, {501u, 4u}, 1u),
+              (TerrainShadowFieldRange{125u, 127u}));
+    EXPECT_EQ(TerrainShadowFieldDirtyRange(kTerrainShadowMaxSide, {501u, 4u}, 2u),
+              (TerrainShadowFieldRange{62u, 64u}));
+    EXPECT_EQ(TerrainShadowFieldDirtyRange(kTerrainShadowMaxSide, {501u, 4u}, 3u),
+              (TerrainShadowFieldRange{31u, 32u}));
+
+    // Odd mapSide trailing-line cases: mapSide = 91 -> side = 45 (level 0), 22 (level 1).
+    // Line 90 is never read by level 0; line 89 updates row 44 at level 0 and nothing at level 1+.
+    EXPECT_TRUE(TerrainShadowFieldDirtyRange(91u, {90u, 1u}, 0u).Empty());
+    EXPECT_EQ(TerrainShadowFieldDirtyRange(91u, {89u, 2u}, 0u), (TerrainShadowFieldRange{44u, 45u}));
+    EXPECT_TRUE(TerrainShadowFieldDirtyRange(91u, {89u, 2u}, 1u).Empty());
+
+    // A 2 x 2 reduction oracle of terrain_shadow_field_lit.comp: a partial update over TerrainShadowFieldDirtyRange
+    // equals a full rebuild, and every row in the range changes.
+    std::vector<uint32_t> testSides;
+    for (uint32_t s = 2u; s <= 35u; ++s)
+        testSides.push_back(s);
+    for (uint32_t s : {91u, 92u, 183u, 184u})
+        testSides.push_back(s);
+
+    for (const uint32_t mapSide : testSides)
+    {
+        const uint32_t samplesU = mapSide > 3u ? mapSide - (mapSide / 4u) : mapSide;
+        std::vector<float> baseClearance(static_cast<size_t>(mapSide) * mapSide, 0.0f);
+        for (uint32_t y = 0u; y < mapSide; ++y)
+            for (uint32_t x = 0u; x < mapSide; ++x)
+                baseClearance[static_cast<size_t>(y) * mapSide + x] =
+                    static_cast<float>(((x * 17u + y * 31u) % 100u)) * 0.01f;
+
+        std::vector<std::vector<float>> baseMips;
+        BuildTerrainShadowLitFieldMipChain(mapSide, samplesU, baseClearance, baseMips, {}, true);
+
+        const uint32_t levels = TerrainShadowFieldLevels(mapSide);
+        const uint32_t side0 = TerrainShadowFieldSide(mapSide);
+
+        // Single-line edits: test every row for mapSide <= 35, and key rows (start, mid, odd/even, end) for larger.
+        std::vector<TerrainShadowLines> cases;
+        if (mapSide <= 35u)
+        {
+            for (uint32_t row = 0u; row < mapSide; ++row)
+                cases.push_back({row, 1u});
+            cases.push_back({0u, 2u});
+            if (mapSide >= 4u)
+                cases.push_back({1u, 3u});
+            if (mapSide >= 6u)
+                cases.push_back({mapSide - 4u, 4u});
+        }
+        else
+        {
+            for (uint32_t row : {0u, 1u, 2u, mapSide / 2u - 1u, mapSide / 2u, mapSide - 3u, mapSide - 2u, mapSide - 1u})
+                cases.push_back({row, 1u});
+            cases.push_back({1u, 4u});
+            cases.push_back({mapSide / 2u + 1u, 5u});
+            cases.push_back({mapSide - 4u, 4u});
+        }
+
+        for (const TerrainShadowLines dirty : cases)
+        {
+            std::vector<float> edited = baseClearance;
+            for (uint32_t y = dirty.First; y < std::min(dirty.First + dirty.Count, mapSide); ++y)
+                for (uint32_t x = 0u; x < samplesU; ++x)
+                    edited[static_cast<size_t>(y) * mapSide + x] += 10.0f;
+
+            std::vector<std::vector<float>> partialMips = baseMips;
+            BuildTerrainShadowLitFieldMipChain(mapSide, samplesU, edited, partialMips, dirty, false);
+
+            std::vector<std::vector<float>> fullMips;
+            BuildTerrainShadowLitFieldMipChain(mapSide, samplesU, edited, fullMips, {}, true);
+
+            ASSERT_EQ(partialMips.size(), fullMips.size()) << "mapSide=" << mapSide;
+            for (uint32_t l = 0u; l < levels; ++l)
+            {
+                EXPECT_EQ(partialMips[l], fullMips[l])
+                    << "mapSide=" << mapSide << " dirty=[" << dirty.First << "," << (dirty.First + dirty.Count)
+                    << ") level=" << l;
+
+                // Minimality check: every row inside DirtyRange(dirty, l) actually changed for column 0
+                // (since +10.0f was added across [0, samplesU) on every dirty row and samplesU >= 1).
+                const TerrainShadowFieldRange yRange = TerrainShadowFieldDirtyRange(mapSide, dirty, l);
+                const TerrainShadowFieldRange xRange = TerrainShadowFieldDirtyRange(mapSide, {0u, samplesU}, l);
+                const uint32_t levelSide = std::max(side0 >> l, 1u);
+                if (!xRange.Empty())
+                {
+                    for (uint32_t y = 0u; y < levelSide; ++y)
+                    {
+                        const bool changed = fullMips[l][static_cast<size_t>(y) * levelSide] !=
+                                             baseMips[l][static_cast<size_t>(y) * levelSide];
+                        const bool inRange = y >= yRange.First && y < yRange.End;
+                        EXPECT_EQ(changed, inRange)
+                            << "minimality mismatch mapSide=" << mapSide << " dirty=[" << dirty.First << ","
+                            << (dirty.First + dirty.Count) << ") level=" << l << " row=" << y;
+                    }
+                }
+            }
+        }
+    }
 }

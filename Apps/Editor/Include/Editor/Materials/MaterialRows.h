@@ -22,6 +22,10 @@ namespace Editor::MaterialRows
 bool IsLightingModelUnlit(const std::string& lightingModel);
 bool IsLightingModelShadowOnly(const std::string& lightingModel);
 
+// Applies a Lighting Model pick and fills the model's missing defaults. An Unlit pick drops an exposure weight of
+// 1, the fill of a standard surface: a mesh draws the same without it, and an unlit particle takes its default.
+void SetLightingModel(MaterialDocument& doc, const std::string& lightingModel);
+
 // Built-in property rows in the order the inspector lays them out.
 const std::vector<std::string>& BuiltInPropertyOrder();
 
@@ -65,7 +69,17 @@ inline constexpr const char* kEmissiveExposureWeightTooltip =
     "brightness whatever the exposure, the same at noon and at night; values between follow exposure "
     "part of the way. The light the emission casts on the scene and its reflections stay physical at "
     "every value. Auto exposure meters the emission as shown, so a surface below 1 that fills much of "
-    "the view darkens or brightens everything else.";
+    "the view darkens or brightens everything else. An unlit particle reads the weight of an Unlit material only.";
+
+// The same row of an Unlit material: an unlit particle applies the weight to its color too.
+inline constexpr const char* kUnlitExposureWeightTooltip =
+    "How far an unlit particle's color and emission follow the view's exposure. 0 (the default) keeps one "
+    "brightness on screen, the same at noon and at night. 1 makes them light in the scene, where a color of 1 is "
+    "203 nits, dim at noon and bright at night. Meshes and lit particles apply the weight to their emission only, "
+    "and that emission follows the exposure fully until you set a value.";
+
+// What an Emissive Exposure Weight row shows while the document holds no value, and what it resets to.
+float DefaultEmissiveExposureWeight(const MaterialDocument& doc);
 
 // Control selection for a visible property row.
 bool IsColorProperty(const std::string& name);

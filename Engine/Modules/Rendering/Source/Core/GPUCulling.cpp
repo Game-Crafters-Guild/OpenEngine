@@ -22,30 +22,16 @@ namespace GameEngine
 namespace Rendering
 {
 
-// Phase 6-ii: visibility-union shader loader (set once at engine init).
 namespace
 {
-GPUCullingPipeline::VisibilityUnionShaderLoaderFunc g_VisibilityUnionShaderLoader = nullptr;
-GPUCullingPipeline::RuntimeVisibilityShaderLoaderFunc g_RuntimeVisibilityShaderLoader = nullptr;
 GPUCullingPipeline::HzbCullingShaderLoaderFunc g_HzbCullingShaderLoader = nullptr;
-
-struct VisibilityUnionPC
-{
-    uint32_t instanceCount;
-    uint32_t viewCount;
-};
-
-struct RuntimeVisibilityPC
-{
-    uint32_t instanceCount;
-    uint32_t runtimeVisibleCap;
-};
 
 // hzb_culling.comp push-constant block.
 struct HzbCullPC
 {
     uint32_t instanceCount; // dispatch bound (candidate count for this slice)
     uint32_t sliceOffset;   // element base into the shared visibility buffer
+    uint32_t collectStats;  // one when this dispatch has a readback slot
 };
 
 // hzb_culling modes (mirrors the shader's GPUCullingData.hzbMode switch).
@@ -96,27 +82,6 @@ DescriptorSetLayoutDesc MakeHzbCullingDescriptorSetLayout()
     return layout;
 }
 
-// Set 0 of visibility_union.comp and of runtime_visibility_aggregate.comp: three storage buffers.
-constexpr uint32_t kVisibilityUnionBindingCount = 3u;
-constexpr uint32_t kRuntimeVisibilityBindingCount = 3u;
-
-// A compute set layout of `bindingCount` storage buffers at bindings 0 to bindingCount - 1.
-DescriptorSetLayoutDesc MakeComputeStorageBufferSetLayout(const char* debugName, uint32_t bindingCount)
-{
-    DescriptorSetLayoutDesc layout{};
-    layout.debugName = debugName;
-    for (uint32_t binding = 0; binding < bindingCount; ++binding)
-    {
-        DescriptorBinding storage{};
-        storage.binding = binding;
-        storage.type = DescriptorType::StorageBuffer;
-        storage.count = 1;
-        storage.shaderStages = kShaderStageCompute;
-        layout.bindings.push_back(storage);
-    }
-    return layout;
-}
-
 // Shared between EndFrameRG's per-view dispatch and the deferred phase-B
 // occlusion dispatch — one fill site, no drift between the generations.
 void FillCullingDataFromView(const ViewCullingInput& view, uint32_t sliceInstanceCount,
@@ -151,14 +116,11 @@ void FillCullingDataFromView(const ViewCullingInput& view, uint32_t sliceInstanc
 }
 } // namespace
 
-void GPUCullingPipeline::SetVisibilityUnionShaderLoader(VisibilityUnionShaderLoaderFunc loader)
+float CascadeGroupSliceMargin(const CascadeCullingGroup& group, uint32_t slice)
 {
-    g_VisibilityUnionShaderLoader = loader;
-}
-
-void GPUCullingPipeline::SetRuntimeVisibilityShaderLoader(RuntimeVisibilityShaderLoaderFunc loader)
-{
-    g_RuntimeVisibilityShaderLoader = loader;
+    // Cascade 0 keeps the conservative margin: its edge pops are the most visible. Distant shadow cascades run
+    // tight, so they take fewer extra casters (SCALE-11). Color fan-outs stay conservative: a false cull pops.
+    return (slice == 0u || !group.shadowCasterDispatch) ? kCullMarginConservative : kCullMarginTightCascade;
 }
 
 void GPUCullingPipeline::SetHzbCullingShaderLoader(HzbCullingShaderLoaderFunc loader)
@@ -168,19 +130,9 @@ void GPUCullingPipeline::SetHzbCullingShaderLoader(HzbCullingShaderLoaderFunc lo
 
 GPUCullingPipeline::GPUCullingPipeline(IDevice* device, const GPUCullingConfig& config)
     : m_Device(device), m_Config(config),
-      m_VisibilityUnionSetDesc{
-          MakeComputeStorageBufferSetLayout("VisibilityUnion_SetLayout", kVisibilityUnionBindingCount),
-          "VisibilityUnion_DS0", true},
-      m_RuntimeVisibilitySetDesc{
-          MakeComputeStorageBufferSetLayout("RuntimeVisibility_SetLayout", kRuntimeVisibilityBindingCount),
-          "RuntimeVisibility_DS0", true},
       m_HzbCullingSetDesc{MakeHzbCullingDescriptorSetLayout(), "GPUCulling_HzbCull_DS0", true}
 {
-    // GPU buffers are created lazily by the RenderGraph arm (EndFrameRG /
-    // ScheduleVisibilityUnion / ImportRuntimeVisible) — a pipeline that never
-    // culls owns no GPU memory.
-    // The engine's hosts select the default occlusion strategy in their first frame, so its
-    // HZB cull is requested here with the pipelines of the default (frustum) view.
+    // Request the default strategy's HZB pipeline before the first view. Buffers are allocated on first use.
     if (const std::shared_ptr<ICullingStrategy> occlusion = MakeDefaultOcclusionStrategyOrNull())
         m_RequestsHzbCulling = occlusion->ReservesOcclusionSlice();
     RequestPipelinesAhead();
@@ -195,10 +147,6 @@ GPUCullingPipeline::~GPUCullingPipeline()
 
     if (m_VisibilityBufferU.IsValid())
         m_Device->DestroyBuffer(m_VisibilityBufferU);
-    if (m_AnyViewVisibleU.IsValid())
-        m_Device->DestroyBuffer(m_AnyViewVisibleU);
-    if (m_RuntimeVisibleU.IsValid())
-        m_Device->DestroyBuffer(m_RuntimeVisibleU);
     for (auto& [viewId, pv] : m_PrevVisible)
         if (pv.buffer.IsValid())
             m_Device->DestroyBuffer(pv.buffer);
@@ -218,9 +166,6 @@ void GPUCullingPipeline::ReprovisionAfterDeviceRebuild()
     // a recycled slot. The lazy Ensure*/Import* paths recreate them on next use.
     m_VisibilityBufferU = {};
     m_VisibilityBufferUBytes = 0;
-    m_AnyViewVisibleU = {};
-    m_AnyViewVisibleUBytes = 0;
-    m_RuntimeVisibleU = {};
     m_OcclusionStatsU = {};
     // A null device forgets the slots without a destroy.
     m_OcclusionReadback.Destroy(nullptr);
@@ -233,16 +178,7 @@ void GPUCullingPipeline::ReprovisionAfterDeviceRebuild()
     // Per-view occlusion history: re-import first-touches to all-visible.
     m_PrevVisible.Clear();
 
-    // Reset the pipeline ids and the one-shot guards, so Ensure*/Create* intern
-    // and build the PSOs again on the rebuilt device.
-    m_VisibilityUnionPipelineId = {};
-    m_VisibilityUnionPipeline = INVALID_PIPELINE_HANDLE;
-    m_VisibilityUnionPipelineAttempted = false;
-    m_VisibilityUnionLoadFailureLogged = false;
-    m_RuntimeVisibilityPipelineId = {};
-    m_RuntimeVisibilityPipeline = INVALID_PIPELINE_HANDLE;
-    m_RuntimeVisibilityPipelineAttempted = false;
-    m_RuntimeVisibilityLoadFailureLogged = false;
+    // Rebuild the HZB pipeline on the new device.
     m_HzbCullingPipelineId = {};
     m_HzbCullingPipeline = INVALID_PIPELINE_HANDLE;
     m_HzbCullingPipelineAttempted = false;
@@ -266,8 +202,6 @@ void GPUCullingPipeline::RequestPipelinesOfStrategy(const ICullingStrategy& stra
 
 namespace
 {
-constexpr const char* kVisibilityUnionPkg = "Shaders/visibility_union.shaderpkg";
-constexpr const char* kRuntimeVisibilityPkg = "Shaders/runtime_visibility_aggregate.shaderpkg";
 constexpr const char* kHzbCullingPkg = "Shaders/hzb_culling.shaderpkg";
 } // namespace
 
@@ -276,68 +210,10 @@ void GPUCullingPipeline::RequestPipelinesAhead()
 {
     if (!m_Device || !m_Device->BuildsPipelineRequestsOffCallingThread())
         return;
-    if (ShaderPackageResolves(kVisibilityUnionPkg))
-        if (const ComputePipelineId id = InternVisibilityUnionPipeline(); id.IsValid())
-            m_Device->RequestComputePipeline(id);
-    if (ShaderPackageResolves(kRuntimeVisibilityPkg))
-        if (const ComputePipelineId id = InternRuntimeVisibilityPipeline(); id.IsValid())
-            m_Device->RequestComputePipeline(id);
     if (!m_RequestsHzbCulling || !ShaderPackageResolves(kHzbCullingPkg))
         return;
     if (const ComputePipelineId id = InternHzbCullingPipeline(); id.IsValid())
         m_Device->RequestComputePipeline(id);
-}
-
-bool GPUCullingPipeline::CreateVisibilityUnionPipeline()
-{
-    if (m_VisibilityUnionPipeline.IsValid())
-        return true;
-    if (m_VisibilityUnionPipelineAttempted)
-        return false;
-    const ComputePipelineId id = InternVisibilityUnionPipeline();
-    if (!id.IsValid())
-        return false;
-    m_VisibilityUnionPipelineAttempted = true;
-    m_VisibilityUnionPipeline = m_Device->GetOrCreateComputePipeline(id);
-    if (!m_VisibilityUnionPipeline.IsValid())
-    {
-        Logger::Log::Error("GPUCullingPipeline: failed to create visibility_union compute pipeline");
-        return false;
-    }
-    return true;
-}
-
-ComputePipelineId GPUCullingPipeline::InternVisibilityUnionPipeline()
-{
-    if (m_VisibilityUnionPipelineId.IsValid() || !m_Device)
-        return m_VisibilityUnionPipelineId;
-
-    // Missing bytes are not latched — retried on a later call once the
-    // loader environment is ready; the failure logs once.
-    std::string loadErr;
-    std::vector<uint8_t> shaderBytes = LoadComputeStageBytes(kVisibilityUnionPkg,
-                                                             m_Device->PreferredShaderSource(),
-                                                             g_VisibilityUnionShaderLoader, &loadErr);
-    if (shaderBytes.empty())
-    {
-        if (!m_VisibilityUnionLoadFailureLogged)
-        {
-            Logger::Log::Warning(
-                "GPUCullingPipeline: visibility_union.shaderpkg unavailable ({}); visibility union path deferred",
-                loadErr);
-            m_VisibilityUnionLoadFailureLogged = true;
-        }
-        return {};
-    }
-
-    ComputePipelineDesc cd{};
-    cd.ComputeShader = std::make_shared<const std::vector<uint8_t>>(std::move(shaderBytes));
-    cd.DescriptorSetLayouts.push_back(m_Device->InternDescriptorSetLayout(m_VisibilityUnionSetDesc.layout));
-    cd.PushConstants.Size      = sizeof(VisibilityUnionPC);
-    cd.PushConstants.StageMask = kShaderStageCompute;
-    cd.DebugName               = "GPUCulling_VisibilityUnion";
-    m_VisibilityUnionPipelineId = m_Device->InternComputePipeline(cd);
-    return m_VisibilityUnionPipelineId;
 }
 
 void GPUCullingPipeline::SubmitView(const ViewCullingInput& input)
@@ -372,58 +248,6 @@ void GPUCullingPipeline::EndFrame()
         return;
     }
     EndFrameRG();
-}
-
-bool GPUCullingPipeline::CreateRuntimeVisibilityPipeline()
-{
-    if (m_RuntimeVisibilityPipeline.IsValid())
-        return true;
-    if (m_RuntimeVisibilityPipelineAttempted)
-        return false;
-    const ComputePipelineId id = InternRuntimeVisibilityPipeline();
-    if (!id.IsValid())
-        return false;
-    m_RuntimeVisibilityPipelineAttempted = true;
-    m_RuntimeVisibilityPipeline = m_Device->GetOrCreateComputePipeline(id);
-    if (!m_RuntimeVisibilityPipeline.IsValid())
-    {
-        Logger::Log::Error("GPUCullingPipeline: failed to create runtime_visibility_aggregate compute pipeline");
-        return false;
-    }
-    return true;
-}
-
-ComputePipelineId GPUCullingPipeline::InternRuntimeVisibilityPipeline()
-{
-    if (m_RuntimeVisibilityPipelineId.IsValid() || !m_Device)
-        return m_RuntimeVisibilityPipelineId;
-
-    // Missing bytes are not latched — retried on a later call once the
-    // loader environment is ready; the failure logs once.
-    std::string loadErr;
-    std::vector<uint8_t> shaderBytes = LoadComputeStageBytes(
-        kRuntimeVisibilityPkg, m_Device->PreferredShaderSource(),
-        g_RuntimeVisibilityShaderLoader, &loadErr);
-    if (shaderBytes.empty())
-    {
-        if (!m_RuntimeVisibilityLoadFailureLogged)
-        {
-            Logger::Log::Warning("GPUCullingPipeline: runtime_visibility_aggregate.shaderpkg unavailable ({}); "
-                                 "runtime-visibility-gated skinning deferred",
-                                 loadErr);
-            m_RuntimeVisibilityLoadFailureLogged = true;
-        }
-        return {};
-    }
-
-    ComputePipelineDesc cd{};
-    cd.ComputeShader = std::make_shared<const std::vector<uint8_t>>(std::move(shaderBytes));
-    cd.DescriptorSetLayouts.push_back(m_Device->InternDescriptorSetLayout(m_RuntimeVisibilitySetDesc.layout));
-    cd.PushConstants.Size      = sizeof(RuntimeVisibilityPC);
-    cd.PushConstants.StageMask = kShaderStageCompute;
-    cd.DebugName               = "GPUCulling_RuntimeVisibility";
-    m_RuntimeVisibilityPipelineId = m_Device->InternComputePipeline(cd);
-    return m_RuntimeVisibilityPipelineId;
 }
 
 bool GPUCullingPipeline::EnsureHzbCullingPipeline()
@@ -562,7 +386,7 @@ RenderGraph::RGBuffer GPUCullingPipeline::ImportPrevVisible(RenderGraph::RGFrame
         // First-touch init to ALL-ONES: unknown visibility must mean VISIBLE so
         // frame 1 phase A draws everything (and grow/camera-cut both self-heal
         // in one frame via phase B). Declared BEFORE phase A reads it (RAW
-        // orders the fill first). Mirrors ImportRuntimeVisible's first-touch.
+        // orders the fill first).
         const RenderGraph::RGBuffer pvRG = rg;
         const uint32_t fillBytes = static_cast<uint32_t>(pv.bytes);
         frame.AddPass("GPUCulling.PrevVisibleInit", static_cast<int32_t>(PassPhase::kEarlySetup),
@@ -615,8 +439,8 @@ RenderGraph::RGBuffer GPUCullingPipeline::ImportOcclusionStats(RenderGraph::RGFr
     {
         BufferDesc d{};
         d.size = sizeof(OcclusionStats);
-        // The CPU never maps it: every mode-2 dispatch resets it, accumulates,
-        // and copies it into the frame's m_OcclusionReadback slot.
+        // The CPU maps only the readback slot. Phase B resets and accumulates
+        // these counters before the copy when it has a slot.
         d.usage = static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::TransferDst
                                         | BufferUsage::TransferSrc);
         d.memoryUsage = BufferMemoryUsage::DeviceLocal;
@@ -664,9 +488,11 @@ void GPUCullingPipeline::ScheduleHzbCullPass(RenderGraph::RGFrame& frame,
                   static_cast<uint32_t>(sliceStableKey >> 16),
                   static_cast<uint32_t>(sliceStableKey & 0xFFFF));
 
+    const BufferHandle statsSlot = isPhaseB ? OcclusionSlotForThisFrame(frame) : BufferHandle{};
     HzbCullPC pc{};
     pc.instanceCount = sliceInstanceCount;
     pc.sliceOffset = sliceOffsetElements;
+    pc.collectStats = statsSlot.IsValid() ? 1u : 0u;
 
     const PipelineHandle pipeline = m_HzbCullingPipeline;
     const uint32_t visBytes = static_cast<uint32_t>(m_VisibilityBufferUBytes);
@@ -676,7 +502,6 @@ void GPUCullingPipeline::ScheduleHzbCullPass(RenderGraph::RGFrame& frame,
     // enforce that regardless of phase, this only keeps the schedule readable).
     const int32_t phase =
         static_cast<int32_t>(isPhaseB ? PassPhase::kDefault : PassPhase::kEarlySetup);
-    const BufferHandle statsSlot = isPhaseB ? OcclusionSlotForThisFrame(frame) : BufferHandle{};
 
     frame.AddPass(
         passName, phase,
@@ -687,12 +512,14 @@ void GPUCullingPipeline::ScheduleHzbCullPass(RenderGraph::RGFrame& frame,
             p.Write(visibility);
             if (isPhaseB)
             {
-                // Mode 2 reads the OLD prevVisible then rewrites it; the write
-                // is the meaningful hazard (WAR after phase A's read, and the
-                // cross-frame first-touch orders next frame's phase A after it).
+                // Mode 2 reads the OLD prevVisible, then rewrites it. A frame that
+                // skips the cull runs phase B without phase A: this read is then
+                // the only one that makes the last frame's write visible.
+                p.Read(prevVisible);
                 p.Write(prevVisible);
-                p.Write(stats);
-                p.Write(stats, RenderGraph::RGBufferWrite::CopyDst); // the FillBuffer reset
+                p.Write(stats); // Binding 5 stays writable in the pipeline layout.
+                if (pc.collectStats != 0u)
+                    p.Write(stats, RenderGraph::RGBufferWrite::CopyDst); // the FillBuffer reset
             }
             else
             {
@@ -700,14 +527,14 @@ void GPUCullingPipeline::ScheduleHzbCullPass(RenderGraph::RGFrame& frame,
             }
         },
         [pipeline, setDesc = &m_HzbCullingSetDesc, sampler, instances, visibility, prevVisible, stats, hzb,
-         cdBuf = cd.Buffer, cdOff = cd.Offset, margins, pc, instanceBytes, visBytes, prevVisibleBytes, isPhaseB,
+         cdBuf = cd.Buffer, cdOff = cd.Offset, margins, pc, instanceBytes, visBytes, prevVisibleBytes,
          instanceCount = sliceInstanceCount](RenderGraph::RGContext& ctx)
         {
             DescriptorSetHandle set = ctx.GetDevice()->CreateDescriptorSet(*setDesc);
             if (!set.IsValid())
                 return;
 
-            if (isPhaseB)
+            if (pc.collectStats != 0u)
             {
                 // Zero the stats before the atomic-accumulate; FillBuffer is
                 // Transfer, the dispatch is Compute — intra-pass hazard, so the
@@ -818,8 +645,6 @@ void GPUCullingPipeline::BeginFrame(RenderGraph::RGFrame* frame, GPUScene* scene
     m_LastPublishArm = PublishArm::None;
     m_FrameRGOwner = frame;
     m_FrameVisRG = {};
-    m_FrameAnyVisRG = {};
-    m_FrameRuntimeVisRG = {};
 }
 
 const CullDeformationMargins& GPUCullingPipeline::FrameDeformationMargins(RenderGraph::RGFrame& frame)
@@ -845,7 +670,7 @@ void GPUCullingPipeline::BuildCullingElisionBlob(ElisionInputBlob& blob,
                                                  const GPUScene& scene) const
 {
     // Field-by-field appends (never whole structs — padding must not enter the
-    // blob). Every input the culling / union / aggregate / phase-B dispatches
+    // blob). Every input the culling and phase-B dispatches
     // consume is here, EXCEPT the documented exclusions:
     //  - ViewCullingInput::frameIndex / deltaTime: forwarded into
     //    GPUCullingData but consumed by no culling shader (frustum_culling.comp
@@ -853,6 +678,8 @@ void GPUCullingPipeline::BuildCullingElisionBlob(ElisionInputBlob& blob,
     //  - Per-slot GPUScene buffer handles: they cycle every frame by design;
     //    content identity rides GetContentEpoch (stable only once the whole
     //    slot ring converged).
+    //  - collectStats changes only the counters. A reader waits for the next
+    //    phase-B dispatch without forcing an idle view to redraw.
     auto appendVec3 = [&blob](const Vector3& v)
     {
         blob.Append(v.x);
@@ -883,15 +710,9 @@ void GPUCullingPipeline::BuildCullingElisionBlob(ElisionInputBlob& blob,
     // first-touch-filled) GPU content under otherwise matching inputs.
     blob.Append(m_VisibilityBufferU.id);
     blob.Append(static_cast<uint64_t>(m_VisibilityBufferUBytes));
-    blob.Append(m_AnyViewVisibleU.id);
-    blob.Append(static_cast<uint64_t>(m_AnyViewVisibleUBytes));
-    blob.Append(m_RuntimeVisibleU.id);
     blob.Append(m_OcclusionStatsU.id);
     blob.Append(m_HzbSentinel.id);
-    // Lazily-created pipelines: an invalid→valid transition changes which
-    // dispatch path a slice takes (HZB fallback, union/aggregate presence).
-    blob.Append(m_VisibilityUnionPipeline.IsValid());
-    blob.Append(m_RuntimeVisibilityPipeline.IsValid());
+    // A newly available HZB pipeline changes which slices can run.
     blob.Append(m_HzbCullingPipeline.IsValid());
     // GPUScene's own culling PSOs: ScheduleCullingPassFor* silently declares
     // nothing while a PSO is unavailable, yet the gate counts the frame as
@@ -1139,13 +960,8 @@ void GPUCullingPipeline::EndFrameRG()
     m_FrameVisRG = frame->ImportExternalBuffer("GPUCulling.Visibility", m_VisibilityBufferU);
     const GPUScene::GPUSceneFrameRG sceneRG = scene->ImportFrameResources(*frame);
 
-    // ── Idle recompute elision (lever #2): when the complete dispatch input
-    // set is byte-identical for kElisionSettleFrames consecutive frames, the
-    // persistent visibility buffer already holds exactly what a re-run would
-    // write — skip every dispatch declaration and retain it. Layout + range
-    // publication below still run (deterministic CPU; consumers re-read per
-    // frame). Pending prevVisible resets force a recompute: their fill passes
-    // must be declared before phase A reads the buffer. ──
+    // After the visibility inputs settle, keep the buffer and publish its layout
+    // and ranges. Pending history resets must run before phase A reads the buffer.
     for (const ViewCullingInput& view : m_PendingViews)
     {
         if (view.reserveOcclusionSlice &&
@@ -1293,13 +1109,8 @@ void GPUCullingPipeline::EndFrameRG()
         cd.passFlags = g.shadowCasterDispatch ? kCullPassShadowDispatch : 0u;
         if (g.dropEditorHidden)
             cd.passFlags |= kCullPassDropEditorHidden;
-        // Cascade 0 keeps the conservative margin (closest shadows, edge pops
-        // most visible); distant cascades 1..3 run tight — the 50% inflation
-        // was passing ~50% extra casters into every cascade slice (SCALE-11).
-        // Color fan-outs stay conservative on every slice — a false cull pops.
         for (uint32_t m = 0; m < kMaxViewsPerCullingDispatch; ++m)
-            cd.cullMargins[m] = (m == 0u || !g.shadowCasterDispatch) ? kCullMarginConservative
-                                                                    : kCullMarginTightCascade;
+            cd.cullMargins[m] = CascadeGroupSliceMargin(g, m);
 
         // Pass-name key: the directional cascades keep the 0xFE tag; a based
         // fan-out names itself by its first slice so two groups of one view
@@ -1362,6 +1173,24 @@ void GPUCullingPipeline::EndFrameRG()
     }
 
     m_LastPublishArm = PublishArm::RenderGraph;
+    m_PublishedSceneEpoch = scene->GetContentEpoch();
+    m_PublishedFrameIndex = frame->FrameIndex();
+}
+
+const CascadeCullingGroup* GPUCullingPipeline::PublishedShadowCascades(
+    const RenderGraph::RGFrame& frame, ViewId viewId, const GPUScene& scene) const
+{
+    if (m_LastPublishArm != PublishArm::RenderGraph || m_FrameRGOwner != &frame ||
+        m_PublishedFrameIndex != frame.FrameIndex() || scene.IsDirty() ||
+        m_PublishedSceneEpoch != scene.GetContentEpoch() || (!m_ElidedThisFrame && !m_FrameDeformationMargins.Valid()))
+        return nullptr;
+    for (const CascadeCullingGroup& group : m_PendingCascadeGroups)
+        if (group.viewId == viewId && group.cascadeIndexBase == 0 && group.shadowCasterDispatch &&
+            group.firstInstance == 0 && group.instanceCount == scene.GetInstances().size() &&
+            group.cascadeCount > 0 && group.cascadeCount <= kMaxCullingViewsPerDispatch &&
+            (scene.CullingPipelineValidityMask() & (1u << group.cascadeCount)) != 0u)
+            return &group;
+    return nullptr;
 }
 
 GPUCullingPipeline::OcclusionPyramidKey GPUCullingPipeline::MakeOcclusionPyramidKey(
@@ -1384,6 +1213,14 @@ bool GPUCullingPipeline::OcclusionReservationRuns(const OcclusionSliceReservatio
         return true;
     const PrevVisibleView* history = m_PrevVisible.Find(reservation.input.viewId);
     return history == nullptr || history->lastPyramid != pyramid;
+}
+
+bool GPUCullingPipeline::ReservesOcclusionSlice(ViewId viewId) const
+{
+    for (const ViewVisibilityRange& range : m_ViewVisibilityRanges)
+        if (range.viewId == viewId && range.cascadeIndex == kCullingCascadeIndexNone && range.slicePhase == 1u)
+            return true;
+    return false;
 }
 
 bool GPUCullingPipeline::WillRunOcclusionCullPass(const RenderGraph::RGFrame& frame, ViewId viewId,
@@ -1410,9 +1247,7 @@ void GPUCullingPipeline::ScheduleOcclusionCullPass(RenderGraph::RGFrame& frame, 
                                                    ViewId viewId, RenderGraph::RGTexture hzb,
                                                    uint32_t hzbMipCount)
 {
-    // Same owner-frame rule as the union/aggregate epilogue passes: dense
-    // RGBuffer ids from frame A are usually in-range (and silently wrong) in
-    // frame B.
+    // Only the owner frame can use its dense buffer ids. Another frame may assign them to different buffers.
     if (!m_Device || !scene || m_FrameRGOwner != &frame || !m_FrameVisRG.IsValid())
         return;
     // No HZB pyramid (node unwired / no prior HZBBuild) or no HZB cull pipeline:
@@ -1485,250 +1320,12 @@ void GPUCullingPipeline::ScheduleOcclusionCullPass(RenderGraph::RGFrame& frame, 
     }
 }
 
-RenderGraph::RGBuffer GPUCullingPipeline::ImportRuntimeVisible(RenderGraph::RGFrame& frame)
-{
-    if (!m_Device)
-        return {};
-    const bool freshlyCreated = !m_RuntimeVisibleU.IsValid();
-    if (freshlyCreated)
-    {
-        BufferDesc d{};
-        d.size = kRuntimeVisibleCapacity * sizeof(uint32_t);
-        d.usage = static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::TransferDst);
-        d.memoryUsage = BufferMemoryUsage::DeviceLocal;
-        d.debugName = "GPUCulling_RuntimeVisible.RenderGraph";
-        m_RuntimeVisibleU = m_Device->CreateBuffer(d);
-    }
-    if (!m_RuntimeVisibleU.IsValid())
-        return {};
-    m_FrameRuntimeVisRG = frame.ImportExternalBuffer("GPUCulling.RuntimeVisible", m_RuntimeVisibleU);
-    if (freshlyCreated)
-    {
-        // First-touch init, declared BEFORE the skinning pass reads the
-        // buffer (RAW orders it first): the skinning gate consumes the
-        // PREVIOUS frame's aggregate (deliberate WAR lag), so on the very
-        // first gated frame the words are undefined device-local memory.
-        // Unknown visibility must mean VISIBLE (skin everything — the
-        // pre-gate behavior), not a skipped dispatch that leaves the
-        // instance's reserved palette region unwritten for the draw.
-        const RenderGraph::RGBuffer rvRG = m_FrameRuntimeVisRG;
-        const uint32_t cap = kRuntimeVisibleCapacity;
-        frame.AddPass("GPUCulling.RuntimeVisibleInit",
-                      static_cast<int32_t>(PassPhase::kEarlySetup),
-                      [&](RenderGraph::RGPassBuilder& p)
-                      { p.Write(rvRG, RenderGraph::RGBufferWrite::CopyDst); },
-                      [rvRG](RenderGraph::RGContext& ctx)
-                      { ctx.Cmd->FillBuffer(ctx.GetBuffer(rvRG), 0, cap * sizeof(uint32_t), 1u); });
-    }
-    return m_FrameRuntimeVisRG;
-}
-
 RenderGraph::RGBuffer GPUCullingPipeline::ImportVisibility(RenderGraph::RGFrame& frame)
 {
-    // Re-import for a NON-OWNER frame stream (slice 8a): same physical +
-    // same name as EndFrameRG's owner import, so an owner-frame call dedups
-    // to the id EndFrameRG minted. Deliberately does NOT touch m_FrameVisRG —
-    // that value belongs to the owner frame and the union/aggregate
-    // declarations key on it.
+    // Import the same physical buffer without overwriting the owner frame's id.
     if (!m_VisibilityBufferU.IsValid())
         return {};
     return frame.ImportExternalBuffer("GPUCulling.Visibility", m_VisibilityBufferU);
-}
-
-void GPUCullingPipeline::ScheduleVisibilityUnion(RenderGraph::RGFrame& frame, GPUScene* scene)
-{
-    if (!scene || !m_Device || m_ViewVisibilityRanges.empty() || !m_FrameVisRG.IsValid())
-        return;
-    if (&frame != m_FrameRGOwner)
-        return; // frame-local ids belong to another RGFrame — never declare with them
-    // Idle elision: the visibility content is retained this frame, so the
-    // union it feeds is retained too (anyViewVisible is a pure function of
-    // it). The union/aggregate buffer identities are part of the culling
-    // blob, so a pending (re)creation always disengages the skip first.
-    if (m_ElidedThisFrame)
-        return;
-    const uint32_t instanceCount = scene->GetInstanceCount();
-    if (instanceCount == 0u)
-        return;
-    if (!m_VisibilityUnionPipeline.IsValid() && !CreateVisibilityUnionPipeline())
-        return;
-
-    const size_t flagsBytes = std::max<size_t>(256, static_cast<size_t>(instanceCount) * sizeof(uint32_t));
-    if (!m_AnyViewVisibleU.IsValid() || m_AnyViewVisibleUBytes < flagsBytes)
-    {
-        if (m_AnyViewVisibleU.IsValid())
-            m_Device->DestroyBuffer(m_AnyViewVisibleU);
-        BufferDesc d{};
-        d.size = flagsBytes;
-        d.usage = static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::TransferDst);
-        d.memoryUsage = BufferMemoryUsage::DeviceLocal;
-        d.debugName = "GPUCulling_AnyViewVisible.RenderGraph";
-        m_AnyViewVisibleU = m_Device->CreateBuffer(d);
-        m_AnyViewVisibleUBytes = m_AnyViewVisibleU.IsValid() ? flagsBytes : 0;
-    }
-    if (!m_AnyViewVisibleU.IsValid())
-        return;
-
-    // Per-view offsets via the upload ring, written at declaration (replaces
-    // the per-slot ViewOffsets buffers + exec-coupled UpdateBuffer).
-    uint32_t viewCount = 0;
-    for (const auto& r : m_ViewVisibilityRanges)
-        if (r.visibilityCount >= instanceCount)
-            ++viewCount;
-    if (viewCount == 0)
-        return;
-    const RenderGraph::RGUploadRing::Alloc offs =
-        frame.AllocUpload(static_cast<uint64_t>(viewCount) * sizeof(uint32_t));
-    if (!offs.Ptr)
-        return;
-    {
-        uint32_t* dst = static_cast<uint32_t*>(offs.Ptr);
-        uint32_t w = 0;
-        for (const auto& r : m_ViewVisibilityRanges)
-            if (r.visibilityCount >= instanceCount)
-                dst[w++] = r.visibilityOffset;
-    }
-
-    m_FrameAnyVisRG = frame.ImportExternalBuffer("GPUCulling.AnyViewVisible", m_AnyViewVisibleU);
-
-    const PipelineHandle pipeline = m_VisibilityUnionPipeline;
-    const RenderGraph::RGBuffer visRG = m_FrameVisRG;
-    const RenderGraph::RGBuffer anyRG = m_FrameAnyVisRG;
-    const uint32_t visBytes = static_cast<uint32_t>(m_VisibilityBufferUBytes);
-    const uint32_t flagsBytesU = static_cast<uint32_t>(m_AnyViewVisibleUBytes);
-    const uint32_t offsBytes = viewCount * static_cast<uint32_t>(sizeof(uint32_t));
-
-    frame.AddPass("GPUCulling.VisibilityUnion", static_cast<int32_t>(PassPhase::kEarlySetup),
-                  [&](RenderGraph::RGPassBuilder& p)
-                  {
-                      // Declared at the spine tail (RenderServices step 5-6), AFTER
-                      // the pipeline's per-view Declare — so the deferred phase-B
-                      // occlusion rewrite (ScheduleOcclusionCullPass, kWorldRender)
-                      // is RECORDED before this read. The RGSchedule hazard pass
-                      // derives a RAW edge (phase-B write -> this read) from that
-                      // recording order, and dependency order wins over the Phase
-                      // tiebreak: this read lands after phase B even though the
-                      // union sits at kEarlySetup and phase B at kWorldRender. So
-                      // the union observes the POST-B visibility for an HZB view —
-                      // the phase-B recovered slice (h & !drawnInA, §5-A2) OR'd with
-                      // phase A's drawnInA (= frustum & prevVisible), whose union is
-                      // the true visible set h = frustum & HZB (reverse-Z MIN test),
-                      // NOT the stale phase-A generation alone. The skinning gate
-                      // consumes the aggregate this feeds one frame later; hoisting
-                      // this read in front of phase B would hand it the pre-occlusion
-                      // set and snap a just-revealed skinned actor's frozen palette.
-                      // Locked by RGGpuDriven.VisibilityUnionReadsPostPhaseBSliceForHzbView.
-                      p.Read(visRG);
-                      p.Write(anyRG);
-                  },
-                  [pipeline, setDesc = &m_VisibilityUnionSetDesc, visRG, anyRG, offsBuf = offs.Buffer,
-                   offsOff = offs.Offset, visBytes, flagsBytesU, offsBytes, instanceCount,
-                   viewCount](RenderGraph::RGContext& ctx)
-                  {
-                      DescriptorSetHandle set = ctx.GetDevice()->CreateDescriptorSet(*setDesc);
-                      if (!set.IsValid())
-                          return;
-                      ctx.GetDevice()->UpdateStorageBufferBinding(set, 0, ctx.GetBuffer(visRG), 0, visBytes);
-                      ctx.GetDevice()->UpdateStorageBufferBinding(set, 1, ctx.GetBuffer(anyRG), 0, flagsBytesU);
-                      ctx.GetDevice()->UpdateStorageBufferBinding(set, 2, offsBuf, offsOff, offsBytes);
-                      ctx.Cmd->SetPipeline(pipeline);
-                      ctx.Cmd->BindDescriptorSet(0, set, pipeline);
-                      VisibilityUnionPC pc{};
-                      pc.instanceCount = instanceCount;
-                      pc.viewCount = viewCount;
-                      ctx.Cmd->SetPushConstants(pc);
-                      ctx.Cmd->Dispatch((instanceCount + 63u) / 64u, 1, 1);
-                  });
-}
-
-void GPUCullingPipeline::ScheduleRuntimeVisibilityAggregate(RenderGraph::RGFrame& frame, GPUScene* scene)
-{
-    if (!scene || !m_Device || !m_FrameAnyVisRG.IsValid())
-        return;
-    if (&frame != m_FrameRGOwner)
-        return; // frame-local ids belong to another RGFrame — never declare with them
-    // Idle elision: retained visibility ⇒ retained aggregate (runtimeVisible
-    // is a pure function of anyViewVisible + the instance table, both keyed
-    // in the culling blob). The skinning gate keeps reading the retained
-    // buffer through its own per-frame import.
-    if (m_ElidedThisFrame)
-        return;
-    // BeginFrame(RGFrame*) clears the frame-locals AFTER the skinning arm's
-    // ImportRuntimeVisible ran (contractual order: skinning before culling) —
-    // re-import here; dedup-by-handle returns the SAME id skinning read, so
-    // the WAR edge still pins skinning before this write.
-    if (!m_FrameRuntimeVisRG.IsValid())
-        ImportRuntimeVisible(frame);
-    if (!m_FrameRuntimeVisRG.IsValid())
-        return;
-    const uint32_t instanceCount = scene->GetInstanceCount();
-    if (instanceCount == 0u)
-        return;
-    if (!m_RuntimeVisibilityPipeline.IsValid() && !CreateRuntimeVisibilityPipeline())
-        return;
-
-    const GPUScene::GPUSceneFrameRG sceneRG = scene->ImportFrameResources(frame); // dedup'd
-    const PipelineHandle pipeline = m_RuntimeVisibilityPipeline;
-    const RenderGraph::RGBuffer anyRG = m_FrameAnyVisRG;
-    const RenderGraph::RGBuffer rvRG = m_FrameRuntimeVisRG;
-    const uint32_t cap = kRuntimeVisibleCapacity;
-    const uint32_t flagsBytesU = static_cast<uint32_t>(m_AnyViewVisibleUBytes);
-    const size_t instBytes =
-        std::max<size_t>(1024, static_cast<size_t>(scene->GetInstanceCapacity()) * sizeof(GPUInstance));
-
-    frame.AddPass("GPUCulling.RuntimeVisibilityAggregate",
-                  static_cast<int32_t>(PassPhase::kEarlySetup),
-                  [&](RenderGraph::RGPassBuilder& p)
-                  {
-                      p.Read(anyRG);
-                      p.Read(sceneRG.Instances);
-                      p.Write(rvRG); // recorded AFTER skinning's Read — the WAR pins order
-                      // The exec OPENS with a Transfer-stage FillBuffer: the
-                      // CopyDst union puts Transfer in the barrier dst scope,
-                      // so the WAR against skinning's read (and the cross-
-                      // frame first-touch dep) covers the fill, not just the
-                      // compute dispatch. The intra-pass Transfer→Compute
-                      // barrier in the exec handles fill-before-dispatch.
-                      p.Write(rvRG, RenderGraph::RGBufferWrite::CopyDst);
-                  },
-                  [pipeline, setDesc = &m_RuntimeVisibilitySetDesc, anyRG, rvRG, instances = sceneRG.Instances,
-                   flagsBytesU, instBytes, instanceCount](RenderGraph::RGContext& ctx)
-                  {
-                      BufferHandle rv = ctx.GetBuffer(rvRG);
-                      // Zero before atomic-ORs accumulate; FillBuffer is Transfer
-                      // stage, the dispatch is Compute — intra-pass hazard, so the
-                      // manual barrier stays (RG auto-barriers are inter-pass).
-                      ctx.Cmd->FillBuffer(rv, 0, cap * sizeof(uint32_t), 0u);
-                      ResourceBarrier clearBarrier = ResourceBarrier::CreateMemoryBarrier(
-                          static_cast<uint64_t>(PipelineStageMask::Transfer),
-                          static_cast<uint64_t>(PipelineStageMask::ComputeShader),
-                          static_cast<uint64_t>(ResourceAccessMask::TransferWrite),
-                          static_cast<uint64_t>(ResourceAccessMask::ShaderRead) |
-                              static_cast<uint64_t>(ResourceAccessMask::ShaderWrite));
-                      ctx.Cmd->Barrier(clearBarrier);
-
-                      DescriptorSetHandle set = ctx.GetDevice()->CreateDescriptorSet(*setDesc);
-                      if (!set.IsValid())
-                          return;
-                      ctx.GetDevice()->UpdateStorageBufferBinding(set, 0, ctx.GetBuffer(anyRG), 0, flagsBytesU);
-                      ctx.GetDevice()->UpdateStorageBufferBinding(set, 1, ctx.GetBuffer(instances), 0, instBytes);
-                      ctx.GetDevice()->UpdateStorageBufferBinding(set, 2, rv, 0, cap * sizeof(uint32_t));
-                      ctx.Cmd->SetPipeline(pipeline);
-                      ctx.Cmd->BindDescriptorSet(0, set, pipeline);
-                      RuntimeVisibilityPC pc{};
-                      pc.instanceCount = instanceCount;
-                      pc.runtimeVisibleCap = cap;
-                      ctx.Cmd->SetPushConstants(pc);
-                      ctx.Cmd->Dispatch((instanceCount + 63u) / 64u, 1, 1);
-                      // Make atomicOr results visible to the downstream skinning
-                      // compute (same-pass tail barrier, kept verbatim).
-                      ResourceBarrier readyBarrier = ResourceBarrier::CreateMemoryBarrier(
-                          static_cast<uint64_t>(PipelineStageMask::ComputeShader),
-                          static_cast<uint64_t>(PipelineStageMask::ComputeShader),
-                          static_cast<uint64_t>(ResourceAccessMask::ShaderWrite),
-                          static_cast<uint64_t>(ResourceAccessMask::ShaderRead));
-                      ctx.Cmd->Barrier(readyBarrier);
-                  });
 }
 
 std::unique_ptr<GPUCullingPipeline> GPUCullingFactory::CreateBalanced(IDevice* device)

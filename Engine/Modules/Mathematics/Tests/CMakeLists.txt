@@ -22,6 +22,7 @@ add_executable(MathematicsTests
     Matrix4x4Tests.cpp
     MulAddTests.cpp
     TranscendentalTests.cpp
+    Uint32x8Tests.cpp
     Vector3IntTests.cpp
     Vector3Tests.cpp
     Vector3F64Tests.cpp

@@ -72,6 +72,11 @@ void LayeredBlendNode::Evaluate(EvaluationContext& ctx, AnimationPose& outPose)
             continue;
 
         float oneMinusW = 1.0f - effectiveWeight;
+        if (i == ctx.RootBone)
+        {
+            outPose.RootTravel = outPose.RootTravel * oneMinusW + m_OverlayPose.RootTravel * effectiveWeight;
+            outPose.RootTurn = outPose.RootTurn * oneMinusW + m_OverlayPose.RootTurn * effectiveWeight;
+        }
         outPose.Positions[i] = outPose.Positions[i] * oneMinusW +
                                m_OverlayPose.Positions[i] * effectiveWeight;
         outPose.Rotations[i] =

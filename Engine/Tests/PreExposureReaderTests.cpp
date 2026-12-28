@@ -468,10 +468,10 @@ TEST_F(PreExposureReader, BloomAndScatteringThresholdsCompareAbsoluteBrightness)
     // The MSAA resolve's sample delta is in stored units like the scene, so it scales with P too.
     run.Textures["uHDR"] = Scene();
     run.Textures["uSampleDelta"] = Scaled(Scene(), kSampleDeltaFraction);
-    const Image at1 = Run("bloom_threshold", run)["oColor"];
+    const Image at1 = Run("bloom_threshold", run)["TargetTexture"];
     run.Textures["uHDR"] = Scaled(Scene(), kPreExposure);
     run.Textures["uSampleDelta"] = Scaled(Scene(), kSampleDeltaFraction * kPreExposure);
-    const Image atP = Run("bloom_threshold", AtPreExposure(run, kPreExposure, kPreExposure))["oColor"];
+    const Image atP = Run("bloom_threshold", AtPreExposure(run, kPreExposure, kPreExposure))["TargetTexture"];
     ExpectScaled(at1, atP, kPreExposure, 4, "bloom_threshold (rgb and the depth veil in alpha)");
 }
 
@@ -558,6 +558,8 @@ RigRun TaaRun(float current, float historyScale, bool upscale)
     run.UniformMembers["uParams1"] = {1.0f, 0.01f, 0.0f, 0.0f}; // clip gamma, depth reject
     run.UniformMembers["uParams2"] = {0.0f, 0.0f, 0.0f, 1.0f};  // changed content: clip, Karis weights
     run.Textures["uSceneColor"] = Scaled(Scene(), current);
+    // The light late transparents added, stored at P like the scene: a quarter of the red channel.
+    run.Textures["uReactive"] = Scaled(Scene(), current * 0.25f);
     Image history = Scaled(Scene(), historyScale * 0.8f);
     for (Pixel& p : history)
         p[3] = 0.5f; // the history's alpha is its depth

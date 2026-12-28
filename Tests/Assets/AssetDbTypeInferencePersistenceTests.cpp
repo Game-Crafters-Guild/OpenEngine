@@ -341,7 +341,7 @@ TEST(AssetDatabase, ScanChunkLandingAfterRegistrationKeepsTheRegisteredType)
         scanned.Type = AssetType::Unknown;
         scanned.TypeId = AssetTypeToString(AssetType::Unknown);
         scanChunk.push_back(std::move(scanned));
-        ASSERT_EQ(reg.RegisterAssetMetadataBatch(std::move(scanChunk), nullptr), 1u);
+        ASSERT_EQ(reg.RegisterAssetMetadataBatch(std::move(scanChunk)), 1u);
 
         AssetMetadata after{};
         ASSERT_TRUE(reg.TryGetAssetMetadata(guid, after));
@@ -446,7 +446,7 @@ TEST(AssetDatabase, RegistryPersistsEveryTypeTheEnumDeclares)
         const char* name;
     };
     static constexpr TypeCase kAllTypes[] = {
-#define GE_TEST_ASSET_TYPE_CASE(entry) {AssetType::entry, #entry},
+#define GE_TEST_ASSET_TYPE_CASE(entry, displayName) {AssetType::entry, #entry},
         GE_ASSET_TYPE_LIST(GE_TEST_ASSET_TYPE_CASE)
 #undef GE_TEST_ASSET_TYPE_CASE
     };
@@ -548,7 +548,7 @@ TEST(AssetDatabase, EveryAssetTypeRoundTripsThroughTheStoreFile)
         const char* name;
     };
     static constexpr TypeCase kAllTypes[] = {
-#define GE_TEST_ASSET_TYPE_CASE(entry) {AssetType::entry, #entry},
+#define GE_TEST_ASSET_TYPE_CASE(entry, displayName) {AssetType::entry, #entry},
         GE_ASSET_TYPE_LIST(GE_TEST_ASSET_TYPE_CASE)
 #undef GE_TEST_ASSET_TYPE_CASE
     };
@@ -609,7 +609,7 @@ TEST(AssetDatabase, EveryAssetTypeRoundTripsThroughTheStoreFile)
 // type, and rejects names it does not know rather than guessing.
 TEST(AssetDatabase, AssetTypeStringConversionsAreInverses)
 {
-#define GE_TEST_ASSET_TYPE_INVERSE(entry)                                                          \
+#define GE_TEST_ASSET_TYPE_INVERSE(entry, displayName)                                             \
     EXPECT_EQ(AssetTypeToString(AssetType::entry), std::string(#entry));                           \
     EXPECT_EQ(AssetTypeFromString(#entry), AssetType::entry);
     GE_ASSET_TYPE_LIST(GE_TEST_ASSET_TYPE_INVERSE)

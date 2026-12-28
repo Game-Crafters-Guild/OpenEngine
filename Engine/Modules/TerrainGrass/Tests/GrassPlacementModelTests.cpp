@@ -1285,10 +1285,10 @@ TEST(GrassShaderSitePurity, NoHashInTheVertexModifierIsSeededFromTheInstanceSlot
     const std::string windPath = ReadShaderSource("grass_wind.glsl") + ReadShaderSource("terrain_grass_wind.comp");
 
     const std::vector<std::string> hashArgs = CallArguments(src, "hash11");
-    const std::vector<std::string> noiseArgs = CallArguments(windPath, "snoise");
+    const std::vector<std::string> noiseArgs = CallArguments(windPath, "WindSimplexNoise2D");
     // Positive controls: a scanner that matched nothing would pass every assertion below.
     ASSERT_FALSE(hashArgs.empty()) << "found no hash11 call sites - the scan is not working";
-    ASSERT_FALSE(noiseArgs.empty()) << "found no snoise call sites - the scan is not working";
+    ASSERT_FALSE(noiseArgs.empty()) << "found no WindSimplexNoise2D call sites - the scan is not working";
 
     for (const std::string& arg : hashArgs)
         EXPECT_FALSE(MentionsInstanceSlot(arg))
@@ -1296,7 +1296,7 @@ TEST(GrassShaderSitePurity, NoHashInTheVertexModifierIsSeededFromTheInstanceSlot
                "subgroup atomicAdd every frame";
     for (const std::string& arg : noiseArgs)
         EXPECT_FALSE(MentionsInstanceSlot(arg))
-            << "snoise(" << arg << ") is seeded from the instance slot";
+            << "WindSimplexNoise2D(" << arg << ") is seeded from the instance slot";
 
     // The control that keeps the scan honest in the other direction: the file really does use the
     // instance slot somewhere (to subscript the buffer), so "no mentions in hash arguments" is a
@@ -1304,6 +1304,57 @@ TEST(GrassShaderSitePurity, NoHashInTheVertexModifierIsSeededFromTheInstanceSlot
     EXPECT_NE(src.find("gl_InstanceIndex"), std::string::npos)
         << "the vertex modifier no longer reads the instance buffer at all - this test's premise "
            "has changed and its scan needs revisiting";
+}
+
+TEST(GrassPlacement, PlacementNeverReadsTheWindFieldsOmittedFromItsKey)
+{
+    for (const char* name : {"terrain_grass_plan.comp", "terrain_grass_classify.comp", "terrain_grass_place.comp",
+                             "grass_placement.glsl", "grass_clump.glsl", "grass_ground_height.glsl",
+                             "grass_root_ground_color.glsl", "grass_surface_pages.glsl"})
+    {
+        const std::string src = StripWhitespace(ReadShaderSource(name));
+        ASSERT_FALSE(src.empty()) << name;
+        EXPECT_EQ(src.find(".GrassWind"), std::string::npos)
+            << name << " reads a wind field that GrassPlacementElisionInputs omits from the placement key";
+    }
+}
+
+// A rejected slot can retain unrelated data from an earlier placement in every other field.
+TEST(GrassEmptySlot, ARejectedSlotWritesOnlyItsSizeAndNeverUsesItsOldPosition)
+{
+    const auto place =
+        StripWhitespace(FunctionBody(ReadShaderSource("terrain_grass_place.comp"), "uint emitCellSlots("));
+    const auto vertex = StripWhitespace(FunctionBody(ReadShaderSource("terrain_grass_vertex_modifier.glsl"),
+                                                     "void ModifyVertex("));
+    const size_t accepted = place.find("if(accepted)");
+    ASSERT_NE(accepted, std::string::npos);
+    EXPECT_NE(FunctionBody(place, "if(accepted)").find("outInstances[index]=blade;"), std::string::npos);
+    const auto rejected = FunctionBody(place.substr(accepted), "else");
+    EXPECT_EQ(std::count(rejected.begin(), rejected.end(), ';'), 2);
+    EXPECT_NE(rejected.find("outInstances[index].BladeHeight=0.0;"), std::string::npos);
+    EXPECT_NE(rejected.find("outInstances[index].BladeWidth=0.0;"), std::string::npos);
+    const size_t leave = vertex.find("return;");
+    ASSERT_NE(leave, std::string::npos);
+    EXPECT_LT(vertex.find("v.position=vec3(0.0);"), leave);
+    EXPECT_GT(vertex.find("blade.WorldX"), leave);
+}
+
+TEST(GrassWindClock, CalmRootsKeepTheirRestingLeanWithoutSamplingAnimatedNoise)
+{
+    const auto src = ReadShaderSource("grass_wind.glsl");
+    const auto lean = StripWhitespace(FunctionBody(src, "vec2 GrassWindEndpoint("));
+    const size_t calm = lean.find("if(!hasScene&&!hasVolumes)");
+    ASSERT_NE(calm, std::string::npos);
+    const size_t rest = lean.find("returnrestDir*tp.GrassWindRestingLean;", calm);
+    ASSERT_NE(rest, std::string::npos);
+    EXPECT_LT(lean.find("gust=0.0;", calm), rest);
+    EXPECT_LT(lean.find("gate=0.0;", calm), rest);
+    EXPECT_LT(rest, lean.find("GrassWeatherResponse("));
+    EXPECT_EQ(lean.find("GrassBladeLeanAt("), std::string::npos);
+    const auto weather = StripWhitespace(FunctionBody(src, "vec2 GrassWeatherResponse("));
+    const auto moving = weather.find("WindGustStrengthAndDetail(");
+    ASSERT_NE(moving, std::string::npos);
+    EXPECT_LT(weather.find("if(sway<=0.0)"), moving);
 }
 
 // The draws cover every reserved slot, and a rejected candidate keeps its slot as a blade of zero
@@ -1345,9 +1396,50 @@ TEST(GrassEmptySlot, TheModifierLeavesAZeroBladeBeforeAnyTerrainWindOrNoiseRead)
     EXPECT_LT(kernelLeave, resolve) << "the wind kernel resolves the wind of an empty slot";
 }
 
-// The wind kernel resolves the wind once per blade per frame at the view's animation clock, which the node
-// passes in. The vertex stage reads the record and samples no wind and no clock. A second clock from wall
-// time (a `uTimeSeconds` field) would skip the clock's cap and double every authored speed.
+TEST(GrassMotionEndpoint, WidthMatchesPlacementAtALargeRenderOriginAndNearTheEye)
+{
+    using GrassFloorThinningShader::GrassPreviousWidthScale;
+    using GrassFloorThinningShader::GrassWidthCenter;
+    using GrassFloorThinningShader::vec3;
+    const vec3 forward(0.0f, 0.0f, 1.0f);
+    const vec3 up(0.0f, 1.0f, 0.0f);
+
+    // Placement rounds the center in world space before subtracting the origin.
+    // At this altitude 0.165 meters rounds to 0.125 meters.
+    const vec3 center = GrassWidthCenter(vec3(0.0f, 1048576.0f, 10.0f), 0.33f, vec3(0.0f, 1048576.0f, 0.0f));
+    const vec3 relative = center - vec3(0.0f, 0.30f, 0.0f);
+    EXPECT_FLOAT_EQ(center.y, 0.125f);
+    EXPECT_NEAR(GrassPreviousWidthScale(relative, forward, forward, up, 2000.0f, 0.33f),
+                1.5f / (0.175f * 1000.0f / 100.0f) / 0.33f, 1.0e-5f);
+
+    // At the clamped depth an end-on width still projects to zero pixels.
+    EXPECT_EQ(GrassPreviousWidthScale(vec3(0.0f, 0.0f, -0.1f), forward, forward, up, 256.0f, 0.3f),
+              GrassFloorThinningShader::kGrassMaxWidthExpansion);
+    // The W row of an orthographic projection has no spatial part.
+    EXPECT_EQ(GrassPreviousWidthScale(relative, forward, vec3(0.0f, 0.0f, 0.0f), up, 256.0f, 0.3f), 0.0f);
+}
+
+// Both the facing rule and the width floor use the eye for their endpoint.
+TEST(GrassMotionEndpoint, TheVertexStageShapesThePreviousBladeFromThePreviousCamera)
+{
+    const std::string modifier = StripWhitespace(ReadShaderSource("terrain_grass_vertex_modifier.glsl"));
+    ASSERT_GT(modifier.size(), 200u) << "the vertex modifier read back empty or stripped to nothing";
+    EXPECT_NE(modifier.find("vec3eyeRel=GE_EndpointCameraEyeRel();"), std::string::npos)
+        << "the blade does not take the eye of its endpoint";
+    EXPECT_EQ(modifier.find("GE_CameraEyeRel()"), std::string::npos) << "the blade reads this frame's eye";
+    EXPECT_NE(modifier.find("minWidthScale=GrassFloorScaleAtPreviousEndpoint("),
+              std::string::npos)
+        << "the previous blade keeps this frame's floor";
+    EXPECT_NE(modifier.find("transpose(MotionParams.uMotionPrevViewProj)"),
+              std::string::npos)
+        << "the previous floor is not measured through the previous view-projection";
+}
+
+// The wind kernel resolves the wind once per blade per frame at the view's animation clock and, when the draws
+// export a previous motion endpoint, at the clock of the view's previous frame; the node passes both in. The
+// vertex stage reads the record and samples no wind. It reads no clock: at the previous motion endpoint it takes
+// the previous lean. A second clock from wall time (a `uTimeSeconds` field) would skip the clock's cap and double
+// every authored speed.
 TEST(GrassWindClock, TheWindKernelResolvesTheWindAtTheViewClockAndTheVertexStageReadsIt)
 {
     const std::string modifier = ReadShaderSource("terrain_grass_vertex_modifier.glsl");
@@ -1355,15 +1447,23 @@ TEST(GrassWindClock, TheWindKernelResolvesTheWindAtTheViewClockAndTheVertexStage
     // Positive controls: prove the files were read and survived the comment strip.
     ASSERT_GT(modifier.size(), 200u) << "the vertex modifier read back empty or stripped to nothing";
     ASSERT_GT(kernel.size(), 200u) << "the wind kernel read back empty or stripped to nothing";
-    EXPECT_NE(StripWhitespace(kernel).find("GrassResolveBladeWind(tp,vec2(blade.WorldX,blade.WorldZ),"
-                                           "GrassBladeDrawnRootY(blade,tp),WindParams.TimeSeconds)"),
+    EXPECT_NE(StripWhitespace(kernel).find("GrassResolveBladeWind(tp,previousTp,vec2(blade.WorldX,blade.WorldZ),"
+                                           "GrassBladeDrawnRootY(blade,tp),WindParams.TimeSeconds,"
+                                           "WindParams.PrevTimeSeconds,WindParams.ResolvePrevious!=0u)"),
               std::string::npos)
-        << "the wind kernel does not resolve the blade's wind at the clock its params carry";
+        << "the wind kernel does not resolve the blade's wind at the two clocks its params carry";
+    EXPECT_NE(StripWhitespace(kernel).find("WindParams.ResolvePrevious!=0u?GrassPreviousWindSettings(tp,"
+                                           "blade.TerrainIndex):tp"),
+              std::string::npos)
+        << "the wind kernel does not take the previous wind settings for the previous lean";
     EXPECT_NE(modifier.find("grassBladeWinds[instanceIdx]"), std::string::npos)
         << "the vertex modifier does not read the blade's wind record";
-    for (const char* work : {"sampleWindField", "restingLeanDir", "snoise", "grassApplyWindVolumes",
+    for (const char* work : {"sampleWindField", "restingLeanDir", "WindSimplexNoise2D", "grassApplyWindVolumes",
                              "deformationTimeSeconds", "Light.uTimeParams"})
         EXPECT_EQ(modifier.find(work), std::string::npos) << "the vertex modifier still evaluates " << work;
+    EXPECT_NE(StripWhitespace(modifier).find("GE_IsPreviousMotionEndpoint()?bladeWind.PrevLean:bladeWind.Lean"),
+              std::string::npos)
+        << "the vertex modifier does not take the previous lean at the previous motion endpoint";
     EXPECT_EQ(kernel.find("Light.uTimeParams"), std::string::npos)
         << "the wind kernel reads the light block's clock instead of its own params";
 
@@ -1377,6 +1477,37 @@ TEST(GrassWindClock, TheWindKernelResolvesTheWindAtTheViewClockAndTheVertexStage
             << name << " carries a second, wall-derived clock alongside Light.uTimeParams: summing "
                        "them defeats the animation clock's hitch cap and doubles the wind rate";
     }
+}
+
+// The previous lean takes the wind settings of the view's previous frame: GrassPreviousWindSettings copies each
+// wind field of the previous params element by name. A wind field that the copy leaves out keeps this frame's
+// value at the previous endpoint, so a change of that setting gives a wrong vector for one frame.
+TEST(GrassWindClock, ThePreviousLeanTakesEveryWindFieldOfThePreviousFrame)
+{
+    const std::string kernel = ReadShaderSource("terrain_grass_wind.comp");
+    const std::string entry = FunctionBody(kernel, "struct TerrainParamsEntry");
+    const std::string copy = StripWhitespace(FunctionBody(kernel, "TerrainParamsEntry GrassPreviousWindSettings("));
+    ASSERT_FALSE(entry.empty()) << "the wind kernel declares no TerrainParamsEntry";
+    ASSERT_FALSE(copy.empty()) << "the wind kernel has no GrassPreviousWindSettings body";
+
+    std::set<std::string> windFields;
+    const std::regex windField(R"(\b(GrassWind\w+)\s*;)");
+    for (std::sregex_iterator it(entry.begin(), entry.end(), windField), end; it != end; ++it)
+        windFields.insert((*it)[1].str());
+    // Positive control: the scan finds the first and the last wind field of the entry.
+    ASSERT_TRUE(windFields.count("GrassWindStrength") == 1 && windFields.count("GrassWindFlutterSpeed") == 1)
+        << "the scan found no wind fields in TerrainParamsEntry";
+
+    // The wind path reads only wind fields of the entry, so a setting under another name cannot skip the copy.
+    const std::string windPath = ReadShaderSource("grass_wind.glsl") + ReadShaderSource("grass_wind_volumes.glsl");
+    const std::regex entryField(R"(\btp\.(\w+))");
+    for (std::sregex_iterator it(windPath.begin(), windPath.end(), entryField), end; it != end; ++it)
+        EXPECT_EQ(windFields.count((*it)[1].str()), 1u)
+            << "the wind path reads tp." << (*it)[1].str() << ", which GrassPreviousWindSettings does not copy";
+
+    for (const std::string& field : windFields)
+        EXPECT_NE(copy.find("tp." + field + "=previous." + field + ";"), std::string::npos)
+            << "GrassPreviousWindSettings does not copy " << field << ": the previous lean takes this frame's value";
 }
 
 // The ground resolves in one place. GrassGroundSource tests what that place decides; this tests that
@@ -1436,11 +1567,34 @@ TEST(GrassSurfaceSharing, ThePlacementReadsTheGroundsOwnLocateAtTheGroundsLevel)
     EXPECT_NE(groundHeight.find("#include\"cbt_surface_pages.glsl\""), std::string::npos)
         << "the shared ground height does not include the terrain's surface page resolve";
     const std::string placement = StripWhitespace(ReadShaderSource("terrain_grass_place.comp"));
-    EXPECT_NE(placement.find("g.Pages=GrassSurface_Pages(row,tp,uv,grassGroundPixelFootprint(tp,uv,rootWS));"),
+    EXPECT_NE(shared.find("returnGrassSurface_HeightPaged(row)&&Surface.SurfacePlanes!=0u;"), std::string::npos)
+        << "a terrain with only height pages needs no surface footprint";
+    EXPECT_NE(placement.find("if(GrassSurface_HasPages(row)){"), std::string::npos);
+    EXPECT_EQ(placement.find("GrassSurface_PagedHeight01(uv)"), std::string::npos)
+        << "the center of the slope stencil already supplied the root height";
+    EXPECT_NE(placement.find("g.Pages=GrassSurface_Pages(tp,uv,grassGroundPixelFootprint(tp,uv,rootWS,g.Height01));"),
               std::string::npos)
         << "the placement reads the pages at a level other than the ground's pixel footprint";
     EXPECT_NE(placement.find("returnGrassSurface_GroundPixelFootprintAcrossFaces("), std::string::npos)
         << "the placement's footprint is not the shared one the host suite executes";
+}
+
+
+TEST(GrassSurfaceSharing, OnlyTheSurfaceFootprintNeedsHeightBeforeMaskAcceptance)
+{
+    const std::string placement = StripWhitespace(ReadShaderSource("terrain_grass_place.comp"));
+    const std::string ground = FunctionBody(placement, "GrassGroundgrassGroundAt(");
+    const std::string footprint = FunctionBody(ground, "if(GrassSurface_HasPages(row))");
+    ASSERT_FALSE(footprint.empty());
+    EXPECT_NE(footprint.find("g.Height01=GrassGroundHeight01(row,tp,uv);"), std::string::npos);
+    EXPECT_NE(footprint.find("g.HasHeight=true;"), std::string::npos);
+    EXPECT_EQ(ground.find("GrassGroundHeight01("), ground.rfind("GrassGroundHeight01("));
+
+    const std::string emit = FunctionBody(placement, "uintemitCellSlots(");
+    const std::string accepted = FunctionBody(emit, "if(mask>0.0&&s.MaskRand<=mask)");
+    EXPECT_NE(accepted.find("if(!ground.HasHeight)ground.Height01=GrassGroundHeight01(uint(siteIdx),stp,uv);"),
+              std::string::npos);
+    EXPECT_EQ(emit.find("GrassGroundHeight01("), emit.rfind("GrassGroundHeight01("));
 }
 
 
@@ -1529,7 +1683,8 @@ TEST(GrassContactIdentity, TheGroundedEndTakesTheTerrainColourAndOcclusionUnscal
                                             C::GrassFieldCoverage(1.0f, C::vec2(1.0f, 0.0f))),
               1.0f);
     // And both sides apply it, from the one row field, on the ground where the placement spawns.
-    EXPECT_NE(stripped.find("floatcanopyOcclusion=GrassBladeCanopyOcclusion(tp.GrassCanopyOcclusion,vGrassCoverage,t);"),
+    EXPECT_NE(stripped.find("floatcanopyOcclusion=GrassBladeCanopyOcclusion("
+                            "tp.GrassCanopyOcclusion,vGrassSpineAndCoverage.w,t);"),
               std::string::npos)
         << "the blade no longer takes the row's canopy depth at its site's coverage and its own height";
     const std::string vertex = ReadShaderSource("terrain_grass_vertex_modifier.glsl");
@@ -1562,10 +1717,20 @@ TEST(GrassContactIdentity, TheGroundedEndTakesTheTerrainColourAndOcclusionUnscal
     placement.erase(std::remove_if(placement.begin(), placement.end(),
                                    [](unsigned char c) { return std::isspace(c) != 0; }),
                     placement.end());
-    EXPECT_NE(placement.find("returnGrassSplatCoverage(grassGroundWeights(tp,uv,g),"), std::string::npos)
+    EXPECT_NE(placement.find("returnGrassSplatCoverage(weights,"), std::string::npos)
         << "the placement no longer spawns by the coverage the ground darkens by";
-    EXPECT_NE(placement.find("floatmask=ground.Readable?GrassFieldCoverage(grassMaskFactor(stp,uv,ground),regional):0.0;"), std::string::npos)
+    const std::string emit = FunctionBody(placement, "uintemitCellSlots(");
+    EXPECT_LT(emit.find("floatmask=0.0;"), emit.find("if(ground.Readable)"))
+        << "unreadable ground must start with zero coverage";
+    const std::string readable = FunctionBody(emit, "if(ground.Readable)");
+    EXPECT_NE(readable.find("weights=grassGroundWeights(stp,uv,ground);"), std::string::npos);
+    EXPECT_NE(readable.find("mask=GrassFieldCoverage(grassMaskFactor(stp,weights,ground),regional);"), std::string::npos)
         << "the placement no longer spawns by the shared field coverage";
+    EXPECT_EQ(emit.find("grassGroundWeights("), emit.rfind("grassGroundWeights("))
+        << "the accepted blade recomputes the weights that determined its mask";
+    const std::string accepted = FunctionBody(emit, "if(mask>0.0&&s.MaskRand<=mask)");
+    EXPECT_NE(accepted.find("root.Weights=weights;"), std::string::npos)
+        << "root color must use the same ground weights as the placement mask";
     EXPECT_NE(placement.find("GrassPackRandAndCoverage(s.WidthRand,mask)"), std::string::npos)
         << "the placement no longer stores the coverage it spawned the blade by";
 }

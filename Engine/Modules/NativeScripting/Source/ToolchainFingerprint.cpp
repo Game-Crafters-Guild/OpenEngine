@@ -31,9 +31,7 @@ void AppendMismatch(std::string& out, const char* field, uint32_t host, uint32_t
 
 GE_ToolchainFingerprint HostToolchainFingerprint()
 {
-    GE_ToolchainFingerprint fp{};
-    GE_FillToolchainFingerprint(&fp);
-    return fp;
+    return GE_ThisToolchainFingerprint();
 }
 
 std::string DescribeToolchainFingerprintMismatch(const GE_ToolchainFingerprint& host,

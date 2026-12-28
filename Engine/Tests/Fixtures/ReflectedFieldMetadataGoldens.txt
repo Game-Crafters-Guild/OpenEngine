@@ -55,9 +55,9 @@ GameEngine::Components::NavigationAgent addable=1 doNotSerialize=0
   Height type=10 offset=28 size=4 category=0 flags=0 range=0.01..inf tooltip=Meters. How far above and below the agent a path looks for the surface.
   SmoothPaths type=1 offset=32 size=1 category=0 flags=0 tooltip=Cut the corners of a grid path where the way between them is clear.
   AvoidanceQuality type=6 offset=33 size=1 category=0 flags=0 range=0..3 tooltip=0 to 3. Higher looks at more ways around other agents and costs more.
+  GridBody type=6 offset=34 size=1 category=0 flags=0 enum=StepsAside:0,HoldsPlace:1,NoCells:2, label=Body tooltip=Steps Aside: with no order, it steps aside and walks back. Holds Place: with no order, it keeps its place. No Cells: on a grid surface, other agents walk through it.
   SeparationWeight type=10 offset=36 size=4 category=0 flags=0 range=0..inf tooltip=How strongly the agent keeps apart from agents near it.
   ReplanInterval type=10 offset=40 size=4 category=0 flags=0 range=0..inf tooltip=Seconds between solves of a path the agent walks, so it follows changes on the way. 0: solve once.
-  AgentId type=8 offset=44 size=4 category=0 flags=5
 GameEngine::Components::NavigationSource addable=1 doNotSerialize=0
   Policy type=6 offset=0 size=1 category=0 flags=0 enum=Auto:0,Include:1,Exclude:2, tooltip=Whether the navigation bake reads this entity's mesh and the meshes of its children that set no policy of their own. Auto: when neither it nor a parent moves. Include: always, where it stands when the bake runs; a child that moves on its own needs its own Include. Exclude: never; colliders still bake.
 GameEngine::Components::NavigationSurface addable=1 doNotSerialize=0
@@ -177,7 +177,7 @@ GameEngine::Components::OceanPolygonWaterBody addable=1 doNotSerialize=0
   WaveWeight type=10 offset=100 size=4 category=0 flags=0 range=0..2
   WaveChop type=10 offset=104 size=4 category=0 flags=0 range=0..2
   WaveFeather type=10 offset=108 size=4 category=0 flags=0 range=0..500
-  UseLocalSpectrum type=1 offset=112 size=1 category=0 flags=0
+  UseLocalSpectrum type=1 offset=112 size=1 category=0 flags=0 tooltip=Use this entity's Ocean Wave Spectrum for this body only, with the wind at the center of its bounds.
   LocalSpectrumAsset type=18 offset=113 size=16 category=24 flags=0
   LocalWaveCount type=8 offset=132 size=4 category=0 flags=0
   LocalWaveAmplitude type=10 offset=136 size=4 category=0 flags=0 range=0..10
@@ -216,18 +216,15 @@ GameEngine::Components::OceanRenderer addable=1 doNotSerialize=0
   RasterDepthCaptureSizeZ type=10 offset=96 size=4 category=0 flags=0 range=1..10000 tooltip=World Z size of the top-down raster seabed-depth capture.
   RasterDepthCaptureTopPadding type=10 offset=100 size=4 category=0 flags=0 range=0.01..1000 tooltip=Extra height above captured geometry for the raster depth camera.
   RasterDepthCaptureDeepWaterDepth type=10 offset=104 size=4 category=0 flags=0 range=1..1e+05 tooltip=Fallback water depth used where raster capture finds no seabed.
-  GlobalWindSpeed type=10 offset=108 size=4 category=0 flags=0 range=0..40 tooltip=Global wind speed in meters per second for FFT and Gerstner waves.
-  GlobalWindDirection type=10 offset=112 size=4 category=0 flags=0 range=-180..180 tooltip=Global wind direction in degrees. 0 points along world +X.
-  GlobalWindTurbulence type=10 offset=116 size=4 category=0 flags=0 range=0..1 tooltip=Directional spread of global wind waves. Higher values make a more chaotic sea.
-  SpectrumAsset type=18 offset=120 size=16 category=24 flags=0 tooltip=Optional asset-backed global wave spectrum.
-  CollisionProvider type=8 offset=136 size=4 category=0 flags=0
-  FFTCollisionAsset type=18 offset=140 size=16 category=25 flags=0
-  MaxCollisionQueryCount type=8 offset=156 size=4 category=0 flags=0
-  AnimatedWavesCollisionSettings type=18 offset=160 size=16 category=26 flags=0
-  DynamicWaveSettings type=18 offset=176 size=16 category=26 flags=0
-  FoamSettings type=18 offset=192 size=16 category=26 flags=0
-  ShadowSettings type=18 offset=208 size=16 category=26 flags=0
-  CombineCascade type=1 offset=224 size=1 category=0 flags=0 tooltip=Experimental path that combines FFT displacement cascades once per frame.
+  SpectrumAsset type=18 offset=108 size=16 category=24 flags=0 tooltip=Optional asset-backed global wave spectrum.
+  CollisionProvider type=8 offset=124 size=4 category=0 flags=0
+  FFTCollisionAsset type=18 offset=128 size=16 category=25 flags=0
+  MaxCollisionQueryCount type=8 offset=144 size=4 category=0 flags=0
+  AnimatedWavesCollisionSettings type=18 offset=148 size=16 category=26 flags=0
+  DynamicWaveSettings type=18 offset=164 size=16 category=26 flags=0
+  FoamSettings type=18 offset=180 size=16 category=26 flags=0
+  ShadowSettings type=18 offset=196 size=16 category=26 flags=0
+  CombineCascade type=1 offset=212 size=1 category=0 flags=0 tooltip=Experimental path that combines FFT displacement cascades once per frame.
 GameEngine::Components::OceanSeabed addable=1 doNotSerialize=0
   ExtentX type=10 offset=0 size=4 category=0 flags=0 range=0..2000
   ExtentZ type=10 offset=4 size=4 category=0 flags=0 range=0..2000
@@ -338,21 +335,28 @@ GameEngine::Components::OceanSurface addable=1 doNotSerialize=0
   GodRayStrength type=10 offset=488 size=4 category=0 flags=0 tooltip=Brightness of underwater god rays.
   GodRayDensity type=10 offset=492 size=4 category=0 flags=0 tooltip=Angular density of the underwater light shafts.
   CausticsOnGeometry type=1 offset=496 size=1 category=0 flags=0 tooltip=Projects caustics onto submerged scene geometry in the underwater pass.
-  ReflectedCausticsStrength type=10 offset=500 size=4 category=0 flags=0 range=0..4 tooltip=Brightness of the caustics the water reflects onto geometry above it. 0 turns them off (the default).
-  ReflectedCausticsHeight type=10 offset=504 size=4 category=0 flags=0 range=0..25
-  ReflectedCausticsFalloff type=10 offset=508 size=4 category=0 flags=0 range=0.01..8
-  Flow type=1 offset=512 size=1 category=0 flags=0 tooltip=Enables the ocean flow cascade to advect foam and surface detail.
-  DynamicWaves type=1 offset=513 size=1 category=0 flags=0 tooltip=Enables interactive dynamic waves from Ocean Wave Impulse components and water interactions.
-  ClipSurface type=1 offset=514 size=1 category=0 flags=0 tooltip=Enables clip sources that cut holes or restore regions in the ocean surface.
-  DefaultClippingState type=10 offset=516 size=4 category=0 flags=0 range=0..1 tooltip=Default clip value outside clip sources. 0 keeps water solid; 1 clips it away.
-  Albedo type=1 offset=520 size=1 category=0 flags=0 tooltip=Enables albedo sources that paint color onto the water surface.
-  IntersectionFoamDepth type=10 offset=524 size=4 category=0 flags=0 range=0.01..10 tooltip=Depth range in meters over which foam forms where water meets opaque geometry; where the line is thinner than a pixel, each pixel shows the line's average.
-  IntersectionFoamStrength type=10 offset=528 size=4 category=0 flags=0 range=0..5 tooltip=Intensity multiplier for the foam where water meets geometry.
-  FoamNormalStrength type=10 offset=532 size=4 category=0 flags=0 range=0..2 tooltip=Relief of textured foam. Zero keeps foam flat. Only used with a foam texture.
-  FoamBubbleCoverage type=10 offset=536 size=4 category=0 flags=0 range=0..1 tooltip=Amount of submerged bubbles drawn under textured foam. Only used with a foam texture.
-  FoamBubbleParallax type=10 offset=540 size=4 category=0 flags=0 range=0..0.5 tooltip=Apparent depth of the submerged bubble layer as the view angle changes.
-  FoamRoughness type=10 offset=544 size=4 category=0 flags=0 range=0.04..1 tooltip=Surface roughness where textured foam covers the water.
-  NormalTexture type=18 offset=548 size=16 category=1 flags=0 tooltip=Optional detail normal map for small ripples. Assigning it turns on the detailed surface shading. Empty keeps the analytic ripples.
+  UnderwaterColors type=1 offset=497 size=1 category=0 flags=0 tooltip=Gives the water that is seen through, under the surface, the colors and fog below. Off, it has the surface's.
+  UnderwaterDeepColor type=17 offset=500 size=16 category=0 flags=0 tooltip=Color that the water fades to in the distance, seen through the water.
+  UnderwaterShallowColor type=17 offset=516 size=16 category=0 flags=0 tooltip=Color of the light in the water near the surface, seen through the water.
+  UnderwaterColorIntensity type=10 offset=532 size=4 category=0 flags=0 range=0..1e+05 tooltip=Multiplies the two underwater colors. The product is the water's own light, in the units of the scene's lights.
+  UnderwaterFogDensity type=17 offset=536 size=16 category=0 flags=0 tooltip=Per-channel water extinction per meter, seen through the water. Lower values let the eye see farther.
+  UnderwaterFogStartDistance type=10 offset=552 size=4 category=0 flags=0 range=0..250 tooltip=Meters of clear water around the camera, seen through the water, before the fog starts to build.
+  UnderwaterLightAttenuation type=17 offset=556 size=16 category=0 flags=0 tooltip=Per-channel loss of sunlight and sky light per meter of water above a surface under the sea. 0 (the default) lets all of it through. Red highest gives blue-green depths. No effect while a water body confines the surface or the world has a bounded underwater volume.
+  ReflectedCausticsStrength type=10 offset=572 size=4 category=0 flags=0 range=0..4 tooltip=Brightness of the caustics the water reflects onto geometry above it. 0 turns them off (the default).
+  ReflectedCausticsHeight type=10 offset=576 size=4 category=0 flags=0 range=0..25
+  ReflectedCausticsFalloff type=10 offset=580 size=4 category=0 flags=0 range=0.01..8
+  Flow type=1 offset=584 size=1 category=0 flags=0 tooltip=Enables the ocean flow cascade to advect foam and surface detail.
+  DynamicWaves type=1 offset=585 size=1 category=0 flags=0 tooltip=Enables interactive dynamic waves from Ocean Wave Impulse components and water interactions.
+  ClipSurface type=1 offset=586 size=1 category=0 flags=0 tooltip=Enables clip sources that cut holes or restore regions in the ocean surface.
+  DefaultClippingState type=10 offset=588 size=4 category=0 flags=0 range=0..1 tooltip=Default clip value outside clip sources. 0 keeps water solid; 1 clips it away.
+  Albedo type=1 offset=592 size=1 category=0 flags=0 tooltip=Enables albedo sources that paint color onto the water surface.
+  IntersectionFoamDepth type=10 offset=596 size=4 category=0 flags=0 range=0.01..10 tooltip=Depth range in meters over which foam forms where water meets opaque geometry; where the line is thinner than a pixel, each pixel shows the line's average.
+  IntersectionFoamStrength type=10 offset=600 size=4 category=0 flags=0 range=0..5 tooltip=Intensity multiplier for the foam where water meets geometry.
+  FoamNormalStrength type=10 offset=604 size=4 category=0 flags=0 range=0..2 tooltip=Relief of textured foam. Zero keeps foam flat. Only used with a foam texture.
+  FoamBubbleCoverage type=10 offset=608 size=4 category=0 flags=0 range=0..1 tooltip=Amount of submerged bubbles drawn under textured foam. Only used with a foam texture.
+  FoamBubbleParallax type=10 offset=612 size=4 category=0 flags=0 range=0..0.5 tooltip=Apparent depth of the submerged bubble layer as the view angle changes.
+  FoamRoughness type=10 offset=616 size=4 category=0 flags=0 range=0.04..1 tooltip=Surface roughness where textured foam covers the water.
+  NormalTexture type=18 offset=620 size=16 category=1 flags=0 tooltip=Optional detail normal map for small ripples. Assigning it turns on the detailed surface shading. Empty keeps the analytic ripples.
 GameEngine::Components::OceanUnderwaterExclusionVolume addable=1 doNotSerialize=0
   ExtentX type=10 offset=0 size=4 category=0 flags=0 range=0..500
   ExtentY type=10 offset=4 size=4 category=0 flags=0 range=0..500
@@ -380,7 +384,7 @@ GameEngine::Components::OceanWaterBody addable=1 doNotSerialize=0
   WaveWeight type=10 offset=40 size=4 category=0 flags=0 range=0..2
   WaveChop type=10 offset=44 size=4 category=0 flags=0 range=0..2
   WaveFeather type=10 offset=48 size=4 category=0 flags=0 range=0..500
-  UseLocalSpectrum type=1 offset=52 size=1 category=0 flags=0
+  UseLocalSpectrum type=1 offset=52 size=1 category=0 flags=0 tooltip=Use this entity's Ocean Wave Spectrum for this body only, with the wind at the center of its bounds.
   LocalSpectrumAsset type=18 offset=53 size=16 category=24 flags=0
   LocalWaveCount type=8 offset=72 size=4 category=0 flags=0
   LocalWaveAmplitude type=10 offset=76 size=4 category=0 flags=0 range=0..10
@@ -422,24 +426,22 @@ GameEngine::Components::OceanWaveMaskTextureSource addable=1 doNotSerialize=0
   Coverage type=10 offset=40 size=4 category=0 flags=0 range=0..1
   Feather type=10 offset=44 size=4 category=0 flags=0 range=0..200
 GameEngine::Components::OceanWaveSpectrum addable=1 doNotSerialize=0
-  WindSpeed type=10 offset=0 size=4 category=0 flags=0 range=0..40
-  WindDirectionDegrees type=10 offset=4 size=4 category=0 flags=0 range=-180..180
-  Turbulence type=10 offset=8 size=4 category=0 flags=0 range=0..1
-  Multiplier type=10 offset=12 size=4 category=0 flags=0 range=0..10
-  Chop type=10 offset=16 size=4 category=0 flags=0 range=0..2
-  GravityScale type=10 offset=20 size=4 category=0 flags=0 range=0..25
-  LoopPeriod type=10 offset=24 size=4 category=0 flags=0 range=0..128
-  SpectrumPower type=10 offset=28 size=56 category=0 flags=0 range=0..2
-  ChopScales type=10 offset=84 size=56 category=0 flags=0 range=0..4
-  GravityScales type=10 offset=140 size=56 category=0 flags=0 range=0..4
-  OctaveDisabled type=1 offset=196 size=14 category=0 flags=0
-  DirectionalSpread type=10 offset=212 size=4 category=0 flags=0 range=0..1
-  AmplitudeScale type=10 offset=216 size=4 category=0 flags=0 range=0..4
-  MaxWavelength type=10 offset=220 size=4 category=0 flags=0 range=1..1000
-  Weight type=10 offset=224 size=4 category=0 flags=0 range=0..1
-  MaxHorizontalDisplacement type=10 offset=228 size=4 category=0 flags=0 range=0..50
-  MaxVerticalDisplacement type=10 offset=232 size=4 category=0 flags=0 range=0..30
-  RespectShallowWaterAttenuation type=10 offset=236 size=4 category=0 flags=0 range=0..1
+  Turbulence type=10 offset=0 size=4 category=0 flags=0 range=0..1 label=FFT Spread tooltip=At 0, FFT waves favor the direction set by Wind Volume. At 1, they spread evenly in all directions.
+  Multiplier type=10 offset=4 size=4 category=0 flags=0 range=0..10 tooltip=Strength of FFT waves at the current wind speed. Lower it for a sheltered lake.
+  Chop type=10 offset=8 size=4 category=0 flags=0 range=0..2
+  GravityScale type=10 offset=12 size=4 category=0 flags=0 range=0..25
+  LoopPeriod type=10 offset=16 size=4 category=0 flags=0 range=0..128
+  SpectrumPower type=10 offset=20 size=56 category=0 flags=0 range=0..2
+  ChopScales type=10 offset=76 size=56 category=0 flags=0 range=0..4
+  GravityScales type=10 offset=132 size=56 category=0 flags=0 range=0..4
+  OctaveDisabled type=1 offset=188 size=14 category=0 flags=0
+  DirectionalSpread type=10 offset=204 size=4 category=0 flags=0 range=0..1 label=Gerstner Spread tooltip=At 0, Gerstner waves follow Wind Volume. Raise this value to spread them around the wind direction.
+  AmplitudeScale type=10 offset=208 size=4 category=0 flags=0 range=0..4 tooltip=Height scale for Gerstner waves and local wave packets. Use Multiplier for FFT waves.
+  MaxWavelength type=10 offset=212 size=4 category=0 flags=0 range=1..1000
+  Weight type=10 offset=216 size=4 category=0 flags=0 range=0..1
+  MaxHorizontalDisplacement type=10 offset=220 size=4 category=0 flags=0 range=0..50
+  MaxVerticalDisplacement type=10 offset=224 size=4 category=0 flags=0 range=0..30
+  RespectShallowWaterAttenuation type=10 offset=228 size=4 category=0 flags=0 range=0..1
 GameEngine::Components::UIDocument addable=1 doNotSerialize=0
   Layout type=18 offset=0 size=16 category=17 flags=0
   Style type=18 offset=16 size=16 category=18 flags=0

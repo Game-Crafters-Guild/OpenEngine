@@ -27,7 +27,7 @@ public:
     static LoreIntegration& GetInstance();
 
     // IVCSIntegration interface implementation
-    bool Initialize(const std::filesystem::path& projectRoot,
+    bool Initialize(const std::filesystem::path& projectRoot, VCSStatusPollHost& statusPolls,
                     const std::filesystem::path& executable = {}) override;
     void Shutdown() override;
     bool IsAvailable() const override { return m_IsAvailable; }
@@ -37,7 +37,7 @@ public:
     bool Remove(const std::filesystem::path& filePath) override;     // lore stage (a missing file stages as delete)
     bool Move(const std::filesystem::path& oldPath, const std::filesystem::path& newPath) override; // lore stage move
     bool Commit(const std::string& message) override;                // lore commit
-    bool Update() override;                                          // lore sync
+    VCSOperationResult Update(const std::atomic<bool>& cancelFlag) override;  // lore sync
     bool Revert(const std::filesystem::path& filePath) override;     // lore reset
     bool IsIgnored(const std::filesystem::path& filePath) override;
     void RefreshStatus(const std::filesystem::path& path = {}) override;
@@ -79,13 +79,11 @@ private:
 
     bool DetectLoreRepository(const std::filesystem::path& projectRoot);
     void ReadConfig();  // Parse <metadata dir>/config.toml for remote_url + identity
-    bool TryGetRepositoryRelativePath(const std::filesystem::path& filePath,
-                                      std::string& outRelativePath) const;
     void PollStatus();
     void UpdateStatusCache();
 
     bool m_IsAvailable = false;
-    // Atomic: written by Initialize/Shutdown, read by the poll thread and any
+    // Atomic: written by Initialize/Shutdown, read by a status poll and any
     // public-API caller.
     std::atomic<bool> m_IsRepository{false};
     std::filesystem::path m_RepositoryRoot;
@@ -104,8 +102,8 @@ private:
 
     StatusChangedCallback m_StatusChangedCallback;
 
-    // Declared last: destroyed first, so the poll thread is joined while the
-    // state it reads is still alive.
+    // Declared last: destroyed first, so a running poll ends while the state
+    // it reads is still alive.
     VCSStatusPoller m_StatusPoller;
 };
 

@@ -48,6 +48,7 @@ struct PostProcessExtractedVolume
     bool HasVolumetricFog = false;
     bool HasAtmosphericCloud = false;
     bool HasVolumetricClouds = false;
+    bool HasAmbientOcclusion = false;
     VolumetricFogLocalVolume LocalFogVolume{};
     GUID CubeLutAssetGuid{};
     bool HasCubeLutAsset = false;

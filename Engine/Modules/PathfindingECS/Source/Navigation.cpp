@@ -164,6 +164,9 @@ std::string FormatAgentStatus(const AgentStatus& status)
     case StatusReason::DynamicBody:
         reason = "a dynamic body fights the movement: make the body kinematic or remove it";
         break;
+    case StatusReason::BlockedByAgent:
+        reason = "an agent that holds its place, or has no room to step aside, closes the way";
+        break;
     }
 
     switch (status.State)

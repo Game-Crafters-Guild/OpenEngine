@@ -7,6 +7,7 @@
 #include "AssetCore/SnapshotFingerprint.h"
 #include "Assets/TextureCook.h"
 #include "Assets/PackagedTexturePayload.h"
+#include "Assets/Textures/EmbeddedTextureLoad.h"
 #include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
@@ -84,9 +85,23 @@ namespace
             state.GiveToDecode(steps.DecodeFiles[i], state.Files[i]);
     }
 
-    // The last step: gives the decode the batch's files and the cook plan.
+    // True when the live texture of a reload holds the artifact that this plan adopts or cooks.
+    bool LiveTextureHoldsTheArtifact(const AssetLoadState& state, const TextureLoadSteps& steps)
+    {
+        const Vector<TextureCookArtifact>& artifacts = steps.Resolved.Plan.Artifacts;
+        return !state.HeldPayload.empty() && steps.HasPlan &&
+               steps.Resolved.Resolution == TextureCookResolution::Cook && !artifacts.empty() &&
+               PathToUtf8(artifacts.front().Path.filename()) == state.HeldPayload;
+    }
+
+    // The last step: gives the decode the batch's files and the cook plan, or nothing to do.
     AssetLoadStep Decode(AssetLoadState& state, TextureLoadSteps& steps)
     {
+        if (LiveTextureHoldsTheArtifact(state, steps))
+        {
+            state.Plan = KeepsHeldPayload{};
+            return {};
+        }
         GiveDecodeFiles(state, steps);
         if (!steps.HasPlan)
         {
@@ -111,7 +126,8 @@ namespace
         return steps.HasPlan;
     }
 
-    // Names the artifacts of the plan keyed by `hash`, with `extra`; reads the asset instead when there is no cook.
+    // Names the artifacts of the plan keyed by `hash`, with `extra`; reads the asset instead when there is no cook,
+    // and nothing when the live texture holds the artifact.
     AssetLoadStep ReadTheArtifacts(const AssetMetadata& metadata, AssetLoadState& state, const AssetRegistry& registry,
                                    TextureLoadSteps& steps, uint64 hash, TextureLoadSteps::Awaits next,
                                    Vector<AssetLoadFile> extra = {})
@@ -120,6 +136,8 @@ namespace
             return ReadTheAsset(state, {}, {});
         if (steps.Resolved.Resolution != TextureCookResolution::Cook)
             return state.AssetBytes ? Decode(state, steps) : ReadTheAsset(state, std::move(steps), {});
+        if (extra.empty() && LiveTextureHoldsTheArtifact(state, steps))
+            return Decode(state, steps);
         steps.Next = next;
         steps.DecodeFiles = CookArtifactFiles(steps.Resolved.Plan);
         return ReadDecodeFiles(steps, /*readAsset=*/false, std::move(extra));
@@ -275,6 +293,32 @@ AssetLoadStep TextureAsset::NextLoadStep(const AssetMetadata& metadata, AssetLoa
         break;
     }
     return Decode(state, *steps);
+}
+
+AssetLoadStep TextureAsset::NextEmbeddedLoadStep(const EmbeddedTextureLoad& load, AssetLoadState& state,
+                                                 const AssetRegistry& registry)
+{
+    auto* read = std::any_cast<ResolvedTextureCookPlan>(&state.Plan);
+    if (!read)
+    {
+        ResolvedTextureCookPlan resolved;
+        resolved.Resolution = ResolveEmbeddedTextureCookPlan(registry, load.Key, LowerCaseExtension(load.DisplayPath),
+                                                             load.ModelGuid, load.ContentHash, load.Inputs, resolved.Plan);
+        AssetLoadStep step;
+        for (std::filesystem::path& file : CookArtifactFiles(resolved.Plan))
+            step.Files.push_back({.Path = std::move(file)});
+        state.Plan = std::move(resolved);
+        return step;
+    }
+    const Vector<std::filesystem::path> files = CookArtifactFiles(read->Plan);
+    // A package's model whose export cooked no payload for the image decodes it raw, and says so.
+    if (read->Resolution == TextureCookResolution::Cook && !read->Plan.CooksOnMiss &&
+        std::ranges::none_of(state.Files, [](const auto& file)
+                             { return file.Status == FileSystem::FileReadStatus::Complete; }))
+        read->Resolution = TextureCookResolution::PackagedWithoutPayload;
+    for (size_t i = 0; i < files.size(); ++i)
+        state.GiveToDecode(files[i], state.Files[i]);
+    return {};
 }
 
 } // namespace GameEngine

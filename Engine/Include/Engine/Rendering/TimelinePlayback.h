@@ -8,9 +8,11 @@
 #include "ECS/Entity.h"
 #include "Types/Types.h"
 
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace GameEngine
@@ -19,6 +21,10 @@ class AssetManager;
 namespace Audio
 {
 class AudioSystem;
+}
+namespace Components
+{
+struct Animator;
 }
 namespace ECS
 {
@@ -45,21 +51,28 @@ TimelineRequest RequestCompiledTimeline(AssetManager& assetManager,
                                         const GUID& timelineGuid,
                                         std::shared_ptr<const Animation::CompiledTimeline>& outCompiled);
 
-/// Puts `root` first and then every entity under it, level by level. The list is empty when `root` is not valid.
-void CollectEntitiesInSubtree(ECS::World& world, ECS::EntityHandle root, std::vector<ECS::EntityHandle>& outSubtree);
+/// `root` first, then every entity under it level by level, without each BoneSocket under `root` and its subtree: the
+/// entities whose pose the animation of `root` drives. Empty when `root` is not valid. It asks no memory when
+/// `outSubtree` holds the subtree's size and `index` does not rebuild.
+void CollectPoseSubtree(ECS::World& world,
+                        ECS::EntityHandle root,
+                        Components::ParentRelationIndex& index,
+                        std::vector<ECS::EntityHandle>& outSubtree);
 
-/// The same list read from a kept parent index. It asks no memory when `outSubtree` holds the subtree's size
-/// and `index` does not rebuild.
-void CollectEntitiesInSubtree(ECS::World& world,
-                              ECS::EntityHandle root,
-                              Components::ParentRelationIndex& index,
-                              std::vector<ECS::EntityHandle>& outSubtree);
+/// True when `animator` is active and plays an animation graph. Below another Animator, such an Animator poses a
+/// character of its own, for example a rider on a mount.
+bool PlaysGraph(const Components::Animator* animator);
 
-ECS::EntityHandle ResolveEntityByTargetPath(ECS::World& world,
-                                            ECS::EntityHandle rootEntity,
-                                            std::string_view targetPath,
-                                            const std::vector<ECS::EntityHandle>& subtree,
-                                            std::string_view rootNodeOverride = {});
+/// Takes each entity below `subtree[0]` whose Animator PlaysGraph out of `subtree` (a pose subtree from
+/// CollectPoseSubtree), with all below it: the other characters. `others` is memory that the caller keeps.
+void LeaveOutOtherCharacters(const ECS::World& world,
+                             std::vector<ECS::EntityHandle>& subtree,
+                             FastHashSet<uint64>& others);
+
+/// The model that `subtree` (a pose subtree from CollectPoseSubtree) animates: the source model of the first entity
+/// whose SkeletonRef names one, else of the first entity whose MeshRenderer names one. A model root names its model
+/// in its SkeletonRef, so the model is found also when every drawn part sits under a node carrier. Null when none does.
+GUID FindInstanceModel(const ECS::World& world, const std::vector<ECS::EntityHandle>& subtree);
 
 struct ResolvedTimelineAnimationClip
 {
@@ -72,6 +85,7 @@ bool PickDominantAnimationClip(const Animation::TimelineEvaluationResult& evalua
                                AssetManager& assetManager,
                                ResolvedTimelineAnimationClip& outClip);
 
+/// What ApplyTimelineEvaluation reads and writes. It applies nothing while world, assetManager or subtree is null.
 struct TimelinePlaybackApplyContext
 {
     ECS::World* world = nullptr;
@@ -86,11 +100,32 @@ struct TimelinePlaybackApplyContext
     std::vector<::GameEngine::Audio::AudioEmitterHandle>* activeVoices = nullptr;
 };
 
+/// The working list of ApplyTimelineEvaluation: the entity that each value sample drives. Keep one from frame to
+/// frame, so a steady frame asks no memory for the list.
+class TimelineValueTargets
+{
+    friend void ApplyTimelineEvaluation(const Animation::Timeline& timeline,
+                                        const Animation::TimelineEvaluationResult& evaluation,
+                                        const TimelinePlaybackApplyContext& context,
+                                        Components::ParentRelationIndex& parentIndex,
+                                        TimelineValueTargets& valueTargets);
+
+    // In the order of the samples; not valid where a path names nothing.
+    std::vector<ECS::EntityHandle> m_Entities;
+    // The children whose Name the paths of the last evaluation compared. The tests read it through
+    // TimelineValueTargetsTestAccess.
+    std::size_t m_ComparedChildren = 0;
+    friend struct TimelineValueTargetsTestAccess;
+};
+
 /// Applies `evaluation`, the result of an EvaluateTimeline call on `timeline`. Its samples name their tracks in
-/// `timeline`, so give the timeline of that call.
+/// `timeline`, so give the timeline of that call. The target paths of the tracks read the children of an entity from
+/// `parentIndex`, so give the index that the caller keeps for this World.
 void ApplyTimelineEvaluation(const Animation::Timeline& timeline,
                              const Animation::TimelineEvaluationResult& evaluation,
-                             const TimelinePlaybackApplyContext& context);
+                             const TimelinePlaybackApplyContext& context,
+                             Components::ParentRelationIndex& parentIndex,
+                             TimelineValueTargets& valueTargets);
 
 using TimelineMethodCallback = std::function<void(ECS::World& world,
                                                   ECS::EntityHandle rootEntity,

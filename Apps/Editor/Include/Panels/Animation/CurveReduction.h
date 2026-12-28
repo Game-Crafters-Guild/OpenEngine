@@ -1,8 +1,13 @@
 #pragma once
 
+#include "Animation/ClipSampling.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <initializer_list>
+#include <limits>
+#include <span>
 #include <vector>
 
 namespace GameEngine
@@ -62,5 +67,41 @@ std::vector<Key> ReduceCurveKeys(const std::vector<Key>& original, float maxSpac
         }
     }
     return work;
+}
+
+/// The largest of `differences`, or infinity when one is not finite, so that ReduceCurveKeys keeps the key.
+/// std::max of a list keeps a NaN only when it comes first.
+inline float LargestKeyDifference(std::initializer_list<float> differences)
+{
+    float largest = 0.0f;
+    for (const float difference : differences)
+        largest = std::isfinite(difference) ? std::max(largest, difference) : std::numeric_limits<float>::infinity();
+    return largest;
+}
+
+/// The largest difference, in key units, between what playback shows of two key lists of one channel at `time`:
+/// per component of the sampled translation, scale, rotation or weight. q and -q are one rotation, so the
+/// rotations are compared with their signs matched. Simplify uses it as its EvaluateError.
+inline float PlaybackKeyError(std::span<const Animation::AnimKeyframe> original,
+                              std::span<const Animation::AnimKeyframe> candidate,
+                              Animation::AnimPath path, Animation::AnimInterp interp, float time)
+{
+    using Animation::AnimPath;
+    if (path == AnimPath::MorphWeight)
+        return std::fabs(Animation::SampleMorphWeight(original, interp, time) -
+                         Animation::SampleMorphWeight(candidate, interp, time));
+
+    Animation::PoseSampleWorkspace::TRS a;
+    Animation::PoseSampleWorkspace::TRS b;
+    Animation::SampleBoneKeys(original, path, interp, time, a);
+    Animation::SampleBoneKeys(candidate, path, interp, time, b);
+    if (path == AnimPath::Translation || path == AnimPath::Scale)
+    {
+        const glm::vec3 d = glm::abs(path == AnimPath::Translation ? a.t - b.t : a.s - b.s);
+        return LargestKeyDifference({d.x, d.y, d.z});
+    }
+    const glm::quat matched = glm::dot(a.r, b.r) < 0.0f ? -b.r : b.r;
+    return LargestKeyDifference({std::fabs(a.r.w - matched.w), std::fabs(a.r.x - matched.x),
+                                 std::fabs(a.r.y - matched.y), std::fabs(a.r.z - matched.z)});
 }
 } // namespace GameEngine

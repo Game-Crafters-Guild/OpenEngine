@@ -8,17 +8,20 @@
 #include "Components/Terrain/Terrain.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
+#include "FileSystem/FileSystem.h"
 #include "Logger/Logger.h"
+#include "Scene/SceneIO.h"
 #include "Terrain/TerrainMaterialRecord.h"
 #include "TerrainECS/TerrainMaterialAuthoring.h"
 #include "UndoRedo/IEditorCommand.h"
+#include "UndoRedo/UndoCompoundScope.h"
 #include "UndoRedo/UndoRedoService.h"
 #include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <memory>
 #include <string>
-#include <utility>
+#include <system_error>
 #include <vector>
 
 namespace GameEngine::Editor
@@ -28,70 +31,49 @@ namespace
 
 constexpr const char* kLibraryExtension = ".terrainmatlib";
 
-// Holds one undo compound open for a scope, so every early return closes it. A compound left on
-// the service's stack silently swallows every later command in the session.
-class CompoundScope
-{
-public:
-    CompoundScope(UndoRedoService* undo, std::string name) : m_Undo(undo)
-    {
-        if (m_Undo)
-            m_Undo->BeginCompound(std::move(name));
-    }
-    ~CompoundScope()
-    {
-        if (m_Undo)
-            m_Undo->EndCompound();
-    }
-    CompoundScope(const CompoundScope&) = delete;
-    CompoundScope& operator=(const CompoundScope&) = delete;
-
-private:
-    UndoRedoService* m_Undo = nullptr;
-};
-
-// Binds a terrain to a library, reversibly. Deliberately narrower than a whole-component
-// snapshot: it restores the one field it set, so an undo cannot roll back terrain edits the user
-// made after the mint.
+// Binds a terrain to a library as an undo step of this one field: an undo leaves the other values of the terrain as
+// they are. A save can bind another library without a step, so the step reads the library that it leaves.
 class BindMaterialLibraryCommand final : public IEditorCommand
 {
 public:
     BindMaterialLibraryCommand(ECS::World& world, ECS::EntityHandle entity, const GUID& guid)
-        : m_World(world), m_Entity(entity), m_Guid(guid)
+        : m_World(world), m_Entity(entity), m_After(guid)
     {
     }
 
     const char* GetName() const override { return "Bind Terrain Material Library"; }
     const char* GetTypeName() const override { return "BindTerrainMaterialLibrary"; }
 
-    void Do() override { Apply(m_Guid); }
-    void Undo() override { Apply(GUID{}); }
+    void Do() override { Apply(m_Before, m_After); }
+    void Undo() override { Apply(m_After, m_Before); }
 
 private:
-    void Apply(const GUID& guid)
+    void Apply(GUID& left, const GUID& entered)
     {
         if (!m_Entity.IsValid() || !m_World.IsValid(m_Entity))
             return;
         const auto* current = m_World.GetComponent<Components::Terrain>(m_Entity);
         if (!current)
             return;
+        left = current->MaterialLibraryGuid.ToGuid();
         Components::Terrain updated = *current;
-        if (guid.IsNull())
+        if (entered.IsNull())
             updated.MaterialLibraryGuid.Clear();
         else
-            updated.MaterialLibraryGuid.Set(guid);
+            updated.MaterialLibraryGuid.Set(entered);
         m_World.AddComponentImmediate(m_Entity, updated);
     }
 
     ECS::World& m_World;
     ECS::EntityHandle m_Entity;
-    GUID m_Guid;
+    GUID m_Before;
+    GUID m_After;
 };
 
 // Absolute, lexically normal, generic-separator form, case-folded on the case-insensitive
 // filesystems. This is the registry's own key rule (NormalizePathForMap): a comparison that does
-// NOT fold would reject a genuinely-contained directory on Windows, because the registry stores
-// its source root already folded while callers pass authored casing.
+// NOT fold would reject a genuinely-contained directory on Windows, because a caller can spell
+// the asset root in other letters.
 std::string PathKeyForContainment(const std::filesystem::path& p)
 {
     std::error_code ec;
@@ -169,7 +151,7 @@ bool MintTerrainMaterialLibraryFor(ECS::World& world, ECS::EntityHandle entity,
     // create is undoable and the bind was not, so a Ctrl+Z deleted the library and left the
     // terrain pointing at a path that no longer exists. Opened after the last refusal so no
     // early return can leave a compound open on the service's stack.
-    const CompoundScope compound(undo, "Create Terrain Material Library");
+    const UndoCompoundScope compound(undo, "Create Terrain Material Library");
 
     const AssetFileResult created =
         CreateAssetFile(directory, baseName, kLibraryExtension,
@@ -222,12 +204,13 @@ bool MintTerrainMaterialLibraryFor(ECS::World& world, ECS::EntityHandle entity,
     return true;
 }
 
-std::uint32_t MintMissingTerrainMaterialLibraries(ECS::World& world,
-                                                  const std::filesystem::path& scenePath,
-                                                  AssetManager& assets)
+std::vector<MintedTerrainMaterialLibrary> MintMissingTerrainMaterialLibraries(ECS::World& world,
+                                                                              const std::filesystem::path& scenePath,
+                                                                              AssetManager& assets)
 {
+    std::vector<MintedTerrainMaterialLibrary> minted;
     if (scenePath.empty())
-        return 0u;
+        return minted;
 
     // Collected first, then minted: the mint writes the component, and mutating inside a query is
     // exactly the shape that invalidates the iteration it is running under.
@@ -241,16 +224,36 @@ std::uint32_t MintMissingTerrainMaterialLibraries(ECS::World& world,
 
     const std::filesystem::path directory = scenePath.parent_path();
     const std::string baseName = LibraryStemFor(scenePath);
-    std::uint32_t minted = 0u;
     for (ECS::EntityHandle entity : unmigrated)
     {
+        // A save writes no reference into a subscene, so each open would leave one more library that no scene names.
+        if (Scene::IsEntityOfSubscene(world, entity))
+            continue;
         // No undo entry: a save is not a user edit, and an undo that deleted the file would leave
         // the just-saved scene referencing a library that is gone.
-        if (MintTerrainMaterialLibraryFor(world, entity, directory, baseName, assets,
-                                          /*undo*/ nullptr))
-            ++minted;
+        if (!MintTerrainMaterialLibraryFor(world, entity, directory, baseName, assets, /*undo*/ nullptr))
+            continue;
+        const GUID guid = world.GetComponent<Components::Terrain>(entity)->MaterialLibraryGuid.ToGuid();
+        AssetMetadata meta{};
+        if (assets.GetRegistry().TryGetAssetMetadata(guid, meta))
+            minted.push_back({.Entity = entity, .Guid = guid, .File = meta.Path});
     }
     return minted;
+}
+
+void ReturnMintedTerrainMaterialLibraries(ECS::World& world, AssetManager& assets,
+                                          std::span<const MintedTerrainMaterialLibrary> minted)
+{
+    for (const MintedTerrainMaterialLibrary& library : minted)
+    {
+        const auto* terrain = world.GetComponent<Components::Terrain>(library.Entity);
+        if (terrain && terrain->MaterialLibraryGuid.ToGuid() == library.Guid)
+            BindMaterialLibraryCommand(world, library.Entity, library.Guid).Undo();
+        assets.UnregisterAssetPath(library.File);
+        std::filesystem::path extended;
+        std::error_code ec;
+        std::filesystem::remove(FileSystem::SystemPathOf(library.File, extended), ec);
+    }
 }
 
 } // namespace GameEngine::Editor

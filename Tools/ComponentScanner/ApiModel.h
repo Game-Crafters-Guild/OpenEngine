@@ -114,7 +114,7 @@ struct ApiFunction
     std::string Doc;
     ApiThread Thread = ApiThread::Main;
     bool Try = false;
-    // The @ge-context first parameter's type as written ("InputSystem"); not a parameter of
+    // The @ge-context first parameter's type as written ("AudioSystem"); not a parameter of
     // the description: the generated binding supplies it.
     std::optional<std::string> Context;
     ApiType Returns;
@@ -124,6 +124,7 @@ struct ApiFunction
 struct ApiField
 {
     std::string Name;
+    std::string Doc;
     ApiType Type;
     std::uint32_t Offset = 0;
     // The member initializer: one literal for a scalar, an enum or a constant, one per

@@ -4,6 +4,7 @@
 #include "Input/InputSystem.h"
 #include "Input/KeyCodes.h"
 #include "Platform/Window.h"
+#include "UI/HandlerFaultGuard.h"
 #include "UI/UIManager.h"
 
 #include <algorithm>
@@ -21,11 +22,53 @@ GameUIHost* SurfaceUiPointedByThisRouter(const WindowInputRouterConfig::PlaySurf
     return play.mapGameUiPointer ? play.gameUi : nullptr;
 }
 
+// Gameplay's sink for a press or the wheel, which are the surface's only while the pointer is over it.
+Input::IRawInputSink* GameplaySinkUnderPointer(const WindowInputRouterConfig::PlaySurface& play)
+{
+    return !play.isUnderPointer || play.isUnderPointer() ? play.gameplaySink : nullptr;
+}
+
+// The play surface's UI when a chrome element points it (the editor's Game View): that element
+// gives it the pointer's buttons inside the chrome stage.
+GameUIHost* SurfaceUiPointedByChrome(const WindowInputRouterConfig::PlaySurface& play)
+{
+    return play.mapGameUiPointer ? nullptr : play.gameUi;
+}
+
+// The host's hooks run its shortcuts and commands, each under the UI fault guard. A hook that throws
+// counts as having consumed the event, so the stages behind it do not act on it a second time.
+bool KeyHookConsumes(const WindowInputRouterConfig& config, int key, int action, int mods)
+{
+    if (!config.onKeyPre)
+        return false;
+    bool consumed = true;
+    UI::InvokeHandlerGuarded(UI::HandlerSite{.Boundary = "key hook", .Type = &config.onKeyPre.target_type()},
+                             [&] { consumed = config.onKeyPre(key, action, mods); });
+    return consumed;
+}
+
+bool ScrollHookConsumes(const WindowInputRouterConfig& config, float dx, float dy)
+{
+    if (!config.onScrollPre)
+        return false;
+    bool consumed = true;
+    UI::InvokeHandlerGuarded(UI::HandlerSite{.Boundary = "wheel hook", .Type = &config.onScrollPre.target_type()},
+                             [&] { consumed = config.onScrollPre(dx, dy); });
+    return consumed;
+}
+
+void RunMouseButtonHook(const WindowInputRouterConfig& config, int button, bool pressed)
+{
+    if (config.onMouseButtonPost)
+        UI::InvokeHandlerGuarded(UI::HandlerSite{.Boundary = "mouse button hook"}, config.onMouseButtonPost, button,
+                                 pressed);
+}
+
 // The play surface's key stages: its own UI, then the game, which consumes exactly
 // what it claims and never a press or repeat the host reserves. True when a stage
 // acted on a press; a release is never consumed.
 bool OfferKeyToPlaySurface(const WindowInputRouterConfig::PlaySurface& play, const Input::InputSystem* input,
-                           int key, int action, int mods)
+                           const Platform::KeyStroke& key, int action, int mods)
 {
     const bool isRelease = (action == Input::kKeyActionRelease);
     if (play.gameUi && play.gameUi->OnKey(key, action, mods) && !isRelease)
@@ -140,7 +183,7 @@ void WindowInputRouter::BindBasicHandlers(const WindowInputRouterConfig& config)
 
     window->SetCharHandler([config](unsigned int codepoint) { RouteChar(config, codepoint); });
 
-    window->SetKeyHandler([config](int key, int action, int mods)
+    window->SetKeyHandler([config](const Platform::KeyStroke& key, int action, int mods)
                           { RouteKey(config, key, action, mods); });
 
     // Focus is reported only when it changes, and a window created focused
@@ -239,9 +282,10 @@ void WindowInputRouter::RouteCursorEnter(const WindowInputRouterConfig& config, 
         surfaceUi->OnPointerLeave();
 }
 
-void WindowInputRouter::RouteKey(const WindowInputRouterConfig& config, int key, int action, int mods)
+void WindowInputRouter::RouteKey(const WindowInputRouterConfig& config, const Platform::KeyStroke& key, int action,
+                                 int mods)
 {
-    if (config.onKeyPre && config.onKeyPre(key, action, mods))
+    if (KeyHookConsumes(config, Input::ShortcutKey(key, mods), action, mods))
         return;
 
     UIManager* ui = config.getUi ? config.getUi() : nullptr;
@@ -331,8 +375,7 @@ void WindowInputRouter::RouteMouseButton(const WindowInputRouterConfig& config, 
     {
         if (Input::IRawInputSink* sink = LockedPointerSink(config, play))
             sink->OnMouseButton(button, pressed, mods);
-        if (config.onMouseButtonPost)
-            config.onMouseButtonPost(button, pressed);
+        RunMouseButtonHook(config, button, pressed);
         return;
     }
 
@@ -342,6 +385,10 @@ void WindowInputRouter::RouteMouseButton(const WindowInputRouterConfig& config, 
     // unmatched release is a no-op everywhere, so forwarding one costs nothing
     // while withholding one is the stuck-button bug class.
     bool consumed = false;
+    // Asked before chrome acts: a press that opens or closes a panel changes what is under the pointer.
+    Input::IRawInputSink* const gameplaySink = pressed ? GameplaySinkUnderPointer(play) : play.gameplaySink;
+    GameUIHost* const chromePointedUi = SurfaceUiPointedByChrome(play);
+    const uint64_t pressesTakenBeforeChrome = chromePointedUi ? chromePointedUi->GetTakenPressCount() : 0;
 
     // Chrome UI first: a click a panel acted on is that panel's click, and
     // nothing downstream should see it a second time.
@@ -359,11 +406,15 @@ void WindowInputRouter::RouteMouseButton(const WindowInputRouterConfig& config, 
     // last gave it, exactly as chrome dispatches at its own.
     if (GameUIHost* surfaceUi = SurfaceUiPointedByThisRouter(play); surfaceUi && !consumed)
         consumed = surfaceUi->OnMouseButton(button, pressed, mods) && pressed;
+    // A surface UI that chrome points got the press during the chrome stage, and chrome does not
+    // report its answer. The change of its taken-press count is that answer, on the same terms.
+    if (chromePointedUi && !consumed)
+        consumed = pressed && chromePointedUi->GetTakenPressCount() != pressesTakenBeforeChrome;
 
     // Then the game, which consumes exactly what it claims. A click it does not
     // claim keeps travelling and can still reach editor behaviour mid-play.
-    if (play.gameplaySink && !consumed)
-        consumed = play.gameplaySink->OnMouseButton(button, pressed, mods) && pressed;
+    if (gameplaySink && !consumed)
+        consumed = gameplaySink->OnMouseButton(button, pressed, mods) && pressed;
 
     if (input && !consumed)
         input->OnMouseButton(button, pressed, mods);
@@ -371,8 +422,7 @@ void WindowInputRouter::RouteMouseButton(const WindowInputRouterConfig& config, 
     // Ungated on purpose: this hook mirrors raw physical button state for the
     // host, so withholding a consumed press would leave it believing a held
     // button is up.
-    if (config.onMouseButtonPost)
-        config.onMouseButtonPost(button, pressed);
+    RunMouseButtonHook(config, button, pressed);
 }
 
 void WindowInputRouter::RouteScroll(const WindowInputRouterConfig& config, float dx, float dy, int mods)
@@ -400,7 +450,7 @@ void WindowInputRouter::RouteScroll(const WindowInputRouterConfig& config, float
         return;
     }
 
-    if (config.onScrollPre && config.onScrollPre(dx, dy))
+    if (ScrollHookConsumes(config, dx, dy))
         return;
 
     Input::InputSystem* input = config.getInput ? config.getInput() : nullptr;
@@ -410,14 +460,15 @@ void WindowInputRouter::RouteScroll(const WindowInputRouterConfig& config, float
     // wheel over a chrome panel from also driving camera zoom behind it.
     // A wheel has no release half, so there is nothing to always-deliver.
     bool consumed = false;
+    Input::IRawInputSink* const gameplaySink = GameplaySinkUnderPointer(play);
     if (ui)
         consumed = ui->OnScroll(dx, dy);
     // A HUD list that actually moved takes the tick before the game's zoom does,
     // for the same reason a chrome panel's list does.
     if (GameUIHost* surfaceUi = SurfaceUiPointedByThisRouter(play); surfaceUi && !consumed)
         consumed = surfaceUi->OnScroll({dx, dy});
-    if (play.gameplaySink && !consumed)
-        consumed = play.gameplaySink->OnMouseScroll({dx, dy}, mods);
+    if (gameplaySink && !consumed)
+        consumed = gameplaySink->OnMouseScroll({dx, dy}, mods);
     if (input && !consumed)
         input->OnMouseScroll({dx, dy}, mods);
 }

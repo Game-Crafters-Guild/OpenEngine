@@ -6,9 +6,9 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
-#include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -23,16 +23,30 @@
 #define GE_ENABLE_CPU_PROFILING 1
 #endif
 
+namespace GameEngine::ECS
+{
+class ISystem;
+class World;
+} // namespace GameEngine::ECS
+
 namespace GameEngine::Profiling
 {
+
+/// What a ScopedCpuProfile measures. An ECS system that runs on a job worker gets a row in the call tree under
+/// kEcsSystemsScopeName; every other scope off the main thread gets a flat sample only.
+enum class CpuScopeKind : std::uint8_t
+{
+    Plain,
+    EcsSystem,
+};
 
 #if GE_ENABLE_CPU_PROFILING
 
 // Lightweight CPU profiler intended for quick, opt-in editor diagnostics.
 // - Disabled by default.
 // - Uses simple inclusive-time accumulation per named scope.
-// - Designed to be safe to call from any thread (internal mutex), but expected
-//   to be used primarily on the main thread.
+// - Any thread: AddSample, IsEnabled, and what copies or clears the recorded
+//   frames and the flat samples (internal mutex). The rest: main thread only.
 //
 // Inline here: accessors that only read or write a scalar or atomic member.
 // In CpuProfiler.cpp: everything touching owned storage — the sample map, the
@@ -47,13 +61,14 @@ class CpuProfiler
     {
         double totalMs = 0.0;
         std::uint32_t count = 0;
-        // How many of `count` were recorded from a thread other than the main
-        // one. Zero means the scope only ever ran on the main thread; equal to
-        // count means it never did (an ECS system dispatched to a job worker);
-        // in between means both. Off-main scopes reach this aggregate and
-        // nothing else — the call tree is main-thread only — so without this a
-        // reader cannot tell a worker's cost from the main thread's.
+        // How many of `count` ran off the main thread: 0 is the main thread only, `count` never on it, between
+        // is both. An off-main scope has this aggregate only (an ECS system also has a worker row in the call
+        // tree), so this tells a worker's cost from the main thread's.
         std::uint32_t offMainCount = 0;
+        // An ECS system's runs on a job worker: their summed time and count, the values of its worker row in the
+        // call tree (TreeRow::onWorker).
+        double workerSystemMs = 0.0;
+        std::uint32_t workerSystemCount = 0;
     };
 
     // Node in the per-frame main-thread call tree. Children are kept in a
@@ -82,14 +97,42 @@ class CpuProfiler
         double selfMs = 0.0;
         std::uint32_t callCount = 0;
         int depth = 0;
+        // True for an ECS system that ran on a job worker: a row under kEcsSystemsScopeName with the time of
+        // its runs summed. It ran beside the main thread, so its parent's selfMs does not subtract it.
+        bool onWorker = false;
+    };
+
+    // A scope's runs off the main thread in one frame, summed. They have no place in the call tree.
+    struct WorkerScope
+    {
+        std::string name;
+        double totalMs = 0.0;
+        std::uint32_t callCount = 0;
     };
 
     // One entry per frame in the ring buffer: the flattened call tree plus
     // the sum of top-level totalMs (used to feed the panel's frame chart).
     struct FrameHistoryEntry
     {
+        // Counts the recorded frames of the process from 1.
+        std::uint64_t number = 0;
         double totalMs = 0.0;
         std::vector<TreeRow> rows;
+        // The scopes that ran off the main thread, largest totalMs first. An ECS system's worker runs are a row of
+        // `rows` instead (TreeRow::onWorker).
+        std::vector<WorkerScope> workerScopes;
+    };
+
+    // A copy of what the profiler recorded: the panel freezes it, and an export writes it.
+    struct Reading
+    {
+        // The frames of the ring buffer, oldest first.
+        std::vector<FrameHistoryEntry> frames;
+        // The number of the slowest frame since the profiler was armed, by totalMs. 0 when none was recorded since;
+        // `frames` can still hold frames from before.
+        std::uint64_t worstFrameNumber = 0;
+        // That frame when it left the ring buffer, and so is not in `frames`.
+        std::optional<FrameHistoryEntry> olderWorstFrame;
     };
 
     static constexpr std::size_t kFrameHistorySize = 600;
@@ -108,11 +151,10 @@ class CpuProfiler
         return std::this_thread::get_id() == m_MainThreadId;
     }
 
-    // Disabling freezes the history in place rather than clearing it, so the
-    // user can still scrub after flipping off. The next enable's first
-    // BeginFrame resets the tree but leaves history until a new frame pushes it
-    // out.
-    void SetEnabled(bool enabled) { m_Enabled.store(enabled, std::memory_order_relaxed); }
+    // The history stays while the profiler is disabled. An enable of a disabled
+    // profiler arms it: the search for the worst frame starts again. Main
+    // thread only.
+    void SetEnabled(bool enabled);
 
     bool IsEnabled() const { return m_Enabled.load(std::memory_order_relaxed); }
 
@@ -122,10 +164,9 @@ class CpuProfiler
     CallNode* PushScope(std::string_view name);
     void PopScope(double totalMs);
 
-    // Copy the last completed frame's call tree into a flat, sorted, preorder
-    // list for display. Walks the tree held in m_LastFrameRoot — populated at
-    // the start of each frame by BeginFrame(), so readers always see a
-    // finished frame with no open scopes.
+    // Copies the last completed frame (BeginFrame swaps it aside, so no scope is open in it) as a flat, sorted,
+    // preorder list, with the ECS systems' worker rows under kEcsSystemsScopeName (TreeRow::onWorker). Main
+    // thread only.
     void CopyFrameTree(std::vector<TreeRow>& out);
 
     // Per-frame history accessors. History is only appended while the profiler
@@ -133,36 +174,23 @@ class CpuProfiler
     // summed top-level totalMs, which also drives the panel's frame chart.
     std::size_t GetFrameHistorySize() const;
     void CopyFrameHistoryTotals(std::vector<float>& out) const;
-    void CopyFrameTreeAtHistoryIndex(std::size_t idx, std::vector<TreeRow>& out) const;
-
-    // Snapshot the entire history in one pass (cheaper than calling
-    // CopyFrameTreeAtHistoryIndex repeatedly for the panel's freeze step).
-    void SnapshotFrameHistory(std::vector<FrameHistoryEntry>& out) const;
+    Reading SnapshotReading() const;
 
     void ClearFrameHistory();
 
-    // Called once per frame by the application loop (best-effort).
+    // Called once per frame by the application loop (best-effort). Ends the
+    // frame before it, which goes into the history.
     void BeginFrame();
 
-    // Request a console/log dump. Works regardless of enabled state — the dump
-    // is serviced as long as there's a captured worst-frame snapshot to emit.
-    void RequestDump();
+    // Call after a modal native dialog. Keeps the live frame out of the history
+    // when a scope is open in it, because that scope timed the user. Between two
+    // frames no scope is open, and nothing is discarded. Main thread only.
+    void DiscardLiveFrame();
 
-    // Request a dump and attach a contextual line (e.g., current perf overlay).
-    void RequestDump(std::string contextLine);
-
-    // Called once per frame by the application loop (best-effort).
-    // Returns true if a dump was requested and consumed this frame.
-    bool EndFrameAndTryDumpToLog(std::function<void(std::string_view)> logLine);
-
-    /// Accumulates into the live frame's flat aggregate.
-    /// @param offMainThread whether the scope ran off the main thread, decided
-    ///        where the scope opened (see Sample::offMainCount). The caller
-    ///        hands over the same answer it used to decide whether to open a
-    ///        tree node, so one scope cannot be a tree node and an off-main
-    ///        sample both — which asking again here would allow for a scope
-    ///        that opened before the first BeginFrame anchored the main thread.
-    void AddSample(std::string_view name, double ms, bool offMainThread);
+    /// Accumulates into the live frame's flat aggregate. `offMainThread` is the answer the scope gave when it
+    /// opened (whether it is a tree node), so one scope is never a tree node and an off-main sample both. An
+    /// off-main EcsSystem scope also counts in the sample's workerSystemMs, its worker row in the call tree.
+    void AddSample(std::string_view name, double ms, bool offMainThread, CpuScopeKind kind);
 
     // Copy the last completed frame's flat aggregate (inclusive times). Reads
     // the buffer BeginFrame swaps aside, not the live frame, because every
@@ -173,15 +201,21 @@ class CpuProfiler
     void CopyFrameSamples(std::vector<std::pair<std::string_view, Sample>>& out);
 
   private:
+    // A scope's sample, and the part of its `totalMs` that its `offMainCount` runs took.
+    struct SplitSample : Sample
+    {
+        double offMainMs = 0.0;
+    };
+
     CpuProfiler() = default;
 
-    // Preorder walk of the tree emitting a flat row per node. Children are
-    // sorted by totalMs descending so hot paths land at the top of each
-    // subtree. selfMs is derived (totalMs - sum of children's totalMs).
-    void FlattenTreeInto(const CallNode& node, int depth, std::vector<TreeRow>& out);
+    // The last completed frame as preorder rows, each level sorted by totalMs, largest first. The ECS systems
+    // with runs on a job worker are rows under kEcsSystemsScopeName, or top-level rows when the frame has none.
+    void FlattenFrame(std::vector<TreeRow>& out) const;
+    void FlattenLevel(const CallNode& node, int depth, const CallNode* workerParent, std::vector<TreeRow>& out) const;
+    void CollectWorkerScopes(std::vector<WorkerScope>& out) const;
 
     std::atomic<bool> m_Enabled{false};
-    std::atomic<bool> m_DumpRequested{false};
 
     mutable std::mutex m_Mutex;
 
@@ -190,8 +224,8 @@ class CpuProfiler
     // the completed one every reader gets. BeginFrame swaps them rather than
     // clearing, so both bucket arrays stay alive and a steady-state frame
     // allocates nothing; a frame that adds a scope name still rehashes.
-    std::unordered_map<std::string_view, Sample> m_FrameSamples;
-    std::unordered_map<std::string_view, Sample> m_LastFrameSamples;
+    std::unordered_map<std::string_view, SplitSample> m_FrameSamples;
+    std::unordered_map<std::string_view, SplitSample> m_LastFrameSamples;
 
     // Main-thread call tree. m_FrameRoot is the live tree for the current
     // frame; m_LastFrameRoot is the previous frame's tree, kept stable for
@@ -203,22 +237,23 @@ class CpuProfiler
 
     // Ring history of flattened frames. Bounded by kFrameHistorySize.
     std::deque<FrameHistoryEntry> m_FrameHistory;
+    std::uint64_t m_RecordedFrames = 0;
+    bool m_DiscardLiveFrame = false;
+    // True from a disarm to the next BeginFrame of a disabled profiler, which
+    // drops the frame that the disarm cut.
+    bool m_HasCutFrame = false;
+
+    // The slowest of the frames recorded since the profiler was armed that
+    // left m_FrameHistory. The first of those frames is number
+    // m_RecordedFramesAtArm + 1.
+    std::optional<FrameHistoryEntry> m_OlderWorstFrame;
+    std::uint64_t m_RecordedFramesAtArm = 0;
 
     // Scope stack used by ScopedCpuProfile, written only from the main thread
     // (it skips the tree path off-main). Defined in CpuProfiler.cpp: one stack
     // per thread per process, and keep its only users — PushScope, PopScope,
-    // BeginFrame — defined there with it.
+    // BeginFrame, DiscardLiveFrame — defined there with it.
     static thread_local std::vector<CallNode*> t_ScopeStack;
-
-    // Dump context (attached at request time, printed when the dump occurs).
-    std::string m_PendingDumpContext;
-
-    // Worst-frame tracking since last dump.
-    bool m_HasWorstFrame = false;
-    double m_WorstFrameScore = 0.0;
-    double m_WorstFrameMaxMs = 0.0;
-    std::string m_WorstFrameMaxName;
-    std::vector<std::pair<std::string_view, Sample>> m_WorstFrameSnap;
 };
 
 #else // GE_ENABLE_CPU_PROFILING == 0 — shipping/user build stub.
@@ -233,6 +268,8 @@ class CpuProfiler
         double totalMs = 0.0;
         std::uint32_t count = 0;
         std::uint32_t offMainCount = 0;
+        double workerSystemMs = 0.0;
+        std::uint32_t workerSystemCount = 0;
     };
 
     struct CallNode
@@ -249,12 +286,29 @@ class CpuProfiler
         double selfMs = 0.0;
         std::uint32_t callCount = 0;
         int depth = 0;
+        bool onWorker = false;
+    };
+
+    struct WorkerScope
+    {
+        std::string name;
+        double totalMs = 0.0;
+        std::uint32_t callCount = 0;
     };
 
     struct FrameHistoryEntry
     {
+        std::uint64_t number = 0;
         double totalMs = 0.0;
         std::vector<TreeRow> rows;
+        std::vector<WorkerScope> workerScopes;
+    };
+
+    struct Reading
+    {
+        std::vector<FrameHistoryEntry> frames;
+        std::uint64_t worstFrameNumber = 0;
+        std::optional<FrameHistoryEntry> olderWorstFrame;
     };
 
     static constexpr std::size_t kFrameHistorySize = 600;
@@ -267,10 +321,8 @@ class CpuProfiler
     bool IsEnabled() const { return false; }
     bool IsMainThread() const { return false; }
     void BeginFrame() {}
-    void RequestDump() {}
-    void RequestDump(std::string) {}
-    bool EndFrameAndTryDumpToLog(std::function<void(std::string_view)>) { return false; }
-    void AddSample(std::string_view, double, bool) {}
+    void DiscardLiveFrame() {}
+    void AddSample(std::string_view, double, bool, CpuScopeKind) {}
     CallNode* PushScope(std::string_view) { return nullptr; }
     void PopScope(double) {}
     void CopyFrameSamples(std::vector<std::pair<std::string_view, Sample>>& out) { out.clear(); }
@@ -278,8 +330,7 @@ class CpuProfiler
 
     std::size_t GetFrameHistorySize() const { return 0; }
     void CopyFrameHistoryTotals(std::vector<float>& out) const { out.clear(); }
-    void CopyFrameTreeAtHistoryIndex(std::size_t, std::vector<TreeRow>& out) const { out.clear(); }
-    void SnapshotFrameHistory(std::vector<FrameHistoryEntry>& out) const { out.clear(); }
+    Reading SnapshotReading() const { return {}; }
     void ClearFrameHistory() {}
 
   private:
@@ -293,12 +344,13 @@ class CpuProfiler
 class ScopedCpuProfile
 {
   public:
-    /// @param name NUL-terminated, statically-stored label. It is retained as a
-    ///             string_view map key that outlives the frame and handed to
-    ///             NVTX, so a std::string temporary would dangle both.
-    explicit ScopedCpuProfile(const char* name)
+    /// @param name NUL-terminated, statically-stored label: a map key that outlives the frame, and NVTX's
+    ///             label, so a std::string temporary would dangle both.
+    /// @param kind EcsSystem for the update of a scheduled ECS system.
+    explicit ScopedCpuProfile(const char* name, CpuScopeKind kind = CpuScopeKind::Plain)
         : m_Nvtx(name)
         , m_Name(name)
+        , m_Kind(kind)
     {
         auto& prof = CpuProfiler::Get();
         if (!prof.IsEnabled())
@@ -323,7 +375,7 @@ class ScopedCpuProfile
         auto& prof = CpuProfiler::Get();
         if (m_InTree)
             prof.PopScope(ms);
-        prof.AddSample(m_Name, ms, !m_InTree);
+        prof.AddSample(m_Name, ms, !m_InTree, m_Kind);
     }
 
     ScopedCpuProfile(const ScopedCpuProfile&) = delete;
@@ -336,6 +388,7 @@ class ScopedCpuProfile
     ScopedNvtxRange m_Nvtx;
     std::string_view m_Name;
     CpuProfiler::Clock::time_point m_Start{};
+    CpuScopeKind m_Kind = CpuScopeKind::Plain;
     bool m_Active = false;
     bool m_InTree = false;
 };
@@ -351,12 +404,20 @@ class ScopedCpuProfile
 class ScopedCpuProfile
 {
   public:
-    explicit ScopedCpuProfile(const char*) {}
+    explicit ScopedCpuProfile(const char*, CpuScopeKind = CpuScopeKind::Plain) {}
     ScopedCpuProfile(const ScopedCpuProfile&) = delete;
     ScopedCpuProfile& operator=(const ScopedCpuProfile&) = delete;
 };
 
 #endif // GE_ENABLE_CPU_PROFILING
+
+/// The CPU profiler scope that holds a frame's ECS system updates. Its children in the call tree are the systems
+/// that ran on the main thread and, marked TreeRow::onWorker, the systems that ran on a job worker.
+inline constexpr const char* kEcsSystemsScopeName = "ECS.Systems";
+
+/// The engine's ECS::SystemUpdateRunner: runs the system's update inside a CPU profiler scope named
+/// `scopeName`, on the thread that runs the system, so each system has a row named after it.
+void RunSystemInCpuProfileScope(const char* scopeName, ECS::ISystem& system, ECS::World& world, float deltaTime);
 
 } // namespace GameEngine::Profiling
 

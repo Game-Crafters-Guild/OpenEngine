@@ -4,6 +4,7 @@
 #include "UI/Interaction/ContextMenuManipulator.h"
 
 #include "EditorChangeNotifications.h"
+#include "Events/Event.h"
 #include "InspectorRegistry.h"
 #include "SceneView/SceneViewToolStrip.h"
 #include "SceneView/SceneViewport/SceneViewportDropServices.h"
@@ -175,6 +176,8 @@ private:
     void RegisterViewportEvents();
     void BindToolbarWidgets();
     void WireToolOverlay();
+    // The tooltips of the transform tools' buttons, each with the key that is bound now.
+    void UpdateToolTooltips();
     void ApplySceneToolIconBackgrounds();
     void RefreshCameraSettingsPopupLayout();
     void PrepareToolOverlayReveal();
@@ -287,6 +290,9 @@ private:
     void PublishOverlayLayer(UIElement& viewport);
 
 
+    // Keep the names of the keys in the tooltips current.
+    EventSubscription m_ShortcutBindingsSaved;
+    EventSubscription m_KeyboardLayoutChanged;
     // did we bind widgets to layout?
     bool m_LayoutBound = false;
     bool m_ViewportEventsBound = false;

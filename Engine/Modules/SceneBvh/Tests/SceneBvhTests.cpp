@@ -918,6 +918,26 @@ TEST(TlasPackerTest, MirroredInstanceGetsNegativeWindingSign)
     EXPECT_FLOAT_EQ(-1.0f, packed.Buffer[packed.InstanceBase + 14u]);
 }
 
+// The probe classification reads slot 17 to tell a double-sided surface from a
+// solid's boundary; each record carries its own instance's answer.
+TEST(TlasPackerTest, EachRecordCarriesItsInstanceDoubleSidedFlag)
+{
+    std::vector<TlasInstance> instances{
+        MakeInstance(Vector3(0.0f, 0.0f, 0.0f), Vector3(1.0f, 1.0f, 1.0f), 0u, 4u),
+        MakeInstance(Vector3(5.0f, 0.0f, 0.0f), Vector3(1.0f, 1.0f, 1.0f), 0u, 4u)};
+    instances[1].DoubleSided = true;
+    const PackedTlas packed = TlasPacker::Pack({}, instances);
+    ASSERT_FALSE(packed.IsEmpty());
+    ASSERT_EQ(packed.InstanceOrder.size(), instances.size());
+    for (uint32 slot = 0; slot < packed.InstanceCount; ++slot)
+    {
+        const bool doubleSided = instances[packed.InstanceOrder[slot]].DoubleSided;
+        EXPECT_FLOAT_EQ(doubleSided ? 1.0f : 0.0f,
+                        packed.Buffer[packed.InstanceBase + slot * kUberMaterialStrideFloats + 17u])
+            << "slot " << slot;
+    }
+}
+
 TEST(TlasPackerTest, TlasLeavesCoverEverySlotExactlyOnce)
 {
     std::mt19937 rng(64u);

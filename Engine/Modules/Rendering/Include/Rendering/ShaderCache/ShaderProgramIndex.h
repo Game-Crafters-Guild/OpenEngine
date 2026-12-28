@@ -1,9 +1,12 @@
 #pragma once
 
+#include "Types/FlatSet.h"
+
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -86,6 +89,10 @@ public:
     /// Lookups since the load, by outcome (CountLookup).
     Counts GetCounts() const;
 
+    /// True only the first time it is asked for `inputKey` since the load: the first miss of a variant that the
+    /// index does not hold, for its one log line.
+    bool IsFirstMissOf(uint64_t inputKey) const;
+
     size_t Size() const { return m_Entries.size(); }
     const std::filesystem::path& CacheRoot() const { return m_CacheRoot; }
 
@@ -118,5 +125,7 @@ private:
     uint8_t m_CookedDeviceInputs = 0; // the device shader inputs the cook's device had
     mutable std::atomic<uint64_t> m_Hits{0};
     mutable std::atomic<uint64_t> m_Misses{0};
+    mutable std::mutex m_MissedKeysMutex;
+    mutable FlatSet<uint64_t> m_MissedKeys; // the keys IsFirstMissOf was asked for
 };
 } // namespace GameEngine::Rendering

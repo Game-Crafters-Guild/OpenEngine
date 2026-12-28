@@ -118,67 +118,68 @@ TextMetrics MeasureUtf8WithFace(const MeasureFaceRef& f, std::string_view utf8,
     TextMetrics m{};
     float wAtlas = 0.0f;
     uint32_t clusterCount = 0;
+    bool isRightToLeft = false;
     uint64_t cacheKey = 0;
     bool haveWidth = false;
     const bool tracked = (letterSpacingPx != 0.0f);
     if (cache)
     {
         cacheKey = ShapedWidthKey(utf8, atlasPx, tracked);
-        haveWidth = ShapedWidthLookup(*cache, cacheKey, wAtlas, clusterCount);
+        haveWidth = ShapedWidthLookup(*cache, cacheKey, wAtlas, clusterCount, isRightToLeft);
     }
 #if defined(GE_HAVE_HARFBUZZ)
     if (!haveWidth && f.Hb)
     {
-        hb_buffer_t* s_HbBuf = Detail::GetThreadLocalHBBuffer();
-        hb_buffer_add_utf8(s_HbBuf, utf8.data(), (int)utf8.size(), 0, (int)utf8.size());
-        Detail::HBDirScript r = Detail::DetectDirScriptUtf8(utf8);
-        if (r.script != HB_SCRIPT_INVALID)
-        {
-            hb_buffer_set_direction(s_HbBuf, r.dir);
-            hb_buffer_set_script(s_HbBuf, r.script);
-            if (r.lang)
-                hb_buffer_set_language(s_HbBuf, hb_language_from_string(r.lang, -1));
-        }
-        else
-        {
-            hb_buffer_guess_segment_properties(s_HbBuf);
-        }
+        static thread_local Detail::BidiRunLayout s_BidiRuns;
+        Detail::ScopedBidiRunTrim trimGuard{s_BidiRuns};
+        Detail::ResolveBidiRunsUtf8(utf8, s_BidiRuns);
+        isRightToLeft = s_BidiRuns.IsRightToLeft;
+
         hb_feature_t features[2];
         const unsigned featureCount = Detail::LetterSpacingFeatures(letterSpacingPx, features);
-        hb_shape(f.Hb, s_HbBuf, featureCount ? features : nullptr, featureCount);
-        unsigned count = 0;
-        const hb_glyph_position_t* pos = hb_buffer_get_glyph_positions(s_HbBuf, &count);
-        const hb_glyph_info_t* infos = hb_buffer_get_glyph_infos(s_HbBuf, &count);
-        for (unsigned i = 0; i < count; ++i)
+        for (const size_t runIndex : s_BidiRuns.VisualOrder)
         {
-            wAtlas += pos[i].x_advance / 64.0f;
-            if (i == 0 || infos[i].cluster != infos[i - 1].cluster)
-                ++clusterCount;
+            const Detail::ShapedRunSpan& run = s_BidiRuns.LogicalRuns[runIndex];
+            if (run.ByteEnd <= run.ByteStart)
+                continue;
+            hb_buffer_t* s_HbBuf = Detail::GetThreadLocalHBBuffer();
+            hb_buffer_add_utf8(s_HbBuf, utf8.data(), static_cast<int>(utf8.size()),
+                               static_cast<unsigned>(run.ByteStart),
+                               static_cast<int>(run.ByteEnd - run.ByteStart));
+            Detail::ConfigureHBBufferForRun(s_HbBuf, run);
+            hb_shape(f.Hb, s_HbBuf, featureCount ? features : nullptr, featureCount);
+            unsigned count = 0;
+            const hb_glyph_position_t* pos = hb_buffer_get_glyph_positions(s_HbBuf, &count);
+            const hb_glyph_info_t* infos = hb_buffer_get_glyph_infos(s_HbBuf, &count);
+            for (unsigned i = 0; i < count; ++i)
+            {
+                wAtlas += Detail::ShapedGlyphAdvanceAtlas(f.Face, utf8, infos[i], pos[i]);
+                if (i == 0 || infos[i].cluster != infos[i - 1].cluster)
+                    ++clusterCount;
+            }
         }
         if (cache)
-            ShapedWidthInsert(*cache, cacheKey, wAtlas, clusterCount);
+            ShapedWidthInsert(*cache, cacheKey, wAtlas, clusterCount, isRightToLeft);
         haveWidth = true;
     }
 #endif
     if (!haveWidth)
     {
-        // Degraded byte-wise fallback (no HarfBuzz font): never published to
-        // the shared cache — a persisted approximation would be served to
-        // hb-capable consumers too, converting a self-healing per-call
-        // fallback into sticky cross-producer poison.
-        size_t codepoints = 0;
-        for (unsigned char c : utf8)
+        // Fallback with no HarfBuzz font: one advance for each code point. This width
+        // is an approximation, so it never goes into the shared cache that HarfBuzz callers read.
+        isRightToLeft = Detail::DetectParagraphRightToLeftUtf8(utf8);
+        for (size_t byte = 0; byte < utf8.size();)
         {
-            if (FT_Load_Char(f.Face, c, FT_LOAD_DEFAULT) == 0)
-                wAtlas += f.Face->glyph->advance.x / 64.0f;
-            if ((c & 0xC0u) != 0x80u) // UTF-8 codepoint start = pseudo-cluster
-                ++codepoints;
+            const Detail::DecodedCodePoint codePoint = Detail::DecodeCodePointUtf8(utf8, byte);
+            wAtlas += Detail::LookUpGlyphWithoutShaper(f.Face, codePoint.Value).AdvanceAtlas;
+            ++clusterCount; // one code point = one pseudo-cluster
+            byte += codePoint.ByteLength;
         }
-        clusterCount = (uint32_t)codepoints;
     }
     // Tracking is applied in render px on top of the shaped width: exactly
     // clusterCount x spacing, immune to the atlas-ppem scaling.
     m.width = wAtlas * geometryScale + (float)clusterCount * letterSpacingPx;
+    m.isRightToLeft = isRightToLeft;
 
     // Exact design-unit line metrics at the render size — must agree with
     // GetFontLineMetrics so single-line and multi-line heights share one
@@ -227,17 +228,71 @@ static bool HasSafeBreakAfterAnchor(hb_buffer_t* buffer, size_t anchor, size_t f
     }
     return false;
 }
+static void AccumulateCaretRun(FT_Face face, std::string_view bufferUtf8,
+                               hb_buffer_t* buffer, size_t anchor, size_t spanSize,
+                               bool isRtlRun, float lsAtlas, float& xAtlas,
+                               std::vector<float>& outXByByte)
+{
+    unsigned count = 0;
+    const hb_glyph_position_t* pos = hb_buffer_get_glyph_positions(buffer, &count);
+    const hb_glyph_info_t* infos = hb_buffer_get_glyph_infos(buffer, &count);
+    if (!isRtlRun)
+    {
+        for (unsigned i = 0; i < count; ++i)
+        {
+            if (infos[i].cluster >= anchor)
+            {
+                const size_t cluster = static_cast<size_t>(infos[i].cluster) - anchor;
+                if (cluster <= spanSize && outXByByte[cluster] < 0.0f)
+                    outXByByte[cluster] = xAtlas;
+            }
+            xAtlas += Detail::ShapedGlyphAdvanceAtlas(face, bufferUtf8, infos[i], pos[i]);
+            // Spacing goes after each cluster's last glyph, including the run's
+            // final one — the caret at end-of-text carries the trailing gap and
+            // so equals the measured width.
+            if (i + 1 == count || infos[i + 1].cluster != infos[i].cluster)
+                xAtlas += lsAtlas;
+        }
+        return;
+    }
+
+    // HarfBuzz emits RTL glyphs in visual order (descending logical cluster).
+    // Walk cluster groups from right to left so logical byte advances accumulate
+    // monotonically and match MeasureUtf8 across mixed-direction runs.
+    unsigned end = count;
+    while (end > 0)
+    {
+        const uint32_t clusterByte = infos[end - 1].cluster;
+        unsigned start = end - 1;
+        while (start > 0 && infos[start - 1].cluster == clusterByte)
+            --start;
+        if (clusterByte >= anchor)
+        {
+            const size_t cluster = static_cast<size_t>(clusterByte) - anchor;
+            if (cluster <= spanSize && outXByByte[cluster] < 0.0f)
+                outXByByte[cluster] = xAtlas;
+        }
+        for (unsigned g = start; g < end; ++g)
+            xAtlas += Detail::ShapedGlyphAdvanceAtlas(face, bufferUtf8, infos[g], pos[g]);
+        xAtlas += lsAtlas;
+        end = start;
+    }
+}
 #endif
 
 bool BuildCaretMapWithFace(const MeasureFaceRef& f, std::string_view utf8,
                            float geometryScale, std::vector<float>& outXByByte,
                            float letterSpacingPx, size_t firstByte)
 {
+    if (firstByte > utf8.size())
+        firstByte = utf8.size();
     const std::string_view tail = utf8.substr(firstByte);
     outXByByte.clear();
     outXByByte.resize(tail.size() + 1, 0.0f);
     if (!f.Face)
         return false;
+    if (tail.empty())
+        return true;
 
     // Tracking accumulates along the pen in atlas space so the final scale to
     // render pixels converts every position in one pass. The round-trip
@@ -248,69 +303,73 @@ bool BuildCaretMapWithFace(const MeasureFaceRef& f, std::string_view utf8,
 #if defined(GE_HAVE_HARFBUZZ)
     if (f.Hb)
     {
-        // A tail is shaped in the whole string's direction and script, never
-        // in what its own first strong character would infer. Resolve them
-        // before the shared buffer is filled: the guess uses it.
-        const bool tailOnly = firstByte > 0;
-        Detail::HBDirScript r = Detail::DetectDirScriptUtf8(utf8);
-        if (tailOnly && r.script == HB_SCRIPT_INVALID)
-            r = Detail::GuessDirScriptUtf8(utf8);
+        // UAX #9 resolves each paragraph independently, so scan back only to the
+        // start of the enclosing paragraph (right after the preceding '\n', or 0).
+        size_t paraStart = 0;
+        if (firstByte > 0)
+        {
+            const size_t lastNl = utf8.rfind('\n', firstByte - 1);
+            if (lastNl != std::string_view::npos)
+                paraStart = lastNl + 1;
+        }
+        const std::string_view bidiSlice = utf8.substr(paraStart);
+        const size_t localFirstByte = firstByte - paraStart;
+
+        static thread_local Detail::BidiRunLayout s_BidiRuns;
+        Detail::ScopedBidiRunTrim trimGuard{s_BidiRuns};
+        Detail::ResolveBidiRunsUtf8(bidiSlice, s_BidiRuns);
+
+        size_t firstRunIndex = 0;
+        while (firstRunIndex < s_BidiRuns.LogicalRuns.size() &&
+               s_BidiRuns.LogicalRuns[firstRunIndex].ByteEnd <= localFirstByte)
+            ++firstRunIndex;
+        if (firstRunIndex >= s_BidiRuns.LogicalRuns.size())
+            return true;
+
         hb_feature_t features[2];
         const unsigned featureCount = Detail::LetterSpacingFeatures(letterSpacingPx, features);
+        const Detail::ShapedRunSpan& firstRun = s_BidiRuns.LogicalRuns[firstRunIndex];
+
         // A tail can start inside a ligature or before a combining mark, which
-        // shaping from firstByte would sever. Shaping starts at an earlier
-        // anchor instead, stepped back (doubling the span) until a safe break
-        // lies between the anchor and firstByte, or the anchor reaches 0.
-        size_t anchor = StepBackCodePoints(utf8, firstByte, kCaretAnchorLookbackCodePoints);
+        // shaping from localFirstByte would sever. Step the anchor back within
+        // the owning run until a safe break lies before localFirstByte.
+        size_t anchor = std::max(firstRun.ByteStart,
+                                 StepBackCodePoints(bidiSlice, localFirstByte, kCaretAnchorLookbackCodePoints));
         hb_buffer_t* s_HbBuf = nullptr;
         for (;;)
         {
             s_HbBuf = Detail::GetThreadLocalHBBuffer();
-            hb_buffer_add_utf8(s_HbBuf, utf8.data(), (int)utf8.size(), (unsigned)anchor,
-                               (int)(utf8.size() - anchor));
-            if (r.script != HB_SCRIPT_INVALID || tailOnly)
-            {
-                hb_buffer_set_direction(s_HbBuf, r.dir);
-                hb_buffer_set_script(s_HbBuf, r.script);
-                hb_buffer_set_language(s_HbBuf, r.lang ? hb_language_from_string(r.lang, -1)
-                                                       : hb_language_get_default());
-            }
-            else
-            {
-                hb_buffer_guess_segment_properties(s_HbBuf);
-            }
+            hb_buffer_add_utf8(s_HbBuf, bidiSlice.data(), static_cast<int>(bidiSlice.size()),
+                               static_cast<unsigned>(anchor),
+                               static_cast<int>(firstRun.ByteEnd - anchor));
+            Detail::ConfigureHBBufferForRun(s_HbBuf, firstRun);
             hb_shape(f.Hb, s_HbBuf, featureCount ? features : nullptr, featureCount);
-            if (anchor == 0 || HasSafeBreakAfterAnchor(s_HbBuf, anchor, firstByte))
+            if (anchor == firstRun.ByteStart || HasSafeBreakAfterAnchor(s_HbBuf, anchor, localFirstByte))
                 break;
-            anchor = StepBackCodePoints(utf8, anchor, firstByte - anchor);
+            anchor = std::max(firstRun.ByteStart, StepBackCodePoints(bidiSlice, anchor, localFirstByte - anchor));
         }
-        // The map is built over [anchor, end), then its first firstByte - anchor
+
+        // The map is built over [anchor, end), then its first localFirstByte - anchor
         // entries are dropped.
-        const size_t spanSize = utf8.size() - anchor;
-        outXByByte.resize(spanSize + 1);
-        unsigned count = 0;
-        const hb_glyph_position_t* pos = hb_buffer_get_glyph_positions(s_HbBuf, &count);
-        const hb_glyph_info_t* infos = hb_buffer_get_glyph_infos(s_HbBuf, &count);
-        // Map from byte index -> x position in pixels (ink advance space).
-        // Clusters are byte offsets into the whole string.
+        const size_t spanSize = bidiSlice.size() - anchor;
+        outXByByte.assign(spanSize + 1, -1.0f);
         float xAtlas = 0.0f;
-        // Initialize all undefined to -1 so we can fill gaps
-        std::fill(outXByByte.begin(), outXByByte.end(), -1.0f);
-        for (unsigned i = 0; i < count; ++i)
+        AccumulateCaretRun(f.Face, bidiSlice, s_HbBuf, anchor, spanSize, (firstRun.Level & 1u) != 0, lsAtlas, xAtlas, outXByByte);
+
+        for (size_t runIdx = firstRunIndex + 1; runIdx < s_BidiRuns.LogicalRuns.size(); ++runIdx)
         {
-            const unsigned cluster = infos[i].cluster - (unsigned)anchor; // byte index in span
-            if (cluster <= spanSize)
-            {
-                if (outXByByte[cluster] < 0.0f)
-                    outXByByte[cluster] = xAtlas;
-            }
-            xAtlas += pos[i].x_advance / 64.0f;
-            // Spacing goes after each cluster's last glyph, including the run's
-            // final one — the caret at end-of-text carries the trailing gap and
-            // so equals the measured width.
-            if (i + 1 == count || infos[i + 1].cluster != infos[i].cluster)
-                xAtlas += lsAtlas;
+            const Detail::ShapedRunSpan& run = s_BidiRuns.LogicalRuns[runIdx];
+            if (run.ByteEnd <= run.ByteStart)
+                continue;
+            s_HbBuf = Detail::GetThreadLocalHBBuffer();
+            hb_buffer_add_utf8(s_HbBuf, bidiSlice.data(), static_cast<int>(bidiSlice.size()),
+                               static_cast<unsigned>(run.ByteStart),
+                               static_cast<int>(run.ByteEnd - run.ByteStart));
+            Detail::ConfigureHBBufferForRun(s_HbBuf, run);
+            hb_shape(f.Hb, s_HbBuf, featureCount ? features : nullptr, featureCount);
+            AccumulateCaretRun(f.Face, bidiSlice, s_HbBuf, anchor, spanSize, (run.Level & 1u) != 0, lsAtlas, xAtlas, outXByByte);
         }
+
         // Ensure the last insertion point is set to total width
         outXByByte[spanSize] = xAtlas;
         // Backfill any gaps (bytes within a cluster share the same x)
@@ -322,10 +381,10 @@ bool BuildCaretMapWithFace(const MeasureFaceRef& f, std::string_view utf8,
             else
                 outXByByte[i] = last;
         }
-        if (tailOnly)
+        if (localFirstByte > anchor)
         {
             outXByByte.erase(outXByByte.begin(),
-                             outXByByte.begin() + (std::ptrdiff_t)(firstByte - anchor));
+                             outXByByte.begin() + static_cast<std::ptrdiff_t>(localFirstByte - anchor));
             const float origin = outXByByte[0];
             for (float& v : outXByByte)
                 v -= origin;
@@ -339,44 +398,20 @@ bool BuildCaretMapWithFace(const MeasureFaceRef& f, std::string_view utf8,
         return true;
     }
 #endif
-    // Fallback without HarfBuzz: approximate using glyph advances for ASCII
+    // Fallback without HarfBuzz: the advances ShapeCodePointsWithoutShaper lays out.
+    // A byte inside a code point maps to the code point's start.
     float xAtlas = 0.0f;
-    outXByByte[0] = 0.0f;
-    size_t bi = 0;
-    while (bi < tail.size())
+    for (size_t byte = 0; byte < tail.size();)
     {
-        unsigned char c = (unsigned char)tail[bi];
-        unsigned codepoint = c;
-        size_t step = 1;
-        if (c >= 0x80)
-        { // naive UTF-8 step
-            if ((c >> 5) == 0x6 && bi + 1 < tail.size())
-            {
-                codepoint = ((c & 0x1F) << 6) | ((unsigned char)tail[bi + 1] & 0x3F);
-                step = 2;
-            }
-            else if ((c >> 4) == 0xE && bi + 2 < tail.size())
-            {
-                codepoint = ((c & 0x0F) << 12) | (((unsigned char)tail[bi + 1] & 0x3F) << 6) | ((unsigned char)tail[bi + 2] & 0x3F);
-                step = 3;
-            }
-            else if ((c >> 3) == 0x1E && bi + 3 < tail.size())
-            {
-                codepoint = ((c & 0x07) << 18) | (((unsigned char)tail[bi + 1] & 0x3F) << 12) | (((unsigned char)tail[bi + 2] & 0x3F) << 6) | ((unsigned char)tail[bi + 3] & 0x3F);
-                step = 4;
-            }
-        }
-        // Use FreeType advance (atlas size)
-        FT_Load_Char(f.Face, codepoint, FT_LOAD_DEFAULT);
-        xAtlas += f.Face->glyph->advance.x / 64.0f;
-        bi += step;
+        const Detail::DecodedCodePoint codePoint = Detail::DecodeCodePointUtf8(tail, byte);
+        const size_t end = std::min(tail.size(), byte + codePoint.ByteLength);
+        for (size_t inside = byte; inside < end; ++inside)
+            outXByByte[inside] = xAtlas;
+        xAtlas += Detail::LookUpGlyphWithoutShaper(f.Face, codePoint.Value).AdvanceAtlas;
         xAtlas += lsAtlas; // per-codepoint pseudo-clusters, one gap each
-        outXByByte[bi] = xAtlas;
+        byte = end;
     }
-    // Fill any gaps (should not be necessary but safe)
-    for (size_t i = 1; i < outXByByte.size(); ++i)
-        if (outXByByte[i] == 0.0f && i > 0)
-            outXByByte[i] = outXByByte[i - 1];
+    outXByByte[tail.size()] = xAtlas;
     // Convert atlas-space X positions to render pixels
     if (geometryScale != 1.0f)
     {

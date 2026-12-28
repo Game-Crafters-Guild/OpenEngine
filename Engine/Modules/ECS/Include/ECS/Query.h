@@ -8,6 +8,7 @@
 #include "ECS/Entity.h"
 #include "ECS/QueryAccessProbe.h"
 #include "ECS/QueryPolicy.h"
+#include "ECS/StampAudit.h"
 #include "ECS/World.h"
 #include "JobSystem/JobCounter.h"
 #include "JobSystem/WorkStealingThreadPool.h"
@@ -282,17 +283,45 @@ class Query
             chunkIdx, std::span<const int>(changedCols.data(), m_ChangedSlotCount), m_ChangedGate);
     }
 
+    // What one dispatch's chunk visits stamp: the dispatch's version, and in a debug
+    // build the stamp audit log of the system that runs the dispatch (ECS/StampAudit.h).
+    struct VisitStamp
+    {
+        uint64_t Version = 0;
+#if GE_DEBUG_INSTRUMENTATION
+        StampAuditLog* AuditLog = nullptr;
+#endif
+    };
+
+    // A dispatch that writes takes a version; a dispatch that only reads takes none.
+    VisitStamp BeginVisitStamp(bool writes) const
+    {
+        VisitStamp stamp;
+        if (writes)
+            stamp.Version = world->NextGlobalSystemVersion();
+#if GE_DEBUG_INSTRUMENTATION
+        if (world->IsStampAuditArmed())
+            stamp.AuditLog = StampAuditLog::Current();
+#endif
+        return stamp;
+    }
+
     // Stamp-at-visit (design §4.4, C14): store the dispatch's version into
     // each effective-write column of a visited chunk BEFORE the callback.
     // Skipped (filtered / empty) chunks are never stamped.
     static void StampWriteColumns(ArchetypeTable& table, std::size_t chunkIdx,
                                   const std::array<int, sizeof...(Ts)>& colIdx,
-                                  uint32_t writeMask, uint64_t version)
+                                  uint32_t writeMask, const VisitStamp& stamp)
     {
         for (std::size_t s = 0; s < sizeof...(Ts); ++s)
         {
-            if (((writeMask >> s) & 1u) != 0u && colIdx[s] >= 0)
-                table.StampColumnVersion(chunkIdx, static_cast<std::size_t>(colIdx[s]), version);
+            if (((writeMask >> s) & 1u) == 0u || colIdx[s] < 0)
+                continue;
+#if GE_DEBUG_INSTRUMENTATION
+            if (stamp.AuditLog)
+                StampAuditLog::RecordGrant(stamp.AuditLog, table, chunkIdx, static_cast<std::size_t>(colIdx[s]));
+#endif
+            table.StampColumnVersion(chunkIdx, static_cast<std::size_t>(colIdx[s]), stamp.Version);
         }
     }
 
@@ -306,7 +335,7 @@ class Query
     {
         F Fn;
         uint64_t GateVersion;
-        uint64_t StampVersion;
+        VisitStamp Stamp;
         bool HasGate;
     };
 
@@ -542,7 +571,7 @@ void Query<Ts...>::Each(Func&& func)
     constexpr uint32_t kReadMask = Probe::kReadMask;
     constexpr uint32_t kWriteMask = Probe::kWriteMask;
 
-    const uint64_t stampVersion = (kWriteMask != 0u) ? world->NextGlobalSystemVersion() : 0u;
+    const VisitStamp stamp = BeginVisitStamp(kWriteMask != 0u);
     const uint32_t disabledOptionalMask = DisabledOptionalMask();
 
     for (Archetype* archetype : MatchingArchetypes())
@@ -587,7 +616,7 @@ void Query<Ts...>::Each(Func&& func)
             if (m_HasChangedGate && !ChunkPassesGate(table, chunkIdx, changedCols))
                 continue;
             if constexpr (kWriteMask != 0u)
-                StampWriteColumns(table, chunkIdx, colIdx, kWriteMask, stampVersion);
+                StampWriteColumns(table, chunkIdx, colIdx, kWriteMask, stamp);
 
             [&]<std::size_t... Is>(std::index_sequence<Is...>)
             {
@@ -655,7 +684,7 @@ void Query<Ts...>::BatchEach(Func&& func)
     constexpr uint32_t kReadMask = Probe::kReadMask;
     constexpr uint32_t kWriteMask = Probe::kWriteMask;
 
-    const uint64_t stampVersion = (kWriteMask != 0u) ? world->NextGlobalSystemVersion() : 0u;
+    const VisitStamp stamp = BeginVisitStamp(kWriteMask != 0u);
     const uint32_t disabledOptionalMask = DisabledOptionalMask();
 
     for (Archetype* archetype : MatchingArchetypes())
@@ -699,7 +728,7 @@ void Query<Ts...>::BatchEach(Func&& func)
             if (m_HasChangedGate && !ChunkPassesGate(table, chunkIdx, changedCols))
                 continue;
             if constexpr (kWriteMask != 0u)
-                StampWriteColumns(table, chunkIdx, colIdx, kWriteMask, stampVersion);
+                StampWriteColumns(table, chunkIdx, colIdx, kWriteMask, stamp);
 
             [&]<std::size_t... Is>(std::index_sequence<Is...>)
             {
@@ -763,7 +792,7 @@ void Query<Ts...>::ParallelBatchEach(Func&& func, [[maybe_unused]] std::size_t m
     constexpr uint32_t kReadMask = Probe::kReadMask;
     constexpr uint32_t kWriteMask = Probe::kWriteMask;
 
-    const uint64_t stampVersion = (kWriteMask != 0u) ? world->NextGlobalSystemVersion() : 0u;
+    const VisitStamp stamp = BeginVisitStamp(kWriteMask != 0u);
     const uint32_t disabledOptionalMask = DisabledOptionalMask();
 
     const QueryPolicy& policy = world->GetQueryPolicy();
@@ -789,7 +818,7 @@ void Query<Ts...>::ParallelBatchEach(Func&& func, [[maybe_unused]] std::size_t m
     // the re-check can only ADD a visit, never lose one).
     const bool kHasGate = m_HasChangedGate;
     const uint64_t kGateVersion = m_ChangedGate;
-    ForkCall<F> forkCall{std::forward<Func>(func), kGateVersion, stampVersion, kHasGate};
+    ForkCall<F> forkCall{std::forward<Func>(func), kGateVersion, stamp, kHasGate};
 
     for (Archetype* archetype : MatchingArchetypes())
     {
@@ -854,6 +883,9 @@ void Query<Ts...>::ParallelBatchEach(Func&& func, [[maybe_unused]] std::size_t m
 
             auto task = [=, call = &forkCall]()
             {
+#if GE_DEBUG_INSTRUMENTATION
+                const StampAuditLog::Binding auditBinding(call->Stamp.AuditLog);
+#endif
                 for (std::size_t ci = batchStart; ci < batchEnd; ++ci)
                 {
                     auto& chunk = chunks[ci];
@@ -866,7 +898,7 @@ void Query<Ts...>::ParallelBatchEach(Func&& func, [[maybe_unused]] std::size_t m
                                              call->GateVersion))
                         continue;
                     if constexpr (kWriteMask != 0u)
-                        StampWriteColumns(*tablePtr, ci, colIdx, kWriteMask, call->StampVersion);
+                        StampWriteColumns(*tablePtr, ci, colIdx, kWriteMask, call->Stamp);
 
                     [&]<std::size_t... Is>(std::index_sequence<Is...>)
                     {
@@ -931,7 +963,7 @@ void Query<Ts...>::Parallel(Func&& func, [[maybe_unused]] std::size_t minBatchSi
     [[maybe_unused]] constexpr uint32_t kReadMask = Probe::kReadMask;
     constexpr uint32_t kWriteMask = Probe::kWriteMask;
 
-    const uint64_t stampVersion = (kWriteMask != 0u) ? world->NextGlobalSystemVersion() : 0u;
+    const VisitStamp stamp = BeginVisitStamp(kWriteMask != 0u);
     const uint32_t disabledOptionalMask = DisabledOptionalMask();
 
     // Adaptive minBatchSize based on job-system queue pressure
@@ -954,7 +986,7 @@ void Query<Ts...>::Parallel(Func&& func, [[maybe_unused]] std::size_t minBatchSi
 
     const bool kHasGate = m_HasChangedGate;
     const uint64_t kGateVersion = m_ChangedGate;
-    ForkCall<F> forkCall{std::forward<Func>(func), kGateVersion, stampVersion, kHasGate};
+    ForkCall<F> forkCall{std::forward<Func>(func), kGateVersion, stamp, kHasGate};
 
     for (Archetype* archetype : MatchingArchetypes())
     {
@@ -1022,6 +1054,9 @@ void Query<Ts...>::Parallel(Func&& func, [[maybe_unused]] std::size_t minBatchSi
 
             auto task = [=, call = &forkCall]()
             {
+#if GE_DEBUG_INSTRUMENTATION
+                const StampAuditLog::Binding auditBinding(call->Stamp.AuditLog);
+#endif
                 for (std::size_t ci = batchStart; ci < batchEnd; ++ci)
                 {
                     auto& chunk = chunks[ci];
@@ -1034,7 +1069,7 @@ void Query<Ts...>::Parallel(Func&& func, [[maybe_unused]] std::size_t minBatchSi
                                              call->GateVersion))
                         continue;
                     if constexpr (kWriteMask != 0u)
-                        StampWriteColumns(*tablePtr, ci, colIdx, kWriteMask, call->StampVersion);
+                        StampWriteColumns(*tablePtr, ci, colIdx, kWriteMask, call->Stamp);
 
                     const EntityHandle* entityPtr = chunk.GetEntityHandlesByOffset(ehOffset);
 
@@ -1099,7 +1134,7 @@ void Query<Ts...>::ForEachChunk(Func&& func)
     constexpr uint32_t kReadMask = Probe::kReadMask;
     constexpr uint32_t kWriteMask = Probe::kWriteMask;
 
-    const uint64_t stampVersion = (kWriteMask != 0u) ? world->NextGlobalSystemVersion() : 0u;
+    const VisitStamp stamp = BeginVisitStamp(kWriteMask != 0u);
     const uint32_t disabledOptionalMask = DisabledOptionalMask();
 
     auto adapter = Detail::ChunkCallAdapter<std::decay_t<Func>>{std::forward<Func>(func)};
@@ -1143,7 +1178,7 @@ void Query<Ts...>::ForEachChunk(Func&& func)
             if (m_HasChangedGate && !ChunkPassesGate(table, chunkIdx, changedCols))
                 continue;
             if constexpr (kWriteMask != 0u)
-                StampWriteColumns(table, chunkIdx, colIdx, kWriteMask, stampVersion);
+                StampWriteColumns(table, chunkIdx, colIdx, kWriteMask, stamp);
 
             [&]<std::size_t... Is>(std::index_sequence<Is...>)
             {
@@ -1183,7 +1218,7 @@ void Query<Ts...>::ParallelChunks(Func&& func)
     constexpr uint32_t kReadMask = Probe::kReadMask;
     constexpr uint32_t kWriteMask = Probe::kWriteMask;
 
-    const uint64_t stampVersion = (kWriteMask != 0u) ? world->NextGlobalSystemVersion() : 0u;
+    const VisitStamp stamp = BeginVisitStamp(kWriteMask != 0u);
     const uint32_t disabledOptionalMask = DisabledOptionalMask();
 
     JobSystem::JobCounter counter;
@@ -1192,7 +1227,7 @@ void Query<Ts...>::ParallelChunks(Func&& func)
     // Callers must ensure the functor is thread-safe (no mutable shared state).
     const bool kHasGate = m_HasChangedGate;
     const uint64_t kGateVersion = m_ChangedGate;
-    ForkCall<F> forkCall{std::forward<Func>(func), kGateVersion, stampVersion, kHasGate};
+    ForkCall<F> forkCall{std::forward<Func>(func), kGateVersion, stamp, kHasGate};
 
     for (Archetype* archetype : MatchingArchetypes())
     {
@@ -1232,13 +1267,16 @@ void Query<Ts...>::ParallelChunks(Func&& func)
 
             auto task = [=, call = &forkCall]()
             {
+#if GE_DEBUG_INSTRUMENTATION
+                const StampAuditLog::Binding auditBinding(call->Stamp.AuditLog);
+#endif
                 auto& chunk = chunks[chunkIdx];
                 uint32_t count = chunk.GetCount();
                 if (count == 0)
                     return;
 
                 if constexpr (kWriteMask != 0u)
-                    StampWriteColumns(*tablePtr, chunkIdx, colIdx, kWriteMask, call->StampVersion);
+                    StampWriteColumns(*tablePtr, chunkIdx, colIdx, kWriteMask, call->Stamp);
 
                 auto adapter = Detail::ChunkCallAdapter<F&>{call->Fn};
 

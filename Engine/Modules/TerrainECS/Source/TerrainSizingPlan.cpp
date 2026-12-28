@@ -42,17 +42,25 @@ float32 MaxTerrainSamplesPerMeter(float32 sizeX, float32 sizeZ)
     return static_cast<float32>(kMaxPlanarLatticeIntervals) / std::max(sizeX, sizeZ);
 }
 
+bool IsPlanarTerrainSizeRefused(float32 sizeX, float32 sizeZ, float32 samplesPerMeter)
+{
+    // A size that is not a number is not above 0.
+    if (std::isnan(samplesPerMeter) || !(sizeX > 0.0f && sizeZ > 0.0f))
+        return true;
+    // In doubles so the bound is exact.
+    const double density = static_cast<double>(Terrain::ClampSamplesPerMeter(samplesPerMeter));
+    const double longer = std::max(static_cast<double>(sizeX), static_cast<double>(sizeZ));
+    return longer * density > static_cast<double>(kMaxPlanarLatticeIntervals);
+}
+
 std::string PlanarTerrainSizeError(float32 sizeX, float32 sizeZ, float32 samplesPerMeter)
 {
+    if (!IsPlanarTerrainSizeRefused(sizeX, sizeZ, samplesPerMeter))
+        return {};
     if (std::isnan(samplesPerMeter))
         return "The terrain's samples per meter is not a number. Enter a number.";
     if (std::isnan(sizeX) || std::isnan(sizeZ))
         return "The terrain's size is not a number. Enter a size in meters.";
-    // In doubles so the bound is exact.
-    const double density = static_cast<double>(Terrain::ClampSamplesPerMeter(samplesPerMeter));
-    const double longer = std::max(static_cast<double>(sizeX), static_cast<double>(sizeZ));
-    if (sizeX > 0.0f && sizeZ > 0.0f && longer * density <= static_cast<double>(kMaxPlanarLatticeIntervals))
-        return {};
     const std::string_view unit = samplesPerMeter == 1.0f ? "sample" : "samples";
     return std::format("A terrain at {:g} {} per meter is up to {} m on each side; this one "
                        "is {} x {} m. Make it smaller or lower its samples per meter.",

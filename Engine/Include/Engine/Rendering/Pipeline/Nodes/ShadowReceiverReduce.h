@@ -14,7 +14,6 @@
 
 #include <cstdint>
 #include <memory>
-#include <string>
 
 namespace GameEngine::Engine::Renderer
 {
@@ -58,6 +57,10 @@ class ShadowReceiverReduce
                         bool orthographic, const Mathematics::Vector3& lightDirection,
                         float maxShadowDistance);
 
+    // The reduce's pipeline for a depth of `depthSampleCount` samples, loaded at the first call. Invalid
+    // when its package did not load.
+    Rendering::ComputePipelineId EnsurePipelineId(Rendering::IDevice& device, uint32_t depthSampleCount);
+
     // Uniform block of the reduce (ReceiverReduceParams, std140).
     struct ParamsGPU
     {
@@ -95,7 +98,7 @@ class ShadowReceiverReduce
     // The reduce waits this many identical frames before idle elision skips it.
     static constexpr uint32_t kElisionSettleFrames = 3;
 
-    // One view's reduce, captured at node time and declared late.
+    // One reduce per view, kept in the graph arena through recording.
     struct Request
     {
         Rendering::ViewId ViewId = 0;
@@ -103,14 +106,15 @@ class ShadowReceiverReduce
         uint32_t Width = 0;
         uint32_t Height = 0;
         bool Multisampled = false;
-        std::string PassName;
+        ShadowMapRenderFeature* Feature = nullptr;
+        const char* PassName = nullptr; // Owned by the graph frame.
         Setup Dispatch{};
     };
 
     struct ReducePipeline
     {
         Rendering::ComputePipelineId Id{};
-        Rendering::DescriptorSetLayoutDesc Set0Layout{};
+        Rendering::DescriptorSetDesc Set0{{}, "SDSM_DepthReduce.Set0", true};
         std::unique_ptr<Rendering::ShaderMeta> Meta;
     };
 
@@ -128,10 +132,8 @@ class ShadowReceiverReduce
                              ReducePipeline& out);
     bool IsElided(ViewDeclare& d, const ShadowMapRenderFeature& feature,
                   const Rendering::CameraData& camera, uint32_t width, uint32_t height);
-    void DeclareLate(Rendering::RenderGraph::RGFrame& frame, ShadowMapRenderFeature& feature,
-                     const Request& request) const;
-    void Record(Rendering::RenderGraph::RGContext& ctx, ShadowMapRenderFeature& feature,
-                const Request& request, Rendering::BufferHandle slot,
+    void DeclareLate(Rendering::RenderGraph::RGFrame& frame, const Request& request) const;
+    void Record(Rendering::RenderGraph::RGContext& ctx, const Request& request, Rendering::BufferHandle slot,
                 Rendering::BufferHandle params, uint64_t paramsOffset) const;
     // Erases the released view's elision gate (ViewRegistry::RegisterViewReleased).
     void ReleaseView(Rendering::ViewId view);

@@ -23,7 +23,7 @@
 #include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/ShadowCasterChangeStage.h"
-#include "Engine/Rendering/WindVolumeResolver.h"
+#include "EZTreeECS/EZTreeWind.h"
 #include "Engine/Rendering/WorldDrawTypes.h"
 #include "Mathematics/Interpolation.h"
 #include "Mathematics/Vector3.h"
@@ -217,27 +217,13 @@ void ApplyRuntimeWindProperties(MaterialDocument& doc,
                                 const EZTree::TreeOptions& options,
                                 const Components::LocalBounds* bounds,
                                 float strengthScale,
-                                const Engine::Renderer::ResolvedWind& wind)
+                                const Mathematics::Vector3& wind)
 {
     doc.vertexModifier = "VertexModifiers/ez_tree_wind.glsl";
 
-    const float windHeight = bounds
-        ? std::max(0.25f, bounds->Box.halfExtents.y * 2.0f)
-        : 20.0f;
-    const float windBaseY = bounds
-        ? (bounds->Box.center.y - bounds->Box.halfExtents.y)
-        : 0.0f;
-
-    doc.properties["windStrength"] = std::vector<float>{
-        wind.VelocityX * strengthScale,
-        wind.VelocityY * strengthScale,
-        wind.VelocityZ * strengthScale,
-        options.wind.enabled ? 1.0f : 0.0f};
-    doc.properties["windParams"] = std::vector<float>{
-        std::max(wind.GustFrequency, 0.0f),
-        std::max(0.001f, wind.GustScale),
-        windHeight,
-        windBaseY};
+    const auto parameters = MakeTreeWindParameters(wind, options.wind, bounds, strengthScale);
+    doc.properties["windStrength"] = std::vector<float>(parameters.Strength.v, parameters.Strength.v + 4);
+    doc.properties["windParams"] = std::vector<float>(parameters.Params.v, parameters.Params.v + 4);
 }
 
 void SetVectorIfChanged(Engine::Renderer::Material& material,
@@ -272,32 +258,15 @@ void ApplyRuntimeWindToMaterial(Engine::Renderer::RenderServices& renderServices
                                 const EZTree::TreeOptions& options,
                                 const Components::LocalBounds* bounds,
                                 float strengthScale,
-                                const Engine::Renderer::ResolvedWind& wind)
+                                const Mathematics::Vector3& wind)
 {
     auto* material = renderServices.Materials().Registry().Find(materialGuid);
     if (!material)
         return;
 
-    const float windHeight = bounds
-        ? std::max(0.25f, bounds->Box.halfExtents.y * 2.0f)
-        : 20.0f;
-    const float windBaseY = bounds
-        ? (bounds->Box.center.y - bounds->Box.halfExtents.y)
-        : 0.0f;
-
-    const Mathematics::Vector4 windStrength(
-        wind.VelocityX * strengthScale,
-        wind.VelocityY * strengthScale,
-        wind.VelocityZ * strengthScale,
-        options.wind.enabled ? 1.0f : 0.0f);
-    const Mathematics::Vector4 windParams(
-        std::max(wind.GustFrequency, 0.0f),
-        std::max(0.001f, wind.GustScale),
-        windHeight,
-        windBaseY);
-
-    SetVectorIfChanged(*material, HashStringId("windStrength"), windStrength.v, 4);
-    SetVectorIfChanged(*material, HashStringId("windParams"), windParams.v, 4);
+    const auto parameters = MakeTreeWindParameters(wind, options.wind, bounds, strengthScale);
+    SetVectorIfChanged(*material, HashStringId("windStrength"), parameters.Strength.v, 4);
+    SetVectorIfChanged(*material, HashStringId("windParams"), parameters.Params.v, 4);
 }
 
 void PreloadMaterialDocumentTextures(Engine::Renderer::RenderServices& renderServices,
@@ -315,7 +284,7 @@ void PreloadMaterialDocumentTextures(Engine::Renderer::RenderServices& renderSer
 
 MaterialDocument BuildRuntimeBarkMaterialDocument(const EZTree::TreeOptions& options,
                                                   const Components::LocalBounds* bounds,
-                                                  const Engine::Renderer::ResolvedWind& wind,
+                                                  const Mathematics::Vector3& wind,
                                                   AssetRequestState& outAuthoredMaterial)
 {
     MaterialDocument doc{};
@@ -373,7 +342,7 @@ MaterialDocument BuildRuntimeBarkMaterialDocument(const EZTree::TreeOptions& opt
 
 MaterialDocument BuildRuntimeLeafMaterialDocument(const EZTree::TreeOptions& options,
                                                   const Components::LocalBounds* bounds,
-                                                  const Engine::Renderer::ResolvedWind& wind,
+                                                  const Mathematics::Vector3& wind,
                                                   AssetRequestState& outAuthoredMaterial)
 {
     MaterialDocument doc{};
@@ -505,7 +474,7 @@ AssetRequestState ResolveBarkMaterial(Engine::Renderer::RenderServices& renderSe
                                       ECS::EntityHandle entity,
                                       const EZTree::TreeOptions& options,
                                       const Components::LocalBounds* bounds,
-                                      const Engine::Renderer::ResolvedWind& wind)
+                                      const Mathematics::Vector3& wind)
 {
     const GUID runtimeGuid = RuntimeMaterialGuidFromComponent(worldId, entity);
     AssetRequestState authoredMaterial = AssetRequestState::CannotLoad;
@@ -528,7 +497,7 @@ AssetRequestState ResolveLeafMaterial(Engine::Renderer::RenderServices& renderSe
                                       ECS::EntityHandle entity,
                                       const EZTree::TreeOptions& options,
                                       const Components::LocalBounds* bounds,
-                                      const Engine::Renderer::ResolvedWind& wind)
+                                      const Mathematics::Vector3& wind)
 {
     const GUID runtimeGuid = RuntimeLeafMaterialGuidFromComponent(worldId, entity);
     AssetRequestState authoredMaterial = AssetRequestState::CannotLoad;
@@ -557,53 +526,13 @@ AssetRequestState ResolveTrellisMaterial(Engine::Renderer::RenderServices& rende
     return authoredMaterial;
 }
 
-Engine::Renderer::ResolvedWind BuildBaseWindWorld(const EZTree::TreeOptions& options,
-                                                   const Components::WorldTransform& worldTransform)
-{
-    Engine::Renderer::ResolvedWind wind{};
-    wind.GustFrequency = options.wind.frequency;
-    wind.GustScale = options.wind.scale;
-    if (!options.wind.enabled)
-        return wind;
-
-    const Mathematics::Matrix4x4 basis = worldTransform.ToMatrix4x4(Mathematics::Vector3{});
-    const Mathematics::Vector4 velocity = basis.Transform(Mathematics::Vector4(options.wind.strength, 0.0f));
-    wind.VelocityX = velocity.x;
-    wind.VelocityY = velocity.y;
-    wind.VelocityZ = velocity.z;
-    wind.Weight = 1.0f;
-    return wind;
-}
-
-Engine::Renderer::ResolvedWind WorldWindToLocal(const Engine::Renderer::ResolvedWind& worldWind,
-                                                 const Components::WorldTransform& worldTransform)
-{
-    const Mathematics::Matrix4x4 basis = worldTransform.ToMatrix4x4(Mathematics::Vector3{});
-    const Mathematics::Vector3 axisX =
-        Mathematics::Vector3(basis[0].x, basis[0].y, basis[0].z).NormalizeOrZero();
-    const Mathematics::Vector3 axisY =
-        Mathematics::Vector3(basis[1].x, basis[1].y, basis[1].z).NormalizeOrZero();
-    const Mathematics::Vector3 axisZ =
-        Mathematics::Vector3(basis[2].x, basis[2].y, basis[2].z).NormalizeOrZero();
-    const Mathematics::Vector3 worldVelocity(worldWind.VelocityX, worldWind.VelocityY, worldWind.VelocityZ);
-
-    Engine::Renderer::ResolvedWind localWind = worldWind;
-    localWind.VelocityX = Mathematics::Vector3::Dot(worldVelocity, axisX);
-    localWind.VelocityY = Mathematics::Vector3::Dot(worldVelocity, axisY);
-    localWind.VelocityZ = Mathematics::Vector3::Dot(worldVelocity, axisZ);
-    return localWind;
-}
-
 float EstimateWindBoundsInflation(const EZTree::TreeOptions& options,
-                                  const Engine::Renderer::ResolvedWind& localWind)
+                                  const Mathematics::Vector3& localWind)
 {
     if (!options.wind.enabled)
         return 0.0f;
 
-    const float windMagnitude = std::sqrt(
-        localWind.VelocityX * localWind.VelocityX +
-        localWind.VelocityY * localWind.VelocityY +
-        localWind.VelocityZ * localWind.VelocityZ);
+    const float windMagnitude = localWind.Length();
     if (windMagnitude <= 0.0001f)
         return 0.0f;
 
@@ -675,7 +604,7 @@ void SubmitPart(Engine::Renderer::RenderServices& renderServices,
         | (worldKey16 << 16);
     if (Engine::Renderer::MaterialDeformsVertices(*material))
         instance.flags |= Rendering::kInstanceFlagShadowDynamic;
-    if (mirrored && Rendering::MirroredWindingEnabled())
+    if (mirrored)
         instance.flags |= Rendering::kInstanceFlagMirrored;
     instance.lodBias = 0.0f;
     // The bounding center is local to the sector in sectorPacked; each reader composes it.
@@ -768,6 +697,7 @@ void EZTreeExtractionSystem::Update(ECS::World& world, float32 /*deltaTime*/)
     }
 
     const uint64 worldId = world.GetWorldId();
+    const auto windField = Engine::Renderer::WindField::Read(world);
     m_ChangedCasters.clear();
     service->DrainPendingCasterChanges(worldId, m_ChangedCasters);
     m_MadeBounds.clear();
@@ -779,7 +709,7 @@ void EZTreeExtractionSystem::Update(ECS::World& world, float32 /*deltaTime*/)
                 ECS::Optional<ECS::DisabledInHierarchy>,
                 ECS::Optional<ECS::ComponentDisabled<Components::EZTree>>>()
         .IncludeDisabled()
-        .Each([this, &world, worldId, service, regenerateEveryTree](
+        .Each([this, &world, worldId, service, regenerateEveryTree, &windField](
                   ECS::EntityHandle entity,
                   Components::EZTree& tree,
                   const ECS::Disabled* disabled,
@@ -869,13 +799,7 @@ void EZTreeExtractionSystem::Update(ECS::World& world, float32 /*deltaTime*/)
             if (!worldTransform || !bounds)
                 return;
 
-            Engine::Renderer::ResolvedWind worldWind = BuildBaseWindWorld(tree.Options, *worldTransform);
-            if (tree.Options.wind.enabled)
-            {
-                worldWind = Engine::Renderer::WindVolumeResolver::ResolveAt(world, worldTransform->GetPosition(),
-                                                                              worldWind);
-            }
-            const Engine::Renderer::ResolvedWind localWind = WorldWindToLocal(worldWind, *worldTransform);
+            const auto localWind = ResolveTreeWind(windField, tree.Options.wind, *worldTransform);
             const uint64 materialHash = hash;
             // A tree resolved while an authored material loaded resolves again once none loads.
             const bool authoredMaterialsSettled =

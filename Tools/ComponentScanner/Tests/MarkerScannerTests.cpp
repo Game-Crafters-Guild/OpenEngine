@@ -227,3 +227,19 @@ TEST(MarkerScanner, ReadsAMarkerBetweenVerticalTabsAndFormFeeds)
     ASSERT_TRUE(m.Writers.Contains(2));
     EXPECT_EQ("TransformHierarchySystem", *m.Writers.Find(2));
 }
+
+// A word is a marker only as a whole, and the text of a tooltip is text up to the end of its line.
+TEST(MarkerScanner, WarnsAboutAnUnknownWordAndGivesItNoEffect)
+{
+    std::vector<SourceWarning> warnings;
+    const MarkerLines m = MarkerScanner::Scan(Lines("a // @ge-tags\nb // @ge-hidden @ge-Hidden\nc // @ge-tooltip \"see @ge-hiden\"\n"
+                                                    "d // @ge-script @ge-any-thread\ne // about @ge-hiden"),
+                                              warnings);
+    EXPECT_TRUE(m.Tag.Empty());
+    EXPECT_TRUE(m.Hidden.Contains(2));
+    ASSERT_EQ(2u, warnings.size());
+    EXPECT_EQ(1, warnings[0].Line);
+    EXPECT_EQ("unknown marker '@ge-tags' has no effect. Fix: write '@ge-tag', or delete the word.", warnings[0].Message);
+    EXPECT_EQ(2, warnings[1].Line);
+    EXPECT_EQ("unknown marker '@ge-Hidden' has no effect. Fix: write '@ge-hidden', or delete the word.", warnings[1].Message);
+}

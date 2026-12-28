@@ -70,3 +70,16 @@ TEST(ParseJson, ANumberThatOverflowsIsQuotedBoundedWithItsPlace)
         << error.substr(0, kMostTestErrorBytes);
     EXPECT_TRUE(error.ends_with("... (100001 bytes)")) << error.substr(0, kMostTestErrorBytes);
 }
+
+// A comment is refused, or it is ignored and the place of a fault after it still counts its lines.
+TEST(ParseJson, ACommentIsIgnoredOnlyOnRequest)
+{
+    using GameEngine::Serialization::JsonComments;
+    nlohmann::json document;
+    std::string error;
+    EXPECT_FALSE(ParseJson("// a\n{ \"a\": 1 }", document, error));
+    EXPECT_TRUE(ParseJson("// a\n{ \"a\": 1 }", document, error, JsonComments::Ignored)) << error;
+    EXPECT_EQ(document, nlohmann::json({{"a", 1}}));
+    EXPECT_FALSE(ParseJson("/* a\n b */\n{ \"a\": }", document, error, JsonComments::Ignored));
+    EXPECT_TRUE(error.starts_with("parse error at line 3, column 8: ")) << error;
+}

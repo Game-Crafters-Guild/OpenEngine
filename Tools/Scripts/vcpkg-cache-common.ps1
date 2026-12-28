@@ -1,6 +1,5 @@
-# Shared helpers for the vcpkg binary-cache release scripts:
-# fetch-vcpkg-cache.ps1 (consumes the release) and refresh-vcpkg-cache.ps1
-# (produces it). Dot-source it; it defines functions and runs nothing.
+# Shared helpers of the scripts for the vcpkg binary cache, such as fetch-vcpkg-cache.ps1.
+# Dot-source it; it defines functions and runs nothing.
 
 function Get-VcpkgHostTriplet {
     $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
@@ -38,9 +37,7 @@ function Get-VcpkgCacheRepo {
     return $null
 }
 
-# Throws unless the GitHub CLI is installed and holds a usable login. Both
-# scripts talk to a release in a private repository, so neither can proceed
-# without one.
+# Throws unless the GitHub CLI is installed and logged in.
 function Assert-GitHubCli {
     if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
         throw "GitHub CLI (gh) not found. Install it and run 'gh auth login'."

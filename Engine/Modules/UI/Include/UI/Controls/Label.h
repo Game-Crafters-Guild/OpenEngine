@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 #include "UI/ITextMeasurable.h"
 #include "UI/UIElement.h"
 namespace GameEngine {
@@ -11,7 +12,8 @@ public:
 
     // Text API specific to Label
     const std::string& GetText() const { return m_Text; }
-    void SetText(const std::string& t);
+    // Takes a view, so a caller's unchanged text builds no string; the text is stored only when it changes.
+    void SetText(std::string_view t);
     // For frequently-updated debug/perf overlays where the label's Yoga layout box
     // is known to be stable (e.g. fixed width / absolute positioned), allow a
     // paint-only update that avoids triggering a Yoga relayout.

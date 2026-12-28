@@ -2,8 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 
 project(WindECS LANGUAGES CXX)
 
-# The scene wind in a world: the SceneWind component, the system that builds the frame's wind query, the
-# query's accessor and the script API.
+# Builds the Wind Volume field and exposes its script queries.
 add_library(WindECS OBJECT
     Source/SceneWindSystem.cpp
     Source/WindComponentInstantiations.cpp
@@ -40,6 +39,7 @@ if(BUILD_TESTING)
         Tests/SceneWindSystemTests.cpp
     )
     # Engine only: Wind and WindECS are OBJECT modules inside Engine.dll.
+    target_include_directories(WindECSTests PRIVATE ${CMAKE_SOURCE_DIR}/Engine/Tests)
     target_link_libraries(WindECSTests PRIVATE Engine GTest::gtest GTest::gtest_main)
     set_target_properties(WindECSTests PROPERTIES FOLDER "Engine/Tests")
     ge_set_output_tests(WindECSTests)

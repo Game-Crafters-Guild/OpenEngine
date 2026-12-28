@@ -11,6 +11,7 @@
 #include "UndoRedo/UndoRedoService.h"
 
 #include "Assets/AssetManager.h"
+#include "Assets/SourceAssetSaveFailure.h"
 #include "Assets/TerrainMaterialLibraryAsset.h"
 #include "Core/Engine.h"
 #include "UI/Controls/Button.h"
@@ -170,16 +171,20 @@ void AddTintRow(UIElement* parent, const CardContext& card, const TerrainMateria
         if (!current)
             return;
 
+        // The picker outlives the card: it keeps the library, and it paints only a swatch that is still there.
+        const AssetManager* assets = EngineCore::GetInstance().TryGetAssetManager();
+        const SharedPtr<Asset> kept = assets ? assets->GetAsset(card.Library->GetGUID()) : nullptr;
         ColorPickerCallbacks callbacks;
         // Live preview repaints the swatch only: extraction shades from a cached parse of the
         // file, so nothing reaches the terrain until the apply below writes and reloads it.
-        callbacks.onValueChanging = [swatchRaw](uint32_t argb, float) {
-            InspectorUI::StyleColorSwatch(swatchRaw, argb | 0xFF000000u);
+        callbacks.onValueChanging = [swatch = UIElement::MakeWeakRef(swatchRaw)](uint32_t argb, float) {
+            InspectorUI::StyleColorSwatch(swatch.Get(), argb | 0xFF000000u);
         };
-        callbacks.onApply = [card, slotId](uint32_t argb, float)
+        callbacks.onApply = [card, kept, slotId](uint32_t argb, float)
         {
-            ApplyTerrainMaterialTintFromPicker(card.Library, card.Undo, card.RequestRefresh,
-                                               slotId, argb);
+            auto* library = static_cast<TerrainMaterialLibraryAsset*>(Editor::FindAssetToEdit(*card.Library));
+            if (library)
+                ApplyTerrainMaterialTintFromPicker(library, card.Undo, card.RequestRefresh, slotId, argb);
         };
         callbacks.onCancel = [card] {
             if (card.RequestRefresh)

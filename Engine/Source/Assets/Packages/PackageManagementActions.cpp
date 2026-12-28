@@ -6,7 +6,10 @@
 #include "Assets/Packages/PackagesLockFile.h"
 #include "Assets/Packages/ProjectPackagesManifest.h"
 #include "AssetCore/PathNormalization.h"
+#include "Types/PathUtils.h"
 
+#include <algorithm>
+#include <optional>
 #include <system_error>
 
 namespace GameEngine
@@ -43,7 +46,7 @@ bool TryLoadPackageDirManifest(const fs::path& dir, PackageManifest& out, std::s
     std::error_code ec;
     if (!fs::exists(manifestFile, ec))
     {
-        outError = "no package.json at '" + dir.generic_string() + "'";
+        outError = "no package.json at '" + PathToUtf8(dir) + "'";
         return false;
     }
     return TryLoadPackageManifest(manifestFile, out, outError);
@@ -88,7 +91,13 @@ bool AddLocalPackageToProject(const fs::path& projectRoot,
         return false;
     }
 
-    const fs::path typed(raw);
+    const std::optional<fs::path> typedPath = PathFromUtf8IfValid(raw);
+    if (!typedPath)
+    {
+        outError = "the package path is not valid UTF-8 text";
+        return false;
+    }
+    const fs::path& typed = *typedPath;
     const fs::path packagesDir = PackagesDir(projectRoot);
     const fs::path resolvedDir =
         AssetPaths::NormalizeMountRoot(typed.is_absolute() ? typed : packagesDir / typed);
@@ -111,7 +120,7 @@ bool AddLocalPackageToProject(const fs::path& projectRoot,
     if (IsEmbeddedPackageDir(resolvedDir, packagesDir, pkgManifest.Name))
         spec = "embedded";
     else
-        spec = std::string(kManagementFileSpecPrefix) + typed.generic_string();
+        spec = std::string(kManagementFileSpecPrefix) + PathToUtf8(typed);
 
     if (!AddPackageToProjectManifest(ManifestFile(projectRoot), pkgManifest.Name, spec, outError))
         return false;
@@ -262,7 +271,7 @@ bool RelocatePackageInProject(const fs::path& projectRoot,
         return false;
     if (pkgManifest.Name != packageName)
     {
-        outError = "package.json at '" + resolvedDir.generic_string() + "' names '" +
+        outError = "package.json at '" + PathToUtf8(resolvedDir) + "' names '" +
                    pkgManifest.Name + "' — expected '" + packageName + "'; not relocated";
         return false;
     }
@@ -281,11 +290,11 @@ bool RelocatePackageInProject(const fs::path& projectRoot,
         const fs::path relToRoot =
             resolvedDir.lexically_relative(AssetPaths::NormalizeMountRoot(projectRoot));
         const bool insideProject =
-            !relToRoot.empty() && relToRoot.begin()->generic_string() != "..";
+            !relToRoot.empty() && *relToRoot.begin() != "..";
         const fs::path relToPackages = resolvedDir.lexically_relative(packagesDir);
         spec = std::string(kManagementFileSpecPrefix) +
-               (insideProject && !relToPackages.empty() ? relToPackages.generic_string()
-                                                        : resolvedDir.generic_string());
+               (insideProject && !relToPackages.empty() ? PathToUtf8(relToPackages)
+                                                        : PathToUtf8(resolvedDir));
     }
 
     return SetPackageSpecInProjectManifest(ManifestFile(projectRoot), packageName, spec, outError);
@@ -321,15 +330,22 @@ bool CheckGitPackageForUpdates(const fs::path& projectRoot,
     PackagesLock lock;
     std::string lockError;
     std::string lockedCommit;
+    std::string unreadReason;
     if (TryLoadPackagesLock(LockFile(projectRoot), lock, lockError))
     {
         const auto it = lock.Packages.find(packageName);
         if (it != lock.Packages.end())
             lockedCommit = it->second.Commit;
+        const auto unread = std::ranges::find(lock.Unread, packageName, &PackagesLockUnreadEntry::Name);
+        if (unread != lock.Unread.end())
+            unreadReason = unread->Reason;
     }
 
     const std::string remoteShort = remoteCommit.substr(0, 12);
-    if (lockedCommit.empty())
+    if (!unreadReason.empty())
+        outStatus = packageName + ": its lock entry cannot be read: " + unreadReason +
+                    " — next resolve fetches '" + parsed.Ref + "' (currently " + remoteShort + ")";
+    else if (lockedCommit.empty())
         outStatus = packageName + ": no lock pin yet — next resolve fetches '" + parsed.Ref +
                     "' (currently " + remoteShort + ")";
     else if (lockedCommit == remoteCommit)

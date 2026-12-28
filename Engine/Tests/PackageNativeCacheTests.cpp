@@ -3,7 +3,9 @@
 #include "FileSystem/ScopedFileLock.h"
 #include "JobSystem/JobChannel.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "TestEnvVar.h"
 #include "TestTempDir.h"
+#include "Types/PathUtils.h"
 #include <gtest/gtest.h>
 #include <chrono>
 #include <cstdlib>
@@ -70,10 +72,52 @@ bool RetainBehindABusyJob(const fs::path& entry, const fs::path& orphaned)
     return keptUntilTheChannelRan && !fs::exists(orphaned.parent_path());
 }
 
+fs::path LockFolder(const fs::path& entry)
+{
+    return entry.parent_path().parent_path() / ".locks" / entry.parent_path().filename();
+}
+
+// Holds a lock file exclusively on a pool thread for a moment, as a cleanup does. The constructor returns
+// once the lock is held.
+class LockHeldForAMoment
+{
+public:
+    explicit LockHeldForAMoment(const fs::path& lockFile)
+    {
+        std::future<bool> isHeld = m_Held.get_future();
+        m_Channel.Enqueue(
+            [this, lockFile]
+            {
+                FileSystem::ScopedFileLock lock(lockFile, FileSystem::ScopedFileLock::Mode::Exclusive, false);
+                m_Held.set_value(lock.IsLocked());
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            });
+        m_WasHeld = isHeld.get();
+    }
+    ~LockHeldForAMoment() { m_Pool.Shutdown(); }
+    bool WasHeld() const { return m_WasHeld; }
+
+private:
+    std::promise<bool> m_Held;
+    JobSystem::WorkStealingThreadPool m_Pool{1, 1};
+    JobSystem::JobChannel m_Channel{m_Pool, {.Name = "Package cache lock", .MaxRunning = 1}};
+    bool m_WasHeld = false;
+};
+
+// Retain the entry while another thread holds the lock of its scope for a moment.
+bool RetainWhileTheScopeIsHeld(const fs::path& entry)
+{
+    std::error_code error;
+    fs::create_directories(LockFolder(entry), error);
+    const LockHeldForAMoment sweep(LockFolder(entry) / "scope");
+    return sweep.WasHeld() && RetainEntries(entry, {}, {});
+}
+
 enum class ChildRun
 {
     RetainEntries,
     RetainBehindABusyJob,
+    RetainWhileTheScopeIsHeld,
 };
 }
 
@@ -111,8 +155,7 @@ protected:
     }
     static fs::path LockFile(const fs::path& entry)
     {
-        return entry.parent_path().parent_path() / ".locks" /
-               entry.parent_path().filename() / entry.filename();
+        return LockFolder(entry) / entry.filename();
     }
     void Populate(unsigned first, unsigned last, std::string_view package = kDefaultPackage)
     {
@@ -125,15 +168,18 @@ protected:
                                 fs::file_time_type::clock::now() - std::chrono::hours(100 - generation));
         }
     }
-    // Run RetainEntries (or RetainBehindABusyJob with first and orphan) in a new process with
-    // cacheRoot as the package cache. The first retain of that process queues the orphan sweep.
+    // Run RetainEntries (or RetainBehindABusyJob with first and orphan, or RetainWhileTheScopeIsHeld
+    // with first) in a new process with cacheRoot as the package cache. The first retain of that
+    // process queues the orphan sweep.
     static void RetainInChild(const fs::path& cacheRoot, const fs::path& first, const fs::path& orphan = {},
                               const fs::path& second = {}, ChildRun run = ChildRun::RetainEntries)
     {
 #if defined(_WIN32)
-        const wchar_t* filter = run == ChildRun::RetainEntries
-                                    ? L"--gtest_filter=PackageNativeCacheChild.DISABLED_RetainsEntries"
-                                    : L"--gtest_filter=PackageNativeCacheChild.DISABLED_RetainsBehindABusyJob";
+        const wchar_t* filter = L"--gtest_filter=PackageNativeCacheChild.DISABLED_RetainsEntries";
+        if (run == ChildRun::RetainBehindABusyJob)
+            filter = L"--gtest_filter=PackageNativeCacheChild.DISABLED_RetainsBehindABusyJob";
+        else if (run == ChildRun::RetainWhileTheScopeIsHeld)
+            filter = L"--gtest_filter=PackageNativeCacheChild.DISABLED_RetainsWhileTheScopeIsHeld";
         ASSERT_EQ(_putenv_s("GE_PACKAGE_CACHE_DIR", cacheRoot.string().c_str()), 0);
         ASSERT_EQ(_putenv_s("GE_PACKAGE_CACHE_TEST_FIRST", first.string().c_str()), 0);
         ASSERT_EQ(_putenv_s("GE_PACKAGE_CACHE_TEST_ORPHAN", orphan.string().c_str()), 0);
@@ -153,8 +199,13 @@ protected:
         ASSERT_GE(child, 0);
         if (child == 0)
         {
-            const bool retained = run == ChildRun::RetainEntries ? RetainEntries(first, orphan, second)
-                                                                 : RetainBehindABusyJob(first, orphan);
+            bool retained = false;
+            switch (run)
+            {
+            case ChildRun::RetainEntries: retained = RetainEntries(first, orphan, second); break;
+            case ChildRun::RetainBehindABusyJob: retained = RetainBehindABusyJob(first, orphan); break;
+            case ChildRun::RetainWhileTheScopeIsHeld: retained = RetainWhileTheScopeIsHeld(first); break;
+            }
             _exit(retained ? 0 : 1);
         }
         int status = 0;
@@ -189,6 +240,19 @@ TEST_F(PackageNativeCacheTest, DeepPackageCacheUsesShortIsolatedNativeRoot)
     EXPECT_NE(nativeRoot, PackageCacheDerivedNativeRoot(cacheRoot / "other", entryName, "engine"));
     EXPECT_NE(nativeRoot, PackageCacheDerivedNativeRoot(cacheRoot, "other-package", "engine"));
     EXPECT_NE(nativeRoot, PackageCacheDerivedNativeRoot(cacheRoot, entryName, "other-engine"));
+}
+
+// A user profile in a folder whose name holds a Greek and a Hebrew letter: the package cache lies under its
+// LOCALAPPDATA, and the native root of a package in that cache is derived.
+TEST_F(PackageNativeCacheTest, ALocalAppDataFolderWithLettersOutsideTheCodePageHoldsThePackageCache)
+{
+    const fs::path localAppData = m_Temporary.Path() / PathFromUtf8("\xCE\xA9\xD7\x90");
+    const Testing::ScopedEnvVar cacheOverride("GE_PACKAGE_CACHE_DIR", "");
+    const Testing::ScopedEnvVar local("LOCALAPPDATA", PathToUtf8(localAppData));
+
+    const fs::path cacheRoot = GlobalPackageCacheRoot();
+    EXPECT_EQ(PathToUtf8(cacheRoot), PathToUtf8(localAppData / "GameEngine" / "PackageCache"));
+    EXPECT_NO_THROW((void)PackageCacheDerivedNativeRoot(cacheRoot, "diversion-vcs@1.0.0-0123456789ab", "engine"));
 }
 #endif
 
@@ -275,6 +339,35 @@ TEST_F(PackageNativeCacheTest, OrphanSweepRunsOnTheMaintenanceChannel)
     EXPECT_FALSE(fs::exists(orphaned.parent_path()));
 }
 
+// The orphan sweep holds each scope's lock for a moment while the start leases the packages one by one.
+TEST_F(PackageNativeCacheTest, RetainWaitsForAScopeThatASweepHoldsForAMoment)
+{
+    const auto entry = Entry(1);
+    RetainInChild(m_Temporary.Path(), entry, {}, {}, ChildRun::RetainWhileTheScopeIsHeld);
+    EXPECT_TRUE(fs::exists(entry));
+}
+
+TEST_F(PackageNativeCacheTest, LeaseWaitsForAnEntryThatAnEvictorHoldsForAMoment)
+{
+    Populate(1, 1);
+    const LockHeldForAMoment evictor(LockFile(Entry(1)));
+    ASSERT_TRUE(evictor.WasHeld());
+    EXPECT_NE(Acquire(Entry(1)), nullptr);
+}
+
+TEST_F(PackageNativeCacheTest, LeaseGivesUpOnAScopeThatStaysHeld)
+{
+    Populate(1, 1);
+    const FileSystem::ScopedFileLock paused(LockFolder(Entry(1)) / "scope",
+                                            FileSystem::ScopedFileLock::Mode::Exclusive, false);
+    ASSERT_TRUE(paused.IsLocked());
+    const auto begin = std::chrono::steady_clock::now();
+    EXPECT_EQ(Acquire(Entry(1)), nullptr);
+    const auto elapsed = std::chrono::steady_clock::now() - begin;
+    EXPECT_GE(elapsed, std::chrono::milliseconds(900));
+    EXPECT_LT(elapsed, std::chrono::seconds(10));
+}
+
 TEST_F(PackageNativeCacheTest, RetainAfterTheFirstJobPrunesItsScope)
 {
     std::vector<std::unique_ptr<FileSystem::ScopedFileLock>> leases;
@@ -345,8 +438,8 @@ TEST_F(PackageNativeCacheTest, SamePrefixPackagesHaveIndependentRetentionBudgets
 {
     // Two entries sharing an eight-character prefix land in distinct scopes,
     // and pruning one scope never reaches into the other.
-    const std::string water = PackageScope("lunarsong-water@1.0.0-0123456789ab");
-    const std::string grass = PackageScope("lunarsong-grass@1.0.0-0123456789ab");
+    const std::string water = PackageScope("examples-water@1.0.0-0123456789ab");
+    const std::string grass = PackageScope("examples-grass@1.0.0-0123456789ab");
     ASSERT_NE(water, grass);
     Populate(1, 5, water);
     Populate(1, 5, grass);
@@ -510,5 +603,12 @@ TEST(PackageNativeCacheChild, DISABLED_RetainsBehindABusyJob)
     ASSERT_NE(entry, nullptr);
     ASSERT_NE(orphaned, nullptr);
     EXPECT_TRUE(RetainBehindABusyJob(entry, orphaned));
+}
+
+TEST(PackageNativeCacheChild, DISABLED_RetainsWhileTheScopeIsHeld)
+{
+    const char* entry = std::getenv("GE_PACKAGE_CACHE_TEST_FIRST");
+    ASSERT_NE(entry, nullptr);
+    EXPECT_TRUE(RetainWhileTheScopeIsHeld(entry));
 }
 #endif

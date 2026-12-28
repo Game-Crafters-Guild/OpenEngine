@@ -1,22 +1,28 @@
 #pragma once
 
+#include "AssetCore/GUID.h"
 #include "AssetCore/PathNormalization.h"
+#include "FileSystem/FileSystem.h"
 #include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
+#include <cstddef>
 #include <filesystem>
+#include <format>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <system_error>
 
 namespace GameEngine {
 
 // Identity key for a filesystem path, used to compare paths that reach the
-// asset browser in different spellings: registry asset paths are folded by
-// NormalizeForRegistryKey, while mount roots and file-watch events name a
-// directory or file in its on-disk case. Keying both sides through the
-// registry's own normalizer is what makes them meet — an unfolded comparison
-// silently never matches, and the browser stops reacting to file changes.
+// asset browser in different spellings: a mount root has the caller's letters,
+// while asset paths and file-watch events have the names of the disk. Keying
+// both sides through the registry's own normalizer is what makes them meet —
+// an unfolded comparison silently never matches, and the browser stops
+// reacting to file changes.
 //
 // Case folding applies on every platform: this key answers "same asset?", which
 // the registry defines case-insensitively everywhere, and the result is only
@@ -49,7 +55,7 @@ inline std::string AssetPathKey(const std::filesystem::path& path)
 }
 
 // The file name of `path` in UTF-8 as its folder on disk lists it, for a title; unlike the lexical functions here, this
-// reads the folder. A registry path arrives case-folded, while the asset browser shows the on-disk case.
+// reads the folder. It is for a path that a person or a script gave; the path of an asset has the names of the disk.
 // The name as given when the folder cannot be read or lists no name that equals it, ignoring case.
 inline std::string OnDiskFileName(const std::filesystem::path& path)
 {
@@ -75,6 +81,14 @@ inline std::string OnDiskFileName(const std::filesystem::path& path)
             return candidate;
     }
     return name;
+}
+
+// `total` file names for a sentence, of which `first` holds the first ones: "a, b and c", or "a, b and 3 more".
+inline std::string ListFileNames(std::span<const std::string> first, std::size_t total)
+{
+    if (total > first.size())
+        return std::format("{} and {} more", Join(first, ", "), total - first.size());
+    return Join(first, ", ", " and ");
 }
 
 // True when `item` sits directly inside `dir` — one level down, not `dir`
@@ -113,6 +127,14 @@ inline bool IsUnderAssetDir(const std::filesystem::path& dir,
     return IsUnderAssetDirKey(AssetPathKey(dir), AssetPathKey(descendant));
 }
 
+// `path` as the panels and the log show it: relative to the asset root when that is possible.
+inline std::string AssetDisplayPath(const std::filesystem::path& path, const std::filesystem::path& assetRoot)
+{
+    std::error_code error;
+    const std::filesystem::path relativePath = std::filesystem::relative(path, assetRoot, error);
+    return PathToNativeUtf8((error || relativePath.empty()) ? path : relativePath);
+}
+
 // Follow a browsed directory through a rename of itself or one of its
 // ancestors, returning where that directory now lives, or nullopt when the
 // rename did not move it. Lexical for a sharper reason than the above: once
@@ -141,6 +163,38 @@ inline std::optional<std::filesystem::path> RebaseRenamedAssetDir(
         tail = tail.empty() ? probe.filename() : probe.filename() / tail;
     }
     return std::nullopt;
+}
+
+// The first free path in the folder of `file` for a document that does not go into `file`: "<stem> (Recovered)<ext>",
+// then "<stem> (Recovered 2)<ext>", and a GUID when no number is free. A name that differs from another one only in
+// letter case is not free, because the asset registry, and most systems, take the two for one file.
+inline std::filesystem::path FreeRecoveredPath(const std::filesystem::path& file)
+{
+    const auto isTaken = [](const std::filesystem::path& candidate)
+    {
+        if (FileSystem::IsNameTaken(candidate))
+            return true;
+        std::error_code error;
+        const std::string name = PathToUtf8(candidate.filename());
+        std::filesystem::directory_iterator entry(candidate.parent_path(), error);
+        for (; !error && entry != std::filesystem::directory_iterator(); entry.increment(error))
+            if (EqualsIgnoreCase(PathToUtf8(entry->path().filename()), name))
+                return true;
+        return false;
+    };
+    const std::string stem = PathToUtf8(file.stem());
+    const std::string extension = PathToUtf8(file.extension());
+    // In a folder that the user may not search, no name is free.
+    constexpr int kLastNumber = 999;
+    for (int number = 1; number <= kLastNumber; ++number)
+    {
+        const std::string suffix = number == 1 ? std::string{} : " " + std::to_string(number);
+        std::filesystem::path candidate =
+            file.parent_path() / PathFromUtf8(stem + " (Recovered" + suffix + ")" + extension);
+        if (!isTaken(candidate))
+            return candidate;
+    }
+    return file.parent_path() / PathFromUtf8(stem + " (Recovered " + GUID::Generate().ToString() + ")" + extension);
 }
 
 } // namespace GameEngine

@@ -48,7 +48,6 @@ protected:
         if (SplineECS::SplineService::IsInitialized())
             SplineECS::SplineService::Shutdown();
         SplineECS::SplineService::Initialize();
-        SetGpuHeightBakeEnabledForTests(1);
 
         TiledTerrainConfig config{};
         config.Base = TerrainTests::GeneratedNoiseBase();
@@ -74,7 +73,6 @@ protected:
 
     void TearDown() override
     {
-        SetGpuHeightBakeEnabledForTests(-1);
         SplineECS::SplineService::Shutdown();
         TerrainService::Shutdown();
     }

@@ -24,7 +24,11 @@
 #define GE_IS_NAN(v) notEqual(v, v)
 #else
 #define GE_SHADOW_TAP(s, coords) texture(s, coords)
+#if defined(GE_MASK_BEFORE_LIGHTING)
+#define GE_TAP_LOD0(s, coords) textureLod(s, coords, 0.0)
+#else
 #define GE_TAP_LOD0(s, coords) texture(s, coords)
+#endif
 #define GE_DFDX(v) dFdx(v)
 #define GE_DFDY(v) dFdy(v)
 #define GE_ARRAY_IMAGE_SIZE(img, layers) imageSize(img)

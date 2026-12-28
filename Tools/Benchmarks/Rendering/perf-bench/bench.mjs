@@ -60,14 +60,13 @@ function parseArgs(argv) {
         // Static-only far-cascade lane (P0.3): no movers → no scene-AABB churn →
         // no empty-cascade-skip bimodality. Forces dynamic + skinned to 0.
         staticWarmup: false,
-        play: true, spawn: true, launch: false, keepEditor: false, merge: false, screenshot: null,
+        play: true, spawn: true, launch: false, keepEditor: false, screenshot: null,
         config: 'DebugFast', preset: 'vs2026-x64-local',
         editor: null,
         projectDir: 'bench-project',
         // A/B env flags read once at editor init and passed through to the
-        // launched editor process (never live-toggled). --merge is sugar for
-        // GE_COLOR_CLASS_MERGE=1; --env NAME[=VALUE] adds any GE_* flag
-        // (e.g. --env GE_EXTRACTION_FEED=0 to pin the full lane for A/B).
+        // launched editor process (never live-toggled). --env NAME[=VALUE] adds
+        // any GE_* flag.
         envFlags: {},
     };
     for (let i = 2; i < argv.length; ++i) {
@@ -83,7 +82,6 @@ function parseArgs(argv) {
         else if (k === '--walls') a.walls = Number(next());
         else if (k === '--transmissive') a.transmissive = Number(next());
         else if (k === '--children') a.children = Number(next());
-        else if (k === '--merge') { a.merge = true; a.envFlags.GE_COLOR_CLASS_MERGE = '1'; }
         else if (k === '--scatter-stats') { a.envFlags.GE_SCATTER_STATS = '1'; }
         else if (k === '--env') {
             const kv = next();
@@ -213,11 +211,8 @@ async function launchEditor(a, projDir) {
     // distinct editor process (flag ON vs OFF), never a live toggle. The
     // managed set is force-cleared unless this launch set it, so a stray
     // parent-shell flag can never leak into a lane (byte-identical OFF); any
-    // other --env entries pass through as-is. --merge is sugar for
-    // GE_COLOR_CLASS_MERGE=1 and keeps working.
-    const kManagedFlags = ['GE_COLOR_CLASS_MERGE', 'GE_PARALLEL_EXTRACTION', 'GE_PARALLEL_RECORD',
-                           'GE_PARALLEL_HIERARCHY', 'GE_TLAS_FEED', 'GE_HIER_PROFILE',
-                           'GE_EXTRACTION_FEED',
+    // other --env entries pass through as-is.
+    const kManagedFlags = ['GE_HIER_PROFILE',
                            // Present pacing must never contaminate CPU/GPU frame-time A/B runs.
                            // Opt in explicitly with --env GE_VSYNC=0 (or =1).
                            'GE_VSYNC',

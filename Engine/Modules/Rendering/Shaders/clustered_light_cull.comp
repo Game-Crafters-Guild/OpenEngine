@@ -4,17 +4,10 @@
 //
 // Shape: one workgroup per cluster (tileX, tileY, slice), 64 threads each.
 // Each workgroup cooperatively iterates the light list with stride 64.
-// Hits stage into LDS (atomic-counter slot + index array). Lane 0 writes
-// the per-cluster (firstIndex, count) entry; lanes then cooperatively copy
-// LDS indices into the cluster's fixed slot in the global index buffer.
-//
-// The global light list is sorted strongest-first on the CPU
-// (RenderServices::FinalizeWorldLights), so a smaller light index means a
-// stronger light. When a cluster's hits exceed the per-cluster cap, the
-// shortlist keeps the LOWEST indices (the strongest lights) deterministically
-// instead of whichever hits won the atomic race — this makes dense-cluster
-// overflow stable frame-to-frame (no flicker) and least-visible.
-//
+// Each set bit marks one packed light that intersects the cluster. Packed
+// order is strongest first. Walk the bits in that order so a full cluster
+// keeps the strongest lights even when more than 64 intersect it.
+
 // Per-cluster cap is fixed (no global atomic offset alloc); the cluster's
 // slot in LightIndexBuffer is at clusterId * maxLightsPerCluster. At 1080p
 // with 32x32 tiles, 24 Z slices, and a 32-light cap, total LightIndexBuffer
@@ -27,7 +20,7 @@
 // Directional lights are NOT in the cluster index list — they're shaded
 // out-of-band by the consumer via LightUBO. The cull producer filters
 // them out via LightUploadNode (see LightUploadNode.cpp), so the
-// LightBuffer.header.x light count here is point+spot only.
+// LightBuffer.header.x light count here is point, spot and area.
 
 // 64 threads per workgroup. One workgroup per cluster. Dispatch is
 // (tilesX, tilesY, depthSlices).
@@ -42,7 +35,7 @@ struct LightPacked
 
 layout(set = 0, binding = 4, std430) readonly buffer LightBufferBlock
 {
-    uvec4 header;        // x=non-directional light count (point + spot only after step 1)
+    uvec4 header;        // x=non-directional light count (point, spot and area)
     LightPacked lights[];
 } LightBuffer;
 
@@ -91,11 +84,12 @@ layout(set = 0, binding = 0, std430) buffer LightIndexBufferBlock
 
 // ----- LDS ------------------------------------------------------------------
 
-// Upper bound on per-cluster cap; real cap comes from ClusterParams. LDS array
-// is sized for the upper bound so the shader stays valid at any runtime cap.
-const uint kLdsMaxLights = 64u;
-shared uint sCount;
-shared uint sIndices[kLdsMaxLights];
+// LightUploadNode caps the packed list at kMaxClusteredLights (1024).
+// The summary has one bit per 32 lights so empty clusters need no scan.
+const uint kMaxLightsPerCluster = 64u;
+const uint kLightWords = 32u;
+shared uint sOccupied;
+shared uint sHits[kLightWords];
 
 // ----- Helpers --------------------------------------------------------------
 
@@ -114,14 +108,15 @@ void main()
     const uint clustersY   = gl_NumWorkGroups.y;
     const uint depthSlices = gl_NumWorkGroups.z;
 
-    const uint maxLightsPerCluster = min(max(ClusterParams.params0.w, 1u), kLdsMaxLights);
+    const uint maxLightsPerCluster = min(max(ClusterParams.params0.w, 1u), kMaxLightsPerCluster);
     const uint clusterId = tileX + tileY * clustersX + slice * (clustersX * clustersY);
     const uint clusterSlot = clusterId * maxLightsPerCluster;
 
-    // Init shared state.
+    if (lane < kLightWords)
+        sHits[lane] = 0u;
     if (lane == 0u)
     {
-        sCount = 0u;
+        sOccupied = 0u;
         // Lane 0 of cluster 0 writes the global header so the consumer
         // can read the grid dimensions out-of-band.
         if (clusterId == 0u)
@@ -217,9 +212,9 @@ void main()
     // --- Cooperative inner light loop ------------------------------------------
 
 #if defined(GE_COMPAT_PROFILE)
-    const uint lightCount = clusterActive ? LightBuffer.header.x : 0u;
+    const uint lightCount = clusterActive ? min(LightBuffer.header.x, kLightWords * 32u) : 0u;
 #else
-    const uint lightCount = LightBuffer.header.x;
+    const uint lightCount = min(LightBuffer.header.x, kLightWords * 32u);
 #endif
     for (uint i = lane; i < lightCount; i += 64u)
     {
@@ -281,57 +276,30 @@ void main()
         if (posV.z - radius > zSliceMax) continue;
         if (posV.z + radius < zSliceMin) continue;
 
-        // Hit: claim a slot in the LDS shortlist. Over-collect up to the LDS
-        // capacity (not just the per-cluster cap) so an overflowing cluster can
-        // keep the strongest lights deterministically below.
-        const uint slot = atomicAdd(sCount, 1u);
-        if (slot < kLdsMaxLights)
-        {
-            sIndices[slot] = i;
-        }
+        // Only the first hit in each word needs to mark the summary.
+        const uint word = i >> 5u;
+        if (atomicOr(sHits[word], 1u << (i & 31u)) == 0u)
+            atomicOr(sOccupied, 1u << word);
     }
     barrier();
 
-    // --- Output -----------------------------------------------------------------
-
-    const uint collected = min(sCount, kLdsMaxLights);
-    const uint count = min(collected, maxLightsPerCluster);
+    // Visit only occupied words. Each iteration removes the lowest index.
     if (lane == 0u)
     {
+        uint count = 0u;
+        uint words = sOccupied;
+        while (words != 0u && count < maxLightsPerCluster)
+        {
+            const uint word = uint(findLSB(words));
+            uint hits = sHits[word];
+            while (hits != 0u && count < maxLightsPerCluster)
+            {
+                LightIndexBuffer.indices[clusterSlot + count] = word * 32u + uint(findLSB(hits));
+                ++count;
+                hits &= hits - 1u;
+            }
+            words &= words - 1u;
+        }
         ClusterBuffer.clusters[clusterId] = uvec2(clusterSlot, count);
-    }
-
-    if (collected <= maxLightsPerCluster)
-    {
-        // Fast path (no overflow): flush the shortlist as-is. Byte-identical to
-        // the pre-sort behaviour — the consumer reads the per-cluster list
-        // order-independently.
-        for (uint i = lane; i < count; i += 64u)
-        {
-            LightIndexBuffer.indices[clusterSlot + i] = sIndices[i];
-        }
-        return;
-    }
-
-    // Overflow (dense cluster): keep the `count` LOWEST light indices. The
-    // global list is sorted strongest-first (contribution sort), so lowest
-    // index = strongest light. Shortlist indices are unique, so rank-by-index
-    // is a total order and the kept set is deterministic regardless of the
-    // atomic fill order — this is what kills dense-cluster flicker. Only runs
-    // when a cluster genuinely overflows its cap (rare), so the common path
-    // pays nothing.
-    for (uint j = lane; j < collected; j += 64u)
-    {
-        const uint idx = sIndices[j];
-        uint rank = 0u;
-        for (uint k = 0u; k < collected; ++k)
-        {
-            if (sIndices[k] < idx)
-                ++rank;
-        }
-        if (rank < count)
-        {
-            LightIndexBuffer.indices[clusterSlot + rank] = idx;
-        }
     }
 }

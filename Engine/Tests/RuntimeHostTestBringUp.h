@@ -27,7 +27,8 @@ constexpr int kMostSkippedFramesInARow = 30;
 // `root`, with its assets in "Assets" and a 64 x 64 window.
 ApplicationConfig ConfigureRuntimeHostTestEngine(const char* name, const std::filesystem::path& root);
 
-// The host `title` that loads `renderPipeline` in a 64 x 64 window that does not take the focus, with VSync off.
+// The host `title` that loads `renderPipeline` in a 64 x 64 window right of every monitor (y 0) that does not take
+// the focus, with VSync off. Call it before the engine starts: the monitor query starts and stops the window system.
 RuntimeHostDesc MakeRuntimeHostTestDesc(const char* title, std::string renderPipeline);
 
 // After Application::Initialize: resolves shader packages in the build folder, waits for the project's startup scan

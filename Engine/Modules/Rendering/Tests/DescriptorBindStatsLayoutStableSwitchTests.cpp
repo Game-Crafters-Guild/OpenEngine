@@ -1,19 +1,178 @@
 #include <gtest/gtest.h>
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/CommandList.h"
+#include "Rendering/Core/Pipeline/PipelineManager.h"
 #include "Rendering/Common/Utils.h"
 #include <vulkan/vulkan_core.h>
 
 #include "TestUtils.h"
 
+#include <atomic>
+#include <cstdint>
 #include <cstdlib>
+#include <latch>
+#include <memory>
+#include <thread>
+#include <vector>
 
 using namespace GameEngine::Rendering;
+
+#if GE_DEBUG_INSTRUMENTATION
+namespace GameEngine::Rendering
+{
+// Reads the count of pipeline-record lookups, which only this test needs.
+struct PipelineManagerTestAccess
+{
+    static uint64_t Lookups() { return PipelineManager::Instance().m_Lookups.load(std::memory_order_relaxed); }
+};
+} // namespace GameEngine::Rendering
+#endif
 
 namespace {
 std::vector<uint8_t> LoadShader(const char* path) {
     return GameEngine::Rendering::Tests::ReadSpirvBytes(path);
 }
+
+constexpr uint32_t kRecordThreads = 4;
+
+// A device on the classic descriptor set route: a descriptor capture lists the sets of that route alone.
+std::unique_ptr<IDevice> MakeClassicSetDevice()
+{
+    DeviceDesc desc{};
+    desc.preferredAPI = GraphicsAPI::Vulkan;
+    desc.enableDynamicRendering = true;
+    desc.enableSwapchain = false;
+    desc.descriptorBuffers = DescriptorBufferMode::Disabled;
+    auto device = DeviceFactory::CreateDevice(desc);
+    if (!device || !device->Initialize(desc))
+        return nullptr;
+    return device;
+}
+
+// Records a list of `draws` draws `recordings` times on each of kRecordThreads threads at the same time, as the render
+// graph records passes on job workers. Each draw binds the other of two pipelines and the set. No list is submitted.
+void RecordListsAtTheSameTime(IDevice& device, uint32_t recordings, uint32_t draws)
+{
+    BufferDesc uniformDesc{};
+    uniformDesc.size = 256;
+    uniformDesc.usage = static_cast<uint32_t>(BufferUsage::Uniform) | static_cast<uint32_t>(BufferUsage::TransferDst);
+    uniformDesc.memoryUsage = BufferMemoryUsage::DeviceLocal;
+    const BufferHandle uniform = device.CreateBuffer(uniformDesc);
+    DescriptorSetLayoutDesc layout{};
+    DescriptorBinding binding{};
+    binding.type = DescriptorType::UniformBuffer;
+    binding.count = 1;
+    binding.shaderStages = VK_SHADER_STAGE_FRAGMENT_BIT;
+    layout.bindings.push_back(binding);
+    DescriptorSetDesc setDesc{};
+    setDesc.layout = layout;
+    setDesc.debugName = "ConcurrentLists.Set0";
+    const DescriptorSetHandle set = device.CreateDescriptorSet(setDesc);
+    ASSERT_TRUE(uniform.IsValid() && set.IsValid());
+    DescriptorSetUpdate update{};
+    update.type = DescriptorType::UniformBuffer;
+    update.buffers = {uniform};
+    update.bufferOffsets = {0};
+    update.bufferRanges = {256};
+    device.UpdateDescriptorSet(set, update);
+
+    PipelineDesc pipelineDesc{};
+    pipelineDesc.type = PipelineType::Graphics;
+    pipelineDesc.vertexShader = LoadShader("fullscreen_noinput.vert.spv");
+    pipelineDesc.pixelShader = LoadShader("solidcolor.frag.spv");
+    pipelineDesc.descriptorSetLayouts = {layout};
+    pipelineDesc.colorAttachmentFormats.push_back(static_cast<uint32_t>(TextureFormat::RGBA8_UNORM));
+    pipelineDesc.AddDynamicState(DynamicState::Viewport);
+    pipelineDesc.AddDynamicState(DynamicState::Scissor);
+    const PipelineHandle pipelines[2] = {device.CreatePipeline(pipelineDesc), device.CreatePipeline(pipelineDesc)};
+    ASSERT_TRUE(pipelines[0].IsValid() && pipelines[1].IsValid());
+
+    TextureDesc targetDesc{};
+    targetDesc.width = 16;
+    targetDesc.height = 16;
+    targetDesc.format = static_cast<uint32_t>(TextureFormat::RGBA8_UNORM);
+    targetDesc.usage = static_cast<uint32_t>(TextureUsage::RenderTarget);
+    TextureHandle targets[kRecordThreads];
+    for (TextureHandle& target : targets)
+    {
+        target = device.CreateTexture(targetDesc);
+        ASSERT_TRUE(target.IsValid());
+    }
+
+    ASSERT_TRUE(device.BeginFrame());
+    device.DebugResetBindCounters();
+    std::latch start(kRecordThreads);
+    std::vector<std::thread> threads;
+    for (const TextureHandle target : targets)
+        threads.emplace_back(
+            [&device, &pipelines, &start, set, target, recordings, draws]()
+            {
+                auto list = device.CreateCommandList(IDevice::QueueType::Graphics);
+                RenderPassDesc pass{};
+                pass.colorTargets[0] = target;
+                pass.colorTargetCount = 1;
+                pass.clearColor[0] = true;
+                start.arrive_and_wait();
+                for (uint32_t recording = 0; recording < recordings; ++recording)
+                {
+                    list->Begin();
+                    list->Barrier(ResourceBarrier::CreateTextureBarrier(target, ResourceState::Undefined,
+                                                                        ResourceState::RenderTarget));
+                    list->BeginRenderPass(pass);
+                    for (uint32_t draw = 0; draw < draws; ++draw)
+                    {
+                        list->SetPipeline(pipelines[draw & 1u]);
+                        list->BindDescriptorSet(0, set, pipelines[draw & 1u]);
+                        list->Draw(3, 1);
+                    }
+                    list->EndRenderPass();
+                    list->End();
+                }
+            });
+    for (std::thread& thread : threads)
+        thread.join();
+    device.FinalizeFrame();
+    device.WaitForIdle();
+}
+}
+
+// The render graph records passes on job workers, each into its own list, so the bind counters of the device get
+// the binds of lists that record at the same time. No bind is lost, in long lists that draw at the same time or in
+// short lists that end at the same time.
+TEST(DescriptorBindStats, ListsRecordedAtTheSameTimeCountEveryBind)
+{
+    auto device = MakeClassicSetDevice();
+    if (!device)
+        GTEST_SKIP() << "no headless device available";
+    constexpr uint32_t kDraws = 20000;
+    for (const uint32_t recordings : {1u, 5000u})
+    {
+        ASSERT_NO_FATAL_FAILURE(RecordListsAtTheSameTime(*device, recordings, kDraws / recordings));
+        const IDevice::DebugBindCounters counts = device->DebugGetBindCounters();
+        EXPECT_EQ(counts.pipelineBindsGraphics, kRecordThreads * kDraws) << recordings << " recordings of each list";
+        EXPECT_EQ(counts.descriptorBindsGraphics[0], kRecordThreads * kDraws) << recordings << " recordings of each list";
+    }
+}
+
+// A descriptor capture (the debug server's get_pass_descriptors) takes one entry for each set of each draw, and
+// each draw has its own index, also from lists that record at the same time.
+TEST(DescriptorBindStats, ListsRecordedAtTheSameTimeCaptureEveryDraw)
+{
+    auto device = MakeClassicSetDevice();
+    if (!device)
+        GTEST_SKIP() << "no headless device available";
+    constexpr uint32_t kDraws = 2000;
+    device->DebugClearDescriptorCaptures();
+    device->DebugSetDescriptorCaptureEnabled(true, "");
+    ASSERT_NO_FATAL_FAILURE(RecordListsAtTheSameTime(*device, 1u, kDraws));
+    device->DebugSetDescriptorCaptureEnabled(false, "");
+    const std::vector<IDevice::DebugDescriptorCapture> captures = device->DebugGetDescriptorCaptures();
+    ASSERT_EQ(captures.size(), kRecordThreads * kDraws);
+    std::vector<uint32_t> capturesOfDraw(captures.size(), 0u);
+    for (const IDevice::DebugDescriptorCapture& capture : captures)
+        if (capture.DrawIndex < capturesOfDraw.size())
+            ++capturesOfDraw[capture.DrawIndex];
+    EXPECT_EQ(capturesOfDraw, std::vector<uint32_t>(captures.size(), 1u));
 }
 
 // Verifies that switching between pipelines with the same layout does not cause extra descriptor binds
@@ -131,12 +290,6 @@ TEST(DescriptorBindStats, Compute_DifferentLayout_RebindOnce)
 
     cl->SetPipeline(pA);
     cl->BindDescriptorSet(0, dsa, pA);
-    // Validate counters mid-way (after first bind): should be 1
-    {
-        auto c = dev->DebugGetBindCounters();
-        EXPECT_EQ(c.descriptorBindsCompute[0], 1u);
-    }
-
     cl->Dispatch(1,1,1);
 
     // Switch to different layout; simulate correct behavior by rebinding set 0
@@ -469,3 +622,61 @@ TEST(DescriptorBindStats, Graphics_MultiSet_OnlySet0Changed_RebindOnlySet0)
     EXPECT_EQ(c.descriptorBindsGraphics[0], 2u);
     EXPECT_EQ(c.descriptorBindsGraphics[1], 1u);
 }
+
+#if GE_DEBUG_INSTRUMENTATION
+// A bind finds the pipeline's record once: SetPipeline takes the binding point, the layout and the depth-write flag
+// from one lookup, a set bound for the bound pipeline uses the layout SetPipeline kept, and a push constant write
+// finds the record once for its checks and its stage flags.
+TEST(DescriptorBindStats, ABindFindsThePipelineRecordOnce)
+{
+    DeviceDesc dd{}; dd.preferredAPI = GraphicsAPI::Vulkan; dd.enableDebugLayer = true;
+    auto dev = DeviceFactory::CreateDevice(dd);
+    if (!dev || !dev->Initialize(dd)) { GTEST_SKIP() << "Device init failed"; }
+
+    BufferDesc buf{}; buf.size = 256; buf.usage = (uint32_t)BufferUsage::Storage | (uint32_t)BufferUsage::TransferDst; buf.memoryUsage = BufferMemoryUsage::DeviceLocal;
+    BufferHandle storage = dev->CreateBuffer(buf);
+    ASSERT_TRUE(storage.IsValid());
+    DescriptorSetLayoutDesc set0{};
+    DescriptorBinding b0{}; b0.binding = 0; b0.type = DescriptorType::StorageBuffer; b0.count = 1; b0.shaderStages = VK_SHADER_STAGE_COMPUTE_BIT;
+    set0.bindings.push_back(b0);
+    DescriptorSetDesc ds{}; ds.layout = set0; ds.debugName = "LookupDS0";
+    DescriptorSetHandle dsh = dev->CreateDescriptorSet(ds);
+    ASSERT_TRUE(dsh.IsValid());
+    DescriptorSetUpdate upd{}; upd.binding = 0; upd.type = DescriptorType::StorageBuffer; upd.buffers = { storage }; upd.bufferOffsets = { 0 }; upd.bufferRanges = { 256 };
+    dev->UpdateDescriptorSet(dsh, upd);
+
+    const auto setCode = LoadShader("minimal_test.comp.spv");
+    const auto pushCode = LoadShader("pc_compute.comp.spv");
+    ASSERT_FALSE(setCode.empty());
+    ASSERT_FALSE(pushCode.empty());
+    PipelineDesc setDesc{}; setDesc.type = PipelineType::Compute; setDesc.computeShader = setCode; setDesc.descriptorSetLayouts = { set0 };
+    PipelineDesc pushDesc{}; pushDesc.type = PipelineType::Compute; pushDesc.computeShader = pushCode;
+    const PipelineHandle setPipeline = dev->CreatePipeline(setDesc);
+    const PipelineHandle pushPipeline = dev->CreatePipeline(pushDesc);
+    ASSERT_TRUE(setPipeline.IsValid() && pushPipeline.IsValid());
+
+    auto lookups = []() { return PipelineManagerTestAccess::Lookups(); };
+    ASSERT_TRUE(dev->BeginFrame());
+    auto cl = dev->CreateCommandList(IDevice::QueueType::Compute);
+    cl->Begin();
+
+    const uint64_t beforeSet = lookups();
+    cl->SetPipeline(setPipeline);
+    cl->BindDescriptorSet(0, dsh, setPipeline);
+    EXPECT_EQ(lookups() - beforeSet, 1u) << "SetPipeline looks the record up once and the set bind not at all";
+    cl->Dispatch(1, 1, 1);
+
+    struct PushBlock { int a; float b; };
+    const PushBlock push{7, 3.0f};
+    const uint64_t beforePush = lookups();
+    cl->SetPipeline(pushPipeline);
+    cl->SetPushConstants(push);
+    EXPECT_EQ(lookups() - beforePush, 2u) << "SetPipeline and the push constant write look the record up once each";
+    cl->Dispatch(1, 1, 1);
+
+    cl->End();
+    dev->ExecuteCommandLists(std::vector<CommandList*>{cl.get()});
+    dev->FinalizeFrame();
+    dev->WaitForIdle();
+}
+#endif

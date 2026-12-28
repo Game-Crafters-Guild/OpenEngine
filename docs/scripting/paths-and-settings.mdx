@@ -46,6 +46,7 @@ Key functions:
 - `StandardPaths::GameSavesRoot(appName)`
 
 Notes:
+- `appName` is UTF-8 text, such as the game name in `game.config`. A name that is not valid UTF-8 gives the folder `App`.
 - `appName` is sanitized via `ApplicationPaths::SanitizeForFolderName()` to remain filesystem-safe.
 - Windows save-games use the common convention:
   - `<Documents>/My Games/<AppName>`
@@ -67,7 +68,7 @@ Files:
 
 ### Editor global paths
 `EditorGlobalPaths` includes:
-- `userDataRoot`, `userCacheRoot`, `userLogsRoot`
+- `userDataRoot`, `userCacheRoot`, `userLogsRoot`, `crashDumpsRoot`
 - `installAssetsRoot`, `userAssetsRoot`
 - `preferencesFile`, `projectsRoot`, `defaultProjectRoot`
 
@@ -90,6 +91,7 @@ Files:
 - Loads existing settings files (or initializes empty settings when missing)
 - Saves **atomically** (temp file + rename) to reduce corruption risk
 - Ensures a `schemaVersion` field exists
+- Never writes a file with merge markers, or one that is not JSON: the changes wait in memory until you repair the file
 
 Convenience constructors:
 - `OpenEditorPreferences()` → `<EditorUserDataRoot>/Preferences.json`
@@ -105,8 +107,14 @@ Convenience constructors:
 
 The Player never writes inside its install directory or app bundle, so a signed
 macOS bundle stays valid after the game runs. Its writable files sit in per-user
-directories named after the game: the `gameName` in `game.config`, or `My Game`
-when the configuration is missing, unreadable, or names none.
+directories named after the game: the `gameName` in `game.config`, or the game
+name of the project in a [development run](../getting-started/running-headless.mdx#settings-in-a-development-run)
+with no `game.config`. The name is `My Game` when there is neither, or when
+`game.config` is unreadable or names none.
+
+The files that the game ships, such as its data tables, are not writable files.
+An exported game holds them in its packed file, which the system's file calls do
+not see: read them with the [game content files](game-content-files.mdx) calls.
 
 **Log.** Each run writes `game-<process id>.log` under
 `StandardPaths::UserLogsRoot(gameName)`, so two copies of a game running at once
@@ -122,9 +130,28 @@ The log records its own path at startup. Problems found while reading
 `game.config` are in the log too, even though the file opens only after the
 configuration is read.
 
+**Pipeline cache.** The Vulkan render device keeps the pipelines that the GPU
+driver compiled in `vulkan_pipeline_cache.bin` under
+`StandardPaths::UserCacheRoot(gameName)/PipelineCache`, so each game starts from
+its own cache. Only the Vulkan render device keeps this file: the Metal render
+device on macOS keeps no pipeline cache file.
+
+| Platform | Pipeline cache directory |
+|---|---|
+| Windows | `%LOCALAPPDATA%/<GameName>/PipelineCache` |
+| Linux | `$XDG_CACHE_HOME/<GameName>/PipelineCache` (`~/.cache/<GameName>/PipelineCache` when `XDG_CACHE_HOME` is unset) |
+| macOS | None (Metal) |
+
+The file is written when a `Single` scene load is revealed and when the game exits, so a
+game that crashes after its first load keeps the pipelines of that load. A load that
+built no new pipeline writes nothing. When the cache passes 256 MiB, the write
+removes the file, and the next start builds its pipelines again. A file that
+another GPU or another driver version wrote is not used: the start builds its
+pipelines again, and the next save writes the new file over it. At the start, the log
+says whether the cache starts from the file, and when it does not, why.
+
 **Texture bakes in a packaged game.** The export bakes textures into the game's
-content (`Tex/` beside the game's assets, and `Packages/<alias>/Tex/` for each
-package), and the packaged game reads them from there. It never cooks a texture
+content, and the packaged game reads them from there. It never cooks a texture
 and writes no asset cache of its own.
 
 **Derived data where the engine cooks.** The Editor and a Player run from a

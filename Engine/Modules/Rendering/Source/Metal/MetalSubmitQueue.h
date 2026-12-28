@@ -46,8 +46,9 @@ class MetalSubmitQueue
     void Stop();
     // Test only: the next timeline submit does not encode its GPU signal, as a buffer that ends in error.
     void SkipNextTimelineSignalForTesting();
-    // Takes ownership of the submit's retained references.
-    void Enqueue(Submit&& submit);
+    // Takes ownership of the submit's retained references and returns its assigned
+    // timeline value (0 when the submit does not advance the timeline).
+    uint64_t Enqueue(Submit&& submit);
     // Blocks until every queued submit has been committed.
     void Flush();
     // The timeline value of the newest enqueued submit. It is kept across Stop and Start.

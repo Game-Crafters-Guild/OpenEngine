@@ -125,7 +125,8 @@ public:
     void SetTimeRate(float32 oceanSecondsPerWorldSecond);
     /// With no ocean, Submit also runs Update, which gives ProviderUnavailable. A first submit queues a GPU request.
     /// A later one queues only when the larger of its last two submit intervals reaches the round trip that the GPU
-    /// queue predicts. With no new GPU result, Auto reads the fallback; GPU Queries copies the last one with NotReady.
+    /// queue predicts. With no new GPU result, Auto reads the fallback; GPU Queries copies the last one with NotReady,
+    /// until seven later submits have no result.
     OceanCollisionQueryHandle Submit(const OceanCollisionQueryDesc& query) override;
     OceanQueryStatus GetStatus(OceanCollisionQueryHandle handle) const override;
     bool CopyResults(OceanCollisionQueryHandle handle,

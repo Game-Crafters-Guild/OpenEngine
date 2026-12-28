@@ -5,8 +5,8 @@
 # directly: no Player executable, no window, no device.
 
 if(BUILD_TESTING)
+    find_package(nlohmann_json CONFIG REQUIRED)
     if(ENABLE_SCRIPTING AND TARGET Player)
-        find_package(nlohmann_json CONFIG REQUIRED)
         add_executable(PlayerManagedExitTests PlayerManagedExitTests.cpp)
         target_include_directories(PlayerManagedExitTests PRIVATE
             ${CMAKE_SOURCE_DIR}/Engine/Tests ${CMAKE_SOURCE_DIR}/Tests)
@@ -43,12 +43,17 @@ if(BUILD_TESTING)
         target_include_directories(MacBundleAssemblerTests PRIVATE ${CMAKE_SOURCE_DIR}/Tests)
         target_compile_features(MacBundleAssemblerTests PRIVATE cxx_std_20)
         target_link_libraries(MacBundleAssemblerTests PRIVATE Engine GTest::gtest_main)
-        add_dependencies(MacBundleAssemblerTests MacBundleFixtureDylib MacBundleUniversalFixtureDylib)
+        # StageTestAssets supplies the engine shaders that a whole export copies.
+        add_dependencies(MacBundleAssemblerTests MacBundleFixtureDylib MacBundleUniversalFixtureDylib StageTestAssets)
         target_compile_definitions(MacBundleAssemblerTests PRIVATE
             GE_MAC_BUNDLE_FIXTURE_DYLIB="$<TARGET_FILE:MacBundleFixtureDylib>"
             GE_MAC_BUNDLE_UNIVERSAL_FIXTURE_DYLIB="$<TARGET_FILE:MacBundleUniversalFixtureDylib>")
         ge_set_output_tests(MacBundleAssemblerTests)
         ge_stage_runtime_dependencies(MacBundleAssemblerTests)
+        # The export copies the moon picture from the install assets beside the running executable.
+        ge_stage_test_asset(MacBundleAssemblerTests
+            "${CMAKE_SOURCE_DIR}/Engine/Assets/Textures/Sky/MoonPhases/moon_full.png"
+            "Assets/Textures/Sky/MoonPhases/moon_full.png")
         add_test(NAME MacBundleAssemblerTests COMMAND $<TARGET_FILE:MacBundleAssemblerTests>)
     endif()
 
@@ -58,7 +63,9 @@ if(BUILD_TESTING)
         PlayerSourcePreparationTests.cpp
         ${CMAKE_SOURCE_DIR}/Engine/Source/Engine/Build/PlayerSourcePreparation.cpp
     )
-    target_include_directories(PlayerSourcePreparationTests PRIVATE ${CMAKE_SOURCE_DIR}/Engine/Include)
+    target_include_directories(PlayerSourcePreparationTests PRIVATE
+        ${CMAKE_SOURCE_DIR}/Engine/Include
+        ${CMAKE_SOURCE_DIR}/Engine/Modules/Types/Include)
     target_compile_features(PlayerSourcePreparationTests PRIVATE cxx_std_20)
     target_link_libraries(PlayerSourcePreparationTests PRIVATE GTest::gtest GTest::gtest_main)
     ge_set_output_tests(PlayerSourcePreparationTests)
@@ -73,15 +80,20 @@ if(BUILD_TESTING)
 
     add_executable(PlayerTests
         PlayerFileOpenListTests.cpp
+        PlayerGameConfigTests.cpp
         PlayerHdrOptionsTests.cpp
         PlayerLogTests.cpp
+        PlayerPerfReportTests.cpp
+        PlayerPipelineCacheFolderTests.cpp
         PlayerRunOptionsTests.cpp
         PlayerStartupReadinessTests.cpp
         PlayerTextureListSettleTests.cpp
         PlayerTextureListTests.cpp
         ${CMAKE_SOURCE_DIR}/Apps/Player/Source/PlayerFileOpenList.cpp
+        ${CMAKE_SOURCE_DIR}/Apps/Player/Source/PlayerGameConfig.cpp
         ${CMAKE_SOURCE_DIR}/Apps/Player/Source/PlayerHdrOptions.cpp
         ${CMAKE_SOURCE_DIR}/Apps/Player/Source/PlayerLog.cpp
+        ${CMAKE_SOURCE_DIR}/Apps/Player/Source/PlayerPerfReport.cpp
         ${CMAKE_SOURCE_DIR}/Apps/Player/Source/PlayerRunOptions.cpp
         ${CMAKE_SOURCE_DIR}/Apps/Player/Source/PlayerStartupReadiness.cpp
         ${CMAKE_SOURCE_DIR}/Apps/Player/Source/PlayerTextureList.cpp
@@ -96,6 +108,7 @@ if(BUILD_TESTING)
         Engine
         GTest::gtest
         GTest::gtest_main
+        nlohmann_json::nlohmann_json
     )
     set_target_properties(PlayerTests PROPERTIES
         CXX_STANDARD 20

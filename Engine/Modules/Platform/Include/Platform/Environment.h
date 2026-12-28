@@ -3,7 +3,10 @@
 #include "Types/StringUtils.h"
 
 #include <cstdlib>
+#include <filesystem>
 #include <initializer_list>
+#include <optional>
+#include <string>
 #include <string_view>
 
 namespace GameEngine::Platform
@@ -26,6 +29,24 @@ inline bool EnvironmentSwitchEnabled(const char* name, bool valueWhenUnset)
             return false;
     }
     return true;
+}
+
+/// The value of the environment variable `name` (ASCII) as a path; nullopt when it is unset or empty. On Windows it
+/// reads the wide environment, so a value with letters outside the code page keeps them.
+inline std::optional<std::filesystem::path> EnvironmentPath(const char* name)
+{
+#if defined(_WIN32)
+    const std::wstring wideName(name, name + std::char_traits<char>::length(name));
+    const wchar_t* value = ::_wgetenv(wideName.c_str());
+    if (value == nullptr || *value == L'\0')
+        return std::nullopt;
+    return std::filesystem::path(value);
+#else
+    const char* value = std::getenv(name);
+    if (value == nullptr || *value == '\0')
+        return std::nullopt;
+    return std::filesystem::path(value);
+#endif
 }
 
 } // namespace GameEngine::Platform

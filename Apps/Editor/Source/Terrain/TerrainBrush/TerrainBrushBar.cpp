@@ -1,11 +1,13 @@
 #include "Terrain/TerrainBrush/TerrainBrushBar.h"
 
 #include "Editor/Entities/EntityDuplicate.h"
+#include "Editor/Shortcuts/EditorShortcuts.h"
 #include "Terrain/TerrainBrush/TerrainBrushSettings.h"
 #include "Terrain/TerrainBrush/TerrainHandZones.h"
 #include "UI/ControlLayoutLoader.h"
 
 #include "Logger/Logger.h"
+#include "Platform/KeyStroke.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/FloatField.h"
 #include "UI/Controls/Label.h"
@@ -140,7 +142,10 @@ constexpr const char* kAutoDescription = "Uses the modifier under the brush, or 
 constexpr const char* kAutoTooltip = " Auto uses the modifier under the brush, or makes a new one, and a modifier "
                                      "selected in the Hierarchy takes priority.";
 constexpr const char* kPickTooltip = " Pick a modifier in this list to write only that one.";
-constexpr const char* kOutOfReachSuffix = ": out of reach";
+// On its own terrain, outside the area of the pinned modifier, the header follows its name with this.
+constexpr const char* kOutsideAreaSuffix = " (outside its area)";
+// Over another terrain the header joins the pinned modifier and its terrain with this: "Hand Sculpt on Terrain 1".
+constexpr const char* kOnTerrainInfix = " on ";
 // The header's state classes on its label (TerrainBrushBar.css): the pin mark, and the accent of an armed New.
 constexpr const char* kPinnedHeaderClass = "terrain-brush-bar-target-pinned";
 constexpr const char* kArmedHeaderClass = "terrain-brush-bar-target-armed";
@@ -151,13 +156,17 @@ constexpr const char* kEllipsis = "\xE2\x80\xA6";
 // A planet stroke reads the mode Raise or Lower, the radius and the strength; it reads no Paint, material or zone.
 constexpr const char* kPlanetTargetName = "Planet";
 constexpr const char* kPlanetTargetTooltip = "Into: your next stroke raises or lowers the planet surface.";
+constexpr const char* kSubsceneTargetName = "Nothing here";
+constexpr const char* kSubsceneTargetTooltip = "Into: nothing. This terrain is part of another scene, and a save of "
+                                               "the open scene does not keep a stroke here. Press the ground to see "
+                                               "which scene to open.";
 // A planet's materials come from its default rules by height, slope and latitude (docs/terrain/surface-rules.mdx).
 constexpr const char* kPlanetPaintTooltip = "The brush cannot paint a planet. A planet's materials follow its height "
                                             "and slope: Raise or Lower the ground to change where they show.";
 
 std::string KeyText(char key)
 {
-    return std::string(1, key);
+    return FormatShortcutBinding(key, 0);
 }
 
 // The parts of the brush's state as the bar names them: its labels, the state forms and their tooltip read them.
@@ -297,7 +306,6 @@ TerrainBrushBar::TerrainBrushBar()
         auto* button = dynamic_cast<Button*>(body->FindById(HashStringId(kModes[index].Id)));
         if (!button)
             continue;
-        button->SetTooltip(ModeTooltip(kModes[index]));
         button->SetOnClick([this, index](UIEvent&) { SelectMode(index); });
         m_ModeButtons.push_back(button);
     }
@@ -329,8 +337,6 @@ TerrainBrushBar::TerrainBrushBar()
         return;
     }
 
-    m_Smaller->SetTooltip(TooltipWithKey("Smaller radius", TerrainBrushSettings::kSmallerKey));
-    m_Larger->SetTooltip(TooltipWithKey("Larger radius", TerrainBrushSettings::kLargerKey));
     m_Smaller->SetOnClick([this](UIEvent&) { StepRadius(-1); });
     m_Larger->SetOnClick([this](UIEvent&) { StepRadius(1); });
     m_Weaker->SetOnClick([this](UIEvent&) { StepStrength(-1); });
@@ -348,6 +354,8 @@ TerrainBrushBar::TerrainBrushBar()
     m_Target->SetOnValueChanged([this](const std::string&) { ChooseTarget(); });
     m_Target->SetOnAction([this](const std::string& value) { RequestNewModifier(value); });
     m_Plate = body.get();
+    ShowKeys();
+    m_KeyboardLayoutChanged = Platform::KeyboardLayoutChanged().Subscribe([this] { ShowKeys(); });
     ShowModeNames();
     AddChild(std::move(body));
 }
@@ -406,6 +414,17 @@ void TerrainBrushBar::SetModifiers(std::span<const Modifier> modifiers, ECS::Ent
     m_Modifiers.assign(modifiers.begin(), modifiers.end());
     m_TargetRowsValid = false;
     m_ShownTargetValid = false;
+}
+
+void TerrainBrushBar::ShowKeys()
+{
+    for (size_t index = 0; index < kModes.size(); ++index)
+        m_ModeButtons[index]->SetTooltip(ModeTooltip(kModes[index]));
+    m_Smaller->SetTooltip(TooltipWithKey("Smaller radius", TerrainBrushSettings::kSmallerKey));
+    m_Larger->SetTooltip(TooltipWithKey("Larger radius", TerrainBrushSettings::kLargerKey));
+    m_ShownMode = -1;
+    m_ShownSurface = -1;
+    m_StateInputs = {};
 }
 
 void TerrainBrushBar::ShowMode()
@@ -473,15 +492,21 @@ void TerrainBrushBar::ShowSurface(TerrainStrokeSurface surface)
     const int shown = static_cast<int>(surface);
     if (shown == m_ShownSurface)
         return;
+    const bool planet = SceneTools::IsPlanetSurface(surface);
+    const bool changesContent = planet || m_ShownSurface < 0
+        || SceneTools::IsPlanetSurface(static_cast<TerrainStrokeSurface>(m_ShownSurface));
     m_ShownSurface = shown;
+    m_ShownTargetValid = false;
+    // Between a hand zone and a subscene's flat terrain only the header's text changes, and each form gives the list
+    // one width. On a planet the list is as wide as its text.
+    if (!changesContent)
+        return;
     ++m_ContentVersion;
-    const bool planet = surface == TerrainStrokeSurface::Planet;
     Button* paint = m_ModeButtons[kPaintModeIndex];
     paint->SetEnabled(!planet);
     paint->SetTooltip(planet ? std::string(kPlanetPaintTooltip) : ModeTooltip(kModes[kPaintModeIndex]));
     m_Material->SetEnabled(!planet);
     m_Material->SetTooltip(planet ? kPlanetPaintTooltip : kMaterialTooltip);
-    m_ShownTargetValid = false;
 }
 
 void TerrainBrushBar::ShowTarget(TerrainStrokeSurface surface, ECS::EntityHandle target, std::string_view targetName,
@@ -501,17 +526,18 @@ void TerrainBrushBar::ShowTarget(TerrainStrokeSurface surface, ECS::EntityHandle
     m_ShownPin = pinned;
     m_ShownTargetValid = true;
 
-    const bool planet = surface == TerrainStrokeSurface::Planet;
+    const bool planet = SceneTools::IsPlanetSurface(surface);
     m_Target->SetEnabled(!planet);
     if (planet)
     {
         m_TargetRow = -1;
         ShowHeaderState(false, false);
         m_HeaderPrefix.clear();
-        m_HeaderName = kPlanetTargetName;
+        const bool takesStroke = surface == TerrainStrokeSurface::Planet;
+        m_HeaderName = takesStroke ? kPlanetTargetName : kSubsceneTargetName;
         m_HeaderSuffix.clear();
         FitHeader();
-        m_Target->SetTooltip(kPlanetTargetTooltip);
+        m_Target->SetTooltip(takesStroke ? kPlanetTargetTooltip : kSubsceneTargetTooltip);
         return;
     }
 
@@ -525,7 +551,13 @@ void TerrainBrushBar::ShowTarget(TerrainStrokeSurface surface, ECS::EntityHandle
     m_HeaderPrefix.clear();
     m_HeaderSuffix.clear();
     std::string tooltip;
-    if (pending)
+    if (surface == TerrainStrokeSurface::Subscene)
+    {
+        m_TargetRow = pending ? -1 : pinnedRow + 1; // no row, the pin, or Auto
+        m_HeaderName = kSubsceneTargetName;
+        tooltip = kSubsceneTargetTooltip;
+    }
+    else if (pending)
     {
         m_TargetRow = -1;
         m_HeaderPrefix = "New ";
@@ -535,17 +567,25 @@ void TerrainBrushBar::ShowTarget(TerrainStrokeSurface surface, ECS::EntityHandle
     else if (pinnedRow >= 0)
     {
         m_TargetRow = pinnedRow + 1;
-        m_HeaderName = m_Modifiers[static_cast<size_t>(pinnedRow)].Name;
+        const Modifier& pin = m_Modifiers[static_cast<size_t>(pinnedRow)];
+        m_HeaderName = pin.Name;
         // A stroke writes the pin where the pin can take the dab, and nothing elsewhere.
         if (target == pinned)
         {
-            tooltip = "Into: every stroke writes only " + m_HeaderName + ". Where the brush is out of its reach, the "
-                      "brush paints nothing. Pick Auto to choose the modifier by the brush position.";
+            tooltip = "Into: every stroke writes only " + m_HeaderName + ". Where the brush is outside its area, the "
+                      "brush paints nothing. Pick " + kAutoName + " to choose the modifier by the brush position.";
+        }
+        else if (!pin.Terrain.empty())
+        {
+            m_HeaderSuffix = std::string(kOnTerrainInfix) + pin.Terrain;
+            tooltip = m_HeaderName + " belongs to " + pin.Terrain + ", so the brush paints nothing here. Pick " +
+                      kAutoName + ", or a modifier of this terrain, to paint here.";
         }
         else
         {
-            m_HeaderSuffix = kOutOfReachSuffix;
-            tooltip = m_HeaderName + " cannot grow to reach the brush here. Pick Auto to paint here.";
+            m_HeaderSuffix = kOutsideAreaSuffix;
+            tooltip = "The brush is outside the area of " + m_HeaderName + ", so it paints nothing here. Pick " +
+                      kAutoName + " to paint here.";
         }
     }
     else

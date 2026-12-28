@@ -3,6 +3,8 @@
 
 #include "ExtractionHarness.h"
 
+#include "Memory/AllocationCountScope.h"
+#include "Memory/Testing/EngineAllocationsCounted.h"
 #include "Rendering/Core/GPUScene.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
 
@@ -54,6 +56,8 @@ struct DrainDepthDecl
     uint32_t DrainPassesAttachingDepth = 0; // positive control: the drain declared its pass
     bool ReadOnly = false;
     bool WritesDepth = false;
+    bool GpuSorted = false;
+    uint64_t WarmAllocations = 0;
 };
 
 // Builds the view's sorted set for one device frame and declares its drain into a frame that never executes.
@@ -75,28 +79,45 @@ DrainDepthDecl DeclareDrain(Rendering::IDevice& device, ExtractionHarness& h)
     RenderGraph::RGUploadRing ring(&device, 2, 65536);
     {
         RenderGraph::RGFrame frame(&device, &persistent, &transient, &ring);
-        frame.BeginFrame(0);
-        RenderServices::WorldPassTargetsRG targets{};
-        targets.Color = frame.ImportPersistentTexture(
-            "Drain.Color", TargetDesc(TextureFormat::R16G16B16A16_FLOAT,
-                                      TextureUsage::RenderTarget | TextureUsage::ShaderResource));
-        targets.Depth = frame.ImportPersistentTexture(
-            "Drain.Depth",
-            TargetDesc(TextureFormat::D32_FLOAT, TextureUsage::DepthStencil | TextureUsage::ShaderResource));
-        h.rs.AddSortedTransparentDrainForView(frame, h.viewId, targets, MaterialKeyword::None);
-
-        for (const auto& att : frame.Attachments())
+        // The first declaration warms the view's buffers, pipeline and frame storage.
+        for (uint64_t i = 0; i < 2; ++i)
         {
-            if (!att.IsDepth || att.Tex != targets.Depth.Id ||
-                !std::string_view(frame.Graph().PassName(att.Pass)).starts_with("SortedTransparent["))
+            frame.BeginFrame(i);
+            RenderServices::WorldPassTargetsRG targets{};
+            targets.Color = frame.ImportPersistentTexture(
+                "Drain.Color", TargetDesc(TextureFormat::R16G16B16A16_FLOAT,
+                                          TextureUsage::RenderTarget | TextureUsage::ShaderResource));
+            targets.Depth = frame.ImportPersistentTexture(
+                "Drain.Depth",
+                TargetDesc(TextureFormat::D32_FLOAT, TextureUsage::DepthStencil | TextureUsage::ShaderResource));
+            {
+                const Memory::AllocationCountScope declare(Memory::CountWindow::ThisThread);
+                h.rs.AddSortedTransparentDrainForView(frame, h.viewId, targets, MaterialKeyword::None);
+                out.WarmAllocations = declare.Count();
+            }
+            if (i == 0)
+            {
+                frame.DiscardRecordedPasses();
                 continue;
-            ++out.DrainPassesAttachingDepth;
-            out.ReadOnly = att.ReadOnly;
-            for (const RenderGraph::RGAccessRecord& a : frame.Graph().Accesses())
-                out.WritesDepth = out.WritesDepth || (a.Pass == att.Pass && a.Resource == targets.Depth.Id &&
-                                                      RenderGraph::IsWrite(a.Access));
+            }
+
+            for (RenderGraph::RGPassId pass = 0; pass < frame.Graph().PassCount(); ++pass)
+                if (std::string_view(frame.Graph().PassName(pass)).starts_with("SortedTransparentDrain["))
+                    out.GpuSorted = true;
+
+            for (const auto& att : frame.Attachments())
+            {
+                if (!att.IsDepth || att.Tex != targets.Depth.Id ||
+                    !std::string_view(frame.Graph().PassName(att.Pass)).starts_with("SortedTransparent["))
+                    continue;
+                ++out.DrainPassesAttachingDepth;
+                out.ReadOnly = att.ReadOnly;
+                for (const RenderGraph::RGAccessRecord& a : frame.Graph().Accesses())
+                    out.WritesDepth = out.WritesDepth || (a.Pass == att.Pass && a.Resource == targets.Depth.Id &&
+                                                          RenderGraph::IsWrite(a.Access));
+            }
+            frame.DiscardRecordedPasses();
         }
-        frame.DiscardRecordedPasses();
     }
     scene->EndFrame();
     device.Present();
@@ -104,7 +125,7 @@ DrainDepthDecl DeclareDrain(Rendering::IDevice& device, ExtractionHarness& h)
     return out;
 }
 
-using SortedTransparentDrainDepthTest = ExtractionFastPathTest;
+using SortedTransparentDrainDepthTest = ExtractionFrameLoopTest;
 
 TEST_F(SortedTransparentDrainDepthTest, ADrainOfBlendPanesOnlyReadsTheViewDepth)
 {
@@ -122,6 +143,8 @@ TEST_F(SortedTransparentDrainDepthTest, ADrainOfBlendPanesOnlyReadsTheViewDepth)
     const DrainDepthDecl decl = DeclareDrain(*m_Device, h);
     ASSERT_EQ(decl.DrainPassesAttachingDepth, 1u) << "the drain declared no pass";
     EXPECT_TRUE(decl.ReadOnly);
+    if (decl.GpuSorted && Memory::Testing::kEngineAllocationsCounted)
+        EXPECT_EQ(decl.WarmAllocations, 0u);
     EXPECT_FALSE(decl.WritesDepth) << "a later copy of the view depth cannot reuse a copy taken before the drain";
 }
 

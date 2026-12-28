@@ -35,7 +35,11 @@ std::string ReadFile(const std::filesystem::path& path)
 
 std::set<std::string> PictureClassesIn(const std::string& text)
 {
-    static const std::regex pattern(R"(option-picture--[a-z0-9-]+)");
+    constexpr char prefix[] = "option-picture--";
+    if (text.find(prefix) == std::string::npos)
+        return {};
+
+    static const std::regex pattern(std::string(prefix) + "[a-z0-9-]+");
     std::set<std::string> found;
     for (auto it = std::sregex_iterator(text.begin(), text.end(), pattern); it != std::sregex_iterator(); ++it)
         found.insert(it->str());

@@ -73,10 +73,11 @@ private:
 
 TEST(CliSessionFilesTests, TheClaudeFolderNameReplacesEveryCharacterThatIsNotALetterOrDigit)
 {
-    // The folder claude 2.1.290 created for a probe run in this directory.
-    EXPECT_EQ(CliSessionFiles::ClaudeProjectFolderName(R"(C:\Dev\_reports\cli-probe\proj-dir\My Proj.v2)"),
-              "C--Dev--reports-cli-probe-proj-dir-My-Proj-v2");
-    EXPECT_EQ(CliSessionFiles::ClaudeProjectFolderName("C:/Dev/GameEngine"), "C--Dev-GameEngine");
+    // The rule of claude 2.1.290: the drive colon, a separator, an underscore, a space
+    // and a dot each become '-'. The directories are examples.
+    EXPECT_EQ(CliSessionFiles::ClaudeProjectFolderName(R"(C:\Work\_probe\cli-run\proj-dir\My Proj.v2)"),
+              "C--Work--probe-cli-run-proj-dir-My-Proj-v2");
+    EXPECT_EQ(CliSessionFiles::ClaudeProjectFolderName("D:/Projects/Game"), "D--Projects-Game");
 }
 
 // Two prompts (one written with spaces in its JSON) among meta, tool-result, sidechain

@@ -13,6 +13,7 @@
 #include "ECS/World.h"
 #include "Sky/SkySun/SkySunIlluminanceSwitch.h"
 #include "UndoRedo/UndoRedoService.h"
+#include "UndoStepAt.h"
 
 using namespace GameEngine;
 
@@ -66,7 +67,7 @@ TEST(SkySunIlluminanceSwitch, ReplacingWithThePhysicalCurveIsOneUndoStep)
     EXPECT_EQ(replaced->SunIlluminanceSource, Components::SkySunIlluminanceSource::Curve) << "not a mode switch";
     EXPECT_FALSE(SameCurve(replaced->SunIlluminanceCurve, authored.SunIlluminanceCurve));
     EXPECT_EQ(undo.GetUndoCount(), 1u);
-    EXPECT_STREQ(undo.GetUndoNameAt(0), "Replace Sun Illuminance Curve");
+    EXPECT_STREQ(UndoStepAt(undo, 0).GetName(), "Replace Sun Illuminance Curve");
 
     undo.Undo();
     EXPECT_TRUE(SameCurve(world.GetComponent<Components::SkyEnvironment>(sky)->SunIlluminanceCurve,

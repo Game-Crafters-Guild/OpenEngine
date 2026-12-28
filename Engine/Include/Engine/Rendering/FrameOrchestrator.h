@@ -26,6 +26,7 @@
 #include "Rendering/Core/RenderGraph/RGFrame.h"            // RGFrame, RGFrameStamp, RGBuffer
 #include "Rendering/ShaderCache/ShaderPackageIO.h"         // ShaderPackage (cache value)
 #include "Engine/Rendering/Pipeline/PipelineFrameResources.h" // Pipeline::ViewTargetsRG
+#include "Engine/Rendering/Pipeline/UndrawnEffects.h"         // UndrawnEffects member
 #include "Types/FlatMap.h"                                 // FlatMap member
 #include "Types/Types.h"                                   // String
 
@@ -63,6 +64,7 @@ class RenderPipelineCompiler;
 class RenderPipelineNodeRegistry;
 struct RenderPipelineBlueprint;
 struct PipelineIssue;
+enum class RenderPipelineProgramKind : uint8_t;
 } // namespace Pipeline
 
 // ── RenderGraph arms.
@@ -71,7 +73,7 @@ struct PipelineIssue;
 // replacement for the GPUCullingDone tag + sentinel name-dedup: downstream
 // passes declare Reads on these exact values, forming real RAW edges.
 // Fixed declaration order per frame: skinning → culling → bucketer →
-// (pipeline/world passes, slices 3-4) → union → aggregate. The bucketer
+// (pipeline/world passes, slices 3-4). The bucketer
 // MUST precede every pass that Reads DrawStreamOrdering: recording order
 // gives the edge its direction, and a Read recorded before the Write
 // derives WAR — the draws would consume frame N−1's slot buffers.
@@ -100,7 +102,6 @@ struct GpuDrivenFrameRG
     // (slice 3) — the first-ever real compute→VS barrier; the VS binds it
     // descriptor-direct, so only this declared read orders skinning.
     Rendering::RenderGraph::RGBuffer SkinPaletteAtlas{};
-    Rendering::RenderGraph::RGBuffer RuntimeVisible{};
 };
 
 // Why FrameOrchestrator::ResolveActiveRenderPipelineNow could not make the
@@ -253,7 +254,7 @@ class FrameOrchestrator
 
     // ── RenderGraph spine.
     // Declares one frame in the contract order: skinning → culling → bucketer
-    // → pipeline (per-view passes) → visibility union/aggregate → MarkOutput
+    // → pipeline (per-view passes) → MarkOutput
     // of each active view's FinalColor. Idempotent per frame — see the body.
     struct FrameGraphBuildParamsRG
     {
@@ -319,10 +320,11 @@ class FrameOrchestrator
     // after its graph was compiled recovers it with no asset edit, because the
     // graph's unchanged source hash cannot express "a type it needs now exists".
     // Main thread only — it writes the blueprint refresh state the frame build
-    // reads.
+    // reads. `programKind`: the kind of program a pass of the type names in "shaderPkg"; None (the default)
+    // checks none.
     bool RegisterPipelineNodeType(const std::string& type,
                                   std::function<std::unique_ptr<Pipeline::IRenderPipelineNode>()> factory,
-                                  bool perView);
+                                  bool perView, Pipeline::RenderPipelineProgramKind programKind = {});
     // The live node-type registry, for engine bring-up: EngineCore hands it to
     // each built-in module's RegisterXPipelineNodes so the module owns its own
     // node-type declarations. Null outside Initialize()..Shutdown().
@@ -344,7 +346,7 @@ class FrameOrchestrator
     // BuildFrameGraph. Must not run between a stream's declare and submit;
     // module loads are Tick-phase, outside the frame spine.
     void ReconcileModuleNodeRegistrations(std::string_view moduleId, uint64_t currentGeneration);
-    // C12 load-abort purge / unload quiesce ledger forwarders (see
+    // C12 module purge / unload quiesce ledger forwarders (see
     // RenderPipelineNodeRegistry). Safe before Initialize (no registry: 0).
     std::size_t PurgeModulePipelineNodes(std::string_view moduleId, uint64_t generation);
     std::size_t CountSupersededModulePipelineNodes(std::string_view moduleId,
@@ -361,6 +363,8 @@ class FrameOrchestrator
     const PipelineCompileReport& LastCompileReport() const { return m_LastCompileReport; }
     // Whether a stand-in draws in place of the requested pipeline, and why.
     const PipelineStandIn& ActivePipelineStandIn() const { return m_PipelineStandIn; }
+    // The effects that the active pipeline cannot draw.
+    Pipeline::UndrawnEffects& UndrawnEffects() { return m_UndrawnEffects; }
 
     // An unknown-pass-type refusal after a script failed to build: the compiler's generic fix
     // (build the scripts, install the package or remove the node) gives way to the build that
@@ -429,6 +433,8 @@ class FrameOrchestrator
     StandInCompile CompileEngineStandIn(Pipeline::RenderPipelineBlueprint& out, std::string& failure);
     // Publishes m_PipelineStandIn from the refresh's outcome for `requestedPath`.
     void UpdatePipelineStandIn(const std::filesystem::path& requestedPath);
+    // Lists in m_UndrawnEffects what the applied blueprint cannot draw.
+    void ListUndrawnEffects();
 
     // A2 STEP-0 render-timeline windowing. BuildFrameGraph stage G runs exactly
     // once per app frame (the owner-frame gate), so the orchestrator is the
@@ -450,7 +456,7 @@ class FrameOrchestrator
 
     // RenderGraph spine state, slice 8a: one slot PER FRAME STREAM (= per window).
     // The spine splits into stage G (app-frame-global: draw lists, GPUScene
-    // flush, skinning, culling, bucketer, union/aggregate — declared ONCE per
+    // flush, skinning, culling, bucketer — declared ONCE per
     // app frame into the first frame that calls BuildFrameGraph that epoch,
     // the "owner frame") and stage P (per-RGFrame: declare-seq mint, pipeline
     // declare on the slot's own instance/blackboard, GpuDrivenFrameRG values —
@@ -530,6 +536,7 @@ class FrameOrchestrator
     // Retained diagnostics of the last compile/load attempt for the editor panel.
     PipelineCompileReport m_LastCompileReport;
     PipelineStandIn m_PipelineStandIn;
+    Pipeline::UndrawnEffects m_UndrawnEffects;
     // The last requested compile left passes out for the project's scripts, still building: the
     // request draws without them (or, when it was refused, the stand-in draws), and it compiles once
     // more when a type registers or the modules are in.

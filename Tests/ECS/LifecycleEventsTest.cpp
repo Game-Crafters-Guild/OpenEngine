@@ -103,7 +103,7 @@ TEST(LifecycleEvents, DeferredAndImmediateBothRecorded)
     auto batchBundle = world.CreateBatchFromBundle(2, bundle);
 
     // Clone (editor Ctrl+D shape, C3).
-    auto eClone = world.CloneEntity(eCreate);
+    auto eClone = world.CloneEntityBytes(eCreate);
 
     // Signature-create: query-visible entity, no data written (C3).
     ComponentSignature sig;
@@ -544,7 +544,7 @@ TEST(LifecycleEvents, CloneEmitsPerSubscribedType)
     world.SwapLifecycleEvents();
     world.SwapLifecycleEvents();
 
-    auto clone = world.CloneEntity(source);
+    auto clone = world.CloneEntityBytes(source);
     world.SwapLifecycleEvents();
 
     EXPECT_EQ(CountOf(world.GetAdded<Position>(), clone), 1u);

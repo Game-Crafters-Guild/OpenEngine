@@ -1,5 +1,6 @@
 #pragma once
 
+#include "EnumScanner.h"
 #include "Lexical.h"
 
 #include "Types/FlatMap.h"
@@ -104,6 +105,22 @@ std::optional<TValue> FieldValueMarkerAttached(const std::vector<std::string>& l
     if (std::optional<int> line = InPrecedingCommentRun(lines, declLine, [&](int l) { return markerLines.Contains(l); }))
         return *markerLines.Find(*line);
     return std::nullopt;
+}
+
+// The text of a value marker, or nullopt when the marker is absent or its text is blank.
+inline std::optional<std::string> NonBlank(std::optional<std::string> text)
+{
+    if (text && TrimAnyOfView(*text, Lexical::kWhiteSpace).empty())
+        return std::nullopt;
+    return text;
+}
+
+// Attach each enumerator's "// @ge-label Text": on the enumerator's own line or in the comment
+// run above it, the rules a field's markers follow.
+inline void ReadEnumLabels(EnumDecl& decl, const std::vector<std::string>& lines, const FlatMap<int, std::string>& labels)
+{
+    for (EnumMember& member : decl.Members)
+        member.Label = NonBlank(FieldValueMarkerAttached(lines, member.Line, member.Line, labels));
 }
 
 } // namespace MarkerAttachment

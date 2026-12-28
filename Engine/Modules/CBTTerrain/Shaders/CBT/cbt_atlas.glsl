@@ -65,6 +65,28 @@ vec2 CBT_LatticeTextureUV(vec2 terrainUV, vec2 dim)
     return (clamp(terrainUV, 0.0, 1.0) * (dim - 1.0) + 0.5) / dim;
 }
 
+// GE_SHARED_TERRAIN_NORMAL_TEXEL_BEGIN
+// A level-0 terrain normal map (the unified map, an atlas slot, the atlas coarse field; R16G16_FLOAT) stores the
+// surface's slope (dh/dx, dh/dz) in meters per meter. A bilinear read of slopes is the slope of the bilinear heights,
+// so a filtered read decodes to the drawn surface's normal, on a steep face too.
+vec2 CBT_EncodeTerrainNormal(vec2 slope)
+{
+    return slope;
+}
+
+// The unit normal of a filtered level-0 map read `texel`: normalize(-dh/dx, 1, -dh/dz).
+vec3 CBT_DecodeTerrainNormal(vec2 texel)
+{
+    return normalize(vec3(-texel.x, 1.0f, -texel.y));
+}
+// GE_SHARED_TERRAIN_NORMAL_TEXEL_END
+
+// The slope of a unit normal stored as its x and z (the far normal chain): (-x, -z) / y, y kept off zero.
+vec2 CBT_SlopeOfUnitXZ(vec2 xz)
+{
+    return -xz / max(sqrt(max(1.0 - dot(xz, xz), 0.0)), 1e-3);
+}
+
 // Atlas geometry the consumer passes in (mirror AtlasGeometry). Small POD; the
 // consumer fills it from the frame params so no hardcode leaks in.
 struct CBTAtlasParams

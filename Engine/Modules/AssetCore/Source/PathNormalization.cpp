@@ -1,10 +1,12 @@
 #include "AssetCore/PathNormalization.h"
 
+#include "Platform/WindowsNameOrder.h"
 #include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <optional>
 #include <system_error>
 #include <type_traits>
 #include <vector>
@@ -287,6 +289,26 @@ std::string FoldStorePathKey(std::string_view canonicalStorePath)
     return FoldAndNormalizeSeparators(canonicalStorePath);
 }
 
+// True when the two row paths name one file where names have no letter case. The key also joins "ß" with "ss" and an
+// accent with its letter: two files each on Windows, one on macOS.
+static bool NamesSameFileWithoutCase(std::string_view left, std::string_view right)
+{
+#ifdef _WIN32
+    const std::optional<std::filesystem::path> leftName = PathFromUtf8IfValid(left);
+    const std::optional<std::filesystem::path> rightName = PathFromUtf8IfValid(right);
+    return leftName && rightName && Platform::IsSameWindowsName(leftName->native(), rightName->native());
+#else
+    return FoldStorePathKey(left) == FoldStorePathKey(right);
+#endif
+}
+
+bool RowKeepsItsPath(std::string_view rowPath, std::string_view pathOnDisk)
+{
+    if (rowPath == pathOnDisk || kDefaultVolumeLetterCase == PathLetterCase::Kept)
+        return rowPath == pathOnDisk;
+    return NamesSameFileWithoutCase(rowPath, pathOnDisk) && rowPath != FoldStorePathKey(pathOnDisk);
+}
+
 bool TryMakeCanonicalRelativePath(const std::filesystem::path& assetRoot,
                                   const std::filesystem::path& assetPath,
                                   std::string& outCanonical)
@@ -324,8 +346,8 @@ bool TryMakeCanonicalRelativePath(const std::filesystem::path& assetRoot,
 
     // Containment is decided element by element in the identity domain, so the
     // two sides may arrive in different spellings — a mount root carries the
-    // caller's spelling while a registry-normalized asset path is folded on
-    // case-insensitive platforms, and fs::path compares case-sensitively.
+    // caller's spelling while an asset path has the names of the disk, and
+    // fs::path compares case-sensitively.
     // Comparing whole elements is also what keeps ".../Rock" out of ".../Rocks".
     auto rootIt = absRoot.begin();
     auto pathIt = absPath.begin();

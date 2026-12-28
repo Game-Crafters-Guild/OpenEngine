@@ -9,6 +9,7 @@
 #include <unordered_map>
 
 #include "Editor/Settings/SettingsStore.h"
+#include "Events/Event.h"
 #include "Components/Rendering/PostProcessVolume.h" // kDefaultManualExposureEv, ExposureMeter
 
 namespace GameEngine
@@ -1377,6 +1378,8 @@ private:
     // light grid, depth min/max and the rest of the world half follow the reduced
     // extent, while overlays, gizmos and UI composite at full resolution.
     float m_RenderScale = 1.0f;
+
+    EventSubscription m_PreferencesRepaired = SubscribePreferencesRepaired([this] { Load(); });
 };
 
 } // namespace Editor

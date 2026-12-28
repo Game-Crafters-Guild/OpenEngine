@@ -14,6 +14,7 @@
 #include "GlslShim.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -1105,7 +1106,7 @@ TEST(ParallaxDepth, APerspectiveHitLiesWhereTheRayReachesAndIsFartherUnderRevers
     const float shifted = Depth::GE_ParallaxDepthAlongRay(depth, projection.DepthScale(), true, offset, eyeDistance);
     EXPECT_NEAR(shifted, expected, 1.0e-6f * depth);
     EXPECT_LT(shifted, depth) << "a carve-down hit is farther, so its reverse-Z depth is smaller";
-    EXPECT_EQ(Depth::GE_ParallaxExactDepth(depth, projection.DepthScale(), true, offset, eyeDistance), shifted);
+    EXPECT_EQ(Depth::GE_ParallaxExactDepth(depth, projection.DepthScale(), true, offset, eyeDistance, depth), shifted);
 }
 
 TEST(ParallaxDepth, AnOrthographicHitMovesBySlopeTimesDistance)
@@ -1125,8 +1126,8 @@ TEST(ParallaxDepth, NoOffsetKeepsTheFragmentsOwnDepthToTheBit)
     const ReverseZPerspective projection;
     for (const float depth : {1.0f, 0.37123457f, 4.9e-5f, 0.0f})
     {
-        EXPECT_EQ(Depth::GE_ParallaxExactDepth(depth, projection.DepthScale(), true, 0.0f, 12.5f), depth);
-        EXPECT_EQ(Depth::GE_ParallaxExactDepth(depth, -0.01f, false, 0.0f, 12.5f), depth);
+        EXPECT_EQ(Depth::GE_ParallaxExactDepth(depth, projection.DepthScale(), true, 0.0f, 12.5f, depth), depth);
+        EXPECT_EQ(Depth::GE_ParallaxExactDepth(depth, -0.01f, false, 0.0f, 12.5f, depth), depth);
     }
 }
 
@@ -1138,8 +1139,103 @@ TEST(ParallaxDepth, ThePrepassNeverWritesNearerThanThePolygon)
         for (const float offset : {0.0f, 1.0e-4f, 0.02f, 0.5f})
         {
             const float depth = projection.Depth(eyeDistance);
-            EXPECT_LE(Depth::GE_ParallaxExactDepth(depth, projection.DepthScale(), true, offset, eyeDistance), depth);
+            EXPECT_LE(Depth::GE_ParallaxExactDepth(depth, projection.DepthScale(), true, offset, eyeDistance, depth),
+                      depth);
         }
+}
+
+// The own depths of a 4x pixel's samples on a plane, from the depth at its centre and the change of depth per
+// pixel: the standard sample positions, sixteenths of a pixel from the centre.
+std::array<float, 4> SampleDepths(float centre, const vec2& depthPerPixel)
+{
+    constexpr float kPositions[4][2] = {{-2.0f, -6.0f}, {6.0f, -2.0f}, {-6.0f, 2.0f}, {2.0f, 6.0f}};
+    std::array<float, 4> depths{};
+    for (size_t i = 0; i < depths.size(); ++i)
+        depths[i] = centre + (kPositions[i][0] * depthPerPixel.x + kPositions[i][1] * depthPerPixel.y) / 16.0f;
+    return depths;
+}
+
+TEST(ParallaxDepth, EveryWrittenDepthIsNoNearerThanAnySampleOfASlantedPixel)
+{
+    // One depth stands for every sample, and depth_less says it is no nearer than any sample's own.
+    // The colour pass tests GreaterOrEqual against the stored depth, here also with a floor one ulp off.
+    // A pixel with no slope keeps its own depth as the floor.
+    const ReverseZPerspective projection;
+    const float eyeDistance = 20.0f;
+    const float depth = projection.Depth(eyeDistance * 0.94f);
+    for (const float slope : {0.0f, 1.0e-6f, 1.0e-4f, 2.0e-2f})
+        for (const vec2 direction : {vec2(1.0f, 0.0f), vec2(0.0f, -1.0f), vec2(-0.7f, 0.7f), vec2(0.4f, 0.9f)})
+            for (const float offset : {0.0f, 1.0e-5f, 1.0e-3f, 0.05f})
+            {
+                SCOPED_TRACE(testing::Message() << "slope " << slope << " offset " << offset);
+                const vec2 depthPerPixel(depth * slope * direction.x, depth * slope * direction.y);
+                const float sampleFloor = Depth::GE_ParallaxSampleFloor(depth, depthPerPixel, 0.375f);
+                const float stored = Depth::GE_ParallaxExactDepth(depth, projection.DepthScale(), true, offset,
+                                                                  eyeDistance, sampleFloor);
+                for (const float colourFloor : {sampleFloor, sampleFloor < depth ? std::nextafter(sampleFloor, 0.0f) : depth})
+                {
+                    const float read = std::min(colourFloor, stored);
+                    const float tolerant = Depth::GE_ParallaxToleratedDepth(
+                        depth, projection.DepthScale(), true, offset, 0.01f, eyeDistance, colourFloor);
+                    EXPECT_GE(read, stored);
+                    EXPECT_GE(tolerant, stored);
+                    for (const float sample : SampleDepths(depth, depthPerPixel))
+                    {
+                        EXPECT_LE(stored, sample);
+                        EXPECT_LE(read, sample);
+                        EXPECT_LE(tolerant, sample);
+                    }
+                }
+            }
+}
+
+TEST(ParallaxDepth, ASingleSampledViewKeepsTheFragmentsOwnDepthAsTheFloor)
+{
+    const float depth = 0.0123456f;
+    const float sampleFloor = Depth::GE_ParallaxSampleFloor(depth, vec2(1.0e-3f, -2.0e-3f), 0.0f);
+    EXPECT_EQ(sampleFloor, depth);
+    EXPECT_EQ(Depth::GE_ParallaxStoredFloor(depth, sampleFloor), depth);
+}
+
+TEST(ParallaxDepth, AStoredFloorIsNoHitAndAStoredHitIsNoFloor)
+{
+    // The floor the prepass stores says only that the hit lies within the pixel's own depth: the colour pass
+    // shades the polygon there. A hit below it is rebuilt from its depth.
+    const ReverseZPerspective projection;
+    const float eyeDistance = 20.0f;
+    const float depth = projection.Depth(eyeDistance * 0.94f);
+    const float sampleFloor = Depth::GE_ParallaxSampleFloor(depth, vec2(1.0e-4f * depth, 0.0f), 0.5f);
+    const auto stored = [&](float offset)
+    {
+        return Depth::GE_ParallaxExactDepth(depth, projection.DepthScale(), true, offset, eyeDistance, sampleFloor);
+    };
+    EXPECT_TRUE(Depth::GE_ParallaxStoresFloor(depth, stored(0.0f), sampleFloor));
+    EXPECT_TRUE(Depth::GE_ParallaxStoresFloor(depth, stored(0.0f), std::nextafter(sampleFloor, 1.0f)));
+    EXPECT_FALSE(Depth::GE_ParallaxStoresFloor(depth, stored(0.02f), sampleFloor));
+}
+
+TEST(ParallaxDepth, ASingleSampledViewStoresNoFloor)
+{
+    // There the stored depth is the hit's or a nearer surface's, and the colour pass checks it against the relief
+    // also where it lies within a few ulps of the polygon: a prop flush with the polygon over a groove.
+    const float depth = 0.0123456f;
+    const float sampleFloor = Depth::GE_ParallaxSampleFloor(depth, vec2(1.0e-3f, -2.0e-3f), 0.0f);
+    float stored = depth;
+    for (int ulps = 0; ulps < 32; ++ulps, stored = std::nextafter(stored, 0.0f))
+        EXPECT_FALSE(Depth::GE_ParallaxStoresFloor(depth, stored, sampleFloor)) << ulps;
+}
+
+TEST(ParallaxDepth, OnlyAStoredFloorSkipsTheCheckAgainstTheRelief)
+{
+    // On the polygon above a field that is low there a depth is a prop's, in the air before the relief. The
+    // floor of the samples says no more than that the hit is near, and the surface is drawn.
+    PlaneView view;
+    view = view.WithShift(kEightStepShift);
+    const auto marched = MarchAlongPath<ReliefDepthArm>(view, vec2(0.25f, 0.5f), [](float) { return 0.2f; });
+    ASSERT_GT(marched.Ray.linearSteps, 0);
+    const vec2 start = HeightUv(view, vec2(0.25f, 0.5f));
+    EXPECT_FALSE(ReliefDepth::GE_ParallaxCheckRelief(start, marched.Ray, 0.0f, 0.0f, 0.0f).onRelief);
+    EXPECT_TRUE(ReliefDepth::GE_ParallaxCheckRelief(start, marched.Ray, 0.0f, -1.0f, 0.0f).onRelief);
 }
 
 TEST(ParallaxDepth, TheColourPassRebuildsThePrepassHitFromItsDepth)
@@ -1170,7 +1266,8 @@ TEST(ParallaxDepth, TheColourPassRebuildsThePrepassHitFromItsDepth)
     {
         SCOPED_TRACE(projection.Perspective ? "perspective" : "orthographic");
         const float written = ReliefDepth::GE_ParallaxExactDepth(projection.Depth, projection.DepthScale,
-                                                                 projection.Perspective, offset, eyeDistance);
+                                                                 projection.Perspective, offset, eyeDistance,
+                                                                 projection.Depth);
         ASSERT_LT(written, projection.Depth);
         const float back = ReliefDepth::GE_ParallaxOffsetToDepth(projection.Depth, projection.DepthScale,
                                                                  projection.Perspective, written, eyeDistance);
@@ -1186,7 +1283,7 @@ TEST(ParallaxDepth, TheColourPassRebuildsThePrepassHitFromItsDepth)
         EXPECT_NEAR(rebuilt.rayDepth, marched.Hit.rayDepth, rayDepthError);
         const float rewritten = ReliefDepth::GE_ParallaxExactDepth(
             projection.Depth, projection.DepthScale, projection.Perspective,
-            rebuilt.rayDepth * marched.Ray.depthMetres, eyeDistance);
+            rebuilt.rayDepth * marched.Ray.depthMetres, eyeDistance, projection.Depth);
         EXPECT_LE(std::abs(rewritten - written), std::nextafter(written, 1.0f) - written)
             << "the rebuilt hit's depth is the depth the prepass wrote";
     }
@@ -1254,7 +1351,7 @@ TEST(ParallaxDepth, EveryHitRebuiltFromItsDepthReadsAsTheRelief)
                     ++rebuiltHits;
                     const float depth = projection.Depth(eyeDistance * 0.94f);
                     const float written =
-                        ReliefDepth::GE_ParallaxExactDepth(depth, projection.DepthScale(), true, offset, eyeDistance);
+                        ReliefDepth::GE_ParallaxExactDepth(depth, projection.DepthScale(), true, offset, eyeDistance, depth);
                     const float back = ReliefDepth::GE_ParallaxOffsetToDepth(depth, projection.DepthScale(), true,
                                                                              written, eyeDistance);
                     const float error = ReliefDepth::GE_ParallaxOffsetError(depth, projection.DepthScale(), true,

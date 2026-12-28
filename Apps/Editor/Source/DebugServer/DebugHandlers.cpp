@@ -44,11 +44,13 @@
 #include "Editor/CaptureOutputDirectory.h"
 #include "DebugServer/Components/ComponentValueReader.h"
 #include "DebugServer/Components/FieldValueReaders.h"
+#include "DebugServer/Components/ParentWrite.h"
 #include "Mathematics/Interpolation.h"
 #include "DebugServer/DebugServerReply.h"
 #include "DebugServer/EcsSystemTimesReport.h"
 #include "DebugServer/EditorDebugServer.h"
 #include "DebugServer/ElementPointerTarget.h"
+#include "DebugServer/GIReference/GIReferenceDebugHandlers.h"
 #include "DebugServer/GpuToolingHandlers.h"
 #include "DebugServer/GroundQueryDebugHandlers.h"
 #include "DebugServer/JobSystem/JobSystemDebugHandlers.h"
@@ -60,13 +62,16 @@
 #include "DebugServer/MemoryDebugHandlers.h"
 #include "DebugServer/PerformDropRequest.h"
 #include "DebugServer/ScrollSequence.h"
+#include "DebugServer/SettingsPageRequest.h"
 #include "DebugServer/SkyDebugHandlers.h"
+#include "DebugServer/PublishPackageRequest.h"
 #include "DebugServer/ThumbnailDebugHandlers.h"
 #include "DebugServer/InjectedInput.h"
 #include "DebugServer/OpenAssetPath.h"
 #include "DebugServer/Parallax/ParallaxDebugHandlers.h"
 #include "DebugServer/Physics/PhysicsDebugHandlers.h"
 #include "DebugServer/PlayModeRequest.h"
+#include "PlayMode/AnimationPlayModeHelpers.h"
 #include "PlayMode/PlayModeEntryGate.h"
 #include "PlayMode/GameViewPointerLock.h"
 #include "DebugServer/PointerCoordsRequest.h"
@@ -89,17 +94,23 @@
 #include "ECSModules/Rendering/Systems/RenderExtractionStats.h"
 #include "ECS/Component/ComponentFieldRegistry.h"
 #include "ECS/Component/ComponentRegistry.h"
+#include "ECS/Component/SceneKeys.h"
+#include "ECS/Component/StoredComponentBytes.h"
 #include "ECS/FieldAccess.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/ReflectionJson.h"
+#include "ECS/UnresolvedComponentStore.h"
 #include "ECSModules/Rendering/ClipStore.h"
 #include "ECSModules/Rendering/SkeletonStore.h"
+#include "ECSModules/Rendering/Systems/AnimationSystem.h"
 #include "Editor/Hierarchy/HierarchyEnableState.h"
+#include "Editor/Hierarchy/HierarchyOrdering.h"
+#include "Editor/Registries/AssetOpenerRegistry.h"
 #include "Editor/Settings/BuildSettingsStore.h"
-#include "Editor/Settings/EditorSettingsRegistry.h"
 #include "Editor/Settings/FbxImportSettings.h"
 #include "Editor/Settings/Render/RenderProjectSettings.h"
 #include "Editor/Settings/SettingsStore.h"
+#include "FileSystem/FileTime.h"
 #include "Editor/Assets/ShaderGlslOpen.h"
 #include "EditorApplication/EditorApplication.h"
 #include "Search/UniversalSearchController.h"
@@ -113,12 +124,14 @@
 #include "EditorPanelIds.h"
 #include "EditorPanelManager.h"
 #include "Engine/Rendering/ShadowMapRenderFeature.h"
+#include "Engine/Rendering/CascadeCacheLogFormat.h"
 #include "Engine/Rendering/DrawStreamLookupKey.h"
 #include "Engine/Rendering/Exposure.h"
 #include "Engine/Rendering/ExposureReadbackFeature.h"
 #include "Engine/Rendering/FarRepresentation/FarMatchCheck.h"
 #include "Engine/Rendering/FrameOrchestrator.h"
 #include "Engine/Rendering/IEnvironmentSource.h"
+#include "Engine/Rendering/HlodRuntime.h"
 #include "Engine/Rendering/ImageBasedLightingFeature.h"
 #include "Engine/Rendering/Pipeline/RenderPipeline.h"
 #include "Engine/Rendering/AntiAliasing.h"
@@ -144,7 +157,7 @@
 #include "Logger/RingBufferSink.h"
 #include "Ocean/OceanRenderFeature.h"
 #include "Panels/Animation/AnimationWindowPanel.h"
-#include "Panels/AssetViewPanel.h"
+#include "Panels/AssetView/AssetViewPanel.h"
 #include "Panels/AssetsPanel.h"
 #include "Panels/BuildPanel.h"
 #include "Panels/HierarchyPanel.h"
@@ -196,7 +209,6 @@
 #include "UndoRedo/DuplicateEntitiesCommand.h"
 #include "UndoRedo/EntityComponentsEdit.h"
 #include "UndoRedo/GenericEditUndo.h"
-#include "UndoRedo/Spline/SplineUndoHelpers.h"
 #include "UndoRedo/UndoRedoService.h"
 #include "Types/FlatMap.h"
 #include "Types/FlatSet.h"
@@ -263,7 +275,7 @@ static bool IsMaskedText(UIElement* element)
 // The GUID of the asset at a set_component asset reference's path, from the project's asset manager.
 static GUID ResolveAssetPathGuid(std::string_view path)
 {
-    return EngineCore::GetInstance().GetAssetManager().ResolveAssetGuid(std::filesystem::path(path));
+    return EngineCore::GetInstance().GetAssetManager().ResolveAssetGuid(PathFromUtf8(path));
 }
 
 // Set fields on a reflected component from a JSON object, keyed by field name
@@ -288,6 +300,7 @@ static bool SetReflectedComponentFields(ECS::World* world, ECS::EntityHandle ent
             return false;
     }
 
+    std::vector<const ECS::FieldInfo*> written;
     if (values.is_object())
     {
         for (auto it = values.begin(); it != values.end(); ++it)
@@ -306,9 +319,12 @@ static bool SetReflectedComponentFields(ECS::World* world, ECS::EntityHandle ent
                             outUnapplied->push_back(it.key()); // read-only/hidden: not settable here
                     }
                     else if (std::string reason;
-                             !Editor::WriteFieldValue(it.value(), f, *world, ResolveAssetPathGuid,
-                                                      std::as_writable_bytes(std::span(bytes)), reason) &&
-                             outUnapplied)
+                             Editor::WriteFieldValue(it.value(), f, *world, ResolveAssetPathGuid,
+                                                     std::as_writable_bytes(std::span(bytes)), reason))
+                    {
+                        written.push_back(&f);
+                    }
+                    else if (outUnapplied)
                     {
                         // A refused value leaves the field as it was; the reason names the field,
                         // its kind, its element count and the forms it takes.
@@ -321,7 +337,13 @@ static bool SetReflectedComponentFields(ECS::World* world, ECS::EntityHandle ent
                 outUnapplied->push_back(it.key()); // no field by that name on this component
         }
     }
-    return world->ApplyComponentBytesImmediate(entity, typeId, bytes);
+    if (!world->ApplyComponentBytesImmediate(entity, typeId, bytes))
+        return false;
+    // The new value replaces the kept lines of its field, also when the field had that value already.
+    for (const ECS::PreservedField& line : ECS::CaptureKeptLines(*world, entity, typeId))
+        if (!line.AwaitsField && std::ranges::find(written, ECS::FieldOfSceneKey(line.Field, fields)) != written.end())
+            (void)world->GetUnresolvedComponents().DiscardField(entity, typeId, line.Field);
+    return true;
 }
 
 // Apply named field values from JSON onto a component attached to an entity.
@@ -427,21 +449,19 @@ static ComponentApplyResult ApplyComponentFields(ECS::World* world, ECS::EntityH
     }
     else if (componentName == "Parent")
     {
-        // No reflected field table: set directly as a script reparent does, with no
-        // EditorChangeNotifications; the Hierarchy panel reads it through its Changed<Parent> scan.
-        // A missing or null parent un-parents (Parent{}, as ReparentCommand writes it).
+        // No reflected field table: set as a script reparent does, with no EditorChangeNotifications; the Hierarchy
+        // panel finds it by the write stamp of the Parent column. A missing or null parent un-parents.
         ECS::EntityHandle parentHandle{};
         if (fields.Has("parent") && !fields["parent"].is_null())
         {
             std::string error;
             if (!Editor::ReadEntityJson(fields["parent"], "parent", parentHandle, error))
                 return Editor::RefuseRequest(error + "; null un-parents");
-            if (!world->IsValid(parentHandle))
-                return Editor::RefuseRequest("Invalid parent entity");
+            if (!parentHandle.IsValid())
+                return Editor::RefuseRequest("Invalid parent entity; null un-parents");
         }
-        if (parentHandle == entity)
-            return Editor::RefuseRequest("Cannot parent an entity to itself");
-        world->AddComponentImmediate(entity, Components::Parent{parentHandle});
+        if (const std::string refusal = Editor::WriteParent(*world, entity, parentHandle); !refusal.empty())
+            return Editor::RefuseRequest(refusal);
         suppressNotify = true;
     }
     else if (Editor::IsSplineComponentName(componentName))
@@ -563,9 +583,16 @@ static ComponentApplyResult ApplyComponentFields(ECS::World* world, ECS::EntityH
         // UIDocument, TerrainGrass and every other reflected component go through the reflected
         // field table (Editor::WriteFieldValue). A hand-written branch here would shadow that
         // table and cover fewer fields than the component has.
-        ECS::ComponentTypeId typeId = ECS::ComponentFieldRegistry::FindByName(componentName);
+        const std::string unclear = Scene::SceneSchemaRegistry::DescribeUnclearName(componentName);
+        if (!unclear.empty())
+            return Editor::RefuseRequest("'" + componentName + "' is not clear: " + unclear +
+                                         ". Send the full name of the component");
+        const ECS::ComponentTypeId typeId = Editor::ResolveComponentTypeIdByName(componentName);
+        // A scene format with a name of its own, "Measure" for MeasureComponent, writes through that format.
+        const std::string_view typeName = ECS::ComponentFieldRegistry::GetCanonicalName(typeId);
+        const bool isTypeName = EqualsIgnoreCase(UnqualifiedName(componentName), UnqualifiedName(typeName));
         std::vector<std::string> unapplied;
-        if (typeId != 0 && SetReflectedComponentFields(world, entity, typeId, values, &unapplied))
+        if (isTypeName && SetReflectedComponentFields(world, entity, typeId, values, &unapplied))
         {
             // Before reporting anything: the bytes are already in the world, so a partially
             // applied write must not leave out-of-range values behind on the error path.
@@ -683,20 +710,7 @@ static json CreateDefaultTerrainForEntity(ECS::World* world, ECS::EntityHandle e
 static json BuildRequestedEntity(ECS::World* world, const json& params, ECS::EntityHandle parentHandle,
                                  ECS::EntityHandle& outEntity)
 {
-    auto entity = world->Create();
-    outEntity = entity.GetHandle();
-
-    // Set name if provided.
-    std::string name = params.value("name", "");
-    if (!name.empty())
-    {
-        Components::Name nameComp{};
-        std::strncpy(nameComp.value, name.c_str(), sizeof(nameComp.value) - 1);
-        nameComp.value[sizeof(nameComp.value) - 1] = '\0';
-        world->AddComponentImmediate(entity.GetHandle(), nameComp);
-    }
-
-    // Always add a Transform. Top-level position/rotation/scale default to identity.
+    // Top-level position/rotation/scale default to identity.
     Mathematics::WorldPosition pos{};
     Mathematics::Quaternion rot{};
     Mathematics::Vector3 scl{1.0f, 1.0f, 1.0f};
@@ -715,10 +729,11 @@ static json BuildRequestedEntity(ECS::World* world, const json& params, ECS::Ent
         auto& s = params["scale"];
         scl = Mathematics::Vector3(s.value("x", 1.0f), s.value("y", 1.0f), s.value("z", 1.0f));
     }
-    world->AddComponentImmediate(entity.GetHandle(), Components::Transform::FromTRS(pos, rot, scl));
-
-    if (parentHandle.IsValid())
-        world->AddComponentImmediate(entity.GetHandle(), Components::Parent{parentHandle});
+    const ECS::EntityHandle entity = Editor::MakeSceneEntity(
+        *world, params.value("name", ""), Components::Transform::FromTRS(pos, rot, scl), parentHandle);
+    outEntity = entity;
+    if (!entity.IsValid())
+        return Editor::RefuseRequest("The world has no room for another entity");
 
     // Set components if provided.
     if (params.contains("components") && params["components"].is_object())
@@ -727,7 +742,7 @@ static json BuildRequestedEntity(ECS::World* world, const json& params, ECS::Ent
         if (comps.contains("Terrain"))
         {
             const auto& terrainValues = comps["Terrain"].is_object() ? comps["Terrain"] : json::object();
-            auto err = CreateDefaultTerrainForEntity(world, entity.GetHandle(), terrainValues);
+            auto err = CreateDefaultTerrainForEntity(world, entity, terrainValues);
             if (!err.is_null())
                 return err;
         }
@@ -740,30 +755,12 @@ static json BuildRequestedEntity(ECS::World* world, const json& params, ECS::Ent
             const auto& values = it.value().is_object() ? it.value() : json::object();
             // SuppressNotify is irrelevant here: create_entity announces the
             // whole batch with one WorldStructureChanged.
-            auto applied = ApplyComponentValues(world, entity.GetHandle(), it.key(), values);
+            auto applied = ApplyComponentValues(world, entity, it.key(), values);
             if (!applied.Error.is_null())
                 return applied.Error;
         }
     }
     return json{};
-}
-
-// A snapshot edit of the spline `entity` already has, for a set_component SplineComponent that
-// rewrites it in place; inactive when the entity has no live spline.
-static Editor::UndoRedoService::InteractiveEdit BeginExistingSplineEdit(Editor::UndoRedoService& undo, ECS::World* world,
-                                                                        ECS::EntityHandle entity,
-                                                                        Editor::EditorChangeNotifications* notifications,
-                                                                        const std::string& label)
-{
-    auto* service = SplineECS::SplineService::TryGet();
-    const auto* spline = world->GetComponent<Components::SplineComponent>(entity);
-    if (!service || !spline)
-        return {};
-    const SplineECS::SplineHandle handle(spline->SplineDataIndex, spline->SplineDataGeneration);
-    if (!service->IsValid(handle))
-        return {};
-    return undo.BeginInteractiveEdit(
-        label, Editor::SplineUndo::MakeSplineEditableSnapshotTarget(service, handle, world, entity, notifications));
 }
 
 static void NotifyComponentWrite(Editor::EditorChangeNotifications* notifications, ECS::World* world,
@@ -804,9 +801,7 @@ static ComponentApplyResult ApplyComponentWrite(Editor::UndoRedoService* undo,
 }
 
 // set_component's write as one undo step (with `undo`): the entity's components before and after
-// (CommitEntityComponentsEdit) and, for a SplineComponent, the points of the spline it rewrites
-// in place, which live in the spline service rather than in component bytes. A refused write
-// records nothing.
+// (CommitEntityComponentsEdit). A refused write records nothing.
 static ComponentApplyResult CommitComponentWrite(Editor::UndoRedoService* undo,
                                                  Editor::EditorChangeNotifications* notifications, ECS::World* world,
                                                  ECS::EntityHandle entity, const std::string& componentName,
@@ -817,11 +812,7 @@ static ComponentApplyResult CommitComponentWrite(Editor::UndoRedoService* undo,
         return ApplyComponentWrite(undo, notifications, world, entity, componentName, values, label, markDirty);
     ComponentApplyResult applied;
     Editor::CommitGenericEdit(*world, *undo, label, [&]() {
-        Editor::UndoRedoService::InteractiveEdit splineEdit;
-        if (Editor::IsSplineComponentName(componentName))
-            splineEdit = BeginExistingSplineEdit(*undo, world, entity, notifications, label);
         applied = ApplyComponentWrite(undo, notifications, world, entity, componentName, values, label, markDirty);
-        splineEdit.Commit();
     });
     return applied;
 }
@@ -837,12 +828,53 @@ static json BuildRequestedEntityOrNone(ECS::World* world, const json& params, EC
     return refusal;
 }
 
-// The title the Undo History panel shows for step `id`. An id that holds no step gives the pending
-// action's title: the last undo index while a command is pending.
-static std::string UndoStepLabel(const Editor::UndoRedoService& undo, Editor::UndoRedoService::NodeId id)
+// A time of the undo history in milliseconds since the epoch, as the undo requests report it.
+static int64_t UndoTimestampMs(std::chrono::system_clock::time_point time)
 {
-    const auto* node = undo.FindHistoryNode(id);
-    return node ? node->GetTitle() : undo.GetPendingTitle();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(time.time_since_epoch()).count();
+}
+
+// The applied steps as get_undo_stack reports them: index 0 is the oldest, the last is the next to undo. A pending
+// command is the last one and has no time yet.
+static json DescribeUndoSteps(const Editor::UndoRedoService& undo)
+{
+    json steps = json::array();
+    for (const auto id : undo.GetUndoPath())
+    {
+        const auto& node = *undo.FindHistoryNode(id);
+        steps.push_back({{"index", steps.size()},
+                         {"id", id},
+                         {"type", node.GetTypeName()},
+                         {"label", node.GetTitle()},
+                         {"timestampMs", UndoTimestampMs(node.Timestamp)},
+                         {"isNextUndo", false}});
+    }
+    if (const char* pendingType = undo.GetPendingTypeName())
+        steps.push_back({{"index", steps.size()},
+                         {"id", undo.GetPendingActionId()},
+                         {"type", pendingType},
+                         {"label", undo.GetPendingTitle()},
+                         {"timestampMs", int64_t{0}},
+                         {"isNextUndo", false}});
+    if (!steps.empty())
+        steps.back()["isNextUndo"] = true;
+    return steps;
+}
+
+// The steps that Redo applies as get_undo_stack reports them: index 0 is the next to redo.
+static json DescribeRedoSteps(const Editor::UndoRedoService& undo)
+{
+    json steps = json::array();
+    for (const auto id : undo.GetRedoPath())
+    {
+        const auto& node = *undo.FindHistoryNode(id);
+        steps.push_back({{"index", steps.size()},
+                         {"id", id},
+                         {"type", node.GetTypeName()},
+                         {"label", node.GetTitle()},
+                         {"isNextRedo", steps.empty()}});
+    }
+    return steps;
 }
 
 static std::string EntityNameFromWorld(ECS::World* world, ECS::EntityHandle entity)
@@ -1108,8 +1140,8 @@ static json EncodeCapturePng(const std::vector<uint8_t>& rgba8, uint32_t width, 
     output.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
     output.close();
     if (!output)
-        return Editor::RefuseRequest("Capture write failed: " + filePath.string());
-    return json{{"filePath", filePath.string()}, {"pngBase64", Base64Encode(png)}};
+        return Editor::RefuseRequest("Capture write failed: " + PathToNativeUtf8(filePath));
+    return json{{"filePath", PathToNativeUtf8(filePath)}, {"pngBase64", Base64Encode(png)}};
 }
 
 static json FinishResourceCaptureResult(Rendering::ViewReadbackResult readback,
@@ -1289,6 +1321,72 @@ static FlatMap<std::string, uint32_t> BuildNamedCommandIds()
     for (const auto& [name, id] : entries)
         commandIds.InsertOrAssign(name, id);
     return commandIds;
+}
+
+// The outcome counts of the first `cascadeCount` cascades of a view, as get_render_stats answers them: frames drawn,
+// cached, deferred by the motion cap and held after a skipped cull, the cause of each drawn frame by its log name,
+// the caster changes that reached the cascade by source, the reach tests of those changes and the draws by static
+// layer mode. `stats` is null for a view the cache never saw.
+static json CascadeOutcomeCountsJson(
+    const Engine::Renderer::CascadeShadowCache::ViewOutcomeCounts& counts,
+    const std::array<Engine::Renderer::CascadeShadowCache::Stats,
+                     Engine::Renderer::CascadeShadowCache::kMaxCascadesPerView>* stats,
+    uint32_t cascadeCount)
+{
+    using Engine::Renderer::CascadeCacheDirtyCause;
+    using Engine::Renderer::CascadeFrameOutcome;
+    using Engine::Renderer::ShadowCasterChangeSource;
+    using Engine::Renderer::StaticCasterLayerMode;
+    json cascades = json::array();
+    for (uint32_t c = 0; c < cascadeCount && c < counts.size(); ++c)
+    {
+        const auto& cascade = counts[c];
+        json causes = json::object();
+        for (size_t cause = 0; cause < cascade.DrawnCauses.size(); ++cause)
+            causes[Engine::Renderer::CascadeCacheDirtyCauseName(static_cast<CascadeCacheDirtyCause>(cause))] =
+                cascade.DrawnCauses[cause];
+        json staticModes = json::object();
+        for (size_t mode = 0; mode < cascade.StaticModes.size(); ++mode)
+            staticModes[Engine::Renderer::StaticCasterLayerModeName(static_cast<StaticCasterLayerMode>(mode))] =
+                cascade.StaticModes[mode];
+        const auto bySource = [&cascade](ShadowCasterChangeSource source)
+        { return cascade.ChangesBySource[static_cast<size_t>(source)]; };
+        cascades.push_back({{"index", c},
+                            {"drawn", cascade.Frames[static_cast<size_t>(CascadeFrameOutcome::Drawn)]},
+                            {"cached", cascade.Frames[static_cast<size_t>(CascadeFrameOutcome::Cached)]},
+                            {"deferred", cascade.Frames[static_cast<size_t>(CascadeFrameOutcome::Deferred)]},
+                            {"held", cascade.Frames[static_cast<size_t>(CascadeFrameOutcome::Held)]},
+                            {"drawnCauses", std::move(causes)},
+                            {"changes",
+                             {{"transform", bySource(ShadowCasterChangeSource::Transform)},
+                              {"pose", bySource(ShadowCasterChangeSource::Pose)},
+                              {"presence", bySource(ShadowCasterChangeSource::Presence)},
+                              {"deformed", cascade.DeformedAdvances},
+                              {"unbounded", cascade.UnboundedAdvances},
+                              {"largestBound", cascade.LargestDisplacementBound}}},
+                            {"reachTests", stats != nullptr ? (*stats)[c].CasterChangeTests : 0u},
+                            {"staticModes", std::move(staticModes)}});
+    }
+    return cascades;
+}
+
+// The HLOD clusters of the bound world, as get_render_stats answers them: how many there are, how many draw their
+// proxy in place of their members, and the proxy entities of those clusters. One selection serves
+// every view, so each view's slices may draw these proxies, less what their culls drop.
+static json HlodProxyCountsJson(const Hlod::HlodRuntime& runtime)
+{
+    uint32_t proxyClusters = 0u;
+    uint64_t residentProxies = 0u;
+    for (const Hlod::RuntimeCluster& cluster : runtime.GetClusters())
+    {
+        if (!cluster.ProxyActive)
+            continue;
+        ++proxyClusters;
+        residentProxies += cluster.Proxies.size();
+    }
+    return {{"clusters", runtime.GetClusters().size()},
+            {"proxyClusters", proxyClusters},
+            {"residentProxies", residentProxies}};
 }
 
 // The lines that the last save of the scene document left out because another component sets their fields, as
@@ -1650,11 +1748,7 @@ static json SerializeEntityComponents(ECS::World* world, ECS::EntityHandle entit
             if (name.starts_with(ECS::kComponentDisabledNamePrefix))
                 continue;
 
-            // The key drops a native component's C++ namespace and keeps a script component's own
-            // namespace ("Game.Combat.Health"): two script components with one class name can sit on
-            // one entity, and set_component finds each by its key.
-            if (const size_t scope = name.rfind("::"); scope != std::string::npos)
-                name.erase(0, scope + 2);
+            name = Editor::DebugPortComponentName(typeId, name);
             if (!serialized.Contains(typeId))
                 components[name] = SerializeDynamicComponent(world, entity, typeId);
             AddComponentEnabledState(components[name], world, entity, typeId);
@@ -2522,6 +2616,83 @@ static json ReadSceneLoadStatus(const SceneLoadTracker& tracker)
                 {"categories", std::move(categories)}};
 }
 
+static json OpenAnimationForDebugPort(const std::vector<std::unique_ptr<UIElement>>& panelStorage,
+                                      EditorPanelManager* panelManager,
+                                      EditorApplication::EditorWindowContext* mainWindow,
+                                      const std::filesystem::path& path,
+                                      std::string_view ext)
+{
+    auto* animationPanel = FindAnimationPanelOfKind(panelStorage, AnimationWindowPanel::PanelKind::Animation);
+    auto* targetPanel = animationPanel;
+    const char* targetPanelId = EditorPanelIds::Animation;
+    if (ext == ".timeline")
+    {
+        targetPanel = FindAnimationPanelOfKind(panelStorage, AnimationWindowPanel::PanelKind::Timeline);
+        targetPanelId = EditorPanelIds::Timeline;
+    }
+    else if (ext == ".clipset")
+    {
+        targetPanel = FindAnimationPanelOfKind(panelStorage, AnimationWindowPanel::PanelKind::ClipEditor);
+        targetPanelId = EditorPanelIds::ClipEditor;
+    }
+    if (!targetPanel)
+        targetPanel = animationPanel ? animationPanel : FindPanel<AnimationWindowPanel>(panelStorage);
+    if (!targetPanel)
+        return Editor::RefuseRequest("Animation panel not found");
+    if (panelManager && mainWindow)
+        panelManager->ShowOrActivatePanel(mainWindow, targetPanelId, EditorPanelIds::SceneView);
+    if (!targetPanel->OpenAnimationAssetPath(path))
+        return Editor::RefuseRequest(targetPanel->IsAskingAboutUnsavedChanges()
+                                         ? "Not open yet: the window asks about the unsaved changes of its open file. "
+                                           "Press a button of the question with click_element"
+                                         : "Animation panel failed to open asset");
+    return json{{"ok", true}, {"path", PathToNativeUtf8(path)}};
+}
+
+static json OpenGraphForDebugPort(EditorApplication& app,
+                                  const std::function<bool(const std::filesystem::path&)>& openGraphAsset,
+                                  const std::filesystem::path& path,
+                                  std::string_view ext)
+{
+    if (ext == ".glsl" && !Editor::FileIsShaderGraphGlsl(path))
+        return Editor::RefuseRequest("GLSL is not a shader graph file (use script editor instead)");
+
+    const auto started = std::chrono::steady_clock::now();
+    if (!openGraphAsset(path))
+        return Editor::RefuseRequest("Graph panel failed to open asset");
+
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - started)
+                               .count();
+    GraphPanel* opened = GraphPanel::FindLiveLastOpened();
+    const std::string kind = opened ? std::string(opened->PanelKindId())
+                                    : KindIdFromGraphExtension(ext);
+    std::string panelId;
+    if (opened && !app.m_Windows.empty() && app.m_Windows[0] && app.m_Windows[0]->docking)
+    {
+        for (const auto& [id, element] : app.m_Windows[0]->docking->GetPanels())
+        {
+            if (element == opened)
+            {
+                panelId = id;
+                break;
+            }
+        }
+    }
+    if (panelId.empty())
+    {
+        if (const char* kindDock = GraphDockPanelIdForKind(kind))
+            panelId = kindDock;
+        else
+            panelId = EditorPanelIds::NodeGraph;
+    }
+    return json{{"ok", true},
+                {"path", PathToNativeUtf8(path)},
+                {"panel", panelId},
+                {"kindId", kind},
+                {"openMs", elapsedMs}};
+}
+
 void RegisterDebugHandlers(EditorDebugServer& server,
                            EditorApplication& app,
                            Logger::RingBufferSink* ringBufferSink)
@@ -2548,7 +2719,7 @@ void RegisterDebugHandlers(EditorDebugServer& server,
         if (app.m_SceneEditor)
         {
             if (const auto activeScene = app.m_SceneEditor->GetActiveScenePath())
-                result["scenePath"] = activeScene->string();
+                result["scenePath"] = PathToNativeUtf8(*activeScene);
             else
                 result["scenePath"] = "";
             result["sceneDirty"] = app.m_SceneEditor->IsSceneDirty();
@@ -2556,24 +2727,37 @@ void RegisterDebugHandlers(EditorDebugServer& server,
             // backup / save as / revert scene) silently park pending opens until
             // answered, so agents need to see them without a screenshot. Answer via
             // respond_modal or avoid them with open_scene restorePolicy. The
-            // loadFailed and notice dialogs park nothing but block execute_command
-            // until respond_modal ok dismisses them.
+            // loadFailed, notice and noticeQuestion dialogs park nothing but block execute_command
+            // until respond_modal answers them.
             const std::string modalKind = app.m_SceneEditor->GetActiveModalKind();
             result["modal"] = json{{"open", !modalKind.empty()},
                                    {"kind", modalKind.empty() ? json() : json(modalKind)}};
+            // The start opened the saved scene and kept its autosave backup; open_scene with restorePolicy
+            // "restore" or "discard" answers about it. The times are ISO 8601 UTC.
+            if (const auto& kept = app.m_SceneEditor->GetKeptStartupBackup())
+                result["keptStartupBackup"] = json{
+                    {"scenePath", PathToNativeUtf8(kept->ScenePath)},
+                    {"backupFolder", PathToNativeUtf8(kept->BackupFolder)},
+                    {"backupTime", kept->BackupTime ? json(FileSystem::UtcFileTimeText(*kept->BackupTime)) : json()},
+                    {"olderThanLastChanges", kept->OlderThanLastChanges},
+                    {"newerSceneTime",
+                     kept->NewerSceneTime ? json(FileSystem::UtcFileTimeText(*kept->NewerSceneTime)) : json()},
+                    {"restoresAsNewScene", kept->RestoresAsNewScene}};
+            else
+                result["keptStartupBackup"] = json();
 
             // A failed open is otherwise invisible here: open_scene only reports
             // that it QUEUED the request, and an entityCount taken afterwards
-            // looks perfectly plausible while the world holds a partial load. A
+            // looks perfectly plausible while the world holds another scene. A
             // non-null sceneLoadError means the world is not the scene anyone
             // asked for; worldCleared distinguishes "your previous scene is gone"
             // from "the open document survived".
             if (const auto& failure = app.m_SceneEditor->GetLastSceneLoadFailure())
             {
                 result["sceneLoadError"] = json{
-                    {"path", failure->DocumentPath.string()},
+                    {"path", PathToNativeUtf8(failure->DocumentPath)},
                     {"message", failure->Message},
-                    {"file", failure->ErrorFile.string()},
+                    {"file", PathToNativeUtf8(failure->ErrorFile)},
                     {"line", failure->ErrorLine},
                     {"worldCleared", failure->WorldCleared},
                     {"entitiesInWorld", failure->EntitiesInWorld}};
@@ -2601,6 +2785,7 @@ void RegisterDebugHandlers(EditorDebugServer& server,
         else
         {
             result["scenePath"] = "";
+            result["keptStartupBackup"] = json();
             result["sceneLoadError"] = json();
             result["sceneDegraded"] = json();
         }
@@ -2691,7 +2876,7 @@ void RegisterDebugHandlers(EditorDebugServer& server,
         { return value.has_value() ? json(*value) : json(nullptr); };
         result["session"] = {
             {"label", optionalString(session.SessionLabel)},
-            {"worktreePath", session.WorktreePath.has_value() ? json(session.WorktreePath->string()) : json(nullptr)},
+            {"worktreePath", session.WorktreePath.has_value() ? json(PathToNativeUtf8(*session.WorktreePath)) : json(nullptr)},
             {"worktreeName", optionalString(session.WorktreeName)},
             {"branchAtLaunch", optionalString(session.BranchAtLaunch)},
             {"buildConfig", session.BuildConfig}
@@ -2794,6 +2979,7 @@ void RegisterDebugHandlers(EditorDebugServer& server,
     //                  restores the autosave staging. With "prompt", a raised
     //                  modal silently blocks the open — poll get_editor_state
     //                  (modal field) and answer via respond_modal.
+    // A request while Play Mode runs, or of a name that is not a scene file, is refused with the fix.
     // A failed open raises the loadFailed notice whatever the policy, because
     // the user at the editor needs it as much as the caller; the caller reads
     // the same failure from get_editor_state.sceneLoadError and dismisses the
@@ -2817,7 +3003,9 @@ void RegisterDebugHandlers(EditorDebugServer& server,
         else if (policyStr != "prompt")
             return Editor::RefuseRequest("restorePolicy must be prompt, discard, or restore");
 
-        app.m_SceneEditor->RequestOpenScene(std::filesystem::path(pathStr), additive, policy);
+        std::string refusal;
+        if (!app.m_SceneEditor->RequestOpenScene(PathFromUtf8(pathStr), additive, policy, &refusal))
+            return Editor::RefuseRequest(refusal);
         return json{{"queued", true}, {"path", pathStr}, {"additive", additive},
                     {"restorePolicy", policyStr}}; });
 
@@ -2830,6 +3018,7 @@ void RegisterDebugHandlers(EditorDebugServer& server,
     //   revertScene   -> confirm | cancel
     //   loadFailed    -> ok
     //   notice        -> ok
+    //   noticeQuestion -> confirm | cancel
     // get_editor_state reports which modal is up under "modal".
     server.RegisterHandler("respond_modal", [&app](const EditorDebugServer::RequestContext& ctx) -> json
                            {
@@ -2857,7 +3046,8 @@ void RegisterDebugHandlers(EditorDebugServer& server,
             return Editor::RefuseRequest("Scene editor is not available");
 
         const std::string pathStr = ctx.params.value("path", "");
-        // A degraded scene will not overwrite its own source without this. Automation is the easiest
+        // A degraded scene will not overwrite its own source without this, and a save will not replace a file that
+        // another program changed (SceneDocumentManager::FindWhatSaveReplaces). Automation is the easiest
         // way to destroy such a file silently — no modal stands in the way — so refusing is the
         // default and consent has to be typed.
         const bool force = ctx.params.value("force", false);
@@ -2877,7 +3067,7 @@ void RegisterDebugHandlers(EditorDebugServer& server,
                         {"linesLeftOut", LinesLeftOutJson(*app.m_SceneEditor)}};
         }
 
-        std::filesystem::path scenePath(pathStr);
+        std::filesystem::path scenePath = PathFromUtf8(pathStr);
         if (scenePath.is_relative())
         {
             const auto& assetRoot = EngineCore::GetInstance().GetResolvedAssetRoot();
@@ -2962,37 +3152,18 @@ void RegisterDebugHandlers(EditorDebugServer& server,
             result["gameViewViewportFocused"] = activation->viewportFocused;
         }
 
+        if (!request.IsEnter() || after != Editor::PlayModeState::Edit)
+            return result;
+
         // A script build holds the entry: play mode starts when it finishes, and the
         // "Entering Play Mode" dialog shows the build until then.
-        if (request.IsEnter() && after == Editor::PlayModeState::Edit &&
-            playMode->GetEntryGate().GetPhase() == Editor::PlayModeEntryGate::Phase::Waiting)
+        const std::string why = playMode->DescribeEntryNotStarted();
+        if (why.empty() && playMode->GetEntryGate().GetPhase() == Editor::PlayModeEntryGate::Phase::Waiting)
         {
             result["waitingForScriptBuild"] = true;
             return result;
         }
-
-        // A failed script build refuses play until the module rebuilds; say which build.
-        if (request.IsEnter() && after == Editor::PlayModeState::Edit &&
-            playMode->GetEntryGate().GetPhase() == Editor::PlayModeEntryGate::Phase::Failed)
-        {
-            const Editor::ScriptBuildSnapshot& build = playMode->GetEntryGate().GetSnapshot();
-            std::string why = "play mode did not start; the latest script build failed:";
-            for (const std::string& module : build.FailedModules)
-                why += " " + module;
-            if (!build.FirstError.empty())
-                why += " (" + build.FirstError + ")";
-            return Editor::RefuseRequest(why, std::move(result));
-        }
-
-        // EnterPlayMode refuses without a world, or while a deferred scene build is
-        // still resolving entities, and says so only to the log. Report it rather
-        // than answering ok with the editor still sitting in Edit.
-        if (request.IsEnter() && after == Editor::PlayModeState::Edit)
-            return Editor::RefuseRequest("play mode did not start; no world is open, the scene is still loading, "
-                                         "or the pre-play snapshot failed — see the editor log",
-                                         std::move(result));
-
-        return result; });
+        return Editor::RefuseRequest("play mode did not start: " + why, std::move(result)); });
 
     // focus_view — bring the Scene View or Game View tab to the front of its dock
     // group in the main window and give that view the input focus it expects.
@@ -3069,15 +3240,27 @@ void RegisterDebugHandlers(EditorDebugServer& server,
     // 4e3b. world mark-ups: the agent's side of the visual conversation
     RegisterMarkupDebugHandlers(server, app);
 
+    // 4e3c. indoor GI reference path tracer: progressive ray-query ground truth
+    RegisterGIReferenceDebugHandlers(server, app.m_RenderGraphTicks);
+
     // 4e4. folder thumbnail bakes (the Assets panel's Generate Thumbnails)
     RegisterThumbnailDebugHandlers(server, app.m_ThumbnailProvider);
+
+    // publish_package
+    // Shows what a new manifest changes for the people who use a package, and writes it when asked.
+    //   package: required, the name in the package's package.json.
+    //   write: true writes the manifest; without it nothing is written.
+    server.RegisterHandler("publish_package", [](const EditorDebugServer::RequestContext& ctx) {
+        return Editor::PublishPackageRequest(ctx.params)
+            .Answer(EngineCore::GetInstance().GetAssetManager().GetRegistry());
+    });
 
     // 4f. GPU vendor, which graphics tools are attached to the live device, and
     //     Nsight Graphics capture triggering
     RegisterGpuToolingHandlers(server, app);
 
-    // 4f2. start_frame_recording / stop_frame_recording: every presented frame to PNG files
-    FrameSequenceRecorder::RegisterHandlers(server, app);
+    // 4f2. Record the primary viewport or window to PNG or raw frames.
+    FrameSequenceRecorder::RegisterHandlers(server, app, app.m_UiReplayScenarioPath.has_value());
 
     // 4g. an assistant session's binding and its permission for actions outside the
     //     editor, answered by the gate that claims them
@@ -3085,6 +3268,9 @@ void RegisterDebugHandlers(EditorDebugServer& server,
 
     // 4h. the engine job system: what every pool thread runs, lane and channel backlogs
     RegisterJobSystemDebugHandlers(server);
+
+    // 4h2. how many spline recipes an update observes, and how many an audit found out of date
+    RegisterSplineRecipeDebugHandlers(server);
 
     // 4i. the editor's per-frame phase history: which phase each recent frame spent its time in
     RegisterFramePhaseDebugHandlers(server, app.GetFramePhaseHistory(), app);
@@ -3121,11 +3307,10 @@ void RegisterDebugHandlers(EditorDebugServer& server,
         std::vector<ECS::ComponentTypeId> matchingTypeIds;
         if (!checker)
         {
-            if (const ECS::ComponentTypeId reflectedTypeId =
-                    ECS::ComponentFieldRegistry::FindByName(componentName);
-                reflectedTypeId != 0)
+            if (const ECS::ComponentTypeId typeId = Editor::ResolveComponentTypeIdByName(componentName);
+                typeId != 0)
             {
-                matchingTypeIds.push_back(reflectedTypeId);
+                matchingTypeIds.push_back(typeId);
             }
 
             const std::string suffix = "::" + componentName;
@@ -4546,7 +4731,7 @@ void RegisterDebugHandlers(EditorDebugServer& server,
             return Editor::RefuseRequest(outcome.Refusal);
         json pathsOut = json::array();
         for (const auto& path : paths)
-            pathsOut.push_back(path.lexically_normal().string());
+            pathsOut.push_back(PathToNativeUtf8(path.lexically_normal()));
         // "accepted": the target took the payload and its PerformDrop ran; PerformDrop reports
         // no result, so whether the drop did what it should is read from its effect.
         return json{{"accepted", outcome.Accepted}, {"reason", outcome.Reason},
@@ -4725,7 +4910,7 @@ void RegisterDebugHandlers(EditorDebugServer& server,
             return Editor::RefuseRequest("Missing 'path' (e.g. 'Models/BusinessMale.fbx')");
 
         auto& am = EngineCore::GetInstance().GetAssetManager();
-        const GUID modelGuid = am.ResolveAssetGuid(modelPath);
+        const GUID modelGuid = am.ResolveAssetGuid(PathFromUtf8(modelPath));
         if (modelGuid.IsNull())
             return Editor::RefuseRequest("Could not resolve model path: " + modelPath);
 
@@ -4733,7 +4918,7 @@ void RegisterDebugHandlers(EditorDebugServer& server,
         GUID clipGuid;
         if (!clipPath.empty())
         {
-            clipGuid = am.ResolveAssetGuid(clipPath);
+            clipGuid = am.ResolveAssetGuid(PathFromUtf8(clipPath));
             if (clipGuid.IsNull())
                 return Editor::RefuseRequest("Could not resolve clip path: " + clipPath);
         }
@@ -4755,7 +4940,7 @@ void RegisterDebugHandlers(EditorDebugServer& server,
         auto state = std::make_shared<SpawnState>();
         state->modelGuid = modelGuid;
         state->clipGuid = clipGuid;
-        state->rootName = ctx.params.value("name", std::filesystem::path(modelPath).stem().string());
+        state->rootName = ctx.params.value("name", PathToUtf8(PathFromUtf8(modelPath).stem()));
         if (ctx.params.contains("position") && ctx.params["position"].is_object())
         {
             const auto& p = ctx.params["position"];
@@ -4829,18 +5014,8 @@ void RegisterDebugHandlers(EditorDebugServer& server,
                 {
                     clipIndex = Engine::Renderer::ClipStore::Instance().GetOrLoadClipIndex(state->clipGuid, am2);
                     if (clipIndex != 0)
-                    {
-                        for (auto e : created.submeshEntities)
-                        {
-                            Components::AnimatorRef anim{};
-                            anim.ClipIndex = clipIndex;
-                            anim.Time = 0.0f;
-                            anim.Speed = state->speed;
-                            anim.Flags = (state->loop ? Components::AnimatorRef::kFlag_Loop : 0u)
-                                       | (state->paused ? Components::AnimatorRef::kFlag_Paused : 0u);
-                            world2->AddComponentImmediate(e, anim);
-                        }
-                    }
+                        Editor::ApplySpawnedModelClip(*world2, created.rootEntity, clipIndex, state->speed, state->loop,
+                                                      state->paused);
                 }
 
                 if (app.m_ChangeNotifications)
@@ -4887,7 +5062,7 @@ void RegisterDebugHandlers(EditorDebugServer& server,
             return Editor::RefuseRequest("Missing 'modelPath' (e.g. 'Models/BusinessMale.fbx')");
 
         auto& am = EngineCore::GetInstance().GetAssetManager();
-        const GUID modelGuid = am.ResolveAssetGuid(modelPath);
+        const GUID modelGuid = am.ResolveAssetGuid(PathFromUtf8(modelPath));
         if (modelGuid.IsNull())
             return Editor::RefuseRequest("Could not resolve modelPath: " + modelPath);
 
@@ -4907,7 +5082,7 @@ void RegisterDebugHandlers(EditorDebugServer& server,
         GUID clipGuid;
         if (!clipPath.empty())
         {
-            clipGuid = am.ResolveAssetGuid(clipPath);
+            clipGuid = am.ResolveAssetGuid(PathFromUtf8(clipPath));
             if (clipGuid.IsNull())
                 return Editor::RefuseRequest("Could not resolve clipPath: " + clipPath);
             // Force the clip asset to fully import as well — required so
@@ -4934,7 +5109,7 @@ void RegisterDebugHandlers(EditorDebugServer& server,
         }
 
         const std::string rootName = ctx.params.value("name",
-            std::filesystem::path(modelPath).stem().string());
+            PathToUtf8(PathFromUtf8(modelPath).stem()));
 
         auto created = Engine::Renderer::ModelEntityFactory::CreateFromModel(
             *rs, *world, *modelPtr, modelGuid, rootName, Editor::GetFbxModelEntityFactoryOptions());
@@ -4956,9 +5131,7 @@ void RegisterDebugHandlers(EditorDebugServer& server,
             }
         }
 
-        // Wire AnimatorRef on every skinned submesh entity. ModelEntityFactory
-        // already adds a default AnimatorRef (no clip); we replace it with the
-        // requested clip index here.
+        // Write the clip into the producers of the model's pose subtree.
         //
         // Also set Animator.clipGuid on the root entity so play-mode entry
         // doesn't wipe the clip selection. The runtime resolves clipGuid →
@@ -4973,16 +5146,7 @@ void RegisterDebugHandlers(EditorDebugServer& server,
                 const bool loop   = ctx.params.value("loop", true);
                 const bool paused = ctx.params.value("paused", false);
                 const float speed = ctx.params.value("speed", 1.0f);
-                for (auto e : created.submeshEntities)
-                {
-                    Components::AnimatorRef anim{};
-                    anim.ClipIndex = clipIndex;
-                    anim.Time = 0.0f;
-                    anim.Speed = speed;
-                    anim.Flags = (loop ? Components::AnimatorRef::kFlag_Loop : 0u)
-                               | (paused ? Components::AnimatorRef::kFlag_Paused : 0u);
-                    world->AddComponentImmediate(e, anim);
-                }
+                Editor::ApplySpawnedModelClip(*world, created.rootEntity, clipIndex, speed, loop, paused);
 
                 // Stamp the Animator.clipGuid on whichever entity currently
                 // owns the Animator component (root for multi-submesh, or the
@@ -5051,11 +5215,11 @@ void RegisterDebugHandlers(EditorDebugServer& server,
             return Editor::RefuseRequest("Missing 'modelPath'");
 
         auto& am = EngineCore::GetInstance().GetAssetManager();
-        const GUID modelGuid = am.ResolveAssetGuid(modelPath);
+        const GUID modelGuid = am.ResolveAssetGuid(PathFromUtf8(modelPath));
         if (modelGuid.IsNull())
             return Editor::RefuseRequest("Could not resolve modelPath: " + modelPath);
 
-        const std::filesystem::path absModelPath = am.ResolveAssetPath(modelPath);
+        const std::filesystem::path absModelPath = am.ResolveAssetPath(PathFromUtf8(modelPath));
 
         std::vector<ECS::EntityHandle> entities;
         if (ctx.params.contains("entityIds") && ctx.params["entityIds"].is_array())
@@ -5233,38 +5397,8 @@ void RegisterDebugHandlers(EditorDebugServer& server,
                     {"undoName", undoName},
                     {"canUndo", app.CanUndo()}}; });
 
-    // 10b. undo / redo — drive the real editor undo stack, identical to Ctrl+Z /
-    // Ctrl+Y and the toolbar buttons (EditorApplication::Undo/Redo → UndoRedoService).
-    // Runs on the main thread via FlushPendingRequests (same phase as keyboard input).
-    server.RegisterHandler("undo", [&app](const EditorDebugServer::RequestContext& /*ctx*/) -> json
-                           {
-        const bool could = app.CanUndo();
-        const std::string undoneName = app.GetUndoTitle();
-
-        app.Undo();
-
-        return json{{"ok", true},
-                    {"undone", could},
-                    {"undoneName", undoneName},
-                    {"canUndo", app.CanUndo()},
-                    {"canRedo", app.CanRedo()},
-                    {"nextUndo", app.GetUndoTitle()},
-                    {"nextRedo", app.GetRedoTitle()}}; });
-
-    server.RegisterHandler("redo", [&app](const EditorDebugServer::RequestContext& /*ctx*/) -> json
-                           {
-        const bool could = app.CanRedo();
-        const std::string redoneName = app.GetRedoTitle();
-
-        app.Redo();
-
-        return json{{"ok", true},
-                    {"redone", could},
-                    {"redoneName", redoneName},
-                    {"canUndo", app.CanUndo()},
-                    {"canRedo", app.CanRedo()},
-                    {"nextUndo", app.GetUndoTitle()},
-                    {"nextRedo", app.GetRedoTitle()}}; });
+    // 10b. undo / redo: the real editor undo stack, on the main thread, as keyboard input.
+    RegisterUndoDebugHandlers(server, app.m_UndoRedo);
 
     // 10c. get_undo_stack — dump the undo/redo stacks for inspection. Each entry
     // reports its step id, its command type (DeleteEntitiesCommand vs WorldSnapshotCommand vs …),
@@ -5276,43 +5410,13 @@ void RegisterDebugHandlers(EditorDebugServer& server,
         if (!svc)
             return Editor::RefuseRequest("No undo service");
 
-        const std::size_t undoCount = svc->GetUndoCount();
-        const std::size_t redoCount = svc->GetRedoCount();
-
-        auto epochMs = [](std::chrono::system_clock::time_point tp) -> int64_t
-        {
-            return std::chrono::duration_cast<std::chrono::milliseconds>(tp.time_since_epoch()).count();
-        };
-
-        // Undo: index 0 = oldest, last = next-to-undo (top of stack).
-        json undo = json::array();
-        for (std::size_t i = 0; i < undoCount; ++i)
-        {
-            const char* type = svc->GetUndoTypeNameAt(i);
-            undo.push_back({{"index", static_cast<uint64_t>(i)},
-                            {"id", svc->GetUndoEntryIdAt(i)},
-                            {"type", type ? std::string(type) : std::string()},
-                            {"label", UndoStepLabel(*svc, svc->GetUndoEntryIdAt(i))},
-                            {"timestampMs", epochMs(svc->GetUndoTimestampAt(i))},
-                            {"isNextUndo", i + 1 == undoCount}});
-        }
-
-        // Redo: index 0 = next-to-redo (most recently undone).
-        json redo = json::array();
-        for (std::size_t i = 0; i < redoCount; ++i)
-        {
-            const char* type = svc->GetRedoTypeNameAt(i);
-            redo.push_back({{"index", static_cast<uint64_t>(i)},
-                            {"id", svc->GetRedoEntryIdAt(i)},
-                            {"type", type ? std::string(type) : std::string()},
-                            {"label", UndoStepLabel(*svc, svc->GetRedoEntryIdAt(i))},
-                            {"isNextRedo", i == 0}});
-        }
+        json undo = DescribeUndoSteps(*svc);
+        json redo = DescribeRedoSteps(*svc);
 
         json result;
-        result["undoCount"] = static_cast<uint64_t>(undoCount);
-        result["redoCount"] = static_cast<uint64_t>(redoCount);
-        result["cursor"] = static_cast<uint64_t>(undoCount);
+        result["undoCount"] = undo.size();
+        result["redoCount"] = redo.size();
+        result["cursor"] = undo.size();
         result["canUndo"] = svc->CanUndo();
         result["canRedo"] = svc->CanRedo();
         result["nextUndo"] = svc->GetNextUndoStep().Title;
@@ -5327,7 +5431,7 @@ void RegisterDebugHandlers(EditorDebugServer& server,
         result["nodes"] = json::array();
         for (const auto& node : svc->GetHistoryNodes())
             result["nodes"].push_back({{"id", node.Id}, {"number", node.Number}, {"parentId", node.Parent},
-                {"label", node.GetTitle()}, {"type", node.GetTypeName()}, {"timestampMs", epochMs(node.Timestamp)}});
+                {"label", node.GetTitle()}, {"type", node.GetTypeName()}, {"timestampMs", UndoTimestampMs(node.Timestamp)}});
         return result; });
 
     // 11. select_entity
@@ -5469,6 +5573,18 @@ void RegisterDebugHandlers(EditorDebugServer& server,
                 rs->GetDrawStreamBuilder()
                     ? static_cast<uint64_t>(rs->GetDrawStreamBuilder()->GetRangeInsertsBeforeEnd())
                     : 0ull;
+            // Scatter batch table builds so far; flat while the batch registry, the class maps and the mesh pool groups
+            // stay the same.
+            renderServices["scatterBatchTableBuilds"] =
+                rs->GetDrawStreamBuilder() ? rs->GetDrawStreamBuilder()->GetBatchTableBuildCount() : 0ull;
+            // Batch key work so far: flat while no record set changes; a patched frame adds its changed records.
+            const Engine::Renderer::WorldDrawBuilder::WorkCounts& batchKeyWork =
+                rs->GetWorldDrawBuilder().GetWorkCounts();
+            renderServices["batchKeyRecordsVisited"] = batchKeyWork.RecordsVisited;
+            renderServices["batchKeyEdits"] = batchKeyWork.KeysEdited;
+            renderServices["batchKeyFullBuilds"] = batchKeyWork.FullBuilds;
+            renderServices["pipelineReadiness"] =
+                Editor::BuildPipelineReadinessReport(Rendering::FramePipelineWork::Read());
             // Non-skipped MaterialParams repacks; flat while idle = the
             // PackMaterialSSBO skip gate is engaging.
             renderServices["materialSSBOPackCount"] = rs->Materials().GetMaterialSSBOPackCount();
@@ -5491,10 +5607,17 @@ void RegisterDebugHandlers(EditorDebugServer& server,
                 renderServices["skinPaletteAtlas"] = {
                     {"allocCount", skinPalette.GetCurrentFrameAllocCount()},
                     {"totalBones", skinPalette.GetCurrentFrameTotalBones()},
+                    {"writtenBones", skinPalette.GetCurrentFrameWrittenBones()},
                     {"droppedCount", skinPalette.GetCurrentFrameDroppedCount()},
                     {"droppedBones", skinPalette.GetCurrentFrameDroppedBones()},
                     {"maxBoneCapacity", skinPalette.GetMaxBoneCapacity()}
                 };
+                // The GPU pose records of the newest frame whose skinning dispatch ran, and how many of them its
+                // dispatches wrote: only the poses that a cull slice of that frame can draw, unless a reader of
+                // every pose (a ray-traced scene) asked for all.
+                const auto& gpuAnim = rs->GetGPUAnimationDataStore();
+                renderServices["skinPaletteAtlas"]["submittedPoses"] = gpuAnim.GetLastFlushRecordCount();
+                renderServices["skinPaletteAtlas"]["dispatchedPoses"] = gpuAnim.GetLastFlushWrittenCount();
             }
             // Frames whose BeginFrame walked the materials with a property-scaled
             // deformation envelope. Only a frame with a material write walks, so the count stays flat while idle.
@@ -5506,13 +5629,15 @@ void RegisterDebugHandlers(EditorDebugServer& server,
             // `routeBRefusedNonResidentTotal` and `routeASkippedNonResidentTotal`
             // must read 0. The unsuffixed siblings describe the CURRENT frame
             // (Route B, cleared by BeginFrame) and the CURRENT pool-group plan
-            // (Route A, rebuilt by every Refresh), so a zero there means only
-            // that nothing was refused in the sample window.
+            // (Route A, rebuilt by every walk), so a zero there means only
+            // that nothing was refused in the sample window. `routeAWalks`
+            // counts the Refresh calls that walked the registry: it stays flat
+            // while no mesh, residency or mesh-table size changes.
             // `routeBRefusedBucketMissing` is a designed state (tombstones,
             // failed allocations, meshes with no built geometry) and is
             // reported without being a defect signal. `routeARefreshes` scopes
-            // Route A: it stays 0 with draw consolidation off, where Route A
-            // does not run and its zeros carry no information.
+            // Route A, which runs only when a view schedules its scatter: while
+            // it stays 0, the zeros of Route A carry no information.
             // `windowExhausted` cannot become non-zero while the upload bracket
             // is a stamp's only obligation — see MeshGPUResidencyStats.
             {
@@ -5526,6 +5651,7 @@ void RegisterDebugHandlers(EditorDebugServer& server,
                     {"routeASkippedNonResident", poolGroups.SkippedNonResident},
                     {"routeASkippedNonResidentTotal", poolGroups.SkippedNonResidentTotal},
                     {"routeARefreshes", poolGroups.Refreshes},
+                    {"routeAWalks", poolGroups.Walks},
                     {"windowExhausted", residency.WindowExhausted}
                 };
             }
@@ -5535,9 +5661,9 @@ void RegisterDebugHandlers(EditorDebugServer& server,
             // bytes are one range, and a high value with plenty of free bytes
             // means live ranges are splitting the free space rather than the
             // pool being full. That matters because a failed allocation does
-            // not fail the upload — it appends a sibling pool at double the
-            // capacity, which grows GPU memory and adds a pool group (and so an
-            // indirect draw). `freeRangeCount` is the same story per frame:
+            // not fail the upload — it appends a sibling pool, which grows GPU
+            // memory and adds a pool group (and so an indirect draw).
+            // `freeRangeCount` is the same story per frame:
             // morph's free-then-reallocate cannot reuse a freed range for
             // kRetireDelay frames, so a climbing count is that churn showing up.
             {
@@ -5568,7 +5694,11 @@ void RegisterDebugHandlers(EditorDebugServer& server,
                 const auto& ex = *extractionStats;
                 renderServices["extraction"] = {
                     {"totalMs", ex.TotalMs},
+                    {"changeProbesMs", ex.ChangeProbesMs},
                     {"lightsMs", ex.LightsMs},
+                    {"volumesMs", ex.VolumesMs},
+                    {"particlesMs", ex.ParticlesMs},
+                    {"lightSortMs", ex.LightSortMs},
                     {"gatherMs", ex.GatherMs},
                     {"processMs", ex.ProcessMs},
                     // A2.1 parallel lane sub-splits (0 in the serial OFF lane).
@@ -5585,13 +5715,12 @@ void RegisterDebugHandlers(EditorDebugServer& server,
                     {"submissionCount", ex.SubmissionCount},
                     {"rebuildCount", ex.RebuildCount},
                     {"skippedCount", ex.SkippedCount},
-                    // GE_EXTRACTION_FEED lane telemetry (fusion S2b): the
+                    // Dirty-feed lane telemetry (fusion S2b): the
                     // soak/bench instrument — fast-frame ratio, per-trigger
                     // escalation bits (E9 split out for OnDemand view churn),
                     // per-shape pending breakdown (a permanent full-lane pin
-                    // is attributable in one poll), and the S0 composition
-                    // counts (residual ~= CLEANUP only holds when these are
-                    // zero).
+                    // is attributable in one poll), and the scene-composition
+                    // counts.
                     {"fastFrame", ex.FastFrame},
                     {"fastFramesInWindow", ex.FastFramesInWindow},
                     {"windowTicks", ex.WindowTicks},
@@ -5601,11 +5730,20 @@ void RegisterDebugHandlers(EditorDebugServer& server,
                     {"deltaPreparedCount", ex.DeltaPreparedCount},
                     {"digestTermsHashed", ex.DigestTermsHashed},
                     {"subsetRefreshedCount", ex.SubsetRefreshedCount},
+                    {"subsetReadCount", ex.SubsetReadCount},
+                    {"subsetMemberCount", ex.SubsetMemberCount},
                     {"pendingMeshEntry", ex.PendingMeshEntry},
                     {"pendingMaterialLoad", ex.PendingMaterialLoad},
                     {"pendingPipeline", ex.PendingPipeline},
                     {"pendingSentinelIndex", ex.PendingSentinelIndex},
+                    {"waitingCount", ex.WaitingCount},
                     {"refusedRowCount", ex.RefusedRowCount},
+                    {"posedCasterCount", ex.PosedCasterCount},
+                    {"movedDynamicCasterCount", ex.MovedDynamicCasterCount},
+                    {"movedStaticCasterCount", ex.MovedStaticCasterCount},
+                    {"casterChangeOverflowBits", ex.CasterChangeOverflowBits},
+                    {"unboundedCasterCauseBits", ex.UnboundedCasterCauseBits},
+                    {"unboundedCasterFramesInWindow", ex.UnboundedCasterFramesInWindow},
                     {"particleEmitterCount", ex.ParticleEmitterCount},
                     {"liveParticles", ex.LiveParticles},
                     {"particleSimulationMs", ex.ParticleSimulationMs},
@@ -5640,6 +5778,9 @@ void RegisterDebugHandlers(EditorDebugServer& server,
                 {
                     const RG::RGFrame::FrameStats& fs = frame->Stats();
                     timeline["renderGraph"] = {
+                        {"compiledPlans", fs.CompiledPlans},
+                        {"planReuses", fs.PlanReuses},
+                        {"retainedPlanBytes", fs.RetainedPlanBytes},
                         {"compileMs", fs.CompileMs},
                         {"scheduleMs", fs.ScheduleMs},
                         {"generateBarriersMs", fs.GenerateBarriersMs},
@@ -5647,7 +5788,8 @@ void RegisterDebugHandlers(EditorDebugServer& server,
                         {"queueSubmitMs", fs.QueueSubmitMs},
                         {"barrierEmitMs", fs.BarrierEmitMs},
                         {"submissionsMade", fs.SubmissionsMade},
-                        {"renderPassesBegun", fs.RenderPassesBegun}
+                        {"renderPassesBegun", fs.RenderPassesBegun},
+                        {"idlePasses", fs.IdlePasses}
                     };
                 }
                 // Per-ECS-system wave timings (SystemManager performance data;
@@ -5674,7 +5816,11 @@ void RegisterDebugHandlers(EditorDebugServer& server,
             {
                 // Cumulative; the bench diffs samples for per-frame upload BW.
                 renderServices["instanceUploadBytesTotal"] = gpuScene->GetInstanceUploadBytesTotal();
-                renderServices["gpuSceneBoundsRescanCount"] = gpuScene->GetInstanceBoundsRescanCount();
+                // Cumulative work of the world box: block rebuilds, rows they read, union rebuilds.
+                const auto boundsWork = gpuScene->GetInstanceBoundsWork();
+                renderServices["gpuSceneBoundsBlockRebuilds"] = boundsWork.BlockRebuilds;
+                renderServices["gpuSceneBoundsRowsRead"] = boundsWork.RowsRead;
+                renderServices["gpuSceneBoundsUnionRebuilds"] = boundsWork.UnionRebuilds;
                 renderServices["gpuSceneInstanceCount"] = gpuScene->GetInstanceCount();
                 renderServices["gpuSceneLiveInstanceCount"] = gpuScene->GetLiveInstanceCount();
                 renderServices["gpuSceneInstanceRowLimit"] = gpuScene->GetInstanceRowLimit();
@@ -5880,7 +6026,7 @@ void RegisterDebugHandlers(EditorDebugServer& server,
                         });
                     }
 
-                    csmViews.push_back({
+                    json csmView = {
                         {"viewId", static_cast<uint32_t>(view.id)},
                         {"numCascades", fd->NumCascades},
                         {"hash", hash},
@@ -5888,7 +6034,13 @@ void RegisterDebugHandlers(EditorDebugServer& server,
                         {"normalBias", fd->NormalBias},
                         {"maxShadowDistance", fd->MaxShadowDistance},
                         {"cascades", std::move(cascades)}
-                    });
+                    };
+                    // Counted only while the scatter stats are on (GE_SCATTER_STATS=1): totals since the first
+                    // counted frame, so a reader takes the difference of two reads.
+                    if (const auto* outcomes = csm->FindCascadeOutcomeCounts(view.id))
+                        csmView["cascadeCache"] = CascadeOutcomeCountsJson(
+                            *outcomes, csm->FindCascadeCacheStats(view.id), fd->NumCascades);
+                    csmViews.push_back(std::move(csmView));
                 }
                 renderServices["cascadedShadows"] = {
                     {"debugMode", static_cast<int>(csm->GetDebugMode())},
@@ -5908,14 +6060,22 @@ void RegisterDebugHandlers(EditorDebugServer& server,
             if (auto* stream = rs->GetDrawStreamBuilder())
             {
                 json slices = json::array();
-                for (const auto& s : stream->GetShadowArcStats())
+                const auto& sliceStats = stream->GetShadowArcStats();
+                const auto sliceLevels = stream->GetShadowArcLevelStats();
+                for (size_t sliceIndex = 0; sliceIndex < sliceStats.size(); ++sliceIndex)
                 {
+                    const auto& s = sliceStats[sliceIndex];
+                    // Zero counts when the stats variant is off; statsEnabled below says which.
+                    const Rendering::GPUDrawStreamBuilder::ScatterSliceLevelStats levels =
+                        sliceIndex < sliceLevels.size() ? sliceLevels[sliceIndex]
+                                                        : Rendering::GPUDrawStreamBuilder::ScatterSliceLevelStats{};
                     slices.push_back({
                         {"frame", s.frame},
                         {"viewId", s.viewId},
                         {"cascadeIndex", static_cast<uint32_t>(s.cascadeIndex)},
                         {"phase", static_cast<uint32_t>(s.phase)},
                         {"passedCasters", s.passedCasters},
+                        {"deferred", s.deferred},
                         {"drawnTriangles", s.drawnTriangles},
                         // Crossfade tail rows, also included in passedCasters.
                         // Non-zero == a transition was mid-dissolve when this
@@ -5930,8 +6090,15 @@ void RegisterDebugHandlers(EditorDebugServer& server,
                         // claimed a record, by level (a crossfading instance counts
                         // once, at its incoming level), and instances the
                         // size cull dropped (set_lod sizeCullPx).
-                        {"instancesPerLevel", s.instancesPerLevel},
-                        {"sizeCulled", s.sizeCulled}
+                        {"instancesPerLevel", levels.instancesPerLevel},
+                        {"sizeCulled", levels.sizeCulled},
+                        // SCATTER_STATS-gated too: triangles by record level (they sum to drawnTriangles); far quad
+                        // rows at incoming level 0 and the triangles of all far quad records (inside level 0); casters
+                        // narrower than one texel of the slice's directional cascade.
+                        {"trianglesPerLevel", levels.trianglesPerLevel},
+                        {"farQuadRows", levels.farQuadRows},
+                        {"farQuadTriangles", levels.farQuadTriangles},
+                        {"subTexelCasters", levels.subTexelCasters}
                     });
                 }
                 const auto trip = stream->ReadScatterStats();
@@ -5948,11 +6115,8 @@ void RegisterDebugHandlers(EditorDebugServer& server,
                     {"slices", std::move(slices)},
                     {"tableMisses", trip.tableMisses},
                     {"overflows", trip.overflows},
-                    // False when GE_SCATTER_STATS is off (the shipping default):
-                    // drawnTriangles, instancesPerLevel and sizeCulled are compiled
-                    // out and read 0 for every slice, so a reader must not mistake
-                    // them for a genuine zero. Tripwires and passedCasters are
-                    // unaffected.
+                    // False when GE_SCATTER_STATS is off (the default): drawnTriangles and the level counts above read 0 for every
+                    // slice, and that 0 is no measurement. Tripwires and passedCasters are unaffected.
                     {"statsEnabled", stream->IntrospectScatter().StatsActive},
                     // M2a early-out reject rate: reduceAttempts vs staleRejects.
                     // A staleRejects/reduceAttempts ratio near 1.0 means the
@@ -5975,6 +6139,7 @@ void RegisterDebugHandlers(EditorDebugServer& server,
                     {"rotations", scatter.RenderedHistoryRotations}
                 };
             }
+            renderServices["hlod"] = HlodProxyCountsJson(rs->GetHlodRuntime());
 
             json views = json::array();
             uint32_t maxDroppedClusteredLights = 0u;
@@ -6036,8 +6201,7 @@ void RegisterDebugHandlers(EditorDebugServer& server,
                         meshDrawable = meshRegistry.IsEntryDrawable(*meshEntry);
                         indexCount = meshEntry->indexCount;
                     }
-                    const uint64_t indirectionBda =
-                        drawStream ? drawStream->GetSharedIndirectionAddress() : 0ull;
+                    const uint64_t indirectionBda = range.indirectionAddress;
 
                     // Guard order mirrors the color recorder's: it reports
                     // device-null ahead of draw-range-invalid, and tests both
@@ -6065,8 +6229,8 @@ void RegisterDebugHandlers(EditorDebugServer& server,
                     keyPreview.push_back({
                         {"materialIndex", key.materialIndex},
                         {"meshIndex", key.meshIndex},
-                        // The axes actually probed: color-class id, and the
-                        // pool group when draw consolidation is active.
+                        // The axes actually probed: color-class id, and the pool
+                        // group (the mesh index while the group map is empty).
                         {"drawStreamClassKey", lookup.classKey},
                         {"drawStreamMeshKey", lookup.meshKey},
                         {"hasMaterial", key.material != nullptr},
@@ -6197,14 +6361,13 @@ void RegisterDebugHandlers(EditorDebugServer& server,
             double preSolveDrainMs = 0.0, indicesAndClipsMs = 0.0;
             double solveAndApplyMs = 0.0, focusOrderMs = 0.0;
             uint32_t elementCount = 0;
-            bool enabled = false, validatorEnabled = false;
+            bool validatorEnabled = false;
             std::vector<UIManager::UpdateProfileFrame::DirtySourceEntry> dirtySources;
             size_t windowsWithProf = 0;
             for (const auto& wCtx : app.m_Windows)
             {
                 if (!wCtx || !wCtx->ui) continue;
                 auto* ui = wCtx->ui.get();
-                enabled = enabled || ui->IsSubtreeSkipEnabled();
                 // Stage 7 step 7 option 2: validator path deleted along with
                 // m_Nodes; report disabled / zero mismatches for compatibility.
                 (void)validatorEnabled;
@@ -6242,7 +6405,6 @@ void RegisterDebugHandlers(EditorDebugServer& server,
                     {"slowPathWalks", slowPathWalks},
                     {"validatorMismatches", mismatches},
                     {"cumulativeMismatches", cumMismatches},
-                    {"enabled", enabled},
                     {"validatorEnabled", validatorEnabled},
                     {"cascadeCalls", cascadeCalls},
                     {"cascadeShared", cascadeShared},
@@ -6366,7 +6528,11 @@ void RegisterDebugHandlers(EditorDebugServer& server,
                 // Unlike the three cache sizes, it moves on an in-place republish
                 // (hot-reload replaces an entry without changing the map size), so
                 // it is the signal that a shader edit actually landed a new pipeline.
-                {"asyncVariantCompiles", rs->Materials().Variants().AsyncVariantCompileCount()}
+                {"asyncVariantCompiles", rs->Materials().Variants().AsyncVariantCompileCount()},
+                // Draws that still show their view's shading from before a live switch (a shadow mode, fog,
+                // clouds, ambient occlusion) while the new variants compile. A capture after a switch waits for 0,
+                // with a time limit: a variant that does not build keeps its draws above 0.
+                {"drawsOnEarlierShadingVariant", rs->Materials().Variants().DrawsOnEarlierShadingVariant()}
             };
         }
 
@@ -7058,7 +7224,7 @@ void RegisterDebugHandlers(EditorDebugServer& server,
         if (sourceDir.empty())
             return Editor::RefuseRequest("Provide sourceDir (absolute path to the ProFlares folder)");
         std::error_code ec;
-        if (!std::filesystem::is_directory(sourceDir, ec))
+        if (!std::filesystem::is_directory(PathFromUtf8(sourceDir), ec))
             return Editor::RefuseRequest("sourceDir is not a directory: " + sourceDir);
 
         auto& am = EngineCore::GetInstance().GetAssetManager();
@@ -7067,21 +7233,21 @@ void RegisterDebugHandlers(EditorDebugServer& server,
             return Editor::RefuseRequest("No project asset root mounted");
 
         const std::string subDir = ctx.params.value("outputSubDir", std::string{"LensFlares"});
-        const std::filesystem::path outputDir = projectRoot / subDir;
+        const std::filesystem::path outputDir = projectRoot / PathFromUtf8(subDir);
 
-        Logger::Log::Info("import_proflares: scanning '{}' -> '{}'", sourceDir, outputDir.string());
+        Logger::Log::Info("import_proflares: scanning '{}' -> '{}'", sourceDir, PathToNativeUtf8(outputDir));
         std::vector<LensFlareImport::FolderImportEntry> report;
         int written = 0;
         try
         {
-            written = LensFlareImport::ImportFolder(sourceDir, outputDir, subDir, report);
+            written = LensFlareImport::ImportFolder(PathFromUtf8(sourceDir), outputDir, subDir, report);
         }
         catch (const std::exception& e)
         {
             Logger::Log::Error("import_proflares: ImportFolder threw: {}", e.what());
             json entries = json::array();
             for (const auto& r : report)
-                entries.push_back(json{{"source", r.Source.string()},
+                entries.push_back(json{{"source", PathToNativeUtf8(r.Source)},
                                        {"note", r.Note},
                                        {"ok", r.Ok}});
             return Editor::RefuseRequest(std::string("ImportFolder threw: ") + e.what(),
@@ -7092,98 +7258,37 @@ void RegisterDebugHandlers(EditorDebugServer& server,
 
         json entries = json::array();
         for (const auto& e : report)
-            entries.push_back(json{{"source", e.Source.string()},
-                                   {"output", e.Output.string()},
+            entries.push_back(json{{"source", PathToNativeUtf8(e.Source)},
+                                   {"output", PathToNativeUtf8(e.Output)},
                                    {"note", e.Note},
                                    {"ok", e.Ok}});
         return json{{"ok", true},
                     {"written", written},
-                    {"outputDir", outputDir.string()},
+                    {"outputDir", PathToNativeUtf8(outputDir)},
                     {"entries", std::move(entries)}}; });
 
     server.RegisterHandler("open_asset", [&app](const EditorDebugServer::RequestContext& ctx) -> json
                            {
-        const std::string requestedPath = ctx.params.value("path", std::string{});
-        if (requestedPath.empty())
-            return Editor::RefuseRequest("Provide path");
-        const std::filesystem::path path =
-            Editor::ResolveOpenAssetPath(EngineCore::GetInstance().GetAssetManager(), requestedPath);
-        if (path.empty())
-            return Editor::RefuseRequest("Cannot resolve asset path: " + requestedPath);
-
-        const std::string ext = LowerCaseExtension(path);
-
-        if (ext == ".anim" || ext == ".animation" || ext == ".fbx" || ext == ".gltf" ||
-            ext == ".glb" || ext == ".timeline" || ext == ".clipset")
+        Editor::OpenAssetHandlers handlers;
+        handlers.OpenAnimation = [&app](const std::filesystem::path& path, std::string_view ext) -> json
         {
-            auto* animationPanel = FindAnimationPanelOfKind(app.m_PanelStorage, AnimationWindowPanel::PanelKind::Animation);
-            auto* targetPanel = animationPanel;
-            const char* targetPanelId = EditorPanelIds::Animation;
-            if (ext == ".timeline")
-            {
-                targetPanel = FindAnimationPanelOfKind(app.m_PanelStorage, AnimationWindowPanel::PanelKind::Timeline);
-                targetPanelId = EditorPanelIds::Timeline;
-            }
-            else if (ext == ".clipset")
-            {
-                targetPanel = FindAnimationPanelOfKind(app.m_PanelStorage, AnimationWindowPanel::PanelKind::ClipEditor);
-                targetPanelId = EditorPanelIds::ClipEditor;
-            }
-            if (!targetPanel)
-                targetPanel = animationPanel ? animationPanel : FindPanel<AnimationWindowPanel>(app.m_PanelStorage);
-            if (!targetPanel)
-                return Editor::RefuseRequest("Animation panel not found");
-            if (app.m_PanelManager && !app.m_Windows.empty())
-                app.m_PanelManager->ShowOrActivatePanel(app.m_Windows[0].get(), targetPanelId, EditorPanelIds::SceneView);
-            if (!targetPanel->OpenAnimationAssetPath(path))
-                return Editor::RefuseRequest("Animation panel failed to open asset");
-            return json{{"ok", true}, {"path", path.string()}};
-        }
-
-        if (ExtensionOpensInGraphPanel(ext))
+            EditorApplication::EditorWindowContext* mainWindow =
+                app.m_Windows.empty() ? nullptr : app.m_Windows[0].get();
+            return OpenAnimationForDebugPort(app.m_PanelStorage, app.m_PanelManager.get(), mainWindow, path, ext);
+        };
+        handlers.OpenGraph = [&app](const std::filesystem::path& path, std::string_view ext) -> json
         {
-            if (ext == ".glsl" && !Editor::FileIsShaderGraphGlsl(path))
-            {
-                return Editor::RefuseRequest("GLSL is not a shader graph file (use script editor instead)");
-            }
+            return OpenGraphForDebugPort(
+                app,
+                [&app](const std::filesystem::path& graphPath) { return app.OpenGraphAsset(graphPath); },
+                path,
+                ext);
+        };
 
-            const auto started = std::chrono::steady_clock::now();
-            if (!app.OpenGraphAsset(path))
-                return Editor::RefuseRequest("Graph panel failed to open asset");
-
-            const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                       std::chrono::steady_clock::now() - started)
-                                       .count();
-            GraphPanel* opened = GraphPanel::FindLiveLastOpened();
-            const std::string kind = opened ? std::string(opened->PanelKindId())
-                                            : KindIdFromGraphExtension(ext);
-            std::string panelId;
-            if (opened && !app.m_Windows.empty() && app.m_Windows[0] && app.m_Windows[0]->docking)
-            {
-                for (const auto& [id, element] : app.m_Windows[0]->docking->GetPanels())
-                {
-                    if (element == opened)
-                    {
-                        panelId = id;
-                        break;
-                    }
-                }
-            }
-            if (panelId.empty())
-            {
-                if (const char* kindDock = GraphDockPanelIdForKind(kind))
-                    panelId = kindDock;
-                else
-                    panelId = EditorPanelIds::NodeGraph;
-            }
-            return json{{"ok", true},
-                        {"path", path.string()},
-                        {"panel", panelId},
-                        {"kindId", kind},
-                        {"openMs", elapsedMs}};
-        }
-
-        return Editor::RefuseRequest("Unsupported asset type: " + ext); });
+        return Editor::DispatchOpenAssetRequest(ctx.params,
+                                                EngineCore::GetInstance().GetAssetManager(),
+                                                Editor::AssetOpenerRegistry::Get(),
+                                                handlers); });
 
     server.RegisterHandler("graph_set_viewport", [](const EditorDebugServer::RequestContext& ctx) -> json
                            {
@@ -7278,7 +7383,7 @@ void RegisterDebugHandlers(EditorDebugServer& server,
         return json{{"ok", true},
                     {"name", name},
                     {"itemCount", assetsPanel->GetVisibleAssetCount()},
-                    {"directory", assetsPanel->GetVisibleAssetDirectory().string()}}; });
+                    {"directory", PathToNativeUtf8(assetsPanel->GetVisibleAssetDirectory())}}; });
 
     server.RegisterHandler("select_asset", [&app](const EditorDebugServer::RequestContext& ctx) -> json
                            {
@@ -7286,7 +7391,7 @@ void RegisterDebugHandlers(EditorDebugServer& server,
         if (requestedPath.empty())
             return Editor::RefuseRequest("Provide path");
         const std::filesystem::path assetPath =
-            Editor::ResolveOpenAssetPath(EngineCore::GetInstance().GetAssetManager(), requestedPath);
+            Editor::ResolveOpenAssetPath(EngineCore::GetInstance().GetAssetManager(), PathFromUtf8(requestedPath));
         if (assetPath.empty())
             return Editor::RefuseRequest("Cannot resolve asset path: " + requestedPath);
 
@@ -7307,7 +7412,7 @@ void RegisterDebugHandlers(EditorDebugServer& server,
         else
             assetsPanel->NavigateToAndSelectAsset(assetPath);
 
-        json result{{"ok", true}, {"path", assetPath.string()}};
+        json result{{"ok", true}, {"path", PathToNativeUtf8(assetPath)}};
         if (auto* assetViewPanel = FindPanel<AssetViewPanel>(app.m_PanelStorage))
         {
             assetViewPanel->SetAssetPreview(assetPath, true);
@@ -7619,9 +7724,11 @@ void RegisterDebugHandlers(EditorDebugServer& server,
             jp["name"] = name ? name : "(unnamed)";
             jp["queue"] = RG::RGQueueName(g.PassQueue(p));
             jp["executionQueue"] = RG::RGQueueName(g.PassExecutionQueue(p));
+            jp["requestsAsyncCompute"] = g.PassRequestsAsyncCompute(p);
             jp["submissionIndex"] = g.PassSubmission(p);
             jp["phase"] = g.PassPhase(p);
             jp["level"] = g.Level(p);
+            jp["idle"] = frame->IsPassIdle(p);
             jp["barrierCount"] = RgBarrierCountForPass(g, p);
             if (name)
             {
@@ -7639,6 +7746,7 @@ void RegisterDebugHandlers(EditorDebugServer& server,
                     if (a.Pass != p) continue;
                     const char* rn = g.ResourceName(a.Resource);
                     accesses.push_back({{"resource", rn ? rn : "(resource)"},
+                                        {"resourceId", a.Resource},
                                         {"access", RgAccessName(a.Access)},
                                         {"write", RG::IsWrite(a.Access)}});
                 }
@@ -7660,16 +7768,21 @@ void RegisterDebugHandlers(EditorDebugServer& server,
                                  {"value", wait.Value},
                                  {"submission", waited == RG::kInvalidId ? json(nullptr) : json(waited)}});
             }
+            const char* requester = submission.AsyncComputeRequester == RG::kInvalidId
+                                        ? nullptr
+                                        : g.PassName(submission.AsyncComputeRequester);
             submissions.push_back({{"index", submissionIndex},
                                    {"queue", RG::RGQueueName(submission.Queue)},
                                    {"physicalQueue", submission.PhysicalQueue},
                                    {"firstScheduledIndex", submission.ScheduledFirst},
                                    {"passCount", submission.ScheduledCount},
+                                   {"asyncComputeRequestedBy", requester ? json(requester) : json(nullptr)},
                                    {"waits", std::move(waits)}});
         }
         return json{{"passCount", passes.size()},
                     {"profilingEnabled", frame->ProfilingEnabled()},
                     {"passes", std::move(passes)},
+                    {"plannedImportAccessCount", g.PlannedImportAccessCount()},
                     {"submissions", std::move(submissions)}}; });
 
     // 18. get_render_graph_resources
@@ -8870,11 +8983,11 @@ void RegisterDebugHandlers(EditorDebugServer& server,
                 const int level = force.get<int>();
                 requestedForce = level < 0 ? kAutoLevel
                                            : static_cast<uint32_t>(std::min(
-                                                 level, static_cast<int>(MeshLODConfig::kMaxLODs) - 1));
+                                                 level, static_cast<int>(MeshLODConfig::kMaxChainLODs) - 1));
             }
             else
                 return Editor::RefuseRequest(
-                    "forceLevel must be a level from 0 to 3, a negative number for automatic selection, or \"far\"");
+                    "forceLevel must be a level from 0 to 7, a negative number for automatic selection, or \"far\"");
         }
         std::optional<Engine::Renderer::FarMatchPreset> requestedFarMatch;
         if (ctx.params.contains("farMatch"))
@@ -8913,7 +9026,7 @@ void RegisterDebugHandlers(EditorDebugServer& server,
             rs->SetLODSkinnedBudgetScale(ctx.params["skinnedScale"].get<float>());
         // Per-view-class budget overrides, keyed by ViewPurpose. Each accepts
         // {"enabled": bool, "percent": float}; a missing sub-key keeps the
-        // current value, so a lane can flip "enabled" without restating the
+        // current value, so a caller can flip "enabled" without restating the
         // percent. Only the two classes the settings page exposes are settable:
         // preview/thumbnail views frame each model to fill the view, so they sit
         // at LOD0 whatever the budget.
@@ -9149,7 +9262,7 @@ void RegisterDebugHandlers(EditorDebugServer& server,
         {
             json src = json::object();
             src["alias"] = s.Alias;
-            src["root"] = s.Root.string();
+            src["root"] = PathToNativeUtf8(s.Root);
             src["priority"] = s.Priority;
             src["derivedIdentity"] = s.DerivedIdentity;
             auto guids = registry.GetAssetsForSource(s.Alias);
@@ -9177,7 +9290,7 @@ void RegisterDebugHandlers(EditorDebugServer& server,
             {
                 json a = json::object();
                 a["guid"] = guid.ToString();
-                a["path"] = meta.Path.string();
+                a["path"] = PathToNativeUtf8(meta.Path);
                 a["type"] = static_cast<int>(meta.Type);
                 a["name"] = std::string(meta.Name);
                 assets.push_back(std::move(a));
@@ -9227,8 +9340,8 @@ void RegisterDebugHandlers(EditorDebugServer& server,
         const auto& assetRoot = engine.GetResolvedAssetRoot();
 
         json result = Editor::DescribeBuildSettings(engine.GetWorkspaceRoot(), engine.IsWorkspaceRootFallback());
-        result["assetRoot"] = assetRoot.string();
-        result["sdkPath"] = (ApplicationPaths::GetExecutableDirectory() / "SDK").string();
+        result["assetRoot"] = PathToNativeUtf8(assetRoot);
+        result["sdkPath"] = PathToNativeUtf8(ApplicationPaths::GetExecutableDirectory() / "SDK");
         result["sdkLibDebugExists"] = std::filesystem::is_directory(ApplicationPaths::GetExecutableDirectory() / "SDK" / "lib" / "Debug");
         result["sdkLibReleaseExists"] = std::filesystem::is_directory(ApplicationPaths::GetExecutableDirectory() / "SDK" / "lib" / "Release");
 
@@ -9405,6 +9518,12 @@ void RegisterDebugHandlers(EditorDebugServer& server,
         result["skeletons"] = skeletons;
         result["runtimes"] = runtimes;
         result["runtimeHighWaterMark"] = static_cast<uint32_t>(runtimeHighWater);
+        // The runtimes that the rendering loop's AnimationSystem sampled on the CPU since it started; the difference
+        // of two calls is the count between them. Absent when no rendering loop runs the system.
+        auto* loop = EngineCore::GetInstance().GetRenderingLoop();
+        auto* systems = loop ? loop->GetSystemManager() : nullptr;
+        if (const auto* animation = systems ? systems->GetSystem<Engine::Renderer::AnimationSystem>() : nullptr)
+            result["cpuPoseSampleCount"] = animation->GetCPUPoseSampleCount();
         return result; });
 
     // CPU profiler: the last completed frame as a main-thread call tree, plus
@@ -9439,12 +9558,14 @@ void RegisterDebugHandlers(EditorDebugServer& server,
         for (std::size_t i = 0; i < nt; ++i)
         {
             const auto& r = tree[i];
+            // A worker row is an ECS system that ran on a job worker, listed under ECS.Systems.
             treeJson.push_back({
                 {"name", r.name},
                 {"depth", r.depth},
                 {"totalMs", r.totalMs},
                 {"selfMs", r.selfMs},
-                {"calls", r.callCount}
+                {"calls", r.callCount},
+                {"thread", r.onWorker ? "worker" : "main"}
             });
         }
 
@@ -9817,26 +9938,21 @@ void RegisterDebugHandlers(EditorDebugServer& server,
                 {"msaaSamples", rs->GetDefaultMSAASampleCount()},
                 {"renderScaleMode", Engine::Renderer::ToString(rs->GetDynamicResolutionMode())},
                 {"renderScale", rs->GetDefaultRenderScale()},
-                {"lodErrorBudgetPx", rs->GetLODErrorBudgetPx()}};
+                {"lodErrorBudgetPx", rs->GetLODErrorBudgetPx()},
+                {"reflectionsLimit", static_cast<int>(rs->GetReflectionsLimit())},
+                {"ambientOcclusionLimit", static_cast<int>(rs->GetAmbientOcclusionLimit())}};
         return result; });
 
-    // open_settings: opens the Settings panel at the page registered under `category` (e.g. "build").
+    // open_settings: opens the Settings panel at the page named by `category` (built-in or registered, e.g. "tags", "build").
     server.RegisterHandler("open_settings", [&app](const EditorDebugServer::RequestContext& ctx) -> json
                            {
-        const std::string category = ctx.params.value("category", std::string{});
-        std::string pages;
-        bool registered = false;
-        for (const auto& page : Editor::EditorSettingsRegistry::Get().Snapshot())
-        {
-            registered = registered || page.CategoryId == category;
-            pages += (pages.empty() ? "" : ", ") + page.CategoryId;
-        }
-        if (!registered)
-            return Editor::RefuseRequest("open_settings: no settings page '" + category + "'; the pages: " + pages);
+        const Editor::SettingsPageRequest request(ctx.params);
+        if (!request.Error().empty())
+            return Editor::RefuseRequest(request.Error());
         if (!app.m_PanelManager || app.m_Windows.empty())
             return Editor::RefuseRequest("open_settings: no editor window");
-        app.m_PanelManager->ShowOrActivateSettingsPanelToRegistryCategory(app.m_Windows[0].get(), category);
-        return json{{"ok", true}, {"category", category}}; });
+        app.m_PanelManager->ShowOrActivateSettingsPanelToCategory(app.m_Windows[0].get(), *request.Category());
+        return json{{"ok", true}, {"category", request.PageId()}}; });
 
     // get_msaa — report the engine-wide default MSAA sample count (the value cameras
     // with MSAASamples==0 inherit), the device cap, and the persisted project setting.

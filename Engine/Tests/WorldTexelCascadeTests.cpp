@@ -199,3 +199,30 @@ TEST(WorldTexelCascade, ExplicitLadderOverridesAuto)
     EXPECT_FLOAT_EQ(ShadowMapRenderFeature::CascadeTexelSize(cfg, 0), 0.05f);
     EXPECT_FLOAT_EQ(ShadowMapRenderFeature::CascadeTexelSize(cfg, 1), 0.15f);
 }
+
+// SetWorldTexelLadder preserves 0 (and non-positive values) as the AUTO
+// sentinel instead of clamping to 1e-4 m (which collapses cascade 3 to ~2.3 m),
+// while still clamping tiny positive authored sizes to 1e-4 m.
+TEST(WorldTexelCascade, SetterPreservesAutoSentinelAndClampsTinyPositiveValues)
+{
+    ShadowMapRenderFeature feature;
+    feature.SetShadowProjection(ShadowProjection::WorldTexel);
+    feature.SetWorldTexelLadder(0.0f, 3.0f);
+    EXPECT_FLOAT_EQ(feature.GetCascade0TexelSize(), 0.0f);
+    EXPECT_FLOAT_EQ(feature.GetConfig().Cascade0TexelSize, 0.0f);
+
+    const float tanHalfY = std::tan(0.5f * 60.0f * 3.14159265f / 180.0f);
+    const float aspect = 16.0f / 9.0f;
+    const float texel0 = ShadowMapRenderFeature::SolveCascade0TexelForDistance(
+        feature.GetConfig(), 0.1f, 200.0f, tanHalfY, aspect);
+    const float reach = ShadowMapRenderFeature::CascadeChainReach(
+        feature.GetConfig(), texel0, 0.1f, tanHalfY, aspect, 1e9f);
+    EXPECT_NEAR(reach, 200.0f, 4.0f);
+
+    feature.SetWorldTexelLadder(-0.25f, 2.5f);
+    EXPECT_FLOAT_EQ(feature.GetCascade0TexelSize(), 0.0f);
+    EXPECT_FLOAT_EQ(feature.GetCascadeTexelRatio(), 2.5f);
+
+    feature.SetWorldTexelLadder(1.0e-6f, 3.0f);
+    EXPECT_FLOAT_EQ(feature.GetCascade0TexelSize(), 1.0e-4f);
+}

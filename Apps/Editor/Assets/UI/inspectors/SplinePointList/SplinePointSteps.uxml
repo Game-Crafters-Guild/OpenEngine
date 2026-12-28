@@ -1,0 +1,8 @@
+<!-- The step buttons and the number of the Spline inspector's Selected Point row
+     (Inspectors/Spline/PointList/SplinePointSection.cpp). The ids are the contract with that file. -->
+<UIElement class="spline-point-steps">
+  <Button id="SplinePointPrevious" class="inspector-button small icon-button spline-point-nav-button" text="&lt;" />
+  <Button id="SplinePointNext" class="inspector-button small icon-button spline-point-nav-button" text="&gt;" />
+  <IntField id="SplinePointIndex" class="spline-point-index" />
+  <Label id="SplinePointLast" class="inspector-label" />
+</UIElement>

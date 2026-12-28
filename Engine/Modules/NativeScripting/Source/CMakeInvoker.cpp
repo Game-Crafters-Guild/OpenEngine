@@ -2,18 +2,23 @@
 
 #include "Engine/Build/CancellableShellProcess.h"
 #include "FileSystem/ScopedFileLock.h"
+#include "FileSystem/SharedFileRead.h" // ReadFileTextShared
 #include "IdeWorkspaceFiles.h" // ReadEnvBatchEdits
 #include "Logger/Logger.h"
 #include "NativeScripting/BuildCacheRecord.h" // ReadModuleStamp
+#include "NativeSourceTree.h"                  // kCompilerIncludeFoldersFileName
 #include "Platform/Process.h" // EnvironmentEdit
 #include "Types/PathUtils.h" // PathToUtf8
+#include "Types/StringUtils.h" // Split
 
 #include <algorithm>
+#include <cassert>
 #include <cctype>
 #include <chrono>
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string_view>
 #include <thread>
@@ -39,11 +44,15 @@ CMakeInvoker::ProcessRunner& ProcessRunnerForTests()
     return runner;
 }
 
+// RunCaptured's result when `shouldCancel` stopped the process.
+constexpr int kCanceledExitCode = -2;
+
 // Run `launch` without a shell (or hand it to the test runner, when one is set) and append its stdout
-// and stderr to outOutput as one stream, in write order. Returns the exit code; -2 when canceled.
+// and stderr to outOutput as one stream, in write order. Returns the exit code, or kCanceledExitCode.
 int RunCaptured(ProcessLaunch launch, std::string& outOutput, const std::function<bool()>& shouldCancel)
 {
     launch.StderrJoinsStdout = true;
+    launch.CancelEndsProcessTree = kCancelEndsCMakeTree;
     CMakeInvoker::ProcessRunner runner;
     {
         std::lock_guard<std::mutex> lock(ProcessRunnerMutex());
@@ -59,7 +68,7 @@ int RunCaptured(ProcessLaunch launch, std::string& outOutput, const std::functio
         outOutput += '\n';
     });
     if (result.cancelled)
-        return -2;
+        return kCanceledExitCode;
     return result.exitCode;
 }
 
@@ -205,6 +214,76 @@ std::unique_ptr<FileSystem::ScopedFileLock> TakeBuildLock(const std::filesystem:
         std::this_thread::sleep_for(kBuildLockRetryPeriod);
     }
 }
+
+// The folders of the CMake list in `buildDir`/kCompilerIncludeFoldersFileName, which the configure writes.
+std::vector<std::filesystem::path> ReadCompilerIncludeFolders(const std::filesystem::path& buildDir)
+{
+    std::vector<std::filesystem::path> folders;
+    std::string list;
+    if (!ReadFileTextShared(buildDir / kCompilerIncludeFoldersFileName, list))
+        return folders;
+    for (const std::string_view folder : Split(list, ';'))
+    {
+        if (const std::optional<std::filesystem::path> path = PathFromUtf8IfValid(folder); path && !path->empty())
+            folders.push_back(FoldPathCaseForCompare(path->lexically_normal()));
+    }
+    return folders;
+}
+
+// The files of `ninja -t deps` output: under each "<target>: #deps N, ..." line, one indented path a line,
+// relative to `buildDir` or absolute, until a blank line. Each file once, sorted; a path under
+// `compilerFolders` (folded for compare) or one that is not UTF-8 is left out.
+std::vector<std::filesystem::path> FilesOfDependencyLog(std::string_view text, const std::filesystem::path& buildDir,
+                                                        const std::vector<std::filesystem::path>& compilerFolders)
+{
+    std::vector<std::filesystem::path> files;
+    bool inTarget = false;
+    for (std::string_view line : Split(text, '\n'))
+    {
+        line = TrimAnyOfView(line, "\r");
+        if (line.empty() || line.front() != ' ')
+        {
+            inTarget = line.find(": #deps ") != std::string_view::npos;
+            continue;
+        }
+        const std::optional<std::filesystem::path> read = PathFromUtf8IfValid(TrimAnyOfView(line, " "));
+        if (!inTarget || !read || read->empty())
+            continue;
+        const std::filesystem::path file = (read->is_relative() ? buildDir / *read : *read).lexically_normal();
+        const std::filesystem::path folded = FoldPathCaseForCompare(file);
+        if (std::none_of(compilerFolders.begin(), compilerFolders.end(), [&folded](const std::filesystem::path& folder) {
+                return !RelativePathUnderRoot(folded, folder).empty();
+            }))
+            files.push_back(file);
+    }
+    std::sort(files.begin(), files.end());
+    files.erase(std::unique(files.begin(), files.end()), files.end());
+    return files;
+}
+
+// The text of the scanner warning on a line of a build's output, or an empty view. Ninja prints the scanner's own line,
+// "warning: <text>". MSBuild prints "CUSTOMBUILD : warning : <text> [<project>.vcxproj]". A compiler's or a linker's
+// warning names its file or its program first.
+std::string_view ScanWarningOf(std::string_view outputLine)
+{
+    constexpr std::string_view kWarning = "warning: ";
+    constexpr std::string_view kMsBuildWarning = "CUSTOMBUILD : warning : ";
+    const std::string_view line = TrimWhitespaceView(outputLine);
+    if (line.starts_with(kWarning))
+        return line.substr(kWarning.size());
+    if (!line.starts_with(kMsBuildWarning))
+        return {};
+    const std::string_view text = line.substr(kMsBuildWarning.size());
+    return text.ends_with(".vcxproj]") ? text.substr(0, text.rfind(" [")) : text;
+}
+
+// "Door.h:7" for the place of a compiler's error: "Door.h(7)" and "Door.h(7,12)" of MSVC, and "Door.h:7:12" of the others.
+std::string PlaceWithoutColumn(std::string_view place)
+{
+    if (const std::size_t open = place.rfind('('); open != std::string_view::npos && place.ends_with(')'))
+        return std::string(place.substr(0, open)) + ":" + std::string(place.substr(open + 1, place.find_first_of(",)", open) - open - 1));
+    return std::string(place.substr(0, place.rfind(':')));
+}
 } // namespace
 
 std::filesystem::path CMakeInvoker::BuildTreeDir(const NativeBuildConfig& config)
@@ -214,9 +293,28 @@ std::filesystem::path CMakeInvoker::BuildTreeDir(const NativeBuildConfig& config
     return config.NinjaExe.empty() ? config.BuildDir : (config.BuildDir / "ninja");
 }
 
+bool CMakeInvoker::DeleteBuildTree(const NativeBuildConfig& config, std::string& outError,
+                                   const std::function<bool()>& shouldCancel)
+{
+    std::string waitLine; // for the output of a build, and this is none
+    const std::unique_ptr<FileSystem::ScopedFileLock> lock =
+        TakeBuildLock(EffectiveActiveDir(config) / kNativeBuildLockFileName, shouldCancel, waitLine, outError);
+    if (!lock)
+        return false;
+    std::error_code ec;
+    std::filesystem::remove_all(BuildTreeDir(config), ec);
+    if (ec)
+        outError = ec.message();
+    return !ec;
+}
+
 ComponentScanStats CMakeInvoker::ScanSummaryOf(const std::string& buildOutput)
 {
     ComponentScanStats stats;
+    for (const std::string_view line : Split(buildOutput, '\n'))
+        if (const std::string_view warning = ScanWarningOf(line); !warning.empty())
+            stats.Warnings.emplace_back(warning);
+
     // The component scan's line; the system scan prints a summary of its own ("summary systems=N").
     constexpr const char* kKey = "ComponentScanner.summary reflected=";
     const std::size_t pos = buildOutput.rfind(kKey);
@@ -242,18 +340,40 @@ ComponentScanStats CMakeInvoker::ScanSummaryOf(const std::string& buildOutput)
         }
         if (key == "reflected")
             stats.Reflected = value;
-        else if (key == "skipped")
-            stats.Skipped = value;
-        else if (key == "sourcewarnings")
-            stats.SourceFileWarnings = value;
         else if (key == "elements")
             stats.Elements = value;
     }
     return stats;
 }
 
+std::vector<std::string> CMakeInvoker::DescribeUnreadMembers(const std::string& buildOutput)
+{
+    // MSVC, Clang, GCC, and Clang and GCC for a union without a name.
+    constexpr std::string_view kErrors[] = {"error C3448", "decomposes into", "provided for structured binding",
+                                            "cannot decompose class type"};
+    std::vector<std::string> lines;
+    for (const std::string_view line : Split(buildOutput, '\n'))
+    {
+        const std::size_t error = line.find(": error");
+        if (error == std::string_view::npos ||
+            std::ranges::none_of(kErrors, [text = line.substr(error)](std::string_view known) { return text.find(known) != std::string_view::npos; }))
+            continue;
+        std::string description = PlaceWithoutColumn(TrimWhitespaceView(line.substr(0, error))) +
+                                  ": when this line is in a component, the scanner cannot read one of its members, so no scene "
+                                  "saves it. Fix: write the member as `Type Name;`, or register the component with "
+                                  "GE_REGISTER_COMPONENT and list the fields that a scene saves.";
+        if (std::ranges::find(lines, description) == lines.end())
+            lines.push_back(std::move(description));
+    }
+    return lines;
+}
+
 bool CMakeInvoker::TreeConfigured(const NativeBuildConfig& config)
 {
+    // CMake writes the cache also when the configure fails, and the build files only at its end.
+    std::error_code ec;
+    if (!config.NinjaExe.empty() && !std::filesystem::is_regular_file(BuildTreeDir(config) / "build.ninja", ec))
+        return false;
     // The cache line reads "GE_NATIVE_ACTIVE_DIR:<type>=<path>".
     const std::string key = std::string(kActiveDirCacheVariable) + ":";
     const std::string activeDir = PathToUtf8(EffectiveActiveDir(config));
@@ -267,6 +387,31 @@ bool CMakeInvoker::TreeConfigured(const NativeBuildConfig& config)
             return line.substr(equals + 1) == activeDir;
     }
     return false;
+}
+
+std::vector<std::filesystem::path> CMakeInvoker::ReadCompilerInputs(const NativeBuildConfig& config, std::string& outError,
+                                                                    const std::function<bool()>& shouldCancel)
+{
+    assert(!config.NinjaExe.empty() && "only a Ninja build has a log of the files that it read");
+    const std::filesystem::path buildDir = BuildTreeDir(config);
+    ProcessLaunch launch;
+    launch.Executable = PathToUtf8(config.BuildLockTool);
+    launch.Arguments = {"-C", PathToUtf8(buildDir), "-t", "deps"};
+    std::string output;
+    const int exitCode = RunCaptured(std::move(launch), output, shouldCancel);
+    if (exitCode == kCanceledExitCode)
+    {
+        outError = "the query of the files that its build read was canceled; the next build reads them again.";
+        return {};
+    }
+    if (exitCode != 0)
+    {
+        outError = "the query of the files that its build read failed (exit " + std::to_string(exitCode) +
+                   "), so an edit of a file that it includes from outside its folders does not rebuild it until its "
+                   "next build. Build the Editor again if " + PathToUtf8(config.BuildLockTool) + " is missing.";
+        return {};
+    }
+    return FilesOfDependencyLog(output, buildDir, ReadCompilerIncludeFolders(buildDir));
 }
 
 void CMakeInvoker::SetProcessRunnerForTests(ProcessRunner runner)

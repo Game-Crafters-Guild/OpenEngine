@@ -8,15 +8,16 @@
 #include "Core/Engine.h"
 #include "Editor/Settings/SettingsStore.h"
 #include "Logger/Logger.h"
+#include "Types/PathUtils.h"
 
 #include "Audio/AudioSystem.h"
 
 #include "UI/Controls/Button.h"
-#include "UI/Controls/Checkbox.h"
 #include "UI/Controls/Dropdown.h"
 #include "UI/Controls/IntField.h"
 #include "UI/Controls/Label.h"
 
+#include "Inspectors/InspectorDragHelpers.h"
 #include "Inspectors/InspectorUIHelpers.h"
 #include "Types/StringUtils.h"
 
@@ -131,7 +132,7 @@ void RegisterAudioInspector()
         // Basic info
         {
             std::ostringstream oss;
-            oss << path.string() << "\n";
+            oss << PathToNativeUtf8(path) << "\n";
             oss << "sampleRate: " << audio->GetSampleRate() << " Hz\n";
             oss << "channels: " << static_cast<int>(audio->GetChannels()) << "\n";
             oss << "duration: " << audio->GetDuration() << " s\n";
@@ -164,14 +165,7 @@ void RegisterAudioInspector()
                     "inspector-text");
         }
 
-        {
-            auto loopCheck = std::make_unique<Checkbox>();
-            loopCheck->SetText("Loop Preview");
-            loopCheck->SetChecked(false);
-            loopCheck->SetOnValueChanged([previewLoop](const bool& v)
-                                         { *previewLoop = v; });
-            root->AddChild(std::move(loopCheck));
-        }
+        InspectorDrag::AddToggleRow(root, "Loop Preview", false, [previewLoop](bool v) { *previewLoop = v; });
 
         auto doPlayPreview = [guid, previewEmitter, previewLoop, setAudioPreviewHandle]()
         {
@@ -316,14 +310,10 @@ void RegisterAudioInspector()
         }
 
         // allowVirtualization
-        {
-            auto cb = std::make_unique<Checkbox>();
-            cb->SetText("allowVirtualization");
-            cb->SetChecked(GetMetaBoolOrDefault(reg, path, "audio.allowVirtualization", true));
-            cb->SetOnValueChanged([path](const bool& v)
-                                  { EngineCore::GetInstance().GetAssetManager().GetRegistry().SetMetaValue(path, "audio.allowVirtualization", v ? "1" : "0"); });
-            root->AddChild(std::move(cb));
-        }
+        InspectorDrag::AddToggleRow(root, "allowVirtualization",
+                                    GetMetaBoolOrDefault(reg, path, "audio.allowVirtualization", true),
+                                    [path](bool v)
+                                    { EngineCore::GetInstance().GetAssetManager().GetRegistry().SetMetaValue(path, "audio.allowVirtualization", v ? "1" : "0"); });
 
         // preloadFrames
         {

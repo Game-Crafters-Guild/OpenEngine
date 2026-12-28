@@ -128,11 +128,11 @@ inline void RequestGpuPages(TerrainPages& pages, const PagedTerrainRequest& heig
     pages.Update(frame, 1.0f / 60.0f, false, 2);
 }
 
-// Planet 7: a flat 2 km planet at 2 m (a dense six-face table), drawn by render terrain 3.
-inline PlanetPagedRequest FlatPlanetRequest(bool gpuPages)
+// Planet 7: a flat planet of 2 km at 2 m (a dense six-face table), drawn by render terrain 3.
+inline PlanetPagedRequest FlatPlanetRequest(bool gpuPages, float64 referenceRadius = 2000.0)
 {
     PageStreaming::GeneratedPlanetLattice lattice;
-    lattice.ReferenceRadius = 2000.0;
+    lattice.ReferenceRadius = referenceRadius;
     lattice.FaceSamples = PlanetFaceSamples(lattice.ReferenceRadius, 2.0f);
     lattice.HeightRow = [](std::span<const Mathematics::Vector3>, float32, std::span<float32> outHeights) {
         std::fill(outHeights.begin(), outHeights.end(), 0.0f);

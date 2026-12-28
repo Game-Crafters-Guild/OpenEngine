@@ -10,6 +10,7 @@
 #include "Image/Resample.h"
 #include "Logger/Logger.h"
 #include "Core/ApplicationPaths.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <array>
@@ -18,6 +19,7 @@
 #include <cstdio>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -46,13 +48,13 @@ static bool LoadRgbaImage(const fs::path& path, RgbaImage& out, std::string& err
     ByteBuffer fileBytes;
     if (!ReadFileBytesShared(path, fileBytes))
     {
-        error = "Failed to read icon image: " + path.string();
+        error = "Failed to read icon image: " + PathToNativeUtf8(path);
         return false;
     }
-    Image::Image8 decoded = Image::Decode8(fileBytes, path.string(), Image::DecodeChannels::Rgba);
+    Image::Image8 decoded = Image::Decode8(fileBytes, PathToNativeUtf8(path), Image::DecodeChannels::Rgba);
     if (!decoded.Valid)
     {
-        error = "Failed to decode icon image: " + path.string();
+        error = "Failed to decode icon image: " + PathToNativeUtf8(path);
         return false;
     }
     out.width = static_cast<int>(decoded.Width);
@@ -99,7 +101,7 @@ static bool WriteWindowsIco(const fs::path& icoPath, const RgbaImage& source, st
     std::ofstream out(icoPath, std::ios::binary);
     if (!out.is_open())
     {
-        error = "Failed to write " + icoPath.string();
+        error = "Failed to write " + PathToNativeUtf8(icoPath);
         return false;
     }
 
@@ -360,9 +362,10 @@ fs::path ResolveApplicationIconSourcePath(const BuildSettings& settings)
 {
     std::error_code ec;
 
-    if (!settings.applicationIconPath.empty())
+    if (const std::optional<fs::path> authored = PathFromUtf8IfValid(settings.applicationIconPath);
+        authored && !authored->empty())
     {
-        const fs::path candidate(settings.applicationIconPath);
+        const fs::path& candidate = *authored;
         if (candidate.is_absolute() && fs::is_regular_file(candidate, ec))
             return candidate;
 
@@ -454,7 +457,7 @@ AppIconGenerationResult GenerateApplicationIcons(const BuildSettings& settings, 
     result.cmakeIconSection = BuildCmakeIconSection();
     result.success = true;
     Logger::Log::Info("Build: Generated application icons for platform '{}' from '{}'",
-                      settings.platformName, sourcePath.string());
+                      settings.platformName, PathToNativeUtf8(sourcePath));
     return result;
 }
 

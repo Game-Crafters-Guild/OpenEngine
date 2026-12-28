@@ -1,6 +1,6 @@
 // scene.query: the entities that have a set of components, walked a chunk at a time over the
-// engine's own memory (design: workbench designs/web/web-api.md 3.4). One ge_query_next_chunk
-// call serves a chunk of entities; the page reads and writes their fields as typed arrays.
+// engine's own memory. One ge_query_next_chunk call serves a chunk of entities; the page reads and
+// writes their fields as typed arrays.
 
 import type { ComponentType, DoubleColumn, Entity, FloatColumn, Query, QueryChunk } from '../opengine.js';
 import { kOk, type EntityId, type FieldKind } from './abi.js';

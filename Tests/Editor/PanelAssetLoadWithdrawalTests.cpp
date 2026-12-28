@@ -12,6 +12,10 @@
 // manager's dispatcher: a panel the callback still reached posts its bind continuation
 // there. The positive control shows exactly that post for a panel left alive, so a zero for
 // the destroyed panel is the withdrawal, not a bind that never started.
+//
+// The deferred bind itself is the earlier half of the same chain: OnPostLayout posts it, and a
+// panel closed before the post drains must not be bound. The test reads only engine state after
+// the panel is destroyed (the in-flight load count and the held decode), never the panel.
 
 #include <gtest/gtest.h>
 
@@ -27,6 +31,7 @@
 #include "UI/Internal/LayoutAccess.h"
 #include "UI/UiContext.h"
 #include "UI/UiDispatcher.h"
+#include "UI/UIElement.h"
 #include "UI/UIManager.h"
 
 #include <algorithm>
@@ -76,7 +81,7 @@ class HeldUiAssetParser final : public GameEngine::AssetParser
         if (gate.valid())
             gate.wait();
 
-        std::string extension = metadata.Path.extension().string();
+        std::string extension = metadata.Path.OnDisk().extension().string();
         std::transform(extension.begin(), extension.end(), extension.begin(),
                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         if (extension == ".css")
@@ -116,11 +121,9 @@ bool WaitUntil(const std::function<bool()>& condition,
     return true;
 }
 
-// Receives the deferred bind the panel posts from OnPostLayout. UIElement::PostAction
-// prefers the thread-local UI context's dispatcher, so installing one of these through
-// UiContextScope intercepts the main-thread posts; the worker that completes a load has no
-// such context and posts to the owning manager's dispatcher instead, which is the one the
-// tests read.
+// Receives what a panel posts through UIElement::PostAction, which prefers the thread-local UI
+// context's dispatcher. A post through a UiPostHandle (the deferred bind and the load
+// continuations) goes to the owning manager's dispatcher, which the withdrawal tests read.
 class CountingDispatcher final : public GameEngine::UI::IUiDispatcher
 {
   public:
@@ -165,6 +168,8 @@ class ProbeAssetBoundPanel final : public GameEngine::Editor::AssetBoundDockPane
 
 constexpr char kLivePanelStem[] = "ProbePanelLive";
 constexpr char kDestroyedPanelStem[] = "ProbePanelDestroyed";
+constexpr char kClosedPanelStem[] = "ProbePanelClosed";
+constexpr char kMovedPanelStem[] = "ProbePanelMoved";
 
 class PanelAssetLoadWithdrawalTests : public ::testing::Test
 {
@@ -186,7 +191,8 @@ class PanelAssetLoadWithdrawalTests : public ::testing::Test
         s_Root = GameEngine::TestUtils::MakeUniqueTempDirectory("panel_asset_load_withdrawal");
         const auto panels = s_Root / "UI" / "panels";
         std::filesystem::create_directories(panels);
-        for (const char* name : {"WebPanel", kLivePanelStem, kDestroyedPanelStem})
+        for (const char* name :
+             {"WebPanel", kLivePanelStem, kDestroyedPanelStem, kClosedPanelStem, kMovedPanelStem})
         {
             std::ofstream layout(panels / (std::string(name) + ".uxml"), std::ios::binary);
             layout << "<?xml version=\"1.0\"?>\n<UI id=\"root\"><Button id=\"b\" text=\"Test\"/></UI>\n";
@@ -237,11 +243,20 @@ class PanelAssetLoadWithdrawalTests : public ::testing::Test
             UILayoutAccess::SetLastLayoutRect(*Panel, 0.0f, 0.0f, 320.0f, 240.0f);
         }
 
+        // The actions queued on either route: the context dispatcher and the owning manager's.
+        size_t ScheduledCount() { return Deferred.PendingCount() + Manager.GetDispatcher()->PendingCount(); }
+
+        void DrainScheduled()
+        {
+            Deferred.Drain();
+            Manager.GetDispatcher()->Drain();
+        }
+
         void StartLoad(HeldUiAssetParser& parser)
         {
             Panel->OnPostLayout();
-            ASSERT_EQ(Deferred.PostCount(), 1u) << "the layout pass scheduled no bind, so this test proves nothing";
-            Deferred.Drain();
+            ASSERT_EQ(ScheduledCount(), 1u) << "the layout pass scheduled no bind, so this test proves nothing";
+            DrainScheduled();
             ASSERT_TRUE(WaitUntil([&] { return parser.Entered() >= 1; })) << "the bind never reached its decode";
             ASSERT_GT(Assets().GetInFlightLoadCount(), 0u) << "the load is not in flight";
         }
@@ -302,6 +317,63 @@ TEST_F(PanelAssetLoadWithdrawalTests, LivePanelReceivesItsContinuation)
 TEST_F(PanelAssetLoadWithdrawalTests, AssetBoundDockPanelDestroyedMidLoadIsNotCalledBack)
 {
     DestroyingThePanelWithdrawsItsLoad<ProbeAssetBoundPanel<kDestroyedPanelStem>>();
+}
+
+// A panel closed in the frame its layout arrives: the bind is queued, the panel is destroyed,
+// then the queue drains. A bind that reached the destroyed panel would start the layout load.
+// StartLoad is the positive control: the same drain starts that load for a live panel.
+TEST_F(PanelAssetLoadWithdrawalTests, AssetBoundDockPanelClosedBeforeItsBindRunsIsNotBound)
+{
+    ArmedPanel<ProbeAssetBoundPanel<kClosedPanelStem>> armed(*s_Parser);
+    armed.Panel->OnPostLayout();
+    ASSERT_EQ(armed.ScheduledCount(), 1u) << "the layout pass scheduled no bind, so this test proves nothing";
+
+    armed.Manager.SetRoot(nullptr); // closes the panel before its bind runs
+    armed.DrainScheduled();
+
+    EXPECT_EQ(Assets().GetInFlightLoadCount(), 0u) << "the deferred bind ran on the destroyed panel";
+    EXPECT_EQ(s_Parser->Entered(), 0) << "the deferred bind ran on the destroyed panel";
+    armed.Release.set_value();
+}
+
+// A panel moved to another window before its bind drains: the bind queued in the first
+// manager still runs, and the panel starts its layout load once, in the manager that holds it.
+TEST_F(PanelAssetLoadWithdrawalTests, AssetBoundDockPanelMovedBeforeItsBindRunsIsBoundOnce)
+{
+    std::promise<void> release;
+    s_Parser->Arm(release.get_future().share());
+    CountingDispatcher deferred;
+    GameEngine::UI::UiContextScope scope{&deferred, nullptr};
+    UIManager first{nullptr};
+    UIManager second{nullptr};
+    first.SetRoot(std::make_unique<GameEngine::UIElement>());
+    auto owned = std::make_unique<ProbeAssetBoundPanel<kMovedPanelStem>>();
+    auto* panel = owned.get();
+    first.GetRootElement()->AddChild(std::move(owned));
+    UILayoutAccess::SetLastLayoutRect(*panel, 0.0f, 0.0f, 320.0f, 240.0f);
+
+    panel->OnPostLayout();
+    ASSERT_EQ(deferred.PendingCount() + first.GetDispatcher()->PendingCount(), 1u)
+        << "the layout pass scheduled no bind, so this test proves nothing";
+    std::unique_ptr<GameEngine::UIElement> moved = first.GetRootElement()->TakeChild(panel);
+    ASSERT_NE(moved, nullptr);
+    second.SetRoot(std::move(moved)); // moves the panel before its bind runs
+    deferred.Drain();
+    first.GetDispatcher()->Drain();
+
+    const bool bound = WaitUntil([] { return s_Parser->Entered() >= 1; });
+    release.set_value();
+    ASSERT_TRUE(bound) << "the panel moved before its bind ran was never bound";
+    EXPECT_EQ(s_Parser->Entered(), 1) << "the moved panel started its layout load more than once";
+
+    // Run the chain to its end in the manager that now holds the panel.
+    ASSERT_TRUE(WaitUntil([] { return Assets().GetInFlightLoadCount() == 0; }));
+    for (int step = 0; step < 4 && second.GetDispatcher()->PendingCount() > 0; ++step)
+    {
+        second.GetDispatcher()->Drain();
+        ASSERT_TRUE(WaitUntil([] { return Assets().GetInFlightLoadCount() == 0; }));
+    }
+    EXPECT_EQ(second.GetDispatcher()->PendingCount(), 0u);
 }
 
 TEST_F(PanelAssetLoadWithdrawalTests, WebPanelDestroyedMidLoadIsNotCalledBack)

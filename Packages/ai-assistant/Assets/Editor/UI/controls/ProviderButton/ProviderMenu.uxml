@@ -1,0 +1,37 @@
+<!-- The provider menu (ProviderMenu.cpp): a zero-size anchor at the panel's origin, and the panel
+     placed in it above the provider button. One ProviderMenuRow.uxml row per provider goes into
+     ProviderMenuList. ProviderButton.css styles it. -->
+<UIElement class="provider-menu hidden">
+  <UIElement id="ProviderMenuPanel" class="popover-panel provider-menu-panel">
+    <Label class="popover-section-header provider-menu-header" text="Provider" />
+    <Label class="provider-menu-caption" text="Choosing another provider starts a new conversation." />
+    <UIElement id="ProviderMenuList" class="provider-menu-list" focusable="true" />
+    <UIElement class="provider-menu-separator" />
+    <UIElement id="ProviderMenuModelRow" class="popover-row">
+      <Label class="popover-row-label provider-menu-row-name" text="Model" />
+      <Dropdown id="ProviderMenuModel" class="provider-menu-model" />
+      <TextField id="ProviderMenuCodexModel" class="provider-menu-model hidden" />
+    </UIElement>
+    <UIElement id="ProviderMenuEffortRow" class="popover-row">
+      <Label class="popover-row-label provider-menu-row-name" text="Effort" />
+      <Slider id="ProviderMenuEffortSlider" class="property-slider popover-row-slider" min="0" step="1" />
+      <Label id="ProviderMenuEffortValue" class="provider-menu-effort-value" />
+    </UIElement>
+    <UIElement id="ProviderMenuEffortEnds" class="popover-tick-row">
+      <UIElement class="popover-row-label provider-menu-row-name" />
+      <UIElement class="popover-row-slider provider-menu-effort-ends">
+        <Label id="ProviderMenuEffortLowest" class="popover-tick-label" />
+        <Label id="ProviderMenuEffortHighest" class="popover-tick-label" />
+      </UIElement>
+      <UIElement class="provider-menu-effort-value" />
+    </UIElement>
+    <Label id="ProviderMenuApplyCaption" class="provider-menu-caption" />
+    <UIElement class="provider-menu-separator" />
+    <UIElement class="popover-row">
+      <StatusDot id="ProviderMenuStateDot" />
+      <Label id="ProviderMenuState" class="provider-menu-state" />
+      <Button id="ProviderMenuCheck" class="small secondary provider-menu-action" />
+    </UIElement>
+    <Button id="ProviderMenuOpenSettings" class="small secondary provider-menu-action" />
+  </UIElement>
+</UIElement>

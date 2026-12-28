@@ -82,7 +82,6 @@ message(STATUS "Graph: Include directory: ${CMAKE_CURRENT_SOURCE_DIR}/Include")
 
 if(BUILD_TESTING)
     find_package(GTest REQUIRED)
-    include(GoogleTest)
 
     add_executable(MaterialGraphCompilerTests Tests/MaterialGraphCompilerTests.cpp)
     target_compile_features(MaterialGraphCompilerTests PUBLIC cxx_std_20)
@@ -109,7 +108,7 @@ if(BUILD_TESTING)
     if(COMMAND ge_stage_shader_graph_nodes)
         ge_stage_shader_graph_nodes(MaterialGraphCompilerTests)
     endif()
-    gtest_discover_tests(MaterialGraphCompilerTests)
+    ge_discover_tests(MaterialGraphCompilerTests)
 
     add_executable(GraphSerializationTests
         Tests/GraphSerializationTests.cpp
@@ -132,5 +131,5 @@ if(BUILD_TESTING)
     if(COMMAND ge_stage_runtime_dependencies)
         ge_stage_runtime_dependencies(GraphSerializationTests)
     endif()
-    gtest_discover_tests(GraphSerializationTests)
+    ge_discover_tests(GraphSerializationTests)
 endif()

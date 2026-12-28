@@ -15,6 +15,7 @@
 #include "UndoRedo/UndoRedoService.h"
 
 #include "CBTTerrainECS/TerrainProvisioning.h"
+#include "Components/Spline/SplineComponent.h"
 #include "Components/Terrain/Terrain.h"
 #include "Components/Terrain/TerrainPlanetRelief.h"
 #include "Components/Transform.h"
@@ -484,6 +485,20 @@ TEST(TerrainInView, AHeightScaleCommitIsAGroundChangeAndItsPreviewIsNot)
     Editor::EditorChangeNotifications::ComponentChangedEvent preview = events[0];
     preview.kind = Editor::EditorChangeNotifications::ChangeKind::Preview;
     EXPECT_FALSE(Editor::TerrainGroundWatch::IsGroundChange(preview));
+}
+
+// A strip or a paving grades the terrain under its spline, so an edit of the spline can raise the ground under a camera.
+TEST(TerrainInView, AnEditOfASplineIsAGroundChange)
+{
+    using Editor::EditorChangeNotifications;
+    EditorChangeNotifications::ComponentChangedEvent event{};
+    event.componentType = ECS::GetComponentTypeId<Components::SplineComponent>();
+    event.kind = EditorChangeNotifications::ChangeKind::Commit;
+    EXPECT_TRUE(Editor::TerrainGroundWatch::IsGroundChange(event));
+    event.kind = EditorChangeNotifications::ChangeKind::UndoRedo;
+    EXPECT_TRUE(Editor::TerrainGroundWatch::IsGroundChange(event));
+    event.kind = EditorChangeNotifications::ChangeKind::Preview;
+    EXPECT_FALSE(Editor::TerrainGroundWatch::IsGroundChange(event));
 }
 
 // A terrain service of its own for a test that streams height pages, shut down when the test ends.

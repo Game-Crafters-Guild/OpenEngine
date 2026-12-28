@@ -2,6 +2,7 @@
 
 #include "AssetDatabase/AssetStore_TextJsonl.h"
 #include "Assets/AssetManager.h"
+#include "Assets/MaterialAsset.h"
 #include "Assets/PackagedTexturePayload.h"
 #include "Assets/Packages/PackageMounts.h"
 #include "Engine/Build/TexturePackageCook.h"
@@ -9,11 +10,13 @@
 #include "Engine/Rendering/TextureService.h"
 #include "EngineLogCapture.h"
 #include "FileSystem/FileReadQueue.h"
+#include "FileSystem/FileSystem.h"
 #include "FileSystem/SharedFileRead.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/RendererProfile.h"
 #include "TestTempDir.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <array>
@@ -70,8 +73,9 @@ std::string ReadWholeFile(const fs::path& path)
 
 void WriteBytes(const fs::path& path, const Vector<uint8>& bytes)
 {
-    fs::create_directories(path.parent_path());
-    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+    fs::create_directories(FileSystem::ExtendedLengthPath(path.parent_path()));
+    fs::path extended;
+    std::ofstream stream(FileSystem::SystemPathOf(path, extended), std::ios::binary | std::ios::trunc);
     stream.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     ASSERT_TRUE(stream.good());
 }
@@ -176,12 +180,15 @@ protected:
     AssetManager Manager;
     AssetManifest Manifest;
     TexturePackageCookStats Stats;
+    std::vector<fs::path> ReplacedSources;
     std::string Error;
     std::shared_ptr<std::atomic<bool>> Cancel = std::make_shared<std::atomic<bool>>(false);
     TextureGpuTranscodeTarget PreviousTarget = TextureAsset::GetGpuTranscodeTarget();
     const GUID Id = GUID::Derive(GUID::Null(), "texture-package-test");
     Metadata Meta{{kTextureColorSpaceMetaKey, "srgb"}, {kTextureCompressionMetaKey, "none"},
                   {kTextureUsageMetaKey, "color"}, {kTextureFilterMetaKey, "point"}};
+    // The export's content root: the staged project, with its Assets and Tex folders.
+    fs::path ContentRoot = Temp.Path();
     fs::path MountRoot;
     bool Cutout = false;
     // A project source infers import settings as the editor does; a package source does not.
@@ -198,13 +205,15 @@ protected:
         TextureAsset::SetGpuTranscodeTarget(PreviousTarget);
         Manager.Shutdown();
     }
-    void StageSource(const std::string& alias = "project", uint8 red = 80)
+    // `folder`: the source's folder under Assets, '/' separated; empty for Assets itself.
+    void StageSource(const std::string& alias = "project", uint8 red = 80, const std::string& folder = {})
     {
-        MountRoot = alias == "project" ? Temp.Path() : Temp.Path() / "Packages" / alias;
-        const auto source = MountRoot / "Assets" / "Leaves.tga";
+        MountRoot = alias == "project" ? ContentRoot : ContentRoot / "Packages" / alias;
+        const std::string relativePath = folder.empty() ? "Leaves.tga" : folder + "/Leaves.tga";
+        const auto source = MountRoot / "Assets" / PathFromUtf8(relativePath);
         WriteBytes(source, SmallTga(red, Cutout));
         AssetDatabase::AssetRecord record;
-        record.guid = Id; record.type = AssetType::Texture; record.path = "Leaves.tga";
+        record.guid = Id; record.type = AssetType::Texture; record.path = relativePath;
         // Exercise the shipping key list before serializing the same manifest
         // format consumed by the bake and the Player mount.
         for (const auto& key : kRuntimeAssetMetadataKeys)
@@ -218,7 +227,7 @@ protected:
         ASSERT_TRUE(store.UpsertAsset(record, &Error)) << Error;
         ASSERT_TRUE(store.SaveToFile(MountRoot / "Assets" / ".assetmanifest", &Error)) << Error;
         Manifest.entries = {{Id, AssetType::Texture, source,
-            source.lexically_relative(Temp.Path()), 0, alias}};
+            source.lexically_relative(ContentRoot), alias}};
     }
     // Stages one material per alpha mode in `materials` (the material JSON's "alphaMode" and
     // "properties" members, empty for an Opaque material) that binds `bindings`.
@@ -237,8 +246,27 @@ protected:
             const std::string json = R"({"schemaVersion":3,)" + materials[index] + R"("textures":{)" + textures + "}}";
             WriteBytes(materialPath, Vector<uint8>(json.begin(), json.end()));
             Manifest.entries.push_back({GUID::Derive(Id, "material" + std::to_string(index)), AssetType::Material,
-                                        materialPath, materialPath.lexically_relative(Temp.Path()), 0, "project"});
+                                        materialPath, materialPath.lexically_relative(Temp.Path()), "project"});
         }
+        StageCollectedBindings();
+    }
+    // Stages a render graph with the passes of `leadingPasses` (JSON objects, each followed by a comma), then one
+    // pass of `passType` whose "assetTextures" maps uTexture to `reference`.
+    void StageRenderGraphBinding(const std::string& reference, const std::string& passType = "FullscreenShader",
+                                 const std::string& leadingPasses = {})
+    {
+        const auto graphPath = MountRoot / "Assets" / "Game.rendergraph";
+        const std::string json = R"({"schemaVersion":2,"passes":[)" + leadingPasses +
+                                 R"({"id":"Dirt","type":")" + passType +
+                                 R"(","assetTextures":{"uTexture":")" + reference + R"("}}]})";
+        WriteBytes(graphPath, Vector<uint8>(json.begin(), json.end()));
+        Manifest.entries.push_back({GUID::Derive(Id, "graph"), AssetType::RenderPipeline, graphPath,
+                                    graphPath.lexically_relative(Temp.Path()), "project"});
+        StageCollectedBindings();
+    }
+    // Mounts the staged tree, collects the bindings of the manifest and stages the texture's metadata.
+    void StageCollectedBindings()
+    {
         Mount();
         const auto bindingsByTexture = CollectPackagedTextureBindings(Temp.Path(), Manifest, Manager);
         AssetDatabase::AssetRecord record;
@@ -261,9 +289,9 @@ protected:
     }
     bool Bake()
     {
-        return StagePackagedTextureCooks(Temp.Path(), Manifest, Manager.GetRegistry(),
+        return StagePackagedTextureCooks(ContentRoot, Manifest, Manager.GetRegistry(),
             /*encodeWorkers=*/nullptr, ManifestParsePool,
-            [this]() { return Cancel->load(); }, Stats, Error);
+            [this]() { return Cancel->load(); }, Stats, ReplacedSources, Error);
     }
     fs::path Artifact(TextureCookOutput output, uint8 red = 80) const
     {
@@ -286,6 +314,28 @@ protected:
         auto texture = std::make_unique<TextureAsset>(Id, MountRoot / "Assets" / "Leaves.tga");
         EXPECT_TRUE(texture->Load());
         return texture;
+    }
+};
+
+// An export whose content root is kContentRootLength characters long: its Assets files and its manifest stay under
+// the 260 characters of a plain Windows file path, and the path of a cooked texture in its Tex folder passes them.
+class TexturePackageCookUnderALongPath : public TexturePackageCookTest
+{
+protected:
+    static constexpr size_t kContentRootLength = 200;
+    // In characters: a plain Windows file path of this length or more does not open.
+    static constexpr size_t kPlainPathLimit = 260;
+
+    TexturePackageCookUnderALongPath()
+    {
+        if (Temp.Path().native().size() + 1 < kContentRootLength)
+            ContentRoot = TestUtils::FolderOfLength(Temp.Path(), kContentRootLength);
+    }
+    void TearDown() override
+    {
+        TexturePackageCookTest::TearDown();
+        std::error_code error;
+        fs::remove_all(FileSystem::ExtendedLengthPath(Temp.Path()), error);
     }
 };
 
@@ -403,7 +453,7 @@ TEST_F(TexturePackageCookTest, MaterialXUsesStagedBytesWithSourcePathAndNoRegist
       </open_pbr_surface></materialx>)";
     WriteBytes(Temp.Path() / stagedPath, Vector<uint8>(xml.begin(), xml.end()));
     Manifest.entries.push_back({GUID::Derive(Id, "mtlx"), AssetType::Material, authoringMaterial,
-                                stagedPath, 0, "project"});
+                                stagedPath, "project"});
     AssetManager::ScopedThreadAssetManager callerContext(&Manager);
     const auto bindings = CollectPackagedTextureBindings(Temp.Path(), Manifest, Manager);
     const PackagedTextureBinding* binding = bindings.Find(Id);
@@ -422,11 +472,40 @@ TEST_F(TexturePackageCookTest, StaleGuidUsesSourceAwarePathCompanion)
         GUID::Derive(Id, "old").ToString() + R"(","path":"Leaves.tga"}}})";
     WriteBytes(material, Vector<uint8>(json.begin(), json.end()));
     Manifest.entries.push_back({GUID::Derive(Id, "material"), AssetType::Material, material,
-                                material.lexically_relative(Temp.Path()), 0, "project"});
+                                material.lexically_relative(Temp.Path()), "project"});
     const auto bindings = CollectPackagedTextureBindings(Temp.Path(), Manifest, Manager);
     const PackagedTextureBinding* binding = bindings.Find(Id);
     ASSERT_NE(binding, nullptr);
     EXPECT_EQ(binding->Usage, TextureCookUsage::Normal);
+}
+
+// The export and the packaged game both find a texture that the material names by its path only: the cook takes the
+// slot's usage, and the game's load gives the slot the texture's GUID.
+TEST_F(TexturePackageCookTest, ATextureNamedByItsPathOnlyCooksForItsSlotAndLoadsInTheGame)
+{
+    Meta.clear(); StageSource(); Mount();
+    const auto material = MountRoot / "Assets" / "Cold.material";
+    const std::string json = R"({"schemaVersion":3,"textures":{"normalMap":{"path":"Leaves.tga"}}})";
+    WriteBytes(material, Vector<uint8>(json.begin(), json.end()));
+    Manifest.entries.push_back({GUID::Derive(Id, "material"), AssetType::Material, material,
+                                material.lexically_relative(Temp.Path()), "project"});
+    const auto bindings = CollectPackagedTextureBindings(Temp.Path(), Manifest, Manager);
+    const PackagedTextureBinding* binding = bindings.Find(Id);
+    ASSERT_NE(binding, nullptr);
+    EXPECT_EQ(binding->Usage, TextureCookUsage::Normal);
+
+    // The cook replaces the source file, so the game has only the manifest's row for it.
+    ASSERT_TRUE(fs::remove(MountRoot / "Assets" / "Leaves.tga"));
+    AssetManager player;
+    ASSERT_TRUE(player.Initialize());
+    ASSERT_TRUE(player.RegisterSource(MakePackageMount("project", MountRoot / "Assets")));
+    {
+        AssetManager::ScopedThreadAssetManager context(&player);
+        MaterialAsset loaded(GUID::Derive(Id, "material"), material);
+        ASSERT_TRUE(loaded.Load());
+        EXPECT_EQ(loaded.GetDocument().textures.at("normalMap"), Id.ToString());
+    }
+    player.Shutdown();
 }
 
 constexpr const char* kMaskAt04 = R"("alphaMode":"Mask","properties":{"alphaCutoff":0.4},)";
@@ -691,6 +770,51 @@ TEST_F(TexturePackageCookTest, AuthoredMaskWidensForAPackedBinding)
     EXPECT_FALSE(fs::exists(Artifact(TextureCookOutput::BC4)));
 }
 
+// The lens dirt shape: no material binds the texture, a FullscreenShader pass names it by path.
+TEST_F(TexturePackageCookTest, ATextureOnlyARenderGraphNamesCooksAsColorWithNoWarning)
+{
+    Meta.clear(); StageSource();
+    // A pass before it whose type is a number neither stops the collection nor hides the pass after it.
+    StageRenderGraphBinding("Leaves.tga", "FullscreenShader", R"({"id":"Odd","type":5},)");
+    EXPECT_EQ(Manager.ResolveAssetGuid(fs::path("Leaves.tga")), Id)
+        << "the node resolves the path to the texture that the export classified";
+    ASSERT_TRUE(Meta.contains(kTextureUsageMetaKey));
+    EXPECT_EQ(Meta.at(kTextureUsageMetaKey), "color");
+    EXPECT_FALSE(Meta.contains(kTextureColorSpaceMetaKey)) << "the color space stays the source's own";
+    if (!IsTextureCookEncoderAvailable()) GTEST_SKIP() << "BC encoder unavailable";
+    std::vector<std::string> logLines;
+    {
+        TestLog::ScopedEngineLogCapture capture(&logLines);
+        Logger::Log::Info("probe: the capture is live");
+        ASSERT_TRUE(Bake()) << Error;
+        Logger::Log::Flush();
+    }
+    ASSERT_EQ(TestLog::CountLinesContaining(logLines, "probe: the capture is live"), 1u);
+    EXPECT_EQ(TestLog::CountLinesContaining(logLines, "Auto keeps uncompressed pixels"), 0u);
+    EXPECT_EQ(Stats.UnclassifiedTextures, 0u);
+    EXPECT_TRUE(fs::exists(Artifact(TextureCookOutput::BC7)));
+    EXPECT_FALSE(fs::exists(MountRoot / "Assets" / "Leaves.tga")) << "no reader needs the source";
+}
+
+// A TemporalFullscreenShader pass reads its asset textures as a FullscreenShader pass does.
+TEST_F(TexturePackageCookTest, ATextureATemporalPassNamesCooksAsColor)
+{
+    Meta.clear(); StageSource();
+    StageRenderGraphBinding("Leaves.tga", "TemporalFullscreenShader");
+    ASSERT_TRUE(Meta.contains(kTextureUsageMetaKey));
+    EXPECT_EQ(Meta.at(kTextureUsageMetaKey), "color");
+}
+
+// A ComputeShader pass reads no asset textures, so the texture it names stays unclassified.
+TEST_F(TexturePackageCookTest, AnAssetTextureOfAnotherPassTypeStaysUnclassified)
+{
+    Meta.clear(); StageSource();
+    StageRenderGraphBinding("Leaves.tga", "ComputeShader");
+    EXPECT_FALSE(Meta.contains(kTextureUsageMetaKey));
+    ASSERT_TRUE(Bake()) << Error;
+    EXPECT_EQ(Stats.UnclassifiedTextures, 1u);
+}
+
 TEST_F(TexturePackageCookTest, ConflictingBindingsStayConservative)
 {
     Meta.clear(); StageSource();
@@ -720,6 +844,43 @@ TEST_F(TexturePackageCookTest, ExplicitImportMetadataWinsOverMaterialInference)
     ASSERT_TRUE(Bake()) << Error;
     EXPECT_EQ(Stats.Artifacts, 1u);
     EXPECT_TRUE(fs::exists(Artifact(TextureCookOutput::Uncompressed)));
+}
+
+// A surface of the material's own folder: `dissolveMask` holds data, `tint` holds color.
+void WriteDissolveSurface(const fs::path& assets)
+{
+    const std::string source = "// @texture dissolveMask linear\n// @texture tint\n";
+    WriteBytes(assets / "Dissolve.glsl", Vector<uint8>(source.begin(), source.end()));
+}
+
+// A slot that its surface declares `linear` holds data, so the export stages a linear row for its
+// texture, as the Editor reads it.
+TEST_F(TexturePackageCookTest, AnExportStagesLinearForASlotItsSurfaceDeclaresLinear)
+{
+    Meta.clear(); StageSource();
+    WriteDissolveSurface(MountRoot / "Assets");
+    StageMaterialBindings({{"dissolveMask", Id.ToString()}}, {R"("surfaceShader":"Dissolve.glsl",)"});
+    ASSERT_TRUE(Meta.contains(kTextureColorSpaceMetaKey));
+    EXPECT_EQ(Meta.at(kTextureColorSpaceMetaKey), "linear");
+}
+
+// The declaration also wins over a texture marked sRGB, as it does in the Editor.
+TEST_F(TexturePackageCookTest, AnExportStagesLinearForADeclaredLinearSlotOverAnSrgbRow)
+{
+    Meta = {{kTextureColorSpaceMetaKey, "srgb"}};
+    StageSource();
+    WriteDissolveSurface(MountRoot / "Assets");
+    StageMaterialBindings({{"dissolveMask", Id.ToString()}}, {R"("surfaceShader":"Dissolve.glsl",)"});
+    EXPECT_EQ(Meta.at(kTextureColorSpaceMetaKey), "linear");
+}
+
+// A slot that the same surface declares without `linear` leaves the texture's own color space.
+TEST_F(TexturePackageCookTest, AnExportLeavesTheColorSpaceOfASlotItsSurfaceDeclaresWithoutLinear)
+{
+    Meta.clear(); StageSource();
+    WriteDissolveSurface(MountRoot / "Assets");
+    StageMaterialBindings({{"tint", Id.ToString()}}, {R"("surfaceShader":"Dissolve.glsl",)"});
+    EXPECT_FALSE(Meta.contains(kTextureColorSpaceMetaKey));
 }
 
 TEST_F(TexturePackageCookTest, WholeDirectoryFallbackReportsUnregisteredTexture)
@@ -815,7 +976,7 @@ Connections:  {
     std::array<AssetDatabase::AssetRecord, 3> records;
     AssetDatabase::AssetStore_TextJsonl store(nullptr);
     ASSERT_TRUE(store.UpsertAsset(modelRecord, &Error)) << Error;
-    Manifest.entries = {{model, AssetType::Model, assets / "Crate.fbx", fs::path("Assets") / "Crate.fbx", 0, "project"}};
+    Manifest.entries = {{model, AssetType::Model, assets / "Crate.fbx", fs::path("Assets") / "Crate.fbx", "project"}};
     for (size_t index = 0; index < names.size(); ++index)
     {
         WriteBytes(assets / names[index], SmallTga());
@@ -824,7 +985,7 @@ Connections:  {
         records[index].path = names[index];
         ASSERT_TRUE(store.UpsertAsset(records[index], &Error)) << Error;
         Manifest.entries.push_back({records[index].guid, AssetType::Texture, assets / names[index],
-                                    fs::path("Assets") / names[index], 0, "project"});
+                                    fs::path("Assets") / names[index], "project"});
     }
     ASSERT_TRUE(store.SaveToFile(assets / ".assetmanifest", &Error)) << Error;
     ASSERT_TRUE(Manager.RegisterSource(MakePackageMount("project", assets)));
@@ -882,6 +1043,43 @@ TEST_F(TexturePackageCookTest, ReusesOnlyValidExactSourceAndSettingsKey)
     EXPECT_TRUE(fs::exists(Artifact(TextureCookOutput::Uncompressed, 90)));
 }
 
+// An export into a deep folder writes its cooked texture, and the packaged game loads the texture from it.
+TEST_F(TexturePackageCookUnderALongPath, AnExportWritesItsCookedTextureAndThePackagedGameLoadsIt)
+{
+    ASSERT_LT(Temp.Path().native().size() + 1, kContentRootLength) << "TEMP is too long for this test";
+    ASSERT_TRUE(Bake()) << Error;
+    const fs::path artifact = Artifact(TextureCookOutput::Uncompressed);
+    EXPECT_GE(artifact.native().size(), kPlainPathLimit);
+    ByteBuffer cooked;
+    ASSERT_TRUE(ReadFileBytesShared(artifact, cooked)) << "the export wrote no cooked texture";
+
+    AssetManager player;
+    ASSERT_TRUE(player.Initialize());
+    ASSERT_TRUE(player.RegisterSource(MakePackageMount("project", MountRoot / "Assets")));
+    {
+        AssetManager::ScopedThreadAssetManager context(&player);
+        TextureAsset texture(Id, MountRoot / "Assets" / "Leaves.tga");
+        ASSERT_TRUE(texture.Load()) << "the packaged game could not load the cooked texture";
+        EXPECT_EQ(texture.GetFormat(), TextureFormat::RGBA8);
+        EXPECT_EQ(texture.GetWidth(), 8u);
+    }
+    player.Shutdown();
+}
+
+// An export removes the staged texture source that its cooked texture replaces, also from a folder whose path passes
+// the 260 characters of a plain Windows path, so the source does not ship beside its cooked texture.
+TEST_F(TexturePackageCookUnderALongPath, AnExportRemovesTheSourceThatItsCookedTextureReplacesInADeepFolder)
+{
+    ASSERT_LT(Temp.Path().native().size() + 1, kContentRootLength) << "TEMP is too long for this test";
+    StageSource("project", 80, TestUtils::LongRelativeFolder(60));
+    const fs::path source = Manifest.entries[0].sourcePath;
+    ASSERT_GE(source.native().size(), kPlainPathLimit);
+    ASSERT_TRUE(Bake()) << Error;
+    fs::path extended;
+    std::error_code ec;
+    EXPECT_FALSE(fs::exists(FileSystem::SystemPathOf(source, extended), ec)) << "the replaced source ships";
+}
+
 TEST_F(TexturePackageCookTest, UsesStagedBytesAndMetadataInEachMountNamespace)
 {
     StageSource("art");
@@ -896,6 +1094,25 @@ TEST_F(TexturePackageCookTest, UsesStagedBytesAndMetadataInEachMountNamespace)
     for (const auto& [key, value] : Meta) EXPECT_EQ(record.kv.at(key), value);
     EXPECT_EQ(record.kv.at(kTexturePackagedMetaKey), Artifact(TextureCookOutput::Uncompressed).filename().string());
     EXPECT_FALSE(fs::exists(MountRoot / "Assets" / "Leaves.tga"));
+}
+
+// The staged manifest keeps a texture path as UTF-8 text, so a texture in a folder whose name the Windows
+// code page cannot spell cooks. This test is red only on a machine whose code page is not UTF-8.
+TEST_F(TexturePackageCookTest, ATextureInAFolderOutsideTheCodePageCooks)
+{
+    const std::string relative = "\xD7\x90\xD7\x91\xD7\x92\xD7\x93\xE4\xB8\xAD/Leaves.tga";
+    const fs::path source = MountRoot / "Assets" / PathFromUtf8(relative);
+    WriteBytes(source, SmallTga());
+    AssetDatabase::AssetRecord record;
+    record.guid = Id; record.type = AssetType::Texture; record.path = relative;
+    record.kv = Meta;
+    AssetDatabase::AssetStore_TextJsonl store(nullptr);
+    ASSERT_TRUE(store.UpsertAsset(record, &Error)) << Error;
+    ASSERT_TRUE(store.SaveToFile(MountRoot / "Assets" / ".assetmanifest", &Error)) << Error;
+    Manifest.entries = {{Id, AssetType::Texture, source, source.lexically_relative(Temp.Path()), "project"}};
+
+    ASSERT_TRUE(Bake()) << Error;
+    EXPECT_TRUE(fs::exists(Artifact(TextureCookOutput::Uncompressed)));
 }
 
 TEST_F(TexturePackageCookTest, FreshStagingReusesValidatedAuthoringCacheWithoutReadingAuthoringSettings)
@@ -944,7 +1161,7 @@ TEST_F(TexturePackageCookTest, RejectsMismatchedStagedIdentityAndBakesTheCookByt
     for (size_t i = 18; i < bytes.size(); ++i) bytes[i] = static_cast<uint8>((i * 73 + i / 9) % 256);
     WriteBytes(MountRoot / "Assets" / "Leaves.tga", bytes);
     ASSERT_TRUE(StagePackagedTextureCooks(Temp.Path(), Manifest, Manager.GetRegistry(),
-        /*encodeWorkers=*/nullptr, /*manifestParsePool=*/nullptr, {}, Stats, Error)) << Error;
+        /*encodeWorkers=*/nullptr, /*manifestParsePool=*/nullptr, {}, Stats, ReplacedSources, Error)) << Error;
     const auto name = TextureCookArtifactName(Id, ComputeTextureCookSourceHash(bytes.data(), bytes.size()),
                                               Inputs(Meta), TextureCookOutput::BC7);
     ByteBuffer actual;
@@ -1017,7 +1234,7 @@ TEST_F(TexturePackageCookTest, EnginePackageMountCooksAMissingArtifactAndLeavesI
     std::string compression;
     ASSERT_TRUE(Manager.GetRegistry().TryGetMetaValue(registered.Path,
                                                       kTextureCompressionMetaKey, compression))
-        << "registered at " << registered.Path.string();
+        << "registered at " << registered.Path.Shown();
     EXPECT_EQ(compression, "bc7");
 
     const fs::path manifest = package.AssetsDir / ".assetmanifest";

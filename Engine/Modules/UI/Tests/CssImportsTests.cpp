@@ -8,6 +8,8 @@
 
 #include "../Source/Assets/CssImportsInternal.h"
 #include "AssetCore/GUID.h"
+#include "Assets/AssetManager.h"
+#include "Types/PathUtils.h"
 
 using namespace GameEngine::UI;
 
@@ -149,6 +151,34 @@ TEST_F(CssImportExpansionTests, DropsCyclicImportsAndKeepsTheRest)
     EXPECT_EQ(collected, files);
 }
 
+// The folder name holds letters of two scripts outside the code page. A missing, a cyclic and an
+// unreadable import are skipped with a warning; the other imports expand.
+TEST_F(CssImportExpansionTests, ExpandsImportsInAFolderWithLettersOutsideTheCodePage)
+{
+    const std::filesystem::path folder = GameEngine::PathFromUtf8("\xCE\xA9\xD7\x90");
+    constexpr std::string_view rootText = "@import \"child.css\";\n.root { width: 3px; }";
+    Write(folder / "root.css", rootText);
+    Write(folder / "child.css",
+          "@import \"missing.css\";\n@import \"root.css\";\n@import \"unreadable.css\";\n.child { width: 2px; }");
+    std::filesystem::create_directories(Path(folder / "unreadable.css"));
+
+    std::string expanded;
+    std::vector<std::filesystem::path> files;
+    ExpandCssImports(Path(folder / "root.css"), rootText, nullptr, expanded, files);
+
+    EXPECT_EQ(expanded.find("@import"), std::string::npos);
+    const size_t child = expanded.find(".child");
+    const size_t root = expanded.find(".root");
+    ASSERT_NE(child, std::string::npos);
+    ASSERT_NE(root, std::string::npos);
+    EXPECT_LT(child, root);
+    EXPECT_EQ(FileNames(files), (std::vector<std::string>{"child.css"}));
+
+    std::vector<std::filesystem::path> collected;
+    CollectCssImportFiles(Path(folder / "root.css"), rootText, nullptr, collected);
+    EXPECT_EQ(collected, files);
+}
+
 TEST_F(CssImportExpansionTests, StopsAtTheDepthLimit)
 {
     const int chainLength = kMaxImportDepth + 2;
@@ -169,4 +199,42 @@ TEST_F(CssImportExpansionTests, StopsAtTheDepthLimit)
     std::vector<std::filesystem::path> collected;
     CollectCssImportFiles(Path("root.css"), rootText, nullptr, collected);
     EXPECT_EQ(collected, files);
+}
+
+// An @import names a file inside the folder its sheet belongs to: a leading '/' means that folder, and a path that
+// walks out of it, a full path outside it or a drive is refused. With no source root the folder is the importer's.
+TEST_F(CssImportExpansionTests, AnImportStaysInsideTheFolderOfItsSheet)
+{
+    Write("project/root.css", ".root { width: 1px; }");
+    Write("project/nested/b.css", ".b { width: 1px; }");
+    Write("outside.css", ".outside { width: 1px; }");
+    const std::filesystem::path importer = Path("project/root.css");
+
+    EXPECT_EQ(ResolveCssImportPath(importer, "/nested/b.css", {}, nullptr), Path("project/nested/b.css").lexically_normal());
+    EXPECT_EQ(ResolveCssImportPath(importer, "nested/../nested/b.css", {}, nullptr),
+              Path("project/nested/b.css").lexically_normal());
+    EXPECT_TRUE(ResolveCssImportPath(importer, "../outside.css", {}, nullptr).empty());
+    EXPECT_TRUE(ResolveCssImportPath(importer, "..\\outside.css", {}, nullptr).empty());
+    EXPECT_TRUE(ResolveCssImportPath(importer, GameEngine::PathToUtf8(Path("outside.css")), {}, nullptr).empty());
+    EXPECT_TRUE(ResolveCssImportPath(importer, "C:/outside.css", {}, nullptr).empty());
+    EXPECT_TRUE(ResolveCssImportPath(importer, "//server/share/outside.css", {}, nullptr).empty());
+}
+
+// A sheet belongs to the root of its asset source. "../theme.css" from a sheet in a folder of the source is read; the
+// same spelling from a sheet at the root of the source walks out of it and is refused.
+TEST_F(CssImportExpansionTests, AnImportWalksUpInsideTheAssetSourceOfItsSheet)
+{
+    Write("Assets/UI/theme.css", ".theme { width: 1px; }");
+    Write("Assets/UI/Menus/a.css", ".a { width: 1px; }");
+    Write("Assets/b.css", ".b { width: 1px; }");
+    Write("theme.css", ".outside { width: 1px; }");
+    GameEngine::AssetManager assets;
+    ASSERT_TRUE(assets.Initialize(Path("Assets"), nullptr, Path("AssetDatabase.assetdb"), Path(".Cache/AssetDatabase")));
+
+    const auto resolve = [&assets](const std::filesystem::path& importer) {
+        return ResolveCssImportPath(importer, "../theme.css", assets.GetRegistry().GetSourceRootOf(importer), &assets);
+    };
+    EXPECT_EQ(resolve(Path("Assets/UI/Menus/a.css")), Path("Assets/UI/theme.css").lexically_normal());
+    EXPECT_TRUE(resolve(Path("Assets/b.css")).empty());
+    assets.Shutdown();
 }

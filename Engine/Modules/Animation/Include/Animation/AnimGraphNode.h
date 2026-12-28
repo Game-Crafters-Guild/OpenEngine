@@ -16,6 +16,8 @@ struct EvaluationContext;
 // metadata, the per-thread scratch PoseStack, and DeltaTime. Subclasses
 // should read DeltaTime from ctx instead of taking a separate float param;
 // retarget-aware nodes read SourceProfile/SourceSkeleton/Source*.
+// A node that makes its own pose also writes AnimationPose::RootTravel and
+// RootTurn, else the pose gives no root motion.
 class AnimGraphNode
 {
 public:

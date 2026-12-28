@@ -260,6 +260,7 @@ class WebGpuDevice : public IDevice
     uint32_t GetFrameIndex() const override { return m_FrameIndex; }
     void SetVsync(bool vsync) override;
     bool IsVsyncEnabled() const override { return m_Desc.vsync; }
+    bool IsPresentDisplayPaced() const override;
 
     // Window targets / surfaces
     WindowTargetHandle CreateWindowTarget(void* windowHandle, uint32_t width, uint32_t height) override;

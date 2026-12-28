@@ -3,8 +3,10 @@
 #include "Animation/AnimationClip.h"
 #include "Animation/Humanoid/HumanoidRig.h"
 #include "Animation/Nodes/RetargetNode.h"
+#include "Animation/Skeleton/ClipChannelBones.h"
 #include "Animation/Skeleton/SkeletonData.h"
 #include "AssetCore/AssetEvents.h"
+#include "Engine/Rendering/AnimationSampling.h"
 #include "AssetCore/AssetTypes.h"
 #include "AssetCore/GUID.h"
 #include "Logger/Logger.h"
@@ -12,14 +14,37 @@
 #include "Memory/TrackedBytes.h"
 #include "Rendering/Core/Device.h"
 #include "Types/FlatMap.h"
+#include "Types/Fnv1a.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
+#include <utility>
 
 namespace GameEngine { namespace Engine { namespace Renderer {
 
 namespace
 {
+
+// Initial per-slot character ring size (256 characters = 8 KB) and upper bound
+// (65,535 characters = 2 MiB, matching the one-workgroup-per-character dispatch ceiling).
+constexpr size_t kCharsRingInitialBytes = 256u * sizeof(GPURetargetCharacterParams);
+constexpr uint32_t kMostCharsPerFrame = 65535u;
+
+uint32_t MostCharsPerFrame(const GameEngine::Rendering::RenderingDeviceCapabilities& caps)
+{
+    uint64_t most = kMostCharsPerFrame;
+    if (caps.maxStorageBufferBindingSize != 0)
+        most = std::min<uint64_t>(most, caps.maxStorageBufferBindingSize / sizeof(GPURetargetCharacterParams));
+    return static_cast<uint32_t>(std::min<uint64_t>(most, caps.maxComputeWorkGroupCountX));
+}
+
+size_t CharsBufferAlignment(const GameEngine::Rendering::RenderingDeviceCapabilities& caps)
+{
+    const size_t minAlign =
+        std::max<size_t>(sizeof(GPURetargetCharacterParams), caps.minStorageBufferOffsetAlignment);
+    return std::bit_ceil(minAlign);
+}
 
 // The resident bytes of every live store, summed: each store reports its own changes.
 Memory::TrackedBytes s_ResidentBytes{"Animation.RetargetGPUData", Memory::Residency::Gpu};
@@ -44,122 +69,74 @@ inline uint32_t FloatBits(float v)
     return bits;
 }
 
-// Append a vec4 (4 floats) to a uint32 buffer. Returns the OFFSET in vec4
-// units of the slot just written (matches the shader's std430 vec4[] view).
-inline uint32_t PushVec4(std::vector<uint32_t>& buf, float x, float y, float z, float w)
+using UploadBlock = GameEngine::Rendering::ImmutableBlockBuffer::Block;
+
+// The place in the buffer, in vec4 units (the shader's std430 vec4[] view), of the next word of `block`.
+// A block starts at a vec4, because every block before it ends at one.
+inline uint32_t NextVec4(const UploadBlock& block)
 {
-    const uint32_t vec4Off = static_cast<uint32_t>(buf.size() / 4);
-    buf.push_back(FloatBits(x));
-    buf.push_back(FloatBits(y));
-    buf.push_back(FloatBits(z));
-    buf.push_back(FloatBits(w));
+    return block.NextWord() / 4;
+}
+
+// Append a vec4 (4 floats) to a block. Returns the OFFSET in vec4 units of
+// the slot just written.
+inline uint32_t PushVec4(UploadBlock& block, float x, float y, float z, float w)
+{
+    const uint32_t vec4Off = NextVec4(block);
+    block.Words.push_back(FloatBits(x));
+    block.Words.push_back(FloatBits(y));
+    block.Words.push_back(FloatBits(z));
+    block.Words.push_back(FloatBits(w));
     return vec4Off;
 }
 
-inline uint32_t PushQuat(std::vector<uint32_t>& buf, const Mathematics::Quaternion& q)
+inline uint32_t PushQuat(UploadBlock& block, const Mathematics::Quaternion& q)
 {
     const auto& g = q.GetGLM();
-    return PushVec4(buf, g.x, g.y, g.z, g.w);
+    return PushVec4(block, g.x, g.y, g.z, g.w);
 }
 
-inline uint32_t PushVec3AsVec4(std::vector<uint32_t>& buf, const Mathematics::Vector3& v)
+inline uint32_t PushVec3AsVec4(UploadBlock& block, const Mathematics::Vector3& v)
 {
-    return PushVec4(buf, v.x, v.y, v.z, 1.0f);
+    return PushVec4(block, v.x, v.y, v.z, 1.0f);
 }
 
-// Pack N uint32s into a vec4-aligned buffer with 4 lanes per vec4. Returns
+// Pack N uint32s into a vec4-aligned block with 4 lanes per vec4. Returns
 // the vec4 offset of the first 4-pack. Trailing partial pack is zero-padded.
 // Shader access: `floatBitsToUint(rig.data[off + (i >> 2u)][i & 3u])`.
 template <typename Iter>
-inline uint32_t PushU32Packed(std::vector<uint32_t>& buf, Iter begin, Iter end)
+inline uint32_t PushU32Packed(UploadBlock& block, Iter begin, Iter end)
 {
-    const uint32_t firstVec4 = static_cast<uint32_t>(buf.size() / 4);
-    for (auto it = begin; it != end; ++it) buf.push_back(static_cast<uint32_t>(*it));
-    while (buf.size() % 4 != 0) buf.push_back(0);
+    const uint32_t firstVec4 = NextVec4(block);
+    for (auto it = begin; it != end; ++it) block.Words.push_back(static_cast<uint32_t>(*it));
+    while (block.Words.size() % 4 != 0) block.Words.push_back(0);
     return firstVec4;
 }
 
-// Slerp shortcut for pre-baking: pick the shorter great-circle path and
-// renormalize. Matches Animation::ShortLerpQuat used by CPU sampling.
-inline Mathematics::Quaternion ShortLerp(const Mathematics::Quaternion& a,
-                                          const Mathematics::Quaternion& b,
-                                          float t)
-{
-    const auto& ga = a.GetGLM();
-    auto gb = b.GetGLM();
-    if (glm::dot(ga, gb) < 0.0f) gb = -gb;
-    const glm::quat lerped(
-        ga.w + (gb.w - ga.w) * t,
-        ga.x + (gb.x - ga.x) * t,
-        ga.y + (gb.y - ga.y) * t,
-        ga.z + (gb.z - ga.z) * t);
-    return Mathematics::Quaternion(glm::normalize(lerped));
-}
-
-inline Mathematics::Vector3 LerpVec3(const Mathematics::Vector3& a,
-                                      const Mathematics::Vector3& b,
-                                      float t)
-{
-    return Mathematics::Vector3(
-        a.x + (b.x - a.x) * t,
-        a.y + (b.y - a.y) * t,
-        a.z + (b.z - a.z) * t);
-}
-
-// Sample a rotation channel at an arbitrary time. Mirrors the CPU clip
-// sampler's behavior: clamp at endpoints, linear-search lower-bound, slerp.
+// The turn a rotation channel gives at `time`, from the sampler of the CPU path (SampleBoneChannel). Identity for a
+// channel with no keys.
 Mathematics::Quaternion SampleRotation(const Animation::AnimChannel& ch, float time)
 {
-    if (ch.keys.empty()) return Mathematics::Quaternion::Identity();
-    if (ch.keys.size() == 1)
-    {
-        const auto& k = ch.keys.front();
-        return Mathematics::Quaternion(glm::quat(k.rotation[3], k.rotation[0], k.rotation[1], k.rotation[2]));
-    }
-    if (time <= ch.keys.front().time)
-    {
-        const auto& k = ch.keys.front();
-        return Mathematics::Quaternion(glm::quat(k.rotation[3], k.rotation[0], k.rotation[1], k.rotation[2]));
-    }
-    if (time >= ch.keys.back().time)
-    {
-        const auto& k = ch.keys.back();
-        return Mathematics::Quaternion(glm::quat(k.rotation[3], k.rotation[0], k.rotation[1], k.rotation[2]));
-    }
-    auto it = std::upper_bound(ch.keys.begin(), ch.keys.end(), time,
-        [](float t, const Animation::AnimKeyframe& k) { return t < k.time; });
-    const auto& hi = *it;
-    const auto& lo = *(it - 1);
-    const float dt = std::max(1e-6f, hi.time - lo.time);
-    const float a = Math::Clamp01((time - lo.time) / dt);
-    const Mathematics::Quaternion qLo(glm::quat(lo.rotation[3], lo.rotation[0], lo.rotation[1], lo.rotation[2]));
-    const Mathematics::Quaternion qHi(glm::quat(hi.rotation[3], hi.rotation[0], hi.rotation[1], hi.rotation[2]));
-    return ShortLerp(qLo, qHi, a);
+    PoseSampleWorkspace::TRS local;
+    SampleBoneChannel(ch, time, local);
+    return Mathematics::Quaternion(local.r);
+}
+
+// The rest rotation of `bone`: the turn of a bone that the clip moves but does not turn, as on the CPU path.
+// Identity when the skeleton has no rest rotation for the bone.
+Mathematics::Quaternion RestRotation(const Animation::SkeletonData& skeleton, uint32_t bone)
+{
+    if (skeleton.RestRotation.size() < (static_cast<size_t>(bone) + 1) * 4u)
+        return Mathematics::Quaternion::Identity();
+    const float* r = &skeleton.RestRotation[static_cast<size_t>(bone) * 4u];
+    return Mathematics::Quaternion(glm::quat(r[3], r[0], r[1], r[2]));
 }
 
 Mathematics::Vector3 SampleTranslation(const Animation::AnimChannel& ch, float time)
 {
-    if (ch.keys.empty()) return Mathematics::Vector3(0,0,0);
-    if (ch.keys.size() == 1 || time <= ch.keys.front().time)
-    {
-        const auto& k = ch.keys.front();
-        return Mathematics::Vector3(k.translation[0], k.translation[1], k.translation[2]);
-    }
-    if (time >= ch.keys.back().time)
-    {
-        const auto& k = ch.keys.back();
-        return Mathematics::Vector3(k.translation[0], k.translation[1], k.translation[2]);
-    }
-    auto it = std::upper_bound(ch.keys.begin(), ch.keys.end(), time,
-        [](float t, const Animation::AnimKeyframe& k) { return t < k.time; });
-    const auto& hi = *it;
-    const auto& lo = *(it - 1);
-    const float dt = std::max(1e-6f, hi.time - lo.time);
-    const float a = Math::Clamp01((time - lo.time) / dt);
-    return LerpVec3(
-        Mathematics::Vector3(lo.translation[0], lo.translation[1], lo.translation[2]),
-        Mathematics::Vector3(hi.translation[0], hi.translation[1], hi.translation[2]),
-        a);
+    PoseSampleWorkspace::TRS local;
+    SampleBoneChannel(ch, time, local);
+    return Mathematics::Vector3(local.t.x, local.t.y, local.t.z);
 }
 
 } // namespace
@@ -169,15 +146,28 @@ bool RetargetGPUDataStore::Initialize(GameEngine::Rendering::IDevice* device)
     if (!device) return false;
     m_Device = device;
 
-    // Buffers are created lazily on first upload via CreateOrGrowBuffer. Zero
-    // initial capacity keeps the store cheap when no retargeted characters
-    // are spawned.
-    m_ClipBuf = {};
-    m_RigBuf = {};
-    m_CharsBuf = {};
-    m_ClipBufCapacity = 0;
-    m_RigBufCapacity = 0;
-    m_CharsBufCapacity = 0;
+    // The clip and rig buffers start at their first upload.
+    m_CharsOffset = 0;
+    m_CharsFlushed = false;
+
+    if (m_CharsAllocator.IsInitialized())
+        m_CharsAllocator.Shutdown();
+
+    const auto& caps = device->GetCapabilities();
+    const uint32_t slotCount = std::clamp(
+        device->GetFramesInFlight(), 1u, GameEngine::Rendering::FrameBufferAllocator::kMaxRingSlots);
+    const uint32_t maxChars = std::max<uint32_t>(1u, MostCharsPerFrame(caps));
+    const size_t maxBytes = static_cast<size_t>(maxChars) * sizeof(GPURetargetCharacterParams);
+    const size_t initialBytes = std::min(kCharsRingInitialBytes, maxBytes);
+    const size_t align = CharsBufferAlignment(caps);
+
+    if (!m_CharsAllocator.Initialize(device, initialBytes, GameEngine::Rendering::BufferUsage::Storage, slotCount,
+                                     align, "RetargetChars", maxBytes))
+    {
+        m_Device = nullptr;
+        UpdateResidentBytes();
+        return false;
+    }
 
     UpdateResidentBytes();
     return true;
@@ -188,18 +178,12 @@ void RetargetGPUDataStore::ReprovisionAfterDeviceRebuild()
     if (!m_Device)
         return;
 
-    // Drop the dead SSBO handles WITHOUT DestroyBuffer (CreateOrGrowBuffer's grow-path
-    // double-free) and zero the capacities so they recreate. The CPU mirrors + the
-    // clip/rig/char id->offset caches survive, so re-flushing produces identical GPU
-    // content and cached ids keep resolving.
-    m_ClipBuf  = {};
-    m_RigBuf   = {};
-    m_CharsBuf = {};
-    m_ClipBufCapacity  = 0;
-    m_RigBufCapacity   = 0;
-    m_CharsBufCapacity = 0;
-    m_ClipDirty  = !m_ClipData.empty();
-    m_RigDirty   = !m_RigData.empty();
+    m_ClipData.ForgetBuffer();
+    m_RigData.ForgetBuffer();
+    m_RetiredBuffers.Forget();
+    m_CharsAllocator.ReprovisionAfterDeviceRebuild();
+    m_CharsOffset = 0;
+    m_CharsFlushed = false;
     m_CharsDirty = !m_Chars.empty();
     FlushIfDirty();
 }
@@ -217,32 +201,32 @@ void RetargetGPUDataStore::Shutdown()
     m_ClipUnloadWatcher.Reset();
     m_MapUnloadWatcher.Reset();
 
+    m_CharsAllocator.Shutdown();
+    m_ClipData.Clear(m_RetiredBuffers);
+    ++m_ClipGeneration;
+    m_RigData.Clear(m_RetiredBuffers);
     if (m_Device)
-    {
-        if (m_ClipBuf.IsValid())  m_Device->DestroyBuffer(m_ClipBuf);
-        if (m_RigBuf.IsValid())   m_Device->DestroyBuffer(m_RigBuf);
-        if (m_CharsBuf.IsValid()) m_Device->DestroyBuffer(m_CharsBuf);
-    }
-    m_ClipBuf = {};
-    m_RigBuf = {};
-    m_CharsBuf = {};
-    m_ClipData.clear();
-    m_RigData.clear();
+        m_RetiredBuffers.DestroyAll(*m_Device);
     m_Chars.clear();
-    m_ClipGuidToHeaderIdx.clear();
-    m_RigGuidToHeaderIdx.clear();
-    m_ClipBufCapacity = 0;
-    m_RigBufCapacity = 0;
-    m_CharsBufCapacity = 0;
-    m_ClipDirty = m_RigDirty = m_CharsDirty = false;
+    m_ClipUploads.clear();
+    m_RigPairUploads.clear();
+    m_CharsOffset = 0;
+    m_CharsFlushed = false;
+    m_CharsDirty = false;
     m_ActiveCharCount = 0;
     m_DispatchScheduledThisFrame = false;
     m_Device = nullptr;
     UpdateResidentBytes();
 }
 
-void RetargetGPUDataStore::BeginFrame(uint32_t /*frameIndex*/)
+void RetargetGPUDataStore::BeginFrame(uint32_t frameIndex)
 {
+    if (m_Device)
+        m_RetiredBuffers.Tick(*m_Device);
+    if (m_CharsAllocator.IsInitialized())
+        m_CharsAllocator.BeginFrame(frameIndex);
+    m_CharsOffset = 0;
+    m_CharsFlushed = false;
     m_DispatchScheduledThisFrame = false;
     m_HandledRuntimes.Clear();
 
@@ -261,6 +245,26 @@ void RetargetGPUDataStore::BeginFrame(uint32_t /*frameIndex*/)
     for (const auto& g : clipReleases) ReleaseClip(g);
     for (const auto& g : mapReleases)  ReleaseRigPair(g);
 
+    // No character of this frame names a block yet, and frames in flight keep the retired buffers. A held pose names
+    // an older generation and packs its clips and rig pair again (HumanoidRetargetSystem::HoldLastPose).
+    const bool clearClips = m_ClipData.IsWorthClearing();
+    const bool clearRigs = m_RigData.IsWorthClearing();
+    if (clearClips)
+    {
+        m_ClipData.Clear(m_RetiredBuffers);
+        m_ClipUploads.clear();
+    }
+    if (clearRigs)
+    {
+        m_RigData.Clear(m_RetiredBuffers);
+        m_RigPairUploads.clear();
+    }
+    if (clearClips || clearRigs)
+    {
+        ++m_ClipGeneration;
+        UpdateResidentBytes();
+    }
+
     // Clear per-frame character params so each ticked HumanoidRetargetSystem
     // instance (main scene + each thumbnail world) starts from an empty list
     // and contributes additively via AppendCharacterParams. Without this
@@ -273,30 +277,50 @@ void RetargetGPUDataStore::BeginFrame(uint32_t /*frameIndex*/)
     m_CharsDirty = true;
 }
 
-uint32_t RetargetGPUDataStore::EnsureClipUploaded(const GUID& guid, const Animation::AnimationClip& clip)
+uint64_t RetargetGPUDataStore::UploadKeyHash::operator()(const UploadKey& key) const
 {
-    const uint64_t key = PackGuid(guid);
-    if (auto it = m_ClipGuidToHeaderIdx.find(key); it != m_ClipGuidToHeaderIdx.end())
-        return it->second;
+    return Hashing::HashCombine(key.Asset, (static_cast<uint64_t>(key.FirstSkeletonId) << 32) | key.SecondSkeletonId);
+}
+
+uint32_t RetargetGPUDataStore::EnsureClipUploaded(const GUID& guid, const Animation::AnimationClip& clip,
+                                                  uint32_t sourceSkeletonId, uint64_t sourceStamp,
+                                                  const Animation::SkeletonData& sourceSkeleton)
+{
+    const UploadKey key{PackGuid(guid), sourceSkeletonId, 0};
+    const uint64_t clipStamp = clip.GetKeysStamp();
+    const auto found = m_ClipUploads.find(key);
+    if (found != m_ClipUploads.end() && found->second.FirstStamp == sourceStamp &&
+        found->second.SecondStamp == clipStamp)
+        return found->second.HeaderIdx;
+    if (found != m_ClipUploads.end())
+    {
+        // The old block stays until a clear: a frame in flight or a held pose can name it.
+        m_ClipData.CountDead(found->second.Words);
+        m_ClipUploads.erase(found);
+    }
 
     const auto& channels = clip.GetChannels();
     if (channels.empty()) return kRetargetInvalidIndex;
 
-    // Group channels by source-skeleton bone index; stash the rotation +
-    // translation channels each bone has. The clip's `boneIndex` is the
-    // source-skeleton index the channel targets.
+    // Group channels by the source bone that has their name, as the CPU
+    // sampler binds them; stash the rotation + translation channels each
+    // bone has. Of two channels on one bone the later one wins, as on the CPU.
     struct BoneChannels {
         const Animation::AnimChannel* rot = nullptr;
         const Animation::AnimChannel* trans = nullptr;
     };
+    const Animation::ClipChannelBones bound = Animation::BindClipChannels(sourceSkeleton, clip);
     FlatMap<uint32_t, BoneChannels> byBone;
-    for (const auto& ch : channels)
+    for (size_t channelIndex = 0; channelIndex < channels.size(); ++channelIndex)
     {
-        auto& slot = byBone.GetOrInsert(ch.boneIndex);
-        if (ch.path == Animation::AnimPath::Rotation && !slot.rot) slot.rot = &ch;
-        else if (ch.path == Animation::AnimPath::Translation && !slot.trans) slot.trans = &ch;
+        const uint32_t bone = bound.Bones[channelIndex];
+        if (bone == UINT32_MAX)
+            continue;
+        const auto& ch = channels[channelIndex];
         // Scale channels are ignored for retarget — humanoid animation never
         // uses them at runtime; the rest scale carries through unchanged.
+        if (ch.path == Animation::AnimPath::Rotation) byBone.GetOrInsert(bone).rot = &ch;
+        else if (ch.path == Animation::AnimPath::Translation) byBone.GetOrInsert(bone).trans = &ch;
     }
     if (byBone.Empty()) return kRetargetInvalidIndex;
 
@@ -315,7 +339,8 @@ uint32_t RetargetGPUDataStore::EnsureClipUploaded(const GUID& guid, const Animat
     constexpr uint32_t kBoneRecVec4Size = sizeof(GPURetargetClipBoneRec) / 16; // 16B = 1 vec4
     static_assert(sizeof(GPURetargetClipHeader) == 32 && sizeof(GPURetargetClipBoneRec) == 16);
 
-    const uint32_t headerVec4Off = static_cast<uint32_t>(m_ClipData.size() / 4);
+    UploadBlock block = m_ClipData.BeginBlock();
+    const uint32_t headerVec4Off = NextVec4(block);
     const uint32_t boneCount = static_cast<uint32_t>(byBone.Size());
 
     // SAMPLE-MAJOR layout: all rotations for sample 0 across bones,
@@ -354,7 +379,7 @@ uint32_t RetargetGPUDataStore::EnsureClipUploaded(const GUID& guid, const Animat
     const uint32_t sampleStrideVec4 = boneCount + transCount;
     const uint32_t firstSampleVec4Block = headerVec4Off + kHeaderVec4Size + boneCount * kBoneRecVec4Size;
 
-    m_ClipData.reserve(m_ClipData.size() + (kHeaderVec4Size + boneCount * kBoneRecVec4Size + sampleStrideVec4 * sampleCount) * 4);
+    block.Words.reserve((kHeaderVec4Size + boneCount * kBoneRecVec4Size + sampleStrideVec4 * sampleCount) * 4);
 
     // Header. Backfilled after — for now reserve the slot.
     GPURetargetClipHeader hdr{};
@@ -364,7 +389,7 @@ uint32_t RetargetGPUDataStore::EnsureClipUploaded(const GUID& guid, const Animat
     hdr.duration        = duration;
     hdr.firstBoneVec4   = headerVec4Off + kHeaderVec4Size;
     hdr.transCount      = transCount;
-    for (uint32_t i = 0; i < kHeaderVec4Size * 4; ++i) m_ClipData.push_back(0);
+    for (uint32_t i = 0; i < kHeaderVec4Size * 4; ++i) block.Words.push_back(0);
 
     // Bone records. boneSlot identifies the bone's position in the
     // per-sample rotation block; transSlot points into the translation
@@ -382,7 +407,7 @@ uint32_t RetargetGPUDataStore::EnsureClipUploaded(const GUID& guid, const Animat
         const uint32_t* transSlot = transSlotByBone.Find(boneIdx);
         rec.transSlot   = transSlot ? *transSlot : kRetargetInvalidIndex;
         for (uint32_t i = 0; i < kBoneRecVec4Size * 4; ++i)
-            m_ClipData.push_back(reinterpret_cast<const uint32_t*>(&rec)[i]);
+            block.Words.push_back(reinterpret_cast<const uint32_t*>(&rec)[i]);
     }
 
     // Sample stream — sample-major. For each uniform-time sample s:
@@ -390,56 +415,78 @@ uint32_t RetargetGPUDataStore::EnsureClipUploaded(const GUID& guid, const Animat
     //   followed by transCount translation vec4s in transBoneIndices[] order.
     for (uint32_t s = 0; s < sampleCount; ++s)
     {
-        const float t = static_cast<float>(s) / kRetargetClipSampleRate;
+        // The kernel reads sample s at s / (sampleCount - 1) of the duration (clipSampleAt in retarget_full.comp).
+        const float t = duration * static_cast<float>(s) / static_cast<float>(sampleCount - 1u);
         for (uint32_t bi = 0; bi < boneCount; ++bi)
         {
             const auto& chans = *byBone.Find(boneIndices[bi]);
             const Mathematics::Quaternion rot =
-                chans.rot ? SampleRotation(*chans.rot, t) : Mathematics::Quaternion::Identity();
-            PushQuat(m_ClipData, rot);
+                chans.rot ? SampleRotation(*chans.rot, t) : RestRotation(sourceSkeleton, boneIndices[bi]);
+            PushQuat(block, rot);
         }
         for (uint32_t ti = 0; ti < transCount; ++ti)
         {
             const auto& chans = *byBone.Find(transBoneIndices[ti]);
             const Mathematics::Vector3 trans =
                 chans.trans ? SampleTranslation(*chans.trans, t) : Mathematics::Vector3(0,0,0);
-            PushVec3AsVec4(m_ClipData, trans);
+            PushVec3AsVec4(block, trans);
         }
     }
 
     // Backfill the header into the reserved slot.
-    std::memcpy(m_ClipData.data() + headerVec4Off * 4, &hdr, sizeof(hdr));
+    std::memcpy(block.Words.data(), &hdr, sizeof(hdr));
+    const uint32_t words = static_cast<uint32_t>(block.Words.size());
+    m_ClipData.Append(std::move(block));
 
     // Index returned to the caller is the vec4 offset of the header in
     // clipBuf — the shader fetches the header struct via two vec4 loads at
     // [clipHeaderIdx + 0] and [clipHeaderIdx + 1].
-    m_ClipGuidToHeaderIdx[key] = headerVec4Off;
-    m_ClipDirty = true;
+    m_ClipUploads[key] = Upload{headerVec4Off, sourceStamp, clipStamp, words};
     UpdateResidentBytes();
     return headerVec4Off;
 }
 
-uint32_t RetargetGPUDataStore::EnsureRigPairUploaded(const GUID& mapGuid,
+uint32_t RetargetGPUDataStore::EnsureRigPairUploaded(const RetargetRigPairKey& pair,
                                                      const Animation::RetargetNode& built,
-                                                     const Animation::SkeletonData& /*srcSkel*/,
                                                      const Animation::SkeletonData& tgtSkel,
                                                      uint32_t skinJointCount)
 {
-    const uint64_t key = PackGuid(mapGuid);
-    if (auto it = m_RigGuidToHeaderIdx.find(key); it != m_RigGuidToHeaderIdx.end())
-        return it->second;
+    const UploadKey key{PackGuid(pair.Map), pair.SourceSkeletonId, pair.TargetSkeletonId};
+    const auto found = m_RigPairUploads.find(key);
+    if (found != m_RigPairUploads.end() && found->second.FirstStamp == pair.SourceStamp &&
+        found->second.SecondStamp == pair.TargetStamp && found->second.MapStamp == pair.MapStamp &&
+        found->second.RigsHash == pair.RigsHash)
+        return found->second.HeaderIdx;
+    if (found != m_RigPairUploads.end())
+    {
+        // The old block stays until a clear: a frame in flight or a held pose can name it.
+        m_RigData.CountDead(found->second.Words);
+        m_RigPairUploads.erase(found);
+    }
 
     Animation::RetargetNode::GPUExport ex;
     built.ExportForGPU(ex);
     if (ex.SourceBoneCount == 0 || ex.TargetBoneCount == 0) return kRetargetInvalidIndex;
+    // The kernel holds at most kRetargetMaxBones bones a skeleton. A larger pair is refused once, with one line, and
+    // the refusal is kept under the pair's stamps: its characters are evaluated on the CPU.
+    if (ex.SourceBoneCount > kRetargetMaxBones || ex.TargetBoneCount > kRetargetMaxBones)
+    {
+        Logger::Log::Warning("[RetargetGPUDataStore] the rig pair of map {} has {} source and {} target bones, more "
+                             "than the {} that the GPU retarget holds: its characters are retargeted on the CPU",
+                             pair.Map.ToString(), ex.SourceBoneCount, ex.TargetBoneCount, kRetargetMaxBones);
+        m_RigPairUploads[key] = Upload{kRetargetInvalidIndex, pair.SourceStamp, pair.TargetStamp, 0, pair.MapStamp,
+                                       pair.RigsHash};
+        return kRetargetInvalidIndex;
+    }
 
     // Header reservation. GPURigPairHeader is 96 bytes = 6 vec4. We push it
     // last (after data is written and we know all the offsets), so reserve
     // the slot first by inserting placeholder zeros.
     constexpr uint32_t kHeaderVec4Size = sizeof(GPURigPairHeader) / 16;
     static_assert(sizeof(GPURigPairHeader) == 96);
-    const uint32_t headerVec4Off = static_cast<uint32_t>(m_RigData.size() / 4);
-    for (uint32_t i = 0; i < kHeaderVec4Size * 4; ++i) m_RigData.push_back(0);
+    UploadBlock block = m_RigData.BeginBlock();
+    const uint32_t headerVec4Off = NextVec4(block);
+    for (uint32_t i = 0; i < kHeaderVec4Size * 4; ++i) block.Words.push_back(0);
 
     GPURigPairHeader hdr{};
     hdr.srcBoneCount   = ex.SourceBoneCount;
@@ -457,10 +504,10 @@ uint32_t RetargetGPUDataStore::EnsureRigPairUploaded(const GUID& mapGuid,
         std::vector<uint32_t> packedParents;
         packedParents.reserve(ex.SourceBoneCount);
         for (int32 p : ex.SourceParent) packedParents.push_back(sentinelize(p));
-        hdr.srcParentIndices = PushU32Packed(m_RigData, packedParents.begin(), packedParents.end());
-        hdr.srcDepthSortedTopo = PushU32Packed(m_RigData, ex.SourceTopo.begin(), ex.SourceTopo.end());
-        const uint32_t restRotOff = static_cast<uint32_t>(m_RigData.size() / 4);
-        for (const auto& q : ex.SourceRestRot) PushQuat(m_RigData, q);
+        hdr.srcParentIndices = PushU32Packed(block, packedParents.begin(), packedParents.end());
+        hdr.srcDepthSortedTopo = PushU32Packed(block, ex.SourceTopo.begin(), ex.SourceTopo.end());
+        const uint32_t restRotOff = NextVec4(block);
+        for (const auto& q : ex.SourceRestRot) PushQuat(block, q);
         hdr.srcRestRot = restRotOff;
     }
 
@@ -469,37 +516,54 @@ uint32_t RetargetGPUDataStore::EnsureRigPairUploaded(const GUID& mapGuid,
         std::vector<uint32_t> packedParents;
         packedParents.reserve(ex.TargetBoneCount);
         for (int32 p : ex.TargetParent) packedParents.push_back(sentinelize(p));
-        hdr.tgtParentIndices = PushU32Packed(m_RigData, packedParents.begin(), packedParents.end());
-        hdr.tgtDepthSortedTopo = PushU32Packed(m_RigData, ex.TargetTopo.begin(), ex.TargetTopo.end());
+        hdr.tgtParentIndices = PushU32Packed(block, packedParents.begin(), packedParents.end());
+        hdr.tgtDepthSortedTopo = PushU32Packed(block, ex.TargetTopo.begin(), ex.TargetTopo.end());
 
-        const uint32_t bindLocalOff = static_cast<uint32_t>(m_RigData.size() / 4);
-        for (const auto& q : ex.TargetBindLocal) PushQuat(m_RigData, q);
+        const uint32_t bindLocalOff = NextVec4(block);
+        for (const auto& q : ex.TargetBindLocal) PushQuat(block, q);
         hdr.tgtBindLocal = bindLocalOff;
 
-        const uint32_t restPosOff = static_cast<uint32_t>(m_RigData.size() / 4);
-        for (const auto& v : ex.TargetRestPos) PushVec3AsVec4(m_RigData, v);
+        const uint32_t restPosOff = NextVec4(block);
+        for (const auto& v : ex.TargetRestPos) PushVec3AsVec4(block, v);
         hdr.tgtRestPos = restPosOff;
 
-        const uint32_t restScaleOff = static_cast<uint32_t>(m_RigData.size() / 4);
-        for (const auto& v : ex.TargetRestScale) PushVec3AsVec4(m_RigData, v);
+        const uint32_t restScaleOff = NextVec4(block);
+        for (const auto& v : ex.TargetRestScale) PushVec3AsVec4(block, v);
         hdr.tgtRestScale = restScaleOff;
     }
 
-    // Per-target-bone canonical routing.
-    hdr.tgtSrcIdx = PushU32Packed(m_RigData, ex.TargetSourceIdx.begin(), ex.TargetSourceIdx.end());
+    // Per-target-bone routing: mapped and followed bones.
+    hdr.tgtSrcIdx = PushU32Packed(block, ex.TargetSourceIdx.begin(), ex.TargetSourceIdx.end());
     {
-        const uint32_t bindCorrOff = static_cast<uint32_t>(m_RigData.size() / 4);
-        for (const auto& q : ex.TargetBindCorrection) PushQuat(m_RigData, q);
+        const uint32_t bindCorrOff = NextVec4(block);
+        for (const auto& q : ex.TargetBindCorrection) PushQuat(block, q);
         hdr.tgtBindCorrection = bindCorrOff;
     }
 
     // Translation.
     hdr.srcHipBoneIndex = (ex.SourceHipBoneIndex == ~0u) ? kRetargetInvalidIndex : ex.SourceHipBoneIndex;
     hdr.tgtHipBoneIndex = (ex.TargetHipBoneIndex == ~0u) ? kRetargetInvalidIndex : ex.TargetHipBoneIndex;
-    hdr.hipScale        = ex.HipScale;
+    hdr.srcHipRestPos[0] = ex.SourceHipRestPos.x;
+    hdr.srcHipRestPos[1] = ex.SourceHipRestPos.y;
+    hdr.srcHipRestPos[2] = ex.SourceHipRestPos.z;
+    {
+        const uint32_t hipMapOff = NextVec4(block);
+        const uint32_t ancestorCount = static_cast<uint32_t>(ex.HipSourceAncestors.size());
+        for (int column = 0; column < 3; ++column)
+        {
+            const glm::vec3& c = ex.HipModelToTargetParents[column];
+            PushVec4(block, c.x, c.y, c.z, column == 0 ? std::bit_cast<float>(ancestorCount) : 0.0f);
+        }
+        for (uint32_t i = 0; i < ancestorCount; ++i)
+        {
+            const Mathematics::Vector3& scale = ex.HipSourceAncestorScales[i];
+            PushVec4(block, scale.x, scale.y, scale.z, std::bit_cast<float>(ex.HipSourceAncestors[i]));
+        }
+        hdr.hipTranslationMap = hipMapOff;
+    }
     hdr.translationTgtBones     = ex.TranslationTargetBones.empty()
         ? 0u
-        : PushU32Packed(m_RigData, ex.TranslationTargetBones.begin(), ex.TranslationTargetBones.end());
+        : PushU32Packed(block, ex.TranslationTargetBones.begin(), ex.TranslationTargetBones.end());
     hdr.translationTgtBoneCount = static_cast<uint32_t>(ex.TranslationTargetBones.size());
 
     // Skinning data sourced directly from SkeletonData (no recomputation).
@@ -508,7 +572,7 @@ uint32_t RetargetGPUDataStore::EnsureRigPairUploaded(const GUID& mapGuid,
     // Falls back to identity ONLY in debug paths (synthetic skeletons used in
     // unit tests); production rigs always populate this.
     {
-        const uint32_t invBindOff = static_cast<uint32_t>(m_RigData.size() / 4);
+        const uint32_t invBindOff = NextVec4(block);
         const size_t expectedFloats = static_cast<size_t>(ex.TargetBoneCount) * 16;
         if (tgtSkel.InverseBind.size() >= expectedFloats)
         {
@@ -516,7 +580,7 @@ uint32_t RetargetGPUDataStore::EnsureRigPairUploaded(const GUID& mapGuid,
             {
                 const float* p = tgtSkel.InverseBind.data() + b * 16;
                 for (int i = 0; i < 16; i += 4)
-                    PushVec4(m_RigData, p[i], p[i + 1], p[i + 2], p[i + 3]);
+                    PushVec4(block, p[i], p[i + 1], p[i + 2], p[i + 3]);
             }
         }
         else
@@ -527,10 +591,10 @@ uint32_t RetargetGPUDataStore::EnsureRigPairUploaded(const GUID& mapGuid,
                                   expectedFloats, tgtSkel.InverseBind.size());
             for (uint32_t b = 0; b < ex.TargetBoneCount; ++b)
             {
-                PushVec4(m_RigData, 1, 0, 0, 0);
-                PushVec4(m_RigData, 0, 1, 0, 0);
-                PushVec4(m_RigData, 0, 0, 1, 0);
-                PushVec4(m_RigData, 0, 0, 0, 1);
+                PushVec4(block, 1, 0, 0, 0);
+                PushVec4(block, 0, 1, 0, 0);
+                PushVec4(block, 0, 0, 1, 0);
+                PushVec4(block, 0, 0, 0, 1);
             }
         }
         hdr.tgtInverseBind = invBindOff;
@@ -546,67 +610,76 @@ uint32_t RetargetGPUDataStore::EnsureRigPairUploaded(const GUID& mapGuid,
     {
         std::vector<uint32_t> identityMap(skinJointCount);
         for (uint32_t j = 0; j < skinJointCount; ++j) identityMap[j] = j;
-        hdr.tgtJointNodes = PushU32Packed(m_RigData, identityMap.begin(), identityMap.end());
+        hdr.tgtJointNodes = PushU32Packed(block, identityMap.begin(), identityMap.end());
     }
     else if (tgtSkel.JointNodes.size() == skinJointCount)
     {
-        hdr.tgtJointNodes = PushU32Packed(m_RigData, tgtSkel.JointNodes.begin(), tgtSkel.JointNodes.end());
+        hdr.tgtJointNodes = PushU32Packed(block, tgtSkel.JointNodes.begin(), tgtSkel.JointNodes.end());
     }
     else
     {
         Logger::Log::Error("[RetargetGPUDataStore] JointNodes size mismatch: tgtSkel has {} entries, "
                             "caller passed skinJointCount={} (BoneCount={}). GPU upload aborted.",
                             tgtSkel.JointNodes.size(), skinJointCount, tgtSkel.BoneCount);
-        m_RigData.resize(headerVec4Off * 4);
         return kRetargetInvalidIndex;
     }
 
     // Mesh root inverse: invert SkeletonData's MeshRootWorld at upload time.
-    // For mesh nodes at non-identity world transforms (common for grouped
-    // imports), this is the difference between correct skinning and visible
-    // offset bugs.
+    // An FBX mesh node at a non-identity world transform needs it to skin in
+    // place; glTF and .blend keep MeshRootWorld at identity.
     {
-        const uint32_t mriOff = static_cast<uint32_t>(m_RigData.size() / 4);
+        const uint32_t mriOff = NextVec4(block);
         const glm::mat4 mri = glm::inverse(tgtSkel.MeshRootWorld.GetGLM());
         const float* p = reinterpret_cast<const float*>(&mri);
         for (int i = 0; i < 16; i += 4)
-            PushVec4(m_RigData, p[i], p[i + 1], p[i + 2], p[i + 3]);
+            PushVec4(block, p[i], p[i + 1], p[i + 2], p[i + 3]);
         hdr.tgtMeshRootInverse = mriOff;
     }
 
     // Backfill the header into the reserved slot.
-    const uint32_t hdrUintOff = headerVec4Off * 4;
-    std::memcpy(m_RigData.data() + hdrUintOff, &hdr, sizeof(hdr));
+    std::memcpy(block.Words.data(), &hdr, sizeof(hdr));
+    const uint32_t words = static_cast<uint32_t>(block.Words.size());
+    m_RigData.Append(std::move(block));
 
-    m_RigGuidToHeaderIdx[key] = headerVec4Off;
-    m_RigDirty = true;
+    m_RigPairUploads[key] = Upload{headerVec4Off, pair.SourceStamp, pair.TargetStamp, words, pair.MapStamp,
+                                   pair.RigsHash};
     UpdateResidentBytes();
     return headerVec4Off;
 }
 
-uint32_t RetargetGPUDataStore::ResolveClipIdx(const GUID& guid) const
+uint32_t RetargetGPUDataStore::ResolveClipIdx(const GUID& guid, uint32_t sourceSkeletonId) const
 {
-    auto it = m_ClipGuidToHeaderIdx.find(PackGuid(guid));
-    return (it != m_ClipGuidToHeaderIdx.end()) ? it->second : kRetargetInvalidIndex;
+    const auto it = m_ClipUploads.find(UploadKey{PackGuid(guid), sourceSkeletonId, 0});
+    return (it != m_ClipUploads.end()) ? it->second.HeaderIdx : kRetargetInvalidIndex;
 }
 
-uint32_t RetargetGPUDataStore::ResolveRigPairIdx(const GUID& mapGuid) const
+uint32_t RetargetGPUDataStore::ResolveRigPairIdx(const RetargetRigPairKey& pair) const
 {
-    auto it = m_RigGuidToHeaderIdx.find(PackGuid(mapGuid));
-    return (it != m_RigGuidToHeaderIdx.end()) ? it->second : kRetargetInvalidIndex;
+    const auto it = m_RigPairUploads.find(UploadKey{PackGuid(pair.Map), pair.SourceSkeletonId, pair.TargetSkeletonId});
+    return (it != m_RigPairUploads.end()) ? it->second.HeaderIdx : kRetargetInvalidIndex;
 }
 
 void RetargetGPUDataStore::ReleaseClip(const GUID& guid)
 {
-    m_ClipGuidToHeaderIdx.erase(PackGuid(guid));
-    // The clip's bytes stay in m_ClipData until reuploaded — a future free-
-    // list could reclaim them. Phase 1 accepts the small leak; clip uploads
-    // happen at asset-load time, not per frame.
+    // The clip's blocks count as dead and stay until a clear of the clip data.
+    const uint64_t asset = PackGuid(guid);
+    std::erase_if(m_ClipUploads, [this, asset](const auto& entry) {
+        if (entry.first.Asset != asset)
+            return false;
+        m_ClipData.CountDead(entry.second.Words);
+        return true;
+    });
 }
 
 void RetargetGPUDataStore::ReleaseRigPair(const GUID& mapGuid)
 {
-    m_RigGuidToHeaderIdx.erase(PackGuid(mapGuid));
+    const uint64_t asset = PackGuid(mapGuid);
+    std::erase_if(m_RigPairUploads, [this, asset](const auto& entry) {
+        if (entry.first.Asset != asset)
+            return false;
+        m_RigData.CountDead(entry.second.Words);
+        return true;
+    });
 }
 
 void RetargetGPUDataStore::AttachAssetEvents(AssetEventDispatcher& dispatcher)
@@ -646,77 +719,52 @@ void RetargetGPUDataStore::AppendCharacterParams(std::span<const GPURetargetChar
     UpdateResidentBytes();
 }
 
-GameEngine::Rendering::BufferHandle RetargetGPUDataStore::CreateOrGrowBuffer(
-    GameEngine::Rendering::BufferHandle existing,
-    size_t& currentCapacity,
-    size_t requiredSize,
-    const char* debugName)
+GameEngine::Rendering::BufferHandle RetargetGPUDataStore::GetCharsBuffer() const
 {
-    if (!m_Device) return existing;
-    if (requiredSize == 0) return existing;
-    if (existing.IsValid() && currentCapacity >= requiredSize) return existing;
-
-    // 1.5x geometric growth, vec4-aligned (16-byte). Dampens reallocation
-    // thrash on incremental uploads while keeping memory waste bounded.
-    size_t newCapacity = std::max(requiredSize, currentCapacity + currentCapacity / 2);
-    newCapacity = (newCapacity + 15) & ~size_t{15};
-
-    if (existing.IsValid()) m_Device->DestroyBuffer(existing);
-
-    GameEngine::Rendering::BufferDesc desc{};
-    desc.size = newCapacity;
-    desc.usage = static_cast<uint32_t>(
-        GameEngine::Rendering::BufferUsage::Storage |
-        GameEngine::Rendering::BufferUsage::TransferDst);
-    // Upload + PersistentlyMapped: host-visible memory the device reads
-    // directly. UpdateBuffer becomes a simple memcpy into the persistent
-    // mapping, no staging copy + transfer queue submission needed (which
-    // would require explicit barriers before the compute dispatch reads it).
-    // Mirrors GPUAnimationDataStore — same convention for the same reason.
-    desc.memoryUsage = GameEngine::Rendering::BufferMemoryUsage::Upload;
-    desc.flags = GameEngine::Rendering::BufferCreateFlags::PersistentlyMapped;
-    desc.persistent = true;
-    desc.debugName = debugName;
-
-    auto handle = m_Device->CreateBuffer(desc);
-    if (!handle.IsValid())
-    {
-        Logger::Log::Warning("[RetargetGPUDataStore] Failed to (re)create buffer '{}'.", debugName);
-        currentCapacity = 0;
+    if (!m_CharsAllocator.IsInitialized() || !m_CharsFlushed)
         return {};
-    }
-    currentCapacity = newCapacity;
-    return handle;
+    return m_CharsAllocator.GetCurrentBuffer();
+}
+
+void RetargetGPUDataStore::FlushUploads(GameEngine::Rendering::CommandList& commands)
+{
+    if (!m_Device)
+        return;
+    m_ClipData.Flush(*m_Device, commands, m_RetiredBuffers);
+    m_RigData.Flush(*m_Device, commands, m_RetiredBuffers);
+    UpdateResidentBytes();
 }
 
 void RetargetGPUDataStore::FlushIfDirty()
 {
     if (!m_Device) return;
 
-    if (m_ClipDirty)
-    {
-        const size_t bytes = m_ClipData.size() * sizeof(uint32_t);
-        m_ClipBuf = CreateOrGrowBuffer(m_ClipBuf, m_ClipBufCapacity, bytes, "RetargetClipBuf");
-        if (m_ClipBuf.IsValid() && bytes > 0)
-            m_Device->UpdateBuffer(m_ClipBuf, 0, bytes, m_ClipData.data());
-        m_ClipDirty = false;
-    }
-
-    if (m_RigDirty)
-    {
-        const size_t bytes = m_RigData.size() * sizeof(uint32_t);
-        m_RigBuf = CreateOrGrowBuffer(m_RigBuf, m_RigBufCapacity, bytes, "RetargetRigBuf");
-        if (m_RigBuf.IsValid() && bytes > 0)
-            m_Device->UpdateBuffer(m_RigBuf, 0, bytes, m_RigData.data());
-        m_RigDirty = false;
-    }
-
     if (m_CharsDirty)
     {
         const size_t bytes = m_Chars.size() * sizeof(GPURetargetCharacterParams);
-        m_CharsBuf = CreateOrGrowBuffer(m_CharsBuf, m_CharsBufCapacity, bytes, "RetargetCharsBuf");
-        if (m_CharsBuf.IsValid() && bytes > 0)
-            m_Device->UpdateBuffer(m_CharsBuf, 0, bytes, m_Chars.data());
+        if (bytes > 0 && m_CharsAllocator.IsInitialized())
+        {
+            m_CharsAllocator.Reserve(bytes);
+            const auto alloc = m_CharsAllocator.Allocate(bytes);
+            if (alloc.IsValid())
+            {
+                std::memcpy(alloc.ptr, m_Chars.data(), alloc.size);
+                m_CharsOffset = alloc.offset;
+                m_CharsFlushed = true;
+            }
+            else
+            {
+                Logger::Log::Warning(
+                    "[RetargetGPUDataStore] Failed to allocate {} bytes in RetargetChars ring.", bytes);
+                m_CharsOffset = 0;
+                m_CharsFlushed = false;
+            }
+        }
+        else
+        {
+            m_CharsOffset = 0;
+            m_CharsFlushed = false;
+        }
         m_CharsDirty = false;
     }
 
@@ -726,13 +774,15 @@ void RetargetGPUDataStore::FlushIfDirty()
 void RetargetGPUDataStore::UpdateResidentBytes()
 {
     const uint64_t cpuBytes =
-        m_ClipData.size() * sizeof(uint32_t)
-      + m_RigData.size() * sizeof(uint32_t)
+        m_ClipData.SizeBytes()
+      + m_RigData.SizeBytes()
       + m_Chars.size() * sizeof(GPURetargetCharacterParams);
+    const uint64_t charsDevBytes =
+        static_cast<uint64_t>(m_CharsAllocator.GetCapacity()) * m_CharsAllocator.GetSlotCount();
     const uint64_t devBytes =
-        static_cast<uint64_t>(m_ClipBufCapacity) +
-        static_cast<uint64_t>(m_RigBufCapacity) +
-        static_cast<uint64_t>(m_CharsBufCapacity);
+        static_cast<uint64_t>(m_ClipData.CapacityBytes()) +
+        static_cast<uint64_t>(m_RigData.CapacityBytes()) +
+        charsDevBytes;
     const uint64_t newBytes = std::max(cpuBytes, devBytes);
 
     if (newBytes > m_ResidentBytes)

@@ -141,4 +141,27 @@ GE_API GE_Result GE_CDECL GE_GameUI_FindPointerTargetAt(float x, float y, uint64
     }
 }
 
+// Whether a press of the primary button at (x, y), in the play surface's units, goes to the game UI.
+// A press that passes the game UI by is an ordinary answer.
+GE_API GE_Result GE_CDECL GE_GameUI_TakesPointerPressAt(float x, float y, uint64_t* outInstanceId)
+{
+    try
+    {
+        if (outInstanceId)
+            *outInstanceId = 0;
+        if (!std::isfinite(x) || !std::isfinite(y))
+            return GE_Result_InvalidArg;
+        GameEngine::UIElement* receiver = nullptr;
+        if (!GameEngine::GameUI::TakesPointerPressAt(GameEngine::Mathematics::Vector2(x, y), &receiver))
+            return GE_Result_NotFound;
+        if (outInstanceId && receiver)
+            *outInstanceId = receiver->GetInstanceId();
+        return GE_Result_Ok;
+    }
+    catch (...)
+    {
+        return GE_Result_Fail;
+    }
+}
+
 } // extern "C"

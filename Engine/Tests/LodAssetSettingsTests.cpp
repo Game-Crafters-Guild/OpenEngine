@@ -4,43 +4,18 @@
 #include "Assets/MeshLODGenerator.h"
 #include "FileSystem/FileReadQueue.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "ScopedCommaLocale.h"
 #include "TestTempDir.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <clocale>
 #include <filesystem>
 #include <fstream>
 #include <string>
 
 using namespace GameEngine;
-
-namespace {
-
-// RAII: force a comma-decimal C locale for the scope, restore on exit. Returns
-// whether the locale was actually available on this machine.
-class ScopedCommaLocale {
-public:
-    ScopedCommaLocale() {
-        m_Previous = std::setlocale(LC_ALL, nullptr);
-        if (m_Previous) m_Saved = m_Previous;
-        // German uses a comma decimal separator; try a few spellings.
-        for (const char* name : {"de-DE", "de_DE.UTF-8", "de_DE", "German_Germany.1252"}) {
-            if (std::setlocale(LC_ALL, name)) { m_Applied = true; break; }
-        }
-    }
-    ~ScopedCommaLocale() {
-        if (!m_Saved.empty()) std::setlocale(LC_ALL, m_Saved.c_str());
-    }
-    bool Applied() const { return m_Applied; }
-private:
-    const char* m_Previous = nullptr;
-    std::string m_Saved;
-    bool m_Applied = false;
-};
-
-} // namespace
+using TestUtils::ScopedCommaLocale;
 
 TEST(LodAssetSettings, CsvRoundTripsDefaults) {
     const float ratios[4] = {1.0f, 0.5f, 0.25f, 0.1f};
@@ -115,11 +90,9 @@ TEST(LodAssetSettings, ResolveUsesGlobalTierWhenUseGlobal) {
 
     LodAssetSettings perAsset;              // UseGlobal defaults true
     perAsset.Generate = false;              // ignored when UseGlobal
-    perAsset.GenerateSkinned = true;        // ignored when UseGlobal
 
     const ResolvedLodSettings r = ResolveLodSettings(perAsset, global);
     EXPECT_TRUE(r.Generate);                // from global
-    EXPECT_FALSE(r.GenerateSkinned);        // global tier never generates skinned
     EXPECT_EQ(r.Config.LodCount, 3u);       // from global
 }
 
@@ -130,15 +103,18 @@ TEST(LodAssetSettings, ResolveUsesPerAssetWhenOverriding) {
     LodAssetSettings perAsset;
     perAsset.UseGlobal = false;
     perAsset.Generate = true;
-    perAsset.GenerateSkinned = true;
     perAsset.LodCount = 2;
     perAsset.TargetRatios[1] = 0.4f;
 
     const ResolvedLodSettings r = ResolveLodSettings(perAsset, global);
     EXPECT_TRUE(r.Generate);
-    EXPECT_TRUE(r.GenerateSkinned);
     EXPECT_EQ(r.Config.LodCount, 2u);
     EXPECT_FLOAT_EQ(r.Config.TargetRatios[1], 0.4f);
+
+    // One model opts out of a project that generates.
+    global.AutoGenerateOnImport = true;
+    perAsset.Generate = false;
+    EXPECT_FALSE(ResolveLodSettings(perAsset, global).Generate);
 }
 
 TEST(LodAssetSettings, ToConfigClampsLodCount) {

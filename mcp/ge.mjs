@@ -15,7 +15,8 @@
 // a tool and running the CLI can never execute yesterday's definitions — the
 // silent failure that makes a documented "remember to rebuild" step worthless.
 // GE_CLI_NO_BUILD=1 skips the check (CI builds mcp/ explicitly);
-// GE_CLI_FORCE_BUILD=1 forces one.
+// GE_CLI_FORCE_BUILD=1 forces one. A help call never installs the npm packages:
+// without them it names the commands that do.
 
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -25,6 +26,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const mcpDir = path.dirname(fileURLToPath(import.meta.url));
 const cliEntry = path.join(mcpDir, "dist", "cli.js");
 const lockDir = path.join(mcpDir, ".build-lock");
+const packagesDir = path.join(mcpDir, "node_modules");
+const kInstallAndBuild = "npm --prefix mcp ci && npm --prefix mcp run build";
+const kExitUsage = 2; // as in mcp/src/cli/output.ts
 
 function mtimeMs(file) {
   try { return fs.statSync(file).mtimeMs; } catch { return 0; }
@@ -65,7 +69,7 @@ function run(cmd, args) {
 
 function build() {
   console.error("[ge] mcp/dist is stale — building…");
-  if (!fs.existsSync(path.join(mcpDir, "node_modules"))) run("npm", ["ci", "--no-audit", "--no-fund"]);
+  if (!fs.existsSync(packagesDir)) run("npm", ["ci", "--no-audit", "--no-fund"]);
   run("npm", ["run", "build"]);
 }
 
@@ -106,6 +110,21 @@ function isStale() {
   return srcMs > mtimeMs(cliEntry);
 }
 
+// The CLI makes its help from the tools, which load only with the npm packages.
+const args = process.argv.slice(2);
+const asksForHelp = args.length === 0 || args[0] === "help" || args.includes("--help") || args.includes("-h");
+if (asksForHelp && !fs.existsSync(packagesDir)) {
+  console.log(`Usage: node mcp/ge.mjs <tool> [--flag value ...]
+
+Calls a tool of the running editor. The list of the tools and the help of each one need the npm
+packages of mcp/, which are not installed here. Install them once, from the root of the repository:
+
+  ${kInstallAndBuild}
+
+Each call that is not a help call, such as 'node mcp/ge.mjs list', also installs them first.`);
+  process.exit(args.length === 0 ? kExitUsage : 0);
+}
+
 if (process.env.GE_CLI_FORCE_BUILD === "1" || (process.env.GE_CLI_NO_BUILD !== "1" && isStale())) {
   try {
     buildOnce();
@@ -116,7 +135,7 @@ if (process.env.GE_CLI_FORCE_BUILD === "1" || (process.env.GE_CLI_NO_BUILD !== "
 }
 
 if (!fs.existsSync(cliEntry)) {
-  console.error(`[ge] ${cliEntry} is missing. Build it with: npm --prefix mcp ci && npm --prefix mcp run build`);
+  console.error(`[ge] ${cliEntry} is missing. Build it with: ${kInstallAndBuild}`);
   process.exit(1);
 }
 

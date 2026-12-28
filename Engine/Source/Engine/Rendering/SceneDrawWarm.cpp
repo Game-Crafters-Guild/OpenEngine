@@ -5,25 +5,30 @@
 #include "Engine/Rendering/MaterialSystem.h"
 #include "Engine/Rendering/PipelineVariantCache.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "Engine/Rendering/SceneColorGrab.h"
+#include "Engine/Rendering/ShadowMapRenderFeature.h"
 #include "Engine/Rendering/ViewRegistry.h"
 #include "Logger/Logger.h"
 
+#include <algorithm>
+
 namespace GameEngine::Engine::Renderer
 {
-std::vector<SceneColorDrawKey> EnumerateSceneColorDrawKeys(const Material& material,
-                                                           Rendering::VertexAttributeFlags boundVertexFlags,
-                                                           bool fades,
-                                                           Rendering::MaterialKeyword worldPassKeywords,
-                                                           ReliefDepthSource relief)
+SceneColorDrawKeys EnumerateSceneColorDrawKeys(const Material& material,
+                                               Rendering::VertexAttributeFlags boundVertexFlags,
+                                               bool fades,
+                                               Rendering::MaterialKeyword worldPassKeywords,
+                                               ReliefDepthSource relief)
 {
     const Rendering::MaterialKeyword head = WorldEntityColorKeywords(
         worldPassKeywords, material.GetVariantKey().materialKeywords, material.GetAlphaMode(), relief);
-    std::vector<SceneColorDrawKey> keys{{boundVertexFlags, head, ColorDepthTest::Material}};
+    SceneColorDrawKeys keys;
+    keys.PushBack({boundVertexFlags, head, ColorDepthTest::Material});
     if (ColorTestsPrepassCoverage(material.GetVariantKey().materialKeywords, material.GetAlphaMode(), relief,
                                   material.GetDepthTestOverride().value_or(true)))
-        keys.push_back({boundVertexFlags, head, ColorDepthTest::EqualToPrepass});
+        keys.PushBack({boundVertexFlags, head, ColorDepthTest::EqualToPrepass});
     if (fades)
-        keys.push_back({boundVertexFlags, head | Rendering::MaterialKeyword::LodCrossfade, ColorDepthTest::Material});
+        keys.PushBack({boundVertexFlags, head | Rendering::MaterialKeyword::LodCrossfade, ColorDepthTest::Material});
     return keys;
 }
 
@@ -58,8 +63,10 @@ size_t SceneDrawWarm::Step(RenderServices& renderServices)
         SettleEpisode(renderServices);
         return 0;
     }
-    // A view that has declared no world pass has neither keywords nor formats to warm for yet.
-    std::vector<WorldView> views;
+    // A view that has declared no world pass has neither keywords nor formats to warm for yet. The
+    // list keeps its storage across frames.
+    std::vector<WorldView>& views = m_Views;
+    views.clear();
     for (const Rendering::ViewDesc& view : renderServices.Views().GetViews())
     {
         const std::optional<Rendering::MaterialKeyword> keywords =
@@ -71,7 +78,10 @@ size_t SceneDrawWarm::Step(RenderServices& renderServices)
             const Rendering::PipelineFormatKey prepassFormats =
                 relief != ReliefDepthSource::NoPrepass ? renderServices.Views().GetViewPrepassFormatKey(view.id)
                                                        : Rendering::PipelineFormatKey{};
-            views.push_back({*keywords, relief, formats, prepassFormats});
+            const ExtractedLight* sun = SelectPrimaryDirectional(renderServices.GetWorldLights(view.worldId));
+            const ViewRegistry::PerViewResources& perView = *renderServices.Views().FindPerView(view.id);
+            views.push_back({*keywords, relief, formats, prepassFormats, sun && sun->castsShadows != 0,
+                             perView.TransmissivePassKey, perView.SortedPassKey});
         }
     }
     if (views.empty())
@@ -86,7 +96,7 @@ size_t SceneDrawWarm::Step(RenderServices& renderServices)
         if (renderServices.GetMeshGPURegistry().Find(draw.Mesh))
         {
             ++requested;
-            m_Awaiting.Insert(draw.Material);
+            m_Awaiting.insert(draw.Material);
         }
         return true;
     });
@@ -97,17 +107,8 @@ size_t SceneDrawWarm::Step(RenderServices& renderServices)
 
 void SceneDrawWarm::SettleEpisode(RenderServices& renderServices)
 {
-    const MaterialSystem& materials = renderServices.Materials();
-    std::vector<GUID> built;
-    for (const GUID& guid : m_Awaiting)
-    {
-        const Material* material = materials.Registry().Find(guid);
-        if (!material || !materials.Variants().HasPipelineBuildsInFlight(*material))
-            built.push_back(guid);
-    }
-    for (const GUID& guid : built)
-        m_Awaiting.Erase(guid);
-    if (!m_Pending.empty() || !m_Awaiting.Empty())
+    renderServices.Materials().Variants().RetainMaterialsWithBuildsInFlight(m_Awaiting);
+    if (!m_Pending.empty() || !m_Awaiting.empty())
         return;
     m_EpisodeOpen = false;
     // An episode that settles in the frame that requested it waited for nothing (a warm draw noted
@@ -138,23 +139,56 @@ bool SceneDrawWarm::WarmDraw(const NotedDraw& draw, RenderServices& renderServic
     const bool fades = entry->lodCount > 1 || meshes.CarriesFarTerms(draw.Mesh);
     PipelineVariantCache& variants = renderServices.Materials().Variants();
     const Rendering::FrontFace frontFace = renderServices.GetFrontFace();
+    const bool transmissive = IsTransmissiveMaterial(*material);
+    const bool sorted = IsOrderDependentBlendMaterial(*material);
     for (const WorldView& view : views)
+    {
+        // The pass that draws the material's class, and the pipeline of its own that the pass draws with: the sort of
+        // the blends, or the copy of the color that the glass refracts.
+        ViewRegistry::PerViewResources::ColorPassKey pass{view.Formats, view.Keywords};
+        if (sorted && view.Sorted)
+        {
+            pass = *view.Sorted;
+            renderServices.RequestSortedTransparentDrainPipeline();
+        }
+        else if (transmissive && view.Transmissive)
+        {
+            pass = *view.Transmissive;
+            renderServices.GetOrCreateTransmissionSceneGrab().RequestPipeline(*renderServices.GetDevice(),
+                                                                              pass.Formats);
+        }
         for (const SceneColorDrawKey& key :
-             EnumerateSceneColorDrawKeys(*material, bound, fades, view.Keywords, view.Relief))
+             EnumerateSceneColorDrawKeys(*material, bound, fades, pass.Keywords, view.Relief))
             variants.WarmColorVariant(*material, key.VertexFlags, entry->topology, key.PassKeywords,
-                                      frontFace, key.DepthTest, view.Formats);
-    if (FilterDepthPassMaterial(DepthPassType::Prepass, material->GetAlphaMode(),
-                                Rendering::HasKeyword(material->GetVariantKey().materialKeywords,
-                                                      Rendering::MaterialKeyword::Transmission)) ==
+                                      frontFace, key.DepthTest, pass.Formats);
+    }
+    if (FilterDepthPassMaterial(DepthPassType::Prepass, material->GetAlphaMode(), transmissive) ==
         DepthPassMaterialFilter::Draws)
     {
         const EntityDepthHead head = ChooseEntityDepthHead(*material, *entry, bindings, DepthPassType::Prepass,
                                                            kEntityDepthPassKeywords,
                                                            renderServices.GetProfile().IsCompat());
-        if (!head.Choice.UseSharedDepth)
-            for (const WorldView& view : views)
+        for (const WorldView& view : views)
+        {
+            if (head.Choice.UseSharedDepth)
+                variants.WarmSharedDepth(DepthPassType::Prepass, head.DepthVertexFlags, entry->topology,
+                                         material->IsDoubleSided(), frontFace, view.PrepassFormats);
+            else
                 variants.WarmPrepassVariant(*material, head.DrawVertexFlags, entry->topology, head.Choice.Keywords,
                                             frontFace, view.PrepassFormats);
+        }
+    }
+    const bool cascades = std::ranges::any_of(views, &WorldView::SunCastsShadows);
+    if (cascades && FilterDepthPassMaterial(DepthPassType::ShadowCascade, material->GetAlphaMode(), transmissive) ==
+                        DepthPassMaterialFilter::Draws)
+    {
+        const EntityDepthHead head = ChooseEntityDepthHead(*material, *entry, bindings, DepthPassType::ShadowCascade,
+                                                           kEntityDepthPassKeywords,
+                                                           renderServices.GetProfile().IsCompat());
+        if (head.Choice.UseSharedDepth)
+            variants.WarmSharedDepth(DepthPassType::ShadowCascade, head.DepthVertexFlags, entry->topology,
+                                     material->IsDoubleSided(), frontFace,
+                                     *CameraPrepassFormatKey(ShadowMapRenderFeature::kCascadeDepthFormat, 1u));
     }
     return true;
 }

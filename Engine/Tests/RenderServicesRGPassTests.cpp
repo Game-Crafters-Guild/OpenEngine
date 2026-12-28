@@ -12,6 +12,7 @@
 #include "Engine/Rendering/MaterialSsboLayout.h"
 #include "Engine/Rendering/PerFrameWritePool.h"
 #include "Engine/Rendering/PointShadowAtlasPlanner.h"
+#include "Engine/Rendering/ViewReadbackUtils.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/DrawProducerRegistry.h"
 #include "Rendering/Core/GPUCulling.h"
@@ -26,6 +27,8 @@
 #include "AssetCore/GUID.h"
 #include "Memory/AllocationCountScope.h"
 #include "Memory/Testing/EngineAllocationsCounted.h"
+#include "FramePools.h"
+#include "RGRecordStubDevice.h"
 #include "TestCameraEye.h"
 #include "Types/StringId.h"
 
@@ -44,6 +47,7 @@ using namespace GameEngine::Engine::Renderer;
 #include "PerFrameWritePoolRotation.h"
 #include "RenderServicesTestAccess.h"
 #include "ShadowMapRenderFeatureTestAccess.h"
+#include "ViewRegistryTestAccess.h"
 #include "TestDeviceHelper.h"
 
 // Slice-3 pins for the RenderGraph pass arms (AddWorldPassForView /
@@ -1255,39 +1259,63 @@ std::vector<std::string> ScheduledPassesNamed(RenderGraph::RGFrame& frame, const
     return names;
 }
 
-// Cascade 1's and cascade 0's scheduled passes in each mode of a kept cascade.
-const std::vector<std::string> kKeptFull{"Cascade1 clear"};
-const std::vector<std::string> kKeptCapture{"Cascade1 clear", "Cascade1.StaticCapture", "Cascade1.Dynamic load"};
-const std::vector<std::string> kKeptRestore{"Cascade1.StaticRestore", "Cascade1.Dynamic load"};
-const std::vector<std::string> kNearFull{"Cascade0 clear"};
-const std::vector<std::string> kNearCapture{"Cascade0 clear", "Cascade0.StaticCapture", "Cascade0.Dynamic load"};
-const std::vector<std::string> kNearRestore{"Cascade0.StaticRestore", "Cascade0.Dynamic load"};
+// Use full pipeline names so inline string storage cannot hide allocations on a restore.
+const std::string kKeptName = "Pipeline.ForwardPlus.Shadows.View1.Cascade1";
+const std::string kNearName = "Pipeline.ForwardPlus.Shadows.View1.Cascade0";
+const std::vector<std::string> kKeptFull{kKeptName + " clear"};
+const std::vector<std::string> kKeptCapture{kKeptName + " clear", kKeptName + ".StaticCapture", kKeptName + ".Dynamic load"};
+const std::vector<std::string> kKeptRestore{kKeptName + ".StaticRestore", kKeptName + ".Dynamic load"};
+const std::vector<std::string> kNearFull{kNearName + " clear"};
+const std::vector<std::string> kNearCapture{kNearName + " clear", kNearName + ".StaticCapture", kNearName + ".Dynamic load"};
+const std::vector<std::string> kNearRestore{kNearName + ".StaticRestore", kNearName + ".Dynamic load"};
+
+enum class KeptFrameChange : uint8_t
+{
+    SkinPose,  // a pose that no extraction names: only the dynamic casters changed
+    AnyCaster, // every caster can have changed, also a static one
+};
 
 // One frame of the fixture view's two cascades under `change`. `keepBeforeDeclare` sets the keep switch after the
-// frame began, before the cascades declare. Returns cascade 1's scheduled passes; `otherCascade` gets cascade 0's.
+// frame began, before the cascades declare. `sunSteps` moves the fit of both cascades. Returns cascade 1's scheduled
+// passes; `otherCascade` gets cascade 0's.
 std::vector<std::string> RunKeptCascadeFrame(RsFixture& f, ShadowMapRenderFeature& feature, RenderGraph::RGFrame& frame,
                                              const CascadedShadowConfig& cfg, uint64_t n,
-                                             ShadowCasterChangeScope change, std::vector<std::string>& otherCascade,
-                                             std::optional<bool> keepBeforeDeclare = std::nullopt)
+                                             KeptFrameChange change, std::vector<std::string>& otherCascade,
+                                             std::optional<bool> keepBeforeDeclare = std::nullopt,
+                                             uint64_t* requests = nullptr, uint32_t sunSteps = 0)
 {
     frame.BeginFrame(n);
-    f.Rs.NotifyShadowCasterContentChanged(f.Rs.Views().FindViewDesc(f.View)->worldId, {}, change);
+    const uint64_t worldId = f.Rs.Views().FindViewDesc(f.View)->worldId;
+    if (change == KeptFrameChange::SkinPose)
+        f.Rs.NotifySkinPaletteContentChanged(worldId);
+    else
+        f.Rs.NotifyShadowCasterContentChanged(worldId, {}, ShadowCasterChangeScope::Unbounded);
     f.Rs.BeginWorldDrawFrame();
     f.Rs.BuildWorldBatchKeys();
     CascadeFrameData fd{};
     fd.NumCascades = cfg.NumCascades;
+    for (uint32_t c = 0; c < cfg.NumCascades; ++c)
+    {
+        fd.LightVP[c].Data()[12] = static_cast<float>(sunSteps);
+        fd.LightVPRel[c].Data()[12] = static_cast<float>(sunSteps);
+    }
     feature.CacheFrameData(f.View, fd);
     if (keepBeforeDeclare)
         ShadowMapRenderFeatureTestAccess::SetKeepStaticCasterLayers(feature, *keepBeforeDeclare);
     FeatureDeclareContext ctx =
         f.Rs.MakeFeatureDeclareContext(frame, f.View, cfg.NumCascades, cfg.Resolution, nullptr, {});
     ctx.ViewNeedsCascades = true;
-    EXPECT_TRUE(feature.DeclareCascadePass(frame, f.Rs, ctx, 0, "Cascade0").IsValid());
-    EXPECT_TRUE(feature.DeclareCascadePass(frame, f.Rs, ctx, 1, "Cascade1").IsValid());
+    const Memory::AllocationCountScope declare(Memory::CountWindow::ThisThread);
+    const auto nearPass = feature.DeclareCascadePass(frame, f.Rs, ctx, 0, kNearName.c_str());
+    const auto keptPass = feature.DeclareCascadePass(frame, f.Rs, ctx, 1, kKeptName.c_str());
+    if (requests)
+        *requests = declare.Count();
+    EXPECT_TRUE(nearPass.IsValid());
+    EXPECT_TRUE(keptPass.IsValid());
     frame.Execute();
     f.Device->WaitForIdle();
-    otherCascade = ScheduledPassesNamed(frame, "Cascade0");
-    return ScheduledPassesNamed(frame, "Cascade1");
+    otherCascade = ScheduledPassesNamed(frame, kNearName);
+    return ScheduledPassesNamed(frame, kKeptName);
 }
 
 // The bytes of the pool's texture `name`, or 0 when the pool holds no such texture.
@@ -1310,6 +1338,59 @@ uint64_t PoolTextureBytes(const RenderGraph::RGResourcePool& pool, const std::st
 TEST(RenderServicesRGPassTests, EveryCascadeCapturesOnAFrameOfItsOwnThenRestoresItsStaticLayer)
 {
     RsFixture f;
+    // ShadowMapArray.View1000 exceeds the inline string capacity on both Mac and Windows.
+    constexpr ViewId kLongViewId = 1000;
+    ViewRegistryTestAccess::SetNextViewId(f.Rs.Views(), kLongViewId);
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    ASSERT_EQ(f.View, kLongViewId);
+    {
+        FramePools pools(f.Device.get());
+        RenderGraph::RGFrame frame(f.Device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+        auto& feature = f.Rs.EnsureFeature<ShadowMapRenderFeature>();
+        CascadedShadowConfig cfg{};
+        cfg.NumCascades = 2;
+        cfg.Resolution = 128;
+        ASSERT_TRUE(feature.Initialize(f.Device.get(), cfg));
+
+        // Only dynamic casters move: from frame 2 on, each hold outlived every hold before it, so both can capture. One
+        // capture per view per frame: cascade 0 declares first and captures on frame 2, cascade 1 on frame 3.
+        using Names = std::vector<std::string>;
+        const std::pair<Names, Names> expected[] = {{kNearFull, kKeptFull},
+                                                    {kNearFull, kKeptFull},
+                                                    {kNearCapture, kKeptFull},
+                                                    {kNearRestore, kKeptCapture},
+                                                    {kNearRestore, kKeptRestore}};
+        Names otherCascade;
+        for (uint64_t n = 0; n < std::size(expected); ++n)
+        {
+            EXPECT_EQ(RunKeptCascadeFrame(f, feature, frame, cfg, n, KeptFrameChange::SkinPose,
+                                          otherCascade),
+                      expected[n].second)
+                << "frame " << n;
+            EXPECT_EQ(otherCascade, expected[n].first) << "frame " << n;
+        }
+        uint64_t requests = 0;
+        EXPECT_EQ(RunKeptCascadeFrame(f, feature, frame, cfg, std::size(expected),
+                                      KeptFrameChange::SkinPose, otherCascade, std::nullopt, &requests),
+                  kKeptRestore);
+        EXPECT_EQ(otherCascade, kNearRestore);
+        if (Memory::Testing::kEngineAllocationsCounted)
+            EXPECT_EQ(requests, 0u) << "declaring two warm cascade restores";
+        EXPECT_EQ(RunKeptCascadeFrame(f, feature, frame, cfg, std::size(expected) + 1, KeptFrameChange::AnyCaster,
+                                      otherCascade),
+                  kKeptFull)
+            << "a static caster change drops every static layer";
+        EXPECT_EQ(otherCascade, kNearFull);
+    }
+    f.Down();
+}
+
+// A sun step drops every layer on its frame. The scatter of that frame splits by class, so the first cascade captures
+// on it. The other cascade captures on the frame after.
+TEST(RenderServicesRGPassTests, TheFrameOfASunStepCapturesWithBothClassRanges)
+{
+    RsFixture f;
     if (!f.Up())
         GTEST_SKIP() << "No Vulkan device available";
     {
@@ -1321,28 +1402,82 @@ TEST(RenderServicesRGPassTests, EveryCascadeCapturesOnAFrameOfItsOwnThenRestores
         cfg.Resolution = 128;
         ASSERT_TRUE(feature.Initialize(f.Device.get(), cfg));
 
-        // Only dynamic casters move: the static keys hold from frame 1, and a delay of 1 lets both capture from frame
-        // 2. One capture per view per frame: cascade 0 declares first and captures on frame 2, cascade 1 on frame 3.
+        using Names = std::vector<std::string>;
+        struct Expected
+        {
+            uint32_t SunSteps;
+            Names Near;
+            Names Kept;
+        };
+        const Expected expected[] = {{0, kNearFull, kKeptFull},       {0, kNearFull, kKeptFull},
+                                     {0, kNearCapture, kKeptFull},    {0, kNearRestore, kKeptCapture},
+                                     {0, kNearRestore, kKeptRestore}, {1, kNearCapture, kKeptFull},
+                                     {1, kNearRestore, kKeptCapture}, {1, kNearRestore, kKeptRestore}};
+        const auto& view = *f.Rs.Views().FindViewDesc(f.View);
+        Names otherCascade;
+        for (uint64_t n = 0; n < std::size(expected); ++n)
+        {
+            EXPECT_EQ(RunKeptCascadeFrame(f, feature, frame, cfg, n, KeptFrameChange::SkinPose,
+                                          otherCascade, std::nullopt, nullptr, expected[n].SunSteps),
+                      expected[n].Kept)
+                << "frame " << n;
+            EXPECT_EQ(otherCascade, expected[n].Near) << "frame " << n;
+            if (n == 4)
+                EXPECT_TRUE(feature.NeedsCasterClassRanges(view, 0)) << "the scatter of the step splits by class";
+            if (n == 5)
+                EXPECT_TRUE(feature.NeedsCasterClassRanges(view, 1)) << "the scatter after the step splits by class";
+        }
+    }
+    f.Down();
+}
+
+// A view with contributor depth commands keeps its static layers too: the contributors draw in the dynamic pass, so
+// the cascades capture and restore as a view without contributors does, and a warm restore declares with no allocation.
+TEST(RenderServicesRGPassTests, CascadesWithContributorCommandsCaptureAndRestoreTheirStaticLayers)
+{
+    RsFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        FramePools pools(f.Device.get());
+        RenderGraph::RGFrame frame(f.Device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+        auto& feature = f.Rs.EnsureFeature<ShadowMapRenderFeature>();
+        CascadedShadowConfig cfg{};
+        cfg.NumCascades = 2;
+        cfg.Resolution = 128;
+        ASSERT_TRUE(feature.Initialize(f.Device.get(), cfg));
+
         using Names = std::vector<std::string>;
         const std::pair<Names, Names> expected[] = {{kNearFull, kKeptFull},
                                                     {kNearFull, kKeptFull},
                                                     {kNearCapture, kKeptFull},
                                                     {kNearRestore, kKeptCapture},
                                                     {kNearRestore, kKeptRestore}};
+        // A depth producer emits one contributor command into the view's cascades on every frame.
+        auto contributor = f.Rs.RegisterDepthEmit(
+            [&](DepthEmitContext& ctx, DepthPassType passType)
+            {
+                if (ctx.ViewId == f.View && passType == DepthPassType::ShadowCascade)
+                    ctx.Services->EmitDepthCommand(ctx.ViewId, passType, DrawCommand{});
+            });
         Names otherCascade;
         for (uint64_t n = 0; n < std::size(expected); ++n)
         {
-            EXPECT_EQ(RunKeptCascadeFrame(f, feature, frame, cfg, n, ShadowCasterChangeScope::DynamicUnbounded,
+            EXPECT_EQ(RunKeptCascadeFrame(f, feature, frame, cfg, n, KeptFrameChange::SkinPose,
                                           otherCascade),
                       expected[n].second)
                 << "frame " << n;
             EXPECT_EQ(otherCascade, expected[n].first) << "frame " << n;
+            EXPECT_TRUE(f.Rs.HasDepthCommands(f.View, DepthPassType::ShadowCascade)) << "frame " << n;
         }
-        EXPECT_EQ(RunKeptCascadeFrame(f, feature, frame, cfg, std::size(expected), ShadowCasterChangeScope::Unbounded,
-                                      otherCascade),
-                  kKeptFull)
-            << "a static caster change drops every static layer";
-        EXPECT_EQ(otherCascade, kNearFull);
+        uint64_t requests = 0;
+        EXPECT_EQ(RunKeptCascadeFrame(f, feature, frame, cfg, std::size(expected),
+                                      KeptFrameChange::SkinPose, otherCascade, std::nullopt, &requests),
+                  kKeptRestore);
+        EXPECT_EQ(otherCascade, kNearRestore);
+        if (Memory::Testing::kEngineAllocationsCounted)
+            EXPECT_EQ(requests, 0u) << "declaring two warm cascade restores with contributor commands";
+        contributor.Reset();
     }
     f.Down();
 }
@@ -1377,7 +1512,7 @@ TEST(RenderServicesRGPassTests, AKeepSwitchChangeInsideAFrameRestoresNoEarlierLa
                                     {std::nullopt, kKeptCapture}, {std::nullopt, kKeptRestore}};
         std::vector<std::string> otherCascade;
         for (uint64_t n = 0; n < std::size(frames); ++n)
-            EXPECT_EQ(RunKeptCascadeFrame(f, feature, frame, cfg, n, ShadowCasterChangeScope::DynamicUnbounded,
+            EXPECT_EQ(RunKeptCascadeFrame(f, feature, frame, cfg, n, KeptFrameChange::SkinPose,
                                           otherCascade, frames[n].KeepBeforeDeclare),
                       frames[n].Expected)
                 << "frame " << n;
@@ -1385,9 +1520,9 @@ TEST(RenderServicesRGPassTests, AKeepSwitchChangeInsideAFrameRestoresNoEarlierLa
     f.Down();
 }
 
-// After a long pause the pool frees the view's array and static layer. The resumed cascade draws in full until its
-// key holds on the new layer, then captures: the capture delay starts over at 1, without the freed layer's backoff.
-TEST(RenderServicesRGPassTests, AKeptLayerThePoolFreesStartsTheCaptureDelayOver)
+// After a long pause the pool frees the view's array and static layer. The resumed cascades draw in full until their
+// static content holds again, then capture into the new layer.
+TEST(RenderServicesRGPassTests, AKeptLayerThePoolFreesStartsTheHoldOver)
 {
     RsFixture f;
     if (!f.Up())
@@ -1401,29 +1536,25 @@ TEST(RenderServicesRGPassTests, AKeptLayerThePoolFreesStartsTheCaptureDelayOver)
         cfg.Resolution = 128;
         ASSERT_TRUE(feature.Initialize(f.Device.get(), cfg));
 
-        // Cascade 0 captures on frame 2. Frame 3's static change drops its layer before any restore: its delay
-        // doubles to 2, so it captures again on frame 5. Cascade 1 had no layer to drop and captures on frame 4.
         using Names = std::vector<std::string>;
-        constexpr ShadowCasterChangeScope kDynamic = ShadowCasterChangeScope::DynamicUnbounded;
+        constexpr KeptFrameChange kDynamic = KeptFrameChange::SkinPose;
         struct KeptFrame
         {
-            ShadowCasterChangeScope Change;
             const Names& Near;
             const Names& Kept;
         };
-        const KeptFrame before[] = {{kDynamic, kNearFull, kKeptFull},
-                                    {kDynamic, kNearFull, kKeptFull},
-                                    {kDynamic, kNearCapture, kKeptFull},
-                                    {ShadowCasterChangeScope::Unbounded, kNearFull, kKeptFull},
-                                    {kDynamic, kNearFull, kKeptCapture},
-                                    {kDynamic, kNearCapture, kKeptRestore}};
+        // One capture per view per frame: cascade 0 on the third frame, cascade 1 on the fourth.
+        const KeptFrame expected[] = {{kNearFull, kKeptFull},
+                                      {kNearFull, kKeptFull},
+                                      {kNearCapture, kKeptFull},
+                                      {kNearRestore, kKeptCapture}};
         Names otherCascade;
         uint64_t n = 0;
-        for (; n < std::size(before); ++n)
+        for (; n < std::size(expected); ++n)
         {
-            EXPECT_EQ(RunKeptCascadeFrame(f, feature, frame, cfg, n, before[n].Change, otherCascade), before[n].Kept)
+            EXPECT_EQ(RunKeptCascadeFrame(f, feature, frame, cfg, n, kDynamic, otherCascade), expected[n].Kept)
                 << "frame " << n;
-            EXPECT_EQ(otherCascade, before[n].Near) << "frame " << n;
+            EXPECT_EQ(otherCascade, expected[n].Near) << "frame " << n;
         }
         const TextureHandle firstArray = feature.GetShadowMapTexture(f.View, frame);
 
@@ -1439,16 +1570,11 @@ TEST(RenderServicesRGPassTests, AKeptLayerThePoolFreesStartsTheCaptureDelayOver)
         frame.Execute();
         f.Device->WaitForIdle();
 
-        // Without the freed layer's backoff, cascade 0 captures on the first frame its key held for one frame.
-        const KeptFrame resumed[] = {{kDynamic, kNearFull, kKeptFull},
-                                     {kDynamic, kNearFull, kKeptFull},
-                                     {kDynamic, kNearCapture, kKeptFull},
-                                     {kDynamic, kNearRestore, kKeptCapture}};
-        for (size_t i = 0; i < std::size(resumed); ++i)
+        for (size_t i = 0; i < std::size(expected); ++i)
         {
-            EXPECT_EQ(RunKeptCascadeFrame(f, feature, frame, cfg, ++n, kDynamic, otherCascade), resumed[i].Kept)
+            EXPECT_EQ(RunKeptCascadeFrame(f, feature, frame, cfg, ++n, kDynamic, otherCascade), expected[i].Kept)
                 << "resumed frame " << i;
-            EXPECT_EQ(otherCascade, resumed[i].Near) << "resumed frame " << i;
+            EXPECT_EQ(otherCascade, expected[i].Near) << "resumed frame " << i;
             if (i == 0)
             {
                 ASSERT_NE(feature.GetShadowMapTexture(f.View, frame), firstArray)
@@ -1481,7 +1607,7 @@ TEST(RenderServicesRGPassTests, AReleasedViewsStaticLayersAreFreedByThePool)
         std::vector<std::string> otherCascade;
         uint64_t n = 0;
         for (; n < 3; ++n)
-            RunKeptCascadeFrame(f, feature, frame, cfg, n, ShadowCasterChangeScope::DynamicUnbounded, otherCascade);
+            RunKeptCascadeFrame(f, feature, frame, cfg, n, KeptFrameChange::SkinPose, otherCascade);
         ASSERT_EQ(PoolTextureBytes(pools.Persistent, layersName),
                   uint64_t{cfg.NumCascades} * cfg.Resolution * cfg.Resolution * 4u)
             << "precondition: the kept view holds one D32 layer per cascade";
@@ -2232,8 +2358,9 @@ TEST(RenderServicesRGPassTests, AnInFrameGrowthCopiesThePalettesBeforeTheFirstAt
             {
                 const auto boneCount =
                     static_cast<uint32_t>(atlas.GetCapacityBytes() / SkinPaletteAtlas::kBytesPerBone + 1);
-                const std::vector<float> palette(static_cast<size_t>(boneCount) * 16u, 0.0f);
-                ASSERT_TRUE(atlas.Upload(palette.data(), boneCount).valid);
+                SkinPalette palette;
+                palette.Write().assign(static_cast<size_t>(boneCount) * 16u, 0.0f);
+                ASSERT_TRUE(atlas.Upload(1u, palette, boneCount).valid);
             }
             f.Rs.BuildWorldBatchKeys();
             f.Rs.ScheduleGpuSkinningAndRetarget(frame);
@@ -2271,7 +2398,7 @@ TEST(RenderServicesRGPassTests, AnInFrameGrowthCopiesThePalettesBeforeTheFirstAt
     f.Down();
 }
 
-// F9 (deferred from the slice-3 review) — the area-shadow arm: declared only
+// The area-shadow arm: declared only
 // with a valid area light, scheduled before the world pass, and the world's
 // sampled read chains from its depth write (the AreaShadowData upload-alloc
 // identity is structural: one ViewFrameRG field written by the arm, read by
@@ -3148,16 +3275,9 @@ TEST(RenderServicesRGPassTests, ThePrepassReadsTheBuffersItsHeadsReadAfterTheirW
     f.Down();
 }
 
-// L1 (A1.3 S0 pre-move lock) — the R0.1 MaterialParams SSBO pack-skip gate.
-// FinalizeFrameBuffers -> PackMaterialSSBO repacks a per-ring-slot
-// only when the content stamp (SSBO generation + material count + the global
-// material content epoch + the three texture default bindless indices) OR the
-// ring placement changed since that slot last packed. On an idle scene the pack
-// count therefore climbs once per RING SLOT and then FREEZES; a property edit
-// (MarkDirty -> epoch bump) or an unregister (generation bump) busts the stamp
-// and advances it exactly one more ring cycle. Nothing else in the suite pins
-// this gate today — only the editor IPC observes it at runtime. Authored
-// against the CURRENT RS surface so it survives the S1 facade move untouched.
+// A ring slot is packed only when the material content epoch, the material count, a default texture index, the owner of
+// a row or the ring placement changed since it was last packed. On an idle scene the pack count climbs once for each
+// ring slot and then stays. A property edit or an unregistered material advances it by one ring cycle.
 TEST(RenderServicesRGPassTests, MaterialParamsPackSkipGate)
 {
     RsFixture f;
@@ -3232,13 +3352,13 @@ TEST(RenderServicesRGPassTests, MaterialParamsPackSkipGate)
         EXPECT_EQ(f.Rs.Materials().GetMaterialSSBOPackCount(), afterEdit)
             << "pack count must re-freeze once the edit is packed into every slot";
 
-        // Unregister bumps the SSBO generation (pre-unregister callback), busting
-        // the stamp -> another repack cycle.
+        // Unregister takes the owner of a row away (pre-unregister callback) ->
+        // another repack cycle.
         f.Rs.Materials().Registry().Unregister(guidB);
         for (uint32_t i = 0; i < slots; ++i)
             RunFrame();
         EXPECT_GT(f.Rs.Materials().GetMaterialSSBOPackCount(), afterEdit)
-            << "an unregister (generation bump) must bust the pack-skip stamp";
+            << "an unregister must end the pack skip";
     }
     f.Down();
 }
@@ -3267,10 +3387,12 @@ TEST(RenderServicesRGPassTests, MaterialParamsRepackWritesOnlyTheChangedRow)
         }
 
         uint32_t frameCounter = 0;
-        auto RunFrame = [&]()
+        // A ring slot grows only before the first allocation of its frame.
+        auto RunFrame = [&](size_t reservedBytes = 0u)
         {
             f.Rs.BeginWorldDrawFrame();
             f.Rs.GetPerFrameWritePool().BeginFrame(frameCounter++);
+            ASSERT_TRUE(f.Rs.GetPerFrameWritePool().Reserve(FrameWriteUsage::MaterialParams, reservedBytes));
             f.Rs.BuildWorldBatchKeys();
             f.Rs.Materials().FinalizeFrameBuffers();
         };
@@ -3353,14 +3475,58 @@ TEST(RenderServicesRGPassTests, MaterialParamsRepackWritesOnlyTheChangedRow)
             << "a UV-transform edit must rewrite one row per ring slot";
         const uint64_t afterTransformEdit = f.Rs.Materials().GetMaterialSSBORowWriteCount();
 
-        // An unregister moves the slot mapping, so each slot packs in full again,
-        // and every surviving row must be byte-identical to its delta-packed bytes.
+        // A new material and a freed index write their own row alone. The new material takes the freed row.
+        const uint32_t freedRow = materials[3]->GetGpuSceneMaterialIndex();
         f.Rs.Materials().Registry().Unregister(guids[3]);
         materials.pop_back();
         for (uint32_t i = 0; i < slots; ++i)
         {
             RunFrame();
             ExpectRowsMatchMaterials("after an unregister");
+        }
+        EXPECT_EQ(f.Rs.Materials().GetMaterialSSBORowWriteCount() - afterTransformEdit, slots)
+            << "a freed index must rewrite one row per ring slot";
+        uint64_t rowsBefore = f.Rs.Materials().GetMaterialSSBORowWriteCount();
+        for (const char* const name : {"TakesTheFreedRow", "AddsARow"})
+        {
+            materials.push_back(RegisterPackGateMaterial(f.Rs, GUID::Generate(), name));
+            ASSERT_NE(materials.back(), nullptr);
+            for (uint32_t i = 0; i < slots; ++i)
+            {
+                RunFrame();
+                ExpectRowsMatchMaterials(name);
+            }
+            const uint64_t rows = f.Rs.Materials().GetMaterialSSBORowWriteCount();
+            EXPECT_EQ(rows - rowsBefore, slots) << name << ": a new material must write one row per ring slot";
+            rowsBefore = rows;
+        }
+        EXPECT_EQ(materials[3]->GetGpuSceneMaterialIndex(), freedRow);
+
+        // A material that takes a row in the frame that frees it can have the revision that each slot packed.
+        materials[3]->SetFloat(HashStringId("roughness"), 0.9f);
+        for (uint32_t i = 0; i < slots; ++i)
+            RunFrame();
+        const uint32_t packedRevision = materials[3]->GetContentRevision();
+        f.Rs.Materials().Registry().Unregister(materials[3]->GetGuid());
+        materials[3] = RegisterPackGateMaterial(f.Rs, GUID::Generate(), "ReplacesInOneFrame");
+        ASSERT_NE(materials[3], nullptr);
+        materials[3]->SetFloat(HashStringId("roughness"), 0.2f);
+        ASSERT_EQ(materials[3]->GetGpuSceneMaterialIndex(), freedRow);
+        ASSERT_EQ(materials[3]->GetContentRevision(), packedRevision) << "premise: equal revisions";
+        for (uint32_t i = 0; i < slots; ++i)
+        {
+            RunFrame();
+            ExpectRowsMatchMaterials("after a replacement in one frame");
+        }
+        rowsBefore = f.Rs.Materials().GetMaterialSSBORowWriteCount();
+
+        // A larger ring slot is a new buffer, so each slot packs in full again, and every row must be byte-identical to
+        // its delta-packed bytes.
+        const size_t largerSlot = 2u * pool.GetCapacity(FrameWriteUsage::MaterialParams);
+        for (uint32_t i = 0; i < slots; ++i)
+        {
+            RunFrame(largerSlot);
+            ExpectRowsMatchMaterials("after the ring grew");
             const uint32_t slot = pool.GetCurrentSlot(FrameWriteUsage::MaterialParams);
             ASSERT_LT(slot, slots);
             for (int m = 0; m < 3; ++m)
@@ -3368,9 +3534,9 @@ TEST(RenderServicesRGPassTests, MaterialParamsRepackWritesOnlyTheChangedRow)
                     << materials[m]->GetName() << " in ring slot " << slot
                     << ": the delta pack and the full pack wrote different bytes";
         }
-        EXPECT_GE(f.Rs.Materials().GetMaterialSSBORowWriteCount() - afterTransformEdit,
+        EXPECT_GE(f.Rs.Materials().GetMaterialSSBORowWriteCount() - rowsBefore,
                   static_cast<uint64_t>(slots) * materials.size())
-            << "a mapping change must repack every row of every slot";
+            << "a new buffer must be packed with every row of every slot";
     }
     f.Down();
 }
@@ -3430,8 +3596,8 @@ TEST(RenderServicesRGPassTests, MaterialParamsGrowInTheFrameThatNeedsIt)
 // A table past the grow cap cannot fit, so PackMaterialSSBO counts the frame
 // and binds the app-lifetime fallback row rather than keeping a ring handle.
 // That row carries the TextureService's unassigned slot defaults, never zeros
-// (bindless index 0 is the never-written sentinel, so a zeroed row would point
-// every draw in the scene at an unwritten descriptor).
+// (bindless index 0 is the "not set" sentinel, so a zeroed row would shade
+// every slot of every draw in the scene from element 0).
 TEST(RenderServicesRGPassTests, MaterialParamsPastTheGrowCapFallBack)
 {
     RsFixture f;
@@ -3501,9 +3667,8 @@ TEST(RenderServicesRGPassTests, MaterialParamsPastTheGrowCapFallBack)
 
         // The fallback row is what the whole scene shades from on an overflow
         // frame, so its texture indices must be the TextureService defaults.
-        // Zero is the reserved bindless index whose descriptor is never written:
-        // sampling it is undefined, and the validation layer cannot see it while
-        // descriptor buffers are enabled. The buffer is host-visible and
+        // Zero is the reserved bindless index: its element shows white in every
+        // slot, not the slot's own default. The buffer is host-visible and
         // persistently mapped (RenderServices creates it as an upload buffer).
         {
             const auto& textures = f.Rs.Textures();
@@ -3531,6 +3696,44 @@ TEST(RenderServicesRGPassTests, MaterialParamsPastTheGrowCapFallBack)
             }
         }
     }
+    f.Down();
+}
+
+// Every frame before the first pack binds the fallback row too (a host that renders
+// before MaterialSystem::FinalizeFrameBuffers runs, such as a staging view's first
+// frames). Its texture indices are the TextureService defaults from the start, not
+// zeros that send every slot of every draw to bindless element 0.
+TEST(RenderServicesRGPassTests, MaterialParamsFallbackRowHoldsTheDefaultsBeforeTheFirstPack)
+{
+    RsFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    if (!f.Rs.Textures().IsBindlessEnabled())
+    {
+        f.Down();
+        GTEST_SKIP() << "Bindless unavailable: the texture-index lane is unread";
+    }
+    ASSERT_EQ(f.Rs.Materials().GetMaterialSSBOPackCount(), 0u) << "this test reads the row before any pack";
+    const auto fallback = f.Rs.Materials().PackedMaterialParams();
+    ASSERT_TRUE(fallback.Buffer.IsValid());
+    ASSERT_EQ(fallback.Size, static_cast<size_t>(kMaterialEntryStride)) << "binding 13 holds the single fallback row";
+
+    const auto& textures = f.Rs.Textures();
+    const uint32_t white = textures.DefaultWhiteBindlessIndex();
+    const uint32_t flatNormal = textures.DefaultFlatNormalBindlessIndex();
+    const uint32_t black = textures.DefaultBlackBindlessIndex();
+    ASSERT_NE(white, 0u);
+    ASSERT_NE(flatNormal, 0u);
+    ASSERT_NE(black, 0u);
+    const uint32_t expected[8] = {white, flatNormal, white, white, white, flatNormal, white, black};
+
+    void* mapped = f.Device->MapBuffer(fallback.Buffer);
+    ASSERT_NE(mapped, nullptr) << "the fallback row must be readable to be checked";
+    uint32_t actual[8]{};
+    std::memcpy(actual, static_cast<const uint8_t*>(mapped) + kMaterialParamBytes, sizeof(actual));
+    f.Device->UnmapBuffer(fallback.Buffer);
+    for (uint32_t slot = 0; slot < 8u; ++slot)
+        EXPECT_EQ(actual[slot], expected[slot]) << "fallback row texture slot " << slot << " before the first pack";
     f.Down();
 }
 
@@ -3673,12 +3876,12 @@ std::vector<std::string> DeclareWorldPassNames(RsFixture& f, RenderGraph::RGFram
         frame.ImportPersistentTexture((prefix + ".Resolve").c_str(), ColorTargetDesc());
     const RenderGraph::RGTexture depth = frame.ImportPersistentTexture((prefix + ".Depth").c_str(), depthDesc);
     const RenderGraph::RGPass prepass = f.Rs.AddWorldDepthPrepassForView(frame, viewId, depth, 0.0f);
+    const RenderGraph::RGPass recover = f.Rs.AddWorldDepthRecoverPassForView(frame, viewId, depth);
     RenderServices::WorldPassTargetsRG targets{};
     targets.Color = color;
     targets.Resolve = resolve;
     targets.Depth = depth;
     const RenderServices::WorldPassRG world = f.Rs.AddWorldPassForView(frame, viewId, targets);
-    const RenderGraph::RGPass recover = f.Rs.AddWorldDepthRecoverPassForView(frame, viewId, depth);
     frame.MarkOutput(world.EffectiveColor);
     RenderGraph::RGPass resolvePass{};
     for (const RenderGraph::RGAttachmentRec& rec : frame.Attachments())
@@ -3912,6 +4115,70 @@ ForwardPassDeclare DeclareForwardPass(RsFixture& f, RenderGraph::RGFrame& frame,
 
 } // namespace
 
+// Each world pass keeps the contributor commands it saw, even when the same view emits again.
+TEST(RenderServicesRGPassTests, AWarmWorldPassWithForwardCommandsRequestsNoMemory)
+{
+    RsFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        const Rendering::DrawProducerId producer = Rendering::DrawProducerRegistry::Register("Terrain");
+        auto handle = f.Rs.RegisterForwardEmit(
+            [producer](ForwardEmitContext& ctx)
+            {
+                DrawCommand cmd{};
+                cmd.Producer = producer;
+                ctx.Services->EmitForwardCommand(ctx.ViewId, cmd, ForwardDrawDepth::ColourPass);
+            });
+        FramePools pools(f.Device.get());
+        RenderGraph::RGFrame frame(f.Device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+        for (uint64_t i = 0; i < 2; ++i)
+        {
+            frame.BeginFrame(i);
+            f.Rs.BeginWorldDrawFrame();
+            f.Rs.BuildWorldBatchKeys();
+            ASSERT_EQ(f.Rs.GetForwardCommands(f.View).size(), 1u);
+            RenderServices::WorldPassTargetsRG targets{};
+            targets.Color = frame.ImportPersistentTexture("WorldCommands.Color", ColorTargetDesc());
+            targets.Depth = frame.ImportPersistentTexture("WorldCommands.Depth", DepthTargetDesc());
+            const Memory::AllocationCountScope declare(Memory::CountWindow::ThisThread);
+            const auto world = f.Rs.AddWorldPassForView(frame, f.View, targets);
+            const uint64_t allocations = declare.Count();
+            ASSERT_TRUE(world.Pass.IsValid());
+            if (i != 0 && Memory::Testing::kEngineAllocationsCounted)
+                EXPECT_EQ(allocations, 0u);
+            frame.DiscardRecordedPasses();
+        }
+        f.Device->WaitForIdle();
+    }
+    f.Down();
+}
+
+// A warm declare of a forward command pass asks the heap for nothing: the pass keeps its copy of the caller's commands
+// in the frame's arena, so each contributor pass of each view costs no allocation on a steady frame.
+TEST(RenderServicesRGPassTests, AWarmForwardCommandPassDeclareRequestsNoMemory)
+{
+    RsFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        FramePools pools(f.Device.get());
+        RenderGraph::RGFrame frame(f.Device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+        for (uint64_t frameIndex = 0; frameIndex < 2; ++frameIndex)
+        {
+            frame.BeginFrame(frameIndex);
+            f.Rs.BeginWorldDrawFrame();
+            f.Rs.BuildWorldBatchKeys();
+            DeclareForwardPass(f, frame, f.View, "Warm"); // the view's first declare in the frame
+            const ForwardPassDeclare probe = DeclareForwardPass(f, frame, f.View, "Probe");
+            if (frameIndex == 1 && Memory::Testing::kEngineAllocationsCounted)
+                EXPECT_EQ(probe.Allocations, 0u) << "a warm forward command pass declare requested heap memory";
+        }
+        f.Device->WaitForIdle();
+    }
+    f.Down();
+}
+
 // A forward command pass and its color resolve take the names that RenderServices keeps for the view and the caller's
 // pass name: a warm declare requests no memory for a name, so a long pass name costs what a short one costs.
 TEST(RenderServicesRGPassTests, AForwardCommandPassAndItsColorResolveTakeTheirKeptNames)
@@ -3952,4 +4219,45 @@ TEST(RenderServicesRGPassTests, AForwardCommandPassAndItsColorResolveTakeTheirKe
     EXPECT_TRUE(RenderServicesTestAccess::KeepsForwardPassNamesOf(f.Rs, viewB))
         << "the release of one view erased the forward pass names of another view";
     f.Down();
+}
+
+// WebGPU answers a map with null until its asynchronous map is done. A ticket whose GPU work is complete
+// but whose map is not done yet stays alive and resolves at a later poll. The stub device acts as the
+// GPU timeline and the map, so no GPU is needed.
+TEST(ReadbackTicket, AMapThatIsNotDoneYetKeepsTheTicket)
+{
+    RenderGraph::Test::RecordStubDevice device;
+    RenderGraph::Test::FramePools pools{&device};
+    RenderGraph::RGFrame frame{&device, &pools.Persistent, &pools.Transient, &pools.Ring};
+
+    frame.BeginFrame(0);
+    TextureDesc desc{};
+    desc.width = 4;
+    desc.height = 4;
+    desc.format = static_cast<uint32_t>(TextureFormat::RGBA8_UNORM);
+    desc.usage =
+        static_cast<uint32_t>(TextureUsage::ShaderResource) | static_cast<uint32_t>(TextureUsage::RenderTarget);
+    const RenderGraph::RGTexture color = frame.CreateTexture("TicketMapPending.Color", desc);
+    frame.AddPass(
+        "TicketMapPending.Clear", 0,
+        [color](RenderGraph::RGPassBuilder& p) { p.AttachColor(0, color, {.Load = RenderGraph::RGLoadOp::Clear}); },
+        [](RenderGraph::RGContext&) {});
+    frame.MarkOutput(color);
+    const auto ticket = RequestTextureReadbackRG(&device, frame, color, "TicketMapPending");
+    ASSERT_TRUE(ticket);
+    frame.Execute();
+    OnFrameSubmittedReadbacksRG(frame, IDevice::GpuSyncToken{.sem = SemaphoreHandle(1), .value = 1});
+    ASSERT_TRUE(ticket->IsStamped());
+
+    device.TimelineReadable = true;
+    device.TimelineValue = 1;
+    device.MapPending = true;
+    ViewReadbackResult result{};
+    EXPECT_FALSE(ticket->TryGet(result));
+    EXPECT_FALSE(ticket->IsConsumed()) << "a map that is not done yet is not a dead readback";
+
+    device.MapPending = false;
+    ASSERT_TRUE(ticket->TryGet(result)) << "the ticket resolves once the map is done";
+    EXPECT_EQ(result.width, 4u);
+    EXPECT_EQ(result.height, 4u);
 }

@@ -195,6 +195,26 @@ TEST(InspectorNotice, ShowsItsTextAndFiresItsAction)
     EXPECT_EQ(invoked, 1) << "the button has to reach the action it was given";
 }
 
+// An inactive action keeps its button in place, so nothing under the pointer moves, and a click on it calls nothing.
+TEST(InspectorNotice, AnInactiveActionKeepsItsButtonAndCallsNothing)
+{
+    InspectorNotice notice("Use the closest bone.");
+    Button* action = ActionOf(notice);
+    ASSERT_NE(action, nullptr);
+    int invoked = 0;
+    notice.SetAction("Use 'hand_r'", "", [&invoked]() { ++invoked; });
+
+    notice.SetActionEnabled(false);
+    EXPECT_FALSE(action->HasClass("hidden")) << "an inactive action gives up its place";
+    EXPECT_FALSE(action->IsEnabled());
+    Click(*action);
+    EXPECT_EQ(invoked, 0) << "a click on an inactive action reaches the action";
+
+    notice.SetActionEnabled(true);
+    Click(*action);
+    EXPECT_EQ(invoked, 1);
+}
+
 // A notice the user may put away shows a Dismiss button after its action; one without it shows none,
 // and the button reaches the handler it was given, not the action.
 TEST(InspectorNotice, ShowsADismissOnlyWhenGivenOneAndItReachesItsHandler)
@@ -286,6 +306,23 @@ TEST(InspectorNotice, ShowsASecondActionOnlyWhenGivenOneAndItReachesItsHandler)
     Click(*second);
     EXPECT_EQ(secondInvoked, 1) << "the second action has to reach the handler it was given";
     EXPECT_EQ(invoked, 0) << "the second action ran the first action";
+}
+
+// A second action with an empty label hides the button, so a notice that a host fills again with one action shows one.
+TEST(InspectorNotice, AnEmptySecondActionLabelHidesTheSecondButton)
+{
+    InspectorNotice notice("Autosaved changes wait.");
+    Button* second = SecondActionOf(notice);
+    ASSERT_NE(second, nullptr);
+    int secondInvoked = 0;
+    notice.SetSecondAction("Discard", "Delete them", [&secondInvoked]() { ++secondInvoked; });
+    ASSERT_FALSE(second->HasClass("hidden"));
+
+    notice.SetSecondAction({}, {}, {});
+
+    EXPECT_TRUE(second->HasClass("hidden")) << "an empty second action still shows its button";
+    Click(*second);
+    EXPECT_EQ(secondInvoked, 0) << "the hidden button ran the action it had before";
 }
 
 // A notice is a warning unless it is built to inform or to report a failure; the kind is one class on

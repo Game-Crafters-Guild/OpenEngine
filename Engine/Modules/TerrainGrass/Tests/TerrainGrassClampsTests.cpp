@@ -49,7 +49,6 @@ constexpr BoundedField kNonNegativeFields[] = {
     {"BladeHeight", &Components::TerrainGrass::BladeHeight},
     {"BladeWidth", &Components::TerrainGrass::BladeWidth},
     {"RandomScale", &Components::TerrainGrass::RandomScale},
-    {"WindGustSpeed", &Components::TerrainGrass::WindGustSpeed},
     {"WindStrength", &Components::TerrainGrass::WindStrength},
     {"WindFlutterAmount", &Components::TerrainGrass::WindFlutterAmount},
     {"WindFlutterSpeed", &Components::TerrainGrass::WindFlutterSpeed},
@@ -208,6 +207,20 @@ TEST(TerrainGrassClamps, GroundTintHeightHoldsAboveTheRootAndAtMostTheTip)
     EXPECT_FLOAT_EQ(grass.GroundTintHeight, 1.0f);
 }
 
+TEST(TerrainGrassClamps, LightBlendHeightKeepsTheLightingRampFiniteAndInsideTheBlade)
+{
+    Components::TerrainGrass grass{};
+    grass.LightBlendHeight = 0.0f;
+    ClampFields(grass);
+    EXPECT_FLOAT_EQ(grass.LightBlendHeight, 0.01f);
+    grass.LightBlendHeight = 2.0f;
+    ClampFields(grass);
+    EXPECT_FLOAT_EQ(grass.LightBlendHeight, 1.0f);
+    grass.LightBlendHeight = std::numeric_limits<float>::quiet_NaN();
+    ClampFields(grass);
+    EXPECT_FLOAT_EQ(grass.LightBlendHeight, 0.75f);
+}
+
 TEST(TerrainGrassClamps, RootFadeSpanStaysNonEmpty)
 {
     constexpr float32 kSpan = Components::kMinTerrainGrassRootFadeSpan;
@@ -232,21 +245,6 @@ TEST(TerrainGrassClamps, RootFadeSpanStaysNonEmpty)
     ClampFields(grass);
     EXPECT_FLOAT_EQ(grass.RootFadeStart, Components::kMinTerrainGrassRootFadeStart);
     EXPECT_FLOAT_EQ(grass.RootFadeEnd, Components::kMinTerrainGrassRootFadeStart + kSpan);
-}
-
-// Zero divides in the wind noise lookup, so this floor is a shader precondition rather than a
-// taste bound — the one non-negative field whose floor is not zero.
-TEST(TerrainGrassClamps, WindGustScaleFloorsAboveZero)
-{
-    Components::TerrainGrass grass{};
-    grass.WindGustScale = 0.0f;
-    ClampFields(grass);
-    EXPECT_FLOAT_EQ(grass.WindGustScale, kMinWindGustScale);
-
-    grass.WindGustScale = -3.0f;
-    ClampFields(grass);
-    EXPECT_FLOAT_EQ(grass.WindGustScale, kMinWindGustScale);
-    EXPECT_GT(grass.WindGustScale, 0.0f);
 }
 
 // --- Integer bounds ---------------------------------------------------------------------------
@@ -327,17 +325,13 @@ TEST(TerrainGrassClamps, AtlasTileCountCannotExceedTheGridItIndexes)
 
 // --- Restraint --------------------------------------------------------------------------------
 
-// Seeds, directions, colours, asset refs and the render mode carry no range. A pass that touched
-// them would be authoring policy wearing a bounds check's name — and a wind direction silently
-// floored at zero is exactly the kind of change nobody looks for.
+// Placement seed, resting lean, colors, asset references and render mode carry no range.
 TEST(TerrainGrassClamps, UnboundedFieldsSurviveUntouched)
 {
     Components::TerrainGrass grass{};
     grass.RenderMode = Components::TerrainGrassRenderMode::Blend;
     grass.PlacementSeed = -12.5f;
-    grass.WindDirection = -2.5f;
     grass.WindRestingLean = -0.4f;
-    grass.WindSeed = -7.0f;
     grass.TextureGrass = true;
     grass.UseSplatRootColor = false;
     grass.RootColor = 0xDEADBEEFu;
@@ -352,9 +346,7 @@ TEST(TerrainGrassClamps, UnboundedFieldsSurviveUntouched)
 
     EXPECT_EQ(grass.RenderMode, before.RenderMode);
     EXPECT_FLOAT_EQ(grass.PlacementSeed, before.PlacementSeed);
-    EXPECT_FLOAT_EQ(grass.WindDirection, before.WindDirection);
     EXPECT_FLOAT_EQ(grass.WindRestingLean, before.WindRestingLean);
-    EXPECT_FLOAT_EQ(grass.WindSeed, before.WindSeed);
     EXPECT_EQ(grass.TextureGrass, before.TextureGrass);
     EXPECT_EQ(grass.UseSplatRootColor, before.UseSplatRootColor);
     EXPECT_EQ(grass.RootColor, before.RootColor);
@@ -385,7 +377,7 @@ TEST(TerrainGrassClamps, PassIsIdempotent)
     grass.HueVariation = 4.0f;
     grass.BladeSegments = 999u;
     grass.LayerIndex = 99u;
-    grass.WindGustScale = -1.0f;
+    grass.WindFlutterAmount = -1.0f;
     grass.AtlasColumns = 0u;
 
     ClampFields(grass);

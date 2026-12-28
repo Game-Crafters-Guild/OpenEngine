@@ -41,23 +41,12 @@ namespace GameEngine.Scripting
     {
         Unlit = 0,
         Lit = 1,
-        SixWay = 2,
-    }
-
-    /// <summary>
-    /// How a pair of six-way response maps packs its six directions.
-    /// </summary>
-    public enum ParticleSixWayLayout : uint
-    {
-        SignedAxes = 0,
-        RightTopBackRgba = 1,
-        TopLeftRightBottomBackFront = 2,
     }
 
     /// <summary>
     /// How an emitter's particles draw: material, texture sheet, lighting, orientation, meshes, trails and distance thinning. Optional: an emitter without one draws white unlit sprites facing the camera.
     /// </summary>
-    [StructLayout(LayoutKind.Explicit, Size = 256)]
+    [StructLayout(LayoutKind.Explicit, Size = 232)]
     [BuiltInComponent("GameEngine::Components::ParticleRenderer")]
     public partial struct ParticleRenderer : IComponent
     {
@@ -101,40 +90,24 @@ namespace GameEngine.Scripting
         public ParticleLightingMode Lighting
         {
             readonly get => m_Lighting;
-            set => m_Lighting = (uint)value <= 2u
+            set => m_Lighting = (uint)value <= 1u
                 ? value
-                : throw new ArgumentOutOfRangeException(nameof(value), value, "ParticleRenderer.Lighting is Unlit, Lit or SixWay.");
+                : throw new ArgumentOutOfRangeException(nameof(value), value, "ParticleRenderer.Lighting is Unlit or Lit.");
         }
 
         [FieldOffset(60)]
-        public AssetGuid SixWayMapA;
+        public AssetGuid Sheet;
 
         [FieldOffset(76)]
-        public AssetGuid SixWayMapB;
-
-        [FieldOffset(92)]
-        private ParticleSixWayLayout m_SixWayLayout;
-        public ParticleSixWayLayout SixWayLayout
-        {
-            readonly get => m_SixWayLayout;
-            set => m_SixWayLayout = (uint)value <= 2u
-                ? value
-                : throw new ArgumentOutOfRangeException(nameof(value), value, "ParticleRenderer.SixWayLayout is SignedAxes, RightTopBackRgba or TopLeftRightBottomBackFront.");
-        }
-
-        [FieldOffset(96)]
-        public float SixWayContrast;
-
-        [FieldOffset(100)]
         public AssetGuid EmissionTexture;
 
-        [FieldOffset(116)]
+        [FieldOffset(92)]
         public ColorLinear EmissionColor;
 
-        [FieldOffset(132)]
+        [FieldOffset(108)]
         public float EmissionIntensity;
 
-        [FieldOffset(136)]
+        [FieldOffset(112)]
         private ParticleBillboard m_Billboard;
         public ParticleBillboard Billboard
         {
@@ -144,13 +117,13 @@ namespace GameEngine.Scripting
                 : throw new ArgumentOutOfRangeException(nameof(value), value, "ParticleRenderer.Billboard is WorldOriented, FaceCamera, YAlongVelocity, FaceCameraYAlongVelocity, LockedToEmitterUp, FaceCameraPosition, Horizontal or ZAlongVelocity.");
         }
 
-        [FieldOffset(140)]
+        [FieldOffset(116)]
         public bool InheritScale;
 
-        [FieldOffset(144)]
+        [FieldOffset(120)]
         public float VelocityStretch;
 
-        [FieldOffset(148)]
+        [FieldOffset(124)]
         private ParticleDrawOrder m_DrawOrder;
         public ParticleDrawOrder DrawOrder
         {
@@ -166,46 +139,46 @@ namespace GameEngine.Scripting
             private AssetGuid m_Element;
         }
 
-        [FieldOffset(152)]
+        [FieldOffset(128)]
         public MeshesArray Meshes;
 
-        [FieldOffset(216)]
+        [FieldOffset(192)]
         public RenderLayerMask RenderLayers;
 
-        [FieldOffset(220)]
+        [FieldOffset(196)]
         public float ThinningStart;
 
-        [FieldOffset(224)]
+        [FieldOffset(200)]
         public float ThinningEnd;
 
-        [FieldOffset(228)]
+        [FieldOffset(204)]
         public bool TrailOnly;
 
-        [FieldOffset(229)]
+        [FieldOffset(205)]
         public bool TrailInheritColor;
 
-        [FieldOffset(230)]
+        [FieldOffset(206)]
         public bool TrailSizeAffectsWidth;
 
-        [FieldOffset(231)]
+        [FieldOffset(207)]
         public bool TrailFadeOverLength;
 
-        [FieldOffset(232)]
+        [FieldOffset(208)]
         public float TrailWidthMin;
 
-        [FieldOffset(236)]
+        [FieldOffset(212)]
         public float TrailWidthMax;
 
-        [FieldOffset(240)]
+        [FieldOffset(216)]
         public float TrailAlphaPeak;
 
-        [FieldOffset(244)]
+        [FieldOffset(220)]
         public bool TrailTextureTile;
 
-        [FieldOffset(248)]
+        [FieldOffset(224)]
         public float TrailTextureScaleU;
 
-        [FieldOffset(252)]
+        [FieldOffset(228)]
         public float TrailTextureScaleV;
     }
 }

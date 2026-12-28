@@ -3,12 +3,15 @@
 #include "Types/Fnv1a.h"
 
 #include <algorithm>
+#include <array>
+#include <cassert>
 #include <cctype>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <format>
 #include <iterator>
 #include <optional>
 #include <ranges>
@@ -58,6 +61,27 @@ inline std::string FormatGroupedInteger(unsigned long long value)
         text += digits[i];
     }
     return text;
+}
+
+/// Each of `parts` as std::format prints it with "{}", one after the other, in a char array that ends in a
+/// null byte. A name built here for one frame asks for no memory. Text past Capacity - 1 bytes asserts in a
+/// debug build and is cut in a release build: a cut name can name another resource, so size the capacity.
+template <std::size_t Capacity, typename... Parts>
+    requires(Capacity > 0)
+[[nodiscard]] std::array<char, Capacity> FormatFixedName(const Parts&... parts)
+{
+    std::array<char, Capacity> name{};
+    char* out = name.data();
+    char* const last = name.data() + Capacity - 1;
+    const auto append = [&](const auto& part)
+    {
+        const auto written = std::format_to_n(out, last - out, "{}", part);
+        assert(written.size <= last - out && "FormatFixedName: the text does not fit; raise the capacity");
+        out = written.out;
+    };
+    (append(parts), ...);
+    *out = '\0';
+    return name;
 }
 
 /// `count` with its digits grouped as FormatGroupedInteger groups them, followed by the noun that
@@ -194,13 +218,12 @@ inline std::string_view TrimAnyOfView(std::string_view text, std::string_view ch
 template <TemporaryString Text>
 std::string_view TrimAnyOfView(Text&& text, std::string_view characters) = delete;
 
-/// The elements of `parts` (anything that converts to std::string_view) with `separator` between
-/// each pair: Join({"a", "b"}, ", ") is "a, b". An empty range gives an empty string.
+/// Append the parts to an existing string with a separator between adjacent parts.
+/// The parts and separator must not refer to the destination's storage.
 template <std::ranges::input_range Range>
     requires std::convertible_to<std::ranges::range_reference_t<const Range&>, std::string_view>
-std::string Join(const Range& parts, std::string_view separator)
+void AppendJoined(std::string& text, const Range& parts, std::string_view separator)
 {
-    std::string text;
     bool first = true;
     for (const auto& part : parts)
     {
@@ -209,6 +232,16 @@ std::string Join(const Range& parts, std::string_view separator)
         text += std::string_view(part);
         first = false;
     }
+}
+
+/// The elements of `parts` (anything that converts to std::string_view) with `separator` between
+/// each pair: Join({"a", "b"}, ", ") is "a, b". An empty range gives an empty string.
+template <std::ranges::input_range Range>
+    requires std::convertible_to<std::ranges::range_reference_t<const Range&>, std::string_view>
+std::string Join(const Range& parts, std::string_view separator)
+{
+    std::string text;
+    GameEngine::AppendJoined(text, parts, separator);
     return text;
 }
 
@@ -457,6 +490,21 @@ inline std::size_t Utf8CharacterCount(std::string_view text)
         text.begin(), text.end(), [](char byte) { return (static_cast<unsigned char>(byte) & 0xC0) != 0x80; }));
 }
 
+/// The longest start of the UTF-8 `text` that has at most `maxBytes` bytes and ends between two
+/// characters, so a cut never splits a character of two, three or four bytes.
+inline std::string_view Utf8Prefix(std::string_view text, std::size_t maxBytes)
+{
+    if (text.size() <= maxBytes)
+        return text;
+    std::size_t length = maxBytes;
+    while (length > 0 && (static_cast<unsigned char>(text[length]) & 0xC0) == 0x80)
+        --length;
+    return text.substr(0, length);
+}
+
+template <TemporaryString Text>
+std::string_view Utf8Prefix(Text&& text, std::size_t maxBytes) = delete;
+
 inline std::string TrimWhitespace(std::string s)
 {
     size_t start = 0;
@@ -493,6 +541,20 @@ inline std::string_view UnquotedTextView(std::string_view text)
 
 template <TemporaryString Text>
 std::string_view UnquotedTextView(Text&& text) = delete;
+
+/// The first line of `text` that holds a byte other than '\r' or '\n', without its line end:
+/// FirstLine("\r\nerror: no repo\r\nhint") gives "error: no repo". Text with no such line gives an empty view.
+inline std::string_view FirstLine(std::string_view text)
+{
+    const std::size_t start = text.find_first_not_of("\r\n");
+    if (start == std::string_view::npos)
+        return text.substr(text.size());
+    text.remove_prefix(start);
+    return text.substr(0, text.find_first_of("\r\n"));
+}
+
+template <TemporaryString Text>
+std::string_view FirstLine(Text&& text) = delete;
 
 inline std::string ToUpperSnakeCase(const std::string& name)
 {

@@ -3,9 +3,11 @@
 #include "DayCycle/DayCycleProfile/DayCycleProfileInspector.h"
 #include "Inspectors/ShipRules/ShipRuleRow.h"
 #include "Editor/Registries/EditorPluginRegistry.h"
+#include "InspectorRegistry.h"
 #include "Inspectors/AmbientLightInspector.h"
 #include "Inspectors/PostProcessEffects/AmbientOcclusionEffectInspector.h"
 #include "Inspectors/AnimatorInspector.h"
+#include "Inspectors/BoneSocket/BoneSocketInspector.h"
 #include "Inspectors/AtmosphericCloudLayerInspector.h"
 #include "Inspectors/VolumetricCloudsInspector.h"
 #include "Inspectors/AudioEmitterInspector.h"
@@ -30,6 +32,7 @@
 #include "Inspectors/HumanoidRigInspector.h"
 #include "Inspectors/LensFlareSourceInspector.h"
 #include "Inspectors/LightInspector.h"
+#include "Inspectors/LostSourceNotice.h"
 #include "Inspectors/MaterialInspector.h"
 #include "Inspectors/MeasureInspector.h"
 #include "Inspectors/Navigation/NavigationAgentInspector.h"
@@ -83,6 +86,7 @@ void RegisterBuiltInInspectors()
     Editor::RegisterFarRepresentationMark();
     RegisterSkinnedMeshRendererInspector();
     RegisterAnimatorInspector();
+    Editor::BoneSocketInspector::Register();
     RegisterValueCurveInspector();
     RegisterAudioEmitterInspector();
     RegisterCameraInspector();
@@ -104,6 +108,8 @@ void RegisterBuiltInInspectors()
     RegisterSplineExtrudeInspector();
     RegisterSplinePavingInspector();
     RegisterBuiltInComponentTraits();
+    InspectorRegistry::Get().RegisterEntityBanner("lost-source", EntityBannerPlacement::BeforeComponents,
+                                                  &Editor::AddLostSourceNotice);
     RegisterBloomEffectInspector();
     RegisterChromaticAberrationEffectInspector();
     RegisterDepthOfFieldEffectInspector();

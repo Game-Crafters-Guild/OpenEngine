@@ -8,6 +8,7 @@
 #include "Components/Rendering/LocalBounds.h"
 #include "Components/Rendering/MeshRenderer.h"
 #include "Components/Rendering/WindVolume.h"
+#include "WindECS/Systems/SceneWindSystem.h"
 #include "Components/Transform.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
@@ -30,7 +31,6 @@
 #include "StagedTestPaths.h"
 
 #include <algorithm>
-#include <chrono>
 #include <filesystem>
 #include <string>
 #include <thread>
@@ -48,10 +48,6 @@ namespace
 {
 
 constexpr float32 kDt = 1.0f / 60.0f;
-
-// The gate opens after this time unless the test opens it first. A frame that
-// waits for the held load returns only then, and the test sees the gate open.
-constexpr std::chrono::seconds kFrameWatchdog{5};
 
 // Frames after the tree settles over which its heap requests are counted.
 constexpr int kSettledFrames = 16;
@@ -208,12 +204,10 @@ class EZTreeAssetRequestTest : public HeldAssetImportFixture
         return scope.Count();
     }
 
+    // A frame that waits for the held load returns only after the watchdog opened the gate.
     void StartFrameWatchdog()
     {
-        m_FrameWatchdog = std::thread([this] {
-            if (!m_FrameGate.WaitForRelease(kFrameWatchdog))
-                m_FrameGate.Release();
-        });
+        m_FrameWatchdog = std::thread([this] { m_FrameGate.OpenAfterHangGuard(); });
     }
 
     // Opens the gate and joins the held loads from this thread, which is no job worker.
@@ -286,7 +280,7 @@ TEST_F(EZTreeAssetRequestTest, AWaitingTreeResolvesAgainOnceItsMaterialIsResiden
     RecordProperty("PlainTreeHeapRequests", std::to_string(plainRequests));
     EXPECT_EQ(HeapRequestsOver(treeSystem, world, kSettledFrames), plainRequests)
         << "a tree whose material loads resolved its materials again while it loads";
-    // The count above is valid only while the material loads. A run slower than the watchdog opens the gate first.
+    // The count above is valid only while the material loads.
     EXPECT_FALSE(m_FrameGate.IsReleased()) << "the watchdog opened the gate before the count ended";
     EXPECT_EQ(TreeMaterialName(world, tree, "bark"), "Tree Generator Bark");
 
@@ -393,7 +387,7 @@ namespace
 {
 
 // Small tree geometry so shadow-flag extraction tests generate minimal meshes.
-EZTree::TreeOptions MakeCompactTreeOptions(bool windEnabled, const Mathematics::Vector3& windStrength, bool withTrellis)
+EZTree::TreeOptions MakeCompactTreeOptions(bool windEnabled, bool withTrellis)
 {
     EZTree::TreeOptions options = EZTree::MakeDefaultOptions();
     options.seed = 7923u;
@@ -407,7 +401,6 @@ EZTree::TreeOptions MakeCompactTreeOptions(bool windEnabled, const Mathematics::
     options.leaves.size = 0.5f;
     options.leaves.sizeVariance = 0.0f;
     options.wind.enabled = windEnabled;
-    options.wind.strength = windStrength;
     options.trellis.enabled = withTrellis;
     options.trellis.visible = withTrellis;
     options.trellis.width = 4.0f;
@@ -444,7 +437,13 @@ TEST_F(EZTreeAssetRequestTest, ASwayingTreeMarksDeformingPartsShadowDynamicAndKe
 {
     TreeExtractionSystem treeSystem(&*m_Services);
     ECS::World world(nullptr);
-    const EZTree::TreeOptions options = MakeCompactTreeOptions(true, Mathematics::Vector3(0.5f, 0.0f, 0.5f), true);
+    Components::WindVolume volume{};
+    volume.IsGlobal = true;
+    volume.Speed = 8.0f;
+    world.AddComponentImmediate(world.CreateEntity(), volume);
+    WindECS::SceneWindSystem wind;
+    wind.Update(world, 0.0f);
+    const EZTree::TreeOptions options = MakeCompactTreeOptions(true, true);
     const ECS::EntityHandle tree = CreateTreeWithOptions(world, options);
 
     m_Services->BeginWorldDrawFrame();
@@ -522,13 +521,11 @@ TEST_F(EZTreeAssetRequestTest, AStillTreeStaysStaticAndFollowsRuntimeWindChanges
     TreeExtractionSystem treeSystem(&*m_Services);
     ECS::World world(nullptr);
 
-    // Wind disabled with non-zero strength still resolves to zero wind velocity.
-    const EZTree::TreeOptions disabledWind = MakeCompactTreeOptions(false, Mathematics::Vector3(0.5f, 0.0f, 0.5f), false);
+    const EZTree::TreeOptions disabledWind = MakeCompactTreeOptions(false, false);
     const ECS::EntityHandle windOffTree = CreateTreeWithOptions(world, disabledWind);
 
-    // Wind enabled with zero base strength responds to a wind volume without regenerating options.
-    const EZTree::TreeOptions zeroBaseWind = MakeCompactTreeOptions(true, Mathematics::Vector3(0.0f, 0.0f, 0.0f), false);
-    const ECS::EntityHandle volumeTree = CreateTreeWithOptions(world, zeroBaseWind);
+    const EZTree::TreeOptions enabledWind = MakeCompactTreeOptions(true, false);
+    const ECS::EntityHandle volumeTree = CreateTreeWithOptions(world, enabledWind);
 
     m_Services->BeginWorldDrawFrame();
     RunFrame(treeSystem, world);
@@ -557,10 +554,29 @@ TEST_F(EZTreeAssetRequestTest, AStillTreeStaysStaticAndFollowsRuntimeWindChanges
     volume.DirectionX = 1.0f;
     volume.DirectionY = 0.0f;
     volume.DirectionZ = 0.0f;
-    volume.Speed = 1.0f;
+    const auto mesh = world.GetComponent<Components::EZTree>(volumeTree)->RuntimeBranchMeshHandleId;
+    WindECS::SceneWindSystem wind;
+    volume.Speed = 8.0f;
+    volume.GustFrequency = 1.125f;
+    volume.GustScale = 20.0f;
     windEntity.Set(volume);
     windEntity.Set(Components::WorldTransform{});
     world.ProcessCommands();
+
+    // The volume exists, but no field has been published for this world yet.
+    m_Services->BeginWorldDrawFrame();
+    RunFrame(treeSystem, world);
+    m_Services->BuildWorldBatchKeys();
+    (void)m_Services->ReadShadowCasterChanges(world.GetWorldId());
+    // The caster classification observes the material on the following frame.
+    m_Services->BeginWorldDrawFrame();
+    RunFrame(treeSystem, world);
+    m_Services->BuildWorldBatchKeys();
+    EXPECT_FALSE(MaterialDeformsVertices(*TreeMaterial(world, volumeTree, "bark")));
+    EXPECT_FALSE(MaterialDeformsVertices(*TreeMaterial(world, volumeTree, "leaves")));
+    (void)m_Services->ReadShadowCasterChanges(world.GetWorldId());
+
+    wind.Update(world, 0.0f);
 
     m_Services->BeginWorldDrawFrame();
     RunFrame(treeSystem, world);
@@ -577,6 +593,17 @@ TEST_F(EZTreeAssetRequestTest, AStillTreeStaysStaticAndFollowsRuntimeWindChanges
     ASSERT_NE(volumeComponent, nullptr);
     EXPECT_NE(InstanceFlagsAt(*m_Services, volumeComponent->RuntimeBranchInstanceIndex) & Rendering::kInstanceFlagShadowDynamic, 0u);
     EXPECT_NE(InstanceFlagsAt(*m_Services, volumeComponent->RuntimeLeafInstanceIndex) & Rendering::kInstanceFlagShadowDynamic, 0u);
+    Mathematics::Vector4 strength{};
+    ASSERT_TRUE(TreeMaterial(world, volumeTree, "bark")->GetVector(HashStringId("windStrength"), strength.v, 4));
+    EXPECT_NEAR(strength.x, std::sqrt(0.5f), 1.0e-5f);
+    for (const auto* part : {"bark", "leaves"})
+    {
+        Mathematics::Vector4 animation{};
+        ASSERT_TRUE(TreeMaterial(world, volumeTree, part)->GetVector(HashStringId("windParams"), animation.v, 4));
+        EXPECT_FLOAT_EQ(animation.x, enabledWind.wind.frequency);
+        EXPECT_FLOAT_EQ(animation.y, enabledWind.wind.scale);
+    }
+    EXPECT_EQ(volumeComponent->RuntimeBranchMeshHandleId, mesh);
     const ShadowCasterChangeSet startChanges = m_Services->ReadShadowCasterChanges(world.GetWorldId());
     uint32 startStaticSpheres = 0;
     for (const ShadowCasterChangeSphere& sphere : startChanges.Spheres)
@@ -596,6 +623,7 @@ TEST_F(EZTreeAssetRequestTest, AStillTreeStaysStaticAndFollowsRuntimeWindChanges
     volume.Speed = 0.0f;
     windEntity.Set(volume);
     world.ProcessCommands();
+    wind.Update(world, 0.0f);
 
     m_Services->BeginWorldDrawFrame();
     RunFrame(treeSystem, world);
@@ -629,7 +657,7 @@ TEST_F(EZTreeAssetRequestTest, AnAuthoredDeformingTrellisMaterialMarksTheTrellis
 
     TreeExtractionSystem treeSystem(&*m_Services);
     ECS::World world(nullptr);
-    EZTree::TreeOptions options = MakeCompactTreeOptions(false, Mathematics::Vector3(0.0f, 0.0f, 0.0f), true);
+    EZTree::TreeOptions options = MakeCompactTreeOptions(false, true);
     std::copy(trellisGuid.GetData().begin(), trellisGuid.GetData().end(), options.trellisMaterialGuid.begin());
     const ECS::EntityHandle tree = CreateTreeWithOptions(world, options);
 
@@ -655,7 +683,7 @@ namespace
 
 ECS::EntityHandle CreateRenderLoopTree(ECS::World& world, uint32 seed)
 {
-    EZTree::TreeOptions options = MakeCompactTreeOptions(false, Mathematics::Vector3(0.0f, 0.0f, 0.0f), true);
+    EZTree::TreeOptions options = MakeCompactTreeOptions(false, true);
     options.seed = seed;
     Components::EZTree tree{};
     tree.Options = options;
@@ -913,7 +941,7 @@ TEST_F(EZTreeAssetRequestTest, ClearingTreeWorldAfterServiceShutdownDoesNotCrash
     {
         ECS::World world(nullptr);
         worldHook = EZTreeECS::RegisterEZTreeWorldHooks(world);
-        const EZTree::TreeOptions options = MakeCompactTreeOptions(false, Mathematics::Vector3(0.0f, 0.0f, 0.0f), true);
+        const EZTree::TreeOptions options = MakeCompactTreeOptions(false, true);
         const ECS::EntityHandle tree = CreateTreeWithOptions(world, options);
         m_Services->BeginWorldDrawFrame();
         RunFrame(treeSystem, world);
@@ -1065,7 +1093,7 @@ TEST_F(EZTreeAssetRequestTest, RemovingTreeComponentAndClearingWorldPostShadowCa
     ASSERT_TRUE(world.HasOnRemoveHook(ECS::GetComponentTypeId<Components::EZTree>()));
 
     TreeExtractionSystem treeSystem(&*m_Services);
-    const EZTree::TreeOptions baseOptions = MakeCompactTreeOptions(false, Mathematics::Vector3(0.0f, 0.0f, 0.0f), true);
+    const EZTree::TreeOptions baseOptions = MakeCompactTreeOptions(false, true);
     const ECS::EntityHandle singleTree = CreateTreeWithOptions(world, baseOptions);
     m_Services->BeginWorldDrawFrame();
     RunFrame(treeSystem, world);
@@ -1139,7 +1167,7 @@ TEST_F(EZTreeAssetRequestTest, SecondaryWorldPluginHooksReleaseItsTreesWithoutTo
     ASSERT_TRUE(secondaryWorld.HasOnRemoveHook(ECS::GetComponentTypeId<Components::EZTree>()));
 
     TreeExtractionSystem secondarySystem(&*m_Services);
-    EZTree::TreeOptions secondaryOptions = MakeCompactTreeOptions(false, Mathematics::Vector3(0.0f, 0.0f, 0.0f), true);
+    EZTree::TreeOptions secondaryOptions = MakeCompactTreeOptions(false, true);
     // Match the primary tree's seed and entity index so mesh GUID isolation by world id is exercised too.
     secondaryOptions.seed = 786416u;
     const ECS::EntityHandle secondaryTree = CreateTreeWithOptions(secondaryWorld, secondaryOptions);
@@ -1203,7 +1231,7 @@ TEST_F(EZTreeAssetRequestTest, ClearingTreeWorldWhileRenderServicesIsDownFreesPa
 {
     ECS::World world(nullptr);
     auto worldHook = EZTreeECS::RegisterEZTreeWorldHooks(world);
-    const EZTree::TreeOptions firstOptions = MakeCompactTreeOptions(false, Mathematics::Vector3(0.0f, 0.0f, 0.0f), true);
+    const EZTree::TreeOptions firstOptions = MakeCompactTreeOptions(false, true);
     EZTree::TreeOptions secondOptions = firstOptions;
     secondOptions.seed = 786417u;
     const ECS::EntityHandle firstTree = CreateTreeWithOptions(world, firstOptions);

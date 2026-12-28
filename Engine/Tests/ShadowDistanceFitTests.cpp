@@ -2,14 +2,26 @@
 // view sees (ShadowMapRenderFeature::FitShadowDistanceToScene, the ShadowMap
 // node's "fitShadowDistanceToScene"): the range follows the scene at any scale,
 // the fade band starts beyond the scene for every fade fraction, and the range
-// holds while the scene's reach moves inside its band. Pure CPU.
+// holds while the scene's reach moves inside its band. The node default test
+// opens a headless Vulkan device when available.
 
 #include "Engine/Rendering/ShadowMapRenderFeature.h"
 
+#include "Components/Rendering/PostProcessEffects/ShadowSettingsEffect.h"
+#include "Engine/Rendering/Pipeline/Nodes/ShadowMapNode.h"
+#include "Engine/Rendering/Pipeline/RenderPipeline.h"
 #include "Engine/Rendering/RenderOrigin.h"
+#include "Engine/Rendering/RenderServices.h"
+#include "Engine/Rendering/ResolvedShadowSettings.h"
 #include "Mathematics/MatrixOps.h"
 #include "Mathematics/WorldPosition.h"
+#include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "ShadowMapRenderFeatureTestAccess.h"
+#include "SharedHeadlessDevice.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
 
 #include <gtest/gtest.h>
 
@@ -105,4 +117,59 @@ TEST(ShadowDistanceFit, TheSceneReachFarFromTheOriginIsTheReachAtTheOrigin)
     const float nearReach = ReachOfABoxAhead(WorldPosition{0.01, 2.0, -40.0});
     const float farReach = ReachOfABoxAhead(WorldPosition{300000.01, 2.0, -40.0});
     EXPECT_NEAR(farReach, nearReach, 1e-4f);
+}
+
+TEST(ShadowDistanceFit, DefaultMaxShadowDistanceMatchesShadowSettingsEffect)
+{
+    constexpr float kExpectedMaxShadowDistanceMeters = 200.0f;
+    const float canonical = GameEngine::Components::ShadowSettingsEffect{}.MaxShadowDistance;
+    EXPECT_FLOAT_EQ(canonical, kExpectedMaxShadowDistanceMeters);
+    EXPECT_FLOAT_EQ(GameEngine::Engine::Renderer::ResolvedShadowSettings{}.MaxShadowDistance, canonical);
+    EXPECT_FLOAT_EQ(GameEngine::Engine::Renderer::CascadedShadowConfig{}.MaxShadowDistance, canonical);
+    EXPECT_FLOAT_EQ(GameEngine::Engine::Renderer::CascadeFrameData{}.MaxShadowDistance, canonical);
+    EXPECT_FLOAT_EQ(ShadowMapRenderFeature::DirectionalShadowSettings{}.MaxShadowDistance, canonical);
+}
+
+TEST(ShadowDistanceFit, ShadowMapNodeDefaultMaxShadowDistanceMatchesShadowSettingsEffect)
+{
+    auto device = MakeHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device";
+
+    namespace RG = GameEngine::Rendering::RenderGraph;
+    using GameEngine::Engine::Renderer::RenderServices;
+    using GameEngine::Engine::Renderer::Pipeline::PipelineDeclareContext;
+    using GameEngine::Engine::Renderer::Pipeline::RenderPipelineInstance;
+    using GameEngine::Engine::Renderer::Pipeline::RenderPipelineNodeRegistry;
+    using GameEngine::Engine::Renderer::Pipeline::Nodes::ShadowMapNode;
+
+    constexpr uint32_t kUploadRingFrames = 2u;
+    constexpr size_t kUploadRingBytes = 65536u;
+
+    RenderServices renderServices;
+    ASSERT_TRUE(renderServices.Initialize(device.get()));
+    {
+        ShadowMapNode node;
+        std::string errorMessage;
+        ASSERT_TRUE(node.Initialize("CSM", R"({"id":"CSM","type":"ShadowMap","buffer":"ShadowData"})", &errorMessage))
+            << errorMessage;
+
+        RenderPipelineNodeRegistry registry;
+        RenderPipelineInstance instance(renderServices, registry);
+        RG::RGResourcePool persistent(device.get());
+        RG::RGTransientPool transient(device.get());
+        RG::RGUploadRing upload(device.get(), kUploadRingFrames, kUploadRingBytes);
+        RG::RGFrame frame(device.get(), &persistent, &transient, &upload);
+        frame.BeginFrame(0);
+        const PipelineDeclareContext declareContext{renderServices, frame, {}, 0.0f};
+        node.Declare(instance, declareContext);
+
+        const auto* feature = renderServices.GetFeature<ShadowMapRenderFeature>();
+        ASSERT_NE(feature, nullptr);
+        ASSERT_TRUE(feature->IsInitialized());
+        EXPECT_FLOAT_EQ(feature->GetConfig().MaxShadowDistance,
+                        GameEngine::Components::ShadowSettingsEffect{}.MaxShadowDistance);
+        device->WaitForIdle();
+    }
+    renderServices.Shutdown();
 }

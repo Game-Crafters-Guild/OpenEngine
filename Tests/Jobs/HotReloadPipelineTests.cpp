@@ -5,6 +5,7 @@
 #include "MockHotReloadDependencies.h"
 #include "EngineLogCapture.h" // Engine/Tests
 #include "TestTempDir.h"
+#include "Types/PathUtils.h"
 #include <filesystem>
 #include <fstream>
 #include <chrono>
@@ -111,7 +112,7 @@ TEST_F(HotReloadPipelineTest, CompilationTaskFailure) {
  * @brief Test complete pipeline execution
  */
 TEST_F(HotReloadPipelineTest, CompletePipelineExecution) {
-    auto future = pipeline->ExecuteAsync(testAssemblyPath.string());
+    auto future = pipeline->ExecuteAsync(testAssemblyPath);
 
     // Wait for completion with timeout
     auto status = future.wait_for(std::chrono::seconds(30));
@@ -131,6 +132,22 @@ TEST_F(HotReloadPipelineTest, CompletePipelineExecution) {
 
     Logger::Log::Info("CompletePipelineExecution test completed - pipeline waited for all tasks: {}ms",
                 stats.totalDuration.count());
+}
+
+TEST_F(HotReloadPipelineTest, ARunThatIsNotNeededCompilesAndSwapsNothing) {
+    // This compiler fails and the assembly is missing, so a run that reaches either of them does not succeed.
+    pipeline->SetCompilerFactory([] { return std::make_unique<Tests::MockCompiler>(false, 5); });
+    auto future = pipeline->ExecuteAsync(testDir / "NonExistent.dll", [] { return false; });
+    ASSERT_EQ(future.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+    const HotReloadPipeline::PipelineStats stats = future.get();
+    EXPECT_TRUE(stats.success) << stats.errorMessage;
+    EXPECT_EQ(stats.result, HotReloadResult::AlreadyCurrent);
+    EXPECT_FALSE(pipeline->IsExecuting());
+
+    // The next run asks again and compiles.
+    auto needed = pipeline->ExecuteAsync(testAssemblyPath, [] { return true; });
+    ASSERT_EQ(needed.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+    EXPECT_EQ(needed.get().result, HotReloadResult::CompilationFailed);
 }
 
 // A run whose preparation cannot read the assembly ends as failed, with the
@@ -156,11 +173,27 @@ TEST_F(HotReloadPipelineTest, FailedPreparationFailsTheRunWithItsReason) {
     EXPECT_EQ(TestLog::CountLinesContaining(log, "Hot-reload pipeline failed: " + expectedMessage), 1u);
 }
 
+// The pipeline carries the assembly's path as UTF-8 text. A folder whose name holds a Greek and a Hebrew letter,
+// which no ANSI code page holds together: the run reads the assembly there and completes.
+TEST_F(HotReloadPipelineTest, AnAssemblyUnderAFolderWithLettersOutsideTheCodePageIsRead) {
+    const std::filesystem::path folder = testDir / PathFromUtf8("\xCE\xA9\xD7\x90");
+    std::filesystem::create_directories(folder);
+    const std::filesystem::path assembly = folder / "TestAssembly.dll";
+    std::filesystem::copy_file(testAssemblyPath, assembly);
+
+    auto future = pipeline->ExecuteAsync(assembly);
+    ASSERT_EQ(future.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+    const HotReloadPipeline::PipelineStats stats = future.get();
+
+    EXPECT_TRUE(stats.success) << stats.errorMessage;
+    EXPECT_EQ(stats.result, HotReloadResult::Success);
+}
+
 /**
  * @brief Test pipeline progress tracking
  */
 TEST_F(HotReloadPipelineTest, ProgressTracking) {
-    auto future = pipeline->ExecuteAsync(testAssemblyPath.string());
+    auto future = pipeline->ExecuteAsync(testAssemblyPath);
 
     // Monitor progress
     std::vector<float> progressValues;
@@ -198,10 +231,10 @@ TEST_F(HotReloadPipelineTest, ProgressTracking) {
  */
 TEST_F(HotReloadPipelineTest, ConcurrentExecutions) {
     // Start first execution
-    auto future1 = pipeline->ExecuteAsync(testAssemblyPath.string());
+    auto future1 = pipeline->ExecuteAsync(testAssemblyPath);
 
     // Start second execution; it supersedes the first unless the first has already completed
-    auto future2 = pipeline->ExecuteAsync(testAssemblyPath.string());
+    auto future2 = pipeline->ExecuteAsync(testAssemblyPath);
 
     // Wait for both to complete
     auto stats1 = future1.get();
@@ -220,7 +253,7 @@ TEST_F(HotReloadPipelineTest, PerformanceBenchmark) {
     std::vector<std::chrono::milliseconds> durations;
 
     for (int i = 0; i < numRuns; ++i) {
-        auto future = pipeline->ExecuteAsync(testAssemblyPath.string());
+        auto future = pipeline->ExecuteAsync(testAssemblyPath);
 
         auto stats = future.get();
         EXPECT_TRUE(stats.success);

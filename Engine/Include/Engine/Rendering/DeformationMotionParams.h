@@ -21,7 +21,7 @@ struct ViewTemporalSample;
 /// std140 mirror of the `DeformationMotionParams` block. The layout is pinned
 /// on the shader side by
 /// `DeformationMotionVariant.TheMotionBlockLayoutIsTheProducersUploadContract`
-/// (112 bytes, members at 0 / 64 / 80 / 96); the static assertions below are
+/// (128 bytes, members at 0 / 64 / 80 / 96 / 112); the static assertions below are
 /// this side of that contract.
 struct DeformationMotionParamsGPU
 {
@@ -39,12 +39,17 @@ struct DeformationMotionParamsGPU
     float ViewportRect[4]{};
     /// xy = this frame's temporal jitter as a viewport-UV offset. zw unused.
     float JitterUv[4]{};
+    /// xyz = the eye of the frame this view last rendered, relative to the current render origin, the
+    /// frame of PrevViewProj. A modifier that shapes the surface from the eye reads it at the previous
+    /// endpoint. w unused.
+    float PrevEyeRel[4]{};
 };
-static_assert(sizeof(DeformationMotionParamsGPU) == 112,
+static_assert(sizeof(DeformationMotionParamsGPU) == 128,
               "must match Shaders/Includes/deformation_motion.glsl");
 static_assert(offsetof(DeformationMotionParamsGPU, PrevTimeParams) == 64);
 static_assert(offsetof(DeformationMotionParamsGPU, ViewportRect) == 80);
 static_assert(offsetof(DeformationMotionParamsGPU, JitterUv) == 96);
+static_assert(offsetof(DeformationMotionParamsGPU, PrevEyeRel) == 112);
 
 /// Reflection names a uniform block by its INSTANCE name, and the world pass's
 /// set-0 resolution keys on that name exactly as it does for `Cam` and `Light`.

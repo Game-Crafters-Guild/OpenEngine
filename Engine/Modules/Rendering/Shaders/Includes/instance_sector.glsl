@@ -7,6 +7,8 @@
 
 // Meters per sector, equal to Mathematics::kWorldSectorSize (CBTLayout.GlslSectorConstantsMatchWorldSectorSize).
 const float GE_SECTOR_SIZE = 1024.0;
+// GE_SECTOR_SIZE is 2^GE_SECTOR_SIZE_LOG2.
+const int GE_SECTOR_SIZE_LOG2 = 10;
 
 // Decode the packed 21-bit-per-axis sector from the two GPUInstance words. bitfieldExtract
 // sign-extends the 21-bit two's-complement axis.

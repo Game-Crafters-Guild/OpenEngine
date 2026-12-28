@@ -116,6 +116,9 @@ struct PackageResolution
 // per-package error, the later package is skipped.
 std::string SanitizePackageAlias(std::string_view packageName);
 
+// Whether the engine has a source of its own with this alias ("project", "editor"), so that it is never a package.
+bool IsReservedPackageAlias(std::string_view alias);
+
 // Map a package name to the ONE compile define it exports to every consumer's
 // build graph, so game code and dependent packages can feature-gate on the
 // package being enabled.

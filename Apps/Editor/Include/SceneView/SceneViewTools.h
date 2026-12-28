@@ -31,6 +31,13 @@ public:
     virtual void OnFrame(std::chrono::steady_clock::time_point /*now*/) { }
 
     virtual void OnPointerEvent(const ScenePointerEvent& event) = 0;
+    // The pointer left the view, or moved onto a control over the view that takes the pointer (a view overlay's bar,
+    // the rotation gizmo), with no press held: a press there does not reach the tool, so a tool hides what it draws
+    // under the pointer. It can come again while the pointer stays there; a tool's answer does not depend on how often.
+    virtual void OnPointerLeft() { }
+    // True when the tool's gizmos show where a press acts (a brush's ring): they draw also while the view hides its
+    // transform gizmos.
+    virtual bool DrawsWhileTransformGizmosHide() const { return false; }
     // The view offers a key to its active tool before its own camera keys. True: the tool used the
     // key, and the view does nothing more with it.
     virtual bool OnKeyEvent(const SceneKeyEvent& event) = 0;
@@ -221,13 +228,20 @@ public:
         return m_ActiveTool && m_ActiveTool->OnKeyEvent(event);
     }
 
-	    void GatherGizmos(GizmoCollector& collector)
-	    {
-	        if (m_ActiveTool)
-	        {
-	            m_ActiveTool->GatherGizmos(collector);
-	        }
-	    }
+    // The pointer left the view, or moved onto a control over it, with no press held: the active tool's hover ends.
+    void HandlePointerLeft()
+    {
+        if (m_ActiveTool)
+            m_ActiveTool->OnPointerLeft();
+    }
+
+    // The active tool's gizmos to draw. While the view hides its transform gizmos, only a tool whose gizmos show
+    // where a press acts adds them.
+    void GatherGizmos(GizmoCollector& collector, bool transformGizmosShown)
+    {
+        if (m_ActiveTool && (transformGizmosShown || m_ActiveTool->DrawsWhileTransformGizmosHide()))
+            m_ActiveTool->GatherGizmos(collector);
+    }
 
 private:
 	    Rendering::ViewId   m_ViewId   { 0 };

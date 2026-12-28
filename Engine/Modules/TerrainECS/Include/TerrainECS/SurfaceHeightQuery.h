@@ -168,6 +168,11 @@ public:
     /// waits on. False off a paged terrain with a source, or outside the footprint.
     bool FinestPageAt(const Mathematics::WorldPosition& worldPoint, uint32& outPageX, uint32& outPageZ) const;
 
+    /// The finest page over `worldPoint` that the source has, as far as the CPU knows: the page that a RequireFinest
+    /// sample there reads or waits on, on a planar terrain and on a planet. False with no page source, and where
+    /// SampleHeight never answers.
+    bool FinestSourcePageAt(const Mathematics::WorldPosition& worldPoint, PageStreaming::PageAddress& out) const;
+
     /// Clips the footprint to `sizeX` x `sizeZ` world meters from its minimum corner (a tiled
     /// terrain's authored size). A size past the lattice's extent keeps the lattice's extent.
     void ClipFootprint(float32 sizeX, float32 sizeZ);
@@ -194,13 +199,9 @@ public:
     float32 LatticeSpacingX() const { return m_Shape.Level0TexelX(); }
     float32 LatticeSpacingZ() const { return m_Shape.Level0TexelZ(); }
 
-    /// The world height range of the whole terrain, the bound a ray march over it may assume. A
-    /// whole-map terrain reads it from its heightfield, so a caller asks once per use.
+    /// The world height range of the whole terrain, the bound a ray march over it may assume. It reads no sample:
+    /// a whole-map terrain keeps the range with its quadtree.
     void HeightRange(float32& outLow, float32& outHigh) const;
-    /// The world height range the terrain keeps without reading its samples: a whole-map terrain's
-    /// quadtree root range when the quadtree tiles the field, else the nominal band (OriginY to
-    /// OriginY + HeightScale). A caller may ask it every frame.
-    void KeptHeightRange(float32& outLow, float32& outHigh) const;
     /// The world height of a normalized sample of 0 and the meters per normalized unit.
     float32 OriginY() const { return m_OriginY; }
     float32 HeightScale() const { return m_HeightScale; }
@@ -238,9 +239,6 @@ private:
                       SurfaceHeightSample& out) const;
     // Sets the footprint to the lattice's extent and the lattice texels per meter.
     void PlaceLattice();
-    // Sets the world height range of a whole-map terrain's field: its quadtree root range when the quadtree tiles
-    // the field, else every sample's range when `scanUntiledField`. Leaves the outputs as they are otherwise.
-    void FieldHeightRange(bool scanUntiledField, float32& outLow, float32& outHigh) const;
 
     PageStreaming::CpuPageDirectory m_Pages; // empty: no page source
     SurfaceHeightSphere m_Sphere;            // FaceSamples 0: not a planet
@@ -277,14 +275,19 @@ struct SurfaceHeightTerrain
 /// stack) finds it here, so it reads the same terrain.
 SurfaceHeightTerrain FindSurfaceHeightTerrain(ECS::World& world, const Mathematics::WorldPosition& point);
 
+/// Whether a terrain that still loads can cover `point`: a planar one that covers it by its size and has no height data
+/// yet, which FindSurfaceHeightTerrain does not find, or any new one that has no world pose yet. A planar terrain that is
+/// refused for its size never loads.
+bool IsLoadingTerrainAt(ECS::World& world, const Mathematics::WorldPosition& point);
+
 /// The two terrains of a point, found in one walk of the world's terrains.
 struct SurfaceTerrainsAt
 {
     /// FindSurfaceHeightTerrain's answer: the nearest surface among the terrains that cover the point.
     SurfaceHeightTerrain Covering;
     /// The terrain whose surface is nearest the point at any distance: a planet by the distance to its reference
-    /// sphere, a planar terrain by the distance to its box (its footprint over its kept height range,
-    /// SurfaceHeightQuery::KeptHeightRange), also when the point is beside it. With no terrain service, planets only.
+    /// sphere, a planar terrain by the distance to its box (its footprint over its height range,
+    /// SurfaceHeightQuery::HeightRange), also when the point is beside it. With no terrain service, planets only.
     SurfaceHeightTerrain Nearest;
 };
 
@@ -344,10 +347,20 @@ struct FinestSurfaceHeightRead
 FinestSurfaceHeightRead SampleFinestSurfaceHeight(ECS::World& world, const Mathematics::WorldPosition& point,
                                                   const SurfaceHeightQuery& query, SurfaceHeightSample& out);
 
-/// Keeps a CPU window of finest height pages around `center` at the next height-page Update, for
-/// every paged terrain (TerrainPages::RequestReaderWindow): a reader that needs the finest
-/// height away from every camera and body (a navigation bake waiting on a page) asks on each frame
-/// it waits.
-void RequestSurfaceHeightWindow(const Mathematics::WorldPosition& center);
+/// What a reader of the finest heights can do now.
+enum class FinestHeightsState : uint8
+{
+    NoHeights, ///< a flat terrain under an area has no height data: it still loads or cooks, or its heights failed
+    Loading,   ///< a finest page is on its way
+    Ready,     ///< nothing more to wait for: each page is on the CPU, is absent from the source or could not load
+};
+
+/// Asks for the finest height pages of every flat terrain under `areas`, rectangles in meters from `anchor` on X and Z
+/// (Rect::Y is Z), at the next height-page Update. The pages load on workers, and no collider comes with them. A reader
+/// asks on each frame until the answer is Ready and reads the heights in that frame: a page that nobody asks for can go
+/// again. Where one terrain has no heights and a page of another one is on its way, the answer is Loading. Main thread.
+[[nodiscard]] FinestHeightsState RequestFinestSurfaceHeights(ECS::World& world,
+                                                             const Mathematics::WorldPosition& anchor,
+                                                             std::span<const Mathematics::Rect> areas);
 
 } // namespace GameEngine::TerrainECS

@@ -14,6 +14,8 @@
  */
 #pragma once
 
+#include "Rendering/Core/ContentRevision.h"
+
 #include <cassert>
 #include <cstdint>
 #include <unordered_map>
@@ -77,6 +79,7 @@ class BatchRegistry
             ++c.Odd;
         else
             ++c.Even;
+        m_Revision.Invalidate();
     }
 
     void OnInstanceRemoved(uint32_t materialIndex, uint32_t meshIndex, bool mirrored)
@@ -92,9 +95,15 @@ class BatchRegistry
             return;
         uint32_t& lane = mirrored ? it->second.Odd : it->second.Even;
         if (lane > 0u)
+        {
             --lane;
+            m_Revision.Invalidate();
+        }
         if (it->second.Total() == 0u)
+        {
             m_Counts.erase(it);
+            m_Revision.Invalidate();
+        }
     }
 
     void OnInstanceUpdated(uint32_t oldMaterialIndex, uint32_t oldMeshIndex, bool oldMirrored,
@@ -114,10 +123,18 @@ class BatchRegistry
 
     size_t BatchCount() const { return m_Counts.size(); }
 
-    void Clear() { m_Counts.clear(); }
+    void Clear()
+    {
+        m_Counts.clear();
+        m_Revision.Invalidate();
+    }
+
+    /// Names the counts as they are now (ContentRevision::Get).
+    uint64_t Revision() const { return m_Revision.Get(); }
 
   private:
     std::unordered_map<uint64_t, ParityCounts> m_Counts;
+    ContentRevision m_Revision;
 };
 
 } // namespace Rendering

@@ -1,9 +1,9 @@
 #include "Assets/TerrainMaterialLibraryAsset.h"
 
+#include "AssetCore/AssetSave.h"
 #include "FileSystem/SharedFileRead.h"
 
 #include <algorithm>
-#include <fstream>
 
 #include <nlohmann/json.hpp>
 
@@ -269,13 +269,11 @@ std::string TerrainMaterialLibraryAsset::MakeEmptyDocumentText()
     return MakeDocumentText({});
 }
 
-bool TerrainMaterialLibraryAsset::Save() const
+SaveResult TerrainMaterialLibraryAsset::Save() const
 {
-    std::ofstream out(GetPath(), std::ios::binary | std::ios::trunc);
-    if (!out.is_open())
-        return false;
-    out << MakeDocumentText(m_Materials);
-    return out.good();
+    // The whole text is made before the file is touched, and a new file takes the place of the old one, so a write
+    // that fails or a text that cannot be made keeps the old library whole.
+    return ReplaceAssetFile(*this, GetPath(), MakeDocumentText(m_Materials));
 }
 
 bool TerrainMaterialLibraryAsset::Load()
@@ -287,6 +285,8 @@ bool TerrainMaterialLibraryAsset::Load()
         return false;
     }
     const bool ok = ParseFromText(text);
+    if (ok)
+        KeepSourceContent(text);
     SetState(ok ? AssetState::Loaded : AssetState::Failed);
     return ok;
 }
@@ -295,6 +295,8 @@ bool TerrainMaterialLibraryAsset::LoadFromData(std::span<const uint8> data)
 {
     const std::string text(reinterpret_cast<const char*>(data.data()), data.size());
     const bool ok = ParseFromText(text);
+    if (ok)
+        KeepSourceContent(text);
     SetState(ok ? AssetState::Loaded : AssetState::Failed);
     return ok;
 }
@@ -303,6 +305,19 @@ void TerrainMaterialLibraryAsset::Unload()
 {
     m_Materials.clear();
     SetState(AssetState::Unloaded);
+}
+
+bool TerrainMaterialLibraryAsset::ReloadFromData(std::span<const uint8> data)
+{
+    // Parsed aside, so the list is never empty while the state says Loaded.
+    TerrainMaterialLibraryAsset parsed(GetGUID(), GetPath());
+    const bool loaded = parsed.LoadFromData(data);
+    if (loaded)
+        KeepSourceContent({reinterpret_cast<const char*>(data.data()), data.size()});
+    SetState(loaded ? AssetState::Loaded : AssetState::Failed);
+    if (loaded)
+        m_Materials = std::move(parsed.m_Materials);
+    return loaded;
 }
 
 bool TerrainMaterialLibraryAsset::ParseFromText(const std::string& text)

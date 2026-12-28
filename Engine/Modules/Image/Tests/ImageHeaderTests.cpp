@@ -210,6 +210,19 @@ TEST(ImageHeader, TellsAWebpByItsRiffSignature)
               Image::ImageFileFormat::Other);
 }
 
+// A DDS container is recognized by its 4-byte "DDS " signature; truncated or mismatched
+// signatures report Other.
+TEST(ImageHeader, TellsADdsByItsSignature)
+{
+    EXPECT_EQ(Image::ReadImageFileFormat(AsBytes("DDS ")), Image::ImageFileFormat::Dds);
+    EXPECT_EQ(Image::ReadImageFileFormat(AsBytes(std::string("DDS \x7c\x00\x00\x00", 8))),
+              Image::ImageFileFormat::Dds);
+
+    EXPECT_EQ(Image::ReadImageFileFormat(AsBytes("DDS")), Image::ImageFileFormat::Other);
+    EXPECT_EQ(Image::ReadImageFileFormat(AsBytes(std::string("DDS\x00", 4))), Image::ImageFileFormat::Other);
+    EXPECT_EQ(Image::ReadImageFileFormat(AsBytes("dds ")), Image::ImageFileFormat::Other);
+}
+
 // A header whose signature is not its format's is not an image.
 TEST(ImageHeader, RefusesBytesWithAWrongSignature)
 {

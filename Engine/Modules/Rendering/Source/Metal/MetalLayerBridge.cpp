@@ -31,6 +31,12 @@ void SendVoidBool(ObjcId receiver, const char* selector, bool value)
     reinterpret_cast<Fn>(objc_msgSend)(receiver, sel_registerName(selector), value ? YES : NO);
 }
 
+bool SendBool(ObjcId receiver, const char* selector)
+{
+    using Fn = BOOL (*)(ObjcId, SEL);
+    return reinterpret_cast<Fn>(objc_msgSend)(receiver, sel_registerName(selector)) != NO;
+}
+
 void SendVoidId(ObjcId receiver, const char* selector, ObjcId value)
 {
     using Fn = void (*)(ObjcId, SEL, ObjcId);
@@ -105,6 +111,11 @@ void SetLayerDisplaySyncEnabled(CA::MetalLayer* layer, bool enabled)
     {
         SendVoidBool(reinterpret_cast<ObjcId>(layer), "setDisplaySyncEnabled:", enabled);
     }
+}
+
+bool IsLayerDisplaySyncEnabled(CA::MetalLayer* layer)
+{
+    return layer != nullptr && SendBool(reinterpret_cast<ObjcId>(layer), "displaySyncEnabled");
 }
 
 void SetLayerMaximumDrawableCount(CA::MetalLayer* layer, unsigned long count)

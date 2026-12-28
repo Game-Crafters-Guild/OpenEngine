@@ -34,7 +34,7 @@ CoreBridge holds one managed `EngineInstanceContext` per process: the binding to
 
 Engine is a shared library: the host executable, `GameEngine.Native`, and the managed runtime's callbacks all see the one `EngineCore` singleton. Whoever calls `EngineCore::Initialize` first owns its lifecycle.
 
-- **Native host (Editor, Player, native test harnesses):** the host initializes the engine itself. From its first `Initialize` on, the ABI never starts the engine: not while that `Initialize` runs on another thread, not after `Shutdown`, not after a failed run. An export that needs the engine then fails with `GE_Result_Fail` on the main ABI. The bootstrap answers `GE_Result_NotInitialized`, which only the Animator and Timeline exports pass through.
+- **Native host (Editor, Player, native test harnesses):** the host initializes the engine itself. From its first `Initialize` on, the ABI never starts the engine: not while that `Initialize` runs on another thread, not after `Shutdown`, not after a failed run. An export that needs the engine then fails with `GE_Result_Fail` on the main ABI. The bootstrap answers `GE_Result_NotInitialized`, which only the Animator, Timeline and content file (`ContentFileABI.h`) exports pass through.
 - **Standalone (managed code loading `GameEngine.Native` without a native host, such as `dotnet test`):** nobody has initialized the engine when the first ABI call arrives, so `DllBootstrap::EnsureEngineInitialized()` initializes it, configured from `GE_NATIVE_DIR` and `GE_SetHostScriptsConfig()`. Concurrent first callers wait for that `Initialize`.
 
 `GE_SetHostScriptsConfig(const GE_HostScriptsConfig* config)` sets the scripting flags for the standalone engine. `DllBootstrap::EnsureEngineInitialized()` is the internal helper every engine-dependent export calls first. The implementation is in `Engine/Source/Scripting/DllEngineBootstrap.h`.
@@ -77,7 +77,7 @@ GE_InvokeByToken(domain, token, &rc);
 
 Managed code registers callbacks for both during CoreBridge initialization, and lazily through `EnsureManagedCallbacksRegistered`. If the callbacks are absent, native code resolves the CoreBridge unmanaged entry points through `CoreCLRHost` and calls them directly. The managed side is `HotReloadManager.QueryExportInDomain` and `HotReloadManager.InvokeByToken`.
 
-`GE_ScriptsDomainUnload(domain)` calls the managed `UnloadDomain` (through the `GE_CB_UnloadDomain` callback, else `CoreCLRHost`) and removes the domain from the live set. After unload, `GE_InvokeByToken` for that domain returns `GE_Result_Fail` and leaves `outResult` untouched. A swap does not mark a domain live. Only creation does.
+`GE_ScriptsDomainUnload(domain)` calls the managed `UnloadDomain` (through the `GE_CB_UnloadDomain` callback, else `CoreCLRHost`) and removes the domain from the live set. After unload, `GE_InvokeByToken` for that domain returns `GE_Result_Fail` and leaves `outResult` untouched, and `GE_QueryExport` fails. A swap does not mark a domain live. Only creation does.
 
 ## Managed callbacks
 
@@ -135,7 +135,7 @@ binding.Log?.Invoke((int)GE_LogLevel.Info, (nint)pUtf8, (uint)len);
 The native library exposes a bootstrap entry that returns a typed table of function pointers:
 
 - `GE_GetInterface(uint32_t abiVersion, const void** outTable, uint32_t* outSizeBytes)`; an incompatible version returns `GE_Result_Fail` and a null table.
-- The ABI version is `(major << 16) | minor` (`GE_ABI_VERSION_ENCODE`). `GE_ScriptingGetAbiVersion` reports it, and the current version is 4.1 (`GE_ABI_VERSION_CURRENT`).
+- The ABI version is `(major << 16) | minor` (`GE_ABI_VERSION_ENCODE`). `GE_ScriptingGetAbiVersion` reports it, and the current version is 4.3 (`GE_ABI_VERSION_CURRENT`).
 - The current table is `GE_Interface_v1`: `sizeBytes`, `abiVersion`, then `Log`, `RegisterManagedCallback`, `NotifyCompilationEvent`, `NotifyReloadEvent`, `GetManagedCallback`, `SubscribeDiagnostics`, `UnsubscribeDiagnostics`, `GetAssetCount`, `ScriptsDomainSwap`, `ScriptsDomainUnload`, `ECS_GetWorldHandle`, and `ECS_GetEntityCount`.
 
 Managed code loads the native library once by absolute path (`NativeLibrary.Load`), gets the bootstrap export (`NativeLibrary.GetExport`), requests the table for its ABI version, validates `sizeBytes`, and routes calls through the table. The table carries the ABI handshake that a direct `[DllImport]` call skips.
@@ -166,8 +166,8 @@ Some hot reload endpoints, such as `GE_ClearCompilerCache()` and `GE_GetCompiler
 
 ## Hot reload
 
-- **Preload** (off the main thread) creates the collectible context, loads the assembly from bytes or a stream, and precomputes the export indices (full and simple names to delegates).
-- **Swap** (main thread) flips to the preloaded context, publishes the prebuilt indices, and schedules the old context's cleanup on a background thread. When indices were not prebuilt, the swap builds them synchronously.
+- **Preload** (off the main thread) creates the collectible context, loads the assembly from bytes or a stream, and precomputes the export indices (full and simple names to methods). It runs no code of the new assembly.
+- **Swap** (main thread) flips to the preloaded context, publishes the prebuilt indices, runs the module initializers of the new assemblies, and schedules the old context's cleanup on a background thread. When indices were not prebuilt, the swap builds them synchronously.
 - `GE_GetHotReloadMetricsEx(lastCompileMs, lastSwapMs, totalCompiles, totalSwaps, totalUnloads)` returns the metrics of `GE_GetHotReloadMetrics` plus `totalUnloads`. When the extended managed endpoint is unavailable it reports the basic metrics with `totalUnloads = 0`. `GE_ResetHotReloadMetrics` resets every counter. The editor-only `GE_GetHotReloadEditorMetrics` and `GE_GetHotReloadEditorMetricsPacked64` report the first-invoke timing.
 
 ### Compile server transport

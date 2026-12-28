@@ -43,6 +43,7 @@ std::string_view ImageMediaType(std::span<const uint8_t> leading)
     case Image::ImageFileFormat::Jpeg: return "image/jpeg";
     case Image::ImageFileFormat::Gif: return "image/gif";
     case Image::ImageFileFormat::Webp:
+    case Image::ImageFileFormat::Dds:
     case Image::ImageFileFormat::Other: return {};
     }
     return {};
@@ -356,7 +357,7 @@ bool PromptFiles::SentAsBytes(const PromptFile& image, const ProviderCapabilitie
 std::string PromptFiles::ImageRefusal(const PromptFile& image, const ProviderCapabilities& connection)
 {
     if (!connection.SendsImages)
-        return "This connection cannot send images. Remove the images from the prompt, or choose a Claude connection.";
+        return "This provider cannot send images. Remove the images from the prompt, or choose a Claude provider.";
     if (!SentAsBytes(image, connection))
         return {};
     if (image.Bytes.size() > kMaxImageBytes)
@@ -386,7 +387,7 @@ std::string PromptFiles::FoldersSendRefusal(std::size_t folders, bool readsProje
     if (folders == 0 || readsProjectFiles)
         return {};
     const std::string remove = folders == 1 ? "Remove the folder" : "Remove the folders";
-    return "This connection cannot read project files, so the assistant cannot open a folder. " + remove +
+    return "This provider cannot read project files, so the assistant cannot open a folder. " + remove +
            " from the prompt, or choose Codex (Subscription).";
 }
 

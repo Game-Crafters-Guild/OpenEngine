@@ -2,6 +2,10 @@
 
 #include "Providers/ApiKeyStore.h"
 
+#include "JobSystem/WorkStealingThreadPool.h"
+
+#include <atomic>
+#include <future>
 #include <memory>
 #include <optional>
 #include <string>
@@ -21,8 +25,11 @@ struct FakeApiKeyStore
         Platform::SecretStoreStatus Refuse = Platform::SecretStoreStatus::Done;
         int Reads = 0;
         std::string LastName;
-        // The thread of the last Store or Delete call.
+        // The thread of the last Store or Delete call, and the job it ran in (null outside a job).
         std::thread::id WriteThread;
+        std::atomic<const char*> WriteJob{nullptr};
+        // When set before a save, Store waits for it, so a test can act while a write runs.
+        std::shared_future<void> WriteGate;
     };
 
     std::shared_ptr<State> Data = std::make_shared<State>();
@@ -32,8 +39,11 @@ struct FakeApiKeyStore
         ApiKeyStore::Backend backend;
         backend.StoreName = std::move(storeName);
         backend.Store = [data = Data](std::string_view name, std::string_view value) {
+            if (data->WriteGate.valid())
+                data->WriteGate.wait();
             data->LastName = std::string(name);
             data->WriteThread = std::this_thread::get_id();
+            data->WriteJob = JobSystem::WorkStealingThreadPool::GetCurrentJobForTests();
             if (data->Refuse != Platform::SecretStoreStatus::Done)
                 return data->Refuse;
             data->Saved = std::string(value);
@@ -51,6 +61,7 @@ struct FakeApiKeyStore
         backend.Delete = [data = Data](std::string_view name) {
             data->LastName = std::string(name);
             data->WriteThread = std::this_thread::get_id();
+            data->WriteJob = JobSystem::WorkStealingThreadPool::GetCurrentJobForTests();
             if (data->Refuse != Platform::SecretStoreStatus::Done)
                 return data->Refuse;
             if (!data->Saved)

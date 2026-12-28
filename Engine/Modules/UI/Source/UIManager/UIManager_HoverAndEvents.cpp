@@ -7,9 +7,9 @@
 #include "UI/Controls/ScrollView.h"
 #include "UI/Interaction/DragDrop/DragDropManager.h"
 #include "UI/Interaction/DragDrop/DragDropOverlay.h"
+#include "UI/HandlerFaultGuard.h"
 #include "UI/Interaction/DismissablePopup.h"
 #include "UI/Interaction/TooltipOverlay.h"
-#include "UI/Parsers/CSSParser.h"
 #include "UI/TransitionEngine.h"
 #include "UI/UIEvents.h"
 #include "UI/UITransform.h"
@@ -163,6 +163,13 @@ UIElement* GatePointerTargetToOpenPopups(const std::vector<DismissablePopup*>& r
             return candidate;
     }
     return anyOpen ? nullptr : candidate;
+}
+
+// A press at `pressTarget` lands inside the live popup `popupRoot` of `popup`, or inside a sibling
+// surface of the same popup. A press with no target lands inside none.
+bool PressLandsInsidePopup(const DismissablePopup& popup, const UIElement* popupRoot, const UIElement* pressTarget)
+{
+    return pressTarget && (IsDescendantOf(pressTarget, popupRoot) || popup.PressWithinPopupGroup(pressTarget));
 }
 
 // Walks `element` and its subtree in paint order and sets `walk.Topmost` at each hit.
@@ -333,7 +340,6 @@ void UIManager::CaptureMouse(UIElement* element)
     }
 
     m_MouseCaptured = true;
-    m_CaptureElement = element;
     m_CaptureInstanceId = element->GetInstanceId();
     // The id names the holder for GetCaptureId. A capture follows its instance only, never an id.
     m_CaptureId = EnsureElementId(element);
@@ -345,10 +351,9 @@ void UIManager::CaptureMouse(UIElement* element)
 
 void UIManager::ReleaseMouseCapture()
 {
-    if (!m_MouseCaptured && m_CaptureId.empty() && !m_CaptureElement)
+    if (!m_MouseCaptured && m_CaptureId.empty() && m_CaptureInstanceId == 0)
         return;
     m_MouseCaptured = false;
-    m_CaptureElement = nullptr;
     m_CaptureInstanceId = 0;
     m_CaptureId.clear();
     // Retarget hover to whatever is under the pointer now, even if the pointer
@@ -423,11 +428,37 @@ std::string HoverTraceName(UIElement* el)
         return id;
     return UIAttributeAccess::GetDebugTypeName(*el) + "#" + std::to_string(el->GetInstanceId());
 }
+
+// A dismissal runs the popup's own close code, and a dialog's cancel callback with it. The popup can
+// be gone when that code throws, so the report names its class, not its element.
+void DismissPopupGuarded(DismissablePopup& popup)
+{
+    UI::InvokeHandlerGuarded(UI::HandlerSite{.Boundary = "popup dismissal", .Type = &typeid(popup)},
+                             [&popup] { popup.DismissPopup(); });
+}
 } // namespace
+
+bool UIManager::PressLandsOutsideOpenPopups(const UIElement* pressTarget) const
+{
+    UIElement* root = m_Root.get();
+    bool anyOpen = false;
+    for (DismissablePopup* popup : m_DismissablePopupRegistry)
+    {
+        UIElement* popupRoot = LivePopupRoot(popup, root);
+        if (!popupRoot)
+            continue;
+        if (PressLandsInsidePopup(*popup, popupRoot, pressTarget))
+            return false;
+        anyOpen = true;
+    }
+    return anyOpen;
+}
 
 bool UIManager::DismissPopupsForOutsidePress(UIElement* pressTarget)
 {
     UIElement* root = m_Root.get();
+    // Decided before any popup closes, by the rule a press query reads (RoutePointerPress).
+    const bool consumePress = PressLandsOutsideOpenPopups(pressTarget);
 
     // Every open popup the press landed outside of closes; one that contains
     // the press survives. Applying the test per popup is what makes nesting
@@ -443,8 +474,7 @@ bool UIManager::DismissPopupsForOutsidePress(UIElement* pressTarget)
         UIElement* popupRoot = LivePopupRoot(popup, root);
         if (!popupRoot)
             continue;
-        if (pressTarget && (IsDescendantOf(pressTarget, popupRoot) ||
-                            popup->PressWithinPopupGroup(pressTarget)))
+        if (PressLandsInsidePopup(*popup, popupRoot, pressTarget))
         {
             pressInsideSurvivor = true;
             continue;
@@ -467,14 +497,11 @@ bool UIManager::DismissPopupsForOutsidePress(UIElement* pressTarget)
                       popup) == m_DismissablePopupRegistry.end())
             continue;
         if (popup->IsPopupOpen())
-            popup->DismissPopup();
+            DismissPopupGuarded(*popup);
     }
-    // The return drives the caller's consume-the-press behavior. A press that
-    // landed inside a still-open popup keeps flowing to its target even when
-    // it dismissed a sibling layer (clicking a menu's search field with a
-    // submenu open must close the submenu AND focus the field in one click);
-    // only a press inside no surviving popup is swallowed.
-    return !toDismiss.empty() && !pressInsideSurvivor;
+    // The return is PressLandsOutsideOpenPopups before any popup closed. The press router does not
+    // read it: RoutePointerPress gives the router the same answer.
+    return consumePress;
 }
 
 bool UIManager::DismissTopmostPopup()
@@ -486,7 +513,7 @@ bool UIManager::DismissTopmostPopup()
     {
         if (!LivePopupRoot(*it, root))
             continue;
-        (*it)->DismissPopup();
+        DismissPopupGuarded(**it);
         return true;
     }
     return false;
@@ -633,27 +660,16 @@ bool UIManager::MarkHoverTransitionDirty(UIElement* prevHover, UIElement* newHov
     // tearing the hover paint across two frames.
     constexpr int kMaxInPlaceReResolves = 12;
     int reResolveBudget = gated ? kMaxInPlaceReResolves : std::numeric_limits<int>::max();
-    // Cascade-memoization Phase 5: when the rule cache is the primary
-    // cascade path, m_MatchedPseudoStates reflects which dynamic pseudo
-    // classes appear in any rule that COULD match an element (structural
-    // matches independent of state). Skip MarkDirty for elements with no
-    // HoverRules bit — no rule references :hover for them, so the
-    // transition can't change their style. Recursion still walks the
-    // subtree because descendants may have the bit even when an ancestor
-    // doesn't.
-    //
-    // Without the cache, m_MatchedPseudoStates only captures rules
-    // currently matching, which is unsound (an element with
-    // `.foo:hover` would have HoverRules=0 when not hovered, then the
-    // hover-to-hovered transition would be wrongly skipped). So narrowing
-    // is gated on cache being enabled.
-    const bool narrow = UIParsing::CSSParser::IsRuleCacheEnabled();
+    // m_MatchedPseudoStates holds the dynamic pseudo classes of any rule
+    // that COULD match an element (structural matches independent of
+    // state). Skip MarkDirty for elements with no HoverRules bit — no rule
+    // references :hover for them, so the transition can't change their
+    // style. Recursion still walks the subtree because descendants may have
+    // the bit even when an ancestor doesn't.
     int traceMarked = 0;
     int traceNarrowSkipped = 0;
-    auto shouldMarkHover = [narrow, &traceNarrowSkipped](UIElement* el) -> bool
+    auto shouldMarkHover = [&traceNarrowSkipped](UIElement* el) -> bool
     {
-        if (!narrow)
-            return true;
         const bool has = el->HasPseudoStateRules(UIElement::HoverRules);
         if (!has)
             ++traceNarrowSkipped;
@@ -776,7 +792,7 @@ bool UIManager::PreProcessPointerState(bool runInteractive)
 
     UIElement* prevHover = m_Hovered;
     UIElement* newHover =
-        m_MouseCaptured ? m_CaptureElement : FindPointerTargetAt(m_MouseX, m_MouseY);
+        m_MouseCaptured ? ResolveCaptureHolder() : FindPointerTargetAt(m_MouseX, m_MouseY);
     CaptureAncestorChainIds(prevHover, m_HoverEventDiffBaseChain);
     m_HoverPrePassRan = true;
     m_Hovered = newHover;
@@ -833,7 +849,7 @@ UIManager::PointerFrameResult UIManager::TryPointerOnlyFrame(unsigned dirtyNow, 
     // bubbles through that element's ancestors, and no layout work is needed.
     const bool capturedPointerMove = m_MouseCaptured;
     const uint64_t captureInstanceBefore = m_CaptureInstanceId;
-    UIElement* capturedTarget = capturedPointerMove ? m_CaptureElement : nullptr;
+    UIElement* capturedTarget = capturedPointerMove ? ResolveCaptureHolder() : nullptr;
     if (capturedPointerMove && !capturedTarget)
         return PointerFrameResult::NotApplicable;
     // A keystroke already ran its handlers this frame; whatever they marked
@@ -948,7 +964,7 @@ UIManager::PointerFrameResult UIManager::TryPointerOnlyFrame(unsigned dirtyNow, 
         for (UIElement* el : entered)
             if (el)
                 DispatchBubbleEvent(el, kEventMouseEnter, 0, /*bubble=*/false, treeMutated, treeGenBefore);
-        UIElement* moveTarget = capturedPointerMove ? capturedTarget : m_Hovered;
+        UIElement* moveTarget = capturedPointerMove ? ResolveCaptureHolder() : GetHoveredElement();
         if (moveTarget)
             DispatchBubbleEvent(moveTarget, kEventMouseMove, 0, /*bubble=*/true, treeMutated, treeGenBefore);
 
@@ -1041,7 +1057,7 @@ void UIManager::ProcessHoverChain(UpdateContext& ctx)
     // position past the left or top edge of the surface.
     UIElement* newHover = nullptr;
     if (m_MouseCaptured)
-        newHover = m_CaptureElement;
+        newHover = ResolveCaptureHolder();
     else if (IsMousePositionKnown())
         newHover = FindPointerTargetAt(m_MouseX, m_MouseY);
 
@@ -1131,15 +1147,12 @@ void UIManager::MarkPseudoStateScope(UIElement* el,
     if (info.AffectsLayout)
         flags |= UIElement::LayoutDirty;
 
-    // Cascade-memoization: when the rule cache drives the cascade,
     // m_MatchedPseudoStates records which pseudo-classes any rule that could
     // match the element references. An element with none of narrowBits set has
     // no rule whose match flips on this transition, so its mark is a safe skip.
-    // Without the cache the predicate degenerates to "always mark".
-    const bool narrow = UIParsing::CSSParser::IsRuleCacheEnabled();
-    auto shouldMark = [narrow, narrowBits](UIElement* e) -> bool
+    auto shouldMark = [narrowBits](UIElement* e) -> bool
     {
-        return !narrow || (e->m_MatchedPseudoStates & narrowBits) != 0;
+        return (e->m_MatchedPseudoStates & narrowBits) != 0;
     };
 
     auto markSubtree = [&](UIElement* rootToMark)
@@ -1267,9 +1280,7 @@ void UIManager::DispatchEvents(UpdateContext& ctx)
             // dispatched this frame's mouse move before escalating here.
             if (!m_PointerMoveDispatchedThisFrame)
             {
-                UIElement* tgt = m_MouseCaptured ? m_CaptureElement : nullptr;
-                if (!tgt)
-                    tgt = m_Hovered;
+                UIElement* tgt = m_MouseCaptured ? ResolveCaptureHolder() : GetHoveredElement();
                 if (tgt)
                 {
                     DispatchBubbleEvent(tgt, kEventMouseMove, 0, /*bubble=*/true, ctx.treeMutatedDuringEvents, ctx.treeGenBeforeEvents);
@@ -1297,8 +1308,8 @@ void UIManager::DispatchEvents(UpdateContext& ctx)
         };
 
         // The narrow bit-mask each transition passes to MarkPseudoStateScope:
-        // an element no rule matches for these pseudos can't change on the
-        // transition and is skipped when the rule cache drives the cascade.
+        // an element with no cached rule that names these pseudos can't change on
+        // the transition and is skipped.
         constexpr std::uint16_t kFocusBits =
             UIElement::FocusRules | UIElement::FocusVisibleRules | UIElement::FocusWithinRules;
         constexpr std::uint16_t kFocusVisibleBits =
@@ -1411,49 +1422,49 @@ void UIManager::ReleaseFocusInDoomedSubtree(const UIElement* doomedRoot)
 // Tab focus order construction
 // ---------------------------------------------------------------------------
 
+namespace
+{
+struct FocusCandidate
+{
+    const UIElement* element;
+    int tabIndex;
+    size_t domOrder;
+};
+
+// Skip the entire subtree of a disabled control or an element with display: none.
+void CollectFocusCandidates(UIElement* element, size_t& domOrder, std::pmr::vector<FocusCandidate>& candidates,
+                            const auto& ensureId)
+{
+    if (!element)
+        return;
+    const ResolvedStyle& style = element->GetResolvedStyle();
+    if (style.Layout.DisplayMode == DisplayMode::None || !element->IsEnabled())
+        return;
+
+    if (style.Visual.Visible && element->IsFocusable() && element->GetTabIndex() >= 0)
+    {
+        if (element->GetId().empty())
+            ensureId(element);
+        candidates.push_back({element, element->GetTabIndex(), domOrder});
+    }
+    ++domOrder;
+    for (const auto& child : element->GetChildren())
+        CollectFocusCandidates(child.get(), domOrder, candidates, ensureId);
+    if (UIElement* target = element->GetMountTarget())
+        CollectFocusCandidates(target, domOrder, candidates, ensureId);
+}
+} // namespace
+
 void UIManager::BuildFocusOrder(UpdateContext& /*ctx*/)
 {
-    m_FocusOrder.clear();
-
-    struct FocusCandidate
-    {
-        std::string id;
-        int tabIndex;
-        size_t domOrder;
-    };
-
     Memory::ScratchScope scratch;
     std::pmr::vector<FocusCandidate> focusCandidates{&scratch.Resource()};
-
-    // DFS tree walk gathering focusable elements. Skips display:none and
-    // disabled subtrees: neither participates in focus, and a disabled
-    // container disables what it contains.
     size_t domOrder = 0;
-    std::function<void(UIElement*)> visit = [&](UIElement* el) {
-        if (!el)
-            return;
-        const ResolvedStyle& rs = el->GetResolvedStyle();
-        if (rs.Layout.DisplayMode == DisplayMode::None)
-            return;  // entire subtree excluded
-        if (!el->IsEnabled())
-            return;  // entire subtree excluded
-        if (rs.Visual.Visible && el->IsFocusable()
-            && el->GetTabIndex() >= 0)
-        {
-            std::string id = el->GetId();
-            if (id.empty())
-                id = EnsureElementId(el);
-            focusCandidates.push_back({id, el->GetTabIndex(), domOrder});
-        }
-        ++domOrder;
-        for (auto& ch : el->GetChildren())
-            visit(ch.get());
-        if (UIElement* tgt = el->GetMountTarget())
-            visit(tgt);
-    };
-    visit(GetRootElement());
+    CollectFocusCandidates(GetRootElement(), domOrder, focusCandidates,
+                           [this](UIElement* element) { EnsureElementId(element); });
 
-    std::stable_sort(focusCandidates.begin(), focusCandidates.end(),
+    // domOrder already breaks every tie in traversal order.
+    std::sort(focusCandidates.begin(), focusCandidates.end(),
         [](const FocusCandidate& a, const FocusCandidate& b)
         {
             const auto rankA = (a.tabIndex > 0) ? 0 : 1;
@@ -1463,8 +1474,10 @@ void UIManager::BuildFocusOrder(UpdateContext& /*ctx*/)
             return a.domOrder < b.domOrder;
         });
 
-    for (const auto& c : focusCandidates)
-        m_FocusOrder.push_back(c.id);
+    // Keep the string buffers for long IDs across rebuilds. Only the walk borrows elements.
+    m_FocusOrder.resize(focusCandidates.size());
+    for (size_t i = 0; i < focusCandidates.size(); ++i)
+        m_FocusOrder[i] = focusCandidates[i].element->GetId();
 }
 
 // ---------------------------------------------------------------------------

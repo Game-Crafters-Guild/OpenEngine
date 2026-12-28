@@ -101,6 +101,7 @@ constexpr RecordedDial<float32> kRecordedFloatDials[] = {
     {&Components::TerrainGrass::RootFadeEnd, "rootFadeEnd"},
     {&Components::TerrainGrass::GroundingStrength, "groundingStrength"},
     {&Components::TerrainGrass::GroundTintHeight, "groundTintHeight"},
+    {&Components::TerrainGrass::LightBlendHeight, "lightBlendHeight"},
     {&Components::TerrainGrass::CanopyShade, "canopyShade"},
     {&Components::TerrainGrass::Translucency, "translucency"},
 };
@@ -181,6 +182,16 @@ TEST(TerrainGrassPresetRow, TheListIsTheFourPresetsEachWithAPicture)
     }
     row.Presets->SetSelectedIndexWithoutNotify(4);
     EXPECT_EQ(row.Presets->GetSelectedIndex(), -1) << "the list offers only the four presets";
+}
+
+TEST(TerrainGrassPresetRow, PickingStylizedAndUndoingRestoresTheLightingHeight)
+{
+    GrassRow row;
+    ASSERT_NE(row.Presets, nullptr);
+    row.Presets->SetSelectedIndex(3);
+    EXPECT_FLOAT_EQ(row.Grass().LightBlendHeight, 1.0f);
+    row.Undo.Undo();
+    EXPECT_FLOAT_EQ(row.Grass().LightBlendHeight, 0.75f);
 }
 
 // A dial moved away from the preset shows Custom as the field's state, with nothing selected in the list.

@@ -184,24 +184,12 @@ MarkupECS::MarkupRegionGround BuildRegionGround(ECS::World& world, ECS::EntityHa
 
 float32 ResolveMarkupSeaLevel(ECS::World& world)
 {
-    bool found = false;
+    const ECS::EntityHandle sea = Ocean::FindSea(world);
+    if (sea.IsValid())
+        return Ocean::ResolveOceanSeaLevel(*world.GetComponent<Components::OceanSurface>(sea),
+                                           world.GetComponent<Components::Transform>(sea),
+                                           world.GetComponent<Components::WorldTransform>(sea));
     float32 seaLevel = Components::kNoTerrainSeaLevel;
-    if (Ocean::HasOceanWater(world))
-    {
-        world
-            .Query<ECS::Read<Components::OceanSurface>, ECS::Optional<Components::Transform>,
-                   ECS::Optional<Components::WorldTransform>>()
-            .Each([&found, &seaLevel](ECS::EntityHandle, const Components::OceanSurface& ocean,
-                                      const Components::Transform* transform,
-                                      const Components::WorldTransform* worldTransform) {
-                if (found)
-                    return;
-                found = true;
-                seaLevel = Ocean::ResolveOceanSeaLevel(ocean, transform, worldTransform);
-            });
-    }
-    if (found)
-        return seaLevel;
     world.Query<ECS::Read<Components::Terrain>>().Each([&seaLevel](ECS::EntityHandle, const Components::Terrain& terrain) {
         seaLevel = std::max(seaLevel, terrain.SeaLevel);
     });

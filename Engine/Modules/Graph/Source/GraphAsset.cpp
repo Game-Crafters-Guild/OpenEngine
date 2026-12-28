@@ -1,6 +1,8 @@
 #include "Graph/GraphAsset.h"
 
+#include "FileSystem/FileSystem.h"
 #include "FileSystem/SharedFileRead.h"
+#include "Types/PathUtils.h"
 
 #include "Graph/GraphGlslAuthoring.h"
 #include "Graph/SgGraphModelBridge.h"
@@ -10,9 +12,9 @@
 #include "Rendering/ShaderGraph/SgNodeReflector.h"
 #include "Rendering/ShaderGraph/SgTagParser.h"
 
-#include <fstream>
-#include <iterator>
+#include <optional>
 #include <string>
+#include <utility>
 
 namespace GameEngine
 {
@@ -25,7 +27,7 @@ GraphAsset::GraphAsset(const GUID& guid, const std::filesystem::path& path)
 bool GraphAsset::Load()
 {
     const std::filesystem::path path = GetPath();
-    if (path.extension() == ".glsl")
+    if (LowerCaseExtension(path) == ".glsl")
     {
         const auto parsed = ShaderGraph::ParseShaderGraphFile(path);
         if (ShaderGraph::IsShaderGraphSource(parsed.TagBlock))
@@ -95,11 +97,12 @@ std::string SerializeMaterialGraphGlsl(const Graph::Model& model, const std::str
     return serialized;
 }
 
-bool SaveGraphToPath(const Graph::Model& model, const std::filesystem::path& path)
+std::optional<std::string> SaveGraphToPath(const Graph::Model& model, const std::filesystem::path& path,
+                                           std::string* reason)
 {
-    if (model.KindId == Graph::kKindIdMaterial && path.extension() == ".glsl")
+    if (model.KindId == Graph::kKindIdMaterial && LowerCaseExtension(path) == ".glsl")
     {
-        const std::string graphName = path.stem().string();
+        const std::string graphName = PathToNativeUtf8(path.stem());
         // `<stem>_built.glsl` is the derived surface the material pipeline consumes:
         // tags plus body only, no authoring fence to re-parse.
         if (graphName.ends_with("_built"))
@@ -109,34 +112,26 @@ bool SaveGraphToPath(const Graph::Model& model, const std::filesystem::path& pat
             const auto& library = ShaderGraph::GetSharedNodeLibraryIndex(projectNodesRoot);
             const ShaderGraph::SgCompileResult compiled =
                 ShaderGraph::SgGraphCompiler::Compile(doc, library);
-            return ShaderGraph::SaveGraphFile(path, doc,
-                                              compiled.Success ? compiled.Body : std::string{});
+            std::string surface =
+                ShaderGraph::SerializeGraphFileText(doc, compiled.Success ? compiled.Body : std::string{});
+            if (!ShaderGraph::WriteGraphFileTextIfChanged(path, surface, reason))
+                return std::nullopt;
+            return surface;
         }
 
-        const std::string serialized = SerializeMaterialGraphGlsl(model, graphName);
-        {
-            std::ifstream in(path);
-            if (in)
-            {
-                const std::string existing((std::istreambuf_iterator<char>(in)),
-                                           std::istreambuf_iterator<char>());
-                if (existing == serialized)
-                    return true;
-            }
-        }
-        std::ofstream out(path);
-        if (!out.is_open())
-            return false;
-        out << serialized;
-        return true;
+        std::string serialized = SerializeMaterialGraphGlsl(model, graphName);
+        String existing;
+        if (!(ReadFileTextShared(path, existing) && existing == serialized) &&
+            !FileSystem::ReplaceFileContents(path, serialized, reason))
+            return std::nullopt;
+        return serialized;
     }
 
-    std::string json = Graph::ToJson(model);
-    std::ofstream out(path);
-    if (!out.is_open())
-        return false;
-    out << json;
-    return true;
+    // A new file takes the place of the old one, so a write that fails keeps the old graph whole.
+    std::string text = Graph::ToJson(model);
+    if (!FileSystem::ReplaceFileContents(path, text, reason))
+        return std::nullopt;
+    return text;
 }
 
 } // namespace GameEngine

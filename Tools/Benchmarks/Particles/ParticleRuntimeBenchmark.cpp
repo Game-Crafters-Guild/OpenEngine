@@ -1,23 +1,29 @@
 // Diagnostic executable, not a test: CPU time of the particle runtime per frame for a fixed stack
-// at several particle counts and emitter splits. Numbers mean something only from a Release build
-// on a quiet machine; the unit suites carry no timing thresholds.
+// at several particle counts and emitter splits, without noise and with each noise field, and for each force
+// alone. Numbers mean something only from a Release build on a quiet machine; the unit suites carry no timing
+// thresholds.
 
 #include "Particles/CompiledParticleStack.h"
 #include "Particles/ParticleRuntime.h"
 #include "Particles/ParticleStack/ParticleStackDocument.h"
 #include "Particles/Processors/ParticleAccelerationProcessor.h"
+#include "Particles/Processors/ParticleAttractProcessor.h"
 #include "Particles/Processors/ParticleCollisionProcessor.h"
 #include "Particles/Processors/ParticleDragProcessor.h"
 #include "Particles/Processors/ParticleEmitRateProcessor.h"
 #include "Particles/Processors/ParticleNoiseProcessor.h"
+#include "Particles/Processors/ParticleOrbitProcessor.h"
 #include "Particles/Processors/ParticlePropertyProcessor.h"
 #include "Particles/Processors/ParticleShapeProcessor.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace GameEngine;
@@ -47,9 +53,8 @@ ParticleProcessorInstance Processor(const ParticleProcessorDescriptor& descripto
     return processor;
 }
 
-// A steady population of `particles` per emitter: emission from a sphere, a random upward
-// velocity, gravity, drag, noise, size and alpha over life, and a ground plane.
-StackDocument BenchmarkStack(uint32 particles)
+// A steady population of `particles` per emitter: emission from a sphere with a random upward velocity.
+StackDocument PopulationStack(uint32 particles)
 {
     StackDocument document;
     document.Lifetime = kLifetime;
@@ -63,9 +68,18 @@ StackDocument BenchmarkStack(uint32 particles)
     velocity.Value[1] = {4.0f, 6.0f};
     velocity.Value[2] = {-1.0f, 1.0f};
     Append(document, Processor(ParticlePropertyProcessor(), velocity, ParticleStage::Birth));
+    return document;
+}
+
+// The steady population under gravity, drag and `noise` if there is one, with size and alpha over life and a ground
+// plane.
+StackDocument RichStack(uint32 particles, const std::optional<ParticleNoiseParameters>& noise)
+{
+    auto document = PopulationStack(particles);
     Append(document, Processor(ParticleAccelerationProcessor(), ParticleAccelerationParameters{}, ParticleStage::Update));
     Append(document, Processor(ParticleDragProcessor(), ParticleDragParameters{.Drag = 0.3f}, ParticleStage::Update));
-    Append(document, Processor(ParticleNoiseProcessor(), ParticleNoiseParameters{.Strength = 0.5f}, ParticleStage::Update));
+    if (noise)
+        Append(document, Processor(ParticleNoiseProcessor(), *noise, ParticleStage::Update));
     ParticlePropertyParameters size{.Target = ParticleAttribute::Size, .Operation = ParticleOperation::Multiply};
     size.Value[0] = ParticleValue::MakeCurve({{0.0f, 0.5f}, {1.0f, 2.0f}});
     Append(document, Processor(ParticlePropertyProcessor(), size, ParticleStage::Update));
@@ -77,10 +91,22 @@ StackDocument BenchmarkStack(uint32 particles)
     return document;
 }
 
+// The steady population under one force.
+StackDocument ForceStack(uint32 particles, ParticleProcessorInstance force)
+{
+    auto document = PopulationStack(particles);
+    Append(document, std::move(force));
+    return document;
+}
+
 void AdvanceAll(std::vector<ParticleRuntime>& runtimes)
 {
+    ParticleTargetInput target{.IsSet = true};
+    target.Transform[3] = {3.0f, 2.0f, 0.0f, 1.0f};
+    const std::array targets{target};
     ParticleSimulationInput input;
     input.FixedFps = 60;
+    input.Targets = targets;
     for (uint32 index = 0; index < runtimes.size(); ++index)
     {
         input.Seed = index + 1;
@@ -94,15 +120,14 @@ double Percentile(std::vector<double> samples, double fraction)
     return samples[static_cast<size_t>(fraction * static_cast<double>(samples.size() - 1))];
 }
 
-void Measure(uint32 emitters, uint32 particlesPerEmitter)
+void Measure(const char* name, const StackDocument& document, uint32 emitters, uint32 particlesPerEmitter)
 {
     using Clock = std::chrono::steady_clock;
     std::vector<StackDiagnostic> diagnostics;
-    const auto stack =
-        CompileParticleStack(std::make_shared<const StackDocument>(BenchmarkStack(particlesPerEmitter)), diagnostics);
+    const auto stack = CompileParticleStack(std::make_shared<const StackDocument>(document), diagnostics);
     if (!stack)
     {
-        std::printf("stack failed to compile: %s\n", diagnostics.empty() ? "" : diagnostics.front().Message.c_str());
+        std::printf("stack %s failed to compile: %s\n", name, diagnostics.empty() ? "" : diagnostics.front().Message.c_str());
         return;
     }
     std::vector<ParticleRuntime> runtimes(emitters);
@@ -122,18 +147,41 @@ void Measure(uint32 emitters, uint32 particlesPerEmitter)
     for (const auto& runtime : runtimes)
         live += runtime.Count();
     const double median = Percentile(milliseconds, 0.5);
-    std::printf("emitters=%u particles_per_emitter=%u live=%u frame_ms_p50=%.4f frame_ms_p95=%.4f "
+    std::printf("stack=%s emitters=%u particles_per_emitter=%u live=%u frame_ms_p50=%.4f frame_ms_p95=%.4f "
                 "ms_per_10000_particles_p50=%.4f\n",
-                emitters, particlesPerEmitter, live, median, Percentile(milliseconds, 0.95),
+                name, emitters, particlesPerEmitter, live, median, Percentile(milliseconds, 0.95),
                 live > 0 ? median * 10000.0 / live : 0.0);
 }
 } // namespace
 
 int main()
 {
-    Measure(10, 1000);
-    Measure(100, 100);
-    Measure(3, 4096);
-    Measure(1000, 10);
+    const ParticleNoiseParameters analytic{.Strength = 0.5f};
+    const ParticleNoiseParameters gradient{
+        .Algorithm = ParticleNoiseAlgorithm::Gradient, .Octaves = 2, .Strength = 0.5f};
+    const std::pair<const char*, std::optional<ParticleNoiseParameters>> richStacks[] = {
+        {"rich_no_noise", std::nullopt}, {"rich_analytic_noise", analytic}, {"rich_gradient_noise_2_octaves", gradient}};
+    for (const auto& [name, noise] : richStacks)
+        for (const auto& [emitters, particles] : {std::pair{10u, 1000u}, {100u, 100u}, {3u, 4096u}, {1000u, 10u}})
+            Measure(name, RichStack(particles, noise), emitters, particles);
+
+    // Each force alone, in one full emitter and at 10,000 particles.
+    for (const auto& split : {std::pair{1u, 4096u}, {10u, 1000u}})
+    {
+        const auto measureForce = [&split](const char* name, const ParticleProcessorDescriptor& descriptor, const auto& parameters)
+        {
+            Measure(name, ForceStack(split.second, Processor(descriptor, parameters, ParticleStage::Update)), split.first,
+                    split.second);
+        };
+        Measure("no_force", PopulationStack(split.second), split.first, split.second);
+        measureForce("acceleration", ParticleAccelerationProcessor(), ParticleAccelerationParameters{});
+        measureForce("orbit", ParticleOrbitProcessor(), ParticleOrbitParameters{});
+        measureForce("attract", ParticleAttractProcessor(), ParticleAttractParameters{});
+        measureForce("attract_target_inverse_square", ParticleAttractProcessor(),
+                     ParticleAttractParameters{.Anchor = ParticleAnchor::Target1, .Falloff = ParticleFalloff::InverseSquare});
+        measureForce("attract_line", ParticleAttractProcessor(), ParticleAttractParameters{.Shape = ParticleAttractShape::Line});
+        measureForce("collision_sphere", ParticleCollisionProcessor(),
+                     ParticleCollisionParameters{.Source = ParticleCollisionSource::Sphere});
+    }
     return 0;
 }

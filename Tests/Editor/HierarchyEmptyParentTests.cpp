@@ -257,6 +257,9 @@ TEST_F(HierarchyEmptyParentTest, UndoRestoresTheHierarchyExactlyAndRedoReapplies
     std::vector<HierarchyRecord> original;
     for (const EntityHandle e : everyone)
         original.push_back(Record(e));
+    // The command first gives each row without a place the one that the Hierarchy shows. That is no edit, so it stays.
+    original.back().HasOrder = true;
+    original.back().Order = 20;
 
     EmptyParentResult created = Group({a, b, unordered});
     ASSERT_TRUE(created.NewParent.IsValid());

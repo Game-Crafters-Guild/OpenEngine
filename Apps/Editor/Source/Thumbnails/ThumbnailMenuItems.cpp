@@ -15,7 +15,7 @@ void RegisterThumbnailMenuItems(IThumbnailProvider& provider)
         {"Generate Thumbnails", 0, EditorIcons::kCamera,
          [&provider](const std::filesystem::path& folder) {
              provider.GenerateFolderThumbnails(folder);
-             return EditorDirectoryItemOutcome::NoFile();
+             return EditorMenuItemOutcome::NoFile();
          }});
 }
 

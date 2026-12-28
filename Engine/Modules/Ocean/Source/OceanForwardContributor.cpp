@@ -2,8 +2,10 @@
 #include "Ocean/OceanRenderFeature.h"
 #include "Ocean/OceanSurfaceMaterial.h"
 #include "Ocean/OceanTypes.h"
+#include "OceanRingMesh.h"
 #include "OceanSurfaceMaterialInternal.h"
 
+#include "Engine/Rendering/AntiAliasing.h"
 #include "Engine/Rendering/DrawBindings.h"
 #include "Engine/Rendering/IEnvironmentSource.h"
 #include "Engine/Rendering/ImageBasedLightingFeature.h"
@@ -110,16 +112,17 @@ bool OceanForwardContributor::EnsureFallbackCascade(::GameEngine::Rendering::IDe
 }
 
 Engine::Renderer::Material* OceanForwardContributor::EnsureMaterial(Rendering::MaterialKeyword passKeywords,
+                                                                    OceanSurfaceProgram program,
                                                                     bool compileOnWorker)
 {
-    const size_t index = OceanSurfacePassKeywordSetIndex(passKeywords);
+    const size_t index = OceanSurfaceRegistrationIndex(passKeywords, program);
     if (m_Materials[index])
         return m_Materials[index];
     if (m_MaterialInitAttempted[index])
         return nullptr;
     m_MaterialInitAttempted[index] = true;
 
-    const GUID& guid = OceanSurfaceMaterialGuid(passKeywords);
+    const GUID& guid = OceanSurfaceMaterialGuid(passKeywords, program);
     auto& registry = m_RenderServices.Materials().Registry();
     m_Materials[index] = registry.Find(guid);
     if (m_Materials[index])
@@ -130,21 +133,22 @@ Engine::Renderer::Material* OceanForwardContributor::EnsureMaterial(Rendering::M
         OceanSurfaceMaterialKeywords(Rendering::IsCompatShaderProfile()) | surfacePassKeywords;
     using CompileMode = Engine::Renderer::MaterialSystem::BaseCompileMode;
     m_Materials[index] = m_RenderServices.Materials().RegisterMaterialFromDocument(
-        guid, BuildOceanSurfaceMaterialDocument(), keywords,
+        guid, BuildOceanSurfaceMaterialDocument(program), keywords,
         compileOnWorker ? CompileMode::Async : CompileMode::Synchronous);
 
     const bool heightFog = Rendering::HasKeyword(surfacePassKeywords, Rendering::MaterialKeyword::HeightFog);
     const bool reflectionSlices =
         Rendering::HasKeyword(surfacePassKeywords, Rendering::MaterialKeyword::SSSRNormalRoughness);
+    const char* programName = program == OceanSurfaceProgram::Clipped ? "clipped " : "open ";
     if (!m_Materials[index])
     {
-        Logger::Log::Error("OceanForwardContributor: failed to register the {}{}material",
+        Logger::Log::Error("OceanForwardContributor: failed to register the {}{}{}material", programName,
                            heightFog ? "height fog " : "", reflectionSlices ? "reflection slices " : "");
         return nullptr;
     }
 
-    Logger::Log::Info("OceanForwardContributor: {}{}material registered; {}", heightFog ? "height fog " : "",
-                      reflectionSlices ? "reflection slices " : "",
+    Logger::Log::Info("OceanForwardContributor: {}{}{}material registered; {}", programName,
+                      heightFog ? "height fog " : "", reflectionSlices ? "reflection slices " : "",
                       compileOnWorker ? "its pipeline builds on a worker" : "its pipeline is built");
     return m_Materials[index];
 }
@@ -169,32 +173,34 @@ bool OceanForwardContributor::DrawsSurfaceInto(Rendering::ViewId viewId) const
     const auto rasterDepthViewId = m_Feature.GetRasterDepthCapture().GetCaptureViewId();
     if (rasterDepthViewId != 0 && viewId == rasterDepthViewId)
         return false;
-    return m_Feature.GetGridVB().IsValid() && m_Feature.GetGridIB().IsValid() && m_Feature.GetGridIndexCount() != 0;
+    // The pipeline also declares a view without a camera. Such a view gets no surface: the surface
+    // draws in the sector of its view's camera.
+    if (!ViewCamera(viewId))
+        return false;
+    return m_Feature.GetGridVB().IsValid() && m_Feature.GetGridIB().IsValid() &&
+           m_Feature.GetGridIndexCounts().back() != 0;
 }
 
 Rendering::GraphicsPipelineId OceanForwardContributor::SurfacePipelineId(Rendering::IDevice& device,
                                                                           const Engine::Renderer::Material& material,
-                                                                          Rendering::MaterialKeyword passKeywords,
-                                                                          bool twoSided)
+                                                                          size_t index, bool twoSided)
 {
     // The material's base pipeline has the standard mesh layout; ocean vertices carry local XZ, LOD
     // and skirt scale in one vec4. A material recompile drops both cached variants.
-    const size_t materialIndex = OceanSurfacePassKeywordSetIndex(passKeywords);
     const uint32_t materialVersion = material.GetVersion();
-    if (m_PipelineMaterialVersions[materialIndex] != materialVersion)
+    if (m_PipelineMaterialVersions[index] != materialVersion)
     {
-        m_OceanPipelineIds[materialIndex][0] = {};
-        m_OceanPipelineIds[materialIndex][1] = {};
-        m_PipelineMaterialVersions[materialIndex] = materialVersion;
+        m_OceanPipelineIds[index][0] = {};
+        m_OceanPipelineIds[index][1] = {};
+        m_PipelineMaterialVersions[index] = materialVersion;
     }
 
-    auto& oceanPipelineId = m_OceanPipelineIds[materialIndex][twoSided ? 1 : 0];
+    auto& oceanPipelineId = m_OceanPipelineIds[index][twoSided ? 1 : 0];
     if (oceanPipelineId.IsValid())
         return oceanPipelineId;
-    const auto* base = device.LookupGraphicsPipeline(material.GetGraphicsPipelineId());
-    if (!base)
+    Rendering::GraphicsPipelineDesc gd;
+    if (!device.CopyGraphicsPipeline(material.GetGraphicsPipelineId(), gd))
         return {};
-    Rendering::GraphicsPipelineDesc gd = *base;
     gd.VertexBindings = {{0, sizeof(float) * 4, 0}};
     gd.VertexAttributes = {{0, 0, Rendering::Format::R32G32B32A32_FLOAT, 0}};
     if (twoSided)
@@ -203,23 +209,85 @@ Rendering::GraphicsPipelineId OceanForwardContributor::SurfacePipelineId(Renderi
     return oceanPipelineId;
 }
 
+bool OceanForwardContributor::BindsClipCascade() const
+{
+    return m_Feature.IsClipReady() && m_Feature.IsClipEnabled() && m_Feature.GetClip().HasSources();
+}
+
+OceanSurfaceProgram OceanForwardContributor::NeededProgram() const
+{
+    return NeededOceanSurfaceProgram(BindsClipCascade(), m_Feature.GetParams().DefaultClippingState);
+}
+
+OceanForwardContributor::SurfaceDraw OceanForwardContributor::SurfaceDrawOf(Rendering::IDevice& device,
+                                                                            Rendering::MaterialKeyword passKeywords,
+                                                                            OceanSurfaceProgram program, bool twoSided,
+                                                                            bool compileOnWorker)
+{
+    SurfaceDraw draw{EnsureMaterial(passKeywords, program, compileOnWorker)};
+    if (draw.Material)
+        draw.Pipeline = SurfacePipelineId(device, *draw.Material, OceanSurfaceRegistrationIndex(passKeywords, program),
+                                          twoSided);
+    return draw;
+}
+
+OceanForwardContributor::SurfaceDraw OceanForwardContributor::ChooseSurfaceDraw(
+    Rendering::IDevice& device, ViewScratch& scratch, Rendering::MaterialKeyword passKeywords,
+    OceanSurfaceProgram program, bool twoSided, const std::optional<Rendering::PipelineFormatKey>& passFormats)
+{
+    // A device that builds requests on this thread is not asked ahead: each program builds when it first draws.
+    if (!passFormats || !device.BuildsPipelineRequestsOffCallingThread())
+        return SurfaceDrawOf(device, passKeywords, program, twoSided, false);
+
+    // Asks for the pipeline's build when it is not built.
+    const auto isBuilt = [&](const SurfaceDraw& draw)
+    {
+        return draw.Pipeline.IsValid() &&
+               device.RequestGraphicsPipeline(draw.Pipeline, *passFormats) == Rendering::PipelineBuildState::Warm;
+    };
+    const OceanSurfaceProgram otherProgram =
+        program == OceanSurfaceProgram::Open ? OceanSurfaceProgram::Clipped : OceanSurfaceProgram::Open;
+    // The first draw registers both. The one it needs compiles here, so that frame draws water.
+    const SurfaceDraw needed = SurfaceDrawOf(device, passKeywords, program, twoSided, false);
+    const SurfaceDraw other = SurfaceDrawOf(device, passKeywords, otherProgram, twoSided, true);
+    if (isBuilt(needed))
+    {
+        // One ask for each pipeline and format key. The device counts each lookup of a pipeline that still builds,
+        // and its readers take such a frame for an incomplete one (IDevice::GetBuildingPipelineLookupCount).
+        if (other.Pipeline.IsValid() &&
+            (scratch.AheadPipeline != other.Pipeline || scratch.AheadFormats != *passFormats))
+        {
+            scratch.AheadPipeline = other.Pipeline;
+            scratch.AheadFormats = *passFormats;
+            device.RequestGraphicsPipeline(other.Pipeline, *passFormats);
+        }
+        return needed;
+    }
+    return isBuilt(other) || !needed.Pipeline.IsValid() ? other : needed;
+}
+
 bool OceanForwardContributor::RequestSurfacePipeline(Rendering::ViewId viewId, Rendering::MaterialKeyword passKeywords,
                                                      const Rendering::PipelineFormatKey& formats)
 {
     Rendering::IDevice* device = m_RenderServices.GetDevice();
     if (!device || !DrawsSurfaceInto(viewId))
         return false;
-    // The paused frame compiles nothing on the main thread. The surface pipeline is asked for on a
-    // paused frame after the material's publish.
-    const Engine::Renderer::Material* material = EnsureMaterial(passKeywords, true);
-    if (!material)
-        return false;
-    const Rendering::GraphicsPipelineId id =
-        SurfacePipelineId(*device, *material, passKeywords, m_Feature.IsSurfaceUndersideVisible(viewId));
-    if (!id.IsValid())
-        return false;
-    device->RequestGraphicsPipeline(id, formats);
-    return true;
+    // The paused frame compiles nothing on the main thread. The surface pipelines are asked for on a
+    // paused frame after the publish of their materials.
+    const OceanSurfaceProgram neededProgram = NeededProgram();
+    bool askedForNeeded = false;
+    for (const OceanSurfaceProgram program : {OceanSurfaceProgram::Open, OceanSurfaceProgram::Clipped})
+    {
+        if (program != neededProgram && !device->BuildsPipelineRequestsOffCallingThread())
+            continue;
+        const SurfaceDraw draw =
+            SurfaceDrawOf(*device, passKeywords, program, m_Feature.IsSurfaceUndersideVisible(viewId), true);
+        if (!draw.Pipeline.IsValid())
+            continue;
+        device->RequestGraphicsPipeline(draw.Pipeline, formats);
+        askedForNeeded |= program == neededProgram;
+    }
+    return askedForNeeded;
 }
 
 bool OceanForwardContributor::RequestBoundSurfacePipeline(Rendering::ViewId viewId,
@@ -235,21 +303,26 @@ bool OceanForwardContributor::RequestBoundSurfacePipeline(Rendering::ViewId view
 
 bool OceanForwardContributor::BuildForwardCommand(
     Engine::Renderer::ForwardEmitContext& ctx, Rendering::MaterialKeyword passKeywords,
-    Engine::Renderer::DrawCommand& outCommand,
+    const std::optional<Rendering::PipelineFormatKey>& passFormats, Engine::Renderer::DrawCommand& outCommand,
     std::span<const ::GameEngine::Rendering::RenderGraph::RGTexture>* outSampledCascades)
 {
     const auto viewId = ctx.ViewId;
     if (!DrawsSurfaceInto(viewId))
         return false;
 
-    // The surface takes the height fog when its pass draws it, and writes the reflection slices
-    // when its pass has them attached.
-    Engine::Renderer::Material* material = EnsureMaterial(passKeywords, false);
-    if (!material)
-        return false;
-
     auto* device = ctx.Device;
     if (!device)
+        return false;
+
+    // Two-sided only while this view's camera can see the underside: from above a height
+    // field, a view ray meets a front face first. Overhanging choppy crests cull from above.
+    // This controls culling only; the shader reads the Underwater flag for underside shading.
+    const bool twoSided = m_Feature.IsSurfaceUndersideVisible(viewId);
+    // The surface takes the height fog when its pass draws it, and writes the reflection slices
+    // when its pass has them attached.
+    const SurfaceDraw surface = ChooseSurfaceDraw(*device, ScratchForView(viewId), passKeywords, NeededProgram(),
+                                                  twoSided, passFormats);
+    if (!surface.Material || !surface.Pipeline.IsValid())
         return false;
 
     const uint32 frameIndex = ctx.FrameIndex;
@@ -258,7 +331,6 @@ bool OceanForwardContributor::BuildForwardCommand(
 
     const auto gridVB = m_Feature.GetGridVB();
     const auto gridIB = m_Feature.GetGridIB();
-    const uint32 indexCount = m_Feature.GetGridIndexCount();
 
     // Refraction grab: bound only when the node grabbed this view in this frame
     // (a source colour and the copy or resolve package). When it declined, the surface
@@ -303,8 +375,7 @@ bool OceanForwardContributor::BuildForwardCommand(
     // Clip: bound + sampled only when the bake is ready, the authored toggle is on,
     // AND at least one clip source was tagged this frame. Otherwise the surface
     // reads the default clip state (solid), stamped via ClipAvailable below.
-    const bool clipReady = m_Feature.IsClipReady() && m_Feature.IsClipEnabled() &&
-                           m_Feature.GetClip().HasSources();
+    const bool clipReady = BindsClipCascade();
 
     // Albedo: bound + sampled only when the bake is ready, the authored toggle is
     // on, AND at least one albedo source was tagged this frame. Otherwise the
@@ -335,7 +406,7 @@ bool OceanForwardContributor::BuildForwardCommand(
     // The surface draws in the frame of its view's sector: every XZ it reads is relative to that
     // sector's origin, and every anchor-frame layout and footprint below is moved into it.
     const ::GameEngine::Rendering::CameraData* camera = ViewCamera(viewId);
-    assert(camera && "a view that draws the ocean surface has a camera");
+    assert(camera && "DrawsSurfaceInto refuses a view without a camera");
     if (!camera)
         return false;
     const OceanAnchor viewFrame = OceanCameraSector(*camera);
@@ -347,22 +418,24 @@ bool OceanForwardContributor::BuildForwardCommand(
     const auto paramsAlloc = ctx.Frame->AllocUpload<OceanParamsGPU>();
     if (!paramsAlloc.Valid())
         return false;
-    m_Feature.FillViewParams(*paramsAlloc.Ptr, *camera, viewFrame, viewId, frameIndex, refractionReady,
+    // Bound the draw from the CPU copy, before writing the upload ring.
+    OceanParamsGPU params;
+    m_Feature.FillViewParams(params, *camera, viewFrame, viewId, frameIndex, refractionReady,
                              seabedReady, causticsReady, flowReady, dynWavesReady, waveMaskReady, clipReady,
                              albedoReady, foamTextureReady, causticsTextureReady,
                              planarReflectionReady);
-    paramsAlloc.Ptr->NormalTextureAvailable = m_Feature.HasUserNormalTexture() ? 1u : 0u;
-    paramsAlloc.Ptr->RefractionDepthMatched =
+    params.NormalTextureAvailable = m_Feature.HasUserNormalTexture() ? 1u : 0u;
+    params.RefractionDepthMatched =
         refractionReady && m_Feature.GetSceneGrab().IsDepthMatched(viewId, *ctx.Frame) ? 1u : 0u;
 
-    // Two-sided only while this view's camera can see the underside: from above a height
-    // field, a view ray meets a front face first. Overhanging choppy crests cull from above.
-    // This controls culling only; the shader reads the Underwater flag for underside shading.
-    const bool twoSided = m_Feature.IsSurfaceUndersideVisible(viewId);
-
-    const auto oceanPipelineId = SurfacePipelineId(*device, *material, passKeywords, twoSided);
-    if (!oceanPipelineId.IsValid())
-        return false;
+    const auto& counts = m_Feature.GetGridIndexCounts();
+    const auto* aa = m_RenderServices.Views().FindViewAntiAliasing(viewId);
+    // The registry holds the unjittered camera. Keep all rings if rasterization can move its edges.
+    const bool jittered = aa && aa->Enabled && Engine::Renderer::IsJitteredAntiAliasingMode(aa->Mode);
+    const uint32 indexCount = jittered
+        ? counts.back()
+        : OceanRingIndexCount(counts, params, *camera);
+    *paramsAlloc.Ptr = params;
 
     using namespace Engine::Renderer;
 
@@ -370,7 +443,7 @@ bool OceanForwardContributor::BuildForwardCommand(
     // The reflection slices add attachments that the view's world colour and depth key lacks.
     scratch.SurfacePipeline = Rendering::HasKeyword(passKeywords, Rendering::MaterialKeyword::SSSRNormalRoughness)
                                   ? Rendering::GraphicsPipelineId{}
-                                  : oceanPipelineId;
+                                  : surface.Pipeline;
     scratch.Buffers.clear();
     scratch.Buffers.push_back({HashStringId("OceanParamsBuffer"), paramsAlloc.Buffer,
                                paramsAlloc.Offset, static_cast<uint64_t>(sizeof(OceanParamsGPU))});
@@ -837,8 +910,8 @@ bool OceanForwardContributor::BuildForwardCommand(
     drawBindings.Textures = scratch.Textures;
 
     outCommand = {};
-    outCommand.InternedPipeline = oceanPipelineId;
-    outCommand.Material = material;
+    outCommand.InternedPipeline = surface.Pipeline;
+    outCommand.Material = surface.Material;
     outCommand.VertexFlags = Rendering::VertexAttributeFlags::None;
     outCommand.PassKeywords = passKeywords;
     outCommand.Geometry.AltGeom = {gridVB, gridIB, Rendering::IndexType::Uint32};

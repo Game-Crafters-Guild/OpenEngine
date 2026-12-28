@@ -1,5 +1,7 @@
 #include "Rendering/Materials/Shader/ShaderCapabilityDetector.h"
 
+#include "Types/PathUtils.h"
+
 #include <fstream>
 
 namespace GameEngine::Rendering
@@ -82,7 +84,7 @@ ShaderCapability ShaderCapabilityDetector::Detect(const std::string& source)
 
 ShaderCapability ShaderCapabilityDetector::DetectFromFile(const std::string& path)
 {
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(PathFromUtf8(path), std::ios::binary);
     if (!in.is_open())
         return ShaderCapability::None;
 

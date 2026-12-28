@@ -5,6 +5,7 @@
 
 #include "Components/Rendering/LocalBounds.h"
 #include "Components/Rendering/MeshRenderer.h"
+#include "Components/RuntimeOnlyEntity.h"
 #include "Components/Terrain/Terrain.h"
 #include "Components/Transform.h"
 #include "Core/Engine.h"
@@ -176,6 +177,24 @@ TEST_F(SceneRaycastTerrainInclusionTests, RaycastSceneAllServesATerrainOnlyQuery
     EXPECT_EQ(hits[0].Kind, PickableKind::Terrain);
 }
 
+// The distance limit holds the ground that stands exactly on it, in both entry points: a ground check of the ray's
+// own height finds the ground.
+TEST_F(SceneRaycastTerrainInclusionTests, ADownwardRayHitsTheGroundAtExactlyItsMaximumDistance)
+{
+    PickOptions options;
+    options.MaxDistance = 100.0f; // DownAtCentre starts 100 m above the ground
+    std::vector<PickHit> hits;
+    ASSERT_TRUE(RaycastScene(DownAtCentre(), m_World, options).Hit);
+    RaycastSceneAll(DownAtCentre(), m_World, hits, options);
+    ASSERT_EQ(hits.size(), 1u);
+    EXPECT_EQ(hits[0].Entity, m_Terrain);
+
+    options.MaxDistance = 99.9f;
+    EXPECT_FALSE(RaycastScene(DownAtCentre(), m_World, options).Hit);
+    RaycastSceneAll(DownAtCentre(), m_World, hits, options);
+    EXPECT_TRUE(hits.empty());
+}
+
 // The two entry points answer the same question the same way — the nearest hit of the full
 // stack is the single best hit.
 TEST_F(SceneRaycastTerrainInclusionTests, BothEntryPointsAgreeOnTheNearestHit)
@@ -343,6 +362,74 @@ TEST_F(SceneRaycastTerrainInclusionTests, RaycastSceneHitsAPagedTiledTerrainAtIt
         << "the pick fetched the finest page under its hit";
 }
 
+// A pick that asks for the loaded heights lands on the coarser page past the CPU window, says
+// that its height is coarse, and fetches no page: a display casts many rays and must load nothing.
+TEST_F(SceneRaycastTerrainInclusionTests, APickOfTheLoadedHeightsLoadsNoPageOutsideTheCpuWindow)
+{
+    using namespace GameEngine::TerrainECS;
+    TerrainService& service = TerrainService::Get();
+    PagedTiledTerrain paged = CreatePagedTiledTerrain(service, 2048.0f, 1024.0f, kHeightScale);
+    paged.Request.GpuPages = false; // only the CPU windows want level 0: the GPU fetches none there
+    constexpr float kProbeX = 1501.5f;
+    constexpr float kProbeZ = 301.5f;
+    ASSERT_TRUE(StreamPagesUntilTheCameraPageLands(service, paged, Vector3(kProbeX - 400.0f, 50.0f, kProbeZ)));
+    const SurfaceHeightQuery query = service.SurfaceQuery(paged.Component, TerrainTransform(paged.Component));
+    SurfaceHeightSample coarse;
+    ASSERT_TRUE(query.SampleHeight(WorldPosition{kProbeX, 0.0, kProbeZ}, SurfaceHeightPolicy::AcceptCoarse, coarse));
+    ASSERT_EQ(coarse.Detail, SurfaceHeightDetail::Coarse) << "the probe is outside every CPU window";
+
+    const auto entity = AddTerrainEntity(m_World, paged.Component);
+    PickOptions options;
+    options.TerrainHeights = GameEngine::Scene::TerrainPickHeights::Loaded;
+    const auto result = RaycastScene(DownAt(kProbeX, kProbeZ), m_World, options);
+    ASSERT_TRUE(result.Hit);
+    EXPECT_EQ(result.Best.Entity, entity);
+    EXPECT_TRUE(result.Best.CoarseHeight) << "the hit does not say that its height is coarse";
+    EXPECT_NEAR(result.Best.Point.Y, coarse.Height, 0.1f);
+    SurfaceHeightSample finest;
+    EXPECT_FALSE(query.SampleHeight(WorldPosition{kProbeX, 0.0, kProbeZ}, SurfaceHeightPolicy::RequireFinest, finest))
+        << "the pick fetched the finest page under its hit";
+}
+
+// The normal of a hit beside a page's edge reads the next page too. A pick loads that page, so its normal is the one
+// that stands; a pick of the loaded heights says that it read a coarse page, though the page under the hit is finest.
+TEST_F(SceneRaycastTerrainInclusionTests, APickBesideAPageEdgeReadsItsNormalFromTheFinestPagesOnBothSides)
+{
+    using namespace GameEngine::TerrainECS;
+    TerrainService& service = TerrainService::Get();
+    PagedTiledTerrain paged = CreatePagedTiledTerrain(service, 2048.0f, 1024.0f, kHeightScale);
+    paged.Request.GpuPages = false; // only the CPU windows want level 0: the GPU fetches none there
+    paged.Component.SamplesPerMeter = 1.0f; // the lattice's own: the normal reads 1 m from the hit
+    constexpr float kEdgeX = 12.0f * static_cast<float>(GameEngine::PageStreaming::kPageOwnedSamples);
+    constexpr float kProbeZ = 301.5f;
+    const WorldPosition probe{kEdgeX + 0.5f, 0.0, kProbeZ};
+    const WorldPosition across{kEdgeX - 0.5f, 0.0, kProbeZ};
+    ASSERT_TRUE(StreamPagesUntilTheCameraPageLands(service, paged, Vector3(kEdgeX - 400.0f, 50.0f, kProbeZ)));
+    AddTerrainEntity(m_World, paged.Component);
+    ASSERT_TRUE(FetchFinestSurfaceHeightPage(m_World, probe));
+    SurfaceHeightSample sample;
+    ASSERT_TRUE(ResolveSurfaceHeightQuery(m_World, probe).SampleHeight(probe, SurfaceHeightPolicy::RequireFinest, sample));
+    ASSERT_FALSE(ResolveSurfaceHeightQuery(m_World, across).SampleHeight(across, SurfaceHeightPolicy::RequireFinest, sample))
+        << "the page across the edge is loaded: the case is void";
+
+    PickOptions loadedHeights;
+    loadedHeights.TerrainHeights = GameEngine::Scene::TerrainPickHeights::Loaded;
+    const auto loaded = RaycastScene(DownAt(kEdgeX + 0.5f, kProbeZ), m_World, loadedHeights);
+    ASSERT_TRUE(loaded.Hit);
+    EXPECT_TRUE(loaded.Best.CoarseHeight) << "the hit does not say that its normal read a coarse page";
+
+    const auto first = RaycastScene(DownAt(kEdgeX + 0.5f, kProbeZ), m_World, PickOptions{});
+    ASSERT_TRUE(first.Hit);
+    EXPECT_FALSE(first.Best.CoarseHeight);
+    ASSERT_TRUE(FetchFinestSurfaceHeightPage(m_World, across));
+    const auto settled = RaycastScene(DownAt(kEdgeX + 0.5f, kProbeZ), m_World, PickOptions{});
+    ASSERT_TRUE(settled.Hit);
+    ASSERT_GT((settled.Best.WorldNormal - loaded.Best.WorldNormal).Length(), 0.01f)
+        << "the coarse page gives the same normal: the case is void";
+    EXPECT_NEAR((settled.Best.WorldNormal - first.Best.WorldNormal).Length(), 0.0f, 1.0e-5f)
+        << "the first pick kept a normal that the page across the edge changes";
+}
+
 // A placement outside the CPU window reads the finest height: the fetch of the level-0 page under a
 // coarse answer makes the answer there Finest before the next Update.
 TEST_F(SceneRaycastTerrainInclusionTests, AFetchUnderACoarseAnswerMakesTheHeightQueryAnswerFinestThere)
@@ -461,6 +548,45 @@ TEST_F(SceneRaycastTerrainInclusionTests, AMeshFlushWithTheTerrainAnswersBeforeI
     EXPECT_EQ(hits[0].Kind, PickableKind::Primitive);
     EXPECT_EQ(hits[0].Entity, cube);
     EXPECT_EQ(hits[1].Kind, PickableKind::Terrain);
+}
+
+// A ray that leaves generated entities out passes through a cube that no scene file holds, to the ground under it, in
+// both entry points. By default the ray hits that cube, and it always hits a cube of the scene.
+TEST_F(SceneRaycastTerrainInclusionTests, ARayThatLeavesGeneratedEntitiesOutHitsTheGroundUnderThem)
+{
+    const GameEngine::ECS::EntityHandle piece = CreateCube(Vector3(0.0f, 10.0f, 0.0f), Vector3(2.0f, 2.0f, 2.0f));
+    m_World.AddComponentImmediate(piece, Components::RuntimeOnlyEntity{});
+    const GameEngine::ECS::EntityHandle prop = CreateCube(Vector3(10.0f, 10.0f, 0.0f), Vector3(2.0f, 2.0f, 2.0f));
+    ASSERT_EQ(RaycastScene(DownAtCentre(), m_World, PickOptions{}).Best.Entity, piece);
+
+    PickOptions options;
+    options.IncludeGenerated = false;
+    EXPECT_EQ(RaycastScene(DownAtCentre(), m_World, options).Best.Entity, m_Terrain);
+    std::vector<PickHit> hits;
+    RaycastSceneAll(DownAtCentre(), m_World, hits, options);
+    ASSERT_EQ(hits.size(), 1u);
+    EXPECT_EQ(hits[0].Entity, m_Terrain);
+    EXPECT_EQ(RaycastScene(WorldRay{WorldPosition{10.0, 100.0, 0.0}, kDown}, m_World, options).Best.Entity, prop);
+    options.RestrictToEntity = piece;
+    EXPECT_FALSE(RaycastScene(DownAtCentre(), m_World, options).Hit) << "the restricted ray hit a generated entity";
+}
+
+// The distance limit holds a mesh that stands exactly on it, as it holds the ground: a plate laid flush on the ground
+// answers before the ground there too.
+TEST_F(SceneRaycastTerrainInclusionTests, AMeshFlushWithTheTerrainAnswersBeforeItAtExactlyTheMaximumDistance)
+{
+    const GameEngine::ECS::EntityHandle plate = CreateCube(Vector3(0.0f, -1.0f, 0.0f), Vector3(2.0f, 2.0f, 2.0f));
+    PickOptions options;
+    options.MaxDistance = 100.0f; // DownAtCentre starts 100 m above the plate and the ground
+    EXPECT_EQ(RaycastScene(DownAtCentre(), m_World, options).Best.Entity, plate);
+    std::vector<PickHit> hits;
+    RaycastSceneAll(DownAtCentre(), m_World, hits, options);
+    ASSERT_EQ(hits.size(), 2u);
+    EXPECT_EQ(hits[0].Entity, plate);
+    EXPECT_EQ(hits[1].Entity, m_Terrain);
+
+    options.MaxDistance = 99.9f;
+    EXPECT_FALSE(RaycastScene(DownAtCentre(), m_World, options).Hit);
 }
 
 // The normal of a face under non-uniform scale stays perpendicular to the face. The cube is turned

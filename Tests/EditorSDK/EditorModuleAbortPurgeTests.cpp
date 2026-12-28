@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -112,7 +113,7 @@ class GuardedEditorPlugin final : public ed::IEditorPlugin
 class DummyVcsIntegration final : public GameEngine::IVCSIntegration
 {
   public:
-    bool Initialize(const std::filesystem::path&, const std::filesystem::path&) override { return false; }
+    bool Initialize(const std::filesystem::path&, GameEngine::VCSStatusPollHost&, const std::filesystem::path&) override { return false; }
     void Shutdown() override {}
     bool IsAvailable() const override { return false; }
     bool IsRepository() const override { return false; }
@@ -124,7 +125,10 @@ class DummyVcsIntegration final : public GameEngine::IVCSIntegration
     bool Remove(const std::filesystem::path&) override { return false; }
     bool Move(const std::filesystem::path&, const std::filesystem::path&) override { return false; }
     bool Commit(const std::string&) override { return false; }
-    bool Update() override { return false; }
+    GameEngine::VCSOperationResult Update(const std::atomic<bool>&) override
+    {
+        return {GameEngine::VCSOperationOutcome::Failed, {}};
+    }
     bool Revert(const std::filesystem::path&) override { return false; }
     bool IsIgnored(const std::filesystem::path&) override { return false; }
     void RefreshStatus(const std::filesystem::path&) override {}
@@ -245,13 +249,20 @@ TEST(EditorModuleAbortPurge, MenuRegistryPurgesWithoutShiftingCommandIds)
     GameEngine::ScopedSubscription abortedHandle;
     uint32_t toolbarCommandId = 0;
     uint32_t folderCommandId = 0;
+    uint32_t assetCommandId = 0;
     constexpr uint32_t kFixedCommandId = 0xF0FE8567u;
+    const std::vector<std::filesystem::path> files = {"Assets/A.png"};
     {
         StampScope stamp("PurgeMenuPack", 4);
         abortedHandle = registry.RegisterMenuItem({.Path = "Tools/Purge Menu Item", .Action = [] {}});
         registry.RegisterDirectoryMenuItem(
             {.Path = "Purge Folder Item",
-             .Action = [](const std::filesystem::path&) { return ed::EditorDirectoryItemOutcome::NoFile(); }});
+             .Action = [](const std::filesystem::path&) { return ed::EditorMenuItemOutcome::NoFile(); }});
+        registry.RegisterAssetMenuItem(
+            {.Path = "Purge Asset Item",
+             .AppliesTo = [](std::span<const std::filesystem::path>) { return true; },
+             .Action = [](std::span<const std::filesystem::path>, ed::UndoRedoService*)
+             { return ed::EditorMenuItemOutcome::NoFile(); }});
         registry.RegisterCommand({kFixedCommandId, [](std::string*) { return true; }});
     }
 
@@ -265,14 +276,21 @@ TEST(EditorModuleAbortPurge, MenuRegistryPurgesWithoutShiftingCommandIds)
         if (item.Path == "Purge Folder Item")
             folderCommandId = item.CommandId;
     }
+    for (const ed::EditorAssetMenuItemSnapshot& item : registry.AssetMenuSnapshot(files))
+    {
+        if (item.Path == "Purge Asset Item")
+            assetCommandId = item.CommandId;
+    }
     ASSERT_NE(toolbarCommandId, 0u);
     ASSERT_NE(folderCommandId, 0u);
+    ASSERT_NE(assetCommandId, 0u);
     (void)registry.ConsumeDirty();
 
-    EXPECT_EQ(ed::EditorModuleRegistries::PurgeModuleRegistrations("PurgeMenuPack", 4), 3u);
+    EXPECT_EQ(ed::EditorModuleRegistries::PurgeModuleRegistrations("PurgeMenuPack", 4), 4u);
     EXPECT_TRUE(registry.ConsumeDirty());
     EXPECT_FALSE(registry.TryInvoke(toolbarCommandId));
     EXPECT_FALSE(registry.TryInvokeDirectoryItem(folderCommandId, "Assets", {}, {}));
+    EXPECT_FALSE(registry.TryInvokeAssetItem(assetCommandId, files, nullptr, {}, {}));
     EXPECT_EQ(registry.InvokeCommand(kFixedCommandId, nullptr), ed::EditorCommandResult::NotFound);
 
     // Destroying the aborted module's subscription handle is a safe no-op.
@@ -395,7 +413,7 @@ TEST(EditorModuleAbortPurge, FanOutPurgesAndDescribesPinsAcrossAllRegistries)
         vcsProvider.DisplayName = "FanOut VCS";
         vcsProvider.Detect = [](const std::filesystem::path&) { return false; };
         vcsProvider.Integration = []() -> GameEngine::IVCSIntegration& { return dummyVcs; };
-        vcsProvider.Initialize = [](const std::filesystem::path&, std::function<void()>) { return false; };
+        vcsProvider.Initialize = [](const std::filesystem::path&, GameEngine::VCSStatusPollHost&, std::function<void()>) { return false; };
         ed::EditorVcsProviderRegistry::Get().RegisterProvider(std::move(vcsProvider));
 
         GameEngine::InspectorRegistry::Get().RegisterComponentInspectorByTypeId(

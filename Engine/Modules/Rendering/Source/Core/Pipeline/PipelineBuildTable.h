@@ -11,7 +11,8 @@
 // Every build of a key goes through one row, which makes each key build once
 // however many threads ask for it:
 //   - an asynchronous request queues the row (Queued) and hands the build to the
-//     device's dispatcher, tagged with the row's ticket;
+//     device's dispatcher, tagged with the row's ticket. A Load request of a row
+//     queued at Background priority dispatches a second job for the same ticket;
 //   - the dispatched job claims the row only while it is still Queued under that
 //     ticket (Running), so a job whose request was cancelled or taken over does
 //     nothing;
@@ -25,8 +26,10 @@
 // rather than pending forever.
 //
 // A failed row remembers the pipeline cache's invalidation epoch it failed
-// under; once the cache moves past it (hot reload) the key may be requested
+// under; once the cache moves past it (a device rebuild) the key may be requested
 // again.
+//
+// IDevice keeps a second table with one row, for the save of the disk pipeline cache.
 
 #include "Rendering/Core/Pipeline/PipelineIdentifiers.h"
 
@@ -42,14 +45,16 @@ namespace GameEngine::Rendering
 class PipelineBuildTable
 {
   public:
-    // Asynchronous request. Ticket is non-zero exactly when the caller must
-    // dispatch a build for it (the row was just queued).
+    // Asynchronous request at Background or Load priority. Ticket is non-zero
+    // exactly when the caller must dispatch a build for it: the row was just queued,
+    // or this Load request is the first of a row queued at Background priority. A
+    // Load request of a Background build that runs changes nothing: it is not faster.
     struct RequestResult
     {
         PipelineBuildState State = PipelineBuildState::Pending;
         uint64_t Ticket = 0;
     };
-    RequestResult Request(uint64_t key, uint64_t invalidationEpoch);
+    RequestResult Request(uint64_t key, uint64_t invalidationEpoch, PipelineBuildPriority priority);
 
     // For a caller that waits for a worker build of Ticket. MustDispatch: the row is
     // Queued, so the caller dispatches a Blocking job; the first job to claim it builds.
@@ -102,12 +107,14 @@ class PipelineBuildTable
     struct Row
     {
         Status RowStatus = Status::Queued;
+        // The highest priority that a job of the ticket was dispatched at.
+        PipelineBuildPriority Priority = PipelineBuildPriority::Load;
         uint64_t Ticket = 0;
         uint64_t FailedAtEpoch = 0;
     };
 
     // Request with m_Mutex held.
-    RequestResult RequestLocked(uint64_t key, uint64_t invalidationEpoch);
+    RequestResult RequestLocked(uint64_t key, uint64_t invalidationEpoch, PipelineBuildPriority priority);
 
     mutable std::mutex m_Mutex;
     std::condition_variable m_BuildEnded;

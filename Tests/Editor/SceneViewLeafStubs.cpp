@@ -1,18 +1,22 @@
 // Leaf-dep stubs for EditorTests.
 //
-// SelectionTool::OnPointerEvent calls SceneViewController::OnEntityPicked, which lives in
-// SceneViewController.cpp with UI-panel deps. EditorTests exercise the tool math, not the
-// controller, so no-op stubs at link time are sufficient. The picking entry points are NOT
-// stubbed: the engine's SceneRaycast answers them.
+// Stubs for the SceneViewController members that SelectionTool, the toolbar and the Terrain Brush
+// call, and a constructor that builds the controller on a world. The pick rule reads the predicate
+// that a test sets. The real definitions live in SceneViewController.cpp, which has UI-panel deps.
+// The picking entry points are NOT stubbed: the engine's SceneRaycast answers them.
 
 #include "EditorPanelManager.h"
+#include "Engine/GameUI/GameUIHost.h"
+#include "Scene/SceneRaycast.h"
 #include "SceneView/SceneViewGizmos.h"
 #include "SceneView/SceneViewNoticeOverlay.h"
 #include "SceneViewNoticeRecorder.h"
 #include "SceneView/SceneViewController.h"
+#include "Thumbnails/ModelThumbnail/ModelThumbnailHandler.h"
 #include "UI/Controls/ScenePostFxMenu.h"
 #include "Mathematics/Vector3.h"
 
+#include <array>
 #include <cstddef>
 #include <functional>
 #include <string>
@@ -31,11 +35,24 @@ namespace GameEngine
 
 namespace GameEngine
 {
-    // Stub for the lock-icon scene-pick blocker. Tests don't exercise
-    // hierarchy lock state, so always-pickable is sufficient.
-    bool SceneViewController::IsEntityPickable(GameEngine::ECS::EntityHandle) const
+    // The controller built empty on a world: a tool under test reads the world, the selection and the pick rule.
+    SceneViewController::SceneViewController(Engine::Renderer::RenderServices* renderServices, ECS::World& world)
+        : m_RenderServices(renderServices), m_MeasureSceneGizmo(world), m_SplineSceneGizmo(world), m_World(&world)
     {
-        return true;
+    }
+    SceneViewController::~SceneViewController() = default;
+    // The controller's own gizmos, which no EditorTests test draws.
+    void Editor::SceneTools::CameraFrameGizmo::Render(GizmoRenderContext&) {}
+    void Editor::SceneTools::ComponentGizmos::Render(GizmoRenderContext&) {}
+    void Editor::SceneTools::DDGIVolumeGizmo::Render(GizmoRenderContext&) {}
+    void Editor::SceneTools::LightGizmo::Render(GizmoRenderContext&) {}
+    void Editor::SceneTools::ReflectionProbeGizmo::Render(GizmoRenderContext&) {}
+    void Editor::SceneTools::TerrainModifierGizmo::Render(GizmoRenderContext&) {}
+
+    // The lock-icon scene-pick blocker: the predicate a test sets, else every entity is pickable.
+    bool SceneViewController::IsEntityPickable(GameEngine::ECS::EntityHandle entity) const
+    {
+        return !m_IsEntityPickable || m_IsEntityPickable(entity);
     }
 
     // Stub for the click-through pick (real impl in SceneViewController.cpp
@@ -68,6 +85,10 @@ namespace GameEngine
     void SceneViewController::UpdateOrbit(bool) {}
     // The mark-up labels read the camera through it; their tests hand Collect a camera.
     void SceneViewController::PopulatePointerCameraState(Editor::SceneTools::ScenePointerEvent&) const {}
+
+    // ModelInspector's Preview LOD slider notifies the model thumbnail renderer; EditorTests lays
+    // out the inspector without standing up ModelThumbnailHandler.
+    void ModelThumbnailHandler::SetPreviewForcedLOD(uint32_t) {}
 }
 
 namespace GameEngine::Editor
@@ -99,9 +120,9 @@ namespace GameEngine::Editor
 
     namespace
     {
-    std::function<void(const std::string& title, const std::string& text)>& NoticeDialogCallback()
+    ShowNoticeDialog& NoticeDialogCallback()
     {
-        static std::function<void(const std::string& title, const std::string& text)> s_Dialog;
+        static ShowNoticeDialog s_Dialog;
         return s_Dialog;
     }
     } // namespace
@@ -121,20 +142,71 @@ namespace GameEngine::Editor
         ++TestStubs::SceneViewNoticeCount();
     }
 
-    void ShowSceneViewNoticeOrDialog(std::string title, std::string text)
+    void ShowSceneViewNoticeOrDialog(std::string title, std::string text, SceneViewNoticeAction action)
     {
         if (!TestStubs::SceneViewOnScreen() && NoticeDialogCallback())
         {
-            NoticeDialogCallback()(title, text);
+            NoticeDialogCallback()(title, text, action, {});
             return;
         }
-        ShowSceneViewNotice(std::move(text));
+        if (action.OnAction)
+            ShowSceneViewNoticeWithAction(std::move(text), std::move(action.Label), std::move(action.Tooltip),
+                                          std::move(action.OnAction));
+        else
+            ShowSceneViewNotice(std::move(text));
     }
 
-    void SetSceneViewNoticeDialog(std::function<void(const std::string& title, const std::string& text)> show)
+    void SetSceneViewNoticeDialog(ShowNoticeDialog show)
     {
         NoticeDialogCallback() = std::move(show);
     }
+
+    namespace
+    {
+    TestStubs::RecordedStandingNotice& StandingNoticeOf(SceneViewStandingNoticeKind kind)
+    {
+        static std::array<TestStubs::RecordedStandingNotice, static_cast<size_t>(SceneViewStandingNoticeKind::Count)> s_Standing;
+        return s_Standing[static_cast<size_t>(kind)];
+    }
+    } // namespace
+
+    TestStubs::RecordedStandingNotice& TestStubs::SceneViewStandingNotice()
+    {
+        return StandingNoticeOf(SceneViewStandingNoticeKind::KeptBackup);
+    }
+
+    TestStubs::RecordedStandingNotice& TestStubs::ChangedSceneFileNotice()
+    {
+        return StandingNoticeOf(SceneViewStandingNoticeKind::ChangedSceneFile);
+    }
+
+    TestStubs::RecordedStandingNotice& TestStubs::ReloadedSceneNotice()
+    {
+        return StandingNoticeOf(SceneViewStandingNoticeKind::ReloadedScene);
+    }
+
+    TestStubs::RecordedStandingNotice& TestStubs::StandingNotInTrashNotice()
+    {
+        return StandingNoticeOf(SceneViewStandingNoticeKind::NotInTrash);
+    }
+
+    TestStubs::RecordedStandingNotice& TestStubs::StandingBrokenSettingsNotice()
+    {
+        return StandingNoticeOf(SceneViewStandingNoticeKind::BrokenSettings);
+    }
+
+    void ShowSceneViewStandingNotice(SceneViewStandingNoticeKind kind, std::string text, SceneViewNoticeAction first,
+                                     SceneViewNoticeAction second, std::string dialogTitle)
+    {
+        if (!dialogTitle.empty() && !TestStubs::SceneViewOnScreen() && NoticeDialogCallback())
+            NoticeDialogCallback()(dialogTitle, text, first, second);
+        StandingNoticeOf(kind) = {std::move(text),
+                                  {std::move(first.Label), std::move(first.Tooltip), std::move(first.OnAction),
+                                   std::move(first.IsShown)},
+                                  {std::move(second.Label), std::move(second.Tooltip), std::move(second.OnAction)}};
+    }
+
+    void ClearSceneViewStandingNotice(SceneViewStandingNoticeKind kind) { StandingNoticeOf(kind) = {}; }
 }
 
 namespace GameEngine::Editor

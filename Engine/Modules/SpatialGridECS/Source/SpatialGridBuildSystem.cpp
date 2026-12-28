@@ -1,6 +1,7 @@
 #include "SpatialGridECS/Systems/SpatialGridBuildSystem.h"
 
 #include "Components/Hierarchy.h"
+#include "Components/HierarchyQueries.h"
 #include "Components/SpatialGridMover.h"
 #include "Components/SpatialGridSettings.h"
 #include "Components/Transform.h"
@@ -34,14 +35,6 @@ float64 CellSizeOf(float32 setting)
     if (!std::isfinite(setting))
         return Components::SpatialGridSettings{}.CellSize;
     return std::ldexp(1.0, std::ilogb(std::max(static_cast<float64>(setting), kMinCellSize)));
-}
-
-// A mover with a parent takes its WorldTransform; a mover with an empty Parent is a root.
-const Mathematics::WorldPosition& PlaceOf(const Components::Transform& local,
-                                          const Components::WorldTransform& transform,
-                                          const Components::Parent& parent)
-{
-    return parent.Entity.IsValid() ? transform.Position : local.Position;
 }
 
 } // namespace
@@ -88,8 +81,9 @@ void SpatialGridBuildSystem::Update(ECS::World& world, float32)
         m_CellSize = cellSize;
     }
 
-    // A root mover takes its own Transform, so a write in one step reaches the next step. A child mover
-    // takes its WorldTransform, which the hierarchy update writes once per frame.
+    // A mover takes its simulated place, so a write in one step reaches the next step: a root its own
+    // Transform, a child the Transforms up its Parent chain. WorldTransform is the drawn pose, which
+    // trails the steps.
     m_Movers.clear();
     m_RefusedMovers = 0u;
     world.Query<ECS::Read<Components::SpatialGridMover>, ECS::Read<Components::Transform>>()
@@ -97,11 +91,14 @@ void SpatialGridBuildSystem::Update(ECS::World& world, float32)
         .Each([this](ECS::EntityHandle entity, const Components::SpatialGridMover& mover,
                      const Components::Transform& local) { AddMover(entity, mover, local.Position); });
     world.Query<ECS::Read<Components::SpatialGridMover>, ECS::Read<Components::Transform>,
-                ECS::Read<Components::WorldTransform>, ECS::Read<Components::Parent>>()
-        .Each([this](ECS::EntityHandle entity, const Components::SpatialGridMover& mover,
-                     const Components::Transform& local, const Components::WorldTransform& transform,
-                     const Components::Parent& parent)
-              { AddMover(entity, mover, PlaceOf(local, transform, parent)); });
+                ECS::Read<Components::Parent>>()
+        .Each([this, &world](ECS::EntityHandle entity, const Components::SpatialGridMover& mover,
+                             const Components::Transform& local, const Components::Parent& parent)
+              {
+                  AddMover(entity, mover,
+                           parent.Entity.IsValid() ? Components::ComputeWorldPose(world, entity).Position
+                                                   : local.Position);
+              });
     m_Grid->Build(m_Movers);
     if (m_RefusedMovers != m_PreviousRefusedMovers && m_RefusedMovers > 0u)
     {

@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include "AssetCore/AssetSave.h"
 #include "AssetCore/AssetTypes.h"
 #include "AssetCore/DepEdge.h"
 #include "Assets/Parsers/TerrainMaterialLibraryParser.h"
@@ -30,9 +31,11 @@ const GUID kLibraryGuid("bbbbbbbb-cccc-4ddd-8eee-ffffffffffff");
 
 // Collects every edge a parser emits, so a test can assert on the whole set
 // rather than on the first one.
+// The libraries these tests scan belong to no asset source.
 class RecordingDepEdgeSink final : public DepEdgeSink
 {
 public:
+    RecordingDepEdgeSink() : DepEdgeSink(std::filesystem::path{}) {}
     void Emit(DepEdge edge) override { Edges.push_back(std::move(edge)); }
     std::vector<DepEdge> Edges;
 };
@@ -96,7 +99,7 @@ TEST(TerrainMaterialLibrary, EveryAuthoredFieldSurvivesTheFileRoundTrip)
         ore.OrmHasMetallic = true;
         written.EditMaterials().push_back(ore);
 
-        ASSERT_TRUE(written.Save());
+        ASSERT_EQ(written.Save(), SaveAnswer::Saved);
     }
 
     TerrainMaterialLibraryAsset read(kLibraryGuid, path);
@@ -250,7 +253,7 @@ TEST(TerrainMaterialLibrary, EveryReferencedTextureBecomesADependencyEdge)
         plain.Name = "Plain";
         plain.SlotId = 1;
         written.EditMaterials().push_back(plain); // no textures at all
-        ASSERT_TRUE(written.Save());
+        ASSERT_EQ(written.Save(), SaveAnswer::Saved);
     }
 
     AssetMetadata metadata{};
@@ -482,7 +485,7 @@ TEST(TerrainMaterialLibrary, AStoredLibraryWritesItsScalarsExplicitlyAndIgnoresL
         fresh.Name = "Fresh";
         fresh.SlotId = 1;
         written.EditMaterials().push_back(fresh);
-        ASSERT_TRUE(written.Save());
+        ASSERT_EQ(written.Save(), SaveAnswer::Saved);
     }
 
     std::string text;
@@ -568,7 +571,7 @@ TEST(TerrainMaterialLibrary, PlanarProjectionSurvivesTheRoundTripAndTriplanarSta
         photo.Projection = TerrainMaterialProjection::Planar;
         written.EditMaterials().push_back(photo);
         written.EditMaterials().push_back(MakeRockEntry());
-        ASSERT_TRUE(written.Save());
+        ASSERT_EQ(written.Save(), SaveAnswer::Saved);
     }
 
     std::string text;
@@ -605,4 +608,28 @@ TEST(TerrainMaterialLibrary, AnUnknownOrWrongTypedProjectionFailsTheLoad)
     EXPECT_TRUE(LoadDocumentBody(
         "ge_terrainmatlib_projection_triplanar",
         DocumentWithEntryFields("\"slotId\":1,\"projection\":\"triplanar\"")));
+}
+
+// A save puts a new file in place of the library's file and never writes into the old one, so a save that fails
+// keeps the old library whole. A hard link to the old file keeps its bytes.
+TEST(TerrainMaterialLibrary, ASaveReplacesTheFileAndDoesNotWriteIntoIt)
+{
+    const std::filesystem::path dir = MakeLibraryDir("TerrainMatLibSaveReplaces");
+    const std::filesystem::path file = dir / "Ground.terrainmatlib";
+    const std::string old = TerrainMaterialLibraryAsset::MakeEmptyDocumentText();
+    std::ofstream(file, std::ios::binary) << old;
+    std::filesystem::create_hard_link(file, dir / "Ground.link");
+
+    TerrainMaterialLibraryAsset library(kLibraryGuid, file);
+    ASSERT_TRUE(library.Load());
+    library.EditMaterials().push_back(MakeRockEntry());
+    ASSERT_EQ(library.Save(), SaveAnswer::Saved);
+
+    std::ifstream link(dir / "Ground.link", std::ios::binary);
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(link), std::istreambuf_iterator<char>()), old);
+    link.close();
+    TerrainMaterialLibraryAsset stored(kLibraryGuid, file);
+    EXPECT_TRUE(stored.Load());
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
 }

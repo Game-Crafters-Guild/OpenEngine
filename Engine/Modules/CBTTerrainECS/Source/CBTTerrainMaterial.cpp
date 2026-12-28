@@ -1,5 +1,6 @@
 #include "CBTTerrainECS/CBTTerrainMaterial.h"
 
+#include "Engine/Rendering/DepthDrawRecorder.h"
 #include "Engine/Rendering/MaterialSystem.h"
 #include "Engine/Rendering/RenderServices.h"
 
@@ -40,6 +41,25 @@ MaterialKeyword CBTTerrainMaterialKeywords()
     // the terrain's fields are continuous across its facets (cbt_surface.glsl refuses the centroid).
     return MaterialKeyword::ForwardPlus | MaterialKeyword::Shadows | MaterialKeyword::IBL |
            MaterialKeyword::SurfaceInputsAtPixelCenter;
+}
+
+MaterialKeyword CBTTerrainProbeFaceMaterialKeywords()
+{
+    // A probe face's world pass binds no cluster lists, shadow maps or environment cubes. The terrain takes
+    // its lighting keywords from that pass, as a mesh does, so it gets the flat ambient term there.
+    return MaterialKeyword::SurfaceInputsAtPixelCenter;
+}
+
+MaterialKeyword CBTTerrainPrepassHeadKeywords(const std::optional<MaterialKeyword>& worldPassKeywords)
+{
+    // The vertex stage fetches the geometry (gIdxVis, gVertex from set 2), so the head is the material's depth
+    // variant with no fragment stage, never the shared depth pipeline, which knows nothing of the modifier.
+    using Engine::Renderer::DepthPassType;
+    return Engine::Renderer::ChooseDepthHeadPipeline(Engine::Renderer::ForwardProducerPrepassKeywords(worldPassKeywords),
+                                                     DepthPassType::Prepass, /*alphaTest=*/false,
+                                                     /*runsVertexModifier=*/true, /*sharedDepthOffered=*/false,
+                                                     /*writesReliefDepth=*/false, /*shadesAlongRay=*/false)
+        .Keywords;
 }
 
 const PipelineVariantCache::VariantServeUnit* FindOrRequestCBTPrepassHead(RenderServices& rs, const Material& material,

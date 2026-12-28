@@ -10,9 +10,6 @@
 /// Registers the height function `Type` under `Name` when its module loads. `Type` derives from
 /// TerrainECS::ITerrainHeightFunction and has a constructor that takes a TerrainHeightFunctionContext.
 #define GE_REGISTER_TERRAIN_HEIGHT_FUNCTION(Type, Name)                                                    \
-    namespace                                                                                              \
-    {                                                                                                      \
-    [[maybe_unused]] const bool GE_PP_CONCAT(ge_terrain_height_function_, __LINE__) =                      \
+    GE_PP_RUN_AT_LOAD(bool, ge_terrain_height_function_,                                                   \
         ::GameEngine::TerrainECS::RegisterTerrainHeightFunction(                                           \
-            Name, &::GameEngine::TerrainECS::MakeTerrainHeightFunction<Type>);                             \
-    }
+            Name, &::GameEngine::TerrainECS::MakeTerrainHeightFunction<Type>))

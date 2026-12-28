@@ -2,9 +2,11 @@
 // waits for a load, and a later frame uses the asset once it is resident. Each
 // held load waits at a gate the test owns until the test opens it.
 
+#include "HangGuard.h"
 #include "HeldAssetImportFixture.h"
 
 #include "AssetDatabase/AssetDatabasePaths.h"
+#include "AssetDatabase/IAssetStore.h"
 #include "AssetDatabase/RedirectChain.h"
 #include "Assets/LensFlareDefinitionAsset.h"
 #include "Assets/ParserRegistry.h"
@@ -42,12 +44,7 @@ namespace
 
 constexpr float32 kDt = 1.0f / 60.0f;
 
-// The gate opens after this time unless the test opens it first. A frame that
-// waits for the held load returns only then, and the test sees the gate open.
-constexpr std::chrono::seconds kFrameWatchdog{5};
-
-// Bound and poll step while draining a scheduled texture upload.
-constexpr std::chrono::seconds kUploadTimeout{20};
+// Poll step while draining a scheduled texture upload.
 constexpr std::chrono::milliseconds kUploadPollInterval{5};
 
 // A 2x2 white RGBA PNG.
@@ -207,11 +204,11 @@ class SystemAssetRequestTest : public HeldAssetImportFixture
         return Registry().GetAssetGUID(path);
     }
 
-    // Drains a scheduled texture upload until the cache settles or the deadline expires.
+    // Drains a scheduled texture upload until the cache settles or the hang guard ends the wait.
     Rendering::TextureHandle WaitForScheduledUpload(const GUID& textureGuid)
     {
         TextureService& textures = m_Services->Textures();
-        const auto deadline = std::chrono::steady_clock::now() + kUploadTimeout;
+        const auto deadline = std::chrono::steady_clock::now() + Tests::kHangGuard;
         while (textures.IsUploadPending(textureGuid))
         {
             textures.FlushPendingUploads();
@@ -234,12 +231,10 @@ class SystemAssetRequestTest : public HeldAssetImportFixture
         return WaitForScheduledUpload(textureGuid);
     }
 
+    // A frame that waits for the held load returns only after the watchdog opened the gate.
     void StartFrameWatchdog()
     {
-        m_FrameWatchdog = std::thread([this] {
-            if (!m_FrameGate.WaitForRelease(kFrameWatchdog))
-                m_FrameGate.Release();
-        });
+        m_FrameWatchdog = std::thread([this] { m_FrameGate.OpenAfterHangGuard(); });
     }
 
     static AssetRequestState StateOf(const GUID& guid) { return Assets().GetAssetOrRequestLoad(guid).State; }
@@ -374,7 +369,10 @@ TEST_F(SystemAssetRequestTest, GetAssetOrRequestLoadStartsTheLoadOfAnIdRedirecte
     Registry().WaitForStartupScan("mount");
     ASSERT_TRUE(Registry().RegisterAsset(mountRoot / "held_morph_m.gltf", "mount"));
     ASSERT_EQ(Registry().GetAssetGUID(mountRoot / "held_morph_m.gltf"), recordGuid) << "the mount took another GUID";
-    ASSERT_EQ(Registry().ResolveGuid(recordGuid), recordGuid) << "the project store holds a redirect";
+    const auto project = Registry().ProjectSourcePinned();
+    ASSERT_FALSE(project && project->HasStore() && project->Store->ResolveRedirect(recordGuid))
+        << "the project store holds the redirect too";
+    ASSERT_EQ(Registry().ResolveGuid(recordGuid), newGuid) << "the redirect of the mount is not read";
 
     StartFrameWatchdog();
     EXPECT_EQ(StateOf(newGuid), AssetRequestState::Loading);

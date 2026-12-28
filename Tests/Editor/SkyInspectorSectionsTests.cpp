@@ -321,3 +321,24 @@ TEST(SkyInspectorSections, GroundRowsShowInEveryBelowHorizonMode)
     EXPECT_EQ(span.find("BelowHorizonMode"), std::string::npos)
         << "the ground rows are gated on the Below Horizon mode, but every mode bakes the ground bounce";
 }
+
+// The atmosphere aerosol preset and optical depth controls are physical world properties, so they
+// live in the Physical section (between Sky Exposure Trim and Ground (below horizon)), never Stylistic.
+TEST(SkyInspectorSections, AtmosphereAerosolControlLivesInPhysicalSection)
+{
+    const std::string panel = Flattened(SkyInspector());
+    ASSERT_FALSE(panel.empty()) << "the sky inspector source did not read; this test is vacuous";
+
+    const size_t exposureTrim = panel.find("\"Sky Exposure Trim\"");
+    const size_t atmosphereHeader = panel.find("AddTextBlock(physical, \"Atmosphere\"");
+    const size_t aerosolRows = panel.find("AddSkyAerosolRows(physical, ctx)");
+    const size_t groundHeader = panel.find("AddTextBlock(physical, \"Ground (below horizon)\"");
+    ASSERT_NE(exposureTrim, std::string::npos);
+    ASSERT_NE(groundHeader, std::string::npos);
+    EXPECT_NE(atmosphereHeader, std::string::npos) << "Atmosphere sub-header missing from Physical section";
+    EXPECT_NE(aerosolRows, std::string::npos) << "AddSkyAerosolRows missing from Physical section";
+    EXPECT_GT(atmosphereHeader, exposureTrim);
+    EXPECT_GT(aerosolRows, atmosphereHeader);
+    EXPECT_LT(aerosolRows, groundHeader);
+    EXPECT_EQ(panel.find("AddSkyAerosolRows(stylistic"), std::string::npos);
+}

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Input/InputScriptApi.h"
+#include "Platform/KeyStroke.h"
 
 // Shared key-code and modifier helpers for the input system and UI.
 //
@@ -21,13 +22,30 @@ namespace Input {
 // Use: #include "Input/InputSystem.h" for kModShift, kModControl, etc.
 // ---------------------------------------------------------------------------
 
-// Returns true if the given modifier mask has the "primary" shortcut modifier
-// pressed. On Windows/Linux this is Ctrl; on macOS this is Command (Super).
-inline bool IsPrimaryShortcutModifier(int mods)
+// Whether Ctrl or Command is held, with any other modifier. For the pointer: Ctrl+click, Ctrl+wheel, Alt+Ctrl+drag.
+// A handler of a key asks IsPrimaryShortcutModifier.
+inline bool IsPrimaryModifierHeld(int mods)
 {
     constexpr int kModControl = 0x0002;
     constexpr int kModSuper   = 0x0008;
     return (mods & (kModControl | kModSuper)) != 0;
+}
+
+// Whether a key pressed under `mods` is a primary shortcut, such as Ctrl+C or Command+C. Ctrl with Alt is none: AltGr,
+// which types letters, arrives as both on Windows and in its browsers.
+inline bool IsPrimaryShortcutModifier(int mods)
+{
+    constexpr int kModControl = 0x0002;
+    constexpr int kModAlt     = 0x0004;
+    constexpr int kModSuper   = 0x0008;
+    return (mods & kModSuper) != 0 || (mods & (kModControl | kModAlt)) == kModControl;
+}
+
+// The code that names a pressed key under `mods`: the key that the layout prints for a primary shortcut, so Ctrl+Z is
+// the key with a Z on it on every keyboard. Else the key's place, so W, A, S and D stay together.
+inline int ShortcutKey(const Platform::KeyStroke& key, int mods)
+{
+    return IsPrimaryShortcutModifier(mods) ? key.Printed : key.Place;
 }
 
 // ---------------------------------------------------------------------------
@@ -187,6 +205,12 @@ inline constexpr bool IsModifierKey(int key)
            key == kKeyCode_LeftSuper || key == kKeyCode_RightSuper;
 }
 
+// The keys that press the control with the focus: a button, a toggle, a row of a menu.
+inline constexpr bool IsActivationKey(int key)
+{
+    return key == kKeyCode_Enter || key == kKeyCode_NumPadEnter || key == kKeyCode_Space;
+}
+
 inline constexpr bool IsFunctionKey(int key)
 {
     return key >= kKeyCode_F1 && key <= kKeyCode_F12;
@@ -209,22 +233,23 @@ inline constexpr bool ProducesTextInput(int key)
     return key >= kKeyCode_NumPad0 && key <= kKeyCode_NumPadEqual && key != kKeyCode_NumPadEnter;
 }
 
-// The keystroke-level form of the above: true when this key event, under these
-// modifiers, is about to arrive as a character event — the condition under
-// which a focused text control claims the key. A primary-modifier chord never
-// composes. Alt is the platform split: Alt composes characters on macOS
-// (Option+F types 'ƒ'), so the keystroke is text and stays with the control;
-// on Windows and Linux Alt+letter is a chord that composes nothing, so it must
-// bubble to the binding that implements it.
+// Whether this key, under these modifiers, is about to arrive as a character, so that a focused text control claims it.
+// Option types on macOS; elsewhere Alt with a letter is a chord that types nothing. Ctrl with Alt is AltGr on Windows
+// and in a browser, and types. On Linux AltGr sets no modifier bit.
 inline bool ComposesTextInput(int key, int mods)
 {
     if (!ProducesTextInput(key) || IsPrimaryShortcutModifier(mods))
         return false;
+    constexpr int kModControl = 0x0002;
 #if defined(__APPLE__)
-    return true;
+    return (mods & kModControl) == 0;
 #else
     constexpr int kModAlt = 0x0004;
+#if defined(_WIN32) || defined(__EMSCRIPTEN__)
+    return (mods & kModAlt) == 0 || (mods & kModControl) != 0;
+#else
     return (mods & kModAlt) == 0;
+#endif
 #endif
 }
 

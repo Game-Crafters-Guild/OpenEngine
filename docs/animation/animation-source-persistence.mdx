@@ -64,7 +64,7 @@ Unchanged representation. A clip whose container cannot be recovered is also sav
 
 :::
 
-Loading parses the two fields as a group (`AnimatorSchema::ApplyProperties`). A pair with a missing half, a non-model source, or a `clipGuid` that contradicts the pair fails the group. SceneIO's per-property fallback then records the halves as degradation skips instead of installing half a pair. Redirected model GUIDs resolve through the normal scene resolver before the clip GUID is derived. Dependency enumeration reports the model container so packaging includes it.
+Loading parses the two fields as a group (`AnimatorSchema::ApplyProperties`). A pair with a missing half, a non-model source, or a `clipGuid` that contradicts the pair fails the group. The load then takes out the line that does not fit, gives it a row in the load report, and applies the other lines as a group again. Half a pair alone is never installed. Over a prefab that has a pair, a line for one half completes with the other half of the prefab. A standalone `clipGuid` beside half a pair stays. Redirected model GUIDs resolve through the normal scene resolver before the clip GUID is derived. Dependency enumeration reports the model container so packaging includes it.
 
 ## Playback resolution
 
@@ -76,7 +76,7 @@ Runtime bootstrap, the per-tick command owner, and Editor enter-Play share `Engi
 
 :::caution[Source still loading]
 
-Resolution reports *pending*. The Animator is left with the internal `AnimatorPlaybackCommand::Autoplay`, which `ProcessClipAnimatorCommands` retries each animation tick until the model lands. Autoplay applies the authored seek or section, blend, speed, and loop settings exactly once. An explicit `Pause` or `Stop` issued meanwhile replaces it. A model that can never load resolves as *not pending* and logs one warning. `Autoplay` is never serialized.
+Resolution reports *pending*. The Animator is left with the internal `AnimatorPlaybackCommand::Autoplay`, which `ProcessClipAnimatorCommands` retries each animation tick until the model lands and every model below the Animator is bound. Autoplay applies the authored seek or section, blend, speed, and loop settings exactly once. An explicit `Pause` or `Stop` issued meanwhile replaces it. A `Seek` keeps it and sets the time at which it begins. With a section, a start that waits begins at the start of the section. A model that can never load resolves as *not pending* and logs one warning. `Autoplay` is never serialized.
 
 :::
 
@@ -107,13 +107,13 @@ SkeletonRef.ownerMode = Entity
 SkeletonRef.instanceOwner = "root-entity-id"
 ```
 
-Every submesh and every animated helper node of one `ModelEntityFactory` spawn names the same owner, so they resolve to one runtime and one pose. A `MeshRenderer.modelAssetGuid` on the same entity selects the rig as well and follows model reassignment. Helper nodes have no mesh and rely on their own saved source.
+The root of one `ModelEntityFactory` spawn holds `SkeletonRef.sourceModelGuid` with the owner `Self`, and every skinned submesh names the root as its owner, so they resolve to one runtime and one pose. A `MeshRenderer.modelAssetGuid` on a skinned submesh selects the rig as well and follows model reassignment. A model that draws no skinned mesh saves its root with a `SkeletonRef` and an `AnimatorRef`, one entity per animated node with a `BoneSocket` that names the node, and its drawn parts as children of those node entities. Its parts save no `SkeletonRef`.
 
 :::
 
 :::caution[Numeric skeleton ids in an older scene]
 
-An older scene file may hold a `SkinnedMeshRenderer.skeletonId` line, a per-session `SkeletonStore` index. It is read and ignored today, and that reader is to be removed (tracked by issue #3932). A mesh in such a scene recovers its rig from its model GUID, as an independent `Self` instance. A helper node with neither a source nor a mesh has nothing to rebuild from. The resolver reports it once, naming the entity and the fix (re-spawn the model, or author `sourceModelGuid` and `instanceOwner`), and leaves it unresolved rather than animating nothing silently.
+An older scene file may hold a `SkinnedMeshRenderer.skeletonId` line, a per-session `SkeletonStore` index. The loader reads the line and ignores it. A mesh in such a scene recovers its rig from its model GUID, as an independent `Self` instance. A helper node with neither a source nor a mesh has nothing to rebuild from. The resolver reports it once, naming the entity and the fix (re-spawn the model, or author `sourceModelGuid` and `instanceOwner`), and leaves it unresolved rather than animating nothing silently.
 
 :::
 
@@ -126,7 +126,7 @@ An older scene file may hold a `SkinnedMeshRenderer.skeletonId` line, a per-sess
 - Every published non-zero `runtimeId` owns one `SkeletonStore` reference. The `OnRemove` hook (`ReleaseSkeletonRuntime`) drops it.
 - The store stamps each allocation with a generation (the create epoch). A component whose `runtimeGeneration` no longer matches its slot is a stale snapshot — a raw `DeserializeWorld` (play-mode exit, undo) or a byte-copied clone — and neither reuses nor releases the slot’s current occupant. Generation zero with no model source is the explicit procedural contract and releases as before.
 - The runtime records its `SkeletonRuntimeSource` (model, owner, World id, and reset generation). A cache joins an existing runtime only when that identity matches exactly.
-- The editor’s duplicate path (`CopiedEntityRuntimeRefs`) hands the clone its own runtime, remaps `instanceOwner` to the cloned owner, and stamps the new generation and source, so the resolver keeps that runtime instead of regrouping the clone under the original.
+- `CopiedEntityRuntimeRefs` gives each copy of an entity its own runtime, for a game and for the editor’s Duplicate. It points `instanceOwner` at the copied owner and stamps the new generation and source, so the resolver keeps that runtime instead of regrouping the copy under the original.
 - Store mutation (create, retain, release) never overlaps the animation and extraction waves. The generation read is lock-free behind the same publish/acquire pair the other runtime readers use.
 
 The `SkinnedMeshRenderer` inspector shows the rig source (model file), the rig owner (entity), and whether the runtime is resolved. The per-session ids are not shown.

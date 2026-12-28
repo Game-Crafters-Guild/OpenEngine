@@ -65,6 +65,8 @@ namespace Rendering {
         bool SupportsTimestamps(const CommandList* commandList) const override;
         uint32_t WriteTimestamp(CommandList* commandList, TimestampPoint point,
                                 const std::string& name = "") override;
+        uint32_t ReserveTimestamp(const CommandList* commandList) override;
+        void WriteReservedTimestamp(CommandList* commandList, uint32_t queryIndex) override;
         // vkCmdWriteTimestamp is a pipeline point, so TimestampPoint is unused here.
         TimestampSemantics GetTimestampSemantics() const override
         {
@@ -153,6 +155,9 @@ namespace Rendering {
         void CollectPipelineStatsResults(uint32_t frameIndex);
         void ResetTimestampPoolSlice(uint32_t frameIndex);
         uint32_t GetFrameQueryIndex(uint32_t baseIndex, uint32_t perFrameMax) const;
+        // Takes the frame's next timestamp query for `queueFamilyIndex` and returns its index, or
+        // UINT32_MAX when the family has no timestamps or the frame's queries are used up.
+        uint32_t TakeTimestampQuery(uint32_t queueFamilyIndex, const std::string& name);
 
         // Helper method to get VkCommandBuffer from CommandList
         VkCommandBuffer GetVkCommandBuffer(CommandList* commandList) const;

@@ -9,17 +9,24 @@
 // which BYTES end up cached.
 
 #include "Rendering/Core/Device.h"
-#include "Rendering/Core/HotReloadIntegration.h"
+#include "Rendering/Core/Pipeline/FramePipelineWork.h"
+#include "Rendering/Materials/Shader/ShaderCompileService.h"
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "Engine/Rendering/ShaderCompilationCache.h"
 #include "Engine/Rendering/ShaderCompileErrorLog.h"
+#include "ScopedShippedContent.h"
+#include "TestTempDir.h"
 
 using namespace GameEngine;
 using namespace GameEngine::Engine::Renderer;
@@ -165,6 +172,27 @@ TEST_F(ShaderCompilationCacheTest, InvalidateGlobalEntry_ForcesGlobalRecompile)
     EXPECT_EQ(m_cache.GetEntryCount(), 1u);
 }
 
+// A material document that is only in the game's packed file has not vanished: its compile failure is reported.
+TEST_F(ShaderCompilationCacheTest, ACompileFailureOfAMaterialInThePackedFileIsReported)
+{
+    // Declared before the mount, so that the mount ends before the folder goes, also when an assertion fails.
+    const TestUtils::ScopedTempDir game(TestUtils::MakeUniqueTempDirectory("ge-packed-material-failure"));
+    const std::filesystem::path material = game.Path() / "Materials" / "Probe.material";
+    GameEngine::FileSystem::ScopedShippedContent::Files files;
+    files.emplace_back("Materials/Probe.material", std::vector<std::uint8_t>{'{', '}'});
+    const GameEngine::FileSystem::ScopedShippedContent packed(game.Path() / "Content.gepak", game.Path(), files);
+    ASSERT_FALSE(std::filesystem::exists(material));
+
+    ShaderCompileErrorLog log;
+    m_cache.SetErrorLog(&log);
+    EXPECT_EQ(m_cache.GetOrCompile(MakeTestKey("surface_a.glsl"), MakeTestSpec("surface_a.glsl"), m_fakeContext,
+                                   "PackedProbe", material, ShaderSourceKind::SpirV),
+              nullptr);
+    m_cache.SetErrorLog(nullptr);
+    ASSERT_EQ(log.Count(), 1u);
+    EXPECT_EQ(log.Snapshot().front().MaterialAssetPath, material);
+}
+
 // --- Invalidation-epoch guard: the in-flight-compile resurrection race ---
 //
 // A compile already in flight when an edit notification lands must NOT publish
@@ -282,6 +310,32 @@ class ShaderCompilationCacheEpochTest : public ::testing::Test
     Rendering::MaterialBuildContext m_ctx;
     ShaderCompilationCache m_cache;
 };
+
+TEST_F(ShaderCompilationCacheEpochTest, LayoutNamesBelongToTheRetainedVariant)
+{
+    WriteSurface("vec3(0.0, 1.0, 0.0)");
+    auto variant = m_cache.GetOrCompile(MakeKey(), MakeSpec(), m_ctx, "LayoutNames", {}, ShaderSourceKind::SpirV);
+    ASSERT_NE(variant, nullptr);
+    ASSERT_NE(variant->meta, nullptr);
+
+    // Layouts borrow the reflected names. Compare addresses without reading a possibly expired string.
+    size_t checked = 0;
+    for (const auto& layout : variant->setLayouts)
+    {
+        for (const auto& binding : layout.bindings)
+        {
+            const auto ownsName = [&](const DescriptorSetMeta& set)
+            {
+                return std::ranges::any_of(set.Bindings, [&](const DescriptorBindingMeta& reflected) {
+                    return reflected.Binding == binding.binding && reflected.Name.c_str() == binding.debugName;
+                });
+            };
+            ASSERT_TRUE(std::ranges::any_of(variant->meta->Sets, ownsName)) << "binding " << binding.binding;
+            ++checked;
+        }
+    }
+    EXPECT_GT(checked, 0u);
+}
 
 TEST_F(ShaderCompilationCacheEpochTest, InvalidateDuringCompile_DoesNotResurrectGlobalEntry)
 {
@@ -862,4 +916,55 @@ TEST_F(ShaderCompilationCacheClosureTest, SharedKeyRefailure_ClearedForEveryRepo
     ASSERT_NE(m_cache.GetOrCompile(key, MakeSpec(), m_ctx, "C", materialC, ShaderSourceKind::SpirV), nullptr);
     EXPECT_EQ(errors.Count(), 0u) << "the fixed shared shader must clear the rows of A and B";
     m_cache.SetErrorLog(nullptr);
+}
+
+// One request counts once, although its build also misses the cache on disk. A hit counts nothing, and neither
+// does a compile on another thread.
+TEST_F(ShaderCompilationCacheEpochTest, ACompileOfTheFrameThreadIsCountedOnceUnderItsMaterialsName)
+{
+    WriteSurface("vec3(0.0, 0.0, 1.0)");
+    FramePipelineWork::SetFrameThread();
+    const uint64_t before = FramePipelineWork::Read().Compiles;
+
+    ASSERT_NE(m_cache.GetOrCompile(MakeKey(), MakeSpec(), m_ctx, "FrameCompile", {}, ShaderSourceKind::SpirV), nullptr);
+    const FramePipelineWork::Counts compiled = FramePipelineWork::Read();
+    EXPECT_EQ(compiled.Compiles, before + 1);
+    EXPECT_EQ(compiled.LastCompile, "FrameCompile");
+
+    m_cache.GetOrCompile(MakeKey(), MakeSpec(), m_ctx, "FrameHit", {}, ShaderSourceKind::SpirV);
+    EXPECT_EQ(FramePipelineWork::Read().Compiles, before + 1) << "a program in memory was counted";
+
+    m_cache.Clear();
+    const auto worker = std::async(
+        std::launch::async,
+        [this] { return m_cache.GetOrCompile(MakeKey(), MakeSpec(), m_ctx, "WorkerCompile", {}, ShaderSourceKind::SpirV); });
+    worker.wait();
+    EXPECT_EQ(FramePipelineWork::Read().Compiles, before + 1) << "a compile of another thread was counted";
+}
+
+// The frame thread that asks for a program that a worker compiles waits for that worker: the wait counts.
+TEST_F(ShaderCompilationCacheEpochTest, AWaitOfTheFrameThreadForAnotherThreadsCompileIsCounted)
+{
+    WriteSurface("vec3(0.5, 0.0, 1.0)");
+    FramePipelineWork::SetFrameThread();
+    const uint64_t before = FramePipelineWork::Read().Compiles;
+    std::promise<void> entered;
+    m_cache.SetCompileEnteredHookForTesting(
+        [&entered]
+        {
+            entered.set_value();
+            // Holds the compile until the frame thread is counted: it then waits for this compile.
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (FramePipelineWork::Read().LastCompile != "FrameWait" &&
+                   std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        });
+    auto worker = std::async(
+        std::launch::async,
+        [this] { return m_cache.GetOrCompile(MakeKey(), MakeSpec(), m_ctx, "WorkerCompile", {}, ShaderSourceKind::SpirV); });
+    entered.get_future().wait();
+    const auto waited = m_cache.GetOrCompile(MakeKey(), MakeSpec(), m_ctx, "FrameWait", {}, ShaderSourceKind::SpirV);
+    EXPECT_EQ(waited, worker.get()) << "positive control: the frame thread received the worker's program";
+    Disarm();
+    EXPECT_EQ(FramePipelineWork::Read().Compiles, before + 1);
 }

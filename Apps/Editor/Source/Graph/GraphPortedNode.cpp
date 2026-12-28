@@ -101,7 +101,7 @@ const UITemplateNode* LoadPortedInnerTemplate()
     s_Tried = true;
 
     const auto path = Editor::GetEditorGlobalPaths().installAssetsRoot / kPortedNodeTemplateRel;
-    if (!UIParsing::XMLParser::ParseLayoutTemplateFromFile(path.string(), s_Root) || !s_Root)
+    if (!UIParsing::XMLParser::ParseLayoutTemplateFromFile(path, s_Root) || !s_Root)
     {
         Logger::Log::Warning("GraphPortedNode: inner template '{}' missing or unreadable; using C++ body",
                              path.generic_string());
@@ -243,14 +243,63 @@ std::uint32_t PackSrgbArgb(float r, float g, float b)
 
 int ParseFloatsFromText(const std::string& text, float* out, int count)
 {
+    if (!out || count <= 0)
+        return 0;
+
+    const std::string_view view = TrimWhitespaceView(text);
+    if (view.empty())
+        return 0;
+
+    const char* cursor = view.data();
+    const char* end = cursor + view.size();
+
+    // Skip a leading GLSL vector/type constructor prefix (`vec3(`, `dvec3 (`,
+    // `ivec2(`, `uvec4(`, `bvec3(`, etc.) so the digit in the type name is never
+    // parsed as component 0.
+    bool hadConstructorPrefix = false;
+    if (std::isalpha(static_cast<unsigned char>(*cursor)) || *cursor == '_')
+    {
+        const char* probe = cursor + 1;
+        while (probe < end && (std::isalnum(static_cast<unsigned char>(*probe)) || *probe == '_'))
+            ++probe;
+        const std::string_view afterIdent =
+            TrimWhitespaceView(std::string_view(probe, static_cast<size_t>(end - probe)));
+        if (!afterIdent.empty() && afterIdent.front() == '(')
+        {
+            cursor = afterIdent.data() + 1;
+            hadConstructorPrefix = true;
+        }
+    }
+
     int n = 0;
-    const char* cursor = text.c_str();
-    const char* end = cursor + text.size();
+    int parenDepth = hadConstructorPrefix ? 1 : 0;
+    bool sawComma = false;
     while (cursor < end && n < count)
     {
         while (cursor < end && !(std::isdigit(static_cast<unsigned char>(*cursor)) ||
                                  *cursor == '-' || *cursor == '+' || *cursor == '.'))
+        {
+            if (hadConstructorPrefix)
+            {
+                if (*cursor == '(')
+                {
+                    ++parenDepth;
+                }
+                else if (*cursor == ')')
+                {
+                    if (--parenDepth <= 0)
+                    {
+                        cursor = end;
+                        break;
+                    }
+                }
+                else if (*cursor == ',' && parenDepth == 1)
+                {
+                    sawComma = true;
+                }
+            }
             ++cursor;
+        }
         if (cursor >= end)
             break;
         char* parsedEnd = nullptr;
@@ -259,6 +308,15 @@ int ParseFloatsFromText(const std::string& text, float* out, int count)
             break;
         out[n++] = value;
         cursor = parsedEnd;
+    }
+
+    // GLSL single-argument constructor broadcast (`vec2(1.0)` -> `(1.0, 1.0)`,
+    // `vec3(0.5)` -> `(0.5, 0.5, 0.5)`).
+    if (hadConstructorPrefix && n == 1 && !sawComma && count > 1)
+    {
+        for (int i = 1; i < count; ++i)
+            out[i] = out[0];
+        n = count;
     }
     return n;
 }

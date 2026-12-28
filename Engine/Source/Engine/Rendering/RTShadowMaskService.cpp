@@ -1,13 +1,16 @@
 #include "Engine/Rendering/RTShadowMaskService.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <format>
+#include <span>
 #include <string>
+#include <type_traits>
 
-#include "Engine/Rendering/Pipeline/Nodes/PipelineNodeUtils.h"
 #include "Engine/Rendering/ShadowMapRenderFeature.h"
 #include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
@@ -18,6 +21,8 @@
 #include "Mathematics/WorldPosition.h"
 #include "Rendering/Camera/CameraTypes.h"
 #include "Rendering/Core/Device.h"
+#include "Rendering/Core/GPUInstanceDepthClass.h"
+#include "Rendering/Core/GPUInstanceWorldKey.h"
 #include "Rendering/Core/GPUScene.h"
 #include "Rendering/Core/NamedDescriptorWriter.h"
 #include "Rendering/Core/PassPhase.h"
@@ -32,16 +37,12 @@ namespace GameEngine::Engine::Renderer
 namespace
 {
 
-// GPUInstance.flags bit 0 — the cast-shadows bit, the same predicate the
-// shadow cull applies (frustum_culling.comp "shadow dispatches drop
-// non-casters").
-constexpr uint32_t kInstanceFlagCastShadows = 1u;
+// Casting rows without a built mesh structure that the line on a change of their count names.
+constexpr uint32_t kMaxNamedRowsWithoutMeshStructure = 4;
 
-// Degenerate-transform bound (world units) for the TLAS ingestion tripwire:
-// anything positioned/scaled beyond this is sky-dome/fx-scale content whose
-// BVH extents can wedge driver builders. Raster ignores such casters too
-// (they fall outside every cascade), so skipping them is quality-neutral.
-constexpr float kMaxSaneWorldUnits = 1.0e6f;
+// TLAS instance-mask bit of the casters whose caster set owns no bit of its own (ChooseCasterSets). Every
+// view traces it, so such a caster keeps its shadow in every view.
+constexpr uint32_t kSharedCasterSetBit = 1u << 7;
 
 // Mask-pass ray parameters (world units, metre-scale content). tMin plus the
 // normal-offset origin bias suppress self-intersection with the receiver's own
@@ -53,42 +54,30 @@ constexpr float kMaskRayTMin            = 0.01f;
 constexpr float kMaskRayTMax            = 1.0e4f;
 constexpr float kMaskNormalOffsetBias   = 0.03f;
 
-// Soft-shadow cone jitter advances through this many frames, then repeats. The
-// shader hashes the phase in float; a phase kept this small keeps every fract()
-// stage at full precision (a raw frame index in the tens of thousands leaves
-// the first stage with 16-32 distinct levels and neighbour pixels sharing
-// samples). TAA's history weight (~0.95) integrates fewer frames than this.
+// Soft-shadow cone jitter advances through this many frames, then repeats.
+// Keeping phase below 64 keeps fract((phase * float(rayCount)) * kR2) precise in float
+// (phase * rays <= 252, 252 * kR2 <= 190.3); TAA's history weight (~0.95) integrates fewer frames.
 constexpr uint64_t kSoftShadowJitterCycle = 64;
 
-// Rays per pixel by RayTracedShadowQuality. Quality holds a fractional occlusion
-// in the pixel itself (levels of 1/4), so its denoise footprint is halved: the
-// kernel then removes residual noise without averaging a thin contact shadow
-// or the physical sun's 1-2 texel penumbra away.
-constexpr uint32_t kPerformanceRaysPerPixel = 1;
-constexpr uint32_t kQualityRaysPerPixel     = 4;
-constexpr int      kQualityDenoiseRadiusDivisor = 2;
+// Rays per pixel and Quality sigma scale (1 / sqrt(2)). Scaling spatial sigma by 1 / sqrt(2)
+// halves Gaussian area so 4 rays per pixel stay sharper with lower variance than 1 ray.
+constexpr uint32_t kPerformanceRaysPerPixel  = 1;
+constexpr uint32_t kQualityRaysPerPixel      = 4;
+constexpr float    kQualityDenoiseSigmaScale = 0.70710678f;
 
-// Spatial-denoise footprint. The mask's per-frame stipple must be averaged over a
-// window no WIDER than the penumbra, or a narrow (small-sun) penumbra is fattened
-// into a wide one. The penumbra's screen size scales with the sun's angular
-// diameter, so the kernel radius does too — clamped to [1, kDenoiseMaxRadius].
-// (~1 texel/degree: 0.53 deg physical sun -> radius 1, 3 deg -> 3, artistic
-// 10 deg -> the cap.) At angular diameter 0 no denoise pass is declared, so a
-// hard shadow stays byte-exact hard.
+// Kernel radius in texels per degree, clamped to [1, kDenoiseMaxRadius] in Performance
+// (0.53 deg -> 1, 3 deg -> 3, 10 deg -> 4). In Quality, radius is ceil(sigma / 0.5)
+// (10 deg -> 3). Angular diameter 0 declares no denoise pass.
 constexpr float kDenoiseRadiusPerDegree = 1.0f;
 // Must equal kMaxRadius in rt_shadow_denoise.comp: the kernel stages a tile
 // with exactly this border into shared memory.
 constexpr int   kDenoiseMaxRadius       = 4;
-// Bilateral weights. The plane tolerance is a multiple of the kernel's
-// view-space footprint (texel size at the receiver's depth x kernel radius): a
-// tap that far off the receiver's tangent plane is down-weighted to e^-0.5, and
-// one 2.5x that far is rejected. Scaling with the footprint, not with depth,
-// keeps a low step from leaking light into its contact shadow at any distance,
-// while a curved receiver deviates from its tangent plane by a small fraction
-// of the footprint and passes. The spatial Gaussian sigma is in texels relative
-// to the radius (center-weighted).
+// Plane tolerance multiplies the kernel's view-space footprint (texel size times radius).
+// Spatial sigma equals radius * kDenoiseSpatialSigmaScale in Performance.
+// Quality scales Performance sigma by kQualityDenoiseSigmaScale (1/sqrt(2), floor 0.5).
 constexpr float kDenoisePlaneToleranceTexels = 1.0f;
 constexpr float kDenoiseSpatialSigmaScale    = 0.5f;
+constexpr float kDenoiseMinSpatialSigma      = 0.5f;
 
 // Render-graph pool / pass names carry the view id; formatted into a fixed
 // buffer so the per-frame declaration path allocates nothing.
@@ -99,11 +88,23 @@ void FormatViewName(char (&out)[kViewNameCapacity], const char* prefix, uint32_t
     std::snprintf(out, kViewNameCapacity, "%s%u%s", prefix, viewId, suffix);
 }
 
+constexpr TlasInstanceUploadRing::SlotNames kRTShadowMaskTlasInstanceSlotNames = {
+    "RTShadowMask.TlasInstances.0",
+    "RTShadowMask.TlasInstances.1",
+    "RTShadowMask.TlasInstances.2",
+    "RTShadowMask.TlasInstances.3",
+    "RTShadowMask.TlasInstances.4",
+};
+static_assert(kRTShadowMaskTlasInstanceSlotNames.size() == 5u,
+              "Update kRTShadowMaskTlasInstanceSlotNames when kMaxSupportedFramesInFlight changes");
+
 }  // namespace
 
 RTShadowMaskService::RTShadowMaskService(SceneAccelerationStructureService* sceneAS,
                                          Rendering::GPUScene* gpuScene)
-    : m_SceneAS(sceneAS), m_GpuScene(gpuScene)
+    : m_SceneAS(sceneAS),
+      m_GpuScene(gpuScene),
+      m_TlasInstanceRing(kRTShadowMaskTlasInstanceSlotNames)
 {
     m_Backend = m_SceneAS ? m_SceneAS->GetBackend() : nullptr;
     m_Device  = m_SceneAS ? m_SceneAS->GetDevice() : nullptr;
@@ -113,12 +114,29 @@ RTShadowMaskService::~RTShadowMaskService()
 {
     if (m_SceneAS && m_TlasSlot.IsValid())
         m_SceneAS->ReleaseTlasChannel(m_TlasSlot);
-    for (const RetiredInstanceBuffer& r : m_RetiredInstanceBuffers)
-    {
-        if (r.Buffer.IsValid() && m_Device)
-            m_Device->DestroyBuffer(r.Buffer);
-    }
     // BLAS/TLAS objects are backend-owned; the device tears the backend down.
+}
+
+RTShadowMaskService::DenoiseKernel RTShadowMaskService::ResolveDenoiseKernel(
+    float lightAngularDiameterDegrees, bool highQuality)
+{
+    if (!(lightAngularDiameterDegrees > 0.0f))
+        return {1, kDenoiseMinSpatialSigma};
+
+    const float maxDegrees = static_cast<float>(kDenoiseMaxRadius) / kDenoiseRadiusPerDegree;
+    const float clampedDegrees = std::min(lightAngularDiameterDegrees, maxDegrees);
+    const int performanceRadius = std::clamp(
+        static_cast<int>(std::lround(clampedDegrees * kDenoiseRadiusPerDegree)),
+        1, kDenoiseMaxRadius);
+    const float performanceSigma = static_cast<float>(performanceRadius) * kDenoiseSpatialSigmaScale;
+    if (!highQuality)
+        return {performanceRadius, performanceSigma};
+
+    const float qualitySigma = std::max(performanceSigma * kQualityDenoiseSigmaScale, kDenoiseMinSpatialSigma);
+    const int qualityRadius = std::clamp(
+        static_cast<int>(std::ceil(qualitySigma / kDenoiseSpatialSigmaScale)),
+        1, kDenoiseMaxRadius);
+    return {qualityRadius, qualitySigma};
 }
 
 Mathematics::Matrix4x4 RTShadowMaskService::WorldFromView(const Rendering::CameraData& camera)
@@ -138,46 +156,25 @@ uint32_t RTShadowMaskService::GetBlasCount() const
     return m_SceneAS ? m_SceneAS->GetBlasCount() : 0u;
 }
 
-void RTShadowMaskService::TickDeferredReclaim()
-{
-    // Retire instance buffers older than the frames-in-flight margin (+1 for
-    // the same conservative slack the AS backend uses). By retirement time
-    // the device's timeline watermark is past the buffer's frame, so
-    // DestroyBuffer's deferred path is safe.
-    ++m_FrameClock;
-    constexpr uint64_t kRetireMargin = Rendering::IDevice::kMaxSupportedFramesInFlight + 1;
-    std::erase_if(m_RetiredInstanceBuffers,
-                  [&](const RetiredInstanceBuffer& r)
-                  {
-                      if (m_FrameClock - r.FrameStamp <= kRetireMargin)
-                          return false;
-                      m_Device->DestroyBuffer(r.Buffer);
-                      return true;
-                  });
-}
-
 void RTShadowMaskService::TickInactive()
 {
     if (m_TlasSlot.IsValid())
         ReleaseAccelerationStructures();
-
-    // Only this service's retired instance buffers remain (the frame spine
-    // drains the backend's queue). Keep their clock ticking until they drain,
-    // then go fully quiescent.
-    if (!m_RetiredInstanceBuffers.empty())
-        TickDeferredReclaim();
 }
 
 void RTShadowMaskService::OnDeviceRebuilt()
 {
     m_MaskSampler = {};
     m_TerrainSampler = {};
-    m_RetiredInstanceBuffers.clear();
     m_TlasContentValid  = false;
+    m_TlasScheduledFor  = {};
     m_BuiltInstanceHash = 0;
     m_PendingTlasHash   = 0;
     m_LastInstanceCount = 0;
     m_TlasBuildExecuted.reset();
+    m_TlasConfirmTokenPool.Clear();
+    m_PendingBlasBuildsScratch.clear();
+    m_TlasInstanceRing.Reset();
     m_HaveCasterEpoch = false;
     m_LastCasterEpoch = 0;
 }
@@ -191,18 +188,22 @@ void RTShadowMaskService::ReleaseAccelerationStructures()
     m_SceneAS->ReleaseTlasChannel(m_TlasSlot);
     m_TlasSlot = {};
 
-    // Every service-side reference to the released TLAS dies with it.
-    // Retired instance-staging buffers are NOT freed here — they keep their
-    // frame-stamped margin and drain through TickDeferredReclaim, which
-    // TickInactive keeps pumping.
+    // Every service-side reference to the released TLAS dies with it; the
+    // persistent instance ring ages out with the render graph's idle pool.
     m_TlasContentValid  = false;  // closes CanDeclareMaskPass with immediate effect
+    m_TlasScheduledFor  = {};
     m_BuiltInstanceHash = 0;
     m_PendingTlasHash   = 0;
     m_LastInstanceCount = 0;
+    m_LastLeftOut       = {};
+    m_ReportedRowsWithoutMeshStructure = 0;
     m_TlasBuildExecuted.reset();
+    m_TlasConfirmTokenPool.Clear();
+    m_PendingBlasBuildsScratch.clear();
+    m_TlasInstanceRing.Reset();
     // Belt over the validity braces above: even if the caster epoch sum did
     // not move while inactive, the next Schedule sees epochChanged and
-    // refreshes — the rebuild never depends on external content changing.
+    // refreshes -- the rebuild never depends on external content changing.
     m_HaveCasterEpoch = false;
     m_LastCasterEpoch = 0;
     // New episode for the tripwire and the steady-state summary: the rebuild
@@ -216,15 +217,16 @@ void RTShadowMaskService::ReleaseAccelerationStructures()
 
 void RTShadowMaskService::Schedule(Rendering::RenderGraph::RGFrame& frame, uint64_t casterEpoch)
 {
+    m_TlasScheduledFor = {};
     if (!m_Backend || !m_SceneAS || !m_GpuScene)
         return;
-    // Claim the pool while tracing; TickInactive released it.
-    if (!m_TlasSlot.IsValid())
+    // Claim the pool while tracing; TickInactive released it. The pool sweeps for BLAS candidates only while a
+    // channel is held, so on the frame of the claim no build of the casters' meshes is pending yet.
+    const bool channelClaimedThisFrame = !m_TlasSlot.IsValid();
+    if (channelClaimedThisFrame)
         m_TlasSlot = m_SceneAS->AcquireTlasChannel("RTShadowMask");
     if (!m_TlasSlot.IsValid())
         return;
-
-    TickDeferredReclaim();
 
     // TLAS exec confirmation (epoch gate): a declared TLAS build becomes the
     // trusted content only after its exec provably ran — mirroring the shared
@@ -253,79 +255,94 @@ void RTShadowMaskService::Schedule(Rendering::RenderGraph::RGFrame& frame, uint6
     //    reserve its scratch region (shared service; see CollectPendingBuilds
     //    doc for the once-per-frame claim semantics).
     std::shared_ptr<SceneAccelerationStructureService::BuildConfirmToken> blasConfirmToken;
-    std::vector<SceneAccelerationStructureService::PendingBlasBuild> builds =
-        m_SceneAS->CollectPendingBuilds(blasConfirmToken);
-    if (!builds.empty())
+    m_SceneAS->CollectPendingBuilds(m_PendingBlasBuildsScratch, blasConfirmToken);
+    if (!m_PendingBlasBuildsScratch.empty())
         m_LoggedSummary = false;  // re-arm: one summary per settled build burst
 
-    // 3. Epoch gate (G1). An unchanged caster epoch with no newly-ready BLAS
-    //    and confirmed TLAS content means the current TLAS is exact — with no
-    //    pending BLAS builds either, no pass is declared at all (idle ASBuild
-    //    cost is zero, CPU and GPU).
+    // 3. Epoch gate (G1): with no caster-epoch change, no newly Ready BLAS, no change of the pool's BLAS address
+    //    epoch and confirmed TLAS content, the TLAS is exact. With no pending BLAS build either, no pass is declared.
     const bool epochChanged = !m_HaveCasterEpoch || casterEpoch != m_LastCasterEpoch;
     m_HaveCasterEpoch       = true;
     m_LastCasterEpoch       = casterEpoch;
-    const bool needRefresh  = epochChanged || anyBecameReady || !m_TlasContentValid;
-    if (!needRefresh && builds.empty())
+    const uint64_t blasAddressEpoch = m_SceneAS->GetBlasAddressEpoch();
+    const bool blasAddressChanged   = blasAddressEpoch != m_LastBlasAddressEpoch;
+    m_LastBlasAddressEpoch          = blasAddressEpoch;
+    const bool needRefresh = epochChanged || anyBecameReady || blasAddressChanged || !m_TlasContentValid;
+    // A row that waits for a build of this burst joins after it: the rows that stay out are named only then.
+    const bool buildsSettled = m_PendingBlasBuildsScratch.empty() && !channelClaimedThisFrame;
+    if (!needRefresh && m_PendingBlasBuildsScratch.empty())
+    {
+        if (buildsSettled)
+            LogRowsWithoutMeshStructure();
         return;
+    }
 
     // 4. Refresh frames rebuild the filtered instance records into the CPU
     //    scratch (v0 CPU-written array; the compute writer over the instance
     //    SSBO arrives with G2 mover epochs) and hash them: the epoch signal
     //    over-invalidates (any vertex-mod shadow caster bumps it every frame
     //    — wind foliage), and the hash keeps those spurious bumps off the GPU.
-    //    Filter mirrors the raster shadow lane: cast-shadows bit
-    //    (frustum_culling.comp), skinned excluded (prototype),
-    //    tombstones/no-BLAS/pending meshes drop via the Ready check.
+    //    Filter mirrors the raster shadow lane: empty rows, rows without the
+    //    cast-shadows bit (frustum_culling.comp), skinned rows, and rows whose
+    //    mesh has no ready BLAS drop out. The caster sets become
+    //    instance-mask bits that each view's rays test (RayMaskForView).
     bool doTlasBuild     = false;
     uint32_t count       = 0;
     uint64_t refreshHash = 0;
+    CasterSetChoice casterSets{};
     if (needRefresh)
     {
         const std::vector<Rendering::GPUInstance>& instances = m_GpuScene->GetInstances();
         m_InstanceScratch.clear();
         m_InstanceScratch.reserve(instances.size());
-        uint64_t skippedDegenerate = 0;
+        m_InstanceCasterSetScratch.clear();
+        m_InstanceCasterSetScratch.reserve(instances.size());
+        LeftOutRows leftOut{};
         for (uint32_t i = 0; i < instances.size(); ++i)
         {
             const Rendering::GPUInstance& inst = instances[i];
-            if ((inst.flags & kInstanceFlagCastShadows) == 0u)
+            if (inst.meshIndex == Rendering::GPUScene::kTombstoneMeshIndex)
+            {
+                ++leftOut.Empty;
                 continue;
+            }
+            if ((inst.flags & Rendering::kInstanceFlagCastsShadows) == 0u)
+            {
+                ++leftOut.NotCasting;
+                continue;
+            }
             if (inst.skinPaletteOffset != 0u)
+            {
+                ++leftOut.Skinned;
                 continue;
+            }
             // GetBlasAddress already folds the Ready check (0 = not ready);
             // one shared-service lookup instead of an IsBlasReady + address
             // pair, since we need the address itself further down anyway.
             const uint64_t blasAddress = m_SceneAS->GetBlasAddress(inst.meshIndex);
             if (blasAddress == 0)
+            {
+                ++leftOut.NoMeshStructure;
                 continue;
+            }
 
             // Degenerate-transform tripwire: non-finite or astronomically
-            // scaled instances (sky-dome/fx quads at 1e5+ world scale) are
-            // exactly the inputs that can wedge a driver-side BVH builder — a
-            // hung build is a 2-second TDR, not a wrong shadow. Skip and
-            // count, never ingest.
-            const Mathematics::Matrix4x4 worldMatrix =
-                ComposeWorldModelMatrix(inst.transform, inst.sectorPacked[0], inst.sectorPacked[1]);
-            const float* elements = worldMatrix.Data();
-            bool sane = std::isfinite(inst.boundingRadius)
-                        && inst.boundingRadius < kMaxSaneWorldUnits;
-            for (int f = 0; f < 16 && sane; ++f)
+            // scaled instances (sky-dome/fx quads at kMaxTracedInstanceUnits+)
+            // can wedge driver-side BVH builders — skip and count, never ingest.
+            Mathematics::Matrix4x4 worldMatrix;
+            if (!ComposeTracedInstanceMatrix(inst, Mathematics::Vector3Int{}, worldMatrix))
             {
-                sane = std::isfinite(elements[f]) && std::fabs(elements[f]) < kMaxSaneWorldUnits;
-            }
-            if (!sane)
-            {
-                ++skippedDegenerate;
+                ++leftOut.DegenerateTransform;
                 continue;
             }
+            const float* elements = worldMatrix.Data();
 
             Rendering::TlasInstanceData dst{};
             // Column-major mat4 -> VkTransformMatrixKHR row-major 3x4.
             for (uint32_t r = 0; r < 3; ++r)
                 for (uint32_t c = 0; c < 4; ++c)
                     dst.Transform[r * 4 + c] = elements[c * 4 + r];
-            dst.CustomIndexAndMask = (i & 0x00FFFFFFu) | (0xFFu << 24);
+            dst.CustomIndexAndMask = i & 0x00FFFFFFu; // WriteCasterSetBits adds the mask bits
             // Facing cull disabled: a caster occludes regardless of winding,
             // which also makes the mirrored-winding bit (flags bit 4)
             // irrelevant here.
@@ -333,18 +350,25 @@ void RTShadowMaskService::Schedule(Rendering::RenderGraph::RGFrame& frame, uint6
                 Rendering::kTlasInstanceFlagTriangleFacingCullDisable << 24;
             dst.BlasAddress = blasAddress;
             m_InstanceScratch.push_back(dst);
+            m_InstanceCasterSetScratch.push_back(CasterSetOf(inst));
         }
+        CountCastersPerSet();
+        casterSets = ChooseCasterSets(m_CastersPerSet);
+        WriteCasterSetBits(casterSets);
+        WarnOnSharedCasterSets(casterSets);
         count               = static_cast<uint32_t>(m_InstanceScratch.size());
         m_LastInstanceCount = count;
-        m_SkippedDegenerate += skippedDegenerate;
-        if (skippedDegenerate > 0 && !m_WarnedDegenerate)
+        m_LastLeftOut       = leftOut;
+        if (buildsSettled)
+            LogRowsWithoutMeshStructure();
+        if (leftOut.DegenerateTransform > 0 && !m_WarnedDegenerate)
         {
             m_WarnedDegenerate = true;
             Logger::Log::Warning(
                 "RTShadowMask: {} instance(s) with non-finite or >1e6-unit transforms "
-                "skipped (BVH-builder safety tripwire; first occurrence, further "
-                "skips counted silently)",
-                skippedDegenerate);
+                "skipped (BVH-builder safety tripwire; first occurrence, the steady-state "
+                "line counts later skips)",
+                leftOut.DegenerateTransform);
         }
 
         // FNV-1a over the record bytes, seeded with the count so N zeroed
@@ -358,134 +382,286 @@ void RTShadowMaskService::Schedule(Rendering::RenderGraph::RGFrame& frame, uint6
             refreshHash *= 1099511628211ull;
         }
         doTlasBuild = !m_TlasContentValid || refreshHash != m_BuiltInstanceHash;
+        // Byte-identical records keep each caster's bit, but a bit's caster set can change with them.
+        if (!doTlasBuild)
+        {
+            m_CasterSets     = casterSets.Sets;
+            m_CasterSetCount = casterSets.SetCount;
+        }
     }
 
-    if (!doTlasBuild && builds.empty())
+    if (!doTlasBuild && m_PendingBlasBuildsScratch.empty())
         return;  // spurious epoch bump: TLAS content byte-identical, nothing to record
-
-    // 5. Rebuild frames stage the records into a FRESH frame-lifetime buffer
-    //    (see m_RetiredInstanceBuffers) and reserve TLAS scratch.
-    Rendering::BufferHandle instanceBufferHandle{};
-    if (doTlasBuild)
-    {
-        Rendering::BufferDesc instDesc{};
-        instDesc.size = std::max<uint64_t>(count, 1u) * sizeof(Rendering::TlasInstanceData);
-        instDesc.usage =
-            static_cast<uint32_t>(Rendering::BufferUsage::AccelerationStructureBuildInput
-                                  | Rendering::BufferUsage::ShaderDeviceAddress);
-        instDesc.memoryUsage = Rendering::BufferMemoryUsage::Upload;
-        instDesc.flags       = Rendering::BufferCreateFlags::PersistentlyMapped;
-        instDesc.debugName   = "RTShadowMask.TlasInstances";
-        instanceBufferHandle = m_Device->CreateBuffer(instDesc);
-        void* instanceMapped =
-            instanceBufferHandle.IsValid() ? m_Device->MapBuffer(instanceBufferHandle) : nullptr;
-        if (!instanceMapped)
-        {
-            Logger::Log::Warning("RTShadowMask: instance staging allocation failed; pass skipped");
-            if (instanceBufferHandle.IsValid())
-                m_Device->DestroyBuffer(instanceBufferHandle);
-            return;
-        }
-        m_RetiredInstanceBuffers.push_back(
-            RetiredInstanceBuffer{instanceBufferHandle, m_FrameClock});
-        if (count > 0)
-            std::memcpy(instanceMapped, m_InstanceScratch.data(),
-                        count * sizeof(Rendering::TlasInstanceData));
-
-        if (!m_Backend->PrepareTlas(m_TlasSlot, count))
-        {
-            Logger::Log::Warning("RTShadowMask: TLAS preparation failed; pass skipped");
-            return;
-        }
-        m_PendingTlasHash   = refreshHash;
-        m_TlasContentValid  = false;  // until the exec below confirms
-        m_TlasBuildExecuted = std::make_shared<std::atomic<bool>>(false);
-    }
-
-    if (!m_LoggedSummary && builds.empty() && m_SceneAS->GetBlasCount() > 0)
-    {
-        m_LoggedSummary = true;
-        Logger::Log::Info(
-            "RTShadowMask: steady state — {} BLAS ({:.1f} MiB) in the shared scene AS pool, "
-            "TLAS {} instance(s) of {} scene instances (skipped so far: {} degenerate transform)",
-            m_SceneAS->GetBlasCount(),
-            static_cast<double>(m_SceneAS->GetLiveBlasMemoryBytes()) / (1024.0 * 1024.0),
-            m_LastInstanceCount, m_GpuScene->GetInstances().size(), m_SkippedDegenerate);
-    }
 
     // Fault-bisection lane: GE_RT_SHADOW_MASK_BLAS_ONLY records BLAS builds
     // but skips the TLAS build entirely, splitting the two halves of the
     // pipeline for device-loss triage. (TLAS content never confirms in that
-    // lane, so the mask pass gate stays closed — by design.)
+    // lane, so the mask pass gate stays closed -- by design.)
     static const bool s_BlasOnly = []
     {
         const char* v = std::getenv("GE_RT_SHADOW_MASK_BLAS_ONLY");
         return v && std::strcmp(v, "0") != 0;
     }();
+    const bool recordTlas = doTlasBuild && !s_BlasOnly;
 
-    // 6. The build pass, on the graphics queue: build-order hazards (scratch
-    //    reuse, BLAS->TLAS, prior frames) are handled with AS-stage barriers on
-    //    that one queue. The graph tracks the TLAS (RGAccelerationStructure):
-    //    this pass writes it and the mask pass reads it, so the mask is
-    //    scheduled after the build and, on the compute queue, waits for it.
-    //    Pool VB/IB geometry reads are ordered by the same submission-order
-    //    guarantees the draw path relies on, and the instance buffer is
-    //    host-written before submit (host-write visibility at submission,
-    //    Vulkan 7.9).
+    // 5. Stage the TLAS instance rows into this frame's persistent upload slot and prepare the TLAS.
+    namespace RG = Rendering::RenderGraph;
+    RG::RGBuffer tlasInstRG{};
+    if (doTlasBuild)
+    {
+        if (recordTlas)
+        {
+            tlasInstRG = m_TlasInstanceRing.Stage(frame, m_InstanceScratch);
+            if (!tlasInstRG.IsValid())
+            {
+                Logger::Log::Warning("RTShadowMask: instance staging allocation failed; pass skipped");
+                return;
+            }
+            if (!m_Backend->PrepareTlas(m_TlasSlot, count))
+            {
+                Logger::Log::Warning("RTShadowMask: TLAS preparation failed; pass skipped");
+                return;
+            }
+        }
+        m_PendingTlasHash   = refreshHash;
+        m_CasterSets        = casterSets.Sets;
+        m_CasterSetCount    = casterSets.SetCount;
+        m_TlasContentValid  = false;  // until the exec below confirms
+        if (recordTlas)
+            m_TlasBuildExecuted = m_TlasConfirmTokenPool.Acquire();
+    }
+
+    if (!m_LoggedSummary && m_PendingBlasBuildsScratch.empty() && m_SceneAS->GetBlasCount() > 0)
+    {
+        m_LoggedSummary = true;
+        Logger::Log::Info(
+            "RTShadowMask: steady state — {} BLAS ({:.1f} MiB; compaction: {} in-flight, {} unstarted) "
+            "in the shared scene AS pool, TLAS {} instance(s) of {} scene instances; left out: {} empty, "
+            "{} not casting, {} skinned, {} without a built mesh structure, {} degenerate transform",
+            m_SceneAS->GetBlasCount(),
+            static_cast<double>(m_SceneAS->GetLiveBlasMemoryBytes()) / (1024.0 * 1024.0),
+            m_SceneAS->GetInFlightCompactionCount(), m_SceneAS->GetUnstartedCompactionCount(),
+            m_LastInstanceCount, m_GpuScene->GetInstances().size(), m_LastLeftOut.Empty,
+            m_LastLeftOut.NotCasting, m_LastLeftOut.Skinned, m_LastLeftOut.NoMeshStructure,
+            m_LastLeftOut.DegenerateTransform);
+    }
+
+    // 6. The build pass runs on the graphics queue, where AS-stage barriers order the builds. The graph tracks the
+    //    TLAS and the instance buffer, so the mask pass runs after it. The CPU writes the instance rows before
+    //    the submit, and host writes are visible at submission.
     Rendering::IAccelerationStructureBackend* backend = m_Backend;
     const Rendering::TlasSlotHandle tlasSlot           = m_TlasSlot;
-    const Rendering::BufferHandle instanceBuffer       = instanceBufferHandle;
     const uint32_t instanceCount                       = count;
-    const bool recordTlas                              = doTlasBuild && !s_BlasOnly;
-    auto tlasExecuted                                  = m_TlasBuildExecuted;  // null unless doTlasBuild
-    auto blasBuilds = std::make_shared<std::vector<SceneAccelerationStructureService::PendingBlasBuild>>(
-        std::move(builds));
+    auto tlasExecuted                                  = m_TlasBuildExecuted;  // null unless recordTlas
+    static_assert(std::is_trivially_copyable_v<SceneAccelerationStructureService::PendingBlasBuild>,
+                  "Keep PendingBlasBuild trivially copyable for std::copy into the RGFrame arena");
+    std::span<const SceneAccelerationStructureService::PendingBlasBuild> blasBuilds;
+    if (!m_PendingBlasBuildsScratch.empty())
+    {
+        const std::span<SceneAccelerationStructureService::PendingBlasBuild> arenaBuilds =
+            frame.AllocateArrayForOverwrite<SceneAccelerationStructureService::PendingBlasBuild>(
+                m_PendingBlasBuildsScratch.size());
+        std::copy(m_PendingBlasBuildsScratch.begin(), m_PendingBlasBuildsScratch.end(),
+                  arenaBuilds.begin());
+        blasBuilds = arenaBuilds;
+    }
 
-    const Rendering::RenderGraph::RGAccelerationStructure tlasRG =
+    const RG::RGAccelerationStructure tlasRG =
         recordTlas ? frame.ImportAccelerationStructure("RTShadowMask.TLAS", tlasSlot)
-                   : Rendering::RenderGraph::RGAccelerationStructure{};
+                   : RG::RGAccelerationStructure{};
     frame.AddPass(
         "RTShadowMask.ASBuild", Rendering::PassPhase::kEarlySetup,
-        [tlasRG](Rendering::RenderGraph::RGPassBuilder& p)
+        [tlasRG, tlasInstRG](RG::RGPassBuilder& p)
         {
-            // The TLAS is the one output the graph tracks; the BLAS storage,
-            // scratch, instance staging and pool VB/IB live outside it, so a
+            // The TLAS and persistent instance buffer are tracked by the graph;
+            // the BLAS storage, scratch and pool VB/IB live outside it, so a
             // BLAS-only frame has no output and must not be dead-stripped.
             p.PreventCulling();
             if (tlasRG.IsValid())
                 p.Write(tlasRG);
+            if (tlasInstRG.IsValid())
+                p.Read(tlasInstRG, RG::RGBufferRead::Storage);
         },
-        [backend, blasBuilds, blasConfirmToken, tlasSlot, instanceBuffer, instanceCount,
-         recordTlas, tlasExecuted](Rendering::RenderGraph::RGContext& ctx)
+        [backend, blasBuilds, blasConfirmToken, tlasSlot, tlasInstRG,
+         instanceCount, recordTlas, tlasExecuted](RG::RGContext& ctx)
         {
             if (!ctx.Cmd)
                 return;
-            // Breadcrumbs feed the device-lost marker dump — a fault names
+            // Breadcrumbs feed the device-lost marker dump -- a fault names
             // the last recorded phase instead of "<none recorded>".
             ctx.Cmd->SetMarker("RTShadowMask.PreBarrier");
             backend->RecordPreBuildBarrier(*ctx.Cmd);
             ctx.Cmd->SetMarker("RTShadowMask.BlasBatch.begin");
-            for (const auto& b : *blasBuilds)
+            for (const SceneAccelerationStructureService::PendingBlasBuild& b : blasBuilds)
                 backend->RecordBlasBuild(*ctx.Cmd, b.Handle, b.Geometry);
             ctx.Cmd->SetMarker("RTShadowMask.BlasBatch.end");
-            if (recordTlas)
+            if (recordTlas && tlasInstRG.IsValid())
             {
-                ctx.Cmd->SetMarker("RTShadowMask.Tlas.begin");
-                backend->RecordTlasBuild(*ctx.Cmd, tlasSlot, instanceBuffer, 0, instanceCount);
-                ctx.Cmd->SetMarker("RTShadowMask.Tlas.end");
-                if (tlasExecuted)
-                    tlasExecuted->store(true, std::memory_order_release);
+                const Rendering::BufferHandle instBuf = ctx.GetBuffer(tlasInstRG);
+                if (instBuf.IsValid())
+                {
+                    ctx.Cmd->SetMarker("RTShadowMask.Tlas.begin");
+                    backend->RecordTlasBuild(*ctx.Cmd, tlasSlot, instBuf, 0u, instanceCount);
+                    ctx.Cmd->SetMarker("RTShadowMask.Tlas.end");
+                    if (tlasExecuted)
+                        tlasExecuted->store(true, std::memory_order_release);
+                }
             }
             if (blasConfirmToken)
                 blasConfirmToken->MarkExecuted();
         });
+    if (recordTlas)
+    {
+        m_TlasScheduledFor.Stamp(frame);
+    }
 }
 
-bool RTShadowMaskService::CanDeclareMaskPass() const
+RTShadowMaskService::CasterSetKey RTShadowMaskService::CasterSetOf(const Rendering::GPUInstance& instance)
 {
-    return m_Backend && m_TlasSlot.IsValid() && m_TlasContentValid
-           && m_Backend->IsTlasBuilt(m_TlasSlot)
-           && m_Backend->GetTlasDeviceAddress(m_TlasSlot) != 0 && m_LastInstanceCount > 0;
+    const bool eyeHidden = (instance.flags & Rendering::kInstanceFlagEditorHidden) != 0u;
+    const CasterSetKey world = CasterSetKey{Rendering::UnpackWorldKey16(instance.flags)} << kCasterSetWorldShift;
+    return CasterSetKey{instance.renderLayerMask} | (eyeHidden ? kCasterSetEditorHidden : 0u) | world;
+}
+
+void RTShadowMaskService::CountCastersPerSet()
+{
+    m_CastersPerSet.Clear();
+    const std::vector<CasterSetKey>& sets = m_InstanceCasterSetScratch;
+    size_t runStart = 0;
+    for (size_t record = 1; record <= sets.size(); ++record)
+    {
+        if (record < sets.size() && sets[record] == sets[runStart])
+            continue;
+        m_CastersPerSet.GetOrInsert(sets[runStart]) += static_cast<uint32_t>(record - runStart);
+        runStart = record;
+    }
+}
+
+RTShadowMaskService::CasterSetChoice RTShadowMaskService::ChooseCasterSets(
+    const FlatMap<CasterSetKey, uint32_t>& castersPerSet)
+{
+    CasterSetChoice choice{};
+    std::array<uint32_t, kCasterSetBits> chosenCasters{};
+    // The map holds the sets in ascending key order, so a set with as many casters as a chosen one ranks after it.
+    for (const auto& [key, casters] : castersPerSet)
+    {
+        uint32_t slot = choice.SetCount;
+        while (slot > 0 && casters > chosenCasters[slot - 1])
+            --slot;
+        if (slot == kCasterSetBits)
+        {
+            ++choice.SetsOnSharedBit;
+            choice.CastersOnSharedBit += casters;
+            continue;
+        }
+        if (choice.SetCount == kCasterSetBits)
+        {
+            ++choice.SetsOnSharedBit;
+            choice.CastersOnSharedBit += chosenCasters[kCasterSetBits - 1];
+        }
+        else
+        {
+            ++choice.SetCount;
+        }
+        for (uint32_t move = choice.SetCount - 1; move > slot; --move)
+        {
+            choice.Sets[move] = choice.Sets[move - 1];
+            chosenCasters[move] = chosenCasters[move - 1];
+        }
+        choice.Sets[slot] = key;
+        chosenCasters[slot] = casters;
+    }
+    return choice;
+}
+
+uint32_t RTShadowMaskService::CasterSetBit(CasterSetKey key, const CasterSets& sets, uint32_t setCount)
+{
+    for (uint32_t set = 0; set < setCount; ++set)
+    {
+        if (sets[set] == key)
+            return 1u << set;
+    }
+    return kSharedCasterSetBit;
+}
+
+void RTShadowMaskService::WriteCasterSetBits(const CasterSetChoice& choice)
+{
+    for (size_t record = 0; record < m_InstanceScratch.size(); ++record)
+    {
+        const uint32_t bit = CasterSetBit(m_InstanceCasterSetScratch[record], choice.Sets, choice.SetCount);
+        m_InstanceScratch[record].CustomIndexAndMask |= bit << 24;
+    }
+}
+
+void RTShadowMaskService::WarnOnSharedCasterSets(const CasterSetChoice& choice)
+{
+    const bool shared = choice.SetsOnSharedBit > 0;
+    if (shared && !m_WarnedSharedCasterSets)
+    {
+        Logger::Log::Warning(
+            "RTShadowMask: shadow casters form {} sets by render layers, world and Scene View eye state, but the ray "
+            "mask has its own bit for only {} (the sets with the most casters). The {} caster(s) of the other {} "
+            "set(s) cast a ray-traced shadow in every view, also in views that do not draw them. Use at most {} "
+            "distinct render-layer sets on shadow casters.",
+            choice.SetCount + choice.SetsOnSharedBit, kCasterSetBits, choice.CastersOnSharedBit,
+            choice.SetsOnSharedBit, kCasterSetBits);
+    }
+    m_WarnedSharedCasterSets = shared;
+}
+
+uint32_t RTShadowMaskService::RayMaskForView(const Rendering::ViewDesc& view) const
+{
+    const uint32_t viewLayers = view.ActiveRenderLayerMask().Bits;
+    const bool dropsEyeHidden = view.DropsEditorHidden();
+    const uint32_t viewWorld = Rendering::ViewWorldKey16(view.worldId);
+    uint32_t mask = kSharedCasterSetBit;
+    for (uint32_t set = 0; set < m_CasterSetCount; ++set)
+    {
+        const CasterSetKey key = m_CasterSets[set];
+        const bool onViewLayers = (static_cast<uint32_t>(key) & viewLayers) != 0u;
+        const bool hiddenFromView = dropsEyeHidden && (key & kCasterSetEditorHidden) != 0u;
+        const bool otherWorld = viewWorld != 0u && static_cast<uint32_t>(key >> kCasterSetWorldShift) != viewWorld;
+        if (onViewLayers && !hiddenFromView && !otherWorld)
+            mask |= 1u << set;
+    }
+    return mask;
+}
+
+void RTShadowMaskService::LogRowsWithoutMeshStructure()
+{
+    if (m_LastLeftOut.NoMeshStructure == m_ReportedRowsWithoutMeshStructure)
+        return;
+    m_ReportedRowsWithoutMeshStructure = m_LastLeftOut.NoMeshStructure;
+    if (m_LastLeftOut.NoMeshStructure == 0)
+    {
+        Logger::Log::Info("RTShadowMask: every casting instance is in the TLAS again");
+        return;
+    }
+    std::string names;
+    const std::vector<Rendering::GPUInstance>& instances = m_GpuScene->GetInstances();
+    uint32_t named = 0;
+    for (uint32_t row = 0; row < instances.size() && named < kMaxNamedRowsWithoutMeshStructure; ++row)
+    {
+        const Rendering::GPUInstance& inst = instances[row];
+        if (inst.meshIndex == Rendering::GPUScene::kTombstoneMeshIndex || (inst.flags & Rendering::kInstanceFlagCastsShadows) == 0u ||
+            inst.skinPaletteOffset != 0u || m_SceneAS->GetBlasAddress(inst.meshIndex) != 0)
+            continue;
+        ++named;
+        names += std::format("{}instance {} (mesh {})", names.empty() ? "" : ", ", row, inst.meshIndex);
+    }
+    Logger::Log::Info("RTShadowMask: the TLAS leaves out {} casting instance(s) whose mesh structure is not built "
+                      "yet or failed to build, so they cast no ray-traced shadow; first: {}",
+                      m_LastLeftOut.NoMeshStructure, names);
+}
+
+bool RTShadowMaskService::CanDeclareMaskPass(const Rendering::RenderGraph::RGFrame& frame) const
+{
+    if (!m_Backend || !m_TlasSlot.IsValid() || m_LastInstanceCount == 0)
+        return false;
+    const bool readyOrScheduled =
+        (m_TlasContentValid && m_Backend->IsTlasBuilt(m_TlasSlot)) ||
+        m_TlasScheduledFor.IsFor(frame);
+    return readyOrScheduled && m_Backend->GetTlasDeviceAddress(m_TlasSlot) != 0;
 }
 
 void RTShadowMaskService::LoadMaskShader()
@@ -606,7 +782,7 @@ Rendering::MaterialKeyword RTShadowMaskService::ContributeWorldPass(
             if (length > 1e-6f)
             {
                 const Mathematics::Vector3 towardLight = towardLightUnnormalized / length;
-                float maxShadowDistance = 100.0f;
+                float maxShadowDistance = CascadedShadowConfig{}.MaxShadowDistance;
                 const TerrainShadowMap* terrainShadow = nullptr;
                 if (auto* feature = services.GetFeature<ShadowMapRenderFeature>();
                     feature && feature->IsInitialized())
@@ -626,7 +802,7 @@ Rendering::MaterialKeyword RTShadowMaskService::ContributeWorldPass(
                 const bool accumulatesHistory = aa && aa->Enabled && aa->Mode == AntiAliasingMode::TAA;
                 mask = DeclareMaskPass(frame, viewId, depth, *camera, towardLight, maxShadowDistance,
                     settings.DistanceFadeFraction, sun->shadowAngularDiameter, accumulatesHistory,
-                    settings.RayTracedQuality, terrainShadow);
+                    settings.RayTracedQuality, *view, terrainShadow);
             }
         }
     }
@@ -638,12 +814,13 @@ Rendering::RenderGraph::RGTexture RTShadowMaskService::DeclareMaskPass(
     Rendering::RenderGraph::RGTexture depth, const Rendering::CameraData& cam,
     const Mathematics::Vector3& lightDirTowardLightWS, float maxShadowDistance, float distanceFadeFraction,
     float lightAngularDiameterDegrees, bool accumulatesHistory,
-    Components::RayTracedShadowQuality quality, const TerrainShadowMap* terrainShadow)
+    Components::RayTracedShadowQuality quality, const Rendering::ViewDesc& view,
+    const TerrainShadowMap* terrainShadow)
 {
     namespace RG = Rendering::RenderGraph;
     const bool highQuality = quality == Components::RayTracedShadowQuality::Quality;
 
-    if (!CanDeclareMaskPass() || !depth.IsValid())
+    if (!CanDeclareMaskPass(frame) || !depth.IsValid())
         return {};
     // Thumbnail cameras before their first update: inverting a zero proj
     // produces NaN that propagates into every ray.
@@ -696,7 +873,8 @@ Rendering::RenderGraph::RGTexture RTShadowMaskService::DeclareMaskPass(
         float RayParams[4];   // x = tMin, y = tMax, z = normal-offset bias,
                               // w = tan(light angular half-angle), 0 = hard
         float Temporal[4];    // x = cone-jitter phase (advances under TAA, else 0),
-                              // y = rays per pixel, z = distance fade fraction
+                              // y = rays per pixel, z = distance fade fraction,
+                              // w = the view's ray mask (RayMaskForLayers, 0..255, exact in float)
         // The terrain's clearance map (TerrainShadowMap) in the full world frame, the frame the
         // mask reconstructs positions in (uInvView); ShadowDataGPU's terrainShadowGrid* layout.
         Mathematics::Vector4 TerrainGrid0;
@@ -734,7 +912,7 @@ Rendering::RenderGraph::RGTexture RTShadowMaskService::DeclareMaskPass(
     ubo.Temporal[1]   = static_cast<float>(highQuality ? kQualityRaysPerPixel
                                                        : kPerformanceRaysPerPixel);
     ubo.Temporal[2]   = distanceFadeFraction;
-    ubo.Temporal[3]   = 0.0f;
+    ubo.Temporal[3]   = static_cast<float>(RayMaskForView(view));
     RG::RGTexture terrainMap{};
     RG::RGTexture terrainGround{};
     RG::RGTexture terrainField{};
@@ -770,6 +948,7 @@ Rendering::RenderGraph::RGTexture RTShadowMaskService::DeclareMaskPass(
         passName, Rendering::PassPhase::kDefault,
         [&](RG::RGPassBuilder& p)
         {
+            p.RequestAsyncCompute();
             p.Read(depth, RG::RGTextureRead::Sampled);
             p.Read(tlasRG);
             p.Write(mask, RG::RGTextureWrite::Storage);
@@ -829,9 +1008,8 @@ Rendering::RenderGraph::RGTexture RTShadowMaskService::DeclareMaskPass(
                     "acceleration-structure binding — mask pass skipped");
                 return;
             }
+            wd.AddStorageImage("uMask", maskTex);
             wd.Flush();
-            Pipeline::Nodes::Detail::BindStorageImageByName(dev, ds, *m_MaskMeta, "uMask",
-                                                            maskTex);
 
             const Rendering::PipelineHandle pipe =
                 ctx.GetOrCreatePipelineVariant(m_MaskPipelineId);
@@ -859,13 +1037,9 @@ Rendering::RenderGraph::RGTexture RTShadowMaskService::DeclareMaskPass(
 
     if (s_DenoiseEnabled && tanHalfAngle > 0.0f)
     {
-        int kernelRadius = std::clamp(
-            static_cast<int>(std::lround(lightAngularDiameterDegrees * kDenoiseRadiusPerDegree)),
-            1, kDenoiseMaxRadius);
-        if (highQuality)
-            kernelRadius = std::max(1, kernelRadius / kQualityDenoiseRadiusDivisor);
+        const DenoiseKernel kernel = ResolveDenoiseKernel(lightAngularDiameterDegrees, highQuality);
         const RG::RGTexture denoised =
-            DeclareDenoisePass(frame, viewId, mask, depth, cam, kernelRadius);
+            DeclareDenoisePass(frame, viewId, mask, depth, cam, kernel);
         if (denoised.IsValid())
             return denoised;
         // Denoise setup failed: fall back to the raw mask (grainy but correct)
@@ -878,7 +1052,7 @@ Rendering::RenderGraph::RGTexture RTShadowMaskService::DeclareMaskPass(
 Rendering::RenderGraph::RGTexture RTShadowMaskService::DeclareDenoisePass(
     Rendering::RenderGraph::RGFrame& frame, uint32_t viewId,
     Rendering::RenderGraph::RGTexture rawMask, Rendering::RenderGraph::RGTexture depth,
-    const Rendering::CameraData& cam, int kernelRadius)
+    const Rendering::CameraData& cam, DenoiseKernel kernel)
 {
     namespace RG = Rendering::RenderGraph;
 
@@ -930,9 +1104,9 @@ Rendering::RenderGraph::RGTexture RTShadowMaskService::DeclareDenoisePass(
 
     DenoiseParamsUBO ubo{};
     std::memcpy(ubo.InvProj, invProjM.Data(), sizeof(ubo.InvProj));
-    ubo.Params[0] = static_cast<float>(kernelRadius);
+    ubo.Params[0] = static_cast<float>(kernel.Radius);
     ubo.Params[1] = kDenoisePlaneToleranceTexels;
-    ubo.Params[2] = static_cast<float>(kernelRadius) * kDenoiseSpatialSigmaScale;
+    ubo.Params[2] = kernel.SpatialSigma;
     ubo.Params[3] = 0.0f;
     *ub.Ptr = ubo;
 
@@ -945,6 +1119,7 @@ Rendering::RenderGraph::RGTexture RTShadowMaskService::DeclareDenoisePass(
         passName, Rendering::PassPhase::kDefault,
         [&](RG::RGPassBuilder& p)
         {
+            p.RequestAsyncCompute();
             p.Read(rawMask, RG::RGTextureRead::Sampled);
             p.Read(depth, RG::RGTextureRead::Sampled);
             p.Write(denoised, RG::RGTextureWrite::Storage);
@@ -975,9 +1150,8 @@ Rendering::RenderGraph::RGTexture RTShadowMaskService::DeclareDenoisePass(
                 wd.AddCombinedImageSampler("uDepth", depthTex, m_MaskSampler);
             wd.AddUniformBuffer("RTShadowDenoiseParams", ubBuffer, ubOffset,
                                 sizeof(DenoiseParamsUBO));
+            wd.AddStorageImage("uMaskOut", maskOutTex);
             wd.Flush();
-            Pipeline::Nodes::Detail::BindStorageImageByName(dev, ds, *m_DenoiseMeta, "uMaskOut",
-                                                            maskOutTex);
 
             const Rendering::PipelineHandle pipe =
                 ctx.GetOrCreatePipelineVariant(m_DenoisePipelineId);

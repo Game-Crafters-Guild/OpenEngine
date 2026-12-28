@@ -6,7 +6,6 @@
 
 
 [entity id="physics_settings"]
-HierarchyOrder.order = 0
 Name.value = "Physics Settings"
 PhysicsWorldSettingsComponent.gravity = (0, -9.81, 0)
 PhysicsWorldSettingsComponent.fixedTimeStep = 0.0166667
@@ -24,7 +23,6 @@ PhysicsWorldSettingsComponent.numThreads = -1
 
 
 [entity id="directional_light"]
-HierarchyOrder.order = 10
 Light.enabled = true
 Light.type = 0
 Light.color = (1, 1, 1)
@@ -61,7 +59,6 @@ Transform.scale = (1, 1, 1)
 
 
 [entity id="sky_environment"]
-HierarchyOrder.order = 30
 Name.value = "Sky Environment"
 SkyEnvironment.Enabled = true
 SkyEnvironment.TimeOfDayHours = 12
@@ -88,7 +85,6 @@ HeightFogEffect.maxDistance = 3000
 HeightFogEffect.heightFogEnabled = false
 HeightFogEffect.colorMode = 1
 HeightFogEffect.skyFillEnd = 0.05
-HierarchyOrder.order = 40
 Name.value = "Post FX"
 PostProcessVolume.enabled = true
 PostProcessVolume.weight = 1
@@ -107,7 +103,6 @@ Transform.scale = (1, 1, 1)
 
 
 [entity id="player"]
-HierarchyOrder.order = 50
 Name.value = "Player"
 Transform.position = (0, 50, 0)
 Transform.rotation = (0, 0, 0, 1)
@@ -120,7 +115,6 @@ Transform.scale = (1, 1, 1)
 
 [entity id="scene" parent="player"]
 FarRepresentation.Model = [path="Models/Planes/AircoDH2/scene.gltf" guid="78fd7c8b-97d3-4f9e-9a7d-b76084b32c6f"]
-HierarchyOrder.order = 0
 Name.value = "scene"
 Transform.position = (0, 0, 0)
 Transform.rotation = (-0, 0.70710695, -0, 0.7071066)
@@ -132,7 +126,6 @@ Transform.scale = (0.99999994, 1, 0.99999994)
 
 
 [entity id="scenesubmesh0" parent="scene"]
-HierarchyOrder.order = 0
 MeshRenderer.meshAsset = [path="Models/Planes/AircoDH2/scene.gltf" guid="78fd7c8b-97d3-4f9e-9a7d-b76084b32c6f"]
 MeshRenderer.enabled = true
 MeshRenderer.renderLayers = [0]
@@ -150,7 +143,6 @@ Transform.scale = (1, 0.99999994, 0.99999994)
 
 
 [entity id="scenesubmesh1" parent="scene"]
-HierarchyOrder.order = 10
 MeshRenderer.meshAsset = [path="Models/Planes/AircoDH2/scene.gltf" guid="78fd7c8b-97d3-4f9e-9a7d-b76084b32c6f"]
 MeshRenderer.meshId = 1
 MeshRenderer.enabled = true
@@ -169,7 +161,6 @@ Transform.scale = (1, 0.99999994, 0.99999994)
 
 
 [entity id="scenesubmesh2" parent="scene"]
-HierarchyOrder.order = 20
 MeshRenderer.meshAsset = [path="Models/Planes/AircoDH2/scene.gltf" guid="78fd7c8b-97d3-4f9e-9a7d-b76084b32c6f"]
 MeshRenderer.meshId = 2
 MeshRenderer.enabled = true
@@ -188,7 +179,6 @@ Transform.scale = (1, 0.99999994, 0.99999994)
 
 
 [entity id="scenesubmesh3" parent="scene"]
-HierarchyOrder.order = 30
 MeshRenderer.meshAsset = [path="Models/Planes/AircoDH2/scene.gltf" guid="78fd7c8b-97d3-4f9e-9a7d-b76084b32c6f"]
 MeshRenderer.meshId = 3
 MeshRenderer.enabled = true
@@ -207,7 +197,6 @@ Transform.scale = (1, 0.99999994, 0.99999994)
 
 
 [entity id="scenesubmesh4" parent="scene"]
-HierarchyOrder.order = 40
 MeshRenderer.meshAsset = [path="Models/Planes/AircoDH2/scene.gltf" guid="78fd7c8b-97d3-4f9e-9a7d-b76084b32c6f"]
 MeshRenderer.meshId = 4
 MeshRenderer.enabled = true
@@ -226,7 +215,6 @@ Transform.scale = (1, 0.99999994, 0.99999994)
 
 
 [entity id="scenesubmesh5" parent="scene"]
-HierarchyOrder.order = 50
 MeshRenderer.meshAsset = [path="Models/Planes/AircoDH2/scene.gltf" guid="78fd7c8b-97d3-4f9e-9a7d-b76084b32c6f"]
 MeshRenderer.meshId = 5
 MeshRenderer.enabled = true
@@ -245,7 +233,6 @@ Transform.scale = (1, 0.99999994, 0.99999994)
 
 
 [entity id="scenesubmesh6" parent="scene"]
-HierarchyOrder.order = 60
 MeshRenderer.meshAsset = [path="Models/Planes/AircoDH2/scene.gltf" guid="78fd7c8b-97d3-4f9e-9a7d-b76084b32c6f"]
 MeshRenderer.meshId = 6
 MeshRenderer.enabled = true
@@ -264,7 +251,6 @@ Transform.scale = (1, 0.99999994, 0.99999994)
 
 
 [entity id="scenesubmesh7" parent="scene"]
-HierarchyOrder.order = 70
 MeshRenderer.meshAsset = [path="Models/Planes/AircoDH2/scene.gltf" guid="78fd7c8b-97d3-4f9e-9a7d-b76084b32c6f"]
 MeshRenderer.meshId = 7
 MeshRenderer.enabled = true
@@ -283,7 +269,6 @@ Transform.scale = (1, 0.99999994, 0.99999994)
 
 
 [entity id="scenesubmesh8" parent="scene"]
-HierarchyOrder.order = 80
 MeshRenderer.meshAsset = [path="Models/Planes/AircoDH2/scene.gltf" guid="78fd7c8b-97d3-4f9e-9a7d-b76084b32c6f"]
 MeshRenderer.meshId = 8
 MeshRenderer.enabled = true
@@ -302,7 +287,6 @@ Transform.scale = (1, 0.99999994, 0.99999994)
 
 
 [entity id="scenesubmesh9" parent="scene"]
-HierarchyOrder.order = 90
 MeshRenderer.meshAsset = [path="Models/Planes/AircoDH2/scene.gltf" guid="78fd7c8b-97d3-4f9e-9a7d-b76084b32c6f"]
 MeshRenderer.meshId = 9
 MeshRenderer.enabled = true
@@ -321,7 +305,6 @@ Transform.scale = (1, 0.99999994, 0.99999994)
 
 
 [entity id="scenesubmesh10" parent="scene"]
-HierarchyOrder.order = 100
 MeshRenderer.meshAsset = [path="Models/Planes/AircoDH2/scene.gltf" guid="78fd7c8b-97d3-4f9e-9a7d-b76084b32c6f"]
 MeshRenderer.meshId = 10
 MeshRenderer.enabled = true
@@ -340,7 +323,6 @@ Transform.scale = (1, 0.99999994, 0.99999994)
 
 
 [entity id="scenesubmesh11" parent="scene"]
-HierarchyOrder.order = 110
 MeshRenderer.meshAsset = [path="Models/Planes/AircoDH2/scene.gltf" guid="78fd7c8b-97d3-4f9e-9a7d-b76084b32c6f"]
 MeshRenderer.meshId = 11
 MeshRenderer.enabled = true
@@ -359,7 +341,6 @@ Transform.scale = (1, 0.99999994, 0.99999994)
 
 
 [entity id="scenesubmesh12" parent="scene"]
-HierarchyOrder.order = 120
 MeshRenderer.meshAsset = [path="Models/Planes/AircoDH2/scene.gltf" guid="78fd7c8b-97d3-4f9e-9a7d-b76084b32c6f"]
 MeshRenderer.meshId = 12
 MeshRenderer.enabled = true
@@ -418,7 +399,6 @@ Camera.autoExposureMinEv = -7
 Camera.autoExposureMaxEv = 18
 Camera.autoExposureSpeedUp = 1
 Camera.autoExposureSpeedDown = 3
-HierarchyOrder.order = 10
 Name.value = "Main Camera"
 Transform.position = (0, 5, -20)
 Transform.rotation = (0, 0, 0, 1)
@@ -428,7 +408,6 @@ Transform.scale = (1, 1, 1)
 
 
 [entity id="terrain"]
-HierarchyOrder.order = 60
 Name.value = "Terrain"
 PhysicsBody.enabled = true
 PhysicsBody.motionType = 0
@@ -475,16 +454,7 @@ Transform.scale = (1, 1, 1)
 
 
 
-[entity id="terrain_noise"]
-Name.value = "Terrain Noise"
-Transform.position = (0, 0, 0)
-TerrainModifierVolume.shape = 4
-TerrainNoiseEffect.enabled = true
-TerrainNoiseEffect.mode = 1
-TerrainNoiseEffect.preset = 0
-
 [entity id="flat_middle" parent="terrain"]
-HierarchyOrder.order = 0
 Name.value = "Flat Middle"
 TerrainFlattenEffect.stackOrder = 0
 TerrainFlattenEffect.enabled = true
@@ -528,50 +498,17 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 
+[entity id="terrain_noise"]
+Name.value = "Terrain Noise"
+Transform.position = (0, 0, 0)
+TerrainModifierVolume.shape = 4
+TerrainNoiseEffect.enabled = true
+TerrainNoiseEffect.mode = 1
+TerrainNoiseEffect.preset = 0
+
 [hierarchy_ui]
 expanded = "player"
 selection = "player"
-
-[editor_tilemap]
-width = 24
-height = 16
-tile_size_px = 32
-selected_tile_id = 1
-selected_tileset = 0
-active_layer = 0
-selected_tile_ids = "1"
-
-[editor_tilemap_tileset index=0 name="Meadow" tile_size_px=32]
-[editor_tilemap_tile tileset=0 id=1 name="Grass" color=4283150447 accent_color=4282220614 height=0.15 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=0 id=2 name="Dirt" color=4282740886 accent_color=4281551971 height=0.12 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=0 id=3 name="Water" color=4290347319 accent_color=4287058463 height=0.03 solid=false pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=0 id=4 name="Stone" color=4287925895 accent_color=4285293404 height=0.2 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=0 id=5 name="Tree" color=4282942518 accent_color=4281291042 height=0.62 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=0 id=6 name="Slope" color=4284462507 accent_color=4282548854 height=0.35 solid=true pixel_width=32 pixel_height=32 source_path=""]
-
-[editor_tilemap_tileset index=1 name="Dungeon" tile_size_px=32]
-[editor_tilemap_tile tileset=1 id=1 name="Floor" color=4285160539 accent_color=4282529846 height=0.16 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=1 id=2 name="Wall" color=4287265143 accent_color=4283713605 height=0.75 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=1 id=3 name="Lava" color=4281029592 accent_color=4280495226 height=0.06 solid=false pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=1 id=4 name="Rune" color=4289284717 accent_color=4285937225 height=0.18 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=1 id=5 name="Gate" color=4282403410 accent_color=4280625711 height=0.82 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=1 id=6 name="Pillar" color=4286351504 accent_color=4283323224 height=0.95 solid=true pixel_width=32 pixel_height=32 source_path=""]
-
-[editor_tilemap_tileset index=2 name="City" tile_size_px=32]
-[editor_tilemap_tile tileset=2 id=1 name="Pavement" color=4287202430 accent_color=4284438866 height=0.13 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=2 id=2 name="Road" color=4282596921 accent_color=4280820769 height=0.08 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=2 id=3 name="Curb" color=4288722359 accent_color=4285299323 height=0.22 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=2 id=4 name="Facade" color=4284182444 accent_color=4281811824 height=0.82 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=2 id=5 name="Glass" color=4289500994 accent_color=4286013479 height=0.7 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=2 id=6 name="Roof" color=4284765256 accent_color=4282463275 height=0.55 solid=true pixel_width=32 pixel_height=32 source_path=""]
-
-[editor_tilemap_layer index=0 name="Ground" visible=true locked=false opacity=1 tileset=0]
-
-[editor_tilemap_layer index=1 name="Water" visible=true locked=false opacity=0.72 tileset=0]
-
-[editor_tilemap_layer index=2 name="Objects" visible=true locked=false opacity=1 tileset=0]
-
-[editor_tilemap_layer index=3 name="Collision" visible=false locked=true opacity=0.45 tileset=1]
 
 [editor_camera]
 pos_x = -8.12205

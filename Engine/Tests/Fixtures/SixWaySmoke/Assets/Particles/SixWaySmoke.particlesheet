@@ -1,0 +1,13 @@
+{
+  "source": "Imported",
+  "contrast": 1.0,
+  "imported": {
+    "color": "Textures/smoke_sheet.png",
+    "lightMapA": "Textures/smoke_sixway_positive.png",
+    "lightMapB": "Textures/smoke_sixway_negative.png",
+    "packing": "SignedAxes",
+    "columns": 2,
+    "rows": 2,
+    "frameCount": 0
+  }
+}

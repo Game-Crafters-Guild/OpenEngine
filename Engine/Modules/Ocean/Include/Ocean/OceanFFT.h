@@ -4,7 +4,7 @@
 
 #include "Rendering/Core/Handle.h"
 #include "Rendering/Core/Pipeline/PipelineIdentifiers.h"
-#include "Rendering/Core/Device.h" // DescriptorSetLayoutDesc
+#include "Rendering/Core/Device.h" // DescriptorSetDesc
 
 #include <cstdint>
 
@@ -46,11 +46,10 @@ public:
     // the otherwise-cached H0 spectrum-init to re-run (wind/spectrum changed).
     void SetParams(const OceanFFTParamsGPU& params, bool spectrumDirty);
 
-    // Finalize this frame's GPU params. Called at DECLARE time; the caller writes
-    // the result into a render-graph upload-ring allocation and hands the
-    // {buffer, offset} to RecordDispatch. After a spectrum change it also sets how many
-    // cascades can hold energy.
-    void FillParams(OceanFFTParamsGPU& out);
+    /// Fills the upload for RecordDispatch and returns the number of displacement layers to sum.
+    /// A pending spectrum change needs all layers. The texture layout and the surface wavelength
+    /// filter always use the full cascade count.
+    uint32 FillParams(OceanFFTParamsGPU& out);
 
     // Records SpectrumInit (when dirty) -> SpectrumUpdate -> FFT rows -> FFT cols,
     // with barriers, leaving the displacement array sampleable by the world pass.
@@ -73,7 +72,14 @@ public:
         ::GameEngine::Rendering::RenderGraph::RGFrame& frame) const;
 
 private:
+    friend class OceanRenderFeature;
     friend struct OceanFFTTestAccess;
+
+    /// Until a full refresh replaces the old displacement, any layer can still contain waves.
+    uint32 GetLayersToSum() const
+    {
+        return m_SpectrumDirty ? kOceanFFTCascades : m_CascadesWithEnergy;
+    }
 
     // How many cascades, counted from the smallest, can hold wave energy for these spectrum
     // params. In each larger cascade the wind term of the initial spectrum is exactly zero
@@ -85,12 +91,12 @@ private:
     bool CompilePipelines();
 
     // Records one compute pass: bind UBO (binding 0) + the given storage images,
-    // then dispatch. images[i] binds at slot startSlot+i. Returns false when the
-    // device has no pipeline for it; a pass with zero layers has no work and returns true.
+    // then dispatch. images[i] binds at slots[i]. Returns false when the
+    // pipeline or descriptor set is unavailable. A pass with zero layers has no work and returns true.
     bool TryRecordPass(::GameEngine::Rendering::IDevice* device,
                        ::GameEngine::Rendering::CommandList* cl,
                        ::GameEngine::Rendering::ComputePipelineId pipeline,
-                       const ::GameEngine::Rendering::DescriptorSetLayoutDesc& layout,
+                       const ::GameEngine::Rendering::DescriptorSetDesc& setDesc,
                        ::GameEngine::Rendering::BufferHandle paramsBuffer,
                        uint64 paramsOffset,
                        const ::GameEngine::Rendering::TextureHandle* images,
@@ -111,12 +117,13 @@ private:
     uint32 m_CascadesWithEnergy = kOceanFFTCascades;
     uint32 m_DispatchedCascades = 0;
 
-    // Cascade textures (all kOceanFFTResolution^2 x kOceanFFTCascades arrays).
+    // Each array has kOceanFFTCascades layers. Only the displacement is full size.
+    // The rgba32f spectrum stores the central band. The row pass expands it to full width.
     ::GameEngine::Rendering::TextureHandle m_H0;          // rgba32f (ampPos, ampNeg)
-    ::GameEngine::Rendering::TextureHandle m_SpecH;       // rg32f spectral height
-    ::GameEngine::Rendering::TextureHandle m_SpecX;       // rg32f spectral displaceX
-    ::GameEngine::Rendering::TextureHandle m_SpecZ;       // rg32f spectral displaceZ
-    ::GameEngine::Rendering::TextureHandle m_TmpH;        // rg32f after row pass
+    ::GameEngine::Rendering::TextureHandle m_SpecH;       // spectral height
+    ::GameEngine::Rendering::TextureHandle m_SpecX;       // spectral displaceX
+    ::GameEngine::Rendering::TextureHandle m_SpecZ;       // spectral displaceZ
+    ::GameEngine::Rendering::TextureHandle m_TmpH;        // after row pass
     ::GameEngine::Rendering::TextureHandle m_TmpX;
     ::GameEngine::Rendering::TextureHandle m_TmpZ;
     ::GameEngine::Rendering::TextureHandle m_Displacement; // rgba16f (dispX, height, dispZ)
@@ -128,10 +135,10 @@ private:
     ::GameEngine::Rendering::ComputePipelineId m_FFTHPipe{};
     ::GameEngine::Rendering::ComputePipelineId m_FFTVPipe{};
 
-    ::GameEngine::Rendering::DescriptorSetLayoutDesc m_InitLayout;
-    ::GameEngine::Rendering::DescriptorSetLayoutDesc m_UpdateLayout;
-    ::GameEngine::Rendering::DescriptorSetLayoutDesc m_FFTHLayout;
-    ::GameEngine::Rendering::DescriptorSetLayoutDesc m_FFTVLayout;
+    ::GameEngine::Rendering::DescriptorSetDesc m_InitSetDesc;
+    ::GameEngine::Rendering::DescriptorSetDesc m_UpdateSetDesc;
+    ::GameEngine::Rendering::DescriptorSetDesc m_FFTHSetDesc;
+    ::GameEngine::Rendering::DescriptorSetDesc m_FFTVSetDesc;
 
     OceanFFTParamsGPU m_Params;
 };

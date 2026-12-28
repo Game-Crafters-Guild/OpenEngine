@@ -14,13 +14,9 @@ namespace GameEngine::Engine::Renderer::Pipeline::Nodes
 // did not reserve a phase-B slice (i.e. every non-HZB view), so it is safe to
 // declare per view.
 //
-// Declaration order (when wired into a blueprint): after HZBBuild (the cull
-// samples the freshly-built pyramid once the P2 cull variant lands) and before
-// ScatterB (which consumes the phase-B visibility this writes). The seam's RG
-// edges are real today; the occlusion TEST itself arrives with the P2 cull
-// shader variant.
-//
-// Scaffold: registered but added to no blueprint (default OFF).
+// Declaration order: after HZBBuild (the cull samples the pyramid of this
+// frame) and before ScatterB (which consumes the phase-B visibility this
+// writes).
 //
 // JSON shape:
 // {

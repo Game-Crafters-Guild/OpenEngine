@@ -83,7 +83,7 @@
       "id": "CascadedShadowMap",
       "maxShadowDistance": 200.0,
       "normalBias": 0.5,
-      "resolution": 2048,
+      "punctualResolution": 2048,
       "splitLambda": 0.75,
       "type": "ShadowMap"
     },
@@ -309,13 +309,15 @@
         "uExposure": "ExposureHistory",
         "ViewParams": "ViewParams"
       },
+      "asyncCompute": false,
+      "dispatch": { "x": "targetWidth / 8", "y": "targetHeight / 8" },
       "enabled": true,
       "id": "BloomThreshold",
       "inputs": {
         "uHDR": "HDRHeatDistortion",
         "uDepth": "View.DepthResolved"
       },
-      "output": "BloomA",
+      "targetTexture": "BloomA",
       "ppOverrides": true,
       "pushConstants": {
         "exposure": 1.0,
@@ -324,15 +326,11 @@
         "useAutoExposure": 0,
         "thresholdFree": 0
       },
-      "samplers": {
-        "uHDR": "LinearClamp",
-        "uDepth": "LinearClamp"
-      },
       "shaderPkg": "Shaders/bloom_threshold.shaderpkg",
       "skipWhen": {
         "bloomActive": 0.0
       },
-      "type": "FullscreenShader",
+      "type": "ComputeShader",
       "inputUsages": {
         "uDepth": "Sampled"
       }
@@ -598,6 +596,7 @@
         "variables": {}
       },
       "usage": [
+        "Storage",
         "RenderTarget",
         "ShaderResource"
       ]

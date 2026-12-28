@@ -54,8 +54,7 @@ uint32_t ReadbackDrawCount(IDevice& device, CBTInstance& instance)
 
 uint32_t ReadSumTreeRoot(CBTInstance& instance)
 {
-    const auto words =
-        instance.DebugReadWords(CBTBinding::SumTree, 1u, CBTSumTreeHeapBase(kDefaultBisectorPoolSize));
+    const auto words = instance.DebugReadWords(CBTBinding::SumTree, 1u);
     return words.front();
 }
 
@@ -277,7 +276,7 @@ TEST_F(CBTUpdateNodeTest, RenderGraphPathMatchesDirectPath)
     EXPECT_EQ(graph.NeighborsA, direct.NeighborsA) << "RG neighbor prefix diverged";
 }
 
-// C5 read edge (adversarial-review m4): the other two update-node tests pass an
+// The read edge: the other two update-node tests pass an
 // invalid TextureHandle, so haveHeight is always false — the ImportExternalTexture +
 // SampledCompute read edge + the kEarlySetup+1 phase were never exercised. This binds
 // a REAL height texture and drives the update through the graph: the pass must still

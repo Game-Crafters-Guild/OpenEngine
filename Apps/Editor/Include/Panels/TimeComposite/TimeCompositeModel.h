@@ -1,12 +1,11 @@
 #pragma once
 
+#include "AssetCore/AssetTypes.h"
 #include "AssetCore/GUID.h"
 #include <cstdint>
 #include <filesystem>
 #include <string>
 #include <vector>
-
-#include <nlohmann/json_fwd.hpp>
 
 namespace GameEngine
 {
@@ -73,6 +72,8 @@ struct CompositeValueKey
     float inHandle[2] = {-0.1f, 0.0f};
     float outHandle[2] = {0.1f, 0.0f};
     CompositeBezierHandleMode handleMode = CompositeBezierHandleMode::Balanced;
+    // Not saved. It stays with the key when its number changes, an undo step keeps it, and a copy needs a new one.
+    GUID id = GUID::Generate();
 };
 
 struct CompositeMethodArgument
@@ -87,6 +88,7 @@ struct CompositeMethodKey
     std::string methodName;
     std::string arguments;
     std::vector<CompositeMethodArgument> typedArguments;
+    GUID id = GUID::Generate(); // as in CompositeValueKey
 };
 
 struct CompositeAudioKey
@@ -99,6 +101,7 @@ struct CompositeAudioKey
     float endOffset = 0.0f;
     float volumeDb = 0.0f;
     float pitchScale = 1.0f;
+    GUID id = GUID::Generate(); // as in CompositeValueKey
 };
 
 struct CompositeAnimationKey
@@ -108,12 +111,14 @@ struct CompositeAnimationKey
     GUID animationGuid;
     std::filesystem::path sourcePath;
     float speedScale = 1.0f;
+    GUID id = GUID::Generate(); // as in CompositeValueKey
 };
 
 // Editor-only: a clip instance on the composite timeline (reference + in/out + offset).
 struct CompositeClip
 {
-    GUID clipGuid;           // AnimationClip asset
+    GUID clipGuid;           // the asset that the clip plays
+    AssetType assetType = AssetType::Animation; // of that asset
     GUID linkedMediaGroupGuid; // Shared GUID linking video/audio clips imported from the same media file.
     float linkedMediaOffsetSeconds = 0.0f; // Audio->video offset used by KeepOffset sync mode.
     std::string name;
@@ -128,11 +133,13 @@ struct CompositeClip
     float fadeInDuration = 0.0f;
     float fadeOutDuration = 0.0f;
     std::vector<TimelineMarker> markers; // times relative to clip start (0 = clip start)
+    GUID id = GUID::Generate(); // as in CompositeValueKey
 };
 
 // Editor-only: a track containing clips.
 struct CompositeTrack
 {
+    GUID id = GUID::Generate(); // as in CompositeValueKey
     CompositeTrackType type = CompositeTrackType::Animation;
     std::string name;
     std::string targetPath;
@@ -162,12 +169,9 @@ struct TimeCompositeModel
     std::vector<CompositeTrack> tracks;
 };
 
-// JSON serialization for the .timeline asset format. Schema is intentionally
-// flat and human-readable — referenced clips are stored by GUID string so the
-// timeline asset round-trips through the AssetCore registry like any other.
-const char* CompositeTrackTypeToString(CompositeTrackType type);
+// The words of the editor's fields, and what each type of track holds. TimeCompositeTimelineBridge.h reads and writes the
+// file of a timeline.
 const char* CompositeTrackTypeDisplayName(CompositeTrackType type);
-CompositeTrackType CompositeTrackTypeFromString(const std::string& type);
 bool CompositeTrackTypeUsesClips(CompositeTrackType type);
 bool CompositeTrackTypeUsesValueKeys(CompositeTrackType type);
 bool CompositeTrackTypeUsesAudioKeys(CompositeTrackType type);
@@ -182,7 +186,5 @@ const char* CompositeBezierHandleModeToString(CompositeBezierHandleMode mode);
 CompositeBezierHandleMode CompositeBezierHandleModeFromString(const std::string& value);
 const char* CompositeMediaSyncModeToString(CompositeMediaSyncMode mode);
 CompositeMediaSyncMode CompositeMediaSyncModeFromString(const std::string& value);
-nlohmann::json SerializeTimeCompositeModel(const TimeCompositeModel& model);
-bool DeserializeTimeCompositeModel(const nlohmann::json& doc, TimeCompositeModel& outModel);
 
 } // namespace GameEngine

@@ -173,6 +173,12 @@ void AppendInOwnerSpace(const SG::SplineStripMesh& strip, const Mathematics::Mat
         out.Indices.push_back(base + index);
 }
 
+void AddRoadWithStrip(const PavingRoadRead& road, std::vector<ECS::EntityHandle>& out)
+{
+    if (road.Strip)
+        out.push_back(road.Road);
+}
+
 std::vector<SG::PavedVerge> ArmVerges(const PavingPlan& plan, std::span<const PavingSplineObservation> splines)
 {
     std::vector<SG::PavedVerge> verges(plan.ArmRoads.size());
@@ -266,7 +272,6 @@ struct LiftedGround
     ECS::World* World = nullptr;
     // The build frame of the paving's group (PavingGroup::Anchor): the frame of the point and of the height.
     Mathematics::WorldPosition Anchor{};
-    const std::vector<ECS::EntityHandle>* Ignore = nullptr;
     ConformMissTally* Misses = nullptr;
     float32 CeilingY = 0.0f;
     float32 FallbackY = 0.0f;
@@ -275,7 +280,7 @@ struct LiftedGround
     float32 operator()(const Vector2& xz) const
     {
         Vector3 hit;
-        if (ConformRayDown(*World, Anchor, Vector3(xz.x, CeilingY, xz.y), *Ignore, hit, nullptr, Misses, Target))
+        if (ConformRayDown(*World, Anchor, Vector3(xz.x, CeilingY, xz.y), hit, nullptr, Misses, Target))
             return hit.y + kGroundSurfaceLiftMeters;
         return FallbackY + kGroundSurfaceLiftMeters;
     }
@@ -411,6 +416,13 @@ bool PlansNoRegion(const BuiltPaving& built)
                        [](const PavingGroupBuild& group) { return group.Plan.Footprint.Regions.empty(); });
 }
 
+bool LandsOnSceneMeshes(const BuiltPaving& built)
+{
+    return !PlansNoRegion(built) &&
+           std::any_of(built.Paved.Candidates.begin(), built.Paved.Candidates.end(), [](const PavingCandidate& candidate)
+                       { return candidate.Recipe.ConformTarget == Components::SplineConformTarget::Scene; });
+}
+
 std::vector<PavingJunctionStatus> ResolvePavingJunctions(std::span<const PavingCandidate> candidates,
                                                          std::span<const PavingSource> sources, const PavingPlan& plan,
                                                          uint32 sourceIndex,
@@ -454,6 +466,15 @@ std::vector<PavingJunctionStatus> ResolvePavingJunctions(std::span<const PavingC
     return junctions;
 }
 
+bool PavingHeightsLanded(ECS::World& world, const BuiltPaving& built)
+{
+    bool landed = true;
+    for (uint32 groupIndex = 0; groupIndex < built.Paved.Groups.size(); ++groupIndex)
+        landed = PlanHeightsLanded(world, built.Paved, built.Paved.Groups[groupIndex], built.Groups[groupIndex].Plan) &&
+                 landed;
+    return landed;
+}
+
 bool SnapshotPavingGround(ECS::World& world, PavingJobPayload& payload)
 {
     const PavingWorld& paved = payload.Built.Paved;
@@ -483,16 +504,24 @@ void HoldRoads(const PavingRoadTrims& previous, const PavingRoadTrims& next, std
     out.erase(std::unique(out.begin(), out.end()), out.end());
 }
 
-void HoldCandidateRoads(const PavingRoadTrims& previous, std::span<const PavingSplineObservation> splines,
+void HoldCandidateRoads(const PavingRoadTrims& previous, const PavingWorld& pavings,
                         std::vector<ECS::EntityHandle>& out)
 {
     out.clear();
     for (const auto& [road, trims] : previous)
         out.push_back(road);
-    for (const PavingSplineObservation& spline : splines)
+    for (const PavingGroup& group : pavings.Groups)
     {
-        if (spline.Strip)
-            out.push_back(spline.Entity);
+        for (uint32 i = group.First; i < group.First + group.Count; ++i)
+        {
+            const PavingSourceReads& reads = pavings.SourceReads[i];
+            if (reads.Own)
+                AddRoadWithStrip(group.Roads[*reads.Own], out);
+            for (const uint32 excluded : reads.Excludes)
+                AddRoadWithStrip(group.Roads[excluded], out);
+            for (const PavingSourceReads::Arm& arm : reads.Arms)
+                AddRoadWithStrip(group.Roads[arm.Road], out);
+        }
     }
     std::sort(out.begin(), out.end());
     out.erase(std::unique(out.begin(), out.end()), out.end());
@@ -501,6 +530,7 @@ void HoldCandidateRoads(const PavingRoadTrims& previous, std::span<const PavingS
 void RunPavingPlanning(PavingJobPayload& payload)
 {
     GE_CPU_PROFILE_SCOPE("SplinePaving.Async.Plan");
+    SamplePavingRoads(payload.Built.Paved);
     const PavingWorld& paved = payload.Built.Paved;
     payload.Built.Groups.clear();
     payload.Built.Groups.reserve(paved.Groups.size());
@@ -592,7 +622,6 @@ bool PreparePavingLiveGround(ECS::World& world, PavingJobPayload& payload, Confo
 {
     BuiltPaving& built = payload.Built;
     const PavingWorld& paved = built.Paved;
-    const std::vector<ECS::EntityHandle> ignore = CollectConformRayIgnoreList(world);
 
     payload.Grounds.resize(paved.Groups.size());
     PavingRoadTrims trims;
@@ -610,7 +639,7 @@ bool PreparePavingLiveGround(ECS::World& world, PavingJobPayload& payload, Confo
         for (const PavingCandidate& candidate : CandidatesOf(paved, group))
         {
             const float32 fallbackY = candidate.FrameMatrix.TransformPoint(Vector3(0.0f, 0.0f, 0.0f)).y;
-            groundUnder.push_back(LiftedGround{&world, group.Anchor, &ignore, &built.Misses, group.CeilingY, fallbackY,
+            groundUnder.push_back(LiftedGround{&world, group.Anchor, &built.Misses, group.CeilingY, fallbackY,
                                                candidate.Recipe.ConformTarget});
         }
 

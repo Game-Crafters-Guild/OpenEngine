@@ -30,9 +30,7 @@ std::vector<EditorTagDefinition> EditorTags::Load()
         return GetDefaults();
 
     Editor::SettingsStore store = Editor::OpenProjectSettings(workspaceRoot);
-    std::string err;
-    if (!store.Load(&err))
-        return GetDefaults();
+    (void)store.Load(); // a broken file gives the changes that wait for its repair
 
     const nlohmann::json& root = store.Json();
     auto it = root.find("tags");

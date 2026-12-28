@@ -3,11 +3,19 @@ title: Ocean surface detail, rivers and spray
 description: The ocean features that add to the analytic surface (a normal-mapped surface, water-body materials, spline rivers, accumulated shadows, crest spray, and reflected caustics), the shallow clarity window, and how the water reflects the sky.
 ---
 
-The ocean renders an analytic surface by default. This guide covers the features that add to it: a detailed surface driven by a normal texture, materials on individual water bodies, continuous spline rivers, accumulated water shadows, and crest spray. Each one is off until you use it, so an ocean that uses none of them renders and costs what it did without them. The one exception is the shallow clarity window below, which is on by default. The last section describes how the water reflects the sky and the scene.
+The ocean uses FFT waves by default. It can also draw an analytic Gerstner surface. Both follow the same wind. This guide covers the wave settings, detail normals, water-body materials, spline rivers, shadows, crest spray and reflections.
+
+## Wind and wave size
+
+Set the air direction and speed on a global [Wind Volume](../scripting/scene-wind.mdx). Waves travel toward the horizontal wind direction. The shared sea, foam drift and spray use sustained global wind at the surface elevation. Gusts leave the spectrum unchanged. With no global Wind Volume, the shared sea has no wind waves. Authored waves, currents and interactions can still move water.
+
+For a gentle lake in strong wind, add **Ocean Wave Spectrum** to the surface. Lower **Multiplier** for FFT waves. Try 0.3 in an 8 m/s wind. Lower **Amplitude Scale** for Gerstner waves, including the fallback used by analytic queries. **FFT Spread** controls how widely the FFT waves fan out. **Gerstner Spread** shapes the Gerstner waves. A spectrum asset assigned to the renderer takes precedence over the scene profile.
+
+A bounded water body with **Use Local Spectrum** and its own Ocean Wave Spectrum, or a **Local Spectrum Asset**, samples wind at the center of its bounds. The result applies to that body. Cover the center with a local Wind Volume to shelter it. A zone over just one bank does not mask that part of the shared sea. For a smaller patch of quiet water, use the water body's wave controls.
 
 ## Turning the ocean off
 
-The `OceanRenderer` component holds the scene's ocean settings: quality tier, wind, mesh density, and the settings assets. To turn the ocean off for the scene, switch the component off in the inspector or deactivate its entity. The sea then does not draw and its simulations do not run. A scene with an `OceanSurface` and no `OceanRenderer` draws the sea with the default settings.
+The `OceanRenderer` component controls the quality tier, mesh density and simulation settings. To turn the ocean off for the scene, switch the component off in the inspector or deactivate its entity. The sea then does not draw and its simulations do not run. A switched-off ocean keeps its loaded assets: presets, settings assets, saved depth caches and FFT collision data. When you switch it on again, it draws as before. It loads only an asset that you assigned while it was off. A switched-off `OceanDepthCacheSource` also keeps its depth cache. To free that memory, remove the `OceanSurface` component or unload its scene. To free one depth cache, remove its `OceanDepthCacheSource`. A scene with an `OceanSurface` and no `OceanRenderer` draws the sea with the default settings.
 
 ## Example scenes
 
@@ -90,13 +98,54 @@ A calm ocean schedules no spray work once the last droplets have landed.
 
 `OceanSurface.ReflectedCausticsStrength` lights geometry just above the water with the caustics the surface reflects (piers, hulls, banks). `ReflectedCausticsHeight` and `ReflectedCausticsFalloff` set how far up they reach. They are off by default: a strength of 0 draws nothing, and a scene turns them on by raising it.
 
+## Colors under the water
+
+The water that a camera sees through, under the surface, can have colors of its own. Turn on `OceanSurface.UnderwaterColors`: the underwater pass and its light shafts then draw with the set below. The surface keeps its own colors in every view, also seen from below, so nothing changes as the lens crosses the waterline except what lies behind the water.
+
+| Field | In the underwater pass it takes the place of |
+|---|---|
+| `UnderwaterDeepColor` | `DeepColor`, the color that the water fades to |
+| `UnderwaterShallowColor` | `SubSurfaceShallowCol`, the light in the water near the surface |
+| `UnderwaterColorIntensity` | nothing: it multiplies the two colors |
+| `UnderwaterFogDensity` | `DepthFogDensity`, how fast each channel fades per meter |
+| `UnderwaterFogStartDistance` | `DepthFogStartDistance`, the meters of clear water before that |
+
+A color times `UnderwaterColorIntensity` is the light of the water itself, in the scene's own light scale: the pass mixes it with what lies behind the water and no light of the scene scales it. Pick the two colors for their hue, between 0 and 1, and raise the intensity until the water is as bright as the scene: about 1 where the lights are near 1, hundreds under a sun in physical units. In the `OceanUnderwaterLookdev` scene (a sun of 70,000 lux) about 600 makes the view under water as bright as the view above it, and 3,000 washes the water out to a flat, pale fog. It does not follow the time of day; a game that dims its sun dims this value too.
+
+The fields start at the component's defaults, not at the scene's surface colors, so turning the set on changes the water at once. Copy the surface's `DeepColor`, `SubSurfaceShallowCol`, `DepthFogDensity` and `DepthFogStartDistance` into the set first to start from the look that is there.
+
+The set applies to everything that the pass draws: the picture of a camera under the waves, the part of a picture below a waterline that crosses the lens, and a portal volume that a camera above the water looks into.
+
+`DepthFogEndDistance` and the other fog fields stay shared. If `DepthFogEndDistance` is not beyond the fog start in use, the underwater pass chooses the distance where its fog is full by itself. A water body with a material of its own keeps that material's colors and fog under water.
+
+## Light under the water
+
+Water takes a share of the light on its way down, red first, so a thing on the seabed stands in dimmer and bluer light than one on the beach. `OceanSurface.UnderwaterLightAttenuation` is that loss per meter of water, for each channel. It is zero by default: all of the light gets through.
+
+Every lit surface under the sea's rest level takes it, from any camera: the seabed looks the same as the lens crosses the waterline. This holds for an open sea. When a water body confines the surface (`ConfineSurface`), or the world has a bounded underwater volume, the water is not everywhere under its level, and no light of the whole world is filtered: one pool with such a volume beside an open sea brightens the seabed.
+
+| Light | What the water takes |
+|---|---|
+| Directional lights (the sun, the moon) | The loss along the refracted ray: the depth under a zenith sun, about one and a half times the depth for a sun on the horizon |
+| The sky's light (ambient light and reflections of the environment) | The loss along the mean way of an overcast sky's rays, about 1.16 times the depth |
+| The light in global illumination probes and in the captures of reflection probes | The same as the sky's light, where a surface under the water reads it. The probes themselves gather light that no water has filtered, the glow of emissive things included |
+| Point, spot and area lights, emissive materials | Nothing: their light did not come through the surface |
+
+One water has both this loss and its fog, so choose them together. The fog density in use (`UnderwaterFogDensity`, or `DepthFogDensity` without the underwater colors) is what a sight line loses per meter. It is the higher of the two in every channel, because a sight line also loses the light that the water scatters aside and the light on its way down does not. About a third of the fog density is a good start: `(0.3, 0.1, 0.12)` beside the default fog. An attenuation above the fog density gives deep blue ground under a view that stays clear and warm close to the lens, which no water does. With the attenuation alone the seabed goes dark and blue but stays sharp; the fog puts the water between it and the eye.
+
+An `OceanUnderwaterExclusionVolume` is air. A room in it is lit as at the ceiling of its box, and a dock whose box reaches over the surface has all of the light. A box that stands under another does not take the light of the upper one: let the box of a shaft reach down through the room below it. A hole that `ClipSurface` cuts into the sea is no air by itself: the inside of a hull under the rest level needs a box too.
+
+A reflection or a global illumination probe in a sunken room also holds the light of the lamps there, and a surface that reads it takes the share of the water over the ceiling from all of it. Light such a room with lamps and emission, not with a probe. The first four boxes of a world count; the log names a fifth.
+
+The depth is taken from the sea's rest level, not from the waves. Under a wave the light is off by the wave's height: by 14 percent of the red under half a meter of water at 0.3 per meter. The sea's own face counts as the top of the water, so a trough is not darkened. Volumetric fog keeps the light of the surface.
+
 ## Shallow clarity window
 
 Seen from above, the surface eases its depth fog in over the first meters of the view ray's path through the water, so the seabed and its caustics stay readable in the shallows however dense the fog is. `OceanSurface.ShallowClarityDistance` is that path length in meters (default 8, range 0.01 to 50): shorter brings the deep color in sooner. `OceanSurface.ShallowClarityFloor` is the fraction of the depth fog applied where the path starts at the surface (default 0.22, range 0 to 1). The fog ramps smoothly from it up to full strength over the distance and is unscaled beyond. Unlike the features above, the window is on by default. A floor of 1 turns it off. It does not apply to the water seen from below the surface.
 
 ## Reflection
 
-The water reflects its surroundings, weighted by the Fresnel term of the air and water boundary. The base reflectance comes from `OceanSurface.IorAir` and `IorWater` (about 0.02 at the defaults 1.0 and 1.333) and rises toward 1 at grazing angles; `FresnelPower` sets how fast it rises (5 is the physical curve). What the water reflects is the scene's environment, blurred by `Roughness`, with the planar capture blended over it when `PlanarReflections` is on and a capture was rendered this frame. The objects in the planar capture take the sun and the environment light of the camera that sees the water, without shadows. The planar capture is rendered at `PlanarReflectionScale` of the screen resolution (half by default). Where the water meets land, the water reads only the capture texels that lie over water, so the scene behind a shore does not show as a bright line at the edge of the water. Without an environment source, the procedural sky colors stand in.
+The water reflects its surroundings, weighted by the Fresnel term of the air and water boundary. The base reflectance comes from `OceanSurface.IorAir` and `IorWater` (about 0.02 at the defaults 1.0 and 1.333) and rises toward 1 at grazing angles; `FresnelPower` sets how fast it rises (5 is the physical curve). What the water reflects is the scene's environment, blurred by `Roughness`, with the planar capture blended over it when `PlanarReflections` is on and a capture was rendered this frame. The objects in the planar capture take the sun and the environment light of the camera that sees the water, without shadows. The planar capture is rendered at `PlanarReflectionScale` of the screen resolution (half by default). Where the water meets land, the water reads only the capture texels that lie over water, so the scene behind a shore does not show as a bright line at the edge of the water. The **IBL Intensity** of the scene's sky scales this reflection and the ambient light in the water in proportion. At 0, the environment gives the water no light. The procedural sky colors stand in only where the scene has no environment source.
 
 | Field | Effect |
 |---|---|

@@ -11,6 +11,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 
 namespace Shader
@@ -50,6 +51,8 @@ TEST(WindGust, ShaderBlockEqualsTheCppAtSampledPoints)
                 const float shader = Shader::WindGustStrength(Shader::vec2(point.x, point.y),
                                                               Shader::vec2(travel.x, travel.y), seed);
                 const float cpu = Wind::WindGustStrength(point, travel, seed);
+                const float normalized = std::clamp((cpu - Wind::kMeanStrength) / Wind::kStrengthHalfRange, -1.0f, 1.0f);
+                EXPECT_NEAR(Shader::WindGustFactor(shader, 0.7f), 1.0f + 0.7f * normalized, 5.0e-6f);
                 EXPECT_NEAR(shader, cpu, 1.0e-6f) << "at (" << point.x << ", " << point.y << "), travel ("
                                                   << travel.x << ", " << travel.y << "), seed " << seed;
             }
@@ -62,8 +65,7 @@ TEST(WindGust, ShaderBlockEqualsTheCppAtSampledPoints)
 TEST(WindGust, ATurnOfTheWindMovesNoGust)
 {
     const Mathematics::Vector3F64 travel(1234.5, 0.0, -987.25);
-    Wind::WindSettings before;
-    before.BlowsTowardDegrees = 30.0f;
+    const Wind::WindSettings before{.BlowsTowardDegrees = 30.0f, .SpeedMetersPerSecond = 8.0f, .Gustiness = 0.35f};
     Wind::WindSettings after = before;
     after.BlowsTowardDegrees = 210.0f;
     const Wind::WindQuery queryBefore(before, Wind::WindFrame(), travel);

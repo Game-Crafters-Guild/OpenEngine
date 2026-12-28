@@ -72,11 +72,10 @@ class MarkupRegionSceneSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "MarkupRegion"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override { return ECS::GetComponentTypeId<MarkupRegion>(); }
 
-    bool IsPresent(const ECS::World& world, ECS::EntityHandle entity) const override
-    {
-        return world.GetComponent<MarkupRegion>(entity) != nullptr;
-    }
+    // A region line can name an entity.
+    bool LinesFollowComponentBytes() const override { return false; }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, const SceneWriteContext& ctx,
                    std::vector<std::string>& outLines) const override

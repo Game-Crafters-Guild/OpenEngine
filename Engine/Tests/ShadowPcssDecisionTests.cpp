@@ -6,7 +6,7 @@
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/Pipeline/PipelineTypes.h"
 #include "StagedTestPaths.h"
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 #include <algorithm>
 #include <array>
@@ -49,6 +49,7 @@ enum class PcssProbeOp : uint32_t
     EarlyOutAgainstFilter = 4,
     QuadSharedSearch = 5,
     QuadSearchLanesAmong = 6,
+    QuadMinimumFilter = 8,
 };
 
 PcssProbeCase OpCase(PcssProbeOp op, std::array<float, 4> a, float b0 = 0.0f, float b1 = 0.0f)
@@ -68,7 +69,7 @@ class ShadowPcssDecisionTest : public ::testing::Test
   protected:
     void SetUp() override
     {
-        m_Device = CreateVulkanDeviceFast();
+        m_Device = MakeHeadlessDevice();
         if (!m_Device)
             GTEST_SKIP() << "No Vulkan device available";
     }
@@ -561,5 +562,35 @@ TEST_F(ShadowPcssDecisionTest, QuadSearchLanesHoldTheLaneTheBallotLeavesOut)
             << "the probe's invocations do not run its cases as quads";
         EXPECT_EQ(static_cast<uint32_t>(results[index][0]), expected[index])
             << "quad " << index / 4 << ", lane " << index % 4;
+    }
+}
+
+// The search shares the average depth. A blocker in one lane can widen a neighbor's filter even
+// when neither lane alone could reach a second texel. Other cascades keep their own bounds.
+TEST_F(ShadowPcssDecisionTest, MinimumFilterNeedsTheBoundsOfEveryLaneSharingTheSearch)
+{
+    auto setup = std::make_unique<PcssProbeData>();
+    setup->FieldParams = {100.0f, 0.1f, 1.0f, 4.0f}; // a depth difference of 0.1 reaches one texel
+    for (size_t i = 0; i < setup->Depth.size(); ++i)
+        setup->Depth[i] = (i % kFieldSize < kFieldSize / 2) ? 0.25f : 0.75f;
+    constexpr auto op = PcssProbeOp::QuadMinimumFilter;
+    const auto low = OpCase(op, {0.25f, 0.20f, 0, 4});
+    const auto high = OpCase(op, {0.75f, 0.70f, 0, 4});
+    const auto other = OpCase(op, {0.75f, 0.70f, 1, 4});
+    const auto unknown = OpCase(op, {1.0e30f, 0.20f, 0, 4});
+    const auto boundary = OpCase(op, {0.30f, 0.20f, 0, 4});
+    const auto capped = OpCase(op, {1.0e30f, 0.20f, 2, 1}, 1.0f);
+    const auto widerDisk = OpCase(op, {0.25f, 0.20f, 3, 4}, 1.0f);
+    const std::vector<PcssProbeCase> cases = {low, high, low, low, low, other, low, other,
+                                              low, low, unknown, low, boundary, capped, widerDisk};
+    const std::array<float, 15> expectedReads = {4, 4, 4, 4, 0, 0, 0, 0, 4, 4, 4, 4, 16, 0, 16};
+    const auto results = EvaluateAll(cases, *setup);
+    ASSERT_EQ(results.size(), expectedReads.size());
+    EXPECT_GT(results[0][3], 1.0f) << "the high neighbor widens the first receiver's filter";
+    for (size_t i = 0; i < results.size(); ++i)
+    {
+        ASSERT_EQ(results[i][1], static_cast<float>(i % 4)) << "probe lane " << i;
+        EXPECT_EQ(results[i][0], expectedReads[i]) << "case " << i;
+        EXPECT_EQ(results[i][2], results[i][3]) << "filter width in case " << i;
     }
 }

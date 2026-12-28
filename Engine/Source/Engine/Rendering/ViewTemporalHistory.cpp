@@ -1,9 +1,27 @@
 #include "Engine/Rendering/ViewTemporalHistory.h"
 
+#include "Core/Time.h"
+#include "Engine/Rendering/RenderServices.h"
+#include "Rendering/Core/RenderGraph/RGFrame.h"
+
 namespace GameEngine::Engine::Renderer
 {
 
 using Rendering::ViewId;
+
+ViewTemporalEndpoints AdvanceViewTemporalEndpoints(RenderServices& services, ViewId viewId,
+                                                   const Rendering::RenderGraph::RGFrame& frame)
+{
+    const ViewDeformationClock clock = services.TemporalHistory().ResolveDeformationClock(Time::GetCumulativeSeconds());
+    ViewTemporalEndpoints endpoints{};
+    endpoints.Current = {services.Views().ResolveCameraData(viewId), clock.TimeSeconds,
+                         services.GetScrollAnimationTimeSeconds(), clock.Origin};
+    // A declare path: the rotation takes the frame stream's submitted-frame
+    // count so a declared-and-abandoned frame never becomes a later previous.
+    endpoints.Previous = services.TemporalHistory().Advance(viewId, frame.FrameIndex(), endpoints.Current,
+                                                            frame.SubmittedFrameCount(), &endpoints.PreviousValid);
+    return endpoints;
+}
 
 ViewDeformationClock ViewTemporalHistory::ResolveDeformationClock(double cumulativeSeconds)
 {
@@ -62,6 +80,7 @@ const ViewTemporalSample* ViewTemporalHistory::Advance(ViewId viewId, uint64 fra
             entry.Previous = entry.Initialized ? entry.Current : current;
         }
         entry.Current = current;
+        entry.Current.FrameIndex = frameIndex;
         entry.FrameStamp = frameIndex;
         entry.Initialized = true;
         entry.SubmittedFramesAtStore = frameSubmittedCount;
@@ -69,6 +88,13 @@ const ViewTemporalSample* ViewTemporalHistory::Advance(ViewId viewId, uint64 fra
     if (outPrevValid)
         *outPrevValid = entry.PrevValid;
     return entry.PrevValid ? &entry.Previous : &entry.Current;
+}
+
+void ViewTemporalHistory::MarkDeformationMotionDrawn(ViewId viewId, uint64 frameIndex)
+{
+    const auto entry = m_Entries.find(viewId);
+    if (entry != m_Entries.end() && entry->second.Initialized && entry->second.FrameStamp == frameIndex)
+        entry->second.Current.DeformationMotionDrawn = true;
 }
 
 } // namespace GameEngine::Engine::Renderer

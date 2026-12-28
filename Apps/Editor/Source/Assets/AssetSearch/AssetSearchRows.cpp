@@ -3,6 +3,7 @@
 #include "Assets/AssetRegistry.h"
 #include "AssetCore/Asset.h"
 #include "Thumbnails/IThumbnailProvider.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <algorithm>
@@ -25,13 +26,13 @@ constexpr std::string_view kEllipsis = "\xE2\x80\xA6";
 // The id of the action row; no asset GUID hashes to it in practice.
 constexpr SearchItemId kActionRowId = std::numeric_limits<SearchItemId>::max();
 
-std::string ParentFolderAndFileName(const std::filesystem::path& relativePath)
+std::string ParentFolderAndFileName(const std::filesystem::path& path)
 {
-    std::string file = relativePath.filename().generic_string();
-    std::filesystem::path parent = relativePath.parent_path();
-    if (parent.empty() || parent == relativePath.root_path())
+    std::string file = PathToUtf8(path.filename());
+    std::filesystem::path parent = path.parent_path();
+    if (parent.empty() || parent == path.root_path())
         return file;
-    std::string parentName = parent.filename().generic_string();
+    std::string parentName = PathToUtf8(parent.filename());
     if (parentName.empty() || parentName == ".")
         return file;
     return parentName + "/" + file;
@@ -44,13 +45,16 @@ std::string ClampDetailToSuffix(const std::string& detail)
     const size_t ellipsisBytes = kEllipsis.size();
     if (kMaxPathDetailChars <= ellipsisBytes)
         return std::string(kEllipsis.substr(0, kMaxPathDetailChars));
-    const size_t keep = kMaxPathDetailChars - ellipsisBytes;
-    return std::string(kEllipsis) + detail.substr(detail.size() - keep);
+    size_t start = detail.size() - (kMaxPathDetailChars - ellipsisBytes);
+    // The cut never starts inside a character: a byte 10xxxxxx continues the one before it.
+    while (start < detail.size() && (static_cast<unsigned char>(detail[start]) & 0xC0) == 0x80)
+        ++start;
+    return std::string(kEllipsis) + detail.substr(start);
 }
 
 std::string FormatFullPathDetail(const std::filesystem::path& relativePath)
 {
-    std::string full = relativePath.generic_string();
+    std::string full = PathToUtf8(relativePath);
     if (full.size() <= kMaxPathDetailChars)
         return full;
 
@@ -74,7 +78,7 @@ std::optional<int> MatchScore(const std::string& name, const std::filesystem::pa
         score = 100;
     else if (ContainsIgnoreCase(name, query))
         score = 75;
-    else if (ContainsIgnoreCase(path.generic_string(), query))
+    else if (ContainsIgnoreCase(PathToUtf8(path), query))
         score = 25;
     else
         return std::nullopt;
@@ -86,19 +90,14 @@ std::optional<int> MatchScore(const std::string& name, const std::filesystem::pa
 std::string BuildDetail(const AssetIndexRecord& meta, const AssetSearchRows::Context& context)
 {
     if (!context.ShowFullPath)
-        return ClampDetailToSuffix(meta.Path.parent_path().filename().generic_string() + "/" +
-                                   meta.Path.filename().generic_string());
-    // The root carries its own spelling and meta.Path is folded, so the project-relative path is the
+        return ClampDetailToSuffix(ParentFolderAndFileName(meta.Path));
+    // The root can have other letters than meta.Path, so the project-relative path is the
     // registry's key-domain answer, not a lexical subtraction. An asset outside the project root (the
-    // editor's content, a package mount) shows its whole path, rebuilt through char8_t for non-ASCII.
+    // editor's content, a package mount) shows its whole path.
     std::string relativePath;
     if (!AssetRegistry::TryComputeCanonicalRelativePath(context.AssetRoot, meta.Path, relativePath))
-    {
-        const std::u8string wholePath = meta.Path.generic_u8string();
-        relativePath.assign(reinterpret_cast<const char*>(wholePath.data()), wholePath.size());
-    }
-    const auto* relativeChars = reinterpret_cast<const char8_t*>(relativePath.data());
-    return FormatFullPathDetail(std::filesystem::path(relativeChars, relativeChars + relativePath.size()));
+        return FormatFullPathDetail(meta.Path);
+    return FormatFullPathDetail(PathFromUtf8(relativePath));
 }
 } // namespace
 
@@ -132,7 +131,7 @@ void AssetSearchRows::Add(const AssetIndexRecord& record, const AssetSearchProvi
     item.UserData = record.Guid;
     if (record.Type == AssetType::Texture)
     {
-        item.Icon.ImagePath = record.Path.string();
+        item.Icon.ImagePath = PathToUtf8(record.Path);
     }
     else if (m_Context.Thumbnails)
     {

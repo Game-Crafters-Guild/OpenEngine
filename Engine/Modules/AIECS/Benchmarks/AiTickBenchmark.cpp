@@ -32,6 +32,7 @@
 #include "Scripting/PathResolver.h"
 #include "Types/Fnv1a.h"
 #include "Types/ParseNumber.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <bit>
@@ -494,7 +495,7 @@ bool RegisterManagedTwin(CoreCLRHost& host)
     }
     using RegisterFunction = int32 (*)();
     const auto registerTwin = reinterpret_cast<RegisterFunction>(
-        host.GetManagedFunction(String(assembly.string().c_str()), String(kManagedTwinType), String("Register")));
+        host.GetManagedFunction(assembly, String(kManagedTwinType), String("Register")));
     if (registerTwin == nullptr || registerTwin() != 0)
     {
         std::printf("managed twin input: not measured, ManagedTwin.Register did not run\n");

@@ -4,7 +4,10 @@
 #include "SceneView/SceneViewNoticeOverlay.h"
 #include "Terrain/TerrainBrush/TerrainBrushSettings.h"
 #include "Terrain/TerrainBrush/TerrainBrushTool.h"
+#include "Terrain/TerrainBrush/TerrainStrokeSaving.h"
 #include "Terrain/TerrainRoleMaterials.h"
+#include "Terrain/TerrainZonePayloadSaver.h"
+#include "UndoRedo/EntityComponentsEdit.h"
 #include "UndoRedo/UndoRedoService.h"
 
 #include "Components/Hierarchy.h"
@@ -15,17 +18,21 @@
 #include "ECS/ECSTemplates.h"
 #include "Logger/Logger.h"
 #include "Mathematics/Interpolation.h"
+#include "TerrainECS/TerrainModifierComponents.h"
 #include "TerrainECS/TerrainService.h"
+#include "Types/StringUtils.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace GameEngine::Editor::SceneTools
@@ -39,11 +46,13 @@ namespace
 {
 
 constexpr const char* kStrokeName = "Terrain Brush Stroke";
-// The pinned zone's name in a notice when the zone has no Name.
-constexpr const char* kPinnedFallbackName = "The pinned modifier";
-// The out-of-reach notice's button, and what a click on it does.
-constexpr const char* kUseAutoLabel = "Use Auto";
-constexpr const char* kUseAutoTooltip = "End the pin. Strokes go where Auto picks.";
+// The pinned zone's name in a notice when it has no Name: in a sentence, and at the start of one.
+constexpr std::string_view kPinnedFallbackName = "the pinned modifier";
+constexpr std::string_view kPinnedFallbackNameFirst = "The pinned modifier";
+// The notice's button, and what a click on the button does. The notice's fix names the button.
+constexpr std::string_view kSwitchToAutoLabel = "Switch to Auto";
+constexpr const char* kSwitchToAutoTooltip =
+    "End the pin. Auto paints the modifier under the brush, or makes a new one.";
 // A stroke held out of reach shows the notice again each time this share of the notice's duration passes in held
 // time, so it stays up. A held frame counts at most TerrainBrushPointerHold::kMaxDabSeconds (0.25 s), so the next
 // show comes after 20 frames or more, and below 2 frames a second the notice can lapse.
@@ -82,22 +91,30 @@ HandZoneDab MakeDab(const Mathematics::WorldPosition& hit, const TerrainBrushSet
     return dab;
 }
 
-// The pinned zone when it serves `dab` on `terrain`, also where it cannot reach the dab. A pin of another handle run,
-// of a zone that is gone, or of another terrain, kind or material ends.
-ECS::EntityHandle KeepPin(ECS::World& world, ECS::EntityHandle terrain, const HandZoneDab& dab,
-                          TerrainBrushSettings& settings)
+// The terrain that `zone` is a child of; invalid when its parent is not a terrain.
+ECS::EntityHandle TerrainOf(ECS::World& world, ECS::EntityHandle zone)
+{
+    const auto* parent = world.GetComponent<Components::Parent>(zone);
+    if (!parent || !world.GetComponent<Components::Terrain>(parent->Entity))
+        return {};
+    return parent->Entity;
+}
+
+// The pinned zone when it serves `dab` on its own terrain, wherever the dab is: on another terrain, or out of reach.
+// A pin of another handle run, of a zone that is gone or not under a terrain, or of another kind or material ends.
+ECS::EntityHandle KeepPin(ECS::World& world, const HandZoneDab& dab, TerrainBrushSettings& settings)
 {
     if (!settings.HasPin())
         return {};
     const ECS::EntityHandle pinned = settings.GetPinnedZone(world.GetEntityHandleRun());
-    if (pinned.IsValid() && TerrainHandZones(world).Serves(terrain, pinned, dab))
+    if (pinned.IsValid() && TerrainHandZones(world).Serves(TerrainOf(world, pinned), pinned, dab))
         return pinned;
     settings.ClearPin();
     return {};
 }
 
-// The notice's "Use Auto": ends the brush tool's pin of `pinned` in `run`. It reads the settings at the click, which
-// can come after the stroke ends. A pin the user changed since the notice stays.
+// The notice's "Switch to Auto": ends the brush tool's pin of `pinned` in `run`. It reads the settings at the click,
+// which can come after the stroke ends. A pin the user changed since the notice stays.
 void EndPin(ECS::EntityHandleRun run, ECS::EntityHandle pinned)
 {
     TerrainBrushSettings& settings = TerrainBrushTool::GetSettings();
@@ -105,14 +122,32 @@ void EndPin(ECS::EntityHandleRun run, ECS::EntityHandle pinned)
         settings.ClearPin();
 }
 
-// Says that the pinned zone cannot take the dab here, with a button that ends the pin.
-void ShowPinOutOfReach(ECS::World& world, ECS::EntityHandle pinned)
+// Says why the pinned zone cannot take the dab on `terrain`, the terrain under the dab, and the fix, with a button
+// that ends the pin. On another terrain than its own, the notice names the zone's terrain; on its own, the brush is
+// outside the zone's area.
+void ShowPinOutOfReach(ECS::World& world, ECS::EntityHandle pinned, ECS::EntityHandle terrain)
 {
     const auto* name = world.GetComponent<Components::Name>(pinned);
-    const std::string_view shown = name ? name->View() : std::string_view(kPinnedFallbackName);
-    ShowSceneViewNoticeWithAction(std::string(shown) + " is out of reach here. The brush paints nothing here, and "
-                                                       "the pin stays.",
-                                  kUseAutoLabel, kUseAutoTooltip,
+    const ECS::EntityHandle owner = TerrainOf(world, pinned);
+    std::string text;
+    if (owner != terrain)
+    {
+        const auto* ownerName = world.GetComponent<Components::Name>(owner);
+        text = name ? name->View() : kPinnedFallbackNameFirst;
+        text += " belongs to ";
+        text += ownerName ? ownerName->View() : TerrainHandZones::kUnnamedTerrainName;
+    }
+    else
+    {
+        text = "The brush is outside the area of ";
+        text += name ? name->View() : kPinnedFallbackName;
+    }
+    // The fix names the button: "To paint here, switch to Auto."
+    text += ". To paint here, ";
+    text += ToLowerAscii(kSwitchToAutoLabel.substr(0, 1));
+    text += kSwitchToAutoLabel.substr(1);
+    text += '.';
+    ShowSceneViewNoticeWithAction(std::move(text), std::string(kSwitchToAutoLabel), kSwitchToAutoTooltip,
                                   [run = world.GetEntityHandleRun(), pinned] { EndPin(run, pinned); });
 }
 
@@ -177,9 +212,10 @@ ZoneMapping MappingFromRect(const HandZoneRect& rect, const Mathematics::WorldPo
 }
 
 // The zone's components and payload as they are now, for the stroke's undo command.
-ZoneStrokeState CaptureZoneState(ECS::World& world, TerrainECS::TerrainService& service, ECS::EntityHandle zone,
+ZoneStrokeState CaptureZoneState(const StepCapture& step, TerrainECS::TerrainService& service, ECS::EntityHandle zone,
                                  const GUID& payload)
 {
+    const ECS::World& world = step.GetWorld();
     ZoneStrokeState state;
     state.IsPaint = world.GetComponent<Components::TerrainPaintZone>(zone) != nullptr;
     if (const auto* c = world.GetComponent<Components::TerrainSculptZone>(zone)) state.Sculpt = *c;
@@ -200,6 +236,64 @@ std::string PaintMaterialName(ECS::World& world, ECS::EntityHandle terrain, uint
     if (!component)
         return {};
     return TerrainRoleMaterials::RoleLabel(*component, TerrainRoleMaterials::ResolveLibrary(*component), layer);
+}
+
+// Makes the zone component of `zone` name the payload `payload`.
+void SetPayloadRef(ECS::World& world, ECS::EntityHandle zone, const GUID& payload)
+{
+    SetPayloadReference(world, zone,
+                        world.HasComponent<Components::TerrainPaintZone>(zone)
+                            ? ECS::GetComponentTypeId<Components::TerrainPaintZone>()
+                            : ECS::GetComponentTypeId<Components::TerrainSculptZone>(),
+                        payload);
+}
+
+// The zones of the open scene, disabled ones too, that name `payload`.
+std::vector<ECS::EntityHandle> OpenSceneZonesThatName(ECS::World& world, const GUID& payload)
+{
+    std::vector<ECS::EntityHandle> zones;
+    TerrainECS::ForEachZoneKind([&]<typename TZone>()
+    {
+        world.Query<ECS::Read<TZone>>().IncludeDisabled().Each(
+            [&](ECS::EntityHandle zone, const TZone& data)
+            {
+                if (data.PayloadRef.ToGuid() == payload)
+                    zones.push_back(zone);
+            });
+    });
+    std::erase_if(zones, [&world](ECS::EntityHandle zone) { return !SaveKeepsStroke(world, zone, GUID::Null()); });
+    return zones;
+}
+
+// Gives the zones of the open scene that name `payload` one copy of it, and returns the undo command of each. A stroke
+// on a subscene's zone writes `payload` in place, and it must not change the ground of the open scene.
+std::vector<std::unique_ptr<TerrainZoneStrokeCommand>> LeavePayloadToSubscene(ECS::World& world,
+                                                                              TerrainECS::TerrainService& service,
+                                                                              EditorChangeNotifications* notifications,
+                                                                              const GUID& payload)
+{
+    std::vector<std::unique_ptr<TerrainZoneStrokeCommand>> commands;
+    const GUID copy = GUID::Generate();
+    for (const ECS::EntityHandle zone : OpenSceneZonesThatName(world, payload))
+    {
+        ZoneStrokeState before = CaptureZoneState(StepCapture(world), service, zone, payload);
+        service.SetZonePayload(copy, before.Payload);
+        SetPayloadRef(world, zone, copy);
+        ZoneStrokeState after = CaptureZoneState(StepCapture(world), service, zone, copy);
+        commands.push_back(std::make_unique<TerrainZoneStrokeCommand>(&world, notifications, &service, zone, copy,
+                                                                      /*created*/ false, std::move(before),
+                                                                      std::move(after)));
+    }
+    return commands;
+}
+
+// Opens the undo compound of a stroke that records more than one command. `open` is true while it is open.
+void OpenStrokeCompound(UndoRedoService* undo, bool& open)
+{
+    if (!undo || open)
+        return;
+    undo->BeginCompound(kStrokeName);
+    open = true;
 }
 
 template <typename Zone>
@@ -231,8 +325,15 @@ bool TerrainHandZoneStroke::Begin(ECS::EntityHandle terrain, std::span<const ECS
         m_UndoRedo->CommitPendingEdit();
     m_Terrain = terrain;
     const HandZoneDab dab = MakeDab(hit, settings);
+    TerrainHandZones::ForgetPrefabAnswer();
     TerrainHandZones zones(m_World);
-    const ECS::EntityHandle pinned = KeepPin(m_World, terrain, dab, settings);
+    if (settings.IsNewZoneRequested() && !SaveKeepsStroke(m_World, terrain, GUID::Null()))
+    {
+        // The request stays for a stroke on a terrain of the open scene.
+        ShowStrokeNotKeptNotice(m_World, terrain);
+        return false;
+    }
+    const ECS::EntityHandle pinned = KeepPin(m_World, dab, settings);
     if (pinned.IsValid() && !settings.IsNewZoneRequested())
     {
         // The pinned zone takes the stroke at its first dab in reach: Dab writes nothing out of its reach.
@@ -245,23 +346,36 @@ bool TerrainHandZoneStroke::Begin(ECS::EntityHandle terrain, std::span<const ECS
         if (target.IsValid())
         {
             UseZone(target, dab);
+            if (!m_Zone.IsValid())
+                return false;
         }
-        else
+        else if (SaveKeepsStroke(m_World, terrain, GUID::Null()))
         {
             CreateZone(dab, hit.Y);
             settings.ClearNewZoneRequest();
         }
+        // Else the first dab says why nothing is painted.
     }
     m_Open = true;
+    if (m_UndoRedo)
+        m_Gesture = m_UndoRedo->OpenHeldGesture([this] { Close(); });
     Dab(terrain, hit, settings, seconds);
     return true;
 }
 
-void TerrainHandZoneStroke::KeepPinToTerrain(ECS::World& world, const TerrainHandZoneStroke* held,
-                                             ECS::EntityHandle pointed, const HandZoneDab& ring,
+void TerrainHandZoneStroke::KeepPinToTerrain(ECS::World& world, const HandZoneDab& ring,
                                              TerrainBrushSettings& settings)
 {
-    KeepPin(world, held ? held->m_Terrain : pointed, ring, settings);
+    KeepPin(world, ring, settings);
+}
+
+bool TerrainHandZoneStroke::PinRefuses(ECS::World& world, ECS::EntityHandle terrain, const HandZoneDab& dab,
+                                       const TerrainBrushSettings& settings)
+{
+    if (settings.IsNewZoneRequested())
+        return false;
+    const ECS::EntityHandle pinned = settings.GetPinnedZone(world.GetEntityHandleRun());
+    return pinned.IsValid() && !TerrainHandZones(world).CanTake(terrain, pinned, dab);
 }
 
 void TerrainHandZoneStroke::Dab(ECS::EntityHandle terrain, const Mathematics::WorldPosition& hit,
@@ -272,14 +386,13 @@ void TerrainHandZoneStroke::Dab(ECS::EntityHandle terrain, const Mathematics::Wo
     const HandZoneDab dab = MakeDab(hit, settings);
     TerrainHandZones zones(m_World);
     const bool pinned = IsPinnedBy(settings);
-    const bool outOfReach = pinned && (terrain != m_Terrain || !zones.CanTake(m_Terrain, m_Pinned, dab));
+    const bool outOfReach = pinned && PinRefuses(m_World, terrain, dab, settings);
     if (outOfReach)
     {
         // A pinned stroke writes the pinned zone or nothing.
-        ShowNoticeOutOfReach(seconds);
+        ShowNoticeOutOfReach(terrain, AutoPaints(terrain, dab), seconds);
         return;
     }
-    m_LastDabOutOfReach = false;
     if (pinned)
     {
         if (m_Zone != m_Pinned)
@@ -288,18 +401,32 @@ void TerrainHandZoneStroke::Dab(ECS::EntityHandle terrain, const Mathematics::Wo
             UseZone(m_Pinned, dab);
         }
     }
-    else if (!zones.CanTake(m_Terrain, m_Zone, dab))
+    else if (!zones.CanTake(terrain, m_Zone, dab))
     {
-        // The zone cannot hold the dab inside its bound, or the mode or the material changed: the dab
-        // goes into the next zone, and the stroke's zones share one undo entry.
+        // The zone cannot hold the dab inside its bound, the mode or the material changed, or the dab is on another
+        // terrain: the dab goes into the next zone of the terrain under it, and the stroke's zones share one undo entry.
         LeaveZone();
+        if (terrain.IsValid() && m_World.IsValid(terrain))
+            m_Terrain = terrain;
         const ECS::EntityHandle next =
             zones.StrokeTarget(m_Terrain, zones.ZonesOf(m_Terrain, dab.Kind), {}, {}, dab, false);
         if (next.IsValid())
+        {
             UseZone(next, dab);
-        else
+        }
+        else if (SaveKeepsStroke(m_World, m_Terrain, GUID::Null()))
+        {
             CreateZone(dab, hit.Y);
+        }
+        else
+        {
+            ShowNoticeOutOfReach(m_Terrain, false, seconds);
+            return;
+        }
     }
+    m_LastDabOutOfReach = false;
+    if (!m_Zone.IsValid())
+        return;
     GrowToHold(dab);
     WriteTexels(hit, settings, seconds);
 }
@@ -308,12 +435,28 @@ bool TerrainHandZoneStroke::End(const TerrainBrushSettings& settings)
 {
     if (!m_Open)
         return false;
-    m_Open = false;
     // The notice's button takes a click only after the release: the notice gets its full time from here. Its text is
-    // true only while the stroke is out of reach and the pin holds.
-    if (m_LastDabOutOfReach && IsPinnedBy(settings))
-        ShowPinOutOfReach(m_World, m_Pinned);
-    const bool recorded = m_UndoRedo && m_World.IsValid(m_Zone) && m_Service.GetZonePayload(m_Payload);
+    // true only while the stroke is out of reach, and where Auto paints only while the pin holds.
+    if (m_LastDabOutOfReach && (!m_AutoPaintsThere || IsPinnedBy(settings)))
+        ShowWhyNothingIsPainted();
+    return Close();
+}
+
+bool TerrainHandZoneStroke::IsPinnedBy(const TerrainBrushSettings& settings) const
+{
+    return m_Pinned.IsValid() && m_World.IsValid(m_Pinned) &&
+           settings.GetPinnedZone(m_World.GetEntityHandleRun()) == m_Pinned;
+}
+
+bool TerrainHandZoneStroke::Close()
+{
+    if (!m_Open)
+        return false;
+    m_Open = false;
+    m_Gesture.Close();
+    // A stroke that ends out of reach has no zone now, but it recorded each zone that it left.
+    const bool recorded =
+        m_CompoundOpen || (m_UndoRedo && m_World.IsValid(m_Zone) && m_Service.GetZonePayload(m_Payload));
     CloseZone();
     if (m_CompoundOpen)
     {
@@ -323,30 +466,44 @@ bool TerrainHandZoneStroke::End(const TerrainBrushSettings& settings)
     return recorded;
 }
 
-bool TerrainHandZoneStroke::IsPinnedBy(const TerrainBrushSettings& settings) const
+bool TerrainHandZoneStroke::AutoPaints(ECS::EntityHandle terrain, const HandZoneDab& dab) const
 {
-    return m_Pinned.IsValid() && m_World.IsValid(m_Pinned) &&
-           settings.GetPinnedZone(m_World.GetEntityHandleRun()) == m_Pinned;
+    if (SaveKeepsStroke(m_World, terrain, GUID::Null()))
+        return true;
+    const TerrainHandZones zones(m_World);
+    return zones.StrokeTarget(terrain, zones.ZonesOf(terrain, dab.Kind), {}, {}, dab, false).IsValid();
 }
 
-void TerrainHandZoneStroke::ShowNoticeOutOfReach(float seconds)
+void TerrainHandZoneStroke::ShowNoticeOutOfReach(ECS::EntityHandle terrain, bool autoPaints, float seconds)
 {
-    if (m_LastDabOutOfReach)
+    // A new text shows at once.
+    if (m_LastDabOutOfReach && terrain == m_OutOfReachTerrain && autoPaints == m_AutoPaintsThere)
     {
         m_SecondsSinceNotice += seconds;
         if (m_SecondsSinceNotice < kNoticeRefreshSeconds)
             return;
     }
     m_LastDabOutOfReach = true;
+    m_OutOfReachTerrain = terrain;
+    m_AutoPaintsThere = autoPaints;
     m_SecondsSinceNotice = 0.0f;
-    ShowPinOutOfReach(m_World, m_Pinned);
+    ShowWhyNothingIsPainted();
+}
+
+void TerrainHandZoneStroke::ShowWhyNothingIsPainted() const
+{
+    // The notice for a pin offers Auto, so it shows only where Auto paints.
+    if (m_AutoPaintsThere)
+        ShowPinOutOfReach(m_World, m_Pinned, m_OutOfReachTerrain);
+    else
+        ShowStrokeNotKeptNotice(m_World, m_OutOfReachTerrain);
 }
 
 void TerrainHandZoneStroke::UseZone(ECS::EntityHandle zone, const HandZoneDab& dab)
 {
+    if (zone == m_UnreadZone)
+        return;
     TerrainHandZones zones(m_World);
-    m_Zone = zone;
-    m_CreatedZone = false;
     float extentX = 0.0f;
     float extentZ = 0.0f;
     GUID payload;
@@ -365,33 +522,55 @@ void TerrainHandZoneStroke::UseZone(ECS::EntityHandle zone, const HandZoneDab& d
     const TerrainECS::ZoneAuthoringSettings bound = TerrainHandZones::Bound(dab.Radius);
     const uint32_t dimX = TerrainECS::PayloadDimForExtent(extentX, bound);
     const uint32_t dimZ = TerrainECS::PayloadDimForExtent(extentZ, bound);
+    std::optional<ZoneStrokeState> before;
     if (payload.IsNull())
     {
+        // The undo gives the zone back its null reference, so the state is taken before the new payload.
+        before = CaptureZoneState(StepCapture(m_World), m_Service, zone, payload);
         payload = GUID::Generate();
-        if (const auto* paint = m_World.GetComponent<Components::TerrainPaintZone>(zone))
-        {
-            Components::TerrainPaintZone updated = *paint;
-            updated.PayloadRef.Set(payload);
-            m_World.AddComponentImmediate(zone, updated);
-        }
-        else if (const auto* sculpt = m_World.GetComponent<Components::TerrainSculptZone>(zone))
-        {
-            Components::TerrainSculptZone updated = *sculpt;
-            updated.PayloadRef.Set(payload);
-            m_World.AddComponentImmediate(zone, updated);
-        }
+        SetPayloadRef(m_World, zone, payload);
         m_Service.EnsureZonePayload(payload, FormatOf(dab.Kind), dimX, dimZ);
     }
-    else if (!m_Service.GetZonePayload(payload))
+    else
     {
-        m_Service.ResolveZonePayload(payload);
-        if (!m_Service.GetZonePayload(payload))
+        if (!m_Service.ResolveZonePayload(payload))
+        {
+            if (const std::filesystem::path file = FindFileOnDisk(payload); !file.empty())
+            {
+                m_UnreadZone = zone;
+                m_Payload = {};
+                ShowUnreadFileNotice(m_World, zone, file);
+                return;
+            }
             m_Service.EnsureZonePayload(payload, FormatOf(dab.Kind), dimX, dimZ);
+        }
+        if (zones.SharesPayload(zone))
+        {
+            // The undo gives the zone the shared payload back, so the state is taken before the copy.
+            before = CaptureZoneState(StepCapture(m_World), m_Service, zone, payload);
+            payload = m_Service.CopyZonePayload(payload);
+            SetPayloadRef(m_World, zone, payload);
+        }
+        else if (!SaveKeepsStroke(m_World, zone, GUID::Null()))
+        {
+            for (std::unique_ptr<TerrainZoneStrokeCommand>& command :
+                 LeavePayloadToSubscene(m_World, m_Service, m_Notifications, payload))
+            {
+                OpenStrokeCompound(m_UndoRedo, m_CompoundOpen);
+                if (m_UndoRedo)
+                    m_UndoRedo->CommitAlreadyApplied(std::move(command),
+                                                     WorldStructureNotifier(m_Notifications, &m_World));
+            }
+        }
     }
+    m_Zone = zone;
+    m_CreatedZone = false;
     m_Payload = payload;
     m_Frame = TerrainHandZones::FrameOf(dab);
-    m_Growable = zones.AxisAlignedFootprint(zone, m_Frame, m_Footprint);
-    m_Before = CaptureZoneState(m_World, m_Service, m_Zone, m_Payload);
+    // CanTake takes no dab past the edge of a subscene's zone, but it rounds in another way than GrowToHold.
+    m_Growable =
+        SaveKeepsStroke(m_World, zone, GUID::Null()) && zones.AxisAlignedFootprint(zone, m_Frame, m_Footprint);
+    m_Before = before ? std::move(*before) : CaptureZoneState(StepCapture(m_World), m_Service, m_Zone, m_Payload);
 }
 
 void TerrainHandZoneStroke::CreateZone(const HandZoneDab& dab, float64 surfaceY)
@@ -423,11 +602,7 @@ void TerrainHandZoneStroke::LeaveZone()
 {
     if (!m_Zone.IsValid())
         return;
-    if (m_UndoRedo && !m_CompoundOpen)
-    {
-        m_UndoRedo->BeginCompound(kStrokeName);
-        m_CompoundOpen = true;
-    }
+    OpenStrokeCompound(m_UndoRedo, m_CompoundOpen);
     CloseZone();
     m_Zone = {};
 }
@@ -443,7 +618,7 @@ void TerrainHandZoneStroke::CloseZone()
                                  m_Payload.ToString());
         return;
     }
-    ZoneStrokeState after = CaptureZoneState(m_World, m_Service, m_Zone, m_Payload);
+    ZoneStrokeState after = CaptureZoneState(StepCapture(m_World), m_Service, m_Zone, m_Payload);
     // The command reverts the entity, its components and the payload, and announces its own structure change.
     m_UndoRedo->CommitAlreadyApplied(std::make_unique<TerrainZoneStrokeCommand>(&m_World, m_Notifications, &m_Service,
                                                                                 m_Zone, m_Payload, m_CreatedZone,

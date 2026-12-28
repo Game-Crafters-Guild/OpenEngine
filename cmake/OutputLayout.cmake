@@ -107,43 +107,42 @@ function(ge_set_output_app target_name app_name)
   ge_set_target_runtime_output_dir(${target_name} "Apps/${app_name}")
 endfunction()
 
-# The applications stage first-party libraries (Engine.dll, GameEngine.Native.dll)
-# beside themselves, and each application's own POST_BUILD staging runs only when
-# that application builds. A build of one application after a library change would
-# leave the other's copy from an older link; the two then report different engine
-# build identities and the Player refuses game modules the Editor built. So an
-# application registers its directory here, and every link of a library listed in
-# Engine/CMakeLists.txt refreshes the copies in the registered directories.
-# Windows only: there the staged copy is the image the application loads.
-#
-# The directories are kept on the Engine target, which every application links.
-function(ge_register_application_directory target_name)
-  if(NOT WIN32 OR NOT TARGET Engine)
+# Says that <target_name> puts a file of its own under the name of <library_target>'s library beside
+# itself, such as a stand-in for a test. ge_refresh_staged_copies then leaves that file alone.
+function(ge_keep_own_copy target_name library_target)
+  if(NOT WIN32 OR NOT TARGET ${library_target})
     return()
   endif()
-  set_property(TARGET Engine APPEND PROPERTY
-      GE_APPLICATION_DIRECTORIES "$<TARGET_FILE_DIR:${target_name}>")
+  set_property(TARGET ${library_target} APPEND PROPERTY
+      GE_OWN_COPY_DIRECTORIES "$<TARGET_FILE_DIR:${target_name}>")
 endfunction()
 
-# Adds the POST_BUILD step that copies <library_target>'s fresh link over its
-# staged copy in every registered application directory
-# (cmake/RefreshApplicationCopies.cmake). Call from the directory that creates
-# <library_target>.
-function(ge_refresh_application_copies library_target)
+# Adds the POST_BUILD step that copies <library_target>'s fresh link over its staged copy in every
+# folder that ge_stage_runtime_dependencies fills (cmake/RefreshStagedCopies.cmake).
+# Call from the directory that creates <library_target>.
+#
+# With Ninja, new code with no new export links no program again, so no program stages it. Without
+# this step programs run old code, and the Player refuses game modules that a newer Editor built.
+# Windows only: there the staged copy is the image the program loads.
+function(ge_refresh_staged_copies library_target)
   if(NOT WIN32 OR NOT TARGET Engine)
     return()
   endif()
-  set(_ge_script
-      "${CMAKE_BINARY_DIR}/cmake/ge_refresh_application_copies_${library_target}_$<CONFIG>.cmake")
+  set(_ge_script "${CMAKE_BINARY_DIR}/cmake/ge_refresh_staged_copies_${library_target}_$<CONFIG>.cmake")
+  set(_ge_directories "$<TARGET_GENEX_EVAL:Engine,$<TARGET_PROPERTY:Engine,GE_STAGED_DIRECTORIES>>")
+  set(_ge_own_copies
+      "$<TARGET_GENEX_EVAL:${library_target},$<TARGET_PROPERTY:${library_target},GE_OWN_COPY_DIRECTORIES>>")
   string(CONCAT _ge_script_content
       "set(GE_LIBRARY_FILE \"$<TARGET_FILE:${library_target}>\")\n"
-      "set(GE_APPLICATION_DIRECTORIES \"$<TARGET_GENEX_EVAL:Engine,$<TARGET_PROPERTY:Engine,GE_APPLICATION_DIRECTORIES>>\")\n"
-      "include(\"${CMAKE_SOURCE_DIR}/cmake/RefreshApplicationCopies.cmake\")\n"
+      "set(GE_STAGED_DIRECTORIES \"$<REMOVE_DUPLICATES:${_ge_directories}>\")\n"
+      "set(GE_OWN_COPY_DIRECTORIES \"${_ge_own_copies}\")\n"
+      "set(GE_STAGED_STATE_DIR \"${CMAKE_BINARY_DIR}/cmake\")\n"
+      "include(\"${CMAKE_SOURCE_DIR}/cmake/RefreshStagedCopies.cmake\")\n"
   )
   file(GENERATE OUTPUT "${_ge_script}" CONTENT "${_ge_script_content}")
   add_custom_command(TARGET ${library_target} POST_BUILD
       COMMAND "${CMAKE_COMMAND}" -P "${_ge_script}"
-      COMMENT "Refreshing the applications' staged copies of ${library_target}"
+      COMMENT "Refreshing the staged copies of ${library_target}"
       VERBATIM
   )
 endfunction()
@@ -385,13 +384,18 @@ function(ge_stage_runtime_dependencies target_name)
     endif()
   endif()
 
+  # Each link of a library that calls ge_refresh_staged_copies refreshes its copy in this folder.
+  if(WIN32 AND TARGET Engine)
+    set_property(TARGET Engine APPEND PROPERTY GE_STAGED_DIRECTORIES "${_ge_dest_dir}")
+  endif()
+
   set(_ge_script "${_ge_stage_dir}/ge_stage_runtime_deps_${target_name}_$<CONFIG>.cmake")
   string(CONCAT _ge_script_content
         "set(GE_RUNTIME_DEPS_EXECUTABLE \"$<TARGET_FILE:${target_name}>\")\n"
         "set(GE_RUNTIME_DEPS_DEST_DIR \"${_ge_dest_dir}\")\n"
         "set(GE_RUNTIME_DEPS_SEARCH_DIRS \"${_ge_search_dirs}\")\n"
         "set(GE_RUNTIME_DEPS_VERBOSE OFF)\n"
-        "set(GE_RUNTIME_DEPS_LOCK_DIR \"${_ge_stage_dir}\")\n"
+        "set(GE_STAGED_STATE_DIR \"${_ge_stage_dir}\")\n"
         "include(\"${CMAKE_SOURCE_DIR}/cmake/StageRuntimeDependencies.cmake\")\n"
   )
   file(GENERATE

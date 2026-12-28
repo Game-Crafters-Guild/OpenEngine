@@ -4,9 +4,11 @@
 #include "FileSystem/ScopedFileLock.h"
 #include "JobSystem/JobChannel.h"
 #include "Logger/Logger.h"
+#include "Platform/Thread.h"
 #include "Types/FlatMap.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <fstream>
 #include <mutex>
@@ -25,6 +27,10 @@ constexpr size_t kRetainedGenerations = 4;
 constexpr size_t kHashLength = 12;
 constexpr const char* kCacheRootRecord = "cache-root";
 constexpr const char* kScopeLock = "scope";
+// A cleanup holds a scope or an entry only while it looks at it or removes it, so a lease tries again.
+// The limit keeps a peer that is paused with the lock from holding up the start.
+constexpr std::chrono::milliseconds kLeaseWait{1000};
+constexpr std::chrono::milliseconds kLeaseRetryDelay{2};
 // Bounded metadata read, with room for the UTF-8 form of a maximum-length native path.
 constexpr std::streamoff kMaxCacheRootBytes = 128 * 1024;
 
@@ -101,19 +107,10 @@ bool RecordCacheRoot(const fs::path& packageRoot, const fs::path& cacheRoot)
     if (error)
         return false;
 
-    const auto temporary = FileSystem::MakeTemporarySiblingPath(record);
     const auto bytes = cacheRoot.generic_u8string();
-    std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-    output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    output.close();
-    if (!output)
-    {
-        fs::remove(temporary, error);
-        return false;
-    }
     // Concurrent acquisitions publish the same immutable scope identity. A
     // reader sees a complete record, including while another process starts.
-    return FileSystem::PublishFile(temporary, record);
+    return FileSystem::ReplaceFileContents(record, {reinterpret_cast<const char*>(bytes.data()), bytes.size()});
 }
 
 struct CacheEntry
@@ -232,6 +229,21 @@ void PruneOrphanedPackageNativeScopes(const std::filesystem::path& entry)
 #endif
 }
 
+// Take the lock shared, and try again until the deadline while a cleanup holds it. Null when it cannot be taken.
+std::unique_ptr<ScopedFileLock> LockSharedBefore(const fs::path& lockFile,
+                                                 std::chrono::steady_clock::time_point deadline)
+{
+    for (;;)
+    {
+        auto lock = std::make_unique<ScopedFileLock>(lockFile, ScopedFileLock::Mode::Shared, false);
+        if (lock->IsLocked())
+            return lock;
+        if (!lock->HeldByAnotherHolder() || std::chrono::steady_clock::now() >= deadline)
+            return {};
+        Platform::SleepPrecise(kLeaseRetryDelay);
+    }
+}
+
 // Take the shared lease on the entry and record the cache root that owns its scope.
 // Does no maintenance: the caller prunes the scope with PruneInactiveGenerations.
 std::unique_ptr<FileSystem::ScopedFileLock> AcquireLease(const fs::path& entry, const fs::path& cacheRoot)
@@ -261,8 +273,9 @@ std::unique_ptr<FileSystem::ScopedFileLock> AcquireLease(const fs::path& entry, 
         return {};
     std::unique_ptr<ScopedFileLock> lease;
     {
-        ScopedFileLock construction(lockRoot / kScopeLock, ScopedFileLock::Mode::Shared, false);
-        if (!construction.IsLocked())
+        const auto deadline = std::chrono::steady_clock::now() + kLeaseWait;
+        const auto construction = LockSharedBefore(lockRoot / kScopeLock, deadline);
+        if (!construction)
             return {};
         fs::create_directories(normalizedCacheRoot, error);
         if (error)
@@ -272,9 +285,8 @@ std::unique_ptr<FileSystem::ScopedFileLock> AcquireLease(const fs::path& entry, 
             return {};
         // Lease first: an evictor holds this same sidecar exclusively through
         // remove_all, so a cache entry is safe even when maintenance is busy.
-        lease = std::make_unique<ScopedFileLock>(lockRoot / entry.filename(),
-                                                 ScopedFileLock::Mode::Shared, false);
-        if (!lease->IsLocked())
+        lease = LockSharedBefore(lockRoot / entry.filename(), deadline);
+        if (!lease)
             return {};
         fs::create_directories(entry, error);
         if (error || !IsPlainDirectory(entry) || !RecordCacheRoot(packageRoot, normalizedCacheRoot))

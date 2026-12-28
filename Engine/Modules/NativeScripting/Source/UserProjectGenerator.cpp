@@ -4,7 +4,9 @@
 #include "FileSystem/FileSystem.h"       // ReplaceFileContents, RemoveOrphanedTemporarySiblingsOf
 #include "FileSystem/SharedFileRead.h" // ReadFileTextShared
 #include "Logger/Logger.h"
-#include "NativeSourceTree.h" // kNativeTranslationUnitExtensions
+#include "NativeScripting/BuildCacheRecord.h" // ToHexDigest
+#include "NativeScripting/ModuleMark.h" // JoinPackageDefinitions
+#include "NativeSourceTree.h" // kNativeTranslationUnitExtensions, kCompilerIncludeFoldersFileName
 #include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
@@ -111,6 +113,20 @@ std::string SdkRootedPath(const NativeBuildConfig& config, const std::filesystem
     const std::string relativePath = RelativeUnder(path, config.SdkRoot);
     return relativePath.empty() ? CMakePath(path) : ("${GAMEENGINE_SDK_DIR}/" + relativePath);
 }
+
+// The folders with the headers that the module shares with other modules: its own public folders, and those of each module
+// that it includes.
+std::vector<std::string> SharedFolders(const NativeBuildConfig& config)
+{
+    std::vector<std::string> folders;
+    for (const std::filesystem::path& folder : config.PublicIncludeDirs)
+        folders.push_back(CMakePath(folder));
+    for (const NativeModuleDependency& dependency : config.Dependencies)
+        for (const std::filesystem::path& folder : dependency.IncludeDirs)
+            folders.push_back(CMakePath(folder));
+    return folders;
+}
+
 } // namespace
 
 std::string UserProjectGenerator::BuildCMakeListsContent(const NativeBuildConfig& config)
@@ -136,7 +152,7 @@ std::string UserProjectGenerator::BuildCMakeListsContent(const NativeBuildConfig
     std::ostringstream out;
     out << kGeneratedByMarker << " — do not edit.\n";
     out << "# Standalone build of a native user-script module DLL against the engine.\n";
-    out << "cmake_minimum_required(VERSION 3.20)\n";
+    out << "cmake_minimum_required(VERSION 3.21)\n";
 
     if (!config.SdkRoot.empty())
     {
@@ -197,7 +213,11 @@ std::string UserProjectGenerator::BuildCMakeListsContent(const NativeBuildConfig
     out << "set(CMAKE_CXX_STANDARD 20)\n";
     out << "set(CMAKE_CXX_STANDARD_REQUIRED ON)\n";
     // An IDE's completion reads the compile commands of the editor's tree.
-    out << "set(CMAKE_EXPORT_COMPILE_COMMANDS ON)\n\n";
+    out << "set(CMAKE_EXPORT_COMPILE_COMMANDS ON)\n";
+    // The editor drops the headers under these folders from the files that a build read. MSVC's own folders
+    // are in INCLUDE (CMake finds no implicit folders for it); clang and gcc report theirs to CMake.
+    out << "file(WRITE \"${CMAKE_BINARY_DIR}/" << kCompilerIncludeFoldersFileName
+        << "\" \"${CMAKE_C_IMPLICIT_INCLUDE_DIRECTORIES};${CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES};$ENV{INCLUDE}\")\n\n";
 
     // A user module MUST build in the host engine's configuration, and DebugFast is a
     // config the engine adds that CMake does not know. Multi-config generators (Visual
@@ -259,6 +279,8 @@ std::string UserProjectGenerator::BuildCMakeListsContent(const NativeBuildConfig
     // and ".cache" both drop out, and blind to the directories above the source dir, whose names
     // are not this project's business.
     out << "set(_ge_kept_sources \"\")\n";
+    out << "set(_ge_kept_relative \"\")\n";
+    out << "set(_ge_left_out_relative \"\")\n";
     out << "foreach(_ge_source IN LISTS _user_sources)\n";
     out << "    file(RELATIVE_PATH _ge_relative \"${GAMEENGINE_USER_SOURCE_DIR}\" \"${_ge_source}\")\n";
     out << "    string(TOLOWER \"/${_ge_relative}\" _ge_relative_lower)\n";
@@ -314,6 +336,10 @@ std::string UserProjectGenerator::BuildCMakeListsContent(const NativeBuildConfig
     out << "    endforeach()\n";
     out << "    if(_ge_keep)\n";
     out << "        list(APPEND _ge_kept_sources \"${_ge_source}\")\n";
+    out << "        list(APPEND _ge_kept_relative \"${_ge_relative}\")\n";
+    // The scans read no folder whose name starts with a dot. The build writes its own files into one.
+    out << "    elseif(NOT _ge_relative_lower MATCHES \"/\\\\.[^/]*/\")\n";
+    out << "        list(APPEND _ge_left_out_relative \"${_ge_relative}\")\n";
     out << "    endif()\n";
     out << "endforeach()\n";
     out << "set(_user_sources ${_ge_kept_sources})\n";
@@ -323,6 +349,17 @@ std::string UserProjectGenerator::BuildCMakeListsContent(const NativeBuildConfig
     out << "if(_c_sources)\n";
     out << "    set_source_files_properties(${_c_sources} PROPERTIES SKIP_PRECOMPILE_HEADERS ON)\n";
     out << "endif()\n";
+    // The include folders of the module, for the compile and for the component scan: its own public folders, the
+    // public folders of each module it includes, and the engine's. Editor-kind modules also see the staged editor headers.
+    out << "set(_ge_include_folders\n";
+    for (const std::string& folder : SharedFolders(config))
+        out << "    " << QuoteCMakeArgument(folder) << "\n";
+    for (const auto& dir : config.IncludeDirs)
+        out << "    \"" << SdkRootedPath(config, dir) << "\"\n";
+    for (const auto& dir : config.EditorIncludeDirs)
+        out << "    \"" << SdkRootedPath(config, dir) << "\"\n";
+    out << ")\n\n";
+
     // The component scanner is a step of the build, as in the engine's own build: every driver of
     // the build (the editor, an IDE, a shell) compiles the registration of the components and
     // systems that the module's headers declare. The kept sources and headers are its inputs.
@@ -333,16 +370,52 @@ std::string UserProjectGenerator::BuildCMakeListsContent(const NativeBuildConfig
         out << "file(MAKE_DIRECTORY \"${_ge_generated_dir}\")\n";
         out << "set(_generated_sources \"${_ge_generated_dir}/UserComponentReflection.gen.cpp\"\n";
         out << "    \"${_ge_generated_dir}/UserSystemRegistration.gen.cpp\")\n";
+        // The component scan also reads the headers that a component's header includes, for the enums of its
+        // fields. The folders can be longer than a Windows command line, so a file holds them. Each scan lists in
+        // its DEPFILE those headers, and the files of the module that it reads and that this build leaves out.
+        out << "list(JOIN _ge_include_folders \"\\n\" _ge_include_folder_lines)\n";
+        out << "file(GENERATE OUTPUT \"${_ge_generated_dir}/include_folders.txt\" CONTENT \"${_ge_include_folder_lines}\\n\")\n";
+        // The DEPFILE lists the headers that the scan found. A header that was away, and comes back, is an input through
+        // this list of the headers in the public folders. The engine's folders do not change under a build.
+        const std::vector<std::string> sharedFolders = SharedFolders(config);
+        out << (sharedFolders.empty() ? "set(_ge_shared_headers" : "file(GLOB_RECURSE _ge_shared_headers CONFIGURE_DEPENDS");
+        for (const std::string& folder : sharedFolders)
+            for (const std::string_view extension : kNativeHeaderExtensions)
+                out << "\n    " << QuoteCMakeArgument(folder + "/*" + std::string(extension));
+        out << ")\n";
+        out << "list(JOIN _ge_shared_headers \"\\n\" _ge_shared_header_lines)\n";
+        out << "file(GENERATE OUTPUT \"${_ge_generated_dir}/shared_headers.txt\" CONTENT \"${_ge_shared_header_lines}\\n\")\n";
+        // The scans read the folder, which can hold files that this build leaves out. The list says which files it compiles,
+        // and it is an input: a deleted file can be the one that registered a component.
+        out << "list(JOIN _ge_kept_relative \"\\n\" _ge_build_file_lines)\n";
+        out << "file(GENERATE OUTPUT \"${_ge_generated_dir}/build_files.txt\" CONTENT \"${_ge_build_file_lines}\\n\")\n";
+        // A scan reads the headers that the build leaves out too. One that was away, and comes back, is an input through this list.
+        out << "list(JOIN _ge_left_out_relative \"\\n\" _ge_left_out_lines)\n";
+        out << "file(GENERATE OUTPUT \"${_ge_generated_dir}/left_out_files.txt\" CONTENT \"${_ge_left_out_lines}\\n\")\n";
+        // The tests of a package belong to another build, so the scans read no component and no system there.
+        const std::string testsFolder = AssetIgnoreRules::PackageTestsFolder(config.SourceDir, config.PackageRootDir);
+        const std::string skipTests =
+            testsFolder.empty() ? std::string() : "        --skip-folder " + QuoteCMakeArgument(testsFolder) + "\n";
         out << "add_custom_command(OUTPUT \"${_ge_generated_dir}/UserComponentReflection.gen.cpp\"\n";
         out << "    COMMAND " << scanner << " --in \"${GAMEENGINE_USER_SOURCE_DIR}\"\n";
         out << "        --out \"${_ge_generated_dir}/UserComponentReflection.gen.cpp\" --detect-base "
             << QuoteCMakeArgument(config.DetectBase) << "\n";
+        out << "        --enum-include-root-list \"${_ge_generated_dir}/include_folders.txt\"\n";
+        out << "        --build-file-list \"${_ge_generated_dir}/build_files.txt\"\n" << skipTests;
+        out << "        --depfile \"${_ge_generated_dir}/UserComponentReflection.gen.d\"\n";
         out << "    DEPENDS ${_user_sources} " << scanner << "\n";
+        out << "        \"${_ge_generated_dir}/include_folders.txt\" \"${_ge_generated_dir}/shared_headers.txt\"\n";
+        out << "        \"${_ge_generated_dir}/left_out_files.txt\" \"${_ge_generated_dir}/build_files.txt\"\n";
+        out << "    DEPFILE \"${_ge_generated_dir}/UserComponentReflection.gen.d\"\n";
         out << "    VERBATIM)\n";
         out << "add_custom_command(OUTPUT \"${_ge_generated_dir}/UserSystemRegistration.gen.cpp\"\n";
         out << "    COMMAND " << scanner << " --in \"${GAMEENGINE_USER_SOURCE_DIR}\"\n";
         out << "        --out \"${_ge_generated_dir}/UserSystemRegistration.gen.cpp\" --detect-system-base SystemBase\n";
+        out << "        --build-file-list \"${_ge_generated_dir}/build_files.txt\"\n" << skipTests;
+        out << "        --depfile \"${_ge_generated_dir}/UserSystemRegistration.gen.d\"\n";
         out << "    DEPENDS ${_user_sources} " << scanner << "\n";
+        out << "        \"${_ge_generated_dir}/left_out_files.txt\" \"${_ge_generated_dir}/build_files.txt\"\n";
+        out << "    DEPFILE \"${_ge_generated_dir}/UserSystemRegistration.gen.d\"\n";
         out << "    VERBATIM)\n";
     }
     else
@@ -350,7 +423,21 @@ std::string UserProjectGenerator::BuildCMakeListsContent(const NativeBuildConfig
         out << "set(_generated_sources \"\")\n";
     }
     out << "add_library(" << config.ModuleName << " SHARED ${_user_sources} ${_generated_sources}\n";
-    out << "    \"" << SdkRootedPath(config, config.SdkEntrySource) << "\")\n\n";
+    const std::string entrySource = "\"" + SdkRootedPath(config, config.SdkEntrySource) + "\"";
+    out << "    " << entrySource << ")\n\n";
+
+    // The entry source holds the module's mark. Its own definitions would not fit the precompiled header.
+    out << "set_source_files_properties(" << entrySource << " PROPERTIES SKIP_PRECOMPILE_HEADERS ON\n";
+    out << "    COMPILE_DEFINITIONS \"GE_MODULE_PACKAGE_DEFINITIONS=\\\""
+        << JoinPackageDefinitions(config.PackageDefinitions) << "\\\""
+        << (config.EditorImportLib.empty() ? "" : ";GE_EDITOR_KIND_MODULE") << "\")\n\n";
+    // A module is no host. Its sources that include Core/Application.h then do not read the engine's number.
+    out << "target_compile_definitions(" << config.ModuleName << " PRIVATE GE_NO_HOST_INTERFACE)\n";
+    // Ninja compares file times, and the headers of an installed engine can be older than the objects that were
+    // compiled for the engine before it. A definition in each command compiles them all again.
+    if (config.InstalledSdk)
+        out << "target_compile_definitions(" << config.ModuleName << " PRIVATE GE_INSTALLED_ENGINE="
+            << ToHexDigest(config.Interface.Engine) << ToHexDigest(config.Interface.Editor) << ")\n\n";
 
     // Land the DLL in a predictable per-config-independent location so the loader
     // can find it without guessing the generator's config-subdir layout.
@@ -417,19 +504,7 @@ std::string UserProjectGenerator::BuildCMakeListsContent(const NativeBuildConfig
     // The user source dir itself, so user .cpp and the generated reflection TU can
     // include sibling user headers (e.g. #include \"Health.h\").
     out << "    \"${GAMEENGINE_USER_SOURCE_DIR}\"\n";
-    // The module's own public folders, then the public folders of each module it includes.
-    for (const auto& dir : config.PublicIncludeDirs)
-        out << "    " << QuoteCMakeArgument(CMakePath(dir)) << "\n";
-    for (const NativeModuleDependency& dependency : config.Dependencies)
-    {
-        for (const auto& dir : dependency.IncludeDirs)
-            out << "    " << QuoteCMakeArgument(CMakePath(dir)) << "\n";
-    }
-    for (const auto& dir : config.IncludeDirs)
-        out << "    \"" << SdkRootedPath(config, dir) << "\"\n";
-    // Editor-kind modules additionally see the staged editor headers.
-    for (const auto& dir : config.EditorIncludeDirs)
-        out << "    \"" << SdkRootedPath(config, dir) << "\"\n";
+    out << "    ${_ge_include_folders}\n";
     out << ")\n\n";
 
     out << "target_link_libraries(" << config.ModuleName << " PRIVATE\n";

@@ -1,8 +1,10 @@
 #pragma once
 
+#include "AssetCore/AssetTypes.h"
 #include "Assets/AssetRegistry.h"
 #include "JobSystem/TaskHandle.h"
 #include "JobSystem/TaskTypes.h"
+#include "Types/PathUtils.h"
 #include "Types/Types.h"
 #include <atomic>
 #include <filesystem>
@@ -19,8 +21,17 @@ namespace GameEngine
 // Forward declarations
 class AssetRegistry;
 
+/// The registry's name for the file at `path`: its file name as spelled, without the whole registered
+/// extension (`Marsh.daycycle.json` is "Marsh", `Hero.v2.png` is "Hero.v2"). AssetMetadata::Extension
+/// holds that extension, so the name and the extension spell the file once.
+inline String RegistryAssetName(const std::filesystem::path& path)
+{
+    return GetAssetNameFromPath(PathToUtf8(path.filename()));
+}
+
 /**
- * @brief What one stage of a scan hands to the next: its output when Complete, else why the scan stopped.
+ * @brief What one stage of a scan hands to the next: its output and the gaps in it when Complete, else why
+ * the scan stopped.
  * A Cancelled or Failed stage passes its status and error text on, so the scan's future reports them.
  */
 template <typename T>
@@ -28,6 +39,7 @@ struct AssetScanStageResult
 {
     AssetScanStatus Status = AssetScanStatus::Failed;
     T Output;
+    AssetScanGaps Gaps;
     std::string Error;
 };
 
@@ -83,8 +95,8 @@ class DirectoryScanTask
     std::unordered_map<std::string, int64_t> m_SnapshotDirMtimes;
 
     // Helper methods
-    void ScanDirectoryRecursive(const std::filesystem::path& dir, Vector<ScannedFileInfo>& assets);
-    bool ShouldIncludeFile(const std::filesystem::path& filePath) const;
+    // Adds the files of the directory to `assets`. Returns what it could not read.
+    AssetScanGaps ScanTree(Vector<ScannedFileInfo>& assets) const;
 };
 
 /**
@@ -130,10 +142,9 @@ class RegistryUpdateTask
   public:
     // scanRoot: the directory this scan covered. After the final register
     // batch commits (and before the count promise resolves) the task hands
-    // it to AssetRegistry::ReconcileDerivedSourceAfterScan, along with the
-    // batches' !hadExisting registrations as rename-heal candidates — a
-    // full-mount scan matches its source's root and reconciles; partial
-    // scans match nothing. A cancelled scan skips the reconcile.
+    // it to AssetRegistry::ReconcileDerivedSourceAfterScan — a full-mount
+    // scan matches its source's root and reconciles; partial scans match
+    // nothing. A cancelled scan skips the reconcile.
     RegistryUpdateTask(JobSystem::WorkStealingThreadPool& jobSystem,
                        std::future<AssetScanStageResult<Vector<AssetMetadata>>> metadataFuture,
                        AssetRegistry& registry,
@@ -149,7 +160,6 @@ class RegistryUpdateTask
     AssetScanResult Register();
     bool IsCancelled() const { return m_CancelRequested->load(); }
     bool RegisterChunk(Vector<AssetMetadata>& metadataList, size_t chunk,
-                       std::vector<AssetDatabase::ReconcileScanNewFile>& newFiles,
                        std::atomic<size_t>& registeredCount);
 
     // The pool this stage runs on; its chunks fan out over the same pool.

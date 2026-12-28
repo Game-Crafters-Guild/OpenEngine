@@ -2196,3 +2196,351 @@ TEST(GraphValueRangeTests, PooledVec3SurfaceDropsThePreviousBindingsRange)
     ASSERT_NE(x, nullptr);
     EXPECT_FALSE(x->HasValueRange());
 }
+
+// ---- GLSL vector constructor & broadcast parsing on GraphPortedNode --------
+
+namespace GraphPortedNodeVecParseTestsDetail {
+
+constexpr const char* kVecParseKindId = "vec-parse-test-kind";
+
+void EnsureVecParseTypesRegistered()
+{
+    GraphNodeRegistry& registry = GraphNodeRegistry::Get();
+    if (registry.Find(kVecParseKindId, "VecPortProbe"))
+        return;
+
+    NodeTypeMeta portsMeta;
+    portsMeta.TypeId = "VecPortProbe";
+    portsMeta.DisplayName = "Vec Port Probe";
+    portsMeta.Ports = {
+        {"v2", Graph::PortDirection::In, "float2", "V2"},
+        {"v3", Graph::PortDirection::In, "float3", "V3"},
+        {"v4", Graph::PortDirection::In, "float4", "V4"},
+        {"out", Graph::PortDirection::Out, "float", "Out"},
+    };
+    registry.Register(kVecParseKindId, portsMeta);
+
+    NodeTypeMeta detailMeta;
+    detailMeta.TypeId = "VecDetailProbe";
+    detailMeta.DisplayName = "Vec Detail Probe";
+    detailMeta.Parameters = {
+        {"dir", Graph::GraphValue(std::string("vec3(0.0, 1.0, 0.0)"))},
+        {"scale2", Graph::GraphValue(std::string("vec2(1.0, 1.0)")), {}, 0.0f, 1.0f},
+    };
+    detailMeta.Ports = {{"out", Graph::PortDirection::Out, "float", "Out"}};
+    registry.Register(kVecParseKindId, detailMeta);
+}
+
+Vector3Field* FindPortVec3Field(GraphPortedNode& node, const std::string& portId)
+{
+    GraphPort* port = node.FindPort(portId);
+    if (!port)
+        return nullptr;
+    return dynamic_cast<Vector3Field*>(FindByClass(*port, "vector3-field"));
+}
+
+std::vector<FloatField*> FindPortFloatFields(GraphPortedNode& node, const std::string& portId)
+{
+    GraphPort* port = node.FindPort(portId);
+    if (!port)
+        return {};
+    UIElement* host = FindByClass(*port, "graph-inline-editors");
+    if (!host)
+        return {};
+    return CollectVisibleFloatFields(*host);
+}
+
+TextInput* FindTextInputChild(UIElement& root)
+{
+    if (TextInput* input = root.GetAsTextInput())
+        return input;
+    for (const auto& child : root.GetChildren())
+    {
+        if (!child)
+            continue;
+        if (TextInput* found = FindTextInputChild(*child))
+            return found;
+    }
+    return nullptr;
+}
+
+template <typename FieldT>
+void TypeAndCommitFieldText(FieldT& field, std::string_view text)
+{
+    field.OnFocusChanged(true);
+    TextInput* editor = FindTextInputChild(field);
+    ASSERT_NE(editor, nullptr);
+    editor->SelectAll();
+    for (const char c : text)
+        editor->OnChar(static_cast<unsigned char>(c));
+    field.OnFocusChanged(false);
+}
+
+Graph::Node MakeVecPortProbeNode(const std::string& v2Text, const std::string& v3Text, const std::string& v4Text)
+{
+    Graph::Node model;
+    model.Id = "n-vec-probe";
+    model.TypeId = "VecPortProbe";
+    model.Ports = {
+        {"v2", Graph::PortDirection::In, "float2", "V2"},
+        {"v3", Graph::PortDirection::In, "float3", "V3"},
+        {"v4", Graph::PortDirection::In, "float4", "V4"},
+        {"out", Graph::PortDirection::Out, "float", "Out"},
+    };
+    model.Parameters["v2"] = Graph::GraphValue(v2Text);
+    model.Parameters["v3"] = Graph::GraphValue(v3Text);
+    model.Parameters["v4"] = Graph::GraphValue(v4Text);
+    return model;
+}
+
+} // namespace GraphPortedNodeVecParseTestsDetail
+
+TEST(GraphPortedNodeVecParseTests, MaterialReflectedVecDefaultsBindExactComponentsAndPreserveOnEdit)
+{
+    UIRegistration::RegisterBuiltInControls();
+    GraphNodeRegistry& registry = GraphNodeRegistry::Get();
+    registry.EnsureMaterialShaderGraphTypesRegistered();
+
+    // TriplanarSample: weights defaults to "vec3(0.0, 1.0, 0.0)" -> must bind (0, 1, 0), not (3, 0, 1).
+    {
+        const Graph::Node tri = registry.CreateNode(Graph::kKindIdMaterial, "TriplanarSample", "tri", 0.f, 0.f);
+        ASSERT_EQ(tri.Parameters.GetString("weights"), "vec3(0.0, 1.0, 0.0)");
+
+        GraphNodeEditHost host;
+        host.IsInputConnected = [](const std::string&, const std::string&) { return false; };
+
+        GraphPortedNode node;
+        node.BindModel(tri, Graph::kKindIdMaterial, GraphNodeVisualState{false, false, false, false, false}, &host);
+
+        Vector3Field* weights = GraphPortedNodeVecParseTestsDetail::FindPortVec3Field(node, "weights");
+        ASSERT_NE(weights, nullptr);
+        const Rendering::Vector3 v = weights->GetValue();
+        EXPECT_FLOAT_EQ(v.x, 0.0f);
+        EXPECT_FLOAT_EQ(v.y, 1.0f);
+        EXPECT_FLOAT_EQ(v.z, 0.0f);
+    }
+
+    // WindSway: direction defaults to "vec3(1.0, 0.0, 0.0)" -> must bind (1, 0, 0), not (3, 1, 0).
+    {
+        const Graph::Node wind = registry.CreateNode(Graph::kKindIdMaterial, "WindSway", "wind", 0.f, 0.f);
+        ASSERT_EQ(wind.Parameters.GetString("direction"), "vec3(1.0, 0.0, 0.0)");
+
+        GraphNodeEditHost host;
+        host.IsInputConnected = [](const std::string&, const std::string&) { return false; };
+
+        GraphPortedNode node;
+        node.BindModel(wind, Graph::kKindIdMaterial, GraphNodeVisualState{false, false, false, false, false}, &host);
+
+        Vector3Field* dir = GraphPortedNodeVecParseTestsDetail::FindPortVec3Field(node, "direction");
+        ASSERT_NE(dir, nullptr);
+        const Rendering::Vector3 v = dir->GetValue();
+        EXPECT_FLOAT_EQ(v.x, 1.0f);
+        EXPECT_FLOAT_EQ(v.y, 0.0f);
+        EXPECT_FLOAT_EQ(v.z, 0.0f);
+    }
+
+    // TransformUV: scale defaults to "vec2(1.0)" -> must broadcast (1, 1), not (2, 1),
+    // and editing component 1 must preserve component 0 as 1 instead of writing 2 back.
+    {
+        Graph::Model graph{};
+        graph.KindId.assign(Graph::kKindIdMaterial);
+        graph.Nodes.push_back(registry.CreateNode(Graph::kKindIdMaterial, "TransformUV", "xform", 0.f, 0.f));
+        ASSERT_EQ(graph.FindNode("xform")->Parameters.GetString("scale"), "vec2(1.0)");
+
+        GraphNodeEditHost host;
+        host.Model = &graph;
+        host.Undo = [](const std::string&, std::function<void()> mutate) { mutate(); };
+        host.IsInputConnected = [](const std::string&, const std::string&) { return false; };
+
+        GraphPortedNode node;
+        node.BindModel(*graph.FindNode("xform"), Graph::kKindIdMaterial,
+                       GraphNodeVisualState{false, false, false, false, false}, &host);
+
+        const std::vector<FloatField*> scaleFields =
+            GraphPortedNodeVecParseTestsDetail::FindPortFloatFields(node, "scale");
+        ASSERT_EQ(scaleFields.size(), 2u);
+        EXPECT_FLOAT_EQ(scaleFields[0]->GetValue(), 1.0f);
+        EXPECT_FLOAT_EQ(scaleFields[1]->GetValue(), 1.0f);
+
+        GraphPortedNodeVecParseTestsDetail::TypeAndCommitFieldText(*scaleFields[1], "2.5");
+        EXPECT_EQ(graph.FindNode("xform")->Parameters.GetString("scale"), "vec2(1, 2.5)");
+    }
+}
+
+TEST(GraphPortedNodeVecParseTests, ParsesGlslConstructorsBroadcastBareTextAndMalformedStrings)
+{
+    UIRegistration::RegisterBuiltInControls();
+    GraphPortedNodeVecParseTestsDetail::EnsureVecParseTypesRegistered();
+
+    GraphNodeEditHost host;
+    host.IsInputConnected = [](const std::string&, const std::string&) { return false; };
+    GraphPortedNode node;
+
+    // Constructor prefixes (vec2/vec3/vec4, dvec3, ivec2, uvec4, bvec3), optional space before '(',
+    // signed/scientific/leading-dot values, and single-argument GLSL broadcast.
+    {
+        const Graph::Node model = GraphPortedNodeVecParseTestsDetail::MakeVecPortProbeNode(
+            "ivec2(4, 5)", "dvec3(-1.5e-2, +2.0, .5)", "uvec4(1, 2, 3, 4)");
+        node.BindModel(model, GraphPortedNodeVecParseTestsDetail::kVecParseKindId,
+                       GraphNodeVisualState{false, false, false, false, false}, &host);
+
+        const auto v2 = GraphPortedNodeVecParseTestsDetail::FindPortFloatFields(node, "v2");
+        ASSERT_EQ(v2.size(), 2u);
+        EXPECT_FLOAT_EQ(v2[0]->GetValue(), 4.0f);
+        EXPECT_FLOAT_EQ(v2[1]->GetValue(), 5.0f);
+
+        Vector3Field* v3 = GraphPortedNodeVecParseTestsDetail::FindPortVec3Field(node, "v3");
+        ASSERT_NE(v3, nullptr);
+        EXPECT_NEAR(v3->GetValue().x, -0.015f, 1e-6f);
+        EXPECT_FLOAT_EQ(v3->GetValue().y, 2.0f);
+        EXPECT_FLOAT_EQ(v3->GetValue().z, 0.5f);
+
+        const auto v4 = GraphPortedNodeVecParseTestsDetail::FindPortFloatFields(node, "v4");
+        ASSERT_EQ(v4.size(), 4u);
+        EXPECT_FLOAT_EQ(v4[0]->GetValue(), 1.0f);
+        EXPECT_FLOAT_EQ(v4[1]->GetValue(), 2.0f);
+        EXPECT_FLOAT_EQ(v4[2]->GetValue(), 3.0f);
+        EXPECT_FLOAT_EQ(v4[3]->GetValue(), 4.0f);
+    }
+
+    // Single-argument broadcast for vec2/vec3/vec4 and space before '('.
+    {
+        const Graph::Node model = GraphPortedNodeVecParseTestsDetail::MakeVecPortProbeNode(
+            "vec2(1.0)", "  vec3 ( 0.5 ) ", "vec4(0.25)");
+        node.BindModel(model, GraphPortedNodeVecParseTestsDetail::kVecParseKindId,
+                       GraphNodeVisualState{false, false, false, false, false}, &host);
+
+        const auto v2 = GraphPortedNodeVecParseTestsDetail::FindPortFloatFields(node, "v2");
+        ASSERT_EQ(v2.size(), 2u);
+        EXPECT_FLOAT_EQ(v2[0]->GetValue(), 1.0f);
+        EXPECT_FLOAT_EQ(v2[1]->GetValue(), 1.0f);
+
+        Vector3Field* v3 = GraphPortedNodeVecParseTestsDetail::FindPortVec3Field(node, "v3");
+        ASSERT_NE(v3, nullptr);
+        EXPECT_FLOAT_EQ(v3->GetValue().x, 0.5f);
+        EXPECT_FLOAT_EQ(v3->GetValue().y, 0.5f);
+        EXPECT_FLOAT_EQ(v3->GetValue().z, 0.5f);
+
+        const auto v4 = GraphPortedNodeVecParseTestsDetail::FindPortFloatFields(node, "v4");
+        ASSERT_EQ(v4.size(), 4u);
+        for (int i = 0; i < 4; ++i)
+            EXPECT_FLOAT_EQ(v4[static_cast<size_t>(i)]->GetValue(), 0.25f) << i;
+    }
+
+    // bvec3 prefix and plain bare text (comma-separated, space-separated, single bare scalar).
+    {
+        const Graph::Node model = GraphPortedNodeVecParseTestsDetail::MakeVecPortProbeNode(
+            "1.0 2.0", "bvec3(0, 1, 0)", "0.25, 0.5, 0.75, 1.0");
+        node.BindModel(model, GraphPortedNodeVecParseTestsDetail::kVecParseKindId,
+                       GraphNodeVisualState{false, false, false, false, false}, &host);
+
+        const auto v2 = GraphPortedNodeVecParseTestsDetail::FindPortFloatFields(node, "v2");
+        ASSERT_EQ(v2.size(), 2u);
+        EXPECT_FLOAT_EQ(v2[0]->GetValue(), 1.0f);
+        EXPECT_FLOAT_EQ(v2[1]->GetValue(), 2.0f);
+
+        Vector3Field* v3 = GraphPortedNodeVecParseTestsDetail::FindPortVec3Field(node, "v3");
+        ASSERT_NE(v3, nullptr);
+        EXPECT_FLOAT_EQ(v3->GetValue().x, 0.0f);
+        EXPECT_FLOAT_EQ(v3->GetValue().y, 1.0f);
+        EXPECT_FLOAT_EQ(v3->GetValue().z, 0.0f);
+
+        const auto v4 = GraphPortedNodeVecParseTestsDetail::FindPortFloatFields(node, "v4");
+        ASSERT_EQ(v4.size(), 4u);
+        EXPECT_FLOAT_EQ(v4[0]->GetValue(), 0.25f);
+        EXPECT_FLOAT_EQ(v4[1]->GetValue(), 0.5f);
+        EXPECT_FLOAT_EQ(v4[2]->GetValue(), 0.75f);
+        EXPECT_FLOAT_EQ(v4[3]->GetValue(), 1.0f);
+    }
+
+    // Bare text without constructor prefix: comma list parses all 3; single bare scalar does not broadcast.
+    {
+        const Graph::Node model = GraphPortedNodeVecParseTestsDetail::MakeVecPortProbeNode(
+            "0.5", "0.25, 0.5, 0.75", "0.5");
+        node.BindModel(model, GraphPortedNodeVecParseTestsDetail::kVecParseKindId,
+                       GraphNodeVisualState{false, false, false, false, false}, &host);
+
+        const auto v2 = GraphPortedNodeVecParseTestsDetail::FindPortFloatFields(node, "v2");
+        ASSERT_EQ(v2.size(), 2u);
+        EXPECT_FLOAT_EQ(v2[0]->GetValue(), 0.5f);
+        EXPECT_FLOAT_EQ(v2[1]->GetValue(), 0.0f);
+
+        Vector3Field* v3 = GraphPortedNodeVecParseTestsDetail::FindPortVec3Field(node, "v3");
+        ASSERT_NE(v3, nullptr);
+        EXPECT_FLOAT_EQ(v3->GetValue().x, 0.25f);
+        EXPECT_FLOAT_EQ(v3->GetValue().y, 0.5f);
+        EXPECT_FLOAT_EQ(v3->GetValue().z, 0.75f);
+    }
+
+    // Empty, unclosed, and malformed inputs stay safe and keep fallback values without false broadcast.
+    {
+        const Graph::Node model = GraphPortedNodeVecParseTestsDetail::MakeVecPortProbeNode(
+            "", "vec3(", "vec4()");
+        node.BindModel(model, GraphPortedNodeVecParseTestsDetail::kVecParseKindId,
+                       GraphNodeVisualState{false, false, false, false, false}, &host);
+
+        const auto v2 = GraphPortedNodeVecParseTestsDetail::FindPortFloatFields(node, "v2");
+        ASSERT_EQ(v2.size(), 2u);
+        EXPECT_FLOAT_EQ(v2[0]->GetValue(), 0.0f);
+        EXPECT_FLOAT_EQ(v2[1]->GetValue(), 0.0f);
+
+        Vector3Field* v3 = GraphPortedNodeVecParseTestsDetail::FindPortVec3Field(node, "v3");
+        ASSERT_NE(v3, nullptr);
+        EXPECT_FLOAT_EQ(v3->GetValue().x, 0.0f);
+        EXPECT_FLOAT_EQ(v3->GetValue().y, 0.0f);
+        EXPECT_FLOAT_EQ(v3->GetValue().z, 0.0f);
+    }
+    {
+        const Graph::Node model = GraphPortedNodeVecParseTestsDetail::MakeVecPortProbeNode(
+            "not_a_number", "vec3(0.5, bad)", "vec4(1.0, 2.0");
+        node.BindModel(model, GraphPortedNodeVecParseTestsDetail::kVecParseKindId,
+                       GraphNodeVisualState{false, false, false, false, false}, &host);
+
+        Vector3Field* v3 = GraphPortedNodeVecParseTestsDetail::FindPortVec3Field(node, "v3");
+        ASSERT_NE(v3, nullptr);
+        EXPECT_FLOAT_EQ(v3->GetValue().x, 0.5f);
+        EXPECT_FLOAT_EQ(v3->GetValue().y, 0.0f);
+        EXPECT_FLOAT_EQ(v3->GetValue().z, 0.0f);
+
+        const auto v4 = GraphPortedNodeVecParseTestsDetail::FindPortFloatFields(node, "v4");
+        ASSERT_EQ(v4.size(), 4u);
+        EXPECT_FLOAT_EQ(v4[0]->GetValue(), 1.0f);
+        EXPECT_FLOAT_EQ(v4[1]->GetValue(), 2.0f);
+        EXPECT_FLOAT_EQ(v4[2]->GetValue(), 0.0f);
+        EXPECT_FLOAT_EQ(v4[3]->GetValue(), 0.0f);
+    }
+
+    // Expanded-view detail rows: vec3 Vector3Field binding and ClampVecTextToRange on a ranged vec2 TextField.
+    {
+        Graph::Model graph{};
+        graph.KindId = GraphPortedNodeVecParseTestsDetail::kVecParseKindId;
+        Graph::Node detail;
+        detail.Id = "n-detail";
+        detail.TypeId = "VecDetailProbe";
+        detail.Ports = {{"out", Graph::PortDirection::Out, "float", "Out"}};
+        detail.Parameters["dir"] = Graph::GraphValue(std::string("vec3(0.0, 1.0, 0.0)"));
+        detail.Parameters["scale2"] = Graph::GraphValue(std::string("vec2(0.5, 0.75)"));
+        graph.Nodes.push_back(detail);
+
+        GraphNodeEditHost detailHost;
+        detailHost.Model = &graph;
+        detailHost.ExpandedView = true;
+        detailHost.Undo = [](const std::string&, std::function<void()> mutate) { mutate(); };
+        detailHost.IsInputConnected = [](const std::string&, const std::string&) { return false; };
+
+        GraphPortedNode detailNode;
+        detailNode.BindModel(*graph.FindNode("n-detail"), GraphPortedNodeVecParseTestsDetail::kVecParseKindId,
+                             GraphNodeVisualState{false, false, false, false, false}, &detailHost);
+
+        auto* dirField = dynamic_cast<Vector3Field*>(FindByClass(detailNode, "vector3-field"));
+        ASSERT_NE(dirField, nullptr);
+        EXPECT_FLOAT_EQ(dirField->GetValue().x, 0.0f);
+        EXPECT_FLOAT_EQ(dirField->GetValue().y, 1.0f);
+        EXPECT_FLOAT_EQ(dirField->GetValue().z, 0.0f);
+
+        auto* scaleField = dynamic_cast<TextField*>(FindByClass(detailNode, "text-field"));
+        ASSERT_NE(scaleField, nullptr);
+        GraphPortedNodeVecParseTestsDetail::TypeAndCommitFieldText(*scaleField, "vec2(0.5, 5.0)");
+        EXPECT_EQ(graph.FindNode("n-detail")->Parameters.GetString("scale2"), "vec2(0.5, 1)");
+    }
+}

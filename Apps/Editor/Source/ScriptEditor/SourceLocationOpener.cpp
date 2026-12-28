@@ -39,13 +39,13 @@ bool SourceLocationOpener::OpenInScriptEditor(const SourceLocation& location) co
     return true;
 }
 
-void SourceLocationOpener::OpenLogSourceFile(const std::string& file, int line) const
+void SourceLocationOpener::OpenLogSourceFile(const std::filesystem::path& file, int line) const
 {
     if (file.empty())
         return;
 
     SourceLocation location;
-    location.Path = std::filesystem::path(file);
+    location.Path = file;
     location.Line = static_cast<size_t>(std::max(line, 0));
 
     if (IsCSharpSource(location.Path))

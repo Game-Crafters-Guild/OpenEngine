@@ -186,6 +186,7 @@ class FarRepresentationBaker
     void EnsureView();
 
     RenderServices& m_Services;
+    std::weak_ptr<std::atomic<bool>> m_ServicesAlive;
     TextureCookWorkers* m_Workers = nullptr;
     FlatMap<uint64, std::unique_ptr<Entry>> m_Entries;
     Vector<uint64> m_Queue;

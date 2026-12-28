@@ -14,6 +14,10 @@
 
 namespace GameEngine {
 
+namespace ShaderGraph {
+struct SgNodeDefinition;
+}
+
 /**
  * Metadata for a single port template (used when creating a node from a type).
  */
@@ -25,6 +29,11 @@ struct NodePortTemplate {
     /* Editing range for the port's unconnected value; vector ports clamp per component. */
     std::optional<float> Min;
     std::optional<float> Max;
+    /* Explicit default reflected from the node declaration (e.g. @param default=1); overrides generic zero. */
+    std::optional<Graph::GraphValue> DefaultValue;
+    /* True when an unconnected port resolves implicitly in the compiler (e.g. hint=position/normal/view/uv);
+       CreateNode omits the key so a generic zero does not shadow the compiler's implicit binding. */
+    bool UsesImplicitDefault = false;
 };
 
 struct NodeParamSpec {
@@ -101,6 +110,9 @@ public:
 
     /** Loads shader-graph node definitions into the material palette (retries if startup reflection failed). */
     void EnsureMaterialShaderGraphTypesRegistered();
+
+    /** Converts a reflected shader-graph helper definition into material node metadata. */
+    static NodeTypeMeta BuildMaterialNodeMeta(const ShaderGraph::SgNodeDefinition& def);
 
     /** Decoration a kind applies to every type registered under it, before the
         type is stored — icon stems, known parameter defaults, editing ranges.

@@ -96,7 +96,7 @@ void MontageSlotNode::Evaluate(EvaluationContext& ctx, AnimationPose& outPose)
 
     // Evaluate the montage's clip pose.
     m_MontagePose->Resize(outPose.BoneCount);
-    m_ActiveMontage->EvaluatePose(ctx.DeltaTime, *m_MontagePose);
+    m_ActiveMontage->EvaluatePose(ctx, *m_MontagePose);
 
     if (masked)
     {
@@ -111,6 +111,11 @@ void MontageSlotNode::Evaluate(EvaluationContext& ctx, AnimationPose& outPose)
                 continue;
 
             const float invWeight = 1.0f - boneWeight;
+            if (i == ctx.RootBone)
+            {
+                outPose.RootTravel = outPose.RootTravel * invWeight + m_MontagePose->RootTravel * boneWeight;
+                outPose.RootTurn = outPose.RootTurn * invWeight + m_MontagePose->RootTurn * boneWeight;
+            }
             outPose.Positions[i] =
                 outPose.Positions[i] * invWeight + m_MontagePose->Positions[i] * boneWeight;
             outPose.Scales[i] =

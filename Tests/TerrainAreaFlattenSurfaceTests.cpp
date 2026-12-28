@@ -15,6 +15,10 @@
 #include "Components/Transform.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
+#include "Mathematics/Geometry.h"
+#include "Mathematics/Transcendental.h"
+#include "Mathematics/Vector2.h"
+#include "Mathematics/Vector3.h"
 #include "PhysicsECS/HeightFieldDataProvider.h"
 #include "Spline/SplineData.h"
 #include "SplineECS/SplineService.h"
@@ -30,6 +34,9 @@
 #include <cmath>
 #include <cstring>
 #include <functional>
+#include <numbers>
+#include <span>
+#include <utility>
 #include <vector>
 
 namespace
@@ -453,6 +460,222 @@ TEST(TerrainAreaFlattenSurface, TheWalkingSlopeInsideStaysUnderTheRoads)
         steepest = std::max(steepest, std::sqrt(dx * dx + dz * dz));
     });
     EXPECT_LE(steepest, kSteepestInput) << "the plaza is steeper inside than the grades it meets";
+}
+
+// The rim of a U: two arms with a gap of 12 m between them, the east arm 4 m above the west one. In the gap the nearest
+// rim height steps from one arm to the other.
+AreaSurfaceInputs UShapeInputs()
+{
+    struct Corner
+    {
+        float32 X, Z, Y;
+    };
+    constexpr Corner kCorners[] = {{0.0f, 0.0f, 0.0f},   {40.0f, 0.0f, 4.0f},  {40.0f, 60.0f, 4.0f}, {26.0f, 60.0f, 4.0f},
+                                   {26.0f, 14.0f, 4.0f}, {14.0f, 14.0f, 0.0f}, {14.0f, 60.0f, 0.0f}, {0.0f, 60.0f, 0.0f},
+                                   {0.0f, 0.0f, 0.0f}};
+    constexpr uint32 kStationsPerSide = 16;
+    std::vector<RouteStation> stations = {{kCorners[0].X, kCorners[0].Z, kCorners[0].Y, 0.0f}};
+    for (std::size_t corner = 1; corner < std::size(kCorners); ++corner)
+        for (uint32 station = 1; station <= kStationsPerSide; ++station)
+        {
+            const float32 part = static_cast<float32>(station) / kStationsPerSide;
+            const Corner& from = kCorners[corner - 1];
+            const Corner& to = kCorners[corner];
+            stations.push_back({Math::Lerp(from.X, to.X, part), Math::Lerp(from.Z, to.Z, part),
+                                Math::Lerp(from.Y, to.Y, part), 0.0f});
+        }
+    AreaSurfaceInputs inputs;
+    BuildRoutePolyline(std::move(stations), kFade, inputs.Rim);
+    inputs.Cover = {{-kFade, 0.0f, -kFade}, {40.0f + kFade, 0.0f, 60.0f + kFade}};
+    inputs.Falloff = kFade;
+    inputs.Spacing = 2.0f;
+    return inputs;
+}
+
+TEST(TerrainAreaFlattenSurface, ALargerRectangleMovesNoSampleOfTheSurface)
+{
+    AreaSurfaceInputs inputs = UShapeInputs();
+    AreaReferenceSurface surface;
+    surface.Build(inputs);
+    ASSERT_NEAR(surface.Sample(16.0f, 40.0f), 0.0f, 0.01f);
+    ASSERT_NEAR(surface.Sample(24.0f, 40.0f), 4.0f, 0.01f) << "the surface has no step in the gap: the check is void";
+
+    inputs.Cover.min.x -= 0.7f;
+    inputs.Cover.min.z -= 0.3f;
+    inputs.Cover.max.x += 5.1f;
+    AreaReferenceSurface larger;
+    larger.Build(inputs);
+    uint32 moved = 0;
+    float32 worst = 0.0f;
+    for (float32 z = -kFade; z <= 60.0f + kFade; z += 0.25f)
+        for (float32 x = -kFade; x <= 40.0f + kFade; x += 0.25f)
+        {
+            const float32 before = surface.Sample(x, z);
+            const float32 after = larger.Sample(x, z);
+            moved += std::memcmp(&before, &after, sizeof(before)) != 0;
+            worst = std::max(worst, std::abs(after - before));
+        }
+    EXPECT_EQ(moved, 0u) << "a larger rectangle moved the surface by up to " << worst << " m";
+}
+
+constexpr float32 kWalkwaySpacing = 0.5f;
+constexpr float32 kWalkwayHalfLength = 100.0f;
+constexpr float32 kWalkwayHalfWidth = 2.0f;
+
+// The area inside the closed linear rim through `corners`, turned by `turn` radians about the vertical.
+AreaSurfaceInputs WalkwayInputs(std::span<const Mathematics::Vector3> corners, float32 turn)
+{
+    const float32 cosine = Math::Cos(turn);
+    const float32 sine = Math::Sin(turn);
+    std::vector<RouteStation> stations;
+    for (std::size_t corner = 0; corner < corners.size(); ++corner)
+    {
+        const Mathematics::Vector3& from = corners[corner];
+        const Mathematics::Vector3 side = corners[(corner + 1) % corners.size()] - from;
+        const uint32 steps = static_cast<uint32>(std::max(std::abs(side.x), std::abs(side.z)) / kWalkwaySpacing);
+        for (uint32 step = 0; step < steps; ++step)
+        {
+            const Mathematics::Vector3 at = from + side * (static_cast<float32>(step) / static_cast<float32>(steps));
+            stations.push_back({at.x * cosine - at.z * sine, at.x * sine + at.z * cosine, at.y, 0.0f});
+        }
+    }
+    stations.push_back(stations.front());
+    AreaSurfaceInputs inputs;
+    BuildRoutePolyline(std::move(stations), kFade, inputs.Rim);
+    RoutePolylineBoundsXZ(inputs.Rim, kFade, inputs.Cover.min.x, inputs.Cover.min.z, inputs.Cover.max.x,
+                          inputs.Cover.max.z);
+    inputs.Falloff = kFade;
+    inputs.Spacing = kWalkwaySpacing;
+    return inputs;
+}
+
+// A walkway of 200 x 4 m around the origin that rises by `rise` meters from end to end.
+AreaSurfaceInputs StraightWalkwayInputs(float32 rise, float32 turn)
+{
+    const Mathematics::Vector3 corners[] = {{-kWalkwayHalfLength, 0.0f, -kWalkwayHalfWidth},
+                                            {kWalkwayHalfLength, rise, -kWalkwayHalfWidth},
+                                            {kWalkwayHalfLength, rise, kWalkwayHalfWidth},
+                                            {-kWalkwayHalfLength, 0.0f, kWalkwayHalfWidth}};
+    return WalkwayInputs(corners, turn);
+}
+
+// A road over the middle of the straight walkway, 1 m above its rim.
+AreaOpening RoadAcross(float32 turn)
+{
+    constexpr float32 kLength = 30.0f;
+    const Mathematics::Vector2 along{-Math::Sin(turn) * kLength * 0.5f, Math::Cos(turn) * kLength * 0.5f};
+    AreaOpening road;
+    road.Falloff = kFade;
+    BuildRoutePolyline({{-along.x, -along.y, 1.0f, kRoadHalfWidth}, {along.x, along.y, 1.0f, kRoadHalfWidth}}, kFade,
+                       road.Runs.emplace_back());
+    return road;
+}
+
+constexpr float32 kEighthTurn = std::numbers::pi_v<float32> / 4.0f;
+
+// The solve of a narrow walkway takes a few sweeps: along the rows of the raster, across them, and round a bend.
+TEST(TerrainAreaFlattenSurface, ANarrowWalkwaySolvesInAFewSweeps)
+{
+    constexpr uint32 kSweeps = 60;
+    for (const float32 turn : {0.0f, kEighthTurn})
+    {
+        AreaSurfaceInputs inputs = StraightWalkwayInputs(0.0f, turn);
+        inputs.Openings.push_back(RoadAcross(turn));
+        AreaReferenceSurface surface;
+        surface.Build(inputs);
+        EXPECT_GT(surface.Sample(0.0f, 0.0f), 0.9f) << "the road does not reach the walkway: the case is void";
+        EXPECT_LE(surface.GetBuildWorkForTests().Sweeps, kSweeps) << "turned by " << turn;
+    }
+
+    const Mathematics::Vector3 bend[] = {{0.0f, 0.0f, 0.0f},   {200.0f, 0.0f, 0.0f}, {200.0f, 1.0f, 4.0f},
+                                         {4.0f, 1.0f, 4.0f},   {4.0f, 1.0f, 200.0f}, {0.0f, 0.0f, 200.0f}};
+    AreaReferenceSurface surface;
+    surface.Build(WalkwayInputs(bend, 0.0f));
+    EXPECT_NEAR(surface.Sample(100.0f, 2.0f), 0.5f, 0.01f);
+    EXPECT_NEAR(surface.Sample(2.0f, 100.0f), 0.5f, 0.01f);
+    EXPECT_LE(surface.GetBuildWorkForTests().Sweeps, kSweeps) << "round a bend";
+}
+
+// The ground beside an area asks a road only inside the box of the road's band and fade, and the box changes no byte.
+// The second surface gives the road two far pieces, so its box holds the whole area.
+TEST(TerrainAreaFlattenSurface, ARoadIsAskedOnlyWhereItReaches)
+{
+    AreaSurfaceInputs inputs = StraightWalkwayInputs(0.0f, 0.0f);
+    inputs.Openings.push_back(RoadAcross(0.0f));
+    AreaReferenceSurface surface;
+    surface.Build(inputs);
+
+    constexpr float32 kFar = 1000.0f;
+    for (const float32 side : {-kFar, kFar})
+        BuildRoutePolyline({{side, side, 0.0f, 0.0f}, {side + 1.0f, side, 0.0f, 0.0f}}, kFade,
+                           inputs.Openings.front().Runs.emplace_back());
+    AreaReferenceSurface askedEverywhere;
+    askedEverywhere.Build(inputs);
+
+    uint32 moved = 0;
+    const Mathematics::AABB& cover = inputs.Cover;
+    for (float32 z = cover.min.z; z <= cover.max.z; z += 0.25f)
+        for (float32 x = cover.min.x; x <= cover.max.x; x += 0.25f)
+        {
+            const float32 height = surface.Sample(x, z);
+            const float32 expected = askedEverywhere.Sample(x, z);
+            moved += std::memcmp(&height, &expected, sizeof(height)) != 0;
+        }
+    EXPECT_EQ(moved, 0u) << "the box of the road cut its fade";
+    EXPECT_LT(surface.GetBuildWorkForTests().RoadQueries * 8u, askedEverywhere.GetBuildWorkForTests().RoadQueries);
+}
+
+// True inside the rim of the straight walkway turned by `turn`.
+bool IsOnTheStraightWalkway(float32 x, float32 z, float32 turn)
+{
+    const float32 along = x * Math::Cos(turn) + z * Math::Sin(turn);
+    const float32 across = z * Math::Cos(turn) - x * Math::Sin(turn);
+    return std::abs(along) < kWalkwayHalfLength && std::abs(across) < kWalkwayHalfWidth;
+}
+
+// A walkway at an angle has a large box. Only the samples inside its falloff ask the rim, and each point of the falloff
+// still has the height of the nearest rim point. The solve makes the ground inside the rim.
+TEST(TerrainAreaFlattenSurface, TheRimIsAskedOnlyInsideTheFalloff)
+{
+    constexpr float32 kRise = 20.0f;
+    constexpr float32 kProbeSpacing = 0.7f;
+    const AreaSurfaceInputs inputs = StraightWalkwayInputs(kRise, kEighthTurn);
+    AreaReferenceSurface surface;
+    surface.Build(inputs);
+
+    uint32 checked = 0;
+    float32 worst = 0.0f;
+    const Mathematics::AABB& cover = inputs.Cover;
+    for (float32 z = cover.min.z; z <= cover.max.z; z += kProbeSpacing)
+        for (float32 x = cover.min.x; x <= cover.max.x; x += kProbeSpacing)
+        {
+            const RouteSample nearest = ClosestStationXZ(inputs.Rim, x, z);
+            if (nearest.Distance > kFade || IsOnTheStraightWalkway(x, z, kEighthTurn))
+                continue;
+            ++checked;
+            worst = std::max(worst, std::abs(surface.Sample(x, z) - nearest.Height));
+        }
+    EXPECT_GT(checked, 1000u);
+    EXPECT_LT(worst, 0.05f) << "a point of the falloff has not the height of the rim beside it";
+
+    const Mathematics::Vector3 size = cover.max - cover.min;
+    const float32 samplesOfTheBox = size.x * size.z / (kWalkwaySpacing * kWalkwaySpacing);
+    EXPECT_LT(static_cast<float32>(surface.GetBuildWorkForTests().RimQueries), samplesOfTheBox * 0.2f);
+}
+
+// A large area widens its step in parts of an eighth, and never past the step that divides its longer side into 509.
+TEST(TerrainAreaFlattenSurface, ALargeAreaKeepsAFineStep)
+{
+    EXPECT_EQ(AreaRasterStep(0.5, 40.0), 0.5);
+    EXPECT_EQ(AreaRasterStep(0.5, 254.5), 0.5);
+    EXPECT_EQ(AreaRasterStep(0.5, 286.0), 0.5);
+    EXPECT_EQ(AreaRasterStep(0.5, 287.0), 0.5625);
+    for (float64 length = 255.0; length < 6000.0; length += 7.0)
+    {
+        const float64 step = AreaRasterStep(0.5, length);
+        EXPECT_LE(step, length / 509.0) << "length " << length;
+        EXPECT_GE(step, length / 573.0) << "length " << length;
+    }
 }
 
 TEST(TerrainAreaFlattenSurface, ARebuildFromTheSameInputsChangesNoTexel)

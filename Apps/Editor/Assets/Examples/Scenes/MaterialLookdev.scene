@@ -15,7 +15,6 @@
 ; (Manual EV100 14.6) so the poses in captures.json are repeatable.
 
 [entity id="sun"]
-HierarchyOrder.order = 10
 Light.enabled = true
 Light.type = 0
 Light.color = (1, 0.96, 0.9)
@@ -34,7 +33,6 @@ Transform.rotation = (0.3037, 0.3576, -0.1242, 0.8744)
 Transform.scale = (1, 1, 1)
 
 [entity id="sky_environment"]
-HierarchyOrder.order = 20
 Name.value = "Sky Environment"
 SkyEnvironment.Enabled = true
 SkyEnvironment.Mode = 1
@@ -63,7 +61,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="main_camera"]
-HierarchyOrder.order = 30
 Camera.enabled = true
 Camera.perspective = true
 Camera.fovY = 34
@@ -80,7 +77,6 @@ Transform.rotation = (0.03256, 0, 0, 0.9995)
 Transform.scale = (1, 1, 1)
 
 [entity id="post_process_volume"]
-HierarchyOrder.order = 40
 Name.value = "Post Process Volume"
 PostProcessVolume.enabled = true
 PostProcessVolume.weight = 1
@@ -114,7 +110,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="reflection_probe"]
-HierarchyOrder.order = 50
 Name.value = "Studio Reflection Probe"
 ReflectionProbe.Enabled = true
 ReflectionProbe.BoxProjection = true
@@ -133,7 +128,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (26, 13, 34)
 
 [entity id="ground"]
-HierarchyOrder.order = 60
 Name.value = "Studio Ground"
 MeshRenderer.meshPrimitive = Plane
 MeshRenderer.material = [path="Examples/Materials/Lookdev/studio_ground.material"]
@@ -147,7 +141,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (80, 1, 80)
 
 [entity id="backdrop"]
-HierarchyOrder.order = 70
 Name.value = "Studio Backdrop"
 MeshRenderer.meshPrimitive = Cube
 MeshRenderer.material = [path="Examples/Materials/Lookdev/studio_backdrop.material"]
@@ -161,7 +154,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (120, 48, 0.5)
 
 [entity id="key_panel"]
-HierarchyOrder.order = 80
 Name.value = "Key Panel"
 MeshRenderer.meshPrimitive = Cube
 MeshRenderer.material = [path="Examples/Materials/Lookdev/studio_softbox.material"]
@@ -175,7 +167,6 @@ Transform.rotation = (0.06272, 0.1732, -0.01105, 0.9828)
 Transform.scale = (6, 5, 0.06)
 
 [entity id="fill_panel"]
-HierarchyOrder.order = 90
 Name.value = "Fill Panel"
 MeshRenderer.meshPrimitive = Cube
 MeshRenderer.material = [path="Examples/Materials/Lookdev/studio_softbox.material"]
@@ -189,7 +180,6 @@ Transform.rotation = (0.0429, -0.1912, 0.008365, 0.9806)
 Transform.scale = (5.5, 4.2, 0.06)
 
 [entity id="top_panel"]
-HierarchyOrder.order = 100
 Name.value = "Top Panel"
 MeshRenderer.meshPrimitive = Cube
 MeshRenderer.material = [path="Examples/Materials/Lookdev/studio_softbox.material"]
@@ -203,7 +193,6 @@ Transform.rotation = (0.3925, 0, 0, 0.9198)
 Transform.scale = (10, 6, 0.06)
 
 [entity id="ped_car_paint"]
-HierarchyOrder.order = 110
 Name.value = "Pedestal Car Paint (metallic base + clear coat)"
 MeshRenderer.meshPrimitive = Cube
 MeshRenderer.material = [path="Examples/Materials/Lookdev/studio_pedestal.material"]
@@ -217,7 +206,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1.35, 0.18, 1.35)
 
 [entity id="car_paint"]
-HierarchyOrder.order = 120
 Name.value = "Car Paint (metallic base + clear coat)"
 MeshRenderer.meshPrimitive = Sphere
 MeshRenderer.material = [path="Examples/Materials/OpenPBR/car_paint_coated_metallic.material"]
@@ -231,7 +219,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1.6, 1.6, 1.6)
 
 [entity id="ped_brushed_metal"]
-HierarchyOrder.order = 130
 Name.value = "Pedestal Brushed Anisotropic Steel"
 MeshRenderer.meshPrimitive = Cube
 MeshRenderer.material = [path="Examples/Materials/Lookdev/studio_pedestal.material"]
@@ -245,7 +232,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1.35, 0.18, 1.35)
 
 [entity id="brushed_metal"]
-HierarchyOrder.order = 140
 Name.value = "Brushed Anisotropic Steel"
 MeshRenderer.meshPrimitive = Sphere
 MeshRenderer.material = [path="Examples/Materials/OpenPBR/anisotropy_brushed.material"]
@@ -259,7 +245,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1.6, 1.6, 1.6)
 
 [entity id="ped_velvet"]
-HierarchyOrder.order = 150
 Name.value = "Pedestal Sheen Velvet"
 MeshRenderer.meshPrimitive = Cube
 MeshRenderer.material = [path="Examples/Materials/Lookdev/studio_pedestal.material"]
@@ -273,7 +258,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1.35, 0.18, 1.35)
 
 [entity id="velvet"]
-HierarchyOrder.order = 160
 Name.value = "Sheen Velvet"
 MeshRenderer.meshPrimitive = Sphere
 MeshRenderer.material = [path="Examples/Materials/OpenPBR/sheen_velvet.material"]
@@ -287,7 +271,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1.6, 1.6, 1.6)
 
 [entity id="ped_glass_thick"]
-HierarchyOrder.order = 170
 Name.value = "Pedestal Thick Absorbing Glass"
 MeshRenderer.meshPrimitive = Cube
 MeshRenderer.material = [path="Examples/Materials/Lookdev/studio_pedestal.material"]
@@ -301,7 +284,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1.35, 0.18, 1.35)
 
 [entity id="glass_thick"]
-HierarchyOrder.order = 180
 Name.value = "Thick Absorbing Glass"
 MeshRenderer.meshPrimitive = Sphere
 MeshRenderer.material = [path="Examples/Materials/OpenPBR/glass_thick_absorbing.material"]
@@ -315,7 +297,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1.6, 1.6, 1.6)
 
 [entity id="ped_iridescent_metal"]
-HierarchyOrder.order = 190
 Name.value = "Pedestal Thin-Film Iridescent Titanium"
 MeshRenderer.meshPrimitive = Cube
 MeshRenderer.material = [path="Examples/Materials/Lookdev/studio_pedestal.material"]
@@ -329,7 +310,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1.35, 0.18, 1.35)
 
 [entity id="iridescent_metal"]
-HierarchyOrder.order = 200
 Name.value = "Thin-Film Iridescent Titanium"
 MeshRenderer.meshPrimitive = Sphere
 MeshRenderer.material = [path="Examples/Materials/OpenPBR/iridescent_metal_titanium.material"]
@@ -343,7 +323,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1.6, 1.6, 1.6)
 
 [entity id="ped_gold"]
-HierarchyOrder.order = 210
 Name.value = "Pedestal F82 Gold"
 MeshRenderer.meshPrimitive = Cube
 MeshRenderer.material = [path="Examples/Materials/Lookdev/studio_pedestal.material"]
@@ -357,7 +336,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1.35, 0.18, 1.35)
 
 [entity id="gold"]
-HierarchyOrder.order = 220
 Name.value = "F82 Gold"
 MeshRenderer.meshPrimitive = Sphere
 MeshRenderer.material = [path="Examples/Materials/OpenPBR/f82_gold.material"]
@@ -371,7 +349,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1.6, 1.6, 1.6)
 
 [entity id="ped_lacquer_wood"]
-HierarchyOrder.order = 230
 Name.value = "Pedestal Lacquered Walnut"
 MeshRenderer.meshPrimitive = Cube
 MeshRenderer.material = [path="Examples/Materials/Lookdev/studio_pedestal.material"]
@@ -385,7 +362,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1.35, 1, 1.35)
 
 [entity id="lacquer_wood"]
-HierarchyOrder.order = 240
 Name.value = "Lacquered Walnut"
 MeshRenderer.meshPrimitive = Sphere
 MeshRenderer.material = [path="Examples/Materials/OpenPBR/coated_lacquer_wood.material"]
@@ -399,7 +375,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1.6, 1.6, 1.6)
 
 [entity id="ped_skin"]
-HierarchyOrder.order = 250
 Name.value = "Pedestal Skin (DICE back-transmission)"
 MeshRenderer.meshPrimitive = Cube
 MeshRenderer.material = [path="Examples/Materials/Lookdev/studio_pedestal.material"]
@@ -413,7 +388,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1.35, 1, 1.35)
 
 [entity id="skin"]
-HierarchyOrder.order = 260
 Name.value = "Diffuse + Back-Transmission (NOT subsurface scattering)"
 MeshRenderer.meshPrimitive = Sphere
 MeshRenderer.material = [path="Examples/Materials/OpenPBR/diffuse_back_transmission.material"]
@@ -427,7 +401,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1.6, 1.6, 1.6)
 
 [entity id="ped_clay"]
-HierarchyOrder.order = 270
 Name.value = "Pedestal Oren-Nayar Clay"
 MeshRenderer.meshPrimitive = Cube
 MeshRenderer.material = [path="Examples/Materials/Lookdev/studio_pedestal.material"]
@@ -441,7 +414,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1.35, 1, 1.35)
 
 [entity id="clay"]
-HierarchyOrder.order = 280
 Name.value = "Oren-Nayar Clay"
 MeshRenderer.meshPrimitive = Sphere
 MeshRenderer.material = [path="Examples/Materials/OpenPBR/oren_nayar_clay.material"]
@@ -455,7 +427,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1.6, 1.6, 1.6)
 
 [entity id="ped_candy_coat"]
-HierarchyOrder.order = 290
 Name.value = "Pedestal Candy Coat (tinted coat medium)"
 MeshRenderer.meshPrimitive = Cube
 MeshRenderer.material = [path="Examples/Materials/Lookdev/studio_pedestal.material"]
@@ -469,7 +440,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1.35, 1, 1.35)
 
 [entity id="candy_coat"]
-HierarchyOrder.order = 300
 Name.value = "Candy Coat (tinted coat medium)"
 MeshRenderer.meshPrimitive = Sphere
 MeshRenderer.material = [path="Examples/Materials/OpenPBR/coat_color_candy.material"]
@@ -483,7 +453,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1.6, 1.6, 1.6)
 
 [entity id="ped_glass_thin"]
-HierarchyOrder.order = 310
 Name.value = "Pedestal Thin Clear Glass"
 MeshRenderer.meshPrimitive = Cube
 MeshRenderer.material = [path="Examples/Materials/Lookdev/studio_pedestal.material"]
@@ -497,7 +466,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1.35, 1, 1.35)
 
 [entity id="glass_thin"]
-HierarchyOrder.order = 320
 Name.value = "Thin Clear Glass"
 MeshRenderer.meshPrimitive = Sphere
 MeshRenderer.material = [path="Examples/Materials/OpenPBR/clear_glass.material"]
@@ -511,7 +479,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1.6, 1.6, 1.6)
 
 [entity id="brushed_metal_capsule"]
-HierarchyOrder.order = 330
 Name.value = "Brushed Steel Capsule (anisotropy along sweep)"
 MeshRenderer.meshPrimitive = Capsule
 MeshRenderer.material = [path="Examples/Materials/OpenPBR/anisotropy_brushed.material"]
@@ -525,7 +492,6 @@ Transform.rotation = (0, 0, 0.7071, 0.7071)
 Transform.scale = (0.84, 0.84, 0.84)
 
 [entity id="glass_thick_cube"]
-HierarchyOrder.order = 340
 Name.value = "Thick Glass Cube (short path: same glass, half the chord)"
 MeshRenderer.meshPrimitive = Cube
 MeshRenderer.material = [path="Examples/Materials/OpenPBR/glass_thick_absorbing_short.material"]
@@ -539,14 +505,13 @@ Transform.rotation = (0, 0.2164, 0, 0.9763)
 Transform.scale = (0.95, 0.95, 0.95)
 
 ; --- Refraction reference card ---------------------------------------
-; A checker behind the glass cube: the UE substrate-48 read for refractive
-; bend and for Beer-Lambert path length. The cells are straight and evenly
+; A checker behind the glass cube: it shows the refractive bend and the
+; Beer-Lambert path length. The cells are straight and evenly
 ; spaced, so any displacement or magnification seen THROUGH the cube is the
 ; refraction, judged against the same cells visible around its silhouette.
 ; Built from tiles rather than a texture so it has no asset dependency.
 
 [entity id="checker_card"]
-HierarchyOrder.order = 350
 Name.value = "Checker Card (refraction reference)"
 MeshRenderer.meshPrimitive = Cube
 MeshRenderer.material = [path="Examples/Materials/Lookdev/checker_light.material"]
@@ -560,7 +525,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (2.4, 0.9, 0.03)
 
 [entity id="checker_tile_0_1"]
-HierarchyOrder.order = 360
 Name.value = "Checker Tile 0x1"
 MeshRenderer.meshPrimitive = Cube
 MeshRenderer.material = [path="Examples/Materials/Lookdev/checker_dark.material"]
@@ -574,7 +538,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (0.3, 0.3, 0.02)
 
 [entity id="checker_tile_0_3"]
-HierarchyOrder.order = 370
 Name.value = "Checker Tile 0x3"
 MeshRenderer.meshPrimitive = Cube
 MeshRenderer.material = [path="Examples/Materials/Lookdev/checker_dark.material"]
@@ -588,7 +551,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (0.3, 0.3, 0.02)
 
 [entity id="checker_tile_0_5"]
-HierarchyOrder.order = 380
 Name.value = "Checker Tile 0x5"
 MeshRenderer.meshPrimitive = Cube
 MeshRenderer.material = [path="Examples/Materials/Lookdev/checker_dark.material"]
@@ -602,7 +564,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (0.3, 0.3, 0.02)
 
 [entity id="checker_tile_0_7"]
-HierarchyOrder.order = 390
 Name.value = "Checker Tile 0x7"
 MeshRenderer.meshPrimitive = Cube
 MeshRenderer.material = [path="Examples/Materials/Lookdev/checker_dark.material"]
@@ -616,7 +577,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (0.3, 0.3, 0.02)
 
 [entity id="checker_tile_1_0"]
-HierarchyOrder.order = 400
 Name.value = "Checker Tile 1x0"
 MeshRenderer.meshPrimitive = Cube
 MeshRenderer.material = [path="Examples/Materials/Lookdev/checker_dark.material"]
@@ -630,7 +590,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (0.3, 0.3, 0.02)
 
 [entity id="checker_tile_1_2"]
-HierarchyOrder.order = 410
 Name.value = "Checker Tile 1x2"
 MeshRenderer.meshPrimitive = Cube
 MeshRenderer.material = [path="Examples/Materials/Lookdev/checker_dark.material"]
@@ -644,7 +603,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (0.3, 0.3, 0.02)
 
 [entity id="checker_tile_1_4"]
-HierarchyOrder.order = 420
 Name.value = "Checker Tile 1x4"
 MeshRenderer.meshPrimitive = Cube
 MeshRenderer.material = [path="Examples/Materials/Lookdev/checker_dark.material"]
@@ -658,7 +616,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (0.3, 0.3, 0.02)
 
 [entity id="checker_tile_1_6"]
-HierarchyOrder.order = 430
 Name.value = "Checker Tile 1x6"
 MeshRenderer.meshPrimitive = Cube
 MeshRenderer.material = [path="Examples/Materials/Lookdev/checker_dark.material"]
@@ -672,7 +629,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (0.3, 0.3, 0.02)
 
 [entity id="checker_tile_2_1"]
-HierarchyOrder.order = 440
 Name.value = "Checker Tile 2x1"
 MeshRenderer.meshPrimitive = Cube
 MeshRenderer.material = [path="Examples/Materials/Lookdev/checker_dark.material"]
@@ -686,7 +642,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (0.3, 0.3, 0.02)
 
 [entity id="checker_tile_2_3"]
-HierarchyOrder.order = 450
 Name.value = "Checker Tile 2x3"
 MeshRenderer.meshPrimitive = Cube
 MeshRenderer.material = [path="Examples/Materials/Lookdev/checker_dark.material"]
@@ -700,7 +655,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (0.3, 0.3, 0.02)
 
 [entity id="checker_tile_2_5"]
-HierarchyOrder.order = 460
 Name.value = "Checker Tile 2x5"
 MeshRenderer.meshPrimitive = Cube
 MeshRenderer.material = [path="Examples/Materials/Lookdev/checker_dark.material"]
@@ -714,7 +668,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (0.3, 0.3, 0.02)
 
 [entity id="checker_tile_2_7"]
-HierarchyOrder.order = 470
 Name.value = "Checker Tile 2x7"
 MeshRenderer.meshPrimitive = Cube
 MeshRenderer.material = [path="Examples/Materials/Lookdev/checker_dark.material"]

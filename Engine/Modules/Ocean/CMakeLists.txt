@@ -29,11 +29,12 @@ add_library(Ocean OBJECT
     Source/OceanSettingsAsset.cpp
     Source/OceanPreset/OceanPresetAsset.cpp
     Source/OceanAssetCache.cpp
+    Source/OceanCpuTextureFromAsset.cpp
     Source/OceanPreset/OceanPresetOverrideValidator.cpp
     Source/OceanValidation.cpp
     Source/OceanDepthCacheAsset.cpp
-    Source/OceanSeabedDepth.cpp
-    Source/OceanSeabedVisibility.cpp
+    Source/OceanSeabed/OceanSeabedDepth.cpp
+    Source/OceanSeabed/OceanSeabedVisibility.cpp
     Source/OceanFlowSim.cpp
     Source/OceanWaveMaskSim.cpp
     Source/OceanDynWaves.cpp

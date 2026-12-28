@@ -3,12 +3,15 @@
 // Internal helpers shared by per-parser ExtractDependencies implementations.
 // Keep tiny and inline-able — these run on the asset-scan hot path.
 
+#include "AssetCore/DepEdge.h"
+#include "AssetCore/GUID.h"
 #include "FileSystem/SharedFileRead.h"
 
 #include <algorithm>
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace GameEngine::ParserExtraction
 {
@@ -60,6 +63,25 @@ inline std::string NormalizeAuthoredPath(std::string_view raw)
     std::string out(raw);
     std::replace(out.begin(), out.end(), '\\', '/');
     return out;
+}
+
+// Emits the edge from `referrer` to the asset that `reference` names: a GUID, or else an authored path.
+// An empty reference, or a GUID that parses to null, emits nothing.
+inline void EmitReferenceEdge(DepEdgeSink& sink, const GUID& referrer, DepEdgeKind kind, std::string fieldLocator,
+                              const std::string& reference)
+{
+    if (reference.empty())
+        return;
+    DepEdge edge;
+    edge.Referrer = referrer;
+    edge.Kind = kind;
+    edge.FieldLocator = std::move(fieldLocator);
+    if (LooksLikeGuid(reference))
+        edge.Target = GUID(reference);
+    else
+        edge.TargetPath = NormalizeAuthoredPath(reference);
+    if (IsValidDepEdge(edge))
+        sink.Emit(std::move(edge));
 }
 
 } // namespace GameEngine::ParserExtraction

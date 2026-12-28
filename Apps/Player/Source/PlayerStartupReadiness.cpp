@@ -31,13 +31,13 @@ void PlayerStartupReadiness::Begin()
     m_Seconds = 0.0;
 }
 
-bool PlayerStartupReadiness::Update(bool revealed, bool recipesSettled, float64 deltaSeconds)
+bool PlayerStartupReadiness::Update(bool sceneLoadsEnded, bool recipesSettled, float64 deltaSeconds)
 {
     if (!m_Pending)
         return false;
     ++m_Frames;
     m_Seconds += deltaSeconds;
-    if (!revealed || !recipesSettled)
+    if (!sceneLoadsEnded || !recipesSettled)
         return false;
     m_Pending = false;
     return true;

@@ -2,6 +2,7 @@
 
 #include "AssetDatabase/AssetStore_TextJsonl.h"
 #include "Core/EngineLoggerBridge.h"
+#include "HangGuard.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Logger/Logger.h"
 #include "TestTempDir.h"
@@ -9,10 +10,12 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <system_error>
 #include <thread>
 
 #if defined(_WIN32)
@@ -53,8 +56,49 @@ class AssetDbPublish : public ::testing::Test
         return std::string(std::istreambuf_iterator<char>(input), {});
     }
 
+    // The store is the only file of its folder: no temporary file stays.
+    bool IsStoreAlone() const
+    {
+        const std::filesystem::directory_iterator files(m_Root);
+        return std::distance(begin(files), end(files)) == 1 && std::filesystem::exists(m_File);
+    }
+
     std::filesystem::path m_Root;
     std::filesystem::path m_File;
+};
+
+// Opens the first temporary file that appears in a folder and holds it until the scan ends, without delete sharing, as a
+// virus scanner can.
+class TemporaryFileScan
+{
+  public:
+    explicit TemporaryFileScan(const std::filesystem::path& folder)
+        : m_Thread([this, folder] { HoldFirst(folder); })
+    {
+    }
+
+    ~TemporaryFileScan()
+    {
+        m_Stop.store(true);
+        m_Thread.join();
+    }
+
+  private:
+    void HoldFirst(const std::filesystem::path& folder)
+    {
+        std::ifstream held;
+        while (!m_Stop.load())
+        {
+            std::error_code error;
+            for (std::filesystem::directory_iterator it(folder, error), end; !held.is_open() && !error && it != end;
+                 it.increment(error))
+                if (it->path().extension() == ".tmp")
+                    held.open(it->path(), std::ios::binary);
+        }
+    }
+
+    std::atomic<bool> m_Stop{false};
+    std::thread m_Thread;
 };
 } // namespace
 
@@ -91,7 +135,7 @@ TEST_F(AssetDbPublish, EmptyStorePublishesAfterReadHandleIsReleased)
     GameEngine::AssetDatabase::AssetRecord persisted{};
     ASSERT_TRUE(reloaded.TryGetAsset(record.guid, persisted));
     EXPECT_EQ(persisted.path, record.path);
-    EXPECT_FALSE(std::filesystem::exists(m_File.string() + ".tmp"));
+    EXPECT_TRUE(IsStoreAlone());
 }
 
 TEST_F(AssetDbPublish, PersistentReadHandleKeepsPreviousStoreAndAllowsLaterSave)
@@ -114,10 +158,12 @@ TEST_F(AssetDbPublish, PersistentReadHandleKeepsPreviousStoreAndAllowsLaterSave)
 
     const auto started = std::chrono::steady_clock::now();
     EXPECT_FALSE(store.SaveToFile(m_File, &error));
-    EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds(3));
+    // The save gives up. How long it takes is no measure: on a busy PC one rename of Windows can take many seconds.
+    EXPECT_LT(std::chrono::steady_clock::now() - started, GameEngine::Tests::kHangGuard);
     EXPECT_NE(error.find(GameEngine::PathToUtf8(m_File)), std::string::npos);
+    EXPECT_NE(error.find("; the file is as it was"), std::string::npos) << error;
     EXPECT_EQ(ReadContents(), previous);
-    EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(m_File) += ".tmp"));
+    EXPECT_TRUE(IsStoreAlone());
 
     held.close();
     ASSERT_TRUE(store.SaveToFile(m_File, &error)) << error;
@@ -126,6 +172,40 @@ TEST_F(AssetDbPublish, PersistentReadHandleKeepsPreviousStoreAndAllowsLaterSave)
     ASSERT_TRUE(reloaded.LoadFromFile(m_File, &error)) << error;
     GameEngine::AssetDatabase::AssetRecord persisted{};
     EXPECT_TRUE(reloaded.TryGetAsset(added.guid, persisted));
+}
+
+TEST_F(AssetDbPublish, AProgramThatOpensTheTemporaryFileDoesNotStopTheSave)
+{
+    GameEngine::AssetDatabase::AssetStore_TextJsonl store(nullptr);
+    // Enough records that the scan sees the temporary file while the store writes it.
+    constexpr int kRecords = 5000;
+    for (int i = 0; i < kRecords; ++i)
+    {
+        auto record = MakeRecord();
+        record.path = "scene" + std::to_string(i) + ".scene";
+        ASSERT_TRUE(store.UpsertAsset(record, nullptr));
+    }
+    std::string error;
+    {
+        const TemporaryFileScan scan(m_Root);
+        EXPECT_TRUE(store.SaveToFile(m_File, &error)) << error;
+    }
+    EXPECT_TRUE(IsStoreAlone()) << "a temporary file was left";
+    GameEngine::AssetDatabase::AssetStore_TextJsonl reloaded(nullptr);
+    EXPECT_TRUE(reloaded.LoadFromFile(m_File, &error)) << error;
+}
+
+TEST_F(AssetDbPublish, ARewriteRemovesTheTemporaryFileOfAProcessThatDied)
+{
+    // No process has this id.
+    const std::filesystem::path stale = m_Root / "AssetDatabase.assetdb.ge-2147483600-77-0.tmp";
+    { std::ofstream(stale, std::ios::binary) << "x"; }
+    GameEngine::AssetDatabase::AssetStore_TextJsonl store(nullptr);
+    ASSERT_TRUE(store.UpsertAsset(MakeRecord(), nullptr));
+    std::string error;
+    ASSERT_TRUE(store.SaveToFile(m_File, &error)) << error;
+    EXPECT_FALSE(std::filesystem::exists(stale));
+    EXPECT_TRUE(IsStoreAlone());
 }
 
 TEST_F(AssetDbPublish, FailedAppendKeepsTheChangeForTheNextSave)
@@ -165,6 +245,10 @@ TEST_F(AssetDbPublish, SaveThatThrowsKeepsTheBatchForTheNextSave)
     invalid.path = "bad\xff\xfe.scene";
     ASSERT_TRUE(store.UpsertAsset(invalid, nullptr));
     EXPECT_ANY_THROW((void)store.SaveToFile(m_File, &error));
+    // With this threshold the save writes the whole file, first into a temporary one.
+    store.SetCompactionThresholdForTesting(1u);
+    EXPECT_ANY_THROW((void)store.SaveToFile(m_File, &error));
+    EXPECT_TRUE(IsStoreAlone());
 
     invalid.path = "fixed.scene";
     ASSERT_TRUE(store.UpsertAsset(invalid, nullptr));

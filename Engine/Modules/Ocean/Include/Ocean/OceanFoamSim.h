@@ -177,7 +177,7 @@ private:
     ::GameEngine::Rendering::SamplerHandle m_Sampler; // linear/clamp for advection + surface read
 
     ::GameEngine::Rendering::ComputePipelineId m_Pipe{};
-    ::GameEngine::Rendering::DescriptorSetLayoutDesc m_Layout;
+    ::GameEngine::Rendering::DescriptorSetDesc m_SetDesc;
 
     OceanFoamParamsGPU m_Params;
 

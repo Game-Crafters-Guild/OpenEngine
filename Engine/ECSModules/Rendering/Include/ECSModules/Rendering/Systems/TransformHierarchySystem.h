@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <tuple>
 #include <vector>
 
 namespace GameEngine { namespace Components { struct Transform; struct WorldTransform; struct Parent; } }
@@ -16,6 +17,7 @@ namespace GameEngine { namespace Components { struct Transform; struct WorldTran
 namespace GameEngine { namespace Engine::Renderer {
 
 struct TransformHierarchySlot;
+class StepPoseTable;
 
 // Computes world-space transforms (WorldTransform) from local Transform + Parent
 // hierarchy. See docs/scripting/transform-hierarchy.mdx for the component contract.
@@ -31,8 +33,10 @@ struct TransformHierarchySlot;
 // world, so one parented entity never moves the rest of the world off it.
 //
 // Hierarchy members — entities with a Parent component, and the roots above
-// them — also live in a cached parent->child CSR, rebuilt only after a Parent
-// edit or a structural change. Each frame the dirty members are the
+// them — also live in a cached parent->child CSR, rebuilt only when an entity
+// gains or loses a Parent or gets another one, or when a root moves in storage;
+// a parented entity that moves in storage, as when it gains another component,
+// only gets its cached addresses read again. Each frame the dirty members are the
 // Parent-holders whose local pose changed (narrowed to exact entities by
 // cached local poses) and the hierarchy roots whose WorldTransform Version
 // moved since their children last composed against it (the flat pass's own
@@ -45,6 +49,12 @@ struct TransformHierarchySlot;
 // A direct writer that runs after Update moves a root after its children were
 // composed. ResolveMovedRoots, run by TransformHierarchyLateSystem after those
 // writers, walks the subtrees of the roots whose Version moved in the same frame.
+//
+// The step pose blend (StepPoseTable) draws the entities that a step moved: a
+// root into its WorldTransform, which the passes leave alone, and a child into
+// a drawn local pose, which the passes compose under its parent. The late pass
+// also walks the subtree of each child whose pose the table wrote or drew, and
+// after a step that changed the hierarchy it rebuilds the cache and walks every root.
 class TransformHierarchySystem : public ECS::ISystem {
 public:
     TransformHierarchySystem();
@@ -61,8 +71,10 @@ public:
     void Update(ECS::World& world, float32 deltaTime) override;
 
     /// Recomposes the cached subtrees of the roots whose WorldTransform Version moved since their children
-    /// composed against it. Does nothing when the world, a cached node or a Parent edge changed since the
-    /// last Update.
+    /// composed against it, and of the children whose pose the step pose table wrote or drew in the frame.
+    /// When the cached topology is out of date since the last Update, the first Parent of a world with no
+    /// hierarchy included, it rebuilds the cache and recomposes every subtree if the world has a step pose
+    /// table, and else does nothing.
     void ResolveMovedRoots(ECS::World& world);
 
     // Lightweight diagnostics used by correctness/performance regression
@@ -72,9 +84,10 @@ public:
     // Entities the last flat pass visited (the chunks its Changed<Transform>
     // gate let through).
     size_t GetLastFlatResolvedCount() const { return m_LastFlatCount; }
-    // Root rows the last ResolveMovedRoots read: the chunks its Changed<WorldTransform> gate let through, or
-    // every root with the change filter off.
+    // Root rows the last ResolveMovedRoots read: the chunks its Changed<WorldTransform> gate let through.
     size_t GetLastLateReadCount() const { return m_LastLateReadCount; }
+    // Nodes whose addresses the last Update or ResolveMovedRoots read to learn if the cached topology is current.
+    size_t GetLastTestedNodeCount() const { return m_LastTestedNodeCount; }
 
 private:
     struct Node {
@@ -104,6 +117,11 @@ private:
     // Rebuild the cached entity index + CSR graph. Called only after a
     // structural change or Parent edit; Update then resolves every node.
     void RebuildTopology(ECS::World& world);
+    // RebuildTopology, with the Parent and Transform gates at `entryVersion`, the version before the rebuild.
+    void RebuildTopologyAt(ECS::World& world, uint64 entryVersion);
+    // The late pass after a step changed the hierarchy: rebuilds the cache and recomposes every subtree under
+    // the drawn poses, so no child stands apart from its parent in this frame.
+    void RebuildAndPropagateEveryRoot(ECS::World& world);
     // Detect exact Transform edits of Parent-holders inside Changed<Transform>
     // chunks, add the hierarchy roots the flat pass moved, and propagate the
     // topmost of them.
@@ -119,22 +137,31 @@ private:
                           const Components::WorldTransform* readWorlds, std::size_t chunkCount,
                           bool feedOn, bool recordRoots);
     bool HasParentColumnChange(ECS::World& world, uint64 entryVersion);
-    // True when a cached node's Parent handle differs from its Parent component. O(Parent-holders).
-    bool HasCachedParentEdit(ECS::World& world) const;
+    // True when a Parent chunk stamped since the gate changed the topology. Except under the force-serial seam, rows
+    // that only moved in storage change nothing (RefreshStampedRows). A lost row can leave no stamp:
+    // AreParentedRowsCurrent finds it.
+    bool HasStampedParentEdit(ECS::World& world);
+    // Gives each row of a stamped Parent chunk to RefreshNode. False when a row needs a rebuild.
+    bool RefreshStampedRows(ECS::World& world);
+    // Gives the node of a parented row its addresses again. False when the row needs a rebuild: it is no cached
+    // node under the same parent, its parent did not resolve at the last rebuild, or its WorldTransform is new.
+    bool RefreshNode(ECS::EntityHandle entity, ECS::EntityHandle parent, const Components::Transform* local,
+                     const Components::WorldTransform* worldTransform);
     // True when the cache that the last Update left still describes the world: the same world, every
-    // node at its captured addresses, and no Parent edit since that Update.
-    bool IsCacheCurrentSinceUpdate(ECS::World& world) const;
+    // node at its addresses, and no Parent edit since that Update. Except under the force-serial seam, the
+    // next Update does not test the same changes again.
+    bool IsCacheCurrentSinceUpdate(ECS::World& world);
     // Queues the subtree of `entity` when it is a root without a Parent component whose Version moved.
     void RecordMovedRoot(ECS::EntityHandle entity, const Components::WorldTransform& worldTransform);
-    // After a structural change that edited no Parent column: true when the
-    // cached topology still describes the world, so no rebuild is owed. Every
-    // node is alive, with its Transform and WorldTransform at the addresses it
-    // captured: an archetype move (a component added or removed, a Parent
-    // removed included) or a swap-remove in the node's chunk moves them. It
-    // rests on chunk storage staying put otherwise: a chunk that holds a live
-    // entity is never freed or reallocated (growth adds chunks). A new
-    // Parent-holder is not a node; the Parent column gate reports it. O(nodes).
-    bool IsTopologyCacheCurrent(ECS::World& world) const;
+    // True when a structural change with no stamped Parent edit owes no rebuild. A removal with no stamp lowers
+    // the count of the parented rows, so an equal count proves every Parent-holder alive at its cached addresses.
+    // Only the roots without a Parent are compared. Call HasStampedParentEdit first.
+    bool AreParentedRowsCurrent(ECS::World& world);
+    // True when every root without a Parent is alive, with its Transform and WorldTransform at the addresses its
+    // node captured. A chunk that holds a live entity is never freed or reallocated.
+    bool AreFlatOwnedRootsCurrent(const ECS::World& world);
+    // The same test for every node, for the force-serial seam: it also caches entities without a Parent. O(nodes).
+    bool AreNodesCurrent(const ECS::World& world);
     size_t FindNodeIndex(ECS::EntityHandle entity) const;
     void AddNode(ECS::EntityHandle entity, const Components::Transform& local,
                  const Components::WorldTransform& worldTransform, ECS::EntityHandle parent);
@@ -145,6 +172,17 @@ private:
     // node's answer is memoized for the pass as the walk climbs, so the filter
     // costs O(nodes) in total however many dirty nodes share a long clean spine.
     bool HasDirtyAncestor(size_t index);
+    // Removes from m_DirtyNodes each node under another dirty node.
+    void KeepTopmostDirtyNodes();
+    // Reads the world's step pose table for this pass: the entities whose WorldTransform the blend writes.
+    void FindRowsDrawnByTheBlend(ECS::World& world);
+    // Inside a run of steps every WorldTransform holds its simulated pose: this places each moved hierarchy node
+    // and its subtree from the Transforms, and the step pose table's BeginRun writes each moved root. In a drawn
+    // frame every entity under a row that the table wrote stands where its parent is drawn (ResolveMovedRoots).
+    void PlaceMovedSubtreesAtTheirSteps(ECS::World& world);
+    // Queues the moved row `entity` with its subtree when it is a hierarchy node, and writes a flat-owned root.
+    void QueueMovedSubtree(ECS::EntityHandle entity);
+    bool IsDrawnByTheBlend(ECS::EntityHandle entity) const;
 
     // Propagates each root's subtree (the subtrees must be disjoint), on the job system when there are
     // enough of them, then emits the rewritten entities to the dirty feed and stamps their write grants
@@ -160,19 +198,23 @@ private:
     void PropagateRootChunk(std::span<const size_t> roots, size_t begin, size_t end, size_t chunk);
 
     bool m_ForceSerial = false; // test seam only; path selection is data-driven
+    bool m_ResolvingMovedRoots = false;
+    bool m_LatePhysicsActive = false;
+    const ECS::World* m_LateWorld = nullptr;
     // Where TransformHierarchyLateSystem finds this system; null when nothing schedules a late pass.
     std::shared_ptr<TransformHierarchySlot> m_Slot;
+    // The world's step pose table, or null; m_DrawnByBlend is it while it has moved rows. Set at the start
+    // of each pass.
+    const StepPoseTable* m_StepPoses = nullptr;
+    const StepPoseTable* m_DrawnByBlend = nullptr;
     size_t m_LastFlatCount = 0; // entities processed by the last flat pass (profiling)
     size_t m_LastLateReadCount = 0;
+    size_t m_LastTestedNodeCount = 0;
     size_t m_LastPropagatedNodeCount = 0;
     size_t m_TopologyBuildCount = 0;
 
-    // Change-filter consumer state (ECS/ChangeFilter.h; the S0-proven gate,
-    // now on the real per-(chunk x column) mechanism). Active only when
-    // GE_ECS_CHANGE_FILTER is not 0. All gates are entry-sampled (design
-    // M14) and paired with the world that produced them — thumbnail worlds
-    // construct their own instances, but the pairing is load-bearing if one
-    // instance ever serves two worlds.
+    // Change gates (ECS/ChangeFilter.h). Each is sampled at entry and belongs to one world: an
+    // instance that serves two worlds resets them.
     uint64 m_GateWorldId = 0;
 
     // Flat-path gate: Changed<Transform> chunk skip. Sound only while every
@@ -192,12 +234,17 @@ private:
     ECS::ChangeGate m_MovedRootGate;
     bool m_TransformGateValid = false;
     std::size_t m_TopologyStructuralVersion = 0;
+    // The rows with a Parent at the last rebuild, disabled rows included.
+    std::size_t m_ParentedRowCount = 0;
     bool m_TopologyValid = false;
     bool m_HasHierarchy = false;
 
     // Scratch buffers retained between frames to avoid per-frame heap allocations.
     // .clear() preserves capacity; after the first frame these never allocate.
     std::vector<Node> m_Nodes;
+    // The entities of the flat-owned roots, which are the last nodes of m_Nodes, in the same order.
+    std::vector<ECS::EntityHandle> m_FlatOwnedRoots;
+    std::vector<std::tuple<const Components::Transform*, const Components::WorldTransform*>> m_FlatOwnedRootReads;
     // Direct entity-index -> node lookup. Entity indices are bounded to 20
     // bits, so even a million-entity scene needs only ~4 MiB at uint32/node.
     // The stored handle is still verified to reject a recycled generation.
@@ -213,6 +260,8 @@ private:
     // one entity per such chunk), staged for one batched write-grant stamp.
     // Filled and drained inside a single pass.
     std::vector<ECS::EntityHandle> m_StampScratch;
+    // The flat-owned moved roots that PlaceMovedSubtreesAtTheirSteps wrote, for one stamp.
+    std::vector<ECS::EntityHandle> m_PlacedRootScratch;
     std::vector<uint8_t> m_TopologyState;
     // Hierarchy roots whose WorldTransform Version moved this frame (node indices), appended
     // under the mutex once per chunk that recorded any.

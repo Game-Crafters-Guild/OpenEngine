@@ -13,9 +13,10 @@ namespace GameEngine::Editor
 struct EditorGlobalPaths
 {
     // User-writable roots.
-    std::filesystem::path userDataRoot;  // <UserData>/GameEngine/Editor
-    std::filesystem::path userCacheRoot; // <UserCache>/GameEngine, or <userDataRoot>/Cache when isolated
-    std::filesystem::path userLogsRoot;  // <userDataRoot>/Logs
+    std::filesystem::path userDataRoot;   // <UserData>/GameEngine/Editor
+    std::filesystem::path userCacheRoot;  // <UserCache>/GameEngine, or <userDataRoot>/Cache when isolated
+    std::filesystem::path userLogsRoot;   // <userCacheRoot>/Logs: the folder of Editor-<pid>.log when no -logfile is given
+    std::filesystem::path crashDumpsRoot; // <userCacheRoot>/CrashDumps: the folder of the Editor's crash dumps on Windows
 
     // Editor assets: install-provided vs user-writable (seeded).
     std::filesystem::path installAssetsRoot; // ApplicationPaths::GetInstallAssetsRoot(): Editor.app Resources/Assets or <exe>/Assets

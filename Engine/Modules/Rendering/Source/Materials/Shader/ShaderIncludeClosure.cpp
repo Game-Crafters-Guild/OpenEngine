@@ -6,6 +6,7 @@
 #include "Logger/Logger.h"
 #include "Rendering/Materials/MaterialShaderIncludeRoots.h"
 #include "Types/Fnv1a.h"
+#include "Types/PathUtils.h"
 
 #include <string_view>
 
@@ -81,7 +82,7 @@ bool ReadShaderFileText(const std::filesystem::path& p, std::string& out, std::s
     if (ReadFileTextShared(p, out))
         return true;
     if (outError)
-        *outError = "Failed to open file: " + p.string();
+        *outError = "Failed to open file: " + PathToNativeUtf8(p);
     return false;
 }
 
@@ -98,7 +99,8 @@ void CollectFromOperands(const std::vector<std::string>& operands,
     ShaderSourceCache& cache = ShaderSourceCache::Get();
     for (const std::string& operand : operands)
     {
-        const ShaderSourceCache::ResolutionPtr resolved = cache.Resolve(requestingDir, roots, rootsSignature, operand);
+        const ShaderSourceCache::ResolutionPtr resolved =
+            cache.ResolveInclude(requestingDir, roots, rootsSignature, operand);
         if (!resolved)
             continue;
 
@@ -146,12 +148,18 @@ std::vector<std::filesystem::path> ResolveShaderIncludes(const std::filesystem::
     std::vector<std::filesystem::path> includes;
     for (const std::string& operand : ScanShaderIncludeDirectives(text))
     {
+        std::string refusal;
         const ShaderSourceCache::ResolutionPtr resolved =
-            cache.Resolve(source.parent_path(), roots, rootsSignature, operand);
+            cache.ResolveInclude(source.parent_path(), roots, rootsSignature, operand, &refusal);
+        if (!refusal.empty())
+        {
+            Logger::Log::Warning("ResolveShaderIncludes: '{}' names {}", PathToUtf8(source), refusal);
+            continue;
+        }
         if (!resolved)
         {
             Logger::Log::Debug("ResolveShaderIncludes: the #include '{}' of '{}' resolves to no file", operand,
-                               source.generic_string());
+                               PathToUtf8(source));
             continue;
         }
         includes.push_back(resolved->Candidate.lexically_normal());

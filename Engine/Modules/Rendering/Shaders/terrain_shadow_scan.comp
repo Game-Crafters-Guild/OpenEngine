@@ -1,0 +1,37 @@
+#version 460
+
+// Terrain shadow bake, first step: each tile's carry (terrain_shadow_bake_steps.glsl), which terrain_shadow_bake.comp
+// reads. One workgroup per line of up to 4096 samples (256 threads, runs of 16), scanned from the sun's side.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#include "Includes/terrain_shadow_bake_steps.glsl"
+
+layout(std430, set = 0, binding = 5) writeonly buffer TerrainShadowCarries
+{
+    vec4 uCarries[];
+};
+
+const uint kRunLength = 16u;
+const uint kRuns = 256u;
+
+void main()
+{
+    GE_TerrainShadowGrid g = BeginBake();
+    uint line = uint(uBake.x) + gl_WorkGroupID.x;
+    uint run = gl_LocalInvocationID.x;
+
+    // The run's highest caster seen from its first sample.
+    vec4 carry = GE_TerrainShadowCasterCarry(kGE_TerrainShadowNoCaster);
+    for (uint i = 0u; i < kRunLength; ++i)
+    {
+        float k = float(run * kRunLength + i);
+        vec4 caster = GE_TerrainShadowCasterCarry(GE_TerrainShadowCasterAndGround(g, k, float(line), false).x);
+        carry = GE_TerrainShadowHigherCarry(carry, GE_TerrainShadowCarryDownwind(g, caster, float(i), uBake.z));
+    }
+    carry = SuffixCarry(g, 0u, run, kRuns, kRunLength, carry);
+
+    const uint runsPerTile = kTileSamples / kRunLength;
+    if (run % runsPerTile == 0u)
+        uCarries[CarrySlot(line, run / runsPerTile)] = carry;
+}

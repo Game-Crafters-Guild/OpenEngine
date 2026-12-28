@@ -5,6 +5,7 @@
 #include <nlohmann/json.hpp>
 
 #include "Engine/Rendering/PostProcessSettings.h"
+#include "Mathematics/HalfFloat.h"
 #include "Rendering/Common/Utils.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
@@ -21,6 +22,7 @@
 #include <fstream>
 #include <map>
 #include <numeric>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <variant>
@@ -40,31 +42,102 @@ void Require(bool condition, const std::string& why)
     if (!condition) throw std::runtime_error(why);
 }
 
-// The inputs the shipped pipeline binds to black when they do not resolve or their gate is off:
-// the optional and gated inputs of each ForwardPlus.rendergraph pass that runs the shader.
-std::vector<std::string> InputsBoundBlack(const std::string& shader)
+// How the ForwardPlus.rendergraph passes that run a shader use it.
+struct ShippedUse
+{
+    bool Compute = false; // the passes dispatch it as a ComputeShader node
+    // The inputs bound to black when they do not resolve or their gate is off: the optional and gated inputs.
+    std::vector<std::string> InputsBoundBlack;
+};
+
+ShippedUse ReadShippedUse(const std::string& shader)
 {
     std::ifstream file(std::filesystem::path(GE_RENDERER_REPO_ROOT) / "Engine/Assets/RenderPipelines/ForwardPlus.rendergraph");
     Require(file.is_open(), "missing ForwardPlus.rendergraph");
     const auto graph = nlohmann::json::parse(file);
     const std::string package = "Shaders/" + shader + ".shaderpkg";
-    std::vector<std::string> names;
+    ShippedUse use;
     for (const auto& pass : graph.at("passes"))
     {
         if (pass.value("shaderPkg", std::string()) != package) continue;
+        use.Compute = pass.value("type", std::string()) == "ComputeShader";
         for (const auto& name : pass.value("optionalInputs", nlohmann::json::array()))
-            names.push_back(name.get<std::string>());
+            use.InputsBoundBlack.push_back(name.get<std::string>());
         const nlohmann::json gates = pass.value("inputGates", nlohmann::json::object());
         for (const auto& gate : gates.items())
-            names.push_back(gate.key());
+            use.InputsBoundBlack.push_back(gate.key());
     }
-    return names;
+    return use;
+}
+
+// A deterministic sequence in [0, 1) that is the same on every platform and standard library.
+class UnitSequence
+{
+public:
+    explicit UnitSequence(uint32_t seed) : m_State(seed) {}
+    float Next()
+    {
+        m_State = m_State * 1664525u + 1013904223u;
+        return float(m_State >> 8) / 16777216.0f;
+    }
+
+private:
+    uint32_t m_State;
+};
+
+// A fixed HDR scene for the bright pass: dark noise, texels around the threshold and knee, isolated
+// hot texels above the firefly clamp, small colored lights and a bright 3x3 block.
+std::vector<Pixel> BrightPassScene(uint32_t w, uint32_t h, uint32_t seed)
+{
+    UnitSequence random(seed);
+    std::vector<Pixel> pixels(w * h);
+    for (Pixel& px : pixels)
+    {
+        px = {random.Next() * 0.6f, random.Next() * 0.6f, random.Next() * 0.6f, 1.0f};
+        const float pick = random.Next();
+        if (pick < 0.08f)
+        {
+            const float v = 0.8f + random.Next() * 0.6f;
+            px = {v, v * random.Next(), v * random.Next(), 1.0f};
+        }
+        else if (pick < 0.11f)
+        {
+            const float v = 50.0f + random.Next() * 6000.0f;
+            px = {v * random.Next(), v, v * random.Next(), 1.0f};
+        }
+    }
+    for (uint32_t y = 4; y < 7; ++y)
+        for (uint32_t x = 5; x < 8; ++x)
+            pixels[y * w + x] = {40.0f, 30.0f, 10.0f, 1.0f};
+    return pixels;
+}
+
+// Each channel of each texel in [offset, offset + scale).
+std::vector<Pixel> UniformNoise(uint32_t w, uint32_t h, uint32_t seed, float scale, float offset)
+{
+    UnitSequence random(seed);
+    std::vector<Pixel> pixels(w * h);
+    for (Pixel& px : pixels)
+        for (float& channel : px)
+            channel = random.Next() * scale + offset;
+    return pixels;
+}
+
+// A reverse-Z depth with about half the texels at the background depth 0, where the depth veil is full.
+// The other texels are in (0, 1), where the fixture's view makes the veil zero.
+std::vector<Pixel> DepthWithBackground(uint32_t w, uint32_t h, uint32_t seed)
+{
+    std::vector<Pixel> pixels = UniformNoise(w, h, seed, 1.0f, 0.0f);
+    for (Pixel& px : pixels)
+        px[0] = px[1] < 0.5f ? 0.0f : std::max(px[0], 1e-3f);
+    return pixels;
 }
 
 struct Image
 {
     TextureHandle Handle{};
     uint32_t Width = 0, Height = 0;
+    TextureFormat Format = TextureFormat::R32G32B32A32_FLOAT;
 };
 
 class BloomRendering : public ::testing::Test
@@ -110,7 +183,8 @@ protected:
         if (!m_Device) return;
         m_Device->WaitForIdle();
         for (auto image : m_Images) m_Device->DestroyTexture(image.Handle);
-        for (auto& [name, pipeline] : m_Pipelines) m_Device->DestroyPipeline(pipeline.Handle);
+        for (auto& [name, pipeline] : m_Pipelines)
+            if (!pipeline.Use.Compute) m_Device->DestroyPipeline(pipeline.Handle); // the device owns cached compute pipelines
         if (m_Sampler.IsValid()) m_Device->DestroySampler(m_Sampler);
         if (m_View.IsValid()) m_Device->DestroyBuffer(m_View);
         if (m_Exposure.IsValid()) m_Device->DestroyBuffer(m_Exposure);
@@ -124,16 +198,20 @@ protected:
         m_Device->UpdateBuffer(m_Exposure, 0, sizeof(bytes), bytes.data());
     }
 
-    Image Allocate(uint32_t w, uint32_t h)
+    // An RGBA32F render target, or with `storage` an RGBA16F storage image: the format of BloomA,
+    // which the compute passes write.
+    Image Allocate(uint32_t w, uint32_t h, bool storage = false)
     {
+        const TextureFormat format = storage ? TextureFormat::R16G16B16A16_FLOAT : TextureFormat::R32G32B32A32_FLOAT;
         TextureDesc td{};
         td.width = w; td.height = h; td.depth = 1;
         td.mipLevels = td.arrayLayers = td.sampleCount = 1;
-        td.format = static_cast<uint32_t>(TextureFormat::R32G32B32A32_FLOAT);
-        td.usage = static_cast<uint32_t>(TextureUsage::ShaderResource | TextureUsage::RenderTarget |
+        td.format = static_cast<uint32_t>(format);
+        td.usage = static_cast<uint32_t>(TextureUsage::ShaderResource |
+                                         (storage ? TextureUsage::UnorderedAccess : TextureUsage::RenderTarget) |
                                          TextureUsage::TransferSrc | TextureUsage::TransferDst);
         td.debugName = "BloomTests.Image";
-        Image image{m_Device->CreateTexture(td), w, h};
+        Image image{m_Device->CreateTexture(td), w, h, format};
         Require(image.Handle.IsValid(), "HDR image allocation failed");
         m_Images.push_back(image);
         return image;
@@ -166,16 +244,40 @@ protected:
     struct Pipeline
     {
         PipelineHandle Handle{};
-        PipelineDesc Desc{};
+        DescriptorSetLayoutDesc Layout{};
         ShaderMeta Meta{};
-        std::vector<std::string> InputsBoundBlack;
+        ShippedUse Use;
     };
+
+    void LoadCompute(const std::string& shader, Pipeline& p)
+    {
+        auto cs = Utils::LoadShaderFile((shader + ".comp.spv").c_str());
+        Require(!cs.empty(), "missing production shader: " + shader);
+        StageReflectionResult rcs{};
+        Require(ReflectSpirv(ShaderStageKind::Compute, reinterpret_cast<const uint32_t*>(cs.data()),
+                             cs.size() / 4, ReflectionOptions{}, rcs, nullptr), "compute reflection failed: " + shader);
+        p.Meta = MergeStages({rcs});
+        ComputePipelineDesc desc{};
+        desc.ComputeShader = std::make_shared<const std::vector<uint8_t>>(std::move(cs));
+        std::string why;
+        Require(MaterialBuilder::BuildComputePipelineDescFromMeta(*m_Device, p.Meta, desc,
+            MaterialBuilder::MergeMode::Auto, MaterialBuilder::PushConstantPolicy{},
+            [&p](uint32_t set, DescriptorSetLayoutDesc& layout) { if (set == 0) p.Layout = layout; }, &why), why);
+        p.Handle = m_Device->GetOrCreateComputePipeline(m_Device->InternComputePipeline(std::move(desc)));
+    }
 
     Pipeline& GetPipeline(const std::string& shader)
     {
         auto [it, added] = m_Pipelines.try_emplace(shader);
         if (!added) return it->second;
         auto& p = it->second;
+        p.Use = ReadShippedUse(shader);
+        if (p.Use.Compute)
+        {
+            LoadCompute(shader, p);
+            Require(p.Handle.IsValid(), "pipeline creation failed: " + shader);
+            return p;
+        }
         auto vs = Utils::LoadShaderFile("fullscreen_noinput.vert.spv");
         auto fs = Utils::LoadShaderFile((shader + ".frag.spv").c_str());
         Require(!vs.empty() && !fs.empty(), "missing production shader: " + shader);
@@ -186,18 +288,52 @@ protected:
         Require(ReflectSpirv(ShaderStageKind::Fragment, reinterpret_cast<const uint32_t*>(fs.data()),
                             fs.size() / 4, opts, rfs, nullptr), "fragment reflection failed: " + shader);
         p.Meta = MergeStages({rvs, rfs});
-        p.InputsBoundBlack = InputsBoundBlack(shader);
-        p.Desc.type = PipelineType::Graphics;
-        p.Desc.vertexShader = vs;
-        p.Desc.pixelShader = fs;
+        PipelineDesc desc{};
+        desc.type = PipelineType::Graphics;
+        desc.vertexShader = vs;
+        desc.pixelShader = fs;
         MaterialBuilder::FormatsHint formats{};
         formats.ColorFormats = {static_cast<uint32_t>(TextureFormat::R32G32B32A32_FLOAT)};
         std::string why;
-        Require(MaterialBuilder::BuildPipelineDescFromMeta(p.Meta, p.Desc, formats,
+        Require(MaterialBuilder::BuildPipelineDescFromMeta(p.Meta, desc, formats,
             MaterialBuilder::MergeMode::Auto, MaterialBuilder::PushConstantPolicy{}, &why), why);
-        p.Handle = m_Device->CreatePipeline(p.Desc);
+        p.Layout = desc.descriptorSetLayouts[0];
+        p.Handle = m_Device->CreatePipeline(desc);
         Require(p.Handle.IsValid(), "pipeline creation failed: " + shader);
         return p;
+    }
+
+    // A fullscreen triangle into `image`, which is in the render-target state.
+    static void Draw(CommandList& cl, const Pipeline& p, DescriptorSetHandle ds, const std::vector<uint8_t>& push,
+                     Image image)
+    {
+        RenderPassDesc rp{};
+        rp.colorTargets[0] = image.Handle;
+        rp.colorTargetCount = 1;
+        rp.clearColor[0] = true;
+        rp.colorStoreOp[0] = RenderPassDesc::StoreOp::Store;
+        cl.BeginRenderPass(rp);
+        cl.SetViewport(0.0f, 0.0f, static_cast<float>(image.Width), static_cast<float>(image.Height));
+        cl.SetScissor(0, 0, image.Width, image.Height);
+        cl.SetPipeline(p.Handle);
+        cl.BindDescriptorSet(0, ds, p.Handle);
+        cl.SetPushConstantsById(p.Meta.PushConstants[0].Id, push.data(), push.size(), 0);
+        cl.Draw(3, 1);
+        cl.EndRenderPass();
+    }
+
+    // One invocation per output texel, in the shader's reflected workgroups, as the shipped pass dispatches.
+    static void Dispatch(CommandList& cl, const Pipeline& p, DescriptorSetHandle ds, const std::vector<uint8_t>& push,
+                         uint32_t w, uint32_t h)
+    {
+        const auto stage = p.Meta.Stages.find("cs");
+        Require(stage != p.Meta.Stages.end() && stage->second.ComputeLocalSize.has_value(),
+                "compute shader without a workgroup size");
+        const auto group = *stage->second.ComputeLocalSize;
+        cl.SetPipeline(p.Handle);
+        cl.BindDescriptorSet(0, ds, p.Handle);
+        cl.SetPushConstantsById(p.Meta.PushConstants[0].Id, push.data(), push.size(), 0);
+        cl.Dispatch((w + group.X - 1) / group.X, (h + group.Y - 1) / group.Y, 1);
     }
 
     Image Render(const std::string& shader, uint32_t w, uint32_t h,
@@ -206,8 +342,10 @@ protected:
         auto& p = GetPipeline(shader);
         Require(p.Meta.Sets.size() == 1 && p.Meta.Sets[0].Set == 0, "unexpected bloom descriptor sets");
         Require(p.Meta.PushConstants.size() == 1, "missing bloom push constants");
+        const bool compute = p.Use.Compute;
+        auto image = Allocate(w, h, compute);
         DescriptorSetDesc sd{};
-        sd.layout = p.Desc.descriptorSetLayouts[0];
+        sd.layout = p.Layout;
         sd.transient = false;
         auto ds = m_Device->CreateDescriptorSet(sd);
         Require(ds.IsValid(), "descriptor allocation failed");
@@ -216,11 +354,14 @@ protected:
             if (binding.Type == ShaderMetaBindingType::kCombinedImageSampler)
             {
                 auto it = inputs.find(binding.Name);
-                const bool boundBlack = std::ranges::find(p.InputsBoundBlack, binding.Name) != p.InputsBoundBlack.end();
+                const auto& black = p.Use.InputsBoundBlack;
+                const bool boundBlack = std::ranges::find(black, binding.Name) != black.end();
                 Require(it != inputs.end() || boundBlack, "missing input " + binding.Name);
                 auto handle = it == inputs.end() ? m_Depth.Handle : it->second.Handle;
                 m_Device->UpdateCombinedImageSamplerBinding(ds, binding.Binding, handle, m_Sampler);
             }
+            else if (binding.Type == ShaderMetaBindingType::kStorageImage && compute)
+                m_Device->UpdateStorageImageBinding(ds, binding.Binding, image.Handle);
             else if (binding.Type == ShaderMetaBindingType::kStorageBuffer)
                 m_Device->UpdateStorageBufferBinding(ds, binding.Binding, m_Exposure, 0, 16);
             else if (binding.Type == ShaderMetaBindingType::kUniformBuffer)
@@ -256,15 +397,10 @@ protected:
             std::visit([&](auto v) { std::memcpy(bytes.data() + member.Offset, &v, 4); }, *value);
         }
         Require(seen == overrides.size(), "an override was absent from " + shader + " reflection");
-        auto image = Allocate(w, h);
         auto cl = m_Device->CreateCommandList(IDevice::QueueType::Graphics);
         cl->Begin();
-        cl->Barrier(ResourceBarrier::CreateTextureBarrier(image.Handle, ResourceState::Undefined, ResourceState::RenderTarget));
-        RenderPassDesc rp{};
-        rp.colorTargets[0] = image.Handle;
-        rp.colorTargetCount = 1;
-        rp.clearColor[0] = true;
-        rp.colorStoreOp[0] = RenderPassDesc::StoreOp::Store;
+        const ResourceState written = compute ? ResourceState::UnorderedAccess : ResourceState::RenderTarget;
+        cl->Barrier(ResourceBarrier::CreateTextureBarrier(image.Handle, ResourceState::Undefined, written));
         auto* queries = m_TimingEnabled ? m_Device->GetQueryPool() : nullptr;
         uint32_t start = ~0u, finish = ~0u;
         if (m_TimingEnabled)
@@ -275,15 +411,11 @@ protected:
             queries->ResetQueries(cl.get());
             start = queries->WriteTimestamp(cl.get(), TimestampPoint::SpanBegin);
         }
-        cl->BeginRenderPass(rp);
-        cl->SetViewport(0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h));
-        cl->SetScissor(0, 0, w, h);
-        cl->SetPipeline(p.Handle);
-        cl->BindDescriptorSet(0, ds, p.Handle);
-        cl->SetPushConstantsById(0, bytes.data(), bytes.size(), 0);
-        cl->Draw(3, 1);
-        cl->EndRenderPass();
-        cl->Barrier(ResourceBarrier::CreateTextureBarrier(image.Handle, ResourceState::RenderTarget, ResourceState::ShaderResource));
+        if (compute)
+            Dispatch(*cl, p, ds, bytes, w, h);
+        else
+            Draw(*cl, p, ds, bytes, image);
+        cl->Barrier(ResourceBarrier::CreateTextureBarrier(image.Handle, written, ResourceState::ShaderResource));
         if (queries) finish = queries->WriteTimestamp(cl.get(), TimestampPoint::SpanEnd);
         cl->End();
         m_Device->ExecuteCommandLists({cl.get()});
@@ -301,7 +433,9 @@ protected:
 
     std::vector<Pixel> Read(Image image)
     {
-        const size_t size = image.Width * image.Height * sizeof(Pixel);
+        const bool half = image.Format == TextureFormat::R16G16B16A16_FLOAT;
+        const size_t texelBytes = half ? 4 * sizeof(uint16_t) : sizeof(Pixel);
+        const size_t size = image.Width * image.Height * texelBytes;
         auto rb = m_Device->CreateReadbackBuffer(size, "BloomTests.Readback");
         Require(rb.IsValid(), "readback allocation failed");
         auto cl = m_Device->CreateCommandList(IDevice::QueueType::Graphics);
@@ -315,7 +449,15 @@ protected:
         auto* data = m_Device->MapBuffer(rb);
         Require(data != nullptr, "readback map failed");
         std::vector<Pixel> pixels(image.Width * image.Height);
-        std::memcpy(pixels.data(), data, size);
+        if (half)
+        {
+            std::vector<uint16_t> halves(pixels.size() * 4);
+            std::memcpy(halves.data(), data, size);
+            for (size_t i = 0; i < halves.size(); ++i)
+                pixels[i / 4][i % 4] = GameEngine::Mathematics::HalfToFloat(halves[i]);
+        }
+        else
+            std::memcpy(pixels.data(), data, size);
         m_Device->UnmapBuffer(rb);
         m_Device->DestroyBuffer(rb);
         for (const auto& px : pixels)
@@ -323,12 +465,19 @@ protected:
         return pixels;
     }
 
+    // The bright pass at half the extent of inputs' uHDR, as the shipped pipeline sizes BloomA.
+    Image BrightPass(const std::map<std::string, Image>& inputs, const Params& overrides)
+    {
+        const Image& scene = inputs.at("uHDR");
+        return Render("bloom_threshold", std::max(scene.Width / 2, 1u), std::max(scene.Height / 2, 1u), inputs,
+                      overrides);
+    }
+
     Image Prefilter(Image scene, int mode, const Params& overrides = {})
     {
         Params p = overrides;
         p["thresholdFree"] = int32_t(mode == 2);
-        return Render("bloom_threshold", std::max(scene.Width / 2, 1u), std::max(scene.Height / 2, 1u),
-                      {{"uHDR", scene}, {"uDepth", m_Depth}}, p);
+        return BrightPass({{"uHDR", scene}, {"uDepth", m_Depth}}, p);
     }
 
     std::vector<Image> Pyramid(Image source, int count)
@@ -524,10 +673,11 @@ TEST_F(BloomRendering, ScatteringPreservesUniformSceneAcrossExposureAndAmount)
             {
                 auto result = Read(Render("bloom_combine", 64, 32, {{"uHDR", scene}, {"uBloom", bloom}, {"uScattering", bloom}},
                     {{"bloomScatteringAmount", amount}, {"intensity", 0.0f}}));
+                // The first octave is RGBA16F, as ScatteringA is: half precision bounds the error.
                 float worst = 0.0f;
                 for (const auto& pixel : result)
                     for (int c = 0; c < 3; ++c)
-                        worst = std::max(worst, std::abs(pixel[c] - color[c]) / std::max(1e-5f, color[c] * 2e-5f));
+                        worst = std::max(worst, std::abs(pixel[c] - color[c]) / std::max(1e-5f, color[c] * 1e-3f));
                 EXPECT_LE(worst, 1.0f) << "brightness " << brightness << ", exposure " << exposure << ", amount " << amount;
             }
         }
@@ -792,6 +942,91 @@ TEST_F(BloomRendering, WidePrefilterDoesNotEraseIsolatedThresholdedLights)
     EXPECT_GT(Energy(result, 1), 2.9)
         << "a bright emitter must survive even when its filtered peak falls below threshold";
     EXPECT_NEAR(Energy(result, 2) / Energy(result, 1), 0.25, 1e-5);
+}
+
+// The bright pass matches Fixtures/BloomBrightPassRecorded.txt per texel within RGBA16F precision at
+// even extents, and its depth veil per texel and energy per channel at an odd extent. The scenes hold
+// threshold and knee texels, fireflies, isolated outliers, small colored lights, a sample delta and a veil.
+TEST_F(BloomRendering, BrightPassGivesTheRecordedTexels)
+{
+    struct Case
+    {
+        const char* Name;
+        uint32_t Width, Height;
+        Params Overrides;
+        float AutoExposure;
+    };
+    const Params veil{{"bloomDepthVeilEnabled", int32_t(1)}, {"bloomDepthVeilIntensity", 2.0f},
+                      {"bloomDepthVeilStart", 0.0f}, {"bloomDepthVeilEnd", 15.0f}};
+    const std::vector<Case> cases{
+        {"threshold-even", 24, 12, veil, 1.0f},
+        {"threshold-odd", 641, 9, veil, 1.0f},
+        {"scattering-even", 24, 12, {{"thresholdFree", int32_t(1)}}, 1.0f},
+        {"single-tap-even", 24, 12, {{"bloomAntiFlicker", int32_t(0)}}, 1.0f},
+        {"exposed-knee-even", 24, 12,
+         {{"threshold", 2.0f}, {"knee", 0.5f}, {"useAutoExposure", int32_t(1)}, {"bloomDepthVeilEnabled", int32_t(1)},
+          {"bloomDepthVeilIntensity", 2.0f}, {"bloomDepthVeilStart", 0.0f}, {"bloomDepthVeilEnd", 15.0f}},
+         8.0f},
+    };
+
+    std::ifstream recordedFile(std::filesystem::path(GE_RENDERER_REPO_ROOT) /
+                               "Engine/Tests/Fixtures/BloomBrightPassRecorded.txt");
+    ASSERT_TRUE(recordedFile.is_open()) << "missing Fixtures/BloomBrightPassRecorded.txt";
+    std::map<std::string, Pixel> recorded;
+    for (std::string line; std::getline(recordedFile, line);)
+    {
+        if (line.empty() || line[0] == '#')
+            continue;
+        std::istringstream fields(line);
+        std::string name;
+        uint32_t x = 0, y = 0;
+        Pixel px{};
+        fields >> name >> x >> y >> px[0] >> px[1] >> px[2] >> px[3];
+        recorded[name + " " + std::to_string(x) + " " + std::to_string(y)] = px;
+    }
+
+    size_t compared = 0;
+    for (const Case& c : cases)
+    {
+        SetExposure(c.AutoExposure);
+        const auto scene = Upload(c.Width, c.Height, BrightPassScene(c.Width, c.Height, 7));
+        const auto delta = Upload(c.Width, c.Height, UniformNoise(c.Width, c.Height, 11, 0.6f, -0.3f));
+        // The depth has the output's extent: each output texel reads one depth texel, the same for the
+        // test's linear sampler and the pipeline's point sampler.
+        const uint32_t outputWidth = c.Width / 2, outputHeight = c.Height / 2;
+        const auto depth = Upload(outputWidth, outputHeight, DepthWithBackground(outputWidth, outputHeight, 13));
+        const auto output = BrightPass({{"uHDR", scene}, {"uSampleDelta", delta}, {"uDepth", depth}}, c.Overrides);
+        const auto texels = Read(output);
+        // At an odd extent a shared sample lies up to 2 / (output width) input texels from where the
+        // fragment pass read it. Next to a hot texel that moves bright-pass energy between neighbours,
+        // so the rgb of an odd extent is compared as a sum per channel.
+        const bool even = c.Width % 2 == 0 && c.Height % 2 == 0;
+        std::array<double, 3> sum{}, wantSum{};
+        for (uint32_t y = 0; y < output.Height; ++y)
+            for (uint32_t x = 0; x < output.Width; ++x)
+            {
+                const std::string key = std::string(c.Name) + " " + std::to_string(x) + " " + std::to_string(y);
+                const auto it = recorded.find(key);
+                ASSERT_NE(it, recorded.end()) << "no recorded texel " << key;
+                const Pixel& texel = texels[y * output.Width + x];
+                for (int channel = 0; channel < 4; ++channel)
+                {
+                    const float want = it->second[channel];
+                    if (channel < 3)
+                    {
+                        sum[channel] += texel[channel];
+                        wantSum[channel] += want;
+                    }
+                    if (even || channel == 3)
+                        EXPECT_NEAR(texel[channel], want, std::abs(want) * 2e-3f + 1e-4f) << key << " channel " << channel;
+                }
+                ++compared;
+            }
+        for (int channel = 0; channel < 3; ++channel)
+            EXPECT_NEAR(sum[channel], wantSum[channel], wantSum[channel] * (even ? 2e-3 : 5e-2))
+                << c.Name << " channel " << channel;
+    }
+    EXPECT_EQ(compared, recorded.size()) << "every recorded texel is compared";
 }
 
 TEST_F(BloomRendering, RequiredInputLeftOutIsRefused)

@@ -22,23 +22,26 @@ The `AmbientOcclusion` node accepts these render-graph settings:
 
 | Quality | Sweep / history resolution | Slices | Steps per side | Depth taps per pixel |
 |---|---|---|---|---|
+| `low` | Quarter width and height | 5 | 3 | 30 |
 | `medium` (default) | Half width and height | 5 | 3 | 30 |
 | `high` | Full | 5 | 3 | 30 |
 | `ultra` | Full | 8 | 3 | 48 |
 
-:::tip[A preset changes noise, never the amount of occlusion]
+:::tip[Presets buy resolution and slices, not more radial taps]
 
-Steps per side is the same for every preset and is not a field of the preset table. The sweep marks the sectors its taps land in, so its horizon is a maximum over samples: occlusion rises with the tap count and does not converge. Measured on the GPU over three synthetic fixtures, three / four / six / twelve / twenty-four taps gave 0.027 / 0.033 / 0.046 / 0.064 / 0.077 mean occlusion on the same frame. A preset that raised the tap count would darken every frame and silently retune every AmbientOcclusion volume. Resolution and slice count are neutral in amount (within 10 % and 1.5 % respectively) and are therefore what the presets buy: Medium to High is sharpness, High to Ultra is less slice banding. `GtaoComputeTest.PresetsAgreeOnOcclusionAmount` holds the three presets to 10 % of each other on the GPU, and the tap count lives in `kGtaoSweepSteps`.
-
-:::
-
-:::caution[There is no `low` preset]
-
-A fixed per-frame cost (prepare, the depth mip chain, the denoiser, and the temporal pass, about 0.105 ms of the Medium chain on an RTX 5080 at 3067×900) dominates below Medium, so a 3-slice preset measured 13 % cheaper for 40 % fewer taps. A cheaper tier has to remove passes, not taps. Until one does, Medium is the floor.
+Steps per side is the same for every preset and is not a field of the preset table. The sweep marks the sectors its taps land in, so its horizon is a maximum over samples: occlusion rises with the tap count and does not converge. Measured on the GPU over three synthetic fixtures, three / four / six / twelve / twenty-four taps gave 0.027 / 0.033 / 0.046 / 0.064 / 0.077 mean occlusion on the same frame. A preset that raised the tap count would darken every frame and silently retune every AmbientOcclusion volume. `medium`, `high`, and `ultra` agree on mean occlusion within 10 % (resolution) and 1.5 % (slice count), so `medium` to `high` buys sharpness and `high` to `ultra` reduces slice banding. `low` runs the sweep and history at quarter width and height to cut VRAM further; the coarser 4×4 footprint trades sharpness and small-feature accuracy for memory. In captures against `medium`, `low` showed 3.5 % to 7.8 % less occlusion on near walls and contact corners, 11 % more on rows of thin posts about 90 m away, and 33 % less on such posts about 170 m away, where the occlusion is faint. `GtaoComputeTest.PresetsAgreeOnOcclusionAmount` holds `medium`, `high`, and `ultra` within 10 % of each other and `low` within 25 % of `medium` on the GPU, and the tap count lives in `kGtaoSweepSteps`.
 
 :::
 
-Radius, thickness, and intensity remain Post Process Volume properties. Invalid quality names fail node initialization. With `temporal: true`, the occlusion pass rotates its noise through eight phases (a different sampling pattern each frame) and the history keeps a running mean of up to 64 frames, so at a still camera the occlusion settles to the average of the phases instead of cycling through them. Camera motion shortens the mean. So does a history that differs from the current frame by more than its noise, or that stays on one side of it for four frames in a row: occlusion that a moving object leaves behind or brings with it fades out or in within about a quarter of a second. With `temporal: false`, the noise phase is fixed and no history pass or resources are allocated. AO intensity zero disables the node and invalidates its history.
+Radius, thickness, and intensity remain Post Process Volume properties. Invalid quality names fail node initialization. With `temporal: true`, the occlusion pass rotates its noise through eight phases (a different sampling pattern each frame) and the history keeps a running mean of up to 64 frames, so at a still camera the occlusion settles toward the average of the phases across smooth surfaces instead of cycling through them; isolated high-contrast depth-edge pixels can still vary between phases on a still camera. Camera motion shortens the mean. So does a history that differs from the current frame by more than its noise, or that stays on one side of it for four frames in a row: occlusion that a moving object leaves behind or brings with it fades out or in within about a quarter of a second. With `temporal: false`, the noise phase is fixed and no history pass or resources are allocated.
+
+Ambient occlusion acts where a Post Process Volume carries an `AmbientOcclusionEffect` component. A new scene (**File > New Scene**) and the **Blank** and **Basic 3D** project templates put one at its defaults (Intensity 1.0, Radius 1.5 m, Thickness 1.0 m) on their global **Post Process Volume**. To turn it off, click the dot on its section header in the volume's Inspector, or remove the component from the volume.
+
+An enabled DDGI volume turns on screen-space ambient occlusion with tight contact defaults (Intensity 1.0, Radius 0.6 m, and Thickness 0.15 m) for every view of that world when the pipeline includes an `AmbientOcclusion` node. The DDGI volume has no switch of its own to change or turn off this occlusion. A volume that carries an Ambient Occlusion effect, as the global volume of a new scene does, replaces these values with its own; set its Radius to 0.6 m and Thickness to 0.15 m to keep the contact look.
+
+To adjust the defaults or turn ambient occlusion off, add an `AmbientOcclusionEffect` component to a Post Process Volume. A new Ambient Occlusion effect starts at Radius 1.5 m and Thickness 1.0 m; set Radius to 0.6 m and Thickness to 0.15 m to keep the tight contact look. Switching the effect off with the dot on its section header, or setting **Intensity** to 0, turns screen-space ambient occlusion off inside the volume and fades it out smoothly across the volume's transition zone.
+
+At the default `medium` preset with `temporal: true`, an active Ambient Occlusion effect (a new scene has one) or an enabled DDGI volume runs ambient occlusion per view each frame and uses about 22.41 MiB of persistent VRAM per view at 1920×1080 (see the Cost section below; note that the GPU-time table predates the corner-aware depth reads and the half-resolution depth chain).
 
 :::caution[Existing volumes may need their Intensity re-tuned]
 
@@ -48,9 +51,17 @@ This estimator puts occlusion on contact geometry rather than spreading a tint o
 
 The Inspector has no control for quality or temporal accumulation. Edit the `quality` and `temporal` fields on the `AmbientOcclusion` node in the rendergraph asset used by your camera's pipeline, using the values above. Edit the source asset, not a staged build copy.
 
+## The player's limit
+
+The `ambientOcclusionLimit` row of the [player settings](../scripting/player-settings.mdx) is the most that a view may use. Low and Medium draw with the preset of the same name where the node asks for a higher one. High is the default and no limit, so `ultra` stays `ultra`. Off draws no ambient occlusion, also where an enabled DDGI volume turns it on. The limit never raises the node's quality, and it changes no Radius, Thickness or Intensity. A change takes effect in the next frame. The history starts again at a new quality, so the occlusion settles over the next frames. A game that started with Off has no pipelines for it yet: it builds up to six of them, once, when the occlusion is turned on. A graph that asks for `high` or `ultra` has no upsample pipeline until a limit first lowers it: it builds that one then, and the frame waits for it.
+
+With a limit of Off nothing publishes `View.GTAO`, as where no volume asks for the occlusion. A `FullscreenShader` or `ComputeShader` pass of the project that reads it is then skipped, unless the pass names that input in [`optionalInputs`](customizable-render-pipeline.mdx): it then reads the engine's black texture, whose alpha of 1 means no occlusion.
+
 ## Limits
 
 GTAO runs before object motion vectors are available. Reprojection therefore handles camera motion. Conservative rejection limits stale occlusion on moving objects but does not provide object-motion reprojection. The temporal toggle is useful when evaluating rapidly moving or deforming geometry. Letterboxed subrect views use the unoccluded fallback because their depth UV mapping differs.
+
+Occlusion fades out where the Radius covers fewer than 4 pixels on screen and is off below 1.5 pixels (at 1920×1080 and the default 60° vertical field of view, about 140 m to 375 m for a 0.6 m Radius, and about 350 m to 935 m for the component's default 1.5 m), so the distance at which it fades grows with the resolution.
 
 On the web (WebGPU), an adapter without the `float32-filterable` feature leaves the effect inactive, and the log says so once.
 
@@ -58,23 +69,24 @@ On the web (WebGPU), an adapter without the `float32-filterable` feature leaves 
 
 ### Persistent VRAM per view
 
-Figures at 1920×1080, bytes per texel × texels; the previous single-pass node kept one full-res RGBA16F output (16.6 MB).
+Figures at 1920×1080 (bytes per texel × texels, in MiB).
 
-| Resource | Format | Medium | High / Ultra |
-|---|---|---|---|
-| Depth mip chain (6 levels) | R32F, full res | 11.1 MB | 11.1 MB |
-| Published output | RGBA16F, full res | 16.6 MB | — (history is the output) |
-| AO history × 2 | RGBA16F, sweep res | 8.3 MB | 33.2 MB |
-| Surface history × 2 | RG32F, sweep res | 8.3 MB | 33.2 MB |
-| **Total** |  | **44.2 MB** (2.7×) | **77.5 MB** (4.7×) |
+| Resource | Format | Low | Medium | High / Ultra |
+|---|---|---|---|---|
+| Depth mip chain (5 levels, half to 1/32 res) | R32F, half res | 2.63 MiB | 2.63 MiB | 2.63 MiB |
+| Published output | RGBA8, full res | 7.91 MiB | 7.91 MiB | — (history is the output) |
+| AO history × 2 | RGBA8, sweep res | 0.99 MiB | 3.96 MiB | 15.82 MiB |
+| Surface history × 2 | RG32F, sweep res | 1.98 MiB | 7.91 MiB | 31.64 MiB |
+| **Total** |  | **13.51 MiB** | **22.41 MiB** | **50.09 MiB** |
 
 ### GPU time
 
-Release, RTX 5080, 3067×900 viewport, Biggles Lanscape.scene, whole GTAO chain per frame. The control is the previous single-pass node (same scene, same build configuration).
+Release, RTX 5080, 3067×900 viewport, Biggles Lanscape.scene, whole GTAO chain per frame. The control is the previous single-pass node (same scene, same build configuration). Note: this table predates the corner-aware depth reads and the half-resolution depth chain.
 
 | Preset | Chain (ms) | vs control |
 |---|---|---|
 | Control (previous node) | 0.061 | 1.0× |
+| Low | not measured | — |
 | Medium (default) | 0.149 | 2.4× |
 | High | 0.241 | 4.0× |
 | Ultra | 0.341 | 5.6× |

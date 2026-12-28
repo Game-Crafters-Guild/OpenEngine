@@ -23,6 +23,8 @@ namespace Rendering
 //   GE_VK_FORCE_DEVICE_LOST=<N1,N2,...>  same, but re-arm at each later (increasing)
 //                                        frame after recovery — repeat-loss / re-entry
 //   GE_VK_FORCE_DEVICE_LOST=submit:<N>   classify the Nth graphics submit as lost
+//   GE_VK_FORCE_DEVICE_LOST=idle:<N>     classify the first global idle wait (WaitForIdle,
+//                                        Shutdown) at or after BeginFrame #N as lost
 //   GE_VK_FORCE_BEGINFRAME_TIMEOUT=<N>   synthesize one BeginFrame fence timeout
 //                                        on frame #N — exercises the Hung path on
 //                                        any platform, including Windows where the
@@ -45,6 +47,10 @@ namespace Rendering
 //   GE_VK_FORCE_ACQUIRE_TIMEOUT=<N>      the Nth swapchain acquire returns VK_TIMEOUT
 //                                        without the driver call, so BeginFrame skips
 //                                        that one frame as after a real timeout.
+//   GE_VK_FORCE_ZERO_SURFACE_SIZE=<N>    while the swapchain has not followed a VSync
+//                                        change, the first N reads of the surface size
+//                                        give 0x0, as for a minimized window. Another
+//                                        recreation does not use them up.
 //   GE_VK_FORCE_IMAGE_VIEW_FAILURE=<name>  fail the image view create of every
 //                                        texture whose debug name is <name>.
 //   GE_VK_FORCE_SWAPCHAIN_CREATE_FAILURE=<N>  with N > 0, fail every swapchain create, in the
@@ -62,7 +68,8 @@ struct VulkanFaultInjection
     {
         None,
         AtFrame,
-        AtSubmit
+        AtSubmit,
+        AtIdleWait
     };
 
     LostMode lostMode = LostMode::None;
@@ -86,6 +93,8 @@ struct VulkanFaultInjection
     bool acquireSuboptimalAlsoPresent = true;
     // GE_VK_FORCE_ACQUIRE_TIMEOUT: 0 = off; otherwise the 1-based acquire ordinal that times out.
     uint64_t acquireTimeoutAt = 0;
+    // GE_VK_FORCE_ZERO_SURFACE_SIZE: 0 = off; otherwise the count of reads that give 0x0.
+    uint64_t zeroSurfaceSizeReads = 0;
     // GE_VK_FORCE_IMAGE_VIEW_FAILURE: empty = off.
     std::string imageViewFailureName;
     // GE_VK_FORCE_SWAPCHAIN_CREATE_FAILURE: false = off.
@@ -94,7 +103,7 @@ struct VulkanFaultInjection
     bool Active() const noexcept
     {
         return lostMode != LostMode::None || timeoutEnabled || hangEnabled || acquireSuboptimalEvery > 0 ||
-               acquireTimeoutAt > 0 || !imageViewFailureName.empty() || swapchainCreateFailure;
+               acquireTimeoutAt > 0 || zeroSurfaceSizeReads > 0 || !imageViewFailureName.empty() || swapchainCreateFailure;
     }
 
     // Frame mode fires on the first graphics submit at or after the target frame
@@ -108,6 +117,12 @@ struct VulkanFaultInjection
     bool ShouldForceLostAtSubmit(uint64_t submitOrdinal) const noexcept
     {
         return lostMode == LostMode::AtSubmit && submitOrdinal == lostTarget;
+    }
+    // Idle mode counts frames, not waits: device creation runs idle waits of its own
+    // before the first frame, and frame #N names a wait that a test can place.
+    bool ShouldForceLostAtIdleWait(uint64_t frameOrdinal) const noexcept
+    {
+        return lostMode == LostMode::AtIdleWait && frameOrdinal >= lostTarget;
     }
     bool ShouldForceTimeoutAtFrame(uint64_t frameOrdinal) const noexcept
     {
@@ -130,11 +145,16 @@ struct VulkanFaultInjection
     {
         return acquireTimeoutAt > 0 && acquireOrdinal == acquireTimeoutAt;
     }
+    // readOrdinal counts the reads, 1-based.
+    bool ShouldForceZeroSurfaceSize(uint64_t readOrdinal) const noexcept
+    {
+        return readOrdinal <= zeroSurfaceSizeReads;
+    }
     bool ShouldForceImageViewFailure(const std::string& textureName) const noexcept
     {
         return !imageViewFailureName.empty() && textureName == imageViewFailureName;
     }
-    // Consume the fired AtFrame/AtSubmit target: arm the next queued frame target if
+    // Consume the fired lost target (any mode): arm the next queued frame target if
     // any (repeat-loss), else disarm. Called once per fired loss.
     void ConsumeLostTarget() noexcept
     {
@@ -165,19 +185,30 @@ inline VulkanFaultInjection ParseFaultInjection(const char* forceLost, const cha
                                                 const char* forceAcquireSuboptimal = nullptr,
                                                 const char* forceImageViewFailure = nullptr,
                                                 const char* forceSwapchainCreateFailure = nullptr,
-                                                const char* forceAcquireTimeout = nullptr)
+                                                const char* forceAcquireTimeout = nullptr,
+                                                const char* forceZeroSurfaceSize = nullptr)
 {
     VulkanFaultInjection cfg;
     if (forceLost != nullptr && forceLost[0] != '\0')
     {
         const std::string_view text = forceLost;
         constexpr std::string_view kSubmitPrefix = "submit:";
+        constexpr std::string_view kIdlePrefix = "idle:";
         if (text.substr(0, kSubmitPrefix.size()) == kSubmitPrefix)
         {
             const uint64_t n = ParseFaultOrdinal(text.substr(kSubmitPrefix.size()));
             if (n > 0)
             {
                 cfg.lostMode = VulkanFaultInjection::LostMode::AtSubmit;
+                cfg.lostTarget = n;
+            }
+        }
+        else if (text.substr(0, kIdlePrefix.size()) == kIdlePrefix)
+        {
+            const uint64_t n = ParseFaultOrdinal(text.substr(kIdlePrefix.size()));
+            if (n > 0)
+            {
+                cfg.lostMode = VulkanFaultInjection::LostMode::AtIdleWait;
                 cfg.lostTarget = n;
             }
         }
@@ -246,6 +277,8 @@ inline VulkanFaultInjection ParseFaultInjection(const char* forceLost, const cha
         cfg.swapchainCreateFailure = ParseFaultOrdinal(forceSwapchainCreateFailure) > 0;
     if (forceAcquireTimeout != nullptr)
         cfg.acquireTimeoutAt = ParseFaultOrdinal(forceAcquireTimeout);
+    if (forceZeroSurfaceSize != nullptr)
+        cfg.zeroSurfaceSizeReads = ParseFaultOrdinal(forceZeroSurfaceSize);
     return cfg;
 }
 
@@ -260,7 +293,8 @@ inline VulkanFaultInjection FaultInjectionFromEnv(const DeviceDesc& desc)
                                std::getenv("GE_VK_FORCE_ACQUIRE_SUBOPTIMAL"),
                                std::getenv("GE_VK_FORCE_IMAGE_VIEW_FAILURE"),
                                std::getenv("GE_VK_FORCE_SWAPCHAIN_CREATE_FAILURE"),
-                               std::getenv("GE_VK_FORCE_ACQUIRE_TIMEOUT"));
+                               std::getenv("GE_VK_FORCE_ACQUIRE_TIMEOUT"),
+                               std::getenv("GE_VK_FORCE_ZERO_SURFACE_SIZE"));
 }
 
 } // namespace Rendering

@@ -17,7 +17,6 @@
 #include "Rendering/Materials/Shader/ShaderMeta.h"
 #include "Rendering/Materials/Shader/ShaderProfileDefines.h"
 #include "Types/FlatMap.h"
-#include "Types/FlatSet.h"
 
 #include <cassert>
 #include <cstdint>
@@ -38,6 +37,7 @@ struct MeshGPUEntryBindings;
 namespace Engine::Renderer
 {
 class CpuDrawStreamBuilder;
+class DepthDrawPlanCache;
 class Material;
 class PipelineVariantCache;
 class MaterialSystem;
@@ -106,6 +106,11 @@ struct DepthDrawServices
     // one DrawIndexedIndirectCount per scatter-published range. Null on the
     // GPU-driven path.
     const CpuDrawStreamBuilder*      CpuDrawStream = nullptr;
+    // The kept draw plans (DepthDrawPlanCache), owned by RenderServices; null keeps no plan. A pass keeps its plan
+    // when its declaration acquired a slot and the device draws on the GPU-driven path.
+    DepthDrawPlanCache*              Plans = nullptr;
+    // MeshPoolGroupPlan's walk count: it moves when the MeshPoolGroups mapping can change.
+    uint64_t                         MeshPoolGroupWalks = 0;
 };
 
 // Which depth pipeline ONE draw segment takes. The crossfade rule lives here
@@ -304,15 +309,13 @@ inline Rendering::ShaderMeta CompatVertexStageDepthMeta(const Rendering::ShaderM
     return out;
 }
 
-// The contributor depth commands one depth pass draws for a view: the depth-only heads the forward
-// producers emit with their colour draws (ForwardDrawDepth::Prepass: CBT terrain) in the camera prepass, and the registered depth
-// producers' commands in the light-space passes. Phase A draws them whole. The HZB recover pass (phase B)
-// redraws only the entity batches the occlusion test revealed, so a contributor drawn there would be drawn
-// twice. The deforming-motion pass draws none: a contributor is a procedural-geometry material with no
-// composed motion variant, and its surface keeps the sentinel and reprojects analytically.
-std::span<const DrawCommand> ContributorDepthCommands(const ViewRegistry& views, Rendering::ViewId viewId,
-                                                      DepthPassType passType,
-                                                      Rendering::GPUDrawStreamBuilder::SlicePhase phase);
+// The contributor depth commands that one depth pass of a view draws. Only phase A draws them: phase B redraws only
+// the batches that the occlusion test revealed. A static-class pass (`drawnCasterClass` Static) draws none, so a
+// kept static layer never holds a contributor's depth.
+std::span<const DrawCommand> ContributorDepthCommands(
+    const ViewRegistry& views, Rendering::ViewId viewId, DepthPassType passType,
+    Rendering::GPUDrawStreamBuilder::SlicePhase phase,
+    std::optional<Rendering::GPUDrawStreamBuilder::CasterClass> drawnCasterClass);
 
 // The heads of the view's ForwardDrawDepth::PrepassNonOccluding draws this frame: what the
 // non-occluding prepass draws after DepthResolve, or the camera prepass when none was declared.
@@ -368,8 +371,8 @@ inline DepthPassMaterialFilter FilterDepthPassMaterial(DepthPassType passType,
 // the material's own key).
 //
 // `sharedDepthOffered`: the pass may draw on the material-independent shared
-// depth pipeline (the shadow families; the camera prepass unless disabled or
-// the mesh is SKINNED_8; never under the compatibility profile). The shared
+// depth pipeline (the shadow families and the camera prepass unless disabled;
+// never under the compatibility profile). The shared
 // pipeline has no fragment stage and no modifier, so a Mask material, one whose
 // modifier runs in the pass (`runsVertexModifier`, DepthPassRunsVertexModifier),
 // the motion pass and the tint pass all take the per-material variant.
@@ -411,6 +414,16 @@ inline DepthSegmentPipelineChoice ChooseDepthHeadPipeline(
     return choice;
 }
 
+// True when the camera prepass head of `material` runs a fragment stage: a Mask cutoff, or the relief's
+// depth. The rule is the one that ChooseEntityDepthHead applies. The prepass draws these heads after its
+// occluders, and the batch keys keep them in a span of their own (WorldDrawBuilder::KeySpan::FragmentDepth).
+bool PrepassHeadRunsFragmentStage(const Material& material);
+
+// True when the directional cascade head of `material` runs a fragment stage (a Mask cutoff, or relief depth along the ray).
+// The shadow passes draw these heads last, from WorldDrawBuilder::KeySpan::CasterFragmentDepth. The area, spot and
+// point heads of a relief surface also draw late; their depth does not change.
+bool CasterHeadRunsFragmentStage(const Material& material);
+
 // The key of a depth pass's per-pass descriptor set: PassType in the high 16 bits, SliceIndex in
 // the low bits, for every pass type. Two passes of one type in one view that bind different
 // cameras must carry different SliceIndex values.
@@ -420,16 +433,14 @@ inline uint32_t DepthPassInstanceIndex(const DepthOnlyPassParamsRG& params)
     return (static_cast<uint32_t>(params.PassType) << 16) | params.SliceIndex;
 }
 
-// Whether a Mask head's color draw may test Equal against the prepass's depth: the pass attaches it read-only,
-// the material tests depth and the prepass writes the material's coverage at the polygon's depth.
-// The draw also needs PrepassDrawsMaskHead this frame; every other draw tests nearer-or-equal.
+// Whether a Mask head's color draw may test Equal against the prepass's depth: a prepass wrote it, the material tests
+// depth and the prepass writes its coverage at the polygon's depth. Equal does not sample the depth, so a writable
+// attachment is no bar. The draw also needs PrepassDrawsMaskHead this frame; other draws test nearer-or-equal.
 inline bool ColorTestsPrepassCoverage(Rendering::MaterialKeyword materialKeywords, MaterialAlphaMode alphaMode,
                                       ReliefDepthSource source, bool depthTested)
 {
     using Rendering::MaterialKeyword;
-    const bool readsPrepassDepth =
-        source == ReliefDepthSource::PrepassReadable || source == ReliefDepthSource::PrepassReadableMultisample;
-    if (!readsPrepassDepth || !depthTested || alphaMode != MaterialAlphaMode::Mask ||
+    if (source == ReliefDepthSource::NoPrepass || !depthTested || alphaMode != MaterialAlphaMode::Mask ||
         !Rendering::HasKeyword(materialKeywords, MaterialKeyword::AlphaTest) || Rendering::IsCompatShaderProfile())
         return false;
     const bool transmissive = Rendering::HasKeyword(materialKeywords, MaterialKeyword::Transmission);
@@ -468,26 +479,47 @@ bool PrepassDrawsMaskHead(const Material& material, const Rendering::MeshGPUEntr
 std::optional<Rendering::PipelineFormatKey> CameraPrepassFormatKey(Rendering::TextureFormat depthFormat,
                                                                    uint32_t sampleCount);
 
-// One entity batch in the set MaskHeadsTestingPrepassCoverage returns.
+// One entity batch in the ids MaskHeadsTestingPrepassCoverage writes.
 uint64_t MaskHeadId(uint32_t materialIndex, uint32_t meshIndex);
 
 // The Mask heads of a view whose color draw tests Equal against the prepass's depth this frame: the decision
 // takes them (ColorTestsPrepassCoverage) and the prepass draws them with `winding` (PrepassDrawsMaskHead).
-FlatSet<uint64_t> MaskHeadsTestingPrepassCoverage(std::span<const WorldDrawBuilder::BatchKey> keys,
-                                                  ReliefDepthSource source, const Rendering::MeshGPURegistry& meshes,
-                                                  PipelineVariantCache& variants,
-                                                  const Rendering::PipelineFormatKey& prepassFormats,
-                                                  Rendering::FrontFace winding);
+// Writes their ids into `heads`, which holds one slot for each key, and returns the written ids sorted.
+std::span<const uint64_t> MaskHeadsTestingPrepassCoverage(std::span<const WorldDrawBuilder::BatchKey> keys,
+                                                          ReliefDepthSource source,
+                                                          const Rendering::MeshGPURegistry& meshes,
+                                                          PipelineVariantCache& variants,
+                                                          const Rendering::PipelineFormatKey& prepassFormats,
+                                                          Rendering::FrontFace winding, std::span<uint64_t> heads);
 
 // The camera prepass may draw eligible heads on the shared depth pipeline
 // (GE_PREPASS_SHARED_DEPTH=0 disables it for triage).
 bool PrepassSharedDepthEnabled();
 
-// True when `passType` may draw a head of depth layout `depthVertexFlags` on the shared depth pipeline: each
-// shadow pass, and the camera prepass when enabled and the layout has four influences at most. Never on the CPU
-// draw stream. The recorder and the prewarm both read it.
-bool DepthPassOffersSharedDepth(DepthPassType passType, Rendering::VertexAttributeFlags depthVertexFlags,
-                                bool cpuDrawStream);
+// True when `passType` may draw a head on the shared depth pipeline: each shadow pass, and the camera prepass
+// when enabled, for any depth layout (the pipeline takes the form of the layout, SharedDepthFormOf). Never on the
+// CPU draw stream. The recorder and the prewarm both read it.
+bool DepthPassOffersSharedDepth(DepthPassType passType, bool cpuDrawStream);
+
+// The keys that one depth pass walks: `First`, the contributors, then `AfterContributors` (the fragment-stage heads of
+// the prepass and the shadow passes). A light-space pass walks only the groups with a caster, as its GPU cull does;
+// the tint pass on the CPU draw stream walks every key, because it draws the camera's glass.
+struct DepthPassKeys
+{
+    std::span<const WorldDrawBuilder::BatchKey> First;
+    std::span<const WorldDrawBuilder::BatchKey> AfterContributors;
+    // WorldDrawBuilder::GetSpanRevision of each list; 0 for a list that is no key span (the CPU tint pass).
+    uint64_t FirstRevision = 0;
+    uint64_t AfterContributorsRevision = 0;
+};
+DepthPassKeys DepthPassKeysOf(const WorldDrawBuilder& builder, Rendering::ViewId viewId, DepthPassType passType,
+                              bool cpuDrawStream);
+
+// About how many draws RecordDepthOnlyPass records for `params`, as the declaration knows it: the batches of the plan
+// that the slot built last, else the keys that a build walks, and the contributors. 0 for a shadow slice that the pass
+// skips. The non-occluding heads that the camera prepass draws when no pass of their own exists are not in the count:
+// that pass is declared after it. RGPassBuilder::AllowRecordOnWorker takes the count.
+uint32_t DepthPassDrawCount(const DepthOnlyPassParamsRG& params, const DepthDrawServices& services);
 
 // Record the depth/shadow draws for one declared depth-only pass. params arrives
 // by value (moved from the exec lambda); the services bundle by const-ref.

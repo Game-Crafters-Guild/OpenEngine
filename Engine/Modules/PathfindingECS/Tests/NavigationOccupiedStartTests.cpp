@@ -62,7 +62,6 @@ protected:
                 float32 endX = 12.5f, float32 endZ = 4.5f)
     {
         NavigationAgent agent{};
-        agent.AgentId = 1;
         agent.Speed = 4.0f;
         agent.Radius = radius;
         agent.StoppingDistance = 0.3f;

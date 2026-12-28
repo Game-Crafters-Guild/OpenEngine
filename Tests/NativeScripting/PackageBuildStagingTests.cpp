@@ -18,7 +18,8 @@
 #include "NativeScripting/NativeScriptManager.h"
 #include "NativeScripting/PrebuiltModuleBinaries.h"
 #include "NativeScripting/ToolchainFingerprint.h"
-#include "StampedBinary.h"
+#include "FakeModule.h"
+#include "Types/PathUtils.h"
 
 #include <gtest/gtest.h>
 
@@ -38,19 +39,13 @@ using namespace GameEngine;
 namespace
 {
 
-constexpr const char* kEngineAbi = "aaaa111122223333";
-
-// Digest provider for staging calls whose test doesn't exercise per-module
-// defines: every module ships against the same engine digest.
-std::function<GameEngine::EngineAbiDigestSet(const GameEngine::PackageCodeModule&)>
-FixedAbi(const char* digest)
+// An export that ships this engine: each module is compared with its own package definitions.
+ShippedModuleNeeds NeedsOfModule(const PackageCodeModule& module)
 {
-    return [digest](const GameEngine::PackageCodeModule&) {
-        return GameEngine::EngineAbiDigestSet{digest, digest, ""};
-    };
+    return {ns::HostModuleMark(/*editorInterface=*/0u), module.Defines};
 }
 
-void WriteBytes(const fs::path& path, const char* bytes)
+void WriteBytes(const fs::path& path, std::string_view bytes)
 {
     std::error_code ec;
     fs::create_directories(path.parent_path(), ec);
@@ -121,14 +116,14 @@ struct StagingFixture
     // Editor-built native module cache under the package root (the layout the
     // editor's per-package NativeBuildConfig produces).
     void WriteNativeBuild(const ResolvedPackage& package, const std::string& moduleName,
-                          const char* abiDigest)
+                          const GE_ModuleMark& mark = ns::Testing::MarkForThisEngine())
     {
         const fs::path cache = ns::NativeModuleCacheDir(package.RootDir / ".Cache", ns::EngineBuildConfiguration());
         const fs::path buildDir = cache / "build";
         const fs::path dll = cache / "active" / (moduleName + "_1a2b3c4d.dll");
-        WriteBytes(dll, "fake package module bytes");
+        WriteBytes(dll, ns::Testing::FakeModule(mark, "fake package module bytes"));
         ASSERT_TRUE(ns::WriteBuildCacheRecord(
-            buildDir, ns::BuildCacheRecord{"fulldigest", dll.generic_string(), abiDigest}));
+            buildDir, ns::BuildCacheRecord{"fulldigest", GameEngine::PathToUtf8(dll)}));
     }
 };
 
@@ -142,7 +137,7 @@ TEST(PackageBuildStaging, NativeModuleStagesUnderPackageAliasWithRelativeRecord)
 {
     StagingFixture fx("ge_pbs_native_ok");
     const ResolvedPackage package = MakePackage(fx.Root, "ocean-pack");
-    fx.WriteNativeBuild(package, "OceanPack", kEngineAbi);
+    fx.WriteNativeBuild(package, "OceanPack");
 
     PackageResolution resolution;
     resolution.MountOrder.push_back(package);
@@ -150,19 +145,17 @@ TEST(PackageBuildStaging, NativeModuleStagesUnderPackageAliasWithRelativeRecord)
         MakeModule(package, PackageModuleRecord::ModuleLang::Cpp, "OceanPack")};
 
     ASSERT_TRUE(StagePackageNativeModules(fx.ContentRoot, resolution, modules,
-                                          FixedAbi(kEngineAbi), fx.Errors, false))
+                                          NeedsOfModule, fx.Errors, false))
         << (fx.Errors.empty() ? "" : fx.Errors[0]);
 
     const fs::path stagedDir = fx.ContentRoot / "Packages" / "ocean-pack" / "NativeScripts";
     EXPECT_TRUE(fs::exists(stagedDir / "OceanPack.dll"));
 
-    // The record is RELATIVE and the engine_abi marker present — exactly what
+    // The record is RELATIVE — exactly what
     // LoadPrebuiltUserModule(<game>/Packages/ocean-pack, "OceanPack") validates.
     const auto record = ns::ReadBuildCacheRecord(stagedDir);
     ASSERT_TRUE(record.has_value());
     EXPECT_EQ(record->DllPath, "NativeScripts/OceanPack.dll");
-    EXPECT_EQ(record->AbiDigest, kEngineAbi);
-    EXPECT_EQ(ns::ReadEngineAbiMarker(stagedDir), kEngineAbi);
 }
 
 // Git packages: the module's writable cache is the package cache's
@@ -183,14 +176,14 @@ TEST(PackageBuildStaging, GitModuleStagesFromDerivedCacheDir)
     const fs::path cache = ns::NativeModuleCacheDir(module.CacheDir, ns::EngineBuildConfiguration());
     const fs::path buildDir = cache / "build";
     const fs::path dll = cache / "active" / "OceanPack_1a2b3c4d.dll";
-    WriteBytes(dll, "fake git module bytes");
+    WriteBytes(dll, ns::Testing::FakeModule());
     ASSERT_TRUE(ns::WriteBuildCacheRecord(
-        buildDir, ns::BuildCacheRecord{"fulldigest", dll.generic_string(), kEngineAbi}));
+        buildDir, ns::BuildCacheRecord{"fulldigest", GameEngine::PathToUtf8(dll)}));
 
     PackageResolution resolution;
     resolution.MountOrder.push_back(package);
     ASSERT_TRUE(StagePackageNativeModules(fx.ContentRoot, resolution, {module},
-                                          FixedAbi(kEngineAbi), fx.Errors, false))
+                                          NeedsOfModule, fx.Errors, false))
         << (fx.Errors.empty() ? "" : fx.Errors[0]);
 
     const fs::path stagedDir =
@@ -203,8 +196,7 @@ TEST(PackageBuildStaging, GitModuleStagesFromDerivedCacheDir)
     EXPECT_FALSE(fs::exists(package.RootDir / ".Cache"));
 }
 
-// P3: a shipped prebuilt with the host's fingerprint dir AND a matching
-// engine_abi marker is staged verbatim — no editor build cache needed.
+// P3: a shipped prebuilt whose mark fits is staged verbatim — no editor build cache needed.
 TEST(PackageBuildStaging, ValidPrebuiltIsPreferredOverEditorBuild)
 {
     StagingFixture fx("ge_pbs_native_prebuilt");
@@ -215,14 +207,13 @@ TEST(PackageBuildStaging, ValidPrebuiltIsPreferredOverEditorBuild)
     module.PrebuiltDir = package.RootDir / "Binaries";
     const fs::path platformDir =
         module.PrebuiltDir / ns::PrebuiltPlatformDirName(ns::HostToolchainFingerprint());
-    WriteBytes(platformDir / ns::PrebuiltModuleFileName("OceanPack"), "prebuilt module bytes");
+    WriteBytes(platformDir / ns::PrebuiltModuleFileName("OceanPack"), ns::Testing::FakeModule());
     WriteBytes(platformDir / "OceanPack.pdb", "prebuilt symbol bytes");
-    ASSERT_TRUE(ns::WriteEngineAbiMarker(platformDir, kEngineAbi));
 
     PackageResolution resolution;
     resolution.MountOrder.push_back(package);
     ASSERT_TRUE(StagePackageNativeModules(fx.ContentRoot, resolution, {module},
-                                          FixedAbi(kEngineAbi), fx.Errors, true))
+                                          NeedsOfModule, fx.Errors, true))
         << (fx.Errors.empty() ? "" : fx.Errors[0]);
 
     const fs::path stagedDir = fx.ContentRoot / "Packages" / "ocean-pack" / "NativeScripts";
@@ -231,28 +222,26 @@ TEST(PackageBuildStaging, ValidPrebuiltIsPreferredOverEditorBuild)
     const auto record = ns::ReadBuildCacheRecord(stagedDir);
     ASSERT_TRUE(record.has_value());
     EXPECT_EQ(record->DllPath, "NativeScripts/" + ns::PrebuiltModuleFileName("OceanPack"));
-    EXPECT_EQ(record->AbiDigest, kEngineAbi);
-    EXPECT_EQ(ns::ReadEngineAbiMarker(stagedDir), kEngineAbi);
 }
 
-// P3: a prebuilt without a marker (or with a mismatched one) cannot be
-// verified at build time — staging falls back to the editor-built cache.
+// P3: a prebuilt without a mark does not say which engine it fits — staging falls
+// back to the editor-built cache.
 TEST(PackageBuildStaging, UnverifiablePrebuiltFallsBackToEditorBuild)
 {
     StagingFixture fx("ge_pbs_native_prebuilt_bad");
     ResolvedPackage package = MakePackage(fx.Root, "ocean-pack");
-    fx.WriteNativeBuild(package, "OceanPack", kEngineAbi); // editor cache = the fallback
+    fx.WriteNativeBuild(package, "OceanPack"); // editor cache = the fallback
 
     PackageCodeModule module = MakeModule(package, PackageModuleRecord::ModuleLang::Cpp, "OceanPack");
     module.PrebuiltDir = package.RootDir / "Binaries";
     const fs::path platformDir =
         module.PrebuiltDir / ns::PrebuiltPlatformDirName(ns::HostToolchainFingerprint());
-    WriteBytes(platformDir / ns::PrebuiltModuleFileName("OceanPack"), "prebuilt WITHOUT marker");
+    WriteBytes(platformDir / ns::PrebuiltModuleFileName("OceanPack"), "prebuilt WITHOUT mark");
 
     PackageResolution resolution;
     resolution.MountOrder.push_back(package);
     ASSERT_TRUE(StagePackageNativeModules(fx.ContentRoot, resolution, {module},
-                                          FixedAbi(kEngineAbi), fx.Errors, false))
+                                          NeedsOfModule, fx.Errors, false))
         << (fx.Errors.empty() ? "" : fx.Errors[0]);
 
     // The staged bytes are the editor build's, not the unverifiable prebuilt's.
@@ -261,7 +250,7 @@ TEST(PackageBuildStaging, UnverifiablePrebuiltFallsBackToEditorBuild)
     ASSERT_TRUE(fs::exists(stagedDll));
     std::ifstream in(stagedDll, std::ios::binary);
     std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    EXPECT_EQ(bytes, "fake package module bytes");
+    EXPECT_TRUE(bytes.starts_with("fake package module bytes")) << bytes;
 }
 
 TEST(PackageBuildStaging, DeclaredNativeModuleWithoutEditorBuildFailsLoudly)
@@ -276,7 +265,7 @@ TEST(PackageBuildStaging, DeclaredNativeModuleWithoutEditorBuildFailsLoudly)
         MakeModule(package, PackageModuleRecord::ModuleLang::Cpp, "OceanPack")};
 
     EXPECT_FALSE(StagePackageNativeModules(fx.ContentRoot, resolution, modules,
-                                           FixedAbi(kEngineAbi), fx.Errors, false));
+                                           NeedsOfModule, fx.Errors, false));
     EXPECT_TRUE(AnyContains(fx.Errors, "ocean-pack"));
     EXPECT_TRUE(AnyContains(fx.Errors, "no built module"));
 }
@@ -313,7 +302,7 @@ void RunModuleBuildExport(ns::Testing::InFlightModuleBuild& build, const Package
             run.WaitingOrStaged = true;
         });
     run.BuildCompletionsAtStaging = build.Completions();
-    run.Staged = StagePackageNativeModules(contentRoot, resolution, modules, FixedAbi(kEngineAbi), run.Errors, false);
+    run.Staged = StagePackageNativeModules(contentRoot, resolution, modules, NeedsOfModule, run.Errors, false);
     run.WaitingOrStaged = true;
 }
 
@@ -343,7 +332,7 @@ TEST(PackageBuildStaging, ExportWaitsForAnInFlightPackageModuleBuild)
                                            ns::Testing::ModuleKind::Shipped,
                                            [&fx, &package] {
                                                std::this_thread::sleep_for(kRecordWriteDelay);
-                                               fx.WriteNativeBuild(package, "EZTree", kEngineAbi);
+                                               fx.WriteNativeBuild(package, "EZTree");
                                            });
     ModuleBuildExport run;
     std::thread exportThread(RunModuleBuildExport, std::ref(build), std::cref(resolution), std::cref(modules),
@@ -365,11 +354,11 @@ TEST(PackageBuildStaging, ExportWaitsForAnInFlightPackageModuleBuild)
     EXPECT_EQ(run.WaitReports[0], std::vector<std::string>{"EZTree"});
 }
 
-TEST(PackageBuildStaging, StaleNativeModuleAbiFailsLoudly)
+TEST(PackageBuildStaging, ANativeModuleOfAnotherEngineFailsTheExport)
 {
     StagingFixture fx("ge_pbs_native_stale");
     const ResolvedPackage package = MakePackage(fx.Root, "ocean-pack");
-    fx.WriteNativeBuild(package, "OceanPack", "deadbeefdeadbeef"); // built against another engine
+    fx.WriteNativeBuild(package, "OceanPack", ns::Testing::MarkForAnotherEngine());
 
     PackageResolution resolution;
     resolution.MountOrder.push_back(package);
@@ -377,60 +366,29 @@ TEST(PackageBuildStaging, StaleNativeModuleAbiFailsLoudly)
         MakeModule(package, PackageModuleRecord::ModuleLang::Cpp, "OceanPack")};
 
     EXPECT_FALSE(StagePackageNativeModules(fx.ContentRoot, resolution, modules,
-                                           FixedAbi(kEngineAbi), fx.Errors, false));
-    EXPECT_TRUE(AnyContains(fx.Errors, "stale"));
+                                           NeedsOfModule, fx.Errors, false));
+    EXPECT_TRUE(AnyContains(fx.Errors, "ocean-pack"));
+    EXPECT_TRUE(AnyContains(fx.Errors, "another engine version"));
 }
 
-// P2.1 BUG 1: package defines enter the editor-side engine-ABI digest
-// (HashEngineAbiInputs hashes CompileDefinitions), so package-time staging must
-// recompute each module's digest with THAT module's defines. A defines-bearing
-// module stamped by the editor must stage cleanly per-module — and must fail
-// against the manifest-only digest (the pre-fix false positive, now inverted
-// into the guard: mismatched defines = genuinely stale).
-TEST(PackageBuildStaging, ModuleAbiDigestIncludesPackageDefines)
+// A module compiles with its own package's definitions and those of its dependencies, so the export compares each
+// module with its own set and not with the one of another module.
+TEST(PackageBuildStaging, EachModuleIsComparedWithItsOwnPackageDefinitions)
 {
-    StagingFixture fx("ge_pbs_abi_defines");
+    StagingFixture fx("ge_pbs_defines");
     const ResolvedPackage package = MakePackage(fx.Root, "ocean-pack");
-
-    ns::NativeBuildConfig baseCfg;
-    baseCfg.Config = "Debug";
-    GameEngine::NativeScripting::Testing::WriteStampedBinary(fx.Root / "Engine.bin", 0);
-    baseCfg.EngineBinary = fx.Root / "Engine.bin";
-    const std::string manifestOnlyDigest = ns::ComputeEngineAbiDigest(baseCfg);
-
     PackageCodeModule module = MakeModule(package, PackageModuleRecord::ModuleLang::Cpp, "OceanPack");
     module.Defines = {"GE_PACKAGE_OCEAN_PACK", "GE_PACKAGE_WATER_CORE"};
-
-    // The digest the editor stamped: base config + the module's effective defines.
-    ns::NativeBuildConfig moduleCfg = baseCfg;
-    ns::AppendPackageDefines(moduleCfg, module.Defines);
-    const std::string moduleDigest = ns::ComputeEngineAbiDigest(moduleCfg);
-    ASSERT_NE(moduleDigest, manifestOnlyDigest) << "defines must be digest inputs";
-
-    fx.WriteNativeBuild(package, "OceanPack", moduleDigest.c_str());
-
     PackageResolution resolution;
     resolution.MountOrder.push_back(package);
-    const std::vector<PackageCodeModule> modules = {module};
 
-    // Per-module recomputation (the fix): stages cleanly.
-    ASSERT_TRUE(StagePackageNativeModules(
-        fx.ContentRoot, resolution, modules,
-        [&baseCfg](const PackageCodeModule& m) {
-            ns::NativeBuildConfig cfg = baseCfg;
-            ns::AppendPackageDefines(cfg, m.Defines);
-            const std::string digest = ns::ComputeEngineAbiDigest(cfg);
-            return EngineAbiDigestSet{digest, digest, ""};
-        },
-        fx.Errors, false))
+    fx.WriteNativeBuild(package, "OceanPack", ns::Testing::MarkForThisEngine(module.Defines));
+    EXPECT_TRUE(StagePackageNativeModules(fx.ContentRoot, resolution, {module}, NeedsOfModule, fx.Errors, false))
         << (fx.Errors.empty() ? "" : fx.Errors[0]);
-    EXPECT_EQ(ns::ReadEngineAbiMarker(fx.ContentRoot / "Packages" / "ocean-pack" / "NativeScripts"),
-              moduleDigest);
 
-    // Manifest-only digest (the pre-fix input): the C2 gate fires.
-    EXPECT_FALSE(StagePackageNativeModules(fx.ContentRoot, resolution, modules,
-                                           FixedAbi(manifestOnlyDigest.c_str()), fx.Errors, false));
-    EXPECT_TRUE(AnyContains(fx.Errors, "stale"));
+    fx.WriteNativeBuild(package, "OceanPack", ns::Testing::MarkForThisEngine({"GE_PACKAGE_OCEAN_PACK"}));
+    EXPECT_FALSE(StagePackageNativeModules(fx.ContentRoot, resolution, {module}, NeedsOfModule, fx.Errors, false));
+    EXPECT_TRUE(AnyContains(fx.Errors, "other packages were enabled"));
 }
 
 // ---------------------------------------------------------------------------
@@ -745,12 +703,11 @@ TEST(PackageBuildStaging, OmitsPrebuiltDebugSymbolsUnlessRequested)
     PackageCodeModule module = MakeModule(package, PackageModuleRecord::ModuleLang::Cpp, "OceanPack");
     module.PrebuiltDir = package.RootDir / "Binaries";
     const fs::path platformDir = module.PrebuiltDir / ns::PrebuiltPlatformDirName(ns::HostToolchainFingerprint());
-    WriteBytes(platformDir / ns::PrebuiltModuleFileName("OceanPack"), "prebuilt module bytes");
+    WriteBytes(platformDir / ns::PrebuiltModuleFileName("OceanPack"), ns::Testing::FakeModule());
     WriteBytes(platformDir / "OceanPack.pdb", "prebuilt symbol bytes");
-    ASSERT_TRUE(ns::WriteEngineAbiMarker(platformDir, kEngineAbi));
     PackageResolution resolution;
     resolution.MountOrder.push_back(package);
-    ASSERT_TRUE(StagePackageNativeModules(fx.ContentRoot, resolution, {module}, FixedAbi(kEngineAbi), fx.Errors, false));
+    ASSERT_TRUE(StagePackageNativeModules(fx.ContentRoot, resolution, {module}, NeedsOfModule, fx.Errors, false));
     const fs::path staged = fx.ContentRoot / "Packages/ocean-pack/NativeScripts";
     EXPECT_TRUE(fs::exists(staged / ns::PrebuiltModuleFileName("OceanPack")));
     EXPECT_FALSE(fs::exists(staged / "OceanPack.pdb"));

@@ -1,9 +1,10 @@
 #include "AsyncRegistryTasks.h"
+#include "AssetCore/AssetTreeWalk.h"
 #include "AssetCore/AssetTypes.h"
 #include "AssetCore/PathNormalization.h"
-#include "AssetDatabase/AssetStoreReconciler.h"
 #include "Assets/AssetDependencyExtractor.h"
 #include "Assets/AssetRegistry.h"
+#include "FileSystem/FileSystem.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Logger/Logger.h"
 #include "Types/PathUtils.h"
@@ -34,7 +35,7 @@ static AssetMetadata ProcessSingleAssetForScan(AssetRegistry& registry, const Sc
     const std::filesystem::path& assetPath = scanInfo.path;
     AssetMetadata metadata;
     metadata.Path = assetPath;
-    metadata.Name = PathToUtf8(assetPath.stem());
+    metadata.Name = RegistryAssetName(assetPath);
     metadata.Extension = GetCompoundExtensionFromPath(PathToUtf8(assetPath));
 
     // Phase 5.1 stat collapse: prefer pre-fetched stats from the directory
@@ -97,7 +98,8 @@ static AssetMetadata ProcessSingleAssetForScan(AssetRegistry& registry, const Sc
 }
 
 // Returns true if the snapshot recorded this file's mtime and size and the store held its row at
-// load. The registry then holds the file, and the scan treats it as unchanged.
+// load, and that row keeps its path. The registry then holds the file, and the scan treats it as unchanged. A file that
+// the last session could not read is unchanged only while it still cannot be read.
 static bool IsScannedFileSnapshotCurrent(
     const std::filesystem::path& mountRoot,
     const std::unordered_map<std::string, AssetRegistry::SnapshotFingerprint>& snapshotByPath,
@@ -116,9 +118,12 @@ static bool IsScannedFileSnapshotCurrent(
 
     const auto& snap = it->second;
     const int64_t scanMtime = static_cast<int64_t>(info.lastModified.time_since_epoch().count());
-    return snap.StoreHadRowAtLoad &&
-           snap.Mtime == scanMtime &&
-           snap.Size == static_cast<int64_t>(info.fileSize);
+    if (!AssetPaths::RowKeepsItsPath(snap.RowPathAtLoad, canonicalRel) || snap.Mtime != scanMtime ||
+        snap.Size != static_cast<int64_t>(info.fileSize))
+        return false;
+    using Fingerprint = AssetRegistry::SnapshotFingerprint;
+    return !snap.WasNotRead ||
+           Fingerprint::ReadHash(info.path, snap.Size, Fingerprint::kScanPrefixFormMaxFileBytes).empty();
 }
 
 // The units of the two scan fan-outs: 256 files per unit, claimed by the
@@ -176,39 +181,7 @@ void DirectoryScanTask::operator()()
         Logger::Log::Debug("DirectoryScanTask: Scanning directory {} (recursive: {})",
                            PathToUtf8(m_Directory), m_Recursive);
 
-        if (m_Recursive)
-        {
-            ScanDirectoryRecursive(m_Directory, foundAssets);
-        }
-        else
-        {
-            for (const auto& entry : std::filesystem::directory_iterator(m_Directory))
-            {
-                if (IsCancelled())
-                    break;
-
-                if (entry.is_regular_file() && ShouldIncludeFile(entry.path()))
-                {
-                    // Phase 5.1 stat collapse: capture mtime + size while the
-                    // entry is still hot. directory_entry caches these on
-                    // platforms that pre-populate them (Windows always; some
-                    // POSIX filesystems on first access). On platforms that
-                    // don't cache, this still runs the same syscall the
-                    // metadata pipeline would have run later — net zero loss.
-                    ScannedFileInfo info;
-                    info.path = entry.path();
-                    std::error_code ec;
-                    info.lastModified = entry.last_write_time(ec);
-                    if (!ec)
-                    {
-                        info.fileSize = entry.file_size(ec);
-                        if (!ec)
-                            info.hasCachedStats = true;
-                    }
-                    foundAssets.push_back(std::move(info));
-                }
-            }
-        }
+        AssetScanGaps gaps = ScanTree(foundAssets);
 
         // A walk stopped by cancellation found only part of the tree.
         if (IsCancelled())
@@ -223,7 +196,8 @@ void DirectoryScanTask::operator()()
         Logger::Log::Debug("DirectoryScanTask: Found {} assets in {}μs",
                            foundAssets.size(), duration.count());
 
-        m_FoundAssetsPromise.set_value({.Status = AssetScanStatus::Complete, .Output = std::move(foundAssets)});
+        m_FoundAssetsPromise.set_value(
+            {.Status = AssetScanStatus::Complete, .Output = std::move(foundAssets), .Gaps = std::move(gaps)});
     }
     catch (const std::exception& e)
     {
@@ -238,7 +212,7 @@ void DirectoryScanTask::operator()()
     }
 }
 
-void DirectoryScanTask::ScanDirectoryRecursive(const std::filesystem::path& dir, Vector<ScannedFileInfo>& assets)
+AssetScanGaps DirectoryScanTask::ScanTree(Vector<ScannedFileInfo>& assets) const
 {
     // C.2 (post-audit fix): dir mtime does NOT propagate up the tree on
     // NTFS/POSIX. If we add a file to `models/characters/sub/` that bumps
@@ -251,13 +225,15 @@ void DirectoryScanTask::ScanDirectoryRecursive(const std::filesystem::path& dir,
     // dirtiness UP the canonical-rel ancestry. A subtree is safe to skip
     // only when the dir AND none of its descendants is dirty.
     std::unordered_set<std::string> dirtyAncestors;
-    if (!m_SnapshotDirMtimes.empty())
+    if (m_Recursive)
     {
         for (const auto& [dirRel, snapMtime] : m_SnapshotDirMtimes)
         {
             const std::filesystem::path absDir = m_Directory / PathFromUtf8(dirRel);
             std::error_code mtEc;
-            const auto curMtime = std::filesystem::last_write_time(absDir, mtEc);
+            std::filesystem::path extendedDir;
+            const auto curMtime =
+                std::filesystem::last_write_time(FileSystem::SystemPathOf(absDir, extendedDir), mtEc);
             const bool dirtyByStat = mtEc ||
                 static_cast<int64_t>(curMtime.time_since_epoch().count()) != snapMtime;
             if (!dirtyByStat)
@@ -278,93 +254,66 @@ void DirectoryScanTask::ScanDirectoryRecursive(const std::filesystem::path& dir,
         }
     }
 
-    try
+    std::vector<std::filesystem::path> partlyRead;
+    const auto take = [&](std::filesystem::path& path, const std::filesystem::directory_entry& entry, bool isFolder)
     {
-        std::error_code ec;
-        std::filesystem::recursive_directory_iterator it(dir, std::filesystem::directory_options::skip_permission_denied, ec);
-        std::filesystem::recursive_directory_iterator end;
-        for (; it != end; it.increment(ec))
+        if (IsCancelled())
+            return AssetWalkStep::Stop;
+        if (isFolder)
         {
-            if (IsCancelled())
-            {
-                return;
-            }
+            if (!m_Recursive)
+                return AssetWalkStep::SkipFolder;
+            // C.2: subtree-skip when the snapshot covers this dir AND
+            // its precomputed dirty-ancestor closure says no descendant
+            // changed. Files inside an unchanged subtree were proven
+            // snapshot-current at the previous Shutdown and are already
+            // in the registry maps from PopulateHotCachesFromSource.
+            //
+            // Tradeoff: between-session file-CONTENT edits (which don't
+            // bump dir mtime) go undetected here — file watchers +
+            // load-time validation are the recovery path.
+            std::string canonicalRel;
+            const bool isUnchanged =
+                !m_SnapshotDirMtimes.empty() &&
+                AssetRegistry::TryComputeCanonicalRelativePath(m_Directory, path, canonicalRel) &&
+                m_SnapshotDirMtimes.contains(canonicalRel) && !dirtyAncestors.contains(canonicalRel);
+            return isUnchanged ? AssetWalkStep::SkipFolder : AssetWalkStep::Continue;
+        }
 
-            if (ec)
+        // Phase 5.1 stat collapse: capture mtime + size while the
+        // directory_entry is still hot. On platforms that prefetch
+        // (Windows always; some POSIX filesystems opportunistically)
+        // these calls are cache hits.
+        ScannedFileInfo info;
+        info.path = std::move(path);
+        std::error_code error;
+        info.lastModified = entry.last_write_time(error);
+        if (!error)
+        {
+            info.fileSize = entry.file_size(error);
+            info.hasCachedStats = !error;
+        }
+        // A file that is there and tells nothing about itself becomes no asset in this scan. The files of one folder
+        // come one after the other, so the log has one line for them.
+        if (error && error != std::errc::no_such_file_or_directory)
+        {
+            std::filesystem::path folder = info.path.parent_path();
+            if (partlyRead.empty() || partlyRead.back() != folder)
             {
-                ec.clear();
-                continue;
-            }
-
-            const auto& entry = *it;
-            const auto p = entry.path();
-
-            if (entry.is_directory(ec))
-            {
-                if (m_IgnoreRules.ShouldIgnoreDirectory(p, m_Directory))
-                {
-                    it.disable_recursion_pending();
-                    continue;
-                }
-                // C.2: subtree-skip when the snapshot covers this dir AND
-                // its precomputed dirty-ancestor closure says no descendant
-                // changed. Files inside an unchanged subtree were proven
-                // snapshot-current at the previous Shutdown and are already
-                // in the registry maps from PopulateHotCachesFromSource.
-                //
-                // Tradeoff: between-session file-CONTENT edits (which don't
-                // bump dir mtime) go undetected here — file watchers +
-                // load-time validation are the recovery path.
-                if (!m_SnapshotDirMtimes.empty())
-                {
-                    std::string canonicalRel;
-                    if (AssetRegistry::TryComputeCanonicalRelativePath(m_Directory, p, canonicalRel))
-                    {
-                        // Skip this dir's subtree only if (a) the snapshot
-                        // recorded it, and (b) NEITHER it nor any descendant
-                        // is in the dirty-ancestor closure.
-                        if (m_SnapshotDirMtimes.find(canonicalRel) != m_SnapshotDirMtimes.end() &&
-                            dirtyAncestors.find(canonicalRel) == dirtyAncestors.end())
-                        {
-                            it.disable_recursion_pending();
-                            continue;
-                        }
-                    }
-                }
-                continue;
-            }
-
-            if (entry.is_regular_file(ec) && ShouldIncludeFile(p))
-            {
-                // Phase 5.1 stat collapse: capture mtime + size while the
-                // directory_entry is still hot. On platforms that prefetch
-                // (Windows recursive_directory_iterator always; some POSIX
-                // filesystems opportunistically) these calls are cache hits.
-                ScannedFileInfo info;
-                info.path = p;
-                std::error_code ec2;
-                info.lastModified = entry.last_write_time(ec2);
-                if (!ec2)
-                {
-                    info.fileSize = entry.file_size(ec2);
-                    if (!ec2)
-                        info.hasCachedStats = true;
-                }
-                assets.push_back(std::move(info));
+                Logger::Log::Warning("The asset file '{}' cannot be read: {}. It and each such file in its folder "
+                                     "become assets at the next start that can read them. Give this user the right "
+                                     "to enter the folder, or name it in .assetignore.",
+                                     PathToUtf8(info.path), FileSystem::SystemReason(error));
+                partlyRead.push_back(std::move(folder));
             }
         }
-    }
-    catch (const std::filesystem::filesystem_error& e)
-    {
-        Logger::Log::Warning("Error scanning subdirectory {}: {}", PathToUtf8(dir), e.what());
-    }
-}
-
-bool DirectoryScanTask::ShouldIncludeFile(const std::filesystem::path& filePath) const
-{
-    // Rooted ignore rules (defaults + optional <AssetRoot>/.assetignore).
-    // Note: We treat the scan directory as the asset root for these checks.
-    return !m_IgnoreRules.ShouldIgnoreFile(filePath, m_Directory);
+        assets.push_back(std::move(info));
+        return AssetWalkStep::Continue;
+    };
+    AssetScanGaps gaps;
+    gaps.UnreadFolders = WalkAssetTree(m_Directory, m_IgnoreRules, take);
+    gaps.PartlyReadFolders = std::move(partlyRead);
+    return gaps;
 }
 
 // MetadataBatchProcessingTask Implementation
@@ -393,7 +342,7 @@ void MetadataBatchProcessingTask::operator()()
     {
         // The stage depends on the directory scan task, so the file list is ready and no worker waits here.
         assert(m_AssetInfosFuture.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
-        const AssetScanStageResult<Vector<ScannedFileInfo>> scanned = m_AssetInfosFuture.get();
+        AssetScanStageResult<Vector<ScannedFileInfo>> scanned = m_AssetInfosFuture.get();
         if (scanned.Status != AssetScanStatus::Complete)
         {
             m_ProcessedMetadataPromise.set_value({.Status = scanned.Status, .Error = scanned.Error});
@@ -442,7 +391,9 @@ void MetadataBatchProcessingTask::operator()()
                            processedMetadata.size(), duration.count());
 
         m_ProcessedMetadataPromise.set_value(
-            {.Status = AssetScanStatus::Complete, .Output = std::move(processedMetadata)});
+            {.Status = AssetScanStatus::Complete,
+             .Output = std::move(processedMetadata),
+             .Gaps = std::move(scanned.Gaps)});
     }
     catch (const std::exception& e)
     {
@@ -535,35 +486,30 @@ AssetScanResult RegistryUpdateTask::Register()
         // read on entry to each unit: a unit registers as a whole.
         const size_t chunkCount = ScanChunkCount(metadataList.size());
         std::atomic<size_t> registeredCount{0};
-        std::vector<std::vector<AssetDatabase::ReconcileScanNewFile>> chunkNewFiles(chunkCount);
 
         JobSystem::WorkStealingThreadPool* js = &m_JobSystem;
         const std::function<bool()> stop = [this] { return IsCancelled(); };
         const bool finished = JobSystem::ParallelFor(
-            js, chunkCount,
-            [&](size_t chunk) { return RegisterChunk(metadataList, chunk, chunkNewFiles[chunk], registeredCount); },
+            js, chunkCount, [&](size_t chunk) { return RegisterChunk(metadataList, chunk, registeredCount); },
             ScanFanOut(js, stop));
 
-        // A cancelled scan registered only some units. The reconcile takes its
-        // rename-heal candidates from the registered files, so on a partial scan
-        // it would miss heals and age ghosts a full scan heals; a cancelled scan
-        // skips it.
+        // A cancelled scan registered only some units. On a partial scan the
+        // reconcile would miss heals and age ghosts a full scan heals, so a
+        // cancelled scan skips it. The files that it registered stay marked as
+        // unpaired in the cache for the next one.
         if (!finished || IsCancelled())
             return {.Status = AssetScanStatus::Cancelled};
-
-        std::vector<AssetDatabase::ReconcileScanNewFile> newFiles;
-        for (std::vector<AssetDatabase::ReconcileScanNewFile>& chunk : chunkNewFiles)
-            std::move(chunk.begin(), chunk.end(), std::back_inserter(newFiles));
 
         // Derived post-scan reconcile runs after the last register batch and
         // before the promise resolves, so StartupScanFuture waiters observe a
         // fully reconciled registry.
-        m_Registry.ReconcileDerivedSourceAfterScan(m_ScanRoot, newFiles.empty() ? nullptr : &newFiles);
+        m_Registry.ReconcileDerivedSourceAfterScan(m_ScanRoot, processed.Gaps);
 
         const size_t registered = registeredCount.load(std::memory_order_relaxed);
         Logger::Log::Debug("RegistryUpdateTask: Registered {} assets", registered);
 
-        return {.Status = AssetScanStatus::Complete, .RegisteredCount = registered};
+        return {.Status = processed.Gaps.IsEmpty() ? AssetScanStatus::Complete : AssetScanStatus::Partial,
+                .RegisteredCount = registered};
     }
     catch (const std::exception& e)
     {
@@ -581,7 +527,6 @@ AssetScanResult RegistryUpdateTask::Register()
 // registers them in one RegisterAssetMetadataBatch. False once the scan is
 // cancelled; the flag is read on entry, so a unit registers as a whole.
 bool RegistryUpdateTask::RegisterChunk(Vector<AssetMetadata>& metadataList, size_t chunk,
-                                       std::vector<AssetDatabase::ReconcileScanNewFile>& newFiles,
                                        std::atomic<size_t>& registeredCount)
 {
     if (IsCancelled())
@@ -603,7 +548,7 @@ bool RegistryUpdateTask::RegisterChunk(Vector<AssetMetadata>& metadataList, size
         batch.push_back(std::move(md));
     }
     if (!batch.empty())
-        registeredCount.fetch_add(m_Registry.RegisterAssetMetadataBatch(std::move(batch), &newFiles, m_ScanRead.Mark()),
+        registeredCount.fetch_add(m_Registry.RegisterAssetMetadataBatch(std::move(batch), m_ScanRead.Mark()),
                                   std::memory_order_relaxed);
     return true;
 }

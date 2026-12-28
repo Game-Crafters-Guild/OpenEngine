@@ -66,7 +66,7 @@ namespace GameEngine.Scripting
     }
 
     /// <summary>
-    /// A key of the keyboard, by its place on a US layout: Key.Q is the key left of W on every layout. World1 and World2 are the two extra keys some non-US layouts have.
+    /// A key of the keyboard, by its place on a US layout: Key.Q is the key left of W on every layout. The one exception is a binding with Control or Super: BindKey tells its rule. World1 and World2 are the two extra keys some non-US layouts have.
     /// </summary>
     public enum Key : int
     {
@@ -242,12 +242,24 @@ namespace GameEngine.Scripting
         {
         }
 
+        /// <summary>
+        /// True while the action is held.
+        /// </summary>
         [FieldOffset(0)]
         public bool Pressed;
+        /// <summary>
+        /// True in the frame the action transitioned to pressed.
+        /// </summary>
         [FieldOffset(1)]
         public bool JustPressed;
+        /// <summary>
+        /// True in the frame the action transitioned to released.
+        /// </summary>
         [FieldOffset(2)]
         public bool JustReleased;
+        /// <summary>
+        /// The axis value for the current frame, such as -1 to 1 or a pointer or scroll delta; 0 for button actions.
+        /// </summary>
         [FieldOffset(4)]
         public float Value;
     }
@@ -312,7 +324,7 @@ namespace GameEngine.Scripting
         }
 
         /// <summary>
-        /// Binds a key to an action. On an axis action the held key adds the scale to the action's value, so A at -1 and D at +1 make one axis. The binding counts while every required modifier is held and no forbidden one: forbid Control on S to tell S from Control+S.
+        /// Binds a key to an action. On an axis action the held key adds the scale to the action's value, so A at -1 and D at +1 make one axis. The binding counts while every required modifier is held and no forbidden one: forbid Control on S to tell S from Control+S. A binding that requires Super, or Control without Alt, names the letter that the player's keyboard prints on the key, so Control+Z is the key with a Z on it on every layout.
         /// </summary>
         /// <remarks>Call it on the main thread or from a system the engine runs. A call from a thread the engine does not run (Task.Run, a timer) throws EngineCallException.</remarks>
         public static void BindKey(StringId context, StringId action, Key key, float scale = 1f, ModifierFlags requiredMods = ModifierFlags.None, ModifierFlags forbiddenMods = ModifierFlags.None)

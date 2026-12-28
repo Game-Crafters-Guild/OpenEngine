@@ -3,6 +3,7 @@
 #include "Engine/Rendering/IEnvironmentSource.h"
 #include "Rendering/Core/Pipeline/PipelineIdentifiers.h" // GraphicsPipelineId, ComputePipelineId
 #include "Rendering/Core/RenderGraph/RGFrame.h" // RGContext
+#include "Rendering/Core/RenderGraph/RGSpreadBake.h"
 #include "Rendering/Sky/SkySettings.h"
 
 #include <cstdint>
@@ -63,6 +64,13 @@ class SkyEnvironmentSource final : public IEnvironmentSource
     /// in the cubes' units. Else the cubes as they are.
     EnvironmentSkyLightScale SkyLightScale() const override;
     void ScheduleBake(const EnvironmentBakeContext& ctx) override;
+    /// Swaps in both cubes of a spread bake whose every step executed, with their eye, and records the bake.
+    void PublishFinishedBake(ImageBasedLightingFeature& feature) override;
+
+    /// The frames of a spread bake (every bake after the first), one step a frame: the captures and mips, one
+    /// face prefilter a frame, then the diffuse convolve. The next frame publishes both cubes together. Each
+    /// frame declares every step's passes, idle when not due (RGSpreadBake), so a moving sun compiles no graph.
+    static constexpr uint32_t kSpreadBakeFrames = 8;
 
     // Digest of the sky state that the LUT the capture samples holds now (SkyRenderer::LightingSkyViewLut;
     // 0 before its first compute). The LUT can lag the live settings by a frame, so a digest-driven
@@ -80,6 +88,8 @@ class SkyEnvironmentSource final : public IEnvironmentSource
                                   uint32_t faceFilter = UINT32_MAX);
 
   private:
+    friend struct SkyEnvironmentSourceTestAccess;
+
     SkyRenderFeature* GetSky() const;
     bool HasActiveSky() const;
     GameEngine::Rendering::SkySettings GetEffectiveSettings() const;
@@ -88,7 +98,8 @@ class SkyEnvironmentSource final : public IEnvironmentSource
     bool EnsurePipelines(GameEngine::Rendering::IDevice& device,
                          const ImageBasedLightingFeature& feature);
 
-    // Per-pass execute bodies (record into the pass's command list).
+    // Per-pass execute bodies (record into the pass's command list). Each returns true when it recorded its draw
+    // or its dispatches, and false when it recorded none (for example, no pipeline).
     // Per-face capture UBO allocs, written into the frame upload ring at
     // declaration (SkyUBO block + AtmosphereUBO block). The ring guarantees
     // no aliasing across in-flight frames — replaces the old per-(face,
@@ -108,22 +119,84 @@ class SkyEnvironmentSource final : public IEnvironmentSource
                                                const Mathematics::Vector3& eyeUp) const;
     // `skyViewLut` is the sky-view LUT the face samples, the one the pass imported at
     // declaration (SkyRenderer::LightingSkyViewLut).
-    void RecordCaptureFace(GameEngine::Rendering::RenderGraph::RGContext& ctx,
+    bool RecordCaptureFace(GameEngine::Rendering::RenderGraph::RGContext& ctx,
                            ImageBasedLightingFeature& feature,
                            const CaptureFaceUploads& uploads,
                            GameEngine::Rendering::RenderGraph::RGTexture skyViewLut) const;
     // Box-downsample the env cube's mip `dstMip` from `dstMip - 1`. Run for each
     // mip 1..N-1 after the capture renders mip 0, so the convolve/prefilter read a
     // pre-blurred chain (kills the residual horizon-glow banding).
-    void RecordMipDownsample(GameEngine::Rendering::RenderGraph::RGContext& ctx,
+    bool RecordMipDownsample(GameEngine::Rendering::RenderGraph::RGContext& ctx,
                              ImageBasedLightingFeature& feature, uint32_t dstMip) const;
-    void RecordDiffuseConvolve(GameEngine::Rendering::RenderGraph::RGContext& ctx,
-                               ImageBasedLightingFeature& feature) const;
-    // `bakedLutDigest` is the digest `bakedLut` held at declaration. The bake records `bakedDigest` only
-    // when that LUT holds it at execution; else it records 0, so the next bake the throttle allows runs.
-    void RecordSpecularPrefilter(GameEngine::Rendering::RenderGraph::RGContext& ctx,
-                                 ImageBasedLightingFeature& feature, uint64_t bakedDigest,
-                                 GameEngine::Rendering::SkyViewLut bakedLut, uint64_t bakedLutDigest) const;
+    // Convolves the env cube into `store`, the storage view of an irradiance cube.
+    bool RecordDiffuseConvolve(GameEngine::Rendering::RenderGraph::RGContext& ctx,
+                               ImageBasedLightingFeature& feature,
+                               GameEngine::Rendering::TextureViewHandle store) const;
+    // Prefilters the faces faceBase .. faceBase + faceCount - 1 of each mip into `mipStores`, the storage view of
+    // each prefilter mip (GetPrefilterMipCount entries).
+    bool RecordSpecularPrefilter(GameEngine::Rendering::RenderGraph::RGContext& ctx,
+                                 ImageBasedLightingFeature& feature,
+                                 const GameEngine::Rendering::TextureViewHandle* mipStores, uint32_t faceBase,
+                                 uint32_t faceCount) const;
+
+    // The state of a spread bake between its frames.
+    struct SpreadBake
+    {
+        GameEngine::Rendering::RenderGraph::RGSpreadBake Clock{};
+        uint64_t Digest = 0;  // the digest at the first step; the publish records it as baked
+        Mathematics::Vector3 EyeUp{0.0f, 1.0f, 0.0f}; // the eye of the first step; every face captures it
+        float EyeAltitude = 0.0f;
+        bool LutMissed = false; // set at execution by a capture whose sky-view LUT its frame did not write
+        // The passes of the due steps, counted at declaration, and those of them that recorded their work, counted
+        // at execution. A frame that was not executed and a pass without a pipeline leave a difference.
+        uint32_t PassesDue = 0;
+        uint32_t PassesRun = 0;
+        bool AwaitsPublish = false; // the last step was declared, and PublishFinishedBake has not run since
+        bool EveryPassRan() const { return PassesRun == PassesDue; }
+    };
+    // The textures a face capture reads and writes, imported into one frame.
+    struct CaptureTargets
+    {
+        GameEngine::Rendering::RenderGraph::RGTexture EnvCube{};
+        GameEngine::Rendering::RenderGraph::RGTexture SkyView{};
+        GameEngine::Rendering::RenderGraph::RGTexture TransLut{};
+    };
+    CaptureTargets ImportCaptureTargets(GameEngine::Rendering::RenderGraph::RGFrame& frame,
+                                        const ImageBasedLightingFeature& feature) const;
+    GameEngine::Rendering::RenderGraph::RGTexture ImportIrradianceCube(GameEngine::Rendering::RenderGraph::RGFrame& frame,
+                                                                       const ImageBasedLightingFeature& feature) const;
+    // Declares the capture of `face` into mip 0 of the env cube, with the sky of the eye whose unit up is
+    // `eyeUp`; idle unless `due`. With `spread` set, it counts the pass there, and the execution records whether
+    // the face sampled a LUT its frame wrote.
+    void DeclareCaptureFace(GameEngine::Rendering::RenderGraph::RGFrame& frame, ImageBasedLightingFeature& feature,
+                            const CaptureTargets& targets, const char* name, int32_t phase, uint32_t face,
+                            const Mathematics::Vector3& eyeUp, bool due, SpreadBake* spread) const;
+    // Declares the env cube's mip chain, one pass a mip; idle unless `due`. `async` asks for the async compute
+    // queue. With `spread` set, it counts the passes there.
+    void DeclareEnvMips(GameEngine::Rendering::RenderGraph::RGFrame& frame, ImageBasedLightingFeature& feature,
+                        GameEngine::Rendering::RenderGraph::RGTexture envCube, bool async, bool due,
+                        SpreadBake* spread) const;
+    // Declares the diffuse convolve of the env cube into `irrCube`, whose storage view is `store`; idle unless
+    // `due`. With `spread` set, it counts the pass there.
+    void DeclareDiffuseConvolve(GameEngine::Rendering::RenderGraph::RGFrame& frame, ImageBasedLightingFeature& feature,
+                                GameEngine::Rendering::RenderGraph::RGTexture envCube,
+                                GameEngine::Rendering::RenderGraph::RGTexture irrCube,
+                                GameEngine::Rendering::TextureViewHandle store, bool async, bool due,
+                                SpreadBake* spread) const;
+    // Starts a spread bake of `digest` on the eye the lighting LUT holds now.
+    void StartSpreadBake(uint64_t digest);
+    // Declares the shape of a spread bake: every pass of every step, idle unless its step is due this frame.
+    // Then moves the clock on.
+    void DeclareSpreadShape(const EnvironmentBakeContext& ctx);
+    // Declares the whole bake of `digest` in one frame.
+    void DeclareWholeBake(const EnvironmentBakeContext& ctx, uint64_t digest);
+    // True when the LUT `lut` holds at execution the digest `heldDigest` it held at declaration.
+    bool IsLutWritten(GameEngine::Rendering::SkyViewLut lut, uint64_t heldDigest) const;
+    // Records the bake of `digest` as done: `digest` when its captures sampled LUTs their frames wrote, else 0,
+    // so the next bake the throttle allows runs.
+    static void RecordBaked(ImageBasedLightingFeature& feature, uint64_t digest, bool lutsWritten);
+
+    SpreadBake m_Spread{};
 
     RenderServices* m_Services = nullptr;
     std::optional<SkyEnvironmentProbeOverrides> m_ProbeOverrides{};

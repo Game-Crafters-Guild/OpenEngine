@@ -2,9 +2,10 @@
 // RenderServices (A1.2). Owns bookkeeping only: anything that blends view
 // state with device writes, world lights, draw-builder queries, or spine
 // values stays on RenderServices and reads through this object. RenderServices
-// owns it BY VALUE (rs.Views()) — lifetime is identical to today's, and the
-// world-pass execute lambdas read spans into this storage AFTER declaration
-// returns, so the storage must never move/reallocate mid-frame.
+// owns it BY VALUE (rs.Views()). AllocateView and ReleaseView move the view
+// list, also mid-frame: a reference from GetViews or FindViewDesc is valid
+// until the next add or release. Code that can reach an add or a release
+// while it reads a view keeps the view id or a copy (RenderPipelineInstance::Declare).
 
 #pragma once
 
@@ -18,6 +19,7 @@
 #include "Engine/Rendering/DrawCommand.h"         // DrawCommand
 #include "Engine/Rendering/DepthPassTypes.h"      // DepthPassType
 #include "Engine/Rendering/ParallaxReliefDepth.h" // ReliefDepthSource
+#include "Engine/Rendering/PrepassTestedHeadSet.h"
 #include "Components/Rendering/PostProcessVolume.h" // kDefaultManualExposureEv
 #include "Components/Rendering/ExposureCompensationCurve.h"
 #include "Engine/Rendering/PostProcessSettings.h" // PostProcessSettings
@@ -56,6 +58,15 @@ inline constexpr float kMaxRenderScale = 2.0f;
 // A render scale within this of 1.0 is treated as native: the split is skipped
 // entirely so scale 1.0 is byte-identical to the pre-split path.
 inline constexpr float kRenderScaleNativeEpsilon = 0.005f;
+
+/// What a scene load does to the drawn world of the views that follow a world's active camera
+/// (ViewRegistry::HoldActiveCameraViewsWorld).
+enum class WorldDrawingHold : uint8
+{
+    None,   ///< The views draw the world as the camera says.
+    Paused, ///< The views draw no world (ViewDesc::worldPaused).
+    Hidden, ///< The views draw the world unseen (ViewDesc::worldHidden).
+};
 
 class ViewRegistry
 {
@@ -235,6 +246,20 @@ public:
         // WorldPassKeywords, kept across BeginFrame: the scene warm reads it outside the frame's
         // declaration window. nullopt = no world pass and no paused frame yet.
         std::optional<Rendering::MaterialKeyword> DeclaredWorldPassKeywords;
+        // What a color pass of the view draws its materials with.
+        struct ColorPassKey
+        {
+            Rendering::PipelineFormatKey Formats{};
+            Rendering::MaterialKeyword Keywords = Rendering::MaterialKeyword::None;
+        };
+        // The passes that draw the materials the world pass leaves to them: the transmissive pass the glass, the
+        // sorted pass the order-dependent blends. Snapshotted at their declaration, or by a paused view, and kept
+        // across BeginFrame for the scene warm. nullopt = the world pass draws that class.
+        std::optional<ColorPassKey> TransmissivePassKey;
+        std::optional<ColorPassKey> SortedPassKey;
+        // The Mask heads whose colour draw tests Equal against the camera prepass's depth, as the view's world
+        // pass decided them last. Kept across frames: the world pass decides again only when an input changes.
+        PrepassTestedHeadSet PrepassTestedHeads;
 
         // The light UBO that WriteViewLightBuffer wrote last. The world pass and the shader-graph
         // preview bind this buffer, so a pass never binds a slot that its frame did not write.
@@ -256,9 +281,6 @@ public:
                     return true;
             return false;
         }
-        // HasTransmissionInView memo, stamped with the device frame index so it
-        // self-invalidates next frame without manual clearing. {frameIndex, result}.
-        std::pair<uint64_t, bool> TransmissionMemo{~0ull, false};
 
     private:
         // Light UBO ring, IDevice::GetFrameRingDepth() deep: WriteViewLightBuffer fills one slot
@@ -317,7 +339,9 @@ public:
     // Destroys the view's per-view GPU and CPU state and erases its per-view settings, then calls each
     // view-released handler. Returns false, and calls no handler, for an unknown or released id.
     bool ReleaseView(Rendering::ViewId id);
+    /// Valid until the next AllocateView or ReleaseView, which move the view list.
     const Rendering::ViewDesc* FindViewDesc(Rendering::ViewId id) const;
+    /// Its elements are valid until the next AllocateView or ReleaseView, which move the view list.
     const std::vector<Rendering::ViewDesc>& GetViews() const { return m_Views; }
     Rendering::CameraData ResolveCameraData(Rendering::ViewId viewId) const;
 
@@ -436,18 +460,20 @@ public:
     /// where the view is allocated: the frame's world scatter then skips the view's color slice.
     void SetViewSchedulesOwnScatter(Rendering::ViewId id);
     /// Pauses or resumes the world drawing of a view (ViewDesc::worldPaused). A paused view
-    /// clears its output to its clear colour and keeps presenting the UI over it.
+    /// clears its output to its clear colour and keeps presenting the UI over it. A view that
+    /// HoldActiveCameraViewsWorld holds paused stays paused.
     void SetViewWorldPaused(Rendering::ViewId id, bool paused);
     /// Makes the world pause of a view follow its world's active camera
     /// (ViewDesc::worldPauseFollowsActiveCamera).
     void SetViewWorldPauseFollowsActiveCamera(Rendering::ViewId id);
     /// Pauses or resumes the world drawing of each view of `worldId` whose pause follows its
-    /// world's active camera.
+    /// world's active camera. Views that HoldActiveCameraViewsWorld holds paused stay paused.
     void SetActiveCameraViewsWorldPaused(uint64 worldId, bool paused);
-    /// Hides or shows the drawn world of each view of `worldId` whose pause follows its world's
-    /// active camera (ViewDesc::worldHidden), whatever camera is active. A view that starts to
-    /// follow the world while it is hidden is hidden too.
-    void SetActiveCameraViewsWorldHidden(uint64 worldId, bool hidden);
+    /// Pauses or hides the world of each view of `worldId` whose pause follows its world's active
+    /// camera, whatever camera is active and whatever its WorldDrawingPaused says, until a call with
+    /// another hold. A view that starts to follow the world meanwhile is held too. When a pause ends,
+    /// the views take the camera's own pause at the next extraction.
+    void HoldActiveCameraViewsWorld(uint64 worldId, WorldDrawingHold hold);
 
     void SetViewWorldId(Rendering::ViewId id, uint64 worldId);
     void SetViewCullingStrategy(Rendering::ViewId id,
@@ -498,8 +524,10 @@ public:
 
     void SetViewPostProcessOverride(Rendering::ViewId viewId, const PostProcessSettings& settings);
     void ClearViewPostProcessOverride(Rendering::ViewId viewId);
+    /// Copies `volumes` into the view's own local fog list, which the view reads instead of its world's list.
+    /// `volumes` must not point into this list.
     void SetViewVolumetricFogVolumesOverride(Rendering::ViewId viewId,
-                                             std::vector<VolumetricFogLocalVolume> volumes);
+                                             std::span<const VolumetricFogLocalVolume> volumes);
     void ClearViewVolumetricFogVolumesOverride(Rendering::ViewId viewId);
 
     // Pipeline sky pass will draw the backdrop for this view before the world pass.
@@ -625,8 +653,8 @@ public:
 private:
     friend struct ViewRegistryTestAccess;
 
-    // Sets the view's worldHidden: it follows its world's active camera and its world is hidden.
-    void ApplyWorldHidden(Rendering::ViewDesc& view) const;
+    // Sets the view's worldHidden, and its worldPaused while its world is held paused.
+    void ApplyWorldHold(Rendering::ViewDesc& view) const;
 
     // Logical camera registry (shared across ECS and editor callers).
     std::vector<Rendering::CameraInfo> m_Cameras;
@@ -644,8 +672,13 @@ private:
     // Not a KeptViewNames: the caller gives the text at registration, the id is the whole key, and a camera is no view.
     FlatMap<Rendering::ViewId, std::unique_ptr<std::string>> m_ViewNames;
     FlatMap<Rendering::CameraId, std::unique_ptr<std::string>> m_CameraNames;
-    // The worlds whose drawn world SetActiveCameraViewsWorldHidden hides.
-    std::vector<uint64> m_HiddenWorlds;
+    // The worlds that HoldActiveCameraViewsWorld pauses or hides.
+    struct HeldWorld
+    {
+        uint64 WorldId = 0;
+        WorldDrawingHold Hold = WorldDrawingHold::None;
+    };
+    std::vector<HeldWorld> m_HeldWorlds;
     std::unordered_map<Rendering::ViewId, uint64> m_ViewExtractionFrames;
     std::unordered_map<uint64, uint64> m_WorldExtractionFrames;
 

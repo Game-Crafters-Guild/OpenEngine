@@ -14,6 +14,7 @@
 #include "ECS/World.h"
 #include "JobSystem/JobCounter.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "SteppedScenePlan.h"
 
 #include <atomic>
 #include <cstdint>
@@ -162,9 +163,9 @@ struct KnownPlan
         }
     }
 
-    std::vector<SystemWaveTrace::Frame> Frames()
+    SystemWaveTrace::FrameSet Frames()
     {
-        std::vector<SystemWaveTrace::Frame> frames;
+        SystemWaveTrace::FrameSet frames;
         Manager.GetWaveTrace().CopyFrames(frames, SystemWaveTrace::kFrameCapacity);
         return frames;
     }
@@ -183,7 +184,8 @@ TEST(SystemWaveTraceTest, RecordsEveryWaveForkJoinAndBodyOfAKnownPlan)
     known.Manager.GetWaveTrace().SetEnabled(true);
     known.Run(kFrames);
 
-    const std::vector<SystemWaveTrace::Frame> frames = known.Frames();
+    const SystemWaveTrace::FrameSet copied = known.Frames();
+    const std::vector<SystemWaveTrace::Frame>& frames = copied.Frames;
     ASSERT_EQ(frames.size(), static_cast<size_t>(kFrames));
     EXPECT_EQ(known.Manager.GetWaveTrace().GetFramesRecorded(), static_cast<uint64>(kFrames));
 
@@ -192,8 +194,8 @@ TEST(SystemWaveTraceTest, RecordsEveryWaveForkJoinAndBodyOfAKnownPlan)
         SCOPED_TRACE("frame " + std::to_string(f));
         const SystemWaveTrace::Frame& frame = frames[f];
         EXPECT_EQ(frame.Index, f);
-        ASSERT_EQ(frame.WaveCount, 3u);
-        ASSERT_EQ(frame.SystemCount, 7u);
+        ASSERT_EQ(frame.Waves.size(), 3u);
+        ASSERT_EQ(frame.Systems.size(), 7u);
         EXPECT_EQ(frame.DroppedWaves, 0u);
         EXPECT_EQ(frame.DroppedSystems, 0u);
 
@@ -282,7 +284,7 @@ TEST(SystemWaveTraceTest, RecordsNothingWhileDisabledAndClearsWhenEnabledAgain)
     known.Run(3);
     EXPECT_FALSE(trace.IsEnabled());
     EXPECT_EQ(trace.GetFramesRecorded(), 0u);
-    EXPECT_TRUE(known.Frames().empty());
+    EXPECT_TRUE(known.Frames().Frames.empty());
 
     trace.SetEnabled(true);
     known.Run(4);
@@ -290,12 +292,13 @@ TEST(SystemWaveTraceTest, RecordsNothingWhileDisabledAndClearsWhenEnabledAgain)
     known.Run(3);
     // Disabling keeps what was recorded and records nothing more.
     EXPECT_EQ(trace.GetFramesRecorded(), 4u);
-    EXPECT_EQ(known.Frames().size(), 4u);
+    EXPECT_EQ(known.Frames().Frames.size(), 4u);
 
     trace.SetEnabled(true);
     EXPECT_EQ(trace.GetFramesRecorded(), 0u);
     known.Run(2);
-    const std::vector<SystemWaveTrace::Frame> frames = known.Frames();
+    const SystemWaveTrace::FrameSet copied = known.Frames();
+    const std::vector<SystemWaveTrace::Frame>& frames = copied.Frames;
     ASSERT_EQ(frames.size(), 2u);
     EXPECT_EQ(frames[0].Index, 0u);
 }
@@ -310,14 +313,15 @@ TEST(SystemWaveTraceTest, ChangingTheSystemSetDropsRecordedFrames)
 
     known.Manager.AddSystem<NamedSystem>("Late");
     EXPECT_EQ(trace.GetFramesRecorded(), 0u);
-    EXPECT_TRUE(known.Frames().empty());
+    EXPECT_TRUE(known.Frames().Frames.empty());
 
     // The late system ran as its own trailing wave in the frames after the change.
     known.Run(2);
-    const std::vector<SystemWaveTrace::Frame> frames = known.Frames();
+    const SystemWaveTrace::FrameSet copied = known.Frames();
+    const std::vector<SystemWaveTrace::Frame>& frames = copied.Frames;
     ASSERT_EQ(frames.size(), 2u);
-    ASSERT_EQ(frames[1].WaveCount, 4u);
-    EXPECT_EQ(known.NameOf(frames[1].Systems[frames[1].SystemCount - 1]), "Late");
+    ASSERT_EQ(frames[1].Waves.size(), 4u);
+    EXPECT_EQ(known.NameOf(frames[1].Systems[frames[1].Systems.size() - 1]), "Late");
 
     known.Manager.RetireSystem(7);
     EXPECT_EQ(trace.GetFramesRecorded(), 0u);
@@ -329,35 +333,170 @@ TEST(SystemWaveTraceTest, DisabledSystemsAreNotRecorded)
     known.Manager.SetSystemEnabledByName("B", false);
     known.Manager.GetWaveTrace().SetEnabled(true);
     known.Run(1);
-    const std::vector<SystemWaveTrace::Frame> frames = known.Frames();
+    const SystemWaveTrace::FrameSet copied = known.Frames();
+    const std::vector<SystemWaveTrace::Frame>& frames = copied.Frames;
     ASSERT_EQ(frames.size(), 1u);
-    EXPECT_EQ(frames[0].SystemCount, 6u);
+    EXPECT_EQ(frames[0].Systems.size(), 6u);
     EXPECT_EQ(frames[0].Waves[0].Forks, 2u);
     EXPECT_LE(frames[0].WaveForkPublishes, 4u);
 }
 
-TEST(SystemWaveTraceTest, WavesPastTheFixedTableAreCountedAsDropped)
+// The tables of an armed trace hold the whole plan: each Frame wave once and each run of
+// Simulation waves once a step, with every system update that they run.
+TEST(SystemWaveTraceTest, RecordsEveryWaveAndSystemOfASteppedPlan)
 {
+    using test::SteppedScenePlan;
     JobSystem::WorkStealingThreadPool pool(kWorkers);
     World world(nullptr);
     SystemManager manager(&pool);
-    constexpr size_t kWaves = SystemWaveTrace::kMaxWavesPerFrame + 6;
+    SteppedScenePlan::Install(manager);
+    manager.GetWaveTrace().SetEnabled(true);
+    manager.Update(world, SteppedScenePlan::kFourStepDelta);
+    ASSERT_EQ(world.GetSimulationClock().GetStepsThisFrame(), 4u);
+
+    SystemWaveTrace::FrameSet copied;
+    manager.GetWaveTrace().CopyFrames(copied, 1);
+    const std::vector<SystemWaveTrace::Frame>& frames = copied.Frames;
+    ASSERT_EQ(frames.size(), 1u);
+    const SystemWaveTrace::Frame& frame = frames[0];
+    EXPECT_EQ(frame.DroppedWaves, 0u);
+    EXPECT_EQ(frame.DroppedSystems, 0u);
+    ASSERT_EQ(frame.Waves.size(), SteppedScenePlan::WavesPerFrame(4));
+    ASSERT_EQ(frame.Systems.size(), SteppedScenePlan::SystemsPerFrame(4));
+    std::vector<uint32> samples(manager.GetSequentialSystemCount(), 0);
+    for (size_t s = 0; s < frame.Systems.size(); ++s)
+        ++samples[frame.Systems[s].Slot];
+    for (size_t slot = 0; slot < samples.size(); ++slot)
+        EXPECT_EQ(samples[slot], SteppedScenePlan::IsStep(slot) ? 4u : 1u) << "slot " << slot;
+}
+
+// The ring is sized for the step cap of the first traced frame. A higher cap later clears the ring
+// and sizes it again, so the first frame at the new cap records every wave and system update.
+TEST(SystemWaveTraceTest, ARiseOfTheStepCapSizesTheRingAgain)
+{
+    using test::SteppedPlanFrameSystem;
+    using test::SteppedPlanStepSystem;
+    JobSystem::WorkStealingThreadPool pool(kWorkers);
+    World world(nullptr);
+    SystemManager manager(&pool);
+    for (int i = 0; i < 2; ++i)
+        manager.AddSystem<SteppedPlanFrameSystem>();
+    for (int i = 0; i < 3; ++i)
+        manager.AddSystem<SteppedPlanStepSystem>();
+    for (int i = 0; i < 2; ++i)
+        manager.AddSystem<SteppedPlanFrameSystem>();
     SystemExecutionPlan plan;
-    for (size_t i = 0; i < kWaves; ++i)
-    {
-        manager.AddSystem<NamedSystem>("Single");
-        plan.Waves.push_back({{i}});
-    }
+    plan.Waves.push_back({{0, 1}, SystemCadence::Frame});
+    plan.Waves.push_back({{2, 3, 4}, SystemCadence::Simulation});
+    plan.Waves.push_back({{5, 6}, SystemCadence::Frame});
     manager.SetExecutionPlan(std::move(plan));
+    SystemWaveTrace& trace = manager.GetWaveTrace();
+    trace.SetEnabled(true);
+
+    // Four steps: the ring holds 1 + 4 + 1 waves and 2 + 12 + 2 systems a frame.
+    constexpr float32 kLongFrame = 0.2f;
+    manager.Update(world, kLongFrame);
+    ASSERT_EQ(world.GetSimulationClock().GetStepsThisFrame(), 4u);
+    ASSERT_EQ(trace.GetFramesRecorded(), 1u);
+    ASSERT_TRUE(world.GetSimulationClock().SetMaxStepsPerFrame(6));
+    manager.Update(world, kLongFrame);
+    ASSERT_EQ(world.GetSimulationClock().GetStepsThisFrame(), 6u);
+
+    // The frame of four steps went with the reset; the frame of six steps is whole.
+    EXPECT_EQ(trace.GetFramesRecorded(), 1u);
+    SystemWaveTrace::FrameSet copied;
+    trace.CopyFrames(copied, SystemWaveTrace::kFrameCapacity);
+    const std::vector<SystemWaveTrace::Frame>& frames = copied.Frames;
+    ASSERT_EQ(frames.size(), 1u);
+    const SystemWaveTrace::Frame& frame = frames[0];
+    EXPECT_EQ(frame.Index, 0u);
+    EXPECT_EQ(frame.DroppedWaves, 0u);
+    EXPECT_EQ(frame.DroppedSystems, 0u);
+    EXPECT_EQ(frame.Waves.size(), 1u + 6u + 1u);
+    EXPECT_EQ(frame.Systems.size(), 2u + 3u * 6u + 2u);
+}
+
+// A step cap whose frame needs more than 4 GiB of samples is cut to the ring's budget.
+TEST(SystemWaveTraceTest, AStepCapPastFourGiBOfSamplesIsCutToTheRingBudget)
+{
+    World world(nullptr);
+    SystemManager manager;
+    manager.AddSystem<test::SteppedPlanStepSystem>();
+    SystemExecutionPlan plan;
+    plan.Waves.push_back({{0}, SystemCadence::Simulation});
+    manager.SetExecutionPlan(std::move(plan));
+    ASSERT_TRUE(world.GetSimulationClock().SetMaxStepsPerFrame(uint32{1} << 26));
+    SystemWaveTrace& trace = manager.GetWaveTrace();
+    trace.SetEnabled(true);
+    manager.Update(world, 0.0f);
+    const SystemWaveTrace::FrameCapacity capacity = trace.GetFrameCapacity();
+    EXPECT_TRUE(trace.IsCutToBudget());
+    EXPECT_GT(capacity.Systems, 0u);
+    EXPECT_LE(SystemWaveTrace::kFrameCapacity * (capacity.Waves * sizeof(SystemWaveTrace::WaveSample) +
+                                                capacity.Systems * sizeof(SystemWaveTrace::SystemSample)),
+              SystemWaveTrace::kRingByteBudget);
+}
+
+// A frame that the budget cut stays in the ring after the step cap falls, so the cut flag stays set
+// until the next reset: a reply never shows the cut frame's drops without the budget's note.
+TEST(SystemWaveTraceTest, TheCutFlagStaysSetUntilTheNextReset)
+{
+    constexpr uint32 kSteps = 4096;
+    World world(nullptr);
+    SystemManager manager;
+    manager.AddSystem<test::SteppedPlanStepSystem>();
+    SystemExecutionPlan plan;
+    plan.Waves.push_back({{0}, SystemCadence::Simulation});
+    manager.SetExecutionPlan(std::move(plan));
+    SimulationClock& clock = world.GetSimulationClock();
+    ASSERT_TRUE(clock.SetMaxStepsPerFrame(kSteps));
+    ASSERT_TRUE(clock.SetFixedDeltaSeconds(SimulationClock::kMaxFrameDeltaSeconds / kSteps));
+    SystemWaveTrace& trace = manager.GetWaveTrace();
+    trace.SetEnabled(true);
+    constexpr float32 kLongFrame = static_cast<float32>(SimulationClock::kMaxFrameDeltaSeconds);
+    manager.Update(world, kLongFrame);
+    ASSERT_TRUE(trace.IsCutToBudget());
+
+    // A quarter of the cap fits the ring, so nothing resets and the cut frame stays.
+    ASSERT_TRUE(clock.SetMaxStepsPerFrame(kSteps / 4));
+    manager.Update(world, kLongFrame);
+    ASSERT_EQ(trace.GetFramesRecorded(), 2u);
+    EXPECT_TRUE(trace.IsCutToBudget());
+
+    trace.Clear();
+    manager.Update(world, kLongFrame);
+    EXPECT_FALSE(trace.IsCutToBudget());
+}
+
+// A plan installed between traced updates sizes the tables again, so its first frame drops nothing.
+TEST(SystemWaveTraceTest, APlanChangeBetweenTracedUpdatesSizesTheTablesAgain)
+{
+    constexpr size_t kWaves = 70;
+    JobSystem::WorkStealingThreadPool pool(kWorkers);
+    World world(nullptr);
+    SystemManager manager(&pool);
+    for (size_t i = 0; i < kWaves; ++i)
+        manager.AddSystem<NamedSystem>("Single");
+    SystemExecutionPlan small;
+    small.Waves.push_back({{0}});
+    manager.SetExecutionPlan(std::move(small));
     manager.GetWaveTrace().SetEnabled(true);
     manager.Update(world, 0.016f);
 
-    std::vector<SystemWaveTrace::Frame> frames;
-    manager.GetWaveTrace().CopyFrames(frames, 1);
+    SystemExecutionPlan full;
+    for (size_t i = 0; i < kWaves; ++i)
+        full.Waves.push_back({{i}});
+    manager.SetExecutionPlan(std::move(full));
+    manager.Update(world, 0.016f);
+
+    SystemWaveTrace::FrameSet copied;
+    manager.GetWaveTrace().CopyFrames(copied, 1);
+    const std::vector<SystemWaveTrace::Frame>& frames = copied.Frames;
     ASSERT_EQ(frames.size(), 1u);
-    EXPECT_EQ(frames[0].WaveCount, SystemWaveTrace::kMaxWavesPerFrame);
-    EXPECT_EQ(frames[0].DroppedWaves, 6u);
-    EXPECT_EQ(frames[0].SystemCount, SystemWaveTrace::kMaxWavesPerFrame);
+    EXPECT_EQ(frames[0].DroppedWaves, 0u);
+    EXPECT_EQ(frames[0].DroppedSystems, 0u);
+    EXPECT_EQ(frames[0].Waves.size(), kWaves);
+    EXPECT_EQ(frames[0].Systems.size(), kWaves);
 }
 
 TEST(SystemWaveTraceTest, TheRingKeepsTheNewestFrames)
@@ -366,7 +505,8 @@ TEST(SystemWaveTraceTest, TheRingKeepsTheNewestFrames)
     known.Manager.GetWaveTrace().SetEnabled(true);
     constexpr int kRun = static_cast<int>(SystemWaveTrace::kFrameCapacity) + 10;
     known.Run(kRun);
-    const std::vector<SystemWaveTrace::Frame> frames = known.Frames();
+    const SystemWaveTrace::FrameSet copied = known.Frames();
+    const std::vector<SystemWaveTrace::Frame>& frames = copied.Frames;
     ASSERT_EQ(frames.size(), SystemWaveTrace::kFrameCapacity);
     EXPECT_EQ(frames.front().Index, 10u);
     EXPECT_EQ(frames.back().Index, static_cast<uint64>(kRun - 1));
@@ -374,6 +514,23 @@ TEST(SystemWaveTraceTest, TheRingKeepsTheNewestFrames)
     // wrapped frame's counts are its own.
     EXPECT_EQ(known.NameOf(frames.back().Systems[2]), "Nester");
     EXPECT_LE(frames.back().Systems[2].Publishes, NesterSystem::kNestedJobs);
+}
+
+// A copied FrameSet owns its samples, so the ring can move on.
+TEST(SystemWaveTraceTest, ACopiedFrameSetKeepsItsSamplesAfterTheRingMovesOn)
+{
+    KnownPlan known;
+    known.Manager.GetWaveTrace().SetEnabled(true);
+    known.Run(1);
+    SystemWaveTrace::FrameSet copied;
+    known.Manager.GetWaveTrace().CopyFrames(copied, 1);
+    ASSERT_EQ(copied.Frames.size(), 1u);
+    ASSERT_EQ(copied.Systems.size(), 7u);
+    EXPECT_EQ(copied.Frames[0].Systems.data(), copied.Systems.data());
+    EXPECT_EQ(copied.Frames[0].Waves.data(), copied.Waves.data());
+    const uint64 begin = copied.Frames[0].Systems[0].BeginNs;
+    known.Run(static_cast<int>(SystemWaveTrace::kFrameCapacity));
+    EXPECT_EQ(copied.Frames[0].Systems[0].BeginNs, begin);
 }
 
 TEST(SystemWaveTraceTest, TracedFramesStillFeedPerformanceTracking)

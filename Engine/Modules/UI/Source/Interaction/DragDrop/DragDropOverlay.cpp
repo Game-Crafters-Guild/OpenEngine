@@ -67,12 +67,12 @@ static float StackTopNearPointer(const DropHit& hit, float mouseY, float height,
 
 void DragDropOverlay::ResetIfDetached()
 {
-    if (m_Ghost && m_Ghost->GetParent() == nullptr)
+    if (const UIElement* ghost = m_Ghost.Get(); !ghost || !ghost->GetParent())
     {
-        m_Ghost = nullptr;
-        m_GhostIcon = nullptr;
-        m_GhostLabel = nullptr;
-        m_GhostBadge = nullptr;
+        m_Ghost = {};
+        m_GhostIcon = {};
+        m_GhostLabel = {};
+        m_GhostBadge = {};
         m_LastGhostText.clear();
         m_LastGhostIconKind = DragGhostIconKind::None;
         m_LastGhostThumbnailEngineName.clear();
@@ -80,10 +80,10 @@ void DragDropOverlay::ResetIfDetached()
         m_LastGhostX = 0;
         m_LastGhostY = 0;
     }
-    if (m_Tooltip && m_Tooltip->GetParent() == nullptr)
+    if (const UIElement* tooltip = m_Tooltip.Get(); !tooltip || !tooltip->GetParent())
     {
-        m_Tooltip = nullptr;
-        m_TooltipLabel = nullptr;
+        m_Tooltip = {};
+        m_TooltipLabel = {};
         m_LastTooltipText.clear();
         m_LastTooltipVisible = false;
         m_LastTooltipX = 0;
@@ -96,84 +96,87 @@ void DragDropOverlay::EnsureGhost(UIElement* root)
     if (!root)
         return;
 
-    if (!m_Ghost)
+    UIElement* ghost = m_Ghost.Get();
+    if (!ghost)
     {
-        if (UIElement* el = root->FindById("ui-dnd-ghost"_sid))
+        ghost = root->FindById("ui-dnd-ghost"_sid);
+        if (ghost)
         {
-            m_Ghost = el;
-            m_GhostIcon = m_Ghost->FindById("ui-dnd-ghost-icon"_sid);
-            m_GhostLabel = dynamic_cast<Label*>(m_Ghost->FindById("ui-dnd-ghost-text"_sid));
-            m_GhostBadge = dynamic_cast<Label*>(m_Ghost->FindById("ui-dnd-ghost-badge"_sid));
+            m_Ghost = UIElement::MakeWeakRef(ghost);
+            m_GhostIcon = UIElement::MakeWeakRef(ghost->FindById("ui-dnd-ghost-icon"_sid));
+            m_GhostLabel = UIElement::MakeWeakRef(dynamic_cast<Label*>(ghost->FindById("ui-dnd-ghost-text"_sid)));
+            m_GhostBadge = UIElement::MakeWeakRef(dynamic_cast<Label*>(ghost->FindById("ui-dnd-ghost-badge"_sid)));
         }
     }
 
     // If a legacy/partial ghost exists in the tree, upgrade it in-place.
-    if (m_Ghost)
+    if (ghost)
     {
-        if (!m_GhostIcon)
+        if (!m_GhostIcon.Get())
         {
             auto icon = std::make_unique<UIElement>();
             icon->SetId("ui-dnd-ghost-icon");
             icon->AddClass("dnd-ghost-icon");
-            m_GhostIcon = icon.get();
-            m_Ghost->AddChild(std::move(icon));
+            m_GhostIcon = UIElement::MakeWeakRef(icon.get());
+            ghost->AddChild(std::move(icon));
         }
-        if (!m_GhostLabel)
+        if (!m_GhostLabel.Get())
         {
             auto lbl = std::make_unique<Label>();
             lbl->SetId("ui-dnd-ghost-text");
             lbl->AddClass("dnd-ghost-text");
-            m_GhostLabel = lbl.get();
-            m_Ghost->AddChild(std::move(lbl));
+            m_GhostLabel = UIElement::MakeWeakRef(lbl.get());
+            ghost->AddChild(std::move(lbl));
         }
-        if (!m_GhostBadge)
+        if (!m_GhostBadge.Get())
         {
             auto badge = std::make_unique<Label>();
             badge->SetId("ui-dnd-ghost-badge");
             badge->AddClass("dnd-ghost-badge");
             badge->AddClass("hidden");
-            m_GhostBadge = badge.get();
-            m_Ghost->AddChild(std::move(badge));
+            m_GhostBadge = UIElement::MakeWeakRef(badge.get());
+            ghost->AddChild(std::move(badge));
         }
     }
 
-    if (!m_Ghost)
+    if (!ghost)
     {
-        auto ghost = std::make_unique<UIElement>();
-        ghost->SetId("ui-dnd-ghost");
-        ghost->AddClass("drag-ghost");
-        ghost->AddClass("dnd-ghost");
+        auto created = std::make_unique<UIElement>();
+        created->SetId("ui-dnd-ghost");
+        created->AddClass("drag-ghost");
+        created->AddClass("dnd-ghost");
 
         auto icon = std::make_unique<UIElement>();
         icon->SetId("ui-dnd-ghost-icon");
         icon->AddClass("dnd-ghost-icon");
-        m_GhostIcon = icon.get();
-        ghost->AddChild(std::move(icon));
+        m_GhostIcon = UIElement::MakeWeakRef(icon.get());
+        created->AddChild(std::move(icon));
 
         auto lbl = std::make_unique<Label>();
         lbl->SetId("ui-dnd-ghost-text");
         lbl->AddClass("dnd-ghost-text");
-        m_GhostLabel = lbl.get();
-        ghost->AddChild(std::move(lbl));
+        m_GhostLabel = UIElement::MakeWeakRef(lbl.get());
+        created->AddChild(std::move(lbl));
 
         auto badge = std::make_unique<Label>();
         badge->SetId("ui-dnd-ghost-badge");
         badge->AddClass("dnd-ghost-badge");
         badge->AddClass("hidden");
-        m_GhostBadge = badge.get();
-        ghost->AddChild(std::move(badge));
+        m_GhostBadge = UIElement::MakeWeakRef(badge.get());
+        created->AddChild(std::move(badge));
 
-        m_Ghost = ghost.get();
-        root->AddChild(std::move(ghost));
+        ghost = created.get();
+        m_Ghost = UIElement::MakeWeakRef(ghost);
+        root->AddChild(std::move(created));
     }
-    if (m_Ghost)
+    if (ghost)
     {
-        m_Ghost->Style()
+        ghost->Style()
             .Set(Style::Position, PositionType::Absolute)
             .Set(Style::PointerEvents, false)
             .Set(Style::ZIndex, 9400);
         if (!m_LastGhostVisible)
-            m_Ghost->Style().Set(Style::Display, DisplayMode::None);
+            ghost->Style().Set(Style::Display, DisplayMode::None);
     }
 }
 
@@ -182,26 +185,29 @@ void DragDropOverlay::EnsureTooltip(UIElement* root)
     if (!root)
         return;
 
-    if (!m_Tooltip)
+    UIElement* tooltip = m_Tooltip.Get();
+    if (!tooltip)
     {
-        if (UIElement* el = root->FindById("ui-dnd-tooltip"_sid))
+        tooltip = root->FindById("ui-dnd-tooltip"_sid);
+        if (tooltip)
         {
-            m_Tooltip = el;
-            m_TooltipLabel = dynamic_cast<Label*>(m_Tooltip->FindById("ui-dnd-tooltip-text"_sid));
+            m_Tooltip = UIElement::MakeWeakRef(tooltip);
+            m_TooltipLabel =
+                UIElement::MakeWeakRef(dynamic_cast<Label*>(tooltip->FindById("ui-dnd-tooltip-text"_sid)));
         }
     }
 
     // Upgrade legacy/partial tooltip.
-    if (m_Tooltip && !m_TooltipLabel)
+    if (tooltip && !m_TooltipLabel.Get())
     {
         auto text = std::make_unique<Label>();
         text->SetId("ui-dnd-tooltip-text");
         text->AddClass("dnd-tooltip-text");
-        m_TooltipLabel = text.get();
-        m_Tooltip->AddChild(std::move(text));
+        m_TooltipLabel = UIElement::MakeWeakRef(text.get());
+        tooltip->AddChild(std::move(text));
     }
 
-    if (!m_Tooltip)
+    if (!tooltip)
     {
         auto tip = std::make_unique<UIElement>();
         tip->SetId("ui-dnd-tooltip");
@@ -210,20 +216,21 @@ void DragDropOverlay::EnsureTooltip(UIElement* root)
         auto text = std::make_unique<Label>();
         text->SetId("ui-dnd-tooltip-text");
         text->AddClass("dnd-tooltip-text");
-        m_TooltipLabel = text.get();
+        m_TooltipLabel = UIElement::MakeWeakRef(text.get());
         tip->AddChild(std::move(text));
 
-        m_Tooltip = tip.get();
+        tooltip = tip.get();
+        m_Tooltip = UIElement::MakeWeakRef(tooltip);
         root->AddChild(std::move(tip));
     }
-    if (m_Tooltip)
+    if (tooltip)
     {
-        m_Tooltip->Style()
+        tooltip->Style()
             .Set(Style::Position, PositionType::Absolute)
             .Set(Style::PointerEvents, false)
             .Set(Style::ZIndex, 9500);
         if (!m_LastTooltipVisible)
-            m_Tooltip->Style().Set(Style::Display, DisplayMode::None);
+            tooltip->Style().Set(Style::Display, DisplayMode::None);
     }
 }
 
@@ -238,8 +245,10 @@ void DragDropOverlay::Update(UIElement* root, const DragDropManager& dnd, float 
     const DropHit& hit = dnd.GetCurrentHit();
     const DropFeedback& feedback = dnd.GetCurrentFeedback();
     const bool showReason = !feedback.Allowed && !feedback.Reason.empty();
-    const float reasonHeight = showReason && m_Tooltip ? m_Tooltip->GetLayoutHeight() : 0.0f;
-    const float ghostHeight = m_Ghost ? m_Ghost->GetLayoutHeight() : 0.0f;
+    const UIElement* shownTooltip = m_Tooltip.Get();
+    const UIElement* shownGhost = m_Ghost.Get();
+    const float reasonHeight = showReason && shownTooltip ? shownTooltip->GetLayoutHeight() : 0.0f;
+    const float ghostHeight = shownGhost ? shownGhost->GetLayoutHeight() : 0.0f;
 
     // Ghost
     {
@@ -249,12 +258,15 @@ void DragDropOverlay::Update(UIElement* root, const DragDropManager& dnd, float 
         if (showGhost)
         {
             EnsureGhost(root);
-            if (m_GhostLabel && m_LastGhostText != p.DisplayLabel)
+            UIElement* ghost = m_Ghost.Get();
+            UIElement* icon = m_GhostIcon.Get();
+            Label* label = m_GhostLabel.Get();
+            if (label && m_LastGhostText != p.DisplayLabel)
             {
                 m_LastGhostText = p.DisplayLabel;
-                m_GhostLabel->SetText(m_LastGhostText);
+                label->SetText(m_LastGhostText);
             }
-            if (m_GhostIcon)
+            if (icon)
             {
                 const bool plateChanges = m_LastGhostIconKind != p.GhostIconKind ||
                                           m_LastGhostThumbnailEngineName != p.GhostThumbnailEngineName;
@@ -262,36 +274,36 @@ void DragDropOverlay::Update(UIElement* root, const DragDropManager& dnd, float 
                 {
                     const char* prev = GhostIconClassFor(m_LastGhostIconKind);
                     if (prev && *prev)
-                        m_GhostIcon->RemoveClass(prev);
-                    if (m_Ghost && m_LastGhostIconKind == DragGhostIconKind::Entity)
-                        m_Ghost->RemoveClass("dnd-ghost-entity-row");
+                        icon->RemoveClass(prev);
+                    if (ghost && m_LastGhostIconKind == DragGhostIconKind::Entity)
+                        ghost->RemoveClass("dnd-ghost-entity-row");
                     m_LastGhostIconKind = p.GhostIconKind;
                     const char* now = GhostIconClassFor(m_LastGhostIconKind);
                     if (now && *now)
-                        m_GhostIcon->AddClass(now);
-                    if (m_Ghost && m_LastGhostIconKind == DragGhostIconKind::Entity)
-                        m_Ghost->AddClass("dnd-ghost-entity-row");
+                        icon->AddClass(now);
+                    if (ghost && m_LastGhostIconKind == DragGhostIconKind::Entity)
+                        ghost->AddClass("dnd-ghost-entity-row");
                 }
                 if (m_LastGhostThumbnailEngineName != p.GhostThumbnailEngineName)
                 {
                     m_LastGhostThumbnailEngineName = p.GhostThumbnailEngineName;
                     if (!p.GhostThumbnailEngineName.empty())
                     {
-                        m_GhostIcon->AddClass("dnd-ghost-icon-thumbnail");
+                        icon->AddClass("dnd-ghost-icon-thumbnail");
                         constexpr std::string_view kEnginePrefix = "engine:";
                         constexpr std::string_view kFilePrefix = "file:";
                         constexpr std::string_view kEditorPrefix = "editor:";
                         const std::string& thumbnail = p.GhostThumbnailEngineName;
                         if (thumbnail.size() > kEnginePrefix.size() && thumbnail.starts_with(kEnginePrefix))
                         {
-                            m_GhostIcon->Style()
+                            icon->Style()
                                 .Set(Style::BackgroundImage,
                                      BackgroundImageSource::Resource(thumbnail.substr(kEnginePrefix.size())))
                                 .Set(Style::BackgroundSize, BackgroundSizeValue{BackgroundSizeMode::Contain});
                         }
                         else if (thumbnail.size() > kFilePrefix.size() && thumbnail.starts_with(kFilePrefix))
                         {
-                            UI::Layout::SetBackgroundPath(*m_GhostIcon, thumbnail.substr(kFilePrefix.size()));
+                            UI::Layout::SetBackgroundPath(*icon, thumbnail.substr(kFilePrefix.size()));
                         }
                         else if (thumbnail.size() > kEditorPrefix.size() && thumbnail.starts_with(kEditorPrefix))
                         {
@@ -300,13 +312,13 @@ void DragDropOverlay::Update(UIElement* root, const DragDropManager& dnd, float 
                             source.Kind = BackgroundImageSource::SourceKind::Path;
                             source.Value = thumbnail.substr(kEditorPrefix.size());
                             source.SourceAlias = "editor";
-                            m_GhostIcon->Style()
+                            icon->Style()
                                 .Set(Style::BackgroundImage, source)
                                 .Set(Style::BackgroundRepeatProp, BackgroundRepeat::NoRepeat)
                                 .Set(Style::BackgroundSize, BackgroundSizeValue{BackgroundSizeMode::Contain})
                                 .Set(Style::BackgroundPosition, BackgroundPositionValue::Percent(50.0f, 50.0f))
                                 .Reset(Style::BackgroundTint);
-                            m_GhostIcon->MarkDirty(UIElement::VisualDirty);
+                            icon->MarkDirty(UIElement::VisualDirty);
                         }
                         else
                         {
@@ -320,7 +332,7 @@ void DragDropOverlay::Update(UIElement* root, const DragDropManager& dnd, float 
                                 path.insert(n, "\\");
                                 n += 2;
                             }
-                            m_GhostIcon->Style()
+                            icon->Style()
                                 .Set(Style::BackgroundImage, BackgroundImageSource::Resource(std::move(path)))
                                 .Set(Style::BackgroundSize, BackgroundSizeValue{BackgroundSizeMode::Contain})
                                 .Set(Style::BackgroundPosition, BackgroundPositionValue::Percent(0.5f, 0.5f))
@@ -329,34 +341,34 @@ void DragDropOverlay::Update(UIElement* root, const DragDropManager& dnd, float 
                     }
                     else
                     {
-                        m_GhostIcon->RemoveClass("dnd-ghost-icon-thumbnail");
-                        m_GhostIcon->Style().Reset(Style::BackgroundImage).Reset(Style::BackgroundSize);
+                        icon->RemoveClass("dnd-ghost-icon-thumbnail");
+                        icon->Style().Reset(Style::BackgroundImage).Reset(Style::BackgroundSize);
                     }
                 }
                 // A thumbnail ghost floats its picture with no plate; an entity row keeps its row plate.
-                if (m_Ghost && plateChanges)
+                if (ghost && plateChanges)
                 {
                     if (!m_LastGhostThumbnailEngineName.empty() && m_LastGhostIconKind != DragGhostIconKind::Entity)
-                        m_Ghost->AddClass("dnd-ghost-has-thumbnail");
+                        ghost->AddClass("dnd-ghost-has-thumbnail");
                     else
-                        m_Ghost->RemoveClass("dnd-ghost-has-thumbnail");
+                        ghost->RemoveClass("dnd-ghost-has-thumbnail");
                 }
             }
 
             // Optional app-provided renderer hook (per payload type).
-            if (m_Ghost && m_GhostIcon && m_GhostLabel)
+            if (ghost && icon && label)
             {
                 if (const DragGhostRendererEntry* r = FindDragGhostRenderer(p.TypeId))
                 {
                     if (r->fn)
-                        r->fn(p, dnd.GetCurrentMods(), *m_Ghost, *m_GhostIcon, *m_GhostLabel, m_GhostBadge, r->userData);
+                        r->fn(p, dnd.GetCurrentMods(), *ghost, *icon, *label, m_GhostBadge.Get(), r->userData);
                 }
             }
 
-            if (m_Ghost)
+            if (ghost)
             {
                 // The ghost heads a stack under the pointer; a refusal reason sits under the ghost.
-                const float width = std::max(m_Ghost->GetLayoutWidth(), kUnmeasuredSizePx);
+                const float width = std::max(ghost->GetLayoutWidth(), kUnmeasuredSizePx);
                 const float stackHeight = ghostHeight + (reasonHeight > 0.0f ? kOverlayGapPx + reasonHeight : 0.0f);
                 const float x = ClampToViewport(mouseX + kRightOfPointerPx, width, viewportW);
                 const float y = StackTopNearPointer(hit, mouseY, stackHeight, viewportH);
@@ -364,7 +376,7 @@ void DragDropOverlay::Update(UIElement* root, const DragDropManager& dnd, float 
                 const int yi = (int)std::lround(y);
                 if (!m_LastGhostVisible || xi != m_LastGhostX || yi != m_LastGhostY)
                 {
-                    m_Ghost->Style()
+                    ghost->Style()
                         .Set(Style::Display, DisplayMode::Flex)
                         .Set(Style::PositionLeft, StyleLength::Px((float)xi))
                         .Set(Style::PositionTop, StyleLength::Px((float)yi));
@@ -374,11 +386,11 @@ void DragDropOverlay::Update(UIElement* root, const DragDropManager& dnd, float 
                 m_LastGhostVisible = true;
             }
         }
-        else if (m_Ghost)
+        else if (UIElement* ghost = m_Ghost.Get())
         {
             if (m_LastGhostVisible)
             {
-                m_Ghost->Style().Set(Style::Display, DisplayMode::None);
+                ghost->Style().Set(Style::Display, DisplayMode::None);
                 m_LastGhostVisible = false;
             }
         }
@@ -389,14 +401,15 @@ void DragDropOverlay::Update(UIElement* root, const DragDropManager& dnd, float 
         if (showReason)
         {
             EnsureTooltip(root);
-            if (m_TooltipLabel && m_LastTooltipText != feedback.Reason)
+            Label* label = m_TooltipLabel.Get();
+            if (label && m_LastTooltipText != feedback.Reason)
             {
                 m_LastTooltipText = feedback.Reason;
-                m_TooltipLabel->SetText(m_LastTooltipText);
+                label->SetText(m_LastTooltipText);
             }
-            if (m_Tooltip)
+            if (UIElement* tooltip = m_Tooltip.Get())
             {
-                const float width = std::max(m_Tooltip->GetLayoutWidth(), kUnmeasuredSizePx);
+                const float width = std::max(tooltip->GetLayoutWidth(), kUnmeasuredSizePx);
                 const float x = ClampToViewport(mouseX + kRightOfPointerPx, width, viewportW);
                 const float y = m_LastGhostVisible ? static_cast<float>(m_LastGhostY) + ghostHeight + kOverlayGapPx
                                                    : StackTopNearPointer(hit, mouseY, reasonHeight, viewportH);
@@ -404,7 +417,7 @@ void DragDropOverlay::Update(UIElement* root, const DragDropManager& dnd, float 
                 const int yi = (int)std::lround(y);
                 if (!m_LastTooltipVisible || xi != m_LastTooltipX || yi != m_LastTooltipY)
                 {
-                    m_Tooltip->Style()
+                    tooltip->Style()
                         .Set(Style::Display, DisplayMode::Flex)
                         .Set(Style::PositionLeft, StyleLength::Px((float)xi))
                         .Set(Style::PositionTop, StyleLength::Px((float)yi));
@@ -414,11 +427,11 @@ void DragDropOverlay::Update(UIElement* root, const DragDropManager& dnd, float 
                 m_LastTooltipVisible = true;
             }
         }
-        else if (m_Tooltip)
+        else if (UIElement* tooltip = m_Tooltip.Get())
         {
             if (m_LastTooltipVisible)
             {
-                m_Tooltip->Style().Set(Style::Display, DisplayMode::None);
+                tooltip->Style().Set(Style::Display, DisplayMode::None);
                 m_LastTooltipVisible = false;
             }
         }
@@ -428,13 +441,13 @@ void DragDropOverlay::Update(UIElement* root, const DragDropManager& dnd, float 
 void DragDropOverlay::Hide()
 {
     ResetIfDetached();
-    if (m_Ghost)
+    if (UIElement* ghost = m_Ghost.Get())
     {
-        m_Ghost->Style().Set(Style::Display, DisplayMode::None);
+        ghost->Style().Set(Style::Display, DisplayMode::None);
     }
-    if (m_Tooltip)
+    if (UIElement* tooltip = m_Tooltip.Get())
     {
-        m_Tooltip->Style().Set(Style::Display, DisplayMode::None);
+        tooltip->Style().Set(Style::Display, DisplayMode::None);
     }
     m_LastGhostVisible = false;
     m_LastTooltipVisible = false;

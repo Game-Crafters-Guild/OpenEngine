@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -116,6 +117,12 @@ struct PassDepthDecl
     bool CopyBeforeLatePass = false;
     // The single-sample view depth copies (View.DepthResolved) the pass samples, by name.
     std::vector<std::string> SampledDepthCopies;
+    // The copy of the view depth after the world (View.DepthResolvedPostOcean, the copy the ocean
+    // surface step publishes), when a node published one apart from View.DepthResolved, and which of
+    // the two the late pass samples.
+    bool PostWorldDepthPublished = false;
+    bool SamplesPostWorldDepth = false;
+    bool SamplesDepthResolved = false;
 };
 
 // The depth attachment the named pass declared, if any, plus whether the same resource is also
@@ -311,8 +318,10 @@ PassDepthDecl DeclareTransmissiveWorld(Rendering::IDevice* device, uint32_t samp
 ///
 /// `withDepthResolve` puts the shipped pipeline's DepthResolve node first, which publishes the
 /// single-sample View.DepthResolved the late pass copies its depth from under MSAA.
+/// `withPostWorldResolve` adds, after the world pass, the copy that the ocean surface step publishes
+/// after the sea draws (View.DepthResolvedPostOcean).
 PassDepthDecl DeclareLateTransparentWorld(Rendering::IDevice* device, uint32_t samples,
-                                          bool withDepthResolve = false)
+                                          bool withDepthResolve = false, bool withPostWorldResolve = false)
 {
     PassDepthDecl out{};
     RenderServices rs;
@@ -365,6 +374,17 @@ PassDepthDecl DeclareLateTransparentWorld(Rendering::IDevice* device, uint32_t s
         p.enabled = true;
         p.perView = true;
         p.passJson = R"({"id":"World","type":"WorldRender"})";
+        bp.passes.push_back(p);
+    }
+    if (withPostWorldResolve)
+    {
+        RenderPipelineBlueprint::Pass p;
+        p.id = "ResolvePostOcean";
+        p.type = "DepthResolve";
+        p.enabled = true;
+        p.perView = true;
+        p.passJson = R"({"id":"ResolvePostOcean","type":"DepthResolve","output":"View.DepthResolvedPostOcean",)"
+                     R"("poolName":"Pipeline.DepthResolvedPostOcean.View"})";
         bp.passes.push_back(p);
     }
     {
@@ -461,6 +481,18 @@ PassDepthDecl DeclareLateTransparentWorld(Rendering::IDevice* device, uint32_t s
             out.CopySamplesDepthResolved = out.CopySamplesDepthResolved || a.Resource == depthResolved;
         }
         out.CopyBeforeLatePass = latePasses.size() == 1u && copyPass < latePasses.front();
+    }
+    RenderGraph::RGResourceId postWorldDepth = RenderGraph::kInvalidId;
+    if (const auto* fr = instance.FrameResourcesFor(&frame))
+        if (const auto it = fr->Textures.find({viewId, "View.DepthResolvedPostOcean"}); it != fr->Textures.end())
+            postWorldDepth = it->second.Id;
+    out.PostWorldDepthPublished = postWorldDepth != RenderGraph::kInvalidId && postWorldDepth != depthResolved;
+    for (const RenderGraph::RGAccessRecord& a : frame.Graph().Accesses())
+    {
+        if (latePasses.size() != 1u || a.Pass != latePasses.front() || a.Access != RenderGraph::RGAccess::Sampled)
+            continue;
+        out.SamplesPostWorldDepth = out.SamplesPostWorldDepth || a.Resource == postWorldDepth;
+        out.SamplesDepthResolved = out.SamplesDepthResolved || a.Resource == depthResolved;
     }
 
     frame.MarkOutput(samples > 1u ? resolve : color);
@@ -756,6 +788,29 @@ TEST(TransmissiveDepthAttachmentTests, LateTransparentAttachesACopyOfTheViewDept
     }
 }
 
+// The late pass's soft fade reads ge_sceneDepth. View.DepthResolved is copied before the sea draws, so a
+// fade against it ends in a hard cut along the waves. Where a node published the copy after the sea, the
+// pass samples that copy, at one sample and under MSAA.
+TEST(TransmissiveDepthAttachmentTests, LateTransparentFadesAgainstTheDepthCopiedAfterTheSea)
+{
+    auto* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+
+    for (const uint32_t samples : {1u, 4u})
+    {
+        SCOPED_TRACE(samples == 1u ? "one sample" : "4x MSAA");
+        const PassDepthDecl d = DeclareLateTransparentWorld(device, samples, /*withDepthResolve=*/true,
+                                                            /*withPostWorldResolve=*/true);
+        ASSERT_TRUE(d.PassDeclared) << "positive control: the LateTransparent pass must declare";
+        ASSERT_TRUE(d.DepthResolvedPublished) << "positive control: the DepthResolve node must publish its copy";
+        ASSERT_TRUE(d.PostWorldDepthPublished)
+            << "positive control: the copy after the world must be a resource apart from View.DepthResolved";
+        EXPECT_TRUE(d.SamplesPostWorldDepth) << "the soft fade must read the depth with the sea in it";
+        EXPECT_FALSE(d.SamplesDepthResolved) << "View.DepthResolved is copied before the sea draws";
+    }
+}
+
 // A node told what to draw draws only that; a list that names nothing, or names an unknown kind, is refused
 // with the fix, rather than declaring a node that draws nothing.
 TEST(TransmissiveDepthAttachmentTests, DrawsListNamesWhatTheNodeDraws)
@@ -773,6 +828,187 @@ TEST(TransmissiveDepthAttachmentTests, DrawsListNamesWhatTheNodeDraws)
         EXPECT_FALSE(node.Initialize("Transmissive", json, &error)) << json;
         EXPECT_NE(error.find("\"glass\""), std::string::npos) << json << ": " << error;
     }
+}
+
+// Publishes a color target under a graph name, as a composite that runs before the glass does.
+class LateOutputNode final : public IRenderPipelineNode
+{
+  public:
+    const char* GetTypeName() const override { return "TestLateOutput"; }
+    bool Initialize(std::string, std::string, std::string*) override { return true; }
+    void DeclareForView(ViewDeclare& d) override
+    {
+        d.PublishTexture("LateOutput", d.Frame.ImportPersistentTexture("TD.LateOutput", ColorTargetDesc(1u)));
+    }
+};
+
+// What the glass pass of a node declared.
+struct GlassPassDecl
+{
+    std::string ColorTarget;        // the graph name of its first color target; empty with no such pass
+    uint32_t ColorAttachments = 0u; // its color attachments
+    bool LateDeclared = false;      // the node's late transparent pass declared
+    bool GlassBeforeLate = false;   // the glass pass is declared before the late transparent pass
+};
+
+// The glass pass of a node, over a view with screen-space reflections active or not and with a late
+// transparent command or none.
+GlassPassDecl GlassPassOf(Rendering::IDevice* device, const char* glassNodeJson, bool reflectionsActive = false,
+                          bool lateCommand = false)
+{
+    GlassPassDecl out{};
+    RenderServices rs;
+    if (!rs.Initialize(device))
+        return out;
+    const CameraId camId = rs.Views().AllocateCamera("GlassOutCam");
+    CameraData cd{};
+    cd.view = Mathematics::Matrix4x4::Identity();
+    cd.proj = Mathematics::Matrix4x4::Identity();
+    cd.viewProj = Mathematics::Matrix4x4::Identity();
+    rs.Views().SetCameraData(camId, ::GameEngine::Tests::TestCameraWithEye(cd), {0.1f, 1000.0f});
+    const ViewId viewId = rs.Views().AllocateView("GlassOutView", camId);
+    rs.Views().SetViewRenderLayerMask(viewId, GameEngine::Rendering::RenderLayerMask::Default());
+    rs.Views().SetViewTargets(viewId, 0, 0, 0, Rendering::ViewClearConfig{});
+    PostProcessSettings pp{};
+    pp.SSSRIntensity = reflectionsActive ? 1.0f : 0.0f;
+    rs.Views().SetViewPostProcessOverride(viewId, pp);
+
+    RenderPipelineNodeRegistry registry;
+    if (!registry.Register("WorldRender", [] { return std::make_unique<Nodes::WorldRenderNode>(); }, true) ||
+        !registry.Register("TestLateOutput", [] { return std::make_unique<LateOutputNode>(); }, true) ||
+        !registry.Register("TransmissiveRender", [] { return std::make_unique<Nodes::TransmissivePassNode>(); }, true))
+    {
+        rs.Shutdown();
+        return out;
+    }
+    RenderPipelineBlueprint bp;
+    bp.pipelineName = "GlassOutputTest";
+    for (const auto& [id, type, json] :
+         {std::tuple<std::string, std::string, std::string>{"World", "WorldRender", R"({"id":"World","type":"WorldRender"})"},
+          {"LateOutput", "TestLateOutput", R"({"id":"LateOutput","type":"TestLateOutput"})"},
+          {"Glass", "TransmissiveRender", glassNodeJson}})
+    {
+        RenderPipelineBlueprint::Pass p;
+        p.id = id;
+        p.type = type;
+        p.enabled = true;
+        p.perView = true;
+        p.passJson = json;
+        bp.passes.push_back(p);
+    }
+    bp.outputs.push_back({"FinalColor", "View.Resolve"});
+    RenderPipelineInstance instance(rs, registry);
+    instance.SetBlueprint(bp);
+
+    Material glass = Material::TestFactory::Create(GUID::Generate(), "GlassMat", 32u);
+    Material::TestFactory::SetGraphicsPipelineId(glass, Rendering::GraphicsPipelineId{1u});
+    Material::TestFactory::SetGpuSceneMaterialIndex(glass, 1u);
+    {
+        Rendering::ShaderVariantKey key{};
+        key.materialKeywords |= Rendering::MaterialKeyword::Transmission;
+        Material::TestFactory::SetVariantKey(glass, key);
+    }
+
+    FramePools pools(device);
+    RenderGraph::RGFrame frame(device, &pools.Persistent, &pools.Transient, &pools.Ring);
+    frame.BeginFrame(0);
+    RenderGraph::RGTexture color = frame.ImportPersistentTexture("TD.Color", ColorTargetDesc(1u));
+    RenderGraph::RGTexture depth = frame.ImportPersistentTexture("TD.Depth", DepthTargetDesc(1u));
+
+    const Rendering::MeshGPUHandle mesh = RegisterTestMesh(rs);
+    rs.BeginWorldDrawFrame();
+    WorldSubmissionRecord rec{};
+    rec.viewId = viewId;
+    rec.meshHandle = mesh;
+    rec.material = &glass;
+    rec.renderLayerMask = GameEngine::Rendering::RenderLayerMask::Default();
+    rs.SubmitWorldSubmissions(std::span<const WorldSubmissionRecord>(&rec, 1u));
+    rs.BuildWorldBatchKeys();
+    // Emitted after BeginWorldDrawFrame, which resets the per-view streams.
+    if (lateCommand)
+        rs.EmitLateForwardCommand(viewId, DrawCommand{});
+
+    const std::vector<ViewTargetsRG> targets = {ViewTargetsRG{viewId, color, depth, {}}};
+    const std::vector<Rendering::ViewDesc> views(rs.Views().GetViews().begin(), rs.Views().GetViews().end());
+    instance.Declare(frame, targets, views);
+
+    const std::vector<RenderGraph::RGPassId> glassPasses =
+        GameEngine::Testing::RGQuery::DeclaredIds(frame.Graph(), Subtree{"TransmissiveRenderEntities"});
+    const std::vector<RenderGraph::RGPassId> latePasses =
+        GameEngine::Testing::RGQuery::DeclaredIds(frame.Graph(), Subtree{"LateTransparent"});
+    out.LateDeclared = !latePasses.empty();
+    if (glassPasses.size() == 1u)
+    {
+        // Pass ids count in the order of declaration.
+        out.GlassBeforeLate = out.LateDeclared && glassPasses.front() < latePasses.front();
+        for (const auto& att : frame.Attachments())
+        {
+            if (att.Pass != glassPasses.front() || att.IsDepth)
+                continue;
+            if (out.ColorAttachments++ == 0u)
+                if (const char* resource = frame.Graph().ResourceName(att.Tex))
+                    out.ColorTarget = resource;
+        }
+    }
+    frame.MarkOutput(color);
+    frame.Execute();
+    device->WaitForIdle();
+    rs.Shutdown();
+    return out;
+}
+
+// The clouds and the volumetric fog are composited by the scene's depth, and glass is not in the depth. A node
+// that names an "output" draws its glass into it: placed after the two composites, the glass is drawn over what
+// they made, and they do not lay their light over the glass.
+TEST(TransmissiveDepthAttachmentTests, GlassOfANodeThatNamesAnOutputCompositesIntoIt)
+{
+    auto* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+
+    EXPECT_EQ(GlassPassOf(device, R"({"id":"Glass","type":"TransmissiveRender","draws":["glass"]})").ColorTarget,
+              "TD.Color")
+        << "positive control: with no output named, the glass composites over the view's lit color";
+    EXPECT_EQ(GlassPassOf(device, R"({"id":"Glass","type":"TransmissiveRender","draws":["glass"],"output":"LateOutput"})")
+                  .ColorTarget,
+              "TD.LateOutput");
+}
+
+// Glass writes its pixel whole and does not blend: declared after the late transparents of its node, it would
+// erase the smoke in front of a window.
+TEST(TransmissiveDepthAttachmentTests, GlassOfANodeThatNamesAnOutputIsDeclaredBeforeItsLateTransparents)
+{
+    auto* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+
+    const GlassPassDecl decl = GlassPassOf(
+        device, R"({"id":"Glass","type":"TransmissiveRender","draws":["glass","lateTransparents"],"output":"LateOutput"})",
+        false, true);
+    ASSERT_EQ(decl.ColorTarget, "TD.LateOutput") << "positive control: the glass pass must declare into the output";
+    ASSERT_TRUE(decl.LateDeclared) << "positive control: the late transparent pass must declare";
+    EXPECT_TRUE(decl.GlassBeforeLate);
+}
+
+// The reflections run before a node that names an "output" and are the only reader of the slices that glass
+// writes: its glass attaches its color alone.
+TEST(TransmissiveDepthAttachmentTests, GlassOfANodeThatNamesAnOutputTakesNoReflectionSlices)
+{
+    Rendering::ShaderPackage pkg{};
+    if (!Rendering::LoadShaderPkg("Shaders/copy.shaderpkg", Rendering::ShaderSourceKind::SpirV, pkg))
+        GTEST_SKIP() << "copy.shaderpkg not staged: the scene-colour grab declines without it";
+    auto* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+
+    EXPECT_EQ(GlassPassOf(device, R"({"id":"Glass","type":"TransmissiveRender","draws":["glass"]})", true)
+                  .ColorAttachments,
+              4u)
+        << "positive control: glass drawn before the reflections takes the three slices beside its color";
+    EXPECT_EQ(GlassPassOf(device, R"({"id":"Glass","type":"TransmissiveRender","draws":["glass"],"output":"LateOutput"})",
+                          true)
+                  .ColorAttachments,
+              1u);
 }
 
 // Glass is not in the depth buffer, so at its pixels the world pass's reflection slices describe

@@ -68,12 +68,9 @@ private:
     Mathematics::WorldPosition m_Eye;
 };
 
-/// Find the active camera in the ECS world.
-///
-/// Currently returns the first entity with a Camera component and WorldTransform
-/// (with Transform as fallback). Returns std::nullopt if no camera entity exists.
-///
-/// Future: support priority/tag-based camera selection (e.g., MainCamera component).
+/// The camera that the Game View and the Player draw: of the active entities with an enabled Camera, the one that the
+/// Hierarchy lists first (Components::OneOfMany). Its pose is the WorldTransform, or the Transform while that holds no
+/// pose. std::nullopt when the world has no camera.
 std::optional<Camera> FindActiveCamera(ECS::World& world);
 
 class ViewRegistry;
@@ -86,8 +83,9 @@ class ViewRegistry;
 void DeclareGameCameraView(ViewRegistry& views, Rendering::ViewId view, const Camera* activeCamera);
 
 /// Copies the WorldDrawingPaused of the world's active camera into the game views of the world that
-/// DeclareGameCameraView declared. Extraction calls it before it reads the views, so the frame that
-/// resumes the camera extracts the world for the view that it draws.
+/// DeclareGameCameraView declared. Views that a scene load holds paused stay paused
+/// (ViewRegistry::HoldActiveCameraViewsWorld). Extraction calls it before it reads the views, so the
+/// frame that resumes the camera extracts the world for the view that it draws.
 void ApplyActiveCameraWorldPause(ViewRegistry& views, ECS::World& world);
 
 } // namespace GameEngine::Engine::Renderer

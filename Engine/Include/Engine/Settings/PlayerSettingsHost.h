@@ -30,6 +30,10 @@ struct PlayerSettingsTargets
     /// the player sizes: the editor, or a game in a fullscreen mode.
     std::function<void(int& width, int& height)> GetWindowSize;
     std::function<void(int width, int height)> SetWindowSize;
+    /// The presentation of the game's window and the pace of its loop. Empty in the editor, whose
+    /// window and loop are not the game's.
+    std::function<void(bool enabled)> SetVerticalSync;
+    std::function<void(uint32 framesPerSecond)> SetFrameRateLimit;
 };
 
 /// The calls that only a host makes on PlayerSettings: RuntimeHost and the editor give the shipped

@@ -82,23 +82,26 @@ bool OceanAlbedoSim::Initialize(IDevice* device)
     auto shaderBytes = std::make_shared<const std::vector<uint8_t>>(std::move(it->second));
 
     // Layout: UBO(0), output-albedo storage image(1).
-    m_Layout = DescriptorSetLayoutDesc{};
-    m_Layout.debugName = "OceanAlbedo_Set0";
+    m_SetDesc = {};
+    m_SetDesc.transient = true;
+    m_SetDesc.debugName = "OceanAlbedo_DS";
+    auto& layout = m_SetDesc.layout;
+    layout.debugName = "OceanAlbedo_Set0";
     auto addBinding = [&](uint32 binding, DescriptorType type) {
         DescriptorBinding b{};
         b.binding = binding;
         b.type = type;
         b.count = 1;
         b.shaderStages = kShaderStageCompute;
-        m_Layout.bindings.push_back(b);
+        layout.bindings.push_back(b);
     };
     addBinding(0, DescriptorType::UniformBuffer);
     addBinding(1, DescriptorType::StorageImage);
 
     ComputePipelineDesc cd{};
     cd.ComputeShader = shaderBytes;
-    Rendering::ApplyMetaImageShapeToLayout(result.meta, m_Layout);
-    cd.DescriptorSetLayouts.push_back(m_Device->InternDescriptorSetLayout(m_Layout));
+    Rendering::ApplyMetaImageShapeToLayout(result.meta, layout);
+    cd.DescriptorSetLayouts.push_back(m_Device->InternDescriptorSetLayout(layout));
     cd.DebugName = "OceanAlbedo";
     m_Pipe = m_Device->InternComputePipeline(cd);
     if (!m_Pipe.IsValid())
@@ -159,11 +162,7 @@ void OceanAlbedoSim::RecordDispatch(IDevice* device, CommandList* cl,
 
     cl->SetPipeline(pipe);
 
-    DescriptorSetDesc dsDesc{};
-    dsDesc.layout = m_Layout;
-    dsDesc.transient = true;
-    dsDesc.debugName = "OceanAlbedo_DS";
-    DescriptorSetHandle ds = device->CreateDescriptorSet(dsDesc);
+    DescriptorSetHandle ds = device->CreateDescriptorSet(m_SetDesc);
 
     device->UpdateBufferBinding(ds, 0, paramsBuffer, paramsOffset, sizeof(OceanAlbedoParamsGPU));
     device->UpdateStorageImageBinding(ds, 1, albedo);

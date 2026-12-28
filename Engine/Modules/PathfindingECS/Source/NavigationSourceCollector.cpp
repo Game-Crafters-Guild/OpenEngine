@@ -14,7 +14,6 @@
 #include "Engine/Rendering/MeshGPURegistry.h"
 #include "Engine/Rendering/ModelRenderSetup.h"
 #include "Engine/Rendering/PrimitiveGenerator.h"
-#include "Engine/Rendering/RenderServices.h"
 #include "JobSystem/ParallelAlgorithms.h"
 #include "Mathematics/Interpolation.h"
 #include "Mathematics/Matrix4x4.h"
@@ -34,12 +33,15 @@
 #include "Types/Fnv1a.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <limits>
 #include <memory>
+#include <memory_resource>
 #include <optional>
 #include <span>
+#include <unordered_set>
 #include <vector>
 
 namespace GameEngine::PathfindingECS
@@ -234,7 +236,7 @@ BakeSource ColliderSource(ECS::EntityHandle entity)
 
 // Records `shape`, in the collider's own space, as an instance at `pose`; nothing when it has no triangle.
 void AddShape(NavigationGeometrySources& sources, NavigationTriangles shape, const Components::WorldTransform& pose,
-              ECS::EntityHandle entity)
+              ECS::EntityHandle entity, bool solidVolume)
 {
     if (shape.Indices.empty())
         return;
@@ -242,6 +244,7 @@ void AddShape(NavigationGeometrySources& sources, NavigationTriangles shape, con
     instance.Mesh = static_cast<uint32>(sources.Meshes.size());
     instance.Pose = pose;
     instance.Source = ColliderSource(entity);
+    instance.SolidVolume = solidVolume;
     sources.Meshes.emplace_back().Triangles = std::move(shape);
     sources.Instances.push_back(instance);
 }
@@ -257,28 +260,28 @@ void SnapshotColliders(ECS::World& world, NavigationGeometrySources& sources)
         .Each([&](ECS::EntityHandle e, const WorldTransform& wt, const PhysicsCollider& collider,
                   const Components::BoxColliderShape& box, const PhysicsColliderOwner* owner) {
             if (IsBakedCollider(world, e, collider, owner))
-                AddShape(sources, BoxShape(box), wt, e);
+                AddShape(sources, BoxShape(box), wt, e, true);
         });
     world.Query<ECS::Read<WorldTransform>, ECS::Read<PhysicsCollider>, ECS::Read<Components::SphereColliderShape>,
                 ECS::Optional<PhysicsColliderOwner>>()
         .Each([&](ECS::EntityHandle e, const WorldTransform& wt, const PhysicsCollider& collider,
                   const Components::SphereColliderShape& sphere, const PhysicsColliderOwner* owner) {
             if (IsBakedCollider(world, e, collider, owner))
-                AddShape(sources, RoundShape(sphere.radius, 0.0f, 1), wt, e);
+                AddShape(sources, RoundShape(sphere.radius, 0.0f, 1), wt, e, true);
         });
     world.Query<ECS::Read<WorldTransform>, ECS::Read<PhysicsCollider>, ECS::Read<Components::CapsuleColliderShape>,
                 ECS::Optional<PhysicsColliderOwner>>()
         .Each([&](ECS::EntityHandle e, const WorldTransform& wt, const PhysicsCollider& collider,
                   const Components::CapsuleColliderShape& capsule, const PhysicsColliderOwner* owner) {
             if (IsBakedCollider(world, e, collider, owner))
-                AddShape(sources, RoundShape(capsule.radius, capsule.halfHeight, capsule.axis), wt, e);
+                AddShape(sources, RoundShape(capsule.radius, capsule.halfHeight, capsule.axis), wt, e, true);
         });
     world.Query<ECS::Read<WorldTransform>, ECS::Read<PhysicsCollider>, ECS::Read<Components::PlaneColliderShape>,
                 ECS::Optional<PhysicsColliderOwner>>()
         .Each([&](ECS::EntityHandle e, const WorldTransform& wt, const PhysicsCollider& collider,
                   const Components::PlaneColliderShape& plane, const PhysicsColliderOwner* owner) {
             if (IsBakedCollider(world, e, collider, owner))
-                AddShape(sources, PlaneShape(plane), wt, e);
+                AddShape(sources, PlaneShape(plane), wt, e, false);
         });
 }
 
@@ -326,8 +329,8 @@ std::optional<NavigationSourcePolicy> MeshRendererAdmission(ECS::World& world, E
 using GeneratedMeshes = FlatMap<uint64, std::shared_ptr<const Mesh>>;
 
 // A renderer with no model draws a mesh the engine generated. Only an entry that keeps its CPU copy
-// is a source (a spline chunk, or a primitive that a script creates): an HLOD proxy keeps none, and
-// it stands for member meshes that the bake reads already.
+// is a source (a spline chunk): an HLOD proxy keeps none, and it stands for member meshes that the
+// bake reads already.
 bool IsGeneratedNavigationMesh(const Rendering::MeshGPUEntry* entry)
 {
     return entry && entry->cpuMesh;
@@ -573,8 +576,6 @@ uint32 SpatialCellIndex(float32 coordinate, float32 origin, float32 inverseCellS
     return static_cast<uint32>(std::min(scaled, lastCell));
 }
 
-thread_local uint64* s_BoundsTestCounter = nullptr;
-
 // True when `box` touches the XZ rectangle. An empty box has its minimum above every value, so it touches nothing.
 bool BoxOverlapsXZ(const Mathematics::AABB& box, float32 minX, float32 minZ, float32 maxX, float32 maxZ)
 {
@@ -592,7 +593,7 @@ NavigationBounds BoundsOfGeometry(const NavigationStaticGeometry& geometry)
     return bounds;
 }
 
-std::atomic<void (*)()> s_BakeGeometryHookForTests{nullptr};
+std::atomic<void (*)(BakeHookPoint)> s_BakeHookForTests{nullptr};
 
 } // namespace
 
@@ -607,9 +608,11 @@ NavigationStaticGeometry::SpatialIndex::CellRange NavigationStaticGeometry::Spat
     };
 }
 
-void NavigationStaticGeometry::SetBoundsTestCounter(uint64* counter)
+thread_local NavigationStaticGeometry::QueryCounters* NavigationStaticGeometry::s_QueryCounters = nullptr;
+
+void NavigationStaticGeometry::SetQueryCounters(QueryCounters* counters)
 {
-    s_BoundsTestCounter = counter;
+    s_QueryCounters = counters;
 }
 
 void NavigationStaticGeometry::BuildSpatialIndex()
@@ -714,8 +717,8 @@ std::span<uint32> NavigationStaticGeometry::CollectOverlappingItems(float32 minX
             if (Items[itemIndex].OverlapsXZ(minX, minZ, maxX, maxZ))
                 overlapping[matchCount++] = itemIndex;
         }
-        if (s_BoundsTestCounter)
-            *s_BoundsTestCounter += Items.size();
+        if (s_QueryCounters)
+            s_QueryCounters->BoundsTests += Items.size();
         return overlapping.first(matchCount);
     }
 
@@ -765,8 +768,8 @@ std::span<uint32> NavigationStaticGeometry::CollectOverlappingItems(float32 minX
         if (Items[itemIndex].OverlapsXZ(minX, minZ, maxX, maxZ))
             candidates[matchCount++] = itemIndex;
     }
-    if (s_BoundsTestCounter)
-        *s_BoundsTestCounter += candidates.size();
+    if (s_QueryCounters)
+        s_QueryCounters->BoundsTests += candidates.size();
     return candidates.first(matchCount);
 }
 
@@ -852,6 +855,21 @@ void NavigationStaticGeometry::AppendOverlapping(float32 minX, float32 minZ, flo
     }
 }
 
+std::span<const uint32> NavigationStaticGeometry::CollectOverlappingSolidItems(
+    float32 minX, float32 minZ, float32 maxX, float32 maxZ, Memory::ScratchScope& scratch) const
+{
+    if (!HasSolidVolumes)
+        return {};
+    const std::span<uint32> overlapping = CollectOverlappingItems(minX, minZ, maxX, maxZ, scratch);
+    size_t solidCount = 0;
+    for (const uint32 itemIndex : overlapping)
+    {
+        if (Items[itemIndex].SolidVolume)
+            overlapping[solidCount++] = itemIndex;
+    }
+    return overlapping.first(solidCount);
+}
+
 uint64 NavigationStaticGeometry::HashOverlapping(float32 minX, float32 minZ, float32 maxX, float32 maxZ) const
 {
     Memory::ScratchScope scratch;
@@ -860,14 +878,26 @@ uint64 NavigationStaticGeometry::HashOverlapping(float32 minX, float32 minZ, flo
         return Hashing::kFnv1a64OffsetBasis;
 
     const std::span<uint64> itemHashes = scratch.AllocateArrayForOverwrite<uint64>(overlapping.size());
+    // Only the built snapshot owns immutable triangles. A linear query over copied items can have different vertices.
+    const bool cacheHashes = m_SpatialIndex.IndexedItemCount == Items.size();
     for (size_t hashIndex = 0; hashIndex < overlapping.size(); ++hashIndex)
     {
         const Item& item = Items[overlapping[hashIndex]];
-        uint64 hash = Hashing::kFnv1a64OffsetBasis;
-        for (uint32 indexOffset = 0; indexOffset < item.IndexCount; ++indexOffset)
+        // Concurrent first queries can compute the same value. No other data is published with it.
+        // A real zero hash is returned as usual and recomputed on the next query.
+        const std::atomic_ref<uint64> cached(item.CachedPositionHash);
+        uint64 hash = cacheHashes ? cached.load(std::memory_order_relaxed) : 0;
+        if (hash == 0)
         {
-            const uint32 source = Triangles.Indices[item.FirstIndex + indexOffset];
-            hash = Hashing::Fnv1a64(&Triangles.Vertices[static_cast<size_t>(source) * 3], 3 * sizeof(float32), hash);
+            if (s_QueryCounters)
+                s_QueryCounters->PositionsHashed += item.IndexCount;
+            hash = Hashing::kFnv1a64OffsetBasis;
+            for (const uint32 source : ItemIndices(Triangles, item))
+                hash = Hashing::Fnv1a64(&Triangles.Vertices[static_cast<size_t>(source) * 3], 3 * sizeof(float32), hash);
+            if (item.SolidVolume)
+                hash = Hashing::Fnv1a64Value(hash, uint8{1});
+            if (cacheHashes)
+                cached.store(hash, std::memory_order_relaxed);
         }
         itemHashes[hashIndex] = hash;
     }
@@ -918,6 +948,7 @@ NavigationStaticGeometry BuildNavigationStaticGeometry(const NavigationGeometryS
     const bool transformed = JobSystem::ParallelFor(
         pool, instanceCount,
         [&sources, &placement, &geometry, &bounds, cancelled](size_t begin, size_t end) {
+            CallBakeHookForTests(BakeHookPoint::StaticTriangleChunk);
             if (cancelled && cancelled->load(std::memory_order_relaxed))
                 return false;
             TransformInstances(sources, placement, begin, end, geometry, bounds);
@@ -931,6 +962,7 @@ NavigationStaticGeometry BuildNavigationStaticGeometry(const NavigationGeometryS
         return geometry;
     }
 
+    geometry.Items.reserve(instanceCount);
     for (size_t instanceIndex = 0; instanceIndex < instanceCount; ++instanceIndex)
     {
         const NavigationGeometrySources::Instance& instance = sources.Instances[instanceIndex];
@@ -939,6 +971,9 @@ NavigationStaticGeometry BuildNavigationStaticGeometry(const NavigationGeometryS
         item.IndexCount = static_cast<uint32>(IndicesOf(sources.Meshes[instance.Mesh]).size());
         item.Bounds = bounds[instanceIndex];
         item.Source = instance.Source;
+        item.SolidVolume = instance.SolidVolume;
+        if (item.SolidVolume)
+            geometry.HasSolidVolumes = true;
         geometry.Items.push_back(item);
         geometry.Bounds.Expand(bounds[instanceIndex]);
     }
@@ -959,41 +994,42 @@ NavigationBounds FitNavigationBoundsToSources(const NavigationGeometrySources& s
     return BoundsOfGeometry(BuildNavigationStaticGeometry(sources, NavigationFittingOrigin(sources), pool, cancelled));
 }
 
-void SetBakeGeometryHookForTests(void (*hook)())
+void SetBakeHookForTests(void (*hook)(BakeHookPoint point))
 {
-    s_BakeGeometryHookForTests.store(hook, std::memory_order_relaxed);
+    s_BakeHookForTests.store(hook, std::memory_order_relaxed);
 }
 
-void CallBakeGeometryHookForTests()
+void CallBakeHookForTests(BakeHookPoint point)
 {
-    if (void (*hook)() = s_BakeGeometryHookForTests.load(std::memory_order_relaxed))
-        hook();
+    if (void (*hook)(BakeHookPoint) = s_BakeHookForTests.load(std::memory_order_relaxed))
+        hook(point);
 }
 
 const Rendering::MeshGPURegistry* FindEngineMeshRegistry()
 {
-    const auto* renderServices = EngineCore::GetInstance().GetRenderServices();
-    return renderServices ? &renderServices->GetMeshGPURegistry() : nullptr;
+    return EngineCore::GetInstance().GetMeshRegistry();
 }
 
-std::vector<GUID> FindUnloadedNavigationModels(ECS::World& world)
+void FindUnloadedNavigationModels(ECS::World& world, std::vector<UnloadedNavigationModel>& found)
 {
-    std::vector<GUID> models;
+    CallBakeHookForTests(BakeHookPoint::ModelScan);
+    found.clear();
     AssetManager* assets = EngineCore::GetInstance().TryGetAssetManager();
     if (!assets)
-        return models;
+        return;
+    Memory::ScratchScope scratch;
+    std::pmr::unordered_set<GUID> met{&scratch.Resource()};
     world.Query<ECS::Read<Components::MeshRenderer>, ECS::Read<Components::WorldTransform>>().Each(
         [&](ECS::EntityHandle e, const Components::MeshRenderer& renderer, const Components::WorldTransform&) {
             // A generated mesh has no asset to wait for.
             if (renderer.modelAssetGuid.IsNull() || !MeshRendererAdmission(world, e))
                 return;
             const GUID guid = renderer.modelAssetGuid.ToGuid();
-            if (Engine::Renderer::PrimitiveGenerator::IsPrimitive(guid) || assets->IsAssetLoaded(guid))
+            if (Engine::Renderer::PrimitiveGenerator::IsPrimitive(guid) || !met.insert(guid).second)
                 return;
-            if (std::find(models.begin(), models.end(), guid) == models.end())
-                models.push_back(guid);
+            if (!assets->IsAssetLoaded(guid))
+                found.push_back({guid, e});
         });
-    return models;
 }
 
 bool NavigationTerrainSource::OverlapsXZ(const Mathematics::WorldPosition& min,

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "UI/BasicShape.h"
 #include "UI/TransitionSpec.h"
 #include "UI/UIStyle.h"
 #include "UI/TextEffects.h"
@@ -170,6 +171,9 @@ struct VisualStyle
     ::GameEngine::BorderStyle OutlineStyle = ::GameEngine::BorderStyle::None;
     uint32_t OutlineColor = 0x00000000u;
     bool HasOutlineColor = false;
+    // The joined-shape style (GetShapeStyle; ShapeJoin/ShapeParts.h). A 16-bit index in padding, so
+    // sizeof(UIElement) does not grow; 0 is the initial style.
+    uint16_t ShapeStyleIndex = 0;
 
     // Typography (inherited properties)
     // FontSize is the COMPUTED value and is always an absolute length in CSS
@@ -237,6 +241,8 @@ struct VisualStyle
     bool HasFontStyle = false;
     bool HasFontVariant = false;
     bool HasTextAlign = false;
+    // True when text-align was declared on this element or inherited from a specifying ancestor.
+    bool TextAlignSpecified = false;
     bool HasWordBreak = false;
     bool HasOverflowWrap = false;
     bool HasWhiteSpace = false;
@@ -266,6 +272,30 @@ inline void SetFontSize(VisualStyle& vs, const StyleLength& len)
         vs.FontSizePercent.reset();
         vs.FontSize = std::max(0.0f, len.Value);
     }
+}
+
+// The one definition of how a parsed `shape-join`, `shape-part` and `shape-group` land on a style,
+// shared by the cascade, the inline-override applier and inheritance. Each keeps the other fields.
+inline void SetShapeJoin(VisualStyle& vs, const ShapeJoinValue& join)
+{
+    ShapeStyle shape = GetShapeStyle(vs.ShapeStyleIndex);
+    shape.Join = join.Operation;
+    shape.RoundPx = join.RoundPx;
+    vs.ShapeStyleIndex = InternShapeStyle(shape);
+}
+
+inline void SetShapePart(VisualStyle& vs, const ShapePartValue& part)
+{
+    ShapeStyle shape = GetShapeStyle(vs.ShapeStyleIndex);
+    shape.Part = part.Shape;
+    vs.ShapeStyleIndex = InternShapeStyle(shape);
+}
+
+inline void SetShapeGroup(VisualStyle& vs, ShapeGroupMode group)
+{
+    ShapeStyle shape = GetShapeStyle(vs.ShapeStyleIndex);
+    shape.Group = group;
+    vs.ShapeStyleIndex = InternShapeStyle(shape);
 }
 
 // Turns the specified font-size into the computed one, given the parent's

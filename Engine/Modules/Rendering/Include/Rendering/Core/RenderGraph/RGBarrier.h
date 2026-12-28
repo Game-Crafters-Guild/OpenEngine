@@ -95,6 +95,8 @@ struct RGBarrier
     // after pure reads of an import inherits BottomOfPipe in its source scope
     // yet must stay ordered AFTER those readers.
     bool FirstTouch = false;
+
+    bool operator==(const RGBarrier&) const = default;
 };
 
 // A coalesced set of transitions emitted as ONE barrier call before a pass (the
@@ -109,6 +111,8 @@ struct RGBarrierBatch
     uint32_t Count = 0;
     uint32_t SrcStageUnion = RGStage::None;
     uint32_t DstStageUnion = RGStage::None;
+
+    bool operator==(const RGBarrierBatch&) const = default;
 };
 
 // Translate a declared access into its (stage, access, layout) requirement.

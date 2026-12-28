@@ -33,9 +33,10 @@ public:
     // The one click source. An armed left-release inside the button, a Space/Enter
     // activation while focused, and a programmatic caller all land here, and all of
     // them reach subscribers as kEventButtonClick carrying the modifier bitmask
-    // (Input::kModShift, etc.) in UIEvent::Mods. Subscribe with RegisterEventHandler,
-    // or with SetOnClick below when one callback per button is all you need.
-    void TriggerClick(int mods = 0);
+    // (Input::kModShift, etc.) in UIEvent::Mods, and `clickCount` in UIEvent::ClickCount.
+    // Subscribe with RegisterEventHandler, or with SetOnClick below when one callback per
+    // button is all you need.
+    void TriggerClick(int mods = 0, int clickCount = 0);
 
     // Convenience over the handler table: one click callback, set the familiar way.
     // It registers an ordinary kEventButtonClick subscription and keeps its token —

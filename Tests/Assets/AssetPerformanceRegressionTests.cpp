@@ -185,7 +185,7 @@ TEST_F(AssetPerformanceRegressionTest, MainThreadBlocking_UnderThreshold) {
 
     // Pre-warm GUID generation to avoid initialization overhead
     for (int i = 0; i < 5; ++i) {
-        GUID::Generate();
+        static_cast<void>(GUID::Generate());
     }
 
     for (int run = 0; run < NUM_RUNS; ++run) {

@@ -16,7 +16,8 @@ DiversionCommandExecutor::Result DiversionCommandExecutor::Execute(
     const std::filesystem::path& workingDir,
     const std::vector<std::string>& args,
     bool captureOutput,
-    const VCSCommandExecutor::Environment& environment)
+    const VCSCommandExecutor::Environment& environment,
+    std::optional<std::chrono::milliseconds> timeout)
 {
     if (dvExecutable.empty() || !std::filesystem::exists(dvExecutable))
     {
@@ -27,7 +28,7 @@ DiversionCommandExecutor::Result DiversionCommandExecutor::Execute(
         return result;
     }
 
-    return VCSCommandExecutor::Execute(dvExecutable, workingDir, args, captureOutput, environment);
+    return VCSCommandExecutor::Execute(dvExecutable, workingDir, args, captureOutput, environment, timeout);
 }
 
 std::filesystem::path DiversionCommandExecutor::FindDiversionExecutable()

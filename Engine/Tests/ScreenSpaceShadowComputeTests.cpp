@@ -155,7 +155,7 @@ class ScreenSpaceShadowComputeTest : public ::testing::Test
             TextureUsage::UnorderedAccess | TextureUsage::TransferDst | TextureUsage::TransferSrc | TextureUsage::ShaderResource);
         ASSERT_TRUE(depth.IsValid() && mask.IsValid());
         std::vector<uint32_t> empty(width * height, 0xdeadbeefu);
-        std::vector<uint32_t> zero(width * height, 0);
+        std::vector<uint32_t> zero(width * height + 1, 0); // Final word counts segment checks.
         auto upload = Buffer(depths.size() * 4, BufferUsage::TransferSrc, BufferMemoryUsage::Upload, depths.data());
         auto init = Buffer(empty.size() * 4, BufferUsage::TransferSrc, BufferMemoryUsage::Upload, empty.data());
         auto readback = Buffer(empty.size() * 4, BufferUsage::TransferDst, BufferMemoryUsage::Readback);
@@ -231,13 +231,13 @@ class ScreenSpaceShadowComputeTest : public ::testing::Test
             auto shadowBuffer = Buffer(sizeof(shadow), BufferUsage::Uniform, BufferMemoryUsage::Upload, &shadow);
             DescriptorSetDesc desc{}; desc.layout = matchLayout;
             auto set = device->CreateDescriptorSet(desc); sets.push_back(set);
-            device->UpdateCombinedImageSamplerBinding(set, 0, depth, sampler);
-            device->UpdateCombinedImageSamplerBinding(set, 1, mask, sampler);
-            device->UpdateStorageBufferBinding(set, 2, visibility, 0, empty.size() * 4);
-            device->UpdateStorageImageBinding(set, 3, matched);
             // Use the packaged reflection names, as the live service does.
             // Numeric test bindings hid an unbound Params/Shadow regression.
             NamedDescriptorWriter writer(device.get(), set, matchMeta, 0);
+            writer.AddCombinedImageSampler("uDepth", depth, sampler);
+            writer.AddCombinedImageSampler("uResolved", mask, sampler);
+            writer.AddStorageBuffer("Visibility", visibility, 0, empty.size() * 4);
+            writer.AddStorageImage("uOutput", matched);
             ASSERT_TRUE(writer.TryAddUniformBuffer("Params", uniform, 0, sizeof(params)));
             ASSERT_TRUE(writer.TryAddUniformBuffer("Shadow", shadowBuffer, 0, sizeof(shadow)));
             writer.Flush();
@@ -251,7 +251,7 @@ class ScreenSpaceShadowComputeTest : public ::testing::Test
         cmd->CopyTextureToBuffer(readMask, readback, width, height);
         cmd->End();
         device->ExecuteCommandLists({cmd.get()}); device->WaitForIdle();
-        results.resize(empty.size()); coverage.resize(zero.size());
+        results.resize(empty.size()); coverage.resize(empty.size());
         void* mapped = device->MapBuffer(readback); ASSERT_NE(mapped, nullptr);
         for (size_t i = 0; i < results.size(); ++i)
         {
@@ -262,12 +262,24 @@ class ScreenSpaceShadowComputeTest : public ::testing::Test
         }
         device->UnmapBuffer(readback);
         mapped = device->MapBuffer(countReadback); ASSERT_NE(mapped, nullptr);
-        std::memcpy(coverage.data(), mapped, coverage.size() * 4); device->UnmapBuffer(countReadback);
+        std::memcpy(coverage.data(), mapped, coverage.size() * 4);
+        const uint32_t segmentChecks = static_cast<const uint32_t*>(mapped)[coverage.size()];
+        device->UnmapBuffer(countReadback);
         uint32_t holes = 0, overlap = 0;
         for (uint32_t count : coverage) { holes += count == 0; overlap += count > 1; }
         if (resolveInput.empty())
         {
             ASSERT_LE(holes, 1u);
+            // The 64 receivers read overlapping 60-sample windows. Each adjacent
+            // pair in their union needs at most one continuity check per group.
+            uint64_t groups = 0;
+            for (uint32_t i = 0; i < plan.Count; ++i)
+            {
+                const auto& d = plan.Dispatches[i];
+                groups += uint64_t(d.Groups[0]) * d.Groups[1] * d.Groups[2];
+            }
+            EXPECT_GT(segmentChecks, 0u);
+            EXPECT_LE(segmentChecks, groups * (63u + 59u));
         }
         if (resolveInput.empty() && width > 16 && height > 16 && std::abs(light[0]) < 1 && std::abs(light[1]) < 1)
         {

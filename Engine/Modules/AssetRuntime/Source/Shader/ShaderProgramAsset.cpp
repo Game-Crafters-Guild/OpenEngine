@@ -1,6 +1,7 @@
 #include "Assets/ShaderProgramAsset.h"
 
 #include "FileSystem/SharedFileRead.h"
+#include "Types/PathUtils.h"
 
 #include <filesystem>
 #include <stdexcept>
@@ -120,7 +121,7 @@ bool ShaderProgramAsset::LoadFromData(std::span<const uint8> data)
 
             Rendering::ShaderProgramCompileRequest creq{};
             creq.debugName = GetName();
-            creq.baseDirectory = GetPath().parent_path();
+            creq.baseDirectory = GetPath().OnDisk().parent_path();
             creq.readOnlyCacheRoots = g_shaderCacheRoots.ReadOnly;
             creq.cacheRoot = g_shaderCacheRoots.Writable;
             creq.includeDirs = {};
@@ -149,7 +150,7 @@ bool ShaderProgramAsset::LoadFromData(std::span<const uint8> data)
             }
 
             // Store results
-            m_GeneratedShaderPkgPath = cres.shaderPkgPath.string();
+            m_GeneratedShaderPkgPath = PathToNativeUtf8(cres.shaderPkgPath);
             // Store a copy of the package payload (meta + stage bytes); callers can use it directly.
             auto pkg = std::make_unique<Rendering::ShaderPackage>();
             pkg->version = Rendering::kShaderPackageVersion;

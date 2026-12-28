@@ -44,7 +44,7 @@ using GameEngine::Engine::Renderer::MeshReloadBoundsRefreshReport;
 using GameEngine::Engine::Renderer::RefreshLocalBoundsAfterMeshReload;
 using GameEngine::Engine::Renderer::RenderServices;
 
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 namespace
 {
@@ -130,7 +130,7 @@ constexpr float kGrownHalfHeight = 2.5f;
 // the mirror case: the entity would otherwise keep an oversized radius and cull late.
 TEST(MeshReloadBoundsRefreshTests, GrownThenShrunkReloadRefreshesLocalBounds)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -195,7 +195,7 @@ TEST(MeshReloadBoundsRefreshTests, GrownThenShrunkReloadRefreshesLocalBounds)
 // detects cumulative growth or accidentally replacing the reference center.
 TEST(MeshReloadBoundsRefreshTests, LowerOnlyAsymmetricReloadGrowsShrinksAndRemovesBounds)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
     RenderServices rs;
@@ -311,7 +311,7 @@ TEST(MeshReloadBoundsRefreshTests, LowerOnlyAsymmetricReloadGrowsShrinksAndRemov
 // entities whenever some unrelated model reloaded.
 TEST(MeshReloadBoundsRefreshTests, RefreshIsScopedToTheReloadedModel)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -366,7 +366,7 @@ TEST(MeshReloadBoundsRefreshTests, RefreshIsScopedToTheReloadedModel)
 // must be counted and skipped rather than crash or write garbage.
 TEST(MeshReloadBoundsRefreshTests, UnresolvableHandlesAreSkipped)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -410,7 +410,7 @@ TEST(MeshReloadBoundsRefreshTests, UnresolvableHandlesAreSkipped)
 // nothing.
 TEST(MeshReloadBoundsRefreshTests, EmptyGuidListIsANoOp)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 

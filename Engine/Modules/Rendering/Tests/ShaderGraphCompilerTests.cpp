@@ -1,4 +1,8 @@
+#include "Mathematics/Vector3.h"
+#include "Rendering/Core/CommandList.h"
+#include "Rendering/Core/Device.h"
 #include "Rendering/Materials/MaterialDocument.h"
+#include "Rendering/Materials/Shader/ShaderCompileService.h"
 #include "Rendering/ShaderGraph/SgGlslSignatureReader.h"
 #include "Rendering/ShaderGraph/SgGraphCompiler.h"
 #include "Rendering/ShaderGraph/SgGraphFileIO.h"
@@ -6,18 +10,27 @@
 #include "Rendering/ShaderGraph/SgPropertyBinding.h"
 #include "Rendering/ShaderGraph/SgPseudoNodes.h"
 #include "Rendering/ShaderGraph/SgTagParser.h"
+#include "TestTempDir.h"
+#include "Types/StringUtils.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
+#include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 using namespace GameEngine::ShaderGraph;
 
@@ -211,6 +224,43 @@ TEST(ShaderGraphCompilerTests, CameraPositionIsTheWorldEyeInBothStages)
     EXPECT_EQ(bodies.Vertex.find("uCameraPos"), std::string::npos) << bodies.Vertex;
 }
 
+// A Triplanar Texture node with an unconnected position projects the position relative to the pass's render
+// origin and adds the pattern coordinate of that origin's sector, so its texture keeps the world pattern at any
+// distance. A connected position keeps the frame that the graph chose.
+TEST(ShaderGraphCompilerTests, ATriplanarTextureWithoutAPositionProjectsTheRelativePosition)
+{
+    const auto library = SgNodeReflector::BuildIndex(GetEngineGraphNodesRoot(), {});
+    for (const bool connected : {false, true})
+    {
+        SCOPED_TRACE(::testing::Message() << "connected=" << connected);
+        SgGraphDocument doc;
+        doc.GraphName = "TriplanarPosition";
+        doc.Nodes.push_back({"in", "EngineInput", 0.f, 0.f, {}});
+        doc.Nodes.push_back({"tri", "TriplanarTexture", 200.f, 0.f, {}});
+        doc.Nodes.push_back({"out", "SurfaceOutput", 400.f, 0.f, {}});
+        doc.Edges.push_back({"tri", "rgb", "out", "BaseColor"});
+        if (connected)
+            doc.Edges.push_back({"in", "WorldPosition", "tri", "position"});
+
+        const auto result = SgGraphCompiler::Compile(doc, library);
+        ASSERT_TRUE(result.Success) << (result.Errors.empty() ? "" : result.Errors.front().Message);
+        if (connected)
+        {
+            EXPECT_NE(result.Body.find("SG_TriplanarSample(albedoMap, vec3(sIn.positionWS), "), std::string::npos)
+                << result.Body;
+            EXPECT_EQ(result.Body.find("SG_TriplanarSampleAnchored("), std::string::npos) << result.Body;
+        }
+        else
+        {
+            EXPECT_NE(result.Body.find(
+                          "SG_TriplanarSampleAnchored(albedoMap, sIn.positionRelWS, GE_SurfaceOriginSector(), "),
+                      std::string::npos)
+                << result.Body;
+            EXPECT_EQ(result.Body.find("sIn.positionWS"), std::string::npos) << result.Body;
+        }
+    }
+}
+
 // ViewVector runs from the surface to the eye in the render origin's frame in both stages, so it is exact at any
 // distance from the world origin. The vertex stage starts it at the vertex before the graph's offset.
 TEST(ShaderGraphCompilerTests, ViewVectorIsTheRelativeSurfaceToEyeVectorInBothStages)
@@ -260,6 +310,427 @@ TEST(ShaderGraphCompilerTests, TimeIsTheEndpointClockInTheVertexStageAndTheGloba
         << "the fragment stage has no endpoint and no InstanceData argument";
 }
 
+namespace
+{
+
+SgGraphDocument MakeDefaultBillboardGraph(const char* graphName)
+{
+    SgGraphDocument document;
+    document.GraphName = graphName;
+    document.Nodes.push_back({"billboard", "Billboard", 0.f, 0.f, {}});
+    document.Nodes.push_back({"out", "SurfaceOutput", 200.f, 0.f, {}});
+    document.Nodes.push_back({"vout", "VertexOutput", 200.f, 200.f, {}});
+    document.Edges.push_back({"billboard", "out", "vout", "PositionOffset"});
+    return document;
+}
+
+SgGraphDocument MakeCustomBillboardGraph(const char* graphName)
+{
+    SgGraphDocument document = MakeDefaultBillboardGraph(graphName);
+    document.Nodes.push_back({"corner", "Vec3Constant", -200.f, 0.f, {{"x", "0.5"}, {"y", "1.5"}, {"z", "0.0"}}});
+    document.Edges.push_back({"corner", "value", "billboard", "position"});
+    return document;
+}
+
+std::string ExtractModifyVertexBody(const std::string& compiledBody)
+{
+    const size_t vertexStart = compiledBody.find("vec3 ModifyVertex(");
+    if (vertexStart == std::string::npos)
+        return {};
+    return compiledBody.substr(vertexStart);
+}
+
+std::string BuildBillboardComputeSource(const std::string& compiledBody, const std::string& mainBody)
+{
+    std::ostringstream source;
+    source << "#version 450\n"
+           << "#define GE_STAGE_VERTEX\n"
+           << "struct InstanceData { mat4 modelMatrix; };\n"
+           << "struct CameraBlock { mat4 uVRel; };\n"
+           << "CameraBlock Cam;\n"
+           << "#include \"Input/Constants.glsl\"\n"
+           << "#include \"Math/Vector.glsl\"\n"
+           << "#include \"Motion/Billboard.glsl\"\n"
+           << compiledBody << "\n"
+           << "layout(local_size_x = 1) in;\n"
+           << "layout(set = 0, binding = 0, std430) buffer OutputBuffer { float values[]; } outputData;\n"
+           << "void StoreVec3(uint slot, vec3 value)\n"
+           << "{\n"
+           << "    outputData.values[slot * 3u + 0u] = value.x;\n"
+           << "    outputData.values[slot * 3u + 1u] = value.y;\n"
+           << "    outputData.values[slot * 3u + 2u] = value.z;\n"
+           << "}\n"
+           << "void main()\n{\n"
+           << mainBody << "\n}\n";
+    return source.str();
+}
+
+bool CompileInlineComputeProgram(const std::filesystem::path& nodesRoot,
+                                 const std::filesystem::path& cacheRoot,
+                                 const std::string& debugName,
+                                 const std::string& computeSource,
+                                 GameEngine::Rendering::ShaderSourceKind targetKind,
+                                 GameEngine::Rendering::ShaderProgramCompileResult& outResult,
+                                 std::string& outError)
+{
+    namespace R = GameEngine::Rendering;
+    R::ShaderProgramCompileRequest request;
+    request.debugName = debugName;
+    request.baseDirectory = nodesRoot;
+    request.includeDirs = {nodesRoot};
+    request.cacheRoot = cacheRoot;
+
+    R::ShaderStageCompileSpec stageSpec;
+    stageSpec.stage = "cs";
+    stageSpec.sourcePath = debugName + ".comp";
+    stageSpec.inlineSource = computeSource;
+    request.stages.push_back(stageSpec);
+
+    return R::ShaderCompileService::CompileProgramToCache(request, targetKind, outResult, &outError);
+}
+
+bool CompileInlineComputeSpirv(const std::filesystem::path& nodesRoot,
+                               const std::filesystem::path& cacheRoot,
+                               const std::string& debugName,
+                               const std::string& computeSource,
+                               GameEngine::Rendering::ShaderProgramCompileResult& outResult,
+                               std::string& outError)
+{
+    return CompileInlineComputeProgram(nodesRoot, cacheRoot, debugName, computeSource,
+                                       GameEngine::Rendering::ShaderSourceKind::SpirV, outResult, outError);
+}
+
+std::vector<GameEngine::Mathematics::Vector3> DispatchBillboardCompute(
+    GameEngine::Rendering::IDevice& device,
+    const std::filesystem::path& nodesRoot,
+    const std::filesystem::path& cacheRoot,
+    const std::string& debugName,
+    const std::string& computeSource,
+    size_t vectorCount)
+{
+    namespace R = GameEngine::Rendering;
+    constexpr size_t kComponentsPerVector = 3u;
+
+    R::ShaderProgramCompileResult spirvResult;
+    std::string errorMessage;
+    if (!CompileInlineComputeSpirv(nodesRoot, cacheRoot, debugName, computeSource, spirvResult, errorMessage))
+    {
+        ADD_FAILURE() << debugName << " SPIR-V compile failed: " << errorMessage << "\n" << computeSource;
+        return {};
+    }
+
+    R::ShaderProgramCompileResult backendResult;
+    const R::ShaderSourceKind preferredKind = device.PreferredShaderSource();
+    if (preferredKind == R::ShaderSourceKind::SpirV)
+    {
+        backendResult = std::move(spirvResult);
+    }
+    else if (!CompileInlineComputeProgram(nodesRoot, cacheRoot, debugName, computeSource, preferredKind, backendResult,
+                                          errorMessage))
+    {
+        ADD_FAILURE() << debugName << " backend compile failed: " << errorMessage << "\n" << computeSource;
+        return {};
+    }
+
+    if (!device.BeginFrame())
+    {
+        ADD_FAILURE() << debugName << " BeginFrame failed";
+        return {};
+    }
+
+    const size_t byteSize = vectorCount * kComponentsPerVector * sizeof(float);
+
+    R::BufferDesc storageDesc;
+    storageDesc.size = byteSize;
+    storageDesc.usage = static_cast<std::uint32_t>(R::BufferUsage::Storage | R::BufferUsage::TransferSrc);
+    storageDesc.memoryUsage = R::BufferMemoryUsage::DeviceLocal;
+    const auto storageBuffer = device.CreateBuffer(storageDesc);
+
+    R::BufferDesc readbackDesc;
+    readbackDesc.size = byteSize;
+    readbackDesc.usage = static_cast<std::uint32_t>(R::BufferUsage::TransferDst);
+    readbackDesc.memoryUsage = R::BufferMemoryUsage::Readback;
+    const auto readbackBuffer = device.CreateBuffer(readbackDesc);
+
+    R::DescriptorSetLayoutDesc layoutDesc;
+    R::DescriptorBinding bindingDesc;
+    bindingDesc.binding = 0u;
+    bindingDesc.type = R::DescriptorType::StorageBuffer;
+    bindingDesc.count = 1u;
+    bindingDesc.shaderStages = R::kShaderStageCompute;
+    layoutDesc.bindings.push_back(bindingDesc);
+
+    R::PipelineDesc pipelineDesc;
+    pipelineDesc.type = R::PipelineType::Compute;
+    pipelineDesc.computeShader = backendResult.stageBytes.at("cs");
+    pipelineDesc.descriptorSetLayouts.push_back(layoutDesc);
+    const auto pipeline = device.CreatePipeline(pipelineDesc);
+
+    R::DescriptorSetDesc setDesc;
+    setDesc.layout = layoutDesc;
+    setDesc.transient = false;
+    const auto descriptorSet = device.CreateDescriptorSet(setDesc);
+
+    std::vector<GameEngine::Mathematics::Vector3> results;
+    if (storageBuffer.IsValid() && readbackBuffer.IsValid() && pipeline != R::INVALID_PIPELINE_HANDLE &&
+        descriptorSet.IsValid())
+    {
+        device.UpdateStorageBufferBinding(descriptorSet, 0u, storageBuffer, 0u, byteSize);
+        auto commandList = device.CreateCommandList(R::IDevice::QueueType::Graphics);
+        if (!commandList)
+        {
+            device.FinalizeFrame();
+            ADD_FAILURE() << debugName << " CreateCommandList returned null";
+        }
+        else
+        {
+            commandList->Begin();
+            commandList->SetPipeline(pipeline);
+            commandList->BindDescriptorSet(0u, descriptorSet, pipeline);
+            commandList->Dispatch(1u, 1u, 1u);
+            commandList->Barrier(R::ResourceBarrier::CreateBufferBarrier(
+                storageBuffer, R::ResourceState::UnorderedAccess, R::ResourceState::CopySource));
+            commandList->CopyBuffer(storageBuffer, readbackBuffer, byteSize, 0u, 0u);
+            commandList->End();
+
+            std::vector<R::CommandList*> commandLists{commandList.get()};
+            device.ExecuteCommandLists(commandLists);
+            device.FinalizeFrame();
+            device.WaitForIdle();
+
+            const auto* mapped = static_cast<const float*>(device.MapBuffer(readbackBuffer));
+            if (mapped != nullptr)
+            {
+                results.reserve(vectorCount);
+                for (size_t index = 0u; index < vectorCount; ++index)
+                {
+                    const size_t base = index * kComponentsPerVector;
+                    results.emplace_back(mapped[base + 0u], mapped[base + 1u], mapped[base + 2u]);
+                }
+                device.UnmapBuffer(readbackBuffer);
+            }
+        }
+    }
+    else
+    {
+        device.FinalizeFrame();
+        ADD_FAILURE() << debugName << " failed to allocate compute resources";
+    }
+
+    if (descriptorSet.IsValid())
+        device.DestroyDescriptorSet(descriptorSet);
+    if (pipeline != R::INVALID_PIPELINE_HANDLE)
+        device.DestroyPipeline(pipeline);
+    if (storageBuffer.IsValid())
+        device.DestroyBuffer(storageBuffer);
+    if (readbackBuffer.IsValid())
+        device.DestroyBuffer(readbackBuffer);
+    return results;
+}
+
+void ExpectVectorNear(const GameEngine::Mathematics::Vector3& actual,
+                      const GameEngine::Mathematics::Vector3& expected,
+                      float tolerance,
+                      const char* label)
+{
+    EXPECT_NEAR(actual.x, expected.x, tolerance) << label << ".x";
+    EXPECT_NEAR(actual.y, expected.y, tolerance) << label << ".y";
+    EXPECT_NEAR(actual.z, expected.z, tolerance) << label << ".z";
+}
+
+} // namespace
+
+// VertexOutput.PositionOffset adds onto the incoming vertex position, so Billboard subtracts the incoming
+// position from SG_Billboard(pos, inst) for both default and wired custom inputs.
+TEST(ShaderGraphCompilerTests, BillboardNodeEmitsLocalOffsetFromIncomingVertexPosition)
+{
+    const SgNodeLibraryIndex library = SgNodeReflector::BuildIndex(GetEngineGraphNodesRoot(), {});
+
+    {
+        const SgCompileResult compiled = SgGraphCompiler::Compile(MakeDefaultBillboardGraph("BillboardDefault"), library);
+        ASSERT_TRUE(compiled.Success) << (compiled.Errors.empty() ? "" : compiled.Errors.front().Message);
+        EXPECT_NE(std::find(compiled.VariantDefines.begin(), compiled.VariantDefines.end(), "HAS_VERTEX_MODIFIER"),
+                  compiled.VariantDefines.end());
+        const std::string vertexBody = ExtractModifyVertexBody(compiled.Body);
+        EXPECT_NE(vertexBody.find("return position + vec3(SG_Billboard(position, inst) - position);"),
+                  std::string::npos)
+            << vertexBody;
+    }
+
+    {
+        const SgCompileResult compiled =
+            SgGraphCompiler::Compile(MakeCustomBillboardGraph("BillboardCustomInput"), library);
+        ASSERT_TRUE(compiled.Success) << (compiled.Errors.empty() ? "" : compiled.Errors.front().Message);
+        const std::string vertexBody = ExtractModifyVertexBody(compiled.Body);
+        EXPECT_NE(vertexBody.find("SG_Billboard(vec3(_corner_result), inst) - position"), std::string::npos)
+            << vertexBody;
+    }
+
+    {
+        SgGraphDocument document;
+        document.GraphName = "BillboardWithExtraOffset";
+        document.Nodes.push_back({"billboard", "Billboard", 0.f, 0.f, {}});
+        document.Nodes.push_back({"wind", "WindSway", 0.f, 120.f, {}});
+        document.Nodes.push_back({"sum", "VectorAdd", 120.f, 60.f, {}});
+        document.Nodes.push_back({"out", "SurfaceOutput", 260.f, 0.f, {}});
+        document.Nodes.push_back({"vout", "VertexOutput", 260.f, 120.f, {}});
+        document.Edges.push_back({"billboard", "out", "sum", "a"});
+        document.Edges.push_back({"wind", "offset", "sum", "b"});
+        document.Edges.push_back({"sum", "out", "vout", "PositionOffset"});
+
+        const SgCompileResult compiled = SgGraphCompiler::Compile(document, library);
+        ASSERT_TRUE(compiled.Success) << (compiled.Errors.empty() ? "" : compiled.Errors.front().Message);
+        const std::string vertexBody = ExtractModifyVertexBody(compiled.Body);
+        EXPECT_NE(vertexBody.find("SG_Billboard(position, inst) - position"), std::string::npos) << vertexBody;
+        EXPECT_NE(vertexBody.find("SG_VectorAdd("), std::string::npos) << vertexBody;
+    }
+}
+
+TEST(ShaderGraphCompilerTests, BillboardOutputWiredToScalarPortFailsWithVectorToFloatError)
+{
+    const SgNodeLibraryIndex library = SgNodeReflector::BuildIndex(GetEngineGraphNodesRoot(), {});
+
+    SgGraphDocument document;
+    document.GraphName = "BillboardToScalarPort";
+    document.Nodes.push_back({"billboard", "Billboard", 0.f, 0.f, {}});
+    document.Nodes.push_back({"wind", "WindSway", 140.f, 0.f, {}});
+    document.Nodes.push_back({"out", "SurfaceOutput", 280.f, 0.f, {}});
+    document.Nodes.push_back({"vout", "VertexOutput", 280.f, 120.f, {}});
+    document.Edges.push_back({"billboard", "out", "wind", "amplitude"});
+    document.Edges.push_back({"wind", "offset", "vout", "PositionOffset"});
+
+    const SgCompileResult compiled = SgGraphCompiler::Compile(document, library);
+    EXPECT_FALSE(compiled.Success);
+    ASSERT_FALSE(compiled.Errors.empty());
+    EXPECT_NE(compiled.Errors.front().Message.find("vector->float"), std::string::npos)
+        << compiled.Errors.front().Message;
+}
+
+TEST(ShaderGraphCompilerTests, BillboardModifyVertexEvaluatesToCameraFacingCorner)
+{
+    namespace R = GameEngine::Rendering;
+    using GameEngine::Mathematics::Vector3;
+    constexpr float kTolerance = 1e-4f;
+
+    const std::filesystem::path nodesRoot = GetEngineGraphNodesRoot();
+    ASSERT_TRUE(std::filesystem::exists(nodesRoot / "Motion" / "Billboard.glsl")) << nodesRoot.string();
+    const SgNodeLibraryIndex library = SgNodeReflector::BuildIndex(nodesRoot, {});
+
+    const SgCompileResult defaultCompiled =
+        SgGraphCompiler::Compile(MakeDefaultBillboardGraph("BillboardEvalDefault"), library);
+    ASSERT_TRUE(defaultCompiled.Success)
+        << (defaultCompiled.Errors.empty() ? "" : defaultCompiled.Errors.front().Message);
+
+    const SgCompileResult customCompiled =
+        SgGraphCompiler::Compile(MakeCustomBillboardGraph("BillboardEvalCustom"), library);
+    ASSERT_TRUE(customCompiled.Success) << (customCompiled.Errors.empty() ? "" : customCompiled.Errors.front().Message);
+
+    SgGraphDocument composedDocument;
+    composedDocument.GraphName = "BillboardEvalComposed";
+    composedDocument.Nodes.push_back({"billboard", "Billboard", 0.f, 0.f, {}});
+    composedDocument.Nodes.push_back(
+        {"shift", "Vec3Constant", 0.f, 120.f, {{"x", "0.25"}, {"y", "-0.5"}, {"z", "0.75"}}});
+    composedDocument.Nodes.push_back({"sum", "VectorAdd", 120.f, 60.f, {}});
+    composedDocument.Nodes.push_back({"out", "SurfaceOutput", 260.f, 0.f, {}});
+    composedDocument.Nodes.push_back({"vout", "VertexOutput", 260.f, 120.f, {}});
+    composedDocument.Edges.push_back({"billboard", "out", "sum", "a"});
+    composedDocument.Edges.push_back({"shift", "value", "sum", "b"});
+    composedDocument.Edges.push_back({"sum", "out", "vout", "PositionOffset"});
+    const SgCompileResult composedCompiled = SgGraphCompiler::Compile(composedDocument, library);
+    ASSERT_TRUE(composedCompiled.Success)
+        << (composedCompiled.Errors.empty() ? "" : composedCompiled.Errors.front().Message);
+
+    const std::string defaultMain = R"glsl(
+    InstanceData inst;
+    inst.modelMatrix = mat4(1.0);
+    Cam.uVRel = mat4(1.0);
+    vec3 meshCorner = vec3(1.0, 2.0, 0.0);
+    StoreVec3(0u, ModifyVertex(meshCorner, inst));
+
+    // Camera yawed 90 degrees around +Y: right = (0, 0, -1), up = (0, 1, 0).
+    Cam.uVRel = mat4(
+        vec4(0.0, 0.0, 1.0, 0.0),
+        vec4(0.0, 1.0, 0.0, 0.0),
+        vec4(-1.0, 0.0, 0.0, 0.0),
+        vec4(0.0, 0.0, 0.0, 1.0));
+    StoreVec3(1u, ModifyVertex(meshCorner, inst));
+
+    // Translate (10, 20, 30) * rotateZ(90 deg) * scale(2, 3, 1).
+    inst.modelMatrix = mat4(
+        vec4(0.0, 2.0, 0.0, 0.0),
+        vec4(-3.0, 0.0, 0.0, 0.0),
+        vec4(0.0, 0.0, 1.0, 0.0),
+        vec4(10.0, 20.0, 30.0, 1.0));
+    vec3 localCorner = ModifyVertex(meshCorner, inst);
+    StoreVec3(2u, localCorner);
+    StoreVec3(3u, (inst.modelMatrix * vec4(localCorner, 1.0)).xyz);
+)glsl";
+
+    const std::string yawedSingleMain = R"glsl(
+    InstanceData inst;
+    inst.modelMatrix = mat4(1.0);
+    Cam.uVRel = mat4(
+        vec4(0.0, 0.0, 1.0, 0.0),
+        vec4(0.0, 1.0, 0.0, 0.0),
+        vec4(-1.0, 0.0, 0.0, 0.0),
+        vec4(0.0, 0.0, 0.0, 1.0));
+    StoreVec3(0u, ModifyVertex(vec3(1.0, 2.0, 0.0), inst));
+)glsl";
+
+    const std::string defaultSource = BuildBillboardComputeSource(defaultCompiled.Body, defaultMain);
+    const std::string customSource = BuildBillboardComputeSource(customCompiled.Body, yawedSingleMain);
+    const std::string composedSource = BuildBillboardComputeSource(composedCompiled.Body, yawedSingleMain);
+
+    const GameEngine::TestUtils::ScopedTempDir cacheDir(
+        GameEngine::TestUtils::MakeUniqueTempDirectory("ge_sg_billboard_eval"));
+    const std::filesystem::path& cacheRoot = cacheDir.Path();
+
+    R::DeviceDesc deviceDesc;
+    deviceDesc.applicationName = "Billboard ModifyVertex evaluation test";
+#ifdef __APPLE__
+    deviceDesc.preferredAPI = R::GraphicsAPI::Metal;
+#else
+    deviceDesc.preferredAPI = R::GraphicsAPI::Vulkan;
+#endif
+    deviceDesc.enableSwapchain = false;
+    deviceDesc.enableDynamicRendering = true;
+    auto device = R::DeviceFactory::CreateDevice(deviceDesc);
+    if (!device || !device->Initialize(deviceDesc))
+    {
+        const std::array<std::pair<const char*, const std::string*>, 3> fallbackVariants{{
+            {"BillboardEvalDefaultSpirv", &defaultSource},
+            {"BillboardEvalCustomSpirv", &customSource},
+            {"BillboardEvalComposedSpirv", &composedSource},
+        }};
+        for (const auto& [debugName, source] : fallbackVariants)
+        {
+            R::ShaderProgramCompileResult compiled;
+            std::string errorMessage;
+            ASSERT_TRUE(CompileInlineComputeSpirv(nodesRoot, cacheRoot, debugName, *source, compiled, errorMessage))
+                << debugName << ": " << errorMessage;
+        }
+        GTEST_SKIP() << "No headless GPU backend available for compute readback";
+    }
+
+    const std::vector<Vector3> defaultOutputs =
+        DispatchBillboardCompute(*device, nodesRoot, cacheRoot, "BillboardEvalDefault", defaultSource, 4u);
+    ASSERT_EQ(defaultOutputs.size(), 4u);
+    ExpectVectorNear(defaultOutputs[0], Vector3(1.0f, 2.0f, 0.0f), kTolerance, "identityCamera");
+    ExpectVectorNear(defaultOutputs[1], Vector3(0.0f, 2.0f, -1.0f), kTolerance, "yawedCamera");
+    ExpectVectorNear(defaultOutputs[2], Vector3(1.0f, 0.0f, -1.0f), kTolerance, "transformedLocal");
+    ExpectVectorNear(defaultOutputs[3], Vector3(10.0f, 22.0f, 29.0f), kTolerance, "transformedWorld");
+
+    const std::vector<Vector3> customOutputs =
+        DispatchBillboardCompute(*device, nodesRoot, cacheRoot, "BillboardEvalCustom", customSource, 1u);
+    ASSERT_EQ(customOutputs.size(), 1u);
+    ExpectVectorNear(customOutputs[0], Vector3(0.0f, 1.5f, -0.5f), kTolerance, "customPositionInput");
+
+    const std::vector<Vector3> composedOutputs =
+        DispatchBillboardCompute(*device, nodesRoot, cacheRoot, "BillboardEvalComposed", composedSource, 1u);
+    ASSERT_EQ(composedOutputs.size(), 1u);
+    ExpectVectorNear(composedOutputs[0], Vector3(0.25f, 1.5f, -0.25f), kTolerance, "composedWithVectorAdd");
+}
+
 TEST(ShaderGraphCompilerTests, RejectsVec3ToVec4WithoutNode)
 {
     EXPECT_FALSE(ArePortTypesCompatible("float3", "float4"));
@@ -297,6 +768,125 @@ TEST(ShaderGraphCompilerTests, ReflectsHelperFileCategoryOntoNodes)
     const auto addIt = index.NodesByType.find("Add");
     ASSERT_NE(addIt, index.NodesByType.end());
     EXPECT_EQ(addIt->second.Category, "Math/Basic");
+}
+
+namespace
+{
+// The node library of one node file with `text`, reflected from a new folder on disk.
+SgNodeLibraryIndex ReflectNodeFileText(const std::string& folderName, const std::string& text)
+{
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() /
+        (folderName + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(root / "Math");
+    std::ofstream(root / "Math" / "Probe.glsl", std::ios::binary) << text;
+    SgNodeLibraryIndex index = SgNodeReflector::BuildIndex(root, {});
+    std::filesystem::remove_all(root);
+    return index;
+}
+
+// An empty line in the body: with CRLF line ends it is a line of only '\r'.
+const std::string kCrlfProbeNode = "// @category Math/Probe\n// @sgnode CrlfProbe\n// @display \"Crlf Probe\"\n"
+                                   "float SG_CrlfProbe(float value, vec3 offset)\n{\n\n    return value + offset.x;\n}\n";
+
+// `lf` with each '\n' written as "\r\n", as a text-mode write on Windows gives it.
+std::string WithCrlfLineEnds(const std::string& lf)
+{
+    std::string crlf;
+    for (const char c : lf)
+        crlf += c == '\n' ? std::string("\r\n") : std::string(1, c);
+    return crlf;
+}
+
+// The graph file at `file`, written with `text` as its bytes.
+SgGraphFile LoadGraphFileText(const std::filesystem::path& file, const std::string& text)
+{
+    std::ofstream(file, std::ios::binary) << text;
+    return LoadGraphFile(file);
+}
+} // namespace
+
+// A node file with CRLF line ends gives the node of the same file with LF line ends: its id, tags and signature.
+TEST(ShaderGraphCompilerTests, ANodeFileWithCrlfLineEndsGivesTheSameNodeAsWithLf)
+{
+    const std::string& lf = kCrlfProbeNode;
+    const std::string crlf = WithCrlfLineEnds(lf);
+
+    const SgParsedFile parsedLf = ParseShaderGraphSource(lf);
+    const SgParsedFile parsedCrlf = ParseShaderGraphSource(crlf);
+    EXPECT_EQ(parsedCrlf.IsGraphFile, parsedLf.IsGraphFile);
+    EXPECT_EQ(parsedCrlf.TagBlock, parsedLf.TagBlock);
+    EXPECT_EQ(parsedCrlf.Body, parsedLf.Body);
+    ASSERT_FALSE(parsedLf.TagBlock.empty());
+    std::istringstream linesLf(parsedLf.TagBlock);
+    std::istringstream linesCrlf(parsedCrlf.TagBlock);
+    std::string lineLf;
+    std::string lineCrlf;
+    while (std::getline(linesLf, lineLf))
+    {
+        ASSERT_TRUE(std::getline(linesCrlf, lineCrlf));
+        EXPECT_EQ(ParseTagAttributes(lineCrlf), ParseTagAttributes(lineLf)) << lineLf;
+    }
+
+    const SgNodeLibraryIndex fromLf = ReflectNodeFileText("ge_sg_lf_", lf);
+    const SgNodeLibraryIndex fromCrlf = ReflectNodeFileText("ge_sg_crlf_", crlf);
+    ASSERT_TRUE(fromLf.NodesByType.contains("CrlfProbe"));
+    ASSERT_TRUE(fromCrlf.NodesByType.contains("CrlfProbe"));
+    const SgNodeDefinition& nodeLf = fromLf.NodesByType.at("CrlfProbe");
+    const SgNodeDefinition& nodeCrlf = fromCrlf.NodesByType.at("CrlfProbe");
+    EXPECT_EQ(nodeLf.DisplayName, "Crlf Probe");
+    EXPECT_EQ(nodeLf.Category, "Math/Probe");
+    EXPECT_EQ(nodeCrlf.DisplayName, nodeLf.DisplayName);
+    EXPECT_EQ(nodeCrlf.Category, nodeLf.Category);
+    ASSERT_EQ(nodeLf.Overloads.size(), 1u);
+    ASSERT_EQ(nodeCrlf.Overloads.size(), 1u);
+    const SgNodeOverload& overloadLf = nodeLf.Overloads.front();
+    const SgNodeOverload& overloadCrlf = nodeCrlf.Overloads.front();
+    EXPECT_EQ(overloadCrlf.FunctionName, overloadLf.FunctionName);
+    ASSERT_EQ(overloadLf.Inputs.size(), 2u);
+    ASSERT_EQ(overloadCrlf.Inputs.size(), overloadLf.Inputs.size());
+    for (std::size_t i = 0; i < overloadLf.Inputs.size(); ++i)
+    {
+        EXPECT_EQ(overloadCrlf.Inputs[i].Name, overloadLf.Inputs[i].Name);
+        EXPECT_EQ(overloadCrlf.Inputs[i].GlslType, overloadLf.Inputs[i].GlslType);
+    }
+    ASSERT_EQ(overloadCrlf.Outputs.size(), overloadLf.Outputs.size());
+    for (std::size_t i = 0; i < overloadLf.Outputs.size(); ++i)
+        EXPECT_EQ(overloadCrlf.Outputs[i].GlslType, overloadLf.Outputs[i].GlslType);
+}
+
+// A file with CRLF line ends parses as with LF line ends, as a text-mode read on Windows gave it: a node file and a
+// graph document give the same tag block and body, and the graph document loads as the same document.
+TEST(ShaderGraphCompilerTests, AFileWithCrlfLineEndsParsesAsWithLf)
+{
+    SgGraphDocument doc;
+    doc.GraphName = "CrlfGraph";
+    doc.Nodes.push_back({"n0", "FloatConstant", 0.f, 0.f, {{"value", "0.5"}}});
+    doc.Nodes.push_back({"out", "SurfaceOutput", 200.f, 0.f, {}});
+    doc.Edges.push_back({"n0", "value", "out", "BaseColor"});
+    const std::string graph = SerializeGraphFileText(doc, "void EvaluateSurface()\n{\n    float a = 0.5;\n}\n");
+    for (const std::string& lf : {kCrlfProbeNode, graph})
+    {
+        const SgParsedFile parsedLf = ParseShaderGraphSource(lf);
+        const SgParsedFile parsedCrlf = ParseShaderGraphSource(WithCrlfLineEnds(lf));
+        ASSERT_FALSE(parsedLf.TagBlock.empty());
+        ASSERT_FALSE(parsedLf.Body.empty());
+        EXPECT_EQ(parsedCrlf.TagBlock, parsedLf.TagBlock);
+        EXPECT_EQ(parsedCrlf.Body, parsedLf.Body);
+    }
+
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() /
+        ("ge_sg_graph_crlf_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(root);
+    const SgGraphFile fromLf = LoadGraphFileText(root / "Lf.glsl", graph);
+    const SgGraphFile fromCrlf = LoadGraphFileText(root / "Crlf.glsl", WithCrlfLineEnds(graph));
+    std::filesystem::remove_all(root);
+    EXPECT_EQ(fromLf.Document.GraphName, "CrlfGraph");
+    ASSERT_EQ(fromLf.Document.Nodes.size(), 2u);
+    EXPECT_EQ(fromCrlf.Body, fromLf.Body);
+    EXPECT_EQ(SerializeGraphFileText(fromCrlf.Document, fromCrlf.Body),
+              SerializeGraphFileText(fromLf.Document, fromLf.Body));
 }
 
 TEST(ShaderGraphCompilerTests, ParsesNodePosWithCommaInsideValue)
@@ -1123,8 +1713,8 @@ TEST(ShaderGraphCompilerTests, CompareNodeEmitsItsSelectorAsTheFunctionArgument)
 
 TEST(ShaderGraphCompilerTests, CompareNodeWithNoSelectorFallsBackToTheDefaultCode)
 {
-    // No function parameter: the compiler substitutes the width-matched zero,
-    // which SG_Compare defines as the same comparison the schema defaults to.
+    // No function parameter: the compiler substitutes the @param default
+    // selector (SG_COMPARE_GREATER), matching the schema default.
     const char* source = R"(// @sg-graph     CompareDefault
 // @sg-version   1
 // @sg-stage     surface
@@ -1135,7 +1725,7 @@ TEST(ShaderGraphCompilerTests, CompareNodeWithNoSelectorFallsBackToTheDefaultCod
 )";
     const auto result = CompileTagSource(source);
     ASSERT_TRUE(result.Success) << (result.Errors.empty() ? "" : result.Errors.front().Message);
-    EXPECT_NE(result.Body.find("SG_Compare(0.0, 0.0, 0.0)"), std::string::npos) << result.Body;
+    EXPECT_NE(result.Body.find("SG_Compare(0.0, 0.0, SG_COMPARE_GREATER)"), std::string::npos) << result.Body;
 
     const std::string nodeSource = ReadNodeLibrarySource("Utility/Nodes.glsl");
     EXPECT_NE(nodeSource.find("const float SG_COMPARE_GREATER = 0.0;"), std::string::npos);
@@ -1230,9 +1820,12 @@ TEST(ShaderGraphCompilerTests, GraphSearchSkipsWhiteSpaceLinesAndIndentedComment
 
 TEST(ShaderGraphCompilerTests, TagBlockKeepsWhiteSpaceLinesAndIndentedComments)
 {
-    const SgParsedFile parsed = ParseShaderGraphSource("// @sg-graph G\n\v\f\r\n\t// note\nvoid f();\n");
-    EXPECT_EQ(parsed.TagBlock, "// @sg-graph G\n\v\f\r\n\t// note\n");
+    const SgParsedFile parsed = ParseShaderGraphSource("// @sg-graph G\n\v\r\f\n\t// note\nvoid f();\n");
+    EXPECT_EQ(parsed.TagBlock, "// @sg-graph G\n\v\r\f\n\t// note\n");
     EXPECT_EQ(parsed.Body, "void f();\n");
+
+    // A CRLF line end is a line end: the line reads as its LF form.
+    EXPECT_EQ(ParseShaderGraphSource("// @sg-graph G\r\n\v\f\r\nvoid f();\r\n").TagBlock, "// @sg-graph G\n\v\f\n");
 }
 
 TEST(ShaderGraphCompilerTests, UnknownTagIsStoredWithoutTrailingWhiteSpace)
@@ -1322,7 +1915,1354 @@ TEST(ShaderGraphCompilerTests, TagBlockReadsCrLfLinesAndALastLineWithoutLineEnd)
 TEST(ShaderGraphCompilerTests, HelperNodeReadsCrLfTagLines)
 {
     const SgNodeDefinition def = ParseHelperNodeFromSource(
-        "X.glsl", "// @category Math/Basic\r\n// @tooltip tooltip=\"Adds\"\r\n", "X", {});
+        "X.glsl", "// @category Math/Basic\r\n// @sgnode X\r\n// @tooltip tooltip=\"Adds\"\r\n", "X", {});
     EXPECT_EQ(def.Category, "Math/Basic");
     EXPECT_EQ(def.Tooltip, "Adds");
+}
+
+TEST(ShaderGraphCompilerTests, HelperNodeStageTagScopesToItsOwnNodeBlock)
+{
+    const std::string source =
+        "// @category Custom\r\n"
+        "// @sgnode VertexOnly\r\n"
+        "// @stage vertex\r\n"
+        "vec3 SG_VertexOnly(vec3 position) { return position; }\r\n"
+        "// @stage fragment\r\n"
+        "\r\n"
+        "// @sgnode FragmentOnly\r\n"
+        "// @stage   fragment\r\n"
+        "float SG_FragmentOnly(float value) { return value; }\r\n"
+        "float SG_FragmentOnly(float value, float scale) { return value * scale; }\r\n"
+        "\r\n"
+        "// @sgnode ExplicitAny\r\n"
+        "// @stage any\r\n"
+        "float SG_ExplicitAny(float value) { return value; }\r\n"
+        "\r\n"
+        "// @sgnode DefaultAny\r\n"
+        "// @pure\r\n"
+        "float SG_DefaultAny(float value) { return value; }\r\n"
+        "\r\n"
+        "// @sgnode KeyValueVertex\r\n"
+        "// @stage stage=\"vertex\"\r\n"
+        "float SG_KeyValueVertex(float value) { return value; }\r\n"
+        "\r\n"
+        "// @sgnode Foo\r\n"
+        "// @stage vertex\r\n"
+        "float SG_Foo(float value) { return value; }\r\n"
+        "\r\n"
+        "// @sgnode FooBar\r\n"
+        "// @stage fragment\r\n"
+        "float SG_FooBar(float value) { return value; }\r\n"
+        "\r\n"
+        "// @sgnode UnknownStage\r\n"
+        "// @stage compute\r\n"
+        "float SG_UnknownStage(float value) { return value; }\r\n";
+
+    const SgNodeDefinition vertexOnly = ParseHelperNodeFromSource("Mixed.glsl", source, "VertexOnly", {});
+    ASSERT_EQ(vertexOnly.Overloads.size(), 1u);
+    EXPECT_EQ(vertexOnly.Overloads[0].Stage, SgShaderStage::Vertex);
+
+    const SgNodeDefinition fragmentOnly = ParseHelperNodeFromSource("Mixed.glsl", source, "FragmentOnly", {});
+    ASSERT_EQ(fragmentOnly.Overloads.size(), 2u);
+    EXPECT_EQ(fragmentOnly.Overloads[0].Stage, SgShaderStage::Fragment);
+    EXPECT_EQ(fragmentOnly.Overloads[1].Stage, SgShaderStage::Fragment);
+
+    const SgNodeDefinition explicitAny = ParseHelperNodeFromSource("Mixed.glsl", source, "ExplicitAny", {});
+    ASSERT_EQ(explicitAny.Overloads.size(), 1u);
+    EXPECT_EQ(explicitAny.Overloads[0].Stage, SgShaderStage::Any);
+
+    const SgNodeDefinition defaultAny = ParseHelperNodeFromSource("Mixed.glsl", source, "DefaultAny", {});
+    ASSERT_EQ(defaultAny.Overloads.size(), 1u);
+    EXPECT_EQ(defaultAny.Overloads[0].Stage, SgShaderStage::Any);
+
+    const SgNodeDefinition keyValueVertex = ParseHelperNodeFromSource("Mixed.glsl", source, "KeyValueVertex", {});
+    ASSERT_EQ(keyValueVertex.Overloads.size(), 1u);
+    EXPECT_EQ(keyValueVertex.Overloads[0].Stage, SgShaderStage::Vertex);
+
+    const SgNodeDefinition prefixFoo = ParseHelperNodeFromSource("Mixed.glsl", source, "Foo", {});
+    ASSERT_EQ(prefixFoo.Overloads.size(), 1u);
+    EXPECT_EQ(prefixFoo.Overloads[0].Stage, SgShaderStage::Vertex);
+
+    const SgNodeDefinition prefixFooBar = ParseHelperNodeFromSource("Mixed.glsl", source, "FooBar", {});
+    ASSERT_EQ(prefixFooBar.Overloads.size(), 1u);
+    EXPECT_EQ(prefixFooBar.Overloads[0].Stage, SgShaderStage::Fragment);
+
+    const SgNodeDefinition unknownStage = ParseHelperNodeFromSource("Mixed.glsl", source, "UnknownStage", {});
+    ASSERT_EQ(unknownStage.Overloads.size(), 1u);
+    EXPECT_EQ(unknownStage.Overloads[0].Stage, SgShaderStage::Any);
+}
+
+TEST(ShaderGraphCompilerTests, EngineNodeLibraryReflectsEveryStageTag)
+{
+    const std::filesystem::path nodesRoot = GetEngineGraphNodesRoot();
+    ASSERT_TRUE(std::filesystem::is_directory(nodesRoot)) << nodesRoot.string();
+
+    const SgNodeLibraryIndex library = SgNodeReflector::BuildIndex(nodesRoot, {});
+    struct ExpectedNodeStage
+    {
+        const char* TypeId;
+        SgShaderStage Stage;
+    };
+    constexpr std::array<ExpectedNodeStage, 16> kExpectedStages = {{
+        {"Billboard", SgShaderStage::Vertex},
+        {"DDX", SgShaderStage::Fragment},
+        {"DDY", SgShaderStage::Fragment},
+        {"FWidth", SgShaderStage::Fragment},
+        {"SampleTexture2D", SgShaderStage::Fragment},
+        {"SampleTextureArray", SgShaderStage::Fragment},
+        {"SampleCubemap", SgShaderStage::Fragment},
+        {"TriplanarSample", SgShaderStage::Fragment},
+        {"CurveTexture", SgShaderStage::Fragment},
+        {"Fresnel", SgShaderStage::Any},
+        {"DistanceFade", SgShaderStage::Any},
+        {"ProximityFade", SgShaderStage::Any},
+        {"WindSway", SgShaderStage::Any},
+        {"SampleTexture2DLOD", SgShaderStage::Any},
+        {"TriplanarWeights", SgShaderStage::Any},
+        {"Remap", SgShaderStage::Any},
+    }};
+
+    for (const ExpectedNodeStage& expected : kExpectedStages)
+    {
+        const auto found = library.NodesByType.find(expected.TypeId);
+        ASSERT_NE(found, library.NodesByType.end()) << "missing node " << expected.TypeId;
+        ASSERT_FALSE(found->second.Overloads.empty()) << expected.TypeId;
+        for (const SgNodeOverload& overload : found->second.Overloads)
+            EXPECT_EQ(overload.Stage, expected.Stage) << expected.TypeId;
+    }
+}
+
+TEST(ShaderGraphCompilerTests, HelperNodeMetadataTagsScopeToTheirOwnNodeBlock)
+{
+    const std::string source =
+        "// @category File/Default\r\n"
+        "// @version 1\r\n"
+        "// @display \"HeaderDisplay\"\r\n"
+        "// @tooltip \"HeaderTooltip\"\r\n"
+        "// @keywords header leak\r\n"
+        "// @deprecated \"HeaderDep\"\r\n"
+        "// @stage vertex\r\n"
+        "\r\n"
+        "// @sgnode FirstNode\r\n"
+        "// @display \"First Label\"\r\n"
+        "// @category Custom/First\r\n"
+        "// @tooltip \"First description.\"\r\n"
+        "// @keywords alpha beta +\r\n"
+        "// @deprecated \"Use SecondNode.\"\r\n"
+        "// @stage vertex\r\n"
+        "float SG_FirstNode(float value)\r\n"
+        "{\r\n"
+        "// @display \"InsideBody\"\r\n"
+        "// @tooltip \"InsideBodyTip\"\r\n"
+        "    return value;\r\n"
+        "}\r\n"
+        "// @display \"AfterFirst\"\r\n"
+        "// @deprecated \"AfterFirstDep\"\r\n"
+        "\r\n"
+        "// @sgnode   MiddleNode  \r\n"
+        "// @sgnodeExtra Ignored\r\n"
+        "// @display \"Middle Label\"\r\n"
+        "// @stage fragment\r\n"
+        "float SG_MiddleNode(float value) { return value; }\r\n"
+        "\r\n"
+        "// @sgnode KeyedNode\r\n"
+        "// @display display=\"Keyed Label\"\r\n"
+        "// @category category=\"Custom/Keyed\"\r\n"
+        "// @tooltip tooltip=\"Keyed description.\"\r\n"
+        "// @keywords keywords=\"gamma delta\"\r\n"
+        "// @deprecated deprecated=\"Keyed deprecation.\"\r\n"
+        "float SG_KeyedNode(float value) { return value; }\r\n"
+        "\r\n"
+        "// @sgnode BareNode\r\n"
+        "// @pure\r\n"
+        "float SG_BareNode(float value) { return value; }\r\n"
+        "\r\n"
+        "// @sgnode AdjacentA\r\n"
+        "// @display \"Adjacent A\"\r\n"
+        "// @sgnode AdjacentB\r\n"
+        "// @display \"Adjacent B\"\r\n"
+        "// @tooltip \"Only B.\"\r\n"
+        "float SG_AdjacentA(float value) { return value; }\r\n"
+        "float SG_AdjacentB(float value) { return value; }\r\n"
+        "\r\n"
+        "// @sgnode FirstNode\r\n"
+        "// @display \"Duplicate First\"\r\n"
+        "// @tooltip \"Duplicate tip.\"\r\n"
+        "vec2 SG_FirstNode(vec2 value) { return value; }\r\n"
+        "\r\n"
+        "// @sgnode\r\n"
+        "// @display \"Unnamed\"\r\n"
+        "\r\n"
+        "// @sgnode LastNode\r\n"
+        "// @display \"Last Label\"\r\n"
+        "// @category Custom/Last\r\n"
+        "// @tooltip \"Last description.\"\r\n"
+        "// @keywords \"quoted kw\"\r\n"
+        "// @deprecated \"Deprecated last.\"";
+
+    const auto nonSgNode = ParseTagAttributes("// @sgnodeExtra Ignored");
+    EXPECT_EQ(FindTagAttribute(nonSgNode, "kind").value_or(""), "sgnodeExtra");
+
+    const SgNodeDefinition first = ParseHelperNodeFromSource("Multi.glsl", source, "FirstNode", {});
+    EXPECT_EQ(first.DisplayName, "First Label");
+    EXPECT_EQ(first.Category, "Custom/First");
+    EXPECT_EQ(first.Tooltip, "First description.");
+    EXPECT_EQ(first.Keywords, "alpha beta +");
+    EXPECT_EQ(first.DeprecatedReason, "Use SecondNode.");
+    ASSERT_EQ(first.Overloads.size(), 2u);
+    EXPECT_EQ(first.Overloads[0].Stage, SgShaderStage::Vertex);
+    EXPECT_EQ(first.Overloads[1].Stage, SgShaderStage::Vertex);
+
+    const SgNodeDefinition middle = ParseHelperNodeFromSource("Multi.glsl", source, "MiddleNode", {});
+    EXPECT_EQ(middle.DisplayName, "Middle Label");
+    EXPECT_EQ(middle.Category, "File/Default");
+    EXPECT_TRUE(middle.Tooltip.empty());
+    EXPECT_TRUE(middle.Keywords.empty());
+    EXPECT_TRUE(middle.DeprecatedReason.empty());
+    ASSERT_EQ(middle.Overloads.size(), 1u);
+    EXPECT_EQ(middle.Overloads[0].Stage, SgShaderStage::Fragment);
+
+    const SgNodeDefinition keyed = ParseHelperNodeFromSource("Multi.glsl", source, "KeyedNode", {});
+    EXPECT_EQ(keyed.DisplayName, "Keyed Label");
+    EXPECT_EQ(keyed.Category, "Custom/Keyed");
+    EXPECT_EQ(keyed.Tooltip, "Keyed description.");
+    EXPECT_EQ(keyed.Keywords, "gamma delta");
+    EXPECT_EQ(keyed.DeprecatedReason, "Keyed deprecation.");
+
+    const SgNodeDefinition bare = ParseHelperNodeFromSource("Multi.glsl", source, "BareNode", {});
+    EXPECT_EQ(bare.DisplayName, "BareNode");
+    EXPECT_EQ(bare.Category, "File/Default");
+    EXPECT_TRUE(bare.Tooltip.empty());
+    EXPECT_TRUE(bare.Keywords.empty());
+    EXPECT_TRUE(bare.DeprecatedReason.empty());
+    ASSERT_EQ(bare.Overloads.size(), 1u);
+    EXPECT_EQ(bare.Overloads[0].Stage, SgShaderStage::Any);
+
+    const SgNodeDefinition adjacentA = ParseHelperNodeFromSource("Multi.glsl", source, "AdjacentA", {});
+    EXPECT_EQ(adjacentA.DisplayName, "Adjacent A");
+    EXPECT_TRUE(adjacentA.Tooltip.empty());
+
+    const SgNodeDefinition adjacentB = ParseHelperNodeFromSource("Multi.glsl", source, "AdjacentB", {});
+    EXPECT_EQ(adjacentB.DisplayName, "Adjacent B");
+    EXPECT_EQ(adjacentB.Tooltip, "Only B.");
+
+    const SgNodeDefinition last = ParseHelperNodeFromSource("Multi.glsl", source, "LastNode", {});
+    EXPECT_EQ(last.DisplayName, "Last Label");
+    EXPECT_EQ(last.Category, "Custom/Last");
+    EXPECT_EQ(last.Tooltip, "Last description.");
+    EXPECT_EQ(last.Keywords, "quoted kw");
+    EXPECT_EQ(last.DeprecatedReason, "Deprecated last.");
+
+    const SgNodeDefinition unnamed = ParseHelperNodeFromSource("Multi.glsl", source, "", {});
+    EXPECT_TRUE(unnamed.DisplayName.empty());
+
+    const SgNodeDefinition missing = ParseHelperNodeFromSource("Multi.glsl", source, "NotInFile", {});
+    EXPECT_EQ(missing.DisplayName, "NotInFile");
+    EXPECT_EQ(missing.Category, "File/Default");
+    EXPECT_TRUE(missing.Tooltip.empty());
+    EXPECT_TRUE(missing.Keywords.empty());
+    EXPECT_TRUE(missing.DeprecatedReason.empty());
+
+    const SgNodeDefinition withCallerCategory =
+        ParseHelperNodeFromSource("Multi.glsl", source, "MiddleNode", {{"category", "Caller/Override"}});
+    EXPECT_EQ(withCallerCategory.Category, "Caller/Override");
+
+    const SgNodeDefinition nodeOverridesCaller =
+        ParseHelperNodeFromSource("Multi.glsl", source, "FirstNode", {{"category", "Caller/Override"}});
+    EXPECT_EQ(nodeOverridesCaller.Category, "Custom/First");
+}
+
+TEST(ShaderGraphCompilerTests, HelperNodeBlankLinesEndBlockWhileEmptyLineCommentsContinueIt)
+{
+    const std::string source =
+        "// @sgnode BlankSplit\r\n"
+        "// @display \"BeforeBlank\"\r\n"
+        "//\r\n"
+        "// @tooltip \"After empty line comment.\"\r\n"
+        "\r\n"
+        "// @display \"AfterBlank\"\r\n"
+        "// @tooltip \"Detached tooltip.\"\r\n"
+        "float SG_BlankSplit(float value) { return value; }\r\n"
+        "\r\n"
+        "// @sgnode AdjacentA\r\n"
+        "// @display \"Adjacent A\"\r\n"
+        "// @sgnode AdjacentB\r\n"
+        "// @display \"Adjacent B\"\r\n"
+        "// @tooltip \"Only B.\"\r\n"
+        "// @sgnode AdjacentA\r\n"
+        "// @display \"Duplicate Adjacent A\"\r\n"
+        "// @tooltip \"Leaked from duplicate.\"\r\n"
+        "float SG_AdjacentA(float value) { return value; }\r\n"
+        "float SG_AdjacentB(float value) { return value; }\r\n";
+
+    const SgNodeDefinition blankSplit =
+        ParseHelperNodeFromSource("Blanks.glsl", source, "BlankSplit", {});
+    EXPECT_EQ(blankSplit.DisplayName, "BeforeBlank");
+    EXPECT_EQ(blankSplit.Tooltip, "After empty line comment.");
+
+    const SgNodeDefinition adjacentA =
+        ParseHelperNodeFromSource("Blanks.glsl", source, "AdjacentA", {});
+    EXPECT_EQ(adjacentA.DisplayName, "Adjacent A");
+    EXPECT_TRUE(adjacentA.Tooltip.empty());
+
+    const SgNodeDefinition adjacentB =
+        ParseHelperNodeFromSource("Blanks.glsl", source, "AdjacentB", {});
+    EXPECT_EQ(adjacentB.DisplayName, "Adjacent B");
+    EXPECT_EQ(adjacentB.Tooltip, "Only B.");
+}
+
+TEST(ShaderGraphCompilerTests, ReflectorDoesNotLeakFirstNodeCategoryIntoFileTags)
+{
+    const std::filesystem::path tempRoot =
+        std::filesystem::temp_directory_path() /
+        ("ge_sg_multinode_scope_" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::error_code fsError;
+    std::filesystem::remove_all(tempRoot, fsError);
+    ASSERT_TRUE(std::filesystem::create_directories(tempRoot, fsError));
+
+    struct TempDirCleanup
+    {
+        std::filesystem::path Root;
+        ~TempDirCleanup()
+        {
+            std::error_code cleanupError;
+            std::filesystem::remove_all(Root, cleanupError);
+        }
+    } cleanup{tempRoot};
+
+    {
+        std::ofstream noHeaderFile(tempRoot / "NoFileCategory.glsl", std::ios::binary);
+        ASSERT_TRUE(noHeaderFile.is_open());
+        noHeaderFile << "// @sgnode FirstCategorized\r\n"
+                     << "// @display \"First Display\"\r\n"
+                     << "// @category Only/First\r\n"
+                     << "// @tooltip \"Tip one\"\r\n"
+                     << "// @deprecated \"Old one\"\r\n"
+                     << "float SG_FirstCategorized(float value) { return value; }\r\n"
+                     << "\r\n"
+                     << "// @sgnode SecondUncategorized\r\n"
+                     << "// @display \"Second Display\"\r\n"
+                     << "float SG_SecondUncategorized(float value) { return value; }\r\n"
+                     << "\r\n"
+                     << "// @sgnode ThirdCategorized\r\n"
+                     << "// @display \"Third Display\"\r\n"
+                     << "// @category Only/Third\r\n"
+                     << "// @keywords kw1 kw2\r\n"
+                     << "float SG_ThirdCategorized(float value) { return value; }\r\n";
+    }
+
+    {
+        std::ofstream sharedHeaderFile(tempRoot / "SharedFileCategory.glsl", std::ios::binary);
+        ASSERT_TRUE(sharedHeaderFile.is_open());
+        sharedHeaderFile << "// @category Shared/Cat\r\n"
+                         << "// @version 1\r\n"
+                         << "\r\n"
+                         << "// @sgnode SharedOverride\r\n"
+                         << "// @display \"Shared Override\"\r\n"
+                         << "// @category Override/One\r\n"
+                         << "float SG_SharedOverride(float value) { return value; }\r\n"
+                         << "\r\n"
+                         << "// @sgnode SharedInherited\r\n"
+                         << "// @display \"Shared Inherited\"\r\n"
+                         << "float SG_SharedInherited(float value) { return value; }\r\n";
+    }
+
+    const SgNodeLibraryIndex library = SgNodeReflector::BuildIndex(tempRoot, {});
+
+    const auto first = library.NodesByType.find("FirstCategorized");
+    ASSERT_NE(first, library.NodesByType.end());
+    EXPECT_EQ(first->second.DisplayName, "First Display");
+    EXPECT_EQ(first->second.Category, "Only/First");
+    EXPECT_EQ(first->second.Tooltip, "Tip one");
+    EXPECT_EQ(first->second.DeprecatedReason, "Old one");
+    EXPECT_TRUE(first->second.Keywords.empty());
+
+    const auto second = library.NodesByType.find("SecondUncategorized");
+    ASSERT_NE(second, library.NodesByType.end());
+    EXPECT_EQ(second->second.DisplayName, "Second Display");
+    EXPECT_TRUE(second->second.Category.empty());
+    EXPECT_TRUE(second->second.Tooltip.empty());
+    EXPECT_TRUE(second->second.DeprecatedReason.empty());
+    EXPECT_TRUE(second->second.Keywords.empty());
+
+    const auto third = library.NodesByType.find("ThirdCategorized");
+    ASSERT_NE(third, library.NodesByType.end());
+    EXPECT_EQ(third->second.DisplayName, "Third Display");
+    EXPECT_EQ(third->second.Category, "Only/Third");
+    EXPECT_EQ(third->second.Keywords, "kw1 kw2");
+    EXPECT_TRUE(third->second.Tooltip.empty());
+    EXPECT_TRUE(third->second.DeprecatedReason.empty());
+
+    const auto sharedOverride = library.NodesByType.find("SharedOverride");
+    ASSERT_NE(sharedOverride, library.NodesByType.end());
+    EXPECT_EQ(sharedOverride->second.DisplayName, "Shared Override");
+    EXPECT_EQ(sharedOverride->second.Category, "Override/One");
+
+    const auto sharedInherited = library.NodesByType.find("SharedInherited");
+    ASSERT_NE(sharedInherited, library.NodesByType.end());
+    EXPECT_EQ(sharedInherited->second.DisplayName, "Shared Inherited");
+    EXPECT_EQ(sharedInherited->second.Category, "Shared/Cat");
+}
+
+TEST(ShaderGraphCompilerTests, EngineNodeLibraryReflectsEveryNodeDisplayNameAndCategory)
+{
+    const std::filesystem::path nodesRoot = GetEngineGraphNodesRoot();
+    ASSERT_TRUE(std::filesystem::is_directory(nodesRoot)) << nodesRoot.string();
+
+    const SgNodeLibraryIndex library = SgNodeReflector::BuildIndex(nodesRoot, {});
+    struct ExpectedNodeMeta
+    {
+        const char* TypeId;
+        const char* DisplayName;
+        const char* Category;
+    };
+    constexpr std::array<ExpectedNodeMeta, 79> kExpectedNodes = {{
+        {"RGB2HSV", "RGB to HSV", "Color"},
+        {"HSV2RGB", "HSV to RGB", "Color"},
+        {"FloatConstant", "Float", "Input/Constants"},
+        {"Vec2Constant", "Vector2", "Input/Constants"},
+        {"Vec3Constant", "Vector3", "Input/Constants"},
+        {"Vec4Constant", "Vector4", "Input/Constants"},
+        {"ColorConstant", "Color", "Input/Constants"},
+        {"Add", "Add", "Math/Basic"},
+        {"Subtract", "Subtract", "Math/Basic"},
+        {"Multiply", "Multiply", "Math/Basic"},
+        {"Divide", "Divide", "Math/Basic"},
+        {"OneMinus", "OneMinus", "Math/Basic"},
+        {"Lerp", "Lerp", "Math/Basic"},
+        {"Power", "Power", "Math/Basic"},
+        {"Abs", "Abs", "Math/Basic"},
+        {"Sin", "Sin", "Math/Basic"},
+        {"Cos", "Cos", "Math/Basic"},
+        {"Sqrt", "Sqrt", "Math/Basic"},
+        {"Saturate", "Saturate", "Math/Basic"},
+        {"Negate", "Negate", "Math/Basic"},
+        {"Min", "Min", "Math/Basic"},
+        {"Max", "Max", "Math/Basic"},
+        {"Floor", "Floor", "Math/Basic"},
+        {"Ceil", "Ceil", "Math/Basic"},
+        {"Fract", "Fract", "Math/Basic"},
+        {"Sign", "Sign", "Math/Basic"},
+        {"Mod", "Mod", "Math/Basic"},
+        {"Tan", "Tan", "Math/Basic"},
+        {"Exp", "Exp", "Math/Basic"},
+        {"Log", "Log", "Math/Basic"},
+        {"Step", "Step", "Math/Basic"},
+        {"SmoothStep", "SmoothStep", "Math/Basic"},
+        {"MultiplyAdd", "MultiplyAdd", "Math/Basic"},
+        {"Clamp", "Clamp", "Math/Basic"},
+        {"DDX", "DDX", "Math/Derivative"},
+        {"DDY", "DDY", "Math/Derivative"},
+        {"FWidth", "FWidth", "Math/Derivative"},
+        {"VectorAdd", "VectorAdd", "Math/Vector"},
+        {"VectorSubtract", "VectorSubtract", "Math/Vector"},
+        {"VectorMultiply", "VectorMultiply", "Math/Vector"},
+        {"VectorDivide", "VectorDivide", "Math/Vector"},
+        {"VectorLerp", "VectorLerp", "Math/Vector"},
+        {"VectorClamp", "VectorClamp", "Math/Vector"},
+        {"Length", "Length", "Math/Vector"},
+        {"Normalize", "Normalize", "Math/Vector"},
+        {"Cross", "Cross", "Math/Vector"},
+        {"DotProduct", "DotProduct", "Math/Vector"},
+        {"VectorDistance", "VectorDistance", "Math/Vector"},
+        {"Reflect", "Reflect", "Math/Vector"},
+        {"Refract", "Refract", "Math/Vector"},
+        {"ColorMix", "ColorMix", "Math/Vector"},
+        {"Grayscale", "Grayscale", "Math/Vector"},
+        {"VectorCompose", "Vector Compose", "Math/Vector"},
+        {"VectorDecompose", "Vector Decompose", "Math/Vector"},
+        {"CombineVec4", "Combine Vec4", "Math/Vector"},
+        {"Billboard", "Billboard", "Motion"},
+        {"WindSway", "Wind Sway", "Motion"},
+        {"NormalStrength", "Normal Strength", "Normal"},
+        {"NormalBlend", "Normal Blend", "Normal"},
+        {"SampleTexture2D", "Sample Texture 2D", "Sampling"},
+        {"SampleTexture2DLOD", "Sample Texture 2D LOD", "Sampling"},
+        {"SampleTextureArray", "Sample Texture Array", "Sampling"},
+        {"SampleCubemap", "Sample Cubemap", "Sampling"},
+        {"TriplanarWeights", "Triplanar Weights", "Sampling"},
+        {"TriplanarSample", "Triplanar Sample", "Sampling"},
+        {"CurveTexture", "Curve Texture", "Sampling"},
+        {"TransformUV", "Transform UV", "Transform"},
+        {"TransformPosition", "Transform Position", "Transform"},
+        {"TransformDirection", "Transform Direction", "Transform"},
+        {"TransformNormal", "Transform Normal", "Transform"},
+        {"RotateByAxis", "Rotate By Axis", "Transform"},
+        {"Fresnel", "Fresnel", "Utility"},
+        {"Remap", "Remap", "Utility"},
+        {"Compare", "Compare", "Utility"},
+        {"If", "If", "Utility"},
+        {"DistanceFade", "Distance Fade", "Utility"},
+        {"ProximityFade", "Proximity Fade", "Utility"},
+        {"RandomRange", "Random Range", "Utility"},
+        {"Reroute", "Reroute", "Utility"},
+    }};
+
+    for (const ExpectedNodeMeta& expected : kExpectedNodes)
+    {
+        const auto found = library.NodesByType.find(expected.TypeId);
+        ASSERT_NE(found, library.NodesByType.end()) << "missing node " << expected.TypeId;
+        EXPECT_FALSE(found->second.Overloads.empty()) << expected.TypeId;
+        EXPECT_EQ(found->second.DisplayName, expected.DisplayName) << expected.TypeId;
+        EXPECT_EQ(found->second.Category, expected.Category) << expected.TypeId;
+    }
+}
+
+namespace
+{
+
+const SgPortMeta* FindPortByName(const std::vector<SgPortMeta>& ports, std::string_view name)
+{
+    for (const SgPortMeta& port : ports)
+    {
+        if (port.Name == name)
+            return &port;
+    }
+    return nullptr;
+}
+
+bool HasTopLevelComma(std::string_view expr)
+{
+    int depth = 0;
+    for (const char c : expr)
+    {
+        if (c == '(' || c == '[' || c == '{')
+            ++depth;
+        else if (c == ')' || c == ']' || c == '}')
+            --depth;
+        else if (c == ',' && depth == 0)
+            return true;
+    }
+    return false;
+}
+
+} // namespace
+
+// A Triplanar Sample node with only its texture connected takes the defaults its tags state:
+// world position from hint=position, non-zero weights from its tag default, and tiling 1.0.
+TEST(ShaderGraphCompilerTests, TriplanarSampleWithOnlyTextureConnectedUsesTagDefaultsAndWorldPosition)
+{
+    const char* source = R"(// @sg-graph     TriplanarOnlyTex
+// @sg-version   1
+// @sg-stage     surface
+// @sg-lighting  StandardPBR
+// @sg-texture   BaseTex "" hint=albedo
+// @sg-node      tri type=TriplanarSample pos=(0,0)
+// @sg-node      out type=SurfaceOutput   pos=(240,0)
+// @sg-edge      BaseTex -> tri.tex
+// @sg-edge      tri.rgb -> out.BaseColor
+)";
+    const auto result = CompileTagSource(source);
+    ASSERT_TRUE(result.Success) << (result.Errors.empty() ? "" : result.Errors.front().Message);
+    EXPECT_NE(result.Body.find("SG_TriplanarSample(BaseTex, sIn.positionWS, vec3(0.0, 1.0, 0.0), 1.0, _tri_rgb);"),
+              std::string::npos)
+        << result.Body;
+
+    // A node-authored port default overrides @param default, and an edge overrides both.
+    const char* overrideSource = R"(// @sg-graph     TriplanarOverride
+// @sg-version   1
+// @sg-stage     surface
+// @sg-lighting  StandardPBR
+// @sg-texture   BaseTex "" hint=albedo
+// @sg-node      scale type=FloatConstant pos=(-200,0) value=3.5
+// @sg-node      tri   type=TriplanarSample pos=(0,0) tiling=2.5 weights=vec3(1, 0, 0)
+// @sg-node      out   type=SurfaceOutput   pos=(240,0)
+// @sg-edge      BaseTex -> tri.tex
+// @sg-edge      scale.value -> tri.tiling
+// @sg-edge      tri.rgb -> out.BaseColor
+)";
+    const auto overrideResult = CompileTagSource(overrideSource);
+    ASSERT_TRUE(overrideResult.Success) << (overrideResult.Errors.empty() ? "" : overrideResult.Errors.front().Message);
+    EXPECT_NE(overrideResult.Body.find(
+                  "SG_TriplanarSample(BaseTex, sIn.positionWS, vec3(1.0, 0.0, 0.0), _scale_result, _tri_rgb);"),
+              std::string::npos)
+        << overrideResult.Body;
+}
+
+TEST(ShaderGraphCompilerTests, HelperNodeReflectsParamAndOutTagsPerNodeBlock)
+{
+    const std::string source =
+        "// @category Custom/Tags\r\n"
+        "// @sgnode TypedDefaults\r\n"
+        "// @param pos \"Position (WS)\" hint=position\r\n"
+        "// @param tiling \"Tiling\" default=1 range=0,16\r\n"
+        "// @param offset default=-2.5\r\n"
+        "// @param count \"Count\" default=3\r\n"
+        "// @param mask \"Mask\" default=4\r\n"
+        "// @param active \"Active\" default=true\r\n"
+        "// @param disabled \"Disabled\" default=0\r\n"
+        "// @param dir \"Direction\" default=vec3(1,0,0)\r\n"
+        "// @param paren \"Paren\" default=(0, 0.5, 1)\r\n"
+        "// @param bare \"Bare\" default=0.25, 0.5\r\n"
+        "// @param broadcast \"Broadcast\" default=1\r\n"
+        "// @param selector \"Selector\" default=SG_COMPARE_GREATER\r\n"
+        "// @param secret \"Secret\" hint=normal hidden\r\n"
+        "// @param badArity \"Bad Arity\" default=1,2\r\n"
+        "// @out rgb \"RGB\" hint=color\r\n"
+        "void SG_TypedDefaults(vec3 pos, float tiling, float offset, int count, uint mask,\r\n"
+        "                      bool active, bool disabled, vec3 dir, vec3 paren, vec2 bare,\r\n"
+        "                      vec3 broadcast, float selector, vec3 secret, vec3 badArity, out vec3 rgb) {}\r\n"
+        "\r\n"
+        "// @sgnode ReturnOut\r\n"
+        "// @param factor \"Factor\" default=2\r\n"
+        "// @out scaled \"Scaled Output\" hint=position\r\n"
+        "float SG_ReturnOut(float factor) { return factor; }\r\n"
+        "vec3 SG_ReturnOut(vec3 factor) { return factor; }\r\n"
+        "\r\n"
+        "// @sgnode Untouched\r\n"
+        "float SG_Untouched(float tiling, float factor) { return tiling + factor; }\r\n";
+
+    const SgNodeDefinition typed = ParseHelperNodeFromSource("Tags.glsl", source, "TypedDefaults", {});
+    ASSERT_EQ(typed.Overloads.size(), 1u);
+    const SgNodeOverload& overload = typed.Overloads[0];
+
+    const SgPortMeta* pos = FindPortByName(overload.Inputs, "pos");
+    ASSERT_NE(pos, nullptr);
+    EXPECT_EQ(pos->DisplayName, "Position (WS)");
+    EXPECT_EQ(pos->Hint, "position");
+    EXPECT_TRUE(pos->DefaultExpression.empty());
+
+    const SgPortMeta* tiling = FindPortByName(overload.Inputs, "tiling");
+    ASSERT_NE(tiling, nullptr);
+    EXPECT_EQ(tiling->DisplayName, "Tiling");
+    EXPECT_EQ(tiling->DefaultExpression, "1.0");
+    EXPECT_EQ(tiling->RangeMin, "0");
+    EXPECT_EQ(tiling->RangeMax, "16");
+
+    const SgPortMeta* offset = FindPortByName(overload.Inputs, "offset");
+    ASSERT_NE(offset, nullptr);
+    EXPECT_EQ(offset->DisplayName, "offset");
+    EXPECT_EQ(offset->DefaultExpression, "-2.5");
+
+    const SgPortMeta* count = FindPortByName(overload.Inputs, "count");
+    ASSERT_NE(count, nullptr);
+    EXPECT_EQ(count->DefaultExpression, "3");
+
+    const SgPortMeta* mask = FindPortByName(overload.Inputs, "mask");
+    ASSERT_NE(mask, nullptr);
+    EXPECT_EQ(mask->DefaultExpression, "4u");
+
+    const SgPortMeta* active = FindPortByName(overload.Inputs, "active");
+    ASSERT_NE(active, nullptr);
+    EXPECT_EQ(active->DefaultExpression, "true");
+
+    const SgPortMeta* disabled = FindPortByName(overload.Inputs, "disabled");
+    ASSERT_NE(disabled, nullptr);
+    EXPECT_EQ(disabled->DefaultExpression, "false");
+
+    const SgPortMeta* dir = FindPortByName(overload.Inputs, "dir");
+    ASSERT_NE(dir, nullptr);
+    EXPECT_EQ(dir->DefaultExpression, "vec3(1.0, 0.0, 0.0)");
+
+    const SgPortMeta* paren = FindPortByName(overload.Inputs, "paren");
+    ASSERT_NE(paren, nullptr);
+    EXPECT_EQ(paren->DefaultExpression, "vec3(0.0, 0.5, 1.0)");
+
+    const SgPortMeta* bare = FindPortByName(overload.Inputs, "bare");
+    ASSERT_NE(bare, nullptr);
+    EXPECT_EQ(bare->DefaultExpression, "vec2(0.25, 0.5)");
+
+    const SgPortMeta* broadcast = FindPortByName(overload.Inputs, "broadcast");
+    ASSERT_NE(broadcast, nullptr);
+    EXPECT_EQ(broadcast->DefaultExpression, "vec3(1.0)");
+
+    const SgPortMeta* selector = FindPortByName(overload.Inputs, "selector");
+    ASSERT_NE(selector, nullptr);
+    EXPECT_EQ(selector->DefaultExpression, "SG_COMPARE_GREATER");
+
+    const SgPortMeta* secret = FindPortByName(overload.Inputs, "secret");
+    ASSERT_NE(secret, nullptr);
+    EXPECT_EQ(secret->Hint, "normal");
+    EXPECT_TRUE(secret->Hidden);
+
+    const SgPortMeta* badArity = FindPortByName(overload.Inputs, "badArity");
+    ASSERT_NE(badArity, nullptr);
+    EXPECT_TRUE(badArity->DefaultExpression.empty()) << "wrong-arity bare comma list must not emit extra call args";
+
+    const SgPortMeta* rgb = FindPortByName(overload.Outputs, "rgb");
+    ASSERT_NE(rgb, nullptr);
+    EXPECT_EQ(rgb->DisplayName, "RGB");
+    EXPECT_EQ(rgb->Hint, "color");
+
+    // Single return-value output keeps Name="result" while applying @out display label and hint,
+    // and multi-overload inputs format default=2 for each overload's GLSL type.
+    const SgNodeDefinition retOut = ParseHelperNodeFromSource("Tags.glsl", source, "ReturnOut", {});
+    ASSERT_EQ(retOut.Overloads.size(), 2u);
+    ASSERT_EQ(retOut.Overloads[0].Inputs.size(), 1u);
+    EXPECT_EQ(retOut.Overloads[0].Inputs[0].DefaultExpression, "2.0");
+    ASSERT_EQ(retOut.Overloads[0].Outputs.size(), 1u);
+    EXPECT_EQ(retOut.Overloads[0].Outputs[0].Name, "result");
+    EXPECT_EQ(retOut.Overloads[0].Outputs[0].DisplayName, "Scaled Output");
+    EXPECT_EQ(retOut.Overloads[0].Outputs[0].Hint, "position");
+    ASSERT_EQ(retOut.Overloads[1].Inputs.size(), 1u);
+    EXPECT_EQ(retOut.Overloads[1].Inputs[0].DefaultExpression, "vec3(2.0)");
+
+    // Earlier nodes' @param tags never leak onto a later node with matching parameter names.
+    const SgNodeDefinition untouched = ParseHelperNodeFromSource("Tags.glsl", source, "Untouched", {});
+    ASSERT_EQ(untouched.Overloads.size(), 1u);
+    for (const SgPortMeta& port : untouched.Overloads[0].Inputs)
+    {
+        EXPECT_TRUE(port.DefaultExpression.empty()) << port.Name;
+        EXPECT_TRUE(port.Hint.empty()) << port.Name;
+        EXPECT_TRUE(port.RangeMin.empty()) << port.Name;
+    }
+}
+
+TEST(ShaderGraphCompilerTests, UnconnectedInputsHonorExplicitDefaultBeforeHintAndStageRules)
+{
+    const auto library = SgNodeReflector::BuildIndex(GetEngineGraphNodesRoot(), {});
+
+    // NormalStrength declares both hint=normal and default=vec3(0, 0, 1): tangent-space default wins over world normal.
+    {
+        const char* source = R"(// @sg-graph     NormalStrengthDefault
+// @sg-version   1
+// @sg-stage     surface
+// @sg-lighting  StandardPBR
+// @sg-node      ns  type=NormalStrength pos=(0,0)
+// @sg-node      out type=SurfaceOutput  pos=(240,0)
+// @sg-edge      ns.result -> out.Normal
+)";
+        const auto result = SgGraphCompiler::Compile(
+            ParseGraphDocumentFromTags(ParseShaderGraphSource(source).TagBlock), library);
+        ASSERT_TRUE(result.Success) << (result.Errors.empty() ? "" : result.Errors.front().Message);
+        EXPECT_NE(result.Body.find("SG_NormalStrength(vec3(0.0, 0.0, 1.0), 1.0)"), std::string::npos) << result.Body;
+    }
+
+    // SampleTexture2D uv carries hint=uv with no conflicting literal default, so it binds to sIn.uv0.
+    {
+        const char* source = R"(// @sg-graph     Sample2DDefaultUV
+// @sg-version   1
+// @sg-stage     surface
+// @sg-lighting  StandardPBR
+// @sg-node      tex type=SampleTexture2D pos=(0,0)
+// @sg-node      out type=SurfaceOutput   pos=(240,0)
+// @sg-edge      tex.rgb -> out.BaseColor
+)";
+        const auto result = SgGraphCompiler::Compile(
+            ParseGraphDocumentFromTags(ParseShaderGraphSource(source).TagBlock), library);
+        ASSERT_TRUE(result.Success) << (result.Errors.empty() ? "" : result.Errors.front().Message);
+        EXPECT_NE(result.Body.find("SG_SampleTexture2D(albedoMap, sIn.uv0,"), std::string::npos) << result.Body;
+    }
+
+    // TriplanarWeights resolves normalWS via hint=normal and sharpness via default=4.
+    {
+        const char* source = R"(// @sg-graph     TriplanarWeightsDefault
+// @sg-version   1
+// @sg-stage     surface
+// @sg-lighting  StandardPBR
+// @sg-node      w   type=TriplanarWeights pos=(0,0)
+// @sg-node      out type=SurfaceOutput    pos=(240,0)
+// @sg-edge      w.result -> out.BaseColor
+)";
+        const auto result = SgGraphCompiler::Compile(
+            ParseGraphDocumentFromTags(ParseShaderGraphSource(source).TagBlock), library);
+        ASSERT_TRUE(result.Success) << (result.Errors.empty() ? "" : result.Errors.front().Message);
+        EXPECT_NE(result.Body.find("SG_TriplanarWeights(normalize(sIn.normalWS), 4.0)"), std::string::npos)
+            << result.Body;
+    }
+
+    // Fresnel resolves normal via hint=normal, view via hint=view, and power via default=5.
+    {
+        const char* source = R"(// @sg-graph     FresnelDefaults
+// @sg-version   1
+// @sg-stage     surface
+// @sg-lighting  StandardPBR
+// @sg-node      fr  type=Fresnel       pos=(0,0)
+// @sg-node      out type=SurfaceOutput pos=(240,0)
+// @sg-edge      fr.result -> out.Metallic
+)";
+        const auto result = SgGraphCompiler::Compile(
+            ParseGraphDocumentFromTags(ParseShaderGraphSource(source).TagBlock), library);
+        ASSERT_TRUE(result.Success) << (result.Errors.empty() ? "" : result.Errors.front().Message);
+        EXPECT_NE(result.Body.find("SG_Fresnel(normalize(sIn.normalWS), normalize(sIn.viewDirWS), 5.0)"),
+                  std::string::npos)
+            << result.Body;
+    }
+
+    // Vertex stage: hint=position resolves to local `position`; hint=normal does NOT leak fragment `sIn.*`.
+    {
+        const char* source = R"(// @sg-graph     VertexHints
+// @sg-version   1
+// @sg-stage     both
+// @sg-lighting  StandardPBR
+// @sg-node      wind type=WindSway         pos=(0,0)
+// @sg-node      w    type=TriplanarWeights pos=(0,120)
+// @sg-node      sum  type=VectorAdd        pos=(160,60)
+// @sg-node      out  type=SurfaceOutput    pos=(320,0)
+// @sg-node      vout type=VertexOutput     pos=(320,120)
+// @sg-edge      wind.offset -> sum.a
+// @sg-edge      w.result    -> sum.b
+// @sg-edge      sum.result  -> vout.PositionOffset
+)";
+        const auto result = SgGraphCompiler::Compile(
+            ParseGraphDocumentFromTags(ParseShaderGraphSource(source).TagBlock), library);
+        ASSERT_TRUE(result.Success) << (result.Errors.empty() ? "" : result.Errors.front().Message);
+        const std::string vertexBody = ExtractModifyVertexBody(result.Body);
+        EXPECT_NE(vertexBody.find("SG_WindSway(position, 0.0, vec3(1.0, 0.0, 0.0), 0.1, 2.0, _wind_offset);"),
+                  std::string::npos)
+            << vertexBody;
+        EXPECT_NE(vertexBody.find("SG_TriplanarWeights(vec3(0.0), 4.0)"), std::string::npos) << vertexBody;
+        EXPECT_EQ(vertexBody.find("sIn."), std::string::npos) << vertexBody;
+    }
+}
+
+namespace {
+
+void AssertSurfaceBodyCompilesToSpirv(const std::filesystem::path& nodesRoot, const std::filesystem::path& cacheRoot,
+                                      const std::string& debugName, const std::vector<std::string>& includes,
+                                      const std::string& extraUniformDecls, const std::string& compiledBody)
+{
+    std::ostringstream fragSource;
+    fragSource << "#version 450\n"
+               << "struct SurfaceInput { vec2 uv0; vec3 positionWS; vec3 normalWS; vec3 viewDirWS; };\n"
+               << "struct SurfaceOutput { vec3 baseColor; float metallic; float roughness; vec3 normalWS; "
+               << "vec3 emissive; float opacity; float ao; };\n"
+               << "SurfaceOutput DefaultSurfaceOutput() {\n"
+               << "    SurfaceOutput o; o.baseColor = vec3(1.0); o.metallic = 0.0; o.roughness = 0.5;\n"
+               << "    o.normalWS = vec3(0.0, 1.0, 0.0); o.emissive = vec3(0.0); o.opacity = 1.0; o.ao = 1.0;\n"
+               << "    return o;\n"
+               << "}\n"
+               << "layout(set = 0, binding = 0) uniform sampler2D albedoMap;\n"
+               << "layout(set = 0, binding = 1) uniform sampler2DArray textureArrayMap;\n"
+               << "layout(set = 0, binding = 2) uniform samplerCube cubemap;\n"
+               << extraUniformDecls;
+    for (const std::string& inc : includes)
+        fragSource << "#include \"" << inc << "\"\n";
+    fragSource << compiledBody << "\n"
+               << "layout(location = 0) out vec4 oColor;\n"
+               << "void main() {\n"
+               << "    SurfaceInput sIn;\n"
+               << "    sIn.uv0 = vec2(0.0); sIn.positionWS = vec3(1.0, 2.0, 3.0);\n"
+               << "    sIn.normalWS = vec3(0.0, 1.0, 0.0); sIn.viewDirWS = vec3(0.0, 0.0, 1.0);\n"
+               << "    SurfaceOutput o = EvaluateSurface(sIn);\n"
+               << "    oColor = vec4(o.baseColor + vec3(o.metallic), 1.0);\n"
+               << "}\n";
+
+    namespace R = GameEngine::Rendering;
+    R::ShaderProgramCompileRequest request;
+    request.debugName = debugName;
+    request.baseDirectory = nodesRoot;
+    request.includeDirs = {nodesRoot, nodesRoot.parent_path().parent_path()};
+    request.cacheRoot = cacheRoot;
+
+    R::ShaderStageCompileSpec stage;
+    stage.stage = "fs";
+    stage.sourcePath = debugName + ".frag";
+    stage.inlineSource = fragSource.str();
+    request.stages.push_back(stage);
+
+    R::ShaderProgramCompileResult spirv;
+    std::string errorMessage;
+    ASSERT_TRUE(R::ShaderCompileService::CompileProgramToCache(request, R::ShaderSourceKind::SpirV, spirv,
+                                                               &errorMessage))
+        << debugName << ": " << errorMessage << "\n"
+        << fragSource.str();
+    EXPECT_FALSE(spirv.stageBytes.at("fs").empty()) << debugName;
+}
+
+void AssertVertexBodyCompilesToSpirv(const std::filesystem::path& nodesRoot, const std::filesystem::path& cacheRoot,
+                                     const std::string& debugName, const std::vector<std::string>& includes,
+                                     const std::string& compiledBody)
+{
+    std::ostringstream vertSource;
+    vertSource << "#version 450\n"
+               << "#define GE_STAGE_VERTEX 1\n"
+               << "struct InstanceData { mat4 modelMatrix; };\n"
+               << "layout(set = 0, binding = 0) uniform CameraBlock { mat4 uVRel; } Cam;\n";
+    for (const std::string& inc : includes)
+        vertSource << "#include \"" << inc << "\"\n";
+    vertSource << compiledBody << "\n"
+               << "layout(location = 0) in vec3 inPos;\n"
+               << "void main() {\n"
+               << "    InstanceData inst;\n"
+               << "    inst.modelMatrix = mat4(1.0);\n"
+               << "    gl_Position = vec4(ModifyVertex(inPos, inst), 1.0);\n"
+               << "}\n";
+
+    namespace R = GameEngine::Rendering;
+    R::ShaderProgramCompileRequest request;
+    request.debugName = debugName;
+    request.baseDirectory = nodesRoot;
+    request.includeDirs = {nodesRoot, nodesRoot.parent_path().parent_path()};
+    request.cacheRoot = cacheRoot;
+
+    R::ShaderStageCompileSpec stage;
+    stage.stage = "vs";
+    stage.sourcePath = debugName + ".vert";
+    stage.inlineSource = vertSource.str();
+    request.stages.push_back(stage);
+
+    R::ShaderProgramCompileResult spirv;
+    std::string errorMessage;
+    ASSERT_TRUE(R::ShaderCompileService::CompileProgramToCache(request, R::ShaderSourceKind::SpirV, spirv,
+                                                               &errorMessage))
+        << debugName << ": " << errorMessage << "\n"
+        << vertSource.str();
+    EXPECT_FALSE(spirv.stageBytes.at("vs").empty()) << debugName;
+}
+
+} // namespace
+
+TEST(ShaderGraphCompilerTests, EveryShippedHelperNodeReflectsValidParamDefaults)
+{
+    const std::filesystem::path nodesRoot = GetEngineGraphNodesRoot();
+    ASSERT_TRUE(std::filesystem::is_directory(nodesRoot)) << nodesRoot.string();
+
+    const SgNodeLibraryIndex library = SgNodeReflector::BuildIndex(nodesRoot, {});
+    std::vector<std::string> shippedTypeIds;
+    for (const auto& [typeId, def] : library.NodesByType)
+    {
+        for (const SgNodeOverload& overload : def.Overloads)
+        {
+            for (const SgPortMeta& input : overload.Inputs)
+            {
+                if (input.DefaultExpression.empty())
+                    continue;
+                EXPECT_FALSE(HasTopLevelComma(input.DefaultExpression))
+                    << typeId << "." << input.Name << " default='" << input.DefaultExpression << "'";
+            }
+        }
+        if (!def.SourceFile.empty())
+            shippedTypeIds.push_back(typeId);
+    }
+    std::sort(shippedTypeIds.begin(), shippedTypeIds.end());
+    ASSERT_GE(shippedTypeIds.size(), 79u);
+
+    const GameEngine::TestUtils::ScopedTempDir cacheDir(
+        GameEngine::TestUtils::MakeUniqueTempDirectory("ge_sg_all_shipped_spirv"));
+
+    for (const std::string& typeId : shippedTypeIds)
+    {
+        SCOPED_TRACE(typeId);
+        const SgNodeDefinition& def = library.NodesByType.at(typeId);
+        ASSERT_FALSE(def.Overloads.empty());
+        const SgNodeOverload& overload = def.Overloads[0];
+        ASSERT_FALSE(overload.Outputs.empty());
+
+        const std::string relInclude =
+            std::filesystem::relative(std::filesystem::path(def.SourceFile), nodesRoot).generic_string();
+        std::vector<std::string> includes{relInclude};
+
+        SgGraphDocument doc;
+        doc.GraphName = "AllShipped_" + typeId;
+        doc.Nodes.push_back({"n", typeId, 0.f, 0.f, {}});
+        doc.Nodes.push_back({"out", "SurfaceOutput", 240.f, 0.f, {}});
+
+        const bool vertexOnly = overload.Stage == SgShaderStage::Vertex;
+        const SgPortMeta& primaryOut = overload.Outputs[0];
+        const std::string sourcePort = (typeId == "Billboard") ? "out" : primaryOut.Name;
+
+        if (vertexOnly)
+        {
+            doc.Stage = SgGraphStage::Both;
+            doc.Nodes.push_back({"vout", "VertexOutput", 240.f, 120.f, {}});
+            doc.Edges.push_back({"n", sourcePort, "vout", "PositionOffset"});
+        }
+        else if (primaryOut.GlslType == "float")
+        {
+            doc.Edges.push_back({"n", sourcePort, "out", "Metallic"});
+        }
+        else if (primaryOut.GlslType == "vec3" || primaryOut.GlslType == "vec4")
+        {
+            doc.Edges.push_back({"n", sourcePort, "out", "BaseColor"});
+        }
+        else if (primaryOut.GlslType == "vec2")
+        {
+            doc.Nodes.push_back({"uvSink", "SampleTexture2DLOD", 120.f, 0.f, {}});
+            doc.Edges.push_back({"n", sourcePort, "uvSink", "uv"});
+            doc.Edges.push_back({"uvSink", "rgb", "out", "BaseColor"});
+            if (relInclude != "Sampling/Texture.glsl")
+                includes.push_back("Sampling/Texture.glsl");
+        }
+        else
+        {
+            FAIL() << "Unhandled output GLSL type '" << primaryOut.GlslType << "' on shipped node " << typeId;
+        }
+
+        const SgCompileResult compiled = SgGraphCompiler::Compile(doc, library);
+        ASSERT_TRUE(compiled.Success) << typeId << ": " << (compiled.Errors.empty() ? "" : compiled.Errors.front().Message);
+        EXPECT_NE(compiled.Body.find(overload.FunctionName + "("), std::string::npos) << compiled.Body;
+
+        if (vertexOnly)
+        {
+            ASSERT_NO_FATAL_FAILURE(
+                AssertVertexBodyCompilesToSpirv(nodesRoot, cacheDir.Path(), "Shipped_" + typeId, includes, compiled.Body));
+        }
+        else
+        {
+            ASSERT_NO_FATAL_FAILURE(AssertSurfaceBodyCompilesToSpirv(nodesRoot, cacheDir.Path(), "Shipped_" + typeId,
+                                                                     includes, {}, compiled.Body));
+        }
+    }
+
+    const auto triIt = library.NodesByType.find("TriplanarSample");
+    ASSERT_NE(triIt, library.NodesByType.end());
+    ASSERT_FALSE(triIt->second.Overloads.empty());
+    for (const SgNodeOverload& overload : triIt->second.Overloads)
+    {
+        const SgPortMeta* pos = FindPortByName(overload.Inputs, "positionWS");
+        const SgPortMeta* weights = FindPortByName(overload.Inputs, "weights");
+        const SgPortMeta* tiling = FindPortByName(overload.Inputs, "tiling");
+        ASSERT_NE(pos, nullptr);
+        ASSERT_NE(weights, nullptr);
+        ASSERT_NE(tiling, nullptr);
+        EXPECT_EQ(pos->DisplayName, "Position (WS)");
+        EXPECT_EQ(pos->Hint, "position");
+        EXPECT_TRUE(pos->DefaultExpression.empty());
+        EXPECT_EQ(weights->DisplayName, "Weights");
+        EXPECT_EQ(weights->DefaultExpression, "vec3(0.0, 1.0, 0.0)");
+        EXPECT_EQ(tiling->DisplayName, "Tiling");
+        EXPECT_EQ(tiling->DefaultExpression, "1.0");
+    }
+
+    const auto remapIt = library.NodesByType.find("Remap");
+    ASSERT_NE(remapIt, library.NodesByType.end());
+    ASSERT_FALSE(remapIt->second.Overloads.empty());
+    const SgPortMeta* inMax = FindPortByName(remapIt->second.Overloads[0].Inputs, "inMax");
+    const SgPortMeta* outMax = FindPortByName(remapIt->second.Overloads[0].Inputs, "outMax");
+    ASSERT_NE(inMax, nullptr);
+    ASSERT_NE(outMax, nullptr);
+    EXPECT_EQ(inMax->DefaultExpression, "1.0");
+    EXPECT_EQ(outMax->DefaultExpression, "1.0");
+
+    // Motion node output labels stay compact so they do not ellipsize in the default node output column.
+    {
+        const auto windIt = library.NodesByType.find("WindSway");
+        ASSERT_NE(windIt, library.NodesByType.end());
+        ASSERT_FALSE(windIt->second.Overloads.empty());
+        const SgPortMeta* windOut = FindPortByName(windIt->second.Overloads[0].Outputs, "offset");
+        ASSERT_NE(windOut, nullptr);
+        EXPECT_EQ(windOut->DisplayName, "Offset");
+
+        const auto billboardIt = library.NodesByType.find("Billboard");
+        ASSERT_NE(billboardIt, library.NodesByType.end());
+        ASSERT_FALSE(billboardIt->second.Overloads.empty());
+        ASSERT_FALSE(billboardIt->second.Overloads[0].Outputs.empty());
+        EXPECT_EQ(billboardIt->second.Overloads[0].Outputs[0].DisplayName, "Offset");
+    }
+
+    // Every shipped `@param <name> ... default=...` tag inside an `@sgnode` comment block must
+    // reflect a non-empty DefaultExpression so a silently refused default (e.g. `default=1f`) fails
+    // here instead of falling back to zero and still compiling to SPIR-V.
+    std::vector<std::filesystem::path> glslFiles;
+    std::error_code dirEc;
+    for (std::filesystem::recursive_directory_iterator it(
+             nodesRoot, std::filesystem::directory_options::skip_permission_denied, dirEc),
+         end;
+         !dirEc && it != end; it.increment(dirEc))
+    {
+        if (it->is_regular_file(dirEc) && it->path().extension() == ".glsl")
+            glslFiles.push_back(it->path());
+    }
+    std::sort(glslFiles.begin(), glslFiles.end());
+    ASSERT_FALSE(glslFiles.empty());
+
+    std::size_t verifiedDefaultTagCount = 0;
+    for (const std::filesystem::path& filePath : glslFiles)
+    {
+        std::ifstream in(filePath, std::ios::binary);
+        ASSERT_TRUE(in.is_open()) << filePath.generic_string();
+        const std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+
+        std::string currentNode;
+        for (const std::string_view line : GameEngine::Split(content, '\n'))
+        {
+            const std::string_view trimmed = GameEngine::TrimWhitespaceView(line);
+            if (trimmed.empty() || !trimmed.starts_with("//"))
+            {
+                currentNode.clear();
+                continue;
+            }
+
+            const auto attrs = ParseTagAttributes(std::string(trimmed));
+            if (attrs.empty())
+                continue;
+
+            const std::string kind = attrs[0].first == "kind" ? attrs[0].second : "";
+            if (kind == "sgnode")
+            {
+                currentNode = FindTagAttribute(attrs, "sgnode").value_or("");
+                if (currentNode.empty())
+                    currentNode = FindTagAttribute(attrs, "arg0").value_or("");
+                continue;
+            }
+            if (kind != "param" || currentNode.empty())
+                continue;
+
+            const std::optional<std::string> rawDefault = FindTagAttribute(attrs, "default");
+            if (!rawDefault.has_value())
+                continue;
+
+            const std::optional<std::string> rawParamName = FindTagAttribute(attrs, "arg0");
+            ASSERT_TRUE(rawParamName.has_value()) << filePath.generic_string() << " node " << currentNode;
+            const std::string paramName(GameEngine::UnquotedTextView(*rawParamName));
+            ASSERT_FALSE(paramName.empty()) << filePath.generic_string() << " node " << currentNode;
+
+            const auto nodeIt = library.NodesByType.find(currentNode);
+            ASSERT_NE(nodeIt, library.NodesByType.end())
+                << filePath.generic_string() << " missing reflected node " << currentNode;
+            ASSERT_FALSE(nodeIt->second.Overloads.empty()) << currentNode;
+
+            bool matchedOverload = false;
+            for (const SgNodeOverload& overload : nodeIt->second.Overloads)
+            {
+                const SgPortMeta* port = FindPortByName(overload.Inputs, paramName);
+                if (!port)
+                    continue;
+                matchedOverload = true;
+                EXPECT_FALSE(port->DefaultExpression.empty())
+                    << filePath.generic_string() << ": " << currentNode << "." << paramName
+                    << " declared default='" << *rawDefault << "' but reflected DefaultExpression is empty";
+            }
+            EXPECT_TRUE(matchedOverload)
+                << filePath.generic_string() << ": " << currentNode << "." << paramName
+                << " declared default='" << *rawDefault << "' but no overload has input '" << paramName << "'";
+            ++verifiedDefaultTagCount;
+        }
+    }
+    RecordProperty("verified_default_tag_count", static_cast<int>(verifiedDefaultTagCount));
+    EXPECT_GE(verifiedDefaultTagCount, 49u);
+}
+
+TEST(ShaderGraphCompilerTests, FormatPortDefaultExpressionHandlesLiteralsSuffixesAndBounds)
+{
+    // Float suffixes (GLSL 450 §4.1.4: f/F only valid with decimal point or exponent; invalid suffixes are refused).
+    EXPECT_EQ(FormatPortDefaultExpression("1.0f", "float"), "1.0");
+    EXPECT_EQ(FormatPortDefaultExpression("1.0F", "float"), "1.0");
+    EXPECT_EQ(FormatPortDefaultExpression(".5f", "float"), "0.5");
+    EXPECT_EQ(FormatPortDefaultExpression("1.f", "float"), "1.0");
+    EXPECT_EQ(FormatPortDefaultExpression("1.0f", "vec3"), "vec3(1.0)");
+    EXPECT_EQ(FormatPortDefaultExpression("(0.0f, 1.0f, 0.0f)", "vec3"), "vec3(0.0, 1.0, 0.0)");
+    EXPECT_EQ(FormatPortDefaultExpression("vec3(0.0f, 1.0f, 0.0f)", "vec3"), "vec3(0.0, 1.0, 0.0)");
+    EXPECT_EQ(FormatPortDefaultExpression("vec3(sIn.uv0, 0.0f)", "vec3"), "vec3(sIn.uv0, 0.0f)");
+    EXPECT_EQ(FormatPortDefaultExpression("vec4(sIn.normalWS, 1.0f)", "vec4"), "vec4(sIn.normalWS, 1.0f)");
+    EXPECT_TRUE(FormatPortDefaultExpression("1f", "float").empty());
+    EXPECT_TRUE(FormatPortDefaultExpression("1F", "float").empty());
+    EXPECT_TRUE(FormatPortDefaultExpression("-1f", "float").empty());
+    EXPECT_TRUE(FormatPortDefaultExpression("1.0 f", "float").empty());
+    EXPECT_TRUE(FormatPortDefaultExpression("1f", "vec3").empty());
+    EXPECT_TRUE(FormatPortDefaultExpression("(1f)", "vec3").empty());
+    EXPECT_TRUE(FormatPortDefaultExpression("vec3(1f, 0.0, 0.0)", "vec3").empty());
+    EXPECT_TRUE(FormatPortDefaultExpression("vec3(sIn.uv0, 1f)", "vec3").empty());
+    EXPECT_EQ(FormatPortDefaultExpression("cutoff", "float"), "cutoff");
+    EXPECT_EQ(FormatPortDefaultExpression("0x1f", "float"), "0x1f");
+
+    // Exponents, negative zero, and vector scalar broadcast.
+    EXPECT_EQ(FormatPortDefaultExpression("1e-5", "float"), "1e-05");
+    EXPECT_EQ(FormatPortDefaultExpression("1e-5f", "float"), "1e-05");
+    EXPECT_EQ(FormatPortDefaultExpression("1.5e2", "float"), "150.0");
+    EXPECT_EQ(FormatPortDefaultExpression("-0", "float"), "0.0");
+    EXPECT_EQ(FormatPortDefaultExpression("-0", "int"), "0");
+    EXPECT_EQ(FormatPortDefaultExpression("vec2(1)", "vec2"), "vec2(1.0)");
+
+    // Integer range checks and negative uint rejection; GLSL literals and identifiers stay intact.
+    EXPECT_TRUE(FormatPortDefaultExpression("3000000000", "int").empty());
+    EXPECT_TRUE(FormatPortDefaultExpression("-3000000000", "int").empty());
+    EXPECT_EQ(FormatPortDefaultExpression("0x1f", "int"), "0x1f");
+    EXPECT_EQ(FormatPortDefaultExpression("SG_COMPARE_GREATER", "int"), "SG_COMPARE_GREATER");
+    EXPECT_TRUE(FormatPortDefaultExpression("5000000000", "uint").empty());
+    EXPECT_TRUE(FormatPortDefaultExpression("-1", "uint").empty());
+    EXPECT_EQ(FormatPortDefaultExpression("1u", "uint"), "1u");
+    EXPECT_EQ(FormatPortDefaultExpression("SOME_UINT_FLAG", "uint"), "SOME_UINT_FLAG");
+
+    // Wrong arity and whitespace-only values are rejected.
+    EXPECT_TRUE(FormatPortDefaultExpression("1, 2", "vec3").empty());
+    EXPECT_TRUE(FormatPortDefaultExpression("   ", "float").empty());
+}
+
+TEST(ShaderGraphCompilerTests, ParamTagsPreserveQuotedEqualsTrailingHiddenAndRejectExtraRangeCommas)
+{
+    const std::string source =
+        "// @category Custom/EdgeCases\n"
+        "// @sgnode TagEdgeCases\n"
+        "// @param pos \"Pos = (WS)\" hint=position\n"
+        "// @param up \"Up\" default=vec3(0, 1, 0) hidden\n"
+        "// @param badRange \"Bad Range\" default=1 range=0,16,32\n"
+        "float SG_TagEdgeCases(vec3 pos, vec3 up, float badRange) { return badRange; }\n";
+
+    const SgNodeDefinition def = ParseHelperNodeFromSource("TagEdgeCases.glsl", source, "TagEdgeCases", {});
+    ASSERT_EQ(def.Overloads.size(), 1u);
+    const SgNodeOverload& overload = def.Overloads[0];
+
+    const SgPortMeta* pos = FindPortByName(overload.Inputs, "pos");
+    ASSERT_NE(pos, nullptr);
+    EXPECT_EQ(pos->DisplayName, "Pos = (WS)");
+    EXPECT_EQ(pos->Hint, "position");
+
+    const SgPortMeta* up = FindPortByName(overload.Inputs, "up");
+    ASSERT_NE(up, nullptr);
+    EXPECT_EQ(up->DefaultExpression, "vec3(0.0, 1.0, 0.0)");
+    EXPECT_TRUE(up->Hidden);
+
+    const SgPortMeta* badRange = FindPortByName(overload.Inputs, "badRange");
+    ASSERT_NE(badRange, nullptr);
+    EXPECT_EQ(badRange->DefaultExpression, "1.0");
+    EXPECT_TRUE(badRange->RangeMin.empty());
+    EXPECT_TRUE(badRange->RangeMax.empty());
+}
+
+TEST(ShaderGraphCompilerTests, MalformedNodePortDefaultsFallThroughToPortDefaultHintOrZero)
+{
+    SgNodeLibraryIndex library = SgNodeReflector::BuildIndex(GetEngineGraphNodesRoot(), {});
+
+    // Wrong-arity vec3, whitespace-only, and invalid float-suffix overrides on TriplanarSample fall through cleanly.
+    {
+        SgGraphDocument doc;
+        doc.GraphName = "MalformedTriplanar";
+        doc.Textures.push_back({"BaseTex", "", "albedo"});
+
+        SgGraphNode tri;
+        tri.Id = "tri";
+        tri.TypeId = "TriplanarSample";
+        tri.PortDefaults["weights"] = "1, 2";
+        tri.PortDefaults["positionWS"] = "   ";
+        tri.PortDefaults["tiling"] = "1f";
+        doc.Nodes.push_back(std::move(tri));
+
+        SgGraphNode out;
+        out.Id = "out";
+        out.TypeId = "SurfaceOutput";
+        doc.Nodes.push_back(std::move(out));
+
+        doc.Edges.push_back({"BaseTex", "", "tri", "tex"});
+        doc.Edges.push_back({"tri", "rgb", "out", "BaseColor"});
+
+        const auto result = SgGraphCompiler::Compile(doc, library);
+        ASSERT_TRUE(result.Success) << (result.Errors.empty() ? "" : result.Errors.front().Message);
+        EXPECT_NE(result.Body.find("SG_TriplanarSample(BaseTex, sIn.positionWS, vec3(0.0, 1.0, 0.0), 1.0, _tri_rgb);"),
+                  std::string::npos)
+            << result.Body;
+        EXPECT_EQ(result.Body.find("1f"), std::string::npos) << result.Body;
+    }
+
+    // Out-of-range int, negative uint, and wrong-arity vec3 with no tag default fall through to port default / zero.
+    {
+        const std::string helperSrc =
+            "// @category Custom/Fallback\n"
+            "// @sgnode FallbackProbe\n"
+            "// @param count \"Count\" default=7\n"
+            "// @param mask \"Mask\" default=9\n"
+            "// @param offset \"Offset\"\n"
+            "vec3 SG_FallbackProbe(int count, uint mask, vec3 offset) { return offset; }\n";
+        const SgNodeDefinition probeDef =
+            ParseHelperNodeFromSource("FallbackProbe.glsl", helperSrc, "FallbackProbe", {});
+        library.NodesByType[probeDef.TypeId] = probeDef;
+
+        SgGraphDocument doc;
+        doc.GraphName = "MalformedIntsAndZero";
+
+        SgGraphNode probe;
+        probe.Id = "p";
+        probe.TypeId = "FallbackProbe";
+        probe.PortDefaults["count"] = "3000000000";
+        probe.PortDefaults["mask"] = "-1";
+        probe.PortDefaults["offset"] = "1, 2";
+        doc.Nodes.push_back(std::move(probe));
+
+        SgGraphNode out;
+        out.Id = "out";
+        out.TypeId = "SurfaceOutput";
+        doc.Nodes.push_back(std::move(out));
+
+        doc.Edges.push_back({"p", "result", "out", "BaseColor"});
+
+        const auto result = SgGraphCompiler::Compile(doc, library);
+        ASSERT_TRUE(result.Success) << (result.Errors.empty() ? "" : result.Errors.front().Message);
+        EXPECT_NE(result.Body.find("SG_FallbackProbe(7, 9u, vec3(0.0))"), std::string::npos) << result.Body;
+    }
+}
+
+TEST(ShaderGraphCompilerTests, TriplanarSampleWithOnlyTextureConnectedCompilesToSpirv)
+{
+    const std::filesystem::path nodesRoot = GetEngineGraphNodesRoot();
+    ASSERT_TRUE(std::filesystem::exists(nodesRoot / "Sampling" / "Texture.glsl")) << nodesRoot.string();
+
+    const char* source = R"(// @sg-graph     TriplanarSpirv
+// @sg-version   1
+// @sg-stage     surface
+// @sg-lighting  StandardPBR
+// @sg-texture   BaseTex "" hint=albedo
+// @sg-node      tri type=TriplanarSample pos=(0,0)
+// @sg-node      out type=SurfaceOutput   pos=(240,0)
+// @sg-edge      BaseTex -> tri.tex
+// @sg-edge      tri.rgb -> out.BaseColor
+)";
+    const auto compiled = CompileTagSource(source);
+    ASSERT_TRUE(compiled.Success) << (compiled.Errors.empty() ? "" : compiled.Errors.front().Message);
+    ASSERT_NE(compiled.Body.find("SG_TriplanarSample(BaseTex, sIn.positionWS, vec3(0.0, 1.0, 0.0), 1.0, _tri_rgb);"),
+              std::string::npos)
+        << compiled.Body;
+
+    const GameEngine::TestUtils::ScopedTempDir cacheDir(
+        GameEngine::TestUtils::MakeUniqueTempDirectory("ge_sg_triplanar_spirv"));
+    AssertSurfaceBodyCompilesToSpirv(nodesRoot, cacheDir.Path(), "TriplanarOnlyTexSpirv", {"Sampling/Texture.glsl"},
+                                     "layout(set = 0, binding = 3) uniform sampler2D BaseTex;\n", compiled.Body);
+}
+
+TEST(ShaderGraphCompilerTests, DefaultTextureSamplingNodesCompileToSpirvWithNothingConnected)
+{
+    const std::filesystem::path nodesRoot = GetEngineGraphNodesRoot();
+    ASSERT_TRUE(std::filesystem::exists(nodesRoot / "Sampling" / "Texture.glsl")) << nodesRoot.string();
+    const SgNodeLibraryIndex library = SgNodeReflector::BuildIndex(nodesRoot, {});
+    const GameEngine::TestUtils::ScopedTempDir cacheDir(
+        GameEngine::TestUtils::MakeUniqueTempDirectory("ge_sg_default_tex_spirv"));
+
+    struct DefaultTextureCase
+    {
+        const char* NodeId;
+        const char* TypeId;
+        const char* OutPort;
+        const char* ExpectedCall;
+    };
+    const DefaultTextureCase kCases[] = {
+        {"tri", "TriplanarSample", "rgb", "SG_TriplanarSample(albedoMap, sIn.positionWS, vec3(0.0, 1.0, 0.0), 1.0, _tri_rgb);"},
+        {"lod", "SampleTexture2DLOD", "rgb", "SG_SampleTexture2DLOD(albedoMap, sIn.uv0, 0.0, _lod_rgb);"},
+        {"crv", "CurveTexture", "result", "SG_CurveTexture(albedoMap, 0.0, 0.5)"},
+    };
+
+    for (const DefaultTextureCase& tc : kCases)
+    {
+        SCOPED_TRACE(tc.TypeId);
+        SgGraphDocument doc;
+        doc.GraphName = std::string("DefaultTex_") + tc.TypeId;
+        doc.Nodes.push_back({tc.NodeId, tc.TypeId, 0.f, 0.f, {}});
+        doc.Nodes.push_back({"out", "SurfaceOutput", 240.f, 0.f, {}});
+        doc.Edges.push_back({tc.NodeId, tc.OutPort, "out", "BaseColor"});
+
+        const SgCompileResult compiled = SgGraphCompiler::Compile(doc, library);
+        ASSERT_TRUE(compiled.Success) << (compiled.Errors.empty() ? "" : compiled.Errors.front().Message);
+        EXPECT_NE(compiled.Body.find(tc.ExpectedCall), std::string::npos) << compiled.Body;
+
+        ASSERT_NO_FATAL_FAILURE(AssertSurfaceBodyCompilesToSpirv(
+            nodesRoot, cacheDir.Path(), std::string("DefaultTex_") + tc.TypeId, {"Sampling/Texture.glsl"}, {},
+            compiled.Body));
+    }
+}
+
+// A graph surface write puts a new file in place of the old one and never writes into it, so a write that fails
+// keeps the old surface whole. A hard link to the old file keeps its bytes.
+TEST(SgGraphFileIO, AWriteReplacesTheSurfaceFileAndDoesNotWriteIntoIt)
+{
+    const GameEngine::TestUtils::ScopedTempDir dir(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_sg_surface_replace"));
+    const std::filesystem::path surface = dir.Path() / "Rock_built.glsl";
+    std::ofstream(surface, std::ios::binary) << "old surface";
+    std::filesystem::create_hard_link(surface, dir.Path() / "Rock_built.link");
+
+    ASSERT_TRUE(GameEngine::ShaderGraph::WriteGraphFileTextIfChanged(surface, "float GE_Graph() { return 1.0; }\n"));
+
+    std::ifstream link(dir.Path() / "Rock_built.link", std::ios::binary);
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(link), std::istreambuf_iterator<char>()), "old surface");
+    std::ifstream written(surface, std::ios::binary);
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(written), std::istreambuf_iterator<char>()),
+              "float GE_Graph() { return 1.0; }\n");
+}
+
+// A graph surface that cannot be written is no success: its folder is a file here.
+TEST(SgGraphFileIO, AWriteThatFailsReturnsFalse)
+{
+    const GameEngine::TestUtils::ScopedTempDir dir(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_sg_surface_fails"));
+    std::ofstream(dir.Path() / "NotAFolder", std::ios::binary) << "file";
+    EXPECT_FALSE(GameEngine::ShaderGraph::WriteGraphFileTextIfChanged(dir.Path() / "NotAFolder" / "Rock_built.glsl",
+                                                                      "float GE_Graph() { return 1.0; }\n"));
 }

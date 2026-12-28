@@ -3,6 +3,7 @@
 #include "Mathematics/Interpolation.h"
 #include "Mathematics/YawRotation.h"
 #include "TerrainColorMapCompose.h"
+#include "TerrainRowBands.h"
 
 #include "ModifierStack/TerrainModifierFootprint.h"
 #include "TerrainECS/TerrainGrass/TerrainGrassField.h"
@@ -13,8 +14,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cmath>
+#include <span>
 
 namespace GameEngine::TerrainECS
 {
@@ -214,6 +217,55 @@ bool TerrainColorHasWriters(const TerrainColorComposeInputs& inputs)
                        [&](const ResolvedModifier& zone) { return ZoneReaches(zone, inputs); });
 }
 
+// Composes the inclusive texel rect [minX, maxX] x [minZ, maxZ] of `map` from identity through every writer. Writes no
+// texel outside the rect, so disjoint rects compose on separate threads. Returns whether a texel changed.
+bool ComposeRows(TerrainColorMap& map, const TerrainColorComposeInputs& inputs, std::span<const ZoneSampler> zones,
+                 int32 minX, int32 maxX, int32 minZ, int32 maxZ)
+{
+    const bool exact = !inputs.ExactX.empty();
+    const bool writeOn = inputs.Write.Enabled && inputs.Write.Amount > 0.0f;
+    bool changed = false;
+    const float32 stepX = inputs.SizeX / static_cast<float32>(inputs.Width - 1);
+    const float32 stepZ = inputs.SizeZ / static_cast<float32>(inputs.Height - 1);
+    for (int32 z = minZ; z <= maxZ; ++z)
+    {
+        const float32 worldZ = inputs.OriginZ + stepZ * static_cast<float32>(z);
+        const float64 exactZ = exact ? inputs.ExactZ[static_cast<std::size_t>(z)] : 0.0;
+        for (int32 x = minX; x <= maxX; ++x)
+        {
+            const float32 worldX = inputs.OriginX + stepX * static_cast<float32>(x);
+            const float64 exactX = exact ? inputs.ExactX[static_cast<std::size_t>(x)] : 0.0;
+            Mathematics::Vector4 texel(0.0f, 0.0f, 0.0f, 0.0f);
+            if (writeOn)
+            {
+                float32 weights[4];
+                ReadSplatWeights(inputs, static_cast<uint32>(x), static_cast<uint32>(z), weights);
+                float32 heightScale = 1.0f, densityScale = 1.0f, darkeningScale = 1.0f;
+                ReadGrassScales(inputs.Grass, worldX, worldZ, heightScale, densityScale, darkeningScale);
+                const float32 weight = TerrainColorGroundWriteWeight(inputs.Write, weights, inputs.Splat.HasSplatmap,
+                                                                     heightScale, densityScale, darkeningScale);
+                if (weight > 0.0f)
+                {
+                    const Mathematics::Vector4 soil(inputs.Write.SoilLinear.r, inputs.Write.SoilLinear.g,
+                                                    inputs.Write.SoilLinear.b, 1.0f);
+                    CompositePremultipliedOver(texel, soil * weight);
+                }
+            }
+            for (const ZoneSampler& zone : zones)
+                ComposeZone(zone, worldX, worldZ, exactX, exactZ, texel);
+            const uint8 encoded[4] = {EncodeLinearToSrgbByte(texel.x), EncodeLinearToSrgbByte(texel.y),
+                                      EncodeLinearToSrgbByte(texel.z),
+                                      static_cast<uint8>(std::lround(Math::Clamp01(texel.w) * 255.0f))};
+            uint8* stored = map.Pixels.data() + (static_cast<size_t>(z) * inputs.Width + x) * kTerrainColorMapChannels;
+            if (std::equal(encoded, encoded + 4, stored))
+                continue;
+            std::copy(encoded, encoded + 4, stored);
+            changed = true;
+        }
+    }
+    return changed;
+}
+
 } // namespace
 
 const std::array<float32, 256>& SrgbByteToLinearTable()
@@ -243,8 +295,8 @@ void CompositePremultipliedOver(Mathematics::Vector4& texel, const Mathematics::
     texel.w = Math::Clamp01(premultiplied.w) + texel.w * keep;
 }
 
-void ComposeTerrainColorMap(TerrainColorMap& map, const TerrainColorComposeInputs& inputs, int32 minX, int32 minZ,
-                            int32 maxX, int32 maxZ)
+void ComposeTerrainColorMap(TerrainColorMap& map, const TerrainColorComposeInputs& inputs,
+                            std::span<const BakeBandRegion> rects, JobSystem::WorkStealingThreadPool* pool)
 {
     const uint32 width = inputs.Width;
     const uint32 height = inputs.Height;
@@ -277,22 +329,16 @@ void ComposeTerrainColorMap(TerrainColorMap& map, const TerrainColorComposeInput
         return;
     }
 
-    bool whole = false;
-    if (resized || !map.IsActive())
+    const bool fresh = resized || !map.IsActive();
+    if (fresh)
     {
         map.Width = width;
         map.Height = height;
         map.Pixels.assign(static_cast<size_t>(width) * height * kTerrainColorMapChannels, 0);
-        minX = minZ = 0;
-        maxX = maxZ = -1;
-        whole = true;
     }
-    minX = std::clamp(minX, 0, static_cast<int32>(width - 1));
-    minZ = std::clamp(minZ, 0, static_cast<int32>(height - 1));
-    maxX = maxX < 0 ? static_cast<int32>(width - 1) : std::min(maxX, static_cast<int32>(width - 1));
-    maxZ = maxZ < 0 ? static_cast<int32>(height - 1) : std::min(maxZ, static_cast<int32>(height - 1));
-    if (minX > maxX || minZ > maxZ)
-        return;
+    const BakeBandRegion wholeMap{0, 0, static_cast<int32>(width) - 1, static_cast<int32>(height) - 1};
+    if (fresh || rects.empty())
+        rects = {&wholeMap, 1};
 
     std::vector<ZoneSampler> zones;
     zones.reserve(inputs.Zones.size());
@@ -308,49 +354,16 @@ void ComposeTerrainColorMap(TerrainColorMap& map, const TerrainColorComposeInput
         sampler.InBand = !exact || BoxInNearBand(zone.BoundsMinX, zone.BoundsMinZ, zone.BoundsMaxX, zone.BoundsMaxZ);
     }
 
-    const bool writeOn = inputs.Write.Enabled && inputs.Write.Amount > 0.0f;
-    bool changed = false;
-    const float32 stepX = inputs.SizeX / static_cast<float32>(width - 1);
-    const float32 stepZ = inputs.SizeZ / static_cast<float32>(height - 1);
-    for (int32 z = minZ; z <= maxZ; ++z)
-    {
-        const float32 worldZ = inputs.OriginZ + stepZ * static_cast<float32>(z);
-        const float64 exactZ = exact ? inputs.ExactZ[static_cast<std::size_t>(z)] : 0.0;
-        for (int32 x = minX; x <= maxX; ++x)
-        {
-            const float32 worldX = inputs.OriginX + stepX * static_cast<float32>(x);
-            const float64 exactX = exact ? inputs.ExactX[static_cast<std::size_t>(x)] : 0.0;
-            Mathematics::Vector4 texel(0.0f, 0.0f, 0.0f, 0.0f);
-            if (writeOn)
-            {
-                float32 weights[4];
-                ReadSplatWeights(inputs, static_cast<uint32>(x), static_cast<uint32>(z), weights);
-                float32 heightScale = 1.0f, densityScale = 1.0f, darkeningScale = 1.0f;
-                ReadGrassScales(inputs.Grass, worldX, worldZ, heightScale, densityScale, darkeningScale);
-                const float32 weight = TerrainColorGroundWriteWeight(inputs.Write, weights, inputs.Splat.HasSplatmap,
-                                                                     heightScale, densityScale, darkeningScale);
-                if (weight > 0.0f)
+    std::atomic<bool> changed = false;
+    RunRowBands(pool, rects, kBakeBandRows, ShortLastBand::Kept,
+                [&](std::size_t, int32 bandMinX, int32 bandMaxX, int32 bandMinZ, int32 bandMaxZ)
                 {
-                    const Mathematics::Vector4 soil(inputs.Write.SoilLinear[0], inputs.Write.SoilLinear[1],
-                                                    inputs.Write.SoilLinear[2], 1.0f);
-                    CompositePremultipliedOver(texel, soil * weight);
-                }
-            }
-            for (const ZoneSampler& zone : zones)
-                ComposeZone(zone, worldX, worldZ, exactX, exactZ, texel);
-            const uint8 encoded[4] = {EncodeLinearToSrgbByte(texel.x), EncodeLinearToSrgbByte(texel.y),
-                                      EncodeLinearToSrgbByte(texel.z),
-                                      static_cast<uint8>(std::lround(Math::Clamp01(texel.w) * 255.0f))};
-            uint8* stored = map.Pixels.data() + (static_cast<size_t>(z) * width + x) * kTerrainColorMapChannels;
-            if (std::equal(encoded, encoded + 4, stored))
-                continue;
-            std::copy(encoded, encoded + 4, stored);
-            changed = true;
-        }
-    }
+                    if (ComposeRows(map, inputs, zones, bandMinX, bandMaxX, bandMinZ, bandMaxZ))
+                        changed.store(true, std::memory_order_relaxed);
+                });
 
     map.Initialized = true;
-    if (whole)
+    if (fresh)
     {
         markWhole();
         return;
@@ -358,23 +371,9 @@ void ComposeTerrainColorMap(TerrainColorMap& map, const TerrainColorComposeInput
     if (!changed)
         return;
     ++map.Version;
-    const uint32 x0 = static_cast<uint32>(minX), z0 = static_cast<uint32>(minZ);
-    const uint32 x1 = static_cast<uint32>(maxX + 1), z1 = static_cast<uint32>(maxZ + 1);
-    if (!map.Dirty)
-    {
-        map.DirtyMinX = x0;
-        map.DirtyMinZ = z0;
-        map.DirtyMaxX = x1;
-        map.DirtyMaxZ = z1;
-    }
-    else
-    {
-        map.DirtyMinX = std::min(map.DirtyMinX, x0);
-        map.DirtyMinZ = std::min(map.DirtyMinZ, z0);
-        map.DirtyMaxX = std::max(map.DirtyMaxX, x1);
-        map.DirtyMaxZ = std::max(map.DirtyMaxZ, z1);
-    }
-    map.Dirty = true;
+    for (const BakeBandRegion& rect : rects)
+        map.MarkDirty(static_cast<uint32>(rect.MinX), static_cast<uint32>(rect.MinZ), static_cast<uint32>(rect.MaxX) + 1u,
+                      static_cast<uint32>(rect.MaxZ) + 1u);
 }
 
 } // namespace GameEngine::TerrainECS

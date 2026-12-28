@@ -1,14 +1,18 @@
 #include "AssetCore/Asset.h"
+#include "AssetCore/AssetTypes.h"
+#include "FileSystem/Content/ContentSources.h"
+#include "FileSystem/FileSystem.h"
 #include "FileSystem/SharedFileRead.h"
+#include "Types/PathUtils.h"
 #include <chrono>
 
 namespace GameEngine {
 
-Asset::Asset(const GUID& guid, AssetType type, const std::filesystem::path& path, String typeId)
+Asset::Asset(const GUID& guid, AssetType type, AssetPath path, String typeId)
     : m_Guid(guid)
     , m_Type(type)
     , m_TypeIdString(std::move(typeId))
-    , m_Path(path)
+    , m_Path(std::move(path))
     , m_State(AssetState::Unloaded)
 {
     if (m_TypeIdString.empty())
@@ -21,17 +25,18 @@ Asset::Asset(const GUID& guid, AssetType type, const std::filesystem::path& path
 }
 
 String Asset::GetName() const {
-    return m_Name.empty() ? m_Path.stem().string() : m_Name;
+    return m_Name.empty() ? GetAssetNameFromPath(PathToUtf8(m_Path.OnDisk().filename())) : m_Name;
 }
 
 String Asset::GetExtension() const {
-    return m_Path.extension().string();
+    return LowerCaseExtension(m_Path);
 }
 
 std::filesystem::file_time_type Asset::GetLastModified() const {
     if (Exists()) {
         try {
-            return std::filesystem::last_write_time(m_Path);
+            std::filesystem::path extendedPath;
+            return std::filesystem::last_write_time(FileSystem::SystemPathOf(m_Path, extendedPath));
         } catch (...) {
             // Return cached value if filesystem operation fails
             return m_LastModified;
@@ -41,8 +46,12 @@ std::filesystem::file_time_type Asset::GetLastModified() const {
 }
 
 bool Asset::Exists() const {
+    if (FileSystem::MountedContent().Find(m_Path) == FileSystem::ContentSources::Found::Archive)
+        return true;
     try {
-        return std::filesystem::exists(m_Path);
+        // The extended form past the 260 characters of a plain Windows path.
+        std::filesystem::path extendedPath;
+        return std::filesystem::exists(FileSystem::SystemPathOf(m_Path, extendedPath));
     } catch (...) {
         return false;
     }
@@ -99,6 +108,7 @@ bool Asset::AdoptReload(Asset& staged) {
 
     // Same bookkeeping tail as Reload(): the asset now carries the payload of
     // the current on-disk bytes.
+    m_SourceContent = staged.m_SourceContent;
     SetState(AssetState::Loaded);
     UpdateLastModifiedTime();
     return true;
@@ -107,7 +117,8 @@ bool Asset::AdoptReload(Asset& staged) {
 void Asset::UpdateLastModifiedTime() const {
     if (Exists()) {
         try {
-            m_LastModified = std::filesystem::last_write_time(m_Path);
+            std::filesystem::path extendedPath;
+            m_LastModified = std::filesystem::last_write_time(FileSystem::SystemPathOf(m_Path, extendedPath));
         } catch (...) {
             // Ignore filesystem errors
         }

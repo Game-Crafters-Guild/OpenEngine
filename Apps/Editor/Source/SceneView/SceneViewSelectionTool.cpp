@@ -1,6 +1,7 @@
 // Selection gizmo and selection tool implementations for Scene View.
 
 #include "SceneView/SelectionTool.h"
+#include "Core/CpuProfiler.h"
 #include "SceneView/SceneViewController.h"
 
 #include <cmath>
@@ -11,23 +12,24 @@
 #include "Components/Rendering/LocalBounds.h"
 #include "Components/Transform.h"
 #include "ECS/Components.h"
+#include "ECS/ECSTemplates.h"
 #include "Editor/Settings/SceneViewSettings.h"
 #include "Types/Color.h"
 #include "Types/ColorUtils.h"
 #include "Mathematics/Geometry.h"
 #include "Mathematics/Vector3.h"
+#include "Scene/SceneTlas.h"
 
 namespace GameEngine {
 namespace Editor {
 namespace SceneTools {
 
-using GameEngine::Components::LocalBounds;
 using GameEngine::Components::WorldTransform;
 using GameEngine::Mathematics::Vector3;
 
 namespace
 {
-// Wire box of the entity's LocalBounds (the default box when it has none),
+// Wire box of the box that a click finds the entity by (SceneTlas::RayBounds; the default box when it has none),
 // placed by its WorldTransform. Returns false when it has no WorldTransform.
 bool DrawEntityBoundsBox(GizmoRenderContext& context,
                          GameEngine::ECS::World& world,
@@ -38,7 +40,7 @@ bool DrawEntityBoundsBox(GizmoRenderContext& context,
     const auto* worldXf = world.GetComponent<WorldTransform>(entity);
     if (!worldXf)
         return false;
-    const auto* bounds = world.GetComponent<LocalBounds>(entity);
+    const auto* bounds = GameEngine::Scene::GetSceneTlas(world).RayBounds(world, entity);
     const GameEngine::Mathematics::BoundingBox kDefault{};
     const auto& bb = bounds ? bounds->Box : kDefault;
     const auto aabb = bb.ToAABB();
@@ -77,6 +79,7 @@ void SelectionGizmo::Clear()
 
 void SelectionGizmo::Render(GizmoRenderContext& context)
 {
+    GE_CPU_PROFILE_SCOPE("Gizmo.SelectionBoxes");
     if (m_SelectedEntities.empty())
         return;
 
@@ -128,6 +131,7 @@ void MarqueeGizmo::SetLasso(const std::vector<Mathematics::Vector3>& points)
 
 void MarqueeGizmo::Render(GizmoRenderContext& context)
 {
+    GE_CPU_PROFILE_SCOPE("Gizmo.Marquee");
     if (!m_Active)
         return;
 
@@ -189,6 +193,7 @@ void HoverGizmo::Clear()
 
 void HoverGizmo::Render(GizmoRenderContext& context)
 {
+    GE_CPU_PROFILE_SCOPE("Gizmo.HoverBoxes");
     if (!m_HoveredEntity.IsValid())
         return;
 

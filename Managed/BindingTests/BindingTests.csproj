@@ -22,6 +22,8 @@
     <ProjectReference Include="..\Scripting.Bindings\GameEngine.Scripting.Bindings.csproj" />
     <!-- The hand-written script API (TimelineApi) against the same engine. -->
     <ProjectReference Include="..\Scripting.ABI\GameEngine.Scripting.ABI.csproj" />
+    <!-- The runner of the C# systems, which the engine's bridges tick through its exports (ScriptTimingTests). -->
+    <ProjectReference Include="..\Scripting.Runtime\GameEngine.Scripting.Runtime.csproj" />
     <!-- The generator of a game's script build, so that an [AiInput] class of the tests registers through the code that
          it generates. -->
     <ProjectReference Include="..\SourceGenerators\EntitySystemGenerator\EntitySystemGenerator.csproj"

@@ -1,5 +1,7 @@
 #include "AgentSetupNotice.h"
 
+#include "AgentStatusMessages.h"
+
 #include "UI/Controls/InspectorNotice.h"
 #include "UI/UIElement.h"
 
@@ -10,10 +12,6 @@ namespace GameEngine
 namespace
 {
 constexpr const char* kHiddenClass = "hidden";
-constexpr const char* kSetUpLabel = "Set up...";
-constexpr const char* kSetUpTooltip = "Opens Settings > AI Assistant, where the connection is set up.";
-constexpr const char* kCheckLabel = "Check";
-constexpr const char* kCheckTooltip = "Runs the setup checks now: the program and its login, or the API key.";
 } // namespace
 
 AgentSetupNotice::AgentSetupNotice(std::function<void()> setUp, std::function<void()> check)
@@ -55,13 +53,13 @@ void AgentSetupNotice::Apply()
     }
     if (m_CheckFirst)
     {
-        m_Notice->SetAction(kCheckLabel, kCheckTooltip, m_Check);
-        m_Notice->SetSecondAction(kSetUpLabel, kSetUpTooltip, m_SetUp);
+        m_Notice->SetAction(kCheckSetupLabel, kCheckSetupTooltip, m_Check);
+        m_Notice->SetSecondAction(kOpenSettingsLabel, kOpenSettingsTooltip, m_SetUp);
     }
     else
     {
-        m_Notice->SetAction(kSetUpLabel, kSetUpTooltip, m_SetUp);
-        m_Notice->SetSecondAction(kCheckLabel, kCheckTooltip, m_Check);
+        m_Notice->SetAction(kOpenSettingsLabel, kOpenSettingsTooltip, m_SetUp);
+        m_Notice->SetSecondAction(kCheckSetupLabel, kCheckSetupTooltip, m_Check);
     }
     m_Notice->SetText(m_Problem);
     m_Host->RemoveClass(kHiddenClass);

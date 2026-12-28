@@ -21,6 +21,7 @@
 #include "UndoRedo/UndoRedoService.h"
 #include "EditorChangeNotifications.h"
 
+#include "Inspectors/InspectorDragHelpers.h"
 #include "Inspectors/InspectorUIHelpers.h"
 #include "Inspectors/Physics/PhysicsInspectorShared.h"
 
@@ -164,30 +165,22 @@ class PhysicsColliderInspectorSection final : public UIElement
             return;
 
         {
-            UIElement* row = InspectorPhysicsUI::AddRow(this);
-            InspectorPhysicsUI::AddLabel(row, "Layer", "Physics collision layer for filtering contact pairs");
-            UIElement* field = InspectorPhysicsUI::AddFieldContainer(row);
-            m_Layer = InspectorPhysicsUI::AddInt(field, static_cast<int>(col->layer));
+            UIElement* row = InspectorUI::AddRow(this);
+            InspectorUI::AddLabel(row, "Layer", "Physics collision layer for filtering contact pairs");
+            UIElement* field = InspectorUI::AddFieldContainer(row);
+            m_Layer = InspectorUI::AddInt(field, static_cast<int>(col->layer));
             m_Layer->SetOnValueChanging([this](int v) { OnLayerChanging(v); });
             m_Layer->SetOnValueChanged([this](int v) { OnLayerChanged(v); });
             InspectorPhysicsUI::CancelEditOnEscape(*m_Layer, m_Undo, m_ActiveEdit);
         }
 
-        {
-            UIElement* row = InspectorPhysicsUI::AddRow(this);
-            InspectorPhysicsUI::AddLabel(row, "Trigger", "When enabled, collider detects overlaps but produces no physical response");
-            UIElement* field = InspectorPhysicsUI::AddFieldContainer(row);
-            m_IsTrigger = InspectorPhysicsUI::AddToggle(field, col->isTrigger);
-            m_IsTrigger->SetOnValueChanged([this](bool v) { OnIsTriggerChanged(v); });
-        }
+        m_IsTrigger = InspectorDrag::AddToggleRow(
+            this, "Trigger", col->isTrigger, [this](bool v) { OnIsTriggerChanged(v); },
+            "When enabled, collider detects overlaps but produces no physical response");
 
-        {
-            UIElement* row = InspectorPhysicsUI::AddRow(this);
-            InspectorPhysicsUI::AddLabel(row, "Override Material", "Use per-collider friction and restitution instead of the body's material");
-            UIElement* field = InspectorPhysicsUI::AddFieldContainer(row);
-            m_OverrideMaterial = InspectorPhysicsUI::AddToggle(field, col->overrideMaterial);
-            m_OverrideMaterial->SetOnValueChanged([this](bool v) { OnOverrideMaterialChanged(v); });
-        }
+        m_OverrideMaterial = InspectorDrag::AddToggleRow(
+            this, "Override Material", col->overrideMaterial, [this](bool v) { OnOverrideMaterialChanged(v); },
+            "Use per-collider friction and restitution instead of the body's material");
 
         AddFloatRow("Friction", col->material.friction, m_Friction,
                     [this](float v) { OnFrictionChanging(v); },
@@ -212,10 +205,10 @@ class PhysicsColliderInspectorSection final : public UIElement
     template <typename ChangingFn, typename ChangedFn>
     void AddFloatRow(const std::string& label, float initial, FloatField*& outField, ChangingFn&& onChanging, ChangedFn&& onChanged, const char* tooltip = nullptr)
     {
-        UIElement* row = InspectorPhysicsUI::AddRow(this);
-        InspectorPhysicsUI::AddLabel(row, label, tooltip);
-        UIElement* field = InspectorPhysicsUI::AddFieldContainer(row);
-        outField = InspectorPhysicsUI::AddFloat(field, initial);
+        UIElement* row = InspectorUI::AddRow(this);
+        InspectorUI::AddLabel(row, label, tooltip);
+        UIElement* field = InspectorUI::AddFieldContainer(row);
+        outField = InspectorUI::AddFloat(field, initial);
         outField->SetOnValueChanging(std::forward<ChangingFn>(onChanging));
         outField->SetOnValueChanged(std::forward<ChangedFn>(onChanged));
         InspectorPhysicsUI::CancelEditOnEscape(*outField, m_Undo, m_ActiveEdit);
@@ -531,10 +524,10 @@ static void RegisterBoxShapeInspector()
 
         auto addFloat = [&](const char* label, float initial, std::function<void(float)> onChanging, std::function<void(float)> onChanged)
         {
-            UIElement* row = InspectorPhysicsUI::AddRow(ctx.Parent);
-            InspectorPhysicsUI::AddLabel(row, label);
-            UIElement* field = InspectorPhysicsUI::AddFieldContainer(row);
-            auto* f = InspectorPhysicsUI::AddFloat(field, initial);
+            UIElement* row = InspectorUI::AddRow(ctx.Parent);
+            InspectorUI::AddLabel(row, label);
+            UIElement* field = InspectorUI::AddFieldContainer(row);
+            auto* f = InspectorUI::AddFloat(field, initial);
             f->SetOnValueChanging(std::move(onChanging));
             f->SetOnValueChanged(std::move(onChanged));
         };
@@ -627,10 +620,10 @@ static void RegisterSphereShapeInspector()
             *activePtr = UndoRedoService::InteractiveEdit{};
         };
 
-        UIElement* row = InspectorPhysicsUI::AddRow(ctx.Parent);
-        InspectorPhysicsUI::AddLabel(row, "Radius");
-        UIElement* field = InspectorPhysicsUI::AddFieldContainer(row);
-        auto* f = InspectorPhysicsUI::AddFloat(field, shape->radius);
+        UIElement* row = InspectorUI::AddRow(ctx.Parent);
+        InspectorUI::AddLabel(row, "Radius");
+        UIElement* field = InspectorUI::AddFieldContainer(row);
+        auto* f = InspectorUI::AddFloat(field, shape->radius);
         f->SetOnValueChanging([world, entity, preview](float v) {
             auto* s = world->GetComponentForWrite<Components::SphereColliderShape>(entity);
             if (!s) return;
@@ -698,10 +691,10 @@ static void RegisterCapsuleShapeInspector()
 
         auto addFloat = [&](const char* label, float initial, std::function<void(float)> onChanging, std::function<void(float)> onChanged)
         {
-            UIElement* row = InspectorPhysicsUI::AddRow(ctx.Parent);
-            InspectorPhysicsUI::AddLabel(row, label);
-            UIElement* field = InspectorPhysicsUI::AddFieldContainer(row);
-            auto* f = InspectorPhysicsUI::AddFloat(field, initial);
+            UIElement* row = InspectorUI::AddRow(ctx.Parent);
+            InspectorUI::AddLabel(row, label);
+            UIElement* field = InspectorUI::AddFieldContainer(row);
+            auto* f = InspectorUI::AddFloat(field, initial);
             f->SetOnValueChanging(std::move(onChanging));
             f->SetOnValueChanged(std::move(onChanged));
         };
@@ -729,10 +722,10 @@ static void RegisterCapsuleShapeInspector()
                      commit("Capsule HalfHeight", [s, v]() { s->halfHeight = v; });
                  });
 
-        UIElement* row = InspectorPhysicsUI::AddRow(ctx.Parent);
-        InspectorPhysicsUI::AddLabel(row, "Axis (0=X 1=Y 2=Z)");
-        UIElement* field = InspectorPhysicsUI::AddFieldContainer(row);
-        auto* axisField = InspectorPhysicsUI::AddInt(field, static_cast<int>(shape->axis));
+        UIElement* row = InspectorUI::AddRow(ctx.Parent);
+        InspectorUI::AddLabel(row, "Axis (0=X 1=Y 2=Z)");
+        UIElement* field = InspectorUI::AddFieldContainer(row);
+        auto* axisField = InspectorUI::AddInt(field, static_cast<int>(shape->axis));
         axisField->SetOnValueChanging([world, entity, preview](int v) {
             auto* s = world->GetComponentForWrite<Components::CapsuleColliderShape>(entity);
             if (!s) return;
@@ -811,10 +804,10 @@ static void RegisterPlaneShapeInspector()
 
         auto addFloat = [&](const char* label, float initial, std::function<void(float)> onChanging, std::function<void(float)> onChanged)
         {
-            UIElement* row = InspectorPhysicsUI::AddRow(ctx.Parent);
-            InspectorPhysicsUI::AddLabel(row, label);
-            UIElement* field = InspectorPhysicsUI::AddFieldContainer(row);
-            auto* f = InspectorPhysicsUI::AddFloat(field, initial);
+            UIElement* row = InspectorUI::AddRow(ctx.Parent);
+            InspectorUI::AddLabel(row, label);
+            UIElement* field = InspectorUI::AddFieldContainer(row);
+            auto* f = InspectorUI::AddFloat(field, initial);
             f->SetOnValueChanging(std::move(onChanging));
             f->SetOnValueChanged(std::move(onChanged));
         };

@@ -1,6 +1,8 @@
 #include "Rendering/Materials/MaterialShaderIncludeRoots.h"
 
+#include "FileSystem/Content/ContentSources.h"
 #include "Rendering/Materials/MaterialBuildContext.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 
@@ -39,12 +41,11 @@ std::vector<std::filesystem::path> BuildMaterialIncludeRoots(
     // The inlined adapter text carries `#include "../Includes/x.glsl"`
     // directives written relative to Adapters/, so that directory must be a root
     // in its own right.
-    std::error_code ec;
     const auto adaptersDir = context.AdapterShaderDir / "Adapters";
-    if (std::filesystem::exists(adaptersDir, ec))
+    if (FileSystem::ContentOrDiskHasFolder(adaptersDir))
         roots.push_back(adaptersDir);
     const auto includesDir = context.AdapterShaderDir / "Includes";
-    if (std::filesystem::exists(includesDir, ec))
+    if (FileSystem::ContentOrDiskHasFolder(includesDir))
         roots.push_back(includesDir);
     // Last, so a material-local surface or modifier can be NAMED without
     // shadowing any engine or package include under the same relative spelling.
@@ -58,7 +59,6 @@ std::string MakeRelocatableIncludeSpelling(const std::filesystem::path& resolved
                                            std::filesystem::path* outShadowedBy)
 {
     namespace fs = std::filesystem;
-    std::error_code ec;
     const fs::path target = NormalizeRoot(resolved);
 
     std::vector<fs::path> normalizedRoots;
@@ -81,26 +81,31 @@ std::string MakeRelocatableIncludeSpelling(const std::filesystem::path& resolved
 
     for (const fs::path& root : spellingRoots)
     {
-        const fs::path rel = target.lexically_relative(root);
-        if (rel.empty() || *rel.begin() == "..")
+        const fs::path relativePath = target.lexically_relative(root);
+        if (relativePath.empty() || *relativePath.begin() == "..")
             continue;
 
         // The includer takes the FIRST root under which the spelling exists, so
         // the spelling is only usable when that probe lands on this same file.
         for (const fs::path& probe : normalizedRoots)
         {
-            const fs::path cand = (probe / rel).lexically_normal();
-            if (!fs::exists(cand, ec))
+            const fs::path cand = (probe / relativePath).lexically_normal();
+            if (!FileSystem::ContentOrDiskHasFile(cand))
                 continue;
             if (cand == target)
-                return rel.generic_string();
+            {
+                // A deeper root's shadowed spelling is no fallback once this one names the file.
+                if (outShadowedBy)
+                    outShadowedBy->clear();
+                return PathToUtf8(relativePath);
+            }
             if (outShadowedBy)
                 *outShadowedBy = cand;
             break;
         }
     }
 
-    return target.generic_string();
+    return PathToUtf8(target);
 }
 
 }} // namespace GameEngine::Rendering

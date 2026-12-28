@@ -1,6 +1,7 @@
 // Pins that the world, forward command, and depth passes bind only the vertex
 // streams each draw's pipeline layout declares, using CollectOptionalStreamBinds
 // for optional streams and deduplicating consecutive binds across all 14 slots.
+// Also pins that the compatibility depth and colour passes do not ask for the GPU scatter.
 
 #include "AssetCore/GUID.h"
 #include "Assets/ModelAsset.h"
@@ -13,6 +14,7 @@
 #include "Rendering/Camera/CameraTypes.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
+#include "Rendering/Core/GPUDrawStreamBuilder.h"
 #include "Rendering/Core/GPUInstanceDepthClass.h"
 #include "Rendering/Core/GPUInstanceWorldKey.h"
 #include "Rendering/Core/GPUScene.h"
@@ -31,7 +33,7 @@
 #include "Tests/ScopedEnvVar.h"
 
 #if defined(RENDERING_HAS_VULKAN) && RENDERING_HAS_VULKAN
-#include "Source/Vulkan/VulkanDevice/VulkanDevice.h"
+#include "RecordingVulkanDevice.h"
 #endif
 
 #include <algorithm>
@@ -116,341 +118,8 @@ TEST(WorldPassStreamBindTests, CollectOptionalStreamBindsMatchesDeclaredOptional
 
 #if defined(RENDERING_HAS_VULKAN) && RENDERING_HAS_VULKAN
 
-struct RecordedVertexBind
-{
-    BufferHandle Buffer{};
-    uint32_t Slot = 0u;
-};
-
-struct FrameRecordLog
-{
-    std::vector<RecordedVertexBind> VertexBinds;
-    std::vector<BufferHandle> IndexBinds;
-    uint32_t DrawCalls = 0u;
-
-    void Clear()
-    {
-        VertexBinds.clear();
-        IndexBinds.clear();
-        DrawCalls = 0u;
-    }
-
-    uint32_t CountSlot(uint32_t slot) const
-    {
-        return static_cast<uint32_t>(std::count_if(
-            VertexBinds.begin(), VertexBinds.end(),
-            [slot](const RecordedVertexBind& entry) { return entry.Slot == slot; }));
-    }
-
-    uint32_t CountBinding(uint32_t slot, BufferHandle buffer) const
-    {
-        return static_cast<uint32_t>(std::count_if(
-            VertexBinds.begin(), VertexBinds.end(),
-            [slot, buffer](const RecordedVertexBind& entry)
-            { return entry.Slot == slot && entry.Buffer == buffer; }));
-    }
-
-    uint32_t CountIndexBind(BufferHandle buffer) const
-    {
-        return static_cast<uint32_t>(std::count(IndexBinds.begin(), IndexBinds.end(), buffer));
-    }
-};
-
-// Transparent wrapper over a Vulkan CommandList that logs vertex-buffer binds
-// and indexed draw calls while forwarding every command unchanged.
-class RecordingCommandList final : public CommandList
-{
-  public:
-    RecordingCommandList(std::unique_ptr<CommandList> inner, FrameRecordLog* log)
-        : m_Inner(std::move(inner))
-        , m_Log(log)
-    {
-    }
-
-    CommandList* Inner() const { return m_Inner.get(); }
-
-    void Begin() override { m_Inner->Begin(); }
-    void End() override { m_Inner->End(); }
-    void SetPipeline(PipelineHandle pipeline) override { m_Inner->SetPipeline(pipeline); }
-
-    void SetVertexBuffer(BufferHandle buffer, uint32_t slot = 0) override
-    {
-        if (m_Log != nullptr)
-            m_Log->VertexBinds.push_back({buffer, slot});
-        m_Inner->SetVertexBuffer(buffer, slot);
-    }
-
-    void SetIndexBuffer(BufferHandle buffer, IndexType indexType = IndexType::Uint16) override
-    {
-        if (m_Log != nullptr)
-            m_Log->IndexBinds.push_back(buffer);
-        m_Inner->SetIndexBuffer(buffer, indexType);
-    }
-
-    void SetConstants(uint32_t slot, size_t size, const void* data) override
-    {
-        m_Inner->SetConstants(slot, size, data);
-    }
-
-    void SetConstants(uint32_t slot, uint32_t offset, size_t size, const void* data) override
-    {
-        m_Inner->SetConstants(slot, offset, size, data);
-    }
-
-    bool SetPushConstantsByName(const char* rangeName, const void* data, size_t size,
-                                uint32_t offset = 0) override
-    {
-        return m_Inner->SetPushConstantsByName(rangeName, data, size, offset);
-    }
-
-    bool SetPushConstantsById(uint32_t rangeId, const void* data, size_t size,
-                              uint32_t offset = 0) override
-    {
-        return m_Inner->SetPushConstantsById(rangeId, data, size, offset);
-    }
-
-    void BindDescriptorSet(uint32_t set, DescriptorSetHandle descriptorSet, PipelineHandle pipeline) override
-    {
-        m_Inner->BindDescriptorSet(set, descriptorSet, pipeline);
-    }
-
-    void BindDescriptorBuffers(const DescriptorBufferBinding* bindings, uint32_t count) override
-    {
-        m_Inner->BindDescriptorBuffers(bindings, count);
-    }
-
-    void SetDescriptorBufferOffsets(PipelineHandle pipeline, uint32_t firstSet,
-                                    const uint32_t* bufferIndices, const uint64_t* offsets,
-                                    uint32_t setCount) override
-    {
-        m_Inner->SetDescriptorBufferOffsets(pipeline, firstSet, bufferIndices, offsets, setCount);
-    }
-
-    void Draw(uint32_t vertexCount, uint32_t instanceCount = 1) override
-    {
-        m_Inner->Draw(vertexCount, instanceCount);
-    }
-
-    void DrawIndexed(uint32_t indexCount, uint32_t instanceCount = 1) override
-    {
-        if (m_Log != nullptr)
-            ++m_Log->DrawCalls;
-        m_Inner->DrawIndexed(indexCount, instanceCount);
-    }
-
-    void DrawMeshTasks(uint32_t taskCount) override { m_Inner->DrawMeshTasks(taskCount); }
-
-    void Draw(uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex,
-              uint32_t firstInstance = 0) override
-    {
-        m_Inner->Draw(vertexCount, instanceCount, firstVertex, firstInstance);
-    }
-
-    void DrawIndexed(uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex,
-                     int32_t vertexOffset, uint32_t firstInstance = 0) override
-    {
-        if (m_Log != nullptr)
-            ++m_Log->DrawCalls;
-        m_Inner->DrawIndexed(indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
-    }
-
-    void DrawIndirect(BufferHandle commandBuffer, uint32_t drawCount, uint32_t stride) override
-    {
-        m_Inner->DrawIndirect(commandBuffer, drawCount, stride);
-    }
-
-    void DrawIndexedIndirect(BufferHandle commandBuffer, uint32_t drawCount, uint32_t stride) override
-    {
-        m_Inner->DrawIndexedIndirect(commandBuffer, drawCount, stride);
-    }
-
-    void DrawIndexedIndirectCount(BufferHandle commandBuffer, BufferHandle countBuffer,
-                                  uint32_t maxDrawCount, uint32_t stride,
-                                  size_t commandBufferOffset = 0,
-                                  size_t countBufferOffset = 0) override
-    {
-        if (m_Log != nullptr)
-            ++m_Log->DrawCalls;
-        m_Inner->DrawIndexedIndirectCount(commandBuffer, countBuffer, maxDrawCount, stride,
-                                          commandBufferOffset, countBufferOffset);
-    }
-
-    void Dispatch(uint32_t x, uint32_t y = 1, uint32_t z = 1) override { m_Inner->Dispatch(x, y, z); }
-
-    void DispatchIndirect(BufferHandle argsBuffer, size_t argsOffsetBytes = 0) override
-    {
-        m_Inner->DispatchIndirect(argsBuffer, argsOffsetBytes);
-    }
-
-    void CopyBuffer(BufferHandle src, BufferHandle dst, size_t size,
-                    size_t srcOffset = 0, size_t dstOffset = 0) override
-    {
-        m_Inner->CopyBuffer(src, dst, size, srcOffset, dstOffset);
-    }
-
-    void CopyTexture(TextureHandle src, TextureHandle dst) override { m_Inner->CopyTexture(src, dst); }
-
-    void CopyTextureLayer(TextureHandle src, uint32_t srcLayer, TextureHandle dst, uint32_t dstLayer) override
-    {
-        m_Inner->CopyTextureLayer(src, srcLayer, dst, dstLayer);
-    }
-
-    void FillBuffer(BufferHandle dst, size_t offset, size_t size, uint32_t value) override
-    {
-        m_Inner->FillBuffer(dst, offset, size, value);
-    }
-
-    void CopyTextureToBuffer(TextureHandle srcTexture, BufferHandle dstBuffer,
-                             uint32_t width, uint32_t height, uint32_t srcX = 0, uint32_t srcY = 0,
-                             size_t dstOffsetBytes = 0, size_t dstRowPitchBytes = 0) override
-    {
-        m_Inner->CopyTextureToBuffer(srcTexture, dstBuffer, width, height, srcX, srcY,
-                                     dstOffsetBytes, dstRowPitchBytes);
-    }
-
-    void CopyTextureSubresourceToBuffer(TextureHandle srcTexture, uint32_t mip, uint32_t layer,
-                                        BufferHandle dstBuffer, uint32_t width, uint32_t height,
-                                        uint32_t srcX = 0, uint32_t srcY = 0,
-                                        size_t dstOffsetBytes = 0, size_t dstRowPitchBytes = 0,
-                                        uint32_t depth = 1, size_t dstSlicePitchBytes = 0) override
-    {
-        m_Inner->CopyTextureSubresourceToBuffer(srcTexture, mip, layer, dstBuffer, width, height,
-                                                srcX, srcY, dstOffsetBytes, dstRowPitchBytes,
-                                                depth, dstSlicePitchBytes);
-    }
-
-    void ClearColorImageSubresource(TextureHandle texture, uint32_t mip, uint32_t layer,
-                                    const ColorLinear& color) override
-    {
-        m_Inner->ClearColorImageSubresource(texture, mip, layer, color);
-    }
-
-    void CopyBufferToTextureSubresource(BufferHandle srcBuffer, TextureHandle dstTexture,
-                                        uint32_t mip, uint32_t layer, uint32_t width, uint32_t height,
-                                        size_t srcOffsetBytes = 0, size_t srcRowPitchBytes = 0,
-                                        uint32_t depth = 1, size_t srcSlicePitchBytes = 0,
-                                        uint32_t dstX = 0, uint32_t dstY = 0,
-                                        ResourceState currentState = ResourceState::Undefined) override
-    {
-        m_Inner->CopyBufferToTextureSubresource(srcBuffer, dstTexture, mip, layer, width, height,
-                                                srcOffsetBytes, srcRowPitchBytes, depth,
-                                                srcSlicePitchBytes, dstX, dstY, currentState);
-    }
-
-    void BlitImageMip(TextureHandle texture, uint32_t srcMip, uint32_t dstMip, uint32_t layer = 0) override
-    {
-        m_Inner->BlitImageMip(texture, srcMip, dstMip, layer);
-    }
-
-    void BeginRenderPass(const RenderPassDesc& desc) override { m_Inner->BeginRenderPass(desc); }
-    void EndRenderPass() override { m_Inner->EndRenderPass(); }
-
-    void BeginSecondary(const SecondaryBeginInfo& info) override { m_Inner->BeginSecondary(info); }
-
-    void ExecuteSecondary(CommandList* const* secondaries, uint32_t count) override
-    {
-        std::vector<CommandList*> unwrapped(count);
-        for (uint32_t index = 0; index < count; ++index)
-            unwrapped[index] = Unwrap(secondaries[index]);
-        m_Inner->ExecuteSecondary(unwrapped.data(), count);
-    }
-
-    void SetViewport(float x, float y, float width, float height) override
-    {
-        m_Inner->SetViewport(x, y, width, height);
-    }
-
-    void SetScissor(uint32_t x, uint32_t y, uint32_t width, uint32_t height) override
-    {
-        m_Inner->SetScissor(x, y, width, height);
-    }
-
-    void SetDepthBounds(float minDepth, float maxDepth) override
-    {
-        m_Inner->SetDepthBounds(minDepth, maxDepth);
-    }
-
-    void Barrier(const ResourceBarrier& barrier) override { m_Inner->Barrier(barrier); }
-
-    void BarrierBatch(const std::vector<ResourceBarrier>& barriers) override
-    {
-        m_Inner->BarrierBatch(barriers);
-    }
-
-    void RecordStateAfterBarriers(const std::vector<ResourceBarrier>& barriers) override
-    {
-        m_Inner->RecordStateAfterBarriers(barriers);
-    }
-
-    void BeginEvent(const char* name) override { m_Inner->BeginEvent(name); }
-    void EndEvent() override { m_Inner->EndEvent(); }
-    void SetMarker(const char* name) override { m_Inner->SetMarker(name); }
-
-    void GetTextureSize(TextureHandle texture, uint32_t& outWidth, uint32_t& outHeight) override
-    {
-        m_Inner->GetTextureSize(texture, outWidth, outHeight);
-    }
-
-    static CommandList* Unwrap(CommandList* commandList)
-    {
-        auto* recording = dynamic_cast<RecordingCommandList*>(commandList);
-        return recording != nullptr ? recording->Inner() : commandList;
-    }
-
-  private:
-    std::unique_ptr<CommandList> m_Inner;
-    FrameRecordLog* m_Log = nullptr;
-};
-
-class RecordingVulkanDevice final : public VulkanDevice
-{
-  public:
-    FrameRecordLog Log;
-
-    std::unique_ptr<CommandList> CreateCommandList(QueueType queue) override
-    {
-        std::unique_ptr<CommandList> inner = VulkanDevice::CreateCommandList(queue);
-        if (!inner)
-            return nullptr;
-        return std::make_unique<RecordingCommandList>(std::move(inner), &Log);
-    }
-
-    std::unique_ptr<CommandList> CreateSecondaryCommandList(QueueType queue) override
-    {
-        std::unique_ptr<CommandList> inner = VulkanDevice::CreateSecondaryCommandList(queue);
-        if (!inner)
-            return nullptr;
-        return std::make_unique<RecordingCommandList>(std::move(inner), &Log);
-    }
-
-    void RetireSecondaryCommandLists(CommandList* const* lists, uint32_t count) override
-    {
-        std::vector<CommandList*> unwrapped(count);
-        for (uint32_t index = 0; index < count; ++index)
-            unwrapped[index] = RecordingCommandList::Unwrap(lists[index]);
-        VulkanDevice::RetireSecondaryCommandLists(unwrapped.data(), count);
-    }
-
-    bool QueueSubmit(QueueType queue, const std::vector<CommandList*>& cmdLists,
-                     const std::vector<std::pair<SemaphoreHandle, uint64_t>>& waitSemaphores,
-                     const std::vector<std::pair<SemaphoreHandle, uint64_t>>& signalSemaphores) override
-    {
-        std::vector<CommandList*> unwrapped;
-        unwrapped.reserve(cmdLists.size());
-        for (CommandList* commandList : cmdLists)
-            unwrapped.push_back(RecordingCommandList::Unwrap(commandList));
-        return VulkanDevice::QueueSubmit(queue, unwrapped, waitSemaphores, signalSemaphores);
-    }
-
-    void ExecuteCommandLists(const std::vector<CommandList*>& commandLists) override
-    {
-        std::vector<CommandList*> unwrapped;
-        unwrapped.reserve(commandLists.size());
-        for (CommandList* commandList : commandLists)
-            unwrapped.push_back(RecordingCommandList::Unwrap(commandList));
-        VulkanDevice::ExecuteCommandLists(unwrapped);
-    }
-};
+using GameEngine::Tests::FrameRecordLog;
+using GameEngine::Tests::RecordingVulkanDevice;
 
 struct FramePools
 {
@@ -712,7 +381,8 @@ struct WorldPassHarness
 // draw executes in one settled frame, leaving Device.Log with that frame's binds.
 bool RunEntityWorldPassUntilSettled(WorldPassHarness& harness,
                                     std::span<const WorldSubmissionRecord> submissions,
-                                    uint32_t expectedDraws)
+                                    uint32_t expectedDraws,
+                                    RenderServices::WorldPassDrawScope scope = RenderServices::WorldPassDrawScope::All)
 {
     FramePools pools(&harness.Device);
     RenderGraph::RGFrame frame(&harness.Device, &pools.Persistent, &pools.Transient, &pools.Ring);
@@ -743,7 +413,8 @@ bool RunEntityWorldPassUntilSettled(WorldPassHarness& harness,
         RenderServices::WorldPassTargetsRG targets{};
         targets.Color = color;
         targets.Depth = depth;
-        const auto worldPass = harness.Services.AddWorldPassForView(frame, harness.View, targets);
+        const auto worldPass =
+            harness.Services.AddWorldPassForView(frame, harness.View, targets, MaterialKeyword::None, scope);
         if (!worldPass.Pass.IsValid())
             return false;
         frame.MarkOutput(worldPass.EffectiveColor);
@@ -1094,6 +765,105 @@ TEST(WorldPassStreamBindTests, CompatDepthPrepassSkipsUnreadStreamsAndDeduplicat
     ASSERT_TRUE(RunEntityDepthPrepassUntilSettled(harness, opaqueSubmissions, /*expectedDraws=*/2u));
     ExpectDepthStreamBinds(harness.Device.Log, harness.MeshBindings, /*expectColorBound=*/false,
                            /*expectSkinned8Bound=*/true, /*expectedBindCount=*/1u);
+}
+
+// The compatibility profile draws from the CPU instance lists and never runs the GPU scatter, and a
+// WebGPU pack holds no scatter package. A batch the depth pass skips (here a Blend material) must not
+// ask for the scatter pipeline: on the web each ask is two failed shader lookups, each frame.
+TEST(WorldPassStreamBindTests, CompatDepthPrepassSkippedBatchDoesNotAskForTheScatterPipeline)
+{
+    const GameEngine::Rendering::Tests::ScopedEnvVar forceCompat("GE_FORCE_COMPAT", "1");
+    TestSupport::ScopedCompatShaderProfile compatShaders;
+
+    WorldPassHarness harness;
+    if (!harness.Initialize())
+        GTEST_SKIP() << "Vulkan device or staged shaders unavailable";
+    ASSERT_TRUE(harness.Services.GetProfile().IsCompat());
+    Rendering::GPUDrawStreamBuilder* streams = harness.Services.GetDrawStreamBuilder();
+    ASSERT_NE(streams, nullptr);
+
+    Material* opaque = harness.Services.Materials().RegisterMaterialFromDocument(
+        GUID::Generate(), MakeStandardDocument("CompatScatterOpaque", /*ignoreVertexColor=*/true, 0.3f));
+    Material* blend = harness.Services.Materials().RegisterMaterialFromDocument(
+        GUID::Generate(), MakeStandardDocument("CompatScatterBlend", /*ignoreVertexColor=*/true, 0.6f,
+                                               /*doubleSided=*/true, MaterialAlphaMode::Blend));
+    ASSERT_NE(opaque, nullptr);
+    ASSERT_NE(blend, nullptr);
+
+    const uint32_t opaqueInstance = AddMeshInstance(harness.Services, *harness.MeshEntry, *opaque);
+    const uint32_t blendInstance = AddMeshInstance(harness.Services, *harness.MeshEntry, *blend);
+    const std::array<WorldSubmissionRecord, 2> submissions = {{
+        {harness.View, harness.MeshHandle, opaque, opaqueInstance, RenderLayerMask::Default(), 0u},
+        {harness.View, harness.MeshHandle, blend, blendInstance, RenderLayerMask::Default(), 0u},
+    }};
+    ASSERT_TRUE(RunEntityDepthPrepassUntilSettled(harness, submissions, /*expectedDraws=*/1u));
+    EXPECT_EQ(harness.Device.Log.DrawCalls, 1u) << "the depth pass draws the opaque batch and skips the Blend one";
+    EXPECT_FALSE(streams->IntrospectScatter().PipelineReady)
+        << "a skipped batch on the compatibility profile asked for the scatter pipeline";
+}
+
+// True when the recent diagnostics hold a colour pass skip of `material` for `reason`.
+bool HasColourSkipDiagnostic(const RenderServices& services, const char* reason, const Material& material)
+{
+    const uint32_t materialIndex = material.GetGpuSceneMaterialIndex();
+    const std::vector<RenderServices::MeshDrawDiagnostic> diagnostics = services.GetRecentMeshDrawDiagnostics();
+    return std::ranges::any_of(diagnostics, [&](const RenderServices::MeshDrawDiagnostic& diagnostic)
+                               {
+                                   return diagnostic.pass == "color" && diagnostic.reason == reason &&
+                                          diagnostic.materialIndex == materialIndex;
+                               });
+}
+
+// The colour pass twin of the depth test above: a batch that the scope filter of an opaque colour pass
+// skips must not ask for the scatter pipeline on the compatibility profile. The opaque pass walks every key
+// only while it draws the unsorted blends, so the view holds one. The transmissive pass walks only its span.
+TEST(WorldPassStreamBindTests, CompatColourPassScopeSkippedBatchDoesNotAskForTheScatterPipeline)
+{
+    const GameEngine::Rendering::Tests::ScopedEnvVar forceCompat("GE_FORCE_COMPAT", "1");
+    TestSupport::ScopedCompatShaderProfile compatShaders;
+
+    WorldPassHarness harness;
+    if (!harness.Initialize())
+        GTEST_SKIP() << "Vulkan device or staged shaders unavailable";
+    ASSERT_TRUE(harness.Services.GetProfile().IsCompat());
+    Rendering::GPUDrawStreamBuilder* streams = harness.Services.GetDrawStreamBuilder();
+    ASSERT_NE(streams, nullptr);
+
+    Material* opaque = harness.Services.Materials().RegisterMaterialFromDocument(
+        GUID::Generate(), MakeStandardDocument("CompatScopeOpaque", /*ignoreVertexColor=*/true, 0.3f));
+    MaterialDocument glassDocument = MakeStandardDocument("CompatScopeGlass", /*ignoreVertexColor=*/true, 0.1f);
+    glassDocument.properties["enableTransmission"] = true;
+    Material* glass = harness.Services.Materials().RegisterMaterialFromDocument(GUID::Generate(), glassDocument);
+    Material* blend = harness.Services.Materials().RegisterMaterialFromDocument(
+        GUID::Generate(), MakeStandardDocument("CompatScopeBlend", /*ignoreVertexColor=*/true, 0.6f,
+                                               /*doubleSided=*/true, MaterialAlphaMode::Blend));
+    ASSERT_NE(opaque, nullptr);
+    ASSERT_NE(glass, nullptr);
+    ASSERT_NE(blend, nullptr);
+    ASSERT_TRUE(HasKeyword(glass->GetVariantKey().materialKeywords, MaterialKeyword::Transmission));
+    ASSERT_TRUE(IsOrderDependentBlendMaterial(*blend));
+
+    const uint32_t opaqueInstance = AddMeshInstance(harness.Services, *harness.MeshEntry, *opaque);
+    const uint32_t glassInstance = AddMeshInstance(harness.Services, *harness.MeshEntry, *glass);
+    const uint32_t blendInstance = AddMeshInstance(harness.Services, *harness.MeshEntry, *blend);
+    const std::array<WorldSubmissionRecord, 3> submissions = {{
+        {harness.View, harness.MeshHandle, opaque, opaqueInstance, RenderLayerMask::Default(), 0u},
+        {harness.View, harness.MeshHandle, glass, glassInstance, RenderLayerMask::Default(), 0u},
+        {harness.View, harness.MeshHandle, blend, blendInstance, RenderLayerMask::Default(), 0u},
+    }};
+
+    ASSERT_TRUE(RunEntityWorldPassUntilSettled(harness, submissions, /*expectedDraws=*/2u,
+                                               RenderServices::WorldPassDrawScope::OpaqueOnly));
+    EXPECT_TRUE(HasColourSkipDiagnostic(harness.Services, "scope-opaque-filter", *glass))
+        << "the opaque colour pass did not reach its skip of the glass batch";
+    EXPECT_FALSE(streams->IntrospectScatter().PipelineReady)
+        << "the glass batch that the opaque colour pass skips asked for the scatter pipeline";
+
+    const std::array<WorldSubmissionRecord, 1> opaqueSubmission = {{submissions[0]}};
+    ASSERT_TRUE(RunEntityWorldPassUntilSettled(harness, opaqueSubmission, /*expectedDraws=*/0u,
+                                               RenderServices::WorldPassDrawScope::TransmissiveOnly));
+    EXPECT_FALSE(streams->IntrospectScatter().PipelineReady)
+        << "the transmissive colour pass of a view with no glass asked for the scatter pipeline";
 }
 
 #endif

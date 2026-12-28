@@ -2,11 +2,13 @@
 #include "Engine/GameUI/UIScaleProjectSettings.h"
 #include "Logger/Logger.h"
 #include "Types/PathUtils.h"
+#include "Types/StringUtils.h"
 
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cctype>
 #include <fstream>
+#include <system_error>
 
 namespace GameEngine {
 
@@ -209,6 +211,7 @@ GameConfig LoadGameConfig(const std::filesystem::path& path)
     {
         cfg.lodSelection = Rendering::LodProjectSettings::ReadFrom(doc["rendering"], path);
         cfg.renderQuality = Rendering::AntiAliasingProjectSettings::ReadFrom(doc["rendering"]);
+        cfg.directionalShadows = Rendering::DirectionalShadowProjectSettings::ReadFrom(doc["rendering"], path);
         cfg.renderLayerNames = Rendering::RenderLayerNames::ReadFrom(doc["rendering"]);
     }
 
@@ -268,6 +271,7 @@ bool SaveGameConfig(const std::filesystem::path& path, const GameConfig& cfg)
     json rendering = json::object();
     cfg.lodSelection.WriteTo(rendering);
     cfg.renderQuality.WriteTo(rendering);
+    cfg.directionalShadows.WriteTo(rendering);
     cfg.renderLayerNames.WriteTo(rendering);
     doc["rendering"] = rendering;
 
@@ -290,7 +294,7 @@ uint32_t ExportedWindowExtent(int64_t stored, uint32_t defaultValue)
 }
 
 // The settings store writes integers as signed JSON numbers. A stored value that the export does not use as written
-// is named in a warning with the value the export uses.
+// is named in a warning with the value the game uses.
 static void ReadProjectWindowExtent(const json& doc, const char* key, const std::filesystem::path& path, uint32_t& out)
 {
     const auto it = doc.find(key);
@@ -299,7 +303,7 @@ static void ReadProjectWindowExtent(const json& doc, const char* key, const std:
     const bool whole = it->is_number_integer();
     const uint32_t used = whole ? ExportedWindowExtent(it->get<int64_t>(), out) : out;
     if (!whole || static_cast<int64_t>(used) != it->get<int64_t>())
-        Logger::Log::Warning("GameConfig: {} is {} in '{}', not a whole number of pixels from {} to {}; the export uses {}",
+        Logger::Log::Warning("GameConfig: {} is {} in '{}', not a whole number of pixels from {} to {}; the game uses {}",
                              key, it->dump(), PathToUtf8(path), kMinExportedWindowExtent, kMaxExportedWindowExtent,
                              used);
     out = used;
@@ -318,6 +322,18 @@ static std::string ReadProjectString(const json& doc, const char* key)
     return it != doc.end() && it->is_string() ? it->get<std::string>() : std::string();
 }
 
+std::vector<std::string> ParseProjectSceneList(std::string_view list)
+{
+    std::vector<std::string> scenes;
+    for (std::string_view line : Split(list, '\n'))
+    {
+        line = TrimWhitespaceView(line);
+        if (!line.empty())
+            scenes.emplace_back(line);
+    }
+    return scenes;
+}
+
 GameConfig LoadProjectGameConfig(const std::filesystem::path& projectRoot)
 {
     GameConfig cfg;
@@ -331,16 +347,24 @@ GameConfig LoadProjectGameConfig(const std::filesystem::path& projectRoot)
         doc = json::parse(file, nullptr, /*allow_exceptions=*/false);
         if (!doc.is_object())
         {
-            Logger::Log::Warning("GameConfig: '{}' is not a JSON object, so the export uses the default settings; fix the "
+            Logger::Log::Warning("GameConfig: '{}' is not a JSON object, so the game uses the default settings; fix the "
                                  "file or delete it", PathToUtf8(path));
             doc = json::object();
         }
+    }
+    else if (std::error_code ec; std::filesystem::exists(path, ec))
+    {
+        Logger::Log::Warning("GameConfig: could not open '{}', so the game uses the default settings; make the file "
+                             "readable for this user", PathToUtf8(path));
     }
 
     if (std::string name = ReadProjectString(doc, kProjectGameNameKey); !name.empty())
         cfg.gameName = std::move(name);
     else if (!projectRoot.filename().empty())
         cfg.gameName = PathToUtf8(projectRoot.filename());
+
+    const std::vector<std::string> buildScenes = ParseProjectSceneList(ReadProjectString(doc, kProjectBuildScenesKey));
+    cfg.startupScene = buildScenes.empty() ? ReadProjectString(doc, kProjectStartupSceneKey) : buildScenes.front();
 
     if (WindowMode mode = WindowMode::Windowed; TryParseWindowMode(ReadProjectString(doc, kProjectWindowModeKey), mode))
         cfg.windowMode = mode;
@@ -353,8 +377,10 @@ GameConfig LoadProjectGameConfig(const std::filesystem::path& projectRoot)
     {
         if (const auto hdr = rendering->find("hdr"); hdr != rendering->end() && hdr->is_object())
             ReadHdrOutput(*hdr, cfg);
+        cfg.renderPipeline = ReadProjectString(*rendering, "activeRenderPipeline");
         cfg.lodSelection = Rendering::LodProjectSettings::ReadFrom(*rendering, path);
         cfg.renderQuality = Rendering::AntiAliasingProjectSettings::ReadFrom(*rendering);
+        cfg.directionalShadows = Rendering::DirectionalShadowProjectSettings::ReadFrom(*rendering, path);
         cfg.renderLayerNames = Rendering::RenderLayerNames::ReadFrom(*rendering);
     }
     if (const auto uiScale = doc.find(UIScaleProjectSettings::kUIScaleKey); uiScale != doc.end())

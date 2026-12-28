@@ -138,6 +138,10 @@ class MaterialRegistry
 
     size_t GetMaterialCount() const { return m_Materials.size(); }
 
+    // Rises each time Unregister removes a Material: an owner that keeps GUIDs registered compares it to learn
+    // that one of them may have left.
+    uint64_t GetUnregisterRevision() const { return m_UnregisterRevision; }
+
     // Iterate all registered materials (for Editor inspection, debug, etc.).
     template <typename Fn>
     void ForEach(Fn&& fn) const
@@ -194,6 +198,9 @@ class MaterialRegistry
     // Shutdown does not reset it, so a stale snapshot never compares equal again.
     // Only the registry's own thread reads or writes it (see Thread safety above).
     uint64_t m_LastRegistrationGeneration = 0;
+
+    // The count of Materials that Unregister removed (see GetUnregisterRevision).
+    uint64_t m_UnregisterRevision = 0;
 };
 
 // Push every document property into the Material's param cache: through the

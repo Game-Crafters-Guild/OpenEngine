@@ -32,6 +32,12 @@ A row that has no effect now is dim: its name, its shape and its effects are fad
 
 When the panel is narrow, the rows hide whole columns: first the Effects column, then the word of the shape. The icon of the shape and the name stay. A row that the terrain skips keeps its warning mark at every width. When the word is hidden too, hold the pointer on the dim row to see that the terrain skips it, and why.
 
+A row whose **Flatten** makes a wall that is too steep for the terrain shows a yellow warning mark at the end of its name, at every width; a long name is cut before the mark. This happens when the target height is far from the ground under the volume and the **Falloff** is short: for example, a river bed whose spline points sit hundreds of meters below the ground. A wall steeper than 65 degrees stretches the terrain's textures into streaks and breaks its shading. Hold the pointer on the mark to see the fix, how deep the cut is and how steep the wall is. The **Flatten** section in the Inspector shows the same warning under **Height Offset** (or **Target Height**).
+
+The warning starts with the **Falloff** that removes the wall, measured on the ground around the whole edge of the volume: set **Falloff** to that value and the warning goes. The other fix keeps the edge sharp: put the spline's points on the ground and set the offset to the depth that you want. On ground that climbs about as steeply as the wall, a wider ramp only reaches higher ground; then the warning says that even the widest **Falloff** that it tried leaves the wall, and gives the other fix alone. When a wide **Falloff** reaches a slope beside the volume, the warning says that the falloff meets rising ground instead of how deep the cut is, and gives the **Falloff** as the only fix; when no **Falloff** that it tried clears the wall, a narrower one that stops before the slope does. With several volumes selected, the warning gives the first wall in full and, for each other volume, its name and the **Falloff** that removes its wall; past four volumes it counts the rest.
+
+A face under 65 degrees can still show stretched texture when its material projects the texture from above (**Projection: Planar**). A material with **Projection: Triplanar** projects by slope and removes that stretch. The terrain's normal and splat maps are always read from above; a higher **Samples Per Meter** shortens their stretch (see [Large heightmaps](large-heightmaps.mdx)).
+
 ## Which modifiers a terrain lists
 
 - A **Global** modifier appears under every terrain of the scene except a planet.

@@ -30,8 +30,8 @@ struct GrassPlacementElisionInputs
     /// struct: padding bytes are indeterminate and would make two identical plans compare unequal.
     GrassPlacementPlan Plan{};
 
-    /// The terrains[] array both kernels index, exactly as uploaded. Compared by content rather
-    /// than by version so an authored edit that lands on the same version still recomputes.
+    /// The uploaded terrains[] array. Placement compares the rows by content, excluding only
+    /// the wind settings that the separate wind pass reads on every frame.
     std::span<const uint8> TerrainParams;
 
     /// The terrain material table the root colour resolves through, exactly as uploaded: a record's

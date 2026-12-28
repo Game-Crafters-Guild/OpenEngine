@@ -55,7 +55,7 @@ uint64 GuidFold(uint64 hash, const GUID& guid) {
 // (runtime-spawned, no scene id) falls back to its runtime handle id — usable
 // within a session (editor bake of a live scene) but not persistence-stable.
 GUID MemberStableId(const Components::SceneEntityTag* tag, GameEngine::ECS::EntityHandle e) {
-    if (tag != nullptr && tag->value[0] != '\0')
+    if (tag != nullptr && !tag->View().empty())
         return GUID::Derive(GUID::Null(), std::string("hlod-member:") + std::string(tag->View()));
     return GUID::Derive(GUID::Null(), "hlod-member-runtime:" + std::to_string(e.Bits()));
 }
@@ -176,7 +176,9 @@ GatheredMembers GatherHlodMembers(GameEngine::ECS::World& world, const ModelReso
                           Mathematics::Vector3{mesh.MinBounds[0], mesh.MinBounds[1], mesh.MinBounds[2]},
                           Mathematics::Vector3{mesh.MaxBounds[0], mesh.MaxBounds[1], mesh.MaxBounds[2]});
 
-            member.ChosenLod = mesh.LODCount() - 1u; // coarsest authored/generated LOD
+            // The coarsest configured level. A continuation level is only correct where the per-instance
+            // error pick selects it, and a proxy shows its levels at every distance past the switch.
+            member.ChosenLod = mesh.ConfiguredLODCount() - 1u;
             // VB-budget estimate = what the bake actually copies: the chosen
             // level's own block when it has one (authored LOD / generated
             // attribute-honest shell), else the shared LOD0 vertices.

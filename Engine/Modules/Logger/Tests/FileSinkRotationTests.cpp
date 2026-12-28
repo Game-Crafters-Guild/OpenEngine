@@ -64,7 +64,7 @@ class FileSinkRotationTest : public ::testing::Test
     FileSink::Config SmallRotatingConfig() const
     {
         FileSink::Config cfg;
-        cfg.filename = m_LogPath.string().c_str();
+        cfg.path = m_LogPath;
         cfg.append = true;
         cfg.autoFlush = true;
         cfg.maxFileSize = 256;
@@ -181,6 +181,28 @@ TEST_F(FileSinkRotationTest, RotationStaysDisabledAfterItFails)
         << "rotation was disabled after its failure and must not silently resume";
     EXPECT_NE(ReadWholeFile(m_LogPath).find("rotation-probe-79-"), std::string::npos)
         << "the sink must still be writing";
+}
+
+// A log whose folder and file name hold letters that no single code page holds (Greek and Hebrew here) is opened and
+// rotated in that folder, and its backup keeps the file's name.
+TEST_F(FileSinkRotationTest, ALogWithLettersOutsideTheCodePageIsWrittenAndRotatedUnderItsOwnName)
+{
+    const std::filesystem::path folder = m_Dir / std::filesystem::path(u8"\u03A9\u05D0");
+    const std::filesystem::path logFile = folder / std::filesystem::path(u8"\u03A9\u05D0.log");
+    FileSink::Config cfg = SmallRotatingConfig();
+    cfg.path = logFile;
+    {
+        FileSink sink(cfg);
+        for (int i = 0; i < 40; ++i)
+        {
+            sink.Write(MakeMessage(i));
+        }
+    }
+
+    EXPECT_NE(ReadWholeFile(logFile).find("rotation-probe-39-"), std::string::npos)
+        << "the sink did not write the file that its path names";
+    EXPECT_TRUE(std::filesystem::is_regular_file(folder / std::filesystem::path(u8"\u03A9\u05D0.1.log")))
+        << "the rotation did not keep its backup under the file's name";
 }
 
 // Config::append governs only the first open. A reopen mid-session — which is what

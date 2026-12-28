@@ -302,13 +302,11 @@ void PackageManagerController::WirePanels()
     };
     actions.AddBrowse = [this, projectRootOf](std::string& outName, std::string& outError,
                                               bool& outCancelled) {
-        outCancelled = false;
-        const std::filesystem::path picked = Platform::SelectFolder(projectRootOf());
+        const std::filesystem::path picked =
+            Platform::SelectFolder(Platform::FolderPurpose::Contents, projectRootOf(), &outError);
+        outCancelled = picked.empty() && outError.empty();
         if (picked.empty())
-        {
-            outCancelled = true;
-            return true;
-        }
+            return outCancelled;
         PackageAddResult result;
         if (!AddLocalPackageToProject(projectRootOf(), picked.string(), result, outError))
             return false;
@@ -353,13 +351,11 @@ void PackageManagerController::WirePanels()
     };
     actions.RelocateBrowse = [this, projectRootOf](const std::string& packageName,
                                                    std::string& outError, bool& outCancelled) {
-        outCancelled = false;
-        const std::filesystem::path picked = Platform::SelectFolder(projectRootOf());
+        const std::filesystem::path picked =
+            Platform::SelectFolder(Platform::FolderPurpose::Contents, projectRootOf(), &outError);
+        outCancelled = picked.empty() && outError.empty();
         if (picked.empty())
-        {
-            outCancelled = true;
-            return true;
-        }
+            return outCancelled;
         if (!RelocatePackageInProject(projectRootOf(), packageName, picked, outError))
             return false;
         RefreshResolution();

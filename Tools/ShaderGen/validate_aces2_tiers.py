@@ -100,7 +100,7 @@ def _assert_shader_lockstep(body_text):
     Aces2MixGeo, all four accessors and Aces2SelectTier) as one contiguous
     exact-text block, so any semantic mutation inside it fails every gate run
     loudly instead of being silently measured against the unmutated tier_at().
-    (Line-level pins missed 5/8 review mutants; a block pin cannot.)
+    (Line-level pins miss 5 of 8 mutants; a block pin cannot.)
     Regenerate by copying the shader text between `int aces2_tier_lo = 0;` and
     `// Declaration of all helper methods` whenever Aces2SelectTier changes,
     and change tier_at() below to match."""

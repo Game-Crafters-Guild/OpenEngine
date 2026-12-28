@@ -14,6 +14,7 @@
 #include "UI/UIFrameBufferRing.h"
 #include "UI/UIPrimitive.h"
 #include "../BorderPaint.h"
+#include "../ShapeJoin/ShapeGroupPainter.h"
 #include "UI/NineSliceLayout.h"
 #include "UI/GlyphRunEmitter.h"
 #include "UI/Internal/TextSelectionAccess.h"
@@ -37,7 +38,6 @@ using RenderCache = UIRenderCacheAccess::RenderCache;
 #include <cstdlib>
 #include <cstring>
 #include <limits>
-#include <numbers>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -107,21 +107,6 @@ void ApplyCornerRadii(UI::UIPrimitive& p, const CornerRadiiTLTRBRBL& radii, floa
     p.RadiiY[3] = radii.BottomLeft.Y * scale;
 }
 
-
-
-// A border's painted thickness is a whole number of device pixels:
-// max(1, floor(width)) for any positive width — Chrome floors (1.5 -> 1,
-// 22.5 -> 22) and keeps hairlines visible (0.75 -> 1). The band hangs off the
-// snapped outer edge, so snapping the width keeps the inner edge on the grid
-// too. Paint-only: Blink floors the COMPUTED border width, so its layout
-// moves with the floored value; here Yoga and InsetToPaddingBox keep the
-// unsnapped width, so at fractional scales content can sit up to half a
-// device pixel inside the painted interior.
-float SnapBorderWidth(float widthPhysical)
-{
-    return widthPhysical > 0.0f ? std::max(1.0f, std::floor(widthPhysical)) : 0.0f;
-}
-
 // Every clip slot masks at the PADDING box with inner-edge radii
 // (InsetToPaddingBox + InnerClipRadii): css-overflow-3 clips overflowing
 // content — children and own text alike — to the padding box, never the
@@ -184,207 +169,6 @@ void PatchAmbientClip(UI::UIPrimitive* prims, size_t count, uint16_t ambientIdx)
             continue;
         prim.ModeAndFlags = (prim.ModeAndFlags & ~UI::kPrimClipIndexMask) |
                             (uint32_t(ambientIdx) << UI::kPrimClipIndexShift);
-    }
-}
-
-// Upper bound on the dots/dashes one element's decorative border may emit.
-// A dashed/dotted stroke scales its segment count with the element perimeter,
-// so a large element could otherwise flood the primitive buffer. Realistic
-// full-window borders stay well under this; past it the stroke is decorative
-// enough that a truncated tail is imperceptible.
-constexpr int kMaxBorderDecorationPrimitives = 4096;
-
-// Emit `border-style: dotted` as evenly spaced square dots along each present
-// edge. Dots run the straight edges only; a per-corner inset keeps them clear
-// of rounded corners so the pattern never bunches at a curve. Each dot takes the
-// color of its side; the dot size comes from the max of the four edge widths.
-// x/y/w/h are the physical-px element rect; cs converts CSS-logical widths and
-// radii to physical px.
-void EmitDottedBorder(std::vector<UI::UIPrimitive>& outPrims, const ResolvedStyle& style,
-                      const CornerRadiiTLTRBRBL& usedRadii,
-                      float x, float y, float w, float h, float cs,
-                      uint16_t clipIdx, float opacity)
-{
-    const Box4& bw = style.Layout.BorderWidth;
-    const float borderWidth = std::max({bw.Top, bw.Right, bw.Bottom, bw.Left}) * cs;
-    const float dotSize = std::max(2.0f * cs, borderWidth * 2.0f);
-    const float pitch = dotSize * 3.0f;
-    // A non-positive pitch (degenerate content scale) would spin the edge
-    // loops forever without ever advancing.
-    if (pitch <= 0.0f)
-        return;
-    const float radius = std::max({usedRadii.TopLeft.X, usedRadii.TopLeft.Y,
-                                   usedRadii.TopRight.X, usedRadii.TopRight.Y,
-                                   usedRadii.BottomRight.X, usedRadii.BottomRight.Y,
-                                   usedRadii.BottomLeft.X, usedRadii.BottomLeft.Y}) * cs;
-    const float cornerInset = std::max(dotSize * 0.5f, radius * 0.55f);
-
-    int emitted = 0;
-    auto emitDot = [&](float dotX, float dotY, BoxSide side) {
-        if (emitted >= kMaxBorderDecorationPrimitives)
-            return;
-        ++emitted;
-        UI::UIPrimitive dot = UI::MakeRect(dotX, dotY, dotSize, dotSize,
-                                           UI::PackFromARGB(BorderSideColor(style.Visual.BorderColor, side)),
-                                           dotSize * 0.5f, dotSize * 0.5f,
-                                           dotSize * 0.5f, dotSize * 0.5f);
-        UI::SetClip(dot, clipIdx);
-        UI::SetOpacity(dot, opacity);
-        outPrims.push_back(dot);
-    };
-
-    const float left = x + borderWidth * 0.5f - dotSize * 0.5f;
-    const float right = x + w - borderWidth * 0.5f - dotSize * 0.5f;
-    const float top = y + borderWidth * 0.5f - dotSize * 0.5f;
-    const float bottom = y + h - borderWidth * 0.5f - dotSize * 0.5f;
-    for (float dotX = x + cornerInset; dotX <= x + w - cornerInset - dotSize; dotX += pitch)
-    {
-        if (emitted >= kMaxBorderDecorationPrimitives)
-            break;
-        if (bw.Top > 0.0f) emitDot(dotX, top, BoxSide::Top);
-        if (bw.Bottom > 0.0f) emitDot(dotX, bottom, BoxSide::Bottom);
-    }
-    for (float dotY = y + cornerInset; dotY <= y + h - cornerInset - dotSize; dotY += pitch)
-    {
-        if (emitted >= kMaxBorderDecorationPrimitives)
-            break;
-        if (bw.Left > 0.0f) emitDot(left, dotY, BoxSide::Left);
-        if (bw.Right > 0.0f) emitDot(right, dotY, BoxSide::Right);
-    }
-}
-
-// Emit `border-style: dashed` by walking the element's rounded-rect perimeter
-// and stamping dash line primitives with gaps between them. Walking the whole
-// perimeter (rather than dashing each edge independently) keeps the dash/gap
-// pattern continuous through the corners. A dash takes the color of its side,
-// and a side without a width gets no dashes; a corner arc splits at its middle.
-// The stroke uses the max of the four edge widths. x/y/w/h are the physical-px
-// element rect; cs converts CSS-logical widths and radii to physical px.
-void EmitDashedBorder(std::vector<UI::UIPrimitive>& outPrims, const ResolvedStyle& style,
-                      const CornerRadiiTLTRBRBL& usedRadii,
-                      float x, float y, float w, float h, float cs,
-                      uint16_t clipIdx, float opacity)
-{
-    const Box4& bw = style.Layout.BorderWidth;
-    const float borderWidth = std::max({bw.Top, bw.Right, bw.Bottom, bw.Left}) * cs;
-    // Side is the side of the path segment that ends at the point.
-    struct BorderPathPoint
-    {
-        float X;
-        float Y;
-        BoxSide Side;
-    };
-
-    const float dashLength = std::max(6.0f * cs, borderWidth * 4.0f);
-    const float gapLength = std::max(4.0f * cs, borderWidth * 3.0f);
-    // Without a positive dash+gap (degenerate content scale) the pattern walk
-    // can't advance and would loop forever.
-    if (dashLength <= 0.0f || gapLength <= 0.0f)
-        return;
-    const float halfBorder = borderWidth * 0.5f;
-    const float left = x + halfBorder;
-    const float right = x + w - halfBorder;
-    const float top = y + halfBorder;
-    const float bottom = y + h - halfBorder;
-    // Stroke-centreline corner radii: the used radii pulled in by half the
-    // border, per axis, clamped so opposite corners cannot cross.
-    const float maxRadiusX = std::max(0.0f, (right - left) * 0.5f);
-    const float maxRadiusY = std::max(0.0f, (bottom - top) * 0.5f);
-    const auto strokeRadius = [&](const CornerRadius& r) {
-        return CornerRadius{std::min(maxRadiusX, std::max(0.0f, r.X * cs - halfBorder)),
-                            std::min(maxRadiusY, std::max(0.0f, r.Y * cs - halfBorder))};
-    };
-    const CornerRadius radiusTL = strokeRadius(usedRadii.TopLeft);
-    const CornerRadius radiusTR = strokeRadius(usedRadii.TopRight);
-    const CornerRadius radiusBR = strokeRadius(usedRadii.BottomRight);
-    const CornerRadius radiusBL = strokeRadius(usedRadii.BottomLeft);
-    constexpr float pi = std::numbers::pi_v<float>;
-
-    std::vector<BorderPathPoint> path;
-    path.reserve(48);
-    auto appendPoint = [&path](float pointX, float pointY, BoxSide side) {
-        if (path.empty() || std::abs(path.back().X - pointX) > 0.001f ||
-            std::abs(path.back().Y - pointY) > 0.001f)
-        {
-            path.push_back({pointX, pointY, side});
-        }
-    };
-    // Elliptical corner arc: x rides cos against the horizontal semi-axis,
-    // y rides sin against the vertical one. A corner with either axis zero
-    // is square (css-backgrounds-3 §5) and contributes only its end point.
-    auto appendArc = [&](float centerX, float centerY, const CornerRadius& radius,
-                         float startAngle, float endAngle, BoxSide sideBefore, BoxSide sideAfter) {
-        if (radius.X <= 0.0f || radius.Y <= 0.0f)
-        {
-            appendPoint(centerX + std::cos(endAngle) * radius.X,
-                        centerY + std::sin(endAngle) * radius.Y, sideAfter);
-            return;
-        }
-
-        const float maxAxis = std::max(radius.X, radius.Y);
-        const int steps = std::max(
-            4, static_cast<int>(std::ceil(std::abs(endAngle - startAngle) * maxAxis /
-                                           std::max(1.0f, dashLength * 0.5f))));
-        for (int step = 1; step <= steps; ++step)
-        {
-            const float t = static_cast<float>(step) / static_cast<float>(steps);
-            const float angle = Math::Lerp(startAngle, endAngle, t);
-            appendPoint(centerX + std::cos(angle) * radius.X,
-                        centerY + std::sin(angle) * radius.Y, step * 2 <= steps ? sideBefore : sideAfter);
-        }
-    };
-
-    appendPoint(left + radiusTL.X, top, BoxSide::Top);
-    appendPoint(right - radiusTR.X, top, BoxSide::Top);
-    appendArc(right - radiusTR.X, top + radiusTR.Y, radiusTR, -pi * 0.5f, 0.0f, BoxSide::Top, BoxSide::Right);
-    appendPoint(right, bottom - radiusBR.Y, BoxSide::Right);
-    appendArc(right - radiusBR.X, bottom - radiusBR.Y, radiusBR, 0.0f, pi * 0.5f, BoxSide::Right, BoxSide::Bottom);
-    appendPoint(left + radiusBL.X, bottom, BoxSide::Bottom);
-    appendArc(left + radiusBL.X, bottom - radiusBL.Y, radiusBL, pi * 0.5f, pi, BoxSide::Bottom, BoxSide::Left);
-    appendPoint(left, top + radiusTL.Y, BoxSide::Left);
-    appendArc(left + radiusTL.X, top + radiusTL.Y, radiusTL, pi, pi * 1.5f, BoxSide::Left, BoxSide::Top);
-
-    bool drawing = true;
-    float patternRemaining = dashLength;
-    int emitted = 0;
-    for (size_t pointIndex = 1; pointIndex < path.size(); ++pointIndex)
-    {
-        const BorderPathPoint& start = path[pointIndex - 1];
-        const BorderPathPoint& end = path[pointIndex];
-        const float dx = end.X - start.X;
-        const float dy = end.Y - start.Y;
-        const float segmentLength = std::sqrt(dx * dx + dy * dy);
-        if (segmentLength <= 0.001f)
-            continue;
-
-        const bool sidePaints = BorderSideWidth(bw, end.Side) > 0.0f;
-        const uint32_t packedColor = UI::PackFromARGB(BorderSideColor(style.Visual.BorderColor, end.Side));
-        float segmentOffset = 0.0f;
-        while (segmentOffset < segmentLength - 0.001f)
-        {
-            const float chunkLength = std::min(patternRemaining, segmentLength - segmentOffset);
-            if (drawing && sidePaints && chunkLength > 0.001f)
-            {
-                const float startT = segmentOffset / segmentLength;
-                const float endT = (segmentOffset + chunkLength) / segmentLength;
-                UI::UIPrimitive dash = UI::MakeLine(
-                    start.X + dx * startT, start.Y + dy * startT,
-                    start.X + dx * endT, start.Y + dy * endT,
-                    borderWidth, packedColor, clipIdx);
-                UI::SetOpacity(dash, opacity);
-                outPrims.push_back(dash);
-                if (++emitted >= kMaxBorderDecorationPrimitives)
-                    return;
-            }
-
-            segmentOffset += chunkLength;
-            patternRemaining -= chunkLength;
-            if (patternRemaining <= 0.001f)
-            {
-                drawing = !drawing;
-                patternRemaining = drawing ? dashLength : gapLength;
-            }
-        }
     }
 }
 
@@ -520,6 +304,7 @@ struct UIManager::PrimitiveGenContext
     std::vector<UI::UIClipRect>& ClipRects;
     UI::UITextureRegistry* Textures;
     UIManager* Manager;
+    std::pmr::memory_resource* Scratch;
     float ViewportW = 0.0f;
     float ViewportH = 0.0f;
 
@@ -532,10 +317,8 @@ struct UIManager::PrimitiveGenContext
     // local opacity during the recursive walk; save/restore uses the call stack.
     float EffectiveOpacity = 1.0f;
 
-    // Clip stack: indices into ClipRects (which is m_PersistentClipRects
-    // under Stage 3; slot indices are allocated per-element via
-    // UIManager::m_ClipAllocator and persist across frames).
-    std::vector<uint16_t> ClipStack;
+    // Each clip slot belongs to one element and persists across frames.
+    std::pmr::vector<uint16_t> ClipStack{Scratch};
 
     uint16_t CurrentClipIndex() const
     {
@@ -678,8 +461,8 @@ struct UIManager::PrimitiveGenContext
     // kNoClip outside the drain's apply phase.
     uint16_t DrainAmbientClipIdx = UI::kNoClip;
 
-    // Z-sorted child iteration scratch (stack discipline — see plan Phase 4A).
-    std::vector<UIElement*> SortedChildren;
+    // Children in paint order. Each level pops its own range.
+    std::pmr::vector<UIElement*> SortedChildren{Scratch};
 
     // Overlay deferral
     struct DeferredOverlay
@@ -690,7 +473,7 @@ struct UIManager::PrimitiveGenContext
         // The transform slot in effect where the walk found the overlay.
         uint32_t OwnerTransformIdx;
     };
-    std::vector<DeferredOverlay> DeferredOverlays;
+    std::pmr::vector<DeferredOverlay> DeferredOverlays{Scratch};
 };
 
 // MT-3: one drained element's worth of work. Collected on the UI thread,
@@ -895,8 +678,9 @@ void UIManager::GenerateAllPrimitives()
 
     // ctx.ClipRects is m_PersistentClipRects, indexed by slot and kept across frames. PushClip writes the element's
     // own slot (RenderCache::ClipSlotIndex), which ~UIElement and SetOwnerManager free.
+    Memory::ScratchScope walkScratch;
     PrimitiveGenContext ctx{m_SdfPrimitiveBuffer, m_PersistentClipRects,
-                            m_SdfTextureRegistry.get(), this,
+                            m_SdfTextureRegistry.get(), this, &walkScratch.Resource(),
                             static_cast<float>(m_LastLayoutWidth), static_cast<float>(m_LastLayoutHeight),
                             std::max(0.01f, m_ContentScale)};
     ctx.ClipStack.reserve(kInitialClipStackCapacity);
@@ -912,10 +696,6 @@ void UIManager::GenerateAllPrimitives()
         GenerateOverlayPrimitives(overlay.Element, ctx, overlay.ParentAbsX, overlay.ParentAbsY,
                                   overlay.OwnerTransformIdx);
     });
-
-    // Last: the arrow draws over the tooltip body, so its fill covers the
-    // bubble's border where the two join (UI::MakePointerArrow).
-    EmitTooltipArrowSlot(ctx);
 
     // Stage 2 part 3: m_SdfPrimitiveBuffer is now solely a per-element
     // scratch buffer that FinalizeElementSlots pops after copying into
@@ -969,46 +749,21 @@ void UIManager::GenerateOverlayPrimitives(UIElement* el, PrimitiveGenContext& ct
     ctx.CurrentTransformIdx = savedTransform;
 }
 
-void UIManager::EmitTooltipArrowSlot(PrimitiveGenContext& ctx)
-{
-    if (!m_TooltipOverlay)
-        return;
-
-    m_TooltipArrowCount = 0;
-    const size_t scratchStart = ctx.Primitives.size();
-    m_TooltipOverlay->EmitArrowPrimitives(ctx.Primitives, 1.0f, ctx.ContentScale);
-    const size_t arrowCount = ctx.Primitives.size() - scratchStart;
-    if (arrowCount == 0)
-        return; // tooltip hidden this frame — the slot stays out of DrawOrder
-
-    if (m_TooltipArrowSlot != UI::SlotAllocator::kInvalidSlot && arrowCount > m_TooltipArrowSlotCap)
-    {
-        m_PrimitiveAllocator.Free(m_TooltipArrowSlot, m_TooltipArrowSlotCap);
-        m_TooltipArrowSlot = UI::SlotAllocator::kInvalidSlot;
-    }
-    if (m_TooltipArrowSlot == UI::SlotAllocator::kInvalidSlot)
-        m_TooltipArrowSlot = m_PrimitiveAllocator.Allocate(static_cast<uint16_t>(arrowCount), m_TooltipArrowSlotCap);
-    m_TooltipArrowCount = static_cast<uint16_t>(arrowCount);
-    const size_t neededSize = static_cast<size_t>(m_TooltipArrowSlot) + arrowCount;
-    if (m_PersistentPrimitives.size() < neededSize)
-        m_PersistentPrimitives.resize(neededSize);
-    std::memcpy(&m_PersistentPrimitives[m_TooltipArrowSlot],
-                ctx.Primitives.data() + scratchStart,
-                arrowCount * sizeof(UI::UIPrimitive));
-    for (size_t i = 0; i < arrowCount; ++i)
-        m_DrawOrder.push_back(m_TooltipArrowSlot + static_cast<uint32_t>(i));
-    ctx.Primitives.resize(scratchStart);
-}
-
 bool UIManager::ElementRectIntersectsNearestClip(const UIElement* el) const
 {
     const float cs = std::max(0.01f, m_ContentScale);
-    const float x = el->GetLayoutX() * cs;
-    const float y = el->GetLayoutY() * cs;
-    const float w = std::max(0.0f, el->GetLayoutWidth() * cs);
-    const float h = std::max(0.0f, el->GetLayoutHeight() * cs);
-    if (w <= 0.0f || h <= 0.0f)
+    if (el->GetLayoutWidth() <= 0.0f || el->GetLayoutHeight() <= 0.0f)
         return false;
+    // A joined shape paints past its rect to its parts, as the own-rect cull counts it.
+    const Mathematics::Rect painted =
+        UI::ShapeGroupPainter::PaintsJoinedShape(*el)
+            ? UI::ShapeGroupPainter::JoinedBounds(*el, cs)
+            : Mathematics::Rect{el->GetLayoutX() * cs, el->GetLayoutY() * cs, el->GetLayoutWidth() * cs,
+                                el->GetLayoutHeight() * cs};
+    const float x = painted.X;
+    const float y = painted.Y;
+    const float w = painted.Width;
+    const float h = painted.Height;
     if (!el->GetResolvedStyle().Visual.Transform.IsNone())
         return true;
     // Nearest ancestor that owns a persistent clip slot. Ancestors precede
@@ -1299,8 +1054,9 @@ bool UIManager::DrainPrimitiveDataDirty()
     // pattern as full GenerateAllPrimitives). It must be empty at entry
     // because the previous full regen pops it back to scratchStart at the
     // end of every FinalizeElementSlots call.
+    Memory::ScratchScope drainScratch;
     PrimitiveGenContext ctx{m_SdfPrimitiveBuffer, m_PersistentClipRects,
-                            m_SdfTextureRegistry.get(), this,
+                            m_SdfTextureRegistry.get(), this, &drainScratch.Resource(),
                             static_cast<float>(m_LastLayoutWidth),
                             static_cast<float>(m_LastLayoutHeight),
                             std::max(0.01f, m_ContentScale)};
@@ -1334,7 +1090,6 @@ bool UIManager::DrainPrimitiveDataDirty()
     //
     // The items come from this thread's scratch scope. Worker tasks read them
     // through the pointer below, and ParallelFor joins before the scope closes.
-    Memory::ScratchScope drainScratch;
     std::pmr::vector<DrainItem> items{&drainScratch.Resource()};
     items.reserve(m_PrimitiveDataDirty.size());
 
@@ -1395,17 +1150,13 @@ bool UIManager::DrainPrimitiveDataDirty()
             continue;
         }
 
-        // CSS transform. A changed value only rewrites the element's own slot:
-        // descendants reach it by index and the shader composes the chain, so
-        // they need no re-emission (the parent link is unchanged under the
-        // drain invariant). A switch to or from `none` changes which slot this
-        // element's and its descendants' primitives and clips name: the
-        // re-point walk patches those in place. Like the clip rewrite below,
-        // this runs before the range early-outs: a transformed container may
-        // own no primitives itself.
+        // CSS transform: a changed value rewrites only the element's own slot, which descendants reach by index. A switch
+        // to or from `none` re-points the slot that the element's and its descendants' primitives and clips name. This
+        // runs before the range early-outs, because a transformed container can own no primitives.
         {
             const bool hasTransform = !el->GetResolvedStyle().Visual.Transform.IsNone();
-            if (hasTransform != (cache.TransformSlotIndex != UI::kNoTransform))
+            const bool hadTransform = cache.TransformSlotIndex != UI::kNoTransform;
+            if (hasTransform != hadTransform)
             {
                 if (!RepointTransformSpace(el))
                 {
@@ -1572,10 +1323,7 @@ bool UIManager::DrainPrimitiveDataDirty()
     // when the drain is large enough for fork-join to win; below that the
     // same loop runs inline. Apply order is by item index either way, so the
     // frame output is identical to the sequential path.
-    static const bool sParallelDrainEnabled = [] {
-        const char* e = std::getenv("GE_UI_PARALLEL_DRAIN");
-        return !(e && e[0] == '0'); // default ON; GE_UI_PARALLEL_DRAIN=0 disables
-    }();
+
     // Below this many items per task, fork-join overhead beats the win.
     // Env-overridable so soaks can force the fork path on small drains
     // (GE_UI_PARALLEL_DRAIN_MIN_ITEMS=1 forks everything with >= 2 items).
@@ -1586,7 +1334,7 @@ bool UIManager::DrainPrimitiveDataDirty()
     }();
 
     size_t numTasks = 1;
-    if (sParallelDrainEnabled && m_JobSystem)
+    if (m_JobSystem)
     {
         // +1 lane: ParallelFor runs tasks on this thread too.
         const size_t lanes = m_JobSystem->GetWorkerCount() + 1;
@@ -1608,8 +1356,9 @@ bool UIManager::DrainPrimitiveDataDirty()
                                   bool offThread)
     {
         scratch.clear();
+        Memory::ScratchScope emitScratch;
         PrimitiveGenContext ectx{scratch, m_PersistentClipRects,
-                                 m_SdfTextureRegistry.get(), this,
+                                 m_SdfTextureRegistry.get(), this, &emitScratch.Resource(),
                                  static_cast<float>(m_LastLayoutWidth),
                                  static_cast<float>(m_LastLayoutHeight),
                                  std::max(0.01f, m_ContentScale)};
@@ -1909,14 +1658,6 @@ const UI::UIPrimitive* UIManager::PeekPrimitiveForTesting(const UIElement& el, u
         index >= cache.PrimitiveRangeCount)
         return nullptr;
     const size_t slot = static_cast<size_t>(cache.PrimitiveRangeStart) + index;
-    return slot < m_PersistentPrimitives.size() ? &m_PersistentPrimitives[slot] : nullptr;
-}
-
-const UI::UIPrimitive* UIManager::PeekTooltipArrowForTesting(uint16_t index) const
-{
-    if (m_TooltipArrowSlot == UI::SlotAllocator::kInvalidSlot || index >= m_TooltipArrowCount)
-        return nullptr;
-    const size_t slot = static_cast<size_t>(m_TooltipArrowSlot) + index;
     return slot < m_PersistentPrimitives.size() ? &m_PersistentPrimitives[slot] : nullptr;
 }
 
@@ -2224,6 +1965,9 @@ void UIManager::GeneratePrimitivesForElement(UIElement* el, PrimitiveGenContext&
     // really is painted, and it spills outside the very rect the miss was
     // measured against — so an element carrying one is not cullable from that
     // rect. Text content stays inside the rect, so it needs no term of its own.
+    // A joined shape reaches past the rect to its parts, so a group is culled by
+    // the shape's bounds (ShapeGroupPainter::JoinedBounds).
+    const bool paintsGroup = UI::ShapeGroupPainter::PaintsJoinedShape(*el);
     if (!hasPaintArea)
     {
         if (EmitClipsChildrenToOwnRect(*el, style))
@@ -2238,19 +1982,15 @@ void UIManager::GeneratePrimitivesForElement(UIElement* el, PrimitiveGenContext&
     {
         // (Only when the ambient clip is in the space this element paints in:
         // a transform moves the paint away from the layout rect tested here.)
-        float clipL = 0.0f;
-        float clipT = 0.0f;
-        float clipR = ctx.ViewportW;
-        float clipB = ctx.ViewportH;
+        Mathematics::Rect clip{0.0f, 0.0f, ctx.ViewportW, ctx.ViewportH};
         if (!ctx.ClipStack.empty())
         {
             const UI::UIClipRect& cur = ctx.ClipRects[ctx.ClipStack.back()];
-            clipL = cur.Rect[0];
-            clipT = cur.Rect[1];
-            clipR = clipL + cur.Rect[2];
-            clipB = clipT + cur.Rect[3];
+            clip = {cur.Rect[0], cur.Rect[1], cur.Rect[2], cur.Rect[3]};
         }
-        if (x >= clipR || y >= clipB || x + w <= clipL || y + h <= clipT)
+        // A worker hands a group back to the UI thread (below), which decides its cull.
+        if (!Mathematics::Rect{x, y, w, h}.Overlaps(clip) &&
+            (!paintsGroup || (!ctx.OffThread && !UI::ShapeGroupPainter::JoinedBounds(*el, cs).Overlaps(clip))))
         {
             ctx.EffectiveOpacity = savedOpacity;
             return;
@@ -2268,6 +2008,15 @@ void UIManager::GeneratePrimitivesForElement(UIElement* el, PrimitiveGenContext&
         cache.AmbientTransformIndex = ambientTransformIdx;
     }
 
+    // A group finds its parts before it and they paint (ShapeJoin/ShapeParts.h): a joined part paints no
+    // box of its own. The painter's store is UI-thread state, so a worker hands the group back.
+    if (paintsGroup && ctx.OffThread)
+        ctx.EscalateToUiThread = true;
+    else if (paintsGroup)
+        m_ShapeGroupPainter->CollectParts(*el, vs.Visible && hasPaintArea && (hasBg || hasBorder || hasShadow || hasGlow));
+    const bool joinedPart = (cache.ShapeLinks & RenderCache::ShapeJoined) != 0 &&
+                            GetShapeStyle(vs.ShapeStyleIndex).Join != ShapeJoinOperation::None;
+
     // CSS visibility:hidden — skip self-emission but still recurse into
     // descendants (a child with visibility:visible should render). A zero-area
     // box takes the same route for the same reason. This gate must wrap every
@@ -2284,7 +2033,7 @@ void UIManager::GeneratePrimitivesForElement(UIElement* el, PrimitiveGenContext&
         float px = x, py = y, pw = w, ph = h;
         SnapPaintRect(px, py, pw, ph);
 
-        if (hasBg || hasBorder || hasShadow || hasGlow)
+        if (!joinedPart && (hasBg || hasBorder || hasShadow || hasGlow))
         {
             // vs.* values are CSS logical px; scale to match the physical-px rect.
             UI::UIPrimitive prim = UI::MakeRect(px, py, pw, ph, UI::PackFromARGB(bgColor));
@@ -2296,17 +2045,30 @@ void UIManager::GeneratePrimitivesForElement(UIElement* el, PrimitiveGenContext&
             std::optional<UI::UIPrimitive> boxShape;
             UI::SolidBorderSides borderSides{};
             uint32_t ringColor = 0u;
-            if (hasBorder && vs.BorderStyle == BorderStyle::Solid)
+            if (hasBorder)
             {
-                boxShape = prim;
                 const Box4& bw = style.Layout.BorderWidth;
                 const BorderColorsTRBL& bc = vs.BorderColor;
                 borderSides.Widths = {SnapBorderWidth(bw.Top * cs), SnapBorderWidth(bw.Right * cs),
                                       SnapBorderWidth(bw.Bottom * cs), SnapBorderWidth(bw.Left * cs)};
                 borderSides.Colors = {UI::PackFromARGB(bc.Top), UI::PackFromARGB(bc.Right),
                                       UI::PackFromARGB(bc.Bottom), UI::PackFromARGB(bc.Left)};
-                ringColor = UI::AddBorderRing(prim, borderSides);
+                if (vs.BorderStyle == BorderStyle::Solid)
+                {
+                    boxShape = prim;
+                    ringColor = UI::AddBorderRing(prim, borderSides);
+                }
             }
+
+            // A group's parts join its Rect and each of its side bands in another color: one fill,
+            // one border and one shadow round the union.
+            UI::JoinedBands joinedBands{};
+            const bool patterned = hasBorder && vs.BorderStyle != BorderStyle::Solid;
+            const bool joined = paintsGroup && !ctx.OffThread &&
+                                m_ShapeGroupPainter->JoinRect(*el, prim, borderSides, ringColor, patterned, cs, joinedBands);
+            // A group with no box of its own paints nothing when no part joined.
+            const bool paintsRect =
+                joined || GetShapeStyle(vs.ShapeStyleIndex).Group != ShapeGroupMode::Parts;
 
             if (hasShadow)
             {
@@ -2323,18 +2085,23 @@ void UIManager::GeneratePrimitivesForElement(UIElement* el, PrimitiveGenContext&
                 UI::AddGlow(prim, vs.GlowRadius * cs, UI::PackFromARGB(vs.GlowColor));
             }
 
-            if (hasShadow || hasGlow)
-                UI::ExpandForEffects(prim);
+            if (hasShadow || hasGlow || joined)
+                UI::ExpandForEffects(prim, joinedBands.Reach);
 
-            ctx.Primitives.push_back(prim);
+            if (paintsRect)
+                ctx.Primitives.push_back(prim);
 
-            if (boxShape)
-                UI::AppendBorderSidesInOtherColors(ctx.Primitives, *boxShape, borderSides, ringColor);
-            if (hasBorder && vs.BorderStyle == BorderStyle::Dotted)
-                EmitDottedBorder(ctx.Primitives, style, usedRadii, px, py, pw, ph, cs, clipIdx, ctx.EffectiveOpacity);
-            else if (hasBorder && vs.BorderStyle == BorderStyle::Dashed)
-                EmitDashedBorder(ctx.Primitives, style, usedRadii, px, py, pw, ph, cs, clipIdx, ctx.EffectiveOpacity);
+            if (boxShape && paintsRect)
+                UI::AppendBorderSidesInOtherColors(ctx.Primitives, *boxShape, borderSides, ringColor,
+                                                   joined ? &joinedBands : nullptr);
+            if (hasBorder && paintsRect && vs.BorderStyle == BorderStyle::Dotted)
+                UI::EmitDottedBorder(ctx.Primitives, style, usedRadii, px, py, pw, ph, cs, clipIdx, ctx.EffectiveOpacity,
+                                     joinedBands.PatternGaps);
+            else if (hasBorder && paintsRect && vs.BorderStyle == BorderStyle::Dashed)
+                UI::EmitDashedBorder(ctx.Primitives, style, usedRadii, px, py, pw, ph, cs, clipIdx, ctx.EffectiveOpacity,
+                                     joinedBands.PatternGaps);
         }
+
 
         // Background image
         if (vs.BackgroundImage.HasImage)
@@ -3001,6 +2768,8 @@ void UIManager::EmitTextPrimitives(UIElement* el, PrimitiveGenContext& ctx,
         cache->TotalWidth = needsMultiline ? multilineResult.Metrics.width : singleLineResult.metrics.width;
         cache->LineH = std::max(1.0f, lm.height);
         cache->NeedsMultiline = needsMultiline;
+        cache->IsRightToLeft =
+            needsMultiline ? multilineResult.Metrics.isRightToLeft : singleLineResult.metrics.isRightToLeft;
         cache->HasColorGlyphs = false;
         for (const auto& gp : cache->Glyphs)
         {
@@ -3115,7 +2884,8 @@ void UIManager::EmitTextPrimitives(UIElement* el, PrimitiveGenContext& ctx,
     // hover; relaxed — a one-frame-stale answer only delays the tooltip.
     cache->LastRunEllipsized.store(applyEllipsis, std::memory_order_relaxed);
 
-    const float ox = contentX + DrawnBlockLeftPx(cache->TotalWidth, vs.TextAlign, contentW, anchor) - scrollPx;
+    const TextAlign effectiveAlign = EffectiveTextAlign(vs, cache->IsRightToLeft);
+    const float ox = contentX + DrawnBlockLeftPx(cache->TotalWidth, effectiveAlign, contentW, anchor) - scrollPx;
     const float oy = contentY + vOffset;
 
     // Own-text overflow clip. The children-overflow clip is pushed after
@@ -3244,7 +3014,7 @@ void UIManager::EmitTextPrimitives(UIElement* el, PrimitiveGenContext& ctx,
     box.LineBox = lineBoxOrNormal;
     box.PixelSize = pixelSize;
     box.LetterSpacingPx = letterSpacingPx;
-    box.Align = vs.TextAlign;
+    box.Align = effectiveAlign;
     box.Anchor = anchor;
     box.Ellipsized = applyEllipsis;
 
@@ -3368,7 +3138,8 @@ UIManager::TextInputOverlays UIManager::BuildTextInputOverlays(
     DrawnRunAnchor anchor;
     anchor.IsInput = true;
     anchor.LeftAnchored = total.width > iw + kTextOverflowSlopPx;
-    const float xBase = cb.X + DrawnBlockLeftPx(total.width, vs.TextAlign, iw, anchor);
+    const TextAlign effectiveAlign = EffectiveTextAlign(vs, total.isRightToLeft);
+    const float xBase = cb.X + DrawnBlockLeftPx(total.width, effectiveAlign, iw, anchor);
     const float scrollX = anchor.LeftAnchored ? input->GetTextScrollX() * ctx.ContentScale : 0.0f;
 
     // Vertical band over the font's own ascent/descent box, placed exactly

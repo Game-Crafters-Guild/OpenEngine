@@ -25,7 +25,29 @@ namespace GameEngine.Scripting
         Override = 1,
     }
 
-    [StructLayout(LayoutKind.Explicit, Size = 52)]
+    [StructLayout(LayoutKind.Explicit, Size = 12)]
+    [BuiltInComponent("GameEngine::Components::WindVolumeLayer")]
+    public partial struct WindVolumeLayer
+    {
+        /// <summary>
+        /// Creates the value with the engine's defaults.
+        /// </summary>
+        public WindVolumeLayer()
+        {
+            this = global::GameEngine.ECS.ComponentType<WindVolumeLayer>.Default;
+        }
+
+        [FieldOffset(0)]
+        public float Height;
+
+        [FieldOffset(4)]
+        public float BlowsToward;
+
+        [FieldOffset(8)]
+        public float Speed;
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 108)]
     [BuiltInComponent("GameEngine::Components::WindVolume")]
     public partial struct WindVolume : IComponent
     {
@@ -89,5 +111,20 @@ namespace GameEngine.Scripting
 
         [FieldOffset(48)]
         public float GustScale;
+
+        [FieldOffset(52)]
+        public float GustSeed;
+
+        [FieldOffset(56)]
+        public uint LayerCount;
+
+        [InlineArray(4)]
+        public struct LayersArray
+        {
+            private WindVolumeLayer m_Element;
+        }
+
+        [FieldOffset(60)]
+        public LayersArray Layers;
     }
 }

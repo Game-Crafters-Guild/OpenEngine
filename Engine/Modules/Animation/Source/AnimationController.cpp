@@ -4,6 +4,7 @@
 #include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
 #include "Serialization/JsonRead.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <format>
@@ -129,7 +130,7 @@ bool AnimationController::Load()
     String text;
     if (!ReadFileTextShared(GetPath(), text))
     {
-        Logger::Log::Error("AnimationController: cannot open '{}'", GetPath().string());
+        Logger::Log::Error("AnimationController: cannot open '{}'", PathToNativeUtf8(GetPath()));
         SetState(AssetState::Failed);
         return false;
     }
@@ -319,7 +320,7 @@ bool AnimationController::ParseJson(const std::string& text)
 
 bool AnimationController::Refuse(std::string_view reason)
 {
-    Logger::Log::Error("AnimationController: '{}' is not loaded: {}", GetPath().generic_string(), reason);
+    Logger::Log::Error("AnimationController: '{}' is not loaded: {}", PathToUtf8(GetPath()), reason);
     Unload();
     SetState(AssetState::Failed);
     return false;

@@ -4,11 +4,18 @@
 #include "Components/Terrain/TerrainModifierVolume.h"
 #include "Components/Terrain/TerrainModifiers.h"
 #include "Mathematics/WorldBounds.h"
+#include "TerrainECS/DirtyRegionLog.h"
 #include "TerrainECS/TerrainModifierSystem.h"
 #include "Types/Types.h"
 
 #include <cmath>
 #include <deque>
+#include <vector>
+
+namespace GameEngine::Mathematics
+{
+struct Rect;
+}
 
 namespace GameEngine::Components
 {
@@ -143,5 +150,21 @@ bool IsPoolableKind(ResolvedEffect::Kind kind);
 
 // True when an effect of `kind` that blends with `blend` joins a pool: a poolable kind that blends by Average.
 bool JoinsPool(ResolvedEffect::Kind kind, Components::TerrainModifierBlend blend);
+
+// For a band along a spline (an open spline or a closed SplinePath), appends world boxes (Y is world Z) that hold every
+// point where `mod` weighs more than zero: one box per stretch with a chord of at most `step`, grown by the larger
+// radius, the falloff and `step`. Returns false and appends nothing for other footprints, such as a filled loop.
+bool AppendSplineBandBoxes(const ResolvedModifier& mod, float32 step, std::vector<Mathematics::Rect>& boxes);
+
+// Appends the world boxes of the segments of a curve band that a changed control point shapes, before and after. Each
+// box grows by the widest radius of either curve: a narrow segment that leaves can give its ground to a wide one. False,
+// with nothing appended, when either is no band or the curves differ in type, closing or number of points.
+bool AppendChangedBandBoxes(const ResolvedModifier& before, const ResolvedModifier& after, float32 step,
+                            std::vector<Mathematics::Rect>& beforeBoxes, std::vector<Mathematics::Rect>& afterBoxes);
+
+// The world box of the texels `texels` of `zone`, whose payload is width x height texels, with their bilinear reach and
+// the zone's falloff.
+Mathematics::WorldBounds ZoneTexelsBox(const ResolvedModifier& zone, const DirtyRegionLog::Region& texels, uint32 width,
+                                       uint32 height);
 
 } // namespace GameEngine::TerrainECS

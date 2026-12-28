@@ -2,10 +2,9 @@
 #include "FileSystem/FileSystem.h"
 #include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
+#include "Types/PathUtils.h"
 
-#include <cerrno>
 #include <cstring>
-#include <fstream>
 #include <string>
 
 namespace GameEngine {
@@ -41,9 +40,9 @@ static T ReadField(const uint8* data, size_t& offset)
 }
 
 template<typename T>
-static void WriteField(std::ofstream& out, const T& value)
+static void WriteField(std::string& out, const T& value)
 {
-    out.write(reinterpret_cast<const char*>(&value), sizeof(T));
+    out.append(reinterpret_cast<const char*>(&value), sizeof(T));
 }
 
 } // namespace
@@ -69,7 +68,7 @@ bool NavGridAsset::Load()
 
     if (!Exists())
     {
-        Logger::Log::Error("NavGrid file does not exist: {}", GetPath().string());
+        Logger::Log::Error("NavGrid file does not exist: {}", PathToNativeUtf8(GetPath()));
         SetState(AssetState::Failed);
         return false;
     }
@@ -77,7 +76,7 @@ bool NavGridAsset::Load()
     ByteBuffer fileData;
     if (!ReadFileBytesShared(GetPath(), fileData))
     {
-        Logger::Log::Error("Failed to read NavGrid file: {}", GetPath().string());
+        Logger::Log::Error("Failed to read NavGrid file: {}", PathToNativeUtf8(GetPath()));
         SetState(AssetState::Failed);
         return false;
     }
@@ -233,43 +232,34 @@ bool NavGridAsset::SaveToFile(const std::filesystem::path& path,
         std::filesystem::create_directories(parentDir, ec);
     }
 
-    // The stream gives no error code; the C runtime sets errno when the open or the write fails.
-    errno = 0;
-    std::ofstream file(path, std::ios::binary);
-    if (!file.is_open())
-    {
-        reason = FileSystem::StreamFailureReason("the file could not be opened for writing");
-        return false;
-    }
+    // The whole grid is made in memory first, and a new file takes the place of the old one, so a write that fails
+    // keeps the old grid whole.
+    std::string bytes;
+    bytes.reserve(kHeaderSize + static_cast<size_t>(cellCount) * (sizeof(float32) + 1));
 
     // Header
-    file.write(kMagic, 4);
-    WriteField(file, kVersion);
-    WriteField(file, static_cast<uint8>(settings.Type));
-    WriteField(file, settings.CellSize);
-    WriteField(file, settings.Origin.X);
-    WriteField(file, settings.Origin.Y);
-    WriteField(file, settings.Origin.Z);
-    WriteField(file, settings.Width);
-    WriteField(file, settings.Depth);
-    WriteField(file, settings.MaxSlope);
-    WriteField(file, settings.MaxStepHeight);
+    bytes.append(kMagic, 4);
+    WriteField(bytes, kVersion);
+    WriteField(bytes, static_cast<uint8>(settings.Type));
+    WriteField(bytes, settings.CellSize);
+    WriteField(bytes, settings.Origin.X);
+    WriteField(bytes, settings.Origin.Y);
+    WriteField(bytes, settings.Origin.Z);
+    WriteField(bytes, settings.Width);
+    WriteField(bytes, settings.Depth);
+    WriteField(bytes, settings.MaxSlope);
+    WriteField(bytes, settings.MaxStepHeight);
 
     // Costs array
-    file.write(reinterpret_cast<const char*>(costs),
-               static_cast<std::streamsize>(cellCount) * sizeof(float32));
+    bytes.append(reinterpret_cast<const char*>(costs), static_cast<size_t>(cellCount) * sizeof(float32));
 
     // Blocked array
-    file.write(reinterpret_cast<const char*>(blocked),
-               static_cast<std::streamsize>(cellCount));
+    bytes.append(reinterpret_cast<const char*>(blocked), cellCount);
 
-    if (!file.good())
-    {
-        reason = FileSystem::StreamFailureReason("the file could not be written whole");
+    if (!FileSystem::ReplaceFileContents(path, bytes, &reason))
         return false;
-    }
 
-    Logger::Log::Info("NavGrid saved: {} ({}x{})", path.string(), settings.Width, settings.Depth);
+    Logger::Log::Info("NavGrid saved: {} ({}x{})", PathToNativeUtf8(path), settings.Width, settings.Depth);
     return true;
 }
 

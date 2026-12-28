@@ -7,21 +7,18 @@
 namespace GameEngine {
 namespace Rendering {
 
-/// The atmosphere the sky LUTs bake on the flat scene's planet, as the ground-level evaluators below
-/// take it. Its scattering parameters are fixed (SkyRenderNode's FillAtmosphereFromSettings also
-/// sets the planet's sphere and the ground, horizon and below-horizon fields).
-const AtmosphereParametersGPU& ScatteringAtmosphere();
+/// The atmosphere the sky LUTs bake on the flat scene's planet for `aerosol`, as the ground-level
+/// evaluators below take it. Callers with no authored aerosol pass `SkyAerosol::CrispDay()`.
+AtmosphereParametersGPU ScatteringAtmosphere(const SkyAerosol& aerosol);
 
 /// Colour of the primary celestial source as it reaches the GROUND: `colorAboveAtmosphere`
 /// attenuated by the extra air mass its light travels through at elevation `sourceUpDot` (the
 /// zenith cosine of the direction toward the source: 1 = overhead, 0 = on the horizon, < 0 = below
 /// it, where the path runs through the planet and the result falls to ~0).
 ///
-/// Relative to the ZENITH path, so an overhead source comes through unchanged. A directional
-/// light's authored illuminance is already a ground value (see SkySourceIlluminanceScale, which lifts
-/// it to top-of-atmosphere for the sky's source term), so applying the overhead extinction to it a
-/// second time would dim every scene's key light at noon. What time of day changes is the extra
-/// air mass, and that is what this returns.
+/// Relative to the Crisp day (SkyAerosol::CrispDay()) zenith path: an overhead source on a Crisp
+/// day comes through unchanged, hazier presets dim and warm it, cleaner air transmits more, and
+/// lower elevations add slant-path extinction on top.
 ///
 /// The extinction is the optical-depth integral `sky_transmittance_lut.comp` bakes — same
 /// Rayleigh/Mie densities, Mie absorption and ozone, same 512-step midpoint quadrature — evaluated on the CPU at the planet
@@ -48,15 +45,10 @@ ColorLinear EvaluateGroundLevelSunColor(const AtmosphereParametersGPU& atmospher
                                         const ColorLinear& colorAboveAtmosphere,
                                         float sourceUpDot);
 
-/// The factor that lifts a directional light's authored illuminance to the top-of-atmosphere
-/// irradiance the sky's scattering source term takes. The authored value is the GROUND illuminance
-/// of an overhead source (EvaluateGroundLevelSunColor is relative to the zenith path for that
-/// reason), so above the atmosphere it is that value over the zenith transmittance: the reciprocal
-/// of the Rec.709 luminance of the zenith transmittance, the same optical-depth integral
-/// `sky_transmittance_lut.comp` bakes. A white source of the lifted irradiance then delivers the
-/// light's illuminance through an overhead sky, in luminance. About 1.21 for the shipped Earth
-/// atmosphere on a crisp clear day, which transmits (0.881, 0.823, 0.704) at the zenith.
-float SkySourceIlluminanceScale(const AtmosphereParametersGPU& atmosphere);
+/// The factor that lifts an authored Crisp-day ground illuminance to the sky's top-of-atmosphere
+/// irradiance: the reciprocal of the Rec.709 luminance of Crisp day's zenith transmittance from
+/// the same optical-depth integral `sky_transmittance_lut.comp` bakes (about 1.21).
+float SkySourceIlluminanceScale();
 
 /// The two celestial bodies' ground-level colours, each extinguished at its OWN elevation, and how
 /// far the primary light has handed over from the sun to the moon. Evaluated once per frame (each

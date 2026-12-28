@@ -385,7 +385,7 @@ TEST(IblShaderContract, SurfaceReflectionTakesTheEnvironmentSourcesAndIsReplacea
         << "the surface's own reflection weight must multiply the same environment radiance as the "
            "standard lobe";
     const std::size_t ddgi = body.find("pref=GE_DDGICompositeReflection(");
-    const std::size_t parallax = body.find("vec3prefDir=GE_LocalReflectionDirection(positionRel,R);");
+    const std::size_t parallax = body.find("vec3prefDir=GE_LocalReflectionDirection(positionRel,skyR);");
     ASSERT_NE(parallax, std::string::npos);
     if (lobe != std::string::npos)
     {
@@ -688,7 +688,7 @@ TEST(IblShaderContract, TheWaterShadingTakesTheSkyLightAtTheShadedPoint)
     const std::string shading = StripWhitespace(LoadShaderWithoutComments("Water/water_shading.glsl"));
     ASSERT_FALSE(shading.empty()) << "Water/water_shading.glsl not found via GE_RENDERER_REPO_ROOT";
     EXPECT_NE(shading.find("returnWaterBlendIblAmbient(fallbackAmbient,GE_SkyLightIrradiance(GE_SkyLightAt(positionWS),"
-                           "normalDir,0.0),Env.iblIntensity);"),
+                           "normalDir,0.0),Env.iblUp.w);"),
               std::string::npos)
         << "the water's ambient must read the sky light at its point";
     EXPECT_NE(shading.find("vec3skyAmbient=WaterApplyIblAmbient(inputs.FallbackAmbient,sIn.positionWS,NmacroTop);"),
@@ -699,16 +699,17 @@ TEST(IblShaderContract, TheWaterShadingTakesTheSkyLightAtTheShadedPoint)
     const std::string sea = LoadShaderWithoutComments("Ocean/ocean_surface.glsl");
     ASSERT_FALSE(sea.empty());
     EXPECT_EQ(sea.find("GE_SkyLight"), std::string::npos) << "a second sky light read in the sea's source";
-    // GE_SkyLightIrradiance applies the IBL intensity, so the blend takes the irradiance as it is.
+    // GE_SkyLightIrradiance applies the IBL intensity, so the blend takes the irradiance as it is, by a share that
+    // says only whether an environment source has content.
     const std::string optics = StripWhitespace(LoadShaderWithoutComments("Water/water_optics.glsl"));
     ASSERT_FALSE(optics.empty()) << "Water/water_optics.glsl not found via GE_RENDERER_REPO_ROOT";
-    EXPECT_NE(optics.find("returnmix(fallbackAmbient,scaledIrradiance,clamp(iblIntensity,0.0,1.0));"),
+    EXPECT_NE(optics.find("returnmix(fallbackAmbient,scaledIrradiance,environmentShare);"),
               std::string::npos)
         << "the water's ambient must apply the IBL intensity once";
     const std::string spray = StripWhitespace(LoadShaderWithoutComments("Ocean/ocean_spray_gpu_sim.comp"));
     ASSERT_FALSE(spray.empty()) << "Ocean/ocean_spray_gpu_sim.comp not found via GE_RENDERER_REPO_ROOT";
     EXPECT_NE(spray.find("ambient=WaterBlendIblAmbient(ambient,GE_SkyLightIrradiance(GE_SkyLightAt(world),"
-                         "vec3(0.0,1.0,0.0),0.0),Env.iblIntensity);"),
+                         "vec3(0.0,1.0,0.0),0.0),Env.iblUp.w);"),
               std::string::npos)
         << "the spray's ambient must apply the IBL intensity once";
 }

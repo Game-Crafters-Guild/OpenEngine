@@ -6,6 +6,7 @@
 #include "BindingRules.h"
 #include "CSharpBindingEmitter.h"
 #include "CommentStripper.h"
+#include "ComponentChecks.h"
 #include "ComponentMirror.h"
 #include "ComponentMirrorCSharpEmitter.h"
 #include "ComponentMirrorLayoutEmitter.h"
@@ -13,7 +14,7 @@
 #include "DtsEmitter.h"
 #include "EnumScanner.h"
 #include "FieldKindResolver.h"
-#include "IncludeGraph.h"
+#include "IncludedEnums.h"
 #include "JsonEmitter.h"
 #include "Lexical.h"
 #include "MarkerAttachment.h"
@@ -24,11 +25,14 @@
 #include "ScopeLookup.h"
 #include "SourceFiles.h"
 #include "StructParser.h"
+#include "SystemChecks.h"
 #include "TypeAliasScanner.h"
+#include "TypeHierarchy.h"
 #include "WebComponentModel.h"
 
 #include "Types/FlatMap.h"
 #include "Types/FlatSet.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <algorithm>
@@ -47,11 +51,6 @@ namespace fs = std::filesystem;
 
 constexpr std::string_view kComponentNamespace = "GameEngine::Components";
 
-// CRTP base for per-entity systems (ECS::EntitySystem<Self>). Its derivation of SystemBase is
-// invisible to the scanner (it only sees the direct base), so it is matched by name alongside
-// the configured --detect-system-base.
-constexpr std::string_view kEntitySystemBase = "EntitySystem";
-
 struct SkippedStruct
 {
     std::string Name;
@@ -68,11 +67,17 @@ bool IsHeaderExtension(const std::string& ext)
            EqualsIgnoreCase(ext, ".hh");
 }
 
-// Non-header C++ translation units. A macro-free component here can't be reflected (the
-// generated TU #includes by header path), so it is diagnosed, not registered.
-bool IsNonHeaderCppSource(const std::string& ext)
+bool IsTranslationUnit(const std::string& ext)
 {
     return EqualsIgnoreCase(ext, ".cpp") || EqualsIgnoreCase(ext, ".cc") || EqualsIgnoreCase(ext, ".cxx");
+}
+
+// The files of a module beside its headers that hold C++: its translation units and the sources that a header includes. The
+// scan reads no component or system from them, because the generated unit includes headers by path; the checks report one.
+bool IsCppSource(const std::string& ext)
+{
+    return IsTranslationUnit(ext) || EqualsIgnoreCase(ext, ".inl") || EqualsIgnoreCase(ext, ".ipp") ||
+           EqualsIgnoreCase(ext, ".tpp") || EqualsIgnoreCase(ext, ".inc");
 }
 
 // Locate "Engine/Include" by walking up from the scanned directory so include paths can be
@@ -105,17 +110,6 @@ fs::path FindIncludeRoot(const fs::path& scanDir)
 std::string ToIncludePath(const fs::path& header, const fs::path& includeRoot)
 {
     return Utf8(FullPath(header).lexically_relative(includeRoot));
-}
-
-// Two enum declarations are the same if their enumerators match in order, name, and value.
-bool SameMembers(const EnumDecl& a, const EnumDecl& b)
-{
-    if (a.Members.size() != b.Members.size())
-        return false;
-    for (std::size_t i = 0; i < a.Members.size(); ++i)
-        if (a.Members[i].Name != b.Members[i].Name || a.Members[i].Value != b.Members[i].Value)
-            return false;
-    return true;
 }
 
 // True if every std:: token in the type is a known POD fixed-width / byte / size alias; a
@@ -162,64 +156,58 @@ bool IsAssetRefType(std::string_view type)
     return ApiKindResolver::NamesQualified(TrimAnyOfView(type.substr(0, open), Lexical::kWhiteSpace), "GameEngine::Components::AssetRef");
 }
 
-// Decide whether a struct should be skipped: nullopt to reflect it, or the reason to skip it.
-// No field-count cap: the emitted cap-free BEGIN/FIELD/END form has no argument limit. A struct
-// with no fields is reflected only as a tag (`tag`, the struct carries // @ge-tag).
-std::optional<std::string> EvaluateSkip(const ParsedStruct& s, bool tag)
+// Why a struct is no component, and what its author can do. Reason follows "because" in a message.
+struct Refusal
 {
-    // Only ASCII names are reflected: the generated registration code (which MSVC reads in the
-    // system code page unless built with /utf-8), the scene files' type keys and the web types
-    // are not verified to carry any other.
-    if (!IsAscii(s.Name))
-        return "its name is not ASCII; rename it with ASCII letters, digits and underscores";
+    std::string Reason;
+    std::string Fix;
+};
+
+// What `s` has that keeps a component from being reflected, as a Refusal whose Reason follows "it has", or nullopt.
+std::optional<Refusal> FindRefusedMember(const ParsedStruct& s)
+{
     if (s.HasVirtual)
-        return "has a virtual member (non-POD)";
+        return Refusal{"a virtual function", "remove the word `virtual`."};
     if (s.UnexpandedMacro)
-        return "body uses unexpanded field-injection macro '" + *s.UnexpandedMacro +
-               "' (fields not visible without the preprocessor)";
-    if (s.Fields.empty() && !tag)
-        return "0 extractable fields";
+        return Refusal{"the word '" + *s.UnexpandedMacro + "' in capitals, which can be a macro that declares fields",
+                       "write the fields without the macro, or give the type a name with small letters, or register the component with "
+                       "GE_REGISTER_COMPONENT and list the fields that a scene saves."};
+    // GE_REGISTER_COMPONENT takes only a struct that is copied as bytes (ECS::Component), also when its list leaves the field out.
+    constexpr const char* kPointerFix = "register the component with GE_REGISTER_COMPONENT and leave the field out of its list, or remove "
+                                        "the field. A component that no scene saves needs no ECS::ComponentBase.";
+    constexpr const char* kReferenceFix = "remove the field, or use an ECS::EntityHandle to refer to an entity. A component is copied as "
+                                          "bytes, so it cannot have a reference.";
+    constexpr const char* kTemplateFix = "use a type that is copied as bytes, such as `char Text[64]` for a text or `int Items[8]` for a "
+                                         "list. For plain data such as std::array, register the component with GE_REGISTER_COMPONENT and "
+                                         "leave the field out of its list.";
 
     for (const FieldDecl& f : s.Fields)
     {
         const std::string& t = f.Type;
         const std::string trimmed(TrimAnyOfView(t, Lexical::kWhiteSpace));
-        if (t.find('*') != std::string::npos)
-            return "field '" + f.Name + "' type '" + trimmed + "' contains a pointer (*)";
-        if (t.find('&') != std::string::npos)
-            return "field '" + f.Name + "' type '" + trimmed + "' contains a reference (&)";
+        const std::string field = "the field '" + f.Name + "', which is ";
+        // As in ExtractPointerRefMarkers, a '*' in template arguments makes no pointer of the field.
+        const std::string_view afterArguments = std::string_view(t).substr(t.rfind('>') + 1);
+        if (afterArguments.find('*') != std::string_view::npos)
+            return Refusal{field + "a pointer", kPointerFix};
+        if (afterArguments.find('&') != std::string_view::npos)
+            return Refusal{field + "a reference", kReferenceFix};
         if (t.find('<') != std::string::npos && !IsAssetRefType(trimmed))
-            return "field '" + f.Name + "' type '" + trimmed + "' is templated (<...>)";
+            return Refusal{field + "a template", kTemplateFix};
         // std:: is conservative against non-POD containers (std::vector, std::string,
         // std::unique_ptr, ...). Plain fixed-width integer/byte aliases (std::int32_t,
         // std::uint64_t, std::size_t, std::byte) are POD and reflect fine, so allow them.
         if (t.find("std::") != std::string::npos && !IsPodStdAlias(t))
-            return "field '" + f.Name + "' type '" + trimmed + "' uses std:: (likely non-POD container)";
+            return Refusal{field + "a type of the standard library", kTemplateFix};
     }
     return std::nullopt;
-}
-
-// The text of a value marker, or nullopt when the marker is absent or its text is blank.
-std::optional<std::string> NonBlank(std::optional<std::string> text)
-{
-    if (text && TrimAnyOfView(*text, Lexical::kWhiteSpace).empty())
-        return std::nullopt;
-    return text;
-}
-
-// Attach each enumerator's "// @ge-label Text": on the enumerator's own line or in the comment
-// run above it, the rules a field's markers follow.
-void ReadEnumLabels(EnumDecl& decl, const std::vector<std::string>& lines, const FlatMap<int, std::string>& labels)
-{
-    for (EnumMember& member : decl.Members)
-        member.Label = NonBlank(MarkerAttachment::FieldValueMarkerAttached(lines, member.Line, member.Line, labels));
 }
 
 // Read one field's markers: "// @ge-hidden", "// @ge-readonly", a field-level
 // "// [DoNotSerialize]" (FieldFlags::Transient), "// @ge-tooltip Text", "// @ge-label Text" and
 // "// @ge-range Min [Max]". MarkerAttachment decides which line belongs to which field. A hidden
 // field has no inspector row, so its label is ignored with a warning.
-ReflectedField ReadField(const fs::path& header, const std::vector<std::string>& lines, const FieldDecl& field,
+ReflectedField ReadField(const std::string& file, const std::vector<std::string>& lines, const FieldDecl& field,
                          const MarkerLines& markers, std::ostream& err)
 {
     ReflectedField result;
@@ -229,11 +217,11 @@ ReflectedField ReadField(const fs::path& header, const std::vector<std::string>&
     result.Hidden = MarkerAttachment::FieldMarkerAttached(lines, field.DeclLine, field.EndLine, markers.Hidden);
     result.ReadOnly = MarkerAttachment::FieldMarkerAttached(lines, field.DeclLine, field.EndLine, markers.ReadOnly);
     result.Transient = MarkerAttachment::FieldMarkerAttached(lines, field.DeclLine, field.EndLine, markers.DoNotSerialize);
-    result.Tooltip = NonBlank(MarkerAttachment::FieldValueMarkerAttached(lines, field.DeclLine, field.EndLine, markers.Tooltips));
-    result.Label = NonBlank(MarkerAttachment::FieldValueMarkerAttached(lines, field.DeclLine, field.EndLine, markers.Labels));
+    result.Tooltip = MarkerAttachment::NonBlank(MarkerAttachment::FieldValueMarkerAttached(lines, field.DeclLine, field.EndLine, markers.Tooltips));
+    result.Label = MarkerAttachment::NonBlank(MarkerAttachment::FieldValueMarkerAttached(lines, field.DeclLine, field.EndLine, markers.Labels));
     if (result.Label && result.Hidden)
     {
-        err << "warning: " << Utf8(header) << ":" << field.DeclLine << ": field '" << field.Name
+        err << "warning: " << file << ":" << field.DeclLine << ": field '" << field.Name
             << "' is @ge-hidden and has no inspector row, so its @ge-label is ignored. Fix: remove one of the two markers.\n";
         result.Label.reset();
     }
@@ -282,28 +270,6 @@ const char* OmissionAdvice(WebOmissionReason reason)
                "An enum must be declared in a scanned header or in a header one includes from an include root "
                "(--enum-include-root); a platform-sized integer (long, "
                "size_t) should be a fixed-width type; a struct needs a FieldTypeTraits specialization.";
-    }
-}
-
-void ReportWarnings(const fs::path& header, const std::vector<SourceWarning>& warnings, std::ostream& err)
-{
-    for (const SourceWarning& warning : warnings)
-        err << "warning: " << Utf8(header) << ":" << warning.Line << ": " << warning.Message << "\n";
-}
-
-// A macro the scanner cannot expand that declares a `: <baseName>` struct: the component it
-// declares is never registered, so the macro is named with the fix.
-void ReportComponentMacros(const fs::path& header, const std::vector<MacroDefinition>& macros, std::string_view baseName,
-                           std::ostream& err)
-{
-    for (const MacroDefinition& macro : macros)
-    {
-        if (InheritingStructNames(macro.Body, baseName).empty())
-            continue;
-        err << "warning: " << Utf8(header) << ":" << macro.Line << ": macro '" << macro.Name
-            << "' declares a struct inheriting " << baseName
-            << ", and the scanner does not expand macros, so it registers no component the macro declares; declare "
-               "the struct directly in the header, or register it with GE_REGISTER_COMPONENT.\n";
     }
 }
 
@@ -371,7 +337,19 @@ struct ComponentCollection
     std::vector<ComponentHeader> Headers;
     std::vector<ReflectedStruct> Reflected;
     std::vector<ReflectedSystem> Systems;
+    // Every header in scan order, then the source files of a module that the checks read. A component scan moves the
+    // text of a header to Headers.
+    std::vector<ModuleFile> ModuleFiles;
+    // The files for the dependency file: each one that the scan read and that is not in the list of the build. The build knows
+    // the files of the list, and a header of it can be here too.
+    FlatSet<fs::path> Inputs;
     std::vector<SkippedStruct> Skipped;
+    // A component of a module that is not registered. The scan then writes nothing.
+    bool HasErrors = false;
+    // The components of a user module that its own GE_REGISTER_ macros register.
+    ComponentChecks::MacroRegistrations MacroRegistrations;
+    // The components of a user module that have no fields and no // @ge-tag.
+    std::vector<ComponentChecks::EmptyComponent> EmptyComponents;
     FlatSet<std::string> HeadersWithComponents;
     FlatSet<std::string> HeadersWithSystems;
     // De-dupe structs reflected from more than one root (by fully-qualified name).
@@ -385,6 +363,9 @@ struct ComponentCollection
     // of such a type with no reflected kind is Unknown in the registry too (WebOmissionReason).
     FlatSet<std::string> KnownStructs;
     FlatSet<std::string> AmbiguousAliases;
+    // The types of a user module's headers, and in a system scan the names of the types that another one inherits.
+    TypeHierarchy Types;
+    FlatSet<std::string> Bases;
     // The fields of every component struct, reflected or skipped: MarkElementStructs finds the
     // reflected structs they hold.
     std::vector<ComponentFieldType> FieldTypes;
@@ -407,11 +388,76 @@ void MarkElementStructs(ComponentCollection& collection)
     }
 }
 
-// Scans every root's headers into `result`: components (engine mode, or inheriting
-// `detectBase`) or systems (`systemBase`). False, with the error written, when a root is not a
-// directory.
-bool CollectComponents(const std::vector<fs::path>& inDirs, const std::optional<std::string>& detectBase,
-                       const std::optional<std::string>& systemBase, ComponentCollection& result, std::ostream& err)
+// A detected system with its checks. A base of the module's own that is a system gives its hooks and constants to each system
+// that inherits it.
+ReflectedSystem ReadSystem(const ComponentCollection& module, std::size_t source, const std::string& includePath,
+                           const ParsedStruct& s, std::string_view systemBase)
+{
+    ReflectedSystem system;
+    system.Name = s.Name;
+    system.Namespace = s.Namespace;
+    system.Header = includePath;
+    system.File = module.ModuleFiles[source].Path;
+    system.Line = s.DeclLine;
+    system.IsABase = module.Bases.Contains(QualifiedName(s.Namespace, s.Name));
+
+    const std::vector<SystemChecks::SystemPart> parts =
+        SystemChecks::FindParts(module.ModuleFiles, source, s, module.Types, systemBase);
+    for (const SystemChecks::SystemPart& part : parts)
+        SystemChecks::AddChecks(module.ModuleFiles[part.File], part, system);
+    SystemChecks::AddForEachChecks(module.ModuleFiles, parts, module.Types, system);
+    if (system.IsABase)
+        std::erase_if(system.Constants, [](const NamedConstant& constant) { return constant.Check->IsFineInABase; });
+    return system;
+}
+
+// Which files under the roots belong to the module's build.
+struct BuildFiles
+{
+    // The paths of a --build-file-list file. Without the list, the build holds every file.
+    std::optional<FlatSet<std::string>> List;
+    // The value of --skip-folder.
+    std::string SkippedFolder;
+    // The values of --enum-include-root and --enum-include-root-list.
+    std::vector<fs::path> IncludeFolders;
+
+    bool Contain(const fs::path& file, const fs::path& fullRoot) const
+    {
+        return !List || List->Contains(ToIncludePath(file, fullRoot));
+    }
+};
+
+// Adds the source files under each root to the module's files: the checks look there for a type that no scan
+// registers and for a call of a function. A translation unit that the build does not compile is no part of the module.
+void ReadSourceFiles(const std::vector<fs::path>& inDirs, const BuildFiles& buildFiles, std::vector<ModuleFile>& files)
+{
+    for (const fs::path& inDir : inDirs)
+    {
+        const fs::path fullRoot = FullPath(inDir);
+        for (const fs::path& source : ListFiles(inDir, IsCppSource, buildFiles.SkippedFolder))
+        {
+            const bool isInBuild = buildFiles.Contain(source, fullRoot);
+            std::string raw;
+            if ((isInBuild || !IsTranslationUnit(Utf8(source.extension()))) && ReadText(source, raw))
+                files.push_back(ModuleFile{Utf8(source), false, CommentStripper::Strip(raw), {}, isInBuild});
+        }
+    }
+}
+
+// What a header's ModuleFile does not hold: the include path that the generated unit names, the raw lines, and the markers
+// in them (the comment stripper removes the markers from the text).
+struct HeaderLines
+{
+    std::string IncludePath;
+    std::vector<std::string> Lines;
+    MarkerLines Markers;
+    std::vector<SourceWarning> MarkerWarnings;
+};
+
+// Reads every header under each root into result.ModuleFiles, and its lines into `headers` at the same index. False, with
+// the error written, when a root is not a directory.
+bool ReadHeaders(const std::vector<fs::path>& inDirs, bool isUserModule, const BuildFiles& buildFiles,
+                 ComponentCollection& result, std::vector<HeaderLines>& headers, std::ostream& err)
 {
     for (const fs::path& inDir : inDirs)
     {
@@ -427,136 +473,372 @@ bool CollectComponents(const std::vector<fs::path>& inDirs, const std::optional<
         // on the generated DLL's include path, so emit includes relative to it ("Foo.h",
         // "Combat/Foo.h") — FindIncludeRoot's Engine/Components heuristic would otherwise pick
         // the parent of a SourceDir named "Components".
-        const fs::path includeRoot = detectBase ? FullPath(inDir) : FindIncludeRoot(inDir);
+        const fs::path fullRoot = FullPath(inDir);
+        const fs::path includeRoot = isUserModule ? fullRoot : FindIncludeRoot(inDir);
         result.IncludeRoots.push_back(includeRoot);
 
-        for (const fs::path& header : ListFiles(inDir, IsHeaderExtension))
+        for (const fs::path& path : ListFiles(inDir, IsHeaderExtension, buildFiles.SkippedFolder))
         {
             std::string raw;
-            if (!ReadText(header, raw))
+            if (!ReadText(path, raw))
             {
-                err << "Failed to read " << Utf8(header) << ": cannot open the file\n";
+                err << "Failed to read " << Utf8(path) << ": cannot open the file\n";
                 continue;
             }
-
-            StrippedSource stripped = CommentStripper::Strip(raw);
-            const std::string& cleaned = stripped.Text;
-            const std::vector<ParsedStruct> structs = StructParser::Parse(cleaned, stripped.Warnings);
-            ReportWarnings(header, stripped.Warnings, err);
-            if (detectBase)
-                ReportComponentMacros(header, stripped.Macros, *detectBase, err);
-            for (const ParsedStruct& parsed : structs)
-                result.KnownStructs.Insert(parsed.Name);
-
-            // Marker comments ("// @ge-no-add", "// @ge-editor-only", "// @ge-readonly",
-            // "// @ge-hidden", "// @ge-tooltip ...", "// @ge-label ...") are captured from the RAW
-            // text because the comment stripper has already removed them from `cleaned`.
-            std::vector<std::string> lines = SplitLines(raw);
-            std::vector<SourceWarning> markerWarnings;
-            const MarkerLines markers = MarkerScanner::Scan(lines, markerWarnings);
-            ReportWarnings(header, markerWarnings, err);
-
-            // Collect enum declarations for name-based serialization of enum fields (component
-            // modes only — a system isn't reflected). Last unique definition wins; a conflicting
-            // redefinition of the same simple name is flagged ambiguous.
-            if (!systemBase)
-            {
-                for (EnumDecl& ed : EnumScanner::Scan(cleaned))
-                {
-                    ReadEnumLabels(ed, lines, markers.Labels);
-                    if (const EnumDecl* existing = result.Enums.ByName.Find(ed.Name))
-                    {
-                        if (!SameMembers(*existing, ed))
-                            result.Enums.Ambiguous.Insert(ed.Name);
-                    }
-                    else
-                    {
-                        result.Enums.ByName.GetOrInsert(ed.Name) = std::move(ed);
-                    }
-                }
-
-                for (auto& [name, target] : TypeAliasScanner::Scan(cleaned))
-                {
-                    const std::string* existing = result.Aliases.Find(name);
-                    if (existing != nullptr && *existing != target)
-                        result.AmbiguousAliases.Insert(name);
-                    result.Aliases.InsertOrAssign(name, target);
-                }
-            }
-
-            const std::string includePath = ToIncludePath(header, includeRoot);
-            bool fileHadReflected = false;
-
-            for (const ParsedStruct& s : structs)
-            {
-                // System mode (--detect-system-base SystemBase): collect structs inheriting
-                // `: ... SystemBase` (global systems) OR `: ... EntitySystem<Self>` (per-entity
-                // systems — the CRTP base derives SystemBase, but the scanner only sees the
-                // direct base name, so match it explicitly). Both register identically: the
-                // generated UserSystemAdapter<T> ticks T::OnUpdate, which for a per-entity system
-                // is EntitySystem's inherited OnUpdate.
-                if (systemBase)
-                {
-                    if (!InheritsBase(s.Bases, *systemBase) && !InheritsBase(s.Bases, kEntitySystemBase))
-                        continue;
-                    if (!result.SeenQualified.Insert(QualifiedName(s.Namespace, s.Name)))
-                        continue; // already seen from an earlier root
-                    result.Systems.push_back(ReflectedSystem{s.Name, s.Namespace, includePath});
-                    result.HeadersWithSystems.Insert(includePath);
-                    continue;
-                }
-
-                // Engine mode (default): structs declared directly in GameEngine::Components.
-                // User mode (--detect-base ComponentBase): structs inheriting
-                // `: ... ComponentBase`, in any namespace.
-                const bool isComponent = detectBase ? InheritsBase(s.Bases, *detectBase) : s.Namespace == kComponentNamespace;
-                if (!isComponent)
-                    continue;
-                for (const FieldDecl& f : s.Fields)
-                    result.FieldTypes.push_back(ComponentFieldType{QualifiedName(s.Namespace, s.Name), f.Type});
-
-                if (std::optional<std::string> skipReason =
-                        EvaluateSkip(s, MarkerAttachment::StructMarkerAttached(lines, s.DeclLine, markers.Tag)))
-                {
-                    result.Skipped.push_back(SkippedStruct{s.Name, includePath, std::move(*skipReason)});
-                    continue;
-                }
-
-                if (!result.SeenQualified.Insert(QualifiedName(s.Namespace, s.Name)))
-                    continue; // already reflected from an earlier root
-
-                ReflectedStruct r;
-                r.Name = s.Name;
-                r.Namespace = s.Namespace;
-                r.Header = includePath;
-                r.NoAdd = MarkerAttachment::StructMarkerAttached(lines, s.DeclLine, markers.NoAdd);
-                r.DoNotSerialize = MarkerAttachment::StructMarkerAttached(lines, s.DeclLine, markers.DoNotSerialize);
-                r.EditorOnly = MarkerAttachment::StructMarkerAttached(lines, s.DeclLine, markers.EditorOnly);
-                const std::optional<int> internalLine = MarkerAttachment::StructMarkerLine(lines, s.DeclLine, markers.EngineInternal);
-                const std::optional<int> readOnlyLine = MarkerAttachment::StructMarkerLine(lines, s.DeclLine, markers.ReadOnly);
-                r.EngineInternal = internalLine.has_value();
-                r.ReadOnly = readOnlyLine.has_value();
-                if (const std::optional<int> writerLine = internalLine ? internalLine : readOnlyLine)
-                {
-                    const std::string* writer = markers.Writers.Find(*writerLine);
-                    if (!writer)
-                        throw std::out_of_range("the marker scan holds no writer for " + includePath + ":" + std::to_string(*writerLine));
-                    r.Writer = *writer;
-                }
-                r.Source = result.Headers.size();
-                r.Line = s.DeclLine;
-                for (const FieldDecl& f : s.Fields)
-                    r.Fields.push_back(ReadField(header, lines, f, markers, err));
-                result.Reflected.push_back(std::move(r));
-                fileHadReflected = true;
-            }
-
-            if (fileHadReflected)
-                result.HeadersWithComponents.Insert(includePath);
-            if (!systemBase)
-                result.Headers.push_back(ComponentHeader{Utf8(header), includePath, std::move(lines), std::move(stripped.Text)});
+            ModuleFile& file = result.ModuleFiles.emplace_back(
+                ModuleFile{Utf8(path), true, CommentStripper::Strip(raw), {}, buildFiles.Contain(path, fullRoot)});
+            file.Structs = StructParser::Parse(file.Source.Text, file.Source.Warnings);
+            HeaderLines& header = headers.emplace_back(HeaderLines{ToIncludePath(path, includeRoot), SplitLines(raw), {}, {}});
+            header.Markers = MarkerScanner::Scan(header.Lines, header.MarkerWarnings);
         }
     }
+    return true;
+}
+
+// Collects the enums, for the name tables of enum fields, and the `using` aliases. The first declaration of an enum
+// wins, and one that differs from it makes the simple name ambiguous.
+void CollectEnumsAndAliases(const ModuleFile& file, const HeaderLines& header, ComponentCollection& result)
+{
+    for (EnumDecl& ed : EnumScanner::Scan(file.Source.Text))
+    {
+        MarkerAttachment::ReadEnumLabels(ed, header.Lines, header.Markers.Labels);
+        if (const EnumDecl* existing = result.Enums.ByName.Find(ed.Name))
+        {
+            if (!SameMembers(*existing, ed))
+                result.Enums.Ambiguous.Insert(ed.Name);
+        }
+        else
+        {
+            result.Enums.ByName.GetOrInsert(ed.Name) = std::move(ed);
+        }
+    }
+
+    for (const TypeAlias& alias : TypeAliasScanner::Scan(file.Source.Text))
+    {
+        const std::string* existing = result.Aliases.Find(alias.Name);
+        if (existing != nullptr && *existing != alias.Target)
+            result.AmbiguousAliases.Insert(alias.Name);
+        result.Aliases.InsertOrAssign(alias.Name, alias.Target);
+    }
+}
+
+// Collects the structs that inherit SystemBase (global systems) or EntitySystem<Self> (per-entity systems: the CRTP base
+// derives SystemBase), also through a base of the module's own. Both register identically: the UserSystemAdapter<T> of a system
+// calls the hooks of T, which a per-entity system inherits from EntitySystem.
+void CollectSystems(std::size_t source, const std::string& includePath, std::string_view systemBase, ComponentCollection& result)
+{
+    for (const ParsedStruct& s : result.ModuleFiles[source].Structs)
+    {
+        if (!SystemChecks::IsSystem(result.Types.Of(s.Bases, s.Namespace), systemBase))
+            continue;
+        if (!result.SeenQualified.Insert(QualifiedName(s.Namespace, s.Name)))
+            continue; // already seen from an earlier root
+        result.Systems.push_back(ReadSystem(result, source, includePath, s, systemBase));
+        result.HeadersWithSystems.Insert(includePath);
+    }
+}
+
+// The struct that declares the fields of a component: the component, or a base of the module's own. Source is the index of
+// its header.
+struct FieldsOwner
+{
+    ParsedStruct Struct;
+    std::string CppName;
+    std::size_t Source = 0;
+};
+
+// The structs of the module that a component inherits.
+std::vector<FieldsOwner> OwnBases(const Ancestry& ancestry, const std::vector<ModuleFile>& files)
+{
+    std::vector<FieldsOwner> bases;
+    for (const ModuleType* type : ancestry.OwnTypes)
+        if (std::optional<ParsedStruct> parsed = StructParser::ParseType(files[type->File].Source.Text, type->Offset))
+            bases.push_back(FieldsOwner{std::move(*parsed), type->CppName, type->File});
+    return bases;
+}
+
+// Why the scan leaves the component out, or nullopt.
+std::optional<Refusal> EvaluateSkip(const ParsedStruct& s, const std::vector<FieldsOwner>& bases)
+{
+    // Only ASCII names are reflected: the generated registration code (which MSVC reads in the
+    // system code page unless built with /utf-8), the scene files' type keys and the web types
+    // are not verified to carry any other.
+    if (!IsAscii(s.Name))
+        return Refusal{"its name is not ASCII", "rename it with ASCII letters, digits and underscores."};
+    if (const std::optional<Refusal> member = FindRefusedMember(s))
+        return Refusal{"it has " + member->Reason, member->Fix};
+    for (const FieldsOwner& base : bases)
+        if (const std::optional<Refusal> member = FindRefusedMember(base.Struct))
+            return Refusal{"its base '" + base.CppName + "' has " + member->Reason, member->Fix};
+    return std::nullopt;
+}
+
+// Reports a component of a module that EvaluateSkip refuses. No scene would save it, so the build stops.
+void ReportRefusedComponent(const ModuleFile& file, const ParsedStruct& s, const Refusal& refusal, std::ostream& err)
+{
+    err << "error: " << file.Path << ":" << s.DeclLine << ": the component '" << QualifiedName(s.Namespace, s.Name)
+        << "' is not registered, because " << refusal.Reason << ". Fix: " << refusal.Fix << "\n";
+}
+
+// Reports each field of `component` that holds an address and has no // [DoNotSerialize]: a save and a page would leave
+// it out without a word. True when it wrote a message.
+bool ReportSavedAddresses(const std::string& file, const ReflectedStruct& component, std::ostream& err)
+{
+    bool found = false;
+    for (const ReflectedField& field : component.Fields)
+    {
+        if (field.Transient || !ApiKindResolver::NamesQualified(TrimAnyOfView(field.Type, Lexical::kWhiteSpace),
+                                                                "GameEngine::Memory::ProcessLifetimeText"))
+            continue;
+        found = true;
+        err << "error: " << file << ":" << field.Line << ": the field '" << field.Name << "' of the component '"
+            << QualifiedName(component.Namespace, component.Name)
+            << "' is an address that only this run of the engine can read, so no scene saves it. Fix: write // [DoNotSerialize] "
+               "above the field, or use a type that a scene saves, such as `char Text[64]`.\n";
+    }
+    return found;
+}
+
+// Reports a component whose fields are in more than one struct. The engine takes no such component (ECS::Component asks for
+// the standard layout), so its registration would not compile.
+void ReportFieldsInTwoStructs(const ModuleFile& file, const ParsedStruct& s, const std::vector<FieldsOwner>& owners, std::ostream& err)
+{
+    std::vector<std::string> names;
+    for (const FieldsOwner& owner : owners)
+        names.push_back("'" + owner.CppName + "'");
+    err << "warning: " << file.Path << ":" << s.DeclLine << ": the component '" << QualifiedName(s.Namespace, s.Name)
+        << "' is not registered, because " << Join(names, ", ", " and ")
+        << " each have fields, and a component has all its fields in one struct. Fix: move the fields to one of them, or make the "
+           "base a field of the component.\n";
+}
+
+// Reports a component with a base clause that no type with the standard layout has. True when it wrote a message.
+bool ReportBasesWithoutStandardLayout(const ModuleFile& file, const ParsedStruct& s, const std::vector<FieldsOwner>& bases,
+                                      const TypeHierarchy& types, std::string_view baseName, std::ostream& err)
+{
+    std::string reason;
+    std::string fix;
+    const auto isVirtual = [](const FieldsOwner& owner) { return Lexical::ContainsWord(owner.Struct.Bases, "virtual"); };
+    if (const auto base = std::find_if(bases.begin(), bases.end(), isVirtual);
+        base != bases.end() || Lexical::ContainsWord(s.Bases, "virtual"))
+    {
+        reason = base == bases.end() ? "it has a virtual base" : "its base '" + base->CppName + "' has a virtual base";
+        fix = "remove the word `virtual`";
+    }
+    else if (types.CountOf(baseName, s.Bases, s.Namespace) > 1)
+    {
+        reason = "it inherits ECS::" + std::string(baseName) + " more than once";
+        fix = "keep one of the bases, and make the other one a field of the component";
+    }
+    else
+    {
+        return false;
+    }
+    err << "warning: " << file.Path << ":" << s.DeclLine << ": the component '" << QualifiedName(s.Namespace, s.Name)
+        << "' is not registered, because " << reason << ", and the engine cannot read the fields of such a struct. Fix: " << fix
+        << ".\n";
+    return true;
+}
+
+// The lines of the members of a component and of its bases that the scanner cannot read.
+std::vector<SourcePlace> PlacesOfUnreadMembers(const std::vector<ModuleFile>& files, std::size_t source, const ParsedStruct& s,
+                                               const std::vector<FieldsOwner>& bases)
+{
+    std::vector<SourcePlace> places;
+    for (const int line : s.UnreadMembers)
+        places.push_back(SourcePlace{files[source].Path, line});
+    for (const FieldsOwner& base : bases)
+        for (const int line : base.Struct.UnreadMembers)
+            places.push_back(SourcePlace{files[base.Source].Path, line});
+    return places;
+}
+
+// A component with its fields and the markers of both. The struct markers are on the component itself.
+ReflectedStruct ReadComponent(const std::vector<ModuleFile>& files, const std::vector<HeaderLines>& headers, std::size_t source,
+                              const ParsedStruct& s, const FieldsOwner& owner, std::ostream& err)
+{
+    const HeaderLines& header = headers[source];
+    const std::vector<std::string>& lines = header.Lines;
+    const MarkerLines& markers = header.Markers;
+    ReflectedStruct r;
+    r.Name = s.Name;
+    r.Namespace = s.Namespace;
+    r.Header = header.IncludePath;
+    r.NoAdd = MarkerAttachment::StructMarkerAttached(lines, s.DeclLine, markers.NoAdd);
+    r.DoNotSerialize = MarkerAttachment::StructMarkerAttached(lines, s.DeclLine, markers.DoNotSerialize);
+    r.EditorOnly = MarkerAttachment::StructMarkerAttached(lines, s.DeclLine, markers.EditorOnly);
+    const std::optional<int> internalLine = MarkerAttachment::StructMarkerLine(lines, s.DeclLine, markers.EngineInternal);
+    const std::optional<int> readOnlyLine = MarkerAttachment::StructMarkerLine(lines, s.DeclLine, markers.ReadOnly);
+    r.EngineInternal = internalLine.has_value();
+    r.ReadOnly = readOnlyLine.has_value();
+    if (const std::optional<int> writerLine = internalLine ? internalLine : readOnlyLine)
+    {
+        const std::string* writer = markers.Writers.Find(*writerLine);
+        if (!writer)
+            throw std::out_of_range("the marker scan holds no writer for " + header.IncludePath + ":" + std::to_string(*writerLine));
+        r.Writer = *writer;
+    }
+    r.Source = source;
+    r.Line = s.DeclLine;
+    r.FieldsOwner = owner.CppName;
+    r.FieldsSource = owner.Source;
+    for (const FieldDecl& f : owner.Struct.Fields)
+        r.Fields.push_back(ReadField(files[owner.Source].Path, headers[owner.Source].Lines, f, headers[owner.Source].Markers, err));
+    return r;
+}
+
+// Collects the components: in engine mode the structs declared directly in GameEngine::Components, in user mode the
+// structs that inherit `detectBase`, in any namespace, also through a base of the module's own.
+void CollectComponents(const std::vector<HeaderLines>& headers, std::size_t source, const std::optional<std::string>& detectBase,
+                       ComponentCollection& result, std::ostream& err)
+{
+    const ModuleFile& file = result.ModuleFiles[source];
+    const HeaderLines& header = headers[source];
+    for (const ParsedStruct& s : file.Structs)
+    {
+        const Ancestry ancestry = result.Types.Of(s.Bases, s.Namespace);
+        const bool isComponent = detectBase ? ancestry.Has(*detectBase) : s.Namespace == kComponentNamespace;
+        if (!isComponent)
+        {
+            if (detectBase)
+                ComponentChecks::ReportMarkerOffAComponent(file, header.Lines, s, header.Markers, ancestry, *detectBase, err);
+            continue;
+        }
+
+        const std::string name = QualifiedName(s.Namespace, s.Name);
+        const std::vector<FieldsOwner> bases = OwnBases(ancestry, result.ModuleFiles);
+        std::vector<FieldsOwner> owners = bases;
+        owners.insert(owners.begin(), FieldsOwner{s, name, source});
+        std::erase_if(owners, [](const FieldsOwner& owner) { return owner.Struct.Fields.empty(); });
+        for (const FieldsOwner& owner : owners)
+            for (const FieldDecl& f : owner.Struct.Fields)
+                result.FieldTypes.push_back(ComponentFieldType{owner.CppName, f.Type});
+
+        if (detectBase && ReportBasesWithoutStandardLayout(file, s, bases, result.Types, *detectBase, err))
+            continue;
+        // A second registration would define the reflection of the component twice. The generated unit includes a header with
+        // the macro, so the component is registered also when no other file of the build includes that header.
+        const ComponentChecks::MacroPlace* macro = ComponentChecks::FindMacro(result.MacroRegistrations, file, name);
+        if (macro != nullptr && result.ModuleFiles[macro->File].IsInBuild)
+        {
+            if (result.ModuleFiles[macro->File].IsHeader)
+                result.HeadersWithComponents.Insert(headers[macro->File].IncludePath);
+            continue;
+        }
+
+        const std::optional<Refusal> refusal = EvaluateSkip(s, bases);
+        if (refusal && detectBase)
+        {
+            ReportRefusedComponent(file, s, *refusal, err);
+            result.HasErrors = true;
+            continue;
+        }
+        std::vector<SourcePlace> checkedAt = PlacesOfUnreadMembers(result.ModuleFiles, source, s, bases);
+        const bool isEmpty = owners.empty() && checkedAt.empty() &&
+                             !MarkerAttachment::StructMarkerAttached(header.Lines, s.DeclLine, header.Markers.Tag);
+        if (isEmpty && detectBase)
+        {
+            result.EmptyComponents.push_back(ComponentChecks::EmptyComponent{source, name, s.DeclLine});
+            continue;
+        }
+        if (refusal || isEmpty)
+        {
+            result.Skipped.push_back(SkippedStruct{s.Name, header.IncludePath, refusal ? refusal->Reason : "0 extractable fields"});
+            continue;
+        }
+        if (owners.size() > 1)
+        {
+            ReportFieldsInTwoStructs(file, s, owners, err);
+            continue;
+        }
+
+        if (!result.SeenQualified.Insert(name))
+            continue; // already reflected from an earlier root
+        if (macro != nullptr)
+            ComponentChecks::ReportMacroOutsideTheBuild(result.ModuleFiles[macro->File], macro->Line, name, err);
+        result.Reflected.push_back(
+            ReadComponent(result.ModuleFiles, headers, source, s, owners.empty() ? FieldsOwner{s, name, source} : owners.front(), err));
+        if (checkedAt.empty())
+            checkedAt.push_back(SourcePlace{file.Path, s.DeclLine});
+        result.Reflected.back().CheckedAt = std::move(checkedAt);
+        if (ReportSavedAddresses(result.ModuleFiles[result.Reflected.back().FieldsSource].Path, result.Reflected.back(), err))
+            result.HasErrors = true;
+        result.HeadersWithComponents.Insert(header.IncludePath);
+    }
+}
+
+// The include folders of the build inside the module, in search order. No header outside the module includes one of its files, so
+// the walk need not read the headers of the engine.
+std::vector<fs::path> OwnIncludeFolders(const std::vector<fs::path>& moduleRoots, const std::vector<fs::path>& includeFolders)
+{
+    std::vector<fs::path> own = moduleRoots;
+    for (const fs::path& folder : includeFolders)
+        if (std::any_of(moduleRoots.begin(), moduleRoots.end(), [&folder](const fs::path& root) {
+                return !RelativePathUnderRoot(FullPath(folder), FullPath(root)).empty();
+            }))
+            own.push_back(folder);
+    return own;
+}
+
+// Scans every root's headers into `result`: components (engine mode, or inheriting
+// `detectBase`) or systems (`systemBase`). False, with the error written, when a root is not a
+// directory.
+bool CollectModule(const std::vector<fs::path>& inDirs, const std::optional<std::string>& detectBase,
+                   const std::optional<std::string>& systemBase, const BuildFiles& buildFiles,
+                   ComponentCollection& result, std::ostream& err)
+{
+    std::vector<HeaderLines> headers;
+    if (!ReadHeaders(inDirs, detectBase.has_value(), buildFiles, result, headers, err))
+        return false;
+
+    if (detectBase || systemBase)
+    {
+        result.Types = TypeHierarchy({detectBase ? *detectBase : *systemBase, std::string(kSystemBase),
+                                      std::string(kEntitySystemBase)});
+        for (std::size_t i = 0; i < headers.size(); ++i)
+            result.Types.Add(i, result.ModuleFiles[i].Source.Text);
+        ReadSourceFiles(inDirs, buildFiles, result.ModuleFiles);
+        for (const ModuleFile& file : result.ModuleFiles)
+            if (!file.IsInBuild)
+                result.Inputs.Insert(FullPath(PathFromUtf8(file.Path)));
+    }
+    if (detectBase)
+    {
+        for (const fs::path& header : ComponentChecks::FindIncludedHeaders(
+                 result.ModuleFiles, OwnIncludeFolders(result.IncludeRoots, buildFiles.IncludeFolders)))
+            result.Inputs.Insert(header);
+        result.MacroRegistrations = ComponentChecks::FindMacroRegistrations(result.ModuleFiles, result.Types);
+    }
+    if (systemBase)
+        result.Bases = FindInheritedTypes(result.Types, result.ModuleFiles);
+
+    for (std::size_t i = 0; i < headers.size(); ++i)
+    {
+        const ModuleFile& file = result.ModuleFiles[i];
+        if (systemBase)
+        {
+            CollectSystems(i, headers[i].IncludePath, *systemBase, result);
+            continue;
+        }
+
+        // A module's build runs a component scan and a system scan over the same headers. The component scan
+        // reports what both read, so each mistake is reported once.
+        ReportWarnings(file.Path, file.Source.Warnings, err);
+        if (detectBase)
+            ComponentChecks::ReportComponentMacros(file, result.Types, *detectBase, err);
+        for (const ParsedStruct& parsed : file.Structs)
+            result.KnownStructs.Insert(parsed.Name);
+        ReportWarnings(file.Path, headers[i].MarkerWarnings, err);
+        CollectEnumsAndAliases(file, headers[i], result);
+        CollectComponents(headers, i, detectBase, result, err);
+    }
+    if (detectBase)
+        ComponentChecks::ReportUnregisteredComponents(result.ModuleFiles, result.Types, result.MacroRegistrations,
+                                                      result.EmptyComponents, *detectBase, err);
+    if (!systemBase)
+        for (std::size_t i = 0; i < headers.size(); ++i)
+            result.Headers.push_back(ComponentHeader{result.ModuleFiles[i].Path, headers[i].IncludePath, std::move(headers[i].Lines),
+                                                     std::move(result.ModuleFiles[i].Source.Text)});
     MarkElementStructs(result);
     return true;
 }
@@ -570,141 +852,60 @@ bool NeedsIncludedEnum(const ComponentCollection& collection, const ReflectedFie
            !collection.Enums.Ambiguous.Contains(resolved.TypeName);
 }
 
-// An enum a field names, found in a header a component header includes.
-struct IncludedEnum
+std::vector<UnresolvedFields> FieldsThatNeedAnIncludedEnum(ComponentCollection& collection)
 {
-    ScopedEnumDecl Scoped;
-    const IncludedHeader* Header = nullptr;
-};
-
-// "Power/Modes.h:2 (GameEngine::Power::Mode)".
-std::string DescribeIncludedEnum(const IncludedEnum& found)
-{
-    return found.Header->IncludePath + ":" + std::to_string(found.Scoped.Decl.DeclLine) + " (" + found.Scoped.CppName + ")";
+    std::vector<UnresolvedFields> unresolved;
+    for (ReflectedStruct& component : collection.Reflected)
+    {
+        std::vector<ReflectedField*> fields;
+        for (ReflectedField& field : component.Fields)
+            if (NeedsIncludedEnum(collection, field))
+                fields.push_back(&field);
+        if (!fields.empty())
+            unresolved.push_back(UnresolvedFields{&component, std::move(fields)});
+    }
+    return unresolved;
 }
 
-// Adds to the enum table each enum a reflected field names that no scanned header declares: the
-// name is looked up from the component's scope (ScopeLookup), among the enums of the headers its
-// header includes (IncludeGraph: beside the including header, then under the scan's include roots
-// and `enumIncludeRoots`). Only those enums are taken. The generated table holds one enum per
-// simple name, so two different enums the fields name under one simple name are left out, with a
-// warning naming both headers. Returns the headers that declared a taken enum.
-std::vector<fs::path> ResolveIncludedEnums(ComponentCollection& collection, const std::vector<fs::path>& enumIncludeRoots,
-                                           std::ostream& err)
+// Reads the paths of the file `file`, the value of `option`, one on each line. False, with the error written, when the file
+// cannot be read.
+bool ReadPathList(std::string_view option, const std::string& file, std::vector<std::string>& paths, std::ostream& err)
 {
-    std::vector<fs::path> includeRoots = collection.IncludeRoots;
-    includeRoots.insert(includeRoots.end(), enumIncludeRoots.begin(), enumIncludeRoots.end());
-    IncludeGraph graph(std::move(includeRoots));
-    FlatSet<fs::path> componentFiles;
-    for (const ComponentHeader& header : collection.Headers)
-        componentFiles.Insert(FullPath(PathFromUtf8(header.File)));
-
-    FlatMap<const IncludedHeader*, std::vector<ScopedEnumDecl>> enumsByHeader;
-    FlatMap<std::string, std::vector<IncludedEnum>> taken;
-    for (const ReflectedStruct& r : collection.Reflected)
+    std::string text;
+    if (!ReadText(PathFromUtf8(file), text))
     {
-        std::vector<const ReflectedField*> needing;
-        for (const ReflectedField& f : r.Fields)
-            if (NeedsIncludedEnum(collection, f))
-                needing.push_back(&f);
-        if (needing.empty())
-            continue;
-
-        const ComponentHeader& header = collection.Headers[r.Source];
-        std::vector<IncludedEnum> candidates;
-        std::vector<std::string> names;
-        for (const IncludedHeader* included : graph.Closure(PathFromUtf8(header.File), header.Lines))
-        {
-            if (componentFiles.Contains(included->File))
-                continue;
-            std::vector<ScopedEnumDecl>* enums = enumsByHeader.Find(included);
-            if (enums == nullptr)
-            {
-                enums = &enumsByHeader.InsertOrAssign(included, EnumScanner::ScanScoped(included->Stripped));
-                std::vector<SourceWarning> markerWarnings;
-                const MarkerLines markers = MarkerScanner::Scan(included->Lines, markerWarnings);
-                ReportWarnings(included->File, markerWarnings, err);
-                for (ScopedEnumDecl& scoped : *enums)
-                    ReadEnumLabels(scoped.Decl, included->Lines, markers.Labels);
-            }
-            for (const ScopedEnumDecl& scoped : *enums)
-            {
-                candidates.push_back(IncludedEnum{scoped, included});
-                names.push_back(scoped.CppName);
-            }
-        }
-
-        const std::string scope = QualifiedName(r.Namespace, r.Name);
-        for (const ReflectedField* f : needing)
-        {
-            const std::string written = ScopeLookup::BareType(f->Type);
-            const std::size_t index = ScopeLookup::LookUp(written, scope, names);
-            if (index == ScopeLookup::kAmbiguous)
-            {
-                std::vector<std::string> headers;
-                for (std::size_t candidateIndex = 0; candidateIndex < names.size(); ++candidateIndex)
-                    if (ApiKindResolver::NamesQualified(written, names[candidateIndex]))
-                        headers.push_back(DescribeIncludedEnum(candidates[candidateIndex]));
-                err << "warning: " << r.Name << "." << f->Name << " names the enum `" << written
-                    << "`, which more than one included header declares: " << Join(headers, ", ", " and ")
-                    << ". Fix: qualify the name as C++ finds it from the component.\n";
-                continue;
-            }
-            if (index >= candidates.size())
-                continue;
-            const IncludedEnum& chosen = candidates[index];
-            std::vector<IncludedEnum>& sameName = taken.GetOrInsert(chosen.Scoped.Decl.Name);
-            const bool known = std::any_of(sameName.begin(), sameName.end(),
-                                           [&chosen](const IncludedEnum& e) { return e.Scoped.CppName == chosen.Scoped.CppName; });
-            if (!known)
-                sameName.push_back(chosen);
-        }
+        err << "Cannot read the " << option << " file " << file << "\n";
+        return false;
     }
-
-    std::vector<fs::path> sources;
-    for (auto& [name, found] : taken)
-    {
-        if (found.size() > 1)
-        {
-            std::vector<std::string> headers;
-            headers.reserve(found.size());
-            for (const IncludedEnum& entry : found)
-                headers.push_back(DescribeIncludedEnum(entry));
-            err << "warning: the enum name `" << name << "` stands for two enums the components' fields name: "
-                << Join(headers, ", ", " and ")
-                << ". The generated name table holds one enum per name, so their fields save numbers. Fix: rename one "
-                   "of the enums.\n";
-            collection.Enums.Ambiguous.Insert(name);
-            continue;
-        }
-        sources.push_back(found.front().Header->File);
-        if (!collection.Enums.ByName.Contains(name))
-            collection.Enums.ByName.InsertOrAssign(name, std::move(found.front().Scoped.Decl));
-    }
-    return sources;
+    paths = SplitLines(text);
+    std::erase(paths, std::string());
+    return true;
 }
 
-// A path as a make-style dependency file writes it: absolute, forward slashes, a space escaped.
+// A path as a make-style dependency file writes it: absolute, forward slashes, and the characters that
+// have a meaning in such a file (a space, a number sign, a dollar sign) escaped.
 std::string DependencyPath(const fs::path& file)
 {
     std::string text;
     for (char c : Utf8(FullPath(file)))
     {
-        if (c == ' ')
+        if (c == ' ' || c == '#')
             text += '\\';
+        else if (c == '$')
+            text += '$';
         text += c;
     }
     return text;
 }
 
-// A make-style dependency file for the build: `output` depends on every header in `headers`, so
-// an edit to a header that declares a reflected field's enum re-runs the scan.
-bool WriteDependencyFile(const fs::path& path, const fs::path& output, const std::vector<fs::path>& headers,
+// A make-style dependency file for the build: `output` depends on every file in `inputs`, so
+// an edit of a file that the scan read, and that the build does not know, re-runs the scan.
+bool WriteDependencyFile(const fs::path& path, const fs::path& output, const FlatSet<fs::path>& inputs,
                          std::ostream& out, std::ostream& err)
 {
     std::string text = DependencyPath(output) + ":";
-    for (const fs::path& header : headers)
-        text += " " + DependencyPath(header);
+    for (const fs::path& input : inputs)
+        text += " " + DependencyPath(input);
     return WriteOutput(path, text + "\n", out, err);
 }
 
@@ -750,7 +951,7 @@ int RunApiScan(const fs::path& modulesDir, const std::vector<fs::path>& searchDi
     if (!componentDirs.empty())
     {
         ComponentCollection components;
-        if (!CollectComponents(componentDirs, std::nullopt, std::nullopt, components, err))
+        if (!CollectModule(componentDirs, std::nullopt, std::nullopt, {}, components, err))
             return 2;
         for (const std::string& name : components.AmbiguousAliases)
             components.Aliases.Erase(name);
@@ -835,46 +1036,6 @@ int RunApiScan(const fs::path& modulesDir, const std::vector<fs::path>& searchDi
 
 } // namespace
 
-bool InheritsBase(std::string_view bases, std::string_view baseName)
-{
-    if (TrimAnyOfView(bases, Lexical::kWhiteSpace).empty())
-        return false;
-    std::size_t start = 0;
-    while (start <= bases.size())
-    {
-        std::size_t comma = bases.find(',', start);
-        if (comma == std::string_view::npos)
-            comma = bases.size();
-        const std::string_view entry = bases.substr(start, comma - start);
-        start = comma + 1;
-
-        std::string type;
-        for (const std::string& tok : Lexical::SplitWhitespace(entry))
-        {
-            if (tok == "public" || tok == "private" || tok == "protected" || tok == "virtual")
-                continue;
-            type = tok; // specifiers stripped; the trailing token is the base type
-        }
-        if (type.empty())
-            continue;
-        if (const std::size_t lt = type.find('<'); lt != std::string::npos)
-            type = type.substr(0, lt);
-        if (Lexical::LastScopeSegment(type) == baseName)
-            return true;
-    }
-    return false;
-}
-
-std::vector<std::string> InheritingStructNames(std::string_view cleanedSource, std::string_view baseName)
-{
-    std::vector<std::string> names;
-    std::vector<SourceWarning> warnings;
-    for (const ParsedStruct& s : StructParser::Parse(cleanedSource, warnings))
-        if (InheritsBase(s.Bases, baseName))
-            names.push_back(s.Name);
-    return names;
-}
-
 int Run(const std::vector<std::string>& args, std::ostream& out, std::ostream& err)
 {
     std::vector<fs::path> inDirs;
@@ -883,8 +1044,8 @@ int Run(const std::vector<std::string>& args, std::ostream& out, std::ostream& e
     std::optional<fs::path> jsonFile;
     std::optional<fs::path> apiModulesDir;
     std::vector<fs::path> apiSearchDirs;
-    std::vector<fs::path> enumIncludeRoots;
     std::optional<fs::path> depFile;
+    BuildFiles buildFiles;
     std::vector<fs::path> apiComponentDirs;
     std::optional<fs::path> apiDir;
     BindingOutputs bindingOutputs;
@@ -906,6 +1067,7 @@ int Run(const std::vector<std::string>& args, std::ostream& out, std::ostream& e
                                 arg == "--detect-base" || arg == "--detect-system-base" || arg == "--api-modules" ||
                                 arg == "--api-search" || arg == "--api-components" || arg == "--emit-api" ||
                                 arg == "--emit-native" || arg == "--emit-csharp" || arg == "--enum-include-root" ||
+                                arg == "--enum-include-root-list" || arg == "--build-file-list" || arg == "--skip-folder" ||
                                 arg == "--depfile";
         if (takesValue)
         {
@@ -930,7 +1092,26 @@ int Run(const std::vector<std::string>& args, std::ostream& out, std::ostream& e
             else if (arg == "--api-search")
                 apiSearchDirs.push_back(PathFromUtf8(value));
             else if (arg == "--enum-include-root")
-                enumIncludeRoots.push_back(PathFromUtf8(value));
+                buildFiles.IncludeFolders.push_back(PathFromUtf8(value));
+            else if (arg == "--enum-include-root-list")
+            {
+                std::vector<std::string> folders;
+                if (!ReadPathList(arg, value, folders, err))
+                    return 2;
+                for (const std::string& folder : folders)
+                    buildFiles.IncludeFolders.push_back(PathFromUtf8(folder));
+            }
+            else if (arg == "--build-file-list")
+            {
+                std::vector<std::string> files;
+                if (!ReadPathList(arg, value, files, err))
+                    return 2;
+                buildFiles.List.emplace();
+                for (const std::string& file : files)
+                    buildFiles.List->Insert(file);
+            }
+            else if (arg == "--skip-folder")
+                buildFiles.SkippedFolder = value;
             else if (arg == "--depfile")
                 depFile = PathFromUtf8(value);
             else if (arg == "--api-components")
@@ -983,10 +1164,19 @@ int Run(const std::vector<std::string>& args, std::ostream& out, std::ostream& e
     }
 
     ComponentCollection collection;
-    if (!CollectComponents(inDirs, detectBase, systemBase, collection, err))
+    if (!CollectModule(inDirs, detectBase, systemBase, buildFiles, collection, err))
         return 2;
-    const std::vector<fs::path> enumSources =
-        systemBase ? std::vector<fs::path>{} : ResolveIncludedEnums(collection, enumIncludeRoots, err);
+    ReachedHeaders reachedHeaders;
+    if (!systemBase)
+    {
+        IncludeFolders folders{collection.IncludeRoots, {}};
+        folders.Searched.insert(folders.Searched.end(), buildFiles.IncludeFolders.begin(), buildFiles.IncludeFolders.end());
+        // A module includes the headers of the engine and of other modules. Their own builds scan them.
+        if (detectBase)
+            folders.ScannedByOthers = buildFiles.IncludeFolders;
+        reachedHeaders = IncludedEnums::Resolve(FieldsThatNeedAnIncludedEnum(collection), collection.Headers, folders,
+                                                collection.Enums, err);
+    }
     std::vector<ReflectedStruct>& reflected = collection.Reflected;
     std::vector<ReflectedSystem>& systems = collection.Systems;
     std::vector<SkippedStruct>& skipped = collection.Skipped;
@@ -998,36 +1188,22 @@ int Run(const std::vector<std::string>& args, std::ostream& out, std::ostream& e
     const FlatSet<std::string>& knownStructs = collection.KnownStructs;
     const FlatSet<std::string>& ambiguousAliases = collection.AmbiguousAliases;
 
-    // User-mode diagnostic: a macro-free `: <detectBase>` component authored in a .cpp (not a
-    // header) is never registered — the scanner only reflects headers (the generated TU
-    // #includes them by path) and there is no macro to self-register it. Warn so the silent
-    // no-op becomes actionable ("my component never shows up").
-    int sourceFileWarnings = 0;
-    if (detectBase)
+    if (systemBase && !SystemChecks::Report(collection.ModuleFiles, collection.Types, *systemBase, err))
     {
-        for (const fs::path& inDir : inDirs)
-        {
-            for (const fs::path& src : ListFiles(inDir, IsNonHeaderCppSource))
-            {
-                std::string raw;
-                if (!ReadText(src, raw))
-                    continue;
-                for (const std::string& name : InheritingStructNames(CommentStripper::Strip(raw).Text, *detectBase))
-                {
-                    err << "warning: '" << name << "' inherits " << *detectBase << " in " << Utf8(src)
-                        << " but the scanner only registers components declared in a header (.h/.hpp); move it to a "
-                           "header or use GE_REGISTER_COMPONENT.\n";
-                    ++sourceFileWarnings;
-                }
-            }
-        }
+        err << "The systems have errors; nothing was written.\n";
+        return 1;
+    }
+    if (collection.HasErrors)
+    {
+        err << "The headers have errors; nothing was written.\n";
+        return 1;
     }
 
     std::string generated;
 
     if (systemBase)
     {
-        // System mode: emit one RegisterUserSystem line per detected ECS::SystemBase struct.
+        // System mode: emit one RegisterSystem line per detected ECS::SystemBase struct.
         generated = ReflectionEmitter::EmitSystemRegistrationCpp(
             systems, std::vector<std::string>(headersWithSystems.begin(), headersWithSystems.end()));
 
@@ -1055,7 +1231,7 @@ int Run(const std::vector<std::string>& args, std::ostream& out, std::ostream& e
         std::size_t enumFieldCount = 0;
         for (const ReflectedStruct& r : reflected)
             for (const ReflectedField& f : r.Fields)
-                if (enums.Match(f.Type))
+                if (enums.Of(f))
                     ++enumFieldCount;
 
         out << "=== ComponentScanner ===\n";
@@ -1065,6 +1241,7 @@ int Run(const std::vector<std::string>& args, std::ostream& out, std::ostream& e
         out << "Reflected   : " << reflected.size() << "\n";
         out << "Skipped     : " << skipped.size() << "\n";
         out << "Enum fields : " << enumFieldCount << " (name-serialized)\n";
+        out << "Included    : " << reachedHeaders.Files.size() << " headers, types read from " << reachedHeaders.Parsed << "\n";
         out << "\n";
 
         out << "--- REFLECTED ---\n";
@@ -1098,13 +1275,13 @@ int Run(const std::vector<std::string>& args, std::ostream& out, std::ostream& e
         out << "\n";
 
         // Stable, locale-independent summary the native-build pipeline parses to surface scan
-        // results on the console (0 reflected, skipped structs, .cpp components, elements).
+        // results on the console (0 reflected, skipped structs, elements).
         std::size_t elementCount = 0;
         for (const ReflectedStruct& r : reflected)
             if (r.Element)
                 ++elementCount;
         out << "ComponentScanner.summary reflected=" << reflected.size() << " skipped=" << skipped.size()
-            << " sourcewarnings=" << sourceFileWarnings << " elements=" << elementCount << "\n";
+            << " elements=" << elementCount << "\n";
     }
 
     std::string dts;
@@ -1153,7 +1330,9 @@ int Run(const std::vector<std::string>& args, std::ostream& out, std::ostream& e
         return 1;
     if (jsonFile && !WriteOutput(*jsonFile, json, out, err))
         return 1;
-    if (depFile && !WriteDependencyFile(*depFile, *outFile, enumSources, out, err))
+    for (const fs::path& header : reachedHeaders.Files)
+        collection.Inputs.Insert(header);
+    if (depFile && !WriteDependencyFile(*depFile, *outFile, collection.Inputs, out, err))
         return 1;
     return 0;
 }

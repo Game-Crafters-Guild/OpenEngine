@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <gtest/gtest.h>
 #include <iterator>
 #include <limits>
@@ -16,6 +17,7 @@
 #include "Core/Application.h"
 #include "Core/Engine.h"
 
+#include "Components/Hierarchy.h"
 #include "Components/Name.h"
 #include "Components/Rendering/LocalBounds.h"
 #include "Components/Rendering/MeshRenderer.h"
@@ -31,6 +33,7 @@
 #include "ECSModules/Rendering/Systems/RenderExtractionSystem.h"
 #include "Engine/Rendering/PrimitiveGenerator.h"
 #include "Input/KeyCodes.h"
+#include "JobSystem/WorkStealingThreadPool.h"
 #include "Terrain/TerrainTypes.h"
 #include "Mathematics/Quaternion.h"
 #include "Mathematics/Vector3.h"
@@ -40,7 +43,9 @@
 #include "SceneView/SplineTool/SplineOwnerQuery.h"
 #include "SceneView/SplineTool/SplineSceneGizmo.h"
 #include "SceneView/SplineTool/SplineTool.h"
+#include "DrawnGizmoPoints.h"
 #include "GizmoTestCamera.h"
+#include "GizmoTestView.h"
 #include "SceneView/SplineTool/SplineToolStripEntry.h"
 #include "SceneView/TransformTool.h"
 #include "Scene/MeshBvhCache.h"
@@ -50,6 +55,8 @@
 #include "Spline/SplineData.h"
 #include "SplineECS/SplineNetwork.h"
 #include "SplineECS/SplineService.h"
+#include "StoppedClock.h"
+#include "WorkerBlocker.h"
 #include "TestTempDir.h"
 #include "TerrainECS/TerrainService.h"
 #include "Types/ColorUtils.h"
@@ -308,6 +315,108 @@ TEST_F(SplineToolTests, DirectKnotDragUsesStableViewPlaneWhenSceneRayMisses)
         Vector3(3.0f, 0.0f, -10.0f)));
 }
 
+// A click on a knot changes the selection and no value: the Inspector is told of a selection, not to build again.
+TEST_F(SplineToolTests, AClickOnAKnotRaisesTheSelectionAndAsksForNoInspectorRebuild)
+{
+    World* world = GetWorld();
+    auto* splineService = GameEngine::SplineECS::SplineService::TryGet();
+    ASSERT_NE(splineService, nullptr);
+    const auto splineHandle = splineService->CreateSpline(GameEngine::Spline::SplineType::Linear, false);
+    splineService->GetSplineData(splineHandle)->AddPoint(Vector3(0.0f, 10.0f, 0.0f), 1.0f);
+    splineService->GetSplineData(splineHandle)->AddPoint(Vector3(4.0f, 10.0f, 0.0f), 1.0f);
+    splineService->RebuildCache(splineHandle);
+    Entity entity = world->Create();
+    entity.Set(Transform{});
+    SplineComponent spline{};
+    spline.SplineDataIndex = splineHandle.Index();
+    spline.SplineDataGeneration = splineHandle.Generation();
+    entity.Set(spline);
+    world->ProcessCommands();
+
+    using GameEngine::Editor::EditorChangeNotifications;
+    EditorChangeNotifications notifications;
+    int rebuilds = 0;
+    (void)notifications.SubscribeComponentChanged(
+        [&rebuilds](const EditorChangeNotifications::ComponentChangedEvent& event)
+        { rebuilds += event.kind == EditorChangeNotifications::ChangeKind::InspectorRebuild ? 1 : 0; });
+    std::vector<int> selected;
+    const auto selection = State->SelectionChanged().Subscribe(
+        [&selected, this] { selected.push_back(State->Selection().PointIndex); });
+    SplineTool tool(*world);
+    tool.SetChangeNotifications(&notifications);
+    tool.SetSelectionListQuery([handle = entity.GetHandle()]
+                               { return std::vector<GameEngine::ECS::EntityHandle>{handle}; });
+    const auto click = [&tool](const Vector3& direction)
+    {
+        const Vector3 camera(0.0f, 10.0f, 10.0f);
+        tool.OnPointerEvent(MakePointer(PointerPhase::Down, 100.0f, 100.0f, camera, direction));
+        tool.OnPointerEvent(MakePointer(PointerPhase::Up, 100.0f, 100.0f, camera, direction));
+    };
+
+    click(Vector3(0.0f, 0.0f, -1.0f));
+    ASSERT_FALSE(selected.empty()) << "the click on the first knot raised nothing";
+    EXPECT_EQ(selected.back(), 0);
+    click(Vector3(4.0f, 0.0f, -10.0f));
+    EXPECT_EQ(selected.back(), 1);
+    click(Vector3(0.0f, 5.0f, -1.0f));
+    EXPECT_EQ(selected.back(), -1) << "a click beside every knot keeps the selection";
+    EXPECT_EQ(rebuilds, 0) << "a selection built the Spline section again";
+
+    click(Vector3(0.0f, 0.0f, -1.0f));
+    ASSERT_EQ(selected.back(), 0);
+    tool.OnDeactivated();
+    EXPECT_EQ(selected.back(), -1) << "the tool that closes drops the selection and raises nothing";
+}
+
+// Stop and a save record the open edit. What the drag wrote after that would be in no undo step, and after Stop it
+// would put the place of Play on the point of the scene.
+TEST_F(SplineToolTests, AKnotDragEndsWithItsUndoStep)
+{
+    World* world = GetWorld();
+    auto* splineService = GameEngine::SplineECS::SplineService::TryGet();
+    ASSERT_NE(splineService, nullptr);
+    const auto splineHandle = splineService->CreateSpline(GameEngine::Spline::SplineType::Linear, false);
+    auto* splineData = splineService->GetSplineData(splineHandle);
+    ASSERT_NE(splineData, nullptr);
+    splineData->AddPoint(Vector3(0.0f, 10.0f, 0.0f), 1.0f);
+    splineData->AddPoint(Vector3(4.0f, 10.0f, 0.0f), 1.0f);
+    splineService->RebuildCache(splineHandle);
+    Entity entity = world->Create();
+    entity.Set(Transform::FromTRS(WorldPosition{}, Quaternion(1.0f, 0.0f, 0.0f, 0.0f), Vector3(1.0f, 1.0f, 1.0f)));
+    SplineComponent spline{};
+    spline.SplineDataIndex = splineHandle.Index();
+    spline.SplineDataGeneration = splineHandle.Generation();
+    entity.Set(spline);
+    world->ProcessCommands();
+
+    GameEngine::Editor::UndoRedoService undo;
+    SplineTool tool(*GetWorld());
+    tool.SetUndoRedoService(&undo);
+    tool.SetSelectionListQuery([handle = entity.GetHandle()]
+                               { return std::vector<GameEngine::ECS::EntityHandle>{handle}; });
+    const auto point = [&tool](PointerPhase phase, float viewX, float rayX)
+    {
+        const Vector3 origin(0.0f, 10.0f, 10.0f);
+        tool.OnPointerEvent(MakePointer(phase, viewX, 100.0f, origin, Vector3(rayX, 0.0f, -10.0f)));
+    };
+
+    point(PointerPhase::Down, 100.0f, 0.0f);
+    point(PointerPhase::Move, 120.0f, 2.0f);
+    ASSERT_NEAR(splineData->Points[0].Position.x, 2.0f, 1.0e-4f);
+    undo.CommitPendingEdit();
+    point(PointerPhase::Move, 140.0f, 3.0f);
+    point(PointerPhase::Up, 140.0f, 3.0f);
+    EXPECT_NEAR(splineData->Points[0].Position.x, 2.0f, 1.0e-4f) << "the drag wrote with no undo step";
+    EXPECT_EQ(undo.GetUndoCount(), 1u);
+    undo.Undo();
+    EXPECT_NEAR(splineService->GetSplineData(splineHandle)->Points[0].Position.x, 0.0f, 1.0e-4f);
+
+    point(PointerPhase::Down, 100.0f, 0.0f);
+    point(PointerPhase::Move, 120.0f, 2.0f);
+    EXPECT_NEAR(splineService->GetSplineData(splineHandle)->Points[0].Position.x, 2.0f, 1.0e-4f) << "the next drag";
+    point(PointerPhase::Up, 120.0f, 2.0f);
+}
+
 // The edit-drag plane normal comes from the camera forward behind a fallback
 // ladder: camera forward, then the pointer ray, then +Z. Only the normalize's
 // boolean can step that ladder, so a guard that reports success on a
@@ -414,6 +523,7 @@ TEST_F(SplineToolTests, AStroke300KmOutStoresTheExactHitOfItsPoints)
     world->Query<GameEngine::ECS::Read<SplineComponent>>().Each(
         [&created](GameEngine::ECS::EntityHandle entity, const SplineComponent&) { created = entity; });
     ASSERT_TRUE(created.IsValid()) << "the stroke made no spline";
+    EXPECT_TRUE(world->HasComponent<GameEngine::Components::HierarchyOrder>(created)) << "the row has no place";
     const SplineComponent& spline = *world->GetComponent<SplineComponent>(created);
     const auto* data = splineService->GetSplineData(
         GameEngine::SplineECS::SplineHandle(spline.SplineDataIndex, spline.SplineDataGeneration));
@@ -1045,32 +1155,26 @@ TEST_F(SplineToolTests, AClaimedSplinesEditDrawsNoOtherSplinesKnots)
     });
 
     constexpr GameEngine::Rendering::ViewId kView = 9081;
-    GameEngine::Editor::SceneTools::SplineSceneGizmo gizmo(*world);
+    GameEngine::Editor::SceneTools::SplineSceneGizmo gizmo(*world, &GameEngine::TestUtils::StoppedClock);
     GameEngine::ECS::EntityHandle selected = region.SplineEntity;
     gizmo.SetSelectionQuery([&selected] { return selected; });
-    const auto drawnVertices = [&](bool showAll) {
+    const auto drawnPoints = [&](bool showAll) {
         settings.SetShowAllControls(showAll);
         GameEngine::Editor::SceneTools::ResetGizmoLineGroups(kView);
         GameEngine::Editor::SceneTools::ResetGizmoTriangleGroups(kView);
         const Vector3 camera(10.0f, 40.0f, -40.0f);
         const WorldPosition eye = WorldPosition::FromVector3(camera);
         GameEngine::Editor::SceneTools::GizmoRenderContext context(kView, kView, GameEngine::Editor::TestStubs::MakeGizmoTestCamera(eye), &eye, nullptr, world);
+        GameEngine::Scene::GetSceneTlas(*world).WaitCurrent(*world); // the overlay reads the tree that is ready
         gizmo.Render(context);
-        std::size_t count = 0;
-        if (const auto* lines = GameEngine::Editor::SceneTools::GetGizmoLineGroups(kView))
-            for (const auto& group : *lines)
-                count += group.vertices.size();
-        if (const auto* triangles = GameEngine::Editor::SceneTools::GetGizmoTriangleGroups(kView))
-            for (const auto& group : *triangles)
-                count += group.vertices.size();
-        return count;
+        return GameEngine::Editor::TestStubs::DrawnGizmoPoints(kView).size();
     };
 
-    const std::size_t regionAlone = drawnVertices(false);
-    EXPECT_EQ(drawnVertices(true), regionAlone) << "a region edit drew a road's knots";
+    const std::size_t regionAlone = drawnPoints(false);
+    EXPECT_EQ(drawnPoints(true), regionAlone) << "a region edit drew a road's knots";
     selected = road.SplineEntity;
-    const std::size_t roadAlone = drawnVertices(false);
-    EXPECT_GT(drawnVertices(true), roadAlone) << "positive control: a road edit draws the other road's knots";
+    const std::size_t roadAlone = drawnPoints(false);
+    EXPECT_GT(drawnPoints(true), roadAlone) << "positive control: a road edit draws the other road's knots";
 
     GameEngine::Editor::SceneTools::ResetGizmoLineGroups(kView);
     GameEngine::Editor::SceneTools::ResetGizmoTriangleGroups(kView);
@@ -1296,7 +1400,7 @@ TEST_F(SplineToolTests, TwoDimensionalBrushDrawsInTheTiltedPlaneOfTheSelection)
     EXPECT_EQ(count, 1u);
 }
 
-// The lowest world y of every line and triangle vertex the gizmo draws in one frame.
+// The lowest world y of every point the gizmo draws in one frame.
 float LowestDrawnGizmoY(GameEngine::Editor::SceneTools::SplineSceneGizmo& gizmo, World* world, ViewId view, bool is2D)
 {
     GameEngine::Editor::SceneTools::ResetGizmoLineGroups(view);
@@ -1305,19 +1409,22 @@ float LowestDrawnGizmoY(GameEngine::Editor::SceneTools::SplineSceneGizmo& gizmo,
     const WorldPosition eye = WorldPosition::FromVector3(camera);
     GameEngine::Editor::SceneTools::GizmoRenderContext context(view, view, GameEngine::Editor::TestStubs::MakeGizmoTestCamera(eye), &eye, nullptr, world);
     context.SetEditor2DMode(is2D);
+    GameEngine::Scene::GetSceneTlas(*world).WaitCurrent(*world); // the overlay reads the tree that is ready
     gizmo.Render(context);
     float lowest = std::numeric_limits<float>::max();
-    const auto lowerTo = [&lowest](const std::vector<float>& xyz) {
-        for (std::size_t yIndex = 1; yIndex < xyz.size(); yIndex += 3)
-            lowest = std::min(lowest, xyz[yIndex]);
-    };
-    if (const auto* lines = GameEngine::Editor::SceneTools::GetGizmoLineGroups(view))
-        for (const auto& group : *lines)
-            lowerTo(group.vertices);
-    if (const auto* triangles = GameEngine::Editor::SceneTools::GetGizmoTriangleGroups(view))
-        for (const auto& group : *triangles)
-            lowerTo(group.vertices);
+    for (const auto& point : GameEngine::Editor::TestStubs::DrawnGizmoPoints(view))
+        lowest = std::min(lowest, point.Position.y);
     return lowest;
+}
+
+// The points drawn in `color`.
+std::vector<Vector3> DrawnPointsOfColor(ViewId view, const GameEngine::Color& color)
+{
+    std::vector<Vector3> points;
+    for (const auto& point : GameEngine::Editor::TestStubs::DrawnGizmoPoints(view))
+        if (point.DrawnColor == color)
+            points.push_back(point.Position);
+    return points;
 }
 
 // A 2D view shows a spline at its authored height: nothing draped on the ground draws there.
@@ -1334,7 +1441,7 @@ TEST_F(SplineToolTests, TwoDimensionalViewDrawsTheSplineWithoutTheGroundDrape)
     world->AddComponentImmediate(spline.SplineEntity, WorldTransform{});
 
     constexpr ViewId kView = 9082;
-    GameEngine::Editor::SceneTools::SplineSceneGizmo gizmo(*world);
+    GameEngine::Editor::SceneTools::SplineSceneGizmo gizmo(*world, &GameEngine::TestUtils::StoppedClock);
     gizmo.SetSelectionQuery([&spline] { return spline.SplineEntity; });
 
     EXPECT_LT(LowestDrawnGizmoY(gizmo, world, kView, false), 1.0f)
@@ -1347,6 +1454,37 @@ TEST_F(SplineToolTests, TwoDimensionalViewDrawsTheSplineWithoutTheGroundDrape)
     settings.SetShowWidthEnvelope(envelopeBefore);
 }
 
+// A draped line that lies in the view draws, also when the knots it belongs to stand above the view.
+TEST_F(SplineToolTests, ADrapedLineInTheViewDrawsWithItsKnotsAboveTheView)
+{
+    World* world = GetWorld();
+    CreateFlatTerrain(world, 40.0f);
+    auto& settings = GameEngine::Editor::SplineEditorSettings::Get();
+    const bool drapeBefore = settings.GetDrapeToSurface();
+    settings.SetDrapeToSurface(true);
+    const SplineFixture spline = MakeSplineEntity(world, 2); // knots at y = 10
+    world->AddComponentImmediate(spline.SplineEntity, WorldTransform{});
+
+    constexpr ViewId kView = 9084;
+    GameEngine::Editor::SceneTools::SplineSceneGizmo gizmo(*world, &GameEngine::TestUtils::StoppedClock);
+    // 5 m from the spline, the view reaches from 4 m under the eye to 6 m over the ground.
+    const WorldPosition eye{2.0, 1.0, -5.0};
+    GameEngine::Editor::TestStubs::ResetDrawnGizmos(kView);
+    GizmoRenderContext context(kView, kView,
+                               GameEngine::Editor::TestStubs::MakeGizmoTestView(eye, Vector3(0.0f, 0.0f, 1.0f)), &eye,
+                               nullptr, world);
+    ASSERT_FALSE(context.IsInView(context.ToDrawFrame(WorldPosition{0.0, 10.0, 0.0}), 0.5f)) << "precondition";
+    GameEngine::Scene::GetSceneTlas(*world).WaitCurrent(*world); // the overlay reads the tree that is ready
+    gizmo.Render(context);
+    const std::vector<Vector3> line =
+        DrawnPointsOfColor(kView, GameEngine::ColorUtils::UnpackArgb(settings.GetSplineColor()));
+    ASSERT_FALSE(line.empty()) << "the draped line did not draw";
+    EXPECT_LT(line.front().y, 1.0f);
+
+    GameEngine::Editor::TestStubs::ResetDrawnGizmos(kView);
+    settings.SetDrapeToSurface(drapeBefore);
+}
+
 // One Scene View frame of the spline gizmo seen from `eye`: the view's gizmo groups reset, then one Render.
 void RenderSplineGizmoFrame(GameEngine::Editor::SceneTools::SplineSceneGizmo& gizmo, World* world, ViewId view,
                             const WorldPosition& eye = WorldPosition{4.0, 20.0, -30.0})
@@ -1354,19 +1492,16 @@ void RenderSplineGizmoFrame(GameEngine::Editor::SceneTools::SplineSceneGizmo& gi
     GameEngine::Editor::SceneTools::ResetGizmoLineGroups(view);
     GameEngine::Editor::SceneTools::ResetGizmoTriangleGroups(view);
     GameEngine::Editor::SceneTools::GizmoRenderContext context(view, view, GameEngine::Editor::TestStubs::MakeGizmoTestCamera(eye), &eye, nullptr, world);
+    GameEngine::Scene::GetSceneTlas(*world).WaitCurrent(*world); // the overlay reads the tree that is ready
     gizmo.Render(context);
 }
 
-// The xyz streams of every line group, then every triangle group, in the order the view draws them.
+// The xyz of every point the view draws, in the order its gizmos recorded them.
 std::vector<float> DrawnGizmoStreams(ViewId view)
 {
     std::vector<float> streams;
-    if (const auto* lines = GameEngine::Editor::SceneTools::GetGizmoLineGroups(view))
-        for (const auto& group : *lines)
-            streams.insert(streams.end(), group.vertices.begin(), group.vertices.end());
-    if (const auto* triangles = GameEngine::Editor::SceneTools::GetGizmoTriangleGroups(view))
-        for (const auto& group : *triangles)
-            streams.insert(streams.end(), group.vertices.begin(), group.vertices.end());
+    for (const auto& point : GameEngine::Editor::TestStubs::DrawnGizmoPoints(view))
+        streams.insert(streams.end(), {point.Position.x, point.Position.y, point.Position.z});
     return streams;
 }
 
@@ -1437,7 +1572,7 @@ TEST_F(SplineToolTests, ASteadySplineGizmoFrameAllocatesNothingAfterWarmup)
     }
 
     constexpr ViewId kView = 9083;
-    GameEngine::Editor::SceneTools::SplineSceneGizmo gizmo(*world);
+    GameEngine::Editor::SceneTools::SplineSceneGizmo gizmo(*world, &GameEngine::TestUtils::StoppedClock);
     gizmo.SetSelectionQuery([&selected] { return selected.SplineEntity; });
     using GameEngine::Editor::SplineControlRenderShape;
     for (const bool showAll : {false, true})
@@ -1484,7 +1619,7 @@ TEST_F(SplineToolTests, TheDrapeRidesAMeshThatArrivesUnderTheSplineAfterTheFirst
     world->AddComponentImmediate(spline.SplineEntity, WorldTransform{});
 
     constexpr ViewId kView = 9084;
-    GameEngine::Editor::SceneTools::SplineSceneGizmo gizmo(*world);
+    GameEngine::Editor::SceneTools::SplineSceneGizmo gizmo(*world, &GameEngine::TestUtils::StoppedClock);
     RenderSplineGizmoFrame(gizmo, world, kView);
     const std::vector<float> beforeTheMesh = DrawnGizmoStreams(kView);
 
@@ -1493,7 +1628,7 @@ TEST_F(SplineToolTests, TheDrapeRidesAMeshThatArrivesUnderTheSplineAfterTheFirst
 
     RenderSplineGizmoFrame(gizmo, world, kView);
     const std::vector<float> afterTheMesh = DrawnGizmoStreams(kView);
-    GameEngine::Editor::SceneTools::SplineSceneGizmo firstDrape(*world);
+    GameEngine::Editor::SceneTools::SplineSceneGizmo firstDrape(*world, &GameEngine::TestUtils::StoppedClock);
     RenderSplineGizmoFrame(firstDrape, world, kView);
     const std::vector<float> drapedWithTheMesh = DrawnGizmoStreams(kView);
     EXPECT_NE(drapedWithTheMesh, beforeTheMesh) << "positive control: the drape does not reach the mesh";
@@ -1520,7 +1655,7 @@ TEST_F(SplineToolTests, TheDrapeReadsTheMeshesUnderASplineOnlyWhenTheSceneOrTheS
     world->AddComponentImmediate(moved.SplineEntity, WorldTransform{});
 
     constexpr ViewId kView = 9085;
-    GameEngine::Editor::SceneTools::SplineSceneGizmo gizmo(*world);
+    GameEngine::Editor::SceneTools::SplineSceneGizmo gizmo(*world, &GameEngine::TestUtils::StoppedClock);
     RenderSplineGizmoFrame(gizmo, world, kView);
     RenderSplineGizmoFrame(gizmo, world, kView);
     const uint64_t warm = gizmo.GetSceneDigestRefreshCountForTesting();
@@ -1560,21 +1695,17 @@ void PlaceRoot(World* world, GameEngine::ECS::EntityHandle entity, const WorldPo
     world->AddComponentImmediate(entity, placed);
 }
 
-// The mean of the vertices of the triangle groups drawn in `color`; NaN when there are none.
-Vector3 DrawnTriangleCentroid(ViewId view, const GameEngine::Color& color)
+// The mean of the points drawn in `color`; NaN when there are none.
+Vector3 DrawnCentroid(ViewId view, const GameEngine::Color& color)
 {
     Vector3 sum(0.0f, 0.0f, 0.0f);
     std::size_t count = 0;
-    if (const auto* triangles = GameEngine::Editor::SceneTools::GetGizmoTriangleGroups(view))
+    for (const auto& point : GameEngine::Editor::TestStubs::DrawnGizmoPoints(view))
     {
-        for (const auto& group : *triangles)
-        {
-            if (group.color != color)
-                continue;
-            for (std::size_t i = 0; i + 2 < group.vertices.size(); i += 3)
-                sum = sum + Vector3(group.vertices[i], group.vertices[i + 1], group.vertices[i + 2]);
-            count += group.vertices.size() / 3u;
-        }
+        if (point.DrawnColor != color)
+            continue;
+        sum = sum + point.Position;
+        ++count;
     }
     const float nan = std::numeric_limits<float>::quiet_NaN();
     return count == 0u ? Vector3(nan, nan, nan) : sum * (1.0f / static_cast<float>(count));
@@ -1600,7 +1731,7 @@ TEST_F(SplineToolTests, SelectedSplinesFarFromTheOriginDrawTheirHandlesOnTheirKn
     SelectKnot(*State, road.SplineEntity, 1);
 
     constexpr ViewId kView = 9086;
-    GameEngine::Editor::SceneTools::SplineSceneGizmo gizmo(*world);
+    GameEngine::Editor::SceneTools::SplineSceneGizmo gizmo(*world, &GameEngine::TestUtils::StoppedClock);
     gizmo.SetIsEntitySelectedQuery([&](GameEngine::ECS::EntityHandle entity) {
         return entity == road.SplineEntity || entity == region.SplineEntity;
     });
@@ -1620,7 +1751,7 @@ TEST_F(SplineToolTests, SelectedSplinesFarFromTheOriginDrawTheirHandlesOnTheirKn
     const std::vector<float> farStreams = DrawnGizmoStreams(kView);
     // The eye's sector origin is kFarAnchor: drawn vertices are meters from it.
     const Vector3 knot = (kFarAnchor + roadOffset + Vector3(4.0f, 10.0f, 0.0f)) - kFarAnchor;
-    const Vector3 drawnKnot = DrawnTriangleCentroid(kView, selectedColor);
+    const Vector3 drawnKnot = DrawnCentroid(kView, selectedColor);
 
     ASSERT_FALSE(nearStreams.empty()) << "positive control: the gizmo drew the splines";
     ASSERT_EQ(farStreams.size(), nearStreams.size());
@@ -1655,7 +1786,7 @@ TEST_F(SplineToolTests, AFarDrapeFollowsItsSplineAndItsAnchor)
     world->AddComponentImmediate(spline.SplineEntity, WorldTransform{});
 
     constexpr ViewId kView = 9087;
-    GameEngine::Editor::SceneTools::SplineSceneGizmo gizmo(*world);
+    GameEngine::Editor::SceneTools::SplineSceneGizmo gizmo(*world, &GameEngine::TestUtils::StoppedClock);
     const Vector3 offset(0.012f, 0.0f, 0.007f);
     const WorldPosition eye = kFarAnchor + Vector3(4.0f, 20.0f, -30.0f);
     const Vector3 knot(0.0f, 10.0f, 0.0f);
@@ -1690,28 +1821,6 @@ TEST_F(SplineToolTests, AFarDrapeFollowsItsSplineAndItsAnchor)
     settings.SetDrapeToSurface(drapeBefore);
 }
 
-// Appends the points of the xyz stream `xyz` to `out`.
-void AppendXyzPoints(const std::vector<float>& xyz, std::vector<Vector3>& out)
-{
-    for (std::size_t i = 0; i + 2 < xyz.size(); i += 3)
-        out.emplace_back(xyz[i], xyz[i + 1], xyz[i + 2]);
-}
-
-// The xyz vertices of the line and triangle groups drawn in `color`.
-std::vector<Vector3> DrawnVerticesOfColor(ViewId view, const GameEngine::Color& color)
-{
-    std::vector<Vector3> vertices;
-    if (const auto* lines = GameEngine::Editor::SceneTools::GetGizmoLineGroups(view))
-        for (const auto& group : *lines)
-            if (group.color == color)
-                AppendXyzPoints(group.vertices, vertices);
-    if (const auto* triangles = GameEngine::Editor::SceneTools::GetGizmoTriangleGroups(view))
-        for (const auto& group : *triangles)
-            if (group.color == color)
-                AppendXyzPoints(group.vertices, vertices);
-    return vertices;
-}
-
 // The gizmo draws a knot stem in the spline color at this fraction of its alpha (kKnotStemAlphaScale).
 constexpr float kKnotStemAlphaScale = 0.5f;
 
@@ -1731,14 +1840,14 @@ TEST_F(SplineToolTests, TheKnotStemsOfASelectedDrapedSpline300KmOutEndOnTheGroun
     PlaceRoot(world, spline.SplineEntity, kFarAnchor + Vector3(0.012f, 0.0f, 0.007f));
 
     constexpr ViewId kView = 9088;
-    GameEngine::Editor::SceneTools::SplineSceneGizmo gizmo(*world);
+    GameEngine::Editor::SceneTools::SplineSceneGizmo gizmo(*world, &GameEngine::TestUtils::StoppedClock);
     gizmo.SetSelectionQuery([&spline] { return spline.SplineEntity; });
     RenderSplineGizmoFrame(gizmo, world, kView, kFarAnchor + Vector3(4.0f, 20.0f, -30.0f));
 
     // The stems draw in meters from the eye's sector origin kFarAnchor.
     const GameEngine::Color splineColor = GameEngine::ColorUtils::UnpackArgb(settings.GetSplineColor());
     const GameEngine::Color stemColor(splineColor.r, splineColor.g, splineColor.b, splineColor.a * kKnotStemAlphaScale);
-    const std::vector<Vector3> stems = DrawnVerticesOfColor(kView, stemColor);
+    const std::vector<Vector3> stems = DrawnPointsOfColor(kView, stemColor);
     const float ground = GameEngine::Editor::SceneTools::kDrapeSurfaceLiftMetres;
     std::size_t lowerEnds = 0;
     for (const Vector3& vertex : stems)
@@ -1766,7 +1875,7 @@ TEST_F(SplineToolTests, ADrapeUnderAnAnchorWithAHeightGivesTheGroundInItsFrame)
     ASSERT_EQ(anchor.Y, 20480.0) << "precondition: the anchor has a height";
     CreateFlatTerrain(world, 40.0f, anchor + Vector3(0.0f, 3.5f, 0.0f));
     float frameY = 0.0f;
-    ASSERT_TRUE(GameEngine::Editor::SceneTools::DrapeRayDown(*world, anchor, Vector3(1.0f, 10.0f, 1.0f), {}, frameY,
+    ASSERT_TRUE(GameEngine::Editor::SceneTools::DrapeRayDown(*world, anchor, Vector3(1.0f, 10.0f, 1.0f), frameY,
                                                              nullptr, GameEngine::Components::SplineConformTarget::Scene));
     EXPECT_NEAR(frameY, 3.5f, 1.0e-3f);
 }
@@ -1797,7 +1906,7 @@ std::pair<float, float> DrapeOverABoxThatRises(World* world, const WorldPosition
     const GameEngine::ECS::EntityHandle box =
         AddBoxMesh(world, sector + Vector3(knotX, 1.0f, 0.0f), Vector3(propWidth, 2.0f, 2.0f));
 
-    GameEngine::Editor::SceneTools::SplineSceneGizmo gizmo(*world);
+    GameEngine::Editor::SceneTools::SplineSceneGizmo gizmo(*world, &GameEngine::TestUtils::StoppedClock);
     const WorldPosition eye = sector + Vector3(4.0f, 20.0f, -30.0f);
     RenderSplineGizmoFrame(gizmo, world, view, eye);
     const float before = DrawnHeightAtKnot(view, knotX);
@@ -1813,6 +1922,53 @@ std::pair<float, float> DrapeOverABoxThatRises(World* world, const WorldPosition
     GameEngine::Editor::SceneTools::ResetGizmoLineGroups(view);
     GameEngine::Editor::SceneTools::ResetGizmoTriangleGroups(view);
     return {before, after};
+}
+
+// A pointer move with no button casts no ray onto the scene: nothing reads where it lands. A stroke casts one for
+// each move, and takes the tree that is ready: while the tree's work runs the move gives no sample, and the work is
+// not taken over.
+TEST_F(SplineToolTests, AMoveCastsARayOnlyInAStrokeAndDoesNotWaitForTheSceneTree)
+{
+    World* world = GetWorld();
+    auto* jobSystem = world->GetJobSystem();
+    JobSystem::WorkStealingThreadPool pool(1);
+    world->SetJobSystem(&pool);
+    CreateFlatTerrain(world, 40.0f);
+    const auto box = AddBoxMesh(world, WorldPosition{100.0, 0.0, 100.0}, Vector3(1.0f, 1.0f, 1.0f));
+    const GameEngine::Scene::SceneTlas& tlas = GameEngine::Scene::GetSceneTlas(*world);
+    SplineTool tool(*world);
+    const auto pointer = [](PointerPhase phase, float x, PointerButton button)
+    {
+        ScenePointerEvent event = MakePointer(phase, 100.0f + 10.0f * x, 100.0f, Vector3(x, 10.0f, 0.0f), Vector3(0.0f, -1.0f, 0.0f));
+        event.button = button;
+        return event;
+    };
+
+    const uint64_t before = tlas.GetRequestCountForTesting();
+    tool.OnPointerEvent(pointer(PointerPhase::Move, 0.0f, PointerButton::None));
+    tool.OnPointerEvent(pointer(PointerPhase::Move, 1.0f, PointerButton::None));
+    EXPECT_EQ(tlas.GetRequestCountForTesting(), before) << "a move with no button asked for the tree";
+
+    tool.OnPointerEvent(pointer(PointerPhase::Down, 0.0f, PointerButton::Left));
+    EXPECT_GT(tlas.GetRequestCountForTesting(), before) << "positive control: a press casts a ray";
+    {
+        GameEngine::TestUtils::WorkerBlocker blocker(pool);
+        auto* transform = world->GetComponentForWrite<WorldTransform>(box);
+        transform->Position.Y += 1.0;
+        ++transform->Version;
+        tool.OnPointerEvent(pointer(PointerPhase::Move, 1.0f, PointerButton::Left)); // asks for the tree of the moved box
+        tool.OnPointerEvent(pointer(PointerPhase::Move, 2.0f, PointerButton::Left));
+        EXPECT_TRUE(tlas.IsWorkInFlightForTesting()) << "a move of the stroke waited for the tree";
+    }
+    while (tlas.IsWorkInFlightForTesting())
+        std::this_thread::yield();
+    tool.OnPointerEvent(pointer(PointerPhase::Move, 3.0f, PointerButton::Left));
+    tool.OnPointerEvent(pointer(PointerPhase::Up, 6.0f, PointerButton::Left));
+    size_t splines = 0;
+    world->Query<GameEngine::ECS::Read<SplineComponent>>().Each(
+        [&splines](GameEngine::ECS::EntityHandle, const SplineComponent&) { ++splines; });
+    EXPECT_EQ(splines, 1u) << "the stroke made no spline";
+    world->SetJobSystem(jobSystem);
 }
 
 // Far out a 32-bit world box of a run rounds its edges by more than a narrow mesh is wide. The drape reads the
@@ -2171,14 +2327,102 @@ TEST_F(SplineToolTests, AStrokeEndingWithinTheReachOfASplinesEndJoinsIt)
     }
 }
 
+// The Inspector states the number of points: a stroke that adds points to a spline asks for its section again.
+TEST_F(SplineToolTests, AStrokeThatExtendsASplineBuildsItsInspectorSectionAgain)
+{
+    ScopedSplineSnapSettings scope("SplineStrokeExtendInspector");
+    World* world = GetWorld();
+    const SnapCase snapCase = SnapCases().front();
+    CreateFlatTerrain(world, 400.0f);
+    SplineEditorSettings::Get().SetConstantScreenSize(snapCase.ConstantScreenSize);
+    const auto lane = MakeNamedSpline(world, "Mill Lane", {{-40.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}}, false,
+                                      std::nullopt);
+    using GameEngine::Editor::EditorChangeNotifications;
+    EditorChangeNotifications notifications;
+    size_t pointsAtTheRebuild = 0;
+    (void)notifications.SubscribeComponentChanged(
+        [&](const EditorChangeNotifications::ComponentChangedEvent& event)
+        {
+            if (event.entity == lane && event.kind == EditorChangeNotifications::ChangeKind::InspectorRebuild)
+                pointsAtTheRebuild = DataOf(world, lane)->Points.size();
+        });
+    SplineTool tool(*world);
+    tool.SetChangeNotifications(&notifications);
+
+    Stroke(tool, {{40.0f, 0.0f, 0.0f}, {20.0f, 0.0f, 0.0f}, {snapCase.Reach * 0.5f, 0.0f, 0.0f}}, snapCase.Height);
+    ASSERT_GT(DataOf(world, lane)->Points.size(), 2u);
+    EXPECT_EQ(pointsAtTheRebuild, DataOf(world, lane)->Points.size());
+}
+
+// A listener of the world's structure reads the whole scene. An edit of points adds and removes no entity, so the
+// spline alone is reported.
+TEST_F(SplineToolTests, AnEditOfPointsIsReportedForItsSplineAndNotAsAStructureChange)
+{
+    ScopedSplineSnapSettings scope("SplineEditReport");
+    World* world = GetWorld();
+    const SnapCase snapCase = SnapCases().front();
+    SplineEditorSettings::Get().SetConstantScreenSize(snapCase.ConstantScreenSize);
+    for (const bool records : {true, false})
+    {
+        const std::string what = records ? "with an undo history" : "with no undo history";
+        world->Clear();
+        CreateFlatTerrain(world, 400.0f);
+        const auto lane = MakeNamedSpline(world, "Mill Lane", {{-40.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}}, false,
+                                          std::nullopt);
+        using GameEngine::Editor::EditorChangeNotifications;
+        EditorChangeNotifications notifications;
+        int commits = 0;
+        int structureChanges = 0;
+        (void)notifications.SubscribeComponentChanged(
+            [&commits, lane](const EditorChangeNotifications::ComponentChangedEvent& event)
+            { commits += event.entity == lane && event.kind == EditorChangeNotifications::ChangeKind::Commit ? 1 : 0; });
+        (void)notifications.SubscribeWorldStructureChanged(
+            [&structureChanges](const EditorChangeNotifications::WorldStructureChangedEvent&) { ++structureChanges; });
+        GameEngine::Editor::UndoRedoService undo;
+        SplineTool tool(*world);
+        tool.SetChangeNotifications(&notifications);
+        if (records)
+            tool.SetUndoRedoService(&undo);
+        tool.SetSelectionListQuery([lane] { return std::vector<GameEngine::ECS::EntityHandle>{lane}; });
+
+        const Vector3 end(0.0f, 0.0f, 0.0f);
+        tool.OnPointerEvent(PointerAbove(PointerPhase::Down, end, snapCase.Height, 100.0f));
+        tool.OnPointerEvent(PointerAbove(PointerPhase::Up, end, snapCase.Height, 100.0f));
+        EXPECT_EQ(structureChanges, 0) << "a click on a knot, " << what;
+
+        commits = 0;
+        const Vector3 moved(0.0f, 0.0f, 8.0f);
+        DragKnot(tool, end, moved, snapCase.Height);
+        ASSERT_NEAR(DataOf(world, lane)->Points[1].Position.z, moved.z, 0.01f) << what;
+        EXPECT_EQ(commits, 1) << "a knot drag, " << what;
+        EXPECT_EQ(structureChanges, 0) << "a knot drag, " << what;
+
+        commits = 0;
+        Stroke(tool, {{40.0f, 0.0f, 8.0f}, {20.0f, 0.0f, 8.0f}, {snapCase.Reach * 0.5f, 0.0f, 8.0f}}, snapCase.Height);
+        ASSERT_GT(DataOf(world, lane)->Points.size(), 2u) << what;
+        EXPECT_GE(commits, 1) << "an extension, " << what;
+        EXPECT_EQ(structureChanges, 0) << "an extension, " << what;
+    }
+}
+
 // The stroke's loop close and the end drag's loop close reach as far as the stroke merge; with
-// Auto-Close Loop off no loop closes.
+// Auto-Close Loop off no loop closes. The end drag's close deletes a point, so it builds the Inspector section again.
 TEST_F(SplineToolTests, TheLoopCloseReachesAsFarAsTheMergeAndAutoCloseLoopOffClosesNone)
 {
     ScopedSplineSnapSettings scope("SplineLoopClose");
     World* world = GetWorld();
     const float height = 100.0f;
     const float reach = ReachAtHeight(height);
+    using GameEngine::Editor::EditorChangeNotifications;
+    EditorChangeNotifications notifications;
+    GameEngine::ECS::EntityHandle rebuilt{};
+    std::vector<size_t> pointsAtTheRebuild;
+    (void)notifications.SubscribeComponentChanged(
+        [&](const EditorChangeNotifications::ComponentChangedEvent& event)
+        {
+            if (event.entity == rebuilt && event.kind == EditorChangeNotifications::ChangeKind::InspectorRebuild)
+                pointsAtTheRebuild.push_back(DataOf(world, rebuilt)->Points.size());
+        });
     struct LoopCase
     {
         float Fraction;
@@ -2213,9 +2457,13 @@ TEST_F(SplineToolTests, TheLoopCloseReachesAsFarAsTheMergeAndAutoCloseLoopOffClo
         {
             SplineTool tool(*world);
             tool.SetSelectionListQuery([u] { return std::vector<GameEngine::ECS::EntityHandle>{u}; });
+            tool.SetChangeNotifications(&notifications);
+            rebuilt = u;
+            pointsAtTheRebuild.clear();
             DragKnot(tool, {0.0f, 0.0f, 40.0f}, {0.0f, 0.0f, reach * loop.Fraction}, height);
         }
         EXPECT_EQ(DataOf(world, u)->Closed, loop.Closes) << "drag, " << what;
+        EXPECT_EQ(std::ranges::count(pointsAtTheRebuild, 3u), loop.Closes ? 1 : 0) << "drag, " << what;
     }
 }
 
@@ -2365,8 +2613,21 @@ TEST_F(SplineToolTests, TransformingControlsOnTwoSplinesIsOneUndoStep)
     selection.Controls = {{first.SplineEntity, 0, 1}, {second.SplineEntity, 0, 1}};
     GameEngine::Editor::UndoRedoService undo;
     GameEngine::Editor::SceneTools::TransformTool transform(*world);
+    using GameEngine::Editor::EditorChangeNotifications;
+    EditorChangeNotifications notifications;
+    std::vector<GameEngine::ECS::EntityHandle> committed;
+    (void)notifications.SubscribeComponentChanged(
+        [&committed](const EditorChangeNotifications::ComponentChangedEvent& event)
+        {
+            if (event.kind == EditorChangeNotifications::ChangeKind::Commit)
+                committed.push_back(event.entity);
+        });
+    int structureChanges = 0;
+    (void)notifications.SubscribeWorldStructureChanged(
+        [&structureChanges](const EditorChangeNotifications::WorldStructureChangedEvent&) { ++structureChanges; });
     SplineTool spline(*world);
     spline.SetUndoRedoService(&undo);
+    spline.SetChangeNotifications(&notifications);
     spline.SetTransformTool(&transform);
     GameEngine::Editor::SceneTools::GizmoCollector collector;
     spline.GatherGizmos(collector);
@@ -2389,14 +2650,44 @@ TEST_F(SplineToolTests, TransformingControlsOnTwoSplinesIsOneUndoStep)
     up.phase = PointerPhase::Up;
     ASSERT_TRUE(gizmo->HandlePointerEvent(up, hit));
     EXPECT_EQ(undo.GetUndoCount(), 1u);
+    EXPECT_EQ(committed, (std::vector{first.SplineEntity, second.SplineEntity}));
+    EXPECT_EQ(structureChanges, 0) << "a move of points adds and removes no entity";
     EXPECT_FLOAT_EQ(service->GetSplineData(firstHandle)->Points[0].Position.x, before.x + 2);
     EXPECT_FLOAT_EQ(service->GetSplineData(secondHandle)->Points[0].Position.x, before.x + 2);
+    const GameEngine::uint64 firstMoved = service->GetSplineData(firstHandle)->Version;
+    const GameEngine::uint64 secondMoved = service->GetSplineData(secondHandle)->Version;
     undo.Undo();
     EXPECT_FLOAT_EQ(service->GetSplineData(firstHandle)->Points[0].Position.x, before.x);
     EXPECT_FLOAT_EQ(service->GetSplineData(secondHandle)->Points[0].Position.x, before.x);
+    const GameEngine::uint64 firstUndone = service->GetSplineData(firstHandle)->Version;
+    const GameEngine::uint64 secondUndone = service->GetSplineData(secondHandle)->Version;
+    EXPECT_GT(firstUndone, firstMoved) << "a reader of the version misses the undo";
+    EXPECT_GT(secondUndone, secondMoved) << "a reader of the version misses the undo";
     undo.Redo();
     EXPECT_FLOAT_EQ(service->GetSplineData(firstHandle)->Points[0].Position.x, before.x + 2);
     EXPECT_FLOAT_EQ(service->GetSplineData(secondHandle)->Points[0].Position.x, before.x + 2);
+    EXPECT_GT(service->GetSplineData(firstHandle)->Version, firstUndone) << "a reader of the version misses the redo";
+    EXPECT_GT(service->GetSplineData(secondHandle)->Version, secondUndone) << "a reader of the version misses the redo";
+
+    // The history records the step of a drag before the button is released: the rest of the drag writes nothing.
+    ASSERT_TRUE(gizmo->HandlePointerEvent(down, hit));
+    ASSERT_TRUE(gizmo->HandlePointerEvent(move, hit));
+    undo.CommitPendingEdit();
+    ASSERT_FLOAT_EQ(service->GetSplineData(firstHandle)->Points[0].Position.x, before.x + 4);
+    GameEngine::Editor::TestStubs::SetTestPointerRay(move, down.AnchorRay.origin + Vector3{5, 0, 0},
+                                                     down.AnchorRay.direction);
+    gizmo->HandlePointerEvent(move, hit);
+    EXPECT_FLOAT_EQ(service->GetSplineData(firstHandle)->Points[0].Position.x, before.x + 4)
+        << "the drag wrote with no undo step";
+    gizmo->HandlePointerEvent(up, hit);
+
+    // A save ends the step of a drag that did not move yet. The release changes nothing, so it announces no change:
+    // that would mark the saved scene as changed.
+    ASSERT_TRUE(gizmo->HandlePointerEvent(down, hit));
+    undo.CommitPendingEdit();
+    committed.clear();
+    gizmo->HandlePointerEvent(up, hit);
+    EXPECT_TRUE(committed.empty());
 }
 
 TEST_F(SplineToolTests, ComponentWritesKeepTheirEnclosingSplineSnapshotAndSeparateThePreviousAction)

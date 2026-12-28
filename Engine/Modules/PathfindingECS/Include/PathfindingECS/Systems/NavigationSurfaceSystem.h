@@ -13,6 +13,11 @@
 #include <optional>
 #include <vector>
 
+namespace GameEngine
+{
+class AssetManager;
+} // namespace GameEngine
+
 namespace GameEngine::Components
 {
 struct NavigationSurface;
@@ -41,8 +46,9 @@ class NavigationGridBake;
 class NavigationMeshBake;
 
 // Bakes every NavigationSurface: when it first appears (or after its map was released) and on
-// RequestBake. A mesh surface that appears with BakedData loads the tiles it holds instead of
-// building them, and counts the ones whose content changed since as stale. A baked mesh surface
+// RequestBake. A mesh surface that appears with BakedData puts the tiles it holds into its map before the
+// bake waits for a terrain, a recipe or a model, so agents walk them meanwhile. The bake then builds none of
+// them again, and counts the ones whose content changed since as stale. A baked mesh surface
 // keeps a queue of dirty tiles, fed by terrain edits (each terrain's dirty-region log), carving
 // NavigationObstacles, Navigation::MarkDirty (kept while the surface bakes or loads) and its stale
 // tiles; it takes at most kTileRebakesPerUpdate of them per update, rebuilds those whose content
@@ -84,10 +90,19 @@ private:
     void StartBake(ECS::World& world, ECS::EntityHandle entity, Components::NavigationSurface& surface,
                    const Components::WorldTransform* transform, JobSystem::WorkStealingThreadPool* pool,
                    SurfaceRecord& record);
-    // The first model the bake reads that is still loading, or a null GUID. Requests the load of
-    // every model that is not resident; a model whose load ended without it is left out of the
-    // bake, with one warning.
+    // Puts the tiles of `data`, the surface's BakedData, into a map that holds no bake, at most
+    // kTileSnapshotsPerUpdate per update. False while tiles are left. True, with nothing put in, when the data
+    // was made for other settings or for bounds that are known to differ.
+    bool ServeBakedData(ECS::World& world, ECS::EntityHandle entity, Components::NavigationSurface& surface,
+                        const Components::WorldTransform* transform, const NavigationTerrainSource& terrain,
+                        const std::shared_ptr<const Pathfinding::NavSurfaceData>& data, SurfaceRecord& record);
+    // The first model the bake reads that is still loading, or a null GUID. Scans the scene when nothing of its last
+    // list is left to wait for, and requests each listed model that the scene's resolve does not hold (the resolve
+    // loads those in its own order). A model whose load ended without it is left out of the bake, with one warning.
     GUID FirstLoadingModel(ECS::World& world, ECS::EntityHandle entity, SurfaceRecord& record);
+    // The first model of the record's list that is still loading, or a null GUID at the end of the list.
+    static GUID NextListedModel(ECS::World& world, ECS::EntityHandle entity, AssetManager& assets,
+                                SurfaceRecord& record);
     // The surface's BakedData once it has loaded; null while it loads (`outLoading`) or when it
     // cannot load (one warning). Requests the load.
     std::shared_ptr<const Pathfinding::NavSurfaceData> ResolveBakedData(ECS::EntityHandle entity,
@@ -125,6 +140,11 @@ private:
     // leaves the surface Failed, logged once.
     void PublishGridBake(ECS::World& world, ECS::EntityHandle entity, Components::NavigationSurface& surface,
                          SurfaceRecord& record);
+    // Makes the surface's map an empty mesh of `tilesX` by `tilesZ` tiles and stops the crowd on the old one.
+    // False when the mesh refuses the settings or the chart.
+    bool StartEmptyMesh(ECS::World& world, Components::NavigationSurface& surface,
+                        const Pathfinding::NavMeshSettings& settings, const Pathfinding::NavMeshChart& chart,
+                        uint32 tilesX, uint32 tilesZ, SurfaceRecord& record);
     // Puts the pending layout of the mesh bake into the surface's mesh: a new mesh when the tiles differ.
     // False when the mesh refuses it.
     bool ApplyMeshLayout(ECS::World& world, Components::NavigationSurface& surface, SurfaceRecord& record);

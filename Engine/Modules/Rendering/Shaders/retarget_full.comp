@@ -13,8 +13,8 @@
 //   Phase 1c: sample clip hip translation (single thread).
 //   Phase 1d: crossfade only — slerp previous → current by blendAlpha.
 //   Phase 2:  source FK walk (lane 0 serial; topo-ordered).
-//   Phase 3:  target FK walk (lane 0 serial; canonical routing branch;
-//             non-canonical bones use bind local). Bone world transforms
+//   Phase 3:  target FK walk (lane 0 serial; a bone with a source bone
+//             turns with it, other bones use bind local). Bone world transforms
 //             compose translation, rotation and rest scale.
 //   Phase 4:  parallel build skin mat4s, write into SkinPaletteAtlas.
 //
@@ -55,7 +55,7 @@ struct CharacterParams {
     uint  prevClipHeaderIdx;    // crossfade source clip header, kInvalid when not blending
     float prevClipTime;
     float blendAlpha;           // weight of the current clip
-    uint  _pad;
+    uint  paletteJointCount;    // joints in the atlas slot: the most rows the character writes
 };
 
 layout(set = 0, binding = 2, std430) restrict readonly buffer Chars {
@@ -138,13 +138,14 @@ struct RigHeader {
     uint  tgtBindCorrection;
     uint  srcHipBoneIndex;
     uint  tgtHipBoneIndex;
-    float hipScale;
+    uint  hipTranslationMap;
     uint  translationTgtBones;
     uint  translationTgtBoneCount;
     uint  tgtInverseBind;
     uint  tgtJointNodes;
     uint  tgtMeshRootInverse;
     uint  tgtRestScale;
+    vec3  srcHipRestPos;      // the source hips' rest translation, for a clip without a hips translation channel
 };
 
 RigHeader readRigHeader(uint hOff) {
@@ -169,13 +170,14 @@ RigHeader readRigHeader(uint hOff) {
     r.tgtBindCorrection        = floatBitsToUint(v2.w);
     r.srcHipBoneIndex          = floatBitsToUint(v3.x);
     r.tgtHipBoneIndex          = floatBitsToUint(v3.y);
-    r.hipScale                 = v3.z;
+    r.hipTranslationMap        = floatBitsToUint(v3.z);
     r.translationTgtBones      = floatBitsToUint(v3.w);
     r.translationTgtBoneCount  = floatBitsToUint(v4.x);
     r.tgtInverseBind           = floatBitsToUint(v4.y);
     r.tgtJointNodes            = floatBitsToUint(v4.z);
     r.tgtMeshRootInverse       = floatBitsToUint(v4.w);
     r.tgtRestScale             = floatBitsToUint(v5.x);
+    r.srcHipRestPos            = v5.yzw;
     return r;
 }
 
@@ -214,6 +216,12 @@ vec4 qmul(vec4 a, vec4 b) {
 }
 vec4 qinv(vec4 q) { return vec4(-q.xyz, q.w); }   // unit quat: inverse = conjugate
 vec4 qnorm(vec4 q) { float l = length(q); return (l > 1e-8) ? q / l : vec4(0,0,0,1); }
+// Rotate v by the unit quaternion q, as glm's quat * vec3.
+vec3 qrotate(vec4 q, vec3 v) {
+    vec3 uv = cross(q.xyz, v);
+    vec3 uuv = cross(q.xyz, uv);
+    return v + ((uv * q.w) + uuv) * 2.0;
+}
 vec4 qslerpShort(vec4 a, vec4 b, float t) {
     if (dot(a, b) < 0.0) b = -b;
     return qnorm(mix(a, b, t));
@@ -279,23 +287,24 @@ vec4 sampleBoneRotation(ClipHeader h, ClipSampleAt at, uint bi, out uint boneIdx
     return qslerpShort(r0, r1, at.frac);
 }
 
-// The hip's sampled translation; zero when the clip has no hip channel.
-vec3 sampleHipTranslation(ClipHeader h, ClipSampleAt at, uint hipBone) {
+// The hip's sampled translation; hipRest when the clip has no hip translation channel,
+// as the CPU path plays such a clip with the hips at the source's rest.
+vec3 sampleHipTranslation(ClipHeader h, ClipSampleAt at, uint hipBone, vec3 hipRest) {
     if (hipBone == kInvalid || h.transCount == 0u)
-        return vec3(0.0);
+        return hipRest;
     // Find the hip's transSlot by walking the bone records.
     for (uint bi = 0u; bi < h.boneCount; ++bi) {
         uvec4 rec = readClipBoneRec(h.firstBoneVec4 + bi);
         if (rec.x == hipBone) {
             if (rec.z == kInvalid)
-                return vec3(0.0);
+                return hipRest;
             uint base = h.firstSampleVec4 + h.boneCount;
             vec3 p0 = clip.data[base + at.i0 * at.stride + rec.z].xyz;
             vec3 p1 = clip.data[base + at.i1 * at.stride + rec.z].xyz;
             return mix(p0, p1, at.frac);
         }
     }
-    return vec3(0.0);
+    return hipRest;
 }
 
 // ---------------------------------------------------------------------------
@@ -367,9 +376,10 @@ void main() {
     // needs the trans block.
     // -----------------------------------------------------------------------
     if (tid == 0u) {
-        s_hipTrans = sampleHipTranslation(ch, at, rh.srcHipBoneIndex);
+        s_hipTrans = sampleHipTranslation(ch, at, rh.srcHipBoneIndex, rh.srcHipRestPos);
         if (blending)
-            s_hipTrans = mix(sampleHipTranslation(prevCh, prevAt, rh.srcHipBoneIndex), s_hipTrans, blendWeight);
+            s_hipTrans = mix(sampleHipTranslation(prevCh, prevAt, rh.srcHipBoneIndex, rh.srcHipRestPos), s_hipTrans,
+                             blendWeight);
     }
     barrier();
 
@@ -396,12 +406,24 @@ void main() {
     barrier();
 
     // -----------------------------------------------------------------------
-    // Phase 3 — single-thread target FK walk. Canonical bones apply the
-    // precomputed BindCorrection; non-canonical bones use bind local. Each world
+    // Phase 3 — single-thread target FK walk. A bone with a source bone applies
+    // the precomputed BindCorrection; other bones use bind local. Each world
     // transform is T * R * S with the rest scale, as in the CPU palette.
     // -----------------------------------------------------------------------
     if (tid == 0u) {
-        vec3 scaledHip = s_hipTrans * rh.hipScale;
+        // As RetargetNode::MapTranslation: up the source ancestors as the clip turns them
+        // (s_srcRot, parent first, with rest scale), then into the target hips' parent space.
+        vec4 hipMap0 = rig.data[rh.hipTranslationMap + 0u];
+        uint hipAncestorCount = floatBitsToUint(hipMap0.w);
+        vec3 scaledHip = s_hipTrans;
+        for (uint a = 0u; a < hipAncestorCount; ++a) {
+            vec4 ancestor = rig.data[rh.hipTranslationMap + 3u + a];
+            scaledHip = qrotate(qnorm(s_srcRot[floatBitsToUint(ancestor.w)]), ancestor.xyz * scaledHip);
+        }
+        mat3 hipMap = mat3(hipMap0.xyz,
+                           rig.data[rh.hipTranslationMap + 1u].xyz,
+                           rig.data[rh.hipTranslationMap + 2u].xyz);
+        scaledHip = hipMap * scaledHip;
         for (uint i = 0u; i < rh.tgtBoneCount; ++i) {
             uint b = readRigU32Packed(rh.tgtDepthSortedTopo, i);
             uint p = readRigU32Packed(rh.tgtParentIndices, b);
@@ -435,7 +457,9 @@ void main() {
     // Phase 4 — parallel build skin mat4 per joint, write to atlas.
     // -----------------------------------------------------------------------
     mat4 mri = readRigMat4(rh.tgtMeshRootInverse);
-    for (uint j = tid; j < rh.skinJointCount; j += WG) {
+    // A rig pair with more skin joints than the slot holds writes no row past the slot.
+    uint jointCount = min(rh.skinJointCount, cp.paletteJointCount);
+    for (uint j = tid; j < jointCount; j += WG) {
         uint b = readRigU32Packed(rh.tgtJointNodes, j);
         if (b >= rh.tgtBoneCount) continue;
         mat4 worldTRS = loadTgtWorld(b);

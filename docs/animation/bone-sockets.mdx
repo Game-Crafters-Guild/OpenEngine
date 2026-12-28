@@ -1,0 +1,208 @@
+---
+title: Bone sockets
+description: Hold a sword, a shield or a torch in a character's hand with a BoneSocket entity that follows a bone of the drawn pose.
+sidebar:
+  order: 7
+---
+
+A bone socket is an entity under a character that follows one bone of the character's animated skeleton. Put a held item under the socket, and the item follows the bone in the frame the body is drawn. A sword stays in the hand through a swing, a crossfade, a retargeted clip, and an animation graph.
+
+## Hold an item in a hand
+
+1. Create an entity under the character in the Hierarchy. Name it for its place, for example `RightHand`.
+2. Add a `BoneSocket` component to it. It is in the Animation category of Add Component.
+3. In the Inspector, open the **Bone** field and pick the bone. The list starts with the humanoid slots that the character's rig maps, such as **Right Hand**, each with its bone. The bones of the character's skeleton follow, each by its key: a bone's name when no other bone has it, else a key such as `Hand#2` (see [Bone keys](#bone-keys)). Type to filter the list: `hand` finds the hand slots and the hand bones.
+4. Put the held item under the socket entity. The item's own `Transform` is its grip: its place and turn in the hand.
+5. Set **Position Offset** and **Rotation Offset** of the socket to move the grip point of every item in that hand, for example to the center of the palm.
+
+A character that plays a clip made for another rig, through the [humanoid retargeter](humanoid-retargeting.mdx), holds the item in the same way. The **Right Hand** slot names the hand of the character's own rig, not the rig of the clip, and the item follows the retargeted hand in the frame that the body is drawn.
+
+The engine writes the `Transform` of the socket entity each frame. Do not edit that `Transform`: edit the socket's offsets, or the item's `Transform`. While the socket follows its bone, the Inspector shows the socket entity's `Transform` read-only, with a notice that names the offsets to edit.
+
+Pick a humanoid slot when the character has a humanoid rig: the same prefab then finds the hand on every humanoid character. Pick a bone for a bone that no slot covers, such as a weapon bone or a cloak bone.
+
+## Place a socket against a pose
+
+In the Bone Socket section of the Inspector, under the Bone field, a notice states what the socket follows, for example "Bone socket 'RightHand' follows the bone 'hand_r' of 'Knight', the bone of its humanoid slot Right Hand." When the socket cannot follow a bone, the notice states what to do. For a bone key with a close match, the notice has a button that picks the closest key: a key that differs only by letter case comes first, and when the key states a side, a bone whose name states the other side is never offered (for "hand_R", the button picks "hand_r", never "hand_l"). A name states a side with "l", "left", "r" or "right" in any case, set apart by a separator or by a change from lower to upper case: "hand_R", "Hand.L", "LeftHand" and "HandL" do, "RHand" does not. When several keys are equally close, the notice names them and has no button; pick one in the Bone field.
+
+**Preview Pose** sets the pose the character shows while you edit the scene:
+
+- **Bind pose**: the pose the model was skinned in. The character shows it before any clip plays.
+- A clip of the character: the character holds the clip at **Clip Time**. Drag **Clip Time** to find the frame where the hand grips the item, and set the offsets or the item's grip there.
+
+The scene does not save the preview pose, and it is not an undo step. In play mode, the game poses the character, and the preview pose is off.
+
+A character prefab can carry its sockets (`RightHand`, `LeftHand`, `Back`, `Hip`) with no item under them. To hold an item, put it under a socket in the scene or in the prefab: drag the item onto the socket entity in the Hierarchy. The item's `Transform` then is its grip in the socket's space, so set it to the grip. A script picks an item up, drops it and swaps it with one call each: see [Hold, drop and swap from a script](#hold-drop-and-swap-from-a-script).
+
+## The fields
+
+| Field | Meaning |
+|---|---|
+| `HumanBone` | The humanoid slot of the bone. The character's humanoid rig maps the slot to a bone of its skeleton, so one prefab works on every humanoid rig. `None` selects the bone by `BoneName`. |
+| `BoneName` | The key of a bone in the character's skeleton (see [Bone keys](#bone-keys)). The socket uses it when `HumanBone` is `None`, or when the rig maps no bone to the slot. |
+| `PositionOffset` | The place of the socket from the bone, in the units of the character's space: meters for a character at scale 1. |
+| `RotationOffset` | The turn of the socket from the bone. |
+| `InheritBoneScale` | Off (the default): the socket takes the bone's place and turn, and not its scale. On: the socket takes the whole bone frame, scale included. |
+
+The character is the nearest parent of the socket with a skeleton. For a model with several meshes, the socket can also sit under the model's root: the socket then follows the skeleton of the model's skinned meshes.
+
+## Animated models without a skinned mesh
+
+A model whose nodes animate and that draws no skinned mesh (a machine, a door, a turret) uses bone sockets for its moving parts. When the model is placed, each node that places a part, a camera or a light gets an entity under the model's root. That entity holds a `BoneSocket` that names the node, with `InheritBoneScale` on, and the drawn parts of the node are its children with an identity `Transform`. The node entity follows the node's pose, and its parts follow it. An edit of a part, its scale included, stays through a save and a load.
+
+The model computes its pose only while something drives it: an `Animator` on the model or above it, a timeline, a graph, or a clip that a script writes. A still model computes no pose, and each node entity sits at its node's rest place. Its sockets report `Attached`.
+
+An FBX model with helper nodes uses each helper as the entity of its node. On a skinned model, a helper above a skinned mesh stays a plain entity. Another node entity of a skinned model follows its node only while it carries a child, a mesh, a camera or a light. An empty one keeps its place, so the character keeps its GPU pose path. Put an item under it, and it follows its node from the next frame. A socket that you add always follows its bone.
+
+## Bone keys
+
+Each bone of an imported skeleton has a key that selects exactly that bone. Keys are case-sensitive, and each key has at most 63 bytes.
+
+| Bone | Key |
+|---|---|
+| A name that no other bone has, or the first bone of a name | The name: `Blade` |
+| A later bone with the same name | The name and its count: the second `Blade` is `Blade#2` |
+| A bone with no name | `Node#` and the bone's index in the file: `Node#7` |
+| A name longer than 63 bytes | At most its first 54 bytes, cut between two characters, then `~` and eight hex digits made from the whole name |
+| A derived key that another bone already holds | The key, `@`, and the bone's index: `Blade#2@4` |
+
+A unique name of at most 63 bytes is always its own key. A derived key (`#`, `Node#` or `@`) depends on the other nodes of the file. It can change when a new export adds, removes, renames or reorders nodes, and a socket then follows another bone with no warning, or finds no bone and reports `NoBone`. When an import derives such a key, the log names the model and the keys. To keep a selection through a new export, give the nodes unique names in the source file.
+
+An FBX import adds a root node with no name above the file's own nodes. Its key is `Node#0`. This key does not move, so the import's log line leaves it out. If a node of the file is itself named `Node#0`, the root takes `Node#0@0`, and the log line lists it.
+
+A clip still binds its channels by the bone names as the file gives them.
+
+## Scale and mirrored bones
+
+With `InheritBoneScale` off, the socket keeps the bone's place and takes the rotation closest to the bone's frame. The bone's scale and shear do not reach the socket. A held item keeps its own size on an armature that is scaled to centimeters, and on a bone that the clip squashes.
+
+A mirrored bone (a left limb made by mirroring a right one) has a frame that flips one axis. The socket turns such a frame back into a proper rotation by negating its X axis, so a rigid item is never drawn mirrored. Author the socket's offsets in that frame.
+
+With `InheritBoneScale` on, the socket takes the bone frame as it is, mirroring included. Use it for an item that must squash and stretch with the bone.
+
+## When the socket is exact
+
+A socket is placed from the pose the body is drawn with, in the same frame, on every animation path: a clip, a crossfade, a retargeted clip, and an animation graph. To make this possible, a character with a socket computes its pose on the CPU. A character with no socket can compute its pose on the GPU.
+
+:::caution[A socket costs the CPU pose path]
+
+A character draws from its CPU pose for as long as it has a socket. A socket that a script creates at run time moves the body to the CPU path in that frame. Give a character its sockets in its prefab, so that holding or releasing an item never changes how the body is posed. Crowd characters that only carry an item in their mesh need no socket.
+
+:::
+
+Before a clip plays, for example in the editor with no preview, the body draws its bind pose, and the socket sits at the bone's place in the bind pose. On a model that draws no skinned mesh, the socket sits at its node's rest place. When an editor preview stops, the body and its sockets go back to the bind pose. When a clip stops or pauses in the game, the socket keeps the last pose. A character whose pose does not change writes no socket.
+
+A character that physics, a character controller, or navigation moves after the transform hierarchy has run moves its children in the same frame. This holds for an item under a socket as for any other child.
+
+## What the socket reports
+
+The `BoneSocketStatus` component on the socket entity holds the socket's state. The engine writes it, and a script reads it.
+
+| State | Meaning | Fix |
+|---|---|---|
+| `Pending` | The socket is not resolved yet, or the character's humanoid rig is still loading. | Wait a frame. |
+| `Attached` | The socket follows its bone. | None. |
+| `NoCharacter` | No parent of the socket has a skeleton. | Move the socket entity under the character in the Hierarchy. |
+| `NoBone` | The character has no bone that the socket names. | Pick a bone in the socket's **Bone** field. The notice names the closest bone, and the log line the closest key. |
+| `NoPose` | The character's model is still loading, it failed to load, or it is not in the project. | Wait for the model to load. If the notice or the log says that the model failed to load, fix the model so that it loads, or pick a bone of the skeleton in the **Bone** field. If the model is not in the project, give the character a model that is. |
+
+Each change to `NoCharacter`, `NoBone`, or `NoPose` writes one warning to the log that names the socket and the fix. A socket whose character's model is still loading writes no warning, because the wait ends by itself; if that load fails, the warning with the fix follows once. Every notice that the Inspector shows for these states says the same, without the socket's name.
+
+## Add a socket from code
+
+:::::tabs
+::::tab[C++]
+
+```cpp title="Give a hand entity a socket on the right hand"
+Components::BoneSocket socket{};
+socket.HumanBone = Animation::HumanBone::RightHand;
+socket.PositionOffset = {0.0f, 0.02f, 0.05f};
+world.AddComponent(handEntity, socket);
+```
+
+::::
+::::tab[C#]
+
+```csharp title="Give a hand entity a socket on the right hand"
+Commands.AddComponent(handEntity, new BoneSocket
+{
+    HumanBone = HumanBone.RightHand,
+    PositionOffset = new Vector3(0.0f, 0.02f, 0.05f),
+});
+```
+
+::::
+:::::
+
+The hand entity must already be a child of the character. A held item is any entity under the socket entity.
+
+## Hold, drop and swap from a script
+
+A script moves a held item between sockets with one call for each step. Each call also cuts the motion history of the item and of every entity under it, so the frame of the move draws no motion streak from the old place to the new one, and an emitter under the item does not spawn along that line. The cut does not reach physics: a kinematic body under the item moves by velocity across the jump, so it sweeps from the old place to the new one in that frame and can push the bodies on its way.
+
+| Call | What it does |
+|---|---|
+| `BoneSocketApi.Hold(world, item, socket, grip)` | Puts `item` under `socket` with `grip` as its `Transform`: its place and turn in the hand, in the socket's space. Returns the socket's `BoneSocketState`. |
+| `BoneSocketApi.Release(world, item, newParent)` | Drops `item`: puts it under `newParent`, or at the scene root for `Entity.None`, and keeps the world pose of its current `Transform`, also after an edit in the same frame. |
+| Swap | A hold into another socket, for example from `Back` to `RightHand`. The item moves in one frame. |
+
+A hold puts the item under the socket when the call returns. The item and every entity under it are at the socket when the call returns only when the socket is `Attached` and a hierarchy pass has composed it; otherwise they take their place from the next resolve pass. A system that runs after the transform hierarchy, such as the post-simulation hook, then sees the item in the hand in the same frame. The call returns the socket's state. `Attached` means that the socket follows its bone, so the item is in the hand. Any other state says why the socket does not follow a bone yet. A socket that the script added in this frame is `Pending`: the item sits at the socket entity's own place for that frame and is in the hand from the next one. Give the character its sockets in its prefab, so that every hold is in the hand at once.
+
+:::::tabs
+::::tab[C#]
+
+```csharp title="Pick up a sword, put it on the back, drop it"
+Transform grip = Transform.FromTRS(WorldPosition.FromVector3(new Vector3(0f, 0.02f, 0.05f)),
+    Quaternion.CreateFromAxisAngle(Vector3.UnitX, 0.3f), Vector3.One);
+BoneSocketApi.Hold(World, sword, rightHand, in grip);
+BoneSocketApi.Hold(World, sword, back, Transform.Identity);
+BoneSocketApi.Release(World, sword, Entity.None);
+```
+
+::::
+::::tab[C++]
+
+```cpp title="Pick up a sword, put it on the back, drop it"
+const Components::Transform grip = Components::Transform::FromTRS(
+    Mathematics::WorldPosition::FromVector3({0.0f, 0.02f, 0.05f}),
+    Mathematics::Quaternion::FromAxisAngle({1.0f, 0.0f, 0.0f}, 0.3f), {1.0f, 1.0f, 1.0f});
+Components::BoneSocketState state{};
+Engine::Renderer::HoldInBoneSocket(world, sword, rightHand, grip, state);
+Engine::Renderer::HoldInBoneSocket(world, sword, back, Components::Transform{}, state);
+Engine::Renderer::ReleaseHeldItem(world, sword, {});
+```
+
+The functions are in `ECSModules/Rendering/Systems/BoneSocketOperations.h` and return what they did: `Applied`, or the reason of a refusal. `HoldInBoneSocket` takes one more argument, a `Components::BoneSocketState&` that gets the socket's state. The C interface of a native script has the same calls: `GE_BoneSocket_Hold` and `GE_BoneSocket_Release` (`Scripting/BoneSocketABI.h`), with the grip as a `GE_ECS_Transform` and the state as a `GE_BoneSocketState`.
+
+::::
+:::::
+
+A teleport or a camera cut is a jump that no socket call makes. Call `HierarchyApi.CutTransformHistory(world, root)` (native `GE_Hierarchy_CutTransformHistory`) in the step or the frame of the jump. To move an entity under another without a socket, call `HierarchyApi.SetParent(world, entity, parent, keepWorldPose)` (native `GE_Hierarchy_SetParent`). With `keepWorldPose`, the entity stays where it is; without it, its `Transform` stays and it takes its place under the new parent. A socket entity that `SetParent` moves to another character follows that character's bone from the next frame.
+
+### Where a bone is
+
+`AnimatorApi.GetBoneWorldTransform(world, character, boneKey)` (native `GE_Animator_GetBoneWorldTransformOnEntity`) returns the world position and rotation of a bone, with no scale, for an aim, a hit test or a trail. `character` is the entity with the skeleton, or the root of its model, and `boneKey` is the bone's key as `BoneName` holds it. The pose is that of the last animation update, the frame the body is drawn with.
+
+Only a bone that a socket of the character watches answers, because only such a bone has a pose on the CPU. A query never moves a body to the CPU pose path. Add a socket for each bone that a script asks about, best in the prefab, and ask when its `BoneSocketStatus` is `Attached`.
+
+### Refusals
+
+A call that cannot do what it asks changes nothing. In C#, it throws `InvalidOperationException`; natively, it returns an error result and `GE_GetLastScriptError` gives the text. The text names the fix.
+
+| Refused | Fix |
+|---|---|
+| The item, the socket or the new parent is not alive | Pass an entity that exists. An entity that `Commands` creates exists from the next frame. |
+| The socket has no `BoneSocket` | Pass the socket entity under the character. |
+| The item has a `BoneSocket` | Pass the held item. Move a socket with `HierarchyApi.SetParent`. |
+| The socket or the new parent is the item or under it | Pass a socket or a parent that is not under the item. |
+| The chain above the socket or the new parent holds more than 256 entities before a root | Pass a socket or a parent nearer to a root. |
+| A grip with a NaN or an infinite value | Give the grip a position, a rotation and a scale within the float range. |
+| No socket of the character watches the bone | Add a socket for the bone under the character. |
+| The character has no skeleton, or no bone with the key | Pass the character with the skeleton, and a key of its skeleton. The text names the closest key, or every key of a tie, and never a bone whose name states the other side. |
+
+### Threads and lifetime
+
+- Call each of these on the main thread, where a C# system runs. A call from a job or from a thread of your own is refused; post it with `MainThread.Post`.
+- An entity handle that is kept after its entity is destroyed is refused as not alive, also when a new entity uses the same index.
+- A destroy that `Commands` queues takes effect at the end of the frame, so the entity is still alive until then: a hold into a socket queued for destruction is done, and after the destroy the item has a parent that does not exist. The transform hierarchy then treats the item as a root, so it lands at its grip pose in world space, near the origin. Release the item before you destroy its socket.
+- Destroying the character entity alone destroys none of its children: its sockets stay, report `NoCharacter`, and keep their items. To remove a character with its sockets and items, despawn its prefab (`Commands.Despawn`); release an item first to keep it.

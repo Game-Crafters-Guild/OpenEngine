@@ -31,7 +31,8 @@ public:
     static bool EnablePreview(ECS::World& world, ECS::EntityHandle rootEntity,
                               const GUID& clipGuid);
 
-    // Disable preview for an entity. Resets AnimatorRef state on the subtree.
+    // Disable preview for an entity. Resets AnimatorRef state on the subtree and puts its skeleton runtimes back in
+    // their bind pose, the pose the body draws before any preview.
     static void DisablePreview(ECS::World& world, ECS::EntityHandle rootEntity);
 
     // Switch the active clip while preview is already on.

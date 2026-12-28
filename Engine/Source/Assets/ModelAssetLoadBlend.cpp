@@ -227,11 +227,6 @@ std::string StripIdPrefix(const char* idName)
     return std::string(idName + 2, length - 2);
 }
 
-float FiniteOr(float value, float fallback)
-{
-    return std::isfinite(value) ? value : fallback;
-}
-
 ImportedMaterialData MakeDefaultBlendMaterial()
 {
     ImportedMaterialData material{};
@@ -263,14 +258,14 @@ ImportedMaterialData ConvertBlendMaterial(const Blender::Material& source,
         ? ("Material_" + std::to_string(fallbackIndex))
         : strippedName;
 
-    material.DiffuseColor[0] = std::max(0.0f, FiniteOr(source.r, kDefaultDiffuseChannel));
-    material.DiffuseColor[1] = std::max(0.0f, FiniteOr(source.g, kDefaultDiffuseChannel));
-    material.DiffuseColor[2] = std::max(0.0f, FiniteOr(source.b, kDefaultDiffuseChannel));
+    material.DiffuseColor[0] = std::max(0.0f, Math::FiniteOr(source.r, kDefaultDiffuseChannel));
+    material.DiffuseColor[1] = std::max(0.0f, Math::FiniteOr(source.g, kDefaultDiffuseChannel));
+    material.DiffuseColor[2] = std::max(0.0f, Math::FiniteOr(source.b, kDefaultDiffuseChannel));
     const float rawAlpha = fileVersion < kBlender280Version ? source.alpha : source.a;
-    material.DiffuseColor[3] = Math::Clamp01(FiniteOr(rawAlpha, 1.0f));
+    material.DiffuseColor[3] = Math::Clamp01(Math::FiniteOr(rawAlpha, 1.0f));
 
-    material.Metallic = Math::Clamp01(FiniteOr(source.metallic, 0.0f));
-    material.Roughness = Math::Clamp01(FiniteOr(source.roughness, kDefaultRoughness));
+    material.Metallic = Math::Clamp01(Math::FiniteOr(source.metallic, 0.0f));
+    material.Roughness = Math::Clamp01(Math::FiniteOr(source.roughness, kDefaultRoughness));
 
     if (source.surface_render_method == kSurfaceRenderMethodForward ||
         source.blend_method == kBlendMethodBlend)
@@ -280,7 +275,7 @@ ImportedMaterialData ConvertBlendMaterial(const Blender::Material& source,
     else if (source.blend_method == kBlendMethodClip)
     {
         material.AlphaMode = AlphaMode::Mask;
-        material.AlphaCutoff = Math::Clamp01(FiniteOr(source.alpha_threshold, kDefaultAlphaCutoff));
+        material.AlphaCutoff = Math::Clamp01(Math::FiniteOr(source.alpha_threshold, kDefaultAlphaCutoff));
     }
     else
     {

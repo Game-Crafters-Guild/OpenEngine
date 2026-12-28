@@ -36,6 +36,7 @@
 #include "UI/UIManager.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <exception>
 #include <filesystem>
 #include <functional>
@@ -64,8 +65,8 @@ constexpr const char* kSavedNotCheckedStatus = "Saved, not checked";
 
 constexpr const char* kModeTooltip = "What the assistant may do in the editor when a new conversation starts; the "
                                      "panel's mode control changes it, and a resumed session keeps its own.";
-constexpr const char* kEffortTooltip = "How much a Claude (Subscription) turn reasons before it answers. The panel's "
-                                       "model button changes it too.";
+constexpr const char* kEffortTooltip = "How much a Claude (Subscription) turn reasons before it answers. The provider "
+                                       "menu in the panel changes it too.";
 constexpr const char* kCodexModelTooltip =
     "The model a Codex (Subscription) turn asks for, as Codex names it; empty uses Codex's own default.";
 constexpr const char* kHoldToSpeakTooltip = "Press and hold the microphone beside Send to dictate; releasing it "
@@ -200,8 +201,7 @@ void OnCommit(TextField& field, std::function<void(const std::string&)> commit)
 }
 } // namespace
 
-// Written by the check thread, read by PollCheck(). The page's destructor cancels the check and
-// joins the thread, so a program that does not answer never outlives the page.
+// Written by the check's job, read by PollCheck(). The job holds it and the provider, never the page.
 struct AiAssistantSetupPage::PendingCheck
 {
     CancelToken Cancel;
@@ -212,9 +212,11 @@ struct AiAssistantSetupPage::PendingCheck
     /// Whether a Claude API key is saved, read with a Claude (API key) check; else empty.
     std::optional<bool> KeySaved;
     /// The key store write that runs before the check; empty for a check alone. Set before the
-    /// thread starts and read only by it.
+    /// job starts and read only by it.
     std::function<Platform::SecretStoreStatus()> KeyWrite;
-    /// The status of KeyWrite once it has ended; PollCheck hands it to the key row once.
+    /// A write was requested; it runs even when the check is cancelled.
+    bool WritesKey = false;
+    /// The status of KeyWrite once it has ended; PollCheck or PollWritingChecks hands it to the key row once.
     std::optional<Platform::SecretStoreStatus> KeyWriteStatus;
 };
 
@@ -263,7 +265,7 @@ void AiAssistantSetupPage::OnOwnerManagerChanged(UIManager* owner)
     m_RefreshManager = UIManagerRef(owner);
     m_RefreshToken = owner->RegisterPeriodicRefresh([this] { Refresh(); });
     // The checks run when the page opens, so its first state is a result, not "Not checked".
-    StartCheck({});
+    StartOrHoldCheck();
 }
 
 bool AiAssistantSetupPage::Build(UIManager& ui)
@@ -334,7 +336,7 @@ bool AiAssistantSetupPage::Build(UIManager& ui)
     m_Steps = steps.get();
     stepsHost->AddChild(std::move(steps));
 
-    m_Steps->SetCheckAgainTooltip("Checks the connection again the way the first prompt does: the program, the "
+    m_Steps->SetCheckAgainTooltip("Checks the provider again the way the first prompt does: the program, the "
                                   "login and the editor's tools.");
     m_Steps->SetOnCheckAgain([this] {
         AiAssistantSettings::CheckSetupAgain();
@@ -691,7 +693,7 @@ void AiAssistantSetupPage::ShowOptionsSummary(const std::string& providerId)
     if (const std::string model = AiAssistantSettings::Model(providerId); !model.empty())
         summary += AiAssistantSettings::ModelLabel(providerId, model);
     else
-        summary += "Codex's own model";
+        summary += "Codex's own model, set in its config.toml";
     if (const std::string effort = AiAssistantSettings::Effort(providerId); !effort.empty())
         for (const AiAssistantSettings::Choice& choice : AiAssistantSettings::EffortChoices(providerId))
             if (choice.Id == effort)
@@ -779,10 +781,6 @@ void AiAssistantSetupPage::StartCheck(std::function<Platform::SecretStoreStatus(
 {
     if (!m_Built || m_Pending)
         return;
-    // The previous check has ended (PollCheck cleared m_Pending); reap its thread.
-    if (m_CheckThread.joinable())
-        m_CheckThread.join();
-
     std::shared_ptr<IAgentProvider> provider = AgentSessionState::Get().Provider(AiAssistantSettings::Provider());
     if (!provider)
         return;
@@ -795,18 +793,21 @@ void AiAssistantSetupPage::StartCheck(std::function<Platform::SecretStoreStatus(
     ShowSteps({}, /*running=*/true);
     m_ShownStepCount = 0;
     m_Pending = std::make_shared<PendingCheck>();
+    m_Pending->WritesKey = static_cast<bool>(keyWrite);
     m_Pending->KeyWrite = std::move(keyWrite);
+    if (m_Pending->WritesKey)
+        SetupJobs::KeyWriteQueued();
     // A note that an empty search showed for the check before is not true while this one runs.
     if (m_FindIsEmpty)
         ShowEmptyFind();
-    // A thread of its own, never a JobSystem job: the check waits on child processes for up to
-    // their time limits. CheckSetup returns once the destructor cancels it.
-    m_CheckThread = std::thread(RunCheck, m_Pending, std::move(provider), AiAssistantSettings::NodeExecutable(),
-                                Editor::EditorDebugPort());
+    if (!m_Jobs)
+        m_Jobs = SetupJobs::Channel(m_JobSystem);
+    // Enqueue never drops a job, so a key write always runs. The job holds the check, never the page.
+    m_Jobs->Enqueue([pending = m_Pending, provider = std::move(provider), node = AiAssistantSettings::NodeExecutable(),
+                     port = Editor::EditorDebugPort()] { RunCheck(pending, provider, node, port); });
 }
 
-// An exception that escapes a thread function terminates the process, so whatever the check
-// throws becomes the page's finding instead.
+// Whatever the check throws becomes the page's finding.
 void AiAssistantSetupPage::RunCheck(std::shared_ptr<PendingCheck> pending, std::shared_ptr<IAgentProvider> provider,
                                     std::string node, uint16_t port)
 {
@@ -824,12 +825,18 @@ void AiAssistantSetupPage::RunCheck(std::shared_ptr<PendingCheck> pending, std::
         {
             const Platform::SecretStoreStatus written = pending->KeyWrite();
             pending->KeyWrite = nullptr;
-            std::lock_guard lock(pending->Mutex);
-            pending->KeyWriteStatus = written;
+            {
+                std::lock_guard lock(pending->Mutex);
+                pending->KeyWriteStatus = written;
+            }
+            SetupJobs::KeyWriteEnded();
         }
-        status = provider->CheckSetup(pending->Cancel, SetupSurface::SettingsPage, publish);
+        // A check cancelled while it waited for its slot starts no program and reads no key.
+        if (!pending->Cancel.IsCancelled())
+            status = provider->CheckSetup(pending->Cancel, SetupSurface::SettingsPage, publish);
         // The panel's acting check, so the page and the panel agree.
-        if (CliSessionProvider* session = ToolsSession(*provider); session && status.Ready())
+        if (CliSessionProvider* session = ToolsSession(*provider);
+            session && status.Ready() && !pending->Cancel.IsCancelled())
         {
             status.Steps.push_back(CliSessionProvider::ToolsStep(
                 node, AssistantAttachment::ActingRefusal(*session, node, port, SetupSurface::SettingsPage,
@@ -848,27 +855,80 @@ void AiAssistantSetupPage::RunCheck(std::shared_ptr<PendingCheck> pending, std::
         status = ThrownStatus("The check stopped with an unknown error.");
     }
     std::optional<bool> keySaved;
-    if (provider->Id() == ClaudeApiProvider::kId)
+    if (provider->Id() == ClaudeApiProvider::kId && !pending->Cancel.IsCancelled())
         keySaved = AgentSessionState::Get().ApiKeys().HasSavedKey();
-    std::lock_guard lock(pending->Mutex);
-    // A write that threw leaves KeyWrite set: the row must still leave its writing state.
-    if (pending->KeyWrite)
-        pending->KeyWriteStatus = Platform::SecretStoreStatus::Failed;
-    pending->Status = std::move(status);
-    pending->KeySaved = keySaved;
-    pending->Done = true;
+    const bool writeThrew = static_cast<bool>(pending->KeyWrite);
+    {
+        std::lock_guard lock(pending->Mutex);
+        // A write that threw leaves KeyWrite set: the row must still leave its writing state.
+        if (writeThrew)
+            pending->KeyWriteStatus = Platform::SecretStoreStatus::Failed;
+        pending->Status = std::move(status);
+        pending->KeySaved = keySaved;
+        pending->Done = true;
+    }
+    if (writeThrew)
+        SetupJobs::KeyWriteEnded();
 }
 
-// A write that ended before the check was cancelled still reaches the row, so its buttons turn on.
+// Never waits. A check that writes the key is kept in m_WritingChecks until PollWritingChecks hands
+// the write's result to the row; its job runs the write whether or not the page is still open.
 void AiAssistantSetupPage::CancelCheck()
 {
-    if (m_Pending)
-        m_Pending->Cancel.Cancel();
-    if (m_CheckThread.joinable())
-        m_CheckThread.join();
-    if (m_Pending && m_Pending->KeyWriteStatus)
-        ShowKeyWriteResult(*m_Pending->KeyWriteStatus);
+    if (!m_Pending)
+        return;
+    m_Pending->Cancel.Cancel();
+    if (m_Pending->WritesKey)
+        m_WritingChecks.push_back(std::move(m_Pending));
     m_Pending.reset();
+}
+
+void AiAssistantSetupPage::PollWritingChecks()
+{
+    for (size_t index = 0; index < m_WritingChecks.size();)
+    {
+        PendingCheck& check = *m_WritingChecks[index];
+        std::optional<Platform::SecretStoreStatus> written;
+        bool done = false;
+        {
+            std::lock_guard lock(check.Mutex);
+            written = std::exchange(check.KeyWriteStatus, std::nullopt);
+            done = check.Done;
+        }
+        if (!written && !done)
+        {
+            ++index;
+            continue;
+        }
+        m_WritingChecks.erase(m_WritingChecks.begin() + static_cast<std::ptrdiff_t>(index));
+        if (written)
+            ShowKeyWriteResult(*written);
+    }
+}
+
+// A check that starts while a key write is unfinished could read the store before the write; it waits.
+bool AiAssistantSetupPage::KeyWriteOutstanding() const
+{
+    return SetupJobs::UnfinishedKeyWrites() != 0 || !m_WritingChecks.empty();
+}
+
+void AiAssistantSetupPage::StartOrHoldCheck()
+{
+    if (KeyWriteOutstanding())
+    {
+        m_HoldsCheck = true;
+        return;
+    }
+    StartCheck({});
+}
+
+// The held check runs once every key write ended and this page's writes handed their results over.
+void AiAssistantSetupPage::StartHeldCheck()
+{
+    if (!m_HoldsCheck || KeyWriteOutstanding())
+        return;
+    m_HoldsCheck = false;
+    StartCheck({});
 }
 
 void AiAssistantSetupPage::ShowKeyWriteResult(Platform::SecretStoreStatus status)
@@ -894,6 +954,9 @@ void AiAssistantSetupPage::Refresh()
         ShowOptions(AiAssistantSettings::Provider());
     }
     FollowSetup();
+    m_ApiKeyRow->FollowKeyWrites();
+    PollWritingChecks();
+    StartHeldCheck();
     PollCheck();
     PollFind();
 }
@@ -906,7 +969,7 @@ void AiAssistantSetupPage::FollowSetup()
     m_SeenSetupGeneration = generation;
     // A check of the previous connection or program answers for the wrong one: stop it.
     CancelCheck();
-    StartCheck({});
+    StartOrHoldCheck();
 }
 
 void AiAssistantSetupPage::PollCheck()

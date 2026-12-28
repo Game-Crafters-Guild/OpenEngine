@@ -1,0 +1,252 @@
+GameEngine overlay patch for yoga 3.2.1.
+
+algorithm: reuse the storage of a flex line, so a warm layout allocates
+nothing.
+
+Each layout run of a node that reaches the line loop of calculateLayoutImpl
+(yoga/algorithm/CalculateLayout.cpp) allocated two vectors for each flex
+line: the items in flow (calculateFlexLine, yoga/algorithm/FlexLine.cpp,
+stock 3.2.1) and the sizes of the items (resolveTargetMainSizes, added by
+0001). A relayout after one element changed size allocated 9 times in a
+tree of about 300 nodes, and a relayout of the whole tree after a resize
+314 times, on every frame.
+
+A run now takes one FlexLineScratch of its thread for its whole line loop
+and gives it back on exit. A child's run nests inside the line loop of its
+parent, so it takes the next scratch. Each scratch keeps its capacity: once
+each nesting level has seen its largest line, a layout allocates nothing.
+FlexLine holds a span into the scratch. The layout result does not change.
+
+Bound: one scratch per nesting level that a thread reaches, each as large
+as the largest line it held. It grows only on a first layout or when a
+line has more items than before.
+
+Upstream: facebook/yoga still builds a new vector for each line on its
+development branch (yoga/algorithm/FlexLine.cpp at 0d960153ad, 10 Dec 2026).
+resolveTargetMainSizes does not exist upstream (it is 0001's).
+
+--- a/yoga/algorithm/CalculateLayout.cpp
++++ b/yoga/algorithm/CalculateLayout.cpp
+@@ -10,6 +10,8 @@
+ #include <cfloat>
+ #include <cmath>
+ #include <cstring>
++#include <memory>
++#include <span>
+ #include <vector>
+ 
+ #include <yoga/Yoga.h>
+@@ -618,6 +620,46 @@ struct FlexItemSizing {
+   bool frozen{false};
+ };
+ 
++// The storage that one layout run of a node reuses for each of its flex lines.
++struct FlexLineScratch {
++  std::vector<yoga::Node*> itemsInFlow;
++  std::vector<FlexItemSizing> itemSizes;
++};
++
++// Lends a layout run one scratch of this thread. Runs nest (children inside the
++// line loop of their parent), so each nesting level takes the next scratch and
++// gives it back on exit. A scratch keeps its capacity across layouts.
++class FlexLineScratchLease {
++ public:
++  FlexLineScratchLease() {
++    if (leased_ == pool_.size()) {
++      pool_.push_back(std::make_unique<FlexLineScratch>());
++    }
++    scratch_ = pool_[leased_].get();
++    leased_++;
++  }
++  ~FlexLineScratchLease() {
++    leased_--;
++  }
++  FlexLineScratchLease(const FlexLineScratchLease&) = delete;
++  FlexLineScratchLease& operator=(const FlexLineScratchLease&) = delete;
++
++  FlexLineScratch& get() const {
++    return *scratch_;
++  }
++
++ private:
++  // unique_ptr keeps each scratch at one address while the pool grows under a
++  // run that holds an earlier one.
++  static thread_local std::vector<std::unique_ptr<FlexLineScratch>> pool_;
++  static thread_local size_t leased_;
++  FlexLineScratch* scratch_{nullptr};
++};
++
++thread_local std::vector<std::unique_ptr<FlexLineScratch>>
++    FlexLineScratchLease::pool_;
++thread_local size_t FlexLineScratchLease::leased_ = 0;
++
+ // Resolving Flexible Lengths
+ // (https://www.w3.org/TR/CSS-flexbox-1/#resolve-flexible-lengths).
+ //
+@@ -633,16 +675,19 @@ struct FlexItemSizing {
+ // ones: measuring it from a clamped basis and then flexing on top of the clamp
+ // grows a min-clamped item past its minimum and lets a max-clamped item under
+ // shrink overflow the line.
+-static std::vector<FlexItemSizing> resolveTargetMainSizes(
++//
++// The sizes are written to items, one for each item in flow, in line order.
++static void resolveTargetMainSizes(
+     const FlexLine& flexLine,
+     const Direction direction,
+     const FlexDirection mainAxis,
+     const float ownerWidth,
+     const float mainAxisOwnerSize,
+     const float availableInnerMainDim,
+-    const float availableInnerWidth) {
++    const float availableInnerWidth,
++    std::vector<FlexItemSizing>& items) {
+   const size_t itemCount = flexLine.itemsInFlow.size();
+-  std::vector<FlexItemSizing> items(itemCount);
++  items.assign(itemCount, FlexItemSizing{});
+ 
+   // The space the items themselves may occupy. remainingFreeSpace is what is
+   // left of the line once every hypothetical size, margin and gap is taken out,
+@@ -665,7 +710,7 @@ static std::vector<FlexItemSizing> resolveTargetMainSizes(
+   }
+ 
+   if (yoga::isUndefined(flexLine.layout.remainingFreeSpace)) {
+-    return items;
++    return;
+   }
+ 
+   // The line grows only when the hypothetical sizes leave room. At exactly zero
+@@ -785,8 +830,6 @@ static std::vector<FlexItemSizing> resolveTargetMainSizes(
+       break;
+     }
+   }
+-
+-  return items;
+ }
+ 
+ // It lays out the flex items at the sizes resolveTargetMainSizes settled on and
+@@ -956,17 +999,19 @@ static void resolveFlexibleLength(
+     const bool performLayout,
+     LayoutData& layoutMarkerData,
+     const uint32_t depth,
+-    const uint32_t generationCount) {
++    const uint32_t generationCount,
++    std::vector<FlexItemSizing>& itemSizes) {
+   const float originalFreeSpace = flexLine.layout.remainingFreeSpace;
+ 
+-  const std::vector<FlexItemSizing> itemSizes = resolveTargetMainSizes(
++  resolveTargetMainSizes(
+       flexLine,
+       direction,
+       mainAxis,
+       ownerWidth,
+       mainAxisOwnerSize,
+       availableInnerMainDim,
+-      availableInnerWidth);
++      availableInnerWidth,
++      itemSizes);
+ 
+   const float distributedFreeSpace = layoutFlexItems(
+       itemSizes,
+@@ -1005,7 +1050,7 @@ struct FirstLineBaselineInfo {
+ 
+ static yoga::Node* findFirstLineBaselineChild(
+     const yoga::Node* const node,
+-    const std::vector<yoga::Node*>& itemsInFlow) {
++    const std::span<yoga::Node* const> itemsInFlow) {
+   yoga::Node* baselineChild = nullptr;
+   for (auto child : itemsInFlow) {
+     if (resolveChildAlignment(node, child) == Align::Baseline ||
+@@ -1731,6 +1776,9 @@ static void calculateLayoutImpl(
+   // Max main dimension of all the lines.
+   float maxLineMainDim = 0;
+   FirstLineBaselineInfo firstLineBaseline{};
++  // Each line reuses this storage; a line is done before the next one starts.
++  const FlexLineScratchLease lineScratchLease;
++  FlexLineScratch& lineScratch = lineScratchLease.get();
+   for (; startOfLineIterator != node->getLayoutChildren().end(); lineCount++) {
+     auto flexLine = calculateFlexLine(
+         node,
+@@ -1740,7 +1788,8 @@ static void calculateLayoutImpl(
+         availableInnerWidth,
+         availableInnerMainDim,
+         startOfLineIterator,
+-        lineCount);
++        lineCount,
++        lineScratch.itemsInFlow);
+     if (lineCount == 0) {
+       firstLineBaseline.child =
+           findFirstLineBaselineChild(node, flexLine.itemsInFlow);
+@@ -1846,7 +1895,8 @@ static void calculateLayoutImpl(
+           performLayout,
+           layoutMarkerData,
+           depth,
+-          generationCount);
++          generationCount,
++          lineScratch.itemSizes);
+     }
+ 
+     node->setLayoutHadOverflow(
+--- a/yoga/algorithm/FlexLine.cpp
++++ b/yoga/algorithm/FlexLine.cpp
+@@ -21,8 +21,9 @@ FlexLine calculateFlexLine(
+     const float availableInnerWidth,
+     const float availableInnerMainDim,
+     Node::LayoutableChildren::Iterator& iterator,
+-    const size_t lineCount) {
+-  std::vector<yoga::Node*> itemsInFlow;
++    const size_t lineCount,
++    std::vector<yoga::Node*>& itemsInFlow) {
++  itemsInFlow.clear();
+   itemsInFlow.reserve(node->getChildCount());
+ 
+   float sizeConsumed = 0.0f;
+@@ -96,7 +97,7 @@ FlexLine calculateFlexLine(
+   }
+ 
+   return FlexLine{
+-      .itemsInFlow = std::move(itemsInFlow),
++      .itemsInFlow = itemsInFlow,
+       .sizeConsumed = sizeConsumed,
+       .numberOfAutoMargins = numberOfAutoMargins,
+       .layout = FlexLineRunningLayout{
+--- a/yoga/algorithm/FlexLine.h
++++ b/yoga/algorithm/FlexLine.h
+@@ -7,6 +7,7 @@
+ 
+ #pragma once
+ 
++#include <span>
+ #include <vector>
+ 
+ #include <yoga/Yoga.h>
+@@ -37,8 +38,9 @@ struct FlexLineRunningLayout {
+ struct FlexLine {
+   // List of children which are part of the line flow. This means they are not
+   // positioned absolutely, or with `display: "none"`, and do not overflow the
+-  // available dimensions.
+-  const std::vector<yoga::Node*> itemsInFlow{};
++  // available dimensions. The items live in storage that the caller of
++  // calculateFlexLine owns and keeps until it is done with the line.
++  const std::span<yoga::Node* const> itemsInFlow{};
+ 
+   // Accumulation of the dimensions and margin of all the children on the
+   // current line. This will be used in order to either set the dimensions of
+@@ -59,6 +61,9 @@ struct FlexLine {
+ // This function assumes that all the children of node have their
+ // computedFlexBasis properly computed(To do this use
+ // computeFlexBasisForChildren function).
++//
++// The line's items are written to itemsInFlow, which is cleared first and
++// keeps its capacity, so a caller that reuses it allocates nothing once warm.
+ FlexLine calculateFlexLine(
+     yoga::Node* node,
+     Direction ownerDirection,
+@@ -67,6 +72,7 @@ FlexLine calculateFlexLine(
+     float availableInnerWidth,
+     float availableInnerMainDim,
+     Node::LayoutableChildren::Iterator& iterator,
+-    size_t lineCount);
++    size_t lineCount,
++    std::vector<yoga::Node*>& itemsInFlow);
+ 
+ } // namespace facebook::yoga

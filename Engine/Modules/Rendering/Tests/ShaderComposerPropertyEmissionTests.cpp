@@ -443,6 +443,54 @@ TEST(ComposeDeclaredProperties, VertexModifierDeclarationsReachBothStages)
     EXPECT_NE(result.vertexSource.find("ge_Props.a = ge_MatData.uParams[0].x;"), std::string::npos);
 }
 
+TEST(ComposeDeclaredProperties, UndeclaredSurfaceWithDeclaringModifierKeepsLegacyAdapterReads)
+{
+    TempMaterialDir dir("ge_props_legacy_vm");
+    std::vector<std::string> errors;
+    const auto result = ComposeSurface(
+        dir,
+        "SurfaceOutput EvaluateSurface(SurfaceInput sIn) {\n"
+        "    SurfaceOutput o = DefaultSurfaceOutput();\n"
+        "    o.baseColor = Mat.uBaseColor.rgb; o.opacity = Mat.uBaseColor.a; return o; }\n",
+        errors,
+        "// @property bool enabled default=false\n"
+        "// @property float amount default=0\n"
+        "// @property vec3 direction default=1,0,0\n"
+        "vec3 ModifyVertex(vec3 pos) { return Props.enabled ? pos + Props.direction * Props.amount : pos; }\n");
+    ASSERT_TRUE(result.IsValid()) << (errors.empty() ? "" : errors.front());
+    ASSERT_NE(result.declaredProperties, nullptr);
+    EXPECT_FALSE(result.declaredProperties->HasSurfaceDeclarations);
+
+    const std::string& fragmentSource = result.fragmentSource;
+    EXPECT_NE(fragmentSource.find("ge_Props.alphaCutoff = ge_MatData.uParams[4].y;"), std::string::npos);
+    EXPECT_NE(fragmentSource.find("ge_Props.specularIor = ge_MatData.uParams[15].x;"), std::string::npos);
+    EXPECT_NE(fragmentSource.find("ge_Props.transmissionColor = ge_MatData.uParams[16].xyz;"), std::string::npos);
+    EXPECT_NE(fragmentSource.find("ge_Props.transmissionWeight = ge_MatData.uParams[16].w;"), std::string::npos);
+
+    EXPECT_NE(fragmentSource.find("ge_Props.enabled = (ge_MatData.uParams[26].x != 0.0);"), std::string::npos);
+    EXPECT_NE(fragmentSource.find("ge_Props.amount = ge_MatData.uParams[26].y;"), std::string::npos);
+    EXPECT_NE(fragmentSource.find("ge_Props.direction = ge_MatData.uParams[27].xyz;"), std::string::npos);
+    EXPECT_NE(result.vertexSource.find("ge_Props.enabled = (ge_MatData.uParams[26].x != 0.0);"), std::string::npos);
+    EXPECT_NE(result.vertexSource.find("ge_Props.amount = ge_MatData.uParams[26].y;"), std::string::npos);
+    EXPECT_NE(result.vertexSource.find("ge_Props.direction = ge_MatData.uParams[27].xyz;"), std::string::npos);
+    EXPECT_EQ(fragmentSource.find("GE_SEED_DECLARED_SURFACE_OUTPUT"), std::string::npos);
+}
+
+TEST(ComposeDeclaredProperties, UndeclaredSurfaceModifierRedeclaringAdapterSeedDoesNotEmitSurfaceSeed)
+{
+    TempMaterialDir dir("ge_props_legacy_vm_seed");
+    std::vector<std::string> errors;
+    const auto result = ComposeSurface(
+        dir,
+        "SurfaceOutput EvaluateSurface(SurfaceInput sIn) { return DefaultSurfaceOutput(); }\n",
+        errors,
+        "// @property float specularIor default=1.5\n"
+        "vec3 ModifyVertex(vec3 pos) { return pos * Props.specularIor; }\n");
+    ASSERT_TRUE(result.IsValid()) << (errors.empty() ? "" : errors.front());
+    EXPECT_NE(result.vertexSource.find("ge_Props.specularIor = ge_MatData.uParams[15].x;"), std::string::npos);
+    EXPECT_EQ(result.fragmentSource.find("GE_SEED_DECLARED_SURFACE_OUTPUT"), std::string::npos);
+}
+
 // The unread-property warning reads the whole program: a surface that
 // redeclares an adapter read (alphaCutoff, to expose the slider) never spells
 // Props.alphaCutoff itself, and must not be told it is unread.
@@ -488,6 +536,58 @@ TEST(ComposeDeclaredProperties, ANameTheAdapterReadsIsNotWarnedAsUnread)
     };
     EXPECT_TRUE(mentions("leftover")) << "the instrument: a name nothing reads is warned";
     EXPECT_FALSE(mentions("alphaCutoff")) << "the adapter reads it";
+}
+
+namespace
+{
+
+bool HasCapturedUnreadProperty(const std::vector<std::string>& lines, const char* name)
+{
+    const std::string needle = std::string("'") + name + "'";
+    return std::any_of(lines.begin(), lines.end(),
+                       [&needle](const std::string& line) { return line.find(needle) != std::string::npos; });
+}
+
+} // namespace
+
+TEST(ComposeDeclaredProperties, UnreadModifierPropertyWarnsOnUndeclaredSurface)
+{
+    Logger::Log::Initialize({});
+    auto sink = std::make_unique<Logger::CallbackSink>();
+    auto* sinkPtr = sink.get();
+    struct Captured
+    {
+        std::mutex Mutex;
+        std::vector<std::string> Lines;
+    };
+    auto captured = std::make_shared<Captured>();
+    const std::uint64_t callbackId = sinkPtr->RegisterCallback(
+        [captured](const Logger::LogMessage& message)
+        {
+            if (message.Message.find("is never read") != std::string::npos)
+            {
+                std::lock_guard lock(captured->Mutex);
+                captured->Lines.emplace_back(message.Message.c_str());
+            }
+        });
+    Logger::Log::AddSink(std::move(sink));
+
+    TempMaterialDir dir("ge_props_unread_vm");
+    std::vector<std::string> errors;
+    const auto result = ComposeSurface(
+        dir,
+        "SurfaceOutput EvaluateSurface(SurfaceInput sIn) { return DefaultSurfaceOutput(); }\n",
+        errors,
+        "// @property float unusedSway default=1\n"
+        "// @property float usedSway default=0\n"
+        "vec3 ModifyVertex(vec3 pos) { return pos + vec3(Props.usedSway, 0.0, 0.0); }\n");
+    Logger::Log::Flush();
+    sinkPtr->UnregisterCallback(callbackId);
+    ASSERT_TRUE(result.IsValid()) << (errors.empty() ? "" : errors.front());
+
+    std::lock_guard lock(captured->Mutex);
+    EXPECT_TRUE(HasCapturedUnreadProperty(captured->Lines, "unusedSway"));
+    EXPECT_FALSE(HasCapturedUnreadProperty(captured->Lines, "usedSway"));
 }
 
 TEST(ComposeDeclaredProperties, GrammarErrorFailsComposeWithFileAndLine)

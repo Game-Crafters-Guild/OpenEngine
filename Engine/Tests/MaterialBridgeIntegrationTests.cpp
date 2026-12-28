@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -32,11 +33,11 @@
 #include "Engine/Rendering/MaterialSystem.h"
 #include "Engine/Rendering/PipelineVariantCache.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "FarRepresentation/FarCapturePass.h"
 #include "HeldPipelineBuilds.h"
 #include "SceneDrawWarm.h"
 #include "Engine/Rendering/SceneProbeRecaptureSchedule.h"
 #include "Rendering/Core/Device.h"
-#include "Rendering/Core/HotReloadIntegration.h"
 #include "Rendering/Core/Pipeline/PipelineCache.h"
 #include "Rendering/Core/Pipeline/PipelineTypes.h"
 #include "Rendering/Core/ReverseZ.h"
@@ -44,6 +45,8 @@
 #include "Logger/CallbackSink.h"
 #include "Logger/Logger.h"
 #include "Mathematics/Vector3.h"
+#include "Memory/AllocationCountScope.h"
+#include "Memory/Testing/EngineAllocationsCounted.h"
 #include "Engine/Rendering/ShaderCompilationCache.h"
 #include "Engine/Rendering/ShaderGraphMaterial.h"
 #include "Rendering/Materials/MaterialBuildService.h"
@@ -52,13 +55,15 @@
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
 #include "SceneLoadTracker/SceneLoadTracker.h"
 #include "SceneLoadTrackerTestAccess.h"
+#include "Types/PathUtils.h"
+#include "Types/StringUtils.h"
 
 using namespace GameEngine;
 using namespace GameEngine::Engine::Renderer;
 using namespace GameEngine::Rendering;
 
 #include "EngineLogCapture.h"
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 #include "StagedTestPaths.h"
 #include "TestTempDir.h"
 #include "Rendering/Materials/LegacyMaterialLanes.h"
@@ -68,22 +73,20 @@ class MaterialBridgeIntegrationTest : public ::testing::Test
   protected:
     void SetUp() override
     {
-        m_device = CreateVulkanDeviceFast();
+        m_device = SharedHeadlessDevice();
         if (!m_device)
             GTEST_SKIP() << "No Vulkan device available";
         m_rs = std::make_unique<RenderServices>();
-        ASSERT_TRUE(m_rs->Initialize(m_device.get()));
+        ASSERT_TRUE(m_rs->Initialize(m_device));
     }
 
     void TearDown() override
     {
         if (m_rs)
             m_rs->Shutdown();
-        if (m_device)
-            m_device->Shutdown();
     }
 
-    std::unique_ptr<IDevice> m_device;
+    IDevice* m_device = nullptr;
     std::unique_ptr<RenderServices> m_rs;
 };
 
@@ -127,7 +130,8 @@ class MaterialPipelineCompilationTest : public ::testing::Test
         if (!std::filesystem::exists(m_shaderDir))
             GTEST_SKIP() << "Staged shader directory not found: " << m_shaderDir.string();
 
-        m_device = CreateVulkanDeviceFast();
+        // A device of its own: the tests assert on the device's warm pipelines.
+        m_device = MakeHeadlessDevice();
         if (!m_device)
             GTEST_SKIP() << "No Vulkan device available";
         m_rs = std::make_unique<RenderServices>();
@@ -929,7 +933,7 @@ TEST_F(MaterialPipelineCompilationTest, RecompileAsync_SupersededInFlightResultR
 }
 
 // RecompileMaterialPipeline must refresh the material's user texture-slot map
-// in lockstep with the recompose (slice-K review F1): a surface edit can repack
+// in lockstep with the recompose: a surface edit can repack
 // the GE_TEXSLOT_* ordinals, and a recompiled shader reading new ordinals
 // against a stale routing map silently binds textures to the wrong physical
 // slots. Also exercises project-root surface resolution end-to-end: the
@@ -1221,12 +1225,27 @@ TEST_F(MaterialPipelineCompilationTest, AnUnregisteredDocumentShowsItsRefusal)
     EXPECT_TRUE(CompilesParallax(*marching));
 }
 
+// A refusal names a surface in a folder named "Café" by that folder. The code page spells this name,
+// but the surface's name is UTF-8 text. This test is red only on a machine whose code page is not
+// UTF-8.
+TEST_F(MaterialPipelineCompilationTest, ARefusalNamesASurfaceInAFolderTheCodePageSpells)
+{
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() / ("ge_refusal_cafe_" + GUID::Generate().ToString());
+    const std::filesystem::path surface = root / PathFromUtf8("Caf\xC3\xA9") / "triplanar_pbr.glsl";
+    std::filesystem::create_directories(surface.parent_path());
+    std::filesystem::copy_file(m_shaderDir / "Surfaces" / "triplanar_pbr.glsl", surface);
+
+    const MaterialDocument doc = MakeHeightMappedDocument("RefusalRow", "Caf\xC3\xA9/triplanar_pbr.glsl");
+    EXPECT_EQ(m_rs->Materials().ResolveSurfaceTextureUse(doc, root / "relief.material").ParallaxRefusal,
+              "Caf\xC3\xA9/triplanar_pbr does not use a Height map; bind it on a Standard PBR material");
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
+}
+
 // A surface .glsl edit must reach the registered materials that use it:
 // NotifyShaderSourceEdited + the BeginFrame drain invalidate the in-memory
 // shader cache entries for that file and recompile the referencing pipelines.
-// Before this lane existed, a saved surface edit changed NOTHING on screen —
-// the hot-reload bridge cleared VkPipelines but the ShaderCompilationCache
-// kept serving the old SPIR-V (2026-07-25 authoring-loop walk).
 TEST_F(MaterialPipelineCompilationTest, ShaderSourceEditPropagatesToRegisteredMaterials)
 {
     namespace fs = std::filesystem;
@@ -1301,6 +1320,40 @@ TEST_F(MaterialPipelineCompilationTest, ShaderSourceEditPropagatesToRegisteredMa
     fs::remove_all(projectRoot, ec);
 }
 
+// The edit of an include whose file name has letters outside the code page recompiles the materials that read it.
+TEST_F(MaterialPipelineCompilationTest, AnIncludeEditOutsideTheCodePageRecompilesItsMaterials)
+{
+    namespace fs = std::filesystem;
+    const TestUtils::ScopedTempDir project(TestUtils::MakeUniqueTempDirectory("ge_include_edit_text"));
+    // Greek and Hebrew letters: no code page holds both.
+    const std::string includeName = "Tint_\xCE\xA9\xD7\x90.glsl";
+    const fs::path include = project.Path() / PathFromUtf8(includeName);
+    WriteProbeInclude(include, "IncludeEditTint", "0.25");
+    std::ofstream(project.Path() / "includes_tint.glsl", std::ios::binary)
+        << "#include \"" << includeName << "\"\n"
+        << "SurfaceOutput EvaluateSurface(SurfaceInput sIn) {\n"
+           "    SurfaceOutput o = DefaultSurfaceOutput();\n"
+           "    o.baseColor = vec3(IncludeEditTint());\n"
+           "    return o;\n"
+           "}\n";
+
+    MaterialBuildContext context{};
+    context.AdapterShaderDir = m_shaderDir;
+    context.CacheRoot = project.Path() / ".Cache" / "Shaders";
+    context.IncludeDirs = {m_shaderDir};
+    context.ProjectRoots = {project.Path()};
+    m_rs->Materials().SetMaterialBuildContext(context);
+    Material* material = RegisterOn("IncludeEditTarget", "includes_tint.glsl");
+    ASSERT_NE(material, nullptr);
+    const auto before = material->GetGraphicsPipelineId();
+
+    WriteProbeInclude(include, "IncludeEditTint", "0.75");
+    m_rs->Materials().NotifyShaderSourceEdited(include);
+    m_rs->Materials().DrainPendingShaderSourceEdits();
+    ASSERT_TRUE(material->GetGraphicsPipelineId().IsValid());
+    EXPECT_NE(material->GetGraphicsPipelineId().Value, before.Value) << "the include edit did not recompile";
+}
+
 // The compile path holds every shader source it has read and reads one again
 // only after an announcement. In the editor that announcement is the file
 // watcher's shader event, which reaches the source cache through
@@ -1333,7 +1386,7 @@ TEST_F(MaterialPipelineCompilationTest, AWatcherEventForAnEditedIncludeMakesTheN
     AssetEventDispatcher dispatcher;
     m_rs->Materials().InstallReloadInvalidator(dispatcher);
     dispatcher.DispatchEvent(
-        AssetEvent(AssetEventType::AssetModified, GUID::Generate(), AssetType::Shader, include.string()));
+        AssetEvent(AssetEventType::AssetModified, GUID::Generate(), AssetType::Shader, include));
     const ShaderProgramCompileResult reported = CompileProgram(request);
     EXPECT_NE(reported.outputDir, before.outputDir) << "the watcher's event did not make the build read the edit";
     EXPECT_NE(reported.stageBytes.at("fs"), before.stageBytes.at("fs"))
@@ -1369,7 +1422,7 @@ TEST_F(MaterialPipelineCompilationTest, AWatcherEventForAnEditedSlangModuleIsAnn
     AssetEventDispatcher dispatcher;
     m_rs->Materials().InstallReloadInvalidator(dispatcher);
     dispatcher.DispatchEvent(AssetEvent(AssetEventType::AssetModified, GUID::Generate(),
-                                        GetAssetTypeFromExtension(module.extension().string()), module.string()));
+                                        GetAssetTypeFromExtension(module.extension().string()), module));
     const ShaderProgramCompileResult reported = CompileProgram(request);
     EXPECT_NE(reported.outputDir, before.outputDir) << "the edit to a .slang module was not announced";
 
@@ -2532,19 +2585,17 @@ class TextureHotReloadPropagationTest : public ::testing::Test
   protected:
     void SetUp() override
     {
-        m_device = CreateVulkanDeviceFast();
+        m_device = SharedHeadlessDevice();
         if (!m_device)
             GTEST_SKIP() << "No Vulkan device available";
         m_rs = std::make_unique<RenderServices>();
-        ASSERT_TRUE(m_rs->Initialize(m_device.get()));
+        ASSERT_TRUE(m_rs->Initialize(m_device));
     }
 
     void TearDown() override
     {
         if (m_rs)
             m_rs->Shutdown();
-        if (m_device)
-            m_device->Shutdown();
     }
 
     Material* MakeMaterial(const GUID& guid, const char* name = "HotReloadTest")
@@ -2556,7 +2607,7 @@ class TextureHotReloadPropagationTest : public ::testing::Test
         return m_rs->Materials().RegisterMaterialFromDocument(guid, doc);
     }
 
-    std::unique_ptr<IDevice> m_device;
+    IDevice* m_device = nullptr;
     std::unique_ptr<RenderServices> m_rs;
 };
 
@@ -2911,6 +2962,308 @@ TEST_F(MaterialPipelineCompilationTest, PublishGate_VariantMissEnqueuesAsync_Dra
 
 namespace
 {
+MaterialDocument SharedVariantDocument()
+{
+    MaterialDocument doc{};
+    doc.materialName = "SharedVariantPBR";
+    doc.lightingModel = "StandardPBR";
+    doc.surfaceShader = "Surfaces/standard_pbr.glsl";
+    return doc;
+}
+
+// The pass of a color miss. The defaults are the pass that the publish tests share.
+struct SharedVariantPass
+{
+    VertexAttributeFlags VertexFlags = VertexAttributeFlags::StandardMesh | VertexAttributeFlags::HasColor;
+    PrimitiveTopology Topology = PrimitiveTopology::TriangleList;
+    MaterialKeyword PassKeywords = MaterialKeyword::ForwardPlus | MaterialKeyword::Instanced | MaterialKeyword::Shadows;
+    FrontFace Winding = FrontFace::CounterClockwise;
+    ColorDepthTest DepthTest = ColorDepthTest::Material;
+};
+
+// A color miss of `material` on `pass`.
+PipelineVariantCache::InstancedVariantKey MissSharedVariant(PipelineVariantCache& variants, const Material& material,
+                                                            const SharedVariantPass& pass = {})
+{
+    return variants.EnqueueColorVariantCompileForTesting(material, pass.VertexFlags, pass.Topology, pass.PassKeywords,
+                                                         1u, pass.Winding, pass.DepthTest);
+}
+
+// Compiles and publishes the color variant of `material` that MissSharedVariant asks for.
+PipelineVariantCache::InstancedVariantKey PublishSharedVariant(PipelineVariantCache& variants, const Material& material)
+{
+    const auto key = MissSharedVariant(variants, material);
+    variants.SubmitPendingVariantCompiles();
+    variants.ApplyPendingVariantPublishes();
+    return key;
+}
+
+// The part of the color variant inputs that a row of ColorVariantInputRows changes.
+enum class ColorVariantInput
+{
+    CacheKey,     // the material's compile cache key: its variant key or its shader source
+    BasePipeline, // the material's base pipeline (its fixed-function state), with an equal compile cache key
+    Pass,         // the color key of the miss
+};
+
+// SharedVariantDocument with alpha blending.
+MaterialDocument BlendedSharedVariantDocument()
+{
+    MaterialDocument doc = SharedVariantDocument();
+    doc.alphaMode = MaterialAlphaMode::Blend;
+    return doc;
+}
+
+// A material document and a pass that differ in one input from a published variant: the variant of
+// SharedVariantDocument, or of BlendedSharedVariantDocument when AgainstBlended is set, on the default pass.
+struct ColorVariantInputRow
+{
+    const char* Name = "";
+    ColorVariantInput Changes = ColorVariantInput::Pass;
+    MaterialDocument Document = SharedVariantDocument();
+    SharedVariantPass Pass{};
+    bool AgainstBlended = false;
+};
+
+// One row for each input that RunColorVariantCompile builds a color variant from.
+std::vector<ColorVariantInputRow> ColorVariantInputRows()
+{
+    std::vector<ColorVariantInputRow> rows;
+    const auto add = [&rows](const char* name, ColorVariantInput changes) -> ColorVariantInputRow&
+    { return rows.emplace_back(ColorVariantInputRow{name, changes}); };
+    add("user keyword", ColorVariantInput::CacheKey).Document.keywords = {"SHARED_VARIANT_TEST"};
+    add("surface shader", ColorVariantInput::CacheKey).Document.surfaceShader = "Surfaces/unlit_solid.glsl";
+    add("double-sided", ColorVariantInput::BasePipeline).Document.doubleSided = true;
+    add("depth test off", ColorVariantInput::BasePipeline).Document.zTest = false;
+    add("depth write off", ColorVariantInput::BasePipeline).Document.zWrite = false;
+    ColorVariantInputRow& blend = add("blend equation", ColorVariantInput::BasePipeline);
+    blend.AgainstBlended = true;
+    blend.Document = BlendedSharedVariantDocument();
+    // The alpha equation only: the color equation sets the blend keywords of the compile cache key.
+    blend.Document.blend = MaterialBlendState{.DstAlphaFactor = MaterialBlendFactor::One};
+    add("vertex flags", ColorVariantInput::Pass).Pass.VertexFlags = VertexAttributeFlags::StandardMesh;
+    add("pass keywords", ColorVariantInput::Pass).Pass.PassKeywords =
+        MaterialKeyword::ForwardPlus | MaterialKeyword::Instanced;
+    add("topology", ColorVariantInput::Pass).Pass.Topology = PrimitiveTopology::TriangleStrip;
+    add("winding", ColorVariantInput::Pass).Pass.Winding = FrontFace::Clockwise;
+    add("depth test of the pass", ColorVariantInput::Pass).Pass.DepthTest = ColorDepthTest::EqualToPrepass;
+    return rows;
+}
+} // namespace
+
+// A material whose variant inputs equal a published variant's uses that variant in the miss call:
+// it compiles nothing and does not wait a frame.
+TEST_F(MaterialPipelineCompilationTest, AMissWithTheInputsOfAPublishedVariantUsesItInTheSameCall)
+{
+    Material* first = m_rs->Materials().RegisterMaterialFromDocument(GUID::Generate(), SharedVariantDocument());
+    const Material* second = m_rs->Materials().RegisterMaterialFromDocument(GUID::Generate(), SharedVariantDocument());
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    ASSERT_EQ(first->GetGraphicsPipelineId(), second->GetGraphicsPipelineId());
+    auto& variants = m_rs->Materials().Variants();
+    const auto firstKey = PublishSharedVariant(variants, *first);
+    ASSERT_TRUE(variants.HasColorVariantForTesting(firstKey));
+
+    const auto secondKey = MissSharedVariant(variants, *second);
+    ASSERT_TRUE(variants.HasColorVariantForTesting(secondKey)) << "the miss did not use the published variant";
+    const auto adopted = variants.SnapshotColorVariantForTesting(secondKey);
+    EXPECT_EQ(adopted.CurrentPipelineId, variants.SnapshotColorVariantForTesting(firstKey).CurrentPipelineId);
+    EXPECT_EQ(adopted.MaterialVersion, second->GetVersion());
+    EXPECT_EQ(variants.PendingVariantCompileCount(), 0u);
+}
+
+// The capture pass exposes the complete unit that a draw binds. Each material publishes its own
+// version and waits for its own pass, even when both use the same compiled unit.
+TEST_F(MaterialPipelineCompilationTest, SceneWarmPublishesAnEqualColorUnitOncePerMaterialWithOneCompile)
+{
+    auto& materials = m_rs->Materials();
+    auto& variants = materials.Variants();
+    const MaterialDocument doc = SharedVariantDocument();
+    const Material* first = materials.RegisterMaterialFromDocument(GUID::Generate(), doc);
+    const Material* second = materials.RegisterMaterialFromDocument(GUID::Generate(), doc);
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    materials.RecompileMaterialPipeline(second->GetGuid(), doc);
+    ASSERT_NE(first->GetVersion(), second->GetVersion());
+    ASSERT_TRUE(first->GetGraphicsPipelineId().IsValid());
+    ASSERT_EQ(first->GetGraphicsPipelineId(), second->GetGraphicsPipelineId());
+
+    HeldPipelineBuilds held(*m_device);
+    const SharedVariantPass pass{.PassKeywords = MaterialKeyword::SurfaceCapture};
+    const PipelineFormatKey formats = FarCaptureFormatKey();
+    const uint64_t before = variants.AsyncVariantCompileCount();
+    std::vector<GUID> published;
+    EventSubscription subscription = variants.VariantPublished.Subscribe(
+        [&published](const GUID& guid) { published.push_back(guid); });
+    for (const Material* material : {first, second})
+    {
+        variants.WarmColorVariant(*material, pass.VertexFlags, pass.Topology, pass.PassKeywords, pass.Winding,
+                                  pass.DepthTest, formats);
+        ASSERT_EQ(variants.PendingVariantCompileCount(), 1u);
+        variants.SubmitPendingVariantCompiles();
+        EXPECT_TRUE(published.empty());
+        EXPECT_TRUE(variants.HasPipelineBuildsInFlight(*material));
+        variants.ApplyPendingVariantPublishes();
+        ASSERT_EQ(published.size(), 1u);
+        EXPECT_EQ(published.front(), material->GetGuid());
+        published.clear();
+        EXPECT_EQ(variants.AsyncVariantCompileCount(), before + 1u);
+        EXPECT_TRUE(variants.HasPipelineBuildsInFlight(*material)) << "the pass build is still held";
+    }
+
+    const auto* source = variants.FindOrRequestCaptureVariant(*first, pass.VertexFlags, pass.Topology, pass.Winding);
+    const auto* reused = variants.FindOrRequestCaptureVariant(*second, pass.VertexFlags, pass.Topology, pass.Winding);
+    ASSERT_NE(source, nullptr);
+    ASSERT_NE(reused, nullptr);
+    ASSERT_NE(source->VariantMeta, nullptr);
+    ASSERT_FALSE(source->SetLayouts.empty());
+    EXPECT_EQ(reused->PipelineId, source->PipelineId);
+    EXPECT_EQ(reused->SetLayouts, source->SetLayouts);
+    EXPECT_EQ(reused->VariantMeta, source->VariantMeta);
+    EXPECT_EQ(reused->MaterialVersion, second->GetVersion());
+    ASSERT_EQ(held.Jobs.size(), 1u);
+    held.RunAll();
+    EXPECT_FALSE(variants.HasPipelineBuildsInFlight(*second));
+}
+
+// A base recompile advances the compile epoch but keeps the pass shader cached. After a fresh
+// publication an older entry still needs its own refresh.
+TEST_F(MaterialPipelineCompilationTest, ColorWorkerCompilesDifferentBasesNewEpochsAndStaleEntries)
+{
+    auto& materials = m_rs->Materials();
+    auto& variants = materials.Variants();
+    const MaterialDocument doc = SharedVariantDocument();
+    MaterialDocument changed = doc;
+    changed.zTest = false;
+    const Material* first = materials.RegisterMaterialFromDocument(GUID::Generate(), doc);
+    const Material* other = materials.RegisterMaterialFromDocument(GUID::Generate(), changed);
+    const Material* fresh = materials.RegisterMaterialFromDocument(GUID::Generate(), doc);
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(other, nullptr);
+    ASSERT_NE(fresh, nullptr);
+    ASSERT_EQ(first->GetVariantKey(), other->GetVariantKey());
+    ASSERT_NE(first->GetGraphicsPipelineId(), other->GetGraphicsPipelineId());
+    const uint64_t before = variants.AsyncVariantCompileCount();
+    const auto firstKey = PublishSharedVariant(variants, *first);
+    const auto otherKey = PublishSharedVariant(variants, *other);
+    ASSERT_TRUE(variants.HasColorVariantForTesting(firstKey));
+    ASSERT_TRUE(variants.HasColorVariantForTesting(otherKey));
+    EXPECT_EQ(variants.AsyncVariantCompileCount(), before + 2u);
+
+    materials.RecompileMaterialPipeline(first->GetGuid(), doc);
+    ASSERT_EQ(first->GetGraphicsPipelineId(), fresh->GetGraphicsPipelineId());
+    ASSERT_NE(variants.SnapshotColorVariantForTesting(firstKey).MaterialVersion, first->GetVersion());
+    const auto freshKey = PublishSharedVariant(variants, *fresh);
+    ASSERT_TRUE(variants.HasColorVariantForTesting(freshKey));
+    EXPECT_EQ(variants.AsyncVariantCompileCount(), before + 3u);
+
+    const SharedVariantPass pass{};
+    PipelineFormatKey formats{};
+    formats.ColorCount = 1;
+    formats.ColorFormats[0] = TextureFormat::R16G16B16A16_FLOAT;
+    formats.DepthFormat = TextureFormat::D32_FLOAT;
+    variants.WarmColorVariant(*first, pass.VertexFlags, pass.Topology, pass.PassKeywords, pass.Winding,
+                              pass.DepthTest, formats);
+    ASSERT_EQ(variants.PendingVariantCompileCount(), 1u);
+    variants.SubmitPendingVariantCompiles();
+    variants.ApplyPendingVariantPublishes();
+    EXPECT_EQ(variants.AsyncVariantCompileCount(), before + 4u);
+    EXPECT_EQ(variants.SnapshotColorVariantForTesting(firstKey).MaterialVersion, first->GetVersion());
+}
+
+// A miss uses a published variant only when every input of its compile is equal. Each row changes one input
+// against the published variant: the compile cache key, the base pipeline, or the color key of the miss. Each
+// miss queues a compile and gets no variant.
+TEST_F(MaterialPipelineCompilationTest, AMissThatDiffersInOneInputOfTheCompileQueuesACompileAndGetsNoVariant)
+{
+    auto& materials = m_rs->Materials();
+    auto& variants = materials.Variants();
+    const Material* published = materials.RegisterMaterialFromDocument(GUID::Generate(), SharedVariantDocument());
+    const Material* blended =
+        materials.RegisterMaterialFromDocument(GUID::Generate(), BlendedSharedVariantDocument());
+    const Material* twin = materials.RegisterMaterialFromDocument(GUID::Generate(), SharedVariantDocument());
+    ASSERT_NE(published, nullptr);
+    ASSERT_NE(blended, nullptr);
+    ASSERT_NE(twin, nullptr);
+    PublishSharedVariant(variants, *published);
+    PublishSharedVariant(variants, *blended);
+    ASSERT_TRUE(variants.HasColorVariantForTesting(MissSharedVariant(variants, *twin)))
+        << "positive control: a miss with equal inputs uses the published variant";
+
+    for (const ColorVariantInputRow& row : ColorVariantInputRows())
+    {
+        SCOPED_TRACE(row.Name);
+        const Material* material = twin;
+        if (row.Changes != ColorVariantInput::Pass)
+        {
+            const Material* source = row.AgainstBlended ? blended : published;
+            material = materials.RegisterMaterialFromDocument(GUID::Generate(), row.Document);
+            ASSERT_NE(material, nullptr);
+            ASSERT_TRUE(material->GetGraphicsPipelineId().IsValid());
+            const bool sameCacheKey =
+                material->GetVariantKey() == source->GetVariantKey() &&
+                material->GetCompileSpec().surfaceShaderPath == source->GetCompileSpec().surfaceShaderPath;
+            ASSERT_EQ(sameCacheKey, row.Changes == ColorVariantInput::BasePipeline);
+            if (row.Changes == ColorVariantInput::BasePipeline)
+                ASSERT_NE(material->GetGraphicsPipelineId(), source->GetGraphicsPipelineId());
+        }
+        const size_t queued = variants.PendingVariantCompileCount();
+        const auto key = MissSharedVariant(variants, *material, row.Pass);
+        EXPECT_FALSE(variants.HasColorVariantForTesting(key)) << "the miss used a variant of other inputs";
+        EXPECT_EQ(variants.PendingVariantCompileCount(), queued + 1u);
+    }
+}
+
+// A shader edit that lands while a compile runs: the compile serves its own material, and publishes no variant
+// for other materials. A later miss with the same inputs compiles again.
+TEST_F(MaterialPipelineCompilationTest, ACompileThatAShaderEditOvertakesPublishesNoVariant)
+{
+    auto& materials = m_rs->Materials();
+    auto& variants = materials.Variants();
+    const Material* first = materials.RegisterMaterialFromDocument(GUID::Generate(), SharedVariantDocument());
+    ASSERT_NE(first, nullptr);
+    const auto firstKey = MissSharedVariant(variants, *first);
+    variants.SubmitPendingVariantCompiles();
+    materials.NotifyShaderSourceEdited(m_shaderDir / "Surfaces/standard_pbr.glsl");
+    materials.DrainPendingShaderSourceEdits();
+    variants.ApplyPendingVariantPublishes();
+    ASSERT_TRUE(variants.HasColorVariantForTesting(firstKey)) << "positive control: the compile reached the apply";
+
+    const Material* second = materials.RegisterMaterialFromDocument(GUID::Generate(), SharedVariantDocument());
+    ASSERT_NE(second, nullptr);
+    const auto secondKey = MissSharedVariant(variants, *second);
+    EXPECT_FALSE(variants.HasColorVariantForTesting(secondKey)) << "a miss used a variant compiled before the edit";
+    EXPECT_EQ(variants.PendingVariantCompileCount(), 1u);
+}
+
+// A shader edit retires the published variants: an adopted entry stops serving as current, and a later miss with
+// the same inputs compiles again.
+TEST_F(MaterialPipelineCompilationTest, AShaderEditRetiresAnAdoptedVariantAndItsSource)
+{
+    const Material* first = m_rs->Materials().RegisterMaterialFromDocument(GUID::Generate(), SharedVariantDocument());
+    const Material* second = m_rs->Materials().RegisterMaterialFromDocument(GUID::Generate(), SharedVariantDocument());
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    auto& variants = m_rs->Materials().Variants();
+    PublishSharedVariant(variants, *first);
+    const auto secondKey = MissSharedVariant(variants, *second);
+    ASSERT_TRUE(variants.HasColorVariantForTesting(secondKey)) << "the miss did not use the published variant";
+
+    m_rs->Materials().NotifyShaderSourceEdited(m_shaderDir / "Surfaces/standard_pbr.glsl");
+    m_rs->Materials().DrainPendingShaderSourceEdits();
+    EXPECT_NE(variants.SnapshotColorVariantForTesting(secondKey).MaterialVersion, second->GetVersion())
+        << "the adopted entry still serves as current after the edit";
+
+    const Material* third = m_rs->Materials().RegisterMaterialFromDocument(GUID::Generate(), SharedVariantDocument());
+    ASSERT_NE(third, nullptr);
+    ASSERT_EQ(third->GetGraphicsPipelineId(), first->GetGraphicsPipelineId());
+    const auto thirdKey = MissSharedVariant(variants, *third);
+    EXPECT_FALSE(variants.HasColorVariantForTesting(thirdKey)) << "a miss used a variant compiled before the edit";
+    EXPECT_EQ(variants.PendingVariantCompileCount(), 1u);
+}
+
+namespace
+{
 // The sky light's twins: a sphere's views draw their IBL colour passes with SkyLightSphere or without it.
 constexpr PipelineVariantCache::TwinRule kSkyLightTwinRule{MaterialKeyword::SkyLightSphere, MaterialKeyword::IBL,
                                                            MaterialKeyword::SkyLightFlatHeight};
@@ -3119,7 +3472,7 @@ TEST_F(MaterialPipelineCompilationTest, ADrawsPipelineBuildUnderATwinRuleBuildsT
 // thumbnails) poll HasPipelineBuildsInFlight and must not render inside that
 // window. Once the build settles, Warm or Failed, the material no longer waits
 // and nothing is queued again; the per-frame prune then forgets the wait, so a
-// later hot-reload invalidation does not request a pipeline no draw uses.
+// later pipeline cache clear (a device rebuild) does not request a pipeline no draw uses.
 TEST_F(MaterialPipelineCompilationTest, ConcreteWarm_MaterialWaitsWhileItsBackendBuildIsPending)
 {
     MaterialDocument doc{};
@@ -3162,7 +3515,12 @@ TEST_F(MaterialPipelineCompilationTest, ConcreteWarm_MaterialWaitsWhileItsBacken
     const GraphicsPipelineId neverInterned{std::numeric_limits<uint32_t>::max()};
     EXPECT_FALSE(variants.EnsureConcreteWarm(*mat, neverInterned, fk));
     EXPECT_TRUE(variants.HasPipelineBuildsInFlight(*mat));
+    FastHashSet<GUID> awaiting{mat->GetGuid()};
+    variants.RetainMaterialsWithBuildsInFlight(awaiting);
+    EXPECT_TRUE(awaiting.contains(mat->GetGuid()));
     held.RunAll();
+    variants.RetainMaterialsWithBuildsInFlight(awaiting);
+    EXPECT_TRUE(awaiting.empty()) << "a failed build kept the scene waiting";
     EXPECT_FALSE(variants.HasPipelineBuildsInFlight(*mat)) << "a failed build kept the material waiting";
     EXPECT_FALSE(variants.EnsureConcreteWarm(*mat, neverInterned, fk));
     EXPECT_TRUE(held.Jobs.empty()) << "a failed build was queued again";
@@ -3170,9 +3528,165 @@ TEST_F(MaterialPipelineCompilationTest, ConcreteWarm_MaterialWaitsWhileItsBacken
     EXPECT_EQ(m_rs->Materials().PipelineReadinessEpoch(), afterLanding) << "a failed build makes nothing drawable";
 
     variants.PruneSettledConcreteWarmWaits();
-    m_device->GetMutablePipelineCache().Clear(); // hot reload
+    m_device->GetMutablePipelineCache().ClearConcreteOnly();
     EXPECT_FALSE(variants.HasPipelineBuildsInFlight(*mat)) << "a settled wait outlived the prune";
     EXPECT_TRUE(held.Jobs.empty()) << "the invalidation re-requested a pipeline no draw uses";
+}
+
+TEST_F(MaterialPipelineCompilationTest, ScenePollFollowsQueuedVariantsAndSharedBuildsUntilTheySettle)
+{
+    auto& materials = m_rs->Materials();
+    auto& variants = materials.Variants();
+    const auto doc = SharedVariantDocument();
+    const GUID color = GUID::Generate();
+    const GUID depth = GUID::Generate();
+    const GUID concrete = GUID::Generate();
+    const GUID removed = GUID::Generate();
+    const Material* colorMaterial = materials.RegisterMaterialFromDocument(color, doc);
+    const Material* depthMaterial = materials.RegisterMaterialFromDocument(depth, doc);
+    const Material* concreteMaterial = materials.RegisterMaterialFromDocument(concrete, doc);
+    const Material* removedMaterial = materials.RegisterMaterialFromDocument(removed, doc);
+    ASSERT_NE(colorMaterial, nullptr);
+    ASSERT_NE(depthMaterial, nullptr);
+    ASSERT_NE(concreteMaterial, nullptr);
+    ASSERT_NE(removedMaterial, nullptr);
+
+    HeldPipelineBuilds held(*m_device);
+    PipelineFormatKey formats{};
+    formats.ColorCount = 1;
+    formats.ColorFormats[0] = TextureFormat::R16G16B16A16_FLOAT;
+    formats.DepthFormat = TextureFormat::D32_FLOAT;
+    const GraphicsPipelineId id = colorMaterial->GetGraphicsPipelineId();
+    ASSERT_TRUE(id.IsValid());
+    for (const Material* owner : {colorMaterial, concreteMaterial, removedMaterial})
+        ASSERT_FALSE(variants.EnsureConcreteWarm(*owner, id, formats));
+    ASSERT_EQ(held.Jobs.size(), 1u);
+    held.Jobs.clear();
+    materials.Registry().Unregister(removed);
+
+    MissSharedVariant(variants, *colorMaterial);
+    variants.EnqueueDepthVariantCompileForTesting(*depthMaterial, SharedVariantPass{}.VertexFlags,
+                                                  PrimitiveTopology::TriangleList, MaterialKeyword::Instanced,
+                                                  1u, false, false, FrontFace::CounterClockwise);
+    FastHashSet<GUID> awaiting{color, depth, removed};
+    // The first poll omits the concrete owner. Asking about it would restart the dropped build.
+    const auto poll = [&](bool includeConcrete) {
+        variants.RetainMaterialsWithBuildsInFlight(awaiting);
+        EXPECT_EQ(awaiting.contains(color), variants.HasPipelineBuildsInFlight(*colorMaterial));
+        EXPECT_EQ(awaiting.contains(depth), variants.HasPipelineBuildsInFlight(*depthMaterial));
+        if (includeConcrete)
+            EXPECT_EQ(awaiting.contains(concrete), variants.HasPipelineBuildsInFlight(*concreteMaterial));
+    };
+    poll(false);
+    EXPECT_EQ(awaiting.size(), 2u);
+    EXPECT_TRUE(awaiting.contains(color));
+    EXPECT_TRUE(awaiting.contains(depth));
+    EXPECT_TRUE(held.Jobs.empty()) << "the only awaited owner of the dropped build still has a compile";
+
+    awaiting.insert(concrete);
+    poll(true);
+    EXPECT_TRUE(awaiting.contains(concrete));
+    ASSERT_EQ(held.RunAll(), 1u);
+    variants.SubmitPendingVariantCompiles();
+    poll(true);
+    EXPECT_EQ(awaiting.size(), 2u) << "the concrete build landed but both variants still await publication";
+    EXPECT_FALSE(awaiting.contains(concrete));
+    variants.ApplyPendingVariantPublishes();
+    poll(true);
+    EXPECT_TRUE(awaiting.empty());
+}
+
+TEST_F(MaterialPipelineCompilationTest, SceneWarmReasksDroppedBuildsAndPollsTheWaitingDrawsWithoutAllocating)
+{
+    auto& views = m_rs->Views();
+    const auto view = views.AllocateView("Warm", views.AllocateCamera("Warm"));
+    auto& pass = views.PerView(view);
+    pass.DeclaredWorldPassKeywords = MaterialKeyword::ForwardPlus;
+    pass.WorldColorFormatKey.ColorCount = 1;
+    pass.WorldColorFormatKey.ColorFormats[0] = TextureFormat::R16G16B16A16_FLOAT;
+    pass.WorldColorFormatKey.DepthFormat = TextureFormat::D32_FLOAT;
+    Mesh mesh{};
+    mesh.Vertices.resize(3);
+    mesh.Vertices[1].Position[0] = 1.0f;
+    mesh.Vertices[2].Position[1] = 1.0f;
+    mesh.Indices = {0, 1, 2};
+    const auto handle = m_rs->GetMeshGPURegistry().RegisterSubmesh({GUID::Generate(), 0}, mesh);
+    ASSERT_TRUE(handle.IsValid());
+
+    auto& materials = m_rs->Materials();
+    auto& warm = materials.SceneWarm();
+    const auto doc = SharedVariantDocument();
+    constexpr size_t kDraws = 8;
+    for (size_t i = 0; i < kDraws; ++i)
+    {
+        const GUID guid = GUID::Generate();
+        ASSERT_NE(materials.RegisterMaterialFromDocument(guid, doc), nullptr);
+        warm.Note(handle, guid);
+    }
+
+    HeldPipelineBuilds held(*m_device);
+    ASSERT_EQ(warm.Step(*m_rs), kDraws);
+    auto& variants = materials.Variants();
+    ASSERT_GT(variants.PendingVariantCompileCount(), 0u);
+    variants.SubmitPendingVariantCompiles();
+    variants.ApplyPendingVariantPublishes();
+    ASSERT_FALSE(held.Jobs.empty());
+    held.Jobs.clear();
+    warm.Step(*m_rs);
+    ASSERT_FALSE(held.Jobs.empty()) << "the scene must ask again for a dropped concrete build";
+
+    size_t requests = 0;
+    {
+        const Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        warm.Step(*m_rs);
+        requests = scope.Count();
+    }
+    if (Memory::Testing::kEngineAllocationsCounted)
+    {
+        RecordProperty("WarmPollRequests", static_cast<int>(requests));
+        EXPECT_EQ(requests, 0u);
+    }
+    held.RunAll();
+    warm.Step(*m_rs);
+    EXPECT_TRUE(held.Jobs.empty());
+}
+
+// While an episode waits for a material that is not registered yet, each frame's step reads the views
+// again and requests nothing: after the first step it allocates nothing.
+TEST_F(MaterialPipelineCompilationTest, SceneWarmWaitingForAMaterialAllocatesNothingAfterItsFirstStep)
+{
+    auto& views = m_rs->Views();
+    const auto view = views.AllocateView("Warm", views.AllocateCamera("Warm"));
+    auto& pass = views.PerView(view);
+    pass.DeclaredWorldPassKeywords = MaterialKeyword::ForwardPlus;
+    pass.WorldColorFormatKey.ColorCount = 1;
+    pass.WorldColorFormatKey.ColorFormats[0] = TextureFormat::R16G16B16A16_FLOAT;
+    pass.WorldColorFormatKey.DepthFormat = TextureFormat::D32_FLOAT;
+    Mesh mesh{};
+    mesh.Vertices.resize(3);
+    mesh.Vertices[1].Position[0] = 1.0f;
+    mesh.Vertices[2].Position[1] = 1.0f;
+    mesh.Indices = {0, 1, 2};
+    const auto handle = m_rs->GetMeshGPURegistry().RegisterSubmesh({GUID::Generate(), 0}, mesh);
+    ASSERT_TRUE(handle.IsValid());
+
+    auto& warm = m_rs->Materials().SceneWarm();
+    warm.Note(handle, GUID::Generate());
+    ASSERT_EQ(warm.Step(*m_rs), 0u);
+    constexpr int kWaitingFrames = 8;
+    size_t requests = 0;
+    {
+        const Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        for (int frame = 0; frame < kWaitingFrames; ++frame)
+            warm.Step(*m_rs);
+        requests = scope.Count();
+    }
+    EXPECT_EQ(warm.PendingCount(), 1u) << "the draw of a material that is not registered stops waiting";
+    if (Memory::Testing::kEngineAllocationsCounted)
+    {
+        RecordProperty("WaitingStepRequests", static_cast<int>(requests));
+        EXPECT_EQ(requests, 0u);
+    }
 }
 
 // The scene warm (SceneDrawWarm) asks for the colour variant a world-pass draw records against before
@@ -3341,9 +3855,13 @@ TEST_F(MaterialPipelineCompilationTest, SceneWarm_EnumeratesAHeadPerLayoutAndATa
     const VertexAttributeFlags tangent = VertexAttributeFlags::StandardMeshWithTangent;
     const MaterialKeyword head = world | MaterialKeyword::Instanced;
 
-    EXPECT_EQ(EnumerateSceneColorDrawKeys(*first, plain, false, world, ReliefDepthSource::PrepassReadable),
+    const SceneColorDrawKeys firstKeys =
+        EnumerateSceneColorDrawKeys(*first, plain, false, world, ReliefDepthSource::PrepassReadable);
+    const SceneColorDrawKeys secondKeys =
+        EnumerateSceneColorDrawKeys(*second, tangent, true, world, ReliefDepthSource::PrepassReadable);
+    EXPECT_EQ(std::vector<SceneColorDrawKey>(firstKeys.begin(), firstKeys.end()),
               (std::vector<SceneColorDrawKey>{{plain, head}}));
-    EXPECT_EQ(EnumerateSceneColorDrawKeys(*second, tangent, true, world, ReliefDepthSource::PrepassReadable),
+    EXPECT_EQ(std::vector<SceneColorDrawKey>(secondKeys.begin(), secondKeys.end()),
               (std::vector<SceneColorDrawKey>{{tangent, head, ColorDepthTest::Material},
                                               {tangent, head, ColorDepthTest::EqualToPrepass},
                                               {tangent, head | MaterialKeyword::LodCrossfade, ColorDepthTest::Material}}));
@@ -3691,6 +4209,46 @@ TEST_F(MaterialPipelineCompilationTest, PublishGate_LandedPublishMovesPipelineRe
         << "a publish for a material that is not registered is dropped and lands nothing";
 }
 
+// A publish of a newer material version with an equal pipeline id replaces the meta and set layouts of the
+// current unit, so it moves the cache epoch that kept spans read. A publish that lands an equal unit again does not.
+TEST_F(MaterialPipelineCompilationTest, PublishGate_AnEqualIdPublishOfANewerVersionMovesTheCacheEpoch)
+{
+    MaterialDocument doc{};
+    doc.materialName = "EqualIdRepublish";
+    doc.lightingModel = "StandardPBR";
+    doc.surfaceShader = "Surfaces/standard_pbr.glsl";
+
+    const GUID guid = GUID::Generate();
+    Material* mat = m_rs->Materials().RegisterMaterialFromDocument(guid, doc);
+    ASSERT_NE(mat, nullptr);
+    ASSERT_TRUE(mat->GetGraphicsPipelineId().IsValid());
+    const uint64_t generation = m_rs->Materials().Registry().GetRegistrationGeneration(guid);
+
+    auto& variants = m_rs->Materials().Variants();
+    const PipelineVariantCache::InstancedVariantKey key{
+        mat, VertexAttributeFlags::StandardMesh | VertexAttributeFlags::HasColor,
+        /*SampleCount=*/1u,
+        MaterialKeyword::ForwardPlus | MaterialKeyword::Instanced | MaterialKeyword::Shadows,
+        PrimitiveTopology::TriangleList};
+    const auto pipelineId = mat->GetGraphicsPipelineId();
+    variants.EnqueueColorVariantPublishForTesting(key, pipelineId, mat->GetVersion(), guid, generation);
+    variants.ApplyPendingVariantPublishes();
+    ASSERT_TRUE(variants.HasColorVariantForTesting(key));
+
+    const uint64_t beforeRepublish = variants.GetCacheEpoch();
+    variants.EnqueueColorVariantPublishForTesting(key, pipelineId, mat->GetVersion() + 1u, guid, generation);
+    variants.ApplyPendingVariantPublishes();
+    const auto republished = variants.SnapshotColorVariantForTesting(key);
+    ASSERT_EQ(republished.CurrentPipelineId.Value, pipelineId.Value);
+    ASSERT_EQ(republished.MaterialVersion, mat->GetVersion() + 1u);
+    const uint64_t afterRepublish = variants.GetCacheEpoch();
+    EXPECT_NE(afterRepublish, beforeRepublish) << "the publish replaced the meta and set layouts of the current unit";
+
+    variants.EnqueueColorVariantPublishForTesting(key, pipelineId, mat->GetVersion() + 1u, guid, generation);
+    variants.ApplyPendingVariantPublishes();
+    EXPECT_EQ(variants.GetCacheEpoch(), afterRepublish) << "a publish of the unit that the entry holds keeps it";
+}
+
 // A variant republish (a material edit while the old unit is on screen) must
 // not rewrite the live cache node outside the serial apply window: record
 // threads read entry fields and hold stale-serve pointers without the lock, so
@@ -3858,7 +4416,7 @@ TEST_F(MaterialBridgeIntegrationTest, MaskDemotion_ReRegistrationStaysDemoted)
     EXPECT_EQ(mat->GetAlphaMode(), MaterialAlphaMode::Opaque);
 }
 
-// Review blocker: a document carrying BOTH a builtin surfaceShader and a
+// A document carrying BOTH a builtin surfaceShader and a
 // surface graph compiles the GRAPH (ResolveSurfaceShaderFromGraph overwrites
 // surfaceShader), and graph opacity can be procedural. Coexistence must
 // disqualify demotion regardless of what surfaceShader says.
@@ -3951,12 +4509,11 @@ TEST_F(MaterialBridgeIntegrationTest, MaskDemotion_UnresolvableAlbedoTextureKeep
 // that works, which is exactly how this class of bug survives.
 
 namespace {
-// The values of PolygonElven_Emissive_Fade_01 (SyntyDemos ElvenRealm), the real
-// asset that renders nothing: authored tint alpha 18/255 against a 0.5 clip.
+// A material that renders nothing: authored tint alpha 18/255 against a 0.5 clip.
 MaterialDocument MakeAlwaysDiscardingMaskDoc()
 {
     MaterialDocument doc{};
-    doc.materialName = "PolygonElven_Emissive_Fade_01";
+    doc.materialName = "Emissive_Fade_01";
     doc.lightingModel = "StandardPBR";
     doc.surfaceShader = "Surfaces/standard_pbr.glsl";
     doc.ignoreVertexColor = true;
@@ -4391,6 +4948,43 @@ TEST_F(MaterialBridgeIntegrationTest, UnknownTextureKey_RelapseAfterDocumentRepa
     EXPECT_EQ(warnings.Count(), 2);
 }
 
+// A slot whose path finds no texture is a missing texture. Each such slot says so once, also when the document is
+// applied again by either route, and again when the document named another texture in between.
+TEST_F(MaterialBridgeIntegrationTest, ATexturePathWithoutAFileWarnsOnceForEachSlot)
+{
+    const GUID guid = GUID::Generate();
+    MaterialDocument lost{};
+    lost.materialName = "Bark";
+    lost.lightingModel = "StandardPBR";
+    lost.surfaceShader = "Surfaces/standard_pbr.glsl";
+    lost.textures["emissiveMap"] = "Textures/lost.png";
+    lost.textures["normalMap"] = "Textures/lost.png";
+    MaterialDocument cleared = lost;
+    cleared.textures["emissiveMap"] = "";
+
+    std::vector<std::string> log;
+    const auto linesOf = [&log](std::string_view slot)
+    {
+        Logger::Log::Flush();
+        return TestLog::CountLinesContaining(
+            log, "no texture is at 'Textures/lost.png', the path of '" + std::string(slot) + "'");
+    };
+    TestLog::ScopedEngineLogCapture capture(&log, Logger::LogLevel::Warning);
+
+    const Material* material = m_rs->Materials().RegisterMaterialFromDocument(guid, lost);
+    ASSERT_NE(material, nullptr);
+    m_rs->Materials().RegisterMaterialFromDocument(guid, lost);
+    m_rs->Textures().UpdateMaterialTextures(guid, lost);
+    EXPECT_EQ(linesOf("emissiveMap"), 1u);
+    EXPECT_EQ(linesOf("normalMap"), 1u);
+    EXPECT_TRUE(material->IsTextureAwaited("emissiveMap"_sid)) << "the slot must not read as unassigned";
+
+    m_rs->Textures().UpdateMaterialTextures(guid, cleared);
+    m_rs->Textures().UpdateMaterialTextures(guid, lost);
+    EXPECT_EQ(linesOf("emissiveMap"), 2u) << "the second loss is silent";
+    EXPECT_EQ(linesOf("normalMap"), 1u);
+}
+
 TEST_F(MaterialBridgeIntegrationTest, UnknownTextureKey_RelapseThroughInspectorApplyWarnsAgain)
 {
     const GUID guid = GUID::Generate();
@@ -4642,8 +5236,9 @@ class ZeroEnvelopeSnapshotTest : public MaterialPipelineCompilationTest
     uint32_t m_frame = 0;
 };
 
-// UpdateRuntimeProperty (the inspector's drag, MaterialInspector.cpp) writes through
-// Material::SetFloat and Material::SetVector only, so those two calls stand for it.
+// UpdateRuntimeProperty (MaterialInspector.cpp) writes a declared property through
+// Material::SetDeclaredPropertyValue and an undeclared one through Material::SetFloat or
+// Material::SetVector. This modifier declares no property, so those two calls stand for it.
 TEST_F(ZeroEnvelopeSnapshotTest, TheClassFollowsEachPropertyWritePathOnTheNextFrame)
 {
     Material* mat = RegisterWind(0.0f);
@@ -4842,11 +5437,596 @@ TEST_F(MaterialPipelineCompilationTest, AGraphWithAVertexSinkIsInTheDeformerLane
     WorldDrawBuilder builder(nullptr);
     builder.BeginFrame();
     builder.Submit(std::span<const WorldSubmissionRecord>(&rec, 1u));
-    builder.BuildBatchKeys(m_rs->GetMeshGPURegistry(), /*materialColorClass=*/{}, /*materialIndexGeneration=*/1u);
-    const std::span<const WorldDrawBuilder::BatchKey> deforming = builder.GetDeformingBatchKeys(kView);
+    builder.BuildBatchKeys(m_rs->GetMeshGPURegistry(), /*materialColorClass=*/{}, /*drawnStateGeneration=*/1u);
+    const std::span<const WorldDrawBuilder::BatchKey> deforming = builder.GetBatchKeys(kView, WorldDrawBuilder::KeySpan::Deforming);
     ASSERT_EQ(deforming.size(), 1u) << "the motion pass draws no key of the graph material";
     EXPECT_EQ(deforming[0].material, mat);
 
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
+}
+
+namespace
+{
+
+bool SpirvContainsSymbol(const std::vector<uint8_t>& stageBytes, std::string_view symbol)
+{
+    return std::search(stageBytes.begin(), stageBytes.end(), symbol.begin(), symbol.end()) != stageBytes.end();
+}
+
+std::string ReadTextFile(const std::filesystem::path& filePath)
+{
+    std::ifstream input(filePath);
+    return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+}
+
+void ExpectUnguardedInclude(std::string_view materializedText,
+                            std::string_view relativeInclude,
+                            std::string_view contextLabel)
+{
+    const std::string directive = "#include \"" + std::string(relativeInclude) + "\"";
+    EXPECT_NE(materializedText.find(directive + "\n"), std::string::npos) << contextLabel << ":\n" << materializedText;
+    EXPECT_EQ(materializedText.find("#ifdef GE_STAGE_VERTEX\n" + directive), std::string::npos)
+        << contextLabel << ":\n"
+        << materializedText;
+    EXPECT_EQ(materializedText.find("#ifndef GE_STAGE_VERTEX\n" + directive), std::string::npos)
+        << contextLabel << ":\n"
+        << materializedText;
+}
+
+MaterialBuildResult MaterializeAndBuildShaderGraph(const std::filesystem::path& projectRoot,
+                                                   const std::filesystem::path& shaderDir,
+                                                   const std::string& debugName,
+                                                   std::string_view graphSource,
+                                                   MaterialKeyword pipelineKeywords,
+                                                   std::string* outMaterializedText = nullptr)
+{
+    const std::filesystem::path graphPath = projectRoot / (debugName + ".glsl");
+    const std::filesystem::path materialPath = projectRoot / (debugName + ".material");
+    {
+        std::ofstream output(graphPath, std::ios::binary);
+        output << graphSource;
+    }
+
+    MaterialBuildContext buildContext{};
+    buildContext.AdapterShaderDir = shaderDir;
+    buildContext.CacheRoot = projectRoot / ".Cache" / "Shaders";
+    buildContext.IncludeDirs = {shaderDir};
+    buildContext.ProjectRoots = {projectRoot};
+    buildContext.AssetSourceRoots = {{"project", projectRoot}};
+
+    MaterialDocument document{};
+    document.materialName = debugName;
+    document.lightingModel = "StandardPBR";
+    document.surfaceShader = graphPath.filename().string();
+
+    std::vector<std::string> prepareErrors;
+    if (!PrepareMaterialDocumentForShaderPackage(document, materialPath, buildContext, prepareErrors))
+    {
+        MaterialBuildResult failed{};
+        failed.errors = std::move(prepareErrors);
+        return failed;
+    }
+
+    if (outMaterializedText != nullptr)
+        *outMaterializedText = ReadTextFile(document.surfaceShader);
+
+    return BuildMaterialToShaderPackage(document, materialPath, debugName, buildContext, ShaderSourceKind::SpirV,
+                                        pipelineKeywords);
+}
+
+} // namespace
+
+TEST(ShaderGraphStageCompile, BillboardGraphGuardsIncludeToVertexAndCompilesBothStagesAcrossVariants)
+{
+    const std::filesystem::path shaderDir = GameEngine::TestPaths::StagedRenderingShadersDir();
+    ASSERT_TRUE(std::filesystem::is_directory(shaderDir)) << shaderDir.string();
+    const TestUtils::ScopedTempDir projectDir(TestUtils::MakeUniqueTempDirectory("ge_sg_billboard"));
+
+    constexpr std::string_view kBillboardGraph = R"(// @sg-graph     BillboardQuad
+// @sg-version   1
+// @sg-stage     both
+// @sg-lighting  StandardPBR
+// @sg-node      color_node  type=ColorConstant  pos=(0,0)    r=0.8 g=0.4 b=0.2
+// @sg-node      billboard   type=Billboard      pos=(0,120)
+// @sg-node      surface_out type=SurfaceOutput  pos=(240,0)
+// @sg-node      vertex_out  type=VertexOutput   pos=(240,120)
+// @sg-edge      color_node.value -> surface_out.BaseColor
+// @sg-edge      billboard.out -> vertex_out.PositionOffset
+)";
+
+    constexpr std::array<MaterialKeyword, 5> kVariants = {
+        MaterialKeyword::None,
+        MaterialKeyword::Instanced,
+        MaterialKeyword::Instanced | MaterialKeyword::ForwardPlus,
+        MaterialKeyword::Instanced | MaterialKeyword::DepthOnlyFragment,
+        MaterialKeyword::Instanced | MaterialKeyword::MotionVectors,
+    };
+
+    std::string materializedText;
+    for (const MaterialKeyword variantKeywords : kVariants)
+    {
+        const MaterialBuildResult buildResult = MaterializeAndBuildShaderGraph(
+            projectDir.Path(), shaderDir, "BillboardQuad", kBillboardGraph, variantKeywords, &materializedText);
+        ASSERT_TRUE(buildResult.success) << "variant=" << static_cast<uint64_t>(variantKeywords) << "\n"
+                                         << GameEngine::Join(buildResult.errors, "\n");
+        ASSERT_NE(buildResult.package, nullptr);
+        ASSERT_TRUE(buildResult.package->stageBytes.count("vs"));
+        ASSERT_TRUE(buildResult.package->stageBytes.count("fs"));
+
+        const std::vector<uint8_t>& vertexBytes = buildResult.package->stageBytes.at("vs");
+        const std::vector<uint8_t>& fragmentBytes = buildResult.package->stageBytes.at("fs");
+        ASSERT_FALSE(vertexBytes.empty());
+        ASSERT_FALSE(fragmentBytes.empty());
+        EXPECT_TRUE(SpirvContainsSymbol(vertexBytes, "ModifyVertex"));
+        EXPECT_TRUE(SpirvContainsSymbol(vertexBytes, "SG_Billboard"));
+        EXPECT_FALSE(SpirvContainsSymbol(fragmentBytes, "SG_Billboard"));
+    }
+
+    EXPECT_NE(materializedText.find("#ifdef GE_STAGE_VERTEX\n#include \"Motion/Billboard.glsl\"\n#endif"),
+              std::string::npos)
+        << materializedText;
+    ExpectUnguardedInclude(materializedText, "Input/Constants.glsl", "BillboardQuad");
+}
+
+TEST(ShaderGraphStageCompile, EveryStageTaggedNodeCompilesBothStagesAlongsideAVertexModifier)
+{
+    const std::filesystem::path shaderDir = GameEngine::TestPaths::StagedRenderingShadersDir();
+    ASSERT_TRUE(std::filesystem::is_directory(shaderDir)) << shaderDir.string();
+    const TestUtils::ScopedTempDir projectDir(TestUtils::MakeUniqueTempDirectory("ge_sg_stage_nodes"));
+
+    struct StageNodeCase
+    {
+        const char* Name;
+        const char* GraphSource;
+        const char* ExpectedIncludeBlock;
+    };
+
+    constexpr std::array<StageNodeCase, 14> kCases = {{
+        {"Billboard",
+         "// @sg-graph     CaseBillboard\n"
+         "// @sg-version   1\n"
+         "// @sg-stage     both\n"
+         "// @sg-lighting  StandardPBR\n"
+         "// @sg-node      target      type=Billboard     pos=(0,0)\n"
+         "// @sg-node      surface_out type=SurfaceOutput pos=(240,0)\n"
+         "// @sg-node      vertex_out  type=VertexOutput  pos=(240,120)\n"
+         "// @sg-edge      target.out -> vertex_out.PositionOffset\n",
+         "#ifdef GE_STAGE_VERTEX\n#include \"Motion/Billboard.glsl\"\n#endif"},
+        {"DDX",
+         "// @sg-graph     CaseDDX\n"
+         "// @sg-version   1\n"
+         "// @sg-stage     both\n"
+         "// @sg-lighting  StandardPBR\n"
+         "// @sg-node      target      type=DDX           pos=(0,0) value=0.5\n"
+         "// @sg-node      offset      type=FloatConstant pos=(0,120) value=0.1\n"
+         "// @sg-node      surface_out type=SurfaceOutput pos=(240,0)\n"
+         "// @sg-node      vertex_out  type=VertexOutput  pos=(240,120)\n"
+         "// @sg-edge      target.result -> surface_out.BaseColor\n"
+         "// @sg-edge      offset.value -> vertex_out.PositionOffset\n",
+         "#ifndef GE_STAGE_VERTEX\n#include \"Math/Derivative.glsl\"\n#endif"},
+        {"DDY",
+         "// @sg-graph     CaseDDY\n"
+         "// @sg-version   1\n"
+         "// @sg-stage     both\n"
+         "// @sg-lighting  StandardPBR\n"
+         "// @sg-node      target      type=DDY           pos=(0,0) value=0.5\n"
+         "// @sg-node      offset      type=FloatConstant pos=(0,120) value=0.1\n"
+         "// @sg-node      surface_out type=SurfaceOutput pos=(240,0)\n"
+         "// @sg-node      vertex_out  type=VertexOutput  pos=(240,120)\n"
+         "// @sg-edge      target.result -> surface_out.BaseColor\n"
+         "// @sg-edge      offset.value -> vertex_out.PositionOffset\n",
+         "#ifndef GE_STAGE_VERTEX\n#include \"Math/Derivative.glsl\"\n#endif"},
+        {"FWidth",
+         "// @sg-graph     CaseFWidth\n"
+         "// @sg-version   1\n"
+         "// @sg-stage     both\n"
+         "// @sg-lighting  StandardPBR\n"
+         "// @sg-node      target      type=FWidth        pos=(0,0) value=0.5\n"
+         "// @sg-node      offset      type=FloatConstant pos=(0,120) value=0.1\n"
+         "// @sg-node      surface_out type=SurfaceOutput pos=(240,0)\n"
+         "// @sg-node      vertex_out  type=VertexOutput  pos=(240,120)\n"
+         "// @sg-edge      target.result -> surface_out.BaseColor\n"
+         "// @sg-edge      offset.value -> vertex_out.PositionOffset\n",
+         "#ifndef GE_STAGE_VERTEX\n#include \"Math/Derivative.glsl\"\n#endif"},
+        {"SampleTexture2D",
+         "// @sg-graph     CaseSampleTexture2D\n"
+         "// @sg-version   1\n"
+         "// @sg-stage     both\n"
+         "// @sg-lighting  StandardPBR\n"
+         "// @sg-node      target      type=SampleTexture2D pos=(0,0) tex=albedoMap\n"
+         "// @sg-node      offset      type=FloatConstant   pos=(0,120) value=0.1\n"
+         "// @sg-node      surface_out type=SurfaceOutput   pos=(240,0)\n"
+         "// @sg-node      vertex_out  type=VertexOutput    pos=(240,120)\n"
+         "// @sg-edge      target.rgb -> surface_out.BaseColor\n"
+         "// @sg-edge      offset.value -> vertex_out.PositionOffset\n",
+         "#ifndef GE_STAGE_VERTEX\n#include \"Sampling/Texture.glsl\"\n#endif"},
+        {"SampleTextureArray",
+         "// @sg-graph     CaseSampleTextureArray\n"
+         "// @sg-version   1\n"
+         "// @sg-stage     both\n"
+         "// @sg-lighting  StandardPBR\n"
+         "// @sg-node      target      type=SampleTextureArray pos=(0,0)\n"
+         "// @sg-node      offset      type=FloatConstant      pos=(0,120) value=0.1\n"
+         "// @sg-node      surface_out type=SurfaceOutput      pos=(240,0)\n"
+         "// @sg-node      vertex_out  type=VertexOutput       pos=(240,120)\n"
+         "// @sg-edge      offset.value -> vertex_out.PositionOffset\n",
+         "#ifndef GE_STAGE_VERTEX\n#include \"Sampling/Texture.glsl\"\n#endif"},
+        {"SampleCubemap",
+         "// @sg-graph     CaseSampleCubemap\n"
+         "// @sg-version   1\n"
+         "// @sg-stage     both\n"
+         "// @sg-lighting  StandardPBR\n"
+         "// @sg-node      target      type=SampleCubemap pos=(0,0)\n"
+         "// @sg-node      offset      type=FloatConstant pos=(0,120) value=0.1\n"
+         "// @sg-node      surface_out type=SurfaceOutput pos=(240,0)\n"
+         "// @sg-node      vertex_out  type=VertexOutput  pos=(240,120)\n"
+         "// @sg-edge      offset.value -> vertex_out.PositionOffset\n",
+         "#ifndef GE_STAGE_VERTEX\n#include \"Sampling/Texture.glsl\"\n#endif"},
+        {"TriplanarSample",
+         "// @sg-graph     CaseTriplanarSample\n"
+         "// @sg-version   1\n"
+         "// @sg-stage     both\n"
+         "// @sg-lighting  StandardPBR\n"
+         "// @sg-node      target      type=TriplanarSample pos=(0,0) tex=albedoMap\n"
+         "// @sg-node      offset      type=FloatConstant   pos=(0,120) value=0.1\n"
+         "// @sg-node      surface_out type=SurfaceOutput   pos=(240,0)\n"
+         "// @sg-node      vertex_out  type=VertexOutput    pos=(240,120)\n"
+         "// @sg-edge      target.rgb -> surface_out.BaseColor\n"
+         "// @sg-edge      offset.value -> vertex_out.PositionOffset\n",
+         "#ifndef GE_STAGE_VERTEX\n#include \"Sampling/Texture.glsl\"\n#endif"},
+        {"CurveTexture",
+         "// @sg-graph     CaseCurveTexture\n"
+         "// @sg-version   1\n"
+         "// @sg-stage     both\n"
+         "// @sg-lighting  StandardPBR\n"
+         "// @sg-node      target      type=CurveTexture  pos=(0,0) tex=albedoMap\n"
+         "// @sg-node      offset      type=FloatConstant pos=(0,120) value=0.1\n"
+         "// @sg-node      surface_out type=SurfaceOutput pos=(240,0)\n"
+         "// @sg-node      vertex_out  type=VertexOutput  pos=(240,120)\n"
+         "// @sg-edge      target.result -> surface_out.BaseColor\n"
+         "// @sg-edge      offset.value -> vertex_out.PositionOffset\n",
+         "#ifndef GE_STAGE_VERTEX\n#include \"Sampling/Texture.glsl\"\n#endif"},
+        {"Fresnel",
+         "// @sg-graph     CaseFresnel\n"
+         "// @sg-version   1\n"
+         "// @sg-stage     both\n"
+         "// @sg-lighting  StandardPBR\n"
+         "// @sg-node      target      type=Fresnel       pos=(0,0)\n"
+         "// @sg-node      offset      type=FloatConstant pos=(0,120) value=0.1\n"
+         "// @sg-node      surface_out type=SurfaceOutput pos=(240,0)\n"
+         "// @sg-node      vertex_out  type=VertexOutput  pos=(240,120)\n"
+         "// @sg-edge      target.result -> surface_out.BaseColor\n"
+         "// @sg-edge      offset.value -> vertex_out.PositionOffset\n",
+         "#include \"Utility/Nodes.glsl\"\n"},
+        {"DistanceFade",
+         "// @sg-graph     CaseDistanceFade\n"
+         "// @sg-version   1\n"
+         "// @sg-stage     both\n"
+         "// @sg-lighting  StandardPBR\n"
+         "// @sg-node      target      type=DistanceFade  pos=(0,0)\n"
+         "// @sg-node      offset      type=FloatConstant pos=(0,120) value=0.1\n"
+         "// @sg-node      surface_out type=SurfaceOutput pos=(240,0)\n"
+         "// @sg-node      vertex_out  type=VertexOutput  pos=(240,120)\n"
+         "// @sg-edge      target.result -> surface_out.BaseColor\n"
+         "// @sg-edge      offset.value -> vertex_out.PositionOffset\n",
+         "#include \"Utility/Nodes.glsl\"\n"},
+        {"ProximityFade",
+         "// @sg-graph     CaseProximityFade\n"
+         "// @sg-version   1\n"
+         "// @sg-stage     both\n"
+         "// @sg-lighting  StandardPBR\n"
+         "// @sg-node      target      type=ProximityFade pos=(0,0)\n"
+         "// @sg-node      offset      type=FloatConstant pos=(0,120) value=0.1\n"
+         "// @sg-node      surface_out type=SurfaceOutput pos=(240,0)\n"
+         "// @sg-node      vertex_out  type=VertexOutput  pos=(240,120)\n"
+         "// @sg-edge      target.result -> surface_out.BaseColor\n"
+         "// @sg-edge      offset.value -> vertex_out.PositionOffset\n",
+         "#include \"Utility/Nodes.glsl\"\n"},
+        {"WindSway",
+         "// @sg-graph     CaseWindSway\n"
+         "// @sg-version   1\n"
+         "// @sg-stage     both\n"
+         "// @sg-lighting  StandardPBR\n"
+         "// @sg-node      target      type=WindSway      pos=(0,0)\n"
+         "// @sg-node      surface_out type=SurfaceOutput pos=(240,0)\n"
+         "// @sg-node      vertex_out  type=VertexOutput  pos=(240,120)\n"
+         "// @sg-edge      target.offset -> surface_out.BaseColor\n"
+         "// @sg-edge      target.offset -> vertex_out.PositionOffset\n",
+         "#include \"Motion/Wind.glsl\"\n"},
+        {"SampleTexture2DLOD",
+         "// @sg-graph     CaseSampleTexture2DLOD\n"
+         "// @sg-version   1\n"
+         "// @sg-stage     both\n"
+         "// @sg-lighting  StandardPBR\n"
+         "// @sg-node      target      type=SampleTexture2DLOD pos=(0,0) tex=albedoMap\n"
+         "// @sg-node      offset      type=FloatConstant      pos=(0,120) value=0.1\n"
+         "// @sg-node      surface_out type=SurfaceOutput      pos=(240,0)\n"
+         "// @sg-node      vertex_out  type=VertexOutput       pos=(240,120)\n"
+         "// @sg-edge      target.rgb -> surface_out.BaseColor\n"
+         "// @sg-edge      offset.value -> vertex_out.PositionOffset\n",
+         "#include \"Sampling/Texture.glsl\"\n"},
+    }};
+
+    for (const StageNodeCase& nodeCase : kCases)
+    {
+        std::string materializedText;
+        const MaterialBuildResult buildResult =
+            MaterializeAndBuildShaderGraph(projectDir.Path(), shaderDir, std::string("Stage_") + nodeCase.Name,
+                                           nodeCase.GraphSource, MaterialKeyword::Instanced, &materializedText);
+        EXPECT_TRUE(buildResult.success) << nodeCase.Name << ":\n" << GameEngine::Join(buildResult.errors, "\n");
+        constexpr std::string_view kIncludePrefix = "#include \"";
+        const std::string_view expectedBlock(nodeCase.ExpectedIncludeBlock);
+        if (expectedBlock.starts_with(kIncludePrefix))
+        {
+            const std::size_t closeQuote = expectedBlock.find('"', kIncludePrefix.size());
+            ASSERT_NE(closeQuote, std::string_view::npos) << nodeCase.Name;
+            ExpectUnguardedInclude(
+                materializedText, expectedBlock.substr(kIncludePrefix.size(), closeQuote - kIncludePrefix.size()),
+                nodeCase.Name);
+        }
+        else
+        {
+            EXPECT_NE(materializedText.find(expectedBlock), std::string::npos)
+                << nodeCase.Name << ":\n"
+                << materializedText;
+        }
+        if (buildResult.package != nullptr)
+        {
+            EXPECT_FALSE(buildResult.package->stageBytes.at("vs").empty()) << nodeCase.Name;
+            EXPECT_FALSE(buildResult.package->stageBytes.at("fs").empty()) << nodeCase.Name;
+        }
+    }
+}
+
+TEST(ShaderGraphStageCompile, MixedStageNodeFileStaysAvailableInBothStagesRegardlessOfNodeOrder)
+{
+    const std::filesystem::path shaderDir = GameEngine::TestPaths::StagedRenderingShadersDir();
+    ASSERT_TRUE(std::filesystem::is_directory(shaderDir)) << shaderDir.string();
+    const TestUtils::ScopedTempDir projectDir(TestUtils::MakeUniqueTempDirectory("ge_sg_mixed_stage"));
+
+    struct MixedOrderCase
+    {
+        const char* Name;
+        const char* GraphSource;
+        const char* IncludePath;
+        const char* VertexSymbol;
+        const char* FragmentSymbol;
+    };
+
+    constexpr std::array<MixedOrderCase, 2> kMixedCases = {{
+        {"MixedSamplingFragmentFirst",
+         "// @sg-graph     MixedSamplingFragmentFirst\n"
+         "// @sg-version   1\n"
+         "// @sg-stage     both\n"
+         "// @sg-lighting  StandardPBR\n"
+         "// @sg-node      sample_tex  type=SampleTexture2D  pos=(0,0) tex=albedoMap\n"
+         "// @sg-node      weights     type=TriplanarWeights pos=(0,120)\n"
+         "// @sg-node      surface_out type=SurfaceOutput    pos=(240,0)\n"
+         "// @sg-node      vertex_out  type=VertexOutput     pos=(240,120)\n"
+         "// @sg-edge      sample_tex.rgb -> surface_out.BaseColor\n"
+         "// @sg-edge      weights.result -> vertex_out.PositionOffset\n",
+         "Sampling/Texture.glsl",
+         "SG_TriplanarWeights",
+         "SG_SampleTexture2D"},
+        {"MixedSamplingAnyFirst",
+         "// @sg-graph     MixedSamplingAnyFirst\n"
+         "// @sg-version   1\n"
+         "// @sg-stage     both\n"
+         "// @sg-lighting  StandardPBR\n"
+         "// @sg-node      weights     type=TriplanarWeights pos=(0,0)\n"
+         "// @sg-node      sample_tex  type=SampleTexture2D  pos=(0,120) tex=albedoMap\n"
+         "// @sg-node      surface_out type=SurfaceOutput    pos=(240,0)\n"
+         "// @sg-node      vertex_out  type=VertexOutput     pos=(240,120)\n"
+         "// @sg-edge      sample_tex.rgb -> surface_out.BaseColor\n"
+         "// @sg-edge      weights.result -> vertex_out.PositionOffset\n",
+         "Sampling/Texture.glsl",
+         "SG_TriplanarWeights",
+         "SG_SampleTexture2D"},
+    }};
+
+    for (const MixedOrderCase& orderCase : kMixedCases)
+    {
+        std::string materializedText;
+        const MaterialBuildResult buildResult = MaterializeAndBuildShaderGraph(
+            projectDir.Path(), shaderDir, orderCase.Name, orderCase.GraphSource, MaterialKeyword::Instanced,
+            &materializedText);
+        ASSERT_TRUE(buildResult.success) << orderCase.Name << ":\n" << GameEngine::Join(buildResult.errors, "\n");
+        ExpectUnguardedInclude(materializedText, orderCase.IncludePath, orderCase.Name);
+        EXPECT_TRUE(SpirvContainsSymbol(buildResult.package->stageBytes.at("vs"), orderCase.VertexSymbol))
+            << orderCase.Name;
+        EXPECT_TRUE(SpirvContainsSymbol(buildResult.package->stageBytes.at("fs"), orderCase.FragmentSymbol))
+            << orderCase.Name;
+    }
+}
+
+TEST(ShaderGraphStageCompile, UnwiredStageOnlyNodesDoNotBreakOppositeStageCompile)
+{
+    const std::filesystem::path shaderDir = GameEngine::TestPaths::StagedRenderingShadersDir();
+    ASSERT_TRUE(std::filesystem::is_directory(shaderDir)) << shaderDir.string();
+    const TestUtils::ScopedTempDir projectDir(TestUtils::MakeUniqueTempDirectory("ge_sg_unwired_stage"));
+
+    constexpr std::string_view kUnwiredBillboardGraph = R"(// @sg-graph     UnwiredBillboard
+// @sg-version   1
+// @sg-stage     surface
+// @sg-lighting  StandardPBR
+// @sg-node      billboard   type=Billboard     pos=(0,0)
+// @sg-node      surface_out type=SurfaceOutput pos=(240,0)
+)";
+
+    const MaterialBuildResult billboardResult = MaterializeAndBuildShaderGraph(
+        projectDir.Path(), shaderDir, "UnwiredBillboard", kUnwiredBillboardGraph, MaterialKeyword::Instanced);
+    ASSERT_TRUE(billboardResult.success) << GameEngine::Join(billboardResult.errors, "\n");
+
+    constexpr std::string_view kUnwiredDerivativeGraph = R"(// @sg-graph     UnwiredDerivative
+// @sg-version   1
+// @sg-stage     both
+// @sg-lighting  StandardPBR
+// @sg-node      ddx_node    type=DDX           pos=(0,0)
+// @sg-node      offset      type=FloatConstant pos=(0,120) value=0.1
+// @sg-node      surface_out type=SurfaceOutput pos=(240,0)
+// @sg-node      vertex_out  type=VertexOutput  pos=(240,120)
+// @sg-edge      offset.value -> vertex_out.PositionOffset
+)";
+
+    const MaterialBuildResult derivativeResult = MaterializeAndBuildShaderGraph(
+        projectDir.Path(), shaderDir, "UnwiredDerivative", kUnwiredDerivativeGraph, MaterialKeyword::Instanced);
+    ASSERT_TRUE(derivativeResult.success) << GameEngine::Join(derivativeResult.errors, "\n");
+}
+
+TEST(ShaderGraphStageCompile, PlainMathUtilityNodesCompileWhenWiredOnlyIntoVertexStage)
+{
+    const std::filesystem::path shaderDir = GameEngine::TestPaths::StagedRenderingShadersDir();
+    ASSERT_TRUE(std::filesystem::is_directory(shaderDir)) << shaderDir.string();
+    const TestUtils::ScopedTempDir projectDir(TestUtils::MakeUniqueTempDirectory("ge_sg_vertex_utility"));
+
+    struct VertexUtilityCase
+    {
+        const char* Name;
+        const char* GraphSource;
+        const char* ExpectedVertexSymbol;
+    };
+
+    constexpr std::array<VertexUtilityCase, 3> kUtilityCases = {{
+        {"VertexOnlyFresnel",
+         "// @sg-graph     VertexOnlyFresnel\n"
+         "// @sg-version   1\n"
+         "// @sg-stage     both\n"
+         "// @sg-lighting  StandardPBR\n"
+         "// @sg-node      engine_in   type=EngineInput   pos=(0,0)\n"
+         "// @sg-node      fresnel     type=Fresnel       pos=(120,0) power=4.0\n"
+         "// @sg-node      surface_out type=SurfaceOutput pos=(300,0)\n"
+         "// @sg-node      vertex_out  type=VertexOutput  pos=(300,120)\n"
+         "// @sg-edge      engine_in.Normal -> fresnel.normal\n"
+         "// @sg-edge      engine_in.ViewVector -> fresnel.view\n"
+         "// @sg-edge      fresnel.result -> vertex_out.PositionOffset\n",
+         "SG_Fresnel"},
+        {"VertexOnlyDistanceFade",
+         "// @sg-graph     VertexOnlyDistanceFade\n"
+         "// @sg-version   1\n"
+         "// @sg-stage     both\n"
+         "// @sg-lighting  StandardPBR\n"
+         "// @sg-node      fade        type=DistanceFade  pos=(0,0) start=1.0 end=10.0 linearDepth=5.0\n"
+         "// @sg-node      surface_out type=SurfaceOutput pos=(240,0)\n"
+         "// @sg-node      vertex_out  type=VertexOutput  pos=(240,120)\n"
+         "// @sg-edge      fade.result -> vertex_out.PositionOffset\n",
+         "SG_DistanceFade"},
+        {"VertexOnlyProximityFade",
+         "// @sg-graph     VertexOnlyProximityFade\n"
+         "// @sg-version   1\n"
+         "// @sg-stage     both\n"
+         "// @sg-lighting  StandardPBR\n"
+         "// @sg-node      fade        type=ProximityFade pos=(0,0) distance=2.0 linearDepth=1.0\n"
+         "// @sg-node      surface_out type=SurfaceOutput pos=(240,0)\n"
+         "// @sg-node      vertex_out  type=VertexOutput  pos=(240,120)\n"
+         "// @sg-edge      fade.result -> vertex_out.PositionOffset\n",
+         "SG_ProximityFade"},
+    }};
+
+    for (const VertexUtilityCase& utilityCase : kUtilityCases)
+    {
+        std::string materializedText;
+        const MaterialBuildResult buildResult = MaterializeAndBuildShaderGraph(
+            projectDir.Path(), shaderDir, utilityCase.Name, utilityCase.GraphSource, MaterialKeyword::Instanced,
+            &materializedText);
+        EXPECT_TRUE(buildResult.success) << utilityCase.Name << ":\n" << GameEngine::Join(buildResult.errors, "\n");
+        ExpectUnguardedInclude(materializedText, "Utility/Nodes.glsl", utilityCase.Name);
+        if (buildResult.package != nullptr)
+        {
+            const std::vector<uint8_t>& vertexBytes = buildResult.package->stageBytes.at("vs");
+            const std::vector<uint8_t>& fragmentBytes = buildResult.package->stageBytes.at("fs");
+            EXPECT_FALSE(vertexBytes.empty()) << utilityCase.Name;
+            EXPECT_FALSE(fragmentBytes.empty()) << utilityCase.Name;
+            EXPECT_TRUE(SpirvContainsSymbol(vertexBytes, utilityCase.ExpectedVertexSymbol)) << utilityCase.Name;
+        }
+    }
+}
+
+TEST(ShaderGraphStageCompile, FragmentOnlySamplingNodesFailInVertexStageEvenWhenTextureIncludeIsUnguarded)
+{
+    const std::filesystem::path shaderDir = GameEngine::TestPaths::StagedRenderingShadersDir();
+    ASSERT_TRUE(std::filesystem::is_directory(shaderDir)) << shaderDir.string();
+    const TestUtils::ScopedTempDir projectDir(TestUtils::MakeUniqueTempDirectory("ge_sg_vertex_sampling"));
+
+    struct VertexSamplingCase
+    {
+        const char* Name;
+        const char* GraphSource;
+        const char* ExpectedUndeclaredSlot;
+    };
+
+    // Each graph keeps an unwired TriplanarWeights node so Sampling/Texture.glsl enters the vertex stage unguarded.
+    constexpr std::array<VertexSamplingCase, 5> kSamplingCases = {{
+        {"SampleTexture2DInVertex",
+         "// @sg-graph     SampleTexture2DInVertex\n"
+         "// @sg-version   1\n"
+         "// @sg-stage     both\n"
+         "// @sg-lighting  StandardPBR\n"
+         "// @sg-node      keep_any    type=TriplanarWeights pos=(0,120)\n"
+         "// @sg-node      sample_node type=SampleTexture2D  pos=(0,0) tex=albedoMap\n"
+         "// @sg-node      surface_out type=SurfaceOutput    pos=(240,0)\n"
+         "// @sg-node      vertex_out  type=VertexOutput     pos=(240,120)\n"
+         "// @sg-edge      sample_node.rgb -> vertex_out.PositionOffset\n",
+         "albedoMap"},
+        {"SampleTextureArrayInVertex",
+         "// @sg-graph     SampleTextureArrayInVertex\n"
+         "// @sg-version   1\n"
+         "// @sg-stage     both\n"
+         "// @sg-lighting  StandardPBR\n"
+         "// @sg-node      keep_any    type=TriplanarWeights   pos=(0,120)\n"
+         "// @sg-node      sample_node type=SampleTextureArray pos=(0,0)\n"
+         "// @sg-node      surface_out type=SurfaceOutput      pos=(240,0)\n"
+         "// @sg-node      vertex_out  type=VertexOutput       pos=(240,120)\n"
+         "// @sg-edge      sample_node.result -> vertex_out.PositionOffset\n",
+         "textureArrayMap"},
+        {"SampleCubemapInVertex",
+         "// @sg-graph     SampleCubemapInVertex\n"
+         "// @sg-version   1\n"
+         "// @sg-stage     both\n"
+         "// @sg-lighting  StandardPBR\n"
+         "// @sg-node      keep_any    type=TriplanarWeights pos=(0,120)\n"
+         "// @sg-node      sample_node type=SampleCubemap    pos=(0,0)\n"
+         "// @sg-node      surface_out type=SurfaceOutput    pos=(240,0)\n"
+         "// @sg-node      vertex_out  type=VertexOutput     pos=(240,120)\n"
+         "// @sg-edge      sample_node.result -> vertex_out.PositionOffset\n",
+         "cubemap"},
+        {"TriplanarSampleInVertex",
+         "// @sg-graph     TriplanarSampleInVertex\n"
+         "// @sg-version   1\n"
+         "// @sg-stage     both\n"
+         "// @sg-lighting  StandardPBR\n"
+         "// @sg-node      keep_any    type=TriplanarWeights pos=(0,120)\n"
+         "// @sg-node      sample_node type=TriplanarSample  pos=(0,0) tex=albedoMap\n"
+         "// @sg-node      surface_out type=SurfaceOutput    pos=(240,0)\n"
+         "// @sg-node      vertex_out  type=VertexOutput     pos=(240,120)\n"
+         "// @sg-edge      sample_node.rgb -> vertex_out.PositionOffset\n",
+         "albedoMap"},
+        {"CurveTextureInVertex",
+         "// @sg-graph     CurveTextureInVertex\n"
+         "// @sg-version   1\n"
+         "// @sg-stage     both\n"
+         "// @sg-lighting  StandardPBR\n"
+         "// @sg-node      keep_any    type=TriplanarWeights pos=(0,120)\n"
+         "// @sg-node      sample_node type=CurveTexture     pos=(0,0) tex=albedoMap\n"
+         "// @sg-node      surface_out type=SurfaceOutput    pos=(240,0)\n"
+         "// @sg-node      vertex_out  type=VertexOutput     pos=(240,120)\n"
+         "// @sg-edge      sample_node.result -> vertex_out.PositionOffset\n",
+         "albedoMap"},
+    }};
+
+    for (const VertexSamplingCase& samplingCase : kSamplingCases)
+    {
+        std::string materializedText;
+        const MaterialBuildResult buildResult = MaterializeAndBuildShaderGraph(
+            projectDir.Path(), shaderDir, samplingCase.Name, samplingCase.GraphSource, MaterialKeyword::Instanced,
+            &materializedText);
+        ExpectUnguardedInclude(materializedText, "Sampling/Texture.glsl", samplingCase.Name);
+        EXPECT_FALSE(buildResult.success) << samplingCase.Name;
+        const std::string joinedErrors = GameEngine::Join(buildResult.errors, "\n");
+        EXPECT_NE(joinedErrors.find("Compile failed (vs)"), std::string::npos) << samplingCase.Name << ":\n"
+                                                                               << joinedErrors;
+        EXPECT_NE(joinedErrors.find(samplingCase.ExpectedUndeclaredSlot), std::string::npos)
+            << samplingCase.Name << ":\n"
+            << joinedErrors;
+    }
 }

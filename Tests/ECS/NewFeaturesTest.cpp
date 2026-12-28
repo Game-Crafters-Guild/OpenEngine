@@ -4,6 +4,7 @@
 #include "ECS/Query.h"
 #include "ECS/ECSTemplates.h" // typed World operation definitions
 #include "ECS/Archetype/ArchetypeTable.h"
+#include "Memory/AllocationCountScope.h"
 #include "TestComponents.h"
 
 using namespace GameEngine::ECS;
@@ -74,6 +75,24 @@ TEST(SingletonTest, OverwriteSingleton) {
     EXPECT_FLOAT_EQ(t->DeltaTime, 0.033f);
     EXPECT_FLOAT_EQ(t->TotalTime, 2.0f);
     EXPECT_EQ(t->FrameCount, 120u);
+}
+
+// The first set is the control: it allocates the block, so the counter sees this path.
+TEST(SingletonTest, OnlyTheFirstSetAllocates) {
+    World w(nullptr);
+    uint64_t firstSet = 0;
+    uint64_t laterSets = 0;
+    {
+        const GameEngine::Memory::AllocationCountScope scope(GameEngine::Memory::CountWindow::ThisThread);
+        w.SetSingleton(GameTime{0.016f, 0.0f, 0});
+        firstSet = scope.Count();
+        for (uint32_t frame = 1; frame <= 100; ++frame)
+            w.SetSingleton(GameTime{0.016f, 1.0f, frame});
+        laterSets = scope.Count() - firstSet;
+    }
+
+    EXPECT_GT(firstSet, 0u);
+    EXPECT_EQ(laterSets, 0u);
 }
 
 TEST(SingletonTest, MultipleSingletonTypes) {

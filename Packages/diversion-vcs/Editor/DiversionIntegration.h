@@ -4,14 +4,14 @@
 #include "VCSIntegration/VCSStatusPoller.h"
 #include "VCSIntegration/VCSCommandExecutor.h"
 #include "VCSIntegration/VCSFileStatus.h"
+#include "Types/Types.h"
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 #include <memory>
 #include <functional>
-#include <unordered_map>
 #include <mutex>
-#include <thread>
 #include <chrono>
 #include <atomic>
 
@@ -26,7 +26,7 @@ public:
     static DiversionIntegration& GetInstance();
 
     // IVCSIntegration interface implementation
-    bool Initialize(const std::filesystem::path& projectRoot, 
+    bool Initialize(const std::filesystem::path& projectRoot, VCSStatusPollHost& statusPolls,
                     const std::filesystem::path& executable = {}) override;
     void Shutdown() override;
     bool IsAvailable() const override { return m_IsAvailable; }
@@ -36,7 +36,7 @@ public:
     bool Remove(const std::filesystem::path& filePath) override;
     bool Move(const std::filesystem::path& oldPath, const std::filesystem::path& newPath) override;
     bool Commit(const std::string& message) override;
-    bool Update() override;  // Diversion sync
+    VCSOperationResult Update(const std::atomic<bool>& cancelFlag) override;  // Diversion sync
     bool Revert(const std::filesystem::path& filePath) override;
     bool IsIgnored(const std::filesystem::path& filePath) override;
     void RefreshStatus(const std::filesystem::path& path = {}) override;
@@ -99,6 +99,9 @@ public:
     std::vector<VCSLogEntry> GetLog(const std::filesystem::path& filePath = {},
                                     int maxEntries = 100) override;
 
+    // The content of `filePath` at the workspace's base revision, or nothing when dv cannot read it.
+    std::optional<std::string> ReadBaseContent(const std::filesystem::path& filePath) const;
+
 private:
     DiversionIntegration() = default;
     ~DiversionIntegration() = default;
@@ -118,7 +121,7 @@ private:
     VCSCommandExecutor::Environment CliTokenEnvironment() const;
 
     bool m_IsAvailable = false;
-    // Atomic: written by Initialize/Shutdown, read by the poll thread and any
+    // Atomic: written by Initialize/Shutdown, read by a status poll and any
     // public-API caller.
     std::atomic<bool> m_IsRepository{false};
     std::filesystem::path m_RepositoryRoot;
@@ -138,13 +141,13 @@ private:
     bool EnsureValidAccessToken(); // Check and refresh access token if needed
 
     std::mutex m_StatusCacheMutex;
-    std::unordered_map<std::string, VCSFileStatus> m_StatusCache;
+    FastHashMap<std::string, VCSFileStatus> m_StatusCache;
     std::chrono::steady_clock::time_point m_LastStatusUpdate;
 
     StatusChangedCallback m_StatusChangedCallback;
 
-    // Declared last: destroyed first, so the poll thread is joined while the
-    // state it reads is still alive.
+    // Declared last: destroyed first, so a running poll ends while the state
+    // it reads is still alive.
     VCSStatusPoller m_StatusPoller;
 };
 

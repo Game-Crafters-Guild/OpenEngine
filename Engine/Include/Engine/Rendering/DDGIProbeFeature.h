@@ -7,9 +7,12 @@
 #include "Engine/Rendering/DDGIAtlasUploadState.h"
 #include "Engine/Rendering/DDGIEmitterAreas.h"
 #include "Engine/Rendering/DDGIEmitterMaterials.h"
+#include "Engine/Rendering/DDGISceneService.h"
 #include "Mathematics/Vector3.h"
 #include "Mathematics/Vector3Int.h"
 #include "Engine/Rendering/DDGIGlossyAtlasLayout.h"
+#include "Engine/Rendering/GIWorldLightGrid.h"
+#include "Engine/Rendering/GIWorldRadianceCache.h"
 #include "Engine/Rendering/IRenderFeature.h"
 #include "Engine/Rendering/SceneAccelerationStructureService.h"
 #include "Rendering/Core/Pipeline/PipelineIdentifiers.h"
@@ -18,6 +21,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -44,10 +48,12 @@ namespace GameEngine::Engine::Renderer
 {
 
 class RenderServices;
+class ViewRegistry;
 class MaterialSystem;
 class DDGISceneService;
 class DDGIMaterialMapAtlas;
 class DDGISkinnedGeometry;
+class GITraceSceneService;
 
 // Snapshot of the single active DDGIVolume component, pushed once per frame
 // by DDGIVolumeSystem (component-only authoring: this feature does nothing —
@@ -186,6 +192,9 @@ class DDGIProbeFeature final : public IRenderFeature
                     Rendering::GPUScene* gpuScene, Rendering::MeshGPURegistry* meshRegistry,
                     MaterialSystem* materials);
     bool IsInitialized() const { return m_Device != nullptr; }
+    SceneAccelerationStructureService* GetSceneAS() const { return m_SceneAS; }
+    uint64_t GetSoftwareSceneMemoryBytes() const;
+    uint64_t GetMapAtlasMemoryBytes() const;
 
     void OnDeviceRebuilt(Rendering::IDevice* device) override;
 
@@ -337,10 +346,10 @@ class DDGIProbeFeature final : public IRenderFeature
     //
     // The reflection direction takes the SHADING normal from the previous
     // frame's forward-MRT normal slice (Adapters/adapter_forward.glsl under
-    // MaterialKeyword::SSSRNormalRoughness), reprojected; this pass runs
-    // before the world pass that would write this frame's. outShadingNormal
-    // is the per-view persistent render target the caller must hand to the
-    // world pass as that slice (ReflectionsProvider::ContributeWorldPassTargets)
+    // MaterialKeyword::NormalRoughness or MaterialKeyword::SSSRNormalRoughness),
+    // reprojected; this pass runs before the world pass that writes this
+    // frame's. outShadingNormal is the per-view persistent render target the caller
+    // must hand to the world pass as that slice (ReflectionsProvider::ContributeWorldPassTargets)
     // and, when the pass actually attached it, report back through
     // MarkGlossyResolveNormalWritten — the kernel reads the history only for
     // a frame that follows a reported write. Implemented in DDGIGlossyResolve.cpp.
@@ -432,16 +441,11 @@ class DDGIProbeFeature final : public IRenderFeature
     static Mathematics::Vector3 ComputeFollowGridSize(float followRange, float followHeightFraction);
 
   private:
+    friend struct DDGIProbeFeatureTestAccess;
     // Both cascade UBOs share the layout owned by this feature.
     static size_t GetVolumeDataSize();
 
-    struct KernelPipeline
-    {
-        Rendering::ComputePipelineId PipelineId{};
-        std::unique_ptr<Rendering::ShaderMeta> Meta;
-        Rendering::DescriptorSetLayoutDesc Set0Layout{};
-        bool LoadAttempted = false;
-    };
+    using KernelPipeline = DDGIComputeKernel;
     bool LoadKernel(const char* shaderPkgPath, KernelPipeline& out, const char* debugName);
     void LoadKernelsIfNeeded();
 
@@ -579,6 +583,7 @@ class DDGIProbeFeature final : public IRenderFeature
         const char* GlossyWeight;
         const char* RoughAtlas;
         const char* GlossyAtlas;
+        const char* ClearAtlases;
     };
     static constexpr CascadeDebugNames kC0DebugNames{
         "DDGI.C0",           "DDGI.C0.RayBuffer",        "DDGI.C0.IrradianceState",
@@ -593,7 +598,7 @@ class DDGIProbeFeature final : public IRenderFeature
         "DDGI.C0.GlossyBlend", "DDGI.C0.GlossyUpload", "DDGI.C0.Clear.Rough",
         "DDGI.C0.Clear.GlossyNum", "DDGI.C0.Clear.GlossyWeight",
         "DDGI.C0.RoughState", "DDGI.C0.GlossyNumerator", "DDGI.C0.GlossyWeight",
-        "DDGI.C0.RoughAtlas", "DDGI.C0.GlossyAtlas"};
+        "DDGI.C0.RoughAtlas", "DDGI.C0.GlossyAtlas", "DDGI.C0.Clear.Atlases"};
     static constexpr CascadeDebugNames kC1DebugNames{
         "DDGI.C1",           "DDGI.C1.RayBuffer",        "DDGI.C1.IrradianceState",
         "DDGI.C1.DepthState", "DDGI.C1.TemporalState",   "DDGI.C1.ProbeState",
@@ -607,7 +612,7 @@ class DDGIProbeFeature final : public IRenderFeature
         "DDGI.C1.GlossyBlend", "DDGI.C1.GlossyUpload", "DDGI.C1.Clear.Rough",
         "DDGI.C1.Clear.GlossyNum", "DDGI.C1.Clear.GlossyWeight",
         "DDGI.C1.RoughState", "DDGI.C1.GlossyNumerator", "DDGI.C1.GlossyWeight",
-        "DDGI.C1.RoughAtlas", "DDGI.C1.GlossyAtlas"};
+        "DDGI.C1.RoughAtlas", "DDGI.C1.GlossyAtlas", "DDGI.C1.Clear.Atlases"};
 
     // Recomputes probe counts/grid for ONE cascade from the given world-
     // space size/longest-axis-probe-count/ray-count and (re)allocates its
@@ -671,17 +676,17 @@ class DDGIProbeFeature final : public IRenderFeature
         // the forward path's GE_SampleEnvironmentIrradiance, so folding it
         // here is what keeps the global sky slider live for GI at all.
         float SkyIntensityScale = 1.0f;
-        // Shared by BOTH lanes: the material map atlas both trace kernels
-        // shade their flat base-colour and emissive factors with. MapTable is
-        // the hardware lane's per-material (layers, uv transform) lookup; the
-        // software lane carries the same values inside its packed uber-material
-        // records.
+        // Shared by both lanes: the baked diffuse/emissive atlas and table. HW reads MapTable directly;
+        // SW bakes the same layers and GPU-refined overflow means into its packed uber-material records.
         Rendering::TextureHandle MapAtlas{};
         Rendering::SamplerHandle MapSampler{};
         Rendering::BufferHandle MapTable{};
         uint64_t MapTableBytes = 0;
         Rendering::BufferHandle GpuInstanceBuffer{};
         uint64_t GpuInstanceBytes = 0;
+        // Hardware lane only: this frame's "GPUScene.Instances" import. The hardware classify and trace
+        // passes declare a Read on it because both bind GpuInstanceBuffer.
+        Rendering::RenderGraph::RGBuffer GpuInstancesRG{};
         Rendering::BufferHandle MeshGeomBuffer{};
         uint64_t MeshGeomBytes = 0;
         // Sampling epoch feeding the classify/trace/blend ray-set rotation
@@ -720,6 +725,9 @@ class DDGIProbeFeature final : public IRenderFeature
         // software classify kernel also reads). Both lanes classify when the
         // volume asks for adaptive placement — the lane only picks WHICH
         // classify kernel (ddgi_classify.comp vs ddgi_classify_sw.comp).
+        // World-space origin of the active trace anchor sector (SectorToWorld(anchorSector)).
+        // Trace and classify probe origins are shifted by -AnchorOriginWS to match the TLAS frame.
+        Mathematics::Vector3 AnchorOriginWS{0.0f, 0.0f, 0.0f};
         bool UseSoftwareLane = false;
         Rendering::BufferHandle SwPackedScene{};
         Rendering::BufferHandle SwNodes{};
@@ -784,9 +792,8 @@ class DDGIProbeFeature final : public IRenderFeature
     // against yet this tick (the caller should skip the rest of its work).
     // Only ever called when m_SceneAS/m_TlasSlot are valid (see
     // ClaimHardwareLane in DeclareProbePasses).
-    // Refreshes the material map atlas's layer assignment and declares one blit
-    // dispatch per layer that still needs filling. Runs on both lanes, before
-    // any trace pass is declared.
+    // Refreshes the material map atlas and declares clear, dirty mip-0 blits, overflow reductions,
+    // six mip downsample passes, and mean writebacks. Runs on both lanes before trace.
     void DeclareMapAtlasPasses(Rendering::RenderGraph::RGFrame& frame);
 
     // Software lane: declares this tick's skin-compute + BVH-refit passes for
@@ -797,14 +804,18 @@ class DDGIProbeFeature final : public IRenderFeature
                                const std::vector<Rendering::GPUInstance>& instances,
                                bool solveWillRun);
 
-    // The hardware lane's claim on the shared pool. Claim acquires the TLAS
-    // channel on the first frame the lane traces; Release drops it — and every
-    // TLAS and skinned-BLAS reference that depended on it — on the first frame
+    // The hardware lane's claim on GITraceSceneService viewpoint 0. Claim acquires
+    // the shared GI TLAS viewpoint on the first frame the lane traces; Release drops
+    // it — and every skinned-BLAS reference that depended on it — on the first frame
     // it does not. Both are no-ops when already in that state.
-    bool ClaimHardwareLane();
+    bool ClaimHardwareLane(RenderServices& services);
     void ReleaseHardwareLane();
 
-    bool TickHardwareLane(Rendering::RenderGraph::RGFrame& frame, bool anyBlasBecameReady,
+    Mathematics::Vector3Int ResolveTraceAnchorSector(const ViewRegistry& views) const;
+    float ComputeFinestProbeSpacingMeters() const;
+
+    bool TickHardwareLane(Rendering::RenderGraph::RGFrame& frame, RenderServices& services, bool anyBlasBecameReady,
+                          const Mathematics::Vector3Int& anchorSector,
                           const std::vector<Rendering::GPUInstance>& instances,
                           Rendering::BufferHandle skinPaletteBuffer, uint64_t skinPaletteBytes,
                           bool solveWillRun);
@@ -843,10 +854,32 @@ class DDGIProbeFeature final : public IRenderFeature
                                  uint32_t probesThisTick, const SharedTickInputs& shared,
                                  const CascadeDebugNames& names);
 
+    friend struct DDGIProbeFeatureTestAccess;
+
+    // Exact 144 B mirror of Includes/light_packed_fields.glsl (GE_DDGILightPacked).
+    using PackedLight = DDGIPackedLightGpu;
+    static_assert(sizeof(PackedLight) == 144u, "must match light_packed_fields.glsl's stride");
+
+    // Gathers analytic lights (skipping Ambient) and GI emitter sphere proxies up to the
+    // lane cap (1024 HW, 256 SW) into reusable packed-light and light-grid scratch arrays.
+    static void GatherProbeLights(RenderServices& services, uint64_t worldId,
+                                  std::span<const Rendering::GPUInstance> instances, bool useHardware,
+                                  DDGIEmitterAreas& emitterAreas, DDGIEmitterMaterials& emitterMaterials,
+                                  std::vector<PackedLight>& outPackedLights,
+                                  std::vector<GIWorldLightGrid::LightInput>& outGridInputs,
+                                  size_t* outAnalyticCount = nullptr, size_t* outEmitterCount = nullptr,
+                                  const Mathematics::Vector3Int& anchorSector = {});
+    /// Picks the brightest light-casting directional light by luminance (color * intensity) as the
+    /// primary sun for GIWorldRadianceCache; returns GIWorldRadianceCache::kInvalidLightIndex if none.
+    static uint32_t SelectPrimarySun(std::span<const PackedLight> packedLights,
+                                     Mathematics::Vector3& outDirectionWS, ColorLinear& outRadiance);
+
     Rendering::IDevice* m_Device = nullptr;
     SceneAccelerationStructureService* m_SceneAS = nullptr;  // null on a non-ray-query device
     Rendering::GPUScene* m_GpuScene = nullptr;
-    Rendering::TlasSlotHandle m_TlasSlot;  // held only while the hardware lane traces
+    GITraceSceneService* m_TraceScene = nullptr;             // shared IRenderFeature owner of the GI TLAS
+    std::shared_ptr<std::atomic<bool>> m_TraceSceneAlive;    // guards teardown order across m_Features
+    Rendering::TlasSlotHandle m_TlasSlot;                    // non-owning handle from m_TraceScene viewpoint 0
     Rendering::MeshGPURegistry* m_MeshRegistry = nullptr;  // retained to rebuild m_SceneService on device rebuild
     DDGIEmitterAreas m_EmitterAreas;
     MaterialSystem* m_Materials = nullptr;                 // ditto
@@ -887,6 +920,26 @@ class DDGIProbeFeature final : public IRenderFeature
     uint64_t m_TickSkinnedGeomRowsBytes = 0;
     Rendering::RenderGraph::RGBuffer m_TickSwNodesRG{};
     Rendering::RenderGraph::RGBuffer m_TickSwVertexDataRG{};
+    GIWorldLightGrid::FrameBindings m_TickLightGrid{};
+    GIWorldRadianceCache::FrameBindings m_TickRadianceCache{};
+    Rendering::BufferHandle m_TickC0TraceParamsBuffer{};
+    uint64_t m_TickC0TraceParamsOffset = 0u;
+    uint64_t m_TickC0TraceParamsBytes = 0u;
+    Rendering::BufferHandle m_TickC0ProbeStateBuffer{};
+    uint64_t m_TickC0ProbeStateBytes = 0u;
+    Rendering::BufferHandle m_TickC1TraceParamsBuffer{};
+    uint64_t m_TickC1TraceParamsOffset = 0u;
+    uint64_t m_TickC1TraceParamsBytes = 0u;
+    Rendering::BufferHandle m_TickC1ProbeStateBuffer{};
+    uint64_t m_TickC1ProbeStateBytes = 0u;
+    std::vector<PackedLight> m_PackedLightsScratch;
+    std::vector<GIWorldLightGrid::LightInput> m_GridInputsScratch;
+    uint64_t m_LastGridWorldId = 0u;
+    bool m_HasGridWorldId = false;
+    uint64_t m_LastCacheWorldId = 0u;
+    bool m_HasCacheWorldId = false;
+    bool m_LastRadianceCacheEnabled = false;
+    bool m_HasRadianceCacheState = false;
 
     // Base-colour + emissive map atlas, shared by both lanes. Owned here (not
     // by DDGISceneService) because the hardware lane needs it too and never
@@ -909,42 +962,8 @@ class DDGIProbeFeature final : public IRenderFeature
     ReflectionCascade m_C0Refl;
     ReflectionCascade m_C1Refl;
 
-    // Instance staging for the TLAS this feature's channel builds (unfiltered
-    // — every opaque, non-skinned, zero-sector instance the shared BLAS pool
-    // has ready; DDGI has no shadow-caster-style filter). A fresh
-    // host-visible buffer per rebuild, retired the same way
-    // RTShadowMaskService retires its own (frame-margin safe). Single/shared
-    // across cascades — one scene, one TLAS, one epoch/hash/exec-confirm
-    // state (M4's discipline; see DeclareProbePasses).
-    struct RetiredBuffer
-    {
-        Rendering::BufferHandle Buffer{};
-        uint64_t FrameStamp = 0;
-    };
-    std::vector<RetiredBuffer> m_RetiredInstanceBuffers;
-    // The live TLAS instance staging buffer and the FNV hash of the bytes it
-    // holds. A pose-only rebuild (skinned BLAS content moved under stable
-    // addresses, instance list byte-identical) reuses it with no allocation
-    // and no host write — the GPU re-reads the same immutable bytes — so a
-    // scene with an animating skinned instance stops paying one upload-buffer
-    // allocation per tick. Replaced (old one retired) only when the hash
-    // moves.
-    Rendering::BufferHandle m_TlasInstanceStaging{};
-    uint64_t m_StagedInstanceHash = 0;
+    // Monotonic hardware tick counter feeding DDGIJitterMode::MonteCarlo ray-basis rotation.
     uint64_t m_FrameClock = 0;
-    uint64_t m_BuiltInstanceHash = 0;
-    bool m_TlasContentValid = false;
-
-    // M4 epoch/hash TLAS-rebuild gate (RTShadowMaskService::Schedule's
-    // discipline, mirrored): a declared TLAS build only becomes trusted
-    // content after its execution is confirmed via this atomic token —
-    // checked at the top of the NEXT DeclareProbePasses call, matching the
-    // shared BLAS pool's own BuildConfirmToken pattern. m_PendingTlasHash is
-    // the hash the in-flight build will confirm to once executed.
-    std::shared_ptr<std::atomic<bool>> m_TlasBuildExecuted;
-    uint64_t m_PendingTlasHash = 0;
-    bool m_HaveContentEpoch = false;
-    uint64_t m_LastContentEpoch = 0;
 
     // M4 round-robin probe budget: classify/trace/blend cover `probesThisTick`
     // probes starting at a cascade's own ProbeCursor, not the whole grid
@@ -961,6 +980,9 @@ class DDGIProbeFeature final : public IRenderFeature
     // a hold clamps the budget (DDGISolveBudget::OnRestResume) so resuming
     // never lands at a stale pre-interaction maximum.
     bool m_SolveWasHeld = false;
+    uint64_t m_LastObservedChangeFrame = 0;
+    uint64_t m_LastObservedVolumeGenSig = 0;
+    bool m_HaveObservedStaticSet = false;
 
     KernelPipeline m_Classify;
     KernelPipeline m_ClassifySw;  // software twin of m_Classify (adaptive placement, non-ray-query lane)
@@ -978,6 +1000,7 @@ class DDGIProbeFeature final : public IRenderFeature
     KernelPipeline m_GlossyBlend;
     KernelPipeline m_GlossyUpload;
     KernelPipeline m_MapBlit;
+    KernelPipeline m_MapMip;
     // Per-view scaled reflection resolve (DeclareGlossyResolveForView /
     // DDGIGlossyResolve.cpp). Loaded lazily on the first declaring view;
     // the point-clamp depth sampler avoids bilinear-mixed depths at
@@ -986,6 +1009,9 @@ class DDGIProbeFeature final : public IRenderFeature
     // resolution before the forward pass magnifies them.
     KernelPipeline m_GlossyResolve;
     KernelPipeline m_GlossyResolveBlur;
+    // The per-dispatch transient sets of the two kernels, made once: a set made from them copies no layout.
+    Rendering::DescriptorSetDesc m_GlossyResolveSet{};
+    Rendering::DescriptorSetDesc m_GlossyResolveBlurSet{};
     Rendering::SamplerHandle m_GlossyResolveDepthSampler{};
     // Last frame each view's world pass wrote the resolve's shading-normal
     // history (MarkGlossyResolveNormalWritten). The kernel trusts the

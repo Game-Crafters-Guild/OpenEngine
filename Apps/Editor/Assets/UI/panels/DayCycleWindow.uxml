@@ -10,7 +10,7 @@
       <UIElement id="DayCycleAxisHost" class="day-cycle-host" />
     </UIElement>
     <UIElement id="DayCycleSaveHost" class="day-cycle-host" />
-    <Button id="DayCyclePresetsButton" class="day-cycle-presets-button" text="Presets" />
+    <Button id="DayCyclePresetsButton" class="day-cycle-presets-button" text="Show presets" />
   </UIElement>
   <UIElement id="DayCyclePresetsHost" class="day-cycle-host hidden" />
   <UIElement class="day-cycle-scrub">

@@ -29,7 +29,7 @@
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
 #include "TestCameraEye.h"
 
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 #include <gtest/gtest.h>
 
@@ -192,7 +192,7 @@ class ShadowReceiverReduceComputeTest : public ::testing::TestWithParam<Kernel>
   protected:
     void SetUp() override
     {
-        m_Device = CreateVulkanDeviceFast();
+        m_Device = MakeHeadlessDevice();
         if (!m_Device)
             GTEST_SKIP() << "No Vulkan device available";
         std::vector<uint8_t> shader = LoadKernel(GetParam());

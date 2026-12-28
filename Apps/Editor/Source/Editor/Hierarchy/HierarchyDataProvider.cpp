@@ -1,26 +1,22 @@
 #include "Editor/Hierarchy/HierarchyDataProvider.h"
 
+#include "Components/HierarchyQueries.h"
 #include "Components/Name.h"
 #include "Components/Rendering/Camera.h"
 #include "Components/Rendering/Light.h"
 #include "Components/Rendering/MeshRenderer.h"
 #include "Components/Rendering/Particles.h"
 #include "Components/Rendering/Skybox.h"
-#include "Components/RuntimeOnlyEntity.h"
-#include "Components/SceneViewHidden.h"
 #include "Components/Terrain/Terrain.h"
 #include "Core/CpuProfiler.h"
-#include "ECS/Component/ComponentRegistry.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
 #include "Editor/Entities/EntityDisplayName.h"
 #include "Logger/Logger.h"
-#include "PhysicsECS/Components/PhysicsWorldSettingsComponent.h"
-#include "Types/FlatSet.h"
-#include "Types/Fnv1a.h"
 #include "Types/StringUtils.h"
 
 #include <algorithm>
+#include <bit>
 #include <cassert>
 
 namespace GameEngine
@@ -28,8 +24,8 @@ namespace GameEngine
 
 bool HierarchyDataProvider::IsListed(const World& world, const EntityHandle& e)
 {
-    return !world.HasComponent<Components::PhysicsWorldSettingsComponent>(e) &&
-           !world.HasComponent<Components::RuntimeOnlyEntity>(e);
+    const ECS::Archetype* archetype = world.GetEntityArchetype(e);
+    return !archetype || Editor::HierarchyLists(archetype->GetSignature());
 }
 
 HierarchyDataProvider::EntityHandle HierarchyDataProvider::ListedSelfOrAncestor(const World& world, EntityHandle e)
@@ -79,372 +75,316 @@ void HierarchyDataProvider::SetWorld(World* world)
     Rebuild();
 }
 
+void HierarchyDataProvider::SetSortMode(HierarchySortMode mode)
+{
+    if (m_SortMode == mode)
+        return;
+    m_SortMode = mode;
+    m_Reader.Forget();
+}
+
+void HierarchyDataProvider::SetSortDirection(HierarchySortDirection direction)
+{
+    if (m_SortDirection == direction)
+        return;
+    m_SortDirection = direction;
+    m_Reader.Forget();
+}
+
 void HierarchyDataProvider::Rebuild()
 {
     GE_CPU_PROFILE_SCOPE("HierarchyDataProvider.Rebuild");
+    m_Rows.clear();
     m_Roots.clear();
     m_Children.clear();
-    m_TrackedRows.clear();
-    m_PendingResortParents.clear(); // a full rebuild resorts everything; drop stale deferrals
-    if (!m_World)
+    m_Reader.Forget();
+    if (m_World)
     {
-        m_Labels.clear();
-        return;
+        m_Rows.reserve(m_World->GetEntityCount());
+        ReadChangedRows();
+        PlaceEveryRow();
     }
-    // m_Labels is intentionally retained across rebuilds: strings are reused in place
-    // below (assign keeps each buffer) and stale entries are pruned at the end.
-
-    // Collect alive entities from the World's canonical metadata.
-    // This avoids observing transient archetype-move states and eliminates the need for
-    // defensive de-duplication when components are added/removed immediately.
-    m_World->GetAliveEntitiesSnapshot(m_SnapshotScratch);
-
-    // Keep the listed entities in the snapshot, and track the others with no row. Each write goes
-    // to a slot at or before the one read.
-    std::size_t listedCount = 0;
-    for (const EntityHandle e : m_SnapshotScratch)
-    {
-        if (IsListed(*m_World, e))
-            m_SnapshotScratch[listedCount++] = e;
-        else
-            TrackUnlisted(e);
-    }
-    m_SnapshotScratch.resize(listedCount);
-
-    // Stable pre-sort by TreeId (Encode). The decorate-sort below (SortGroup) applies a
-    // total order with an id tie-break, so this only fixes the flatten-path order
-    // deterministically; final sibling order is fully determined by SortGroup.
-    std::sort(m_SnapshotScratch.begin(), m_SnapshotScratch.end(), [](const EntityHandle& a, const EntityHandle& b)
-              { return Editor::EncodeHierarchyTreeId(a) < Editor::EncodeHierarchyTreeId(b); });
-
-    // Build membership set (use the same packed representation as TreeId). The snapshot is
-    // sorted by key, so each insert appends.
-    FlatSet<uint32_t> alive;
-    alive.Reserve(m_SnapshotScratch.size());
-    for (const EntityHandle& e : m_SnapshotScratch)
-        alive.Insert(static_cast<uint32_t>(Editor::EncodeHierarchyTreeId(e)));
-
-    // Build adjacency from Parent component
-    bool anyParent = false;
-    for (auto& e : m_SnapshotScratch)
-    {
-        ECS::Entity ent(m_World, e);
-        if (auto* p = ent.Get<Parent>())
-        {
-            anyParent = true;
-
-            // Key children by the same packed representation we expose via TreeId
-            TreeId parentKey = Editor::EncodeHierarchyTreeId(p->Entity);
-            if (p->Entity.IsValid() && alive.Contains(static_cast<uint32_t>(parentKey)))
-            {
-                m_Children[static_cast<uint32_t>(parentKey)].push_back(e);
-            }
-            else
-            {
-                m_Roots.push_back(e);
-            }
-        }
-        else
-        {
-            m_Roots.push_back(e);
-        }
-    }
-
-    // No Parent anywhere: show every entity as a root (still ordered by HierarchyOrder below).
-    if (!anyParent)
-    {
-        m_Children.clear();
-        m_Roots = m_SnapshotScratch;
-    }
-
-    // Sibling order: either scene-authored (HierarchyOrder) or overridden by the
-    // view-only sort mode configured on the panel. The decorate-sort keys and comparator
-    // (KeyOf / KeyLess, via SortGroup) are the SAME ones the incremental sorted-inserts
-    // use — comparator parity is the correctness crux, so both paths share one helper.
-    SortGroup(m_Roots);
-    for (auto& kv : m_Children)
-        SortGroup(kv.second);
-
-    // Labels: prefer Name component if present, fall back to entity id. Reuse the existing
-    // label strings across rebuilds (assign into the slot keeps its buffer) and prune
-    // entries whose entity is no longer alive, so a rebuild does not free and reallocate one
-    // string per entity every time.
-    for (const EntityHandle& e : m_SnapshotScratch)
-        BuildLabel(e);
-    for (auto it = m_Labels.begin(); it != m_Labels.end();)
-    {
-        if (!alive.Contains(static_cast<uint32_t>(it->first)))
-            it = m_Labels.erase(it);
-        else
-            ++it;
-    }
-
-    // Seed the incremental position index from the freshly-built adjacency so the per-entity
-    // ops and the identity diff have correct bookkeeping to mutate.
-    SeedTrackedRows();
-
     MarkAllChanged();
 }
 
-std::uint64_t HierarchyDataProvider::RowComponentsOf(const EntityHandle& e)
-{
-    const ECS::Archetype* archetype = m_World ? m_World->GetEntityArchetype(e) : nullptr;
-    if (!archetype)
-        return 0;
-    const ECS::ComponentSignature& signature = archetype->GetSignature();
-    if (const auto known = m_RowComponentsBySignature.find(signature); known != m_RowComponentsBySignature.end())
-        return known->second;
-
-    const ECS::ComponentTypeId eyeHidden = ECS::GetComponentTypeId<Components::SceneViewHidden>();
-    const ECS::ComponentTypeId eyeHiddenByParent = ECS::GetComponentTypeId<Components::SceneViewHiddenInHierarchy>();
-    std::uint64_t sum = 0;
-    for (const ECS::ComponentTypeId typeId : signature.GetComponents())
-    {
-        if (typeId == eyeHidden || typeId == eyeHiddenByParent || ECS::ComponentRegistry::IsEnableStateTag(typeId))
-            continue;
-        sum += Hashing::SplitMix64(typeId);
-    }
-    m_RowComponentsBySignature.emplace(signature, sum);
-    return sum;
-}
-
-HierarchyDataProvider::DiffOutcome HierarchyDataProvider::ApplyIdentityDiff()
-{
-    GE_CPU_PROFILE_SCOPE("HierarchyDataProvider.ApplyIdentityDiff");
-    DiffOutcome out;
-    if (!m_World)
-        return out;
-
-    m_World->GetAliveEntitiesSnapshot(m_SnapshotScratch);
-
-    // created = live listed entities not yet tracked; a new entity that IsListed refuses is tracked
-    // here with no row. Each tracked entity that is alive gets this diff's number and its
-    // RowComponentsOf compared. An unlisted entity whose components changed is read again.
-    ++m_DiffNumber;
-    m_DiffCreated.clear();
-    for (const EntityHandle& e : m_SnapshotScratch)
-    {
-        const auto tracked = m_TrackedRows.find(static_cast<uint32_t>(Editor::EncodeHierarchyTreeId(e)));
-        if (tracked == m_TrackedRows.end())
-        {
-            if (IsListed(*m_World, e))
-                m_DiffCreated.push_back(e);
-            else
-                TrackUnlisted(e);
-            continue;
-        }
-        TrackedRow& row = tracked->second;
-        row.SeenAtDiff = m_DiffNumber;
-        const std::uint64_t now = RowComponentsOf(e);
-        if (row.Components == now)
-            continue;
-        row.Components = now;
-        if (row.Listed)
-            out.AnyRowComponentsChange = true;
-        else if (IsListed(*m_World, e))
-        {
-            m_TrackedRows.erase(tracked);
-            m_DiffCreated.push_back(e);
-        }
-    }
-
-    // destroyed = tracked rows this diff did not find alive; an unlisted one is only erased.
-    // Removed handles are IDs only — never dereferenced (ApplyDestroyed works purely on provider state).
-    m_DiffDestroyed.clear();
-    for (auto it = m_TrackedRows.begin(); it != m_TrackedRows.end();)
-    {
-        if (it->second.SeenAtDiff == m_DiffNumber)
-            ++it;
-        else if (!it->second.Listed)
-            it = m_TrackedRows.erase(it);
-        else
-        {
-            m_DiffDestroyed.push_back(Editor::DecodeHierarchyTreeId(static_cast<TreeId>(it->first)));
-            ++it;
-        }
-    }
-
-    out.AnyMembershipChange = !m_DiffCreated.empty() || !m_DiffDestroyed.empty();
-    out.AnyDestroyed = !m_DiffDestroyed.empty();
-
-    // F1: bail to a full Rebuild for large deltas (mass spawn/despawn). The tree's rows are unchanged
-    // up to here, and Rebuild clears m_TrackedRows, so nothing to unwind.
-    if (m_DiffCreated.size() + m_DiffDestroyed.size() > kIncrementalDeltaMax)
-    {
-        out.Escalate = true;
-        return out;
-    }
-
-    for (const EntityHandle& e : m_DiffDestroyed)
-        ApplyDestroyed(e);
-    for (const EntityHandle& e : m_DiffCreated)
-        ApplyCreated(e);
-    // Intra-batch parent adoption: a child created before its (also-new) parent was
-    // rooted during ApplyCreated because the parent wasn't tracked yet. Now that the
-    // whole created set is present, re-home any such child. ApplyReparented no-ops when
-    // placement is already correct, so pre-existing correctly-placed creates cost nothing.
-    for (const EntityHandle& e : m_DiffCreated)
-        ApplyReparented(e);
-
-    return out;
-}
-
-void HierarchyDataProvider::ApplyCreated(const EntityHandle& e)
-{
-    if (!m_World || !e.IsValid())
-        return;
-    const uint32_t childKey = static_cast<uint32_t>(Editor::EncodeHierarchyTreeId(e));
-    if (m_TrackedRows.contains(childKey))
-        return; // already tracked (C6 / re-delivered)
-
-    if (!IsListed(*m_World, e))
-    {
-        TrackUnlisted(e);
-        return;
-    }
-
-    const TreeId parentKey = DesiredParentKey(e);
-    if (parentKey == kRootId)
-        SortedInsert(m_Roots, e);
-    else
-        SortedInsert(m_Children[static_cast<uint32_t>(parentKey)], e);
-    m_TrackedRows[childKey] = TrackedRow{parentKey, RowComponentsOf(e), OrderOf(e), m_DiffNumber};
-    BuildLabel(e);
-    MarkStructureChanged();
-}
-
-void HierarchyDataProvider::TrackUnlisted(const EntityHandle& e)
-{
-    TrackedRow row{kRootId, RowComponentsOf(e), 0, m_DiffNumber};
-    row.Listed = false;
-    m_TrackedRows[static_cast<uint32_t>(Editor::EncodeHierarchyTreeId(e))] = row;
-}
-
-void HierarchyDataProvider::ApplyDestroyed(const EntityHandle& e)
-{
-    const uint32_t childKey = static_cast<uint32_t>(Editor::EncodeHierarchyTreeId(e));
-    auto itPos = m_TrackedRows.find(childKey);
-    if (itPos == m_TrackedRows.end())
-        return; // not tracked — idempotent
-    if (!itPos->second.Listed)
-    {
-        m_TrackedRows.erase(itPos);
-        return;
-    }
-    const TreeId storedParent = itPos->second.ParentKey; // copy: the map may rehash below
-
-    // Remove from its own sibling list.
-    RemoveFromSiblingList(storedParent, e);
-
-    // Re-root its children: dangling Parent ⇒ root (matches Rebuild's alive-check). Their
-    // Parent components still point at the dead handle — identical to today's post-rebuild
-    // state.
-    auto childrenIt = m_Children.find(childKey);
-    if (childrenIt != m_Children.end())
-    {
-        std::vector<EntityHandle> orphans = std::move(childrenIt->second);
-        m_Children.erase(childrenIt);
-        for (const EntityHandle& c : orphans)
-        {
-            SortedInsert(m_Roots, c);
-            m_TrackedRows[static_cast<uint32_t>(Editor::EncodeHierarchyTreeId(c))].ParentKey = kRootId;
-        }
-    }
-
-    m_TrackedRows.erase(childKey);
-    m_Labels.erase(Editor::EncodeHierarchyTreeId(e));
-    MarkStructureChanged();
-}
-
-bool HierarchyDataProvider::ApplyReparented(const EntityHandle& e)
+HierarchyDataProvider::SyncResult HierarchyDataProvider::Sync(const TreeView& tree)
 {
     if (!m_World)
-        return false;
-    const uint32_t childKey = static_cast<uint32_t>(Editor::EncodeHierarchyTreeId(e));
-    auto itPos = m_TrackedRows.find(childKey);
-    if (itPos == m_TrackedRows.end() || !itPos->second.Listed)
-        return false; // destroyed / hidden / never tracked — idempotent no-op
-    const TreeId storedParent = itPos->second.ParentKey;
-    const TreeId desiredParent = DesiredParentKey(e); // absent Parent ⇒ root (Removed<Parent>)
-    if (desiredParent == storedParent)
-        return false;
+        return {};
+    if (!m_Reader.Follows(*m_World))
+    {
+        Rebuild();
+        return {.Rebuilt = true};
+    }
+    GE_CPU_PROFILE_SCOPE("HierarchyDataProvider.Sync");
+    const SyncResult result = ReadChangedRows();
+    if (result.AnyRowDiffers())
+        PlaceChangedRows(tree);
+    return result;
+}
 
-    RemoveFromSiblingList(storedParent, e);
-    if (desiredParent == kRootId)
-        SortedInsert(m_Roots, e);
+HierarchyDataProvider::SyncResult HierarchyDataProvider::ReadChangedRows()
+{
+    ++m_SyncNumber;
+    m_NewRows.clear();
+    m_LostRows.clear();
+    m_MovedRows.clear();
+    m_ChangedRows.clear();
+    m_Removals.clear();
+    m_Additions.clear();
+
+    SyncResult result;
+    m_Reader.Read(
+        *m_World, [this, &result](const Editor::HierarchyRowReader::Row& row) { ApplyRow(row, result); },
+        [this, &result](EntityHandle dead) { LoseRow(dead, result); });
+    result.RowsTested = m_Reader.GetRowsTested();
+    return result;
+}
+
+void HierarchyDataProvider::ApplyRow(const Editor::HierarchyRowReader::Row& row, SyncResult& result)
+{
+    if (!row.Listed)
+    {
+        LoseRow(row.Entity, result);
+        return;
+    }
+
+    const auto [entry, added] = m_Rows.try_emplace(row.Entity);
+    TrackedRow& tracked = entry->second;
+    const EntityHandle parent = row.Parent && row.Parent->Entity.IsValid() ? row.Parent->Entity : EntityHandle{};
+    const std::int64_t order = Components::PlaceAmongSiblings(row.Order);
+    const bool relabeled = SetLabel(tracked, row);
+    const bool regrouped = tracked.Components != row.Components;
+    const bool sortsByName = m_SortMode != HierarchySortMode::Custom;
+    const bool moved = tracked.Parent != parent || (sortsByName ? relabeled : tracked.Order != order) ||
+                       (m_SortMode == HierarchySortMode::Type && regrouped);
+    if (added)
+    {
+        ++result.RowsAdded;
+        m_NewRows.push_back(row.Entity);
+    }
     else
-        SortedInsert(m_Children[static_cast<uint32_t>(desiredParent)], e);
-    itPos->second.ParentKey = desiredParent;
-    MarkStructureChanged();
+    {
+        ++result.RowsCompared;
+        if (moved)
+        {
+            TakeFromLists(row.Entity, tracked.Parent, tracked.AtRoot);
+            m_MovedRows.push_back(row.Entity);
+        }
+        if (moved || relabeled || regrouped)
+        {
+            ++result.RowsChanged;
+            m_ChangedRows.push_back(row.Entity);
+            tracked.ChangedAt = m_SyncNumber;
+        }
+    }
+    tracked.Parent = parent;
+    tracked.Order = order;
+    tracked.Components = row.Components;
+}
+
+void HierarchyDataProvider::LoseRow(const EntityHandle& entity, SyncResult& result)
+{
+    const auto entry = m_Rows.find(entity);
+    if (entry == m_Rows.end())
+        return;
+    ++result.RowsLost;
+    TakeFromLists(entity, entry->second.Parent, entry->second.AtRoot);
+    m_Rows.erase(entry);
+    m_LostRows.push_back(entity);
+}
+
+bool HierarchyDataProvider::SetLabel(TrackedRow& tracked, const Editor::HierarchyRowReader::Row& row)
+{
+    const std::string_view name = row.Name ? row.Name->View() : std::string_view{};
+    if (name.empty() ? !tracked.Named && !tracked.Label.empty() : tracked.Named && tracked.Label == name)
+        return false;
+    tracked.Named = !name.empty();
+    if (tracked.Named)
+        tracked.Label.assign(name);
+    else
+        tracked.Label = Editor::EntityIdLabel(row.Entity);
     return true;
 }
 
-void HierarchyDataProvider::ApplyRenamed(const EntityHandle& e)
+void HierarchyDataProvider::PlaceEveryRow()
 {
-    if (!m_World)
-        return;
-    const uint32_t childKey = static_cast<uint32_t>(Editor::EncodeHierarchyTreeId(e));
-    auto itPos = m_TrackedRows.find(childKey);
-    if (itPos == m_TrackedRows.end() || !itPos->second.Listed)
-        return; // no row — idempotent
-
-    const TreeId tid = Editor::EncodeHierarchyTreeId(e);
-    ComputeLabel(e, m_LabelScratch);
-    auto lit = m_Labels.find(tid);
-    const bool changed = (lit == m_Labels.end()) || (lit->second != m_LabelScratch);
-    if (!changed)
-        return; // F2: no actual label change (filters the chunk-stamp over-report)
-    if (lit != m_Labels.end())
-        lit->second = m_LabelScratch;
-    else
-        m_Labels.emplace(tid, m_LabelScratch);
-
-    if (m_SortMode == HierarchySortMode::Custom)
+    for (const EntityHandle& entity : m_NewRows)
     {
-        MarkChanged(tid); // name-independent order: paint-only rebind
-        return;
+        TrackedRow& row = m_Rows.find(entity)->second;
+        row.AtRoot = !HasRow(row.Parent);
+        if (row.AtRoot)
+            m_Roots.push_back(entity);
+        if (row.Parent.IsValid())
+            m_Children[row.Parent].push_back(entity);
     }
-    // Name-sensitive sort: defer the resort of the touched sibling list (coalesced across all
-    // renames this Update by FlushPendingResorts — many renames into one list resort once).
-    m_PendingResortParents.insert(itPos->second.ParentKey);
-    MarkStructureChanged();
+    SortGroup(m_Roots);
+    for (auto& [parent, children] : m_Children)
+        SortGroup(children);
 }
 
-void HierarchyDataProvider::FlushPendingResorts()
+void HierarchyDataProvider::PlaceChangedRows(const TreeView& tree)
 {
-    if (m_PendingResortParents.empty())
-        return;
-    for (TreeId parentKey : m_PendingResortParents)
+    // Every row that came or went is in m_Rows or out of it now, so a row's list is certain.
+    for (const EntityHandle& moved : m_MovedRows)
+        PutInLists(moved);
+    for (const EntityHandle& added : m_NewRows)
+        PutInLists(added);
+    for (const EntityHandle& lost : m_LostRows)
+        SetChildrenAtRoot(lost, true);
+    for (const EntityHandle& added : m_NewRows)
+        SetChildrenAtRoot(added, false);
+    std::sort(m_Removals.begin(), m_Removals.end());
+    std::sort(m_Additions.begin(), m_Additions.end());
+
+    bool openListChanged = false;
+    std::span<const ListEdit> removals = m_Removals;
+    std::span<const ListEdit> additions = m_Additions;
+    while (!removals.empty() || !additions.empty())
     {
-        if (parentKey == kRootId)
-            SortGroup(m_Roots);
-        else if (auto cit = m_Children.find(static_cast<uint32_t>(parentKey)); cit != m_Children.end())
-            SortGroup(cit->second);
+        const EntityHandle parent = additions.empty() || (!removals.empty() && removals.front().List < additions.front().List)
+                                        ? removals.front().List
+                                        : additions.front().List;
+        const std::span<const ListEdit> removed = TakeEditsOf(parent, removals);
+        const std::span<const ListEdit> added = TakeEditsOf(parent, additions);
+        std::vector<EntityHandle>& siblings = parent.IsValid() ? m_Children[parent] : m_Roots;
+        EditSiblings(siblings, removed, added);
+        if (parent.IsValid() && siblings.empty())
+            m_Children.erase(parent);
+
+        // The root's list is always open. A closed list shows only whether its parent has children.
+        openListChanged = openListChanged || !parent.IsValid() ||
+                          (HasRow(parent) && tree.IsExpanded(Editor::EncodeHierarchyTreeId(parent)));
+        FlagRowAndAncestors(parent);
     }
-    m_PendingResortParents.clear();
+    for (const EntityHandle& changed : m_ChangedRows)
+        FlagRowAndAncestors(changed);
+
+    // The tree reads a row when it binds it, so only the rows it holds now can be out of date.
+    tree.CollectBoundIds(m_HeldIds);
+    std::erase_if(m_HeldIds, [this](TreeId id) { return !ShowsAChange(Editor::DecodeHierarchyTreeId(id)); });
+    MarkChangedBatch(m_HeldIds);
+    if (openListChanged)
+        MarkStructureChanged();
+}
+
+void HierarchyDataProvider::TakeFromLists(const EntityHandle& entity, const EntityHandle& parent, bool atRoot)
+{
+    if (atRoot)
+        m_Removals.push_back({{}, entity});
+    if (parent.IsValid())
+        m_Removals.push_back({parent, entity});
+}
+
+void HierarchyDataProvider::PutInLists(const EntityHandle& entity)
+{
+    TrackedRow& row = m_Rows.find(entity)->second;
+    row.AtRoot = !HasRow(row.Parent);
+    if (row.AtRoot)
+        m_Additions.push_back({{}, entity});
+    if (row.Parent.IsValid())
+        m_Additions.push_back({row.Parent, entity});
+}
+
+void HierarchyDataProvider::SetChildrenAtRoot(const EntityHandle& parent, bool atRoot)
+{
+    // The list does not hold this sync's edits yet: a child can be gone, or be placed under another parent by now.
+    for (const EntityHandle& child : ChildrenOf(parent))
+    {
+        const auto row = m_Rows.find(child);
+        if (row == m_Rows.end() || row->second.Parent != parent || row->second.AtRoot == atRoot)
+            continue;
+        row->second.AtRoot = atRoot;
+        row->second.ChangedAt = m_SyncNumber;
+        (atRoot ? m_Additions : m_Removals).push_back({{}, child});
+    }
+}
+
+std::span<const HierarchyDataProvider::ListEdit> HierarchyDataProvider::TakeEditsOf(const EntityHandle& parent,
+                                                                                    std::span<const ListEdit>& edits)
+{
+    const auto end = std::find_if(edits.begin(), edits.end(), [&parent](const ListEdit& edit) { return edit.List != parent; });
+    const std::span<const ListEdit> taken = edits.first(static_cast<std::size_t>(end - edits.begin()));
+    edits = edits.subspan(taken.size());
+    return taken;
+}
+
+void HierarchyDataProvider::EditSiblings(std::vector<EntityHandle>& list, std::span<const ListEdit> removed,
+                                         std::span<const ListEdit> added)
+{
+    if (!removed.empty())
+        std::erase_if(list, [removed](const EntityHandle& sibling)
+                      { return std::ranges::binary_search(removed, sibling, {}, &ListEdit::Entity); });
+    if (added.empty())
+        return;
+
+    // An insert reads one key for each halving of the list, and a sort reads each key once.
+    if (added.size() * std::bit_width(list.size()) >= list.size())
+    {
+        for (const ListEdit& edit : added)
+            list.push_back(edit.Entity);
+        SortGroup(list);
+        return;
+    }
+
+    m_AddedScratch.clear();
+    for (const ListEdit& edit : added)
+        m_AddedScratch.push_back(edit.Entity);
+    SortGroup(m_AddedScratch);
+    // Merge from the back, so each sibling moves once.
+    auto siblingsEnd = static_cast<std::ptrdiff_t>(list.size());
+    list.resize(list.size() + m_AddedScratch.size());
+    auto writeEnd = list.end();
+    for (std::size_t left = m_AddedScratch.size(); left-- > 0;)
+    {
+        const auto place = std::lower_bound(list.begin(), list.begin() + siblingsEnd, KeyOf(m_AddedScratch[left]),
+                                            [this](const EntityHandle& sibling, const SortKey& key)
+                                            { return KeyLess(KeyOf(sibling), key); });
+        writeEnd = std::move_backward(place, list.begin() + siblingsEnd, writeEnd);
+        *--writeEnd = m_AddedScratch[left];
+        siblingsEnd = place - list.begin();
+    }
+}
+
+void HierarchyDataProvider::FlagRowAndAncestors(EntityHandle entity)
+{
+    for (auto row = m_Rows.find(entity); row != m_Rows.end() && row->second.FlaggedAt != m_SyncNumber;
+         row = m_Rows.find(row->second.Parent))
+        row->second.FlaggedAt = m_SyncNumber;
+}
+
+bool HierarchyDataProvider::ShowsAChange(EntityHandle entity) const
+{
+    const auto held = m_Rows.find(entity);
+    if (held == m_Rows.end())
+        return false;
+    if (held->second.FlaggedAt == m_SyncNumber)
+        return true;
+    // A write of Parent can close a loop, so the walk has a bound.
+    auto row = held;
+    for (std::size_t depth = 0; depth < Components::kMaxHierarchyDepth && row != m_Rows.end(); ++depth)
+    {
+        if (row->second.ChangedAt == m_SyncNumber)
+            return true;
+        row = m_Rows.find(row->second.Parent);
+    }
+    return false;
 }
 
 #if !defined(NDEBUG) && !defined(GE_DEBUGFAST)
-void HierarchyDataProvider::DebugVerifyAgainstRebuild()
+void HierarchyDataProvider::DebugVerifyAgainstRebuild() const
 {
-    std::vector<EntityHandle> incRoots = m_Roots;
-    FastHashMap<uint32_t, std::vector<EntityHandle>> incChildren = m_Children;
-    FastHashMap<TreeId, std::string> incLabels = m_Labels;
-    FastHashMap<uint32_t, TrackedRow> incTrackedRows = m_TrackedRows;
-
-    Rebuild(); // authoritative; overwrites members
-
-    const bool ok = (incRoots == m_Roots) && (incChildren == m_Children) && (incLabels == m_Labels);
-    if (!ok)
-    {
-        Logger::Log::Error("[Hierarchy] incremental sync diverged from a fresh Rebuild");
-        assert(false && "HierarchyDataProvider incremental sync diverged from Rebuild");
-    }
-
-    m_Roots = std::move(incRoots);
-    m_Children = std::move(incChildren);
-    m_Labels = std::move(incLabels);
-    m_TrackedRows = std::move(incTrackedRows);
+    HierarchyDataProvider rebuilt(m_World);
+    rebuilt.m_SortMode = m_SortMode;
+    rebuilt.m_SortDirection = m_SortDirection;
+    rebuilt.Rebuild();
+    const bool sameLabels = std::all_of(rebuilt.m_Rows.begin(), rebuilt.m_Rows.end(), [this](const auto& row)
+                                        { return GetLabel(Editor::EncodeHierarchyTreeId(row.first)) == row.second.Label; });
+    const bool same = m_Rows.size() == rebuilt.m_Rows.size() && m_Roots == rebuilt.m_Roots &&
+                      m_Children == rebuilt.m_Children && sameLabels;
+    if (!same)
+        Logger::Log::Error("[Hierarchy] the synced rows differ from a rebuild");
+    assert(same && "HierarchyDataProvider::Sync diverged from Rebuild");
 }
 #endif
 
@@ -471,7 +411,7 @@ int HierarchyDataProvider::GhostChildCount(TreeId parent) const
 
 std::span<const HierarchyDataProvider::EntityHandle> HierarchyDataProvider::ChildrenOf(const EntityHandle& entity) const
 {
-    const auto it = m_Children.find(static_cast<uint32_t>(Editor::EncodeHierarchyTreeId(entity)));
+    const auto it = m_Children.find(entity);
     if (it == m_Children.end())
         return {};
     return it->second;
@@ -483,10 +423,7 @@ int HierarchyDataProvider::GetChildCount(TreeId parent) const
         return static_cast<int>(m_Roots.size()) + GhostChildCount(parent);
     if (Editor::IsGhostTreeId(parent))
         return GhostChildCount(parent);
-    const auto pid = static_cast<uint32_t>(parent);
-    auto it = m_Children.find(pid);
-    const int entityCount = it == m_Children.end() ? 0 : static_cast<int>(it->second.size());
-    return entityCount + GhostChildCount(parent);
+    return static_cast<int>(ChildrenOf(Editor::DecodeHierarchyTreeId(parent)).size()) + GhostChildCount(parent);
 }
 
 TreeId HierarchyDataProvider::GetChildId(TreeId parent, int index) const
@@ -511,11 +448,10 @@ TreeId HierarchyDataProvider::GetChildId(TreeId parent, int index) const
     }
     if (Editor::IsGhostTreeId(parent))
         return ghostAt(index);
-    const auto pid = static_cast<uint32_t>(parent);
-    auto it = m_Children.find(pid);
-    const int entityCount = it == m_Children.end() ? 0 : static_cast<int>(it->second.size());
+    const std::span<const EntityHandle> children = ChildrenOf(Editor::DecodeHierarchyTreeId(parent));
+    const int entityCount = static_cast<int>(children.size());
     if (index >= 0 && index < entityCount)
-        return Editor::EncodeHierarchyTreeId(it->second[static_cast<size_t>(index)]);
+        return Editor::EncodeHierarchyTreeId(children[static_cast<size_t>(index)]);
     return ghostAt(index - entityCount);
 }
 
@@ -526,10 +462,8 @@ const char* HierarchyDataProvider::GetLabel(TreeId id) const
         const auto ghost = m_GhostLabels.find(id);
         return ghost != m_GhostLabels.end() ? ghost->second.c_str() : "";
     }
-    auto it = m_Labels.find(id);
-    if (it != m_Labels.end())
-        return it->second.c_str();
-    return "";
+    const auto row = m_Rows.find(Editor::DecodeHierarchyTreeId(id));
+    return row != m_Rows.end() ? row->second.Label.c_str() : "";
 }
 
 bool HierarchyDataProvider::IsExpandable(TreeId id) const
@@ -538,26 +472,7 @@ bool HierarchyDataProvider::IsExpandable(TreeId id) const
         return true;
     if (Editor::IsGhostTreeId(id))
         return GhostChildCount(id) > 0;
-    const auto pid = static_cast<uint32_t>(id);
-    auto it = m_Children.find(pid);
-    if (it != m_Children.end() && !it->second.empty())
-        return true;
-    return GhostChildCount(id) > 0;
-}
-
-std::int32_t HierarchyDataProvider::OrderOf(const EntityHandle& h) const
-{
-    if (auto* o = m_World->GetComponent<Components::HierarchyOrder>(h))
-        return o->order;
-    return 0;
-}
-
-bool HierarchyDataProvider::OrderMoved(const EntityHandle& e) const
-{
-    if (!m_World)
-        return false;
-    const auto tracked = m_TrackedRows.find(static_cast<uint32_t>(Editor::EncodeHierarchyTreeId(e)));
-    return tracked != m_TrackedRows.end() && tracked->second.Listed && tracked->second.Order != OrderOf(e);
+    return !ChildrenOf(Editor::DecodeHierarchyTreeId(id)).empty() || GhostChildCount(id) > 0;
 }
 
 void HierarchyDataProvider::SetNameKey(const EntityHandle& entity, SortKey& key) const
@@ -605,7 +520,7 @@ HierarchyDataProvider::SortKey HierarchyDataProvider::KeyOf(const EntityHandle& 
         break;
     case HierarchySortMode::Custom:
     default:
-        key.Order = OrderOf(entity);
+        key.Order = Components::PlaceAmongSiblings(m_World->GetComponent<Components::HierarchyOrder>(entity));
         break;
     }
     return key;
@@ -654,67 +569,6 @@ void HierarchyDataProvider::SortGroup(std::vector<EntityHandle>& group)
               { return KeyLess(a.Key, b.Key); });
     for (size_t i = 0; i < group.size(); ++i)
         group[i] = m_SortScratch[i].Handle;
-}
-
-void HierarchyDataProvider::SortedInsert(std::vector<EntityHandle>& list, const EntityHandle& e)
-{
-    const SortKey key = KeyOf(e);
-    auto pos = std::lower_bound(list.begin(), list.end(), key,
-                                [this](const EntityHandle& a, const SortKey& k)
-                                { return KeyLess(KeyOf(a), k); });
-    list.insert(pos, e);
-}
-
-void HierarchyDataProvider::RemoveFromSiblingList(TreeId storedParent, const EntityHandle& e)
-{
-    if (storedParent == kRootId)
-    {
-        auto it = std::find(m_Roots.begin(), m_Roots.end(), e);
-        if (it != m_Roots.end())
-            m_Roots.erase(it);
-        return;
-    }
-    auto cit = m_Children.find(static_cast<uint32_t>(storedParent));
-    if (cit == m_Children.end())
-        return;
-    auto& list = cit->second;
-    auto it = std::find(list.begin(), list.end(), e);
-    if (it != list.end())
-        list.erase(it);
-    if (list.empty())
-        m_Children.erase(cit);
-}
-
-TreeId HierarchyDataProvider::DesiredParentKey(const EntityHandle& e) const
-{
-    if (auto* p = m_World->GetComponent<Components::Parent>(e); p && p->Entity.IsValid())
-    {
-        const uint32_t pk = static_cast<uint32_t>(Editor::EncodeHierarchyTreeId(p->Entity));
-        if (const auto parent = m_TrackedRows.find(pk); parent != m_TrackedRows.end() && parent->second.Listed)
-            return static_cast<TreeId>(pk);
-    }
-    return kRootId;
-}
-
-void HierarchyDataProvider::ComputeLabel(const EntityHandle& e, std::string& out) const
-{
-    if (auto* name = m_World->GetComponent<Components::Name>(e); name && name->value[0])
-        out.assign(name->View());
-    else
-        out = Editor::EntityIdLabel(e);
-}
-
-void HierarchyDataProvider::SeedTrackedRows()
-{
-    // Reserve for the total tracked entity count (roots + all children == the hide-filtered
-    // snapshot), not m_Children.size() which is the parent-bucket count.
-    m_TrackedRows.reserve(m_TrackedRows.size() + m_SnapshotScratch.size());
-    for (const EntityHandle& r : m_Roots)
-        m_TrackedRows[static_cast<uint32_t>(Editor::EncodeHierarchyTreeId(r))] = TrackedRow{kRootId, RowComponentsOf(r), OrderOf(r), m_DiffNumber};
-    for (const auto& [parentKey, children] : m_Children)
-        for (const EntityHandle& c : children)
-            m_TrackedRows[static_cast<uint32_t>(Editor::EncodeHierarchyTreeId(c))] =
-                TrackedRow{static_cast<TreeId>(parentKey), RowComponentsOf(c), OrderOf(c), m_DiffNumber};
 }
 
 } // namespace GameEngine

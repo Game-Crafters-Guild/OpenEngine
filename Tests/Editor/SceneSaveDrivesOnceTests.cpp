@@ -117,7 +117,7 @@ protected:
             m_Handle = EngineCore::GetInstance().GetAssetManager().GetEventDispatcher().AddCallback(
                 [this](const AssetEvent& event)
                 {
-                    if (std::filesystem::path(event.AssetPath) != m_Path)
+                    if (event.AssetPath != m_Path)
                         return;
                     std::lock_guard<std::mutex> lock(m_Mutex);
                     m_Types.push_back(event.EventType);

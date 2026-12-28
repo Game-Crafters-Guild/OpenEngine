@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace GameEngine {
 namespace Rendering {
@@ -122,8 +123,12 @@ namespace Rendering {
      * capacity to zero, which is a VK_INCOMPLETE cause all on its own with no
      * record lost at all; reporting that as dropped records would send the next
      * investigation looking for evidence that was never missing.
+     *
+     * When `faultRanges` is not null, it receives the resolved range of each address
+     * record that the driver wrote, in the order of the report.
      */
-    std::string QueryAndFormatDeviceFault(PFN_vkGetDeviceFaultInfoEXT getFaultInfo, VkDevice device);
+    std::string QueryAndFormatDeviceFault(PFN_vkGetDeviceFaultInfoEXT getFaultInfo, VkDevice device,
+                                          std::vector<DeviceFaultAddressRange>* faultRanges = nullptr);
 
 #endif // VK_EXT_device_fault
 

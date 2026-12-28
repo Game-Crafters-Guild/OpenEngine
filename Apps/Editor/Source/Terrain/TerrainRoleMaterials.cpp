@@ -4,14 +4,16 @@
 #include "Inspectors/InspectorDragHelpers.h"
 #include "Terrain/TerrainMaterialLibraryInspector.h"
 #include "Terrain/TerrainLayers.h"
+#include "UndoRedo/History/HistoryAssetFile.h"
 #include "UndoRedo/UndoRedoService.h"
 
+#include "AssetCore/AssetSave.h"
 #include "Assets/AssetManager.h"
+#include "Assets/SourceAssetSaveFailure.h"
 #include "Assets/TerrainMaterialLibraryAsset.h"
 #include "Core/Engine.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
-#include "FileSystem/SharedFileRead.h"
 #include "Platform/SystemMetrics.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/Foldout.h"
@@ -21,8 +23,8 @@
 
 #include <algorithm>
 #include <chrono>
-#include <fstream>
 #include <memory>
+#include <string_view>
 #include <unordered_map>
 
 namespace GameEngine::Editor::TerrainRoleMaterials
@@ -265,37 +267,6 @@ void AddAddTile(UIElement& grid, const std::function<void()>& add)
     grid.AddChild(std::move(tile));
 }
 
-// The whole document, captured before an edit and rewritten on undo.
-bool CaptureLibraryFile(TerrainMaterialLibraryAsset* const& library, UndoRedoService::SnapshotTarget::Snapshot& out)
-{
-    if (!library)
-        return false;
-    String text;
-    if (!ReadFileTextShared(library->GetPath(), text))
-        return false;
-    out.assign(text.begin(), text.end());
-    return true;
-}
-
-bool ApplyLibraryFile(TerrainMaterialLibraryAsset* const& library, const UndoRedoService::SnapshotTarget::Snapshot& snapshot)
-{
-    if (!library)
-        return false;
-    std::ofstream out(library->GetPath(), std::ios::binary | std::ios::trunc);
-    if (!out.is_open())
-        return false;
-    if (!snapshot.empty())
-        out.write(reinterpret_cast<const char*>(snapshot.data()),
-                  static_cast<std::streamsize>(snapshot.size()));
-    out.close();
-    return library->Load();
-}
-
-UndoRedoService::SnapshotTarget MakeLibrarySnapshotTarget(TerrainMaterialLibraryAsset* library)
-{
-    return UndoRedoService::SnapshotTarget(library, &CaptureLibraryFile, &ApplyLibraryFile);
-}
-
 } // namespace
 
 TerrainMaterialLibraryAsset* ResolveLibrary(const Components::Terrain& terrain)
@@ -314,22 +285,38 @@ TerrainMaterialLibraryAsset* ResolveLibrary(const Components::Terrain& terrain)
     return static_cast<TerrainMaterialLibraryAsset*>(asset.get());
 }
 
+constexpr std::string_view kLibraryKind = "Terrain Material Library"; // in the messages of a save
+
 void EditLibraryUndoable(TerrainMaterialLibraryAsset* library, UndoRedoService* undo,
                          const std::string& label, const std::function<void()>& requestRefresh,
                          const std::function<void(std::vector<TerrainMaterialEntry>&)>& mutate)
 {
     if (!library || !mutate)
         return;
-
+    if (!MayEditSourceAsset(kLibraryKind, *library))
+    {
+        (void)library->Reload();
+        if (requestRefresh)
+            requestRefresh();
+        return;
+    }
     UndoRedoService::InteractiveEdit edit;
     if (undo)
-        edit = undo->BeginInteractiveEdit(label, MakeLibrarySnapshotTarget(library));
+        edit = undo->BeginInteractiveEdit(
+            label, MakeAssetFileTarget(*library, EngineCore::GetInstance().TryGetAssetManager()));
 
+    std::vector<TerrainMaterialEntry> before = library->GetMaterials();
     mutate(library->EditMaterials());
-    (void)library->Save();
-
-    if (edit)
-        edit.Commit();
+    const bool saved = edit.CommitSave([library, &before]
+    {
+        if (TellSourceAssetSave(kLibraryKind, library->GetPath(), library->Save(), SourceAssetSave::Edit))
+            return true;
+        // The edit is not on disk: the list goes back before the library reads its file again.
+        library->EditMaterials() = std::move(before);
+        return false;
+    });
+    if (!saved)
+        (void)library->Reload();
     if (requestRefresh)
         requestRefresh();
 }

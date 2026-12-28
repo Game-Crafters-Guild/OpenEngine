@@ -2,10 +2,7 @@
 // per-(chunk x column) uint64 write-grant versions + the Changed<> query
 // filter + per-parameter read/write inference.
 //
-// Unlike the Step-0 prototype test, no environment variable is involved:
-// stamping is always on, and the filter engages wherever a consumer passes a
-// ChangeGate. GE_ECS_CHANGE_FILTER gates only the production consumers
-// (TransformHierarchySystem), not the mechanism under test here.
+// Stamping is always on. The filter engages where a consumer passes a ChangeGate.
 #include <gtest/gtest.h>
 #include <utility> // std::as_const
 #include "ECS/World.h"
@@ -205,10 +202,10 @@ TEST(ChangeFilterP1, SingleWriteDirtiesExactlyOneChunk) {
     });
     expectOneChunk(g, "CreateBatchWithInit");
 
-    // 10. CloneEntity (editor Ctrl+D shape — CopyRow into an Append-stamped row).
+    // 10. CloneEntityBytes (editor Ctrl+D shape — CopyRow into an Append-stamped row).
     g = world.GetGlobalSystemVersion();
-    EXPECT_TRUE(world.CloneEntity(handles[400]).IsValid());
-    expectOneChunk(g, "CloneEntity");
+    EXPECT_TRUE(world.CloneEntityBytes(handles[400]).IsValid());
+    expectOneChunk(g, "CloneEntityBytes");
 
     // 11. SetBulkComponents data-only cached-offset write.
     g = world.GetGlobalSystemVersion();
@@ -564,7 +561,7 @@ TEST(ChangeFilterP1, FilterOffEqualsFilterOn) {
     // Frame 5: structural churn — destroy + create + clone, then verify.
     world.DestroyEntityImmediate(handles[50]);
     world.CreateHandle(Position{7, 7, 7}, Velocity{0, 0, 0});
-    world.CloneEntity(handles[60]);
+    world.CloneEntityBytes(handles[60]);
     world.ProcessCommands();
     runGated();
     verifyParity("frame 5 (structural)");
@@ -745,13 +742,10 @@ TEST(ChangeFilterP1, ColumnChangedSinceReadsTheQueryScope) {
 }
 
 // ---------------------------------------------------------------------------
-// StampComponentWriteBatch stamps each run of entities that share a chunk
-// once, with the batch's one version: a bulk writer's entities, sorted by
-// index, sit in long same-chunk runs. Runs are keyed by table and chunk, so
-// entities of two archetypes interleaved by index (each table's chunk 0) are
-// all stamped.
+// The batch has one version. Walks through a hierarchy can alternate between chunks of
+// different archetypes or revisit a chunk of the same table through a different parent.
 // ---------------------------------------------------------------------------
-TEST(ChangeFilterP1, StampBatchStampsEachChunkRunOnce) {
+TEST(ChangeFilterP1, StampBatchStampsEachDistinctChunkOnce) {
     World world(nullptr);
     std::vector<EntityHandle> positionOnly;
     std::vector<EntityHandle> interleaved;
@@ -773,12 +767,11 @@ TEST(ChangeFilterP1, StampBatchStampsEachChunkRunOnce) {
     for (EntityHandle handle : positionOnly)
         EXPECT_GT(world.GetEntityColumnVersion(handle, posId), gate);
 
-    // Alternating tables at the same chunk index: every entity starts a new
-    // run, and every one of them is stamped.
+    // Chunk zero of each table needs its own stamp. Later visits to either column do not.
     gate = world.GetGlobalSystemVersion();
     stampsBefore = world.GetColumnStampCount();
     world.StampComponentWriteBatch(interleaved.data(), interleaved.size(), posId);
-    EXPECT_EQ(world.GetColumnStampCount() - stampsBefore, interleaved.size());
+    EXPECT_EQ(world.GetColumnStampCount() - stampsBefore, 2u);
     for (EntityHandle handle : interleaved)
         EXPECT_GT(world.GetEntityColumnVersion(handle, posId), gate) << "entity " << handle.Index;
     EXPECT_EQ(VisitedSince(world, gate), interleaved.size());
@@ -799,4 +792,66 @@ TEST(ChangeFilterP1, StampBatchStampsEachChunkRunOnce) {
     spanWorld.StampComponentWriteBatch(spanning.data(), spanning.size(), posId);
     EXPECT_EQ(spanWorld.GetColumnStampCount() - stampsBefore, 2u);
     EXPECT_EQ(VisitedSince(spanWorld, gate), chunkCapacity + 1);
+
+    // Revisit both chunks in a new batch. The first batch cannot hide these writes from a
+    // consumer that has already seen its version.
+    const EntityHandle revisited[] = {spanning.back(), spanning.front(), spanning.back(), spanning[1]};
+    gate = spanWorld.GetGlobalSystemVersion();
+    stampsBefore = spanWorld.GetColumnStampCount();
+    spanWorld.StampComponentWriteBatch(revisited, std::size(revisited), posId);
+    EXPECT_EQ(spanWorld.GetColumnStampCount() - stampsBefore, 2u);
+    EXPECT_EQ(VisitedSince(spanWorld, gate), chunkCapacity + 1);
+}
+
+TEST(ChangeFilterP1, WriteAndMarkIfDifferentMarksOnlyAChange) {
+    World world(nullptr);
+    const EntityHandle entity = world.CreateHandle(Position{1, 2, 3});
+    const EntityHandle neighbor = world.CreateHandle(Position{4, 5, 6});
+    world.ProcessCommands();
+
+    uint64_t stampsBefore = world.GetColumnStampCount();
+    EXPECT_FALSE(world.WriteAndMarkIfDifferent(entity, &Position::y, 2.0f));
+    EXPECT_EQ(world.GetColumnStampCount() - stampsBefore, 0u);
+
+    const uint64_t gate = world.GetGlobalSystemVersion();
+    stampsBefore = world.GetColumnStampCount();
+    EXPECT_TRUE(world.WriteAndMarkIfDifferent(entity, &Position::y, 7.0f));
+    EXPECT_EQ(world.GetColumnStampCount() - stampsBefore, 1u);
+    EXPECT_FLOAT_EQ(world.GetComponent<Position>(entity)->y, 7.0f);
+    EXPECT_FLOAT_EQ(world.GetComponent<Position>(neighbor)->y, 5.0f);
+    EXPECT_EQ(VisitedSince(world, gate), 2u);
+
+    const EntityHandle healthOnly = world.CreateHandle(Health{10});
+    world.ProcessCommands();
+    stampsBefore = world.GetColumnStampCount();
+    EXPECT_FALSE(world.WriteAndMarkIfDifferent(healthOnly, &Position::y, 1.0f));
+    EXPECT_EQ(world.GetColumnStampCount() - stampsBefore, 0u);
+}
+
+// The fast form of "Writing only what changes" (docs/scripting/ecs-parallel-queries.mdx): a read
+// query compares in the callback and writes through GetComponentForWrite only for a changed entity.
+TEST(ChangeFilterP1, AReadQueryThatWritesOnlyAChangedEntityMarksOnlyItsChunk) {
+    World probeWorld(nullptr);
+    auto* archetype = probeWorld.GetEntityArchetype(probeWorld.CreateHandle(Position{}));
+    ASSERT_NE(archetype, nullptr);
+    const size_t chunkCapacity = std::as_const(*archetype).GetTable().GetLayout().Capacity;
+
+    World world(nullptr);
+    const std::vector<EntityHandle> handles = Populate(world, 2 * chunkCapacity);
+    world.ProcessCommands();
+    // The last entity is in the second chunk.
+    const EntityHandle moved = handles.back();
+
+    const uint64_t gate = world.GetGlobalSystemVersion();
+    const uint64_t stampsBefore = world.GetColumnStampCount();
+    world.Query<Read<Position>>().Each(
+        [&world, moved](EntityHandle entity, const Position& position) {
+            const float32 target = entity == moved ? 9.0f : 0.0f;
+            if (position.y != target)
+                world.GetComponentForWrite<Position>(entity)->y = target;
+        });
+
+    EXPECT_EQ(world.GetColumnStampCount() - stampsBefore, 1u);
+    EXPECT_EQ(VisitedSince(world, gate), chunkCapacity);
+    EXPECT_FLOAT_EQ(world.GetComponent<Position>(moved)->y, 9.0f);
 }

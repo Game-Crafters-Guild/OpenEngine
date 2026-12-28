@@ -9,9 +9,10 @@
 #include "JobSystem/JobChannel.h"
 #include "Types/Fnv1a.h"
 #include "Types/FormatNumber.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
-#include <fstream>
+#include <optional>
 #include <system_error>
 
 namespace GameEngine::Editor
@@ -40,22 +41,12 @@ std::string SourceBaseOf(const std::string& source)
     return slash == std::string::npos ? std::string{} : source.substr(0, slash);
 }
 
-// Temp-file + rename so a concurrent reader (second editor instance) never
-// sees a torn file.
+// A concurrent reader (a second editor) never sees a part of the file.
 bool WriteStringToFile(const fs::path& path, const std::string& text)
 {
     std::error_code ec;
     fs::create_directories(path.parent_path(), ec);
-    const fs::path temp = path.string() + ".tmp";
-    {
-        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-        if (!out)
-            return false;
-        out.write(text.data(), static_cast<std::streamsize>(text.size()));
-        if (!out.good())
-            return false;
-    }
-    return GameEngine::FileSystem::PublishFile(temp, path);
+    return GameEngine::FileSystem::ReplaceFileContents(path, text);
 }
 
 std::string ThumbnailExtensionOf(const std::string& url)
@@ -99,7 +90,8 @@ void ResolveThumbnailsToCache(ProjectCatalog& catalog, const fs::path& thumbnail
         if (!IsHttpSource(entry.ThumbnailRef))
         {
             std::error_code ec;
-            if (!fs::exists(entry.ThumbnailRef, ec))
+            const std::optional<fs::path> local = PathFromUtf8IfValid(entry.ThumbnailRef);
+            if (!local || !fs::exists(*local, ec))
                 entry.ThumbnailRef.clear();
             continue;
         }
@@ -111,7 +103,7 @@ void ResolveThumbnailsToCache(ProjectCatalog& catalog, const fs::path& thumbnail
         std::error_code ec;
         if (fs::exists(cached, ec))
         {
-            entry.ThumbnailRef = cached.generic_string();
+            entry.ThumbnailRef = PathToUtf8(cached);
             continue;
         }
         if (!allowDownload)
@@ -124,7 +116,7 @@ void ResolveThumbnailsToCache(ProjectCatalog& catalog, const fs::path& thumbnail
         if (response.success && response.statusCode == 200 && !response.body.empty() &&
             WriteStringToFile(cached, response.body))
         {
-            entry.ThumbnailRef = cached.generic_string();
+            entry.ThumbnailRef = PathToUtf8(cached);
         }
         else
         {
@@ -182,7 +174,7 @@ bool ProjectCatalogService::LoadTemplateCatalog(ProjectCatalog& outCatalog,
             *outError = "Template manifest not found: " + manifestPath.generic_string();
         return false;
     }
-    return ParseProjectCatalog(jsonText, outRootDir.generic_string(), outCatalog, outError);
+    return ParseProjectCatalog(jsonText, PathToUtf8(outRootDir), outCatalog, outError);
 }
 
 std::string ProjectCatalogService::GetCommunityManifestSource()

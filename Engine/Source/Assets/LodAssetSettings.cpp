@@ -94,8 +94,6 @@ LodAssetSettings LodAssetSettings::Load(const AssetRegistry& registry,
         if (result.ec == std::errc{} && rule <= static_cast<uint32>(MeshLODBorderRule::Free))
             settings.BorderRule = static_cast<MeshLODBorderRule>(rule);
     }
-    if (registry.TryGetMetaValue(assetPath, kSkinnedKey, value))
-        settings.GenerateSkinned = ParseBool(value);
     settings.Impostor = LoadImpostor(registry, assetPath);
     return settings;
 }
@@ -118,7 +116,6 @@ bool LodAssetSettings::Save(AssetRegistry& registry,
     ok &= registry.SetMetaValue(assetPath, kErrorsKey, EncodeFloatCsv(TargetError, 4u));
     ok &= registry.SetMetaValue(assetPath, kBorderRuleKey,
                                 std::to_string(static_cast<uint32>(BorderRule)));
-    ok &= registry.SetMetaValue(assetPath, kSkinnedKey, GenerateSkinned ? "1" : "0");
     ok &= registry.SetMetaValue(assetPath, kImpostorKey, Impostor ? "1" : "0");
     return ok;
 }
@@ -129,11 +126,9 @@ ResolvedLodSettings ResolveLodSettings(const LodAssetSettings& perAsset,
     if (perAsset.UseGlobal) {
         resolved.Generate = global.AutoGenerateOnImport;
         resolved.Config = global.Config;
-        resolved.GenerateSkinned = false; // global tier has no skinned opt-in
     } else {
         resolved.Generate = perAsset.Generate;
         resolved.Config = perAsset.ToConfig();
-        resolved.GenerateSkinned = perAsset.GenerateSkinned;
     }
     return resolved;
 }

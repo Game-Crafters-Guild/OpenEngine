@@ -29,14 +29,13 @@ namespace
 {
 using Film = Components::FilmSimulationEffect;
 
-constexpr float kMaxHalationTintIntensity = 4.0f;
 constexpr float kSwatchSize = 20.0f;
 constexpr uint32_t kSwatchBorderColor = 0xFF555555u;
 
 void TintToPickerState(const float* tint, uint32_t& outArgb, float& outIntensity)
 {
     const float maxChannel = std::max(std::max(tint[0], tint[1]), tint[2]);
-    outIntensity = std::clamp(maxChannel, 1.0f, kMaxHalationTintIntensity);
+    outIntensity = std::max(maxChannel, 1.0f);
     const float inverseIntensity = 1.0f / outIntensity;
     const auto quantize = [inverseIntensity](float value)
     {
@@ -50,7 +49,7 @@ void TintToPickerState(const float* tint, uint32_t& outArgb, float& outIntensity
 
 void PickerStateToTint(uint32_t argb, float intensity, float* outTint)
 {
-    const float resolvedIntensity = std::clamp(intensity, 1.0f, kMaxHalationTintIntensity);
+    const float resolvedIntensity = std::max(intensity, 1.0f);
     outTint[0] = (static_cast<float>((argb >> 16) & 0xFFu) / 255.0f) * resolvedIntensity;
     outTint[1] = (static_cast<float>((argb >> 8) & 0xFFu) / 255.0f) * resolvedIntensity;
     outTint[2] = (static_cast<float>(argb & 0xFFu) / 255.0f) * resolvedIntensity;
@@ -245,7 +244,7 @@ SectionDotGroup MakeSectionDotGroup(const InspectorContext& ctx)
                                   : "Disabled - click to enable. ") +
                 section.Tooltip);
         },
-        [state, world, entity, notifications]()
+        [state, world, entity, notifications](InspectorDrag::DragPaintEnd)
         {
             if (!state->Edit || !*state->Edit)
                 return;

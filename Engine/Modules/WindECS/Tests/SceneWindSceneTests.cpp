@@ -1,6 +1,6 @@
-// A SceneWind with its layers saves into a scene file and loads back with every value.
+// A global Wind Volume with its layers saves into a scene file and loads back with every value.
 
-#include "Components/SceneWind.h"
+#include "Components/Rendering/WindVolume.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h"
 #include "Scene/SceneIO.h"
@@ -14,7 +14,7 @@
 
 using namespace GameEngine;
 
-TEST(SceneWindScene, ASceneWindWithLayersRoundTripsThroughASceneFile)
+TEST(SceneWindScene, AGlobalVolumeWithLayersRoundTripsThroughASceneFile)
 {
     Scene::EnsureBuiltInSchemasRegistered();
     const std::filesystem::path directory =
@@ -23,11 +23,12 @@ TEST(SceneWindScene, ASceneWindWithLayersRoundTripsThroughASceneFile)
     std::filesystem::create_directories(directory);
     const std::filesystem::path path = directory / "Wind.scene";
 
-    Components::SceneWind wind;
-    wind.BlowsToward = -143.5f;
+    Components::WindVolume wind;
+    wind.IsGlobal = true;
+    wind.DirectionX = -0.75f;
     wind.Speed = 18.25f;
-    wind.Gustiness = 0.6f;
-    wind.GustSize = 20.0f;
+    wind.Turbulence = 0.6f;
+    wind.GustScale = 20.0f;
     wind.GustSeed = 7.0f;
     wind.LayerCount = 2;
     wind.Layers[0] = {500.0f, 60.0f, 14.0f};
@@ -39,17 +40,18 @@ TEST(SceneWindScene, ASceneWindWithLayersRoundTripsThroughASceneFile)
     ECS::World loaded;
     ASSERT_TRUE(Scene::ReadSceneInto(loaded, path, Scene::SceneReadOptions{}));
     int found = 0;
-    loaded.Query<ECS::Read<Components::SceneWind>>().Each(
-        [&found, &wind](const Components::SceneWind& read)
+    loaded.Query<ECS::Read<Components::WindVolume>>().Each(
+        [&found, &wind](const Components::WindVolume& read)
         {
             ++found;
-            EXPECT_EQ(read.BlowsToward, wind.BlowsToward);
+            EXPECT_TRUE(read.IsGlobal);
+            EXPECT_EQ(read.DirectionX, wind.DirectionX);
             EXPECT_EQ(read.Speed, wind.Speed);
-            EXPECT_EQ(read.Gustiness, wind.Gustiness);
-            EXPECT_EQ(read.GustSize, wind.GustSize);
+            EXPECT_EQ(read.Turbulence, wind.Turbulence);
+            EXPECT_EQ(read.GustScale, wind.GustScale);
             EXPECT_EQ(read.GustSeed, wind.GustSeed);
             EXPECT_EQ(read.LayerCount, wind.LayerCount);
-            for (uint32 index = 0; index < Components::kMaxSceneWindLayers; ++index)
+            for (uint32 index = 0; index < Components::kMaxWindVolumeLayers; ++index)
             {
                 EXPECT_EQ(read.Layers[index].Height, wind.Layers[index].Height) << "layer " << index;
                 EXPECT_EQ(read.Layers[index].BlowsToward, wind.Layers[index].BlowsToward) << "layer " << index;

@@ -1,6 +1,8 @@
 #include "Engine/Rendering/SkyRenderFeature.h"
 
 #include "Core/ApplicationPaths.h"
+#include "Engine/Rendering/SkyBackdrop.h"
+#include "Types/Fnv1a.h"
 
 namespace GameEngine
 {
@@ -26,11 +28,25 @@ bool SkyRenderFeature::Initialize(Rendering::IDevice* device)
     return true;
 }
 
+void SkyRenderFeature::FillScatteringAtmosphere(const Rendering::SkySettings& settings,
+                                               Rendering::AtmosphereParametersGPU& atmo)
+{
+    Rendering::SkyRenderer::FillAtmosphere(atmo, settings.planet, settings.aerosol);
+    atmo.groundAlbedo[0] = settings.groundAlbedo.r;
+    atmo.groundAlbedo[1] = settings.groundAlbedo.g;
+    atmo.groundAlbedo[2] = settings.groundAlbedo.b;
+}
+
 void SkyRenderFeature::SetSettings(const Rendering::SkySettings& settings, const Rendering::SkySunState& sunState)
 {
     m_Settings = settings;
     m_SunState = sunState;
     m_HasSettings = true;
+    if (ClassifySkyBackdrop(settings) == SkyBackdropKind::Atmosphere)
+    {
+        FillScatteringAtmosphere(settings, m_ScatteringAtmosphere);
+        m_ScatteringDigest = Hashing::Fnv1a64(&m_ScatteringAtmosphere, sizeof(m_ScatteringAtmosphere));
+    }
 }
 
 void SkyRenderFeature::ClearActiveSettings()

@@ -45,7 +45,7 @@ using namespace GameEngine::Engine::Renderer;
 using namespace GameEngine::ECS;
 using namespace GameEngine::Components;
 
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 static CameraData MakeIdentityCameraData()
 {
@@ -130,7 +130,7 @@ static Material* RegisterNamedMaterial(RenderServices& rs, const GUID& guid, con
 
 TEST(RenderServicesWorldMaterialTests, MultipleFreeListCycles)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -186,7 +186,7 @@ TEST(RenderServicesWorldMaterialTests, MultipleFreeListCycles)
 
 TEST(RenderServicesWorldMaterialTests, ReRegisterSameGuidKeepsIndex)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -209,7 +209,7 @@ TEST(RenderServicesWorldMaterialTests, ReRegisterSameGuidKeepsIndex)
 
 TEST(RenderServicesWorldMaterialTests, DoubleUnregisterIsHarmless)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -251,7 +251,7 @@ TEST(RenderServicesWorldMaterialTests, DoubleUnregisterIsHarmless)
 // world mesh/material provided by RenderServices.
 TEST(RenderServicesWorldMaterialTests, ECSWorldMeshExtraction_UsesWorldTransformHierarchy)
 {
-	auto device = CreateVulkanDeviceFast();
+	auto device = MakeHeadlessDevice();
 	if (!device)
 	{
 	    GTEST_SKIP() << "No Vulkan device available";
@@ -372,7 +372,7 @@ TEST(RenderServicesWorldMaterialTests, ECSWorldMeshExtraction_UsesWorldTransform
 
 TEST(RenderServicesWorldMaterialTests, DisabledRendererClearsCachedGPUSceneInstance)
 {
-	auto device = CreateVulkanDeviceFast();
+	auto device = MakeHeadlessDevice();
 	if (!device)
 	{
 	    GTEST_SKIP() << "No Vulkan device available";
@@ -480,7 +480,7 @@ TEST(RenderServicesWorldMaterialTests, DisabledRendererClearsCachedGPUSceneInsta
 // IsDirty() == true so a subsequent flush picks it up.
 TEST(RenderServicesWorldMaterialTests, LateExtractionRedirtiesGPUSceneForBucketer)
 {
-	auto device = CreateVulkanDeviceFast();
+	auto device = MakeHeadlessDevice();
 	if (!device)
 		GTEST_SKIP() << "No Vulkan device available";
 
@@ -575,27 +575,7 @@ TEST(RenderServicesWorldMaterialTests, LateExtractionRedirtiesGPUSceneForBuckete
 	device->Shutdown();
 }
 
-// W1 cascade-skip helpers. ComputeCascadeWorldAABB back-projects the 8 NDC
-// corners of a light-VP into world space; AABBsIntersect is a standard
-// slab test. Both must work correctly with the engine's reverse-Z LH
-// orthographic VP convention (near=1, far=0 in NDC z).
-TEST(CascadeWorldAABBTests, IdentityVPYieldsNDCBoxInWorldSpace)
-{
-	const Mathematics::Matrix4x4 identity = Mathematics::Matrix4x4::Identity();
-
-	Mathematics::Vector3 mn{}, mx{};
-	ShadowMapRenderFeature::ComputeCascadeWorldAABB(identity, mn, mx);
-
-	// Identity VP → world == NDC. AABB is [-1, -1, 0] .. [1, 1, 1] (reverse-Z).
-	EXPECT_FLOAT_EQ(mn.x, -1.0f);
-	EXPECT_FLOAT_EQ(mn.y, -1.0f);
-	EXPECT_FLOAT_EQ(mn.z, 0.0f);
-	EXPECT_FLOAT_EQ(mx.x, 1.0f);
-	EXPECT_FLOAT_EQ(mx.y, 1.0f);
-	EXPECT_FLOAT_EQ(mx.z, 1.0f);
-}
-
-TEST(CascadeWorldAABBTests, AABBsIntersectMatchesSlabTest)
+TEST(ShadowMapRenderFeatureTests, AABBsIntersectMatchesSlabTest)
 {
 	using V = Mathematics::Vector3;
 	// Overlapping AABBs.
@@ -890,7 +870,7 @@ TEST(ShadowCasterReductionTests, DegenerateExtentLeavesFullFrustumUntouched)
 // reflects the most recent mutation.
 TEST(GPUSceneWorldBoundsTests, ReportsCorrectAABBAcrossAddAndRemove)
 {
-	auto device = CreateVulkanDeviceFast();
+	auto device = MakeHeadlessDevice();
 	if (!device)
 		GTEST_SKIP() << "No Vulkan device available";
 
@@ -938,7 +918,7 @@ TEST(GPUSceneWorldBoundsTests, ReportsCorrectAABBAcrossAddAndRemove)
 // releases the R1.1 instance-skip gate (the instance actually re-uploads).
 TEST(RenderServicesWorldMaterialTests, ECSWorldMeshExtraction_LODGroupBiasReachesInstance)
 {
-	auto device = CreateVulkanDeviceFast();
+	auto device = MakeHeadlessDevice();
 	if (!device)
 	{
 	    GTEST_SKIP() << "No Vulkan device available";

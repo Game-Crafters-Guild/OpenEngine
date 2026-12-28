@@ -61,6 +61,11 @@
     "graph_set_viewport": "B1 spike zoom-ladder harness: SetPanZoom on the live GraphCanvas. Measurement-only, not a user workflow.",
     "graph_spike_dummy_nodes": "B1 spike: spawn pooled dummy GraphPortedNode slots. Measurement-only, not a user workflow.",
     "graph_get_nodes": "Scripting/verification helper: lists the active graph's node ids/types/positions; too niche for a typed tool.",
-    "graph_delete_node": "Scripting/verification helper: deletes one node by id through the canvas's undo-scoped delete path; too niche for a typed tool."
+    "graph_delete_node": "Scripting/verification helper: deletes one node by id through the canvas's undo-scoped delete path; too niche for a typed tool.",
+
+    "gi_reference_start": "Starts a progressive ray-query GI reference path-tracing session for offline ground-truth comparison; driven over raw by GI validation harnesses.",
+    "gi_reference_status": "Reads progress and configuration of an active GI reference path-tracing session; pairs with gi_reference_start over raw.",
+    "gi_reference_capture": "Triggers GPU readback and writes linear float (.pfm/.bin), tonemapped .png, and .json metadata under the capture output directory; pairs with gi_reference_start over raw.",
+    "gi_reference_stop": "Stops the active GI reference path-tracing session and releases its TLAS channel and readback ring; pairs with gi_reference_start over raw."
   }
 }

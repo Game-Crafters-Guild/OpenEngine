@@ -384,7 +384,7 @@ void WriteTextureMeta(const std::filesystem::path& assetPath, const char* key, c
 // key the derived-cache artifact, so a change must re-run the asset decode +
 // cook — a plain re-upload would keep serving the stale payload. RequestRecook
 // queues an async reload (worker decode, main-thread adopt); the resulting
-// AssetReloaded event evicts + re-uploads. Non-blocking, UI-thread safe.
+// AssetReloaded event uploads it again. Non-blocking, UI-thread safe.
 void WriteTextureCookMeta(const std::filesystem::path& assetPath, const char* key, const std::string& value)
 {
     auto& assets = EngineCore::GetInstance().GetAssetManager();
@@ -988,7 +988,7 @@ void BuildTextureInspector(const InspectorContext& ctx, TextureAsset* tex)
     const AssetImportSettingsOrigin origin =
         EngineCore::GetInstance().GetAssetManager().GetRegistry().GetImportSettingsOrigin(assetPath);
 
-    InspectorUI::AddTextBlock(root, assetPath.string(), "inspector-asset-path");
+    InspectorUI::AddAssetPathRow(root, assetPath);
 
     // An asset from a package is not in the project's own tree, and its
     // import settings are the package's. Name the package where the type is,

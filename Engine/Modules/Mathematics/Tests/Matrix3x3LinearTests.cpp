@@ -78,6 +78,55 @@ TEST(Matrix3x3LinearTests, TheInverseUndoesTheLinearMap)
     EXPECT_FALSE(std::isfinite(Inverse(singular)[0][0]));
 }
 
+namespace
+{
+// A turn about Z by `radians`.
+Matrix3x3 TurnZ(float radians)
+{
+    const float cosine = std::cos(radians);
+    const float sine = std::sin(radians);
+    return Matrix3x3::FromRows(Vector3(cosine, -sine, 0.0f), Vector3(sine, cosine, 0.0f), Vector3(0.0f, 0.0f, 1.0f));
+}
+
+// A symmetric stretch with an off-axis part: its first column does not point along X.
+Matrix3x3 OffAxisStretch()
+{
+    return Matrix3x3::FromRows(Vector3(2.0f, 0.5f, 0.0f), Vector3(0.5f, 1.0f, 0.0f), Vector3(0.0f, 0.0f, 1.5f));
+}
+
+void ExpectMatrix(const Matrix3x3& actual, const Matrix3x3& expected)
+{
+    for (int column = 0; column < 3; ++column)
+        for (int row = 0; row < 3; ++row)
+            EXPECT_NEAR(actual[column][row], expected[column][row], kTolerance) << "column " << column << " row " << row;
+}
+} // namespace
+
+// The rotation of a turned off-axis stretch is the turn: the stretch's off-axis part turns nothing.
+TEST(Matrix3x3LinearTests, ThePolarRotationOfAStretchedTurnIsTheTurn)
+{
+    const Matrix3x3 turn = TurnZ(0.3f);
+    ExpectMatrix(PolarDecompose(turn * OffAxisStretch()), turn);
+}
+
+// A mirroring matrix gives a mirroring rotation: det(rotation) = -1.
+TEST(Matrix3x3LinearTests, ThePolarRotationOfAMirrorMirrors)
+{
+    const Matrix3x3 mirror = Matrix3x3::FromRows(Vector3(-1.0f, 0.0f, 0.0f), Vector3(0.0f, 1.0f, 0.0f),
+                                                 Vector3(0.0f, 0.0f, 1.0f));
+    const Matrix3x3 rotation = PolarDecompose(TurnZ(0.3f) * mirror * OffAxisStretch());
+    EXPECT_NEAR(glm::determinant(rotation.GetGLM()), -1.0f, kTolerance);
+    ExpectMatrix(rotation, TurnZ(0.3f) * mirror);
+}
+
+// A singular matrix has no closest rotation: the result is the identity.
+TEST(Matrix3x3LinearTests, ASingularMatrixDecomposesToTheIdentityRotation)
+{
+    const Matrix3x3 flat = Matrix3x3::FromRows(Vector3(1.0f, 0.0f, 0.0f), Vector3(0.0f, 1.0f, 0.0f),
+                                               Vector3(0.0f, 0.0f, 0.0f));
+    ExpectMatrix(PolarDecompose(flat), Matrix3x3::Identity());
+}
+
 // A turn times an unequal scale that float arithmetic composes is a rotation times a scale at several angles, at large
 // and small scales, with a mirror and with a zero scale.
 TEST(Matrix3x3LinearTests, ATurnTimesAScaleComposedInFloatIsARotationTimesAScale)

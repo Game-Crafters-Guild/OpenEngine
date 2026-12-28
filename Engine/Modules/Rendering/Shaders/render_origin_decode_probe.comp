@@ -1,8 +1,7 @@
 #version 450
 
 #include "Includes/storage_access.glsl"
-// Device coverage for the camera-relative sector decode (closes the review's
-// zero-device-coverage gap). Reads a full 240 B GPUInstance through the SHIPPED
+// Device coverage for the camera-relative sector decode. Reads a full 240 B GPUInstance through the SHIPPED
 // std430 layout (gpu_instance_fields.glsl) and runs the SHIPPED
 // ge_UnpackInstanceSector (instance_io.glsl) on its packed words, writing the
 // decoded ivec3 out. A transposed mask, wrong shift, sign-extension slip, or

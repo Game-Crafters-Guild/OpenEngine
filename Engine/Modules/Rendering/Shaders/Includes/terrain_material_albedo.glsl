@@ -58,6 +58,10 @@
 #ifndef CBT_MAT_HAS_ALBEDO
 #define CBT_MAT_HAS_ALBEDO(mat) ((mat).AlbedoTex != 0u)
 #endif
+// Build each projection's hex taps once per material when the includer defines both the normal and the ORM presence checks.
+#if defined(CBT_MAT_HAS_NORMAL) && defined(CBT_MAT_HAS_ORM)
+#define CBT_HEX_TAPS_PER_MATERIAL
+#endif
 #ifndef CBT_LAYER_SLOT
 #define CBT_LAYER_SLOT(ord, kind) (0u)
 #endif
@@ -315,6 +319,25 @@ vec2 CBT_HexTapUV(vec2 st, ivec2 v, float rotStrength)
     vec2 cen = CBT_HexCenter(v);
     return CBT_HexRot(v, rotStrength) * (st - cen) + cen + CBT_HexHash(v);
 }
+
+struct CBTHexTaps
+{
+    vec2 First;
+    vec2 Second;
+    vec2 Third;
+    vec3 Weight;
+};
+
+// The placement and barycentric falloff depend only on the projection. The luminance
+// contribution still has to be evaluated separately for each map's three samples.
+CBTHexTaps CBT_BuildHexTaps(vec2 st, float rotStrength)
+{
+    CBTHexSimplex sx = CBT_HexTriangleGrid(st);
+    return CBTHexTaps(CBT_HexTapUV(st, sx.v[0], rotStrength),
+                      CBT_HexTapUV(st, sx.v[1], rotStrength),
+                      CBT_HexTapUV(st, sx.v[2], rotStrength),
+                      pow(sx.w, vec3(CBT_HEX_EXP)));
+}
 // GE_SHARED_HEX_LATTICE_END
 
 // SAMPLING MODE. These taps supply no LOD, and the colour slotting in CBT_HexTriangleGrid is what
@@ -340,24 +363,24 @@ vec2 CBT_HexTapUV(vec2 st, ivec2 v, float rotStrength)
 // sampler — lands mid-cell here and re-hashes every tile's rotation and offset. A render-origin
 // rebase therefore re-randomizes a hex-tiled layer. Anchoring it needs the phase folded into the
 // lattice (an integer lattice-id shift), not into the UV.
-vec3 CBT_HexTileTap(uint slot, uint tex, float rotStrength, vec2 st, vec2 ddx, vec2 ddy)
+vec3 CBT_HexTileTap(uint slot, uint tex, float hexRot, vec2 uv, vec2 ddx, vec2 ddy, CBTHexTaps taps)
 {
-    CBTHexSimplex sx = CBT_HexTriangleGrid(st);
-    vec2 st1 = CBT_HexTapUV(st, sx.v[0], rotStrength);
-    vec2 st2 = CBT_HexTapUV(st, sx.v[1], rotStrength);
-    vec2 st3 = CBT_HexTapUV(st, sx.v[2], rotStrength);
+#ifndef CBT_HEX_TAPS_PER_MATERIAL
+    // A single-map caller only needs one projection live across its texture reads.
+    taps = CBT_BuildHexTaps(uv, hexRot);
+#endif
     // The hash rotation is rigid, so it preserves |ddx| — the unrotated gradients select the
     // same mip the rotated ones would.
-    vec3 c1 = CBT_LAYER_TAP(slot, tex, st1, ddx, ddy, ge_mipBiasParams.x);
-    vec3 c2 = CBT_LAYER_TAP(slot, tex, st2, ddx, ddy, ge_mipBiasParams.x);
-    vec3 c3 = CBT_LAYER_TAP(slot, tex, st3, ddx, ddy, ge_mipBiasParams.x);
+    vec3 c1 = CBT_LAYER_TAP(slot, tex, taps.First, ddx, ddy, ge_mipBiasParams.x);
+    vec3 c2 = CBT_LAYER_TAP(slot, tex, taps.Second, ddx, ddy, ge_mipBiasParams.x);
+    vec3 c3 = CBT_LAYER_TAP(slot, tex, taps.Third, ddx, ddy, ge_mipBiasParams.x);
     // Luminance-falloff contrast blend (the paper's de-ghosting): plain barycentric mixing
     // triple-exposes the unaligned copies near tile borders; weighting by luminance and
     // sharpening with w^7 keeps one copy locally dominant with organic transitions.
     const vec3 kLum = vec3(0.299, 0.587, 0.114);
     vec3 dw = vec3(dot(c1, kLum), dot(c2, kLum), dot(c3, kLum));
     dw = mix(vec3(1.0), dw, CBT_HEX_FALLOFF);
-    vec3 w = dw * pow(sx.w, vec3(CBT_HEX_EXP));
+    vec3 w = dw * taps.Weight;
     w /= (w.x + w.y + w.z);
     return w.x * c1 + w.y * c2 + w.z * c3;
 }
@@ -371,22 +394,42 @@ vec3 CBT_HexTileTap(uint slot, uint tex, float rotStrength, vec2 st, vec2 ddx, v
 // the one surface sampling un-biased under an upscaled render scale. Bias is an implicit-derivative
 // tap, so it stays clear of the explicit-LOD family documented as driver-faulting above. The
 // splat/normal/atlas CLAMP samples elsewhere are data lookups, not detail colour, and stay unbiased.
-vec3 CBT_ProjTap(uint slot, uint tex, float hexRot, vec2 uv, vec2 ddx, vec2 ddy)
+vec3 CBT_ProjTap(uint slot, uint tex, float hexRot, vec2 uv, vec2 ddx, vec2 ddy, CBTHexTaps taps)
 {
     if (hexRot > 0.0)
-        return CBT_HexTileTap(slot, tex, hexRot, uv, ddx, ddy);
+        return CBT_HexTileTap(slot, tex, hexRot, uv, ddx, ddy, taps);
     return CBT_LAYER_TAP(slot, tex, uv, ddx, ddy, ge_mipBiasParams.x);
 }
 
 // --- Untextured variation ----------------------------------------------------------------------
 // Cheap 3D value noise (hash lattice, trilinear) for the untextured fallback variation. This is NOT
 // the relief fBM (that is analytic + gradient-exact and drives geometry); it only breaks up colour.
-// The value at one lattice corner, in [0, 1). The key is the integer corner, so the eight cells that
-// share a corner read the same value. A negative axis hashes its two's-complement bits.
-float CBT_Hash31(ivec3 corner)
+// CBTVariationCellTests compiles this block as C++. Keep it to integer and float math with no samplers or globals.
+// Use the f suffix on float literals.
+// GE_SHARED_VARIATION_CELL_BEGIN
+float CBT_VariationCell(uint x, uint y, uint z, vec3 f)
 {
-    return GE_HashUnit(uint(corner.z) + GE_HashU32(uint(corner.y) + GE_HashU32(uint(corner.x))));
+    // Eight lattice corners share two X hashes and four XY hashes. Negative coordinates
+    // keep their two's-complement bits, so adjacent cells agree even across zero.
+    uint x0 = GE_HashU32(x);
+    uint x1 = GE_HashU32(x + 1u);
+    uint xy00 = GE_HashU32(y + x0);
+    uint xy10 = GE_HashU32(y + x1);
+    uint xy01 = GE_HashU32(y + 1u + x0);
+    uint xy11 = GE_HashU32(y + 1u + x1);
+    float n000 = GE_HashUnit(z + xy00);
+    float n100 = GE_HashUnit(z + xy10);
+    float n010 = GE_HashUnit(z + xy01);
+    float n110 = GE_HashUnit(z + xy11);
+    float n001 = GE_HashUnit(z + 1u + xy00);
+    float n101 = GE_HashUnit(z + 1u + xy10);
+    float n011 = GE_HashUnit(z + 1u + xy01);
+    float n111 = GE_HashUnit(z + 1u + xy11);
+    return mix(mix(mix(n000, n100, f.x), mix(n010, n110, f.x), f.y),
+               mix(mix(n001, n101, f.x), mix(n011, n111, f.x), f.y), f.z);
 }
+// GE_SHARED_VARIATION_CELL_END
+
 // The cell index is exact while each axis of p is inside +/-2^31; past 2^23 the cell has no fraction left.
 float CBT_ValueNoise(vec3 p)
 {
@@ -394,16 +437,7 @@ float CBT_ValueNoise(vec3 p)
     ivec3 i = ivec3(cell);
     vec3 f = p - cell;
     f = f * f * (3.0 - 2.0 * f);
-    float n000 = CBT_Hash31(i + ivec3(0, 0, 0));
-    float n100 = CBT_Hash31(i + ivec3(1, 0, 0));
-    float n010 = CBT_Hash31(i + ivec3(0, 1, 0));
-    float n110 = CBT_Hash31(i + ivec3(1, 1, 0));
-    float n001 = CBT_Hash31(i + ivec3(0, 0, 1));
-    float n101 = CBT_Hash31(i + ivec3(1, 0, 1));
-    float n011 = CBT_Hash31(i + ivec3(0, 1, 1));
-    float n111 = CBT_Hash31(i + ivec3(1, 1, 1));
-    return mix(mix(mix(n000, n100, f.x), mix(n010, n110, f.x), f.y),
-               mix(mix(n001, n101, f.x), mix(n011, n111, f.x), f.y), f.z);
+    return CBT_VariationCell(uint(i.x), uint(i.y), uint(i.z), f);
 }
 
 // The value-noise variation must FADE toward the flat tint as a pixel's world footprint approaches
@@ -489,6 +523,10 @@ struct CBTMaterialUV
     // sampled clamp-to-edge so the borders and the overhang hold the image's own edge texels. Above
     // 1 it repeats and samples REPEAT.
     bool PlanarEdgeClamp;
+    // Planar and triplanar are mutually exclusive. Planar uses the horizontal (XZ) slot.
+    CBTHexTaps HexXY;
+    CBTHexTaps HexXZ;
+    CBTHexTaps HexYZ;
 };
 
 CBTMaterialUV CBT_MaterialUVs(TerrainMaterialRecordData mat, CBTTriplanarCtx tc, float tiling)
@@ -512,6 +550,28 @@ CBTMaterialUV CBT_MaterialUVs(TerrainMaterialRecordData mat, CBTTriplanarCtx tc,
     vec2 planarRate = vec2(footprintScale.x, -footprintScale.y) * planarTiling;
     uv.dPlanardx = tc.dUVdx * planarRate; uv.dPlanardy = tc.dUVdy * planarRate;
     uv.PlanarEdgeClamp = planarTiling <= 1.0;
+
+    const CBTHexTaps empty = CBTHexTaps(vec2(0.0), vec2(0.0), vec2(0.0), vec3(0.0));
+    uv.HexXY = empty;
+    uv.HexXZ = empty;
+    uv.HexYZ = empty;
+#ifdef CBT_HEX_TAPS_PER_MATERIAL
+    if (mat.HexRotStrength > 0.0 &&
+        (CBT_MAT_HAS_ALBEDO(mat) || CBT_MAT_HAS_NORMAL(mat) || CBT_MAT_HAS_ORM(mat)))
+    {
+        if (CBT_MatIsPlanar(mat))
+            uv.HexXZ = CBT_BuildHexTaps(uv.Planar, mat.HexRotStrength);
+        else
+        {
+            if (tc.weights.z > 0.0)
+                uv.HexXY = CBT_BuildHexTaps(uv.XY, mat.HexRotStrength);
+            if (tc.weights.y > 0.0)
+                uv.HexXZ = CBT_BuildHexTaps(uv.XZ, mat.HexRotStrength);
+            if (tc.weights.x > 0.0)
+                uv.HexYZ = CBT_BuildHexTaps(uv.YZ, mat.HexRotStrength);
+        }
+    }
+#endif
     return uv;
 }
 
@@ -521,7 +581,7 @@ CBTMaterialUV CBT_MaterialUVs(TerrainMaterialRecordData mat, CBTTriplanarCtx tc,
 vec3 CBT_PlanarTap(uint slot, uint tex, float hexRot, CBTMaterialUV uv)
 {
     if (hexRot > 0.0)
-        return CBT_HexTileTap(slot, tex, hexRot, uv.Planar, uv.dPlanardx, uv.dPlanardy);
+        return CBT_HexTileTap(slot, tex, hexRot, uv.Planar, uv.dPlanardx, uv.dPlanardy, uv.HexXZ);
     if (uv.PlanarEdgeClamp)
         return CBT_LAYER_TAP_EDGE(slot, tex, uv.Planar, uv.dPlanardx, uv.dPlanardy,
                                   ge_mipBiasParams.x);
@@ -554,12 +614,13 @@ vec3 CBT_MaterialAlbedo(uint layerOrd, TerrainMaterialRecordData mat, CBTTriplan
     vec3 w = tc.weights;
     vec3 col = vec3(0.0);
     if (w.z > 0.0) // Z-facing plane (XY projection)
-        col += w.z * CBT_ProjTap(slot, mat.AlbedoTex, mat.HexRotStrength, uv.XY, uv.dXYdx, uv.dXYdy);
+        col += w.z * CBT_ProjTap(slot, mat.AlbedoTex, mat.HexRotStrength, uv.XY, uv.dXYdx, uv.dXYdy, uv.HexXY);
     if (w.y > 0.0) // Y-facing plane (XZ projection — flat ground's single tap)
-        col += w.y * CBT_ProjTap(slot, mat.AlbedoTex, mat.HexRotStrength, uv.XZ, uv.dXZdx, uv.dXZdy);
+        col += w.y * CBT_ProjTap(slot, mat.AlbedoTex, mat.HexRotStrength, uv.XZ, uv.dXZdx, uv.dXZdy, uv.HexXZ);
     if (w.x > 0.0) // X-facing plane (YZ projection)
-        col += w.x * CBT_ProjTap(slot, mat.AlbedoTex, mat.HexRotStrength, uv.YZ, uv.dYZdx, uv.dYZdy);
+        col += w.x * CBT_ProjTap(slot, mat.AlbedoTex, mat.HexRotStrength, uv.YZ, uv.dYZdx, uv.dYZdy, uv.HexYZ);
     return col * tint;
 }
 
+#undef CBT_HEX_TAPS_PER_MATERIAL
 #endif // GE_TERRAIN_MATERIAL_ALBEDO_DECLARED

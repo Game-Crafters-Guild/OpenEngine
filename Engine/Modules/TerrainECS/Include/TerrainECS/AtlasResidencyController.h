@@ -39,7 +39,7 @@ struct AtlasUploadRequest
 // terrain that outgrows the unified height source; a terrain on the unified path does zero atlas
 // work and allocates no controller.
 //
-// Signals (grepped by the orchestrator; design §5):
+// Log lines:
 //   Terrain.AtlasMap tile=(x,z) slot=N lod=full|coarse   — slot assigned
 //   Terrain.AtlasMap tile=(x,z) slot=free                — slot released
 //   Terrain.AtlasUpload tile=(x,z) slot=N lod=full|coarse — content (re)written

@@ -24,7 +24,7 @@ using namespace GameEngine::Testing::ExtractionFastPath;
 // Manual measurement only; run it by name with --gtest_also_run_disabled_tests.
 // No time threshold participates in correctness; source writes, fence waits,
 // final readback and setup are all outside the measured extraction/upload spans.
-TEST_F(ExtractionFastPathTest, DISABLED_RendererIncrementalMicrobenchmark)
+TEST_F(ExtractionFrameLoopTest, DISABLED_RendererIncrementalMicrobenchmark)
 {
     const char* output = std::getenv("GE_RENDER_BENCH_JSON");
     if (!output || !*output)

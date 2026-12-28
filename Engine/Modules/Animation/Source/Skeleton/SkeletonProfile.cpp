@@ -1,11 +1,12 @@
 #include "Animation/Skeleton/SkeletonProfile.h"
 
+#include "AssetCore/AssetSave.h"
 #include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
 #include "Serialization/JsonRead.h"
+#include "Types/PathUtils.h"
 
 #include <format>
-#include <fstream>
 #include <iterator>
 #include <nlohmann/json.hpp>
 #include <sstream>
@@ -42,7 +43,7 @@ bool SkeletonProfile::Load()
     String text;
     if (!ReadFileTextShared(GetPath(), text))
     {
-        Logger::Log::Error("SkeletonProfile: cannot open '{}'", GetPath().string());
+        Logger::Log::Error("SkeletonProfile: cannot open '{}'", PathToNativeUtf8(GetPath()));
         SetState(AssetState::Failed);
         return false;
     }
@@ -74,15 +75,7 @@ bool SkeletonProfile::SaveToData(Vector<uint8>& outData) const
 
 bool SkeletonProfile::SaveToPath(const std::filesystem::path& path) const
 {
-    std::ofstream file(path, std::ios::binary | std::ios::trunc);
-    if (!file.is_open())
-    {
-        Logger::Log::Error("SkeletonProfile: cannot open '{}' for write", path.string());
-        return false;
-    }
-    const std::string serialized = SerializeJson();
-    file.write(serialized.data(), static_cast<std::streamsize>(serialized.size()));
-    return file.good();
+    return LogFailedSave("SkeletonProfile", path, ReplaceAssetFile(*this, path, SerializeJson()));
 }
 
 const ProfileBone* SkeletonProfile::FindBone(HumanBone bone) const
@@ -111,7 +104,7 @@ bool SkeletonProfile::ParseJson(const std::string& text)
     {
         Logger::Log::Warning(
             "SkeletonProfile '{}' has version {} but engine supports up to {}; reading anyway",
-            GetPath().string(), m_Version, kSchemaVersion);
+            PathToNativeUtf8(GetPath()), m_Version, kSchemaVersion);
     }
 
     m_Name.clear();
@@ -148,13 +141,14 @@ bool SkeletonProfile::ParseJson(const std::string& text)
     if (reader.Refused())
         return Refuse(reader.Refusal());
 
+    KeepSourceContent(text);
     SetState(AssetState::Loaded);
     return true;
 }
 
 bool SkeletonProfile::Refuse(std::string_view reason)
 {
-    Logger::Log::Error("SkeletonProfile: '{}' is not loaded: {}", GetPath().generic_string(), reason);
+    Logger::Log::Error("SkeletonProfile: '{}' is not loaded: {}", PathToUtf8(GetPath()), reason);
     Unload();
     SetState(AssetState::Failed);
     return false;

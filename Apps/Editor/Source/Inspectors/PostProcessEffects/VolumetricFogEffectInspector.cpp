@@ -230,8 +230,9 @@ void BuildVolumetricFogEffectInspector(const InspectorContext& ctx)
     InspectorUI::InspectorFogColorRow<Fog, &Fog::Albedo>::Add(
         ctx.Parent, "Albedo", "Fog scattering albedo color", ctx, {0.82f, 0.78f, 0.72f}, "Change Fog Albedo");
 
-    InspectorUI::InspectorFogColorRow<Fog, &Fog::Emission>::Add(
-        ctx.Parent, "Emission", "Fog self-emission color", ctx, {0.0f, 0.0f, 0.0f}, "Change Fog Emission");
+    InspectorUI::InspectorFogColorRow<Fog, &Fog::Emission, InspectorUI::FogColorKind::Light>::Add(
+        ctx.Parent, "Emission", "The light that the fog gives off, seen where the fog is opaque: 1.0 is 203 nits.", ctx,
+        {0.0f, 0.0f, 0.0f}, "Change Fog Emission");
 
     InspectorUI::InspectorFogColorRow<Fog, &Fog::SunScatteringTint>::Add(
         ctx.Parent, "Sun Tint", "Directional-light scattering tint", ctx, {1.0f, 0.72f, 0.42f}, "Change Fog Sun Tint");

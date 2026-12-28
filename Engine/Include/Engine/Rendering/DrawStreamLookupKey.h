@@ -25,7 +25,7 @@ namespace Renderer
 /// The two RESOLVED axes GPUDrawStreamBuilder keys a published range on.
 /// Neither is a raw BatchKey field: the class axis carries the P2 color-class
 /// id (or an R1.5 shared-depth sentinel on shadow slices), and the mesh axis
-/// carries the pool-group id whenever draw consolidation is active.
+/// carries the pool-group id whenever the group map is not empty.
 struct DrawStreamLookupKey
 {
     uint32_t classKey;
@@ -43,8 +43,8 @@ struct DrawStreamLookupKey
 /// keeps the color class.
 ///
 /// `meshPoolGroups` is RenderServices::MeshPoolGroupSpanForDraws(): gpu mesh
-/// index -> pool group. Empty means consolidation is off and the mesh axis
-/// stays the meshIndex; a meshIndex past the span has no live plan entry and
+/// index -> pool group. While it is empty the mesh axis stays the
+/// meshIndex; a meshIndex past the span has no live plan entry and
 /// resolves to kAbsentGroup, whose rows are scattered into but never drawn.
 inline DrawStreamLookupKey ResolveDrawStreamLookupKey(
     const WorldDrawBuilder::BatchKey& key,

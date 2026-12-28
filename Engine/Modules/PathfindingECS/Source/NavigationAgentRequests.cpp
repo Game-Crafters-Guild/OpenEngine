@@ -7,7 +7,10 @@
 #include "PathfindingECS/NavigationService.h"
 #include "PathfindingECS/NavigationSurfaceRuntime.h"
 #include "PhysicsECS/Components/PhysicsBody.h"
+#include "Systems/Navigation/NavigationAgentReservations.h"
+#include "Systems/Navigation/NavigationStepPosition.h"
 
+#include "Components/Transform.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/Query.h"
 #include "ECS/World.h"
@@ -51,12 +54,26 @@ bool ServesABake(const NavigationSurface& surface, Pathfinding::NavMapHandle map
     return map.IsValid() && surface.MapHoldsBake;
 }
 
-// The mesh tiles a surface that has not finished baking has left to bake. A grid bakes as one job, so
+// True while the map can hold tiles from BakedData that differ from the scene: a bake has not compared them yet, or it
+// has, and the rebake of the stale ones is not done. Ground that such a map lacks can still come.
+bool SavedTilesCanChange(const NavigationSurface& surface)
+{
+    if (surface.Mode != Components::NavigationSurfaceMode::Mesh || surface.BakedData.IsNull())
+        return false;
+    // A stale tile whose rebake failed stays stale and is not dirty: nothing more comes for it.
+    return surface.BakePhase == Components::NavigationBakePhase::Waiting ||
+           surface.BakePhase == Components::NavigationBakePhase::Baking ||
+           (surface.StaleTiles > 0 && surface.TilesDirty + surface.TilesBaking > 0);
+}
+
+// The mesh tiles a surface has left to bake, or to rebake once it is baked. A grid bakes as one job, so
 // it has none to count.
 uint32 PendingTilesOf(const NavigationSurface& surface)
 {
-    if (IsBaked(surface) || surface.Mode != Components::NavigationSurfaceMode::Mesh)
+    if (surface.Mode != Components::NavigationSurfaceMode::Mesh)
         return 0;
+    if (IsBaked(surface))
+        return surface.TilesDirty + surface.TilesBaking;
     return surface.BakeTotal > surface.BakeDone ? surface.BakeTotal - surface.BakeDone : 0;
 }
 
@@ -65,20 +82,9 @@ std::string FormatPoint(const Mathematics::WorldPosition& point)
     return "(" + FormatFixed(point.X, 1) + ", " + FormatFixed(point.Y, 1) + ", " + FormatFixed(point.Z, 1) + ")";
 }
 
-void ReleasePath(NavigationAgentState& state)
+void LogReason(ECS::EntityHandle agent, NavigationAgentState& state, const std::string& text)
 {
-    const Pathfinding::PathHandle path{state.PathIndex, state.PathGeneration};
-    if (path.IsValid())
-        NavigationService::Get().GetPathBuffer().FreePath(path);
-    state.PathIndex = 0;
-    state.PathGeneration = 0;
-}
-
-void LogOnce(ECS::EntityHandle agent, NavigationAgentState& state, StatusReason reason, const std::string& text)
-{
-    if (state.LoggedReason == reason)
-        return;
-    state.LoggedReason = reason;
+    state.LoggedReason = state.Reason;
     Logger::Log::Warning("[PathfindingECS] Navigation agent on entity {}: {}", agent.ToString(), text);
 }
 
@@ -100,6 +106,8 @@ std::string ReasonText(StatusReason reason, const NavigationAgentState& state)
         return "no walkable route reaches " + FormatPoint(state.Destination);
     case StatusReason::DynamicBody:
         return "an agent steers its Transform; a dynamic body would fight it: make the body kinematic or remove it";
+    // GetStatus reads BlockedByAgent from WaitFor: no request holds it, so it is never logged.
+    case StatusReason::BlockedByAgent:
     case StatusReason::None:
         break;
     }
@@ -116,8 +124,7 @@ void HoldBack(ECS::EntityHandle agent, NavigationAgentState& state, StatusReason
     state.ReplanRequested = false;
     state.PathRequestSequence = 0;
     state.PendingTiles = pendingTiles;
-    state.Reason = reason;
-    LogOnce(agent, state, reason, ReasonText(reason, state));
+    ReportRequestReason(agent, state, reason);
 }
 
 float32 HorizontalDistance(const Mathematics::WorldPosition& a, const Mathematics::WorldPosition& b)
@@ -134,26 +141,36 @@ bool NearGround(const Pathfinding::INavigationMap& map, const Mathematics::World
     return map.GetClosestNavigablePoint(point, reach, ground) && HorizontalDistance(ground, point) <= reach;
 }
 
-// Moves the destination SetDestination asked for onto the walkable ground under or beside it, or
-// refuses the request with DestinationOffSurface and the distance to the nearest ground.
-void CheckDestination(ECS::EntityHandle agent, NavigationAgentState& state, float32 agentRadius,
-                      const Pathfinding::INavigationMap& map)
+// Moves the destination SetDestination asked for onto the walkable ground under or beside it. False when there is none.
+bool MoveDestinationOntoGround(NavigationAgentState& state, float32 agentRadius, const Pathfinding::INavigationMap& map)
 {
-    state.DestinationUnchecked = false;
     const float32 across = kDestinationRadiiAcross * agentRadius;
     Mathematics::WorldPosition ground;
     const bool near = map.GetClosestNavigablePoint(state.Destination, std::max(kDestinationHeightTolerance, across),
                                                    ground) &&
                       HorizontalDistance(ground, state.Destination) <= across &&
                       std::abs(ground.Y - state.Destination.Y) <= kDestinationHeightTolerance;
-    if (near)
-    {
-        if (!map.IsPointNavigable(state.Destination, 0.0f))
-            state.Destination = ground;
+    if (near && !map.IsPointNavigable(state.Destination, 0.0f))
+        state.Destination = ground;
+    return near;
+}
+
+// Refuses the request with DestinationOffSurface and the distance to the nearest ground.
+void RefuseDestination(ECS::EntityHandle agent, NavigationAgentState& state, float32 agentRadius,
+                       const Pathfinding::INavigationMap& map)
+{
+    ReleasePath(state);
+    state.HasDestination = false;
+    state.PathDirty = false;
+    state.ReplanRequested = false;
+    state.PathRequestSequence = 0;
+    state.Status = Pathfinding::PathStatus::Failed;
+    state.Reason = StatusReason::DestinationOffSurface;
+    if (state.LoggedReason == state.Reason)
         return;
-    }
 
     std::string text = "its destination " + FormatPoint(state.Destination) + " is ";
+    Mathematics::WorldPosition ground;
     if (map.GetClosestNavigablePoint(state.Destination, kNearestGroundSearch, ground))
     {
         const Mathematics::Vector3 offset = ground - state.Destination;
@@ -165,16 +182,8 @@ void CheckDestination(ECS::EntityHandle agent, NavigationAgentState& state, floa
     }
     text += "; a destination is moved onto the ground only within " +
             FormatMeters(kDestinationHeightTolerance, 1) + " above or below it and " +
-            FormatMeters(across, 1) + " across";
-
-    ReleasePath(state);
-    state.HasDestination = false;
-    state.PathDirty = false;
-    state.ReplanRequested = false;
-    state.PathRequestSequence = 0;
-    state.Status = Pathfinding::PathStatus::Failed;
-    state.Reason = StatusReason::DestinationOffSurface;
-    LogOnce(agent, state, StatusReason::DestinationOffSurface, text);
+            FormatMeters(kDestinationRadiiAcross * agentRadius, 1) + " across";
+    LogReason(agent, state, text);
 }
 
 // The entity of the scene's only NavigationSurface, or an invalid handle when it has none or several.
@@ -232,10 +241,34 @@ private:
     std::size_t m_Count = 0;
 };
 
+// Ends the agent's make-way, walk back or turn back: it has no home, and stands where it is.
+void EndMakeWay(NavigationAgentState& state)
+{
+    state.MakeWayFor = 0;
+    state.MakeWayVia = 0;
+    state.MakeWayCell = 0;
+    state.MakeWayLeg = 0;
+    state.MakeWayUntil = 0.0f;
+    state.MakeWayStage = Components::NavigationMakeWayStage::ToViaCell;
+    state.MakeWayHome = 0;
+    state.MakeWayHomeYaw = 0.0f;
+    state.MakeWayPlace = {};
+    state.MakeWayDepth = 0;
+}
+
 void BindAgent(ECS::EntityHandle entity, const NavigationAgent& agent, NavigationAgentState& state,
                const AgentSurface& resolved, bool dynamicBody)
 {
     const Pathfinding::NavMapHandle map = dynamicBody ? Pathfinding::NavMapHandle{} : resolved.Map;
+    // Cells on another map than the agent's go at once, also when a game wrote the map handle itself.
+    if (map.Index != state.CellMapIndex || map.Generation != state.CellMapGeneration)
+        ClearNavigationAgentReservations(state);
+    // A make-way names cells or places of the agent's map: on another map it ends where the agent stands.
+    if (map.Index != state.NavMapIndex || map.Generation != state.NavMapGeneration)
+    {
+        EndMakeWay(state);
+        state.AskedAtVersion = 0;
+    }
     state.NavMapIndex = map.Index;
     state.NavMapGeneration = map.Generation;
     if (!state.HasDestination)
@@ -248,38 +281,48 @@ void BindAgent(ECS::EntityHandle entity, const NavigationAgent& agent, Navigatio
     if (!ServesABake(*resolved.Surface, resolved.Map))
         return HoldBack(entity, state, StatusReason::SurfaceNotBaked, PendingTilesOf(*resolved.Surface));
 
+    const NavigationSurface& surface = *resolved.Surface;
+    const bool groundCanCome = SavedTilesCanChange(surface);
+    // The map gives the same answer until a tile changes it, so orders that wait through a long load ask it nothing.
+    if (groundCanCome && state.AskedAtVersion == surface.BakeVersion && state.Reason == StatusReason::SurfaceNotBaked)
+        return HoldBack(entity, state, StatusReason::SurfaceNotBaked, PendingTilesOf(surface));
+    if (state.PathDirty || state.ReplanRequested)
+        state.AskedAtVersion = groundCanCome ? surface.BakeVersion : 0;
+
+    // The agent's own radius; the surface's, the one its mesh is built for, when the agent has none.
+    const float32 agentRadius = agent.Radius > 0.0f ? agent.Radius : surface.AgentRadius;
+    const Pathfinding::INavigationMap* uncheckedOn =
+        state.DestinationUnchecked ? NavigationService::Get().GetMap(resolved.Map) : nullptr;
+    const bool refused = uncheckedOn && !MoveDestinationOntoGround(state, agentRadius, *uncheckedOn);
+    if (refused && groundCanCome)
+        return HoldBack(entity, state, StatusReason::SurfaceNotBaked, PendingTilesOf(surface));
+
     // Whatever held the order back has cleared: it joins the solve queue.
     state.PendingTiles = 0;
     if (HoldsRequestBack(state.Reason))
         state.Reason = StatusReason::None;
-    // The agent's own radius; the surface's, the one its mesh is built for, when the agent has none.
-    const float32 agentRadius = agent.Radius > 0.0f ? agent.Radius : resolved.Surface->AgentRadius;
-    if (state.DestinationUnchecked)
-        if (const auto* navigationMap = NavigationService::Get().GetMap(resolved.Map))
-            CheckDestination(entity, state, agentRadius, *navigationMap);
+    if (uncheckedOn)
+        state.DestinationUnchecked = false;
+    if (refused)
+        RefuseDestination(entity, state, agentRadius, *uncheckedOn);
 }
 
 void ResetRequest(NavigationAgentState& state)
 {
-    if (NavigationService::TryGet())
-        ReleasePath(state);
+    ReleasePath(state);
     state.HasDestination = false;
     state.PathDirty = false;
     state.ReplanRequested = false;
     state.PathRequestSequence = 0;
     state.BlockedBy = 0;
     state.LastBlockedBy = 0;
-    state.MakeWayFor = 0;
-    state.MakeWayVia = 0;
-    state.MakeWayCell = 0;
-    state.MakeWayLeg = 0;
-    state.MakeWayUntil = 0.0f;
-    state.MakeWayStage = Components::NavigationMakeWayStage::ToViaCell;
+    EndMakeWay(state);
     state.BlockedRetryTime = 0.0f;
     state.DestinationHolder = 0;
     state.DestinationWaitUntil = 0.0f;
     state.WaitFor = 0;
     state.DestinationUnchecked = false;
+    state.AskedAtVersion = 0;
     state.Status = Pathfinding::PathStatus::Invalid;
     state.Reason = StatusReason::None;
     state.LoggedReason = StatusReason::None;
@@ -315,6 +358,21 @@ bool HoldsRequestBack(StatusReason reason)
            reason == StatusReason::DynamicBody;
 }
 
+Pathfinding::PathRequest BuildPathRequest(ECS::EntityHandle entity, const NavigationAgent& agent,
+                                          const Mathematics::WorldPosition& start,
+                                          const Mathematics::WorldPosition& end, float32 currentTime)
+{
+    Pathfinding::PathRequest request;
+    request.Start = start;
+    request.End = end;
+    request.AgentRadius = agent.Radius;
+    request.AgentHeight = agent.Height;
+    request.ExcludeAgentId = NavigationAgentId(entity);
+    request.CurrentTime = currentTime;
+    request.SmoothPath = agent.SmoothPaths;
+    return request;
+}
+
 StatusReason ClassifyFailedSolve(const Pathfinding::INavigationMap& map, const Pathfinding::PathRequest& request)
 {
     // The reach across within which a solve itself finds the walkable ground under its two ends.
@@ -326,6 +384,17 @@ StatusReason ClassifyFailedSolve(const Pathfinding::INavigationMap& map, const P
     return StatusReason::NoRoute;
 }
 
+void ReleasePath(NavigationAgentState& state)
+{
+    const Pathfinding::PathHandle path{state.PathIndex, state.PathGeneration};
+    auto* navWorld = NavigationService::TryGet();
+    if (!navWorld || !path.IsValid())
+        return;
+    navWorld->GetPathBuffer().FreePath(path);
+    state.PathIndex = 0;
+    state.PathGeneration = 0;
+}
+
 void ReportRequestReason(ECS::EntityHandle agent, NavigationAgentState& state, StatusReason reason)
 {
     state.Reason = reason;
@@ -334,7 +403,8 @@ void ReportRequestReason(ECS::EntityHandle agent, NavigationAgentState& state, S
         state.LoggedReason = StatusReason::None;
         return;
     }
-    LogOnce(agent, state, reason, ReasonText(reason, state));
+    if (state.LoggedReason != reason)
+        LogReason(agent, state, ReasonText(reason, state));
 }
 
 } // namespace GameEngine::PathfindingECS
@@ -372,6 +442,33 @@ AgentStatus GetStatus(ECS::World& world, ECS::EntityHandle agent)
     return ReadAgentStatus(world, agent);
 }
 
+Pathfinding::NavMapHandle MakeAgentPathRequest(ECS::World& world, ECS::EntityHandle agent,
+                                               Mathematics::WorldPosition destination,
+                                               Pathfinding::PathRequest& outRequest)
+{
+    const auto* config = world.HasComponent<Components::NavigationAgent>(agent)
+                             ? world.GetComponent<Components::NavigationAgent>(agent)
+                             : nullptr;
+    const auto* state = config ? world.GetComponent<Components::NavigationAgentState>(agent) : nullptr;
+    if (!state)
+        return {};
+    const auto* placed = world.GetComponent<Components::WorldTransform>(agent);
+    const Mathematics::WorldPosition start =
+        placed ? PathfindingECS::FindStepPosition(world, agent, *state, world.GetComponent<Components::Transform>(agent),
+                                                  *placed)
+               : state->StepPosition;
+    // Time 0 reads every stamp on the map as live. The movement pass sweeps the stamps that expire at its
+    // end, so a solve sees the stamps that a solve at the navigation clock sees.
+    outRequest = PathfindingECS::BuildPathRequest(agent, *config, start, destination, 0.0f);
+
+    PathfindingECS::SurfaceResolver surfaces(world);
+    const PathfindingECS::AgentSurface surface =
+        surfaces.Resolve(config->Surface.IsValid() ? config->Surface : PathfindingECS::FindOnlyNavigationSurface(world));
+    if (!surface.Surface || !PathfindingECS::ServesABake(*surface.Surface, surface.Map))
+        return {};
+    return surface.Map;
+}
+
 AgentStatus ReadAgentStatus(const ECS::World& world, ECS::EntityHandle agent)
 {
     const auto* state = world.HasComponent<Components::NavigationAgent>(agent)
@@ -392,6 +489,12 @@ AgentStatus ReadAgentStatus(const ECS::World& world, ECS::EntityHandle agent)
         status.State = state->HasDestination ? AgentState::Walking : AgentState::Arrived;
         break;
     case Pathfinding::PathStatus::Failed: status.State = AgentState::Failed; break;
+    }
+    // A walker whose way a body closes for good waits for it (NavigationAgentState::WaitFor).
+    if (status.State == AgentState::Walking && state->WaitFor != 0)
+    {
+        status.State = AgentState::Waiting;
+        status.Reason = StatusReason::BlockedByAgent;
     }
     return status;
 }

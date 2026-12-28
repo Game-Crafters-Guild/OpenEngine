@@ -1,9 +1,11 @@
 #include <gtest/gtest.h>
 
 #include "ScriptEditor/SourceLocation.h"
+#include "Types/PathUtils.h"
 
 #include <filesystem>
 #include <optional>
+#include <string>
 
 using GameEngine::Editor::FindSourceLocationInLogLine;
 using GameEngine::Editor::SourceLocation;
@@ -72,4 +74,19 @@ TEST(SourceLocationTests, LineWithoutCSharpFileNamesNothing)
 {
     EXPECT_FALSE(FindSourceLocationInLogLine("Loaded scene in 12 ms").has_value());
     EXPECT_FALSE(FindSourceLocationInLogLine("").has_value());
+}
+
+// A log line is UTF-8, which is not the code page of Windows.
+TEST(SourceLocationTests, ThePathKeepsItsLetters)
+{
+    const std::string file = "C:/Users/J\xC3\xBCrgen/\xE5\x89\xA3/Door.cs";
+    const std::optional<SourceLocation> location = FindSourceLocationInLogLine(file + "(7,19): error CS0103");
+    ASSERT_TRUE(location.has_value());
+    EXPECT_EQ(GameEngine::PathToUtf8(location->Path), file);
+    EXPECT_EQ(location->Line, 7u);
+}
+
+TEST(SourceLocationTests, APathThatIsNotUtf8NamesNoFile)
+{
+    EXPECT_FALSE(FindSourceLocationInLogLine("C:/Users/J\xFCrgen/Door.cs(7,19): error CS0103").has_value());
 }

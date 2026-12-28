@@ -30,14 +30,12 @@ namespace GameEngine
 
 class EditorDebugServer;
 
-// Serves start_frame_recording and stop_frame_recording. A recording reads back frames of
-// the Scene View or the window and writes them as numbered PNG or raw files with frames.csv.
-// While a recording captures, the editor presents at twice the recording's frame rate.
-// While no recording runs, no render callback is queued and no frame pays for it.
-class FrameSequenceRecorder : public std::enable_shared_from_this<FrameSequenceRecorder>
+// The primary window declares readbacks. The application ends each tick even if no window rendered.
+// A fixed recording takes each application tick. A wall-clock recording samples by elapsed time.
+class FrameSequenceRecorder
 {
   public:
-    static void RegisterHandlers(EditorDebugServer& server, EditorApplication& app);
+    static void RegisterHandlers(EditorDebugServer& server, EditorApplication& app, bool uiReplay);
 
     FrameSequenceRecorder(EditorDebugServer& server, EditorApplication& app) : m_Server(server), m_App(app) {}
 
@@ -69,15 +67,18 @@ class FrameSequenceRecorder : public std::enable_shared_from_this<FrameSequenceR
 
     nlohmann::json Start(const nlohmann::json& params);
     nlohmann::json Stop(const std::string& requestId);
-    void QueueRenderPhase();
-    void OnRenderPhase();
-    void CaptureThisFrame();
+    bool MovieCapturing() const;
+    void ReleaseFixedStep();
+    uint64_t SimulationStep() const;
     std::optional<RecordedTexture> FindRecordedTexture(EditorApplication::EditorWindowContext& window,
                                                        Rendering::RenderGraph::RGFrame& frame) const;
+    bool WantsFrame() const;
+    void OnFrame(bool primaryRendered);
+    void CaptureThisFrame();
     void PollReadbacks();
     void PollEncodes();
+    bool WaitForBacklog(std::chrono::steady_clock::time_point deadline);
     void SubmitEncode(const PendingReadback& pending, Rendering::ViewReadbackResult&& readback);
-    bool PollStop(nlohmann::json& outResult);
     void Finish();
     double MsSinceStart() const;
 
@@ -93,10 +94,13 @@ class FrameSequenceRecorder : public std::enable_shared_from_this<FrameSequenceR
     std::chrono::steady_clock::time_point m_StartTime;
     std::vector<PendingReadback> m_Readbacks;
     std::vector<PendingEncode> m_Encodes;
-    // The reply of the last recording that finished, until a stop request takes it.
-    std::optional<nlohmann::json> m_FinishedReply;
+    // A pending stop keeps only its own reply, even when a new recording starts.
+    std::shared_ptr<nlohmann::json> m_Reply;
     uint32_t m_RecordingSequence = 0;
-    bool m_RenderPhaseQueued = false;
+    bool m_StopRequested = false;
+    bool m_UiReplay = false;
+    bool m_HoldAnimation = false;
+    std::optional<uint64_t> m_StepOrigin;
 };
 
 } // namespace GameEngine

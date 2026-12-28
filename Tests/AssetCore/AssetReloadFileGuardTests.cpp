@@ -23,7 +23,7 @@ class TextAsset : public Asset
 
     bool Load() override
     {
-        std::ifstream file(GetPath(), std::ios::binary);
+        std::ifstream file(GetPath().OnDisk(), std::ios::binary);
         if (!file)
         {
             SetState(AssetState::Failed);

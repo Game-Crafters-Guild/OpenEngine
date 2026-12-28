@@ -8,6 +8,7 @@
 
 #include "CompileServerTestHost.h"
 #include "Core/ApplicationPaths.h"
+#include "Engine/Build/CancellableShellProcess.h"
 #include "Engine/Build/DotnetHost.h"
 #include "EngineLogCapture.h" // Engine/Tests
 #include "JobSystem/WorkStealingThreadPool.h"
@@ -21,12 +22,12 @@
 #include "Scripting/PathResolver.h"
 #include "Scripting/ScriptManager.h"
 #include "TestTempDir.h"
+#include "Types/PathUtils.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <set>
@@ -141,6 +142,30 @@ TEST(PackageCompileRequest, JsonCarriesTheScriptSurfaceList)
     EXPECT_EQ(request.at("ScriptSurface").get<std::vector<std::string>>(), expected);
 }
 
+TEST(CompileErrorText, AnErrorNamesItsSourceFileAsTheProjectDoes)
+{
+    const fs::path project = fs::temp_directory_path() / "GE_CompileErrorText";
+    const fs::path packageSource = fs::temp_directory_path() / "GE_CompileErrorPackage" / "Runtime" / "Sea.cs";
+    const auto error = [](const fs::path& file, const std::string& code, const std::string& message)
+    {
+        CompileServerDiagnostic diagnostic;
+        diagnostic.Code = code;
+        diagnostic.FileUtf8 = PathToUtf8(file);
+        diagnostic.Line = 7;
+        diagnostic.Column = 3;
+        diagnostic.MessageUtf8 = message;
+        return diagnostic;
+    };
+
+    EXPECT_EQ(DescribeCompileError(error(project / "Assets" / "Scripts" / "Ball.cs", "CS1002", "; expected"), project),
+              "Assets/Scripts/Ball.cs(7,3): error CS1002: ; expected");
+    EXPECT_EQ(DescribeCompileError(error(packageSource, "CS0246", "The type 'Tide' could not be found"), project),
+              PathToUtf8(packageSource) + "(7,3): error CS0246: The type 'Tide' could not be found");
+    // The server names the project folder in an error that has no source file.
+    EXPECT_EQ(DescribeCompileError(error(project, "GE0002", "No source file could be read"), project),
+              "error GE0002: No source file could be read");
+}
+
 // A package module's project references the script surface list and nothing else ABI-named: a
 // file an earlier build staged beside the engine is never referenced.
 TEST(PackageModuleCsproj, ReferencesOnlyTheScriptSurfaceList)
@@ -176,6 +201,10 @@ TEST(PackageModuleCsproj, RuntimeModuleShape)
     EXPECT_NE(xml.find("<AllowUnsafeBlocks>true</AllowUnsafeBlocks>"), std::string::npos) << xml;
     EXPECT_NE(xml.find("<ImplicitUsings>enable</ImplicitUsings>"), std::string::npos) << xml;
     EXPECT_NE(xml.find("<Nullable>enable</Nullable>"), std::string::npos) << xml;
+    // A source generator that threw or did not load fails the build, as it fails the live compile.
+    EXPECT_NE(xml.find("<WarningsAsErrors>$(WarningsAsErrors);CS8032;CS8034;CS8784;CS8785</WarningsAsErrors>"),
+              std::string::npos)
+        << xml;
     EXPECT_NE(xml.find("<DefineConstants>$(DefineConstants);WATER_CORE;OCEAN_PACK</DefineConstants>"),
               std::string::npos)
         << xml;
@@ -202,6 +231,42 @@ TEST(PackageModuleCsproj, EditorKindReferencesEditorAssembly)
         packageRoot / "engine", {});
     EXPECT_NE(xml.find("<AssemblyName>OceanPack.Editor</AssemblyName>"), std::string::npos) << xml;
     EXPECT_NE(xml.find("GameEngine.Editor.dll"), std::string::npos) << xml;
+}
+
+// The folder name holds a Greek and a Hebrew letter, which no ANSI code page holds together. The request names
+// its paths as UTF-8 text, which the compile server reads.
+TEST(PackageCompileRequest, PathsWithLettersOutsideTheCodePageAreUtf8)
+{
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("ge_pkgcs_req_utf8"));
+    const fs::path root = workspace.Path() / PathFromUtf8("\xCE\xA9\xD7\x90");
+    const fs::path source = root / "src" / "Ocean.cs";
+    WriteFileAt(source, "public class Ocean {}\n");
+
+    CompileServerRequestDesc desc;
+    desc.ProjectRoot = root / "proj";
+    desc.SourceRoots = {root / "src"};
+    desc.References = {root / "Packages" / "WaterCore.dll"};
+
+    const nlohmann::json request = nlohmann::json::parse(BuildCompileServerRequestJson(desc));
+    EXPECT_EQ(request.at("ProjectRoot").get<std::string>(), PathToUtf8(desc.ProjectRoot));
+    EXPECT_EQ(request.at("References").get<std::vector<std::string>>(),
+              std::vector<std::string>{PathToUtf8(desc.References.front())});
+    EXPECT_EQ(request.at("AllFiles").get<std::vector<std::string>>(), std::vector<std::string>{PathToUtf8(source)});
+}
+
+// A package module of a project in such a folder: its output folder and its dependency references are UTF-8.
+TEST(PackageModuleCsproj, AnOutputFolderWithLettersOutsideTheCodePageIsUtf8)
+{
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("ge_pkgcs_csproj_utf8"));
+    const fs::path packageRoot = workspace.Path() / PathFromUtf8("\xCE\xA9\xD7\x90");
+    const PackageCodeModule module = MakeCsModule(packageRoot);
+    const fs::path outDir = packageRoot / "ScriptAssemblies" / "Packages";
+    const std::vector<fs::path> deps = {outDir / "WaterCore.dll"};
+
+    const std::string xml = GeneratePackageModuleCsprojXml(module, packageRoot / ".Cache" / "ScriptProjects", outDir,
+                                                           packageRoot / "engine", deps);
+    EXPECT_NE(xml.find("<OutputPath>" + PathToUtf8(outDir) + "/</OutputPath>"), std::string::npos) << xml;
+    EXPECT_NE(xml.find("<HintPath>" + PathToUtf8(deps.front()) + "</HintPath>"), std::string::npos) << xml;
 }
 
 // ---------------------------------------------------------------------------
@@ -477,13 +542,10 @@ TEST(PackageCompileE2E, GeneratedCsprojAndServerCompileTheSameModule)
     const fs::path msbuildOut = packageRoot / "msbuild_out";
     const fs::path csproj = projectDir / "ParityPack.csproj";
     WriteFileAt(csproj, GeneratePackageModuleCsprojXml(module, projectDir, msbuildOut, exeDir, {}));
-    const fs::path buildLog = packageRoot / "build.log";
-    const std::string command = "\"\"" + DotnetHostCommand() + "\" build \"" + csproj.string() +
-                                "\" -c Debug -nologo -v q > \"" + buildLog.string() + "\" 2>&1\"";
-    const int exitCode = std::system(command.c_str());
-    std::ifstream logStream(buildLog);
-    const std::string log((std::istreambuf_iterator<char>(logStream)), std::istreambuf_iterator<char>());
-    ASSERT_EQ(exitCode, 0) << log;
+    const ShellProcessResult buildResult = RunProcessCaptured(
+        DotnetHostCommand(), {"build", PathToNativeUtf8(csproj), "-c", "Debug", "-nologo", "-v", "q"});
+    const std::string& log = buildResult.output;
+    ASSERT_EQ(buildResult.exitCode, 0) << log;
     EXPECT_NE(log.find("CS8602"), std::string::npos) << log;
     const std::vector<char> msbuildAssembly = ReadBytes(msbuildOut / "ParityPack.dll");
     ASSERT_FALSE(msbuildAssembly.empty());

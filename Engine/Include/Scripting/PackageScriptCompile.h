@@ -19,6 +19,8 @@
 namespace GameEngine
 {
 
+struct CompileServerDiagnostic;
+
 // One compile-server request. SourceRoots are enumerated recursively for .cs
 // files with the same filters the server applies (obj/bin/ScriptAssemblies
 // trees, MSBuild-generated sources).
@@ -47,6 +49,11 @@ std::string BuildCompileServerRequestJson(const CompileServerRequestDesc& desc);
 // ScriptingPaths::kScriptSurfaceAssemblyFileNames, which the server references from EngineBinDir.
 // The engine owns the list; the server holds none of its own.
 std::string ScriptSurfaceRequestField();
+
+// One error of a compile-server response as a line: "Assets/Scripts/Ball.cs(12,5): error CS1002: ; expected".
+// A source file inside `projectRoot` is named relative to it, any other one by its full path. An error that has no
+// source file starts with "error".
+std::string DescribeCompileError(const CompileServerDiagnostic& error, const std::filesystem::path& projectRoot);
 
 // Generated SDK-style csproj for one package C# module: AssemblyName from the
 // deterministic package mapping, sources globbed from the module root

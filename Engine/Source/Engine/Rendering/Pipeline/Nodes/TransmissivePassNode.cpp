@@ -1,10 +1,12 @@
 #include "Engine/Rendering/Pipeline/Nodes/TransmissivePassNode.h"
 
 #include "Engine/Rendering/Pipeline/ForwardFogKeywords.h"
+#include "Engine/Rendering/Pipeline/Nodes/DepthResolveNode.h" // ResolveSceneDepth
 #include "Engine/Rendering/Pipeline/Nodes/WorldRenderNode.h" // ParseWorldPassKeywords
 #include "Engine/Rendering/Pipeline/PipelineResourceNames.h"
 #include "Engine/Rendering/Pipeline/ReflectionsProvider.h"
 #include "Engine/Rendering/Pipeline/RenderPipeline.h"
+#include "Engine/Rendering/Pipeline/TemporalReactiveMask.h"
 #include "Engine/Rendering/RenderServices.h"
 
 #include "Logger/Logger.h"
@@ -74,6 +76,12 @@ void TransmissivePassNode::DeclareForView(ViewDeclare& d)
     if (!hasGlass && !hasLateForward)
         return;
 
+    // A node that names an "output" draws its glass into it, and before its late transparents: smoke
+    // in front of a window is drawn over the window.
+    const bool glassIntoOutput = !m_LateOutputRef.empty();
+    if (hasGlass && glassIntoOutput)
+        DeclareGlass(d);
+
     // Transparent contributors such as smoke and ocean spray render after the
     // Ocean node. Keeping them out of World prevents refraction scene-grabs from
     // treating foreground particles as background. They composite into the
@@ -93,7 +101,9 @@ void TransmissivePassNode::DeclareForView(ViewDeclare& d)
         if (clouds != Rendering::MaterialKeyword::None)
             lateTargets.VolumetricClouds = d.ResolveTexture(m_CloudsRef);
         lateTargets.Resolve = {};
-        lateTargets.DepthResolved = d.ResolveTexture(Names::View::DepthResolved);
+        // The soft fade reads ge_sceneDepth: the copy taken after the world and the sea where a node published
+        // one this frame, so a particle fades into the water that it is depth-tested against.
+        lateTargets.DepthResolved = ResolveSceneDepth(d);
         lateTargets.ResolveFromPipeline = false;
         // The view depth is attached when it matches the colour's sample count and extent: a
         // multisampled depth beside a 1-sample colour makes DeriveFormatKey report the whole
@@ -146,7 +156,8 @@ void TransmissivePassNode::DeclareForView(ViewDeclare& d)
         // after its composite (the volume is published then).
         const Rendering::MaterialKeyword lateKeywords =
             (m_PassKeywords & kLateTransparentKeywords) | HeightFogPassKeyword(d) | VolumetricFogPassKeyword(d) |
-            clouds | DecideViewSkyLightKeyword(d.Services, d.View, m_PassKeywords & kLateTransparentKeywords);
+            clouds | DecideViewSkyLightKeyword(d.Services, d.View, m_PassKeywords & kLateTransparentKeywords) |
+            ContributeReactiveMaskTarget(d, lateTargets);
         // Read-only: these contributors test depth and never own it. The producer is
         // registered writesDepth=false (RenderExtractionSystem), and a ReadWrite attach would
         // declare a depth WRITE the graph would then order every later depth reader against.
@@ -156,32 +167,84 @@ void TransmissivePassNode::DeclareForView(ViewDeclare& d)
             Rendering::RenderGraph::RGDepthAccess::ReadOnly);
     }
 
-    if (!hasGlass)
-        return;
+    if (hasGlass && !glassIntoOutput)
+        DeclareGlass(d);
+}
 
-    // Composite over the LIT opaque scene the world node published (the resolved single-sample
-    // colour). The shared SceneColor id orders this write after the world pass and before
-    // VolumetricFog; the grab (which reads the same colour) is declared between them below.
-    const auto effectiveColor = d.ResolveTexture(Names::View::EffectiveColor);
+Rendering::MaterialKeyword TransmissivePassNode::GlassKeywords(RenderServices& services,
+                                                               const Rendering::ViewDesc& view,
+                                                               Rendering::MaterialKeyword inputs, bool grabReady) const
+{
+    return m_PassKeywords | inputs | DecideViewSkyLightKeyword(services, view, m_PassKeywords) |
+           (grabReady ? Rendering::MaterialKeyword::SceneColorGrab : Rendering::MaterialKeyword::None);
+}
+
+bool TransmissivePassNode::GlassTakesClouds(const PostProcessSettings& settings) const
+{
+    return !m_LateOutputRef.empty() && !m_CloudsRef.empty() && settings.IsVolumetricCloudsActive();
+}
+
+void TransmissivePassNode::RequestPipelinesAhead(const ViewPipelinesAhead& ahead)
+{
+    if (!m_DrawsGlass || !ahead.View.worldPaused)
+        return;
+    // The targets of DeclareGlass: the single-sample color, and the view's depth at the color's sample count.
+    const std::optional<PipelineFormatKey> color =
+        ahead.SingleColorTargetKey(m_LateOutputRef.empty() ? std::string_view(Names::View::Resolve) : m_LateOutputRef);
+    const std::optional<PipelineFormatKey> world = ahead.WorldColorTargetsKey();
+    if (!color || !world)
+        return;
+    std::array<RenderGraph::RGAttachmentKeyInput, 2> targets{};
+    uint32_t count = 0;
+    targets[count++] = {0u, false, color->ColorFormats[0], color->RasterizationSamples};
+    if (world->DepthFormat != TextureFormat{} && ahead.DepthSampleCount() == color->RasterizationSamples)
+        targets[count++] = {0u, true, world->DepthFormat, color->RasterizationSamples};
+
+    const PostProcessSettings& settings =
+        ahead.Services.GetEffectivePostProcessSettings(ahead.View.id, ahead.View.worldId);
+    MaterialKeyword inputs = HeightFogKeyword(settings, ahead.PublishesBuffer(Names::Res::HeightFogParams));
+    // The graph names the fog buffer for each view. The fog node writes it only in a view that draws the fog.
+    const bool hasLocalFog =
+        !ahead.Services.GetEffectiveVolumetricFogVolumes(ahead.View.id, ahead.View.worldId).empty();
+    if (DrawsVolumetricFog(settings, hasLocalFog) && ahead.PublishesBuffer(Names::Res::VolumetricFogParams))
+        inputs |= MaterialKeyword::VolumetricFog;
+    if (GlassTakesClouds(settings) && ahead.PublishesTexture(m_CloudsRef))
+        inputs |= MaterialKeyword::VolumetricClouds;
+    ahead.Services.Views().PerView(ahead.View.id).TransmissivePassKey = {
+        RenderGraph::DeriveFormatKey(targets.data(), count, TextureFormat{}),
+        GlassKeywords(ahead.Services, ahead.View, inputs, /*grabReady=*/true)};
+}
+
+void TransmissivePassNode::DeclareGlass(ViewDeclare& d)
+{
+    // Composite over the lit color: View.EffectiveColor for a node with no "output" (before the volumetric fog),
+    // or the named output (after the clouds and the volumetric fog composite, so they are in the grab and not on
+    // the glass).
+    const auto effectiveColor =
+        m_LateOutputRef.empty() ? d.ResolveTexture(Names::View::EffectiveColor) : d.ResolveTexture(m_LateOutputRef);
     if (!effectiveColor.IsValid())
         return;
 
-    // Grab the lit opaque colour before the glass draws: the grab reads View.EffectiveColor after the world pass,
-    // and the glass pass writes it after the grab. When the grab declines (SceneColorGrab::DeclareForView), the
-    // glass compiles without the SceneColorGrab keyword and refracts the environment cube.
+    // The grab copies the color that the glass composites over before the glass draws. When it declines
+    // (SceneColorGrab::DeclareForView), the glass refracts the environment cube.
     const Rendering::RenderGraph::RGTexture grab =
         d.Services.GetOrCreateTransmissionSceneGrab().DeclareForView(d, effectiveColor);
     const bool grabReady = grab.IsValid();
 
     // The glass's own radiance takes the fog by its own distance; the grab already carries the fog of
     // what is behind it (forward_fog.glsl).
-    Rendering::MaterialKeyword keywords = m_PassKeywords | HeightFogPassKeyword(d) | VolumetricFogPassKeyword(d) |
-                                          DecideViewSkyLightKeyword(d.Services, d.View, m_PassKeywords);
-    if (grabReady)
-        keywords |= Rendering::MaterialKeyword::SceneColorGrab;
+    // Glass beyond the clouds stands behind them: it keeps the pixel as loaded by the share the clouds hide.
+    const Rendering::RenderGraph::RGTexture clouds =
+        GlassTakesClouds(d.Services.GetEffectivePostProcessSettings(d.View.id, d.View.worldId))
+            ? d.ResolveTexture(m_CloudsRef)
+            : Rendering::RenderGraph::RGTexture{};
+    Rendering::MaterialKeyword inputs = HeightFogPassKeyword(d) | VolumetricFogPassKeyword(d);
+    if (clouds.IsValid())
+        inputs |= Rendering::MaterialKeyword::VolumetricClouds;
+    Rendering::MaterialKeyword keywords = GlassKeywords(d.Services, d.View, inputs, grabReady);
 
     // Composite into the RESOLVED single-sample colour, depth-tested against the opaque depth that
-    // produced it. The attach is read-only (AddWorldPassImpl forces it for this scope), which is
+    // produced it. The attach is read-only (AddWorldPassForView forces it for this scope), which is
     // also what suppresses depth writes: the recorder issues vkCmdSetDepthWriteEnable(VK_FALSE) on
     // a read-only pass, so the material's own depthWriteEnable cannot leak a write. Glass must not
     // write depth — it is peeled from the prepass, and a write would occlude the transmissive
@@ -197,6 +260,7 @@ void TransmissivePassNode::DeclareForView(ViewDeclare& d)
     t.DepthResolved = d.ResolveTexture(Names::View::DepthResolved);
     t.SkyBackdrop = d.ResolveTexture(Names::Res::SkyBackdrop);
     t.VolumetricFog = d.ResolveTexture(Names::Res::VolumetricFog);
+    t.VolumetricClouds = clouds;
     if (d.ViewDepth.IsValid())
     {
         const auto& colorDesc = d.Frame.Graph().ResourceDesc(effectiveColor.Id);
@@ -205,13 +269,14 @@ void TransmissivePassNode::DeclareForView(ViewDeclare& d)
             depthDesc.Width == colorDesc.Width && depthDesc.Height == colorDesc.Height)
             t.Depth = d.ViewDepth;
     }
-    // Frame-scoped grab id: the pass declares the Read(Sampled) that orders the
-    // grab copy before this draw (the contract in SceneColorGrab.h). The glass also takes
-    // the screen-space reflection slices, so the reflections leave its pixels alone.
+    // Frame-scoped grab id: the pass declares the Read(Sampled) that orders the grab copy before this draw
+    // (the contract in SceneColorGrab.h). Glass drawn before the reflections also takes their slices, so they
+    // leave its pixels alone; the reflections have run before a node that names an "output".
     if (grabReady)
     {
         t.SceneGrab = grab;
-        keywords |= ReflectionsProvider::ContributeTransmissivePassTargets(d, t);
+        if (m_LateOutputRef.empty())
+            keywords |= ReflectionsProvider::ContributeTransmissivePassTargets(d, t);
     }
     d.Services.AddWorldPassForView(
         d.Frame, d.View.id, t, keywords,
@@ -244,7 +309,7 @@ Rendering::RenderGraph::RGTexture TransmissivePassNode::DeclareLateDepthCopy(
     const RenderGraph::RGTexture copy = d.Frame.CreateTexture(d.PassName("LateTransparentDepth").c_str(), desc);
     if (!copy.IsValid())
         return {};
-    m_LateDepthCopy.Declare(d.Frame, source, copy, colorDesc.Width, colorDesc.Height,
+    m_LateDepthCopy.Declare(d.Services.Textures(), d.Frame, source, copy, colorDesc.Width, colorDesc.Height,
                             d.PassName("LateTransparentDepthCopy"));
     return copy;
 }

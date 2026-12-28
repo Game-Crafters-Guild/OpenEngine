@@ -70,15 +70,7 @@ float SampleGodRayShadow(vec3 posWS, float linearDepth)
         return 1.0;
 
     numCascades = clamp(numCascades, 1, 4);
-    int cascadeIdx = numCascades - 1;
-    for (int i = 0; i < numCascades; ++i)
-    {
-        if (linearDepth < ge_shadowSplits[i])
-        {
-            cascadeIdx = i;
-            break;
-        }
-    }
+    int cascadeIdx = GE_ShadowCascadeAtDepth(linearDepth, ge_shadowSplits, numCascades);
 
     if (cascadeIdx < numCascades - 1)
     {

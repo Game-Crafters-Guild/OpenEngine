@@ -57,6 +57,30 @@ namespace GameEngine.ManagedInteropTests
             int resultVal = HotReloadHelper.TryInvoke(token);
             Assert.That(resultVal, Is.EqualTo(7));
         }
+
+        /// <summary>
+        /// The tokens of a preloaded assembly call its exports after the swap; a void export gives 0. A method that
+        /// nothing can call, here one of an open generic type, fails at the query.
+        /// </summary>
+        [Test]
+        public void Token_AfterPreloadAndSwap_CallsVoidAndIntExports()
+        {
+            EnsureHrmLoaded();
+            var (assembly, _) = ScriptCompileHelper.CompileCustomSources(@"
+public static class Counter { static int s_Calls; public static void Add() { ++s_Calls; } public static int Calls() => s_Calls; }
+public static class Open<T> { public static int Count() => 1; }");
+            Assert.That(HotReloadManager.PreloadAssemblyContext(assembly, null), Is.EqualTo(0));
+            Assert.That(HotReloadManager.SwapPreloadedContext(), Is.EqualTo(0));
+
+            Assert.That(HotReloadHelper.TryQuery("Counter.Add", out ulong add), Is.EqualTo(0));
+            Assert.That(HotReloadHelper.TryQuery("Calls", out ulong calls), Is.EqualTo(0));
+            Assert.That(HotReloadHelper.TryInvoke(add), Is.EqualTo(0));
+            Assert.That(HotReloadHelper.TryInvoke(add), Is.EqualTo(0));
+            Assert.That(HotReloadHelper.TryInvoke(calls), Is.EqualTo(2));
+
+            Assert.That(HotReloadHelper.TryQuery("Open`1.Count", out ulong open), Is.LessThan(0));
+            Assert.That(open, Is.EqualTo(0UL));
+        }
     }
 }
 

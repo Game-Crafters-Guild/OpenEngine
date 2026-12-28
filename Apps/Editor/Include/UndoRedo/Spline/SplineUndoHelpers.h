@@ -52,8 +52,9 @@ inline bool EncodeSplineConfig(const GameEngine::Spline::SplineData* src,
     return true;
 }
 
-inline bool DecodeSplineConfig(const UndoRedoService::SnapshotTarget::Snapshot& in,
-                               GameEngine::Spline::SplineData& outDst)
+// Gives `out` the type, the loop and the points of a snapshot. False when `in` is no snapshot of EncodeSplineConfig;
+// `out` then stays as it is.
+inline bool DecodeSplineConfig(const UndoRedoService::SnapshotTarget::Snapshot& in, GameEngine::Spline::SplineData& out)
 {
     if (in.size() < 12u)
         return false;
@@ -73,18 +74,32 @@ inline bool DecodeSplineConfig(const UndoRedoService::SnapshotTarget::Snapshot& 
 
     uint8_t typeByte = 0;
     std::memcpy(&typeByte, in.data() + 8, 1);
+    if (typeByte > static_cast<uint8_t>(GameEngine::Spline::SplineType::Linear))
+        return false;
     uint8_t closedByte = 0;
     std::memcpy(&closedByte, in.data() + 9, 1);
 
-    outDst = {};
-    outDst.Type = static_cast<GameEngine::Spline::SplineType>(typeByte);
-    outDst.Closed = closedByte != 0;
-    outDst.Points.resize(count);
+    out.Type = static_cast<GameEngine::Spline::SplineType>(typeByte);
+    out.Closed = closedByte != 0;
+    out.Points.resize(count);
     if (count > 0u)
     {
-        std::memcpy(outDst.Points.data(), in.data() + 12,
+        std::memcpy(out.Points.data(), in.data() + 12,
                     sizeof(GameEngine::Spline::SplineControlPoint) * static_cast<size_t>(count));
     }
+    return true;
+}
+
+// Puts the points of a snapshot back in the live spline. Its version goes on and never starts
+// again: every reader compares it with the last version that it read.
+inline bool RestoreSplineConfig(SplineECS::SplineService* service, SplineECS::SplineHandle handle,
+                                const UndoRedoService::SnapshotTarget::Snapshot& in)
+{
+    GameEngine::Spline::SplineData* data = service ? service->GetSplineData(handle) : nullptr;
+    if (!data || !DecodeSplineConfig(in, *data))
+        return false;
+    data->MarkDirty();
+    service->RebuildCache(handle);
     return true;
 }
 
@@ -120,17 +135,7 @@ inline bool CaptureSplineEdit(const SplineEditTarget& target, UndoRedoService::S
 
 inline bool ApplySplineEdit(const SplineEditTarget& target, const UndoRedoService::SnapshotTarget::Snapshot& snap)
 {
-    GameEngine::Spline::SplineData restored{};
-    if (!DecodeSplineConfig(snap, restored))
-        return false;
-    const auto currentHandle = ResolveSplineUndoHandle(target.World, target.Entity, target.Handle);
-    auto* data = target.Service ? target.Service->GetSplineData(currentHandle) : nullptr;
-    if (!data)
-        return false;
-    *data = std::move(restored);
-    data->MarkDirty();
-    target.Service->RebuildCache(currentHandle);
-    return true;
+    return RestoreSplineConfig(target.Service, ResolveSplineUndoHandle(target.World, target.Entity, target.Handle), snap);
 }
 
 inline void NotifySplineEdit(const SplineEditTarget& target, EditorChangeNotifications::ChangeKind kind)

@@ -5,7 +5,7 @@ sidebar:
   order: 1
 ---
 
-How a game reads the keyboard, the mouse, gamepads, and pointer lock, and how the editor and the Player deliver that input to it. Every API item shows its C++ and its C# form: pick a language on any code view and the whole site follows. Input actions and bindings from C# are covered in [Play mode, input and ECS](../scripting/play-mode-input-ecs.mdx).
+How a game reads the keyboard, the mouse, gamepads, and pointer lock, and how the editor and the Player deliver that input to it. Every API item shows its C++ and its C# form: pick a language on any code view and the whole site follows. Input actions and bindings are covered in C# in [Play mode, input and ECS](../scripting/play-mode-input-ecs.mdx). Each call of the C# class `Input` is a function with the same name and the same arguments in the C++ namespace `Input::Script`.
 
 ## How input reaches a game
 
@@ -14,18 +14,22 @@ How a game reads the keyboard, the mouse, gamepads, and pointer lock, and how th
 - **The game's input system.** The game reads one `Input::InputSystem`, which receives the raw events (keys, characters, mouse moves and buttons, the wheel, gamepads, and focus) and keeps the state a game polls. Reading a key or button claims it for the game, so in the editor it does not also fire an editor shortcut during play.
 - **Per-frame state.** The input system takes a snapshot once a frame, before game systems run. "Pressed this frame", "released this frame", and the mouse delta describe the events delivered before that snapshot. They read the same however late in the frame the game reads them.
 
-## Getting the input system
+## Calling the input system
+
+Read the input in `OnUpdate`. A frame can have no fixed step or several, so `OnFixedUpdate` can miss a press or see it twice: [where to read input](../scripting/time-and-the-simulation-clock.mdx#the-order-in-a-frame-and-where-to-read-input) shows how to keep a press for the next step.
 
 :::::tabs
 ::::tab[C++]
 
-```cpp title="Core/Engine.h, Input/InputSystem.h, Input/KeyCodes.h"
-#include "Core/Engine.h"
-#include "Input/InputSystem.h"
-#include "Input/KeyCodes.h"
+```cpp title="Input/InputScriptApi.h"
+#include <Input/InputScriptApi.h>
 
-// The game's Input::InputSystem. Key and button codes are in Input/KeyCodes.h.
-auto* input = GameEngine::EngineCore::GetInstance().GetRuntimeInput();
+using namespace GameEngine;
+
+// Functions in Input::Script: each call returns its answer. Keys and buttons are the
+// Input::Key and Input::MouseButton enums. With no input system running, as in a test,
+// a query answers false (or zero) and a request does nothing.
+const bool down = Input::Script::IsKeyDown(Input::Key::W);
 ```
 
 ::::
@@ -47,22 +51,24 @@ bool down = Input.IsKeyDown(Key.W);
 
 Three questions per key or button: is it down, was it pressed this frame, and was it released this frame. The "this frame" pair reports a press and release that complete inside one frame, which an is-down poll loses.
 
+A key is a place on the keyboard: `Key.W` is the key above S on every layout, also where it prints another letter, so W, A, S and D stay together. A binding that requires Control without Alt, or Super, is the exception: it is the letter that the keyboard prints. Bind a shortcut such as Control+Z that way, and do not poll its keys. For a move with Control held, such as a slow walk, bind W without a modifier and read Control apart.
+
 :::::tabs
 ::::tab[C++]
 
-```cpp title="Input/InputSystem.h"
-bool IsKeyDown(KeyCode key) const;
-bool WasKeyPressed(KeyCode key) const;
-bool WasKeyReleased(KeyCode key) const;
-bool IsMouseButtonDown(MouseCode button) const;
-bool WasMouseButtonPressed(MouseCode button) const;
-bool WasMouseButtonReleased(MouseCode button) const;
+```cpp title="Input/InputScriptApi.h, namespace Input::Script"
+bool IsKeyDown(Key key);
+bool WasKeyPressed(Key key);
+bool WasKeyReleased(Key key);
+bool IsMouseButtonDown(MouseButton button);
+bool WasMouseButtonPressed(MouseButton button);
+bool WasMouseButtonReleased(MouseButton button);
 ```
 
 ```cpp title="Jump on space, fire while the left button is held"
-if (input->WasKeyPressed(Input::kKeyCode_Space))
+if (Input::Script::WasKeyPressed(Input::Key::Space))
     Jump();
-const bool firing = input->IsMouseButtonDown(Input::kMouseButton_Left);
+const bool firing = Input::Script::IsMouseButtonDown(Input::MouseButton::Left);
 ```
 
 ::::
@@ -98,11 +104,11 @@ The two agree only at a UI scale of 100 % on Windows and on Linux with X11. `Get
 :::::tabs
 ::::tab[C++]
 
-```cpp title="Input/InputSystem.h"
-Mathematics::Vector2 GetMousePosition() const;
-Mathematics::Vector2 GetPlaySurfaceSize() const;
-bool IsPointerInWindow() const;
-bool IsWindowFocused() const;
+```cpp title="Input/InputScriptApi.h, namespace Input::Script"
+Mathematics::Vector2 GetMousePosition();
+Mathematics::Vector2 GetPlaySurfaceSize();
+bool IsPointerInWindow();
+bool IsWindowFocused();
 ```
 
 ::::
@@ -129,8 +135,8 @@ How far the mouse moved over the last frame: the movement delivered before this 
 :::::tabs
 ::::tab[C++]
 
-```cpp title="Input/InputSystem.h"
-Mathematics::Vector2 GetMouseDelta() const;
+```cpp title="Input/InputScriptApi.h, namespace Input::Script"
+Mathematics::Vector2 GetMouseDelta();
 ```
 
 ::::
@@ -161,7 +167,7 @@ For mouse look, mouse steering, or anything else where the mouse moves the game 
 :::::tabs
 ::::tab[C++]
 
-| Call on `Input::InputSystem` | Contract |
+| Call in `Input::Script` | Contract |
 | --- | --- |
 | `LockPointer()` | Asks for the lock. The request stands until `UnlockPointer()` or the session ends. |
 | `UnlockPointer()` | Withdraws the request. |
@@ -174,8 +180,7 @@ A mouse-look system, written as a project's native script, that says "click to c
 ```cpp title="MouseLookSystem.h"
 #pragma once
 #include <GameSDK/System.h>
-#include "Core/Engine.h"
-#include "Input/InputSystem.h"
+#include <Input/InputScriptApi.h>
 
 struct MouseLookSystem : ECS::SystemBase
 {
@@ -186,18 +191,17 @@ struct MouseLookSystem : ECS::SystemBase
 
     void OnStart(ECS::World&)
     {
-        GameEngine::EngineCore::GetInstance().GetRuntimeInput()->LockPointer();
+        GameEngine::Input::Script::LockPointer();
     }
 
     void OnUpdate(ECS::World&, float)
     {
-        using GameEngine::Input::PointerLockState;
-        auto* input = GameEngine::EngineCore::GetInstance().GetRuntimeInput();
-        const PointerLockState lock = input->GetPointerLockState();
+        using namespace GameEngine::Input;
+        const PointerLockState lock = Script::GetPointerLockState();
         ShowCapturePrompt = lock == PointerLockState::Pending;
         if (lock != PointerLockState::Locked)
             return;
-        const auto delta = input->GetMouseDelta();
+        const auto delta = Script::GetMouseDelta();
         Yaw += delta.x * 0.1f;
         Pitch -= delta.y * 0.1f;
     }
@@ -249,23 +253,36 @@ public class MouseLook : GameSystem
 
 ## Gamepads
 
-`IsGamepadConnected`, `GetGamepadAxis`, and `IsGamepadButtonDown` read up to four pads (slots 0 to 3) in the Xbox layout (`GamepadCodes.h`). Out-of-range or disconnected slots return `false` or `0`. `IsGamepadButtonDown` reports whether a button is held; a press this frame comes from an action bound with `BindGamepadButton` and read through `ActionState.JustPressed`. A pad that is connected when the game starts arrives a few frames later, as a pad plugged in during play does.
+`IsGamepadConnected`, `GetGamepadAxis`, and `IsGamepadButtonDown` read up to four pads (slots 0 to 3) in the Xbox layout (`GamepadCodes.h`). Out-of-range or disconnected slots return `false` or `0`. `IsGamepadButtonDown` reports whether a button is held; for a press this frame, bind an action with `BindGamepadButton` and read the action, as the last example below does. A pad that is connected when the game starts arrives a few frames later, as a pad plugged in during play does.
 
 :::::tabs
 ::::tab[C++]
 
-```cpp title="Input/InputSystem.h"
-bool IsGamepadConnected(int gamepadIndex) const;
-float GetGamepadAxis(int gamepadIndex, GamepadAxis axis) const;
-bool IsGamepadButtonDown(int gamepadIndex, GamepadButton button) const;
+```cpp title="Input/InputScriptApi.h, namespace Input::Script"
+bool IsGamepadConnected(int gamepadIndex);
+float GetGamepadAxis(int gamepadIndex, GamepadAxis axis);
+bool IsGamepadButtonDown(int gamepadIndex, GamepadButton button);
 ```
 
 ```cpp title="Read player two's left stick and A button"
-if (input->IsGamepadConnected(1))
+if (Input::Script::IsGamepadConnected(1))
 {
-    const float moveX = input->GetGamepadAxis(1, Input::GamepadAxis::LeftX);
-    const bool jumpHeld = input->IsGamepadButtonDown(1, Input::GamepadButton::A);
+    const float moveX = Input::Script::GetGamepadAxis(1, Input::GamepadAxis::LeftX);
+    const bool jumpHeld = Input::Script::IsGamepadButtonDown(1, Input::GamepadButton::A);
 }
+```
+
+```cpp title="Jump on a press of the A button or the space bar"
+constexpr StringId kGameplay = "Gameplay"_sid;
+constexpr StringId kJump = "Game.Jump"_sid;
+
+// Once, when the game starts.
+Input::Script::RegisterAction(kGameplay, kJump, Input::ActionKind::Button);
+Input::Script::BindGamepadButton(kGameplay, kJump, Input::GamepadButton::A);
+Input::Script::BindKey(kGameplay, kJump, Input::Key::Space);
+
+// Each frame, in OnUpdate.
+const bool jumpPressed = Input::Script::GetActionState(kJump).justPressed;
 ```
 
 ::::
@@ -283,6 +300,19 @@ if (Input.IsGamepadConnected(1))
     float moveX = Input.GetGamepadAxis(1, GamepadAxis.LeftX);
     bool jumpHeld = Input.IsGamepadButtonDown(1, GamepadButton.A);
 }
+```
+
+```csharp title="Jump on a press of the A button or the space bar"
+private static readonly StringId Gameplay = StringId.Of("Gameplay");
+private static readonly StringId Jump = StringId.Of("Game.Jump");
+
+// Once, when the game starts.
+Input.RegisterAction(Gameplay, Jump, ActionKind.Button);
+Input.BindGamepadButton(Gameplay, Jump, GamepadButton.A);
+Input.BindKey(Gameplay, Jump, Key.Space);
+
+// Each frame, in OnUpdate.
+bool jumpPressed = Input.GetActionState(Jump).JustPressed;
 ```
 
 ::::
@@ -321,8 +351,8 @@ The game starts and runs in all four states. The log names the state once, at st
 :::::tabs
 ::::tab[C++]
 
-```cpp title="Input/InputSystem.h"
-GamepadRuntimeState GetGamepadRuntimeState() const;
+```cpp title="Input/InputScriptApi.h, namespace Input::Script"
+GamepadRuntimeState GetGamepadRuntimeState();
 ```
 
 ::::
@@ -343,6 +373,7 @@ On Linux, macOS, the Steam Deck and in the browser the state changes from `Start
 - Entering play brings the Game View to the front of its tab group and gives it the keyboard focus, so the game's keys do not go to the panel you used last. A closed Game View stays closed.
 - While the Game View has the keyboard focus, a key goes to the game first: to the game's UI, then to its input actions. The editor acts only on a key the game does not use. For example, <kbd>Tab</kbd> and <kbd>Shift</kbd>+<kbd>Tab</kbd> move the focus in the editor only when the game does not bind them. A click in the Game View gives it the keyboard focus again.
 - The editor keeps some keys in play: <kbd>Ctrl</kbd>+<kbd>P</kbd> (<kbd>Cmd</kbd>+<kbd>P</kbd> on macOS) stops play, <kbd>Esc</kbd> leaves fullscreen play, and the save, fullscreen, frame-all and search shortcuts reach the editor even when the game binds the same keys. The Undo, Redo and Close Tab shortcuts and <kbd>F11</kbd> also go to the editor before the game.
+- The game gets a mouse press and the wheel only while the pointer is over the Game View, or while the view holds the pointer for a press that began there. While the game has the pointer locked, it gets every press and the wheel. A click on an empty part of another panel does not fire in the game, and a scroll there does not zoom it.
 - When an editor control has the keyboard focus, a key goes to that control first. If you click a text field or a panel during play, that control takes the keys it uses.
 - Stopping play brings back the tab that was in front of the Game View before play and gives the keyboard focus back to the control that had it. If you picked another tab or moved the focus during play, your choice stays.
 - The pointer is locked while play runs unpaused, the game asks, and the Game View's window has focus. An editor started with `--refuse-pointer-lock` never locks it (see [Targeting your own editor](../getting-started/mcp-setup.mdx#targeting-your-own-editor-multi-session-machines)).

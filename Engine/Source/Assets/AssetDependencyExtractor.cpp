@@ -205,8 +205,10 @@ void AssetDependencyExtractor::ResolveDependencyPathsToGuids(AssetDependencyInfo
             // root alone: an asset in another mount names its neighbours by path.
             if (!assetRoot.empty())
                 abs = registry.ResolveRelativeAssetPath(abs);
+            else if (AssetPathSyntax::WarnIfColonAfterPrefix(abs))
+                continue;
             else
-                abs = (metadata.Path.parent_path() / abs).lexically_normal();
+                abs = (metadata.Path.OnDisk().parent_path() / abs).lexically_normal();
         }
 
         std::error_code existsEc;
@@ -254,7 +256,7 @@ std::vector<std::string> AssetDependencyExtractor::ExtractPathReferences(const s
     std::vector<std::string> paths;
 
     static const std::vector<std::regex> pathPatterns = {
-        std::regex(R"(["']([^"']*\.(png|jpg|jpeg|bmp|tga|dds|hdr))["'])", std::regex_constants::icase),
+        std::regex(R"(["']([^"']*\.(png|jpg|jpeg|bmp|tga|hdr))["'])", std::regex_constants::icase),
         std::regex(R"(["']([^"']*\.(mat|material))["'])", std::regex_constants::icase),
         std::regex(R"(["']([^"']*\.(fbx|obj|dae|gltf|glb))["'])", std::regex_constants::icase),
         std::regex(R"(["']([^"']*\.(wav|mp3|ogg|flac))["'])", std::regex_constants::icase),

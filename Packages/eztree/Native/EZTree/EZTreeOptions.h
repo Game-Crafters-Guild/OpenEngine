@@ -133,7 +133,6 @@ struct TrellisOptions
 struct WindOptions
 {
     bool enabled = true;
-    Mathematics::Vector3 strength{0.5f, 0.0f, 0.5f};
     float frequency = 0.5f;
     float scale = 70.0f;
 };

@@ -3,8 +3,10 @@
 using System.Collections.Immutable;
 using System.Numerics;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Loader;
 using System.Text.RegularExpressions;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
@@ -16,9 +18,10 @@ public class EntitySystemGeneratorTests
 {
     /// <summary>
     /// Stub source that provides the minimal types the generator resolves by metadata name:
-    /// IEntitySystem, IComponent, WithoutAttribute,
+    /// IEntitySystem, IComponent, WithoutAttribute, IncludeDisabledAttribute,
     /// GameSystemRunner, Ecs, ChunkQueryNative, WorldHandle.
-    /// These are not functional — just enough to satisfy Roslyn symbol resolution.
+    /// These are not functional — just enough to satisfy Roslyn symbol resolution. Ecs.RegisterComponentSchema
+    /// alone keeps what it gets, for <see cref="LoadedHub"/>.
     /// </summary>
     private const string StubSource = """
         using System;
@@ -54,6 +57,9 @@ public class EntitySystemGeneratorTests
                 }
             }
 
+            [AttributeUsage(AttributeTargets.Struct, AllowMultiple = false, Inherited = false)]
+            public sealed class IncludeDisabledAttribute : Attribute { }
+
             public readonly struct ReadOnlyOptional<T> where T : unmanaged
             {
                 private readonly T _value;
@@ -83,10 +89,40 @@ public class EntitySystemGeneratorTests
 
         namespace GameEngine.Scripting
         {
+            public enum SystemCadence : byte { Frame = 0, Simulation = 1 }
+            public enum SystemTime : byte { Gameplay = 0, Real = 1 }
+            public enum SystemRateKind : byte { EveryRun = 0, EveryNRuns = 1, Hz = 2 }
+            public readonly struct SystemRate
+            {
+                public static SystemRate EveryRun => default;
+                public static SystemRate EveryNRuns(uint n) => default;
+                public static SystemRate Hz(double hz, uint maxCatchUp = 4u) => default;
+                public static SystemRate Hz(double hz, SystemTime time, uint maxCatchUp = 4u) => default;
+            }
+
+            [AttributeUsage(AttributeTargets.Struct, AllowMultiple = false, Inherited = false)]
+            public sealed class SimulationSystemAttribute : Attribute { }
+
+            [AttributeUsage(AttributeTargets.Struct, AllowMultiple = false, Inherited = false)]
+            public sealed class UpdateEveryNRunsAttribute : Attribute
+            {
+                public UpdateEveryNRunsAttribute(uint everyNRuns) { }
+            }
+
+            [AttributeUsage(AttributeTargets.Struct, AllowMultiple = false, Inherited = false)]
+            public sealed class UpdateRateHzAttribute : Attribute
+            {
+                public UpdateRateHzAttribute(double rateHz, uint maxCatchUp = 4u) { }
+                public UpdateRateHzAttribute(double rateHz, SystemTime time, uint maxCatchUp = 4u) { }
+            }
+
             public abstract class GameSystem
             {
                 public virtual int Order => 0;
+                public virtual SystemRate UpdateRate => SystemRate.EveryRun;
+                public virtual SystemRate FixedUpdateRate => SystemRate.EveryRun;
                 public virtual void OnUpdate(float deltaTime) { }
+                public virtual void OnFixedUpdate(float fixedDeltaTime) { }
             }
         }
 
@@ -96,6 +132,11 @@ public class EntitySystemGeneratorTests
             {
                 public static void RegisterEntitySystem(string name, int order,
                     Action<ulong, float> execute, Action destroy,
+                    string[]? runAfter = null, string[]? runBefore = null) { }
+                public static void RegisterEntitySystem(string name, int order,
+                    Action<ulong, float> execute, Action destroy,
+                    GameEngine.Scripting.SystemCadence cadence,
+                    GameEngine.Scripting.SystemRate rate = default,
                     string[]? runAfter = null, string[]? runBefore = null) { }
                 public static void RegisterGameSystem(string name,
                     Func<GameEngine.Scripting.GameSystem> factory, int order,
@@ -109,7 +150,14 @@ public class EntitySystemGeneratorTests
             {
                 public static ulong RegisterBlobComponent(string name, uint sizeBytes) => 0;
                 public static ulong GetComponentTypeIdByName(string nativeName) => 0;
-                public static ulong RegisterComponentSchema(string name, uint sizeBytes, ComponentFieldDesc[] fields) => 0;
+                public static readonly System.Collections.Generic.Dictionary<string, (uint SizeBytes,
+                    (string Name, uint Offset, uint Size, ushort Type, ushort AssetCategory)[] Fields)> Schemas = new();
+                public static ulong RegisterComponentSchema(string name, uint sizeBytes, ComponentFieldDesc[] fields)
+                {
+                    Schemas[name] = (sizeBytes, Array.ConvertAll(fields,
+                        field => (field.Name, field.Offset, field.Size, (ushort)field.Type, field.AssetCategory)));
+                    return 0;
+                }
             }
 
             public enum ComponentFieldType : ushort
@@ -142,6 +190,7 @@ public class EntitySystemGeneratorTests
                 public static ulong CreateCachedQuery(ulong worldHandle,
                     ReadOnlySpan<ulong> required, ReadOnlySpan<ulong> excluded) => 0;
                 public static void DestroyCachedQuery(ulong queryHandle) { }
+                public static void IncludeDisabled(ulong queryHandle) { }
                 public static void ResetQuery(ulong queryHandle, out int archetypeCount)
                     { archetypeCount = 0; }
                 public static void GetArchetypeInfo(ulong queryHandle, int archetypeIndex,
@@ -182,8 +231,8 @@ public class EntitySystemGeneratorTests
         {
             public readonly struct Entity
             {
-                public Entity(uint id) { Id = id; }
-                public uint Id { get; }
+                public readonly uint Index;
+                public readonly uint Version;
             }
         }
 
@@ -316,10 +365,11 @@ public class EntitySystemGeneratorTests
     /// Creates a Roslyn compilation of the supplied user source and the stub types. With
     /// <paramref name="stubsInOwnAssembly"/>, the stubs are a referenced assembly, as the engine is to a game,
     /// so the generated code sees only their public members. <paramref name="librarySource"/>, when given, is one more
-    /// referenced assembly, as a library of the game is.
+    /// referenced assembly, as a library of the game is. <paramref name="images"/>, when given, receives the image of
+    /// each of these assemblies.
     /// </summary>
     private static CSharpCompilation CreateCompilation(string userSource, bool stubsInOwnAssembly = false,
-        string? librarySource = null)
+        string? librarySource = null, List<byte[]>? images = null)
     {
 
         // Gather the minimal set of runtime references needed for compilation.
@@ -348,26 +398,32 @@ public class EntitySystemGeneratorTests
 
         var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true);
         if (librarySource != null)
-            references.Add(EmitReference("GameLibrary", CSharpSyntaxTree.ParseText(librarySource), references, options));
+            references.Add(EmitReference("GameLibrary", CSharpSyntaxTree.ParseText(librarySource), references, options, images));
         var stubTree = CSharpSyntaxTree.ParseText(StubSource, path: "Stubs.cs");
         var userTree = CSharpSyntaxTree.ParseText(userSource, path: "UserCode.cs");
         if (!stubsInOwnAssembly)
             return CSharpCompilation.Create("TestAssembly", new[] { stubTree, userTree }, references, options);
 
-        references.Add(EmitReference("GameEngine.Scripting.ABI", stubTree, references, options));
+        references.Add(EmitReference("GameEngine.Scripting.ABI", stubTree, references, options, images));
         return CSharpCompilation.Create("TestAssembly", new[] { userTree }, references, options);
     }
 
     // The image of the assembly `name` that `tree` compiles to, as a reference.
     private static MetadataReference EmitReference(string name, SyntaxTree tree, IEnumerable<MetadataReference> references,
-        CSharpCompilationOptions options)
+        CSharpCompilationOptions options, List<byte[]>? images)
     {
-        var compilation = CSharpCompilation.Create(name, new[] { tree }, references, options);
+        byte[] image = EmitImage(CSharpCompilation.Create(name, new[] { tree }, references, options));
+        images?.Add(image);
+        return MetadataReference.CreateFromImage(image);
+    }
+
+    private static byte[] EmitImage(Compilation compilation)
+    {
         using var image = new MemoryStream();
         var emitted = compilation.Emit(image);
         if (!emitted.Success)
-            throw new InvalidOperationException(name + " does not compile: " + string.Join("; ", emitted.Diagnostics));
-        return MetadataReference.CreateFromImage(image.ToArray());
+            throw new InvalidOperationException(compilation.AssemblyName + " does not compile: " + string.Join("; ", emitted.Diagnostics));
+        return image.ToArray();
     }
 
     /// <summary>
@@ -402,9 +458,10 @@ public class EntitySystemGeneratorTests
     /// </summary>
     private static (Compilation OutputCompilation, string HubText,
         ImmutableArray<Diagnostic> Diagnostics)
-        RunGeneratorSchemaHub(string userSource, bool stubsInOwnAssembly = false)
+        RunGeneratorSchemaHub(string userSource, bool stubsInOwnAssembly = false, string? librarySource = null,
+            List<byte[]>? images = null)
     {
-        var compilation = CreateCompilation(userSource, stubsInOwnAssembly);
+        var compilation = CreateCompilation(userSource, stubsInOwnAssembly, librarySource, images);
         var generator = new EntitySystemGenerator();
         GeneratorDriver driver = CSharpGeneratorDriver.Create(generator);
         driver = driver.RunGeneratorsAndUpdateCompilation(
@@ -415,6 +472,23 @@ public class EntitySystemGeneratorTests
             .FirstOrDefault(t => t.FilePath.EndsWith("__ComponentSchemas.g.cs", StringComparison.Ordinal));
 
         return (outputCompilation, hub?.GetText().ToString() ?? string.Empty, diagnostics);
+    }
+
+    /// <summary>
+    /// Runs one driver two times, as the compile server does for an edit: on <paramref name="source"/>, and then with
+    /// the user's file parsed again as <paramref name="editedSource"/>. Returns every generated tree of the second run,
+    /// the schema hub too, and its diagnostics.
+    /// </summary>
+    private static (ImmutableArray<SyntaxTree> GeneratedTrees, ImmutableArray<Diagnostic> Diagnostics)
+        RunGeneratorAfterEdit(string source, string editedSource)
+    {
+        var compilation = CreateCompilation(source);
+        GeneratorDriver driver = CSharpGeneratorDriver.Create(new EntitySystemGenerator()).RunGenerators(compilation);
+
+        var userTree = compilation.SyntaxTrees.Single(t => t.FilePath == "UserCode.cs");
+        var edited = compilation.ReplaceSyntaxTree(userTree, CSharpSyntaxTree.ParseText(editedSource, path: userTree.FilePath));
+        driver.RunGeneratorsAndUpdateCompilation(edited, out var outputCompilation, out var diagnostics);
+        return (outputCompilation.SyntaxTrees.Except(edited.SyntaxTrees).ToImmutableArray(), diagnostics);
     }
 
     /// <summary>
@@ -482,7 +556,7 @@ public class EntitySystemGeneratorTests
         Assert.Contains("\"TestGame.Health\"", generatedText);
 
         // Verify it calls GetChunkSpan (mutable, because ref).
-        Assert.Contains("GetChunkSpan<TestGame.Health>", generatedText);
+        Assert.Contains("GetChunkSpan<global::TestGame.Health>", generatedText);
 
         // Verify it calls GameSystemRunner.RegisterEntitySystem.
         Assert.Contains("GameSystemRunner.RegisterEntitySystem(", generatedText);
@@ -530,9 +604,9 @@ public class EntitySystemGeneratorTests
         var text = generatedTrees[0].GetText().ToString();
 
         // Position is ref → mutable GetChunkSpan.
-        Assert.Contains("GetChunkSpan<TestGame.Position>", text);
+        Assert.Contains("GetChunkSpan<global::TestGame.Position>", text);
         // Velocity is in → GetChunkReadOnlySpan.
-        Assert.Contains("GetChunkReadOnlySpan<TestGame.Velocity>", text);
+        Assert.Contains("GetChunkReadOnlySpan<global::TestGame.Velocity>", text);
 
         // Execute call uses ref for Position and in for Velocity.
         Assert.Contains("ref __span_TestGame_Position[__i]", text);
@@ -627,6 +701,47 @@ public class EntitySystemGeneratorTests
 
         Assert.DoesNotContain(diagnostics,
             d => d.Severity == DiagnosticSeverity.Error && d.Id.StartsWith("GE"));
+    }
+
+    /// <summary>
+    /// [IncludeDisabled] tells the query once, where the system creates it, that the system visits what is off too. A
+    /// system without the attribute does not.
+    /// </summary>
+    [Fact]
+    public void AnIncludeDisabledSystemTellsItsQueryOnce()
+    {
+        const string source = """
+            using System.Runtime.InteropServices;
+            using GameEngine.Scripting;
+
+            namespace TestGame
+            {
+                [StructLayout(LayoutKind.Sequential)]
+                public struct Crate : IComponent { public int TakenOnDay; }
+
+                [IncludeDisabled]
+                public partial struct CrateRefill : IEntitySystem
+                {
+                    public void Execute(ref Crate crate, float deltaTime) { crate.TakenOnDay = 0; }
+                }
+
+                public partial struct CrateCount : IEntitySystem
+                {
+                    public void Execute(in Crate crate, float deltaTime) { }
+                }
+            }
+            """;
+
+        var (outputCompilation, generatedTrees, _) = RunGenerator(source);
+        Assert.Empty(outputCompilation.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error));
+        string TextOf(string system) =>
+            Assert.Single(generatedTrees.Select(tree => tree.GetText().ToString()), text => text.Contains($"partial struct {system}"));
+
+        const string call = "ChunkQueryNative.IncludeDisabled(__queryHandle);";
+        string refill = TextOf("CrateRefill");
+        Assert.Equal(1, refill.Split(call).Length - 1);
+        Assert.True(refill.IndexOf(call, StringComparison.Ordinal) > refill.IndexOf("CreateCachedQuery(", StringComparison.Ordinal));
+        Assert.DoesNotContain("IncludeDisabled", TextOf("CrateCount"));
     }
 
     // ------------------------------------------------------------------
@@ -829,10 +944,10 @@ public class EntitySystemGeneratorTests
         var text = generatedTrees[0].GetText().ToString();
 
         // Both components should use GetChunkReadOnlySpan (not mutable GetChunkSpan).
-        Assert.Contains("GetChunkReadOnlySpan<TestGame.Position>", text);
-        Assert.Contains("GetChunkReadOnlySpan<TestGame.Velocity>", text);
-        Assert.DoesNotContain("GetChunkSpan<TestGame.Position>", text);
-        Assert.DoesNotContain("GetChunkSpan<TestGame.Velocity>", text);
+        Assert.Contains("GetChunkReadOnlySpan<global::TestGame.Position>", text);
+        Assert.Contains("GetChunkReadOnlySpan<global::TestGame.Velocity>", text);
+        Assert.DoesNotContain("GetChunkSpan<global::TestGame.Position>", text);
+        Assert.DoesNotContain("GetChunkSpan<global::TestGame.Velocity>", text);
 
         // __count reads from a ReadOnlySpan which has .Length.
         Assert.Contains("__count = __span_TestGame_Position.Length;", text);
@@ -1110,7 +1225,7 @@ public class EntitySystemGeneratorTests
         Assert.Contains("__RegisterGameSystem", generatedText);
         Assert.Contains("RegisterGameSystem(", generatedText);
         Assert.Contains("\"MyGame.WaveSpawner\"", generatedText);
-        Assert.Contains("new MyGame.WaveSpawner()", generatedText);
+        Assert.Contains("new global::MyGame.WaveSpawner()", generatedText);
 
         // Should have partial class in correct namespace.
         Assert.Contains("namespace MyGame", generatedText);
@@ -1501,17 +1616,17 @@ class Outer
         Assert.Contains("ArchetypeHasComponent(__queryHandle, __a, __typeId_TestGame_Armor)", text);
 
         // Should have conditional span fetch.
-        Assert.Contains("GetChunkReadOnlySpan<TestGame.Armor>", text);
+        Assert.Contains("GetChunkReadOnlySpan<global::TestGame.Armor>", text);
 
         // Should construct ReadOnlyOptional per entity.
-        Assert.Contains("new ReadOnlyOptional<TestGame.Armor>", text);
-        Assert.Contains("ReadOnlyOptional<TestGame.Armor>.None", text);
+        Assert.Contains("new global::GameEngine.Scripting.ReadOnlyOptional<global::TestGame.Armor>", text);
+        Assert.Contains("global::GameEngine.Scripting.ReadOnlyOptional<global::TestGame.Armor>.None", text);
 
         // Should pass __opt_ variable to Execute.
         Assert.Contains("__opt_TestGame_Armor", text);
 
         // Required component should still use GetChunkSpan (mutable).
-        Assert.Contains("GetChunkSpan<TestGame.Health>", text);
+        Assert.Contains("GetChunkSpan<global::TestGame.Health>", text);
 
         // No errors from the generator.
         Assert.DoesNotContain(diagnostics,
@@ -1690,13 +1805,13 @@ class Outer
         var text = generatedTrees[0].GetText().ToString();
 
         // Should create __commands variable.
-        Assert.Contains("var __commands = new GameEngine.Scripting.EntityCommands(worldHandle);", text);
+        Assert.Contains("var __commands = new global::GameEngine.Scripting.EntityCommands(worldHandle);", text);
 
         // Should pass __commands to Execute.
         Assert.Contains("__commands", text);
 
         // Should still have normal component handling.
-        Assert.Contains("GetChunkSpan<TestGame.Health>", text);
+        Assert.Contains("GetChunkSpan<global::TestGame.Health>", text);
 
         // No errors from the generator.
         Assert.DoesNotContain(diagnostics,
@@ -1800,10 +1915,10 @@ class Outer
         var text = generatedTrees[0].GetText().ToString();
 
         // All param types present.
-        Assert.Contains("GetChunkSpan<TestGame.Position>", text);
-        Assert.Contains("GetChunkReadOnlySpan<TestGame.Velocity>", text);
+        Assert.Contains("GetChunkSpan<global::TestGame.Position>", text);
+        Assert.Contains("GetChunkReadOnlySpan<global::TestGame.Velocity>", text);
         Assert.Contains("GetChunkEntities", text);
-        Assert.Contains("var __commands = new GameEngine.Scripting.EntityCommands", text);
+        Assert.Contains("var __commands = new global::GameEngine.Scripting.EntityCommands", text);
         Assert.Contains("deltaTime", text);
 
         // Execute call includes all params.
@@ -1916,6 +2031,35 @@ class Outer
 
         var diagnostic = Assert.Single(diagnostics, d => d.Id == "GE0004");
         Assert.Contains("an Entity to get the current entity", diagnostic.GetMessage());
+        Assert.Empty(generatedTrees);
+    }
+
+    // ------------------------------------------------------------------
+    // DiagnosticGE0004 — fixedDeltaTime without [SimulationSystem]; the message names the attribute
+    // ------------------------------------------------------------------
+    [Fact]
+    public void DiagnosticGE0004_FixedDeltaTimeWithoutTheAttributeNamesSimulationSystem()
+    {
+        const string source = """
+            using System.Runtime.InteropServices;
+            using GameEngine.Scripting;
+
+            namespace TestGame
+            {
+                [StructLayout(LayoutKind.Sequential)]
+                public struct Health : IComponent { public float Value; }
+
+                public partial struct RegenerateSystem : IEntitySystem
+                {
+                    public void Execute(ref Health health, float fixedDeltaTime) { }
+                }
+            }
+            """;
+
+        var (_, generatedTrees, diagnostics) = RunGenerator(source);
+
+        var diagnostic = Assert.Single(diagnostics, d => d.Id == "GE0004");
+        Assert.Contains("'float fixedDeltaTime' in a [SimulationSystem]", diagnostic.GetMessage());
         Assert.Empty(generatedTrees);
     }
 
@@ -2202,7 +2346,7 @@ class Outer
         Assert.Contains("GetChunkEntities", allText);
 
         // EntityCommands injection.
-        Assert.Contains("var __commands = new GameEngine.Scripting.EntityCommands", allText);
+        Assert.Contains("var __commands = new global::GameEngine.Scripting.EntityCommands", allText);
 
         // [After] dependency.
         Assert.Contains("runAfter: new[]", allText);
@@ -2271,12 +2415,12 @@ class Outer
         Assert.Contains("ArchetypeHasComponent(__queryHandle, __a, __typeId_TestGame_Shield)", text);
 
         // Both optional spans.
-        Assert.Contains("GetChunkReadOnlySpan<TestGame.Armor>", text);
-        Assert.Contains("GetChunkReadOnlySpan<TestGame.Shield>", text);
+        Assert.Contains("GetChunkReadOnlySpan<global::TestGame.Armor>", text);
+        Assert.Contains("GetChunkReadOnlySpan<global::TestGame.Shield>", text);
 
         // Both ReadOnlyOptional constructions.
-        Assert.Contains("new ReadOnlyOptional<TestGame.Armor>", text);
-        Assert.Contains("new ReadOnlyOptional<TestGame.Shield>", text);
+        Assert.Contains("new global::GameEngine.Scripting.ReadOnlyOptional<global::TestGame.Armor>", text);
+        Assert.Contains("new global::GameEngine.Scripting.ReadOnlyOptional<global::TestGame.Shield>", text);
 
         // No errors from the generator.
         Assert.DoesNotContain(diagnostics,
@@ -2322,7 +2466,7 @@ class Outer
         Assert.Contains("partial class ConcreteSystem", text);
         Assert.Contains("__RegisterGameSystem", text);
         Assert.Contains("RegisterGameSystem(", text);
-        Assert.Contains("new TestGame.ConcreteSystem()", text);
+        Assert.Contains("new global::TestGame.ConcreteSystem()", text);
 
         // BaseSystem should NOT appear in generated code.
         Assert.DoesNotContain("partial class BaseSystem", text);
@@ -2382,8 +2526,8 @@ class Outer
         Assert.DoesNotContain("Ecs.RegisterBlobComponent(", text);
 
         // Should use slice-based iteration.
-        Assert.Contains("GetChunkSpan<TestGame.Position>", text);
-        Assert.Contains("GetChunkReadOnlySpan<TestGame.Velocity>", text);
+        Assert.Contains("GetChunkSpan<global::TestGame.Position>", text);
+        Assert.Contains("GetChunkReadOnlySpan<global::TestGame.Velocity>", text);
         Assert.Contains("for (int __c = 0; __c < __chunkCount; __c++)", text);
 
         // No errors.
@@ -2517,8 +2661,8 @@ class Outer
         Assert.Contains("Ecs.GetComponentTypeIdByName(\"GameEngine::components::Position\")", text);
 
         // Slice-based iteration for both.
-        Assert.Contains("GetChunkSpan<TestGame.Health>", text);
-        Assert.Contains("GetChunkReadOnlySpan<TestGame.Position>", text);
+        Assert.Contains("GetChunkSpan<global::TestGame.Health>", text);
+        Assert.Contains("GetChunkReadOnlySpan<global::TestGame.Position>", text);
 
         // No errors.
         Assert.DoesNotContain(diagnostics,
@@ -2624,10 +2768,10 @@ class Outer
     // ==================================================================
     // Component schema pipeline (D1): the generator exports each IComponent
     // struct's field table into the per-assembly registration hub. The
-    // battery below asserts every emitted offset/size against the CLR's real
-    // managed layout (Unsafe.ByteOffset / Unsafe.SizeOf) on structs declared
-    // identically in THIS assembly — the generator's build-time walk and the
-    // runtime's layout must agree byte-for-byte or chunk reads corrupt.
+    // battery below runs the hub and compares every offset and size that it
+    // registers with the CLR's real managed layout (Unsafe.ByteOffset /
+    // Unsafe.SizeOf) of structs declared identically in THIS assembly: a
+    // wrong offset makes the inspector and scenes use another field's bytes.
     // ==================================================================
 
     // Ground-truth twins of the structs fed to the generator in SchemaBatterySource.
@@ -2690,29 +2834,62 @@ class Outer
     }
 
     /// <summary>
-    /// Extracts (name -> offset/size/type) from the hub's RegisterComponentSchema call
-    /// for one component.
+    /// The compiled game loaded as the engine loads it: the hub's module initializer has registered the schemas.
     /// </summary>
-    private static Dictionary<string, (uint Offset, uint Size, ushort Type)> ParseHubFields(
-        string hubText, string componentFullName)
+    private sealed class LoadedHub
     {
-        int start = hubText.IndexOf($"RegisterComponentSchema(\"{componentFullName}\"", StringComparison.Ordinal);
-        Assert.True(start >= 0, $"hub has no registration for {componentFullName}:\n{hubText}");
-        int end = hubText.IndexOf("RegisterComponentSchema(\"", start + 1, StringComparison.Ordinal);
-        string block = end < 0 ? hubText.Substring(start) : hubText.Substring(start, end - start);
+        private readonly Assembly m_Game;
+        private readonly Dictionary<string, (uint SizeBytes,
+            (string Name, uint Offset, uint Size, ushort Type, ushort AssetCategory)[] Fields)> m_Schemas;
 
-        var fields = new Dictionary<string, (uint, uint, ushort)>();
-        foreach (Match m in Regex.Matches(block,
-            @"new GameEngine\.ECS\.ComponentFieldDesc\(""(\w+)"", (\d+), (\d+), \(GameEngine\.ECS\.ComponentFieldType\)(\d+)\)"))
+        /// <param name="images">The images of the assemblies that the game references (CreateCompilation).</param>
+        public LoadedHub(Compilation output, List<byte[]>? images = null)
         {
-            fields[m.Groups[1].Value] =
-                (uint.Parse(m.Groups[2].Value), uint.Parse(m.Groups[3].Value), ushort.Parse(m.Groups[4].Value));
+            var context = new AssemblyLoadContext(nameof(LoadedHub));
+            foreach (byte[] image in images ?? new List<byte[]>())
+                context.LoadFromStream(new MemoryStream(image));
+            m_Game = context.LoadFromStream(new MemoryStream(EmitImage(output)));
+            RuntimeHelpers.RunModuleConstructor(m_Game.ManifestModule.ModuleHandle);
+            Type ecs = context.Assemblies.Select(assembly => assembly.GetType("GameEngine.ECS.Ecs")).First(type => type != null)!;
+            m_Schemas = (Dictionary<string, (uint, (string, uint, uint, ushort, ushort)[])>)ecs.GetField("Schemas")!.GetValue(null)!;
         }
-        return fields;
+
+        public uint SizeOf(string component) => m_Schemas[component].SizeBytes;
+
+        public Dictionary<string, (uint Offset, uint Size, ushort Type, ushort AssetCategory)> Fields(string component)
+        {
+            Assert.True(m_Schemas.ContainsKey(component), $"the hub registered no schema for {component}");
+            return m_Schemas[component].Fields.ToDictionary(field => field.Name,
+                field => (field.Offset, field.Size, field.Type, field.AssetCategory));
+        }
+
+        /// <summary>The offset that the CLR gives <paramref name="field"/> in the loaded component.</summary>
+        public int RuntimeOffset(string component, string field)
+        {
+            Type type = m_Game.GetType(component)!;
+            var offsetOf = new DynamicMethod("OffsetOf", typeof(int), new[] { type.MakeByRefType() }, typeof(LoadedHub).Module, true);
+            ILGenerator il = offsetOf.GetILGenerator();
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldflda, type.GetField(field)!);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Sub);
+            il.Emit(OpCodes.Conv_I4);
+            il.Emit(OpCodes.Ret);
+            return (int)offsetOf.Invoke(null, new[] { Activator.CreateInstance(type) })!;
+        }
+
+        public int RuntimeSize(string component) => RuntimeSize(m_Game.GetType(component)!);
+
+        /// <summary>The size of <paramref name="field"/> in the loaded component.</summary>
+        public int RuntimeSize(string component, string field) =>
+            RuntimeSize(m_Game.GetType(component)!.GetField(field)!.FieldType);
+
+        private static int RuntimeSize(Type type) =>
+            (int)typeof(Unsafe).GetMethod(nameof(Unsafe.SizeOf))!.MakeGenericMethod(type).Invoke(null, null)!;
     }
 
     private static void AssertHubField(
-        Dictionary<string, (uint Offset, uint Size, ushort Type)> fields,
+        Dictionary<string, (uint Offset, uint Size, ushort Type, ushort AssetCategory)> fields,
         string name, int runtimeOffset, uint size, ushort type)
     {
         Assert.True(fields.ContainsKey(name), $"schema is missing field '{name}'");
@@ -2722,12 +2899,27 @@ class Outer
         Assert.Equal(type, f.Type);
     }
 
+    // The hub registers `component` with the CLR's size and with `fields`, and no other, each at the CLR's offset and
+    // with the CLR's size.
+    private static void AssertRegistersRuntimeLayout(LoadedHub hub, string component, params string[] fields)
+    {
+        var registered = hub.Fields(component);
+        Assert.Equal(fields.Order(StringComparer.Ordinal), registered.Keys.Order(StringComparer.Ordinal));
+        foreach (string field in fields)
+        {
+            Assert.Equal((uint)hub.RuntimeOffset(component, field), registered[field].Offset);
+            Assert.Equal((uint)hub.RuntimeSize(component, field), registered[field].Size);
+        }
+        Assert.Equal((uint)hub.RuntimeSize(component), hub.SizeOf(component));
+    }
+
     [Fact]
     public void ComponentSchema_Offsets_MatchRuntimeManagedLayout()
     {
         var (outputCompilation, hubText, diagnostics) = RunGeneratorSchemaHub(SchemaBatterySource);
         Assert.False(string.IsNullOrEmpty(hubText), "schema hub was not emitted");
         Assert.DoesNotContain(diagnostics, d => d.Severity == DiagnosticSeverity.Error);
+        var hub = new LoadedHub(outputCompilation);
 
         // ComponentFieldType values (mirror of the native FieldTypeId taxonomy).
         const ushort kBool = 1, kUInt8 = 6, kInt16 = 3, kInt32 = 4, kInt64 = 5;
@@ -2735,90 +2927,507 @@ class Outer
 
         {
             var p = default(SchemaPlainFloats);
-            var f = ParseHubFields(hubText, "TestGame.SchemaPlainFloats");
+            var f = hub.Fields("TestGame.SchemaPlainFloats");
             Assert.Equal(2, f.Count);
             AssertHubField(f, "A", RuntimeOffset(ref p, ref p.A), 4, kFloat);
             AssertHubField(f, "B", RuntimeOffset(ref p, ref p.B), 4, kFloat);
-            Assert.Contains($"{Unsafe.SizeOf<SchemaPlainFloats>()} == Unsafe.SizeOf<global::TestGame.SchemaPlainFloats>()", hubText);
+            Assert.Equal((uint)Unsafe.SizeOf<SchemaPlainFloats>(), hub.SizeOf("TestGame.SchemaPlainFloats"));
         }
         {
             var p = default(SchemaMixedAlign);
-            var f = ParseHubFields(hubText, "TestGame.SchemaMixedAlign");
+            var f = hub.Fields("TestGame.SchemaMixedAlign");
             Assert.Equal(5, f.Count);
             AssertHubField(f, "A", RuntimeOffset(ref p, ref p.A), 1, kUInt8);
             AssertHubField(f, "B", RuntimeOffset(ref p, ref p.B), 4, kInt32);
             AssertHubField(f, "C", RuntimeOffset(ref p, ref p.C), 1, kUInt8);
             AssertHubField(f, "D", RuntimeOffset(ref p, ref p.D), 8, kDouble);
             AssertHubField(f, "E", RuntimeOffset(ref p, ref p.E), 4, kFloat);
-            Assert.Contains($"{Unsafe.SizeOf<SchemaMixedAlign>()} == Unsafe.SizeOf<global::TestGame.SchemaMixedAlign>()", hubText);
+            Assert.Equal((uint)Unsafe.SizeOf<SchemaMixedAlign>(), hub.SizeOf("TestGame.SchemaMixedAlign"));
         }
         {
             // bool is ONE byte in managed layout (Marshal.OffsetOf would report 4) — the
             // schema must describe the managed layout, because that's what chunk spans hold.
             var p = default(SchemaBoolPadding);
-            var f = ParseHubFields(hubText, "TestGame.SchemaBoolPadding");
+            var f = hub.Fields("TestGame.SchemaBoolPadding");
             Assert.Equal(5, f.Count);
             AssertHubField(f, "A", RuntimeOffset(ref p, ref p.A), 1, kBool);
             AssertHubField(f, "B", RuntimeOffset(ref p, ref p.B), 4, kFloat);
             AssertHubField(f, "C", RuntimeOffset(ref p, ref p.C), 1, kBool);
             AssertHubField(f, "D", RuntimeOffset(ref p, ref p.D), 1, kBool);
             AssertHubField(f, "E", RuntimeOffset(ref p, ref p.E), 4, kInt32);
-            Assert.Contains($"{Unsafe.SizeOf<SchemaBoolPadding>()} == Unsafe.SizeOf<global::TestGame.SchemaBoolPadding>()", hubText);
+            Assert.Equal((uint)Unsafe.SizeOf<SchemaBoolPadding>(), hub.SizeOf("TestGame.SchemaBoolPadding"));
         }
         {
             var p = default(SchemaVectors);
-            var f = ParseHubFields(hubText, "TestGame.SchemaVectors");
+            var f = hub.Fields("TestGame.SchemaVectors");
             Assert.Equal(5, f.Count);
             AssertHubField(f, "P", RuntimeOffset(ref p, ref p.P), 12, kVec3);
             AssertHubField(f, "S", RuntimeOffset(ref p, ref p.S), 4, kFloat);
             AssertHubField(f, "U", RuntimeOffset(ref p, ref p.U), 8, kVec2);
             AssertHubField(f, "Q", RuntimeOffset(ref p, ref p.Q), 16, kVec4);
             AssertHubField(f, "R", RuntimeOffset(ref p, ref p.R), 16, kQuat);
-            Assert.Contains($"{Unsafe.SizeOf<SchemaVectors>()} == Unsafe.SizeOf<global::TestGame.SchemaVectors>()", hubText);
+            Assert.Equal((uint)Unsafe.SizeOf<SchemaVectors>(), hub.SizeOf("TestGame.SchemaVectors"));
         }
         {
             var p = default(SchemaPackedOne);
-            var f = ParseHubFields(hubText, "TestGame.SchemaPackedOne");
+            var f = hub.Fields("TestGame.SchemaPackedOne");
             Assert.Equal(4, f.Count);
             AssertHubField(f, "A", RuntimeOffset(ref p, ref p.A), 1, kUInt8);
             AssertHubField(f, "B", RuntimeOffset(ref p, ref p.B), 4, kInt32);
             AssertHubField(f, "C", RuntimeOffset(ref p, ref p.C), 2, kInt16);
             AssertHubField(f, "D", RuntimeOffset(ref p, ref p.D), 8, kDouble);
-            Assert.Contains($"{Unsafe.SizeOf<SchemaPackedOne>()} == Unsafe.SizeOf<global::TestGame.SchemaPackedOne>()", hubText);
+            Assert.Equal((uint)Unsafe.SizeOf<SchemaPackedOne>(), hub.SizeOf("TestGame.SchemaPackedOne"));
         }
         {
             var p = default(SchemaWithEnum);
-            var f = ParseHubFields(hubText, "TestGame.SchemaWithEnum");
+            var f = hub.Fields("TestGame.SchemaWithEnum");
             Assert.Equal(3, f.Count);
             AssertHubField(f, "M", RuntimeOffset(ref p, ref p.M), 4, kInt32); // enum -> underlying int
             AssertHubField(f, "B", RuntimeOffset(ref p, ref p.B), 1, kUInt8);
             AssertHubField(f, "L", RuntimeOffset(ref p, ref p.L), 8, kInt64);
-            Assert.Contains($"{Unsafe.SizeOf<SchemaWithEnum>()} == Unsafe.SizeOf<global::TestGame.SchemaWithEnum>()", hubText);
+            Assert.Equal((uint)Unsafe.SizeOf<SchemaWithEnum>(), hub.SizeOf("TestGame.SchemaWithEnum"));
         }
-
-        // The hub (including nothing outside #if DEBUG here) must compile.
-        Assert.Empty(outputCompilation.GetDiagnostics()
-            .Where(d => d.Severity == DiagnosticSeverity.Error));
     }
 
-    [Fact]
-    public void ComponentSchema_DebugOffsetAsserts_Compile()
+    /// <summary>
+    /// A field after one of a type whose layout the generator cannot see keeps its real offset: an inline array, a
+    /// runtime type, a LayoutKind.Auto struct, and structs of a referenced assembly. Only the field of that type is
+    /// left out.
+    /// </summary>
+    [Theory]
+    [InlineData("Buffer8")]
+    [InlineData("SourceAuto")]
+    [InlineData("decimal")]
+    [InlineData("System.Int128")]
+    [InlineData("System.DateTime")]
+    [InlineData("(byte, int, byte)")]
+    [InlineData("GameLibrary.Id16")]
+    [InlineData("GameLibrary.Sized")]
+    [InlineData("GameLibrary.Reordered")]
+    public void ComponentSchema_FieldAfterATypeOfUnseenLayout_HasItsRuntimeOffset(string type)
     {
-        // Re-run the generator with DEBUG defined so the emitted
-        // __ValidateSchemaOffsets block (Unsafe.ByteOffset asserts) is compiled.
-        var parseOptions = new CSharpParseOptions(preprocessorSymbols: new[] { "DEBUG" });
-        var compilation = CreateCompilation(SchemaBatterySource);
-        GeneratorDriver driver = CSharpGeneratorDriver.Create(
-            new ISourceGenerator[] { new EntitySystemGenerator().AsSourceGenerator() },
-            parseOptions: parseOptions);
-        driver.RunGeneratorsAndUpdateCompilation(compilation, out var outputCompilation, out _);
+        const string library = """
+            using System.Runtime.CompilerServices;
+            using System.Runtime.InteropServices;
 
-        var hub = outputCompilation.SyntaxTrees.FirstOrDefault(
-            t => t.FilePath.EndsWith("__ComponentSchemas.g.cs", StringComparison.Ordinal));
-        Assert.NotNull(hub);
-        Assert.Contains("__ValidateSchemaOffsets", hub!.GetText().ToString());
-        Assert.Empty(outputCompilation.GetDiagnostics()
-            .Where(d => d.Severity == DiagnosticSeverity.Error));
+            namespace GameLibrary
+            {
+                public readonly struct Id16
+                {
+                    [InlineArray(16)]
+                    private struct Bytes { private byte m_Element; }
+                    private readonly Bytes m_Bytes;
+                }
+
+                [StructLayout(LayoutKind.Sequential, Size = 32)]
+                public struct Sized { public int A; }
+
+                [StructLayout(LayoutKind.Auto)]
+                public struct Reordered { public byte A; public int B; public byte C; }
+            }
+            """;
+        string source = $$"""
+            using System.Runtime.CompilerServices;
+            using System.Runtime.InteropServices;
+            using GameEngine.Scripting;
+
+            namespace TestGame
+            {
+                [InlineArray(8)]
+                public struct Buffer8 { private float m_Element; }
+
+                [StructLayout(LayoutKind.Auto)]
+                public struct SourceAuto { public byte A; public int B; public byte C; }
+
+                [StructLayout(LayoutKind.Sequential)]
+                public struct Holder : IComponent
+                {
+                    public byte Kind;
+                    public float Speed;
+                    public {{type}} Skipped;
+                    public byte Tail;
+                    public float After;
+                }
+            }
+            """;
+
+        var images = new List<byte[]>();
+        var (outputCompilation, _, diagnostics) = RunGeneratorSchemaHub(source, librarySource: library, images: images);
+        AssertDiagnostic(diagnostics, "GE0025", DiagnosticSeverity.Warning);
+        var hub = new LoadedHub(outputCompilation, images);
+
+        AssertRegistersRuntimeLayout(hub, "TestGame.Holder", "Kind", "Speed", "Tail", "After");
+    }
+
+    /// <summary>
+    /// Fields around a fixed buffer, an entity and a private field, and fields that overlap, have their runtime
+    /// offsets. A component with no public field registers its size and no field. A generic component registers
+    /// nothing (GE0026).
+    /// </summary>
+    [Fact]
+    public void ComponentSchema_EachKindOfComponent_RegistersItsRuntimeLayout()
+    {
+        const string source = """
+            using System.Runtime.InteropServices;
+            using GameEngine;
+            using GameEngine.Scripting;
+
+            namespace TestGame
+            {
+                public enum Mode : byte { Off, On }
+
+                [StructLayout(LayoutKind.Sequential)]
+                public unsafe struct Buffered : IComponent
+                {
+                    public byte Kind;
+                    public fixed short Cells[3];
+                    public bool Open;
+                    public Entity Target;
+                    public Mode State;
+                    private int m_Hidden;
+                    public byte Tail;
+                    public double After;
+                }
+
+                [StructLayout(LayoutKind.Explicit, Size = 12)]
+                public struct Overlapping : IComponent
+                {
+                    [FieldOffset(4)] public float AsFloat;
+                    [FieldOffset(4)] public int AsInt;
+                    [FieldOffset(6)] public short High;
+                    [FieldOffset(0)] public byte Tag;
+                }
+
+                public struct Marker : IComponent { }
+
+                public struct Opaque : IComponent { private long m_Hidden; }
+
+                public struct Generic<T> : IComponent where T : unmanaged { public T Value; }
+            }
+            """;
+
+        var (outputCompilation, hubText, diagnostics) = RunGeneratorSchemaHub(source);
+        AssertDiagnostic(diagnostics, "GE0026", DiagnosticSeverity.Warning);
+        Assert.DoesNotContain("Generic", hubText);
+        var hub = new LoadedHub(outputCompilation);
+
+        AssertRegistersRuntimeLayout(hub, "TestGame.Buffered", "Kind", "Open", "Target", "State", "Tail", "After");
+        AssertRegistersRuntimeLayout(hub, "TestGame.Overlapping", "AsFloat", "AsInt", "High", "Tag");
+        AssertRegistersRuntimeLayout(hub, "TestGame.Marker");
+        AssertRegistersRuntimeLayout(hub, "TestGame.Opaque");
+    }
+
+    /// <summary>
+    /// The hub names each field in code: a keyword name, a read-only, a volatile, an [Obsolete] and an [Experimental]
+    /// field register without a diagnostic in the generated file, also in a game that has a namespace GameEngine.System.
+    /// </summary>
+    [Fact]
+    public void ComponentSchema_FieldsThatCodeCannotNamePlainly_RegisterWithNoDiagnostic()
+    {
+        const string source = """
+            using System;
+            using System.Diagnostics.CodeAnalysis;
+            using System.Runtime.InteropServices;
+            using GameEngine.Scripting;
+
+            namespace GameEngine.System { public struct Clock { } }
+
+            namespace TestGame
+            {
+                [StructLayout(LayoutKind.Sequential)]
+                public struct Awkward : IComponent
+                {
+                    public int @class;
+                    public readonly int Fixed;
+                    public volatile int Shared;
+                    [Obsolete("Use Shared", error: true)] public int Old;
+                    [Experimental("TEST001")] public int Trial;
+                }
+
+                public struct Marker : IComponent { }
+            }
+            """;
+
+        var images = new List<byte[]>();
+        var (outputCompilation, _, _) = RunGeneratorSchemaHub(source, stubsInOwnAssembly: true, images: images);
+        Assert.Empty(outputCompilation.GetDiagnostics().Where(d =>
+            d.Severity >= DiagnosticSeverity.Warning
+            && d.Location.SourceTree?.FilePath.EndsWith("__ComponentSchemas.g.cs", StringComparison.Ordinal) == true));
+        var hub = new LoadedHub(outputCompilation, images);
+
+        AssertRegistersRuntimeLayout(hub, "TestGame.Awkward", "class", "Fixed", "Shared", "Old", "Trial");
+        AssertRegistersRuntimeLayout(hub, "TestGame.Marker");
+    }
+
+    /// <summary>
+    /// An edit that leaves the schema of a component as it was: the diagnostic of its skipped field (GE0025) points into
+    /// the edited file, and the generator still registers the schemas and the systems. Roslyn drops the whole output when
+    /// a diagnostic points into the old file: a newer version reports CS8785, the version of these tests throws.
+    /// </summary>
+    [Theory]
+    [InlineData("private int m_New;")]
+    [InlineData("// a comment")]
+    public void ComponentSchema_EditBesideASkippedField_KeepsTheGeneratedCode(string addition)
+    {
+        const string source = """
+            using System.Runtime.InteropServices;
+            using GameEngine.Scripting;
+
+            namespace TestGame
+            {
+                [StructLayout(LayoutKind.Sequential)]
+                public struct Holder : IComponent
+                {
+                    public float Speed;
+                    public decimal Skipped;
+                    public float Health;
+                }
+
+                public partial struct HolderSystem : IEntitySystem
+                {
+                    public void Execute(ref Holder holder, float deltaTime) { holder.Health -= deltaTime; }
+                }
+            }
+            """;
+        const string lastField = "public float Health;";
+
+        var (generatedTrees, diagnostics) =
+            RunGeneratorAfterEdit(source, source.Replace(lastField, lastField + "\n" + addition));
+
+        AssertNoDiagnostic(diagnostics, "CS8785");
+        AssertDiagnostic(diagnostics, "GE0025", DiagnosticSeverity.Warning);
+        Assert.Contains(generatedTrees, t => t.ToString().Contains("RegisterComponentSchema(\"TestGame.Holder\""));
+        Assert.Contains(generatedTrees, t => t.ToString().Contains("RegisterEntitySystem("));
+    }
+
+    private const string EntitySystemWithoutDeltaTime =
+        "public partial struct WarnedSystem : IEntitySystem { public void Execute(ref Health health) { health.Value = 1f; } }";
+    private const string GameSystemWithoutPartial =
+        "public class WarnedSystem : GameSystem { public override void OnUpdate(float deltaTime) { float health = 1f; } }";
+
+    /// <summary>
+    /// An edit that leaves a system as it was, a comment or a change in a method body: the warning of the system points
+    /// into the edited file, and the generator still registers the other systems and the schemas.
+    /// </summary>
+    [Theory]
+    [InlineData("GE0007", EntitySystemWithoutDeltaTime, "1f; /* a comment */")]
+    [InlineData("GE0007", EntitySystemWithoutDeltaTime, "2f;")]
+    [InlineData("GE0017", GameSystemWithoutPartial, "1f; /* a comment */")]
+    [InlineData("GE0017", GameSystemWithoutPartial, "2f;")]
+    public void System_EditThatLeavesItsWarning_KeepsTheGeneratedCode(string warning, string warnedSystem, string edited)
+    {
+        string source = $$"""
+            using System.Runtime.InteropServices;
+            using GameEngine.Scripting;
+
+            namespace TestGame
+            {
+                [StructLayout(LayoutKind.Sequential)]
+                public struct Health : IComponent { public float Value; }
+
+                {{warnedSystem}}
+
+                public partial struct EntityNeighbor : IEntitySystem
+                {
+                    public void Execute(ref Health health, float deltaTime) { }
+                }
+
+                public partial class GameNeighbor : GameSystem { }
+            }
+            """;
+
+        var (generatedTrees, diagnostics) = RunGeneratorAfterEdit(source, source.Replace("1f;", edited));
+
+        AssertNoDiagnostic(diagnostics, "CS8785");
+        AssertDiagnostic(diagnostics, warning, DiagnosticSeverity.Warning);
+        string generated = string.Concat(generatedTrees);
+        Assert.Contains("RegisterComponentSchema(\"TestGame.Health\"", generated);
+        Assert.Contains("\"TestGame.EntityNeighbor\"", generated);
+        Assert.Contains("\"TestGame.GameNeighbor\"", generated);
+    }
+
+    /// <summary>
+    /// Each model that a pipeline keeps compares every <see cref="Location"/> that it holds. Roslyn reuses the old model
+    /// when the new one is equal to it, and a location of the old model points into a file that is not in the compilation.
+    /// </summary>
+    [Fact]
+    public void Models_CompareEachLocationThatTheyHold()
+    {
+        Location location = CSharpSyntaxTree.ParseText("class Edited { }").GetRoot().GetLocation();
+        var compared = new Dictionary<string, bool>();
+        foreach (Type model in typeof(EntitySystemGenerator).Assembly.GetTypes())
+        {
+            if (!model.GetInterfaces().Contains(typeof(IEquatable<>).MakeGenericType(model)))
+                continue;
+            foreach (FieldInfo field in model.GetFields().Where(field => field.FieldType == typeof(Location)))
+            {
+                object withoutLocation = Activator.CreateInstance(model, nonPublic: true)!;
+                object withLocation = Activator.CreateInstance(model, nonPublic: true)!;
+                Assert.Equal(withoutLocation, withLocation);
+                field.SetValue(withLocation, location);
+                compared.Add($"{model.Name}.{field.Name}", !withoutLocation.Equals(withLocation));
+            }
+        }
+
+        Assert.NotEmpty(compared);
+        Assert.Empty(compared.Where(field => !field.Value).Select(field => field.Key));
+    }
+
+    /// <summary>
+    /// A type with a base list on two of its parts, and two types whose names differ only in case, each register one time.
+    /// Roslyn refuses a second generated file of one name, compares the names without case, and then drops every file.
+    /// </summary>
+    [Theory]
+    [InlineData("""
+        public partial struct Walk : IEntitySystem { public void Execute(ref Health health, float deltaTime) { } }
+        public partial struct Walk : IEntitySystem { }
+        """, "TestGame.Walk")]
+    [InlineData("""
+        public partial struct Walk : System.IDisposable { public void Dispose() { } }
+        public partial struct Walk : IEntitySystem { public void Execute(ref Health health, float deltaTime) { } }
+        """, "TestGame.Walk")]
+    [InlineData("""
+        public partial struct Walk : IEntitySystem { public void Execute(ref Health health, float deltaTime) { } }
+        public partial struct WALK : IEntitySystem { public void Execute(ref Health health, float deltaTime) { } }
+        """, "TestGame.Walk", "TestGame.WALK")]
+    [InlineData("""
+        public partial class Spawn : GameSystem { }
+        public partial class Spawn : GameSystem { }
+        """, "TestGame.Spawn")]
+    [InlineData("""
+        public partial class Spawn : GameSystem { }
+        public partial class SPAWN : GameSystem { }
+        """, "TestGame.Spawn", "TestGame.SPAWN")]
+    [InlineData("""
+        [AiInput("Fear")] public static class Fear { public static float Read(GameEngine.Entity agent) => 1f; }
+        [AiInput("FEAR")] public static class FEAR { public static float Read(GameEngine.Entity agent) => 1f; }
+        """, "TestGame.Fear", "TestGame.FEAR")]
+    public void GeneratedFiles_OfTypesInPartsOrAlikeButForCase_RegisterEachTypeOnce(string declarations, params string[] types)
+    {
+        string source = $$"""
+            using System.Runtime.InteropServices;
+            using GameEngine.Scripting;
+
+            namespace TestGame
+            {
+                [StructLayout(LayoutKind.Sequential)]
+                public struct Health : IComponent { public float Value; }
+
+                {{declarations}}
+            }
+            """;
+
+        var (outputCompilation, trees, diagnostics) = RunGenerator(source, stubsInOwnAssembly: true);
+
+        Assert.Empty(diagnostics);
+        Assert.Empty(outputCompilation.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error));
+        string generated = string.Concat(trees);
+        Assert.Equal(types, Regex.Matches(generated, @"Register(?:EntitySystem|GameSystem|Input)\(\s*(?:""|typeof\(global::)([\w.]+)")
+            .Select(registration => registration.Groups[1].Value).OrderBy(type => Array.IndexOf(types, type)));
+    }
+
+    /// <summary>
+    /// The model of a type comes from its first part with a base list. An Order that is in another file keeps its value.
+    /// </summary>
+    [Theory]
+    [InlineData("partial struct Walk : System.IDisposable { public void Dispose() { } }",
+        "partial struct Walk : IEntitySystem { public void Execute(ref Health health, float deltaTime) { } public int Order => 5; }")]
+    [InlineData("partial struct Walk : IEntitySystem { public void Execute(ref Health health, float deltaTime) { } }",
+        "partial struct Walk { public int Order => 5; }")]
+    [InlineData("partial class Spawn : GameSystem { }", "partial class Spawn { public override int Order => 5; }")]
+    public void Order_InAnotherFileThanTheFirstBaseList_ReachesTheRegistration(string firstPart, string secondPart)
+    {
+        string first = $$"""
+            using GameEngine.Scripting;
+            namespace TestGame
+            {
+                [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+                public struct Health : IComponent { public float Value; }
+                public {{firstPart}}
+            }
+            """;
+        string second = $$"""
+            using GameEngine.Scripting;
+            namespace TestGame { public {{secondPart}} }
+            """;
+        var compilation = CreateCompilation(first)
+            .AddSyntaxTrees(CSharpSyntaxTree.ParseText(second, path: "SecondPart.cs"));
+
+        CSharpGeneratorDriver.Create(new EntitySystemGenerator())
+            .RunGeneratorsAndUpdateCompilation(compilation, out var outputCompilation, out var diagnostics);
+
+        Assert.Empty(diagnostics);
+        Assert.Empty(outputCompilation.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error));
+        string generated = string.Concat(outputCompilation.SyntaxTrees.Except(compilation.SyntaxTrees));
+        Assert.Matches(@"Register(?:Entity|Game)System\([^;]*?,\s*5\b", generated);
+    }
+
+    /// <summary>
+    /// A game can declare types with the names that the generated code uses, and namespaces with the names of its roots.
+    /// The generated files still compile, and the runtime still calls each registration when the assembly loads.
+    /// </summary>
+    [Fact]
+    public void GeneratedFiles_InAGameThatDeclaresTheirNames_CompileAndRegister()
+    {
+        const string source = """
+            public class ModuleInitializerAttribute : global::System.Attribute { }
+            public class Unsafe { }
+            public class Math { }
+            public class Span<T> { }
+            public class ReadOnlySpan<T> { }
+            public class ReadOnlyOptional<T> { }
+            public class Ecs { }
+            public class ChunkQueryNative { }
+            public class GameSystemRunner { }
+
+            namespace TestGame.System { public class Clock { } }
+            namespace TestGame.GameEngine { public class Clock { } }
+            namespace TestGame.Combat { public class Clock { } }
+
+            namespace Combat
+            {
+                using global::System.Runtime.InteropServices;
+                using global::GameEngine.Scripting;
+
+                [StructLayout(LayoutKind.Sequential)] public struct Health : IComponent { public float Value; }
+                [StructLayout(LayoutKind.Sequential)] public struct Armor : IComponent { public float Value; }
+                [StructLayout(LayoutKind.Sequential)] public struct Shield : IComponent { public float Value; }
+                [StructLayout(LayoutKind.Sequential)] public struct Frozen : IComponent { public float Value; }
+                [StructLayout(LayoutKind.Sequential)] public struct Resistance<T> : IComponent where T : unmanaged { public T Value; }
+                public struct Fire { public float Value; }
+                public struct Frost { public float Value; }
+                public struct Poison { public float Value; }
+                public struct Shock { public float Value; }
+            }
+
+            namespace TestGame
+            {
+                using global::GameEngine;
+                using global::GameEngine.Scripting;
+
+                [Without(typeof(global::Combat.Frozen), typeof(global::Combat.Resistance<global::Combat.Shock>))]
+                public partial struct DamageSystem : IEntitySystem
+                {
+                    public void Execute(ref global::Combat.Health health, in global::Combat.Armor armor,
+                        ref global::Combat.Resistance<global::Combat.Fire> fire, in global::Combat.Resistance<global::Combat.Frost> frost,
+                        global::GameEngine.Scripting.ReadOnlyOptional<global::Combat.Shield> shield,
+                        global::GameEngine.Scripting.ReadOnlyOptional<global::Combat.Resistance<global::Combat.Poison>> poison,
+                        Entity self, EntityCommands commands, float deltaTime) { }
+                }
+
+                public partial class ScoreSystem : GameSystem { }
+            }
+            """;
+
+        var (outputCompilation, _, _) = RunGeneratorSchemaHub(source, stubsInOwnAssembly: true);
+        Assert.Empty(outputCompilation.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error));
+
+        ISymbol[] registrations = outputCompilation.GetSymbolsWithName(name => name.StartsWith("__Register", StringComparison.Ordinal),
+            SymbolFilter.Member).Where(method => !method.GetAttributes().IsEmpty).ToArray();
+        Assert.Equal(new[] { "__RegisterComponentSchemas", "__RegisterGameSystem", "__RegisterSystem" },
+            registrations.Select(method => method.Name).Order(StringComparer.Ordinal));
+        Assert.All(registrations, method => Assert.Equal("System.Runtime.CompilerServices.ModuleInitializerAttribute",
+            Assert.Single(method.GetAttributes()).AttributeClass!.ToDisplayString()));
     }
 
     [Fact]
@@ -2842,14 +3451,45 @@ class Outer
             }
             """;
 
-        var (_, hubText, diagnostics) = RunGeneratorSchemaHub(source);
+        var (outputCompilation, _, diagnostics) = RunGeneratorSchemaHub(source);
         AssertDiagnostic(diagnostics, "GE0025", DiagnosticSeverity.Warning);
 
-        var f = ParseHubFields(hubText, "TestGame.Holder");
+        var f = new LoadedHub(outputCompilation).Fields("TestGame.Holder");
         Assert.Equal(2, f.Count); // Nested is excluded
         Assert.False(f.ContainsKey("Nested"));
         Assert.Equal(0u, f["Before"].Offset);
         Assert.Equal(12u, f["After"].Offset); // the skipped 8-byte Inner still consumed layout
+    }
+
+    [Fact]
+    public void ComponentSchema_EntityField_IsTheEntityHandleFieldType()
+    {
+        // An entity field registers as the native EntityHandle field type (19), the 8 bytes of the engine's handle, so
+        // the scene saves the link and the Inspector picks an entity.
+        const string source = """
+            using System.Runtime.InteropServices;
+            using GameEngine;
+            using GameEngine.Scripting;
+
+            namespace TestGame
+            {
+                [StructLayout(LayoutKind.Sequential)]
+                public struct Gate : IComponent
+                {
+                    public float Before;
+                    public Entity Harbor;
+                    public float After;
+                }
+            }
+            """;
+
+        var (outputCompilation, _, diagnostics) = RunGeneratorSchemaHub(source);
+        AssertNoDiagnostic(diagnostics, "GE0025");
+
+        var f = new LoadedHub(outputCompilation).Fields("TestGame.Gate");
+        Assert.Equal(3, f.Count);
+        AssertHubField(f, "Harbor", 4, 8, 19);
+        AssertHubField(f, "After", 12, 4, 10);
     }
 
     [Fact]
@@ -2878,10 +3518,10 @@ class Outer
             }
             """;
 
-        var (_, hubText, diagnostics) = RunGeneratorSchemaHub(source);
+        var (outputCompilation, _, diagnostics) = RunGeneratorSchemaHub(source);
         Assert.DoesNotContain(diagnostics, d => d.Severity == DiagnosticSeverity.Error);
 
-        var f = ParseHubFields(hubText, "TestGame.Layered");
+        var f = new LoadedHub(outputCompilation).Fields("TestGame.Layered");
         Assert.Equal(2, f.Count);
         AssertHubField(f, "Layers", 4, 4, 22);
     }
@@ -2912,10 +3552,10 @@ class Outer
             }
             """;
 
-        var (_, hubText, diagnostics) = RunGeneratorSchemaHub(source);
+        var (outputCompilation, _, diagnostics) = RunGeneratorSchemaHub(source);
         Assert.DoesNotContain(diagnostics, d => d.Severity == DiagnosticSeverity.Error);
 
-        var f = ParseHubFields(hubText, "TestGame.Beacon");
+        var f = new LoadedHub(outputCompilation).Fields("TestGame.Beacon");
         Assert.Equal(2, f.Count);
         AssertHubField(f, "Point", 8, 24, 23);
     }
@@ -2941,11 +3581,12 @@ class Outer
             }
             """;
 
-        var (_, hubText, diagnostics) = RunGeneratorSchemaHub(source, stubsInOwnAssembly: true);
+        var images = new List<byte[]>();
+        var (outputCompilation, _, diagnostics) = RunGeneratorSchemaHub(source, stubsInOwnAssembly: true, images: images);
         Assert.DoesNotContain(diagnostics, d => d.Severity == DiagnosticSeverity.Error);
-        Assert.Contains(
-            "new GameEngine.ECS.ComponentFieldDesc(\"Soldier\", 4, 16, (GameEngine.ECS.ComponentFieldType)18, 42)",
-            hubText);
+
+        var soldier = new LoadedHub(outputCompilation, images).Fields("TestGame.Barracks")["Soldier"];
+        Assert.Equal((4u, 16u, (ushort)18, (ushort)42), soldier);
     }
 
     [Fact]
@@ -3006,11 +3647,11 @@ class Outer
             }
             """;
 
-        var (_, hubText, diagnostics) = RunGeneratorSchemaHub(source);
+        var (outputCompilation, _, diagnostics) = RunGeneratorSchemaHub(source);
         // Private fields are intentional hiding, not an unsupported type: no GE0025.
         AssertNoDiagnostic(diagnostics, "GE0025");
 
-        var f = ParseHubFields(hubText, "TestGame.Mixed");
+        var f = new LoadedHub(outputCompilation).Fields("TestGame.Mixed");
         Assert.Equal(2, f.Count);
         Assert.Equal(0u, f["Shown"].Offset);
         Assert.Equal(8u, f["AlsoShown"].Offset); // _hidden consumed 4 bytes at offset 4
@@ -3797,5 +4438,108 @@ class Outer
         Assert.Contains("Default = 40u", generated);
         Assert.Contains("Default = new float[] { 0f, 0f, 1.5f }", generated);
         Assert.Contains("Default = \"00112233-4455-6677-8899-aabbccddeeff\"", generated);
+    }
+
+    [Fact]
+    public void EntitySystem_SimulationAndUpdateRateAttributesEmitCompilableRegistration()
+    {
+        const string source = """
+            using System.Runtime.InteropServices;
+            using GameEngine.Scripting;
+
+            namespace TestGame
+            {
+                [StructLayout(LayoutKind.Sequential)]
+                public struct Counter : IComponent { public int Value; }
+
+                [SimulationSystem]
+                [UpdateEveryNRuns(3)]
+                public partial struct FixedDivisorSystem : IEntitySystem
+                {
+                    public void Execute(ref Counter c, float fixedDeltaTime) { c.Value += 1; }
+                }
+
+                [UpdateRateHz(10.0, SystemTime.Real, 2u)]
+                public partial struct FixedHzSystem : IEntitySystem
+                {
+                    public void Execute(ref Counter c, float deltaTime) { c.Value += 1; }
+                }
+            }
+            """;
+
+        var (outputCompilation, generatedTrees, diagnostics) = RunGenerator(source);
+        Assert.Empty(diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error));
+        Assert.Empty(outputCompilation.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error));
+
+        var allGenerated = string.Join("\n", generatedTrees.Select(t => t.ToString()));
+        Assert.Contains("cadence: global::GameEngine.Scripting.SystemCadence.Simulation", allGenerated);
+        Assert.Contains("rate: global::GameEngine.Scripting.SystemRate.EveryNRuns(3u)", allGenerated);
+        Assert.Contains("rate: global::GameEngine.Scripting.SystemRate.Hz(10, global::GameEngine.Scripting.SystemTime.Real, 2u)", allGenerated);
+    }
+
+    [Fact]
+    public void EntitySystem_InvalidRateAttributesReportGE0051WithoutBrokenCodegen()
+    {
+        const string source = """
+            using System.Runtime.InteropServices;
+            using GameEngine.Scripting;
+
+            namespace TestGame
+            {
+                [StructLayout(LayoutKind.Sequential)]
+                public struct Counter : IComponent { public int Value; }
+
+                [UpdateEveryNRuns(0)]
+                public partial struct ZeroDivisorSystem : IEntitySystem
+                {
+                    public void Execute(ref Counter c, float deltaTime) { }
+                }
+
+                [UpdateRateHz(double.NaN)]
+                public partial struct NanHzSystem : IEntitySystem
+                {
+                    public void Execute(ref Counter c, float deltaTime) { }
+                }
+
+                [UpdateRateHz(double.PositiveInfinity)]
+                public partial struct InfHzSystem : IEntitySystem
+                {
+                    public void Execute(ref Counter c, float deltaTime) { }
+                }
+
+                [UpdateRateHz(-5.0)]
+                public partial struct NegativeHzSystem : IEntitySystem
+                {
+                    public void Execute(ref Counter c, float deltaTime) { }
+                }
+
+                [UpdateEveryNRuns(2)]
+                [UpdateRateHz(10.0)]
+                public partial struct ConflictingRateSystem : IEntitySystem
+                {
+                    public void Execute(ref Counter c, float deltaTime) { }
+                }
+
+                [SimulationSystem]
+                [UpdateRateHz(10.0, SystemTime.Real)]
+                public partial struct SimulationRealTimeSystem : IEntitySystem
+                {
+                    public void Execute(ref Counter c, float fixedDeltaTime) { }
+                }
+
+                [UpdateRateHz(10.0, SystemTime.Real)]
+                [SimulationSystem]
+                public partial struct RealTimeThenSimulationSystem : IEntitySystem
+                {
+                    public void Execute(ref Counter c, float fixedDeltaTime) { }
+                }
+            }
+            """;
+
+        var (_, generatedTrees, diagnostics) = RunGenerator(source);
+        var rateErrors = diagnostics.Where(d => d.Id == "GE0051" && d.Severity == DiagnosticSeverity.Error).ToList();
+        Assert.Equal(7, rateErrors.Count);
+        Assert.Equal(2, rateErrors.Count(d => d.GetMessage().Contains("a simulation system always uses the fixed step; remove SystemTime.Real")));
+        Assert.Empty(generatedTrees);
     }
 }

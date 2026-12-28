@@ -5,6 +5,7 @@
 #include "Editor/Hierarchy/HierarchyReparentRules.h"
 #include "UndoRedo/CreateEmptyParentCommand.h"
 
+#include "Components/HierarchyQueries.h"
 #include "Components/Transform.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
@@ -41,7 +42,7 @@ std::vector<ECS::EntityHandle> TopmostInTreeOrder(ECS::World& world, std::span<c
             topmost.push_back(e);
     }
     std::sort(topmost.begin(), topmost.end(), [&world](const ECS::EntityHandle& a, const ECS::EntityHandle& b) {
-        return PrecedesInHierarchyTree(world, a, b);
+        return Components::PrecedesInHierarchy(world, a, b);
     });
     return topmost;
 }
@@ -142,15 +143,14 @@ EmptyParentResult CreateEmptyParent(ECS::World& world,
     HierarchyMoveStates group = MoveEntitiesKeepingWorldPose(world, grouped, newParent, 0);
 
     // Each entity's first state before the two moves, and its last after them.
-    std::vector<HierarchyEntityState> before = std::move(place.Before);
-    AppendNewStates(before, group.Before);
-    std::vector<HierarchyEntityState> after = std::move(group.After);
-    AppendNewStates(after, place.After);
+    AppendNewStates(place.Before, group.Before);
+    group.Before = std::move(place.Before);
+    AppendNewStates(group.After, place.After);
 
     EmptyParentResult result;
     result.NewParent = newParent;
     result.Command = std::make_unique<CreateEmptyParentCommand>(
-        "Create Empty Parent", &world, notifications, newParent, name, std::move(before), std::move(after));
+        "Create Empty Parent", &world, notifications, newParent, name, std::move(group));
     return result;
 }
 

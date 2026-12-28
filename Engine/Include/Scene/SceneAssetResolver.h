@@ -2,6 +2,7 @@
 
 #include "AssetCore/AssetTypes.h"
 #include "AssetCore/GUID.h"
+#include "Assets/ReferencesFoundByPath.h"
 
 #include <filesystem>
 #include <string_view>
@@ -50,6 +51,14 @@ class ISceneAssetResolver
     // [include] only to a file in one of these folders: an export ships and the editor watches only these files. A
     // read with no resolver, or a resolver that names no folder, follows every include.
     virtual std::vector<std::filesystem::path> GetSourceRoots() const = 0;
+
+    // Takes a reference whose GUID names no asset, so the reader uses the asset at its path. `reference` needs no User
+    // when it has the UserFile. The editor shows these references; a resolver without an editor can drop them.
+    virtual void NoteReferenceFoundByPath(ReferenceFoundByPath /*reference*/) const {}
+
+    // Drops the references above of the file `userFile`, before it is read from its start and after it is written.
+    // An empty path stands for the open scene.
+    virtual void ForgetReferencesFoundByPath(const std::filesystem::path& /*userFile*/) const {}
 };
 
 } // namespace GameEngine::Scene

@@ -2,6 +2,7 @@
 
 #include "FileSystem/SharedFileRead.h"
 #include "Types/Fnv1a.h"
+#include "Types/PathUtils.h"
 
 #include <cstring>
 
@@ -36,8 +37,7 @@ bool RenderPipelineAsset::Load()
         return false;
     }
 
-    const bool ok = ParseFromText(text, GetPath());
-    SetState(ok ? AssetState::Loaded : AssetState::Failed);
+    const bool ok = AdoptText(text);
     if (ok)
     {
         UpdateLastModifiedTime();
@@ -62,8 +62,7 @@ bool RenderPipelineAsset::LoadFromData(std::span<const uint8> data)
     text.resize(data.size());
     std::memcpy(text.data(), data.data(), data.size());
 
-    const bool ok = ParseFromText(text, GetPath());
-    SetState(ok ? AssetState::Loaded : AssetState::Failed);
+    const bool ok = AdoptText(text);
     return ok;
 }
 
@@ -73,6 +72,16 @@ void RenderPipelineAsset::Unload()
     m_Errors.clear();
     m_SourceHash = 0;
     SetState(AssetState::Unloaded);
+}
+
+bool RenderPipelineAsset::AdoptText(const std::string& text)
+{
+    const bool ok = ParseFromText(text, GetPath());
+    SetState(ok ? AssetState::Loaded : AssetState::Failed);
+    // The document keeps the text also when it does not load, and the inspector repairs it when it is a JSON object.
+    if (ok || nlohmann::json::parse(text, nullptr, false).is_object())
+        KeepSourceContent(text);
+    return ok;
 }
 
 bool RenderPipelineAsset::ParseFromText(const std::string& text, const std::filesystem::path& /*sourcePathForRelativeErrors*/)
@@ -132,7 +141,7 @@ bool RenderPipelineAsset::ParseFromText(const std::string& text, const std::file
         else
         {
             // Default to filename stem for basic UX.
-            m_Doc.pipelineName = GetPath().stem().string();
+            m_Doc.pipelineName = PathToNativeUtf8(GetPath().OnDisk().stem());
         }
 
         if (!j.contains("passes") || !j["passes"].is_array())

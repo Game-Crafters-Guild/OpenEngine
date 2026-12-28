@@ -675,8 +675,7 @@ TEST(OverlappingSourceRemap, RecreatingARenamedAwayPathLoadsItsOwnInstance)
     EXPECT_EQ(manager.GetAsset(oldGuid).get(), fresh.get());
     EXPECT_EQ(manager.GetAsset(renamedGuid).get(), renamed.get())
         << "the fresh document must not replace the renamed asset's instance";
-    // Each instance carries the registry's path for its own GUID (the
-    // registry's normalized form, case-folded on case-insensitive filesystems).
+    // Each instance carries the registry's path for its own GUID.
     AssetMetadata freshMeta{};
     AssetMetadata renamedMeta{};
     ASSERT_TRUE(reg.TryGetAssetMetadata(oldGuid, freshMeta));

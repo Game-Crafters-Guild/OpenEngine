@@ -18,9 +18,6 @@
 # - GE_CODESIGN_IDENTITY: Optional stable signing identity name/hash.
 # - GE_APP_EXECUTABLE: Optional executable path; when supplied, skip signing
 #   until the executable exists (useful for pre-link staging targets).
-# - GE_CODESIGN_SDK_LIBRARIES: ON signs only the libraries the bundle's staged
-#   SDK links (their Frameworks targets), each in place, and leaves the bundle
-#   unsigned. The Editor runs this before writing its engine_abi markers.
 #
 
 if(NOT APPLE)
@@ -55,39 +52,6 @@ if(_identity STREQUAL "")
 endif()
 if(_identity STREQUAL "")
   set(_identity "-")
-endif()
-
-# The engine_abi markers beside prebuilt engine-package modules fold the staged
-# SDK libraries' LC_UUID, which signing leaves alone, so neither the Editor's
-# signing of these libraries (GE_CODESIGN_SDK_LIBRARIES) nor the deep sign below
-# moves them (EnginePackageMarkersTest checks the markers against the signed
-# bundle). SDK symlinks resolve to their Frameworks targets here, so the
-# deduplicated and regular-file layouts behave identically.
-file(GLOB _sdk_dylibs "${GE_APP_BUNDLE}/Contents/MacOS/SDK/lib/*/*.dylib")
-set(_sdk_libraries "")
-foreach(_sdk_dylib IN LISTS _sdk_dylibs)
-  file(REAL_PATH "${_sdk_dylib}" _sdk_dylib_real)
-  if(EXISTS "${_sdk_dylib_real}")
-    list(FIND _sdk_libraries "${_sdk_dylib_real}" _sdk_library_index)
-    if(_sdk_library_index EQUAL -1)
-      list(APPEND _sdk_libraries "${_sdk_dylib_real}")
-    endif()
-  endif()
-endforeach()
-
-if(GE_CODESIGN_SDK_LIBRARIES)
-  foreach(_sdk_library IN LISTS _sdk_libraries)
-    execute_process(COMMAND chmod u+w "${_sdk_library}")
-    execute_process(
-      COMMAND "${_ge_codesign}" --force --sign "${_identity}" "${_sdk_library}"
-      RESULT_VARIABLE _sdk_rc
-      ERROR_VARIABLE _sdk_err
-    )
-    if(NOT _sdk_rc EQUAL 0)
-      message(FATAL_ERROR "CodesignMacAppBundle: codesign of '${_sdk_library}' failed (rc=${_sdk_rc})\n${_sdk_err}")
-    endif()
-  endforeach()
-  return()
 endif()
 
 # codesign reads a directory under Contents/MacOS whose name has an extension

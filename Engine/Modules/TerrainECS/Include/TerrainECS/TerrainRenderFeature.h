@@ -195,19 +195,14 @@ public:
     // consumer that draws one terrain a retire of that terrain from a retire of any other.
     uint64 GetTerrainRetireGeneration(uint32 handleIndex) const;
 
-    // Monotonic count of every change to the terrain TEXTURE content grass placement samples —
-    // height, splat, normal and colour, unified or atlas — plus every texture retirement. Bumped where the
-    // write is QUEUED rather than where it is flushed, so a reader that consults it while declaring
-    // this frame's render graph already sees a change the same frame's flush will apply.
+    // Monotonic count of every change to the terrain TEXTURE content (height, splat, normal and colour,
+    // unified or atlas) and of every texture retirement, bumped where the write is QUEUED: a reader during
+    // this frame's declare sees the change its flush applies. Grass placement and reflection probes read it.
     //
-    // It exists because that content has no CPU-side bytes to compare: an idle-elision gate can
-    // compare the params array byte for byte, but not a heightmap. Deliberately conservative — a
-    // queued upload bumps it whether or not the texels differ — so it can only cost a recompute,
-    // never hide one.
-    uint64 GetGrassPlacementContentEpoch() const
-    {
-        return m_GrassContentEpoch.load(std::memory_order_acquire);
-    }
+    // That content has no CPU-side bytes to compare, so the count stands in for them. It is conservative:
+    // a queued upload bumps it whether or not the texels differ. The CBT tree's split and merge for the
+    // camera write no terrain texture and do not move it.
+    uint64_t ContentVersion() const override { return m_ContentVersion.load(std::memory_order_acquire); }
 
     // The terrain params array and the material table published with it, as last uploaded, for a
     // caller that must compare content rather than trust a version. Both are copied under one lock,
@@ -263,7 +258,7 @@ public:
     void RegisterSplatmapBindless(TerrainHandle handle,
                                   Engine::Renderer::RenderServices& rs);
 
-    // ---- Per-terrain GPU normal maps (R16G16_FLOAT: XZ normal components) ----
+    // ---- Per-terrain GPU normal maps (R16G16_FLOAT: the slope dh/dx, dh/dz) ----
 
     void UploadNormalmap(TerrainHandle handle,
                          const uint8* rg8Data, uint32 width, uint32 height);
@@ -371,7 +366,7 @@ public:
 
     // ---- Phase E atlas splat + normal surface sources (quality-sweep slice 1) ----
     //
-    // Splat (RGBA8, 4 layer weights) and normal (R16G16_FLOAT, world nx/nz) ride the SAME slot
+    // Splat (RGBA8, 4 layer weights) and normal (R16G16_FLOAT, the slope dh/dx, dh/dz) ride the SAME slot
     // geometry / apron / edge ownership as the height atlas (AtlasDim^2), packed CPU-side by the
     // multi-component PackTileComponentsIntoSlot. Unlike the compute-bound height atlas, these are
     // sampled PER-PIXEL by the surface fragment, so they are registered BINDLESS (GE_BTEX) exactly
@@ -503,16 +498,18 @@ public:
     // material rather than to a detectable error.
     //
     // `deviceFrameIndex` is a CHANGE TOKEN, not the element: IDevice::GetFrameIndex() reports a
-    // slot in [0, framesInFlight), a domain too narrow to name the last of kMaxFrames elements,
+    // slot in [0, framesInFlight), a domain too narrow to name the last of kParamsRingSlots elements,
     // so reducing its value directly would cap the rotation at the device's pacing and leave
     // that element allocated but never written. The rotation is one element per device frame
-    // instead (m_ParamsFrameCounter), which is what makes the reuse distance kMaxFrames: the
-    // write to element k lands at frame F and k was last read at F-kMaxFrames. This call runs
+    // instead (m_ParamsFrameCounter), which is what makes the reuse distance kParamsRingSlots: the
+    // write to element k lands at frame F and k was last read at F-kParamsRingSlots. This call runs
     // in the extraction tick — the application UPDATE phase — where the newest frame the device
     // has PROVEN complete is only F-framesInFlight-1, not F-framesInFlight
-    // (FrameBufferAllocator::BeginFrame states the rule). kMaxFrames must therefore EXCEED the
+    // (FrameBufferAllocator::BeginFrame states the rule). The ring must therefore EXCEED the
     // device's pacing; it is sized from kMaxSupportedFramesInFlight so the relation holds on a
     // backend that paces deeper than today's three, rather than by matching the current pacing.
+    // A view also reads the element of its previous rendered frame, up to
+    // kTerrainParamsMaxPreviousFrameGap frames back, so the ring holds that many elements more.
     // The buffer carries no BufferCreateFlags::FrameSlotted: that flag diagnoses any write
     // outside an acquired frame, which is the right question only for a ring sized AT the
     // pacing, and would fire on every legitimate write to this one.
@@ -524,7 +521,7 @@ public:
                                   uint32 deviceFrameIndex);
     // `paramsSlot` is a published element index (GetLastTerrainParamsSlot); the modulo is a
     // bounds guard, not a rotation.
-    Rendering::BufferHandle GetTerrainParamsSSBO(uint32 paramsSlot) const { return m_TerrainParamsSSBO[paramsSlot % kMaxFrames]; }
+    Rendering::BufferHandle GetTerrainParamsSSBO(uint32 paramsSlot) const { return m_TerrainParamsSSBO[paramsSlot % kParamsRingSlots]; }
     // Wind volumes the grass shaders sample, addressed by the same published slot as the
     // params. The extraction tick uploads them right after UploadTerrainParamsArray.
     GrassWindVolumeRing& GrassWindVolumes() { return m_GrassWindVolumes; }
@@ -532,14 +529,14 @@ public:
     // The material table every terrain surface indexes through TerrainGPUParams::LayerRole.
     // Valid from Initialize onward (a zero-filled minimum table is created there), because an
     // unbound set-2 SSBO is a null descriptor and a device fault rather than a missing texture.
-    Rendering::BufferHandle GetTerrainMaterialTableSSBO(uint32 paramsSlot) const { return m_TerrainMaterialTableSSBO[paramsSlot % kMaxFrames]; }
-    uint32 GetTerrainMaterialCount(uint32 paramsSlot) const { return m_TerrainMaterialCount[paramsSlot % kMaxFrames]; }
+    Rendering::BufferHandle GetTerrainMaterialTableSSBO(uint32 paramsSlot) const { return m_TerrainMaterialTableSSBO[paramsSlot % kParamsRingSlots]; }
+    uint32 GetTerrainMaterialCount(uint32 paramsSlot) const { return m_TerrainMaterialCount[paramsSlot % kParamsRingSlots]; }
     // The parsed material libraries extraction authors that table from. Owned by the table's
     // owner; main-thread only, like the extraction pass that reads it.
     TerrainMaterialLibraryCache& MaterialLibraries() { return m_MaterialLibraries; }
-    uint32 GetTerrainParamsCount(uint32 paramsSlot) const { return m_TerrainParamsCount[paramsSlot % kMaxFrames]; }
-    uint32 GetTerrainGrassActiveCount(uint32 paramsSlot) const { return m_TerrainGrassActiveCount[paramsSlot % kMaxFrames]; }
-    uint32 GetTerrainGrassMaxBladeSegments(uint32 paramsSlot) const { return m_TerrainGrassMaxBladeSegments[paramsSlot % kMaxFrames]; }
+    uint32 GetTerrainParamsCount(uint32 paramsSlot) const { return m_TerrainParamsCount[paramsSlot % kParamsRingSlots]; }
+    uint32 GetTerrainGrassActiveCount(uint32 paramsSlot) const { return m_TerrainGrassActiveCount[paramsSlot % kParamsRingSlots]; }
+    uint32 GetTerrainGrassMaxBladeSegments(uint32 paramsSlot) const { return m_TerrainGrassMaxBladeSegments[paramsSlot % kParamsRingSlots]; }
     // Aggregates over the grass-enabled rows of a params slot, reduced at upload time because the
     // params themselves live only on the GPU. Grass placement is camera-relative, so its CPU side
     // needs the WORST case across terrains to size one dispatch window and one instance budget:
@@ -579,31 +576,45 @@ public:
     };
     GrassPlacementSummary GetTerrainGrassPlacementSummary(uint32 paramsSlot) const
     {
-        return m_TerrainGrassPlacement[paramsSlot % kMaxFrames];
+        return m_TerrainGrassPlacement[paramsSlot % kParamsRingSlots];
     }
     uint32 GetLastTerrainParamsSlot() const { return m_LastTerrainParamsSlot.load(std::memory_order_acquire); }
+    // The extraction frame that wrote element `paramsSlot`: the params uploads counted from the first, one per frame.
+    // A reader that kept an element's slot and this number can tell whether the element still holds that frame.
+    uint32 GetTerrainParamsExtractionFrame(uint32 paramsSlot) const
+    {
+        return m_TerrainParamsExtractionFrame[paramsSlot % kParamsRingSlots];
+    }
 
     // ---- Active terrain instances (extracted from ECS) ----
 
-    void SetActiveTerrains(std::vector<TerrainInstanceInfo> terrains);
+    // Return the old rows so extraction can reuse their storage on the next update.
+    std::vector<TerrainInstanceInfo> SetActiveTerrains(std::vector<TerrainInstanceInfo> terrains);
     // The active terrains in DrawOrderKey order: the first is the drawn one.
     std::vector<TerrainInstanceInfo> GetActiveTerrains() const;  // returns by value under lock
     // The drawn terrain, the only one the CBT and its grass draw; empty when no terrain is active.
     std::optional<TerrainInstanceInfo> GetDrawnTerrain() const;
-    // The height textures of the first active terrain (the one the CBT renderer draws), copied
-    // under the lock without the rest of its info. Present is false when no terrain is active.
+    // Copies the drawn terrain into `out` under lock so callers reuse `out.AtlasRowBytes` capacity across frames.
+    // Returns false when no terrain is active.
+    bool CopyDrawnTerrain(TerrainInstanceInfo& out) const;
+    // Finds the active terrain row index matching `terrainIndex` under lock without copying the active vector.
+    bool FindActiveTerrainRow(uint32_t terrainIndex, uint32_t& outRow) const;
+    // The height textures and handle index of the drawn terrain, copied under the lock without the rest of
+    // its info. Present is false when no terrain is active.
     struct ActiveHeightSource
     {
         bool Present = false;
         Rendering::TextureHandle HeightmapTexture;
         bool AtlasBacked = false;
         Rendering::TextureHandle AtlasHeightTexture;
+        uint32_t TerrainIndex = 0u;
     };
     ActiveHeightSource GetActiveHeightSource() const;
     // Whether a view whose effective layers are `viewLayers` draws the first active terrain, the one the
     // CBT renderer draws: false when no terrain is active or their layers share none.
     bool ViewDrawsActiveTerrain(Rendering::RenderLayerMask viewLayers) const;
-    // Whether a view of `purpose` draws the terrain: a Game, Scene or preview view. A capture view does not.
+    // Whether a view of `purpose` draws the terrain from a pipeline node: a Game, Scene or preview view. A
+    // capture view does not; a reflection probe face gets the terrain through the forward emit.
     static bool PurposeDrawsTerrain(Rendering::ViewPurpose purpose)
     {
         return purpose == Rendering::ViewPurpose::Game || purpose == Rendering::ViewPurpose::EditorScene ||
@@ -624,12 +635,14 @@ public:
     void TryCleanupStaleViews(uint32 frameIndex, Engine::Renderer::RenderServices& rs);
 
 private:
-    // Depth of the params ring: deepest pacing any backend reports, plus the
-    // update-phase slot, because UploadTerrainParamsArray runs in the extraction
-    // tick and so must write an element no frame in flight can still be reading.
+    // Deepest pacing any backend reports, plus the update-phase slot: the frames a retired resource
+    // waits, because UploadTerrainParamsArray runs in the extraction tick.
     static constexpr uint32 kMaxFrames =
         Rendering::IDevice::kMaxSupportedFramesInFlight + 1u;
-    static_assert(GrassWindVolumeRing::kSlots == kMaxFrames,
+    // Depth of the params ring: kMaxFrames, so the tick writes an element no frame in flight can still be
+    // reading, plus the elements a view keeps for its previous rendered frame.
+    static constexpr uint32 kParamsRingSlots = kMaxFrames + kTerrainParamsMaxPreviousFrameGap;
+    static_assert(GrassWindVolumeRing::kSlots == kParamsRingSlots,
                   "wind volumes are addressed by the params slot");
 
     void CreateSamplers(Rendering::IDevice* device);
@@ -700,14 +713,14 @@ private:
 
     GrassWindVolumeRing m_GrassWindVolumes;
     // Per-frame terrain params SSBO (array of TerrainGPUParams, one per terrain).
-    Rendering::BufferHandle m_TerrainParamsSSBO[kMaxFrames] = {};
-    uint32 m_TerrainParamsCapacity[kMaxFrames] = {};
-    uint32 m_TerrainParamsCount[kMaxFrames] = {};
+    Rendering::BufferHandle m_TerrainParamsSSBO[kParamsRingSlots] = {};
+    uint32 m_TerrainParamsCapacity[kParamsRingSlots] = {};
+    uint32 m_TerrainParamsCount[kParamsRingSlots] = {};
     // Per-frame material table (array of TerrainMaterialRecord), rotating on the SAME element as
     // the params array above so the two are always read as a pair.
-    Rendering::BufferHandle m_TerrainMaterialTableSSBO[kMaxFrames] = {};
-    uint32 m_TerrainMaterialCapacity[kMaxFrames] = {};
-    uint32 m_TerrainMaterialCount[kMaxFrames] = {};
+    Rendering::BufferHandle m_TerrainMaterialTableSSBO[kParamsRingSlots] = {};
+    uint32 m_TerrainMaterialCapacity[kParamsRingSlots] = {};
+    uint32 m_TerrainMaterialCount[kParamsRingSlots] = {};
     // Grows element `fi`'s material table to `capacity` records, zero-filling a freshly created
     // buffer so an unwritten entry shades black rather than sampling whatever the memory held.
     // Caller holds m_Mutex.
@@ -715,11 +728,12 @@ private:
     // The authored side of that table: parsed libraries, dropped on reload. Not guarded by
     // m_Mutex — extraction is its only reader and shares a thread with the reload dispatch.
     TerrainMaterialLibraryCache m_MaterialLibraries;
-    uint32 m_TerrainGrassActiveCount[kMaxFrames] = {};
-    uint32 m_TerrainGrassMaxBladeSegments[kMaxFrames] = {};
-    GrassPlacementSummary m_TerrainGrassPlacement[kMaxFrames] = {};
+    uint32 m_TerrainGrassActiveCount[kParamsRingSlots] = {};
+    uint32 m_TerrainGrassMaxBladeSegments[kParamsRingSlots] = {};
+    GrassPlacementSummary m_TerrainGrassPlacement[kParamsRingSlots] = {};
+    uint32 m_TerrainParamsExtractionFrame[kParamsRingSlots] = {};
     std::atomic<uint32> m_LastTerrainParamsSlot{0};
-    // Unwraps the device's wrapped frame slot so all kMaxFrames params elements rotate.
+    // Unwraps the device's wrapped frame slot so all kParamsRingSlots params elements rotate.
     // Ticked only by UploadTerrainParamsArray — the ring's single writer, once per extraction
     // — so the rotation is exactly one element per frame.
     Rendering::DeviceFrameCounter m_ParamsFrameCounter;
@@ -736,12 +750,12 @@ private:
     // that loaded the global value first sees a per-index value no older than it.
     std::vector<uint64> m_RetireGenerationByIndex;
     // Bumped wherever a terrain texture write is QUEUED, and by ReleaseTerrainResources (see
-    // GetGrassPlacementContentEpoch). Two queues reach those textures: staged copies drain through
+    // ContentVersion). Two queues reach those textures: staged copies drain through
     // m_PendingUploads, which only QueueBandUpload and QueueRegionUpload fill, and atlas bakes
     // drain through m_PendingBakes, which only QueueGpuHeightBake fills. Those three, plus
     // EnsureUnifiedEntry's clear and the retirement, cover the whole surface rather than each
     // caller having to remember.
-    std::atomic<uint64> m_GrassContentEpoch{0};
+    std::atomic<uint64> m_ContentVersion{0};
     // See GetDeviceResourceEpoch.
     std::atomic<uint64> m_DeviceResourceEpoch{0};
     // The params array and its material table as last published, kept so a reader can compare
@@ -975,9 +989,9 @@ private:
     // Reset by every claim, so last frame's id can never be handed out for this frame.
     Rendering::RenderGraph::RGPassId m_RGHeightmapUploadPass = Rendering::RenderGraph::kInvalidId;
 
-    // ---- GPU height bake (slice-1b, GE_TERRAIN_GPU_BAKE) ----
+    // ---- GPU height bake ----
 public:
-    // Storage-image view of the atlas height texture (empty if not created / not GPU-bake).
+    // Storage-image view of the atlas height texture (empty if not created).
     Rendering::TextureViewHandle GetAtlasHeightStorageView(TerrainHandle handle) const;
     Rendering::TextureViewHandle GetAtlasNormalStorageView(TerrainHandle handle) const;
     Rendering::TextureViewHandle GetAtlasSplatStorageView(TerrainHandle handle) const;

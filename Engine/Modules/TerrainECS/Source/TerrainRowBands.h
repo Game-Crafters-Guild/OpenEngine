@@ -1,5 +1,6 @@
 #pragma once
 
+#include "TerrainECS/BakeBandRegion.h"
 #include "Types/Types.h"
 
 #include <atomic>
@@ -18,14 +19,8 @@ struct GpuSectorSplit;
 struct TerrainHeightBakePush;
 struct TileCoord;
 
-// One inclusive sample rectangle [MinX, MaxX] x [MinZ, MaxZ] of a bake pass.
-struct BakeBandRegion
-{
-    int32 MinX = 0;
-    int32 MinZ = 0;
-    int32 MaxX = 0;
-    int32 MaxZ = 0;
-};
+// The smallest rect that holds both `a` and `b`.
+BakeBandRegion UnionOf(const BakeBandRegion& a, const BakeBandRegion& b);
 
 // The sample `value` falls on along an axis of `samples` samples spanning `size` from `origin`,
 // rounded down or up: the edge of the sample rectangle that covers a world-space bound. The value
@@ -75,6 +70,15 @@ void FillExactGridAxes(float32 originX, float32 originZ, float32 sizeX, float32 
                        const Mathematics::WorldPosition& exactOrigin, uint32 width, uint32 height,
                        std::vector<float64>& outX, std::vector<float64>& outZ);
 
+// The side of the cells that a region bake divides its ground into (MakeDisjointRects), in samples: narrow enough that a
+// road across a tile bakes the cells along it, wide enough that a cell's border rows stay a small part of its work.
+inline constexpr int32 kGroundCellSamples = 16;
+
+// Replaces `rects`, which can overlap, by rects that share no sample and hold every sample of them, so bands on several
+// workers never write one sample. Each is the bounds of the samples covered in neighboring cells of `cellSamples`
+// samples a side: a chain of rects gives the cells along it, not its bounding box. One rect stays as it is.
+void MakeDisjointRects(std::vector<BakeBandRegion>& rects, int32 cellSamples);
+
 // Row-band height for splitting a large bake across pool workers (RunRowBands). A wide bake is
 // dominated by per-texel evaluation that is a pure function of the sample's world position, so
 // partitioning a region's rows is byte-identical to one whole-region call (the region-vs-full
@@ -96,10 +100,9 @@ enum class ShortLastBand : uint8
     JoinsPrevious, // They join the band before them: a region of bandRows rows or more has no shorter band.
 };
 
-// Minimum total touched-texel count to justify a parallel dispatch. Below it the serial path runs
-// (a brush dab is ~2k texels/tile; the fan-out would cost more than the work); a large-radius
-// modifier edit is ~10^5+ texels and fans out.
-inline constexpr uint64 kParallelBakeMinTexels = 96u * 1024u;
+// The least texels that a pass gives to the pool. At about 3,000 a road already gains time, and a circle, which has the
+// cheapest texels, loses none. A brush dab, about 2,000 texels a tile, stays on the calling thread.
+inline constexpr uint64 kParallelBakeMinTexels = 4u * 1024u;
 
 // Applies rowFn(regionIndex, minX, maxX, z0, z1) to disjoint bands of `bandRows` rows, legal from a pool worker: on the
 // pool from kParallelBakeMinTexels texels, else on this thread, each region whole, or in bands with `cancel`. No band

@@ -1,6 +1,8 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 
-// Mesh-coherent group compaction (draw consolidation, pass 2 of 2).
+// Mesh-coherent group compaction (draw consolidation, the last of three passes:
+// scatter, row sums, compaction).
 //
 // The scatter pass writes each slice's records into per-(class, mesh) rows of
 // a STAGING block (per-row cursors -> dense within a row, mesh-pure by
@@ -15,30 +17,18 @@
 // One thread per CAPACITY slot of the slice (the scatter's staging domain).
 // A thread maps its slot to a table row by binary search over the row
 // recordOffsets (exclusive capacity prefix, strictly increasing), then:
-//   - the run's FIRST capacity slot (dead or alive) also sums the run's live
-//     counts into the run count slot — cursors are stable post-barrier, so
-//     this needs no atomic;
+//   - the first capacity slot of the run's LAST row (dead or alive) writes the
+//     run count: the live records of the rows before it in the run plus its own;
 //   - live slots (t < row live count) copy record + indirection to
 //     dstBase(row) + t, rewriting firstInstance to the destination slot (the
 //     VS indexes the shared indirection buffer with gl_InstanceIndex).
-// Cursor values can exceed a row's capacity when the captured-snapshot
-// invariant breaks (the overflow tripwire fired at scatter time); min() keeps
-// this pass inside the snapshot domain — same self-healing one-frame-drop.
 //
-// Per-thread cost: O(log rows) search + O(run position) cached cursor reads.
-// Runs average ~11 rows on city content; a degenerate mega-run costs its
-// records a linear cursor walk (L2-resident, latency-hidden) — accepted.
+// Per-thread cost: O(log rows) search + a fixed number of cursor and sum reads.
+// A run can span most rows of the table, so no thread may walk its rows.
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-// Mirrors GPUDrawStreamBuilder::BatchTableEntry (16 B std430); the slice's
-// scatter table, rows sorted by (classKey, orderedMeshAxis | parity).
-struct BatchTableEntry {
-    uint materialIndex;
-    uint meshIndex;      // ordered mesh axis | parity bit 24 (unused here)
-    uint recordOffset;   // slice-relative exclusive prefix of capacities
-    uint capacity;       // snapshot live-instance count
-};
+#include "Includes/draw_stream_row_passes.glsl"
 
 struct VkDrawIndexedIndirectCommand {
     uint indexCount;
@@ -48,21 +38,10 @@ struct VkDrawIndexedIndirectCommand {
     uint firstInstance;
 };
 
-layout(set = 0, binding = 0, std430) restrict readonly buffer BatchTableBuffer {
-    BatchTableEntry batchTable[];
-};
-
 // Per-row run map, CPU-built alongside the table (same ring upload — one
 // snapshot). x = the run's first row index, y = the run's count-slot index.
 layout(set = 0, binding = 1, std430) restrict readonly buffer RowRunBuffer {
     uvec2 rowRun[];
-};
-
-// Shared cursor arena: [cursorBase, cursorBase+rowCount) = the slice's
-// scatter row cursors (read); [countBase, countBase+runCount) = the per-run
-// draw counts this pass writes (the DrawIndexedIndirectCount count slots).
-layout(set = 0, binding = 2, std430) restrict coherent buffer BatchCursorsBuffer {
-    uint cursors[];
 };
 
 layout(set = 0, binding = 3, std430) restrict buffer DrawCommandsBuffer {
@@ -72,27 +51,6 @@ layout(set = 0, binding = 3, std430) restrict buffer DrawCommandsBuffer {
 layout(set = 0, binding = 4, std430) restrict buffer IndirectionBuffer {
     uint indirection[];
 };
-
-layout(push_constant) uniform PushConstants {
-    uint recordCount;    // slice capacity domain (snapshotRecords)
-    uint rowCount;       // slice table rows
-    uint cursorBase;     // arena-absolute base of the slice's row cursors
-    uint countBase;      // arena-absolute base of the slice's run count slots
-    uint srcRecordBase;  // arena-absolute staging block base (scatter output)
-    uint dstRecordBase;  // arena-absolute draw block base (consumer input)
-    // != 0 for a crossfade TAIL region. The tail has the same row layout as the
-    // head — same table, same recordOffsets, same runs — so it compacts through
-    // this same shader, with one difference: its records are claimed in PAIRS,
-    // so the written prefix is always even. A row whose capacity is odd and
-    // whose tail filled would otherwise report one slot the scatter refused to
-    // write, and that unwritten record would compact into the draw block.
-    uint pairedRecords;
-} pc;
-
-uint RowLive(uint row) {
-    uint live = min(cursors[pc.cursorBase + row], batchTable[row].capacity);
-    return (pc.pairedRecords != 0u) ? (live & ~1u) : live;
-}
 
 void main() {
     uint s = gl_GlobalInvocationID.x;
@@ -114,35 +72,29 @@ void main() {
     }
     uint row = lo - 1u;
     uint t = s - batchTable[row].recordOffset;
+    uint live = RowLive(row);
     uint runStart = rowRun[row].x;
 
-    // Run count writer: the run's first capacity slot exists for every run
-    // (rows only exist with capacity > 0), whether or not its record is live.
-    if (row == runStart && t == 0u) {
-        uint total = 0u;
-        for (uint i = runStart; i < pc.rowCount && rowRun[i].x == runStart; ++i) {
-            total += RowLive(i);
+    // The first slot of the run's last row exists for every run (rows only exist
+    // with capacity > 0), whether or not its record is live.
+    bool endsRun = row + 1u == pc.rowCount || rowRun[row + 1u].x != runStart;
+    bool writesRunCount = t == 0u && endsRun;
+    bool copiesRecord = t < live; // else a culled hole, which never lands in the dense draw block
+    if (writesRunCount || copiesRecord) {
+        uint liveBefore = LiveBeforeRow(row) - LiveBeforeRow(runStart); // in the run
+        if (writesRunCount) {
+            cursors[pc.countBase + rowRun[row].y] = liveBefore + live;
         }
-        cursors[pc.countBase + rowRun[row].y] = total;
+        if (copiesRecord) {
+            // Dense mesh-major destination: the run base (the first row's capacity prefix — CPU-known, what
+            // the publisher's cmdByteOffset points at) plus the live records before this one in the run.
+            uint src = pc.srcRecordBase + s;
+            uint dst = pc.dstRecordBase + batchTable[runStart].recordOffset + liveBefore + t;
+            VkDrawIndexedIndirectCommand cmd = drawCommands[src];
+            cmd.firstInstance = dst; // arena-global slot: VS reads indirection[dst]
+            drawCommands[dst] = cmd;
+            indirection[dst]  = indirection[src];
+        }
     }
-
-    if (t >= RowLive(row)) {
-        return; // culled hole — never lands in the dense draw block
-    }
-
-    // Dense mesh-major destination: run base (the run's first row's capacity
-    // prefix — CPU-known, what the publisher's cmdByteOffset points at) plus
-    // the live counts of the run's preceding rows.
-    uint dstLocal = batchTable[runStart].recordOffset;
-    for (uint i = runStart; i < row; ++i) {
-        dstLocal += RowLive(i);
-    }
-    dstLocal += t;
-
-    uint src = pc.srcRecordBase + s;
-    uint dst = pc.dstRecordBase + dstLocal;
-    VkDrawIndexedIndirectCommand cmd = drawCommands[src];
-    cmd.firstInstance = dst; // arena-global slot: VS reads indirection[dst]
-    drawCommands[dst] = cmd;
-    indirection[dst]  = indirection[src];
+    ReportRowReads();
 }

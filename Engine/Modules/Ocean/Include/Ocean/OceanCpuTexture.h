@@ -7,6 +7,11 @@
 #include <cmath>
 #include <vector>
 
+namespace GameEngine
+{
+class TextureAsset;
+} // namespace GameEngine
+
 namespace GameEngine::Ocean
 {
 
@@ -56,5 +61,10 @@ struct OceanCpuTextureRG
         return true;
     }
 };
+
+/// The red and green channels of the base level of `texture`, with sRGB bytes decoded to linear. A block-compressed
+/// level is decoded. A channel that the texture does not have is 1, or 0 in a BC4 texture, as on the GPU. Not valid
+/// when the texture holds no bytes, or blocks that this build cannot decode.
+OceanCpuTextureRG MakeOceanCpuTextureRG(const TextureAsset& texture);
 
 } // namespace GameEngine::Ocean

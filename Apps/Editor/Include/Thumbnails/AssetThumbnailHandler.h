@@ -51,14 +51,14 @@ public:
         (void)windowId;
         (void)frame;
     }
-    // Bind (or publish, on a pure RenderGraph frame) the window's rendered thumbnails to its UI.
+    // Bind the window's rendered thumbnails to its UI and publish them into `frame`.
     // Returns true when a binding was added or removed.
     virtual bool RegisterReadyThumbnailsRG(uint64_t windowId, UIManager* ui,
-                                           Rendering::RenderGraph::RGFrame* pureFrame)
+                                           Rendering::RenderGraph::RGFrame& frame)
     {
         (void)windowId;
         (void)ui;
-        (void)pureFrame;
+        (void)frame;
         return false;
     }
     // The UI asked for an engine texture name nothing has rendered in this window yet. A handler

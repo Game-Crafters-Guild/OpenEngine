@@ -244,6 +244,7 @@ enum class PointerCancelCause : std::uint8_t
     CapturerDisabled,   // the capture element was disabled before the release
     PointerStreamEnded, // the surface stopped receiving the pointer (its documents reset; in the editor also the Game View hidden or rebound)
     OtherButton,        // another button pressed during a locked drag
+    HandlerFailed,      // a handler threw during the press (UI::InvokeHandlerGuarded)
 };
 
 struct UIEvent
@@ -268,7 +269,13 @@ struct UIEvent
     float WindowY{0.0f};
     int Button{0};
     bool ButtonDown{false};
+    // The place of the press in a row of quick presses at one point, for the mouse button events and UI.ButtonClick: 1,
+    // and 2 for the second press of a double click. 0 for a click that no pointer made.
+    int ClickCount{0};
+    // The key's place, or the key that the layout prints while Ctrl or Command is held (HeardKeyCodes).
     int Key{0};
+    // The key that the user's layout prints at the place of Key, for a control that finds an item by its first letter.
+    int PrintedKey{0};
     int Mods{0};
     unsigned int Codepoint{0};           // for UI.TextInput events
     UI::IPlatformApi* Platform{nullptr}; // optional platform for text editing shortcuts

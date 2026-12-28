@@ -14,7 +14,7 @@ namespace GameEngine::Image
 namespace
 {
 // The signatures that start a PNG, a JPEG (its start-of-image marker and the next marker's
-// lead byte), the two GIF versions and a WebP RIFF container.
+// lead byte), the two GIF versions, a WebP RIFF container and a DDS container.
 constexpr std::array<uint8_t, 8> kPngSignature = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
 constexpr std::array<uint8_t, 3> kJpegSignature = {0xff, 0xd8, 0xff};
 constexpr std::array<uint8_t, 6> kGif87Signature = {'G', 'I', 'F', '8', '7', 'a'};
@@ -22,6 +22,7 @@ constexpr std::array<uint8_t, 6> kGif89Signature = {'G', 'I', 'F', '8', '9', 'a'
 constexpr std::array<uint8_t, 4> kRiffSignature = {'R', 'I', 'F', 'F'};
 constexpr std::array<uint8_t, 4> kWebpFormType = {'W', 'E', 'B', 'P'};
 constexpr size_t kWebpFormTypeOffset = 8;
+constexpr std::array<uint8_t, 4> kDdsSignature = {'D', 'D', 'S', ' '};
 
 bool StartsWith(std::span<const uint8_t> bytes, std::span<const uint8_t> signature)
 {
@@ -165,6 +166,8 @@ ImageFileFormat ReadImageFileFormat(std::span<const uint8_t> leadingBytes)
     if (StartsWith(leadingBytes, kRiffSignature) && leadingBytes.size() >= kWebpFormTypeOffset &&
         StartsWith(leadingBytes.subspan(kWebpFormTypeOffset), kWebpFormType))
         return ImageFileFormat::Webp;
+    if (StartsWith(leadingBytes, kDdsSignature))
+        return ImageFileFormat::Dds;
     return ImageFileFormat::Other;
 }
 

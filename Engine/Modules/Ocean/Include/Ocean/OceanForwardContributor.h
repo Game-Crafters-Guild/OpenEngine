@@ -13,13 +13,9 @@
 #include "Types/Types.h"
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
-
-namespace GameEngine
-{
-class Material;
-} // namespace GameEngine
 
 namespace GameEngine::Engine::Renderer
 {
@@ -64,16 +60,20 @@ public:
     // view. Static textures (caustics, user assets, IBL) are excluded: they
     // rest in ShaderResource and are never graph-written.
     // `passKeywords` are the keywords of the pass the surface draws in: those among
-    // kOceanSurfacePassKeywords pick the material registration.
+    // kOceanSurfacePassKeywords pick the material registration. `passFormats` is the format key that pass
+    // draws with, empty when it is not known before the record. A sea with holes draws the clipped program and
+    // every other sea the open one. Both build off the calling thread ahead of their use. While the needed one
+    // builds, the surface draws the other.
     bool BuildForwardCommand(Engine::Renderer::ForwardEmitContext& ctx,
                              ::GameEngine::Rendering::MaterialKeyword passKeywords,
+                             const std::optional<::GameEngine::Rendering::PipelineFormatKey>& passFormats,
                              Engine::Renderer::DrawCommand& outCommand,
                              std::span<const ::GameEngine::Rendering::RenderGraph::RGTexture>*
                                  outSampledCascades = nullptr);
 
-    // Asks the device for the surface pipeline that BuildForwardCommand binds for `viewId` in a pass
-    // with `passKeywords` and the attachments of `formats`. The build runs off the calling thread.
-    // Returns true when it asked for the pipeline.
+    // Asks the device for the surface pipelines that BuildForwardCommand binds for `viewId` in a pass
+    // with `passKeywords` and the attachments of `formats`: the program the sea needs now and, on a device that
+    // builds requests off the calling thread, the other one. Returns true when it asked for the needed one.
     bool RequestSurfacePipeline(::GameEngine::Rendering::ViewId viewId,
                                 ::GameEngine::Rendering::MaterialKeyword passKeywords,
                                 const ::GameEngine::Rendering::PipelineFormatKey& formats);
@@ -92,28 +92,51 @@ private:
     // Frees the released view's scratch (ViewRegistry::RegisterViewReleased).
     void ReleaseView(::GameEngine::Rendering::ViewId viewId);
     // The gates of BuildForwardCommand that hold without a frame: true when the surface draws into `viewId`.
+    // False for a view without a camera.
     bool DrawsSurfaceInto(::GameEngine::Rendering::ViewId viewId) const;
     // The camera of `viewId` in the view registry; null for a view without one.
     const ::GameEngine::Rendering::CameraData* ViewCamera(::GameEngine::Rendering::ViewId viewId) const;
-    // The clipmap-vertex variant of the material's base pipeline, culled or two-sided. Invalid while the
-    // material has no base pipeline.
+    // True when the surface draw of this frame binds the clip cascade: the bake is ready, the authored toggle is
+    // on and a clip source exists.
+    bool BindsClipCascade() const;
+    // The program that draws the sea's holes this frame.
+    OceanSurfaceProgram NeededProgram() const;
+
+    // The material of one program and its pipeline for the clipmap vertices, invalid while the material has no
+    // base pipeline. The material is null when its registration failed.
+    struct SurfaceDraw
+    {
+        Engine::Renderer::Material* Material = nullptr;
+        ::GameEngine::Rendering::GraphicsPipelineId Pipeline{};
+    };
+    // The draw of `program`. The material registers on first use (EnsureMaterial).
+    SurfaceDraw SurfaceDrawOf(::GameEngine::Rendering::IDevice& device,
+                              ::GameEngine::Rendering::MaterialKeyword passKeywords, OceanSurfaceProgram program,
+                              bool twoSided, bool compileOnWorker);
+    // The draw that this frame binds: `program`'s, or the other program's while the pipeline of `program` builds for
+    // `passFormats`. It asks the device for both. With neither one built it is `program`'s, which the record builds.
+    SurfaceDraw ChooseSurfaceDraw(::GameEngine::Rendering::IDevice& device, ViewScratch& scratch,
+                                  ::GameEngine::Rendering::MaterialKeyword passKeywords, OceanSurfaceProgram program,
+                                  bool twoSided,
+                                  const std::optional<::GameEngine::Rendering::PipelineFormatKey>& passFormats);
+    // The clipmap-vertex variant of the base pipeline of registration `index`, culled or two-sided. Invalid while
+    // the material has no base pipeline.
     ::GameEngine::Rendering::GraphicsPipelineId SurfacePipelineId(::GameEngine::Rendering::IDevice& device,
                                                                   const Engine::Renderer::Material& material,
-                                                                  ::GameEngine::Rendering::MaterialKeyword passKeywords,
-                                                                  bool twoSided);
+                                                                  size_t index, bool twoSided);
 
-    // The surface material for a pass with `passKeywords`, registered on first use with the pass
+    // The material of `program` for a pass with `passKeywords`, registered on first use with the pass
     // keywords among kOceanSurfacePassKeywords. With `compileOnWorker` the first registration compiles
     // its base pipeline on a worker (MaterialSystem::BaseCompileMode::Async), and the material has no
     // pipeline until the publish lands. Null when the registration failed.
     Engine::Renderer::Material* EnsureMaterial(::GameEngine::Rendering::MaterialKeyword passKeywords,
-                                               bool compileOnWorker);
+                                               OceanSurfaceProgram program, bool compileOnWorker);
 
     OceanRenderFeature& m_Feature;
     Engine::Renderer::RenderServices& m_RenderServices;
-    // The surface registrations, one per subset of kOceanSurfacePassKeywords, indexed by
-    // OceanSurfacePassKeywordSetIndex.
-    static constexpr size_t kMaterialCount = kOceanSurfacePassKeywordSetCount;
+    // The surface registrations, one per subset of kOceanSurfacePassKeywords and program, indexed by
+    // OceanSurfaceRegistrationIndex.
+    static constexpr size_t kMaterialCount = kOceanSurfaceRegistrationCount;
     Engine::Renderer::Material* m_Materials[kMaterialCount]{};
     bool m_MaterialInitAttempted[kMaterialCount]{};
 
@@ -143,6 +166,9 @@ private:
         std::vector<::GameEngine::Rendering::RenderGraph::RGTexture> SampledRG;
         // The surface pipeline of the last draw, invalid when that pass had the reflection slices.
         ::GameEngine::Rendering::GraphicsPipelineId SurfacePipeline{};
+        // The pipeline of the program that the view does not need, and its format key, as last asked for ahead.
+        ::GameEngine::Rendering::GraphicsPipelineId AheadPipeline{};
+        ::GameEngine::Rendering::PipelineFormatKey AheadFormats{};
     };
     FlatMap<::GameEngine::Rendering::ViewId, ViewScratch> m_Scratch;
     // Erases a view's scratch when the view is released.

@@ -4,7 +4,6 @@ project(Platform LANGUAGES CXX)
 
 set(PLATFORM_SOURCES
 	Source/Capabilities.cpp
-	Source/Platform.cpp
 	Source/Thread.cpp
 	Source/Toolbar/ClientToolbar.cpp
 )
@@ -25,11 +24,27 @@ endif()
 # Path-to-menu-tree construction: pure string work, every platform.
 list(APPEND PLATFORM_SOURCES Source/ContextMenu/ContextMenuBuilder.cpp)
 
+# The --window launch flag's value: pure string work, every platform.
+list(APPEND PLATFORM_SOURCES Source/WindowGeometry/WindowGeometry.cpp)
+
+# What a keyboard layout prints on a key: pure string work, every platform.
+list(APPEND PLATFORM_SOURCES Source/KeyStroke.cpp Source/KeyTexts.cpp)
+
 # The request-header rule both HttpClient backends apply.
 list(APPEND PLATFORM_SOURCES Source/HttpHeaderRules.cpp)
 
 # A child process's environment, built from this process's, and the program search: every platform.
 list(APPEND PLATFORM_SOURCES Source/Process.cpp)
+
+# The start of a program; on the web each start fails.
+if(WIN32)
+	list(APPEND PLATFORM_SOURCES Source/Program/ProgramStart_Win32.cpp)
+else()
+	list(APPEND PLATFORM_SOURCES Source/Program/ProgramStart.cpp)
+endif()
+
+# Whether a debugger is attached, and a stop in it: every platform.
+list(APPEND PLATFORM_SOURCES Source/Debugger.cpp)
 
 # The secret store (Platform/SecretStore.h): the name and value rules on every platform; the
 # store itself per platform below. The Linux store is chosen where libsecret is probed.
@@ -44,6 +59,12 @@ if(APPLE)
 	set_source_files_properties(Source/SpeechInput_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 else()
 	list(APPEND PLATFORM_SOURCES Source/SpeechInput_Stub.cpp)
+endif()
+
+# Thermal pressure state (Platform/ThermalState.h): NSProcessInfo on macOS;
+# inline Unknown fallback in the header on every other platform.
+if(APPLE)
+	list(APPEND PLATFORM_SOURCES Source/ThermalState/ThermalState_mac.mm)
 endif()
 
 # Images on the clipboard (Platform/Clipboard.h, ReadClipboardImage): read on Windows, a stub that
@@ -69,7 +90,7 @@ if(EMSCRIPTEN)
 	# and WebView have no equivalent at all and get web TUs that report.
 	# WebPersistentStorage's OPFS backend lives in WasmFS, so its object is
 	# only pulled out of this archive by an executable that calls it — and such
-	# an executable must link -sWASMFS, or the link fails naming the backend.
+	# an executable must link WebFileSystem, or the link fails naming the backend.
 	list(APPEND PLATFORM_SOURCES
 		Source/Window.cpp
 		Source/Display/Display.cpp
@@ -81,6 +102,7 @@ if(EMSCRIPTEN)
 		Source/ContextMenu/ContextMenu_Stub.cpp
 		Source/Clipboard/Clipboard_Web.cpp
 		Source/Shell_Web.cpp
+		Source/Trash_Web.cpp
 		Source/WebView/WebView_Web.cpp
 		Source/WebEnvironment_Web.cpp
 		Source/WebPersistentStorage.cpp
@@ -94,12 +116,14 @@ elseif (WIN32)
 		Source/Toolbar/WindowFrame_Win32.cpp
 		Source/ContextMenu/ContextMenu_Win32.cpp
 		Source/MenuIconBitmap_Win32.cpp
-		Source/ProgramLaunch_Win32.cpp
+		Source/Program/ProcessTree_Win32.cpp
+		Source/Program/ProgramLaunch_Win32.cpp
 		Source/Theme_Win32.cpp
+		Source/Trash_Win32.cpp
         Source/SystemFonts/SystemFonts_Win32.cpp
         Source/SystemMetrics/SystemMetrics_Win32.cpp
 		Source/WebView/WebView_Win32.cpp
-		Source/Utf8ToWide_Win32.cpp
+		Source/WideText_Win32.cpp
 		Source/WebView/WebViewState.cpp
 		Source/WebView/WebViewEnvironment_Win32.cpp
 		Source/SecretStore/SecretStore_Win32.cpp
@@ -113,6 +137,7 @@ elseif(APPLE)
         Source/SystemFonts/SystemFonts_mac.mm
         Source/SystemMetrics/SystemMetrics_mac.mm
         Source/Shell_mac.mm
+        Source/Trash_mac.mm
         Source/ScreenColor_mac.mm
         Source/Window_mac.mm
         Source/Display/Display_mac.mm
@@ -127,6 +152,7 @@ else()
 		Source/Theme_Stub.cpp
         Source/SystemFonts/SystemFonts_Linux.cpp
         Source/SystemMetrics/SystemMetrics_Linux.cpp
+		Source/Trash_Linux.cpp
 		Source/WebView/WebView_Linux.cpp
 	)
 endif()
@@ -138,29 +164,54 @@ if(APPLE)
     set_target_properties(Platform PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES)
 endif()
 
-# Public headers now live under Engine/Modules/Platform/Include
-# Keep Engine/Include for existing headers like Platform/Platform.h
-# so includes like "Platform/Platform.h" continue to work.
+# Public headers live under Engine/Modules/Platform/Include; Engine/Include
+# holds Platform/Thread.h and Platform/DiscreteGpuPreference.h.
 target_include_directories(Platform
     PUBLIC
         ${CMAKE_SOURCE_DIR}/Engine/Modules/Platform/Include
         ${CMAKE_SOURCE_DIR}/Engine/Include
     PRIVATE
         Source
-        # Capabilities.cpp reads the JobSystem's blocking-thread ceiling and available processors.
-        # Its call to JobSystem::AvailableProcessors::Query links through Engine, which links JobSystem.
+        # Capabilities.cpp reads the JobSystem's blocking-thread ceiling, available processors and cores.
+        # Its calls to their Query functions link through Engine, which links JobSystem.
         ${CMAKE_SOURCE_DIR}/Engine/Modules/JobSystem/Include
 )
 
 # Dependencies
-# Logger is used by Platform.cpp; Toolbar.h holds title bar bounds as Mathematics::RectInt.
-target_link_libraries(Platform PUBLIC Logger Types Mathematics)
+# Toolbar.h holds title bar bounds as Mathematics::RectInt.
+target_link_libraries(Platform PUBLIC Events Logger Types Mathematics)
 # MenuIconBitmap_Win32 decodes menu icons.
 target_link_libraries(Platform PRIVATE Image)
 if(NOT EMSCRIPTEN)
     find_package(glfw3 CONFIG REQUIRED)
     find_package(CURL REQUIRED)
     target_link_libraries(Platform PRIVATE glfw CURL::libcurl)
+endif()
+
+if(EMSCRIPTEN)
+    # The rename that takes the place of WASMFS's own; it uses the private headers of WASMFS.
+    add_library(WasmfsRename OBJECT Source/WebFileSystem/WasmfsRename_Web.cpp)
+    target_compile_features(WasmfsRename PRIVATE cxx_std_20)
+    target_include_directories(WasmfsRename SYSTEM PRIVATE ${EMSCRIPTEN_ROOT_PATH}/system/lib/wasmfs)
+
+    # What an executable links to run on WASMFS, the file system with the browser's persistent storage
+    # (Platform::Web::MountPersistentStorage); without it, it runs on emscripten's older one. No ASYNCIFY: the storage
+    # has a worker of its own, and no call on this path unwinds the main thread.
+    set(GE_WEB_STORAGE_ERRORS ${CMAKE_CURRENT_SOURCE_DIR}/Source/WebFileSystem/StorageErrors_Web.js)
+    add_library(WebFileSystem INTERFACE)
+    set_property(TARGET WebFileSystem PROPERTY INTERFACE_LINK_DEPENDS ${GE_WEB_STORAGE_ERRORS})
+    target_sources(WebFileSystem INTERFACE $<TARGET_OBJECTS:WasmfsRename>)
+    target_link_options(WebFileSystem INTERFACE
+        "SHELL:-s WASMFS"
+        "SHELL:-Wl,--wrap=__syscall_renameat"
+        "SHELL:--js-library ${GE_WEB_STORAGE_ERRORS}"
+        # Symbols of the JS library that the linker drops, because nothing declares that it uses them:
+        #  - $stringToUTF8OnStack: libwasmfs_opfs.js of Emscripten 6.0.5 uses it to list a folder and does not name it
+        #    in _wasmfs_opfs_get_entries__deps, so each listing of an OPFS folder fails with EIO.
+        #  - $stringToNewUTF8: EM_ASM blocks that return a string (the host that reads its URL); the linker does not
+        #    look into them.
+        # One flag for all: emcc takes the last -s of a setting, so a second one on a link line cancels this one.
+        [[SHELL:-s DEFAULT_LIBRARY_FUNCS_TO_INCLUDE=$stringToUTF8OnStack,$stringToNewUTF8]])
 endif()
 
  if (WIN32)
@@ -300,7 +351,7 @@ if(BUILD_TESTING)
     # here rather than exported for the sake of a test.
     target_include_directories(PlatformContextMenuTests PRIVATE Source)
 
-    add_executable(PlatformClientToolbarTests Tests/ClientToolbarTests.cpp)
+    add_executable(PlatformClientToolbarTests Tests/ClientToolbarTests.cpp Tests/KeyTextsTests.cpp)
     target_include_directories(PlatformClientToolbarTests PRIVATE Source)
     target_link_libraries(PlatformClientToolbarTests PRIVATE Engine GTest::gtest GTest::gtest_main)
     if(NOT EMSCRIPTEN)
@@ -315,6 +366,7 @@ if(BUILD_TESTING)
     # WindowDesc::FocusOnShow: a window that a tool starts shows without the focus.
     add_executable(PlatformWindowFocusTests Tests/WindowFocusOnShowTests.cpp)
     target_link_libraries(PlatformWindowFocusTests PRIVATE Engine GTest::gtest GTest::gtest_main)
+    target_include_directories(PlatformWindowFocusTests PRIVATE ${CMAKE_SOURCE_DIR}/Tests) # WindowOutsideEveryMonitor.h
     if(NOT EMSCRIPTEN)
         target_link_libraries(PlatformWindowFocusTests PRIVATE glfw)
     endif()
@@ -416,11 +468,22 @@ if(BUILD_TESTING)
     ge_stage_runtime_dependencies(PlatformSystemMetricsTests)
     add_test(NAME PlatformSystemMetricsTests COMMAND PlatformSystemMetricsTests)
 
+    # The --window launch flag's value, which the editor and the Player both read.
+    add_executable(PlatformWindowGeometryTests Tests/WindowGeometryTests.cpp)
+    target_link_libraries(PlatformWindowGeometryTests PRIVATE Engine GTest::gtest GTest::gtest_main)
+    ge_set_output_tests(PlatformWindowGeometryTests)
+    ge_stage_runtime_dependencies(PlatformWindowGeometryTests)
+    add_test(NAME PlatformWindowGeometryTests COMMAND PlatformWindowGeometryTests)
+
     add_executable(PlatformCapabilitiesTests
         Tests/CapabilitiesTests.cpp
         Tests/SpeechInputTests.cpp
+        Tests/ThermalStateTests.cpp
         Tests/ThreadNameTests.cpp
+        Tests/ThreadStartWaitTests.cpp
     )
+
+    target_include_directories(PlatformCapabilitiesTests PRIVATE Source)
 
     target_link_libraries(PlatformCapabilitiesTests
         PRIVATE
@@ -462,11 +525,17 @@ if(BUILD_TESTING)
     ge_stage_runtime_dependencies(PlatformHttpClientTests)
     add_test(NAME PlatformHttpClientTests COMMAND PlatformHttpClientTests)
 
-    # The environment switches, and the program search over folders the tests build (never PATH's).
+    # The environment switches, the program search over folders the tests build (never PATH's), and on macOS and
+    # Linux the start of a program and the children of the detached start.
     add_executable(PlatformEnvironmentTests
         Tests/EnvironmentTests.cpp
         Tests/ProgramSearchTests.cpp
         Tests/ProgramLaunchTests.cpp
+        Tests/DetachedLaunchTests.cpp
+        Tests/ProgramStartTests.cpp
+        Tests/WindowsNameOrderTests.cpp
+        # The thread count of this process; its header includes no platform header.
+        ${CMAKE_SOURCE_DIR}/Tests/ProcessThreadCount.cpp
     )
 
     target_link_libraries(PlatformEnvironmentTests
@@ -480,6 +549,18 @@ if(BUILD_TESTING)
     ge_set_output_tests(PlatformEnvironmentTests)
     ge_stage_runtime_dependencies(PlatformEnvironmentTests)
     add_test(NAME PlatformEnvironmentTests COMMAND PlatformEnvironmentTests)
+
+    # The code page of the programs of the build (cmake/Utf8CodePage.cmake). This one has the manifest too, and it
+    # starts itself as a child with a path as argument.
+    if (MSVC)
+        add_executable(PlatformUtf8CodePageTests Tests/Utf8CodePageTests.cpp)
+        target_link_libraries(PlatformUtf8CodePageTests PRIVATE Engine GTest::gtest)
+        target_include_directories(PlatformUtf8CodePageTests PRIVATE ${CMAKE_SOURCE_DIR}/Tests)
+        ge_use_utf8_code_page(PlatformUtf8CodePageTests)
+        ge_set_output_tests(PlatformUtf8CodePageTests)
+        ge_stage_runtime_dependencies(PlatformUtf8CodePageTests)
+        add_test(NAME PlatformUtf8CodePageTests COMMAND PlatformUtf8CodePageTests)
+    endif()
 
     # The real secret store of this system, under names unique to the run that the tests delete.
     add_executable(PlatformSecretStoreTests
@@ -512,7 +593,7 @@ if(BUILD_TESTING)
     # in Source/WebView/ beside the backends.
     if (WIN32)
         add_executable(PlatformWebViewTests
-            Tests/Utf8ToWideTests.cpp
+            Tests/WideTextTests.cpp
             Tests/WebViewStateTests.cpp
         )
         target_link_libraries(PlatformWebViewTests
@@ -583,10 +664,11 @@ if(BUILD_TESTING)
         add_test(NAME PlatformWindowButtonTests COMMAND PlatformWindowButtonTests)
         set_tests_properties(PlatformWindowButtonTests PROPERTIES RUN_SERIAL TRUE)
 
-        # The system drop target: a window registers it in place of GLFW's drop message, and a
-        # fake data object drives its callbacks. No test starts a real system drag.
-        add_executable(PlatformFileDropTests Tests/FileDropTargetTests.cpp)
-        target_include_directories(PlatformFileDropTests PRIVATE Source)
+        # The calls into the shell of Windows. The system drop target: a window registers it in place of
+        # GLFW's drop message, and a fake data object drives its callbacks. No test starts a real system
+        # drag. The trash: what becomes of a file that the Recycle Bin does not take.
+        add_executable(PlatformFileDropTests Tests/FileDropTargetTests.cpp Tests/TrashTests_Win32.cpp)
+        target_include_directories(PlatformFileDropTests PRIVATE Source ${CMAKE_SOURCE_DIR}/Tests) # TestTempDir.h
         target_link_libraries(PlatformFileDropTests PRIVATE Engine glfw User32 ole32 GTest::gtest GTest::gtest_main)
         ge_set_output_tests(PlatformFileDropTests)
         ge_stage_runtime_dependencies(PlatformFileDropTests)

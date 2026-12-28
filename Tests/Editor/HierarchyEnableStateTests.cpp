@@ -1,10 +1,12 @@
 #include <gtest/gtest.h>
 
+#include "Assets/MaterialAsset.h"
 #include "Components/Hierarchy.h"
 #include "Components/Name.h"
 #include "Components/Rendering/MeshRenderer.h"
 #include "Components/Rendering/Light.h"
 #include "Components/SceneViewHidden.h"
+#include "Components/Terrain/Terrain.h"
 #include "Components/Transform.h"
 #include "ECS/DisabledInHierarchySystem.h"
 #include "ECS/ECSTemplates.h"
@@ -23,10 +25,13 @@
 #include "UI/UIManager.h"
 #include "UIRgTestHarness.h"
 #include "UndoRedo/UndoRedoService.h"
+#include "UndoStepAt.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <future>
 #include <memory>
 #include <optional>
 #include <string>
@@ -243,7 +248,7 @@ TEST(HierarchyEnableStateTests, SwitchingAParentOffWritesOnlyItsOwnState)
     EXPECT_TRUE(Entity(&world, child).IsEnabled()) << "the child's own state is untouched";
     EXPECT_FALSE(Entity(&world, child).IsEnabledInHierarchy()) << "the pass takes it out with its parent";
     ASSERT_EQ(undo.GetUndoCount(), 1u);
-    EXPECT_STREQ(undo.GetUndoNameAt(undo.GetUndoCount() - 1), "Switch Root off") << "the step names the entity it switched";
+    EXPECT_STREQ(NewestUndoStep(undo).GetName(), "Switch Root off") << "the step names the entity it switched";
 
     undo.Undo();
     pass.Update(world, 0.0f);
@@ -265,7 +270,7 @@ TEST(HierarchyEnableStateTests, AMultiSelectionIsOneUndoStepThatRestoresEachEnti
     CommitEntityEnabledToggle(world, &undo, nullptr, selection, false);
     EXPECT_FALSE(Entity(&world, wasOn).IsEnabled());
     ASSERT_EQ(undo.GetUndoCount(), 1u);
-    EXPECT_STREQ(undo.GetUndoNameAt(undo.GetUndoCount() - 1), "Switch 2 entities off");
+    EXPECT_STREQ(NewestUndoStep(undo).GetName(), "Switch 2 entities off");
 
     undo.Undo();
     EXPECT_TRUE(Entity(&world, wasOn).IsEnabled());
@@ -460,6 +465,76 @@ TEST(HierarchyEnableStateTests, RowsFollowTheDerivedStateThroughTheTreeAfterItDe
             << title->GetTextContent() << " still reads as active under its switched-off parent";
     }
     EXPECT_GT(childRows, 0u) << "no child row is left to check";
+}
+
+// A sprite's icon is a texture of its material. When the material comes, the row is bound once more; a load that fails
+// marks nothing, because the bind would ask for the same asset again.
+TEST(HierarchyEnableStateTests, ARowIsMarkedOnceWhenItsIconsAssetComes)
+{
+    World world;
+    GameEngine::TreeView tree;
+    EntityRowsProvider provider(world, {});
+    std::promise<std::shared_ptr<GameEngine::Asset>> loads[2];
+    GameEngine::Editor::HierarchyRowActivity activity;
+    activity.AwaitIconAsset(1, loads[0].get_future().share());
+    activity.AwaitIconAsset(2, loads[1].get_future().share());
+    std::uint64_t seen = provider.GetChangeVersion();
+    const auto refreshMarks = [&]
+    {
+        activity.Refresh(world, tree, provider);
+        GameEngine::TreeChangeSet changes;
+        provider.ConsumeChanges(seen, changes);
+        seen = changes.Version;
+        return changes.Ids;
+    };
+    EXPECT_TRUE(refreshMarks().empty()) << "no asset is there";
+
+    loads[0].set_value(std::make_shared<GameEngine::MaterialAsset>(GameEngine::GUID::Generate(), "Sprite.material"));
+    loads[1].set_value(nullptr);
+    EXPECT_EQ(refreshMarks(), std::vector<GameEngine::TreeId>{1});
+    EXPECT_TRUE(refreshMarks().empty()) << "the row was marked again";
+}
+
+// A script writes component values with no notification. After a structure change each value that a row shows marks
+// the row. A model marks the rows above it too: a group shows the first model below it.
+TEST(HierarchyEnableStateTests, EachShownValueThatAScriptWritesMarksItsRow)
+{
+    using GameEngine::Components::Light;
+    using GameEngine::Components::MeshRenderer;
+    using GameEngine::Components::Terrain;
+    RowsInATree rows;
+    if (!rows.Build())
+        GTEST_SKIP() << "no Vulkan device";
+    const EntityHandle child = rows.Entities[1];
+    rows.World.AddComponentImmediate(child, Light{});
+    rows.World.AddComponentImmediate(child, MeshRenderer{});
+    rows.World.AddComponentImmediate(child, Terrain{});
+    rows.Frame();
+    const auto marksAfter = [&rows](const std::function<void()>& write)
+    {
+        write();
+        MakeNode(rows.World, "Spawned");
+        const std::uint64_t seen = rows.Provider->GetChangeVersion();
+        rows.RowActivity.Refresh(rows.World, *rows.Tree, *rows.Provider);
+        GameEngine::TreeChangeSet changes;
+        rows.Provider->ConsumeChanges(seen, changes);
+        rows.Tick(1);
+        std::sort(changes.Ids.begin(), changes.Ids.end());
+        return changes.Ids;
+    };
+    auto* light = rows.World.GetComponentForWrite<Light>(child);
+    auto* renderer = rows.World.GetComponentForWrite<MeshRenderer>(child);
+    auto* terrain = rows.World.GetComponentForWrite<Terrain>(child);
+
+    using Ids = std::vector<GameEngine::TreeId>;
+    EXPECT_EQ(marksAfter([] {}), Ids{}) << "no value was written";
+    EXPECT_EQ(marksAfter([&] { light->Type = GameEngine::Components::LightType::Spot; }), Ids{2}) << "type of a light";
+    EXPECT_EQ(marksAfter([&] { light->Color[1] = 0.5f; }), Ids{2}) << "color of a light";
+    EXPECT_EQ(marksAfter([&] { renderer->materialAssetGuid.Set(GameEngine::GUID::Generate()); }), Ids{2}) << "material";
+    EXPECT_EQ(marksAfter([&] { renderer->RenderLayers.Bits ^= 2u; }), Ids{2}) << "layers";
+    EXPECT_EQ(marksAfter([&] { terrain->Domain = GameEngine::Components::TerrainDomain::Spherical; }), Ids{2})
+        << "domain of a terrain";
+    EXPECT_EQ(marksAfter([&] { renderer->modelAssetGuid.Set(GameEngine::GUID::Generate()); }), (Ids{1, 2})) << "model";
 }
 
 // An icon click latches the icon's hover preview off until the pointer leaves it. The latch belongs to

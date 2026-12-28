@@ -9,6 +9,7 @@
 #include "Graph/GraphPanelFactory.h"
 #include "Panels/GraphPanel.h"
 #include "UI/ClassBackgroundImageQuery.h"
+#include "UI/HandlerFaultGuard.h"
 #include "UI/Controls/DockPanel.h"
 #include "UI/Controls/DockspaceElement.h"
 #include "UI/Layout/Docking.h"
@@ -748,7 +749,10 @@ void EditorPanelManager::UpdatePanels(Rendering::IDevice* device,
             const auto t0 = Clock::now();
             {
                 ::GameEngine::Profiling::ScopedCpuProfile panelScope{panelClass};
-                entry.callback(ctx);
+                // The update can close its own panel, so a report names the panel's class, not the element.
+                UI::InvokeHandlerGuarded(
+                    UI::HandlerSite{.Boundary = "panel update", .Type = entry.panel ? &typeid(*entry.panel) : nullptr},
+                    entry.callback, ctx);
             }
             const auto t1 = Clock::now();
             const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();

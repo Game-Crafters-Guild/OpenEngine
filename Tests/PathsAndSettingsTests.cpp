@@ -2,17 +2,24 @@
 
 #include "Core/ApplicationPaths.h"
 #include "Core/StandardPaths.h"
+#include "Image/Decode.h"
+#include "OceanShader/OceanShaderDirectory.h"
+#include "ScopedShippedContent.h"
 #include "Scripting/PathResolver.h"
 #include "Rendering/Sky/SkyRenderer.h"
 #include "ScopedCurrentPath.h"
+#include "TestEnvVar.h"
 #include "TestTempDir.h"
+#include "Types/Fnv1a.h"
 #include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
+#include <vector>
 
 namespace
 {
@@ -134,6 +141,36 @@ TEST(Paths, StandardPaths_GameSavesRoot_IsStableAndSanitized)
     EXPECT_EQ(p.string().find(appName), std::string::npos);
 }
 
+// A game named after its project folder can hold letters that no single code page holds (Greek and Hebrew here).
+// Its per-user folders are named as game.config spells the name, in UTF-8.
+TEST(Paths, StandardPaths_UserFoldersKeepAGameNameWithLettersOutsideTheCodePage)
+{
+    const std::string appName = "\xCE\xA9\xD7\x90 Game";
+
+    EXPECT_EQ(GameEngine::PathToUtf8(GameEngine::StandardPaths::UserDataRoot(appName).filename()), appName);
+
+    const std::filesystem::path saves = GameEngine::StandardPaths::GameSavesRoot(appName);
+    const bool namespacedByApp = std::any_of(saves.begin(), saves.end(), [&appName](const std::filesystem::path& part)
+                                             { return GameEngine::PathToUtf8(part) == appName; });
+    EXPECT_TRUE(namespacedByApp) << GameEngine::PathToUtf8(saves);
+}
+
+// A name that is not valid UTF-8 can come from a caller of the C entry points. It gives the folder "App", with no throw.
+TEST(Paths, StandardPaths_AGameNameThatIsNotUtf8GivesTheFolderApp)
+{
+    const std::string appName = "Game \xFF";
+
+    std::filesystem::path data;
+    std::filesystem::path saves;
+    ASSERT_NO_THROW(data = GameEngine::StandardPaths::UserDataRoot(appName));
+    ASSERT_NO_THROW(saves = GameEngine::StandardPaths::GameSavesRoot(appName));
+
+    EXPECT_EQ(data.filename(), std::filesystem::path("App"));
+    const bool namespacedByApp = std::any_of(saves.begin(), saves.end(),
+                                             [](const std::filesystem::path& part) { return part == "App"; });
+    EXPECT_TRUE(namespacedByApp) << GameEngine::PathToUtf8(saves);
+}
+
 // Staged engine content is anchored to the executable, never to the working directory.
 // A cwd-relative (or cwd-walking) resolver works on a dev machine, because the build tree
 // happens to contain a repo Assets/ above the exe, and fails the moment the app is shipped,
@@ -150,6 +187,86 @@ TEST(Paths, InstallAssetsRoot_IsAnchoredToTheExecutable)
     // A test executable is never an app bundle, so its root is exactly <exe>/Assets on every
     // platform — whatever else another target happens to have staged beside the Tests tree.
     EXPECT_EQ(root, (exeDir / "Assets").lexically_normal());
+}
+
+namespace
+{
+// One file under the install assets root, written into a packed file that is mounted alone at the content root
+// (the parent of the install assets root), as a shipped game mounts its content, until the scope ends.
+class ScopedPackedInstallFile
+{
+  public:
+    explicit ScopedPackedInstallFile(const std::string& entry)
+        : m_Shipped(m_Folder.Path() / "Content.gepak", GameEngine::ApplicationPaths::GetInstallAssetsRoot().parent_path(),
+                    {{entry, std::vector<std::uint8_t>{'{', '}'}}})
+    {
+    }
+
+  private:
+    // Declared first, so that the mount ends before the folder goes.
+    GameEngine::TestUtils::ScopedTempDir m_Folder{GameEngine::TestUtils::MakeUniqueTempDirectory("ge-packed-shaders")};
+    GameEngine::FileSystem::ScopedShippedContent m_Shipped;
+};
+} // namespace
+
+TEST(Paths, InstalledShaderFolder_IsFoundWhenItsFileIsOnlyInThePackedFile)
+{
+    using GameEngine::ApplicationPaths;
+    const std::filesystem::path folder = ApplicationPaths::GetInstallAssetsRoot() / "Shaders" / "PackedOnlyProbe";
+    ASSERT_FALSE(std::filesystem::exists(folder)) << GameEngine::PathToUtf8(folder);
+    const ScopedPackedInstallFile packed("Assets/Shaders/PackedOnlyProbe/probe.comp");
+
+    EXPECT_EQ(ApplicationPaths::FindInstalledShaderFolder("PackedOnlyProbe", "probe.comp"), folder);
+    EXPECT_TRUE(ApplicationPaths::FindInstalledShaderFolder("PackedOnlyProbe", "missing.comp").empty());
+}
+
+// A development run mounts no packed file: the finder answers from the disk.
+TEST(Paths, InstalledShaderFolder_IsFoundWhenItsFileIsOnlyOnTheDisk)
+{
+    using GameEngine::ApplicationPaths;
+    const std::filesystem::path folder = ApplicationPaths::GetInstallAssetsRoot() / "Shaders" / "DiskOnlyProbe";
+    ASSERT_FALSE(std::filesystem::exists(folder)) << GameEngine::PathToUtf8(folder);
+    const GameEngine::TestUtils::ScopedTempDir onDisk(folder);
+    std::ofstream(folder / "probe.comp") << "{}";
+
+    EXPECT_EQ(ApplicationPaths::FindInstalledShaderFolder("DiskOnlyProbe", "probe.comp"), folder);
+    EXPECT_TRUE(ApplicationPaths::FindInstalledShaderFolder("DiskOnlyProbe", "missing.comp").empty());
+}
+
+TEST(Paths, OceanShaderDirectory_IsFoundWhenItsProgramIsOnlyInThePackedFile)
+{
+    const std::filesystem::path folder = GameEngine::ApplicationPaths::GetInstallAssetsRoot() / "Shaders" / "Ocean";
+    ASSERT_FALSE(std::filesystem::exists(folder / "packed_only_probe.comp"));
+    const ScopedPackedInstallFile packed("Assets/Shaders/Ocean/packed_only_probe.comp");
+
+    EXPECT_EQ(GameEngine::Ocean::OceanShaderDirectory("packed_only_probe.comp"), folder);
+}
+
+// The sky's moon picture decodes from a packed file with no loose copy to the same size and pixels as the staged file.
+TEST(Paths, TheMoonPictureDecodesTheSameFromThePackedFile)
+{
+    using GameEngine::Rendering::kSkyMoonFullTextureRelativePath;
+    const std::filesystem::path staged =
+        GameEngine::ApplicationPaths::GetInstallAssetsRoot() / kSkyMoonFullTextureRelativePath;
+    std::ifstream stagedFile(staged, std::ios::binary);
+    const std::vector<std::uint8_t> bytes{std::istreambuf_iterator<char>(stagedFile), {}};
+    ASSERT_FALSE(bytes.empty()) << GameEngine::PathToUtf8(staged);
+    const GameEngine::Image::Image8 loose = GameEngine::Rendering::DecodeSkyPicture(staged);
+    ASSERT_TRUE(loose.Valid);
+
+    const GameEngine::TestUtils::ScopedTempDir folder{GameEngine::TestUtils::MakeUniqueTempDirectory("ge-packed-moon")};
+    const std::filesystem::path game = folder.Path() / "Game";
+    const std::filesystem::path packedPath = game / "Assets" / kSkyMoonFullTextureRelativePath;
+    const GameEngine::FileSystem::ScopedShippedContent shipped(
+        folder.Path() / "Content.gepak", game, {{std::string("Assets/") + kSkyMoonFullTextureRelativePath, bytes}});
+    ASSERT_FALSE(std::filesystem::exists(packedPath)) << GameEngine::PathToUtf8(packedPath);
+    const GameEngine::Image::Image8 packed = GameEngine::Rendering::DecodeSkyPicture(packedPath);
+
+    ASSERT_TRUE(packed.Valid);
+    EXPECT_EQ(packed.Width, loose.Width);
+    EXPECT_EQ(packed.Height, loose.Height);
+    EXPECT_EQ(GameEngine::Hashing::Fnv1a64(packed.Pixels.data(), packed.Pixels.size()),
+              GameEngine::Hashing::Fnv1a64(loose.Pixels.data(), loose.Pixels.size()));
 }
 
 // The layout rule on fabricated directory shapes, so the assertions do not depend on what
@@ -382,8 +499,8 @@ TEST(Paths, NativeLibrary_IgnoresALibraryInTheWorkingDirectory)
     EXPECT_EQ(GameEngine::ScriptingPaths::ResolveNativeLibraryPathFrom(exeDir), exeDir / kLibraryName);
 }
 
-// A script assembly written before the engine's script ABI was compiled against an older API.
-TEST(Paths, ScriptAssemblyIsOlderThanScriptingAbiOnlyWhenWrittenBeforeIt)
+// A script assembly written before the engine's script ABI or its source generator is one of an older engine.
+TEST(Paths, AScriptAssemblyWrittenBeforeTheScriptAbiOrTheGeneratorIsOfAnOlderEngine)
 {
     namespace fs = std::filesystem;
     const GameEngine::TestUtils::ScopedTempDir tree(
@@ -398,16 +515,26 @@ TEST(Paths, ScriptAssemblyIsOlderThanScriptingAbiOnlyWhenWrittenBeforeIt)
 
     const fs::file_time_type abiTime = fs::last_write_time(abi);
     fs::last_write_time(assembly, abiTime - std::chrono::hours(1));
-    EXPECT_TRUE(GameEngine::ScriptingPaths::IsOlderThanScriptingAbi(assembly, managedDir));
+    EXPECT_TRUE(GameEngine::ScriptingPaths::IsBuiltByOlderEngine(assembly, managedDir));
 
     fs::last_write_time(assembly, abiTime);
-    EXPECT_FALSE(GameEngine::ScriptingPaths::IsOlderThanScriptingAbi(assembly, managedDir));
+    EXPECT_FALSE(GameEngine::ScriptingPaths::IsBuiltByOlderEngine(assembly, managedDir));
 
     fs::last_write_time(assembly, abiTime + std::chrono::hours(1));
-    EXPECT_FALSE(GameEngine::ScriptingPaths::IsOlderThanScriptingAbi(assembly, managedDir));
+    EXPECT_FALSE(GameEngine::ScriptingPaths::IsBuiltByOlderEngine(assembly, managedDir));
 
-    EXPECT_FALSE(GameEngine::ScriptingPaths::IsOlderThanScriptingAbi(assembly, tree.Path() / "absent"));
-    EXPECT_FALSE(GameEngine::ScriptingPaths::IsOlderThanScriptingAbi(tree.Path() / "absent.dll", managedDir));
+    const fs::path generator = managedDir / GameEngine::ScriptingPaths::kScriptSourceGeneratorFile;
+    ASSERT_TRUE(fs::create_directories(generator.parent_path()));
+    ASSERT_TRUE(std::ofstream(generator).good());
+    fs::last_write_time(generator, abiTime + std::chrono::hours(2));
+    EXPECT_TRUE(GameEngine::ScriptingPaths::IsBuiltByOlderEngine(assembly, managedDir));
+    EXPECT_FALSE(GameEngine::ScriptingPaths::IsOfOlderScriptApi(assembly, managedDir))
+        << "the project of the editor scripts has no generator, so a build again would not write a newer file";
+    fs::last_write_time(assembly, abiTime + std::chrono::hours(2));
+    EXPECT_FALSE(GameEngine::ScriptingPaths::IsBuiltByOlderEngine(assembly, managedDir));
+
+    EXPECT_FALSE(GameEngine::ScriptingPaths::IsBuiltByOlderEngine(assembly, tree.Path() / "absent"));
+    EXPECT_FALSE(GameEngine::ScriptingPaths::IsBuiltByOlderEngine(tree.Path() / "absent.dll", managedDir));
 }
 
 #if defined(_WIN32)
@@ -478,4 +605,37 @@ TEST(Paths, AFailedReadOfTheExecutablePathGivesNoPath)
     EXPECT_TRUE(GameEngine::ApplicationPaths::ReadPathIntoGrowingBuffer(tooLong).empty());
     EXPECT_EQ(tooLong.Calls, 9) << "buffers of 256 to 65536 units";
 }
+
+// The function sets the current folder of the test process; the guard restores it before the folder is removed.
+// The folder name holds a Greek and a Hebrew letter, which no single-byte code page holds together.
+TEST(Paths, EnsureWorkingDirectoryMatches_SetsAFolderWithLettersOutsideTheCodePage)
+{
+    const GameEngine::TestUtils::ScopedTempDir root(
+        GameEngine::TestUtils::MakeUniqueTempDirectory("WorkingDirectoryTwoScripts"));
+    const std::filesystem::path folder = root.Path() / GameEngine::PathFromUtf8("\xCE\xA9\xD7\x90");
+    std::filesystem::create_directories(folder);
+    const ScopedCurrentPath cwdGuard(root.Path());
+    ASSERT_TRUE(cwdGuard.IsActive());
+
+    EXPECT_NO_THROW(GameEngine::ApplicationPaths::EnsureWorkingDirectoryMatches(folder));
+
+    // UTF-8 text on both sides: gtest prints a path through the code page, which throws for these letters.
+    EXPECT_EQ(GameEngine::PathToUtf8(std::filesystem::current_path()), GameEngine::PathToUtf8(folder));
+}
+
+#if defined(_WIN32)
+// A user profile in a folder whose name holds a Greek and a Hebrew letter: the user data and cache folders keep them.
+TEST(Paths, UserFoldersFollowAnEnvironmentFolderWithLettersOutsideTheCodePage)
+{
+    const GameEngine::TestUtils::ScopedTempDir root(
+        GameEngine::TestUtils::MakeUniqueTempDirectory("UserFoldersTwoScripts"));
+    const std::filesystem::path folder = root.Path() / GameEngine::PathFromUtf8("\xCE\xA9\xD7\x90");
+    const std::string folderText = GameEngine::PathToUtf8(folder);
+    const GameEngine::Testing::ScopedEnvVar appData("APPDATA", folderText);
+    const GameEngine::Testing::ScopedEnvVar localAppData("LOCALAPPDATA", folderText);
+
+    EXPECT_EQ(GameEngine::PathToUtf8(GameEngine::ApplicationPaths::GetUserDataDirectory()), folderText);
+    EXPECT_EQ(GameEngine::PathToUtf8(GameEngine::ApplicationPaths::GetUserCacheDirectory()), folderText);
+}
+#endif
 

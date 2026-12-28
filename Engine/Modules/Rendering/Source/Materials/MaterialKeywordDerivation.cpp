@@ -74,7 +74,11 @@ void ApplyVertexModifierKeyword(ShaderVariantKey& key,
 
     const std::filesystem::path modifierPath =
         ShaderComposer::ResolveShaderReference(doc.vertexModifier, materialDir, context);
-    const ShaderCapability caps = ShaderCapabilityDetector::DetectFromFile(modifierPath.string());
+    // The modifier's form is read through the shader source cache, as the compose reads the modifier.
+    std::string modifierSource;
+    const ShaderCapability caps = ShaderComposer::ReadSourceFileText(modifierPath, modifierSource)
+                                      ? ShaderCapabilityDetector::Detect(modifierSource)
+                                      : ShaderCapability::None;
 
     key.materialKeywords |= HasCapability(caps, ShaderCapability::VertexOutputModifier)
                                 ? MaterialKeyword::HasVertexOutputMod
@@ -163,7 +167,8 @@ MaterialKeyword NarrowColorPassKeywords(MaterialKeyword materialKeywords, Materi
     if (!HasKeyword(materialKeywords, MaterialKeyword::AlphaBlend) &&
         !HasKeyword(materialKeywords, MaterialKeyword::Transmission))
         passKeywords = passKeywords & ~MaterialKeyword::VolumetricFog;
-    if (!HasKeyword(materialKeywords, MaterialKeyword::AlphaBlend))
+    if (!HasKeyword(materialKeywords, MaterialKeyword::AlphaBlend) &&
+        !HasKeyword(materialKeywords, MaterialKeyword::Transmission))
         passKeywords = passKeywords & ~MaterialKeyword::VolumetricClouds;
     return passKeywords;
 }

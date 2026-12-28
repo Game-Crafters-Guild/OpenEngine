@@ -1,13 +1,15 @@
 #pragma once
 
 // Surfaces for the navigation suites: level ground and a NavigationSurface baked over it by
-// NavigationSurfaceSystem, as a scene would have them.
+// NavigationSurfaceSystem, as a scene would have them; and the measures the suites share.
 
 #include "Components/Navigation/NavigationSurface.h"
 #include "PathfindingECS/Components/NavigationAgentState.h"
+#include "PathfindingECS/Navigation.h"
 #include "PathfindingECS/NavigationSurfaceRuntime.h"
 #include "PathfindingECS/Systems/NavigationSurfaceSystem.h"
 #include "Pathfinding/GridMap.h"
+#include "Pathfinding/PathfindingTypes.h"
 #include "PhysicsECS/Components/BoxColliderShape.h"
 #include "PhysicsECS/Components/PhysicsBody.h"
 #include "PhysicsECS/Components/PhysicsCollider.h"
@@ -21,7 +23,11 @@
 #include "TerrainECS/TerrainService.h"
 #include "Types/Fnv1a.h"
 
+#include <gtest/gtest.h>
+
 #include <cmath>
+#include <cstddef>
+#include <numbers>
 
 namespace GameEngine::PathfindingECS::Testing
 {
@@ -70,13 +76,38 @@ inline TerrainECS::TerrainData* CreateFlatTerrain(ECS::World& world)
     return data;
 }
 
-// Runs one NavigationSurfaceSystem update, which bakes a grid surface or up to
-// kTileSnapshotsPerUpdate mesh tiles.
+// Bakes every pending NavigationSurface in `world` to completion across multi-batch mesh updates
+// with one NavigationSurfaceSystem, stepping until no surface is Baking or Waiting.
+// Fails the test if any surface is still Baking or Waiting after kMaxBakeUpdates updates.
 inline void BakeSurfaces(ECS::World& world)
 {
+    // A chart holds at most kNavChartTilePool tiles, snapshotted kTileSnapshotsPerUpdate per update.
+    static constexpr uint32 kMaxBakeUpdates =
+        (Pathfinding::kNavChartTilePool + NavigationSurfaceSystem::kTileSnapshotsPerUpdate - 1u) /
+        NavigationSurfaceSystem::kTileSnapshotsPerUpdate;
     NavigationSurfaceSystem system;
-    system.Update(world, 1.0f / 60.0f);
-    world.ProcessCommands();
+    for (uint32 update = 0; update < kMaxBakeUpdates; ++update)
+    {
+        system.Update(world, 1.0f / 60.0f);
+        world.ProcessCommands();
+        bool busy = false;
+        world.Query<ECS::Read<Components::NavigationSurface>>().Each(
+            [&busy](const Components::NavigationSurface& surface) {
+                busy = busy || surface.BakePhase == Components::NavigationBakePhase::Baking ||
+                       surface.BakePhase == Components::NavigationBakePhase::Waiting;
+            });
+        if (!busy)
+            return;
+    }
+    world.Query<ECS::Read<Components::NavigationSurface>>().Each(
+        [](ECS::EntityHandle entity, const Components::NavigationSurface& surface) {
+            if (surface.BakePhase == Components::NavigationBakePhase::Baking ||
+                surface.BakePhase == Components::NavigationBakePhase::Waiting)
+            {
+                ADD_FAILURE() << "NavigationSurface " << entity.ToString() << " did not finish baking after "
+                              << kMaxBakeUpdates << " updates: " << Navigation::FormatBakeStatus(surface);
+            }
+        });
 }
 
 // A grid surface over level ground whose cell (0, 0) has its minimum corner at the world origin:
@@ -223,6 +254,36 @@ inline Mathematics::WorldPosition SimulatedPosition(ECS::Entity agent)
     if (state && state->HasStepPosition)
         return state->StepPosition;
     return agent.Get<Components::WorldTransform>()->Position;
+}
+
+// The distance across, in meters, between two points: the vertical offset does not count.
+inline float64 DistanceAcross(const Mathematics::WorldPosition& a, const Mathematics::WorldPosition& b)
+{
+    return std::hypot(a.X - b.X, a.Z - b.Z);
+}
+
+// The spacing, in meters, that the pile models give each agent: their two radii plus 0.5 m.
+// The 0.5 m is a margin of the tests: the avoidance stand-off can hold an agent farther from its neighbors.
+inline float64 ArrivalReach(float64 largestRadius)
+{
+    constexpr float64 kStandOffMeters = 0.5;
+    return 2.0 * largestRadius + kStandOffMeters;
+}
+
+// The radius of the disc that a group of `agents` ordered to one point fills once arrived: one ArrivalReach
+// square of area per agent, plus one reach. A small group can stand deeper on its arrival side (ApproachPileRadius).
+inline float64 PileRadius(float64 largestRadius, size_t agents)
+{
+    const float64 reach = ArrivalReach(largestRadius);
+    return reach * std::sqrt(static_cast<float64>(agents) / std::numbers::pi) + reach;
+}
+
+// The radius of the half disc on the side that `agents` ordered to one point came from: one ArrivalReach
+// square of area per agent, plus one reach. A pile that also fills other sides is not deeper.
+inline float64 ApproachPileRadius(float64 largestRadius, size_t agents)
+{
+    const float64 reach = ArrivalReach(largestRadius);
+    return reach * std::sqrt(2.0 * static_cast<float64>(agents) / std::numbers::pi) + reach;
 }
 
 // The map handle the surface on `entity` owns.

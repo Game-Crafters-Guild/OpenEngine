@@ -274,7 +274,7 @@ TEST_F(EditorSkinnedSpawnFixture, ClipAssignment_PreservesSkeletonAndMesh)
         }
         AnimatorRef updated{};
         updated.ClipIndex = clipIndex;
-        updated.Time = 0.0f;
+        updated.AnchorTime = 0.0f;
         updated.Speed = 1.0f;
         updated.Flags = AnimatorRef::kFlag_Loop;
         world.AddComponentImmediate(e, updated);

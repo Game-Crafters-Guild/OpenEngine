@@ -272,6 +272,34 @@ TEST(AiModuleRegistrationTests, ACommandNameOfAnotherOwnerIsRefusedWithTheFix)
     EXPECT_EQ(registry.FindCommand("Strike"), strike);
 }
 
+// Code that runs again in one load, such as the constructor of a user system at the second Play, registers its names
+// again. A new name does not help there, so the error names the place for the registration.
+TEST(AiModuleRegistrationTests, ANameThatItsOwnLoadHasIsRefusedWithThePlaceForTheRegistration)
+{
+    AIECS::AiRegistry registry;
+    std::vector<std::string> lines;
+    {
+        TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Error);
+        const ECS::ActiveRegistrationModuleScope load(kModule, 1);
+        for (int play = 0; play < 2; ++play)
+        {
+            registry.RegisterInput(&ReadOne, AIECS::AiCallThreading::CallingThread, "Distance");
+            registry.RegisterTask({nullptr, &TickFirst, nullptr, "Walk"});
+            registry.RegisterCommand(&ApplyNothing, "Strike");
+        }
+        Logger::Log::Flush();
+    }
+
+    ASSERT_EQ(lines.size(), 3u) << "only the second registration of each name is refused";
+    for (const char* kind : {"input", "task", "command"})
+    {
+        const std::string fix = std::string("The module registered it before. Register it once, at file scope, or give "
+                                            "the second ") +
+                                kind + " a name of its own.";
+        EXPECT_EQ(TestLog::CountLinesContaining(lines, fix), 1u) << kind;
+    }
+}
+
 // The close of a load gives the name back to the load that it replaced, which is still open.
 TEST(AiModuleRegistrationTests, AClosedLoadGivesTheCommandNameBackToTheLoadItReplaced)
 {

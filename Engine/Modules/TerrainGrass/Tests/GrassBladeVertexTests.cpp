@@ -71,7 +71,7 @@ Shader::GrassBladeVertex BuildVertex(const vec3& root, float t, float side, floa
                                      float bend = kBend, float twistRadians = 0.0f)
 {
     return Shader::GrassBuildBladeVertex(root, kUp, kBendDir, kSideDir, tilt, bend, twistRadians, t,
-                                         kBladeHeight, side, kHalfWidth, NoFloor());
+                                         kBladeHeight, side, kHalfWidth, NoFloor(), false);
 }
 
 float AngleBetween(const vec3& a, const vec3& b)
@@ -140,9 +140,9 @@ TEST(GrassBladeVertex, TheSideBendsWithTheSpineWhateverTheLeanPlane)
         {
             const float t = static_cast<float>(step) / 10.0f;
             const auto left = Shader::GrassBuildBladeVertex(root, kUp, kBendDir, side, kTilt, kBend, 0.0f, t,
-                                                            kBladeHeight, -1.0f, kHalfWidth, NoFloor());
+                                                            kBladeHeight, -1.0f, kHalfWidth, NoFloor(), false);
             const auto right = Shader::GrassBuildBladeVertex(root, kUp, kBendDir, side, kTilt, kBend, 0.0f, t,
-                                                             kBladeHeight, 1.0f, kHalfWidth, NoFloor());
+                                                             kBladeHeight, 1.0f, kHalfWidth, NoFloor(), false);
             const vec3 across = right.Position - left.Position;
             EXPECT_NEAR(Shader::length(across), 2.0f * kHalfWidth, 1e-5f) << "angle " << sideAngle << " t=" << t;
             EXPECT_NEAR(Shader::dot(Shader::normalize(across), left.Tangent), 0.0f, 1e-5f)
@@ -167,7 +167,7 @@ TEST(GrassBladeVertex, TheCappedTiltKeepsEveryVertexAboveTheGround)
             {
                 const float t = static_cast<float>(step) / 10.0f;
                 const auto v = Shader::GrassBuildBladeVertex(root, kUp, kBendDir, kSideDir, capped, bend, 0.0f,
-                                                             t, kBladeHeight, 0.0f, 0.0f, NoFloor());
+                                                             t, kBladeHeight, 0.0f, 0.0f, NoFloor(), false);
                 EXPECT_GE(v.Position.y, 0.0f) << "tilt " << tilt << " bend " << bend << " t=" << t;
             }
         }
@@ -194,9 +194,9 @@ TEST(GrassBladeVertex, ThePixelFloorFollowsTheTwistedFacing)
     {
         const float t = static_cast<float>(step) / 10.0f;
         const auto left = Shader::GrassBuildBladeVertex(root, kUp, kBendDir, kSideDir, 0.0f, 0.0f, twist, t,
-                                                        kBladeHeight, -1.0f, kHalfWidth, floor);
+                                                        kBladeHeight, -1.0f, kHalfWidth, floor, false);
         const auto right = Shader::GrassBuildBladeVertex(root, kUp, kBendDir, kSideDir, 0.0f, 0.0f, twist, t,
-                                                         kBladeHeight, 1.0f, kHalfWidth, floor);
+                                                         kBladeHeight, 1.0f, kHalfWidth, floor, false);
         const vec3 mid = (left.Position + right.Position) * 0.5f;
         const vec3 view = Shader::normalize(mid - floor.CameraPos);
         const vec3 across = right.Position - left.Position;
@@ -235,15 +235,15 @@ TEST(GrassBladeVertex, TheFoldFadesOutAsTheLeafNarrowsToAFewPixels)
     floor.CameraPos = root - Shader::cross(kSideDir, kUp) * 20.0f;
     floor.RootPixels = 1.0f;
     const auto left = Shader::GrassBuildBladeVertex(root, kUp, kBendDir, kSideDir, kTilt, kBend, 0.0f, 0.3f,
-                                                    kBladeHeight, -1.0f, kHalfWidth, floor);
+                                                    kBladeHeight, -1.0f, kHalfWidth, floor, false);
     const auto right = Shader::GrassBuildBladeVertex(root, kUp, kBendDir, kSideDir, kTilt, kBend, 0.0f, 0.3f,
-                                                     kBladeHeight, 1.0f, kHalfWidth, floor);
+                                                     kBladeHeight, 1.0f, kHalfWidth, floor, false);
     EXPECT_NEAR(AngleBetween(left.Normal, right.Normal), 0.0f, 1e-4f);
     floor.RootPixels = 8.0f;
     const auto wideLeft = Shader::GrassBuildBladeVertex(root, kUp, kBendDir, kSideDir, kTilt, kBend, 0.0f, 0.3f,
-                                                        kBladeHeight, -1.0f, kHalfWidth, floor);
+                                                        kBladeHeight, -1.0f, kHalfWidth, floor, false);
     const auto wideRight = Shader::GrassBuildBladeVertex(root, kUp, kBendDir, kSideDir, kTilt, kBend, 0.0f, 0.3f,
-                                                         kBladeHeight, 1.0f, kHalfWidth, floor);
+                                                         kBladeHeight, 1.0f, kHalfWidth, floor, false);
     EXPECT_NEAR(AngleBetween(wideLeft.Normal, wideRight.Normal), 2.0f * Shader::kGrassBladeFoldRadians, 1e-3f);
 }
 
@@ -252,9 +252,9 @@ float RootStripWidth(float halfWidth, const Shader::GrassBladeFloor& floor)
 {
     const vec3 root(0.0f, 0.0f, 0.0f);
     const auto left = Shader::GrassBuildBladeVertex(root, kUp, kBendDir, kSideDir, 0.0f, 0.0f, 0.0f, 0.0f,
-                                                    kBladeHeight, -1.0f, halfWidth, floor);
+                                                    kBladeHeight, -1.0f, halfWidth, floor, false);
     const auto right = Shader::GrassBuildBladeVertex(root, kUp, kBendDir, kSideDir, 0.0f, 0.0f, 0.0f, 0.0f,
-                                                     kBladeHeight, 1.0f, halfWidth, floor);
+                                                     kBladeHeight, 1.0f, halfWidth, floor, false);
     return Shader::length(right.Position - left.Position);
 }
 
@@ -370,6 +370,90 @@ float SegmentStray(float t0, float t1, float bend)
         stray = std::max(stray, Shader::length(offset - chord * Shader::dot(offset, chord)));
     }
     return stray;
+}
+
+namespace
+{
+// The tightest turn is a square card bending in its own plane. Even when the pixel
+// floor widens it, both triangles must keep their winding and the center must stay put.
+void CheckCardRows(uint32_t segments, float bend, float sign, float expansion)
+{
+    const vec3 root(0.0f, 0.0f, 0.0f);
+    const vec3 width(1.0f, 0.0f, 0.0f);
+    Shader::GrassBladeFloor floor = NoFloor();
+    if (expansion > 1.0f)
+        floor.MinHalfWidth = 0.5f * expansion;
+    vec3 left = width * (-0.5f * expansion);
+    vec3 right = width * (0.5f * expansion);
+    for (uint32_t row = 1; row <= segments; ++row)
+    {
+        const float t = GameEngine::TerrainGrass::GrassBladeRowHeight(row, segments);
+        const auto vertex = [root, width, sign, bend, t, floor](float side) {
+            return Shader::GrassBuildBladeVertex(root, kUp, width * sign, width, 0.0f, bend, 0.0f, t,
+                                                 1.0f, side, 0.5f, floor, true);
+        };
+        const auto l = vertex(-1.0f);
+        const auto r = vertex(1.0f);
+        const float first = cross(right - left, l.Position - left).z;
+        const float second = cross(r.Position - right, l.Position - right).z;
+        ASSERT_GT(std::min(first, second), 0.0f)
+            << "segments " << segments << ", row " << row << ", bend " << bend
+            << ", direction " << sign << ", expansion " << expansion;
+        ASSERT_NEAR(length(r.Position - l.Position), expansion, 1e-5f);
+        const vec3 center = (l.Position + r.Position) * 0.5f;
+        const float chord = Shader::GrassBladeChordAngle(0.0f, bend, t);
+        EXPECT_NEAR(center.x, sign * t * std::sin(chord), 1e-6f);
+        EXPECT_NEAR(center.y, t * std::cos(chord), 1e-6f);
+        left = l.Position;
+        right = r.Position;
+    }
+}
+} // namespace
+
+TEST(GrassBladeVertex, ACardKeepsBothTrianglesFacingTheSameWayInAGust)
+{
+    for (uint32_t segments = 1; segments <= 12; ++segments)
+    {
+        for (float bend : {0.19f, 0.4f, 0.6f, 0.8f, 1.0f, 1.15f})
+        {
+            for (float sign : {-1.0f, 1.0f})
+            {
+                for (float expansion : {1.0f, 1.5f, 3.5f, 6.0f})
+                    CheckCardRows(segments, bend, sign, expansion);
+            }
+        }
+    }
+}
+
+// The pixel floor can force a square card to turn its width more slowly. The
+// texture frame still has to follow the surface, including when the wind bends
+// it straight toward or away from the camera.
+TEST(GrassBladeVertex, TheCardFrameFollowsTheSpineAsTheWidthFloorChanges)
+{
+    const vec3 root(0.0f, 0.0f, 0.0f);
+    for (const vec3& width : {kSideDir, vec3(1.0f, 0.0f, 0.0f), kBendDir})
+    {
+        for (float expansion : {1.0f, 1.5f, 3.5f, 6.0f})
+        {
+            Shader::GrassBladeFloor floor = NoFloor();
+            floor.MinHalfWidth = 0.5f * expansion;
+            floor.RootPixels = 0.01f; // Flat face, without the decorative edge fold.
+            const auto vertex = [&](float t, float side) {
+                return Shader::GrassBuildBladeVertex(root, kUp, kBendDir, width, 0.0f, 1.15f, 0.0f, t,
+                                                     1.0f, side, 0.5f, floor, true);
+            };
+            for (float t : {0.25f, 0.5f, 0.95f, 0.999f})
+            {
+                const auto left = vertex(t, -1.0f);
+                const auto right = vertex(t, 1.0f);
+                const vec3 across = normalize(right.Position - left.Position);
+                const vec3 along = vertex(t + 0.001f, 0.0f).Position - vertex(t - 0.001f, 0.0f).Position;
+                const vec3 face = normalize(cross(across, along));
+                EXPECT_LT(AngleBetween(left.Normal, face), 0.001f) << "expansion " << expansion << ", t " << t;
+                EXPECT_LT(AngleBetween(right.Tangent, cross(face, across)), 0.001f);
+            }
+        }
+    }
 }
 
 TEST(GrassBladeVertex, TheRowsSpreadTheBendEvenlyAlongTheBlade)

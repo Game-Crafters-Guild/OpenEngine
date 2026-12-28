@@ -1,5 +1,6 @@
 #include "ECS/SimulationClock.h"
 
+#include "ECS/RateSchedule.h"
 #include "Logger/Logger.h"
 #include "Mathematics/Interpolation.h"
 
@@ -11,10 +12,6 @@ namespace GameEngine::ECS
 
 namespace
 {
-// A frame delta in float, such as 3.0f / 60.0f, can be a little less than a whole
-// number of steps. Time within this part of a step still counts as the full step.
-constexpr float64 kStepTolerance = 1.0e-5;
-
 // The bit of `source` in the pause requests.
 constexpr uint8 PauseBit(SimulationClock::PauseSource source)
 {
@@ -24,13 +21,18 @@ constexpr uint8 PauseBit(SimulationClock::PauseSource source)
 
 float64 SimulationClock::ComputeGameplayDeltaSeconds(float64 frameDeltaSeconds) const
 {
-    const float64 scale = IsPaused() ? 0.0 : m_TimeScale;
-    return std::clamp(frameDeltaSeconds, 0.0, kMaxFrameDeltaSeconds) * scale;
+    const float64 sanitizedDelta =
+        (std::isfinite(frameDeltaSeconds) && frameDeltaSeconds > 0.0)
+            ? std::min(frameDeltaSeconds, kMaxFrameDeltaSeconds)
+            : 0.0;
+    const float64 scaled = sanitizedDelta * GetRate();
+    return std::isfinite(scaled) ? scaled : 0.0;
 }
 
 void SimulationClock::Advance(float64 frameDeltaSeconds)
 {
     m_FrameSeconds = ComputeGameplayDeltaSeconds(frameDeltaSeconds);
+    m_HasAdvanced = true;
     m_AccumulatedSeconds += m_FrameSeconds;
     CountSteps();
 }
@@ -38,6 +40,7 @@ void SimulationClock::Advance(float64 frameDeltaSeconds)
 void SimulationClock::Reset()
 {
     m_Tick = 0;
+    m_HasAdvanced = false;
     m_AccumulatedSeconds = m_FrameSeconds;
     CountSteps();
 }
@@ -45,16 +48,7 @@ void SimulationClock::Reset()
 void SimulationClock::CountSteps()
 {
     m_StepInFrame = 0;
-    m_StepsThisFrame = 0;
-    const float64 stepThreshold = m_FixedDeltaSeconds * (1.0 - kStepTolerance);
-    while (m_AccumulatedSeconds >= stepThreshold && m_StepsThisFrame < m_MaxStepsPerFrame)
-    {
-        m_AccumulatedSeconds -= m_FixedDeltaSeconds;
-        ++m_StepsThisFrame;
-    }
-    // The whole steps over the cap never run, so a hitch gives no burst on the next frames.
-    const float64 stepsOverCap = std::floor(m_AccumulatedSeconds / m_FixedDeltaSeconds + kStepTolerance);
-    m_AccumulatedSeconds = std::max(m_AccumulatedSeconds - stepsOverCap * m_FixedDeltaSeconds, 0.0);
+    m_StepsThisFrame = AdvanceFixedStepAccumulator(m_AccumulatedSeconds, m_FixedDeltaSeconds, m_MaxStepsPerFrame);
     m_Alpha = Math::Clamp01(static_cast<float32>(m_AccumulatedSeconds / m_FixedDeltaSeconds));
 }
 
@@ -109,7 +103,20 @@ bool SimulationClock::SetTimeScale(float64 scale)
         Logger::Log::Error("[ECS] SimulationClock: time scale {} refused; give a finite value of 0 or more", scale);
         return false;
     }
-    m_TimeScale = scale;
+    m_TimeScale = (scale == 0.0) ? 0.0 : scale;
+    return true;
+}
+
+bool SimulationClock::SetDriftDilation(float64 dilation)
+{
+    if (!std::isfinite(dilation) || dilation < kMinDriftDilation || dilation > kMaxDriftDilation)
+    {
+        Logger::Log::Error(
+            "[ECS] SimulationClock: drift dilation {} refused; give a finite value in [{}, {}]",
+            dilation, kMinDriftDilation, kMaxDriftDilation);
+        return false;
+    }
+    m_DriftDilation = dilation;
     return true;
 }
 

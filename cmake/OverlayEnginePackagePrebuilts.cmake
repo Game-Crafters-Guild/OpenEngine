@@ -2,7 +2,7 @@
 # Packages tree, then prune staged fingerprint dirs the intermediate no
 # longer produces. Platform dirs are named <platform>-<arch>-<fp8> by the
 # GePrebuiltStamp tool; a staged fingerprint dir with no counterpart in the
-# intermediate can never pass the loader's engine_abi gate against this tree's
+# intermediate can never pass the loader's comparison of marks against this tree's
 # binaries, so copy_directory_if_different alone would let dead DLL+PDB sets
 # accumulate in every consumer's staged tree across ABI changes.
 #

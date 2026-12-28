@@ -55,7 +55,7 @@ struct ReflectionProbe {
     // when present, then capture nearby scene content.
     // @ge-tooltip Cubemap face resolution for the scene capture. Higher values sharpen mirror-like reflections but make probe bakes more expensive.
     uint32 CaptureResolution = 256;
-    // @ge-tooltip When the probe re-bakes. Once: only when the probe's own settings, the sky or the geometry in its world are added or removed. Realtime (on change): also whenever its world changes: lights, the sky, moved or edited renderables, material edits, and animated or depth-writing content such as skinned characters, terrain, an animated ocean or grass. Shader-time material animation, playing video textures and particles do not re-bake it; set the interval to 0 to capture them every frame.
+    // @ge-tooltip When the probe re-bakes. Once: when the probe's own settings, the sky or the geometry in its world are added or removed, and once after a terrain edit or terrain streaming comes to rest. Realtime (on change): also whenever its world changes: lights, the sky, moved or edited renderables, material edits, and animated or depth-writing content such as skinned characters, terrain, an animated ocean or grass. Shader-time material animation, playing video textures and particles do not re-bake it; set the interval to 0 to capture them every frame.
     ReflectionProbeUpdateMode UpdateMode = ReflectionProbeUpdateMode::Realtime;
     // Shortest time between realtime captures while the probe's world
     // changes (SceneProbeWorldEpochs: lights, renderables, dynamic depth,
@@ -64,7 +64,7 @@ struct ReflectionProbe {
     // a full six-face bake per frame, no time slicing and no rebake throttle.
     // @ge-tooltip Realtime (on change): the fastest the probe may re-bake while the world changes, in seconds; 0 = every frame.
     float32 RealtimeUpdateInterval = 0.5f; // @ge-range 0
-    // @ge-tooltip Far clip distance for scene capture. 0 uses the probe volume.
+    // @ge-tooltip How far the probe captures objects: objects past it are left out. The terrain is captured to the horizon, except under the compatibility profile. 0: the probe volume sets the distance.
     float32 MaxDistance = 0.0f;
     // @ge-tooltip The render layers the probe's capture draws.
     Rendering::RenderLayerMask CapturedLayers = Rendering::RenderLayerMask::All();

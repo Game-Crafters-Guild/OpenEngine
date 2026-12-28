@@ -6,9 +6,9 @@
 // L1a planner cache).
 //
 // A cascade layer's rasterized content is a pure function of a small input set:
-// the texel-snapped cascade fit (LightVP / LightVPRel) and the caster footprint
-// the cull tightens to, the main camera (GPU LOD selection consumes it at cull
-// time), the relevant shadow-caster content version
+// the texel-snapped cascade fit (LightVP / LightVPRel), the caster footprint
+// and the reader outline the cull tightens to, the main camera (GPU LOD
+// selection consumes it at cull time), the relevant shadow-caster content version
 // (RenderServices::ReadShadowCasterContentVersion — bumped on any moved / added /
 // removed caster, and on a bone-palette content change so a skeletal animation
 // playing in place re-renders its caster rather than retaining a layer
@@ -30,16 +30,15 @@
 // setting, the camera, the project resolution). The node then refits, and that
 // frame's render was culled with the OLD planes — its content can be
 // edge-deficient beyond the overlap margin. A re-render heals it; a cache must
-// not freeze it. A record is therefore only skippable once a render happened on
-// a frame whose fit equalled the previous frame's fit (CullSettled) — one extra
-// re-render per fit transition buys exact parity with the always-render
-// pipeline whichever fit the cull ran on.
+// not freeze it. A record is therefore only skippable (CullSettled) when its
+// render's cull used the render's own fit (OnRendered's cullUsedFit), or when
+// its fit equalled the previous frame's fit. Only a refit between the cull and
+// the declaration costs one extra re-render.
 //
-// Fit-freeze qualification: with GE_SHADOW_FIT_FREEZE on, the cull-consumed
-// camera is part of the same lagged input — GPU LOD selection reads the FROZEN
-// camera snapshot the culled fit carries — so a refit that steps the frozen
-// camera while landing byte-identical fit bytes may have rendered against the
-// PREVIOUS snapshot. The settle equality therefore includes CameraViewProj when
+// Fit-freeze qualification: with GE_SHADOW_FIT_FREEZE on, GPU LOD selection
+// reads the FROZEN camera snapshot the fit carries. A refit can step that
+// camera while landing byte-identical fit bytes, so equal fit bytes alone do
+// not name one snapshot. The settle equality therefore includes CameraViewProj when
 // the caller runs the freeze (Evaluate's includeCameraInSettle). Freeze off
 // keeps the fit-only equality: the live camera changes every motion frame
 // anyway, and at rest the fit and the camera are both unchanged.
@@ -50,6 +49,7 @@
 // (adopt-change / device rebuild), mirroring the planner's split between
 // content identity and GPU-resource lifetime.
 
+#include "Engine/Rendering/CascadeCasterOutline.h"
 #include "Engine/Rendering/ShadowCasterChanges.h"
 #include "Mathematics/Matrix4x4.h"
 #include "Mathematics/Vector3Int.h"
@@ -59,6 +59,8 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
+#include <span>
 
 namespace GameEngine
 {
@@ -91,7 +93,7 @@ enum class CascadeCacheDirtyCause : uint8_t
     CameraChanged,       // main camera viewProjRel changed (LOD selection input)
     CascadeFitChanged,   // snapped LightVP / LightVPRel / split distances stepped
     ConfigChanged,       // resolution / cascade count / LOD knobs / caster-reduction lane / keep switch
-    CullNotSettled,      // last render's cull consumed a different fit (one-frame lag rule)
+    CullNotSettled,      // last render refit after its cull, so the cull consumed a different fit
     CasterDeformed,      // only vertex deformation (vegetation sway) advanced: deferrable
                          // like camera motion, never older than the scheduler's maxAge
     CauseCount,
@@ -112,6 +114,11 @@ struct CascadeRenderInputs
     // (CascadeFrameData::CasterFootprint), all zero when the cascade keeps its
     // full planes. Frozen with the fit under the freeze.
     Mathematics::Vector4 CasterFootprint;
+    // The outline of the cascade's readers (CascadeFrameData::CasterOutline). Frozen with the fit under the freeze.
+    CascadeCasterOutline CasterOutline;
+    // The caster cull planes of the fit (ShadowMapRenderFeature::ComposeScheduledCasterCullPlanes), on LightVPRel.
+    // All zero excludes no caster. Evaluate does not compare them: they follow from the compared fit and cull switches.
+    std::array<Mathematics::Vector4, 6> CasterCullPlanes{};
     // Render-origin sector the fit was rebased against (Earth-scale lane).
     // LightVPRel covers it numerically; kept explicit so a sector step can
     // never alias through a coincidental matrix match.
@@ -153,6 +160,19 @@ struct CascadeRenderInputs
     bool HasContributorDrawCommands = false;
 };
 
+// The deforming casters of a view (WorldDrawBuilder::GetDeformingCasterInstances) as indices into the GPU scene
+// `Rows`, with the margins that widen their bounds. SetHash and MarginRevision change when the set or a margin
+// changes. Known false: each cascade takes every sway. The spans are borrowed for one call.
+struct CascadeDeformingCasters
+{
+    bool Known = false;
+    std::span<const uint32_t> Instances;
+    std::span<const Rendering::GPUInstance> Rows;
+    std::span<const float> DeformationMargins;
+    uint64_t SetHash = 0;
+    uint64_t MarginRevision = 0;
+};
+
 // How a cascade that keeps a static layer draws this frame. The live layer ends
 // with the same bits in every mode: a depth test keeps the nearest fragment in any order.
 enum class StaticCasterLayerMode : uint8_t
@@ -161,6 +181,25 @@ enum class StaticCasterLayerMode : uint8_t
     Capture, // draw the static casters, copy the live layer to the static layer, then draw the dynamic casters
     Restore, // copy the static layer into the live layer, then draw the dynamic casters
     ModeCount,
+};
+
+// A kept cascade's post-cull static caster records from the scatter readback, measured at or after the slot's count
+// request (Records kUnknown: none), and the scatter frame of this declaration.
+struct StaticCasterCount
+{
+    static constexpr uint32_t kUnknown = 0xFFFFFFFFu;
+    uint32_t Records = kUnknown;
+    uint64_t ScatterFrame = 0;
+};
+
+// What one cascade did in a frame after its cache check.
+enum class CascadeFrameOutcome : uint8_t
+{
+    Drawn,    // the pass was declared
+    Cached,   // the cache skipped the pass: the kept layer is exact
+    Deferred, // the motion cap kept the layer one more frame
+    Held,     // the cull skipped the cascade this frame: the kept layer stays until the next full cull
+    OutcomeCount,
 };
 
 class CascadeShadowCache
@@ -181,16 +220,16 @@ class CascadeShadowCache
         uint64_t Static = 0;      // CascadeRenderInputs::StaticCasterEpoch
     };
 
-    // Folds attributed caster changes into the slot's epochs. Only XY separation from both light-space footprints
-    // excludes a caster (depth clamps); a one-step deformation moves the deformation epoch, a static sphere over the
-    // requested footprint the static epoch. Idempotent per epoch; unbounded changes, gaps and world switches refresh.
-    CasterEpochs TrackCasterChanges(uint32_t viewId, uint32_t slot, uint64_t worldId,
-                                    const ShadowCasterChangeSet& changes, const Mathematics::Matrix4x4& lightVP,
-                                    uint32_t resolution);
+    // Folds attributed caster changes into the slot's epochs. A change reaches the requested fit `in` or the kept one
+    // unless its light XY disk misses the rectangle (the depth clamps) or the CasterCullPlanes drop it. A sway moves
+    // the deformation epoch only when a caster of `deforming` reaches the fit (DeformingCasterReaches).
+    CasterEpochs TrackCasterChanges(uint32_t viewId, uint32_t slot, const CascadeRenderInputs& in,
+                                    const ShadowCasterChangeSet& changes, const CascadeDeformingCasters& deforming);
 
     struct Decision
     {
         bool Skip = false; // true => do not declare the pass; retained layer is exact
+        bool HasNeutralTint = false; // the same physical layer still holds white RGB and zero alpha
         CascadeCacheDirtyCause Cause = CascadeCacheDirtyCause::FirstRender;
     };
 
@@ -205,8 +244,7 @@ class CascadeShadowCache
     // byte-exactly. Always updates the tracking and the stats histogram —
     // with `enabled` false the decision is never Skip but the would-be cause
     // is still counted, so a disabled run measures the achievable hit rate.
-    // Never mutates the rendered record: the caller commits via OnRendered
-    // AFTER it actually declares the pass.
+    // Does not change the committed record. OnRendered commits it.
     Decision Evaluate(uint32_t viewId, uint32_t slot, uint64_t frameStamp,
                       const CascadeRenderInputs& in, bool enabled,
                       bool includeCameraInSettle);
@@ -218,35 +256,67 @@ class CascadeShadowCache
                                      const CascadeRenderInputs& in,
                                      DepthUnderDrawKind pendingUnderDraw) const;
 
-    // Commit: the pass for (viewId, slot) recorded this frame with `in`. Call from pass exec, not declare: a
-    // declared pass that the graph culls must not settle on an unwritten layer. Call after this frame's
-    // Evaluate, which computes the fit equality that the settle reads.
-    void OnRendered(uint32_t viewId, uint32_t slot, const CascadeRenderInputs& in);
+    enum class LayerUpdate : uint8_t
+    {
+        Draw,           ///< The pass drew casters.
+        ClearTint,      ///< The pass cleared the tint layer without drawing casters.
+        RetainClearTint ///< The layer kept its clear value without a pass.
+    };
+
+    /// Commit after Evaluate, from pass execution. A culled pass cannot settle an unwritten layer.
+    /// RetainClearTint commits during declaration only when both the old and new tint are neutral.
+    /// `cullUsedFit` states that this render's cull ran on the fit of `in`: the next frame can then skip. False when
+    /// the caller does not know: the render settles only when its fit equals the previous frame's.
+    void OnRendered(uint32_t viewId, uint32_t slot, const CascadeRenderInputs& in,
+                    LayerUpdate update = LayerUpdate::Draw, bool cullUsedFit = false);
 
     // The declare site gives the mark it consumed for the last render, before this frame's Evaluate.
     // A mark dirties the slot until the next OnRendered. The cache ignores an EmptySlice mark
     // after kQuietFramesForEmptySlice still frames: then the slice is empty.
     void MarkUnderDrew(uint32_t viewId, uint32_t slot, DepthUnderDrawKind underDraw);
 
-    // Mode of a keeping slot for a render Evaluate did not skip (call after it). Restore: a captured layer whose
-    // static key (`in` without CasterEpoch, DeformationEpoch, PhysicalId) matches; other keys drop it. Capture: the
-    // key held for the capture delay on settled frames, one per view per frame. `captureAllowed` false keeps Full.
+    // Whether the next depth render might capture or restore a static layer, or must count its static casters for
+    // the keep rule. Else a full render only reads the ordinary draw range, so the scatter need not also write the
+    // two caster classes.
+    bool MayUseStaticLayer(uint32_t viewId, uint32_t slot) const;
+
+    // Reserves the view's one static capture of the frame for the cascade of `drawnMask` that saves most: the one with
+    // the most static records, or one without a count. `in` holds each cascade's depth inputs. Call before the frame's
+    // EvaluateStaticLayer; without a reservation the first slot that captures takes the frame.
+    void ReserveStaticCapture(uint32_t viewId, uint64_t frameStamp, std::span<const CascadeRenderInputs> in,
+                              uint32_t drawnMask);
+
+    // Mode of a keeping slot that Evaluate did not skip (call after it). Restore: the static key (`in` without CasterEpoch,
+    // DeformationEpoch, PhysicalId) matches the captured layer. Capture: the slot's holds promise restores that pay for the
+    // copy; one per view per frame, to spread the copies. `captureAllowed` false keeps Full: the cull ran on another fit.
     StaticCasterLayerMode EvaluateStaticLayer(uint32_t viewId, uint32_t slot, uint64_t frameStamp,
-                                              const CascadeRenderInputs& in, bool captureAllowed);
+                                              const CascadeRenderInputs& in, bool captureAllowed,
+                                              const StaticCasterCount& count);
+
+    // The keep rule. A slot keeps a layer unless its static records cannot pay for the copy of a restore: on at first,
+    // off below the break-even count, on again at kKeepOnShare of it or more. A count decides only when the slot asked
+    // for one: at a capture, and at a refit or a static change that finds a counted slot without a layer.
+    bool KeepsStaticLayer(uint32_t viewId, uint32_t slot) const;
+    // The scatter frame of the slot's open count request; nullopt when it asks for none.
+    std::optional<uint64_t> StaticCountRequest(uint32_t viewId, uint32_t slot) const;
+    // Unit: static records per megatexel of the layer. The break-even of a restore copy against a full draw, from the
+    // most favorable measured pair (4096² D32: a 0.057 ms copy against a 0.142 ms full static pass of 17 records).
+    static constexpr double kBreakEvenStaticRecordsPerMegatexel = 0.4;
+    // A slot that keeps no layer turns it on again only at this multiple of the break-even, so a count at the
+    // break-even does not switch the layer off and on in turn.
+    static constexpr double kKeepOnShare = 2.0;
 
     // Commit: the capture for (viewId, slot) recorded with `in`. Call from pass exec.
     void OnStaticLayerCaptured(uint32_t viewId, uint32_t slot, const CascadeRenderInputs& in);
 
     // Drops the slot's static layer (the view's static layers are a fresh physical).
     void DropStaticLayer(uint32_t viewId, uint32_t slot, CascadeCacheDirtyCause cause);
-    // Drops every slot's static layer and its key hold: the next capture waits until the key holds again.
+    // Drops every slot's static layer, its keep decision and its count, and ends its hold: the next capture waits until
+    // the static content holds again.
     void DropStaticLayers(CascadeCacheDirtyCause cause);
 
     // Why the slot's last valid static layer was dropped (FirstRender when none was dropped).
     CascadeCacheDirtyCause LastStaticLayerDropCause(uint32_t viewId, uint32_t slot) const;
-
-    // The longest capture delay, in drawn settled frames.
-    static constexpr uint32_t kMaxCaptureDelay = 64;
 
     // Physical-lifetime guards (content identity does not track GPU lifetime):
     // the caller invalidates on pooled-physical adopt-change and device rebuild.
@@ -260,12 +330,16 @@ class CascadeShadowCache
         uint64_t Evaluated = 0;
         uint64_t Skipped = 0;
         std::array<uint64_t, static_cast<size_t>(CascadeCacheDirtyCause::CauseCount)> CauseCounts{};
-        // Renders of slots that keep a static layer, by mode.
+        // The renders of a slot that can keep a static layer, by mode.
         std::array<uint64_t, static_cast<size_t>(StaticCasterLayerMode::ModeCount)> StaticModeCounts{};
+        // The reach tests of TrackCasterChanges: caster changes and deforming rows against one cascade fit.
+        uint64_t CasterChangeTests = 0;
     };
     // Per-view aggregate across all slots. Returns a zero Stats for an
     // unknown view.
     Stats GetStats(uint32_t viewId) const;
+    // Each cascade's running stats (its depth slot and its glass-tint twin), or null for an unknown view.
+    const std::array<Stats, kMaxCascadesPerView>* FindCascadeStats(uint32_t viewId) const;
 
     // One window of a view: each cascade's stats (its depth slot and its glass-tint twin), and their sum.
     struct StatsWindow
@@ -281,11 +355,46 @@ class CascadeShadowCache
     // snapshot never equals a small total. Unknown view => zeros, no insert.
     StatsWindow ConsumeStatsWindow(uint32_t viewId);
 
+    // Frames of one cascade by outcome, the cause of each Drawn frame, and what changed its casters. Totals since the
+    // view's first count, except LargestDisplacementBound.
+    struct OutcomeCounts
+    {
+        std::array<uint64_t, static_cast<size_t>(CascadeFrameOutcome::OutcomeCount)> Frames{};
+        std::array<uint64_t, static_cast<size_t>(CascadeCacheDirtyCause::CauseCount)> DrawnCauses{};
+        // The changes of each bounded advance that reach the cascade's requested or kept layer, by source.
+        std::array<uint64_t, static_cast<size_t>(ShadowCasterChangeSource::Count)> ChangesBySource{};
+        // Advances that the cache cannot bound: an unbounded change, a missed advance or another world.
+        uint64_t UnboundedAdvances = 0;
+        // Advances that moved the cascade's deformation epoch.
+        uint64_t DeformedAdvances = 0;
+        // The largest known displacement bound of a change that reached the cascade, in meters. A maximum, not a total.
+        float LargestDisplacementBound = 0.0f;
+        // The draws of a cascade that can keep a static layer, by mode.
+        std::array<uint64_t, static_cast<size_t>(StaticCasterLayerMode::ModeCount)> StaticModes{};
+    };
+    using ViewOutcomeCounts = std::array<OutcomeCounts, kMaxCascadesPerView>;
+    // Counts one frame of `cascade`. `cause` is the cause Evaluate returned this frame. The first count of a view
+    // allocates its counts; the counts of a view that is never counted take no memory.
+    void CountOutcome(uint32_t viewId, uint32_t cascade, CascadeFrameOutcome outcome, CascadeCacheDirtyCause cause);
+    // The counts of a view, or null when CountOutcome never counted the view.
+    const ViewOutcomeCounts* FindOutcomeCounts(uint32_t viewId) const { return m_OutcomeCounts.Find(viewId); }
+
     // Edge state for the caller's zero-hit storm tripwire of one cascade: stores `active`, returns what it replaced.
     // Parked with the stats, so a Reset starts a new episode and the first storm window after it warns again.
     bool ExchangeStormActive(uint32_t viewId, uint32_t cascade, bool active);
 
   private:
+    // Whether a deforming caster reaches a slot's fit.
+    enum class DeformingReach : uint8_t
+    {
+        Unknown,
+        Holds,
+        Misses,
+    };
+    // The holds that a slot remembers. Two hold a rhythm that alternates two lengths, and two holds of a new rhythm
+    // replace the old one.
+    static constexpr size_t kPastHolds = 2;
+    static constexpr uint32_t kNoSlot = kSlotsPerView;
     struct SlotState
     {
         uint64_t ObservedWorldId = 0;
@@ -293,9 +402,15 @@ class CascadeShadowCache
         uint64_t RelevantCasterEpoch = 0;
         uint64_t DeformationEpoch = 0;
         bool HasObservedCasters = false;
+        // The last answer of DeformingCasterReaches, and the set, margins and fit that it holds for.
+        DeformingReach Deforming = DeformingReach::Unknown;
+        uint64_t DeformingSetHash = 0;
+        uint64_t DeformingMarginRevision = 0;
+        CascadeRenderInputs DeformingFit{};
         CascadeRenderInputs Rendered{}; // inputs at last committed render
         bool HasRendered = false;
-        bool CullSettled = false; // last render's fit equalled the CONSECUTIVE previous frame's fit
+        bool NeutralTint = false;
+        bool CullSettled = false; // last render's cull used its fit, or its fit equalled the CONSECUTIVE previous frame's
         bool UnderDrew = false;   // exec feedback: last render silently dropped draws
         CascadeRenderInputs PrevFrame{}; // last Evaluate's inputs (settle tracking)
         bool HasPrevFrame = false;
@@ -306,10 +421,18 @@ class CascadeShadowCache
         // The static layer: valid from a committed capture until its key changes.
         CascadeRenderInputs Captured{};
         bool StaticValid = false;
-        uint32_t RestoresSinceCapture = 0;
-        uint32_t CaptureDelay = 1; // drawn settled frames the static key must hold before a capture
+        // The hold: the draws since the static content last changed (0 = none), and the inputs of the newest one.
         CascadeRenderInputs PrevStaticKey{};
-        uint32_t StaticKeyHeldFrames = 0;
+        uint32_t HoldDraws = 0;
+        // The last holds, newest first, each as its draws after the first: the restores that a capture on its first
+        // draw serves.
+        std::array<uint32_t, kPastHolds> PastRepeats{};
+        // The static records of the slot's newest count.
+        uint32_t StaticRecords = StaticCasterCount::kUnknown;
+        // The keep rule: the slot keeps no layer, and its open count request (the scatter frame it waits from).
+        bool KeepsNone = false;
+        bool CountWanted = false;
+        uint64_t CountRequestFrame = 0;
         CascadeCacheDirtyCause StaticDropCause = CascadeCacheDirtyCause::FirstRender;
     };
     struct ViewState
@@ -317,6 +440,8 @@ class CascadeShadowCache
         std::array<SlotState, kSlotsPerView> Slots{};
         // Running totals per cascade: slot s counts in cascade s % kMaxCascadesPerView.
         std::array<Stats, kMaxCascadesPerView> CascadeStats{};
+        // The slot that the capture of frame CaptureFrameStamp is reserved for; kNoSlot once a slot took it.
+        uint32_t CaptureSlot = kNoSlot;
         // Window-log bookkeeping, held here rather than by the caller so it
         // shares the totals' lifetime exactly (see ConsumeStatsWindow).
         std::array<Stats, kMaxCascadesPerView> LoggedSnapshot{};
@@ -324,9 +449,30 @@ class CascadeShadowCache
         uint64_t CaptureFrameStamp = 0; // the frame of the view's last capture (0 = none)
     };
 
-    // Drops a valid static layer and adapts the capture delay: a layer used
-    // fewer times than the delay doubles it, a layer that lasted resets it.
+    // Drops a valid static layer.
     static void InvalidateStaticLayer(SlotState& s, CascadeCacheDirtyCause cause);
+    // Decides an open count request with `count`, and opens one at a refit or a static change of a counted slot
+    // without a layer. A switch off drops the layer; each switch starts the hold over.
+    static void ApplyKeepRule(SlotState& s, const CascadeRenderInputs& in, const StaticCasterCount& count);
+    // Whether a capture of `staticRecords` pays on the slot's next draw: when the static content holds until then, and
+    // when only the fit or the camera changes. MayUseStaticLayer reads both at the cull, so the scatter of each capture
+    // splits by class.
+    static bool CapturePaysInHold(const SlotState& s, uint32_t staticRecords);
+    static bool CapturePaysAtRefit(const SlotState& s, uint32_t staticRecords);
+    // Whether the draw of `in` captures when the view's capture of the frame is free. Call before CountStaticHold.
+    static bool WantsCapture(const SlotState& s, const CascadeRenderInputs& in);
+    // Counts the draw of `in` in the slot's hold. A change of the static content ends the hold and starts one.
+    static void CountStaticHold(SlotState& s, const CascadeRenderInputs& in);
+    static void EndStaticHold(SlotState& s);
+    // The past holds once the slot's present hold, which has a draw, ends.
+    static std::array<uint32_t, kPastHolds> PastRepeatsAfterHold(const SlotState& s);
+    // Counts a draw of the slot in `mode`, in the stats and in the view's outcome counts when it has them.
+    void CountStaticLayerMode(ViewState& view, uint32_t viewId, uint32_t slot, StaticCasterLayerMode mode);
+    // True unless no caster of `deforming` reaches the requested fit `in`, with the kept layer at that fit. It tests
+    // the casters again only when the set, the margins or the fit differ from the last answer's. Each test adds one to
+    // `tests`.
+    static bool DeformingCasterReaches(SlotState& s, const CascadeRenderInputs& in,
+                                       const CascadeDeformingCasters& deforming, uint64_t& tests);
 
     // Cause resolution in priority order — the single implementation behind
     // Evaluate and PeekCause. Pure over (record, inputs, pending under-draw).
@@ -339,6 +485,7 @@ class CascadeShadowCache
     static bool UnderDrawDirties(const SlotState& s, DepthUnderDrawKind underDraw);
 
     FlatMap<uint32_t, ViewState> m_Views;
+    FlatMap<uint32_t, ViewOutcomeCounts> m_OutcomeCounts;
 };
 
 } // namespace Engine::Renderer

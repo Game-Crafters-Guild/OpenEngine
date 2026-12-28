@@ -1,11 +1,16 @@
 #include "VersionControl/SceneDiff/SceneDiff.h"
+#include "VersionControl/SceneDiff/SceneEntityReader.h"
 
 #include <gtest/gtest.h>
+
+#include <atomic>
 
 using namespace GameEngine::Editor;
 
 namespace
 {
+const std::atomic<bool> kNeverAborted{false};
+
 const SceneObjectDiff* FindObject(const std::vector<SceneObjectDiff>& diff, const std::string& key)
 {
     for (const auto& object : diff)
@@ -81,6 +86,23 @@ Camera.enabled = true
     EXPECT_EQ(FindProperty(diff[0], "Transform.scale")->State, SceneDiffState::Unchanged);
     EXPECT_EQ(FindProperty(diff[0], "Legacy.enabled")->State, SceneDiffState::Removed);
     EXPECT_EQ(FindProperty(diff[0], "Camera.enabled")->State, SceneDiffState::Added);
+}
+
+TEST(SceneDiffTests, ALabelIsTheNameThatALoadReads)
+{
+    constexpr std::string_view original = R"([scene name="Test" version=1]
+[entity id="path"]
+Name.value = "C:\new"
+)";
+    constexpr std::string_view current = R"([scene name="Test" version=1]
+[entity id="path"]
+Name.value = e"Line one\nLine \"two\""
+)";
+
+    const auto diff = BuildSceneDiff(original, current);
+    ASSERT_EQ(diff.size(), 1u);
+    EXPECT_EQ(diff[0].OriginalLabel, "C:\\new");
+    EXPECT_EQ(diff[0].CurrentLabel, "Line one\nLine \"two\"");
 }
 
 TEST(SceneDiffTests, KeepsEditorSectionsOutOfThePrecedingEntity)
@@ -234,6 +256,112 @@ TEST(SceneDiffTests, ParsesCrlfLineEndingsWithoutFalseChanges)
     EXPECT_EQ(FindProperty(diff[0], "Name.value")->State, SceneDiffState::Unchanged);
     EXPECT_EQ(FindProperty(diff[0], "Transform.position")->State, SceneDiffState::Modified);
     EXPECT_EQ(FindProperty(diff[0], "Transform.position")->OriginalValue, "(0, 0, 0)");
+}
+
+TEST(SceneDiffTests, SceneChangesNameOnlyWhatDiffers)
+{
+    constexpr std::string_view original = R"([scene name="Test" version=1]
+[resource id="mat" path="Materials/Old.mat"]
+[entity id="same"]
+Name.value = "Same"
+[entity id="moved" parent="same"]
+Name.value = "Moved"
+[entity id="b_gone"]
+Name.value = "Gone"
+[entity id="a_gone"]
+[entity id="reordered"]
+Light.range = 2
+Light.intensity = 1
+)";
+    constexpr std::string_view current = R"([scene name="Test" version=1]
+[resource id="mat" path="Materials/New.mat"]
+; A comment is no change.
+[entity id="same"]
+; Nor is this one.
+Name.value = "Same"
+[entity id="new"]
+Name.value = "New"
+[entity id="moved"]
+Name.value = "Moved"
+[entity id="reordered"]
+Light.intensity = 1
+Light.range = 2
+)";
+
+    const SceneChanges changes = FindSceneChanges(original, current, kNeverAborted);
+    EXPECT_TRUE(changes.HasBase);
+    ASSERT_EQ(changes.Entities.size(), 4u);
+    EXPECT_EQ(changes.Entities.at("entity:moved").State, SceneDiffState::Modified);
+    EXPECT_EQ(changes.Entities.at("entity:new").State, SceneDiffState::Added);
+    EXPECT_EQ(changes.Entities.at("entity:a_gone").State, SceneDiffState::Removed);
+    EXPECT_EQ(changes.Entities.at("entity:b_gone").State, SceneDiffState::Removed);
+    EXPECT_EQ(changes.RemovedKeys, (std::vector<std::string>{"entity:a_gone", "entity:b_gone"}));
+}
+
+TEST(SceneDiffTests, SceneChangesCountTheChangedEntitiesAboveThem)
+{
+    constexpr std::string_view original = R"([entity id="house"]
+[prefab id="lamp" path="Lamp.prefab" parent="house"]
+[entity id="shade" parent="lamp.arm.bulb"]
+Light.intensity = 1
+[entity id="gone" parent="house"]
+[entity id="loop_a" parent="loop_b"]
+Light.intensity = 1
+[entity id="loop_b" parent="loop_a"]
+)";
+    constexpr std::string_view current = R"([entity id="house"]
+[prefab id="lamp" path="Lamp.prefab" parent="house"]
+[entity id="shade" parent="lamp.arm.bulb"]
+Light.intensity = 2
+[entity id="new" parent="shade"]
+[entity id="loop_a" parent="loop_b"]
+Light.intensity = 2
+[entity id="loop_b" parent="loop_a"]
+)";
+
+    const SceneChanges changes = FindSceneChanges(original, current, kNeverAborted);
+    constexpr SceneChangeCounts kOneAddedOneModified{1u, 1u, 0u};
+    // The file has no section for a member of a prefab instance; its id leads to the instance.
+    for (const char* above : {"lamp.arm.bulb", "lamp.arm", "lamp", "house"})
+        EXPECT_EQ(changes.DescendantCounts.at(above), kOneAddedOneModified) << above;
+    EXPECT_EQ(changes.DescendantCounts.at("shade"), (SceneChangeCounts{1u, 0u, 0u}));
+    EXPECT_EQ(changes.DescendantCounts.at("loop_b"), (SceneChangeCounts{0u, 1u, 0u}))
+        << "a parent loop in the file counts each entity once";
+}
+
+// An editor that quits or switches the project waits for the job.
+TEST(SceneDiffTests, AnAbortedJobParsesNoFurtherSection)
+{
+    constexpr std::string_view original = "[entity id=\"lamp\"]\nLight.intensity = 1\n";
+    constexpr std::string_view current = "[entity id=\"lamp\"]\nLight.intensity = 2\n";
+    const std::atomic<bool> aborted{true};
+    EXPECT_EQ(FindSceneChanges(original, current, kNeverAborted).ParsedSections, 2u);
+    EXPECT_EQ(FindSceneChanges(original, current, aborted).ParsedSections, 0u);
+    EXPECT_EQ(SceneEntityIndex(original, kNeverAborted).Find("lamp").size(), 1u);
+    EXPECT_TRUE(SceneEntityIndex(original, aborted).Find("lamp").empty());
+}
+
+TEST(SceneDiffTests, ASectionThatTheFileRepeatsAddsToTheFirstOne)
+{
+    constexpr std::string_view original = R"([entity id="lamp"]
+Name.value = "Lamp"
+[entity id="door"]
+[entity id="lamp"]
+Light.intensity = 1
+)";
+    constexpr std::string_view current = R"([entity id="lamp"]
+Name.value = "Lamp"
+[entity id="door"]
+[entity id="lamp"]
+Light.intensity = 2
+)";
+    const SceneChanges changes = FindSceneChanges(original, current, kNeverAborted);
+    ASSERT_EQ(changes.Entities.size(), 1u);
+    const SceneObjectDiff& lamp = changes.Entities.at("entity:lamp");
+    EXPECT_EQ(lamp.CurrentLabel, "Lamp");
+    ASSERT_NE(FindProperty(lamp, "Light.intensity"), nullptr);
+    EXPECT_EQ(FindProperty(lamp, "Light.intensity")->OriginalValue, "1");
+    EXPECT_EQ(BuildSceneDiff(original, current).size(), 2u);
 }
 
 TEST(SceneDiffTests, StatePresentationCoversEveryState)

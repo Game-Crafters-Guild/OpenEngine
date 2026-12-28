@@ -53,7 +53,7 @@ const std::vector<std::string> kDeepImages = {"hills_16bit.png", "hills.hdr"};
 const std::vector<std::string> kHeldBackImages = {"hills_gray8.png", "hills.jpg", "hills.jpeg", "hills.tga",
                                                   "hills.bmp"};
 // Textures in formats the heightmap base cannot decode.
-const std::vector<std::string> kOtherTextures = {"logo.svg", "normal.dds", "sky.exr", "albedo.ktx", "albedo.ktx2"};
+const std::vector<std::string> kOtherTextures = {"logo.svg", "sky.exr", "albedo.ktx", "albedo.ktx2"};
 // What a refused drop on the row says.
 constexpr const char* kRefusal =
     "Drop a .r16 or .r32 heightmap, or a PNG, JPEG, TGA, BMP, HDR, PSD, GIF, PIC or PNM image.";

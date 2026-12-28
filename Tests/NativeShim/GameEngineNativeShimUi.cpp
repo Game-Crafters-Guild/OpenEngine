@@ -81,6 +81,13 @@ std::uint64_t g_NextInstanceId = 1;
 // supposed to make that once per element, and nothing else can observe whether it does.
 std::uint64_t g_GetTagIdCalls = 0;
 
+// The answer of the press query, seeded by GE_TestUI_SetPressAnswer: the double has no layout. The
+// point of the last query is kept, so a test can read what crossed the boundary.
+bool g_PressTaken = false;
+std::uint64_t g_PressReceiver = 0;
+float g_LastPressX = 0.0f;
+float g_LastPressY = 0.0f;
+
 // The engine derives tag ids with FNV-1a 64 over the canonical lowercased tag. The exact
 // function does not matter to the binding — only that name->id and element->id agree, which is
 // the property the binding's type mapping rests on — but matching it keeps the double honest.
@@ -230,6 +237,39 @@ GE_API GE_Result GE_CDECL GE_GameUI_FindElement(uint64_t /*entityId*/, const cha
         }
     }
     return GE_Result_NotFound;
+}
+
+GE_API GE_Result GE_CDECL GE_GameUI_TakesPointerPressAt(float x, float y, uint64_t* outInstanceId)
+{
+    if (outInstanceId)
+        *outInstanceId = 0;
+    if (!std::isfinite(x) || !std::isfinite(y))
+        return GE_Result_InvalidArg;
+    g_LastPressX = x;
+    g_LastPressY = y;
+    if (!g_PressTaken)
+        return GE_Result_NotFound;
+    if (outInstanceId)
+        *outInstanceId = g_PressReceiver;
+    return GE_Result_Ok;
+}
+
+// Seeds the next answers of GE_GameUI_TakesPointerPressAt. A receiver of 0 with `taken` is a press
+// that an open popup takes.
+GE_API GE_Result GE_CDECL GE_TestUI_SetPressAnswer(int32_t taken, uint64_t receiverInstanceId)
+{
+    g_PressTaken = taken != 0;
+    g_PressReceiver = receiverInstanceId;
+    return GE_Result_Ok;
+}
+
+GE_API GE_Result GE_CDECL GE_TestUI_GetLastPressPoint(float* outX, float* outY)
+{
+    if (!outX || !outY)
+        return GE_Result_InvalidArg;
+    *outX = g_LastPressX;
+    *outY = g_LastPressY;
+    return GE_Result_Ok;
 }
 
 GE_API GE_Result GE_CDECL GE_UIElement_SetWidthPercent(uint64_t instanceId, float /*pct*/)
@@ -784,6 +824,10 @@ GE_API GE_Result GE_CDECL GE_TestUI_Reset()
     g_Elements.clear();
     g_Subscriptions.clear();
     g_GetTagIdCalls = 0;
+    g_PressTaken = false;
+    g_PressReceiver = 0;
+    g_LastPressX = 0.0f;
+    g_LastPressY = 0.0f;
     // Instance ids keep climbing: never reusing one is the property the whole handle model
     // rests on, so the double must not reset it either.
     return GE_Result_Ok;

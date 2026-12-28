@@ -4,6 +4,7 @@
 // recaptured. The world epochs are read from RenderServices, which needs no
 // device for them.
 
+#include "Engine/Rendering/IRenderFeature.h"
 #include "Engine/Rendering/Material.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/SceneProbeRecaptureSchedule.h"
@@ -14,6 +15,7 @@
 #include <gtest/gtest.h>
 
 using GameEngine::Engine::Renderer::ExtractedLight;
+using GameEngine::Engine::Renderer::IRenderFeature;
 using GameEngine::Engine::Renderer::Material;
 using GameEngine::Engine::Renderer::RenderServices;
 using GameEngine::Engine::Renderer::SceneProbeRecaptureSchedule;
@@ -30,6 +32,7 @@ constexpr int kTenSecondsOfFrames = 600;
 using GameEngine::operator""_sid;
 constexpr GameEngine::StringId kRoughness = "roughness"_sid;
 constexpr int kBakesPerChange = 1 + static_cast<int>(SceneProbeRecaptureSchedule::kConvergenceBakes);
+constexpr int kRestFrames = static_cast<int>(SceneProbeRecaptureSchedule::kPipelineRestFrames);
 
 // Ticks `frames` frames, baking whenever the schedule is due; returns the bake count.
 // `building`: a pipeline build is in flight on every one of those frames.
@@ -47,6 +50,27 @@ int RunFrames(SceneProbeRecaptureSchedule& schedule, const SceneProbeWorldEpochs
     }
     return bakes;
 }
+
+// Moves the feature content `moves` times, `framesPerMove` frames apart, on a Once probe; returns the bake count.
+int RunContentBurst(SceneProbeRecaptureSchedule& schedule, SceneProbeWorldEpochs& epochs, int moves,
+                    int framesPerMove)
+{
+    int bakes = 0;
+    for (int move = 0; move < moves; ++move)
+    {
+        ++epochs.FeatureContent;
+        bakes += RunFrames(schedule, epochs, kOnceProbe, framesPerMove);
+    }
+    return bakes;
+}
+
+// A feature that draws content outside the instance path, with a content version the test sets.
+class ContentVersionFeature final : public IRenderFeature
+{
+  public:
+    uint64_t Version = 0;
+    uint64_t ContentVersion() const override { return Version; }
+};
 } // namespace
 
 TEST(SceneProbeRecaptureSchedule, SettledRealtimeProbeStopsAfterItsConvergenceBakes)
@@ -75,7 +99,8 @@ TEST(SceneProbeRecaptureSchedule, EveryWorldEpochRecapturesAtTheIntervalThenConv
 
     for (uint64_t SceneProbeWorldEpochs::*field :
          {&SceneProbeWorldEpochs::RenderContent, &SceneProbeWorldEpochs::ShadowCasters,
-          &SceneProbeWorldEpochs::DynamicDepth, &SceneProbeWorldEpochs::Materials})
+          &SceneProbeWorldEpochs::DynamicDepth, &SceneProbeWorldEpochs::Materials,
+          &SceneProbeWorldEpochs::FeatureContent})
     {
         ++(epochs.*field);
         EXPECT_EQ(RunFrames(schedule, epochs, kInterval, kTenSecondsOfFrames), kBakesPerChange);
@@ -94,6 +119,104 @@ TEST(SceneProbeRecaptureSchedule, OnceProbesIgnoreWorldContentAndIntervalZeroCap
     SceneProbeRecaptureSchedule everyFrame;
     EXPECT_EQ(RunFrames(everyFrame, SceneProbeWorldEpochs{}, 0.0f, 10), 10);
     EXPECT_FALSE(everyFrame.Due(0, SceneProbeWorldEpochs{}, 0.0f)) << "no content, no capture";
+}
+
+// A terrain sculpt or load changes what a Once probe photographs, and no instance epoch sees it: the
+// feature content version re-arms the probe. The camera re-tessellating the terrain moves only the
+// dynamic depth epoch, which a Once probe ignores, or every Once probe over terrain would bake as a
+// realtime one.
+TEST(SceneProbeRecaptureSchedule, OnceProbeRecapturesWhenFeatureContentMovesNotWhenOnlyDynamicDepthMoves)
+{
+    SceneProbeRecaptureSchedule schedule;
+    SceneProbeWorldEpochs epochs{};
+    RunFrames(schedule, epochs, kOnceProbe, kTenSecondsOfFrames);
+
+    ++epochs.DynamicDepth;
+    EXPECT_EQ(RunFrames(schedule, epochs, kOnceProbe, kTenSecondsOfFrames), 0)
+        << "the camera re-tessellating the terrain";
+
+    ++epochs.FeatureContent;
+    EXPECT_EQ(RunFrames(schedule, epochs, kOnceProbe, kTenSecondsOfFrames), kBakesPerChange)
+        << "a terrain edit: one recapture and its convergence bakes";
+}
+
+// A sculpt stroke, or tiles and pages streaming in while the camera travels, moves the feature content
+// again and again. Moves at most kPipelineRestFrames frames apart are one burst: a Once probe waits until
+// the content rests, then recaptures once with its convergence bakes.
+TEST(SceneProbeRecaptureSchedule, OnceProbeRecapturesOnceAfterTheFeatureContentRests)
+{
+    constexpr int kMoves = 20;
+    SceneProbeRecaptureSchedule schedule;
+    SceneProbeWorldEpochs epochs{};
+    RunFrames(schedule, epochs, kOnceProbe, kTenSecondsOfFrames);
+
+    EXPECT_EQ(RunContentBurst(schedule, epochs, kMoves, 1), 0) << "no recapture while the content moves every frame";
+    EXPECT_EQ(RunFrames(schedule, epochs, kOnceProbe, kTenSecondsOfFrames), kBakesPerChange)
+        << "one recapture and its convergence bakes once the content rests";
+
+    EXPECT_EQ(RunContentBurst(schedule, epochs, kMoves, kRestFrames), 0)
+        << "no recapture while the moves are at most the rest window apart";
+    EXPECT_EQ(RunFrames(schedule, epochs, kOnceProbe, kTenSecondsOfFrames), kBakesPerChange)
+        << "one recapture and its convergence bakes once the slower burst rests";
+}
+
+// A pause longer than the rest window inside a stroke ends the burst: the probe recaptures in the pause,
+// and once more after the rest of the stroke.
+TEST(SceneProbeRecaptureSchedule, OnceProbeRecapturesForEachPauseLongerThanTheRestWindow)
+{
+    constexpr int kMoves = 20;
+    SceneProbeRecaptureSchedule schedule;
+    SceneProbeWorldEpochs epochs{};
+    RunFrames(schedule, epochs, kOnceProbe, kTenSecondsOfFrames);
+
+    int strokeBakes = RunContentBurst(schedule, epochs, kMoves, 1);
+    strokeBakes += RunFrames(schedule, epochs, kOnceProbe, kRestFrames + 1);
+    strokeBakes += RunContentBurst(schedule, epochs, kMoves, 1);
+    EXPECT_EQ(strokeBakes, kBakesPerChange) << "the pause costs one recapture and its convergence bakes";
+    EXPECT_EQ(RunFrames(schedule, epochs, kOnceProbe, kTenSecondsOfFrames), kBakesPerChange)
+        << "the end of the stroke costs one more";
+}
+
+// A bake for the probe's own inputs inside the rest window keeps the content move: the probe still
+// recaptures once the content rests.
+TEST(SceneProbeRecaptureSchedule, OnceProbeKeepsAContentMoveThroughABakeBeforeTheRest)
+{
+    SceneProbeRecaptureSchedule schedule;
+    SceneProbeWorldEpochs epochs{};
+    RunFrames(schedule, epochs, kOnceProbe, kTenSecondsOfFrames);
+    ++epochs.FeatureContent;
+    RunFrames(schedule, epochs, kOnceProbe, 2);
+    schedule.Tick(kFrameSeconds, epochs, false);
+    ASSERT_TRUE(schedule.Due(kInputs + 1, epochs, kOnceProbe));
+    schedule.ConsumeBake(kInputs + 1, epochs, false);
+    int bakes = 0;
+    for (int frame = 0; frame < kTenSecondsOfFrames; ++frame)
+    {
+        schedule.Tick(kFrameSeconds, epochs, false);
+        if (!schedule.Due(kInputs + 1, epochs, kOnceProbe))
+            continue;
+        schedule.ConsumeBake(kInputs + 1, epochs, false);
+        ++bakes;
+    }
+    EXPECT_EQ(bakes, static_cast<int>(SceneProbeRecaptureSchedule::kConvergenceBakes) + kBakesPerChange)
+        << "the convergence bakes of the input bake, then one recapture once the content rests";
+}
+
+// A Once probe created over settled content (a terrain that loaded earlier, pipelines that built earlier)
+// takes both epochs at its first bake: it bakes once with its convergence bakes, not twice.
+TEST(SceneProbeRecaptureSchedule, ANewOnceProbeOverSettledContentBakesOnce)
+{
+    constexpr uint64_t kSettledEpoch = 42;
+    for (uint64_t SceneProbeWorldEpochs::*field :
+         {&SceneProbeWorldEpochs::FeatureContent, &SceneProbeWorldEpochs::Pipelines})
+    {
+        SceneProbeRecaptureSchedule schedule;
+        SceneProbeWorldEpochs epochs{};
+        epochs.*field = kSettledEpoch;
+        EXPECT_EQ(RunFrames(schedule, epochs, kOnceProbe, kTenSecondsOfFrames), kBakesPerChange)
+            << (field == &SceneProbeWorldEpochs::FeatureContent ? "FeatureContent" : "Pipelines")
+            << ": the first bake and its convergence bakes";
+    }
 }
 
 // A capture taken while a pipeline built is missing that draw. When the draw
@@ -137,7 +260,7 @@ TEST(SceneProbeRecaptureSchedule, OnceProbeRecapturesOnceAfterABurstOfPipelineLa
         << "one recapture and its convergence bakes once the builds are done";
 }
 
-TEST(SceneProbeRecaptureSchedule, EpochsReadContentCasterLightAndMaterialVersions)
+TEST(SceneProbeRecaptureSchedule, EpochsReadContentCasterLightMaterialAndFeatureVersions)
 {
     RenderServices rs;
     constexpr uint64_t kWorld = 3;
@@ -167,4 +290,9 @@ TEST(SceneProbeRecaptureSchedule, EpochsReadContentCasterLightAndMaterialVersion
     material.SetFloat(kRoughness, 0.25f);
     EXPECT_NE(SceneProbeWorldEpochs::Read(rs, kWorld).Materials, before.Materials)
         << "a material property edit changes what the capture photographs";
+
+    before = SceneProbeWorldEpochs::Read(rs, kWorld);
+    ++rs.EnsureFeature<ContentVersionFeature>().Version;
+    EXPECT_NE(SceneProbeWorldEpochs::Read(rs, kWorld).FeatureContent, before.FeatureContent)
+        << "a feature's content edit (a terrain sculpt) changes what the capture photographs";
 }

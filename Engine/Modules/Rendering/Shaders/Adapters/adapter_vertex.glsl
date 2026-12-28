@@ -25,8 +25,11 @@
 #ifndef GE_VERTEX_DEFORMATION
 #error "GE_MOTION_VECTORS needs a vertex modifier. A rigid surface's motion is an instance transform delta and the per-instance mover pass already writes it exactly; the composed variant exists for the deformation the mover pass cannot reproduce."
 #endif
-#ifdef HAS_VERTEX_OUTPUT_MODIFIER
-#error "GE_MOTION_VECTORS does not support the extended vertex-output modifier form. That form produces world positions and never applies the instance transform, so its previous endpoint has no prevTransform to pair with. Compose the motion variant for the simple vec3 ModifyVertex(vec3, InstanceData) form."
+#if defined(HAS_VERTEX_OUTPUT_MODIFIER) && !defined(GE_PROCEDURAL_VERTEX_OUTPUT)
+#error "GE_MOTION_VECTORS supports the extended vertex-output modifier form only for procedural output (GE_PROCEDURAL_VERTEX_OUTPUT). That form produces world positions and never applies the instance transform, so the previous endpoint of an instanced draw has no prevTransform to pair with. Compose the motion variant for the simple vec3 ModifyVertex(vec3, InstanceData) form, or for a procedural modifier whose output is a function of its clock alone."
+#endif
+#ifdef CUSTOM_VERTEX_SHADER
+#error "GE_MOTION_VECTORS does not support CUSTOM_VERTEX_SHADER. Fully procedural geometry (CBT) derives its vertices from gl_InstanceIndex and keeps no previous frame of that geometry."
 #endif
 #endif
 
@@ -163,6 +166,8 @@ flat layout(location = 7) out vec4 vCustom0;
 // Under GE_LOD_CROSSFADE: flag bits 0..15 and the fade code in bits 24..31 (GE_LodFadePackVarying),
 // without the world tag (flag bits 16..31): no fragment stage reads the tag.
 flat layout(location = 14) out uint vInstanceFlags;
+// kInstanceFlagMirrored (GPUInstanceDepthClass.h): the transform's upper 3x3 has a negative determinant.
+const uint GE_INSTANCE_FLAG_MIRRORED = 1u << 4u;
 
 // Render-origin-relative world position (Earth-scale precision): PRECISE small-
 // magnitude position the fragment shadow receiver projects through the rebased
@@ -205,7 +210,7 @@ flat layout(location = 9) out mat3 vParticleBasis;
 // Location 12 is free under the particle buffer: particles carry no UV6 (see below).
 flat layout(location = 12) out float vParticleColorScale;
 // Location 13 is free under the particle buffer as well: particles carry no UV7.
-flat layout(location = 13) out float vParticleNearFade;
+flat layout(location = 13) out float vParticleColorFade;
 #endif
 
 #if defined(HAS_UV2) && !defined(GE_USER_PARTICLE_BUFFER)
@@ -251,6 +256,10 @@ layout(set = 0, binding = 6) uniform LightUBO {
     vec4 uSecondaryCount;
     vec4 uSecondaryDirs[3];
     vec4 uSecondaryColors[3];
+    vec4 uWind;
+    vec4 uWaterLight;
+    vec4 uWaterDryMin[4];
+    vec4 uWaterDryMax[4];
 } Light;
 #endif
 
@@ -370,6 +379,13 @@ MaterialData ge_MatData;
 // GE_DECLARED_PROPERTIES
 #endif // HAS_VERTEX_MODIFIER
 
+#ifdef HAS_VERTEX_MODIFIER
+// The normal and tangent of the vertex that ModifyVertex moves, in the frame of its position: posed for a skinned
+// mesh, at the pose of the endpoint it evaluates. The adapter sets them before each ModifyVertex call.
+vec3 ge_ModifierNormal = vec3(0.0, 1.0, 0.0);
+vec4 ge_ModifierTangent = vec4(1.0, 0.0, 0.0, 1.0);
+#endif
+
 // --- Skinning (optional) ---
 //
 // Uses a shared bone palette atlas SSBO. Each entity's palette starts at
@@ -410,15 +426,75 @@ void ge_ApplySkinning8(inout vec3 position, inout vec3 normal,
 }
 #endif
 
+#ifdef HAS_TANGENT
+// A vertex with a tangent: one blend of the bone rows moves the position, the normal and the tangent.
+// The tangent is a direction, so it takes the 3x3 part of the rows, as the normal does.
+void ge_ApplySkinnedRows(vec4 r0, vec4 r1, vec4 r2, inout vec3 position, inout vec3 normal, inout vec3 tangent)
+{
+    vec4 ph = vec4(position, 1.0);
+    position = vec3(dot(r0, ph), dot(r1, ph), dot(r2, ph));
+    normal = vec3(dot(r0.xyz, normal), dot(r1.xyz, normal), dot(r2.xyz, normal));
+    tangent = vec3(dot(r0.xyz, tangent), dot(r1.xyz, tangent), dot(r2.xyz, tangent));
+}
+
+void ge_ApplySkinning4(inout vec3 position, inout vec3 normal, inout vec3 tangent,
+                       uvec4 joints, vec4 weights, uint paletteOffset)
+{
+    vec4 r0, r1, r2;
+    ge_BlendBonePaletteRows(paletteOffset, joints, weights, r0, r1, r2);
+    ge_ApplySkinnedRows(r0, r1, r2, position, normal, tangent);
+}
+
+#ifdef SKINNED_8
+void ge_ApplySkinning8(inout vec3 position, inout vec3 normal, inout vec3 tangent,
+                       uvec4 joints0, vec4 weights0,
+                       uvec4 joints1, vec4 weights1,
+                       uint paletteOffset)
+{
+    vec4 r0, r1, r2;
+    ge_BlendBonePaletteRows8(paletteOffset, joints0, weights0, joints1, weights1, r0, r1, r2);
+    ge_ApplySkinnedRows(r0, r1, r2, position, normal, tangent);
+}
+#endif
+#endif
+
 #if defined(GE_MOTION_VECTORS) && defined(GE_INSTANCED)
+#ifdef HAS_VERTEX_MODIFIER
+// Poses the normal and tangent that ModifyVertex reads with last frame's blended rows. The rows are a direction's
+// 3x3 part, as in ge_ApplySkinnedRows.
+void ge_PosePreviousModifierFrame(vec4 r0, vec4 r1, vec4 r2)
+{
+#ifdef HAS_NORMAL
+    ge_ModifierNormal = vec3(dot(r0.xyz, aNormal), dot(r1.xyz, aNormal), dot(r2.xyz, aNormal));
+#endif
+#ifdef HAS_TANGENT
+    ge_ModifierTangent.xyz = vec3(dot(r0.xyz, aTangent.xyz), dot(r1.xyz, aTangent.xyz), dot(r2.xyz, aTangent.xyz));
+#endif
+}
+#endif
+
 // The skinned position of the previous endpoint: the vertex skinned with last frame's palette.
 // With no pose last frame both endpoints take the current pose, as in the mover lane.
+// Under a vertex modifier the same blend also poses the normal and tangent that the modifier reads.
 vec3 ge_PreviousSkinnedPosition(uint instanceIndex, vec3 currentSkinned)
 {
     uint offset;
     if (!ge_FindPreviousSkinPaletteOffset(instanceIndex, offset) || offset == GE_NO_PREV_SKIN_PALETTE)
         return currentSkinned;
+#ifdef HAS_VERTEX_MODIFIER
+    vec4 r0, r1, r2;
+    ge_BlendPrevBonePaletteRows(offset, aJoints, aWeights, r0, r1, r2);
 #ifdef SKINNED_8
+    vec4 r0b, r1b, r2b;
+    ge_BlendPrevBonePaletteRows(offset, aJoints1, aWeights1, r0b, r1b, r2b);
+    r0 += r0b;
+    r1 += r1b;
+    r2 += r2b;
+#endif
+    ge_PosePreviousModifierFrame(r0, r1, r2);
+    vec4 ph = vec4(aPosition, 1.0);
+    return vec3(dot(r0, ph), dot(r1, ph), dot(r2, ph));
+#elif defined(SKINNED_8)
     return ge_ApplyPrevBonePalettePosition8(aPosition, aJoints, aWeights, aJoints1, aWeights1, offset);
 #else
     return ge_ApplyPrevBonePalettePosition(aPosition, aJoints, aWeights, offset);
@@ -446,6 +522,59 @@ vec3 ge_PreviousSkinnedPosition(uint instanceIndex, vec3 currentSkinned)
 // depth/shadow vertex path). Requires the `Cam` CameraUBO block above. Included
 // before the modifier, which reads the relative eye (GE_CameraEyeRel).
 #include "../Includes/camera_relative.glsl"
+
+#ifdef GE_MOTION_VECTORS
+// True while the adapter evaluates the vertex modifier at the previous motion endpoint.
+bool ge_EvaluatingPreviousEndpoint = false;
+// Set by GE_RefusePreviousMotionEndpoint during the previous endpoint's evaluation.
+bool ge_PreviousEndpointRefused = false;
+#endif
+
+// Whether the modifier runs at the previous motion endpoint. Always false outside the motion variant.
+bool GE_IsPreviousMotionEndpoint()
+{
+#ifdef GE_MOTION_VECTORS
+    return ge_EvaluatingPreviousEndpoint;
+#else
+    return false;
+#endif
+}
+
+// The eye of the endpoint the modifier runs at, relative to the render origin: this frame's eye, or the
+// eye of the frame the view last rendered at the previous motion endpoint. A modifier that shapes the
+// surface from the eye reads this, so both endpoints are shaped from their own eye.
+vec3 GE_EndpointCameraEyeRel()
+{
+#ifdef GE_MOTION_VECTORS
+    if (ge_EvaluatingPreviousEndpoint)
+        return MotionParams.uMotionPrevEyeRel.xyz;
+#endif
+    return GE_CameraEyeRel();
+}
+
+// A modifier calls this at the previous motion endpoint when it cannot form that endpoint: the vertex then
+// exports w = 0, the payload's "no previous" sentinel, and its pixels reproject from depth. No effect
+// outside the motion variant.
+void GE_RefusePreviousMotionEndpoint()
+{
+#ifdef GE_MOTION_VECTORS
+    ge_PreviousEndpointRefused = true;
+#endif
+}
+
+#ifdef HAS_VERTEX_MODIFIER
+// The object-space normal of the vertex that ModifyVertex moves.
+vec3 GE_VertexNormal()
+{
+    return ge_ModifierNormal;
+}
+
+// The object-space tangent of the vertex that ModifyVertex moves; w is the handedness.
+vec4 GE_VertexTangent()
+{
+    return ge_ModifierTangent;
+}
+#endif
 
 #ifdef HAS_VERTEX_OUTPUT_MODIFIER
 #include GE_VERTEX_MODIFIER_PATH
@@ -502,6 +631,22 @@ void main()
     // Vertex output modifiers produce world-space positions directly, so
     // the instance model matrix is NOT applied (it would require valid
     // per-draw instance SSBO entries which procedural geometry doesn't have).
+#ifdef GE_MOTION_VECTORS
+    // The previous endpoint of procedural output is this endpoint with its clock moved back:
+    // there is no instance transform. It is evaluated first, because the modifier may write
+    // its own outputs, and the current endpoint must write them last.
+    InstanceData gePrevInst = inst;
+    ge_StampPreviousDeformationClock(gePrevInst);
+    VertexOutput gePrevVo = DefaultVertexOutput();
+    ge_EvaluatingPreviousEndpoint = true;
+    ModifyVertex(gePrevVo, gePrevInst);
+    ge_EvaluatingPreviousEndpoint = false;
+    if (ge_PreviousEndpointRefused)
+        ge_EmitNoPreviousEndpoint();
+    else
+        ge_EmitPreviousEndpointRel(gePrevVo.useSector ? GE_RelFromSectorLocal(gePrevVo.position, gePrevVo.sector)
+                                                      : gePrevVo.position - GE_RenderOriginWorld());
+#endif
     VertexOutput vo = DefaultVertexOutput();
     ModifyVertex(vo, inst);
 
@@ -530,6 +675,13 @@ void main()
         // through the rebased ge_shadowVP.
         geClipPos = GE_ClipFromWorld(worldPos.xyz, vPosRel);
     }
+    // A modifier can draw with no far plane: NDC depth vo.clipDepth / w (vertex_output.glsl).
+    if (vo.clipDepth >= 0.0)
+        geClipPos.z = vo.clipDepth;
+    // A modifier can draw past the far plane of a perspective view and keep the projected depth nearer
+    // (vertex_output.glsl). An orthographic view (uP[3][3] = 1) clips at its far plane.
+    if (vo.minClipDepth >= 0.0 && Cam.uP[3][3] == 0.0)
+        geClipPos.z = max(geClipPos.z, vo.minClipDepth);
     vNormalWS = normalize(vo.normal);
     vUV0 = vo.uv0;
     vCustom0 = vo.custom0;
@@ -543,7 +695,7 @@ void main()
     vParticleBasis = vo.particleBasis;
 #endif
     vParticleColorScale = vo.particleColorScale;
-    vParticleNearFade = vo.particleNearFade;
+    vParticleColorFade = vo.particleColorFade;
     // Extended modifiers skip the shared mesh-attribute output assignments.
     // Particle color is per instance, and its material uses atlas UV0 only.
 #ifdef HAS_COLOR
@@ -568,7 +720,15 @@ void main()
 #endif
 
     // Apply skinning in local space before world transform.
-#ifdef SKINNED
+#if defined(SKINNED) && defined(HAS_TANGENT)
+    vec3 localTangent = aTangent.xyz;
+#ifdef SKINNED_8
+    ge_ApplySkinning8(localPos, localNormal, localTangent, aJoints, aWeights, aJoints1, aWeights1,
+                      inst.skinPaletteOffset);
+#else
+    ge_ApplySkinning4(localPos, localNormal, localTangent, aJoints, aWeights, inst.skinPaletteOffset);
+#endif
+#elif defined(SKINNED)
 #ifdef SKINNED_8
     ge_ApplySkinning8(localPos, localNormal, aJoints, aWeights, aJoints1, aWeights1, inst.skinPaletteOffset);
 #else
@@ -578,16 +738,31 @@ void main()
 
     // Simple vertex modifier (operates in local space).
 #ifdef HAS_VERTEX_MODIFIER
+    // This frame's normal and tangent. A skinned previous endpoint replaces them with last frame's pose.
+#if defined(SKINNED) && defined(HAS_TANGENT)
+    vec4 geModifierTangent = vec4(localTangent, aTangent.w);
+#elif defined(HAS_TANGENT)
+    vec4 geModifierTangent = aTangent;
+#else
+    vec4 geModifierTangent = ge_ModifierTangent;
+#endif
+    ge_ModifierNormal = localNormal;
+    ge_ModifierTangent = geModifierTangent;
 #ifdef GE_MOTION_VECTORS
     // The previous endpoint, evaluated before the current one overwrites the
     // shared pre-modifier vertex. A skinned vertex takes last frame's pose, so
     // the delta holds the pose, the modifier and the instance transform.
     InstanceData gePrevInst = ge_PreviousEndpoint(inst);
+    ge_EvaluatingPreviousEndpoint = true;
 #if defined(SKINNED) && defined(GE_INSTANCED)
     vec3 gePrevLocalPos = ModifyVertex(ge_PreviousSkinnedPosition(inst.instanceIndex, localPos), gePrevInst);
 #else
     vec3 gePrevLocalPos = ModifyVertex(localPos, gePrevInst);
 #endif
+    ge_EvaluatingPreviousEndpoint = false;
+    // The current endpoint reads this frame's normal and tangent.
+    ge_ModifierNormal = localNormal;
+    ge_ModifierTangent = geModifierTangent;
 #endif
     localPos = ModifyVertex(localPos, inst);
 #endif
@@ -597,9 +772,12 @@ void main()
     // shadows / fog are world-space this slice).
     vec4 sectorLocalWorldPos = inst.modelMatrix * vec4(localPos, 1.0);
 #ifdef GE_MOTION_VECTORS
-    ge_EmitPreviousDeformationEndpoint(
-        (gePrevInst.modelMatrix * vec4(gePrevLocalPos, 1.0)).xyz, inst.sector,
-        inst.instanceIndex);
+    if (ge_PreviousEndpointRefused)
+        ge_EmitNoPreviousEndpoint();
+    else
+        ge_EmitPreviousDeformationEndpoint(
+            (gePrevInst.modelMatrix * vec4(gePrevLocalPos, 1.0)).xyz, inst.sector,
+            inst.instanceIndex);
 #endif
     vec3 fullWorldPos;
     vec3 relWorldPos;
@@ -629,7 +807,14 @@ void main()
     // Shared outputs (both paths).
 #ifndef HAS_VERTEX_OUTPUT_MODIFIER
 #ifdef HAS_TANGENT
-    vTangentWS = vec4(normalize(mat3(inst.modelMatrix) * aTangent.xyz), aTangent.w);
+    // A mirrored transform turns cross(N, T) in world space, so the handedness takes the mirror's sign, as the
+    // import's bake of a mirrored node does.
+    float worldHandedness = (inst.flags & GE_INSTANCE_FLAG_MIRRORED) != 0u ? -aTangent.w : aTangent.w;
+#endif
+#if defined(SKINNED) && defined(HAS_TANGENT)
+    vTangentWS = vec4(normalize(mat3(inst.modelMatrix) * localTangent), worldHandedness);
+#elif defined(HAS_TANGENT)
+    vTangentWS = vec4(normalize(mat3(inst.modelMatrix) * aTangent.xyz), worldHandedness);
 #endif
 
 #ifdef HAS_COLOR

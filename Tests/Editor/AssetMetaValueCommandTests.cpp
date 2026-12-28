@@ -21,7 +21,6 @@
 
 #include "../TestTempDir.h"
 
-#include <cctype>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -50,17 +49,6 @@ struct RecordedWrite
     std::filesystem::path Path;
     std::string Value;
 };
-
-// The registry hands back its own spelling of a path — forward slashes, and
-// case-folded where the filesystem is — so the tests compare paths the way the
-// registry keys them rather than the way the test wrote them.
-std::string AsRegistrySpelling(const std::filesystem::path& path)
-{
-    std::string text = path.generic_string();
-    for (char& c : text)
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return text;
-}
 
 } // namespace
 
@@ -166,7 +154,7 @@ TEST_F(AssetMetaValueCommandTests, UndoAfterARenameWritesToTheAssetAtItsNewPath)
 
     command.Do();
     ASSERT_EQ(writes.size(), 1u);
-    EXPECT_EQ(AsRegistrySpelling(writes.back().Path), AsRegistrySpelling(original));
+    EXPECT_EQ(writes.back().Path, original);
     EXPECT_EQ(writes.back().Value, "packed");
 
     const std::filesystem::path renamed = s_Root / "renamed_between_do_and_undo_now_this.png";
@@ -177,7 +165,7 @@ TEST_F(AssetMetaValueCommandTests, UndoAfterARenameWritesToTheAssetAtItsNewPath)
 
     command.Undo();
     ASSERT_EQ(writes.size(), 2u);
-    EXPECT_EQ(AsRegistrySpelling(writes.back().Path), AsRegistrySpelling(renamed))
+    EXPECT_EQ(writes.back().Path, renamed)
         << "the undo has to follow the asset, not write to the path it was built from";
     // The asset carried no value for this key, and the documented undo for that
     // is the empty string: every reader of these keys treats it as absent.

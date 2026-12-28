@@ -1,15 +1,20 @@
 #include <gtest/gtest.h>
 
+#include "ChangedRowsSince.h"
 #include "EngineLogCapture.h"
 #include "PagedTiledTerrain.h"
+#include "PhysicsTestWorld.h"
+#include "TerrainTestService.h"
 #include "TestTempDir.h"
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
 #include "Core/Application.h"
 #include "Core/Engine.h"
+#include "FileSystem/FileReadQueue.h"
 #include "PageStreaming/GeneratedHeightPageProvider.h"
 #include "PageStreaming/Height/HeightLayerStore.h"
 #include "PageStreaming/Height/HeightPageLayer.h"
+#include "PageStreaming/Height/HeightStoreCache.h"
 #include "PageStreaming/PageStore/PageStoreFormat.h"
 #include "PageStreaming/PageStore/PageStoreReader.h"
 #include "JobSystem/WorkStealingThreadPool.h"
@@ -18,6 +23,7 @@
 #include "Physics/PhysicsWorld.h"
 #include "PhysicsECS/HeightFieldDataProvider.h"
 #include "PhysicsECS/ProceduralMeshColliders.h"
+#include "PendingGroundList.h"
 #include "ProceduralMeshCollidersInternal.h"
 #include "PhysicsECS/PhysicsEntityEventCallbacks.h"
 #include "PhysicsECS/PhysicsScriptApi.h"
@@ -31,9 +37,11 @@
 #include "PhysicsECS/Components/PhysicsBody.h"
 #include "PhysicsECS/Components/PhysicsCollider.h"
 #include "PhysicsECS/Components/PhysicsColliderOwner.h"
+#include "PhysicsECS/Components/PhysicsEventBuffers.h"
 #include "PhysicsECS/Components/PhysicsWorldSettingsComponent.h"
 #include "PhysicsECS/Components/PlaneColliderShape.h"
 #include "PhysicsECS/Components/SphereColliderShape.h"
+#include "PhysicsECS/PhysicsWorldSettingsHelpers.h"
 #include "PhysicsECS/Systems/CharacterControllerSystem.h"
 #include "PhysicsECS/Systems/CharacterControllerWritebackSystem.h"
 #include "PhysicsECS/Systems/PhysicsInitSystem.h"
@@ -42,12 +50,14 @@
 #include "PhysicsECS/Systems/PhysicsWorldHooks.h"
 #include "PhysicsECS/Systems/PhysicsWritebackSystem.h"
 #include "PhysicsECS/Systems/RegisterPhysicsSystems.h"
+#include "Systems/PhysicsPoseWriteback.h"
 
 #include "TerrainECS/SurfaceHeightQuery.h"
 #include "TerrainECS/TerrainService.h"
 #include "TerrainECS/HeightPageStoreLoader.h"
 #include "TerrainECS/TerrainModifierSystem.h"
 #include "TerrainECS/Systems/RegisterTerrainSystems.h"
+#include "TerrainECS/Systems/TerrainExtractionSystem.h"
 #include "TerrainECS/Systems/TerrainPhysicsSystem.h"
 #include "TerrainECS/Systems/TerrainWorldHooks.h"
 #include "Ground/GroundPoints.h"
@@ -59,6 +69,7 @@
 #include "TerrainECS/TerrainHeightFunction/ITerrainHeightFunction.h"
 #include "TerrainECS/TerrainHeightPageDriver.h"
 #include "TerrainECS/TerrainPages.h"
+#include "TerrainECS/TerrainSizingPlan.h"
 #include "Rendering/Core/Device.h"
 #include "Scripting/ScriptsConfig.h"
 #include "Components/Terrain/Terrain.h"
@@ -66,21 +77,34 @@
 #include "Components/RuntimeOnlyEntity.h"
 
 #include "Components/Hierarchy.h"
+#include "Components/HierarchyQueries.h"
+#include "Components/Name.h"
 #include "Components/Transform.h"
+#include "Components/TransformDirtyFeed.h"
 #include "Core/CpuProfiler.h"
+#include "ECS/DisabledInHierarchySystem.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/SystemScheduling.h"
 #include "ECS/Systems.h"
 #include "ECS/World.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "ECSModules/Rendering/ClipStore.h"
+#include "ECSModules/Rendering/SkeletonStore.h"
 #include "ECSModules/Rendering/Systems/RegisterRenderingSystems.h"
+#include "ECSModules/Rendering/Systems/TransformHierarchyLateSystem.h"
 #include "ECSModules/Rendering/Systems/TransformHierarchySystem.h"
+#include "Assets/AnimationClip.h"
+#include "Components/Animation/AnimatorRef.h"
+#include "Components/Animation/BoneSocket.h"
+#include "Components/Animation/SkeletonRef.h"
+#include "Scene/RuntimeState.h"
 #include "Scene/SceneIO.h"
 #include "Memory/AllocationCountScope.h"
 #include "Memory/Testing/EngineAllocationsCounted.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -90,72 +114,28 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <initializer_list>
+#include <iterator>
+#include <memory>
 #include <optional>
+#include <random>
 #include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace
 {
-static GameEngine::Physics::PhysicsWorldSettings SmallDeterministicSettings()
-{
-    using namespace GameEngine::Physics;
-    PhysicsWorldSettings settings{};
-    settings.gravity = Vector3(0.0f, -9.81f, 0.0f);
-    settings.numThreads = 1;
-    settings.maxBodies = 1024;
-    settings.maxBodyPairs = 1024;
-    settings.maxContactConstraints = 1024;
-    settings.tempAllocatorBytes = 16u * 1024u * 1024u;
-    return settings;
-}
-
-struct ScopedPhysicsWorldService
-{
-    explicit ScopedPhysicsWorldService(const GameEngine::Physics::PhysicsWorldSettings& settings)
-    {
-        using namespace GameEngine::PhysicsECS;
-        // Ensure a clean global state for this test.
-        if (PhysicsWorldService::IsInitialized())
-            PhysicsWorldService::Shutdown();
-        PhysicsEntityEventCallbacks::ClearAll();
-
-        PhysicsWorldService::Initialize(settings, nullptr);
-        PhysicsEntityEventCallbacks::NotifyWorldStateChanged();
-    }
-
-    ~ScopedPhysicsWorldService()
-    {
-        using namespace GameEngine::PhysicsECS;
-        PhysicsEntityEventCallbacks::ClearAll();
-        if (PhysicsWorldService::IsInitialized())
-            PhysicsWorldService::Shutdown();
-    }
-};
-
-// A fresh TerrainService (which registers the real heightfield provider) for one test.
-struct ScopedTerrainService
-{
-    ScopedTerrainService()
-    {
-        using GameEngine::TerrainECS::TerrainService;
-        if (TerrainService::IsInitialized())
-            TerrainService::Shutdown();
-        TerrainService::Initialize();
-    }
-
-    ~ScopedTerrainService()
-    {
-        using GameEngine::TerrainECS::TerrainService;
-        if (TerrainService::IsInitialized())
-            TerrainService::Shutdown();
-    }
-};
+using GameEngine::TestUtils::RunScheduledFrame;
+using GameEngine::TestUtils::ScopedPhysicsWorldService;
+using GameEngine::TestUtils::ScopedTerrainService;
+using GameEngine::TestUtils::SmallDeterministicSettings;
+using GameEngine::TestUtils::StepScript;
 
 // The engine over a temporary workspace with no scripts, for a test that loads an asset by GUID. Declare it
 // before the scoped services: its shutdown runs after theirs.
@@ -1156,14 +1136,16 @@ TEST(Physics, WritebackMemcmpGateSkipsUnchangedPose)
     bs.mass       = 1.0f;
     bs.position   = WorldPosition{0.0, 5.0, 0.0};
     bs.startAwake = true;
-    const BodyHandle body = pw.CreateBody(bs);
-    ASSERT_TRUE(body.IsValid());
 
     GameEngine::ECS::World world;
     world.EnableComponentDirtyFeed(
         GameEngine::ECS::GetComponentTypeId<WorldTransform>());
 
     auto e = world.CreateEntity();
+    // The body names its entity, as PhysicsInitSystem builds it: the writeback finds awake bodies by it.
+    bs.userData = e.Bits();
+    const BodyHandle body = pw.CreateBody(bs);
+    ASSERT_TRUE(body.IsValid());
     world.AddComponentImmediate<Transform>(e, Transform{});
     world.AddComponentImmediate<WorldTransform>(e, WorldTransform{});
     PhysicsBody pb{};
@@ -1307,12 +1289,14 @@ static GameEngine::ECS::EntityHandle AddStillBody(GameEngine::ECS::World& world,
     bs.mass = 1.0f;
     bs.position = WorldPosition{1.0, 5.0, -2.0};
     bs.rotation = Quaternion(0.687741101f, 0.0f, 0.725956082f, 0.0f);
+    auto e = world.CreateEntity();
+    // The body names its entity, as PhysicsInitSystem builds it: the writeback finds awake bodies by it.
+    bs.userData = e.Bits();
     PhysicsBody pb{};
     pb.motionType = motionType;
     pb.body = pw.CreateBody(bs);
     pb.initialized = true;
 
-    auto e = world.CreateEntity();
     world.AddComponentImmediate<Transform>(
         e, Transform::FromTRS(bs.position, bs.rotation, GameEngine::Mathematics::Vector3(1.5f, 2.5f, 0.75f)));
     world.AddComponentImmediate<WorldTransform>(e, WorldTransform{});
@@ -1517,15 +1501,6 @@ TEST(Physics, KinematicBodyFollowsItsTransformAndADynamicBodyKeepsTheBodyPose)
     EXPECT_GT(std::abs(dynamicPose.position.Z - moved.z), 1.0) << "the dynamic body followed its Transform";
 }
 
-// One frame as the engine runs it: the deferred commands, the lifecycle swap, then the schedule.
-static void RunScheduledFrame(GameEngine::ECS::World& world, GameEngine::ECS::SystemManager& manager,
-                              GameEngine::float32 frameDelta)
-{
-    world.ProcessCommands();
-    world.SwapLifecycleEvents();
-    manager.Update(world, frameDelta);
-}
-
 // An item on a moving dynamic body is a child with an offset in the body's space. After a frame of the
 // physics schedule with the transform hierarchy, the item is at the body's world pose of that frame times
 // its offset: extraction reads both poses after the writeback.
@@ -1635,6 +1610,1287 @@ static void SetTransformHeight(GameEngine::ECS::World& world, GameEngine::ECS::E
     auto* transform = world.GetComponentForWrite<GameEngine::Components::Transform>(e);
     transform->Position.Y = y;
     CopyTransformPoseToWorld(world, e);
+}
+
+// A Simulation system that moves one entity 3.8 cm along +X through its Transform at each step.
+class StepCarrier : public GameEngine::ECS::ISystem
+{
+public:
+    static constexpr GameEngine::ECS::SystemCadence Cadence = GameEngine::ECS::SystemCadence::Simulation;
+    explicit StepCarrier(const GameEngine::ECS::EntityHandle* carrier) : m_Carrier(carrier) {}
+    const char* GetName() const override { return "StepCarrier"; }
+    void Update(GameEngine::ECS::World& world, GameEngine::float32) override
+    {
+        world.GetComponentForWrite<GameEngine::Components::Transform>(*m_Carrier)->Position.X += 0.038;
+    }
+
+private:
+    const GameEngine::ECS::EntityHandle* m_Carrier;
+};
+
+// The X of the physics pose of a kinematic body, a child of an entity that a step moves, after each of the
+// first `ticks` steps at `framesPerSecond`; empty for a tick whose frame ran more than one step.
+static std::vector<std::optional<GameEngine::float64>> KinematicChildXAtEachTick(GameEngine::float32 framesPerSecond,
+                                                                                GameEngine::uint64 ticks)
+{
+    using namespace GameEngine;
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    auto& pw = PhysicsECS::PhysicsWorldService::Get();
+    ECS::World world;
+    PhysicsECS::RegisterPhysicsWorldHooks(world);
+    ECS::EntityHandle carrier = world.CreateEntity();
+    world.AddComponentImmediate(carrier, Components::Transform{});
+    world.AddComponentImmediate(carrier, Components::WorldTransform{});
+    const ECS::EntityHandle body =
+        AddBoxBody(world, pw, Physics::MotionType::Kinematic, Physics::Vector3(0.5f, 0.5f, 0.5f),
+                   Physics::Vector3(0.0f, 1.0f, 0.0f));
+    world.AddComponentImmediate(body, Components::Parent{carrier});
+
+    ECS::SystemScheduleBuilder builder;
+    Engine::Renderer::AddTransformHierarchyToSchedule(builder, {});
+    PhysicsECS::AddPhysicsSystemsToSchedule(builder);
+    builder.Add<StepCarrier>("StepCarrier", ECS::SystemPhase::Early, 0, {"TransformHierarchy"}, &carrier);
+    ECS::SystemManager manager;
+    builder.BuildAndRegisterWithWaves(manager);
+    std::vector<std::optional<float64>> poses(ticks);
+    const ECS::SimulationClock& clock = world.GetSimulationClock();
+    while (clock.GetTick() < ticks)
+    {
+        RunScheduledFrame(world, manager, 1.0f / framesPerSecond);
+        if (clock.GetStepsThisFrame() == 1 && clock.GetTick() <= ticks)
+            poses[clock.GetTick() - 1] =
+                pw.GetBodyTransform(world.GetComponent<Components::PhysicsBody>(body)->body).position.X;
+    }
+    return poses;
+}
+
+// A kinematic body that is a child of an entity that a step moves gets the pose that the steps give it from
+// the physics sync: the same at 60 and at 240 frames a second. A step never reads a pose drawn between two
+// steps.
+TEST(Physics, AKinematicChildOfAStepMoverGetsTheSamePoseAtEveryFrameRate)
+{
+    constexpr GameEngine::uint64 kTicks = 24;
+    const auto at60 = KinematicChildXAtEachTick(60.0f, kTicks);
+    const auto at240 = KinematicChildXAtEachTick(240.0f, kTicks);
+    size_t compared = 0;
+    for (size_t tick = 0; tick < kTicks; ++tick)
+    {
+        if (!at60[tick] || !at240[tick])
+            continue;
+        EXPECT_NEAR(*at240[tick], *at60[tick], 1.0e-5) << "tick " << tick + 1;
+        ++compared;
+    }
+    EXPECT_GE(compared, kTicks - 4) << "too few ticks ran one step a frame at both rates";
+    ASSERT_TRUE(at60[kTicks - 2].has_value());
+    EXPECT_GT(*at60[kTicks - 2], 0.5) << "the body did not follow its parent";
+}
+
+namespace
+{
+// The body of the box and its parent's body at the start of one step, and the pose that the Transforms give the box
+// after the script of that step.
+struct KinematicChildTick
+{
+    GameEngine::Physics::Transform Body{};
+    GameEngine::Physics::Transform ParentBody{};
+    GameEngine::Physics::Vector3 Velocity{};
+    GameEngine::Components::WorldTransform Authored{};
+};
+
+struct KinematicChildBox
+{
+    GameEngine::Physics::MotionType Motion = GameEngine::Physics::MotionType::Kinematic;
+    bool HasParent = true;
+};
+
+// A box, kinematic by default, under a chain of two parents, with the hierarchy, the step pose blend and the physics
+// systems on their real schedule. A script runs in each step.
+class KinematicChildScene
+{
+public:
+    // The tick in which the scripts below make their single changes.
+    static constexpr GameEngine::uint64 kFirstTick = 5;
+    static constexpr GameEngine::uint64 kLastTick = 18;
+    static constexpr GameEngine::Mathematics::WorldPosition kBoxLocalPosition{3.0, 0.5, 0.0};
+    using Script = void (*)(KinematicChildScene& scene, GameEngine::uint64 tick);
+
+    // `parentMotion` gives the parent a body of its own.
+    explicit KinematicChildScene(std::optional<GameEngine::Physics::MotionType> parentMotion = std::nullopt,
+                                 KinematicChildBox box = {})
+        : Service(SmallDeterministicSettings())
+    {
+        using namespace GameEngine;
+        PhysicsECS::RegisterPhysicsWorldHooks(World);
+        Grandparent = Place(Mathematics::WorldPosition(20.0, 0.0, 0.0), {});
+        Parent = Place(Mathematics::WorldPosition(0.0, 1.0, 5.0), Grandparent);
+        OtherParent = Place(Mathematics::WorldPosition(-40.0, 3.0, 2.0), {});
+        Box = Place(kBoxLocalPosition, box.HasParent ? Parent : ECS::EntityHandle{});
+        AddBody(Box, box.Motion);
+        World.GetComponentForWrite<Components::PhysicsBody>(Box)->gravityScale = 0.0f;
+        if (parentMotion)
+            AddBody(Parent, *parentMotion);
+    }
+
+    // Runs frames of `stepsPerFrame` steps to kLastTick. `onFrame` is frame code that runs before the hierarchy.
+    std::vector<KinematicChildTick> Run(GameEngine::float32 stepsPerFrame, bool drawBetweenSteps, Script onStep,
+                                        Script onFrame = nullptr)
+    {
+        using namespace GameEngine;
+        World.GetSimulationClock().SetDrawBetweenSteps(drawBetweenSteps);
+        ECS::SystemScheduleBuilder builder;
+        builder.Add<StepScript>("StepScript", ECS::SystemPhase::Early, 0, {}, [this, onStep] { RunStep(onStep); });
+        Engine::Renderer::AddTransformHierarchyToSchedule(builder, {});
+        PhysicsECS::AddPhysicsSystemsToSchedule(builder);
+        ECS::SystemManager manager;
+        builder.BuildAndRegisterWithWaves(manager);
+        m_Ticks.assign(kLastTick + 1u, {});
+        // The first frame resolves the hierarchy and builds the bodies, the second one tags the kinematic bodies.
+        RunScheduledFrame(World, manager, 0.0f);
+        RunScheduledFrame(World, manager, 0.0f);
+        const ECS::SimulationClock& clock = World.GetSimulationClock();
+        const float32 frameDelta = stepsPerFrame * static_cast<float32>(clock.GetFixedDeltaSeconds());
+        while (clock.GetTick() < kLastTick)
+        {
+            if (onFrame)
+                onFrame(*this, clock.GetTick() + 1u);
+            RunScheduledFrame(World, manager, frameDelta);
+        }
+        return std::move(m_Ticks);
+    }
+
+    void Move(GameEngine::ECS::EntityHandle entity, const GameEngine::Mathematics::WorldPosition& position,
+              GameEngine::float32 yaw = 0.0f, GameEngine::float32 scale = 1.0f)
+    {
+        using namespace GameEngine;
+        *World.GetComponentForWrite<Components::Transform>(entity) = Components::Transform::FromTRS(
+            position, Mathematics::Quaternion::FromAxisAngle(Mathematics::Vector3(0.0f, 1.0f, 0.0f), yaw),
+            Mathematics::Vector3(scale, scale, scale));
+    }
+
+    GameEngine::Physics::BodyHandle BodyOf(GameEngine::ECS::EntityHandle entity) const
+    {
+        const auto* body = World.GetComponent<GameEngine::Components::PhysicsBody>(entity);
+        return body ? body->body : GameEngine::Physics::BodyHandle{};
+    }
+
+    GameEngine::ECS::EntityHandle Place(const GameEngine::Mathematics::WorldPosition& position,
+                                        GameEngine::ECS::EntityHandle parent)
+    {
+        using namespace GameEngine;
+        const ECS::EntityHandle entity = World.CreateEntity();
+        World.AddComponentImmediate(entity,
+                                    Components::Transform::FromTRS(position, Mathematics::Quaternion::Identity(),
+                                                                   Mathematics::Vector3(1.0f, 1.0f, 1.0f)));
+        World.AddComponentImmediate(entity, Components::WorldTransform{});
+        if (parent.IsValid())
+            World.AddComponentImmediate(entity, Components::Parent{parent});
+        return entity;
+    }
+
+    void AddBody(GameEngine::ECS::EntityHandle entity, GameEngine::Physics::MotionType motionType)
+    {
+        using namespace GameEngine;
+        Components::PhysicsBody body{};
+        body.motionType = motionType;
+        World.AddComponentImmediate(entity, body);
+        World.AddComponentImmediate(entity, Components::PhysicsCollider{});
+        World.AddComponentImmediate(entity, Components::BoxColliderShape{});
+    }
+
+    ScopedPhysicsWorldService Service;
+    GameEngine::ECS::World World;
+    GameEngine::ECS::EntityHandle Grandparent, Parent, OtherParent, Box;
+
+private:
+    void RunStep(Script onStep)
+    {
+        using namespace GameEngine;
+        const uint64 tick = World.GetSimulationClock().GetTick();
+        if (tick > kLastTick)
+            return;
+        const auto& physics = PhysicsECS::PhysicsWorldService::Get();
+        KinematicChildTick& record = m_Ticks[tick];
+        record.Body = physics.GetBodyTransform(BodyOf(Box));
+        record.ParentBody = physics.GetBodyTransform(BodyOf(Parent));
+        record.Velocity = physics.GetLinearVelocity(BodyOf(Box));
+        onStep(*this, tick);
+        record.Authored = Components::ComputeWorldPose(World, Box);
+    }
+
+    std::vector<KinematicChildTick> m_Ticks;
+};
+
+struct KinematicChildMotion
+{
+    const char* Name;
+    KinematicChildScene::Script OnStep;
+};
+
+using GameEngine::Mathematics::WorldPosition;
+
+// The motions of an ancestor with no body of its own.
+const KinematicChildMotion kAncestorMotions[] = {
+    {"the parent moves once",
+     [](KinematicChildScene& scene, GameEngine::uint64 tick)
+     {
+         if (tick == KinematicChildScene::kFirstTick)
+             scene.Move(scene.Parent, WorldPosition(0.0, 3.0, 5.0));
+     }},
+    {"the parent moves, turns and grows in each step",
+     [](KinematicChildScene& scene, GameEngine::uint64 tick)
+     {
+         const float step = static_cast<float>(tick);
+         scene.Move(scene.Parent, WorldPosition(0.1 * step, 1.0, 5.0), 0.05f * step, 1.0f + 0.02f * step);
+     }},
+    {"the grandparent and the parent turn in each step",
+     [](KinematicChildScene& scene, GameEngine::uint64 tick)
+     {
+         const float step = static_cast<float>(tick);
+         scene.Move(scene.Grandparent, WorldPosition(20.0 - 0.2 * step, 0.0, 0.0), -0.04f * step, 1.5f);
+         scene.Move(scene.Parent, WorldPosition(0.0, 1.0, 5.0), 0.07f * step);
+     }},
+    {"only the grandparent moves, in every third step",
+     [](KinematicChildScene& scene, GameEngine::uint64 tick)
+     {
+         if (tick % 3u == 0u)
+             scene.Move(scene.Grandparent, WorldPosition(20.0, 0.25 * static_cast<double>(tick), 0.0));
+     }},
+    {"the box gets another parent",
+     [](KinematicChildScene& scene, GameEngine::uint64 tick)
+     {
+         if (tick == KinematicChildScene::kFirstTick)
+             scene.World.GetComponentForWrite<GameEngine::Components::Parent>(scene.Box)->Entity = scene.OtherParent;
+     }},
+    {"the parent gets another parent",
+     [](KinematicChildScene& scene, GameEngine::uint64 tick)
+     {
+         if (tick == KinematicChildScene::kFirstTick)
+             scene.World.GetComponentForWrite<GameEngine::Components::Parent>(scene.Parent)->Entity = scene.OtherParent;
+     }},
+    {"the box leaves its parent",
+     [](KinematicChildScene& scene, GameEngine::uint64 tick)
+     {
+         if (tick == KinematicChildScene::kFirstTick)
+             scene.World.RemoveComponentImmediate<GameEngine::Components::Parent>(scene.Box);
+     }},
+    {"the grandparent is destroyed",
+     [](KinematicChildScene& scene, GameEngine::uint64 tick)
+     {
+         if (tick == KinematicChildScene::kFirstTick)
+             scene.World.DestroyEntityImmediate(scene.Grandparent);
+     }},
+    {"the grandparent loses its Transform",
+     [](KinematicChildScene& scene, GameEngine::uint64 tick)
+     {
+         if (tick == KinematicChildScene::kFirstTick)
+             scene.World.RemoveComponentImmediate<GameEngine::Components::Transform>(scene.Grandparent);
+     }},
+    {"the parent is destroyed, then the box moves and gets another dead parent in the same step",
+     [](KinematicChildScene& scene, GameEngine::uint64 tick)
+     {
+         if (tick == KinematicChildScene::kFirstTick)
+             scene.World.DestroyEntityImmediate(scene.Parent);
+         if (tick == KinematicChildScene::kFirstTick + 1u)
+         {
+             scene.World.DestroyEntityImmediate(scene.OtherParent);
+             scene.World.GetComponentForWrite<GameEngine::Components::Parent>(scene.Box)->Entity = scene.OtherParent;
+         }
+         if (tick > KinematicChildScene::kFirstTick)
+             scene.Move(scene.Box, WorldPosition(1.0, 0.2 * static_cast<double>(tick), 3.0), 0.4f);
+     }},
+    {"the box and its parent move in each step",
+     [](KinematicChildScene& scene, GameEngine::uint64 tick)
+     {
+         const float step = static_cast<float>(tick);
+         scene.Move(scene.Parent, WorldPosition(0.1 * step, 1.0, 5.0), 0.05f * step);
+         scene.Move(scene.Box, WorldPosition(3.0, 0.5 + 0.03 * step, 0.0));
+     }},
+};
+
+constexpr GameEngine::float32 kStepsPerFrame[] = {1.0f, 0.4f, 3.0f};
+
+void ExpectBodyAt(const GameEngine::Physics::Transform& body, const GameEngine::Components::WorldTransform& expected)
+{
+    using namespace GameEngine;
+    EXPECT_NEAR(body.position.X, expected.Position.X, 1.0e-4);
+    EXPECT_NEAR(body.position.Y, expected.Position.Y, 1.0e-4);
+    EXPECT_NEAR(body.position.Z, expected.Position.Z, 1.0e-4);
+    Components::Transform pose{};
+    pose.Basis = expected.Basis;
+    EXPECT_NEAR(std::abs(glm::dot(glm::quat(body.rotation.GetGLM()), pose.GetRotation().GetGLM())), 1.0f, 1.0e-5f);
+}
+
+// Runs `onStep` at each frame rate, with and without the drawing between steps, and calls `check` with the ticks.
+template <typename Check>
+void RunAtEachFrameRate(std::optional<GameEngine::Physics::MotionType> parentMotion, KinematicChildScene::Script onStep,
+                        Check&& check, KinematicChildBox box = {})
+{
+    for (const bool drawBetweenSteps : {true, false})
+    {
+        for (const GameEngine::float32 stepsPerFrame : kStepsPerFrame)
+        {
+            SCOPED_TRACE(testing::Message() << stepsPerFrame << " steps per frame, draw between steps "
+                                            << drawBetweenSteps);
+            check(KinematicChildScene(parentMotion, box).Run(stepsPerFrame, drawBetweenSteps, onStep));
+        }
+    }
+}
+
+// The body stands, at the start of each step, where the Transforms put it in the step before, at each frame rate.
+void ExpectBodyFollowsItsTransforms(std::optional<GameEngine::Physics::MotionType> parentMotion,
+                                    KinematicChildScene::Script onStep, KinematicChildBox box = {})
+{
+    std::vector<KinematicChildTick> first;
+    RunAtEachFrameRate(parentMotion, onStep,
+                       [&first](std::vector<KinematicChildTick> ticks)
+                       {
+                           if (first.empty())
+                               first = ticks;
+                           for (GameEngine::uint64 tick = 2u; tick <= KinematicChildScene::kLastTick; ++tick)
+                           {
+                               SCOPED_TRACE(testing::Message() << "tick " << tick);
+                               ExpectBodyAt(ticks[tick].Body, ticks[tick - 1u].Authored);
+                               EXPECT_EQ(std::memcmp(&ticks[tick].Body, &first[tick].Body, sizeof(first[tick].Body)), 0)
+                                   << "another frame rate gives another pose";
+                           }
+                       },
+                       box);
+}
+} // namespace
+
+TEST(Physics, AKinematicBodyIsWhereItsAncestorsPutItAfterEachStepAtEveryFrameRate)
+{
+    for (const KinematicChildMotion& motion : kAncestorMotions)
+    {
+        SCOPED_TRACE(motion.Name);
+        ExpectBodyFollowsItsTransforms(std::nullopt, motion.OnStep);
+    }
+}
+
+// Frame code moves the box before its first step, so its body is not at its WorldTransform yet when the first step
+// takes the parent away.
+TEST(Physics, AKinematicBodyThatLosesItsParentInItsFirstStepFollowsItsTransform)
+{
+    using namespace GameEngine;
+    for (const float32 stepsPerFrame : kStepsPerFrame)
+    {
+        SCOPED_TRACE(testing::Message() << stepsPerFrame << " steps per frame");
+        const auto ticks = KinematicChildScene().Run(
+            stepsPerFrame, /*drawBetweenSteps=*/true,
+            [](KinematicChildScene& scene, uint64 tick)
+            {
+                if (tick == 1u)
+                    scene.World.DestroyEntityImmediate(scene.Parent);
+            },
+            [](KinematicChildScene& scene, uint64 nextTick)
+            {
+                if (nextTick == 1u)
+                    scene.Move(scene.Box, WorldPosition(3.0, 2.5, 0.0));
+            });
+        for (uint64 tick = 2u; tick <= KinematicChildScene::kLastTick; ++tick)
+        {
+            SCOPED_TRACE(testing::Message() << "tick " << tick);
+            ExpectBodyAt(ticks[tick].Body, ticks[tick - 1u].Authored);
+        }
+    }
+}
+
+// The step moves the kinematic bodies without a parent first, then the bodies under them.
+TEST(Physics, AKinematicBodyUnderAKinematicBodyMovesInTheSameStep)
+{
+    const KinematicChildScene::Script moveBothParents = [](KinematicChildScene& scene, GameEngine::uint64 tick)
+    {
+        const float step = static_cast<float>(tick);
+        scene.Move(scene.Grandparent, WorldPosition(20.0, 0.1 * step, 0.0), 0.03f * step);
+        if (tick % 2u == 0u)
+            scene.Move(scene.Parent, WorldPosition(0.05 * step, 1.0, 5.0), 0.05f * step);
+    };
+    ExpectBodyFollowsItsTransforms(GameEngine::Physics::MotionType::Kinematic, moveBothParents);
+
+    // The grandparent gets its body in a step.
+    ExpectBodyFollowsItsTransforms(std::nullopt,
+                                   [](KinematicChildScene& scene, GameEngine::uint64 tick)
+                                   {
+                                       if (tick == KinematicChildScene::kFirstTick)
+                                           scene.AddBody(scene.Grandparent, GameEngine::Physics::MotionType::Kinematic);
+                                       if (tick > KinematicChildScene::kFirstTick)
+                                           scene.Move(scene.Grandparent,
+                                                      WorldPosition(20.0, 0.1 * static_cast<double>(tick), 0.0));
+                                   });
+
+    // The parent becomes a root at the pose that its parent gave it one step before, so its WorldTransform is old.
+    ExpectBodyFollowsItsTransforms(
+        GameEngine::Physics::MotionType::Kinematic,
+        [](KinematicChildScene& scene, GameEngine::uint64 tick)
+        {
+            if (tick == KinematicChildScene::kFirstTick - 1u)
+                scene.Move(scene.Grandparent, WorldPosition(0.0, 0.0, 0.0));
+            if (tick == KinematicChildScene::kFirstTick)
+                scene.World.RemoveComponentImmediate<GameEngine::Components::Parent>(scene.Parent);
+        });
+
+    // The parent keeps a Parent component that holds no entity. The step syncs such a root after the ancestors.
+    ExpectBodyFollowsItsTransforms(
+        GameEngine::Physics::MotionType::Kinematic,
+        [](KinematicChildScene& scene, GameEngine::uint64 tick)
+        {
+            if (tick == KinematicChildScene::kFirstTick)
+                scene.World.GetComponentForWrite<GameEngine::Components::Parent>(scene.Parent)->Entity = {};
+            if (tick >= KinematicChildScene::kFirstTick)
+                scene.Move(scene.Parent, WorldPosition(0.5 * static_cast<double>(tick), 1.0, 5.0));
+        });
+}
+
+// A kinematic body without a parent can be moved through its WorldTransform; it then places the bodies under it.
+TEST(Physics, AKinematicBodyFollowsAKinematicRootThatAStepMovesThroughItsWorldTransform)
+{
+    using namespace GameEngine;
+    const KinematicChildScene::Script raiseRoot = [](KinematicChildScene& scene, uint64 tick)
+    {
+        if (tick == 1u)
+            scene.AddBody(scene.Grandparent, Physics::MotionType::Kinematic);
+        if (tick < KinematicChildScene::kFirstTick)
+            return;
+        auto* pose = scene.World.GetComponentForWrite<Components::WorldTransform>(scene.Grandparent);
+        pose->Position.Y = 0.1 * static_cast<float64>(tick);
+        Components::BumpWorldTransform(scene.World, scene.Grandparent, *pose);
+    };
+    RunAtEachFrameRate(std::nullopt, raiseRoot,
+                       [](const std::vector<KinematicChildTick>& ticks)
+                       {
+                           for (uint64 tick = KinematicChildScene::kFirstTick + 1u; tick <= KinematicChildScene::kLastTick;
+                                ++tick)
+                           {
+                               EXPECT_NEAR(ticks[tick].Body.position.Y, 1.5 + 0.1 * static_cast<float64>(tick - 1u), 1.0e-4)
+                                   << "tick " << tick;
+                           }
+                       });
+}
+
+// The physics step skips a root that is off, so the Transform of the root places the bodies under it.
+TEST(Physics, AKinematicBodyFollowsAKinematicRootThatAStepMovesAndTurnsOff)
+{
+    using namespace GameEngine;
+    const KinematicChildMotion motions[] = {
+        {"the entity of the root goes off",
+         [](KinematicChildScene& scene, uint64 tick)
+         {
+             if (tick == 1u)
+                 scene.AddBody(scene.Grandparent, Physics::MotionType::Kinematic);
+             if (tick != KinematicChildScene::kFirstTick)
+                 return;
+             scene.Move(scene.Grandparent, WorldPosition(30.0, 0.0, 0.0));
+             scene.World.SetEntityEnabledImmediate(scene.Grandparent, false);
+         }},
+        {"the PhysicsBody of the root goes off",
+         [](KinematicChildScene& scene, uint64 tick)
+         {
+             if (tick == 1u)
+                 scene.AddBody(scene.Grandparent, Physics::MotionType::Kinematic);
+             if (tick != KinematicChildScene::kFirstTick)
+                 return;
+             scene.Move(scene.Grandparent, WorldPosition(30.0, 0.0, 0.0));
+             ECS::Entity(&scene.World, scene.Grandparent).SetEnabled<Components::PhysicsBody>(false);
+         }},
+    };
+    for (const KinematicChildMotion& motion : motions)
+    {
+        SCOPED_TRACE(motion.Name);
+        ExpectBodyFollowsItsTransforms(std::nullopt, motion.OnStep);
+    }
+}
+
+// An edit of the motion type leaves the entity in its row, so only the new source of its pose shows the change.
+TEST(Physics, AKinematicBodyFollowsAParentThatAStepMakesKinematicInPlace)
+{
+    using namespace GameEngine;
+    const KinematicChildScene::Script makeKinematic = [](KinematicChildScene& scene, uint64 tick)
+    {
+        if (tick != KinematicChildScene::kFirstTick)
+            return;
+        auto* parentBody = scene.World.GetComponentForWrite<Components::PhysicsBody>(scene.Parent);
+        parentBody->motionType = Physics::MotionType::Kinematic;
+        parentBody->initialized = false;
+        scene.Move(scene.Parent, WorldPosition(10.0, 1.0, 5.0));
+    };
+    RunAtEachFrameRate(Physics::MotionType::Dynamic, makeKinematic,
+                       [](const std::vector<KinematicChildTick>& ticks)
+                       {
+                           for (uint64 tick = KinematicChildScene::kFirstTick + 1u; tick <= KinematicChildScene::kLastTick;
+                                ++tick)
+                           {
+                               SCOPED_TRACE(testing::Message() << "tick " << tick);
+                               ExpectBodyAt(ticks[tick].Body, ticks[tick - 1u].Authored);
+                           }
+                       });
+}
+
+// The physics world moves a dynamic parent inside the step, so a step moves the kinematic body under it to the pose
+// that the parent has at the start of the step.
+TEST(Physics, AKinematicBodyUnderADynamicBodyIsOneStepBehindItAtEveryFrameRate)
+{
+    using namespace GameEngine;
+    static constexpr Mathematics::Vector3F64 kMiddlePosition{0.0, 0.5, 0.5};
+    const KinematicChildScene::Script throwParent = [](KinematicChildScene& scene, uint64 tick)
+    {
+        auto& physics = PhysicsECS::PhysicsWorldService::Get();
+        if (tick == 1u && scene.BodyOf(scene.Parent).IsValid())
+        {
+            // An entity with no body between the dynamic parent and the box.
+            const ECS::EntityHandle middle = scene.Place(WorldPosition{} + kMiddlePosition, scene.Parent);
+            scene.World.GetComponentForWrite<Components::Parent>(scene.Box)->Entity = middle;
+        }
+        if (tick == KinematicChildScene::kFirstTick && !scene.BodyOf(scene.Parent).IsValid())
+            scene.AddBody(scene.Parent, Physics::MotionType::Dynamic);
+        if (tick == KinematicChildScene::kFirstTick + 5u)
+        {
+            physics.SetLinearVelocity(scene.BodyOf(scene.Parent), Physics::Vector3(4.0f, 2.0f, 0.0f));
+            physics.SetAngularVelocity(scene.BodyOf(scene.Parent), Physics::Vector3(0.0f, 3.0f, 0.0f));
+        }
+    };
+    struct Case
+    {
+        const char* Name;
+        std::optional<Physics::MotionType> ParentMotion;
+        WorldPosition BoxInParent;
+        // The first tick whose step finds the body of the parent at each frame rate.
+        uint64 FirstTick;
+    };
+    const Case cases[] = {
+        {"an entity with no body between them", Physics::MotionType::Dynamic,
+         KinematicChildScene::kBoxLocalPosition + kMiddlePosition, 2u},
+        {"the parent gets its body in a step", std::nullopt, KinematicChildScene::kBoxLocalPosition,
+         KinematicChildScene::kFirstTick + 1u},
+    };
+    for (const Case& dynamicCase : cases)
+    {
+        SCOPED_TRACE(dynamicCase.Name);
+        RunAtEachFrameRate(
+            dynamicCase.ParentMotion, throwParent,
+            [&dynamicCase](const std::vector<KinematicChildTick>& ticks)
+            {
+                for (uint64 tick = dynamicCase.FirstTick + 1u; tick <= KinematicChildScene::kLastTick; ++tick)
+                {
+                    SCOPED_TRACE(testing::Message() << "tick " << tick);
+                    const Physics::Transform& parent = ticks[tick - 1u].ParentBody;
+                    const auto& rotation = parent.rotation.GetGLM();
+                    const Components::Transform parentPose = Components::Transform::FromTRS(
+                        parent.position, Mathematics::Quaternion(rotation.w, rotation.x, rotation.y, rotation.z),
+                        Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+                    Components::Transform local{};
+                    local.Position = dynamicCase.BoxInParent;
+                    Components::WorldTransform expected{};
+                    Components::ComposeWorldPose({parentPose.Position, parentPose.Basis}, local, expected);
+                    ExpectBodyAt(ticks[tick].Body, expected);
+                }
+                const Physics::Transform& end = ticks[KinematicChildScene::kLastTick].ParentBody;
+                EXPECT_GT(end.position.X, 20.3) << "the parent did not move";
+            });
+    }
+}
+
+// The WorldTransform of a body under a dynamic or a static body does not tell where the body is. Its Transform moves
+// it, also before its first step, and it leaves its parent in the step that takes the parent away.
+TEST(Physics, AKinematicBodyUnderASimulatedBodyFollowsItsOwnTransform)
+{
+    using namespace GameEngine;
+    constexpr float64 kRaise = 2.0;
+    const KinematicChildScene::Script raiseBeforeTheFirstStep = [](KinematicChildScene& scene, uint64 nextTick)
+    {
+        if (nextTick == 1u)
+            scene.Move(scene.Box, WorldPosition(3.0, 0.5 + kRaise, 0.0), 0.3f);
+    };
+    const KinematicChildScene::Script raiseAndLeaveParent = [](KinematicChildScene& scene, uint64 tick)
+    {
+        scene.Move(scene.Grandparent, WorldPosition(20.0 + 0.5 * static_cast<float64>(tick), 0.0, 0.0), 0.7f);
+        if (tick == 2u)
+            scene.Move(scene.Box, WorldPosition(3.0, 0.5 + 2.0 * kRaise, 0.0), 0.3f);
+        if (tick == KinematicChildScene::kFirstTick)
+            scene.World.RemoveComponentImmediate<Components::Parent>(scene.Box);
+    };
+    for (const Physics::MotionType parentMotion : {Physics::MotionType::Dynamic, Physics::MotionType::Static})
+    {
+        for (const float32 stepsPerFrame : kStepsPerFrame)
+        {
+            SCOPED_TRACE(testing::Message() << stepsPerFrame << " steps per frame, motion type "
+                                            << static_cast<int>(parentMotion));
+            KinematicChildScene scene(parentMotion);
+            const auto ticks = scene.Run(stepsPerFrame, /*drawBetweenSteps=*/true, raiseAndLeaveParent,
+                                         raiseBeforeTheFirstStep);
+            EXPECT_NEAR(ticks[2].Body.position.Y, ticks[1].ParentBody.position.Y + 0.5 + kRaise, 1.0e-4);
+            EXPECT_NEAR(ticks[3].Body.position.Y, ticks[2].ParentBody.position.Y + 0.5 + 2.0 * kRaise, 1.0e-4);
+            for (uint64 tick = KinematicChildScene::kFirstTick + 1u; tick <= KinematicChildScene::kLastTick; ++tick)
+            {
+                SCOPED_TRACE(testing::Message() << "tick " << tick);
+                ExpectBodyAt(ticks[tick].Body, ticks[tick - 1u].Authored);
+            }
+        }
+    }
+}
+
+// The writeback resolves the scale of a dynamic body once per frame. A step that takes the parent of the body away
+// changes the scale in that step.
+TEST(Physics, AKinematicBodyUnderADynamicBodyTakesTheScaleThatAStepGivesItsParent)
+{
+    using namespace GameEngine;
+    constexpr float32 kGrandparentScale = 2.0f;
+    const KinematicChildScene::Script destroyGrandparent = [](KinematicChildScene& scene, uint64 tick)
+    {
+        if (tick == KinematicChildScene::kFirstTick)
+            scene.World.DestroyEntityImmediate(scene.Grandparent);
+    };
+    for (const float32 stepsPerFrame : kStepsPerFrame)
+    {
+        SCOPED_TRACE(testing::Message() << stepsPerFrame << " steps per frame");
+        KinematicChildScene scene(Physics::MotionType::Dynamic);
+        scene.Move(scene.Grandparent, WorldPosition(20.0, 0.0, 0.0), 0.0f, kGrandparentScale);
+        const auto ticks = scene.Run(stepsPerFrame, /*drawBetweenSteps=*/true, destroyGrandparent);
+        for (uint64 tick = 3u; tick <= KinematicChildScene::kLastTick; ++tick)
+        {
+            const float64 scale = tick > KinematicChildScene::kFirstTick ? 1.0 : kGrandparentScale;
+            EXPECT_NEAR(ticks[tick].Body.position.X - ticks[tick].ParentBody.position.X,
+                        KinematicChildScene::kBoxLocalPosition.X * scale, 1.0e-4)
+                << "tick " << tick;
+        }
+    }
+}
+
+// A static parent stays where the physics world holds it when a step moves the entity above it.
+TEST(Physics, AKinematicBodyUnderAStaticBodyStaysWithIt)
+{
+    RunAtEachFrameRate(GameEngine::Physics::MotionType::Static,
+                       [](KinematicChildScene& scene, GameEngine::uint64 tick)
+                       { scene.Move(scene.Grandparent, WorldPosition(20.0 + 0.5 * static_cast<double>(tick), 0.0, 0.0)); },
+                       [](const std::vector<KinematicChildTick>& ticks)
+                       {
+                           for (GameEngine::uint64 tick = 2u; tick <= KinematicChildScene::kLastTick; ++tick)
+                           {
+                               SCOPED_TRACE(testing::Message() << "tick " << tick);
+                               EXPECT_NEAR(ticks[tick].Body.position.X, 23.0, 1.0e-4);
+                               EXPECT_NEAR(ticks[tick].Body.position.Y, 1.5, 1.0e-4);
+                           }
+                       });
+}
+
+// A parent that frame code moves carries the body over all steps of the frame. A parent that a step moves carries it
+// in that step, with the velocity of one step, and the body stands still in the next step.
+TEST(Physics, AKinematicBodyTakesTheDurationOfTheCodeThatMovesItsParent)
+{
+    using namespace GameEngine;
+    constexpr float32 kThreeSteps = 3.0f;
+    constexpr uint64 kFrameStart = 7u;
+    const KinematicChildScene::Script none = [](KinematicChildScene&, uint64) {};
+    const KinematicChildScene::Script raiseByThree = [](KinematicChildScene& scene, uint64 tick)
+    {
+        if (tick == kFrameStart)
+            scene.Move(scene.Parent, WorldPosition(0.0, 4.0, 5.0));
+    };
+    const KinematicChildScene::Script raiseByFour = [](KinematicChildScene& scene, uint64 tick)
+    {
+        if (tick == kFrameStart)
+            scene.Move(scene.Parent, WorldPosition(0.0, 5.0, 5.0));
+    };
+    struct Expectation
+    {
+        const char* Name;
+        KinematicChildScene::Script OnFrame;
+        KinematicChildScene::Script OnStep;
+        // The height of the box above its start after the steps 7, 8 and 9 of one frame.
+        std::array<float64, 3> Heights;
+    };
+    const Expectation expectations[] = {
+        {"frame code", raiseByThree, none, {1.0, 2.0, 3.0}},
+        {"a step", nullptr, raiseByThree, {3.0, 3.0, 3.0}},
+        {"frame code, then the first step", raiseByThree, raiseByFour, {4.0, 4.0, 4.0}},
+    };
+    const float32 stepsPerSecond = 60.0f;
+    for (const Expectation& expectation : expectations)
+    {
+        SCOPED_TRACE(expectation.Name);
+        const auto ticks =
+            KinematicChildScene().Run(kThreeSteps, /*drawBetweenSteps=*/true, expectation.OnStep, expectation.OnFrame);
+        const float64 start = ticks[kFrameStart].Body.position.Y;
+        float64 before = 0.0;
+        for (uint64 step = 0u; step < 3u; ++step)
+        {
+            const KinematicChildTick& after = ticks[kFrameStart + step + 1u];
+            const float64 height = expectation.Heights[step];
+            EXPECT_NEAR(after.Body.position.Y - start, height, 1.0e-4) << "after step " << kFrameStart + step;
+            EXPECT_NEAR(after.Velocity.y, static_cast<float32>(height - before) * stepsPerSecond, 1.0e-2f)
+                << "in step " << kFrameStart + step;
+            before = height;
+        }
+        EXPECT_EQ(ticks[kFrameStart + 4u].Velocity.y, 0.0f) << "the body did not stop";
+    }
+}
+
+// A step looks at the ancestors only when a Transform outside the bodies changed, and sends a body only when an
+// ancestor of its own moved. A warm step makes no heap request in each case.
+TEST(Physics, KinematicBodiesUnderAncestorsAtRestAreNotVisited)
+{
+    using namespace GameEngine;
+    constexpr uint32 kRestingPairs = 32u;
+    // The grandparent and the parent of the box, and one parent for each resting pair.
+    constexpr uint32 kAncestors = kRestingPairs + 2u;
+
+    KinematicChildScene scene;
+    ECS::World& world = scene.World;
+    std::vector<ECS::EntityHandle> boxes{scene.Box};
+    for (uint32 pair = 0u; pair < kRestingPairs; ++pair)
+    {
+        const ECS::EntityHandle parent = scene.Place(WorldPosition(0.0, 0.0, 10.0 + 4.0 * pair), {});
+        boxes.push_back(scene.Place(KinematicChildScene::kBoxLocalPosition, parent));
+        scene.AddBody(boxes.back(), Physics::MotionType::Kinematic);
+    }
+    const ECS::EntityHandle bystander = scene.Place(WorldPosition(-60.0, 0.0, 0.0), {});
+
+    Engine::Renderer::TransformHierarchySystem hierarchy;
+    PhysicsECS::PhysicsInitSystem init;
+    PhysicsECS::PhysicsStepSystem step;
+    const float32 fixedDelta = static_cast<float32>(world.GetSimulationClock().GetFixedDeltaSeconds());
+    const auto runFrame = [&](ECS::EntityHandle movedInTheStep)
+    {
+        world.ProcessCommands();
+        world.GetSimulationClock().Advance(fixedDelta);
+        world.NextGlobalSystemVersion();
+        hierarchy.Update(world, fixedDelta);
+        world.NextGlobalSystemVersion();
+        init.Update(world, fixedDelta);
+        world.NextGlobalSystemVersion();
+        EXPECT_TRUE(world.GetSimulationClock().BeginStep());
+        if (movedInTheStep.IsValid())
+            world.GetComponentForWrite<Components::Transform>(movedInTheStep)->Position.Y += 0.01;
+        const Memory::AllocationCountScope allocations(Memory::CountWindow::ThisThread);
+        step.Update(world, fixedDelta);
+        return allocations.Count();
+    };
+    for (int warmFrame = 0; warmFrame < 8; ++warmFrame)
+        runFrame(scene.Parent);
+    ASSERT_NEAR(PhysicsECS::PhysicsWorldService::Get().GetBodyTransform(scene.BodyOf(scene.Box)).position.Y, 1.58, 1e-4);
+
+    struct Case
+    {
+        const char* Name;
+        ECS::EntityHandle Moved;
+        uint32 Checks;
+    };
+    const Case cases[] = {
+        {"nothing moves", {}, 0u},
+        {"the body moves in its parent", scene.Box, 0u},
+        {"an entity that is no ancestor moves", bystander, kAncestors},
+        {"the grandparent of one body moves", scene.Grandparent, kAncestors + 1u},
+    };
+    for (const Case& moved : cases)
+    {
+        SCOPED_TRACE(moved.Name);
+        runFrame(moved.Moved);
+        EXPECT_EQ(runFrame(moved.Moved), 0u);
+        EXPECT_EQ(step.GetKinematicParentChecksForTests(), moved.Checks);
+        if (moved.Moved.Bits() == scene.Box.Bits())
+            continue;
+        // The hierarchy stays the writer of the WorldTransform, so the body is drawn with its parent.
+        Components::WorldTransform drawn{};
+        Components::ComposeWorldPose(*world.GetComponent<Components::WorldTransform>(scene.Parent),
+                                     *world.GetComponent<Components::Transform>(scene.Box), drawn);
+        EXPECT_EQ(std::memcmp(world.GetComponent<Components::WorldTransform>(scene.Box), &drawn,
+                              Components::kTransformPoseBytes), 0);
+    }
+
+    // A spawn stamps the Parent column of the world, and the chains stay as they are.
+    scene.Place(WorldPosition(1.0, 0.0, 0.0), bystander);
+    runFrame({});
+    EXPECT_EQ(step.GetKinematicParentChecksForTests(), kAncestors);
+
+    // With no parented kinematic body left, a step looks at no ancestor.
+    for (const ECS::EntityHandle box : boxes)
+        world.DestroyEntityImmediate(box);
+    runFrame(bystander);
+    EXPECT_EQ(step.GetKinematicParentChecksForTests(), 0u);
+}
+
+// The hierarchy gives a WorldTransform its first pose once per frame, so a kinematic body that a step spawns is placed
+// by its Transform until then.
+TEST(Physics, AKinematicBodyThatAStepSpawnsFollowsItsTransformInTheStepsOfTheFrame)
+{
+    using namespace GameEngine;
+    // The box is spawned in the first step of a frame of three steps.
+    constexpr uint64 kSpawnTick = 7u;
+    const KinematicChildScene::Script spawnAndMove = [](KinematicChildScene& scene, uint64 tick)
+    {
+        if (tick == kSpawnTick)
+        {
+            scene.Box = scene.Place(KinematicChildScene::kBoxLocalPosition, scene.Parent);
+            scene.AddBody(scene.Box, Physics::MotionType::Kinematic);
+        }
+        if (tick > kSpawnTick + 1u)
+            scene.Move(scene.Box, WorldPosition(3.0, 0.5 + 0.1 * static_cast<double>(tick), 0.0));
+    };
+    RunAtEachFrameRate(std::nullopt, spawnAndMove,
+                       [](const std::vector<KinematicChildTick>& ticks)
+                       {
+                           for (uint64 tick = kSpawnTick + 1u; tick <= KinematicChildScene::kLastTick; ++tick)
+                           {
+                               SCOPED_TRACE(testing::Message() << "tick " << tick);
+                               ExpectBodyAt(ticks[tick].Body, ticks[tick - 1u].Authored);
+                           }
+                       });
+}
+
+// A step that takes an object from a pool writes its Transform and turns it on. The hierarchy has not run since then,
+// so the WorldTransform still holds the old place.
+TEST(Physics, ABodyThatAStepPlacesAndTurnsOnStartsAtItsNewPlace)
+{
+    using namespace GameEngine;
+    const KinematicChildScene::Script placeBox = [](KinematicChildScene& scene, uint64 tick)
+    {
+        if (tick == 1u)
+            scene.World.SetEntityEnabledImmediate(scene.Box, false);
+        if (tick != KinematicChildScene::kFirstTick)
+            return;
+        scene.Move(scene.Box, WorldPosition(50.0, 4.0, 1.0), 0.6f);
+        scene.World.SetEntityEnabledImmediate(scene.Box, true);
+    };
+    const KinematicChildScene::Script placeBoxBefore = [](KinematicChildScene& scene, uint64 tick)
+    {
+        if (tick == 1u)
+            scene.World.SetEntityEnabledImmediate(scene.Box, false);
+        if (tick == KinematicChildScene::kFirstTick - 1u)
+            scene.Move(scene.Box, WorldPosition(50.0, 4.0, 1.0), 0.6f);
+        if (tick == KinematicChildScene::kFirstTick)
+            scene.World.SetEntityEnabledImmediate(scene.Box, true);
+    };
+    // Ticks 4 to 6 are one frame of three steps.
+    const KinematicChildScene::Script offAndOnInOneFrame = [](KinematicChildScene& scene, uint64 tick)
+    {
+        if (tick == KinematicChildScene::kFirstTick - 1u)
+            scene.World.SetEntityEnabledImmediate(scene.Box, false);
+        if (tick != KinematicChildScene::kFirstTick)
+            return;
+        scene.Move(scene.Box, WorldPosition(50.0, 4.0, 1.0), 0.6f);
+        scene.World.SetEntityEnabledImmediate(scene.Box, true);
+    };
+    const KinematicChildScene::Script placeParent = [](KinematicChildScene& scene, uint64 tick)
+    {
+        if (tick != 1u && tick != KinematicChildScene::kFirstTick)
+            return;
+        const bool isOn = tick != 1u;
+        if (isOn)
+            scene.Move(scene.Parent, WorldPosition(50.0, 4.0, 1.0), 0.6f);
+        scene.World.SetEntityEnabledImmediate(scene.Parent, isOn);
+        scene.World.SetEntityEnabledImmediate(scene.Box, isOn);
+    };
+    // The body is built in tick 4 and has no writeback in that frame. An empty record must not look like the origin.
+    const KinematicChildScene::Script buildTwice = [](KinematicChildScene& scene, uint64 tick)
+    {
+        if (tick != KinematicChildScene::kFirstTick - 1u && tick != KinematicChildScene::kFirstTick)
+            return;
+        if (tick == KinematicChildScene::kFirstTick)
+            scene.Move(scene.Box, WorldPosition(0.0, 0.0, 0.0));
+        scene.World.GetComponentForWrite<Components::PhysicsBody>(scene.Box)->initialized = false;
+    };
+    struct Case
+    {
+        const char* Name;
+        KinematicChildBox Box;
+        KinematicChildScene::Script OnStep;
+    };
+    const Case cases[] = {
+        {"a live dynamic body that is placed at the origin", {Physics::MotionType::Dynamic, false}, buildTwice},
+        {"a dynamic body", {Physics::MotionType::Dynamic, false}, placeBox},
+        {"a dynamic body that the step before placed", {Physics::MotionType::Dynamic, false}, placeBoxBefore},
+        {"a static body", {Physics::MotionType::Static, false}, placeBox},
+        {"a kinematic body", {Physics::MotionType::Kinematic, false}, placeBox},
+        {"a kinematic child", {Physics::MotionType::Kinematic, true}, placeBox},
+        {"a dynamic body, off and on in one frame", {Physics::MotionType::Dynamic, false}, offAndOnInOneFrame},
+        {"a static body, off and on in one frame", {Physics::MotionType::Static, false}, offAndOnInOneFrame},
+        {"a kinematic body, off and on in one frame", {Physics::MotionType::Kinematic, false}, offAndOnInOneFrame},
+        {"a dynamic child that is placed through its parent", {Physics::MotionType::Dynamic, true}, placeParent},
+        {"a static child that is placed through its parent", {Physics::MotionType::Static, true}, placeParent},
+        {"a kinematic child that is placed through its parent", {Physics::MotionType::Kinematic, true}, placeParent},
+    };
+    for (const Case& placed : cases)
+    {
+        SCOPED_TRACE(placed.Name);
+        RunAtEachFrameRate(std::nullopt, placed.OnStep,
+                           [](const std::vector<KinematicChildTick>& ticks)
+                           {
+                               const Components::WorldTransform& place =
+                                   ticks[KinematicChildScene::kFirstTick].Authored;
+                               for (uint64 tick = KinematicChildScene::kFirstTick + 1u;
+                                    tick <= KinematicChildScene::kLastTick; ++tick)
+                               {
+                                   SCOPED_TRACE(testing::Message() << "tick " << tick);
+                                   ExpectBodyAt(ticks[tick].Body, place);
+                                   EXPECT_NEAR(ticks[tick].Velocity.Length(), 0.0f, 1.0e-3f) << "the body was swept";
+                                   EXPECT_NEAR(ticks[tick].Authored.Position.X, place.Position.X, 1.0e-4)
+                                       << "the Transforms lost the new place";
+                               }
+                           },
+                           placed.Box);
+    }
+}
+
+// The KinematicBody tag of a body comes at the end of the step that builds it, so the sync visits the body first in the
+// next step, when its Transform has moved again.
+TEST(Physics, AKinematicBodyThatAStepBuildsFollowsItsTransformInTheNextSteps)
+{
+    using namespace GameEngine;
+    // A dynamic body becomes kinematic.
+    ExpectBodyFollowsItsTransforms(
+        std::nullopt,
+        [](KinematicChildScene& scene, uint64 tick)
+        {
+            if (tick == KinematicChildScene::kFirstTick)
+            {
+                auto* body = scene.World.GetComponentForWrite<Components::PhysicsBody>(scene.Box);
+                body->motionType = Physics::MotionType::Kinematic;
+                body->initialized = false;
+            }
+            if (tick >= KinematicChildScene::kFirstTick)
+                scene.Move(scene.Box, WorldPosition(30.0 + static_cast<float64>(tick), 0.5, 0.0));
+        },
+        {Physics::MotionType::Dynamic, /*HasParent=*/false});
+
+    // An entity that was off since its spawn comes on; the hierarchy has given it a WorldTransform in the meantime.
+    RunAtEachFrameRate(
+        std::nullopt,
+        [](KinematicChildScene& scene, uint64 tick)
+        {
+            if (tick == 1u)
+            {
+                scene.Box = scene.Place(KinematicChildScene::kBoxLocalPosition, scene.Parent);
+                scene.AddBody(scene.Box, Physics::MotionType::Kinematic);
+                scene.World.SetEntityEnabledImmediate(scene.Box, false);
+            }
+            if (tick >= KinematicChildScene::kFirstTick)
+                scene.Move(scene.Parent, WorldPosition(50.0 + static_cast<float64>(tick), 1.0, 5.0));
+            if (tick == KinematicChildScene::kFirstTick)
+                scene.World.SetEntityEnabledImmediate(scene.Box, true);
+        },
+        [](const std::vector<KinematicChildTick>& ticks)
+        {
+            for (uint64 tick = KinematicChildScene::kFirstTick + 1u; tick <= KinematicChildScene::kLastTick; ++tick)
+            {
+                SCOPED_TRACE(testing::Message() << "tick " << tick);
+                ExpectBodyAt(ticks[tick].Body, ticks[tick - 1u].Authored);
+            }
+        });
+}
+
+// The physics world places a dynamic parent. The Transform of the parent holds its pose of the last frame, under a
+// grandparent that a step can move after that.
+TEST(Physics, AKinematicBodyThatAStepTurnsOnUnderADynamicBodyStartsAtItsPlaceInThatBody)
+{
+    using namespace GameEngine;
+    static constexpr float32 kParentSpeed = 60.0f;
+    static constexpr uint64 kOnTick = KinematicChildScene::kFirstTick + 1u;
+    RunAtEachFrameRate(
+        Physics::MotionType::Dynamic,
+        [](KinematicChildScene& scene, uint64 tick)
+        {
+            if (tick == 1u)
+                scene.World.SetEntityEnabledImmediate(scene.Box, false);
+            // The body of the box leaves the physics world at the end of a frame, and the parent must not hit it.
+            if (tick == kOnTick - 2u)
+                PhysicsECS::PhysicsWorldService::Get().SetLinearVelocity(scene.BodyOf(scene.Parent),
+                                                                         Physics::Vector3(kParentSpeed, 0.0f, 0.0f));
+            if (tick != kOnTick)
+                return;
+            scene.Move(scene.Grandparent, WorldPosition(20.0, 30.0, 0.0));
+            scene.World.SetEntityEnabledImmediate(scene.Box, true);
+        },
+        [](const std::vector<KinematicChildTick>& ticks)
+        {
+            for (uint64 tick = kOnTick + 1u; tick <= KinematicChildScene::kLastTick; ++tick)
+            {
+                SCOPED_TRACE(testing::Message() << "tick " << tick);
+                const WorldPosition expected = ticks[tick - 1u].ParentBody.position +
+                                               (KinematicChildScene::kBoxLocalPosition - WorldPosition{});
+                EXPECT_NEAR(ticks[tick].Body.position.X, expected.X, 1.0e-3);
+                EXPECT_NEAR(ticks[tick].Body.position.Y, expected.Y, 1.0e-3);
+                EXPECT_LT(ticks[tick].Velocity.Length(), kParentSpeed + 5.0f) << "the body was swept";
+            }
+        });
+
+    // The hierarchy takes the child of an entity with no Transform as a root, so the body of that parent has no effect.
+    RunAtEachFrameRate(
+        Physics::MotionType::Dynamic,
+        [](KinematicChildScene& scene, uint64 tick)
+        {
+            if (tick == 1u)
+            {
+                // A collider requires a Transform; the body stays in the physics world without both.
+                scene.World.RemoveComponentImmediate<Components::BoxColliderShape>(scene.Parent);
+                scene.World.RemoveComponentImmediate<Components::PhysicsCollider>(scene.Parent);
+                scene.World.RemoveComponentImmediate<Components::Transform>(scene.Parent);
+            }
+            if (tick == 1u || tick == kOnTick)
+                scene.World.SetEntityEnabledImmediate(scene.Box, tick == kOnTick);
+        },
+        [](const std::vector<KinematicChildTick>& ticks)
+        {
+            for (uint64 tick = kOnTick + 1u; tick <= KinematicChildScene::kLastTick; ++tick)
+            {
+                SCOPED_TRACE(testing::Message() << "tick " << tick);
+                ExpectBodyAt(ticks[tick].Body, ticks[kOnTick].Authored);
+                EXPECT_NEAR(ticks[tick].Velocity.Length(), 0.0f, 1.0e-3f) << "the body was swept";
+            }
+        });
+}
+
+// The newer of its Transform and its WorldTransform places a kinematic root and a body that a step builds under it.
+TEST(Physics, ABodyThatAStepTurnsOnUnderAKinematicRootStartsAtItsPlaceInThatRoot)
+{
+    using namespace GameEngine;
+    using Physics::MotionType;
+    static constexpr uint64 kOnTick = 11u;
+    // The root moves 1 m in each step.
+    const KinematicChildMotion rootMotions[] = {
+        {"the WorldTransform moves the root",
+         [](KinematicChildScene& scene, uint64 tick)
+         {
+             if (tick == 1u)
+                 scene.AddBody(scene.Grandparent, MotionType::Kinematic);
+             if (tick == 1u || tick == kOnTick)
+                 scene.World.SetEntityEnabledImmediate(scene.Box, tick == kOnTick);
+             auto* pose = scene.World.GetComponentForWrite<Components::WorldTransform>(scene.Grandparent);
+             pose->Position.X = 20.0 + static_cast<float64>(tick);
+             Components::BumpWorldTransform(scene.World, scene.Grandparent, *pose);
+         }},
+        {"the Transform moves the root",
+         [](KinematicChildScene& scene, uint64 tick)
+         {
+             if (tick == 1u)
+                 scene.AddBody(scene.Grandparent, MotionType::Kinematic);
+             if (tick == 1u || tick == kOnTick)
+                 scene.World.SetEntityEnabledImmediate(scene.Box, tick == kOnTick);
+             scene.Move(scene.Grandparent, WorldPosition(20.0 + static_cast<float64>(tick), 0.0, 0.0));
+         }},
+    };
+    // Ticks 4 to 6 are one frame of three steps, so the hierarchy has not placed the new root in tick 6. The other root
+    // has its row in the same chunk, and the step writes the WorldTransform of that root in tick 5.
+    const KinematicChildScene::Script spawnRoot = [](KinematicChildScene& scene, uint64 tick)
+    {
+        if (tick == 1u)
+            scene.AddBody(scene.Grandparent, MotionType::Kinematic);
+        if (tick == 1u || tick == 6u)
+            scene.World.SetEntityEnabledImmediate(scene.Box, tick == 6u);
+        if (tick == 4u)
+        {
+            scene.Parent = scene.Place(WorldPosition(50.0, 1.0, 5.0), {});
+            scene.AddBody(scene.Parent, MotionType::Kinematic);
+            scene.World.GetComponentForWrite<Components::Parent>(scene.Box)->Entity = scene.Parent;
+        }
+        if (tick == 5u)
+            scene.Move(scene.Grandparent, WorldPosition(20.0, 5.0, 0.0));
+    };
+    for (const MotionType motion : {MotionType::Dynamic, MotionType::Static, MotionType::Kinematic})
+    {
+        SCOPED_TRACE(testing::Message() << "motion type of the child " << static_cast<int>(motion));
+        const bool isKinematic = motion == MotionType::Kinematic;
+        for (const KinematicChildMotion& rootMotion : rootMotions)
+        {
+            SCOPED_TRACE(rootMotion.Name);
+            RunAtEachFrameRate(std::nullopt, rootMotion.OnStep,
+                               [isKinematic](const std::vector<KinematicChildTick>& ticks)
+                               {
+                                   for (uint64 tick = kOnTick + 1u; tick <= KinematicChildScene::kLastTick; ++tick)
+                                   {
+                                       SCOPED_TRACE(testing::Message() << "tick " << tick);
+                                       const uint64 placedTick = isKinematic ? tick - 1u : kOnTick;
+                                       EXPECT_NEAR(ticks[tick].Body.position.X, 23.0 + static_cast<float64>(placedTick),
+                                                   1.0e-4);
+                                       EXPECT_LT(ticks[tick].Velocity.Length(), 61.0f) << "the body was swept";
+                                   }
+                               },
+                               {motion, /*HasParent=*/true});
+        }
+        SCOPED_TRACE("the hierarchy has not placed the root");
+        RunAtEachFrameRate(std::nullopt, spawnRoot,
+                           [](const std::vector<KinematicChildTick>& ticks)
+                           {
+                               for (uint64 tick = 7u; tick <= KinematicChildScene::kLastTick; ++tick)
+                               {
+                                   SCOPED_TRACE(testing::Message() << "tick " << tick);
+                                   ExpectBodyAt(ticks[tick].Body, ticks[6].Authored);
+                                   EXPECT_NEAR(ticks[tick].Velocity.Length(), 0.0f, 1.0e-3f) << "the body was swept";
+                               }
+                           },
+                           {motion, /*HasParent=*/true});
+    }
+}
+
+// An entity that comes on gives its Transform and its WorldTransform the same version. The Transform then places a
+// kinematic root and its child.
+TEST(Physics, AKinematicPairThatAStepPlacesAndTurnsOnStartsAtItsNewPlace)
+{
+    using namespace GameEngine;
+    using Physics::MotionType;
+    static constexpr uint64 kOnTick = 11u;
+    const KinematicChildScene::Script pool = [](KinematicChildScene& scene, uint64 tick)
+    {
+        if (tick == 1u)
+        {
+            scene.World.RemoveComponentImmediate<Components::BoxColliderShape>(scene.Box);
+            scene.AddBody(scene.Grandparent, MotionType::Kinematic);
+        }
+        // The archetype of the child is now the newer one, so the step builds the root first.
+        if (tick == 2u)
+            scene.World.AddComponentImmediate(scene.Box, Components::SphereColliderShape{});
+        if (tick == 2u || tick == kOnTick)
+        {
+            if (tick == kOnTick)
+                scene.Move(scene.Grandparent, WorldPosition(50.0, 0.0, 0.0));
+            scene.World.SetEntityEnabledImmediate(scene.Grandparent, tick == kOnTick);
+            scene.World.SetEntityEnabledImmediate(scene.Box, tick == kOnTick);
+        }
+    };
+    RunAtEachFrameRate(std::nullopt, pool,
+                       [](const std::vector<KinematicChildTick>& ticks)
+                       {
+                           for (uint64 tick = kOnTick + 1u; tick <= KinematicChildScene::kLastTick; ++tick)
+                           {
+                               SCOPED_TRACE(testing::Message() << "tick " << tick);
+                               ExpectBodyAt(ticks[tick].Body, ticks[kOnTick].Authored);
+                               EXPECT_NEAR(ticks[tick].Velocity.Length(), 0.0f, 1.0e-3f) << "the body was swept";
+                           }
+                       },
+                       {MotionType::Kinematic, /*HasParent=*/true});
+}
+
+// A step moves the parent, and a later step of the same frame builds the body again.
+TEST(Physics, AKinematicBodyThatALaterStepBuildsAgainStaysAtItsTransforms)
+{
+    using namespace GameEngine;
+    ExpectBodyFollowsItsTransforms(
+        std::nullopt,
+        [](KinematicChildScene& scene, uint64 tick)
+        {
+            // Ticks 4 to 6 are one frame of three steps. After the move in tick 1 the hierarchy writes the WorldTransform
+            // of the box, which is then newer than its Transform.
+            if (tick == 1u)
+                scene.Move(scene.Parent, WorldPosition(-10.0, 1.0, 5.0));
+            if (tick == 4u)
+                scene.Move(scene.Parent, WorldPosition(10.0, 1.0, 5.0), 0.3f);
+            if (tick == 5u)
+                scene.World.GetComponentForWrite<Components::PhysicsBody>(scene.Box)->initialized = false;
+        });
+}
+
+// The Transforms own a kinematic body, also in the step that makes it kinematic and in the step that makes it dynamic.
+// The writeback of an earlier frame does not change that.
+TEST(Physics, ABodyThatAStepGivesAnotherMotionTypeStartsAtItsTransforms)
+{
+    using namespace GameEngine;
+    using Physics::MotionType;
+    for (const MotionType before : {MotionType::Dynamic, MotionType::Kinematic})
+    {
+        SCOPED_TRACE(before == MotionType::Dynamic ? "a dynamic child becomes kinematic"
+                                                   : "a kinematic child becomes dynamic");
+        RunAtEachFrameRate(
+            std::nullopt,
+            [](KinematicChildScene& scene, uint64 tick)
+            {
+                if (tick == 4u)
+                    scene.Move(scene.Parent, WorldPosition(10.0, 1.0, 5.0));
+                if (tick != 5u)
+                    return;
+                auto* body = scene.World.GetComponentForWrite<Components::PhysicsBody>(scene.Box);
+                body->motionType =
+                    body->motionType == MotionType::Dynamic ? MotionType::Kinematic : MotionType::Dynamic;
+                body->initialized = false;
+            },
+            [](const std::vector<KinematicChildTick>& ticks)
+            {
+                for (uint64 tick = 6u; tick <= KinematicChildScene::kLastTick; ++tick)
+                {
+                    SCOPED_TRACE(testing::Message() << "tick " << tick);
+                    ExpectBodyAt(ticks[tick].Body, ticks[5].Authored);
+                    EXPECT_NEAR(ticks[tick].Velocity.Length(), 0.0f, 1.0e-3f) << "the body was swept";
+                }
+            },
+            {before, /*HasParent=*/true});
+    }
+}
+
+// The Transforms of a live body do not always show its place: a dynamic body stays when its parent moves, and a write
+// to the WorldTransform of a kinematic root moves it. Such a body stays where it is when a step builds it again.
+TEST(Physics, ALiveBodyThatItsTransformsDoNotPlaceStaysWhenAStepBuildsItAgain)
+{
+    using namespace GameEngine;
+    const KinematicChildScene::Script moveParent = [](KinematicChildScene& scene, uint64 tick)
+    {
+        if (tick == 4u)
+            scene.Move(scene.Parent, WorldPosition(10.0, 1.0, 5.0));
+        if (tick == 5u)
+            scene.World.GetComponentForWrite<Components::PhysicsBody>(scene.Box)->initialized = false;
+    };
+    RunAtEachFrameRate(std::nullopt, moveParent,
+                       [](const std::vector<KinematicChildTick>& ticks)
+                       {
+                           for (uint64 tick = 5u; tick <= KinematicChildScene::kLastTick; ++tick)
+                               EXPECT_NEAR(ticks[tick].Body.position.X, 23.0, 1.0e-4) << "tick " << tick;
+                       },
+                       {Physics::MotionType::Dynamic, /*HasParent=*/true});
+
+    const KinematicChildScene::Script moveWorldTransform = [](KinematicChildScene& scene, uint64 tick)
+    {
+        if (tick == 4u)
+        {
+            auto* pose = scene.World.GetComponentForWrite<Components::WorldTransform>(scene.Box);
+            pose->Position.X = 10.0;
+            Components::BumpWorldTransform(scene.World, scene.Box, *pose);
+        }
+        if (tick == 5u)
+            scene.World.GetComponentForWrite<Components::PhysicsBody>(scene.Box)->initialized = false;
+        // From this write on the Transform places the entity, so the body must go there with it.
+        if (tick == 10u)
+            scene.Move(scene.Box, KinematicChildScene::kBoxLocalPosition);
+    };
+    RunAtEachFrameRate(std::nullopt, moveWorldTransform,
+                       [](const std::vector<KinematicChildTick>& ticks)
+                       {
+                           for (uint64 tick = 7u; tick <= 10u; ++tick)
+                               EXPECT_NEAR(ticks[tick].Body.position.X, 10.0, 1.0e-4) << "tick " << tick;
+                           for (uint64 tick = 14u; tick <= KinematicChildScene::kLastTick; ++tick)
+                               EXPECT_NEAR(ticks[tick].Body.position.X, 3.0, 1.0e-4) << "tick " << tick;
+                       },
+                       {Physics::MotionType::Kinematic, /*HasParent=*/false});
+}
+
+// An entity with no Transform ends the chain of parents, so its live body does not place the bodies under it: a write
+// to the WorldTransform of a kinematic body there still moves it.
+TEST(Physics, ALiveBodyWithNoTransformDoesNotPlaceTheBodiesUnderIt)
+{
+    using namespace GameEngine;
+    static constexpr uint64 kWriteTick = 10u;
+    const KinematicChildScene::Script writeWorldTransform = [](KinematicChildScene& scene, uint64 tick)
+    {
+        if (tick == 1u)
+        {
+            scene.AddBody(scene.Grandparent, Physics::MotionType::Dynamic);
+            scene.World.GetComponentForWrite<Components::PhysicsBody>(scene.Grandparent)->gravityScale = 0.0f;
+        }
+        if (tick == 3u)
+        {
+            // A collider requires a Transform; the body stays in the physics world without both.
+            scene.World.RemoveComponentImmediate<Components::BoxColliderShape>(scene.Grandparent);
+            scene.World.RemoveComponentImmediate<Components::PhysicsCollider>(scene.Grandparent);
+            scene.World.RemoveComponentImmediate<Components::Transform>(scene.Grandparent);
+        }
+        if (tick == kWriteTick)
+        {
+            auto* pose = scene.World.GetComponentForWrite<Components::WorldTransform>(scene.Box);
+            pose->Position.X = 10.0;
+            Components::BumpWorldTransform(scene.World, scene.Box, *pose);
+        }
+    };
+    RunAtEachFrameRate(std::nullopt, writeWorldTransform,
+                       [](const std::vector<KinematicChildTick>& ticks)
+                       {
+                           for (uint64 tick = kWriteTick + 5u; tick <= KinematicChildScene::kLastTick; ++tick)
+                               EXPECT_NEAR(ticks[tick].Body.position.X, 10.0, 1.0e-4) << "tick " << tick;
+                       });
 }
 
 // A kinematic platform that the game raises through its Transform moves with a velocity, so a dynamic box
@@ -1781,6 +3037,56 @@ TEST(Physics, BootstrapLogsAFixedTimeStepOfZero)
                                      { return line.find("fixed delta 0 s refused; give a finite value above 0") != std::string::npos; });
     EXPECT_TRUE(refused);
     EXPECT_EQ(world.GetSimulationClock().GetFixedDeltaSeconds(), ECS::SimulationClock::kDefaultFixedDeltaSeconds);
+}
+
+// Of two settings entities, the physics world starts with the one that the Hierarchy lists first, and a change of the
+// settings goes to the same one. The second entity comes first in the storage in one of the two passes.
+TEST(Physics, TheSettingsAreTheFirstInTheHierarchy)
+{
+    using namespace GameEngine;
+    using Components::PhysicsWorldSettingsComponent;
+    using PhysicsECS::PhysicsWorldService;
+    constexpr float kFirstStep = 0.01f;
+    constexpr float kSecondStep = 0.02f;
+    constexpr float kChangedStep = 0.04f;
+    const auto add = [](ECS::World& world, const char* name, std::int32_t place, float step)
+    {
+        const ECS::EntityHandle entity = world.CreateEntity();
+        PhysicsWorldSettingsComponent component{};
+        component.settings.fixedTimeStep = step;
+        world.AddComponentImmediate(entity, Components::HierarchyOrder{place});
+        if (*name != '\0')
+            world.AddComponentImmediate(entity, Components::MakeName(name));
+        world.AddComponentImmediate(entity, component);
+        return entity;
+    };
+
+    for (const bool secondIsStoredFirst : {false, true})
+    {
+        SCOPED_TRACE(secondIsStoredFirst);
+        if (PhysicsWorldService::IsInitialized())
+            PhysicsWorldService::Shutdown();
+        ECS::World world;
+        ECS::EntityHandle second{};
+        if (secondIsStoredFirst)
+            second = add(world, "", 10, kSecondStep);
+        const ECS::EntityHandle first = add(world, "Listed first", 0, kFirstStep);
+        if (!secondIsStoredFirst)
+            second = add(world, "", 10, kSecondStep);
+
+        PhysicsECS::PhysicsWorldBootstrapSystem bootstrap;
+        bootstrap.Update(world, 0.0f);
+        PhysicsWorldService::Shutdown();
+        EXPECT_FLOAT_EQ(static_cast<float>(world.GetSimulationClock().GetFixedDeltaSeconds()), kFirstStep);
+
+        Physics::PhysicsWorldSettings changed{};
+        changed.fixedTimeStep = kChangedStep;
+        const auto result = PhysicsECS::UpsertPhysicsWorldSettingsComponent(world, changed);
+        EXPECT_EQ(result.entity, first);
+        EXPECT_EQ(result.foundCount, 2);
+        EXPECT_FLOAT_EQ(world.GetComponent<PhysicsWorldSettingsComponent>(first)->settings.fixedTimeStep, kChangedStep);
+        EXPECT_FLOAT_EQ(world.GetComponent<PhysicsWorldSettingsComponent>(second)->settings.fixedTimeStep, kSecondStep);
+    }
 }
 
 // The Monitors series Time/Physics charts the cost of the physics steps of each frame, so a frame
@@ -2090,6 +3396,37 @@ TEST(Physics, ScriptVelocityWarningOnAKinematicBodyRepeatsInANewPhysicsWorld)
         EXPECT_EQ(CountKinematicVelocityWarnings(lines), 1) << "physics world " << session;
     }
     ASSERT_EQ(entities[0], entities[1]) << "the entity handles differ, so the test proves nothing";
+}
+
+// A character move on an entity with no CharacterController is refused with one warning that names the fix: a second
+// call in the same physics world logs nothing more, and a call outside play mode logs nothing.
+TEST(Physics, ACharacterMoveOnAnEntityWithNoControllerWarnsOnceWithTheFix)
+{
+    namespace Script = GameEngine::PhysicsECS::Script;
+    constexpr const char* kWarning = "has no CharacterController. Add a CharacterController";
+
+    GameEngine::ECS::World world;
+    const auto entity = world.CreateEntity();
+    world.AddComponentImmediate(entity, GameEngine::Components::Transform{});
+    const GameEngine::Mathematics::WorldPosition place{1.0, 2.0, 3.0};
+
+    std::vector<std::string> inPlay;
+    {
+        ScopedPhysicsWorldService service(SmallDeterministicSettings());
+        GameEngine::TestLog::ScopedEngineLogCapture capture(&inPlay);
+        EXPECT_FALSE(Script::SetCharacterPosition(world, entity, place));
+        EXPECT_FALSE(Script::SetCharacterPosition(world, entity, place));
+        Logger::Log::Flush();
+    }
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(inPlay, kWarning), 1u) << "one warning per entity and physics world";
+
+    std::vector<std::string> outsidePlay;
+    {
+        GameEngine::TestLog::ScopedEngineLogCapture capture(&outsidePlay);
+        EXPECT_FALSE(Script::SetCharacterPosition(world, entity, place));
+        Logger::Log::Flush();
+    }
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(outsidePlay, kWarning), 0u) << "a warning outside play mode";
 }
 
 // ---- Heightfield collider version gate (terrain live-edit propagation) ----
@@ -2574,6 +3911,7 @@ TEST(Physics, BodySwitchedOffWhileAwaitingARebuildIsReleased)
 
 // Switched off while the init system was paused, the transition's window is gone; the swap
 // generation gap makes the next run sweep every body that is off.
+// It also marks no other body as changed.
 TEST(Physics, BodySwitchedOffDuringAPauseIsReleasedOnResume)
 {
     using namespace GameEngine;
@@ -2595,6 +3933,11 @@ TEST(Physics, BodySwitchedOffDuringAPauseIsReleasedOnResume)
     world.AddComponentImmediate(e, PhysicsBody{});
     world.AddComponentImmediate(e, PhysicsCollider{});
     world.AddComponentImmediate(e, SphereColliderShape{});
+    const ECS::EntityHandle other = world.CreateEntity();
+    world.AddComponentImmediate(other, Transform{});
+    world.AddComponentImmediate(other, PhysicsBody{});
+    world.AddComponentImmediate(other, PhysicsCollider{});
+    world.AddComponentImmediate(other, SphereColliderShape{});
 
     PhysicsInitSystem init;
     RunPhysicsInitFrame(world, init);
@@ -2606,8 +3949,12 @@ TEST(Physics, BodySwitchedOffDuringAPauseIsReleasedOnResume)
     world.SwapLifecycleEvents();
     ASSERT_TRUE(world.GetDisabled<PhysicsBody>().empty()) << "the transition's window is gone";
 
+    const uint64 otherVersion = world.GetEntityColumnVersion(other, ECS::GetComponentTypeId<PhysicsBody>());
     init.Update(world, 1.0f / 60.0f);
     EXPECT_FALSE(pw.IsBodyValid(built));
+    EXPECT_TRUE(world.GetComponent<PhysicsBody>(other)->initialized);
+    EXPECT_EQ(world.GetEntityColumnVersion(other, ECS::GetComponentTypeId<PhysicsBody>()), otherVersion)
+        << "the release marked a body that it did not release";
 }
 
 // The x offset of the 300 km tests.
@@ -2825,6 +4172,626 @@ TEST(Physics, InitSystemRebuildsABuiltBodyWhoseBackendBodyIsGone)
     EXPECT_EQ(pw.GetBodyCount(), 2u);
 }
 
+// ---- The step and the writeback follow the bodies that move -------------------------------------------
+
+// A box body at `position` built by PhysicsInitSystem: a static or dynamic body with a 0.5 m box collider.
+static GameEngine::ECS::EntityHandle CreateBoxBodyAt(GameEngine::ECS::World& world,
+                                                     GameEngine::Physics::MotionType motionType,
+                                                     const GameEngine::Mathematics::WorldPosition& position,
+                                                     bool startAwake)
+{
+    const GameEngine::ECS::EntityHandle e = CreateBodyWithCollider(world, motionType);
+    world.GetComponentForWrite<GameEngine::Components::Transform>(e)->Position = position;
+    world.GetComponentForWrite<GameEngine::Components::WorldTransform>(e)->Position = position;
+    world.GetComponentForWrite<GameEngine::Components::PhysicsBody>(e)->startAwake = startAwake;
+    world.AddComponentImmediate(e, GameEngine::Components::BoxColliderShape{});
+    return e;
+}
+
+// The count of bodies awake in `physics`.
+static std::size_t AwakeBodyCount(GameEngine::Physics::PhysicsWorld& physics)
+{
+    std::vector<GameEngine::Physics::BodyPose> moving;
+    return physics.GetMovingBodyPoses(moving, GameEngine::Physics::MovedBodyRecord::Keep);
+}
+
+// One engine frame of the physics systems: the init system, the clock's steps, then the writeback.
+static void RunBuiltPhysicsFrame(GameEngine::ECS::World& world, GameEngine::PhysicsECS::PhysicsInitSystem& init,
+                                 GameEngine::PhysicsECS::PhysicsStepSystem& step,
+                                 GameEngine::PhysicsECS::PhysicsWritebackSystem& writeback,
+                                 GameEngine::float32 frameDelta)
+{
+    RunPhysicsInitFrame(world, init);
+    RunPhysicsFrame(world, step, writeback, frameDelta);
+}
+
+// The write grants of the three columns the physics systems write, for each entity.
+static std::vector<GameEngine::uint64> PhysicsColumnVersions(GameEngine::ECS::World& world,
+                                                             const std::vector<GameEngine::ECS::EntityHandle>& entities)
+{
+    using namespace GameEngine;
+    std::vector<uint64> versions;
+    for (const ECS::EntityHandle e : entities)
+    {
+        versions.push_back(world.GetEntityColumnVersion(e, ECS::GetComponentTypeId<Components::Transform>()));
+        versions.push_back(world.GetEntityColumnVersion(e, ECS::GetComponentTypeId<Components::WorldTransform>()));
+        versions.push_back(world.GetEntityColumnVersion(e, ECS::GetComponentTypeId<Components::PhysicsBody>()));
+    }
+    return versions;
+}
+
+// N static bodies, M dynamic bodies of which K are awake: before each step only the K awake bodies are read,
+// and the writeback reads and writes only them.
+TEST(Physics, TheStepAndTheWritebackReadOnlyTheAwakeBodies)
+{
+    using namespace GameEngine;
+    using namespace GameEngine::PhysicsECS;
+    using Mathematics::WorldPosition;
+
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedHeightFieldProvider noTerrain(nullptr);
+
+    ECS::World world;
+    RegisterPhysicsWorldHooks(world);
+    constexpr int kStatic = 48;
+    constexpr int kAsleep = 6;
+    constexpr int kAwake = 3;
+    for (int i = 0; i < kStatic; ++i)
+        CreateBoxBodyAt(world, Physics::MotionType::Static, WorldPosition{4.0 * i, 0.0, 40.0}, true);
+    for (int i = 0; i < kAsleep; ++i)
+        CreateBoxBodyAt(world, Physics::MotionType::Dynamic, WorldPosition{4.0 * i, 10.0, 80.0}, false);
+    // Nothing is under the awake bodies: they fall for the whole test and never sleep.
+    for (int i = 0; i < kAwake; ++i)
+        CreateBoxBodyAt(world, Physics::MotionType::Dynamic, WorldPosition{4.0 * i, 10.0, -80.0}, true);
+
+    PhysicsInitSystem init;
+    PhysicsStepSystem step;
+    PhysicsWritebackSystem writeback;
+    for (int frame = 0; frame < kInitSettleFrames; ++frame)
+        RunBuiltPhysicsFrame(world, init, step, writeback, 1.0f / 30.0f);
+
+    for (int frame = 0; frame < 8; ++frame)
+    {
+        RunBuiltPhysicsFrame(world, init, step, writeback, 1.0f / 30.0f);
+        EXPECT_EQ(PhysicsWorldService::GetLastReadCounts().AwakeBodies, static_cast<uint32>(kAwake)) << "frame " << frame;
+        EXPECT_EQ(PhysicsWorldService::GetLastReadCounts().StepPosesRead, static_cast<uint32>(kAwake))
+            << "frame " << frame << ": the step read a body that cannot move";
+        EXPECT_EQ(PhysicsWorldService::GetLastReadCounts().WritebackBodiesRead, static_cast<uint32>(kAwake))
+            << "frame " << frame << ": the writeback read a body that cannot move";
+        EXPECT_EQ(PhysicsWorldService::GetLastBodiesComposed(), static_cast<uint32>(kAwake)) << "frame " << frame;
+    }
+}
+
+// Static bodies and sleeping dynamic bodies: after the first frames, no frame of the physics systems grants
+// a write to the Transform, WorldTransform or PhysicsBody column of any of their chunks, so the Changed<>
+// gates downstream (the transform hierarchy, the scene TLAS) stay closed, and no system reads a body.
+static void ExpectNoChangeMarkAtRest(GameEngine::float32 frameDelta, int settleFrames, int frames)
+{
+    using namespace GameEngine;
+    using namespace GameEngine::PhysicsECS;
+    using Mathematics::WorldPosition;
+
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedHeightFieldProvider noTerrain(nullptr);
+
+    ECS::World world;
+    RegisterPhysicsWorldHooks(world);
+    std::vector<ECS::EntityHandle> entities;
+    for (int i = 0; i < 40; ++i)
+        entities.push_back(CreateBoxBodyAt(world, Physics::MotionType::Static, WorldPosition{4.0 * i, 0.0, 0.0}, true));
+    for (int i = 0; i < 8; ++i)
+        entities.push_back(
+            CreateBoxBodyAt(world, Physics::MotionType::Dynamic, WorldPosition{4.0 * i, 10.0, 30.0}, false));
+
+    PhysicsInitSystem init;
+    PhysicsStepSystem step;
+    PhysicsWritebackSystem writeback;
+    for (int frame = 0; frame < settleFrames; ++frame)
+        RunBuiltPhysicsFrame(world, init, step, writeback, frameDelta);
+
+    const std::vector<uint64> before = PhysicsColumnVersions(world, entities);
+    uint32 bodiesRead = 0;
+    uint32 bodiesChecked = 0;
+    for (int frame = 0; frame < frames; ++frame)
+    {
+        RunBuiltPhysicsFrame(world, init, step, writeback, frameDelta);
+        const PhysicsReadCounts reads = PhysicsWorldService::GetLastReadCounts();
+        bodiesRead += reads.StepPosesRead + reads.WritebackBodiesRead;
+        bodiesChecked += reads.InitBodiesChecked;
+    }
+    EXPECT_EQ(PhysicsColumnVersions(world, entities), before) << "a physics system marked a row at rest as changed";
+    EXPECT_EQ(bodiesRead, 0u);
+    EXPECT_EQ(bodiesChecked, 0u) << "a body was checked on a frame with nothing to build";
+}
+
+TEST(Physics, ASceneAtRestGetsNoChangeMarkFromThePhysicsSystems)
+{
+    ExpectNoChangeMarkAtRest(1.0f / 30.0f, kInitSettleFrames, 8);
+}
+
+// Above the step rate, two or three lifecycle swaps pass between two steps; a step reads no swap as a missed one.
+TEST(Physics, ASceneAtRestAboveTheStepRateGetsNoChangeMarkFromThePhysicsSystems)
+{
+    ExpectNoChangeMarkAtRest(1.0f / 144.0f, 4 * kInitSettleFrames, 144);
+}
+
+// Moves the body of `entity` to x = `x` with SetBodyTransform, without waking it, as native game code can.
+static void MoveBodyWithoutWaking(GameEngine::ECS::World& world, GameEngine::Physics::PhysicsWorld& physics,
+                                  GameEngine::ECS::EntityHandle entity, int x)
+{
+    GameEngine::Physics::Transform pose{};
+    pose.position = GameEngine::Mathematics::WorldPosition{static_cast<double>(x), 0.0, 80.0};
+    physics.SetBodyTransform(world.GetComponent<GameEngine::Components::PhysicsBody>(entity)->body, pose,
+                             GameEngine::Physics::ActivationMode::DontActivate);
+}
+
+// A warm frame of the physics systems with awake bodies and a body moved without waking allocates nothing on the
+// stepping thread.
+TEST(Physics, AWarmFrameOfThePhysicsSystemsAllocatesNothing)
+{
+    using namespace GameEngine;
+    using namespace GameEngine::PhysicsECS;
+    using Mathematics::WorldPosition;
+
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedHeightFieldProvider noTerrain(nullptr);
+
+    ECS::World world;
+    RegisterPhysicsWorldHooks(world);
+    for (int i = 0; i < 16; ++i)
+        CreateBoxBodyAt(world, Physics::MotionType::Static, WorldPosition{4.0 * i, 0.0, 40.0}, true);
+    for (int i = 0; i < 4; ++i)
+        CreateBoxBodyAt(world, Physics::MotionType::Dynamic, WorldPosition{4.0 * i, 10.0, -80.0}, true);
+    // A static body that native code moves on every frame without waking it fills the record of moves.
+    const ECS::EntityHandle moved = CreateBoxBodyAt(world, Physics::MotionType::Static, WorldPosition{0.0, 0.0, 80.0}, true);
+    auto& pw = PhysicsWorldService::Get();
+
+    PhysicsInitSystem init;
+    PhysicsStepSystem step;
+    PhysicsWritebackSystem writeback;
+    for (int frame = 0; frame < kInitSettleFrames + 2; ++frame)
+    {
+        MoveBodyWithoutWaking(world, pw, moved, frame);
+        RunBuiltPhysicsFrame(world, init, step, writeback, 1.0f / 30.0f);
+    }
+
+    std::uint64_t allocations = 0;
+    {
+        const Memory::AllocationCountScope probe(Memory::CountWindow::ThisThread);
+        for (int frame = 0; frame < kInitMeasuredFrames; ++frame)
+        {
+            MoveBodyWithoutWaking(world, pw, moved, frame);
+            RunBuiltPhysicsFrame(world, init, step, writeback, 1.0f / 30.0f);
+        }
+        allocations = probe.Count();
+    }
+    EXPECT_EQ(PhysicsWorldService::GetLastBodiesComposed(), 5u) << "the measured frames must move bodies";
+    EXPECT_EQ(allocations, 0u);
+}
+
+// A static body and a sleeping dynamic body that SetBodyTransform moved once leave the record of moves at the next
+// step: in the later frames no system reads them and no physics system marks their rows as changed.
+TEST(Physics, ABodyMovedOnceLeavesTheRecordAtTheNextStep)
+{
+    using namespace GameEngine;
+    using namespace GameEngine::PhysicsECS;
+    using Mathematics::WorldPosition;
+
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedHeightFieldProvider noTerrain(nullptr);
+    auto& pw = PhysicsWorldService::Get();
+
+    ECS::World world;
+    RegisterPhysicsWorldHooks(world);
+    std::vector<ECS::EntityHandle> entities;
+    entities.push_back(CreateBoxBodyAt(world, Physics::MotionType::Static, WorldPosition{0.0, 0.0, 80.0}, true));
+    entities.push_back(CreateBoxBodyAt(world, Physics::MotionType::Dynamic, WorldPosition{8.0, 10.0, 80.0}, false));
+
+    PhysicsInitSystem init;
+    PhysicsStepSystem step;
+    PhysicsWritebackSystem writeback;
+    for (int frame = 0; frame < kInitSettleFrames; ++frame)
+        RunBuiltPhysicsFrame(world, init, step, writeback, 1.0f / 30.0f);
+
+    MoveBodyWithoutWaking(world, pw, entities[0], 3);
+    MoveBodyWithoutWaking(world, pw, entities[1], 12);
+    for (int frame = 0; frame < 3; ++frame)
+        RunBuiltPhysicsFrame(world, init, step, writeback, 1.0f / 30.0f);
+    EXPECT_EQ(world.GetComponent<Components::Transform>(entities[0])->GetPosition().X, 3.0);
+    EXPECT_EQ(world.GetComponent<Components::Transform>(entities[1])->GetPosition().X, 12.0);
+
+    const std::vector<uint64> before = PhysicsColumnVersions(world, entities);
+    for (int frame = 0; frame < 8; ++frame)
+        RunBuiltPhysicsFrame(world, init, step, writeback, 1.0f / 30.0f);
+    EXPECT_EQ(PhysicsColumnVersions(world, entities), before)
+        << "a moved body at rest is marked changed on every frame";
+    EXPECT_EQ(PhysicsWorldService::GetLastReadCounts().StepPosesRead, 0u) << "the step still reads a moved body";
+    EXPECT_EQ(PhysicsWorldService::GetLastReadCounts().WritebackBodiesRead, 0u)
+        << "the writeback still reads a moved body";
+    EXPECT_EQ(PhysicsWorldService::GetLastReadCounts().InitBodiesChecked, 0u)
+        << "the init system still checks a moved body";
+}
+
+// The rule the step and the writeback had before they followed the awake bodies: the pose of every body is
+// kept before each step, and every body is written after the frame's steps. The reference for the test below.
+struct ReadEveryBodyReference
+{
+    explicit ReadEveryBodyReference(const GameEngine::Physics::PhysicsWorldSettings& settings)
+        : Physics(settings, nullptr)
+    {
+    }
+
+    void RunFrame(GameEngine::float32 frameDelta)
+    {
+        RunSteps(frameDelta);
+        RunWriteback();
+    }
+
+    // The clock's steps of one frame of `frameDelta` seconds.
+    void RunSteps(GameEngine::float32 frameDelta)
+    {
+        using namespace GameEngine;
+        auto& clock = World.GetSimulationClock();
+        clock.Advance(frameDelta);
+        const auto fixedDelta = static_cast<float32>(clock.GetFixedDeltaSeconds());
+        while (clock.BeginStep())
+        {
+            for (const ECS::EntityHandle e : Entities)
+            {
+                auto* body = World.GetComponentForWrite<Components::PhysicsBody>(e);
+                body->prevPhysicsTransform = Physics.GetBodyTransform(body->body);
+                body->hasPrevPhysicsTransform = true;
+            }
+            Physics.Step(fixedDelta, 1);
+        }
+    }
+
+    // The writeback after the frame's steps.
+    void RunWriteback()
+    {
+        using namespace GameEngine;
+        const float32 alpha = World.GetSimulationClock().GetAlpha();
+        for (const ECS::EntityHandle e : Entities)
+        {
+            auto* body = World.GetComponentForWrite<Components::PhysicsBody>(e);
+            const Physics::Transform* interpolateFrom =
+                (body->hasPrevPhysicsTransform && alpha < 1.0f) ? &body->prevPhysicsTransform : nullptr;
+            PhysicsECS::WritePhysicsPose(World, e, Physics.GetBodyTransform(body->body), interpolateFrom, alpha,
+                                         *World.GetComponentForWrite<Components::Transform>(e),
+                                         *World.GetComponentForWrite<Components::WorldTransform>(e),
+                                         body->WritebackRecord);
+        }
+    }
+
+    GameEngine::ECS::World World;
+    GameEngine::Physics::PhysicsWorld Physics;
+    std::vector<GameEngine::ECS::EntityHandle> Entities;
+};
+
+// The body of one entity of the equality test, made the same way in both worlds.
+struct EqualityBody
+{
+    GameEngine::Mathematics::WorldPosition Position;
+    GameEngine::Physics::MotionType Motion = GameEngine::Physics::MotionType::Dynamic;
+    GameEngine::Physics::Vector3 HalfExtents{0.5f, 0.5f, 0.5f};
+    bool StartAwake = true;
+};
+
+// Creates the body in `physics` with the entity as its user data, and the entity's components in `world`.
+static GameEngine::ECS::EntityHandle AddEqualityBody(GameEngine::ECS::World& world,
+                                                     GameEngine::Physics::PhysicsWorld& physics,
+                                                     const EqualityBody& made)
+{
+    using namespace GameEngine;
+    const ECS::EntityHandle e = world.CreateEntity();
+    Physics::BoxShapeDef box{};
+    box.halfExtents = made.HalfExtents;
+    Physics::BodySettings settings{};
+    settings.shape = physics.CreateShape(box);
+    settings.position = made.Position;
+    settings.motionType = made.Motion;
+    settings.layer = made.Motion == Physics::MotionType::Static ? Physics::Layers::Static : Physics::Layers::Dynamic;
+    settings.startAwake = made.StartAwake;
+    settings.userData = e.Bits();
+    Components::PhysicsBody body{};
+    body.motionType = made.Motion;
+    body.shape = settings.shape;
+    body.body = physics.CreateBody(settings);
+    body.initialized = true;
+    world.AddComponentImmediate(e, Components::Transform::FromTRS(made.Position, Mathematics::Quaternion::Identity(),
+                                                                  Mathematics::Vector3(1.0f, 1.0f, 1.0f)));
+    world.AddComponentImmediate(e, Components::WorldTransform{});
+    world.AddComponentImmediate(e, body);
+    return e;
+}
+
+// A contact event as the test compares it: the two entities and the state.
+static std::string DescribeContact(const GameEngine::Physics::ContactEvent& contact)
+{
+    return std::to_string(contact.userDataA) + "/" + std::to_string(contact.userDataB) + "/" +
+           std::to_string(static_cast<int>(contact.state));
+}
+
+// Over 600 fixed steps at frame lengths that give 0 to 3 steps a frame, the systems that read only the awake
+// bodies give the same backend poses, the same Transform and WorldTransform bytes and Versions, and the same
+// contact events as the rule that reads every body. The scene has a body that a contact wakes inside a step,
+// and bodies that go to sleep.
+TEST(Physics, TheStepAndTheWritebackGiveTheSameResultAsReadingEveryBody)
+{
+    using namespace GameEngine;
+    using namespace GameEngine::PhysicsECS;
+    using Mathematics::WorldPosition;
+
+    const Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    ScopedPhysicsWorldService svc(settings);
+    auto& pw = PhysicsWorldService::Get();
+    ReadEveryBodyReference reference(settings);
+    ECS::World world;
+
+    std::vector<EqualityBody> made;
+    made.push_back({WorldPosition{0.0, -0.5, 0.0}, Physics::MotionType::Static, {20.0f, 0.5f, 20.0f}, true});
+    // A sleeper on the ground that the first falling box lands on and wakes.
+    made.push_back({WorldPosition{0.0, 0.5, 0.0}, Physics::MotionType::Dynamic, {0.5f, 0.5f, 0.5f}, false});
+    made.push_back({WorldPosition{0.2, 4.0, 0.1}, Physics::MotionType::Dynamic, {0.5f, 0.5f, 0.5f}, true});
+    for (int i = 0; i < 4; ++i)
+        made.push_back({WorldPosition{3.0 + 0.1 * i, 1.0 + 1.5 * i, -2.0}, Physics::MotionType::Dynamic,
+                        {0.5f, 0.5f, 0.5f}, true});
+    for (int i = 0; i < 6; ++i)
+        made.push_back({WorldPosition{-6.0 + 2.0 * i, 0.5, 8.0}, Physics::MotionType::Static, {0.5f, 0.5f, 0.5f}, true});
+
+    std::vector<ECS::EntityHandle> entities;
+    for (const EqualityBody& body : made)
+    {
+        entities.push_back(AddEqualityBody(world, pw, body));
+        reference.Entities.push_back(AddEqualityBody(reference.World, reference.Physics, body));
+        ASSERT_EQ(entities.back(), reference.Entities.back()) << "both worlds must give the same user data";
+    }
+
+    std::vector<std::string> contacts;
+    std::vector<std::string> referenceContacts;
+    pw.AddContactListener([&contacts](const Physics::ContactEvent& c) { contacts.push_back(DescribeContact(c)); });
+    reference.Physics.AddContactListener(
+        [&referenceContacts](const Physics::ContactEvent& c) { referenceContacts.push_back(DescribeContact(c)); });
+
+    PhysicsStepSystem step;
+    PhysicsWritebackSystem writeback;
+    const float32 frameDeltas[] = {1.0f / 30.0f, 1.0f / 144.0f, 1.0f / 45.0f, 1.0f / 20.0f, 1.0f / 60.0f, 1.0f / 90.0f};
+    std::size_t frame = 0;
+    bool sleeperWoke = false;
+    while (world.GetSimulationClock().GetTick() < 600u)
+    {
+        const float32 frameDelta = frameDeltas[frame % std::size(frameDeltas)];
+        RunPhysicsFrame(world, step, writeback, frameDelta);
+        reference.RunFrame(frameDelta);
+        ++frame;
+        ASSERT_EQ(world.GetSimulationClock().GetTick(), reference.World.GetSimulationClock().GetTick());
+        for (std::size_t i = 0; i < entities.size(); ++i)
+        {
+            const auto* body = world.GetComponent<Components::PhysicsBody>(entities[i]);
+            const auto* referenceBody = reference.World.GetComponent<Components::PhysicsBody>(reference.Entities[i]);
+            const Physics::Transform pose = pw.GetBodyTransform(body->body);
+            const Physics::Transform referencePose = reference.Physics.GetBodyTransform(referenceBody->body);
+            ASSERT_EQ(std::memcmp(&pose.position, &referencePose.position, sizeof(pose.position)), 0)
+                << "frame " << frame << " body " << i;
+            ASSERT_EQ(std::memcmp(&pose.rotation, &referencePose.rotation, sizeof(pose.rotation)), 0)
+                << "frame " << frame << " body " << i;
+            ASSERT_EQ(std::memcmp(world.GetComponent<Components::Transform>(entities[i]),
+                                  reference.World.GetComponent<Components::Transform>(reference.Entities[i]),
+                                  Components::kTransformPoseBytes),
+                      0)
+                << "frame " << frame << " body " << i << ": Transform";
+            const auto* worldTransform = world.GetComponent<Components::WorldTransform>(entities[i]);
+            const auto* referenceWorldTransform =
+                reference.World.GetComponent<Components::WorldTransform>(reference.Entities[i]);
+            ASSERT_EQ(std::memcmp(worldTransform, referenceWorldTransform, Components::kTransformPoseBytes), 0)
+                << "frame " << frame << " body " << i << ": WorldTransform";
+            ASSERT_EQ(worldTransform->Version, referenceWorldTransform->Version)
+                << "frame " << frame << " body " << i << ": WorldTransform writes";
+        }
+        sleeperWoke = sleeperWoke || pw.GetBodyTransform(world.GetComponent<Components::PhysicsBody>(entities[1])->body)
+                                             .position.Y != made[1].Position.Y;
+    }
+    EXPECT_EQ(contacts, referenceContacts);
+    EXPECT_FALSE(contacts.empty());
+    EXPECT_TRUE(sleeperWoke) << "the falling box must wake the sleeper inside a step";
+    EXPECT_LT(AwakeBodyCount(pw), made.size() - 7u) << "some dynamic bodies must have gone to sleep";
+}
+
+// The Transform and WorldTransform bytes and the WorldTransform Version of each entity equal those of the
+// read-every-body reference. `label` names the moment in a failure.
+static void ExpectSamePosesAsReference(GameEngine::ECS::World& world,
+                                       const std::vector<GameEngine::ECS::EntityHandle>& entities,
+                                       ReadEveryBodyReference& reference, const std::string& label)
+{
+    using namespace GameEngine;
+    for (std::size_t i = 0; i < entities.size(); ++i)
+    {
+        const ECS::EntityHandle referenceEntity = reference.Entities[i];
+        EXPECT_EQ(std::memcmp(world.GetComponent<Components::Transform>(entities[i]),
+                              reference.World.GetComponent<Components::Transform>(referenceEntity),
+                              Components::kTransformPoseBytes),
+                  0)
+            << label << ", body " << i << ": Transform";
+        const auto* worldTransform = world.GetComponent<Components::WorldTransform>(entities[i]);
+        const auto* referenceWorldTransform = reference.World.GetComponent<Components::WorldTransform>(referenceEntity);
+        EXPECT_EQ(std::memcmp(worldTransform, referenceWorldTransform, Components::kTransformPoseBytes), 0)
+            << label << ", body " << i << ": WorldTransform";
+        EXPECT_EQ(worldTransform->Version, referenceWorldTransform->Version)
+            << label << ", body " << i << ": WorldTransform writes";
+    }
+}
+
+// Moves each body of `entities` and its twin in `reference` to x = `x` with SetBodyTransform, without waking it.
+static void MoveBodiesWithoutWaking(GameEngine::ECS::World& world, GameEngine::Physics::PhysicsWorld& physics,
+                                    const std::vector<GameEngine::ECS::EntityHandle>& entities,
+                                    ReadEveryBodyReference& reference, double x)
+{
+    using namespace GameEngine;
+    for (std::size_t i = 0; i < entities.size(); ++i)
+    {
+        Physics::Transform moved{};
+        moved.position = Mathematics::WorldPosition{x, 2.0 + static_cast<double>(i), 7.0};
+        physics.SetBodyTransform(world.GetComponent<Components::PhysicsBody>(entities[i])->body, moved,
+                                 Physics::ActivationMode::DontActivate);
+        reference.Physics.SetBodyTransform(
+            reference.World.GetComponent<Components::PhysicsBody>(reference.Entities[i])->body, moved,
+            Physics::ActivationMode::DontActivate);
+    }
+}
+
+// Native game code moves a static body and a sleeping dynamic body with PhysicsWorld::SetBodyTransform and does
+// not wake them: once before a frame's steps, and once between the steps and the writeback. Each frame draws
+// them as the read-every-body rule does, so the frame of each move draws the new pose.
+TEST(Physics, ABodyMovedWithoutWakingIsDrawnAtItsNewPoseInTheFrameOfTheMove)
+{
+    using namespace GameEngine;
+    using namespace GameEngine::PhysicsECS;
+    using Mathematics::WorldPosition;
+
+    const Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    ScopedPhysicsWorldService svc(settings);
+    auto& pw = PhysicsWorldService::Get();
+    ReadEveryBodyReference reference(settings);
+    ECS::World world;
+    std::vector<EqualityBody> made;
+    made.push_back({WorldPosition{0.0, 0.0, 0.0}, Physics::MotionType::Static, {0.5f, 0.5f, 0.5f}, true});
+    made.push_back({WorldPosition{5.0, 5.0, 0.0}, Physics::MotionType::Dynamic, {0.5f, 0.5f, 0.5f}, false});
+    std::vector<ECS::EntityHandle> entities;
+    for (const EqualityBody& body : made)
+    {
+        entities.push_back(AddEqualityBody(world, pw, body));
+        reference.Entities.push_back(AddEqualityBody(reference.World, reference.Physics, body));
+    }
+    PhysicsStepSystem step;
+    PhysicsWritebackSystem writeback;
+    constexpr float32 kFrameDelta = 1.0f / 45.0f;
+    for (int frame = 0; frame < 6; ++frame)
+    {
+        RunPhysicsFrame(world, step, writeback, kFrameDelta);
+        reference.RunFrame(kFrameDelta);
+    }
+
+    MoveBodiesWithoutWaking(world, pw, entities, reference, -3.0);
+    RunPhysicsFrame(world, step, writeback, kFrameDelta);
+    reference.RunFrame(kFrameDelta);
+    for (std::size_t i = 0; i < entities.size(); ++i)
+        EXPECT_EQ(world.GetComponent<Components::Transform>(entities[i])->GetPosition().X, -3.0)
+            << "body " << i << ": the frame of the move must draw the new pose";
+    ExpectSamePosesAsReference(world, entities, reference, "the frame of a move before the steps");
+
+    // The second move falls between the frame's steps and its writeback.
+    auto& clock = world.GetSimulationClock();
+    clock.Advance(kFrameDelta);
+    while (clock.BeginStep())
+        step.Update(world, static_cast<float32>(clock.GetFixedDeltaSeconds()));
+    reference.RunSteps(kFrameDelta);
+    MoveBodiesWithoutWaking(world, pw, entities, reference, 9.0);
+    writeback.Update(world, kFrameDelta);
+    reference.RunWriteback();
+    ExpectSamePosesAsReference(world, entities, reference, "the frame of a move after the steps");
+    for (int frame = 0; frame < 4; ++frame)
+    {
+        RunPhysicsFrame(world, step, writeback, kFrameDelta);
+        reference.RunFrame(kFrameDelta);
+        ExpectSamePosesAsReference(world, entities, reference, "frame " + std::to_string(frame) + " after the moves");
+    }
+    for (std::size_t i = 0; i < entities.size(); ++i)
+        EXPECT_EQ(world.GetComponent<Components::Transform>(entities[i])->GetPosition().X, 9.0) << "body " << i;
+}
+
+// A body that is awake and still, then moves in the one step that puts it to sleep, is written in that frame.
+// The move frame is swept over Jolt's sleep timer, so one of the frames puts the body to sleep in the step that
+// moves it.
+TEST(Physics, ABodyThatMovesInTheStepThatPutsItToSleepIsWritten)
+{
+    using namespace GameEngine;
+    using namespace GameEngine::PhysicsECS;
+    using Mathematics::WorldPosition;
+
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.gravity = Physics::Vector3(0.0f, 0.0f, 0.0f);
+    int framesThatSleptInTheMovingStep = 0;
+    for (int moveFrame = 20; moveFrame <= 45; ++moveFrame)
+    {
+        ScopedPhysicsWorldService svc(settings);
+        auto& pw = PhysicsWorldService::Get();
+        ReadEveryBodyReference reference(settings);
+        ECS::World world;
+        const EqualityBody made{WorldPosition{0.0, 5.0, 0.0}, Physics::MotionType::Dynamic, {0.5f, 0.5f, 0.5f}, true};
+        const ECS::EntityHandle e = AddEqualityBody(world, pw, made);
+        reference.Entities.push_back(AddEqualityBody(reference.World, reference.Physics, made));
+        PhysicsStepSystem step;
+        PhysicsWritebackSystem writeback;
+        const float32 fixed = static_cast<float32>(world.GetSimulationClock().GetFixedDeltaSeconds());
+        // Half a step first, so that every later frame of one step blends at alpha 0.5.
+        RunPhysicsFrame(world, step, writeback, 0.5f * fixed);
+        reference.RunFrame(0.5f * fixed);
+        bool same = true;
+        for (int frame = 1; frame <= moveFrame + 4 && same; ++frame)
+        {
+            if (frame == moveFrame)
+            {
+                const Physics::Vector3 creep(0.01f, 0.0f, 0.0f);
+                pw.SetLinearVelocity(world.GetComponent<Components::PhysicsBody>(e)->body, creep);
+                reference.Physics.SetLinearVelocity(
+                    reference.World.GetComponent<Components::PhysicsBody>(reference.Entities[0])->body, creep);
+            }
+            RunPhysicsFrame(world, step, writeback, fixed);
+            reference.RunFrame(fixed);
+            if (frame == moveFrame && AwakeBodyCount(pw) == 0)
+                ++framesThatSleptInTheMovingStep;
+            same = std::memcmp(world.GetComponent<Components::Transform>(e),
+                               reference.World.GetComponent<Components::Transform>(reference.Entities[0]),
+                               Components::kTransformPoseBytes) == 0;
+            EXPECT_TRUE(same) << "move frame " << moveFrame << ", frame " << frame;
+        }
+    }
+    EXPECT_GE(framesThatSleptInTheMovingStep, 1) << "no frame put the body to sleep in the step that moved it";
+}
+
+// A body that starts asleep is switched off, moved and switched on, as a pool of objects does. It is built
+// asleep at its new place, and its Transform holds that place, not a blend of the old place and the new one.
+TEST(Physics, ASleepingBodyBuiltAgainAtANewPlaceIsDrawnThere)
+{
+    using namespace GameEngine;
+    using namespace GameEngine::PhysicsECS;
+    using Mathematics::WorldPosition;
+
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedHeightFieldProvider noTerrain(nullptr);
+    auto& pw = PhysicsWorldService::Get();
+    ECS::World world;
+    RegisterPhysicsWorldHooks(world);
+    const ECS::EntityHandle e = CreateBoxBodyAt(world, Physics::MotionType::Dynamic, WorldPosition{0.0, 10.0, 0.0}, false);
+    PhysicsInitSystem init;
+    PhysicsStepSystem step;
+    PhysicsWritebackSystem writeback;
+    for (int frame = 0; frame < kInitSettleFrames; ++frame)
+        RunBuiltPhysicsFrame(world, init, step, writeback, 1.0f / 45.0f);
+    ASSERT_TRUE(world.GetComponent<Components::PhysicsBody>(e)->initialized);
+
+    world.SetEntityEnabledImmediate(e, false);
+    for (int frame = 0; frame < 2; ++frame)
+        RunBuiltPhysicsFrame(world, init, step, writeback, 1.0f / 45.0f);
+    const WorldPosition place{20.0, 10.0, 5.0};
+    world.GetComponentForWrite<Components::Transform>(e)->Position = place;
+    world.GetComponentForWrite<Components::WorldTransform>(e)->Position = place;
+    world.SetEntityEnabledImmediate(e, true);
+    for (int frame = 0; frame < 6; ++frame)
+        RunBuiltPhysicsFrame(world, init, step, writeback, 1.0f / 45.0f);
+
+    const auto* body = world.GetComponent<Components::PhysicsBody>(e);
+    ASSERT_TRUE(body->initialized) << "the body was not built again";
+    EXPECT_EQ(AwakeBodyCount(pw), 0u) << "the body must be built asleep";
+    const Physics::Transform pose = pw.GetBodyTransform(body->body);
+    EXPECT_EQ(pose.position.X, place.X) << "the body is not at its new place";
+    EXPECT_EQ(world.GetComponent<Components::Transform>(e)->GetPosition().X, pose.position.X)
+        << "the Transform blends the old place with the new one";
+}
+
 // A body with no collider is not work again until a collider is added: the frames beside it allocate nothing, and the frame after the collider
 // arrives builds it.
 TEST(Physics, InitSystemSkipsABodyWithNoColliderUntilOneIsAdded)
@@ -2881,6 +4848,7 @@ TEST(Physics, InitSystemBuildsABodyOnTheFrameAfterItsRefusedShapeIsFixed)
 {
     using namespace GameEngine;
     using namespace GameEngine::PhysicsECS;
+    using GameEngine::Components::BoxColliderShape;
     using GameEngine::Components::PhysicsBody;
     using GameEngine::Components::SphereColliderShape;
 
@@ -2890,8 +4858,8 @@ TEST(Physics, InitSystemBuildsABodyOnTheFrameAfterItsRefusedShapeIsFixed)
 
     ECS::World world;
     RegisterPhysicsWorldHooks(world);
-    world.AddComponentImmediate(CreateBodyWithCollider(world, Physics::MotionType::Dynamic),
-                                SphereColliderShape{});
+    // A box, so that the built body and the refused one are not in one chunk.
+    world.AddComponentImmediate(CreateBodyWithCollider(world, Physics::MotionType::Dynamic), BoxColliderShape{});
     const ECS::EntityHandle refused = CreateBodyWithCollider(world, Physics::MotionType::Dynamic);
     world.AddComponentImmediate(refused, SphereColliderShape{0.0f});
 
@@ -2900,6 +4868,8 @@ TEST(Physics, InitSystemBuildsABodyOnTheFrameAfterItsRefusedShapeIsFixed)
         RunPhysicsInitFrame(world, init);
     ASSERT_EQ(pw.GetBodyCount(), 1u);
     ASSERT_FALSE(world.GetComponent<PhysicsBody>(refused)->initialized);
+    EXPECT_EQ(PhysicsWorldService::GetLastReadCounts().InitBodiesChecked, 1u)
+        << "a frame that tries the refused body again reads its chunk only";
 
     world.GetComponentForWrite<SphereColliderShape>(refused)->radius = 0.5f;
     RunPhysicsInitFrame(world, init);
@@ -2907,13 +4877,14 @@ TEST(Physics, InitSystemBuildsABodyOnTheFrameAfterItsRefusedShapeIsFixed)
     EXPECT_TRUE(pw.IsBodyValid(world.GetComponent<PhysicsBody>(refused)->body));
 }
 
-// Writes a uniform scale into the body's world matrix, as the transform system would.
+// Writes a uniform scale into the body's world matrix and marks the pose resolved, as the transform system would.
 static void SetUniformWorldScale(GameEngine::ECS::World& world, GameEngine::ECS::EntityHandle e, GameEngine::float32 scale)
 {
     GameEngine::Components::WorldTransform* wt = world.GetComponentForWrite<GameEngine::Components::WorldTransform>(e);
     wt->Basis[0][0] = scale;
     wt->Basis[1][1] = scale;
     wt->Basis[2][2] = scale;
+    ++wt->Version;
 }
 
 // A body the backend refuses for its scale (0) is built on the frame after the scale is fixed
@@ -2949,6 +4920,42 @@ TEST(Physics, InitSystemBuildsABodyOnTheFrameAfterItsRefusedScaleIsFixed)
     RunPhysicsInitFrame(world, init);
     EXPECT_TRUE(world.GetComponent<PhysicsBody>(flat)->initialized);
     EXPECT_TRUE(pw.IsBodyValid(world.GetComponent<PhysicsBody>(flat)->body));
+}
+
+// A WorldTransform of version 0 beside a Transform has no pose yet. With no Transform, the WorldTransform is the pose.
+TEST(Physics, InitSystemPlacesABodyByTheComponentThatHoldsItsPose)
+{
+    using namespace GameEngine;
+    using GameEngine::Components::PhysicsBody;
+
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedHeightFieldProvider noTerrain(nullptr);
+    ECS::World world;
+    const ECS::EntityHandle unresolved = CreateBodyWithCollider(world, Physics::MotionType::Static);
+    world.AddComponentImmediate(unresolved, Components::SphereColliderShape{});
+    world.GetComponentForWrite<Components::Transform>(unresolved)->Position.X = 5.0;
+    *world.GetComponentForWrite<Components::WorldTransform>(unresolved) = {};
+
+    const ECS::EntityHandle withoutTransform = world.CreateEntity();
+    Components::WorldTransform pose{};
+    pose.Position.X = 7.0;
+    world.AddComponentImmediate(withoutTransform, pose);
+    PhysicsBody body{};
+    body.motionType = Physics::MotionType::Static;
+    world.AddComponentImmediate(withoutTransform, body);
+    const ECS::EntityHandle collider = world.CreateEntity();
+    world.AddComponentImmediate(collider, Components::PhysicsCollider{});
+    world.AddComponentImmediate(collider, Components::SphereColliderShape{});
+    world.AddComponentImmediate(collider, Components::PhysicsColliderOwner{withoutTransform});
+    ASSERT_FALSE(world.HasComponent<Components::Transform>(withoutTransform));
+
+    PhysicsECS::PhysicsInitSystem init;
+    RunPhysicsInitFrame(world, init);
+    const auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    const auto positionOf = [&](ECS::EntityHandle entity)
+    { return physics.GetBodyTransform(world.GetComponent<PhysicsBody>(entity)->body).position.X; };
+    EXPECT_NEAR(positionOf(unresolved), 5.0, 1.0e-4);
+    EXPECT_NEAR(positionOf(withoutTransform), 7.0, 1.0e-4);
 }
 
 // A body with no collider is built on the frame after an existing collider's owner is pointed
@@ -2988,6 +4995,252 @@ TEST(Physics, InitSystemBuildsABodyOnTheFrameAfterAColliderIsRetargetedToIt)
     RunPhysicsInitFrame(world, init);
     EXPECT_TRUE(world.GetComponent<PhysicsBody>(bare)->initialized);
     EXPECT_TRUE(pw.IsBodyValid(world.GetComponent<PhysicsBody>(bare)->body));
+}
+
+// The chunks, and their rows, that a Changed<PhysicsBody> reader visits with the gate `version`.
+struct ChangedBodyChunks
+{
+    GameEngine::uint32 Chunks = 0;
+    GameEngine::uint32 Rows = 0;
+};
+
+static ChangedBodyChunks CountChangedBodyChunks(GameEngine::ECS::World& world, GameEngine::uint64 version)
+{
+    using GameEngine::Components::PhysicsBody;
+
+    ChangedBodyChunks changed;
+    auto bodies = world.Query<GameEngine::ECS::Read<PhysicsBody>>();
+    bodies.Changed<PhysicsBody>(GameEngine::ECS::ChangeGate{version});
+    bodies.BatchEach([&changed](const PhysicsBody*, std::size_t count) {
+        ++changed.Chunks;
+        changed.Rows += static_cast<GameEngine::uint32>(count);
+    });
+    return changed;
+}
+
+// A static body at `position` with the simple collider shape `kind`: 0 sphere, 1 box, 2 capsule, 3 plane.
+static void CreateStaticBodyOfShape(GameEngine::ECS::World& world, const GameEngine::Mathematics::WorldPosition& position,
+                                    int kind)
+{
+    using namespace GameEngine::Components;
+
+    const GameEngine::ECS::EntityHandle e = CreateBodyWithCollider(world, GameEngine::Physics::MotionType::Static);
+    world.GetComponentForWrite<GameEngine::Components::Transform>(e)->Position = position;
+    world.GetComponentForWrite<WorldTransform>(e)->Position = position;
+    switch (kind)
+    {
+    case 0: world.AddComponentImmediate(e, SphereColliderShape{}); break;
+    case 1: world.AddComponentImmediate(e, BoxColliderShape{}); break;
+    case 2: world.AddComponentImmediate(e, CapsuleColliderShape{}); break;
+    default:
+        PlaneColliderShape plane{};
+        plane.halfExtent = 1.0f;
+        world.AddComponentImmediate(e, plane);
+        break;
+    }
+}
+
+// One new body beside 10,000 built ones of every simple shape. The pass that builds it, in a frame or in a step, copies
+// its collider only, reads and marks its chunk only, and makes a bounded count of heap requests.
+TEST(Physics, ANewBodyBesideManyBuiltOnesCostsTheInitSystemOnlyItsOwnColliders)
+{
+    using namespace GameEngine;
+    using namespace GameEngine::PhysicsECS;
+    using GameEngine::Components::PhysicsBody;
+    using Mathematics::WorldPosition;
+
+    constexpr int kBuilt = 10000;
+    constexpr int kRowLength = 100;
+    // The vectors of one gather and the backend's own requests for one shape and one body.
+    constexpr std::uint64_t kMaxBuildAllocations = 16;
+
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.maxBodies = kBuilt + 8;
+    ScopedPhysicsWorldService svc(settings);
+    ScopedHeightFieldProvider noTerrain(nullptr);
+    auto& pw = PhysicsWorldService::Get();
+
+    ECS::World world;
+    RegisterPhysicsWorldHooks(world);
+    for (int i = 0; i < kBuilt; ++i)
+        CreateStaticBodyOfShape(world, WorldPosition{4.0 * (i % kRowLength), 0.0, 4.0 * (i / kRowLength)}, i % 4);
+
+    PhysicsInitSystem init;
+    PhysicsStepSystem step;
+    PhysicsWritebackSystem writeback;
+    for (const bool inStep : {false, true})
+    {
+        SCOPED_TRACE(inStep ? "built in a step" : "built in a frame");
+        for (int frame = 0; frame < kInitSettleFrames; ++frame)
+            RunBuiltPhysicsFrame(world, init, step, writeback, 1.0f / 30.0f);
+        ASSERT_EQ(PhysicsWorldService::GetLastReadCounts().InitBodiesChecked, 0u);
+
+        const ECS::EntityHandle added =
+            CreateBoxBodyAt(world, Physics::MotionType::Static, WorldPosition{inStep ? -8.0 : -4.0, 0.0, 0.0}, true);
+        const uint64 gate = world.GetGlobalSystemVersion();
+        std::uint64_t allocations = 0;
+        {
+            const Memory::AllocationCountScope probe(Memory::CountWindow::ThisThread);
+            if (inStep)
+                step.Update(world, 1.0f / 60.0f);
+            else
+                init.Update(world, 1.0f / 60.0f);
+            allocations = probe.Count();
+        }
+
+        EXPECT_TRUE(pw.IsBodyValid(world.GetComponent<PhysicsBody>(added)->body));
+        const PhysicsReadCounts reads = PhysicsWorldService::GetLastReadCounts();
+        const ChangedBodyChunks changed = CountChangedBodyChunks(world, gate);
+        Logger::Log::Info("[Alloc] One new body beside {} built ones, {}: {} heap requests", kBuilt,
+                          inStep ? "in a step" : "in a frame", allocations);
+        EXPECT_EQ(reads.InitCollidersGathered, 1u) << "a collider of a built body was copied";
+        EXPECT_EQ(changed.Chunks, 1u) << "a chunk with no new body was marked changed";
+        EXPECT_EQ(reads.InitBodiesChecked, changed.Rows) << "a body outside the new body's chunk was read";
+        if (Memory::Testing::kEngineAllocationsCounted)
+            EXPECT_LE(allocations, kMaxBuildAllocations);
+    }
+}
+
+// A body with no collider is not marked changed when the init system builds other bodies, and it stays known while a
+// body beside it is rebuilt with no structural change: a collider that an owner edit then gives it builds it.
+TEST(Physics, InitSystemKeepsABodyWithNoColliderWhileItBuildsOthers)
+{
+    using namespace GameEngine;
+    using namespace GameEngine::PhysicsECS;
+    using GameEngine::Components::PhysicsBody;
+    using GameEngine::Components::PhysicsColliderOwner;
+    using GameEngine::Components::SphereColliderShape;
+    using GameEngine::TestUtils::RowsChangedSince;
+
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedHeightFieldProvider noTerrain(nullptr);
+    auto& pw = PhysicsWorldService::Get();
+
+    ECS::World world;
+    RegisterPhysicsWorldHooks(world);
+    const ECS::EntityHandle bare = world.CreateEntity();
+    world.AddComponentImmediate(bare, GameEngine::Components::Transform{});
+    world.AddComponentImmediate(bare, GameEngine::Components::WorldTransform{});
+    world.AddComponentImmediate(bare, PhysicsBody{});
+    // Its owner names no body, so it belongs to its own entity, which has no PhysicsBody.
+    const ECS::EntityHandle collider = world.CreateEntity();
+    world.AddComponentImmediate(collider, GameEngine::Components::Transform{});
+    world.AddComponentImmediate(collider, GameEngine::Components::PhysicsCollider{});
+    world.AddComponentImmediate(collider, SphereColliderShape{});
+    world.AddComponentImmediate(collider, PhysicsColliderOwner{});
+    const ECS::EntityHandle first = CreateBodyWithCollider(world, Physics::MotionType::Dynamic);
+    world.AddComponentImmediate(first, SphereColliderShape{});
+
+    PhysicsInitSystem init;
+    for (int frame = 0; frame < kInitSettleFrames; ++frame)
+        RunPhysicsInitFrame(world, init);
+    ASSERT_EQ(pw.GetBodyCount(), 1u);
+
+    const ECS::EntityHandle second = CreateBodyWithCollider(world, Physics::MotionType::Dynamic);
+    world.AddComponentImmediate(second, SphereColliderShape{});
+    const uint64 gate = world.GetGlobalSystemVersion();
+    RunPhysicsInitFrame(world, init);
+    ASSERT_EQ(pw.GetBodyCount(), 2u);
+    EXPECT_EQ(RowsChangedSince<PhysicsBody>(world, gate), (std::vector<ECS::EntityHandle>{first, second}))
+        << "the body with no collider was marked changed";
+
+    world.GetComponentForWrite<PhysicsBody>(first)->initialized = false;
+    RunPhysicsInitFrame(world, init);
+    ASSERT_TRUE(world.GetComponent<PhysicsBody>(first)->initialized);
+
+    world.GetComponentForWrite<PhysicsColliderOwner>(collider)->body = bare;
+    RunPhysicsInitFrame(world, init);
+    EXPECT_TRUE(pw.IsBodyValid(world.GetComponent<PhysicsBody>(bare)->body)) << "the init system lost the body";
+}
+
+// True when a ray down at (x, z) meets a body on the collision layer `layer`.
+static bool RayDownHitsLayer(double x, double z, GameEngine::Physics::CollisionLayer layer)
+{
+    GameEngine::Physics::RayCastQuery query{};
+    query.origin = {x, 10.0, z};
+    query.direction = GameEngine::Physics::Vector3(0.0f, -1.0f, 0.0f);
+    query.filter.layerMask = 1u << layer;
+    GameEngine::Physics::RayCastResult hit{};
+    return GameEngine::PhysicsECS::PhysicsWorldService::Get().RayCast(query, hit);
+}
+
+// A compound takes its colliders in gather order, spheres before boxes and each kind in row order, also when it is
+// built with another compound and beside bodies that keep theirs: the first collider gives the layer, and those past
+// kMaxChildShapes are left out.
+TEST(Physics, ACompoundBesideBuiltBodiesTakesItsCollidersInGatherOrder)
+{
+    using namespace GameEngine;
+    using namespace GameEngine::PhysicsECS;
+    using GameEngine::Components::BoxColliderShape;
+    using GameEngine::Components::PhysicsBody;
+    using GameEngine::Components::PhysicsCollider;
+    using GameEngine::Components::PhysicsColliderOwner;
+    using GameEngine::Components::SphereColliderShape;
+    using GameEngine::Components::Transform;
+    using Mathematics::WorldPosition;
+
+    // The colliders of the two compounds alternate, and there are more than a short insertion sort takes, so a sort
+    // that is not stable moves them.
+    constexpr int kCompounds = 2;
+    constexpr int kBoxes = 40;
+    constexpr int kBoxesKept = PhysicsBody::kMaxChildShapes - 1;
+    constexpr double kSpacing = 2.0;
+    constexpr double kCompoundSpacing = 20.0;
+    constexpr Physics::CollisionLayer kSphereLayer = Physics::Layers::UserStart;
+
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedHeightFieldProvider noTerrain(nullptr);
+
+    ECS::World world;
+    RegisterPhysicsWorldHooks(world);
+    for (int i = 0; i < 4; ++i)
+        CreateBoxBodyAt(world, Physics::MotionType::Static, WorldPosition{kSpacing * i, 0.0, -kCompoundSpacing}, true);
+    PhysicsInitSystem init;
+    for (int frame = 0; frame < kInitSettleFrames; ++frame)
+        RunPhysicsInitFrame(world, init);
+
+    std::vector<ECS::EntityHandle> compounds;
+    for (int c = 0; c < kCompounds; ++c)
+    {
+        compounds.push_back(world.CreateEntity());
+        world.AddComponentImmediate(compounds[c], Transform{});
+        world.AddComponentImmediate(compounds[c], GameEngine::Components::WorldTransform{});
+        PhysicsBody body{};
+        body.motionType = Physics::MotionType::Static;
+        world.AddComponentImmediate(compounds[c], body);
+    }
+    for (int i = 0; i < (kBoxes + 1) * kCompounds; ++i)
+    {
+        // The boxes come first in the world, so the order of the entities is not the order of the gather.
+        const int compound = i % kCompounds;
+        const int box = i / kCompounds;
+        const bool isSphere = box == kBoxes;
+        Transform local{};
+        local.Position = WorldPosition{isSphere ? -kSpacing : kSpacing * box, 0.0, kCompoundSpacing * compound};
+        PhysicsCollider settings{};
+        settings.layer = isSphere ? kSphereLayer : Physics::Layers::Static;
+        const ECS::EntityHandle collider = world.CreateEntity();
+        world.AddComponentImmediate(collider, local);
+        world.AddComponentImmediate(collider, settings);
+        world.AddComponentImmediate(collider, PhysicsColliderOwner{compounds[compound]});
+        if (isSphere)
+            world.AddComponentImmediate(collider, SphereColliderShape{});
+        else
+            world.AddComponentImmediate(collider, BoxColliderShape{});
+    }
+    RunPhysicsInitFrame(world, init);
+
+    EXPECT_EQ(PhysicsWorldService::GetLastReadCounts().InitCollidersGathered,
+              static_cast<uint32>((kBoxes + 1) * kCompounds));
+    for (int c = 0; c < kCompounds; ++c)
+    {
+        SCOPED_TRACE(c);
+        const double z = kCompoundSpacing * c;
+        ASSERT_EQ(world.GetComponent<PhysicsBody>(compounds[c])->childShapeCount, PhysicsBody::kMaxChildShapes);
+        EXPECT_TRUE(RayDownHitsLayer(-kSpacing, z, kSphereLayer)) << "the sphere must be a child and give the layer";
+        for (int i = 0; i < kBoxes; ++i)
+            EXPECT_EQ(RayDownHitsLayer(kSpacing * i, z, kSphereLayer), i < kBoxesKept) << "box " << i;
+    }
 }
 
 // A terrain edit made while the collider is disabled reaches the body when the collider is enabled
@@ -4732,16 +6985,13 @@ TEST(Physics, ABoxAtRestStaysOnTheGroundAfterAnInPlaceDigUnderItOn128Samples)
     EXPECT_NEAR(dig.AfterDigAboveGround, 0.5, 0.05) << "the box fell through the ground after the in-place dig";
 }
 
-// A single (untiled) terrain's collider is queued with its shape in one flush; the shape's
-// required PhysicsCollider default must not replace the provisioned one.
-TEST(Physics, PlanarTerrainColliderKeepsTheStaticLayer)
+namespace
+{
+// A single (untiled) terrain of 64 x 64 m, flat at the height 0.
+GameEngine::ECS::EntityHandle CreateFlatPlanarTerrain(GameEngine::ECS::World& world)
 {
     using namespace GameEngine;
-    using GameEngine::Components::PhysicsCollider;
     namespace TE = GameEngine::TerrainECS;
-
-    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
-    ScopedTerrainService terrainService;
 
     Terrain::TerrainConfig config{};
     config.HeightmapWidth = config.HeightmapHeight = 33;
@@ -4749,10 +6999,11 @@ TEST(Physics, PlanarTerrainColliderKeepsTheStaticLayer)
     config.HeightScale = 16.0f;
     config.LODLevels = 2;
     const TE::TerrainHandle data = TE::TerrainService::Get().CreateTerrain(config);
-    ASSERT_NE(TE::TerrainService::Get().GetTerrainData(data), nullptr);
-    TE::TerrainService::Get().GetTerrainData(data)->MarkFullDirty();
+    TE::TerrainData* terrainData = TE::TerrainService::Get().GetTerrainData(data);
+    EXPECT_NE(terrainData, nullptr);
+    if (terrainData)
+        terrainData->MarkFullDirty();
 
-    ECS::World world;
     const ECS::EntityHandle entity = world.CreateEntity();
     Components::Terrain tc{};
     tc.SizeX = tc.SizeZ = 64.0f;
@@ -4761,14 +7012,62 @@ TEST(Physics, PlanarTerrainColliderKeepsTheStaticLayer)
     tc.TerrainDataGeneration = data.Generation;
     world.AddComponentImmediate<Components::Terrain>(entity, tc);
     world.AddComponentImmediate<Components::WorldTransform>(entity, Components::WorldTransform{});
+    return entity;
+}
+} // namespace
 
-    TE::TerrainPhysicsSystem terrainPhysics;
+// A single (untiled) terrain's collider is queued with its shape in one flush; the shape's
+// required PhysicsCollider default must not replace the provisioned one.
+TEST(Physics, PlanarTerrainColliderKeepsTheStaticLayer)
+{
+    using namespace GameEngine;
+    using GameEngine::Components::PhysicsCollider;
+
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+    ECS::World world;
+    const ECS::EntityHandle entity = CreateFlatPlanarTerrain(world);
+
+    TerrainECS::TerrainPhysicsSystem terrainPhysics;
     terrainPhysics.Update(world, 1.0f / 60.0f);
     world.ProcessCommands();
 
     const auto* collider = world.GetComponent<PhysicsCollider>(entity);
     ASSERT_NE(collider, nullptr);
     EXPECT_EQ(collider->layer, Physics::Layers::Static);
+}
+
+TEST(Physics, ABoxAsleepOnATerrainFallsWhenTheTerrainLosesItsData)
+{
+    using namespace GameEngine;
+    constexpr float32 kDt = 1.0f / 60.0f;
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+    ECS::World world;
+    const ECS::EntityHandle entity = CreateFlatPlanarTerrain(world);
+    Physics::PhysicsWorld& pw = PhysicsECS::PhysicsWorldService::Get();
+    TerrainECS::TerrainPhysicsSystem terrainPhysics;
+    PhysicsECS::PhysicsInitSystem init;
+    const auto frame = [&]
+    {
+        terrainPhysics.Update(world, kDt);
+        world.ProcessCommands();
+        init.Update(world, kDt);
+        pw.Step(kDt);
+    };
+    frame();
+    const auto* body = world.GetComponent<Components::PhysicsBody>(entity);
+    ASSERT_TRUE(body && body->initialized) << "the terrain must have its body";
+    const Physics::BodyHandle box = CreateRestingBox(pw, 3.0f, 0.0f, 5.0f);
+    frame();
+    ASSERT_NEAR(pw.GetBodyTransform(box).position.Y, 0.5, 0.01) << "the box must sleep on the ground";
+
+    auto* terrain = world.GetComponentForWrite<Components::Terrain>(entity);
+    terrain->TerrainDataHandle = 0;
+    terrain->TerrainDataGeneration = 0;
+    for (int i = 0; i < 60; ++i)
+        frame();
+    EXPECT_LT(pw.GetBodyTransform(box).position.Y, -3.0) << "the box stayed in the air where the ground was";
 }
 
 // ---- Paged terrain colliders: one body per finest page inside a CPU window (design page-streaming D3) ----
@@ -4832,10 +7131,10 @@ public:
     }
 
     void Frame(GameEngine::ECS::World& world, PagedTE::TerrainPhysicsSystem& system,
-               const GameEngine::Mathematics::Vector3& camera)
+               const GameEngine::Mathematics::Vector3& camera, GameEngine::float32 seconds = 1.0f / 60.0f)
     {
         StreamPages(world, camera);
-        system.Update(world, 1.0f / 60.0f);
+        system.Update(world, seconds);
         world.ProcessCommands();
     }
 
@@ -4864,27 +7163,10 @@ public:
         return false;
     }
 
-    // True when the CPU window has pages and the level-0 heights of each are on the CPU (sampled at
-    // the page's centre).
+    // True when the CPU window has pages and the level-0 heights of each are on the CPU.
     bool WindowIsOnTheCpu() const
     {
-        using namespace GameEngine;
-        constexpr float32 kPageMeters = static_cast<float32>(PageStreaming::kPageOwnedSamples);
-        PagedTE::TerrainService& service = PagedTE::TerrainService::Get();
-        const PagedTE::SurfaceHeightQuery query = service.SurfaceQuery(Paged.Component, Components::WorldTransform{});
-        const std::span<const PageStreaming::PageAddress> window = service.FinestWindowPages(Paged.Component);
-        if (window.empty())
-            return false;
-        for (const PageStreaming::PageAddress& page : window)
-        {
-            const Mathematics::Vector3 centre = At((static_cast<float32>(page.X) + 0.5f) * kPageMeters,
-                                                   (static_cast<float32>(page.Z) + 0.5f) * kPageMeters);
-            PagedTE::SurfaceHeightSample sample;
-            if (!query.SampleHeight(Mathematics::WorldPosition::FromVector3(centre),
-                                    PagedTE::SurfaceHeightPolicy::RequireFinest, sample))
-                return false;
-        }
-        return true;
+        return PagedTE::Test::CpuWindowIsFinest(PagedTE::TerrainService::Get(), Paged);
     }
 
     static PagedTE::PageLevelView View()
@@ -5210,6 +7492,8 @@ void ExpectACharacterFarFromTheCameraStandsOnTheStreamedGround(GameEngine::Physi
     PhysicsECS::PhysicsInitSystem init;
     init.Update(world, 1.0f / 60.0f);
     world.ProcessCommands();
+    // The next frame of the terrain finds the bodies, so no ground is pending under the fall.
+    terrain.Frame(world, terrainPhysics, terrain.At(300.0f, 300.0f));
 
     // The character starts 3 m above the ground the terrain's query answers there; the pinned levels
     // answer where no finest page is on the CPU.
@@ -5255,6 +7539,155 @@ TEST(Physics, ADynamicMotorCharacterFarFromTheCameraStandsOnTheStreamedGround)
     ExpectACharacterFarFromTheCameraStandsOnTheStreamedGround(GameEngine::Physics::CharacterMotor::Dynamic);
 }
 
+namespace
+{
+// A height function that gives no heights for the finest pages, whose rows resolve every wavelength.
+bool NoFinestHeights(float, std::span<const float>, float minResolvedWavelength, std::span<float> outNormalized)
+{
+    std::fill(outNormalized.begin(), outNormalized.end(), 0.0f);
+    return minResolvedWavelength > 0.0f;
+}
+
+// A paged terrain, looked at from over its first page, with frames that take the time that the caller names.
+class FirstPageWait
+{
+public:
+    explicit FirstPageWait(GameEngine::ECS::World& world)
+        : Terrain(world, 512.0f, 256.0f), m_World(world), m_Camera(Terrain.At(60.0f, 60.0f))
+    {
+    }
+
+    // One frame of `seconds`. True when the ground of the page is pending after it.
+    bool RunFrame(GameEngine::float32 seconds)
+    {
+        Terrain.Frame(m_World, m_TerrainPhysics, m_Camera, seconds);
+        return GameEngine::PhysicsECS::FindPendingGround(
+                   m_World, GameEngine::Mathematics::WorldPosition::FromVector3(m_Camera)) != nullptr;
+    }
+
+    // Frames that take no time while the ground is pending and `isDone` is false.
+    template <class IsDone>
+    void RunWhilePending(const IsDone& isDone)
+    {
+        for (int frame = 0; frame < 5000 && RunFrame(0.0f) && !isDone(); ++frame)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    GameEngine::PageStreaming::PageLoadProgress Load() const
+    {
+        return PagedTE::TerrainService::Get().FinestPageLoadProgress(Terrain.Paged.Tiled,
+                                                                     GameEngine::PageStreaming::PageAddress{0, 0, 0, 0});
+    }
+
+    PagedColliderTerrain Terrain;
+
+private:
+    GameEngine::ECS::World& m_World;
+    GameEngine::Mathematics::Vector3 m_Camera;
+    PagedTE::TerrainPhysicsSystem m_TerrainPhysics;
+};
+
+// Flat height pages in a file, cooked for a terrain and then cut so that each read of them fails.
+class CutPageFile
+{
+public:
+    explicit CutPageFile(PagedColliderTerrain& terrain)
+        : m_Folder(GameEngine::TestUtils::MakeUniqueTempDirectory("cut-pages"))
+    {
+        using namespace GameEngine;
+        const PagedTE::PageRequestTerrain& shape = terrain.Paged.Request.Shape;
+        const std::filesystem::path heights = m_Folder.Path() / "flat.r32";
+        const std::vector<float32> flat(static_cast<size_t>(shape.SamplesX) * shape.SamplesZ, 0.0f);
+        std::ofstream(heights, std::ios::binary)
+            .write(reinterpret_cast<const char*>(flat.data()),
+                   static_cast<std::streamsize>(flat.size() * sizeof(float32)));
+        const PageStreaming::HeightStoreCache cache(m_Folder.Path() / "TerrainPages");
+        const PageStreaming::HeightStoreCache::Result store =
+            cache.Ensure(GUID::Generate(), heights, shape.SamplesX, shape.SamplesZ, nullptr, nullptr);
+        EXPECT_EQ(store.Error, "");
+        m_File = store.Store;
+        auto reader = std::make_shared<PageStreaming::PageStoreReader>();
+        EXPECT_EQ(reader->Open(m_File, PageStreaming::PageFieldKind::Height), "");
+        terrain.Paged.Request.Source = PageStreaming::PageSource{reader, nullptr};
+        std::ifstream in(m_File, std::ios::binary);
+        m_Bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        in.close();
+        std::filesystem::resize_file(m_File, 64);
+    }
+
+    void MakeWhole() const
+    {
+        std::ofstream(m_File, std::ios::binary | std::ios::trunc)
+            .write(m_Bytes.data(), static_cast<std::streamsize>(m_Bytes.size()));
+    }
+
+private:
+    GameEngine::TestUtils::ScopedTempDir m_Folder;
+    std::filesystem::path m_File;
+    std::vector<char> m_Bytes;
+};
+} // namespace
+
+// A page that its source does not have ends the wait: nothing tries it again.
+TEST(Physics, AnAbsentPageIsNoPendingGround)
+{
+    using namespace GameEngine;
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+    ECS::World world;
+    FirstPageWait wait(world);
+    PageStreaming::PageSource& source = wait.Terrain.Paged.Request.Source;
+    PageStreaming::GeneratedHeightLattice lattice = source.Generated->Lattice();
+    lattice.Source = PageStreaming::GeneratedHeightSource::Function;
+    lattice.FunctionRow = NoFinestHeights;
+    lattice.FunctionIdentity = 1;
+    source.Generated = std::make_shared<const PageStreaming::GeneratedHeightPageProvider>(lattice);
+    ASSERT_TRUE(wait.RunFrame(0.0f)) << "the premise: the page is waited for";
+    wait.RunWhilePending([] { return false; });
+    EXPECT_FALSE(wait.RunFrame(0.0f));
+    EXPECT_EQ(wait.Load().State, PageStreaming::PageLoadState::Absent);
+}
+
+// A file that cannot be read for a moment, as one that is written again: the ground is pending until its collider.
+TEST(Physics, APageWhoseReadsFailIsPendingGroundUntilItsFileIsWhole)
+{
+    using namespace GameEngine;
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+    ECS::World world;
+    FirstPageWait wait(world);
+    const CutPageFile file(wait.Terrain);
+    ASSERT_TRUE(wait.RunFrame(0.0f));
+    wait.RunWhilePending([&] { return wait.Load().FailedLoads >= 5u; });
+    EXPECT_GE(wait.Load().FailedLoads, 5u) << "the wait ended before";
+
+    file.MakeWhole();
+    wait.RunWhilePending([&] { return PagedColliderTerrain::CountPageColliders(world) != 0; });
+    EXPECT_NE(PagedColliderTerrain::CountPageColliders(world), 0) << "the wait ended before";
+}
+
+// The stream tries the page for ever. What waits for it does not: 10 s after the first failed read it goes on.
+TEST(Physics, APageWhoseReadsFailIsNoPendingGroundAfterTenSeconds)
+{
+    using namespace GameEngine;
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+    ECS::World world;
+    FirstPageWait wait(world);
+    const CutPageFile file(wait.Terrain);
+    ASSERT_TRUE(wait.RunFrame(0.0f));
+    wait.RunWhilePending([&] { return wait.Load().FailedLoads != 0u; });
+    ASSERT_NE(wait.Load().FailedLoads, 0u);
+
+    constexpr float32 kFrameSeconds = 0.1f;
+    for (int frame = 0; frame < 95; ++frame)
+        ASSERT_TRUE(wait.RunFrame(kFrameSeconds)) << "frame " << frame;
+    for (int frame = 0; frame < 10; ++frame)
+        wait.RunFrame(kFrameSeconds);
+    EXPECT_FALSE(wait.RunFrame(kFrameSeconds));
+    EXPECT_EQ(wait.Load().State, PageStreaming::PageLoadState::UnderWay);
+}
+
 // A new height source restarts the terrain's page stream: every physics step of the restart has ground
 // under a probe in the camera's window, the probe meets the new surface once its pages arrive, and no
 // collider of the old stream outlives the hand-over. Each frame runs in the engine's order: the terrain
@@ -5284,6 +7717,7 @@ TEST(Physics, AFlatSourceRestartKeepsGroundUnderAProbeAtEveryPhysicsStep)
     request.Source.Generated = std::make_shared<const PageStreaming::GeneratedHeightPageProvider>(lattice);
     request.SourceIdentity = 2;
     int stepsWithoutGround = 0;
+    int stepsWithPendingGround = 0;
     bool onNewSurface = false;
     for (int frame = 0; frame < 2000 && !onNewSurface; ++frame)
     {
@@ -5292,6 +7726,8 @@ TEST(Physics, AFlatSourceRestartKeepsGroundUnderAProbeAtEveryPhysicsStep)
         float32 y = 0.0f;
         const bool met = GroundUnder(camera.x, camera.z, y);
         stepsWithoutGround += met ? 0 : 1;
+        stepsWithPendingGround +=
+            PhysicsECS::FindPendingGround(world, Mathematics::WorldPosition::FromVector3(camera)) != nullptr ? 1 : 0;
         onNewSurface = met && std::abs(y) < 0.05f;
         world.ProcessCommands();
         init.Update(world, 1.0f / 60.0f);
@@ -5301,6 +7737,7 @@ TEST(Physics, AFlatSourceRestartKeepsGroundUnderAProbeAtEveryPhysicsStep)
     }
     EXPECT_TRUE(onNewSurface) << "the probe never met the new source's surface";
     EXPECT_EQ(stepsWithoutGround, 0) << "physics steps of the restart with no ground under the probe";
+    EXPECT_EQ(stepsWithPendingGround, 0) << "the collider of the old source is ground until the new one is built";
     terrain.Frame(world, terrainPhysics, camera);
     EXPECT_EQ(PagedColliderTerrain::CountPageColliders(world), 4) << "a collider of the old stream outlived its hand-over";
 }
@@ -5756,7 +8193,7 @@ TEST(Physics, AHeightmapTerrainWithoutACookedStoreSamplesItsHeightmapAndHasABody
     for (uint64 frame = 1; frame < 2000 && PagedColliderTerrain::CountPageColliders(world) != 8 * 8; ++frame)
     {
         SetGroundPointsOf(world, pages);
-        PagedTE::RequestTiledTerrainPages(service, *device, *tiled, extent, render, "Heightmap512", 0.0f, kHeightScale,
+        PagedTE::RequestTiledTerrainPages(service, device.get(), *tiled, extent, render, "Heightmap512", 0.0f, kHeightScale,
                                           component.TargetPixelError, {&eye, 1}, {}, 0.0f);
         pages.Update(frame, 1.0f / 60.0f, false, 2);
         terrainPhysics.Update(world, 1.0f / 60.0f);
@@ -5880,7 +8317,7 @@ TEST(Physics, ACapsuleOnAFunctionTerrainStandsOnTheFunctionsHeight)
     for (uint64 frame = 1; frame < 2000 && PagedColliderTerrain::CountPageColliders(world) != 8 * 8; ++frame)
     {
         SetGroundPointsOf(world, pages);
-        PagedTE::RequestTiledTerrainPages(service, *device, *tiled, extent, render, "Function512", 0.0f, kHeightScale,
+        PagedTE::RequestTiledTerrainPages(service, device.get(), *tiled, extent, render, "Function512", 0.0f, kHeightScale,
                                           component.TargetPixelError, {&eye, 1}, {}, 0.0f);
         pages.Update(frame, 1.0f / 60.0f, false, 2);
         terrainPhysics.Update(world, 1.0f / 60.0f);
@@ -6565,6 +9002,30 @@ TEST(Physics, APlanetWindowPageGetsABodyAndARayDownMeetsTheDrawnSurface)
     }
 }
 
+// The ground of a planet is pending until the body of its page is built, and only under the camera.
+TEST(Physics, APlanetPageWithNoBuiltBodyIsPendingGround)
+{
+    using namespace GameEngine;
+    constexpr float32 kHeight = 10.0f;
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+    ECS::World world;
+    StreamedColliderPlanet planet(world, kHeight);
+    PagedTE::TerrainPhysicsSystem terrainPhysics;
+    const Mathematics::WorldPosition overThePole{0.0, StreamedColliderPlanet::kRadius + kHeight + 1.0, 0.0};
+    const Mathematics::WorldPosition overTheOtherPole{0.0, -overThePole.Y, 0.0};
+
+    ASSERT_TRUE(planet.ProvisionUntil(world, terrainPhysics, kPoleCamera));
+    planet.Frame(world, terrainPhysics, kPoleCamera);
+    EXPECT_NE(PhysicsECS::FindPendingGround(world, overThePole), nullptr) << "its collider has no body yet";
+    EXPECT_EQ(PhysicsECS::FindPendingGround(world, overTheOtherPole), nullptr);
+
+    BuildBodies(world);
+    planet.Frame(world, terrainPhysics, kPoleCamera);
+    EXPECT_EQ(PhysicsECS::FindPendingGround(world, overThePole), nullptr);
+    EXPECT_TRUE(PhysicsECS::GetPendingGround(world).empty());
+}
+
 namespace
 {
 // The pole's page bodies of a planet centered at (0, centerY, 0) are built at their exact positions: a
@@ -6649,7 +9110,7 @@ void DriverFrame(GameEngine::ECS::World& world, PagedTE::TerrainPhysicsSystem& s
     SetGroundPointsOf(world, pages);
     // TerrainRenderedViews::PageFocalScale: 1 / tan(vfov / 2) of the views, 0 when there is none.
     const GameEngine::float32 focalScale = cameras.empty() ? 0.0f : 1.0f;
-    PagedTE::RequestPlanetHeightPages(service, device, planet.Request.Planet, planet.Request.Center,
+    PagedTE::RequestPlanetHeightPages(service, &device, planet.Request.Planet, planet.Request.Center,
                                       PagedTE::kNoRenderTerrain, "planet", terrain, relief, cameras, {}, focalScale);
     pages.Update(frame, 1.0f / 60.0f, false, 2);
     system.Update(world, 1.0f / 60.0f);
@@ -8107,6 +10568,61 @@ TEST(PhysicsWorldHooks, ReleaseWithWorldTornDownDoesNotCrash)
     EXPECT_EQ(body.childShapeCount, 0u);
 }
 
+// Undo of a delete can release handles that their owning system already freed; such a release must leave alive the body or shape that now holds a recycled slot.
+TEST(PhysicsWorldHooks, ReleaseDestroysChildShapesAndIgnoresStaleHandles)
+{
+    using namespace GameEngine;
+    ScopedPhysicsWorldService scoped(SmallDeterministicSettings());
+    auto& physicsWorld = PhysicsECS::PhysicsWorldService::Get();
+
+    PhysicsBody body = MakeLiveBody(physicsWorld);
+    const Physics::ShapeHandle childA = physicsWorld.CreateShape(Physics::SphereShapeDef{0.25f});
+    const Physics::ShapeHandle childB =
+        physicsWorld.CreateShape(Physics::BoxShapeDef{Physics::Vector3{0.25f, 0.25f, 0.25f}});
+    ASSERT_TRUE(physicsWorld.IsShapeValid(childA));
+    ASSERT_TRUE(physicsWorld.IsShapeValid(childB));
+    body.childShapes[0] = childA;
+    body.childShapes[1] = childB;
+    body.childShapeCount = 2;
+
+    const PhysicsBody staleCopy = body;
+    PhysicsECS::ReleasePhysicsBody(body);
+
+    EXPECT_FALSE(physicsWorld.IsBodyValid(staleCopy.body));
+    EXPECT_FALSE(physicsWorld.IsShapeValid(staleCopy.shape));
+    EXPECT_FALSE(physicsWorld.IsShapeValid(childA));
+    EXPECT_FALSE(physicsWorld.IsShapeValid(childB));
+    EXPECT_EQ(physicsWorld.GetBodyCount(), 0u);
+    EXPECT_FALSE(body.body.IsValid());
+    EXPECT_FALSE(body.shape.IsValid());
+    EXPECT_FALSE(body.childShapes[0].IsValid());
+    EXPECT_FALSE(body.childShapes[1].IsValid());
+    EXPECT_EQ(body.childShapeCount, 0u);
+    EXPECT_FALSE(body.initialized);
+
+    PhysicsBody replacement = MakeLiveBody(physicsWorld);
+    const Physics::ShapeHandle replacementChild = physicsWorld.CreateShape(Physics::SphereShapeDef{0.3f});
+    ASSERT_TRUE(physicsWorld.IsShapeValid(replacementChild));
+    replacement.childShapes[0] = replacementChild;
+    replacement.childShapeCount = 1;
+
+    PhysicsBody stale = staleCopy;
+    PhysicsECS::ReleasePhysicsBody(stale);
+
+    EXPECT_TRUE(physicsWorld.IsBodyValid(replacement.body));
+    EXPECT_TRUE(physicsWorld.IsShapeValid(replacement.shape));
+    EXPECT_TRUE(physicsWorld.IsShapeValid(replacementChild));
+    EXPECT_EQ(physicsWorld.GetBodyCount(), 1u);
+    EXPECT_FALSE(stale.body.IsValid());
+    EXPECT_FALSE(stale.shape.IsValid());
+    EXPECT_FALSE(stale.childShapes[0].IsValid());
+    EXPECT_FALSE(stale.childShapes[1].IsValid());
+    EXPECT_EQ(stale.childShapeCount, 0u);
+    EXPECT_FALSE(stale.initialized);
+
+    PhysicsECS::ReleasePhysicsBody(replacement);
+}
+
 // Terrain collider handles are released by their own per-type hooks, and an
 // entity carrying a collider AND a PhysicsBody fires both — which is the whole
 // reason neither hook needs to resolve the other's component.
@@ -8278,6 +10794,60 @@ TEST(Physics, ProceduralMeshColliderBuildsAndRebuildsWithoutARenderer)
     GameEngine::PhysicsECS::ProceduralMeshColliders::Release(replacement);
 }
 
+// The init system writes a heightfield or a mesh collider's shape only to build or update it. Once both bodies are
+// built, an update marks neither shape column; an edit of the heightfield's data marks its shape, and only it.
+TEST(Physics, InitSystemMarksAColliderShapeOnlyWhenItChangesIt)
+{
+    using GameEngine::Components::HeightFieldColliderShape;
+    using GameEngine::Components::MeshColliderShape;
+    using GameEngine::Components::PhysicsBody;
+    using GameEngine::TestUtils::RowsChangedSince;
+
+    ScopedPhysicsWorldService service(SmallDeterministicSettings());
+    s_HeightFieldTestSamples.assign(8 * 8, 10.0f);
+    s_HeightFieldTestSampleCount = 8;
+    s_HeightFieldTestVersion = 1;
+    ScopedHeightFieldProvider providerGuard(&HeightFieldTestProvider);
+    // The world has no job pool, so a heightfield build lands in the update that starts it.
+    GameEngine::ECS::World world;
+    GameEngine::PhysicsECS::RegisterPhysicsWorldHooks(world);
+    const auto ground = CreateHeightFieldTerrainEntity(world, 100.0f, 100.0f);
+    const auto meshEntity = world.CreateEntity();
+    world.AddComponentImmediate(meshEntity, GameEngine::Components::Transform{});
+    world.AddComponentImmediate(meshEntity, GameEngine::Components::WorldTransform{});
+    PhysicsBody meshBody;
+    meshBody.motionType = GameEngine::Physics::MotionType::Static;
+    world.AddComponentImmediate(meshEntity, meshBody);
+    GameEngine::Physics::MeshShapeDef mesh;
+    mesh.vertices = {{-1, 0, -1}, {1, 0, -1}, {0, 0, 1}};
+    mesh.indices = {0, 2, 1};
+    const auto meshHandle = GameEngine::PhysicsECS::ProceduralMeshColliders::Register(mesh);
+    MeshColliderShape meshShape;
+    meshShape.Mesh = meshHandle;
+    world.AddComponentImmediate(meshEntity, meshShape);
+    GameEngine::PhysicsECS::PhysicsInitSystem init;
+    RunPhysicsInitFrame(world, init);
+    RunPhysicsInitFrame(world, init);
+    ASSERT_TRUE(world.GetComponent<PhysicsBody>(ground)->initialized);
+    ASSERT_TRUE(world.GetComponent<PhysicsBody>(meshEntity)->initialized);
+
+    GameEngine::uint64 gate = world.GetGlobalSystemVersion();
+    RunPhysicsInitFrame(world, init);
+    EXPECT_TRUE(RowsChangedSince<HeightFieldColliderShape>(world, gate).empty()) << "built heightfield";
+    EXPECT_TRUE(RowsChangedSince<MeshColliderShape>(world, gate).empty()) << "built mesh collider";
+
+    std::fill(s_HeightFieldTestSamples.begin(), s_HeightFieldTestSamples.end(), 20.0f);
+    ++s_HeightFieldTestVersion;
+    gate = world.GetGlobalSystemVersion();
+    RunPhysicsInitFrame(world, init);
+    EXPECT_EQ(RowsChangedSince<HeightFieldColliderShape>(world, gate), std::vector<GameEngine::ECS::EntityHandle>{ground});
+    EXPECT_EQ(world.GetComponent<HeightFieldColliderShape>(ground)->lastBuiltVersion, s_HeightFieldTestVersion);
+    EXPECT_TRUE(RowsChangedSince<MeshColliderShape>(world, gate).empty()) << "the heightfield edit";
+
+    world.DestroyEntityImmediate(meshEntity);
+    GameEngine::PhysicsECS::ProceduralMeshColliders::Release(meshHandle);
+}
+
 namespace
 {
 
@@ -8352,6 +10922,32 @@ TEST(TerrainHeightStoreLoader, ARawHeightmapWithNoStoreCooksAndOpensItsStore)
     EXPECT_FALSE(loader.NeverOpensStore(asset));
 }
 
+// A store that cannot be written never opens, so nothing waits for it: the terrain pages its decoded heightmap.
+TEST(TerrainHeightStoreLoader, AFailedCookEndsTheWaitForItsStore)
+{
+    using namespace GameEngine;
+    ScopedEngineCore engine;
+    ASSERT_TRUE(engine.Initialized);
+    ScopedTerrainService terrainService;
+    const GUID asset = RegisterRawHeightmap(engine, 65u);
+    ASSERT_FALSE(asset.IsNull()) << "the raw heightmap did not register";
+    const std::filesystem::path file = engine.Workspace.Path() / "NoDirectory";
+    std::ofstream(file) << "a file where the stores should go";
+    PagedTE::TerrainService::Get().SetHeightPageStoreLocation({.CacheDirectory = file});
+    PagedTE::HeightPageStoreLoader& loader = PagedTE::TerrainService::Get().GetHeightPageStores();
+    EXPECT_EQ(loader.Store(asset, 1u, "Ramp"), nullptr);
+    EXPECT_FALSE(loader.NeverOpensStore(asset)) << "the cook has only started";
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    // The cook ends a moment after it hands over its result.
+    while ((!loader.NeverOpensStore(asset) || loader.IsCooking(asset)) && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        ASSERT_EQ(loader.Store(asset, 1u, "Ramp"), nullptr) << "the cook did not fail: the case is void";
+    }
+    EXPECT_TRUE(loader.NeverOpensStore(asset));
+    EXPECT_FALSE(loader.IsCooking(asset));
+}
+
 // A running cook stopped by a change of location has ended when the call returns, and its store is not adopted.
 TEST(TerrainHeightStoreLoader, AStoppedCookEndsBeforeTheLocationChangesAndLeavesNoStore)
 {
@@ -8380,4 +10976,5035 @@ TEST(TerrainHeightStoreLoader, AStoppedCookEndsBeforeTheLocationChangesAndLeaves
     EXPECT_EQ(channel.Running + channel.Queued, 0u) << "the stopped cook still holds its channel slot after 10 s";
     EXPECT_EQ(service.GetHeightPageStores().Store(asset, 1u, "Ramp"), nullptr) << "the stopped cook's store was adopted";
     EXPECT_TRUE(service.GetHeightPageStores().NeverOpensStore(asset));
+}
+
+namespace
+{
+// Counts the reads of the engine's file queue, and holds each of them until Release, for at most 10 s.
+class HeldFileReads
+{
+public:
+    HeldFileReads()
+    {
+        Queue().SetAfterReadHookForTests(
+            [state = m_State, released = m_Release.get_future().share()](const GameEngine::FileSystem::FileRead&,
+                                                                         const GameEngine::FileSystem::FileReadResult&)
+            {
+                ++*state;
+                released.wait_for(std::chrono::seconds(10));
+            });
+    }
+
+    ~HeldFileReads()
+    {
+        Release();
+        Queue().SetAfterReadHookForTests({});
+    }
+
+    void Release()
+    {
+        if (!std::exchange(m_IsReleased, true))
+            m_Release.set_value();
+    }
+
+    int Count() const { return *m_State; }
+
+private:
+    static GameEngine::FileSystem::FileReadQueue& Queue()
+    {
+        return *GameEngine::EngineCore::GetInstance().GetFileReadQueue();
+    }
+
+    // Shared with a hook that still runs when this object goes.
+    std::shared_ptr<std::atomic<int>> m_State = std::make_shared<std::atomic<int>>(0);
+    std::promise<void> m_Release;
+    bool m_IsReleased = false;
+};
+
+GameEngine::Components::Terrain MakeHeightmapTerrain(const GameEngine::GUID& heightmap, GameEngine::float32 size)
+{
+    using namespace GameEngine;
+    Components::Terrain terrain;
+    terrain.SizeX = size;
+    terrain.SizeZ = size;
+    terrain.HeightScale = 100.0f;
+    terrain.SamplesPerMeter = 1.0f;
+    terrain.Domain = Components::TerrainDomain::Planar;
+    terrain.BaseSource = Components::TerrainBaseSource::HeightmapAsset;
+    terrain.TerrainAssetGuid.Set(heightmap);
+    return terrain;
+}
+} // namespace
+
+// The whole footprint of a terrain is pending while its heightmap is read, however long that takes. No system here makes
+// its tiles after the read, and that wait ends by time.
+TEST(Physics, AFootprintIsPendingGroundWhileItsHeightmapIsRead)
+{
+    using namespace GameEngine;
+    ScopedEngineCore engine;
+    ASSERT_TRUE(engine.Initialized);
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+    const GUID heightmap = RegisterRawHeightmap(engine, 65u);
+    ASSERT_FALSE(heightmap.IsNull());
+    HeldFileReads reads;
+    const Components::Terrain terrain = MakeHeightmapTerrain(heightmap, 256.0f);
+    ECS::World world;
+    const ECS::EntityHandle entity = world.CreateEntity();
+    world.AddComponentImmediate(entity, terrain);
+    world.AddComponentImmediate(entity, Components::WorldTransform{});
+    PagedTE::TerrainPhysicsSystem terrainPhysics;
+    const Mathematics::WorldPosition inside{100.0, 0.0, 100.0};
+    const Mathematics::WorldPosition outside{200.0, 0.0, 100.0};
+    constexpr float32 kFrameSeconds = 0.1f;
+    for (int frame = 0; frame < 150; ++frame)
+    {
+        terrainPhysics.Update(world, kFrameSeconds);
+        ASSERT_NE(PhysicsECS::FindPendingGround(world, inside), nullptr) << "frame " << frame << " of the read";
+        ASSERT_EQ(PhysicsECS::FindPendingGround(world, outside), nullptr);
+    }
+
+    reads.Release();
+    PagedTE::TerrainService& service = PagedTE::TerrainService::Get();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!service.IsTiledTerrainBaseReady(terrain) && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ASSERT_TRUE(service.IsTiledTerrainBaseReady(terrain)) << service.GetHeightmapDecodeError(heightmap);
+    EXPECT_GT(reads.Count(), 0) << "the premise: the heightmap was held";
+    terrainPhysics.Update(world, kFrameSeconds);
+    EXPECT_NE(PhysicsECS::FindPendingGround(world, inside), nullptr) << "the tiles come in the next frame";
+    for (int frame = 0; frame < 110; ++frame)
+        terrainPhysics.Update(world, kFrameSeconds);
+    EXPECT_EQ(PhysicsECS::FindPendingGround(world, inside), nullptr);
+}
+
+// A terrain that is refused for its size never exists, so nothing waits for its ground or reads its heightmap.
+TEST(Physics, ATerrainRefusedForItsSizeIsNoPendingGroundAndReadsNoHeightmap)
+{
+    using namespace GameEngine;
+    ScopedEngineCore engine;
+    ASSERT_TRUE(engine.Initialized);
+    ScopedPhysicsWorldService svc(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+    const GUID heightmap = RegisterRawHeightmap(engine, 65u);
+    ASSERT_FALSE(heightmap.IsNull());
+    const Components::Terrain terrain = MakeHeightmapTerrain(heightmap, 1.0e7f);
+    ASSERT_NE(PagedTE::PlanarTerrainSizeError(terrain.SizeX, terrain.SizeZ, terrain.SamplesPerMeter), "");
+    HeldFileReads reads;
+    reads.Release();
+    ECS::World world;
+    const ECS::EntityHandle entity = world.CreateEntity();
+    world.AddComponentImmediate(entity, terrain);
+    world.AddComponentImmediate(entity, Components::WorldTransform{});
+    PagedTE::TerrainPhysicsSystem terrainPhysics;
+    for (int frame = 0; frame < 20; ++frame)
+    {
+        terrainPhysics.Update(world, 1.0f / 60.0f);
+        EXPECT_TRUE(PhysicsECS::GetPendingGround(world).empty());
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EXPECT_EQ(reads.Count(), 0);
+}
+
+namespace
+{
+struct HeadlessWritebackSample
+{
+    GameEngine::float32 ClockAlpha = 0.0f;
+    GameEngine::float64 PublishedBallY = 0.0;
+    GameEngine::float64 ExactBallY = 0.0;
+    GameEngine::float64 PublishedCharacterY = 0.0;
+    GameEngine::float64 ExactCharacterY = 0.0;
+    GameEngine::float64 ChildLocalY = 0.0; // of a body that falls beside its parent, the ball
+    bool Valid = false;
+};
+
+constexpr GameEngine::float64 kChildHeightAboveBall = 3.0; // meters
+
+HeadlessWritebackSample SampleWritebackAtHalfStep(bool headless)
+{
+    using namespace GameEngine;
+    using namespace GameEngine::Components;
+    using namespace GameEngine::PhysicsECS;
+
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.gravity = Physics::Vector3(0.0f, -9.81f, 0.0f);
+    ScopedPhysicsWorldService service(settings);
+
+    ECS::World world;
+    world.SetHeadless(headless);
+    RegisterPhysicsWorldHooks(world);
+
+    const ECS::EntityHandle ball = world.CreateEntity();
+    Transform ballTransform = Transform::FromTRS(
+        Mathematics::WorldPosition{0.0, 20.0, 0.0},
+        Mathematics::Quaternion::Identity(),
+        Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+    WorldTransform ballWorldTransform{};
+    ballWorldTransform.Position = ballTransform.Position;
+    ballWorldTransform.Basis = ballTransform.Basis;
+    PhysicsBody ballBody{};
+    ballBody.motionType = Physics::MotionType::Dynamic;
+    ballBody.mass = 1.0f;
+    ballBody.allowSleep = false;
+    PhysicsCollider ballCollider{};
+    ballCollider.layer = Physics::Layers::Dynamic;
+    SphereColliderShape ballShape{};
+    ballShape.radius = 0.5f;
+    world.AddComponentImmediate(ball, ballTransform);
+    world.AddComponentImmediate(ball, ballWorldTransform);
+    world.AddComponentImmediate(ball, ballBody);
+    world.AddComponentImmediate(ball, ballCollider);
+    world.AddComponentImmediate(ball, ballShape);
+
+    const ECS::EntityHandle child = world.CreateEntity();
+    Transform childTransform = ballTransform;
+    childTransform.Position = Mathematics::WorldPosition{0.0, kChildHeightAboveBall, 0.0};
+    WorldTransform childWorldTransform = ballWorldTransform;
+    childWorldTransform.Position.Y += kChildHeightAboveBall;
+    world.AddComponentImmediate(child, Parent{ball});
+    world.AddComponentImmediate(child, childTransform);
+    world.AddComponentImmediate(child, childWorldTransform);
+    world.AddComponentImmediate(child, ballBody);
+    world.AddComponentImmediate(child, ballCollider);
+    world.AddComponentImmediate(child, ballShape);
+
+    const ECS::EntityHandle character = world.CreateEntity();
+    Transform characterTransform = Transform::FromTRS(
+        Mathematics::WorldPosition{5.0, 20.0, 0.0},
+        Mathematics::Quaternion::Identity(),
+        Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+    WorldTransform characterWorldTransform{};
+    characterWorldTransform.Position = characterTransform.Position;
+    characterWorldTransform.Basis = characterTransform.Basis;
+    CharacterController controller{};
+    controller.gravityScale = 1.0f;
+    world.AddComponentImmediate(character, characterTransform);
+    world.AddComponentImmediate(character, characterWorldTransform);
+    world.AddComponentImmediate(character, controller);
+
+    ECS::SystemScheduleBuilder builder;
+    AddPhysicsSystemsToSchedule(builder);
+    ECS::SystemManager systems;
+    builder.BuildAndRegisterWithWaves(systems, ECS::ScheduleCompleteness::Partial);
+
+    constexpr float32 kStepSeconds = 1.0f / 60.0f;
+    world.GetSimulationClock().SetFixedDeltaSeconds(kStepSeconds);
+    for (int stepIndex = 0; stepIndex < 5; ++stepIndex)
+        systems.Update(world, kStepSeconds);
+    systems.Update(world, 0.5f * kStepSeconds);
+
+    HeadlessWritebackSample sample{};
+    sample.ClockAlpha = world.GetSimulationClock().GetAlpha();
+    const PhysicsBody* resolvedBall = world.GetComponent<PhysicsBody>(ball);
+    const CharacterController* resolvedCharacter = world.GetComponent<CharacterController>(character);
+    if (!resolvedBall || !resolvedBall->body.IsValid() ||
+        !resolvedCharacter || !resolvedCharacter->character.IsValid())
+        return sample;
+
+    sample.PublishedBallY = world.GetComponent<Transform>(ball)->Position.Y;
+    sample.ExactBallY = PhysicsWorldService::Get().GetBodyTransform(resolvedBall->body).position.Y;
+    sample.ChildLocalY = world.GetComponent<Transform>(child)->Position.Y;
+    sample.PublishedCharacterY = world.GetComponent<Transform>(character)->Position.Y;
+    sample.ExactCharacterY = PhysicsWorldService::Get().GetCharacterTransform(resolvedCharacter->character).position.Y;
+    sample.Valid = true;
+    return sample;
+}
+} // namespace
+
+TEST(Physics, HeadlessWorldWritebackPublishesExactCurrentStepPoseWithoutAlteringClockAlpha)
+{
+    const HeadlessWritebackSample visualSample = SampleWritebackAtHalfStep(/*headless=*/false);
+    const HeadlessWritebackSample headlessSample = SampleWritebackAtHalfStep(/*headless=*/true);
+
+    ASSERT_TRUE(visualSample.Valid);
+    ASSERT_TRUE(headlessSample.Valid);
+    EXPECT_NEAR(visualSample.ClockAlpha, 0.5f, 1e-4f);
+    EXPECT_NEAR(headlessSample.ClockAlpha, 0.5f, 1e-4f)
+        << "SimulationClock::GetAlpha() must remain raw on headless worlds";
+
+    // Headless world publishes exact current-step poses (alpha = 1.0f) for both rigid body and character.
+    EXPECT_NEAR(headlessSample.PublishedBallY, headlessSample.ExactBallY, 1e-5);
+    EXPECT_NEAR(headlessSample.PublishedCharacterY, headlessSample.ExactCharacterY, 1e-5);
+    // The two bodies fall alike, so the child keeps its local height only when both poses are of the same time.
+    EXPECT_NEAR(headlessSample.ChildLocalY, kChildHeightAboveBall, 1e-4);
+    EXPECT_NEAR(visualSample.ChildLocalY, kChildHeightAboveBall, 1e-4);
+
+    // Visual world interpolates halfway between previous and current step poses, staying strictly higher.
+    EXPECT_GT(visualSample.PublishedBallY, visualSample.ExactBallY + 1e-4);
+    EXPECT_GT(visualSample.PublishedCharacterY, visualSample.ExactCharacterY + 1e-4);
+}
+
+TEST(Terrain, HeadlessTerrainExtractionStreamsCpuPagesAndSupportsPhysicsCollisionWithoutRenderServices)
+{
+    using namespace GameEngine;
+    namespace TE = GameEngine::TerrainECS;
+
+    ScopedPhysicsWorldService service(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+
+    ECS::World world;
+    world.SetHeadless(true);
+    PhysicsECS::RegisterPhysicsWorldHooks(world);
+    TE::RegisterTerrainWorldHooks(world);
+
+    // Planar tiled terrain at Y = 0 (flat base -> ground at Y = 0).
+    const ECS::EntityHandle terrainEntity = world.CreateEntity();
+    Components::Terrain terrain{};
+    terrain.Domain = Components::TerrainDomain::Planar;
+    terrain.SizeX = 256.0f;
+    terrain.SizeZ = 256.0f;
+    terrain.HeightScale = 64.0f;
+    terrain.SamplesPerMeter = 1.0f;
+    terrain.BaseSource = Components::TerrainBaseSource::Flat;
+    world.AddComponentImmediate(terrainEntity, terrain);
+    world.AddComponentImmediate(terrainEntity, Components::Transform{});
+    world.AddComponentImmediate(terrainEntity, Components::WorldTransform{});
+
+    // GroundStreamingSource pins CPU height pages around (0, 0) without any camera or RenderServices.
+    const ECS::EntityHandle groundSource = world.CreateEntity();
+    Components::GroundStreamingSource source{};
+    source.Radius = 32.0f;
+    world.AddComponentImmediate(groundSource, source);
+    world.AddComponentImmediate(groundSource, Components::Transform{});
+    world.AddComponentImmediate(groundSource, Components::WorldTransform{});
+
+    // Dynamic sphere dropped from Y = 3.0 m above the flat terrain.
+    const ECS::EntityHandle ball = world.CreateEntity();
+    Components::Transform ballTransform = Components::Transform::FromTRS(
+        Mathematics::WorldPosition{0.0, 3.0, 0.0},
+        Mathematics::Quaternion::Identity(),
+        Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+    Components::WorldTransform ballWorldTransform{};
+    ballWorldTransform.Position = ballTransform.Position;
+    ballWorldTransform.Basis = ballTransform.Basis;
+    Components::PhysicsBody body{};
+    body.motionType = Physics::MotionType::Dynamic;
+    body.mass = 1.0f;
+    body.allowSleep = false;
+    Components::PhysicsCollider collider{};
+    collider.layer = Physics::Layers::Dynamic;
+    Components::SphereColliderShape sphere{};
+    sphere.radius = 0.5f;
+    world.AddComponentImmediate(ball, ballTransform);
+    world.AddComponentImmediate(ball, ballWorldTransform);
+    world.AddComponentImmediate(ball, body);
+    world.AddComponentImmediate(ball, collider);
+    world.AddComponentImmediate(ball, sphere);
+
+    // Schedule: headless TerrainExtraction(nullptr) + TerrainPhysics + Physics systems (no RenderServices).
+    ECS::SystemScheduleBuilder builder;
+    TE::AddTerrainSystemsToSchedule(builder, nullptr);
+    PhysicsECS::AddPhysicsSystemsToSchedule(builder);
+    ECS::SystemManager systems;
+    builder.BuildAndRegisterWithWaves(systems, ECS::ScheduleCompleteness::Partial);
+
+    // Pump until CPU height pages stream in and TerrainPhysicsSystem provisions page colliders.
+    uint32 pageColliders = 0u;
+    for (int frame = 0; frame < 2000 && pageColliders == 0u; ++frame)
+    {
+        systems.Update(world, 1.0f / 60.0f);
+        world.ProcessCommands();
+        pageColliders = PagedColliderTerrain::CountPageColliders(world);
+        if (pageColliders == 0u)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    const auto* provisionedTerrain = world.GetComponent<Components::Terrain>(terrainEntity);
+    ASSERT_NE(provisionedTerrain, nullptr);
+    EXPECT_NE(provisionedTerrain->TiledTerrainGeneration, 0u)
+        << "headless TerrainExtractionSystem(nullptr) must provision TiledTerrainData";
+    ASSERT_GT(pageColliders, 0u)
+        << "headless TerrainExtractionSystem(nullptr) + TerrainPhysicsSystem must stream CPU page colliders";
+
+    const TE::SurfaceHeightQuery query =
+        TE::TerrainService::Get().SurfaceQuery(*provisionedTerrain, Components::WorldTransform{});
+    ASSERT_TRUE(query.HasPageSource());
+    TE::SurfaceHeightSample sample{};
+    ASSERT_TRUE(query.SampleHeight(Mathematics::WorldPosition{0.0, 0.0, 0.0},
+                                   TE::SurfaceHeightPolicy::AcceptCoarse, sample));
+    EXPECT_NEAR(sample.Height, 0.0f, 0.05f);
+
+    // Drop the ball from Y = 3.0 m now that the page collider is built and verify it lands on the terrain.
+    const auto* ballBody = world.GetComponent<Components::PhysicsBody>(ball);
+    ASSERT_NE(ballBody, nullptr);
+    ASSERT_TRUE(ballBody->body.IsValid());
+    Physics::Transform resetPose{};
+    resetPose.position = Mathematics::WorldPosition{0.0, 3.0, 0.0};
+    resetPose.rotation = Mathematics::Quaternion::Identity();
+    PhysicsECS::PhysicsWorldService::Get().SetBodyTransform(ballBody->body, resetPose);
+    PhysicsECS::PhysicsWorldService::Get().SetLinearVelocity(
+        ballBody->body, Physics::Vector3(0.0f, 0.0f, 0.0f));
+    for (int frame = 0; frame < 180; ++frame)
+    {
+        systems.Update(world, 1.0f / 60.0f);
+        world.ProcessCommands();
+    }
+
+    const float64 finalY = world.GetComponent<Components::Transform>(ball)->Position.Y;
+    EXPECT_NEAR(finalY, 0.5, 0.15)
+        << "dynamic sphere must rest on headless terrain page collider instead of falling through";
+}
+
+TEST(Terrain, HeadlessSphericalPlanetTerrainStreamsCpuPagesAndBuildsPlanetColliders)
+{
+    using namespace GameEngine;
+    namespace TE = GameEngine::TerrainECS;
+
+    ScopedPhysicsWorldService service(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+
+    ECS::World world;
+    world.SetHeadless(true);
+    PhysicsECS::RegisterPhysicsWorldHooks(world);
+    TE::RegisterTerrainWorldHooks(world);
+
+    constexpr float64 kPlanetRadius = 1000.0;
+    const ECS::EntityHandle planet = world.CreateEntity();
+    Components::Terrain terrain{};
+    terrain.Domain = Components::TerrainDomain::Spherical;
+    terrain.PlanetRadius = kPlanetRadius;
+    terrain.SamplesPerMeter = 1.0f;
+    Components::TerrainPlanetRelief relief{};
+    relief.Amplitude = 4.0f;
+    relief.Frequency = 0.01f;
+    relief.Octaves = 2u;
+    world.AddComponentImmediate(planet, terrain);
+    world.AddComponentImmediate(planet, relief);
+    world.AddComponentImmediate(planet, Components::Transform{});
+    world.AddComponentImmediate(planet, Components::WorldTransform{});
+
+    // GroundStreamingSource on the planet's +Y pole pins CPU planet pages with no RenderServices.
+    const ECS::EntityHandle probe = world.CreateEntity();
+    Components::GroundStreamingSource source{};
+    source.Radius = 32.0f;
+    Components::Transform probeTransform = Components::Transform::FromTRS(
+        Mathematics::WorldPosition{0.0, kPlanetRadius + 1.0, 0.0},
+        Mathematics::Quaternion::Identity(),
+        Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+    Components::WorldTransform probeWorldTransform{};
+    probeWorldTransform.Position = probeTransform.Position;
+    probeWorldTransform.Basis = probeTransform.Basis;
+    world.AddComponentImmediate(probe, source);
+    world.AddComponentImmediate(probe, probeTransform);
+    world.AddComponentImmediate(probe, probeWorldTransform);
+
+    ECS::SystemScheduleBuilder builder;
+    TE::AddTerrainSystemsToSchedule(builder, nullptr);
+    PhysicsECS::AddPhysicsSystemsToSchedule(builder);
+    ECS::SystemManager systems;
+    builder.BuildAndRegisterWithWaves(systems, ECS::ScheduleCompleteness::Partial);
+
+    uint32 planetColliders = 0u;
+    for (int frame = 0; frame < 2000 && planetColliders == 0u; ++frame)
+    {
+        systems.Update(world, 1.0f / 60.0f);
+        world.ProcessCommands();
+        planetColliders = 0u;
+        world.Query<ECS::Read<Components::TerrainPlanetPageCollider>>().Each(
+            [&planetColliders](const Components::TerrainPlanetPageCollider&) { ++planetColliders; });
+        if (planetColliders == 0u)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    EXPECT_GT(planetColliders, 0u)
+        << "headless TerrainExtractionSystem(nullptr) + TerrainPhysicsSystem must build planet page colliders";
+}
+
+// Moving a GroundStreamingSource across a headless terrain page boundary streams in the destination
+// page collider, tears down the vacated page collider, and keeps a dynamic body supported across
+// the boundary seam with zero RenderServices.
+TEST(Terrain, HeadlessTerrainPagingMovesAcrossPageCollisionBoundaryWithoutDrop)
+{
+    using namespace GameEngine;
+    namespace TE = GameEngine::TerrainECS;
+
+    ScopedPhysicsWorldService service(SmallDeterministicSettings());
+    ScopedTerrainService terrainService;
+
+    ECS::World world;
+    world.SetHeadless(true);
+    PhysicsECS::RegisterPhysicsWorldHooks(world);
+    TE::RegisterTerrainWorldHooks(world);
+
+    // 2048 x 2048 planar terrain at 1 sample/m => 128 m pages (16 x 16 pages, centered at origin: [-1024, 1024]).
+    // Page boundary between page X=7 ([-128, 0]) and page X=8 ([0, 128]) lies at world X = 0.0.
+    const ECS::EntityHandle terrainEntity = world.CreateEntity();
+    Components::Terrain terrain{};
+    terrain.Domain = Components::TerrainDomain::Planar;
+    terrain.SizeX = 2048.0f;
+    terrain.SizeZ = 2048.0f;
+    terrain.HeightScale = 64.0f;
+    terrain.SamplesPerMeter = 1.0f;
+    terrain.BaseSource = Components::TerrainBaseSource::Flat;
+    world.AddComponentImmediate(terrainEntity, terrain);
+    world.AddComponentImmediate(terrainEntity, Components::Transform{});
+    world.AddComponentImmediate(terrainEntity, Components::WorldTransform{});
+
+    // Start GroundStreamingSource on page (7, 7) near the X = 0 boundary (at X = -20, Z = -20).
+    const ECS::EntityHandle sourceEntity = world.CreateEntity();
+    Components::GroundStreamingSource source{};
+    source.Radius = 32.0f;
+    Components::Transform sourceTransform = Components::Transform::FromTRS(
+        Mathematics::WorldPosition{-20.0, 0.0, -20.0},
+        Mathematics::Quaternion::Identity(),
+        Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+    Components::WorldTransform sourceWorld{};
+    sourceWorld.Position = sourceTransform.Position;
+    sourceWorld.Basis = sourceTransform.Basis;
+    world.AddComponentImmediate(sourceEntity, source);
+    world.AddComponentImmediate(sourceEntity, sourceTransform);
+    world.AddComponentImmediate(sourceEntity, sourceWorld);
+
+    // Dynamic sphere resting at (-20, 1.0, -20) on page (7, 7), rolling/moving across X = 0 onto page (8, 7).
+    const ECS::EntityHandle ball = world.CreateEntity();
+    Components::Transform ballTransform = Components::Transform::FromTRS(
+        Mathematics::WorldPosition{-20.0, 1.0, -20.0},
+        Mathematics::Quaternion::Identity(),
+        Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+    Components::WorldTransform ballWorld{};
+    ballWorld.Position = ballTransform.Position;
+    ballWorld.Basis = ballTransform.Basis;
+    Components::PhysicsBody body{};
+    body.motionType = Physics::MotionType::Dynamic;
+    body.mass = 1.0f;
+    body.allowSleep = false;
+    Components::PhysicsCollider collider{};
+    collider.layer = Physics::Layers::Dynamic;
+    Components::SphereColliderShape sphere{};
+    sphere.radius = 0.5f;
+    world.AddComponentImmediate(ball, ballTransform);
+    world.AddComponentImmediate(ball, ballWorld);
+    world.AddComponentImmediate(ball, body);
+    world.AddComponentImmediate(ball, collider);
+    world.AddComponentImmediate(ball, sphere);
+
+    ECS::SystemScheduleBuilder builder;
+    TE::AddTerrainSystemsToSchedule(builder, nullptr);
+    PhysicsECS::AddPhysicsSystemsToSchedule(builder);
+    ECS::SystemManager systems;
+    builder.BuildAndRegisterWithWaves(systems, ECS::ScheduleCompleteness::Partial);
+
+    auto pumpUntilPageBuilt = [&](uint32 pageX, uint32 pageZ) -> bool {
+        for (int frame = 0; frame < 2000; ++frame)
+        {
+            systems.Update(world, 1.0f / 60.0f);
+            world.ProcessCommands();
+            const ECS::EntityHandle page = PagedColliderTerrain::FindPageCollider(world, pageX, pageZ);
+            if (page.IsValid())
+            {
+                const auto* pageBody = world.GetComponent<Components::PhysicsBody>(page);
+                if (pageBody && pageBody->initialized && pageBody->body.IsValid())
+                    return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    };
+
+    ASSERT_TRUE(pumpUntilPageBuilt(7u, 7u)) << "initial page (7, 7) collider did not stream in";
+    ASSERT_TRUE(pumpUntilPageBuilt(8u, 7u)) << "adjacent page (8, 7) collider across X=0 boundary did not stream in";
+
+    // Move streaming source across X = 0 onto page (8, 7) and roll the ball across the boundary.
+    auto& pw = PhysicsECS::PhysicsWorldService::Get();
+    const auto* ballBody = world.GetComponent<Components::PhysicsBody>(ball);
+    ASSERT_NE(ballBody, nullptr);
+    ASSERT_TRUE(ballBody->body.IsValid());
+
+    Physics::Transform startAtBoundary{};
+    startAtBoundary.position = Mathematics::WorldPosition{-4.0, 0.55, -20.0};
+    startAtBoundary.rotation = Mathematics::Quaternion::Identity();
+    pw.SetBodyTransform(ballBody->body, startAtBoundary, Physics::ActivationMode::Activate);
+    pw.SetLinearVelocity(ballBody->body, Physics::Vector3(8.0f, 0.0f, 0.0f));
+
+    for (int step = 0; step < 90; ++step)
+    {
+        const Physics::Transform ballPose = pw.GetBodyTransform(ballBody->body);
+        world.GetComponentForWrite<Components::Transform>(sourceEntity)->Position = ballPose.position;
+        world.GetComponentForWrite<Components::WorldTransform>(sourceEntity)->Position = ballPose.position;
+        systems.Update(world, 1.0f / 60.0f);
+        world.ProcessCommands();
+        EXPECT_GT(pw.GetBodyTransform(ballBody->body).position.Y, 0.25)
+            << "ball fell through terrain across page collision boundary at step " << step;
+    }
+    const float64 crossedX = pw.GetBodyTransform(ballBody->body).position.X;
+    EXPECT_GT(crossedX, 1.0) << "ball did not cross the X=0 page boundary";
+
+    // Move both the streaming source and dynamic ball far to page (13, 13) at (+700, +700);
+    // old page (7, 7) must tear down once (13, 13) builds and hands over.
+    const Mathematics::WorldPosition farPos{700.0, 0.0, 700.0};
+    world.GetComponentForWrite<Components::Transform>(sourceEntity)->Position = farPos;
+    world.GetComponentForWrite<Components::WorldTransform>(sourceEntity)->Position = farPos;
+    Physics::Transform farBallPose{};
+    farBallPose.position = Mathematics::WorldPosition{700.0, 1.0, 700.0};
+    farBallPose.rotation = Mathematics::Quaternion::Identity();
+    pw.SetBodyTransform(ballBody->body, farBallPose, Physics::ActivationMode::Activate);
+    pw.SetLinearVelocity(ballBody->body, Physics::Vector3(0.0f, 0.0f, 0.0f));
+    world.GetComponentForWrite<Components::Transform>(ball)->Position = farBallPose.position;
+    world.GetComponentForWrite<Components::WorldTransform>(ball)->Position = farBallPose.position;
+
+    ASSERT_TRUE(pumpUntilPageBuilt(13u, 13u)) << "destination page (13, 13) collider never streamed in";
+    for (int frame = 0; frame < 120 && PagedColliderTerrain::FindPageCollider(world, 7u, 7u).IsValid(); ++frame)
+    {
+        systems.Update(world, 1.0f / 60.0f);
+        world.ProcessCommands();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_FALSE(PagedColliderTerrain::FindPageCollider(world, 7u, 7u).IsValid())
+        << "vacated page (7, 7) collider outlived its streaming window";
+
+    // Raycast clear of the ball (at 700, 700) on destination page (13, 13) [640..768, 640..768].
+    float32 groundY = -10.0f;
+    ASSERT_TRUE(GroundUnder(710.0f, 710.0f, groundY)) << "no collision ground on destination page (13, 13)";
+    EXPECT_NEAR(groundY, 0.0f, 0.1f);
+}
+
+// In a headless world with no RenderServices, a socket on a moving bone (AnimationSystem, BoneSocketSystem,
+// TransformHierarchySystem) carries a kinematic collider (PhysicsStepSystem::MoveKinematicBodies), and the collider
+// pushes a dynamic sphere in its path.
+TEST(Physics, AnimatedSocketDrivesKinematicColliderAndPushesDynamicBody)
+{
+    using namespace GameEngine;
+    namespace Renderer = GameEngine::Engine::Renderer;
+
+    ScopedEngineCore engine;
+    ASSERT_TRUE(engine.Initialized);
+
+    Physics::PhysicsWorldSettings physicsSettings = SmallDeterministicSettings();
+    physicsSettings.gravity = Physics::Vector3(0.0f, 0.0f, 0.0f);
+    ScopedPhysicsWorldService svc(physicsSettings);
+
+    Renderer::ClipStore::Instance().ClearForTest();
+    struct StoreCleanup
+    {
+        uint32 SkeletonId = 0u;
+        uint32 RuntimeId = 0u;
+        ~StoreCleanup()
+        {
+            if (RuntimeId != 0u)
+                Renderer::SkeletonStore::Instance().ReleaseRuntime(RuntimeId);
+            Renderer::ClipStore::Instance().ClearForTest();
+        }
+    } cleanup{};
+
+    auto& skStore = Renderer::SkeletonStore::Instance();
+    cleanup.SkeletonId = skStore.CreateSkeleton(1u);
+    auto* skel = skStore.Get(cleanup.SkeletonId);
+    ASSERT_NE(skel, nullptr);
+    skel->BoneCount = 1u;
+    skel->Parent = {-1};
+    skel->BoneNames = {"WeaponSocket"};
+    skel->RestTranslation = {0.0f, 0.0f, 0.0f};
+    skel->RestRotation = {0.0f, 0.0f, 0.0f, 1.0f};
+    skel->RestScale = {1.0f, 1.0f, 1.0f};
+    skel->SkinJointCount = 1u;
+    skel->JointNodes = {0u};
+    skel->BindPose.assign(16u, 0.0f);
+    skel->InverseBind.assign(16u, 0.0f);
+    for (size_t d : {0u, 5u, 10u, 15u})
+    {
+        skel->BindPose[d] = 1.0f;
+        skel->InverseBind[d] = 1.0f;
+    }
+    skel->BuildBoneNameLookup();
+    cleanup.RuntimeId = skStore.CreateRuntime(cleanup.SkeletonId);
+    ASSERT_NE(cleanup.RuntimeId, 0u);
+
+    // Build a 1-second clip that translates the socket bone along +X from (0, 1, 0) to (6, 1, 0).
+    const GUID clipGuid = GUID::Generate();
+    AnimKeyframe k0{};
+    k0.time = 0.0f;
+    k0.translation[0] = 0.0f;
+    k0.translation[1] = 1.0f;
+    k0.translation[2] = 0.0f;
+    k0.rotation[3] = 1.0f;
+    k0.scale[0] = k0.scale[1] = k0.scale[2] = 1.0f;
+    AnimKeyframe k1 = k0;
+    k1.time = 1.0f;
+    k1.translation[0] = 6.0f;
+
+    AnimChannel ch{};
+    ch.boneIndex = 0u;
+    ch.targetName = "WeaponSocket";
+    ch.targetNameId = HashStringId(ch.targetName);
+    ch.path = AnimPath::Translation;
+    ch.keys = {k0, k1};
+
+    auto clip = MakeShared<AnimationClip>(clipGuid, std::filesystem::path("Synthetic://SocketSweep"));
+    clip->SetChannelsAndDurationForTest({ch}, 1.0f);
+    Renderer::ClipStore::Instance().RegisterRuntimeClip(clipGuid, clip);
+    const uint32 clipIndex = Renderer::ClipStore::Instance().GetIndexIfPresent(clipGuid);
+    ASSERT_NE(clipIndex, 0u);
+
+    ECS::World world;
+    world.SetHeadless(true);
+    PhysicsECS::RegisterPhysicsWorldHooks(world);
+
+    // The character that AnimationSystem poses.
+    const ECS::EntityHandle character = world.CreateEntity();
+    Components::SkeletonRef skelRef{};
+    skelRef.skeletonId = cleanup.SkeletonId;
+    skelRef.runtimeId = cleanup.RuntimeId;
+    Components::AnimatorRef animRef{};
+    animRef.ClipIndex = clipIndex;
+    animRef.Speed = 1.0f;
+    animRef.Flags = 0u;
+    world.AddComponentImmediate(character, Components::Transform{});
+    world.AddComponentImmediate(character, Components::WorldTransform{});
+    world.AddComponentImmediate(character, skelRef);
+    world.AddComponentImmediate(character, animRef);
+
+    // The socket that BoneSocketSystem moves with the bone.
+    const ECS::EntityHandle socket = world.CreateEntity();
+    Components::BoneSocket boneSocket{};
+    boneSocket.SetBoneName("WeaponSocket");
+    world.AddComponentImmediate(socket, Components::Parent{character});
+    world.AddComponentImmediate(socket, Components::Transform{});
+    world.AddComponentImmediate(socket, Components::WorldTransform{});
+    world.AddComponentImmediate(socket, boneSocket);
+
+    // Kinematic collider child attached to the animated socket.
+    const ECS::EntityHandle socketCollider = world.CreateEntity();
+    world.AddComponentImmediate(socketCollider, Components::Parent{socket});
+    world.AddComponentImmediate(socketCollider, Components::Transform{});
+    world.AddComponentImmediate(socketCollider, Components::WorldTransform{});
+    Components::PhysicsBody kinematicBody{};
+    kinematicBody.motionType = Physics::MotionType::Kinematic;
+    Components::PhysicsCollider colliderComp{};
+    colliderComp.layer = Physics::Layers::Kinematic;
+    Components::SphereColliderShape colliderShape{};
+    colliderShape.radius = 0.5f;
+    world.AddComponentImmediate(socketCollider, kinematicBody);
+    world.AddComponentImmediate(socketCollider, colliderComp);
+    world.AddComponentImmediate(socketCollider, colliderShape);
+
+    // Dynamic target sphere placed along the socket sweep path at X = 2.0, Y = 1.0, Z = 0.0.
+    const ECS::EntityHandle target = world.CreateEntity();
+    Components::Transform targetTransform = Components::Transform::FromTRS(
+        Mathematics::WorldPosition{2.0, 1.0, 0.0},
+        Mathematics::Quaternion::Identity(),
+        Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+    Components::WorldTransform targetWorld{};
+    targetWorld.Position = targetTransform.Position;
+    targetWorld.Basis = targetTransform.Basis;
+    Components::PhysicsBody targetBody{};
+    targetBody.motionType = Physics::MotionType::Dynamic;
+    targetBody.mass = 1.0f;
+    targetBody.gravityScale = 0.0f;
+    targetBody.allowSleep = false;
+    Components::PhysicsCollider targetCollider{};
+    targetCollider.layer = Physics::Layers::Dynamic;
+    Components::SphereColliderShape targetShape{};
+    targetShape.radius = 0.5f;
+    world.AddComponentImmediate(target, targetTransform);
+    world.AddComponentImmediate(target, targetWorld);
+    world.AddComponentImmediate(target, targetBody);
+    world.AddComponentImmediate(target, targetCollider);
+    world.AddComponentImmediate(target, targetShape);
+
+    ECS::SystemScheduleBuilder builder;
+    Renderer::AddRenderingSystemsToSchedule(builder, nullptr);
+    PhysicsECS::AddPhysicsSystemsToSchedule(builder);
+    ECS::SystemManager systems;
+    builder.BuildAndRegisterWithWaves(systems, ECS::ScheduleCompleteness::Partial);
+
+    constexpr float32 kStep = 1.0f / 60.0f;
+    world.GetSimulationClock().SetFixedDeltaSeconds(kStep);
+    for (int frame = 0; frame < 45; ++frame)
+    {
+        systems.Update(world, kStep);
+        world.ProcessCommands();
+    }
+
+    const auto* resolvedSocketBody = world.GetComponent<Components::PhysicsBody>(socketCollider);
+    const auto* resolvedTargetBody = world.GetComponent<Components::PhysicsBody>(target);
+    ASSERT_NE(resolvedSocketBody, nullptr);
+    ASSERT_TRUE(resolvedSocketBody->body.IsValid());
+    ASSERT_NE(resolvedTargetBody, nullptr);
+    ASSERT_TRUE(resolvedTargetBody->body.IsValid());
+
+    auto& pw = PhysicsECS::PhysicsWorldService::Get();
+    const Physics::Transform socketPose = pw.GetBodyTransform(resolvedSocketBody->body);
+    const Physics::Transform targetPose = pw.GetBodyTransform(resolvedTargetBody->body);
+
+    // At 0.75 s (45 frames at 60 Hz), the socket reaches X > 4.0 and pushes the target past X = 3.0.
+    EXPECT_GT(socketPose.position.X, 4.0)
+        << "kinematic collider did not track moving animated socket";
+    EXPECT_NEAR(socketPose.position.Y, 1.0, 0.05);
+    EXPECT_GT(targetPose.position.X, 3.0)
+        << "animated socket collider failed to collide with and push dynamic target";
+
+    // Prevent OnRemove hooks from colliding with StoreCleanup teardown order.
+    world.Clear();
+    world.ProcessCommands();
+}
+
+namespace
+{
+void ExpectBasisNear(const GameEngine::Mathematics::Matrix3x3& actual,
+                     const GameEngine::Mathematics::Matrix3x3& expected,
+                     GameEngine::float32 epsilon)
+{
+    const glm::mat3& actualGlm = actual.GetGLM();
+    const glm::mat3& expectedGlm = expected.GetGLM();
+    for (int column = 0; column < 3; ++column)
+    {
+        for (int row = 0; row < 3; ++row)
+            EXPECT_NEAR(actualGlm[column][row], expectedGlm[column][row], epsilon);
+    }
+}
+
+GameEngine::Physics::ShapeHandle CreateUnitBoxShape(GameEngine::Physics::PhysicsWorld& physics,
+                                                    GameEngine::float32 halfExtentX = 0.5f)
+{
+    GameEngine::Physics::BoxShapeDef boxDef{};
+    boxDef.halfExtents = GameEngine::Mathematics::Vector3(halfExtentX, 0.5f, 0.5f);
+    return physics.CreateShape(boxDef);
+}
+
+std::pair<GameEngine::ECS::EntityHandle, GameEngine::Physics::BodyHandle> CreateDynamicWritebackEntity(
+    GameEngine::ECS::World& world,
+    GameEngine::Physics::PhysicsWorld& physics,
+    GameEngine::Physics::ShapeHandle shape,
+    const GameEngine::Mathematics::WorldPosition& position,
+    const GameEngine::Mathematics::Quaternion& rotation = GameEngine::Mathematics::Quaternion::Identity(),
+    GameEngine::ECS::EntityHandle parent = {},
+    GameEngine::Physics::MotionType motionType = GameEngine::Physics::MotionType::Dynamic)
+{
+    using namespace GameEngine;
+    const ECS::EntityHandle entity = world.CreateEntity();
+    const auto& rotationGlm = rotation.GetGLM();
+    Physics::BodySettings bodySettings{};
+    bodySettings.shape = shape;
+    bodySettings.motionType = motionType;
+    bodySettings.layer = motionType == Physics::MotionType::Static ? Physics::Layers::Static : Physics::Layers::Dynamic;
+    bodySettings.mass = 1.0f;
+    bodySettings.position = position;
+    bodySettings.rotation = Physics::Quaternion(rotationGlm.w, rotationGlm.x, rotationGlm.y, rotationGlm.z);
+    bodySettings.startAwake = true;
+    bodySettings.userData = entity.Bits();
+    const Physics::BodyHandle bodyHandle = physics.CreateBody(bodySettings);
+
+    if (parent.IsValid())
+        world.AddComponentImmediate(entity, Components::Parent{parent});
+    const Components::Transform transform =
+        Components::Transform::FromTRS(position, Mathematics::Quaternion::Identity(), Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+    Components::WorldTransform worldTransform{transform.Position, transform.Basis};
+    Components::PhysicsBody physicsBody{};
+    physicsBody.motionType = motionType;
+    physicsBody.body = bodyHandle;
+    physicsBody.initialized = true;
+    world.AddComponentImmediate(entity, transform);
+    world.AddComponentImmediate(entity, worldTransform);
+    world.AddComponentImmediate(entity, physicsBody);
+    return {entity, bodyHandle};
+}
+
+GameEngine::ECS::EntityHandle CreateParentPoseEntity(GameEngine::ECS::World& world,
+                                                     const GameEngine::Mathematics::WorldPosition& position,
+                                                     const GameEngine::Mathematics::Quaternion& rotation,
+                                                     GameEngine::ECS::EntityHandle parent = {})
+{
+    using namespace GameEngine;
+    const ECS::EntityHandle entity = world.CreateEntity();
+    if (parent.IsValid())
+        world.AddComponentImmediate(entity, Components::Parent{parent});
+    const Components::Transform transform =
+        Components::Transform::FromTRS(position, rotation, Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+    Components::WorldTransform worldTransform{transform.Position, transform.Basis};
+    worldTransform.Version = 1u;
+    world.AddComponentImmediate(entity, transform);
+    world.AddComponentImmediate(entity, worldTransform);
+    return entity;
+}
+
+std::pair<GameEngine::ECS::EntityHandle, GameEngine::Physics::BodyHandle> CreateKinematicStepEntity(
+    GameEngine::ECS::World& world,
+    GameEngine::Physics::PhysicsWorld& physics,
+    GameEngine::Physics::ShapeHandle shape,
+    GameEngine::float64 startY,
+    GameEngine::uint32 initialWorldVersion)
+{
+    using namespace GameEngine;
+    const ECS::EntityHandle entity = world.CreateEntity();
+    const Components::Transform transform = Components::Transform::FromTRS(
+        Mathematics::WorldPosition(0.0, startY, 0.0), Mathematics::Quaternion::Identity(), Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+    Components::WorldTransform worldTransform{};
+    if (initialWorldVersion > 0u)
+    {
+        worldTransform.Position = transform.Position;
+        worldTransform.Basis = transform.Basis;
+        worldTransform.Version = initialWorldVersion;
+    }
+    Physics::BodySettings bodySettings{};
+    bodySettings.motionType = Physics::MotionType::Kinematic;
+    bodySettings.shape = shape;
+    bodySettings.position = transform.Position;
+    bodySettings.layer = Physics::Layers::Kinematic;
+    bodySettings.userData = entity.Bits();
+    Components::PhysicsBody physicsBody{};
+    physicsBody.motionType = Physics::MotionType::Kinematic;
+    physicsBody.body = physics.CreateBody(bodySettings);
+    physicsBody.shape = shape;
+    physicsBody.initialized = true;
+    world.AddComponentImmediate(entity, transform);
+    world.AddComponentImmediate(entity, worldTransform);
+    world.AddComponentImmediate(entity, physicsBody);
+    world.AddComponentImmediate(entity, Components::KinematicBody{});
+    return {entity, physicsBody.body};
+}
+
+std::size_t FindSystemWave(const GameEngine::ECS::SystemManager& manager, const char* targetName)
+{
+    const auto& waves = manager.GetExecutionPlan().Waves;
+    for (std::size_t waveIndex = 0u; waveIndex < waves.size(); ++waveIndex)
+    {
+        for (const std::size_t systemIndex : waves[waveIndex].SystemIndices)
+        {
+            const char* systemName = manager.GetSequentialSystemName(systemIndex);
+            if (systemName != nullptr && std::strcmp(systemName, targetName) == 0)
+                return waveIndex;
+        }
+    }
+    return waves.size();
+}
+} // namespace
+
+TEST(PhysicsWriteback, RestingDynamicBodyDoesNotStampTransformOrWorldTransformColumns)
+{
+    using namespace GameEngine;
+    using ComponentTransform = Components::Transform;
+
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.gravity = Mathematics::Vector3(0.0f, 0.0f, 0.0f);
+    ScopedPhysicsWorldService service(settings);
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+    ASSERT_TRUE(shape.IsValid());
+
+    ECS::World world;
+    const auto [resting, restingHandle] =
+        CreateDynamicWritebackEntity(world, physics, shape, Mathematics::WorldPosition(10.0, 2.0, -4.0));
+    ASSERT_TRUE(restingHandle.IsValid());
+
+    PhysicsECS::PhysicsWritebackSystem writeback;
+    writeback.Update(world, 1.0f / 60.0f);
+    const uint64 transformVersionAfterFirst =
+        world.GetEntityColumnVersion(resting, ECS::GetComponentTypeId<ComponentTransform>());
+    const uint64 worldVersionAfterFirst =
+        world.GetEntityColumnVersion(resting, ECS::GetComponentTypeId<Components::WorldTransform>());
+
+    world.NextGlobalSystemVersion();
+    writeback.Update(world, 1.0f / 60.0f);
+    EXPECT_EQ(world.GetEntityColumnVersion(resting, ECS::GetComponentTypeId<ComponentTransform>()),
+              transformVersionAfterFirst);
+    EXPECT_EQ(world.GetEntityColumnVersion(resting, ECS::GetComponentTypeId<Components::WorldTransform>()),
+              worldVersionAfterFirst);
+}
+
+TEST(PhysicsWriteback, ParentedDynamicBodyInvertsPositionAndBasis)
+{
+    using namespace GameEngine;
+    using ComponentTransform = Components::Transform;
+
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.gravity = Mathematics::Vector3(0.0f, 0.0f, 0.0f);
+    ScopedPhysicsWorldService service(settings);
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+    ASSERT_TRUE(shape.IsValid());
+
+    ECS::World world;
+    const ECS::EntityHandle parent = CreateParentPoseEntity(
+        world, Mathematics::WorldPosition(10.0, 0.0, 0.0),
+        Components::QuaternionFromEulerXYZDegrees(0.0f, 90.0f, 0.0f));
+    const Mathematics::WorldPosition childWorldPos(15.0, 2.0, 0.0);
+    const Mathematics::Quaternion childWorldRot = Components::QuaternionFromEulerXYZDegrees(0.0f, 0.0f, 30.0f);
+    const auto [child, childHandle] =
+        CreateDynamicWritebackEntity(world, physics, shape, childWorldPos, childWorldRot, parent);
+    ASSERT_TRUE(childHandle.IsValid());
+
+    PhysicsECS::PhysicsWritebackSystem writeback;
+    writeback.Update(world, 1.0f / 60.0f);
+
+    Components::WorldTransform recomposed{};
+    Components::ComposeWorldPose(*world.GetComponent<Components::WorldTransform>(parent),
+                                 *world.GetComponent<ComponentTransform>(child), recomposed);
+    const auto* childWorldTransform = world.GetComponent<Components::WorldTransform>(child);
+    EXPECT_NEAR(recomposed.Position.X, childWorldPos.X, 1e-4);
+    EXPECT_NEAR(recomposed.Position.Y, childWorldPos.Y, 1e-4);
+    EXPECT_NEAR(recomposed.Position.Z, childWorldPos.Z, 1e-4);
+    ExpectBasisNear(recomposed.Basis, childWorldTransform->Basis, 1e-4f);
+    const auto* childLocal = world.GetComponent<ComponentTransform>(child);
+    EXPECT_GT(std::abs(childLocal->Position.X - childWorldPos.X) + std::abs(childLocal->Position.Z - childWorldPos.Z),
+              1.0);
+}
+
+TEST(PhysicsWriteback, ExternalLocalBasisRescaleUpdatesParentedWorldTransformAndCache)
+{
+    using namespace GameEngine;
+    using ComponentTransform = Components::Transform;
+
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.gravity = Mathematics::Vector3(0.0f, 0.0f, 0.0f);
+    ScopedPhysicsWorldService service(settings);
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+    ASSERT_TRUE(shape.IsValid());
+
+    ECS::World world;
+    const ECS::EntityHandle parent = CreateParentPoseEntity(
+        world, Mathematics::WorldPosition(10.0, 0.0, 0.0),
+        Components::QuaternionFromEulerXYZDegrees(0.0f, 90.0f, 0.0f));
+    const auto [child, childHandle] = CreateDynamicWritebackEntity(
+        world, physics, shape, Mathematics::WorldPosition(15.0, 2.0, 0.0),
+        Components::QuaternionFromEulerXYZDegrees(0.0f, 0.0f, 30.0f), parent);
+    ASSERT_TRUE(childHandle.IsValid());
+
+    PhysicsECS::PhysicsWritebackSystem writeback;
+    writeback.Update(world, 1.0f / 60.0f);
+
+    world.NextGlobalSystemVersion();
+    auto* editableLocal = world.GetComponentForWrite<ComponentTransform>(child);
+    editableLocal->Basis =
+        ComponentTransform::FromTRS(editableLocal->Position, editableLocal->GetRotation(), Mathematics::Vector3(3.0f, 3.0f, 3.0f))
+            .Basis;
+    writeback.Update(world, 1.0f / 60.0f);
+
+    const glm::mat3& basis = world.GetComponent<Components::WorldTransform>(child)->Basis.GetGLM();
+    EXPECT_NEAR(glm::length(basis[0]), 3.0f, 1e-3f);
+    EXPECT_NEAR(glm::length(basis[1]), 3.0f, 1e-3f);
+    EXPECT_NEAR(glm::length(basis[2]), 3.0f, 1e-3f);
+    EXPECT_NEAR(world.GetComponent<Components::PhysicsBody>(child)->WritebackRecord.CachedWorldScale.x, 3.0f, 1e-3f);
+}
+
+TEST(PhysicsWriteback, MovingParentUpdatesChildLocalTransformWithoutStampingWorldTransform)
+{
+    using namespace GameEngine;
+    using ComponentTransform = Components::Transform;
+
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.gravity = Mathematics::Vector3(0.0f, 0.0f, 0.0f);
+    ScopedPhysicsWorldService service(settings);
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+    ASSERT_TRUE(shape.IsValid());
+
+    ECS::World world;
+    const ECS::EntityHandle parent = CreateParentPoseEntity(
+        world, Mathematics::WorldPosition(10.0, 0.0, 0.0),
+        Components::QuaternionFromEulerXYZDegrees(0.0f, 90.0f, 0.0f));
+    const Mathematics::WorldPosition childWorldPos(15.0, 2.0, 0.0);
+    const auto [child, childHandle] = CreateDynamicWritebackEntity(
+        world, physics, shape, childWorldPos, Components::QuaternionFromEulerXYZDegrees(0.0f, 0.0f, 30.0f), parent);
+    ASSERT_TRUE(childHandle.IsValid());
+
+    PhysicsECS::PhysicsWritebackSystem writeback;
+    writeback.Update(world, 1.0f / 60.0f);
+
+    const uint64 worldVersionBefore =
+        world.GetEntityColumnVersion(child, ECS::GetComponentTypeId<Components::WorldTransform>());
+    const uint64 localVersionBefore =
+        world.GetEntityColumnVersion(child, ECS::GetComponentTypeId<ComponentTransform>());
+    world.NextGlobalSystemVersion();
+    PlaceEntityAt(world, parent, Mathematics::WorldPosition(12.0, 0.0, 3.0));
+    writeback.Update(world, 1.0f / 60.0f);
+
+    EXPECT_GT(world.GetEntityColumnVersion(child, ECS::GetComponentTypeId<ComponentTransform>()), localVersionBefore);
+    EXPECT_EQ(world.GetEntityColumnVersion(child, ECS::GetComponentTypeId<Components::WorldTransform>()),
+              worldVersionBefore);
+    Components::WorldTransform recomposed{};
+    Components::ComposeWorldPose(*world.GetComponent<Components::WorldTransform>(parent),
+                                 *world.GetComponent<ComponentTransform>(child), recomposed);
+    EXPECT_NEAR(recomposed.Position.X, childWorldPos.X, 1e-4);
+    EXPECT_NEAR(recomposed.Position.Y, childWorldPos.Y, 1e-4);
+    EXPECT_NEAR(recomposed.Position.Z, childWorldPos.Z, 1e-4);
+    ExpectBasisNear(recomposed.Basis, world.GetComponent<Components::WorldTransform>(child)->Basis, 1e-4f);
+}
+
+TEST(PhysicsWriteback, RemovingParentRestoresWorldPoseInLocalTransform)
+{
+    using namespace GameEngine;
+    using ComponentTransform = Components::Transform;
+
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.gravity = Mathematics::Vector3(0.0f, 0.0f, 0.0f);
+    ScopedPhysicsWorldService service(settings);
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+    ASSERT_TRUE(shape.IsValid());
+
+    ECS::World world;
+    const ECS::EntityHandle parent = CreateParentPoseEntity(
+        world, Mathematics::WorldPosition(10.0, 0.0, 0.0),
+        Components::QuaternionFromEulerXYZDegrees(0.0f, 90.0f, 0.0f));
+    const Mathematics::WorldPosition childWorldPos(15.0, 2.0, 0.0);
+    const auto [child, childHandle] = CreateDynamicWritebackEntity(
+        world, physics, shape, childWorldPos, Components::QuaternionFromEulerXYZDegrees(0.0f, 0.0f, 30.0f), parent);
+    ASSERT_TRUE(childHandle.IsValid());
+
+    PhysicsECS::PhysicsWritebackSystem writeback;
+    writeback.Update(world, 1.0f / 60.0f);
+    world.RemoveComponentImmediate<Components::Parent>(child);
+    writeback.Update(world, 1.0f / 60.0f);
+
+    const auto* localTransform = world.GetComponent<ComponentTransform>(child);
+    EXPECT_NEAR(localTransform->Position.X, childWorldPos.X, 1e-4);
+    EXPECT_NEAR(localTransform->Position.Y, childWorldPos.Y, 1e-4);
+    EXPECT_NEAR(localTransform->Position.Z, childWorldPos.Z, 1e-4);
+    ExpectBasisNear(localTransform->Basis, world.GetComponent<Components::WorldTransform>(child)->Basis, 1e-4f);
+}
+
+TEST(PhysicsWriteback, DynamicGrandparentThroughNonPhysicsParentInvertsChildPose)
+{
+    using namespace GameEngine;
+    using ComponentTransform = Components::Transform;
+
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.gravity = Mathematics::Vector3(0.0f, 0.0f, 0.0f);
+    ScopedPhysicsWorldService service(settings);
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+    ASSERT_TRUE(shape.IsValid());
+
+    ECS::World world;
+    const Mathematics::WorldPosition childPos(20.0, 4.0, -7.0);
+    // Create child before grandparent to exercise Pass 2 resolution independent of iteration order.
+    const auto [child, childHandle] = CreateDynamicWritebackEntity(world, physics, shape, childPos);
+    const ECS::EntityHandle intermediate = CreateParentPoseEntity(
+        world, Mathematics::WorldPosition(2.0, 0.0, 0.0), Mathematics::Quaternion::Identity());
+    const auto [grandparent, grandparentHandle] = CreateDynamicWritebackEntity(
+        world, physics, shape, Mathematics::WorldPosition(20.0, 1.0, 0.0),
+        Components::QuaternionFromEulerXYZDegrees(0.0f, 90.0f, 0.0f));
+    ASSERT_TRUE(childHandle.IsValid());
+    ASSERT_TRUE(grandparentHandle.IsValid());
+    world.GetComponentForWrite<Components::WorldTransform>(grandparent)->Position = Mathematics::WorldPosition(0.0, 0.0, 0.0);
+    world.AddComponentImmediate(child, Components::Parent{intermediate});
+    world.AddComponentImmediate(intermediate, Components::Parent{grandparent});
+
+    PhysicsECS::PhysicsWritebackSystem writeback;
+    writeback.Update(world, 1.0f / 60.0f);
+
+    Components::WorldTransform expectedIntermediate{};
+    Components::ComposeWorldPose(*world.GetComponent<Components::WorldTransform>(grandparent),
+                                 *world.GetComponent<ComponentTransform>(intermediate), expectedIntermediate);
+    Components::WorldTransform recomposed{};
+    Components::ComposeWorldPose(expectedIntermediate, *world.GetComponent<ComponentTransform>(child), recomposed);
+    EXPECT_NEAR(recomposed.Position.X, childPos.X, 1e-4);
+    EXPECT_NEAR(recomposed.Position.Y, childPos.Y, 1e-4);
+    EXPECT_NEAR(recomposed.Position.Z, childPos.Z, 1e-4);
+    ExpectBasisNear(recomposed.Basis, world.GetComponent<Components::WorldTransform>(child)->Basis, 1e-4f);
+}
+
+TEST(PhysicsWriteback, KinematicGrandparentThroughNonPhysicsParentInvertsChildPose)
+{
+    using namespace GameEngine;
+    using ComponentTransform = Components::Transform;
+
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.gravity = Mathematics::Vector3(0.0f, 0.0f, 0.0f);
+    ScopedPhysicsWorldService service(settings);
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+    ASSERT_TRUE(shape.IsValid());
+
+    ECS::World world;
+    const auto [kinematicRoot, kinematicHandle] = CreateKinematicStepEntity(world, physics, shape, 0.0, 2u);
+    ASSERT_TRUE(kinematicHandle.IsValid());
+    world.GetComponentForWrite<ComponentTransform>(kinematicRoot)->Position = Mathematics::WorldPosition(30.0, 0.0, 0.0);
+    world.GetComponentForWrite<Components::WorldTransform>(kinematicRoot)->Position =
+        Mathematics::WorldPosition(30.0, 0.0, 0.0);
+
+    // Leave intermediate WorldTransform stale, as after kinematic step sync before TransformHierarchyLate.
+    const ECS::EntityHandle intermediate = CreateParentPoseEntity(
+        world, Mathematics::WorldPosition(2.0, 0.0, 0.0), Mathematics::Quaternion::Identity(), kinematicRoot);
+    const auto [child, childHandle] = CreateDynamicWritebackEntity(
+        world, physics, shape, Mathematics::WorldPosition(35.0, 1.0, 0.0),
+        Mathematics::Quaternion::Identity(), intermediate);
+    ASSERT_TRUE(childHandle.IsValid());
+
+    PhysicsECS::PhysicsWritebackSystem writeback;
+    writeback.Update(world, 1.0f / 60.0f);
+
+    const auto* childLocal = world.GetComponent<ComponentTransform>(child);
+    EXPECT_NEAR(childLocal->Position.X, 3.0, 1e-4);
+    EXPECT_NEAR(childLocal->Position.Y, 1.0, 1e-4);
+    EXPECT_NEAR(childLocal->Position.Z, 0.0, 1e-4);
+}
+
+TEST(PhysicsWriteback, DynamicBodyUnderMovingCharacterInvertsAgainstCurrentFramePose)
+{
+    using namespace GameEngine;
+    using ComponentTransform = Components::Transform;
+
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.gravity = Mathematics::Vector3(0.0f, 0.0f, 0.0f);
+    ScopedPhysicsWorldService service(settings);
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+    ASSERT_TRUE(shape.IsValid());
+
+    ECS::World world;
+    PhysicsECS::RegisterPhysicsWorldHooks(world);
+
+    Physics::CharacterSettings characterSettings{};
+    characterSettings.position = Mathematics::WorldPosition(10.0, 0.0, 0.0);
+    characterSettings.radius = 0.4f;
+    characterSettings.height = 1.8f;
+    const Physics::CharacterHandle characterHandle = physics.CreateCharacter(characterSettings);
+    ASSERT_TRUE(characterHandle.IsValid());
+
+    const ECS::EntityHandle hero = world.CreateEntity();
+    const ComponentTransform heroTransform = ComponentTransform::FromTRS(
+        characterSettings.position, Mathematics::Quaternion::Identity(), Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+    Components::WorldTransform heroWorld{heroTransform.Position, heroTransform.Basis};
+    heroWorld.Version = 1u;
+    Components::CharacterController characterController{};
+    characterController.character = characterHandle;
+    characterController.initialized = true;
+    world.AddComponentImmediate(hero, heroTransform);
+    world.AddComponentImmediate(hero, heroWorld);
+    world.AddComponentImmediate(hero, characterController);
+
+    const ECS::EntityHandle intermediate = CreateParentPoseEntity(
+        world, Mathematics::WorldPosition(1.0, 0.0, 0.0), Mathematics::Quaternion::Identity(), hero);
+    const Mathematics::WorldPosition propWorldPos(18.0, 2.0, 0.0);
+    const auto [prop, propHandle] = CreateDynamicWritebackEntity(
+        world, physics, shape, propWorldPos, Mathematics::Quaternion::Identity(), intermediate);
+    ASSERT_TRUE(propHandle.IsValid());
+
+    ECS::SystemScheduleBuilder builder;
+    Engine::Renderer::AddTransformHierarchyToSchedule(builder, {});
+    PhysicsECS::AddPhysicsSystemsToSchedule(builder);
+    JobSystem::WorkStealingThreadPool threadPool(2);
+    ECS::SystemManager manager(&threadPool);
+    builder.BuildAndRegisterWithWaves(manager);
+
+    const std::size_t charWave = FindSystemWave(manager, "CharacterControllerWriteback");
+    const std::size_t bodyWave = FindSystemWave(manager, "PhysicsWriteback");
+    ASSERT_LT(charWave, manager.GetExecutionPlan().Waves.size());
+    EXPECT_LT(charWave, bodyWave);
+
+    constexpr float32 kFrame = 1.0f / 60.0f;
+    RunScheduledFrame(world, manager, kFrame);
+
+    // Move the character backend pose directly before the next frame so CharacterControllerWriteback
+    // writes X = 14.0 while intermediate still holds the prior frame's WorldTransform.
+    physics.SetCharacterPosition(characterHandle, Mathematics::WorldPosition(14.0, 0.0, 0.0));
+    RunScheduledFrame(world, manager, kFrame);
+
+    const auto* propLocal = world.GetComponent<ComponentTransform>(prop);
+    EXPECT_NEAR(world.GetComponent<Components::WorldTransform>(hero)->Position.X, 14.0, 1e-4);
+    EXPECT_NEAR(propLocal->Position.X, 3.0, 1e-4);
+    EXPECT_NEAR(propLocal->Position.Y, 2.0, 1e-4);
+    EXPECT_NEAR(propLocal->Position.Z, 0.0, 1e-4);
+}
+
+TEST(PhysicsWriteback, SelfParentAndTwoNodeCycleFallBackToWorldPose)
+{
+    using namespace GameEngine;
+    using ComponentTransform = Components::Transform;
+
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.gravity = Mathematics::Vector3(0.0f, 0.0f, 0.0f);
+    ScopedPhysicsWorldService service(settings);
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+    ASSERT_TRUE(shape.IsValid());
+
+    ECS::World world;
+    const auto [entity, bodyHandle] =
+        CreateDynamicWritebackEntity(world, physics, shape, Mathematics::WorldPosition(10.0, 2.0, -4.0));
+    ASSERT_TRUE(bodyHandle.IsValid());
+
+    PhysicsECS::PhysicsWritebackSystem writeback;
+    world.AddComponentImmediate(entity, Components::Parent{entity});
+    writeback.Update(world, 1.0f / 60.0f);
+    EXPECT_NEAR(world.GetComponent<ComponentTransform>(entity)->Position.X, 10.0, 1e-4);
+
+    const ECS::EntityHandle cyclePeer = CreateParentPoseEntity(
+        world, Mathematics::WorldPosition(4.0, 0.0, 0.0), Mathematics::Quaternion::Identity(), entity);
+    world.GetComponentForWrite<Components::Parent>(entity)->Entity = cyclePeer;
+    writeback.Update(world, 1.0f / 60.0f);
+    EXPECT_NEAR(world.GetComponent<ComponentTransform>(entity)->Position.X, 10.0, 1e-4);
+}
+
+TEST(PhysicsWriteback, SharedParentCacheBreaksCycleForMemberWhileComposingSibling)
+{
+    using namespace GameEngine;
+    using ComponentTransform = Components::Transform;
+
+    for (bool siblingFirst : {false, true})
+    {
+        Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+        settings.gravity = Mathematics::Vector3(0.0f, 0.0f, 0.0f);
+        ScopedPhysicsWorldService service(settings);
+        auto& physics = PhysicsECS::PhysicsWorldService::Get();
+        const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+        ASSERT_TRUE(shape.IsValid());
+
+        ECS::World world;
+        ECS::EntityHandle sibling{};
+        Physics::BodyHandle siblingHandle{};
+        if (siblingFirst)
+        {
+            const auto created =
+                CreateDynamicWritebackEntity(world, physics, shape, Mathematics::WorldPosition(20.0, 0.0, 0.0));
+            sibling = created.first;
+            siblingHandle = created.second;
+            ASSERT_TRUE(siblingHandle.IsValid());
+        }
+
+        const auto [cycleMember, cycleMemberHandle] =
+            CreateDynamicWritebackEntity(world, physics, shape, Mathematics::WorldPosition(10.0, 0.0, 0.0));
+        ASSERT_TRUE(cycleMemberHandle.IsValid());
+        world.GetComponentForWrite<Components::WorldTransform>(cycleMember)->Version = 1u;
+
+        if (!siblingFirst)
+        {
+            const auto created =
+                CreateDynamicWritebackEntity(world, physics, shape, Mathematics::WorldPosition(20.0, 0.0, 0.0));
+            sibling = created.first;
+            siblingHandle = created.second;
+            ASSERT_TRUE(siblingHandle.IsValid());
+        }
+
+        const ECS::EntityHandle cyclePeer = CreateParentPoseEntity(
+            world, Mathematics::WorldPosition(4.0, 0.0, 0.0), Mathematics::Quaternion::Identity(), cycleMember);
+        world.AddComponentImmediate(cycleMember, Components::Parent{cyclePeer});
+        world.AddComponentImmediate(sibling, Components::Parent{cyclePeer});
+
+        PhysicsECS::PhysicsWritebackSystem writeback;
+        writeback.Update(world, 1.0f / 60.0f);
+
+        // Cycle member falls back to world pose; sibling still resolves cyclePeer under cycleMember (10 + 4 = 14).
+        EXPECT_NEAR(world.GetComponent<ComponentTransform>(cycleMember)->Position.X, 10.0, 1e-4);
+        EXPECT_NEAR(world.GetComponent<ComponentTransform>(sibling)->Position.X, 6.0, 1e-4);
+    }
+}
+
+TEST(PhysicsWriteback, RestingHierarchyFastPathWakesOnParentEditDynamicAncestorMoveReparentAndReinit)
+{
+    using namespace GameEngine;
+    using ComponentTransform = Components::Transform;
+
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.gravity = Mathematics::Vector3(0.0f, 0.0f, 0.0f);
+
+    // (a)-(d) Direct parent move, dynamic grandparent move, reparenting, and de-init/re-init.
+    {
+        ScopedPhysicsWorldService service(settings);
+        auto& physics = PhysicsECS::PhysicsWorldService::Get();
+        const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+        ASSERT_TRUE(shape.IsValid());
+
+        ECS::World world;
+        const ECS::EntityHandle staticParent = CreateParentPoseEntity(
+            world, Mathematics::WorldPosition(10.0, 0.0, 0.0), Mathematics::Quaternion::Identity());
+        const ECS::EntityHandle otherParent = CreateParentPoseEntity(
+            world, Mathematics::WorldPosition(50.0, 0.0, 0.0), Mathematics::Quaternion::Identity());
+        const auto [childUnderStatic, staticChildHandle] = CreateDynamicWritebackEntity(
+            world, physics, shape, Mathematics::WorldPosition(15.0, 0.0, 0.0),
+            Mathematics::Quaternion::Identity(), staticParent);
+        ASSERT_TRUE(staticChildHandle.IsValid());
+
+        const auto [dynamicGrandparent, grandparentHandle] = CreateDynamicWritebackEntity(
+            world, physics, shape, Mathematics::WorldPosition(100.0, 0.0, 0.0));
+        ASSERT_TRUE(grandparentHandle.IsValid());
+        world.GetComponentForWrite<Components::WorldTransform>(dynamicGrandparent)->Version = 1u;
+        const ECS::EntityHandle intermediate = CreateParentPoseEntity(
+            world, Mathematics::WorldPosition(3.0, 0.0, 0.0), Mathematics::Quaternion::Identity(), dynamicGrandparent);
+        const auto [childUnderDynamic, dynamicChildHandle] = CreateDynamicWritebackEntity(
+            world, physics, shape, Mathematics::WorldPosition(108.0, 0.0, 0.0),
+            Mathematics::Quaternion::Identity(), intermediate);
+        ASSERT_TRUE(dynamicChildHandle.IsValid());
+
+        PhysicsECS::PhysicsWritebackSystem writeback;
+        for (int frame = 0; frame < 4; ++frame)
+        {
+            world.NextGlobalSystemVersion();
+            writeback.Update(world, 1.0f / 60.0f);
+        }
+        EXPECT_NEAR(world.GetComponent<ComponentTransform>(childUnderStatic)->Position.X, 5.0, 1e-4);
+        EXPECT_NEAR(world.GetComponent<ComponentTransform>(childUnderDynamic)->Position.X, 5.0, 1e-4);
+
+        // (a) A move of staticParent wakes resting childUnderStatic.
+        world.NextGlobalSystemVersion();
+        PlaceEntityAt(world, staticParent, Mathematics::WorldPosition(12.0, 0.0, 0.0));
+        writeback.Update(world, 1.0f / 60.0f);
+        EXPECT_NEAR(world.GetComponent<ComponentTransform>(childUnderStatic)->Position.X, 3.0, 1e-4);
+
+        // Warm resting fast path again, then (b) move dynamicGrandparent in physics only (no ECS write).
+        for (int frame = 0; frame < 3; ++frame)
+        {
+            world.NextGlobalSystemVersion();
+            writeback.Update(world, 1.0f / 60.0f);
+        }
+        const ECS::ComponentTypeId transformTypeId = ECS::GetComponentTypeId<ComponentTransform>();
+        const uint64 versionBeforeRest = world.GetEntityColumnVersion(childUnderStatic, transformTypeId);
+        world.NextGlobalSystemVersion();
+        writeback.Update(world, 1.0f / 60.0f);
+        EXPECT_EQ(world.GetEntityColumnVersion(childUnderStatic, transformTypeId), versionBeforeRest);
+
+        Physics::Transform movedGrandparent{};
+        movedGrandparent.position = Mathematics::WorldPosition(104.0, 0.0, 0.0);
+        physics.SetBodyTransform(grandparentHandle, movedGrandparent);
+        world.NextGlobalSystemVersion();
+        writeback.Update(world, 1.0f / 60.0f);
+        EXPECT_NEAR(world.GetComponent<ComponentTransform>(childUnderDynamic)->Position.X, 1.0, 1e-4);
+
+        // Warm resting fast path again, then (c) reparent childUnderStatic in place.
+        for (int frame = 0; frame < 3; ++frame)
+        {
+            world.NextGlobalSystemVersion();
+            writeback.Update(world, 1.0f / 60.0f);
+        }
+        world.NextGlobalSystemVersion();
+        world.GetComponentForWrite<Components::Parent>(childUnderStatic)->Entity = otherParent;
+        writeback.Update(world, 1.0f / 60.0f);
+        EXPECT_NEAR(world.GetComponent<ComponentTransform>(childUnderStatic)->Position.X, -35.0, 1e-4);
+
+        // (d) De-initializing childUnderStatic while otherParent moves invalidates its cached record.
+        world.NextGlobalSystemVersion();
+        world.GetComponentForWrite<Components::PhysicsBody>(childUnderStatic)->initialized = false;
+        PlaceEntityAt(world, otherParent, Mathematics::WorldPosition(40.0, 0.0, 0.0));
+        writeback.Update(world, 1.0f / 60.0f);
+
+        world.NextGlobalSystemVersion();
+        world.GetComponentForWrite<Components::PhysicsBody>(childUnderStatic)->initialized = true;
+        writeback.Update(world, 1.0f / 60.0f);
+        EXPECT_NEAR(world.GetComponent<ComponentTransform>(childUnderStatic)->Position.X, -25.0, 1e-4);
+    }
+
+    // (e) Intra-Pass-2 WorldTransform update invalidates sibling parent cache and settles prior sibling on next frame.
+    {
+        ScopedPhysicsWorldService service(settings);
+        auto& physics = PhysicsECS::PhysicsWorldService::Get();
+        const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+        ASSERT_TRUE(shape.IsValid());
+        ECS::World chainWorld;
+        const auto [firstChild, firstChildHandle] = CreateDynamicWritebackEntity(
+            chainWorld, physics, shape, Mathematics::WorldPosition(10.0, 0.0, 0.0));
+        const auto [midParent, midParentHandle] = CreateDynamicWritebackEntity(
+            chainWorld, physics, shape, Mathematics::WorldPosition(2.0, 0.0, 0.0));
+        const auto [secondChild, secondChildHandle] = CreateDynamicWritebackEntity(
+            chainWorld, physics, shape, Mathematics::WorldPosition(10.0, 0.0, 0.0));
+        const auto [rootBody, rootBodyHandle] = CreateDynamicWritebackEntity(
+            chainWorld, physics, shape, Mathematics::WorldPosition(0.0, 0.0, 0.0));
+        ASSERT_TRUE(firstChildHandle.IsValid() && midParentHandle.IsValid() && secondChildHandle.IsValid() &&
+                    rootBodyHandle.IsValid());
+        chainWorld.GetComponentForWrite<Components::WorldTransform>(rootBody)->Version = 1u;
+        chainWorld.GetComponentForWrite<Components::WorldTransform>(midParent)->Version = 1u;
+        // Attach all four to Parent in row order [firstChild, midParent, secondChild, rootBody] inside one
+        // archetype chunk so Pass 1 visits midParent before rootBody updates its WorldTransform scale.
+        const ECS::EntityHandle anchorParent = CreateParentPoseEntity(
+            chainWorld, Mathematics::WorldPosition(0.0, 0.0, 0.0), Mathematics::Quaternion::Identity());
+        chainWorld.AddComponentImmediate(firstChild, Components::Parent{midParent});
+        chainWorld.AddComponentImmediate(midParent, Components::Parent{rootBody});
+        chainWorld.AddComponentImmediate(secondChild, Components::Parent{midParent});
+        chainWorld.AddComponentImmediate(rootBody, Components::Parent{anchorParent});
+
+        PhysicsECS::PhysicsWritebackSystem chainWriteback;
+        chainWriteback.Update(chainWorld, 1.0f / 60.0f);
+
+        // Rescale rootBody (2x) and midParent (3x) externally so Pass 1 updates midParent against stale
+        // rootBody scale (3x), then Pass 2 updates midParent's WorldTransform scale to 6x after firstChild.
+        chainWorld.NextGlobalSystemVersion();
+        chainWorld.GetComponentForWrite<ComponentTransform>(rootBody)->Basis =
+            ComponentTransform::FromTRS(Mathematics::WorldPosition(0.0, 0.0, 0.0),
+                                        Mathematics::Quaternion::Identity(),
+                                        Mathematics::Vector3(2.0f, 2.0f, 2.0f))
+                .Basis;
+        chainWorld.GetComponentForWrite<ComponentTransform>(midParent)->Basis =
+            ComponentTransform::FromTRS(Mathematics::WorldPosition(2.0, 0.0, 0.0),
+                                        Mathematics::Quaternion::Identity(),
+                                        Mathematics::Vector3(3.0f, 3.0f, 3.0f))
+                .Basis;
+        chainWriteback.Update(chainWorld, 1.0f / 60.0f);
+
+        // secondChild (visited after midParent in Pass 2) sees midParent's cleared-cache 6x scale: (10 - 2) / 6.
+        EXPECT_NEAR(chainWorld.GetComponent<ComponentTransform>(secondChild)->Position.X, 8.0 / 6.0, 1e-3);
+
+        // Next quiet frame settles firstChild because chains with a physics ancestor always walk Pass 2.
+        chainWorld.NextGlobalSystemVersion();
+        chainWriteback.Update(chainWorld, 1.0f / 60.0f);
+        EXPECT_NEAR(chainWorld.GetComponent<ComponentTransform>(firstChild)->Position.X, 8.0 / 6.0, 1e-3);
+    }
+
+    // (f) 3-node cycle where ancestor initializes later still wakes resting cycle member (HasParent was false).
+    {
+        ScopedPhysicsWorldService service(settings);
+        auto& physics = PhysicsECS::PhysicsWorldService::Get();
+        const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+        ASSERT_TRUE(shape.IsValid());
+        ECS::World cycleWorld;
+        const auto [cycleChild, cycleChildHandle] = CreateDynamicWritebackEntity(
+            cycleWorld, physics, shape, Mathematics::WorldPosition(20.0, 0.0, 0.0));
+        const auto [cycleGrandparent, cycleGrandparentHandle] = CreateDynamicWritebackEntity(
+            cycleWorld, physics, shape, Mathematics::WorldPosition(10.0, 0.0, 0.0));
+        ASSERT_TRUE(cycleChildHandle.IsValid() && cycleGrandparentHandle.IsValid());
+        cycleWorld.GetComponentForWrite<Components::WorldTransform>(cycleGrandparent)->Version = 1u;
+        cycleWorld.GetComponentForWrite<Components::PhysicsBody>(cycleGrandparent)->initialized = false;
+        const ECS::EntityHandle cycleMid = CreateParentPoseEntity(
+            cycleWorld, Mathematics::WorldPosition(4.0, 0.0, 0.0), Mathematics::Quaternion::Identity(),
+            cycleGrandparent);
+        cycleWorld.AddComponentImmediate(cycleGrandparent, Components::Parent{cycleChild});
+        cycleWorld.AddComponentImmediate(cycleChild, Components::Parent{cycleMid});
+
+        PhysicsECS::PhysicsWritebackSystem cycleWriteback;
+        for (int frame = 0; frame < 3; ++frame)
+        {
+            cycleWorld.NextGlobalSystemVersion();
+            cycleWriteback.Update(cycleWorld, 1.0f / 60.0f);
+        }
+        EXPECT_NEAR(cycleWorld.GetComponent<ComponentTransform>(cycleChild)->Position.X, 20.0, 1e-4);
+
+        cycleWorld.NextGlobalSystemVersion();
+        cycleWorld.GetComponentForWrite<Components::PhysicsBody>(cycleGrandparent)->initialized = true;
+        cycleWriteback.Update(cycleWorld, 1.0f / 60.0f);
+        EXPECT_NEAR(cycleWorld.GetComponent<ComponentTransform>(cycleChild)->Position.X, 6.0, 1e-4);
+    }
+
+    // (g) Local Transform edit on a non-physics intermediate under a resting dynamic anchor (no WorldTransform write).
+    {
+        ScopedPhysicsWorldService service(settings);
+        auto& physics = PhysicsECS::PhysicsWorldService::Get();
+        const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+        ASSERT_TRUE(shape.IsValid());
+        ECS::World intermediateWorld;
+        const auto [anchorBody, anchorHandle] = CreateDynamicWritebackEntity(
+            intermediateWorld, physics, shape, Mathematics::WorldPosition(30.0, 0.0, 0.0));
+        ASSERT_TRUE(anchorHandle.IsValid());
+        intermediateWorld.GetComponentForWrite<Components::WorldTransform>(anchorBody)->Version = 1u;
+        const ECS::EntityHandle intermediateNode = CreateParentPoseEntity(
+            intermediateWorld, Mathematics::WorldPosition(2.0, 0.0, 0.0), Mathematics::Quaternion::Identity(),
+            anchorBody);
+        const auto [leafChild, leafHandle] = CreateDynamicWritebackEntity(
+            intermediateWorld, physics, shape, Mathematics::WorldPosition(40.0, 0.0, 0.0),
+            Mathematics::Quaternion::Identity(), intermediateNode);
+        ASSERT_TRUE(leafHandle.IsValid());
+
+        PhysicsECS::PhysicsWritebackSystem intermediateWriteback;
+        for (int frame = 0; frame < 3; ++frame)
+        {
+            intermediateWorld.NextGlobalSystemVersion();
+            intermediateWriteback.Update(intermediateWorld, 1.0f / 60.0f);
+        }
+        EXPECT_NEAR(intermediateWorld.GetComponent<ComponentTransform>(leafChild)->Position.X, 8.0, 1e-4);
+
+        // Edit only intermediateNode's local Transform (leaving its WorldTransform stale).
+        intermediateWorld.NextGlobalSystemVersion();
+        intermediateWorld.GetComponentForWrite<ComponentTransform>(intermediateNode)->Position =
+            Mathematics::WorldPosition(5.0, 0.0, 0.0);
+        intermediateWriteback.Update(intermediateWorld, 1.0f / 60.0f);
+        EXPECT_NEAR(intermediateWorld.GetComponent<ComponentTransform>(leafChild)->Position.X, 5.0, 1e-4);
+    }
+
+    // (h) Unrelated moving non-physics entity keeps resting non-physics parented child clean while
+    // still waking on a move of the parent or reparenting the parent onto a dynamic ancestor.
+    {
+        ScopedPhysicsWorldService service(settings);
+        auto& physics = PhysicsECS::PhysicsWorldService::Get();
+        const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+        ASSERT_TRUE(shape.IsValid());
+        ECS::World mixedWorld;
+        const ECS::EntityHandle mover = CreateParentPoseEntity(
+            mixedWorld, Mathematics::WorldPosition(0.0, 10.0, 0.0), Mathematics::Quaternion::Identity());
+        const ECS::EntityHandle staticRoot = CreateParentPoseEntity(
+            mixedWorld, Mathematics::WorldPosition(0.0, 0.0, 0.0), Mathematics::Quaternion::Identity());
+        const ECS::EntityHandle parentNode = CreateParentPoseEntity(
+            mixedWorld, Mathematics::WorldPosition(10.0, 0.0, 0.0), Mathematics::Quaternion::Identity(), staticRoot);
+        const auto [restingChild, restingHandle] = CreateDynamicWritebackEntity(
+            mixedWorld, physics, shape, Mathematics::WorldPosition(15.0, 0.0, 0.0),
+            Mathematics::Quaternion::Identity(), parentNode);
+        const auto [dynAncestor, dynAncestorHandle] = CreateDynamicWritebackEntity(
+            mixedWorld, physics, shape, Mathematics::WorldPosition(50.0, 0.0, 0.0));
+        ASSERT_TRUE(restingHandle.IsValid() && dynAncestorHandle.IsValid());
+        mixedWorld.GetComponentForWrite<Components::WorldTransform>(dynAncestor)->Version = 1u;
+
+        PhysicsECS::PhysicsWritebackSystem mixedWriteback;
+        mixedWorld.NextGlobalSystemVersion();
+        mixedWriteback.Update(mixedWorld, 1.0f / 60.0f);
+
+        const ECS::ComponentTypeId mixedTransformType = ECS::GetComponentTypeId<ComponentTransform>();
+        const ECS::ComponentTypeId mixedWorldTransformType = ECS::GetComponentTypeId<Components::WorldTransform>();
+        const uint64 childTransformVersionBefore =
+            mixedWorld.GetEntityColumnVersion(restingChild, mixedTransformType);
+        const uint64 childWorldVersionBefore =
+            mixedWorld.GetEntityColumnVersion(restingChild, mixedWorldTransformType);
+
+        for (int frame = 0; frame < 3; ++frame)
+        {
+            mixedWorld.NextGlobalSystemVersion();
+            mixedWorld.GetComponentForWrite<ComponentTransform>(mover)->Position.X += 1.0;
+            mixedWorld.GetComponentForWrite<Components::WorldTransform>(mover)->Position.X += 1.0;
+            mixedWriteback.Update(mixedWorld, 1.0f / 60.0f);
+        }
+        EXPECT_NEAR(mixedWorld.GetComponent<ComponentTransform>(restingChild)->Position.X, 5.0, 1e-4);
+        EXPECT_EQ(mixedWorld.GetEntityColumnVersion(restingChild, mixedTransformType), childTransformVersionBefore);
+        EXPECT_EQ(mixedWorld.GetEntityColumnVersion(restingChild, mixedWorldTransformType), childWorldVersionBefore);
+
+        // Moving parentNode while mover still moves wakes restingChild immediately.
+        mixedWorld.NextGlobalSystemVersion();
+        mixedWorld.GetComponentForWrite<ComponentTransform>(mover)->Position.X += 1.0;
+        mixedWorld.GetComponentForWrite<Components::WorldTransform>(mover)->Position.X += 1.0;
+        PlaceEntityAt(mixedWorld, parentNode, Mathematics::WorldPosition(12.0, 0.0, 0.0));
+        mixedWriteback.Update(mixedWorld, 1.0f / 60.0f);
+        EXPECT_NEAR(mixedWorld.GetComponent<ComponentTransform>(restingChild)->Position.X, 3.0, 1e-4);
+
+        // Reparent parentNode in place (no structural change) onto dynAncestor; Parent column change invalidates cache.
+        mixedWorld.NextGlobalSystemVersion();
+        mixedWorld.GetComponentForWrite<Components::Parent>(parentNode)->Entity = dynAncestor;
+        Physics::Transform movedAncestor{};
+        movedAncestor.position = Mathematics::WorldPosition(60.0, 0.0, 0.0);
+        physics.SetBodyTransform(dynAncestorHandle, movedAncestor);
+        mixedWriteback.Update(mixedWorld, 1.0f / 60.0f);
+        // Composed parentNode pose = 60 + 12 = 72 -> restingChild local X = 15 - 72 = -57.
+        EXPECT_NEAR(mixedWorld.GetComponent<ComponentTransform>(restingChild)->Position.X, -57.0, 1e-4);
+    }
+
+    // (i) Unrelated entity spawn/destroy preserves resting skip, while an archetype move of a cached
+    // root parent (no Parent column write) or adding a PhysicsBody to a higher ancestor invalidates it.
+    {
+        struct TestRootParentTag
+        {
+            uint32 Marker = 1u;
+        };
+
+        // Keep rootParent alone in its archetype so moving it leaves the old slot's bytes untouched
+        // (no swap-remove overwrite masking a stale cached pointer).
+        {
+            ScopedPhysicsWorldService service(settings);
+            auto& physics = PhysicsECS::PhysicsWorldService::Get();
+            const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+            ASSERT_TRUE(shape.IsValid());
+            ECS::World rootMoveWorld;
+            const ECS::EntityHandle rootParent = CreateParentPoseEntity(
+                rootMoveWorld, Mathematics::WorldPosition(10.0, 0.0, 0.0), Mathematics::Quaternion::Identity());
+            const auto [childUnderRoot, childUnderRootHandle] = CreateDynamicWritebackEntity(
+                rootMoveWorld, physics, shape, Mathematics::WorldPosition(25.0, 0.0, 0.0),
+                Mathematics::Quaternion::Identity(), rootParent);
+            ASSERT_TRUE(childUnderRootHandle.IsValid());
+
+            PhysicsECS::PhysicsWritebackSystem rootMoveWriteback;
+            for (int frame = 0; frame < 2; ++frame)
+            {
+                rootMoveWorld.NextGlobalSystemVersion();
+                rootMoveWriteback.Update(rootMoveWorld, 1.0f / 60.0f);
+            }
+            EXPECT_NEAR(rootMoveWorld.GetComponent<ComponentTransform>(childUnderRoot)->Position.X, 15.0, 1e-4);
+
+            const ECS::ComponentTypeId transformTypeId = ECS::GetComponentTypeId<ComponentTransform>();
+            const ECS::ComponentTypeId worldTransformTypeId = ECS::GetComponentTypeId<Components::WorldTransform>();
+            const uint64 rootChildTransformVersionBefore =
+                rootMoveWorld.GetEntityColumnVersion(childUnderRoot, transformTypeId);
+            const uint64 rootChildWorldVersionBefore =
+                rootMoveWorld.GetEntityColumnVersion(childUnderRoot, worldTransformTypeId);
+
+            for (int frame = 0; frame < 3; ++frame)
+            {
+                rootMoveWorld.NextGlobalSystemVersion();
+                const ECS::EntityHandle transient = rootMoveWorld.CreateEntity();
+                rootMoveWorld.AddComponentImmediate(transient, ComponentTransform{});
+                rootMoveWorld.AddComponentImmediate(transient, Components::WorldTransform{});
+                rootMoveWorld.DestroyEntityImmediate(transient);
+                rootMoveWriteback.Update(rootMoveWorld, 1.0f / 60.0f);
+            }
+            EXPECT_EQ(rootMoveWorld.GetEntityColumnVersion(childUnderRoot, transformTypeId),
+                      rootChildTransformVersionBefore);
+            EXPECT_EQ(rootMoveWorld.GetEntityColumnVersion(childUnderRoot, worldTransformTypeId),
+                      rootChildWorldVersionBefore);
+
+            // Move rootParent (which has no Parent component) to another archetype via a tag component, then
+            // move it; childUnderRoot must invert against the new archetype row this frame.
+            rootMoveWorld.NextGlobalSystemVersion();
+            rootMoveWorld.AddComponentImmediate(rootParent, TestRootParentTag{});
+            rootMoveWorld.FreeSpareChunks();
+            PlaceEntityAt(rootMoveWorld, rootParent, Mathematics::WorldPosition(14.0, 0.0, 0.0));
+            rootMoveWriteback.Update(rootMoveWorld, 1.0f / 60.0f);
+            EXPECT_NEAR(rootMoveWorld.GetComponent<ComponentTransform>(childUnderRoot)->Position.X, 11.0, 1e-4);
+        }
+
+        // Separate world: attach a dynamic PhysicsBody to a higher ancestor (without touching mid or any
+        // Parent column); childTwoLevel must rebuild its chain and compose through the new physics anchor.
+        {
+            ScopedPhysicsWorldService service(settings);
+            auto& physics = PhysicsECS::PhysicsWorldService::Get();
+            const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+            ASSERT_TRUE(shape.IsValid());
+            ECS::World ancestorBodyWorld;
+            const ECS::EntityHandle twoLevelRoot = CreateParentPoseEntity(
+                ancestorBodyWorld, Mathematics::WorldPosition(0.0, 0.0, 0.0), Mathematics::Quaternion::Identity());
+            const ECS::EntityHandle twoLevelMid = CreateParentPoseEntity(
+                ancestorBodyWorld, Mathematics::WorldPosition(4.0, 0.0, 0.0), Mathematics::Quaternion::Identity(),
+                twoLevelRoot);
+            const auto [childTwoLevel, childTwoLevelHandle] = CreateDynamicWritebackEntity(
+                ancestorBodyWorld, physics, shape, Mathematics::WorldPosition(30.0, 0.0, 0.0),
+                Mathematics::Quaternion::Identity(), twoLevelMid);
+            ASSERT_TRUE(childTwoLevelHandle.IsValid());
+
+            PhysicsECS::PhysicsWritebackSystem ancestorBodyWriteback;
+            for (int frame = 0; frame < 2; ++frame)
+            {
+                ancestorBodyWorld.NextGlobalSystemVersion();
+                ancestorBodyWriteback.Update(ancestorBodyWorld, 1.0f / 60.0f);
+            }
+            EXPECT_NEAR(ancestorBodyWorld.GetComponent<ComponentTransform>(childTwoLevel)->Position.X, 26.0, 1e-4);
+
+            ancestorBodyWorld.NextGlobalSystemVersion();
+            Physics::BodySettings rootBodySettings{};
+            rootBodySettings.motionType = Physics::MotionType::Dynamic;
+            rootBodySettings.shape = shape;
+            rootBodySettings.position = Mathematics::WorldPosition(10.0, 0.0, 0.0);
+            rootBodySettings.layer = Physics::Layers::Dynamic;
+            rootBodySettings.userData = twoLevelRoot.Bits();
+            Components::PhysicsBody rootPhysicsBody{};
+            rootPhysicsBody.motionType = Physics::MotionType::Dynamic;
+            rootPhysicsBody.body = physics.CreateBody(rootBodySettings);
+            rootPhysicsBody.shape = shape;
+            rootPhysicsBody.initialized = true;
+            ASSERT_TRUE(rootPhysicsBody.body.IsValid());
+            ancestorBodyWorld.AddComponentImmediate(twoLevelRoot, rootPhysicsBody);
+            ancestorBodyWriteback.Update(ancestorBodyWorld, 1.0f / 60.0f);
+            // Composed twoLevelMid = 10 + 4 = 14 -> childTwoLevel local X = 30 - 14 = 16.
+            EXPECT_NEAR(ancestorBodyWorld.GetComponent<ComponentTransform>(childTwoLevel)->Position.X, 16.0, 1e-4);
+        }
+
+        // Separate world: late-initialized body promoted on a non-rebuilding frame (while another body
+        // already keeps the ancestor cache non-empty) must still record its parent in the ancestor cache.
+        {
+            ScopedPhysicsWorldService service(settings);
+            auto& physics = PhysicsECS::PhysicsWorldService::Get();
+            const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+            ASSERT_TRUE(shape.IsValid());
+            struct TestSiblingParentTag
+            {
+                uint32 Marker = 2u;
+            };
+            ECS::World lateInitWorld;
+            const ECS::EntityHandle parent0 = CreateParentPoseEntity(
+                lateInitWorld, Mathematics::WorldPosition(0.0, 0.0, 0.0), Mathematics::Quaternion::Identity());
+            lateInitWorld.AddComponentImmediate(parent0, TestSiblingParentTag{});
+            const auto [child0, child0Handle] = CreateDynamicWritebackEntity(
+                lateInitWorld, physics, shape, Mathematics::WorldPosition(5.0, 0.0, 0.0),
+                Mathematics::Quaternion::Identity(), parent0);
+
+            const ECS::EntityHandle parent1 = CreateParentPoseEntity(
+                lateInitWorld, Mathematics::WorldPosition(10.0, 0.0, 0.0), Mathematics::Quaternion::Identity());
+            const auto [child1, child1Handle] = CreateDynamicWritebackEntity(
+                lateInitWorld, physics, shape, Mathematics::WorldPosition(25.0, 0.0, 0.0),
+                Mathematics::Quaternion::Identity(), parent1);
+            ASSERT_TRUE(child0Handle.IsValid() && child1Handle.IsValid());
+            lateInitWorld.GetComponentForWrite<Components::PhysicsBody>(child1)->initialized = false;
+
+            PhysicsECS::PhysicsWritebackSystem lateInitWriteback;
+            // Frame 1 (rebuilding): child0 caches parent0; child1 is uninitialized (AlwaysWalk, parent1 unseen).
+            lateInitWorld.NextGlobalSystemVersion();
+            lateInitWriteback.Update(lateInitWorld, 1.0f / 60.0f);
+
+            // Frame 2 (non-rebuilding): child1 finishes initializing and promotes slot 1 in Pass 2.
+            lateInitWorld.NextGlobalSystemVersion();
+            lateInitWorld.GetComponentForWrite<Components::PhysicsBody>(child1)->initialized = true;
+            lateInitWriteback.Update(lateInitWorld, 1.0f / 60.0f);
+            EXPECT_NEAR(lateInitWorld.GetComponent<ComponentTransform>(child1)->Position.X, 15.0, 1e-4);
+
+            // Frame 3: move parent1 to a new archetype and free its old chunk, then move parent1.
+            lateInitWorld.NextGlobalSystemVersion();
+            lateInitWorld.AddComponentImmediate(parent1, TestRootParentTag{});
+            lateInitWorld.FreeSpareChunks();
+            PlaceEntityAt(lateInitWorld, parent1, Mathematics::WorldPosition(14.0, 0.0, 0.0));
+            lateInitWriteback.Update(lateInitWorld, 1.0f / 60.0f);
+            EXPECT_NEAR(lateInitWorld.GetComponent<ComponentTransform>(child1)->Position.X, 11.0, 1e-4);
+        }
+    }
+}
+
+TEST(PhysicsWriteback, NearSingularParentFallsBackToOffsetWithFiniteBasis)
+{
+    using namespace GameEngine;
+    using ComponentTransform = Components::Transform;
+
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.gravity = Mathematics::Vector3(0.0f, 0.0f, 0.0f);
+    ScopedPhysicsWorldService service(settings);
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+    ASSERT_TRUE(shape.IsValid());
+
+    ECS::World world;
+    const ECS::EntityHandle singularParent = world.CreateEntity();
+    Components::WorldTransform singularWorld{};
+    singularWorld.Position = Mathematics::WorldPosition(1.0, 2.0, 3.0);
+    singularWorld.Basis = Mathematics::Matrix3x3(glm::mat3(glm::vec3(1.0f, 0.0f, 0.0f),
+                                                           glm::vec3(1.0f, 1.0e-7f, 0.0f),
+                                                           glm::vec3(0.0f, 0.0f, 1.0f)));
+    world.AddComponentImmediate(singularParent, singularWorld);
+
+    const Mathematics::WorldPosition childWorldPos(15.0, 2.0, 0.0);
+    const auto [child, childHandle] = CreateDynamicWritebackEntity(
+        world, physics, shape, childWorldPos, Mathematics::Quaternion::Identity(), singularParent);
+    ASSERT_TRUE(childHandle.IsValid());
+
+    PhysicsECS::PhysicsWritebackSystem writeback;
+    writeback.Update(world, 1.0f / 60.0f);
+
+    const ComponentTransform* childLocal = world.GetComponent<ComponentTransform>(child);
+    EXPECT_NEAR(childLocal->Position.X, childWorldPos.X - singularWorld.Position.X, 1e-4);
+    EXPECT_NEAR(childLocal->Position.Y, childWorldPos.Y - singularWorld.Position.Y, 1e-4);
+    EXPECT_NEAR(childLocal->Position.Z, childWorldPos.Z - singularWorld.Position.Z, 1e-4);
+    for (int column = 0; column < 3; ++column)
+    {
+        for (int row = 0; row < 3; ++row)
+            EXPECT_TRUE(std::isfinite(childLocal->Basis.GetGLM()[column][row]));
+    }
+}
+
+TEST(PhysicsWriteback, ParentedCharacterControllerInvertsPoseAndSkipsStampingAtRest)
+{
+    using namespace GameEngine;
+    using ComponentTransform = Components::Transform;
+
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.gravity = Mathematics::Vector3(0.0f, 0.0f, 0.0f);
+    ScopedPhysicsWorldService service(settings);
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+
+    ECS::World world;
+    const ECS::EntityHandle parent = CreateParentPoseEntity(
+        world, Mathematics::WorldPosition(12.0, 0.0, 3.0),
+        Components::QuaternionFromEulerXYZDegrees(0.0f, 90.0f, 0.0f));
+
+    Physics::CharacterSettings characterSettings{};
+    characterSettings.position = Mathematics::WorldPosition(16.0, 2.0, 3.0);
+    characterSettings.radius = 0.4f;
+    characterSettings.height = 1.8f;
+    const Physics::CharacterHandle characterHandle = physics.CreateCharacter(characterSettings);
+    ASSERT_TRUE(characterHandle.IsValid());
+
+    const ECS::EntityHandle hero = world.CreateEntity();
+    const ComponentTransform heroTransform = ComponentTransform::FromTRS(
+        characterSettings.position, Mathematics::Quaternion::Identity(), Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+    Components::WorldTransform heroWorld{heroTransform.Position, heroTransform.Basis};
+    Components::CharacterController characterController{};
+    characterController.character = characterHandle;
+    characterController.initialized = true;
+    world.AddComponentImmediate(hero, Components::Parent{parent});
+    world.AddComponentImmediate(hero, heroTransform);
+    world.AddComponentImmediate(hero, heroWorld);
+    world.AddComponentImmediate(hero, characterController);
+
+    PhysicsECS::CharacterControllerWritebackSystem characterWriteback;
+    characterWriteback.Update(world, 1.0f / 60.0f);
+
+    Components::WorldTransform recomposed{};
+    Components::ComposeWorldPose(*world.GetComponent<Components::WorldTransform>(parent),
+                                 *world.GetComponent<ComponentTransform>(hero), recomposed);
+    EXPECT_NEAR(recomposed.Position.X, characterSettings.position.X, 1e-4);
+    EXPECT_NEAR(recomposed.Position.Y, characterSettings.position.Y, 1e-4);
+    EXPECT_NEAR(recomposed.Position.Z, characterSettings.position.Z, 1e-4);
+    ExpectBasisNear(recomposed.Basis, world.GetComponent<Components::WorldTransform>(hero)->Basis, 1e-4f);
+
+    const uint64 transformVersion = world.GetEntityColumnVersion(hero, ECS::GetComponentTypeId<ComponentTransform>());
+    const uint64 worldVersion =
+        world.GetEntityColumnVersion(hero, ECS::GetComponentTypeId<Components::WorldTransform>());
+    const uint64 controllerVersion =
+        world.GetEntityColumnVersion(hero, ECS::GetComponentTypeId<Components::CharacterController>());
+    world.NextGlobalSystemVersion();
+    characterWriteback.Update(world, 1.0f / 60.0f);
+    EXPECT_EQ(world.GetEntityColumnVersion(hero, ECS::GetComponentTypeId<ComponentTransform>()), transformVersion);
+    EXPECT_EQ(world.GetEntityColumnVersion(hero, ECS::GetComponentTypeId<Components::WorldTransform>()), worldVersion);
+    EXPECT_EQ(world.GetEntityColumnVersion(hero, ECS::GetComponentTypeId<Components::CharacterController>()),
+              controllerVersion);
+}
+
+TEST(PhysicsWriteback, ClearRuntimeStateResetsWritebackScaleCache)
+{
+    using namespace GameEngine;
+
+    Components::PhysicsBody physicsBody{};
+    physicsBody.WritebackRecord.Valid = true;
+    physicsBody.WritebackRecord.HasCachedWorldScale = true;
+    physicsBody.WritebackRecord.HasParent = true;
+    physicsBody.WritebackRecord.CachedWorldScale = Mathematics::Vector3(3.0f, 3.0f, 3.0f);
+    Scene::TakeRuntimeState(physicsBody, Components::PhysicsBody{});
+    EXPECT_FALSE(physicsBody.WritebackRecord.Valid);
+    EXPECT_FALSE(physicsBody.WritebackRecord.HasCachedWorldScale);
+    EXPECT_FALSE(physicsBody.WritebackRecord.HasParent);
+
+    Components::CharacterController characterController{};
+    characterController.WritebackRecord.Valid = true;
+    characterController.WritebackRecord.HasCachedWorldScale = true;
+    characterController.WritebackRecord.HasParent = true;
+    characterController.WritebackRecord.CachedWorldScale = Mathematics::Vector3(2.0f, 2.0f, 2.0f);
+    Components::ClearCharacterControllerRuntimeState(characterController);
+    EXPECT_FALSE(characterController.WritebackRecord.Valid);
+    EXPECT_FALSE(characterController.WritebackRecord.HasCachedWorldScale);
+    EXPECT_FALSE(characterController.WritebackRecord.HasParent);
+}
+
+TEST(PhysicsWriteback, ThreeLevelNonUniformScaleParentRotationPreservesChildWorldScale)
+{
+    using namespace GameEngine;
+    ScopedPhysicsWorldService service(SmallDeterministicSettings());
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+
+    ECS::World world;
+    const ECS::EntityHandle grandparent = world.CreateEntity();
+    world.AddComponentImmediate(grandparent, Components::Transform::FromTRS(
+        Mathematics::WorldPosition{0.0, 0.0, 0.0},
+        Mathematics::Quaternion::Identity(),
+        Mathematics::Vector3(2.0f, 1.0f, 1.0f)));
+    world.AddComponentImmediate(grandparent, Components::WorldTransform{});
+
+    const ECS::EntityHandle parent = world.CreateEntity();
+    world.AddComponentImmediate(parent, Components::Parent{grandparent});
+    world.AddComponentImmediate(parent, Components::Transform::FromTRS(
+        Mathematics::WorldPosition{0.0, 0.0, 0.0},
+        Mathematics::Quaternion::Identity(),
+        Mathematics::Vector3(1.0f, 1.0f, 1.0f)));
+    world.AddComponentImmediate(parent, Components::WorldTransform{});
+
+    const ECS::EntityHandle child = world.CreateEntity();
+    world.AddComponentImmediate(child, Components::Parent{parent});
+    world.AddComponentImmediate(child, Components::Transform::FromTRS(
+        Mathematics::WorldPosition{0.0, 2.0, 0.0},
+        Mathematics::Quaternion::Identity(),
+        Mathematics::Vector3(0.5f, 1.0f, 1.0f)));
+    world.AddComponentImmediate(child, Components::WorldTransform{});
+
+    Physics::SphereShapeDef sphereDef{};
+    sphereDef.radius = 0.5f;
+    const Physics::ShapeHandle shape = physics.CreateShape(sphereDef);
+    ASSERT_TRUE(shape.IsValid());
+    Physics::BodySettings bodySettings{};
+    bodySettings.motionType = Physics::MotionType::Dynamic;
+    bodySettings.shape = shape;
+    bodySettings.position = Mathematics::WorldPosition{0.0, 2.0, 0.0};
+    bodySettings.layer = Physics::Layers::Dynamic;
+    bodySettings.mass = 1.0f;
+    bodySettings.userData = child.Bits();
+    const Physics::BodyHandle bodyHandle = physics.CreateBody(bodySettings);
+    ASSERT_TRUE(bodyHandle.IsValid());
+    Components::PhysicsBody physicsBody{};
+    physicsBody.motionType = Physics::MotionType::Dynamic;
+    physicsBody.body = bodyHandle;
+    physicsBody.shape = shape;
+    physicsBody.initialized = true;
+    world.AddComponentImmediate(child, physicsBody);
+
+    Engine::Renderer::TransformHierarchySystem hierarchy;
+    PhysicsECS::PhysicsWritebackSystem writeback;
+    for (int iteration = 0; iteration < 6; ++iteration)
+    {
+        const float32 angle = (iteration % 2 == 0) ? 0.0f : 1.57079632679f;
+        *world.GetComponentForWrite<Components::Transform>(parent) = Components::Transform::FromTRS(
+            Mathematics::WorldPosition{0.0, 0.0, 0.0},
+            Mathematics::Quaternion::FromAxisAngle(Mathematics::Vector3(0.0f, 1.0f, 0.0f), angle),
+            Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+        hierarchy.Update(world, 1.0f / 60.0f);
+        writeback.Update(world, 1.0f / 60.0f);
+    }
+
+    const auto* worldTransform = world.GetComponent<Components::WorldTransform>(child);
+    ASSERT_NE(worldTransform, nullptr);
+    const glm::mat3& basis = worldTransform->Basis.GetGLM();
+    EXPECT_NEAR(glm::length(basis[0]), 1.0f, 1.0e-3f);
+    EXPECT_NEAR(glm::length(basis[1]), 1.0f, 1.0e-3f);
+    EXPECT_NEAR(glm::length(basis[2]), 1.0f, 1.0e-3f);
+}
+
+TEST(PhysicsWriteback, SleepingParentedBodyReadsZeroAtRestAndReInvertsWhenParentMoves)
+{
+    using namespace GameEngine;
+    using ComponentTransform = Components::Transform;
+
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.gravity = Mathematics::Vector3(0.0f, 0.0f, 0.0f);
+    ScopedPhysicsWorldService service(settings);
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+    ASSERT_TRUE(shape.IsValid());
+
+    ECS::World world;
+    const auto makeSleepingDynamic =
+        [&world, &physics, shape](const Mathematics::WorldPosition& position, ECS::EntityHandle parent)
+    {
+        const ECS::EntityHandle entity = world.CreateEntity();
+        Physics::BodySettings bodySettings{};
+        bodySettings.shape = shape;
+        bodySettings.motionType = Physics::MotionType::Dynamic;
+        bodySettings.layer = Physics::Layers::Dynamic;
+        bodySettings.mass = 1.0f;
+        bodySettings.position = position;
+        bodySettings.startAwake = false;
+        bodySettings.userData = entity.Bits();
+        const Physics::BodyHandle bodyHandle = physics.CreateBody(bodySettings);
+        if (parent.IsValid())
+            world.AddComponentImmediate(entity, Components::Parent{parent});
+        const ComponentTransform local = ComponentTransform::FromTRS(
+            position, Mathematics::Quaternion::Identity(), Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+        Components::WorldTransform worldTransform{local.Position, local.Basis};
+        worldTransform.Version = 1u;
+        Components::PhysicsBody physicsBody{};
+        physicsBody.motionType = Physics::MotionType::Dynamic;
+        physicsBody.body = bodyHandle;
+        physicsBody.initialized = true;
+        world.AddComponentImmediate(entity, local);
+        world.AddComponentImmediate(entity, worldTransform);
+        world.AddComponentImmediate(entity, physicsBody);
+        return std::pair<ECS::EntityHandle, Physics::BodyHandle>{entity, bodyHandle};
+    };
+
+    const ECS::EntityHandle staticParent = CreateParentPoseEntity(
+        world, Mathematics::WorldPosition(10.0, 0.0, 0.0), Mathematics::Quaternion::Identity());
+    const auto [childUnderStatic, staticChildHandle] =
+        makeSleepingDynamic(Mathematics::WorldPosition(15.0, 0.0, 0.0), staticParent);
+    const auto [dynamicParent, dynamicParentHandle] =
+        makeSleepingDynamic(Mathematics::WorldPosition(100.0, 0.0, 0.0), ECS::EntityHandle{});
+    const auto [childUnderDynamic, dynamicChildHandle] =
+        makeSleepingDynamic(Mathematics::WorldPosition(106.0, 0.0, 0.0), dynamicParent);
+    ASSERT_TRUE(staticChildHandle.IsValid() && dynamicParentHandle.IsValid() && dynamicChildHandle.IsValid());
+
+    PhysicsECS::PhysicsWritebackSystem writeback;
+    // Frame 1 composes all three bodies and seeds the cached parent table; Frame 2 confirms steady rest.
+    world.NextGlobalSystemVersion();
+    writeback.Update(world, 1.0f / 60.0f);
+    world.NextGlobalSystemVersion();
+    writeback.Update(world, 1.0f / 60.0f);
+
+    const ECS::ComponentTypeId transformType = ECS::GetComponentTypeId<ComponentTransform>();
+    const ECS::ComponentTypeId worldType = ECS::GetComponentTypeId<Components::WorldTransform>();
+    const ECS::ComponentTypeId bodyType = ECS::GetComponentTypeId<Components::PhysicsBody>();
+    const uint64 staticChildTransformVersion = world.GetEntityColumnVersion(childUnderStatic, transformType);
+    const uint64 staticChildWorldVersion = world.GetEntityColumnVersion(childUnderStatic, worldType);
+    const uint64 staticChildBodyVersion = world.GetEntityColumnVersion(childUnderStatic, bodyType);
+
+    // Frame 3: resting sleeping bodies under both non-physics and dynamic parents do zero backend reads and zero stamps.
+    world.NextGlobalSystemVersion();
+    writeback.Update(world, 1.0f / 60.0f);
+    const PhysicsECS::PhysicsReadCounts restCounts = PhysicsECS::PhysicsWorldService::GetLastReadCounts();
+    EXPECT_EQ(restCounts.AwakeBodies, 0u);
+    EXPECT_EQ(restCounts.WritebackBodiesRead, 0u);
+    EXPECT_EQ(PhysicsECS::PhysicsWorldService::GetLastBodiesComposed(), 0u);
+    EXPECT_EQ(world.GetEntityColumnVersion(childUnderStatic, transformType), staticChildTransformVersion);
+    EXPECT_EQ(world.GetEntityColumnVersion(childUnderStatic, worldType), staticChildWorldVersion);
+    EXPECT_EQ(world.GetEntityColumnVersion(childUnderStatic, bodyType), staticChildBodyVersion);
+
+    // Frame 4: moving the non-physics parent wakes local inversion on the sleeping child with zero backend reads.
+    world.NextGlobalSystemVersion();
+    PlaceEntityAt(world, staticParent, Mathematics::WorldPosition(12.0, 0.0, 0.0));
+    writeback.Update(world, 1.0f / 60.0f);
+    EXPECT_NEAR(world.GetComponent<ComponentTransform>(childUnderStatic)->Position.X, 3.0, 1e-4);
+    EXPECT_EQ(PhysicsECS::PhysicsWorldService::GetLastReadCounts().WritebackBodiesRead, 0u);
+    EXPECT_EQ(world.GetEntityColumnVersion(childUnderStatic, worldType), staticChildWorldVersion);
+
+    // Frame 5: moving the dynamic parent via SetBodyTransform re-inverts its sleeping child while reading only the parent.
+    world.NextGlobalSystemVersion();
+    Physics::Transform movedParent{};
+    movedParent.position = Mathematics::WorldPosition(104.0, 0.0, 0.0);
+    physics.SetBodyTransform(dynamicParentHandle, movedParent, Physics::ActivationMode::DontActivate);
+    writeback.Update(world, 1.0f / 60.0f);
+    EXPECT_NEAR(world.GetComponent<ComponentTransform>(childUnderDynamic)->Position.X, 2.0, 1e-4);
+    EXPECT_EQ(PhysicsECS::PhysicsWorldService::GetLastReadCounts().WritebackBodiesRead, 1u);
+}
+
+namespace
+{
+GameEngine::Physics::Transform BlendExpectedPhysicsTransform(const GameEngine::Physics::Transform& from,
+                                                             const GameEngine::Physics::Transform& to,
+                                                             GameEngine::float32 alpha)
+{
+    GameEngine::Physics::Transform pose = to;
+    pose.position = GameEngine::Mathematics::WorldPosition::Lerp(from.position, to.position, alpha);
+    pose.rotation = GameEngine::Physics::Quaternion::Slerp(from.rotation, to.rotation, alpha);
+    return pose;
+}
+
+GameEngine::Components::WorldTransform MakeExpectedWorldFromPhysicsPose(const GameEngine::Physics::Transform& pose)
+{
+    const auto& q = pose.rotation.GetGLM();
+    const GameEngine::Mathematics::Quaternion rotation{
+        static_cast<GameEngine::float32>(q.w), static_cast<GameEngine::float32>(q.x),
+        static_cast<GameEngine::float32>(q.y), static_cast<GameEngine::float32>(q.z)};
+    const GameEngine::Components::Transform xf = GameEngine::Components::Transform::FromTRS(
+        pose.position, rotation, GameEngine::Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+    return GameEngine::Components::WorldTransform{xf.Position, xf.Basis};
+}
+
+std::pair<GameEngine::ECS::EntityHandle, GameEngine::Physics::CharacterHandle> CreateCharacterWritebackEntity(
+    GameEngine::ECS::World& world,
+    GameEngine::Physics::PhysicsWorld& physics,
+    const GameEngine::Mathematics::WorldPosition& position,
+    GameEngine::ECS::EntityHandle parent = {})
+{
+    using namespace GameEngine;
+    Physics::CharacterSettings characterSettings{};
+    characterSettings.position = position;
+    characterSettings.radius = 0.4f;
+    characterSettings.height = 1.8f;
+    characterSettings.gravityScale = 0.0f;
+    const Physics::CharacterHandle characterHandle = physics.CreateCharacter(characterSettings);
+
+    const ECS::EntityHandle entity = world.CreateEntity();
+    if (parent.IsValid())
+        world.AddComponentImmediate(entity, Components::Parent{parent});
+    const Components::Transform transform = Components::Transform::FromTRS(
+        position, Mathematics::Quaternion::Identity(), Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+    Components::WorldTransform worldTransform{transform.Position, transform.Basis};
+    worldTransform.Version = 1u;
+    Components::CharacterController controller{};
+    controller.character = characterHandle;
+    controller.gravityScale = 0.0f;
+    controller.initialized = true;
+    world.AddComponentImmediate(entity, transform);
+    world.AddComponentImmediate(entity, worldTransform);
+    world.AddComponentImmediate(entity, controller);
+    return {entity, characterHandle};
+}
+
+void ExpectWorldAndLocalMatchExpected(const GameEngine::ECS::World& world,
+                                      GameEngine::ECS::EntityHandle child,
+                                      const GameEngine::Components::WorldTransform& expectedParentWorld,
+                                      const GameEngine::Components::WorldTransform& expectedChildWorld,
+                                      const char* label)
+{
+    using namespace GameEngine;
+    const auto* actualChildLocal = world.GetComponent<Components::Transform>(child);
+    const auto* actualChildWorld = world.GetComponent<Components::WorldTransform>(child);
+    ASSERT_NE(actualChildLocal, nullptr) << label;
+    ASSERT_NE(actualChildWorld, nullptr) << label;
+
+    const Components::Transform expectedLocal =
+        Components::LocalTransformUnder(expectedChildWorld, &expectedParentWorld);
+    EXPECT_NEAR(actualChildLocal->Position.X, expectedLocal.Position.X, 1e-4) << label;
+    EXPECT_NEAR(actualChildLocal->Position.Y, expectedLocal.Position.Y, 1e-4) << label;
+    EXPECT_NEAR(actualChildLocal->Position.Z, expectedLocal.Position.Z, 1e-4) << label;
+    ExpectBasisNear(actualChildLocal->Basis, expectedLocal.Basis, 1e-4f);
+
+    EXPECT_NEAR(actualChildWorld->Position.X, expectedChildWorld.Position.X, 1e-4) << label;
+    EXPECT_NEAR(actualChildWorld->Position.Y, expectedChildWorld.Position.Y, 1e-4) << label;
+    EXPECT_NEAR(actualChildWorld->Position.Z, expectedChildWorld.Position.Z, 1e-4) << label;
+    ExpectBasisNear(actualChildWorld->Basis, expectedChildWorld.Basis, 1e-4f);
+
+    Components::WorldTransform recomposed{};
+    Components::ComposeWorldPose(expectedParentWorld, *actualChildLocal, recomposed);
+    EXPECT_NEAR(recomposed.Position.X, expectedChildWorld.Position.X, 1e-4) << label;
+    EXPECT_NEAR(recomposed.Position.Y, expectedChildWorld.Position.Y, 1e-4) << label;
+    EXPECT_NEAR(recomposed.Position.Z, expectedChildWorld.Position.Z, 1e-4) << label;
+    ExpectBasisNear(recomposed.Basis, expectedChildWorld.Basis, 1e-4f);
+}
+} // namespace
+
+TEST(PhysicsWriteback, PhysicsPoseWritebackMixedParentDirectionsAndIntermediateTransformStep2And3)
+{
+    using namespace GameEngine;
+    using ComponentTransform = Components::Transform;
+
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.gravity = Mathematics::Vector3(0.0f, 0.0f, 0.0f);
+
+    const auto expectedBodyWorldPose = [](const ECS::World& ecsWorld, const Physics::PhysicsWorld& physicsWorld,
+                                          ECS::EntityHandle entity, float32 alpha)
+    {
+        const auto* body = ecsWorld.GetComponent<Components::PhysicsBody>(entity);
+        const Physics::Transform current = physicsWorld.GetBodyTransform(body->body);
+        const Physics::Transform blended =
+            (body->hasPrevPhysicsTransform && alpha < 1.0f)
+                ? BlendExpectedPhysicsTransform(body->prevPhysicsTransform, current, alpha)
+                : current;
+        return MakeExpectedWorldFromPhysicsPose(blended);
+    };
+
+    const auto expectedCharWorldPose = [](const ECS::World& ecsWorld, const Physics::PhysicsWorld& physicsWorld,
+                                          ECS::EntityHandle entity, float32 alpha)
+    {
+        const auto* controller = ecsWorld.GetComponent<Components::CharacterController>(entity);
+        const Physics::Transform current = physicsWorld.GetCharacterTransform(controller->character);
+        const Physics::Transform blended =
+            (controller->HasPreviousPhysicsTransform && alpha < 1.0f)
+                ? BlendExpectedPhysicsTransform(controller->PreviousPhysicsTransform, current, alpha)
+                : current;
+        return MakeExpectedWorldFromPhysicsPose(blended);
+    };
+
+    // (1) Full scheduled frame order (CharacterControllerWriteback -> PhysicsWriteback -> TransformHierarchyLate)
+    // covering (a) Body -> Char, (b) Char -> Body, (c) Body -> Transform -> Char and Char -> Transform -> Body,
+    // and (d) sleeping-body zero-stamp + PhysicsStepSystem kinematic gates across steps 1-3 (parent-only on 2-3).
+    {
+        ScopedPhysicsWorldService service(settings);
+        auto& physics = PhysicsECS::PhysicsWorldService::Get();
+        const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+        ASSERT_TRUE(shape.IsValid());
+
+        ECS::World world;
+        PhysicsECS::RegisterPhysicsWorldHooks(world);
+
+        // (a) Dynamic PhysicsBody parent -> CharacterController child
+        const auto [bodyParentA, bodyParentAHandle] =
+            CreateDynamicWritebackEntity(world, physics, shape, Mathematics::WorldPosition(0.0, 20.0, 0.0));
+        const auto [charChildA, charChildAHandle] = CreateCharacterWritebackEntity(
+            world, physics, Mathematics::WorldPosition(3.0, 20.0, 0.0), bodyParentA);
+
+        // (b) CharacterController parent -> Dynamic PhysicsBody child
+        const auto [charParentB, charParentBHandle] =
+            CreateCharacterWritebackEntity(world, physics, Mathematics::WorldPosition(0.0, 40.0, 0.0));
+        const auto [bodyChildB, bodyChildBHandle] = CreateDynamicWritebackEntity(
+            world, physics, shape, Mathematics::WorldPosition(4.0, 40.0, 0.0),
+            Mathematics::Quaternion::Identity(), charParentB);
+
+        // (c1) Dynamic PhysicsBody grandparent -> non-physics Transform intermediate -> CharacterController child
+        const auto [bodyGrandC1, bodyGrandC1Handle] =
+            CreateDynamicWritebackEntity(world, physics, shape, Mathematics::WorldPosition(0.0, 60.0, 0.0));
+        const ECS::EntityHandle midC1 = CreateParentPoseEntity(
+            world, Mathematics::WorldPosition(2.0, 0.0, 1.0),
+            Components::QuaternionFromEulerXYZDegrees(0.0f, 90.0f, 0.0f), bodyGrandC1);
+        const auto [charChildC1, charChildC1Handle] = CreateCharacterWritebackEntity(
+            world, physics, Mathematics::WorldPosition(5.0, 60.0, 2.0), midC1);
+
+        // (c2) CharacterController grandparent -> non-physics Transform intermediate -> Dynamic PhysicsBody child
+        const auto [charGrandC2, charGrandC2Handle] =
+            CreateCharacterWritebackEntity(world, physics, Mathematics::WorldPosition(0.0, 80.0, 0.0));
+        const ECS::EntityHandle midC2 = CreateParentPoseEntity(
+            world, Mathematics::WorldPosition(-1.5, 0.5, 2.0),
+            Components::QuaternionFromEulerXYZDegrees(0.0f, -90.0f, 0.0f), charGrandC2);
+        const auto [bodyChildC2, bodyChildC2Handle] = CreateDynamicWritebackEntity(
+            world, physics, shape, Mathematics::WorldPosition(6.0, 80.5, 1.0),
+            Mathematics::Quaternion::Identity(), midC2);
+
+        // (d) Sleeping parented dynamic body (isolated in its own archetype chunk) + kinematic gate body
+        struct TestSleepingTag
+        {
+            uint32 Marker = 1u;
+        };
+        const auto makeSleepingDynamic =
+            [&world, &physics, shape](const Mathematics::WorldPosition& position, ECS::EntityHandle parent)
+        {
+            const ECS::EntityHandle entity = world.CreateEntity();
+            Physics::BodySettings bodySettings{};
+            bodySettings.shape = shape;
+            bodySettings.motionType = Physics::MotionType::Dynamic;
+            bodySettings.layer = Physics::Layers::Dynamic;
+            bodySettings.mass = 1.0f;
+            bodySettings.position = position;
+            bodySettings.startAwake = false;
+            bodySettings.userData = entity.Bits();
+            const Physics::BodyHandle bodyHandle = physics.CreateBody(bodySettings);
+            if (parent.IsValid())
+                world.AddComponentImmediate(entity, Components::Parent{parent});
+            const ComponentTransform local = ComponentTransform::FromTRS(
+                position, Mathematics::Quaternion::Identity(), Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+            Components::WorldTransform worldTransform{local.Position, local.Basis};
+            worldTransform.Version = 1u;
+            Components::PhysicsBody physicsBody{};
+            physicsBody.motionType = Physics::MotionType::Dynamic;
+            physicsBody.body = bodyHandle;
+            physicsBody.initialized = true;
+            world.AddComponentImmediate(entity, local);
+            world.AddComponentImmediate(entity, worldTransform);
+            world.AddComponentImmediate(entity, physicsBody);
+            world.AddComponentImmediate(entity, TestSleepingTag{});
+            return std::pair<ECS::EntityHandle, Physics::BodyHandle>{entity, bodyHandle};
+        };
+        const auto [sleepingParent, sleepingParentHandle] =
+            makeSleepingDynamic(Mathematics::WorldPosition(0.0, 200.0, 0.0), ECS::EntityHandle{});
+        const auto [sleepingChild, sleepingChildHandle] =
+            makeSleepingDynamic(Mathematics::WorldPosition(5.0, 200.0, 0.0), sleepingParent);
+
+        const auto [kinematicGate, kinematicGateHandle] =
+            CreateKinematicStepEntity(world, physics, shape, 240.0, 1u);
+
+        ASSERT_TRUE(bodyParentAHandle.IsValid() && charChildAHandle.IsValid());
+        ASSERT_TRUE(charParentBHandle.IsValid() && bodyChildBHandle.IsValid());
+        ASSERT_TRUE(bodyGrandC1Handle.IsValid() && charChildC1Handle.IsValid());
+        ASSERT_TRUE(charGrandC2Handle.IsValid() && bodyChildC2Handle.IsValid());
+        ASSERT_TRUE(sleepingParentHandle.IsValid() && sleepingChildHandle.IsValid());
+        ASSERT_TRUE(kinematicGateHandle.IsValid());
+
+        ECS::SystemScheduleBuilder builder;
+        Engine::Renderer::AddTransformHierarchyToSchedule(builder, {});
+        PhysicsECS::AddPhysicsSystemsToSchedule(builder);
+        JobSystem::WorkStealingThreadPool threadPool(2);
+        ECS::SystemManager manager(&threadPool);
+        builder.BuildAndRegisterWithWaves(manager);
+
+        const float32 fixedDelta = static_cast<float32>(world.GetSimulationClock().GetFixedDeltaSeconds());
+
+        // Warm 2 idle frames so sleepingChild settles and initial poses synchronize.
+        RunScheduledFrame(world, manager, fixedDelta);
+        RunScheduledFrame(world, manager, fixedDelta);
+
+        const ECS::ComponentTypeId transformType = ECS::GetComponentTypeId<ComponentTransform>();
+        const ECS::ComponentTypeId worldType = ECS::GetComponentTypeId<Components::WorldTransform>();
+        const ECS::ComponentTypeId bodyType = ECS::GetComponentTypeId<Components::PhysicsBody>();
+        const uint64 sleepingTransformVersion = world.GetEntityColumnVersion(sleepingChild, transformType);
+        const uint64 sleepingWorldVersion = world.GetEntityColumnVersion(sleepingChild, worldType);
+        const uint64 sleepingBodyVersion = world.GetEntityColumnVersion(sleepingChild, bodyType);
+
+        const auto verifyAllChains = [&](int stepNumber, float32 alpha)
+        {
+            const Components::WorldTransform expParentA = expectedBodyWorldPose(world, physics, bodyParentA, alpha);
+            const Components::WorldTransform expChildA = expectedCharWorldPose(world, physics, charChildA, alpha);
+            ExpectWorldAndLocalMatchExpected(world, charChildA, expParentA, expChildA,
+                                             (stepNumber == 1) ? "sched step1 Body->Char"
+                                                               : ((stepNumber == 2) ? "sched step2 Body->Char"
+                                                                                    : "sched step3 Body->Char"));
+
+            const Components::WorldTransform expParentB = expectedCharWorldPose(world, physics, charParentB, alpha);
+            const Components::WorldTransform expChildB = expectedBodyWorldPose(world, physics, bodyChildB, alpha);
+            ExpectWorldAndLocalMatchExpected(world, bodyChildB, expParentB, expChildB,
+                                             (stepNumber == 1) ? "sched step1 Char->Body"
+                                                               : ((stepNumber == 2) ? "sched step2 Char->Body"
+                                                                                    : "sched step3 Char->Body"));
+
+            const Components::WorldTransform expGrandC1 = expectedBodyWorldPose(world, physics, bodyGrandC1, alpha);
+            Components::WorldTransform expMidC1{};
+            Components::ComposeWorldPose(expGrandC1, *world.GetComponent<ComponentTransform>(midC1), expMidC1);
+            const Components::WorldTransform expChildC1 = expectedCharWorldPose(world, physics, charChildC1, alpha);
+            ExpectWorldAndLocalMatchExpected(world, charChildC1, expMidC1, expChildC1,
+                                             (stepNumber == 1) ? "sched step1 Body->Transform->Char"
+                                                               : ((stepNumber == 2) ? "sched step2 Body->Transform->Char"
+                                                                                    : "sched step3 Body->Transform->Char"));
+
+            const Components::WorldTransform expGrandC2 = expectedCharWorldPose(world, physics, charGrandC2, alpha);
+            Components::WorldTransform expMidC2{};
+            Components::ComposeWorldPose(expGrandC2, *world.GetComponent<ComponentTransform>(midC2), expMidC2);
+            const Components::WorldTransform expChildC2 = expectedBodyWorldPose(world, physics, bodyChildC2, alpha);
+            ExpectWorldAndLocalMatchExpected(world, bodyChildC2, expMidC2, expChildC2,
+                                             (stepNumber == 1) ? "sched step1 Char->Transform->Body"
+                                                               : ((stepNumber == 2) ? "sched step2 Char->Transform->Body"
+                                                                                    : "sched step3 Char->Transform->Body"));
+
+            EXPECT_EQ(world.GetEntityColumnVersion(sleepingChild, transformType), sleepingTransformVersion);
+            EXPECT_EQ(world.GetEntityColumnVersion(sleepingChild, worldType), sleepingWorldVersion);
+            EXPECT_EQ(world.GetEntityColumnVersion(sleepingChild, bodyType), sleepingBodyVersion);
+        };
+
+        // Step 1 (alpha = 0.5f): parents and children both move.
+        physics.SetLinearVelocity(bodyParentAHandle, Physics::Vector3(6.0f, 0.0f, 0.0f));
+        physics.SetLinearVelocity(bodyGrandC1Handle, Physics::Vector3(6.0f, 0.0f, 0.0f));
+        world.GetComponentForWrite<Components::CharacterController>(charParentB)->desiredVelocityX = 6.0f;
+        world.GetComponentForWrite<Components::CharacterController>(charGrandC2)->desiredVelocityX = 6.0f;
+        world.GetComponentForWrite<Components::CharacterController>(charChildA)->desiredVelocityZ = 3.0f;
+        world.GetComponentForWrite<Components::CharacterController>(charChildC1)->desiredVelocityZ = 3.0f;
+        physics.SetLinearVelocity(bodyChildBHandle, Physics::Vector3(0.0f, 0.0f, 3.0f));
+        physics.SetLinearVelocity(bodyChildC2Handle, Physics::Vector3(0.0f, 0.0f, 3.0f));
+        world.GetComponentForWrite<ComponentTransform>(kinematicGate)->Position.X = 1.0;
+        RunScheduledFrame(world, manager, 1.5f * fixedDelta);
+        ASSERT_NEAR(world.GetSimulationClock().GetAlpha(), 0.5f, 1e-4f);
+        verifyAllChains(1, 0.5f);
+        EXPECT_NEAR(physics.GetBodyTransform(kinematicGateHandle).position.X, 1.0, 1e-3);
+
+        // Step 2 (alpha = 0.5f): parent-only motion (children stay stationary in physics).
+        world.GetComponentForWrite<Components::CharacterController>(charChildA)->desiredVelocityZ = 0.0f;
+        world.GetComponentForWrite<Components::CharacterController>(charChildC1)->desiredVelocityZ = 0.0f;
+        physics.SetLinearVelocity(bodyChildBHandle, Physics::Vector3(0.0f, 0.0f, 0.0f));
+        physics.SetLinearVelocity(bodyChildC2Handle, Physics::Vector3(0.0f, 0.0f, 0.0f));
+        world.GetComponentForWrite<ComponentTransform>(kinematicGate)->Position.X = 2.0;
+        const float64 parentAXBeforeStep2 = physics.GetBodyTransform(bodyParentAHandle).position.X;
+        const float64 parentBXBeforeStep2 = physics.GetCharacterTransform(charParentBHandle).position.X;
+        RunScheduledFrame(world, manager, fixedDelta);
+        ASSERT_NEAR(world.GetSimulationClock().GetAlpha(), 0.5f, 1e-4f);
+        ASSERT_GT(physics.GetBodyTransform(bodyParentAHandle).position.X - parentAXBeforeStep2, 0.05);
+        ASSERT_GT(physics.GetCharacterTransform(charParentBHandle).position.X - parentBXBeforeStep2, 0.05);
+        verifyAllChains(2, 0.5f);
+        EXPECT_NEAR(physics.GetBodyTransform(kinematicGateHandle).position.X, 2.0, 1e-3);
+
+        // Step 3 (alpha = 0.5f): parent-only motion continues.
+        world.GetComponentForWrite<ComponentTransform>(kinematicGate)->Position.X = 3.0;
+        const float64 parentAXBeforeStep3 = physics.GetBodyTransform(bodyParentAHandle).position.X;
+        const float64 parentBXBeforeStep3 = physics.GetCharacterTransform(charParentBHandle).position.X;
+        RunScheduledFrame(world, manager, fixedDelta);
+        ASSERT_NEAR(world.GetSimulationClock().GetAlpha(), 0.5f, 1e-4f);
+        ASSERT_GT(physics.GetBodyTransform(bodyParentAHandle).position.X - parentAXBeforeStep3, 0.05);
+        ASSERT_GT(physics.GetCharacterTransform(charParentBHandle).position.X - parentBXBeforeStep3, 0.05);
+        verifyAllChains(3, 0.5f);
+        EXPECT_NEAR(physics.GetBodyTransform(kinematicGateHandle).position.X, 3.0, 1e-3);
+    }
+
+    // (2) Reversed writeback order (PhysicsWritebackSystem before CharacterControllerWritebackSystem)
+    // and PhysicsStepSystem Pass B kinematic gate across steps 1-3 (parent-only motion on steps 2-3).
+    {
+        ScopedPhysicsWorldService service(settings);
+        auto& physics = PhysicsECS::PhysicsWorldService::Get();
+        const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+        ASSERT_TRUE(shape.IsValid());
+
+        ECS::World world;
+        PhysicsECS::RegisterPhysicsWorldHooks(world);
+
+        const auto [bodyParentA, bodyParentAHandle] =
+            CreateDynamicWritebackEntity(world, physics, shape, Mathematics::WorldPosition(0.0, 20.0, 0.0));
+        const auto [charChildA, charChildAHandle] = CreateCharacterWritebackEntity(
+            world, physics, Mathematics::WorldPosition(3.0, 20.0, 0.0), bodyParentA);
+
+        const auto [charParentB, charParentBHandle] =
+            CreateCharacterWritebackEntity(world, physics, Mathematics::WorldPosition(0.0, 40.0, 0.0));
+        const auto [bodyChildB, bodyChildBHandle] = CreateDynamicWritebackEntity(
+            world, physics, shape, Mathematics::WorldPosition(4.0, 40.0, 0.0),
+            Mathematics::Quaternion::Identity(), charParentB);
+
+        const auto [bodyGrandC1, bodyGrandC1Handle] =
+            CreateDynamicWritebackEntity(world, physics, shape, Mathematics::WorldPosition(0.0, 60.0, 0.0));
+        const ECS::EntityHandle midC1 = CreateParentPoseEntity(
+            world, Mathematics::WorldPosition(2.0, 0.0, 1.0),
+            Components::QuaternionFromEulerXYZDegrees(0.0f, 90.0f, 0.0f), bodyGrandC1);
+        const auto [charChildC1, charChildC1Handle] = CreateCharacterWritebackEntity(
+            world, physics, Mathematics::WorldPosition(5.0, 60.0, 2.0), midC1);
+
+        const auto [charGrandC2, charGrandC2Handle] =
+            CreateCharacterWritebackEntity(world, physics, Mathematics::WorldPosition(0.0, 80.0, 0.0));
+        const ECS::EntityHandle midC2 = CreateParentPoseEntity(
+            world, Mathematics::WorldPosition(-1.5, 0.5, 2.0),
+            Components::QuaternionFromEulerXYZDegrees(0.0f, -90.0f, 0.0f), charGrandC2);
+        const auto [bodyChildC2, bodyChildC2Handle] = CreateDynamicWritebackEntity(
+            world, physics, shape, Mathematics::WorldPosition(6.0, 80.5, 1.0),
+            Mathematics::Quaternion::Identity(), midC2);
+
+        const auto [kinematicPassB, kinematicPassBHandle] =
+            CreateKinematicStepEntity(world, physics, shape, 260.0, 0u);
+        ASSERT_TRUE(bodyParentAHandle.IsValid() && charChildAHandle.IsValid());
+        ASSERT_TRUE(charParentBHandle.IsValid() && bodyChildBHandle.IsValid());
+        ASSERT_TRUE(bodyGrandC1Handle.IsValid() && charChildC1Handle.IsValid());
+        ASSERT_TRUE(charGrandC2Handle.IsValid() && bodyChildC2Handle.IsValid());
+        ASSERT_TRUE(kinematicPassBHandle.IsValid());
+
+        const auto slot = std::make_shared<Engine::Renderer::TransformHierarchySlot>();
+        Engine::Renderer::TransformHierarchySystem hierarchy(slot);
+        Engine::Renderer::TransformHierarchyLateSystem hierarchyLate(slot);
+        PhysicsECS::CharacterControllerSystem charSystem;
+        PhysicsECS::PhysicsStepSystem stepSystem;
+        PhysicsECS::PhysicsWritebackSystem physicsWriteback;
+        PhysicsECS::CharacterControllerWritebackSystem charWriteback;
+
+        const float32 fixedDelta = static_cast<float32>(world.GetSimulationClock().GetFixedDeltaSeconds());
+        const auto runReversedFrame = [&](float32 frameDelta, float64 kinematicLocalX)
+        {
+            world.ProcessCommands();
+            world.SwapLifecycleEvents();
+            world.GetSimulationClock().Advance(frameDelta);
+            world.NextGlobalSystemVersion();
+            hierarchy.Update(world, frameDelta);
+
+            while (world.GetSimulationClock().BeginStep())
+            {
+                world.NextGlobalSystemVersion();
+                // Edit kinematicPassB Transform after hierarchy to exercise PhysicsStepSystem Pass B gate.
+                world.GetComponentForWrite<ComponentTransform>(kinematicPassB)->Position.X = kinematicLocalX;
+                charSystem.Update(world, fixedDelta);
+                stepSystem.Update(world, fixedDelta);
+                world.ProcessCommands();
+            }
+
+            world.NextGlobalSystemVersion();
+            physicsWriteback.Update(world, frameDelta);
+            world.NextGlobalSystemVersion();
+            charWriteback.Update(world, frameDelta);
+            world.NextGlobalSystemVersion();
+            hierarchyLate.Update(world, frameDelta);
+        };
+
+        // Warm 2 idle frames.
+        runReversedFrame(fixedDelta, 0.0);
+        runReversedFrame(fixedDelta, 0.0);
+
+        const auto verifyReversed = [&](int stepNumber, float32 alpha)
+        {
+            const Components::WorldTransform expParentA = expectedBodyWorldPose(world, physics, bodyParentA, alpha);
+            const Components::WorldTransform expChildA = expectedCharWorldPose(world, physics, charChildA, alpha);
+            ExpectWorldAndLocalMatchExpected(world, charChildA, expParentA, expChildA,
+                                             (stepNumber == 1) ? "rev step1 Body->Char"
+                                                               : ((stepNumber == 2) ? "rev step2 Body->Char"
+                                                                                    : "rev step3 Body->Char"));
+
+            const Components::WorldTransform expParentB = expectedCharWorldPose(world, physics, charParentB, alpha);
+            const Components::WorldTransform expChildB = expectedBodyWorldPose(world, physics, bodyChildB, alpha);
+            ExpectWorldAndLocalMatchExpected(world, bodyChildB, expParentB, expChildB,
+                                             (stepNumber == 1) ? "rev step1 Char->Body"
+                                                               : ((stepNumber == 2) ? "rev step2 Char->Body"
+                                                                                    : "rev step3 Char->Body"));
+
+            const Components::WorldTransform expGrandC1 = expectedBodyWorldPose(world, physics, bodyGrandC1, alpha);
+            Components::WorldTransform expMidC1{};
+            Components::ComposeWorldPose(expGrandC1, *world.GetComponent<ComponentTransform>(midC1), expMidC1);
+            const Components::WorldTransform expChildC1 = expectedCharWorldPose(world, physics, charChildC1, alpha);
+            ExpectWorldAndLocalMatchExpected(world, charChildC1, expMidC1, expChildC1,
+                                             (stepNumber == 1) ? "rev step1 Body->Transform->Char"
+                                                               : ((stepNumber == 2) ? "rev step2 Body->Transform->Char"
+                                                                                    : "rev step3 Body->Transform->Char"));
+
+            const Components::WorldTransform expGrandC2 = expectedCharWorldPose(world, physics, charGrandC2, alpha);
+            Components::WorldTransform expMidC2{};
+            Components::ComposeWorldPose(expGrandC2, *world.GetComponent<ComponentTransform>(midC2), expMidC2);
+            const Components::WorldTransform expChildC2 = expectedBodyWorldPose(world, physics, bodyChildC2, alpha);
+            ExpectWorldAndLocalMatchExpected(world, bodyChildC2, expMidC2, expChildC2,
+                                             (stepNumber == 1) ? "rev step1 Char->Transform->Body"
+                                                               : ((stepNumber == 2) ? "rev step2 Char->Transform->Body"
+                                                                                    : "rev step3 Char->Transform->Body"));
+        };
+
+        // Step 1 (alpha = 0.5f)
+        physics.SetLinearVelocity(bodyParentAHandle, Physics::Vector3(6.0f, 0.0f, 0.0f));
+        physics.SetLinearVelocity(bodyGrandC1Handle, Physics::Vector3(6.0f, 0.0f, 0.0f));
+        world.GetComponentForWrite<Components::CharacterController>(charParentB)->desiredVelocityX = 6.0f;
+        world.GetComponentForWrite<Components::CharacterController>(charGrandC2)->desiredVelocityX = 6.0f;
+        world.GetComponentForWrite<Components::CharacterController>(charChildA)->desiredVelocityZ = 3.0f;
+        world.GetComponentForWrite<Components::CharacterController>(charChildC1)->desiredVelocityZ = 3.0f;
+        physics.SetLinearVelocity(bodyChildBHandle, Physics::Vector3(0.0f, 0.0f, 3.0f));
+        physics.SetLinearVelocity(bodyChildC2Handle, Physics::Vector3(0.0f, 0.0f, 3.0f));
+        runReversedFrame(1.5f * fixedDelta, 1.5);
+        ASSERT_NEAR(world.GetSimulationClock().GetAlpha(), 0.5f, 1e-4f);
+        verifyReversed(1, 0.5f);
+        EXPECT_NEAR(physics.GetBodyTransform(kinematicPassBHandle).position.X, 1.5, 1e-3);
+
+        // Step 2 (alpha = 0.5f, parent-only motion)
+        world.GetComponentForWrite<Components::CharacterController>(charChildA)->desiredVelocityZ = 0.0f;
+        world.GetComponentForWrite<Components::CharacterController>(charChildC1)->desiredVelocityZ = 0.0f;
+        physics.SetLinearVelocity(bodyChildBHandle, Physics::Vector3(0.0f, 0.0f, 0.0f));
+        physics.SetLinearVelocity(bodyChildC2Handle, Physics::Vector3(0.0f, 0.0f, 0.0f));
+        runReversedFrame(fixedDelta, 3.0);
+        ASSERT_NEAR(world.GetSimulationClock().GetAlpha(), 0.5f, 1e-4f);
+        verifyReversed(2, 0.5f);
+        EXPECT_NEAR(physics.GetBodyTransform(kinematicPassBHandle).position.X, 3.0, 1e-3);
+
+        // Step 3 (alpha = 0.5f, parent-only motion)
+        runReversedFrame(fixedDelta, 4.5);
+        ASSERT_NEAR(world.GetSimulationClock().GetAlpha(), 0.5f, 1e-4f);
+        verifyReversed(3, 0.5f);
+        EXPECT_NEAR(physics.GetBodyTransform(kinematicPassBHandle).position.X, 4.5, 1e-3);
+    }
+}
+
+TEST(PhysicsWriteback, DeepNestedPhysicsChainInitialWritebackWithoutCachedScale)
+{
+    using namespace GameEngine;
+    using ComponentTransform = Components::Transform;
+
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.gravity = Mathematics::Vector3(0.0f, 0.0f, 0.0f);
+    ScopedPhysicsWorldService service(settings);
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+    ASSERT_TRUE(shape.IsValid());
+
+    ECS::World world;
+    constexpr std::size_t kBodyChainDepth = 140u;
+    constexpr float64 kRootX = 10.0;
+    constexpr float64 kScale = 2.0;
+
+    std::vector<ECS::EntityHandle> bodyNodes;
+    bodyNodes.reserve(kBodyChainDepth);
+    for (std::size_t index = 0u; index < kBodyChainDepth; ++index)
+    {
+        const Mathematics::WorldPosition worldPos(kRootX + kScale * static_cast<float64>(index), 0.0, 0.0);
+        const ECS::EntityHandle entity = world.CreateEntity();
+
+        Physics::BodySettings bodySettings{};
+        bodySettings.shape = shape;
+        bodySettings.motionType = Physics::MotionType::Dynamic;
+        bodySettings.layer = Physics::Layers::Dynamic;
+        bodySettings.mass = 1.0f;
+        bodySettings.position = worldPos;
+        bodySettings.startAwake = true;
+        bodySettings.userData = entity.Bits();
+        const Physics::BodyHandle bodyHandle = physics.CreateBody(bodySettings);
+        ASSERT_TRUE(bodyHandle.IsValid());
+
+        if (index > 0u)
+            world.AddComponentImmediate(entity, Components::Parent{bodyNodes[index - 1u]});
+
+        const ComponentTransform local = (index == 0u)
+            ? ComponentTransform::FromTRS(worldPos, Mathematics::Quaternion::Identity(),
+                                          Mathematics::Vector3(2.0f, 2.0f, 2.0f))
+            : ComponentTransform::FromTRS(Mathematics::WorldPosition(1.0, 0.0, 0.0),
+                                          Mathematics::Quaternion::Identity(),
+                                          Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+        // Leave WorldTransform Version at 0 and WritebackRecord.HasCachedWorldScale false so
+        // every nested body must resolve its scale iteratively from its ancestors.
+        const Components::WorldTransform worldTransform{local.Position, local.Basis};
+        Components::PhysicsBody physicsBody{};
+        physicsBody.motionType = Physics::MotionType::Dynamic;
+        physicsBody.body = bodyHandle;
+        physicsBody.initialized = true;
+        world.AddComponentImmediate(entity, local);
+        world.AddComponentImmediate(entity, worldTransform);
+        world.AddComponentImmediate(entity, physicsBody);
+        bodyNodes.push_back(entity);
+    }
+
+    const Mathematics::WorldPosition leafPos(kRootX + kScale * static_cast<float64>(kBodyChainDepth), 0.0, 0.0);
+    Physics::CharacterSettings charSettings{};
+    charSettings.position = leafPos;
+    charSettings.radius = 0.4f;
+    charSettings.height = 1.8f;
+    charSettings.gravityScale = 0.0f;
+    const Physics::CharacterHandle charHandle = physics.CreateCharacter(charSettings);
+    ASSERT_TRUE(charHandle.IsValid());
+
+    const ECS::EntityHandle leafChar = world.CreateEntity();
+    world.AddComponentImmediate(leafChar, Components::Parent{bodyNodes.back()});
+    const ComponentTransform leafLocal = ComponentTransform::FromTRS(
+        Mathematics::WorldPosition(1.0, 0.0, 0.0), Mathematics::Quaternion::Identity(),
+        Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+    const Components::WorldTransform leafWorld{leafLocal.Position, leafLocal.Basis};
+    Components::CharacterController controller{};
+    controller.character = charHandle;
+    controller.gravityScale = 0.0f;
+    controller.initialized = true;
+    world.AddComponentImmediate(leafChar, leafLocal);
+    world.AddComponentImmediate(leafChar, leafWorld);
+    world.AddComponentImmediate(leafChar, controller);
+
+    // Run CharacterControllerWritebackSystem before PhysicsWritebackSystem while all 140
+    // dynamic ancestors still have HasCachedWorldScale == false and Version == 0.
+    PhysicsECS::CharacterControllerWritebackSystem charWriteback;
+    PhysicsECS::PhysicsWritebackSystem physicsWriteback;
+    charWriteback.Update(world, 1.0f / 60.0f);
+    physicsWriteback.Update(world, 1.0f / 60.0f);
+
+    const auto* lastBody = world.GetComponent<Components::PhysicsBody>(bodyNodes.back());
+    ASSERT_NE(lastBody, nullptr);
+    EXPECT_TRUE(lastBody->WritebackRecord.HasCachedWorldScale);
+    EXPECT_NEAR(lastBody->WritebackRecord.CachedWorldScale.x, 2.0f, 1e-4f);
+    EXPECT_NEAR(world.GetComponent<ComponentTransform>(bodyNodes.back())->Position.X, 1.0, 1e-4);
+
+    const auto* charLocal = world.GetComponent<ComponentTransform>(leafChar);
+    const auto* charWorld = world.GetComponent<Components::WorldTransform>(leafChar);
+    ASSERT_NE(charLocal, nullptr);
+    ASSERT_NE(charWorld, nullptr);
+    EXPECT_NEAR(charLocal->Position.X, 1.0, 1e-4);
+    EXPECT_NEAR(charWorld->Position.X, leafPos.X, 1e-4);
+    Components::WorldTransform recomposed{};
+    Components::ComposeWorldPose(*world.GetComponent<Components::WorldTransform>(bodyNodes.back()),
+                                 *charLocal, recomposed);
+    EXPECT_NEAR(recomposed.Position.X, leafPos.X, 1e-4);
+}
+
+// A step moves the Transform of a parent. A later write to a WorldTransform of the parent's chunk does not hide the
+// move: neither a write to another entity nor the pose of the parent that is drawn between two steps.
+TEST(PhysicsWriteback, ParentPoseComesFromItsTransformWhateverItsChunkHolds)
+{
+    using namespace GameEngine;
+    using ComponentTransform = Components::Transform;
+
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.gravity = Mathematics::Vector3(0.0f, 0.0f, 0.0f);
+    for (const int warmFrames : {0, 2})
+    {
+        for (const bool drawnPose : {false, true})
+        {
+            SCOPED_TRACE(testing::Message() << "warm frames " << warmFrames
+                                            << (drawnPose ? ", drawn pose of the parent" : ", write to a chunk mate"));
+            ScopedPhysicsWorldService service(settings);
+            auto& physics = PhysicsECS::PhysicsWorldService::Get();
+            const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+            ASSERT_TRUE(shape.IsValid());
+
+            ECS::World world;
+            const ECS::EntityHandle parent = CreateParentPoseEntity(
+                world, Mathematics::WorldPosition(0.0, 0.0, 0.0), Mathematics::Quaternion::Identity());
+            const ECS::EntityHandle chunkMate = CreateParentPoseEntity(
+                world, Mathematics::WorldPosition(0.0, 0.0, 50.0), Mathematics::Quaternion::Identity());
+            const auto [child, childHandle] = CreateDynamicWritebackEntity(
+                world, physics, shape, Mathematics::WorldPosition(5.0, 0.0, 0.0),
+                Mathematics::Quaternion::Identity(), parent);
+            ASSERT_TRUE(childHandle.IsValid());
+
+            PhysicsECS::PhysicsWritebackSystem writeback;
+            for (int frame = 0; frame < warmFrames; ++frame)
+            {
+                world.NextGlobalSystemVersion();
+                writeback.Update(world, 1.0f / 60.0f);
+            }
+
+            world.NextGlobalSystemVersion();
+            world.GetComponentForWrite<ComponentTransform>(parent)->Position.X = 1.0;
+            world.NextGlobalSystemVersion();
+            world.GetComponentForWrite<Components::WorldTransform>(drawnPose ? parent : chunkMate)->Position.X = 0.5;
+            writeback.Update(world, 1.0f / 60.0f);
+            EXPECT_NEAR(world.GetComponent<ComponentTransform>(child)->Position.X, 4.0, 1e-4);
+        }
+    }
+}
+
+// The cost of a parent that moves is the cost of its own chain: the parents of the resting bodies are not composed
+// again, and a body that moves under a parent at rest composes no parent. A warm frame allocates nothing.
+TEST(PhysicsWriteback, AMovingParentComposesOnlyItsOwnChain)
+{
+    using namespace GameEngine;
+    using ComponentTransform = Components::Transform;
+
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.gravity = Mathematics::Vector3(0.0f, 0.0f, 0.0f);
+    ScopedPhysicsWorldService service(settings);
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+    ASSERT_TRUE(shape.IsValid());
+
+    ECS::World world;
+    constexpr int kRestingChains = 16;
+    std::vector<ECS::EntityHandle> restingBodies;
+    Physics::BodyHandle firstRestingHandle{};
+    for (int index = 0; index < kRestingChains; ++index)
+    {
+        const float64 z = 10.0 + 4.0 * index;
+        const ECS::EntityHandle root = CreateParentPoseEntity(
+            world, Mathematics::WorldPosition(0.0, 0.0, z), Mathematics::Quaternion::Identity());
+        const ECS::EntityHandle middle = CreateParentPoseEntity(
+            world, Mathematics::WorldPosition(1.0, 0.0, 0.0), Mathematics::Quaternion::Identity(), root);
+        const auto [body, handle] = CreateDynamicWritebackEntity(
+            world, physics, shape, Mathematics::WorldPosition(5.0, 0.0, z), Mathematics::Quaternion::Identity(),
+            middle);
+        restingBodies.push_back(body);
+        if (index == 0)
+            firstRestingHandle = handle;
+    }
+    const ECS::EntityHandle platform = CreateParentPoseEntity(
+        world, Mathematics::WorldPosition(0.0, 0.0, 0.0), Mathematics::Quaternion::Identity());
+    const auto [passenger, passengerHandle] = CreateDynamicWritebackEntity(
+        world, physics, shape, Mathematics::WorldPosition(5.0, 0.0, 0.0), Mathematics::Quaternion::Identity(),
+        platform);
+    ASSERT_TRUE(firstRestingHandle.IsValid() && passengerHandle.IsValid());
+
+    Engine::Renderer::TransformHierarchySystem hierarchy;
+    hierarchy.Update(world, 1.0f / 60.0f);
+
+    PhysicsECS::PhysicsWritebackSystem writeback;
+    const auto runFrame = [&world, &writeback]()
+    {
+        writeback.Update(world, 1.0f / 60.0f);
+        world.NextGlobalSystemVersion();
+        return writeback.GetParentPosesComposedForTests();
+    };
+    runFrame();
+    runFrame();
+    EXPECT_EQ(runFrame(), 0u) << "no parent moved";
+
+    for (int frame = 1; frame <= 4; ++frame)
+    {
+        PlaceEntityAt(world, platform, Mathematics::WorldPosition(0.25 * frame, 0.0, 0.0));
+        const Memory::AllocationCountScope allocations(Memory::CountWindow::ThisThread);
+        EXPECT_EQ(runFrame(), 1u) << "frame " << frame << ": one parent moved";
+        if (frame > 1)
+        {
+            EXPECT_EQ(allocations.Count(), 0u) << "frame " << frame;
+        }
+        EXPECT_NEAR(world.GetComponent<ComponentTransform>(passenger)->Position.X, 5.0 - 0.25 * frame, 1e-4);
+    }
+    for (const ECS::EntityHandle body : restingBodies)
+        EXPECT_NEAR(world.GetComponent<ComponentTransform>(body)->Position.X, 4.0, 1e-4);
+
+    Physics::Transform moved{};
+    moved.position = Mathematics::WorldPosition(7.0, 0.0, 10.0);
+    physics.SetBodyTransform(firstRestingHandle, moved);
+    EXPECT_EQ(runFrame(), 0u) << "a body moved and its parents did not";
+    EXPECT_NEAR(world.GetComponent<ComponentTransform>(restingBodies.front())->Position.X, 6.0, 1e-4);
+}
+
+// Bodies under resting parents keep the poses of their parents when another parented body leaves the world. The body
+// that leaves is alone in its chunk, so nothing marks the Parent columns as changed.
+TEST(PhysicsWriteback, ABodyThatLeavesDoesNotMakeTheOthersComposeTheirParentsAgain)
+{
+    using namespace GameEngine;
+
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.gravity = Mathematics::Vector3(0.0f, 0.0f, 0.0f);
+    ScopedPhysicsWorldService service(settings);
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+    ASSERT_TRUE(shape.IsValid());
+
+    ECS::World world;
+    ECS::EntityHandle leaver{};
+    for (int index = 0; index < 4; ++index)
+    {
+        const float64 z = 10.0 * index;
+        const ECS::EntityHandle parent = CreateParentPoseEntity(
+            world, Mathematics::WorldPosition(1.0, 0.0, z), Mathematics::Quaternion::Identity());
+        const auto [body, handle] = CreateDynamicWritebackEntity(
+            world, physics, shape, Mathematics::WorldPosition(5.0, 0.0, z), Mathematics::Quaternion::Identity(),
+            parent);
+        ASSERT_TRUE(handle.IsValid());
+        if (index == 0)
+        {
+            leaver = body;
+            world.AddComponentImmediate(leaver, Components::RuntimeOnlyEntity{});
+        }
+    }
+
+    PhysicsECS::PhysicsWritebackSystem writeback;
+    const auto runFrame = [&world, &writeback]()
+    {
+        writeback.Update(world, 1.0f / 60.0f);
+        world.NextGlobalSystemVersion();
+        return writeback.GetParentPosesComposedForTests();
+    };
+    runFrame();
+    ASSERT_EQ(runFrame(), 0u) << "no parent moved";
+
+    world.DestroyEntityImmediate(leaver);
+    EXPECT_EQ(runFrame(), 0u) << "the frame of the destroy";
+    EXPECT_EQ(runFrame(), 0u) << "the frame after the destroy";
+}
+
+// Static bodies under resting parents cost the writeback no visit. A parent that moves gives each body under it its
+// new local pose, also after another body left the world and the last row took its place.
+TEST(PhysicsWriteback, ParentedBodiesAreVisitedOnlyWhenTheyOrAnAncestorMoved)
+{
+    using namespace GameEngine;
+
+    constexpr int kParents = 4;
+    constexpr int kBodies = 10000;
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.gravity = Mathematics::Vector3(0.0f, 0.0f, 0.0f);
+    settings.maxBodies = kBodies + 1;
+    ScopedPhysicsWorldService service(settings);
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+    ASSERT_TRUE(shape.IsValid());
+
+    ECS::World world;
+    std::array<ECS::EntityHandle, kParents> parents{};
+    std::array<float64, kParents> parentX{};
+    for (ECS::EntityHandle& parent : parents)
+        parent = CreateParentPoseEntity(world, WorldPosition(0.0, 0.0, 0.0), Mathematics::Quaternion::Identity());
+    std::vector<ECS::EntityHandle> bodies;
+    for (int index = 0; index < kBodies; ++index)
+    {
+        const auto [body, handle] = CreateDynamicWritebackEntity(
+            world, physics, shape, WorldPosition(2.0 * index, 0.0, 0.0), Mathematics::Quaternion::Identity(),
+            parents[index % kParents], Physics::MotionType::Static);
+        ASSERT_TRUE(handle.IsValid());
+        bodies.push_back(body);
+    }
+
+    PhysicsECS::PhysicsWritebackSystem writeback;
+    const auto runFrame = [&world, &writeback]()
+    {
+        writeback.Update(world, 1.0f / 60.0f);
+        world.NextGlobalSystemVersion();
+        return PhysicsECS::PhysicsWorldService::GetLastReadCounts().WritebackBodiesChecked;
+    };
+    const auto moveParent = [&world, &parents, &parentX](int parent, float64 x)
+    {
+        parentX[parent] = x;
+        PlaceEntityAt(world, parents[parent], WorldPosition(x, 0.0, 0.0));
+    };
+    const auto countWrongPoses = [&world, &bodies, &parentX]()
+    {
+        int wrong = 0;
+        for (int index = 0; index < kBodies; ++index)
+        {
+            const auto* local = world.GetComponent<Components::Transform>(bodies[index]);
+            wrong += local && std::abs(local->Position.X - (2.0 * index - parentX[index % kParents])) > 1e-4 ? 1 : 0;
+        }
+        return wrong;
+    };
+    // The frame after a write visits the chunks that the write marked.
+    runFrame();
+    runFrame();
+    EXPECT_EQ(runFrame(), 0u) << "bodies at rest were visited";
+
+    moveParent(1, 3.0);
+    EXPECT_EQ(runFrame(), static_cast<uint32>(kBodies / kParents)) << "the bodies of the parent that moved";
+    EXPECT_EQ(countWrongPoses(), 0);
+    runFrame();
+    EXPECT_EQ(runFrame(), 0u) << "after a parent moved";
+
+    world.DestroyEntityImmediate(bodies[5]);
+    runFrame();
+    EXPECT_EQ(countWrongPoses(), 0);
+    runFrame();
+    EXPECT_EQ(runFrame(), 0u) << "after a body left the world";
+    moveParent(2, 7.0);
+    runFrame();
+    EXPECT_EQ(countWrongPoses(), 0) << "after a body left the world and a parent moved";
+}
+
+// A change of one parent relation costs the bodies whose own chain of parents changed. The other bodies keep the poses
+// of their parents, also when an unrelated entity gets a parent, changes it or leaves, and when a parent takes another
+// row because its neighbor left.
+TEST(PhysicsWriteback, AChangedParentCostsOnlyTheBodiesUnderIt)
+{
+    using namespace GameEngine;
+
+    constexpr int kParents = 4;
+    constexpr int kBodies = 1000;
+    constexpr uint32 kBodiesOfOneParent = kBodies / kParents;
+    const Mathematics::Quaternion noRotation = Mathematics::Quaternion::Identity();
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.gravity = Mathematics::Vector3(0.0f, 0.0f, 0.0f);
+    settings.maxBodies = kBodies + 3;
+    ScopedPhysicsWorldService service(settings);
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+    ASSERT_TRUE(shape.IsValid());
+
+    ECS::World world;
+    const ECS::EntityHandle neighbor = CreateParentPoseEntity(world, WorldPosition(0.0, 0.0, 0.0), noRotation);
+    std::array<ECS::EntityHandle, kParents> parents{};
+    std::array<float64, kParents> parentX{};
+    for (ECS::EntityHandle& parent : parents)
+        parent = CreateParentPoseEntity(world, WorldPosition(0.0, 0.0, 0.0), noRotation);
+    std::vector<ECS::EntityHandle> bodies;
+    std::vector<int> parentOfBody;
+    for (int index = 0; index < kBodies; ++index)
+    {
+        const auto [body, handle] =
+            CreateDynamicWritebackEntity(world, physics, shape, WorldPosition(2.0 * index, 0.0, 0.0), noRotation,
+                                         parents[index % kParents], Physics::MotionType::Static);
+        ASSERT_TRUE(handle.IsValid());
+        bodies.push_back(body);
+        parentOfBody.push_back(index % kParents);
+    }
+    // Two parents at rest over one more body. Their rows in the table of ancestors move when it closes its gaps.
+    const ECS::EntityHandle upper = CreateParentPoseEntity(world, WorldPosition(0.0, 0.0, 0.0), noRotation);
+    const ECS::EntityHandle lower = CreateParentPoseEntity(world, WorldPosition(1.0, 0.0, 0.0), noRotation, upper);
+    const ECS::EntityHandle bodyUnderChain =
+        CreateDynamicWritebackEntity(world, physics, shape, WorldPosition(5.0, 0.0, 3.0), noRotation, lower,
+                                     Physics::MotionType::Static).first;
+    // A body whose chain ends at an entity with no Transform.
+    const ECS::EntityHandle folder = world.CreateEntity();
+    const ECS::EntityHandle inFolder = CreateParentPoseEntity(world, WorldPosition(0.0, 0.0, 0.0), noRotation, folder);
+    CreateDynamicWritebackEntity(world, physics, shape, WorldPosition(5.0, 0.0, 6.0), noRotation, inFolder,
+                                 Physics::MotionType::Static);
+
+    PhysicsECS::PhysicsWritebackSystem writeback;
+    const auto expectFrame = [&](uint32 bodiesChecked, uint32 parentPosesComposed, const char* change)
+    {
+        writeback.Update(world, 1.0f / 60.0f);
+        world.NextGlobalSystemVersion();
+        EXPECT_EQ(PhysicsECS::PhysicsWorldService::GetLastReadCounts().WritebackBodiesChecked, bodiesChecked)
+            << change;
+        EXPECT_EQ(writeback.GetParentPosesComposedForTests(), parentPosesComposed) << change;
+        int wrong = 0;
+        for (int index = 0; index < kBodies; ++index)
+        {
+            const auto* local = world.GetComponent<Components::Transform>(bodies[index]);
+            wrong += std::abs(local->Position.X - (2.0 * index - parentX[parentOfBody[index]])) > 1e-4 ? 1 : 0;
+        }
+        EXPECT_EQ(wrong, 0) << change;
+    };
+    // The frame after a write visits the chunks that the write marked.
+    const auto settle = [&world, &writeback]()
+    {
+        for (int frame = 0; frame < 3; ++frame)
+        {
+            writeback.Update(world, 1.0f / 60.0f);
+            world.NextGlobalSystemVersion();
+        }
+    };
+    settle();
+    expectFrame(0u, 0u, "at rest");
+
+    const ECS::EntityHandle prop =
+        CreateParentPoseEntity(world, WorldPosition(1.0, 0.0, 0.0), noRotation, parents[0]);
+    expectFrame(0u, 0u, "an entity with no body got a parent");
+    world.GetComponentForWrite<Components::Parent>(prop)->Entity = parents[1];
+    expectFrame(0u, 0u, "an entity with no body got another parent");
+    world.DestroyEntityImmediate(prop);
+    expectFrame(0u, 0u, "an entity with no body left");
+
+    world.DestroyEntityImmediate(neighbor);
+    expectFrame(0u, 0u, "a parent took the row of its neighbor");
+    for (int parent = 0; parent < kParents; ++parent)
+    {
+        parentX[parent] = 3.0 + parent;
+        PlaceEntityAt(world, parents[parent], WorldPosition(parentX[parent], 0.0, 0.0));
+    }
+    expectFrame(kBodies, kParents, "each parent moved from its new row");
+    settle();
+
+    parentOfBody[5] = 2;
+    world.GetComponentForWrite<Components::Parent>(bodies[5])->Entity = parents[2];
+    expectFrame(1u, 0u, "one body got another parent");
+    settle();
+    expectFrame(0u, 0u, "after one body got another parent");
+
+    // The first body under the changed parent walks the chain, and the others find it. Each round adds and drops an
+    // ancestor, so the rounds also close the gaps in the table of ancestors.
+    for (int round = 0; round < 8; ++round)
+    {
+        SCOPED_TRACE(round);
+        const ECS::EntityHandle grandparent =
+            CreateParentPoseEntity(world, WorldPosition(10.0, 0.0, 0.0), noRotation);
+        world.AddComponentImmediate(parents[3], Components::Parent{grandparent});
+        parentX[3] += 10.0;
+        expectFrame(kBodiesOfOneParent, 1u, "one parent got a parent");
+        settle();
+        PlaceEntityAt(world, grandparent, WorldPosition(20.0, 0.0, 0.0));
+        parentX[3] += 10.0;
+        expectFrame(kBodiesOfOneParent, 2u, "the parent of a parent moved");
+        settle();
+
+        world.DestroyEntityImmediate(grandparent);
+        parentX[3] -= 20.0;
+        expectFrame(kBodiesOfOneParent, 1u, "the parent of a parent left");
+        settle();
+    }
+    expectFrame(0u, 0u, "after the parent of a parent left");
+
+    PlaceEntityAt(world, upper, WorldPosition(10.0, 0.0, 0.0));
+    expectFrame(1u, 2u, "the upper parent of a chain at rest moved");
+    EXPECT_NEAR(world.GetComponent<Components::Transform>(bodyUnderChain)->Position.X, -6.0, 1e-4);
+}
+
+// The entities of a new world have the handles of the old one. A body there follows its own parent from the first
+// frame on.
+TEST(PhysicsWriteback, ABodyDoesNotTakeThePoseOfAParentInTheWorldBefore)
+{
+    using namespace GameEngine;
+
+    const Mathematics::Quaternion noRotation = Mathematics::Quaternion::Identity();
+    ScopedPhysicsWorldService service(SmallDeterministicSettings());
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+    ASSERT_TRUE(shape.IsValid());
+
+    PhysicsECS::PhysicsWritebackSystem writeback;
+    ECS::EntityHandle parentBefore{};
+    for (const float64 parentX : {3.0, 100.0})
+    {
+        ECS::World world;
+        const ECS::EntityHandle parent = CreateParentPoseEntity(world, WorldPosition(parentX, 0.0, 0.0), noRotation);
+        const ECS::EntityHandle body =
+            CreateDynamicWritebackEntity(world, physics, shape, WorldPosition(5.0, 0.0, 0.0), noRotation, parent,
+                                         Physics::MotionType::Static).first;
+        if (parentBefore.IsValid())
+            ASSERT_EQ(parent, parentBefore);
+        parentBefore = parent;
+
+        writeback.Update(world, 1.0f / 60.0f);
+        EXPECT_NEAR(world.GetComponent<Components::Transform>(body)->Position.X, 5.0 - parentX, 1e-4);
+    }
+}
+
+// A body can come from the world before with an entry that names the row of its new parent. A folder with no Transform
+// places nothing, so the body at rest directly under it is not written a second time.
+TEST(PhysicsWriteback, AnEntryOfTheWorldBeforeDoesNotMakeAFolderAPlacedParent)
+{
+    using namespace GameEngine;
+
+    const Mathematics::Quaternion noRotation = Mathematics::Quaternion::Identity();
+    ScopedPhysicsWorldService service(SmallDeterministicSettings());
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+    ASSERT_TRUE(shape.IsValid());
+    const auto addBody = [&](ECS::World& world, ECS::EntityHandle parent)
+    {
+        return CreateDynamicWritebackEntity(world, physics, shape, WorldPosition(5.0, 0.0, 0.0), noRotation, parent,
+                                            Physics::MotionType::Static)
+            .first;
+    };
+
+    PhysicsECS::PhysicsWritebackSystem writeback;
+    ECS::World worldBefore;
+    const ECS::EntityHandle parentBefore =
+        CreateParentPoseEntity(worldBefore, WorldPosition(3.0, 0.0, 0.0), noRotation);
+    const ECS::EntityHandle bodyBefore = addBody(worldBefore, parentBefore);
+    writeback.Update(worldBefore, 1.0f / 60.0f);
+
+    ECS::World world;
+    const ECS::EntityHandle folder = world.CreateEntity();
+    const ECS::EntityHandle body = addBody(world, folder);
+    ASSERT_EQ(folder, parentBefore);
+    ASSERT_EQ(body, bodyBefore);
+    // The chain of the second body ends at the folder and gives it the row that the entry names.
+    const ECS::EntityHandle parent = CreateParentPoseEntity(world, WorldPosition(1.0, 0.0, 0.0), noRotation, folder);
+    const ECS::EntityHandle bodyFurtherDown = addBody(world, parent);
+
+    writeback.Update(world, 1.0f / 60.0f);
+    EXPECT_EQ(PhysicsECS::PhysicsWorldService::GetLastBodiesComposed(), 2u);
+    for (int frame = 0; frame < 2; ++frame)
+    {
+        SCOPED_TRACE(testing::Message() << "frame " << frame);
+        world.NextGlobalSystemVersion();
+        writeback.Update(world, 1.0f / 60.0f);
+        EXPECT_EQ(PhysicsECS::PhysicsWorldService::GetLastBodiesComposed(), 0u);
+        EXPECT_NEAR(world.GetComponent<Components::Transform>(body)->Position.X, 5.0, 1.0e-4);
+        EXPECT_NEAR(world.GetComponent<Components::Transform>(bodyFurtherDown)->Position.X, 4.0, 1.0e-4);
+    }
+}
+
+namespace
+{
+// Runs the writeback for a crate on a platform and clears the world, as the load of the next scene does. Returns the handle
+// of the crate, which the second entity of the next scene gets again.
+GameEngine::ECS::EntityHandle LeaveASceneWithABodyOnABody(GameEngine::ECS::World& world,
+                                                          GameEngine::Physics::ShapeHandle shape,
+                                                          GameEngine::PhysicsECS::PhysicsWritebackSystem& writeback)
+{
+    using namespace GameEngine;
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    const Mathematics::Quaternion noRotation = Mathematics::Quaternion::Identity();
+    const ECS::EntityHandle platform =
+        CreateDynamicWritebackEntity(world, physics, shape, WorldPosition(0.0, 0.0, 0.0), noRotation, {},
+                                     Physics::MotionType::Static)
+            .first;
+    const ECS::EntityHandle crate =
+        CreateDynamicWritebackEntity(world, physics, shape, WorldPosition(0.0, 1.0, 0.0), noRotation, platform,
+                                     Physics::MotionType::Static)
+            .first;
+    writeback.Update(world, 1.0f / 60.0f);
+    world.Clear();
+    return crate;
+}
+} // namespace
+
+TEST(PhysicsWriteback, AnEntityWithNoBodyGetsTheHandleThatABodyHadInTheSceneBefore)
+{
+    using namespace GameEngine;
+
+    ScopedPhysicsWorldService service(SmallDeterministicSettings());
+    const Physics::ShapeHandle shape = CreateUnitBoxShape(PhysicsECS::PhysicsWorldService::Get());
+    ASSERT_TRUE(shape.IsValid());
+    ECS::World world;
+    PhysicsECS::PhysicsWritebackSystem writeback;
+    const ECS::EntityHandle crate = LeaveASceneWithABodyOnABody(world, shape, writeback);
+
+    const ECS::EntityHandle folder = world.CreateEntity();
+    const ECS::EntityHandle lamp =
+        CreateParentPoseEntity(world, WorldPosition(7.0, 0.0, 0.0), Mathematics::Quaternion::Identity(), folder);
+    ASSERT_EQ(lamp, crate);
+    writeback.Update(world, 1.0f / 60.0f);
+    EXPECT_EQ(world.GetComponent<Components::Transform>(lamp)->Position.X, 7.0);
+}
+
+TEST(PhysicsWriteback, AKinematicBodyWithTheHandleOfABodyInTheSceneBeforeKeepsItsTransform)
+{
+    using namespace GameEngine;
+
+    ScopedPhysicsWorldService service(SmallDeterministicSettings());
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+    ASSERT_TRUE(shape.IsValid());
+    ECS::World world;
+    PhysicsECS::PhysicsWritebackSystem writeback;
+    const ECS::EntityHandle crate = LeaveASceneWithABodyOnABody(world, shape, writeback);
+
+    const ECS::EntityHandle folder = world.CreateEntity();
+    const ECS::EntityHandle door =
+        CreateDynamicWritebackEntity(world, physics, shape, WorldPosition(2.0, 0.0, 0.0),
+                                     Mathematics::Quaternion::Identity(), folder, Physics::MotionType::Kinematic)
+            .first;
+    world.AddComponentImmediate(door, Components::KinematicBody{});
+    ASSERT_EQ(door, crate);
+    // A script moved the door, and no physics step has moved its body yet.
+    world.GetComponentForWrite<Components::Transform>(door)->Position.X = 7.0;
+    writeback.Update(world, 1.0f / 60.0f);
+    EXPECT_EQ(world.GetComponent<Components::Transform>(door)->Position.X, 7.0);
+}
+
+// An entity that no body has as a parent any more costs nothing when it moves, also in each frame.
+TEST(PhysicsWriteback, AParentWhoseLastBodyLeftItCostsNothingWhenItMoves)
+{
+    using namespace GameEngine;
+
+    const Mathematics::Quaternion noRotation = Mathematics::Quaternion::Identity();
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.gravity = Mathematics::Vector3(0.0f, 0.0f, 0.0f);
+    ScopedPhysicsWorldService service(settings);
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+    ASSERT_TRUE(shape.IsValid());
+
+    ECS::World world;
+    const ECS::EntityHandle platform = CreateParentPoseEntity(world, WorldPosition(0.0, 0.0, 0.0), noRotation);
+    const ECS::EntityHandle ground = CreateParentPoseEntity(world, WorldPosition(0.0, 0.0, 0.0), noRotation);
+    std::vector<ECS::EntityHandle> bodies;
+    for (int index = 0; index < 8; ++index)
+    {
+        const auto [body, handle] = CreateDynamicWritebackEntity(
+            world, physics, shape, WorldPosition(2.0 * index, 0.0, 0.0), noRotation,
+            index == 0 ? platform : ground, Physics::MotionType::Static);
+        ASSERT_TRUE(handle.IsValid());
+        bodies.push_back(body);
+    }
+
+    PhysicsECS::PhysicsWritebackSystem writeback;
+    const auto movePlatform = [&world, &writeback, platform](float64 x)
+    {
+        PlaceEntityAt(world, platform, WorldPosition(x, 0.0, 0.0));
+        writeback.Update(world, 1.0f / 60.0f);
+        world.NextGlobalSystemVersion();
+        return writeback.GetParentPosesComposedForTests();
+    };
+    const auto localX = [&world, &bodies]()
+    { return world.GetComponent<Components::Transform>(bodies[0])->Position.X; };
+    movePlatform(0.0); // the first frame walks for the scale of each body
+    for (int frame = 1; frame <= 4; ++frame)
+    {
+        EXPECT_EQ(movePlatform(frame), 1u) << "frame " << frame;
+        EXPECT_NEAR(localX(), -1.0 * frame, 1e-4) << "frame " << frame;
+    }
+
+    world.GetComponentForWrite<Components::Parent>(bodies[0])->Entity = ground;
+    movePlatform(5.0);
+    EXPECT_NEAR(localX(), 0.0, 1e-4);
+    movePlatform(6.0);
+    EXPECT_EQ(movePlatform(7.0), 0u) << "no body is under the platform";
+
+    // The platform comes back when a body does.
+    world.GetComponentForWrite<Components::Parent>(bodies[0])->Entity = platform;
+    movePlatform(8.0);
+    EXPECT_NEAR(localX(), -8.0, 1e-4);
+    movePlatform(9.0);
+    EXPECT_NEAR(localX(), -9.0, 1e-4);
+}
+
+// A world where parents and their bodies come and go keeps its table of parents small, and a warm frame allocates
+// nothing.
+TEST(PhysicsWriteback, ParentsThatComeAndGoAllocateNothingInAWarmFrame)
+{
+    using namespace GameEngine;
+
+    const Mathematics::Quaternion noRotation = Mathematics::Quaternion::Identity();
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.gravity = Mathematics::Vector3(0.0f, 0.0f, 0.0f);
+    ScopedPhysicsWorldService service(settings);
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+    ASSERT_TRUE(shape.IsValid());
+
+    ECS::World world;
+    std::vector<ECS::EntityHandle> parents;
+    std::vector<ECS::EntityHandle> bodies;
+    for (int index = 0; index < 8; ++index)
+    {
+        parents.push_back(CreateParentPoseEntity(world, WorldPosition(1.0, 0.0, 4.0 * index), noRotation));
+        bodies.push_back(CreateDynamicWritebackEntity(world, physics, shape, WorldPosition(5.0, 0.0, 4.0 * index),
+                                                      noRotation, parents.back(), Physics::MotionType::Static).first);
+    }
+    // In each second frame the entity above this parent dies without it. The dead entity is then the end of its chain.
+    const ECS::EntityHandle orphan = CreateParentPoseEntity(world, WorldPosition(1.0, 0.0, -4.0), noRotation);
+    world.AddComponentImmediate(orphan, Components::Parent{});
+    CreateDynamicWritebackEntity(world, physics, shape, WorldPosition(5.0, 0.0, -4.0), noRotation, orphan,
+                                 Physics::MotionType::Static);
+    ECS::EntityHandle aboveOrphan{};
+
+    PhysicsECS::PhysicsWritebackSystem writeback;
+    constexpr int kWarmFrames = 64;
+    for (int frame = 0; frame < 2 * kWarmFrames; ++frame)
+    {
+        const std::size_t picked = static_cast<std::size_t>(frame) % parents.size();
+        const float64 z = 4.0 * static_cast<float64>(picked);
+        world.DestroyEntityImmediate(parents[picked]);
+        parents[picked] = CreateParentPoseEntity(world, WorldPosition(2.0, 0.0, z), noRotation);
+        world.GetComponentForWrite<Components::Parent>(bodies[picked])->Entity = parents[picked];
+        if (world.IsValid(aboveOrphan))
+        {
+            world.DestroyEntityImmediate(aboveOrphan);
+        }
+        else
+        {
+            aboveOrphan = CreateParentPoseEntity(world, WorldPosition(1.0, 0.0, 0.0), noRotation);
+            world.GetComponentForWrite<Components::Parent>(orphan)->Entity = aboveOrphan;
+        }
+
+        std::size_t allocations = 0u;
+        {
+            const Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+            writeback.Update(world, 1.0f / 60.0f);
+            allocations = scope.Count();
+        }
+        world.NextGlobalSystemVersion();
+        if (frame >= kWarmFrames)
+        {
+            EXPECT_EQ(allocations, 0u) << "frame " << frame;
+        }
+        EXPECT_NEAR(world.GetComponent<Components::Transform>(bodies[picked])->Position.X, 3.0, 1e-4)
+            << "frame " << frame;
+    }
+}
+
+// A body whose parent is a body has a visit in each frame, because nothing marks its row when the parent moves. The
+// other bodies at rest have none, also a body with an empty Parent.
+TEST(PhysicsWriteback, ABodyUnderABodyIsVisitedInEachFrame)
+{
+    using namespace GameEngine;
+
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.gravity = Mathematics::Vector3(0.0f, 0.0f, 0.0f);
+    ScopedPhysicsWorldService service(settings);
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+    ASSERT_TRUE(shape.IsValid());
+
+    ECS::World world;
+    const Mathematics::Quaternion noRotation = Mathematics::Quaternion::Identity();
+    const ECS::EntityHandle root = CreateParentPoseEntity(world, WorldPosition(1.0, 0.0, 0.0), noRotation);
+    for (int index = 0; index < 8; ++index)
+    {
+        CreateDynamicWritebackEntity(world, physics, shape, WorldPosition(5.0, 0.0, 10.0 + 4.0 * index), noRotation,
+                                     root, Physics::MotionType::Static);
+    }
+    const auto [unlinked, unlinkedHandle] = CreateDynamicWritebackEntity(
+        world, physics, shape, WorldPosition(5.0, 0.0, -10.0), noRotation, {}, Physics::MotionType::Static);
+    world.AddComponentImmediate(unlinked, Components::Parent{});
+    const auto [carrier, carrierHandle] = CreateDynamicWritebackEntity(
+        world, physics, shape, WorldPosition(10.0, 0.0, 0.0), noRotation, {}, Physics::MotionType::Static);
+    const auto [rider, riderHandle] = CreateDynamicWritebackEntity(
+        world, physics, shape, WorldPosition(15.0, 0.0, 0.0), noRotation, carrier, Physics::MotionType::Static);
+    ASSERT_TRUE(unlinkedHandle.IsValid() && carrierHandle.IsValid() && riderHandle.IsValid());
+    // The rider is alone in its chunk, so no change mark tells that it leaves.
+    world.AddComponentImmediate(rider, Components::RuntimeOnlyEntity{});
+
+    PhysicsECS::PhysicsWritebackSystem writeback;
+    const auto runFrame = [&world, &writeback]()
+    {
+        writeback.Update(world, 1.0f / 60.0f);
+        world.NextGlobalSystemVersion();
+        return PhysicsECS::PhysicsWorldService::GetLastReadCounts().WritebackBodiesChecked;
+    };
+    runFrame();
+    runFrame();
+    EXPECT_EQ(runFrame(), 1u) << "only the rider can have moved";
+    EXPECT_EQ(runFrame(), 1u);
+    EXPECT_NEAR(world.GetComponent<Components::Transform>(rider)->Position.X, 5.0, 1e-4);
+
+    // The row of the rider is marked and its parent is a body: it still has one visit.
+    world.GetComponentForWrite<Components::Transform>(rider);
+    EXPECT_EQ(runFrame(), 1u) << "the rider was visited twice";
+
+    Physics::Transform moved{};
+    moved.position = WorldPosition(12.0, 0.0, 0.0);
+    physics.SetBodyTransform(carrierHandle, moved);
+    EXPECT_EQ(runFrame(), 2u) << "the carrier and the rider";
+    EXPECT_NEAR(world.GetComponent<Components::Transform>(rider)->Position.X, 3.0, 1e-4);
+
+    world.DestroyEntityImmediate(rider);
+    EXPECT_EQ(runFrame(), 1u) << "the carrier";
+}
+
+// A write to the Transform alone, or to the WorldTransform alone, of a parented body at rest does not move the body.
+// The writeback of the same frame puts back the pose that the body holds.
+TEST(PhysicsWriteback, AnEditOfOnePoseOfAParentedBodyAtRestSnapsBackToTheBody)
+{
+    using namespace GameEngine;
+
+    ScopedPhysicsWorldService service(SmallDeterministicSettings());
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    ECS::World world;
+    const ECS::EntityHandle parent =
+        CreateParentPoseEntity(world, WorldPosition(10.0, 0.0, 0.0), Mathematics::Quaternion::Identity());
+    const auto [body, bodyHandle] = CreateDynamicWritebackEntity(
+        world, physics, CreateUnitBoxShape(physics), WorldPosition(15.0, 0.0, 0.0),
+        Mathematics::Quaternion::Identity(), parent, Physics::MotionType::Static);
+    ASSERT_TRUE(bodyHandle.IsValid());
+
+    PhysicsECS::PhysicsWritebackSystem writeback;
+    const auto rest = [&world, &writeback]()
+    {
+        for (int frame = 0; frame < 3; ++frame)
+        {
+            writeback.Update(world, 1.0f / 60.0f);
+            world.NextGlobalSystemVersion();
+        }
+    };
+    const auto expectHeldPoses = [&world, body = body]()
+    {
+        EXPECT_NEAR(world.GetComponent<Components::Transform>(body)->Position.X, 5.0, 1e-4);
+        EXPECT_NEAR(world.GetComponent<Components::WorldTransform>(body)->Position.X, 15.0, 1e-4);
+    };
+    rest();
+    expectHeldPoses();
+
+    world.GetComponentForWrite<Components::Transform>(body)->Position.X = 70.0;
+    writeback.Update(world, 1.0f / 60.0f);
+    expectHeldPoses();
+
+    rest();
+    world.GetComponentForWrite<Components::WorldTransform>(body)->Position.X = 70.0;
+    writeback.Update(world, 1.0f / 60.0f);
+    expectHeldPoses();
+}
+
+// The parent of a body can get its Transform after the body: from then on it places the body.
+TEST(PhysicsWriteback, AParentThatGetsATransformLaterPlacesItsBody)
+{
+    using namespace GameEngine;
+
+    ScopedPhysicsWorldService service(SmallDeterministicSettings());
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    ECS::World world;
+    const ECS::EntityHandle parent = world.CreateEntity();
+    const auto [body, bodyHandle] = CreateDynamicWritebackEntity(
+        world, physics, CreateUnitBoxShape(physics), WorldPosition(15.0, 0.0, 0.0),
+        Mathematics::Quaternion::Identity(), parent, Physics::MotionType::Static);
+    ASSERT_TRUE(bodyHandle.IsValid());
+
+    PhysicsECS::PhysicsWritebackSystem writeback;
+    for (int frame = 0; frame < 3; ++frame)
+    {
+        world.NextGlobalSystemVersion();
+        writeback.Update(world, 1.0f / 60.0f);
+    }
+    EXPECT_NEAR(world.GetComponent<Components::Transform>(body)->Position.X, 15.0, 1e-4);
+
+    const Components::Transform placed = Components::Transform::FromTRS(
+        WorldPosition(10.0, 0.0, 0.0), Mathematics::Quaternion::Identity(), Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+    world.AddComponentImmediate(parent, placed);
+    world.AddComponentImmediate(parent, Components::WorldTransform{placed.Position, placed.Basis});
+    world.NextGlobalSystemVersion();
+    writeback.Update(world, 1.0f / 60.0f);
+    EXPECT_NEAR(world.GetComponent<Components::Transform>(body)->Position.X, 5.0, 1e-4);
+}
+
+namespace
+{
+// The poses of one entity after a frame. An entity that left the world has zeros.
+struct WrittenPose
+{
+    std::array<std::byte, GameEngine::Components::kTransformPoseBytes> Local{};
+    std::array<std::byte, GameEngine::Components::kTransformPoseBytes> World{};
+    GameEngine::uint32 WorldVersion = 0;
+
+    bool operator==(const WrittenPose&) const = default;
+};
+
+// A scene of bodies under ordinary parents, a parent of a parent, a moving body, a kinematic body and a body that has a
+// parent, and the changes that a game makes to them. The same seed gives the same changes.
+class ParentedBodyScript
+{
+public:
+    explicit ParentedBodyScript(bool headless)
+    {
+        using namespace GameEngine;
+        World.SetHeadless(headless);
+        PhysicsECS::RegisterPhysicsWorldHooks(World);
+        const Mathematics::Quaternion noRotation = Mathematics::Quaternion::Identity();
+        m_Unrelated = CreateParentPoseEntity(World, WorldPosition(0.0, 0.0, 0.0), noRotation);
+        for (std::size_t index = 0; index < kOrdinaryRoots; ++index)
+        {
+            const float64 z = 100.0 * static_cast<float64>(index);
+            m_Parents.push_back(CreateParentPoseEntity(World, WorldPosition(0.0, 0.0, z), noRotation));
+        }
+        m_Parents.push_back(CreateParentPoseEntity(World, WorldPosition(3.0, 1.0, 0.0), noRotation, m_Parents[0]));
+        m_Parents.push_back(CreateBoxBodyAt(World, Physics::MotionType::Dynamic, WorldPosition(0.0, 50.0, 0.0), true));
+        m_Parents.push_back(
+            CreateBoxBodyAt(World, Physics::MotionType::Kinematic, WorldPosition(0.0, 90.0, 0.0), true));
+        World.AddComponentImmediate(m_Parents.back(), Components::KinematicBody{});
+        m_Parents.push_back(CreateBoxBodyAt(World, Physics::MotionType::Static, WorldPosition(0.0, -9.0, 0.0), true));
+        World.AddComponentImmediate(m_Parents.back(), Components::Parent{m_Parents[1]});
+        for (int index = 0; index < 36; ++index)
+            Bodies.push_back(AddBody());
+    }
+
+    void Change()
+    {
+        using namespace GameEngine;
+        const std::size_t picked = Pick(Bodies.size());
+        const ECS::EntityHandle body = Bodies[picked];
+        const ECS::EntityHandle parent = m_Parents[Pick(m_Parents.size())];
+        const float64 distance = 0.25 * static_cast<float64>(1u + Pick(8));
+        switch (Pick(16))
+        {
+        case 0:
+        case 1:
+            if (auto* transform = World.GetComponentForWrite<Components::Transform>(parent))
+                transform->Position.X += distance;
+            break;
+        case 2:
+            if (auto* transform = World.GetComponentForWrite<Components::Transform>(parent))
+            {
+                transform->Basis = Components::Transform::FromTRS(
+                    WorldPosition{}, Mathematics::Quaternion::Identity(),
+                    Mathematics::Vector3(1.0f + static_cast<float32>(distance), 1.0f, 2.0f)).Basis;
+            }
+            break;
+        case 3:
+            World.GetComponentForWrite<Components::Parent>(body)->Entity = parent;
+            break;
+        case 4:
+            // The new body can take the index of the destroyed one.
+            World.DestroyEntityImmediate(body);
+            Bodies[picked] = AddBody();
+            break;
+        case 5:
+            World.SetEntityEnabledImmediate(body, !ECS::Entity(&World, body).IsEnabled());
+            break;
+        case 6:
+            World.SetEntityEnabledImmediate(parent, !ECS::Entity(&World, parent).IsEnabled());
+            break;
+        case 7:
+            MoveBody(body, distance, Physics::ActivationMode::DontActivate);
+            break;
+        case 8:
+            MoveBody(body, distance, Physics::ActivationMode::Activate);
+            break;
+        case 9:
+            World.GetComponentForWrite<Components::Transform>(body)->Position.Y += distance;
+            break;
+        case 10:
+            MoveBody(parent, distance, Physics::ActivationMode::DontActivate);
+            break;
+        case 11:
+            World.GetComponentForWrite<Components::Parent>(m_Parents[kParentUnderAParent])->Entity =
+                m_Parents[Pick(kOrdinaryRoots)];
+            break;
+        case 12:
+        {
+            // The bodies of the old parent stay under an entity that is dead.
+            ECS::EntityHandle& root = m_Parents[Pick(kOrdinaryRoots)];
+            World.DestroyEntityImmediate(root);
+            root = CreateParentPoseEntity(World, WorldPosition(distance, 0.0, 0.0), Mathematics::Quaternion::Identity());
+            break;
+        }
+        case 13:
+        {
+            const ECS::EntityHandle root = m_Parents[Pick(kOrdinaryRoots)];
+            if (World.HasComponent<Components::Transform>(root))
+                World.RemoveComponentImmediate<Components::Transform>(root);
+            else
+                World.AddComponentImmediate(root, Components::Transform{});
+            break;
+        }
+        case 14:
+            // The parent of the entity that leaves keeps its place; the last parent of the chunk takes the free row.
+            World.DestroyEntityImmediate(m_Unrelated);
+            m_Unrelated = CreateParentPoseEntity(World, WorldPosition(distance, 0.0, 0.0),
+                                                 Mathematics::Quaternion::Identity(), parent);
+            break;
+        default:
+            break;
+        }
+    }
+
+    std::vector<WrittenPose> Poses()
+    {
+        using namespace GameEngine;
+        std::vector<WrittenPose> poses;
+        for (const ECS::EntityHandle body : Bodies)
+        {
+            WrittenPose& pose = poses.emplace_back();
+            const auto* world = World.GetComponent<Components::WorldTransform>(body);
+            std::memcpy(pose.Local.data(), World.GetComponent<Components::Transform>(body), pose.Local.size());
+            std::memcpy(pose.World.data(), world, pose.World.size());
+            pose.WorldVersion = world->Version;
+        }
+        return poses;
+    }
+
+    GameEngine::ECS::World World;
+    std::vector<GameEngine::ECS::EntityHandle> Bodies;
+
+private:
+    std::size_t Pick(std::size_t count) { return m_Random() % count; }
+
+    GameEngine::ECS::EntityHandle AddBody()
+    {
+        using namespace GameEngine;
+        const std::size_t number = m_BodiesMade++;
+        const auto motionType = number % 3 == 0 ? Physics::MotionType::Dynamic : Physics::MotionType::Static;
+        const ECS::EntityHandle body = CreateBoxBodyAt(
+            World, motionType, WorldPosition(4.0 * static_cast<float64>(number), 5.0, 0.0), number % 2 == 0);
+        World.AddComponentImmediate(body, Components::Parent{m_Parents[number % m_Parents.size()]});
+        // The bodies that fall have chunks of their own, so they do not mark the chunks of the static bodies.
+        if (motionType == Physics::MotionType::Dynamic)
+            World.AddComponentImmediate(body, Components::RuntimeOnlyEntity{});
+        return body;
+    }
+
+    void MoveBody(GameEngine::ECS::EntityHandle entity, GameEngine::float64 distance,
+                  GameEngine::Physics::ActivationMode activation)
+    {
+        auto& physics = GameEngine::PhysicsECS::PhysicsWorldService::Get();
+        const auto* body = World.GetComponent<GameEngine::Components::PhysicsBody>(entity);
+        if (!body || !body->initialized)
+            return;
+        GameEngine::Physics::Transform pose = physics.GetBodyTransform(body->body);
+        pose.position.Z += distance;
+        physics.SetBodyTransform(body->body, pose, activation);
+    }
+
+    static constexpr std::size_t kOrdinaryRoots = 3u;
+    static constexpr std::size_t kParentUnderAParent = kOrdinaryRoots;
+
+    std::vector<GameEngine::ECS::EntityHandle> m_Parents;
+    GameEngine::ECS::EntityHandle m_Unrelated;
+    std::mt19937 m_Random{1222u};
+    std::size_t m_BodiesMade = 0;
+};
+
+// The poses after each frame of the script. A new writeback system in each frame has no memory of the frame before, so
+// it visits every body.
+std::vector<std::vector<WrittenPose>> RunParentedBodyScript(bool headless, bool newWritebackEachFrame,
+                                                            GameEngine::uint32& outBodiesChecked)
+{
+    using namespace GameEngine;
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.gravity = Physics::Vector3(0.0f, -1.0f, 0.0f);
+    ScopedPhysicsWorldService service(settings);
+    ScopedHeightFieldProvider noTerrain(nullptr);
+    ParentedBodyScript script(headless);
+
+    ECS::DisabledInHierarchySystem enableState;
+    Engine::Renderer::TransformHierarchySystem hierarchy;
+    PhysicsECS::PhysicsInitSystem init;
+    PhysicsECS::PhysicsStepSystem step;
+    PhysicsECS::PhysicsWritebackSystem writeback;
+    const float32 frameDeltas[] = {1.0f / 30.0f, 1.0f / 144.0f, 1.0f / 45.0f, 1.0f / 20.0f, 1.0f / 60.0f, 1.0f / 90.0f};
+    std::vector<std::vector<WrittenPose>> frames;
+    outBodiesChecked = 0;
+    for (std::size_t frame = 0; frame < 400; ++frame)
+    {
+        const float32 frameDelta = frameDeltas[frame % std::size(frameDeltas)];
+        const bool changes = frame > 4;
+        // A frame script changes the scene before the hierarchy pass, and a step script after it.
+        const bool changesInStep = frame % 2 == 1;
+        if (changes && !changesInStep)
+            script.Change();
+        enableState.Update(script.World, frameDelta);
+        hierarchy.Update(script.World, frameDelta);
+        if (changes && changesInStep)
+            script.Change();
+        PhysicsECS::PhysicsWritebackSystem newWriteback;
+        RunBuiltPhysicsFrame(script.World, init, step, newWritebackEachFrame ? newWriteback : writeback, frameDelta);
+        outBodiesChecked += PhysicsECS::PhysicsWorldService::GetLastReadCounts().WritebackBodiesChecked;
+        frames.push_back(script.Poses());
+    }
+    return frames;
+}
+} // namespace
+
+// The writeback that visits only the bodies that can have moved gives the same Transform and WorldTransform bytes and
+// writes in each frame as one that visits every body, while parents and bodies move, go off and on, get another
+// parent, lose their Transform, leave the world and come new. A headless world does the same with its step poses.
+TEST(PhysicsWriteback, VisitingOnlyWhatMovedGivesThePosesOfAVisitToEveryBody)
+{
+    for (const bool headless : {false, true})
+    {
+        GameEngine::uint32 checked = 0;
+        GameEngine::uint32 referenceChecked = 0;
+        const auto poses = RunParentedBodyScript(headless, /*newWritebackEachFrame=*/false, checked);
+        const auto reference = RunParentedBodyScript(headless, /*newWritebackEachFrame=*/true, referenceChecked);
+        ASSERT_EQ(poses.size(), reference.size());
+        for (std::size_t frame = 0; frame < poses.size(); ++frame)
+        {
+            for (std::size_t body = 0; body < poses[frame].size(); ++body)
+            {
+                ASSERT_TRUE(poses[frame][body] == reference[frame][body])
+                    << "headless " << headless << ", frame " << frame << ", body " << body;
+            }
+        }
+        EXPECT_LT(checked, referenceChecked) << "headless " << headless;
+    }
+}
+
+// A static body keeps its place in the world when its parent moves. The local pose of a body under it then stays the
+// same, whichever of the two bodies has the first row.
+TEST(PhysicsWriteback, BodyUnderAStaticBodyKeepsItsLocalPoseWhileTheirParentMoves)
+{
+    using namespace GameEngine;
+    using ComponentTransform = Components::Transform;
+
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.gravity = Mathematics::Vector3(0.0f, 0.0f, 0.0f);
+    for (const bool staticBodyFirst : {true, false})
+    {
+        SCOPED_TRACE(testing::Message() << "static body first " << staticBodyFirst);
+        ScopedPhysicsWorldService service(settings);
+        auto& physics = PhysicsECS::PhysicsWorldService::Get();
+        const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+        ASSERT_TRUE(shape.IsValid());
+
+        ECS::World world;
+        const Mathematics::Quaternion noRotation = Mathematics::Quaternion::Identity();
+        const ECS::EntityHandle parent =
+            CreateParentPoseEntity(world, Mathematics::WorldPosition(0.0, 0.0, 0.0), noRotation);
+        const auto [ground, groundHandle] =
+            CreateDynamicWritebackEntity(world, physics, shape, Mathematics::WorldPosition(5.0, 0.0, 0.0), noRotation,
+                                         {}, Physics::MotionType::Static);
+        const auto [rider, riderHandle] =
+            CreateDynamicWritebackEntity(world, physics, shape, Mathematics::WorldPosition(7.0, 0.0, 0.0));
+        ASSERT_TRUE(groundHandle.IsValid() && riderHandle.IsValid());
+        // The body that gets its Parent first takes the first row.
+        if (staticBodyFirst)
+            world.AddComponentImmediate(ground, Components::Parent{parent});
+        world.AddComponentImmediate(rider, Components::Parent{ground});
+        if (!staticBodyFirst)
+            world.AddComponentImmediate(ground, Components::Parent{parent});
+
+        PhysicsECS::PhysicsWritebackSystem writeback;
+        for (int frame = 1; frame <= 4; ++frame)
+        {
+            world.NextGlobalSystemVersion();
+            PlaceEntityAt(world, parent, Mathematics::WorldPosition(0.25 * frame, 0.0, 0.0));
+            writeback.Update(world, 1.0f / 60.0f);
+            EXPECT_NEAR(world.GetComponent<ComponentTransform>(ground)->Position.X, 5.0 - 0.25 * frame, 1e-4);
+            EXPECT_NEAR(world.GetComponent<ComponentTransform>(rider)->Position.X, 2.0, 1e-4) << "frame " << frame;
+        }
+    }
+}
+
+TEST(PhysicsWriteback, ParentMovedSinceLastHierarchy)
+{
+    using namespace GameEngine;
+    using ComponentTransform = Components::Transform;
+
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.gravity = Mathematics::Vector3(0.0f, 0.0f, 0.0f);
+
+    // (a) Direct step/writeback after TransformHierarchy evaluation (cold cache, no prior writeback).
+    {
+        ScopedPhysicsWorldService service(settings);
+        auto& physics = PhysicsECS::PhysicsWorldService::Get();
+        const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+        ASSERT_TRUE(shape.IsValid());
+
+        ECS::World world;
+        const ECS::EntityHandle root = CreateParentPoseEntity(
+            world, Mathematics::WorldPosition(0.0, 0.0, 0.0), Mathematics::Quaternion::Identity());
+        const auto [child, childHandle] = CreateDynamicWritebackEntity(
+            world, physics, shape, Mathematics::WorldPosition(5.0, 0.0, 0.0),
+            Mathematics::Quaternion::Identity(), root);
+        ASSERT_TRUE(childHandle.IsValid());
+
+        Engine::Renderer::TransformHierarchySystem hierarchy;
+        PhysicsECS::PhysicsStepSystem stepSystem;
+        PhysicsECS::PhysicsWritebackSystem writeback;
+
+        const float32 fixedDelta = static_cast<float32>(world.GetSimulationClock().GetFixedDeltaSeconds());
+        world.NextGlobalSystemVersion();
+        hierarchy.Update(world, fixedDelta);
+        ASSERT_NEAR(world.GetComponent<Components::WorldTransform>(root)->Position.X, 0.0, 1e-4);
+
+        // Move root's local Transform after hierarchy evaluation, before step and writeback.
+        world.NextGlobalSystemVersion();
+        world.GetComponentForWrite<ComponentTransform>(root)->Position.X = 1.0;
+        world.GetSimulationClock().Advance(static_cast<float64>(fixedDelta));
+        ASSERT_TRUE(world.GetSimulationClock().BeginStep());
+        stepSystem.Update(world, fixedDelta);
+        writeback.Update(world, fixedDelta);
+
+        const ComponentTransform* childLocal = world.GetComponent<ComponentTransform>(child);
+        ASSERT_NE(childLocal, nullptr);
+        EXPECT_NEAR(childLocal->Position.X, 4.0, 1e-4);
+
+        Components::WorldTransform composed{};
+        Components::ComposeWorldPose(
+            Components::ComputeWorldPose(world, root), *childLocal, composed);
+        EXPECT_NEAR(composed.Position.X, 5.0, 1e-4);
+    }
+
+    // (b) Warmed NonPhysicsDirectParent fast-path cache: resting dynamic child + character child +
+    // multi-level ordinary chain (root -> mid -> child) when root Transform moves after hierarchy.
+    {
+        ScopedPhysicsWorldService service(settings);
+        auto& physics = PhysicsECS::PhysicsWorldService::Get();
+        const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+        ASSERT_TRUE(shape.IsValid());
+
+        ECS::World world;
+        const ECS::EntityHandle root = CreateParentPoseEntity(
+            world, Mathematics::WorldPosition(0.0, 0.0, 0.0), Mathematics::Quaternion::Identity());
+        const ECS::EntityHandle mid = CreateParentPoseEntity(
+            world, Mathematics::WorldPosition(0.5, 0.0, 0.0), Mathematics::Quaternion::Identity(), root);
+        const auto [directChild, directHandle] = CreateDynamicWritebackEntity(
+            world, physics, shape, Mathematics::WorldPosition(5.0, 0.0, 0.0),
+            Mathematics::Quaternion::Identity(), root);
+        const auto [nestedChild, nestedHandle] = CreateDynamicWritebackEntity(
+            world, physics, shape, Mathematics::WorldPosition(5.0, 10.0, 0.0),
+            Mathematics::Quaternion::Identity(), mid);
+        const auto [charChild, charHandle] = CreateCharacterWritebackEntity(
+            world, physics, Mathematics::WorldPosition(5.0, 20.0, 0.0), root);
+        ASSERT_TRUE(directHandle.IsValid() && nestedHandle.IsValid() && charHandle.IsValid());
+
+        Engine::Renderer::TransformHierarchySystem hierarchy;
+        PhysicsECS::PhysicsWritebackSystem writeback;
+        PhysicsECS::CharacterControllerWritebackSystem charWriteback;
+
+        // Warm 2 idle frames so NonPhysicsDirectParent fast-path cache is populated.
+        for (int frame = 0; frame < 2; ++frame)
+        {
+            world.NextGlobalSystemVersion();
+            hierarchy.Update(world, 1.0f / 60.0f);
+            writeback.Update(world, 1.0f / 60.0f);
+            charWriteback.Update(world, 1.0f / 60.0f);
+        }
+        EXPECT_NEAR(world.GetComponent<ComponentTransform>(directChild)->Position.X, 5.0, 1e-4);
+        EXPECT_NEAR(world.GetComponent<ComponentTransform>(nestedChild)->Position.X, 4.5, 1e-4);
+        EXPECT_NEAR(world.GetComponent<ComponentTransform>(charChild)->Position.X, 5.0, 1e-4);
+
+        // Move root's local Transform without re-running TransformHierarchySystem.
+        world.NextGlobalSystemVersion();
+        world.GetComponentForWrite<ComponentTransform>(root)->Position.X = 1.0;
+        writeback.Update(world, 1.0f / 60.0f);
+        charWriteback.Update(world, 1.0f / 60.0f);
+
+        EXPECT_NEAR(world.GetComponent<ComponentTransform>(directChild)->Position.X, 4.0, 1e-4);
+        EXPECT_NEAR(world.GetComponent<ComponentTransform>(nestedChild)->Position.X, 3.5, 1e-4);
+        EXPECT_NEAR(world.GetComponent<ComponentTransform>(charChild)->Position.X, 4.0, 1e-4);
+
+        // Re-running TransformHierarchySystem syncs WorldTransforms cleanly to X = 5.0.
+        world.NextGlobalSystemVersion();
+        hierarchy.Update(world, 1.0f / 60.0f);
+        EXPECT_NEAR(world.GetComponent<Components::WorldTransform>(directChild)->Position.X, 5.0, 1e-4);
+        EXPECT_NEAR(world.GetComponent<Components::WorldTransform>(nestedChild)->Position.X, 5.0, 1e-4);
+        EXPECT_NEAR(world.GetComponent<Components::WorldTransform>(charChild)->Position.X, 5.0, 1e-4);
+    }
+}
+
+namespace
+{
+class OrdinaryParentStepMoverSystem : public GameEngine::ECS::ISystem
+{
+public:
+    static constexpr GameEngine::ECS::SystemCadence Cadence = GameEngine::ECS::SystemCadence::Simulation;
+
+    OrdinaryParentStepMoverSystem(GameEngine::ECS::EntityHandle root, GameEngine::float64 stepDeltaX)
+        : m_Root(root), m_StepDeltaX(stepDeltaX)
+    {
+    }
+
+    const char* GetName() const override { return "OrdinaryParentStepMover"; }
+    void Update(GameEngine::ECS::World& world, GameEngine::float32 /*deltaTime*/) override
+    {
+        if (auto* xf = world.GetComponentForWrite<GameEngine::Components::Transform>(m_Root))
+            xf->Position.X += m_StepDeltaX;
+    }
+
+private:
+    GameEngine::ECS::EntityHandle m_Root{};
+    GameEngine::float64 m_StepDeltaX = 0.0;
+};
+} // namespace
+
+TEST(PhysicsWriteback, OrdinaryParentMoveOneStepVsThreeStepParityAcrossSiblingsAndWorldOnlyAnchor)
+{
+    using namespace GameEngine;
+    using ComponentTransform = Components::Transform;
+
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.gravity = Mathematics::Vector3(0.0f, 0.0f, 0.0f);
+
+    struct ParityResult
+    {
+        float64 SiblingABackendX = 0.0;
+        float64 SiblingBBackendX = 0.0;
+        float64 SiblingALocalX = 0.0;
+        float64 SiblingBLocalX = 0.0;
+        float64 SiblingAWorldX = 0.0;
+        float64 SiblingBWorldX = 0.0;
+        float64 CharSiblingABackendX = 0.0;
+        float64 CharSiblingBBackendX = 0.0;
+        float64 CharSiblingALocalX = 0.0;
+        float64 CharSiblingBLocalX = 0.0;
+        float64 CharSiblingAWorldX = 0.0;
+        float64 CharSiblingBWorldX = 0.0;
+        float64 WorldAnchoredBodyLocalX = 0.0;
+        float64 WorldAnchoredBodyWorldX = 0.0;
+        float64 WorldAnchoredCharLocalX = 0.0;
+        float64 WorldAnchoredCharWorldX = 0.0;
+    };
+
+    const auto runSchedule = [&](bool threeStepsInOneFrame) -> ParityResult
+    {
+        ScopedPhysicsWorldService service(settings);
+        auto& physics = PhysicsECS::PhysicsWorldService::Get();
+        const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+        EXPECT_TRUE(shape.IsValid());
+
+        ECS::World world;
+        PhysicsECS::RegisterPhysicsWorldHooks(world);
+
+        const ECS::EntityHandle root = CreateParentPoseEntity(
+            world, Mathematics::WorldPosition(0.0, 0.0, 0.0), Mathematics::Quaternion::Identity());
+        const ECS::EntityHandle mid = CreateParentPoseEntity(
+            world, Mathematics::WorldPosition(0.5, 0.0, 0.0), Mathematics::Quaternion::Identity(), root);
+
+        const auto [siblingA, handleA] = CreateDynamicWritebackEntity(
+            world, physics, shape, Mathematics::WorldPosition(5.0, 10.0, 0.0),
+            Mathematics::Quaternion::Identity(), mid);
+        const auto [siblingB, handleB] = CreateDynamicWritebackEntity(
+            world, physics, shape, Mathematics::WorldPosition(7.0, 20.0, 0.0),
+            Mathematics::Quaternion::Identity(), mid);
+        const auto [charSiblingA, charHandleA] = CreateCharacterWritebackEntity(
+            world, physics, Mathematics::WorldPosition(6.0, 30.0, 0.0), mid);
+        const auto [charSiblingB, charHandleB] = CreateCharacterWritebackEntity(
+            world, physics, Mathematics::WorldPosition(8.0, 40.0, 0.0), mid);
+
+        // World-only anchor (WorldTransform without Transform) must stay preserved.
+        const ECS::EntityHandle worldAnchor = world.CreateEntity();
+        Components::WorldTransform anchorWorld{};
+        anchorWorld.Position = Mathematics::WorldPosition(10.0, 0.0, 0.0);
+        anchorWorld.Basis = ComponentTransform::FromTRS(
+            anchorWorld.Position, Mathematics::Quaternion::Identity(),
+            Mathematics::Vector3(1.0f, 1.0f, 1.0f)).Basis;
+        anchorWorld.Version = 1u;
+        world.AddComponentImmediate(worldAnchor, anchorWorld);
+
+        const auto [worldAnchoredBody, anchoredBodyHandle] = CreateDynamicWritebackEntity(
+            world, physics, shape, Mathematics::WorldPosition(13.0, 50.0, 0.0),
+            Mathematics::Quaternion::Identity(), worldAnchor);
+        const auto [worldAnchoredChar, anchoredCharHandle] = CreateCharacterWritebackEntity(
+            world, physics, Mathematics::WorldPosition(14.0, 60.0, 0.0), worldAnchor);
+
+        EXPECT_TRUE(handleA.IsValid() && handleB.IsValid());
+        EXPECT_TRUE(charHandleA.IsValid() && charHandleB.IsValid());
+        EXPECT_TRUE(anchoredBodyHandle.IsValid() && anchoredCharHandle.IsValid());
+
+        ECS::SystemScheduleBuilder builder;
+        Engine::Renderer::AddTransformHierarchyToSchedule(builder, {});
+        PhysicsECS::AddPhysicsSystemsToSchedule(builder);
+        builder.Add<OrdinaryParentStepMoverSystem>(
+            "OrdinaryParentStepMover", ECS::SystemPhase::Extraction, 2, {"TransformHierarchy"}, root, 0.1);
+        ECS::SystemManager manager;
+        builder.BuildAndRegisterWithWaves(manager);
+
+        EXPECT_LE(FindSystemWave(manager, "OrdinaryParentStepMover"), FindSystemWave(manager, "PhysicsStep"));
+
+        // Give siblingA and charSiblingA constant velocity while siblingB and charSiblingB stay at rest.
+        physics.SetLinearVelocity(handleA, Physics::Vector3(3.0f, 0.0f, 0.0f));
+        world.GetComponentForWrite<Components::CharacterController>(charSiblingA)->desiredVelocityX = 3.0f;
+
+        const float32 fixedDelta = static_cast<float32>(world.GetSimulationClock().GetFixedDeltaSeconds());
+        if (threeStepsInOneFrame)
+        {
+            RunScheduledFrame(world, manager, 3.5f * fixedDelta);
+        }
+        else
+        {
+            RunScheduledFrame(world, manager, 1.5f * fixedDelta);
+            RunScheduledFrame(world, manager, 1.0f * fixedDelta);
+            RunScheduledFrame(world, manager, 1.0f * fixedDelta);
+        }
+
+        const float32 alpha = world.GetSimulationClock().GetAlpha();
+        EXPECT_NEAR(alpha, 0.5f, 1e-4f);
+
+        const auto expectedBodyX = [&](ECS::EntityHandle entity, Physics::BodyHandle handle)
+        {
+            const auto* body = world.GetComponent<Components::PhysicsBody>(entity);
+            const Physics::Transform curr = physics.GetBodyTransform(handle);
+            return (body->hasPrevPhysicsTransform && alpha < 1.0f)
+                       ? BlendExpectedPhysicsTransform(body->prevPhysicsTransform, curr, alpha).position.X
+                       : curr.position.X;
+        };
+        const auto expectedCharX = [&](ECS::EntityHandle entity, Physics::CharacterHandle handle)
+        {
+            const auto* cc = world.GetComponent<Components::CharacterController>(entity);
+            const Physics::Transform curr = physics.GetCharacterTransform(handle);
+            return (cc->HasPreviousPhysicsTransform && alpha < 1.0f)
+                       ? BlendExpectedPhysicsTransform(cc->PreviousPhysicsTransform, curr, alpha).position.X
+                       : curr.position.X;
+        };
+
+        const Components::WorldTransform resolvedMid = Components::ComputeWorldPose(world, mid);
+        EXPECT_NEAR(resolvedMid.Position.X, 0.8, 1e-4);
+
+        const auto recomposedX = [&](ECS::EntityHandle entity)
+        {
+            Components::WorldTransform recomposed{};
+            Components::ComposeWorldPose(resolvedMid, *world.GetComponent<ComponentTransform>(entity), recomposed);
+            return recomposed.Position.X;
+        };
+        EXPECT_NEAR(recomposedX(siblingA), expectedBodyX(siblingA, handleA), 1e-4);
+        EXPECT_NEAR(recomposedX(siblingB), expectedBodyX(siblingB, handleB), 1e-4);
+        EXPECT_NEAR(recomposedX(charSiblingA), expectedCharX(charSiblingA, charHandleA), 1e-4);
+        EXPECT_NEAR(recomposedX(charSiblingB), expectedCharX(charSiblingB, charHandleB), 1e-4);
+        EXPECT_NEAR(world.GetComponent<ComponentTransform>(worldAnchoredBody)->Position.X, 3.0, 1e-4);
+        EXPECT_NEAR(world.GetComponent<ComponentTransform>(worldAnchoredChar)->Position.X, 4.0, 1e-4);
+
+        ParityResult out{};
+        out.SiblingABackendX = physics.GetBodyTransform(handleA).position.X;
+        out.SiblingBBackendX = physics.GetBodyTransform(handleB).position.X;
+        out.SiblingALocalX = world.GetComponent<ComponentTransform>(siblingA)->Position.X;
+        out.SiblingBLocalX = world.GetComponent<ComponentTransform>(siblingB)->Position.X;
+        out.SiblingAWorldX = recomposedX(siblingA);
+        out.SiblingBWorldX = recomposedX(siblingB);
+        out.CharSiblingABackendX = physics.GetCharacterTransform(charHandleA).position.X;
+        out.CharSiblingBBackendX = physics.GetCharacterTransform(charHandleB).position.X;
+        out.CharSiblingALocalX = world.GetComponent<ComponentTransform>(charSiblingA)->Position.X;
+        out.CharSiblingBLocalX = world.GetComponent<ComponentTransform>(charSiblingB)->Position.X;
+        out.CharSiblingAWorldX = recomposedX(charSiblingA);
+        out.CharSiblingBWorldX = recomposedX(charSiblingB);
+        out.WorldAnchoredBodyLocalX = world.GetComponent<ComponentTransform>(worldAnchoredBody)->Position.X;
+        out.WorldAnchoredBodyWorldX = world.GetComponent<Components::WorldTransform>(worldAnchoredBody)->Position.X;
+        out.WorldAnchoredCharLocalX = world.GetComponent<ComponentTransform>(worldAnchoredChar)->Position.X;
+        out.WorldAnchoredCharWorldX = world.GetComponent<Components::WorldTransform>(worldAnchoredChar)->Position.X;
+        return out;
+    };
+
+    const ParityResult oneStepPerFrame = runSchedule(/*threeStepsInOneFrame=*/false);
+    const ParityResult threeStepsInOneFrame = runSchedule(/*threeStepsInOneFrame=*/true);
+
+    EXPECT_NEAR(oneStepPerFrame.SiblingABackendX, threeStepsInOneFrame.SiblingABackendX, 1e-4);
+    EXPECT_NEAR(oneStepPerFrame.SiblingBBackendX, threeStepsInOneFrame.SiblingBBackendX, 1e-4);
+    EXPECT_NEAR(oneStepPerFrame.SiblingALocalX, threeStepsInOneFrame.SiblingALocalX, 1e-4);
+    EXPECT_NEAR(oneStepPerFrame.SiblingBLocalX, threeStepsInOneFrame.SiblingBLocalX, 1e-4);
+    EXPECT_NEAR(oneStepPerFrame.SiblingAWorldX, threeStepsInOneFrame.SiblingAWorldX, 1e-4);
+    EXPECT_NEAR(oneStepPerFrame.SiblingBWorldX, threeStepsInOneFrame.SiblingBWorldX, 1e-4);
+    EXPECT_NEAR(oneStepPerFrame.CharSiblingABackendX, threeStepsInOneFrame.CharSiblingABackendX, 1e-4);
+    EXPECT_NEAR(oneStepPerFrame.CharSiblingBBackendX, threeStepsInOneFrame.CharSiblingBBackendX, 1e-4);
+    EXPECT_NEAR(oneStepPerFrame.CharSiblingALocalX, threeStepsInOneFrame.CharSiblingALocalX, 1e-4);
+    EXPECT_NEAR(oneStepPerFrame.CharSiblingBLocalX, threeStepsInOneFrame.CharSiblingBLocalX, 1e-4);
+    EXPECT_NEAR(oneStepPerFrame.CharSiblingAWorldX, threeStepsInOneFrame.CharSiblingAWorldX, 1e-4);
+    EXPECT_NEAR(oneStepPerFrame.CharSiblingBWorldX, threeStepsInOneFrame.CharSiblingBWorldX, 1e-4);
+    EXPECT_NEAR(oneStepPerFrame.WorldAnchoredBodyLocalX, threeStepsInOneFrame.WorldAnchoredBodyLocalX, 1e-4);
+    EXPECT_NEAR(oneStepPerFrame.WorldAnchoredBodyWorldX, threeStepsInOneFrame.WorldAnchoredBodyWorldX, 1e-4);
+    EXPECT_NEAR(oneStepPerFrame.WorldAnchoredCharLocalX, threeStepsInOneFrame.WorldAnchoredCharLocalX, 1e-4);
+    EXPECT_NEAR(oneStepPerFrame.WorldAnchoredCharWorldX, threeStepsInOneFrame.WorldAnchoredCharWorldX, 1e-4);
+
+    // Steady-state writebacks under moving ordinary parent sharing across siblings allocate 0 bytes.
+    {
+        ScopedPhysicsWorldService service(settings);
+        auto& physics = PhysicsECS::PhysicsWorldService::Get();
+        const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+        ASSERT_TRUE(shape.IsValid());
+
+        ECS::World world;
+        const ECS::EntityHandle root = CreateParentPoseEntity(
+            world, Mathematics::WorldPosition(0.0, 0.0, 0.0), Mathematics::Quaternion::Identity());
+        const auto [sibBodyA, handleA] = CreateDynamicWritebackEntity(
+            world, physics, shape, Mathematics::WorldPosition(5.0, 10.0, 0.0),
+            Mathematics::Quaternion::Identity(), root);
+        const auto [sibBodyB, handleB] = CreateDynamicWritebackEntity(
+            world, physics, shape, Mathematics::WorldPosition(7.0, 20.0, 0.0),
+            Mathematics::Quaternion::Identity(), root);
+        const auto [sibCharA, charHandleA] = CreateCharacterWritebackEntity(
+            world, physics, Mathematics::WorldPosition(6.0, 30.0, 0.0), root);
+        const auto [sibCharB, charHandleB] = CreateCharacterWritebackEntity(
+            world, physics, Mathematics::WorldPosition(8.0, 40.0, 0.0), root);
+        ASSERT_TRUE(handleA.IsValid() && handleB.IsValid() && charHandleA.IsValid() && charHandleB.IsValid());
+        (void)sibBodyA;
+        (void)sibBodyB;
+        (void)sibCharA;
+        (void)sibCharB;
+
+        PhysicsECS::PhysicsWritebackSystem writeback;
+        PhysicsECS::CharacterControllerWritebackSystem charWriteback;
+
+        // Warm 3 frames so caches/hash maps reach capacity.
+        for (int frame = 0; frame < 3; ++frame)
+        {
+            world.NextGlobalSystemVersion();
+            world.GetComponentForWrite<ComponentTransform>(root)->Position.X += 0.1;
+            writeback.Update(world, 1.0f / 60.0f);
+            charWriteback.Update(world, 1.0f / 60.0f);
+        }
+
+        Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        for (int frame = 0; frame < 5; ++frame)
+        {
+            world.NextGlobalSystemVersion();
+            world.GetComponentForWrite<ComponentTransform>(root)->Position.X += 0.1;
+            writeback.Update(world, 1.0f / 60.0f);
+            charWriteback.Update(world, 1.0f / 60.0f);
+        }
+        EXPECT_EQ(scope.Count(), 0u);
+    }
+}
+
+TEST(Physics, AKinematicBodyUnderACharacterIsWhereTheCharacterStandsAtTheStartOfTheStep)
+{
+    using namespace GameEngine;
+    ScopedPhysicsWorldService service(SmallDeterministicSettings());
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    ECS::World world;
+    const auto [character, characterHandle] =
+        CreateCharacterWritebackEntity(world, physics, WorldPosition(10.0, 60.0, 0.0));
+    // The body stands at its local pose until the first step.
+    const auto [shield, shieldBody] = CreateKinematicStepEntity(world, physics, CreateUnitBoxShape(physics), 1.5, 1u);
+    world.AddComponentImmediate(shield, Components::Parent{character});
+
+    PhysicsECS::PhysicsStepSystem step;
+    const float32 fixedDelta = static_cast<float32>(world.GetSimulationClock().GetFixedDeltaSeconds());
+    world.GetSimulationClock().Advance(3.0 * static_cast<float64>(fixedDelta));
+    for (const float64 characterX : {10.0, 11.0, 13.0})
+    {
+        world.NextGlobalSystemVersion();
+        ASSERT_TRUE(world.GetSimulationClock().BeginStep());
+        physics.SetCharacterPosition(characterHandle, WorldPosition(characterX, 60.0, 0.0));
+        step.Update(world, fixedDelta);
+        EXPECT_NEAR(physics.GetBodyTransform(shieldBody).position.X, characterX, 1.0e-4);
+        EXPECT_NEAR(physics.GetBodyTransform(shieldBody).position.Y, 61.5, 1.0e-4);
+    }
+}
+
+// The hierarchy takes the child of an entity with no Transform as a root, so the chain of the writeback ends there too.
+TEST(PhysicsWriteback, AGrandparentWithNoTransformDoesNotPlaceItsChild)
+{
+    using namespace GameEngine;
+    ScopedPhysicsWorldService service(SmallDeterministicSettings());
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    ECS::World world;
+    const ECS::EntityHandle anchor = world.CreateEntity();
+    Components::WorldTransform anchorPose{};
+    anchorPose.Position.X = 10.0;
+    anchorPose.Version = 1u;
+    world.AddComponentImmediate(anchor, anchorPose);
+    const ECS::EntityHandle parent = CreateParentPoseEntity(world, WorldPosition(1.0, 0.0, 0.0),
+                                                            Mathematics::Quaternion::Identity(), anchor);
+    const auto [body, bodyHandle] =
+        CreateDynamicWritebackEntity(world, physics, CreateUnitBoxShape(physics), WorldPosition(20.0, 0.0, 0.0),
+                                     Mathematics::Quaternion::Identity(), parent);
+    ASSERT_TRUE(bodyHandle.IsValid());
+
+    PhysicsECS::PhysicsWritebackSystem writeback;
+    writeback.Update(world, 1.0f / 60.0f);
+    EXPECT_NEAR(world.GetComponent<Components::Transform>(body)->Position.X, 19.0, 1.0e-4);
+    EXPECT_NEAR(world.GetComponent<Components::WorldTransform>(body)->Position.X, 20.0, 1.0e-4);
+
+    // A Transform that the anchor gets later makes it a part of the chain.
+    world.AddComponentImmediate(
+        anchor, Components::Transform::FromTRS(WorldPosition(10.0, 0.0, 0.0), Mathematics::Quaternion::Identity(),
+                                               Mathematics::Vector3(1.0f, 1.0f, 1.0f)));
+    writeback.Update(world, 1.0f / 60.0f);
+    EXPECT_NEAR(world.GetComponent<Components::Transform>(body)->Position.X, 9.0, 1.0e-4);
+}
+
+TEST(Physics, MoveStepUpdatedKinematicBodiesHandlesMultipleNewBodiesAndStopsCleanly)
+{
+    using namespace GameEngine;
+    using Components::WorldTransform;
+
+    ScopedPhysicsWorldService service(SmallDeterministicSettings());
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+    ASSERT_TRUE(shape.IsValid());
+
+    ECS::World world;
+    const auto [bodyA, handleA] = CreateKinematicStepEntity(world, physics, shape, 2.0, 1u);
+    const auto [bodyB, handleB] = CreateKinematicStepEntity(world, physics, shape, 6.0, 1u);
+    ASSERT_TRUE(handleA.IsValid());
+    ASSERT_TRUE(handleB.IsValid());
+
+    PhysicsECS::PhysicsStepSystem stepSystem;
+    const float32 fixedDelta = static_cast<float32>(world.GetSimulationClock().GetFixedDeltaSeconds());
+
+    // Frame 1: step 1 idle; step 2 moves A->1 and B->2; step 3 stops A at 1, moves B->4.
+    world.GetSimulationClock().Advance(3.0 * static_cast<float64>(fixedDelta));
+    ASSERT_TRUE(world.GetSimulationClock().BeginStep());
+    stepSystem.Update(world, fixedDelta);
+
+    world.NextGlobalSystemVersion();
+    ASSERT_TRUE(world.GetSimulationClock().BeginStep());
+    world.GetComponentForWrite<WorldTransform>(bodyA)->Position.X = 1.0;
+    world.GetComponentForWrite<WorldTransform>(bodyB)->Position.X = 2.0;
+    stepSystem.Update(world, fixedDelta);
+    EXPECT_NEAR(physics.GetBodyTransform(handleA).position.X, 1.0, 1e-4);
+    EXPECT_NEAR(physics.GetBodyTransform(handleB).position.X, 2.0, 1e-4);
+
+    world.NextGlobalSystemVersion();
+    ASSERT_TRUE(world.GetSimulationClock().BeginStep());
+    world.GetComponentForWrite<WorldTransform>(bodyB)->Position.X = 4.0;
+    stepSystem.Update(world, fixedDelta);
+    EXPECT_NEAR(physics.GetBodyTransform(handleA).position.X, 1.0, 1e-4);
+    EXPECT_NEAR(physics.GetLinearVelocity(handleA).x, 0.0f, 1e-4f);
+    EXPECT_NEAR(physics.GetAngularVelocity(handleA).x, 0.0f, 1e-4f);
+    EXPECT_NEAR(physics.GetBodyTransform(handleB).position.X, 4.0, 1e-4);
+    EXPECT_GT(physics.GetLinearVelocity(handleB).x, 1.0f);
+
+    // Frame 2: structural spawn in the same chunk must not revert diverged direct WorldTransforms.
+    const auto [spawnedC, handleC] = CreateKinematicStepEntity(world, physics, shape, 10.0, 1u);
+    (void)spawnedC;
+    ASSERT_TRUE(handleC.IsValid());
+    world.NextGlobalSystemVersion();
+    world.GetSimulationClock().Advance(2.0 * static_cast<float64>(fixedDelta));
+    ASSERT_TRUE(world.GetSimulationClock().BeginStep());
+    stepSystem.Update(world, fixedDelta);
+    ASSERT_TRUE(world.GetSimulationClock().BeginStep());
+    stepSystem.Update(world, fixedDelta);
+    EXPECT_NEAR(physics.GetBodyTransform(handleA).position.X, 1.0, 1e-4);
+    EXPECT_NEAR(physics.GetBodyTransform(handleB).position.X, 4.0, 1e-4);
+    EXPECT_NEAR(physics.GetLinearVelocity(handleB).x, 0.0f, 1e-4f);
+    EXPECT_NEAR(physics.GetAngularVelocity(handleB).x, 0.0f, 1e-4f);
+}
+
+TEST(Physics, MixedChunkDirectWorldAndLocalTransformWritesStayIndependent)
+{
+    using namespace GameEngine;
+    using Components::WorldTransform;
+
+    ScopedPhysicsWorldService service(SmallDeterministicSettings());
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+    ASSERT_TRUE(shape.IsValid());
+
+    ECS::World world;
+    const auto [bodyA, handleA] = CreateKinematicStepEntity(world, physics, shape, 2.0, 1u);
+    const auto [bodyB, handleB] = CreateKinematicStepEntity(world, physics, shape, 6.0, 1u);
+    ASSERT_TRUE(handleA.IsValid());
+    ASSERT_TRUE(handleB.IsValid());
+
+    PhysicsECS::PhysicsStepSystem stepSystem;
+    const float32 fixedDelta = static_cast<float32>(world.GetSimulationClock().GetFixedDeltaSeconds());
+
+    // Step 1: seed observation at initial poses.
+    world.GetSimulationClock().Advance(static_cast<float64>(fixedDelta));
+    ASSERT_TRUE(world.GetSimulationClock().BeginStep());
+    stepSystem.Update(world, fixedDelta);
+
+    // Frame 2 (2 steps): direct WorldTransform write on A first, then Transform write on B.
+    world.NextGlobalSystemVersion();
+    world.GetSimulationClock().Advance(2.0 * static_cast<float64>(fixedDelta));
+    ASSERT_TRUE(world.GetSimulationClock().BeginStep());
+    world.GetComponentForWrite<WorldTransform>(bodyA)->Position.X = 2.0;
+    world.NextGlobalSystemVersion();
+    world.GetComponentForWrite<Components::Transform>(bodyB)->Position.X = 5.0;
+    stepSystem.Update(world, fixedDelta);
+    EXPECT_NEAR(physics.GetBodyTransform(handleA).position.X, 1.0, 1e-3);
+    EXPECT_NEAR(physics.GetBodyTransform(handleB).position.X, 5.0, 1e-3);
+
+    // Reverse order on step 2: Transform write on B first, then direct WorldTransform write on A.
+    world.NextGlobalSystemVersion();
+    ASSERT_TRUE(world.GetSimulationClock().BeginStep());
+    world.GetComponentForWrite<Components::Transform>(bodyB)->Position.X = 6.0;
+    world.NextGlobalSystemVersion();
+    world.GetComponentForWrite<WorldTransform>(bodyA)->Position.X = 7.0;
+    stepSystem.Update(world, fixedDelta);
+    EXPECT_NEAR(physics.GetBodyTransform(handleA).position.X, 7.0, 1e-3);
+    EXPECT_NEAR(physics.GetBodyTransform(handleB).position.X, 6.0, 1e-3);
+}
+
+TEST(Physics, MultiStepSimulationCadenceKinematicMoverStepsUniformlyFromTransform)
+{
+    using namespace GameEngine;
+
+    ScopedPhysicsWorldService service(SmallDeterministicSettings());
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    const Physics::ShapeHandle shape = CreateUnitBoxShape(physics, 1.0f);
+    ASSERT_TRUE(shape.IsValid());
+
+    ECS::World world;
+    // Version 0 lets TransformHierarchySystem perform initial resolution.
+    const auto [simMover, simBody] = CreateKinematicStepEntity(world, physics, shape, 1.0, 0u);
+    const auto [frameMover, frameBody] = CreateKinematicStepEntity(world, physics, shape, 5.0, 0u);
+    ASSERT_TRUE(simBody.IsValid());
+    ASSERT_TRUE(frameBody.IsValid());
+
+    Engine::Renderer::TransformHierarchySystem hierarchy;
+    PhysicsECS::PhysicsStepSystem stepSystem;
+    const float32 fixedDelta = static_cast<float32>(world.GetSimulationClock().GetFixedDeltaSeconds());
+
+    world.GetSimulationClock().Advance(3.0 * static_cast<float64>(fixedDelta));
+    world.NextGlobalSystemVersion();
+    world.GetComponentForWrite<Components::Transform>(frameMover)->Position.X = 1.5;
+    world.NextGlobalSystemVersion();
+    hierarchy.Update(world, 3.0f * fixedDelta);
+    const uint32 worldVersionAfterHierarchy = world.GetComponent<Components::WorldTransform>(simMover)->Version;
+    ASSERT_GT(worldVersionAfterHierarchy, 0u);
+
+    // Step 1: Simulation-cadence mover updates canonical Transform to +1.0 m.
+    world.NextGlobalSystemVersion();
+    ASSERT_TRUE(world.GetSimulationClock().BeginStep());
+    world.GetComponentForWrite<Components::Transform>(simMover)->Position.X = 1.0;
+    stepSystem.Update(world, fixedDelta);
+    EXPECT_NEAR(physics.GetBodyTransform(simBody).position.X, 1.0, 1.0e-3);
+    EXPECT_NEAR(world.GetComponent<Components::WorldTransform>(simMover)->Position.X, 1.0, 1.0e-3);
+    EXPECT_GT(world.GetComponent<Components::WorldTransform>(simMover)->Version, worldVersionAfterHierarchy);
+    EXPECT_NEAR(physics.GetBodyTransform(frameBody).position.X, 0.5, 1.0e-3);
+
+    // Step 2: idle Simulation-cadence mover stops at 1.0; Frame-cadence mover continues to 1.0.
+    world.NextGlobalSystemVersion();
+    ASSERT_TRUE(world.GetSimulationClock().BeginStep());
+    stepSystem.Update(world, fixedDelta);
+    EXPECT_NEAR(physics.GetBodyTransform(simBody).position.X, 1.0, 1.0e-3);
+    EXPECT_NEAR(physics.GetLinearVelocity(simBody).x, 0.0f, 1.0e-4f);
+    EXPECT_NEAR(physics.GetBodyTransform(frameBody).position.X, 1.0, 1.0e-3);
+
+    // Step 3: Simulation-cadence mover resumes to +2.0 m; Frame-cadence mover finishes 1.5 m.
+    world.NextGlobalSystemVersion();
+    ASSERT_TRUE(world.GetSimulationClock().BeginStep());
+    world.GetComponentForWrite<Components::Transform>(simMover)->Position.X = 2.0;
+    stepSystem.Update(world, fixedDelta);
+    EXPECT_NEAR(physics.GetBodyTransform(simBody).position.X, 2.0, 1.0e-3);
+    EXPECT_NEAR(world.GetComponent<Components::WorldTransform>(simMover)->Position.X, 2.0, 1.0e-3);
+    EXPECT_NEAR(physics.GetBodyTransform(frameBody).position.X, 1.5, 1.0e-3);
+
+    // Frame 2: idle frame stops both bodies with zero residual velocity.
+    world.GetSimulationClock().Advance(static_cast<float64>(fixedDelta));
+    world.NextGlobalSystemVersion();
+    hierarchy.Update(world, fixedDelta);
+    world.NextGlobalSystemVersion();
+    ASSERT_TRUE(world.GetSimulationClock().BeginStep());
+    stepSystem.Update(world, fixedDelta);
+    EXPECT_NEAR(physics.GetBodyTransform(simBody).position.X, 2.0, 1.0e-3);
+    EXPECT_NEAR(physics.GetLinearVelocity(simBody).x, 0.0f, 1.0e-4f);
+    EXPECT_NEAR(physics.GetBodyTransform(frameBody).position.X, 1.5, 1.0e-3);
+    EXPECT_NEAR(physics.GetLinearVelocity(frameBody).x, 0.0f, 1.0e-4f);
+}
+
+TEST(Physics, DestroyedDivergentKinematicBodyIsPrunedFromStepTracking)
+{
+    using namespace GameEngine;
+
+    ScopedPhysicsWorldService service(SmallDeterministicSettings());
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+    ASSERT_TRUE(shape.IsValid());
+
+    ECS::World world;
+    const auto [entity, bodyHandle] = CreateKinematicStepEntity(world, physics, shape, 2.0, 1u);
+    ASSERT_TRUE(bodyHandle.IsValid());
+
+    PhysicsECS::PhysicsStepSystem stepSystem;
+    const float32 fixedDelta = static_cast<float32>(world.GetSimulationClock().GetFixedDeltaSeconds());
+    world.GetSimulationClock().Advance(2.0 * static_cast<float64>(fixedDelta));
+
+    ASSERT_TRUE(world.GetSimulationClock().BeginStep());
+    world.GetComponentForWrite<Components::WorldTransform>(entity)->Position.X = 3.0;
+    stepSystem.Update(world, fixedDelta);
+    ASSERT_EQ(stepSystem.GetObservedLocalPoseCountForTests(), 1u);
+
+    physics.DestroyBody(bodyHandle);
+    world.DestroyEntityImmediate(entity);
+
+    world.NextGlobalSystemVersion();
+    ASSERT_TRUE(world.GetSimulationClock().BeginStep());
+    stepSystem.Update(world, fixedDelta);
+    EXPECT_EQ(stepSystem.GetObservedLocalPoseCountForTests(), 0u);
+}
+
+TEST(Physics, DualWriteQueryOnStepTwoMovesKinematicBodyImmediately)
+{
+    using namespace GameEngine;
+    using Components::WorldTransform;
+
+    ScopedPhysicsWorldService service(SmallDeterministicSettings());
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+    ASSERT_TRUE(shape.IsValid());
+
+    ECS::World world;
+    const auto [entity, bodyHandle] = CreateKinematicStepEntity(world, physics, shape, 2.0, 1u);
+    ASSERT_TRUE(bodyHandle.IsValid());
+
+    PhysicsECS::PhysicsStepSystem stepSystem;
+    const float32 fixedDelta = static_cast<float32>(world.GetSimulationClock().GetFixedDeltaSeconds());
+    world.GetSimulationClock().Advance(2.0 * static_cast<float64>(fixedDelta));
+
+    ASSERT_TRUE(world.GetSimulationClock().BeginStep());
+    stepSystem.Update(world, fixedDelta);
+
+    world.NextGlobalSystemVersion();
+    ASSERT_TRUE(world.GetSimulationClock().BeginStep());
+    world.Query<ECS::Write<Components::Transform>, ECS::Write<WorldTransform>>().Each(
+        [](ECS::EntityHandle, Components::Transform& localTransform, WorldTransform& /*worldPose*/)
+        {
+            localTransform.Position.X = 2.0;
+        });
+    stepSystem.Update(world, fixedDelta);
+
+    EXPECT_NEAR(physics.GetBodyTransform(bodyHandle).position.X, 2.0, 1.0e-3);
+    EXPECT_NEAR(world.GetComponent<WorldTransform>(entity)->Position.X, 2.0, 1.0e-3);
+}
+
+TEST(Physics, BrandNewDualWriteAfterHierarchyOnStepOneMovesImmediately)
+{
+    using namespace GameEngine;
+    using Components::WorldTransform;
+
+    ScopedPhysicsWorldService service(SmallDeterministicSettings());
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+    ASSERT_TRUE(shape.IsValid());
+
+    ECS::World world;
+    const auto [entity, bodyHandle] = CreateKinematicStepEntity(world, physics, shape, 2.0, 0u);
+    ASSERT_TRUE(bodyHandle.IsValid());
+
+    Engine::Renderer::TransformHierarchySystem hierarchy;
+    PhysicsECS::PhysicsStepSystem stepSystem;
+    const float32 fixedDelta = static_cast<float32>(world.GetSimulationClock().GetFixedDeltaSeconds());
+    world.GetSimulationClock().Advance(2.0 * static_cast<float64>(fixedDelta));
+
+    world.NextGlobalSystemVersion();
+    world.GetComponentForWrite<Components::Transform>(entity)->Position.X = 1.0;
+    world.NextGlobalSystemVersion();
+    hierarchy.Update(world, 2.0f * fixedDelta);
+
+    world.NextGlobalSystemVersion();
+    ASSERT_TRUE(world.GetSimulationClock().BeginStep());
+    world.Query<ECS::Write<Components::Transform>, ECS::Write<WorldTransform>>().Each(
+        [](ECS::EntityHandle, Components::Transform& localTransform, WorldTransform& /*worldPose*/)
+        {
+            localTransform.Position.X = 2.0;
+        });
+    stepSystem.Update(world, fixedDelta);
+
+    EXPECT_NEAR(physics.GetBodyTransform(bodyHandle).position.X, 2.0, 1.0e-3);
+    EXPECT_NEAR(world.GetComponent<WorldTransform>(entity)->Position.X, 2.0, 1.0e-3);
+}
+
+TEST(Physics, ObservedKinematicDirectWorldTeleportPreservesPoseAfterLocalEdit)
+{
+    using namespace GameEngine;
+    using Components::WorldTransform;
+
+    ScopedPhysicsWorldService service(SmallDeterministicSettings());
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+    ASSERT_TRUE(shape.IsValid());
+
+    ECS::World world;
+    const auto [entity, bodyHandle] = CreateKinematicStepEntity(world, physics, shape, 2.0, 1u);
+    ASSERT_TRUE(bodyHandle.IsValid());
+
+    PhysicsECS::PhysicsStepSystem stepSystem;
+    const float32 fixedDelta = static_cast<float32>(world.GetSimulationClock().GetFixedDeltaSeconds());
+    world.GetSimulationClock().Advance(2.0 * static_cast<float64>(fixedDelta));
+
+    ASSERT_TRUE(world.GetSimulationClock().BeginStep());
+    stepSystem.Update(world, fixedDelta);
+
+    world.NextGlobalSystemVersion();
+    world.GetComponentForWrite<Components::Transform>(entity)->Position.X = 2.0;
+    world.NextGlobalSystemVersion();
+    Physics::Transform teleportPose = physics.GetBodyTransform(bodyHandle);
+    teleportPose.position.X = 5.0;
+    physics.SetBodyTransform(bodyHandle, teleportPose, Physics::ActivationMode::DontActivate);
+    world.GetComponentForWrite<WorldTransform>(entity)->Position.X = 5.0;
+
+    ASSERT_TRUE(world.GetSimulationClock().BeginStep());
+    stepSystem.Update(world, fixedDelta);
+
+    EXPECT_NEAR(physics.GetBodyTransform(bodyHandle).position.X, 5.0, 1.0e-3);
+    EXPECT_NEAR(world.GetComponent<WorldTransform>(entity)->Position.X, 5.0, 1.0e-3);
+}
+
+namespace
+{
+// How StepSpawnDynamicBodySystem spawns its body.
+struct StepSpawnOptions
+{
+    // Through the command queue, which runs at the end of the step.
+    bool Deferred = false;
+    // Under a parent that the same step spawns.
+    bool Parented = false;
+    GameEngine::float32 Scale = 1.0f;
+};
+
+// Spawns one dynamic box in the first step, with a Transform and no pose in its WorldTransform, as game code does.
+class StepSpawnDynamicBodySystem : public GameEngine::ECS::ISystem
+{
+public:
+    static constexpr GameEngine::ECS::SystemCadence Cadence = GameEngine::ECS::SystemCadence::Simulation;
+    static constexpr GameEngine::Mathematics::WorldPosition kLocalPosition{2.0, 5.0, 0.0};
+    static constexpr GameEngine::Mathematics::WorldPosition kParentPosition{10.0, 1.0, 0.0};
+
+    StepSpawnDynamicBodySystem(StepSpawnOptions options, GameEngine::ECS::EntityHandle* outEntity)
+        : m_Options(options), m_OutEntity(outEntity)
+    {
+    }
+
+    const char* GetName() const override { return "StepSpawnDynamicBodySystem"; }
+
+    void Update(GameEngine::ECS::World& world, GameEngine::float32 /*deltaTime*/) override
+    {
+        if (m_OutEntity->IsValid())
+            return;
+
+        const GameEngine::ECS::EntityHandle spawned = world.CreateEntity();
+        if (m_Options.Parented)
+        {
+            const GameEngine::ECS::EntityHandle parent = world.CreateEntity();
+            Add(world, parent, GameEngine::Components::Transform::FromTRS(
+                                   kParentPosition, GameEngine::Mathematics::Quaternion::Identity(),
+                                   GameEngine::Mathematics::Vector3(1.0f, 1.0f, 1.0f)));
+            Add(world, spawned, GameEngine::Components::Parent{parent});
+        }
+        const GameEngine::Components::Transform transform = GameEngine::Components::Transform::FromTRS(
+            kLocalPosition, GameEngine::Mathematics::Quaternion::Identity(),
+            GameEngine::Mathematics::Vector3(m_Options.Scale, m_Options.Scale, m_Options.Scale));
+
+        GameEngine::Components::PhysicsBody body{};
+        body.motionType = GameEngine::Physics::MotionType::Dynamic;
+        body.mass = 1.0f;
+        body.gravityScale = 1.0f;
+
+        GameEngine::Components::PhysicsCollider collider{};
+        collider.layer = GameEngine::Physics::Layers::Dynamic;
+        GameEngine::Components::BoxColliderShape box{0.5f, 0.5f, 0.5f};
+
+        Add(world, spawned, transform);
+        Add(world, spawned, body);
+        Add(world, spawned, collider);
+        Add(world, spawned, box);
+        *m_OutEntity = spawned;
+    }
+
+private:
+    template <typename T>
+    void Add(GameEngine::ECS::World& world, GameEngine::ECS::EntityHandle entity, const T& component) const
+    {
+        if (m_Options.Deferred)
+            world.AddComponent(entity, component);
+        else
+            world.AddComponentImmediate(entity, component);
+    }
+
+    StepSpawnOptions m_Options{};
+    GameEngine::ECS::EntityHandle* m_OutEntity = nullptr;
+};
+} // namespace
+
+TEST(PhysicsWriteback, DynamicKinematicDynamicMovingChainParityAndZeroWarmAllocs)
+{
+    using namespace GameEngine;
+    using ComponentTransform = Components::Transform;
+
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.gravity = Mathematics::Vector3(0.0f, 0.0f, 0.0f);
+
+    struct ChainSample
+    {
+        float64 AnchorPreviousX = 0.0;
+        float64 AnchorBackendX = 0.0;
+        float64 KinematicWorldX = 0.0;
+        float64 ChildBackendX = 0.0;
+        float64 ChildLocalX = 0.0;
+        float64 ChildWorldX = 0.0;
+        float64 ChildComposedWorldX = 0.0;
+    };
+
+    const auto runChain = [&settings](int32 stepsPerCall, int32 frameCount, float32 trailingAlphaFraction)
+    {
+        ScopedPhysicsWorldService service(settings);
+        auto& physics = PhysicsECS::PhysicsWorldService::Get();
+        const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+        EXPECT_TRUE(shape.IsValid());
+
+        ECS::World world;
+        PhysicsECS::RegisterPhysicsWorldHooks(world);
+
+        const auto [dynamicAnchor, anchorHandle] = CreateDynamicWritebackEntity(
+            world, physics, shape, Mathematics::WorldPosition(0.0, 0.0, 0.0));
+        EXPECT_TRUE(anchorHandle.IsValid());
+        physics.SetLinearVelocity(anchorHandle, Physics::Vector3(6.0f, 0.0f, 0.0f));
+
+        const ECS::EntityHandle kinematicMiddle = world.CreateEntity();
+        {
+            Physics::BodySettings bodySettings{};
+            bodySettings.shape = shape;
+            bodySettings.motionType = Physics::MotionType::Kinematic;
+            bodySettings.layer = Physics::Layers::Kinematic;
+            bodySettings.mass = 1.0f;
+            bodySettings.position = Mathematics::WorldPosition(1.0, 4.0, 0.0);
+            const Physics::BodyHandle kinematicHandle = physics.CreateBody(bodySettings);
+            EXPECT_TRUE(kinematicHandle.IsValid());
+
+            const ComponentTransform local = ComponentTransform::FromTRS(
+                Mathematics::WorldPosition(1.0, 4.0, 0.0), Mathematics::Quaternion::Identity(),
+                Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+            Components::WorldTransform worldTransform{Mathematics::WorldPosition(1.0, 4.0, 0.0), local.Basis};
+            worldTransform.Version = 1u;
+            Components::PhysicsBody body{};
+            body.body = kinematicHandle;
+            body.motionType = Physics::MotionType::Kinematic;
+            body.initialized = true;
+            world.AddComponentImmediate(kinematicMiddle, Components::Parent{dynamicAnchor});
+            world.AddComponentImmediate(kinematicMiddle, local);
+            world.AddComponentImmediate(kinematicMiddle, worldTransform);
+            world.AddComponentImmediate(kinematicMiddle, body);
+            world.AddComponentImmediate(kinematicMiddle, Components::KinematicBody{});
+        }
+
+        const auto [dynamicChild, childHandle] = CreateDynamicWritebackEntity(
+            world, physics, shape, Mathematics::WorldPosition(10.0, 8.0, 0.0),
+            Mathematics::Quaternion::Identity(), kinematicMiddle);
+        EXPECT_TRUE(childHandle.IsValid());
+
+        ECS::SystemScheduleBuilder builder;
+        Engine::Renderer::AddTransformHierarchyToSchedule(builder, {});
+        PhysicsECS::AddPhysicsSystemsToSchedule(builder);
+        ECS::SystemManager manager;
+        builder.BuildAndRegisterWithWaves(manager);
+
+        const float32 fixedDelta = static_cast<float32>(world.GetSimulationClock().GetFixedDeltaSeconds());
+        world.GetSimulationClock().SetFixedDeltaSeconds(fixedDelta);
+
+        for (int32 frame = 0; frame < frameCount; ++frame)
+        {
+            const float32 frameDelta =
+                (frame == frameCount - 1)
+                    ? (static_cast<float32>(stepsPerCall) + trailingAlphaFraction) * fixedDelta
+                    : static_cast<float32>(stepsPerCall) * fixedDelta;
+            RunScheduledFrame(world, manager, frameDelta);
+        }
+
+        ChainSample sample{};
+        sample.AnchorPreviousX = world.GetComponent<Components::PhysicsBody>(dynamicAnchor)->prevPhysicsTransform.position.X;
+        sample.AnchorBackendX = physics.GetBodyTransform(anchorHandle).position.X;
+        sample.KinematicWorldX = world.GetComponent<Components::WorldTransform>(kinematicMiddle)->Position.X;
+        sample.ChildBackendX = physics.GetBodyTransform(childHandle).position.X;
+        sample.ChildLocalX = world.GetComponent<ComponentTransform>(dynamicChild)->Position.X;
+        sample.ChildWorldX = world.GetComponent<Components::WorldTransform>(dynamicChild)->Position.X;
+        sample.ChildComposedWorldX = Components::ComputeWorldPose(world, dynamicChild).Position.X;
+        return sample;
+    };
+
+    const ChainSample visualOneStep = runChain(/*stepsPerCall=*/1, /*frameCount=*/3, 0.5f);
+    const ChainSample visualThreeStep = runChain(/*stepsPerCall=*/3, /*frameCount=*/1, 0.5f);
+    const float64 expectedVisualAnchorX = 0.5 * (visualOneStep.AnchorPreviousX + visualOneStep.AnchorBackendX);
+    EXPECT_NEAR(visualOneStep.KinematicWorldX, expectedVisualAnchorX + 1.0, 1e-5);
+    EXPECT_NEAR(visualOneStep.ChildLocalX, visualOneStep.ChildBackendX - visualOneStep.KinematicWorldX, 1e-5);
+    EXPECT_NEAR(visualOneStep.ChildWorldX, 10.0, 1e-4);
+    EXPECT_NEAR(visualOneStep.ChildComposedWorldX, 10.0, 1e-4);
+    EXPECT_NEAR(visualThreeStep.ChildLocalX, visualOneStep.ChildLocalX, 1e-5);
+    EXPECT_NEAR(visualThreeStep.ChildWorldX, visualOneStep.ChildWorldX, 1e-5);
+
+    // Steady-state moving dynamic->kinematic->dynamic chain allocates 0 bytes on warm frames.
+    {
+        ScopedPhysicsWorldService service(settings);
+        auto& physics = PhysicsECS::PhysicsWorldService::Get();
+        const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+        ASSERT_TRUE(shape.IsValid());
+
+        ECS::World world;
+        PhysicsECS::RegisterPhysicsWorldHooks(world);
+
+        const auto [dynamicAnchor, anchorHandle] = CreateDynamicWritebackEntity(
+            world, physics, shape, Mathematics::WorldPosition(0.0, 0.0, 0.0));
+        ASSERT_TRUE(anchorHandle.IsValid());
+        physics.SetLinearVelocity(anchorHandle, Physics::Vector3(6.0f, 0.0f, 0.0f));
+
+        const ECS::EntityHandle kinematicMiddle = world.CreateEntity();
+        {
+            Physics::BodySettings bodySettings{};
+            bodySettings.shape = shape;
+            bodySettings.motionType = Physics::MotionType::Kinematic;
+            bodySettings.layer = Physics::Layers::Kinematic;
+            bodySettings.mass = 1.0f;
+            bodySettings.position = Mathematics::WorldPosition(1.0, 4.0, 0.0);
+            const Physics::BodyHandle kinematicHandle = physics.CreateBody(bodySettings);
+            ASSERT_TRUE(kinematicHandle.IsValid());
+
+            const ComponentTransform local = ComponentTransform::FromTRS(
+                Mathematics::WorldPosition(1.0, 4.0, 0.0), Mathematics::Quaternion::Identity(),
+                Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+            Components::WorldTransform worldTransform{Mathematics::WorldPosition(1.0, 4.0, 0.0), local.Basis};
+            worldTransform.Version = 1u;
+            Components::PhysicsBody body{};
+            body.body = kinematicHandle;
+            body.motionType = Physics::MotionType::Kinematic;
+            body.initialized = true;
+            world.AddComponentImmediate(kinematicMiddle, Components::Parent{dynamicAnchor});
+            world.AddComponentImmediate(kinematicMiddle, local);
+            world.AddComponentImmediate(kinematicMiddle, worldTransform);
+            world.AddComponentImmediate(kinematicMiddle, body);
+            world.AddComponentImmediate(kinematicMiddle, Components::KinematicBody{});
+        }
+
+        const auto [dynamicChild, childHandle] = CreateDynamicWritebackEntity(
+            world, physics, shape, Mathematics::WorldPosition(10.0, 8.0, 0.0),
+            Mathematics::Quaternion::Identity(), kinematicMiddle);
+        ASSERT_TRUE(childHandle.IsValid());
+        (void)dynamicChild;
+
+        ECS::SystemScheduleBuilder builder;
+        Engine::Renderer::AddTransformHierarchyToSchedule(builder, {});
+        PhysicsECS::AddPhysicsSystemsToSchedule(builder);
+        ECS::SystemManager manager;
+        builder.BuildAndRegisterWithWaves(manager);
+
+        const float32 fixedDelta = static_cast<float32>(world.GetSimulationClock().GetFixedDeltaSeconds());
+        world.GetSimulationClock().SetFixedDeltaSeconds(fixedDelta);
+
+        for (int32 warm = 0; warm < 4; ++warm)
+            RunScheduledFrame(world, manager, fixedDelta);
+
+        const Memory::AllocationCountScope allocationScope(Memory::CountWindow::ThisThread);
+        for (int32 frame = 0; frame < 6; ++frame)
+            RunScheduledFrame(world, manager, fixedDelta);
+        EXPECT_EQ(allocationScope.Count(), 0u)
+            << "steady-state dynamic->kinematic->dynamic writeback + hierarchy must allocate 0 bytes";
+    }
+}
+
+TEST(PhysicsStep, StepSpawnedBodyInitializesAndSimulatesImmediately)
+{
+    using namespace GameEngine;
+
+    ScopedPhysicsWorldService service(SmallDeterministicSettings());
+    ECS::World world;
+    PhysicsECS::RegisterPhysicsWorldHooks(world);
+
+    ECS::EntityHandle spawnedEntity{};
+    ECS::SystemScheduleBuilder builder;
+    Engine::Renderer::AddTransformHierarchyToSchedule(builder, {});
+    PhysicsECS::AddPhysicsSystemsToSchedule(builder);
+    builder.Add<StepSpawnDynamicBodySystem>("StepSpawnDynamicBody", ECS::SystemPhase::Early, 0, {}, StepSpawnOptions{},
+                                            &spawnedEntity);
+    ECS::SystemManager manager;
+    builder.BuildAndRegisterWithWaves(manager);
+
+    const float32 fixedDelta = static_cast<float32>(world.GetSimulationClock().GetFixedDeltaSeconds());
+    RunScheduledFrame(world, manager, 3.0f * fixedDelta);
+
+    ASSERT_TRUE(spawnedEntity.IsValid());
+    const auto* spawnedBody = world.GetComponent<Components::PhysicsBody>(spawnedEntity);
+    ASSERT_NE(spawnedBody, nullptr);
+    EXPECT_TRUE(spawnedBody->initialized);
+    ASSERT_TRUE(spawnedBody->body.IsValid());
+    // Semi-implicit Euler over 3 steps at 60 Hz drops from 5.0 to ~4.9837 (prev pose after step 2 is ~4.9918).
+    EXPECT_LT(PhysicsECS::PhysicsWorldService::Get().GetBodyTransform(spawnedBody->body).position.Y, 4.985)
+        << "Body spawned inside step 1 must initialize immediately and solve all 3 steps of the frame";
+    EXPECT_LT(world.GetComponent<Components::WorldTransform>(spawnedEntity)->Position.Y, 4.995)
+        << "Writeback must publish the falling pose below the initial Y = 5.0";
+    EXPECT_GT(PhysicsECS::PhysicsWorldService::GetLastReadCounts().InitBodiesChecked, 0u)
+        << "The count of checked bodies must hold the bodies that a step checks";
+    EXPECT_EQ(PhysicsECS::PhysicsWorldService::GetLastReadCounts().InitCollidersGathered, 1u)
+        << "The count of the frame must hold the collider that its first step gathered";
+
+    world.Clear();
+    world.ProcessCommands();
+}
+
+// A body that a step spawns is built where its Transform and its parents' Transforms place it, at that scale: the
+// hierarchy has not resolved its WorldTransform when the step builds it.
+TEST(PhysicsStep, StepSpawnedBodyIsBuiltAtItsAuthoredPose)
+{
+    using namespace GameEngine;
+
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.gravity = Physics::Vector3(0.0f, 0.0f, 0.0f);
+    const StepSpawnOptions spawns[] = {
+        {false, false, 1.0f}, {false, true, 1.0f}, {false, false, 2.0f},
+        {true, false, 1.0f},  {true, true, 1.0f},  {true, false, 2.0f},
+    };
+    for (const StepSpawnOptions& spawn : spawns)
+    {
+        for (const int stepsPerFrame : {1, 3})
+        {
+            SCOPED_TRACE(testing::Message() << (spawn.Deferred ? "deferred" : "immediate")
+                                            << (spawn.Parented ? ", parented" : "") << ", scale " << spawn.Scale
+                                            << ", steps per frame " << stepsPerFrame);
+            ScopedPhysicsWorldService service(settings);
+            ECS::World world;
+            PhysicsECS::RegisterPhysicsWorldHooks(world);
+            ECS::EntityHandle spawned{};
+            ECS::SystemScheduleBuilder builder;
+            Engine::Renderer::AddTransformHierarchyToSchedule(builder, {});
+            PhysicsECS::AddPhysicsSystemsToSchedule(builder);
+            builder.Add<StepSpawnDynamicBodySystem>("StepSpawnDynamicBody", ECS::SystemPhase::Early, 0, {}, spawn,
+                                                    &spawned);
+            ECS::SystemManager manager;
+            builder.BuildAndRegisterWithWaves(manager);
+
+            // A deferred spawn of the last step of a frame is built in the next frame.
+            const float32 fixedDelta = static_cast<float32>(world.GetSimulationClock().GetFixedDeltaSeconds());
+            world.GetSimulationClock().SetFixedDeltaSeconds(fixedDelta);
+            for (int frame = 0; frame < 2; ++frame)
+                RunScheduledFrame(world, manager, static_cast<float32>(stepsPerFrame) * fixedDelta);
+
+            Mathematics::WorldPosition expected = StepSpawnDynamicBodySystem::kLocalPosition;
+            if (spawn.Parented)
+            {
+                expected.X += StepSpawnDynamicBodySystem::kParentPosition.X;
+                expected.Y += StepSpawnDynamicBodySystem::kParentPosition.Y;
+            }
+            const auto* body = world.GetComponent<Components::PhysicsBody>(spawned);
+            ASSERT_NE(body, nullptr);
+            ASSERT_TRUE(body->initialized);
+            const auto& physics = PhysicsECS::PhysicsWorldService::Get();
+            const Mathematics::WorldPosition built = physics.GetBodyTransform(body->body).position;
+            EXPECT_NEAR(built.X, expected.X, 1e-4);
+            EXPECT_NEAR(built.Y, expected.Y, 1e-4);
+            const Components::WorldTransform authored = Components::ComputeWorldPose(world, spawned);
+            EXPECT_NEAR(authored.Position.X, expected.X, 1e-4) << "the writeback moved the Transform";
+            EXPECT_NEAR(authored.Position.Y, expected.Y, 1e-4) << "the writeback moved the Transform";
+            EXPECT_NEAR(world.GetComponent<Components::Transform>(spawned)->GetScale().x, spawn.Scale, 1e-4f);
+
+            std::vector<Physics::BodyBounds> found;
+            physics.GetDynamicBodiesInAABB(Physics::WorldBox{built, Physics::Vector3(4.0f, 4.0f, 4.0f)}, found);
+            ASSERT_EQ(found.size(), 1u);
+            EXPECT_NEAR(found.front().bounds.HalfExtents.x, 0.5f * spawn.Scale, 0.05f) << "the scale of the collider";
+
+            world.Clear();
+            world.ProcessCommands();
+        }
+    }
+}
+
+TEST(PhysicsPoseWriteback, TransformHierarchyLatePreservesPhysicsChildWorldTransformAndPropagatesAttachments)
+{
+    using namespace GameEngine;
+
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    settings.gravity = Mathematics::Vector3(0.0f, 0.0f, 0.0f);
+    ScopedPhysicsWorldService service(settings);
+    auto& physics = PhysicsECS::PhysicsWorldService::Get();
+    const Physics::ShapeHandle shape = CreateUnitBoxShape(physics);
+    ASSERT_TRUE(shape.IsValid());
+
+    ECS::World world;
+    PhysicsECS::RegisterPhysicsWorldHooks(world);
+
+    const auto [parentEntity, parentHandle] = CreateDynamicWritebackEntity(
+        world, physics, shape, Mathematics::WorldPosition(0.0, 0.0, 0.0));
+    ASSERT_TRUE(parentHandle.IsValid());
+
+    const auto [dynamicChild, childHandle] = CreateDynamicWritebackEntity(
+        world, physics, shape, Mathematics::WorldPosition(4.0, 5.0, 0.0),
+        Mathematics::Quaternion::Identity(), parentEntity);
+    ASSERT_TRUE(childHandle.IsValid());
+
+    // Non-physics attachment under the simulated child must still compose from the child's physics WorldTransform.
+    const ECS::EntityHandle attachment = CreateParentPoseEntity(
+        world, Mathematics::WorldPosition(0.5, 0.0, 0.0), Mathematics::Quaternion::Identity(), dynamicChild);
+
+    // CharacterController child under the same moving parent.
+    const ECS::EntityHandle characterChild = world.CreateEntity();
+    {
+        Physics::CharacterSettings characterSettings{};
+        characterSettings.position = Mathematics::WorldPosition(8.0, 10.0, 0.0);
+        characterSettings.radius = 0.4f;
+        characterSettings.height = 1.8f;
+        const Physics::CharacterHandle characterHandle = physics.CreateCharacter(characterSettings);
+        ASSERT_TRUE(characterHandle.IsValid());
+
+        const Components::Transform local = Components::Transform::FromTRS(
+            Mathematics::WorldPosition(8.0, 10.0, 0.0), Mathematics::Quaternion::Identity(),
+            Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+        Components::WorldTransform worldTransform{Mathematics::WorldPosition(8.0, 10.0, 0.0), local.Basis};
+        worldTransform.Version = 1u;
+        Components::CharacterController controller{};
+        controller.character = characterHandle;
+        controller.initialized = true;
+        world.AddComponentImmediate(characterChild, Components::Parent{parentEntity});
+        world.AddComponentImmediate(characterChild, local);
+        world.AddComponentImmediate(characterChild, worldTransform);
+        world.AddComponentImmediate(characterChild, controller);
+    }
+
+    Engine::Renderer::TransformHierarchySystem hierarchy;
+    const float32 fixedDelta = static_cast<float32>(world.GetSimulationClock().GetFixedDeltaSeconds());
+    hierarchy.Update(world, fixedDelta);
+
+    // Simulate a late frame where parent moved to X = 0.05 (interpolated), while physics children kept
+    // authoritative locals (4.0 - 0.1 = 3.9, 8.0 - 0.1 = 7.9) and physics-written WorldTransforms (4.0, 8.0).
+    world.NextGlobalSystemVersion();
+    {
+        auto* parentWorld = world.GetComponentForWrite<Components::WorldTransform>(parentEntity);
+        parentWorld->Position.X = 0.05;
+        ++parentWorld->Version;
+    }
+    world.GetComponentForWrite<Components::Transform>(dynamicChild)->Position.X = 3.9;
+    world.GetComponentForWrite<Components::Transform>(characterChild)->Position.X = 7.9;
+    {
+        auto* childWorld = world.GetComponentForWrite<Components::WorldTransform>(dynamicChild);
+        childWorld->Position.X = 4.0;
+        ++childWorld->Version;
+    }
+    {
+        auto* characterWorld = world.GetComponentForWrite<Components::WorldTransform>(characterChild);
+        characterWorld->Position.X = 8.0;
+        ++characterWorld->Version;
+    }
+
+    hierarchy.ResolveMovedRoots(world);
+
+    EXPECT_NEAR(world.GetComponent<Components::WorldTransform>(dynamicChild)->Position.X, 4.0, 1e-6)
+        << "TransformHierarchyLate must not overwrite physics-written WorldTransform on dynamic child";
+    EXPECT_NEAR(world.GetComponent<Components::WorldTransform>(characterChild)->Position.X, 8.0, 1e-6)
+        << "TransformHierarchyLate must not overwrite physics-written WorldTransform on character child";
+    EXPECT_NEAR(world.GetComponent<Components::WorldTransform>(attachment)->Position.X, 4.5, 1e-6)
+        << "Non-physics attachment under simulated child must compose from child's physics WorldTransform";
+
+    world.Clear();
+    world.ProcessCommands();
+}
+
+namespace
+{
+class StepEventReaderSystem : public GameEngine::ECS::ISystem
+{
+public:
+    static constexpr GameEngine::ECS::SystemCadence Cadence = GameEngine::ECS::SystemCadence::Simulation;
+    const char* GetName() const override { return "StepEventReader"; }
+
+    GameEngine::uint32 MaxStepContactsSeen = 0;
+    GameEngine::uint32 LastStepContactsSeen = 0;
+
+    void Update(GameEngine::ECS::World& world, GameEngine::float32 /*deltaTime*/) override
+    {
+        world.Query<GameEngine::ECS::Read<GameEngine::Components::PhysicsContactEventsBuffer>>()
+            .Each([this](const GameEngine::Components::PhysicsContactEventsBuffer& buffer)
+                  {
+                      LastStepContactsSeen = buffer.stepCount;
+                      if (buffer.stepCount > MaxStepContactsSeen)
+                          MaxStepContactsSeen = buffer.stepCount;
+                  });
+    }
+};
+
+} // namespace
+
+TEST(Physics, CharacterControllerAnimationDisplacementAmortizesAcrossMultiStepFrameAndRefreshesGrounded)
+{
+    using namespace GameEngine;
+    using namespace GameEngine::Components;
+    using namespace GameEngine::PhysicsECS;
+
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    ScopedPhysicsWorldService service(settings);
+    auto& physicsWorld = PhysicsWorldService::Get();
+
+    Physics::PlaneShapeDef planeDef{};
+    planeDef.normal = Mathematics::Vector3(0.0f, 1.0f, 0.0f);
+    planeDef.d = 0.0f;
+    planeDef.halfExtent = 500.0f;
+    const Physics::ShapeHandle planeShape = physicsWorld.CreateShape(planeDef);
+    ASSERT_TRUE(planeShape.IsValid());
+    Physics::BodySettings floorSettings{};
+    floorSettings.shape = planeShape;
+    floorSettings.motionType = Physics::MotionType::Static;
+    floorSettings.layer = Physics::Layers::Static;
+    ASSERT_TRUE(physicsWorld.CreateBody(floorSettings).IsValid());
+
+    ECS::World world;
+    PhysicsECS::RegisterPhysicsWorldHooks(world);
+    const ECS::EntityHandle hero = world.CreateEntity();
+    Components::Transform heroTransform{};
+    heroTransform.Position = Mathematics::WorldPosition(0.0, 0.05, 0.0);
+    WorldTransform heroWorld{};
+    heroWorld.Position = heroTransform.Position;
+    heroWorld.Basis = heroTransform.Basis;
+    CharacterController controller{};
+    controller.motor = Physics::CharacterMotor::Kinematic;
+    controller.radius = 0.4f;
+    controller.height = 1.8f;
+    world.AddComponentImmediate(hero, heroTransform);
+    world.AddComponentImmediate(hero, heroWorld);
+    world.AddComponentImmediate(hero, controller);
+
+    ECS::SystemScheduleBuilder builder;
+    PhysicsECS::AddPhysicsSystemsToSchedule(builder);
+    ECS::SystemManager manager;
+    builder.BuildAndRegisterWithWaves(manager, ECS::ScheduleCompleteness::Partial);
+
+    size_t simulationRuns = 0u;
+    bool inSimulation = false;
+    for (const ECS::SystemExecutionPlan::Wave& wave : manager.GetExecutionPlan().Waves)
+    {
+        const bool isSim = (wave.Cadence == ECS::SystemCadence::Simulation);
+        if (isSim && !inSimulation)
+            ++simulationRuns;
+        inSimulation = isSim;
+    }
+    EXPECT_EQ(simulationRuns, 1u);
+
+    constexpr float32 kStep = 1.0f / 60.0f;
+    for (int frameIndex = 0; frameIndex < 6; ++frameIndex)
+        manager.Update(world, kStep * 2.0f);
+    const auto* settledController = world.GetComponent<CharacterController>(hero);
+    ASSERT_NE(settledController, nullptr);
+    ASSERT_TRUE(settledController->initialized);
+    EXPECT_TRUE(settledController->grounded);
+
+    // Inject full-frame root motion of 0.6 m over a 3-step frame (0.05 s): expected velocity is 12 m/s
+    // (not 36 m/s on step 1), total displacement ~0.6 m, and hasAnimationDisplacement cleared after step 3.
+    const float64 startX = physicsWorld.GetCharacterTransform(settledController->character).position.X;
+    auto* writableController = world.GetComponentForWrite<CharacterController>(hero);
+    writableController->hasAnimationDisplacement = true;
+    writableController->animationDisplacementX = 0.6f;
+    writableController->animationDisplacementZ = 0.0f;
+    writableController->animationDisplacementSeconds = kStep * 3.0f;
+
+    manager.Update(world, kStep * 3.0f);
+    const float64 endX = physicsWorld.GetCharacterTransform(settledController->character).position.X;
+    EXPECT_NEAR(endX - startX, 0.6, 0.05);
+    EXPECT_FALSE(world.GetComponent<CharacterController>(hero)->hasAnimationDisplacement);
+
+    // Alternating 0-step and 1-step frames: root motion accumulated across 0-step frames
+    // stays pending until the next simulation step consumes it.
+    const float64 startHighFpsX = physicsWorld.GetCharacterTransform(settledController->character).position.X;
+    auto* highFpsController = world.GetComponentForWrite<CharacterController>(hero);
+    highFpsController->animationDisplacementX = 0.05f;
+    highFpsController->animationDisplacementSeconds = kStep * 0.5f;
+    highFpsController->hasAnimationDisplacement = true;
+    manager.Update(world, kStep * 0.5f); // 0 steps
+    ASSERT_TRUE(world.GetComponent<CharacterController>(hero)->hasAnimationDisplacement);
+    highFpsController = world.GetComponentForWrite<CharacterController>(hero);
+    highFpsController->animationDisplacementX += 0.05f;
+    highFpsController->animationDisplacementSeconds += kStep * 0.5f;
+    manager.Update(world, kStep * 0.5f); // 1 step consumes combined 0.10 m
+    EXPECT_NEAR(physicsWorld.GetCharacterTransform(settledController->character).position.X - startHighFpsX, 0.10, 0.02);
+    EXPECT_FALSE(world.GetComponent<CharacterController>(hero)->hasAnimationDisplacement);
+
+    // Disabling the character controller before a 0-step frame releases its backend character
+    // during Frame-cadence PhysicsInitSystem without waiting for a simulation step.
+    ECS::Entity(&world, hero).SetEnabled<CharacterController>(false);
+    world.ProcessCommands();
+    world.SwapLifecycleEvents();
+    manager.Update(world, kStep * 0.25f); // 0 steps
+    const auto* disabledController = world.GetComponent<CharacterController>(hero);
+    ASSERT_NE(disabledController, nullptr);
+    EXPECT_FALSE(disabledController->character.IsValid());
+}
+
+TEST(Physics, PhysicsEventsVisibleInSimulationAndClearedForZeroStepFrameReaders)
+{
+    using namespace GameEngine;
+    using namespace GameEngine::Components;
+    using namespace GameEngine::PhysicsECS;
+
+    Physics::PhysicsWorldSettings settings = SmallDeterministicSettings();
+    ScopedPhysicsWorldService service(settings);
+
+    ECS::World world;
+    const ECS::EntityHandle bus = world.CreateEntity();
+    world.AddComponentImmediate(bus, PhysicsContactEventsBuffer{});
+    world.AddComponentImmediate(bus, PhysicsTriggerEventsBuffer{});
+
+    const ECS::EntityHandle floor = world.CreateEntity();
+    world.AddComponentImmediate(floor, Components::Transform{});
+    world.AddComponentImmediate(floor, WorldTransform{});
+    PhysicsBody floorBody{};
+    floorBody.motionType = Physics::MotionType::Static;
+    PlaneColliderShape plane{};
+    plane.normalY = 1.0f;
+    world.AddComponentImmediate(floor, floorBody);
+    world.AddComponentImmediate(floor, plane);
+
+    const ECS::EntityHandle ball = world.CreateEntity();
+    Components::Transform ballTransform{};
+    ballTransform.Position = Mathematics::WorldPosition(0.0, 0.55, 0.0);
+    WorldTransform ballWorld{};
+    ballWorld.Position = ballTransform.Position;
+    PhysicsBody ballBody{};
+    ballBody.motionType = Physics::MotionType::Dynamic;
+    SphereColliderShape sphere{};
+    sphere.radius = 0.5f;
+    world.AddComponentImmediate(ball, ballTransform);
+    world.AddComponentImmediate(ball, ballWorld);
+    world.AddComponentImmediate(ball, ballBody);
+    world.AddComponentImmediate(ball, sphere);
+
+    ECS::SystemScheduleBuilder builder;
+    PhysicsECS::AddPhysicsSystemsToSchedule(builder);
+    builder.Add<StepEventReaderSystem>("NativeSimulation", ECS::SystemPhase::Early, 0, {});
+    ECS::SystemManager manager;
+    builder.BuildAndRegisterWithWaves(manager, ECS::ScheduleCompleteness::Partial);
+
+    auto* reader = manager.GetSystem<StepEventReaderSystem>();
+    ASSERT_NE(reader, nullptr);
+
+    constexpr float32 kStep = 1.0f / 60.0f;
+    for (int frameIndex = 0; frameIndex < 4; ++frameIndex)
+        manager.Update(world, kStep * 2.0f);
+
+    const auto* contacts = world.GetComponent<PhysicsContactEventsBuffer>(bus);
+    ASSERT_NE(contacts, nullptr);
+    EXPECT_GT(contacts->count, 0u);
+    EXPECT_GT(contacts->stepCount, 0u);
+    EXPECT_GT(contacts->count, contacts->stepCount) << "the second step of a frame keeps the events of the first";
+    EXPECT_GT(reader->MaxStepContactsSeen, 0u);
+
+    // A 0-step frame clears Frame buffers without discarding stepEvents for the next Simulation tick.
+    manager.Update(world, kStep * 0.25f);
+    contacts = world.GetComponent<PhysicsContactEventsBuffer>(bus);
+    EXPECT_EQ(contacts->count, 0u);
+    EXPECT_GT(contacts->stepCount, 0u);
+
+    // The next frame with no step has no event to clear, so it marks neither buffer.
+    const uint64 gate = world.GetGlobalSystemVersion();
+    manager.Update(world, kStep * 0.25f);
+    EXPECT_TRUE(TestUtils::RowsChangedSince<PhysicsContactEventsBuffer>(world, gate).empty());
+    EXPECT_TRUE(TestUtils::RowsChangedSince<PhysicsTriggerEventsBuffer>(world, gate).empty());
+
+    reader->LastStepContactsSeen = 0u;
+    manager.Update(world, kStep);
+    EXPECT_GT(reader->LastStepContactsSeen, 0u);
 }

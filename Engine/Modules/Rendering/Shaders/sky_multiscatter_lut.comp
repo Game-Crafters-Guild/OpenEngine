@@ -25,9 +25,11 @@ layout(set = 0, binding = 1) uniform sampler2D uTransmittanceLUT;
 const float PI = 3.14159265359;
 const float kInvFourPi = 1.0 / (4.0 * PI);
 
-// Sphere-direction sampling grid. 8 azimuth x 8 zenith = 64 directions.
-const int kSqrtSamples = 8;
-const int kNumDirections = kSqrtSamples * kSqrtSamples;
+// The sun and the vertical lie in XY. Reflecting a ray across XY preserves its height,
+// sun cosine and ground bounce. Each sample in [0, pi] represents a pair on the sphere.
+const int kAzimuthBands = 4;
+const int kZenithBands = 8;
+const int kNumDirections = kAzimuthBands * kZenithBands;
 
 // Ray-march step count along each sphere direction. Lower than the sky-view
 // march (64) because this is an N-direction inner loop; 32 keeps the LUT cheap
@@ -62,18 +64,15 @@ void main()
     vec3 L2 = vec3(0.0);   // second-order scattered radiance (sun-lit)
     vec3 fms = vec3(0.0);  // multiscatter feedback fraction (uniform ambient = 1)
 
-    for (int iAz = 0; iAz < kSqrtSamples; ++iAz)
+    for (int iAz = 0; iAz < kAzimuthBands; ++iAz)
     {
-        for (int iZen = 0; iZen < kSqrtSamples; ++iZen)
+        for (int iZen = 0; iZen < kZenithBands; ++iZen)
         {
-            // Uniform-area sphere sampling: cosZenith uniform in [-1,1],
-            // azimuth uniform in [0, 2PI). Each cell has equal solid angle, so
-            // the per-direction weight is exactly 4*PI / N.
-            float u0 = (float(iAz) + 0.5) / float(kSqrtSamples);
-            float u1 = (float(iZen) + 0.5) / float(kSqrtSamples);
+            float u0 = (float(iAz) + 0.5) / float(kAzimuthBands);
+            float u1 = (float(iZen) + 0.5) / float(kZenithBands);
             float cosZ = u1 * 2.0 - 1.0;
             float sinZ = sqrt(max(0.0, 1.0 - cosZ * cosZ));
-            float phi = u0 * 2.0 * PI;
+            float phi = u0 * PI;
             vec3 omega = vec3(sinZ * cos(phi), cosZ, sinZ * sin(phi));
 
             // March the atmosphere from samplePos along omega.

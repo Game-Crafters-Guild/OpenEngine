@@ -29,7 +29,7 @@ namespace GameEngine
 // speaks newline-delimited JSON (ndjson) request/response protocol.
 //
 // Thread model:
-//   - Network thread: select() loop over listen + all client sockets
+//   - Network thread: poll loop over listen + all client sockets
 //   - Main thread: handler callbacks execute via FlushPendingRequests()
 //   - A handler registered with HandlerThread::Network runs on the network thread when its
 //     line arrives and is answered at once; it skips the frame queue and the gates
@@ -114,10 +114,11 @@ class EditorDebugServer
     // during Render after BeginFrame (when the render graph is fresh).
     using RenderCallback = std::function<void()>;
     void EnqueueRenderCallback(RenderCallback cb);
-    void RunRenderCallbacks();
-    // Any pending callback at all — the pure frame driver force-creates the
-    // FinalLinear composite when a capture might want to read it.
-    bool HasAnyPendingRenderCallbacks() const { return !m_RenderCallbacks.empty(); }
+    // A persistent observer gets one tick per application frame, even if the primary view did not render.
+    void SetPrimaryFrameCallbacks(std::function<bool()> wantsComposite, std::function<void(bool)> onFrame);
+    bool WantsComposite(bool primary) const;
+    void RunRenderCallbacks(bool primary);
+    void EndFrame();
 
   private:
     // Each request carries the originating client ID so responses route back.
@@ -169,7 +170,7 @@ class EditorDebugServer
     void SendErrorResponse(uint32_t clientId, const std::string& id, const std::string& error);
     // Queues a serialized ndjson line for the network thread and wakes it.
     void EnqueueResponse(uint32_t clientId, std::string serialized);
-    // Wakes the network thread out of its select() wait so a freshly queued
+    // Wakes the network thread out of its poll so a freshly queued
     // response is sent immediately instead of after the poll timeout.
     void WakeNetworkThread();
 
@@ -224,6 +225,9 @@ class EditorDebugServer
         RenderCallback Fn;
     };
     std::vector<RenderCallbackEntry> m_RenderCallbacks;
+    std::function<bool()> m_WantsComposite;
+    std::function<void(bool)> m_OnPrimaryFrame;
+    bool m_PrimaryRendered = false;
 
     // Requests a gate parked and the later requests of their connections, in arrival
     // order; main thread only.

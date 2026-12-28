@@ -12,17 +12,9 @@
 // subscriptions and registrations are additive, so a re-arming panel stacks one handler
 // per pass and a single click fires once per pass that ran.
 //
-// WebPanel stands in for the shape. It is the smallest panel carrying it, and it carried the
-// sharpest form: its loads were blocking future.get() calls, so a failing bind stalled the UI
-// thread once per layout pass, against the rule SceneViewPanel.cpp states for the same idiom.
-//
-// GameViewPanel, UIDemoPanel and AssetBoundDockPanel join it here because the engine-wide
-// latch fix did not reach them. Note what this fixture can and cannot show for each: with no
-// editor asset source mounted, every panel below fails at guid resolution, BEFORE any load
-// starts. That makes the re-arm property observable (a panel with no terminal failure state
-// re-arms forever) but leaves blocking-vs-non-blocking loading unobservable here — no load
-// runs at all. UIDemoPanel's and AssetBoundDockPanel's blocking future.get() calls are
-// therefore pinned by reading and by a live editor check, not by this suite.
+// WebPanel, GameViewPanel, UIDemoPanel and AssetBoundDockPanel carry the same latch. With no
+// editor asset source mounted, each panel fails at guid resolution before a load starts, so
+// this suite shows the re-arm property only, not how a load runs.
 
 #include <gtest/gtest.h>
 
@@ -52,9 +44,9 @@ using GameEngine::WebPanel;
 
 namespace
 {
-// Counts what the panel schedules. UIElement::PostAction prefers the thread-local UI
-// context's dispatcher over the owning manager's, so installing one of these through
-// UiContextScope intercepts every deferred action the panel posts.
+// Counts what the panel schedules through UIElement::PostAction, which prefers the
+// thread-local UI context's dispatcher: installing one of these through UiContextScope
+// intercepts those posts. PanelPosts below adds the owning manager's dispatcher.
 class CountingDispatcher final : public GameEngine::UI::IUiDispatcher
 {
   public:
@@ -100,6 +92,34 @@ struct ManagedPanel
     }
 };
 
+// Every deferred action a panel posts, on either route: UIElement::PostAction lands in the
+// context dispatcher, and a post through the panel's UiPostHandle lands in the owning
+// manager's dispatcher.
+class PanelPosts
+{
+  public:
+    PanelPosts(CountingDispatcher& context, UIManager& manager)
+        : m_Context(context)
+        , m_Manager(*manager.GetDispatcher())
+    {
+    }
+
+    size_t Count() const { return m_Context.PostCount() + m_ManagerDrained + m_Manager.PendingCount(); }
+    size_t Pending() const { return m_Context.PendingCount() + m_Manager.PendingCount(); }
+
+    void Drain()
+    {
+        m_ManagerDrained += m_Manager.PendingCount();
+        m_Manager.Drain();
+        m_Context.Drain();
+    }
+
+  private:
+    CountingDispatcher& m_Context;
+    GameEngine::UI::IUiDispatcher& m_Manager;
+    size_t m_ManagerDrained = 0;
+};
+
 using ManagedWebPanel = ManagedPanel<WebPanel>;
 
 // AssetBoundDockPanel takes its asset source and paths from the panel type that derives
@@ -134,30 +154,32 @@ struct ManagedAssetBoundPanel : ManagedPanel<LatchTestAssetBoundPanel>
 template <typename FixtureT>
 void ExpectSettledPassesScheduleNoFurtherBinds(FixtureT& fixture, CountingDispatcher& dispatcher)
 {
+    PanelPosts posts(dispatcher, fixture.Manager);
+
     // Positive control: the first pass really does schedule a bind. Without this, a panel
     // that never binds at all would satisfy the no-growth assertion vacuously.
     fixture.Panel->OnPostLayout();
-    ASSERT_EQ(dispatcher.PostCount(), 1u)
+    ASSERT_EQ(posts.Count(), 1u)
         << "the first layout pass scheduled no bind, so this test proves nothing";
-    dispatcher.Drain();
+    posts.Drain();
 
     // Let the attempt settle, then hold the count and keep laying out.
     for (int pass = 0; pass < 3; ++pass)
     {
         fixture.Panel->OnPostLayout();
-        dispatcher.Drain();
+        posts.Drain();
     }
-    const size_t settled = dispatcher.PostCount();
+    const size_t settled = posts.Count();
 
     for (int pass = 0; pass < 8; ++pass)
     {
         fixture.Panel->OnPostLayout();
-        dispatcher.Drain();
+        posts.Drain();
     }
 
-    EXPECT_EQ(dispatcher.PostCount(), settled)
+    EXPECT_EQ(posts.Count(), settled)
         << "OnPostLayout re-armed the deferred bind after the attempt had settled: "
-        << (dispatcher.PostCount() - settled) << " extra schedules across 8 passes";
+        << (posts.Count() - settled) << " extra schedules across 8 passes";
 }
 
 // The same latch must not wedge the panel either. A bind attempt that resolves has to leave
@@ -167,13 +189,14 @@ void ExpectSettledPassesScheduleNoFurtherBinds(FixtureT& fixture, CountingDispat
 template <typename FixtureT>
 void ExpectSettledPanelLeavesNothingQueued(FixtureT& fixture, CountingDispatcher& dispatcher)
 {
+    PanelPosts posts(dispatcher, fixture.Manager);
     for (int pass = 0; pass < 4; ++pass)
     {
         fixture.Panel->OnPostLayout();
-        dispatcher.Drain();
+        posts.Drain();
     }
 
-    EXPECT_EQ(dispatcher.PendingCount(), 0u)
+    EXPECT_EQ(posts.Pending(), 0u)
         << "the panel left deferred work queued after its bind attempt settled";
 }
 
@@ -251,9 +274,8 @@ TEST_F(PanelDeferredBindLatchTests, UIDemoPanelSettledPanelLeavesNothingQueued)
     ExpectSettledPanelLeavesNothingQueued(fixture, dispatcher);
 }
 
-// AssetBoundDockPanel already failed terminally on an unresolvable guid before its loads
-// went asynchronous, so this pair is a regression guard rather than a reproduction: it is
-// what would catch the async conversion reintroducing the re-arm the other panels had.
+// AssetBoundDockPanel fails terminally on an unresolvable guid, so this pair is a regression
+// guard: it catches a change that lets the panel re-arm its bind.
 TEST_F(PanelDeferredBindLatchTests, AssetBoundDockPanelSettledPassesScheduleNoFurtherBinds)
 {
     CountingDispatcher dispatcher;

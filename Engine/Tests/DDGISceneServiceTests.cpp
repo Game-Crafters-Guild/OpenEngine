@@ -5,6 +5,11 @@
 #include "Engine/Rendering/DDGIEmissive.h"
 #include "Engine/Rendering/DDGIEmitterAreas.h"
 #include "Engine/Rendering/MeshGPURegistry.h"
+#include "Engine/Rendering/SceneAccelerationStructureService.h"
+#include "Mathematics/MatrixOps.h"
+#include "RayQueryTestDevice.h"
+#include "Rendering/Core/AccelerationStructure.h"
+#include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/GPUScene.h"
 #include "Rendering/Core/GPUInstanceDepthClass.h"
 #include "TestDeviceHelper.h"
@@ -19,13 +24,18 @@
 #include "SceneBvh/UberMaterial.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstddef>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <limits>
 #include <random>
+#include <regex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -776,6 +786,174 @@ TEST(DDGIEmissiveTest, StandardSurfacesMultiplyTheMapLikeTheTraceLanes)
 #endif
 }
 
+// An emitter proxy's shadow ray stops at the proxy surface: the center distance minus the radius.
+// Both trace lanes must subtract the areaParams lane that light_packed_fields.glsl names for
+// areaRadius. The decay lane next to it holds 2.0 for every proxy.
+TEST(DDGIEmitterProxy, TheShadowRayStopsAtTheRadiusLaneInBothTraceLanes)
+{
+#ifndef GE_RENDERER_REPO_ROOT
+    GTEST_SKIP() << "GE_RENDERER_REPO_ROOT not defined (dev-only shader-source anchor)";
+#else
+    const std::filesystem::path shaders =
+        std::filesystem::path(GE_RENDERER_REPO_ROOT) / "Engine/Modules/Rendering/Shaders";
+
+    const std::string fields = ReadShaderSource(shaders / "Includes/light_packed_fields.glsl");
+    ASSERT_FALSE(fields.empty());
+    std::smatch lane;
+    const std::regex radiusLane(R"(vec4 areaParams;[ \t]*//[^\n]*\b([xyzw])=areaRadius)");
+    ASSERT_TRUE(std::regex_search(fields, lane, radiusLane))
+        << "light_packed_fields.glsl no longer names the areaRadius lane of areaParams";
+    const std::string stop = "max(dist - lp.areaParams." + lane[1].str() + " - traceBiasWS * 2.0, GE_DDGI_RAY_EPS)";
+
+    constexpr std::string_view kProxyTest = "if (type == 3u)\n";
+    for (const char* file : {"Includes/ddgi_hit_shade.glsl", "ddgi_trace_sw.comp"})
+    {
+        const std::string source = ReadShaderSource(shaders / file);
+        ASSERT_FALSE(source.empty()) << file;
+        const size_t proxyTest = source.find(kProxyTest);
+        ASSERT_NE(proxyTest, std::string::npos) << file << " has no emitter-proxy shadow stop";
+        const size_t lineStart = proxyTest + kProxyTest.size();
+        const std::string stopLine = source.substr(lineStart, source.find('\n', lineStart) - lineStart);
+        EXPECT_NE(stopLine.find(stop), std::string::npos)
+            << file << " stops the proxy shadow ray at '" << stopLine << "', not at the proxy radius";
+    }
+#endif
+}
+
+// The hardware classify and trace kernels read the double-sided bit of a GPUScene row through the shared DDGI
+// common header's constant. It must name the bit that extraction stamps, or every back face reads as single-sided.
+TEST(DDGIClassifyFlags, TheShaderDoubleSidedBitIsTheInstanceFlagBit)
+{
+#ifndef GE_RENDERER_REPO_ROOT
+    GTEST_SKIP() << "GE_RENDERER_REPO_ROOT not defined (dev-only shader-source anchor)";
+#else
+    const std::string source = ReadShaderSource(std::filesystem::path(GE_RENDERER_REPO_ROOT) /
+                                                "Engine/Modules/Rendering/Shaders/Includes/ddgi_common.glsl");
+    ASSERT_FALSE(source.empty());
+    std::smatch bit;
+    const std::regex constant(R"(const uint GE_DDGI_INSTANCE_FLAG_DOUBLE_SIDED = 1u << (\d+)u;)");
+    ASSERT_TRUE(std::regex_search(source, bit, constant))
+        << "ddgi_common.glsl no longer declares GE_DDGI_INSTANCE_FLAG_DOUBLE_SIDED as a shift of 1u";
+    EXPECT_EQ(1u << std::stoul(bit[1].str()), Rendering::kInstanceFlagDoubleSided);
+#endif
+}
+
+// The hardware proxy shadow ray uses cull mask kGIRayMaskOpaqueShadow, passing transmissive
+// glass shells while stopping at opaque shells; probe rays (kGIRayMaskProbe / 0xFF) see both.
+TEST(DDGIEmitterProxy, TheShadowRayPassesAGlassShellAndStopsAtAnOpaqueShell)
+{
+    Rendering::GPUInstance glassShell{};
+    glassShell.flags = Rendering::kInstanceFlagCastsShadows | Rendering::kInstanceFlagTransmissive;
+    Rendering::GPUInstance opaqueShell{};
+    opaqueShell.flags = Rendering::kInstanceFlagCastsShadows;
+    ASSERT_TRUE(DDGITracesInstance(glassShell)) << "the glass shell must stay in the traced scene";
+
+    const uint32_t glassMask = ClassifyGITraceMask(glassShell, /*isMover=*/false, /*isFoliage=*/false);
+    const uint32_t opaqueMask = ClassifyGITraceMask(opaqueShell, /*isMover=*/false, /*isFoliage=*/false);
+    EXPECT_EQ(glassMask & kGIRayMaskOpaqueShadow, 0u)
+        << "the proxy shadow ray stops at a glass shell";
+    EXPECT_NE(opaqueMask & kGIRayMaskOpaqueShadow, 0u)
+        << "the proxy shadow ray passes an opaque shell";
+    EXPECT_NE(glassMask & kGIRayMaskProbe, 0u) << "probe rays no longer see glass";
+    EXPECT_NE(opaqueMask & kGIRayMaskProbe, 0u);
+    EXPECT_NE(glassMask & 0xFFu, 0u);
+    EXPECT_NE(opaqueMask & 0xFFu, 0u);
+}
+
+// The shader half of the rule above: the hardware proxy shadow ray takes the opaque mask bit, every other DDGI ray
+// keeps cull mask 0xFF, and the software proxy walk passes the triangles whose record has Transmission set.
+TEST(DDGIEmitterProxy, OnlyTheProxyShadowRayPassesGlassInBothTracePaths)
+{
+#ifndef GE_RENDERER_REPO_ROOT
+    GTEST_SKIP() << "GE_RENDERER_REPO_ROOT not defined (dev-only shader-source anchor)";
+#else
+    const std::filesystem::path shaders =
+        std::filesystem::path(GE_RENDERER_REPO_ROOT) / "Engine/Modules/Rendering/Shaders";
+
+    const std::string hitShade = ReadShaderSource(shaders / "Includes/ddgi_hit_shade.glsl");
+    ASSERT_FALSE(hitShade.empty());
+    EXPECT_NE(hitShade.find(std::format("const uint GE_GI_RAY_MASK_OPAQUE_SHADOW = {:#04x}u;", kGIRayMaskOpaqueShadow)),
+              std::string::npos)
+        << "the shader's opaque shadow mask no longer equals kGIRayMaskOpaqueShadow";
+    EXPECT_NE(hitShade.find("uint shadowMask = (type == 3u) ? GE_GI_RAY_MASK_OPAQUE_SHADOW : 0xFFu;"),
+              std::string::npos)
+        << "the hardware proxy shadow ray does not trace the opaque shadow mask";
+    EXPECT_NE(hitShade.find("shadowMask, origin, GE_DDGI_RAY_EPS, toLight, shadowT);"), std::string::npos)
+        << "the hardware shadow ray does not use shadowMask as its cull mask";
+
+    EXPECT_NE(hitShade.find(std::format("const uint GE_GI_RAY_MASK_PROBE         = {:#04x}u;", kGIRayMaskProbe)),
+              std::string::npos)
+        << "the shader's probe mask no longer equals kGIRayMaskProbe";
+
+    for (const char* file : {"ddgi_trace_hw.comp", "ddgi_classify.comp"})
+    {
+        const std::string source = ReadShaderSource(shaders / file);
+        ASSERT_FALSE(source.empty()) << file;
+        const std::regex rayInit(R"(rayQueryInitializeEXT\(\s*\w+\s*,\s*\w+\s*,[^,]*,\s*([^,]+?)\s*,)");
+        size_t rays = 0;
+        for (std::sregex_iterator it(source.begin(), source.end(), rayInit), end; it != end; ++it, ++rays)
+            EXPECT_EQ((*it)[1].str(), "0xFFu") << file << " has a ray that no longer sees glass";
+        EXPECT_GT(rays, 0u) << file << " has no ray query";
+    }
+
+    const std::string swTrace = ReadShaderSource(shaders / "ddgi_trace_sw.comp");
+    ASSERT_FALSE(swTrace.empty());
+    EXPECT_NE(swTrace.find("const uint GE_DDGI_SW_MAT_TRANSMISSION = " +
+                           std::to_string(offsetof(UberMaterial, Transmission) / sizeof(float32)) + "u;"),
+              std::string::npos)
+        << "the software kernel reads Transmission from a slot that is not UberMaterial::Transmission";
+    EXPECT_NE(swTrace.find("GE_DDGISwTrace(origin, toLight, GE_DDGI_RAY_EPS, shadowTMax, true, type == 3u)"),
+              std::string::npos)
+        << "the software proxy shadow walk does not pass glass";
+    EXPECT_NE(swTrace.find("GE_DDGISwTrace(probePosWS, dir, GE_DDGI_RAY_EPS, GE_DDGI_T_MAX, false, false)"),
+              std::string::npos)
+        << "the software probe ray no longer sees glass";
+    const std::regex glassSkip(R"(if \(passTransmissive &&\s*ge_ddgiSwPacked\[materialSlot \* GE_DDGI_SW_RECORD_STRIDE \+ )"
+                               R"(GE_DDGI_SW_MAT_TRANSMISSION\] > 0\.5\)\s*continue;)");
+    EXPECT_TRUE(std::regex_search(swTrace, glassSkip))
+        << "the software walk does not skip a candidate triangle whose record has Transmission set";
+
+    // Both GI TLAS builders (static and skinned rows in GITraceSceneService and DDGISceneService)
+    // write the classified per-instance 6-bit GI mask so the hardware proxy shadow ray passes glass
+    // (probe/classify still trace 0xFFu), and DDGIProbeFeature delegates TLAS builds to GITraceSceneService.
+    const std::string probeFeature = ReadShaderSource(std::filesystem::path(GE_RENDERER_REPO_ROOT) /
+                                                      "Engine/Source/Engine/Rendering/DDGIProbeFeature.cpp");
+    ASSERT_FALSE(probeFeature.empty());
+    EXPECT_NE(probeFeature.find("m_TraceScene->TickViewpoint("), std::string::npos)
+        << "DDGIProbeFeature does not delegate hardware TLAS builds to GITraceSceneService";
+    EXPECT_EQ(probeFeature.find("(0xFFu << 24"), std::string::npos)
+        << "DDGIProbeFeature writes the full mask, so the proxy shadow ray stops at glass";
+    const std::string traceScene = ReadShaderSource(std::filesystem::path(GE_RENDERER_REPO_ROOT) /
+                                                    "Engine/Source/Engine/Rendering/GITraceSceneService.cpp");
+    ASSERT_FALSE(traceScene.empty());
+    constexpr std::string_view kMaskClassify = "ClassifyGITraceMask(";
+    size_t traceSceneClassifies = 0;
+    for (size_t at = traceScene.find(kMaskClassify); at != std::string::npos;
+         at = traceScene.find(kMaskClassify, at + 1))
+        ++traceSceneClassifies;
+    EXPECT_EQ(traceSceneClassifies, 2u)
+        << "a GI TLAS build in GITraceSceneService does not classify per-instance masks via ClassifyGITraceMask";
+    EXPECT_EQ(traceScene.find("(0xFFu << 24"), std::string::npos)
+        << "GITraceSceneService writes the full mask, so the proxy shadow ray stops at glass";
+
+    const std::string sceneService = ReadShaderSource(std::filesystem::path(GE_RENDERER_REPO_ROOT) /
+                                                      "Engine/Source/Engine/Rendering/DDGISceneService.cpp");
+    ASSERT_FALSE(sceneService.empty());
+    size_t sceneServiceClassifies = 0;
+    for (size_t at = sceneService.find(kMaskClassify); at != std::string::npos;
+         at = sceneService.find(kMaskClassify, at + 1))
+    {
+        // Exclude ClassifyGITraceMask's own function definition in DDGISceneService.cpp.
+        if (at < 9u || sceneService.compare(at - 9u, 9u, "uint32_t ") != 0)
+            ++sceneServiceClassifies;
+    }
+    EXPECT_EQ(sceneServiceClassifies, 2u)
+        << "BuildDDGITlasInstanceRows does not classify per-instance masks via ClassifyGITraceMask";
+    EXPECT_EQ(sceneService.find("(0xFFu << 24"), std::string::npos)
+        << "DDGISceneService writes the full mask, so the proxy shadow ray stops at glass";
+#endif
+}
+
 TEST(DDGIMaterialUpdates, PatchesChangedRecordsWithoutTouchingInstancesOrTlas)
 {
     std::vector<UberMaterial> previous(6);
@@ -817,8 +995,8 @@ TEST(DDGIMaterialUpdates, PatchesChangedRecordsWithoutTouchingInstancesOrTlas)
     shaded[0].BaseColorB = 0.125f;
     shaded[0].Metalness = 0.4f;
     shaded[0].EmissiveG = 12.0f;
-    shaded[0].UvRepeatX = 2.0f;
-    shaded[0].UvOffsetY = 0.3f;
+    shaded[0].UvRow0X = 2.0f;
+    shaded[0].UvRow1Z = 0.3f;
     shaded[0].AlphaTest = 0.5f;
     ASSERT_TRUE(PlanDDGIMaterialUpdates(current, shaded, ranges));
     ASSERT_EQ(ranges.size(), 1u);
@@ -833,7 +1011,7 @@ TEST(DDGIMaterialUpdates, RejectsBindingChangesAndTableSplits)
     const std::vector<UberMaterial> previous(2);
     const std::array<float UberMaterial::*, 6> bindings{
         &UberMaterial::AlbedoMapLayer, &UberMaterial::NormalMapLayer,
-        &UberMaterial::RoughnessMapLayer, &UberMaterial::MetalnessMapLayer,
+        &UberMaterial::RoughnessMapLayer, &UberMaterial::EncodedDiffuseMean,
         &UberMaterial::EmissiveMapLayer, &UberMaterial::AlphaMapLayer};
     for (const auto binding : bindings)
     {
@@ -1059,4 +1237,151 @@ TEST(DDGIEmitterArea, CachedAreaTracksContentTransformRemovalAndRowReuse)
     EXPECT_FALSE(areas.GetSurfaceArea(0).has_value());
     registry.Shutdown();
     scene.Shutdown();
+}
+
+namespace
+{
+void VerifyDDGITlasInstanceRow(const Rendering::TlasInstanceData& row,
+                               const Mathematics::Matrix4x4& expected,
+                               uint32_t expectedIndex, uint32_t expectedMask,
+                               uint64_t expectedAddress)
+{
+    for (uint32_t r = 0u; r < 3u; ++r)
+    {
+        for (uint32_t c = 0u; c < 4u; ++c)
+        {
+            EXPECT_NEAR(row.Transform[r * 4u + c],
+                        expected[static_cast<int>(c)][static_cast<int>(r)], 1.0e-5f)
+                << "row=" << r << " col=" << c;
+        }
+    }
+    const Vector3 localPt(1.5f, -2.0f, 3.25f);
+    const Vector3 worldExpected = expected.TransformPoint(localPt);
+    const Vector3 worldFromRow(
+        row.Transform[0] * localPt.x + row.Transform[1] * localPt.y +
+            row.Transform[2] * localPt.z + row.Transform[3],
+        row.Transform[4] * localPt.x + row.Transform[5] * localPt.y +
+            row.Transform[6] * localPt.z + row.Transform[7],
+        row.Transform[8] * localPt.x + row.Transform[9] * localPt.y +
+            row.Transform[10] * localPt.z + row.Transform[11]);
+    EXPECT_NEAR(worldFromRow.x, worldExpected.x, 1.0e-4f);
+    EXPECT_NEAR(worldFromRow.y, worldExpected.y, 1.0e-4f);
+    EXPECT_NEAR(worldFromRow.z, worldExpected.z, 1.0e-4f);
+
+    EXPECT_EQ(row.CustomIndexAndMask & 0x00FFFFFFu, expectedIndex);
+    EXPECT_EQ(row.CustomIndexAndMask >> 24u, expectedMask);
+    EXPECT_EQ(row.SbtOffsetAndFlags,
+              Rendering::kTlasInstanceFlagTriangleFacingCullDisable << 24u);
+    EXPECT_EQ(row.BlasAddress, expectedAddress);
+}
+}  // namespace
+
+// Pins the 3x4 row-major transpose, custom index, visibility mask, flags, and BLAS address
+// emitted by BuildDDGITlasInstanceRows for both static and skinned instances.
+TEST(DDGITlasInstanceRows, BuildsRowMajorTransformsMasksFlagsAndSkinnedRows)
+{
+    auto device = CreateRayQueryDevice(/*enableVulkanValidation=*/true);
+    if (!device)
+        GTEST_SKIP() << "No ray-query device available";
+    if (device->GetAPI() == Rendering::GraphicsAPI::Vulkan && !device->GetValidationStats().Enabled)
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "Vulkan validation layer unavailable";
+    }
+    device->ResetValidationStats();
+
+    Rendering::GPUScene scene(device.get());
+    ASSERT_TRUE(scene.Initialize(32, 32));
+    Rendering::MeshGPURegistry registry;
+    registry.Initialize(device.get());
+    registry.SetGPUScene(&scene);
+
+    const auto meshHandle = registry.RegisterSubmesh({GUID::Generate(), 0u}, MakeEmitterQuad(2.0f, 3.0f), true);
+    ASSERT_TRUE(meshHandle.IsValid());
+    const auto* meshEntry = registry.Find(meshHandle);
+    ASSERT_NE(meshEntry, nullptr);
+    const uint32_t meshIndex = meshEntry->gpuMeshIndex;
+
+    {
+        SceneAccelerationStructureService sceneAS(device.get(), &registry, &scene);
+        const Rendering::TlasSlotHandle channel = sceneAS.AcquireTlasChannel("DDGITlasRowsTest");
+        ASSERT_TRUE(channel.IsValid());
+
+        sceneAS.BeginFrame();
+        std::vector<SceneAccelerationStructureService::PendingBlasBuild> pendingBuilds;
+        std::shared_ptr<SceneAccelerationStructureService::BuildConfirmToken> confirmToken;
+        sceneAS.CollectPendingBuilds(pendingBuilds, confirmToken);
+        ASSERT_EQ(pendingBuilds.size(), 1u);
+        ASSERT_NE(confirmToken, nullptr);
+
+        Rendering::IAccelerationStructureBackend* backend = sceneAS.GetBackend();
+        ASSERT_NE(backend, nullptr);
+        auto cmd = device->CreateCommandList(Rendering::IDevice::QueueType::Graphics);
+        ASSERT_NE(cmd, nullptr);
+        cmd->Begin();
+        backend->RecordPreBuildBarrier(*cmd);
+        for (const auto& build : pendingBuilds)
+            backend->RecordBlasBuild(*cmd, build.Handle, build.Geometry);
+        cmd->End();
+        device->ExecuteCommandLists({cmd.get()});
+        device->WaitForIdle();
+        confirmToken->MarkExecuted();
+
+        sceneAS.BeginFrame();
+        ASSERT_TRUE(sceneAS.IsBlasReady(meshIndex));
+        const uint64_t staticBlasAddress = sceneAS.GetBlasAddress(meshIndex);
+        ASSERT_NE(staticBlasAddress, 0u);
+
+        const Mathematics::Matrix4x4 staticTransform =
+            Mathematics::MakeTranslation(Vector3(10.0f, -4.5f, 7.25f)) *
+            Mathematics::MakeRotationY(0.7f) *
+            Mathematics::MakeRotationX(-0.4f) *
+            Mathematics::MakeScale(Vector3(2.0f, 3.0f, 0.5f));
+
+        const Mathematics::Matrix4x4 skinnedTransform =
+            Mathematics::MakeTranslation(Vector3(-3.0f, 6.0f, 1.5f)) *
+            Mathematics::MakeRotationZ(1.1f) *
+            Mathematics::MakeRotationY(-0.5f);
+
+        std::vector<Rendering::GPUInstance> instances(3u);
+        instances[0].transform = staticTransform;
+        instances[0].meshIndex = meshIndex;
+        instances[0].boundingRadius = 4.0f;
+        instances[0].flags = Rendering::kInstanceFlagCastsShadows;
+
+        instances[1].transform = Mathematics::Matrix4x4::Identity();
+        instances[1].meshIndex = meshIndex;
+        instances[1].boundingRadius = 2.0f;
+        instances[1].flags = Rendering::kInstanceFlagShadowsOnly;
+
+        instances[2].transform = skinnedTransform;
+        instances[2].meshIndex = meshIndex;
+        instances[2].boundingRadius = 2.5f;
+        instances[2].skinPaletteOffset = 8u;
+        instances[2].flags = Rendering::kInstanceFlagTransmissive;
+
+        constexpr uint64_t kSkinnedBlasAddress = 0x123456789ABCDEF0ull;
+        const std::array<DDGISkinnedGeometry::SkinnedTlasRow, 2> skinnedRows{{
+            DDGISkinnedGeometry::SkinnedTlasRow{2u, kSkinnedBlasAddress},
+            DDGISkinnedGeometry::SkinnedTlasRow{99u, 0xDEADBEEFull},
+        }};
+
+        std::vector<Rendering::TlasInstanceData> rows;
+        BuildDDGITlasInstanceRows(instances, sceneAS, skinnedRows, rows);
+        ASSERT_EQ(rows.size(), 2u);
+
+        VerifyDDGITlasInstanceRow(rows[0], staticTransform, 0u, kGITraceMaskStatic, staticBlasAddress);
+        VerifyDDGITlasInstanceRow(rows[1], skinnedTransform, 2u, kGITraceMaskGlass, kSkinnedBlasAddress);
+
+        sceneAS.ReleaseTlasChannel(channel);
+    }
+
+    registry.Shutdown();
+    scene.Shutdown();
+    if (device->GetAPI() == Rendering::GraphicsAPI::Vulkan)
+    {
+        ASSERT_TRUE(device->GetValidationStats().Enabled);
+        EXPECT_EQ(device->GetValidationStats().ErrorCount, 0u);
+    }
+    device->Shutdown();
 }

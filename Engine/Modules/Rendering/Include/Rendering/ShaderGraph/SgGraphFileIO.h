@@ -19,12 +19,16 @@ SgGraphFile LoadGraphFile(const std::filesystem::path& path);
 /** The complete file text for `doc` + `body`: the `@sg-*` tag block followed by
     the GLSL body. SaveGraphFile is this plus a write-if-changed. */
 std::string SerializeGraphFileText(const SgGraphDocument& doc, const std::string& body);
-bool SaveGraphFile(const std::filesystem::path& path, const SgGraphDocument& doc, const std::string& body);
+bool SaveGraphFile(const std::filesystem::path& path, const SgGraphDocument& doc, const std::string& body,
+                   std::string* reason = nullptr);
 /** Writes `text` only when it differs from what is already on disk. Rewriting
     identical bytes re-arms the shader-edit file watcher, whose recompile
     rewrites the file again — a self-sustaining loop on an idle editor. A write that
-    happens announces itself (NotifyShaderSourcesChanged). */
-bool WriteGraphFileTextIfChanged(const std::filesystem::path& path, const std::string& text);
+    happens announces itself (NotifyShaderSourcesChanged). A new file takes the place of
+    the old one, so a write that fails keeps the old file whole; false then, and `reason` (when
+    not null) gets the reason of FileSystem::ReplaceFileContents. */
+bool WriteGraphFileTextIfChanged(const std::filesystem::path& path, const std::string& text,
+                                 std::string* reason = nullptr);
 bool SaveCompiledGraphFile(const std::filesystem::path& path, const SgGraphDocument& doc,
                              const SgNodeLibraryIndex& library);
 

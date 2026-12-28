@@ -2,6 +2,9 @@
 #include "SceneView/SceneViewController.h"
 
 #include "Editor/Settings/SceneViewSettings.h"
+#include "Editor/Shortcuts/EditorShortcuts.h"
+#include "Input/KeyCodes.h"
+#include "Platform/KeyStroke.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/ScenePostFxMenu.h"
 #include "UI/ContextMenuLabels.h"
@@ -51,6 +54,7 @@ SceneViewToolbar::SceneViewToolbar()
 {
     // Default class so panel styles can target it even if layout forgets.
     AddClass("sceneview-toolbar");
+    m_KeyboardLayoutChanged = Platform::KeyboardLayoutChanged().Subscribe([this] { UpdatePickModeTooltip(); });
 }
 
 void SceneViewToolbar::SetSceneController(SceneViewController* controller)
@@ -138,6 +142,13 @@ void SceneViewToolbar::UpdateView2DButtonState()
         else
             btn->RemoveClass("icon-active");
     }
+}
+
+void SceneViewToolbar::UpdatePickModeTooltip()
+{
+    if (Button* btn = HeldButton(m_PickModeButton, "PickModeToggle"_sid))
+        btn->SetTooltip("Pick Mode (" + Editor::FormatShortcutBinding(Input::kKeyCode_T, 0) +
+                        ") — active: select exact entity; inactive: select model root");
 }
 
 void SceneViewToolbar::UpdatePickModeButtonState()
@@ -601,7 +612,7 @@ void SceneViewToolbar::WireControls()
     // cursor), inactive = root pick (select the model-instance root).
     if (auto* btn = AcquireUnwiredButton("PickModeToggle"))
     {
-        btn->SetTooltip("Pick Mode (T) — active: select exact entity; inactive: select model root");
+        UpdatePickModeTooltip();
         UpdatePickModeButtonState();
         btn->RegisterEventHandler(kEventButtonClick, [this](UIEvent&) {
             auto& settings = Editor::SceneViewSettings::Get();

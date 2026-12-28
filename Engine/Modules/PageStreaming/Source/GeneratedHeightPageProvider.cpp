@@ -318,8 +318,9 @@ bool GeneratedHeightPageProvider::FillPage(const PageAddress& address, std::span
             }
             continue;
         }
-        for (uint32 i = 0; i < kPageStrideSamples; ++i)
-            out[i] = Terrain::SampleWorldSpaceNoise(m_NoiseFrame, {rowWorldX[i], worldZ}, minResolvedCell);
+        if (!Terrain::SampleWorldSpaceNoiseRow(m_NoiseFrame, rowWorldX, worldZ, minResolvedCell,
+                                               std::span<float32>(out, kPageStrideSamples)))
+            return false;
     }
     return true;
 }

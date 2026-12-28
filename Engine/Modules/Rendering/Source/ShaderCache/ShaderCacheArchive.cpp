@@ -3,9 +3,11 @@
 
 #include "FileSystem/Content/ContentArchiveWriter.h"
 #include "FileSystem/Content/ContentSources.h"
+#include "FileSystem/FileReadQueue.h"
 #include "FileSystem/FileSystem.h"
 #include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
+#include "Types/ByteBuffer.h"
 #include "Types/PathUtils.h"
 
 #include <algorithm>
@@ -130,9 +132,12 @@ bool ReadShaderCacheFile(const std::filesystem::path& file, std::vector<std::uin
     // A file outside the content (the run's writable root) is read from the disk; a missing file is a cache miss
     // and stays quiet; a file that does not read is a damaged install.
     std::string error;
-    switch (FileSystem::MountedContent().ReadFile(file, out, error))
+    ByteBuffer bytes;
+    FileSystem::FileFacts facts;
+    switch (FileSystem::MountedContent().ReadRange(file, 0, FileSystem::FileRead::kToEnd, bytes, facts, error))
     {
     case FileSystem::ContentSources::Read::Done:
+        out.assign(bytes.Data(), bytes.Data() + bytes.Size());
         return true;
     case FileSystem::ContentSources::Read::Missing:
         return false;

@@ -15,6 +15,7 @@
 #include "SceneView/SceneViewport/SceneViewportRegistry.h"
 #include "Scene/SceneThumbnailCapture.h"
 #include "SceneView/SceneViewController.h"
+#include "Types/StringId.h"
 #include "UI/Layout/ElementOverrideHelpers.h"
 #include "UI/StyleProperties.h"
 #include "UI/UIElement.h"
@@ -92,7 +93,7 @@ UIElement* FindHdrTestPatternOverlay(UIElement* viewport)
         return nullptr;
     for (const auto& child : viewport->GetChildren())
     {
-        if (child && child->HasClass("scene-view-hdr-test-pattern-overlay"))
+        if (child && child->HasClass("scene-view-hdr-test-pattern-overlay"_sid))
             return child.get();
     }
     return nullptr;
@@ -251,7 +252,7 @@ bool SceneViewRenderCoordinator::TryResolveRenderableViewportSize(const UIManage
     outH = 1;
     if (!viewport)
         return false;
-    if (viewport->HasClass("hidden") || viewport->HasClass("quad-collapsed"))
+    if (viewport->HasClass("hidden"_sid) || viewport->HasClass("quad-collapsed"_sid))
         return false;
 
     const float vpW = viewport->GetLayoutWidth();
@@ -445,8 +446,7 @@ void PublishControllerImageRG(SceneViewRenderCoordinator::EditorWindowContext* c
     }
     else
     {
-        // RECORDED REGRESSION, landing 4 (2026-08-05): this
-        // arm reaches the screen with NO dither owner on a
+        // This arm reaches the screen with NO dither owner on a
         // hardware-sRGB swapchain. The finalize above cannot
         // run here (it writes a frame transient with no
         // physical handle until Execute, while this arm binds

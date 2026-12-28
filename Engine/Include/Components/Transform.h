@@ -250,7 +250,7 @@ static_assert(sizeof(Transform) == 64);
 
 // World-space transform derived from local Transform + Parent by
 // TransformHierarchySystem. Its Position and Basis have Transform's layout;
-// Version takes the padding.
+// Version takes the padding. StepPoseBlendSystem draws an entity that a step moves.
 //
 // CANONICAL WRITER: TransformHierarchySystem. Other systems should mutate
 // the local Components::Transform and let the hierarchy propagate. This is
@@ -259,7 +259,7 @@ static_assert(sizeof(Transform) == 64);
 //
 // DIRECT WRITERS (rare; today: PhysicsWritebackSystem,
 // CharacterControllerWritebackSystem, NavigationPoseBlendSystem,
-// GamepadCameraControllerSystem, editor tools) must call
+// StepPoseBlendSystem, GamepadCameraControllerSystem, editor tools) must call
 // Components::BumpWorldTransform(world, entity, wt)
 // (Components/TransformDirtyFeed.h) after mutating the pose bytes — it bumps
 // Version AND emits the entity into the world's dirty feed in one step, so
@@ -352,13 +352,31 @@ inline void ComposeWorldPose(const WorldTransform& parent, const Transform& loca
         q.Z + Math::MulAdd(float64(a[8]), p.Z, Math::MulAdd(float64(a[5]), p.Y, float64(a[2]) * p.X))};
 }
 
-// The local position that ComposeWorldPose puts at `world` under `parent`, in double: the inverse basis
-// times the offset from the parent. A parent basis with a zero determinant gives the offset itself.
+/// Largest dimensionless normalized volume |det(Basis)| / (|c0| * |c1| * |c2|) treated as singular by
+/// LocalPositionUnder and LocalTransformUnder (unitless ratio in [0, 1]).
+inline constexpr float64 kMaxSingularBasisVolumeRatio = 1.0e-6;
+
+/// True when `basis` has finite nonzero column lengths and a normalized volume above `kMaxSingularBasisVolumeRatio`.
+inline bool IsInvertibleParentBasis(const glm::dmat3& basis) noexcept
+{
+    const float64 columnVolume = glm::length(basis[0]) * glm::length(basis[1]) * glm::length(basis[2]);
+    const float64 determinant = glm::determinant(basis);
+    return std::isfinite(columnVolume) && columnVolume > 0.0 &&
+           std::isfinite(determinant) &&
+           std::abs(determinant) > kMaxSingularBasisVolumeRatio * columnVolume;
+}
+
+/// The local position that ComposeWorldPose puts at `world` under `parent`, in double: the inverse basis
+/// times the offset from the parent. A singular or non-finite basis returns the unscaled offset from `parent`.
 inline Mathematics::WorldPosition LocalPositionUnder(const WorldTransform& parent, const Mathematics::WorldPosition& world)
 {
     const glm::dvec3 offset(world.X - parent.Position.X, world.Y - parent.Position.Y, world.Z - parent.Position.Z);
     const glm::dmat3 basis(parent.Basis.GetGLM());
-    const glm::dvec3 local = glm::determinant(basis) == 0.0 ? offset : glm::inverse(basis) * offset;
+    if (!IsInvertibleParentBasis(basis))
+        return Mathematics::WorldPosition{offset.x, offset.y, offset.z};
+    const glm::dvec3 local = glm::inverse(basis) * offset;
+    if (!std::isfinite(local.x) || !std::isfinite(local.y) || !std::isfinite(local.z))
+        return Mathematics::WorldPosition{offset.x, offset.y, offset.z};
     return Mathematics::WorldPosition{local.x, local.y, local.z};
 }
 

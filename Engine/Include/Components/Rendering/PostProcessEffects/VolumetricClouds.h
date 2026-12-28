@@ -20,6 +20,7 @@ enum class VolumetricCloudsPreset : int32 {
     Thunderhead,
     CirrusVeil,
     BrokenCeiling,
+    CumulusField,
 };
 
 struct VolumetricClouds {
@@ -61,8 +62,21 @@ struct VolumetricClouds {
     float32 DarknessThreshold{0.2f};
     float32 ForwardScattering{0.83f};
     float32 BackScattering{0.3f};
-    float32 BaseBrightness{0.8f};
+    float32 BaseBrightness{0.4f};
     float32 PhaseFactor{0.15f};
+    // Light that scattered more than once reaches the thick parts, in place of DarknessThreshold's floor; 0 = single
+    // scattering with that floor.
+    float32 MultipleScattering{1.0f};
+    // The sky's and the ground's light on the cloud, from the view's image-based light; 0 = the sun alone.
+    float32 SkyLighting{1.0f};
+
+    // Shadows on the world, from the main directional light where it casts shadows
+    bool CastShadows{false};
+    // How much of the sun's light the clouds take from the world: 1 = all that they hold back.
+    float32 ShadowStrength{1.0f};
+    // How far from the viewer the clouds' shadows reach, in meters. One map of fixed size covers it, so a shorter
+    // distance gives finer shadows.
+    float32 ShadowDistance{4000.0f};
 
     // Animation
     float32 TimeScale{1.0f};

@@ -63,7 +63,8 @@ uint64 NavigationTileContentHash(const NavigationTriangles& lattice, const Navig
 // every tile serves until its new one lands. With baked data (UseBakedTiles), a tile the data holds is not built:
 // its job hashes the tile's content and the data's bytes go into the mesh, stale when the hash
 // differs from the one they were baked with. Given the mesh's current tiles (SkipUnchangedTiles),
-// a tile whose content hash equals the one its current tile was built with is not built again.
+// a tile whose content hash equals the one its current tile was built with is not built again, and a
+// tile of the baked data that the mesh holds already is only hashed.
 //
 // Threading: the main thread snapshots each tile's terrain lattice. Each job owns its snapshot and its result and
 // reads shared immutable geometry; a bake destroyed with jobs in flight abandons them, and its geometry job stops
@@ -123,6 +124,8 @@ class NavigationMeshBake
     uint32 GetBuiltTileCount() const { return m_BuiltTiles; }
     // Loaded tiles whose content changed since they were baked, in the order they were applied.
     const std::vector<Pathfinding::NavTileKey>& GetStaleTiles() const { return m_StaleTiles; }
+    // Tiles left out because the mesh's tile was built from the same content (SkipUnchangedTiles).
+    const std::vector<Pathfinding::NavTileKey>& GetUnchangedTiles() const { return m_UnchangedTiles; }
 
   private:
     struct TileJob;
@@ -143,6 +146,7 @@ class NavigationMeshBake
     uint32 m_BuiltTiles = 0;
     std::vector<std::shared_ptr<TileJob>> m_InFlight;
     std::vector<Pathfinding::NavTileKey> m_StaleTiles;
+    std::vector<Pathfinding::NavTileKey> m_UnchangedTiles;
     // The baked data and its tiles by key; the tiles point into the data, which this keeps alive.
     std::shared_ptr<const Pathfinding::NavSurfaceData> m_BakedData;
     FlatMap<Pathfinding::NavTileKey, const Pathfinding::NavSurfaceTile*, Pathfinding::NavTileKeyLess> m_BakedTiles;

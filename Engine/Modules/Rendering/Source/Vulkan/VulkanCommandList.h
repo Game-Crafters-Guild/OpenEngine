@@ -7,6 +7,8 @@
 
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Handle.h"
+#include "Types/InlineVector.h"
+#include "Types/Types.h"
 #include <vulkan/vulkan.h>
 #include <array>
 #include <span>
@@ -58,36 +60,32 @@ namespace Rendering {
         // Access the underlying VkCommandBuffer (for submit/tracking).
         VkCommandBuffer GetVkCommandBuffer() const { return m_CommandBuffer; }
 
+        // True when the list recorded the layout of a texture: a copy, a clear or an image barrier. Each part of a
+        // texture upload does, also a part that only makes the last transition.
+        bool RecordedTextureLayouts() const { return !m_SubresourceLayouts.empty(); }
+
         // Per-thread pool ownership for thread-safe command buffer recycling.
         void SetThreadPoolOwner(void* owner) { m_ThreadPoolOwner = owner; }
         void* GetThreadPoolOwner() const { return m_ThreadPoolOwner; }
 
-        // Secondary command buffer support for parallel recording.
-        // Describes the rendering state inherited from the primary command buffer.
-        struct SecondaryInheritance
+        // Records compaction batch ids encoded into this command list.
+        void AddCompactionRecordBatch(uint64_t batchId)
         {
-            uint32_t colorAttachmentCount = 0;
-            VkFormat colorFormats[8] = {};
-            VkFormat depthFormat = VK_FORMAT_UNDEFINED;
-            VkFormat stencilFormat = VK_FORMAT_UNDEFINED;
-            VkSampleCountFlagBits sampleCount = VK_SAMPLE_COUNT_1_BIT;
-            uint32_t viewMask = 0;
-            // The inherited render pass declares depth read-only, so this
-            // secondary must force vkCmdSetDepthWriteEnable(VK_FALSE) — nothing
-            // on the primary sets it for a pass filled by secondaries.
-            bool depthReadOnly = false;
-        };
-
-        // Begin as a secondary command buffer that will be executed inside a
-        // dynamic rendering scope on a primary command buffer.
-        void BeginSecondary(const SecondaryInheritance& inheritance);
-
-        bool IsSecondary() const { return m_IsSecondary; }
-
-        // Execute secondary command buffers from this primary command buffer.
-        // Must be called inside a BeginRenderPass/EndRenderPass scope that was
-        // opened with useSecondaryCommandBuffers = true.
-        void ExecuteSecondaryCommandBuffers(const VkCommandBuffer* secondaries, uint32_t count);
+            if (batchId == 0u)
+                return;
+            for (uint64_t existing : m_CompactionRecordBatches)
+                if (existing == batchId)
+                    return;
+            m_CompactionRecordBatches.PushBack(batchId);
+        }
+        uint64_t GetPrimaryCompactionRecordBatch() const
+        {
+            return m_CompactionRecordBatches.Empty() ? 0u : m_CompactionRecordBatches[0];
+        }
+        std::span<const uint64_t> GetCompactionRecordBatches() const
+        {
+            return {m_CompactionRecordBatches.begin(), m_CompactionRecordBatches.Size()};
+        }
 
         // VK_ATTACHMENT_STORE_OP_NONE preserves an attachment's contents only for
         // as long as nothing writes it during the render pass; a write voids the
@@ -147,10 +145,6 @@ namespace Rendering {
         void BeginRenderPass(const RenderPassDesc& desc) override;
         void EndRenderPass() override;
 
-        // Abstract secondary CB interface (Phase 4)
-        void BeginSecondary(const SecondaryBeginInfo& info) override;
-        void ExecuteSecondary(CommandList* const* secondaries, uint32_t count) override;
-
         // Viewport and scissor
         void SetViewport(float x, float y, float width, float height) override;
         void SetScissor(uint32_t x, uint32_t y, uint32_t width, uint32_t height) override;
@@ -203,6 +197,7 @@ namespace Rendering {
         void BarrierBatch(const std::vector<ResourceBarrier>& barriers) override;
 
         void RecordStateAfterBarriers(const std::vector<ResourceBarrier>& barriers) override;
+        void InheritLayoutRecord(const CommandList& previous) override;
 
         // Debug events
         void BeginEvent(const char* name) override;
@@ -262,6 +257,10 @@ namespace Rendering {
         // that the batch fits; else each kind takes room for the whole batch in `scratch`.
         void RecordBarrierBatch(std::span<const ResourceBarrier> barriers, Memory::ScratchScope* scratch);
 
+        // Sets the offset of every descriptor-buffer set in m_BoundDescriptorBufferSets, both bind points,
+        // in bind order. Called after a bind of the buffer array, which makes all earlier offsets invalid.
+        void SetBoundDescriptorBufferOffsetsAgain(PFN_vkCmdSetDescriptorBufferOffsetsEXT setOffsets);
+
         VulkanDevice* m_Device;
         VkCommandBuffer m_CommandBuffer = VK_NULL_HANDLE;
         IDevice::QueueType m_QueueType = IDevice::QueueType::Graphics;
@@ -271,7 +270,6 @@ namespace Rendering {
         // A mismatch means a device rebuild freed that pool; the buffer + owner are
         // dead and must not be reset or recycled.
         uint32_t m_PoolGeneration = 0;
-        bool m_IsSecondary = false; // true if this is a secondary command buffer
 
         // Per-CB layout journal (mip,layer), cleared every Begin(). Serves
         // NON-graph surfaces only: oldLayout recovery for barriers recorded
@@ -279,11 +277,19 @@ namespace Rendering {
         // render-pass attachment fallbacks) that interleave with graph work on
         // this CB. Graph-owned barriers never read it — their oldLayout is the
         // RG's compiled stateBefore (ResourceBarrier::rgAuthoritativeLayout).
-        // Key: (textureId << 32) | (mip << 8) | layer
-        std::unordered_map<uint64_t, VkImageLayout> m_SubresourceLayouts;
-        static inline uint64_t MakeSubKey(Handle h, uint32_t mip, uint32_t layer) {
-            return (static_cast<uint64_t>(h.id) << 32) | (static_cast<uint64_t>(mip & 0xFF) << 8) | static_cast<uint64_t>(layer & 0xFF);
+        // Key holds the low 32 bits of the 64-bit texture handle (slot index without the 8-bit generation),
+        // an 8-bit mip level, and a 24-bit array layer: (id << 32) | ((mip & 0xFF) << 24) | (layer & 0xFFFFFF).
+        FastHashMap<uint64_t, VkImageLayout> m_SubresourceLayouts;
+        static constexpr uint64_t MakeSubKey(Handle handle, uint32_t mip, uint32_t layer) noexcept
+        {
+            return (static_cast<uint64_t>(handle.id) << 32) |
+                   (static_cast<uint64_t>(mip & 0xFFu) << 24) |
+                   (static_cast<uint64_t>(layer) & 0xFFFFFFu);
         }
+        VkImageLayout LookupSubresourceLayout(Handle handle, uint32_t mip, uint32_t layer,
+                                              VkImageLayout fallback) const;
+        void SeedSubresourceLayoutRange(Handle handle, uint32_t baseMip, uint32_t baseLayer,
+                                        uint32_t layerCount, VkImageLayout layout);
 
         // State tracking
         bool m_IsRecording = false;
@@ -292,10 +298,12 @@ namespace Rendering {
         VkPipelineBindPoint m_CurrentBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
         VkPipelineLayout m_CurrentPipelineLayout = VK_NULL_HANDLE;
         // Warn-once latches, so a broken pass reports itself without flooding the log
-        // every frame: the first for a dispatch with nothing bound, the second for a
-        // SetPipeline whose handle no longer resolves to a VkPipeline.
+        // every frame: one for a dispatch with nothing bound, and one for each of
+        // SetPipeline, SetVertexBuffer and SetIndexBuffer with a handle that does not resolve.
         bool m_WarnedNoComputePipeline = false;
         bool m_WarnedNullPipelineBind = false;
+        bool m_WarnedNullVertexBufferBind = false;
+        bool m_WarnedNullIndexBufferBind = false;
         bool m_DynamicRenderingActive = false;
         bool m_DynamicRenderingBegun = false;
         bool m_DepthReadOnly = false; // Current render pass depth read-only state
@@ -309,17 +317,24 @@ namespace Rendering {
 
         // Cache bound descriptor sets so we can safely rebind after pipeline switches
         std::array<VkDescriptorSet, 8> m_BoundDescriptorSets{}; // sets 0..7
-        std::array<PipelineHandle, 8> m_BoundSetPipelines{};    // pipeline used when binding each set
-        // Descriptor buffers bound to this command buffer, in bind order. Usually
-        // one (the pool's single backing buffer, shared by the persistent and every
-        // per-frame region), so a single bind per command buffer. The pool spills to
-        // a SEPARATE VkBuffer when one of those regions overflows;
-        // a draw whose sets span the primary buffer and a spill block must reference
-        // each set's own buffer index (vkCmdSetDescriptorBufferOffsetsEXT). This list
-        // is append-only within a command buffer so an earlier set's already-recorded
-        // buffer index (and thus its offset) stays valid after a later set forces a
-        // re-bind. Cleared in Begin() and on a legacy-pool bind (which invalidates the
-        // descriptor-buffer bindings).
+        // Descriptor-buffer sets bound at each bind point ([0] graphics, [1] compute); a null Layout means
+        // no set at that number. BindDescriptorSet sets their offsets again after a bind of the buffer
+        // array. Cleared together with m_BoundDescriptorBuffers, whose indices it holds.
+        struct BoundDescriptorBufferSet
+        {
+            VkPipelineLayout Layout = VK_NULL_HANDLE;
+            uint32_t BufferIndex = 0;
+            VkDeviceSize Offset = 0;
+            uint64_t BindOrder = 0; // replay order: keeps the disturb rules of the original binds
+        };
+        static constexpr size_t kDescriptorBufferBindPoints = 2;
+        static constexpr size_t kDescriptorBufferSets = 8;
+        std::array<std::array<BoundDescriptorBufferSet, kDescriptorBufferSets>, kDescriptorBufferBindPoints>
+            m_BoundDescriptorBufferSets{};
+        uint64_t m_DescriptorBufferBindOrder = 0;
+        // Descriptor buffers bound to this command buffer: usually the pool's one buffer, plus one per spill
+        // block. Append-only, so a set's buffer index stays correct after a spill block forces a bind of
+        // the array. Cleared in Begin() and on a legacy-pool bind.
         struct BoundDescriptorBuffer
         {
             VkBuffer Buffer = VK_NULL_HANDLE;
@@ -327,6 +342,9 @@ namespace Rendering {
         };
         std::vector<BoundDescriptorBuffer> m_BoundDescriptorBuffers;
         uint32_t m_BoundDescriptorSetCount = 0; // contiguous from set 0
+        // The binds recorded since Begin. End adds them to the device's counters.
+        IDevice::DebugBindCounters m_BindCounts;
+        void CountDescriptorBind(VkPipelineBindPoint bindPoint, uint32_t set);
         // Track last pipeline layouts per bind point to avoid unnecessary descriptor invalidations
         VkPipelineLayout m_LastGraphicsLayout = VK_NULL_HANDLE;
         VkPipelineLayout m_LastComputeLayout = VK_NULL_HANDLE;
@@ -377,24 +395,14 @@ namespace Rendering {
         };
         struct AttachmentViewKeyHasher
         {
-            size_t operator()(const AttachmentViewKey& k) const noexcept
-            {
-                uint64_t h = 1469598103934665603ull;
-                auto mix = [&](uint64_t x) { h ^= x; h *= 1099511628211ull; };
-                mix(k.Texture);
-                mix((static_cast<uint64_t>(k.FormatOverride) << 32) | k.Packed);
-                mix((static_cast<uint64_t>(k.BaseMip) << 32) | k.LevelCount);
-                mix((static_cast<uint64_t>(k.BaseLayer) << 32) | k.LayerCount);
-                return static_cast<size_t>(h);
-            }
+            size_t operator()(const AttachmentViewKey& key) const noexcept;
         };
         struct AttachmentViewEntry
         {
             TextureViewHandle View{};
             VkImage Image = VK_NULL_HANDLE; // image the view was created on (hit revalidation)
         };
-        std::unordered_map<AttachmentViewKey, AttachmentViewEntry, AttachmentViewKeyHasher>
-            m_AttachmentViewCache;
+        FastHashMap<AttachmentViewKey, AttachmentViewEntry, AttachmentViewKeyHasher> m_AttachmentViewCache;
 
         TextureViewHandle GetOrCreateAttachmentView(TextureHandle texture, const TextureViewDesc& desc);
         // destroyAll = destructor teardown; otherwise drops only entries whose
@@ -403,6 +411,7 @@ namespace Rendering {
 
         // Last debug marker/pass name (for diagnostics)
         std::string m_LastMarkerName;
+        InlineVector<uint64_t, 2> m_CompactionRecordBatches;
 
         // True iff a compute pipeline is currently bound. Dispatching without one is
         // undefined behaviour in Vulkan, and SetPipeline skips the bind whenever it

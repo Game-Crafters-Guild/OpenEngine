@@ -15,7 +15,10 @@
 #include "ECS/World.h"
 #include "Engine/Rendering/RenderOrigin.h"
 #include "Mathematics/Geometry.h"
+#include "Mathematics/Vector2.h"
 #include "Mathematics/VectorOps.h"
+#include "Rendering/Common/Frustum.h"
+#include "SceneView/Gizmos/GizmoUnitCircle.h"
 
 namespace GameEngine {
 namespace Editor {
@@ -23,14 +26,14 @@ namespace SceneTools {
 
 namespace
     {
-        // One view's groups for the current frame, and the cleared vertex streams of the groups
-        // before the last reset. A new group takes a retired stream with its capacity, so a frame
-        // that draws what the frame before drew allocates nothing.
+        // One view's groups for the current frame, and the groups before the last reset with cleared
+        // streams. A new group takes a retired one with its streams' capacity, so a frame that draws
+        // what the frame before drew allocates nothing.
         template <class Group>
         struct ViewGroups
         {
             std::vector<Group> Groups;
-            std::vector<std::vector<float>> RetiredStreams;
+            std::vector<Group> RetiredGroups;
         };
         using GroupVec = ViewGroups<GizmoLineGroup>;
         // The Scene View records and packs a view's groups in SceneViewController::DeclareOverlaysRG
@@ -41,29 +44,42 @@ namespace
         using TriangleGroupVec = ViewGroups<GizmoTriangleGroup>;
         static thread_local std::unordered_map<Rendering::ViewId, TriangleGroupVec> g_TriangleGroups;
 
-        static constexpr float kPi              = GameEngine::Mathematics::Pi;
+        // A shape group stays in its view with its instances cleared: the shapes are few and static.
+        static thread_local std::unordered_map<Rendering::ViewId, std::vector<GizmoShapeGroup>> g_ShapeGroups;
 
+        using GameEngine::Mathematics::Vector2;
         using GameEngine::Mathematics::Vector3;
 
-        // A retired vertex stream for a new group: empty, with the capacity it had.
-        std::vector<float> TakeRetiredStream(std::vector<std::vector<float>>& retired)
+        void ClearStreams(GizmoLineGroup& group) { group.vertices.clear(); }
+
+        void ClearStreams(GizmoTriangleGroup& group)
         {
-            if (retired.empty())
-                return {};
-            std::vector<float> stream = std::move(retired.back());
-            retired.pop_back();
-            return stream;
+            group.vertices.clear();
+            group.ThickLines.clear();
+            group.Cubes.clear();
+            group.Spheres.clear();
         }
 
-        // Clears the view's groups and retires their streams in reverse, so the n-th group of
-        // the next frame takes the stream of the n-th group of this frame.
+        // Adds an empty group to the view, with the streams of a retired group when there is one.
+        template <class Group>
+        Group& AddGroup(ViewGroups<Group>& view)
+        {
+            if (view.RetiredGroups.empty())
+                return view.Groups.emplace_back();
+            view.Groups.push_back(std::move(view.RetiredGroups.back()));
+            view.RetiredGroups.pop_back();
+            return view.Groups.back();
+        }
+
+        // Clears the view's groups and retires them in reverse, so the n-th group of the next frame
+        // takes the streams of the n-th group of this frame.
         template <class Group>
         void RetireGroups(ViewGroups<Group>& view)
         {
             for (auto it = view.Groups.rbegin(); it != view.Groups.rend(); ++it)
             {
-                it->vertices.clear();
-                view.RetiredStreams.push_back(std::move(it->vertices));
+                ClearStreams(*it);
+                view.RetiredGroups.push_back(std::move(*it));
             }
             view.Groups.clear();
         }
@@ -84,13 +100,11 @@ namespace
             }
         }
 
-	        GizmoLineGroup newGroup;
+	        GizmoLineGroup& newGroup = AddGroup(view);
 	        newGroup.color = color;
 	        newGroup.thickness = thickness;
 	        newGroup.depthMode = depthMode;
-	        newGroup.vertices = TakeRetiredStream(view.RetiredStreams);
-	        view.Groups.push_back(std::move(newGroup));
-	        return view.Groups.back();
+	        return newGroup;
     }
 
 		    static GizmoTriangleGroup& GetOrCreateTriangleGroup(Rendering::ViewId viewId,
@@ -109,13 +123,44 @@ namespace
 		            }
 		        }
 
-		        GizmoTriangleGroup newGroup;
+		        GizmoTriangleGroup& newGroup = AddGroup(view);
 		        newGroup.color = color;
 		        newGroup.layer = layer;
 		        newGroup.depthMode = depthMode;
-		        newGroup.vertices = TakeRetiredStream(view.RetiredStreams);
-		        view.Groups.push_back(std::move(newGroup));
-		        return view.Groups.back();
+		        return newGroup;
+		    }
+
+		    static GizmoShapeGroup& GetOrCreateShapeGroup(std::vector<GizmoShapeGroup>& groups,
+		                                                  const GizmoLineShape& shape,
+		                                                  GizmoDepthMode depthMode)
+		    {
+		        for (GizmoShapeGroup& group : groups)
+		        {
+		            if (group.Shape == &shape && group.DepthMode == depthMode)
+		                return group;
+		        }
+		        const auto after = std::upper_bound(groups.begin(), groups.end(), shape.GetLayer(),
+		                                            [](std::int32_t layer, const GizmoShapeGroup& group)
+		                                            { return layer < group.Shape->GetLayer(); });
+		        return *groups.insert(after, GizmoShapeGroup{.Shape = &shape, .DepthMode = depthMode});
+		    }
+
+		    // False when the box `bounds` of a shape, placed by `center` and the three axes, is outside a view plane.
+		    bool IsShapeInView(std::span<const Mathematics::Vector4> planes, const Mathematics::BoundingBox& bounds,
+		                       const Vector3& center, const Vector3& axisX, const Vector3& axisY, const Vector3& axisZ)
+		    {
+		        const Vector3 middle =
+		            center + axisX * bounds.center.x + axisY * bounds.center.y + axisZ * bounds.center.z;
+		        for (const Mathematics::Vector4& plane : planes)
+		        {
+		            const Vector3 normal(plane.x, plane.y, plane.z);
+		            const float reach = std::fabs(Vector3::Dot(normal, axisX)) * bounds.halfExtents.x +
+		                                std::fabs(Vector3::Dot(normal, axisY)) * bounds.halfExtents.y +
+		                                std::fabs(Vector3::Dot(normal, axisZ)) * bounds.halfExtents.z;
+		            if (Vector3::Dot(normal, middle) + plane.w < -reach)
+		                return false;
+		        }
+		        return true;
 		    }
 
         // Append positions to a group's packed xyz vertex stream. No explicit
@@ -224,6 +269,18 @@ void ResetGizmoLineGroups(Rendering::ViewId viewId)
     {
         RetireGroups(it->second);
     }
+    const auto shapes = g_ShapeGroups.find(viewId);
+    if (shapes != g_ShapeGroups.end())
+    {
+        for (GizmoShapeGroup& group : shapes->second)
+            group.Instances.clear();
+    }
+}
+
+const std::vector<GizmoShapeGroup>* GetGizmoShapeGroups(Rendering::ViewId viewId)
+{
+    const auto it = g_ShapeGroups.find(viewId);
+    return it == g_ShapeGroups.end() ? nullptr : &it->second;
 }
 
 const std::vector<GizmoLineGroup>* GetGizmoLineGroups(Rendering::ViewId viewId)
@@ -259,6 +316,7 @@ const std::vector<GizmoLineGroup>* GetGizmoLineGroups(Rendering::ViewId viewId)
 		{
 		    g_LineGroups.erase(viewId);
 		    g_TriangleGroups.erase(viewId);
+		    g_ShapeGroups.erase(viewId);
 		}
 
 		bool ProjectRayOntoLine(const GizmoRay& ray,
@@ -315,6 +373,31 @@ GizmoRenderContext::GizmoRenderContext(Rendering::ViewId viewId,
         m_CameraUp = *cameraUp;
         m_HasCameraUp = true;
     }
+    Rendering::ExtractFrustumPlanes(m_Camera.viewProjRel, m_ViewPlanes.data());
+}
+
+bool GizmoRenderContext::IsInView(const GizmoPoint& center, float radius) const
+{
+    return !Rendering::SphereOutsidePlanes(center.FromRenderOrigin(), radius, m_ViewPlanes);
+}
+
+bool GizmoRenderContext::IsInView(const GizmoPoint& base, const Mathematics::AABB& box) const
+{
+    const Vector3& origin = base.FromRenderOrigin();
+    return !box.IsEmpty() && Rendering::TestAabbFrustum(origin + box.min, origin + box.max, m_ViewPlanes.data());
+}
+
+bool GizmoRenderContext::IsNarrowerThan(const GizmoPoint& center, float width, float pixels) const
+{
+    // The pixels that one meter covers at one meter, or at any distance in an orthographic view.
+    const float pixelsPerMeter = std::fabs(m_Camera.proj[1][1]) * m_ViewportHeight * 0.5f;
+    if (pixelsPerMeter <= 0.0f)
+        return false;
+    // The distance at which the width covers `pixels` at the middle of the view.
+    const float distance = width * pixelsPerMeter / pixels;
+    if (m_HasOrthoHeight)
+        return distance < 1.0f;
+    return m_HasCameraWorldPos && distance * distance < (center - ToDrawFrame(m_CameraWorldPos)).LengthSquared();
 }
 
 GizmoPoint GizmoRenderContext::ToDrawFrame(const Mathematics::WorldPosition& position) const
@@ -413,13 +496,37 @@ void GizmoRenderContext::DrawTriangles(const GizmoPoint& base,
     AppendOffsets(group.vertices, base, offsets, vertexCount);
 }
 
-void GizmoRenderContext::DrawSolidBox(const GizmoPoint& centerPoint,
-                                      const Vector3& halfExtents,
-                                      const Color& color)
+void GizmoRenderContext::DrawThickLines(std::span<const GizmoThickLine> lines, const Color& color)
 {
-    const Vector3& center = centerPoint.FromRenderOrigin();
-    const auto triangles = BoxTriangles(Mathematics::BoundingBox{center, halfExtents}.ToAABB().Corners());
-    AppendTriangleVertices(triangles.data(), triangles.size(), color);
+    if (lines.empty())
+        return;
+    std::vector<GizmoThickLine>& stream =
+        GetOrCreateTriangleGroup(m_ViewId, color, m_TriangleLayer, m_DepthMode).ThickLines;
+    stream.insert(stream.end(), lines.begin(), lines.end());
+}
+
+void GizmoRenderContext::DrawMarkers(GizmoMarkerShape shape, std::span<const GizmoMarker> markers, const Color& color)
+{
+    if (markers.empty())
+        return;
+    GizmoTriangleGroup& group = GetOrCreateTriangleGroup(m_ViewId, color, m_TriangleLayer, m_DepthMode);
+    std::vector<GizmoMarker>& stream = shape == GizmoMarkerShape::Cube ? group.Cubes : group.Spheres;
+    stream.insert(stream.end(), markers.begin(), markers.end());
+}
+
+void GizmoRenderContext::DrawLineShape(const GizmoLineShape& shape, const GizmoPoint& center, const Vector3& axisX,
+                                       const Vector3& axisY, const Vector3& axisZ, const Color& color)
+{
+    const Vector3& position = center.FromRenderOrigin();
+    if (!IsShapeInView(m_ViewPlanes, shape.GetBounds(), position, axisX, axisY, axisZ))
+        return;
+    if (!m_ShapeGroups)
+        m_ShapeGroups = &g_ShapeGroups[m_ViewId];
+    GetOrCreateShapeGroup(*m_ShapeGroups, shape, m_DepthMode)
+        .Instances.push_back(GizmoShapeInstance{.AxisX = Mathematics::Vector4(axisX, position.x),
+                                                .AxisY = Mathematics::Vector4(axisY, position.y),
+                                                .AxisZ = Mathematics::Vector4(axisZ, position.z),
+                                                .InstanceColor = color});
 }
 
 void GizmoRenderContext::DrawSolidOrientedBox(const GizmoPoint& centerPoint,
@@ -459,44 +566,27 @@ void GizmoRenderContext::DrawSolidSphere(const GizmoPoint& centerPoint,
 	    const Vector3& center = centerPoint.FromRenderOrigin();
 	    constexpr int kLatSegments = 8;
 	    constexpr int kLonSegments = 16;
-	    const float cx = center.x;
-	    const float cy = center.y;
-	    const float cz = center.z;
+	    // The polar angle runs over half of a circle in kLatSegments steps, the azimuth over a whole one.
+	    const std::span<const Vector2> polar = UnitCircle(2 * kLatSegments);
+	    const std::span<const Vector2> azimuth = UnitCircle(kLonSegments);
 
 	    // Two triangles for each latitude and longitude cell fill the array.
 	    std::array<Vector3, static_cast<std::size_t>(kLatSegments * kLonSegments * 6)> verts;
 	    std::size_t written = 0;
 
-	    for (int lat = 0; lat < kLatSegments; ++lat)
+	    const auto surfacePoint = [&center, radius](const Vector2& latitude, const Vector2& longitude)
 	    {
-	        float v0 = static_cast<float>(lat) / static_cast<float>(kLatSegments);
-	        float v1 = static_cast<float>(lat + 1) / static_cast<float>(kLatSegments);
-	        float phi0 = v0 * kPi;
-	        float phi1 = v1 * kPi;
+	        return center + Vector3(latitude.y * longitude.x, latitude.x, latitude.y * longitude.y) * radius;
+	    };
 
-	        for (int lon = 0; lon < kLonSegments; ++lon)
+	    for (std::size_t lat = 0; lat < kLatSegments; ++lat)
+	    {
+	        for (std::size_t lon = 0; lon < kLonSegments; ++lon)
 	        {
-	            float u0 = static_cast<float>(lon) / static_cast<float>(kLonSegments);
-	            float u1 = static_cast<float>(lon + 1) / static_cast<float>(kLonSegments);
-	            float theta0 = u0 * 2.0f * kPi;
-	            float theta1 = u1 * 2.0f * kPi;
-
-	            const Vector3 p0(
-	                cx + radius * std::sin(phi0) * std::cos(theta0),
-	                cy + radius * std::cos(phi0),
-	                cz + radius * std::sin(phi0) * std::sin(theta0));
-	            const Vector3 p1(
-	                cx + radius * std::sin(phi1) * std::cos(theta0),
-	                cy + radius * std::cos(phi1),
-	                cz + radius * std::sin(phi1) * std::sin(theta0));
-	            const Vector3 p2(
-	                cx + radius * std::sin(phi1) * std::cos(theta1),
-	                cy + radius * std::cos(phi1),
-	                cz + radius * std::sin(phi1) * std::sin(theta1));
-	            const Vector3 p3(
-	                cx + radius * std::sin(phi0) * std::cos(theta1),
-	                cy + radius * std::cos(phi0),
-	                cz + radius * std::sin(phi0) * std::sin(theta1));
+	            const Vector3 p0 = surfacePoint(polar[lat], azimuth[lon]);
+	            const Vector3 p1 = surfacePoint(polar[lat + 1], azimuth[lon]);
+	            const Vector3 p2 = surfacePoint(polar[lat + 1], azimuth[lon + 1]);
+	            const Vector3 p3 = surfacePoint(polar[lat], azimuth[lon + 1]);
 
 	            for (const Vector3& corner : {p0, p1, p2, p0, p2, p3})
 	                verts[written++] = corner;
@@ -528,13 +618,12 @@ void GizmoRenderContext::DrawSolidSphere(const GizmoPoint& centerPoint,
 	    constexpr int kSegments = 16;
 	    std::vector<Vector3> verts;
 	    verts.reserve(static_cast<std::size_t>(kSegments) * 4u * 3u);
+	    const std::span<const Vector2> circle = UnitCircle(kSegments);
 
-	    for (int i = 0; i < kSegments; ++i)
+	    for (std::size_t i = 0; i < kSegments; ++i)
 	    {
-	        const float a0 = static_cast<float>(i) * (2.0f * kPi / kSegments);
-	        const float a1 = static_cast<float>(i + 1) * (2.0f * kPi / kSegments);
-	        const Vector3 dir0 = tangent * std::cos(a0) + bitangent * std::sin(a0);
-	        const Vector3 dir1 = tangent * std::cos(a1) + bitangent * std::sin(a1);
+	        const Vector3 dir0 = tangent * circle[i].x + bitangent * circle[i].y;
+	        const Vector3 dir1 = tangent * circle[i + 1].x + bitangent * circle[i + 1].y;
 
 	        const Vector3 p0 = start + dir0 * radius;
 	        const Vector3 p1 = start + dir1 * radius;
@@ -575,13 +664,12 @@ void GizmoRenderContext::DrawSolidSphere(const GizmoPoint& centerPoint,
 	    constexpr int kSegments = 16;
 	    std::vector<Vector3> verts;
 	    verts.reserve(static_cast<std::size_t>(kSegments) * 2u * 3u);
+	    const std::span<const Vector2> circle = UnitCircle(kSegments);
 
-	    for (int i = 0; i < kSegments; ++i)
+	    for (std::size_t i = 0; i < kSegments; ++i)
 	    {
-	        const float a0 = static_cast<float>(i) * (2.0f * kPi / kSegments);
-	        const float a1 = static_cast<float>(i + 1) * (2.0f * kPi / kSegments);
-	        const Vector3 dir0 = tangent * std::cos(a0) + bitangent * std::sin(a0);
-	        const Vector3 dir1 = tangent * std::cos(a1) + bitangent * std::sin(a1);
+	        const Vector3 dir0 = tangent * circle[i].x + bitangent * circle[i].y;
+	        const Vector3 dir1 = tangent * circle[i + 1].x + bitangent * circle[i + 1].y;
 
 	        const Vector3 b0 = baseCenter + dir0 * baseRadius;
 	        const Vector3 b1 = baseCenter + dir1 * baseRadius;
@@ -608,18 +696,15 @@ void GizmoRenderContext::DrawSolidSphere(const GizmoPoint& centerPoint,
 	    Vector3 bitangent;
 	    BuildPlaneBasis(normal.NormalizeOrZero(), tangent, bitangent);
 
+	    // A fan around the center, in a fixed array: the call makes no heap request.
 	    constexpr int kSegments = 32;
-	    std::vector<Vector3> verts;
-	    verts.reserve(static_cast<std::size_t>(kSegments) * 3u);
-
-	    for (int i = 0; i < kSegments; ++i)
+	    const std::span<const Vector2> circle = UnitCircle(kSegments);
+	    std::array<Vector3, static_cast<std::size_t>(kSegments) * 3u> verts;
+	    for (std::size_t i = 0; i < kSegments; ++i)
 	    {
-	        const float a0 = static_cast<float>(i) * (2.0f * kPi / kSegments);
-	        const float a1 = static_cast<float>(i + 1) * (2.0f * kPi / kSegments);
-	        const Vector3 p0 = center + (tangent * std::cos(a0) + bitangent * std::sin(a0)) * radius;
-	        const Vector3 p1 = center + (tangent * std::cos(a1) + bitangent * std::sin(a1)) * radius;
-
-	        AppendTriangle(verts, center, p0, p1);
+	        verts[i * 3u] = center;
+	        verts[i * 3u + 1u] = center + (tangent * circle[i].x + bitangent * circle[i].y) * radius;
+	        verts[i * 3u + 2u] = center + (tangent * circle[i + 1].x + bitangent * circle[i + 1].y) * radius;
 	    }
 
 	    AppendTriangleVertices(verts.data(), verts.size(), color);
@@ -718,22 +803,20 @@ void GizmoRenderContext::DrawSolidTorus(const GizmoPoint& centerPoint,
     std::vector<Vector3> verts;
     verts.reserve(static_cast<std::size_t>(ringSegments * tubeSegments * 6u));
 
+    const std::span<const Vector2> ring = UnitCircle(ringSegments);
+    const std::span<const Vector2> tube = UnitCircle(tubeSegments);
+
     // Point on the tube around ring centre `ringCenter` with outward ring
-    // direction `ringDir`, at tube angle `tubeAngle`.
-    auto tubePoint = [&](const Vector3& ringCenter, const Vector3& ringDir, float tubeAngle)
+    // direction `ringDir`, at the unit circle point `tubePosition`.
+    auto tubePoint = [&](const Vector3& ringCenter, const Vector3& ringDir, const Vector2& tubePosition)
     {
-        return ringCenter + (ringDir * std::cos(tubeAngle) + n * std::sin(tubeAngle)) * tubeRadius;
+        return ringCenter + (ringDir * tubePosition.x + n * tubePosition.y) * tubeRadius;
     };
 
-    for (int i = 0; i < ringSegments; ++i)
+    for (std::size_t i = 1; i < ring.size(); ++i)
     {
-        float t0 = static_cast<float>(i) / static_cast<float>(ringSegments);
-        float t1 = static_cast<float>(i + 1) / static_cast<float>(ringSegments);
-        float ringAngle0 = t0 * 2.0f * kPi;
-        float ringAngle1 = t1 * 2.0f * kPi;
-
-        const Vector3 ringDir0 = tangent * std::cos(ringAngle0) + bitangent * std::sin(ringAngle0);
-        const Vector3 ringDir1 = tangent * std::cos(ringAngle1) + bitangent * std::sin(ringAngle1);
+        const Vector3 ringDir0 = tangent * ring[i - 1].x + bitangent * ring[i - 1].y;
+        const Vector3 ringDir1 = tangent * ring[i].x + bitangent * ring[i].y;
 
         if (cullEnabled && Vector3::Dot(ringDir0 + ringDir1, cullDir) < kCullThreshold * 2.0f)
             continue;
@@ -741,17 +824,12 @@ void GizmoRenderContext::DrawSolidTorus(const GizmoPoint& centerPoint,
         const Vector3 ringCenter0 = center + ringDir0 * majorRadius;
         const Vector3 ringCenter1 = center + ringDir1 * majorRadius;
 
-        for (int j = 0; j < tubeSegments; ++j)
+        for (std::size_t j = 1; j < tube.size(); ++j)
         {
-            float u0 = static_cast<float>(j) / static_cast<float>(tubeSegments);
-            float u1 = static_cast<float>(j + 1) / static_cast<float>(tubeSegments);
-            float tubeAngle0 = u0 * 2.0f * kPi;
-            float tubeAngle1 = u1 * 2.0f * kPi;
-
-            const Vector3 p00 = tubePoint(ringCenter0, ringDir0, tubeAngle0);
-            const Vector3 p01 = tubePoint(ringCenter0, ringDir0, tubeAngle1);
-            const Vector3 p10 = tubePoint(ringCenter1, ringDir1, tubeAngle0);
-            const Vector3 p11 = tubePoint(ringCenter1, ringDir1, tubeAngle1);
+            const Vector3 p00 = tubePoint(ringCenter0, ringDir0, tube[j - 1]);
+            const Vector3 p01 = tubePoint(ringCenter0, ringDir0, tube[j]);
+            const Vector3 p10 = tubePoint(ringCenter1, ringDir1, tube[j - 1]);
+            const Vector3 p11 = tubePoint(ringCenter1, ringDir1, tube[j]);
 
             AppendTriangle(verts, p00, p10, p11);
             AppendTriangle(verts, p00, p11, p01);
@@ -774,33 +852,19 @@ void GizmoRenderContext::DrawTransformedWireBox(const GizmoFrame& frame,
     AppendLineVertices(edges.data(), edges.size() / 2u, color, thickness);
 }
 
-namespace
-{
-// Point `index` of DrawCircleInto's ellipse; index `segments` closes it.
-GizmoPoint EllipsePoint(const GizmoPoint& center,
-                        const Mathematics::Vector3& axisA, float rA,
-                        const Mathematics::Vector3& axisB, float rB,
-                        int index, int segments)
-{
-    const float a = static_cast<float>(index) / static_cast<float>(segments) * 2.0f * kPi;
-    const float ca = std::cos(a) * rA;
-    const float sa = std::sin(a) * rB;
-    return center + axisA * ca + axisB * sa;
-}
-} // namespace
-
 void DrawCircleInto(GizmoLineBatch& batch,
                     const GizmoPoint& center,
                     const Mathematics::Vector3& axisA, float rA,
                     const Mathematics::Vector3& axisB, float rB,
                     int segments)
 {
-    GizmoPoint prev = EllipsePoint(center, axisA, rA, axisB, rB, 0, segments);
-    for (int i = 1; i <= segments; ++i)
+    std::optional<GizmoPoint> previous;
+    for (const Mathematics::Vector2& unitPoint : UnitCircle(segments))
     {
-        const GizmoPoint p = EllipsePoint(center, axisA, rA, axisB, rB, i, segments);
-        batch.AddLine(prev, p);
-        prev = p;
+        const GizmoPoint point = center + axisA * (unitPoint.x * rA) + axisB * (unitPoint.y * rB);
+        if (previous)
+            batch.AddLine(*previous, point);
+        previous = point;
     }
 }
 

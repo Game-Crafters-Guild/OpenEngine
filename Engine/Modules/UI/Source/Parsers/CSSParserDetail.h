@@ -16,6 +16,7 @@
 #include <variant>
 #include <vector>
 
+#include "UI/BasicShape.h"
 #include "UI/UIStyle.h"
 
 namespace GameEngine
@@ -49,6 +50,14 @@ StyleKeyword ParseStyleKeyword(const std::string& rawValue);
 // 0xAARRGGBB, decimal ARGB) as ARGB; null when the text is not a colour.
 std::optional<uint32_t> TryParseColor(const std::string& value);
 void AppendDeclarationProperties(const std::string& name, const std::string& value, std::vector<StyleProperty>& outProps);
+// Forgets the refused values reported so far, so a stylesheet parsed again reports each of them once
+// more: an author may have fixed a value and broken it again.
+void ForgetRefusals();
+
+// Defined in BasicShapeParser.cpp
+// One CSS basic shape: polygon(), circle(), ellipse() or inset() (css-shapes-1, section 3.1), with
+// lengths in px and percentages of the border box. Nullopt when the text is not one of them.
+std::optional<BasicShape> ParseBasicShape(std::string_view text);
 
 // Defined in CSSVarResolver.cpp
 bool ContainsVarCall(std::string_view s);

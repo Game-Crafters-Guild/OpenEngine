@@ -34,7 +34,9 @@
 #include "Rendering/Core/RenderGraph/RGTransientPool.h"
 #include "Rendering/Core/RenderGraph/RGUploadRing.h"
 #include "Rendering/Core/ReverseZ.h"
+#include "Rendering/Core/WitnessSchedule.h"
 #include "Types/Color.h"
+#include "Types/FunctionRef.h"
 
 #include <cassert>
 #include <chrono>
@@ -182,7 +184,7 @@ class RGPassBuilder
     void Write(RGAccelerationStructure as);
 
     // Each attached texture must state the attachment's usage: RenderTarget for a color or color resolve
-    // target, DepthStencil for a depth or depth resolve target. Without it one error names the pass, and
+    // target, DepthStencil for a depth target. Without it one error names the pass, and
     // the pass is not declared: Compile culls it. An outside import attaches: the graph does not know its usage.
     void AttachColor(uint32_t slot, RGTexture t, const RGAttachmentOps& ops = {},
                      RGRange range = RGRange::All());
@@ -195,22 +197,29 @@ class RGPassBuilder
     void AttachDepth(RGTexture t, const RGAttachmentOps& ops = {},
                      RGDepthAccess access = RGDepthAccess::ReadWrite,
                      RGRange range = RGRange::All());
-    // MSAA depth resolved to a single-sample target (device depthResolveMode
-    // default SampleZero). Consumer: depth capture/readback paths.
-    void AttachDepthResolve(RGTexture msaa, RGTexture resolve, const RGAttachmentOps& ops = {});
 
     // Survive cull without an in-graph consumer (output read by the CPU /
     // outside the graph: readback rings, letterbox-style terminal draws).
     void PreventCulling();
 
-    // A2.4-P0-R opt-in: this pass's exec is self-contained (sets its own
-    // viewport/scissor/binds — inherits NO primary state) and its draw order is
-    // immaterial, so under GE_PARALLEL_RECORD its interior may be recorded into a
-    // secondary command buffer on a job-system worker. The record loop begins the
-    // render pass with useSecondaryCommandBuffers and vkCmdExecuteCommands the
-    // worker's secondary. Only raster passes with attachments are eligible; the
-    // flag is inert when the parallel-record window is off (serial fallback).
-    void RecordInSecondary();
+    // A compute pass whose GPU work scales with resolution or scene size, or takes 0.2 ms or more, asks for
+    // the compute queue. A compute pass that does not ask runs on the graphics queue.
+    // See RGGraph::RequestAsyncCompute.
+    void RequestAsyncCompute();
+
+    // This pass's exec is self-contained: it sets its own viewport, scissor and binds and
+    // takes no state from an earlier pass. When the host connects record workers
+    // (RGFrame::SetRecordParallel), the pass records into its own primary command list on a
+    // job worker, and the list is submitted at the pass's place in the schedule. Only a raster
+    // pass with attachments can record on a worker; every other pass records inline.
+    // `draws` is about how many draws the exec records, as the declaration knows it: a pass of fewer
+    // than RGFrame::kMinWorkerPassDraws records inline.
+    void AllowRecordOnWorker(uint32_t draws);
+
+    /// This frame the pass records only its barriers. An idle pass writes nothing: an import keeps its contents, a
+    /// transient is undefined, and no access may write every pixel. The key does not hold it, so idle and due frames
+    /// reuse one plan. Decide it at declaration (RGSpreadBake), never from GPU or worker state.
+    void Idle();
 
     /// Reserves this pass's commit of a content key into `b` (RGContext::CommitContentKey). The pass declares its
     /// Write of `b` first, and `b` is an ImportPersistentBuffer import; anything else asserts and reserves nothing.
@@ -338,6 +347,14 @@ class RGFrame
     static constexpr uint64_t kTransientMaxIdleFrames = 8;
     static constexpr uint64_t kPersistentMaxIdleFrames = 300;
 
+    // A pass on a worker costs its submission a job and two more command lists: its own, and the inline list
+    // after it. A pass of fewer draws than this records inline for less.
+    // Measured in Release on a large scene: 64 saves the frame's thread more than 256, for under 0.03 ms of GPU time.
+    static constexpr uint32_t kMinWorkerPassDraws = 64;
+    // Fewer worker passes than this in a submission record inline: the calling thread joins the fork, so a
+    // worker gains nothing on a lone pass.
+    static constexpr uint32_t kMinWorkerPasses = 2;
+
     // The pools may be SHARED across frame streams (multi-window); the upload
     // ring may NOT — BeginFrame rotates/rewinds it, so each RGFrame needs its
     // own ring or declaration-time allocs get stomped (see RGUploadRing.h).
@@ -356,6 +373,13 @@ class RGFrame
     // GE_ASYNC_COMPUTE is off. Tests that pin true-async shapes set identity explicitly.
     void SetPhysicalQueueMap(const uint8_t physicalOfLogical[3]);
 
+    /// True when the frame stream maps compute to a separate queue, even on frames with no compute submission.
+    bool AsyncComputeEnabled() const
+    {
+        return m_PhysicalQueueOf[static_cast<uint8_t>(RGQueue::Compute)] !=
+               m_PhysicalQueueOf[static_cast<uint8_t>(RGQueue::Graphics)];
+    }
+
     // All logical queues aliased onto the graphics family (a new RGFrame's map).
     static constexpr uint8_t kSingleQueueMap[3] = {0, 0, 0};
     // True async: each logical queue on its own family (MakeWindowRGFrame's map when compute has a separate family).
@@ -363,10 +387,9 @@ class RGFrame
 
     void BeginFrame(uint64_t frameIndex);
 
-    // Retire recorded CPU callbacks before their code or captured owners disappear.
-    // Caller-thread only, outside Execute/recording. Waits this frame's submitted
-    // work, then discards its declaration; subsequent Execute is inert until new
-    // passes are declared. Does not advance the frame or reset GPU pools/upload ring.
+    // Retires recorded CPU callbacks and every kept compiled plan before their code or owners go (the
+    // retirement boundary of a module reload). Caller thread, outside Execute. Waits for submitted work;
+    // Execute is inert until passes are declared again. Keeps the frame index, the pools and the ring.
     void DiscardRecordedPasses();
 
     // Transient (this frame only; realized from the transient pool AFTER cull —
@@ -407,7 +430,8 @@ class RGFrame
 
     /// The content key of this frame's ImportPersistentBuffer import: what the buffer holds, as the last pass that
     /// committed a key into it named it (RGPassBuilder::CommitsContentKey, RGContext::CommitContentKey). 0 for a
-    /// fresh buffer (first use, realloc, age-out, device rebuild) and for a resource that is not a pool import.
+    /// fresh buffer (first use, realloc, age-out, device rebuild), for an import whose creation failed and for a
+    /// resource that is not a pool import.
     uint64_t PersistentBufferContentKey(RGBuffer b) const;
 
     // Transfer usage the texture's physical must carry beyond what this
@@ -459,6 +483,10 @@ class RGFrame
     // never needs it for scheduling, but a reader that does (readback, bounds
     // reporting) has no other way to learn it. Zero = unknown, as before.
     RGBuffer ImportExternalBuffer(const char* name, BufferHandle handle, uint64_t sizeBytes = 0);
+    // An external buffer that stands for buffers the graph does not track (the draw stream's ordering
+    // sentinel). Its barriers record as global memory barriers, so they also order the untracked buffers.
+    // Same dedup rule; one handle is a proxy or a plain import, never both.
+    RGBuffer ImportOrderingProxy(const char* name, BufferHandle handle);
     // A backend-owned TLAS slot. Same dedup rule, keyed by the slot, so the
     // builder and every reader that import it land on one resource.
     RGAccelerationStructure ImportAccelerationStructure(const char* name, TlasSlotHandle slot);
@@ -544,6 +572,8 @@ class RGFrame
         return AddPassImpl(name, phase, RGQueue::Graphics, std::forward<SetupFn>(setup),
                            std::forward<ExecFn>(exec));
     }
+    // A compute pass runs on the compute queue only when it asks for it (RGPassBuilder::RequestAsyncCompute)
+    // and graphics work runs beside it; else it runs on graphics.
     template <class SetupFn, class ExecFn>
     RGPass AddComputePass(const char* name, int32_t phase, SetupFn&& setup, ExecFn&& exec)
     {
@@ -551,19 +581,24 @@ class RGFrame
                            std::forward<ExecFn>(exec));
     }
 
-    // cull → schedule → realize → barriers → submission plan → run pass lambdas
-    // → pool state write-back → pool maintenance.
+    // cull → schedule → realize → barriers → submission plan → pass lambdas → pool write-back and
+    // maintenance. A declaration equal to a kept one skips cull, schedule, barriers and the submission
+    // structure, and binds this frame's physicals and timeline values to the kept plan.
     void Execute();
 
-    // A2.4-P0-R (§D6.6): a fork-join "parallel for" the record loop uses to record
-    // the RecordInSecondary passes' interiors on workers. Type-erased so the
-    // low-level render-graph module stays decoupled from JobSystem (RGFrame can't
-    // reach EngineCore either); the engine-layer host injects one backed by
-    // WorkStealingThreadPool::Run + a participating Wait (never ParallelFor —
-    // §A2.4-D3). It MUST run body(i) for every i in [0,count) and JOIN before
-    // returning. Unset ⇒ serial fallback (byte-identical to GE_PARALLEL_RECORD off).
-    using RecordParallelFn =
-        std::function<void(uint32_t count, const std::function<void(uint32_t)>& body)>;
+    // DebugFast only: the reused frames that the RGFrame's WitnessSchedule names compile again and assert,
+    // naming the first pass that differs from the kept plan. SetPlanWitnessEveryFrame(true) checks every
+    // reused frame (tests).
+    void SetPlanWitnessEveryFrame(bool everyFrame) { m_PlanWitnessEveryFrame = everyFrame; }
+
+    // The fork-join that records the AllowRecordOnWorker passes of one submission on job workers.
+    // It runs body(i) for every i in [0, count), each on one thread, and joins before it returns.
+    // The body lives only until then: keep no copy. Type-erased so that this module does not depend
+    // on the job system (the engine's ConnectRecordWorkers sets it). Unset: every pass records
+    // inline. A device without RenderingDeviceCapabilities::supportsPassRecordingOnWorkers and a
+    // frame with pipeline statistics on also record every pass inline. A throw of a body leaves
+    // Execute, so the hook rethrows it on the calling thread after the join.
+    using RecordParallelFn = std::function<void(uint32_t count, FunctionRef<void(uint32_t)> body)>;
     void SetRecordParallel(RecordParallelFn fn) { m_RecordParallel = std::move(fn); }
 
     // Drain THIS graph's submitted GPU work (waits its queue timelines to the
@@ -581,11 +616,19 @@ class RGFrame
     // Recording statistics for the last Execute() (tests + MCP).
     struct FrameStats
     {
+        // CompiledPlans is 1 when Execute compiled; PlanReuses is 1 when it reused a kept plan (a DebugFast
+        // witness frame compiles too, and counts as a reuse). On a reuse, CompileMs is the lookup and restore,
+        // and ScheduleMs and GenerateBarriersMs are 0. RetainedPlanBytes is the kept plans' CPU memory.
+        uint32_t CompiledPlans = 0;
+        uint32_t PlanReuses = 0;
+        uint64_t RetainedPlanBytes = 0;
         uint32_t SubmissionsMade = 0;
         uint32_t BarrierBatchesEmitted = 0;
         uint32_t BarriersEmitted = 0;
         uint32_t BarriersHoisted = 0; // BottomOfPipe-sourced, batched once at submission front
         uint32_t RenderPassesBegun = 0;
+        uint32_t IdlePasses = 0;   // passes that recorded only their barriers (RGPassBuilder::Idle)
+        uint32_t WorkerPasses = 0; // passes recorded through the fork-join, including work by the calling thread
 
         // A2 STEP-0 render-thread CPU brackets, wall-ms for the last Execute()
         // (reset with the rest of FrameStats in BeginFrame). The RG phases are
@@ -593,10 +636,11 @@ class RGFrame
         // floor A2.4 cannot remove (neither lands in RGPassTiming::CpuMs, which
         // times only the per-pass exec interior). get_render_stats stitches
         // these with the RenderServices sort/bucketer brackets + extraction.
-        double CompileMs = 0.0;            // RGGraph::Compile (cull + resource lifetime)
+        double CompileMs = 0.0;            // RGGraph::Compile (cull + resource lifetime), or the plan reuse
         double ScheduleMs = 0.0;           // RGGraph::Schedule
         double GenerateBarriersMs = 0.0;   // RGGraph::GenerateBarriers (barrier COMPUTE)
         double BuildSubmissionPlanMs = 0.0; // RGGraph::BuildSubmissionPlan
+        double RecordAndSubmitMs = 0.0; // wall time including workers, barriers and queue submission
         double QueueSubmitMs = 0.0;        // Σ IDevice::QueueSubmit across submissions
         double BarrierEmitMs = 0.0;        // Σ vkCmd*Barrier recording (hoist + per-pass + export)
     };
@@ -626,13 +670,14 @@ class RGFrame
         // against same-frame pass data; cross-frame consumers key on Name).
         uint32_t PassId = kInvalidId;
         int32_t Phase = 0;
+        // The queue that ran the pass: the physical queue of its submission. It can differ from the
+        // declared queue (RGGraph::PassQueue): PlaceQueues moves a compute run to graphics, and a map
+        // without a separate compute queue runs every pass on graphics.
         RGQueue Queue = RGQueue::Graphics;
         double CpuMs = 0.0; // record-side wall time of the pass bracket
-        // GPU cost of the pass bracket, 0 until resolved (or on read failure).
-        // What exactly it measures depends on the backend — see
-        // TimingSemantics(). Under EncoderSpan it is an upper bound that may be
-        // shared with other passes, so per-pass values do NOT sum to a frame
-        // cost.
+        // GPU wall time from the pass's first command to its last, 0 until resolved or on a read failure. It can
+        // hold work that another queue runs at the same time, so it is not the pass's own cost. Under EncoderSpan
+        // (TimingSemantics()) it is an upper bound that other passes can share; per-pass values do not sum.
         double GpuSpanMs = 0.0;
         uint32_t BeginQuery = ~0u;
         uint32_t EndQuery = ~0u;
@@ -666,7 +711,9 @@ class RGFrame
         char Name[kNameCapacity] = {}; // "<pass name>.<scope name>"
         uint32_t PassRow = ~0u;        // index of the pass row in RGProfilingSnapshot::Passes
         double CpuMs = 0.0;
-        double GpuSpanMs = 0.0; // sum over the scope's command ranges in the pass
+        // Sum over the scope's command ranges in the pass. Like a pass span, it is GPU wall time and can
+        // hold work that another queue runs at the same time.
+        double GpuSpanMs = 0.0;
         uint32_t BeginQuery = ~0u;
         uint32_t EndQuery = ~0u;
         uint32_t StatisticsQuery = ~0u;
@@ -780,6 +827,8 @@ class RGFrame
     // every pass of it was culled, and nothing it described reached a pixel.
     uint64_t SubmittedFrameCount() const { return m_SubmittedFrameCount; }
     const std::vector<RGAttachmentRec>& Attachments() const { return m_Attachments; }
+    // True when pass `p` of this frame's declaration is idle (RGPassBuilder::Idle).
+    bool IsPassIdle(RGPassId p) const { return p < m_PassIdle.size() && m_PassIdle[p] != 0; }
     // The exact RenderPassDesc the recording loop hands the backend for a
     // contiguous attachment range — the RECORDING-level test seam (the
     // declaration-level Attachments() recs cannot prove a sub-range view
@@ -794,8 +843,16 @@ class RGFrame
 
   private:
     void ResetRecording();
+    // Reuses the kept plan of an equal declaration and returns true, or compiles nothing and returns
+    // false. Sets PlanReuses and says whether this frame is a witness frame.
+    bool ReusePlan(bool& outWitness);
+    // Keeps a fresh plan, or compares a witness frame's compile with the reused plan.
+    void KeepOrCheckPlan(bool reused);
+    bool m_PlanWitnessEveryFrame = false;
+    WitnessSchedule m_PlanWitness{WitnessSchedule::NextSeed()};
     friend class RGPassBuilder;
     friend class RGContext;
+    friend struct RGFrameTestAccess;
 
     template <class SetupFn, class ExecFn>
     RGPass AddPassImpl(const char* name, int32_t phase, RGQueue queue, SetupFn&& setup,
@@ -850,9 +907,13 @@ class RGFrame
             m_Physical.resize(id + 1, 0);
             m_HasPhysical.resize(id + 1, 0);
         }
+        m_Graph.SetCrossFramePhysical(id, raw);
         m_Physical[id] = raw;
         m_HasPhysical[id] = 1;
     }
+    // False for a pool import whose creation failed: its handle is null, and the pool keeps the entry of the old
+    // physical, which this frame does not touch. So Execute writes nothing of it back.
+    bool HasPhysicalHandle(RGResourceId id) const { return id < m_Physical.size() && m_Physical[id] != 0; }
     // Cold error path for PhysicalOf (asserts in debug, logs in release).
     uint64_t MissingPhysical(RGResourceId id) const;
 
@@ -885,6 +946,8 @@ class RGFrame
     // Dedup scan by physical handle within one kind (linear — imports are few
     // per frame). One physical = one resource = one hazard state.
     const ImportRec* FindImport(uint64_t physical, RGResourceKind kind) const;
+    // The shared body of ImportExternalBuffer and ImportOrderingProxy.
+    RGBuffer ImportBuffer(const char* name, BufferHandle handle, uint64_t sizeBytes, bool orderingProxy);
 
     // ── Command recording / submission (RGRecord.cpp) ──
     void RecordAndSubmit();
@@ -902,18 +965,35 @@ class RGFrame
     void CloseProfilerScope();
     void ResolveProfilerScopes(IQueryPool* qp);
 
-    // A2.4-P0-R fork helpers (RGRecord.cpp). MarkRecordSecondary is the
-    // RGPassBuilder::RecordInSecondary seam; RecordsSecondaryPass is the record
-    // loop's per-pass query. Phase R1 records each flagged pass's interior into a
-    // worker secondary; Phase R2 executes them. Both no-op when the pool is null.
-    void MarkRecordSecondary(RGPassId p);
-    bool RecordsSecondaryPass(RGPassId p) const
+    // Record on workers (RGRecord.cpp). MarkRecordOnWorker is the RGPassBuilder::AllowRecordOnWorker
+    // seam. A submission's worker passes record before the frame thread records the submission
+    // and are submitted with it, so a destroy during their recording still retires against the
+    // submission that reads it (VulkanDevice deferred-destroy tags).
+    void MarkRecordOnWorker(RGPassId p, uint32_t draws);
+    bool MayRecordOnWorker(RGPassId p) const
     {
-        return p < m_PassRecordSecondary.size() && m_PassRecordSecondary[p] != 0;
+        return p < m_PassRecordsOnWorker.size() && m_PassRecordsOnWorker[p] != 0;
     }
-    // Records the flagged raster passes into per-worker secondaries (Phase R1).
-    // Returns the count forked (0 ⇒ serial path unchanged in RecordAndSubmit).
-    uint32_t RecordSecondariesParallel();
+    // The RGPassBuilder::Idle seam.
+    void MarkIdle(RGPassId p);
+    // Fills m_ScratchWorkerPasses with the submission's passes that record on a worker and
+    // returns their count; 0 when the submission records inline.
+    uint32_t CollectWorkerPasses(const RGSubmission& sub);
+    // Pushes the profiling rows of the submission's passes in scheduled order and reserves their
+    // timestamps, so the indices are the ones that inline recording would write.
+    void ReservePassRows(const RGSubmission& sub, IQueryPool* queryPool, bool queueHasTimestamps,
+                         CommandList* familyOf);
+    // Records worker pass `index` of m_ScratchWorkerPasses into its own command list. Runs on a
+    // job worker.
+    void RecordWorkerPass(uint32_t index, uint8_t physicalQueue, IQueryPool* queryPool);
+    // Notes the layouts that a pass's color and resolve attachments are in when it begins `desc`.
+    void NoteAttachmentLayouts(uint32_t attFirst, uint32_t attCount, const RenderPassDesc& desc,
+                               std::vector<ResourceBarrier>& out) const;
+    // Begins inline list `segment` (1 or more) of a submission, the list after a worker pass. It
+    // continues the layout record of `previous`, the inline list before it.
+    CommandList* BeginInlineSegment(uint8_t physicalQueue, uint32_t segment, const CommandList& previous);
+    // Records the pass barriers in m_ScratchPassBarriers and notes m_ScratchRelocatedBarriers.
+    void RecordPassBarriers(CommandList& commands);
 
     IDevice* m_Device = nullptr;
     RGResourcePool* m_PersistentPool = nullptr;
@@ -992,7 +1072,7 @@ class RGFrame
     };
     void AddProfilerRemainderRows(RGProfilingPending& pending);
     // The scope state of the pass being recorded. Armed only for an inline pass with a
-    // statistics query, so a worker that records a secondary never writes it.
+    // statistics query. A frame with statistics on records every pass inline, so no worker writes it.
     struct RGScopeRecordState
     {
         bool Armed = false;
@@ -1033,15 +1113,36 @@ class RGFrame
     // Per pass id: 1 when the pass declares an indirect read (sets RenderPassDesc::mayDrawIndirectCount).
     std::vector<uint8_t> m_ScratchPassReadsIndirect;
 
-    // ── A2.4-P0-R parallel record ──
-    // Injected per-frame by the host; empty ⇒ serial fallback.
+    // ── Record on workers ──
+    // Set by the host; empty: every pass records inline.
     RecordParallelFn m_RecordParallel;
-    // Per-pass RecordInSecondary opt-in (indexed by pass id; reset each frame).
-    std::vector<uint8_t> m_PassRecordSecondary;
-    // Worker-recorded secondary command lists (indexed by pass id; a null slot =
-    // that pass records inline). Kept alive from Phase R1 through submit; retired
-    // to the device after the last QueueSubmit, then cleared next BeginFrame.
-    std::vector<std::unique_ptr<CommandList>> m_Secondary;
+    uint32_t m_MinWorkerPassDraws = kMinWorkerPassDraws;
+    uint32_t m_MinWorkerPasses = kMinWorkerPasses;
+    // Per pass id: 1 when the pass may record on a worker (AllowRecordOnWorker; reset each frame).
+    std::vector<uint8_t> m_PassRecordsOnWorker;
+    // Per pass id: 1 when the pass is idle this frame (RGPassBuilder::Idle; reset each frame).
+    std::vector<uint8_t> m_PassIdle;
+    // A pass of the current submission that records on a worker.
+    struct RGWorkerPass
+    {
+        RGPassId Pass = kInvalidId;
+        uint32_t Row = ~0u; // its m_ProfilingCurrent row; ~0u when profiling is off
+    };
+    std::vector<RGWorkerPass> m_ScratchWorkerPasses;
+    // Per pass id: 1 when the pass records on a worker in the current submission.
+    std::vector<uint8_t> m_ScratchRecordsOnWorker;
+    // One per worker pass of a submission, kept across submissions and frames. Any thread can
+    // record a list: Begin takes a buffer of the calling thread's pool.
+    struct RGWorkerRecord
+    {
+        std::unique_ptr<CommandList> Commands;
+        // The attachment layouts the pass begins in, noted on Commands before it begins rendering.
+        std::vector<ResourceBarrier> AttachmentLayouts;
+    };
+    std::vector<RGWorkerRecord> m_WorkerRecords;
+    // The inline lists of a submission after its first (m_CmdLists), per physical queue: one
+    // after each worker pass that inline work follows.
+    std::vector<std::unique_ptr<CommandList>> m_InlineSegments[kQueueCount];
 };
 
 } // namespace GameEngine::Rendering::RenderGraph

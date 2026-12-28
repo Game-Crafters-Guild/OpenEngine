@@ -90,13 +90,10 @@ TEST(BorderBoxModel, BorderInsetsTheContentBoxLikeChrome)
     EXPECT_FLOAT_EQ(child->GetLayoutY() - box->GetLayoutY(), kChromeChildOffset);
 }
 
-// An auto-sized absolutely positioned container is sized by a post-pass of the
-// engine's own (UIManager_Layout.cpp), not by Yoga: it takes the union of its
-// children's committed rects and adds the trailing inset. The children's rects
-// are measured from the container's BORDER-box origin, so once Yoga insets them
-// by the border the trailing border has to be added back alongside the trailing
-// padding — otherwise every fit-content popup ends up one border-width short on
-// its right and bottom edges.
+// Yoga sizes an auto-sized absolutely positioned container to fit its content:
+// its border box holds both borders and both paddings around its in-flow
+// children. A box one border-width short on its right and bottom edges is the
+// defect this pins.
 //
 // Reachable in shipped CSS: `.dropdown-items.fit-content` is
 // `position:absolute; width:auto; border-width:1px` (widgets.css:56,72), as is
@@ -123,9 +120,8 @@ constexpr char kAbsCss[] = R"(
 // is always the border box), getBoundingClientRect on the absolute container.
 constexpr float kChromeAbsBorderedW = 148.0f; // 10 + 4 + 120 + 4 + 10
 constexpr float kChromeAbsBorderedH = 48.0f;  // 10 + 4 +  20 + 4 + 10
-// Control: identical but for the border. Its value is the same in both arms,
-// so it fails only if the auto-size post-pass broke for reasons unrelated to
-// the border term.
+// Control: identical but for the border. It fails only if the fit-content size
+// broke for reasons unrelated to the border term.
 constexpr float kChromeAbsPlainW = 128.0f; // 4 + 120 + 4
 constexpr float kChromeAbsPlainH = 28.0f;  // 4 +  20 + 4
 

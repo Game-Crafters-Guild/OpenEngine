@@ -27,6 +27,11 @@
 namespace GameEngine
 {
 class ScrollView;
+
+// True when `element` can hold keyboard focus and take keys and text: it and each element that holds it (a mount's
+// content counts as its host's) are enabled and not `display: none` in the last cascade, and its own visibility is not
+// hidden, the rule CSS gives focus. Opacity and pointer-events do not count. Defined in UIManager_Input.cpp.
+bool TakesKeyboardInput(const UIElement& element);
 }
 
 namespace GameEngine::Rendering::Text
@@ -474,6 +479,14 @@ inline void InsetToPaddingBox(const GameEngine::Box4& borderWidth, float scale,
     y += bT;
     w = std::max(0.0f, w - bL - borderWidth.Right * scale);
     h = std::max(0.0f, h - bT - borderWidth.Bottom * scale);
+}
+
+// A border's painted width in device pixels: max(1, floor(width)) for a positive width, so its inner
+// edge stays on the device grid. Paint only: layout keeps the unsnapped width, so content can sit up to
+// half a device pixel inside the painted interior.
+inline float SnapBorderWidth(float widthPhysical)
+{
+    return widthPhysical > 0.0f ? std::max(1.0f, std::floor(widthPhysical)) : 0.0f;
 }
 
 // Chrome pixel-snaps every painted box: each edge lands on the nearest device-pixel gridline (round, half away from

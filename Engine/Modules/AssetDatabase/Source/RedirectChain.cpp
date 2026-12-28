@@ -87,6 +87,11 @@ RedirectChain ChaseRedirectChain(const IAssetStore& store,
         }
         current = *next;
         visited[visitedCount++] = current;
+        if (check == RedirectTargetCheck::FirstResidentRecord && residentProbe && residentProbe(current))
+        {
+            chain.TargetAccepted = true;
+            break;
+        }
     }
 
     chain.Final = current;
@@ -108,6 +113,8 @@ RedirectChain ChaseRedirectChain(const IAssetStore& store,
     case RedirectTargetCheck::ResidentRecord:
         chain.TargetAccepted = residentProbe && residentProbe(chain.Final);
         break;
+    case RedirectTargetCheck::FirstResidentRecord:
+        break; // The walk asked the probe.
     }
     return chain;
 }

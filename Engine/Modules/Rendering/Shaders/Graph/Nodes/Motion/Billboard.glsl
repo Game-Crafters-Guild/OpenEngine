@@ -4,8 +4,9 @@
 // @sgnode Billboard
 // @display "Billboard"
 // @param position "Position" hint=position
-// @out out "Position"
+// @out out "Offset" hint=position
 // @stage vertex
+// Returns the billboarded corner in local space; SgGraphCompiler subtracts the incoming vertex position.
 vec3 SG_Billboard(vec3 position, InstanceData inst)
 {
     vec3 centerWS = (inst.modelMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;

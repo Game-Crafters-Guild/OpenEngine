@@ -24,7 +24,6 @@
     "sanielx-height-fog-upstream",
     "mirzabeig-gpu-fog-particles-upstream",
     "crest-ocean-upstream",
-    "godot-visual-shader-upstream",
     {
       "name": "renderdoc-app-api-upstream",
       "platform": "!wasm32"
@@ -74,6 +73,7 @@
     },
     "pugixml",
     "yoga",
+    "lexbor",
     {
       "name": "spirv-reflect",
       "platform": "!wasm32"
@@ -101,7 +101,8 @@
       "platform": "!wasm32"
     },
     "utf8proc",
-    "unordered-dense"
+    "unordered-dense",
+    "zstd"
   ],
 
   "default-features": [ "video", "physics", "nav", "ui-extras", "tests" ],
@@ -130,8 +131,8 @@
     },
 
     "ui-extras": {
-      "description": "Optional UI helpers: HTML parsing via lexbor (used by the editor's docs/AI tooling) and SVG rasterization via thorvg (used by SvgRasterizer). Both have QUIET find_package's so opting out degrades gracefully.",
-      "dependencies": [ "lexbor", "thorvg" ]
+      "description": "SVG rasterization via thorvg (used by SvgRasterizer). Without this feature, the engine draws no SVG images.",
+      "dependencies": [ "thorvg" ]
     },
 
     "tests": {

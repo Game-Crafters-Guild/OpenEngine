@@ -1,9 +1,13 @@
 #include "Particles/Systems/ParticleSimulationSystem.h"
 
+#include "ParticleEmitterJobs.h"
+
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
 #include "Components/Name.h"
 #include "Components/Transform.h"
+#include "Components/TransformHistoryCut.h"
+#include "Core/DebugMetrics.h"
 #include "ECS/ECSTemplates.h"
 #include "Logger/Logger.h"
 #include "ParticleProcessor/ParticleProcessorRevision.h"
@@ -15,7 +19,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cmath>
 
 namespace GameEngine::Particles
 {
@@ -162,12 +165,25 @@ void UpdateStack(const ECS::World& world, ParticleWorldState& state, ParticleEmi
     entry.Stack = std::move(compiled);
 }
 
+// The tick phase of the emitter that enters as number `index`: the fraction of the index times the golden ratio. Any
+// run of indices spreads evenly over a tick. The first emitter has phase 0.
+float64 TickPhaseOf(uint64 index)
+{
+    constexpr int kDiscardedBits = 32;
+    constexpr float64 kUnit = 1.0 / (uint64{1} << kDiscardedBits);
+    return static_cast<float64>((index * Hashing::kGoldenRatio64) >> kDiscardedBits) * kUnit;
+}
+
 void GatherEmitter(ECS::World& world, ParticleWorldState& state, ECS::EntityHandle entity,
-                   const WorldTransform& transform, const ParticleEmitter3D& emitter)
+                   const WorldTransform& transform, const ParticleEmitter3D& emitter, bool motionCut)
 {
     auto& slot = state.Emitters.GetOrInsert(entity);
     if (!slot)
+    {
         slot = std::make_unique<ParticleEmitterState>();
+        slot->TickPhase = TickPhaseOf(state.EmittersEntered++);
+        ++state.MembershipRevision;
+    }
     auto& entry = *slot;
     const bool restart = entry.Seen != 0 &&
                          (entry.Emitter.LocalSpace != emitter.LocalSpace || entry.Emitter.Dimension != emitter.Dimension);
@@ -177,6 +193,7 @@ void GatherEmitter(ECS::World& world, ParticleWorldState& state, ECS::EntityHand
     Mathematics::Vector3 local;
     transform.GetPosition().ToSector(entry.Sector, local);
     entry.Transform = transform.ToMatrix4x4(local);
+    entry.MotionCut = motionCut;
     UpdateStack(world, state, entry);
     if (restart)
     {
@@ -186,44 +203,9 @@ void GatherEmitter(ECS::World& world, ParticleWorldState& state, ECS::EntityHand
     }
 }
 
-struct CollisionContext
-{
-    Physics::PhysicsWorld* Physics = nullptr;
-    /// The simulation origin of the emitter that sweeps now.
-    Mathematics::WorldPosition SimulationOrigin{};
-};
-
 Mathematics::WorldPosition SectorOrigin(const Mathematics::Vector3Int& sector)
 {
     return Mathematics::WorldPosition::FromSector(sector, Mathematics::Vector3{});
-}
-
-bool SweepPhysics(const void* context, const Mathematics::Vector3& from, const Mathematics::Vector3& to, float radius,
-                  uint32 layerMask, CollisionHit& hit)
-{
-    const auto& collision = *static_cast<const CollisionContext*>(context);
-    auto* physics = collision.Physics;
-    if (!physics)
-        return false;
-    const auto delta = to - from;
-    const float distance = delta.Length();
-    constexpr float kMinimumSweepDistance = 1e-6f;
-    if (distance < kMinimumSweepDistance)
-        return false;
-    Physics::RayCastQuery query;
-    query.origin = collision.SimulationOrigin + from;
-    query.direction = delta / distance;
-    // Extend the ray by the particle radius; the collision processor places the center off the normal.
-    query.maxDistance = distance + radius;
-    query.filter.layerMask = layerMask;
-    query.filter.ignoreSensors = true;
-    Physics::RayCastResult result;
-    if (!physics->RayCast(query, result))
-        return false;
-    // Particles hold 32-bit offsets from their origin: the subtraction rounds the exact hit point once.
-    hit.Position = result.hitPoint - collision.SimulationOrigin;
-    hit.Normal = {result.hitNormal.x, result.hitNormal.y, result.hitNormal.z};
-    return true;
 }
 
 void PublishCollisions(ECS::World& world, const ParticleEmitterState& entry,
@@ -254,11 +236,110 @@ void PublishCollisions(ECS::World& world, const ParticleEmitterState& entry,
             break;
     }
 }
-} // namespace
 
-void ParticleSimulationSystem::RouteSpawnEvents(ECS::World& world, ParticleEmitterState& source)
+ParticleSimulationInput MakeSimulationInput(const ParticleEmitterState& entry)
 {
-    auto& state = *m_State;
+    // The default seed: each entity has a stream of its own, also an entity in a slot that the world uses again.
+    const uint32 entitySeed = kEntitySeed ^ static_cast<uint32>(Hashing::SplitMix64(entry.Entity.Bits()));
+    ParticleSimulationInput input;
+    input.SimulationOrigin = SectorOrigin(entry.Sector);
+    input.Transform = &entry.Transform;
+    input.Seed = entry.Emitter.Seed != 0 ? entry.Emitter.Seed : entitySeed;
+    input.Budget = Capacity(entry.Emitter);
+    input.FixedFps = entry.Emitter.TicksPerSecond;
+    input.SpeedScale = entry.Emitter.SimulationSpeed;
+    input.Interpolate = entry.Emitter.Interpolate;
+    input.LocalSpace = entry.Emitter.LocalSpace;
+    input.Planar = entry.Emitter.Dimension == ParticleEmitterDimension::World2D;
+    input.Emitting = entry.Emitter.Emitting;
+    input.PrewarmSeconds = entry.Emitter.PrewarmSeconds;
+    input.TickPhase = entry.TickPhase;
+    input.MotionCut = entry.MotionCut;
+    input.Targets = entry.Targets;
+    return input;
+}
+
+// The world transform of `entity`, null for one that a target slot cannot follow (see MissingParticleTargets).
+const WorldTransform* FindTarget(ECS::World& world, ECS::EntityHandle entity)
+{
+    if (!world.IsValid(entity) || !ECS::Entity(&world, entity).IsEnabledInHierarchy())
+        return nullptr;
+    const auto* transform = world.GetComponent<WorldTransform>(entity);
+    return transform && transform->HoldsPose(world.HasComponent<Transform>(entity)) ? transform : nullptr;
+}
+
+// Takes the place of each entity that the stack follows, on the thread that may read the world.
+void GatherTargets(ECS::World& world, ParticleEmitterState& entry)
+{
+    const uint32 slots = entry.Stack ? entry.Stack->TargetSlots : 0u;
+    if (slots == 0)
+        return;
+    const Mathematics::WorldPosition origin = SectorOrigin(entry.Sector);
+    for (uint32 slot = 0; slot < ParticleMaxTargets; ++slot)
+    {
+        ParticleTargetInput& target = entry.Targets[slot];
+        const ECS::EntityHandle entity = entry.Emitter.Targets[slot].Entity;
+        const WorldTransform* transform = (slots >> slot & 1u) != 0 ? FindTarget(world, entity) : nullptr;
+        target.IsSet = transform != nullptr;
+        if (!transform)
+            continue;
+        target.Transform = transform->ToMatrix4x4(transform->GetPosition() - origin);
+        // Another entity in the slot is somewhere else at once, as an entity that jumps is.
+        target.MotionCut = entry.TargetEntities[slot] != entity || world.HasComponent<TransformHistoryCut>(entity);
+        entry.TargetEntities[slot] = entity;
+    }
+}
+
+EmitterUpdate PrepareUpdate(ECS::World& world, ParticleEmitterState& entry)
+{
+    GatherTargets(world, entry);
+    EmitterUpdate update;
+    update.Entry = &entry;
+    update.Input = MakeSimulationInput(entry);
+    if (const auto* playback = world.GetComponent<ParticlePlayback>(entry.Entity))
+    {
+        update.Commands = EmitterCommands{.Paused = playback->Paused,
+                                          .Restart = playback->Restart,
+                                          .SingleStep = playback->SingleStep,
+                                          .Seek = playback->Seek,
+                                          .SeekTime = playback->SeekTime};
+        if (playback->PendingEventCount > 0)
+            DeliverGameEvents(*world.GetComponentForWrite<ParticlePlayback>(entry.Entity), entry.Simulation);
+    }
+    return update;
+}
+
+// Adds the simulated emitter to the frame's counts and to the emitters that render extraction reads, and writes its
+// collision events and its report.
+void PublishUpdate(ECS::World& world, ParticleWorldState& state, const EmitterUpdate& update,
+                   ParticleCollisionEventsBuffer* fallbackEvents)
+{
+    const ParticleEmitterState& entry = *update.Entry;
+    const ParticleRuntime& simulation = entry.Simulation;
+    if (simulation.StepsLastFrame() > 0)
+        ++state.EmittersTicked;
+    // Another system can have destroyed the entity since the start of the update.
+    if (!world.IsValid(entry.Entity))
+        return;
+    if (!simulation.IsPrewarming() && (simulation.Count() > 0 || simulation.Trails().ActiveCount() > 0))
+        state.Showing.push_back(&entry);
+    PublishCollisions(world, entry, fallbackEvents);
+    // Found again: another system can have moved or removed the component since the start of the update.
+    ParticlePlayback* const playback =
+        update.Commands ? world.GetComponentForWrite<ParticlePlayback>(entry.Entity) : nullptr;
+    if (playback)
+    {
+        playback->LiveCount = simulation.Count();
+        playback->SimulatedSteps = simulation.StepsLastFrame();
+        playback->SimulatedTime = simulation.Elapsed();
+        playback->DroppedTime = simulation.DroppedTime();
+        playback->SimulationMs = update.SimulationMs;
+    }
+}
+
+// Queues the spawns that the emitter's rules raised on its child emitters.
+void RouteSpawnEvents(const ECS::World& world, ParticleWorldState& state, const ParticleEmitterState& source)
+{
     for (const auto& event : source.Simulation.SpawnEvents())
     {
         // Validation keeps a spawn rule's slot in range; the check keeps the index in bounds anyway.
@@ -285,7 +366,85 @@ void ParticleSimulationSystem::RouteSpawnEvents(ECS::World& world, ParticleEmitt
     }
 }
 
+// Empties every collision event buffer of the world. Returns the first one: it takes the events of the emitters that have
+// no buffer of their own.
+ParticleCollisionEventsBuffer* ClearCollisionEvents(ECS::World& world)
+{
+    ParticleCollisionEventsBuffer* first = nullptr;
+    world.Query<ECS::Write<ParticleCollisionEventsBuffer>>().Each(
+        [&first](ECS::EntityHandle, ParticleCollisionEventsBuffer& events)
+        {
+            events.Clear();
+            if (!first)
+                first = &events;
+        });
+    return first;
+}
+
+float32 MillisecondsSince(Clock::time_point begin)
+{
+    return std::chrono::duration<float32, std::milli>(Clock::now() - begin).count();
+}
+} // namespace
+
+uint32 MissingParticleTargets(ECS::World& world, const ParticleEmitter3D& emitter, const CompiledParticleStack& stack)
+{
+    uint32 missing = stack.TargetSlots;
+    for (uint32 slot = 0; slot < ParticleMaxTargets; ++slot)
+        if (FindTarget(world, emitter.Targets[slot].Entity))
+            missing &= ~(1u << slot);
+    return missing;
+}
+
+ParticleWorldState::ParticleWorldState() : m_Jobs(std::make_unique<ParticleEmitterJobs>()) {}
+ParticleWorldState& ParticleWorldState::operator=(ParticleWorldState&&) noexcept = default;
+ParticleWorldState::~ParticleWorldState() = default;
+
+bool ParticleWorldState::IsUpdatePending() const
+{
+    return m_Jobs->IsPending();
+}
+
+void ParticleWorldState::FinishUpdate(ECS::World& world)
+{
+    if (!IsUpdatePending())
+        return;
+    const auto begin = Clock::now();
+    if (WorldId != world.GetWorldId() || LifecycleResetGeneration != world.GetLifecycleResetGeneration())
+    {
+        m_Jobs->Cancel();
+        LiveParticles = 0;
+        return;
+    }
+    LastJoin = m_Jobs->Join();
+    ParticleCollisionEventsBuffer* const fallbackEvents = ClearCollisionEvents(world);
+    uint32 remaining = Budget;
+    for (const EmitterUpdate& update : m_Jobs->Updates())
+    {
+        remaining -= std::min(remaining, update.Entry->Simulation.Count());
+        PublishUpdate(world, *this, update, fallbackEvents);
+    }
+    // Children receive their requests on their next update; cycles cannot recurse within a frame,
+    // and both the event count and the world's particle budget bound the work.
+    for (const EmitterUpdate& update : m_Jobs->Updates())
+        RouteSpawnEvents(world, *this, *update.Entry);
+    LiveParticles = Budget - remaining;
+    SimulationMs += MillisecondsSince(begin);
+    auto& metrics = Debug::DebugMetrics::Get();
+    metrics.PushSample("Particles/JoinUnits", static_cast<float>(LastJoin.UnitsOnCaller));
+    metrics.PushSample("Particles/JoinWaits", LastJoin.Waited ? 1.0f : 0.0f);
+}
+
 void ParticleSimulationSystem::Update(ECS::World& world, float32 deltaTime)
+{
+    // A second update in one frame, at a rate with several, ends the first one.
+    m_State->FinishUpdate(world);
+    StartUpdate(world, deltaTime);
+    if (m_End == ParticleUpdateEnd::InUpdate)
+        m_State->FinishUpdate(world);
+}
+
+void ParticleSimulationSystem::StartUpdate(ECS::World& world, float32 deltaTime)
 {
     const auto begin = Clock::now();
     auto& state = *m_State;
@@ -293,8 +452,10 @@ void ParticleSimulationSystem::Update(ECS::World& world, float32 deltaTime)
         state.LifecycleResetGeneration != world.GetLifecycleResetGeneration())
     {
         auto* assets = state.Assets;
+        const uint64 membership = state.MembershipRevision + 1;
         state = ParticleWorldState{};
         state.Assets = assets;
+        state.MembershipRevision = membership;
         state.WorldId = world.GetWorldId();
         state.LifecycleResetGeneration = world.GetLifecycleResetGeneration();
     }
@@ -304,92 +465,26 @@ void ParticleSimulationSystem::Update(ECS::World& world, float32 deltaTime)
         [&state](ECS::EntityHandle, const ParticleWorldSettings& settings)
         { state.Budget = std::min(state.Budget, settings.MaxParticles); });
 
-    ParticleCollisionEventsBuffer* fallbackEvents = nullptr;
-    world.Query<ECS::Write<ParticleCollisionEventsBuffer>>().Each(
-        [&fallbackEvents](ECS::EntityHandle, ParticleCollisionEventsBuffer& events)
-        {
-            events.Clear();
-            if (!fallbackEvents)
-                fallbackEvents = &events;
-        });
-
     // A switched-off emitter is not visited, so its entry is erased below.
-    world.Query<ECS::Read<WorldTransform>, ECS::Read<ParticleEmitter3D>>().Each(
-        [&world, &state](ECS::EntityHandle entity, const WorldTransform& transform, const ParticleEmitter3D& emitter)
-        { GatherEmitter(world, state, entity, transform, emitter); });
-    state.Emitters.EraseIf([&state](ECS::EntityHandle, const std::unique_ptr<ParticleEmitterState>& entry)
-                           { return entry->Seen != state.Frame; });
-    CollisionContext collisionContext{PhysicsECS::PhysicsWorldService::TryGet()};
-    const ParticleCollisionWorld collisionWorld{SweepPhysics, &collisionContext};
-    uint32 remaining = state.Budget;
+    world.Query<ECS::Read<WorldTransform>, ECS::Read<ParticleEmitter3D>, ECS::Optional<TransformHistoryCut>>().Each(
+        [&world, &state](ECS::EntityHandle entity, const WorldTransform& transform, const ParticleEmitter3D& emitter,
+                         const TransformHistoryCut* cut)
+        { GatherEmitter(world, state, entity, transform, emitter, cut != nullptr); });
+    if (state.Emitters.EraseIf([&state](ECS::EntityHandle, const std::unique_ptr<ParticleEmitterState>& entry)
+                               { return entry->Seen != state.Frame; }) > 0)
+        ++state.MembershipRevision;
+    state.EmittersTicked = 0;
+    state.Showing.clear();
+    state.Showing.reserve(state.Emitters.Size());
+
+    ParticleEmitterJobs& jobs = *state.m_Jobs;
+    jobs.Clear(state.Emitters.Size());
     // Entity handle order: a stable global-budget and sub-emitter order.
     for (const auto& [entity, slot] : state.Emitters)
-    {
-        auto& entry = *slot;
-        const auto emitterBegin = Clock::now();
-        ParticleSimulationInput input;
-        input.SimulationOrigin = SectorOrigin(entry.Sector);
-        collisionContext.SimulationOrigin = input.SimulationOrigin;
-        input.Transform = &entry.Transform;
-        // The default seed: each entity has a stream of its own, also an entity in a slot that the world uses again.
-        const uint32 entitySeed = kEntitySeed ^ static_cast<uint32>(Hashing::SplitMix64(entity.Bits()));
-        input.Seed = entry.Emitter.Seed != 0 ? entry.Emitter.Seed : entitySeed;
-        input.Budget = std::min(remaining, Capacity(entry.Emitter));
-        input.FixedFps = entry.Emitter.TicksPerSecond;
-        input.SpeedScale = entry.Emitter.SimulationSpeed;
-        input.Interpolate = entry.Emitter.Interpolate;
-        input.LocalSpace = entry.Emitter.LocalSpace;
-        input.Planar = entry.Emitter.Dimension == ParticleEmitterDimension::World2D;
-        input.Emitting = entry.Emitter.Emitting;
-        input.PrewarmSeconds = entry.Emitter.PrewarmSeconds;
-        input.Collision = &collisionWorld;
-        auto* playback = world.GetComponentForWrite<ParticlePlayback>(entry.Entity);
-        if (playback)
-            DeliverGameEvents(*playback, entry.Simulation);
-        if (playback && playback->Restart != entry.Restart)
-        {
-            entry.Simulation.Reset(input.Seed);
-            entry.PreviewSeek = {};
-            entry.ResumeSeek = false;
-            entry.Restart = playback->Restart;
-        }
-        if (playback && (playback->Seek != entry.Seek || entry.ResumeSeek))
-        {
-            // Replace unfinished work immediately when the slider moves again.
-            entry.Simulation.BeginSeek(input, playback->SeekTime, entry.PreviewSeek);
-            entry.Seek = playback->Seek;
-            entry.ResumeSeek = false;
-            entry.Simulation.ContinueSeek(input, entry.PreviewSeek);
-        }
-        else if (playback && playback->SingleStep != entry.SingleStep)
-        {
-            entry.PreviewSeek = {};
-            entry.Simulation.Step(input);
-            entry.SingleStep = playback->SingleStep;
-        }
-        else if (playback && entry.PreviewSeek.Pending)
-            entry.Simulation.ContinueSeek(input, entry.PreviewSeek);
-        else
-        {
-            entry.PreviewSeek = {};
-            entry.Simulation.Advance(input, playback && playback->Paused ? 0.0 : deltaTime);
-        }
-        remaining -= std::min(remaining, entry.Simulation.Count());
-        PublishCollisions(world, entry, fallbackEvents);
-        if (playback)
-        {
-            playback->LiveCount = entry.Simulation.Count();
-            playback->SimulatedSteps = entry.Simulation.StepsLastFrame();
-            playback->SimulatedTime = entry.Simulation.Elapsed();
-            playback->DroppedTime = entry.Simulation.DroppedTime();
-            playback->SimulationMs = std::chrono::duration<float, std::milli>(Clock::now() - emitterBegin).count();
-        }
-    }
-    // Children receive their requests on their next update; cycles cannot recurse within a frame,
-    // and both the event count and the world's particle budget bound the work.
-    for (const auto& [entity, slot] : state.Emitters)
-        RouteSpawnEvents(world, *slot);
-    state.LiveParticles = state.Budget - remaining;
-    state.SimulationMs = std::chrono::duration<float, std::milli>(Clock::now() - begin).count();
+        jobs.Add(PrepareUpdate(world, *slot));
+    jobs.Fork(world.GetJobSystem(), {.Physics = PhysicsECS::PhysicsWorldService::TryGet(),
+                                     .DeltaTime = deltaTime,
+                                     .Budget = state.Budget});
+    state.SimulationMs = MillisecondsSince(begin);
 }
 } // namespace GameEngine::Particles

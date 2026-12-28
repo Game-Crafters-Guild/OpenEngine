@@ -9,7 +9,7 @@ namespace Rendering
 std::string MakeSurfaceShaderTemplateSource()
 {
     return
-        "// Surface shader (created by Create → Surface Shader).\n"
+        "// Surface shader (Assets panel: Create > Surface Shader).\n"
         "//\n"
         "// Contract: SurfaceOutput EvaluateSurface(SurfaceInput). The engine's forward\n"
         "// adapter wraps this file with lighting (Forward+, shadows, IBL) and the\n"

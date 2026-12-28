@@ -215,18 +215,6 @@ UITextureRegistry::UITextureRegistry(IDevice* device)
     if (!device)
         return;
 
-    // Create a default linear-clamp sampler (1 = linear, 2 = clamp-to-edge).
-    SamplerDesc sampDesc{};
-    sampDesc.minFilter = 1;
-    sampDesc.magFilter = 1;
-    sampDesc.mipFilter = 0;
-    sampDesc.addressModeU = 2;
-    sampDesc.addressModeV = 2;
-    sampDesc.addressModeW = 2;
-    sampDesc.maxAnisotropy = 1.0f;
-    sampDesc.debugName = "UISdfDefaultSampler";
-    m_DefaultSampler = device->CreateSampler(sampDesc);
-
     m_Compat = Rendering::IsCompatShaderProfile();
     if (m_Compat)
         BuildCompatLayoutDesc();
@@ -245,25 +233,16 @@ void UITextureRegistry::CreateDeviceResourcesLocked()
     if (!m_Device)
         return;
 
-    // Create a default linear-clamp sampler (1 = linear, 2 = clamp-to-edge).
-    SamplerDesc sampDesc{};
-    sampDesc.minFilter = 1;
-    sampDesc.magFilter = 1;
-    sampDesc.mipFilter = 0;
-    sampDesc.addressModeU = 2;
-    sampDesc.addressModeV = 2;
-    sampDesc.addressModeW = 2;
-    sampDesc.maxAnisotropy = 1.0f;
-    sampDesc.debugName = "UISdfDefaultSampler";
-    m_DefaultSampler = m_Device->CreateSampler(sampDesc);
+    m_DefaultSampler = m_Device->CreateSampler(SamplerDesc::MaterialLinearClamp("UISdfDefaultSampler"));
 
-    // Create nearest-neighbor sampler for integer textures (band data).
-    // texelFetch ignores the sampler, but Vulkan requires a valid one.
+    // Nearest sampler: Slug band data (texelFetch) and `.ui-bg-point-filter` backgrounds.
+    // maxLod 0 keeps point-filtered images on their base level.
     {
         SamplerDesc nearestDesc{};
         nearestDesc.minFilter = 0; // nearest
         nearestDesc.magFilter = 0; // nearest
         nearestDesc.mipFilter = 0;
+        nearestDesc.maxLod = 0.0f;
         nearestDesc.addressModeU = 2; // clamp-to-edge
         nearestDesc.addressModeV = 2;
         nearestDesc.addressModeW = 2;

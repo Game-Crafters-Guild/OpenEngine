@@ -94,7 +94,8 @@ public:
     void SetNoCandidatesText(std::string text);
 
     /// The search field's placeholder; "Search <All>" replaces it while all rows show. Empty keeps
-    /// the default, which names the one accepted type.
+    /// the default, which names the one accepted type ("Search Day Cycle Profile assets...";
+    /// AssetTypeDisplayName).
     void SetPlaceholderText(std::string text);
 
     /// Lists first the assets `preference` marks listed; the others wait behind an action row,

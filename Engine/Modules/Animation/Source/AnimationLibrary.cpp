@@ -1,13 +1,14 @@
 #include "Animation/AnimationLibrary.h"
 
+#include "AssetCore/AssetSave.h"
 #include "AssetCore/AssetTypes.h"
 #include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
 #include "Serialization/JsonRead.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <format>
-#include <fstream>
 #include <iterator>
 #include <nlohmann/json.hpp>
 
@@ -40,7 +41,7 @@ bool AnimationLibrary::Load()
     String text;
     if (!ReadFileTextShared(GetPath(), text))
     {
-        Logger::Log::Error("AnimationLibrary: cannot open '{}'", GetPath().string());
+        Logger::Log::Error("AnimationLibrary: cannot open '{}'", PathToNativeUtf8(GetPath()));
         SetState(AssetState::Failed);
         return false;
     }
@@ -69,15 +70,7 @@ bool AnimationLibrary::SaveToData(Vector<uint8>& outData) const
 
 bool AnimationLibrary::SaveToPath(const std::filesystem::path& path) const
 {
-    std::ofstream file(path, std::ios::binary | std::ios::trunc);
-    if (!file.is_open())
-    {
-        Logger::Log::Error("AnimationLibrary: cannot open '{}' for write", path.string());
-        return false;
-    }
-    const std::string serialized = SerializeJson();
-    file.write(serialized.data(), static_cast<std::streamsize>(serialized.size()));
-    return file.good();
+    return LogFailedSave("AnimationLibrary", path, ReplaceAssetFile(*this, path, SerializeJson()));
 }
 
 const AnimationLibraryEntry* AnimationLibrary::Find(const std::string& name) const
@@ -129,13 +122,14 @@ bool AnimationLibrary::ParseJson(const std::string& text)
     if (reader.Refused())
         return Refuse(reader.Refusal());
 
+    KeepSourceContent(text);
     SetState(AssetState::Loaded);
     return true;
 }
 
 bool AnimationLibrary::Refuse(std::string_view reason)
 {
-    Logger::Log::Error("AnimationLibrary: '{}' is not loaded: {}", GetPath().generic_string(), reason);
+    Logger::Log::Error("AnimationLibrary: '{}' is not loaded: {}", PathToUtf8(GetPath()), reason);
     m_Entries.clear();
     SetState(AssetState::Failed);
     return false;

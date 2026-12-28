@@ -2,6 +2,7 @@
 
 #include "AssetCore/GUID.h"
 #include "Components/Hierarchy.h"
+#include "Components/OneOfMany.h"
 #include "Components/Rendering/Light.h"
 #include "Components/Rendering/LightPhotometry.h"
 #include "Components/Rendering/SkyEnvironment.h"
@@ -36,6 +37,7 @@
 #include "Rendering/Sky/SkyViewLutAltitude.h"
 #include "Rendering/Sky/SolarPath.h"
 #include "TerrainECS/SurfaceHeightQuery.h"
+#include "TerrainECS/TerrainRenderPublication.h"
 #include "Types/ColorUtils.h"
 
 #include <algorithm>
@@ -53,21 +55,6 @@ constexpr float kDefaultMoonAngularRadiusRad = 0.026f;
 // A sky direction of zero length gives the zenith.
 constexpr Mathematics::Vector3 kZenith(0.0f, 1.0f, 0.0f);
 
-// Physically anchor the sky's solar irradiance to the scene's directional sun. A light's
-// unitless intensity already equals its illuminance / kReferenceWhiteNits (the 203-nit anchor), so
-// the sky's top-of-atmosphere solar irradiance is that same number scaled by
-// SkySourceIlluminanceScale (the scattering source term is attenuated by the transmittance LUT
-// before it reaches the ground). The sky then TRACKS the sun on the SAME scene-linear scale as
-// sun-lit surfaces: brighten the directional light and the dome + baked IBL brighten coherently
-// with it. The directional light's illuminance is the GROUND value of an overhead sun; the
-// atmosphere's source term wants the top-of-atmosphere irradiance, the ground value over the zenith
-// transmittance of the atmosphere the LUTs bake (about 1.15 for the shipped Earth atmosphere), so
-// the sky's sun delivers the light's own illuminance through an overhead sky.
-float SkyIrradianceScale()
-{
-    static const float scale = Rendering::SkySourceIlluminanceScale(ScatteringAtmosphere());
-    return scale;
-}
 // Returned when nothing in the scene is a sun: no usable link and no emitting directional light.
 constexpr float kNoSceneSunSentinel = -1.0f;
 // A colour whose luminance is at or below this carries no hue (a black night key, a sun far below
@@ -128,6 +115,19 @@ void TickAnimatedTimeOfDay(Components::SkyEnvironment& env, float32 deltaSeconds
     }
 }
 
+// Advances the animated clock of `ticked`, a copy of `stored`, and writes the clock back to the entity's
+// SkyEnvironment only when it moved: a clock that holds (a zero step) marks no change.
+void TickStoredTimeOfDay(ECS::World& world, ECS::EntityHandle entity, const Components::SkyEnvironment& stored,
+                         float32 deltaSeconds, Components::SkyEnvironment& ticked)
+{
+    TickAnimatedTimeOfDay(ticked, deltaSeconds);
+    if (ticked.TimeOfDayHours == stored.TimeOfDayHours && ticked.MoonArcPosition == stored.MoonArcPosition)
+        return;
+    Components::SkyEnvironment* written = world.GetComponentForWrite<Components::SkyEnvironment>(entity);
+    written->TimeOfDayHours = ticked.TimeOfDayHours;
+    written->MoonArcPosition = ticked.MoonArcPosition;
+}
+
 // The sky's planet of the spherical `terrain` centered at `center`. `relief` is its component, or null.
 Rendering::SkyPlanet SkyPlanetOfTerrain(const Components::Terrain& terrain, const Mathematics::WorldPosition& center,
                                         const Components::TerrainPlanetRelief* relief)
@@ -140,20 +140,16 @@ Rendering::SkyPlanet SkyPlanetOfTerrain(const Components::Terrain& terrain, cons
     return planet;
 }
 
-// The planet the sky wraps with no camera: the first spherical terrain's, else the flat planet.
-Rendering::SkyPlanet FirstSpherePlanet(ECS::World& world)
+// The planet the sky wraps with no camera: the active planet, else the flat planet.
+Rendering::SkyPlanet ActiveSkyPlanet(ECS::World& world)
 {
-    Rendering::SkyPlanet planet{};
-    world.Query<ECS::Read<Components::Terrain>>().Each(
-        [&planet, &world](ECS::EntityHandle entity, const Components::Terrain& terrain)
-        {
-            if (planet.Spherical || terrain.Domain != Components::TerrainDomain::Spherical)
-                return;
-            const auto* transform = world.GetComponent<Components::WorldTransform>(entity);
-            planet = SkyPlanetOfTerrain(terrain, transform ? transform->GetPosition() : Mathematics::WorldPosition{},
-                                        world.GetComponent<Components::TerrainPlanetRelief>(entity));
-        });
-    return planet;
+    const ECS::EntityHandle entity = TerrainECS::FindActivePlanet(world).Entity;
+    if (!entity.IsValid())
+        return Rendering::SkyPlanet{};
+    const auto* transform = world.GetComponent<Components::WorldTransform>(entity);
+    return SkyPlanetOfTerrain(*world.GetComponent<Components::Terrain>(entity),
+                              transform ? transform->GetPosition() : Mathematics::WorldPosition{},
+                              world.GetComponent<Components::TerrainPlanetRelief>(entity));
 }
 
 // The planet the sky wraps for `eye`, whose nearest surface (TerrainECS::SurfaceTerrainsAt::Nearest) is `surface`:
@@ -187,12 +183,12 @@ MainEyeTerrains FindMainEyeTerrains(ECS::World& world, const Rendering::CameraDa
 }
 
 // The planet the sky and the views' light meters wrap: the planet whose surface is nearest the main camera's eye
-// `eye` (`terrains`, PlanetUnderEye), or with no main camera the first spherical terrain's. One planet serves every view.
+// `eye` (`terrains`, PlanetUnderEye), or with no main camera the active planet. One planet serves every view.
 Rendering::SkyPlanet FindSkyPlanet(ECS::World& world, const Rendering::CameraData* mainCamera,
                                    const TerrainECS::SurfaceTerrainsAt& terrains, const Mathematics::WorldPosition& eye)
 {
     if (!mainCamera)
-        return FirstSpherePlanet(world);
+        return ActiveSkyPlanet(world);
     return PlanetUnderEye(terrains.Nearest, eye);
 }
 
@@ -359,38 +355,23 @@ void SkyEnvironmentSystem::Update(ECS::World& world, float32 deltaTime)
     const Rendering::SkySettings* fallbackSkySettings =
         (sky && sky->HasActiveSettings()) ? &sky->GetSettings() : nullptr;
 
-    Components::Skybox skyboxComp{};
-    bool foundSkybox = false;
-    int skyboxCount = 0;
-
-    {
-        world.Query<ECS::Read<Components::Skybox>>()
-            .Each([&skyboxCount, &foundSkybox, &skyboxComp](ECS::EntityHandle /*e*/, const Components::Skybox& box) {
-                if (box.HDRIAssetGuid[0] == '\0')
-                    return;
-                ++skyboxCount;
-                if (foundSkybox)
-                    return;
-                skyboxComp = box;
-                foundSkybox = true;
-            });
-    }
-
-    if (skyboxCount > 1)
+    const Components::OneOfMany skybox = Components::SkySunIlluminance::RenderedSkybox(world);
+    if (skybox.Count() > 1)
     {
         static bool warnedMultipleSkyboxes = false;
         if (!warnedMultipleSkyboxes)
         {
-            LOG_WARNING("Multiple Skybox components found ({}). Only the first will be used.", skyboxCount);
+            LOG_WARNING("{}", Components::OneOfManyWarning(world, skybox, "Skybox components have an HDRI"));
             warnedMultipleSkyboxes = true;
         }
     }
 
-    if (!foundSkybox)
+    if (!skybox.Entity().IsValid())
         m_BoundSkyboxHdriGuid = GUID{};
 
-    if (foundSkybox)
+    if (skybox.Entity().IsValid())
     {
+        const Components::Skybox skyboxComp = *world.GetComponent<Components::Skybox>(skybox.Entity());
         // An HDRI skybox drives no light, so with no render services it has nothing to do.
         if (!rs)
             return;
@@ -413,7 +394,7 @@ void SkyEnvironmentSystem::Update(ECS::World& world, float32 deltaTime)
         // A switched-to HDRI is not on the GPU until its load (a cook on a miss) lands: until
         // then the sky keeps last frame's settings, whose texture stays resident, and the
         // previous HDRI is evicted only once the new one is bound. A file replaced on disk
-        // (a Polyhaven resolution swap) reloads through the asset reload, which evicts it.
+        // (a Polyhaven resolution swap) reloads through the asset reload, which uploads it again in place.
         Rendering::TextureHandle envTex{};
         // Render services with no device have no texture service: the HDRI stays not loaded.
         if (!guid.IsNull() && rs->GetDevice())
@@ -447,44 +428,35 @@ void SkyEnvironmentSystem::Update(ECS::World& world, float32 deltaTime)
     if (sky)
         sky->ClearActiveSettings();
 
-    Components::SkyEnvironment comp{};
-    bool foundEnvironment = false;
-    int environmentCount = 0;
+    const Components::OneOfMany environment = Components::FindOneOfMany<Components::SkyEnvironment>(world);
     // The editor's preview hour stands in for the component's hour in this frame's copy only, and
     // holds an animated clock where it is while it is set.
     const std::optional<float32> previewHour = GetPreviewHour(world.GetWorldId());
 
-    {
-        world.Query<ECS::Write<Components::SkyEnvironment>>()
-            .Each([&environmentCount, &foundEnvironment, &previewHour, deltaTime, &comp](Components::SkyEnvironment& env) {
-                ++environmentCount;
-                if (foundEnvironment)
-                    return;
-                if (env.AnimateTimeOfDay && !previewHour)
-                    TickAnimatedTimeOfDay(env, deltaTime);
-                comp = env;
-                foundEnvironment = true;
-            });
-    }
-    if (previewHour)
-        comp.TimeOfDayHours = *previewHour;
-
-    if (environmentCount > 1)
+    if (environment.Count() > 1)
     {
         static bool warnedMultiple = false;
         if (!warnedMultiple)
         {
-            LOG_WARNING("Multiple SkyEnvironment components found ({}). Only the first will be used.", environmentCount);
+            LOG_WARNING("{}",
+                        Components::OneOfManyWarning(world, environment, "Sky Environment components are on"));
             warnedMultiple = true;
         }
     }
 
-    if (!foundEnvironment)
+    if (!environment.Entity().IsValid())
     {
         if (sky && sky->HasActiveSettings())
             sky->ClearActiveSettings();
         return;
     }
+
+    const Components::SkyEnvironment& stored = *world.GetComponent<Components::SkyEnvironment>(environment.Entity());
+    Components::SkyEnvironment comp = stored;
+    if (previewHour)
+        comp.TimeOfDayHours = *previewHour;
+    else if (stored.AnimateTimeOfDay)
+        TickStoredTimeOfDay(world, environment.Entity(), stored, deltaTime, comp);
 
     const Rendering::SolarFrame solarFrame =
         Rendering::MakeSolarFrame(Components::SkySunPath::PathAngles(comp));
@@ -524,6 +496,8 @@ void SkyEnvironmentSystem::Update(ECS::World& world, float32 deltaTime)
     settings.exposureEV = std::clamp(comp.SkyExposureTrim,
                                      -Components::kSkyExposureTrimLimitEv,
                                      Components::kSkyExposureTrimLimitEv);
+    settings.aerosol = Rendering::ResolveSkyAerosol(comp.AerosolPreset, comp.AerosolOpticalDepth);
+    const Rendering::AtmosphereParametersGPU scatteringAtmo = Rendering::ScatteringAtmosphere(settings.aerosol);
 
     settings.groundAlbedo =
         Components::SampleSkyColorKeyframeCurve(tod, comp.DayKeyTimesHours, comp.GroundAlbedoKeys);
@@ -632,7 +606,7 @@ void SkyEnvironmentSystem::Update(ECS::World& world, float32 deltaTime)
         m_DrivenNoonReferenceLux = Components::SkySunDrive::NoonReferenceLux(comp);
     if (sunUnitless > 0.0f)
     {
-        settings.primarySunIntensity = sunUnitless * SkyIrradianceScale();
+        settings.primarySunIntensity = sunUnitless * Rendering::SkySourceIlluminanceScale();
         m_WarnedNoSceneSun = false;
     }
     else if (comp.Mode == Components::SkyMode::Physical && !m_WarnedNoSceneSun)
@@ -657,7 +631,7 @@ void SkyEnvironmentSystem::Update(ECS::World& world, float32 deltaTime)
 
     if (comp.AutoSunMoon)
     {
-        settings.moonArcPosition = Math::Clamp01(comp.MoonArcPosition);
+        settings.moonArcPosition = Components::SkySunDrive::SanitisedMoonArcPosition(comp.MoonArcPosition);
         settings.moonAngularRadius =
             kDefaultMoonAngularRadiusRad * std::clamp(comp.MoonSize, 0.1f, 6.0f);
         Rendering::ComputeSimpleSunMoon(settings, config, solarFrame, state);
@@ -674,7 +648,7 @@ void SkyEnvironmentSystem::Update(ECS::World& world, float32 deltaTime)
                       Components::SkySunDrive::SanitisedMoonlightLux(comp.MoonlightIlluminance) *
                           sunState.MoonPhaseFraction,
                       Components::LightUnit::Lux) *
-                      SkyIrradianceScale()
+                      Rendering::SkySourceIlluminanceScale()
                 : 0.0f;
         Rendering::ApplySimpleLightingToSkySettings(state, config, sunTint, moonSourceUnitless, settings);
         settings.scatteringSunDir[0] = state.sunDirWS[0];
@@ -708,7 +682,7 @@ void SkyEnvironmentSystem::Update(ECS::World& world, float32 deltaTime)
         settings.moonIntensity = 0.0f;
         sunState = Rendering::ComputeSkySunState(solarFrame, Rendering::SkyHorizonDirection(state.sunDirWS, skyUp),
                                                  Rendering::SkyHorizonDirection(settings.moonDirWS, skyUp),
-                                                 Math::Clamp01(comp.MoonArcPosition), cameraAltitude, planetRadius);
+                                                 Components::SkySunDrive::SanitisedMoonArcPosition(comp.MoonArcPosition), cameraAltitude, planetRadius);
 
         // This branch never runs the sun/moon blend, so the source is the sun's alone and the tint
         // is the whole of it.
@@ -730,7 +704,7 @@ void SkyEnvironmentSystem::Update(ECS::World& world, float32 deltaTime)
     // time. Deliberately NOT evaluated at primarySunDir either: that is the blended direction, which
     // flips to the moon's side of the sky mid-handoff.
     const Rendering::SkyBodyGroundColors bodies =
-        Rendering::EvaluateBodyGroundColors(ScatteringAtmosphere(), config, state, sunTint);
+        Rendering::EvaluateBodyGroundColors(scatteringAtmo, config, state, sunTint);
     settings.primarySunGroundColor = Rendering::MixPrimaryGroundColor(bodies);
 
     if (drivenLight.IsValid())
@@ -741,26 +715,30 @@ void SkyEnvironmentSystem::Update(ECS::World& world, float32 deltaTime)
         SkySunDriveWrite write;
         write.TowardSun = settings.primarySunDir;
         write.HoldDirection = (startedFields & Components::SkySunIlluminance::kDrivesDirection) == 0;
+        write.PreviousTowardSun = m_DrivenLightTowardSun;
+        write.PreviousBasis = m_DrivenLightBasis;
         const auto* light = world.GetComponent<Components::Light>(drivenLight);
         if (curveDrives)
         {
-            // The curve owns the illuminance: Intensity = the energy blend (1 - w) C(t) + w M(t) in
-            // lux, written in the light's own unit, so by day it is the curve's value exactly. The
-            // colour, when the sky writes it, is a hue at unit luminance.
+            // The curve holds clear-day (Crisp day) lux over the day; scale it by the sky's
+            // aerosol attenuation at the sun's elevation (exact 1 on Crisp day) and energy-blend
+            // with moonlight: (1 - w) * sunLux + w * M(t). Color is a hue at unit luminance.
             const float moonBlend = bodies.MoonBlend;
             const float curveLux =
                 Components::SkySunDrive::CurveIlluminanceLux(comp.SunIlluminanceCurve, comp.TimeOfDayHours);
+            const float sunLux =
+                curveLux * Components::SkySunDrive::CurveAerosolAttenuation(comp, sunTint, state.sunDirWS.y);
             const float moonLux = Components::SkySunDrive::MoonlightLuxFromGround(comp, sunState.MoonPhaseFraction, bodies.Moon);
-            const float deliveredLux = (1.0f - moonBlend) * curveLux + moonBlend * moonLux;
+            const float deliveredLux = (1.0f - moonBlend) * sunLux + moonBlend * moonLux;
             write.Intensity = Components::SkySunIlluminance::LightIntensityFromLux(deliveredLux, light->IntensityUnit);
             if (drivenFields & Components::SkySunIlluminance::kDrivesColor)
             {
                 // The sun's hue with its elevation held at the horizon once it sets, so a set sun keeps
                 // the deepest horizon red rather than a near-zero colour over a near-zero luminance.
                 const ColorLinear sunHueSource = (sunState.SunElevation < 0.0f)
-                                                     ? Rendering::EvaluateGroundLevelSunColor(ScatteringAtmosphere(), sunTint, 0.0f)
+                                                     ? Rendering::EvaluateGroundLevelSunColor(scatteringAtmo, sunTint, 0.0f)
                                                      : bodies.Sun;
-                write.Color = CurveDrivenHue(HueOf(sunHueSource), HueOf(bodies.Moon), moonBlend, curveLux, moonLux);
+                write.Color = CurveDrivenHue(HueOf(sunHueSource), HueOf(bodies.Moon), moonBlend, sunLux, moonLux);
             }
         }
         else
@@ -790,6 +768,11 @@ void SkyEnvironmentSystem::Update(ECS::World& world, float32 deltaTime)
         {
             if (drivenFields & row.Field)
                 row.Write(world, drivenLight, write);
+        }
+        if (drivenFields & Components::SkySunIlluminance::kDrivesDirection)
+        {
+            m_DrivenLightTowardSun = write.WrittenTowardSun;
+            m_DrivenLightBasis = write.WrittenBasis;
         }
         if (drivenFields & Components::SkySunIlluminance::kDrivesColor)
             m_DrivenLightColor = write.WrittenColor;

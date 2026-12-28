@@ -8,10 +8,12 @@
 #include "Mathematics/VectorOps.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <limits>
 #include <optional>
+#include <span>
 
 namespace GameEngine::Spline
 {
@@ -263,9 +265,8 @@ float32 DistSqToAABB(const V3& p, const Mathematics::AABB& box, Metric metric)
 }
 
 // The segment whose bounds lie nearest the query, and how near (squared). The bounds are the box of
-// the segment's samples inflated by its larger end radius (RebuildSplineCache), so its swept
-// footprint is no nearer the query than its box, to the accuracy of those samples: the same
-// assumption the broad-phase cull below makes. `Complete` is false when the bounds cache does not
+// the segment's curve inflated by its larger end radius (RebuildSplineCache), so its swept
+// footprint is no nearer the query than its box. `Complete` is false when the bounds cache does not
 // cover every segment; nothing may then be concluded about the uncovered ones.
 struct NearestBounds
 {
@@ -299,9 +300,9 @@ NearestBounds FindNearestSegmentBounds(const SplineData& spline, const V3& query
 //
 // Nearest bounds first: that segment is refined before any other, so its distance
 // culls every segment whose box is farther — on a long route all but one or two.
-// A culled segment holds no nearer point (its box contains it), so the answer is
-// the one an in-order scan of every segment gives; only an exact tie between two
-// segments may resolve to the other one.
+// A culled segment holds no nearer point (its box contains it), and of two equally
+// near segments the first one answers, so the answer is the one an in-order scan
+// of every segment gives.
 ClosestPointResult FindClosestImpl(const SplineData& spline, const V3& queryPos, Metric metric,
                                    const NearestBounds& nearest)
 {
@@ -371,7 +372,8 @@ ClosestPointResult FindClosestImpl(const SplineData& spline, const V3& queryPos,
         V3 refinedPos = EvaluateSegment(spline, seg, refinedT);
         float32 refinedDistSq = DistSq(refinedPos, queryPos, metric);
 
-        if (refinedDistSq < globalBestDistSq)
+        const bool firstOfATie = refinedDistSq == globalBestDistSq && seg < best.SegmentIndex;
+        if (refinedDistSq < globalBestDistSq || firstOfATie)
         {
             globalBestDistSq = refinedDistSq;
             float32 globalT = (static_cast<float32>(seg) + refinedT) / static_cast<float32>(segCount);
@@ -560,13 +562,36 @@ float32 SignedDistanceToSplineBandXZ(const SplineData& spline, float32 worldX, f
     return SignedDistanceImpl(spline, V3(worldX, 0.0f, worldZ), Metric::XZ, /*fillInterior=*/false, cutoff);
 }
 
+namespace
+{
+
+// The most that the curve of a segment leaves the box of `samples`, taken at equal steps from its start to its end, on
+// each axis. Between two samples a cubic leaves their chord by at most an eighth of its largest second difference,
+// which is at an end of the segment, because the second difference is linear along the curve.
+V3 LargestBulge(std::span<const V3> samples)
+{
+    const std::size_t last = samples.size() - 1u;
+    const V3 first = samples[0] - samples[1] * 2.0f + samples[2];
+    const V3 final = samples[last - 2u] - samples[last - 1u] * 2.0f + samples[last];
+    const V3 perStep = (final - first) * (1.0f / static_cast<float32>(last - 2u));
+    const V3 atStart = first - perStep;
+    const V3 atEnd = final + perStep;
+    const auto bulge = [](float32 a, float32 b) { return std::max(std::abs(a), std::abs(b)) * 0.125f; };
+    return V3(bulge(atStart.x, atEnd.x), bulge(atStart.y, atEnd.y), bulge(atStart.z, atEnd.z));
+}
+
+} // namespace
+
 void RebuildSplineCache(SplineData& spline)
 {
     const uint32 segCount = spline.GetSegmentCount();
 
-    // Rebuild segment AABBs.
+    // Rebuild segment AABBs. Each holds the whole curve of its segment.
     spline.SegmentBounds.resize(segCount);
     constexpr uint32 kAABBSamples = 8;
+    // Meters. Covers the rounding of a point of the curve up to 8 km from the origin.
+    constexpr float32 kBoundsMargin = 0.001f;
+    std::array<V3, kAABBSamples + 1u> samples;
 
     for (uint32 seg = 0; seg < segCount; ++seg)
     {
@@ -581,6 +606,7 @@ void RebuildSplineCache(SplineData& spline)
         {
             float32 t = static_cast<float32>(s) / static_cast<float32>(kAABBSamples);
             V3 p = EvaluateSegment(spline, seg, t);
+            samples[s] = p;
             bmin.x = std::min(bmin.x, p.x);
             bmin.y = std::min(bmin.y, p.y);
             bmin.z = std::min(bmin.z, p.z);
@@ -594,10 +620,10 @@ void RebuildSplineCache(SplineData& spline)
         uint32 i0 = seg;
         uint32 i1 = spline.IsEffectivelyClosed() ? ((seg + 1) % n) : std::min(seg + 1, n - 1);
         float32 maxRadius = std::max(spline.Points[i0].Radius, spline.Points[i1].Radius);
-        bmin.x -= maxRadius; bmin.y -= maxRadius; bmin.z -= maxRadius;
-        bmax.x += maxRadius; bmax.y += maxRadius; bmax.z += maxRadius;
+        const float32 margin = maxRadius + kBoundsMargin;
+        const V3 grow = LargestBulge(samples) + V3(margin, margin, margin);
 
-        spline.SegmentBounds[seg] = {bmin, bmax};
+        spline.SegmentBounds[seg] = {bmin - grow, bmax + grow};
     }
 
     // Rebuild arc-length LUT.

@@ -5,6 +5,7 @@
 #include "Types/FlatMap.h"
 #include "Types/Types.h"
 
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -25,6 +26,8 @@ namespace GameEngine::TerrainECS
 class TerrainModifierStackFrames;
 class TerrainBakeFrame;
 class TerrainService;
+struct FrameGroundDirt;
+struct ModifierStack;
 struct ResolvedModifier;
 struct TerrainData;
 struct TiledRenderExtent;
@@ -39,6 +42,9 @@ struct TiledTerrainData;
 // terrain, composed on the coarse splat (whose unstreamed texels read splat layer 0), so the
 // written soil continues past the resident window. A terrain whose unified textures fit composes
 // a unified map assembled from the tiles.
+//
+// An edit composes the texels it reached: the map's record of its sources names them. A change of the ground
+// write, the size or the place of the terrain composes every texel.
 //
 // While an interactive edit runs (a gizmo or inspector drag) the maps wait and recompose once it
 // settles.
@@ -70,8 +76,11 @@ public:
     // terrain's splat-change markers.
     static void UpdateSingle(TerrainData& data, const TerrainColorComposeInputs& inputs, uint64 stamp);
 
-    // Composes each planar terrain's map from the colour zones of the stack in its bake frame (`frames`).
-    void Update(ECS::World& world, TerrainService& service, const TerrainModifierStackFrames& frames);
+    // Composes each planar terrain's map from the colour zones of the stack in its bake frame (`frames`). A tile
+    // composes again only over the splat rect it records, and a large compose runs in row bands on `pool`; a null
+    // pool composes on the calling thread.
+    void Update(ECS::World& world, TerrainService& service, const TerrainModifierStackFrames& frames,
+                JobSystem::WorkStealingThreadPool* pool);
 
 private:
     friend struct TerrainColorMapBakerTestAccess;
@@ -80,18 +89,27 @@ private:
     {
         uint64 Revision = ~0ull;
         uint64 Stamp = 0;
+        // The newest gather whose colour zones are those that the maps show, so no older gather stays alive.
+        std::shared_ptr<const ModifierStack> Stack;
     };
 
     // Composes the map of one terrain that the query of Update reaches.
     void UpdateTerrain(ECS::World& world, TerrainService& service, const TerrainModifierStackFrames& frames,
                        ECS::EntityHandle entity, const Components::Terrain& terrain,
-                       const Components::WorldTransform& transform);
+                       const Components::WorldTransform& transform, JobSystem::WorkStealingThreadPool* pool);
 
-    // Composes the maps of a tiled terrain and writes into `state` the stamp and the residency revision they
-    // compose from. `state` is an entry of m_Tiled, so the function adds no entry to m_Tiled and erases none.
-    void UpdateTiledTerrain(TiledTerrainData& tiled, TiledState& state, const TerrainBakeFrame& frame,
-                            const TerrainColorGroundWrite& write, std::span<const ResolvedModifier> zones,
-                            uint64 zonesStamp);
+    // Composes the maps of a tiled terrain from the zones of `stack` (in the terrain's bake frame) and writes into
+    // `state` what they compose from. A change of the splat, the grass or a zone composes only the texels it reached.
+    // `state` is an entry of m_Tiled, so the function adds no entry to m_Tiled and erases none.
+    void UpdateTiledTerrain(TiledTerrainData& tiled, TiledState& state, const TerrainService& service,
+                            const TerrainBakeFrame& frame, const TerrainColorGroundWrite& write,
+                            const std::shared_ptr<const ModifierStack>& stack,
+                            JobSystem::WorkStealingThreadPool* pool);
+
+    // Makes `state` hold the gathered stack of `stack` and writes into `dirt` the ground where its zones differ from
+    // those that the maps show. False when that ground is not known: there was no stack, or no difference was found.
+    static bool TakeZoneChanges(TiledState& state, const std::shared_ptr<const ModifierStack>& stack,
+                                const TerrainService& service, const TerrainBakeFrame& frame, FrameGroundDirt& dirt);
 
     // Composes the coarse map of an atlas-backed terrain on its coarse splat (m_CoarseSplat). `exactX` and
     // `exactZ` receive the exact axes of the coarse lattice; the caller owns their buffers.

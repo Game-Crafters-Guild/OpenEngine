@@ -1,11 +1,14 @@
 #include "Assets/ShaderProgramAsset.h"
 #include "Core/Engine.h"
+#include "NewerAssetTable.h"
 #include "Rendering/Common/Utils.h"
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
 #include "Rendering/ShaderCache/ShaderStageRecord.h"
 #include "TestTempDir.h"
 
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -155,4 +158,29 @@ TEST_F(EngineShaderHookLifetimeTest, ARunWithoutAProjectRecordsNoStages)
     Config.WorkspaceDirectory = ".";
     ASSERT_TRUE(Engine.Initialize(Config));
     EXPECT_TRUE(Rendering::GetPrecompiledShaderFiles().StageRecord.empty()) << "the executable's folder";
+}
+
+// Each editor of a computer starts in the staging workspace. An asset table there that a newer editor wrote does not
+// stop an older one and stays as it is. In a project, such a table stops the start.
+TEST_F(EngineShaderHookLifetimeTest, ATableOfANewerEngineStopsTheStartOfAProjectOnly)
+{
+    const fs::path table = Temporary.Path() / kDefaultAssetDatabaseFile;
+    const std::string text =
+        TestUtils::AssetTableFormatLine(AssetDatabase::AssetStore_TextJsonl::kFormatVersion + 1) + "\n";
+    std::ofstream(table, std::ios::binary) << text;
+    std::ofstream(Temporary.Path() / "Assets" / "Rock.png") << "rock";
+    const auto readTable = [&table]
+    {
+        std::ifstream in(table, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+
+    Config.WorkspaceDirectoryIsFallback = true;
+    ASSERT_TRUE(Engine.Initialize(Config));
+    Engine.Shutdown();
+    EXPECT_EQ(readTable(), text);
+
+    Config.WorkspaceDirectoryIsFallback = false;
+    EXPECT_FALSE(Engine.Initialize(Config));
+    EXPECT_EQ(readTable(), text);
 }

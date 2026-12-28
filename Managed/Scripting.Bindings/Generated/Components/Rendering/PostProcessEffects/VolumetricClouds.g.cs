@@ -20,9 +20,10 @@ namespace GameEngine.Scripting
         Thunderhead = 4,
         CirrusVeil = 5,
         BrokenCeiling = 6,
+        CumulusField = 7,
     }
 
-    [StructLayout(LayoutKind.Explicit, Size = 148)]
+    [StructLayout(LayoutKind.Explicit, Size = 168)]
     [BuiltInComponent("GameEngine::Components::VolumetricClouds")]
     public partial struct VolumetricClouds : IComponent
     {
@@ -42,9 +43,9 @@ namespace GameEngine.Scripting
         public VolumetricCloudsPreset Preset
         {
             readonly get => m_Preset;
-            set => m_Preset = (uint)value <= 6u
+            set => m_Preset = (uint)value <= 7u
                 ? value
-                : throw new ArgumentOutOfRangeException(nameof(value), value, "VolumetricClouds.Preset is Custom, FairWeatherCumulus, Altocumulus, StratusOvercast, Thunderhead, CirrusVeil or BrokenCeiling.");
+                : throw new ArgumentOutOfRangeException(nameof(value), value, "VolumetricClouds.Preset is Custom, FairWeatherCumulus, Altocumulus, StratusOvercast, Thunderhead, CirrusVeil, BrokenCeiling or CumulusField.");
         }
 
         [FieldOffset(8)]
@@ -138,15 +139,30 @@ namespace GameEngine.Scripting
         public float PhaseFactor;
 
         [FieldOffset(132)]
-        public float TimeScale;
+        public float MultipleScattering;
 
         [FieldOffset(136)]
-        public float BaseSpeed;
+        public float SkyLighting;
 
         [FieldOffset(140)]
-        public float DetailSpeed;
+        public bool CastShadows;
 
         [FieldOffset(144)]
+        public float ShadowStrength;
+
+        [FieldOffset(148)]
+        public float ShadowDistance;
+
+        [FieldOffset(152)]
+        public float TimeScale;
+
+        [FieldOffset(156)]
+        public float BaseSpeed;
+
+        [FieldOffset(160)]
+        public float DetailSpeed;
+
+        [FieldOffset(164)]
         public float HistoryWeight;
     }
 }

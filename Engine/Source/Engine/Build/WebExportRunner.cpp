@@ -8,10 +8,14 @@
 #include "Engine/Build/CancellableShellProcess.h"
 #include "Engine/Build/GameConfig.h"
 #include "Engine/Build/MaterialVariantCookTool.h"
+#include "Engine/Build/OutputPromotion.h"
 #include "Platform/Process.h"
 #include "Types/PathUtils.h"
+#include "Types/StringUtils.h"
 
 #include <cstdlib>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace GameEngine {
@@ -130,10 +134,11 @@ bool RunWebExport(const BuildSettings& settings,
         outError = "Web export needs an open project. Open a project, then build again.";
         return false;
     }
-    if (settings.outputDirectory.empty() || settings.outputDirectory == settings.projectRoot)
+    // The export replaces the whole output folder at its end, so the folder check comes before any work.
+    // FinishWebExport checks the folder again after the script.
+    if (std::string refusal = BuildPipeline::DescribeOutputFolderRefusal(settings); !refusal.empty())
     {
-        outError = "Web export output directory resolves to the project root, and the export "
-                   "replaces that directory. Set a build folder in Settings > Build > Web.";
+        outError = std::move(refusal);
         return false;
     }
     if (!HasExactUtf8Form(settings.outputDirectory))
@@ -201,9 +206,15 @@ bool RunWebExport(const BuildSettings& settings,
         return false;
     }
 
-    // The export's own scratch folder beside its output (the script replaces the output folder):
-    // the generated game.config, the content list and the stripped scenes, removed after the run.
-    std::filesystem::path scratch = settings.outputDirectory;
+    // The script writes the dist into the staging folder beside the output folder. The output folder changes only
+    // in FinishWebExport, so a failed or cancelled export leaves it as it was.
+    const std::filesystem::path staging = PrepareWebExportStaging(settings.outputDirectory, outError);
+    if (staging.empty())
+        return false;
+
+    // The export's own scratch folder beside its output: the generated game.config, the content list and the
+    // stripped scenes, removed after the run.
+    std::filesystem::path scratch = staging;
     scratch += ".web-export";
     std::filesystem::remove_all(scratch, ec);
     std::filesystem::create_directories(scratch, ec);
@@ -224,8 +235,10 @@ bool RunWebExport(const BuildSettings& settings,
     // stages exactly this list.
     const auto contentList = scratch / kWebExportContentListName;
     std::vector<std::string> contentWarnings;
-    if (!StageWebExportContent(EngineCore::GetInstance().GetAssetManager(), settings,
-                               EngineCore::GetInstance().GetResolvedAssetRoot(), scratch, contentWarnings, outError))
+    const EditorOnlyComponentNames* const editorOnly = pipeline.TakeEditorOnlyComponents(outError);
+    if (!editorOnly || !StageWebExportContent(EngineCore::GetInstance().GetAssetManager(), settings,
+                                              EngineCore::GetInstance().GetResolvedAssetRoot(), scratch, *editorOnly,
+                                              contentWarnings, outError))
     {
         std::filesystem::remove_all(scratch, ec);
         return false;
@@ -236,12 +249,20 @@ bool RunWebExport(const BuildSettings& settings,
             onLine("warning: " + warning);
     }
 
+    // The script waits for the tools that it starts. They write into the staging folder, which the next export clears.
     ProcessLaunch launch{.Executable = PathToUtf8(python.Executable),
                          .Arguments = {PathToUtf8(exportScript), "--project", PathToUtf8(settings.projectRoot),
                                        "--game-config", PathToUtf8(generatedConfig), "--content-list",
-                                       PathToUtf8(contentList), "--out", PathToUtf8(settings.outputDirectory),
+                                       PathToUtf8(contentList), "--out", PathToUtf8(staging),
                                        "--template", PathToUtf8(playerTemplate), "--shaderpkg-dir",
-                                       PathToUtf8(shaderPackages), "--material-cook", PathToUtf8(materialCook)}};
+                                       PathToUtf8(shaderPackages), "--material-cook", PathToUtf8(materialCook)},
+                         .CancelEndsProcessTree = true};
+    if (const std::filesystem::path imported = scratch / kWebExportImportedMaterialsName;
+        std::filesystem::is_directory(imported, ec))
+    {
+        launch.Arguments.emplace_back("--imported-materials");
+        launch.Arguments.push_back(PathToUtf8(imported));
+    }
 #if !defined(_WIN32)
     // The cook starts glslc; a Finder-launched Editor inherits a PATH
     // without the usual package-manager prefixes.
@@ -270,7 +291,40 @@ bool RunWebExport(const BuildSettings& settings,
             outError += ": " + lastLine;
         return false;
     }
-    return true;
+    return FinishWebExport(settings.outputDirectory, [&pipeline]() { return pipeline.IsCancelled(); }, onLine, outError);
+}
+
+std::filesystem::path PrepareWebExportStaging(const std::filesystem::path& outputDirectory, std::string& outError)
+{
+    const std::filesystem::path staging = ExportStagingFolder(outputDirectory);
+    std::error_code ec;
+    std::filesystem::remove_all(staging, ec);
+    if (ec)
+    {
+        outError = "Cannot clear the Web export's staging folder '" + PathToNativeUtf8(staging.lexically_normal()) +
+                   "' (" + ec.message() + "). Close any program that uses a file in it, then build again.";
+        return {};
+    }
+    return staging;
+}
+
+bool FinishWebExport(const std::filesystem::path& outputDirectory,
+                     const std::function<bool()>& shouldCancel,
+                     const std::function<void(const std::string& line)>& onLine,
+                     std::string& outError)
+{
+    std::vector<std::string> errors;
+    std::vector<std::string> warnings;
+    const bool promoted = PromoteFinishedExport(ExportStagingFolder(outputDirectory), outputDirectory, errors,
+                                                warnings, shouldCancel);
+    for (const std::string& warning : warnings)
+    {
+        if (onLine)
+            onLine("warning: " + warning);
+    }
+    if (!promoted)
+        outError = Join(errors, " ");
+    return promoted;
 }
 
 } // namespace GameEngine

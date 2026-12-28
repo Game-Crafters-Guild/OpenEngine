@@ -5,10 +5,10 @@
 // Mirrors UserModuleBuildLoadTest (C10): a fixture module source is written to
 // a scratch dir, the standalone user project is generated and built with a
 // real cmake + MSVC invocation, and the DLL is loaded through the standard
-// NativeScriptManager pipeline (ABI version + toolchain fingerprint gates
-// included). The module links BOTH import libs — Engine and EditorSDK — the
-// exact shape the editor gives Editor-kind package modules; the interface
-// paths arrive via the CMake-generated `editorsdk_config.txt` next to the exe.
+// NativeScriptManager pipeline (the check of its engine version included).
+// The module links BOTH import libs — Engine and EditorSDK — the exact shape
+// the editor gives Editor-kind package modules; the interface paths arrive
+// via the CMake-generated `editorsdk_config.txt` next to the exe.
 //
 // The test calls EditorPluginRegistry::RegisterInspectors() BEFORE loading,
 // reproducing real ordering (editor startup pass runs before packages load at
@@ -35,10 +35,12 @@
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "NativeScripting/NativeBuildConfig.h"
 #include "NativeScripting/NativeScriptManager.h"
+#include "NativeScripting/SdkManifest.h" // ReadSdkInterface
 #include "Engine/Build/BuildPipeline.h"
 
 #include "../ModuleBuildConfigFile.h"
 
+#include <EngineInterface.h> // GE_EDITOR_INTERFACE
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -154,7 +156,8 @@ ns::NativeBuildConfig MakeEditorModuleConfig(const tu::ModuleBuildConfigValues& 
     config.CMakeExe = tu::ModuleBuildConfigValue(kv, "cmake");
     config.Config = tu::ModuleBuildConfigValue(kv, "config");
     config.EngineImportLib = tu::ModuleBuildConfigValue(kv, "importlib");
-    config.EngineBinary = tu::ModuleBuildConfigValue(kv, "enginebinary");
+    config.EngineInterfaceHeader = tu::ModuleBuildConfigValue(kv, "interface");
+    config.Interface = ns::ReadSdkInterface(config.EngineInterfaceHeader).value_or(ns::SdkInterface{});
     config.SdkEntrySource = tu::ModuleBuildConfigValue(kv, "sdkentry");
     config.StampScript = tu::ModuleBuildConfigValue(kv, "stampscript");
     config.BuildLockTool = tu::ModuleBuildConfigValue(kv, "buildlock");
@@ -170,7 +173,6 @@ ns::NativeBuildConfig MakeEditorModuleConfig(const tu::ModuleBuildConfigValues& 
     for (const auto& option : tu::ModuleBuildConfigList(kv, "options"))
         config.CompileOptions.push_back(option);
     config.EditorImportLib = tu::ModuleBuildConfigValue(kv, "editorimportlib");
-    config.EditorBinary = tu::ModuleBuildConfigValue(kv, "editorbinary");
     for (const auto& d : tu::ModuleBuildConfigList(kv, "editorincludes"))
         config.EditorIncludeDirs.emplace_back(d);
     return config;
@@ -222,6 +224,7 @@ TEST(EditorModuleBuildLoad, AiAssistantEditorModuleBuildsAndRegistersPanel)
 
     ns::NativeScriptManager manager;
     ASSERT_TRUE(manager.Initialize());
+    manager.SetEditorInterface(GE_EDITOR_INTERFACE);
     ASSERT_NO_FATAL_FAILURE(RunAndExpectSuccess(manager, config));
 
     ed::EditorPanelDescriptor panel;
@@ -266,6 +269,7 @@ TEST(EditorModuleBuildLoad, EditorKindModuleBuildsAgainstEditorSdkAndRegisters)
 
     ns::NativeScriptManager manager;
     ASSERT_TRUE(manager.Initialize());
+    manager.SetEditorInterface(GE_EDITOR_INTERFACE);
     ns::NativeBuildResult buildResult;
     ASSERT_NO_FATAL_FAILURE(RunAndExpectSuccess(manager, config, &buildResult));
 
@@ -372,7 +376,6 @@ TwoHalfPackage MakeTwoHalfPackage(const tu::ModuleBuildConfigValues& kv, const c
 
     package.Runtime = MakeEditorModuleConfig(kv, packageRoot / "rb", native, "SimCore");
     package.Runtime.EditorImportLib.clear();
-    package.Runtime.EditorBinary.clear();
     package.Runtime.EditorIncludeDirs.clear();
     package.Runtime.PackageRootDir = packageRoot;
     package.Runtime.PublicIncludeDirs = {native / "Include"};
@@ -414,6 +417,7 @@ TEST(EditorModuleBuildLoad, AnEditorHalfThatKeepsItsBuildAfterItsRuntimeHalfLoad
     JobSystem::WorkStealingThreadPool pool(2);
     ns::NativeScriptManager manager;
     ASSERT_TRUE(manager.Initialize(&pool));
+    manager.SetEditorInterface(GE_EDITOR_INTERFACE);
     manager.SetPackageModuleConfigs({package.Runtime, package.Editor});
     std::vector<ns::NativeBuildResult> results;
     manager.SetBuildCompletedCallback([&results](const ns::NativeBuildResult& result) { results.push_back(result); });
@@ -445,6 +449,7 @@ TEST(EditorModuleBuildLoad, ThePlayExitFlushWarnsAnEditorHalfOnlyWhenItsOwnBuild
     JobSystem::WorkStealingThreadPool pool(2);
     ns::NativeScriptManager manager;
     ASSERT_TRUE(manager.Initialize(&pool));
+    manager.SetEditorInterface(GE_EDITOR_INTERFACE);
     manager.SetPackageModuleConfigs({package.Runtime, package.Editor});
     std::vector<ns::NativeBuildResult> results;
     manager.SetBuildCompletedCallback([&results](const ns::NativeBuildResult& result) { results.push_back(result); });
@@ -501,7 +506,6 @@ TEST(EditorModuleBuildLoad, ThePlayExitFlushWarnsAnEditorHalfOnlyWhenItsOwnBuild
     WriteHalfFile(otherSource / "Other.cpp", "int GeOtherDepth() { return 1; }\n");
     ns::NativeBuildConfig other = MakeEditorModuleConfig(kv, otherSource.parent_path() / "b", otherSource, "OtherCore");
     other.EditorImportLib.clear();
-    other.EditorBinary.clear();
     other.EditorIncludeDirs.clear();
     manager.SetPackageModuleConfigs({package.Runtime, package.Editor, other});
     manager.SetHotReloadDeferred(true);
@@ -545,6 +549,7 @@ TEST(EditorModuleBuildLoad, EztreeEditorModuleBuildsAndRegistersRealPlugin)
 
     ns::NativeScriptManager manager;
     ASSERT_TRUE(manager.Initialize());
+    manager.SetEditorInterface(GE_EDITOR_INTERFACE);
     ASSERT_NO_FATAL_FAILURE(RunAndExpectSuccess(manager, config));
 
     EXPECT_TRUE(PluginRegisteredWithId("ezTree"))
@@ -619,6 +624,7 @@ TEST(EditorModuleBuildLoad, UnityImportEditorModuleBuildsAndRegistersMenuAndOver
 
     ns::NativeScriptManager manager;
     ASSERT_TRUE(manager.Initialize());
+    manager.SetEditorInterface(GE_EDITOR_INTERFACE);
     ASSERT_NO_FATAL_FAILURE(RunAndExpectSuccess(manager, config));
 
     // The Tools-menu item registered with a native-range command id.
@@ -683,6 +689,7 @@ TEST(EditorModuleBuildLoad, GitVcsEditorModuleBuildsAndRegistersProvider)
 
     ns::NativeScriptManager manager;
     ASSERT_TRUE(manager.Initialize());
+    manager.SetEditorInterface(GE_EDITOR_INTERFACE);
     ASSERT_NO_FATAL_FAILURE(RunAndExpectSuccess(manager, config));
 
     ASSERT_TRUE(ed::EditorVcsProviderRegistry::Get().TryGet("git", provider));
@@ -772,6 +779,7 @@ TEST(EditorModuleBuildLoad, SvnVcsEditorModuleBuildsAndRegistersProvider)
 
     ns::NativeScriptManager manager;
     ASSERT_TRUE(manager.Initialize());
+    manager.SetEditorInterface(GE_EDITOR_INTERFACE);
     ASSERT_NO_FATAL_FAILURE(RunAndExpectSuccess(manager, config));
 
     // The provider descriptor registered into the process-wide registry with
@@ -846,6 +854,7 @@ TEST(EditorModuleBuildLoad, DiversionVcsEditorModuleBuildsAndRegistersProvider)
 
     ns::NativeScriptManager manager;
     ASSERT_TRUE(manager.Initialize());
+    manager.SetEditorInterface(GE_EDITOR_INTERFACE);
     ASSERT_NO_FATAL_FAILURE(RunAndExpectSuccess(manager, config));
 
     // The provider descriptor registered into the process-wide registry with
@@ -922,6 +931,7 @@ TEST(EditorModuleBuildLoad, LoreVcsEditorModuleBuildsAndRegistersProvider)
 
     ns::NativeScriptManager manager;
     ASSERT_TRUE(manager.Initialize());
+    manager.SetEditorInterface(GE_EDITOR_INTERFACE);
     ASSERT_NO_FATAL_FAILURE(RunAndExpectSuccess(manager, config));
 
     // The provider descriptor registered into the process-wide registry.
@@ -1019,7 +1029,7 @@ public:
 class RefusedVcsIntegration final : public GameEngine::IVCSIntegration
 {
 public:
-    bool Initialize(const std::filesystem::path&, const std::filesystem::path&) override { return false; }
+    bool Initialize(const std::filesystem::path&, GameEngine::VCSStatusPollHost&, const std::filesystem::path&) override { return false; }
     void Shutdown() override {}
     bool IsAvailable() const override { return false; }
     bool IsRepository() const override { return false; }
@@ -1031,7 +1041,10 @@ public:
     bool Remove(const std::filesystem::path&) override { return false; }
     bool Move(const std::filesystem::path&, const std::filesystem::path&) override { return false; }
     bool Commit(const std::string&) override { return false; }
-    bool Update() override { return false; }
+    GameEngine::VCSOperationResult Update(const std::atomic<bool>&) override
+    {
+        return {GameEngine::VCSOperationOutcome::Failed, {}};
+    }
     bool Revert(const std::filesystem::path&) override { return false; }
     bool IsIgnored(const std::filesystem::path&) override { return false; }
     void RefreshStatus(const std::filesystem::path&) override {}
@@ -1086,7 +1099,7 @@ struct RefusedRegistrar
         GameEngine::Editor::EditorMenuRegistry::Get().RegisterDirectoryMenuItem(
             {.Path = "Refused Fixture Folder Item",
              .Action = [](const std::filesystem::path&) {
-                 return GameEngine::Editor::EditorDirectoryItemOutcome::NoFile();
+                 return GameEngine::Editor::EditorMenuItemOutcome::NoFile();
              }});
         GameEngine::Editor::EditorMenuRegistry::Get().RegisterCommand(
             {kRefusedCommandId, [](std::string*) { return true; }});
@@ -1102,7 +1115,7 @@ struct RefusedRegistrar
         vcsProvider.DisplayName = "Refused VCS";
         vcsProvider.Detect = [](const std::filesystem::path&) { return false; };
         vcsProvider.Integration = []() -> GameEngine::IVCSIntegration& { return vcsIntegration; };
-        vcsProvider.Initialize = [](const std::filesystem::path&, std::function<void()>) { return false; };
+        vcsProvider.Initialize = [](const std::filesystem::path&, GameEngine::VCSStatusPollHost&, std::function<void()>) { return false; };
         GameEngine::Editor::EditorVcsProviderRegistry::Get().RegisterProvider(std::move(vcsProvider));
 
         GameEngine::Editor::DebugRequestGate gate;
@@ -1141,24 +1154,13 @@ RefusedRegistrar s_RefusedRegistrar;
 )cpp";
 
 constexpr const char* kRefusedEntrySource = R"cpp(
-#include "NativeScripting/NativeScriptingABI.h"
+#include "NativeScripting/UserModuleMark.inl"
 
 extern "C" {
 
-GE_USERAPI uint32_t GE_UserModule_AbiVersion_v1(void)
-{
-    return GE_USERMODULE_ABI_VERSION;
-}
-
-GE_USERAPI void GE_UserModule_ToolchainFingerprint_v1(GE_ToolchainFingerprint* out)
-{
-    GE_FillToolchainFingerprint(out);
-    out->CrtId ^= 1u;
-}
-
 GE_USERAPI int GE_UserModule_Register_v1(const GE_UserModuleHostApi*)
 {
-    return 0;
+    return 17;
 }
 
 GE_USERAPI void GE_UserModule_Unregister_v1(const GE_UserModuleHostApi*)
@@ -1200,6 +1202,7 @@ TEST(EditorModuleBuildLoad, RefusedEditorModuleLeavesNoDanglingRegistrations)
 
     ns::NativeScriptManager manager;
     ASSERT_TRUE(manager.Initialize());
+    manager.SetEditorInterface(GE_EDITOR_INTERFACE);
     const GameEngine::EventSubscription editorPurge = manager.AddModuleRegistrationPurgeHandler(
         &ed::EditorModuleRegistries::PurgeModuleRegistrations);
 
@@ -1209,7 +1212,7 @@ TEST(EditorModuleBuildLoad, RefusedEditorModuleLeavesNoDanglingRegistrations)
                                  << (result.Output.size() > 4000
                                          ? result.Output.substr(result.Output.size() - 4000)
                                          : result.Output);
-    EXPECT_FALSE(result.Loaded) << "mismatched CrtId must be refused by the handshake";
+    EXPECT_FALSE(result.Registered) << "a module that refuses its registration counts as registered";
     EXPECT_FALSE(result.Success());
     EXPECT_EQ(manager.LoadedModuleImageCount(), 0u);
 

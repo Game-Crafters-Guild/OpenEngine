@@ -1,7 +1,7 @@
 // Type test of the public declarations: the day-one calls compile, and each misuse below is
 // a type error (tsc fails on a @ts-expect-error with no error). check-declarations.mjs also
 // compiles the README's and llms.txt's examples as written.
-import { Engine, OrbitControls, Light, Camera, SkyEnvironment, Transform, OpenEngineError } from '@game-crafters-guild/openengine-web';
+import { Engine, OrbitControls, Light, Camera, SkyEnvironment, Transform, DDGIVolume, MeshRenderer, OpenEngineError } from '@game-crafters-guild/openengine-web';
 import type { Entity, Scene } from '@game-crafters-guild/openengine-web';
 
 export async function daySnippet(canvas: HTMLCanvasElement): Promise<void> {
@@ -33,6 +33,7 @@ export function componentDoor(entity: Entity): void {
     entity.transform.parent = null;
     entity.set(SkyEnvironment, { sunLight: entity });
     entity.set(SkyEnvironment, { sunLight: null });
+    entity.set(DDGIVolume, { skyIntensity: 0.5 });
     entity.set(Transform, { position: [1e9 + 0.25, 0, 0], basis: [1, 0, 0, 0, 1, 0, 0, 0, 1] });
     // @ts-expect-error a position is three numbers
     entity.set(Transform, { position: [0, 0] });
@@ -89,4 +90,8 @@ export function misuse(entity: Entity, error: OpenEngineError): void {
     // @ts-expect-error the error codes are a closed set
     const code: 'Oops' = error.code;
     void code;
+    // @ts-expect-error the runtime field is skyIntensity, not skyLight
+    entity.set(DDGIVolume, { skyLight: 0.5 });
+    // @ts-expect-error meshGpuHandleId is @ge-hidden and absent from runtime reflection
+    entity.set(MeshRenderer, { meshGpuHandleId: 0n });
 }

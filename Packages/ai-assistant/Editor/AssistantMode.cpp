@@ -7,7 +7,8 @@ namespace
 constexpr AssistantModeChoice kModes[] = {
     {AssistantMode::ReadOnly, "readOnly", "Read only", "Read", "Looks and answers; changes nothing, not even the view."},
     {AssistantMode::Auto, "auto", "Auto", "Auto",
-     "Edits you can undo run; anything that cannot be undone asks you first."},
+     "Edits you can undo run. Actions that cannot be undone ask you first, but its clicks and key presses "
+     "never ask."},
     {AssistantMode::AskBeforeEveryEdit, "ask", "Ask before every edit", "Ask",
      "Looks and moves the view; asks you before every edit."},
     {AssistantMode::EditFreely, "editFreely", "Edit freely", "Edit",

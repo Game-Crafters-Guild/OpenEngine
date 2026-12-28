@@ -105,20 +105,20 @@ static std::string ComputeFallbackThumbnail(const std::filesystem::path& assetPa
     const bool isAudio = assetType == AssetType::Audio;
     const bool isVideo = assetType == AssetType::Video;
 
-    std::string relStr;
+    std::string relativePath;
     std::error_code ec;
 
     if (isImage && !assetsRoot.empty())
     {
-        auto rel = std::filesystem::relative(assetPath, assetsRoot, ec);
-        if (!ec && !rel.empty())
+        auto relative = std::filesystem::relative(assetPath, assetsRoot, ec);
+        if (!ec && !relative.empty())
         {
-            relStr = rel.generic_string();
+            relativePath = PathToUtf8(relative);
         }
     }
 
     // Fallbacks for image assets when relative() fails or assetsRoot is empty.
-    if (isImage && relStr.empty())
+    if (isImage && relativePath.empty())
     {
         std::error_code ecAbs;
         auto assetAbs = std::filesystem::absolute(assetPath, ecAbs);
@@ -126,7 +126,7 @@ static std::string ComputeFallbackThumbnail(const std::filesystem::path& assetPa
         {
             // No assets root: the answer is the image's whole absolute path. The empty root never
             // goes through absolute(): libc++ makes it the working folder, MSVC's library leaves it empty.
-            relStr = assetAbs.generic_string();
+            relativePath = PathToUtf8(assetAbs);
         }
         else if (!ecAbs)
         {
@@ -135,19 +135,19 @@ static std::string ComputeFallbackThumbnail(const std::filesystem::path& assetPa
             auto rootAbs = std::filesystem::absolute(assetsRoot, ecAbs);
             if (!ecAbs)
             {
-                relStr = RelativePathUnderRoot(assetAbs, rootAbs).generic_string();
+                relativePath = PathToUtf8(RelativePathUnderRoot(assetAbs, rootAbs));
             }
         }
 
         // As a last resort, if the asset path is already relative, use it
         // as-is. This still keeps the contract of returning a path relative
         // to the Assets/ root from the editor's point of view.
-        if (relStr.empty() && assetPath.is_relative())
+        if (relativePath.empty() && assetPath.is_relative())
         {
-            relStr = assetPath.generic_string();
+            relativePath = PathToUtf8(assetPath);
         }
 
-        if (relStr.empty())
+        if (relativePath.empty())
         {
             Logger::Log::Warning(
                 "ThumbnailService: failed to compute relative path for image '{}' (assetsRoot='{}')",
@@ -158,24 +158,24 @@ static std::string ComputeFallbackThumbnail(const std::filesystem::path& assetPa
     // Non-image assets: provide a sensible default for common model types so
     // that FBX/OBJ/GLTF/etc. fall back to the editor's model icon,
     // Assets/Icons/3d.svg, when no dedicated handler is registered.
-    if (!isImage && isModel && relStr.empty())
+    if (!isImage && isModel && relativePath.empty())
     {
-        relStr = "Icons/3d.svg";
+        relativePath = "Icons/3d.svg";
     }
 
     // Audio assets: use music note icon.
-    if (!isImage && isAudio && relStr.empty())
+    if (!isImage && isAudio && relativePath.empty())
     {
-        relStr = "Icons/music-note-icon@64px.svg";
+        relativePath = "Icons/music-note-icon@64px.svg";
     }
 
     // Video assets: use video camera icon.
-    if (!isImage && isVideo && relStr.empty())
+    if (!isImage && isVideo && relativePath.empty())
     {
-        relStr = "Icons/videocam.svg";
+        relativePath = "Icons/videocam.svg";
     }
 
-    return relStr;
+    return relativePath;
 }
 
 } // namespace
@@ -269,7 +269,7 @@ size_t ThumbnailService::GenerateFolderThumbnails(const std::filesystem::path& f
     if (!modelHandler)
         return 0;
 
-    // Registry paths arrive folded, so "under the folder" is a key question.
+    // A caller can spell the folder in other letters, so "under the folder" is a key question.
     const std::string folderKey = AssetPathKey(folder);
     std::vector<ModelThumbnailHandler::BakeItem> items;
     std::vector<std::filesystem::path> missingFromDisk;
@@ -294,7 +294,7 @@ size_t ThumbnailService::GenerateFolderThumbnails(const std::filesystem::path& f
     }
     const size_t queued = modelHandler->QueueBakes(items, missingFromDisk);
     Logger::Log::Info("Thumbnails: queued {} of {} assets under '{}' for baking; {} listed but not on disk",
-                      queued, items.size(), folder.string(), missingFromDisk.size());
+                      queued, items.size(), PathToUtf8(folder), missingFromDisk.size());
     return queued;
 }
 
@@ -581,7 +581,7 @@ std::string ThumbnailService::GetOrRequestLocked(const std::filesystem::path& as
     // still route to the best handler (model thumbnails, etc.).
     if (assetType == AssetType::Unknown)
     {
-        const std::string ext = assetPath.has_extension() ? assetPath.extension().string() : std::string();
+        const std::string ext = assetPath.has_extension() ? PathToUtf8(assetPath.extension()) : std::string();
         if (!ext.empty())
         {
             assetType = GetAssetTypeFromExtension(ext.c_str());
@@ -641,10 +641,10 @@ std::string ThumbnailService::GetOrRequestLocked(const std::filesystem::path& as
     // cell on every rebuild, and the interactive editor initialises the logger
     // at Debug (Apps/Editor/Source/main.cpp), so a per-call line floods the log
     // at any level a developer would actually run.
-    if (m_LoggedPaths.insert(assetPath.generic_string()).second)
+    if (m_LoggedPaths.insert(PathToUtf8(assetPath)).second)
     {
         Logger::Log::Debug("ThumbnailService::GetOrRequest: path='{}' assetType={}",
-                           assetPath.string(), static_cast<int>(assetType));
+                           PathToUtf8(assetPath), static_cast<int>(assetType));
     }
 
     // Material thumbnails are rendered via the model handler (shared ECS world,
@@ -673,7 +673,7 @@ std::string ThumbnailService::GetOrRequestLocked(const std::filesystem::path& as
             const auto cacheTime = std::filesystem::last_write_time(cachePath, ecCache);
             if (!ecSrc && !ecCache && cacheTime >= srcTime)
             {
-                const std::string absStr = cachePath.generic_string();
+                const std::string absStr = PathToUtf8(cachePath);
                 if (onReady)
                     onReady(absStr);
                 return absStr;
@@ -702,15 +702,13 @@ std::string ThumbnailService::GetOrRequestLocked(const std::filesystem::path& as
     // Written by Editor::SceneThumbnailCapture after each scene save.
     if (assetType == AssetType::Scene && !m_CacheRoot.empty())
     {
-        const std::size_t h = std::hash<std::string>{}(assetPath.string());
-        const std::filesystem::path cachePath = m_CacheRoot /
-            ("scenethumb_" + std::to_string(h) + ".png");
+        const std::filesystem::path cachePath = m_CacheRoot / MakeSceneCacheFileName(assetPath);
         std::error_code ec;
         if (std::filesystem::exists(cachePath, ec))
         {
             // Return the absolute path — the UI layer accepts both abs and
             // relative paths (VideoThumbnailHandler does the same).
-            const std::string absStr = cachePath.generic_string();
+            const std::string absStr = PathToUtf8(cachePath);
             if (onReady)
                 onReady(absStr);
             return absStr;
@@ -747,7 +745,7 @@ std::string ThumbnailService::GetOrRequestLocked(const std::filesystem::path& as
             {
                 if (ModelThumbnailHandler* models = FindModelHandler())
                     models->ReleaseGridSlotServedByPng(meta.Guid);
-                const std::string absStr = cachePath.generic_string();
+                const std::string absStr = PathToUtf8(cachePath);
                 if (onReady)
                     onReady(absStr);
                 return absStr;
@@ -835,6 +833,11 @@ std::string ThumbnailService::GetOrRequestLocked(const std::filesystem::path& as
     return rel;
 }
 
+std::string ThumbnailService::MakeSceneCacheFileName(const std::filesystem::path& scenePath)
+{
+    return "scenethumb_" + std::to_string(Hashing::Fnv1a64(PathToNativeUtf8(scenePath))) + ".png";
+}
+
 bool ThumbnailService::IsEngineThumbnailReadyForWindow(uint64_t windowId,
                                                        const std::string& engineName) const
 {
@@ -895,20 +898,15 @@ void ThumbnailService::EnsureEngineThumbnailRequested(uint64_t windowId,
     }
 }
 
-bool ThumbnailService::RegisterReadyThumbnails(uint64_t windowId, UIManager* ui)
-{
-    return RegisterReadyThumbnailsRG(windowId, ui, nullptr);
-}
-
 bool ThumbnailService::RegisterReadyThumbnailsRG(uint64_t windowId, UIManager* ui,
-                                                 Rendering::RenderGraph::RGFrame* pureFrame)
+                                                 Rendering::RenderGraph::RGFrame& frame)
 {
     ResumeBrowserThumbnails(windowId, ui);
     std::lock_guard<std::mutex> lock(m_Mutex);
     bool changed = false;
     for (auto& [type, handler] : m_Handlers)
     {
-        if (handler && handler->RegisterReadyThumbnailsRG(windowId, ui, pureFrame))
+        if (handler && handler->RegisterReadyThumbnailsRG(windowId, ui, frame))
             changed = true;
     }
     return changed;

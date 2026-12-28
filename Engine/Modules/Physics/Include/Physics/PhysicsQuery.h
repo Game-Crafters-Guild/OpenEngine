@@ -13,6 +13,8 @@ struct CollisionFilter
     uint32 layerMask = 0xFFFFFFFFu;
     /// Sensors (trigger bodies) are passed through when set, and seen like solid bodies when not.
     bool ignoreSensors = false;
+    /// This body is passed through: the one that asks, for a ray that starts inside it. None by default.
+    BodyHandle ignoredBody{};
 
     bool PassesLayer(CollisionLayer layer) const
     {

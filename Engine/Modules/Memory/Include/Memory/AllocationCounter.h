@@ -20,4 +20,21 @@ namespace GameEngine::Memory::Detail
 /// counter in `Engine.dll`; on macOS and Linux it is exported by default visibility.
 bool OnAllocation(std::size_t bytes);
 
+#if defined(__APPLE__)
+/// Registers the Mach-O image that contains `addressInImage` as a counted image so
+/// allocations made by that image (directly or through `libc++`/`libc++abi`) reach
+/// the counter. Reference-counted per image; returns the header handle for
+/// `UnregisterCountedImage`.
+const void* RegisterCountedImage(const void* addressInImage) noexcept;
+
+/// Releases one registration of the Mach-O image returned by `RegisterCountedImage`.
+void UnregisterCountedImage(const void* imageHeader) noexcept;
+
+/// Attributes a global `operator new` request on macOS to its calling image and
+/// forwards requests from registered images to `OnAllocation`. `callerAddress` is the
+/// direct return address of `operator new` and `callerFrame` is the caller's saved
+/// frame pointer.
+bool OnAllocationFromCaller(std::size_t bytes, const void* callerAddress, const void* callerFrame);
+#endif
+
 } // namespace GameEngine::Memory::Detail

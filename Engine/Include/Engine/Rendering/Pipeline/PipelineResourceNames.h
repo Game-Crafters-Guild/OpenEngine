@@ -46,10 +46,11 @@ inline constexpr const char* MotionVectors = "View.MotionVectors";
 // View.DepthResolvedPostOcean.
 inline constexpr const char* SSRHiZ = "View.SSRHiZ";
 // Forward-pass MRT slice: .rg = octahedral VIEW-space normal, .b = perceptual
-// roughness, .a = metallic. Written only under MaterialKeyword::SSSRNormalRoughness.
+// roughness, .a = metallic. Written under MaterialKeyword::SSSRNormalRoughness
+// or MaterialKeyword::NormalRoughness.
 // A consumer with its own per-view target for the slice (the DDGI glossy
 // resolve's shading-normal history) hands it to ReflectionsProvider instead
-// of resolving this name; the *Written publish below then names that texture.
+// of resolving this name; when SSR is active, the *Written publish names it.
 inline constexpr const char* NormalRoughness = "View.NormalRoughness";
 // Forward base-lobe evaluation. Weight.rgb * Radiance.rgb is exactly the
 // replaceable indirect specular; the two alpha channels encode its direction.
@@ -64,13 +65,14 @@ inline constexpr const char* SSRSpecularRadiance = "View.SSRSpecularRadiance";
 inline constexpr const char* NormalRoughnessWritten = "View.NormalRoughness.Written";
 inline constexpr const char* SSRSpecularWeightWritten = "View.SSRSpecularWeight.Written";
 inline constexpr const char* SSRSpecularRadianceWritten = "View.SSRSpecularRadiance.Written";
-// DDGI scaled glossy-reflection resolve outputs (one per baked lobe),
-// published by WorldRenderNode on frames it declares the resolve pass
-// (DDGIProbeFeature::DeclareGlossyResolveForView) so the phase-B recover
-// pass (ScatterBNode) binds the same textures the phase-A world pass did.
+// The view's DDGI resolve outputs (rough, glossy, irradiance), published by WorldRenderNode on frames it
+// declares the resolve.
 inline constexpr const char* DDGIResolveRough = "View.DDGIResolveRough";
 inline constexpr const char* DDGIResolveGlossy = "View.DDGIResolveGlossy";
 inline constexpr const char* DDGIResolveIrradiance = "View.DDGIResolveIrradiance";
+// R16F, on the late transparent pass's raster: the luminance late transparents added to each pixel this
+// frame (reactive_mask.glsl). Published only on frames TemporalReactiveMask attaches it; TemporalAA reads it.
+inline constexpr const char* ReactiveMask = "View.ReactiveMask";
 inline constexpr const char* EffectiveColor = "View.EffectiveColor";
 inline constexpr const char* DepthResolvedPostOcean = "View.DepthResolvedPostOcean";
 // Split-active only (internal-resolution rendering): the caller's

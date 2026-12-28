@@ -12,20 +12,34 @@
 // exactly that wherever the cascades are shallower than the floor (a scene a
 // few metres across seen from a metre or two).
 //
-// The fraction is bounded by the cascade fit: the next cascade's box holds the
-// band only as far as the slice overlap the fit adds before its split
-// (kCascadeOverlapFraction, 20 % of the next cascade's range, in
-// ShadowMapRenderFeature.cpp), and a lookup outside that box reads lit.
-// CascadeReceiverFit.BoxesHoldTheAirInFrontOfTheReceivers pins it: 0.175
-// holds, 0.2 does not at a shallow orthographic strategy camera. Within that
-// bound the band is as wide as it can be, to hide the next cascade's coarser
-// texels. ShadowMapRenderFeature::CascadeBlendBand mirrors this on the CPU.
+// The cascade fit starts the next cascade's slice no later than this band, so
+// its box holds every lookup in the band (a lookup outside a box reads lit).
+// ShadowMapRenderFeature::CascadeBlendBand mirrors this on the CPU, and
+// CascadeReceiverFit.EachCascadeBoxHoldsTheBlendBandBeforeItAlsoWhenThatBandIsLongerThanItsSlice
+// pins the rule.
 const float kCascadeBlendFraction = 0.175;
 
 // Band before the far split of a cascade `cascadeRange` deep (world units).
 float GE_CascadeBlendBand(float cascadeRange)
 {
     return cascadeRange * kCascadeBlendFraction;
+}
+
+// The cascade that a lookup at view depth `linearDepth` (world units) reads: the first of the `count` cascades whose
+// split in `splits` lies past that depth, else the last. Every reader of the sun cascades selects with it, and
+// ShadowMapRenderFeature::CascadeReaderDepthRange culls each cascade's casters to the depths that it gives.
+int GE_ShadowCascadeAtDepth(float linearDepth, vec4 splits, int count)
+{
+    int cascade = count - 1;
+    for (int i = 0; i < count; ++i)
+    {
+        if (linearDepth < splits[i])
+        {
+            cascade = i;
+            break;
+        }
+    }
+    return cascade;
 }
 
 #endif // GE_SHADOW_CASCADE_BLEND_GLSL

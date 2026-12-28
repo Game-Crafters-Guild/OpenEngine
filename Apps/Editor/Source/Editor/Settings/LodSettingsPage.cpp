@@ -3,6 +3,7 @@
 #include "Core/Engine.h"
 #include "Editor/Settings/EditorSettingsRegistry.h"
 #include "Editor/Settings/LodProjectSettingsWriter.h"
+#include "Editor/Settings/SettingsStore.h"
 #include "Engine/Rendering/FarRepresentation/FarMatchPreset.h"
 #include "Engine/Rendering/LodProjectSettings.h"
 #include "Engine/Rendering/RenderServices.h"
@@ -74,6 +75,13 @@ const std::filesystem::path& WorkspaceRoot()
     return EngineCore::GetInstance().GetWorkspaceRoot();
 }
 
+Rendering::LodProjectSettings LoadSettings()
+{
+    return Rendering::LodProjectSettings::ReadFrom(
+        ReadProjectSettingsGroup(WorkspaceRoot(), Rendering::LodProjectSettings::kRenderingKey),
+        OpenProjectSettings(WorkspaceRoot()).GetFilePath());
+}
+
 // Persist the mutated settings and push them at the live renderer. Every row
 // funnels through here so the file and the running frame can never disagree
 // about what the page last committed.
@@ -94,7 +102,7 @@ using KnobEffective = float (LodSettings::*)() const;
 // The row fires Set once with the value it was seeded from, so an unchanged value writes nothing.
 void SetKnob(KnobMember knob, KnobEffective effective, float displayScale, const char* what, float shown)
 {
-    Rendering::LodProjectSettings settings = Rendering::LodProjectSettings::Load(WorkspaceRoot());
+    Rendering::LodProjectSettings settings = LoadSettings();
     if ((settings.*effective)() * displayScale == shown)
         return;
     settings.*knob = shown / displayScale;
@@ -104,7 +112,7 @@ void SetKnob(KnobMember knob, KnobEffective effective, float displayScale, const
 // Stores and applies the impostor match; the row's first Set with its seeded value writes nothing.
 void SetFarMatch(FarMatchPreset preset)
 {
-    Rendering::LodProjectSettings settings = Rendering::LodProjectSettings::Load(WorkspaceRoot());
+    Rendering::LodProjectSettings settings = LoadSettings();
     if (settings.EffectiveFarMatch() == preset)
         return;
     settings.FarMatch = preset;
@@ -134,10 +142,10 @@ void AppendViewClassRows(SettingsCategoryDescriptor& category, const char* class
     SettingsFieldDescriptor::ToggleField enabledToggle;
     enabledToggle.DefaultValue = false;
     enabledToggle.Get = [member]()
-    { return (Rendering::LodProjectSettings::Load(WorkspaceRoot()).*member).Enabled; };
+    { return (LoadSettings().*member).Enabled; };
     enabledToggle.Set = [member](bool value)
     {
-        Rendering::LodProjectSettings settings = Rendering::LodProjectSettings::Load(WorkspaceRoot());
+        Rendering::LodProjectSettings settings = LoadSettings();
         // The row fires once with the value it was seeded from, so an unchanged
         // value must not write the file: opening the page is not an edit.
         if ((settings.*member).Enabled == value)
@@ -161,10 +169,10 @@ void AppendViewClassRows(SettingsCategoryDescriptor& category, const char* class
     percentSlider.MaxValue = Rendering::LodProjectSettings::kMaxBudgetPercent;
     percentSlider.Step = kBudgetPercentStep;
     percentSlider.Get = [member]()
-    { return (Rendering::LodProjectSettings::Load(WorkspaceRoot()).*member).BudgetPercent; };
+    { return (LoadSettings().*member).BudgetPercent; };
     percentSlider.Set = [member](float value)
     {
-        Rendering::LodProjectSettings settings = Rendering::LodProjectSettings::Load(WorkspaceRoot());
+        Rendering::LodProjectSettings settings = LoadSettings();
         if ((settings.*member).BudgetPercent == value)
             return;
         (settings.*member).BudgetPercent = value;
@@ -213,10 +221,10 @@ void RegisterLodSettingsCategory()
     modeDropdown.Options = {kOffLabel, kSseLabel, kCoverageLabel};
     modeDropdown.DefaultValue = kSseLabel;
     modeDropdown.Get = []() -> std::string
-    { return ModeLabel(Rendering::LodProjectSettings::Load(WorkspaceRoot()).SelectionMode); };
+    { return ModeLabel(LoadSettings().SelectionMode); };
     modeDropdown.Set = [](const std::string& label)
     {
-        Rendering::LodProjectSettings settings = Rendering::LodProjectSettings::Load(WorkspaceRoot());
+        Rendering::LodProjectSettings settings = LoadSettings();
         const auto mode = ModeFromLabel(label);
         // Registry contract: a persisting Set returns without writing when the
         // value it is handed already matches what is stored.
@@ -242,7 +250,7 @@ void RegisterLodSettingsCategory()
     budgetSlider.MaxValue = Rendering::LodProjectSettings::kMaxErrorBudgetPx;
     budgetSlider.Step = kErrorBudgetStepPx;
     budgetSlider.Get = []()
-    { return Rendering::LodProjectSettings::Load(WorkspaceRoot()).EffectiveErrorBudgetPx(); };
+    { return LoadSettings().EffectiveErrorBudgetPx(); };
     budgetSlider.Set = [](float value)
     { SetKnob(&LodSettings::ErrorBudgetPx, &LodSettings::EffectiveErrorBudgetPx, 1.0f, "LOD error budget", value); };
     budget.Control = budgetSlider;
@@ -261,7 +269,7 @@ void RegisterLodSettingsCategory()
     skinnedSlider.MaxValue = Rendering::LodProjectSettings::kMaxSkinnedBudgetScale;
     skinnedSlider.Step = kSkinnedBudgetScaleStep;
     skinnedSlider.Get = []()
-    { return Rendering::LodProjectSettings::Load(WorkspaceRoot()).EffectiveSkinnedBudgetScale(); };
+    { return LoadSettings().EffectiveSkinnedBudgetScale(); };
     skinnedSlider.Set = [](float value)
     {
         SetKnob(&LodSettings::SkinnedBudgetScale, &LodSettings::EffectiveSkinnedBudgetScale, 1.0f,
@@ -295,7 +303,7 @@ void RegisterLodSettingsCategory()
     crossfadeSlider.MaxValue = Rendering::LodProjectSettings::kMaxCrossfadeDuration;
     crossfadeSlider.Step = kCrossfadeDurationStep;
     crossfadeSlider.Get = []()
-    { return Rendering::LodProjectSettings::Load(WorkspaceRoot()).EffectiveCrossfadeDuration(); };
+    { return LoadSettings().EffectiveCrossfadeDuration(); };
     crossfadeSlider.Set = [](float value)
     {
         SetKnob(&LodSettings::CrossfadeDuration, &LodSettings::EffectiveCrossfadeDuration, 1.0f,
@@ -321,7 +329,7 @@ void RegisterLodSettingsCategory()
     hysteresisSlider.MaxValue = Rendering::LodProjectSettings::kMaxHysteresisBand;
     hysteresisSlider.Step = kHysteresisBandStep;
     hysteresisSlider.Get = []()
-    { return Rendering::LodProjectSettings::Load(WorkspaceRoot()).EffectiveHysteresisBand(); };
+    { return LoadSettings().EffectiveHysteresisBand(); };
     hysteresisSlider.Set = [](float value)
     {
         SetKnob(&LodSettings::HysteresisBand, &LodSettings::EffectiveHysteresisBand, 1.0f, "LOD hysteresis band",
@@ -342,7 +350,7 @@ void RegisterLodSettingsCategory()
     globalBiasSlider.MaxValue = Rendering::LodProjectSettings::kMaxLodGlobalBias;
     globalBiasSlider.Step = kGlobalBiasStep;
     globalBiasSlider.Get = []()
-    { return Rendering::LodProjectSettings::Load(WorkspaceRoot()).EffectiveGlobalBias(); };
+    { return LoadSettings().EffectiveGlobalBias(); };
     globalBiasSlider.Set = [](float value)
     { SetKnob(&LodSettings::GlobalBias, &LodSettings::EffectiveGlobalBias, 1.0f, "global LOD bias", value); };
     globalBias.Control = globalBiasSlider;
@@ -361,8 +369,7 @@ void RegisterLodSettingsCategory()
     casterDetailSlider.Step = kShadowCasterDetailStepPercent;
     casterDetailSlider.Get = []()
     {
-        return Rendering::LodProjectSettings::Load(WorkspaceRoot()).EffectiveShadowCasterDetail() *
-               kPercentPerUnit;
+        return LoadSettings().EffectiveShadowCasterDetail() * kPercentPerUnit;
     };
     casterDetailSlider.Set = [](float percent)
     {
@@ -385,7 +392,7 @@ void RegisterLodSettingsCategory()
     densityBudgetSlider.MaxValue = Rendering::LodProjectSettings::kMaxLodDensityBudget;
     densityBudgetSlider.Step = kDensityBudgetStep;
     densityBudgetSlider.Get = []()
-    { return Rendering::LodProjectSettings::Load(WorkspaceRoot()).EffectiveDensityBudget(); };
+    { return LoadSettings().EffectiveDensityBudget(); };
     densityBudgetSlider.Set = [](float value)
     {
         SetKnob(&LodSettings::DensityBudget, &LodSettings::EffectiveDensityBudget, 1.0f, "triangle density limit",
@@ -407,7 +414,7 @@ void RegisterLodSettingsCategory()
         farMatchDropdown.Options.push_back(FarMatchLabel(preset));
     farMatchDropdown.DefaultValue = FarMatchLabel(FarMatchPreset::Default);
     farMatchDropdown.Get = []() -> std::string
-    { return FarMatchLabel(Rendering::LodProjectSettings::Load(WorkspaceRoot()).EffectiveFarMatch()); };
+    { return FarMatchLabel(LoadSettings().EffectiveFarMatch()); };
     farMatchDropdown.Set = [](const std::string& label) { SetFarMatch(FarMatchFromLabel(label)); };
     farMatch.Control = farMatchDropdown;
     lod.Fields.push_back(std::move(farMatch));
@@ -425,7 +432,7 @@ void RegisterLodSettingsCategory()
     sizeCullSlider.MaxValue = Rendering::LodProjectSettings::kMaxLodSizeCullPx;
     sizeCullSlider.Step = kSizeCullStepPx;
     sizeCullSlider.Get = []()
-    { return Rendering::LodProjectSettings::Load(WorkspaceRoot()).EffectiveSizeCullPx(); };
+    { return LoadSettings().EffectiveSizeCullPx(); };
     sizeCullSlider.Set = [](float value)
     { SetKnob(&LodSettings::SizeCullPx, &LodSettings::EffectiveSizeCullPx, 1.0f, "small object cull", value); };
     sizeCull.Control = sizeCullSlider;

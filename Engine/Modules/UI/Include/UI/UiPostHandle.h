@@ -12,10 +12,9 @@ class UIElement;
 namespace UI
 {
 
-/// The state an element shares with its UiPostHandles. The element keeps Route in step with its
-/// owning UIManager and, in its destructor, clears Route and ElementAlive. Route is read from any
-/// thread under its own lock; ElementAlive is written and read on the UI thread only (by the
-/// element's destructor and by posted actions as they are drained).
+/// The state an element shares with its queued actions and UiPostHandles. Route follows the owning
+/// UIManager and is read from any thread under its own lock. ElementAlive is written and read on
+/// the UI thread only; ~UIElement clears both.
 struct UiPostLink
 {
     UiPostTarget Route;
@@ -46,6 +45,11 @@ class UiPostHandle
   private:
     friend class GameEngine::UIElement;
     explicit UiPostHandle(std::shared_ptr<UiPostLink> link) : m_Link(std::move(link)) {}
+
+    // Wraps `action` so that the drain runs it only while the element of `link` exists. The one
+    // liveness check for UIElement::PostAction and for Post.
+    static std::function<void()> RunWhileElementLives(std::shared_ptr<UiPostLink> link,
+                                                      std::function<void()> action);
 
     std::shared_ptr<UiPostLink> m_Link;
 };

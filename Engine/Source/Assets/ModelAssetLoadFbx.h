@@ -9,8 +9,15 @@
 #include <filesystem>
 #include <string>
 
+struct ufbx_blend_channel;
+
 namespace GameEngine::FbxImport
 {
+/// The name LoadFBX and the FBX clip path give the blend shape of `channel`, the channel at `channelIndex` among
+/// the channels of its mesh (from 0, every channel of each blend deformer in order): the channel's name, else
+/// its shape's name, else "morph_<channelIndex>".
+String BlendShapeName(const ufbx_blend_channel& channel, size_t channelIndex);
+
 /// A texture file that an FBX material reads, as LoadFBX finds it.
 struct TextureFileUse
 {

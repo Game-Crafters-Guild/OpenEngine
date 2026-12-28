@@ -29,6 +29,7 @@
 #include "Engine/Rendering/Pipeline/Nodes/TransmissivePassNode.h"
 #include "Engine/Rendering/Pipeline/Nodes/ViewParamsUploadNode.h"
 #include "Engine/Rendering/Pipeline/Nodes/VolumetricCloudsParamsUploadNode.h"
+#include "Engine/Rendering/Pipeline/Nodes/VolumetricCloudsShadowNode.h"
 #include "Engine/Rendering/Pipeline/Nodes/VolumetricFogNode.h"
 #include "Engine/Rendering/Pipeline/Nodes/WorldRenderNode.h"
 #include "Engine/Rendering/Pipeline/PipelineResourceNames.h"
@@ -192,7 +193,17 @@ void RegisterEngineNodeTypes(RenderPipelineNodeRegistry& registry)
         []() -> std::unique_ptr<IRenderPipelineNode>
         { return std::make_unique<VolumetricCloudsParamsUploadNode>(); },
         /*perView*/ true,
-        RenderPipelineNodeResourceFields{.RefKeys = {"buffer"}, .PublishKeys = {{"buffer", Names::Res::CloudParams}}});
+        RenderPipelineNodeResourceFields{.RefKeys = {"buffer", "skyIrradiance", "sceneDepth"},
+                                         .PublishKeys = {{"buffer", Names::Res::CloudParams},
+                                                         {"skyIrradiance", ""},
+                                                         {"sceneDepth", ""}}});
+
+    (void)registry.Register(
+        "VolumetricCloudsShadow",
+        []() -> std::unique_ptr<IRenderPipelineNode>
+        { return std::make_unique<VolumetricCloudsShadowNode>(); },
+        /*perView*/ true,
+        RenderPipelineNodeResourceFields{.RefKeys = {"shapeNoise", "detailNoise"}});
 
     (void)registry.Register(
         "ColorGradeParamsUpload",
@@ -206,14 +217,18 @@ void RegisterEngineNodeTypes(RenderPipelineNodeRegistry& registry)
         []() -> std::unique_ptr<IRenderPipelineNode>
         { return std::make_unique<FullscreenShaderNode>(); },
         /*perView*/ true,
-        FullscreenShaderResourceFields());
+        FullscreenShaderResourceFields(),
+        /*feedsDepthPrepass*/ false,
+        RenderPipelineProgramKind::VertexAndFragment);
 
     (void)registry.Register(
         "TemporalFullscreenShader",
         []() -> std::unique_ptr<IRenderPipelineNode>
         { return std::make_unique<TemporalFullscreenShaderNode>(); },
         /*perView*/ true,
-        FullscreenShaderResourceFields());
+        FullscreenShaderResourceFields(),
+        /*feedsDepthPrepass*/ false,
+        RenderPipelineProgramKind::VertexAndFragment);
 
     (void)registry.Register(
         "ComputeShader",
@@ -225,7 +240,9 @@ void RegisterEngineNodeTypes(RenderPipelineNodeRegistry& registry)
          .PublishKeys = {{"targetTexture", ""}, {"targetBuffer", ""}},
          .WriteAccessKeys = {{.RefMapKey = "buffers", .AccessMapKeys = {"bufferUsages"}, .ReadWriteWrites = true},
                              {.RefMapKey = "buffers", .AccessMapKeys = {"uniformWrites"}},
-                             {.RefMapKey = "inputs", .AccessMapKeys = {"inputUsages", "textureUsages"}}}});
+                             {.RefMapKey = "inputs", .AccessMapKeys = {"inputUsages", "textureUsages"}}}},
+        /*feedsDepthPrepass*/ false,
+        RenderPipelineProgramKind::Compute);
 
     (void)registry.Register(
         "SkyRender",
@@ -294,7 +311,7 @@ void RegisterEngineNodeTypes(RenderPipelineNodeRegistry& registry)
                                 Names::Res::VolumetricFog}});
 
     // Two-phase HZB occlusion (R2.1) nodes, wired into the ForwardPlus
-    // blueprints after WorldRender. HZBBuild builds the MIN/occlusion
+    // blueprints between DepthPrepass and DepthResolve. HZBBuild builds the MIN/occlusion
     // pyramid for a view that opted in via HzbCullingStrategy, nothing for
     // any other view. (The MAX/nearest reflection pyramid is built by the
     // reflections node from the final depth, with its own instance.) The phase-B
@@ -323,9 +340,8 @@ void RegisterEngineNodeTypes(RenderPipelineNodeRegistry& registry)
         /*perView*/ true);
 
     // Sorted transparent (order-dependent Blend) drain, relocated out of
-    // WorldRenderNode so it runs after HZBBuild/OcclusionCullP2/ScatterB
-    // (transparency-scale S1). Placed after ScatterB in the ForwardPlus
-    // blueprints; inert for views whose sorted set did not engage.
+    // WorldRenderNode (transparency-scale S1). Placed after WorldRender in the
+    // ForwardPlus blueprints; inert for views whose sorted set did not engage.
     (void)registry.Register(
         "SortedTransparent",
         []() -> std::unique_ptr<IRenderPipelineNode>

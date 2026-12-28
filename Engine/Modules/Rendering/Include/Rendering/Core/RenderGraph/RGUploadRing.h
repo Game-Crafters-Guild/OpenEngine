@@ -62,8 +62,11 @@ class RGUploadRing
     // change, next to the pool drops.
     void ReprovisionAfterDeviceRebuild();
 
-    // Sub-allocate `size` bytes at `align`, returning the device buffer + offset +
-    // mapped pointer. NEVER drops an allocation: when the main slot is full, the
+    // Sub-allocate `size` bytes at `align` (floored to the device's
+    // `minStorageBufferOffsetAlignment` rounded up to a power of two so ring
+    // sub-allocations satisfy storage-buffer offset limits without per-caller
+    // capability queries), returning the device buffer + offset + mapped
+    // pointer. NEVER drops an allocation: when the main slot is full, the
     // bytes come from a chained overflow block created on demand (that frame's
     // data is fully valid); the total demand feeds the high-water mark so the
     // main slot converges to the full size the next time this slot comes around.
@@ -95,6 +98,7 @@ class RGUploadRing
     void CreateBlock(Block& b, uint64_t capacity);
 
     IDevice* m_Device = nullptr;
+    uint64_t m_MinStorageBufferOffsetAlignment = 1;
     std::vector<Slot> m_Slots;
     uint32_t m_CurSlot = 0;
     uint64_t m_HighWater = 0;

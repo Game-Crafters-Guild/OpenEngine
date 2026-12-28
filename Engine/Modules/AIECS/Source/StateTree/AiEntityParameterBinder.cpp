@@ -73,10 +73,8 @@ void AiEntityParameterBinder::MarkChangedRefusals(ECS::World& world, std::span<c
     // The gate runs at each call, so that a change before a refusal does not ask for a second check.
     const uint64 entryVersion = world.GetGlobalSystemVersion();
     auto changed = world.Query<ECS::Read<Components::AiEntityParameters>>();
-    const bool filtered = ECS::ChangeFilter::Enabled();
-    if (filtered)
-        changed.Changed<Components::AiEntityParameters>(m_ParametersGate);
-    if (!filtered || !m_Refusals.Empty())
+    changed.Changed<Components::AiEntityParameters>(m_ParametersGate);
+    if (!m_Refusals.Empty())
     {
         changed.Each(
             [this](ECS::EntityHandle entity, const Components::AiEntityParameters&)

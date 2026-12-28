@@ -1,17 +1,22 @@
 #include <gtest/gtest.h>
 
+#include "Core/WindowInputRouter.h"
 #include "EditorPanelIds.h"
 #include "Input/InputSystem.h"
 #include "Input/KeyCodes.h"
 #include "Engine/GameUI/GameUIHost.h"
 #include "Panels/GameViewPanel.h"
 #include "UI/Controls/Button.h"
+#include "UI/HandlerFaultGuard.h"
 #include "UI/Internal/LayoutAccess.h"
 #include "UI/UIManager.h"
 #include "UI/UiDispatcher.h"
 
 #include <limits>
 #include <memory>
+#include <stdexcept>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace GameEngine
@@ -126,6 +131,36 @@ protected:
         event.CurrentTarget = Viewport;
         Viewport->DispatchEvent(event);
         Editor.GetDispatcher()->Drain();
+    }
+    // A left click at an editor point through the window chain. True when the game's input read
+    // the press in the frame of the press. The game polls the button each frame, which claims its presses.
+    bool ClickReachesTheGame(const WindowInputRouterConfig& chain, Input::InputSystem& game, float x, float y)
+    {
+        (void)game.WasMouseButtonPressed(Input::kMouseButton_Left);
+        Editor.OnMouseMove(x, y);
+        WindowInputRouter::RouteMouseButton(chain, Input::kMouseButton_Left, /*pressed=*/true, 0);
+        game.Update(0.016f);
+        const bool pressed = game.WasMouseButtonPressed(Input::kMouseButton_Left);
+        WindowInputRouter::RouteMouseButton(chain, Input::kMouseButton_Left, /*pressed=*/false, 0);
+        game.Update(0.016f);
+        return pressed;
+    }
+    // The editor's window chain during play: the viewport points the game UI from inside the chrome
+    // stage, and the game's input is the gameplay stage, as EditorApplication::GetPlaySurface binds them.
+    WindowInputRouterConfig PlayChain(Input::InputSystem& game)
+    {
+        game.SetPlaySurface(Mathematics::Vector2(400.0f, 200.0f), 1.0f);
+        WindowInputRouterConfig chain{};
+        chain.getUi = [this]() { return &Editor; };
+        chain.getPlaySurface = [this, &game]()
+        {
+            WindowInputRouterConfig::PlaySurface surface;
+            surface.gameUi = &Host;
+            surface.gameplaySink = &game;
+            surface.isUnderPointer = [this]() { return Panel->IsUnderPointer(); };
+            return surface;
+        };
+        return chain;
     }
 };
 
@@ -552,5 +587,96 @@ TEST_F(GameViewPointerDeliveryTests, TheViewDoesNotHoldTheKeyboardWhileAnEditorE
     EXPECT_FALSE(Panel->HoldsKeyboard());
     Release(20, 320);
     EXPECT_TRUE(Panel->HoldsKeyboard());
+}
+
+// A press that the game UI takes in the view stops there, as it does in the Player.
+TEST_F(GameViewPointerDeliveryTests, APressTheGameUiTakesDoesNotReachTheGamesInput)
+{
+    Input::InputSystem game{Input::SinkRole::Gameplay};
+    const WindowInputRouterConfig chain = PlayChain(game);
+
+    // Control first: empty game UI space takes no press, so the game hears it.
+    EXPECT_TRUE(ClickReachesTheGame(chain, game, 450, 220)) << "a press on empty game UI space must reach the game";
+    EXPECT_FALSE(ClickReachesTheGame(chain, game, 225, 120))
+        << "a press that the game UI button took also reached the game";
+    EXPECT_EQ(Clicks, 1) << "the game UI button never got its click";
+    EXPECT_FALSE(game.IsMouseButtonDown(Input::kMouseButton_Left)) << "every release must reach the game";
+}
+
+// An idle part of the editor beside the view takes no press and no wheel, and the game does not get them either.
+TEST_F(GameViewPointerDeliveryTests, APressAndAWheelBesideTheViewAreNotTheGames)
+{
+    constexpr Input::ContextId kContext = Input::HashInput("Test.Game");
+    constexpr Input::ActionId kZoom = Input::HashInput("Test.Game.Zoom");
+    Input::InputSystem game{Input::SinkRole::Gameplay};
+    game.RegisterAction(kContext, {kZoom, {{Input::DeviceType::Mouse, Input::kMouseScrollAxisY, 1.0f}}, /*isAxis=*/true});
+    game.PushContext(kContext);
+    const WindowInputRouterConfig chain = PlayChain(game);
+    const auto zoomAt = [&](float x, float y)
+    {
+        Editor.OnMouseMove(x, y);
+        WindowInputRouter::RouteScroll(chain, 0.0f, 1.0f, 0);
+        game.Update(0.016f);
+        return game.GetActionState(kZoom).value;
+    };
+
+    EXPECT_FALSE(ClickReachesTheGame(chain, game, 50, 20));
+    EXPECT_EQ(zoomAt(50, 20), 0.0f);
+    EXPECT_TRUE(ClickReachesTheGame(chain, game, 450, 220));
+    EXPECT_EQ(zoomAt(450, 220), 1.0f);
+
+    // A press that began in the view holds the pointer, so a second button beside the view is still the game's.
+    Press(450, 220);
+    EXPECT_TRUE(Panel->IsUnderPointer());
+    Editor.OnMouseMove(50, 20);
+    EXPECT_TRUE(Panel->IsUnderPointer());
+    Release(50, 20);
+    EXPECT_FALSE(Panel->IsUnderPointer());
+
+    // A drag of another element that crosses the view keeps the wheel from the game.
+    Editor.CaptureMouse(Panel);
+    EXPECT_EQ(zoomAt(450, 220), 0.0f);
+    EXPECT_FALSE(Panel->IsUnderPointer());
+    Editor.ReleaseMouseCapture();
+    EXPECT_EQ(zoomAt(450, 220), 1.0f);
+}
+
+// Counts the notices that the UI fault guard asks the application to show.
+class NoticeCounter final : public UI::IHandlerFaultHost
+{
+  public:
+    NoticeCounter() { UI::SetHandlerFaultHost(this); }
+    ~NoticeCounter() override { UI::SetHandlerFaultHost(nullptr); }
+
+    std::string WriteFaultDump(const UI::HandlerFault&) override { return {}; }
+    void NotifyUser(const UI::HandlerFault&) override { ++Notices; }
+
+    int Notices = 0;
+};
+
+// A game UI handler that throws during a press in the view ends the press. The game UI counts the press
+// as taken and the editor's view consumes it, so the game's input does not get it. The next press is the button's.
+TEST_F(GameViewPointerDeliveryTests, APressWhoseGameUiHandlerThrowsDoesNotReachTheGamesInput)
+{
+    NoticeCounter notices;
+    bool throwOnPress = true;
+    Target->RegisterEventHandler(kEventMouseDown,
+                                 [&throwOnPress](UIEvent&)
+                                 {
+                                     if (std::exchange(throwOnPress, false))
+                                         throw std::runtime_error("game UI press handler failed");
+                                 });
+    Input::InputSystem game{Input::SinkRole::Gameplay};
+    const WindowInputRouterConfig chain = PlayChain(game);
+
+    EXPECT_FALSE(ClickReachesTheGame(chain, game, 225, 120))
+        << "a press whose game UI handler threw also reached the game";
+    ASSERT_FALSE(throwOnPress) << "the game UI handler never ran, so the press proves nothing";
+    EXPECT_EQ(notices.Notices, 1);
+    EXPECT_EQ(Clicks, 0) << "the press that failed still gave a click";
+
+    EXPECT_FALSE(ClickReachesTheGame(chain, game, 225, 120));
+    EXPECT_EQ(Clicks, 1) << "the press after the failed one did not reach the game UI button";
+    EXPECT_FALSE(game.IsMouseButtonDown(Input::kMouseButton_Left)) << "every release must reach the game";
 }
 }

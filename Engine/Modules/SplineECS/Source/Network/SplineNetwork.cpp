@@ -988,6 +988,7 @@ void SplineNetwork::Update(ECS::World& world)
     if (!curvesChanged && !overridesChanged && !state.Dirty)
         return;
     state.Dirty = false;
+    ++m_Derivations;
     const std::vector<SplineNodeChange> changes = state.Derive(world, m_NextNodeId);
     if (state.Curves.Empty())
         m_States.Erase(worldId);

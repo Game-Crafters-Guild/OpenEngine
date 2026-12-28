@@ -1,9 +1,7 @@
 #include "PromptPanel.h"
-#include "AgentConnectionDropdown.h"
 #include "AgentConversationController.h"
 #include "AgentConversationRow.h"
 #include "AgentConversationRowModel.h"
-#include "AgentModelPopover.h"
 #include "AgentReplyActions.h"
 #include "AgentSessionPicker.h"
 #include "AgentSessionSearchProvider.h"
@@ -23,6 +21,8 @@
 #include "PromptFiles/PromptFileStrip.h"
 #include "PromptTextArea.h"
 #include "ModeControlFit.h"
+#include "ProviderButton/ProviderButton.h"
+#include "ProviderButton/ProviderMenu.h"
 #include "Providers/CliSessionProvider.h"
 #include "Providers/IAgentProvider.h"
 
@@ -98,7 +98,7 @@ constexpr float kTextSizeStepPx = 1.0f;
 // A row's summary needs about 360 px beside its action (~120 px) and an undo step's name
 // (~200 px at most half the line) to keep its entity links and vectors on one line.
 constexpr float kNarrowHistoryPx = 520.0f;
-// The mode control's states while its connection cannot act.
+// The mode control's states while its provider cannot act.
 constexpr const char* kCheckingState = "checking";
 constexpr const char* kConversationOnlyState = "conversationOnly";
 
@@ -116,7 +116,7 @@ std::shared_ptr<IAgentProvider> LookUpProvider(std::string_view providerId)
     return AgentSessionState::Get().Provider(providerId);
 }
 
-// What the connection `providerId` can do; nothing for a connection the editor does not have.
+// What the provider `providerId` can do; nothing for a provider the editor does not have.
 ProviderCapabilities CapabilitiesOf(std::string_view providerId)
 {
     const std::shared_ptr<IAgentProvider> provider = LookUpProvider(providerId);
@@ -221,14 +221,27 @@ std::vector<std::string> ReplyActionsFor(const ConversationMessage& prompt)
 PromptPanel::PromptPanel()
     : AssetBoundDockPanel("AI Assistant", "ai-assistant", "Editor/UI/panels/PromptPanel.uxml",
                           "Editor/UI/panels/PromptPanel.css")
-    , m_Controller(std::make_unique<AgentConversationController>(LookUpProvider))
-    , m_SetupWatch(std::make_unique<AgentSetupWatch>(EngineCore::GetInstance().GetJobSystem(),
-                                                     CliSessionProvider::SearchRoots::FromProcess()))
     , m_SetupNotice(std::make_unique<AgentSetupNotice>(
           [] { Editor::EditorSettingsRegistry::Get().ShowCategory(AiAssistantSettings::kCategoryId); },
-          [this] { m_SetupWatch->CheckNow(); }))
+          [this] { CheckSetup(); }))
 {
     AddClass("prompt-panel-root");
+}
+
+AgentConversationController& PromptPanel::Controller()
+{
+    if (!m_Controller)
+        m_Controller =
+            std::make_unique<AgentConversationController>(LookUpProvider, EngineCore::GetInstance().GetJobSystem());
+    return *m_Controller;
+}
+
+AgentSetupWatch& PromptPanel::SetupWatch()
+{
+    if (!m_SetupWatch)
+        m_SetupWatch = std::make_unique<AgentSetupWatch>(EngineCore::GetInstance().GetJobSystem(),
+                                                         CliSessionProvider::SearchRoots::FromProcess());
+    return *m_SetupWatch;
 }
 
 PromptPanel::~PromptPanel()
@@ -246,7 +259,7 @@ void PromptPanel::OnLayoutBound()
     auto findDropdown = [this](StringId id) { return dynamic_cast<Dropdown*>(FindById(id)); };
 
     UIElement* providerSettings = findElement("PromptProviderSettings"_sid);
-    m_ProviderDropdown = findDropdown("PromptProviderDropdown"_sid);
+    m_ProviderButton = dynamic_cast<ProviderButton*>(findElement("PromptProviderButton"_sid));
     m_ModeDropdown = findDropdown("PromptModeDropdown"_sid);
 
     m_HistoryScroll = dynamic_cast<ScrollView*>(findElement("PromptHistoryScroll"_sid));
@@ -262,16 +275,15 @@ void PromptPanel::OnLayoutBound()
     m_SendButton = findButton("PromptSendButton"_sid);
     m_StatusLabel = dynamic_cast<Label*>(findElement("PromptStatusLabel"_sid));
     m_SessionButton = findButton("PromptSessionButton"_sid);
-    m_ModelButton = findButton("PromptModelButton"_sid);
     m_ContinuedRow = dynamic_cast<Label*>(findElement("PromptContinuedSession"_sid));
     UIElement* setupNoticeHost = findElement("PromptSetupNoticeHost"_sid);
     auto* setupNotice = dynamic_cast<EditorUI::InspectorNotice*>(findElement("PromptSetupNotice"_sid));
 
-    const bool hasRequiredControls = providerSettings && m_ProviderDropdown && m_HistoryScroll &&
+    const bool hasRequiredControls = providerSettings && m_ProviderButton && m_HistoryScroll &&
         m_HistoryList && m_HistoryEmpty && m_InputPane && m_InputRow && m_InputControls && m_PromptInputScroll &&
         m_PromptText &&
         m_ClearPromptButton && m_SendButton && m_StatusLabel && m_SessionButton && m_ContinuedRow &&
-        m_ModeDropdown && m_ModelButton && setupNoticeHost && setupNotice;
+        m_ModeDropdown && setupNoticeHost && setupNotice;
     if (!hasRequiredControls)
     {
         Logger::Log::Error("AI Assistant panel layout is missing one or more required controls");
@@ -285,18 +297,19 @@ void PromptPanel::OnLayoutBound()
     ConfigurePromptScrollView(*m_PromptInputScroll, true);
 
     m_SetupNotice->Bind(*setupNoticeHost, *setupNotice);
-    m_Connections = std::make_unique<AgentConnectionDropdown>(*m_ProviderDropdown);
-    m_ProviderGeneration = AiAssistantSettings::ProviderGeneration();
-    m_Connections->Show(AiAssistantSettings::Provider());
-    auto modelPopover = std::make_unique<AgentModelPopover>(*m_ModelButton);
-    m_ModelPopover = modelPopover.get();
-    AddChild(std::move(modelPopover));
+    auto providerMenu = std::make_unique<ProviderMenu>(*m_ProviderButton, EngineCore::GetInstance().GetJobSystem(),
+                                                       CliSessionProvider::SearchRoots::FromProcess(),
+                                                       [this] { CheckSetup(); });
+    m_ProviderMenu = providerMenu.get();
+    AddChild(std::move(providerMenu));
     if (UIManager* ui = GetOwnerManager())
-        m_ModelPopover->Build(*ui);
-    // A model label narrowed in a narrow panel stays on one line and is cut.
-    AddSemanticClassToDescendants(*m_ModelButton, "button-text", "prompt-panel-input-task-label");
+        m_ProviderMenu->Build(*ui);
+    m_ProviderButton->SetOnClick([this](UIEvent&) { m_ProviderMenu->Open(); });
+    m_ProviderGeneration = AiAssistantSettings::ProviderGeneration();
+    // A state taken before the layout bound is shown again on the new button and menu.
+    m_ProviderStateKey = {};
     m_SessionPicker = std::make_unique<AgentSessionPicker>(
-        *m_SessionButton, *m_Controller, [this](const AgentSessionChoice& choice) { OnSessionChosen(choice); },
+        *m_SessionButton, Controller(), [this](const AgentSessionChoice& choice) { OnSessionChosen(choice); },
         [this](const std::string& text) { SetStatus(text); });
     FollowProvider(AiAssistantSettings::Provider());
     m_ModeDropdown->SetOnValueChanged([this](const std::string& modeId)
@@ -304,19 +317,16 @@ void PromptPanel::OnLayoutBound()
         if (m_SyncingModeControl)
             return;
         if (const std::optional<AssistantMode> mode = ParseAssistantMode(modeId))
-            m_Controller->SetMode(*mode);
+            Controller().SetMode(*mode);
     });
     if (UIElement* header = m_ModeDropdown->GetHeaderContainer())
         header->AddClass("prompt-panel-input-task-header");
     AddSemanticClassToDescendants(*m_ModeDropdown, "dropdown-chevron", "prompt-panel-input-task-chevron");
     AddSemanticClassToDescendants(*m_ModeDropdown, "dropdown-header-label", "prompt-panel-input-task-label");
     // Below, over the panel's neighbour: to the right it would cover Session…, the
-    // connection and Send; above, the open list.
+    // provider and Send; above, the open list.
     m_ModeDropdown->SetTooltipPlacement(UIElement::TooltipPlacement::Below);
     SyncModeControl();
-    if (UIElement* header = m_ProviderDropdown->GetHeaderContainer())
-        header->AddClass("prompt-panel-input-task-header");
-    AddSemanticClassToDescendants(*m_ProviderDropdown, "dropdown-chevron", "prompt-panel-input-task-chevron");
 
     if (Button* settings = findButton("PromptSettingsToggle"_sid))
     {
@@ -428,7 +438,7 @@ void PromptPanel::OnLayoutBound()
     {
         if (event.Key == Input::kKeyCode_Escape)
         {
-            if (!m_Controller->IsBusy())
+            if (!Controller().IsBusy())
                 return false;
             StopTurns();
             return true;
@@ -576,48 +586,85 @@ void PromptPanel::ApplyPromptInputPaneHeight(float heightPx)
 
 void PromptPanel::UpdateConversation()
 {
-    // The settings page changed the connection while the panel was open.
+    // The menu or the settings page changed the provider while the panel was open.
     const uint64_t providerGeneration = AiAssistantSettings::ProviderGeneration();
-    if (m_ProviderDropdown && providerGeneration != m_ProviderGeneration)
+    if (m_ProviderButton && providerGeneration != m_ProviderGeneration)
     {
         m_ProviderGeneration = providerGeneration;
-        m_Connections->Show(AiAssistantSettings::Provider());
         FollowProvider(AiAssistantSettings::Provider());
     }
 
     TakePrefill();
     // The watch's result can arrive before the layout binds; OnLayoutBound's UpdateStatus shows it then.
-    if (m_SetupWatch->Update(AiAssistantSettings::Provider()))
+    if (SetupWatch().Update(AiAssistantSettings::Provider()))
         UpdateStatus();
-    m_Controller->Update();
+    Controller().Update();
+    RefreshProviderButton();
     SyncModeControl();
     if (m_SessionPicker)
         m_SessionPicker->Update();
-    if (m_ModelPopover)
-        m_ModelPopover->Update();
+    if (m_ProviderButton)
+        m_ProviderButton->Update();
+    if (m_ProviderMenu)
+        m_ProviderMenu->Update();
     RefreshContinuedRow();
-    if (m_Controller->GetConversation().Revision() != m_RowsRevision ||
-        m_Controller->ActionsRevision() != m_ActionsRevision)
+    if (Controller().GetConversation().Revision() != m_RowsRevision ||
+        Controller().ActionsRevision() != m_ActionsRevision)
         SyncRows();
 }
 
 void PromptPanel::FollowProvider(const std::string& providerId)
 {
-    m_Controller->SetProvider(providerId);
-    // The watch looks again for the new connection at once: the notice and the status line leave the old state.
-    if (m_SetupWatch->Update(providerId))
+    Controller().SetProvider(providerId);
+    // The watch looks again for the new provider at once: the notice and the status line leave the old state.
+    if (SetupWatch().Update(providerId))
         UpdateStatus();
+    RefreshProviderButton();
     const ProviderCapabilities capabilities = CapabilitiesOf(providerId);
     m_ProviderActs = capabilities.CanActWithTools;
-    // A folder item shows at once whether this connection can look in it.
+    // A folder item shows at once whether this provider can look in it.
     if (m_FileStrip)
         m_FileStrip->FollowConnection(capabilities);
     SyncModeControl();
     // Only a local session keeps sessions to pick from.
     if (m_SessionPicker)
         m_SessionPicker->SetAvailable(AgentSessionState::Get().SessionProvider(providerId) != nullptr);
-    if (m_ModelPopover)
-        m_ModelPopover->SetProvider(providerId);
+}
+
+void PromptPanel::RefreshProviderButton()
+{
+    const std::string providerId = AiAssistantSettings::Provider();
+    ProviderStateKey& shown = m_ProviderStateKey;
+    if (shown.ProviderId == providerId && shown.Setup == SetupWatch().GetState() &&
+        shown.Problem == SetupWatch().GetProblemKind() && shown.ProblemText == SetupWatch().Problem() &&
+        shown.ActingRefusal == Controller().ActingRefusal() &&
+        shown.ActingCheckRunning == Controller().ActingCheckRunning() &&
+        shown.ModelGeneration == AiAssistantSettings::ModelGeneration())
+        return;
+    shown = {.ProviderId = providerId,
+             .Setup = SetupWatch().GetState(),
+             .Problem = SetupWatch().GetProblemKind(),
+             .ProblemText = SetupWatch().Problem(),
+             .ActingRefusal = Controller().ActingRefusal(),
+             .ActingCheckRunning = Controller().ActingCheckRunning(),
+             .ModelGeneration = AiAssistantSettings::ModelGeneration()};
+    m_ProviderState = DescribeProviderState({.ProviderId = shown.ProviderId,
+                                             .Setup = shown.Setup,
+                                             .Problem = shown.Problem,
+                                             .ProblemText = shown.ProblemText,
+                                             .ActingRefusal = shown.ActingRefusal,
+                                             .ActingCheckRunning = shown.ActingCheckRunning});
+    if (m_ProviderButton)
+        m_ProviderButton->Show(providerId, m_ProviderState);
+    if (m_ProviderMenu)
+        m_ProviderMenu->ShowState(providerId, m_ProviderState);
+    UpdateStatus();
+}
+
+void PromptPanel::CheckSetup()
+{
+    CheckProviderSetup(SetupWatch(), Controller());
+    RefreshProviderButton();
 }
 
 void PromptPanel::SyncModeControl()
@@ -632,14 +679,14 @@ void PromptPanel::SyncModeControl()
     }
     m_ModeDropdown->RemoveClass("hidden");
 
-    const std::string& refusal = m_Controller->ActingRefusal();
+    const std::string& refusal = Controller().ActingRefusal();
     std::string state;
     if (!refusal.empty())
         state = kConversationOnlyState;
-    else if (m_Controller->ActingCheckRunning())
+    else if (Controller().ActingCheckRunning())
         state = kCheckingState;
     else
-        state = DescribeAssistantMode(m_Controller->Mode()).Id;
+        state = DescribeAssistantMode(Controller().Mode()).Id;
     const std::string stateKey = state + "|" + refusal;
     if (stateKey == m_ModeControlState)
         return;
@@ -653,23 +700,23 @@ void PromptPanel::SyncModeControl()
     if (state == kConversationOnlyState)
     {
         m_ModeOptions.push_back({kConversationOnlyState, "Conversation only", "Chat"});
-        m_ModeDropdown->SetTooltip("This connection answers without the editor's tools. " + refusal);
+        m_ModeDropdown->SetTooltip("This provider answers without the editor's tools. " + refusal);
     }
     else if (state == kCheckingState)
     {
-        m_ModeOptions.push_back({kCheckingState, "Checking tools…", "Checking…"});
-        m_ModeDropdown->SetTooltip("Checking whether this connection can use the editor's tools.");
+        m_ModeOptions.push_back({kCheckingState, "Checking tools...", "Checking..."});
+        m_ModeDropdown->SetTooltip("Checking whether this provider can use the editor's tools.");
     }
     else
     {
         for (const AssistantModeChoice& choice : AssistantModeChoices())
         {
-            if (choice.Mode == m_Controller->Mode())
+            if (choice.Mode == Controller().Mode())
                 selected = static_cast<int>(m_ModeOptions.size());
             m_ModeOptions.push_back(
                 {std::string(choice.Id), std::string(choice.Label), std::string(choice.CompactLabel)});
         }
-        m_ModeDropdown->SetTooltip(ModeTooltip(m_Controller->Mode()));
+        m_ModeDropdown->SetTooltip(ModeTooltip(Controller().Mode()));
     }
     ShowModeLabels(selected);
 }
@@ -687,7 +734,7 @@ void PromptPanel::ShowModeLabels(int selected)
 
 void PromptPanel::FitModeControl()
 {
-    if (!m_ModeDropdown || !m_ModelButton || m_ModeDropdown->HasClass("hidden") || m_ModeOptions.empty())
+    if (!m_ModeDropdown || !m_ProviderButton || m_ModeDropdown->HasClass("hidden") || m_ModeOptions.empty())
         return;
     const StyleLength width = m_ModeDropdown->GetResolvedStyle().Layout.Width;
     if (!width.IsPx())
@@ -701,16 +748,11 @@ void PromptPanel::FitModeControl()
         widest = std::max(widest, m_ModeDropdown->WidthForLabel(option.Label));
         widestCompact = std::max(widestCompact, m_ModeDropdown->WidthForLabel(option.CompactLabel));
     }
-    // The connection's first word with the ellipsis its cut label ends in; a one-word name whole.
-    const std::string& name = m_ProviderDropdown->GetSelectedLabel();
-    const size_t space = name.find(' ');
-    const float readableConnection = m_ProviderDropdown->WidthForLabel(
-        space == std::string::npos ? name : name.substr(0, space) + "\xE2\x80\xA6");
     // 0 until the controls have been laid out as text.
-    if (widest <= 0.0f || readableConnection <= 0.0f)
+    if (widest <= 0.0f)
         return;
 
-    // What the line holds besides the three controls that shrink: Session…, Send and the
+    // What the line holds besides the two controls that shrink: Session…, Send and the
     // margins between them, measured from where the visible controls start and end.
     float left = std::numeric_limits<float>::max();
     float right = 0.0f;
@@ -726,11 +768,9 @@ void PromptPanel::FitModeControl()
     ModeControlFit fit;
     fit.WholeLabelPx = std::min(std::ceil(widest), width.Value);
     fit.CompactLabelPx = std::min(std::ceil(widestCompact), width.Value);
-    fit.OthersPx = right - left - m_ModeDropdown->GetLayoutWidth() - m_ModelButton->GetLayoutWidth() -
-                   m_ProviderDropdown->GetLayoutWidth();
+    fit.OthersPx = right - left - m_ModeDropdown->GetLayoutWidth() - m_ProviderButton->GetLayoutWidth();
     fit.AvailablePx = m_InputControls->GetLayoutWidth() - line.Layout.Padding.Left - line.Layout.Padding.Right;
-    fit.ModelMinimumPx = MinWidthPx(*m_ModelButton);
-    fit.ConnectionReadablePx = std::ceil(readableConnection);
+    fit.ProviderMinimumPx = MinWidthPx(*m_ProviderButton);
     fit.Stacked = m_InputStacked;
 
     const ModeControlLayout layout = ModeControlLayoutFor(fit);
@@ -762,7 +802,7 @@ void PromptPanel::RefreshContinuedRow()
     if (!m_ContinuedRow || !m_HistoryEmpty)
         return;
     // Checked every frame; the row's text is built only when the session changes.
-    const auto& continued = m_Controller->ContinuedSession();
+    const auto& continued = Controller().ContinuedSession();
     const std::string_view continuedId = continued ? std::string_view(continued->Id) : std::string_view();
     if (continuedId == m_ContinuedId)
         return;
@@ -774,7 +814,7 @@ void PromptPanel::RefreshContinuedRow()
     else
         m_ContinuedRow->RemoveClass("hidden");
     // A continued conversation is not empty, so the empty-conversation hint goes.
-    if (m_ContinuedText.empty() && m_Controller->GetConversation().Messages().empty())
+    if (m_ContinuedText.empty() && Controller().GetConversation().Messages().empty())
         m_HistoryEmpty->RemoveClass("hidden");
     else
         m_HistoryEmpty->AddClass("hidden");
@@ -832,9 +872,9 @@ void PromptPanel::SubmitPrompt()
     // The mark-ups the prompt names are read now, as they are when it is sent.
     MarkupTurnContext markups = MarkupContext::ForPrompt(prompt, Editor::EditorMarkupRequests::Get());
     // A prompt over the cap is refused whole and stays in the field to be shortened.
-    if (!m_Controller->Send(prompt, SentMarkups{std::move(markups.Text), std::move(markups.Mentions)},
-                            std::move(files), AiAssistantSettings::Model(providerId),
-                            AiAssistantSettings::Effort(providerId)))
+    if (!Controller().Send(prompt, SentMarkups{std::move(markups.Text), std::move(markups.Mentions)},
+                           std::move(files), AiAssistantSettings::Model(providerId),
+                           AiAssistantSettings::Effort(providerId)))
     {
         SetStatus(PromptTooLongStatus(prompt.size()));
         return;
@@ -854,16 +894,16 @@ void PromptPanel::SubmitPrompt()
 
 void PromptPanel::StopTurns()
 {
-    m_Controller->Stop();
+    Controller().Stop();
     UpdateConversation();
 }
 
 void PromptPanel::RetryTurn(size_t messageIndex)
 {
-    m_Controller->Retry(messageIndex);
+    Controller().Retry(messageIndex);
     // SyncRows refreshes only rows whose message can still change; a retried reply
     // is finished but now reads "Retried below".
-    const auto messages = m_Controller->GetConversation().Messages();
+    const auto messages = Controller().GetConversation().Messages();
     if (messageIndex < m_Rows.size() && messageIndex < messages.size())
         m_Rows[messageIndex]->Show(RowModelAt(messageIndex), LocalTimeOfDay(messages[messageIndex].Time));
     UpdateConversation();
@@ -872,7 +912,7 @@ void PromptPanel::RetryTurn(size_t messageIndex)
 void PromptPanel::AnswerCall(uint64_t requestId, AssistantAnswer answer)
 {
     // The call runs, or is declined, at the editor's next update; its row follows.
-    m_Controller->Answer(requestId, answer);
+    Controller().Answer(requestId, answer);
 }
 
 bool PromptPanel::FocusWaitingAnswer()
@@ -891,12 +931,12 @@ bool PromptPanel::FocusWaitingAnswer()
     return false;
 }
 
-AgentConversationRowModel PromptPanel::RowModelAt(size_t messageIndex) const
+AgentConversationRowModel PromptPanel::RowModelAt(size_t messageIndex)
 {
-    const Conversation& conversation = m_Controller->GetConversation();
+    const Conversation& conversation = Controller().GetConversation();
     const std::span<const ConversationMessage> messages = conversation.Messages();
     AgentConversationRowModel row = AgentConversationRowModel::From(
-        messages[messageIndex], m_Controller->Actions(), conversation.TurnOf(messageIndex), m_Controller->UndoHistory());
+        messages[messageIndex], Controller().Actions(), conversation.TurnOf(messageIndex), Controller().UndoHistory());
     // A reply offers the actions shown for the prompt it answers.
     if (messageIndex > 0 && row.ShowsReplyActions)
         row.ReplyActions = ReplyActionsFor(messages[messageIndex - 1]);
@@ -906,7 +946,7 @@ AgentConversationRowModel PromptPanel::RowModelAt(size_t messageIndex) const
 void PromptPanel::ClearSession()
 {
     m_InputPaneManualHeightPx = 0.0f;
-    m_Controller->NewConversation();
+    Controller().NewConversation();
     // The next turn of each local session starts a new conversation.
     AgentSessionState::Get().ForgetSessions();
     UpdateConversation();
@@ -921,13 +961,13 @@ void PromptPanel::OnSessionChosen(const AgentSessionChoice& choice)
         return;
     }
     m_InputPaneManualHeightPx = 0.0f;
-    m_Controller->ContinueSession(choice.Session);
+    Controller().ContinueSession(choice.Session);
     UpdateConversation();
 }
 
 bool PromptPanel::RunReplyAction(const AgentReplyAction& action, size_t messageIndex)
 {
-    const auto messages = m_Controller->GetConversation().Messages();
+    const auto messages = Controller().GetConversation().Messages();
     if (messageIndex >= messages.size())
         return false;
     if (messageIndex == 0)
@@ -980,7 +1020,7 @@ void PromptPanel::SyncRows()
         return;
     }
 
-    const Conversation& conversation = m_Controller->GetConversation();
+    const Conversation& conversation = Controller().GetConversation();
     const auto messages = conversation.Messages();
     if (messages.size() < m_Rows.size())
         RemoveRows();
@@ -993,7 +1033,7 @@ void PromptPanel::SyncRows()
             index, [this] { StopTurns(); }, [this, index] { RetryTurn(index); },
             [this, index](const AgentReplyAction& action) { return RunReplyAction(action, index); },
             [this](uint64_t requestId, AssistantAnswer answer) { AnswerCall(requestId, answer); },
-            [this, index] { m_Controller->UndoTurn(m_Controller->GetConversation().TurnOf(index)); },
+            [this, index] { Controller().UndoTurn(Controller().GetConversation().TurnOf(index)); },
             [this](const std::string& token) { SetStatus(FrameMarkupChip(token)); });
         if (!row->Build(*ui))
             break;
@@ -1010,11 +1050,11 @@ void PromptPanel::SyncRows()
     // A finished reply's calls can still change (a waiting call cancelled by Stop, a step
     // undone), so a change of the calls refreshes the rows whose turn's records or undo
     // steps moved; a live row refreshes every time.
-    m_ActionsRevision = m_Controller->ActionsRevision();
+    m_ActionsRevision = Controller().ActionsRevision();
     m_RowRevisions.resize(m_Rows.size());
     for (size_t index = 0; index < m_Rows.size(); ++index)
     {
-        const AgentActionsRevision revision = m_Controller->TurnRevision(conversation.TurnOf(index));
+        const AgentActionsRevision revision = Controller().TurnRevision(conversation.TurnOf(index));
         if (index < m_FirstLiveRow && revision == m_RowRevisions[index])
             continue;
         m_RowRevisions[index] = revision;
@@ -1040,37 +1080,23 @@ void PromptPanel::SyncRows()
 
 void PromptPanel::UpdateStatus()
 {
-    m_SetupNotice->Show(m_SetupWatch->GetState(), m_SetupWatch->Problem(), m_SetupWatch->LoginProblem());
-    const auto messages = m_Controller->GetConversation().Messages();
+    m_SetupNotice->Show(SetupWatch().GetState(), SetupWatch().Problem(), SetupWatch().CheckSetupLeads());
+    const auto messages = Controller().GetConversation().Messages();
     // Only a local session runs a check before its first turn; a message API answers at once.
     const std::shared_ptr<CliSessionProvider> session =
         AgentSessionState::Get().SessionProvider(AiAssistantSettings::Provider());
     const bool setupChecked = !session || session->SetupChecked();
+    if (m_StatusLabel)
+        m_StatusLabel->SetTooltip(messages.empty() && m_ProviderState.Dot == EditorUI::StatusDot::State::Idle
+                                      ? kNotCheckedTooltip
+                                      : "");
+    // The provider and its state, in the words of the settings page.
     if (messages.empty())
     {
-        switch (m_SetupWatch->GetState())
-        {
-        case AgentSetupWatch::State::Checking:
-            SetStatus(kCheckingSetupStatus);
-            break;
-        case AgentSetupWatch::State::NotChecked:
-            SetStatus(kConnectionNotCheckedStatus);
-            if (m_StatusLabel)
-                m_StatusLabel->SetTooltip(kConnectionNotCheckedTooltip);
-            break;
-        case AgentSetupWatch::State::Ready:
-            SetStatus(kReadyStatus);
-            break;
-        case AgentSetupWatch::State::ReadyLimited:
-            SetStatus(kReadyLimitedStatus);
-            break;
-        case AgentSetupWatch::State::NotReady:
-            SetStatus(kNotReadyStatus);
-            break;
-        }
+        SetStatus(m_ProviderState.StatusLine);
         return;
     }
-    const auto actions = m_Controller->Actions();
+    const auto actions = Controller().Actions();
     const bool asks = std::any_of(actions.begin(), actions.end(), [](const AssistantAction& action) {
         return action.State == AssistantActionState::Waiting && action.WaitingFor == AssistantWaitReason::Answer;
     });
@@ -1080,12 +1106,14 @@ void PromptPanel::UpdateStatus()
         return;
     }
     const auto queued = std::count_if(messages.begin(), messages.end(),
-                                      [](const ConversationMessage& m) { return m.Status == MessageStatus::Queued; });
+                                      [](const ConversationMessage& message)
+                                      { return message.Status == MessageStatus::Queued; });
     const ConversationMessage* running = nullptr;
     for (const ConversationMessage& message : messages)
         if (message.Status == MessageStatus::InProgress)
             running = &message;
-    if (running && !setupChecked)
+    // A running turn checks a local session first; a queued one waits for the tools answer.
+    if ((running && !setupChecked) || (!running && queued > 0 && Controller().ActingCheckRunning()))
     {
         SetStatus(kCheckingSetupStatus);
         return;
@@ -1102,7 +1130,7 @@ void PromptPanel::UpdateStatus()
         SetStatus(messages.back().Truncated ? "Reply complete (truncated at 64 KB)" : "Reply complete");
         break;
     case MessageStatus::Failed:
-        SetStatus(FailedReplyStatus(messages.back(), m_Controller->SessionWasLost()));
+        SetStatus(FailedReplyStatus(messages.back(), Controller().SessionWasLost()));
         break;
     case MessageStatus::Stopped:
     case MessageStatus::Cancelled:

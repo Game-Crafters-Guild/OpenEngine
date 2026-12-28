@@ -8,6 +8,7 @@ add_executable(FontAtlasCoreTests
 
 add_executable(FontAtlasShapingTests
     FontAtlasShapingTests.cpp
+    FontAtlasMissingGlyphTests.cpp
 )
 
 target_link_libraries(FontAtlasCoreTests
@@ -30,6 +31,15 @@ find_package(Freetype CONFIG QUIET)
 if(TARGET Freetype::Freetype)
     target_link_libraries(FontAtlasShapingTests PRIVATE Freetype::Freetype)
 endif()
+
+find_package(harfbuzz CONFIG QUIET)
+if(TARGET harfbuzz::harfbuzz)
+    target_link_libraries(FontAtlasShapingTests PRIVATE harfbuzz::harfbuzz)
+endif()
+
+target_include_directories(FontAtlasShapingTests PRIVATE
+    "${PROJECT_SOURCE_DIR}/Engine/Modules/Text/Source"
+)
 
 set_target_properties(FontAtlasShapingTests PROPERTIES
     CXX_STANDARD 20
@@ -56,6 +66,7 @@ foreach(_ge_t IN ITEMS FontAtlasCoreTests FontAtlasShapingTests)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${PROJECT_SOURCE_DIR}/Apps/Editor/Assets/Fonts/Roboto-Regular.ttf"
             "${PROJECT_SOURCE_DIR}/Apps/Editor/Assets/Fonts/Roboto-Italic.ttf"
+            "${PROJECT_SOURCE_DIR}/Apps/Editor/Assets/Fonts/RobotoMono-Regular.ttf"
             "${CMAKE_CURRENT_SOURCE_DIR}/Fonts/NotoSansArabic-Regular.ttf"
             "${CMAKE_CURRENT_SOURCE_DIR}/Fonts/Noto-OFL.txt"
             "$<TARGET_FILE_DIR:${_ge_t}>/TestData/Text"

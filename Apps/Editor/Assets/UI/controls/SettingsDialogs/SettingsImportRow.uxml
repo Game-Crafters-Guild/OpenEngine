@@ -1,0 +1,5 @@
+<!-- One row of SettingsImportModal (Apps/Editor/Include/Panels/SettingsDialogs/SettingsImportModal.h). Its first child
+     is the box of the group, which SettingsImportModal.cpp labels and reads. -->
+<UIElement class="settings-dialog-list-row">
+  <Checkbox checked="true" />
+</UIElement>

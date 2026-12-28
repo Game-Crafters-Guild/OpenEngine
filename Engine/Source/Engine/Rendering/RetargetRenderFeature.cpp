@@ -27,7 +27,7 @@ std::vector<uint8_t> LoadRetargetSpv(const char* name)
     if (installRoot.empty())
         return {};
 
-    return ::GameEngine::Rendering::Utils::ReadFile((installRoot / "Shaders" / name).string());
+    return ::GameEngine::Rendering::Utils::ReadFile(installRoot / "Shaders" / name);
 }
 
 } // namespace

@@ -2,6 +2,7 @@
 #include "SystemFontGenerics.h"
 
 #include "Logger/Logger.h"
+#include "Platform/WideText.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -18,24 +19,6 @@ namespace GameEngine::Platform
 namespace
 {
 using Microsoft::WRL::ComPtr;
-
-static std::wstring Utf8ToWide(std::string_view s)
-{
-    if (s.empty())
-        return {};
-
-    const int lenW = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
-    if (lenW <= 0)
-        return {};
-
-    std::wstring out;
-    out.resize((size_t)lenW);
-    const int written = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), out.data(), lenW);
-    if (written != lenW)
-        return {};
-    return out;
-}
-
 } // namespace
 
 static DWRITE_FONT_WEIGHT DWriteWeightFromCss(int weight)
@@ -62,19 +45,12 @@ static DWRITE_FONT_STYLE DWriteStyleFromSystem(SystemFontStyle style)
     }
 }
 
-constexpr GenericFontFamily kGenericFamilies[] = {
-    {"sans-serif", "Segoe UI"},
-    {"sansserif", "Segoe UI"},
-    {"system-ui", "Segoe UI"},
-    {"serif", "Times New Roman"},
-    {"monospace", "Consolas"},
-    {"ui-monospace", "Consolas"},
-};
+constexpr GenericFontFaces kGenericFaces{"Segoe UI", "Times New Roman", "Consolas"};
 
 bool TryResolveSystemFontFile(std::string_view family, int weight, SystemFontStyle style, SystemFontFile& out)
 {
     out = {};
-    family = MapGenericFontFamily(family, kGenericFamilies);
+    family = MapGenericFontFamily(family, kGenericFaces);
 
     const std::wstring wFamily = Utf8ToWide(family);
     if (wFamily.empty())

@@ -10,6 +10,7 @@
 #include "AssetCore/GUID.h"
 #include "ECSModules/Rendering/ClipStore.h"
 #include "ECSModules/Rendering/SkeletonStore.h"
+#include "EngineLogCapture.h"
 #include "BlendAxisConversion.h"
 #include "FbxAxisConversion.h"
 #include "FbxTestFiles.h"
@@ -18,17 +19,21 @@
 #include "MeshWindingSummary.h"
 #include "ModelAxisConversion.h"
 #include "ModelAssetFbxTestAccess.h"
+#include "PosedSkinPositions.h"
 #include "StagedTestPaths.h"
 
+#include <glm/glm.hpp>
+#include <glm/gtc/constants.hpp>
+#include <glm/gtc/quaternion.hpp>
 #include <ufbx.h>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -43,6 +48,7 @@ using GameEngine::ModelImport::AxisConversion;
 using GameEngine::ModelImport::AxisOptions;
 using GameEngine::ModelImport::ComposeEngineEulerDegrees;
 using GameEngine::ModelImport::ConvertQuat;
+using GameEngine::ModelImport::ConvertQuatComponents;
 using GameEngine::ModelImport::ConvertVec3;
 using GameEngine::ModelImport::MakeEngineConversion;
 using GameEngine::ModelImport::Quat;
@@ -125,6 +131,38 @@ TEST(FbxAxisConversion, Bake180YTurnsFrontToMinusZ)
     EXPECT_NEAR(front.x, 0.0, 1e-5);
     EXPECT_NEAR(front.y, 0.0, 1e-5);
     EXPECT_NEAR(front.z, -1.0, 1e-5);
+}
+
+// The component map of a quaternion gives the rotation ConvertQuat gives, keeps w and the sign, and is linear, so
+// a cubic key's tangents convert with its value. Each conversion here is a mirror, a bake or both.
+TEST(FbxAxisConversion, AQuaternionsComponentMapIsItsRotationWithTheSignKept)
+{
+    std::vector<AxisConversion> conversions(4);
+    ApplyEngineMirrors(conversions[0], true, false, false);
+    ApplyEngineMirrors(conversions[1], true, false, false);
+    ComposeEngineEulerDegrees(conversions[1], 0.0f, 90.0f, 0.0f);
+    ApplyEngineMirrors(conversions[2], false, false, true);
+    ComposeEngineEulerDegrees(conversions[2], 90.0f, 0.0f, 0.0f);
+    ComposeEngineEulerDegrees(conversions[3], 30.0f, 45.0f, 60.0f);
+    const Quat rotations[] = {{0.0f, 0.6f, 0.0f, -0.8f}, {0.5f, -0.5f, 0.5f, 0.5f}, {0.36f, 0.48f, -0.64f, -0.48f}};
+    for (size_t index = 0; index < conversions.size(); ++index)
+    {
+        const AxisConversion& c = conversions[index];
+        for (const Quat& q : rotations)
+        {
+            const Quat linear = ConvertQuatComponents(q, c);
+            const Quat matrix = ConvertQuat(q, c);
+            const float dot = linear.x * matrix.x + linear.y * matrix.y + linear.z * matrix.z + linear.w * matrix.w;
+            EXPECT_NEAR(std::abs(dot), 1.0f, 1e-5f) << "conversion " << index;
+            EXPECT_EQ(linear.w, q.w) << "conversion " << index;
+        }
+        const Quat sum = ConvertQuatComponents({0.5f, 1.1f, -0.6f, -0.32f}, c);
+        const Quat a = ConvertQuatComponents(rotations[0], c);
+        const Quat b = ConvertQuatComponents({0.5f, 0.5f, -0.6f, 0.48f}, c);
+        EXPECT_NEAR(sum.x, a.x + b.x, 1e-5f) << "conversion " << index;
+        EXPECT_NEAR(sum.y, a.y + b.y, 1e-5f) << "conversion " << index;
+        EXPECT_NEAR(sum.z, a.z + b.z, 1e-5f) << "conversion " << index;
+    }
 }
 
 TEST(FbxAxisConversion, BakeIdentityLeavesFront)
@@ -312,6 +350,105 @@ Takes:  {
 		LocalTime: 0,46186158000
 		ReferenceTime: 0,46186158000
 	}
+}
+)";
+    Vector<uint8> bytes(sizeof(kAscii) - 1u);
+    std::memcpy(bytes.data(), kAscii, bytes.size());
+    return bytes;
+}
+
+// A triangle skinned to the limb node Hips by one cluster. Spine is a limb node under Hips that no cluster names, and
+// Hand_Socket is a null under Spine.
+Vector<uint8> OneClusterSkinAscii()
+{
+    static const char kAscii[] = R"(; FBX 7.5.0 project file
+FBXHeaderExtension:  {
+	FBXHeaderVersion: 1003
+	FBXVersion: 7500
+}
+GlobalSettings:  {
+	Version: 1000
+	Properties70:  {
+		P: "UpAxis", "int", "Integer", "",1
+		P: "UpAxisSign", "int", "Integer", "",1
+		P: "FrontAxis", "int", "Integer", "",2
+		P: "FrontAxisSign", "int", "Integer", "",1
+		P: "CoordAxis", "int", "Integer", "",0
+		P: "CoordAxisSign", "int", "Integer", "",1
+		P: "UnitScaleFactor", "double", "Number", "",100
+	}
+}
+Objects:  {
+	Geometry: 1000, "Geometry::Body", "Mesh" {
+		Vertices: *9 {
+			a: 0,0,0,1,0,0,0,1,0
+		}
+		PolygonVertexIndex: *3 {
+			a: 0,1,-3
+		}
+		GeometryVersion: 124
+	}
+	Model: 2000, "Model::Body", "Mesh" {
+		Version: 232
+	}
+	NodeAttribute: 3001, "NodeAttribute::Hips", "LimbNode" {
+		TypeFlags: "Skeleton"
+	}
+	Model: 3000, "Model::Hips", "LimbNode" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",0,1,0
+		}
+	}
+	NodeAttribute: 4001, "NodeAttribute::Spine", "LimbNode" {
+		TypeFlags: "Skeleton"
+	}
+	Model: 4000, "Model::Spine", "LimbNode" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",0,0.5,0
+		}
+	}
+	NodeAttribute: 5001, "NodeAttribute::", "Null" {
+	}
+	Model: 5000, "Model::Hand_Socket", "Null" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",0.2,0,0
+		}
+	}
+	Deformer: 6000, "Deformer::", "Skin" {
+		Version: 101
+		Link_DeformAcuracy: 50
+	}
+	Deformer: 7000, "SubDeformer::", "Cluster" {
+		Version: 100
+		Indexes: *3 {
+			a: 0,1,2
+		}
+		Weights: *3 {
+			a: 1,1,1
+		}
+		Transform: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,0,-1,0,1
+		}
+		TransformLink: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,0,1,0,1
+		}
+	}
+}
+Connections:  {
+	C: "OO",2000,0
+	C: "OO",1000,2000
+	C: "OO",3000,0
+	C: "OO",3001,3000
+	C: "OO",4000,3000
+	C: "OO",4001,4000
+	C: "OO",5000,4000
+	C: "OO",5001,5000
+	C: "OO",6000,1000
+	C: "OO",7000,6000
+	C: "OO",3000,7000
 }
 )";
     Vector<uint8> bytes(sizeof(kAscii) - 1u);
@@ -581,6 +718,189 @@ TEST(FbxAxisConversion, EmbeddedClipNamesItsModel)
     ASSERT_TRUE(clip);
     EXPECT_EQ(clip->GetSourceModel().guid, model.GetGUID());
     EXPECT_EQ(clip->GetSourceModel().path, "Characters/plus_z_translate.fbx");
+}
+
+// The root node that the reader adds to every scene has a key, and the import does not ask the file to name it.
+TEST(FbxAxisConversion, TheReadersOwnRootStaysOutOfTheKeyLine)
+{
+    ModelAsset model(GUID::Generate(), "plus_z_translate.fbx");
+    std::vector<std::string> lines;
+    bool loaded = false;
+    {
+        GameEngine::TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Info);
+        Logger::Log::Info("FbxAxisConversionTests sink is live");
+        loaded = LoadFixture(IsolatedPlusZTranslateAscii(), FbxLoaderOptions{}, model);
+        Logger::Log::Flush();
+    }
+    ASSERT_EQ(GameEngine::TestLog::CountLinesContaining(lines, "sink is live"), 1u);
+    ASSERT_TRUE(loaded);
+    const auto* skeleton = GameEngine::Engine::Renderer::SkeletonStore::Instance().Get(model.GetSkeletonId());
+    ASSERT_NE(skeleton, nullptr);
+    EXPECT_NE(skeleton->FindBoneByKey("Mover"), UINT32_MAX);
+    ASSERT_LT(skeleton->ImporterRootBone, skeleton->BoneCount);
+    EXPECT_EQ(skeleton->FindBoneByKey(skeleton->BoneKeys.at(skeleton->ImporterRootBone)), skeleton->ImporterRootBone)
+        << "the reader's root keeps a key";
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(lines, "no unique name"), 0u);
+}
+
+// The skeleton of a skinned FBX marks the bones that a skin cluster binds, and no other node: the limb node that no
+// cluster names, the null and the mesh node stay unmarked.
+TEST(FbxSkinClusterImport, TheSkeletonMarksTheBonesThatASkinClusterBinds)
+{
+    ModelAsset model(GUID::Generate(), "one_cluster_skin.fbx");
+    ASSERT_TRUE(LoadFixture(OneClusterSkinAscii(), DefaultFbxOptions(), model));
+    const auto* skeleton = GameEngine::Engine::Renderer::SkeletonStore::Instance().Get(model.GetSkeletonId());
+    ASSERT_NE(skeleton, nullptr);
+    ASSERT_EQ(skeleton->BoneNames.size(), skeleton->BoneCount);
+    for (const char* name : {"Hips", "Spine", "Hand_Socket", "Body"})
+        ASSERT_NE(std::find(skeleton->BoneNames.begin(), skeleton->BoneNames.end(), name), skeleton->BoneNames.end())
+            << "premise: the node " << name << " is a bone";
+    ASSERT_EQ(skeleton->SkinBoundBones.size(), skeleton->BoneCount);
+    for (GameEngine::uint32 bone = 0; bone < skeleton->BoneCount; ++bone)
+        EXPECT_EQ(skeleton->SkinBoundBones[bone] != 0, skeleton->BoneNames[bone] == "Hips") << skeleton->BoneNames[bone];
+}
+
+namespace
+{
+
+// Appends the triangle `name` (geometry `id`, model id + 1000, skin id + 5000, cluster id + 6000), skinned to Hips
+// (model 3000) by one cluster whose Transform is `transform` (16 numbers, column-major).
+void AppendTriangleOnHips(std::string& objects, std::string& connections, int id, const std::string& name,
+                          const std::string& transform)
+{
+    const std::string geometry = std::to_string(id);
+    const std::string model = std::to_string(id + 1000);
+    const std::string skin = std::to_string(id + 5000);
+    const std::string cluster = std::to_string(id + 6000);
+    objects += "\tGeometry: " + geometry + ", \"Geometry::" + name + "\", \"Mesh\" {\n"
+               "\t\tVertices: *9 {\n\t\t\ta: 0,0,0,1,0,0,0,1,0\n\t\t}\n"
+               "\t\tPolygonVertexIndex: *3 {\n\t\t\ta: 0,1,-3\n\t\t}\n\t\tGeometryVersion: 124\n\t}\n"
+               "\tModel: " + model + ", \"Model::" + name + "\", \"Mesh\" {\n\t\tVersion: 232\n\t}\n"
+               "\tDeformer: " + skin + ", \"Deformer::\", \"Skin\" {\n\t\tVersion: 101\n\t\tLink_DeformAcuracy: 50\n\t}\n"
+               "\tDeformer: " + cluster + ", \"SubDeformer::\", \"Cluster\" {\n\t\tVersion: 100\n"
+               "\t\tIndexes: *3 {\n\t\t\ta: 0,1,2\n\t\t}\n\t\tWeights: *3 {\n\t\t\ta: 1,1,1\n\t\t}\n"
+               "\t\tTransform: *16 {\n\t\t\ta: " + transform + "\n\t\t}\n"
+               "\t\tTransformLink: *16 {\n\t\t\ta: 1,0,0,0,0,1,0,0,0,0,1,0,0,1,0,1\n\t\t}\n\t}\n";
+    connections += "\tC: \"OO\"," + model + ",0\n\tC: \"OO\"," + geometry + "," + model + "\n\tC: \"OO\"," + skin + "," +
+                   geometry + "\n\tC: \"OO\"," + cluster + "," + skin + "\n\tC: \"OO\",3000," + cluster + "\n";
+}
+
+// Body's cluster binds the limb node Hips at rest (1 unit up). Sword's cluster maps Sword's vertices to Hips by
+// `swordTransform`. Either triangle can be left out.
+Vector<uint8> TrianglesOnOneBoneAscii(bool withBody, bool withSword, const std::string& swordTransform)
+{
+    std::string objects = "\tNodeAttribute: 3001, \"NodeAttribute::Hips\", \"LimbNode\" {\n\t\tTypeFlags: \"Skeleton\"\n\t}\n"
+                          "\tModel: 3000, \"Model::Hips\", \"LimbNode\" {\n\t\tVersion: 232\n\t\tProperties70:  {\n"
+                          "\t\t\tP: \"Lcl Translation\", \"Lcl Translation\", \"\", \"A\",0,1,0\n\t\t}\n\t}\n";
+    std::string connections = "\tC: \"OO\",3000,0\n\tC: \"OO\",3001,3000\n";
+    if (withBody)
+        AppendTriangleOnHips(objects, connections, 1000, "Body", "1,0,0,0,0,1,0,0,0,0,1,0,0,-1,0,1");
+    if (withSword)
+        AppendTriangleOnHips(objects, connections, 1100, "Sword", swordTransform);
+    const std::string ascii = "; FBX 7.5.0 project file\nFBXHeaderExtension:  {\n\tFBXHeaderVersion: 1003\n"
+                              "\tFBXVersion: 7500\n}\nGlobalSettings:  {\n\tVersion: 1000\n\tProperties70:  {\n"
+                              "\t\tP: \"UpAxis\", \"int\", \"Integer\", \"\",1\n\t\tP: \"UpAxisSign\", \"int\", \"Integer\", \"\",1\n"
+                              "\t\tP: \"FrontAxis\", \"int\", \"Integer\", \"\",2\n\t\tP: \"FrontAxisSign\", \"int\", \"Integer\", \"\",1\n"
+                              "\t\tP: \"CoordAxis\", \"int\", \"Integer\", \"\",0\n\t\tP: \"CoordAxisSign\", \"int\", \"Integer\", \"\",1\n"
+                              "\t\tP: \"UnitScaleFactor\", \"double\", \"Number\", \"\",100\n\t}\n}\nObjects:  {\n" +
+                              objects + "}\nConnections:  {\n" + connections + "}\n";
+    return Vector<uint8>(ascii.begin(), ascii.end());
+}
+
+// Sword's vertices sit 2 units along +X from Body's in the bind: one rigid move from Body's bind of Hips.
+const std::string kSwordTwoUnitsAlongX = "1,0,0,0,0,1,0,0,0,0,1,0,2,-1,0,1";
+// Sword's bind stretches Hips' Y axis two-fold: no rigid move explains it.
+const std::string kSwordStretchedAlongY = "1,0,0,0,0,2,0,0,0,0,1,0,0,-1,0,1";
+
+struct SkinnedFbx
+{
+    std::unique_ptr<ModelAsset> Asset;
+    std::vector<std::string> Lines;
+    const GameEngine::Animation::SkeletonData* Skeleton = nullptr;
+};
+
+SkinnedFbx LoadSkinnedFbx(const Vector<uint8>& bytes)
+{
+    SkinnedFbx file;
+    file.Asset = std::make_unique<ModelAsset>(GUID::Generate(), "triangles_on_one_bone.fbx");
+    {
+        GameEngine::TestLog::ScopedEngineLogCapture capture(&file.Lines, Logger::LogLevel::Warning);
+        Logger::Log::Warning("FbxAxisConversionTests sink is live");
+        EXPECT_TRUE(LoadFixture(bytes, DefaultFbxOptions(), *file.Asset));
+        Logger::Log::Flush();
+    }
+    file.Skeleton = GameEngine::Engine::Renderer::SkeletonStore::Instance().Get(file.Asset->GetSkeletonId());
+    return file;
+}
+
+// The posed vertices of the mesh `name` of `file`, with Hips turned a quarter about engine +Z.
+std::vector<glm::vec3> PosedWithHipsTurned(const SkinnedFbx& file, const std::string& name)
+{
+    if (!file.Skeleton)
+    {
+        ADD_FAILURE() << "no skeleton";
+        return {};
+    }
+    const auto hips = std::find(file.Skeleton->BoneNames.begin(), file.Skeleton->BoneNames.end(), "Hips");
+    for (GameEngine::uint32 index = 0; index < file.Asset->GetMeshCount(); ++index)
+    {
+        const GameEngine::Mesh& mesh = file.Asset->GetMesh(index);
+        if (mesh.Name != name && mesh.SourceNodeName != name)
+            continue;
+        if (hips == file.Skeleton->BoneNames.end() || !mesh.IsSkinned())
+        {
+            ADD_FAILURE() << "premise: " << name << " is skinned to the bone Hips";
+            return {};
+        }
+        return GameEngine::TestPoses::PosedSkinPositions(
+            *file.Skeleton, mesh, static_cast<GameEngine::uint32>(hips - file.Skeleton->BoneNames.begin()),
+            glm::angleAxis(glm::half_pi<float>(), glm::vec3(0.0f, 0.0f, 1.0f)));
+    }
+    ADD_FAILURE() << "no mesh " << name;
+    return {};
+}
+
+void ExpectSamePositions(const std::vector<glm::vec3>& actual, const std::vector<glm::vec3>& expected,
+                         const std::string& what)
+{
+    ASSERT_EQ(actual.size(), expected.size()) << what;
+    for (size_t vertex = 0; vertex < actual.size(); ++vertex)
+    {
+        EXPECT_NEAR(actual[vertex].x, expected[vertex].x, 1e-4f) << what << " vertex " << vertex;
+        EXPECT_NEAR(actual[vertex].y, expected[vertex].y, 1e-4f) << what << " vertex " << vertex;
+        EXPECT_NEAR(actual[vertex].z, expected[vertex].z, 1e-4f) << what << " vertex " << vertex;
+    }
+}
+
+} // namespace
+
+// Two meshes bind one bone one rigid move apart. Each posed vertex lands where it lands in a file of that mesh alone,
+// and the moved file gets its own cooked-LOD key.
+TEST(FbxSkinClusterImport, TwoMeshesBoundToOneBoneOneRigidMoveApartEachFollowItsOwnBind)
+{
+    const SkinnedFbx both = LoadSkinnedFbx(TrianglesOnOneBoneAscii(true, true, kSwordTwoUnitsAlongX));
+    const SkinnedFbx body = LoadSkinnedFbx(TrianglesOnOneBoneAscii(true, false, kSwordTwoUnitsAlongX));
+    const SkinnedFbx sword = LoadSkinnedFbx(TrianglesOnOneBoneAscii(false, true, kSwordTwoUnitsAlongX));
+    const std::vector<glm::vec3> bodyAlone = PosedWithHipsTurned(body, "Body");
+    const std::vector<glm::vec3> swordAlone = PosedWithHipsTurned(sword, "Sword");
+    ASSERT_EQ(swordAlone.size(), 3u);
+    ASSERT_GT(glm::length(swordAlone[0] - bodyAlone[0]), 1e-3f) << "premise: the two binds differ";
+    ExpectSamePositions(PosedWithHipsTurned(both, "Body"), bodyAlone, "Body");
+    ExpectSamePositions(PosedWithHipsTurned(both, "Sword"), swordAlone, "Sword");
+    EXPECT_NE(ModelAssetFbxTestAccess::ParseOptionsHash(*both.Asset), ModelAssetFbxTestAccess::ParseOptionsHash(*body.Asset));
+}
+
+// A second mesh whose bind of the bone no rigid move explains keeps the first mesh's bind, so the first mesh stays
+// right, and one warning names it.
+TEST(FbxSkinClusterImport, AMeshWhoseBindNoRigidMoveExplainsKeepsTheFirstBindAndWarnsByName)
+{
+    const SkinnedFbx both = LoadSkinnedFbx(TrianglesOnOneBoneAscii(true, true, kSwordStretchedAlongY));
+    const SkinnedFbx body = LoadSkinnedFbx(TrianglesOnOneBoneAscii(true, false, kSwordStretchedAlongY));
+    ExpectSamePositions(PosedWithHipsTurned(both, "Body"), PosedWithHipsTurned(body, "Body"), "Body");
+    const auto warnings = std::count_if(both.Lines.begin(), both.Lines.end(), [](const std::string& line)
+                                        { return line.find("mesh 'Sword' binds its bones otherwise") != std::string::npos; });
+    EXPECT_EQ(warnings, 1);
+    EXPECT_EQ(ModelAssetFbxTestAccess::ParseOptionsHash(*both.Asset), ModelAssetFbxTestAccess::ParseOptionsHash(*body.Asset));
 }
 
 TEST(FbxAxisConversion, IsolatedAsciiClipKeysKeepPlusZFront)
@@ -870,11 +1190,6 @@ TEST(FbxAxisConversion, SheepBakeXChangesAabb)
     ufbx_error err{};
     ufbx_scene* scene = ufbx_load_memory(bytes.data(), bytes.size(), &opts, &err);
     ASSERT_NE(scene, nullptr);
-    std::printf("Sheep source axes right=%d up=%d front=%d unit_m=%g\n",
-                static_cast<int>(scene->settings.axes.right),
-                static_cast<int>(scene->settings.axes.up),
-                static_cast<int>(scene->settings.axes.front),
-                scene->settings.unit_meters);
     ufbx_free_scene(scene);
 
     auto loadBakeX = [&](ModelAsset& m, float deg, bool enabled) {
@@ -893,18 +1208,6 @@ TEST(FbxAxisConversion, SheepBakeXChangesAabb)
     loadBakeX(xm90, -90.0f, true);
     loadBakeX(x180, 180.0f, true);
     ASSERT_GT(def.GetMeshCount(), 0u);
-
-    auto dump = [](const char* label, const ModelAsset& m) {
-        float mn[3], mx[3];
-        m.GetBoundingBox(mn, mx);
-        std::printf("%s min=(%.4f,%.4f,%.4f) max=(%.4f,%.4f,%.4f) ext=(%.4f,%.4f,%.4f)\n",
-                    label, mn[0], mn[1], mn[2], mx[0], mx[1], mx[2],
-                    mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2]);
-    };
-    dump("sheep default", def);
-    dump("sheep X90", x90);
-    dump("sheep X-90", xm90);
-    dump("sheep X180", x180);
 
     float defMin[3], defMax[3], x90Min[3], x90Max[3];
     def.GetBoundingBox(defMin, defMax);

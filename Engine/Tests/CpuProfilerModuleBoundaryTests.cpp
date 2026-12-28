@@ -28,6 +28,7 @@ namespace
 {
 
 using GameEngine::Profiling::CpuProfiler;
+using GameEngine::Profiling::CpuScopeKind;
 
 constexpr std::string_view kEngineScope = "SceneTlas.TraverseRay";
 
@@ -197,6 +198,133 @@ TEST_F(CpuProfilerModuleBoundaryFixture, MainAndOffMainCallsToOneScopeStaySepara
     EXPECT_EQ(sample.count, 2u);
     EXPECT_EQ(sample.offMainCount, 1u)
         << "the main-thread call and the worker call did not stay separable";
+}
+
+// Records one frame of `ms` on the main thread, with no clock. The frame's one scope is named `name`.
+void RecordFrameOf(double ms, std::string_view name = "ReadingTest.Frame")
+{
+    CpuProfiler& profiler = CpuProfiler::Get();
+    profiler.PushScope(name);
+    profiler.PopScope(ms);
+    profiler.BeginFrame();
+}
+
+void RecordFramesOf(double ms, std::size_t count)
+{
+    for (std::size_t frame = 0; frame < count; ++frame)
+        RecordFrameOf(ms);
+}
+
+// A hitch leaves the ring of frames after some seconds. The reading still has it, so an export made after the hitch
+// shows its cause.
+TEST_F(CpuProfilerModuleBoundaryFixture, TheSlowestFrameStaysInTheReadingAfterItLeftTheRing)
+{
+    RecordFrameOf(40.0);
+    RecordFrameOf(100.0, "ReadingTest.Hitch");
+    RecordFrameOf(60.0);
+    EXPECT_FALSE(CpuProfiler::Get().SnapshotReading().olderWorstFrame) << "the ring still has the slowest frame";
+
+    RecordFramesOf(1.0, CpuProfiler::kFrameHistorySize);
+    CpuProfiler::Reading reading = CpuProfiler::Get().SnapshotReading();
+    EXPECT_EQ(reading.frames.size(), CpuProfiler::kFrameHistorySize);
+    ASSERT_TRUE(reading.olderWorstFrame) << "the slowest frame left with the ring";
+    EXPECT_EQ(reading.olderWorstFrame->totalMs, 100.0);
+    ASSERT_EQ(reading.olderWorstFrame->rows.size(), 1u);
+    EXPECT_EQ(reading.olderWorstFrame->rows.front().name, "ReadingTest.Hitch");
+    EXPECT_EQ(reading.worstFrameNumber, reading.olderWorstFrame->number);
+    EXPECT_EQ(reading.olderWorstFrame->number + 2, reading.frames.front().number)
+        << "one frame ran between the slowest frame and the oldest frame of the ring";
+
+    RecordFrameOf(200.0);
+    reading = CpuProfiler::Get().SnapshotReading();
+    EXPECT_FALSE(reading.olderWorstFrame) << "the ring has a slower frame";
+    EXPECT_EQ(reading.worstFrameNumber, reading.frames.back().number);
+}
+
+// The slowest frame is that of the present recording: a hitch from before the user armed the profiler again does not
+// hide the hitches after it.
+TEST_F(CpuProfilerModuleBoundaryFixture, AnArmOfTheProfilerForgetsTheSlowestFrameBeforeIt)
+{
+    CpuProfiler& profiler = CpuProfiler::Get();
+    RecordFrameOf(100.0);
+    RecordFramesOf(1.0, CpuProfiler::kFrameHistorySize);
+    RecordFrameOf(80.0);
+    ASSERT_TRUE(profiler.SnapshotReading().olderWorstFrame);
+
+    profiler.SetEnabled(false);
+    profiler.SetEnabled(true);
+    EXPECT_FALSE(profiler.SnapshotReading().olderWorstFrame) << "the frame of 100 ms is of the recording before";
+    EXPECT_EQ(profiler.SnapshotReading().worstFrameNumber, 0u) << "no frame is recorded since the arm";
+    RecordFrameOf(2.0);
+    EXPECT_EQ(profiler.SnapshotReading().worstFrameNumber, profiler.SnapshotReading().frames.back().number)
+        << "the ring still has the frame of 80 ms, which is of the recording before";
+
+    RecordFramesOf(1.0, CpuProfiler::kFrameHistorySize - 1);
+    EXPECT_FALSE(profiler.SnapshotReading().olderWorstFrame) << "the frame of 80 ms is of the recording before";
+}
+
+// A disarm cuts a frame. What the profiler has of that frame does not go into the first frame of the next recording,
+// where the two would count as one slow frame.
+TEST_F(CpuProfilerModuleBoundaryFixture, TheFrameThatADisarmCutIsNotInTheNextRecording)
+{
+    CpuProfiler& profiler = CpuProfiler::Get();
+    profiler.PushScope("ReadingTest.Cut");
+    profiler.PopScope(50.0);
+    profiler.AddSample("ReadingTest.CutBake", 5.0, true, CpuScopeKind::Plain);
+    profiler.SetEnabled(false);
+    profiler.BeginFrame();
+    profiler.SetEnabled(true);
+    RecordFrameOf(1.0);
+
+    const CpuProfiler::Reading reading = profiler.SnapshotReading();
+    ASSERT_EQ(reading.frames.size(), 1u);
+    EXPECT_EQ(reading.frames.front().totalMs, 1.0);
+    EXPECT_TRUE(reading.frames.front().workerScopes.empty());
+}
+
+// A modal dialog holds an open scope for seconds: neither the chart nor the search for the slowest frame takes that
+// frame. A dialog between two frames holds no scope, so the frame that just ended stays.
+TEST_F(CpuProfilerModuleBoundaryFixture, AFrameWithAScopeOpenAtItsDiscardIsNotInTheReading)
+{
+    CpuProfiler& profiler = CpuProfiler::Get();
+    profiler.PushScope("ReadingTest.Dialog");
+    profiler.DiscardLiveFrame();
+    profiler.PopScope(9000.0);
+    profiler.BeginFrame();
+    EXPECT_TRUE(profiler.SnapshotReading().frames.empty());
+
+    RecordFrameOf(1.0);
+    EXPECT_EQ(profiler.SnapshotReading().frames.size(), 1u) << "the frame after the discarded one is recorded";
+
+    profiler.PushScope("ReadingTest.Frame");
+    profiler.PopScope(1.0);
+    profiler.DiscardLiveFrame();
+    profiler.BeginFrame();
+    EXPECT_EQ(profiler.SnapshotReading().frames.size(), 2u) << "no scope was open at the discard";
+}
+
+// The call tree has no row for a scope on a job worker, so a frame of the reading lists those scopes beside its rows,
+// with the time of their worker runs only. An ECS system's worker runs are a row of the tree already.
+TEST_F(CpuProfilerModuleBoundaryFixture, AFrameOfTheReadingListsItsWorkerScopes)
+{
+    CpuProfiler& profiler = CpuProfiler::Get();
+    profiler.AddSample("ReadingTest.OnBoth", 2.0, false, CpuScopeKind::Plain);
+    profiler.AddSample("ReadingTest.OnBoth", 3.0, true, CpuScopeKind::Plain);
+    profiler.AddSample("ReadingTest.Bake", 5.0, true, CpuScopeKind::Plain);
+    profiler.AddSample("ReadingTest.Bake", 6.0, true, CpuScopeKind::Plain);
+    profiler.AddSample("ReadingTest.System", 4.0, true, CpuScopeKind::EcsSystem);
+    RecordFrameOf(1.0);
+
+    const CpuProfiler::Reading reading = profiler.SnapshotReading();
+    ASSERT_EQ(reading.frames.size(), 1u);
+    const std::vector<CpuProfiler::WorkerScope>& scopes = reading.frames.front().workerScopes;
+    ASSERT_EQ(scopes.size(), 2u);
+    EXPECT_EQ(scopes[0].name, "ReadingTest.Bake") << "the largest time comes first";
+    EXPECT_EQ(scopes[0].totalMs, 11.0);
+    EXPECT_EQ(scopes[0].callCount, 2u);
+    EXPECT_EQ(scopes[1].name, "ReadingTest.OnBoth");
+    EXPECT_EQ(scopes[1].totalMs, 3.0) << "the main-thread run is a row of the tree";
+    EXPECT_EQ(scopes[1].callCount, 1u);
 }
 
 } // namespace

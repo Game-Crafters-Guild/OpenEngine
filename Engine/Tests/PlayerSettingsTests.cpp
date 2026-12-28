@@ -33,9 +33,11 @@ using GameEngine::Settings::PlayerSettingsHost;
 using GameEngine::Settings::PlayerSettingsPreset;
 using GameEngine::Settings::PlayerSettingsTargets;
 using GameEngine::Settings::PlayerSettingUnit;
+using er::AmbientOcclusionLimit;
 using er::AntiAliasingMode;
 using er::DynamicResolutionMode;
 using er::FxaaQuality;
+using er::ScreenSpaceReflectionsLimit;
 
 // A copy would drive the same renderers from a record the engine's object does not hold.
 static_assert(!std::is_copy_constructible_v<PlayerSettings> && !std::is_copy_assignable_v<PlayerSettings>);
@@ -70,6 +72,8 @@ struct FakeWindow
     int Width = 0;
     int Height = 0;
     int ResizeCount = 0;
+    std::vector<bool> VerticalSyncCalls;
+    std::vector<GameEngine::uint32> FrameRateLimitCalls;
 };
 
 class PlayerSettingsTest : public ::testing::Test
@@ -104,6 +108,9 @@ class PlayerSettingsTest : public ::testing::Test
             m_Window.Height = height;
             ++m_Window.ResizeCount;
         };
+        targets.SetVerticalSync = [this](bool enabled) { m_Window.VerticalSyncCalls.push_back(enabled); };
+        targets.SetFrameRateLimit = [this](GameEngine::uint32 framesPerSecond)
+        { m_Window.FrameRateLimitCalls.push_back(framesPerSecond); };
         return targets;
     }
 
@@ -130,8 +137,12 @@ TEST_F(PlayerSettingsTest, EveryRowSetsAndAppliesToItsEngineSetter)
         {"dynamicResolutionTargetFps", 30.0, PlayerSettingUnit::FramesPerSecond},
         {"drawWorldAtFullDensity", 1.0},
         {"lodErrorBudgetPx", 25.0, PlayerSettingUnit::Pixels},
+        {"reflectionsLimit", static_cast<double>(ScreenSpaceReflectionsLimit::Low)},
+        {"ambientOcclusionLimit", static_cast<double>(AmbientOcclusionLimit::Medium)},
         {"windowWidth", 1600.0, PlayerSettingUnit::ScreenCoordinates},
         {"windowHeight", 900.0, PlayerSettingUnit::ScreenCoordinates},
+        {"verticalSync", 0.0},
+        {"frameRateLimit", 60.0, PlayerSettingUnit::FramesPerSecond},
     };
     ASSERT_EQ(PlayerSettings::GetRows().size(), wanted.size()) << "a row has no case here";
 
@@ -163,8 +174,12 @@ TEST_F(PlayerSettingsTest, EveryRowSetsAndAppliesToItsEngineSetter)
     EXPECT_FLOAT_EQ(m_Renderer.ResolveViewRenderScale(GameEngine::Rendering::ViewId{1u}), 0.5f)
         << "full density is on, so the density does not lower the scale";
     EXPECT_FLOAT_EQ(m_Renderer.GetLODErrorBudgetPx(), 25.0f);
+    EXPECT_EQ(m_Renderer.GetReflectionsLimit(), ScreenSpaceReflectionsLimit::Low);
+    EXPECT_EQ(m_Renderer.GetAmbientOcclusionLimit(), AmbientOcclusionLimit::Medium);
     EXPECT_EQ(m_Window.Width, 1600);
     EXPECT_EQ(m_Window.Height, 900);
+    EXPECT_EQ(m_Window.VerticalSyncCalls, std::vector<bool>{false});
+    EXPECT_EQ(m_Window.FrameRateLimitCalls, std::vector<GameEngine::uint32>{60u});
 
     // Every render scale on the row's step reads back exactly, so a screen shows the stored percent.
     for (const auto& row : PlayerSettings::GetRows())
@@ -172,6 +187,31 @@ TEST_F(PlayerSettingsTest, EveryRowSetsAndAppliesToItsEngineSetter)
         {
             row.Write(quality, display, percent);
             EXPECT_EQ(row.Read(quality, display), percent) << row.Key;
+        }
+}
+
+// A view with 2 or more samples has no screen-space reflections, so their row is out of effect there and no
+// override of the preset. MSAA at one sample draws them.
+TEST_F(PlayerSettingsTest, TheReflectionsRowIsOutOfEffectWithMoreThanOneSample)
+{
+    const auto rows = PlayerSettings::GetRows();
+    const auto row = std::find_if(rows.begin(), rows.end(),
+                                  [](const PlayerSettingRow& r) { return std::string_view(r.Key) == "reflectionsLimit"; });
+    ASSERT_NE(row, rows.end());
+    ASSERT_NE(row->InEffect, nullptr);
+    PlayerQualitySettings quality = m_Settings.GetQuality();
+    quality.ReflectionsLimit = ScreenSpaceReflectionsLimit::Off;
+    for (const AntiAliasingMode mode : {AntiAliasingMode::Off, AntiAliasingMode::MSAA, AntiAliasingMode::TAA,
+                                        AntiAliasingMode::FXAA, AntiAliasingMode::SMAA, AntiAliasingMode::TemporalFXAA})
+        for (const GameEngine::uint32 samples : {1u, 2u, 4u})
+        {
+            SCOPED_TRACE(::testing::Message() << "mode " << static_cast<int>(mode) << ", " << samples << " samples");
+            quality.AntiAliasing = mode;
+            quality.MsaaSamples = samples;
+            const bool drawn = mode != AntiAliasingMode::MSAA || samples == 1u;
+            EXPECT_EQ(row->InEffect(quality), drawn);
+            m_Settings.SetQuality(quality);
+            EXPECT_EQ(m_Settings.IsOverridden(*row), drawn);
         }
 }
 
@@ -251,6 +291,30 @@ TEST_F(PlayerSettingsTest, SetClampsRangesAndRefusesUnknownChoices)
     EXPECT_EQ(m_Settings.GetDisplay().WindowHeight, 16384u);
 }
 
+// A player can drag the window to a size that the rows do not give. A change of another display setting
+// leaves it alone, and a size the game asks for is still clamped.
+TEST_F(PlayerSettingsTest, AnotherDisplaySettingDoesNotResizeAWindowOutsideTheRange)
+{
+    m_Window.Width = 500;
+    m_Window.Height = 400;
+    PlayerDisplaySettings display = m_Settings.GetDisplay();
+    display.VerticalSync = false;
+    display.FrameRateLimit = 60u;
+    m_Settings.SetDisplay(display);
+    m_Settings.Apply();
+    EXPECT_EQ(m_Window.ResizeCount, 0);
+    EXPECT_EQ(m_Window.Width, 500);
+    EXPECT_EQ(m_Window.Height, 400);
+    EXPECT_EQ(m_Settings.GetDisplay(), display);
+    EXPECT_EQ(m_Window.VerticalSyncCalls, std::vector<bool>{false});
+
+    display.WindowWidth = 501u;
+    m_Settings.SetDisplay(display);
+    m_Settings.Apply();
+    EXPECT_EQ(m_Window.Width, 640);
+    EXPECT_EQ(m_Window.Height, 400);
+}
+
 // High is the shipped table. Medium and Low take the tier design's values: TAA in place of MSAA,
 // a fixed scale of at most 0.85 and 0.67, and the LOD budget times 1.4 and 2.0. They never raise a
 // cost: another shipped mode stays, dynamic resolution stays, and the scale and budget only fall.
@@ -285,8 +349,12 @@ TEST_F(PlayerSettingsTest, EnginePresetsTakeTheTierValuesAndNeverRaiseAShippedCo
         singleSample.MsaaSamples = 1u;
         PlayerQualitySettings fullDensity = native;
         fullDensity.DrawWorldAtFullDensity = true;
-        shippedTables.insert(shippedTables.end(),
-                             {native, low, supersampled, dynamic, coarse, singleSample, fullDensity});
+        PlayerQualitySettings fewReflections = native;
+        fewReflections.ReflectionsLimit = ScreenSpaceReflectionsLimit::Low;
+        PlayerQualitySettings coarseOcclusion = native;
+        coarseOcclusion.AmbientOcclusionLimit = AmbientOcclusionLimit::Low;
+        shippedTables.insert(shippedTables.end(), {native, low, supersampled, dynamic, coarse, singleSample,
+                                                   fullDensity, fewReflections, coarseOcclusion});
     }
 
     for (const PlayerQualitySettings& shipped : shippedTables)
@@ -313,6 +381,11 @@ TEST_F(PlayerSettingsTest, EnginePresetsTakeTheTierValuesAndNeverRaiseAShippedCo
                 << presets[index].Name << " (the row's maximum is 100 px)";
             EXPECT_EQ(quality.MsaaSamples, shipped.MsaaSamples) << presets[index].Name;
             EXPECT_EQ(quality.FxaaQuality, shipped.FxaaQuality) << presets[index].Name;
+            // MSAA draws without reflections, so TAA in its place must not turn them on.
+            EXPECT_EQ(quality.ReflectionsLimit, lowerMode == shipped.AntiAliasing ? shipped.ReflectionsLimit
+                                                                                  : ScreenSpaceReflectionsLimit::Off)
+                << presets[index].Name << " of a game that ships mode " << static_cast<int>(shipped.AntiAliasing);
+            EXPECT_EQ(quality.AmbientOcclusionLimit, shipped.AmbientOcclusionLimit) << presets[index].Name;
             EXPECT_EQ(quality.DynamicResolutionTargetFps, shipped.DynamicResolutionTargetFps);
             EXPECT_FALSE(quality.DrawWorldAtFullDensity) << presets[index].Name << " draws at one pixel per point";
             if (shipped.RenderScaleMode == DynamicResolutionMode::Dynamic)
@@ -491,6 +564,44 @@ TEST_F(PlayerSettingsTest, SetDisplayAfterADragGivesTheWindowTheSetSize)
     m_Settings.SetDisplay(m_Settings.GetDisplay());
     m_Settings.Apply();
     EXPECT_EQ(m_Window.ResizeCount, 1) << "a set size equal to the window's size resized it";
+}
+
+// Each frame pacing value reaches the host once when it changes. An Apply with the same value does not
+// repeat the call, for a backend can recreate the swapchain on it. GetDisplay keeps the values beside
+// the size it reads from the window, a frame rate that is no choice is refused, and
+// ResetToDefaults gives the shipped values back.
+TEST_F(PlayerSettingsTest, FramePacingReachesTheHostOnceForEachChange)
+{
+    PlayerDisplaySettings display = m_Settings.GetDisplay();
+    EXPECT_TRUE(display.VerticalSync);
+    EXPECT_EQ(display.FrameRateLimit, 0u);
+    display.VerticalSync = false;
+    m_Settings.SetDisplay(display);
+    EXPECT_TRUE(m_Window.VerticalSyncCalls.empty()) << "a set value reached the host before Apply";
+    m_Settings.Apply();
+    m_Settings.SetDisplay(m_Settings.GetDisplay());
+    m_Settings.Apply();
+    EXPECT_EQ(m_Window.VerticalSyncCalls, std::vector<bool>{false});
+    EXPECT_TRUE(m_Window.FrameRateLimitCalls.empty());
+    EXPECT_EQ(m_Window.ResizeCount, 0) << "a VSync change resized the window";
+
+    m_Window.Width = 1000;
+    display = m_Settings.GetDisplay();
+    EXPECT_EQ(display.WindowWidth, 1000u);
+    EXPECT_FALSE(display.VerticalSync) << "the window's size replaced the other display values";
+
+    display.FrameRateLimit = 120u;
+    m_Settings.SetDisplay(display);
+    display.FrameRateLimit = 61u;
+    m_Settings.SetDisplay(display);
+    EXPECT_EQ(m_Settings.GetDisplay().FrameRateLimit, 120u) << "61 is no choice of the row";
+    m_Settings.Apply();
+    EXPECT_EQ(m_Window.FrameRateLimitCalls, std::vector<GameEngine::uint32>{120u});
+
+    m_Settings.ResetToDefaults();
+    m_Settings.Apply();
+    EXPECT_EQ(m_Window.VerticalSyncCalls, (std::vector<bool>{false, true}));
+    EXPECT_EQ(m_Window.FrameRateLimitCalls, (std::vector<GameEngine::uint32>{120u, 0u}));
 }
 
 // RestoreShippedValues undoes a game's values and presets, and the next Apply sends the shipped

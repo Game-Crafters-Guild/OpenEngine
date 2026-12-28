@@ -18,6 +18,7 @@ namespace GameEngine
 {
 namespace Engine::Renderer
 {
+struct DepthDrawPlanSlot; // DepthDrawPlanCache.h
 
 // Which forward heads a camera prepass (DepthPassType::Prepass, phase A) draws.
 enum class PrepassHeads : uint8_t
@@ -69,6 +70,9 @@ struct DepthOnlyPassParamsRG
     // A kept cascade only: draw the records of this caster class (ClassSegments). Unset draws
     // Segments(), the draw list of every other pass.
     std::optional<Rendering::GPUDrawStreamBuilder::CasterClass> DrawnCasterClass;
+    // The kept draw plan of the pass (DepthDrawPlanCache::AcquireSlot at declaration); null builds the plan in each
+    // frame and keeps none.
+    DepthDrawPlanSlot* PlanSlot = nullptr;
     ResolvedPassResources Resources;
 };
 

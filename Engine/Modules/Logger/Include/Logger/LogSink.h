@@ -93,18 +93,12 @@ public:
     virtual bool IsAvailable() const { return true; }
     
 protected:
-    /**
-     * @brief Format a log message for output
-     * @param message Log message to format
-     * @param includeTimestamp Whether to include timestamp
-     * @param includeLevel Whether to include log level
-     * @param includeSource Whether to include source location
-     * @return Formatted string ready for output
-     */
-    std::string FormatMessage(const LogMessage& message,
-                        bool includeTimestamp = true, 
-                        bool includeLevel = true, 
-                        bool includeSource = false) const;
+    /// Formats a log message into a thread-local buffer. The returned view stays
+    /// valid until the next FormatMessage call on the same thread.
+    std::string_view FormatMessage(const LogMessage& message,
+                                   bool includeTimestamp = true,
+                                   bool includeLevel = true,
+                                   bool includeSource = false) const;
 };
 
 /**
@@ -145,6 +139,5 @@ public:
     
 private:
     Config m_Config;
-    bool m_ColorSupported;
 };
 } // namespace Logger

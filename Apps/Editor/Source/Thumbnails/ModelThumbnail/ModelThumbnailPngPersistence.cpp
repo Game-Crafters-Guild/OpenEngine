@@ -15,6 +15,7 @@
 #include "Logger/Logger.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
+#include "Types/PathUtils.h"
 
 
 #include <algorithm>
@@ -43,7 +44,7 @@ bool ModelThumbnailHandler::RetryEmptyCapture(const GUID& guid)
     AssetMetadata meta;
     if (m_AssetManager && m_AssetManager->GetRegistry().TryGetAssetMetadata(guid, meta))
         Logger::Log::Info("Thumbnails: '{}' rendered empty; rendering it again before caching it",
-                          meta.Path.string());
+                          PathToNativeUtf8(meta.Path));
     for (auto& [windowId, ws] : m_Windows)
     {
         (void)windowId;
@@ -245,7 +246,7 @@ void ModelThumbnailHandler::PollDiskCacheReadback()
     if (ec)
         return;
 
-    const std::string cachePathStr = outputPath.generic_string();
+    const std::string cachePathStr = PathToUtf8(outputPath);
     const Rendering::TextureFormat fmt = result.format;
     const uint32_t w = result.width;
     const uint32_t h = result.height;
@@ -348,9 +349,9 @@ void ModelThumbnailHandler::PollDiskCacheReadback()
 
         // Write beside the final path and publish: scroll-time readers probe
         // exists()+mtime every frame, so they must never observe a partial PNG.
-        const std::filesystem::path cachePath = std::filesystem::path(cachePathStr);
+        const std::filesystem::path cachePath = PathFromUtf8(cachePathStr);
         const std::filesystem::path tempPath = FileSystem::MakeTemporarySiblingPath(cachePath);
-        const std::string tempPathStr = tempPath.string();
+        const std::string tempPathStr = PathToUtf8(tempPath);
 
         if (!Image::WritePngFile(tempPath, std::span(pngSrc, static_cast<size_t>(outW) * outH * 4), outW, outH))
         {

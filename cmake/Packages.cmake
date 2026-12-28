@@ -119,36 +119,31 @@ include(${CMAKE_CURRENT_LIST_DIR}/EnginePackageDefines.cmake)
 # prebuilt layout the loader already probes:
 #
 #   Packages/<pkg>/<prebuilt-subdir>/<platform>-<arch>-<fp8>/<Module>.dll   (.dylib, .so)
-#                                                                 /engine_abi.txt
 #
-# so the first project open loads every engine-package module fingerprint-
-# checked from the staged binaries instead of paying a cmake+MSVC source
-# compile per package (the pre-prebuilt behavior, which remains the loud
-# fallback whenever the fingerprint or engine_abi marker does not match).
+# so the first project open loads every engine-package module from the staged
+# binaries instead of paying a cmake+MSVC source compile per package (which
+# remains the loud fallback whenever the mark of a module does not fit).
 #
 # Each module compiles as a MODULE library against the same interface the
 # NativeScriptManager source build uses — the Engine (+ EditorSDK for
 # Editor-kind) import libs, the engine's public headers and interface defines,
-# the SDK globaldefs, and the UserModuleEntry ABI-exports TU — with the
-# engine's global toolchain flags, so its exported toolchain fingerprint
-# matches the editor's (the LoadModule handshake stays the final gate).
+# the SDK globaldefs, and the UserModuleEntry TU, which holds the module's mark
+# (NativeScripting/ModuleMark.h) — with the engine's global toolchain flags, so
+# the toolchain in its mark is the editor's.
 #
-# The fingerprint dir name, the staged module file name and the engine_abi
-# digest are computed at BUILD time by the GePrebuiltStamp tool (same TUs, same
+# The fingerprint dir name and the staged module file name are computed at
+# BUILD time by the GePrebuiltStamp tool (same TUs, same
 # flags, same build), never re-derived in CMake. The module binaries land in
 # the ${CMAKE_BINARY_DIR}/PackagesPrebuilt/ per-config intermediate;
-# ge_stage_packages overlays it onto every
-# consumer's staged tree, and ge_stage_engine_package_markers writes the
-# engine_abi markers after the SDK is staged (the digest reads the link stamps
-# of the STAGED SDK binaries).
+# ge_stage_packages overlays it onto every consumer's staged tree.
 #
 # The module's EFFECTIVE compile defines come from its package manifest through
 # ge_engine_package_module_defines (cmake/EnginePackageDefines.cmake), the same
 # derivation the resolver runs — they are never written out per call, because a
 # hand-written list is free to drift from the one the editor compiles the module
-# with, and the digest chains the defines one after another, so the order counts
-# as much as the set. A list that differs leaves the engine_abi marker
-# mismatched and the shipped prebuilt unusable (a loud source-build fallback).
+# with, and the mark holds one hash of the list, so the order counts as much as
+# the set. A list that differs makes the shipped prebuilt unusable (a loud
+# source-build fallback).
 # ---------------------------------------------------------------------------
 function(ge_add_engine_package_module target_name)
     cmake_parse_arguments(GEPKG "" "PACKAGE;MODULE_NAME;SOURCE_ROOT;KIND;PREBUILT_SUBDIR" "EXTRA_INCLUDE_DIRS" ${ARGN})
@@ -200,6 +195,10 @@ function(ge_add_engine_package_module target_name)
     # The root's GE_SHARED_COMPILE_DEFINITIONS reach this target as directory definitions.
     # The SDK manifest writes the same list as globaldefs for the staged-SDK source build.
     target_compile_definitions(${target_name} PRIVATE ${_gepkg_defines})
+    # What the module's mark says about itself (NativeScripting/UserModuleMark.inl).
+    list(JOIN _gepkg_defines "," _gepkg_mark_defines)
+    target_compile_definitions(${target_name} PRIVATE "GE_MODULE_PACKAGE_DEFINITIONS=\"${_gepkg_mark_defines}\""
+        $<$<STREQUAL:${GEPKG_KIND},editor>:GE_EDITOR_KIND_MODULE>)
     # vcpkg headers (nlohmann via SettingsStore.h, glm, …): the staged-SDK
     # source build gets them from the SDK's vcpkg-include stage; the in-build
     # compile needs the vcpkg installed tree directly (the editor headers pull
@@ -254,34 +253,7 @@ function(ge_add_engine_package_module target_name)
     add_dependencies(${_gepkg_prebuilts_target} ${target_name})
     set_property(TARGET ${_gepkg_prebuilts_target} APPEND PROPERTY GE_PREBUILT_ROOTS "${_gepkg_root}")
 
-    # Record for the marker pass (pkg-relative prebuilt subdir, module kind,
-    # comma-joined defines — commas survive the list file round-trip).
-    string(REPLACE ";" "," _gepkg_defines_joined "${_gepkg_defines}")
+    # The tests of the staged modules read this list: <prebuilt root>|<kind>|<module>|<defines>.
     set_property(GLOBAL APPEND PROPERTY GE_ENGINE_PACKAGE_PREBUILT_MODULES
-        "${GEPKG_PACKAGE}/${GEPKG_PREBUILT_SUBDIR}|${GEPKG_KIND}|${_gepkg_defines_joined}")
-endfunction()
-
-# Writes the engine_abi markers into <exe dir>/Packages/... AFTER the
-# SDK and the packages are staged (POST_BUILD order = call order): the digest
-# reads the link stamps of the STAGED SDK binaries. A marker mismatch at load
-# time is a loud source-build fallback. The module list rides a configure-time file — embedding
-# a ;-list in a COMMAND argument does not survive MSBuild quoting.
-function(ge_stage_engine_package_markers host_target)
-    get_property(_gepkg_modules GLOBAL PROPERTY GE_ENGINE_PACKAGE_PREBUILT_MODULES)
-    if(NOT _gepkg_modules)
-        return()
-    endif()
-    set(_gepkg_modules_file "${CMAKE_BINARY_DIR}/cmake/EnginePackagePrebuiltModules.txt")
-    list(JOIN _gepkg_modules "\n" _gepkg_modules_content)
-    file(WRITE "${_gepkg_modules_file}" "${_gepkg_modules_content}\n")
-    # The marker contract test (Tests/CMakeLists.txt) recomputes from the same list.
-    set_property(GLOBAL PROPERTY GE_ENGINE_PACKAGE_MARKERS_MODULES_FILE "${_gepkg_modules_file}")
-    add_custom_command(TARGET ${host_target} POST_BUILD
-        COMMAND ${CMAKE_COMMAND}
-            -DSTAMP_TOOL=$<TARGET_FILE:GePrebuiltStamp>
-            -DSDK_DIR=$<TARGET_FILE_DIR:${host_target}>/SDK
-            -DPACKAGES_DIR=$<TARGET_FILE_DIR:${host_target}>/Packages
-            -DMODULES_FILE=${_gepkg_modules_file}
-            -P ${CMAKE_SOURCE_DIR}/cmake/StageEnginePackageMarkers.cmake
-        COMMENT "Writing engine_abi markers for prebuilt engine-package modules")
+        "${_gepkg_root}|${GEPKG_KIND}|${GEPKG_MODULE_NAME}|${_gepkg_mark_defines}")
 endfunction()

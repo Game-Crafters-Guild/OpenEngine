@@ -407,7 +407,7 @@ TEST_F(BlendActionCopyTests, ClipsAreTheActionsWithChannelsAndTheLoadNamesTheOne
         const auto clip = clipStore.Get(slot);
         ASSERT_NE(clip, nullptr);
         EXPECT_FALSE(clip->GetChannels().empty()) << names[clipIndex];
-        EXPECT_EQ(clip->GetPath(), m_File) << names[clipIndex] << " names a file other than its model";
+        EXPECT_EQ(clip->GetPath(), AssetPath(m_File)) << names[clipIndex] << " names a file other than its model";
         EXPECT_EQ(clip->GetSourceAnimationIndex(), clipIndex) << names[clipIndex];
     }
 

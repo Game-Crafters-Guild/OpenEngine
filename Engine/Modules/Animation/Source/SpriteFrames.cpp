@@ -3,6 +3,7 @@
 #include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
 #include "Serialization/JsonRead.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <cmath>
@@ -36,7 +37,7 @@ bool SpriteFrames::Load()
     String text;
     if (!ReadFileTextShared(GetPath(), text))
     {
-        Logger::Log::Error("SpriteFrames: cannot open '{}'", GetPath().string());
+        Logger::Log::Error("SpriteFrames: cannot open '{}'", PathToNativeUtf8(GetPath()));
         SetState(AssetState::Failed);
         return false;
     }
@@ -158,7 +159,7 @@ bool SpriteFrames::ParseJson(const std::string& text)
 
 bool SpriteFrames::Refuse(std::string_view reason)
 {
-    Logger::Log::Error("SpriteFrames: '{}' is not loaded: {}", GetPath().generic_string(), reason);
+    Logger::Log::Error("SpriteFrames: '{}' is not loaded: {}", PathToUtf8(GetPath()), reason);
     m_Animations.clear();
     SetState(AssetState::Failed);
     return false;

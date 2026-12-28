@@ -52,3 +52,35 @@ TEST(ReflectionEmitter, RegistersTheScriptWriteRuleAndATag)
     EXPECT_NE(std::string::npos, cpp.find("GE_REGISTER_TAG_COMPONENT(PickedUp)\n")) << cpp;
     EXPECT_EQ(std::string::npos, cpp.find("GE_REGISTER_COMPONENT_BEGIN(PickedUp)")) << cpp;
 }
+
+// The scanner reads text, so the compiler checks each table against the type of the field. The names go into the check as
+// code, after the #undef of a macro that a later header can define for them.
+TEST(ReflectionEmitter, EmitsACheckOfTheEnumeratorsBesideATable)
+{
+    ReflectedField field;
+    field.Name = "Lock";
+    field.Type = "Safety";
+    ReflectedStruct component;
+    component.Name = "Gun";
+    component.Header = "Gun.h";
+    component.Fields.push_back(field);
+    EnumDecl safety;
+    safety.Name = "Safety";
+    safety.Members = {{"SAFE", 0, 1, std::nullopt}, {"ARMED", 4, 2, "Armed (red)"}};
+    EnumTable enums;
+    enums.ByName.InsertOrAssign("Safety", safety);
+
+    const std::string cpp = ReflectionEmitter::EmitGeneratedCpp({component}, {"Gun.h"}, true, enums);
+
+    EXPECT_NE(std::string::npos, cpp.find("GE_REFLECT_ENUM_TABLE_BEGIN(Safety)\n"
+                                          "    GE_REFLECT_ENUM_TABLE_VALUE(\"SAFE\", 0)\n"
+                                          "    GE_REFLECT_ENUM_TABLE_LABELED_VALUE(\"ARMED\", 4, \"Armed (red)\")\n"
+                                          "GE_REFLECT_ENUM_TABLE_END()\n"
+                                          "#undef SAFE\n"
+                                          "#undef ARMED\n"
+                                          "GE_REFLECT_ENUM_CHECK_BEGIN(Safety)\n"
+                                          "    GE_REFLECT_ENUM_CHECK_VALUE(SAFE)\n"
+                                          "    GE_REFLECT_ENUM_CHECK_VALUE(ARMED)\n"
+                                          "GE_REFLECT_ENUM_CHECK_END()\n"))
+        << cpp;
+}

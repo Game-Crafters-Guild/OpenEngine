@@ -54,8 +54,8 @@ bool SetSourceBoneOccurrence(HumanoidRig& rig, HumanBone canonical, uint32 occur
 //
 // `skel` resolves each mapping to its bone (name and occurrence); of the
 // tracks with that name, the one whose boneIndex is that bone wins. Returns the number
-// of mappings updated. The inspector builds the time slider against the
-// clip's duration and feeds the resulting time value here.
+// of mappings updated. The Humanoid Rig inspector's "Bake from clip frame"
+// row calls it with the chosen clip and a time in seconds.
 int BakeRetargetPoseFromClipFrame(HumanoidRig& rig,
                                   const AnimationClip& clip,
                                   const SkeletonData& skel,

@@ -13,9 +13,8 @@
 //   ground       phi + EdgeDrop <= 0       it is a real islet and must stay dry
 // This file names which, rather than assuming.
 //
-// Scene comes from GE_WATER_LIFT_REPRO_SCENE (an absolute .scene path); without
-// it every test skips, because the scene lives in a separate content repo and
-// copying it here would make the regression a copy of the content.
+// Scene comes from GE_WATER_LIFT_REPRO_SCENE (an absolute .scene path of an
+// island terrain with a river named kRiverName); without it every test skips.
 //
 //   GE_WATER_LIFT_REPRO_SCENE=<project>/Assets/Scenes/ComposedIsland.scene
 //   WaterFillInvestigationTests.exe --gtest_filter=WaterFillLiftRepro.*
@@ -94,7 +93,7 @@ bool SampleGround(const GameEngine::TerrainECS::SurfaceHeightQuery& query, GameE
     return true;
 }
 
-// Her repro, to the float: the y she typed into Longwater Water's transform.
+// The lift of the repro, to the float: the y of the river entity's transform.
 constexpr float32 kLiftMetres = 2.8104186058044434f;
 constexpr const char* kRiverName = "Longwater Water";
 
@@ -347,8 +346,8 @@ class WaterFillLiftRepro : public ::testing::Test
             SplineECS::SplineService::Shutdown();
     }
 
-    // Load the scene, provision and bake its terrain, and lift the river by the
-    // metres her repro used. Returns false when the scene is unavailable.
+    // Load the scene, provision and bake its terrain, and lift the river by
+    // `liftMetres`. Returns false when the scene is unavailable.
     bool LoadBakeAndLift(float32 liftMetres)
     {
         const char* scenePath = EnvOrNull("GE_WATER_LIFT_REPRO_SCENE");
@@ -384,7 +383,7 @@ class WaterFillLiftRepro : public ::testing::Test
         GameEngine::TerrainECS::TerrainModifierSystem modifiers;
         modifiers.Update(m_World, 1.0f / 60.0f);
 
-        // Her edit: the river entity's own transform, which is what carries the
+        // The edit of the repro: the river entity's own transform, which carries the
         // waterline on a recipe that does not conform.
         m_River = FindByName(kRiverName);
         EXPECT_TRUE(m_River.IsValid()) << "no entity named " << kRiverName;

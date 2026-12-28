@@ -1,5 +1,6 @@
 #include "UI/Controls/InspectorPickerButton.h"
 
+#include "Inspectors/EditWindows/EditWindowScope.h"
 #include "UI/Controls/SearchDialog.h"
 #include "UI/UIEvents.h"
 #include "UI/UIManager.h"
@@ -26,6 +27,7 @@ struct InspectorPickerButton::Picker
     PickFn OnPick;
     float PopupWidthPx = kDefaultPopupWidthPx;
     std::vector<SearchDialogFilterOption> FilterOptions;
+    std::function<Editor::EditWindowScope*()> EditWindows;
     bool Open = false;
 };
 
@@ -52,6 +54,11 @@ void InspectorPickerButton::SetFilterOptions(std::vector<SearchDialogFilterOptio
     m_Picker->FilterOptions = std::move(options);
 }
 
+void InspectorPickerButton::SetEditWindows(std::function<Editor::EditWindowScope*()> editWindows)
+{
+    m_Picker->EditWindows = std::move(editWindows);
+}
+
 void InspectorPickerButton::ClosePicker(Picker& picker, UIElement& root, SearchDialog* dialog)
 {
     picker.Open = false;
@@ -63,6 +70,9 @@ void InspectorPickerButton::OpenPicker()
     UIManager* manager = GetOwnerManager();
     UIElement* root = manager ? manager->GetRootElement() : nullptr;
     if (m_Picker->Open || !root || !m_Picker->MakeProvider)
+        return;
+    Editor::EditWindowScope* scope = m_Picker->EditWindows ? m_Picker->EditWindows() : nullptr;
+    if (m_Picker->EditWindows && !scope)
         return;
     std::shared_ptr<ISearchProvider> provider = m_Picker->MakeProvider();
     if (!provider)
@@ -78,13 +88,22 @@ void InspectorPickerButton::OpenPicker()
         dialog->SetFilterOptions(m_Picker->FilterOptions);
 
     // The dialog keeps a raw provider pointer: each callback holds the provider until the dialog goes.
-    dialog->SetOnResult([picker = m_Picker, provider, dialogPtr, root](const SearchResultItem& item) {
-        root->PostSafeAction([picker, dialogPtr, root, picked = item] {
+    const std::function<bool()> mayPick = scope ? scope->OpenCheck() : [] { return true; };
+    dialog->SetOnResult([picker = m_Picker, provider, dialogPtr, root, mayPick](const SearchResultItem& item) {
+        root->PostSafeAction([picker, dialogPtr, root, mayPick, picked = item] {
+            // The scope can have closed the picker since the pick.
+            if (!picker->Open)
+                return;
             ClosePicker(*picker, *root, dialogPtr);
-            if (picker->OnPick)
+            if (picker->OnPick && mayPick())
                 picker->OnPick(picked, *root);
         });
     });
+    if (scope)
+        scope->AddCloseAction([picker = m_Picker, root, dialog = UIElement::MakeWeakRef(dialogPtr)] {
+            if (SearchDialog* open = dialog.Get())
+                ClosePicker(*picker, *root, open);
+        });
     dialog->SetOnCancel(
         [picker = m_Picker, provider, dialogPtr, root] { ClosePicker(*picker, *root, dialogPtr); });
 

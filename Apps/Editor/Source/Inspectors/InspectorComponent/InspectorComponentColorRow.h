@@ -33,6 +33,7 @@ struct ComponentColorBinding
     std::string ChangeLabel;
     /// The brightest a channel may be: 1 keeps the color within 0 to 1 and the picker's intensity is not
     /// used; above 1 the picker carries the brightness above 1 as its intensity, up to this value.
+    /// kNoMaxIntensity is for a component that renders any brightness.
     float MaxIntensity = 1.0f;
     ColorSwatchRow Row;
     /// When the label was last pressed; a second press within the double-click interval resets the color.

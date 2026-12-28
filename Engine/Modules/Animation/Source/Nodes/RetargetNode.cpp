@@ -54,27 +54,34 @@ Mathematics::Vector3 ReadRestScale(const SkeletonData& skel, uint32_t boneIdx)
     return Mathematics::Vector3(sp[0], sp[1], sp[2]);
 }
 
-// Convert a model-space hip height to the space of the hips' parent bone, where
-// the hip translation lives. Model up passes through the inverse rest rotation
-// and scale of each ancestor, root first.
-float HipHeightInParentSpace(const SkeletonData& skel, uint32 hipBone, float modelHipHeight)
+// The ancestors of `bone`, parent first.
+std::vector<uint32> ParentChain(const SkeletonData& skel, uint32 bone)
 {
     std::vector<uint32> ancestors;
-    int32 bone = (hipBone < skel.Parent.size()) ? skel.Parent[hipBone] : -1;
-    while (bone >= 0 && static_cast<size_t>(bone) < skel.Parent.size() && ancestors.size() < skel.BoneCount)
+    int32 ancestor = (bone < skel.Parent.size()) ? skel.Parent[bone] : -1;
+    while (ancestor >= 0 && static_cast<uint32>(ancestor) < skel.BoneCount && static_cast<size_t>(ancestor) < skel.Parent.size() && ancestors.size() < skel.BoneCount)
     {
-        ancestors.push_back(static_cast<uint32>(bone));
-        bone = skel.Parent[static_cast<size_t>(bone)];
+        ancestors.push_back(static_cast<uint32>(ancestor));
+        ancestor = skel.Parent[static_cast<size_t>(ancestor)];
     }
+    return ancestors;
+}
 
-    Mathematics::Vector3 up(0.0f, 1.0f, 0.0f);
+// The map from model space to the space of the parent of `bone`: the inverse rest
+// rotation and scale of its ancestors, root first.
+glm::mat3 ModelToParentRest(const SkeletonData& skel, uint32 bone)
+{
+    const std::vector<uint32> ancestors = ParentChain(skel, bone);
+    glm::mat3 linear(1.0f);
     for (auto it = ancestors.rbegin(); it != ancestors.rend(); ++it)
     {
-        const Mathematics::Vector3 local = Inverse(ReadRestRotation(skel, *it)).Rotate(up);
+        const glm::mat3 rotation = glm::mat3_cast(ReadRestRotation(skel, *it).Normalized().GetGLM());
         const Mathematics::Vector3 scale = ReadRestScale(skel, *it);
-        up = Mathematics::Vector3(local.x / scale.x, local.y / scale.y, local.z / scale.z);
+        const glm::mat3 inverseScale(glm::vec3(1.0f / scale.x, 0.0f, 0.0f), glm::vec3(0.0f, 1.0f / scale.y, 0.0f),
+                                     glm::vec3(0.0f, 0.0f, 1.0f / scale.z));
+        linear = inverseScale * glm::transpose(rotation) * linear;
     }
-    return modelHipHeight * up.Length();
+    return linear;
 }
 
 // Walk a chain in HumanoidRig.Chains by ChainKind and return the
@@ -118,6 +125,29 @@ std::vector<Mathematics::Quaternion> PairedRetargetQ(const HumanoidRig& rig, con
             retargetQ[i] = (mapping.HandThumbRoll.Conjugated() * mapping.RetargetPoseRotation).Normalized();
     }
     return retargetQ;
+}
+
+// The canonical slot of each bone's nearest mapped ancestor, or HumanBone::None for a bone with no mapped ancestor.
+std::vector<HumanBone> MappedAnchors(const std::vector<HumanBone>& canonical, const std::vector<int32>& parent,
+                                     const std::vector<uint32>& topo)
+{
+    std::vector<HumanBone> anchor(canonical.size(), HumanBone::None);
+    for (const uint32 bone : topo)
+    {
+        const int32 p = parent[bone];
+        if (p < 0)
+            continue;
+        const size_t up = static_cast<size_t>(p);
+        anchor[bone] = (canonical[up] != HumanBone::None) ? canonical[up] : anchor[up];
+    }
+    return anchor;
+}
+
+// The bones under these mapped bones follow the clip by default: a face clip moves lids, lips and brows there.
+bool FollowsByDefault(HumanBone anchor)
+{
+    return anchor == HumanBone::Head || anchor == HumanBone::Jaw || anchor == HumanBone::LeftEye ||
+           anchor == HumanBone::RightEye;
 }
 
 } // namespace
@@ -375,22 +405,75 @@ bool RetargetNode::Build(const SkeletonData& sourceSkeleton,
             cr.BindCorrection = Mathematics::Quaternion::Identity();
         }
     }
+    BuildTargetRouting(sourceSkeleton, targetSkeleton);
 
-    // Stage 3 hip scale. The rig's hip height is in model space and includes the
-    // rest scale of the hips' ancestors; the hip translation is local to the hips' parent.
-    float sourceHipHeight = m_SourceRig->Proportions().HipHeight;
-    float targetHipHeight = m_TargetRig->Proportions().HipHeight;
-    if (const auto* hipsCr = FindCanonical(HumanBone::Hips))
+    // Stage 3 bindings. A translation is local to the bone's parent; the rigs' hip heights are
+    // in model space. The source half follows the clip's turn of the source ancestors at each
+    // frame (MapTranslation); the target half is the rest of the target ancestors and the height ratio.
+    const float sourceHipHeight = m_SourceRig->Proportions().HipHeight;
+    const float targetHipHeight = m_TargetRig->Proportions().HipHeight;
+    const float heightRatio = (sourceHipHeight > kMinHipHeight) ? (targetHipHeight / sourceHipHeight) : 1.0f;
+    m_TranslationBindings.clear();
+    for (const HumanBone bone : m_TargetRig->TranslationBones())
     {
-        if (hipsCr->HasSource)
-            sourceHipHeight = HipHeightInParentSpace(sourceSkeleton, hipsCr->SourceBoneIndex, sourceHipHeight);
-        if (hipsCr->HasTarget)
-            targetHipHeight = HipHeightInParentSpace(targetSkeleton, hipsCr->TargetBoneIndex, targetHipHeight);
+        const CanonicalRouting* routing = FindCanonical(bone);
+        if (!routing || !routing->HasSource || !routing->HasTarget)
+            continue;
+        TranslationBinding binding;
+        binding.SourceBoneIndex = routing->SourceBoneIndex;
+        binding.TargetBoneIndex = routing->TargetBoneIndex;
+        binding.SourceRestPos = ReadRestTranslation(sourceSkeleton, routing->SourceBoneIndex);
+        binding.SourceAncestors = ParentChain(sourceSkeleton, routing->SourceBoneIndex);
+        for (const uint32 ancestor : binding.SourceAncestors)
+            binding.SourceAncestorScales.push_back(ReadRestScale(sourceSkeleton, ancestor));
+        binding.ModelToTargetParents =
+            Mathematics::Matrix3x3(heightRatio * ModelToParentRest(targetSkeleton, routing->TargetBoneIndex));
+        binding.HipHeightRatio = heightRatio;
+        binding.SourceParentRest = RestAboveBone(sourceSkeleton, routing->SourceBoneIndex);
+        m_TranslationBindings.push_back(std::move(binding));
     }
-    m_HipTranslationScale = (sourceHipHeight > kMinHipHeight) ? (targetHipHeight / sourceHipHeight) : 1.0f;
 
     m_Built = true;
     return true;
+}
+
+void RetargetNode::BuildTargetRouting(const SkeletonData& sourceSkeleton, const SkeletonData& targetSkeleton)
+{
+    m_TargetSourceBone.assign(m_TargetBoneCount, ~0u);
+    m_TargetBindCorrection.assign(m_TargetBoneCount, Mathematics::Quaternion::Identity());
+    for (uint32 b = 0; b < m_TargetBoneCount; ++b)
+    {
+        const HumanBone canon = m_TargetBoneCanonical[b];
+        if (canon == HumanBone::None)
+            continue;
+        const CanonicalRouting& cr = m_Canonical[static_cast<size_t>(canon)];
+        if (!cr.HasSource || !cr.HasTarget || cr.SourceBoneIndex >= m_SourceBoneCount)
+            continue;
+        m_TargetSourceBone[b] = cr.SourceBoneIndex;
+        m_TargetBindCorrection[b] = cr.BindCorrection;
+    }
+
+    // A bone follows by its hashed name, as a clip channel binds; a bone without a name follows nothing.
+    if (sourceSkeleton.BoneNameIds.size() != m_SourceBoneCount || targetSkeleton.BoneNameIds.size() != m_TargetBoneCount)
+        return;
+    const std::vector<HumanBone> sourceAnchor = MappedAnchors(m_SourceBoneCanonical, m_SourceParent, m_SourceTopo);
+    const std::vector<HumanBone> targetAnchor = MappedAnchors(m_TargetBoneCanonical, m_TargetParent, m_TargetTopo);
+    for (uint32 t = 0; t < m_TargetBoneCount; ++t)
+    {
+        const StringId name = targetSkeleton.BoneNameIds[t];
+        if (m_TargetBoneCanonical[t] != HumanBone::None || name == 0 || !FollowsByDefault(targetAnchor[t]))
+            continue;
+        // Of two source bones with the name under the same anchor, the first by index pairs.
+        for (uint32 s = 0; s < m_SourceBoneCount; ++s)
+        {
+            if (sourceSkeleton.BoneNameIds[s] != name || m_SourceBoneCanonical[s] != HumanBone::None ||
+                sourceAnchor[s] != targetAnchor[t])
+                continue;
+            m_TargetSourceBone[t] = s;
+            m_TargetBindCorrection[t] = (Inverse(m_SourceWorldBind[s]) * m_TargetWorldBind[t]).Normalized();
+            break;
+        }
+    }
 }
 
 void RetargetNode::ExportForGPU(GPUExport& out) const
@@ -420,27 +503,23 @@ void RetargetNode::ExportForGPU(GPUExport& out) const
     // (Done at the call site instead — the caller passes in the skeleton.)
     out.TargetBindLocal = m_TargetRetargetPoseLocal;
 
-    // Per-target-bone canonical routing.
-    out.TargetSourceIdx.assign(m_TargetBoneCount, static_cast<uint32_t>(~0u));
-    out.TargetBindCorrection.assign(m_TargetBoneCount, Mathematics::Quaternion::Identity());
-    for (const auto& cr : m_Canonical)
-    {
-        if (cr.HasSource && cr.HasTarget &&
-            cr.TargetBoneIndex < m_TargetBoneCount &&
-            cr.SourceBoneIndex < m_SourceBoneCount)
-        {
-            out.TargetSourceIdx[cr.TargetBoneIndex]      = cr.SourceBoneIndex;
-            out.TargetBindCorrection[cr.TargetBoneIndex] = cr.BindCorrection;
-        }
-    }
+    // Per-target-bone routing: the table Stage 2 reads.
+    out.TargetSourceIdx = m_TargetSourceBone;
+    out.TargetBindCorrection = m_TargetBindCorrection;
 
     // Stage 3 translation.
-    out.HipScale = m_HipTranslationScale;
     const auto* hipsCr = FindCanonical(HumanBone::Hips);
-    if (hipsCr)
+    if (hipsCr && hipsCr->HasSource)
+        out.SourceHipBoneIndex = hipsCr->SourceBoneIndex;
+    // Hips with no binding keep their rest place, as in TranslateStage3: the export names no target hips.
+    const TranslationBinding* hips = (hipsCr && hipsCr->HasTarget) ? FindTranslationSource(hipsCr->TargetBoneIndex) : nullptr;
+    if (hips)
     {
-        if (hipsCr->HasSource) out.SourceHipBoneIndex = hipsCr->SourceBoneIndex;
-        if (hipsCr->HasTarget) out.TargetHipBoneIndex = hipsCr->TargetBoneIndex;
+        out.TargetHipBoneIndex = hips->TargetBoneIndex;
+        out.SourceHipRestPos = hips->SourceRestPos;
+        out.HipSourceAncestors = hips->SourceAncestors;
+        out.HipSourceAncestorScales = hips->SourceAncestorScales;
+        out.HipModelToTargetParents = hips->ModelToTargetParents;
     }
     if (m_TargetRig)
     {
@@ -531,9 +610,9 @@ void RetargetNode::TransportStage2(const AnimationPose& sourcePose,
             : (m_SourceWorldClipScratch[static_cast<size_t>(parent)] * local).Normalized();
     }
 
-    // 2. Walk target topologically. Canonical mapped bones apply the
-    //    world-space mesh-displacement transport; everything else keeps
-    //    bind local. Parent world rotations are accumulated for the
+    // 2. Walk target topologically. A bone with a source in m_TargetSourceBone
+    //    applies the world-space mesh-displacement transport; everything else
+    //    keeps bind local. Parent world rotations are accumulated for the
     //    inv(parent_world) conversion of the next chain bone.
     for (uint32 i = 0; i < m_TargetBoneCount; ++i)
     {
@@ -543,22 +622,13 @@ void RetargetNode::TransportStage2(const AnimationPose& sourcePose,
             ? Mathematics::Quaternion::Identity()
             : m_TargetWorldClipScratch[static_cast<size_t>(parent)];
 
-        const HumanBone canon = m_TargetBoneCanonical[b];
-        const auto& cr = (canon != HumanBone::None)
-            ? m_Canonical[static_cast<size_t>(canon)]
-            : m_Canonical[0]; // unused when canon is None
-        const bool retarget =
-            canon != HumanBone::None &&
-            cr.HasSource &&
-            cr.HasTarget &&
-            cr.SourceBoneIndex < m_SourceBoneCount;
-
-        if (retarget)
+        const uint32 source = m_TargetSourceBone[b];
+        if (source != ~0u)
         {
             // Composite delta+target-bind multiply, precomputed at Build time.
             // tgtW = srcW * inv(srcWB) * tgtWB folds into srcW * BindCorrection.
-            const Mathematics::Quaternion srcW   = m_SourceWorldClipScratch[cr.SourceBoneIndex];
-            const Mathematics::Quaternion tgtW   = (srcW * cr.BindCorrection).Normalized();
+            const Mathematics::Quaternion srcW = m_SourceWorldClipScratch[source];
+            const Mathematics::Quaternion tgtW = (srcW * m_TargetBindCorrection[b]).Normalized();
             const Mathematics::Quaternion tgtLoc = (Inverse(parentWorld) * tgtW).Normalized();
 
             outPose.Rotations[b] = tgtLoc;
@@ -572,13 +642,40 @@ void RetargetNode::TransportStage2(const AnimationPose& sourcePose,
     }
 }
 
+const RetargetNode::TranslationBinding* RetargetNode::FindTranslationSource(uint32_t targetBone) const
+{
+    for (const TranslationBinding& binding : m_TranslationBindings)
+    {
+        if (binding.TargetBoneIndex == targetBone)
+            return &binding;
+    }
+    return nullptr;
+}
+
+Mathematics::Vector3 RetargetNode::MapTranslation(const TranslationBinding& binding, const AnimationPose& sourcePose,
+                                                  const Mathematics::Vector3& translation) const
+{
+    // Up the source ancestors, parent first, with the local rotations TransportStage2 reads:
+    // the clip's, else the rest. Scale is the rest scale, as no stage reads a scale channel.
+    Mathematics::Vector3 model = translation;
+    for (size_t i = 0; i < binding.SourceAncestors.size(); ++i)
+    {
+        const uint32 ancestor = binding.SourceAncestors[i];
+        const Mathematics::Quaternion& local =
+            (ancestor < sourcePose.BoneCount) ? sourcePose.Rotations[ancestor] : m_SourceRestRot[ancestor];
+        const Mathematics::Vector3& scale = binding.SourceAncestorScales[i];
+        model = local.Normalized().Rotate(Mathematics::Vector3(model.x * scale.x, model.y * scale.y, model.z * scale.z));
+    }
+    return binding.ModelToTargetParents.Transform(model);
+}
+
 void RetargetNode::TranslateStage3(const AnimationPose& sourcePose,
                                    AnimationPose& outPose) const
 {
     // Stage 3 — Translation retargeting.
-    //   For bones in HumanoidRig.TranslationBones (default: hip):
-    //     tgtTranslation = (tgtHipHeight / srcHipHeight) * srcTranslation
-    //   with both hip heights in the space of the hips' parent bone.
+    //   For bones in HumanoidRig.TranslationBones (default: hip), MapTranslation takes the
+    //   source translation to model space through the source ancestors as the clip turns them,
+    //   scales it by the hip height ratio and takes it to the target bone's parent space.
     //   Non-TranslationBones get tgtTranslation = tgtRetargetPose.position
     //   (eliminates FBX joint-translation jitter).
     //
@@ -586,14 +683,13 @@ void RetargetNode::TranslateStage3(const AnimationPose& sourcePose,
     // bone, so non-translation bones are correct. We only need to overwrite
     // the bones in TranslationBones.
 
-    for (HumanBone bone : m_TargetRig->TranslationBones())
+    for (const TranslationBinding& binding : m_TranslationBindings)
     {
-        const auto* cr = FindCanonical(bone);
-        if (!cr || !cr->HasSource || !cr->HasTarget) continue;
-        if (cr->SourceBoneIndex >= sourcePose.BoneCount) continue;
+        if (binding.SourceBoneIndex >= sourcePose.BoneCount)
+            continue;
 
-        const Mathematics::Vector3 src = sourcePose.Positions[cr->SourceBoneIndex];
-        outPose.Positions[cr->TargetBoneIndex] = src * m_HipTranslationScale;
+        const Mathematics::Vector3& src = sourcePose.Positions[binding.SourceBoneIndex];
+        outPose.Positions[binding.TargetBoneIndex] = MapTranslation(binding, sourcePose, src);
     }
 }
 
@@ -602,13 +698,33 @@ void RetargetNode::Evaluate(EvaluationContext& ctx, AnimationPose& outPose)
     if (!m_Built || !m_SourceProvider || !ctx.ScratchStack)
     {
         outPose.Resize(m_TargetBoneCount);
+        outPose.SetToRest(ctx.StartAtRest ? ctx.TargetSkeleton : nullptr);
         return;
     }
 
     // Source pose: evaluate child node into a stack-borrowed scratch.
     PoseStack::Frame sourceFrame(*ctx.ScratchStack);
     AnimationPose& sourcePose = sourceFrame.Pose();
-    m_SourceProvider->Evaluate(ctx, sourcePose);
+    // The source clip is played on the source skeleton, so a bone that it does not key stands at the source's rest. The
+    // context has no stamp for the source skeleton.
+    EvaluationContext sourceContext = ctx;
+    sourceContext.TargetSkeleton = ctx.SourceSkeleton;
+    sourceContext.TargetSkeletonId = 0;
+    sourceContext.TargetSkeletonStamp = 0;
+    sourceContext.StartAtRest = true;
+    // The root travel follows the source bone that gives the target's root its translation.
+    const TranslationBinding* rootSource =
+        ctx.RootBone != EvaluationContext::kNoRootBone ? FindTranslationSource(ctx.RootBone) : nullptr;
+    if (rootSource)
+    {
+        sourceContext.RootBone = rootSource->SourceBoneIndex;
+        sourceContext.RootParentRest = rootSource->SourceParentRest ? &*rootSource->SourceParentRest : nullptr;
+    }
+    EvaluateAtWeight(*m_SourceProvider, sourceContext, 1.0f, sourcePose);
+    // The source measured its root motion in its model space, which is the target's: the travel takes only the ratio
+    // of the hip heights, and the turn about up is the same turn.
+    outPose.RootTravel = rootSource ? sourcePose.RootTravel * rootSource->HipHeightRatio : Mathematics::Vector3();
+    outPose.RootTurn = rootSource ? sourcePose.RootTurn : 0.0f;
 
     // Phase 25.1+: Stage 2 (world-space transport) reads sourcePose
     // directly and applies per-bone Q during the source clip world walk —

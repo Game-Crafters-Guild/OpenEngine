@@ -1,7 +1,10 @@
 #pragma once
 
+#include "Mathematics/MulAdd.h"
+
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -9,11 +12,15 @@
 namespace GameEngine::Mathematics::Float8Detail
 {
 
+class ScalarUint32x8;
+
 /// Eight float lanes as eight plain floats: Float8 on a build without AVX2, and the reference that
 /// Avx2Float8 must match. Each operation is the scalar operation in each lane, so each lane has the
 /// bits of the same scalar code. Use Float8; name this type only to compare the two implementations.
 class ScalarFloat8
 {
+    friend class ScalarUint32x8;
+
 public:
     static constexpr std::size_t kLaneCount = 8;
 
@@ -32,6 +39,7 @@ public:
 
     private:
         friend class ScalarFloat8;
+        friend class ScalarUint32x8;
 
         Mask() = default;
 
@@ -63,6 +71,22 @@ public:
     {
         for (std::size_t lane = 0; lane < kLaneCount; ++lane)
             out[lane] = m_Lanes[lane];
+    }
+
+    /// a * b + c with one rounding in each lane. Each lane has the bits of Math::MulAdd(float, float, float).
+    static ScalarFloat8 MulAdd(ScalarFloat8 a, ScalarFloat8 b, ScalarFloat8 c)
+    {
+        for (std::size_t lane = 0; lane < kLaneCount; ++lane)
+            a.m_Lanes[lane] = Math::MulAdd(a.m_Lanes[lane], b.m_Lanes[lane], c.m_Lanes[lane]);
+        return a;
+    }
+
+    /// The largest whole number that is not above `value`, in each lane: the bits of std::floor.
+    static ScalarFloat8 Floor(ScalarFloat8 value)
+    {
+        for (std::size_t lane = 0; lane < kLaneCount; ++lane)
+            value.m_Lanes[lane] = std::floor(value.m_Lanes[lane]);
+        return value;
     }
 
     /// `value` with its sign bit flipped in each lane where bit 0 of the bit pattern of `bits` is 1.

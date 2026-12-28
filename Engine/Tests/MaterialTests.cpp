@@ -6,15 +6,18 @@
 #include "Engine/Rendering/Material.h"
 #include "Rendering/Materials/MaterialParamsLayout.h"
 #include "Rendering/Materials/Shader/ShaderComposer.h"
+#include "Rendering/Materials/Shader/ShaderPropertyTable.h"
 #include "AssetCore/GUID.h"
 #include "Logger/CallbackSink.h"
 #include "Logger/Logger.h"
 #include "Types/StringId.h"
 
 #include <cstddef>
+#include <cstdint>
 
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -410,7 +413,7 @@ TEST(MaterialTest, UserTextureSlotMap_RoutesUserNameToPackedOrdinal)
 {
     Material mat = MakeTestPBRMaterial();
     // water-like declared set: albedoMap->0, normalMap->1, flowMask->2 (user).
-    mat.SetTextureSlotMap({{"albedoMap", 0}, {"normalMap", 1}, {"flowMask", 2}});
+    mat.SetTextureSlotMap({.DeclaredSlots = {{"albedoMap", 0}, {"normalMap", 1}, {"flowMask", 2}}});
 
     mat.SetBindlessTextureIndex("flowMask"_sid, 77u);
     EXPECT_EQ(mat.GetBindlessTextureIndex("flowMask"_sid), 77u);
@@ -618,7 +621,7 @@ TEST(MaterialTest, SetBindlessTextureIndex_UnknownName_IsIgnoredNotFatal)
 TEST(MaterialTest, ValidateDocumentTextureKey_ResolvesLadderAndUserNames)
 {
     Material mat = MakeTestPBRMaterial();
-    mat.SetTextureSlotMap({{"albedoMap", 0}, {"flowMask", 2}});
+    mat.SetTextureSlotMap({.DeclaredSlots = {{"albedoMap", 0}, {"flowMask", 2}}});
 
     EXPECT_TRUE(mat.ValidateDocumentTextureKey("albedoMap"));
     EXPECT_TRUE(mat.ValidateDocumentTextureKey("flowMask"));  // surface-declared
@@ -679,7 +682,7 @@ TEST(MaterialTest, ValidateDocumentTextureKey_WarnsOnceNamingKeyAndCandidates)
 {
     Material mat = MakeTestPBRMaterial();
     UnknownKeyWarningCapture warnings(mat.GetGuid());
-    mat.SetTextureSlotMap({{"albedoMap", 0}, {"flowMask", 2}});
+    mat.SetTextureSlotMap({.DeclaredSlots = {{"albedoMap", 0}, {"flowMask", 2}}});
 
     // Other materials may log while this capture is active or still queued.
     Material unrelated = MakeTestPBRMaterial();
@@ -705,8 +708,9 @@ TEST(MaterialTest, UndeclaredNameOnADeclaringSurfaceResolvesUnboundAndWarns)
 {
     Material mat = MakeTestPBRMaterial();
     UnknownKeyWarningCapture warnings(mat.GetGuid());
-    mat.SetTextureSlotMap({{"albedoMap", 0}, {"normalMap", 1}, {"metallicRoughnessMap", 2}, {"emissiveMap", 3},
-                           {"aoMap", 4}, {"coatNormalMap", 5}, {"heightMap", 6}});
+    mat.SetTextureSlotMap({.DeclaredSlots = {{"albedoMap", 0}, {"normalMap", 1}, {"metallicRoughnessMap", 2},
+                                             {"emissiveMap", 3}, {"aoMap", 4}, {"coatNormalMap", 5},
+                                             {"heightMap", 6}}});
 
     EXPECT_TRUE(mat.HasTextureSlot("heightMap"_sid));
     EXPECT_FALSE(mat.HasTextureSlot("roughnessMap"_sid));
@@ -732,7 +736,7 @@ TEST(MaterialTest, TextureSlotNamesFollowTheSurfaceDeclarations)
                                                           "roughnessMap", "metallicMap"};
     EXPECT_EQ(ladder, expectedLadder);
 
-    mat.SetTextureSlotMap({{"albedoMap", 0}, {"flowMask", 1}, {"heightMap", 6}});
+    mat.SetTextureSlotMap({.DeclaredSlots = {{"albedoMap", 0}, {"flowMask", 1}, {"heightMap", 6}}});
     const std::vector<std::string_view> declared = mat.GetTextureSlotNames();
     const std::vector<std::string_view> expectedDeclared = {"albedoMap", "flowMask", "heightMap"};
     EXPECT_EQ(declared, expectedDeclared);
@@ -750,11 +754,11 @@ TEST(MaterialTest, ValidateDocumentTextureKey_RearmsWhenKeyBecomesDeclared)
 
     // The surface gains `// @texture flowMask`: the key resolves and the
     // dedup entry clears...
-    mat.SetTextureSlotMap({{"flowMask", 0}});
+    mat.SetTextureSlotMap({.DeclaredSlots = {{"flowMask", 0}}});
     EXPECT_TRUE(mat.ValidateDocumentTextureKey("flowMask"));
 
     // ...so removing the declaration again reports again, not silently.
-    mat.SetTextureSlotMap({});
+    mat.SetTextureSlotMap({.DeclaredSlots = {}});
     EXPECT_FALSE(mat.ValidateDocumentTextureKey("flowMask"));
     EXPECT_EQ(warnings.Count(), 2);
 }
@@ -859,7 +863,7 @@ TEST(MaterialTest, UserTextureSlot_DefaultsToWhiteNotTheLadderDefault)
     mat.InitBindlessDefaults(kWhite, kFlatNormal, kBlack);
     // Template shape: one declared well-known name (slot 0) + one user name,
     // which packs onto the lowest free ordinal (1 = kNormal).
-    mat.SetTextureSlotMap({{"albedoMap", 0}, {"accentMask", 1}});
+    mat.SetTextureSlotMap({.DeclaredSlots = {{"albedoMap", 0}, {"accentMask", 1}}});
 
     EXPECT_EQ(mat.GetBindlessTextureIndex("accentMask"_sid), kWhite)
         << "an unassigned user slot must sample 1x1 white, not the slot's ladder default";
@@ -879,7 +883,7 @@ TEST(MaterialTest, WellKnownTextureSlot_KeepsItsLadderDefaultWhenMapped)
 
     Material mat = MakeTestPBRMaterial();
     mat.InitBindlessDefaults(kWhite, kFlatNormal, kBlack);
-    mat.SetTextureSlotMap({{"normalMap", 1}, {"coatNormalMap", 5}, {"metallicMap", 7}});
+    mat.SetTextureSlotMap({.DeclaredSlots = {{"normalMap", 1}, {"coatNormalMap", 5}, {"metallicMap", 7}}});
 
     EXPECT_EQ(mat.GetBindlessTextureIndex(TextureSlot::kNormal),     kFlatNormal);
     EXPECT_EQ(mat.GetBindlessTextureIndex(TextureSlot::kCoatNormal), kFlatNormal);
@@ -894,12 +898,12 @@ TEST(MaterialTest, UserTextureSlot_SlotMapArrivalKeepsAnAssignedTexture)
 
     Material mat = MakeTestPBRMaterial();
     mat.InitBindlessDefaults(kWhite, /*flatNormal*/200u, /*black*/400u);
-    mat.SetTextureSlotMap({{"albedoMap", 0}, {"accentMask", 1}});
+    mat.SetTextureSlotMap({.DeclaredSlots = {{"albedoMap", 0}, {"accentMask", 1}}});
 
     mat.SetTexture("accentMask"_sid, Rendering::TextureHandle{7u});
     mat.SetBindlessTextureIndex("accentMask"_sid, 555u);
 
-    mat.SetTextureSlotMap({{"albedoMap", 0}, {"accentMask", 1}});
+    mat.SetTextureSlotMap({.DeclaredSlots = {{"albedoMap", 0}, {"accentMask", 1}}});
     EXPECT_EQ(mat.GetBindlessTextureIndex("accentMask"_sid), 555u);
 }
 
@@ -908,13 +912,13 @@ TEST(MaterialTest, UserTextureSlot_SlotMapArrivalKeepsAnAssignedTexture)
 TEST(MaterialTest, UserTextureSlotMap_ReplayIsNoEditAndAMovedOrdinalIsContent)
 {
     Material mat = MakeTestPBRMaterial();
-    mat.SetTextureSlotMap({{"albedoMap", 0}, {"accentMask", 1}, {"flowMask", 2}});
+    mat.SetTextureSlotMap({.DeclaredSlots = {{"albedoMap", 0}, {"accentMask", 1}, {"flowMask", 2}}});
     const uint32_t revisionBefore = mat.GetContentRevision();
 
-    mat.SetTextureSlotMap({{"flowMask", 2}, {"albedoMap", 0}, {"accentMask", 1}});
+    mat.SetTextureSlotMap({.DeclaredSlots = {{"flowMask", 2}, {"albedoMap", 0}, {"accentMask", 1}}});
     EXPECT_EQ(mat.GetContentRevision(), revisionBefore) << "the same map in another order must not be an edit";
 
-    mat.SetTextureSlotMap({{"albedoMap", 0}, {"accentMask", 3}, {"flowMask", 2}});
+    mat.SetTextureSlotMap({.DeclaredSlots = {{"albedoMap", 0}, {"accentMask", 3}, {"flowMask", 2}}});
     EXPECT_GT(mat.GetContentRevision(), revisionBefore) << "a moved ordinal must be an edit";
 }
 
@@ -930,7 +934,7 @@ TEST(MaterialTest, UserTextureSlot_DeviceRebuildRebakesToWhiteNotTheLadderDefaul
 
     Material mat = MakeTestPBRMaterial();
     mat.InitBindlessDefaults(kWhite, kFlatNormal, /*black*/400u);
-    mat.SetTextureSlotMap({{"albedoMap", 0}, {"accentMask", 1}});
+    mat.SetTextureSlotMap({.DeclaredSlots = {{"albedoMap", 0}, {"accentMask", 1}}});
     mat.SetTexture("accentMask"_sid, Rendering::TextureHandle{7u});
     mat.SetBindlessTextureIndex("accentMask"_sid, 555u);
 
@@ -954,4 +958,138 @@ TEST(MaterialTest, LegacySurfaceWithNoSlotMapKeepsTheFullLadder)
     EXPECT_EQ(mat.GetBindlessTextureIndex(TextureSlot::kEmissive),   kWhite);
     EXPECT_EQ(mat.GetBindlessTextureIndex(TextureSlot::kCoatNormal), kFlatNormal);
     EXPECT_EQ(mat.GetBindlessTextureIndex(TextureSlot::kMetallic),   kBlack);
+}
+
+// ---- Declared int/enum property precision ----
+
+TEST(MaterialTest, SetDeclaredPropertyValue_IntAndEnumPreserveFullInt32Precision)
+{
+    const auto table = std::make_shared<const ShaderPropertyTable>(BuildShaderPropertyTable({
+        ShaderPropertySource{
+            "// @property int count default=0\n"
+            "// @property enum mode values=A,B,C default=0\n"
+            "// @property bool enabled default=false\n"
+            "// @property float scale default=1.0\n",
+            "declared_int_surface.glsl",
+            ShaderPropertyOrigin::Surface}}));
+    ASSERT_FALSE(table->Rejected()) << table->Errors.front().Message;
+
+    const ShaderProperty* countProp = table->Find("count");
+    const ShaderProperty* modeProp = table->Find("mode");
+    const ShaderProperty* enabledProp = table->Find("enabled");
+    const ShaderProperty* scaleProp = table->Find("scale");
+    ASSERT_NE(countProp, nullptr);
+    ASSERT_NE(modeProp, nullptr);
+    ASSERT_NE(enabledProp, nullptr);
+    ASSERT_NE(scaleProp, nullptr);
+    ASSERT_TRUE(countProp->HasLane);
+    ASSERT_TRUE(modeProp->HasLane);
+    ASSERT_TRUE(enabledProp->HasLane);
+    ASSERT_TRUE(scaleProp->HasLane);
+
+    Material mat = Material::TestFactory::Create(GUID::Generate(), "DeclaredIntPrecision", kMaterialParamBlockBytes);
+    mat.SetDeclaredProperties(table);
+
+    auto readInt32 = [&](uint32_t byteOffset)
+    {
+        int32_t stored = 0;
+        std::memcpy(&stored, mat.GetCacheData() + byteOffset, sizeof(stored));
+        return stored;
+    };
+    auto readFloat = [&](uint32_t byteOffset)
+    {
+        float stored = 0.0f;
+        std::memcpy(&stored, mat.GetCacheData() + byteOffset, sizeof(stored));
+        return stored;
+    };
+
+    const int32_t exactValues[] = {
+        int32_t{16777217},
+        int32_t{2147483584},
+        std::numeric_limits<int32_t>::max(),
+        std::numeric_limits<int32_t>::min(),
+        int32_t{-16777217},
+    };
+    for (const int32_t expected : exactValues)
+    {
+        EXPECT_TRUE(mat.SetDeclaredPropertyValue("count", MaterialValue{expected}));
+        EXPECT_EQ(readInt32(countProp->ByteOffset), expected)
+            << "declared int lost bits for " << expected;
+
+        EXPECT_TRUE(mat.SetDeclaredPropertyValue("mode", MaterialValue{expected}));
+        EXPECT_EQ(readInt32(modeProp->ByteOffset), expected)
+            << "declared enum lost bits for " << expected;
+    }
+
+    // Moving from 2^24 to 2^24 + 1 must change the stored int and bump content revision;
+    // re-applying the same int value must leave content revision unchanged.
+    EXPECT_TRUE(mat.SetDeclaredPropertyValue("count", MaterialValue{int32_t{16777216}}));
+    ASSERT_EQ(readInt32(countProp->ByteOffset), 16777216);
+    const uint32_t revisionAtPow24 = mat.GetContentRevision();
+    EXPECT_TRUE(mat.SetDeclaredPropertyValue("count", MaterialValue{int32_t{16777217}}));
+    EXPECT_EQ(readInt32(countProp->ByteOffset), 16777217);
+    EXPECT_GT(mat.GetContentRevision(), revisionAtPow24);
+    const uint32_t revisionAfterOdd = mat.GetContentRevision();
+    EXPECT_TRUE(mat.SetDeclaredPropertyValue("count", MaterialValue{int32_t{16777217}}));
+    EXPECT_EQ(mat.GetContentRevision(), revisionAfterOdd);
+
+    // Declared bool lands as 0.0f / 1.0f; declared float coerces an int value to float bits.
+    EXPECT_TRUE(mat.SetDeclaredPropertyValue("enabled", MaterialValue{true}));
+    EXPECT_FLOAT_EQ(readFloat(enabledProp->ByteOffset), 1.0f);
+    EXPECT_TRUE(mat.SetDeclaredPropertyValue("enabled", MaterialValue{false}));
+    EXPECT_FLOAT_EQ(readFloat(enabledProp->ByteOffset), 0.0f);
+    EXPECT_TRUE(mat.SetDeclaredPropertyValue("enabled", MaterialValue{int32_t{16777217}}));
+    EXPECT_FLOAT_EQ(readFloat(enabledProp->ByteOffset), 1.0f);
+    EXPECT_TRUE(mat.SetDeclaredPropertyValue("enabled", MaterialValue{int32_t{0}}));
+    EXPECT_FLOAT_EQ(readFloat(enabledProp->ByteOffset), 0.0f);
+
+    EXPECT_TRUE(mat.SetDeclaredPropertyValue("scale", MaterialValue{int32_t{3}}));
+    EXPECT_FLOAT_EQ(readFloat(scaleProp->ByteOffset), 3.0f);
+}
+
+TEST(MaterialTest, SetDeclaredPropertyValue_FloatAndBoolCoerceIntoIntWithoutUndefinedBehavior)
+{
+    const auto table = std::make_shared<const ShaderPropertyTable>(BuildShaderPropertyTable({
+        ShaderPropertySource{
+            "// @property int count default=0\n"
+            "// @property int maxDefault default=2147483647\n",
+            "declared_int_clamp.glsl",
+            ShaderPropertyOrigin::Surface}}));
+    ASSERT_FALSE(table->Rejected()) << table->Errors.front().Message;
+
+    const ShaderProperty* countProp = table->Find("count");
+    const ShaderProperty* maxDefaultProp = table->Find("maxDefault");
+    ASSERT_NE(countProp, nullptr);
+    ASSERT_NE(maxDefaultProp, nullptr);
+
+    Material mat = Material::TestFactory::Create(GUID::Generate(), "DeclaredIntClamp", kMaterialParamBlockBytes);
+    mat.SetDeclaredProperties(table);
+
+    auto readInt32 = [&](uint32_t byteOffset)
+    {
+        int32_t stored = 0;
+        std::memcpy(&stored, mat.GetCacheData() + byteOffset, sizeof(stored));
+        return stored;
+    };
+
+    EXPECT_EQ(readInt32(maxDefaultProp->ByteOffset), std::numeric_limits<int32_t>::max());
+
+    EXPECT_TRUE(mat.SetDeclaredPropertyValue("count", MaterialValue{42.75f}));
+    EXPECT_EQ(readInt32(countProp->ByteOffset), 42);
+    EXPECT_TRUE(mat.SetDeclaredPropertyValue("count", MaterialValue{-42.75f}));
+    EXPECT_EQ(readInt32(countProp->ByteOffset), -42);
+    EXPECT_TRUE(mat.SetDeclaredPropertyValue("count", MaterialValue{std::numeric_limits<float>::quiet_NaN()}));
+    EXPECT_EQ(readInt32(countProp->ByteOffset), 0);
+    EXPECT_TRUE(mat.SetDeclaredPropertyValue("count", MaterialValue{2147483648.0f}));
+    EXPECT_EQ(readInt32(countProp->ByteOffset), std::numeric_limits<int32_t>::max());
+    EXPECT_TRUE(mat.SetDeclaredPropertyValue("count", MaterialValue{std::numeric_limits<float>::infinity()}));
+    EXPECT_EQ(readInt32(countProp->ByteOffset), std::numeric_limits<int32_t>::max());
+    EXPECT_TRUE(mat.SetDeclaredPropertyValue("count", MaterialValue{-2147483648.0f}));
+    EXPECT_EQ(readInt32(countProp->ByteOffset), std::numeric_limits<int32_t>::min());
+    EXPECT_TRUE(mat.SetDeclaredPropertyValue("count", MaterialValue{-std::numeric_limits<float>::infinity()}));
+    EXPECT_EQ(readInt32(countProp->ByteOffset), std::numeric_limits<int32_t>::min());
+    EXPECT_TRUE(mat.SetDeclaredPropertyValue("count", MaterialValue{true}));
+    EXPECT_EQ(readInt32(countProp->ByteOffset), 1);
+    EXPECT_TRUE(mat.SetDeclaredPropertyValue("count", MaterialValue{false}));
+    EXPECT_EQ(readInt32(countProp->ByteOffset), 0);
 }

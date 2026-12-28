@@ -7,9 +7,9 @@
 //  - BuildSortedTransparentForView (world node, before the opaque peel):
 //    collect order-dependent Blend submissions, frustum-cull them CPU-side
 //    against their GPUScene bounding spheres (camera-relative, byte-identical
-//    to the GPU cull's test), group survivors into runs (PSO identity ×
-//    geometry-pool identity — SortedTransparentRuns.h), and slot-order the
-//    runs coarsely back-to-front.
+//    to the GPU cull's test), stage survivors in instance order, group them
+//    into runs (PSO identity × geometry-pool identity —
+//    SortedTransparentRuns.h), and slot-order the runs coarsely back-to-front.
 //  - AddSortedTransparentDrainForView (SortedTransparent node, after
 //    HZBBuild): upload the records, dispatch the fused
 //    gather+key+sort+scatter compute (sorted_transparent_drain.comp — one
@@ -52,8 +52,10 @@
 #include "Types/FormatNumber.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstring>
+#include <format>
 #include <limits>
 #include <memory_resource>
 #include <string>
@@ -80,6 +82,27 @@ inline void WriteIndirectCommand(uint32_t* dst, const SortedTransparentRecord& r
     dst[2] = rec.FirstIndex;
     dst[3] = static_cast<uint32_t>(rec.VertexOffset);
     dst[4] = slot; // firstInstance -> gl_InstanceIndex -> indirection slot
+}
+
+// One order-dependent Blend record of a view, before the cull.
+struct PendingRecord
+{
+    uint32_t InstanceIndex;
+    const Material* Mat;
+    Rendering::MeshGPUHandle Mesh;
+    const Rendering::MeshGPUEntry* Entry;
+};
+
+// The staging order: by instance, then mesh, then material index. The order of a view's records
+// is not defined between record sets, so the record index that breaks equal-depth ties and the
+// discovery order of the runs come from this order.
+bool StagesBefore(const PendingRecord& a, const PendingRecord& b)
+{
+    if (a.InstanceIndex != b.InstanceIndex)
+        return a.InstanceIndex < b.InstanceIndex;
+    if (a.Mesh != b.Mesh)
+        return a.Mesh < b.Mesh;
+    return a.Mat->GetGpuSceneMaterialIndex() < b.Mat->GetGpuSceneMaterialIndex();
 }
 
 // The depth write of the material's pipeline: off for Blend unless the material sets zWrite.
@@ -113,8 +136,9 @@ void RenderServices::BuildSortedTransparentForView(Rendering::ViewId viewId)
     holder.Commands.clear();
     holder.Stats = {};
 
-    // Empty-set early-out: a view with no submissions pays nothing.
-    const auto submissions = m_WorldDrawBuilder.GetSubmissions(viewId);
+    // Empty-set early-out: a view with no order-dependent Blend record pays nothing. The builder keeps these
+    // records with the batch keys, so the build reads no other record.
+    const auto submissions = m_WorldDrawBuilder.GetOrderDependentBlendSubmissions(viewId);
     if (submissions.empty())
         return;
 
@@ -135,20 +159,8 @@ void RenderServices::BuildSortedTransparentForView(Rendering::ViewId viewId)
     // reads.
     Memory::ScratchScope scratch;
 
-    // Collect ORDER-DEPENDENT Blend instances. Transmission glass is coerced
-    // to Opaque alpha mode (MaterialRegistry), so filtering on Blend naturally
-    // leaves the transmissive pass untouched; order-independent blends
-    // (additive/multiply) stay on the batched path. The filter MUST match the
-    // peel predicate in recordEntityBatch and the extraction class bit exactly
-    // (Risk 3) — all three use IsOrderDependentBlendMaterial. Candidate Key
-    // indexes `pending`.
-    struct PendingRecord
-    {
-        uint32_t InstanceIndex;
-        const Material* Mat;
-        Rendering::MeshGPUHandle Mesh;
-        const Rendering::MeshGPUEntry* Entry;
-    };
+    // The blend list holds the order-dependent Blend records (IsOrderDependentBlendMaterial), the predicate of the
+    // peel in recordEntityBatch and of the extraction class bit. Candidate Key indexes `pending`.
     // The cull runs in the frame of the view's render origin sector: the planes come from
     // viewProjRel and each sector-local center is composed against the sector, as the GPU cull does.
     const Rendering::CameraData cam = m_ViewRegistry.ResolveCameraData(viewId);
@@ -159,8 +171,6 @@ void RenderServices::BuildSortedTransparentForView(Rendering::ViewId viewId)
     candidates.reserve(submissions.size());
     for (const WorldSubmissionRecord& sub : submissions)
     {
-        if (!sub.material || !IsOrderDependentBlendMaterial(*sub.material))
-            continue;
         if (!Rendering::InstanceInColorPass(sub.flags, dropEditorHidden))
             continue; // a color pass: no shadows-only mesh, and in the Scene View nothing its eye hides
         if (sub.instanceIndex >= instances.size())
@@ -192,6 +202,8 @@ void RenderServices::BuildSortedTransparentForView(Rendering::ViewId viewId)
         CullTransparentsToFrustum(candidates, frustumPlanes, visible);
     if (visible.empty())
         return; // everything off-screen; the batched path GPU-culls it identically
+    std::sort(visible.begin(), visible.end(), [&pending](const TransparentCentroid& a, const TransparentCentroid& b)
+              { return StagesBefore(pending[a.Key], pending[b.Key]); });
 
     // Stage records + discover runs. A run groups records whose PSO identity
     // (SortedTransparentRunMaterialKey) AND geometry-pool identity
@@ -370,8 +382,8 @@ bool RenderServices::EnsureSortedTransparentDrainPipeline()
         return false;
     }
 
-    m_SortedTransparentDrainLayout = {};
-    m_SortedTransparentDrainLayout.debugName = "SortedTransparentDrain_SetLayout";
+    m_SortedTransparentDrainSetDesc.layout = {};
+    m_SortedTransparentDrainSetDesc.layout.debugName = "SortedTransparentDrain_SetLayout";
     const char* bindingNames[6] = {"Records", "Instances", "DrawArgs",
                                    "DrawCounts", "Indirection", "RunCounts"};
     for (uint32_t i = 0; i < 6u; ++i)
@@ -381,14 +393,15 @@ bool RenderServices::EnsureSortedTransparentDrainPipeline()
         b.type = DescriptorType::StorageBuffer;
         b.count = 1u;
         b.shaderStages = kShaderStageCompute;
+        b.flags = (i == 0u || i == 1u || i == 5u) ? kDescriptorBindingReadOnlyStorage : 0u;
         b.debugName = bindingNames[i];
-        m_SortedTransparentDrainLayout.bindings.push_back(b);
+        m_SortedTransparentDrainSetDesc.layout.bindings.push_back(b);
     }
 
     ComputePipelineDesc cd{};
     cd.ComputeShader = std::make_shared<const std::vector<uint8_t>>(itCs->second);
     cd.DescriptorSetLayouts.push_back(
-        m_Device->InternDescriptorSetLayout(m_SortedTransparentDrainLayout));
+        m_Device->InternDescriptorSetLayout(m_SortedTransparentDrainSetDesc.layout));
     cd.PushConstants.Size = sizeof(SortedTransparentDrainPC);
     cd.PushConstants.StageMask = kShaderStageCompute;
     cd.DebugName = "SortedTransparentDrain";
@@ -404,6 +417,12 @@ bool RenderServices::EnsureSortedTransparentDrainPipeline()
         return false;
     }
     return true;
+}
+
+void RenderServices::RequestSortedTransparentDrainPipeline()
+{
+    if (EnsureSortedTransparentDrainPipeline())
+        (void)m_Device->RequestComputePipeline(m_SortedTransparentDrainPipeline);
 }
 
 void RenderServices::AddSortedTransparentDrainForView(Rendering::RenderGraph::RGFrame& frame,
@@ -465,7 +484,8 @@ void RenderServices::AddSortedTransparentDrainForView(Rendering::RenderGraph::RG
     // GPU-written buffers the draw pass must order after the drain dispatch.
     // Empty on the CPU path (host writes are visible at submit; no producer
     // pass exists to order against).
-    std::vector<ForwardBufferReadRG> drawReads;
+    std::array<ForwardBufferReadRG, 3> gpuReads{};
+    std::span<const ForwardBufferReadRG> drawReads;
 
     if (gpuSort)
     {
@@ -473,7 +493,7 @@ void RenderServices::AddSortedTransparentDrainForView(Rendering::RenderGraph::RG
         // capacity so the desc never changes (no realloc churn), eager physical
         // (the DrawCommands below need handles at declare), pool-managed
         // lifetime + device-rebuild reprovision for free.
-        const std::string viewSuffix = ".View" + std::to_string(static_cast<uint32_t>(viewId));
+        const uint32_t viewIndex = static_cast<uint32_t>(viewId);
         auto importStream = [&](const char* what, uint64_t bytes, uint32_t usage,
                                 RenderGraph::RGBuffer& outRG, Rendering::BufferHandle& outPhys)
         {
@@ -481,10 +501,11 @@ void RenderServices::AddSortedTransparentDrainForView(Rendering::RenderGraph::RG
             desc.size = bytes;
             desc.usage = usage;
             desc.memoryUsage = BufferMemoryUsage::DeviceLocal;
-            const std::string name = std::string("SortedTransparent.") + what + viewSuffix;
-            desc.debugName = name.c_str();
+            char name[64]; // Longest stream is Indirection, plus up to ten digits for the view.
+            *std::format_to_n(name, sizeof(name) - 1, "SortedTransparent.{}.View{}", what, viewIndex).out = '\0';
+            desc.debugName = name;
             bool needsZeroInit = false;
-            outRG = frame.ImportPersistentBuffer(name.c_str(), desc, &needsZeroInit);
+            outRG = frame.ImportPersistentBuffer(name, desc, &needsZeroInit);
             if (!outRG.IsValid())
                 return false;
             // Hygiene only — every byte a draw can read is written by the drain
@@ -553,11 +574,11 @@ void RenderServices::AddSortedTransparentDrainForView(Rendering::RenderGraph::RG
 
         const auto sceneRG = scene->ImportFrameResources(frame);
         const Rendering::BufferHandle instanceBuffer = scene->GetInstanceBuffer();
-        const std::string passName =
-            "SortedTransparentDrain[View#" + std::to_string(static_cast<uint32_t>(viewId)) + "]";
+        char passName[48];
+        *std::format_to_n(passName, sizeof(passName) - 1, "SortedTransparentDrain[View#{}]", viewIndex).out = '\0';
 
         frame.AddComputePass(
-            passName.c_str(), Rendering::PassPhase::kWorldRender,
+            passName, Rendering::PassPhase::kWorldRender,
             [&](RenderGraph::RGPassBuilder& p)
             {
                 if (sceneRG.Instances.IsValid())
@@ -578,11 +599,7 @@ void RenderServices::AddSortedTransparentDrainForView(Rendering::RenderGraph::RG
                 if (!pipe.IsValid())
                     return;
 
-                DescriptorSetDesc dsDesc{};
-                dsDesc.layout = m_SortedTransparentDrainLayout;
-                dsDesc.transient = true;
-                dsDesc.debugName = "SortedTransparentDrain.Set0";
-                const DescriptorSetHandle ds = dev->CreateDescriptorSet(dsDesc);
+                const DescriptorSetHandle ds = dev->CreateDescriptorSet(m_SortedTransparentDrainSetDesc);
                 if (!ds.IsValid())
                     return;
                 dev->UpdateStorageBufferBinding(ds, 0, recordsAlloc.Buffer, recordsAlloc.Offset,
@@ -604,9 +621,10 @@ void RenderServices::AddSortedTransparentDrainForView(Rendering::RenderGraph::RG
                 cl->Dispatch(1, 1, 1);
             });
 
-        drawReads.push_back({argsRG, RenderGraph::RGBufferRead::Indirect});
-        drawReads.push_back({countsRG, RenderGraph::RGBufferRead::Indirect});
-        drawReads.push_back({indirectionRG, RenderGraph::RGBufferRead::Storage});
+        gpuReads = {{{argsRG, RenderGraph::RGBufferRead::Indirect},
+                     {countsRG, RenderGraph::RGBufferRead::Indirect},
+                     {indirectionRG, RenderGraph::RGBufferRead::Storage}}};
+        drawReads = gpuReads;
     }
     else
     {
@@ -748,6 +766,8 @@ void RenderServices::AddSortedTransparentDrainForView(Rendering::RenderGraph::RG
     const bool runsWriteDepth =
         std::any_of(holder.Runs.begin(), holder.Runs.end(),
                     [](const SortedTransparentView::Run& run) { return MaterialWritesDepth(*run.Representative); });
+    if (const std::optional<Rendering::PipelineFormatKey> formats = ForwardCommandPassFormatKey(frame, targets))
+        m_ViewRegistry.PerView(viewId).SortedPassKey = {*formats, passKeywords};
     AddForwardCommandPassForView(frame, viewId, targets, passKeywords, holder.Commands, {},
                                  "SortedTransparent", drawReads,
                                  runsWriteDepth ? RenderGraph::RGDepthAccess::ReadWrite

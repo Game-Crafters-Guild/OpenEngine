@@ -126,7 +126,7 @@ struct EntityHandle
         return std::bit_cast<EntityHandle>(bits);
     }
 
-    /// The text form "index:version", for example "5123:1". Logs, tools and saved references use it.
+    /// The text form "index:version", for example "5123:1", for logs and tools. A saved file holds the scene id.
     std::string ToString() const;
 
     /// Reads only the text that ToString() writes: decimal parts with no sign, space or leading zero,
@@ -170,8 +170,8 @@ struct EntityHandleHash
 };
 
 /// Identifies one run of entity handles in one world (`WorldId` and handle `Epoch`).
-/// Within one run no EntityHandle is issued twice; World::Clear, world destruction, or restoring
-/// a snapshot from an earlier run ends the run, while an in-place snapshot restore keeps it.
+/// Within one run no EntityHandle is issued twice. World::Clear and world destruction end the run. A restore of a
+/// snapshot of the world goes back to the run of the snapshot.
 struct EntityHandleRun
 {
     uint64 WorldId = 0; // World::GetWorldId; 0 names no world.

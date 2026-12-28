@@ -1,0 +1,13 @@
+<!-- SettingsImportModal (Apps/Editor/Include/Panels/SettingsDialogs/SettingsImportModal.h): which groups of an
+     exported settings file to import. The ids are the contract with SettingsImportModal.cpp, which adds one
+     SettingsImportRow.uxml for each group. -->
+<UIElement class="settings-dialog-window settings-dialog-window-400">
+  <UIElement class="settings-dialog-header">
+    <Label class="settings-dialog-title" text="Import Settings" />
+  </UIElement>
+  <ScrollView id="settings-import-groups" class="settings-dialog-list" />
+  <UIElement class="settings-dialog-footer">
+    <Button id="settings-import-cancel" class="secondary" text="Cancel" />
+    <Button id="settings-import-confirm" text="Import" />
+  </UIElement>
+</UIElement>

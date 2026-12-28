@@ -1,9 +1,11 @@
 #include "Particles/Processors/ParticleNoiseProcessor.h"
 
+#include "Mathematics/Float8.h"
+#include "Mathematics/Uint32x8.h"
 #include "Mathematics/Vector3F64.h"
 #include "Mathematics/Vector3Int.h"
 #include "Mathematics/WorldPosition.h"
-#include "Noise/Gradient/GradientCurl3D.h"
+#include "Noise/Gradient/GradientCurl3DRow.h"
 #include "Processors/ParticleBuiltInProcessors.h"
 #include "Processors/ParticleProcessorOptions.h"
 #include "Processors/ParticleValueSamples.h"
@@ -11,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <span>
 
 GE_REFLECT(GameEngine::Particles::ParticleNoiseParameters, Mode, Algorithm, Octaves, OctaveMultiplier, OctaveScale,
            Axes, Rotation, SizeModulation, Input, Strength, Wavelength, Scroll);
@@ -19,6 +22,7 @@ namespace GameEngine::Particles
 {
 namespace
 {
+using Mathematics::Float8;
 using Mathematics::Vector3;
 using Parameters = ParticleNoiseParameters;
 
@@ -36,6 +40,8 @@ constexpr float kMinimumWavelength = 0.001f;
 constexpr uint32 kStrengthValue = 0;
 constexpr uint32 kWavelengthValue = 1;
 constexpr uint32 kScrollValue = 2;
+// The field is sampled for this many particles at a time.
+constexpr size_t kRowLanes = Float8::kLaneCount;
 
 constexpr std::array<ParticleEnumOption, 2> kModes = {{
     {"force", "Force", static_cast<uint32>(ParticleNoiseMode::Force), "particle-choice-move"},
@@ -60,7 +66,7 @@ bool UsesCurves(const void* parameters)
 
 constexpr ParticleParameterField kFields[] = {
     {.Name = "Mode", .Label = "Motion", .Tooltip = "Force bends velocity; displacement moves position directly", .Kind = ParticleParameterKind::Enum, .Options = kModes},
-    {.Name = "Algorithm", .Label = "Field", .Tooltip = "Analytic is about a third of the cost; gradient noise shows no repeating pattern", .Kind = ParticleParameterKind::Enum, .Options = kAlgorithms},
+    {.Name = "Algorithm", .Label = "Field", .Tooltip = "Analytic costs less; gradient noise shows no repeating pattern", .Kind = ParticleParameterKind::Enum, .Options = kAlgorithms},
     {.Name = "Octaves", .Label = "Octaves", .Tooltip = "Layers of the field, each at a shorter wavelength", .Kind = ParticleParameterKind::UInt, .Minimum = 1.0f, .Maximum = static_cast<float>(kMaximumOctaves)},
     {.Name = "OctaveMultiplier", .Label = "Octave Strength", .Tooltip = "Strength of each octave relative to the last", .Kind = ParticleParameterKind::Float, .Minimum = 0.0f, .Maximum = 1.0f, .Visible = HasOctaves},
     {.Name = "OctaveScale", .Label = "Octave Frequency", .Tooltip = "Frequency of each octave relative to the last", .Kind = ParticleParameterKind::Float, .Minimum = 1.0f, .Maximum = 8.0f, .Visible = HasOctaves},
@@ -138,30 +144,239 @@ double AnchorFieldCoordinate(double anchor, float frequency, double period)
     return coordinate - std::floor(coordinate / period) * period;
 }
 
-// One octave of the field at a simulation-space position relative to `anchor` (zero for an emitter that
-// simulates locally). The anchor enters in double, so the field is one function of the world point. Both
-// fields are sampled in field units, so neither grows stronger as the wavelength shrinks.
-Vector3 SampleCurl(bool gradient, const Vector3& position, const Mathematics::WorldPosition& anchor, float time,
-                   float wavelength, uint32 seed, const Vector3& analyticOffset)
+// Where one octave of the field lies for every particle that samples it at one wavelength.
+struct FieldOctave
 {
+    // Field units per meter.
+    float Frequency = 1.0f;
+    // What an analytic sample adds to its point: the emitter's offset and the anchor.
+    Vector3 AnalyticOffset{};
+    // What a gradient sample adds to its point: the anchor in whole lattice cells and the rest of a cell.
+    Mathematics::Vector3Int AnchorCells{};
+    Vector3 AnchorCellFraction{};
+};
+
+// The octave of `wavelength` for positions relative to `anchor` (zero for an emitter that simulates locally). The
+// anchor enters in double, so the field is one function of the world point.
+FieldOctave MakeFieldOctave(bool gradient, const Mathematics::WorldPosition& anchor, float wavelength,
+                            const Vector3& analyticOffset)
+{
+    FieldOctave field;
     const float frequency = 1.0f / std::max(std::fabs(wavelength), kMinimumWavelength);
-    const Vector3 point = position * frequency;
+    field.Frequency = frequency;
     if (!gradient)
     {
         const Vector3 anchorPhase{static_cast<float>(AnchorFieldCoordinate(anchor.X, frequency, kAnalyticPeriod)),
                                   static_cast<float>(AnchorFieldCoordinate(anchor.Y, frequency, kAnalyticPeriod)),
                                   static_cast<float>(AnchorFieldCoordinate(anchor.Z, frequency, kAnalyticPeriod))};
-        return AnalyticCurl(point + (analyticOffset + anchorPhase), time);
+        field.AnalyticOffset = analyticOffset + anchorPhase;
+        return field;
     }
     const Mathematics::Vector3F64 cells(AnchorFieldCoordinate(anchor.X, frequency, kGradientPeriod),
                                         AnchorFieldCoordinate(anchor.Y, frequency, kGradientPeriod),
                                         AnchorFieldCoordinate(anchor.Z, frequency, kGradientPeriod));
-    const Mathematics::Vector3Int wholeCells(static_cast<int32>(std::floor(cells.X)), static_cast<int32>(std::floor(cells.Y)),
-                                             static_cast<int32>(std::floor(cells.Z)));
-    const Vector3 cellFraction{static_cast<float>(cells.X - wholeCells.x), static_cast<float>(cells.Y - wholeCells.y),
-                               static_cast<float>(cells.Z - wholeCells.z)};
-    return Noise::GradientCurl3D(point + Vector3{time, time, time} + cellFraction, wholeCells, seed);
+    field.AnchorCells = Mathematics::Vector3Int(static_cast<int32>(std::floor(cells.X)), static_cast<int32>(std::floor(cells.Y)),
+                                                static_cast<int32>(std::floor(cells.Z)));
+    field.AnchorCellFraction = Vector3{static_cast<float>(cells.X - field.AnchorCells.x),
+                                       static_cast<float>(cells.Y - field.AnchorCells.y),
+                                       static_cast<float>(cells.Z - field.AnchorCells.z)};
+    return field;
 }
+
+using FieldOctaves = std::array<FieldOctave, kMaximumOctaves>;
+
+// One octave of the gradient field for the particles of a row, one lane for each particle.
+struct GradientOctaveRow
+{
+    Float8 Frequency;
+    Noise::Float8Vector3 AnchorCellFraction;
+    Noise::Uint32x8Vector3 AnchorCells;
+};
+
+using GradientOctaveRows = std::array<GradientOctaveRow, kMaximumOctaves>;
+
+// Octave `octave` of the field that each lane samples.
+GradientOctaveRow MakeGradientOctaveRow(const std::array<FieldOctaves, kRowLanes>& lanes, uint32 octave)
+{
+    alignas(32) std::array<float, kRowLanes> values;
+    alignas(32) std::array<uint32, kRowLanes> cells;
+    GradientOctaveRow row;
+    for (size_t lane = 0; lane < kRowLanes; ++lane)
+        values[lane] = lanes[lane][octave].Frequency;
+    row.Frequency = Float8::Load(values);
+    for (size_t axis = 0; axis < 3; ++axis)
+    {
+        for (size_t lane = 0; lane < kRowLanes; ++lane)
+        {
+            values[lane] = lanes[lane][octave].AnchorCellFraction[axis];
+            cells[lane] = static_cast<uint32>(lanes[lane][octave].AnchorCells[axis]);
+        }
+        row.AnchorCellFraction[axis] = Float8::Load(values);
+        row.AnchorCells[axis] = Mathematics::Uint32x8::Load(cells);
+    }
+    return row;
+}
+
+// The field that one batch of particles samples. Both fields are sampled in field units, so neither grows stronger
+// as the wavelength shrinks. The octaves are summed by weight; TotalWeight() is the sum of the weights.
+class NoiseField
+{
+public:
+    NoiseField(const ParticleProcessorContext& context, const Parameters& parameters,
+               const ParticleValueSamples& samples)
+        : m_Parameters(parameters)
+        , m_Samples(samples)
+        , m_Gradient(parameters.Algorithm == ParticleNoiseAlgorithm::Gradient)
+        , m_Octaves(std::clamp(parameters.Octaves, 1u, kMaximumOctaves))
+        , m_Seed(context.Emitter.Seed ^ context.ProcessorId)
+        , m_Anchor(context.Emitter.LocalSpace ? Mathematics::WorldPosition{} : context.Emitter.SimulationOrigin)
+        , m_AnalyticOffset(AnalyticFieldOffset(context.Emitter.Seed, context.ProcessorId))
+        , m_SharedScroll(samples.IsUniform[kScrollValue])
+        , m_SharedWavelength(samples.IsUniform[kWavelengthValue])
+    {
+        // Both fields scroll with the emitter's clock, so every particle sees one moving field and particles
+        // born at one point at different times are pushed different ways.
+        if (m_SharedScroll)
+            m_SharedTime = FieldTime(m_Gradient, context.Emitter.Elapsed, samples.Uniform[kScrollValue]);
+        else
+            m_Clock = SplitFieldClock(context.Emitter.Elapsed);
+        // A wavelength that every particle shares puts the octaves in one place for the whole batch.
+        if (m_SharedWavelength)
+        {
+            m_SharedOctaves = MakeOctaves(samples.Uniform[kWavelengthValue]);
+            if (m_Gradient)
+                m_SharedGradientOctaves = MakeGradientOctaves(0, 0);
+        }
+        float weight = 1.0f;
+        for (uint32 octave = 0; octave < m_Octaves; ++octave)
+        {
+            m_TotalWeight += weight;
+            weight *= parameters.OctaveMultiplier;
+        }
+    }
+
+    float TotalWeight() const
+    {
+        return m_TotalWeight;
+    }
+
+    // The field at each particle of `row` (at most kRowLanes), which starts at index `first` of the batch.
+    void SampleRow(std::span<const Vector3> positions, std::span<const uint32> row, size_t first,
+                   std::array<Vector3, kRowLanes>& outCurls) const
+    {
+        if (!m_Gradient)
+        {
+            for (size_t lane = 0; lane < row.size(); ++lane)
+                outCurls[lane] = SampleAnalytic(positions[row[lane]], first + lane);
+            return;
+        }
+        if (m_SharedWavelength)
+            SumGradientOctaves(m_SharedGradientOctaves, positions, row, first, outCurls);
+        else
+            SumGradientOctaves(MakeGradientOctaves(first, row.size()), positions, row, first, outCurls);
+    }
+
+private:
+    float Time(size_t particle) const
+    {
+        return m_SharedScroll ? m_SharedTime
+                              : ParticleFieldTime(m_Gradient, m_Clock, m_Samples.Get(kScrollValue, particle));
+    }
+
+    // The octaves of the field that starts at `wavelength`, each OctaveScale times as fine as the one before it.
+    FieldOctaves MakeOctaves(float wavelength) const
+    {
+        FieldOctaves octaves;
+        for (uint32 octave = 0; octave < m_Octaves; ++octave)
+        {
+            octaves[octave] = MakeFieldOctave(m_Gradient, m_Anchor, wavelength, m_AnalyticOffset);
+            wavelength /= m_Parameters.OctaveScale;
+        }
+        return octaves;
+    }
+
+    // The octaves of the `count` particles from `first`. A lane past them has the shared octaves or empty ones.
+    GradientOctaveRows MakeGradientOctaves(size_t first, size_t count) const
+    {
+        std::array<FieldOctaves, kRowLanes> lanes;
+        lanes.fill(m_SharedOctaves);
+        for (size_t lane = 0; lane < count; ++lane)
+            lanes[lane] = MakeOctaves(m_Samples.Get(kWavelengthValue, first + lane));
+        GradientOctaveRows rows;
+        for (uint32 octave = 0; octave < m_Octaves; ++octave)
+            rows[octave] = MakeGradientOctaveRow(lanes, octave);
+        return rows;
+    }
+
+    Vector3 SampleAnalytic(const Vector3& position, size_t particle) const
+    {
+        if (m_SharedWavelength)
+            return SumAnalyticOctaves(m_SharedOctaves, position, Time(particle));
+        return SumAnalyticOctaves(MakeOctaves(m_Samples.Get(kWavelengthValue, particle)), position, Time(particle));
+    }
+
+    Vector3 SumAnalyticOctaves(const FieldOctaves& octaves, const Vector3& position, float time) const
+    {
+        Vector3 curl{};
+        float weight = 1.0f;
+        for (uint32 octave = 0; octave < m_Octaves; ++octave)
+        {
+            const Vector3 point = position * octaves[octave].Frequency;
+            curl = curl + AnalyticCurl(point + octaves[octave].AnalyticOffset, time) * weight;
+            weight *= m_Parameters.OctaveMultiplier;
+        }
+        return curl;
+    }
+
+    // Eight lanes at a time. A lane past the row samples the zero point and is not written.
+    void SumGradientOctaves(const GradientOctaveRows& octaves, std::span<const Vector3> positions,
+                            std::span<const uint32> row, size_t first, std::array<Vector3, kRowLanes>& outCurls) const
+    {
+        alignas(32) std::array<std::array<float, kRowLanes>, 3> planes{};
+        alignas(32) std::array<float, kRowLanes> times{};
+        for (size_t lane = 0; lane < row.size(); ++lane)
+        {
+            const Vector3& position = positions[row[lane]];
+            for (size_t axis = 0; axis < 3; ++axis)
+                planes[axis][lane] = position[axis];
+            times[lane] = Time(first + lane);
+        }
+        const Noise::Float8Vector3 position = {Float8::Load(planes[0]), Float8::Load(planes[1]), Float8::Load(planes[2])};
+        const Float8 time = Float8::Load(times);
+        Noise::Float8Vector3 curl;
+        float weight = 1.0f;
+        for (uint32 index = 0; index < m_Octaves; ++index)
+        {
+            const GradientOctaveRow& octave = octaves[index];
+            Noise::Float8Vector3 point;
+            for (size_t axis = 0; axis < 3; ++axis)
+                point[axis] = position[axis] * octave.Frequency + time + octave.AnchorCellFraction[axis];
+            const Noise::Float8Vector3 sample = Noise::GradientCurl3DRow(point, octave.AnchorCells, m_Seed);
+            for (size_t axis = 0; axis < 3; ++axis)
+                curl[axis] = curl[axis] + sample[axis] * Float8::Broadcast(weight);
+            weight *= m_Parameters.OctaveMultiplier;
+        }
+        for (size_t axis = 0; axis < 3; ++axis)
+            curl[axis].Store(planes[axis]);
+        for (size_t lane = 0; lane < row.size(); ++lane)
+            outCurls[lane] = {planes[0][lane], planes[1][lane], planes[2][lane]};
+    }
+
+    const Parameters& m_Parameters;
+    const ParticleValueSamples& m_Samples;
+    bool m_Gradient;
+    uint32 m_Octaves;
+    uint32 m_Seed;
+    Mathematics::WorldPosition m_Anchor;
+    Vector3 m_AnalyticOffset;
+    bool m_SharedScroll;
+    bool m_SharedWavelength;
+    float m_SharedTime = 0.0f;
+    float m_TotalWeight = 0.0f;
+    FieldClock m_Clock;
+    FieldOctaves m_SharedOctaves;
+    GradientOctaveRows m_SharedGradientOctaves;
+};
 
 ParticleChannelMask Channels(const void* parameters)
 {
@@ -184,43 +399,24 @@ void Execute(ParticleProcessorContext& context)
     auto positions = context.Channels.Positions();
     auto velocities = context.Channels.Velocities();
     const auto spawns = context.Channels.SpawnIndices();
-    const bool gradient = parameters.Algorithm == ParticleNoiseAlgorithm::Gradient;
-    const uint32 octaves = std::clamp(parameters.Octaves, 1u, kMaximumOctaves);
-    const uint32 fieldSeed = context.Emitter.Seed ^ context.ProcessorId;
-    const Vector3 analyticOffset = AnalyticFieldOffset(context.Emitter.Seed, context.ProcessorId);
     const bool displace = parameters.Mode == ParticleNoiseMode::Displacement;
     const bool modulateSize = parameters.SizeModulation != 0.0f;
     const bool rotate = parameters.Rotation != 0.0f;
     auto sizes = modulateSize ? context.Channels.Sizes() : std::span<float>{};
     const auto birthSizes = modulateSize ? context.Channels.Get<float>(ParticleChannel::BirthSize) : std::span<float>{};
     auto rotations = rotate ? context.Channels.Rotations() : std::span<float>{};
-    // Both fields scroll with the emitter's clock, so every particle sees one moving field and particles
-    // born at one point at different times are pushed different ways.
-    const bool sharedScroll = samples.IsUniform[kScrollValue];
-    const float sharedTime = sharedScroll ? FieldTime(gradient, context.Emitter.Elapsed, samples.Uniform[kScrollValue]) : 0.0f;
-    const FieldClock clock = sharedScroll ? FieldClock{} : SplitFieldClock(context.Emitter.Elapsed);
-    const Mathematics::WorldPosition anchor =
-        context.Emitter.LocalSpace ? Mathematics::WorldPosition{} : context.Emitter.SimulationOrigin;
+    const NoiseField field(context, parameters, samples);
+    const float total = field.TotalWeight();
+    std::array<Vector3, kRowLanes> curls;
     for (size_t k = 0; k < context.Particles.size(); ++k)
     {
+        const size_t lane = k % kRowLanes;
+        if (lane == 0)
+            field.SampleRow(positions, context.Particles.subspan(k, std::min(kRowLanes, context.Particles.size() - k)), k,
+                            curls);
         const uint32 i = context.Particles[k];
-        const float strength = samples.Get(kStrengthValue, k);
-        const float wavelength = samples.Get(kWavelengthValue, k);
-        Vector3 curl{};
-        float weight = 1.0f;
-        float total = 0.0f;
-        float octaveWavelength = wavelength;
-        const float time = sharedScroll ? sharedTime : ParticleFieldTime(gradient, clock, samples.Get(kScrollValue, k));
-        for (uint32 octave = 0; octave < octaves; ++octave)
-        {
-            const Vector3 sample =
-                SampleCurl(gradient, positions[i], anchor, time, octaveWavelength, fieldSeed, analyticOffset);
-            curl = curl + sample * weight;
-            total += weight;
-            weight *= parameters.OctaveMultiplier;
-            octaveWavelength /= parameters.OctaveScale;
-        }
-        const float amount = strength * context.DeltaTime / total;
+        const Vector3& curl = curls[lane];
+        const float amount = samples.Get(kStrengthValue, k) * context.DeltaTime / total;
         const Vector3 delta{curl.x * parameters.Axes.x * amount, curl.y * parameters.Axes.y * amount, curl.z * parameters.Axes.z * amount};
         if (displace)
             positions[i] = positions[i] + delta;

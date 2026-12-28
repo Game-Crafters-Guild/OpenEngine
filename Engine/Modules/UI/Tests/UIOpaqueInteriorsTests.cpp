@@ -162,6 +162,21 @@ TEST(UIOpaqueInteriors, AShadowedRectListsItsElementRectNotItsShadowReach)
     ExpectInterior(interiors.Interiors()[0], 0, 11.0f, 11.0f, 98.0f, 48.0f);
 }
 
+TEST(UIOpaqueInteriors, AJoinedShapeListsNoInterior)
+{
+    // A 100 x 60 bubble at (20, 30) joined with a part 12 px past its top edge: a part may cut its
+    // box, so the joined Rect lists nothing.
+    UIPrimitive bubble = OpaqueRect(20.0f, 30.0f, 100.0f, 60.0f);
+    bubble.ModeAndFlags |= UI::kPrimShapePartsBit;
+    UI::ExpandForEffects(bubble, {0.0f, 12.0f, 0.0f, 0.0f});
+    ASSERT_GT(bubble.UvRect[1], 0.0f) << "the part did not grow the quad";
+
+    const Scene scene = SceneOf({bubble});
+    UIOpaqueInteriors interiors;
+    interiors.Refresh(scene.Sources());
+    EXPECT_TRUE(interiors.Interiors().empty());
+}
+
 TEST(UIOpaqueInteriors, RebuildsOnlyWhenASourceVersionMoves)
 {
     Scene scene = SceneOf({OpaqueRect(0.0f, 0.0f, 50.0f, 50.0f)});

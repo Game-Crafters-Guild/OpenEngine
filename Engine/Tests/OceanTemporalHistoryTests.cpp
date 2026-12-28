@@ -5,6 +5,8 @@
 #include "Engine/Rendering/Pipeline/RenderPipeline.h"
 #include "Engine/Rendering/Pipeline/RenderPipelineNodes.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "Engine/Rendering/ShadowMapRenderFeature.h"
+#include "Memory/AllocationCountScope.h"
 #include "Ocean/OceanFrameStamp.h"
 #include "Ocean/OceanShadowSim.h"
 #include "Ocean/OceanTypes.h"
@@ -12,6 +14,7 @@
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
+#include "ShadowMapRenderFeatureTestAccess.h"
 #include "TestCameraEye.h"
 #include "TestDeviceHelper.h"
 
@@ -364,6 +367,132 @@ TEST(OceanShadowSimTest, AReleasedViewFreesItsShadowHistory)
 
         ASSERT_TRUE(rs.Views().ReleaseView(viewId));
         EXPECT_FALSE(sim.GetTexture(viewId).IsValid()) << "the released view keeps its shadow history";
+
+        OceanShadowProbeNode::s_Sim = nullptr;
+        depthEmit.Reset();
+        device->WaitForIdle();
+        rs.Shutdown();
+    }
+    device->Shutdown();
+}
+
+// The field keeps what it reads around the eye, so the cascades' caster cull must hold that square. It is declared for
+// each view that draws the world, also in the first frame that the field runs for the view, and for no view when the
+// field is off or the world has no ocean.
+TEST(OceanShadowSimTest, TheFieldDeclaresItsSquareForEachViewThatDrawsTheWorldFromItsFirstFrame)
+{
+    auto device = CreateVulkanDeviceFast();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        RenderServices rs;
+        ASSERT_TRUE(rs.Initialize(device.get()));
+        const CameraId cameraId = rs.Views().AllocateCamera("OceanShadowSquareCamera");
+        CameraData camera{};
+        camera.proj[0][0] = 1.0f;
+        camera.proj[1][1] = 1.0f;
+        camera.proj[2][2] = 0.001f;
+        camera.proj[2][3] = 1.0f;
+        camera.proj[3][2] = 0.1f;
+        camera.view = Mathematics::Matrix4x4::Identity();
+        camera.viewProj = Mathematics::Matrix4x4::Identity();
+        rs.Views().SetCameraData(cameraId, ::GameEngine::Tests::TestCameraWithEye(camera), {0.1f, 1000.0f});
+        const ViewId viewId = rs.Views().AllocateView("OceanShadowSquareView", cameraId);
+        rs.Views().SetViewRenderLayerMask(viewId, GameEngine::Rendering::RenderLayerMask::Default());
+        ViewClearConfig clear{};
+        clear.clearColor = true;
+        clear.clearDepth = true;
+        rs.Views().SetViewTargets(viewId, 0, 0, 0, clear);
+        auto depthEmit = rs.RegisterDepthEmit(
+            [&](DepthEmitContext& ctx, DepthPassType passType)
+            {
+                if (ctx.ViewId == viewId && passType == DepthPassType::ShadowCascade)
+                    ctx.Services->EmitDepthCommand(ctx.ViewId, passType, DrawCommand{});
+            });
+
+        RenderPipelineNodeRegistry registry;
+        ASSERT_TRUE(registry.Register(
+            "ShadowMap", [] { return std::make_unique<Nodes::ShadowMapNode>(); }, true));
+        ASSERT_TRUE(registry.Register(
+            "OceanShadowProbe", [] { return std::make_unique<OceanShadowProbeNode>(); }, true));
+        RenderPipelineBlueprint blueprint;
+        blueprint.pipelineName = "OceanShadowSquareTest";
+        blueprint.passes.push_back(
+            MakePass("CSM", "ShadowMap", R"({"id":"CSM","type":"ShadowMap","buffer":"ShadowData"})"));
+        blueprint.passes.push_back(
+            MakePass("Ocean", "OceanShadowProbe", R"({"id":"Ocean","type":"OceanShadowProbe"})"));
+        RenderPipelineInstance instance(rs, registry);
+        instance.SetBlueprint(blueprint);
+
+        OceanShadowSim sim;
+        OceanShadowSettings settings{};
+        settings.Enabled = true;
+        settings.Resolution = kShadowResolution;
+        settings.CascadeCount = 2u;
+        sim.SetSettings(settings);
+        OceanShadowProbeNode::s_Sim = &sim;
+
+        FramePools pools(device.get());
+        RenderGraph::RGFrame frame(device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+        frame.BeginFrame(0u);
+        const auto color = frame.ImportPersistentTexture(
+            "OceanShadowSquare.Color",
+            TargetDesc(TextureFormat::RGBA8_UNORM, static_cast<uint32_t>(TextureUsage::RenderTarget)));
+        const auto depth = frame.ImportPersistentTexture(
+            "OceanShadowSquare.Depth",
+            TargetDesc(TextureFormat::D32_FLOAT,
+                       static_cast<uint32_t>(TextureUsage::DepthStencil | TextureUsage::ShaderResource)));
+        rs.BeginWorldDrawFrame();
+        rs.BuildWorldBatchKeys();
+        ExtractedLight sun{};
+        sun.type = GameEngine::Components::LightType::Directional;
+        sun.castsShadows = 1;
+        sun.castsLight = 1;
+        sun.directionWS[1] = -1.0f;
+        sun.cascadeCount = 1;
+        rs.SubmitLight(0u, sun);
+        auto* shadows = &rs.EnsureFeature<ShadowMapRenderFeature>();
+
+        // Two layers of 32 texels: the coarser covers 128 m, its texel is 4 m, and the default jitter is 15 m across.
+        // The field keeps the reads of its first frame for the view, so the cascades of that frame hold the square.
+        constexpr float kSeaLevel = 2.0f;
+        sim.DeclareReaderSquares(shadows, rs.Views().GetViews(), kSeaLevel, true);
+        const CascadeEyeReaderSquare* first = ShadowMapRenderFeatureTestAccess::EyeReaderSquare(*shadows, viewId);
+        ASSERT_NE(first, nullptr) << "the first frame that the field runs for the view declares no square";
+        EXPECT_FLOAT_EQ(first->HalfExtentWorld, 64.0f + 4.0f + 7.5f);
+        EXPECT_FLOAT_EQ(first->Height, kSeaLevel);
+
+        OceanShadowProbeNode::s_Declared = false;
+        const std::vector<ViewTargetsRG> targets = {ViewTargetsRG{viewId, color, depth, {}}};
+        const std::vector<ViewDesc> views(rs.Views().GetViews().begin(), rs.Views().GetViews().end());
+        instance.Declare(frame, targets, views);
+        ASSERT_TRUE(OceanShadowProbeNode::s_Declared) << "the shadow accumulation declared nothing";
+        ASSERT_EQ(rs.GetFeature<ShadowMapRenderFeature>(), shadows);
+
+        sim.DeclareReaderSquares(shadows, rs.Views().GetViews(), kSeaLevel, true);
+        const CascadeEyeReaderSquare* square = ShadowMapRenderFeatureTestAccess::EyeReaderSquare(*shadows, viewId);
+        ASSERT_NE(square, nullptr) << "the view that the field ran for declares no square";
+        EXPECT_FLOAT_EQ(square->HalfExtentWorld, 64.0f + 4.0f + 7.5f);
+        EXPECT_FLOAT_EQ(square->Height, kSeaLevel);
+        EXPECT_EQ(ShadowMapRenderFeatureTestAccess::EyeReaderSquare(*shadows, viewId + 1u), nullptr)
+            << "an id that names no view declares a square";
+        uint64_t allocations = 0;
+        {
+            const Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+            sim.DeclareReaderSquares(shadows, rs.Views().GetViews(), kSeaLevel, true);
+            allocations = scope.Count();
+        }
+        EXPECT_EQ(allocations, 0u) << "a warm declaration allocates";
+
+        sim.DeclareReaderSquares(shadows, rs.Views().GetViews(), kSeaLevel, false);
+        EXPECT_EQ(ShadowMapRenderFeatureTestAccess::EyeReaderSquare(*shadows, viewId), nullptr)
+            << "a world with no ocean declares a square";
+
+        settings.Enabled = false;
+        sim.SetSettings(settings);
+        sim.DeclareReaderSquares(shadows, rs.Views().GetViews(), kSeaLevel, true);
+        EXPECT_EQ(ShadowMapRenderFeatureTestAccess::EyeReaderSquare(*shadows, viewId), nullptr)
+            << "a field that is off declares a square";
 
         OceanShadowProbeNode::s_Sim = nullptr;
         depthEmit.Reset();

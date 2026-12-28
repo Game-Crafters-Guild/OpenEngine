@@ -77,7 +77,7 @@ struct FrameTotals
 FrameTotals Totals(const Frame& frame)
 {
     FrameTotals totals;
-    for (std::size_t w = 0; w < frame.WaveCount; ++w)
+    for (std::size_t w = 0; w < frame.Waves.size(); ++w)
     {
         const WaveSample& wave = frame.Waves[w];
         totals.JoinWaitNs += wave.JoinWaitNs;
@@ -86,7 +86,7 @@ FrameTotals Totals(const Frame& frame)
         totals.Joins += wave.Joins;
         totals.ForkedWaves += wave.Forks > 0 ? 1u : 0u;
     }
-    for (std::size_t s = 0; s < frame.SystemCount; ++s)
+    for (std::size_t s = 0; s < frame.Systems.size(); ++s)
     {
         const SystemSample& sample = frame.Systems[s];
         totals.SystemPublishes += sample.Publishes;
@@ -163,7 +163,7 @@ json DescribeWaves(std::span<const Frame> frames, const SystemWaveTraceContext& 
     FlatMap<std::uint32_t, WaveRow> rows;
     for (const Frame& frame : frames)
     {
-        for (std::size_t w = 0; w < frame.WaveCount; ++w)
+        for (std::size_t w = 0; w < frame.Waves.size(); ++w)
         {
             const WaveSample& wave = frame.Waves[w];
             WaveRow& row = rows.GetOrInsert(wave.PlanWave);
@@ -215,6 +215,9 @@ struct SystemRow
     std::uint64_t OnCaller = 0;
     std::uint64_t Forked = 0;
     std::uint64_t Publishes = 0;
+#if GE_DEBUG_INSTRUMENTATION
+    std::vector<double> StampedChunks, FalseStamps;
+#endif
 };
 
 json DescribeSystems(std::span<const Frame> frames, const SystemWaveTraceContext& context)
@@ -222,7 +225,7 @@ json DescribeSystems(std::span<const Frame> frames, const SystemWaveTraceContext
     FlatMap<std::uint32_t, SystemRow> rows;
     for (const Frame& frame : frames)
     {
-        for (std::size_t s = 0; s < frame.SystemCount; ++s)
+        for (std::size_t s = 0; s < frame.Systems.size(); ++s)
         {
             const SystemSample& sample = frame.Systems[s];
             SystemRow& row = rows.GetOrInsert(sample.Slot);
@@ -231,6 +234,10 @@ json DescribeSystems(std::span<const Frame> frames, const SystemWaveTraceContext
             (sample.Worker == ECS::SystemWaveTrace::kCallerThread ? row.OnCaller : row.OnWorker) += 1;
             row.Forked += IsForked(sample) ? 1u : 0u;
             row.Publishes += sample.Publishes;
+#if GE_DEBUG_INSTRUMENTATION
+            row.StampedChunks.push_back(sample.StampedChunks);
+            row.FalseStamps.push_back(sample.FalseStamps);
+#endif
         }
     }
     std::vector<json> systems;
@@ -246,16 +253,50 @@ json DescribeSystems(std::span<const Frame> frames, const SystemWaveTraceContext
                            {"onCaller", row.OnCaller},
                            {"publishesPerUpdate", static_cast<double>(row.Publishes) / static_cast<double>(updates)},
                            {"ms", Distribution(row.Body)}});
+#if GE_DEBUG_INSTRUMENTATION
+        systems.back()["stampedChunks"] = Distribution(std::move(row.StampedChunks));
+        systems.back()["falseStamps"] = Distribution(std::move(row.FalseStamps));
+#endif
     }
     std::sort(systems.begin(), systems.end(), [](const json& a, const json& b)
               { return a["ms"]["median"].get<double>() > b["ms"]["median"].get<double>(); });
     return json(std::move(systems));
 }
 
+#if GE_DEBUG_INSTRUMENTATION
+// What the change-mark audit (ECS/StampAudit.h) covers in the window. `dropped` is the summary's dropped counts.
+json DescribeStampAudit(const json& dropped)
+{
+    const auto waves = dropped["waves"].get<std::uint64_t>();
+    const auto systems = dropped["systems"].get<std::uint64_t>();
+    std::string note = "Each system's ms includes one hash of each chunk column that it marked. The counts of a "
+                       "system that runs its own ParallelFor are a lower bound.";
+    const bool partial = waves + systems > 0;
+    if (partial)
+        note = std::to_string(waves) + " dropped waves and " + std::to_string(systems) +
+               " dropped systems: a system without a sample in a frame was not audited in that frame. " + note;
+    return json{{"partial", partial}, {"note", std::move(note)}};
+}
+#endif
+
+// Why frames that needed more than the ring's byte budget dropped waves and systems.
+json DescribeRingBudget(const SystemWaveTraceContext& context)
+{
+    constexpr std::uint64_t kBudget = ECS::SystemWaveTrace::kRingByteBudget;
+    const std::uint64_t waves = context.FrameCapacity.Waves;
+    const std::uint64_t systems = context.FrameCapacity.Systems;
+    std::string note = "A frame since the ring was last cleared needed more than the ring's budget of " +
+                       std::to_string(kBudget >> 20) +
+                       " MiB, so a frame keeps at most " + std::to_string(waves) + " waves and " +
+                       std::to_string(systems) + " system updates, and summary.dropped counts the rest. "
+                       "Lower the step cap to trace whole frames.";
+    return json{{"bytes", kBudget}, {"wavesPerFrame", waves}, {"systemsPerFrame", systems}, {"note", std::move(note)}};
+}
+
 json DescribeFrame(const Frame& frame, const SystemWaveTraceContext& context)
 {
     json waves = json::array();
-    for (std::size_t w = 0; w < frame.WaveCount; ++w)
+    for (std::size_t w = 0; w < frame.Waves.size(); ++w)
     {
         const WaveSample& wave = frame.Waves[w];
         json systems = json::array();
@@ -298,13 +339,19 @@ json BuildSystemWaveTraceReport(std::span<const Frame> frames, const SystemWaveT
     for (std::size_t f = frames.size() - detailCount; f < frames.size(); ++f)
         detail.push_back(DescribeFrame(frames[f], context));
 
-    return json{{"enabled", context.Enabled},
+    json report{{"enabled", context.Enabled},
                 {"framesRecorded", context.FramesRecorded},
                 {"frameCapacity", ECS::SystemWaveTrace::kFrameCapacity},
                 {"summary", DescribeSummary(frames)},
                 {"waves", DescribeWaves(frames, context)},
                 {"systems", DescribeSystems(frames, context)},
                 {"frames", std::move(detail)}};
+    if (context.CutToBudget)
+        report["ringBudget"] = DescribeRingBudget(context);
+#if GE_DEBUG_INSTRUMENTATION
+    report["stampAudit"] = DescribeStampAudit(report["summary"]["dropped"]);
+#endif
+    return report;
 }
 
 json RunSystemWaveTraceRequest(ECS::SystemWaveTrace& trace, const json& params,
@@ -322,7 +369,7 @@ json RunSystemWaveTraceRequest(ECS::SystemWaveTrace& trace, const json& params,
     constexpr auto kCapacity = static_cast<std::int64_t>(ECS::SystemWaveTrace::kFrameCapacity);
     const auto window =
         static_cast<std::size_t>(std::clamp<std::int64_t>(params.value("window", kCapacity), 1, kCapacity));
-    std::vector<Frame> frames;
+    ECS::SystemWaveTrace::FrameSet frames;
     trace.CopyFrames(frames, window);
 
     SystemWaveTraceContext context;
@@ -330,7 +377,9 @@ json RunSystemWaveTraceRequest(ECS::SystemWaveTrace& trace, const json& params,
     context.FramesRecorded = trace.GetFramesRecorded();
     context.SystemNames = systemNames;
     context.DetailFrames = static_cast<std::size_t>(std::max<std::int64_t>(0, params.value("frames", 0)));
-    return BuildSystemWaveTraceReport(frames, context);
+    context.FrameCapacity = trace.GetFrameCapacity();
+    context.CutToBudget = trace.IsCutToBudget();
+    return BuildSystemWaveTraceReport(frames.Frames, context);
 }
 
 } // namespace GameEngine::Editor

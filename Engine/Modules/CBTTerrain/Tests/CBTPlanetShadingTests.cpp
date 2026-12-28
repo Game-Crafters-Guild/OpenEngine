@@ -14,7 +14,6 @@
 #include "CBTTerrain/CBTPlanetShading.h"
 #include "CBTTerrain/CBTSphereFaceMap.h"
 #include "CBTTerrain/CBTSphereRoots.h"
-#include "FileSystem/SharedFileRead.h"
 #include "Mathematics/Angle.h"
 #include "Mathematics/Vector3.h"
 #include "Types/Color.h"
@@ -29,7 +28,6 @@
 #include <limits>
 #include <random>
 #include <span>
-#include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -279,7 +277,7 @@ TEST(CBTPlanetShading, HorizonCullConservativeVsBruteForce)
     EXPECT_GT(clear, 1000) << "too few clear samples to be meaningful";
     EXPECT_GT(planeWrong, 0) << "the horizon-plane test must disagree with truth (the bug)";
 
-    // The reviewer's worked example: a limb peak just beyond the geometric horizon is VISIBLE.
+    // A limb peak just beyond the geometric horizon is VISIBLE.
     const Vector3 P{0.0f, 2090.0f, 0.0f};
     const Vector3 C{6000.0f, 0.0f, 0.0f};
     const float r = 1910.0f; // 2000 - 1.5*60
@@ -510,29 +508,6 @@ TEST(CBTPlanetShading, LayerVariationNoiseGivesNeighborCornersDistinctValuesInTh
         const auto distinct = std::ranges::distance(values.begin(), std::ranges::unique(values).begin());
         EXPECT_EQ(distinct, kCornerCount) << std::format("corners from x = {}", firstX);
     }
-}
-
-// The ground's variation reads the fragment's point from the planet's center, and CBT_MaterialAlbedo passes
-// that point on, so one planet shows one pattern wherever its entity stands. Keyed on the world position, the
-// same planet at (8192, 0, -4096) reads other noise cells than at the origin.
-TEST(CBTPlanetShading, GroundVariationReadsThePointFromThePlanetsCenter)
-{
-    const std::string path = std::string(CBT_SHADER_SOURCE_DIR) + "/cbt_surface.glsl";
-    GameEngine::String src;
-    ASSERT_TRUE(GameEngine::ReadFileTextShared(path, src)) << "cannot read " << path;
-    EXPECT_NE(src.find("const vec3 planetLocal = sIn.positionWS - gCbtSurf.Params.PlanetCenter.xyz;"),
-              std::string::npos)
-        << "the planet-local point is the fragment from the planet's center";
-    EXPECT_NE(src.find("CBT_MaterialAlbedo(layerOrd, mat, tpc, uv, planetLocal, pixelFootprintWS)"), std::string::npos)
-        << "the ground's albedo keys its variation on the planet-local point";
-    EXPECT_EQ(src.find("CBT_MaterialAlbedo(layerOrd, mat, tpc, uv, sIn.positionWS"), std::string::npos)
-        << "the ground's albedo keys its variation on the world position";
-
-    const std::string albedoPath = std::string(RENDERING_SHADER_INCLUDES_DIR) + "/terrain_material_albedo.glsl";
-    GameEngine::String albedo;
-    ASSERT_TRUE(GameEngine::ReadFileTextShared(albedoPath, albedo)) << "cannot read " << albedoPath;
-    EXPECT_NE(albedo.find("return CBT_ApplyMaterialVariation(tint, variationPos, mat, footprintWS);"), std::string::npos)
-        << "CBT_MaterialAlbedo keys the variation on another point than the one its caller passes";
 }
 
 namespace

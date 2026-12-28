@@ -1,0 +1,45 @@
+#version 460
+
+// Rewrites 10-bit sector offsets in Planes 0..2 when the table origin sector shifts by > 256 sectors,
+// and tombstones cells whose shifted offset falls outside [-512, 511].
+
+#define GE_GI_CACHE_PARAMS_BINDING 0
+#define GE_GI_CACHE_CHECK_BINDING 1
+#define GE_GI_CACHE_PAYLOAD_BINDING 2
+#define GE_GI_CACHE_WORKLIST_BINDING 3
+#include "Includes/gi_cache_common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main()
+{
+    uint slot = gl_GlobalInvocationID.x;
+    uint capacity = GICacheParams.uConfig.x;
+    if (slot >= capacity)
+        return;
+
+    uint check = ge_giCacheCheck[slot];
+    if (check == GE_GI_CACHE_EMPTY || check == GE_GI_CACHE_TOMBSTONE)
+        return;
+
+    uint w0 = ge_giCachePayload[0u * capacity + slot];
+    uint w1 = ge_giCachePayload[1u * capacity + slot];
+    uint w2 = ge_giCachePayload[2u * capacity + slot];
+
+    ivec3 oldSecOff = ivec3(int(w0 >> 22u) - 512, int(w1 >> 22u) - 512, int(w2 >> 22u) - 512);
+    ivec3 newSecOff = oldSecOff - GICacheParams.uSectorDelta.xyz;
+
+    uint cBase = (GICacheParams.uStateFlags.w & 1u) * GE_GI_COUNTER_SLOT_STRIDE;
+
+    if (any(lessThan(newSecOff, ivec3(-512))) || any(greaterThan(newSecOff, ivec3(511))))
+    {
+        ge_giCacheCheck[slot] = GE_GI_CACHE_TOMBSTONE;
+        atomicAdd(ge_giCacheWorklists[cBase + GE_GI_CNT_RECENTER_EVICTED], 1u);
+        return;
+    }
+
+    ge_giCachePayload[0u * capacity + slot] = (uint(newSecOff.x + 512) << 22u) | (w0 & 0x3FFFFFu);
+    ge_giCachePayload[1u * capacity + slot] = (uint(newSecOff.y + 512) << 22u) | (w1 & 0x3FFFFFu);
+    ge_giCachePayload[2u * capacity + slot] = (uint(newSecOff.z + 512) << 22u) | (w2 & 0x3FFFFFu);
+    atomicAdd(ge_giCacheWorklists[cBase + GE_GI_CNT_RECENTER_PRESERVED], 1u);
+}

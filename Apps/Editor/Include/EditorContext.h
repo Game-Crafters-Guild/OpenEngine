@@ -47,6 +47,8 @@ struct EditorContext {
     ECS::World*           World = nullptr;
     std::function<void()> OnSceneDirty; // optional (mark scene dirty from drop handlers)
     std::function<bool()> IsSceneView2D; // optional (true if the active scene view is in 2D mode)
+    // Optional: the name of the open scene for a message; empty when it has none.
+    std::function<std::string()> OpenSceneName;
     // Optional: the absolute folder the Assets panel lists; empty when no Assets panel lists a folder.
     std::function<std::filesystem::path()> AssetsPanelFolder;
     // Optional: query deferred scene-build progress for the scene-view load

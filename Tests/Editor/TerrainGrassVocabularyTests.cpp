@@ -139,16 +139,33 @@ TEST(TerrainGrassVocabulary, TheRangeTooltipDoesNotPromiseTheAuthoredDistance)
 // and a note there would train the reader to ignore the one that matters.
 TEST(TerrainGrassVocabulary, AnUnshortenedRangeSaysNothing)
 {
-    EXPECT_TRUE(GrassVocab::RangeFitNote(500.0f, 500.0f, /*textureCards=*/false).empty());
-    EXPECT_TRUE(GrassVocab::RangeFitNote(150.0f, 150.0f, /*textureCards=*/true).empty());
+    EXPECT_TRUE(GrassVocab::RangeFitNote(500.0f, 500.0f, /*textureCards=*/false, 1.0f).empty());
+    EXPECT_TRUE(GrassVocab::RangeFitNote(150.0f, 150.0f, /*textureCards=*/true, 1.0f).empty());
     // A fit that reported nothing at all is not evidence that the range survived.
-    EXPECT_TRUE(GrassVocab::RangeFitNote(500.0f, 0.0f, /*textureCards=*/false).empty());
+    EXPECT_TRUE(GrassVocab::RangeFitNote(500.0f, 0.0f, /*textureCards=*/false, 1.0f).empty());
+}
+
+TEST(TerrainGrassVocabulary, TheSessionScaleExplainsMissingGrassAndNamesTheEffectiveRange)
+{
+    const auto off = GrassVocab::RangeFitNote(150.0f, 0.0f, false, 0.0f);
+    EXPECT_TRUE(GrassHas(off, "off")) << off;
+    EXPECT_TRUE(GrassHas(off, "GE_TERRAIN_GRASS_DENSITY_SCALE")) << off;
+    const auto thin = GrassVocab::RangeFitNote(150.0f, 150.0f, false, 0.5f);
+    EXPECT_TRUE(GrassHas(thin, "50%")) << thin;
+    EXPECT_TRUE(GrassHas(thin, "GE_TERRAIN_GRASS_DENSITY_SCALE")) << thin;
+    EXPECT_FALSE(GrassHas(thin, "saved")) << thin;
+    EXPECT_FALSE(GrassHas(thin, "budget")) << thin;
+    const auto shorter = GrassVocab::RangeFitNote(150.0f, 100.0f, true, 0.5f);
+    EXPECT_TRUE(GrassHas(shorter, "50%")) << shorter;
+    EXPECT_FALSE(GrassHas(shorter, "stay the same")) << shorter;
+    EXPECT_TRUE(GrassHas(shorter, "100 m")) << shorter;
+    EXPECT_TRUE(GrassHas(GrassLower(shorter), "cards per")) << shorter;
 }
 
 // The note carries BOTH numbers, so the row does not merely say "shorter than you asked".
 TEST(TerrainGrassVocabulary, AShortenedRangeNamesWhatIsDeliveredAndWhatWasAsked)
 {
-    const std::string note = GrassVocab::RangeFitNote(500.0f, 369.1f, /*textureCards=*/false);
+    const std::string note = GrassVocab::RangeFitNote(500.0f, 369.1f, /*textureCards=*/false, 1.0f);
     ASSERT_FALSE(note.empty());
     EXPECT_TRUE(GrassHas(note, "369 m")) << note;
     EXPECT_TRUE(GrassHas(note, "500 m")) << note;
@@ -159,7 +176,7 @@ TEST(TerrainGrassVocabulary, AShortenedRangeNamesWhatIsDeliveredAndWhatWasAsked)
 // field that must reach the hills needs.
 TEST(TerrainGrassVocabulary, AShortenedRangeNamesDensityFalloffAsAFix)
 {
-    const std::string note = GrassVocab::RangeFitNote(500.0f, 150.0f, /*textureCards=*/false);
+    const std::string note = GrassVocab::RangeFitNote(500.0f, 150.0f, /*textureCards=*/false, 1.0f);
     ASSERT_FALSE(note.empty());
     EXPECT_TRUE(GrassHas(note, "Density Falloff")) << note;
     EXPECT_TRUE(GrassHas(note, "Grass reaches about 150 m of the 500 m range")) << note;
@@ -172,9 +189,9 @@ TEST(TerrainGrassVocabulary, AShortenedRangeNamesDensityFalloffAsAFix)
 TEST(TerrainGrassVocabulary, TheShortenedNoteNamesTheModesOwnDensity)
 {
     const std::string blades = GrassLower(GrassVocab::RangeFitNote(500.0f, 369.1f,
-                                                                   /*textureCards=*/false));
+                                                                   /*textureCards=*/false, 1.0f));
     const std::string cards = GrassLower(GrassVocab::RangeFitNote(500.0f, 369.1f,
-                                                                  /*textureCards=*/true));
+                                                                  /*textureCards=*/true, 1.0f));
     ASSERT_FALSE(blades.empty());
     ASSERT_FALSE(cards.empty());
 
@@ -186,11 +203,11 @@ TEST(TerrainGrassVocabulary, TheShortenedNoteNamesTheModesOwnDensity)
 }
 
 // The unit is the typographic one the rest of the grass rows use, not the ASCII fallback: the
-// inspector's own density row is labelled "blades / m²", and a note beside it reading "m2" reads
+// inspector's own density row is labeled "Blades / m²", and a note beside it reading "m2" reads
 // as a different quantity.
 TEST(TerrainGrassVocabulary, TheNoteUsesTheSquaredUnitGlyph)
 {
-    const std::string note = GrassVocab::RangeFitNote(500.0f, 369.1f, /*textureCards=*/false);
+    const std::string note = GrassVocab::RangeFitNote(500.0f, 369.1f, /*textureCards=*/false, 1.0f);
     ASSERT_FALSE(note.empty());
     // Explicit UTF-8 bytes: a u8"" literal is char8_t in C++20 and will not convert to
     // std::string, and a raw glyph here would depend on the source encoding surviving.

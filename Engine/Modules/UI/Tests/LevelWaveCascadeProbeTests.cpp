@@ -152,7 +152,6 @@ std::unique_ptr<UIManager> MakeBuiltScene(IDevice* dev, JobSystem::WorkStealingT
 
     auto ui = std::make_unique<UIManager>(dev);
     ui->SetJobSystem(pool);
-    ui->SetSubtreeSkipEnabled(true);
     ui->SetRoot(std::move(root));
     ui->AttachStyleFromFile(cssPath);
     ui->Update(0.0f, /*interactive=*/true); // full build: Yoga states + first cascade

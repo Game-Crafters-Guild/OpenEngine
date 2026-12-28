@@ -11,6 +11,11 @@ namespace GameEngine::ECS
 class World;
 } // namespace GameEngine::ECS
 
+namespace GameEngine::Physics
+{
+class PhysicsWorld;
+} // namespace GameEngine::Physics
+
 namespace GameEngine::PhysicsECS
 {
 
@@ -33,5 +38,9 @@ void ReleaseCharacterController(Components::CharacterController& character);
 /// and subscribes both types' lifecycle events: the init and character systems
 /// read GetDisabled<T>() to release a body or character whose component went off.
 void RegisterPhysicsWorldHooks(ECS::World& world);
+
+/// Creates or recreates backend characters; PhysicsInitSystem passes recreateExistingOnly=true
+/// so live characters rebuild on motor edits while CharacterControllerSystem creates new ones.
+void SyncCharacterControllers(ECS::World& world, Physics::PhysicsWorld& physicsWorld, bool recreateExistingOnly);
 
 } // namespace GameEngine::PhysicsECS

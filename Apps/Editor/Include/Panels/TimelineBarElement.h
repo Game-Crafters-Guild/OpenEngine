@@ -16,6 +16,7 @@ class TimelineMarkersElement : public UIElement
 public:
     TimelineMarkersElement();
     void SetMarkerTimes(std::vector<float> times);
+    const std::vector<float>& GetMarkerTimesForTest() const { return m_MarkerTimes; }
     void SetTimeRange(float rangeStart, float rangeEnd);
     void SetCurrentTime(float currentTime);
     void SetOnMarkerTimeChanged(std::function<void(size_t index, float newTime)> cb) { m_OnMarkerTimeChanged = std::move(cb); }

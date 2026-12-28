@@ -42,12 +42,12 @@
 #include "Mathematics/Vector3.h"
 #include "Rendering/Sky/AtmosphereTransmittance.h"
 #include "Rendering/Sky/SkySettings.h"
+#include "Rendering/Sky/SunGlareConstants.h"
 
 #include "TestDeviceHelper.h"
 
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -83,8 +83,7 @@ constexpr float kVisibilityDiscRadius = 1.4f * kSunAngularRadius;
 // Above-atmosphere irradiance of a 100 klx sun on the engine's unitless scale, as the sky uploads it:
 // 100000 / 203 (LightPhotometry.h) times the sky's ground-to-top-of-atmosphere lift.
 const float kShippedSunIrradiance =
-    100000.0f / Components::kReferenceWhiteNits *
-    Rendering::SkySourceIlluminanceScale(Rendering::ScatteringAtmosphere());
+    100000.0f / Components::kReferenceWhiteNits * Rendering::SkySourceIlluminanceScale();
 // The fraction sun_glare.glsl documents. Read back from the device rather than trusted, but
 // the tests need a value to compare the readback against.
 constexpr double kDocumentedGlareFraction = 0.01;
@@ -1098,9 +1097,10 @@ TEST(SunGlareSourceContract, TheProbeRingStaysCloseToTheDisc)
         "Engine/Source/Engine/Rendering/Pipeline/Nodes/SunGlareRenderNode.cpp");
     ASSERT_FALSE(node.empty());
 
-    const std::size_t at = node.find("kProbeRadiusInSunRadii = ");
-    ASSERT_NE(at, std::string::npos);
-    const double radii = std::atof(node.c_str() + at + std::strlen("kProbeRadiusInSunRadii = "));
+    EXPECT_NE(node.find("kProbeRadiusInSunRadii = static_cast<float>(GE_SUN_GLARE_PROBE_RADIUS_IN_SUN_RADII);"),
+              std::string::npos)
+        << "the node's ring takes the shared radius";
+    const double radii = GE_SUN_GLARE_PROBE_RADIUS_IN_SUN_RADII;
     EXPECT_GE(radii, 1.0) << "a ring inside the disc cannot see an edge crossing it";
     EXPECT_LE(radii, 1.6)
         << "the ring reaches too far past the disc: its taps clear before the disc does, which "

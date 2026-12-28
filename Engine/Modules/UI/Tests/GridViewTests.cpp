@@ -14,8 +14,10 @@
 #include <chrono>
 #include <memory>
 #include <optional>
+#include <set>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 using namespace GameEngine;
 
@@ -39,6 +41,27 @@ public:
 private:
     int m_Count;
 };
+
+// Cells whose order the test changes.
+class ItemOrderGrid final : public UniformGridProvider {
+public:
+    explicit ItemOrderGrid(std::vector<GridId> ids) : UniformGridProvider(0), Ids(std::move(ids)) {}
+    int GetItemCount() const override { return static_cast<int>(Ids.size()); }
+    GridId GetItemId(int index) const override { return Ids[static_cast<std::size_t>(index)]; }
+
+    std::vector<GridId> Ids;
+};
+
+void SendGridKey(UIElement& view, int keyCode, int mods)
+{
+    UIEvent e{};
+    e.Id = kEventKeyDown;
+    e.Key = keyCode;
+    e.Mods = mods;
+    e.Target = &view;
+    e.CurrentTarget = &view;
+    view.OnEvent(e);
+}
 
 } // namespace
 
@@ -222,6 +245,139 @@ void WaitOutDoubleClickInterval()
 }
 
 } // namespace
+
+// The user sees where the keyboard stands, also on an item that the selection cannot hold.
+TEST(GridViewTests, AnItemThatOnlyNavigatesIsDrawnAsSelectedWhileNothingIs)
+{
+    UI::Interaction::SelectionModel model([](UI::Interaction::ItemId id) { return id != 1; });
+    GridClickFixture fx;
+    if (!fx.Build())
+        GTEST_SKIP() << "No device";
+    fx.Grid->SetSelectionModel(&model);
+    const auto isDrawnSelected = [&fx](int index) { return fx.Cells.at(static_cast<GridId>(index + 1))->HasClass("selected"); };
+
+    fx.ClickCell(1);
+    EXPECT_TRUE(isDrawnSelected(0));
+    fx.Grid->RefreshFromProvider();
+    fx.Pump();
+    EXPECT_TRUE(isDrawnSelected(0)) << "a refresh keeps it";
+
+    fx.ClickCell(2);
+    EXPECT_FALSE(isDrawnSelected(0));
+    EXPECT_TRUE(isDrawnSelected(1));
+    fx.ClickCell(1, Input::kModControl);
+    EXPECT_FALSE(isDrawnSelected(0)) << "the other item is selected";
+}
+
+// A grid without a selection model has one current cell, so there is nothing to select together.
+TEST(GridViewTests, SelectAllWithoutASelectionModelKeepsTheCurrentCell)
+{
+    UniformGridProvider provider(3);
+    GridView view;
+    view.SetDataProvider(&provider);
+    view.SetSelectedIndex(1, /*scrollIntoView*/ false);
+    SendGridKey(view, Input::kKeyCode_A, Input::kModControl);
+    EXPECT_EQ(view.GetSelectedIndex(), 1);
+}
+
+// Another order gives the index of an item to another one. The range starts at the item all the same.
+TEST(GridViewTests, AShiftRangeStartsAtItsItemAfterANewOrder)
+{
+    using ItemIds = std::set<UI::Interaction::ItemId>;
+    ItemOrderGrid provider({1, 2, 3, 4, 5});
+    UI::Interaction::SelectionModel model;
+    GridView view;
+    view.SetDataProvider(&provider);
+    view.SetSelectionModel(&model);
+    const auto selected = [&model]
+    {
+        const std::vector<UI::Interaction::ItemId> ids = model.GetSelection();
+        return ItemIds(ids.begin(), ids.end());
+    };
+
+    view.SetSelectedIndex(0, /*scrollIntoView*/ false);
+    provider.Ids = {5, 4, 3, 2, 1};
+    view.RefreshFromProvider();
+    SendGridKey(view, Input::kKeyCode_Left, Input::kModShift);
+    EXPECT_EQ(selected(), (ItemIds{1, 2}));
+
+    model.Clear();
+    provider.Ids = {11, 12, 13, 14};
+    view.RefreshFromProvider();
+    SendGridKey(view, Input::kKeyCode_End, Input::kModShift);
+    EXPECT_EQ(selected(), ItemIds{14}) << "nothing of the folder before gives the range a start";
+}
+
+// The row that goes up has one id in each folder. The press on it in the folder before starts no range in this one.
+TEST(GridViewTests, AShiftRangeDoesNotStartAtTheRowUpOfAnotherFolder)
+{
+    constexpr GridId kRowUp = 1;
+    ItemOrderGrid provider({kRowUp, 2, 3});
+    UI::Interaction::SelectionModel model([](UI::Interaction::ItemId id) { return id != kRowUp; });
+    GridView view;
+    view.SetDataProvider(&provider);
+    view.SetSelectionModel(&model);
+
+    view.SetSelectedIndex(0, /*scrollIntoView*/ false);
+    ASSERT_EQ(model.GetAnchor(), kRowUp);
+    provider.Ids = {kRowUp, 12, 13, 14};
+    view.RefreshFromProvider();
+    SendGridKey(view, Input::kKeyCode_End, Input::kModShift);
+    EXPECT_EQ(model.GetSelection(), std::vector<UI::Interaction::ItemId>{14});
+}
+
+// A panel selects an item itself, such as a file that it made. A click with Shift goes on from there.
+TEST(GridViewTests, AShiftClickStartsAtTheItemThatThePanelSelected)
+{
+    UI::Interaction::SelectionModel model;
+    GridClickFixture fx;
+    if (!fx.Build())
+        GTEST_SKIP() << "No device";
+    fx.Grid->SetSelectionModel(&model);
+    model.SetSingle(3);
+    fx.ClickCell(1, Input::kModShift);
+    const std::vector<UI::Interaction::ItemId> ids = model.GetSelection();
+    const std::set<UI::Interaction::ItemId> selected(ids.begin(), ids.end());
+    EXPECT_EQ(selected, (std::set<UI::Interaction::ItemId>{1, 2, 3}));
+}
+
+// A row that only navigates, as the ".." row of a folder, takes the keyboard and is never part of a selection.
+TEST(GridViewTests, AnItemThatOnlyNavigatesIsNeverSelected)
+{
+    using ItemIds = std::set<UI::Interaction::ItemId>;
+    UniformGridProvider provider(4);
+    UI::Interaction::SelectionModel model([](UI::Interaction::ItemId id) { return id != 1; });
+    GridView view;
+    view.SetDataProvider(&provider);
+    view.SetSelectionModel(&model);
+    const auto selected = [&model]
+    {
+        const std::vector<UI::Interaction::ItemId> ids = model.GetSelection();
+        return ItemIds(ids.begin(), ids.end());
+    };
+
+    SendGridKey(view, Input::kKeyCode_A, Input::kModControl);
+    EXPECT_EQ(selected(), (ItemIds{2, 3, 4}));
+    EXPECT_FALSE(model.IsHighlighted(1));
+    GridId activated = 0;
+    view.SetOnItemActivated([&activated](GridId id) { activated = id; });
+    view.ActivateSelected();
+    EXPECT_EQ(activated, 2u) << "Enter opens an item that the user sees selected";
+
+    view.SetSelectedIndex(2, /*scrollIntoView*/ false);
+    SendGridKey(view, Input::kKeyCode_Home, Input::kModShift);
+    EXPECT_EQ(selected(), (ItemIds{2, 3}));
+    model.Toggle(1);
+    EXPECT_EQ(selected(), (ItemIds{2, 3})) << "a click with Ctrl takes it neither";
+    view.ActivateSelected();
+    EXPECT_EQ(activated, 3u) << "the range began there, and the row at its end is not selected";
+
+    SendGridKey(view, Input::kKeyCode_Home, 0);
+    EXPECT_EQ(selected(), ItemIds{});
+    EXPECT_TRUE(model.IsHighlighted(1)) << "the user sees where the keyboard stands";
+    view.ActivateSelected();
+    EXPECT_EQ(activated, 1u);
+}
 
 TEST(GridViewTests, TitleGeometryRemainsBoundedAfterRebindAndIconResize)
 {

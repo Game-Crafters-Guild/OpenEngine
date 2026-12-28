@@ -1,5 +1,5 @@
 // The extrude sweep's ConformMode None stations, chunks and strips cover every metre of the RiverVignette water run
-// (nine points, about 247.6 m). The stations match SplineExtrudeController::Rebuild for an identity placer with conform
+// (nine points, about 247.6 m). The stations match SweepExtrudeMeshes for an identity placer with conform
 // off, so the path needs no raycast.
 
 #include "SplineLayout/CenterlineSampling.h"
@@ -23,9 +23,8 @@ namespace SG = GameEngine::SplineGeometry;
 namespace
 {
 
-// SplineExtrudeController.cpp pins these; the coverage contract is defined at
-// this pitch, so the test states them rather than importing controller
-// internals.
+// Extrude/ExtrudeBuild.cpp pins these; the coverage contract is defined at
+// this pitch, so the test states them rather than importing its internals.
 constexpr float32 kChunkLengthMetres = 50.0f;
 constexpr uint32 kMaxChunks = 200;
 

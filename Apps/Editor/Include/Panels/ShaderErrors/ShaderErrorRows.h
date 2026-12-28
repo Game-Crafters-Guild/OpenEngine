@@ -36,6 +36,7 @@ struct ShaderErrorRow
 /// Parse one compiler diagnostic of the shape the attribution work guarantees:
 ///   c:/.../my_surface.glsl:45: error: ';' expected
 /// Returns false for context lines (Source:, Defines:, dump paths, ...).
+/// `outFile` is empty when the name is not UTF-8: no path can be made from it.
 bool ParseShaderDiagnosticLine(std::string_view line, std::string& outFile, size_t& outLine,
                                std::string& outMessage);
 

@@ -12,6 +12,7 @@
 //
 // Mode is chosen per DISPATCH via GPUCullingData.hzbMode (not a spec constant —
 // one PSO drives both phases):
+//   Nonzero visibility includes the LOD-only band in both phases.
 //   Mode 1 (PHASE A): visibility[i] = frustum(i) AND prevVisible[i]. prevVisible
 //     is read-only here. This redraws last frame's visible set (cheap — a subset
 //     of the frustum set), whose depth seeds the HZB pyramid.
@@ -52,7 +53,7 @@ layout(set = 0, binding = 1, std430) restrict readonly buffer CullingDataBuffer 
 };
 
 layout(set = 0, binding = 2, std430) restrict GE_STORAGE_WRITEONLY buffer VisibilityBuffer {
-    uint visibility[]; // 1 = draw this slice, 0 = skip
+    uint visibility[]; // 0 = skip, 1 = draw, 2 = LOD history only
 };
 
 // Per-instance visibility history (GPU-only, persistent across frames, indexed
@@ -66,8 +67,7 @@ layout(set = 0, binding = 3, std430) restrict buffer PrevVisibleBuffer {
 // reads; mode 2 binds the freshly-built View.HZB.
 layout(set = 0, binding = 4) uniform sampler2D uHZB;
 
-// Eventually-consistent per-slice stats (host-visible; lags frames-in-flight).
-// Written by mode 2 only.
+// Phase B accumulates these counters only when it can copy them to a readback slot.
 layout(set = 0, binding = 5, std430) restrict coherent buffer OcclusionStatsBuffer {
     uint frustumPassed;
     uint hzbCulled;
@@ -78,6 +78,7 @@ layout(set = 0, binding = 5, std430) restrict coherent buffer OcclusionStatsBuff
 layout(push_constant) uniform PushConstants {
     uint instanceCount; // dispatch bound (candidate count for this slice)
     uint sliceOffset;   // element base into the shared visibility buffer for this slice
+    uint collectStats;
 } pc;
 
 // The planes and cullingData.viewMatrix are relative to the origin of
@@ -94,40 +95,50 @@ void main() {
     // Map the local candidate index into the global instance buffer. prevVisible
     // is global-indexed; the visibility slice is offset-indexed.
     uint instanceIndex = cullingData.firstInstance + localIndex;
+    // Phase A can only redraw instances in the previous frame's visible set.
+    // Clear the reused slice even for a miss. Phase B still tests every candidate.
+    bool phaseB = cullingData.hzbMode == 2u;
+    if (!phaseB && prevVisible[instanceIndex] == 0u) {
+        visibility[pc.sliceOffset + localIndex] = 0u;
+        return;
+    }
+
     GPUInstance instance = instances[instanceIndex];
 
-    float radius = DeformedCullRadius(instance) * cullingData.cullMargins[0];
+    float radius = DeformedCullRadius(instance);
+    float margin = cullingData.cullMargins[0];
+    bool expanded = radius > instance.boundingRadius;
+    float drawRadius = radius * FrustumDrawMargin(instance.flags, cullingData.passFlags, margin, expanded);
     vec3 center = ge_SectorRelativePoint(instance.boundingCenter,
                                          ge_UnpackInstanceSector(instance.sectorPacked0, instance.sectorPacked1),
                                          cullingData.originSector);
-    bool inFrustum = !SphereOutsideFrustum(center, radius, cullingData.frustumPlanes[0]);
+    uint visibilityClass = SphereFrustumVisibility(center, radius * margin, drawRadius, cullingData.frustumPlanes[0]);
+    bool inFrustum = visibilityClass != 0u;
     inFrustum = inFrustum && (instance.renderLayerMask & cullingData.renderLayerMask) != 0u;
     // The pass membership frustum_culling.comp applies: an HZB main view is a
     // color dispatch, so it drops shadows-only instances, and in the Scene View
     // the ones its eye hides.
     inFrustum = inFrustum && InstanceInPass(instance.flags, cullingData.passFlags);
 
-    uint outVis;
-    if (cullingData.hzbMode == 2u) {
+    bool visible = inFrustum;
+    if (phaseB) {
         // PHASE B: full HZB test; prevVisible history rewrite (§5-A2).
-        // The occlusion test uses the same margined radius as the frustum test:
-        // the margin carries skinned-pose slack (bind-pose bounds), and a false
-        // occlusion cull persists via the prevVisible drop-out — unlike a
-        // frustum miss, it is not confined to screen edges.
-        bool passesHzb = inFrustum && SpherePassesHzb(center, radius, cullingData.viewMatrix, cullingData.projMatrix,
+        // Test drawn instances at the same radius as the frustum. The LOD-only band
+        // keeps the full margin so its level and fade stay continuous at the edge.
+        float hzbRadius = visibilityClass == kVisibilityLodOnly ? radius * margin : drawRadius;
+        bool passesHzb = inFrustum && SpherePassesHzb(center, hzbRadius, cullingData.viewMatrix, cullingData.projMatrix,
                                                       cullingData.nearPlane, cullingData.hzbMipCount, uHZB);
-        bool drawnInA = inFrustum && (prevVisible[instanceIndex] != 0u);
-        outVis = (passesHzb && !drawnInA) ? 1u : 0u;
+        // Passing the HZB already implies frustum membership.
+        visible = passesHzb && prevVisible[instanceIndex] == 0u;
         prevVisible[instanceIndex] = passesHzb ? 1u : 0u;
 
-        if (inFrustum) atomicAdd(stats.frustumPassed, 1u);
-        if (inFrustum && !passesHzb) atomicAdd(stats.hzbCulled, 1u);
-        if (outVis != 0u) atomicAdd(stats.recovered, 1u);
-        if (passesHzb) atomicAdd(stats.prevVisibleNew, 1u);
-    } else {
-        // PHASE A: frustum AND last frame's visible set (prevVisible read-only).
-        outVis = (inFrustum && (prevVisible[instanceIndex] != 0u)) ? 1u : 0u;
+        if (pc.collectStats != 0u) {
+            if (inFrustum) atomicAdd(stats.frustumPassed, 1u);
+            if (inFrustum && !passesHzb) atomicAdd(stats.hzbCulled, 1u);
+            if (visible) atomicAdd(stats.recovered, 1u);
+            if (passesHzb) atomicAdd(stats.prevVisibleNew, 1u);
+        }
     }
 
-    visibility[pc.sliceOffset + localIndex] = outVis;
+    visibility[pc.sliceOffset + localIndex] = visible ? visibilityClass : 0u;
 }

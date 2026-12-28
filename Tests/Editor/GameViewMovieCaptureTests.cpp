@@ -1,14 +1,20 @@
 #include <gtest/gtest.h>
 
 #include "GameView/GameViewMovieCapture.h"
+#include "MovieRecorderController.h"
 #include "Video/AsyncVideoRecorder.h"
+#include "VideoEncodeTestChannel.h"
 
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <format>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <system_error>
+#include <thread>
 
 namespace GameEngine::Editor
 {
@@ -29,6 +35,36 @@ struct GameViewMovieCaptureTestAccess
         std::lock_guard<std::mutex> lock(capture.m_MovieRecorderMutex);
         return capture.m_MovieRecorder;
     }
+
+    static std::string WithEditorEncoderAdvice(std::string writerError)
+    {
+        return GameViewMovieCapture::WithEditorEncoderAdvice(std::move(writerError));
+    }
+
+    // The text that the status line receives when the recorder finishes.
+    static std::string StatusAfterFinish(bool ok, const std::string& finalMessage)
+    {
+        std::string status;
+        GameViewMovieCapture::ReportFinishedRecording(
+            "ge_movie_capture_status_report.mp4", 0, [&status](const std::string& message) { status = message; }, ok,
+            finalMessage);
+        return status;
+    }
+
+    // GPU readbacks that never resolve fill the queue until the capture waits for the recorder. False when
+    // the capture still takes frames with more readbacks waiting than its queue can hold.
+    [[nodiscard]] static bool FillReadbacksUntilBackpressure(GameViewMovieCapture& capture)
+    {
+        constexpr size_t kMoreThanTheQueueHolds = 1024;
+        while (!capture.HasMovieBackpressure() && capture.m_MovieReadbacks.size() < kMoreThanTheQueueHolds)
+        {
+            capture.m_MovieReadbacks.push_back({std::make_shared<Rendering::RGReadbackTicket>()});
+            capture.m_MovieFrames.Declare();
+        }
+        return capture.HasMovieBackpressure();
+    }
+
+    static bool WaitForMovieBackpressure(GameViewMovieCapture& capture) { return capture.WaitForMovieBackpressure(); }
 };
 } // namespace GameEngine::Editor
 
@@ -69,10 +105,19 @@ void SubmitOneFrame(Video::AsyncVideoRecorder& recorder)
     ASSERT_EQ(recorder.SubmitVideoFrame(frame), Video::SubmitResult::Accepted);
 }
 
+// The writer's text for a hardware encoder that refused the recording.
+std::string RefusedHardwareEncoderText()
+{
+    return std::format("The h264_mf encoder failed to open (Generic error in an external library). "
+                       "pass {}=false to use the software encoder",
+                       GameEngine::Video::kRequireHardwareAccelerationOptionName);
+}
+
 TEST(GameViewMovieCaptureStatusTest, RecordingStaysTrueWhileTheEncoderStillHoldsTheFile)
 {
-    GameViewMovieCapture capture(nullptr);
-    auto recorder = std::make_shared<Video::AsyncVideoRecorder>();
+    Video::Tests::TestEncodeChannel encode;
+    GameViewMovieCapture capture(nullptr, encode.Channel);
+    auto recorder = std::make_shared<Video::AsyncVideoRecorder>(encode.Channel);
     ASSERT_TRUE(recorder->Start(MakeOptions("ge_movie_capture_status_unfinished.mp4")));
     GameViewMovieCaptureTestAccess::InstallUnfinishedRecorder(capture, recorder);
 
@@ -88,7 +133,8 @@ TEST(GameViewMovieCaptureStatusTest, RecordingStaysTrueWhileTheEncoderStillHolds
 
 TEST(GameViewMovieCaptureStatusTest, AStopThatWaitsLeavesNothingRecording)
 {
-    GameViewMovieCapture capture(nullptr);
+    Video::Tests::TestEncodeChannel encode;
+    GameViewMovieCapture capture(nullptr, encode.Channel);
     ASSERT_TRUE(capture.StartRecording(MakeOptions("ge_movie_capture_status_stop.mp4"), 0));
 
     const auto capturing = capture.GetRecordingStatus();
@@ -106,7 +152,8 @@ TEST(GameViewMovieCaptureStatusTest, AStopThatWaitsLeavesNothingRecording)
 // file closed, so the status never reads done before the file is complete.
 TEST(GameViewMovieCaptureStatusTest, AStopThatDoesNotWaitReadsRecordingUntilTheFileIsClosed)
 {
-    GameViewMovieCapture capture(nullptr);
+    Video::Tests::TestEncodeChannel encode;
+    GameViewMovieCapture capture(nullptr, encode.Channel);
     const Video::VideoWriterOptions options = MakeOptions("ge_movie_capture_status_closing.mp4");
     ASSERT_TRUE(capture.StartRecording(options, 0));
     const auto recorder = GameViewMovieCaptureTestAccess::Recorder(capture);
@@ -131,7 +178,8 @@ TEST(GameViewMovieCaptureStatusTest, AStopThatDoesNotWaitReadsRecordingUntilTheF
 // status, so a caller can tell it from a finished file.
 TEST(GameViewMovieCaptureStatusTest, AnEncoderThatCannotOpenTheFileReportsTheFailure)
 {
-    GameViewMovieCapture capture(nullptr);
+    Video::Tests::TestEncodeChannel encode;
+    GameViewMovieCapture capture(nullptr, encode.Channel);
     Video::VideoWriterOptions options = MakeOptions("unused.mp4");
     options.path = "/ge_movie_capture_test_missing_dir/ge_movie_capture_status_failure.mp4";
     ASSERT_TRUE(capture.StartRecording(options, 0));
@@ -141,5 +189,72 @@ TEST(GameViewMovieCaptureStatusTest, AnEncoderThatCannotOpenTheFileReportsTheFai
     const auto failed = capture.GetRecordingStatus();
     EXPECT_FALSE(failed.Recording);
     EXPECT_NE(failed.Failure.find("Movie capture failed"), std::string::npos) << "failure: '" << failed.Failure << "'";
+}
+
+// A failed recorder takes no frame again. The capture's wait for the recorder ends
+// at once, and the status line holds the recorder's cause.
+TEST(GameViewMovieCaptureStatusTest, TheWaitForAFailedRecorderEndsWithItsCause)
+{
+    Video::Tests::TestEncodeChannel encode;
+    GameViewMovieCapture capture(nullptr, encode.Channel);
+    std::mutex statusMutex;
+    std::string status;
+    capture.SetStatusCallback([&statusMutex, &status](const std::string& message) {
+        std::lock_guard<std::mutex> lock(statusMutex);
+        status = message;
+    });
+    Video::VideoWriterOptions options = MakeOptions("unused.mp4");
+    options.path = "/ge_movie_capture_test_missing_dir/ge_movie_capture_status_wait.mp4";
+    ASSERT_TRUE(capture.StartRecording(options, 0));
+    const auto recorder = GameViewMovieCaptureTestAccess::Recorder(capture);
+    ASSERT_NE(recorder, nullptr);
+    SubmitOneFrame(*recorder);
+    const auto openDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!recorder->GetStats().Failed && std::chrono::steady_clock::now() < openDeadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(recorder->GetStats().Failed);
+
+    ASSERT_TRUE(GameViewMovieCaptureTestAccess::FillReadbacksUntilBackpressure(capture));
+    const auto waitStart = std::chrono::steady_clock::now();
+    EXPECT_FALSE(GameViewMovieCaptureTestAccess::WaitForMovieBackpressure(capture));
+    EXPECT_LT(std::chrono::steady_clock::now() - waitStart, std::chrono::seconds(5));
+    EXPECT_FALSE(capture.IsSessionOpen());
+
+    recorder->WaitForFinalization();
+    std::lock_guard<std::mutex> lock(statusMutex);
+    EXPECT_NE(status.find("Movie capture failed"), std::string::npos) << "status: '" << status << "'";
+}
+
+// The writer's fix names its API option; the Editor names the option as the
+// Movie Recorder panel shows it.
+TEST(GameViewMovieCaptureStatusTest, AHardwareEncoderFailureNamesThePanelsOwnOption)
+{
+    namespace Prefs = GameEngine::Editor::MovieRecorderPrefs;
+    const std::string text = GameViewMovieCaptureTestAccess::WithEditorEncoderAdvice(RefusedHardwareEncoderText());
+    EXPECT_NE(text.find(std::string("\"") + Prefs::kEncoderModeAllowSoftwareLabel + "\""), std::string::npos) << text;
+    EXPECT_EQ(text.find(Prefs::kEncoderModeAllowSoftware), std::string::npos) << text;
+}
+
+// The status line shows the text of the finish callback. A failed recording
+// shows the writer's cause and the panel's own fix; a finished one its own text.
+TEST(GameViewMovieCaptureStatusTest, TheStatusLineOfARefusedRecordingNamesThePanelsOwnOption)
+{
+    namespace Prefs = GameEngine::Editor::MovieRecorderPrefs;
+    const std::string failed = GameViewMovieCaptureTestAccess::StatusAfterFinish(false, RefusedHardwareEncoderText());
+    EXPECT_NE(failed.find(RefusedHardwareEncoderText()), std::string::npos) << failed;
+    EXPECT_NE(failed.find(std::string("\"") + Prefs::kEncoderModeAllowSoftwareLabel + "\""), std::string::npos)
+        << failed;
+
+    const std::string finished = "Recording finished: ge_movie_capture_status_report.mp4";
+    EXPECT_EQ(GameViewMovieCaptureTestAccess::StatusAfterFinish(true, finished), finished);
+}
+
+// The controller's default does not require a hardware encoder.
+TEST(MovieRecorderSettingsTest, ANewRecorderAllowsTheSoftwareEncoder)
+{
+    namespace Prefs = GameEngine::Editor::MovieRecorderPrefs;
+    EXPECT_EQ(GameEngine::Editor::MovieRecorderController::Settings{}.EncoderMode, Prefs::kEncoderModeAllowSoftware);
 }
 } // namespace

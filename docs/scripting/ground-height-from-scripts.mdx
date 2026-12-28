@@ -1,0 +1,56 @@
+---
+title: Ground height from scripts
+description: Get the exact height of the terrain under a place from a C# script without a wait, for one object or for hundreds, on a flat terrain and on a planet.
+sidebar:
+  order: 13
+---
+
+`Ground.TryGetHeight` gives the exact height of the terrain at a place. It never waits: the answer is there at once, or the terrain loads it and a later call has it.
+
+```csharp title="Put huts on the ground as their heights arrive"
+public override void OnUpdate(float deltaTime)
+{
+    for (int i = m_Waiting.Count - 1; i >= 0; i--)
+    {
+        Hut hut = m_Waiting[i];
+        if (Ground.TryGetHeight(hut.Place, out GroundHeight ground))
+            hut.PutAt(ground.Point);
+        else if (ground.State == GroundHeightState.Loading)
+            continue;          // ask again on the next frame
+        m_Waiting.RemoveAt(i); // placed, or there is nothing to wait for
+    }
+}
+```
+
+`m_Waiting`, `Hut` and `PutAt` stand for your own code. Near a camera, most heights are there on the first call. Far from every camera, a height takes some frames.
+
+## The answer
+
+The call returns true when the height is there. `ground.State` tells the cases apart:
+
+| State | Meaning |
+|---|---|
+| `Ready` | The height is there, and it is exact. |
+| `Loading` | The height is on its way. Ask again on a later frame. |
+| `NoGround` | No terrain covers the place. |
+| `Failed` | The terrain has no exact height to give there. The engine log says why, or no heightmap is picked. A read that failed is tried again, so a later question can still get the height. |
+
+`ground.Point` is the place, moved onto the ground: use it to place an object. `ground.Height` is the Y of that point in meters. Both are zero until the state is `Ready`.
+
+- **Which place counts.** On a flat terrain, only the X and Z of the place count. When several terrains cover the place, the one with the nearest surface answers.
+- **On a planet**, the ground is under the place in the direction of the planet's center. `Height` is then the height above the planet's radius, so use `Point`.
+- **The height of this moment.** The height has the modifiers and the sculpts of the terrain in it, as they are now. A later change of the ground sends no message to the script, so ask again after it. A change that your script makes to a modifier or to the terrain counts from the next frame.
+- **A scene that still loads.** A terrain that is in the scene and still loads its heights answers `Loading`. Before the scene itself is there, no terrain covers the place and the answer is `NoGround`. Ask after [the scene has loaded](./scene-loader.mdx).
+- **Terrain only.** The height is that of the terrain, not of a roof, a bridge or a rock on it. For those, use [`Scene.RayCast`](./scene-raycast.mdx).
+- **No collision.** A height brings no ground collision with it. A character or a body far from every camera needs a [Ground Streaming Source](../terrain/ground-height.mdx#ground-collision-at-a-place).
+
+Call it on the main thread, where a system's update runs. A call from another thread throws `EngineCallException`. A native C++ script calls `TerrainECS::Script::TryGetHeight` in `TerrainECS/GroundScriptApi.h`, which gives the same answer. C++ code that needs more, such as a coarse height or a whole area, reads [Ground height](../terrain/ground-height.mdx).
+
+## Many places
+
+Ask for each place. A hundred huts are a hundred small lookups, and huts that stand on the same page of the terrain (128 x 128 height samples) load that page once.
+
+## Limits
+
+- The terrain keeps a page for 5 seconds of frame time after the last question about it. A script that asks once a second does not load its page again.
+- It keeps 128 pages at most for all scripts together, which is 8.7 MB. When a script asks for more, the pages load in turn: a page that is there gives its place to one that is not. Every place gets its height, but it takes more frames.

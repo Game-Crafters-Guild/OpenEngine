@@ -3,9 +3,10 @@
 // The one name -> lane placement map for surfaces that read the material
 // parameter block by LANE NAME rather than through `// @property` declarations.
 //
-// Three consumers read it: MaterialRegistry (name -> byte offset in the CPU
-// cache), ShaderComposer (the adapter reads it binds on an undeclared surface)
-// and the DDGI bake (base colour / metallic / emission of a material it shades
+// Four consumers read it: Material (name -> byte offset in the CPU cache),
+// BuildShaderPropertyTable (modifier names that share a fixed slot),
+// ShaderComposer (the adapter reads it binds on an undeclared surface), and
+// the DDGI bake (base colour / metallic / emission of a material it shades
 // on the CPU). The GLSL side is Shaders/Includes/material_param_lanes.glsl,
 // whose `#define uParamsN uParams[N+1]` aliases are asserted against these
 // offsets by LegacyMaterialLaneTests, so a placement that moves on one side
@@ -46,7 +47,7 @@ constexpr uint32_t LegacyLaneByteSize(const LegacyMaterialLane& lane)
 // Lane placements of every legacy name, grouped by the surface family that owns
 // them. Families that no shipped surface uses together deliberately overlap:
 // each addresses the block privately, and a material only ever runs one of them.
-inline constexpr std::array<LegacyMaterialLane, 108> kLegacyMaterialLanes = {{
+inline constexpr std::array<LegacyMaterialLane, 104> kLegacyMaterialLanes = {{
     {"baseColor", 0, 0, 4},
     {"metallic", 1, 0, 1},
     {"roughness", 1, 1, 1},
@@ -56,10 +57,6 @@ inline constexpr std::array<LegacyMaterialLane, 108> kLegacyMaterialLanes = {{
     {"alphaCutoff", 4, 1, 1},
     {"windStrength", 2, 0, 4},
     {"windParams", 3, 0, 4},
-    {"sixAxisScatter", 2, 0, 1},
-    {"sixAxisTeaOcclusionBlend", 2, 1, 1},
-    {"sixAxisEmissiveScale", 2, 2, 1},
-    {"sixAxisDensityScale", 2, 3, 1},
     {"flipbookColumns", 3, 0, 1},
     {"flipbookRows", 3, 1, 1},
     {"flipbookFps", 3, 2, 1},

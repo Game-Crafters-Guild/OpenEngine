@@ -52,7 +52,7 @@ struct MemberInput {
     Mathematics::Matrix3x3 Basis;          // rotation times scale, column-major
     Mathematics::BoundingBox LocalBounds;  // bounds in the member's local space
     uint32   VertexCount = 0u;        // baked verts: chosen level's own block, else LOD0 (VB budget)
-    uint32   ChosenLod = 0u;          // coarsest LOD index baked into the proxy
+    uint32   ChosenLod = 0u;          // coarsest configured LOD index baked into the proxy
     bool     CastsShadow = true;      // for the caster-saving benefit term
     Rendering::RenderLayerMask RenderLayers; // the views that draw the member; a cluster never mixes layers
 };

@@ -1,0 +1,60 @@
+#version 460
+
+// Commits staged GI.CacheShade records into GICachePayload after a full storage barrier,
+// eliminating intra-dispatch read/write tearing when bounce rays sample neighboring cells.
+
+#define GE_GI_CACHE_PARAMS_BINDING 0
+#define GE_GI_CACHE_CHECK_BINDING 3
+#define GE_GI_CACHE_CHECK_READONLY
+#define GE_GI_CACHE_PAYLOAD_BINDING 1
+#include "Includes/gi_cache_common.glsl"
+
+layout(std430, set = 0, binding = 2) readonly buffer GICacheShadeStaging
+{
+    GE_GICacheShadeStaging ge_giCacheShadeStaging[];
+};
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main()
+{
+    uint workIdx = gl_GlobalInvocationID.x;
+    if (workIdx >= GICacheParams.uBudgets.y)
+        return;
+
+    GE_GICacheShadeStaging rec = ge_giCacheShadeStaging[workIdx];
+    uint capacity = GICacheParams.uConfig.x;
+    if (rec.Slot >= capacity)
+        return;
+
+    uint slot = rec.Slot;
+    uint check = ge_giCacheCheck[slot];
+    if (check == GE_GI_CACHE_EMPTY || check == GE_GI_CACHE_TOMBSTONE)
+        return;
+    if ((rec.WriteMask & GE_GI_SHADE_WRITE_FULL_PLANES) != 0u)
+    {
+        ge_giCachePayload[7u * capacity + slot] = rec.Plane7;
+        ge_giCachePayload[8u * capacity + slot] = rec.Plane8;
+        ge_giCachePayload[9u * capacity + slot] = rec.Plane9;
+    }
+    if ((rec.WriteMask & GE_GI_SHADE_WRITE_SUN_AND_P) != 0u)
+    {
+        ge_giCachePayload[10u * capacity + slot] = rec.Plane10;
+        ge_giCachePayload[6u * capacity + slot] = rec.Plane6;
+    }
+    if ((rec.WriteMask & GE_GI_SHADE_WRITE_CHANGE_STAMP) != 0u)
+    {
+        uint p11 = ge_giCachePayload[11u * capacity + slot];
+        ge_giCachePayload[11u * capacity + slot] = (p11 & 0xFFFF0000u) | (rec.FrameStamp16 & 0xFFFFu);
+    }
+    if ((rec.WriteMask & GE_GI_SHADE_WRITE_SET_MOVER) != 0u)
+    {
+        uint p4 = ge_giCachePayload[4u * capacity + slot];
+        ge_giCachePayload[4u * capacity + slot] = p4 | (GE_GI_CELL_FLAG_SEES_MOVER_OR_MOVING_LIGHT << 28u);
+    }
+    else if ((rec.WriteMask & GE_GI_SHADE_WRITE_CLEAR_MOVER) != 0u)
+    {
+        uint p4 = ge_giCachePayload[4u * capacity + slot];
+        ge_giCachePayload[4u * capacity + slot] = p4 & ~(GE_GI_CELL_FLAG_SEES_MOVER_OR_MOVING_LIGHT << 28u);
+    }
+}

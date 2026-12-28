@@ -1,5 +1,7 @@
 #include "Video/VideoPlayer.h"
 
+#include "Engine/Video/PackedClipSource.h"
+
 extern "C"
 {
 #include <libavformat/avformat.h>
@@ -11,7 +13,9 @@ extern "C"
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -25,6 +29,53 @@ constexpr int64_t kSeekTimestamp = 0;
 constexpr int kNoStream = -1;
 constexpr double kFallbackFrameRate = 30.0;
 constexpr int kRgbaBytesPerPixel = 4;
+// The buffer of the custom input of a packed clip, and the most bytes that one read of the source asks: FFmpeg gives
+// the read a larger size when its caller asks for more than the buffer holds, and loops over short reads.
+constexpr int kPackedInputBufferBytes = 256 * 1024;
+
+// The read position of FFmpeg's custom input over a packed clip.
+struct PackedClipInput
+{
+    std::shared_ptr<PackedClipSource> Source;
+    int64_t Position = 0;
+};
+
+// avio_alloc_context's read: at most kPackedInputBufferBytes at the position, AVERROR_EOF at the end, AVERROR(EIO)
+// when the source fails.
+int ReadPackedClip(void* opaque, uint8_t* buffer, int bytes)
+{
+    auto& input = *static_cast<PackedClipInput*>(opaque);
+    bytes = std::min(bytes, kPackedInputBufferBytes);
+    const int64 read = input.Source->ReadAt(static_cast<uint64>(input.Position), buffer, static_cast<uint64>(bytes));
+    if (read < 0)
+        return AVERROR(EIO);
+    if (read == 0)
+        return AVERROR_EOF;
+    input.Position += read;
+    if (PackedClipReadCounts* counts = WatchedPackedClipReads())
+        counts->NoteAnswer(static_cast<uint64>(read));
+    return static_cast<int>(read);
+}
+
+// avio_alloc_context's seek: AVSEEK_SIZE asks for the size; a position outside the clip is refused.
+int64_t SeekPackedClip(void* opaque, int64_t offset, int whence)
+{
+    auto& input = *static_cast<PackedClipInput*>(opaque);
+    const int64_t size = input.Source->Size();
+    if (whence == AVSEEK_SIZE)
+        return size;
+    int64_t target = offset;
+    if (whence == SEEK_CUR)
+        target += input.Position;
+    else if (whence == SEEK_END)
+        target += size;
+    else if (whence != SEEK_SET)
+        return AVERROR(EINVAL);
+    if (target < 0 || target > size)
+        return AVERROR(EINVAL);
+    input.Position = target;
+    return target;
+}
 
 // A frame due further out than this is waited for in chunks. Bounds how long the
 // decode thread can sit in one wait when playback speed is pathologically small,
@@ -33,6 +84,9 @@ constexpr std::chrono::milliseconds kMaxFrameWait{250};
 
 // How close to the end Play() considers a source spent and restarts it.
 constexpr double kMinEndThreshold = 0.05;
+// Container time stamps can be rounded to 1 ms (Matroska), so a frame can seem to end up to 0.5 ms after the
+// next frame starts.
+constexpr double kTimestampSlackSeconds = 0.001;
 
 using Clock = std::chrono::steady_clock;
 
@@ -69,6 +123,9 @@ struct VideoPlayer::Impl
     SwsContext*      SwsCtx    = nullptr;
     AVFrame*         DecodeFrame = nullptr;
     AVPacket*        Packet      = nullptr;
+    // A packed clip: FFmpeg's custom input and its source, freed after avformat_close_input.
+    AVIOContext*     PackedIo    = nullptr;
+    std::unique_ptr<PackedClipInput> PackedInput;
     std::vector<uint8_t> DecodeBuffer;
     // Presentation time to assign when the container carries none, advanced by one
     // frame interval per decoded frame.
@@ -82,6 +139,8 @@ struct VideoPlayer::Impl
     int    Height = 0;
     float  Duration = 0.0f;
     double FrameDuration = 0.0;   // seconds per frame (1 / fps)
+    // Where the picture ends: the video stream's own end, else Duration (the sound can be longer). 0 when unknown.
+    double PictureEnd = 0.0;
     double StreamTimeBase = 0.0;
     size_t FrameBytes = 0;
     bool   Loaded = false;        // written only by Load/Unload
@@ -150,6 +209,28 @@ struct VideoPlayer::Impl
             Thread.join();
     }
 
+    // Gives FormatCtx a custom input over `source`. False when FFmpeg cannot allocate it.
+    bool OpenPackedInput(std::shared_ptr<PackedClipSource> source)
+    {
+        PackedInput = std::make_unique<PackedClipInput>(PackedClipInput{std::move(source), 0});
+        auto* buffer = static_cast<unsigned char*>(av_malloc(kPackedInputBufferBytes));
+        if (!buffer)
+            return false;
+        PackedIo = avio_alloc_context(buffer, kPackedInputBufferBytes, 0, PackedInput.get(), ReadPackedClip, nullptr,
+                                      SeekPackedClip);
+        if (!PackedIo)
+        {
+            av_free(buffer);
+            return false;
+        }
+        FormatCtx = avformat_alloc_context();
+        if (!FormatCtx)
+            return false;
+        FormatCtx->pb = PackedIo;
+        FormatCtx->flags |= AVFMT_FLAG_CUSTOM_IO;
+        return true;
+    }
+
     void Unload()
     {
         // Join BEFORE any FFmpeg teardown: the decode thread dereferences these
@@ -170,12 +251,20 @@ struct VideoPlayer::Impl
             avcodec_free_context(&CodecCtx);
         if (FormatCtx)
             avformat_close_input(&FormatCtx);
+        if (PackedIo)
+        {
+            // The context's buffer can be one that FFmpeg put in place of the first.
+            av_freep(&PackedIo->buffer);
+            avio_context_free(&PackedIo);
+        }
+        PackedInput.reset();
 
         VideoStreamIndex = kNoStream;
         Width  = 0;
         Height = 0;
         Duration = 0.0f;
         FrameDuration = 0.0;
+        PictureEnd = 0.0;
         StreamTimeBase = 0.0;
         FrameBytes = 0;
         Loaded = false;
@@ -302,6 +391,16 @@ struct VideoPlayer::Impl
                   dstData, dstLinesize);
     }
 
+    // True when the frame at `pts` ends at or before the anchor. The anchor is held half a frame before the picture's
+    // end, so a seek to the end keeps the last frame.
+    bool IsOverBeforeAnchorLocked(double pts) const
+    {
+        double wanted = AnchorPts;
+        if (PictureEnd > 0.0)
+            wanted = (std::min)(wanted, PictureEnd - FrameDuration / 2.0);
+        return pts + FrameDuration <= wanted + kTimestampSlackSeconds;
+    }
+
     void PublishLocked()
     {
         DecodeBuffer.swap(ReadyBuffer);
@@ -346,7 +445,10 @@ struct VideoPlayer::Impl
                 if (SeekRequested)
                     continue;
 
-                if (status == DecodeStatus::Error)
+                // A packed clip whose source failed ends here, also when the failed read reads as the end of the
+                // stream: a looping clip would stop at the same read again. The source logged the one line.
+                if (status == DecodeStatus::Error ||
+                    (status == DecodeStatus::EndOfStream && PackedInput && PackedInput->Source->Failed()))
                 {
                     Playing = false;
                     Ended = true;
@@ -376,10 +478,9 @@ struct VideoPlayer::Impl
                     continue;
                 }
 
-                // Pre-roll from a keyframe seek: these frames precede the point the
-                // caller asked for and are never shown, so they never pay for a
-                // colour conversion.
-                if (pts < AnchorPts - FrameDuration)
+                // Pre-roll from a keyframe seek: a frame that is over at the asked time is not shown, and so pays for
+                // no colour conversion. On a frame's own time the frame before would publish at once under it.
+                if (IsOverBeforeAnchorLocked(pts))
                     continue;
 
                 lock.unlock();
@@ -423,8 +524,21 @@ bool VideoPlayer::Load(const std::string& path)
 {
     m_Impl->Unload();
 
+    // The mounted content is asked first: a clip in the packed file is read through a custom input.
+    if (std::shared_ptr<PackedClipSource> source = PackedClipSource::OpenIfPacked(path))
+    {
+        if (source->Size() < 0 || !m_Impl->OpenPackedInput(std::move(source)))
+        {
+            m_Impl->Unload();
+            return false;
+        }
+    }
+    // The name of a packed clip helps the format probe by its extension.
     if (avformat_open_input(&m_Impl->FormatCtx, path.c_str(), nullptr, nullptr) < 0)
+    {
+        m_Impl->Unload();
         return false;
+    }
 
     if (avformat_find_stream_info(m_Impl->FormatCtx, nullptr) < 0)
     {
@@ -494,6 +608,13 @@ bool VideoPlayer::Load(const std::string& path)
                                 static_cast<double>(avgFrameRate.num);
     else
         m_Impl->FrameDuration = 1.0 / kFallbackFrameRate;
+
+    m_Impl->PictureEnd = static_cast<double>(m_Impl->Duration);
+    if (videoStream->duration > 0)
+    {
+        const int64_t start = videoStream->start_time != AV_NOPTS_VALUE ? videoStream->start_time : 0;
+        m_Impl->PictureEnd = static_cast<double>(start + videoStream->duration) * m_Impl->StreamTimeBase;
+    }
 
     m_Impl->DecodeFrame = av_frame_alloc();
     if (!m_Impl->DecodeFrame)

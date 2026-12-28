@@ -293,7 +293,7 @@ std::optional<SceneReflectionProbeEnvironmentDesc> SelectInsideTheBlendZone(Rend
 
 } // namespace
 
-// The review's blocker scene: two rooms, one box probe each, camera inside room 1.
+// Two rooms, one box probe each, camera inside room 1.
 // Room 2's probe rejects the camera every frame — a routine outcome, not a defect —
 // and room 1's probe is selected. Nothing may be logged, on any frame.
 TEST(ReflectionProbeSystem, MultiProbeSceneWithAnAcceptedProbe_NeverWarns)

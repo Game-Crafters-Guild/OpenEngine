@@ -258,8 +258,8 @@ public:
     /// Changes at each register, purge and retire call, so that a caller knows when to check its names again.
     uint64 GetVersion() const { return m_Version; }
 
-    /// Module load abort: undoes what the load {moduleId, generation} registered, before its code is
-    /// unmapped. An entry it replaced gets the replaced registration back; an entry it added is removed.
+    /// Module purge: undoes what the load {moduleId, generation} registered, for an aborted load or a module that
+    /// leaves. An entry it replaced gets the replaced registration back; an entry it added is removed.
     void PurgeModuleRegistrations(std::string_view moduleId, uint64 generation);
     /// Module reload: removes the entries that an older generation of `moduleId` registered and
     /// `currentGeneration` did not register again, before the older code is unmapped. Logs one warning that

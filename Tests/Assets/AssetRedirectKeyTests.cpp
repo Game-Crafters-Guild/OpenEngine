@@ -10,6 +10,7 @@
 #include "Assets/ExpectedAssetWrite.h"
 #include "Assets/ParserRegistry.h"
 #include "FileSystem/FileReadQueue.h"
+#include "HangGuard.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Memory/AllocationCountScope.h"
 #include "Memory/Testing/EngineAllocationsCounted.h"
@@ -37,7 +38,7 @@ namespace
 {
 
 // The longest wait for one load. A load that does not end in this time fails the test.
-constexpr auto kLoadTimeout = std::chrono::seconds(10);
+constexpr auto kLoadTimeout = GameEngine::Tests::kHangGuard;
 
 // A file watch subscription at this priority runs after the AssetManager's (priority 0) has handled a notice.
 constexpr int kAfterTheAssetManager = -1;
@@ -54,7 +55,7 @@ class CountingBinaryParser final : public AssetParser
     AssetParseResult Parse(const AssetMetadata& metadata, AssetManager& assetManager) override
     {
         Decodes.fetch_add(1, std::memory_order_acq_rel);
-        if (metadata.Path.filename().string().rfind("fail", 0) == 0)
+        if (metadata.Path.OnDisk().filename().string().rfind("fail", 0) == 0)
             return AssetParseResult(false, "the test's file does not decode");
         return m_Inner.Parse(metadata, assetManager);
     }
@@ -494,7 +495,7 @@ TEST_F(AssetRedirectKeyTest, AnAssetAskedByAnIdRedirectedInAMountedStoreLoadsOnc
     Registry().WaitForStartupScan("mount");
     ASSERT_TRUE(Registry().RegisterAsset(mountRoot / "count_m.bin", "mount"));
     ASSERT_EQ(Registry().GetAssetGUID(mountRoot / "count_m.bin"), recordGuid) << "the mount took another GUID";
-    ASSERT_EQ(Registry().ResolveGuid(recordGuid), recordGuid) << "the project store holds a redirect";
+    ASSERT_EQ(Registry().ResolveGuid(recordGuid), newGuid) << "the redirect of the mount is not followed";
 
     const SharedPtr<Asset> first = Load(newGuid);
     ASSERT_NE(first, nullptr);

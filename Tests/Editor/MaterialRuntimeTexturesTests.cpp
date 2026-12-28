@@ -14,6 +14,7 @@
 #include "AssetCore/GUID.h"
 #include "Engine/Rendering/Material.h"
 #include "Rendering/Materials/MaterialDocument.h"
+#include "Rendering/Materials/Shader/ShaderComposer.h"
 
 #include <array>
 #include <string>
@@ -31,13 +32,14 @@ namespace RuntimeTextures = GameEngine::Editor::MaterialRuntimeTextures;
 Material MakeStandardSurfaceMaterial()
 {
     Material material = Material::TestFactory::Create(GUID::Generate(), "StandardSurfaceProbe", 64);
-    material.SetTextureSlotMap({{"albedoMap", 0},
-                                {"normalMap", 1},
-                                {"metallicRoughnessMap", 2},
-                                {"emissiveMap", 3},
-                                {"aoMap", 4},
-                                {"coatNormalMap", 5},
-                                {"heightMap", 6}});
+    material.SetTextureSlotMap({.DeclaredSlots = {{"albedoMap", 0},
+                                                  {"normalMap", 1},
+                                                  {"metallicRoughnessMap", 2},
+                                                  {"emissiveMap", 3},
+                                                  {"aoMap", 4},
+                                                  {"coatNormalMap", 5},
+                                                  {"heightMap", 6}},
+                                .LinearDataSlots = uint8_t((1u << 1) | (1u << 2) | (1u << 4) | (1u << 5) | (1u << 6))});
     return material;
 }
 

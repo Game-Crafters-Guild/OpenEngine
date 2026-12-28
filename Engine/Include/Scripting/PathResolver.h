@@ -16,6 +16,9 @@ inline constexpr std::string_view kScriptsAssemblyFileName = "GameEngine.Scripts
 /// NuGet packages. The scripts' dependency context loads it; the export ships it.
 inline constexpr std::string_view kScriptDependenciesFolderName = "Dependencies";
 
+/// The script host's trace file. On Windows the host writes it beside the executable each time it starts.
+inline constexpr std::string_view kHostTraceFileName = "coreclrhost-debug.txt";
+
 /// The name of the folder that holds compiled script assemblies.
 inline constexpr std::string_view kScriptAssembliesFolderName = "ScriptAssemblies";
 
@@ -44,12 +47,21 @@ inline constexpr std::string_view kScriptBindingsAssemblyFileName = "GameEngine.
 /// The hand-written engine ABI that every script assembly compiles against.
 inline constexpr std::string_view kScriptingAbiAssemblyFileName = "GameEngine.Scripting.ABI.dll";
 
+/// The source generator that writes a part of every script assembly, from the engine's managed directory.
+inline constexpr std::string_view kScriptSourceGeneratorFile = "SourceGenerators/EntitySystemGenerator.dll";
+
 /**
- * @brief True when `assembly` was written before kScriptingAbiAssemblyFileName in
- *        `engineManagedDirectory`: it was compiled against an older script API and can fail
- *        to load. False when either file is missing.
+ * @brief True when `assembly` was written before kScriptingAbiAssemblyFileName in `engineManagedDirectory`, so
+ *        it can fail to load. A missing file is not newer.
  */
-bool IsOlderThanScriptingAbi(const std::filesystem::path& assembly, const std::filesystem::path& engineManagedDirectory);
+bool IsOfOlderScriptApi(const std::filesystem::path& assembly, const std::filesystem::path& engineManagedDirectory);
+
+/**
+ * @brief True when `assembly`, one with a part from the generator, was written before kScriptingAbiAssemblyFileName or
+ *        kScriptSourceGeneratorFile in `engineManagedDirectory`: an older engine compiled it, so it
+ *        can fail to load or miss what the generator writes now. A missing file is not newer.
+ */
+bool IsBuiltByOlderEngine(const std::filesystem::path& assembly, const std::filesystem::path& engineManagedDirectory);
 
 /// The assemblies scripts compile against, by file name: the generated bindings and the
 /// hand-written engine ABI surfaces, the editor's own (GameEngine.Editor.Scripting.ABI.dll)

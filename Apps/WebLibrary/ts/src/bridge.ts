@@ -116,6 +116,14 @@ export class Bridge {
         return { center: read(0), half: read(3) };
     }
 
+    /** The clip time in seconds that the animated model plays now. */
+    animationTime(entity: EntityId): number {
+        const ptr = this.scratch(4);
+        this.check(this.abi.ge_animation_time(entity, ptr), 'entity.animation.time');
+        const heap = this.m_Raw.HEAPU8;
+        return new DataView(heap.buffer, heap.byteOffset + ptr, 4).getFloat32(0, true);
+    }
+
     /** The ids of the entity's direct children. */
     entityChildren(entity: EntityId): EntityId[] {
         let capacity = 16;

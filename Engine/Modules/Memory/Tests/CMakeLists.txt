@@ -17,6 +17,7 @@ add_executable(MemoryTests
     FrameMemoryTests.cpp
     ObjectPoolTests.cpp
     ObjectPoolUseTests.cpp
+    ProcessLifetimeNameTests.cpp
     RangeAllocatorTests.cpp
     ScopedAllocationFaultTests.cpp
     ScopedAllocationRecordTests.cpp
@@ -25,6 +26,13 @@ add_executable(MemoryTests
 )
 target_compile_features(MemoryTests PRIVATE cxx_std_20)
 target_link_libraries(MemoryTests PRIVATE Memory JobSystem Logger GTest::gtest GTest::gtest_main)
+if(APPLE)
+    # Unhooked external shared library modeling a GPU driver or third-party dylib on macOS.
+    add_library(MemoryExternalAllocProbe SHARED AllocationCounterExternalProbe.cpp)
+    target_compile_features(MemoryExternalAllocProbe PRIVATE cxx_std_20)
+    target_link_libraries(MemoryTests PRIVATE MemoryExternalAllocProbe)
+    target_sources(MemoryTests PRIVATE AllocationCounterCallerImageTests.cpp)
+endif()
 ge_set_output_tests(MemoryTests)
 ge_stage_runtime_dependencies(MemoryTests)
 add_test(NAME MemoryTests COMMAND $<TARGET_FILE:MemoryTests>)

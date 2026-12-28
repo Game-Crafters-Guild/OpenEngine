@@ -15,8 +15,8 @@
 #include "Core/Engine.h"
 #include "FileSystem/FileSystem.h"
 #include "Image/Decode.h"
+#include "Image/ImageHeader.h"
 #include "Logger/Logger.h"
-#include "Platform/Process.h"
 #include "Types/FunctionRef.h"
 #include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
@@ -29,8 +29,8 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -48,6 +48,27 @@ TextureColorSpace GuessTextureColorSpace(const std::string& extensionLower)
         extensionLower == ".svg")
         return TextureColorSpace::SRGB;
     return TextureColorSpace::Linear;
+}
+
+std::string_view FindUnsupportedTextureExtensionFormat(std::string_view extension)
+{
+    if (EqualsIgnoreCase(extension, ".dds"))
+        return "DDS";
+    return {};
+}
+
+std::string FormatUnsupportedTextureMessage(std::string_view assetName,
+                                            const std::filesystem::path& assetPath,
+                                            std::string_view formatName)
+{
+    const std::string displayName =
+        assetName.empty() ? PathToUtf8(assetPath.stem()) : std::string(assetName);
+    std::string message = "Texture '";
+    message += displayName;
+    message += "' is ";
+    message += formatName;
+    message += ", which the engine does not decode; convert it to .png, .jpg, .tga, .bmp, .hdr, or .ktx2";
+    return message;
 }
 
 bool ParseTextureColorSpaceMeta(const std::string& value, TextureColorSpace& out)
@@ -93,8 +114,6 @@ bool ParseTextureSwizzleMeta(const std::string& value, char out[4])
 
 TextureBytesDecoder TextureBytesDecoderFor(const String& extensionLower)
 {
-    if (extensionLower == ".dds")
-        return TextureBytesDecoder::Dds;
     if (extensionLower == ".ktx" || extensionLower == ".ktx2")
         return TextureBytesDecoder::Ktx;
     if (extensionLower == ".svg")
@@ -104,6 +123,16 @@ TextureBytesDecoder TextureBytesDecoderFor(const String& extensionLower)
 
 namespace
 {
+    bool LogUnsupportedDdsBytes(std::span<const uint8> data,
+                                std::string_view assetName,
+                                const std::filesystem::path& assetPath)
+    {
+        if (Image::ReadImageFileFormat(data) != Image::ImageFileFormat::Dds)
+            return false;
+        Logger::Log::Error("{}", FormatUnsupportedTextureMessage(assetName, assetPath, "DDS"));
+        return true;
+    }
+
     const char* NineSliceFillToToken(NineSliceFill f)
     {
         switch (f)
@@ -219,7 +248,7 @@ bool TextureAsset::Load() {
     }
 
     SetState(AssetState::Loading);
-    Logger::Log::Debug("Loading texture: {}", GetPath().string());
+    Logger::Log::Debug("Loading texture: {}", PathToNativeUtf8(GetPath()));
     // A synchronous load reads its own inputs; one nested in a decode must not take the
     // decode's (ScopedAssetDecodeInputFiles).
     const ScopedAssetDecodeInputFiles readsTheDisk(nullptr);
@@ -231,24 +260,28 @@ bool TextureAsset::Load() {
     }
 
     if (!Exists()) {
-        Logger::Log::Error("Texture file does not exist: {}", GetPath().string());
+        Logger::Log::Error("Texture file does not exist: {}", PathToNativeUtf8(GetPath()));
         SetState(AssetState::Failed);
         return false;
     }
 
     const String extension = ToLowerAscii(GetExtension());
+    if (const std::string_view unsupportedTexture = FindUnsupportedTextureExtensionFormat(extension);
+        !unsupportedTexture.empty())
+    {
+        Logger::Log::Error("{}", FormatUnsupportedTextureMessage(GetName(), GetPath(), unsupportedTexture));
+        SetState(AssetState::Failed);
+        return false;
+    }
 
     bool success = false;
-    if (extension == ".dds") {
-        success = LoadDDS();
-    }
 #if defined(GE_HAVE_KTX)
-    else if (extension == ".ktx" || extension == ".ktx2") {
+    if (extension == ".ktx" || extension == ".ktx2") {
         success = LoadWithKTX();
     }
 #else
-    else if (extension == ".ktx" || extension == ".ktx2") {
-        Logger::Log::Error("KTX texture support not available at build time for '{}'", GetPath().string());
+    if (extension == ".ktx" || extension == ".ktx2") {
+        Logger::Log::Error("KTX texture support not available at build time for '{}'", PathToNativeUtf8(GetPath()));
         success = false;
     }
 #endif
@@ -257,7 +290,7 @@ bool TextureAsset::Load() {
         std::string svgText;
         if (!ReadFileTextShared(GetPath(), svgText))
         {
-            Logger::Log::Error("TextureAsset: failed to open SVG file '{}'", GetPath().string());
+            Logger::Log::Error("TextureAsset: failed to open SVG file '{}'", PathToNativeUtf8(GetPath()));
             success = false;
         }
         else
@@ -274,7 +307,7 @@ bool TextureAsset::Load() {
         Logger::Log::Debug("Loaded texture: {}x{} {} channels", m_Width, m_Height, m_Channels);
     } else {
         SetState(AssetState::Failed);
-        Logger::Log::Error("Failed to load texture: {}", GetPath().string());
+        Logger::Log::Error("Failed to load texture: {}", PathToNativeUtf8(GetPath()));
     }
 
     return success;
@@ -303,12 +336,16 @@ bool TextureAsset::LoadFromData(std::span<const uint8> data) {
     }
 
     const String extension = ToLowerAscii(GetExtension());
+    if (const std::string_view unsupportedTexture = FindUnsupportedTextureExtensionFormat(extension);
+        !unsupportedTexture.empty())
+    {
+        Logger::Log::Error("{}", FormatUnsupportedTextureMessage(GetName(), GetPath(), unsupportedTexture));
+        SetState(AssetState::Failed);
+        return false;
+    }
 
     bool success = false;
     switch (TextureBytesDecoderFor(extension)) {
-    case TextureBytesDecoder::Dds:
-        success = LoadDDSFromData(data);
-        break;
     case TextureBytesDecoder::Ktx:
 #if defined(GE_HAVE_KTX)
         success = LoadWithKTXFromData(data);
@@ -322,7 +359,7 @@ bool TextureAsset::LoadFromData(std::span<const uint8> data) {
         break;
     }
     case TextureBytesDecoder::Source:
-        success = DecodeSourceBytes(data);
+        success = DecodeSourceBytes(data, Image::DecodeChannels::FromFile);
         break;
     }
 
@@ -438,6 +475,11 @@ bool TextureAsset::DecodeBlockPayloadForCpuReaders()
     return true;
 }
 
+size_t TextureAsset::GetMemoryUsage() const {
+    const size_t own = m_PixelData ? static_cast<size_t>(m_DataSize) : 0;
+    return own + (m_NormalVarianceCompanion ? m_NormalVarianceCompanion->GetMemoryUsage() : 0);
+}
+
 void TextureAsset::Unload() {
     m_PixelData.reset();
     m_NormalVarianceCompanion.reset();
@@ -450,6 +492,7 @@ void TextureAsset::Unload() {
     m_DataSize = 0;
     m_HasMipmaps = false;
     m_SwizzleBaked = false;
+    m_CookArtifactName.clear();
     m_MipmapLevels = 1;
     m_MipChain.clear();
     {
@@ -480,6 +523,7 @@ bool TextureAsset::AdoptReloadedPayload(Asset& staged) {
     std::swap(m_DataSize, other->m_DataSize);
     std::swap(m_HasMipmaps, other->m_HasMipmaps);
     std::swap(m_SwizzleBaked, other->m_SwizzleBaked);
+    std::swap(m_CookArtifactName, other->m_CookArtifactName);
     std::swap(m_MipmapLevels, other->m_MipmapLevels);
     std::swap(m_MipChain, other->m_MipChain);
     std::swap(m_NormalVarianceCompanion, other->m_NormalVarianceCompanion);
@@ -508,30 +552,18 @@ void TextureAsset::SetWrap(TextureWrap wrapS, TextureWrap wrapT) {
 
 namespace
 {
-    // Writes to a unique temp file (PID and sequence), then publishes it. The next successful
-    // cook of the same asset and output removes orphaned temp files.
+    // Writes through a temporary sibling file (ReplaceFileContents), also past the 260 characters of a
+    // plain Windows path. The next successful cook of the same asset and output removes orphaned temp files.
     bool WriteCookArtifact(const std::filesystem::path& file, const std::vector<uint8>& bytes)
     {
-        static std::atomic<uint32> s_TmpSequence{0};
         std::error_code ec;
-        std::filesystem::create_directories(file.parent_path(), ec);
-        std::filesystem::path tmp = file;
-        tmp += ".tmp." + std::to_string(Platform::GetCurrentProcessId()) + "." +
-               std::to_string(s_TmpSequence.fetch_add(1, std::memory_order_relaxed));
-        {
-            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-            if (!out.is_open())
-                return false;
-            out.write(reinterpret_cast<const char*>(bytes.data()),
-                      static_cast<std::streamsize>(bytes.size()));
-            if (!out.good())
-                return false;
-        }
-        if (FileSystem::PublishFile(tmp, file))
+        std::filesystem::create_directories(FileSystem::ExtendedLengthPath(file.parent_path()), ec);
+        if (FileSystem::ReplaceFileContents(file, {reinterpret_cast<const char*>(bytes.data()), bytes.size()}))
             return true;
         // Cooks are deterministic, so a file another writer already published
         // under this content-derived name holds the same bytes.
-        return std::filesystem::exists(file);
+        std::filesystem::path extended;
+        return std::filesystem::exists(FileSystem::SystemPathOf(file, extended), ec);
     }
 }
 
@@ -562,9 +594,111 @@ bool SettingsCallForVarianceCompanion(const TextureMetaLookup& meta, const GUID&
            HasNormalVarianceCompanion(inputs, TextureCookOutput::BC5);
 }
 
+namespace
+{
+#if defined(GE_HAVE_KTX)
+    // The output a cook of `inputs` encodes on this device. BC viability mirrors the KTX2 transcode
+    // target: TextureService publishes BC7 exactly when the device reported textureCompressionBC.
+    TextureCookOutput DeviceTextureCookOutput(const TextureCookInputs& inputs, const String& extensionLower)
+    {
+        const bool deviceSupportsBC = TextureAsset::GetGpuTranscodeTarget() == TextureGpuTranscodeTarget::BC7;
+        return ResolveTextureCookOutput(inputs.Settings, extensionLower == ".hdr", deviceSupportsBC,
+                                        /*encoderAvailable=*/true);
+    }
+
+    // Adds the artifact of the cook of `plan.Inputs` to `output`, a file of `directory`, after the plan's others.
+    void AddCookArtifact(TextureCookPlan& plan, const std::filesystem::path& directory, const GUID& artifactGuid,
+                         uint64 contentHash, TextureCookOutput output)
+    {
+        plan.Artifacts.push_back(MakeTextureCookArtifact(
+            directory / TextureCookArtifactName(artifactGuid, contentHash, plan.Inputs, output), plan.Inputs, output));
+    }
+#endif
+
+    // The artifacts of a cooking load under `plan.Inputs`: named for `artifactGuid` and kept in the
+    // derived cache of `owner`'s source (a texture's own, or the model's that embeds it).
+    TextureCookResolution PlanTextureCookArtifacts(const AssetRegistry& registry, const GUID& owner,
+                                                   const GUID& artifactGuid, const String& extensionLower,
+                                                   [[maybe_unused]] FunctionRef<std::optional<uint64>()> sourceHash,
+                                                   TextureCookPlan& plan)
+    {
+        // Kill switch (GE_TEXTURE_COOK_DISABLE=1): raw decode, no cook, no cache
+        // I/O — the ops escape hatch and the A/B baseline. Not an exact pre-branch
+        // frame: the shader Z-reconstruct stays active (see IsTextureCookDisabled).
+        if (IsTextureCookDisabled())
+            return TextureCookResolution::RawDecode;
+#if defined(GE_HAVE_KTX)
+        const std::optional<std::filesystem::path> cacheRoot = registry.TryGetCacheRoot(owner);
+        if (!cacheRoot)
+            return TextureCookResolution::NoCacheRoot;
+
+        const TextureCookOutput output = DeviceTextureCookOutput(plan.Inputs, extensionLower);
+
+        // A cook that neither compresses, mips, nor bakes a swizzle would be
+        // byte-equivalent to the raw decode — skip the cache churn.
+        if (!NeedsTextureCook(plan.Inputs, output))
+            return TextureCookResolution::RawDecode;
+
+        // A package's textures load through their packaged payload (LoadPackagedTexture);
+        // one that needs a cook here carries none, so it raw-decodes and never runs an
+        // encoder on the player's machine.
+        if (!registry.GetDerivedArtifactPolicy(owner).CooksOnMiss)
+            return TextureCookResolution::PackagedWithoutPayload;
+
+        const std::optional<uint64> sourceContentHash = sourceHash();
+        if (!sourceContentHash)
+            return TextureCookResolution::SourceUnreadable;
+        const uint64 srcHash = *sourceContentHash;
+        const std::filesystem::path cacheDir = *cacheRoot / AssetDatabase::kTextureCacheDirectoryName;
+        AddCookArtifact(plan, cacheDir, artifactGuid, srcHash, output);
+        plan.MissOutput = output;
+        plan.CooksOnMiss = true;
+
+        // A development build with no BC encoder linked can still adopt the
+        // uncompressed artifact. Artifact reads themselves never require an encoder.
+        if (output != TextureCookOutput::Uncompressed && !IsTextureCookEncoderAvailable())
+        {
+            plan.MissOutput = TextureCookOutput::Uncompressed;
+            plan.CooksOnMiss = NeedsTextureCook(plan.Inputs, TextureCookOutput::Uncompressed);
+            if (plan.CooksOnMiss)
+                AddCookArtifact(plan, cacheDir, artifactGuid, srcHash, TextureCookOutput::Uncompressed);
+        }
+        return TextureCookResolution::Cook;
+#else
+        return TextureCookResolution::RawDecode;
+#endif
+    }
+
+} // namespace
+
+TextureCookResolution ResolveEmbeddedTextureCookPlan(const AssetRegistry& registry, const GUID& artifactGuid,
+                                                     const String& extensionLower, const GUID& modelGuid,
+                                                     uint64 contentHash, const TextureCookInputs& inputs,
+                                                     TextureCookPlan& plan)
+{
+    plan.Inputs = inputs;
+    const TextureCookResolution resolution = PlanTextureCookArtifacts(
+        registry, modelGuid, artifactGuid, extensionLower, [contentHash] { return std::optional(contentHash); }, plan);
+#if defined(GE_HAVE_KTX)
+    if (resolution == TextureCookResolution::PackagedWithoutPayload)
+    {
+        const TextureCookOutput output = DeviceTextureCookOutput(inputs, extensionLower);
+        const std::filesystem::path payloads =
+            *registry.TryGetCacheRoot(modelGuid) / AssetDatabase::kTextureCacheDirectoryName;
+        AddCookArtifact(plan, payloads, artifactGuid, contentHash, output);
+        // An export by a build with no BC encoder ships the uncompressed form.
+        if (output != TextureCookOutput::Uncompressed && NeedsTextureCook(inputs, TextureCookOutput::Uncompressed))
+            AddCookArtifact(plan, payloads, artifactGuid, contentHash, TextureCookOutput::Uncompressed);
+        plan.MissOutput = output;
+        return TextureCookResolution::Cook;
+    }
+#endif
+    return resolution;
+}
+
 TextureCookResolution ResolveTextureCookPlan(const TextureMetaLookup& meta, const GUID& guid,
                                              const String& extensionLower,
-                                             [[maybe_unused]] FunctionRef<std::optional<uint64>()> sourceHash,
+                                             FunctionRef<std::optional<uint64>()> sourceHash,
                                              TextureCookPlan& plan)
 {
     const AssetRegistry& registry = meta.Registry;
@@ -580,58 +714,7 @@ TextureCookResolution ResolveTextureCookPlan(const TextureMetaLookup& meta, cons
             return meta.Read(assetPath, key, value);
         }, plan.Inputs, plan.CoverageError))
         return TextureCookResolution::InvalidCoverage;
-    // Kill switch (GE_TEXTURE_COOK_DISABLE=1): raw decode, no cook, no cache
-    // I/O — the ops escape hatch and the A/B baseline. Not an exact pre-branch
-    // frame: the shader Z-reconstruct stays active (see IsTextureCookDisabled).
-    if (IsTextureCookDisabled())
-        return TextureCookResolution::RawDecode;
-#if defined(GE_HAVE_KTX)
-    const std::optional<std::filesystem::path> cacheRoot = registry.TryGetCacheRoot(guid);
-    if (!cacheRoot)
-        return TextureCookResolution::NoCacheRoot;
-
-    // BC viability mirrors the KTX2 transcode target: TextureService publishes
-    // BC7 exactly when the device reported textureCompressionBC.
-    const bool deviceSupportsBC = TextureAsset::GetGpuTranscodeTarget() == TextureGpuTranscodeTarget::BC7;
-    const TextureCookOutput output = ResolveTextureCookOutput(
-        plan.Inputs.Settings, extensionLower == ".hdr", deviceSupportsBC, /*encoderAvailable=*/true);
-
-    // A cook that neither compresses, mips, nor bakes a swizzle would be
-    // byte-equivalent to the raw decode — skip the cache churn.
-    if (!NeedsTextureCook(plan.Inputs, output))
-        return TextureCookResolution::RawDecode;
-
-    // A package's textures load through their packaged payload (LoadPackagedTexture);
-    // one that needs a cook here carries none, so it raw-decodes and never runs an
-    // encoder on the player's machine.
-    if (!registry.GetDerivedArtifactPolicy(guid).CooksOnMiss)
-        return TextureCookResolution::PackagedWithoutPayload;
-
-    const std::optional<uint64> sourceContentHash = sourceHash();
-    if (!sourceContentHash)
-        return TextureCookResolution::SourceUnreadable;
-    const uint64 srcHash = *sourceContentHash;
-    const std::filesystem::path cacheDir = *cacheRoot / AssetDatabase::kTextureCacheDirectoryName;
-    plan.Artifacts.push_back(MakeTextureCookArtifact(
-        cacheDir / TextureCookArtifactName(guid, srcHash, plan.Inputs, output), plan.Inputs, output));
-    plan.MissOutput = output;
-    plan.CooksOnMiss = true;
-
-    // A development build with no BC encoder linked can still adopt the
-    // uncompressed artifact. Artifact reads themselves never require an encoder.
-    if (output != TextureCookOutput::Uncompressed && !IsTextureCookEncoderAvailable())
-    {
-        plan.MissOutput = TextureCookOutput::Uncompressed;
-        plan.CooksOnMiss = NeedsTextureCook(plan.Inputs, TextureCookOutput::Uncompressed);
-        if (plan.CooksOnMiss)
-            plan.Artifacts.push_back(MakeTextureCookArtifact(
-                cacheDir / TextureCookArtifactName(guid, srcHash, plan.Inputs, TextureCookOutput::Uncompressed),
-                plan.Inputs, TextureCookOutput::Uncompressed));
-    }
-    return TextureCookResolution::Cook;
-#else
-    return TextureCookResolution::RawDecode;
-#endif
+    return PlanTextureCookArtifacts(registry, guid, guid, extensionLower, sourceHash, plan);
 }
 
 namespace
@@ -691,7 +774,7 @@ std::unique_ptr<TextureAsset> TextureAsset::LoadVarianceCompanion(const std::fil
     if (!companion->LoadWithKTXFromData(*bytes) || companion->GetFormat() != TextureFormat::BC4)
     {
         Logger::Log::Warning("TextureAsset[{}]: normal-variance companion rejected (corrupt): {}",
-                             GetName(), file.generic_string());
+                             GetName(), PathToUtf8(file));
         return nullptr;
     }
     return companion;
@@ -709,6 +792,15 @@ bool TextureAsset::LoadPackagedVarianceCompanion(const AssetRegistry& registry, 
     return false;
 }
 #endif
+
+bool TextureAsset::LoadEmbeddedSource(std::span<const uint8> bytes)
+{
+    SetState(AssetState::Loading);
+    // RGBA: the raw upload would write a gray image's one channel to red only.
+    const bool success = DecodeSourceBytes(bytes, Image::DecodeChannels::Rgba);
+    SetState(success ? AssetState::Loaded : AssetState::Failed);
+    return success;
+}
 
 bool TextureAsset::TryLoadViaCook(std::span<const uint8> sourceBytes, const String& extensionLower,
                                   AlphaCoveragePolicy& coveragePolicy)
@@ -804,7 +896,7 @@ bool TextureAsset::TryLoadViaCook(std::span<const uint8> sourceBytes, const Stri
     std::vector<uint8> companionBytes;
     std::string cookError;
     const auto cancelRequested = CurrentAssetDecodeCancellation();
-    if (!CookTexture(sourceBytes.data(), sourceBytes.size(), GetPath().string(), std::string(extensionLower),
+    if (!CookTexture(sourceBytes.data(), sourceBytes.size(), PathToNativeUtf8(GetPath()), std::string(extensionLower),
                      inputs, output, cookedBytes, cookError,
                      [cancelRequested]() {
                          return cancelRequested && cancelRequested->load(std::memory_order_acquire);
@@ -825,7 +917,7 @@ bool TextureAsset::TryLoadViaCook(std::span<const uint8> sourceBytes, const Stri
                               .count();
     Logger::Log::Info("Texture cook: {} -> {} ({} KB) in {:.0f} ms ({})",
                       GetName(), TextureCookOutputName(output),
-                      cookedBytes.size() / 1024, cookMs, cacheFile.filename().string());
+                      cookedBytes.size() / 1024, cookMs, PathToNativeUtf8(cacheFile.filename()));
 
     // The companion is written first, so a parent artifact on disk always has its companion.
     const std::filesystem::path companionFile =
@@ -844,7 +936,7 @@ bool TextureAsset::TryLoadViaCook(std::span<const uint8> sourceBytes, const Stri
     if ((!companionFile.empty() && !WriteCookArtifact(companionFile, companionBytes)) ||
         !WriteCookArtifact(cacheFile, cookedBytes))
         Logger::Log::Warning("TextureAsset[{}]: failed to write cook cache '{}'",
-                             GetName(), cacheFile.generic_string());
+                             GetName(), PathToUtf8(cacheFile));
     else
         RemoveSupersededTextureCookArtifacts(cacheFile, GetGUID(), output);
 
@@ -857,6 +949,7 @@ bool TextureAsset::TryLoadViaCook(std::span<const uint8> sourceBytes, const Stri
         return false;
     }
     m_SwizzleBaked = swizzleBaked;
+    m_CookArtifactName = PathToUtf8(cacheFile.filename());
     m_NormalVarianceCompanion = std::move(companion);
     return true;
 #else
@@ -886,12 +979,13 @@ bool TextureAsset::AdoptCookArtifact(const std::filesystem::path& artifact,
     if (!LoadWithKTXFromOwnedData(std::move(cooked)))
     {
         Logger::Log::Warning("TextureAsset[{}]: cooked texture rejected (corrupt): {}", GetName(),
-                             artifact.generic_string());
+                             PathToUtf8(artifact));
         m_PixelData.reset();
         m_MipChain.clear();
         return false;
     }
     m_SwizzleBaked = swizzleBaked;
+    m_CookArtifactName = PathToUtf8(artifact.filename());
     m_NormalVarianceCompanion = std::move(companion);
     return true;
 }
@@ -911,7 +1005,7 @@ bool TextureAsset::DecodeSourceFile() {
     // directly — see FileSystem/SharedFileRead.h), then decode from memory.
     ByteBuffer bytes;
     if (!ReadFileBytesShared(GetPath(), bytes) || bytes.Size() == 0) {
-        Logger::Log::Error("Failed to read image file '{}'", GetPath().string());
+        Logger::Log::Error("Failed to read image file '{}'", PathToNativeUtf8(GetPath()));
         return false;
     }
 
@@ -924,9 +1018,10 @@ bool TextureAsset::DecodeSourceFile() {
     // own channels, so a gray source stays R8 and gray + alpha stays RG8.
     if (extension == ".hdr") {
         Image::ImageFloat decoded =
-            Image::DecodeFloat(bytes, GetPath().string(), Image::DecodeChannels::FromFile);
+            Image::DecodeFloat(bytes, PathToNativeUtf8(GetPath()), Image::DecodeChannels::FromFile);
         if (!decoded.Valid) {
-            Logger::Log::Error("TextureAsset: '{}' could not be decoded as an HDR image", GetPath().string());
+            if (!LogUnsupportedDdsBytes(bytes, GetName(), GetPath()))
+                Logger::Log::Error("TextureAsset: '{}' could not be decoded as an HDR image", PathToNativeUtf8(GetPath()));
             return false;
         }
         m_Width = decoded.Width;
@@ -939,9 +1034,10 @@ bool TextureAsset::DecodeSourceFile() {
         std::memcpy(m_PixelData.get(), decoded.Pixels.data(), static_cast<size_t>(m_DataSize));
         return true;
     }
-    Image::Image8 decoded = Image::Decode8(bytes, GetPath().string(), Image::DecodeChannels::FromFile);
+    Image::Image8 decoded = Image::Decode8(bytes, PathToNativeUtf8(GetPath()), Image::DecodeChannels::FromFile);
     if (!decoded.Valid) {
-        Logger::Log::Error("TextureAsset: '{}' could not be decoded as an image", GetPath().string());
+        if (!LogUnsupportedDdsBytes(bytes, GetName(), GetPath()))
+            Logger::Log::Error("TextureAsset: '{}' could not be decoded as an image", PathToNativeUtf8(GetPath()));
         return false;
     }
     m_Width = decoded.Width;
@@ -955,7 +1051,7 @@ bool TextureAsset::DecodeSourceFile() {
     return true;
 }
 
-bool TextureAsset::DecodeSourceBytes(std::span<const uint8> data) {
+bool TextureAsset::DecodeSourceBytes(std::span<const uint8> data, Image::DecodeChannels ldrChannels) {
     AlphaCoveragePolicy coveragePolicy;
     const String extension = ToLowerAscii(GetExtension());
     // No bytes: the AssetIOService read the artifacts of a cook hit and not the source. When they do not
@@ -981,13 +1077,13 @@ bool TextureAsset::DecodeSourceBytes(std::span<const uint8> data) {
     }
     // Worker loads arrive as bytes too: retain HDR range on a missing package
     // bake just as the direct file path does, without an implicit LDR conversion.
-    // Both decodes keep the file's own channels.
     if (extension == ".hdr")
     {
-        Image::ImageFloat decoded = Image::DecodeFloat(data, GetPath().string(), Image::DecodeChannels::FromFile);
+        Image::ImageFloat decoded = Image::DecodeFloat(data, PathToNativeUtf8(GetPath()), Image::DecodeChannels::FromFile);
         if (!decoded.Valid)
         {
-            Logger::Log::Error("TextureAsset: '{}' could not be decoded as an HDR image", GetPath().string());
+            if (!LogUnsupportedDdsBytes(data, GetName(), GetPath()))
+                Logger::Log::Error("TextureAsset: '{}' could not be decoded as an HDR image", PathToNativeUtf8(GetPath()));
             return false;
         }
         m_Width = decoded.Width;
@@ -1000,8 +1096,10 @@ bool TextureAsset::DecodeSourceBytes(std::span<const uint8> data) {
         std::memcpy(m_PixelData.get(), decoded.Pixels.data(), static_cast<size_t>(m_DataSize));
         return true;
     }
-    Image::Image8 decoded = Image::Decode8(data, GetPath().string(), Image::DecodeChannels::FromFile);
+    Image::Image8 decoded = Image::Decode8(data, PathToNativeUtf8(GetPath()), ldrChannels);
     if (!decoded.Valid) {
+        if (LogUnsupportedDdsBytes(data, GetName(), GetPath()))
+            return false;
         if (coveragePolicy == AlphaCoveragePolicy::Enabled)
         {
             Logger::Log::Error("TextureAsset[{}]: alpha coverage requires decoded source pixels; placeholder refused", GetName());
@@ -1049,7 +1147,7 @@ bool TextureAsset::DecodeSourceBytes(std::span<const uint8> data) {
             return true;
         }
 
-        Logger::Log::Error("TextureAsset[{}]: '{}' could not be decoded as an image", GetName(), GetPath().string());
+        Logger::Log::Error("TextureAsset[{}]: '{}' could not be decoded as an image", GetName(), PathToNativeUtf8(GetPath()));
         return false;
     }
     m_Width = decoded.Width;
@@ -1061,18 +1159,6 @@ bool TextureAsset::DecodeSourceBytes(std::span<const uint8> data) {
     m_PixelData = std::make_unique_for_overwrite<uint8[]>(m_DataSize);
     std::memcpy(m_PixelData.get(), decoded.Pixels.data(), static_cast<size_t>(m_DataSize));
     return true;
-}
-
-bool TextureAsset::LoadDDS() {
-    // TODO: Implement DDS loading
-    Logger::Log::Warning("DDS texture loading not yet implemented");
-    return false;
-}
-
-bool TextureAsset::LoadDDSFromData([[maybe_unused]] std::span<const uint8> data) {
-    // TODO: Implement DDS loading from memory
-    Logger::Log::Warning("DDS texture loading from memory not yet implemented");
-    return false;
 }
 
 namespace
@@ -1096,7 +1182,7 @@ bool TextureAsset::LoadWithKTX() {
     // directly — see FileSystem/SharedFileRead.h), then decode from memory.
     ByteBuffer bytes;
     if (!ReadFileBytesShared(GetPath(), bytes)) {
-        Logger::Log::Error("Failed to read KTX file '{}'", GetPath().string());
+        Logger::Log::Error("Failed to read KTX file '{}'", PathToNativeUtf8(GetPath()));
         return false;
     }
     return LoadWithKTXFromData(bytes);
@@ -1115,7 +1201,8 @@ bool TextureAsset::LoadWithKTXFromData(std::span<const uint8> data) {
         KTX_TEXTURE_CREATE_LOAD_IMAGE_DATA_BIT,
         &ktexture);
     if (kerr != KTX_SUCCESS || !ktexture) {
-        Logger::Log::Error("Failed to create ktxTexture2 from memory for '{}': {}", GetName(), ktxErrorString(kerr));
+        if (!LogUnsupportedDdsBytes(data, GetName(), GetPath()))
+            Logger::Log::Error("Failed to create ktxTexture2 from memory for '{}': {}", GetName(), ktxErrorString(kerr));
         return false;
     }
 
@@ -1359,7 +1446,10 @@ bool TextureAsset::LoadFromSvgData(const std::string& svgText, const String& ext
     auto source = std::make_shared<SvgSource>();
     if (!GameEngine::GetSvgSourceSize(svgText, source->Width, source->Height))
     {
-        Logger::Log::Error("TextureAsset: failed to parse SVG for '{}'", GetName());
+        const auto svgBytes =
+            std::span<const uint8>(reinterpret_cast<const uint8*>(svgText.data()), svgText.size());
+        if (!LogUnsupportedDdsBytes(svgBytes, GetName(), GetPath()))
+            Logger::Log::Error("TextureAsset: failed to parse SVG for '{}'", GetName());
         return false;
     }
     source->Text = svgText;

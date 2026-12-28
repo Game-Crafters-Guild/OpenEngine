@@ -32,15 +32,18 @@ layout(set = 0, binding = 7) uniform samplerCube ge_irradianceCube;
 #include "Ocean/ocean_sun_shadow.glsl"
 
 // Light a droplet scatters toward the camera: the sun where the shadow map
-// sees it, plus the water surface's own ambient (procedural sky, replaced by
-// the environment irradiance as the IBL intensity rises).
+// sees it, plus the water surface's own ambient (the environment irradiance, or
+// the procedural sky where no environment source has content).
 vec3 SprayRadiance(vec3 world)
 {
-    float sun = (resourceFlags.w & GE_OCEAN_SPRAY_SUN_SHADOWS) != 0u ? OceanSunVisibility(world) : 1.0;
+    // The view matrix maps the droplet to its view depth (+Z forward), which selects its cascade.
+    float sun = 1.0;
+    if ((resourceFlags.w & GE_OCEAN_SPRAY_SUN_SHADOWS) != 0u)
+        sun = OceanSunVisibility(world, (viewMatrix * vec4(world, 1)).z);
     vec3 ambient = OceanSkyAmbient();
     if ((resourceFlags.w & GE_OCEAN_SPRAY_IBL) != 0u)
         ambient = WaterBlendIblAmbient(ambient, GE_SkyLightIrradiance(GE_SkyLightAt(world), vec3(0.0, 1.0, 0.0), 0.0),
-                                       Env.iblIntensity);
+                                       Env.iblUp.w);
     return lightColor.rgb * sun + ambient;
 }
 float GustNoise(vec3 p)

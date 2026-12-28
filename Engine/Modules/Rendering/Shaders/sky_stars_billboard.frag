@@ -33,10 +33,10 @@ layout(set = 0, binding = 1) uniform SkyUBO
     vec3  moonDirectionWS;    float moonIntensity;
     float moonAngularRadius;
     float skyRotateAroundZenithRadians;
-    float moonUboPad1;
+    float staticExposure;
     float moonUboPad2;
     vec3  sunColor;           float sunIntensity;
-    float timeOfDayHours;     float starsUndoCompensation;
+    float timeOfDayHours;     float autoExposureResolves;
     float viewportAspect;     float tanHalfFovY;
     vec2  viewportResolution; float nightSkyBlend; float skyTimeSeconds;
     vec4  starModel;
@@ -50,7 +50,7 @@ layout(set = 0, binding = 1) uniform SkyUBO
 
 // The stars do not take the exposure compensation curve: the curve darkens a night's sky and ground,
 // and the stars keep the brightness the metered exposure gives them, so they stand on the darker sky.
-// starsUndoCompensation is 1 while the view's Auto exposure runs its resolve (the state is current).
+// autoExposureResolves is 1 while the view's Auto exposure runs its resolve (the state is current).
 #define GE_EXPOSURE_COMPENSATION_BINDING 6
 #include "Includes/exposure_compensation.glsl"
 
@@ -85,7 +85,7 @@ void main()
     {
         radiance = GE_StarRadianceAt(vPixelOffset, star);
     }
-    float undo = uSky.starsUndoCompensation > 0.5 ? GE_ExposureCompensationUndo() : 1.0;
+    float undo = uSky.autoExposureResolves > 0.5 ? GE_ExposureCompensationUndo() : 1.0;
     vec3 stored = radiance * exp2(uSky.exposureEV) * GE_PreExposure() * undo;
     oColor = vec4(stored, 0.0);
 }

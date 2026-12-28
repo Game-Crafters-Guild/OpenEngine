@@ -30,13 +30,14 @@ namespace GameEngine::Scene
 {
 
 // What a template build records beyond the entities it places: every entity it created, in
-// creation order, with the file (an index into `files`) and header line that author it, and every
-// prefab file it read.
+// creation order, with the file (an index into `files`) and header line that author it, every
+// prefab file it read or could not read, and the path of each asset that its lines name and that is not there.
 struct TemplateBuildLog
 {
     std::vector<ECS::EntityHandle> entities;
     std::vector<PrefabTemplate::Origin> origins;
     std::vector<std::filesystem::path> files;
+    std::vector<std::filesystem::path> missingAssetFiles;
 };
 
 // A prefab file read once for one load or save, with the tables its lines resolve against.
@@ -62,12 +63,12 @@ struct PrefabPlacement
     // of a few hundred prefabs.
     FlatMap<std::string, std::unique_ptr<ParsedPrefab>> parsedByPath;
 
+    // Each prefab file whose template cannot be built, by its absolute path, with the reason. A scene places the root
+    // of its instances alone (LostPrefab.h).
+    FlatMap<std::string, SceneIOError> unbuiltPrefabs;
+
     // The prefab files being placed, outermost first: a file already on the chain closes a cycle.
     std::vector<std::filesystem::path> chain;
-
-    // Every hashed scene identity the load assigned, with its path; two paths with one identity
-    // are refused. A path that fits the tag is its own identity and cannot collide.
-    FlatMap<std::string, std::string> pathByHashedTag;
 
     // True: each instance is a clone of a template in `library` (one this placement creates and
     // owns when none is set before the first instance). False: each instance is placed from its
@@ -113,13 +114,16 @@ bool PlaceInstanceSection(PrefabPlacement& placement, const SceneReadContext& ow
                           const SceneDoc::PrefabInstanceSection& section, const std::string& instancePath,
                           PlacedPrefab& out, const LoadFailure& failure);
 
-// `file` as it is spelled on disk, relative to `assetRoot` when the file is inside it. The registry
-// gives paths in lower case; the file on disk has the name that the user wrote.
-std::string PathAsSpelledOnDisk(const std::filesystem::path& file, const std::filesystem::path& assetRoot);
+// `file` for a message: relative to `assetRoot` when the file is inside it, else the whole path.
+std::string PathUnderAssetRoot(const std::filesystem::path& file, const std::filesystem::path& assetRoot);
+
+// Logs each load-report row of `prefab` that `known`, an older generation or null, does not have. It is for a template
+// that comes into a world without a load report.
+void LogRows(const PrefabTemplate& prefab, const PrefabTemplate* known);
 
 // Builds the template of the prefab file at `path` (absolute, lexically normal) into `library`, a
-// new generation when it is resident; `source` is its asset GUID, or null. Null, with `error`
-// naming the file, the line and the fix, when the prefab cannot be placed.
+// new generation when it is resident, and logs its load-report rows; `source` is its asset GUID, or null.
+// Null, with `error` naming the file, the line and the fix, when the prefab cannot be placed.
 const PrefabTemplate* BuildTemplateFromFile(PrefabLibrary& library, const std::filesystem::path& path,
                                             const GUID& source, const SceneLoadOptions& options, std::string& error);
 
@@ -136,22 +140,32 @@ struct PrefabFileToBuild
 std::vector<std::string> BuildTemplatesFromFiles(PrefabLibrary& library, std::span<const PrefabFileToBuild> files,
                                                  const SceneLoadOptions& options);
 
-// Holds in `library`, for `world`, every prefab a PrefabRef field of `entities` (in `world`) names,
-// building the ones that are not resident through `options.Read.AssetResolver` (and, through their own
-// PrefabRef fields, the prefabs they name). A prefab that cannot be read is logged and skipped.
+// Holds in `library`, for `world`, each prefab of `named`, and each one that the PrefabRef fields of a prefab that
+// `world` holds name, at every depth. It builds the ones that are not resident through `options.Read.AssetResolver`. A
+// prefab that cannot be read is awaited, with its error in the log (PrefabLibrary::WaitForPrefab).
+void HoldNamedPrefabs(PrefabLibrary& library, ECS::World& world, const SceneLoadOptions& options,
+                      std::vector<GUID> named);
+
+// HoldNamedPrefabs for the prefabs that the PrefabRef fields of `entities`, in `world`, name.
 void HoldReferencedPrefabs(PrefabLibrary& library, ECS::World& world, const SceneLoadOptions& options,
                            std::span<const ECS::EntityHandle> entities);
 
 // Clones `prefab` into `world` with its root at `at` under `parent`, marked with `source`; the
 // clones are remap.GetTargets(), in template order. Null when the clone fails.
-ECS::EntityHandle SpawnTemplate(ECS::World& world, const PrefabLibrary& library, const PrefabTemplate& prefab,
+ECS::EntityHandle SpawnTemplate(ECS::World& world, PrefabLibrary& library, const PrefabTemplate& prefab,
                                 const GUID& source, const Components::Transform& at, ECS::EntityHandle parent,
                                 ECS::EntityRemap& remap);
 
-// The scene identities `world` uses, so a new instance gets an id no entity has.
+// Gives `world` the path of each missing asset that `source` knows; a path that `world` has stays. A component holds
+// only the GUID, so a world whose lines are written needs the paths. A spawn in a game does not take them.
+void TakeMissingAssetPaths(ECS::World& world, const ECS::World& source);
+
+// The scene identities `world` uses, and the instance id in front of each identity of a part. A part keeps its identity
+// after it leaves its instance, so a new instance with the id of a deleted one would give that identity a second time.
 FastHashSet<std::string, StringHash, std::equal_to<>> CollectSceneIdentities(ECS::World& world);
 
-// Places every [prefab] section of `doc` and applies its override lines.
+// Places every [prefab] section of `doc` and applies its override lines. False when the world has no room for more
+// entities.
 bool PlaceSceneInstances(PrefabPlacement& placement, SceneReadContext& sceneCtx,
                          const std::filesystem::path& sceneFilePath, const SceneDoc& doc, const std::string& idPrefix,
                          Instantiated& out, const LoadFailure& failure);

@@ -413,7 +413,7 @@ TEST_F(AssetErrorHandlingTest, AssetManager_CreateAsset_ThrowingFactory_LogsReas
     ASSERT_TRUE(typeRegistry.RegisterAssetType(AssetTypeRegistration(
         AssetType::Video, {".throwingfactory"},
         [kReason](const AssetMetadata&) -> SharedPtr<Asset> { throw std::runtime_error(kReason); },
-        "Throwing test factory", 1000)));
+        1000)));
 
     AssetMetadata metadata;
     metadata.Guid = GUID::Generate();

@@ -7,6 +7,7 @@
 #include "Platform/SystemFonts.h"
 #include "Rendering/Common/Utils.h"
 #include "Rendering/Text/FontAtlas.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 #include "UI/Controls/Mount.h"
 #include "UI/UiDispatcher.h"
@@ -54,11 +55,11 @@ struct FontStackMatch
 };
 
 // Reads the font file at `path` into `fontBytes`; `debugName` takes the path when the file has bytes.
-void ReadFontFile(const std::string& path, std::vector<uint8_t>& fontBytes, std::string& debugName)
+void ReadFontFile(const std::filesystem::path& path, std::vector<uint8_t>& fontBytes, std::string& debugName)
 {
     fontBytes = Utils::ReadFile(path);
     if (!fontBytes.empty())
-        debugName = path;
+        debugName = PathToUtf8(path);
 }
 
 #if !defined(__APPLE__)
@@ -385,21 +386,17 @@ FontAtlas* UIManager::GetOrRequestFontFamilyInternal(const std::string& family,
         const char* shippedFace = GameEngine::UI::PickShippedFontFile(familyKey, weight, wantItalic);
         if (shippedFace)
         {
-            const std::string stagedFace = (ApplicationPaths::GetInstallAssetsRoot() / "Fonts" / shippedFace).string();
-            ReadFontFile(stagedFace, fontBytes, debugName);
+            ReadFontFile(ApplicationPaths::GetInstallAssetsRoot() / "Fonts" / shippedFace, fontBytes, debugName);
         }
         if (fontBytes.empty())
-        {
-            const std::string stagedFamily =
-                (ApplicationPaths::GetInstallAssetsRoot() / "Fonts" / (family + ".ttf")).string();
-            ReadFontFile(stagedFamily, fontBytes, debugName);
-        }
+            ReadFontFile(ApplicationPaths::GetInstallAssetsRoot() / "Fonts" / PathFromUtf8(family + ".ttf"), fontBytes,
+                         debugName);
 #if !defined(__APPLE__)
         if (fontBytes.empty())
         {
             Platform::SystemFontFile systemFont;
             if (Platform::TryResolveSystemFontFile(family, weight, ToSystemFontStyle(style), systemFont))
-                ReadFontFile(systemFont.path.string(), fontBytes, debugName);
+                ReadFontFile(systemFont.path, fontBytes, debugName);
         }
 #endif
 

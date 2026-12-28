@@ -2,6 +2,7 @@
 
 #include "AbiHandles.h"
 #include "AbiMainThread.h"
+#include "AbiTransform.h"
 #include "Core/Engine.h"
 #include "DllEngineBootstrap.h"
 #include "Logger/Logger.h"
@@ -15,17 +16,17 @@
 #include "ECS/Component/ComponentFieldRegistry.h"
 #include "ECS/Component/ComponentMigration.h"
 #include "ECS/Component/ComponentRegistry.h"
+#include "ECS/Component/OwnedFieldTable.h"
 #include "ECS/ModuleRegistration.h"
 
 #include "Components/Hierarchy.h"
 #include "Components/Name.h"
 #include "Components/Transform.h"
 #include "Components/Rendering/MeshRenderer.h"
+#include "Scene/ComponentLayoutMigration.h"
 #include "Scene/PrefabSpawn.h"
 
-#include "Engine/Rendering/MeshGPURegistry.h"
 #include "Engine/Rendering/PrimitiveGenerator.h"
-#include "Engine/Rendering/RenderServices.h"
 
 #include "AssetCore/AssetTypes.h"
 #include "Mathematics/MatrixOps.h"
@@ -67,44 +68,10 @@ static GE_Result EnsureEngineInitializedForEcsAbi()
     return GameEngine::DllBootstrap::EnsureEngineInitialized();
 }
 
-// True when every value of the pose `at` is finite: the three position doubles and the nine basis floats.
-static bool IsFinitePose(const GE_ECS_Transform& at)
-{
-    if (!std::isfinite(at.positionX) || !std::isfinite(at.positionY) || !std::isfinite(at.positionZ))
-        return false;
-    return std::all_of(std::begin(at.basis), std::end(at.basis), [](float value) { return std::isfinite(value); });
-}
-
-// WarnIfEcsStateNotRedirected used to fire when a DLL's type-id allocator
-// diverged from the host's. With consteval ComponentTypeId hashes (Phase 1b),
-// type IDs are compile-time-constant and cross-DLL-stable by construction,
-// so the warning has no business condition left. The function and its three
-// call sites were removed in the C7e cleanup.
-
 static GameEngine::Components::Name MakeNameFromUtf8(const char* utf8, uint32_t len, std::string_view fallback)
 {
-    using GameEngine::Components::Name;
-    Name n{};
-    std::memset(n.value, 0, sizeof(n.value));
-
-    std::string_view src;
-    if (utf8 != nullptr && len > 0)
-    {
-        src = std::string_view(utf8, static_cast<size_t>(len));
-    }
-    else
-    {
-        src = fallback;
-    }
-
-    if (src.empty())
-        return n;
-
-    const size_t maxCopy = sizeof(n.value) - 1;
-    const size_t toCopy = std::min(maxCopy, src.size());
-    std::memcpy(n.value, src.data(), toCopy);
-    n.value[toCopy] = '\0';
-    return n;
+    const bool given = utf8 != nullptr && len > 0;
+    return GameEngine::Components::MakeName(given ? std::string_view(utf8, len) : fallback);
 }
 
 static bool ResolveParent(GameEngine::ECS::World* w, GE_ECS_Entity parentEntity, const char* function,
@@ -145,19 +112,12 @@ static GameEngine::GUID ResolvePrimitiveMeshGuid(GE_ECS_PrimitiveType primitive)
 }
 
 // Registers a C# component's blob under the managed side's module stamp, so the type counts as owned
-// by a module that reloads (ComponentRegistry::IsOwnedByReloadableModule). The stamp of an enclosing
-// registration bracket is put back after.
+// by a module that reloads (ComponentRegistry::IsOwnedByReloadableModule).
 static GameEngine::ECS::ComponentTypeId RegisterManagedBlobComponent(const std::string& name, std::size_t sizeBytes)
 {
     using namespace GameEngine::ECS;
-    const ModuleRegistrationStamp enclosing = GetActiveRegistrationModule();
-    SetActiveRegistrationModule(kManagedModuleId, 0);
-    const ComponentTypeId id = ComponentRegistry::RegisterBlobComponent(name, sizeBytes);
-    if (enclosing.IsSet())
-        SetActiveRegistrationModule(enclosing.ModuleId, enclosing.Generation);
-    else
-        ClearActiveRegistrationModule();
-    return id;
+    const ActiveRegistrationModuleScope scope(kManagedModuleId, GetManagedLoad());
+    return ComponentRegistry::RegisterBlobComponent(name, sizeBytes);
 }
 
 } // namespace
@@ -273,13 +233,12 @@ GE_API GE_Result GE_CDECL GE_ECSABI_CreatePrimitive(GE_Handle world,
         if (meshGuid.IsNull())
             return GE_Result_InvalidArg;
 
+        using GameEngine::Engine::Renderer::PrimitiveGenerator;
         auto* rs = GameEngine::EngineCore::GetInstance().GetRenderServices();
-        if (!rs)
-            return GE_Result_Fail;
-
-        using MeshGPUKey = GameEngine::Rendering::MeshGPUKey;
-        auto meshHandle = rs->GetMeshGPURegistry().FindHandle(MeshGPUKey{meshGuid, 0u});
-        if (!meshHandle.IsValid())
+        const GameEngine::Components::MeshRenderer mr =
+            PrimitiveGenerator::MakePrimitiveMeshRenderer(rs, meshGuid, PrimitiveGenerator::DefaultMaterialGuid());
+        // A host without render services draws nothing: its shapes have no mesh handle.
+        if (rs && mr.meshGpuHandleId == 0)
             return GE_Result_Fail;
 
         GameEngine::ECS::EntityHandle created = w->CreateEntity();
@@ -319,19 +278,12 @@ GE_API GE_Result GE_CDECL GE_ECSABI_CreatePrimitive(GE_Handle world,
             w->AddComponentImmediate(created, p);
         }
 
-        auto materialGuid = GameEngine::Engine::Renderer::PrimitiveGenerator::DefaultMaterialGuid();
-
-        GameEngine::Components::MeshRenderer mr{};
-        mr.meshGpuHandleId = static_cast<uint64_t>(meshHandle);
-        mr.materialAssetGuid.Set(materialGuid);
-        mr.RenderLayers = GameEngine::Rendering::RenderLayerMask::Default();
         w->AddComponentImmediate(created, mr);
 
         // LocalBounds so the entity is pickable + cullable from day one
         // without per-system fallback rules. Mirrors what
         // BuiltInSceneSchemas + DefaultSceneEntities + HierarchyPanel do.
-        w->AddComponentImmediate(created,
-            GameEngine::Engine::Renderer::PrimitiveGenerator::MakePrimitiveLocalBounds(rs, meshGuid));
+        w->AddComponentImmediate(created, PrimitiveGenerator::MakePrimitiveLocalBounds(rs, meshGuid));
 
         *outEntity = static_cast<GE_ECS_Entity>(created.Bits());
         return GE_Result_Ok;
@@ -553,6 +505,7 @@ GE_API GE_Result GE_CDECL GE_ECSABI_RegisterBlobComponentWithSchema(
             return GE_Result_InvalidArg;
 
         const std::string name(nameUtf8, static_cast<size_t>(nameLen));
+        const ActiveRegistrationModuleScope managed(kManagedModuleId, GetManagedLoad());
 
         // Validate the whole descriptor array up front — a bad schema is rejected whole (no
         // partial tables) and loudly; a silent drop would resurface much later as "component
@@ -563,6 +516,7 @@ GE_API GE_Result GE_CDECL GE_ECSABI_RegisterBlobComponentWithSchema(
         for (uint32_t i = 0; i < fieldCount; ++i)
         {
             const GE_ECS_FieldDesc& d = fields[i];
+            // A script has no Text: the pointer in it is the engine's.
             const bool typeKnown =
                 d.fieldType != 0 && d.fieldType <= static_cast<uint16_t>(FieldTypeId::WorldPosition);
             const uint32_t elem = typeKnown ? FieldElementSize(static_cast<FieldTypeId>(d.fieldType)) : 0;
@@ -615,20 +569,9 @@ GE_API GE_Result GE_CDECL GE_ECSABI_RegisterBlobComponentWithSchema(
                 return GE_Result_Fail;
         }
 
-        // Snapshot the previous field table WITH owned name copies before RegisterOwned replaces
-        // the string pool those names point into. This is the "old layout" side of a reload.
-        std::vector<std::string> oldNames;
-        std::vector<FieldInfo> oldFields;
-        {
-            const std::span<const FieldInfo> oldSpan = ComponentFieldRegistry::Get(id);
-            oldNames.reserve(oldSpan.size()); // exact: views below must never move
-            oldFields.assign(oldSpan.begin(), oldSpan.end());
-            for (FieldInfo& f : oldFields)
-            {
-                oldNames.emplace_back(f.Name);
-                f.Name = oldNames.back();
-            }
-        }
+        // A copy of the previous field table: RegisterOwned replaces the string pool its names point
+        // into. This is the "old layout" side of a reload.
+        GameEngine::ECS::OwnedFieldTable oldTable(id);
 
         ComponentFieldRegistry::RegisterOwned(id, newFields, name);
 
@@ -642,22 +585,23 @@ GE_API GE_Result GE_CDECL GE_ECSABI_RegisterBlobComponentWithSchema(
         // recorded size matches the new stride. Same across-worlds entry as the editor's
         // native-reload migration — every live world holding the component migrates, with
         // the host's primary world always covered explicitly (this TU's statically-linked
-        // ECS has its own live-world registry; see MigrateComponentLayoutAcrossWorlds).
+        // ECS has its own live-world registry; see MigrateComponentLayoutAcrossWorlds), and
+        // that world keeps the values of the fields that leave.
         // A schema attaching to a previously schema-less blob at the SAME size is not a
         // relayout — the bytes already match the described layout; re-packing against an
         // empty old table would zero live instances.
-        const bool sameSizeSchemaAttach = oldFields.empty() && oldSize == sizeBytes;
+        const bool sameSizeSchemaAttach = oldTable.Fields.empty() && oldSize == sizeBytes;
         if (existed && !sameSizeSchemaAttach &&
-            (oldSize != sizeBytes || LayoutsDiffer(oldFields, oldSize, newFields, sizeBytes)))
+            (oldSize != sizeBytes || LayoutsDiffer(oldTable.Fields, oldSize, newFields, sizeBytes)))
         {
             auto& eng = GameEngine::EngineCore::GetInstance();
             if (GameEngine::ECS::World* world = eng.EnsurePrimaryWorld())
             {
-                GameEngine::ECS::World::MigrateComponentLayoutAcrossWorlds(
-                    *world, ComponentLayoutChange{id, std::move(oldFields), oldSize,
+                GameEngine::Scene::MigrateLayoutKeepingValues(
+                    *world, ComponentLayoutChange{id, std::move(oldTable.Fields), oldSize,
                                                   std::move(newFields),
                                                   static_cast<std::size_t>(sizeBytes),
-                                                  std::move(defaults)});
+                                                  std::move(defaults), std::move(oldTable.Structs)});
                 Logger::Log::Info("[ECSABI] migrated blob component '{}' layout: {} -> {} bytes",
                                name, oldSize, sizeBytes);
             }
@@ -964,6 +908,18 @@ GE_API GE_Result GE_CDECL GE_ECSABI_CachedQueryDestroy(GE_Handle query)
             return GE_Result_InvalidArg;
         auto* cq = reinterpret_cast<GameEngine::ECS::CachedQuery*>(static_cast<uintptr_t>(query));
         delete cq;
+        return GE_Result_Ok;
+    }
+    GE_ECSABI_CATCH_ALL_FAIL
+}
+
+GE_API GE_Result GE_CDECL GE_ECSABI_CachedQueryIncludeDisabled(GE_Handle query)
+{
+    try
+    {
+        if (query == 0)
+            return GE_Result_InvalidArg;
+        reinterpret_cast<GameEngine::ECS::CachedQuery*>(static_cast<uintptr_t>(query))->IncludeDisabled();
         return GE_Result_Ok;
     }
     GE_ECSABI_CATCH_ALL_FAIL
@@ -1336,16 +1292,6 @@ GE_API GE_Result GE_CDECL GE_ECSABI_CreateEntityRaw(GE_Handle world, GE_ECS_Enti
 
 static_assert(GE_ECS_ASSET_CATEGORY_PREFAB == static_cast<uint16_t>(GameEngine::AssetType::Prefab),
               "GE_ECS_ASSET_CATEGORY_PREFAB and the generator's kAssetCategoryPrefab name AssetType::Prefab");
-static_assert(std::is_trivially_copyable_v<GameEngine::Components::Transform>,
-              "SpawnPrefab copies GE_ECS_Transform into Components::Transform byte for byte");
-static_assert(sizeof(GE_ECS_Transform) == sizeof(GameEngine::Components::Transform) &&
-                  offsetof(GE_ECS_Transform, positionY) == offsetof(GameEngine::Components::Transform, Position) +
-                                                               offsetof(GameEngine::Mathematics::WorldPosition, Y) &&
-                  offsetof(GE_ECS_Transform, positionZ) == offsetof(GameEngine::Components::Transform, Position) +
-                                                               offsetof(GameEngine::Mathematics::WorldPosition, Z) &&
-                  offsetof(GE_ECS_Transform, basis) == offsetof(GameEngine::Components::Transform, Basis) &&
-                  offsetof(GE_ECS_Transform, padding) == offsetof(GameEngine::Components::Transform, Padding),
-              "GE_ECS_Transform has the layout of Components::Transform");
 
 GE_API GE_Result GE_CDECL GE_ECSABI_SpawnPrefab(GE_Handle world, const uint8_t* prefabGuid, const GE_ECS_Transform* at,
                                                 GE_ECS_Entity parent, GE_ECS_Entity* outRoot)
@@ -1376,15 +1322,13 @@ GE_API GE_Result GE_CDECL GE_ECSABI_SpawnPrefab(GE_Handle world, const uint8_t* 
         if (parent != 0 && !w->IsValid(parentHandle))
             return GameEngine::ScriptingAbi::RefuseDeadParent(kFunction);
 
-        if (!IsFinitePose(*at))
+        if (!GameEngine::ScriptingAbi::IsFinitePose(*at))
             return GameEngine::ScriptingAbi::RefuseScriptWrite(
                 std::string(kFunction) + ": `at` is not a pose: a value of its position or its basis is NaN or "
                                          "infinite. Give it a position, a rotation and a scale within the float range");
-        GameEngine::Components::Transform transform;
-        std::memcpy(&transform, at, sizeof(transform));
-        transform.Padding = 0u;
-        const GameEngine::ECS::EntityHandle root = GameEngine::Scene::SpawnPrefab(
-            *w, GameEngine::ScriptingAbi::GuidFromAbiBytes(prefabGuid), transform, parentHandle);
+        const GameEngine::ECS::EntityHandle root =
+            GameEngine::Scene::SpawnPrefab(*w, GameEngine::ScriptingAbi::GuidFromAbiBytes(prefabGuid),
+                                           GameEngine::ScriptingAbi::TransformFromAbi(*at), parentHandle);
         if (!root.IsValid())
             return GE_Result_NotFound;
         *outRoot = static_cast<GE_ECS_Entity>(root.Bits());
@@ -1664,6 +1608,9 @@ GE_API GE_Result GE_CDECL GE_ECS_GetInterface(uint32_t abiVersion, const void** 
         // v2.5: an instance of a resident prefab, and its removal
         s_Iface.SpawnPrefab = reinterpret_cast<GE_ECSABI_SpawnPrefab_Fn>(&GE_ECSABI_SpawnPrefab);
         s_Iface.DespawnPrefab = reinterpret_cast<GE_ECSABI_DespawnPrefab_Fn>(&GE_ECSABI_DespawnPrefab);
+
+        // v4.2: a query that visits what is switched off too
+        s_Iface.CachedQueryIncludeDisabled = &GE_ECSABI_CachedQueryIncludeDisabled;
 
         *outTable = &s_Iface;
         *outSizeBytes = sizeof(GE_ECS_Interface_v4);

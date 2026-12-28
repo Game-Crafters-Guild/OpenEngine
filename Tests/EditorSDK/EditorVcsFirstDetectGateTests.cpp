@@ -14,6 +14,7 @@
 // EditorVersionControlService.cpp directly — the gate lives in the service.
 
 #include "Editor/Vcs/EditorVcsProviderRegistry.h"
+#include "JobSystem/WorkStealingThreadPool.h"
 #include "VCSIntegration/IVCSIntegration.h"
 #include "VersionControl/EditorVersionControlService.h"
 
@@ -30,7 +31,7 @@ namespace
 class GateFakeIntegration final : public GameEngine::IVCSIntegration
 {
 public:
-    bool Initialize(const std::filesystem::path&, const std::filesystem::path&) override
+    bool Initialize(const std::filesystem::path&, GameEngine::VCSStatusPollHost&, const std::filesystem::path&) override
     {
         return true;
     }
@@ -45,7 +46,10 @@ public:
     bool Remove(const std::filesystem::path&) override { return true; }
     bool Move(const std::filesystem::path&, const std::filesystem::path&) override { return true; }
     bool Commit(const std::string&) override { return true; }
-    bool Update() override { return true; }
+    GameEngine::VCSOperationResult Update(const std::atomic<bool>&) override
+    {
+        return {GameEngine::VCSOperationOutcome::Succeeded, {}};
+    }
     bool Revert(const std::filesystem::path&) override { return true; }
     bool IsIgnored(const std::filesystem::path&) override { return false; }
     void RefreshStatus(const std::filesystem::path&) override {}
@@ -77,7 +81,7 @@ ed::EditorVcsProviderDescriptor MakeGateDescriptor(const std::string& typeId, in
     descriptor.Integration = [&integration]() -> GameEngine::IVCSIntegration& {
         return integration;
     };
-    descriptor.Initialize = [&integration](const std::filesystem::path&, std::function<void()>) {
+    descriptor.Initialize = [&integration](const std::filesystem::path&, GameEngine::VCSStatusPollHost&, std::function<void()>) {
         integration.InitializeCount++;
         integration.Repository = true;
         return true;
@@ -112,7 +116,8 @@ TEST(EditorVcsFirstDetectGate, MixedWorkspaceNeverSeesTransientLaterOrderedClaim
     svnLike = GateFakeIntegration{};
     gitLike = GateFakeIntegration{};
 
-    GameEngine::EditorVersionControlService service;
+    JobSystem::WorkStealingThreadPool pool(0);
+    GameEngine::EditorVersionControlService service(pool);
 
     // The later-ordered provider is already there when the project opens —
     // exactly the window the old immediate-detect turned into a wrong claim.
@@ -155,7 +160,8 @@ TEST(EditorVcsFirstDetectGate, InitializeAfterReadyDetectsImmediately)
     static GateFakeIntegration integration;
     integration = GateFakeIntegration{};
 
-    GameEngine::EditorVersionControlService service;
+    JobSystem::WorkStealingThreadPool pool(0);
+    GameEngine::EditorVersionControlService service(pool);
     ed::EditorVcsProviderRegistry::Get().RegisterProvider(
         MakeGateDescriptor("gateTest.post", 0, integration, ".gatePost"));
 

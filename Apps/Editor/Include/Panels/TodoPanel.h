@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Events/Event.h"
 #include "UI/Controls/DockPanel.h"
 #include <memory>
 #include <string>
@@ -74,6 +75,8 @@ private:
     void LoadTodos();
     void SaveRowHeight();
     void LoadRowHeight();
+    // Shows what the project's file holds.
+    void Reload();
     std::string GenerateUniqueId();
     
     // UI elements
@@ -125,6 +128,8 @@ private:
     
     // Generation counter - increments on each rebuild to invalidate stale pointers
     uint32_t m_RebuildGeneration = 0;
+
+    EventSubscription m_RepairedSubscription;
 };
 
 } // namespace GameEngine

@@ -113,9 +113,7 @@ void main()
         vec4 dx = Params.uInverse * vec4(2.0 / float(size.x), 0, slope.x, 0);
         vec4 dy = Params.uInverse * vec4(0, -2.0 / float(size.y), slope.y, 0);
         float linearDepth = Params.uProjection.y / (depth - Params.uProjection.x);
-        int cascade = cascades - 1;
-        for (int i = 0; i < cascades; ++i)
-            if (linearDepth < Shadow.shadowSplits[i]) { cascade = i; break; }
+        int cascade = GE_ShadowCascadeAtDepth(linearDepth, Shadow.shadowSplits, cascades);
         result = MatchCascade(cascade, pixel, size, depth, slope, world, dx, dy, result);
         if (cascade < cascades - 1)
         {

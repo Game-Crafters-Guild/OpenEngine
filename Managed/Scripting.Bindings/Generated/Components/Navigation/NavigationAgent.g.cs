@@ -11,7 +11,17 @@ using System.Runtime.InteropServices;
 
 namespace GameEngine.Scripting
 {
-    [StructLayout(LayoutKind.Explicit, Size = 48)]
+    /// <summary>
+    /// What an agent's body does while it has no order and stands in the way of another agent. No Cells is for a grid surface only: on a Mesh surface it acts as Steps Aside.
+    /// </summary>
+    public enum NavigationGridBody : byte
+    {
+        StepsAside = 0,
+        HoldsPlace = 1,
+        NoCells = 2,
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 44)]
     [BuiltInComponent("GameEngine::Components::NavigationAgent")]
     public partial struct NavigationAgent : IComponent
     {
@@ -50,13 +60,20 @@ namespace GameEngine.Scripting
         [FieldOffset(33)]
         public byte AvoidanceQuality;
 
+        [FieldOffset(34)]
+        private NavigationGridBody m_GridBody;
+        public NavigationGridBody GridBody
+        {
+            readonly get => m_GridBody;
+            set => m_GridBody = (byte)value <= 2
+                ? value
+                : throw new ArgumentOutOfRangeException(nameof(value), value, "NavigationAgent.GridBody is StepsAside, HoldsPlace or NoCells.");
+        }
+
         [FieldOffset(36)]
         public float SeparationWeight;
 
         [FieldOffset(40)]
         public float ReplanInterval;
-
-        [FieldOffset(44)]
-        private uint m_AgentId;
     }
 }

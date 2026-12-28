@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Events/Event.h"
 #include "UI/UIElement.h"
 #include "UI/ToolbarDragDrop.h"
 #include "Types/StringId.h"
@@ -82,6 +83,8 @@ private:
     /// Re-reads controller/settings state into the icon-active classes. Idempotent:
     /// AddClass/RemoveClass no-op when the class is already in the wanted state.
     void RefreshButtonStates();
+    /// Names the key of the pick mode as the user's keyboard prints it.
+    void UpdatePickModeTooltip();
     void UpdateProjectionButtonState();
     void UpdateRotationGizmoButtonState();
     /// The button `held` names while it is alive; once it is destroyed (or before the
@@ -130,6 +133,7 @@ private:
     UIElement::WeakRef<Button> m_PostProcessButton;
     UIElement::WeakRef<Button> m_ProjectionButton;
     UIElement::WeakRef<Button> m_RotationGizmoButton;
+    EventSubscription m_KeyboardLayoutChanged;
 };
 
 } // namespace GameEngine

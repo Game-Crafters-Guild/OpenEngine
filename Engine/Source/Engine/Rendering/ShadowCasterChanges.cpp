@@ -3,12 +3,17 @@
 #include "Core/CpuProfiler.h"
 #include "Engine/Rendering/MaterialDeformationMargins.h"
 #include "Engine/Rendering/ShadowCasterChangeStage.h"
+#include "Logger/Logger.h"
+#include "Mathematics/Vector3.h"
+#include "Rendering/Common/MatrixUtils.h"
 #include "Rendering/Core/GPUInstanceDepthClass.h"
 #include "Rendering/Core/GPUScene.h"
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 namespace GameEngine::Engine::Renderer
@@ -22,10 +27,59 @@ ShadowCasterClass ChangedCasterClass(const Rendering::GPUInstance& previous,
                : ShadowCasterClass::Dynamic;
 }
 
+namespace
+{
+bool SameXyz(const Mathematics::Vector4& a, const Mathematics::Vector4& b)
+{
+    return a.x == b.x && a.y == b.y && a.z == b.z;
+}
+
+// True when the rows can differ only in their placement: the transform, its normal matrix, the sector and the bounds.
+bool SameCasterOutsidePlacement(const Rendering::GPUInstance& a, const Rendering::GPUInstance& b)
+{
+    return a.meshIndex == b.meshIndex && a.materialIndex == b.materialIndex && a.flags == b.flags &&
+           a.lodBias == b.lodBias && a.skinPaletteOffset == b.skinPaletteOffset &&
+           a.renderLayerMask == b.renderLayerMask && SameXyz(a.custom0, b.custom0) && a.custom0.w == b.custom0.w;
+}
+
+// The radius of the row's bounds before its transform (WorldInstanceRow scales it by LargestAxisScale).
+float RadiusBeforeTransform(const Rendering::GPUInstance& row)
+{
+    return row.boundingRadius / Rendering::MatrixUtils::LargestAxisScale(row.transform.Data());
+}
+
+float CasterDisplacementBound(const Rendering::GPUInstance& previous, const Rendering::GPUInstance& current,
+                              const Mathematics::Vector3& previousCenter, const Mathematics::Vector3& currentCenter)
+{
+    if (!SameCasterOutsidePlacement(previous, current))
+        return kUnknownCasterDisplacement;
+    // A point p of the bounds moves by (A' - A)(p - c) + (c' - c), with |p - c| <= r.
+    float squaredNorm = 0.0f;
+    for (int32_t column = 0; column < 3; ++column)
+        for (int32_t row = 0; row < 3; ++row)
+        {
+            const float delta = current.transform[column][row] - previous.transform[column][row];
+            squaredNorm += delta * delta;
+        }
+    const float radius = std::max(RadiusBeforeTransform(previous), RadiusBeforeTransform(current));
+    const float bound = (currentCenter - previousCenter).Length() + std::sqrt(squaredNorm) * radius;
+    return std::isfinite(bound) ? bound : kUnknownCasterDisplacement;
+}
+} // namespace
+
+float CasterReachRadius(const Rendering::GPUInstance& row, std::span<const float> deformationMargins)
+{
+    const float poseSlack = row.skinPaletteOffset != 0u ? Rendering::kCullMarginConservative : 1.0f;
+    return DeformedCullRadius(row, deformationMargins) * poseSlack;
+}
+
 ShadowCasterChangeSphere EnclosingCasterSphere(const Rendering::GPUInstance& previous,
-                                               const Rendering::GPUInstance& current, float boundsScale,
+                                               const Rendering::GPUInstance& current, ShadowCasterChangeSource source,
                                                std::span<const float> deformationMargins)
 {
+    assert(source != ShadowCasterChangeSource::Count);
+    assert((source != ShadowCasterChangeSource::Presence || SameCasterRow(previous, current)) &&
+           "a presence change keeps every caster input of its row");
     // The midpoint, half the distance and the larger radius hold both poses, so a caster
     // that leaves a light's range refreshes it once. Centers compose against the current
     // row's sector, so both stay small at any distance.
@@ -38,24 +92,33 @@ ShadowCasterChangeSphere EnclosingCasterSphere(const Rendering::GPUInstance& pre
     ShadowCasterChangeSphere sphere{};
     sphere.Center = Mathematics::WorldPosition::FromSector(sector, (previousCenter + currentCenter) * 0.5f);
     sphere.Radius = 0.5f * (currentCenter - previousCenter).Length() +
-                    boundsScale * std::max(DeformedCullRadius(previous, deformationMargins),
-                                           DeformedCullRadius(current, deformationMargins));
+                    std::max(CasterReachRadius(previous, deformationMargins),
+                             CasterReachRadius(current, deformationMargins));
     sphere.Class = ChangedCasterClass(previous, current);
+    sphere.MayDeform = ((previous.flags | current.flags) & Rendering::kInstanceFlagDepthMaterialDependent) != 0u;
+    sphere.Source = source;
+    if (source == ShadowCasterChangeSource::Transform)
+        sphere.DisplacementBound = CasterDisplacementBound(previous, current, previousCenter, currentCenter);
     return sphere;
 }
 
-namespace
-{
-// True when two rows put a caster at the same place with the same bounds and casting state.
+static_assert(sizeof(Rendering::GPUInstance) == 240,
+              "compare the new GPUInstance field in SameCasterRow, or name it as not read by a shadow pass");
+
 bool SameCasterRow(const Rendering::GPUInstance& a, const Rendering::GPUInstance& b)
 {
+    // The transform comes first: it is the field that a written row changes most often.
     return std::memcmp(a.transform.Data(), b.transform.Data(), sizeof(float) * 16) == 0 &&
-           a.boundingCenter.x == b.boundingCenter.x && a.boundingCenter.y == b.boundingCenter.y &&
-           a.boundingCenter.z == b.boundingCenter.z && a.boundingRadius == b.boundingRadius &&
            a.sectorPacked[0] == b.sectorPacked[0] && a.sectorPacked[1] == b.sectorPacked[1] &&
-           a.meshIndex == b.meshIndex && a.materialIndex == b.materialIndex && a.flags == b.flags;
+           Mathematics::SameVector(a.boundingCenter, b.boundingCenter) && a.boundingRadius == b.boundingRadius &&
+           a.meshIndex == b.meshIndex && a.materialIndex == b.materialIndex && a.flags == b.flags &&
+           a.lodBias == b.lodBias && a.skinPaletteOffset == b.skinPaletteOffset &&
+           a.renderLayerMask == b.renderLayerMask &&
+           Mathematics::SameVector(a.normalMatrixCol0, b.normalMatrixCol0) &&
+           SameXyz(a.normalMatrixCol1, b.normalMatrixCol1) && a.normalMatrixCol1.w == b.normalMatrixCol1.w &&
+           SameXyz(a.normalMatrixCol2, b.normalMatrixCol2) &&
+           SameXyz(a.custom0, b.custom0) && a.custom0.w == b.custom0.w;
 }
-} // namespace
 
 void AppendCasterRowChange(const Rendering::GPUInstance* previous, const Rendering::GPUInstance& current,
                            std::span<const float> deformationMargins,
@@ -67,7 +130,10 @@ void AppendCasterRowChange(const Rendering::GPUInstance* previous, const Renderi
     // A change where neither row casts cannot alter any shadow.
     if (((from.flags | current.flags) & Rendering::kInstanceFlagCastsShadows) == 0u)
         return;
-    changes.push_back(EnclosingCasterSphere(from, current, 1.0f, deformationMargins));
+    // Past the compare above, a previous row differs from the current one.
+    const ShadowCasterChangeSource source =
+        previous ? ShadowCasterChangeSource::Transform : ShadowCasterChangeSource::Presence;
+    changes.push_back(EnclosingCasterSphere(from, current, source, deformationMargins));
 }
 
 ShadowCasterChanges::WorldAdvance& ShadowCasterChanges::Open(uint64 worldId)
@@ -75,6 +141,8 @@ ShadowCasterChanges::WorldAdvance& ShadowCasterChanges::Open(uint64 worldId)
     WorldAdvance& changes = m_Worlds.GetOrInsert(worldId);
     if (!changes.Open || changes.Read)
     {
+        if (changes.Version == 0)
+            changes.Spheres.reserve(kReservedCasterChanges);
         // The stored set explains exactly the advance to `Version`; consumers
         // apply it only across that single step (any gap globalizes there).
         ++changes.Version;
@@ -120,6 +188,22 @@ void ShadowCasterChanges::Add(uint64 worldId,
     AddChange(worldId, changedCasterSpheres, scope);
 }
 
+void ShadowCasterChanges::MarkOverflow(WorldAdvance& changes, const ShadowCasterChangeSphere& sphere)
+{
+    const bool isStatic = sphere.Class == ShadowCasterClass::Static;
+    const uint32_t classBit = isStatic ? kCasterOverflowStatic : kCasterOverflowDynamic;
+    changes.SphereOverflow |= classBit;
+    if (!isStatic && sphere.Source == ShadowCasterChangeSource::Pose)
+        changes.SphereOverflow |= kCasterOverflowPosed;
+    changes.FramesSinceOverflow = 0;
+    if ((changes.LoggedOverflow & classBit) != 0u)
+        return;
+    changes.LoggedOverflow |= classBit;
+    Logger::Log::Info("[ShadowCasters] {} caster overflow (>{} changed {} casters this frame) — every cascade and "
+                      "point light redraws",
+                      isStatic ? "static" : "dynamic", kMaxCasterChangesPerClass, isStatic ? "static" : "dynamic");
+}
+
 void ShadowCasterChanges::AddChange(uint64 worldId,
                                     std::span<const ShadowCasterChangeSphere> changedCasterSpheres,
                                     ShadowCasterChangeScope scope)
@@ -128,8 +212,6 @@ void ShadowCasterChanges::AddChange(uint64 worldId,
     WorldAdvance& changes = Open(worldId);
     if (scope == ShadowCasterChangeScope::Unbounded)
         changes.Unbounded = changes.StaticUnbounded = true;
-    else if (scope == ShadowCasterChangeScope::DynamicUnbounded)
-        changes.Unbounded = true;
     else if (scope == ShadowCasterChangeScope::VertexDeformation)
         changes.VertexDeformation = true;
     for (const ShadowCasterChangeSphere& sphere : changedCasterSpheres)
@@ -138,12 +220,18 @@ void ShadowCasterChanges::AddChange(uint64 worldId,
             break;
         if (sphere.Class == ShadowCasterClass::Static)
         {
-            if (++changes.StaticSpheres > kMaxSpheresPerClass)
+            if (++changes.StaticSpheres > kMaxCasterChangesPerClass)
+            {
                 changes.Unbounded = changes.StaticUnbounded = true;
+                MarkOverflow(changes, sphere);
+            }
         }
-        else if (changes.Unbounded || ++changes.DynamicSpheres > kMaxSpheresPerClass)
+        else if (changes.Unbounded)
+            continue;
+        else if (++changes.DynamicSpheres > kMaxCasterChangesPerClass)
         {
             changes.Unbounded = true;
+            MarkOverflow(changes, sphere);
             continue;
         }
         changes.Spheres.push_back(sphere);
@@ -167,11 +255,23 @@ void ShadowCasterChanges::AttributeSkinPoseChange(
     uint64 worldId, std::span<const ShadowCasterChangeSphere> posedCasterSpheres)
 {
     const WriterCheck check(m_Writing);
-    WorldAdvance* changes = m_Worlds.Find(worldId);
-    if (!changes || !changes->Open || changes->Read || !changes->SkinPoseUnattributed)
+    if (!HasUnnamedSkinPoseChange(worldId))
         return;
-    changes->SkinPoseUnattributed = false;
+    m_Worlds.Find(worldId)->SkinPoseUnattributed = false;
     AddChange(worldId, posedCasterSpheres, ShadowCasterChangeScope::Bounded);
+}
+
+bool ShadowCasterChanges::HasUnnamedSkinPoseChange(uint64 worldId) const
+{
+    const WorldAdvance* changes = m_Worlds.Find(worldId);
+    return changes && changes->Open && !changes->Read && changes->SkinPoseUnattributed;
+}
+
+uint32_t ShadowCasterChanges::TakeSphereOverflow(uint64 worldId)
+{
+    const WriterCheck check(m_Writing);
+    WorldAdvance* changes = m_Worlds.Find(worldId);
+    return changes ? std::exchange(changes->SphereOverflow, 0u) : 0u;
 }
 
 ShadowCasterChanges::ShadowCasterChanges() = default;
@@ -229,7 +329,12 @@ void ShadowCasterChanges::CloseAll()
     JoinStages();
     const WriterCheck check(m_Writing);
     for (auto& [worldId, changes] : m_Worlds)
+    {
         changes.Open = false;
+        // The first close ends the frame of the overflow itself.
+        if (++changes.FramesSinceOverflow > kOverflowEpisodeFrames)
+            changes.LoggedOverflow = 0;
+    }
 }
 
 uint64_t ShadowCasterChanges::ReadVersion(uint64 worldId) const

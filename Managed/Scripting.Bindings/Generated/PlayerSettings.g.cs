@@ -11,6 +11,17 @@ using System.Runtime.InteropServices;
 namespace GameEngine.Scripting
 {
     /// <summary>
+    /// The most a scene may spend on ambient occlusion. A render graph that asks for less keeps its own quality. High is no limit, Off draws none.
+    /// </summary>
+    public enum AmbientOcclusionLimit : byte
+    {
+        Off = 0,
+        Low = 1,
+        Medium = 2,
+        High = 3,
+    }
+
+    /// <summary>
     /// Engine-wide anti-aliasing mode.
     /// </summary>
     public enum AntiAliasingMode : byte
@@ -73,9 +84,20 @@ namespace GameEngine.Scripting
     }
 
     /// <summary>
+    /// The most a scene may spend on screen-space reflections. A scene that asks for less keeps its own value.
+    /// </summary>
+    public enum ScreenSpaceReflectionsLimit : byte
+    {
+        Off = 0,
+        Low = 1,
+        Medium = 2,
+        High = 3,
+    }
+
+    /// <summary>
     /// The display values a player can change. Presets do not change display values.
     /// </summary>
-    [StructLayout(LayoutKind.Explicit, Size = 8)]
+    [StructLayout(LayoutKind.Explicit, Size = 16)]
     public struct PlayerDisplaySettings
     {
         /// <summary>
@@ -85,16 +107,32 @@ namespace GameEngine.Scripting
         {
         }
 
+        /// <summary>
+        /// Window width in screen coordinates. Applied only in windowed mode.
+        /// </summary>
         [FieldOffset(0)]
         public uint WindowWidth = 1920u;
+        /// <summary>
+        /// Window height in screen coordinates. Applied only in windowed mode.
+        /// </summary>
         [FieldOffset(4)]
         public uint WindowHeight = 1080u;
+        /// <summary>
+        /// Each frame waits for a refresh of the display. Off, a frame can show sooner and can tear.
+        /// </summary>
+        [FieldOffset(8)]
+        public bool VerticalSync = true;
+        /// <summary>
+        /// The most frames per second the game draws; 0 is no limit. With VerticalSync on, the lower of this and the display's refresh rate holds. SetDisplay takes only a value that the frameRateLimit row lists, and keeps the current limit for another. The web has no such row and no limit.
+        /// </summary>
+        [FieldOffset(12)]
+        public uint FrameRateLimit;
     }
 
     /// <summary>
-    /// The quality values a player can change. Each field has a matching row in GetRows that gives its label, unit, and choices or range.
+    /// The quality values a player can change. Each field has a matching row in GetRows that gives its label, unit, and choices or range. In C#, start from GetQuality, never from default(PlayerQualitySettings): that is all zeros, so reflections and ambient occlusion are Off.
     /// </summary>
-    [StructLayout(LayoutKind.Explicit, Size = 28)]
+    [StructLayout(LayoutKind.Explicit, Size = 32)]
     public struct PlayerQualitySettings
     {
         /// <summary>
@@ -104,22 +142,56 @@ namespace GameEngine.Scripting
         {
         }
 
+        /// <summary>
+        /// Anti-aliasing mode.
+        /// </summary>
         [FieldOffset(0)]
         public AntiAliasingMode AntiAliasing = AntiAliasingMode.TAA;
+        /// <summary>
+        /// MSAA sample count (1, 2, 4, or 8). Used only when AntiAliasing is MSAA.
+        /// </summary>
         [FieldOffset(4)]
         public uint MsaaSamples = 4u;
+        /// <summary>
+        /// Spatial-pass quality. Used only when AntiAliasing is FXAA or TemporalFXAA.
+        /// </summary>
         [FieldOffset(8)]
         public FxaaQuality FxaaQuality = FxaaQuality.Quality;
+        /// <summary>
+        /// Render resolution mode: Off (native), Fixed, or Dynamic.
+        /// </summary>
         [FieldOffset(9)]
         public DynamicResolutionMode RenderScaleMode;
+        /// <summary>
+        /// Fraction of window resolution to render at. Used only when RenderScaleMode is Fixed.
+        /// </summary>
         [FieldOffset(12)]
         public float RenderScale = 1f;
+        /// <summary>
+        /// Target frame rate in frames per second. Used only when RenderScaleMode is Dynamic.
+        /// </summary>
         [FieldOffset(16)]
         public float DynamicResolutionTargetFps = 60f;
+        /// <summary>
+        /// On a high-density screen, draw the world at full pixel density instead of scaling up.
+        /// </summary>
         [FieldOffset(20)]
         public bool DrawWorldAtFullDensity;
+        /// <summary>
+        /// Screen-space error budget in pixels before a mesh switches to a coarser level of detail.
+        /// </summary>
         [FieldOffset(24)]
         public float LodErrorBudgetPx = 10f;
+        /// <summary>
+        /// The most a scene may spend on screen-space reflections. Not used with 2 or more MSAA samples, which draw without them.
+        /// </summary>
+        [FieldOffset(28)]
+        public ScreenSpaceReflectionsLimit ReflectionsLimit = ScreenSpaceReflectionsLimit.High;
+        /// <summary>
+        /// The most a scene may spend on ambient occlusion.
+        /// </summary>
+        [FieldOffset(29)]
+        public AmbientOcclusionLimit AmbientOcclusionLimit = AmbientOcclusionLimit.High;
     }
 
     /// <summary>
@@ -135,20 +207,44 @@ namespace GameEngine.Scripting
         {
         }
 
+        /// <summary>
+        /// Zero-based row index passed to row text, choice, read, write, and override queries.
+        /// </summary>
         [FieldOffset(0)]
         public int Index;
+        /// <summary>
+        /// The record that holds this setting.
+        /// </summary>
         [FieldOffset(4)]
         public PlayerSettingRecord Record;
+        /// <summary>
+        /// Whether this setting is a list of named choices or a numeric range.
+        /// </summary>
         [FieldOffset(5)]
         public PlayerSettingKind Kind;
+        /// <summary>
+        /// The unit of a Range setting's value.
+        /// </summary>
         [FieldOffset(6)]
         public PlayerSettingUnit Unit;
+        /// <summary>
+        /// Number of choices for a Choice setting, or 0 for a Range setting.
+        /// </summary>
         [FieldOffset(8)]
         public int ChoiceCount;
+        /// <summary>
+        /// Minimum value for a Range setting, in Unit.
+        /// </summary>
         [FieldOffset(16)]
         public double Min;
+        /// <summary>
+        /// Maximum value for a Range setting, in Unit.
+        /// </summary>
         [FieldOffset(24)]
         public double Max;
+        /// <summary>
+        /// Step size for a Range setting, in Unit.
+        /// </summary>
         [FieldOffset(32)]
         public double Step;
     }
@@ -158,7 +254,7 @@ namespace GameEngine.Scripting
     /// </summary>
     public static unsafe partial class PlayerSettings
     {
-        private static readonly BindingTable s_Table = BindingTable.Acquire("PlayerSettings", 0xEB149B6E5B468E8CUL, 23);
+        private static readonly BindingTable s_Table = BindingTable.Acquire("PlayerSettings", 0x0E078E3C7D5FE2EDUL, 23);
         private static readonly delegate* unmanaged[Cdecl]<int> s_Apply = (delegate* unmanaged[Cdecl]<int>)s_Table[0];
         private static readonly delegate* unmanaged[Cdecl]<int, byte*, int> s_ChoosePreset = (delegate* unmanaged[Cdecl]<int, byte*, int>)s_Table[1];
         private static readonly delegate* unmanaged[Cdecl]<int*, int> s_GetChosenPresetIndex = (delegate* unmanaged[Cdecl]<int*, int>)s_Table[2];
@@ -184,7 +280,7 @@ namespace GameEngine.Scripting
         private static readonly delegate* unmanaged[Cdecl]<int, PlayerQualitySettings*, double, PlayerQualitySettings*, int> s_WriteQualityRow = (delegate* unmanaged[Cdecl]<int, PlayerQualitySettings*, double, PlayerQualitySettings*, int>)s_Table[22];
 
         /// <summary>
-        /// Sends stored quality and display changes to the engine. Only steps whose values differ from the last apply run, and the window resizes only when SetDisplay or ResetToDefaults staged a size.
+        /// Sends stored quality and display changes to the engine. Only steps whose values differ from the last apply run, and the window changes only when SetDisplay or ResetToDefaults staged values.
         /// </summary>
         /// <remarks>Call it on the main thread. A call from any other thread, or from a job, throws EngineCallException.</remarks>
         public static void Apply()
@@ -234,7 +330,7 @@ namespace GameEngine.Scripting
         }
 
         /// <summary>
-        /// A display size set and not yet applied, else the game window's current size, else the last applied size.
+        /// The display values set and not yet applied, else the last applied values with the game window's current size.
         /// </summary>
         /// <remarks>Call it on the main thread. A call from any other thread, or from a job, throws EngineCallException.</remarks>
         public static PlayerDisplaySettings GetDisplay()
@@ -480,7 +576,7 @@ namespace GameEngine.Scripting
         }
 
         /// <summary>
-        /// Sets quality values to the default preset's table and stages the shipped window size. Call Apply to send them to the engine.
+        /// Sets quality values to the default preset's table and stages the shipped display values. Call Apply to send them to the engine.
         /// </summary>
         /// <remarks>Call it on the main thread. A call from any other thread, or from a job, throws EngineCallException.</remarks>
         public static void ResetToDefaults()
@@ -491,7 +587,7 @@ namespace GameEngine.Scripting
         }
 
         /// <summary>
-        /// Stores display values, clamped and snapped by each setting's row. Call Apply to resize the window.
+        /// Stores display values, clamped and snapped by each setting's row. Call Apply to send changes to the window.
         /// </summary>
         /// <remarks>Call it on the main thread. A call from any other thread, or from a job, throws EngineCallException.</remarks>
         public static void SetDisplay(PlayerDisplaySettings display)

@@ -71,7 +71,7 @@ FlatMap<ECS::EntityHandle, SplineGroundAuthority> RoadAuthorities(ECS::World& wo
 
 bool PavingApproachGround::InputsChanged(ECS::World& world, uint64 approachesVersion) const
 {
-    if (!m_Primed || !ECS::ChangeFilter::Enabled() || approachesVersion != m_ApproachesVersion
+    if (!m_Primed || approachesVersion != m_ApproachesVersion
         || world.GetStructuralChangeVersion() != m_StructuralVersion)
         return true;
     return ColumnChanged<Components::SplinePaving>(world, m_Gate)

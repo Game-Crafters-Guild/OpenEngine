@@ -34,6 +34,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <string_view>
 #include <vector>
 
 namespace GameEngine::Engine::Renderer
@@ -44,6 +45,19 @@ namespace
 {
 constexpr uint32_t kComputeGroup = 8;
 constexpr uint32_t kFogLightListCapacity = 64; // Matches volumetric_fog_cull.comp.
+constexpr std::string_view kHistoryPlane[2] = {".History0", ".History1"};
+
+// The kept name "VolumetricFog.View<view id><suffix>" of a fog resource of the view.
+const char* FogResourceName(const Pipeline::ViewDeclare& d, std::string_view suffix)
+{
+    return d.ViewName("VolumetricFog.View", suffix).c_str();
+}
+
+// The kept name "VolumetricFog[<view id>]<pass>" of a fog pass of the view. `suffix` starts with "]".
+const char* FogPassName(const Pipeline::ViewDeclare& d, std::string_view suffix)
+{
+    return d.ViewName("VolumetricFog[", suffix).c_str();
+}
 
 // A froxel's emission equals the view's unless a local volume changes it, so the
 // per-froxel grid is only worth allocating when one does. An override volume
@@ -456,6 +470,7 @@ bool VolumetricFogRenderer::Initialize(IDevice* device)
         {18, DescriptorType::CombinedImageSampler, 1, kComputeStage},
         {19, DescriptorType::StorageBuffer, 1, kComputeStage},
         {20, DescriptorType::CombinedImageSampler, 1, kComputeStage},
+        {21, DescriptorType::CombinedImageSampler, 1, kComputeStage},
     };
 
     m_CompositeLayout.debugName = "VolumetricFog.Composite.Set0";
@@ -1180,9 +1195,8 @@ void VolumetricFogRenderer::DeclareForView(Pipeline::ViewDeclare& d,
     gridDesc.usage =
         static_cast<uint32_t>(TextureUsage::ShaderResource | TextureUsage::UnorderedAccess);
 
-    const std::string base = "VolumetricFog.View" + std::to_string(static_cast<uint32_t>(viewId));
     gridDesc.debugName = "VolumetricFog.Media";
-    const RenderGraph::RGTexture mediaTex = d.Frame.CreateTexture((base + ".Media").c_str(), gridDesc);
+    const RenderGraph::RGTexture mediaTex = d.Frame.CreateTexture(FogResourceName(d, ".Media"), gridDesc);
     // Without a volume that changes emission the grid would hold the view's own
     // emission in every texel, which the lighting pass already has as a uniform.
     // Allocating it anyway costs a full rgba16f froxel grid every frame.
@@ -1195,19 +1209,19 @@ void VolumetricFogRenderer::DeclareForView(Pipeline::ViewDeclare& d,
         emissionDesc.flags = emissionDesc.flags | TextureCreateFlags::Volume;
     }
     emissionDesc.debugName = "VolumetricFog.Emission";
-    const auto emissionTex = d.Frame.CreateTexture((base + ".Emission").c_str(), emissionDesc);
+    const auto emissionTex = d.Frame.CreateTexture(FogResourceName(d, ".Emission"), emissionDesc);
     gridDesc.debugName = "VolumetricFog.Lighting";
-    const RenderGraph::RGTexture lightingTex = d.Frame.CreateTexture((base + ".Lighting").c_str(), gridDesc);
+    const RenderGraph::RGTexture lightingTex = d.Frame.CreateTexture(FogResourceName(d, ".Lighting"), gridDesc);
     const bool filterEnabled = state.settings.filterEnabled;
     RenderGraph::RGTexture filteredTex{};
     if (filterEnabled)
     {
         gridDesc.debugName = "VolumetricFog.Filtered";
-        filteredTex = d.Frame.CreateTexture((base + ".Filtered").c_str(), gridDesc);
+        filteredTex = d.Frame.CreateTexture(FogResourceName(d, ".Filtered"), gridDesc);
     }
     gridDesc.debugName = "VolumetricFog.Integrated";
     const RenderGraph::RGTexture integratedTex =
-        d.Frame.CreateTexture((base + ".Integrated").c_str(), gridDesc);
+        d.Frame.CreateTexture(FogResourceName(d, ".Integrated"), gridDesc);
 
     // ── History: pool imports, parity = state.historyFrame & 1; temporal-off
     // frames import nothing (the pool ages out). No first-frame clear — the
@@ -1223,10 +1237,9 @@ void VolumetricFogRenderer::DeclareForView(Pipeline::ViewDeclare& d,
         historyDesc.debugName = "VolumetricFog.History";
         const uint32_t historyIndex = static_cast<uint32_t>(state.historyFrame & 1ull);
         const uint32_t previousHistoryIndex = historyIndex ^ 1u;
-        const std::string writeName = base + ".History" + std::to_string(historyIndex);
-        const std::string readName = base + ".History" + std::to_string(previousHistoryIndex);
-        historyWriteTex = d.Frame.ImportPersistentTexture(writeName.c_str(), historyDesc);
-        historyReadTex = d.Frame.ImportPersistentTexture(readName.c_str(), historyDesc);
+        historyWriteTex = d.Frame.ImportPersistentTexture(FogResourceName(d, kHistoryPlane[historyIndex]), historyDesc);
+        historyReadTex =
+            d.Frame.ImportPersistentTexture(FogResourceName(d, kHistoryPlane[previousHistoryIndex]), historyDesc);
     }
 
     // Upload-ring light data is frame-local. Fog's spatial lists cover the
@@ -1252,9 +1265,6 @@ void VolumetricFogRenderer::DeclareForView(Pipeline::ViewDeclare& d,
         iblCubeSampler = ibl->GetCubeSampler();
     }
 
-    const std::string passBase =
-        "VolumetricFog[" + std::to_string(static_cast<uint32_t>(viewId)) + "]";
-
     const uint32_t gw = grid.width, gh = grid.height, gs = grid.slices;
 
     RenderGraph::RGBuffer fogLightIndices{}, fogLightClusters{};
@@ -1268,16 +1278,16 @@ void VolumetricFogRenderer::DeclareForView(Pipeline::ViewDeclare& d,
         indexDesc.usage = static_cast<uint32_t>(BufferUsage::Storage);
         indexDesc.memoryUsage = BufferMemoryUsage::DeviceLocal;
         indexDesc.debugName = "VolumetricFog.LightIndices";
-        fogLightIndices = d.Frame.CreateBuffer((base + ".LightIndices").c_str(), indexDesc);
+        fogLightIndices = d.Frame.CreateBuffer(FogResourceName(d, ".LightIndices"), indexDesc);
         BufferDesc clusterDesc = indexDesc;
         clusterDesc.size = 4u * sizeof(uint32_t) + clusters * 2u * sizeof(uint32_t);
         // AddBufferZeroInit fills this through a transfer, so the desc must say so.
         clusterDesc.usage |= static_cast<uint32_t>(BufferUsage::TransferDst);
         clusterDesc.debugName = "VolumetricFog.LightClusters";
-        fogLightClusters = d.Frame.CreateBuffer((base + ".LightClusters").c_str(), clusterDesc);
+        fogLightClusters = d.Frame.CreateBuffer(FogResourceName(d, ".LightClusters"), clusterDesc);
         // A zero header selects the full-light scan if the cull dispatch fails.
-        d.Frame.AddBufferZeroInit(fogLightClusters, (passBase + ".ClearLightClusters").c_str());
-        d.Frame.AddPass((passBase + ".LightCull").c_str(), Rendering::PassPhase::kDefault,
+        d.Frame.AddBufferZeroInit(fogLightClusters, FogPassName(d, "].ClearLightClusters"));
+        d.Frame.AddPass(FogPassName(d, "].LightCull"), Rendering::PassPhase::kDefault,
             [&](RenderGraph::RGPassBuilder& p)
             {
                 if (lightB.Graph.IsValid())
@@ -1312,7 +1322,7 @@ void VolumetricFogRenderer::DeclareForView(Pipeline::ViewDeclare& d,
 
     // ── Media ──
     d.Frame.AddPass(
-        (passBase + ".Media").c_str(), Rendering::PassPhase::kDefault,
+        FogPassName(d, "].Media"), Rendering::PassPhase::kDefault,
         [&](RenderGraph::RGPassBuilder& p)
         {
             p.Write(mediaTex, RenderGraph::RGTextureWrite::Storage);
@@ -1363,12 +1373,16 @@ void VolumetricFogRenderer::DeclareForView(Pipeline::ViewDeclare& d,
     const TextureHandle shadowFallback = services.GetCascadeShadowFallbackTexture();
     const TextureHandle missingIrradianceCube = services.Textures().GetDefaultBlackCubeTexture();
     const auto localShadows = services.GetLocalShadowInputsRG(d.Frame, viewId);
+    const auto* shadows = services.GetFeature<ShadowMapRenderFeature>();
+    const CloudShadowMap* cloudShadow = shadows ? shadows->FindCloudShadowMap(viewId, d.Frame.FrameIndex()) : nullptr;
+    const RenderGraph::RGTexture cloudShadowMap = cloudShadow ? cloudShadow->Map : RenderGraph::RGTexture{};
+    const TextureHandle missingCloudShadowMap = services.Textures().GetDefaultWhiteTexture();
     const auto spotShadowSampler = services.GetSpotShadowSampler();
     const auto pointShadowSampler = services.GetPointShadowSampler();
     const auto spotShadowFallback = services.GetAreaShadowFallbackTexture();
     const auto pointShadowFallback = services.GetPointShadowFallbackTexture();
     d.Frame.AddPass(
-        (passBase + ".Lighting").c_str(), Rendering::PassPhase::kDefault,
+        FogPassName(d, "].Lighting"), Rendering::PassPhase::kDefault,
         [&](RenderGraph::RGPassBuilder& p)
         {
             p.Read(mediaTex, RenderGraph::RGTextureRead::SampledCompute);
@@ -1387,6 +1401,8 @@ void VolumetricFogRenderer::DeclareForView(Pipeline::ViewDeclare& d,
             // visible to compute.
             if (shadowArr.IsValid())
                 p.Read(shadowArr, RenderGraph::RGTextureRead::SampledCompute);
+            if (cloudShadowMap.IsValid())
+                p.Read(cloudShadowMap, RenderGraph::RGTextureRead::SampledCompute);
             if (localShadows.SpotMap.IsValid())
                 p.Read(localShadows.SpotMap, RenderGraph::RGTextureRead::SampledCompute);
             if (localShadows.PointMap.IsValid())
@@ -1397,7 +1413,7 @@ void VolumetricFogRenderer::DeclareForView(Pipeline::ViewDeclare& d,
         },
         [this, lightingTex, mediaTex, emissionTex, shadowArr, shadowSampler, shadowFallback, iblIrradianceTex,
          iblCubeSampler, missingIrradianceCube, uboBuf, uboOffset, volumeBuf, volumeOffset, shadowDataB, fogLightIndices,
-         fogLightClusters, lightB, localShadows, spotShadowSampler,
+         fogLightClusters, lightB, localShadows, cloudShadowMap, missingCloudShadowMap, spotShadowSampler,
          pointShadowSampler, spotShadowFallback, pointShadowFallback, gw, gh, gs](RenderGraph::RGContext& ctx)
         {
             auto* dev = ctx.GetDevice();
@@ -1434,6 +1450,8 @@ void VolumetricFogRenderer::DeclareForView(Pipeline::ViewDeclare& d,
             if (!shadowTex.IsValid())
                 shadowTex = shadowFallback;
             w.CombinedImageSampler(5, shadowTex, shadowSampler);
+            w.CombinedImageSampler(21, cloudShadowMap.IsValid() ? ctx.GetTexture(cloudShadowMap) : missingCloudShadowMap,
+                                   m_LinearClampSampler);
 
             const auto iblTex = iblIrradianceTex.IsValid() ? ctx.GetTexture(iblIrradianceTex) : TextureHandle{};
             if (iblTex.IsValid() && iblCubeSampler.IsValid())
@@ -1472,25 +1490,75 @@ void VolumetricFogRenderer::DeclareForView(Pipeline::ViewDeclare& d,
                          DivCeil(gs, kComputeGroup));
         });
 
+    // ── Temporal (reprojects un-integrated radiance/extinction before filter and integrate) ──
+    const bool runTemporal = temporalEnabled && historyWriteTex.IsValid() && historyReadTex.IsValid();
+    if (runTemporal)
+    {
+        d.Frame.AddPass(
+            FogPassName(d, "].Temporal"), Rendering::PassPhase::kDefault,
+            [&](RenderGraph::RGPassBuilder& p)
+            {
+                p.Read(lightingTex, RenderGraph::RGTextureRead::SampledCompute);
+                p.Read(historyReadTex, RenderGraph::RGTextureRead::SampledCompute);
+                p.Write(historyWriteTex, RenderGraph::RGTextureWrite::Storage);
+            },
+            [this, lightingTex, historyReadTex, historyWriteTex, uboBuf, uboOffset, volumeBuf,
+             volumeOffset, gw, gh, gs](RenderGraph::RGContext& ctx)
+            {
+                auto* dev = ctx.GetDevice();
+                auto* cl = ctx.Cmd;
+                if (!dev || !cl)
+                    return;
+                const auto currentPhysical = ctx.GetTexture(lightingTex);
+                const auto previousPhysical = ctx.GetTexture(historyReadTex);
+                const auto outputPhysical = ctx.GetTexture(historyWriteTex);
+                if (!currentPhysical.IsValid() || !previousPhysical.IsValid() ||
+                    !outputPhysical.IsValid())
+                    return;
+                const auto pipe = ctx.GetOrCreatePipelineVariant(
+                    EnsureComputePipeline(*dev, m_TemporalPipeline, m_TemporalPipelineId));
+                if (!pipe.IsValid())
+                    return;
+                DescriptorSetDesc dsDesc{};
+                dsDesc.layout = m_TemporalLayout;
+                dsDesc.debugName = "VolumetricFog.Temporal.DS";
+                dsDesc.transient = true;
+                auto ds = dev->CreateDescriptorSet(dsDesc);
+                LayoutGatedWriter w(*dev, ds, m_TemporalLayout);
+                w.StorageImage(0, outputPhysical);
+                w.CombinedImageSampler(1, currentPhysical, m_LinearClampSampler);
+                w.UniformBuffer(2, uboBuf, uboOffset, sizeof(FogGpuParams));
+                w.CombinedImageSampler(3, previousPhysical, m_LinearClampSampler);
+                w.CombinedImageSampler(11, m_JitterAtlasTexture, m_JitterAtlasSampler);
+                w.StorageBuffer(12, volumeBuf, volumeOffset, sizeof(FogLocalVolumeBufferGpu));
+                w.CombinedImageSampler(13, m_DensityNoiseTexture, m_DensityNoiseSampler);
+                cl->SetPipeline(pipe);
+                cl->BindDescriptorSet(0, ds, pipe);
+                cl->Dispatch(DivCeil(gw, kComputeGroup), DivCeil(gh, kComputeGroup),
+                             DivCeil(gs, kComputeGroup));
+            });
+    }
+    const RenderGraph::RGTexture temporalOutputTex = runTemporal ? historyWriteTex : lightingTex;
+
     // ── Filter (edge-preserving spatial denoise of scattered light) ──
     if (filterEnabled && filteredTex.IsValid())
     {
         d.Frame.AddPass(
-            (passBase + ".Filter").c_str(), Rendering::PassPhase::kDefault,
+            FogPassName(d, "].Filter"), Rendering::PassPhase::kDefault,
             [&](RenderGraph::RGPassBuilder& p)
             {
-                p.Read(lightingTex, RenderGraph::RGTextureRead::SampledCompute);
+                p.Read(temporalOutputTex, RenderGraph::RGTextureRead::SampledCompute);
                 p.Write(filteredTex, RenderGraph::RGTextureWrite::Storage);
             },
-            [this, filteredTex, lightingTex, uboBuf, uboOffset, volumeBuf, volumeOffset, gw, gh,
-             gs](RenderGraph::RGContext& ctx)
+            [this, filteredTex, temporalOutputTex, uboBuf, uboOffset, volumeBuf, volumeOffset, gw,
+             gh, gs](RenderGraph::RGContext& ctx)
             {
                 auto* dev = ctx.GetDevice();
                 auto* cl = ctx.Cmd;
                 if (!dev || !cl)
                     return;
                 const auto filteredPhysical = ctx.GetTexture(filteredTex);
-                const auto lightingPhysical = ctx.GetTexture(lightingTex);
+                const auto lightingPhysical = ctx.GetTexture(temporalOutputTex);
                 if (!filteredPhysical.IsValid() || !lightingPhysical.IsValid())
                     return;
                 const auto pipe = ctx.GetOrCreatePipelineVariant(
@@ -1516,11 +1584,11 @@ void VolumetricFogRenderer::DeclareForView(Pipeline::ViewDeclare& d,
             });
     }
 
-    // ── Integrate ── (reads the filtered grid when filtering ran, else lighting)
+    // ── Integrate ── (reads the filtered grid when filtering ran, else temporal or lighting)
     const RenderGraph::RGTexture integrateInputTex =
-        (filterEnabled && filteredTex.IsValid()) ? filteredTex : lightingTex;
+        (filterEnabled && filteredTex.IsValid()) ? filteredTex : temporalOutputTex;
     d.Frame.AddPass(
-        (passBase + ".Integrate").c_str(), Rendering::PassPhase::kDefault,
+        FogPassName(d, "].Integrate"), Rendering::PassPhase::kDefault,
         [&](RenderGraph::RGPassBuilder& p)
         {
             p.Read(integrateInputTex, RenderGraph::RGTextureRead::SampledCompute);
@@ -1558,64 +1626,14 @@ void VolumetricFogRenderer::DeclareForView(Pipeline::ViewDeclare& d,
             cl->Dispatch(DivCeil(gw, kComputeGroup), DivCeil(gh, kComputeGroup), 1);
         });
 
-    // ── Temporal (only when enabled) ──
-    RenderGraph::RGTexture finalFogTex = integratedTex;
-    if (temporalEnabled && historyWriteTex.IsValid() && historyReadTex.IsValid())
-    {
-        finalFogTex = historyWriteTex;
-        d.Frame.AddPass(
-            (passBase + ".Temporal").c_str(), Rendering::PassPhase::kDefault,
-            [&](RenderGraph::RGPassBuilder& p)
-            {
-                p.Read(integratedTex, RenderGraph::RGTextureRead::SampledCompute);
-                p.Read(historyReadTex, RenderGraph::RGTextureRead::SampledCompute);
-                p.Write(historyWriteTex, RenderGraph::RGTextureWrite::Storage);
-            },
-            [this, integratedTex, historyReadTex, historyWriteTex, uboBuf, uboOffset, volumeBuf,
-             volumeOffset, gw, gh, gs](RenderGraph::RGContext& ctx)
-            {
-                auto* dev = ctx.GetDevice();
-                auto* cl = ctx.Cmd;
-                if (!dev || !cl)
-                    return;
-                const auto currentPhysical = ctx.GetTexture(integratedTex);
-                const auto previousPhysical = ctx.GetTexture(historyReadTex);
-                const auto outputPhysical = ctx.GetTexture(historyWriteTex);
-                if (!currentPhysical.IsValid() || !previousPhysical.IsValid() ||
-                    !outputPhysical.IsValid())
-                    return;
-                const auto pipe = ctx.GetOrCreatePipelineVariant(
-                    EnsureComputePipeline(*dev, m_TemporalPipeline, m_TemporalPipelineId));
-                if (!pipe.IsValid())
-                    return;
-                DescriptorSetDesc dsDesc{};
-                dsDesc.layout = m_TemporalLayout;
-                dsDesc.debugName = "VolumetricFog.Temporal.DS";
-                dsDesc.transient = true;
-                auto ds = dev->CreateDescriptorSet(dsDesc);
-                LayoutGatedWriter w(*dev, ds, m_TemporalLayout);
-                w.StorageImage(0, outputPhysical);
-                w.CombinedImageSampler(1, currentPhysical, m_LinearClampSampler);
-                w.UniformBuffer(2, uboBuf, uboOffset, sizeof(FogGpuParams));
-                w.CombinedImageSampler(3, previousPhysical, m_LinearClampSampler);
-                w.CombinedImageSampler(11, m_JitterAtlasTexture, m_JitterAtlasSampler);
-                w.StorageBuffer(12, volumeBuf, volumeOffset, sizeof(FogLocalVolumeBufferGpu));
-                w.CombinedImageSampler(13, m_DensityNoiseTexture, m_DensityNoiseSampler);
-                cl->SetPipeline(pipe);
-                cl->BindDescriptorSet(0, ds, pipe);
-                cl->Dispatch(DivCeil(gw, kComputeGroup), DivCeil(gh, kComputeGroup),
-                             DivCeil(gs, kComputeGroup));
-            });
-    }
-
     // ── Composite into the scene color. AttachColor(Load) — the Load-derived
     // read IS the RAW edge from the world's write (the WorldColorReady fence
     // dies). ──
     d.Frame.AddPass(
-        (passBase + ".Composite").c_str(), Rendering::PassPhase::kDefault,
+        FogPassName(d, "].Composite"), Rendering::PassPhase::kDefault,
         [&](RenderGraph::RGPassBuilder& p)
         {
-            p.Read(finalFogTex, RenderGraph::RGTextureRead::Sampled);
+            p.Read(integratedTex, RenderGraph::RGTextureRead::Sampled);
             p.Read(depth, RenderGraph::RGTextureRead::Sampled);
             p.Read(exposure.Graph, RenderGraph::RGBufferRead::Storage);
             if (iblIrradianceTex.IsValid())
@@ -1625,14 +1643,14 @@ void VolumetricFogRenderer::DeclareForView(Pipeline::ViewDeclare& d,
             ops.Store = RenderGraph::RGStoreOp::Store;
             p.AttachColor(0, sceneColor, ops);
         },
-        [this, finalFogTex, depth, iblIrradianceTex, iblCubeSampler, missingIrradianceCube, uboBuf, uboOffset, renderW,
+        [this, integratedTex, depth, iblIrradianceTex, iblCubeSampler, missingIrradianceCube, uboBuf, uboOffset, renderW,
          renderH, exposure](RenderGraph::RGContext& ctx)
         {
             auto* dev = ctx.GetDevice();
             auto* cl = ctx.Cmd;
             if (!dev || !cl)
                 return;
-            const auto fogPhysical = ctx.GetTexture(finalFogTex);
+            const auto fogPhysical = ctx.GetTexture(integratedTex);
             const auto depthPhysical = ctx.GetTexture(depth);
             if (!fogPhysical.IsValid() || !depthPhysical.IsValid())
                 return;
@@ -1664,7 +1682,7 @@ void VolumetricFogRenderer::DeclareForView(Pipeline::ViewDeclare& d,
     // For the passes that draw after the composite and fog their blended surfaces by their own
     // distance (volumetric_fog_forward.glsl): the parameters and the volume the composite read.
     d.PublishBuffer(Pipeline::Names::Res::VolumetricFogParams, {uboBuf, uboOffset, sizeof(FogGpuParams), {}});
-    d.PublishTexture(Pipeline::Names::Res::VolumetricFog, finalFogTex);
+    d.PublishTexture(Pipeline::Names::Res::VolumetricFog, integratedTex);
 
     // ── History/state commit, AT DECLARATION (declared == will run). Exec
     // lambdas stayed read-only above; the previous-VP / frame counter / history

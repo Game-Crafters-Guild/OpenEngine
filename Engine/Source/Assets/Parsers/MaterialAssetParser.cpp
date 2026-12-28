@@ -1,6 +1,7 @@
 #include "Assets/Parsers/MaterialAssetParser.h"
 #include "Assets/Parsers/ParserExtractionHelpers.h"
 #include "Assets/MaterialXImport.h"
+#include "Types/PathUtils.h"
 
 #include "AssetCore/DepEdge.h"
 #include "AssetCore/GUID.h"
@@ -10,6 +11,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -64,13 +66,16 @@ bool MaterialAssetParser::ExtractDependencies(const GUID& referrer,
     const size_t firstNonWs = body.find_first_not_of(" \t\r\n");
     if (firstNonWs != std::string::npos && body[firstNonWs] == '<')
     {
-        const std::filesystem::path baseDir = metadata.Path.parent_path();
+        // An image outside the asset source of the document is no edge, as its import does not take it.
         uint32_t ordinal = 0;
         for (const std::string& file : CollectMaterialXTextureFiles(body))
         {
-            const std::string abs = (baseDir / file).lexically_normal().string();
+            const AuthoredPathJoin join =
+                JoinAuthoredPath(metadata.Path, file, metadata.Path.OnDisk().parent_path(), sink.SourceRoot());
+            if (!join.Refusal.empty())
+                continue;
             EmitRefEdge(sink, referrer, DepEdgeKind::MaterialTexture,
-                        "textures[" + std::to_string(ordinal) + "]", ordinal, abs);
+                        "textures[" + std::to_string(ordinal) + "]", ordinal, PathToNativeUtf8(join.File));
             ++ordinal;
         }
         return true;
@@ -84,7 +89,7 @@ bool MaterialAssetParser::ExtractDependencies(const GUID& referrer,
     catch (const std::exception& e)
     {
         Logger::Log::Debug("MaterialAssetParser::ExtractDependencies: JSON parse error in {}: {}",
-                           metadata.Path.string(), e.what());
+                           PathToNativeUtf8(metadata.Path), e.what());
         return false;
     }
     if (!doc.is_object())

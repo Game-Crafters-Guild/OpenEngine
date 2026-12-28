@@ -8,10 +8,13 @@
 #include "Core/Engine.h"
 #include "ECS/World.h"
 #include "Scene/SceneIO.h"
+#include "Types/PathUtils.h"
 #include "UI/UIElement.h"
 
+#include "SceneBackupTestFolders.h"
 #include "TestTempDir.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdlib>
 #include <filesystem>
@@ -226,6 +229,58 @@ TEST_F(OpenSceneResolutionTests, AbsolutePathPassesThroughUnchanged)
     EXPECT_EQ(Canon(*active), Canon(sceneAbs));
 }
 
+// A script can name a scene in other letters than the disk.
+TEST_F(OpenSceneResolutionTests, APathInLowerCaseOpensTheSceneUnderItsNameOnTheDisk)
+{
+    const fs::path sceneAbs = m_SceneDir / "Case_Open.scene";
+    MintScene(sceneAbs);
+    const fs::path lowerCase = FoldPathCase(sceneAbs, PathLetterCase::Ignored);
+    if (!fs::exists(lowerCase))
+        GTEST_SKIP() << "this volume keeps the letter case, so the path in lower case names no file";
+
+    World world;
+    Editor::EditorChangeNotifications notifications;
+    UIElement root("TestRoot");
+    Editor::SceneEditorController controller;
+    controller.AttachToRoot(root, world, notifications, nullptr);
+    ScopedUserDataRedirect prefsGuard(m_AwayDir);
+
+    controller.RequestOpenScene(lowerCase, /*additive*/ false,
+                                Editor::SceneEditorController::OpenRestorePolicy::Discard);
+    controller.Update(nullptr);
+
+    const auto active = controller.GetActiveScenePath();
+    ASSERT_TRUE(active.has_value());
+    EXPECT_EQ(*active, sceneAbs);
+}
+
+// The scene beside the link has the name of the file that the link leads to.
+TEST_F(OpenSceneResolutionTests, ALinkToASceneOpensUnderThePathOfTheLink)
+{
+    MintScene(m_AwayDir / "Town.scene");
+    MintScene(m_SceneDir / "Town.scene");
+    const fs::path link = m_SceneDir / "Level.scene";
+    std::error_code noLink;
+    fs::create_symlink(m_AwayDir / "Town.scene", link, noLink);
+    if (noLink)
+        GTEST_SKIP() << "the system refuses to make a link: " << noLink.message();
+
+    World world;
+    Editor::EditorChangeNotifications notifications;
+    UIElement root("TestRoot");
+    Editor::SceneEditorController controller;
+    controller.AttachToRoot(root, world, notifications, nullptr);
+    ScopedUserDataRedirect prefsGuard(m_AwayDir);
+
+    controller.RequestOpenScene(link, /*additive*/ false,
+                                Editor::SceneEditorController::OpenRestorePolicy::Discard);
+    controller.Update(nullptr);
+
+    const auto active = controller.GetActiveScenePath();
+    ASSERT_TRUE(active.has_value());
+    EXPECT_EQ(*active, link);
+}
+
 TEST_F(OpenSceneResolutionTests, MissingRelativePathFailsCleanlyAnchoredToProjectRoot)
 {
     World world;
@@ -256,6 +311,34 @@ TEST_F(OpenSceneResolutionTests, MissingRelativePathFailsCleanlyAnchoredToProjec
     const std::string rootPrefix = Canon(m_AssetRoot);
     EXPECT_EQ(errFile.rfind(rootPrefix, 0), 0u)
         << "error path '" << errFile << "' should be anchored under '" << rootPrefix << "'";
+}
+
+// A scene whose path passes the 260 characters of a plain Windows path stays in the recent scenes after its open.
+TEST_F(OpenSceneResolutionTests, ASceneInADeepFolderStaysInTheRecentScenes)
+{
+    const SceneBackupTests::ScopedDeepProject project(280);
+    {
+        World savedWorld;
+        Editor::SceneDocumentManager doc;
+        doc.SetWorld(&savedWorld);
+        ASSERT_TRUE(doc.SaveAs(project.ScenePath));
+    }
+    World world;
+    Editor::EditorChangeNotifications notifications;
+    UIElement root("TestRoot");
+    Editor::SceneEditorController controller;
+    controller.AttachToRoot(root, world, notifications, nullptr);
+    ScopedUserDataRedirect prefsGuard(m_AwayDir);
+
+    controller.RequestOpenScene(project.ScenePath, /*additive*/ false,
+                                Editor::SceneEditorController::OpenRestorePolicy::Discard);
+    controller.Update(nullptr);
+    ASSERT_TRUE(controller.GetActiveScenePath().has_value());
+
+    const std::vector<fs::path> recent = controller.GetRecentScenePaths();
+    EXPECT_TRUE(std::ranges::any_of(recent, [&project](const fs::path& scene)
+                                    { return Canon(scene) == Canon(project.ScenePath); }))
+        << "the recent scenes hold " << recent.size() << " scenes and not " << PathToUtf8(project.ScenePath);
 }
 
 } // namespace

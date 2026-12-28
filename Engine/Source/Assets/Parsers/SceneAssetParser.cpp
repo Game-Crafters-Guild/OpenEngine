@@ -1,17 +1,19 @@
 #include "Assets/Parsers/SceneAssetParser.h"
 #include "Assets/Parsers/ParserExtractionHelpers.h"
+#include "../../Scene/QuoteScan.h"
+#include "../../Scene/SceneMarkupComponents.h"
 #include "../../Scene/SceneSectionHeader.h"
 
 #include "AssetCore/DepEdge.h"
 #include "AssetCore/GUID.h"
 #include "Logger/Logger.h"
 #include "Types/FlatMap.h"
+#include "Types/InlineVector.h"
 #include "Types/ParseNumber.h"
 #include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <algorithm>
-#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -34,6 +36,19 @@ std::string_view UnquoteIfPresent(std::string_view s) noexcept
     if (s.size() >= 2 && s.front() == '"' && s.back() == '"')
         return s.substr(1, s.size() - 2);
     return s;
+}
+
+// The part of a value that can name an asset. A text with escapes has a line break, so it names none.
+std::string_view ReferenceTextOf(std::string_view value) noexcept
+{
+    return value.starts_with(Scene::kEscapedTextStart) ? std::string_view() : UnquoteIfPresent(value);
+}
+
+// The text that a load reads from `value`: a text in quotes, or a name without them.
+std::string TextOf(std::string_view value)
+{
+    std::string text;
+    return Scene::ParseQuotedString(value, text) ? text : std::string(value);
 }
 
 // Attribute lookup inside a bracketed AssetRef body: `key="value"`. Returns an
@@ -71,13 +86,29 @@ std::string_view HeaderValue(const Scene::SectionAttributes& attributes, std::st
     return Scene::FindAttribute(attributes, key).value_or(std::string_view{});
 }
 
-// A [resource] path as an edge target: empty for a bare value that is not UTF-8 text, as for an include. The
-// scene reader holds a header value as a view of the line, and only a quoted value has a quote before it.
+// A [resource] path as an edge target: empty when it is not valid UTF-8 text.
 std::string_view ResourcePathTarget(std::string_view path)
 {
-    if (path.empty() || *(path.data() - 1) == '"' || IsValidUtf8(path))
-        return path;
-    return {};
+    return IsValidUtf8(path) ? path : std::string_view{};
+}
+
+void WarnInvalidUtf8ResourcePath(const std::filesystem::path& filePath,
+                                 size_t lineNumber,
+                                 std::string_view resourceId)
+{
+    const std::string file = PathToUtf8(filePath);
+    if (!resourceId.empty() && IsValidUtf8(resourceId) && !ContainsControlCharacter(resourceId))
+    {
+        Logger::Log::Warning(
+            "'{}' line {}: the path of [resource id=\"{}\"] is not UTF-8 text, so the scene does not use the "
+            "file it names and an export does not ship it. Save the file as UTF-8 text.",
+            file, lineNumber, resourceId);
+        return;
+    }
+    Logger::Log::Warning(
+        "'{}' line {}: the path of [resource] is not UTF-8 text, so the scene does not use the file it names "
+        "and an export does not ship it. Save the file as UTF-8 text.",
+        file, lineNumber);
 }
 
 // The edges of one asset reference that carries a GUID, a path, or both, resolved as the
@@ -155,13 +186,10 @@ std::pair<std::string_view, std::string_view> TryParseFieldAssignment(std::strin
     // a quoted value. INI-style comments are well-defined as starting at
     // either column 0 or after at least one whitespace; the
     // outside-quotes-only rule catches both.
-    bool inQuotes = false;
+    Scene::QuoteScan quotes(rhs);
     for (size_t i = 0; i < rhs.size(); ++i)
     {
-        const char c = rhs[i];
-        if (c == '"')
-            inQuotes = !inQuotes;
-        else if (c == ';' && !inQuotes)
+        if (!quotes.IsInText(i) && rhs[i] == ';')
         {
             rhs = Scene::TrimLineSpace(rhs.substr(0, i));
             break;
@@ -175,27 +203,36 @@ std::pair<std::string_view, std::string_view> TryParseFieldAssignment(std::strin
     return {lhs, rhs};
 }
 
-// A mark-up entity's components that are conversation or shape rather than scene
-// content: the title, and the spline that is a path mark-up's shape. They are not
-// editor-only on any other entity.
-constexpr std::string_view kMarkupComponent = "Markup";
-constexpr std::array<std::string_view, 2> kMarkupOwnedComponents = {"Name", "Spline"};
-
-// `text` without a prefab override's address: the part after the first '/', which never occurs in
-// a component name or a field ("lid/MeshRenderer.material" reads as "MeshRenderer.material").
-std::string_view WithoutOverrideAddress(std::string_view text)
+// `text` split on the first '/', returning {address, remainder} (or {"", text} when absent).
+// '/' never occurs in a component name or a field ("lid/MeshRenderer.material" splits into
+// {"lid", "MeshRenderer.material"}).
+std::pair<std::string_view, std::string_view> SplitOverrideAddress(std::string_view text)
 {
     const size_t slash = text.find('/');
-    return slash == std::string_view::npos ? text : Scene::TrimLineSpace(text.substr(slash + 1));
+    if (slash == std::string_view::npos)
+        return {{}, text};
+    return {Scene::TrimLineSpace(text.substr(0, slash)), Scene::TrimLineSpace(text.substr(slash + 1))};
 }
 
-// The component a section line belongs to, as the scene reader reads it: `Component` of
-// a `Component.field = value` line, of a bare `Component` line, and of a prefab override's
-// `-Component` removal or `+Component` addition, each with or without an `address/` in front.
-// Empty for a header, a comment, a blank line, a `-entity address` removal, or anything else.
-std::string_view LineComponent(std::string_view line)
+// `text` without a prefab override's address: the part after the first '/'.
+std::string_view WithoutOverrideAddress(std::string_view text)
 {
-    std::string_view trimmed = Scene::TrimLineSpace(line);
+    return SplitOverrideAddress(text).second;
+}
+
+// The override address (empty on an [entity] or prefab root line) and component token of one
+// section line, as the scene reader reads it. `component` is empty for headers, comments, blank
+// lines, `-entity address` removals, and unrecognized lines.
+struct LineComponentTarget
+{
+    std::string_view address;
+    std::string_view component;
+    bool isRemoval = false;
+};
+
+LineComponentTarget ParseLineComponentTarget(std::string_view line)
+{
+    const std::string_view trimmed = Scene::TrimLineSpace(line);
     if (trimmed.empty() || trimmed.front() == ';' || trimmed.front() == '[')
         return {};
     if (trimmed.front() == '-' || trimmed.front() == '+')
@@ -206,43 +243,55 @@ std::string_view LineComponent(std::string_view line)
             rest.substr(0, kRemovedEntityWord.size()) == kRemovedEntityWord &&
             (rest[kRemovedEntityWord.size()] == ' ' || rest[kRemovedEntityWord.size()] == '\t'))
             return {};
-        return WithoutOverrideAddress(rest);
+        const auto [address, component] = SplitOverrideAddress(rest);
+        return {address, component, trimmed.front() == '-'};
     }
     if (trimmed.find('=') == std::string_view::npos && trimmed.find('.') == std::string_view::npos)
-        return trimmed;
-    const std::string_view lhs = WithoutOverrideAddress(TryParseFieldAssignment(line).first);
-    return lhs.substr(0, lhs.find('.'));
+        return {{}, trimmed, false};
+    const std::string_view lhs = TryParseFieldAssignment(line).first;
+    if (lhs.empty())
+        return {};
+    const auto [address, rest] = SplitOverrideAddress(lhs);
+    const size_t dot = rest.find('.');
+    if (dot == std::string_view::npos || dot == rest.size() - 1)
+        return {};
+    const std::string_view component = Scene::TrimLineSpace(rest.substr(0, dot));
+    const std::string_view field = Scene::TrimLineSpace(rest.substr(dot + 1));
+    if (component.empty() || field.empty())
+        return {};
+    return {address, component, false};
 }
 
-bool IsMarkupOwnedComponent(std::string_view component)
-{
-    return std::any_of(kMarkupOwnedComponents.begin(), kMarkupOwnedComponents.end(),
-                       [component](std::string_view owned) { return EqualsIgnoreCase(component, owned); });
-}
-
-// Appends the lines [first, last) of one section to `out`, without the lines a game
-// export drops. Under an [entity] or [prefab] instance header (`componentSection`)
-// those are the editor-only components' lines and, when the section carries a
-// `Markup` line, the mark-up's own Name and Spline lines; any other section is kept.
+// Appends lines [first, last) of one section to `out` without lines a game export drops.
+// Under an [entity] or [prefab] header (`componentSection`), drops editor-only components and,
+// for each override address carrying Markup (empty on [entity] or root), its Name and Spline lines.
 void AppendExportedSection(const std::vector<std::string_view>& lines, size_t first, size_t last,
                            bool componentSection,
                            const std::function<bool(std::string_view)>& isEditorOnly, std::string& out)
 {
-    bool carriesMarkup = false;
+    InlineVector<std::string_view, 4> markupAddresses;
     if (componentSection)
     {
-        for (size_t i = first; i < last && !carriesMarkup; ++i)
-            carriesMarkup = EqualsIgnoreCase(LineComponent(lines[i]), kMarkupComponent);
+        for (size_t i = first; i < last; ++i)
+        {
+            const LineComponentTarget target = ParseLineComponentTarget(lines[i]);
+            if (!target.isRemoval && Scene::IsMarkupComponent(target.component) &&
+                std::find(markupAddresses.begin(), markupAddresses.end(), target.address) == markupAddresses.end())
+                markupAddresses.PushBack(target.address);
+        }
     }
 
     for (size_t i = first; i < last; ++i)
     {
         if (componentSection)
         {
-            const std::string_view component = LineComponent(lines[i]);
-            if (!component.empty())
+            const LineComponentTarget target = ParseLineComponentTarget(lines[i]);
+            if (!target.component.empty())
             {
-                if ((carriesMarkup && IsMarkupOwnedComponent(component)) || isEditorOnly(component))
+                const bool carriesMarkup =
+                    std::find(markupAddresses.begin(), markupAddresses.end(), target.address) != markupAddresses.end();
+                if ((carriesMarkup && Scene::IsMarkupOwnedComponent(target.component)) ||
+                    isEditorOnly(target.component))
                     continue;
             }
         }
@@ -291,8 +340,10 @@ bool SceneAssetParser::ExtractDependencies(const GUID& referrer,
 
     std::string_view view(body);
     size_t lineStart = 0;
+    size_t lineNumber = 0;
     while (lineStart <= view.size())
     {
+        ++lineNumber;
         const size_t lineEnd = view.find('\n', lineStart);
         const std::string_view line = view.substr(
             lineStart,
@@ -312,7 +363,7 @@ bool SceneAssetParser::ExtractDependencies(const GUID& referrer,
             const std::string_view authored = HeaderValue(headerAttributes, "path");
             std::filesystem::path included = PathFromUtf8IfValid(authored).value_or(std::filesystem::path{});
             if (included.is_relative() && !included.empty())
-                included = metadata.Path.parent_path() / included;
+                included = metadata.Path.OnDisk().parent_path() / included;
             if (included.is_absolute())
             {
                 DepEdge edge;
@@ -331,12 +382,16 @@ bool SceneAssetParser::ExtractDependencies(const GUID& referrer,
         if (sectionHeader && headerType == "resource")
         {
             currentSection.clear();
+            const std::string_view resourceId = HeaderValue(headerAttributes, "id");
+            const std::string_view authoredPath = HeaderValue(headerAttributes, "path");
+            const std::string_view targetPath = ResourcePathTarget(authoredPath);
+            if (!authoredPath.empty() && targetPath.empty())
+                WarnInvalidUtf8ResourcePath(metadata.Path, lineNumber, resourceId);
             DepEdge edge;
             edge.Referrer = referrer;
             edge.Kind = m_Type == AssetType::Prefab ? DepEdgeKind::PrefabComponent : DepEdgeKind::SceneResource;
-            edge.FieldLocator = "resources[" + std::string(HeaderValue(headerAttributes, "id")) + "]";
-            EmitAssetRefEdges(edge, HeaderValue(headerAttributes, "guid"),
-                              ResourcePathTarget(HeaderValue(headerAttributes, "path")), ordinal, sink);
+            edge.FieldLocator = "resources[" + std::string(resourceId) + "]";
+            EmitAssetRefEdges(edge, HeaderValue(headerAttributes, "guid"), targetPath, ordinal, sink);
             continue;
         }
 
@@ -356,7 +411,7 @@ bool SceneAssetParser::ExtractDependencies(const GUID& referrer,
         edge.Referrer = referrer;
         edge.Kind = m_Type == AssetType::Prefab ? DepEdgeKind::PrefabComponent : DepEdgeKind::SceneEntityComponent;
         edge.FieldLocator = currentSection + "." + std::string(lhs);
-        const AssetReferenceText reference = ReadReferenceValue(UnquoteIfPresent(rhs));
+        const AssetReferenceText reference = ReadReferenceValue(ReferenceTextOf(rhs));
         EmitAssetRefEdges(edge, reference.Guid, reference.Path, ordinal, sink);
     }
 
@@ -390,7 +445,7 @@ using ResourceHeaders = FlatMap<std::string_view, SceneAssetParser::AssetReferen
 // The reference a field value names (ReadReferenceValue); a `#id` value names its [resource] header's reference.
 SceneAssetParser::AssetReferenceText ReadAssetReference(std::string_view value, const ResourceHeaders& resources)
 {
-    value = UnquoteIfPresent(value);
+    value = ReferenceTextOf(value);
     if (value.size() > 1 && value.front() == '#')
     {
         if (const SceneAssetParser::AssetReferenceText* reference = resources.Find(value.substr(1)))
@@ -456,7 +511,7 @@ std::vector<SceneAssetParser::MeshRendererRecord> SceneAssetParser::ReadMeshRend
         else if (name == "meshId")
             record.MeshId = static_cast<uint32_t>(ParseUnsigned(rhs).value_or(0));
         else if (name == "meshName")
-            record.MeshName = std::string(UnquoteIfPresent(rhs));
+            record.MeshName = TextOf(rhs);
         else if (name == "meshNameHash")
             record.MeshNameHash = ParseUnsigned(rhs).value_or(0);
         else if (name == "meshPrimitive")

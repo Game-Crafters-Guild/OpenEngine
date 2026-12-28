@@ -1,5 +1,6 @@
 #include "InspectorRegistry.h"
 #include "Inspectors/AtmosphericCloudLayerInspector.h"
+#include "Inspectors/EditWindows/EntityEditWindows.h"
 #include "Inspectors/PostProcessEffects/BloomEffectInspector.h"
 #include "Inspectors/PostProcessEffects/ColorFilterEffectInspector.h"
 #include "Inspectors/PostProcessEffects/FilmSimulationEffectInspector.h"
@@ -7,6 +8,7 @@
 #include "Inspectors/PostProcessEffects/VolumetricFogEffectInspector.h"
 #include "Inspectors/PostProcessEffects/VhsEffectInspector.h"
 #include "Inspectors/InspectorUIHelpers.h"
+#include "Panels/ColorPicker.h"
 
 #include "Components/Rendering/PostProcessEffects/AtmosphericCloudLayer.h"
 #include "Components/Rendering/PostProcessEffects/BloomEffect.h"
@@ -15,6 +17,7 @@
 #include "Components/Rendering/PostProcessEffects/HeightFogEffect.h"
 #include "Components/Rendering/PostProcessEffects/VolumetricFogEffect.h"
 #include "Components/Rendering/PostProcessEffects/VhsEffect.h"
+#include "Components/Transform.h"
 #include "Core/Engine.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
@@ -22,6 +25,7 @@
 #include "Input/KeyCodes.h"
 #include "Scripting/ScriptsConfig.h"
 #include "Types/Color.h"
+#include "Types/StringId.h"
 #include "UI/Controls/FloatField.h"
 #include "UI/Controls/Label.h"
 #include "UI/Controls/Slider.h"
@@ -33,8 +37,10 @@
 
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -92,7 +98,7 @@ ECS::EntityHandle CreateComponent(ECS::World& world)
     }
     if constexpr (std::is_same_v<TComponent, VolumeFog>)
         component.FogGlowEnabled = true;
-    return world.Create(component).GetHandle();
+    return world.Create(Components::Transform{}, component).GetHandle();
 }
 
 template<typename TComponent, auto TColor>
@@ -117,6 +123,7 @@ struct PickerCase
 {
     const char* Name;
     const char* Row;
+    ECS::ComponentTypeId Inspected;
     void (*Register)();
     ECS::EntityHandle (*Create)(ECS::World&);
     ColorLinear (*Read)(const ECS::World&, ECS::EntityHandle);
@@ -128,8 +135,9 @@ struct PickerCase
 template<typename TComponent, auto TColor, auto TOther>
 PickerCase MakePickerCase(const char* name, const char* row, void (*registerInspector)(), float intensity)
 {
-    return {name, row, registerInspector, CreateComponent<TComponent, TColor>, ReadColor<TComponent, TColor>,
-            SetOtherValue<TComponent, TOther>, ReadOtherValue<TComponent, TOther>, intensity};
+    return {name, row, ECS::GetComponentTypeId<TComponent>(), registerInspector, CreateComponent<TComponent, TColor>,
+            ReadColor<TComponent, TColor>, SetOtherValue<TComponent, TOther>, ReadOtherValue<TComponent, TOther>,
+            intensity};
 }
 
 using EditorTesting::FindFirst;
@@ -185,10 +193,11 @@ protected:
         {
             OpenedArgb = argb;
             OpenedIntensity = intensity;
-            Callbacks = std::move(callbacks);
+            Editor::EditWindowScope* scope = callbacks.scope;
+            Callbacks = scope->Bind(std::move(callbacks));
         };
-        const auto typeId = World.GetEntityArchetype(Entity)->GetSignature().GetComponents()[0];
-        InspectorFn* inspector = InspectorRegistry::Get().TryGetComponentInspector(typeId);
+        EditWindows.Serve(context);
+        InspectorFn* inspector = InspectorRegistry::Get().TryGetComponentInspector(GetParam().Inspected);
         ASSERT_NE(inspector, nullptr);
         (*inspector)(context);
     }
@@ -221,6 +230,7 @@ protected:
     ECS::World World;
     ECS::EntityHandle Entity{};
     Editor::UndoRedoService Undo;
+    Editor::EntityEditWindows EditWindows;
     UIElement Root;
     std::optional<ColorPickerCallbacks> Callbacks;
     std::uint32_t OpenedArgb = 0;
@@ -250,6 +260,21 @@ TEST_P(InspectorEffectColorPickerTests, PreviewAndApplyResumeAfterRepeatedSettle
     Undo.Redo();
     Undo.Redo();
     ExpectColor(0.0f, 0.0f, intensity);
+}
+
+// The color picker stays open while another scene opens, and a person clicks in it.
+TEST_P(InspectorEffectColorPickerTests, AnOpenPickerLeavesTheEffectOfAnotherScene)
+{
+    OpenPicker();
+    ASSERT_TRUE(Callbacks);
+    Callbacks->onValueChanging(kRed, GetParam().Intensity);
+    Undo.Clear();
+    World.Clear();
+    ASSERT_EQ(GetParam().Create(World), Entity) << "control: the other scene gives the handle to its own effect";
+    Callbacks->onValueChanging(kGreen, GetParam().Intensity);
+    Callbacks->onApply(kBlue, GetParam().Intensity);
+    ExpectColor(1.0f, 1.0f, 1.0f);
+    EXPECT_EQ(Undo.GetUndoCount(), 0u);
 }
 
 TEST_P(InspectorEffectColorPickerTests, CancelRestoresTheSavedColorAndKeepsLaterComponentFields)
@@ -349,6 +374,80 @@ INSTANTIATE_TEST_SUITE_P(EffectRows, InspectorEffectColorPickerTests, ::testing:
     MakePickerCase<VolumeFog, &VolumeFog::FogGlowTint, &VolumeFog::Density>("VolumeFogGlow", "Tint", RegisterVolumetricFogEffectInspector, 2.0f),
     MakePickerCase<Vhs, &Vhs::DateBurnColor, &Vhs::Intensity>("VhsDateBurn", "Date Burn Color", RegisterVhsEffectInspector, 1.0f),
     MakePickerCase<Vhs, &Vhs::OverlayColor, &Vhs::Intensity>("VhsTransport", "Transport Color", RegisterVhsEffectInspector, 1.0f)),
+    [](const ::testing::TestParamInfo<PickerCase>& parameter) { return parameter.param.Name; });
+
+// The rows whose effect renders a color of any brightness.
+class InspectorBrightEffectColorTests : public InspectorEffectColorPickerTests
+{
+};
+
+TEST_P(InspectorBrightEffectColorTests, ABrightColorOpensThePickerAtItsBrightnessAndKeepsItWithAnotherHue)
+{
+    OpenPicker();
+    ASSERT_TRUE(Callbacks);
+    const float intensity = GetParam().Intensity;
+    Callbacks->onApply(kRed, intensity);
+    ExpectColor(intensity, 0.0f, 0.0f);
+    BuildInspector(true);
+    OpenPicker(kRed, intensity);
+    Callbacks->onApply(kGreen, OpenedIntensity);
+    ExpectColor(0.0f, intensity, 0.0f);
+}
+
+// The picker as its window wires it: each change is a preview, and the Apply button ends the session.
+TEST_P(InspectorBrightEffectColorTests, ADraggedAndATypedBrightnessAreOneUndoStepEach)
+{
+    const auto openWindow = [this](ColorPicker& picker)
+    {
+        ColorPickerValue value = ColorPickerValueFromArgb(OpenedArgb);
+        value.intensity = OpenedIntensity;
+        picker.SetValue(value);
+        picker.SetOnChange([this](const ColorPickerValue& changed)
+                           { Callbacks->onValueChanging(ColorPickerValueToArgb(changed), changed.intensity); });
+    };
+    const auto apply = [this](const ColorPicker& picker)
+    { Callbacks->onApply(ColorPickerValueToArgb(picker.GetValue()), picker.GetValue().intensity); };
+
+    OpenPicker();
+    ASSERT_TRUE(Callbacks);
+    ColorPicker dragged;
+    openWindow(dragged);
+    std::vector<Slider*> sliders;
+    EditorTesting::CollectAll<Slider>(dragged, sliders);
+    ASSERT_EQ(sliders.size(), 2u);
+    for (const float place : {2.0f, 3.0f, 4.0f})
+        sliders[1]->SetValue(place);
+    apply(dragged);
+    ExpectColor(4.0f, 4.0f, 4.0f);
+    EXPECT_EQ(Undo.GetUndoCount(), 1u) << "a drag is not one step";
+
+    BuildInspector(true);
+    OpenPicker(0xFFFFFFFFu, 4.0f);
+    ColorPicker typed;
+    openWindow(typed);
+    auto* field = dynamic_cast<FloatField*>(typed.FindById(HashStringId("colorpicker-hdr-value")));
+    ASSERT_NE(field, nullptr);
+    field->OnFocusChanged(true);
+    auto* input = FindFirst<TextInput>(*field);
+    ASSERT_NE(input, nullptr);
+    input->OnKey(Input::kKeyCode_A, Input::kModControl, nullptr);
+    for (const char letter : std::string("146"))
+        input->OnChar(static_cast<unsigned char>(letter));
+    input->OnKey(Input::kKeyCode_Enter, 0, nullptr);
+    apply(typed);
+    ExpectColor(146.0f, 146.0f, 146.0f);
+    EXPECT_EQ(Undo.GetUndoCount(), 2u) << "a typed number is not one step";
+
+    Undo.Undo();
+    ExpectColor(4.0f, 4.0f, 4.0f);
+    Undo.Undo();
+    ExpectColor(1.0f, 1.0f, 1.0f);
+}
+
+INSTANTIATE_TEST_SUITE_P(EffectRows, InspectorBrightEffectColorTests, ::testing::Values(
+    MakePickerCase<Film, &Film::HalationTint, &Film::HalationIntensity>("FilmHalation", "Halation Tint", RegisterFilmSimulationEffectInspector, 40.0f),
+    MakePickerCase<HeightFog, &HeightFog::Emissive, &HeightFog::Density>("HeightFogEmissive", "Emissive", RegisterHeightFogEffectInspector, 40.0f),
+    MakePickerCase<VolumeFog, &VolumeFog::Emission, &VolumeFog::Density>("VolumeFogEmission", "Emission", RegisterVolumetricFogEffectInspector, 40.0f)),
     [](const ::testing::TestParamInfo<PickerCase>& parameter) { return parameter.param.Name; });
 
 // The same inspector build, for the number rows of an effect section.

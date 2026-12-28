@@ -14,8 +14,8 @@ class Label;
 class Button;
 
 // Minimal “Save As” modal for scenes. Browse opens Platform::SelectFolder where an OS
-// dialog can name a project location, and an in-project folder chooser where the project
-// tree is sandboxed from the OS (Platform::ProjectStorageIsSandboxed).
+// dialog can name a project location (Platform::SupportsFolderPicker), and an in-project
+// folder chooser elsewhere.
 class SaveSceneAsModal final : public UIElement
 {
   public:
@@ -34,10 +34,14 @@ class SaveSceneAsModal final : public UIElement
 
   private:
     void OnBrowseClicked();
-    void OnSaveClicked();
+    // Saves the scene, or asks when its file is there. `answersQuestion` is true for the Save button alone, and not for
+    // the second press of a double click: it comes before the person has read the question.
+    void RequestSave(bool answersQuestion);
     void OnCancelClicked();
     void CommitSave(const std::filesystem::path& outPath);
-    void ClearOverwritePrompt();
+    void ShowWarning(const std::string& text);
+    // Hides the warning and drops the question about an existing file, so the next save asks again.
+    void ClearWarning();
     // Fill the folder list with the current directory's immediate subfolders (plus
     // an up entry, bounded at the project root). The in-project chooser, used where
     // an OS folder dialog cannot name a location inside the project.
@@ -50,7 +54,7 @@ class SaveSceneAsModal final : public UIElement
     UIElement* m_FolderList = nullptr;    // In-project folder chooser rows; empty when hidden.
     TextField* m_NameField = nullptr;
     Label* m_DirLabel = nullptr;
-    Label* m_OverwriteWarningLabel = nullptr;
+    Label* m_WarningLabel = nullptr;
     Button* m_SaveButton = nullptr;
 
     bool m_PendingOverwrite = false;

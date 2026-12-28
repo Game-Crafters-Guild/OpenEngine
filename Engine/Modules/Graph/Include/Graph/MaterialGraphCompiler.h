@@ -4,7 +4,6 @@
 
 #include "Rendering/ShaderGraph/SgTypes.h"
 
-#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -27,14 +26,6 @@ class MaterialGraphCompiler
 {
   public:
     static MaterialGraphCompileResult Compile(const Graph::Model& model);
-
-    static bool WriteCompiledSurfaceToFile(const std::string& glslSource,
-                                           const std::filesystem::path& outputPath);
-    static bool WriteCompiledVertexModifierToFile(const std::string& glslSource,
-                                                  const std::filesystem::path& outputPath);
-
-    // Load a .graph JSON file and compile. Convenience for MaterialCompiler.
-    static MaterialGraphCompileResult CompileFromFile(const std::filesystem::path& graphPath);
 };
 
 } // namespace GameEngine

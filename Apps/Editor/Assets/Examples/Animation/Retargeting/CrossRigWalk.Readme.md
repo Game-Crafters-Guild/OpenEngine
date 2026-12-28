@@ -41,19 +41,19 @@ The scene ships without a character model or clip. Assign your own:
      plays it.
 5. Hit Play. The first time the clip plays, the animation system sees
    that it was authored on another skeleton and sets up retargeting with
-   no dialog: it reads `<Source>_to_<Target>.retargetmap.json` next to the
-   character mesh when that file exists, or builds the map in memory and
-   writes no file, and adds a `HumanoidRetargeterComponent` that uses it.
+   no dialog: it uses the retarget map that names the two models, or
+   builds the map in memory and writes no file, and adds a
+   `HumanoidRetargeterComponent` that uses it.
    The log records each step:
 
    ```
    [AnimationSystem] auto-bootstrap: cross-rig detected (...)
-   [AnimationSystem] auto-bootstrap: built in-memory RetargetMap (<source> -> <target>)
+   [Retarget] built the retarget map of '<source>' -> '<target>' in memory
    [AnimationSystem] auto-bootstrap: cross-rig clip routed via HumanoidRetargetSystem (...)
    ```
 
-   The `built in-memory RetargetMap` line appears only when no map file
-   is at that path.
+   The `built the retarget map` line appears only when no map file
+   names the two models.
 
 6. The character walks in place.
 

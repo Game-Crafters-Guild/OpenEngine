@@ -197,7 +197,7 @@ TEST(RGSubmission, AccelerationStructureReaderWaitsForItsBuildAcrossQueues)
         EXPECT_NE(b.Resource, tlas) << "the graph recorded a barrier for an acceleration structure";
 }
 
-// Review fix (4): timeline values must come from PERSISTENT counters. Frames
+// Timeline values must come from PERSISTENT counters. Frames
 // overlap in flight — restarting at 1 every frame would collide with frame
 // N-1's still-pending signal of the same value.
 TEST(RGSubmission, TimelineValuesPersistAcrossFrames)
@@ -218,7 +218,7 @@ TEST(RGSubmission, TimelineValuesPersistAcrossFrames)
     EXPECT_EQ(frame(), 3u);
 }
 
-// Review fix (M5): on devices whose compute queue aliases graphics (MoltenVK),
+// On devices whose compute queue aliases graphics (MoltenVK),
 // the physical-queue remap collapses the fork/join into ONE submission with no
 // semaphores — same graph, no pointless splits.
 TEST(RGSubmission, AliasedPhysicalQueuesCollapseSubmissions)
@@ -752,6 +752,7 @@ TEST(RGSubmission, ComputePassWithNoGraphicsBesideItRunsOnTheGraphicsQueue)
     RGPassId b = g.AddPass({"DepthResolve", 0, RGQueue::Compute});
     g.Read(b, depth, RGAccess::Sampled);
     g.Write(b, resolved, RGAccess::StorageWrite);
+    g.RequestAsyncCompute(b);
     RGPassId c = g.AddPass({"World", 0, RGQueue::Graphics});
     g.Read(c, resolved, RGAccess::StorageRead);
     g.Write(c, color, RGAccess::ColorAttachment);
@@ -784,6 +785,7 @@ TEST(RGSubmission, ComputePassBesideTheNextGraphicsPassKeepsItsQueue)
     RGPassId build = g.AddPass({"HZBBuild", 0, RGQueue::Compute});
     g.Read(build, depth, RGAccess::Sampled);
     g.Write(build, hzb, RGAccess::StorageWrite);
+    g.RequestAsyncCompute(build);
     RGPassId world = g.AddPass({"World", 0, RGQueue::Graphics});
     g.Read(world, normals, RGAccess::Sampled);
     g.Write(world, color, RGAccess::ColorAttachment);
@@ -820,6 +822,7 @@ TEST(RGSubmission, ComputePassBeforeALayoutChangeOfItsInputRunsOnTheGraphicsQueu
     RGPassId build = g.AddPass({"HZBBuild", 0, RGQueue::Compute});
     g.Read(build, depth, RGAccess::Sampled);
     g.Write(build, hzb, RGAccess::StorageWrite);
+    g.RequestAsyncCompute(build);
     RGPassId world = g.AddPass({"World", 0, RGQueue::Graphics});
     g.Read(world, depth, RGAccess::DepthRead);
     g.Write(world, color, RGAccess::ColorAttachment);
@@ -856,6 +859,7 @@ TEST(RGSubmission, PlacedPassesReportTheirExecutionQueueAndSubmission)
     RGPassId build = g.AddPass({"HZBBuild", 0, RGQueue::Compute});
     g.Read(build, depth, RGAccess::Sampled);
     g.Write(build, hzb, RGAccess::StorageWrite);
+    g.RequestAsyncCompute(build);
     RGPassId world = g.AddPass({"World", 0, RGQueue::Graphics});
     g.Read(world, normals, RGAccess::Sampled);
     g.Write(world, color, RGAccess::ColorAttachment);
@@ -889,6 +893,7 @@ TEST(RGSubmission, PlacedPassesReportTheirExecutionQueueAndSubmission)
     RGPassId b = moved.AddPass({"DepthResolve", 0, RGQueue::Compute});
     moved.Read(b, movedDepth, RGAccess::Sampled);
     moved.Write(b, resolved, RGAccess::StorageWrite);
+    moved.RequestAsyncCompute(b);
     RGPassId c = moved.AddPass({"World", 0, RGQueue::Graphics});
     moved.Read(c, resolved, RGAccess::StorageRead);
     moved.Write(c, movedColor, RGAccess::ColorAttachment);
@@ -921,6 +926,7 @@ TEST(RGSubmission, ComputeRunReadByTheNextGraphicsPassMovesAsAWhole)
     RGPassId resolve = g.AddPass({"DepthResolve", 0, RGQueue::Compute});
     g.Read(resolve, depth, RGAccess::Sampled);
     g.Write(resolve, resolved, RGAccess::StorageWrite);
+    g.RequestAsyncCompute(resolve);
     RGPassId world = g.AddPass({"World", 0, RGQueue::Graphics});
     g.Read(world, resolved, RGAccess::StorageRead);
     g.Write(world, color, RGAccess::ColorAttachment);
@@ -960,9 +966,11 @@ TEST(RGSubmission, KeptComputeRunEndsThePreviousRunAfterTheLastFeederOfAnyMember
     RGPassId readFirst = g.AddPass({"ReadFirst", 0, RGQueue::Compute});
     g.Read(readFirst, first, RGAccess::StorageRead);
     g.Write(readFirst, firstOut, RGAccess::StorageWrite);
+    g.RequestAsyncCompute(readFirst);
     RGPassId readSecond = g.AddPass({"ReadSecond", 0, RGQueue::Compute});
     g.Read(readSecond, second, RGAccess::StorageRead);
     g.Write(readSecond, secondOut, RGAccess::StorageWrite);
+    g.RequestAsyncCompute(readSecond);
     RGPassId compose = g.AddPass({"Compose", 0, RGQueue::Graphics});
     g.Read(compose, firstOut, RGAccess::StorageRead);
     g.Read(compose, secondOut, RGAccess::StorageRead);
@@ -1005,6 +1013,7 @@ TEST(RGSubmission, ComputePassBesideTheRestOfTheRunEndsTheRunAfterItsInput)
     RGPassId build = g.AddPass({"HZBBuild", 0, RGQueue::Compute});
     g.Read(build, visible, RGAccess::StorageRead);
     g.Write(build, hzb, RGAccess::StorageWrite);
+    g.RequestAsyncCompute(build);
     RGPassId cull = g.AddPass({"OcclusionCull", 0, RGQueue::Graphics});
     g.Read(cull, hzb, RGAccess::StorageRead);
     g.Write(cull, out, RGAccess::ColorAttachment);
@@ -1042,6 +1051,7 @@ TEST(RGSubmission, KeptComputeRunEndsTheNextRunBeforeItsFirstConsumer)
     RGPassId resolve = g.AddPass({"DepthResolve", 0, RGQueue::Compute});
     g.Read(resolve, visible, RGAccess::StorageRead);
     g.Write(resolve, resolved, RGAccess::StorageWrite);
+    g.RequestAsyncCompute(resolve);
     RGPassId grade = g.AddPass({"Grade", 0, RGQueue::Graphics});
     g.Read(grade, color, RGAccess::Sampled);
     g.Write(grade, graded, RGAccess::ColorAttachment);
@@ -1062,7 +1072,89 @@ TEST(RGSubmission, KeptComputeRunEndsTheNextRunBeforeItsFirstConsumer)
     EXPECT_EQ(g.WaitedSubmission(*w), 2u) << "the wait names the submission that signals it";
 }
 
-// Under the collapsed map placement changes nothing: every pass keeps its declared queue label.
+// Two compute passes with graphics work beside them that do not ask for the compute queue: both run on
+// the graphics queue and the frame is one submission with no wait.
+TEST(RGSubmission, ComputePassesThatDoNotAskForTheComputeQueueMakeOneSubmission)
+{
+    RGGraph g;
+    g.BeginFrame();
+    RGResourceId history = Buf(g, "History");
+    RGResourceId depth = Tex(g, "Depth");
+    RGResourceId visible = Buf(g, "Visible");
+    RGResourceId args = Buf(g, "Args");
+    RGResourceId color = Tex(g, "Color");
+    RGResourceId out = Tex(g, "Out");
+    g.MarkExternal(out);
+    RGPassId snapshot = g.AddPass({"Snapshot", 0, RGQueue::Compute});
+    g.Write(snapshot, history, RGAccess::StorageWrite);
+    RGPassId pre = g.AddPass({"DepthPrepass", 0, RGQueue::Graphics});
+    g.Write(pre, depth, RGAccess::DepthWrite);
+    g.Write(pre, visible, RGAccess::StorageWrite);
+    RGPassId drain = g.AddPass({"Drain", 0, RGQueue::Compute});
+    g.Read(drain, visible, RGAccess::StorageRead);
+    g.Write(drain, args, RGAccess::StorageWrite);
+    RGPassId world = g.AddPass({"World", 0, RGQueue::Graphics});
+    g.Read(world, depth, RGAccess::DepthRead);
+    g.Write(world, color, RGAccess::ColorAttachment);
+    RGPassId transparent = g.AddPass({"Transparent", 0, RGQueue::Graphics});
+    g.Read(transparent, history, RGAccess::StorageRead);
+    g.Read(transparent, args, RGAccess::IndirectRead);
+    g.Read(transparent, color, RGAccess::Sampled);
+    g.Write(transparent, out, RGAccess::ColorAttachment);
+    BakePlaced(g);
+
+    ASSERT_EQ(g.ScheduledOrder(), (std::vector<RGPassId>{snapshot, pre, drain, world, transparent}));
+    EXPECT_EQ(g.PassExecutionQueue(snapshot), RGQueue::Graphics);
+    EXPECT_EQ(g.PassExecutionQueue(drain), RGQueue::Graphics);
+    ASSERT_EQ(g.Submissions().size(), 1u);
+    EXPECT_EQ(g.Submissions()[0].PhysicalQueue, 0u);
+    EXPECT_EQ(TotalWaits(g), 0u);
+}
+
+// One pass that asks keeps its whole compute run on the compute queue, and the run's submission names it.
+TEST(RGSubmission, ComputeRunWithOnePassThatAsksKeepsItsQueueAndNamesThatPass)
+{
+    RGGraph g;
+    g.BeginFrame();
+    RGResourceId depth = Tex(g, "Depth");
+    RGResourceId normals = Tex(g, "Normals");
+    RGResourceId minMax = Buf(g, "MinMax");
+    RGResourceId hzb = Buf(g, "HZB");
+    RGResourceId color = Tex(g, "Color");
+    RGResourceId out = Tex(g, "Out");
+    g.MarkExternal(color);
+    g.MarkExternal(out);
+    RGPassId pre = g.AddPass({"DepthPrepass", 0, RGQueue::Graphics});
+    g.Write(pre, depth, RGAccess::DepthWrite);
+    g.Write(pre, normals, RGAccess::ColorAttachment);
+    RGPassId reduce = g.AddPass({"DepthMinMax", 0, RGQueue::Compute});
+    g.Read(reduce, depth, RGAccess::Sampled);
+    g.Write(reduce, minMax, RGAccess::StorageWrite);
+    RGPassId build = g.AddPass({"HZBBuild", 0, RGQueue::Compute});
+    g.Read(build, depth, RGAccess::Sampled);
+    g.Write(build, hzb, RGAccess::StorageWrite);
+    g.RequestAsyncCompute(build);
+    RGPassId world = g.AddPass({"World", 0, RGQueue::Graphics});
+    g.Read(world, normals, RGAccess::Sampled);
+    g.Write(world, color, RGAccess::ColorAttachment);
+    RGPassId cull = g.AddPass({"OcclusionCull", 0, RGQueue::Graphics});
+    g.Read(cull, minMax, RGAccess::StorageRead);
+    g.Read(cull, hzb, RGAccess::StorageRead);
+    g.Write(cull, out, RGAccess::ColorAttachment);
+    BakePlaced(g);
+
+    ASSERT_EQ(g.ScheduledOrder(), (std::vector<RGPassId>{pre, reduce, build, world, cull}));
+    EXPECT_EQ(g.PassExecutionQueue(reduce), RGQueue::Compute);
+    EXPECT_EQ(g.PassExecutionQueue(build), RGQueue::Compute);
+    ASSERT_EQ(g.Submissions().size(), 4u);
+    EXPECT_EQ(g.Submissions()[1].Queue, RGQueue::Compute);
+    EXPECT_EQ(g.Submissions()[1].AsyncComputeRequester, build) << "the submission names the pass that asked";
+    for (uint32_t s : {0u, 2u, 3u})
+        EXPECT_EQ(g.Submissions()[s].AsyncComputeRequester, kInvalidId) << "submission " << s;
+}
+
+// Under the collapsed map placement changes nothing: every pass keeps its declared queue label,
+// and no submission names a requester because none runs on a separate compute queue.
 TEST(RGSubmission, CollapsedQueueMapPlacesNothing)
 {
     RGGraph g;
@@ -1072,6 +1164,7 @@ TEST(RGSubmission, CollapsedQueueMapPlacesNothing)
     RGResourceId color = Tex(g, "Color");
     g.MarkExternal(color);
     RGPassId b = g.AddPass({"DepthResolve", 0, RGQueue::Compute});
+    g.RequestAsyncCompute(b);
     g.Write(b, resolved, RGAccess::StorageWrite);
     RGPassId a = g.AddPass({"DepthPrepass", 0, RGQueue::Graphics});
     g.Read(a, resolved, RGAccess::StorageRead);
@@ -1088,6 +1181,7 @@ TEST(RGSubmission, CollapsedQueueMapPlacesNothing)
 
     ASSERT_EQ(g.Submissions().size(), 1u);
     EXPECT_EQ(g.Submissions()[0].Queue, RGQueue::Compute) << "the label of the first declared pass";
+    EXPECT_EQ(g.Submissions()[0].AsyncComputeRequester, kInvalidId) << "the submission runs on the graphics queue";
 }
 
 // A same-physical transition is untouched — no placement, so the recording path
@@ -1386,6 +1480,47 @@ void DeclareSingleAccessFrame(RGGraph& g, RGQueue queue, bool writes)
     Bake(g);
 }
 } // namespace
+
+TEST(RGSubmissionCrossFrame, ReadThenWriteSharesOneRecordButTheNextSubmissionKeepsItsOwn)
+{
+    RGGraph g;
+    DeclareExposureFrame(g);
+    // The compute snapshot reads and rewrites the same buffer. Graphics reads it in a later submission.
+    EXPECT_EQ(g.PlannedImportAccessCount(), 2u);
+    const uint64_t snapshot = SubmissionOn(g, RGQueue::Compute).SignalValue;
+
+    DeclareSingleAccessFrame(g, RGQueue::Graphics, /*writes=*/false);
+    const RGSemaphoreWait* wait = FindWait(SubmissionOn(g, RGQueue::Graphics), RGQueue::Compute);
+    ASSERT_NE(wait, nullptr);
+    EXPECT_EQ(wait->Value, snapshot);
+}
+
+TEST(RGSubmissionCrossFrame, ASecondReadThatChangesLayoutCountsAsAWrite)
+{
+    RGGraph g;
+    g.BeginFrame();
+    const RGResourceId image = Tex(g, "History");
+    g.MarkImported(image, RGImageLayout::ShaderReadOnly);
+    g.SetCrossFramePhysical(image, kExposurePhysical);
+    const RGResourceId sink = Buf(g, "Sink");
+    g.MarkExternal(sink);
+    const RGPassId sample = g.AddPass({"Sample"});
+    g.Read(sample, image, RGAccess::Sampled);
+    g.Write(sample, sink, RGAccess::StorageWrite);
+    const RGPassId load = g.AddPass({"Load"});
+    g.Read(load, image, RGAccess::StorageRead);
+    g.Write(load, sink, RGAccess::StorageWrite);
+    g.AddOrderingEdge(sample, load);
+    Bake(g);
+
+    ASSERT_EQ(g.LivePassCount(), 2u);
+    ASSERT_EQ(g.Submissions().size(), 1u);
+    EXPECT_EQ(g.PlannedImportAccessCount(), 1u);
+    uint64_t waits[kQueueCount];
+    g.CrossFrameAccesses().CollectWaits({kExposurePhysical, RGResourceKind::Texture},
+                                        static_cast<uint8_t>(RGQueue::Compute), /*writes=*/false, waits);
+    EXPECT_EQ(waits[static_cast<uint8_t>(RGQueue::Graphics)], g.Submissions().front().SignalValue);
+}
 
 TEST(RGSubmissionCrossFrame, ComputeRewriteWaitsForThePreviousFramesGraphicsRead)
 {

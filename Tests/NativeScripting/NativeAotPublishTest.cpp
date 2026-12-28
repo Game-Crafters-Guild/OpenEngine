@@ -1,10 +1,13 @@
 // The NativeAOT script publish of a ship-optimized build: BuildPipeline copies
 // the library `dotnet publish` writes, by name, out of the publish directory.
 // The name comes from ILCompiler's naming rule, so it is checked against a real
-// publish on each host rather than against a platform convention.
+// publish on each host rather than against a platform convention. The export
+// reads the scripts' IL from the publish's intermediate folder, also checked
+// against a real publish.
 
 #include "Engine/Build/BuildPipeline.h"
 #include "Engine/Build/CancellableShellProcess.h"
+#include "Engine/Build/MaterialVariantCookTool.h"
 #include "Engine/Build/NativeAotProject.h"
 #include "Engine/Build/NativeAotPublish.h"
 
@@ -18,7 +21,9 @@
 #include <fstream>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -99,4 +104,47 @@ TEST(NativeAotPublish, PublishWritesTheLibraryTheBuildPipelineCopies)
         << "BuildPipeline copies '" << GameEngine::kNativeAotPublishedLibraryName
         << "', but the publish directory holds:\n"
         << ListDirectory(publishDir);
+}
+
+// A Visual Studio environment holds Platform=<architecture>, and MSBuild takes it as its Platform property, which
+// moves its default intermediate folder. The export reads the scripts' IL where this publish wrote it.
+TEST(NativeAotPublish, ThePublishCompilesTheScriptsWhereTheExportReadsThemWithPlatformInItsEnvironment)
+{
+    std::string dotnetError;
+    const fs::path dotnet = GameEngine::BuildPipeline::ResolveDotnetForPackaging({}, dotnetError);
+    ASSERT_FALSE(dotnet.empty()) << dotnetError;
+
+    using GameEngine::TestUtils::MakeUniqueTempDirectory;
+    const GameEngine::TestUtils::ScopedTempDir scratch(MakeUniqueTempDirectory("NativeAotPublishPlatform"));
+    const fs::path& root = scratch.Path();
+    const fs::path project = root / (std::string(GameEngine::kNativeAotProjectName) + ".csproj");
+    WriteTextFile(project, kProjectXml);
+    WriteTextFile(root / "NativeAotPublishProbe.cs", kExportSource);
+
+    // The architecture of the runtime identifier, and another one: the publish gives its own Platform (NETSDK1032).
+    const std::string_view rid = GameEngine::kNativeAotRuntimeIdentifier;
+    const std::string_view ownArchitecture = rid.substr(rid.rfind('-') + 1);
+    const std::string_view otherArchitecture = ownArchitecture == "x64" ? "arm64" : "x64";
+    {
+        SCOPED_TRACE("another architecture in Platform");
+        const GameEngine::Testing::ScopedEnvVar platform("Platform", otherArchitecture);
+        const GameEngine::ShellProcessResult result = Publish(dotnet, project, root / "publish-other");
+        ASSERT_EQ(result.exitCode, 0) << result.output;
+    }
+    const GameEngine::Testing::ScopedEnvVar platform("Platform", ownArchitecture);
+    const GameEngine::ShellProcessResult result = Publish(dotnet, project, root / "publish");
+    ASSERT_EQ(result.exitCode, 0) << result.output;
+
+    // The IL files that the publish wrote: not its reference assemblies, and not ILC's native files, which on Windows
+    // have the same name.
+    const fs::path assemblyName = std::string(GameEngine::kNativeAotProjectName) + ".dll";
+    std::vector<fs::path> written;
+    for (const fs::directory_entry& entry : fs::recursive_directory_iterator(root / "obj"))
+    {
+        const fs::path folder = entry.path().parent_path().filename();
+        if (entry.path().filename() == assemblyName && folder != "ref" && folder != "refint" && folder != "native")
+            written.push_back(entry.path());
+    }
+    ASSERT_EQ(written.size(), 1u) << "the publish wrote the IL " << written.size() << " times";
+    EXPECT_EQ(written[0], GameEngine::NativeAotCompiledScripts(root));
 }

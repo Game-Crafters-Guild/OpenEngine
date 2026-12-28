@@ -16,106 +16,113 @@ namespace GameEngine {
  * disagrees with this one the moment a type is added — derive from the list
  * instead.
  *
+ * Each entry is the enumerator and the type's name as a user reads it, in title
+ * case with no "Asset" word (AssetTypeDisplayName): the Editor's asset picker
+ * reads "Search <name> assets...".
+ *
  * Entry order is the persisted enum value: append new types, never insert.
  */
 #define GE_ASSET_TYPE_LIST(X) \
-    X(Unknown) \
-    X(Texture) \
-    X(CubeLut) \
-    X(Model) \
-    X(Audio) \
-    X(Script) \
-    X(Scene) \
-    X(Material) \
-    X(Shader) \
-    X(RenderPipeline) \
-    X(Font) \
-    X(Animation) \
+    X(Unknown, "") \
+    X(Texture, "Texture") \
+    X(CubeLut, "Cube LUT") \
+    X(Model, "Model") \
+    X(Audio, "Audio") \
+    X(Script, "Script") \
+    X(Scene, "Scene") \
+    X(Material, "Material") \
+    X(Shader, "Shader") \
+    X(RenderPipeline, "Render Pipeline") \
+    X(Font, "Font") \
+    X(Animation, "Animation") \
     /* Named animation entries backed by GUID references (.animlib JSON) */ \
-    X(AnimationLibrary) \
+    X(AnimationLibrary, "Animation Library") \
     /* State machine / blend tree controller (.animcontroller JSON) */ \
-    X(AnimationController) \
+    X(AnimationController, "Animation Controller") \
     /* 2D frame animation set (.spriteframes JSON) */ \
-    X(SpriteFrames) \
+    X(SpriteFrames, "Sprite Frames") \
     /* Composite multi-track timeline (.timeline JSON, references Animation by GUID) */ \
-    X(Timeline) \
+    X(Timeline, "Timeline") \
     /* Lane-based clip arrangement (.clipset JSON, references Animation by GUID) */ \
-    X(ClipSet) \
+    X(ClipSet, "Clip Set") \
     /* UI layout markup (typically .uxml; some .xml classify as UILayout after sniffing) */ \
-    X(UILayout) \
+    X(UILayout, "UI Layout") \
     /* UI stylesheet (typically .css/.uss) */ \
-    X(UIStyle) \
+    X(UIStyle, "Style Sheet") \
     /* Node graph (game logic / material) */ \
-    X(Graph) \
+    X(Graph, "Graph") \
     /* Generic XML documents (not necessarily UI) */ \
-    X(XML) \
+    X(XML, "XML") \
     /* Media formats */ \
-    X(Video) \
+    X(Video, "Video") \
     /* Navigation formats */ \
-    X(NavigationGrid) \
+    X(NavigationGrid, "Navigation Grid") \
     /* Saved world-space ocean depth grid (.oceandepth) */ \
-    X(OceanDepthCache) \
+    X(OceanDepthCache, "Ocean Depth Cache") \
     /* Asset-backed ocean wave spectrum override (.oceanspectrum) */ \
-    X(OceanWaveSpectrum) \
+    X(OceanWaveSpectrum, "Ocean Wave Spectrum") \
     /* Periodic CPU FFT collision frames (.oceanfft) */ \
-    X(OceanFFTCollision) \
+    X(OceanFFTCollision, "Ocean FFT Collision") \
     /* Typed ocean simulation settings (.oceansettings) */ \
-    X(OceanSettings) \
+    X(OceanSettings, "Ocean Settings") \
     /* Live-linked renderer/surface preset (.oceanpreset) */ \
-    X(OceanPreset) \
+    X(OceanPreset, "Ocean Preset") \
     /* Humanoid retargeting: JSON-backed assets. \
        Canonical humanoid skeleton definition (.profile.json) */ \
-    X(SkeletonProfile) \
+    X(SkeletonProfile, "Skeleton Profile") \
     /* Per-mesh retarget metadata (.humanoidrig.json) */ \
-    X(HumanoidRig) \
+    X(HumanoidRig, "Humanoid Rig") \
     /* Source -> target retarget settings (.retargetmap.json) */ \
-    X(RetargetMap) \
+    X(RetargetMap, "Retarget Map") \
     /* Native C++ user-script source (.cpp/.h/.hpp). Watched + compiled into a \
        hot-reloadable user DLL by the NativeScripting module (spec phase-2). */ \
-    X(NativeSource) \
+    X(NativeSource, "C++ Source") \
     /* .flareatlas JSON: texture ref + name->UV table */ \
-    X(FlareAtlas) \
+    X(FlareAtlas, "Flare Atlas") \
     /* .lensflare JSON: globals + elements, references a FlareAtlas */ \
-    X(LensFlareDefinition) \
+    X(LensFlareDefinition, "Lens Flare") \
     /* Terrain heightmap raw formats (.r16 = uint16 samples, .r32 = float32 \
        samples; square dimensions inferred from file size at decode). 16-bit \
        PNG heightmaps import as regular Texture assets and are referenced from \
        the Terrain component by GUID — textures own .png. */ \
-    X(TerrainHeightmap) \
+    X(TerrainHeightmap, "Terrain Heightmap") \
     /* A single terrain sculpt/paint zone's brush-authored payload (.tzone): \
        a zone-sized R32F height-offset field or R8 weight mask plus its \
        dimensions. GUID-referenced from a TerrainSculptZone / TerrainPaintZone \
        component; authored in place by the terrain brush (edit-pipeline sec 9.3). */ \
-    X(TerrainZoneData) \
+    X(TerrainZoneData, "Terrain Zone Data") \
     /* A terrain's authored height layer (.gepage height store): the sculpt's \
        pages on a fixed 2^-14 m lattice, saved next to the scene. \
        GUID-referenced from the Terrain component's heightLayer field; written \
        by the editor's save flush. The derived page caches under .Cache use \
        the same extension and are never scanned. */ \
-    X(TerrainHeightLayer) \
+    X(TerrainHeightLayer, "Terrain Height Layer") \
     /* A terrain's ordered material list (.terrainmatlib JSON): the authored \
        records its surface shades with, each keyed by a stable slot ID that the \
        painted splat stores. GUID-referenced from the Terrain component, so one \
        library can back several terrains. */ \
-    X(TerrainMaterialLibrary) \
+    X(TerrainMaterialLibrary, "Terrain Material Library") \
     /* Pose graph (.animgraph JSON). Evaluated at runtime; node-graph authoring is later. */ \
-    X(AnimationGraph) \
+    X(AnimationGraph, "Animation Graph") \
     /* A particle processor stack (.particlestack): JSON as authored, cooked binary in a \
        packaged game. GUID-referenced from ParticleEmitter3D. */ \
-    X(ParticleStack) \
+    X(ParticleStack, "Particle Stack") \
     /* A navigation surface's baked tiles (.navsurface), written beside the scene \
        when it is saved. GUID-referenced from NavigationSurface's BakedData. */ \
-    X(NavigationSurfaceData) \
+    X(NavigationSurfaceData, "Navigation Surface Data") \
     /* A Day Cycle profile (.daycycle.json): tracks keyed over the sun's elevation, \
        edited in the Day Cycle window. */ \
-    X(DayCycleProfile) \
+    X(DayCycleProfile, "Day Cycle Profile") \
     /* Reusable entity hierarchy placed in scenes (.prefab, scene text with one root) */ \
-    X(Prefab) \
+    X(Prefab, "Prefab") \
     /* An AI program's option set with its difficulty presets (.aioptions JSON). \
        Compiled into a program by AiRegistry::CompileProgram. */ \
-    X(AiOptionSet) \
+    X(AiOptionSet, "AI Option Set") \
     /* An AI state-tree program (.scribe JSON), compiled at load into AI::StateTreeProgram. */ \
-    X(AiStateTree)
+    X(AiStateTree, "AI Program") \
+    /* A Particle Sheet (.particlesheet JSON): the textures that give a Lit particle its cells and \
+       its directional light. GUID-referenced from ParticleRenderer. */ \
+    X(ParticleSheet, "Particle Sheet")
 
 /**
  * @brief Asset types supported by the engine
@@ -123,7 +130,7 @@ namespace GameEngine {
  * Generated from GE_ASSET_TYPE_LIST — add types there, not here.
  */
 enum class AssetType {
-#define GE_ASSET_TYPE_ENUMERATOR(name) name,
+#define GE_ASSET_TYPE_ENUMERATOR(name, displayName) name,
     GE_ASSET_TYPE_LIST(GE_ASSET_TYPE_ENUMERATOR)
 #undef GE_ASSET_TYPE_ENUMERATOR
 };
@@ -156,6 +163,13 @@ enum class AssetLoadPriority {
  * @return String representation of the asset type
  */
 String AssetTypeToString(AssetType type);
+
+/**
+ * @brief The type's name as a user reads it ("Day Cycle Profile"), from GE_ASSET_TYPE_LIST
+ * @param type The asset type
+ * @return The name, or an empty string for Unknown and for a value outside the enum
+ */
+String AssetTypeDisplayName(AssetType type);
 
 /**
  * @brief Convert a type name produced by AssetTypeToString back to its AssetType

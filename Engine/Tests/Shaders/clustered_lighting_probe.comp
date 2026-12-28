@@ -4,7 +4,7 @@
 // results[i] uses the relative inputs (ge_cameraPosRel, ge_viewRel, vPosRel).
 layout(local_size_x = 1) in;
 
-// The adapter's LightUBO. The test binds zeros: no directional light.
+// The adapter's LightUBO.
 layout(set = 0, binding = 6) uniform LightUBO {
     mat4 uLightVP;
     vec4 uLightDirWorld;
@@ -14,6 +14,10 @@ layout(set = 0, binding = 6) uniform LightUBO {
     vec4 uSecondaryCount;
     vec4 uSecondaryDirs[3];
     vec4 uSecondaryColors[3];
+    vec4 uWind;
+    vec4 uWaterLight;
+    vec4 uWaterDryMin[4];
+    vec4 uWaterDryMax[4];
 } Light;
 
 #include "Includes/clustered_lighting.glsl"
@@ -46,6 +50,11 @@ void main()
     so.baseColor = vec3(0.8);
     so.roughness = 0.3;
     so.normalWS = normalize(s.normal.xyz);
+
+    // The water above the point, as the forward adapter sets it.
+    ge_waterLight = GE_WaterLight(Light.uWaterLight.xyz,
+                                  GE_WaterDepthAbove(posRel + ge_renderOrigin.xyz * ge_renderOrigin.w,
+                                                     Light.uWaterLight.w, Light.uWaterDryMin, Light.uWaterDryMax));
 
     vec3 viewRel = normalize(ge_cameraPosRel.xyz - posRel);
     float depthRel = (ge_viewRel * vec4(posRel, 1.0)).z;

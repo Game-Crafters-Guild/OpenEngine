@@ -38,9 +38,9 @@ struct PackageModuleRecord
     std::string Prebuilt; // optional package-relative prebuilt-binaries dir
 };
 
-// Parsed package.json (decision 2026-07-15: plain npm-schema-compatible
-// package.json; engine fields are top-level and npm tooling ignores them;
-// unknown fields are ignored here for the same forward compatibility).
+// Parsed package.json, a plain npm-schema-compatible file: engine fields are
+// top-level and npm tooling ignores them; unknown fields are ignored here for
+// the same forward compatibility.
 // A key the schema once had is NOT unknown: "defines" and "alwaysShip" are
 // refused by name so a stale manifest fails loudly instead of shipping under
 // a rule it no longer states (see TryParsePackageManifest).

@@ -1,0 +1,76 @@
+/* The dialogs that Settings opens (Apps/Editor/Include/Panels/SettingsDialogs). */
+
+.settings-dialog {
+	position: absolute;
+	left: 0px;
+	top: 0px;
+	width: 100%;
+	height: 100%;
+	z-index: 10000;
+	background-color: rgba(0, 0, 0, 0.6);
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	pointer-events: auto;
+}
+
+.settings-dialog-window {
+	display: flex;
+	flex-direction: column;
+	background-color: #252526;
+	border: 1px solid var(--ui_color_border_subtle);
+	border-radius: 10px;
+	max-width: 85%;
+	overflow: hidden;
+}
+
+.settings-dialog-window-400 {
+	width: 400px;
+}
+
+.settings-dialog-window-500 {
+	width: 500px;
+}
+
+.settings-dialog-header {
+	padding: 16px 20px 14px 20px;
+	background-color: #1e1e1e;
+	border-bottom: 1px solid var(--ui_color_bg_item_hover);
+}
+
+.settings-dialog-title {
+	color: #ededed;
+	font-size: 16px;
+	font-weight: 600;
+}
+
+.settings-dialog-content {
+	padding: 20px;
+}
+
+.settings-dialog-message {
+	color: #cfcfcf;
+	font-size: 13px;
+}
+
+.settings-dialog-list {
+	max-height: 280px;
+	padding: 8px 20px;
+}
+
+.settings-dialog-list-row {
+	display: flex;
+	flex-direction: row;
+	align-items: center;
+	padding: 6px 0px;
+}
+
+.settings-dialog-footer {
+	display: flex;
+	flex-direction: row;
+	justify-content: flex-end;
+	gap: 8px;
+	padding: 14px 20px;
+	background-color: #1e1e1e;
+	border-top: 1px solid var(--ui_color_bg_item_hover);
+}

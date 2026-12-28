@@ -10,9 +10,12 @@ namespace GameEngine::Editor
 
 class SettingsStore;
 
-// Project settings key naming the scene the editor opens with the project; the
-// value is asset-relative ("Scenes/Main.scene"), the form build.globalScenes uses.
-inline constexpr const char* kProjectStartupSceneKey = "project.startupScene";
+// The title of the notice about a project that does not open.
+inline constexpr const char* kProjectNotOpenedTitle = "Project could not be opened";
+
+// Why the editor does not open the project in the folder `project`, with the fix: its copy did not finish, or a newer
+// version of the engine saved it. Empty when the editor opens it.
+std::string DescribeUnopenableProject(const std::filesystem::path& project);
 
 // What a project says about the scene it opens on, gathered by the caller.
 struct ProjectStartupSceneCandidates

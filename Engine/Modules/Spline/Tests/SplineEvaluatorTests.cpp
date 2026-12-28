@@ -309,6 +309,29 @@ TEST(SplineEvaluator, ClosestPointXZDoesNotCullTheNearestSegmentByAltitude)
     EXPECT_NEAR(xz.Position.y, 100.0f, 0.3f) << "the broad phase culled the XZ-nearest segment";
 }
 
+// Two segments equally near a point: the answer is the first one, also when the box of the other is nearer. So an edit
+// of one segment cannot change which of two others answers.
+TEST(SplineEvaluator, ClosestPointXZTakesTheFirstOfTwoEquallyNearSegments)
+{
+    SplineData s;
+    s.Type = SplineType::Linear;
+    s.AddPoint({-5, 0, 0});
+    s.AddPoint({-5, 0, 10});
+    s.AddPoint({-40, 0, 10});
+    s.AddPoint({-40, 0, -40});
+    s.AddPoint({5, 0, -40});
+    s.AddPoint({5, 0, 0});
+    s.AddPoint({5, 0, 10});
+    for (SplineControlPoint& point : s.Points)
+        point.Radius = 1.0f;
+    s.Points.back().Radius = 3.0f;
+    RebuildSplineCache(s);
+
+    const ClosestPointResult closest = FindClosestPointXZ(s, 0.0f, 2.0f);
+    EXPECT_EQ(closest.SegmentIndex, 0u);
+    EXPECT_FLOAT_EQ(closest.Position.x, -5.0f);
+}
+
 TEST(SplineEvaluator, SignedDistanceXZIsNegativeInsideAnElevatedClosedLoop)
 {
     // A closed loop 50 units up: everything it encloses is inside its footprint,
@@ -911,4 +934,39 @@ TEST(SplineEvaluator, SingleZeroHandleCubicBezierUsesLimitingControlDirection)
     collapsedEnd.SetPointTangents(0, {0.0f, 0.0f, 0.0f}, {6.0f, 0.0f, 0.0f});
     RebuildSplineCache(collapsedEnd);
     ExpectNear(Evaluate(collapsedEnd, 1.0f).Forward, {1.0f, 0.0f, 0.0f}, kTol);
+}
+
+// The ground bake and the closest-point search skip a segment by its box, so no point of the curve may leave it.
+TEST(SplineEvaluator, ASegmentBoxHoldsItsWholeCurve)
+{
+    // Sharp bends: the curve passes its control points and turns between the samples of the box.
+    const std::vector<Vector3> points = {{0.0f, 8.2f, 0.0f},    {74.0f, 8.9f, 36.8f}, {32.7f, 8.9f, 72.4f},
+                                         {56.9f, 10.8f, 113.5f}, {81.6f, 12.4f, 66.0f}, {41.4f, 13.4f, 49.1f},
+                                         {22.0f, 13.6f, -22.7f}, {100.1f, 14.1f, -81.3f}};
+    for (const SplineType type : {SplineType::CatmullRom, SplineType::CubicBezier, SplineType::Linear})
+        for (const bool closed : {false, true})
+        {
+            SplineData spline;
+            spline.Type = type;
+            spline.Closed = closed;
+            for (const Vector3& point : points)
+                spline.AddPoint(point, 2.0f);
+            for (uint32 point = 0; type == SplineType::CubicBezier && point < points.size(); ++point)
+                spline.SetPointTangents(point, {-37.0f, 3.0f, 25.0f}, {41.0f, -2.0f, 29.0f});
+            RebuildSplineCache(spline);
+            constexpr uint32 kSteps = 1000;
+            const uint32 segments = spline.GetSegmentCount();
+            for (uint32 step = 0; step <= segments * kSteps; ++step)
+            {
+                const uint32 segment = std::min(step / kSteps, segments - 1u);
+                const Vector3 at = EvaluatePosition(spline, static_cast<float32>(step) / static_cast<float32>(segments * kSteps));
+                const AABB& box = spline.SegmentBounds[segment];
+                const Vector3 radius(2.0f, 2.0f, 2.0f);
+                const Vector3 low = at - radius - box.min;
+                const Vector3 high = box.max - at - radius;
+                ASSERT_GE(std::min({low.x, low.y, low.z, high.x, high.y, high.z}), 0.0f)
+                    << "type " << static_cast<int>(type) << ", closed " << closed << ", segment " << segment << ", step "
+                    << step % kSteps;
+            }
+        }
 }

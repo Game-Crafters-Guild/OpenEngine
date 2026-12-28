@@ -14,7 +14,7 @@ class Button;
 class SearchDialog;
 struct AgentSessionChoice;
 
-/// The AI Assistant panel's Session control: a button beside the connection dropdown,
+/// The AI Assistant panel's Session control: a button beside the provider button,
 /// shown for a local connection, that opens a searchable list of the connection's
 /// sessions in the project (AgentSessionSearchProvider). Opening it asks the
 /// controller to read the sessions; the list fills in when the read ends.

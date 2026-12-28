@@ -5,6 +5,7 @@
 #include "AssetCore/GUID.h"
 #include "Assets/Parsers/ParserExtractionHelpers.h"
 #include "Core/Engine.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <utility>
@@ -61,8 +62,7 @@ std::optional<AgentCallResource> AgentCallResourceResolver::Resolve(std::string_
             return resource;
     }
     resource.Path = metadata.Path;
-    // The stem as the asset was spelled; the database's path is case-folded.
-    resource.Name = metadata.Name + metadata.Extension;
+    resource.Name = PathToUtf8(resource.Path.filename());
     resource.Type = metadata.Type;
     resource.Found = true;
     return resource;

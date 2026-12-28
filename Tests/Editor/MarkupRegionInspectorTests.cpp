@@ -19,6 +19,8 @@
 #include "Components/Transform.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
+#include "Input/InputSystem.h"
+#include "Input/KeyCodes.h"
 #include "Editor/Registries/MarkupActionRegistry.h"
 #include "EditorChangeNotifications.h"
 #include "InspectorRegistry.h"
@@ -27,6 +29,7 @@
 #include "SceneView/TransformTool.h"
 #include "Mathematics/Geometry.h"
 #include "Mathematics/Quaternion.h"
+#include "Panels/Inspector/InspectorFocusKeeper.h"
 #include "ScopedEditorUserDataRoot.h"
 #include "Spline/SplineData.h"
 #include "SplineECS/SplineService.h"
@@ -36,6 +39,7 @@
 #include "UI/Controls/Label.h"
 #include "UI/Controls/Slider.h"
 #include "UI/Controls/Toggle.h"
+#include "UI/UIManager.h"
 #include "UI/UiContext.h"
 #include "UI/UiDispatcher.h"
 #include "UndoRedo/UndoRedoService.h"
@@ -415,6 +419,41 @@ TEST_F(MarkupRegionInspectorTest, TheMemberCheckboxesAndSwitchWriteTheListOneUnd
     Undo.Undo();
     EXPECT_EQ(RegionOf(forest).MemberCount, 0u);
     EXPECT_FALSE(Undo.CanUndo());
+}
+
+// A checked mark-up goes to the end of the members, so the rows change places with the rebuild. The next Space takes
+// the same mark-up out again and touches no other.
+TEST_F(MarkupRegionInspectorTest, ASecondSpaceInTheMemberListActsOnTheSameMarkup)
+{
+    const ECS::EntityHandle forest = CreateRegion(kForest);
+    for (const char* const title : {"North", "East", "South"})
+        World.AddComponentImmediate(CreateBox(Vector3(50.0f, 4.0f, 50.0f), Vector3(20.0f, 8.0f, 20.0f)),
+                                    Components::MakeName(title));
+    UIManager ui{nullptr};
+    ui.SetRoot(std::make_unique<UIElement>());
+    UIElement& inspector = *ui.GetRootElement();
+    const auto rebuild = [&] {
+        const Editor::InspectorFocusKeeper keepFocus(inspector);
+        inspector.RemoveAllChildren();
+        inspector.AddChild(BuildSection<Components::Markup>(forest));
+    };
+    const auto pressSpace = [&ui] {
+        (void)ui.OnKey(Input::kKeyCode_Space, Input::kKeyActionPress, 0);
+        (void)ui.OnKey(Input::kKeyCode_Space, Input::kKeyActionRelease, 0);
+    };
+    rebuild();
+    std::vector<Toggle*> toggles;
+    for (Toggle* const toggle : FindAll<Toggle>(inspector))
+        if (toggle->HasClass("entity-member-toggle"))
+            toggles.push_back(toggle);
+    ASSERT_EQ(toggles.size(), 3u);
+    ui.FocusElement(toggles.back());
+
+    pressSpace();
+    ASSERT_EQ(RegionOf(forest).MemberCount, 1u);
+    rebuild();
+    pressSpace();
+    EXPECT_EQ(RegionOf(forest).MemberCount, 0u);
 }
 
 // Convert to Region on a box is one undo step: the box becomes a region over its footprint at its

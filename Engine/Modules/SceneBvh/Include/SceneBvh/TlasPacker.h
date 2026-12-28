@@ -45,7 +45,11 @@ namespace GameEngine::SceneBvh
 //            is already published as a sphere-proxy light, so the probe trace
 //            must not add it again on a ray hit (the hardware lane reads the
 //            same fact from GPUInstance.flags bit 6).
-//   [17..27] zero
+//   [17]     1.0 when this instance's material draws both faces, else 0. The
+//            probe classification reads a back face of such a surface as a
+//            surface, not as the inside of a solid (the hardware lane reads
+//            GPUInstance.flags bit 12).
+//   [18..27] zero
 //
 // The local ray direction is left UNNORMALIZED on purpose: the ray parameter t
 // is then identical in local and world space, so best-t comparisons stay valid
@@ -108,6 +112,10 @@ struct TlasInstance
     // Emissive already published as a DDGI sphere-proxy light; exclude it from
     // per-hit emissive so the energy is not counted twice.
     bool GIEmitter = false;
+
+    // The material draws both faces: a back-face hit is a surface, not the
+    // inside of a solid.
+    bool DoubleSided = false;
 };
 
 struct PackedTlas

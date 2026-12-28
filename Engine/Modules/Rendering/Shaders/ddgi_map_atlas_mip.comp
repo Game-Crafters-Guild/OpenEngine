@@ -1,0 +1,100 @@
+#version 450
+
+// 2x2 box downsample from single-mip view mip-1 to single-mip view mip of DDGIMaterialMapAtlas.
+// At mip 6 (1x1) for diffuse layers, stores the linear mean into the 4-byte fallback buffers.
+// When uSlotRange.z != 0, writes retained diffuse layer means for (layer, slot) pairs in one dispatch.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2DArray uSrcMip;
+layout(set = 0, binding = 1, rgba8) writeonly uniform image2DArray uDstMip;
+
+layout(std140, set = 0, binding = 2) uniform DDGIMapMipParams
+{
+    uvec4 uLayerAndDims;  // x=layer, y=dstSize (32..1), z=dstMip (1..6), w=isDiffuseLayer (1/0)
+    uvec4 uSlotRange;     // x=firstIndex, y=count, z=batchWritebackMode (0=single mip, 1=layer/slot pairs)
+} DDGIParams;
+
+layout(std430, set = 0, binding = 3) readonly buffer DDGIMipSlotList
+{
+    uint ge_ddgiMipSlots[];
+};
+
+layout(std430, set = 0, binding = 4) buffer DDGIMeanDiffuseOut
+{
+    uint ge_ddgiMeanDiffuse[];
+};
+
+struct GE_DDGIMipMapRow
+{
+    vec4 Layers;
+};
+
+layout(std430, set = 0, binding = 5) buffer DDGIMapTableOut
+{
+    GE_DDGIMipMapRow ge_ddgiMapTableOut[];
+};
+
+void main()
+{
+    if (DDGIParams.uSlotRange.z != 0u)
+    {
+        uint pairIndex = gl_WorkGroupID.x * 64u + gl_LocalInvocationIndex;
+        uint pairCount = DDGIParams.uSlotRange.y;
+        if (pairIndex >= pairCount)
+            return;
+
+        uint base = DDGIParams.uSlotRange.x + pairIndex * 2u;
+        uint maxSlots = uint(ge_ddgiMipSlots.length());
+        if (base + 1u >= maxSlots)
+            return;
+
+        int layer = int(ge_ddgiMipSlots[base]);
+        uint slot = ge_ddgiMipSlots[base + 1u];
+        vec4 c00 = texelFetch(uSrcMip, ivec3(0, 0, layer), 0);
+        vec4 c10 = texelFetch(uSrcMip, ivec3(1, 0, layer), 0);
+        vec4 c01 = texelFetch(uSrcMip, ivec3(0, 1, layer), 0);
+        vec4 c11 = texelFetch(uSrcMip, ivec3(1, 1, layer), 0);
+        vec4 avg = 0.25 * (c00 + c10 + c01 + c11);
+        uint packed = packUnorm4x8(clamp(avg, vec4(0.0), vec4(1.0)));
+        float encodedZ = -float((packed & 0x00FFFFFFu) + 1u);
+        if (slot < uint(ge_ddgiMeanDiffuse.length()))
+            ge_ddgiMeanDiffuse[slot] = packed;
+        if (slot < uint(ge_ddgiMapTableOut.length()))
+            ge_ddgiMapTableOut[slot].Layers.z = encodedZ;
+        return;
+    }
+
+    ivec2 dst = ivec2(gl_GlobalInvocationID.xy);
+    int dstSize = int(DDGIParams.uLayerAndDims.y);
+    if (dst.x >= dstSize || dst.y >= dstSize)
+        return;
+
+    int layer = int(DDGIParams.uLayerAndDims.x);
+    ivec2 srcBase = dst * 2;
+    vec4 c00 = texelFetch(uSrcMip, ivec3(srcBase + ivec2(0, 0), layer), 0);
+    vec4 c10 = texelFetch(uSrcMip, ivec3(srcBase + ivec2(1, 0), layer), 0);
+    vec4 c01 = texelFetch(uSrcMip, ivec3(srcBase + ivec2(0, 1), layer), 0);
+    vec4 c11 = texelFetch(uSrcMip, ivec3(srcBase + ivec2(1, 1), layer), 0);
+    vec4 avg = 0.25 * (c00 + c10 + c01 + c11);
+    imageStore(uDstMip, ivec3(dst, layer), avg);
+
+    if (DDGIParams.uLayerAndDims.z == 6u && DDGIParams.uLayerAndDims.w != 0u && dst.x == 0 && dst.y == 0)
+    {
+        uint packed = packUnorm4x8(clamp(avg, vec4(0.0), vec4(1.0)));
+        float encodedZ = -float((packed & 0x00FFFFFFu) + 1u);
+        uint firstSlot = DDGIParams.uSlotRange.x;
+        uint slotCount = DDGIParams.uSlotRange.y;
+        uint maxSlots = uint(ge_ddgiMipSlots.length());
+        for (uint i = 0u; i < slotCount; ++i)
+        {
+            if (firstSlot + i >= maxSlots)
+                break;
+            uint slot = ge_ddgiMipSlots[firstSlot + i];
+            if (slot < uint(ge_ddgiMeanDiffuse.length()))
+                ge_ddgiMeanDiffuse[slot] = packed;
+            if (slot < uint(ge_ddgiMapTableOut.length()))
+                ge_ddgiMapTableOut[slot].Layers.z = encodedZ;
+        }
+    }
+}

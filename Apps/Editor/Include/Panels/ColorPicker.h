@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Events/Event.h"
 #include "UI/UIElement.h"
 #include "UI/UIEvents.h"
 #include "Types/Color.h" // for ColorHSV type
@@ -9,14 +10,11 @@
 namespace GameEngine
 {
 
+class FloatField;
 class Label;
 class Slider;
 class TextField;
 class UIElement;
-
-/// The top of the picker's HDR intensity dial; an inspector row that edits an HDR color uses it as its
-/// maximum intensity.
-inline constexpr float kColorPickerMaxIntensity = 8.0f;
 
 // HSV (0-360, 0-1, 0-1) + HDR intensity (>= 1 for emissive).
 // Note: For simple HSV/RGB conversion without intensity, use `ColorHSV` from Types/Color.h.
@@ -205,6 +203,8 @@ private:
     void OnValueSliderChange(float v);
     void OnAlphaSliderChange(float alpha);
     void OnIntensitySliderChange(float intensity);
+    void OnIntensityFieldChanging(float intensity);
+    void OnIntensityFieldChanged(float intensity);
     void OnHsvFieldChange();
     void OnRgbFieldChange();
     void OnAlphaFieldChange();
@@ -212,6 +212,7 @@ private:
     void OnPaletteClick(uint32_t index);
     void RemovePaletteColor(uint32_t index);
     void AddColorToPalette(uint32_t argb);
+    void LoadPaletteFromPreferences();
     void SavePaletteToPreferences();
     void ResetPalette();
     void UndoPaletteReset();
@@ -237,7 +238,7 @@ private:
     Slider* m_AlphaSlider = nullptr;
     Label* m_AlphaValueLabel = nullptr;
     Slider* m_IntensitySlider = nullptr;
-    Label* m_IntensityValueLabel = nullptr;
+    FloatField* m_IntensityField = nullptr;
     TextField* m_HField = nullptr;
     TextField* m_SField = nullptr;
     TextField* m_VField = nullptr;
@@ -253,6 +254,7 @@ private:
     std::vector<uint32_t> m_PaletteUndoState; // For undo after reset
     bool m_CanUndoPaletteReset = false;
     bool m_DraggingFromSwatch = false;
+    EventSubscription m_PreferencesRepaired;
 };
 
 } // namespace GameEngine

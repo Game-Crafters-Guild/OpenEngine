@@ -18,7 +18,10 @@ class RestoreSceneBackupModal final : public UIElement
   public:
     RestoreSceneBackupModal();
 
-    void Show(const std::string& title, const std::string& message);
+    // Enter answers Restore only when `enterRestores` is true: pass false when neither answer is the safe one.
+    // False, with one error that names the layout, when the layout did not load: then nothing shows.
+    bool Show(const std::string& title, const std::string& message, bool enterRestores);
+    // Hides the dialog and drops both answers: a hidden dialog answers nothing, also through a focused button.
     void Hide();
     bool IsVisible() const { return m_Visible; }
 
@@ -30,14 +33,18 @@ class RestoreSceneBackupModal final : public UIElement
     void ChooseDiscard() { OnDiscardClicked(); }
 
   private:
+    friend struct RestoreSceneBackupModalTestAccess;
+
     void OnRestoreClicked();
     void OnDiscardClicked();
 
     UIElement* m_Backdrop = nullptr;
     UIElement* m_Title = nullptr;
     UIElement* m_Message = nullptr;
+    UIElement* m_Restore = nullptr;
 
     bool m_Visible = false;
+    bool m_EnterRestores = true;
 
     std::function<void()> m_OnRestore;
     std::function<void()> m_OnDiscard;

@@ -59,13 +59,9 @@ struct TerrainParamsEntry
     uint GrassRootColor;
     uint GrassTipColor;
     uint GrassBacklightColor;
-    float GrassWindDirection;
-    float GrassWindGustSpeed;
-    float GrassWindGustScale;
     float GrassWindRestingLean;
     float GrassWindFlutterAmount;
     float GrassWindFlutterSpeed;
-    float GrassWindSeed;
     uint GrassBladeSegments;
     uint GrassAlbedoBindless;
     uint GrassAlphaBindless;
@@ -96,6 +92,7 @@ struct TerrainParamsEntry
     float GrassGroundTintHeight;
     float LatticeOverhangX;
     float LatticeOverhangZ;
+    float GrassInvLightBlendHeight;
 };
 
 struct DrawIndexedIndirectCommand
@@ -165,7 +162,7 @@ layout(std140, set = 0, binding = 6) uniform GrassPlaceParamsBuffer
 
 shared uint sRingCells[kGrassMaxRings];
 shared uvec2 sScan[kPlanWorkgroupSize];
-shared uint sReduce[kPlanWorkgroupSize];
+#include "grass_workgroup_sum.glsl"
 shared float sFittedScale;
 shared uint sCountedCells;
 shared uint sPlacedCells;
@@ -197,27 +194,27 @@ uint ringSlotBound(uint ring, float scale)
     return GrassSlotsToIterate(wanted);
 }
 
+// Every lane needs the total, and the next sum uses the same storage.
+uint totalAcrossRings(uint value)
+{
+    SumGrassCounts(value);
+    barrier();
+    uint total = sGrassSums[0];
+    barrier();
+    return total;
+}
+
 // Slots the whole visible window would reserve at this radius scale. Uniform across the workgroup.
-uint reservedAtScale(float scale, uint lane)
+uint reservedAtScale(float scale, uint lane, bool evaluate)
 {
     uint contribution = 0u;
-    if (lane < kGrassMaxRings)
+    if (evaluate && lane < kGrassMaxRings)
     {
         uint cells = sRingCells[lane];
         if (cells > 0u)
             contribution = cells * ringSlotBound(lane, scale);
     }
-    sReduce[lane] = contribution;
-    barrier();
-    for (uint stride = kPlanWorkgroupSize / 2u; stride > 0u; stride >>= 1u)
-    {
-        if (lane < stride)
-            sReduce[lane] += sReduce[lane + stride];
-        barrier();
-    }
-    uint total = sReduce[0];
-    barrier();
-    return total;
+    return totalAcrossRings(contribution);
 }
 
 // This cell's reserved slot count at the fitted scale, plus the LOD it draws with. Straight-line
@@ -289,18 +286,10 @@ void main()
         ringCount = CellPlan.RingCells[lane];
         sRingCells[lane] = ringCount;
     }
-    barrier();
-    sReduce[lane] = ringCount;
-    barrier();
-    for (uint stride = kPlanWorkgroupSize / 2u; stride > 0u; stride >>= 1u)
-    {
-        if (lane < stride)
-            sReduce[lane] += sReduce[lane + stride];
-        barrier();
-    }
+    uint counted = totalAcrossRings(ringCount);
     if (lane == 0u)
     {
-        sCountedCells = sReduce[0];
+        sCountedCells = counted;
         sPlacedCells = 0u;
     }
     barrier();
@@ -317,17 +306,16 @@ void main()
     // from an analytic guess settles on a scale that depends on the guess, so one cell entering the
     // window could move the field edge in either direction.
     //
-    // It runs UNCONDITIONALLY, including for a view whose cells already fit. Every step carries
-    // workgroup barriers, and the predicate that would skip them is the pool capacity read out of a
-    // storage buffer: a barrier only part of the workgroup reaches is undefined in GLSL, and WGSL's
-    // uniformity analysis cannot see through such a predicate at all.
-    uint wantedAtFullRange = reservedAtScale(1.0, lane);
+    // The capacity comes from a storage buffer. Keep every barrier unconditional so the Web
+    // compiler can prove uniform control flow. When the full radius fits, omit the ring math.
+    uint wantedAtFullRange = reservedAtScale(1.0, lane, true);
+    bool refine = wantedAtFullRange > capacity;
     float lo = 0.0;
     float hi = 1.0;
     for (uint step = 0u; step < kGrassFitRefineSteps; ++step)
     {
         float mid = (lo + hi) * 0.5;
-        if (reservedAtScale(mid, lane) <= capacity)
+        if (reservedAtScale(mid, lane, refine) <= capacity)
             lo = mid;
         else
             hi = mid;

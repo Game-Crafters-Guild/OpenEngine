@@ -1,5 +1,6 @@
 #include "Engine/Rendering/PostProcessVolumeExtract.h"
 
+#include "Components/OneOfMany.h"
 #include "Components/Rendering/SkyEnvironment.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
@@ -20,17 +21,12 @@ struct WorldTimeOfDayState
 WorldTimeOfDayState FindWorldTimeOfDayState(GameEngine::ECS::World& world)
 {
     WorldTimeOfDayState state{};
-    bool found = false;
-    world.Query<
-             GameEngine::ECS::Read<GameEngine::Components::SkyEnvironment>>()
-        .Each([&state, &found](GameEngine::ECS::EntityHandle,
-                               const GameEngine::Components::SkyEnvironment& sky)
-              {
-                  if (found)
-                      return;
-                  state.hours = sky.TimeOfDayHours;
-                  state.dayKeyTimesHours = sky.DayKeyTimesHours;
-                  found = true; });
+    const ECS::EntityHandle entity = Components::FindOneOfMany<Components::SkyEnvironment>(world).Entity();
+    if (const auto* sky = world.GetComponent<Components::SkyEnvironment>(entity))
+    {
+        state.hours = sky->TimeOfDayHours;
+        state.dayKeyTimesHours = sky->DayKeyTimesHours;
+    }
     return state;
 }
 

@@ -28,15 +28,23 @@ struct VertexOutput
     // origin. DefaultVertexOutput leaves it off; it has no effect when useSector is false.
     vec3 worldPosition;
     bool useWorldPosition;
+    // When >= 0, the adapter writes this clip-space z in place of the projected one, so NDC depth is clipDepth / w:
+    // a reverse-Z depth with no far plane. Only x, y and w come from the projection then. DefaultVertexOutput
+    // sets -1 (keep the projected z).
+    float clipDepth;
+    // When >= 0 in a perspective view, the adapter raises the projected clip-space z to at least this value: a vertex
+    // past the far plane keeps NDC depth minClipDepth / w > 0 and is not clipped, and a nearer vertex keeps its
+    // projected z. An orthographic view ignores it. DefaultVertexOutput sets -1 (no floor).
+    float minClipDepth;
 #ifdef GE_USER_PARTICLE_BUFFER
     vec4 particleAnimation;
     mat3 particleBasis;
-    // What an unlit particle's colour and emission are multiplied by: the reciprocal of the view's
-    // exposure. 1 for lit particles, which stay scene-linear.
+    // What an unlit particle's colour and emission are multiplied by: exposure^(weight - 1), the material's
+    // Emissive Exposure Weight (GE_EmissiveExposureScale). 1 at weight 1 and for lit particles.
     float particleColorScale;
-    // The near-camera fade of a sprite (particle_billboard.glsl), 1 for everything else. Already in
-    // custom0.a; the surface also applies it where a blend draws colour regardless of alpha.
-    float particleNearFade;
+    // The factor a sprite's colour and emission take beyond its alpha for its near fade and its sub-pixel hold
+    // (particle_vertex.glsl), 1 for everything else. The alpha already carries both.
+    float particleColorFade;
 #endif
 };
 
@@ -51,11 +59,13 @@ VertexOutput DefaultVertexOutput()
     v.useSector = false;
     v.worldPosition = vec3(0.0);
     v.useWorldPosition = false;
+    v.clipDepth = -1.0;
+    v.minClipDepth = -1.0;
 #ifdef GE_USER_PARTICLE_BUFFER
     v.particleAnimation = vec4(0.0);
     v.particleBasis = mat3(1.0);
     v.particleColorScale = 1.0;
-    v.particleNearFade = 1.0;
+    v.particleColorFade = 1.0;
 #endif
     return v;
 }

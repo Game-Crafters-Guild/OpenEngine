@@ -5,6 +5,7 @@
 
 #include "Components/Rendering/DDGIVolume.h"
 #include "Components/Transform.h"
+#include "Core/CpuProfiler.h"
 #include "Core/Engine.h"
 #include "ECS/Components.h"
 #include "ECS/ECS.h"
@@ -87,6 +88,7 @@ void DDGIVolumeGizmo::SetHovered(GameEngine::ECS::EntityHandle entity)
 
 void DDGIVolumeGizmo::Render(GizmoRenderContext& context)
 {
+    GE_CPU_PROFILE_SCOPE("Gizmo.DDGIVolumes");
     GameEngine::ECS::World* world = context.GetWorld();
     if (!world)
         return;

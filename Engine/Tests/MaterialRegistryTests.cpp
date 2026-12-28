@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include "Assets/MaterialAsset.h"
 #include "Assets/ModelAsset.h"
 #include "Engine/Rendering/MaterialDeformationClassify.h"
 #include "Engine/Rendering/MaterialDepthClassify.h"
@@ -11,9 +12,11 @@
 #include "Engine/Rendering/MaterialPrewarmVariants.h"
 #include "Engine/Rendering/MaterialSystem.h"
 #include "Engine/Rendering/ParallaxReliefDepth.h"
+#include "Engine/Rendering/PipelineVariantCache.h"
 #include "Engine/Rendering/ModelMaterialBridge.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Rendering/Core/Device.h"
+#include "Rendering/Materials/LegacyMaterialLanes.h"
 #include "Rendering/Materials/MaterialBuildContext.h"
 #include "Rendering/Materials/MaterialBuildService.h"
 #include "Rendering/Materials/MaterialDocument.h"
@@ -21,6 +24,7 @@
 #include "Rendering/Materials/MaterialParamsLayout.h"
 #include "Rendering/Materials/Shader/ShaderCompileService.h"
 #include "Rendering/Materials/Shader/ShaderPropertyTable.h"
+#include "Types/PathUtils.h"
 #include "Types/StringId.h"
 
 #include "ScopedCompatShaderProfile.h"
@@ -28,12 +32,15 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -41,7 +48,7 @@ using namespace GameEngine;
 using namespace GameEngine::Engine::Renderer;
 using namespace GameEngine::Rendering;
 
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 TEST(MaterialPrewarmVariantsTest, IncludesBaseColorDepthAndSkinnedLayouts)
 {
@@ -593,27 +600,28 @@ TEST(MaterialPrewarmVariantsTest, ASurfaceShadedAlongTheRayTestsAtItsOwnDepthAft
     EXPECT_TRUE(SupportsDeformationMotion(quad)) << "the same material without the keyword draws its motion";
 }
 
-// A Mask head's colour draw after a prepass whose depth it attaches read-only, single-sampled or
-// multisampled, may test Equal against the coverage the prepass wrote.
-TEST(MaterialPrewarmVariantsTest, AMaskHeadAfterAReadablePrepassMayTestThePrepassCoverage)
+// A Mask head's colour draw after a prepass may test Equal against the coverage the prepass wrote: when the pass
+// attaches the depth read-only, single-sampled or multisampled, and when a forward draw keeps it writable.
+TEST(MaterialPrewarmVariantsTest, AMaskHeadAfterAPrepassMayTestThePrepassCoverageAlsoWhenThePassWritesDepth)
 {
     const MaterialKeyword mask = MaterialKeyword::AlphaTest;
     EXPECT_TRUE(ColorTestsPrepassCoverage(mask, MaterialAlphaMode::Mask, ReliefDepthSource::PrepassReadable, true));
     EXPECT_TRUE(
         ColorTestsPrepassCoverage(mask, MaterialAlphaMode::Mask, ReliefDepthSource::PrepassReadableMultisample, true));
+    EXPECT_TRUE(ColorTestsPrepassCoverage(mask, MaterialAlphaMode::Mask, ReliefDepthSource::PrepassUnreadable, true))
+        << "a forward draw that writes depth (grass without a prepass head) keeps the depth writable";
 }
 
-// Every other draw tests nearer-or-equal: an opaque or a blended material, a view without a prepass, a pass
-// that writes depth (a forward draw writes its own), an authored depth test off, glass (the prepass does not
-// draw it), a parallax head (the prepass writes the relief's depth), and the compatibility profile.
-TEST(MaterialPrewarmVariantsTest, OnlyAMaskHeadAfterAReadablePrepassTestsThePrepassCoverage)
+// Every other draw tests nearer-or-equal: an opaque or a blended material, a view without a prepass, an authored
+// depth test off, glass (the prepass does not draw it), a parallax head (the prepass writes the relief's depth),
+// and the compatibility profile.
+TEST(MaterialPrewarmVariantsTest, OnlyAMaskHeadAfterAPrepassTestsThePrepassCoverage)
 {
     const MaterialKeyword mask = MaterialKeyword::AlphaTest;
     const ReliefDepthSource readable = ReliefDepthSource::PrepassReadable;
     EXPECT_FALSE(ColorTestsPrepassCoverage(MaterialKeyword::None, MaterialAlphaMode::Opaque, readable, true));
     EXPECT_FALSE(ColorTestsPrepassCoverage(MaterialKeyword::AlphaBlend, MaterialAlphaMode::Blend, readable, true));
     EXPECT_FALSE(ColorTestsPrepassCoverage(mask, MaterialAlphaMode::Mask, ReliefDepthSource::NoPrepass, true));
-    EXPECT_FALSE(ColorTestsPrepassCoverage(mask, MaterialAlphaMode::Mask, ReliefDepthSource::PrepassUnreadable, true));
     EXPECT_FALSE(ColorTestsPrepassCoverage(mask, MaterialAlphaMode::Mask, readable, false));
     EXPECT_FALSE(
         ColorTestsPrepassCoverage(mask | MaterialKeyword::Transmission, MaterialAlphaMode::Mask, readable, true));
@@ -810,7 +818,7 @@ TEST(MaterialPrewarmVariantsTest, AVertexModifiedMaterialWarmsTheDepthHeadsItDra
     {
         const DepthSegmentPipelineChoice head = ChooseDepthHeadPipeline(
             MaterialKeyword::Instanced, pass, true, true,
-            DepthPassOffersSharedDepth(pass, StrippedDepthVertexFlags(base.vertexFlags), false), false,
+            DepthPassOffersSharedDepth(pass, false), false,
             /*shadesAlongRay=*/false);
         for (const VertexAttributeFlags colorLayout : {base.vertexFlags, tangentLayout})
         {
@@ -824,6 +832,40 @@ TEST(MaterialPrewarmVariantsTest, AVertexModifiedMaterialWarmsTheDepthHeadsItDra
                 << "pass " << static_cast<int>(pass) << ", layout " << static_cast<uint32_t>(colorLayout);
         }
     }
+}
+
+// Each pass that draws on the shared depth pipeline offers it to an opaque head whatever its layout, eight
+// influences included (the pipeline takes the layout's form, SharedDepthFormOf); the CPU draw stream offers it to
+// none.
+TEST(MaterialPrewarmVariantsTest, EachSharedDepthPassOffersTheSharedPipelineToAnOpaqueHead)
+{
+    for (const DepthPassType pass : {DepthPassType::Prepass, DepthPassType::ShadowCascade, DepthPassType::AreaShadow,
+                                     DepthPassType::SpotShadow, DepthPassType::PointShadow})
+    {
+        const bool sharedPass = pass != DepthPassType::Prepass || PrepassSharedDepthEnabled();
+        EXPECT_EQ(DepthPassOffersSharedDepth(pass, /*cpuDrawStream=*/false), sharedPass) << static_cast<int>(pass);
+        EXPECT_FALSE(DepthPassOffersSharedDepth(pass, /*cpuDrawStream=*/true)) << static_cast<int>(pass);
+        const DepthSegmentPipelineChoice head = ChooseDepthHeadPipeline(
+            kEntityDepthPassKeywords, pass, /*alphaTest=*/false, /*runsVertexModifier=*/false,
+            DepthPassOffersSharedDepth(pass, false), /*writesReliefDepth=*/false, /*shadesAlongRay=*/false);
+        EXPECT_EQ(head.UseSharedDepth, sharedPass) << static_cast<int>(pass);
+    }
+}
+
+// The shared depth form of a layout blends it as its colour pass does: eight influences only with both the second
+// joint and the second weight set (the SKINNED_8 define), four with either alone, none without the first set.
+TEST(MaterialPrewarmVariantsTest, TheSharedDepthFormFollowsTheColourPassSkinningOfEachLayout)
+{
+    constexpr VertexAttributeFlags staticLayout = VertexAttributeFlags::StandardMesh;
+    constexpr VertexAttributeFlags fourLayout = staticLayout | VertexAttributeFlags::Skinned;
+    EXPECT_EQ(SharedDepthFormOf(staticLayout), SharedDepthForm::Static);
+    EXPECT_EQ(SharedDepthFormOf(fourLayout), SharedDepthForm::Skinned);
+    EXPECT_EQ(SharedDepthFormOf(staticLayout | VertexAttributeFlags::Skinned8), SharedDepthForm::Skinned8);
+    EXPECT_EQ(SharedDepthFormOf(fourLayout | VertexAttributeFlags::HasJoints1), SharedDepthForm::Skinned);
+    EXPECT_EQ(SharedDepthFormOf(fourLayout | VertexAttributeFlags::HasWeights1), SharedDepthForm::Skinned);
+    EXPECT_EQ(SharedDepthFormOf(staticLayout | VertexAttributeFlags::HasJoints1 | VertexAttributeFlags::HasWeights1),
+              SharedDepthForm::Static);
+    EXPECT_EQ(SharedDepthFormOf(staticLayout | VertexAttributeFlags::HasJoints), SharedDepthForm::Static);
 }
 
 // A Mask head's coverage discards on the opacity the colour pass discards on, vertex alpha included
@@ -874,7 +916,7 @@ TEST(MaterialPrewarmVariantsTest, AMaskHeadReadsTheColorStreamItsColourPassReads
     {
         const DepthSegmentPipelineChoice head = ChooseDepthHeadPipeline(
             MaterialKeyword::Instanced, pass, true, false,
-            DepthPassOffersSharedDepth(pass, StrippedDepthVertexFlags(base.vertexFlags), false), false,
+            DepthPassOffersSharedDepth(pass, false), false,
             /*shadesAlongRay=*/false);
         for (const VertexAttributeFlags colorLayout : warmedLayouts)
         {
@@ -916,7 +958,7 @@ TEST(MaterialPrewarmVariantsTest, AVertexColourMaskWarmsTheDepthHeadsItDrawsBesi
     {
         const DepthSegmentPipelineChoice head = ChooseDepthHeadPipeline(
             MaterialKeyword::Instanced, pass, true, false,
-            DepthPassOffersSharedDepth(pass, StrippedDepthVertexFlags(base.vertexFlags), false), false,
+            DepthPassOffersSharedDepth(pass, false), false,
             /*shadesAlongRay=*/false);
         ASSERT_FALSE(head.UseSharedDepth) << "a Mask head runs its coverage fragment, pass " << static_cast<int>(pass);
         for (const VertexAttributeFlags warmed : warmedLayouts)
@@ -1005,10 +1047,10 @@ class MaterialRegistryTest : public ::testing::Test
   protected:
     void SetUp() override
     {
-        m_device = CreateVulkanDeviceFast();
+        m_device = SharedHeadlessDevice();
         if (!m_device)
             GTEST_SKIP() << "No Vulkan device available";
-        m_registry.Initialize(m_device.get());
+        m_registry.Initialize(m_device);
         // Register expects SeedTextureSlotDefaults to have been called; outside
         // RenderServices' wiring we supply opaque sentinel indices so the
         // post-construction assertion in Register passes. Tests that care
@@ -1019,11 +1061,9 @@ class MaterialRegistryTest : public ::testing::Test
     void TearDown() override
     {
         m_registry.Shutdown();
-        if (m_device)
-            m_device->Shutdown();
     }
 
-    std::unique_ptr<IDevice> m_device;
+    IDevice* m_device = nullptr;
     MaterialRegistry m_registry;
 };
 
@@ -1250,7 +1290,7 @@ TEST_F(MaterialRegistryTest, ForEach_IteratesAll)
 TEST_F(MaterialRegistryTest, RenderServicesOwnsRegistry)
 {
     RenderServices rs;
-    ASSERT_TRUE(rs.Initialize(m_device.get()));
+    ASSERT_TRUE(rs.Initialize(m_device));
 
     auto& reg = rs.Materials().Registry();
     EXPECT_EQ(reg.GetMaterialCount(), 0u);
@@ -1268,7 +1308,7 @@ TEST_F(MaterialRegistryTest, RenderServicesOwnsRegistry)
 TEST_F(MaterialRegistryTest, DrawnStateGenerationMovesOnlyForAMaterialThatRecordsMayDraw)
 {
     RenderServices rs;
-    ASSERT_TRUE(rs.Initialize(m_device.get()));
+    ASSERT_TRUE(rs.Initialize(m_device));
     MaterialSystem& materials = rs.Materials();
     const GUID guid = GUID::Generate();
     MaterialDocument doc = MakeTestPBRDocument();
@@ -1296,6 +1336,43 @@ TEST_F(MaterialRegistryTest, DrawnStateGenerationMovesOnlyForAMaterialThatRecord
 
     rs.Shutdown();
     EXPECT_GT(materials.DrawnStateGeneration(), generation) << "a reset";
+}
+
+// A batch key holds the color class of its material, so a new material must not move the class of another one: the keys
+// of every draw list would be made again.
+TEST_F(MaterialRegistryTest, ANewMaterialKeepsTheColorClassesOfTheOthers)
+{
+    RenderServices rs;
+    ASSERT_TRUE(rs.Initialize(m_device));
+    MaterialSystem& materials = rs.Materials();
+    const auto add = [&materials](const GUID& guid, bool doubleSided, bool ignoreVertexColor)
+    {
+        MaterialDocument doc = MakeTestPBRDocument();
+        doc.doubleSided = doubleSided;
+        doc.ignoreVertexColor = ignoreVertexColor;
+        return materials.RegisterMaterialFromDocument(guid, doc)->GetGpuSceneMaterialIndex();
+    };
+    const GUID leaves = GUID::Generate();
+    const uint32_t freed = add(leaves, false, false);
+    const uint32_t doubleSided = add(GUID::Generate(), true, false);
+    const uint32_t plain = add(GUID::Generate(), false, false);
+    const auto classOf = [&materials](uint32_t index) { return materials.MaterialColorClassSpan()[index]; };
+    const uint32_t doubleSidedClass = classOf(doubleSided);
+    const uint32_t plainClass = classOf(plain);
+    ASSERT_EQ(classOf(freed), plainClass);
+    ASSERT_NE(doubleSidedClass, plainClass);
+
+    materials.Registry().Unregister(leaves);
+    EXPECT_EQ(classOf(freed), freed) << "an index without a material is a class of its own";
+    ASSERT_EQ(add(GUID::Generate(), false, true), freed) << "premise: the lowest index gets a signature of its own";
+    const uint32_t last = add(GUID::Generate(), true, false);
+    EXPECT_NE(classOf(freed), plainClass);
+    EXPECT_NE(classOf(freed), doubleSidedClass);
+    EXPECT_NE(classOf(freed), freed);
+    EXPECT_EQ(classOf(last), doubleSidedClass);
+    EXPECT_EQ(classOf(doubleSided), doubleSidedClass) << "the new material moved it";
+    EXPECT_EQ(classOf(plain), plainClass) << "the new material moved it";
+    rs.Shutdown();
 }
 
 // A registration of an existing GUID takes the new property values of the document,
@@ -1561,6 +1638,243 @@ TEST_F(MaterialRegistryTest, Register_DeclaredSurface_WiresNamedPropertiesToPack
     EXPECT_FLOAT_EQ(readFloat(base.ByteOffset + 0), 0.2f);
 }
 
+TEST_F(MaterialRegistryTest, DeclaredProperties_DocumentInt32ValuesSurviveLoadAndCacheReplay)
+{
+    const auto table = std::make_shared<const ShaderPropertyTable>(BuildShaderPropertyTable({
+        ShaderPropertySource{
+            "// @property int count default=0\n"
+            "// @property int maxCount default=0\n"
+            "// @property int minCount default=0\n"
+            "// @property int negCount default=0\n"
+            "// @property enum mode values=A,B,C default=0\n",
+            "declared_int_doc.glsl",
+            ShaderPropertyOrigin::Surface}}));
+    ASSERT_FALSE(table->Rejected()) << table->Errors.front().Message;
+
+    constexpr std::string_view kMaterialJson = R"({
+  "schemaVersion": 3,
+  "materialName": "DeclaredIntDoc",
+  "lightingModel": "StandardPBR",
+  "surfaceShader": "declared_int_doc.glsl",
+  "properties": {
+    "count": 16777217,
+    "maxCount": 2147483647,
+    "minCount": -2147483648,
+    "negCount": -16777217,
+    "mode": 16777217
+  },
+  "textures": {}
+})";
+
+    const GUID guid = GUID::Generate();
+    MaterialAsset asset(guid, "DeclaredIntDoc.material");
+    ASSERT_TRUE(asset.LoadFromData(std::span<const uint8>(
+        reinterpret_cast<const uint8*>(kMaterialJson.data()), kMaterialJson.size())));
+
+    const MaterialDocument& loadedDoc = asset.GetDocument();
+    ASSERT_EQ(loadedDoc.properties.at("count"), MaterialValue{int32_t{16777217}});
+    ASSERT_EQ(loadedDoc.properties.at("maxCount"), MaterialValue{std::numeric_limits<int32_t>::max()});
+    ASSERT_EQ(loadedDoc.properties.at("minCount"), MaterialValue{std::numeric_limits<int32_t>::min()});
+    ASSERT_EQ(loadedDoc.properties.at("negCount"), MaterialValue{int32_t{-16777217}});
+    ASSERT_EQ(loadedDoc.properties.at("mode"), MaterialValue{int32_t{16777217}});
+
+    Material* mat = m_registry.Register(guid, loadedDoc);
+    ASSERT_NE(mat, nullptr);
+    mat->SetDeclaredProperties(table);
+
+    auto readInt = [&](std::string_view propName)
+    {
+        const ShaderProperty* prop = table->Find(propName);
+        EXPECT_NE(prop, nullptr) << propName;
+        int32_t stored = 0;
+        if (prop)
+            std::memcpy(&stored, mat->GetCacheData() + prop->ByteOffset, sizeof(stored));
+        return stored;
+    };
+
+    EXPECT_EQ(readInt("count"), 16777217);
+    EXPECT_EQ(readInt("maxCount"), std::numeric_limits<int32_t>::max());
+    EXPECT_EQ(readInt("minCount"), std::numeric_limits<int32_t>::min());
+    EXPECT_EQ(readInt("negCount"), -16777217);
+    EXPECT_EQ(readInt("mode"), 16777217);
+
+    // Re-registering on an already-declared material replays authored properties via SetDeclaredProperties.
+    MaterialDocument updatedDoc = loadedDoc;
+    updatedDoc.properties["count"] = int32_t{-16777217};
+    updatedDoc.properties["maxCount"] = int32_t{16777217};
+    updatedDoc.properties["minCount"] = std::numeric_limits<int32_t>::max();
+    updatedDoc.properties["negCount"] = std::numeric_limits<int32_t>::min();
+    updatedDoc.properties["mode"] = std::numeric_limits<int32_t>::max();
+    ASSERT_EQ(m_registry.Register(guid, updatedDoc), mat);
+
+    EXPECT_EQ(readInt("count"), -16777217);
+    EXPECT_EQ(readInt("maxCount"), 16777217);
+    EXPECT_EQ(readInt("minCount"), std::numeric_limits<int32_t>::max());
+    EXPECT_EQ(readInt("negCount"), std::numeric_limits<int32_t>::min());
+    EXPECT_EQ(readInt("mode"), std::numeric_limits<int32_t>::max());
+}
+
+namespace
+{
+
+float ReadCacheFloat(const Material& material, uint32_t byteOffset)
+{
+    float value = 0.0f;
+    std::memcpy(&value, material.GetCacheData() + byteOffset, sizeof(float));
+    return value;
+}
+
+int32_t ReadCacheInt(const Material& material, uint32_t byteOffset)
+{
+    int32_t value = 0;
+    std::memcpy(&value, material.GetCacheData() + byteOffset, sizeof(int32_t));
+    return value;
+}
+
+} // namespace
+
+TEST_F(MaterialRegistryTest, ApplyPropertyTable_VertexModifierOnLegacySurface_PreservesLegacySlots)
+{
+    const auto modifierTable = std::make_shared<const ShaderPropertyTable>(BuildShaderPropertyTable({
+        ShaderPropertySource{"// @property float alphaCutoff default=0.5 range=0,1\n"
+                             "// @property float specularIor default=1.5 hidden\n",
+                             "adapter_forward.glsl", ShaderPropertyOrigin::Adapter},
+        ShaderPropertySource{"", "Surfaces/standard_pbr.glsl", ShaderPropertyOrigin::Surface},
+        ShaderPropertySource{"// @property bool enabled default=false\n"
+                             "// @property float amount default=0\n"
+                             "// @property int mode default=1\n"
+                             "// @property vec3 direction default=1,0,0\n",
+                             "wind_mod.glsl", ShaderPropertyOrigin::VertexModifier}}));
+    ASSERT_FALSE(modifierTable->Rejected()) << modifierTable->Errors.front().Message;
+    ASSERT_FALSE(modifierTable->HasSurfaceDeclarations);
+
+    MaterialDocument doc{};
+    doc.schemaVersion = 3;
+    doc.materialName = "MaskedWind";
+    doc.lightingModel = "StandardPBR";
+    doc.surfaceShader = "Surfaces/standard_pbr.glsl";
+    doc.alphaMode = MaterialAlphaMode::Mask;
+    doc.properties["baseColor"] = std::vector<float>{0.2f, 0.4f, 0.6f, 0.85f};
+    doc.properties["metallic"] = 0.7f;
+    doc.properties["roughness"] = 0.25f;
+    doc.properties["alphaCutoff"] = 0.35f;
+    doc.properties["user0"] = 9.0f;
+    doc.properties["user15"] = 4.25f;
+    doc.properties["enabled"] = true;
+    doc.properties["amount"] = 0.15f;
+    doc.properties["mode"] = static_cast<int32_t>(3);
+    doc.properties["direction"] = std::vector<float>{0.0f, 1.0f, 0.0f};
+
+    const GUID guid = GUID::Generate();
+    Material* mat = m_registry.Register(guid, doc);
+    ASSERT_NE(mat, nullptr);
+    m_registry.ApplyPropertyTable(*mat, modifierTable);
+    ASSERT_EQ(mat->GetDeclaredProperties(), modifierTable.get());
+
+    // Fixed surface lanes keep their authored values and defaults.
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, MaterialParamLaneOffset(0) + 0u), 0.2f);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, MaterialParamLaneOffset(0) + 4u), 0.4f);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, MaterialParamLaneOffset(0) + 8u), 0.6f);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, MaterialParamLaneOffset(0) + 12u), 0.85f);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, MaterialParamLaneOffset(1) + 0u), 0.7f);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, MaterialParamLaneOffset(1) + 4u), 0.25f);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, MaterialParamLaneOffset(4) + 4u), 0.35f);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, MaterialParamLaneOffset(14) + 12u), 1.0f);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, MaterialParamLaneOffset(15) + 0u), 1.5f);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, MaterialParamLaneOffset(29) + 12u), 4.25f);
+
+    // Modifier declarations sit after the fixed surface lanes with their declared types.
+    const ShaderProperty& enabledProp = *modifierTable->Find("enabled");
+    const ShaderProperty& amountProp = *modifierTable->Find("amount");
+    const ShaderProperty& modeProp = *modifierTable->Find("mode");
+    const ShaderProperty& directionProp = *modifierTable->Find("direction");
+    EXPECT_GE(enabledProp.Lane, kGenericLaneFirst);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, enabledProp.ByteOffset), 1.0f);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, amountProp.ByteOffset), 0.15f);
+    EXPECT_EQ(ReadCacheInt(*mat, modeProp.ByteOffset), 3);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, directionProp.ByteOffset + 0u), 0.0f);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, directionProp.ByteOffset + 4u), 1.0f);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, directionProp.ByteOffset + 8u), 0.0f);
+
+    // Generic lane alias overlapping a modifier slot does not clobber it.
+    mat->SetFloat("user0"_sid, 99.0f);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, enabledProp.ByteOffset), 1.0f);
+
+    // Re-Register updates modifier values, reverts removed modifier keys, and dirties the material.
+    const uint64_t revisionBefore = mat->GetContentRevision();
+    doc.properties["amount"] = 0.45f;
+    doc.properties.erase("direction");
+    ASSERT_EQ(m_registry.Register(guid, doc), mat);
+    EXPECT_GT(mat->GetContentRevision(), revisionBefore);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, amountProp.ByteOffset), 0.45f);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, directionProp.ByteOffset + 0u), 1.0f);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, directionProp.ByteOffset + 4u), 0.0f);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, MaterialParamLaneOffset(0) + 12u), 0.85f);
+
+    // Switching to a declared surface and back restores fixed defaults, authored keys, and modifier lanes.
+    const auto declaredSurfaceTable = std::make_shared<const ShaderPropertyTable>(BuildShaderPropertyTable(
+        {ShaderPropertySource{"// @property float tintScale default=2\n", "custom.glsl", ShaderPropertyOrigin::Surface}}));
+    m_registry.ApplyPropertyTable(*mat, declaredSurfaceTable);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, MaterialParamLaneOffset(0) + 0u), 2.0f);
+
+    m_registry.ApplyPropertyTable(*mat, modifierTable);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, MaterialParamLaneOffset(0) + 0u), 0.2f);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, MaterialParamLaneOffset(0) + 12u), 0.85f);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, MaterialParamLaneOffset(14) + 12u), 1.0f);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, MaterialParamLaneOffset(15) + 0u), 1.5f);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, amountProp.ByteOffset), 0.45f);
+    EXPECT_EQ(ReadCacheInt(*mat, modeProp.ByteOffset), 3);
+
+    // Replacing one modifier table with another clears dropped modifier lanes and seeds new defaults.
+    const auto updatedModifierTable = std::make_shared<const ShaderPropertyTable>(BuildShaderPropertyTable({
+        ShaderPropertySource{"", "Surfaces/standard_pbr.glsl", ShaderPropertyOrigin::Surface},
+        ShaderPropertySource{"// @property float bias default=2.5\n", "wind_mod.glsl",
+                             ShaderPropertyOrigin::VertexModifier}}));
+    ASSERT_FALSE(updatedModifierTable->Rejected()) << updatedModifierTable->Errors.front().Message;
+    m_registry.ApplyPropertyTable(*mat, updatedModifierTable);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, updatedModifierTable->Find("bias")->ByteOffset), 2.5f);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, modeProp.ByteOffset), 0.0f);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, MaterialParamLaneOffset(0) + 0u), 0.2f);
+
+    // Removing modifier declarations reverts to the fixed lane map including user0.
+    const auto pureLegacyTable = std::make_shared<const ShaderPropertyTable>(BuildShaderPropertyTable({
+        ShaderPropertySource{"// @property float alphaCutoff default=0.5\n", "adapter_forward.glsl",
+                             ShaderPropertyOrigin::Adapter},
+        ShaderPropertySource{"", "Surfaces/standard_pbr.glsl", ShaderPropertyOrigin::Surface}}));
+    m_registry.ApplyPropertyTable(*mat, pureLegacyTable);
+    EXPECT_EQ(mat->GetDeclaredProperties(), nullptr);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, MaterialParamLaneOffset(0) + 0u), 0.2f);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, MaterialParamLaneOffset(26) + 0u), 9.0f);
+}
+
+TEST_F(MaterialRegistryTest, ApplyPropertyTable_VertexModifierDeclaringBaseColor_SharesSlotZeroAndSyncsOpacity)
+{
+    const auto modifierTable = std::make_shared<const ShaderPropertyTable>(BuildShaderPropertyTable({
+        ShaderPropertySource{"", "Surfaces/standard_pbr.glsl", ShaderPropertyOrigin::Surface},
+        ShaderPropertySource{"// @property vec4 baseColor default=1,1,1,1\n"
+                             "// @property float amount default=0.2\n",
+                             "wind_mod.glsl", ShaderPropertyOrigin::VertexModifier}}));
+    ASSERT_FALSE(modifierTable->Rejected()) << modifierTable->Errors.front().Message;
+
+    MaterialDocument doc{};
+    doc.schemaVersion = 3;
+    doc.materialName = "SharedBaseColor";
+    doc.lightingModel = "StandardPBR";
+    doc.surfaceShader = "Surfaces/standard_pbr.glsl";
+    doc.properties["baseColor"] = std::vector<float>{0.3f, 0.6f, 0.9f, 1.0f};
+    doc.properties["opacity"] = 0.4f;
+
+    Material* mat = m_registry.Register(GUID::Generate(), doc);
+    ASSERT_NE(mat, nullptr);
+    m_registry.ApplyPropertyTable(*mat, modifierTable);
+
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, MaterialParamLaneOffset(0) + 0u), 0.3f);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, MaterialParamLaneOffset(0) + 4u), 0.6f);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, MaterialParamLaneOffset(0) + 8u), 0.9f);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, MaterialParamLaneOffset(0) + 12u), 0.4f);
+    EXPECT_FLOAT_EQ(ReadCacheFloat(*mat, modifierTable->Find("amount")->ByteOffset), 0.2f);
+}
+
 // A JSON "1" parses as an int32_t document property (JS/JSON cannot express 1.0
 // distinctly, so the converter's flag lanes arrive int-typed). It must land as
 // FLOAT bits in the all-float param block: raw int bits read as denormals (~0.0)
@@ -1660,6 +1974,7 @@ TEST(MaterialVariantKeyDerivation, LobeEnableBoolCompilesItsDefine)
         {"enableCoatNormal",   MaterialKeyword::CoatNormal,   "GE_COAT_NORMAL_ENABLED"},
         {"enableAnisotropy",   MaterialKeyword::Anisotropy,   "GE_ANISOTROPY_ENABLED"},
         {"enableSubsurface",   MaterialKeyword::Subsurface,   "GE_SUBSURFACE_ENABLED"},
+        {"enableDiffuseTransmission", MaterialKeyword::DiffuseTransmission, "GE_DIFFUSE_TRANSMISSION_ENABLED"},
         {"enableTransmission", MaterialKeyword::Transmission, "GE_TRANSMISSION_ENABLED"},
         {"enableIridescence",  MaterialKeyword::Iridescence,  "GE_IRIDESCENCE_ENABLED"},
         {"enableUV1Crossfade", MaterialKeyword::UV1Crossfade, "GE_UV1_CROSSFADE"},
@@ -1753,6 +2068,16 @@ class MaterialShaderIdentityTest : public ::MaterialRegistryTest
         EXPECT_EQ(identity.Spec.parallax, spec.parallax);
         EXPECT_EQ(identity.AlphaMode, mat->GetAlphaMode());
     }
+
+    // The warm-up derives one key and one surface for `doc` at `first` and at `second`.
+    static void ExpectSameShaderIdentity(RenderServices& rs, const MaterialDocument& doc,
+                                         const std::filesystem::path& first, const std::filesystem::path& second)
+    {
+        const MaterialSystem::MaterialShaderIdentity atFirst = rs.Materials().DeriveShaderIdentity(doc, first);
+        const MaterialSystem::MaterialShaderIdentity atSecond = rs.Materials().DeriveShaderIdentity(doc, second);
+        EXPECT_EQ(atSecond.Key, atFirst.Key);
+        EXPECT_EQ(atSecond.Spec.surfaceShaderPath, atFirst.Spec.surfaceShaderPath);
+    }
 };
 } // namespace GameEngine::Engine::Renderer
 using GameEngine::Engine::Renderer::MaterialShaderIdentityTest;
@@ -1760,7 +2085,7 @@ using GameEngine::Engine::Renderer::MaterialShaderIdentityTest;
 TEST_F(MaterialShaderIdentityTest, KeywordedMaterialMatchesRegistration)
 {
     RenderServices rs;
-    ASSERT_TRUE(rs.Initialize(m_device.get()));
+    ASSERT_TRUE(rs.Initialize(m_device));
 
     MaterialDocument doc = MakeTestPBRDocument("Keyworded");
     doc.keywords = {"WET_SURFACE", "DETAIL_LAYER"};
@@ -1774,7 +2099,7 @@ TEST_F(MaterialShaderIdentityTest, KeywordedMaterialMatchesRegistration)
 TEST_F(MaterialShaderIdentityTest, EmbeddedModelMaterialMatchesRegistration)
 {
     RenderServices rs;
-    ASSERT_TRUE(rs.Initialize(m_device.get()));
+    ASSERT_TRUE(rs.Initialize(m_device));
 
     ImportedMaterialData imported{};
     imported.Name = "fox_material";
@@ -1799,13 +2124,29 @@ TEST_F(MaterialShaderIdentityTest, EmbeddedModelMaterialMatchesRegistration)
 TEST_F(MaterialShaderIdentityTest, DemotableMaskMatchesRegistration)
 {
     RenderServices rs;
-    ASSERT_TRUE(rs.Initialize(m_device.get()));
+    ASSERT_TRUE(rs.Initialize(m_device));
 
     MaterialDocument doc = MakeTestPBRDocument("DemotableMask");
     doc.surfaceShader = "Surfaces/standard_pbr.glsl";
     doc.ignoreVertexColor = true;
     doc.alphaMode = MaterialAlphaMode::Mask;
     ExpectShaderIdentityMatchesRegistration(rs, doc, MaterialAlphaMode::Opaque);
+
+    rs.Shutdown();
+}
+
+// The project warm-up derives the identity of a .material in a folder of four Hebrew letters whose name holds a CJK
+// letter. No single-byte Windows code page holds these letters together, so a conversion through the code page throws.
+// This test is red only on a machine whose code page is not UTF-8.
+TEST_F(MaterialShaderIdentityTest, AMaterialInAFolderOutsideTheCodePageHasTheIdentityOfOneInAnAsciiFolder)
+{
+    RenderServices rs;
+    ASSERT_TRUE(rs.Initialize(m_device));
+
+    const std::filesystem::path folder = std::filesystem::temp_directory_path() / "ge_identity_project";
+    ExpectSameShaderIdentity(rs, MakeTestPBRDocument("OutsideTheCodePage"), folder / "Ascii" / "plain.material",
+                             folder / PathFromUtf8("\xD7\x90\xD7\x91\xD7\x92\xD7\x93") /
+                                 PathFromUtf8("\xE4\xB8\xAD.material"));
 
     rs.Shutdown();
 }

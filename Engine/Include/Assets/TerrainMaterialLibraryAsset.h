@@ -143,7 +143,7 @@ public:
     std::vector<TerrainMaterialEntry>& EditMaterials() { return m_Materials; }
 
     // Serialize the current in-memory list back to the asset's path.
-    bool Save() const;
+    [[nodiscard]] SaveResult Save() const;
 
     // The document text for a material list, so a caller that has entries but no
     // file yet — the create-asset flow, and the migration that mints a library
@@ -153,6 +153,10 @@ public:
     // The document text a newly created library starts from, so the create-asset
     // flow and this parser cannot disagree about the schema.
     static std::string MakeEmptyDocumentText();
+
+protected:
+    // A refused file leaves the last good materials in memory, and the state says Failed until the file loads.
+    bool ReloadFromData(std::span<const uint8> data) override;
 
 private:
     bool ParseFromText(const std::string& text);

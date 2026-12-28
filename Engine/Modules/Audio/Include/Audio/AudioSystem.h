@@ -11,6 +11,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 
 namespace GameEngine
 {
@@ -44,6 +45,11 @@ public:
     // Resolve/cache API
     AudioClipHandle ResolveClip(const GUID& guid);
     AudioClipHandle ResolveClip(const GameEngine::AudioAsset& asset);
+
+    /// Whether a voice of `clip` can play now, and its load count (see AudioClipLoadStatus). A clip
+    /// that is loading, that failed, or whose looping voice ended for want of frames cannot play.
+    /// Main thread; an invalid or stale handle gives the default status.
+    AudioClipLoadStatus GetClipLoadStatus(AudioClipHandle clip) const;
 
     // Play APIs (overloads)
     AudioEmitterHandle Play2D(const GUID& guid, const PlayOptions& opts = {});
@@ -97,7 +103,7 @@ public:
     // handles are no-ops. On a pending voice the value is stored and applied
     // when the voice starts. A non-finite value (NaN, infinity) is ignored with
     // a warning naming the voice: it would make the whole mix non-finite.
-    // Linear gain; negative values clamp to 0.
+    // Linear gain; negative values clamp to 0. A change ramps over 8 ms; the start volume does not.
     void SetVolume(AudioEmitterHandle emitter, float linearVolume);
     // Playback rate multiplier (1 = original). Non-positive values are ignored.
     void SetPitch(AudioEmitterHandle emitter, float pitch);
@@ -109,6 +115,11 @@ public:
     float GetVolume(AudioEmitterHandle emitter) const;
     float GetPitch(AudioEmitterHandle emitter) const;
     float GetPan(AudioEmitterHandle emitter) const;
+
+    /// Writes the gain of `emitter` on each output channel (volume x distance gain x pan; no bus volume or mute)
+    /// and returns the channel count, or 0 for a stale handle. A pending, paused or unmixed voice reads 0. A playing
+    /// voice reads the volume and pan set now and the channel gains of the last mixed block (at most about 11 ms old).
+    std::uint32_t GetVoiceChannelGains(AudioEmitterHandle emitter, std::span<float> gains) const;
 
     // Pause keeps the playback position and the voice (IsAlive stays true;
     // IsPlaying reports false; a paused voice is never reclaimed as finished,
@@ -155,7 +166,15 @@ public:
     /** True while SetMasterMuted(true) is in effect. */
     bool IsMasterMuted() const { return m_MasterMuted; }
 
-    /** Per-bus meter level (0..1) for VU display. Real metering: backend updates from audio; placeholder: peaks at volume and decays. */
+    /**
+     * Script-owned speaker mute. Speakers are silent while this mute or SetMasterMuted is on; it never changes
+     * IsMasterMuted(). A state set before Initialize() applies there and survives Shutdown(); editor play exit clears it.
+     */
+    void SetScriptMuted(bool muted);
+    /** True while SetScriptMuted(true) is in effect. */
+    bool IsScriptMuted() const { return m_ScriptMuted; }
+
+    /** Per-bus meter level (0..1) for VU display: the peak of the bus's mixed signal, held and decayed in Update. Only the signal moves it. */
     float GetBusMeterLevel(AudioBusId bus) const;
 
     /** Approximate hardware output buffer latency in milliseconds (period frames / sample rate). 0 if unavailable. */
@@ -171,7 +190,9 @@ private:
     // A free voice slot: a slot from the free list, a new slot under maxVoices, or the slot of the oldest voice,
     // which stops. A looping voice stops only when every voice loops. None when maxVoices is 0.
     std::optional<std::uint32_t> TakeVoiceSlot();
-    void StopVoicesForClip(AudioClipHandle clip);
+    // Stops every voice of `clip`. True when a voice was stopped.
+    bool StopVoicesForClip(AudioClipHandle clip);
+    void ApplyOutputMute();
     // Moves the audio origin to `origin` and hands every listener and every playing spatialized
     // voice to the mixer again, as its offset from the new origin.
     void MoveAudioOrigin(const Mathematics::WorldPosition& origin);
@@ -182,6 +203,7 @@ private:
     AudioSystemConfig m_Config{};
     bool m_Initialized = false;
     bool m_MasterMuted = false;
+    bool m_ScriptMuted = false;
 };
 
 } // namespace GameEngine::Audio

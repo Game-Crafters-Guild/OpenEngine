@@ -2,12 +2,16 @@
 #include "UI/Parsers/CSSParser.h"
 #include "UI/StyleUtil.h"
 #include "Logger/Logger.h"
+#include "FileSystem/Content/ContentSources.h"
 #include "FileSystem/SharedFileRead.h"
 #include "Assets/AssetManager.h"
 #include "CssImportsInternal.h"
+#include "../StyleUtilInternal.h"
+#include "Types/PathUtils.h"
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
+#include <optional>
 #include <string_view>
 #include <unordered_set>
 
@@ -50,6 +54,8 @@ static void SplitCssIntoSegments(const std::filesystem::path& importerPath,
 
     const std::string_view css(cssText);
     const AssetManager* assets = AssetManager::GetThreadCurrent();
+    const std::filesystem::path sourceRoot =
+        assets ? assets->GetRegistry().GetSourceRootOf(importerPath) : std::filesystem::path{};
     int line = 1;
     size_t textStart = 0;
 
@@ -73,7 +79,7 @@ static void SplitCssIntoSegments(const std::filesystem::path& importerPath,
         ParsedCssSegment seg;
         seg.Kind = ParsedCssSegment::SegmentKind::Import;
         seg.StartLine = line;
-        seg.ImportResolved = UI::ResolveCssImportPath(importerPath, statement.Target, assets);
+        seg.ImportResolved = UI::ResolveCssImportPath(importerPath, statement.Target, sourceRoot, assets);
         outSegments.push_back(std::move(seg));
 
         line += CountNewlines(css.substr(statement.Begin, statement.End - statement.Begin));
@@ -93,7 +99,7 @@ static int ComputeLineNumber(const std::string& text, size_t offset) {
     return line;
 }
 
-	// Helper: naive scan for url(...) occurrences; returns mapping from raw inner text to first-seen line number
+// Helper: naive scan for url(...) occurrences; returns mapping from raw inner text to first-seen line number
 static std::unordered_map<std::string, int> BuildUrlToLineMap(const std::string& cssText) {
     std::unordered_map<std::string, int> map;
     size_t pos = 0;
@@ -159,25 +165,28 @@ static void PostProcessAndWarn(Stylesheet& sheet, const std::string& cssText, co
         }
     }
 
-	    // Resolve background-image paths immediately and warn with file:line.
+        // Resolve background-image paths immediately and warn with file:line.
         // Use the AssetManager currently performing the load/reload on this thread.
         AssetManager* am = AssetManager::GetThreadCurrent();
         if (!am)
             return;
-        const std::filesystem::path importerPath(sourceName);
-	    for (auto& rule : sheet.Rules) {
-	        for (auto& prop : rule.Properties) {
+        const std::filesystem::path importerPath = PathFromUtf8(sourceName);
+        for (auto& rule : sheet.Rules) {
+            for (auto& prop : rule.Properties) {
                 if (prop.PropertyId != StylePropertyId::BackgroundImage)
                     continue;
                 const auto& src = std::get<BackgroundImageSource>(prop.Value);
                 if (src.Kind != BackgroundImageSource::SourceKind::Path || src.Value.empty())
                     continue;
-                std::string norm = UIUtil::NormalizeCssUrlPath(src.Value);
-                std::filesystem::path resolved = am->ResolveAssetPathFromReference(norm, importerPath);
+                const std::optional<std::filesystem::path> urlPath = UIUtil::PathFromCssUrl(src.Value);
+                const std::filesystem::path resolved =
+                    urlPath ? am->ResolveAssetPathFromReference(*urlPath, importerPath) : std::filesystem::path();
                 GUID guid = am->GetRegistry().GetAssetGUID(resolved);
                 if (guid.IsNull()) {
-                    // Opportunistically register assets referenced by CSS so they can resolve at runtime
-                    if (std::filesystem::exists(resolved)) {
+                    // Opportunistically register assets referenced by CSS so they can resolve at runtime. The mounted
+                    // content is asked too, as every reader asks it; a packed game's registry holds its manifest's
+                    // pictures already and registers nothing more.
+                    if (!resolved.empty() && FileSystem::ContentOrDiskHasFile(resolved)) {
                         am->GetRegistry().RegisterAsset(resolved);
                         guid = am->GetRegistry().GetAssetGUID(resolved);
                     }
@@ -185,14 +194,14 @@ static void PostProcessAndWarn(Stylesheet& sheet, const std::string& cssText, co
                 if (guid.IsNull()) {
                     if (prop.SourceLine > 0) {
                         Logger::Log::Warning("UI: background-image path '{}' not found in '{}' at line {} (resolved '{}')",
-                                             src.Value, sourceName, prop.SourceLine, resolved.string());
+                                             src.Value, sourceName, prop.SourceLine, PathToUtf8(resolved));
                     } else {
                         Logger::Log::Warning("UI: background-image path '{}' not found in '{}' (resolved '{}')",
-                                             src.Value, sourceName, resolved.string());
+                                             src.Value, sourceName, PathToUtf8(resolved));
                     }
                 }
-	        }
-	    }
+            }
+        }
 }
 
 bool UIStyleAsset::Load() {
@@ -276,7 +285,7 @@ bool UIStyleAsset::ParseFromData(std::span<const uint8> data)
     // Parse/refresh segment stylesheets.
     bool ok = true;
     AssetManager* am = AssetManager::GetThreadCurrent();
-    const std::string sourceName = GetPath().string();
+    const std::string sourceName = PathToUtf8(GetPath());
     const GUID ownerGuid = GetGUID();
 
     m_Segments.resize(parsed.size());
@@ -331,7 +340,7 @@ bool UIStyleAsset::ParseFromData(std::span<const uint8> data)
             if (g.IsNull())
             {
                 Logger::Log::Warning("UI: CSS @import '{}' could not be mapped to an asset GUID (from '{}')",
-                                     p.ImportResolved.string(), sourceName);
+                                     PathToUtf8(p.ImportResolved), sourceName);
                 ok = false;
                 continue;
             }
@@ -391,7 +400,7 @@ std::vector<StylesheetHandle> UIStyleAsset::GetCascadeHandles(AssetManager& asse
         if (depth > kMaxDepth)
         {
             Logger::Log::Warning("UI: CSS @import recursion limit exceeded ({}). Skipping remaining imports for '{}'",
-                                 kMaxDepth, cur.GetPath().string());
+                                 kMaxDepth, PathToUtf8(cur.GetPath()));
             return;
         }
 
@@ -434,7 +443,7 @@ std::vector<StylesheetHandle> UIStyleAsset::GetCascadeHandles(AssetManager& asse
                 Logger::Log::Warning(
                     "UI: CSS @import in '{}' unresolved (GUID {}) — its rules are "
                     "absent from the cascade this attach",
-                    cur.GetPath().string(), seg.importGuid.ToString());
+                    PathToUtf8(cur.GetPath()), seg.importGuid.ToString());
                 // Best-effort: request load, but do not block here.
                 assets.LoadAsset(seg.importGuid, AssetLoadResultCallback{}, AssetLoadPriority::Low);
                 continue;

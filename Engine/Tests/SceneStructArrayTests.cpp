@@ -9,12 +9,18 @@
 
 #include "ECS/Component/ComponentFactory.h"
 #include "ECS/Component/ComponentFieldRegistry.h"
+#include "ECS/Component/SceneKeys.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h"
 #include "ECS/Reflection.h"
+#include "ECS/UnresolvedComponentStore.h"
+#include "ECS/World.h"
+#include "EngineLogCapture.h"
 #include "Scene/ReflectionSceneSchema.h"
+#include "Scene/SceneDoc.h"
 #include "Scene/SceneIO.h"
 #include "Scene/SceneSchemaRegistry.h"
+#include "Types/StringUtils.h"
 
 #include <algorithm>
 #include <chrono>
@@ -24,7 +30,9 @@
 #include <iterator>
 #include <memory>
 #include <set>
+#include <span>
 #include <string>
+#include <vector>
 
 using namespace GameEngine;
 
@@ -86,6 +94,75 @@ struct SceneStructArrayTree
 };
 GE_REFLECT(SceneStructArrayTree, Branches);
 
+// Array fields whose names differ only by a number at the end.
+struct SceneStructArrayNumbered
+{
+    SceneStructArrayLeaf Layer[4];
+    SceneStructArrayLeaf Layer0[2];
+    SceneStructArrayLeaf Layer2[3];
+    SceneStructArrayLeaf Layer10[2];
+};
+GE_REFLECT(SceneStructArrayNumbered, Layer, Layer0, Layer2, Layer10);
+
+// Slot is hidden (EnsureProbesRegistered), so a save writes "Slot20.A" for Slot2 only.
+struct SceneStructArrayHiddenSlots
+{
+    SceneStructArrayLeaf Slot[30];
+    SceneStructArrayLeaf Slot2[2];
+};
+GE_REFLECT(SceneStructArrayHiddenSlots, Slot, Slot2);
+
+// "Layer20.A" is the key of an element of Layer and of one of Layer2. Layer3 has elements of another struct.
+struct SceneStructArrayTwoReadings
+{
+    SceneStructArrayLeaf Layer[32];
+    SceneStructArrayLeaf Layer2[13];
+    SceneStructArrayProbeEntry Layer3[2];
+};
+GE_REFLECT(SceneStructArrayTwoReadings, Layer, Layer2, Layer3);
+
+// Parts is hidden in the elements of Layer (EnsureProbesRegistered) and saved in those of Layer2, so a save writes
+// "Layer20.Parts0.A" for Layer2[0] only.
+struct SceneStructArrayHiddenParts
+{
+    std::uint32_t Id = 0;
+    SceneStructArrayLeaf Parts[2];
+};
+GE_REFLECT(SceneStructArrayHiddenParts, Id, Parts);
+
+struct SceneStructArraySavedParts
+{
+    SceneStructArrayLeaf Parts[2];
+};
+GE_REFLECT(SceneStructArraySavedParts, Parts);
+
+struct SceneStructArrayMixedParts
+{
+    SceneStructArrayHiddenParts Layer[32];
+    SceneStructArraySavedParts Layer2[2];
+};
+GE_REFLECT(SceneStructArrayMixedParts, Layer, Layer2);
+
+// Two components with one name in two namespaces: a scene line names both.
+namespace SceneStructArrayFirst
+{
+struct SceneSharedTable
+{
+    std::uint32_t Seed = 0;
+};
+} // namespace SceneStructArrayFirst
+GE_REFLECT(SceneStructArrayFirst::SceneSharedTable, Seed);
+
+namespace SceneStructArraySecond
+{
+struct SceneSharedTable
+{
+    std::uint32_t Seed = 0;
+    SceneStructArrayLeaf Leaves[2];
+};
+} // namespace SceneStructArraySecond
+GE_REFLECT(SceneStructArraySecond::SceneSharedTable, Seed, Leaves);
+
 namespace
 {
 
@@ -117,6 +194,18 @@ void EnsureProbesRegistered()
         RegisterProbe<SceneStructArrayLeaf>(nullptr, false);
         RegisterProbe<SceneStructArrayBranch>(nullptr, false);
         RegisterProbe<SceneStructArrayTree>("SceneStructArrayTree", true);
+        RegisterProbe<SceneStructArrayNumbered>("SceneStructArrayNumbered", true);
+        RegisterProbe<SceneStructArrayTwoReadings>("SceneStructArrayTwoReadings", true);
+        RegisterProbe<SceneStructArrayHiddenSlots>("SceneStructArrayHiddenSlots", true);
+        ECS::ComponentFieldRegistry::SetFieldFlags(ECS::GetComponentTypeId<SceneStructArrayHiddenSlots>(), "Slot",
+                                                   ECS::FieldFlags::Hidden);
+        RegisterProbe<SceneStructArrayHiddenParts>(nullptr, false);
+        ECS::ComponentFieldRegistry::SetFieldFlags(ECS::GetComponentTypeId<SceneStructArrayHiddenParts>(), "Parts",
+                                                   ECS::FieldFlags::Hidden);
+        RegisterProbe<SceneStructArraySavedParts>(nullptr, false);
+        RegisterProbe<SceneStructArrayMixedParts>("SceneStructArrayMixedParts", true);
+        RegisterProbe<SceneStructArrayFirst::SceneSharedTable>(nullptr, true);
+        RegisterProbe<SceneStructArraySecond::SceneSharedTable>(nullptr, true);
         const auto entryType = ECS::GetComponentTypeId<SceneStructArrayProbeEntry>();
         ECS::ComponentFieldRegistry::Register(entryType, ECS::Reflection<SceneStructArrayProbeEntry>::Fields,
                                               ECS::ComponentTypeName<SceneStructArrayProbeEntry>());
@@ -174,12 +263,13 @@ class SceneStructArray : public testing::Test
         file << text;
     }
 
-    static SceneStructArrayProbe OnlyProbe(ECS::World& world)
+    template <class T>
+    static T OnlyComponent(ECS::World& world)
     {
-        SceneStructArrayProbe result{};
+        T result{};
         int count = 0;
-        world.Query<ECS::Read<SceneStructArrayProbe>>().Each(
-            [&](const SceneStructArrayProbe& value)
+        world.Query<ECS::Read<T>>().Each(
+            [&](const T& value)
             {
                 result = value;
                 ++count;
@@ -270,7 +360,7 @@ TEST_F(SceneStructArray, FilledElementsRoundTripSlotExactAndDefaultElementsWrite
         const Scene::SceneDegradation& degradation = readResult.Degradation;
         ASSERT_TRUE(readResult) << readResult.Error->message;
         EXPECT_TRUE(degradation.skips.empty());
-        const SceneStructArrayProbe actual = OnlyProbe(loaded);
+        const SceneStructArrayProbe actual = OnlyComponent<SceneStructArrayProbe>(loaded);
         EXPECT_EQ(actual.Seed, authored.Seed);
         for (std::uint32_t i = 0; i < kSceneStructArrayProbeCapacity; ++i)
             EXPECT_EQ(actual.Entries[i], authored.Entries[i]) << "element " << i;
@@ -311,7 +401,7 @@ TEST_F(SceneStructArray, OutOfRangeIndexAndUnknownSubFieldAreSkippedWithoutTouch
     ECS::World loaded;
     const auto readResult = Scene::ReadSceneInto(loaded, path);
     ASSERT_TRUE(readResult) << readResult.Error->message;
-    const SceneStructArrayProbe actual = OnlyProbe(loaded);
+    const SceneStructArrayProbe actual = OnlyComponent<SceneStructArrayProbe>(loaded);
     EXPECT_EQ(actual.Entries[0], authored.Entries[0]);
     EXPECT_EQ(actual.Entries[1].Point, 0u) << "the out-of-range line landed on a real element";
     EXPECT_EQ(actual.Entries[1].Kind, SceneStructArrayProbeKind::Open);
@@ -410,6 +500,208 @@ TEST_F(SceneStructArray, ATableInsideATableRoundTrips)
             EXPECT_EQ(value.Branches[0].Id, 0u);
         });
     EXPECT_EQ(count, 1);
+}
+
+// The digits at the end of a key are of the index and can be of the name too: "Layer20.A" is element 0 of Layer2. A
+// save writes no zero before an index, so "Layer01.A" is element 1 of Layer0.
+TEST_F(SceneStructArray, ArraysWhoseNamesDifferByANumberRoundTrip)
+{
+    SceneStructArrayNumbered authored{};
+    authored.Layer[0] = {1u, 2u};
+    authored.Layer[2] = {3u, 4u};
+    authored.Layer0[1] = {11u, 12u};
+    authored.Layer2[0] = {5u, 6u};
+    authored.Layer2[2] = {7u, 8u};
+    authored.Layer10[1] = {9u, 10u};
+    ECS::World source;
+    source.Create(authored);
+    const auto path = directory / "numbered.scene";
+    std::vector<std::string> logLines;
+    {
+        const TestLog::ScopedEngineLogCapture capture(&logLines, Logger::LogLevel::Warning);
+        ASSERT_TRUE(Scene::WriteSceneFile(source, path));
+    }
+    EXPECT_EQ(TestLog::CountLinesContaining(logLines, "a save writes the line"), 0u) << logLines.front();
+    const std::string text = ReadText(path);
+    EXPECT_NE(text.find("SceneStructArrayNumbered.Layer20.A = 5"), std::string::npos) << text;
+
+    ECS::World loaded;
+    const Scene::SceneInstantiateResult readResult = Scene::ReadSceneInto(loaded, path);
+    ASSERT_TRUE(readResult) << readResult.Error->message;
+    EXPECT_TRUE(readResult.Degradation.skips.empty()) << readResult.Degradation.skips.front().message;
+    const auto actual = OnlyComponent<SceneStructArrayNumbered>(loaded);
+    EXPECT_TRUE(std::ranges::equal(actual.Layer, authored.Layer));
+    EXPECT_TRUE(std::ranges::equal(actual.Layer0, authored.Layer0));
+    EXPECT_TRUE(std::ranges::equal(actual.Layer2, authored.Layer2));
+    EXPECT_TRUE(std::ranges::equal(actual.Layer10, authored.Layer10));
+}
+
+// An array that a save leaves out takes no line of a saved one, also not the line of an element that the saved one had
+// before: Slot25 is no element of Slot2 now.
+TEST_F(SceneStructArray, AHiddenArrayTakesNoLineOfASavedOne)
+{
+    SceneStructArrayHiddenSlots authored{};
+    authored.Slot2[0] = {1u, 2u};
+    ECS::World source;
+    source.Create(authored);
+    const auto path = directory / "hidden_slots.scene";
+    ASSERT_TRUE(Scene::WriteSceneFile(source, path));
+    std::string text = ReadText(path);
+    const std::string savedLine = "SceneStructArrayHiddenSlots.Slot20.A = 1\n";
+    ASSERT_NE(text.find(savedLine), std::string::npos) << text;
+    text.insert(text.find(savedLine), "SceneStructArrayHiddenSlots.Slot25.A = 9\n");
+    WriteText(path, text);
+
+    ECS::World loaded;
+    const Scene::SceneInstantiateResult readResult = Scene::ReadSceneInto(loaded, path);
+    ASSERT_TRUE(readResult) << readResult.Error->message;
+    const auto actual = OnlyComponent<SceneStructArrayHiddenSlots>(loaded);
+    EXPECT_EQ(actual.Slot2[0], authored.Slot2[0]);
+    EXPECT_EQ(actual.Slot[20], SceneStructArrayLeaf{});
+    EXPECT_EQ(actual.Slot[25], SceneStructArrayLeaf{});
+    const auto& skips = readResult.Degradation.skips;
+    ASSERT_EQ(skips.size(), 1u);
+    EXPECT_EQ(skips.front().field, "Slot25.A");
+}
+
+// The elements of two outer arrays have an inner array of one name, and only one of the two is saved. The line is of
+// the saved one, so the save warns of nothing and the load reads it.
+TEST_F(SceneStructArray, AHiddenArrayInAnElementTakesNoLineOfASavedOneInAnotherArray)
+{
+    SceneStructArrayMixedParts authored{};
+    authored.Layer2[0].Parts[0] = {3u, 4u};
+    ECS::World source;
+    source.Create(authored);
+    const auto path = directory / "mixed_parts.scene";
+    std::vector<std::string> logLines;
+    {
+        const TestLog::ScopedEngineLogCapture capture(&logLines, Logger::LogLevel::Warning);
+        ASSERT_TRUE(Scene::WriteSceneFile(source, path));
+    }
+    EXPECT_EQ(TestLog::CountLinesContaining(logLines, "a save writes the line"), 0u);
+    const std::string text = ReadText(path);
+    ASSERT_NE(text.find("SceneStructArrayMixedParts.Layer20.Parts0.A = 3"), std::string::npos) << text;
+
+    ECS::World loaded;
+    const Scene::SceneInstantiateResult readResult = Scene::ReadSceneInto(loaded, path);
+    ASSERT_TRUE(readResult) << readResult.Error->message;
+    const auto actual = OnlyComponent<SceneStructArrayMixedParts>(loaded);
+    EXPECT_EQ(actual.Layer2[0].Parts[0], authored.Layer2[0].Parts[0]);
+    EXPECT_EQ(actual.Layer[20].Parts[0], SceneStructArrayLeaf{});
+    EXPECT_TRUE(readResult.Degradation.skips.empty());
+}
+
+// The number of elements and the fields of an element tell two arrays with one key apart. When they do not, the save
+// warns once, the load gives the value to neither array, and it says so.
+TEST_F(SceneStructArray, AKeyOfTwoElementsIsRefusedOnlyWhenNothingTellsThemApart)
+{
+    SceneStructArrayTwoReadings authored{};
+    authored.Layer[3] = {1u, 1u};
+    authored.Layer[30] = {2u, 2u};  // Layer3 has no field A
+    authored.Layer[20] = {6u, 6u};
+    authored.Layer2[0] = {3u, 3u};  // Layer[20] has the same key
+    authored.Layer2[12] = {4u, 4u}; // Layer has no element 212
+    authored.Layer3[0] = {5u, 1u, SceneStructArrayProbeKind::Open, 6u}; // Layer has no field Point
+    ECS::World source;
+    source.Create(authored);
+    const auto path = directory / "two_readings.scene";
+    std::vector<std::string> logLines;
+    {
+        const TestLog::ScopedEngineLogCapture capture(&logLines, Logger::LogLevel::Warning);
+        ASSERT_TRUE(Scene::WriteSceneFile(source, path));
+        ASSERT_TRUE(Scene::WriteSceneFile(source, path));
+    }
+    EXPECT_EQ(TestLog::CountLinesContaining(logLines, "a save writes the line"), 1u);
+    EXPECT_EQ(TestLog::CountLinesContaining(logLines, "Layer20.A' for Layer[20].A and for Layer2[0].A"), 1u);
+
+    ECS::World loaded;
+    const Scene::SceneInstantiateResult readResult = Scene::ReadSceneInto(loaded, path);
+    ASSERT_TRUE(readResult) << readResult.Error->message;
+    const auto actual = OnlyComponent<SceneStructArrayTwoReadings>(loaded);
+    EXPECT_EQ(actual.Layer[3], authored.Layer[3]);
+    EXPECT_EQ(actual.Layer[30], authored.Layer[30]);
+    EXPECT_EQ(actual.Layer2[12], authored.Layer2[12]);
+    EXPECT_EQ(actual.Layer3[0], authored.Layer3[0]);
+    EXPECT_EQ(actual.Layer[20], SceneStructArrayLeaf{}) << "a line for two values was read";
+    EXPECT_EQ(actual.Layer2[0], SceneStructArrayLeaf{});
+    const auto& skips = readResult.Degradation.skips;
+    ASSERT_EQ(skips.size(), 2u);
+    EXPECT_NE(skips.front().message.find("Layer[20].A and for Layer2[0].A"), std::string::npos)
+        << skips.front().message;
+    EXPECT_FALSE(skips.front().preserved) << "a save writes no line for an element with its default values";
+}
+
+// Adds the key of each line that a save can write for `fields`, in lower case.
+void AddSceneKeys(std::span<const ECS::FieldInfo> fields, const std::string& prefix, std::vector<std::string>& keys)
+{
+    for (const ECS::FieldInfo& field : fields)
+    {
+        if (ECS::HasAnyFlag(field.Flags, ECS::FieldFlags::Transient) ||
+            ECS::HasAnyFlag(field.Flags, ECS::FieldFlags::Hidden))
+            continue;
+        const std::string key = prefix + ToLowerAscii(field.Name);
+        const std::uint32_t count = ECS::CountElementsWithKeys(field);
+        if (count == 0)
+            keys.push_back(key);
+        for (std::uint32_t index = 0; index < count; ++index)
+        {
+            if (field.ElementStruct == 0)
+                keys.push_back(key + std::to_string(index));
+            else
+                AddSceneKeys(ECS::ComponentFieldRegistry::Get(field.ElementStruct), key + std::to_string(index) + ".",
+                             keys);
+        }
+    }
+}
+
+// A load refuses a line that can be for two values, so no component of the engine can have such fields. The probes of
+// this program have them on purpose.
+TEST_F(SceneStructArray, NoEngineComponentHasOneKeyForTwoValues)
+{
+    int walked = 0;
+    for (const ECS::ComponentTypeId type : ECS::ComponentFactory::DefaultByteTypes())
+    {
+        if (ECS::ComponentFieldRegistry::GetCanonicalName(type).starts_with("SceneArray") ||
+            ECS::ComponentFieldRegistry::GetCanonicalName(type).starts_with("SceneStructArray"))
+            continue;
+        ++walked;
+        std::vector<std::string> keys;
+        AddSceneKeys(ECS::ComponentFieldRegistry::Get(type), {}, keys);
+        std::ranges::sort(keys);
+        const auto twice = std::ranges::adjacent_find(keys);
+        if (twice != keys.end())
+            ADD_FAILURE() << ECS::ComponentFieldRegistry::GetCanonicalName(type) << " has two values for " << *twice;
+    }
+    EXPECT_GT(walked, 0);
+    RecordProperty("ComponentTypes", walked);
+}
+
+// The entity has the second one of two components with one short name. A refused line of an array element is compared
+// with the element of that component: it stays after a write beside the element, and goes with a write to the element.
+TEST_F(SceneStructArray, ARefusedElementLineStaysWithItsOwnComponentOfTwoWithOneShortName)
+{
+    using SharedTable = SceneStructArraySecond::SceneSharedTable;
+    ECS::World world;
+    const ECS::EntityHandle entity = world.CreateEntity();
+    world.AddComponentImmediate(entity, SharedTable{0u, {{5u, 0u}, {}}});
+    ECS::PreservedField line;
+    line.Component = "SceneSharedTable";
+    line.Field = "Leaves0.A";
+    line.RawText = "oops";
+    line.TypeId = ECS::GetComponentTypeId<SharedTable>();
+    Scene::KeepUnappliedLine(world, entity, line);
+
+    world.GetComponentForWrite<SharedTable>(entity)->Seed = 9u;
+    const auto path = directory / "shared.scene";
+    ASSERT_TRUE(Scene::WriteSceneFile(world, path));
+    std::string text = ReadText(path);
+    EXPECT_NE(text.find("SceneSharedTable.Leaves0.A = oops"), std::string::npos) << text;
+    EXPECT_NE(text.find("SceneSharedTable.Seed = 9"), std::string::npos) << text;
+
+    world.GetComponentForWrite<SharedTable>(entity)->Leaves[0].A = 6u;
+    ASSERT_TRUE(Scene::WriteSceneFile(world, path));
+    text = ReadText(path);
+    EXPECT_NE(text.find("SceneSharedTable.Leaves0.A = 6"), std::string::npos) << text;
 }
 
 } // namespace

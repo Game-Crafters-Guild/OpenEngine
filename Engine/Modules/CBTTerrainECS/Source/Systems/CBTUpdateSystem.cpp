@@ -24,7 +24,6 @@
 
 #include <algorithm> // std::clamp
 #include <bit>       // std::bit_cast (provision-signal dedupe key)
-#include <cstdlib>   // std::getenv / std::atoi (the GE_CBT_* A/B toggles)
 
 namespace GameEngine::CBTTerrainECS
 {
@@ -35,31 +34,6 @@ namespace GameEngine::CBTTerrainECS
 // extraction-order lag; the CBT vertex cache is single-buffered, so a couple of settle frames is
 // ample. Larger only lengthens the (cheap) full re-eval tail after the last edit.
 constexpr uint32 kSphereEditForceEvalFrames = 3u;
-
-// Above the occupancy ceiling, the near-field force-split stops, so the pool keeps headroom and a
-// static-camera edit can still re-tessellate. On by default; GE_CBT_NEARFIELD_GATE=0 turns it off.
-bool NearFieldGateEnabled()
-{
-    static const bool enabled = [] {
-        if (const char* v = std::getenv("GE_CBT_NEARFIELD_GATE"))
-            return std::atoi(v) != 0;
-        return true;
-    }();
-    return enabled;
-}
-
-// Planar pool-pressure scale (CBTClassifyDesc::PoolPressure). Ships default-ON; GE_CBT_POOL_PRESSURE=0
-// holds the scale at 1x so the pinned regime can be measured on the same build. An A/B arm, not a
-// setting: a pool that pins is never the better default.
-bool PoolPressureEnabled()
-{
-    static const bool enabled = [] {
-        if (const char* v = std::getenv("GE_CBT_POOL_PRESSURE"))
-            return std::atoi(v) != 0;
-        return true;
-    }();
-    return enabled;
-}
 
 // What the classify keeps of the ground wholly behind the eye (CBTClassifyDesc::BehindEye).
 CBTTerrain::BehindEyeRelease ToBehindEyeRelease(Components::TerrainBehindCameraDetail detail)
@@ -112,8 +86,6 @@ void CBTUpdateSystem::Update(ECS::World& world, float32 /*deltaTime*/)
     CBTTerrain::CBTClassifyDesc classify{};
     classify.Mode = CBTTerrain::kClassifyScreenSpace; // C4 production metric
     classify.FocusRoot = CBTTerrain::kFocusRootAll;   // unused under screen-space
-    classify.NearFieldGate = NearFieldGateEnabled() ? 1u : 0u;
-    classify.PoolPressure = PoolPressureEnabled() ? 1u : 0u;
 
     // The domain + refinement tuning come straight off the Terrain component now
     // (post-merge), via the shared active-terrain resolver so the renderer and the
@@ -140,16 +112,15 @@ void CBTUpdateSystem::Update(ECS::World& world, float32 /*deltaTime*/)
     CBTRenderFeature::DomainConfig domain{};
     const bool spherical = (tuning.Domain == Components::TerrainDomain::Spherical);
 
-    // Reset the planet layers when the active spherical planet changes identity: a different
-    // entity, or none (deleted or switched away from the sphere domain). A new planet must not
-    // take the old planet's sculpt.
+    // The modifier layer of a planet goes when it is no longer the active one: a different entity is, or none
+    // (deleted, switched off or switched away from the sphere domain).
     const ECS::EntityHandle currentPlanet =
         (active && spherical) ? FindActiveTerrainEntity(world) : ECS::EntityHandle{};
     if (currentPlanet != m_ActivePlanetEntity)
     {
         if (m_ActivePlanetEntity.IsValid()) // a planet existed and is now different or gone
             if (auto* service = TerrainECS::TerrainService::TryGet())
-                service->ResetPlanetSculpt();
+                service->DropPlanetModifierLayers(world, m_ActivePlanetEntity);
         m_ActivePlanetEntity = currentPlanet;
     }
     // The planet's sculpt comes from its height layer asset: a scene open or a new asset reference loads it.

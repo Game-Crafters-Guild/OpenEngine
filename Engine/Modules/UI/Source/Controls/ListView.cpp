@@ -438,6 +438,7 @@ void ListView::SetSelectedId(ListId id)
     if (m_SelectedId == id)
         return;
     m_SelectedId = id;
+    m_SelectedIndex = -1;
     if (m_Provider && m_SelectedId != 0)
     {
         const int count = m_Provider->GetItemCount();
@@ -596,19 +597,13 @@ void ListView::EnsureCellPoolSize(int desired)
             if (m_Selection)
             {
                 const bool shift = (e.Mods & Input::kModShift) != 0;
-                const bool primaryMod = Input::IsPrimaryShortcutModifier(e.Mods);
+                const bool primaryMod = Input::IsPrimaryModifierHeld(e.Mods);
                 if (shift && m_Provider)
                 {
-                    // Avoid scanning provider ids (O(n)). Use our cached anchor index.
-                    if (m_SelectedIndex < 0)
-                        m_SelectedIndex = m_CellPool[slotIndex].boundIndex;
-                    if (m_ShiftAnchorIndex < 0)
-                        m_ShiftAnchorIndex = m_SelectedIndex;
-
-                    const int a = m_ShiftAnchorIndex;
                     const int b = m_CellPool[slotIndex].boundIndex;
-                    if (a >= 0 && b >= 0 && a < m_Provider->GetItemCount() && b < m_Provider->GetItemCount())
+                    if (b < m_Provider->GetItemCount())
                     {
+                        const int a = UI::Interaction::FindRangeStart(*m_Provider, *m_Selection, m_SelectedId, b);
                         const int lo = std::min(a, b);
                         const int hi = std::max(a, b);
                         std::vector<UI::Interaction::ItemId> ids;
@@ -635,7 +630,6 @@ void ListView::EnsureCellPoolSize(int desired)
                 else if (primaryMod)
                 {
                     m_Selection->Toggle(lid);
-                    m_ShiftAnchorIndex = m_CellPool[slotIndex].boundIndex;
                 }
                 else
                 {
@@ -662,7 +656,6 @@ void ListView::EnsureCellPoolSize(int desired)
                         m_PendingCollapseToSingle = false;
                         m_PendingCollapseId = 0;
                     }
-                    m_ShiftAnchorIndex = m_CellPool[slotIndex].boundIndex;
                 }
                 m_SelectedId = lid;
                 m_SelectedIndex = m_CellPool[slotIndex].boundIndex;
@@ -679,7 +672,7 @@ void ListView::EnsureCellPoolSize(int desired)
             {
                 if (!s.cell)
                     continue;
-                const bool isSelected = (s.boundId != 0) && (m_Selection ? m_Selection->IsSelected(s.boundId) : (s.boundId == m_SelectedId));
+                const bool isSelected = (s.boundId != 0) && (m_Selection ? m_Selection->IsHighlighted(s.boundId) : (s.boundId == m_SelectedId));
                 if (isSelected)
                 {
                     s.cell->AddClass("selected");
@@ -817,7 +810,7 @@ void ListView::EnsureCellPoolSize(int desired)
             if (m_Selection && m_PendingCollapseToSingle && m_PendingCollapseId == lid)
             {
                 const bool shift = (e.Mods & Input::kModShift) != 0;
-                const bool primaryMod = Input::IsPrimaryShortcutModifier(e.Mods);
+                const bool primaryMod = Input::IsPrimaryModifierHeld(e.Mods);
                 if (!shift && !primaryMod)
                 {
                     m_Selection->SetSingle(lid);
@@ -825,7 +818,7 @@ void ListView::EnsureCellPoolSize(int desired)
                     {
                         if (!s.cell)
                             continue;
-                        const bool isSelected = (s.boundId != 0) && m_Selection->IsSelected(s.boundId);
+                        const bool isSelected = (s.boundId != 0) && m_Selection->IsHighlighted(s.boundId);
                         if (isSelected)
                         {
                             s.cell->AddClass("selected");
@@ -962,7 +955,7 @@ bool ListView::BindCell(int slotIndex, int itemIndex, int yOffsetPx)
                                     },
                                     /*positionOnlyFastPath=*/true);
 
-    const bool isSelected = (lid != 0) && (m_Selection ? m_Selection->IsSelected(lid) : (lid == m_SelectedId));
+    const bool isSelected = (lid != 0) && (m_Selection ? m_Selection->IsHighlighted(lid) : (lid == m_SelectedId));
     if (isSelected)
     {
         slot.cell->AddClass("selected");
@@ -1436,23 +1429,39 @@ void ListView::OnEvent(UIEvent& e)
             {
                 std::vector<UI::Interaction::ItemId> ids;
                 ids.reserve((size_t)count);
+                int firstIndex = -1;
                 for (int i = 0; i < count; ++i)
                 {
                     const ListId id = m_Provider->GetItemId(i);
-                    if (id != 0)
-                        ids.push_back(id);
+                    if (!m_Selection->IsSelectable(id))
+                        continue;
+                    if (ids.empty())
+                        firstIndex = i;
+                    ids.push_back(id);
                 }
                 if (!ids.empty())
                 {
                     const ListId anchor = ids.front();
                     m_Selection->SetSelection(ids, anchor);
                     m_SelectedId = anchor;
-                    m_SelectedIndex = 0;
+                    m_SelectedIndex = firstIndex;
                     ApplySelectionStylesToPool();
                     if (m_OnSelectionChanged)
                         m_OnSelectionChanged(anchor);
                 }
             }
+            e.Stop();
+            return;
+        }
+
+        // The arrows move the selection by one row, and Shift extends it. A panel must not move the
+        // selection on these keys itself: a handled key still reaches the handlers of this element.
+        const bool shift = (e.Mods & Input::kModShift) != 0;
+        if ((e.Mods & ~Input::kModShift) == 0 && (e.Key == Input::kKeyCode_Up || e.Key == Input::kKeyCode_Down))
+        {
+            const int selected = GetSelectedIndex();
+            const int step = e.Key == Input::kKeyCode_Up ? -1 : 1;
+            SetSelectedIndexKeyboard(selected < 0 ? 0 : selected + step, /*extendRange*/ shift, /*scrollIntoView*/ true);
             e.Stop();
             return;
         }
@@ -1493,7 +1502,6 @@ void ListView::OnEvent(UIEvent& e)
                         targetIndex = (e.Key == Input::kKeyCode_PageUp) ? cur - 1 : cur + 1;
                     targetIndex = std::clamp(targetIndex, 0, count - 1);
                 }
-                const bool shift = (e.Mods & Input::kModShift) != 0;
                 SetSelectedIndexKeyboard(targetIndex, /*extendRange*/ shift, /*scrollIntoView*/ true);
             }
             e.Stop();
@@ -1626,7 +1634,7 @@ void ListView::ApplySelectionStylesToPool()
     {
         if (!s.cell)
             continue;
-        const bool isSelected = (s.boundId != 0) && (m_Selection ? m_Selection->IsSelected(s.boundId) : (s.boundId == m_SelectedId));
+        const bool isSelected = (s.boundId != 0) && (m_Selection ? m_Selection->IsHighlighted(s.boundId) : (s.boundId == m_SelectedId));
         if (isSelected)
         {
             s.cell->AddClass("selected");
@@ -1656,38 +1664,23 @@ void ListView::SetSelectedIndexKeyboard(int index, bool extendRange, bool scroll
 
     if (extendRange && m_Selection)
     {
-        if (m_SelectedIndex < 0)
-            m_SelectedIndex = clamped;
-        if (m_ShiftAnchorIndex < 0)
-            m_ShiftAnchorIndex = m_SelectedIndex;
-
-        const int a = m_ShiftAnchorIndex;
-        const int b = clamped;
-        if (a >= 0 && b >= 0 && a < count && b < count)
+        const int a = UI::Interaction::FindRangeStart(*m_Provider, *m_Selection, m_SelectedId, clamped);
+        const int lo = std::min(a, clamped);
+        const int hi = std::max(a, clamped);
+        std::vector<UI::Interaction::ItemId> ids;
+        ids.reserve((size_t)(hi - lo + 1));
+        for (int i = lo; i <= hi; ++i)
         {
-            const int lo = std::min(a, b);
-            const int hi = std::max(a, b);
-            std::vector<UI::Interaction::ItemId> ids;
-            ids.reserve((size_t)(hi - lo + 1));
-            for (int i = lo; i <= hi; ++i)
-            {
-                const ListId rangeId = m_Provider->GetItemId(i);
-                if (rangeId != 0)
-                    ids.push_back(rangeId);
-            }
-            const ListId anchorId = m_Provider->GetItemId(a);
-            m_Selection->SetSelection(ids, anchorId);
+            const ListId rangeId = m_Provider->GetItemId(i);
+            if (rangeId != 0)
+                ids.push_back(rangeId);
         }
-        else
-        {
-            m_Selection->SetSingle(id);
-            m_ShiftAnchorIndex = clamped;
-        }
+        const ListId anchorId = m_Provider->GetItemId(a);
+        m_Selection->SetSelection(ids, anchorId);
     }
     else
     {
         m_SelectedIndex = clamped;
-        m_ShiftAnchorIndex = clamped;
         m_SelectedId = id;
         if (m_Selection)
             m_Selection->SetSingle(id);

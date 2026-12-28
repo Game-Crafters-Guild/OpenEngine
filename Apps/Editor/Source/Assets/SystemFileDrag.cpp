@@ -5,6 +5,7 @@
 #include "Logger/Logger.h"
 #include "Platform/FileDragEvent.h"
 #include "Platform/Shell.h"
+#include "Types/PathUtils.h"
 #include "UI/Interaction/DragDrop/DragDropManager.h"
 #include "UI/UIManager.h"
 
@@ -44,8 +45,8 @@ std::vector<std::filesystem::path> ExistingPaths(const std::vector<std::filesyst
 void BeginSession(DragDropManager& dragDrop, std::vector<std::filesystem::path> paths)
 {
     AssetPathsDragPayload files;
-    files.displayLabel = paths.size() == 1 ? paths.front().filename().string()
-                                           : paths.front().filename().string() + " + " +
+    files.displayLabel = paths.size() == 1 ? PathToUtf8(paths.front().filename())
+                                           : PathToUtf8(paths.front().filename()) + " + " +
                                                  std::to_string(paths.size() - 1);
     files.paths = std::move(paths);
     // A drop from another program imports a copy and never moves the user's files.

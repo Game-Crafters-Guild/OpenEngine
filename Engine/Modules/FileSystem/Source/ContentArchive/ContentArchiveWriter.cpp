@@ -12,31 +12,48 @@
 #include <algorithm>
 #include <cerrno>
 #include <fstream>
+#include <memory>
 #include <span>
 #include <system_error>
 #include <utility>
 
+#include <zstd.h>
+
 namespace GameEngine::FileSystem
 {
+static_assert(ContentArchiveWriter::kMaxWholeReadBytes == ContentArchiveFormat::kMaxReadBytes);
+
 namespace
 {
 
 using Bytes = std::vector<std::uint8_t>;
 
-// The most bytes one read, hash, compare or copy step takes: the writer's memory per part.
-constexpr std::size_t kBlockBytes = std::size_t{1} << 20;
-
-// One part of an added file: bytes the writer holds, or a run of a source file.
+// One part of an added file: a run of bytes the writer holds, or a run of a source file, and the file's wish that
+// its parts are stored as is.
 struct PartSource
 {
     const Bytes* Held = nullptr;
     const std::filesystem::path* Source = nullptr;
     std::uint64_t Offset = 0;
     std::uint64_t Size = 0;
+    bool StoreAsIs = false;
 };
 
-// Gives the bytes of one part in order, in blocks of at most kBlockBytes. A block of a source
-// file is read into `buffer`; a block of held bytes points into them.
+// Appends `given` to `parts` cut into parts of ContentArchiveFormat::kPartBytes, the last one shorter. A part of no
+// bytes stays one part.
+void AppendCut(const PartSource& given, std::vector<PartSource>& parts)
+{
+    std::uint64_t done = 0;
+    do
+    {
+        const std::uint64_t size = std::min<std::uint64_t>(ContentArchiveFormat::kPartBytes, given.Size - done);
+        parts.push_back({given.Held, given.Source, given.Offset + done, size, given.StoreAsIs});
+        done += size;
+    } while (done < given.Size);
+}
+
+// Gives the bytes of one part in order, in blocks of at most ContentArchiveFormat::kPartBytes: the writer's memory
+// per part. A block of a source file is read into `buffer`; a block of held bytes points into them.
 class PartReader
 {
 public:
@@ -54,10 +71,12 @@ public:
     // The next block. False when the source file is missing or ends before the part does.
     bool Next(std::span<const std::uint8_t>& block)
     {
-        const auto size = static_cast<std::size_t>(std::min<std::uint64_t>(kBlockBytes, m_Part.Size - m_Done));
+        const auto size = static_cast<std::size_t>(
+            std::min<std::uint64_t>(ContentArchiveFormat::kPartBytes, m_Part.Size - m_Done));
         if (m_Part.Held)
         {
-            block = std::span<const std::uint8_t>(*m_Part.Held).subspan(static_cast<std::size_t>(m_Done), size);
+            block = std::span<const std::uint8_t>(*m_Part.Held)
+                        .subspan(static_cast<std::size_t>(m_Part.Offset + m_Done), size);
         }
         else
         {
@@ -109,7 +128,8 @@ bool SameBytes(const PartSource& a, const PartSource& b, Bytes& bufferA, Bytes& 
 }
 
 // Gives each distinct part one number, in first-use order. A hash match counts only when the
-// bytes are equal too, so two parts with one hash never share a stored copy.
+// bytes and the storage wish are equal too, so two parts with one hash never share a stored copy, and a part added
+// to be stored as is never shares the copy of a part the writer may store another way.
 class PartTable
 {
 public:
@@ -122,7 +142,8 @@ public:
         std::vector<std::uint32_t>& sameHash = m_ByHash.GetOrInsert(hash);
         for (const std::uint32_t candidate : sameHash)
         {
-            if (SameBytes(m_Parts[candidate], part, m_Buffer, m_OtherBuffer))
+            if (m_Parts[candidate].StoreAsIs == part.StoreAsIs &&
+                SameBytes(m_Parts[candidate], part, m_Buffer, m_OtherBuffer))
             {
                 number = candidate;
                 return true;
@@ -140,8 +161,8 @@ public:
 private:
     std::vector<PartSource> m_Parts;
     FlatMap<std::uint64_t, std::vector<std::uint32_t>> m_ByHash;
-    Bytes m_Buffer = Bytes(kBlockBytes);
-    Bytes m_OtherBuffer = Bytes(kBlockBytes);
+    Bytes m_Buffer = Bytes(ContentArchiveFormat::kPartBytes);
+    Bytes m_OtherBuffer = Bytes(ContentArchiveFormat::kPartBytes);
 };
 
 std::string UnreadableSource(const std::string& path, const PartSource& part)
@@ -151,25 +172,90 @@ std::string UnreadableSource(const std::string& path, const PartSource& part)
            "', which is missing or ends before them; write that file again";
 }
 
-// Copies every part to `out` in blocks. False, with `reason` set, when a source file changed or went.
-bool CopyParts(PartTable& parts, std::ofstream& out, std::string& reason)
+using CompressionContext = std::unique_ptr<ZSTD_CCtx, decltype(&ZSTD_freeCCtx)>;
+
+// The zstd library's default level, the level of its command line.
+constexpr int kCompressionLevel = ZSTD_CLEVEL_DEFAULT;
+
+// A compression context at kCompressionLevel that ends each frame with its content checksum, which the reader requires.
+// Null when the library cannot make or set it. No worker threads: one build of the library gives one frame for a part.
+CompressionContext MakeCompressionContext()
 {
-    std::span<const std::uint8_t> block;
+    CompressionContext context(ZSTD_createCCtx(), &ZSTD_freeCCtx);
+    if (context && (ZSTD_isError(ZSTD_CCtx_setParameter(context.get(), ZSTD_c_compressionLevel, kCompressionLevel)) ||
+                    ZSTD_isError(ZSTD_CCtx_setParameter(context.get(), ZSTD_c_checksumFlag, 1))))
+        context.reset();
+    return context;
+}
+
+// Writes each part after the header, and its record (offset, stored and decoded bytes, storage) to `records`. A
+// part is one zstd frame when its file is not stored as is and FrameIsKept holds, else as is; `end` is then the
+// offset after the last part. False, with `reason` set, when a source file changed or went, or when zstd fails.
+bool CopyParts(PartTable& parts, std::ofstream& out, LittleEndianWriter& records, std::uint64_t& end,
+               std::string& reason)
+{
+    // One context and one frame buffer for the whole write.
+    const CompressionContext context = MakeCompressionContext();
+    if (!context)
+    {
+        reason = "zstd could not make a compression context; write the archive again";
+        return false;
+    }
+    Bytes frame(ZSTD_compressBound(ContentArchiveFormat::kPartBytes));
+    end = ContentArchiveFormat::kHeaderBytes;
     for (const PartSource& part : parts.Parts())
     {
+        // A part holds at most kPartBytes (AppendCut), so the reader gives the whole part in one block.
         PartReader reader(part, parts.Buffer());
-        while (!reader.AtEnd())
+        std::span<const std::uint8_t> bytes;
+        if (!reader.AtEnd() && !reader.Next(bytes))
         {
-            if (!reader.Next(block))
+            reason = "the source file '" + PathToUtf8(*part.Source) +
+                     "' changed or went while the archive was written; write the archive again";
+            return false;
+        }
+        std::span<const std::uint8_t> stored = bytes;
+        std::uint8_t storage = ContentArchiveFormat::kStoredAsIs;
+        if (!part.StoreAsIs)
+        {
+            const std::size_t frameBytes =
+                ZSTD_compress2(context.get(), frame.data(), frame.size(), bytes.data(), bytes.size());
+            if (ZSTD_isError(frameBytes))
             {
-                reason = "the source file '" + PathToUtf8(*part.Source) +
-                         "' changed or went while the archive was written; write the archive again";
+                reason = std::string("zstd could not compress a part (") + ZSTD_getErrorName(frameBytes) +
+                         "); write the archive again";
                 return false;
             }
-            out.write(reinterpret_cast<const char*>(block.data()), static_cast<std::streamsize>(block.size()));
+            if (ContentArchiveFormat::FrameIsKept(bytes.size(), frameBytes))
+            {
+                stored = std::span<const std::uint8_t>(frame.data(), frameBytes);
+                storage = ContentArchiveFormat::kStoredAsZstdFrame;
+            }
         }
+        out.write(reinterpret_cast<const char*>(stored.data()), static_cast<std::streamsize>(stored.size()));
+        records.Write<std::uint64_t>(end);
+        records.Write<std::uint64_t>(stored.size()); // Stored bytes.
+        records.Write<std::uint64_t>(part.Size);     // Decoded bytes.
+        records.Write<std::uint8_t>(storage);
+        end += stored.size();
     }
     return true;
+}
+
+// The header of an archive of `fileCount` files and `partCount` parts whose index `index` starts at `indexOffset`.
+// Write checked that both counts fit 32 bits.
+Bytes Header(std::size_t fileCount, std::size_t partCount, std::uint64_t indexOffset, const Bytes& index)
+{
+    Bytes header(std::begin(ContentArchiveFormat::kMagic), std::end(ContentArchiveFormat::kMagic));
+    LittleEndianWriter writer(header);
+    writer.Write<std::uint32_t>(ContentArchiveFormat::kVersion);
+    writer.Write<std::uint32_t>(static_cast<std::uint32_t>(fileCount));
+    writer.Write<std::uint32_t>(static_cast<std::uint32_t>(partCount));
+    writer.Write<std::uint64_t>(indexOffset);
+    writer.Write<std::uint64_t>(index.size());
+    writer.Write<std::uint64_t>(Hashing::Fnv1a64(index.data(), index.size()));
+    header.resize(ContentArchiveFormat::kHeaderBytes, 0); // The archive and base identities: reserved, zero.
+    return header;
 }
 
 std::string Refusal(const std::filesystem::path& file, const std::string& reason)
@@ -181,25 +267,27 @@ std::string Refusal(const std::filesystem::path& file, const std::string& reason
 
 void ContentArchiveWriter::Add(std::string path, std::vector<std::vector<std::uint8_t>> parts)
 {
-    m_Files.push_back({std::move(path), std::move(parts), {}, {}});
+    m_Files.push_back({std::move(path), std::move(parts), {}, {}, AddStorage::WriterDecides});
 }
 
 void ContentArchiveWriter::AddFromSource(std::string path,
                                          std::filesystem::path source,
-                                         std::vector<ByteRun> runs)
+                                         std::vector<ByteRun> runs,
+                                         AddStorage storage)
 {
-    m_Files.push_back({std::move(path), {}, std::move(source), std::move(runs)});
+    m_Files.push_back({std::move(path), {}, std::move(source), std::move(runs), storage});
 }
 
 bool ContentArchiveWriter::AddFilesUnder(const std::filesystem::path& root,
                                          std::span<const std::string> paths,
-                                         std::string& error)
+                                         std::string& error,
+                                         AddStorage storage)
 {
     for (const std::string& path : paths)
     {
         if (!IsContainedRelativePath(path))
         {
-            AddFromSource(path, {}, {});
+            AddFromSource(path, {}, {}, storage);
             continue;
         }
         const std::filesystem::path source = root / PathFromUtf8(path);
@@ -212,7 +300,7 @@ bool ContentArchiveWriter::AddFilesUnder(const std::filesystem::path& root,
                     "; list only files that exist under '" + PathToUtf8(root) + "'";
             return false;
         }
-        AddFromSource(path, source, {{0, bytes}});
+        AddFromSource(path, source, {{0, bytes}}, storage);
     }
     return true;
 }
@@ -245,38 +333,49 @@ bool ContentArchiveWriter::Write(const std::filesystem::path& file, std::string&
     PartTable parts;
     Bytes fileRecords;
     LittleEndianWriter records(fileRecords);
+    std::vector<PartSource> givenParts;
     std::vector<PartSource> fileParts;
     for (const auto& [key, pending] : sorted)
     {
-        fileParts.clear();
+        givenParts.clear();
+        const bool storeAsIs = pending->Storage == AddStorage::AsIs;
         for (const Bytes& held : pending->Held)
-            fileParts.push_back({&held, nullptr, 0, held.size()});
+            givenParts.push_back({&held, nullptr, 0, held.size(), storeAsIs});
         for (const ByteRun& run : pending->Runs)
-            fileParts.push_back({nullptr, &pending->Source, run.Offset, run.Bytes});
+            givenParts.push_back({nullptr, &pending->Source, run.Offset, run.Bytes, storeAsIs});
         if (!std::in_range<std::uint32_t>(pending->Path.size()))
         {
             error = Refusal(file, "the path that starts '" + pending->Path.substr(0, 64) +
                                       "' is longer than 4 GiB; give the file a shorter path");
             return false;
         }
+        // The byte limit comes before the cut, so the cut adds at most kMaxFileBytes / kPartBytes parts. A file the
+        // writer may compress is read whole, so it is bound by the most bytes one read gives.
+        const std::uint64_t maxBytes =
+            storeAsIs ? ContentArchiveFormat::kMaxFileBytes : ContentArchiveFormat::kMaxReadBytes;
+        const std::string fix = storeAsIs ? "split it into smaller files"
+                                          : "split it into smaller files, or add it stored as is when the game reads "
+                                            "it by ranges";
+        std::uint64_t bytes = 0;
+        for (const PartSource& part : givenParts)
+        {
+            if (part.Size > maxBytes - bytes)
+            {
+                error = Refusal(file, "the file '" + pending->Path + "' holds more than " +
+                                          std::to_string(maxBytes) + " bytes; " + fix);
+                return false;
+            }
+            bytes += part.Size;
+        }
+        fileParts.clear();
+        for (const PartSource& part : givenParts)
+            AppendCut(part, fileParts);
         if (fileParts.size() > ContentArchiveFormat::kMaxFileParts)
         {
             error = Refusal(file, "the file '" + pending->Path + "' has more than " +
                                       std::to_string(ContentArchiveFormat::kMaxFileParts) +
                                       " parts; split it into smaller files");
             return false;
-        }
-        std::uint64_t bytes = 0;
-        for (const PartSource& part : fileParts)
-        {
-            if (part.Size > ContentArchiveFormat::kMaxFileBytes - bytes)
-            {
-                error = Refusal(file, "the file '" + pending->Path + "' holds more than " +
-                                          std::to_string(ContentArchiveFormat::kMaxFileBytes) +
-                                          " bytes; split it into smaller files");
-                return false;
-            }
-            bytes += part.Size;
         }
         records.Write<std::uint32_t>(static_cast<std::uint32_t>(pending->Path.size()));
         fileRecords.insert(fileRecords.end(), pending->Path.begin(), pending->Path.end());
@@ -308,29 +407,6 @@ bool ContentArchiveWriter::Write(const std::filesystem::path& file, std::string&
         return false;
     }
 
-    Bytes index;
-    LittleEndianWriter indexWriter(index);
-    std::uint64_t end = ContentArchiveFormat::kHeaderBytes;
-    for (const PartSource& part : parts.Parts())
-    {
-        indexWriter.Write<std::uint64_t>(end);
-        end += part.Size;
-        indexWriter.Write<std::uint64_t>(part.Size); // Stored bytes.
-        indexWriter.Write<std::uint64_t>(part.Size); // Decoded bytes: equal when stored as is.
-        indexWriter.Write<std::uint8_t>(ContentArchiveFormat::kStoredAsIs);
-    }
-    index.insert(index.end(), fileRecords.begin(), fileRecords.end());
-
-    Bytes header(std::begin(ContentArchiveFormat::kMagic), std::end(ContentArchiveFormat::kMagic));
-    LittleEndianWriter headerWriter(header);
-    headerWriter.Write<std::uint32_t>(ContentArchiveFormat::kVersion);
-    headerWriter.Write<std::uint32_t>(static_cast<std::uint32_t>(sorted.size()));
-    headerWriter.Write<std::uint32_t>(static_cast<std::uint32_t>(parts.Parts().size()));
-    headerWriter.Write<std::uint64_t>(end);
-    headerWriter.Write<std::uint64_t>(index.size());
-    headerWriter.Write<std::uint64_t>(Hashing::Fnv1a64(index.data(), index.size()));
-    header.resize(ContentArchiveFormat::kHeaderBytes, 0); // The archive and base identities: reserved, zero.
-
     const std::filesystem::path temp = MakeTemporarySiblingPath(file);
     std::filesystem::path extendedTemp;
     const std::filesystem::path& systemTemp = SystemPathOf(temp, extendedTemp);
@@ -340,11 +416,37 @@ bool ContentArchiveWriter::Write(const std::filesystem::path& file, std::string&
         std::ofstream out(systemTemp, std::ios::binary | std::ios::trunc);
         // A source that changed sets `reason`; a failed open or write leaves it empty and fails the stream.
         std::string reason;
-        if (out.is_open())
+        // An exception (such as a failed allocation of the frame buffer) removes the temporary file, as a failure does.
+        try
         {
-            out.write(reinterpret_cast<const char*>(header.data()), static_cast<std::streamsize>(header.size()));
-            if (CopyParts(parts, out, reason))
-                out.write(reinterpret_cast<const char*>(index.data()), static_cast<std::streamsize>(index.size()));
+            if (out.is_open())
+            {
+                // A part's offset is known only when the parts before it are written, so the index follows the parts
+                // and the header, which holds the index's offset, is written last over a zero placeholder.
+                const Bytes placeholder(ContentArchiveFormat::kHeaderBytes, 0);
+                out.write(reinterpret_cast<const char*>(placeholder.data()),
+                          static_cast<std::streamsize>(placeholder.size()));
+                Bytes index;
+                LittleEndianWriter indexWriter(index);
+                std::uint64_t indexOffset = 0;
+                if (CopyParts(parts, out, indexWriter, indexOffset, reason))
+                {
+                    index.insert(index.end(), fileRecords.begin(), fileRecords.end());
+                    out.write(reinterpret_cast<const char*>(index.data()),
+                              static_cast<std::streamsize>(index.size()));
+                    const Bytes header = Header(sorted.size(), parts.Parts().size(), indexOffset, index);
+                    out.seekp(0);
+                    out.write(reinterpret_cast<const char*>(header.data()),
+                              static_cast<std::streamsize>(header.size()));
+                }
+            }
+        }
+        catch (...)
+        {
+            out.close();
+            std::error_code ignored;
+            std::filesystem::remove(systemTemp, ignored);
+            throw;
         }
         if (!reason.empty() || !out.flush())
         {

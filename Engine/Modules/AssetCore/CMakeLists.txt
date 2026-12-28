@@ -9,10 +9,14 @@ set(ASSETCORE_SOURCES
     Source/AssetIgnoreRules.cpp
     Source/EditorOnlyAssetPath.cpp
     Source/AssetRegistry.cpp
+    Source/AssetFileContent.cpp
+    Source/AssetSave.cpp
+    Source/AssetTreeWalk.cpp
     Source/GUID.cpp
     Source/AssetEvents.cpp
     Source/AssetTypes.cpp
     Source/FoldedPathIndex.cpp
+    Source/AssetPath.cpp
     Source/PathNormalization.cpp
     Source/Result.cpp
     Source/DepEdge.cpp
@@ -26,11 +30,16 @@ set(ASSETCORE_HEADERS
     Include/AssetCore/DataAsset.h
     Include/AssetCore/DataAsset.inl
     Include/AssetCore/EditorOnlyAssetPath.h
+    Include/AssetCore/AssetFileContent.h
     Include/AssetCore/AssetRegistry.h
+    Include/AssetCore/AssetSave.h
+    Include/AssetCore/AssetTreeWalk.h
     Include/AssetCore/GUID.h
+    Include/AssetCore/GuidJson.h
     Include/AssetCore/AssetEvents.h
     Include/AssetCore/AssetTypes.h
     Include/AssetCore/FoldedPathIndex.h
+    Include/AssetCore/AssetPath.h
     Include/AssetCore/PathNormalization.h
     Include/AssetCore/Result.h
     Include/AssetCore/DepEdge.h
@@ -46,7 +55,8 @@ target_compile_features(AssetCore PUBLIC cxx_std_20)
 
 # Include directories
 target_include_directories(AssetCore PUBLIC Include)
-target_include_directories(AssetCore PRIVATE Source)
+# Platform/WindowsNameOrder.h is header-only; AssetCore does not link Platform.
+target_include_directories(AssetCore PRIVATE Source ${CMAKE_SOURCE_DIR}/Engine/Modules/Platform/Include)
 
 # Link to core Types module for StringId and shared aliases
 if(TARGET Types)
@@ -65,7 +75,10 @@ target_link_libraries(AssetCore PUBLIC Logger)
 # derivation. PRIVATE because the .cpp uses utf8proc but the public headers
 # don't expose it.
 find_package(utf8proc CONFIG REQUIRED)
-target_link_libraries(AssetCore PRIVATE utf8proc::utf8proc)
+target_link_libraries(AssetCore
+    PUBLIC Serialization # GuidJson.h
+    PRIVATE utf8proc::utf8proc
+)
 
 # Platform-specific definitions
 if(WIN32)

@@ -8,7 +8,6 @@
 
 #include <gtest/gtest.h>
 
-#include "AssetDatabase/AssetDbCache_Sqlite.h"
 #include "Assets/AssetDecodeInputFiles.h"
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
@@ -26,6 +25,7 @@
 #include "InPlaceFileRewrite.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Mathematics/Vector3.h"
+#include "PlayerCacheScope.h"
 #include "TestTempDir.h"
 #include "Types/PathUtils.h"
 
@@ -53,6 +53,8 @@ namespace
 
 constexpr auto kTimeout = std::chrono::seconds(20);
 constexpr size_t kPoolWorkers = 2;
+// U+05D0 U+05D1 U+05D2 U+05D3, four Hebrew letters, in UTF-8.
+constexpr const char* kFolderOutsideTheCodePage = "\xD7\x90\xD7\x91\xD7\x92\xD7\x93";
 
 void WriteBytes(const std::filesystem::path& path, const std::vector<uint8>& bytes)
 {
@@ -112,20 +114,6 @@ std::string TriangleGltf(const std::string& bin, const std::string& images = {},
   "scene": 0
 })";
 }
-
-// Clears the fingerprint cache factory, as a Player runs, and sets the factory of this binary again
-// (AssetDbCacheFactoryTestEnv.cpp) when the scope ends.
-class PlayerCacheScope
-{
-  public:
-    PlayerCacheScope() { AssetRegistry::SetAssetDbCacheFactory({}); }
-    ~PlayerCacheScope()
-    {
-        AssetRegistry::SetAssetDbCacheFactory([] { return std::make_unique<AssetDatabase::AssetDbCache_Sqlite>(); });
-    }
-    PlayerCacheScope(const PlayerCacheScope&) = delete;
-    PlayerCacheScope& operator=(const PlayerCacheScope&) = delete;
-};
 
 class AssetDecodeInputReadTest : public ::testing::Test
 {
@@ -282,7 +270,7 @@ class AssetDecodeInputReadTest : public ::testing::Test
         load.Loaded = Load(guid);
         for (const RecordedFileOpen& open : FileOpenRecorder::Stop())
         {
-            const std::filesystem::path opened(open.Path);
+            const std::filesystem::path opened = PathFromUtf8(open.Path);
             if (opened.filename() == source.filename())
                 load.SourceOpens += open.Opens;
             else if (opened.extension() == ".ktx2")
@@ -294,12 +282,7 @@ class AssetDecodeInputReadTest : public ::testing::Test
     // Unloads the asset, so its next load reads again.
     void Unload(const GUID& guid)
     {
-        JobSystem::TaskHandle handle = m_Manager->UnloadAssetWithDependencies(guid);
-        ASSERT_TRUE(handle.IsValid());
-        const auto deadline = std::chrono::steady_clock::now() + kTimeout;
-        while (!handle.IsDone() && std::chrono::steady_clock::now() < deadline)
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        ASSERT_TRUE(handle.IsDone());
+        m_Manager->UnloadAsset(guid);
         ASSERT_FALSE(m_Manager->IsAssetLoaded(guid));
     }
 
@@ -504,11 +487,7 @@ TEST_F(AssetDecodeInputReadTest, ATextureUnderNoSourceRootThatTheProjectOwnsCook
     const std::vector<std::filesystem::path> artifacts = CookedArtifacts();
     ASSERT_EQ(artifacts.size(), 1u) << "the first load did not cook into the project's cache";
     const auto cookedAt = std::filesystem::last_write_time(artifacts.front());
-    const JobSystem::TaskHandle unload = m_Manager->UnloadAssetWithDependencies(metadata.Guid);
-    const auto deadline = std::chrono::steady_clock::now() + kTimeout;
-    while (!unload.IsDone() && std::chrono::steady_clock::now() < deadline)
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    ASSERT_FALSE(m_Manager->IsAssetLoaded(metadata.Guid)) << "the texture did not unload";
+    Unload(metadata.Guid);
 
     ASSERT_NE(Load(metadata.Guid), nullptr) << "the second load failed";
     EXPECT_EQ(CookedArtifacts(), artifacts);
@@ -810,7 +789,7 @@ TEST_F(AssetDecodeInputReadTest, GltfDecodeTakesExternalBufferAndImageReadBefore
     ASSERT_NE(direct, nullptr);
 
     // The step names the image beside the model's registered path, which may spell the folder as the disk does.
-    std::future<void> held = HoldWorkersAfterAReadOf(metadata.Path.parent_path() / "External" / "albedo.png");
+    std::future<void> held = HoldWorkersAfterAReadOf(metadata.Path.OnDisk().parent_path() / "External" / "albedo.png");
     PendingLoad load = StartLoad(metadata.Guid);
     ASSERT_EQ(held.wait_for(kTimeout), std::future_status::ready) << "no read of the image ended";
     ASSERT_TRUE(AwaitQueuedDecode());
@@ -898,13 +877,45 @@ TEST_F(AssetDecodeInputReadTest, LodSlotModelLoadedInsideADecodeReadsItsOwnExter
     const AssetMetadata baseMetadata = Metadata(base);
     const AssetMetadata lodMetadata = Metadata(lod);
     ASSERT_TRUE(SaveLodSlotRef(m_Manager->GetRegistry(), baseMetadata.Path, 1, lodMetadata.Guid,
-                               lodMetadata.Path.generic_string()));
+                               lodMetadata.Path.OnDisk().generic_string()));
 
     const auto loaded = std::dynamic_pointer_cast<ModelAsset>(Load(baseMetadata.Guid));
     ASSERT_NE(loaded, nullptr);
     ASSERT_EQ(loaded->GetMeshes().size(), 1u);
     EXPECT_TRUE(loaded->GetMeshes()[0].HasAuthoredLODs()) << "the LOD slot model did not load";
     EXPECT_EQ(loaded->GetMeshes()[0].ExtraLODs.size(), 1u);
+}
+
+// A texture in a folder of four Hebrew letters, with a CJK letter in its name. No single-byte Windows code page
+// holds these letters together, so a conversion of the path through the code page throws. This test is red only on a
+// machine whose code page is not UTF-8.
+TEST_F(AssetDecodeInputReadTest, ATextureInAFolderOutsideTheCodePageLoads)
+{
+    const auto source = m_Project / PathFromUtf8(kFolderOutsideTheCodePage) / PathFromUtf8("\xE4\xB8\xAD.tga");
+    WriteBytes(source, TestTga(64));
+    StartManager();
+
+    const auto loaded = std::dynamic_pointer_cast<TextureAsset>(Load(Metadata(source).Guid));
+    ASSERT_NE(loaded, nullptr) << "the texture did not load";
+    EXPECT_EQ(loaded->GetWidth(), 64u);
+    EXPECT_EQ(CookedArtifacts().size(), 1u) << "the load did not cook";
+}
+
+// A glTF and its external buffer in a folder of four Hebrew letters, each with a CJK letter in its name. This test is
+// red only on a machine whose code page is not UTF-8.
+TEST_F(AssetDecodeInputReadTest, AModelInAFolderOutsideTheCodePageLoads)
+{
+    const auto folder = m_Project / PathFromUtf8(kFolderOutsideTheCodePage);
+    WriteBytes(folder / PathFromUtf8("\xE4\xB8\xAD.bin"), TriangleBuffer());
+    const std::string gltf = TriangleGltf("\xE4\xB8\xAD.bin");
+    const auto model = folder / PathFromUtf8("\xE4\xB8\xAD.gltf");
+    WriteBytes(model, std::vector<uint8>(gltf.begin(), gltf.end()));
+    StartManager();
+
+    const auto loaded = std::dynamic_pointer_cast<ModelAsset>(Load(Metadata(model).Guid));
+    ASSERT_NE(loaded, nullptr) << "the model did not load";
+    ASSERT_EQ(loaded->GetMeshes().size(), 1u);
+    EXPECT_EQ(loaded->GetMeshes()[0].Vertices.size(), 3u);
 }
 
 } // namespace

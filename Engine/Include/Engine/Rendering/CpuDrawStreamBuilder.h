@@ -137,10 +137,20 @@ class CpuDrawStreamBuilder
         uint32_t Instance;
     };
 
+    // One batch of one set: its key and its span of the view's index list.
+    struct KeyedList
+    {
+        uint64_t Key;
+        InstanceList Instances;
+    };
+
+    // Every vector is cleared, never freed, between frames, so a warm frame
+    // asks for no memory. Index[set] is sorted by Key: EmitLists appends the
+    // batches in their sort order, and GetInstances searches it.
     struct ViewLists
     {
         std::vector<uint32_t> Indices;
-        std::unordered_map<uint64_t, InstanceList> Index[2];
+        std::vector<KeyedList> Index[2];
     };
 
     // What one cull range reads; defined in the .cpp.

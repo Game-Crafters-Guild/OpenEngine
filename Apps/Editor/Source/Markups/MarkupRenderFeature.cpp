@@ -15,8 +15,8 @@
 #include "Rendering/Core/RenderGraph/RGFullscreen.h"
 #include "Rendering/Core/ReverseZ.h"
 #include "Rendering/Materials/Shader/ShaderProfileDefines.h"
-#include "Rendering/ShaderCache/ShaderPackageIO.h"
 #include "SceneView/SceneViewGizmos.h"
+#include "SceneView/SceneViewOverlayShared.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -54,16 +54,8 @@ static_assert(offsetof(GlowPush, Color) == 64 && offsetof(GlowPush, Rim) == 80 &
 bool LoadGlowShaderBytes(const char* path, ShaderSourceKind kind, std::vector<uint8_t>& outVs,
                          std::vector<uint8_t>& outFs)
 {
-    ShaderPackage package{};
     std::string error;
-    if (LoadShaderPkg(path, kind, package, &error))
-    {
-        if (const auto vs = package.stageBytes.find("vs"); vs != package.stageBytes.end())
-            outVs = std::move(vs->second);
-        if (const auto fs = package.stageBytes.find("fs"); fs != package.stageBytes.end())
-            outFs = std::move(fs->second);
-    }
-    if (outVs.empty() || outFs.empty())
+    if (!LoadShaderPackageStages(path, kind, outVs, outFs, error))
     {
         Logger::Log::Error("Mark-up glow: {} did not load ({}); the Scene View draws mark-ups with the gizmo "
                            "fill. Rebuild the Editor target to stage it.",

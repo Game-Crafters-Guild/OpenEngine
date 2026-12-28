@@ -1,11 +1,13 @@
 #pragma once
 
+#include "Mathematics/Vector4.h"
 #include "UI/TextEffects.h"
 
 #include <algorithm>
 #include <bit>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -46,10 +48,18 @@ enum class GradientMode : uint8_t
                         // Reads the hue push as strength (Unity SMH / Unreal wheels).
 };
 
+// The direction the tip of an arrow points (PopoverArrow).
+enum class ArrowDirection : uint8_t
+{
+    Up,
+    Down,
+    Left,
+    Right,
+};
+
 // Bit layout of UIPrimitive::modeAndFlags:
 //   [0:2]   PrimitiveMode
-//   [3]     pointFilter (Textured mode: nearest-neighbour sampling)
-//   [4:7]   unused
+//   [3]     pointFilter (Textured mode: nearest-neighbour sampling); shape parts (Rect mode; kPrimShapePartsBit)
 //   [8:10]  GradientMode
 //   [11]    encodedSourceContent (Textured mode; see kPrimEncodedSourceBit)
 //   [12]    isColorGlyph (Slug mode: 1 = color emoji atlas, sample RGBA directly)
@@ -60,6 +70,12 @@ enum class GradientMode : uint8_t
 constexpr uint32_t kPrimModeMask        = 0x00000007u;
 // Textured mode: sample nearest-neighbour instead of bilinear.
 constexpr uint32_t kPrimPointFilterBit  = 0x00000008u;
+// Rect mode: the Rect paints a joined shape (ShapeJoin/ShapeParts.h). TextureIndex holds the first part slot
+// in its low 29 bits and the part count minus one in its top 3. Textured mode reads the same bit as
+// kPrimPointFilterBit; a Rect never sets that.
+constexpr uint32_t kPrimShapePartsBit   = kPrimPointFilterBit;
+constexpr uint32_t kShapeFirstSlotMask  = 0x1FFFFFFFu;
+constexpr uint32_t kShapePartCountShift = 29;
 constexpr uint32_t kPrimGradientShift   = 8;
 constexpr uint32_t kPrimGradientMask    = 0x00000700u;
 // The external source's colour space, as two mutually exclusive bits: both clear
@@ -150,7 +166,7 @@ struct alignas(16) UIPrimitive
 
     // --- vec4[7]: Packed integers ---
     uint32_t ModeAndFlags  = 0; // See bit layout above
-    uint32_t TextureIndex  = 0; // Bindless descriptor index (0 = no texture)
+    uint32_t TextureIndex  = 0; // Bindless descriptor index (0 = no texture); a joined Rect: its part slots (kPrimShapePartsBit)
     uint32_t GradColor0    = 0; // Packed RGBA8: gradient start / TR in FourCorner
     uint32_t GradColor1    = 0; // Packed RGBA8: gradient end / BL in FourCorner
 
@@ -350,10 +366,11 @@ inline void AddGlow(UIPrimitive& p, float radius, uint32_t color)
     p.GlowColor = color;
 }
 
-// Expand the quad to cover shadow/glow pixels that extend beyond the element
-// rect. Stores the per-edge padding [L, T, R, B] in uvRect so the fragment
-// shader can reconstruct the original element bounds from the expanded quad.
-inline void ExpandForEffects(UIPrimitive& p)
+// Expand the quad to cover the shadow and glow pixels that extend
+// beyond the element rect, and `shapeReach`, how far a joined shape reaches
+// past each side [L, T, R, B]. Stores the per-edge padding [L, T, R, B] in
+// uvRect so the fragment shader can reconstruct the element rect from the quad.
+inline void ExpandForEffects(UIPrimitive& p, const Mathematics::Vector4& shapeReach = {})
 {
     float sx = p.ShadowOffsetX, sy = p.ShadowOffsetY;
     float soft = p.ShadowSoftness;
@@ -365,14 +382,15 @@ inline void ExpandForEffects(UIPrimitive& p)
     const float shadowPadT = insetShadow ? 0.0f : shadowExtent + std::max(0.0f, -sy);
     const float shadowPadR = insetShadow ? 0.0f : shadowExtent + std::max(0.0f,  sx);
     const float shadowPadB = insetShadow ? 0.0f : shadowExtent + std::max(0.0f,  sy);
-    float padL = std::max(glow, shadowPadL);
-    float padT = std::max(glow, shadowPadT);
-    float padR = std::max(glow, shadowPadR);
-    float padB = std::max(glow, shadowPadB);
+    // A shadow or glow reaches past a joined shape as far as past the box.
+    float padL = std::max(glow, shadowPadL) + shapeReach.x;
+    float padT = std::max(glow, shadowPadT) + shapeReach.y;
+    float padR = std::max(glow, shadowPadR) + shapeReach.z;
+    float padB = std::max(glow, shadowPadB) + shapeReach.w;
 
     float expand = std::max({padL, padT, padR, padB});
     // Always store the padding, even when it is zero. MODE_RECT treats uvRect
-    // as [L,T,R,B] padding whenever a shadow/glow is present; leaving the
+    // as [L,T,R,B] padding whenever a shadow, glow or joined shape is present; leaving the
     // default {0,0,1,1} UV would shrink an inset-only rect by a pixel.
     p.UvRect[0] = padL;
     p.UvRect[1] = padT;
@@ -568,15 +586,6 @@ inline UIPrimitive MakeTriangle(float x0, float y0,
     p.ModeAndFlags = MakeFlags(PrimitiveMode::Triangle, GradientMode::None, clipIndex);
     return p;
 }
-
-// The direction the tip of a pointer arrow points.
-enum class ArrowDirection : uint8_t
-{
-    Up,
-    Down,
-    Left,
-    Right,
-};
 
 // Set clip index on an existing primitive.
 inline void SetClip(UIPrimitive& p, uint16_t clipIndex)

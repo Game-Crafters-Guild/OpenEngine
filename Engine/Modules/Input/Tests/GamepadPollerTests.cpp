@@ -1,6 +1,7 @@
 // The gamepad poller over a fake backend: discovery runs off the frame thread, the frame read
 // never waits for it, and the slot table and snapshot handoff the Windows backend uses keep a
 // device in its slot through arrivals, removals and bursts.
+#include "Core/Engine.h"
 #include "Gamepad/GamepadSlotTable.h"
 #include "Gamepad/SnapshotTripleBuffer.h"
 #include "Input/Gamepad/GamepadBackend.h"
@@ -198,7 +199,11 @@ TEST_F(GamepadPollerTests, MissingRuntimeLeavesGamepadsOffAndNamesTheState)
 
     InputSystem input;
     EXPECT_EQ(input.GetGamepadRuntimeState(), GamepadRuntimeState::RuntimeMissing);
-    EXPECT_EQ(Script::GetGamepadRuntimeState(input), GamepadRuntimeState::RuntimeMissing);
+
+    // A script reads the input system of the game.
+    GameEngine::EngineCore::GetInstance().SetRuntimeInput(&input);
+    EXPECT_EQ(Script::GetGamepadRuntimeState(), GamepadRuntimeState::RuntimeMissing);
+    GameEngine::EngineCore::GetInstance().SetRuntimeInput(nullptr);
 }
 
 // After shutdown the state still says that gamepads are off; it does not go back to Starting.

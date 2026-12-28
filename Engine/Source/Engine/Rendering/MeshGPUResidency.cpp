@@ -50,6 +50,7 @@ uint64_t MeshGPUResidency::BeginUpload()
     // AdvanceBase, and against readers by the release store of m_BaseSeq.
     m_Pending[SlotOf(seq)].store(1u, std::memory_order_release);
     m_NextSeq = seq + 1u;
+    MoveRevision();
     return seq;
 }
 
@@ -79,6 +80,7 @@ void MeshGPUResidency::EndUpload(uint64_t uploadSeq)
     slot.store(outstanding - 1u, std::memory_order_release);
 
     AdvanceBase();
+    MoveRevision();
 }
 
 void MeshGPUResidency::CancelRecordsFor(uint64_t uploadSeq)
@@ -94,6 +96,7 @@ void MeshGPUResidency::CancelRecordsFor(uint64_t uploadSeq)
 
     m_Pending[SlotOf(uploadSeq)].store(0u, std::memory_order_release);
     AdvanceBase();
+    MoveRevision();
 }
 
 bool MeshGPUResidency::IsResident(uint64_t uploadSeq) const
@@ -128,6 +131,7 @@ void MeshGPUResidency::ResetAfterDeviceRebuild()
     // Jump past every stamp minted so far in one step: the storage those
     // obligations targeted no longer exists, so there is nothing to drain.
     m_BaseSeq.store(m_NextSeq, std::memory_order_release);
+    MoveRevision();
 }
 
 void MeshGPUResidency::AdvanceBase()

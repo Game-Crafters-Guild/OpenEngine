@@ -248,6 +248,74 @@ else()
     expect_no_staging("provisioning into a link to a folder that does not exist" "${link}")
 endif()
 
+# --- provisioning when the rename fails --------------------------------------
+# A program holding a file in the staging folder, or a refused write in the
+# parent folder, fails the rename after the checkout. Replacing the rename
+# helper triggers this path on every host without relying on filesystem state.
+
+set(renameFail "${WORK}/rename fails")
+set(renameStagingRecord "${WORK}/rename-staging.txt")
+set(renameError "simulated rename error")
+string(CONCAT renameCall
+    "function(z_ge_vcpkg_rename_staging outVar stagingDir cloneDir)\n"
+    "    if(NOT IS_DIRECTORY \"\${stagingDir}\" OR NOT EXISTS \"\${stagingDir}/revision\")\n"
+    "        message(FATAL_ERROR \"rename helper received an incomplete staging folder: \${stagingDir}\")\n"
+    "    endif()\n"
+    "    if(NOT cloneDir STREQUAL \"${renameFail}\")\n"
+    "        message(FATAL_ERROR \"rename helper received unexpected destination: \${cloneDir}\")\n"
+    "    endif()\n"
+    "    file(WRITE \"${renameStagingRecord}\" \"\${stagingDir}\")\n"
+    "    set(\${outVar} \"${renameError}\" PARENT_SCOPE)\n"
+    "endfunction()\n"
+    "ge_vcpkg_clone_pin(\"${renameFail}\" \"${remote}\")")
+run_pin(rc text "${secondSha}" "${renameCall}")
+if(rc EQUAL 0 OR EXISTS "${renameFail}")
+    message(FATAL_ERROR
+        "provisioning when the rename fails: expected failure without a checkout: ${text}")
+endif()
+if(NOT EXISTS "${renameStagingRecord}")
+    message(FATAL_ERROR
+        "provisioning when the rename fails: the rename helper did not record a valid staging folder: ${text}")
+endif()
+file(READ "${renameStagingRecord}" recordedStaging)
+if(EXISTS "${recordedStaging}")
+    message(FATAL_ERROR
+        "provisioning when the rename fails: staging folder ${recordedStaging} was not removed")
+endif()
+expect_states("provisioning when the rename fails" "${text}"
+    "Could not provision vcpkg into ${renameFail} at the pinned commit ${secondSha} (cmake/VcpkgPin.cmake)."
+    "Could not rename ${recordedStaging} to ${renameFail}: ${renameError}."
+    "Run CMake again."
+    "On Windows, a program that scans new files can hold one of them for a short time."
+    "To provision manually, run:"
+    "git init \"${renameFail}\""
+    "git -C \"${renameFail}\" remote add origin \"${remote}\""
+    "git -C \"${renameFail}\" fetch --depth=1 --no-tags origin ${secondSha}"
+    "git -C \"${renameFail}\" checkout --detach ${secondSha}"
+    "-DCMAKE_TOOLCHAIN_FILE=<that checkout>/scripts/buildsystems/vcpkg.cmake")
+expect_no_staging("provisioning when the rename fails" "${renameFail}")
+
+# --- the rename helper itself ------------------------------------------------
+# Verifies production z_ge_vcpkg_rename_staging returns "0" on a real rename
+# and propagates a non-"0" error string when file(RENAME) fails.
+
+set(helperSrc "${WORK}/helper rename src")
+set(helperDst "${WORK}/helper rename dst")
+file(WRITE "${helperSrc}/marker" "ok")
+set(helperRc "stale")
+z_ge_vcpkg_rename_staging(helperRc "${helperSrc}" "${helperDst}")
+if(NOT helperRc STREQUAL "0" OR EXISTS "${helperSrc}" OR NOT EXISTS "${helperDst}/marker")
+    message(FATAL_ERROR
+        "the rename helper on an existing folder: expected rc=0 and moved folder, got rc='${helperRc}'")
+endif()
+
+set(helperRc "0")
+z_ge_vcpkg_rename_staging(helperRc "${WORK}/missing staging" "${WORK}/missing dest")
+if(helperRc STREQUAL "0" OR helperRc STREQUAL "")
+    message(FATAL_ERROR
+        "the rename helper on a missing source: expected a non-zero error string, got '${helperRc}'")
+endif()
+
 # --- provisioning without git ------------------------------------------------
 
 set(noGit "${WORK}/no git")

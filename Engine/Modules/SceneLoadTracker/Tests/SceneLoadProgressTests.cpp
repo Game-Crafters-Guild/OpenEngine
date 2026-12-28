@@ -49,7 +49,8 @@ std::vector<Frame> RunLoad(const std::vector<double>& times, const std::function
     for (const double seconds : times)
     {
         const bool ready = seconds >= readyAt;
-        progress.Update(At(start, seconds), ready ? 0.0 : secondsRemaining(seconds), ready);
+        progress.Update(At(start, seconds), ready ? 0.0 : secondsRemaining(seconds),
+                        ready ? SceneLoadProgress::Stage::Ready : SceneLoadProgress::Stage::Resolving);
         frames.push_back(
             {.Seconds = seconds, .Progress = progress.Progress(), .Ready = ready, .ProgressShown = progress.IsProgressShown()});
     }

@@ -179,9 +179,9 @@ vec3 GE_ComputeBaseMultiscatter(vec3 F0, float NdotV, float roughness)
 }
 
 // Subsurface back-transmission (DICE/Frostbite, GDC 2011), returned SEPARATELY from the
-// front-lit BRDF so the caller adds it OUTSIDE the shadow multiply: a thin object lit from
-// behind must glow through even where its own front face is in the light's shadow. It is
-// NdotL-INDEPENDENT (peaks when L points into the back face). vec3(0) when disabled.
+// front-lit BRDF. The front's shadow does not apply: the surface's own front shadows its back light.
+// The caller applies the shadow where the light enters (GE_SampleShadowWhereLightEnters); a far form takes the front's.
+// It is NdotL-INDEPENDENT (peaks when L points into the back face). vec3(0) when disabled.
 vec3 GE_SubsurfaceTransmission(SurfaceOutput so, vec3 V, vec3 L)
 {
 #ifdef GE_SUBSURFACE_ENABLED
@@ -194,30 +194,14 @@ vec3 GE_SubsurfaceTransmission(SurfaceOutput so, vec3 V, vec3 L)
 #endif
 }
 
-// Diffuse transmission through a thin surface (a leaf, paper, a lampshade): the light that crosses
-// the surface and leaves its far face. The far face is a Lambert surface of albedo
-// `transmittedAlbedo`; it takes the `transmission` share of the diffuse light, and the near face keeps
-// the rest (GE_EvaluateStandardPBR scales its diffuse by 1 - transmission under the same keyword). So
-// the light a back-lit face receives is light a front-lit face gives up, not light added: with a
-// transmittedAlbedo no brighter than the base colour and a share of at most one half, a surface lit
-// from behind sends no more light toward the viewer than the same surface lit from the front.
-// `NdotL` is the signed cosine between the shading normal, turned toward the viewer, and the
-// direction to the light: only a light behind the surface (NdotL < 0) reaches the far face. Returned
-// per unit of light, before the light's colour, intensity and shadow, like the BRDF; the shadow
-// applies, since whatever blocks the light from the near face blocks it from the far one. The
-// literals carry the `f` suffix because the block is lifted into the host tests (GlslShim.h).
+// A thin surface sends a fraction of its diffuse light through the back.
+// Both faces share the light's shadow. The host tests compile this block as C++.
 // GE_SHARED_DIFFUSE_TRANSMISSION_BEGIN
 // The share of the diffuse light the near face keeps.
 float GE_DiffuseTransmissionNearFaceShare(float transmission)
 {
     return 1.0f - clamp(transmission, 0.0f, 1.0f);
 }
-
-vec3 GE_DiffuseTransmissionFarFace(vec3 transmittedAlbedo, float transmission, float NdotL)
-{
-    return transmittedAlbedo * (clamp(transmission, 0.0f, 1.0f) * max(-NdotL, 0.0f) * (1.0f / GE_PI));
-}
-// GE_SHARED_DIFFUSE_TRANSMISSION_END
 
 // The mean of max(0, n . L) over unit normals n whose mean is a vector m of length `meanLength` (1 where they agree),
 // with `meanDotLight` = dot(m, L), L the unit direction to the light in the frame of m. At meanLength 1 it is
@@ -235,6 +219,36 @@ float GE_NormalDistributionDiffuse(float meanLength, float meanDotLight)
     return 0.5f * (meanDotLight + sqrt(cosineSquared + kSpreadScale * variance));
 }
 // GE_SHARED_NORMAL_DISTRIBUTION_DIFFUSE_END
+
+// Mean projected area of one face of a thin sheet. A single normal keeps the exact
+// clamped cosine. Opposite faces use the same distribution with opposite signs.
+float GE_ThinFaceCosine(float cosine, float meanLength)
+{
+    return meanLength >= 1.0f ? max(cosine, 0.0f) : GE_NormalDistributionDiffuse(meanLength, cosine * meanLength);
+}
+
+// Project each surface before mixing. Averaging the normals first can cancel
+// a sunlit base against a backlit layer. Only the top layer transmits.
+// Front minus back equals the mean dot product, so one evaluation gives both.
+vec2 GE_ThinLayerCosines(vec3 baseNormal, vec3 layerNormal, float weight, float meanLength, vec3 light)
+{
+    float cosine = dot(layerNormal, light);
+    float front = GE_ThinFaceCosine(cosine, meanLength);
+    float back = front - cosine * meanLength;
+    return vec2(mix(max(dot(baseNormal, light), 0.0f), front, weight), weight * back);
+}
+
+vec3 GE_ProjectedTransmission(vec3 transmittedAlbedo, float transmission, float backArea)
+{
+    return transmittedAlbedo * (clamp(transmission, 0.0f, 1.0f) * backArea * (1.0f / GE_PI));
+}
+
+// A single sheet sees light on the far face only when its signed cosine is negative.
+vec3 GE_DiffuseTransmissionFarFace(vec3 transmittedAlbedo, float transmission, float NdotL)
+{
+    return GE_ProjectedTransmission(transmittedAlbedo, transmission, max(-NdotL, 0.0f));
+}
+// GE_SHARED_DIFFUSE_TRANSMISSION_END
 
 // Estevez-Kulla 2017 "Production Friendly Microfacet Sheen BRDF" shadowing-masking — the
 // visibility term the glTF KHR_materials_sheen reference uses. The cheap Ashikhmin form it
@@ -414,8 +428,7 @@ vec3 GE_EvaluateStandardPBR(SurfaceOutput so, vec3 V, vec3 L)
     float onST    = onS > 0.0 ? onS / max(max(NdotL, NdotV), 1e-4) : onS;
     vec3 diffuse  = kd * baseColor * (onA + onB * onST);
 #ifdef GE_DIFFUSE_TRANSMISSION_ENABLED
-    // A thin surface gives the diffuse transmission share to its far face
-    // (GE_DiffuseTransmissionFarFace, added by GE_EvaluateSurfaceLight) and keeps the rest here.
+    // The near face keeps the reflected share of the light.
     diffuse *= GE_DiffuseTransmissionNearFaceShare(so.diffuseTransmission);
 #endif
 #ifdef GE_TRANSMISSION_ENABLED
@@ -432,6 +445,16 @@ vec3 GE_EvaluateStandardPBR(SurfaceOutput so, vec3 V, vec3 L)
     // The pixel stands for normals that spread about N: the diffuse lobe takes their mean cosine, the specular lobe
     // the cosine of N. Such a surface has no sheen, coat or fuzz layer (checked above GE_EvaluateStandardPBR).
     return spec * NdotL + diffuse * GE_NormalDistributionDiffuse(so.meanNormalLength, dot(N, L) * so.meanNormalLength);
+#elif defined(GE_THIN_LAYER_SUPPORTED)
+    // A layered sheet resolves both faces here. Specular still follows the shading normal.
+    if (so.hasDiffuseLayer)
+    {
+        vec2 area = GE_ThinLayerCosines(so.diffuseBaseNormalWS, so.diffuseLayerNormalWS,
+                                        so.diffuseLayerWeight, so.meanNormalLength, L);
+        vec3 through = GE_ProjectedTransmission(so.diffuseTransmissionAlbedo * (1.0 - metallic),
+                                                so.diffuseTransmission, area.y);
+        return spec * NdotL + diffuse * area.x + through;
+    }
 #endif
 
     // --- Optional additive fabric sheen (Charlie/Estevez-Kulla): a retroreflective fuzz
@@ -443,9 +466,8 @@ vec3 GE_EvaluateStandardPBR(SurfaceOutput so, vec3 V, vec3 L)
     baseSpec += GE_CharlieLobe(so.sheenColor, max(so.sheenRoughness, GE_MIN_SHEEN_ROUGHNESS), NdotH, NdotV, NdotL);
 #endif
 
-    // Subsurface back-transmission is intentionally NOT added here — it is returned by
-    // GE_SubsurfaceTransmission() and summed by each call site OUTSIDE the shadow multiply,
-    // so a back-lit thin object glows through its own front-face shadow.
+    // Subsurface back-transmission is intentionally NOT added here. GE_SubsurfaceTransmission()
+    // returns it, and each call site applies the shadow where the light enters (a far form: the front's).
 #ifdef GE_CLEARCOAT_ENABLED
     // Additive clear-coat: a thin dielectric GGX lobe over the base (F0 from the coat
     // IOR). The base layer transmits (1 - Fc) of incoming light; the coat reflects the

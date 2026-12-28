@@ -19,6 +19,9 @@ namespace GameEngine::Ocean
 namespace
 {
 constexpr uint32 kDefaultMaxCollisionQueryPoints = 8192u;
+// The later submits that a completed result outlives while none of them has a result: 0.1 s at 60 steps per second.
+// Uneven step intervals can give one GPU result per five submits.
+constexpr uint32 kMaxLaterSubmitsOfAResult = 6u;
 
 bool IsGPUCollisionSample(const OceanSurfaceSample& sample)
 {
@@ -47,6 +50,8 @@ struct OceanFeatureCollisionProvider::Impl
         // to the last submit, or 0 before the second submit. A later submit reads both to decide on a GPU request.
         uint64 LastSubmitUpdate = 0u;
         uint64 LastSubmitInterval = 0u;
+        // The submits that an update took after the submit of the completed result.
+        uint32 SubmitsSinceResult = 0u;
         OceanQueryStatus Status = OceanQueryStatus::NotReady;
         OceanQueryStatus CompletedStatus = OceanQueryStatus::NotReady;
     };
@@ -267,9 +272,11 @@ void OceanFeatureCollisionProvider::Update(uint32 maxBatches)
     {
         std::lock_guard<std::mutex> lock(m_Impl->Mutex);
         update = ++m_Impl->UpdateCount;
+        // With no ocean, the update also takes each batch that holds a result, so the result goes with the water.
+        const bool dropsResults = !m_Impl->Feature.HasOcean();
         for (auto& [handle, batch] : m_Impl->Batches)
         {
-            if (!batch.Pending && batch.GPURequest == 0u)
+            if (!batch.Pending && batch.GPURequest == 0u && !(dropsResults && batch.HasCompleted))
                 continue;
             if (workCount == work.size())
                 work.emplace_back();
@@ -291,7 +298,8 @@ void OceanFeatureCollisionProvider::Update(uint32 maxBatches)
     }
 
     const OceanCollisionProviderMode mode = GetMode();
-    const bool allowGPU = m_Impl->AllowGPUQueries.load(std::memory_order_acquire);
+    const bool deterministicCpuOnly = m_Impl->Feature.IsDeterministicCpuOnly();
+    const bool allowGPU = !deterministicCpuOnly && m_Impl->AllowGPUQueries.load(std::memory_order_acquire);
     const bool allowBaked = m_Impl->AllowBakedFFT.load(std::memory_order_acquire);
     const bool allowGerstner =
         m_Impl->AllowGerstnerFallback.load(std::memory_order_acquire);
@@ -308,7 +316,7 @@ void OceanFeatureCollisionProvider::Update(uint32 maxBatches)
     // The frames from a submit now to the first update that can take its GPU result. The GPU query counts a frame at the
     // first poll after an update, so these frames are updates. Each request that this update queues adds one frame.
     uint64 predictedRoundTrip = 0u;
-    if (m_Impl->Feature.IsGPUQueryReady())
+    if (allowGPU && m_Impl->Feature.IsGPUQueryReady())
     {
         OceanGPUQuery& query = m_Impl->Feature.GetGPUQuery();
         query.MarkProviderUpdate();
@@ -325,16 +333,16 @@ void OceanFeatureCollisionProvider::Update(uint32 maxBatches)
         OceanQueryStatus status = OceanQueryStatus::Success;
         OceanGPUQueryToken nextGPURequest = item.GPURequest;
         std::vector<OceanSurfaceSample> completedGPU;
-        const bool tookGPURequest = item.GPURequest != 0u && m_Impl->Feature.IsGPUQueryReady() &&
+        const bool tookGPURequest = !deterministicCpuOnly && item.GPURequest != 0u && m_Impl->Feature.IsGPUQueryReady() &&
                                     m_Impl->Feature.GetGPUQuery().TryTake(item.GPURequest, completedGPU);
         const bool haveCompletedGPU = tookGPURequest && completedGPU.size() == item.Points.size();
         if (tookGPURequest)
             nextGPURequest = 0u;
 
         const bool hasOcean = m_Impl->Feature.HasOcean();
-        // A request that has not returned ends when new points replace its points or when the water leaves. No
-        // result of it can serve the batch.
-        if (nextGPURequest != 0u && (item.HasNewRequest || !hasOcean))
+        // A request that has not returned ends when new points replace its points, when deterministic CPU-only
+        // mode disables GPU queries, or when the water leaves. No result of it can serve the batch.
+        if (nextGPURequest != 0u && (deterministicCpuOnly || item.HasNewRequest || !hasOcean))
         {
             m_Impl->Feature.GetGPUQuery().Cancel(nextGPURequest);
             nextGPURequest = 0u;
@@ -390,7 +398,7 @@ void OceanFeatureCollisionProvider::Update(uint32 maxBatches)
                                                 surface.data());
             }
         }
-        else if (mode == OceanCollisionProviderMode::GPUQueries)
+        else if (mode == OceanCollisionProviderMode::GPUQueries && !deterministicCpuOnly)
         {
             if (!allowGPU || !m_Impl->Feature.IsGPUQueryReady())
             {
@@ -491,6 +499,7 @@ void OceanFeatureCollisionProvider::Update(uint32 maxBatches)
         {
             batch.LastSubmitInterval = submitInterval;
             batch.LastSubmitUpdate = update;
+            ++batch.SubmitsSinceResult;
         }
         batch.Status = status;
         batch.ReadbackHistory = std::move(item.ReadbackHistory);
@@ -500,11 +509,13 @@ void OceanFeatureCollisionProvider::Update(uint32 maxBatches)
             batch.Surface.swap(surface);
             batch.Flow.swap(flow);
             batch.CompletedStatus = status;
+            batch.SubmitsSinceResult = 0u;
             batch.HasCompleted = true;
         }
-        else if (!hasOcean)
+        else if (status != OceanQueryStatus::NotReady || batch.SubmitsSinceResult > kMaxLaterSubmitsOfAResult)
         {
-            // With no ocean, no result of the water that left stays to be copied.
+            // A failed query keeps no former result, and a query that stays not ready keeps none of a place that
+            // its owner left.
             batch.HasCompleted = false;
             batch.ReadbackHistory.Points.clear();
         }

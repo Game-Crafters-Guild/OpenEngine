@@ -58,11 +58,6 @@ GraphicsPipelineId InternStages(IDevice& device, const char* vertex, const char*
     return device.InternGraphicsPipeline(desc);
 }
 
-const VulkanPipelineCache::Statistics& CacheStatistics(IDevice& device)
-{
-    return static_cast<VulkanDevice&>(device).GetVkDiskPipelineCacheStatistics();
-}
-
 } // namespace
 
 TEST(VulkanPipelineCompileGate, CreationsWithDifferentStageKeysRunAtOnce)
@@ -166,7 +161,7 @@ TEST(VulkanPipelineCompileGate, ConcurrentDuplicatesCompileOnceAndDistinctPipeli
     std::vector<GraphicsPipelineId> requests(kDuplicates, duplicated);
     requests.insert(requests.end(), std::begin(distinct), std::end(distinct));
     std::vector<PipelineHandle> created(requests.size());
-    const VulkanPipelineCache::Statistics before = CacheStatistics(*device);
+    const IPipelineCache::Statistics before = device->GetDiskPipelineCacheStatistics();
     {
         std::latch start(static_cast<std::ptrdiff_t>(requests.size()));
         std::vector<std::thread> threads;
@@ -180,7 +175,7 @@ TEST(VulkanPipelineCompileGate, ConcurrentDuplicatesCompileOnceAndDistinctPipeli
         for (std::thread& thread : threads)
             thread.join();
     }
-    const VulkanPipelineCache::Statistics after = CacheStatistics(*device);
+    const IPipelineCache::Statistics after = device->GetDiskPipelineCacheStatistics();
     for (const PipelineHandle handle : created)
         EXPECT_TRUE(handle.IsValid());
 
@@ -188,7 +183,7 @@ TEST(VulkanPipelineCompileGate, ConcurrentDuplicatesCompileOnceAndDistinctPipeli
     // show the duplicates sharing one compile.
     const PipelineHandle again = device->CreateGraphicsPipelineDirect(duplicated, formats);
     EXPECT_TRUE(again.IsValid());
-    const uint32_t hitsAfterRepeat = CacheStatistics(*device).CacheHits;
+    const uint32_t hitsAfterRepeat = device->GetDiskPipelineCacheStatistics().CacheHits;
     const uint32_t misses = after.CacheMisses - before.CacheMisses;
     const uint32_t hits = after.CacheHits - before.CacheHits;
     for (const PipelineHandle handle : created)

@@ -357,14 +357,8 @@ void FarMatchRun::Fold(const Pass& pass)
     {
         const FarMatchScore& score = pass.Scores->Scores[index];
         const uint32 direction = pass.FirstDirection + index;
-        if (!FoldFarMatchScore(size, score, direction) || !m_HasAnchor || pass.Size != m_AnchorSize)
-            continue;
-        const float response = score.NormalResponseDifference();
-        if (std::fabs(response) > std::fabs(m_Record.NormalResponse))
-        {
-            m_Record.NormalResponse = response;
-            m_Record.NormalResponseDirection = direction;
-        }
+        if (FoldFarMatchScore(size, score, direction) && m_HasAnchor && pass.Size == m_AnchorSize)
+            FoldFarMatchNormalResponse(m_Record, score.NormalResponseDifference(), direction);
     }
 }
 

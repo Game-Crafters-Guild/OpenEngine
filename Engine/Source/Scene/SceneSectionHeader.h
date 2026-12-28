@@ -6,6 +6,7 @@
 #include "Types/InlineVector.h"
 #include "Types/StringUtils.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstddef>
 #include <optional>
@@ -36,6 +37,50 @@ inline std::string_view TrimLineSpace(std::string_view text)
 template <TemporaryString Text>
 std::string_view TrimLineSpace(Text&& text) = delete;
 
+// A run of blank and ';' comment lines before a section header belongs to that header.
+inline bool IsBlankOrCommentLine(std::string_view line)
+{
+    const std::string_view text = TrimWhitespaceView(line);
+    return text.empty() || text.front() == ';';
+}
+
+// A trimmed line that is not empty and reads as "[...]".
+inline bool IsSectionHeaderLine(std::string_view line)
+{
+    return line.front() == '[' && line.back() == ']';
+}
+
+// True for a type that a load reads or refuses. A load ignores a section of another type, and a save writes it again as
+// it is. Both ask this one list, so a new type needs its name here before a load can read it.
+inline bool IsKnownSectionType(std::string_view type)
+{
+    return type == "scene" || type == "prefab" || type == "include" || type == "resource" || type == "embed" ||
+           type == "entity" || type == "subscene" || type == "hierarchy_ui" || type == "editor_camera" ||
+           type == "blueprint";
+}
+
+inline bool IsSectionKeyCharacter(char character)
+{
+    return IsAsciiAlphanumeric(character) || character == '_' || character == '.';
+}
+
+// True for a trimmed line that is not empty and is "[type" or "[type key=..." of a known section type, without a ']' at
+// its end. A load refuses a file with such a line. Another text after a '[' is no header: it can be the rest of a text
+// value with a line break, or an override of a prefab part whose id begins with '['.
+inline bool LacksSectionHeaderEnd(std::string_view line)
+{
+    if (line.front() != '[' || line.back() == ']')
+        return false;
+    const std::string_view header = TrimLineSpace(line.substr(1));
+    const auto typeEnd = std::ranges::find_if(header, IsLineSpace);
+    if (!IsKnownSectionType(ToLowerAscii(std::string_view(header.begin(), typeEnd))))
+        return false;
+    const std::string_view rest = TrimLineSpace(std::string_view(typeEnd, header.end()));
+    const auto keyEnd = std::ranges::find_if_not(rest, IsSectionKeyCharacter);
+    return rest.empty() ||
+           (keyEnd != rest.begin() && TrimLineSpace(std::string_view(keyEnd, rest.end())).starts_with('='));
+}
+
 // One key=value of a section header, as views of the header line. The key is as written; keys compare
 // without case. A quoted value is held without its quotes.
 struct SectionAttribute
@@ -54,6 +99,14 @@ inline std::optional<std::string_view> FindAttribute(const SectionAttributes& at
             return attrs[i].value;
     }
     return std::nullopt;
+}
+
+// True when the quoted value of a section header or of an asset reference can hold `text`. Such a value has no escape,
+// so it ends at the next quotation mark, and its line at a line break. A load refuses an include for the other control
+// characters.
+inline bool FitsQuotedValue(std::string_view text)
+{
+    return text.find('"') == std::string_view::npos && !ContainsControlCharacter(text);
 }
 
 inline bool ParseSectionHeader(std::string_view line, std::string& outType, SectionAttributes& outAttrs)
@@ -81,7 +134,7 @@ inline bool ParseSectionHeader(std::string_view line, std::string& outType, Sect
 
         // key
         const size_t keyStart = i;
-        while (i < t.size() && (std::isalnum(static_cast<unsigned char>(t[i])) || t[i] == '_' || t[i] == '.'))
+        while (i < t.size() && IsSectionKeyCharacter(t[i]))
             ++i;
         const std::string_view key = t.substr(keyStart, i - keyStart);
         while (i < t.size() && std::isspace(static_cast<unsigned char>(t[i])))

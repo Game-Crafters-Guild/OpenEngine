@@ -12,10 +12,9 @@ namespace GameEngine::FileSystem
 /// pin resources; nonblocking exclusive locks can claim them for eviction.
 /// Check IsLocked() before relying on exclusion; acquisition can fail.
 ///
-/// A platform whose process is the only one that can reach the file (the
-/// browser origin) takes no lock at all: its filesystem's flock is not a
-/// cross-agent lock, but it does block, and a sidecar left by a previous
-/// session would then park the boot forever with no error.
+/// A browser takes no lock at all: its filesystem's flock does not keep out
+/// another tab, but it does block, and a sidecar left by a previous session
+/// would then park the boot forever with no error. Use AsyncFileLock there.
 class ScopedFileLock
 {
   public:
@@ -25,7 +24,10 @@ class ScopedFileLock
     ~ScopedFileLock();
     /// False on unsupported platforms or acquisition failure; destructive callers must fail closed.
     bool IsLocked() const { return m_Locked; }
-    /// Why acquisition failed, naming the step and the system's error; empty while locked.
+    /// True only when a non-blocking acquisition failed because another handle holds the lock.
+    bool HeldByAnotherHolder() const { return m_HeldByAnotherHolder; }
+    /// Why acquisition failed, naming the step, the lock file's path as UTF-8 and the system's error (on a platform
+    /// that takes no locks, only that); empty while locked.
     const std::string& FailureReason() const { return m_FailureReason; }
 
     ScopedFileLock(const ScopedFileLock&) = delete;
@@ -33,6 +35,7 @@ class ScopedFileLock
 
   private:
     bool m_Locked = false;
+    bool m_HeldByAnotherHolder = false;
     std::string m_FailureReason;
 #if defined(_WIN32)
     // The Win32 HANDLE, stored as void* so this header includes no platform header.

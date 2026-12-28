@@ -3,9 +3,11 @@
 #include "Core/Engine.h"
 #include "Editor/Settings/Render/RenderProjectSettings.h"
 #include "Editor/Settings/SettingsStore.h"
+#include "Engine/Rendering/DirectionalShadowProjectSettings.h"
 #include "Logger/Logger.h"
 
 #include <array>
+#include <cstddef>
 #include <string>
 #include <utility>
 
@@ -19,19 +21,26 @@ struct ResolutionOption
     const char* Label;
 };
 
+// The values come from the type's list of steps; each label names its step.
+using Rendering::DirectionalShadowProjectSettings;
 constexpr std::array<ResolutionOption, 4> kResolutionOptions = {{
-    {1024u, "1024 (Performance)"},
-    {2048u, "2048 (Default)"},
-    {4096u, "4096 (High)"},
-    {8192u, "8192 (Ultra)"},
+    {DirectionalShadowProjectSettings::kResolutionSteps[0], "1024 (Performance)"},
+    {DirectionalShadowProjectSettings::kResolutionSteps[1], "2048 (Less Memory)"},
+    {DirectionalShadowProjectSettings::kResolutionSteps[2], "4096 (Default)"},
+    {DirectionalShadowProjectSettings::kResolutionSteps[3], "8192 (Ultra)"},
 }};
+static_assert(kResolutionOptions.size() == DirectionalShadowProjectSettings::kResolutionSteps.size(),
+              "one option for each step");
+constexpr std::size_t kDefaultOption = 2;
+static_assert(kResolutionOptions[kDefaultOption].Value == DirectionalShadowProjectSettings::kDefaultResolution,
+              "the \"(Default)\" label names the default size");
 
 const char* ResolutionLabel(uint32_t resolution)
 {
     for (const ResolutionOption& option : kResolutionOptions)
         if (option.Value == resolution)
             return option.Label;
-    return kResolutionOptions[1].Label;
+    return kResolutionOptions[kDefaultOption].Label;
 }
 
 uint32_t ResolutionFromLabel(const std::string& label)
@@ -39,7 +48,7 @@ uint32_t ResolutionFromLabel(const std::string& label)
     for (const ResolutionOption& option : kResolutionOptions)
         if (label == option.Label)
             return option.Value;
-    return kDefaultDirectionalShadowResolution;
+    return Rendering::DirectionalShadowProjectSettings::kDefaultResolution;
 }
 } // namespace
 
@@ -51,20 +60,21 @@ SettingsCategoryDescriptor CreateDirectionalShadowSettingsSection(
     section.Title = "Directional Shadows";
     section.Group = SettingsCategoryGroup::ProjectSettings;
     section.Description =
-        "Applies to all directional cascades. 4096 uses 4x and 8192 uses 16x the shadow-map "
-        "memory of 2048.";
+        "The sun's shadow map, in the Editor and in built games. At 4096, the default, the four cascades of a view "
+        "use 256 MiB, and a view that keeps a copy for still shadow casters uses 512 MiB. For a project that needs "
+        "less GPU memory, set 2048: it uses a quarter of that.";
 
     SettingsFieldDescriptor resolution;
     resolution.Label = "Shadow Resolution";
     resolution.Tooltip =
-        "Resolution of each directional shadow cascade. Higher tiers improve edge detail but "
+        "Width and height of each cascade of the sun's shadow map. Higher tiers improve edge detail but "
         "scale memory and shadow raster cost quadratically.";
     resolution.SearchKeywords = "shadow map cascade resolution 1024 2048 4096 8192 quality";
 
     SettingsFieldDescriptor::DropdownField dropdown;
     for (const ResolutionOption& option : kResolutionOptions)
         dropdown.Options.emplace_back(option.Label);
-    dropdown.DefaultValue = ResolutionLabel(kDefaultDirectionalShadowResolution);
+    dropdown.DefaultValue = ResolutionLabel(Rendering::DirectionalShadowProjectSettings::kDefaultResolution);
     dropdown.Get = []()
     {
         SettingsStore store = OpenProjectSettings(EngineCore::GetInstance().GetWorkspaceRoot());
@@ -122,7 +132,7 @@ SettingsCategoryDescriptor CreateDirectionalShadowSettingsSection(
         "flicker cascade sphere sdsm";
 
     SettingsFieldDescriptor::ToggleField projectionToggle;
-    projectionToggle.DefaultValue = kDefaultDirectionalShadowStableProjection;
+    projectionToggle.DefaultValue = Rendering::DirectionalShadowProjectSettings{}.StableProjection;
     projectionToggle.Get = []()
     {
         SettingsStore store = OpenProjectSettings(EngineCore::GetInstance().GetWorkspaceRoot());

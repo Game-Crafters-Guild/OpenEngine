@@ -137,6 +137,9 @@ std::span<const PavingSource> SourcesOf(const PavingWorld& pavings, const Paving
 // True when no group's plan has a region.
 bool PlansNoRegion(const BuiltPaving& built);
 
+// True when the plan has a region and a paving whose conform rays also land on the scene's meshes.
+bool LandsOnSceneMeshes(const BuiltPaving& built);
+
 // Who paves each junction of source `sourceIndex` of a group (`candidates`, `sources`, planned as `plan`): nobody
 // when its road is left out, else the owner of the region its first paved arm reached. A paved junction notes when
 // the seam between its road and the source is a hard cut (`hardCuts`).
@@ -145,6 +148,9 @@ std::vector<PavingJunctionStatus> ResolvePavingJunctions(std::span<const PavingC
                                                          uint32 sourceIndex,
                                                          std::span<const ResolvedHardCutSeam> hardCuts);
 
+// Asks for the finest terrain heights under every group's plan, and returns whether each one has landed.
+bool PavingHeightsLanded(ECS::World& world, const BuiltPaving& built);
+
 // Takes each group's planar ground snapshot on the main thread, in the group's build frame. False, with every
 // snapshot cleared, when a group cannot take one (BuildPlanarGroundSnapshot).
 bool SnapshotPavingGround(ECS::World& world, PavingJobPayload& payload);
@@ -152,8 +158,10 @@ bool SnapshotPavingGround(ECS::World& world, PavingJobPayload& payload);
 // Collects every road in `previous` or `next`, sorted and unique, into `out`.
 void HoldRoads(const PavingRoadTrims& previous, const PavingRoadTrims& next, std::vector<ECS::EntityHandle>& out);
 
-// Collects every road in `previous` or `splines`, sorted and unique, into `out`.
-void HoldCandidateRoads(const PavingRoadTrims& previous, std::span<const PavingSplineObservation> splines,
+// Collects, sorted and unique, into `out` every road in `previous` and every road with a strip that a source of
+// `pavings` samples: the plan can trim no other strip. A road that only the gate follows is not in it. The planning job
+// of `pavings` can run: it writes none of what this reads.
+void HoldCandidateRoads(const PavingRoadTrims& previous, const PavingWorld& pavings,
                         std::vector<ECS::EntityHandle>& out);
 
 // Phase 1 worker entry: plans each group's regions and gathers its arm verges from the snapshotted world.

@@ -20,14 +20,12 @@ LoreSettings::LoreSettings()
 bool LoreSettings::Load()
 {
     std::string error;
-    if (!m_SettingsStore.Load(&error))
-    {
+    const bool isKnown = m_SettingsStore.Load(&error);
+    if (!isKnown)
         Logger::Log::Warning("Failed to load Lore settings: {}", error);
-        return false;
-    }
 
-    LoadFromStore();
-    return true;
+    LoadFromStore(); // a broken file gives the changes that wait for its repair
+    return isKnown;
 }
 
 bool LoreSettings::Save()

@@ -32,7 +32,8 @@ std::vector<std::string> BuildArguments(std::initializer_list<const char*> extra
 LoreCommandExecutor::Result Run(const std::filesystem::path& loreExecutable,
                                 const std::filesystem::path& workingDir,
                                 const std::vector<std::string>& arguments,
-                                bool captureOutput)
+                                bool captureOutput,
+                                std::optional<std::chrono::milliseconds> timeout)
 {
     if (loreExecutable.empty() || !std::filesystem::exists(loreExecutable))
     {
@@ -43,7 +44,7 @@ LoreCommandExecutor::Result Run(const std::filesystem::path& loreExecutable,
         return result;
     }
 
-    return VCSCommandExecutor::Execute(loreExecutable, workingDir, arguments, captureOutput);
+    return VCSCommandExecutor::Execute(loreExecutable, workingDir, arguments, captureOutput, {}, timeout);
 }
 
 std::filesystem::path FirstExisting(const std::vector<std::filesystem::path>& candidates)
@@ -63,17 +64,19 @@ LoreCommandExecutor::Result LoreCommandExecutor::Execute(
     const std::filesystem::path& loreExecutable,
     const std::filesystem::path& workingDir,
     const std::vector<std::string>& args,
-    bool captureOutput)
+    bool captureOutput,
+    std::optional<std::chrono::milliseconds> timeout)
 {
-    return Run(loreExecutable, workingDir, BuildArguments({}, args), captureOutput);
+    return Run(loreExecutable, workingDir, BuildArguments({}, args), captureOutput, timeout);
 }
 
 LoreCommandExecutor::Result LoreCommandExecutor::ExecuteJson(
     const std::filesystem::path& loreExecutable,
     const std::filesystem::path& workingDir,
-    const std::vector<std::string>& args)
+    const std::vector<std::string>& args,
+    std::optional<std::chrono::milliseconds> timeout)
 {
-    return Run(loreExecutable, workingDir, BuildArguments({"--json"}, args), true);
+    return Run(loreExecutable, workingDir, BuildArguments({"--json"}, args), true, timeout);
 }
 
 std::filesystem::path LoreCommandExecutor::FindLoreExecutable()

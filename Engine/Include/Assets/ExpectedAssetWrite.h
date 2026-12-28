@@ -45,8 +45,8 @@ class ExpectedAssetWrite
      * @brief The bytes are on disk: drive the asset pipeline for @p written now.
      *
      * Called once per write: @p written is a saved file, or a folder whose regular files are
-     * each reported (a tree announced with ExpectWritesUnder). The walk does not enter a link
-     * to a folder; a link to a file is reported as a file.
+     * each reported (a tree announced with ExpectWritesUnder). Nothing behind a link to a folder
+     * is reported, also when @p written is the link; a link to a file is reported as a file.
      */
     void Report(const std::filesystem::path& written);
 

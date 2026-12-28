@@ -5,8 +5,9 @@
 #include "Engine/Rendering/Pipeline/RenderPipelineNodes.h"
 #include "Rendering/Core/ViewParamsLayout.h"
 #include "Rendering/Passes/MsaaColorResolvePass.h"
+#include "Types/StringUtils.h"
 
-#include <string>
+#include <cstddef>
 
 namespace GameEngine::Engine::Renderer::Pipeline
 {
@@ -18,6 +19,8 @@ namespace
 // Persistent (never transient: pool buffers alias across frames and the state is read across
 // frames), one per view.
 constexpr const char* kImportedHistoryPrefix = "Pipeline.AutoExposure.History.View";
+// The capacity of the imported history's name, which the declare builds on the stack.
+constexpr std::size_t kHistoryNameCapacity = 64;
 
 Rendering::RenderGraph::RGFullscreenBufferInput BufferInputOrPlaceholder(const PipelineBufferBindingRG& binding,
                                                                         Rendering::BufferHandle placeholder,
@@ -38,21 +41,24 @@ PipelineBufferBindingRG ResolveViewExposureHistory(ViewDeclare& d)
     if (resolved.IsValid() && resolved.Graph.IsValid())
         return resolved;
 
-    const std::string name =
-        std::string(kImportedHistoryPrefix) + std::to_string(static_cast<uint32_t>(d.View.id));
+    // Built on the stack, also for a declare that no pipeline instance made: the graph and the pool copy the name.
+    const auto name = FormatFixedName<kHistoryNameCapacity>(kImportedHistoryPrefix, static_cast<uint32_t>(d.View.id));
     Rendering::BufferDesc desc{};
     desc.size = kViewExposureHistoryBytes;
     desc.usage = static_cast<uint32_t>(Rendering::BufferUsage::Storage) |
                  static_cast<uint32_t>(Rendering::BufferUsage::TransferDst);
     desc.memoryUsage = Rendering::BufferMemoryUsage::DeviceLocal;
-    desc.debugName = name.c_str();
+    desc.debugName = name.data();
     bool needsZeroInit = false;
     const Rendering::RenderGraph::RGBuffer buffer =
-        d.Frame.ImportPersistentBuffer(name.c_str(), desc, &needsZeroInit);
+        d.Frame.ImportPersistentBuffer(name.data(), desc, &needsZeroInit);
     if (!buffer.IsValid())
         return {};
     if (needsZeroInit)
-        d.Frame.AddBufferZeroInit(buffer, ("ZeroInit." + name).c_str());
+    {
+        const auto zeroInit = FormatFixedName<sizeof("ZeroInit.") - 1 + kHistoryNameCapacity>("ZeroInit.", name.data());
+        d.Frame.AddBufferZeroInit(buffer, zeroInit.data());
+    }
 
     PipelineBufferBindingRG binding{};
     binding.Buffer = d.Frame.PhysicalBuffer(buffer);

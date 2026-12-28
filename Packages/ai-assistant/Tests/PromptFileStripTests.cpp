@@ -670,7 +670,7 @@ TEST_F(PromptFileStripTests, ASendWaitsForTheReadsAndIsHeldBackOverAConnectionTh
     ASSERT_TRUE(Settle());
     EXPECT_TRUE(Strip->SendRefusal().empty());
     Follow({});
-    EXPECT_NE(Strip->SendRefusal().find("This connection cannot send images"), std::string::npos);
+    EXPECT_NE(Strip->SendRefusal().find("This provider cannot send images"), std::string::npos);
     EXPECT_EQ(Strip->Files().size(), 2u) << "a send held back keeps its files";
 }
 

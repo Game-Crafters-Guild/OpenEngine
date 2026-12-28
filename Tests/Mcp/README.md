@@ -19,9 +19,10 @@ could not run.
 | `send-key-digits-check.mjs` | `McpSendKeyDigits` | `ge send_key --key 8` sending the raw key code 8 instead of the digit key, a raw key code from 32 to 348 no longer sent as given, or `--key 12` or `--key 349` sent to the editor instead of refused with the fix. |
 | `sea-node-binary-check.mjs` | `McpSeaNodeBinary` | `build-sea.mjs` copying a universal (multi-architecture) macOS node unchanged, which postject refuses because the file holds the SEA fuse once per slice, or changing a single-architecture node while it copies it, or a node with a shared libnode not refused. macOS only. |
 | `batch-stdin-check.mjs` | `McpBatchStdin` | `ge batch < requests.ndjson` not ending with its own exit code (0 when the editor answers every request, 3 when no editor listens), or `ge batch --help` connecting to an editor instead of printing the batch help. |
+| `help-installs-nothing-check.mjs` | `McpHelpInstallsNothing` | A help call of `mcp/ge.mjs` (`--help`, `-h`, `help`, `<tool> --help`, or no arguments) that runs npm in a checkout without the packages, changes that checkout or does not name the install, or a command that no longer installs them. npm is a stand-in, so the check needs no network. |
 | `shutdown-editor-probe-check.mjs` | `McpShutdownEditorProbe` | `probeEditorProcess` collapsing a process-lookup timeout or error into "not an Editor", `freeDebugPort` refusing a live editor without retrying with a longer timeout or falling back to `get_editor_state` with a matching `pid`, accepting a `get_editor_state` reply without a matching `pid`, or an unverified refusal claiming the holder is not an Editor. |
 
-`ipc-method-drift.mjs` also runs in CI before anything is built, and takes
+`ipc-method-drift.mjs` needs no build, and takes
 `--list` to print every debug-server method with how it is reached.
 
 The harness gates spawn the CLI through `mcp/ge.mjs`, which rebuilds

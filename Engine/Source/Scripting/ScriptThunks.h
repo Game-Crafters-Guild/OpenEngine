@@ -26,7 +26,7 @@ inline constexpr bool kScriptContextUnknown = true;
 
 /**
  * @brief The running system a facade function's @ge-context parameter names, or null when the engine
- * has none (no runtime input yet, audio switched off). One specialization per context type; a thunk
+ * has none (audio switched off). One specialization per context type; a thunk
  * for a context type without one does not compile.
  */
 template <class Context>
@@ -37,13 +37,6 @@ Context* ScriptContext(EngineCore& engine)
                   "A @ge-context type with no ScriptContext specialization: add one to Scripting/ScriptThunks.h "
                   "that returns the running system from EngineCore");
     return nullptr;
-}
-
-/// The input sink scripts read: the game's own InputSystem in the editor, the application's elsewhere.
-template <>
-inline Input::InputSystem* ScriptContext<Input::InputSystem>(EngineCore& engine)
-{
-    return engine.GetRuntimeInput();
 }
 
 /// The scene's ECS world: the engine's primary world, which the editor plays in and the Player runs.
@@ -61,6 +54,13 @@ inline Physics::PhysicsWorld* ScriptContext<Physics::PhysicsWorld>(EngineCore& e
     return PhysicsECS::PhysicsWorldService::TryGet();
 }
 
+/// The engine's audio system, or null when audio is disabled (headless) or failed to start.
+template <>
+inline Audio::AudioSystem* ScriptContext<Audio::AudioSystem>(EngineCore& engine)
+{
+    return engine.GetAudioSystem();
+}
+
 /// The thread rule a refused call broke, for the last error and the log.
 enum class ThreadRule : std::uint8_t
 {
@@ -73,6 +73,10 @@ GE_Result RefuseNull(const char* function, const char* parameter);
 
 /// Refuses a negative text length or buffer capacity (`parameter` is its name).
 GE_Result RefuseNegativeLength(const char* function, const char* parameter);
+
+/// Refuses an argument that the call cannot take with GE_Result_InvalidArg; `text` names the function, the argument,
+/// the reason and the fix.
+GE_Result RefuseArgument(std::string text);
 
 /// The text of a (pointer, length) UTF-8 argument that the thunk has checked: a null pointer with length 0 is the
 /// empty text. The view is the caller's, valid for the call only.
@@ -121,6 +125,10 @@ GE_Result CallFailed(const char* function, const char* what);
 /// Refuses a script's write with GE_Result_InvalidArg; `text` names the function, the reason and the fix (for a
 /// component the engine owns: the component and the system that writes it).
 GE_Result RefuseScriptWrite(std::string text);
+
+/// Refuses a call whose arguments name nothing it can act on (a bone that no socket watches) with GE_Result_NotFound;
+/// `text` names the function, the reason and the fix.
+GE_Result RefuseNotFound(std::string text);
 
 /**
  * @brief Serves a module table to a caller built from the same description: `expectedHash` is the table's,

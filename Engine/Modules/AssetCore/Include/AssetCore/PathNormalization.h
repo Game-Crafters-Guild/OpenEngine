@@ -117,6 +117,11 @@ std::string CanonicalizeStorePath(std::string s);
 // shapes store paths actually take.
 std::string FoldStorePathKey(std::string_view canonicalStorePath);
 
+// True when a row keeps `rowPath` for its file, which this disk spells `pathOnDisk`. Without letter case in
+// file names, two computers can spell one folder in two ways for good, and version control shows no difference.
+// So a row that names the file stays. Only the bare key goes: its writer did not have the letters.
+bool RowKeepsItsPath(std::string_view rowPath, std::string_view pathOnDisk);
+
 // Canonical relative path of `assetPath` within `assetRoot`, in the same
 // CanonicalizeStorePath form store rows record: forward slashes, no leading
 // "./", and `assetPath`'s own spelling.
@@ -124,9 +129,9 @@ std::string FoldStorePathKey(std::string_view canonicalStorePath);
 // Containment and spelling are decided separately, because they are different
 // questions. Containment compares the two paths element by element in the
 // identity domain, so it holds however either side is spelled — a mount root
-// carries the caller's spelling while a registry-normalized asset path is
-// folded on case-insensitive platforms, and fs::path compares case-sensitively,
-// so a lexical pairing of the two answers "outside the root" for every asset.
+// carries the caller's spelling while an asset path has the names of the disk,
+// and fs::path compares case-sensitively, so a lexical pairing of the two can
+// answer "outside the root" for every asset.
 // The tail is then emitted verbatim, because this string is joined back onto a
 // root to reopen the file and on a case-sensitive filesystem only the on-disk
 // spelling reopens it. Callers that need a spelling-blind key run the result

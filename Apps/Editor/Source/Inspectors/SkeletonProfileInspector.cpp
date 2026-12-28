@@ -33,7 +33,7 @@ void BuildSkeletonProfileInspector(UIElement* root, Animation::SkeletonProfile* 
     if (!root || !profile)
         return;
 
-    AddTextBlock(root, profile->GetPath().string(), "inspector-asset-path");
+    InspectorUI::AddAssetPathRow(root, profile->GetPath());
     AddTextBlock(root, "Type: SkeletonProfile (read-only)", "inspector-asset-type-line");
 
     {

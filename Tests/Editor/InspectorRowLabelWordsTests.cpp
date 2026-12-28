@@ -44,12 +44,20 @@ struct LabelCase
     const char* Name;
     void (*Register)();
     ECS::EntityHandle (*Create)(ECS::World&);
+    // The inspected component: the entity can also hold the components that it requires.
+    ECS::ComponentTypeId (*Inspected)();
 };
 
 template<typename TComponent>
 ECS::EntityHandle CreateDefault(ECS::World& world)
 {
     return world.Create(TComponent{}).GetHandle();
+}
+
+template<typename TComponent>
+ECS::ComponentTypeId TypeIdOf()
+{
+    return ECS::GetComponentTypeId<TComponent>();
 }
 
 bool IsLower(char c)
@@ -163,21 +171,26 @@ TEST_P(InspectorRowLabelWordsTests, EveryRowLabelReadsAsWords)
     context.World = &World;
     context.Entity = entity;
     context.Undo = &Undo;
-    const auto typeId = World.GetEntityArchetype(entity)->GetSignature().GetComponents()[0];
-    InspectorFn* inspector = InspectorRegistry::Get().TryGetComponentInspector(typeId);
+    InspectorFn* inspector = InspectorRegistry::Get().TryGetComponentInspector(GetParam().Inspected());
     ASSERT_NE(inspector, nullptr);
     (*inspector)(context);
     ExpectEveryLabelReadsAsWords(Root);
 }
 
 INSTANTIATE_TEST_SUITE_P(HandBuiltInspectors, InspectorRowLabelWordsTests, ::testing::Values(
-    LabelCase{"MeshRenderer", RegisterMeshRendererInspector, CreateDefault<Components::MeshRenderer>},
-    LabelCase{"ColorFilter", RegisterColorFilterEffectInspector, CreateDefault<Components::ColorFilterEffect>},
-    LabelCase{"AtmosphericCloudLayer", RegisterAtmosphericCloudLayerInspector, CreateDefault<Components::AtmosphericCloudLayer>},
-    LabelCase{"AudioEmitter", RegisterAudioEmitterInspector, CreateDefault<Components::AudioEmitter>},
-    LabelCase{"Crt", RegisterCrtEffectInspector, CreateDefault<Components::CrtEffect>},
-    LabelCase{"PostProcessVolume", RegisterPostProcessVolumeInspector, CreateDefault<Components::PostProcessVolume>},
-    LabelCase{"VolumetricClouds", RegisterVolumetricCloudsInspector, CreateDefault<Components::VolumetricClouds>}),
+    LabelCase{"MeshRenderer", RegisterMeshRendererInspector, CreateDefault<Components::MeshRenderer>,
+              TypeIdOf<Components::MeshRenderer>},
+    LabelCase{"ColorFilter", RegisterColorFilterEffectInspector, CreateDefault<Components::ColorFilterEffect>,
+              TypeIdOf<Components::ColorFilterEffect>},
+    LabelCase{"AtmosphericCloudLayer", RegisterAtmosphericCloudLayerInspector,
+              CreateDefault<Components::AtmosphericCloudLayer>, TypeIdOf<Components::AtmosphericCloudLayer>},
+    LabelCase{"AudioEmitter", RegisterAudioEmitterInspector, CreateDefault<Components::AudioEmitter>,
+              TypeIdOf<Components::AudioEmitter>},
+    LabelCase{"Crt", RegisterCrtEffectInspector, CreateDefault<Components::CrtEffect>, TypeIdOf<Components::CrtEffect>},
+    LabelCase{"PostProcessVolume", RegisterPostProcessVolumeInspector, CreateDefault<Components::PostProcessVolume>,
+              TypeIdOf<Components::PostProcessVolume>},
+    LabelCase{"VolumetricClouds", RegisterVolumetricCloudsInspector, CreateDefault<Components::VolumetricClouds>,
+              TypeIdOf<Components::VolumetricClouds>}),
     [](const ::testing::TestParamInfo<LabelCase>& parameter) { return parameter.param.Name; });
 
 // One resource of each kind, one texture in each extent mode, and one pass of each shader type with

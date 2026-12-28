@@ -69,6 +69,7 @@ struct EditorCommandLineArgs
     std::vector<std::string> unrecognizedArgs;
 };
 
+// `argv` holds UTF-8 text on every platform; on Windows the entry point reads the arguments wide.
 EditorCommandLineArgs ParseEditorCommandLine(int argc, char** argv);
 } // namespace GameEngine::Editor::Startup
 

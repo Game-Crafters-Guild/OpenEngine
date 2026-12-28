@@ -5,7 +5,9 @@
 #include "ECS/ECS.h"
 #include "Mathematics/Geometry.h"
 #include "Mathematics/Matrix4x4.h"
+#include "Mathematics/Vector2.h"
 #include "Mathematics/WorldPosition.h"
+#include "Spline/SplineData.h"
 #include "SplineRecipes/Paving/PavingPlan.h"
 #include "SplineRecipes/Paving/PavingStatus.h"
 #include "SplineRecipes/SplineRebuildGate.h"
@@ -33,6 +35,10 @@ struct PavingSplineObservation
     bool operator==(const PavingSplineObservation&) const = default;
 };
 
+// Observes the spline of `entity` in its own frame: a move under a 32-bit step of a group's frame still changes it.
+// Default inputs when the entity has no spline or no place.
+[[nodiscard]] PavingSplineObservation ObservePavingSpline(const ECS::World& world, ECS::EntityHandle entity);
+
 // One paving of a world, read for the plan.
 struct PavingCandidate
 {
@@ -49,6 +55,43 @@ struct PavingCandidate
     std::vector<PavingJunctionStatus> Junctions;
 };
 
+// A spline that the sources of a group sample.
+struct PavingRoadRead
+{
+    ECS::EntityHandle Road{};
+    // Its placement in the build frame of the group (PavingGroup::Anchor).
+    Mathematics::Matrix4x4 FrameMatrix;
+    // The strip it sweeps, if it has one: a road's width is the top of its strip.
+    std::optional<Components::SplineExtrude> Strip;
+    std::string SceneId;
+    // The spline service's own data, good until the spline is written. CopyRoads fills Copy, which a worker reads.
+    const Spline::SplineData* Live = nullptr;
+    std::optional<Spline::SplineData> Copy;
+
+    const Spline::SplineData& Data() const { return Copy ? *Copy : *Live; }
+};
+
+// What SamplePavingRoads takes from the roads of the group (PavingGroup::Roads, by index) for one source.
+struct PavingSourceReads
+{
+    struct Arm
+    {
+        uint32 Road = 0;
+        // The junction it leaves, by its index in PavingCandidate::Junctions.
+        uint32 Junction = 0;
+        float32 ArcLengthMeters = 0.0f;
+        int8 Direction = 0;
+        Mathematics::Vector2 Node{};
+    };
+
+    // The paving's own spline; none when it has no curve.
+    std::optional<uint32> Own;
+    // Its own spline is the outline of an Area.
+    bool HasOutline = false;
+    std::vector<uint32> Excludes;
+    std::vector<Arm> Arms;
+};
+
 // The pavings that can meet, which the plan joins: one build frame for all of them. Pavings whose ground can
 // overlap (an Area's outline, and each junction it paves out to kPavedArmReachMeters, widened by the widest road arm
 // there, the curb and the mouth) are in one group, and every group whose anchor is the origin is one group.
@@ -61,7 +104,9 @@ struct PavingGroup
     // Its candidates and sources: PavingWorld::Candidates and Sources from First, Count of each.
     uint32 First = 0;
     uint32 Count = 0;
-    // The rank keys of every road a junction arm of the group reads, each once; read at Full depth only.
+    // Every spline with a curve that the group read, each once.
+    std::vector<PavingRoadRead> Roads;
+    // The rank keys of every road a junction arm of the group reads, each once. SamplePavingRoads fills it.
     std::vector<PavingRank> RoadRanks;
     // The highest point of every spline the group read, in meters in its frame: a conform ray starts above it.
     float32 CeilingY = 0.0f;
@@ -76,7 +121,10 @@ struct PavingWorld
     // Ordered by the first paving of each.
     std::vector<PavingGroup> Groups;
     std::vector<PavingCandidate> Candidates;
+    // SamplePavingRoads fills what comes from a curve: the ranks, the outlines, the arms and the Exclude rings.
     std::vector<PavingSource> Sources;
+    // Per source, what it takes from the roads.
+    std::vector<PavingSourceReads> SourceReads;
     // Every spline a source read (its own, the roads of its junctions, its Exclude members), by
     // entity, each once: what a rebuild depends on besides the recipes and the ground.
     std::vector<PavingSplineObservation> Splines;
@@ -85,20 +133,19 @@ struct PavingWorld
     std::vector<uint64> Junctions;
 };
 
-// How much GatherPavings reads.
-enum class PavingGatherDepth : uint8
-{
-    // The candidates' recipes, the splines, the junction keys and the bounds: what the gate compares.
-    Observe = 0,
-    // All of it, with the sources, the junctions and the notices a rebuild reads.
-    Full,
-};
-
 // The pavings on network members (SplineNetworkMember) of `world`, in groups that can meet: on an Area, its outline and
 // the arms of every road that enters it; on a Road, the arms of every road that crosses it or ends
 // on it. A junction whose heights differ (SplineNode::IsSplitLevel) is not paved and is reported,
 // except a road that enters an area that grades its ground: the ground meets the road at its height.
-PavingWorld GatherPavings(ECS::World& world, PavingGatherDepth depth);
+// It samples no curve: SamplePavingRoads does.
+PavingWorld GatherPavings(ECS::World& world);
+
+// Copies the splines that `pavings` reads, so that SamplePavingRoads can run on a worker while they are edited.
+void CopyRoads(PavingWorld& pavings);
+
+// Samples each road of a group once and fills the sources and the road ranks. It reads `pavings` alone. A second call
+// gives the same.
+void SamplePavingRoads(PavingWorld& pavings);
 
 // Whether the heights at `node` keep its road apart: the state of `junction`, the node's record in the
 // paving that reads it; where no paving reads the node (null), the network's heights decide.

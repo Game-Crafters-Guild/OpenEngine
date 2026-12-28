@@ -45,6 +45,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -64,6 +65,7 @@ struct SkyRendererTestAccess
     static uint64_t TableDigest(const SkyRenderer& renderer) { return renderer.m_SkyIrradianceTableDigest; }
     // The table dispatches recorded since the renderer was created.
     static uint32_t TableDispatchCount(const SkyRenderer& renderer) { return renderer.m_SkyIrradianceTableDispatchCount; }
+    static bool HasTableReadback(const SkyRenderer& renderer) { return renderer.m_SkyIrradianceTableRing.IsInitialized(); }
     // The horizon ring mean dispatches recorded since the renderer was created.
     static uint32_t HorizonMeanDispatchCount(const SkyRenderer& renderer)
     {
@@ -75,6 +77,33 @@ struct SkyRendererTestAccess
     static ComputePipelineId& HorizonMeanPipeline(SkyRenderer& renderer) { return renderer.m_SkyHorizonMeanId; }
 };
 } // namespace GameEngine::Rendering
+
+namespace GameEngine::Engine::Renderer
+{
+struct SkyEnvironmentSourceTestAccess
+{
+    static Rendering::AtmosphereParametersGPU CaptureFaceAtmosphere(const SkyEnvironmentSource& source,
+                                                                    Rendering::RenderGraph::RGFrame& frame,
+                                                                    Rendering::IDevice* device,
+                                                                    const Mathematics::Vector3& eyeUp)
+    {
+        const SkyEnvironmentSource::CaptureFaceUploads uploads = source.AllocCaptureFaceUploads(frame, 0u, eyeUp);
+        EXPECT_TRUE(uploads.Valid());
+        Rendering::AtmosphereParametersGPU out{};
+        if (uploads.Valid())
+        {
+            const auto* mapped = static_cast<const uint8_t*>(device->MapBuffer(uploads.AtmoBuffer));
+            EXPECT_NE(mapped, nullptr);
+            if (mapped)
+            {
+                std::memcpy(&out, mapped + uploads.AtmoOffset, sizeof(out));
+                device->UnmapBuffer(uploads.AtmoBuffer);
+            }
+        }
+        return out;
+    }
+};
+} // namespace GameEngine::Engine::Renderer
 
 namespace
 {
@@ -94,6 +123,17 @@ TextureDesc ViewTargetDesc(TextureFormat format, uint32_t usage)
     d.format = static_cast<uint32_t>(format);
     d.usage = usage;
     return d;
+}
+
+nlohmann::json ShippedPipeline()
+{
+    const std::filesystem::path path =
+        std::filesystem::path(GE_RENDERER_REPO_ROOT) / "Engine/Assets/RenderPipelines/ForwardPlus.rendergraph";
+    std::ifstream in(path);
+    EXPECT_TRUE(in.is_open()) << path;
+    std::stringstream text;
+    text << in.rdbuf();
+    return nlohmann::json::parse(text.str());
 }
 
 // The shipped pipeline's own pass declarations, so the test reads the gate and the input as they ship.
@@ -198,14 +238,7 @@ struct SkyBackdropFixture
 
     RenderPipelineBlueprint Blueprint() const
     {
-        const std::filesystem::path path = std::filesystem::path(GE_RENDERER_REPO_ROOT) /
-                                           "Engine/Assets/RenderPipelines/ForwardPlus.rendergraph";
-        std::ifstream in(path);
-        EXPECT_TRUE(in.is_open()) << path;
-        std::stringstream text;
-        text << in.rdbuf();
-        const nlohmann::json pipeline = nlohmann::json::parse(text.str());
-
+        const nlohmann::json pipeline = ShippedPipeline();
         RenderPipelineBlueprint bp;
         bp.pipelineName = "SkyBackdrop";
         bp.worldColorResolveTargetRef = "VolumetricClouds";
@@ -225,6 +258,32 @@ struct SkyBackdropFixture
     }
 };
 
+// How the graph takes one texture of the sky renderer in a frame.
+struct ImportedLut
+{
+    std::optional<RenderGraph::RGImageLayout> Layout; // at the start of the frame; unset without an import
+    bool Baked = false;                               // a live pass writes it
+    bool Sampled = false;                             // a live pass reads it
+};
+
+ImportedLut FindImportedLut(const RenderGraph::RGFrame& frame, TextureHandle texture)
+{
+    ImportedLut out;
+    const RenderGraph::RGGraph& g = frame.Graph();
+    const auto isTexture = [&](RenderGraph::RGResourceId r)
+    {
+        return g.ResourceDesc(r).Kind == RenderGraph::RGResourceKind::Texture &&
+               frame.PhysicalTexture(RenderGraph::RGTexture{r}) == texture;
+    };
+    for (RenderGraph::RGResourceId r = 0; r < g.ResourceCount(); ++r)
+        if (isTexture(r))
+            out.Layout = g.ImportLayout(r);
+    for (const RenderGraph::RGAccessRecord& a : g.Accesses())
+        if (!g.IsCulled(a.Pass) && isTexture(a.Resource))
+            (RenderGraph::IsWrite(a.Access) ? out.Baked : out.Sampled) = true;
+    return out;
+}
+
 struct DeclaredFrame
 {
     bool SkyViewLutImported = false;
@@ -233,6 +292,11 @@ struct DeclaredFrame
     // Every texture the sky's draw pass samples, with the stage mask the graph's barrier for that read covers.
     std::vector<std::pair<std::string, uint32_t>> SkySampleStages;
     bool StarsReadCompensation = false; // the stars pass reads the view's exposure compensation state
+    // The layout that the graph takes the sky's backdrop texture to be in when the frame starts. Unset while the
+    // frame imports no such texture.
+    std::optional<RenderGraph::RGImageLayout> BackdropLayout;
+    ImportedLut Transmittance;
+    ImportedLut Multiscatter;
 };
 
 DeclaredFrame DeclareFrame(SkyBackdropFixture& f)
@@ -269,6 +333,10 @@ DeclaredFrame DeclareFrame(SkyBackdropFixture& f)
             name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0)
             out.SkyViewLutBaked = true;
     }
+    const SkyRenderFeature& sky = *f.Rs->GetFeature<SkyRenderFeature>();
+    const TextureHandle backdrop = sky.GetSettings().environmentTexture.IsValid()
+                                       ? sky.GetSettings().environmentTexture
+                                       : sky.GetRenderer().GetSkyViewLutTexture();
     for (RenderGraph::RGResourceId r = 0; r < g.ResourceCount(); ++r)
     {
         const char* rn = g.ResourceName(r);
@@ -277,7 +345,12 @@ DeclaredFrame DeclareFrame(SkyBackdropFixture& f)
             out.SkyViewLutImported = true;
             out.SkyViewLutFormat = g.ResourceDesc(r).Format;
         }
+        if (g.ResourceDesc(r).Kind == RenderGraph::RGResourceKind::Texture &&
+            frame.PhysicalTexture(RenderGraph::RGTexture{r}) == backdrop)
+            out.BackdropLayout = g.ImportLayout(r);
     }
+    out.Transmittance = FindImportedLut(frame, sky.GetRenderer().GetTransmittanceLutTexture());
+    out.Multiscatter = FindImportedLut(frame, sky.GetRenderer().GetMultiscatterLutTexture());
     const auto isSampled = [](const RenderGraph::RGAccessRecord& a)
     {
         return a.Access == RenderGraph::RGAccess::Sampled || a.Access == RenderGraph::RGAccess::SampledVertex ||
@@ -369,6 +442,181 @@ TEST(RenderPipelineDeclareTests, TheSkyPassSamplesItsLutsFromTheVertexStage)
     f.Down();
 }
 
+// A gradient sky binds the sky-view LUT and bakes nothing into it. While no atmosphere sky has baked the LUT, the
+// graph takes the texture as undefined and moves it to the layout that the sky's descriptor names.
+TEST(RenderPipelineDeclareTests, AGradientSkyBindsTheUnbakedSkyViewLutInTheLayoutItsDescriptorNames)
+{
+    SkyBackdropFixture f;
+    if (!f.Up(Components::HeightFogColorMode::SkyHorizon, /*night=*/false, /*validation=*/true))
+        GTEST_SKIP() << "No Vulkan device available";
+    auto& sky = f.Rs->EnsureFeature<SkyRenderFeature>();
+    Rendering::SkySettings settings = sky.GetSettings();
+    settings.skyMode = static_cast<uint32_t>(Components::SkyMode::Gradient);
+    sky.SetSettings(settings, Rendering::SkySunState{});
+    f.Device->ResetValidationStats();
+    const DeclaredFrame r = DeclareFrame(f);
+    ASSERT_FALSE(sky.GetRenderer().SkyViewLutState(Rendering::SkyViewLut::Camera).IsComputed())
+        << "a pass baked the LUT; the check is void";
+    ASSERT_TRUE(r.BackdropLayout.has_value()) << "the frame does not import the LUT that the sky binds";
+    EXPECT_EQ(*r.BackdropLayout, RenderGraph::RGImageLayout::Undefined)
+        << "the graph takes the LUT to be in a layout that no pass gave it";
+    const ValidationStats stats = f.Device->GetValidationStats();
+    f.Down();
+    if (!stats.Enabled)
+        GTEST_SKIP() << "the Vulkan validation layer is not installed: the LUT's layout at the draw went unchecked";
+    EXPECT_EQ(stats.ErrorCount, 0u);
+    for (const ValidationVuidStat& v : stats.Vuids)
+        EXPECT_FALSE(v.IsError) << v.Vuid << " x" << v.Count << ": " << v.FirstMessage;
+}
+
+// A sun that moved leaves the sky-view LUT stale, not empty. The graph keeps the old sky, so a bake that returns before
+// its dispatch leaves that sky to the frame's readers.
+TEST(RenderPipelineDeclareTests, AStaleSkyViewLutKeepsItsContentUntilItsBakeWritesIt)
+{
+    SkyBackdropFixture f;
+    if (!f.Up(Components::HeightFogColorMode::SkyHorizon))
+        GTEST_SKIP() << "No Vulkan device available";
+    const DeclaredFrame first = DeclareFrame(f);
+    auto& sky = f.Rs->EnsureFeature<SkyRenderFeature>();
+    Rendering::SkySettings settings = sky.GetSettings();
+    settings.scatteringSunDir = Mathematics::Vector3(0.6f, 0.8f, 0.0f);
+    sky.SetSettings(settings, Rendering::SkySunState{});
+    const DeclaredFrame moved = DeclareFrame(f);
+    f.Down();
+    ASSERT_TRUE(first.SkyViewLutBaked && moved.SkyViewLutBaked) << "the LUT was not stale; the check is void";
+    ASSERT_TRUE(moved.BackdropLayout.has_value()) << "the frame does not import the LUT that the sky binds";
+    EXPECT_EQ(*moved.BackdropLayout, RenderGraph::RGImageLayout::ShaderReadOnly) << "the graph may discard the old sky";
+}
+
+// New aerosol makes the transmittance and the multiscatter LUT stale, not empty. The first frame takes both as undefined,
+// because no pass has written them.
+TEST(RenderPipelineDeclareTests, StaleAtmosphereLutsKeepTheirContentUntilTheirBakesWriteThem)
+{
+    SkyBackdropFixture f;
+    if (!f.Up(Components::HeightFogColorMode::SkyHorizon))
+        GTEST_SKIP() << "No Vulkan device available";
+    const DeclaredFrame first = DeclareFrame(f);
+    auto& sky = f.Rs->EnsureFeature<SkyRenderFeature>();
+    Rendering::SkySettings settings = sky.GetSettings();
+    settings.aerosol.OpticalDepth550 = Rendering::SkyAerosol::kHazyOpticalDepth;
+    sky.SetSettings(settings, Rendering::SkySunState{});
+    const DeclaredFrame hazy = DeclareFrame(f);
+    f.Down();
+    for (const auto& [name, lut] : {std::pair{"transmittance", &DeclaredFrame::Transmittance},
+                                    std::pair{"multiscatter", &DeclaredFrame::Multiscatter}})
+    {
+        SCOPED_TRACE(name);
+        ASSERT_TRUE((first.*lut).Baked && (hazy.*lut).Baked) << "the LUT was not stale; the check is void";
+        EXPECT_EQ((first.*lut).Layout, RenderGraph::RGImageLayout::Undefined) << "no pass has written the LUT";
+        EXPECT_EQ((hazy.*lut).Layout, RenderGraph::RGImageLayout::ShaderReadOnly) << "the graph may discard the old LUT";
+    }
+}
+
+// The image-based lighting reads the transmittance LUT. In a pipeline without the sky's node no pass writes it, so the
+// graph must not claim a layout for it.
+TEST(RenderPipelineDeclareTests, TheLightingBakeTakesAnUnbakedTransmittanceLutAsUndefined)
+{
+    SkyBackdropFixture f;
+    if (!f.Up(Components::HeightFogColorMode::SkyHorizon))
+        GTEST_SKIP() << "No Vulkan device available";
+    RenderPipelineBlueprint blueprint;
+    blueprint.pipelineName = "LightingWithoutSkyNode";
+    blueprint.passes.push_back(Step(ShippedPass(ShippedPipeline(), "IBLGen")));
+    blueprint.passes.back().perView = false;
+    RenderPipelineInstance instance(*f.Rs, f.Registry);
+    instance.SetBlueprint(std::move(blueprint));
+    RenderGraph::RGResourcePool persistent(f.Device);
+    RenderGraph::RGTransientPool transient(f.Device);
+    RenderGraph::RGUploadRing ring(f.Device, 2, 262144);
+    RenderGraph::RGFrame frame(f.Device, &persistent, &transient, &ring);
+    frame.BeginFrame(0);
+    instance.Declare(frame, {}, {});
+    const auto& renderer = f.Rs->GetFeature<SkyRenderFeature>()->GetRenderer();
+    const ImportedLut transmittance = FindImportedLut(frame, renderer.GetTransmittanceLutTexture());
+    frame.Execute();
+    f.Down();
+    ASSERT_TRUE(transmittance.Layout.has_value()) << "the bake does not import the LUT; the check is void";
+    ASSERT_FALSE(transmittance.Baked) << "a pass bakes the LUT; the check is void";
+    EXPECT_EQ(*transmittance.Layout, RenderGraph::RGImageLayout::Undefined)
+        << "the graph takes the LUT to be in a layout that no pass gave it";
+}
+
+// An HDRI sky's texture holds its image, so the graph keeps the content. With a fixed fog color no horizon mean reads
+// the texture first, and the sky's own draw imports it.
+TEST(RenderPipelineDeclareTests, AnHdriSkyKeepsTheContentOfItsTexture)
+{
+    SkyBackdropFixture f;
+    if (!f.Up(Components::HeightFogColorMode::FixedColor))
+        GTEST_SKIP() << "No Vulkan device available";
+    auto& sky = f.Rs->EnsureFeature<SkyRenderFeature>();
+    Rendering::SkySettings settings = sky.GetSettings();
+    settings.environmentTexture = f.Rs->Textures().GetDefaultBlackTexture();
+    sky.SetSettings(settings, Rendering::SkySunState{});
+    const DeclaredFrame r = DeclareFrame(f);
+    f.Down();
+    ASSERT_TRUE(r.BackdropLayout.has_value()) << "the frame does not import the HDRI";
+    EXPECT_EQ(*r.BackdropLayout, RenderGraph::RGImageLayout::ShaderReadOnly) << "the graph may discard the HDRI";
+}
+
+// The split-sum BRDF LUT gets its seed from an upload on the graphics queue that nothing waits for. The bake that
+// overwrites the seed runs on the same queue, also next to a compute pass that asks for the compute queue.
+TEST(RenderPipelineDeclareTests, TheBrdfLutBakesOnTheQueueThatUploadsItsSeed)
+{
+    SkyBackdropFixture f;
+    if (!f.Up(Components::HeightFogColorMode::SkyHorizon))
+        GTEST_SKIP() << "No Vulkan device available";
+    // Without a sky the IBL node declares the bake alone, so the neighbor is scheduled next to it.
+    f.Rs->EnsureFeature<SkyRenderFeature>().ClearActiveSettings();
+    RenderPipelineBlueprint blueprint;
+    blueprint.pipelineName = "BrdfLutBake";
+    blueprint.passes.push_back(Step(ShippedPass(ShippedPipeline(), "IBLGen")));
+    blueprint.passes.back().perView = false;
+    RenderPipelineInstance instance(*f.Rs, f.Registry);
+    instance.SetBlueprint(std::move(blueprint));
+
+    RenderGraph::RGResourcePool persistent(f.Device);
+    RenderGraph::RGTransientPool transient(f.Device);
+    RenderGraph::RGUploadRing ring(f.Device, 2, 262144);
+    RenderGraph::RGFrame frame(f.Device, &persistent, &transient, &ring);
+    frame.SetPhysicalQueueMap(RenderGraph::RGFrame::kIdentityQueueMap);
+    frame.BeginFrame(0);
+    instance.Declare(frame, {}, {});
+    const auto writeScratch = [&frame](RenderGraph::RGPassBuilder& p, const char* name)
+    {
+        BufferDesc desc{};
+        desc.size = 64;
+        desc.usage = static_cast<uint32_t>(BufferUsage::Storage);
+        p.Write(frame.CreateBuffer(name, desc), RenderGraph::RGBufferWrite::Storage);
+        p.PreventCulling();
+    };
+    const auto recordNothing = [](RenderGraph::RGContext&) {};
+    const RenderGraph::RGPass neighbor = frame.AddComputePass(
+        "Test.AsyncNeighbor", PassPhase::kEarlySetup,
+        [&](RenderGraph::RGPassBuilder& p)
+        {
+            writeScratch(p, "Test.AsyncNeighbor");
+            p.RequestAsyncCompute();
+        },
+        recordNothing);
+    // Graphics work beside the compute run: without it the graph keeps no run on the compute queue.
+    frame.AddPass("Test.GraphicsWork", PassPhase::kEarlySetup, [&](RenderGraph::RGPassBuilder& p)
+                  { writeScratch(p, "Test.GraphicsWork"); }, recordNothing);
+    frame.Execute();
+    f.Device->WaitForIdle();
+
+    const RenderGraph::RGGraph& g = frame.Graph();
+    const std::vector<RenderGraph::RGPassId>& order = g.ScheduledOrder();
+    const auto bake = std::find_if(order.begin(), order.end(), [&g](RenderGraph::RGPassId pass)
+                                   { return std::string_view(g.PassName(pass)) == "IBLGen.BrdfLut"; });
+    ASSERT_NE(bake, order.end()) << "the first frame declared no bake; the check is void";
+    ASSERT_TRUE(bake + 1 != order.end() && *(bake + 1) == neighbor.Id) << "the neighbor is not next to the bake";
+    ASSERT_EQ(g.PassExecutionQueue(neighbor.Id), RenderGraph::RGQueue::Compute) << "nothing runs on the compute queue";
+    EXPECT_EQ(g.PassQueue(*bake), RenderGraph::RGQueue::Graphics) << "a neighbor can move the bake";
+    EXPECT_EQ(g.PassExecutionQueue(*bake), RenderGraph::RGQueue::Graphics)
+        << "no semaphore orders a compute bake after the graphics upload";
+    f.Down();
+}
+
 // At night the stars draw in their own pass, into scene colour. The pass reads the view's exposure
 // compensation state, which it undoes. The frame records and runs under the validation layer with no
 // error.
@@ -456,17 +704,19 @@ struct IblBakeFrames
     SkyBackdropFixture& F;
     ImageBasedLightingFeature& Ibl;
     IrradianceReadbackFeature* Readback = nullptr;
-    SkyEnvironmentSource Source;
+    SkyEnvironmentSource& Source;
     RenderPipelineInstance Instance;
     RenderGraph::RGResourcePool Persistent;
     RenderGraph::RGTransientPool Transient;
     RenderGraph::RGUploadRing Ring;
     RenderGraph::RGFrame Frame;
     uint64_t FrameIndex = 0;
+    // Meters: the height of the cubes' eye as the passes of the last frame found it, after that frame's publish.
+    float CubesEyeAltitudeInFrame = 0.0f;
 
     explicit IblBakeFrames(SkyBackdropFixture& f)
-        : F(f), Ibl(f.Rs->EnsureFeature<ImageBasedLightingFeature>()), Source(*f.Rs), Instance(*f.Rs, f.Registry),
-          Persistent(f.Device), Transient(f.Device), Ring(f.Device, 2, 262144),
+        : F(f), Ibl(f.Rs->EnsureFeature<ImageBasedLightingFeature>()), Source(InstallSource(f, Ibl)),
+          Instance(*f.Rs, f.Registry), Persistent(f.Device), Transient(f.Device), Ring(f.Device, 2, 262144),
           Frame(f.Device, &Persistent, &Transient, &Ring)
     {
         if (!Ibl.IsInitialized())
@@ -475,7 +725,16 @@ struct IblBakeFrames
         Instance.SetBlueprint(f.Blueprint());
     }
 
-    // One frame, after the animation clock moves by `seconds` (one frame at 60 a second by default).
+    // The feature owns the source, as IBLGenNode leaves it: BuildWorldBatchKeys publishes the bakes of that source.
+    static SkyEnvironmentSource& InstallSource(SkyBackdropFixture& f, ImageBasedLightingFeature& ibl)
+    {
+        auto source = std::make_unique<SkyEnvironmentSource>(*f.Rs);
+        SkyEnvironmentSource& installed = *source;
+        ibl.SetEnvironmentSource(std::move(source));
+        return installed;
+    }
+
+    // One frame, after the real clock moves by `seconds` (one frame at 60 a second by default). No world advances here.
     void Step(float seconds = 1.0f / 60.0f)
     {
         Time::Detail::SetFrameDeltaTime(seconds);
@@ -494,6 +753,7 @@ struct IblBakeFrames
                                                                                         TextureUsage::ShaderResource)));
         F.Rs->BeginWorldDrawFrame();
         F.Rs->BuildWorldBatchKeys();
+        CubesEyeAltitudeInFrame = Ibl.GetSkyBakeEyeAltitude();
         const std::vector<ViewTargetsRG> targets = {ViewTargetsRG{F.View, color, depth, {}}};
         const std::vector<Rendering::ViewDesc> views(F.Rs->Views().GetViews().begin(),
                                                      F.Rs->Views().GetViews().end());
@@ -596,7 +856,7 @@ struct SkyWindow
         Instance.SetBlueprint(f.Blueprint());
     }
 
-    void Declare(SkyBackdropFixture& f, uint64_t frameIndex)
+    void Declare(SkyBackdropFixture& f, uint64_t frameIndex, bool drawsTheView = true)
     {
         Frame.BeginFrame(frameIndex);
         Color = Frame.ImportPersistentTexture(
@@ -610,7 +870,10 @@ struct SkyWindow
         const std::vector<ViewTargetsRG> targets = {ViewTargetsRG{f.View, Color, depth, {}}};
         const std::vector<Rendering::ViewDesc> views(f.Rs->Views().GetViews().begin(),
                                                      f.Rs->Views().GetViews().end());
-        Instance.Declare(Frame, targets, views);
+        if (drawsTheView)
+            Instance.Declare(Frame, targets, views);
+        else
+            Instance.Declare(Frame, {}, {});
     }
 
     // The physical surface sky-view LUT this frame imports, or an invalid handle.
@@ -706,6 +969,50 @@ TEST(RenderPipelineDeclareTests, EveryFrameThatWritesTheSurfaceSkyViewLutLeavesI
     f.Down();
 }
 
+// Every later import takes a computed atmosphere LUT to be in ShaderReadOnly. A frame that writes one and samples it in
+// no later pass has to leave it there too: here one LUT is stale, all that is made from it is current, and no view draws.
+TEST(RenderPipelineDeclareTests, AFrameThatOnlyWritesAnAtmosphereLutLeavesItReadOnly)
+{
+    SkyBackdropFixture f;
+    if (!f.Up(Components::HeightFogColorMode::SkyHorizon))
+        GTEST_SKIP() << "No Vulkan device available";
+    auto& sky = f.Rs->EnsureFeature<SkyRenderFeature>();
+    Rendering::SkyRenderer& renderer = sky.GetRenderer();
+    const Rendering::SkySettings settings = sky.GetSettings();
+    SkyWindow window(f);
+    uint64_t frameIndex = 0;
+    window.Declare(f, frameIndex++);
+    window.Execute(f);
+    const auto lutsAreCurrent = [&]
+    {
+        return renderer.IsTransmittanceCurrentFor(settings.planet, settings.aerosol) &&
+               renderer.IsMultiscatterCurrentFor(sky.GetScatteringDigest());
+    };
+    const auto expectWrittenAndReadOnly = [&](const char* lut, TextureHandle texture)
+    {
+        SCOPED_TRACE(lut);
+        ASSERT_FALSE(lutsAreCurrent()) << "no LUT is stale; the check is void";
+        window.Declare(f, frameIndex++, /*drawsTheView=*/false);
+        const ImportedLut imported = FindImportedLut(window.Frame, texture);
+        ASSERT_TRUE(imported.Baked) << "the frame does not write the stale LUT";
+        ASSERT_FALSE(imported.Sampled) << "a pass samples the LUT, which leaves it read-only; the check is void";
+        window.Execute(f);
+        EXPECT_EQ(window.Frame.Graph().FinalLayout(window.Frame.FindTexture(lut).Id),
+                  RenderGraph::RGImageLayout::ShaderReadOnly)
+            << "the LUT stays in the layout that its pass wrote in, and the next import claims ShaderReadOnly";
+        ASSERT_TRUE(lutsAreCurrent()) << "the bake did not run";
+    };
+    ASSERT_TRUE(lutsAreCurrent()) << "the first frame did not bake the LUTs";
+
+    Rendering::SkyAerosol otherAerosol = settings.aerosol;
+    otherAerosol.OpticalDepth550 += 0.1f;
+    renderer.MarkTransmittanceComputed(settings.planet, otherAerosol);
+    expectWrittenAndReadOnly("Sky_Transmittance_LUT", renderer.GetTransmittanceLutTexture());
+    renderer.MarkMultiscatterComputed(sky.GetScatteringDigest() + 1u);
+    expectWrittenAndReadOnly("Sky_Multiscatter_LUT", renderer.GetMultiscatterLutTexture());
+    f.Down();
+}
+
 // The lighting bakes at the bake height of the ground under the camera, and that height walks to the ground on the
 // clock: a ground four steps (64 m) away moves the surface LUT in moves of at most kSkyLightingBakeMaxStepMeters,
 // each after the cubes baked the last one, to the ground's step. A ground that moves inside the reach of its height
@@ -730,15 +1037,16 @@ TEST(RenderPipelineDeclareTests, ABakeHeightChangeWalksTheSurfaceSkyViewLutAfter
     std::vector<float> lutHeights{kHeight};
     for (uint32_t frame = 0; frame < kMaxFrames; ++frame)
     {
-        // The cubes as the frame finds them: the walk reads them before this frame's bake.
-        const float cubesBefore = frames.Ibl.GetSkyBakeEyeAltitude();
-        frames.Step();
+        // At 60 frames a second, the wait between two moves and a bake of the cubes both take 8 frames, so a walk that
+        // does not wait for the cubes would pass.
+        frames.Step(1.0f / 30.0f);
         const float lut = sky.GetRenderer().LightingBakeEyeAltitude();
         if (lut == lutHeights.back())
             continue;
         EXPECT_LE(std::fabs(lut - lutHeights.back()), Rendering::kSkyLightingBakeMaxStepMeters)
             << "the surface LUT moved by more than a step";
-        EXPECT_FLOAT_EQ(cubesBefore, lutHeights.back()) << "the surface LUT moved before the cubes baked its last height";
+        EXPECT_FLOAT_EQ(frames.CubesEyeAltitudeInFrame, lutHeights.back())
+            << "the surface LUT moved before the cubes baked its last height";
         lutHeights.push_back(lut);
     }
     EXPECT_GE(lutHeights.size(), 4u) << "64 m took fewer than three moves";
@@ -779,9 +1087,13 @@ TEST(RenderPipelineDeclareTests, WhileTheCubesRebakeIsThrottledThePublishedBakeH
     EXPECT_FLOAT_EQ(frames.Ibl.GetSkyBakeEyeAltitude(), 0.0f)
         << "the published bake height moved before the cubes rebaked";
 
-    ASSERT_TRUE(frames.Settle()) << "the rebake at the ground's bake height did not settle";
+    // The height walks on in the frame that publishes the cubes, so the lighting does not settle during the walk.
+    const uint64_t bakesBefore = frames.Ibl.GetBakeCount();
+    for (uint32_t i = 0; i < IblBakeFrames::kMaxSettleFrames && frames.Ibl.GetBakeCount() == bakesBefore; ++i)
+        frames.Step();
+    ASSERT_EQ(frames.Ibl.GetBakeCount(), bakesBefore + 1u) << "the rebake at the new bake height did not land";
     EXPECT_FLOAT_EQ(frames.Ibl.GetSkyBakeEyeAltitude(), lutAltitude)
-        << "the cubes baked at the ground's bake height publish another height";
+        << "the cubes baked at the new bake height publish another height";
     f.Down();
 }
 
@@ -890,8 +1202,11 @@ TEST(RenderPipelineDeclareTests, CubesBakedFromASkyViewLutThatDidNotRecordBakeAg
     frames.Step();
     pipeline = shipped;
     ASSERT_EQ(camera.ComputedDigest(), stillLut) << "the LUT recorded without its pipeline; the check is void";
+    // The spread bake captured its faces in that frame. It publishes in the frame after its last step.
+    for (uint32_t i = 1; i <= SkyEnvironmentSource::kSpreadBakeFrames; ++i)
+        frames.Step();
     ASSERT_EQ(frames.Ibl.GetBakeCount(), bakesBefore + 1u)
-        << "the cubes did not bake in the frame the LUT did not record; the check is void";
+        << "the bake that began in the frame the LUT did not record did not land; the check is void";
 
     bool rebaked = false;
     for (uint32_t i = 0; i < IblBakeFrames::kMaxSettleFrames && !(rebaked && frames.Settled()); ++i)
@@ -1068,7 +1383,8 @@ SkyLightTableRun RunSkyLightTable(SkyBackdropFixture& f, bool spherical, bool he
         instance.Declare(frame, targets, views);
         run.LastScale = source.SkyLightScale();
         run.LastWorldKeywords = Rendering::ComposeWorldPassViewKeywords(
-            kWorldPass, Nodes::ReadWorldPassViewState(*f.Rs, views.front(), kWorldPass, false));
+            kWorldPass, Nodes::ReadWorldPassViewState(*f.Rs, views.front(), kWorldPass,
+                                                      {.HeightFogParams = false, .Gtao = false}));
         if (i == 0)
             run.FirstWorldKeywords = run.LastWorldKeywords;
         const bool scaled = run.LastScale.PlanetRadius > 0.0f;
@@ -1089,7 +1405,7 @@ SkyLightTableRun RunSkyLightTable(SkyBackdropFixture& f, bool spherical, bool he
 // The sky irradiance table depends on the atmosphere alone: on a sphere and on a flat planet by height, 100 frames
 // dispatch it once and the scale waits for its reading. Then a flat world pass draws with SkyLightFlatHeight and a
 // sphere's never does; a sphere's view takes its variant by the view rule (SkyLightViewRuleTests).
-TEST(RenderPipelineDeclareTests, EveryAtmospherePlanetComputesTheSkyIrradianceTableOnceFlatOrSpherical)
+TEST(RenderPipelineDeclareTests, SpheresAndHeightCorrectedFlatPlanetsComputeTheSkyIrradianceTableOnce)
 {
     constexpr uint32_t kFrames = 100u;
     for (const bool spherical : {true, false})
@@ -1100,6 +1416,8 @@ TEST(RenderPipelineDeclareTests, EveryAtmospherePlanetComputesTheSkyIrradianceTa
         const SkyLightTableRun run = RunSkyLightTable(f, spherical, !spherical, kFrames);
         const char* planet = spherical ? "spherical" : "flat";
         EXPECT_EQ(run.Dispatches, 1u) << planet;
+        const auto& renderer = f.Rs->EnsureFeature<SkyRenderFeature>().GetRenderer();
+        EXPECT_TRUE(SkyRendererTestAccess::HasTableReadback(renderer)) << planet;
         EXPECT_GT(run.FirstScaledFrame, 0) << planet << ": the scale must wait for the table's reading";
         EXPECT_FALSE(run.ScaleWentOff) << planet;
         EXPECT_EQ(run.LastScale.Flat, !spherical) << planet;
@@ -1114,16 +1432,17 @@ TEST(RenderPipelineDeclareTests, EveryAtmospherePlanetComputesTheSkyIrradianceTa
     }
 }
 
-// A flat planet without the height correction (the default) gives its environment block no table on any frame,
-// and its world pass draws without a sky light keyword, so its lit variants compile no height correction. The
-// table still bakes once.
+// A flat planet without height correction reads the cubes directly and needs no table readback.
 TEST(RenderPipelineDeclareTests, AFlatPlanetWithoutTheHeightCorrectionReadsTheCubesAsTheyBaked)
 {
     SkyBackdropFixture f;
     if (!f.Up(Components::HeightFogColorMode::SkyHorizon))
         GTEST_SKIP() << "No Vulkan device available";
     const SkyLightTableRun run = RunSkyLightTable(f, false, false, 100u);
-    EXPECT_EQ(run.Dispatches, 1u);
+    EXPECT_EQ(run.Dispatches, 0u);
+    const auto& renderer = f.Rs->EnsureFeature<SkyRenderFeature>().GetRenderer();
+    EXPECT_FALSE(SkyRendererTestAccess::HasTableReadback(renderer));
+    EXPECT_EQ(renderer.LandedSkyIrradianceTable(), nullptr);
     EXPECT_EQ(run.FirstScaledFrame, -1) << "a frame gave the flat planet's block a table";
     EXPECT_EQ(run.LastScale.PlanetRadius, 0.0f);
     EXPECT_FALSE(HasKeyword(run.LastWorldKeywords, MaterialKeyword::SkyLightSphere));
@@ -1167,7 +1486,7 @@ BufferHandle SkyHorizonMeanOf(const RenderGraph::RGFrame& frame)
 // The sky horizon ring mean computes once when the backdrop changes (physical sky or HDRI),
 // skips on steady frames and when no view uses Sky Horizon fog, holds the computed mean in the
 // first frame's fog block, and patches HeightFogParams bytes 244..255 while preserving bytes
-// 0..243 and 256..367 with a UniformRead edge on consumers.
+// 0..243 and 256..383 with a UniformRead edge on consumers.
 TEST(RenderPipelineDeclareTests, SkyHorizonMeanComputesOncePerSkyChangeAndPatchesHeightFogParams)
 {
     SkyBackdropFixture f;
@@ -1175,7 +1494,7 @@ TEST(RenderPipelineDeclareTests, SkyHorizonMeanComputesOncePerSkyChangeAndPatche
         GTEST_SKIP() << "No Vulkan device available";
     auto& sky = f.Rs->EnsureFeature<SkyRenderFeature>();
 
-    // Non-zero render origin sector populates noiseOriginCell/Fraction in bytes 256..367 so the
+    // Non-zero render origin sector populates noiseOriginCell/Fraction in bytes 256..351 so the
     // readback check proves both disjoint uploaded slices survive the per-view copy intact.
     f.PlaceEyeAt(Mathematics::Vector3(5000.0f, 3.0f, 3000.0f));
     SkyWindow window(f);
@@ -1191,7 +1510,7 @@ TEST(RenderPipelineDeclareTests, SkyHorizonMeanComputesOncePerSkyChangeAndPatche
     ASSERT_FLOAT_EQ(expectedUploaded.skyHorizonMeanG, 0.0f);
     ASSERT_FLOAT_EQ(expectedUploaded.skyHorizonMeanB, 0.0f);
     ASSERT_TRUE(expectedUploaded.noiseOriginCell[0][0] != 0.0f || expectedUploaded.noiseOriginFraction[0][0] != 0.0f)
-        << "tail bytes 256..367 must carry non-zero render-origin state for the copy check";
+        << "tail bytes 256..383 must carry non-zero render-origin state for the copy check";
 
     window.Declare(f, frameIndex++);
     bool skyReadsPatchedFogUniform = false;
@@ -1237,7 +1556,7 @@ TEST(RenderPipelineDeclareTests, SkyHorizonMeanComputesOncePerSkyChangeAndPatche
     constexpr size_t kMeanBytes = 3u * sizeof(float);
     constexpr size_t kTailOffset = kMeanOffset + kMeanBytes;
     constexpr size_t kTailBytes = sizeof(HeightFogParamsUBO) - kTailOffset;
-    static_assert(kMeanOffset == 244u && kTailOffset == 256u && kTailBytes == 112u);
+    static_assert(kMeanOffset == 244u && kTailOffset == 256u && kTailBytes == 128u);
 
     HeightFogParamsUBO patchedUbo{};
     std::memcpy(&patchedUbo, patchedBytes.data(), sizeof(HeightFogParamsUBO));
@@ -1249,7 +1568,7 @@ TEST(RenderPipelineDeclareTests, SkyHorizonMeanComputesOncePerSkyChangeAndPatche
     EXPECT_EQ(std::memcmp(patchedBytes.data() + kMeanOffset, &gpuMean, kMeanBytes), 0)
         << "bytes 244..255 of published HeightFogParams must equal Sky_Horizon_Mean";
     EXPECT_EQ(std::memcmp(patchedBytes.data() + kTailOffset, expectedBytes.data() + kTailOffset, kTailBytes), 0)
-        << "bytes 256..367 of published HeightFogParams must equal the uploaded UBO";
+        << "bytes 256..383 of published HeightFogParams must equal the uploaded UBO";
 
     // Frame 2: steady sky skips horizon mean compute.
     window.Declare(f, frameIndex++);
@@ -1375,6 +1694,132 @@ struct MirrorMeanReaderNode final : IRenderPipelineNode
 };
 Rendering::ViewId MirrorMeanReaderNode::s_Mirror = 0;
 } // namespace
+
+// A changed atmosphere must hide both an unread dispatch and a landed table when the next reader arrives.
+TEST(RenderPipelineDeclareTests, TheFirstSkyLightReaderWaitsForTheCurrentAtmosphere)
+{
+    SkyBackdropFixture f;
+    if (!f.Up(Components::HeightFogColorMode::SkyHorizon))
+        GTEST_SKIP() << "No Vulkan device available";
+    auto& sky = f.Rs->EnsureFeature<SkyRenderFeature>();
+    const auto& renderer = sky.GetRenderer();
+    SkyEnvironmentSource source(*f.Rs);
+    auto settings = SkyWithSunAt(0.0f, 1.0f, 0.2f);
+    SkyWindow window(f);
+    uint64_t frame = 0;
+    sky.SetSettings(settings, Rendering::SkySunState{});
+    window.Declare(f, frame++);
+    window.Execute(f);
+    EXPECT_EQ(SkyRendererTestAccess::TableDispatchCount(renderer), 0u);
+
+    settings.iblHeightCorrection = true;
+    sky.SetSettings(settings, Rendering::SkySunState{});
+    window.Declare(f, frame++);
+    EXPECT_EQ(source.SkyLightScale().PlanetRadius, 0.0f);
+    EXPECT_LT(PassEndingWith(window.Frame, ".Sky.SkyIrradianceTable"), window.Frame.Graph().PassCount());
+    EXPECT_EQ(PassEndingWith(window.Frame, ".Sky.MultiscatterLUT"), window.Frame.Graph().PassCount());
+    window.Execute(f);
+    EXPECT_EQ(SkyRendererTestAccess::TableDispatchCount(renderer), 1u);
+
+    // The first switch leaves the dispatch waiting for its poll. The second leaves a landed table.
+    for (const bool spherical : {false, true})
+    {
+        SCOPED_TRACE(spherical);
+        const uint32_t dispatches = SkyRendererTestAccess::TableDispatchCount(renderer);
+        settings.iblHeightCorrection = false;
+        if (spherical)
+            settings.planet.AtmosphereHeight *= 0.9f;
+        else
+            settings.groundAlbedo.g = 0.65f;
+        sky.SetSettings(settings, Rendering::SkySunState{});
+        window.Declare(f, frame++);
+        const auto count = window.Frame.Graph().PassCount();
+        EXPECT_LT(PassEndingWith(window.Frame, ".Sky.MultiscatterLUT"), count);
+        EXPECT_EQ(PassEndingWith(window.Frame, ".Sky.SkyIrradianceTable"), count);
+        window.Execute(f);
+        EXPECT_EQ(SkyRendererTestAccess::TableDispatchCount(renderer), dispatches);
+
+        settings.planet.Spherical = spherical;
+        settings.iblHeightCorrection = !spherical;
+        sky.SetSettings(settings, Rendering::SkySunState{});
+        EXPECT_EQ(source.SkyLightScale().PlanetRadius, 0.0f);
+        window.Declare(f, frame++);
+        EXPECT_EQ(source.SkyLightScale().PlanetRadius, 0.0f);
+        EXPECT_LT(PassEndingWith(window.Frame, ".Sky.SkyIrradianceTable"), window.Frame.Graph().PassCount());
+        window.Execute(f);
+        EXPECT_EQ(SkyRendererTestAccess::TableDispatchCount(renderer), dispatches + 1u);
+        for (uint32_t i = 0; i < 8u && !renderer.LandedSkyIrradianceTable(); ++i)
+        {
+            window.Declare(f, frame++);
+            window.Execute(f);
+        }
+        ASSERT_GT(source.SkyLightScale().PlanetRadius, 0.0f);
+        EXPECT_EQ(source.SkyLightScale().Flat, !spherical);
+        EXPECT_EQ(SkyRendererTestAccess::TableDispatchCount(renderer), dispatches + 1u);
+    }
+
+    // The spherical view queries its ground before declaration. An idle frame can receive the new reading.
+    for (const bool pending : {false, true})
+    {
+        SCOPED_TRACE(pending);
+        if (pending)
+        {
+            settings.groundAlbedo.r = 0.55f;
+            sky.SetSettings(settings, Rendering::SkySunState{});
+            EXPECT_EQ(source.SkyLightScale().PlanetRadius, 0.0f);
+            window.Declare(f, frame++);
+            window.Execute(f);
+        }
+        settings.planet.Spherical = false;
+        sky.SetSettings(settings, Rendering::SkySunState{});
+        window.Declare(f, frame++);
+        window.Execute(f);
+        settings.planet.Spherical = true;
+        sky.SetSettings(settings, Rendering::SkySunState{});
+        EXPECT_GT(source.SkyLightScale().PlanetRadius, 0.0f);
+    }
+    f.Down();
+}
+
+// The multiscatter and irradiance tables cover all sun angles. The sky view follows the actual lights.
+TEST(RenderPipelineDeclareTests, MovingSkyLightsReuseBothAtmosphereTablesUntilTheGroundOrAirChanges)
+{
+    SkyBackdropFixture f;
+    if (!f.Up(Components::HeightFogColorMode::SkyHorizon))
+        GTEST_SKIP() << "No Vulkan device available";
+    auto& sky = f.Rs->EnsureFeature<SkyRenderFeature>();
+    auto settings = SkyWithSunAt(0.0f, 1.0f, 0.2f);
+    settings.iblHeightCorrection = true;
+    SkyWindow window(f);
+    uint64_t frame = 0;
+    auto check = [&](bool tables, bool view) {
+        SCOPED_TRACE(frame);
+        sky.SetSettings(settings, Rendering::SkySunState{});
+        window.Declare(f, frame++);
+        const auto count = window.Frame.Graph().PassCount();
+        EXPECT_EQ(PassEndingWith(window.Frame, ".Sky.MultiscatterLUT") < count, tables);
+        EXPECT_EQ(PassEndingWith(window.Frame, ".Sky.SkyIrradianceTable") < count, tables);
+        EXPECT_EQ(PassEndingWith(window.Frame, ".Sky.SkyViewLUT") < count, view);
+        window.Execute(f);
+    };
+    check(true, true);
+    check(false, false);
+    settings.scatteringSunDir = Mathematics::Vector3(1.0f, 0.0f, 0.0f);
+    settings.sunSourceIntensity *= 0.5f;
+    check(false, true);
+    settings.showMoonDisk = true;
+    settings.moonDirWS = Mathematics::Vector3(0.0f, 1.0f, 0.0f);
+    settings.moonIntensity = 0.1f;
+    check(false, true);
+    settings.groundBrightness += 0.1f;
+    check(false, true);
+    settings.groundAlbedo.r = 0.44f;
+    check(true, true);
+    settings.planet.AtmosphereHeight *= 0.9f;
+    check(true, true);
+    check(false, false);
+    f.Down();
+}
 
 // A window's pool drops the mean after the pool's age limit without an import. When Sky Horizon fog
 // returns under the same sky, the sky node writes the mean again, and the fog block holds it.
@@ -1639,5 +2084,109 @@ TEST(RenderPipelineDeclareTests, ASkyHorizonMeanFromASkyViewLutThatDidNotRecordI
     EXPECT_FALSE(DeclaresHorizonMeanWriter(window.Frame))
         << "a still sky over a LUT that records computes the mean again";
     window.Execute(f);
+    f.Down();
+}
+
+// Publishing a non-default aerosol (Hazy) must propagate through SkyRenderFeature, every SkyRenderNode
+// pass upload (transmittance, multiscatter, sky-view LUT, sky draw), and SkyEnvironmentSource's IBL
+// capture upload and digest so the sky dome and its lighting never disagree.
+TEST(RenderPipelineDeclareTests, NonDefaultAerosolReachesSkyPassesAndEnvironmentBake)
+{
+    SkyBackdropFixture f;
+    if (!f.Up(Components::HeightFogColorMode::SkyHorizon))
+        GTEST_SKIP() << "No Vulkan device available";
+
+    auto& sky = f.Rs->EnsureFeature<SkyRenderFeature>();
+    const SkyRenderer& renderer = sky.GetRenderer();
+    SkySettings settings = SkyWithSunAt(0.0f, 1.0f, 0.2f);
+    settings.iblHeightCorrection = true;
+    settings.aerosol = SkyAerosol::CrispDay();
+    sky.SetSettings(settings, SkySunState{});
+
+    IblBakeFrames frames(f);
+    ASSERT_TRUE(frames.Settle()) << "CrispDay IBL bake did not settle";
+    const uint64_t crispIblDigest = frames.Source.InputDigest();
+    const uint64_t crispBakeCount = frames.Ibl.GetBakeCount();
+
+    AtmosphereParametersGPU expectedCrisp{};
+    SkyRenderer::FillAtmosphere(expectedCrisp, settings.planet, SkyAerosol::CrispDay());
+    AtmosphereParametersGPU expectedHazy{};
+    SkyRenderer::FillAtmosphere(expectedHazy, settings.planet, SkyAerosol::Hazy());
+    ASSERT_NE(expectedHazy.betaMie[1], expectedCrisp.betaMie[1]);
+    ASSERT_NE(expectedHazy.mieAbsorption[1], expectedCrisp.mieAbsorption[1]);
+
+    // Switch the published sky to Hazy and run one frame so every SkyRenderNode pass re-uploads.
+    settings.aerosol = SkyAerosol::Hazy();
+    sky.SetSettings(settings, SkySunState{});
+    EXPECT_NE(frames.Source.InputDigest(), crispIblDigest)
+        << "SkyEnvironmentSource::InputDigest must change when aerosol changes";
+
+    frames.Declare();
+    const auto passCount = frames.Frame.Graph().PassCount();
+    EXPECT_LT(PassEndingWith(frames.Frame, ".Sky.Transmittance"), passCount);
+    EXPECT_LT(PassEndingWith(frames.Frame, ".Sky.MultiscatterLUT"), passCount);
+    EXPECT_LT(PassEndingWith(frames.Frame, ".Sky.SkyIrradianceTable"), passCount);
+    EXPECT_LT(PassEndingWith(frames.Frame, ".Sky.SkyViewLUT"), passCount);
+    const uint32_t slot = renderer.GetFrameSlot(f.Device);
+    frames.Execute();
+
+    auto readUploadBlock = [&](BufferHandle buffer) -> AtmosphereParametersGPU {
+        AtmosphereParametersGPU out{};
+        const auto* mapped = static_cast<const uint8_t*>(f.Device->MapBuffer(buffer));
+        EXPECT_NE(mapped, nullptr);
+        if (mapped)
+        {
+            std::memcpy(&out, mapped, sizeof(out));
+            f.Device->UnmapBuffer(buffer);
+        }
+        return out;
+    };
+
+    auto expectHazyMie = [&](const AtmosphereParametersGPU& actual, const char* caller) {
+        for (int c = 0; c < 3; ++c)
+        {
+            EXPECT_FLOAT_EQ(actual.betaMie[c], expectedHazy.betaMie[c]) << caller << " betaMie[" << c << "]";
+            EXPECT_FLOAT_EQ(actual.mieAbsorption[c], expectedHazy.mieAbsorption[c])
+                << caller << " mieAbsorption[" << c << "]";
+            EXPECT_NE(actual.betaMie[c], expectedCrisp.betaMie[c]) << caller << " betaMie[" << c << "]";
+            EXPECT_NE(actual.mieAbsorption[c], expectedCrisp.mieAbsorption[c])
+                << caller << " mieAbsorption[" << c << "]";
+        }
+    };
+
+    const AtmosphereParametersGPU transAtmo = readUploadBlock(renderer.GetTransmittanceAtmoUBO(slot));
+    const AtmosphereParametersGPU multiscatterAtmo = readUploadBlock(renderer.GetMultiscatterAtmoUBO(slot));
+    const AtmosphereParametersGPU skyViewAtmo = readUploadBlock(renderer.GetSkyViewLutAtmoUBO(slot));
+    const AtmosphereParametersGPU renderAtmo = readUploadBlock(renderer.GetRenderAtmoUBO(slot));
+
+    expectHazyMie(sky.GetScatteringAtmosphere(), "SkyRenderFeature.ScatteringAtmosphere");
+    expectHazyMie(transAtmo, "SkyRenderNode.Transmittance");
+    expectHazyMie(multiscatterAtmo, "SkyRenderNode.Multiscatter");
+    expectHazyMie(skyViewAtmo, "SkyRenderNode.SkyViewLut");
+    expectHazyMie(renderAtmo, "SkyRenderNode.Render");
+    EXPECT_EQ(std::memcmp(&transAtmo, &expectedHazy, sizeof(AtmosphereParametersGPU)), 0)
+        << "Transmittance pass must upload FillAtmosphere(..., Hazy()) verbatim";
+
+    // Settle the IBL bake under Hazy and confirm SkyEnvironmentSource uploads the same atmosphere block.
+    ASSERT_TRUE(frames.Settle()) << "Hazy IBL bake did not settle";
+    EXPECT_GT(frames.Ibl.GetBakeCount(), crispBakeCount)
+        << "SkyEnvironmentSource must rebake when aerosol changes to Hazy";
+
+    frames.Frame.BeginFrame(frames.FrameIndex++);
+    const AtmosphereParametersGPU iblAtmo = SkyEnvironmentSourceTestAccess::CaptureFaceAtmosphere(
+        frames.Source, frames.Frame, f.Device, Mathematics::Vector3(0.0f, 1.0f, 0.0f));
+    expectHazyMie(iblAtmo, "SkyEnvironmentSource.CaptureFace");
+    for (int c = 0; c < 3; ++c)
+    {
+        EXPECT_FLOAT_EQ(iblAtmo.betaMie[c], renderAtmo.betaMie[c]);
+        EXPECT_FLOAT_EQ(iblAtmo.mieAbsorption[c], renderAtmo.mieAbsorption[c]);
+        EXPECT_FLOAT_EQ(iblAtmo.betaRayleigh[c], renderAtmo.betaRayleigh[c]);
+        EXPECT_FLOAT_EQ(iblAtmo.ozoneAbsorption[c], renderAtmo.ozoneAbsorption[c]);
+        EXPECT_FLOAT_EQ(iblAtmo.groundAlbedo[c], renderAtmo.groundAlbedo[c]);
+    }
+    EXPECT_FLOAT_EQ(iblAtmo.mieScaleHeight, renderAtmo.mieScaleHeight);
+    EXPECT_FLOAT_EQ(iblAtmo.planetRadius, renderAtmo.planetRadius);
+    EXPECT_FLOAT_EQ(iblAtmo.atmosphereRadius, renderAtmo.atmosphereRadius);
+
     f.Down();
 }

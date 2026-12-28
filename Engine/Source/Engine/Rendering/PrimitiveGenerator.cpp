@@ -68,21 +68,46 @@ void FinalizePrimitiveMesh(Mesh& mesh)
 
 // --- Well-known GUIDs ---
 
-GUID PrimitiveGenerator::CubeGuid()            { return GUID::Derive(GUID::Null(), "engine/primitive/cube"); }
-GUID PrimitiveGenerator::SphereGuid()          { return GUID::Derive(GUID::Null(), "engine/primitive/sphere"); }
-GUID PrimitiveGenerator::CapsuleGuid()         { return GUID::Derive(GUID::Null(), "engine/primitive/capsule"); }
-GUID PrimitiveGenerator::PlaneGuid()           { return GUID::Derive(GUID::Null(), "engine/primitive/plane"); }
-// Particle extraction asks for this GUID in every frame: it is derived once.
+// Derived once each: a derivation allocates, and a scan of a scene compares the model of every renderer with them.
+GUID PrimitiveGenerator::CubeGuid()
+{
+    static const GUID kGuid = GUID::Derive(GUID::Null(), "engine/primitive/cube");
+    return kGuid;
+}
+GUID PrimitiveGenerator::SphereGuid()
+{
+    static const GUID kGuid = GUID::Derive(GUID::Null(), "engine/primitive/sphere");
+    return kGuid;
+}
+GUID PrimitiveGenerator::CapsuleGuid()
+{
+    static const GUID kGuid = GUID::Derive(GUID::Null(), "engine/primitive/capsule");
+    return kGuid;
+}
+GUID PrimitiveGenerator::PlaneGuid()
+{
+    static const GUID kGuid = GUID::Derive(GUID::Null(), "engine/primitive/plane");
+    return kGuid;
+}
 GUID PrimitiveGenerator::PlaneSpriteUvGuid()
 {
     static const GUID kGuid = GUID::Derive(GUID::Null(), "engine/primitive/plane_sprite_uv");
     return kGuid;
 }
-GUID PrimitiveGenerator::GroundGuid()          { return GUID::Derive(GUID::Null(), "engine/primitive/ground"); }
-GUID PrimitiveGenerator::DefaultMaterialGuid() { return GUID::Derive(GUID::Null(), "engine/material/default_unlit"); }
+GUID PrimitiveGenerator::GroundGuid()
+{
+    static const GUID kGuid = GUID::Derive(GUID::Null(), "engine/primitive/ground");
+    return kGuid;
+}
+GUID PrimitiveGenerator::DefaultMaterialGuid()
+{
+    static const GUID kGuid = GUID::Derive(GUID::Null(), "engine/material/default_unlit");
+    return kGuid;
+}
 GUID PrimitiveGenerator::ReflectionProbeTestMaterialGuid()
 {
-    return GUID::Derive(GUID::Null(), "engine/material/reflection_probe_test");
+    static const GUID kGuid = GUID::Derive(GUID::Null(), "engine/material/reflection_probe_test");
+    return kGuid;
 }
 
 GUID PrimitiveGenerator::GuidFromName(std::string_view name)

@@ -45,8 +45,10 @@
 #include "Rendering/Core/Device.h"
 #include "Rendering/Geometry/VertexAttributeFlags.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <compare>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -141,6 +143,19 @@ struct MeshGPUBucket
     uint32_t coreStrideBytes = 0;
 };
 
+// Lightweight handle to a registered GPU mesh entry.
+// This is the canonical geometry draw key used for instanced bucketing.
+struct MeshGPUHandleTag {};
+using MeshGPUHandle = StrongHandle<MeshGPUHandleTag>;
+
+/// One registered mesh whose content, mesh row, follow material or pose reach changed
+/// (MeshGPURegistry::ReadChangesSince).
+struct MeshGPUChange
+{
+    GUID AssetGuid;
+    MeshGPUHandle Mesh; ///< Can name an entry that is gone.
+};
+
 // GPU-resident data for a single submesh.
 //
 // Buffers are bucket-owned; consumers fetch the actual BufferHandles via
@@ -160,10 +175,10 @@ struct MeshGPUEntry
     // LOD index ranges. All LODs share the entry's vertex buffer and live in a
     // single contiguous index allocation. lodCount>=1; lodFirstIndex[0] /
     // lodIndexCount[0] mirror firstIndex / indexCount (LOD0).
-    static constexpr uint32_t kMaxEntryLODs = 4;
+    static constexpr uint32_t kMaxEntryLODs = 8;
     uint32_t lodCount = 1;
-    uint32_t lodFirstIndex[kMaxEntryLODs] = {0, 0, 0, 0};
-    uint32_t lodIndexCount[kMaxEntryLODs] = {0, 0, 0, 0};
+    uint32_t lodFirstIndex[kMaxEntryLODs] = {};
+    uint32_t lodIndexCount[kMaxEntryLODs] = {};
 
     // Per-LOD vertex offset RELATIVE to vertexOffset (in vertices). 0 for LOD0
     // and for any generated (index-only) level that shares LOD0's vertex block;
@@ -171,15 +186,29 @@ struct MeshGPUEntry
     // LOD0's in the core VB (Phase C1). The draw resolves absolute vertex as
     // vertexOffset + lodVertexOffset[lod]. Note the space difference from
     // lodFirstIndex, which is ABSOLUTE within the index allocation.
-    uint32_t lodVertexOffset[kMaxEntryLODs] = {0, 0, 0, 0};
+    uint32_t lodVertexOffset[kMaxEntryLODs] = {};
+
+    // The vertex count of LOD0's block: the core stream up to the first own-vertex level, else all of it.
+    uint32_t LevelZeroVertexCount(uint32_t coreStride) const
+    {
+        uint32_t count = coreStride != 0u ? static_cast<uint32_t>(coreSubAlloc.Size / coreStride) : 0u;
+        for (uint32_t lod = 1; lod < lodCount && lod < kMaxEntryLODs; ++lod)
+            if (lodVertexOffset[lod] != 0u)
+                count = std::min(count, lodVertexOffset[lod]);
+        return count;
+    }
 
     // Achieved meshopt relative error per LOD, absolute-LOD indexed (lodError[0]
     // is LOD0 = 0). lodSloppy[k]!=0 marks a sloppy-simplified level whose error
     // is on a different scale. BuildGpuMeshRow derives per-mesh coverage
     // thresholds from these (see MeshLODThresholds.h). Zeroed when LODs carry no
     // error data (legacy / procedural meshes), which falls back to defaults.
-    float   lodError[kMaxEntryLODs]  = {0, 0, 0, 0};
-    uint8_t lodSloppy[kMaxEntryLODs] = {0, 0, 0, 0};
+    float   lodError[kMaxEntryLODs]  = {};
+    uint8_t lodSloppy[kMaxEntryLODs] = {};
+    // Count of the uploaded levels at the end of the chain that only their error starts
+    // (Mesh::ErrorOnlyLODCount). BuildGpuMeshRow writes it to lodFlags bits 10..12; a skinned chain counts its
+    // levels from kPosedFirstErrorOnlyLevel on as well.
+    uint8_t lodErrorOnlyCount = 0;
 
     // Artist-authored switch coverages (Phase C2 direct-coverage path), same
     // index space as row.lodThreshold: lodCoverage[k] governs leaving LOD k.
@@ -188,7 +217,7 @@ struct MeshGPUEntry
     // Copied from Mesh::ExtraLODCoverage only for an honored authored chain (not
     // for a chain dropped to LOD0-only over optional streams), so it never seeds
     // thresholds for LODs the GPU did not upload.
-    float    lodCoverage[kMaxEntryLODs] = {0, 0, 0, 0};
+    float    lodCoverage[kMaxEntryLODs] = {};
     uint32_t lodCoverageCount           = 0;
 
     // True when the uploaded chain is artist-authored (Phase C1, honored — a
@@ -232,6 +261,7 @@ struct MeshGPUEntry
     Memory::RangeAllocator::Allocation joints1SubAlloc{};
     Memory::RangeAllocator::Allocation weights1SubAlloc{};
     std::array<Memory::RangeAllocator::Allocation, 6> extraUvSubAlloc{};
+    // A morphed copy shares this range with its source (RegisterMorphedSubmesh).
     Memory::RangeAllocator::Allocation indexSubAlloc{};
 
     // Per-stream pool selectors into the owning bucket. Optional streams keep
@@ -258,13 +288,26 @@ struct MeshGPUEntry
     // GPUInstance.meshIndex.
     uint32_t gpuMeshIndex = ~0u;
 
+    // How far, in local metres, a skinned part's pose can take it outside its bind sphere: the cull radius adds it
+    // (GPUInstance::normalMatrixCol1.w). Zero for a rigid mesh. Written at model registration and reload; kept across
+    // a re-upload. Read it through PoseReachOf: a morphed copy keeps none of its own.
+    float poseReach = 0.0f;
+    // True once WritePoseReaches has written poseReach. A submesh registered alone has no reach until its model
+    // registers.
+    bool PoseReachWritten = false;
+
     // What a part with no material of its own draws for this submesh: its model's slot material.
     // Null when the model has no material for the submesh, or the mesh is not a model's.
-    // Written only by KeepModelMaterials; kept across a re-upload.
+    // Written only by KeepModelMaterials; kept across a re-upload. Read it through FollowMaterialOf.
     GUID FollowMaterial;
     // True once KeepModelMaterials has written FollowMaterial: a later change can reach parts that
-    // draw this entry, so it raises the reload event.
+    // draw this entry, so it goes into the change log and raises the reload event.
     bool FollowMaterialKept = false;
+    // The entry of the mesh that a morphed copy was made from (RegisterMorphedSubmesh); invalid for every other entry.
+    // The copy is not under its model's key, so KeepModelMaterials writes only the source.
+    MeshGPUHandle MorphSource;
+    // The content hash of that entry when the copy was made. A model that is imported again in place keeps the handle.
+    uint64_t MorphSourceHash = 0;
 
     // FNV-1a hash of the source mesh's geometry (vertices, indices, LODs,
     // optional streams). RegisterSubmesh compares this on a dedup hit to detect
@@ -343,11 +386,6 @@ struct OptionalStreamBinds
 // none is bound unread.
 OptionalStreamBinds CollectOptionalStreamBinds(VertexAttributeFlags drawVertexFlags,
                                                const MeshGPUEntryBindings& bindings);
-
-// Lightweight handle to a registered GPU mesh entry.
-// This is the canonical geometry draw key used for instanced bucketing.
-struct MeshGPUHandleTag {};
-using MeshGPUHandle = StrongHandle<MeshGPUHandleTag>;
 
 // Composite key for deduplication: (asset GUID, submesh index within that asset).
 struct MeshGPUKey
@@ -463,9 +501,9 @@ struct MeshGPUResidencyStats
 // which sibling pool within that stream it is.
 //
 // Fragmentation in these pools has a cost the allocator's own counters are the
-// only witness to: a failed allocation appends a sibling pool at double the
-// capacity, so fragmentation converts into GPU memory growth and into extra
-// pool groups (and therefore extra indirect draws). Reporting
+// only witness to: a failed allocation appends a sibling pool
+// (MeshPoolGrowth.h), so fragmentation converts into GPU memory growth and into
+// extra pool groups (and therefore extra indirect draws). Reporting
 // Stats::Fragmentation and Stats::FreeRanges is what lets that be measured
 // rather than asserted.
 struct MeshGPUPoolStats
@@ -528,12 +566,10 @@ class MeshGPURegistry
         const MeshGPURegistry& m_Registry;
     };
 
-    // THE LOD switch points (descending screen coverage: fraction of half
-    // viewport height the bounding sphere must project to; entries beyond a
-    // mesh's lodCount stay 0 so the coarsest level is the floor). Consumed by
-    // ge_SelectLOD in draw_command_scatter.comp via the GPUMesh row. This is the
-    // single source of truth — per-entity influence is LODGroup.Bias only.
-    static constexpr float kDefaultLODThresholds[4] = {0.5f, 0.2f, 0.08f, 0.0f};
+    // THE LOD switch points (descending fraction of half viewport height the bounding sphere projects to), read by
+    // ge_SelectLOD in draw_command_scatter.comp from the GPUMesh row; per-entity influence is LODGroup.Bias only. A
+    // slot from LOD3 on is 0: the coarsest level is the floor, and a level past LOD3 with no error data never draws.
+    static constexpr float kDefaultLODThresholds[8] = {0.5f, 0.2f, 0.08f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
     // `pendingUploadWindow` sizes the residency ring: how many uploads can be
     // in flight before BeginUpload fails closed. Parameterised rather than
@@ -572,9 +608,11 @@ class MeshGPURegistry
     }
     GPUScene* GetGPUScene() const { return m_GPUScene; }
 
-    // Register all submeshes of a ModelAsset. Returns handles for each submesh.
-    // If the asset (by GUID) is already registered, returns existing handles
-    // without re-uploading. This is the primary entry point.
+    // Register all submeshes of a ModelAsset. Returns one handle per submesh, in
+    // submesh order. A submesh that is already registered, also one registered
+    // alone by RegisterSubmesh, keeps its handle and its upload. Such a submesh gets
+    // its pose reach here. When that changes its reach, the change log names the
+    // submesh and the reload event goes out.
     std::vector<MeshGPUHandle> RegisterModelMeshes(const GUID& assetGuid,
                                                     const ModelAsset& asset);
 
@@ -582,8 +620,9 @@ class MeshGPURegistry
     // Kept with the model's mesh handles and dropped with them or by a reload of the model.
     std::shared_ptr<const ModelMaterialState> FindModelMaterials(const GUID& assetGuid) const;
     // Keeps `state` for the model and writes each of its submesh entries' FollowMaterial.
-    // When an entry's follow material changes, it raises the reload event, so extraction
-    // rebuilds the parts that draw it. Does nothing for a model with no registered meshes.
+    // When an entry's follow material changes, it names the mesh in the change log, so extraction
+    // prepares the parts that draw it again, and it raises the reload event. Does nothing for a
+    // model with no registered meshes.
     void KeepModelMaterials(const GUID& assetGuid, std::shared_ptr<const ModelMaterialState> state);
 
     // Register a single submesh by key. Used internally and for manual registration.
@@ -599,6 +638,17 @@ class MeshGPURegistry
                                   const Mesh& mesh,
                                   bool retainCpuMesh = false);
 
+    // Registers `mesh`, a copy with other vertices of the mesh whose ComputeMeshContentHash is `sourceContentHash`.
+    // While `source` holds that content and draws the same levels, the copy shares its index range and uploads vertices
+    // only; otherwise it uploads its own indices. The last entry that draws a shared range frees it, in any order.
+    // The copy keeps no material and no pose reach of its own: its follow material and its pose reach are the source's
+    // at each read, while `source` is registered. A registered `key` keeps its handle and its mesh row and takes the
+    // new vertices with no reload event: the caller marks the MeshRenderer that draws the copy.
+    MeshGPUHandle RegisterMorphedSubmesh(const MeshGPUKey& key,
+                                         const Mesh& mesh,
+                                         MeshGPUHandle source,
+                                         uint64_t sourceContentHash);
+
     // Unregister one submesh key and release its bucket allocations.
     // Intended for runtime-generated meshes (morph targets, procedural edits)
     // that need to be replaced without unregistering the source model.
@@ -606,6 +656,22 @@ class MeshGPURegistry
 
     // Look up a previously registered entry by handle.
     const MeshGPUEntry* Find(MeshGPUHandle handle) const;
+
+    // What a part with no material of its own draws from `entry`: the entry's follow material, or its source's for a
+    // morphed copy. Null when there is none, or when the source is gone. Lock-free like Find.
+    GUID FollowMaterialOf(const MeshGPUEntry& entry) const
+    {
+        const MeshGPUEntry* owner = entry.MorphSource.IsValid() ? Find(entry.MorphSource) : &entry;
+        return owner ? owner->FollowMaterial : GUID::Null();
+    }
+
+    // The pose reach that the rows of `entry` carry: the entry's own, or its source's for a morphed copy, so that the
+    // copy culls as its source does and takes a reload's new reach. Zero when the source is gone. Lock-free like Find.
+    float PoseReachOf(const MeshGPUEntry& entry) const
+    {
+        const MeshGPUEntry* owner = entry.MorphSource.IsValid() ? Find(entry.MorphSource) : &entry;
+        return owner ? owner->poseReach : 0.0f;
+    }
 
     // Iterate every live entry; used by MeshPoolGroupPlan to derive the
     // per-frame geometry-bind group map. Walks under the table mutex, so it is
@@ -656,6 +722,10 @@ class MeshGPURegistry
     // `mode`: the switch points and the level ranges that the scatter's level scan reads.
     static GPUMesh BuildRow(const MeshGPUEntry& entry, LodSelectionMode mode, const MeshGPURowOverride& derived);
 
+    // The fields that the level scan reads (level count, index counts, switch points, flags, coverage scale) of the
+    // row that an upload of `mesh` gives, with no upload. A chain that the upload cuts short is cut short here too.
+    static GPUMesh BuildSelectionRow(const Mesh& mesh, LodSelectionMode mode);
+
     // Calls `func(derivedGpuMeshIndex, sourceGpuMeshIndex)` for each derived row with a GPUScene row: the readers
     // that build per-geometry data (acceleration structures, the GI scene) key a derived row by its source.
     template <typename Func>
@@ -679,13 +749,34 @@ class MeshGPURegistry
     // because the read already returned.
     const MeshGPUEntry* FindByKey(const MeshGPUKey& key) const;
 
-    // CPU geometry/identity epoch for derived-data caches. Pool residency and
-    // frame progress do not change it; registration, removal and rebuild do.
-    uint64_t GetContentRevision() const
-    {
-        TableScope scope(*this);
-        return m_ContentRevision;
-    }
+    // Registration, removal, rebuild and the first material that a model gives a mesh change the content revision.
+    // Residency and frame progress do not.
+    // A table scope here would trigger the mutation check in parallel draw lookups.
+    // The revision alone never protects a table lookup.
+    uint64_t GetContentRevision() const { return m_ContentRevision.load(std::memory_order_acquire); }
+
+    // The part of the content revision that the mesh row of a handle in use depends on: moves when an entry goes, takes
+    // or loses its GPUScene mesh row, or can no longer be drawn. New vertices in the same row do not move it, and a new
+    // entry does not: nothing holds its handle yet.
+    uint64_t GetMeshRowRevision() const { return m_MeshRowRevision.load(std::memory_order_acquire); }
+
+    /// How many mesh changes the registry has recorded. It moves with each change that SubscribeReload announces and
+    /// names each mesh: one whose content, follow material or pose reach changed, one that is gone, and one that a
+    /// reload adds to its model. Another mesh that registers, or fills an empty entry, is no change: no reader has
+    /// drawn it.
+    uint64_t GetChangeCount() const { return m_ChangeCount.load(std::memory_order_acquire); }
+
+    /// The newest changes that the registry keeps.
+    static constexpr uint64_t kRetainedChanges = 1024u;
+
+    /// Replaces `out` with the changes since `cursor`, oldest first, and moves `cursor` to the newest one. False when
+    /// more changes came than the registry keeps: `out` is empty then, and any mesh can have changed.
+    bool ReadChangesSince(uint64_t& cursor, std::vector<MeshGPUChange>& out) const;
+
+    // Residency epoch: moves whenever an IsFlushResident answer can change (an upload opens or closes, a stamp is
+    // retired, a device rebuild discards the table). GetContentRevision does not see these changes, so a cache of
+    // residency answers keys on both.
+    uint64_t GetResidencyRevision() const { return m_Residency.Revision(); }
 
     // Look up handle by composite key. Returns invalid handle if not found.
     MeshGPUHandle FindHandle(const MeshGPUKey& key) const;
@@ -857,13 +948,18 @@ class MeshGPURegistry
     //
     // Subscribers receive an event whenever a registered asset's GPU
     // geometry stops being the geometry they last saw: the asset is
-    // unregistered/destroyed, or its .glb is hot-reloaded in place. They also
+    // unregistered/destroyed, its .glb is hot-reloaded in place, or a
+    // RegisterSubmesh replaces an entry's content under the same key. They also
     // receive it when an entry's FollowMaterial changes (KeepModelMaterials). In the
-    // unregister case the affected handles become invalid; in the reload
-    // case they stay valid but every buffer range, GPU row and bound behind
-    // them is new. Either way subscribers must drop cached state keyed by
-    // (assetGuid, ...) — a BLAS, the Scene TLAS's per-leaf bounds, a cached
-    // draw submission — and re-derive it from the registry.
+    // unregister case the affected handles become invalid; in the reload and
+    // replace cases they stay valid but every buffer range and bound behind
+    // them is new. A register of equal content, or of content for an empty
+    // entry (a mesh that streams in), sends no event. A morphed copy that takes
+    // new vertices and keeps its mesh row (RegisterMorphedSubmesh) sends none
+    // either: compare its contentHash or GetContentRevision. On an event
+    // subscribers must drop cached state keyed by (assetGuid, ...) — a BLAS, the
+    // Scene TLAS's per-leaf bounds, a cached draw submission — and re-derive it
+    // from the registry.
     //
     // Thread affinity: callbacks fire synchronously on whichever thread
     // triggered the unregister -- an ECS wave worker among them -- and they run
@@ -921,23 +1017,59 @@ class MeshGPURegistry
     // wait-free obligation that puts on them.
     void NotifyUnregister(const GUID& assetGuid);
 
+    // Appends one mesh to the change log.
+    void NoteChange(const GUID& assetGuid, MeshGPUHandle mesh);
+    // NoteChange for a mesh whose follow material or pose reach changed or that is gone, and for each morphed copy of
+    // it: the parts that draw a copy take both from its source.
+    void NoteFollowChange(const GUID& assetGuid, MeshGPUHandle mesh);
+
     // Registers a submesh of `asset` with the content hash its load computed. Hashes the mesh only when the
     // asset holds no hashes for its current meshes.
     MeshGPUHandle RegisterModelSubmesh(const MeshGPUKey& key, const ModelAsset& asset);
 
-    // RegisterSubmesh with `contentHash`, the ComputeMeshContentHash of `mesh`, already known.
+    // Writes the poseReach of each submesh of `asset` (`handles` in submesh order): from the model's figure for a
+    // skinned one, 0 for a rigid one.
+    // Returns the meshes whose reach changed. The caller notes those that a part can have drawn already.
+    std::vector<MeshGPUHandle> WritePoseReaches(const ModelAsset& asset, std::span<const MeshGPUHandle> handles);
+
+    // Moves both revisions: the content changed and a mesh row can have changed with it.
+    void MarkRowsChanged()
+    {
+        ++m_ContentRevision;
+        ++m_MeshRowRevision;
+    }
+
+    // Which replaces in place the registry announces: each one, or only one that costs the mesh its row. The caller of
+    // the second writes the parts that draw the mesh itself.
+    enum class AnnouncedReplaces
+    {
+        Each,
+        LostRow
+    };
+
+    // RegisterSubmesh with `contentHash`, which names the content of `mesh`, already known. `indexSource`, when
+    // valid, holds the same indices (UploadMesh).
     MeshGPUHandle RegisterHashedSubmesh(const MeshGPUKey& key, const Mesh& mesh, uint64_t contentHash,
-                                        bool retainCpuMesh);
+                                        bool retainCpuMesh, AnnouncedReplaces announced,
+                                        MeshGPUHandle indexSource = {});
 
     // Upload a CPU-side Mesh to GPU buffers, creating a MeshGPUEntry.
-    MeshGPUEntry UploadMesh(const Mesh& mesh);
+    // When m_Device is null (CPU-only headless registry), populates vertexFlags,
+    // topology, bounds, and LOD reference metrics without creating GPU buffers
+    // and reports whether the CPU mesh geometry was valid via outCpuGeometryValid.
+    // `indexSource` is an entry whose mesh has the same indices: when its layout and levels match, the new entry
+    // shares its index range and uploads none.
+    MeshGPUEntry UploadMesh(const Mesh& mesh, bool* outCpuGeometryValid = nullptr,
+                            const MeshGPUEntry* indexSource = nullptr);
 
     // Create an empty sibling pool buffer of the given byte size and append it
-    // to a bucket stream. Returns false on failure.
+    // to a bucket stream. Set storageReadable for vertex pools that compute
+    // passes bind as storage buffers. Returns false on failure.
     bool CreateBucketStreamPool(std::vector<MeshGPUStreamPool>& pools,
                                 uint64_t capacityBytes,
                                 uint64_t alignmentBytes,
-                                const char* debugName) const;
+                                const char* debugName,
+                                bool storageReadable) const;
 
     // Log which memory a freshly created pool buffer actually landed in.
     //
@@ -965,8 +1097,24 @@ class MeshGPURegistry
     // Return all of an entry's bucket suballocations to the pools'
     // deferred-free queue, stamped to retire kMaxFramesInFlight after
     // the current frame, and retire the upload stamp those suballocations
-    // belonged to.
+    // belonged to. An index range that another entry draws stays.
     void ReleaseEntryToBucket(MeshGPUEntry& entry);
+
+    // Names one index range over all buckets.
+    struct IndexRangeKey
+    {
+        MeshGPUBucketKey BucketKey = VertexAttributeFlags::None;
+        uint32_t IndexType = 0;
+        uint32_t PoolIndex = 0;
+        uint64_t OffsetBytes = 0;
+
+        auto operator<=>(const IndexRangeKey&) const = default;
+    };
+    static IndexRangeKey IndexRangeOf(const MeshGPUEntry& entry);
+    // Counts one more entry that draws the index range of `source`.
+    void ShareIndexRange(const MeshGPUEntry& source);
+    // Takes `entry` off its index range. True when another entry still draws the range.
+    bool LeaveSharedIndexRange(const MeshGPUEntry& entry);
 
     // One derived row: its source, what its row carries, its holders, and the source's key.
     struct DerivedRow
@@ -980,7 +1128,8 @@ class MeshGPURegistry
 
     // The override of the derived row `handle`; null for an entry that owns its geometry.
     const MeshGPURowOverride* FindDerivedOverride(MeshGPUHandle handle) const;
-    // Copies the geometry of `source` into each of its derived rows and writes their GPUScene rows again.
+    // Copies the geometry of `source` into each of its derived rows and writes their GPUScene rows again. The caller
+    // moves the revisions for `source`, and a derived row is drawable when `source` is, so it moves none of its own.
     void RefreshDerivedRows(MeshGPUHandle source);
     // Frees the derived rows of each of `sources`: their entries and their GPUScene rows. The buffers are the sources'.
     void DropDerivedRows(std::span<const MeshGPUHandle> sources);
@@ -1039,8 +1188,17 @@ class MeshGPURegistry
 
     // Generational storage for entries (handle -> entry).
     GenerationalVector<MeshGPUEntry> m_Entries;
-    uint64_t m_ContentRevision = 1;
+    std::atomic<uint64_t> m_ContentRevision{1};
+    std::atomic<uint64_t> m_MeshRowRevision{1};
     uint64_t m_ComputedContentHashCount = 0;
+    // Change n is at n % kRetainedChanges. Sized once, at construction.
+    std::vector<MeshGPUChange> m_Changes = std::vector<MeshGPUChange>(kRetainedChanges);
+    std::atomic<uint64_t> m_ChangeCount{0};
+    // The keys of the morphed copies. A key whose copy is gone leaves at the next NoteFollowChange.
+    std::vector<MeshGPUKey> m_MorphedCopies;
+    // True while ReloadModelMeshes runs: NotifyUnregister sends nothing, so that a hot reload sends one event for all
+    // of its submeshes, after its state has settled.
+    bool m_DeferChangeEvents = false;
 
     // Dedup map: composite key -> handle.
     FastHashMap<MeshGPUKey, MeshGPUHandle> m_KeyToHandle;
@@ -1049,7 +1207,8 @@ class MeshGPURegistry
     // one quad row per far form.
     std::vector<DerivedRow> m_DerivedRows;
 
-    // Per-asset index: GUID -> list of submesh handles (in submesh order).
+    // Per-asset index: GUID -> list of submesh handles, in the order they registered. RegisterModelMeshes returns them
+    // in submesh order.
     FastHashMap<GUID, std::vector<MeshGPUHandle>> m_ModelHandles;
 
     // Per-asset material state: GUID -> the state its last registration kept.
@@ -1062,6 +1221,9 @@ class MeshGPURegistry
     // The map provides reference stability for live buckets (unordered_map
     // does not move existing nodes on insertion).
     std::unordered_map<uint32_t, MeshGPUBucket> m_Buckets;
+
+    // How many entries draw each index range that more than one entry draws. A range with one entry is not in it.
+    FlatMap<IndexRangeKey, uint32_t> m_SharedIndexRanges;
 
     // What LogPoolMemoryResidency saw for the first pool of the session; later
     // pools are only logged when they differ from it. Mutable because pool

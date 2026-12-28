@@ -57,6 +57,12 @@ public:
     virtual void AddSystemsToSchedule(ECS::SystemScheduleBuilder& /*builder*/,
                                       EnginePluginContext& /*context*/) {}
     virtual void OnRuntimeInitialized(EnginePluginContext& /*context*/) {}
+
+    /// Releases what the plugin holds in the engine. EngineCore calls it before the rendering loop ends, and the
+    /// editor calls it when a project switch takes the plugin's module out of the engine. The worlds, the render
+    /// services and the plugin's scheduled systems are still alive, and the GPU can still run the last frames, so
+    /// release GPU objects through the render services, which free them after those frames. Wait here for each job of
+    /// the plugin: its components, systems and node types are taken away after this call.
     virtual void OnRuntimeShutdown() {}
 };
 
@@ -95,11 +101,16 @@ public:
     // about to unmap a module must also satisfy the module quiesce check.
     bool UnregisterPlugin(IEnginePlugin& plugin);
 
-    // C12 load-abort purge: unregister every plugin stamped with exactly
+    // Calls OnRuntimeShutdown for each plugin of `moduleId` whose OnRuntimeInitialized ran, also one that a setting
+    // disabled since then, the last registered plugin first. Call it before the purge of the module's registrations.
+    void ShutDownModulePlugins(std::string_view moduleId);
+
+    // C12 module purge: unregister every plugin stamped with exactly
     // {moduleId, generation} (see ECS/ModuleRegistration.h — RegisterPlugin
-    // stamps entries from the loader's active-module bracket). Called before a
-    // module that failed its load handshake is unmapped, so the registry never
-    // dispatches into a dead image. Returns the number unregistered.
+    // stamps entries from the loader's active-module bracket). Called for a
+    // module that failed its load handshake, before it is unmapped, and for one
+    // that leaves, so the registry dispatches into neither. Calls no hook of
+    // the plugin. Returns the number unregistered.
     std::size_t PurgeModulePlugins(std::string_view moduleId, std::uint64_t generation);
 
     // C12 unload quiesce ledger: active plugins still attributed to an OLDER
@@ -151,7 +162,12 @@ private:
     {
         IEnginePlugin* Plugin = nullptr;
         ECS::ModuleRegistrationStamp Module;
+        bool RuntimeInitialized = false; // OnRuntimeInitialized ran, and OnRuntimeShutdown did not run after it
     };
+
+    void SetRuntimeInitialized(const IEnginePlugin& plugin, bool initialized);
+    // Replays the hooks that a late plugin missed, OnRuntimeInitialized included.
+    void ReplayMissedHooks(IEnginePlugin& plugin);
 
     std::vector<Entry> m_Plugins;
     EnabledResolver m_EnabledResolver;

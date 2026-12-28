@@ -156,8 +156,9 @@ struct Camera {
     // Auto: the darkest scene EV100 the meter may fully expose (the max-gain clamp); a scene that reads
     // below it shows at the floor. The Lights meter reads a full moon at about EV100 -4, a moonless
     // twilight at about -7 and a moonless night near -12. The Picture meter (the default below) reads
-    // the ground and the sky, never the stars: on the Basic 3D template a full moon at about -4.3 and a
-    // moonless night at about -10.7. The compensation curve below, not the floor, keeps a night dark.
+    // the ground and the sky, never the stars: on the Basic 3D template under a clear sky at IblIntensity 1,
+    // a full moon at about -4.3 and a moonless night at about -10.7. The compensation curve below, not the
+    // floor, keeps a night dark.
     float32 AutoExposureMinEv {kDefaultAutoExposureMinEv};
     float32 AutoExposureMaxEv {18.0f};
     float32 AutoExposureSpeedUp {1.0f};

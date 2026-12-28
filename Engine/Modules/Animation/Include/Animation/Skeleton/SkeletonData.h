@@ -6,6 +6,7 @@
 
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace GameEngine { namespace Animation {
@@ -32,10 +33,14 @@ struct SkeletonData {
     // Bind/inverse bind (column-major 4x4 per bone)
     std::vector<float> BindPose;        // size = BoneCount * 16
     std::vector<float> InverseBind;     // size = BoneCount * 16
+    // 1 for each bone whose InverseBind a skin sets, from a loader that writes no joint table (FBX skin clusters).
+    // Empty when the loader writes no such record. The palette stays indexed by node.
+    std::vector<uint8> SkinBoundBones;  // size = BoneCount when a loader records it
 
     // World-space anchors captured at load. Both are identity until a loader sets them.
     // SkeletonRootWorld: world transform of the skeleton root node (cgltf_skin::skeleton), or identity if unknown
-    // MeshRootWorld: world transform of the mesh node using this skin; used to produce model-relative bones
+    // MeshRootWorld: the frame the palette removes from each bone (inverse(MeshRootWorld) * World * InverseBind).
+    // FBX: world transform of the mesh node using this skin. glTF and .blend: identity, so the joints place the mesh.
     Mathematics::Matrix4x4 SkeletonRootWorld;
     Mathematics::Matrix4x4 MeshRootWorld;
 
@@ -53,14 +58,38 @@ struct SkeletonData {
     // always misses. A hash map: a bind looks up each named channel whose stored bone has another name.
     FastHashMap<StringId, uint32> BoneNameLookup;
 
-    // Hash BoneNames into BoneNameIds and rebuild BoneNameLookup. Loaders
-    // call this once after BoneNames + BoneCount are filled. Idempotent.
+    /// The key of each bone: a case-sensitive text of at most kMaxBoneKeyBytes bytes that selects exactly one bone.
+    /// A derived key holds while the file's nodes stay the same. A bone socket stores a key.
+    /// BoneNames stay as authored, because a clip binds its channels by name.
+    std::vector<std::string> BoneKeys; // size = BoneCount when populated
+
+    /// The bone that the importer adds as the root of the file's node tree, which the file does not name, or
+    /// UINT32_MAX. Its derived key does not move with the file's nodes, so the import line leaves it out.
+    uint32 ImporterRootBone = UINT32_MAX;
+
+    /// The longest key: a bone socket's name buffer holds it with its terminating null.
+    static constexpr size_t kMaxBoneKeyBytes = 63;
+
+    /// True when every member is equal. A NaN anywhere makes two skeletons unequal.
+    bool operator==(const SkeletonData&) const = default;
+
+    // Hash BoneNames into BoneNameIds and rebuild BoneNameLookup and BoneKeys.
+    // Loaders call this once after BoneNames + BoneCount are filled. Idempotent.
     void BuildBoneNameLookup();
 
     // The bone index of a hashed bone name: one hash probe, no allocation, no string
     // compare. Returns `fallbackIndex` when the id is 0 (no name), the lookup is
     // empty, or no bone has the name.
     uint32 ResolveBoneIndex(StringId nameId, uint32 fallbackIndex) const;
+
+    /// The bone whose key is `key`, or UINT32_MAX when no bone has that key. The match is case-sensitive.
+    uint32 FindBoneByKey(std::string_view key) const;
+
+    /// The keys closest to `key`, a key that no bone has. A key that differs only by letter case comes first; else the
+    /// nearest keys by NearestNames. When the name part of `key` (before the "#2" of a derived key) states a side, a
+    /// bone whose name states the other side is never offered: a change of side is not a typo fix. Empty when no key is
+    /// close; more than one key is a tie.
+    std::vector<std::string> FindClosestBoneKeys(std::string_view key) const;
 
     /// The bone that `channel` writes on this skeleton, or UINT32_MAX when the channel finds no bone.
     /// When the channel and the skeleton both have names: the stored bone if it has the channel's name, else the first
@@ -110,6 +139,15 @@ public:
     // it uses. Empty when the skeleton was synthesized at runtime (tests,
     // procedural content).
     std::filesystem::path SourceModelPath;
+
+private:
+    /// Fill BoneKeys and m_BoneKeyLookup from BoneNames, case-sensitive, and log the derived keys of an imported
+    /// model once. A first pass gives each first use of a name that fits its own text; a second pass gives the derived
+    /// keys and steps past every key given before.
+    void BuildBoneKeys();
+
+    // The bone of each key, by HashStringId of the key.
+    FastHashMap<StringId, uint32> m_BoneKeyLookup;
 };
 
 }} // namespace GameEngine::Animation

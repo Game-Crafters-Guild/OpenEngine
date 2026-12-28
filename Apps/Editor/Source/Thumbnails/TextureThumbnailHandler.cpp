@@ -8,6 +8,7 @@
 #include "Image/Resample.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Logger/Logger.h"
+#include "Types/Fnv1a.h"
 #include "Types/PathUtils.h"
 
 #include <algorithm>
@@ -38,6 +39,7 @@ std::string_view DescribeUnreadableHeaderReason(std::span<const uint8_t> bytes)
     case Image::ImageFileFormat::Jpeg:
     case Image::ImageFileFormat::Gif:
         return "corrupt or truncated image header";
+    case Image::ImageFileFormat::Dds:
     case Image::ImageFileFormat::Other:
         return "unrecognized or invalid image header";
     }
@@ -109,10 +111,9 @@ uint64_t TextureThumbnailHandler::GetDecodeAttemptCount()
 
 std::string TextureThumbnailHandler::MakeCacheFileName(const std::filesystem::path& assetPath)
 {
-    std::string key = assetPath.generic_string();
+    std::string key = PathToUtf8(assetPath);
     std::replace(key.begin(), key.end(), '\\', '/');
-    const std::size_t h = std::hash<std::string>{}(key);
-    return "texthumb_" + std::to_string(h) + ".png";
+    return "texthumb_" + std::to_string(Hashing::Fnv1a64(key)) + ".png";
 }
 
 bool TextureThumbnailHandler::IsDecodableSourceExtension(const std::filesystem::path& assetPath)
@@ -151,7 +152,7 @@ std::string TextureThumbnailHandler::GetOrRequestInlineImage(const std::filesyst
         if (!cached.empty())
             onReady(cached);
         else
-            onReady(IsSmallSource(image, kInlineImageLongEdge) ? image.generic_string() : std::string());
+            onReady(IsSmallSource(image, kInlineImageLongEdge) ? PathToUtf8(image) : std::string());
     };
     if (!IsDecodableSourceExtension(image))
     {
@@ -168,8 +169,8 @@ std::string TextureThumbnailHandler::GetOrRequestInlineImage(const std::filesyst
 std::string TextureThumbnailHandler::MakeJobKey(const std::filesystem::path& assetPath, int longEdge)
 {
     // The tile image keeps the bare path as its key.
-    return longEdge == kThumbLongEdge ? assetPath.generic_string()
-                                      : assetPath.generic_string() + "|" + std::to_string(longEdge);
+    return longEdge == kThumbLongEdge ? PathToUtf8(assetPath)
+                                      : PathToUtf8(assetPath) + "|" + std::to_string(longEdge);
 }
 
 bool TextureThumbnailHandler::IsSmallSource(const std::filesystem::path& assetPath, int longEdge) const
@@ -263,7 +264,7 @@ std::string TextureThumbnailHandler::RequestCachedImage(const std::filesystem::p
     {
         // Absolute, as the scene and material cache hits in ThumbnailService
         // return — the UI layer accepts both absolute and Assets/-relative paths.
-        const std::string abs = cachePath.generic_string();
+        const std::string abs = PathToUtf8(cachePath);
         if (onReady)
             onReady(abs);
         return abs;
@@ -322,7 +323,7 @@ bool TextureThumbnailHandler::AllowsRawSourceFallback(const std::filesystem::pat
         return false;
 
     std::lock_guard<std::mutex> lock(m_Mutex);
-    const DeclineEntry* declined = m_Declined.Find(assetPath.generic_string());
+    const DeclineEntry* declined = m_Declined.Find(MakeJobKey(assetPath, kThumbLongEdge));
     if (!declined)
         return false; // no verdict yet (decode pending): the PNG callback is coming
     return declined->Reason == DeclineReason::SmallSource;
@@ -336,7 +337,7 @@ bool TextureThumbnailHandler::IsUndecodable(const std::filesystem::path& assetPa
     FileTime declinedTime{};
     {
         std::lock_guard<std::mutex> lock(m_Mutex);
-        const DeclineEntry* declined = m_Declined.Find(assetPath.generic_string());
+        const DeclineEntry* declined = m_Declined.Find(MakeJobKey(assetPath, kThumbLongEdge));
         if (!declined || declined->Reason != DeclineReason::Undecodable)
             return false;
         declinedTime = declined->Time;
@@ -423,7 +424,7 @@ void TextureThumbnailHandler::DecodeNextQueuedThumbnail()
     }
 
     const std::string result =
-        (outcome == Outcome::Written) ? cachePath.generic_string() : std::string();
+        (outcome == Outcome::Written) ? PathToUtf8(cachePath) : std::string();
     for (auto& callback : callbacks)
     {
         // A subscriber failure must not skip another subscriber or strand the
@@ -534,8 +535,7 @@ TextureThumbnailHandler::Outcome TextureThumbnailHandler::GenerateThumbnail(
     std::error_code ec;
     std::filesystem::create_directories(cachePath.parent_path(), ec);
 
-    // Stage beside the destination; FileSystem owns unique naming and the
-    // platform's publication semantics (atomic replacement where supported).
+    // Stage beside the destination: PublishFile renames, so a reader gets the old tile or the whole new one.
     const std::filesystem::path tempPath = FileSystem::MakeTemporarySiblingPath(cachePath);
 
     if (!Image::WritePngFile(tempPath, resized.Pixels, resized.Width, resized.Height))

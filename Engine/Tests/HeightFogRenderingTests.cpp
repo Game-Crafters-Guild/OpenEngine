@@ -48,6 +48,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <numbers>
 #include <stdexcept>
@@ -57,6 +58,7 @@
 using namespace GameEngine::Rendering;
 using GameEngine::Engine::Renderer::HeightFogColorSource;
 using GameEngine::Engine::Renderer::HeightFogFlagDistanceEnabled;
+using GameEngine::Engine::Renderer::HeightFogFlagHeightEnabled;
 using GameEngine::Engine::Renderer::HeightFogFlagSkyEnabled;
 using GameEngine::Engine::Renderer::HeightFogParamsUBO;
 
@@ -252,7 +254,12 @@ protected:
         return fog;
     }
 
-    void SetFog(const HeightFogParamsUBO& fog) { m_Device->UpdateBuffer(m_Fog, 0, sizeof(fog), &fog); }
+    // Uploads `fog` with the sky fill's horizon depth that FillHeightFogParamsUBO derives from its fields.
+    void SetFog(HeightFogParamsUBO fog)
+    {
+        fog.skyHorizonOpticalDepth = GameEngine::Engine::Renderer::HeightFogSkyHorizonOpticalDepth(fog);
+        m_Device->UpdateBuffer(m_Fog, 0, sizeof(fog), &fog);
+    }
 
     TextureHandle Allocate(uint32_t samples = 1)
     {
@@ -863,17 +870,115 @@ TEST_F(HeightFogRendering, ClearedDepthIsSkyAndKeepsTheSceneWithoutSkyFog)
 
 TEST_F(HeightFogRendering, ClearedDepthTakesSkyFogWhenItIsOn)
 {
-    // Looking along the horizon with the sky fill raised by half: the sky takes half its full amount,
-    // 0.5 * (1 - e^-4) at full density, the fill the fog pass gave the cleared depth. A surface at the
-    // far plane takes the whole distance fog instead (above 0.97), so the two read apart.
+    // A sky fill raised by offset o reads smoothstep(1, 0, o) of its horizon amount. That amount is the opacity
+    // of a surface past maxDistance (default distance fog: from 150 m over 150 m, full at 3,000 m).
     HeightFogParamsUBO fog = DistanceFog();
-    fog.flags |= HeightFogFlagSkyEnabled;
-    fog.skyHorizonOffset = 0.5f;
+    fog.minDistance = 150.0f;
+    fog.smoothLength = 150.0f;
+    fog.maxDistance = 3000.0f;
     SetFog(fog);
-    const Pixel px = Render({Sky()});
-    const float skyAmount = 0.5f * (1.0f - std::exp(-4.0f));
-    EXPECT_NEAR(px[1], skyAmount, 1e-4f);
-    EXPECT_NEAR(px[0], 1.0f - skyAmount, 1e-4f);
+    const float farSurface = Render({Surface(1.0e6f, kRed)})[1];
+    fog.flags |= HeightFogFlagSkyEnabled;
+    for (const float offset : {0.25f, 0.5f, 0.75f})
+    {
+        SCOPED_TRACE("offset " + std::to_string(offset));
+        fog.skyHorizonOffset = offset;
+        SetFog(fog);
+        const Pixel px = Render({Sky()});
+        const float skyAmount = (1.0f - offset * offset * (3.0f - 2.0f * offset)) * farSurface;
+        EXPECT_NEAR(px[1], skyAmount, 1e-4f);
+        EXPECT_NEAR(px[0], 1.0f - skyAmount, 1e-4f);
+    }
+}
+
+TEST_F(HeightFogRendering, TheSkyAtTheHorizonTakesTheFogOfAFarSurface)
+{
+    // With distance fog, a surface at or past maxDistance gets the most fog there is. The sky at the
+    // horizon takes the same opacity, so a far surface meets the sky with no step: at the engine's
+    // default fog and at a thinner one, in the fixed colour and in a sky colour (both green here).
+    struct Setting
+    {
+        const char* Name;
+        float Density, MinDistance, SmoothLength, MaxDistance;
+    };
+    for (const Setting& setting : {Setting{"the default fog", 1.0f, 150.0f, 150.0f, 3000.0f},
+                                   Setting{"a thinner fog", 0.7f, 300.0f, 600.0f, 5000.0f}})
+    {
+        for (const HeightFogColorSource source : {HeightFogColorSource::Fixed, HeightFogColorSource::SkyConstant})
+        {
+            SCOPED_TRACE(std::string(setting.Name) +
+                         (source == HeightFogColorSource::Fixed ? ", fixed colour" : ", sky colour"));
+            HeightFogParamsUBO fog = DistanceFog();
+            fog.density = setting.Density;
+            fog.minDistance = setting.MinDistance;
+            fog.smoothLength = setting.SmoothLength;
+            fog.maxDistance = setting.MaxDistance;
+            fog.flags |= HeightFogFlagSkyEnabled;
+            fog.colorSource = static_cast<int32_t>(source);
+            fog.skyHorizonColorG = 1.0f;
+            SetFog(fog);
+            const float sky = Render({Sky()})[1];
+            ASSERT_GT(sky, 0.5f) << "the sky fill must be dense at the horizon";
+            for (const float distance : {setting.MaxDistance, 1.0e6f})
+                EXPECT_NEAR(Render({Surface(distance, kRed)})[1], sky, 1e-4f) << "a surface at " << distance << " m";
+        }
+    }
+}
+
+TEST_F(HeightFogRendering, TheSkyHorizonDepthIsTheSurfaceFogsFarLimit)
+{
+    // The CPU copy of the distance term gives the opacity that the shader gives a surface far past maxDistance,
+    // on each branch: past and inside the smooth length, minDistance past maxDistance, thin fog, maxDistance
+    // under 1 m, and no fog (maxDistance 1e8 or infinity). The sky fill at the horizon reads the same opacity.
+    struct Setting
+    {
+        float Density, MinDistance, SmoothLength, MaxDistance;
+    };
+    for (const Setting& setting :
+         {Setting{1.0f, 150.0f, 150.0f, 3000.0f}, Setting{1.0f, 100.0f, 2000.0f, 1500.0f},
+          Setting{1.0f, 4000.0f, 150.0f, 3000.0f}, Setting{0.3f, 0.0f, 50.0f, 800.0f}, Setting{1.0f, 0.0f, 1.0f, 0.5f},
+          Setting{1.0f, 0.0f, 1.0f, 1.0e8f}, Setting{1.0f, 0.0f, 1.0f, std::numeric_limits<float>::infinity()}})
+    {
+        SCOPED_TRACE("density " + std::to_string(setting.Density) + ", min " + std::to_string(setting.MinDistance) +
+                     ", smooth " + std::to_string(setting.SmoothLength) + ", max " +
+                     std::to_string(setting.MaxDistance));
+        HeightFogParamsUBO fog = DistanceFog();
+        fog.density = setting.Density;
+        fog.minDistance = setting.MinDistance;
+        fog.smoothLength = setting.SmoothLength;
+        fog.maxDistance = setting.MaxDistance;
+        SetFog(fog);
+        const float shader = Render({Surface(1.0e6f, kRed)})[1];
+        const float depth = GameEngine::Engine::Renderer::HeightFogSkyHorizonOpticalDepth(fog);
+        EXPECT_TRUE(std::isfinite(depth)) << depth;
+        const float cpu = 1.0f - std::exp(-depth);
+        EXPECT_NEAR(shader, cpu, 1e-5f);
+        fog.flags |= HeightFogFlagSkyEnabled;
+        SetFog(fog);
+        EXPECT_NEAR(Render({Sky()})[1], cpu, 1e-5f) << "the sky fill at the horizon";
+    }
+
+    // With the height term on, the depth along the horizon depends on the eye's height. Then, and with no
+    // surface term, the fill keeps 4 density^2: a horizontal ray through the whole fog layer.
+    HeightFogParamsUBO fog = DistanceFog();
+    fog.density = 0.8f;
+    for (const int32_t flags : {static_cast<int32_t>(HeightFogFlagHeightEnabled),
+                                HeightFogFlagDistanceEnabled | HeightFogFlagHeightEnabled, 0})
+    {
+        for (const int32_t layerMode : {0, 1})
+        {
+            fog.flags = flags;
+            fog.layerMode = layerMode;
+            EXPECT_FLOAT_EQ(GameEngine::Engine::Renderer::HeightFogSkyHorizonOpticalDepth(fog), 4.0f * 0.8f * 0.8f)
+                << "flags " << flags << ", layer mode " << layerMode;
+        }
+    }
+
+    // FillHeightFogParamsUBO writes the depth into the block that each view uploads. The default fog has the
+    // depth 4 x (3,000 - 150 - 75) / 3,000 = 3.7: the opacity of a surface past 3,000 m.
+    HeightFogParamsUBO filled{};
+    GameEngine::Engine::Renderer::FillHeightFogParamsUBO(DefaultSkyHorizonFogPost(), filled);
+    EXPECT_NEAR(1.0f - std::exp(-filled.skyHorizonOpticalDepth), 0.97528f, 1e-5f);
 }
 
 TEST_F(HeightFogRendering, IntensityBlendsTheFogTowardTheScene)
@@ -1023,6 +1128,28 @@ TEST_F(HeightFogRendering, ABlendedSurfaceBeyondTheCloudsTakesTheirTransmittance
     ExpectPixelNear(farAdditive,
                     {sprite[0] * kCloudTransmittance, sprite[1] * kCloudTransmittance, sprite[2] * kCloudTransmittance, 1},
                     1e-6f, "an additive surface beyond the clouds");
+}
+
+TEST_F(HeightFogRendering, GlassBeyondTheCloudsKeepsTheLoadedPixelByTheShareTheyHide)
+{
+    // Glass draws after the clouds composite and writes its pixel whole. Nearer than the clouds' mean distance
+    // it is drawn over them unchanged; beyond it the pixel keeps the color it was loaded with (the scene with
+    // the clouds over it) by the share that the clouds hide.
+    HeightFogParamsUBO off = DistanceFog();
+    off.intensity = 0.0f;
+    SetFog(off);
+    constexpr float kCloudTransmittance = 0.3f;
+    constexpr float kCloudDistance = 500.0f;
+    m_Textures["ge_volumetricClouds"] = Upload({0.0f, kCloudTransmittance, kCloudDistance, 0.0f});
+    const Pixel glass{0.8f, 0.4f, 0.2f, 1.0f};
+    const Pixel loaded{0.1f, 0.2f, 0.3f, 1.0f};
+    const Pixel near = Render({Surface(400.0f, glass, Cover::Fullscreen, "forward_fog_probe_clouds_glass")});
+    ExpectPixelNear(near, glass, 1e-6f, "glass in front of the clouds");
+    const Pixel far = Render({Surface(800.0f, glass, Cover::Fullscreen, "forward_fog_probe_clouds_glass")});
+    Pixel behind{};
+    for (int c = 0; c < 3; ++c)
+        behind[c] = loaded[c] + (glass[c] - loaded[c]) * kCloudTransmittance;
+    ExpectPixelNear(far, behind, 1e-6f, "glass beyond the clouds");
 }
 
 struct NadirRingMetrics

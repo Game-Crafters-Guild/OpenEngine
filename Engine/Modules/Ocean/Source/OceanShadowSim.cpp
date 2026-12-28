@@ -3,6 +3,7 @@
 #include "Engine/Rendering/Pipeline/RenderPipelineNodes.h"
 #include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "Engine/Rendering/ShadowMapRenderFeature.h"
 #include "Logger/Logger.h"
 #include "Ocean/OceanShader/OceanShaderProgram.h"
 #include "Rendering/Materials/Shader/ShaderLayoutShape.h"
@@ -29,9 +30,34 @@ struct alignas(16) ShadowParamsGPU
     OceanCascadeLayoutGPU Current{}, Previous{};
     Mathematics::Vector4 Simulation; // sea level, previous weight, soft jitter diameter, hard jitter diameter
     Mathematics::Vector4 Frame;      // history valid, seed, input count, pad
+    // The view depth of a point p of the field's frame: dot(xyz, p) + w (the camera's forward, +Z).
+    Mathematics::Vector4 ViewDepth;
     ShadowInputGPU Inputs[64]{};
 };
-static_assert(sizeof(ShadowParamsGPU) == 2336);
+static_assert(sizeof(ShadowParamsGPU) == 2352);
+
+// World extent (m) of the field's finest layer; each coarser layer doubles it.
+constexpr float kFieldBaseScale = 64.0f;
+
+uint32 FieldResolution(const OceanShadowSettings &settings)
+{
+    return std::clamp(settings.Resolution, 32u, 1024u);
+}
+
+uint32 FieldLayerCount(const OceanShadowSettings &settings)
+{
+    return std::clamp(settings.CascadeCount, 1u, kMaxOceanLodCascades);
+}
+
+// Half the side of the square around the eye that the field reads: its coarsest layer, the snap of that layer to its
+// texels, and the jitter disc around each texel.
+float FieldReadHalfExtent(const OceanShadowSettings &settings)
+{
+    const float coarsest = kFieldBaseScale * static_cast<float>(1u << (FieldLayerCount(settings) - 1u));
+    const float texel = coarsest / static_cast<float>(FieldResolution(settings));
+    const float jitter = std::max({settings.JitterDiameter, settings.HardJitterDiameter, 0.0f});
+    return 0.5f * coarsest + texel + 0.5f * jitter;
+}
 } // namespace
 struct OceanShadowSim::History
 {
@@ -109,8 +135,8 @@ bool OceanShadowSim::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare &d, 
     if (!data.IsValid() || !array.IsValid() || !resources || !resources->shadowSampler.IsValid() || !camera ||
         !Initialize(d.Services.GetDevice()))
         return false;
-    const uint32 resolution = std::clamp(m_Settings.Resolution, 32u, 1024u);
-    const uint32 count = std::clamp(m_Settings.CascadeCount, 1u, kMaxOceanLodCascades);
+    const uint32 resolution = FieldResolution(m_Settings);
+    const uint32 count = FieldLayerCount(m_Settings);
     if (!m_ViewReleased)
         m_ViewReleased = d.Services.Views().RegisterViewReleased([this](ViewId view) { ReleaseView(view); });
     auto &slot = m_Histories.GetOrInsert(d.View.id);
@@ -119,7 +145,7 @@ bool OceanShadowSim::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare &d, 
         slot = std::make_unique<History>();
         const std::string prefix = "Ocean.Shadows.View" + std::to_string(d.View.id);
         for (uint32 i = 0; i < 2; ++i)
-            if (!slot->Fields[i].Initialize(m_Device, resolution, count, TextureFormat::R16G16_FLOAT, 64.0f,
+            if (!slot->Fields[i].Initialize(m_Device, resolution, count, TextureFormat::R16G16_FLOAT, kFieldBaseScale,
                                             (prefix + (i ? ".B" : ".A")).c_str()))
             {
                 slot.reset();
@@ -138,7 +164,8 @@ bool OceanShadowSim::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare &d, 
     const uint32 write = h.Index ^ 1u;
     const Mathematics::Vector3Int viewSector = Engine::Renderer::CameraRenderOriginSector(*camera);
     const OceanAnchor viewAnchor{viewSector.x, viewSector.z};
-    h.Fields[write].SnapToCamera(OceanEyeInAnchor(*camera, viewAnchor));
+    const OceanSnapEye eye = OceanEyeInAnchor(*camera, viewAnchor);
+    h.Fields[write].SnapToCamera(eye);
     const auto upload = d.Frame.AllocUpload<ShadowParamsGPU>();
     if (!upload.Valid())
         return false;
@@ -154,6 +181,10 @@ bool OceanShadowSim::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare &d, 
     u.Simulation[3] = std::max(m_Settings.HardJitterDiameter, 0.0f);
     u.Frame[0] = history ? 1.0f : 0.0f;
     u.Frame[1] = static_cast<float>(frame % 4096u);
+    // The field's frame has X and Z of the view's sector and a world Y. The view matrix's third row is the forward.
+    const Mathematics::Vector3 forward(camera->view[0][2], camera->view[1][2], camera->view[2][2]);
+    const Mathematics::Vector3 eyeInField(eye.X, static_cast<float>(Engine::Renderer::CameraEye(*camera).Y), eye.Z);
+    u.ViewDepth = Mathematics::Vector4(forward.x, forward.y, forward.z, -Mathematics::Vector3::Dot(forward, eyeInField));
     uint32 inputCount = 0;
     for (const auto &input : m_Inputs)
     {
@@ -216,6 +247,25 @@ bool OceanShadowSim::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare &d, 
     h.Valid = true;
     h.Sun = Mathematics::Vector3(params.SunDirection[0], params.SunDirection[1], params.SunDirection[2]);
     return true;
+}
+void OceanShadowSim::DeclareReaderSquares(Engine::Renderer::ShadowMapRenderFeature *shadows,
+                                          std::span<const ViewDesc> views, float seaLevel, bool hasOcean)
+{
+    if (!shadows)
+        return;
+    m_ReaderSquares.clear();
+    if (hasOcean && m_Settings.Enabled)
+    {
+        // The field runs for each view of a pipeline that holds the ocean, after the cull of the frame. A view that
+        // does not run it gets a square that costs casters and loses no read.
+        const float halfExtent = FieldReadHalfExtent(m_Settings);
+        for (const ViewDesc &view : views)
+        {
+            if (view.DrawsWorld())
+                m_ReaderSquares.push_back({view.id, halfExtent, seaLevel});
+        }
+    }
+    shadows->SetEyeReaderSquares(m_ReaderSquares);
 }
 void OceanShadowSim::ReleaseView(ViewId view)
 {

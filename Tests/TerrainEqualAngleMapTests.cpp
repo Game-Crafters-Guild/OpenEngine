@@ -68,6 +68,7 @@ float CBT_PageCacheBilinear(float texelX, float texelZ)
     return s_Field->SlotValues[slot];
 }
 
+#include "PageTableEntryExtracted.h"
 #include "PageResolveExtracted.h"
 #include "EqualAngleExtracted.h"
 #undef precise

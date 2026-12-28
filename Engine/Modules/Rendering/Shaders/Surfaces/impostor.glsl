@@ -6,7 +6,7 @@
 // seen from GE_FarFrameDirection (octahedral_frames.glsl), each frame an orthographic view fitted to the
 // sphere farSphere (center xyz and radius w, in the model's frame). Rows run top to bottom: a frame's first
 // row shows the top of its view.
-//   farMap0: base color (RGB, sRGB) and coverage (A).
+//   farMap0: base color (RGB, sRGB) and coverage (A). It can hold one level more, of frames twice as large.
 //   farMap1: x and y of the mean normal (RG); the depth from the frame's front plane, 0 at the sphere's front
 //            and 1 at its back (B); roughness (A).
 //   farMap2: the material's ambient occlusion (R) and z of the mean normal (G).
@@ -206,6 +206,17 @@ float FarRayToHit(vec3 offset, vec3 ray, GE_FarFrameAxes axes, float storedDepth
     return (depthAlongForward - dot(offset, axes.forward)) / rayAlongForward;
 }
 
+#if defined(GE_SURFACE_CAPTURE) || defined(GE_DIRECTIONAL_CASCADE)
+// The match check's capture and the cascade read map 0 at the pixel's footprint. Map 0 can be one level finer than
+// maps 1 to 3 (FarFormMap0FrameSize). When a pixel spans a texel of maps 1 to 3 or more, a footprint read relative to
+// the size of map 0 takes the same stored level; under magnification it reads finer.
+const float kFarMap0FootprintScale = 1.0;
+#else
+// A drawn pixel reads map 0 two levels finer than its footprint: texels of about a quarter pixel. A part about one
+// pixel wide then keeps its peak coverage, where a read at the footprint spreads it over two to three pixels.
+const float kFarMap0FootprintScale = 0.25;
+#endif
+
 // The read of one frame: the UV of the ray's start gives the frame's stored depth, and the UV moves to where
 // the view ray meets that depth (the parallax between the true view and the frame's view).
 FarFrameRead FarReadFrame(ivec2 frame, vec3 offset, vec3 ray, float radius)
@@ -372,9 +383,12 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
     FarFrameRead read1 = FarReadFrame(GE_FarUnpackFrame(vFarBlend.w, 1, frameCount), offset, ray, radius);
     FarFrameRead read2 = FarReadFrame(GE_FarUnpackFrame(vFarBlend.w, 2, frameCount), offset, ray, radius);
 
-    vec4 color0 = textureGrad(GE_USER_TEXTURE(farMap0), read0.atlasUv, read0.uvPerPixelX, read0.uvPerPixelY);
-    vec4 color1 = textureGrad(GE_USER_TEXTURE(farMap0), read1.atlasUv, read1.uvPerPixelX, read1.uvPerPixelY);
-    vec4 color2 = textureGrad(GE_USER_TEXTURE(farMap0), read2.atlasUv, read2.uvPerPixelX, read2.uvPerPixelY);
+    vec4 color0 = textureGrad(GE_USER_TEXTURE(farMap0), read0.atlasUv, read0.uvPerPixelX * kFarMap0FootprintScale,
+                              read0.uvPerPixelY * kFarMap0FootprintScale);
+    vec4 color1 = textureGrad(GE_USER_TEXTURE(farMap0), read1.atlasUv, read1.uvPerPixelX * kFarMap0FootprintScale,
+                              read1.uvPerPixelY * kFarMap0FootprintScale);
+    vec4 color2 = textureGrad(GE_USER_TEXTURE(farMap0), read2.atlasUv, read2.uvPerPixelX * kFarMap0FootprintScale,
+                              read2.uvPerPixelY * kFarMap0FootprintScale);
     vec4 color = color0 * weights.x + color1 * weights.y + color2 * weights.z;
     // Coverage first: a fragment that the blend does not cover reads no normal and is not shaded. The match check's
     // capture keeps every fragment that the blend covers at all and writes its coverage; a drawn far quad tests
@@ -396,7 +410,10 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
     vec3 castWeights = weights * vec3(color0.a, color1.a, color2.a);
     FarStoredSample stored = FarPickStoredSample(read0, read1, read2, castWeights,
                                                  threshold * (castWeights.x + castWeights.y + castWeights.z));
-    if (textureLod(GE_USER_TEXTURE(farMap0), stored.texelCenter, 0.0).a <= stored.pickRemainder)
+    // The level of map 0 whose texels are those of map 1: 1 when map 0 is one level finer, else 0.
+    float map0Level = log2(float(textureSize(GE_USER_TEXTURE(farMap0), 0).x) /
+                           float(Props.farFrameCount * Props.farFrameSize));
+    if (textureLod(GE_USER_TEXTURE(farMap0), stored.texelCenter, map0Level).a <= stored.pickRemainder)
         discard;
     float storedMeanZ = textureLod(GE_USER_TEXTURE(farMap2), stored.texelCenter, 0.0).g;
     o.depthOffset = FarCastDistance(stored, storedMeanZ, offset, ray, radius, positionDx, positionDy);

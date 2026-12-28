@@ -7,9 +7,11 @@
 // gates hear each response, a deferred one included, and a reply serialized on a job as the
 // client's response without its PNG payload; an assistant's binding is admitted only by a
 // gate that claims it; a network-thread handler runs and is answered while the main thread
-// is inside a long frame, without the gates (issue #5836).
+// is inside a long frame, without the gates (issue #5836); a process that holds more files than
+// an fd_set has room for is served.
 
 #include "DebugServer/AssistantSessionHandlers.h"
+#include "DebugServer/DebugHandlers.h"
 #include "DebugServer/DebugServerReply.h"
 #include "DebugServer/EditorDebugServer.h"
 
@@ -24,6 +26,8 @@
 #include "MarkupECS/MarkupService.h"
 #include "Markups/MarkupEditorBridge.h"
 #include "Markups/MarkupRequestGate.h"
+#include "Panels/Script/ScriptTextEditCommand.h"
+#include "UndoRedo/UndoRedoService.h"
 
 #include <gtest/gtest.h>
 
@@ -33,6 +37,8 @@
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/resource.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -48,6 +54,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace GameEngine;
@@ -162,9 +169,9 @@ class DebugServerRequestGatesTest : public ::testing::Test
 
     void Send(const std::string& id, const std::string& method) { SendOn(m_Client, id, method); }
 
-    void SendOn(SocketType client, const std::string& id, const std::string& method)
+    void SendOn(SocketType client, const std::string& id, const std::string& method, const std::string& params = "{}")
     {
-        const std::string request = "{\"id\":\"" + id + "\",\"method\":\"" + method + "\",\"params\":{}}\n";
+        const std::string request = "{\"id\":\"" + id + "\",\"method\":\"" + method + "\",\"params\":" + params + "}\n";
         ASSERT_EQ(send(client, request.data(), static_cast<int>(request.size()), 0),
                   static_cast<int>(request.size()));
     }
@@ -222,6 +229,39 @@ class DebugServerRequestGatesTest : public ::testing::Test
 };
 
 } // namespace
+
+TEST_F(DebugServerRequestGatesTest, PrimaryFrameCallbacksRunOnceEvenWithExtraOrMissingWindows)
+{
+    int renders = 0;
+    int missed = 0;
+    int singleShots = 0;
+    m_Server.SetPrimaryFrameCallbacks([] { return true; }, [&](bool rendered) {
+        if (rendered)
+            ++renders;
+        else
+            ++missed;
+    });
+
+    EXPECT_FALSE(m_Server.WantsComposite(false));
+    m_Server.EnqueueRenderCallback([&] { ++singleShots; });
+    EXPECT_TRUE(m_Server.WantsComposite(false));
+    m_Server.RunRenderCallbacks(false);
+    EXPECT_EQ(1, singleShots);
+    EXPECT_EQ(0, renders);
+    EXPECT_TRUE(m_Server.WantsComposite(true));
+    m_Server.RunRenderCallbacks(true);
+    EXPECT_FALSE(m_Server.WantsComposite(true));
+    m_Server.RunRenderCallbacks(true);
+    m_Server.EndFrame();
+    EXPECT_EQ(1, renders);
+    EXPECT_EQ(0, missed);
+
+    m_Server.RunRenderCallbacks(false);
+    m_Server.EndFrame();
+    EXPECT_EQ(1, renders);
+    EXPECT_EQ(1, missed);
+    EXPECT_EQ(1, singleShots);
+}
 
 TEST_F(DebugServerRequestGatesTest, AThrowingHandlerStillClosesTheAgentScope)
 {
@@ -333,6 +373,35 @@ TEST_F(DebugServerRequestGatesTest, ADeferredHandlerClosesTheAgentScopeBeforeIts
     EXPECT_EQ(reply.value("ok", false), true) << reply.dump();
 }
 
+// The second half of a deferred request runs UI code too (click_element releases its button in a
+// later frame). A poll that throws is refused to its caller and logged like a throwing handler, and
+// the server answers the next request.
+TEST_F(DebugServerRequestGatesTest, ADeferredPollThatThrowsIsRefusedAndTheServerGoesOn)
+{
+    std::vector<std::string> errors;
+    const TestLog::ScopedLogCapture capture(&errors, Logger::LogLevel::Error);
+    m_Server.RegisterHandler("click_element", [&](const EditorDebugServer::RequestContext& ctx) {
+        m_Server.EnqueueDeferredResponse(ctx.id, [](nlohmann::json&) -> bool {
+            throw std::runtime_error("release failure");
+        });
+        return EditorDebugServer::DeferredMarker();
+    });
+    m_Server.RegisterHandler("get_log",
+                             [](const EditorDebugServer::RequestContext&) { return nlohmann::json{{"lines", 0}}; });
+    StartAndConnect();
+
+    Send("1", "click_element");
+    const nlohmann::json refused = ReadReply();
+    Send("2", "get_log");
+    const nlohmann::json answered = ReadReply();
+
+    EXPECT_EQ(refused.value("ok", true), false) << refused.dump();
+    EXPECT_NE(refused.dump().find("release failure"), std::string::npos) << refused.dump();
+    EXPECT_EQ(answered.value("ok", false), true) << answered.dump();
+    Logger::Log::Flush();
+    EXPECT_EQ(TestLog::CountLinesContaining(errors, "click_element failed: Handler exception: release failure"), 1u);
+}
+
 TEST_F(DebugServerRequestGatesTest, ARefusingGateAnswersWithItsReasonAndTheHandlerNeverRuns)
 {
     Editor::DebugRequestGate refuses;
@@ -378,6 +447,36 @@ TEST_F(DebugServerRequestGatesTest, AGateHearsThatAConnectionClosed)
     ASSERT_TRUE(FlushUntil([&] { return log.size() == 2; })) << "the gate never heard the close";
     EXPECT_EQ(log[0].substr(0, 7), "before:");
     EXPECT_EQ(log[1], "closed:" + log[0].substr(7));
+}
+
+// A caller without a screen hears that its undo was refused, why, and for which document. With `force` the undo runs.
+TEST_F(DebugServerRequestGatesTest, AnUndoThatADocumentRefusesIsNotReportedAsDone)
+{
+    const auto history = std::make_unique<Editor::UndoRedoService>();
+    const auto script = Editor::ScriptHistoryDocument::Open("debug-port-pulled.cs", "one");
+    script->SetText("two");
+    history->CommitAlreadyApplied(std::make_unique<Editor::ScriptTextEditCommand>(script, "one", "two"));
+    script->MarkSaved();
+    script->ReconcileDiskText("pulled");
+    RegisterUndoDebugHandlers(m_Server, history);
+    StartAndConnect();
+
+    Send("1", "undo");
+    const nlohmann::json refused = ReadReply().value("result", nlohmann::json::object());
+    EXPECT_EQ(refused.value("undone", true), false) << refused.dump();
+    EXPECT_NE(refused.value("reason", "").find("changed since this step"), std::string::npos) << refused.dump();
+    EXPECT_EQ(refused.value("changedDocuments", nlohmann::json()), nlohmann::json({"debug-port-pulled.cs"}));
+    EXPECT_EQ(script->GetText(), "pulled");
+
+    SendOn(m_Client, "2", "undo", R"({"force":true})");
+    const nlohmann::json forced = ReadReply().value("result", nlohmann::json::object());
+    EXPECT_EQ(forced.value("undone", false), true) << forced.dump();
+    EXPECT_EQ(script->GetText(), "one");
+
+    Send("3", "redo");
+    const nlohmann::json redone = ReadReply().value("result", nlohmann::json::object());
+    EXPECT_EQ(redone.value("redone", false), true) << redone.dump();
+    EXPECT_EQ(script->GetText(), "pulled");
 }
 
 // With no gate claiming assistant_bind (no AI Assistant loaded), the binding is refused,
@@ -612,3 +711,47 @@ TEST_F(DebugServerRequestGatesTest, ANetworkThreadHandlerAnswersDuringALongFrame
     EXPECT_EQ(reply.value("ok", false), true) << line;
     EXPECT_EQ(gateCalls, 0);
 }
+
+#ifndef _WIN32
+// Every file, texture pack and listener of the process takes a descriptor number, so the number of a
+// new connection passes FD_SETSIZE in an editor with a large project.
+TEST_F(DebugServerRequestGatesTest, AConnectionAboveTheRoomOfAnFdSetIsServed)
+{
+    rlimit before{};
+    ASSERT_EQ(getrlimit(RLIMIT_NOFILE, &before), 0);
+    rlimit raised = before;
+    raised.rlim_cur = std::min<rlim_t>(std::max<rlim_t>(before.rlim_cur, FD_SETSIZE * 2), before.rlim_max);
+    ASSERT_EQ(setrlimit(RLIMIT_NOFILE, &raised), 0);
+
+    std::vector<int> held;
+    while (held.empty() || held.back() <= FD_SETSIZE)
+    {
+        const int file = open("/dev/null", O_RDONLY);
+        if (file < 0)
+            break;
+        held.push_back(file);
+    }
+    const bool passed = !held.empty() && held.back() > FD_SETSIZE;
+
+    m_Server.RegisterHandler("get_log",
+                             [](const EditorDebugServer::RequestContext&) { return nlohmann::json{{"lines", 0}}; });
+    nlohmann::json reply;
+    if (passed)
+    {
+        StartAndConnect();
+        Send("1", "get_log");
+        reply = ReadReply();
+    }
+    m_Server.Stop();
+    for (const int file : held)
+        ::close(file);
+    if (m_Client != kInvalidSocket)
+        CloseSocket(std::exchange(m_Client, kInvalidSocket));
+    setrlimit(RLIMIT_NOFILE, &before);
+
+    if (!passed)
+        GTEST_SKIP() << "the process may not hold " << FD_SETSIZE << " files";
+    ASSERT_TRUE(reply.is_object()) << "no reply within the deadline";
+    EXPECT_EQ(reply.value("ok", false), true) << reply.dump();
+}
+#endif

@@ -22,6 +22,7 @@
 #include <fstream>
 #include <iterator>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -32,18 +33,22 @@ namespace
 
 using GameEngine::PathFromUtf8;
 using GameEngine::PathToUtf8;
+using GameEngine::FileSystem::AddStorage;
 using GameEngine::FileSystem::ContentArchive;
 using GameEngine::FileSystem::ContentArchiveWriter;
 
 constexpr int kRefused = 1;
 constexpr int kUsage = 2;
+// The word ahead of pack's folder that asks for every file to be stored as is.
+constexpr std::string_view kStoredOption = "--stored";
 
 int Usage()
 {
-    std::fputs("usage: ContentArchiveTool pack <folder> <archive> [<path list>]\n"
+    std::fputs("usage: ContentArchiveTool pack [--stored] <folder> <archive> [<path list>]\n"
                "       ContentArchiveTool list <archive>\n"
                "       ContentArchiveTool check <archive>\n"
-               "       ContentArchiveTool unpack <archive> <folder>\n",
+               "       ContentArchiveTool unpack <archive> <folder>\n"
+               "--stored stores every packed file as is.\n",
                stderr);
     return kUsage;
 }
@@ -92,7 +97,10 @@ std::optional<std::vector<std::string>> ListedPaths(const std::filesystem::path&
     return paths;
 }
 
-int Pack(const std::filesystem::path& folder, const std::filesystem::path& file, const std::filesystem::path* list)
+int Pack(const std::filesystem::path& folder,
+         const std::filesystem::path& file,
+         const std::filesystem::path* list,
+         AddStorage storage)
 {
     std::vector<std::string> paths;
     if (list == nullptr)
@@ -103,7 +111,7 @@ int Pack(const std::filesystem::path& folder, const std::filesystem::path& file,
         return Refused("cannot read the path list '" + PathToUtf8(*list) + "'; write one relative path a line");
     ContentArchiveWriter writer;
     std::string error;
-    if (!writer.AddFilesUnder(folder, paths, error) || !writer.Write(file, error))
+    if (!writer.AddFilesUnder(folder, paths, error, storage) || !writer.Write(file, error))
         return Refused(error);
     std::printf("%s: %zu files\n", PathToUtf8(file).c_str(), paths.size());
     return 0;
@@ -118,15 +126,19 @@ int List(const ContentArchive& archive)
 
 int Check(const ContentArchive& archive, const std::filesystem::path& file)
 {
-    std::vector<std::uint8_t> bytes;
     std::uint64_t total = 0;
     std::string error;
+    const auto count = [&total](std::span<const std::uint8_t> block, std::string&)
+    {
+        total += block.size();
+        return true;
+    };
+    // Each file is read in blocks, so a file of any size is checked.
     const std::vector<std::string> paths = archive.Paths();
     for (const std::string& path : paths)
     {
-        if (!archive.ReadFile(path, bytes, error))
+        if (!archive.ReadInBlocks(archive.IndexOf(path).value(), count, error))
             return Refused(error);
-        total += bytes.size();
     }
     std::printf("%s: %zu files, %llu bytes, every file reads\n", PathToUtf8(file).c_str(), paths.size(),
                 static_cast<unsigned long long>(total));
@@ -139,10 +151,15 @@ int Run(const std::vector<std::string>& args)
     if (args.size() < 2)
         return Usage();
     const std::string_view command = args[0];
-    if (command == "pack" && (args.size() == 3 || args.size() == 4))
+    // pack's option word comes ahead of its folder, so the words after the option are those of a plain pack.
+    const bool stored = command == "pack" && args[1] == kStoredOption;
+    const std::size_t folderAt = stored ? 2 : 1;
+    if (command == "pack" && (args.size() == folderAt + 2 || args.size() == folderAt + 3))
     {
-        const std::filesystem::path list = args.size() == 4 ? PathFromUtf8(args[3]) : std::filesystem::path{};
-        return Pack(PathFromUtf8(args[1]), PathFromUtf8(args[2]), args.size() == 4 ? &list : nullptr);
+        const bool listed = args.size() == folderAt + 3;
+        const std::filesystem::path list = listed ? PathFromUtf8(args[folderAt + 2]) : std::filesystem::path{};
+        return Pack(PathFromUtf8(args[folderAt]), PathFromUtf8(args[folderAt + 1]), listed ? &list : nullptr,
+                    stored ? AddStorage::AsIs : AddStorage::WriterDecides);
     }
     const bool readsOne = (command == "list" || command == "check") && args.size() == 2;
     if (!readsOne && !(command == "unpack" && args.size() == 3))
@@ -165,9 +182,9 @@ int Run(const std::vector<std::string>& args)
 
 } // namespace
 
-// Run takes the arguments as UTF-8. Windows hands a narrow main its arguments in the ANSI code page, which cannot
-// spell every path, so the wide arguments are converted instead. An argument that is not valid UTF-16 has no exact
-// UTF-8 form and would name another file, so it is refused.
+// Run takes the arguments as UTF-8. The narrow arguments of a main are UTF-8 only from Windows 10 version 1903 on
+// (cmake/Utf8CodePage.cmake), so the wide arguments are converted instead. An argument that is not valid UTF-16 has no
+// exact UTF-8 form and would name another file, so it is refused.
 #if defined(_WIN32)
 int wmain(int argc, wchar_t** argv)
 {

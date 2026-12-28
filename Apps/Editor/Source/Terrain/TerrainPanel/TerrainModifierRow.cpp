@@ -4,6 +4,7 @@
 #include "ECS/World.h"
 #include "Editor/Entities/EntityDisplayName.h"
 #include "Editor/Hierarchy/HierarchyEnableState.h"
+#include "TerrainECS/FlattenWall/FlattenWall.h"
 #include "TerrainECS/ModifierStack/TerrainModifierStack.h"
 #include "TerrainECS/TerrainModifierComponents.h"
 #include "Types/StringId.h"
@@ -17,6 +18,7 @@
 #include <array>
 #include <initializer_list>
 #include <memory>
+#include <optional>
 #include <string_view>
 #include <utility>
 
@@ -31,11 +33,12 @@ constexpr const char* kStyleAssetPath = "UI/panels/TerrainPanel/TerrainModifierR
 constexpr std::string_view kSwitchId = "TerrainModifierRowSwitch";
 constexpr std::string_view kContentId = "TerrainModifierRowContent";
 constexpr std::string_view kNameId = "TerrainModifierRowName";
+constexpr std::string_view kWallMarkId = "TerrainModifierRowWallMark";
 constexpr std::string_view kShapeIconId = "TerrainModifierRowShapeIcon";
 constexpr std::string_view kShapeId = "TerrainModifierRowShape";
 constexpr std::string_view kEffectsId = "TerrainModifierRowEffects";
-constexpr std::array<std::string_view, 6> kRequiredIds = {kSwitchId,    kContentId, kNameId,
-                                                          kShapeIconId, kShapeId,   kEffectsId};
+constexpr std::array<std::string_view, 7> kRequiredIds = {kSwitchId, kContentId, kNameId,   kWallMarkId,
+                                                          kShapeIconId, kShapeId, kEffectsId};
 constexpr const char* kPartOffClass = "terrain-modifier-row-part-off";
 constexpr const char* kSkippedIconClass = "terrain-modifier-row-skipped-icon";
 
@@ -52,7 +55,7 @@ constexpr const char* kEffectsOffTooltip = "Every effect of this modifier is swi
 constexpr const char* kNoEffectWord = "No Effect";
 constexpr const char* kNoEffectTooltip = "This modifier has no effects yet. Add one with Add Effect in the Inspector.";
 
-// A part shows only while the name keeps this width beside it, in logical pixels.
+// A part shows only while the name cell (the name and the wall mark) keeps this width beside it, in logical pixels.
 constexpr float kNameWidthBesideParts = 96.0f;
 
 // A volume's shape is the Inspector's name for it (TerrainVolumeShapeTitle). The base is not a modifier of the
@@ -201,6 +204,9 @@ TerrainModifierRowText TerrainModifierRow::Describe(ECS::World& world, const Ter
     text.SwitchTooltip = global ? kGlobalSwitchTooltip : kSwitchTooltip;
     text.InactiveReason = EntityActivityReason(world, DescribeEntityActivity(world, entry.Entity));
     text.SkipReason = SkipReasonText(world, entry.Skip);
+    if (entry.Kind == TerrainModifierStackKind::Volume)
+        if (const std::optional<TerrainECS::FlattenWall> wall = TerrainECS::FindFlattenWall(world, entry.Entity))
+            text.WallWarning = TerrainECS::DescribeFlattenWall(*wall);
     text.Enabled = entry.Enabled;
     return text;
 }
@@ -216,6 +222,7 @@ TerrainModifierRow::TerrainModifierRow(std::function<void(const TerrainModifierR
         m_Switch = dynamic_cast<EnableDot*>(layout->FindById(HashStringId(kSwitchId)));
         m_Content = layout->FindById(HashStringId(kContentId));
         m_Name = dynamic_cast<Label*>(layout->FindById(HashStringId(kNameId)));
+        m_WallMark = layout->FindById(HashStringId(kWallMarkId));
         m_ShapeIcon = layout->FindById(HashStringId(kShapeIconId));
         m_Shape = dynamic_cast<Label*>(layout->FindById(HashStringId(kShapeId)));
         m_Effects = dynamic_cast<Label*>(layout->FindById(HashStringId(kEffectsId)));
@@ -248,8 +255,16 @@ void TerrainModifierRow::Show(const TerrainModifierRowText& text)
     std::string rowTooltip = text.ShapeTooltip;
     if (!reason.empty())
         rowTooltip += "\n" + reason;
+    if (!text.WallWarning.empty())
+        rowTooltip += "\n" + text.WallWarning;
     if (GetTooltip() != rowTooltip)
         SetTooltip(rowTooltip);
+    if (m_WallMark)
+    {
+        UIUtil::SetShown(*m_WallMark, !text.WallWarning.empty());
+        if (m_WallMark->GetTooltip() != text.WallWarning)
+            m_WallMark->SetTooltip(text.WallWarning);
+    }
     if (m_Switch)
     {
         if (m_Switch->GetValue() != text.Enabled)
@@ -284,7 +299,8 @@ void TerrainModifierRow::OnPostLayout()
     const float contentGap = m_Content->GetResolvedStyle().Layout.ColumnGap;
     const float shapeColumnWidth = SheetWidth(*m_ShapeIcon) +
                                    m_Shape->GetParent()->GetResolvedStyle().Layout.ColumnGap + SheetWidth(*m_Shape);
-    // The narrowest row that shows the shape's word, and the narrowest that also shows the effects.
+    // The narrowest row that shows the shape's word, and the narrowest that also shows the effects. They do not read
+    // the wall mark, which takes its width from the name, so every row hides the same parts at one width.
     const float shapeWordRowWidth = row.Padding.Left + row.Padding.Right + SheetWidth(*m_Switch) + row.ColumnGap +
                                     kNameWidthBesideParts + contentGap + shapeColumnWidth;
     const float effectsRowWidth = shapeWordRowWidth + contentGap + SheetWidth(*m_Effects);

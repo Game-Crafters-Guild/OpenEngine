@@ -115,7 +115,7 @@ private:
         m_WaveMaskTextures{};
 
     ::GameEngine::Rendering::ComputePipelineId m_Pipe{};
-    ::GameEngine::Rendering::DescriptorSetLayoutDesc m_Layout;
+    ::GameEngine::Rendering::DescriptorSetDesc m_SetDesc;
     OceanWaveMaskParamsGPU m_Params;
 };
 

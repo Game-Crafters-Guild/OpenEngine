@@ -78,14 +78,14 @@ float GE_SunDiscDrawnSolidAngle(float drawnAngularRadius)
 }
 
 // SceneColor is RGBA16F. Anything above 65504 stores as +Inf, and an Inf reaches NaN
-// downstream: bloom's Karis prefilter weights a tap by 1/(1 + brightness), so Inf * 0 = NaN
-// (bloom_threshold.frag), and TAA's neighbourhood clamp does the same. The disc's physical
+// downstream: TAA's neighbourhood clamp turns it into NaN. The bloom bright pass
+// (bloom_threshold.comp) clamps its input to 65000 first. The disc's physical
 // radiance is ~9.5e6 on this scale, over two orders above the format, so what is stored is
 // clamped across the whole flat top.
 //
 // This is the STORAGE limit, not a look dial. Everything from here up is already
 // indistinguishable on screen: bloom bounds what a single texel contributes to the blur
-// chain (kBloomClampMax, bloom_threshold.frag) and the tonemapper maps this and the
+// chain (kBloomClampMax, bloom_threshold.comp) and the tonemapper maps this and the
 // unclamped value to the same white. The clamp applies to the scalar peak, so the sun's
 // colour and the view ray's transmittance still set the channel ratios and sunset reddening
 // survives it.

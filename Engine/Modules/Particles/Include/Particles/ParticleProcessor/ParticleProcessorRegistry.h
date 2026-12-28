@@ -155,6 +155,17 @@ class ParticleScratch
     std::vector<float> m_Floats[kArrayCount];
 };
 
+/// The entity of one target slot at the end of the tick, placed once for the whole tick. Its world transform is
+/// relative to the frame's SimulationOrigin.
+struct ParticleTargetFrame
+{
+    Mathematics::Vector3 Origin{};
+    /// Columns of the target's world transform (linear part).
+    Mathematics::Vector3 Axis[3]{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    /// False for a slot with no entity to follow; the other members then hold nothing.
+    bool IsSet = false;
+};
+
 /// The emitter a batch belongs to, as the runtime resolved it for this tick. Particles live in
 /// simulation space: world space, or emitter-local space when the emitter simulates locally. A
 /// world-space point of this frame is relative to SimulationOrigin, not to the world's origin.
@@ -171,7 +182,12 @@ struct ParticleEmitterFrame
     bool Planar = false;
     bool Invertible = true;
     double Elapsed = 0.0;
+    /// The longest tick that the emitter can have, in seconds. Without a fixed tick rate a tick is as long as its frame,
+    /// so a limit that must not change from tick to tick comes from here, not from the tick's own length.
+    float LongestTick = 0.0f;
     uint32 Seed = 1;
+    /// One entry for each target slot of the emitter; empty when no processor of the stack names a slot.
+    std::span<const ParticleTargetFrame> Targets{};
 
     Mathematics::Vector3 LocalToWorldVector(const Mathematics::Vector3& vector) const;
     Mathematics::Vector3 WorldToLocalVector(const Mathematics::Vector3& vector) const;
@@ -186,12 +202,16 @@ struct ParticleEmitterFrame
 };
 
 /// One processor invocation over a batch of particles in one phase. Particles holds indices into
-/// the channel arrays; the function loops over them and touches only the channels it declared.
+/// the channel arrays; the function loops over them and touches only the channels it declared. Everything here
+/// that the function can write belongs to one emitter.
 struct ParticleProcessorContext
 {
     ParticleChannels& Channels;
     std::span<const uint32> Particles;
     const ParticleEmitterFrame& Emitter;
+    /// The emitter and its targets where the tick began, relative to the same SimulationOrigin. Null for newborn
+    /// particles, and after a start, a pause or a jump of the emitter. A target that jumped is not set in it.
+    const ParticleEmitterFrame* EmitterBefore = nullptr;
     float DeltaTime = 0.0f;
     uint32 ProcessorId = 0;
     /// Position of the processor among its phase's processors, below 64.
@@ -243,6 +263,11 @@ struct ParticleProcessorCompileInput
 
 /// A processor type. Registered once; stacks refer to it by Id. The spans must point at static
 /// storage. Particle-role processors provide Execute, emission processors Emit.
+///
+/// Emitters simulate on the job workers, several at the same time: Execute, Emit and NextEmission run on any thread,
+/// at once for several emitters, but never at once for one emitter. They touch what their context gives them. Data
+/// that changes and that several emitters share needs a lock or an atomic of its own. The thread of the ECS update
+/// runs other systems during that time, so these functions do not read the ECS world.
 struct ParticleProcessorDescriptor
 {
     /// Stable saved identifier ("acceleration"); a game uses its own prefix ("game.wind").
@@ -263,6 +288,10 @@ struct ParticleProcessorDescriptor
     ParticleChannelMask Reads = 0;
     ParticleChannelMask Writes = 0;
     ParticleChannelMask (*ParameterChannels)(const void* parameters) = nullptr;
+    /// The target slots that an instance reads from ParticleEmitterFrame::Targets, bit n for slot n. Only the slots
+    /// that a stack's processors name here, or that their curves measure a distance to, are placed. Null when the
+    /// processor follows no target.
+    uint32 (*TargetSlots)(const void* parameters) = nullptr;
 
     /// The reflected parameter struct (GE_REFLECT) and its presentation, one entry per field.
     std::span<const ECS::FieldInfo> Fields{};
@@ -278,6 +307,10 @@ struct ParticleProcessorDescriptor
     std::shared_ptr<const void> (*Compile)(const ParticleProcessorCompileInput& input) = nullptr;
     void (*Execute)(ParticleProcessorContext& context) = nullptr;
     double (*Emit)(const ParticleEmissionContext& context) = nullptr;
+    /// The earliest emitter time, not before context.Begin, at which Emit can spawn a particle or change
+    /// context.State; infinity when it never does again. Duration is not read. An emitter with no particle
+    /// rests until that time. Without this function the emission is due at every tick, and the emitter never rests.
+    double (*NextEmission)(const ParticleEmissionContext& context) = nullptr;
 };
 
 /// Builds a descriptor's parameter plumbing for struct `T` reflected with GE_REFLECT.
@@ -315,9 +348,10 @@ class ParticleProcessorRegistry
     /// Visits every descriptor in registration order (built-ins first).
     static void ForEach(const std::function<void(const ParticleProcessorDescriptor&)>& visit);
 
-    /// Module load abort: undoes what the aborted load {moduleId, generation} registered before its
-    /// image is unmapped. A processor it replaced gets the replaced registration back; one it added
-    /// is no longer found. Returns the number of processors undone.
+    /// Module purge: undoes what the load {moduleId, generation} registered. A processor it replaced
+    /// gets the replaced registration back; one it added is no longer found, and a later registration
+    /// of its id makes a new entry. To take away each load of a module, purge the last load first.
+    /// Returns the number of processors undone.
     static std::size_t PurgeModuleProcessors(std::string_view moduleId, uint64 generation);
 
     /// Module unload ledger: processors whose code an older generation of `moduleId` served. Stacks

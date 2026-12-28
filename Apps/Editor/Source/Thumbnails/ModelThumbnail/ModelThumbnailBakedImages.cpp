@@ -13,6 +13,7 @@
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Utils/TextureUploadHelpers.h"
+#include "Types/PathUtils.h"
 
 #include <system_error>
 #include <vector>
@@ -82,7 +83,7 @@ void ModelThumbnailHandler::RequestBakedImages(WindowState& ws)
                 if (!sourceError && !pngError && pngTime >= sourceTime &&
                     ReadFileBytesShared(pngPath, bytes))
                 {
-                    Image::Image8 decoded = Image::Decode8(bytes, pngPath.string(), Image::DecodeChannels::Rgba);
+                    Image::Image8 decoded = Image::Decode8(bytes, PathToNativeUtf8(pngPath), Image::DecodeChannels::Rgba);
                     if (decoded.Valid)
                     {
                         image.width = decoded.Width;

@@ -3,14 +3,13 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
-#include <unordered_map>
 #include <vector>
 
 #include "Types/FlatMap.h"
 #include "Types/ScopedSubscription.h"
+#include "Types/Types.h"
 #include "Engine/Rendering/MeshGPURegistry.h"
 #include "Rendering/Core/AccelerationStructure.h"
-#include "Rendering/Core/RenderGraph/RGFrame.h"
 
 namespace GameEngine::Rendering
 {
@@ -25,23 +24,9 @@ class RGFrame;
 namespace GameEngine::Engine::Renderer
 {
 
-// Shared BLAS pool + multi-slot TLAS plumbing for every ray-query consumer
-// (the DirectionalShadowMode::RayTraced shadow-mask lane, GI probe tracing).
-// One BLAS per pooled static mesh, keyed by GPUScene's mesh SSBO slot —
-// built once and reused by every consumer's TLAS, since BLAS content
-// (triangle geometry) has no per-consumer filter. Each consumer acquires its
-// own Rendering::TlasSlotHandle (SceneAS backend) for its own filtered
-// instance set and still owns: its epoch/content-hash policy, its filtered
-// TlasInstanceData construction, its instance staging buffer lifetime, and
-// its own RG pass declaration/exec — this service does not know what a
-// "shadow caster" or a "GI-relevant instance" is.
-//
-// Deliberately narrow, mirroring RTShadowMaskService's original prototype
-// scope (this is its BLAS-pool half, extracted so a second consumer stops
-// duplicating BLAS builds against the same meshes): skinned meshes excluded
-// (no post-skin vertex buffer), no BLAS compaction yet. See MakeSourceKey for
-// why the sweep revalidates every registry entry instead of trusting the
-// reload notification alone.
+// Shared BLAS pool and multi-slot TLAS plumbing for ray-query consumers.
+// One static BLAS per pooled static mesh is built once, compacted asynchronously,
+// and shared across consumer TLASes. Skinned meshes are excluded from the static pool.
 class SceneAccelerationStructureService
 {
   public:
@@ -52,25 +37,27 @@ class SceneAccelerationStructureService
     SceneAccelerationStructureService(const SceneAccelerationStructureService&) = delete;
     SceneAccelerationStructureService& operator=(const SceneAccelerationStructureService&) = delete;
 
-    // The pool's per-frame step. Owned by the frame spine (FrameOrchestrator):
-    // exactly one call per app frame, ahead of every consumer's entry point,
-    // whether or not any consumer is active. In order it
-    //  - advances the backend's deferred-destruction clock and rewinds its
-    //    per-frame scratch cursor;
-    //  - drains the previous frame's build confirmations (IsBlasReady reflects
-    //    work that provably ran) and drops every BLAS on a mesh-registry
-    //    reload notification;
-    //  - sweeps the registry for new/changed BLAS candidates, but only while a
-    //    consumer holds a channel — an unclaimed pool creates no storage;
-    //  - purges the pool once it has gone unclaimed for
-    //    kUnclaimedFramesBeforePurge frames (the grace window lets a consumer
-    //    that toggles off and back on keep its BLASes).
+    // Advances backend GC, confirms prior builds, advances static BLAS
+    // compaction, sweeps new static meshes while claimed, or purges when idle.
     void BeginFrame();
 
-    // True when a BLAS became Ready in this frame's BeginFrame. A consumer
-    // whose TLAS refresh is gated on content changes ORs this in so a
-    // just-built mesh joins its TLAS without waiting for an epoch bump.
+    // Declares a kEarlySetup pass to record queued BLAS compaction queries and
+    // copies when pending work exists. Call once per frame after BeginFrame.
+    void ScheduleCompaction(Rendering::RenderGraph::RGFrame& frame);
+
+    // True when a BLAS became Ready or swapped to a compacted handle this frame.
+    // A destroyed BLAS does not set it: read GetBlasAddressEpoch for that.
     bool BlasBecameReadyThisFrame() const { return m_BlasBecameReadyThisFrame; }
+
+    // Bumped when a Ready BLAS moves to a new device address or is destroyed. Every TLAS channel holder compares it
+    // for inequality before it traces and refreshes its rows on a change. A device rebuild resets it to 0; the purge
+    // does not bump it, because it runs only while no channel is held.
+    uint64_t GetBlasAddressEpoch() const { return m_BlasAddressEpoch; }
+
+    // Static BLASes currently awaiting compaction query or copy completion.
+    uint32_t GetInFlightCompactionCount() const { return static_cast<uint32_t>(m_InFlightCompactions.size()); }
+    // Ready static BLASes eligible for compaction that have not started yet.
+    uint32_t GetUnstartedCompactionCount() const { return m_UnstartedCompactionCount; }
 
     bool IsBlasReady(uint32_t gpuMeshIndex) const;
     // 0 if the mesh has no BLAS yet or it is not yet Ready.
@@ -102,21 +89,21 @@ class SceneAccelerationStructureService
 
       private:
         friend class SceneAccelerationStructureService;
+        struct ClaimedBuild
+        {
+            uint32_t MeshIndex = 0;
+            Rendering::AccelerationStructureHandle Handle;
+        };
         std::atomic<bool> m_Executed{false};
-        std::vector<uint32_t> m_MeshIndexes;
+        // The handle makes a confirmation skip a BLAS that a later sweep put in the same row.
+        std::vector<ClaimedBuild> m_Builds;
     };
 
-    // Claims every BLAS build that is pending (created by BeginFrame's sweep,
-    // not yet Ready) and not already claimed this frame, reserving its
-    // backend scratch region. CLAIMED ONCE PER FRAME: if two consumers both
-    // call this the same frame, the second gets whatever the first left
-    // unclaimed (normally nothing), so each build is recorded once. A claimed
-    // build whose pass did not run is offered again next frame. `outToken` is set to nullptr
-    // when the returned list is empty (nothing to confirm); otherwise the
-    // caller must record every returned build via the backend
-    // (GetBackend()->RecordBlasBuild) inside its own RG pass exec and call
-    // MarkExecuted() on the token there.
-    std::vector<PendingBlasBuild> CollectPendingBuilds(std::shared_ptr<BuildConfirmToken>& outToken);
+    // Puts every pending BLAS build that no consumer claimed in this frame into `outBuilds` (cleared first) and reserves
+    // its scratch. `outToken` is null when `outBuilds` is empty; else record each build with RecordBlasBuild inside the
+    // caller's pass and call MarkExecuted() there. A build whose pass did not run is offered again next frame.
+    void CollectPendingBuilds(std::vector<PendingBlasBuild>& outBuilds,
+                              std::shared_ptr<BuildConfirmToken>& outToken);
 
     // A channel is a consumer's claim on the pool: acquire it on the first
     // frame the consumer traces, release it (which frees the consumer's own
@@ -142,6 +129,18 @@ class SceneAccelerationStructureService
     uint32_t GetBlasCount() const;
     uint64_t GetLiveBlasMemoryBytes() const;
 
+    /// Point-in-time GPU memory breakdown across the shared BLAS pool, live TLAS slots,
+    /// build scratch buffer, and published mesh-geometry descriptor table.
+    struct RaySceneMemoryStats
+    {
+        uint64_t BlasPoolBytes          = 0;
+        uint32_t LiveBlasCount          = 0;
+        uint64_t TlasBytes              = 0;
+        uint64_t BuildScratchBytes      = 0;
+        uint64_t MeshGeometryTableBytes = 0;
+    };
+    RaySceneMemoryStats GetMemoryStats() const;
+
     // GPU-visible per-mesh geometry descriptor, one row per Ready BLAS,
     // indexed by gpuMeshIndex (same indexing as GPUScene's own mesh buffer —
     // sized to GPUScene::GetMeshCount()). Lets a ray-hit shading kernel that
@@ -150,7 +149,7 @@ class SceneAccelerationStructureService
     // exactly the same {VertexAddress, IndexAddress, stride, first*, indexKind}
     // this service already computes host-side to build the BLAS — this only
     // republishes it as an SSBO. GLSL mirror: GE_MeshGeometryDesc in
-    // Includes/ddgi_hit_shade.glsl (std430, 32 B, locked by the static_assert below).
+    // Includes/ddgi_trace_common.glsl (std430, 40 B, locked by the static_assert below).
     // Sentinel UV0 byte offset: the mesh carries no UV0 stream.
     static constexpr uint32_t kNoUV0Offset = 0xFFFFFFFFu;
 
@@ -169,7 +168,7 @@ class SceneAccelerationStructureService
         uint32_t Pad               = 0;
     };
     static_assert(sizeof(MeshGeometryDescGPU) == 40,
-                 "MeshGeometryDescGPU must match Includes/ddgi_hit_shade.glsl's GE_MeshGeometryDesc (std430, 40 B)");
+                 "MeshGeometryDescGPU must match Includes/ddgi_trace_common.glsl's GE_MeshGeometryDesc (std430, 40 B)");
 
     // Uploads a row for every BLAS that became Ready since the last call and
     // was not yet published (host-visible persistently-mapped buffer; growth
@@ -197,12 +196,12 @@ class SceneAccelerationStructureService
     }
 
   private:
-    // Identity of the registry entry a BLAS was derived from — see
-    // RTShadowMaskService's original comment (unchanged reasoning, just no
-    // longer shadow-specific): the registry's unregister notification fires
-    // on every row-freeing path but not on a direct RegisterSubmesh that
-    // swaps content into the same handle/row, so the sweep revalidates every
-    // visited entry against this key and rebuilds on any divergence.
+    friend struct SceneAccelerationStructureServiceTestAccess;
+    uint32_t GetHeldChannelCount() const { return m_HeldChannelCount; }
+
+    // Identity of the registry entry a BLAS was derived from. The sweep drops the BLAS when a visited entry's key differs
+    // (an in-place swap, a moved suballocation, a freed row that another mesh took); after a registry notification it
+    // also drops each BLAS whose row it does not visit.
     struct BlasSourceKey
     {
         uint64_t ContentHash      = 0;
@@ -219,11 +218,19 @@ class SceneAccelerationStructureService
     };
     static BlasSourceKey MakeSourceKey(const Rendering::MeshGPUEntry& entry);
 
+    enum class BlasCompactionState : uint8_t
+    {
+        NotStarted,
+        InFlight,
+        Done,
+    };
+
     struct MeshBlas
     {
         Rendering::AccelerationStructureHandle Handle;
         uint64_t Address = 0;
         bool Ready       = false;
+        BlasCompactionState CompactionState = BlasCompactionState::NotStarted;
         // The m_ClaimFrame value at which CollectPendingBuilds last claimed
         // this build (0 = never). Compared against the CURRENT m_ClaimFrame
         // rather than reset with an O(BLAS count) sweep every frame: once
@@ -238,10 +245,34 @@ class SceneAccelerationStructureService
         // not have to go back to the registry entry.
         uint32_t UV0OffsetBytes = kNoUV0Offset;
         BlasSourceKey Source;
+        // The m_ClaimFrame of the last retire sweep that visited this BLAS's row.
+        uint64_t SeenSweep = 0;
     };
+    using BlasMap = FastHashMap<uint32_t, MeshBlas>;
 
     bool ConfirmExecutedBuilds();
+    void AdvanceCompactions();
     void SweepRegistryForNewBlas();
+    // Destroys the BLAS at `it` and removes it from the compaction bookkeeping and the published rows. A Ready
+    // BLAS bumps the address epoch, because a consumer TLAS can name it. Returns the iterator after the erased entry.
+    BlasMap::iterator DropBlas(BlasMap::iterator it);
+    // After a registry notification: drops each BLAS that the sweep did not visit (its row was freed).
+    void DropBlasOfFreedRows();
+    // After a registry notification while no channel is held: a consumer that claims a channel reads the pool before
+    // the next sweep runs, so every BLAS and attribute row goes. No consumer TLAS exists to name them.
+    void DropEveryBlas();
+    // False while the content of a row whose BLAS was dropped for a content change still changes.
+    bool ContentHeldSinceItChanged(uint32_t gpuMeshIndex, const BlasSourceKey& source);
+
+    // A row whose BLAS was dropped because its content changed, with the key of its content at the last sweep.
+    // The row builds again only when one sweep finds the same key: a mesh whose content changes every frame
+    // (an animated morph target) would build a BLAS each frame that is stale before a TLAS can name it.
+    struct SettlingRow
+    {
+        BlasSourceKey Source;
+        uint64_t SeenSweep = 0;  // m_ClaimFrame of the last sweep that visited the row
+    };
+    FlatMap<uint32_t, SettlingRow> m_SettlingRows;
     void RetireMeshGeometryBuffers();
     void PurgePool();
 
@@ -250,9 +281,12 @@ class SceneAccelerationStructureService
     Rendering::GPUScene* m_GpuScene                     = nullptr;
     Rendering::IAccelerationStructureBackend* m_Backend = nullptr;
 
-    // gpuMeshIndex (GPUScene mesh SSBO slot == GPUInstance.meshIndex) → BLAS.
-    std::unordered_map<uint32_t, MeshBlas> m_BlasByMeshIndex;
-    uint64_t m_ClaimFrame = 0;  // bumped by BeginFrame; see MeshBlas::ClaimedFrame
+    // gpuMeshIndex (GPUScene mesh SSBO slot == GPUInstance.meshIndex) -> BLAS.
+    BlasMap m_BlasByMeshIndex;
+    std::vector<uint32_t> m_InFlightCompactions;
+    uint32_t m_UnstartedCompactionCount = 0;
+    uint64_t m_ClaimFrame       = 0;  // bumped by BeginFrame; see MeshBlas::ClaimedFrame
+    uint64_t m_BlasAddressEpoch = 0;
 
     // Outstanding confirmations from CollectPendingBuilds, drained at the
     // START of each BeginFrame (render-thread-only mutation of Ready).
@@ -260,6 +294,8 @@ class SceneAccelerationStructureService
 
     // Unsubscribes on destruction; safe even if the registry died first.
     ScopedSubscription m_ReloadSubscription;
+    // Set by a registry notification (a freed row, a reload, a follow-material change). A claimed sweep reads it
+    // and drops the BLASes of freed rows; an unclaimed BeginFrame reads it and drops every BLAS.
     std::atomic<bool> m_ReloadPending{false};
 
     // Skip tripwires for the summary log (fail-visible, never silent) —
@@ -269,24 +305,18 @@ class SceneAccelerationStructureService
     uint64_t m_RebuiltStaleBlas   = 0;
     bool m_WarnedDegenerate       = false;
 
-    // Mesh geometry descriptor publication (host-visible, persistently
-    // mapped; grown by recreate-and-copy like MeshGPURegistry's pools). A
-    // growth event retires the OLD buffer rather than destroying it
-    // immediately — a still-in-flight frame's compute dispatch may hold a
-    // descriptor bound to it (same hazard, same fix as
-    // RTShadowMaskService::m_RetiredInstanceBuffers).
+    // Mesh geometry descriptors: host-visible, persistently mapped, grown by recreate-and-copy. A growth retires the
+    // old buffer for the frames-in-flight margin, because a compute dispatch of a frame in flight can still read it.
     Rendering::BufferHandle m_MeshGeometryBuffer{};
     void* m_MeshGeometryMapped        = nullptr;
     uint32_t m_MeshGeometryCapacity   = 0;  // rows the current buffer can hold
     uint32_t m_HeldChannelCount = 0;  // claims on the pool; see AcquireTlasChannel
     uint64_t m_UnclaimedFrames  = 0;  // consecutive BeginFrames with no claim
     bool m_BlasBecameReadyThisFrame = false;
-    // gpuMeshIndex values already written into m_MeshGeometryBuffer — avoids
-    // re-uploading every Ready mesh's row every frame.
-    std::unordered_map<uint32_t, bool> m_MeshGeometryPublished;
-    // Geometry rows with no BLAS of their own, keyed by gpuMeshIndex and refreshed by the sweep: bind-pose rows for
-    // skinned meshes (PublishMeshGeometry), and the source rows of derived mesh rows.
-    std::unordered_map<uint32_t, MeshGeometryDescGPU> m_AttributeRows;
+    // gpuMeshIndex values already written into m_MeshGeometryBuffer.
+    FastHashMap<uint32_t, bool> m_MeshGeometryPublished;
+    // Geometry rows without a static BLAS: bind-pose skinned rows and derived rows.
+    FastHashMap<uint32_t, MeshGeometryDescGPU> m_AttributeRows;
     // A derived mesh row (MeshGPURegistry::AcquireDerivedRow) draws its source's geometry: it builds no BLAS, reads its
     // source's, and gets its source's geometry row. Derived gpuMeshIndex -> source gpuMeshIndex, refilled each sweep.
     FlatMap<uint32_t, uint32_t> m_SourceOfDerivedRow;

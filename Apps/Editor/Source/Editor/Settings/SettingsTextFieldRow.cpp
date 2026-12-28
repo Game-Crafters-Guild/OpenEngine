@@ -70,7 +70,7 @@ std::string BrowseFor(SettingsFieldDescriptor::PathField::Kind kind, const std::
     if (!currentPath.empty() && std::filesystem::exists(currentPath, ec))
         initial = currentPath;
     const std::filesystem::path picked = kind == SettingsFieldDescriptor::PathField::Kind::Directory
-                                             ? Platform::SelectFolder(initial)
+                                             ? Platform::SelectFolder(Platform::FolderPurpose::Location, initial)
                                              : Platform::SelectFile(initial);
     return picked.string();
 }
@@ -157,7 +157,8 @@ SettingsTextFieldRow CreateSettingsTextFieldRow(const SettingsTextFieldRowConfig
     fieldPtr->RegisterEventHandler(kEventFocusOut, [fieldPtr, commit](UIEvent&) { commit(fieldPtr->GetValue()); });
     result.Row->AddChild(std::move(field));
 
-    if (config.BrowseKind.has_value())
+    if (config.BrowseKind.has_value() && (*config.BrowseKind != SettingsFieldDescriptor::PathField::Kind::Directory ||
+                                          Platform::SupportsFolderPicker(Platform::FolderPurpose::Location)))
     {
         const SettingsFieldDescriptor::PathField::Kind kind = *config.BrowseKind;
         auto browse = std::make_unique<Button>();

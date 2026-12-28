@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include "Rendering/Materials/MaterialValidation.h"
+#include "Rendering/Materials/Shader/ShaderPropertyTable.h"
 
 #include <array>
 #include <string>
@@ -119,6 +120,37 @@ TEST(FindIgnoredMaterialKeys, ASurfaceWithoutDeclarationsIgnoresNothing)
     table.pop_back();
     const MaterialPropertyMap properties{{"transmissionWeight", 1.0f}, {"specularIor", 1.33f}};
     EXPECT_TRUE(FindIgnoredMaterialKeys(table, properties, MaterialKeyword::Transmission).empty());
+}
+
+TEST(FindIgnoredMaterialKeys, VertexModifierDeclarationsOnUndeclaredSurfaceIgnoreNothing)
+{
+    std::vector<ShaderProperty> table = DeclaredSurfaceTable();
+    table.pop_back();
+    ShaderProperty modifierProp = Declared("amount", ShaderPropertyType::Float, true);
+    modifierProp.Origin = ShaderPropertyOrigin::VertexModifier;
+    table.push_back(std::move(modifierProp));
+
+    const MaterialPropertyMap properties{
+        {"transmissionWeight", 1.0f}, {"specularIor", 1.33f}, {"alphaCutoff", 0.3f}, {"amount", 0.2f}};
+    EXPECT_TRUE(FindIgnoredMaterialKeys(
+                    table, properties, MaterialKeyword::Transmission | MaterialKeyword::AlphaTest)
+                    .empty());
+}
+
+TEST(FindIgnoredMaterialKeys, SurfacePropertyRedeclaredByVertexModifierStillFlagsIgnoredAdapterKeys)
+{
+    const ShaderPropertyTable built = BuildShaderPropertyTable(
+        {ShaderPropertySource{"// @property float alphaCutoff default=0.5\n"
+                              "// @property float specularIor default=1.5\n",
+                              "adapter_forward.glsl", ShaderPropertyOrigin::Adapter},
+         ShaderPropertySource{"// @property float sharedParam default=0.5\n", "surface.glsl",
+                              ShaderPropertyOrigin::Surface},
+         ShaderPropertySource{"// @property float sharedParam default=0.25\n", "modifier.glsl",
+                              ShaderPropertyOrigin::VertexModifier}});
+    ASSERT_FALSE(built.Rejected());
+    const MaterialPropertyMap properties{{"sharedParam", 0.75f}, {"specularIor", 1.33f}};
+    EXPECT_EQ(Names(FindIgnoredMaterialKeys(built.Properties, properties, MaterialKeyword::None)),
+              (std::vector<std::string>{"specularIor"}));
 }
 
 TEST(MaterialValidation, DeclaredKeysAreKnownAndProduceNoIssues)

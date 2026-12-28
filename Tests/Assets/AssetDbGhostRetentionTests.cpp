@@ -98,12 +98,12 @@ struct RetentionHarness
     bool Reconcile(ReconcileStats& outStats,
                    const ReconcileGhostRetention& retention = {},
                    std::vector<GUID>* outCollected = nullptr,
-                   const std::vector<ReconcileScanNewFile>* scanNewFiles = nullptr)
+                   const std::vector<IAssetDbCache::UnpairedFile>* unpairedFiles = nullptr)
     {
         const AssetIgnoreRules rules = AssetIgnoreRules::CreateDefault();
         return StartupReconcileAssetDatabase(Root, rules, Store, &Cache,
                                              ReconcileIdentityScheme::Derived, nullptr, nullptr,
-                                             scanNewFiles, retention, outStats, nullptr,
+                                             unpairedFiles, /*hasGaps*/ false, retention, outStats, nullptr,
                                              outCollected);
     }
 
@@ -524,10 +524,10 @@ TEST(AssetDbGhostRetention, UnstampedGhostStartsItsClockOnSightRatherThanAgingOu
 // The invariants that hold whatever the policy says
 // ---------------------------------------------------------------------------
 
-// Her acceptance requirement is that a deleted asset's references resolve to
-// its tombstone rather than to nothing. Anything still pointing at a ghost
-// keeps it alive regardless of age or healability — the same predicate the
-// live-delete path uses to choose tombstone over removal.
+// A deleted asset's references resolve to its tombstone rather than to nothing,
+// so anything still pointing at a ghost keeps it alive regardless of age or
+// healability — the same predicate the live-delete path uses to choose
+// tombstone over removal.
 TEST(AssetDbGhostRetention, ReferencedGhostsAreRetainedUnderAnyPolicy)
 {
     RetentionHarness h("ge_s3_referenced");
@@ -634,14 +634,14 @@ TEST(AssetDbGhostRetention, HealTakesPrecedenceOverCollection)
     ASSERT_TRUE(h.Store.UpsertAsset(newRec, nullptr));
     ASSERT_TRUE(h.Cache.UpsertAsset(newRec, nullptr));
 
-    ReconcileScanNewFile candidate{};
+    IAssetDbCache::UnpairedFile candidate{};
     candidate.Guid = newGuid;
     candidate.CanonicalRel = "sub/after.txt";
     candidate.Size = 7;
     candidate.Mtime = 1234;
     candidate.FileId = "fileid-sub/before.txt"; // The OS identity the ghost carried.
     candidate.ContentHash = "hash-sub/before.txt";
-    const std::vector<ReconcileScanNewFile> candidates{candidate};
+    const std::vector<IAssetDbCache::UnpairedFile> candidates{candidate};
 
     ReconcileStats stats;
     std::vector<GUID> collected;
@@ -848,6 +848,39 @@ TEST(AssetDbGhostRetention, CollectedGhostLeavesTheRegistryAndTheMissingList)
     });
 
     fs::remove_all(root, ec);
+}
+
+// The record of a ghost is resident, so only the question for the file tells that the asset is gone. The registry keeps
+// the answer for a file that is there. It asks the disk again for a ghost, because a drive that was away for a moment
+// brings its files back without a notice.
+TEST(AssetDbGhostRetention, AGhostHasNoFileUntilItsFileIsBack)
+{
+    namespace fs = std::filesystem;
+    const TestUtils::ScopedTempDir root{TestUtils::MakeUniqueTempDirectory("ge_ghost_has_file")};
+    const fs::path doomed = root.Path() / "sub" / "doomed.txt";
+    const fs::path keep = root.Path() / "sub" / "keep.txt";
+    WriteGhostTestFile(doomed, "content");
+    WriteGhostTestFile(keep, "keeper");
+    // The second session is the first one with the snapshot of a close.
+    RunRetentionSession(root.Path(), 0, false, [](AssetRegistry& reg) { ASSERT_TRUE(reg.SaveToFile({})); });
+    RunRetentionSession(root.Path(), 0, false, [](AssetRegistry&) {});
+    fs::remove(doomed);
+
+    RunRetentionSession(root.Path(), 0, false, [&](AssetRegistry& reg) {
+        const auto pinned = reg.ProjectSourcePinned();
+        ASSERT_TRUE(pinned && pinned->Store);
+        const GUID gone = FindGuidByStorePath(*pinned, "sub/doomed.txt");
+        const GUID kept = FindGuidByStorePath(*pinned, "sub/keep.txt");
+        ASSERT_TRUE(reg.HasAssetMetadata(gone)) << "no record without a file, so the question proves nothing";
+        EXPECT_FALSE(reg.HasAssetFile(gone));
+        EXPECT_TRUE(reg.HasAssetFile(kept));
+        EXPECT_FALSE(reg.HasAssetFile(GUID::Generate()));
+
+        fs::remove(keep);
+        EXPECT_TRUE(reg.HasAssetFile(kept)) << "the second question went to the disk again";
+        WriteGhostTestFile(doomed, "content");
+        EXPECT_TRUE(reg.HasAssetFile(gone)) << "the file is back";
+    });
 }
 
 // ---------------------------------------------------------------------------

@@ -1,0 +1,19 @@
+{
+  "alphaMode": "Blend",
+  "doubleSided": false,
+  "lightingModel": "StandardPBR",
+  "materialName": "GlassBlend",
+  "properties": {
+    "metallic": 0.0,
+    "roughness": 0.1,
+    "baseColor": [
+      0.6,
+      0.8,
+      1.0,
+      0.25
+    ]
+  },
+  "schemaVersion": 3,
+  "surfaceShader": "Surfaces/standard_pbr.glsl",
+  "textures": {}
+}

@@ -1,4 +1,5 @@
 #include "Logger/Logger.h"
+#include "Rendering/Core/Pipeline/FramePipelineWork.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
 
 // Engine stage/access mask bits. (Header drags the old RenderGraph.h include
@@ -50,6 +51,41 @@ void BuildPassEndMarkerName(const char* name, char (&out)[kPassMarkerNameCapacit
     std::memcpy(out + baseLength, kPassEndMarkerSuffix, kSuffixLength + 1);
 }
 
+// Diagnostic: feed the global marker ring per pass so a GPU-loss dump
+// (DumpRecentDiagnosticMarkers) names the passes in the hung frame. Off by
+// default (the ring is a cross-list global; a per-pass write every frame is
+// pure overhead outside a hang investigation). Enable with GE_VK_DEBUG_MARKERS.
+// GE_VK_GPU_CHECKPOINTS implies it: markers are what carry GPU
+// checkpoints, so arming checkpoints without per-pass markers would
+// leave every render-graph pass invisible to the executed-side dump.
+bool PassDiagnosticMarkersEnabled()
+{
+    static const bool kEnabled =
+        std::getenv("GE_VK_DEBUG_MARKERS") != nullptr || std::getenv("GE_VK_GPU_CHECKPOINTS") != nullptr;
+    return kEnabled;
+}
+
+// Sets the start marker of a pass (PassDiagnosticMarkersEnabled).
+void SetPassStartMarker(CommandList& commands, const char* name)
+{
+    if (PassDiagnosticMarkersEnabled())
+        commands.SetMarker(name);
+}
+
+// Closing bracket for the start marker, so a device-loss dump can tell
+// "this pass began" from "this pass retired": with only the start
+// marker, the newest executed checkpoint names the last pass that was
+// ENTERED, which reads as the culprit even when it completed and the
+// real fault is in the next pass's work. Set after EndRenderPass.
+void SetPassEndMarker(CommandList& commands, const char* name)
+{
+    if (!PassDiagnosticMarkersEnabled())
+        return;
+    char endMarker[kPassMarkerNameCapacity];
+    BuildPassEndMarkerName(name, endMarker);
+    commands.SetMarker(endMarker);
+}
+
 // "Everything": the engine has no single all-commands bit; the union is the
 // faithful translation of an execution dependency on all prior work.
 const uint64_t kAllEngineStages =
@@ -89,7 +125,9 @@ uint64_t ToEngineAccessMask(uint32_t a)
     // closest read scope on the same stage.
     if (a & (RGAccessMask::IndexRead | RGAccessMask::VertexAttribRead))
         m |= Bit(ResourceAccessMask::VertexAttributeRead);
-    if (a & (RGAccessMask::UniformRead | RGAccessMask::ShaderRead))
+    if (a & RGAccessMask::UniformRead)
+        m |= Bit(ResourceAccessMask::UniformRead);
+    if (a & RGAccessMask::ShaderRead)
         m |= Bit(ResourceAccessMask::ShaderRead);
     if (a & RGAccessMask::ShaderWrite)
         m |= Bit(ResourceAccessMask::ShaderWrite);
@@ -139,6 +177,17 @@ IDevice::QueueType ToQueueType(uint8_t physicalQueue)
     return static_cast<IDevice::QueueType>(physicalQueue);
 }
 
+static_assert(static_cast<uint8_t>(RGQueue::Graphics) == static_cast<uint8_t>(IDevice::QueueType::Graphics) &&
+              static_cast<uint8_t>(RGQueue::Compute) == static_cast<uint8_t>(IDevice::QueueType::Compute) &&
+              static_cast<uint8_t>(RGQueue::Transfer) == static_cast<uint8_t>(IDevice::QueueType::Transfer));
+
+// The queue that runs a physical queue's submissions. The submission's label can name an
+// aliased logical queue; the physical queue is the one that records and submits the commands.
+RGQueue ToRGQueue(uint8_t physicalQueue)
+{
+    return static_cast<RGQueue>(physicalQueue);
+}
+
 RenderPassDesc::LoadOp ToLoadOp(RGLoadOp op)
 {
     switch (op)
@@ -182,6 +231,16 @@ void CopyRowName(char (&destination)[N], std::string_view first, std::string_vie
     destination[used] = '\0';
 }
 
+// True when pass `p` declares an access that writes every pixel (RGGraph::WriteEveryPixel). The plan culls the
+// writer before such an access, so an idle pass must not declare one.
+[[maybe_unused]] bool DeclaresEveryPixelWrite(const RGGraph& graph, RGPassId p)
+{
+    for (const RGAccessRecord& access : graph.Accesses())
+        if (access.Pass == p && access.WritesEveryPixel)
+            return true;
+    return false;
+}
+
 } // namespace
 
 void CrossQueueConsumerSrcScope(RGQueue consumerQueue, uint64_t& outStageMask,
@@ -218,8 +277,12 @@ RGFrame::~RGFrame()
 
 void RGFrame::SetPhysicalQueueMap(const uint8_t physicalOfLogical[3])
 {
-    for (int i = 0; i < 3; ++i)
-        m_PhysicalQueueOf[i] = physicalOfLogical[i];
+    if (std::equal(m_PhysicalQueueOf, m_PhysicalQueueOf + kQueueCount, physicalOfLogical))
+        return;
+    // Single-queue frames rely on submission order for transient reuse. Finish this stream's
+    // outstanding work before a different queue can acquire any of those resources.
+    WaitForPendingWork();
+    std::copy_n(physicalOfLogical, kQueueCount, m_PhysicalQueueOf);
 }
 
 CommandList* RGFrame::GetOrCreateCommandList(uint8_t physicalQueue)
@@ -293,8 +356,6 @@ void RGFrame::BuildRenderPassDesc(uint32_t attFirst, uint32_t attCount, RenderPa
         if (rec.IsDepth)
         {
             out.depthTarget = handle;
-            if (rec.Resolve != kInvalidId)
-                out.resolveDepthTarget = TextureHandle(PhysicalOf(rec.Resolve));
             out.depthReadOnly = rec.ReadOnly;
             out.depthLoadOp = ToLoadOp(rec.Ops.Load);
             out.depthStoreOp = ToStoreOp(rec.Ops.Store);
@@ -338,108 +399,204 @@ void RGFrame::BuildRenderPassDesc(uint32_t attFirst, uint32_t attCount, RenderPa
 #endif
 }
 
-void RGFrame::MarkRecordSecondary(RGPassId p)
+void RGFrame::MarkRecordOnWorker(RGPassId p, uint32_t draws)
 {
-    if (m_PassRecordSecondary.size() <= p)
-        m_PassRecordSecondary.resize(p + 1, 0);
-    m_PassRecordSecondary[p] = 1;
+    if (draws < m_MinWorkerPassDraws)
+        return;
+    if (m_PassRecordsOnWorker.size() <= p)
+        m_PassRecordsOnWorker.resize(p + 1, 0);
+    m_PassRecordsOnWorker[p] = 1;
 }
 
-// A2.4-P0-R env kill switch — read once. `=0` (or unset) is the byte-identical
-// serial fallback (§A2.4-D3): with it off, RecordAndSubmit forks nothing and the
-// R2 loop records every pass interior inline, exactly as pre-fork.
-static bool ParallelRecordEnabled()
+void RGFrame::MarkIdle(RGPassId p)
 {
-    static const bool kEnabled = []() {
-        const char* e = std::getenv("GE_PARALLEL_RECORD");
-        return e != nullptr && e[0] != '0' && e[0] != '\0';
-    }();
-    return kEnabled;
+    if (m_PassIdle.size() <= p)
+        m_PassIdle.resize(p + 1, 0);
+    m_PassIdle[p] = 1;
 }
 
-uint32_t RGFrame::RecordSecondariesParallel()
+uint32_t RGFrame::CollectWorkerPasses(const RGSubmission& sub)
 {
-    // Requires an injected fork primitive; empty ⇒ serial fallback. m_ScratchAttRange
-    // is already built by the caller (attachment ranges per pass id).
-    if (!m_RecordParallel)
+    m_ScratchWorkerPasses.clear();
+    if (!m_RecordParallel || !m_Device->GetCapabilities().supportsPassRecordingOnWorkers)
         return 0;
-
-    const size_t passCount = m_Graph.PassCount();
-    m_Secondary.clear();
-    m_Secondary.resize(passCount); // default-constructs null unique_ptrs (no copy)
-
-    // Eligible = flagged RecordInSecondary AND has attachments (a secondary
-    // inherits the primary's render pass; an attachment-less pass has none).
-    std::vector<RGPassId> eligible;
-    for (RGPassId p : m_Graph.ScheduledOrder())
+    // A statistics frame records every pass inline: the pass and scope queries share one
+    // record state (m_ScopeRecord), and the scope queries take their indices as they record.
+    if (m_ProfilingEnabled && m_PipelineStatisticsEnabled)
+        return 0;
+    // A pass that records on a worker is a raster pass with attachments.
+    if (ToQueueType(sub.PhysicalQueue) != IDevice::QueueType::Graphics)
+        return 0;
+    const auto& order = m_Graph.ScheduledOrder();
+    for (uint32_t si = sub.ScheduledFirst; si < sub.ScheduledFirst + sub.ScheduledCount; ++si)
     {
-        if (!RecordsSecondaryPass(p))
+        const RGPassId p = order[si];
+        // An idle pass records only its barriers, inline.
+        if (!MayRecordOnWorker(p) || m_ScratchAttRange[p].second == 0 || IsPassIdle(p))
             continue;
-        if (p >= m_ScratchAttRange.size() || m_ScratchAttRange[p].second == 0)
-            continue;
-        eligible.push_back(p);
+        m_ScratchWorkerPasses.push_back({p, ~0u});
     }
-    if (eligible.empty())
-        return 0;
+    if (m_ScratchWorkerPasses.size() < m_MinWorkerPasses)
+        m_ScratchWorkerPasses.clear();
+    for (const RGWorkerPass& worker : m_ScratchWorkerPasses)
+        m_ScratchRecordsOnWorker[worker.Pass] = 1;
+    const uint32_t count = static_cast<uint32_t>(m_ScratchWorkerPasses.size());
+    if (m_WorkerRecords.size() < count)
+        m_WorkerRecords.resize(count);
+    return count;
+}
 
-    // Fork each eligible pass's interior into its OWN secondary command list from
-    // the worker's OWN per-thread pool (CreateSecondaryCommandList is thread-local).
-    // Each worker writes a distinct m_Secondary[eligible[k]] slot (pre-sized), so
-    // no slot races. m_RecordParallel joins before it returns.
-    m_RecordParallel(static_cast<uint32_t>(eligible.size()), [this, &eligible](uint32_t k) {
-        const RGPassId p = eligible[k];
-        const auto attRange = m_ScratchAttRange[p];
+void RGFrame::ReservePassRows(const RGSubmission& sub, IQueryPool* queryPool, bool queueHasTimestamps,
+                              CommandList* familyOf)
+{
+    const auto& order = m_Graph.ScheduledOrder();
+    uint32_t worker = 0;
+    for (uint32_t si = sub.ScheduledFirst; si < sub.ScheduledFirst + sub.ScheduledCount; ++si)
+    {
+        const RGPassId p = order[si];
+        if (IsPassIdle(p))
+            continue; // an idle pass has no profiler row
+        const char* name = m_Graph.PassName(p);
+        RGPassTiming t;
+        CopyRowName(t.Name, name ? name : "RGPass", {});
+        t.PassId = p;
+        t.Phase = m_Graph.PassPhase(p);
+        t.Queue = ToRGQueue(sub.PhysicalQueue);
+        t.QueueSupportsTimestamps = queueHasTimestamps;
+        // A pass writes its begin and its end timestamp before the next pass begins.
+        if (queueHasTimestamps)
+        {
+            t.BeginQuery = queryPool->ReserveTimestamp(familyOf);
+            t.EndQuery = queryPool->ReserveTimestamp(familyOf);
+        }
+        if (worker < m_ScratchWorkerPasses.size() && m_ScratchWorkerPasses[worker].Pass == p)
+            m_ScratchWorkerPasses[worker++].Row = static_cast<uint32_t>(m_ProfilingCurrent.size());
+        m_ProfilingCurrent.push_back(t);
+    }
+}
 
-        // Derive the secondary's inheritance formats the SAME way the pipeline
-        // variants do (BuildCurrentFormatKey over this pass's attachments) —
-        // guaranteed to match the primary's BeginRenderPass rendering formats and
-        // the pipelines compiled for this pass.
-        RGContext ctx;
-        ctx.m_Frame = this;
-        ctx.m_Pass = p;
-        ctx.m_AttFirst = attRange.first;
-        ctx.m_AttCount = attRange.second;
-        ctx.m_KeyDirty = true;
-        const PipelineFormatKey fk = ctx.BuildCurrentFormatKey();
+void RGFrame::NoteAttachmentLayouts(uint32_t attFirst, uint32_t attCount, const RenderPassDesc& desc,
+                                    std::vector<ResourceBarrier>& out) const
+{
+    auto note = [this, &out](RGResourceId texture, uint32_t baseMip, uint32_t baseLayer, uint32_t layerCount)
+    {
+        ResourceBarrier barrier{};
+        barrier.type = ResourceBarrier::Texture;
+        barrier.textureHandle = TextureHandle(PhysicalOf(texture));
+        barrier.stateAfter = ResourceState::RenderTarget;
+        barrier.subresource = {baseMip, 1u, baseLayer, layerCount};
+        out.push_back(barrier);
+    };
+    auto layersOf = [this](RGResourceId texture)
+    {
+        const uint32_t layers = m_Graph.ResourceDesc(texture).ArrayLayers;
+        return layers > 0 ? layers : 1u;
+    };
+    // BeginRenderPass checks the layouts of the color and resolve attachments only.
+    for (uint32_t i = attFirst; i < attFirst + attCount; ++i)
+    {
+        const RGAttachmentRec& rec = m_Attachments[i];
+        if (rec.IsDepth)
+            continue;
+        const uint32_t s = rec.Slot;
+        if (desc.useColorView[s])
+            note(rec.Tex, desc.colorViewDesc[s].baseMip, desc.colorViewDesc[s].baseLayer,
+                 desc.colorViewDesc[s].layerCount);
+        else
+            note(rec.Tex, 0u, 0u, layersOf(rec.Tex));
+        if (rec.Resolve != kInvalidId)
+            note(rec.Resolve, 0u, 0u, layersOf(rec.Resolve));
+    }
+}
 
-        CommandList::SecondaryBeginInfo info{};
-        constexpr uint32_t kMaxSecondaryColors =
-            sizeof(info.colorFormats) / sizeof(info.colorFormats[0]);
-        info.colorAttachmentCount =
-            fk.ColorCount < kMaxSecondaryColors ? fk.ColorCount : kMaxSecondaryColors;
-        for (uint32_t i = 0; i < info.colorAttachmentCount; ++i)
-            info.colorFormats[i] = static_cast<uint32_t>(fk.ColorFormats[i]);
-        info.depthFormat = static_cast<uint32_t>(fk.DepthFormat);
-        info.sampleCount = fk.RasterizationSamples;
-        // Depth read-only is NOT a format, so it does not travel in the variant
-        // key: take it from the very RenderPassDesc phase R2 begins this pass
-        // with, so the two cannot diverge. It has to be conveyed — a pass filled
-        // by secondaries records no state on the primary, so the secondary is
-        // the only place vkCmdSetDepthWriteEnable(VK_FALSE) is ever issued, and
-        // a read-only attach's STORE_OP_NONE preserves the contents only while
-        // nothing writes the attachment. BuildRenderPassDesc is const and reads
-        // only per-pass declaration state — safe on a record worker.
-        RenderPassDesc rp;
-        BuildRenderPassDesc(attRange.first, attRange.second, rp);
-        info.depthReadOnly = rp.depthReadOnly;
+void RGFrame::RecordWorkerPass(uint32_t index, uint8_t physicalQueue, IQueryPool* queryPool)
+{
+    const RGWorkerPass& worker = m_ScratchWorkerPasses[index];
+    RGWorkerRecord& record = m_WorkerRecords[index];
+    // Made on the first worker that records it. Begin takes a buffer of the calling thread's pool. The
+    // first record of a job thread allocates that thread's pool entry and buffers (AcquireThreadPoolEntry):
+    // about 3 requests, once per job thread and device generation.
+    if (!record.Commands)
+        record.Commands = m_Device->CreateCommandList(ToQueueType(physicalQueue));
+    CommandList* cl = record.Commands.get();
+    const RGPassId p = worker.Pass;
+    const char* name = m_Graph.PassName(p) ? m_Graph.PassName(p) : "RGPass";
 
-        std::unique_ptr<CommandList> sec =
-            m_Device->CreateSecondaryCommandList(IDevice::QueueType::Graphics);
-        if (!sec)
-            return; // graceful fallback: null slot ⇒ R2 records this pass inline
+    cl->Begin();
+    cl->BeginEvent(name);
+    SetPassStartMarker(*cl, name);
 
-        sec->BeginSecondary(info);
-        ctx.Cmd = sec.get();
+    const auto attRange = m_ScratchAttRange[p];
+    RenderPassDesc rp;
+    BuildRenderPassDesc(attRange.first, attRange.second, rp);
+    rp.mayDrawIndirectCount = (m_ScratchPassReadsIndirect[p] != 0u);
+    // The inline list before this one holds the barriers into the attachment layouts. Note them
+    // here, so that BeginRenderPass adds no transition of its own.
+    record.AttachmentLayouts.clear();
+    NoteAttachmentLayouts(attRange.first, attRange.second, rp, record.AttachmentLayouts);
+    cl->RecordStateAfterBarriers(record.AttachmentLayouts);
+
+    RGPassTiming* timing = worker.Row != ~0u ? &m_ProfilingCurrent[worker.Row] : nullptr;
+    std::chrono::steady_clock::time_point cpuBegin{};
+    if (timing)
+    {
+        if (queryPool)
+            queryPool->WriteReservedTimestamp(cl, timing->BeginQuery);
+        cpuBegin = std::chrono::steady_clock::now();
+    }
+
+    cl->BeginRenderPass(rp);
+    RGContext ctx;
+    ctx.m_Frame = this;
+    ctx.Cmd = cl;
+    ctx.m_Pass = p;
+    ctx.m_AttFirst = attRange.first;
+    ctx.m_AttCount = attRange.second;
+    ctx.m_KeyDirty = true;
+    {
+        const FramePipelineWork::PassScope passScope(name);
         m_Exec[p].Invoke(m_Exec[p].Fn, ctx);
-        sec->End();
-        m_Secondary[p] = std::move(sec);
-    });
+    }
+    cl->EndRenderPass();
 
-    uint32_t forked = 0;
-    for (RGPassId p : eligible)
-        if (m_Secondary[p])
-            ++forked;
-    return forked;
+    if (timing)
+    {
+        if (queryPool)
+            queryPool->WriteReservedTimestamp(cl, timing->EndQuery);
+        timing->CpuMs =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cpuBegin).count();
+    }
+    SetPassEndMarker(*cl, name);
+    cl->EndEvent();
+    cl->End();
+}
+
+CommandList* RGFrame::BeginInlineSegment(uint8_t physicalQueue, uint32_t segment, const CommandList& previous)
+{
+    auto& segments = m_InlineSegments[physicalQueue];
+    if (segments.size() < segment)
+        segments.resize(segment);
+    auto& cl = segments[segment - 1];
+    if (!cl)
+        cl = m_Device->CreateCommandList(ToQueueType(physicalQueue));
+    cl->Begin();
+    cl->InheritLayoutRecord(previous);
+    return cl.get();
+}
+
+void RGFrame::RecordPassBarriers(CommandList& commands)
+{
+    if (!m_ScratchPassBarriers.empty())
+    {
+        const auto emitBegin = std::chrono::steady_clock::now();
+        commands.BarrierBatch(m_ScratchPassBarriers);
+        m_Stats.BarrierEmitMs +=
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - emitBegin).count();
+        ++m_Stats.BarrierBatchesEmitted;
+        m_Stats.BarriersEmitted += static_cast<uint32_t>(m_ScratchPassBarriers.size());
+    }
+    if (!m_ScratchRelocatedBarriers.empty())
+        commands.RecordStateAfterBarriers(m_ScratchRelocatedBarriers);
 }
 
 void RGFrame::RecordAndSubmit()
@@ -471,17 +628,9 @@ void RGFrame::RecordAndSubmit()
         if (a.Access == RGAccess::IndirectRead)
             m_ScratchPassReadsIndirect[a.Pass] = 1u;
 
-    // ── Phase R1 (A2.4-P0-R): fork the RecordInSecondary passes' interiors onto
-    // job-system workers into per-pass secondaries. Off ⇒ m_Secondary stays empty
-    // and the R2 loop below records every interior inline (serial fallback). The
-    // whole R1/R2 split is byte-identical to pre-fork when the env kill switch is
-    // off or no pool is injected. Barriers / BeginRenderPass / submit stay serial.
-    m_Secondary.clear();
-    // A query active across vkCmdExecuteCommands needs inherited queries, so a
-    // frame with pipeline statistics on records every pass inline.
+    // Per pass id: 1 when the pass records on a worker (CollectWorkerPasses fills it per submission).
+    m_ScratchRecordsOnWorker.assign(passCount, 0u);
     const bool statisticsOn = m_ProfilingEnabled && m_PipelineStatisticsEnabled;
-    if (ParallelRecordEnabled() && !statisticsOn)
-        RecordSecondariesParallel();
 
     // Barrier-batch lookup by scheduled index. The export batch (sentinel
     // ScheduledIndex == pass count) owns no scheduled slot: like every other
@@ -502,7 +651,10 @@ void RGFrame::RecordAndSubmit()
                          ResourceBarrier& out)
     {
         out = ResourceBarrier{};
-        out.type = b.IsTexture ? ResourceBarrier::Texture : ResourceBarrier::Buffer;
+        // An ordering proxy stands for untracked buffers, so its barrier is global (RGResourceDesc::OrderingProxy).
+        out.type = b.IsTexture                                       ? ResourceBarrier::Texture
+                   : m_Graph.ResourceDesc(b.Resource).OrderingProxy ? ResourceBarrier::Memory
+                                                                     : ResourceBarrier::Buffer;
         if (b.IsTexture)
             out.textureHandle = TextureHandle(PhysicalOf(b.Resource));
         else
@@ -586,6 +738,38 @@ void RGFrame::RecordAndSubmit()
         }
         const bool subSupportsTimestamps = qp && qp->SupportsTimestamps(cl);
 
+        // The passes of this submission that record on workers record into their own lists
+        // before the frame thread records the submission. One QueueSubmit then takes the inline
+        // lists and the worker lists in scheduled order, so a destroy during worker recording is
+        // tagged with this submission (VulkanDevice deferred destroy).
+        const uint32_t workerCount = CollectWorkerPasses(sub);
+        const uint32_t firstRow = static_cast<uint32_t>(m_ProfilingCurrent.size());
+        if (workerCount > 0)
+        {
+            if (m_ProfilingEnabled)
+                ReservePassRows(sub, qp, subSupportsTimestamps, cl);
+            IQueryPool* workerQueries = subSupportsTimestamps ? qp : nullptr;
+            const uint8_t physicalQueue = sub.PhysicalQueue;
+            m_RecordParallel(workerCount, [this, physicalQueue, workerQueries](uint32_t index)
+                             { RecordWorkerPass(index, physicalQueue, workerQueries); });
+            m_Stats.WorkerPasses += workerCount;
+        }
+        m_ScratchSubmitLists.clear();
+        uint32_t workerIndex = 0;
+        // The next row that ReservePassRows reserved: one for each pass that is not idle, in scheduled order.
+        uint32_t reservedRow = firstRow;
+        uint32_t segment = 0;
+        // cl is the open inline list: null after a worker pass until inline work follows it.
+        const CommandList* lastInline = cl;
+        auto openInline = [&]()
+        {
+            if (!cl)
+            {
+                cl = BeginInlineSegment(sub.PhysicalQueue, ++segment, *lastInline);
+                lastInline = cl;
+            }
+        };
+
         // §4 lever — submission-front hoist: a FIRST-TOUCH barrier (first-use
         // Undefined init, imported first-touch sync) has no intra-frame
         // producer NOR consumer before it, so all of them batch into ONE call
@@ -630,21 +814,6 @@ void RGFrame::RecordAndSubmit()
         {
             const RGPassId p = order[si];
             const char* name = m_Graph.PassName(p);
-            // Always called, once per pass: the Metal backend splits its compute encoders here.
-            cl->BeginEvent(name ? name : "RGPass");
-
-            // Diagnostic: feed the global marker ring per pass so a GPU-loss dump
-            // (DumpRecentDiagnosticMarkers) names the passes in the hung frame. Off by
-            // default (the ring is a cross-list global; a per-pass write every frame is
-            // pure overhead outside a hang investigation). Enable with GE_VK_DEBUG_MARKERS.
-            // GE_VK_GPU_CHECKPOINTS implies it: markers are what carry GPU
-            // checkpoints, so arming checkpoints without per-pass markers would
-            // leave every render-graph pass invisible to the executed-side dump.
-            static const bool kRgPassDiagMarkers =
-                std::getenv("GE_VK_DEBUG_MARKERS") != nullptr ||
-                std::getenv("GE_VK_GPU_CHECKPOINTS") != nullptr;
-            if (kRgPassDiagMarkers)
-                cl->SetMarker(name ? name : "RGPass");
 
             // Remaining (non-hoisted) barriers — before BeginRenderPass, always.
             m_ScratchPassBarriers.clear();
@@ -673,55 +842,86 @@ void RGFrame::RecordAndSubmit()
                         m_ScratchPassBarriers.push_back(eb);
                 }
             }
-            if (!m_ScratchPassBarriers.empty())
+
+            if (m_ScratchRecordsOnWorker[p] != 0)
             {
-                const auto emitBegin = RGClock::now();
-                cl->BarrierBatch(m_ScratchPassBarriers);
-                m_Stats.BarrierEmitMs += elapsedMs(emitBegin);
-                ++m_Stats.BarrierBatchesEmitted;
-                m_Stats.BarriersEmitted += static_cast<uint32_t>(m_ScratchPassBarriers.size());
+                // The pass's barriers record at the tail of the inline list before its own list.
+                if (!m_ScratchPassBarriers.empty() || !m_ScratchRelocatedBarriers.empty())
+                {
+                    openInline();
+                    RecordPassBarriers(*cl);
+                }
+                if (cl)
+                {
+                    cl->End();
+                    m_ScratchSubmitLists.push_back(cl);
+                    cl = nullptr;
+                }
+                assert(m_ScratchWorkerPasses[workerIndex].Pass == p &&
+                       "RenderGraph: worker passes are collected in scheduled order");
+                m_ScratchSubmitLists.push_back(m_WorkerRecords[workerIndex].Commands.get());
+                ++workerIndex;
+                ++reservedRow;
+                ++m_Stats.RenderPassesBegun;
+                continue;
             }
-            if (!m_ScratchRelocatedBarriers.empty())
-                cl->RecordStateAfterBarriers(m_ScratchRelocatedBarriers);
+
+            openInline();
+            // Always called, once per pass: the Metal backend splits its compute encoders here.
+            cl->BeginEvent(name ? name : "RGPass");
+            SetPassStartMarker(*cl, name ? name : "RGPass");
+            RecordPassBarriers(*cl);
+
+            // An idle pass keeps the plan's barriers, which later passes count on, and records nothing else.
+            if (IsPassIdle(p))
+            {
+                assert(!DeclaresEveryPixelWrite(m_Graph, p) && "RenderGraph: an idle pass declares WritesEveryPixel");
+                ++m_Stats.IdlePasses;
+                SetPassEndMarker(*cl, name ? name : "RGPass");
+                cl->EndEvent();
+                continue;
+            }
 
             // Profiling bracket: render pass + exec lambda; per-pass barriers
             // and the hoist excluded (matches the old graph's bracket). CPU
             // wall time is independent of GPU timestamps: qp is null on a
             // device without a query pool, and BeginQuery then stays ~0u.
-            // Charts still need the CPU rows.
+            // Charts still need the CPU rows. A submission with worker passes
+            // reserved its rows and timestamps (ReservePassRows).
             std::chrono::steady_clock::time_point cpuBegin{};
+            uint32_t passRow = ~0u;
             if (m_ProfilingEnabled)
             {
-                RGPassTiming t;
-                CopyRowName(t.Name, name ? name : "RGPass", {});
-                t.PassId = p;
-                t.Phase = m_Graph.PassPhase(p);
-                t.Queue = m_Graph.PassQueue(p); // declared queue, not the submission label
-                t.QueueSupportsTimestamps = subSupportsTimestamps;
-                if (subSupportsTimestamps)
-                    t.BeginQuery = qp->WriteTimestamp(cl, TimestampPoint::SpanBegin);
-                m_ProfilingCurrent.push_back(t);
+                if (workerCount > 0)
+                {
+                    passRow = reservedRow++;
+                    if (subSupportsTimestamps)
+                        qp->WriteReservedTimestamp(cl, m_ProfilingCurrent[passRow].BeginQuery);
+                }
+                else
+                {
+                    RGPassTiming t;
+                    CopyRowName(t.Name, name ? name : "RGPass", {});
+                    t.PassId = p;
+                    t.Phase = m_Graph.PassPhase(p);
+                    t.Queue = ToRGQueue(sub.PhysicalQueue);
+                    t.QueueSupportsTimestamps = subSupportsTimestamps;
+                    if (subSupportsTimestamps)
+                        t.BeginQuery = qp->WriteTimestamp(cl, TimestampPoint::SpanBegin);
+                    passRow = static_cast<uint32_t>(m_ProfilingCurrent.size());
+                    m_ProfilingCurrent.push_back(t);
+                }
                 cpuBegin = std::chrono::steady_clock::now();
             }
 
             const auto attRange = m_ScratchAttRange[p];
-            // Phase R2: a pass whose interior was recorded into a worker secondary
-            // (Phase R1) is executed via vkCmdExecuteCommands inside a render pass
-            // begun with useSecondaryCommandBuffers; every other pass records inline
-            // exactly as before. A null slot (unflagged, attachment-less, or a
-            // CreateSecondaryCommandList failure) always falls back to inline.
-            CommandList* secondary = (p < m_Secondary.size()) ? m_Secondary[p].get() : nullptr;
             bool inRenderPass = false;
             const bool passStatistics = m_ProfilingEnabled && qp && statisticsOn;
-            const uint32_t passRow = static_cast<uint32_t>(m_ProfilingCurrent.size() - 1);
-            assert((!passStatistics || !secondary) && "RenderGraph: a statistics frame records every pass inline");
             if (attRange.second > 0)
             {
                 RenderPassDesc rp;
                 BuildRenderPassDesc(attRange.first, attRange.second, rp);
                 rp.mayDrawIndirectCount = (m_ScratchPassReadsIndirect[p] != 0u);
-                if (secondary)
-                    rp.useSecondaryCommandBuffers = true;
                 cl->BeginRenderPass(rp);
                 inRenderPass = true;
                 ++m_Stats.RenderPassesBegun;
@@ -735,21 +935,17 @@ void RGFrame::RecordAndSubmit()
                     ArmProfilerScopes(*qp, cl, passRow);
             }
 
-            if (secondary && inRenderPass)
+            ctx.Cmd = cl;
+            ctx.m_Pass = p;
+            ctx.m_AttFirst = attRange.first;
+            ctx.m_AttCount = attRange.second;
+            ctx.m_KeyDirty = true; // every pass, incl. attachment-less — no stale key leaks
+            ctx.m_ProfilerScopesArmed = m_ScopeRecord.Armed;
             {
-                cl->ExecuteSecondary(&secondary, 1);
-            }
-            else
-            {
-                ctx.Cmd = cl;
-                ctx.m_Pass = p;
-                ctx.m_AttFirst = attRange.first;
-                ctx.m_AttCount = attRange.second;
-                ctx.m_KeyDirty = true; // every pass, incl. attachment-less — no stale key leaks
-                ctx.m_ProfilerScopesArmed = m_ScopeRecord.Armed;
+                const FramePipelineWork::PassScope passScope(name ? name : "RGPass");
                 m_Exec[p].Invoke(m_Exec[p].Fn, ctx);
-                ctx.m_ProfilerScopesArmed = false;
             }
+            ctx.m_ProfilerScopesArmed = false;
 
             if (m_ScopeRecord.Armed)
                 FinishProfilerScopes();
@@ -759,27 +955,20 @@ void RGFrame::RecordAndSubmit()
 
             if (m_ProfilingEnabled)
             {
-                RGPassTiming& t = m_ProfilingCurrent.back();
+                RGPassTiming& t = m_ProfilingCurrent[passRow];
                 if (subSupportsTimestamps)
-                    t.EndQuery = qp->WriteTimestamp(cl, TimestampPoint::SpanEnd);
+                {
+                    if (workerCount > 0)
+                        qp->WriteReservedTimestamp(cl, t.EndQuery);
+                    else
+                        t.EndQuery = qp->WriteTimestamp(cl, TimestampPoint::SpanEnd);
+                }
                 t.CpuMs = std::chrono::duration<double, std::milli>(
                               std::chrono::steady_clock::now() - cpuBegin)
                               .count();
             }
 
-            // Closing bracket for the marker above, so a device-loss dump can tell
-            // "this pass began" from "this pass retired": with only the start
-            // marker, the newest executed checkpoint names the last pass that was
-            // ENTERED, which reads as the culprit even when it completed and the
-            // real fault is in the next pass's work. Emitted after EndRenderPass —
-            // a pass recorded into a secondary began its render pass with
-            // useSecondaryCommandBuffers, where inline commands are illegal.
-            if (kRgPassDiagMarkers)
-            {
-                char endMarker[kPassMarkerNameCapacity];
-                BuildPassEndMarkerName(name ? name : "RGPass", endMarker);
-                cl->SetMarker(endMarker);
-            }
+            SetPassEndMarker(*cl, name ? name : "RGPass");
             cl->EndEvent();
         }
 
@@ -801,7 +990,7 @@ void RGFrame::RecordAndSubmit()
         //   · export contract — the consumer is next frame. A consumer on the
         //     placement's queue is ordered by submission order; one on another
         //     queue waits on the placement's submission, because the plan records
-        //     the export as a write of the imported physical and the next frame's
+        //     the export as a write of the physical resource and the next frame's
         //     plan orders conflicting accesses after it (RGCrossFrameAccesses).
         m_ScratchPassBarriers.clear();
         for (uint32_t k = 0; k < barrierSubOf.size(); ++k)
@@ -821,6 +1010,7 @@ void RGFrame::RecordAndSubmit()
         }
         if (!m_ScratchPassBarriers.empty())
         {
+            openInline();
             const auto emitBegin = RGClock::now();
             cl->BarrierBatch(m_ScratchPassBarriers);
             m_Stats.BarrierEmitMs += elapsedMs(emitBegin);
@@ -828,7 +1018,11 @@ void RGFrame::RecordAndSubmit()
             m_Stats.BarriersEmitted += static_cast<uint32_t>(m_ScratchPassBarriers.size());
         }
 
-        cl->End();
+        if (cl)
+        {
+            cl->End();
+            m_ScratchSubmitLists.push_back(cl);
+        }
 
         EnsureTimeline(sub.PhysicalQueue);
         m_ScratchWaits.clear();
@@ -840,8 +1034,6 @@ void RGFrame::RecordAndSubmit()
         }
         m_ScratchSignals.clear();
         m_ScratchSignals.push_back({m_QueueTimelines[sub.PhysicalQueue], sub.SignalValue});
-        m_ScratchSubmitLists.clear();
-        m_ScratchSubmitLists.push_back(cl);
 
         const auto submitBegin = RGClock::now();
         const bool ok = m_Device->QueueSubmit(ToQueueType(sub.PhysicalQueue), m_ScratchSubmitLists,
@@ -862,21 +1054,6 @@ void RGFrame::RecordAndSubmit()
         }
         m_LastSignaled[sub.PhysicalQueue] = sub.SignalValue; // WaitForPendingWork target
         ++m_Stats.SubmissionsMade;
-    }
-
-    // Retire the Phase-R1 secondaries AFTER the last QueueSubmit (the primaries
-    // that executed them are now in flight). RetireSecondaryCommandLists queues
-    // each CB for recycle on this frame slot's fenced return and nulls the CB on
-    // its wrapper, so the unique_ptrs (cleared next BeginFrame) are inert.
-    if (!m_Secondary.empty())
-    {
-        m_ScratchSubmitLists.clear();
-        for (auto& s : m_Secondary)
-            if (s)
-                m_ScratchSubmitLists.push_back(s.get());
-        if (!m_ScratchSubmitLists.empty())
-            m_Device->RetireSecondaryCommandLists(
-                m_ScratchSubmitLists.data(), static_cast<uint32_t>(m_ScratchSubmitLists.size()));
     }
 
     if (m_ProfilingEnabled && !m_ProfilingCurrent.empty())
@@ -997,7 +1174,7 @@ void RGFrame::ArmProfilerScopes(IQueryPool& queryPool, CommandList* commandList,
 
 void RGFrame::SetProfilerScope(const char* scope, const CommandList* commandList)
 {
-    // A secondary recorded on a worker never matches the armed inline command list.
+    // A list recorded on a worker never matches the armed inline command list.
     if (!m_ScopeRecord.Armed || commandList != m_ScopeRecord.Commands)
         return;
     if (scope == m_ScopeRecord.OpenScope ||

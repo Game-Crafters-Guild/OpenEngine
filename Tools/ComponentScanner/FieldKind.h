@@ -37,6 +37,7 @@ enum class FieldKind : std::uint16_t
     Bytes = 21,
     RenderLayerMask = 22,
     WorldPosition = 23,
+    Text = 24,
 };
 
 // Every kind with its name, in value order: the JSON spelling and the table the test
@@ -50,7 +51,7 @@ inline constexpr std::pair<std::string_view, FieldKind> kFieldKinds[] = {
     {"Quat", FieldKind::Quat},         {"Mat4", FieldKind::Mat4},     {"Color", FieldKind::Color},
     {"AssetGuid", FieldKind::AssetGuid}, {"EntityHandle", FieldKind::EntityHandle},
     {"String", FieldKind::String},     {"Bytes", FieldKind::Bytes},   {"RenderLayerMask", FieldKind::RenderLayerMask},
-    {"WorldPosition", FieldKind::WorldPosition},
+    {"WorldPosition", FieldKind::WorldPosition}, {"Text", FieldKind::Text},
 };
 
 inline std::string_view FieldKindName(FieldKind kind)

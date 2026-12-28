@@ -12,7 +12,6 @@
 
 #include "Logger/Logger.h"
 #include "Rendering/Core/Device.h"
-#include "Rendering/Core/NamedDescriptorWriter.h"
 #include "Rendering/Core/NamedPushConstantWriter.h"
 #include "Rendering/Core/Pipeline/PipelineTypes.h"
 #include "Rendering/Materials/MaterialHelper.h"
@@ -126,6 +125,8 @@ struct BufferBinding
     Rendering::BufferHandle Buffer{};
     uint64_t Offset = 0;
     uint64_t Size = 0;
+    // The range moves every frame, so a set that binds it is made for one frame.
+    bool PerFrame = false;
 };
 struct TextureEdge
 {
@@ -177,6 +178,15 @@ const ServiceTextureName* FindServiceTexture(std::string_view name)
     return nullptr;
 }
 
+// The picture that a volume gives for the lens dirt of the bloom, or null. It replaces the picture of the pass.
+GUID VolumeLensDirtPicture(const PostProcessSettings& settings)
+{
+    GUID::Data raw{};
+    static_assert(sizeof(raw) == sizeof(settings.BloomLensDirtAssetGuidWords));
+    std::memcpy(raw.data(), settings.BloomLensDirtAssetGuidWords, sizeof(raw));
+    return GUID(raw);
+}
+
 // ~6e-4 tolerance: below any user-visible PP slider step, above
 // PostProcessVolume float-blend noise.
 constexpr float kSkipEpsilon = 1.0f / 1024.0f;
@@ -215,6 +225,8 @@ FullscreenShaderNode::~FullscreenShaderNode()
     m_BasePipelineId = {};
     m_Set0Desc.layout = {};
     m_ShaderMeta.reset();
+    m_Set0Slots.Clear();
+    m_InputSamplers.Clear();
     m_Device = nullptr;
 }
 
@@ -238,6 +250,8 @@ bool FullscreenShaderNode::Initialize(std::string nodeId, std::string nodeJson, 
     m_BasePipelineId = {};
     m_Set0Desc.layout = {};
     m_ShaderMeta.reset();
+    m_Set0Slots.Clear();
+    m_InputSamplers.Clear();
     m_PipelineDebugName.clear();
     m_AlphaBlend = false;
     m_BlendMode = BlendMode::Disabled;
@@ -656,6 +670,8 @@ void FullscreenShaderNode::EnsureCachedResources(GameEngine::Rendering::IDevice*
         m_BasePipelineId = {};
         m_Set0Desc.layout = {};
         m_ShaderMeta.reset();
+        m_Set0Slots.Clear();
+        m_InputSamplers.Clear();
     }
     m_Device = device;
 
@@ -805,6 +821,10 @@ void FullscreenShaderNode::EnsureCachedResources(GameEngine::Rendering::IDevice*
                 // Keep going; the backend may still reflect in dev builds.
                 Logger::Log::Warning("RenderPipeline FullscreenShader '{}': failed to apply shader meta from shaderpkg '{}': {}", m_Id, m_ShaderPkg, err);
             }
+            Detail::ResolveSet0Slots(*m_ShaderMeta, m_Set0Desc.layout, m_Set0Slots);
+            m_InputSamplers.Clear();
+            for (const auto& [binding, preset] : m_Samplers)
+                m_InputSamplers.InsertOrAssign(binding, SamplerForPreset(preset));
 
             // Validate that declared node inputs exist in the shader's set0 bindings (by name).
             if (!m_LoggedMissingBindings && !m_Inputs.Empty())
@@ -1244,16 +1264,22 @@ void Detail::FullscreenShaderNodeRenderer::Declare(
 
     // Asset textures are ordinary descriptors, not render-graph resources.
     // Resolve them after package availability gating so a disabled package
-    // never probes its unmounted source.
+    // never probes its unmounted source. A picture that is missing or still loads is black.
+    const GUID volumeLensDirt = VolumeLensDirtPicture(settings);
     GameEngine::AssetManager* assets = GameEngine::EngineCore::GetInstance().TryGetAssetManager();
     if (!node.m_AssetTextures.Empty() && assets)
     {
         for (const auto& [name, path] : node.m_AssetTextures)
         {
             const GUID guid = assets->ResolveAssetGuid(path);
+            const ServiceTextureName* service = FindServiceTexture(name);
+            const bool volumeReplacesIt =
+                service && service->Texture == ServiceTexture::BloomLensDirt && !volumeLensDirt.IsNull();
+            if (guid.IsNull() && !volumeReplacesIt)
+                services->Spine().UndrawnEffects().ReportMissingPicture(node.m_Id, path);
             const Rendering::TextureHandle texture = services->Textures().GetOrUpload(guid);
-            if (texture.IsValid())
-                textureBindings.PushBack({&name, texture});
+            textureBindings.PushBack(
+                {&name, texture.IsValid() ? texture : services->Textures().GetDefaultBlackTexture()});
         }
     }
 
@@ -1282,15 +1308,13 @@ void Detail::FullscreenShaderNodeRenderer::Declare(
             if (const std::string* usage = node.m_BufferUsages.Find(name))
                 isWrite = ParsePipelineBindingAccess(*usage) == PipelineBindingAccess::Write;
             RenderGraph::RGBufferRead readAccess = RenderGraph::RGBufferRead::Storage;
-            uint32_t binding = 0;
-            Rendering::DescriptorType dtype{};
-            if (!isWrite && node.m_ShaderMeta &&
-                Rendering::TryGetSet0BindingByName(*node.m_ShaderMeta, name, binding, dtype) &&
-                dtype == Rendering::DescriptorType::UniformBuffer)
+            const Detail::Set0Slot* slot = node.m_Set0Slots.Find(name);
+            if (!isWrite && slot && slot->Type == Rendering::DescriptorType::UniformBuffer)
                 readAccess = RenderGraph::RGBufferRead::Uniform;
             bufferEdges.PushBack({b.Graph, isWrite, readAccess});
         }
-        bufferBindings.PushBack({&name, b.Buffer, b.Offset, b.Size});
+        // A buffer with no graph id is a range of the frame's upload ring.
+        bufferBindings.PushBack({&name, b.Buffer, b.Offset, b.Size, !b.Graph.IsValid()});
     }
 
     // Output resolved LAST: a declined stage never materializes a pool
@@ -1386,15 +1410,8 @@ void Detail::FullscreenShaderNodeRenderer::Declare(
             services->GetEffectivePostProcessSettings(viewId, worldId), cubeLut);
 
     Rendering::TextureHandle bloomLensDirt{};
-    {
-        GUID::Data raw{};
-        static_assert(sizeof(raw) == sizeof(settings.BloomLensDirtAssetGuidWords));
-        std::memcpy(raw.data(), settings.BloomLensDirtAssetGuidWords,
-                    sizeof(settings.BloomLensDirtAssetGuidWords));
-        const GUID guid(raw);
-        if (!guid.IsNull())
-            bloomLensDirt = services->Textures().GetOrUpload(guid);
-    }
+    if (!volumeLensDirt.IsNull())
+        bloomLensDirt = services->Textures().GetOrUpload(volumeLensDirt);
 
     // Ping-pong chain: run the same fullscreen draw N times, rethreading the
     // scene-color binding through two transient targets (iterative effects,
@@ -1601,56 +1618,42 @@ void Detail::FullscreenShaderNodeRenderer::Declare(
 
                 if (node.m_ShaderMeta && !node.m_Set0Desc.layout.bindings.empty())
                 {
-                    auto set0 = device->CreateDescriptorSet(node.m_Set0Desc);
-
-                    // Track which reflected set0 bindings we actually write so the
-                    // unwired remainder can be safely defaulted below.
-                    Detail::WrittenSet0Bindings writtenBindings;
-
-                    uint32_t binding = 0;
-                    Rendering::DescriptorType dtype{};
+                    // The pass's writes, then a placeholder for each reflected binding that they leave out. The
+                    // device keeps the set while the writes stay the same.
+                    Detail::Set0Writes writes;
+                    bool perFrame = false;
                     for (const auto& bb : bufferBindings)
                     {
-                        if (!bb.Buffer.IsValid())
+                        const Detail::Set0Slot* slot = bb.Buffer.IsValid() ? node.m_Set0Slots.Find(*bb.Name) : nullptr;
+                        if (!slot || (slot->Type != Rendering::DescriptorType::StorageBuffer &&
+                                      slot->Type != Rendering::DescriptorType::UniformBuffer))
                             continue;
-                        if (Rendering::TryGetSet0BindingByName(*node.m_ShaderMeta, *bb.Name, binding, dtype))
-                        {
-                            if (dtype == Rendering::DescriptorType::StorageBuffer)
-                            {
-                                device->UpdateStorageBufferBinding(set0, binding, bb.Buffer,
-                                                                   static_cast<size_t>(bb.Offset),
-                                                                   static_cast<size_t>(bb.Size));
-                                writtenBindings.PushBack(binding);
-                            }
-                            else if (dtype == Rendering::DescriptorType::UniformBuffer)
-                            {
-                                device->UpdateBufferBinding(set0, binding, bb.Buffer,
-                                                            static_cast<size_t>(bb.Offset),
-                                                            static_cast<size_t>(bb.Size));
-                                writtenBindings.PushBack(binding);
-                            }
-                        }
+                        writes.PushBack({.Binding = slot->Binding,
+                                         .Type = slot->Type,
+                                         .Buffer = bb.Buffer,
+                                         .Offset = bb.Offset,
+                                         .Range = bb.Size});
+                        perFrame = perFrame || bb.PerFrame;
                     }
-
-                    Rendering::NamedDescriptorWriter wdesc(device, set0, *node.m_ShaderMeta, 0);
                     for (const auto& tb : textureBindings)
                     {
-                        if (!tb.Texture.IsValid() || !wdesc.Has(*tb.Name))
+                        const Detail::Set0Slot* slot = tb.Texture.IsValid() ? node.m_Set0Slots.Find(*tb.Name) : nullptr;
+                        if (!slot)
                             continue;
-                        std::string_view samplerPreset;
-                        if (const std::string* preset = node.m_Samplers.Find(*tb.Name))
-                            samplerPreset = *preset;
-                        const auto sampler = node.SamplerForPreset(samplerPreset);
+                        const Rendering::SamplerHandle* preset = node.m_InputSamplers.Find(*tb.Name);
+                        const Rendering::SamplerHandle sampler = preset ? *preset : node.m_LinearClampSampler;
                         if (sampler.IsValid())
                         {
-                            wdesc.AddCombinedImageSampler(*tb.Name, tb.Texture, sampler);
-                            if (Rendering::TryGetSet0BindingByName(*node.m_ShaderMeta, *tb.Name, binding, dtype))
-                                writtenBindings.PushBack(binding);
+                            writes.PushBack({.Binding = slot->Binding,
+                                             .Type = Rendering::DescriptorType::CombinedImageSampler,
+                                             .Texture = tb.Texture,
+                                             .Sampler = sampler});
                         }
                     }
                     for (const auto& svc : node.m_ServiceTextureBindings)
                     {
-                        if (!wdesc.Has(svc))
+                        const Detail::Set0Slot* slot = node.m_Set0Slots.Find(svc);
+                        if (!slot)
                             continue;
                         Rendering::TextureHandle svcTex{};
                         if (const ServiceTextureName* service = FindServiceTexture(svc))
@@ -1670,28 +1673,28 @@ void Detail::FullscreenShaderNodeRenderer::Declare(
                         }
                         if (svcTex.IsValid())
                         {
-                            wdesc.AddCombinedImageSampler(svc, svcTex, node.m_LinearClampSampler);
-                            if (Rendering::TryGetSet0BindingByName(*node.m_ShaderMeta, svc, binding, dtype))
-                                writtenBindings.PushBack(binding);
+                            writes.PushBack({.Binding = slot->Binding,
+                                             .Type = Rendering::DescriptorType::CombinedImageSampler,
+                                             .Texture = svcTex,
+                                             .Sampler = node.m_LinearClampSampler});
                         }
                     }
                     // tonemap.frag's ACES 2 tier tables: engine-owned static
                     // data (set 0, binding 2), not graph-wired — bound whenever
                     // the shader declares the block (the Tonemap node, and any
                     // shader including tonemap_aces2.glsl).
-                    if (wdesc.Has("Aces2Tables"))
+                    if (const Detail::Set0Slot* slot = node.m_Set0Slots.Find("Aces2Tables"))
                     {
                         const Rendering::BufferHandle aces2Tables =
                             Rendering::Passes::GetAces2TablesBuffer(device);
                         if (aces2Tables.IsValid())
                         {
-                            wdesc.AddStorageBuffer("Aces2Tables", aces2Tables, 0,
-                                                   Rendering::Passes::GetAces2TablesBufferBytes());
-                            if (Rendering::TryGetSet0BindingByName(*node.m_ShaderMeta, "Aces2Tables", binding, dtype))
-                                writtenBindings.PushBack(binding);
+                            writes.PushBack({.Binding = slot->Binding,
+                                             .Type = Rendering::DescriptorType::StorageBuffer,
+                                             .Buffer = aces2Tables,
+                                             .Range = Rendering::Passes::GetAces2TablesBufferBytes()});
                         }
                     }
-                    wdesc.Flush();
 
                     // Any reflected set0 binding the rendergraph didn't wire is left
                     // unbound by the writes above — on a device without
@@ -1700,14 +1703,18 @@ void Detail::FullscreenShaderNodeRenderer::Declare(
                     const Rendering::BufferHandle defaultBuffer =
                         node.m_RenderServices ? node.m_RenderServices->GetDefaultPlaceholderBuffer()
                                          : Rendering::BufferHandle{};
-                    const Rendering::TextureHandle defaultTexture =
-                        node.m_RenderServices ? node.m_RenderServices->Textures().GetDefaultBlackTexture()
-                                         : Rendering::TextureHandle{};
-                    Detail::DefaultFillUnwrittenSet0Bindings(
-                        device, set0, node.m_Set0Desc.layout, *node.m_ShaderMeta, writtenBindings, defaultBuffer,
-                        defaultTexture, node.m_LinearClampSampler, node.m_Id, node.m_LoggedDefaultedBindings);
+                    Detail::Set0BlackImages blackImages{};
+                    if (node.m_RenderServices)
+                    {
+                        const TextureService& textures = node.m_RenderServices->Textures();
+                        blackImages = {textures.GetDefaultBlackTexture(), textures.GetDefaultBlackArrayTexture(),
+                                       textures.GetDefaultBlackCubeTexture(), textures.GetDefaultBlackVolumeTexture()};
+                    }
+                    Detail::CompleteSet0Writes(node.m_Set0Desc.layout, *node.m_ShaderMeta, writes, defaultBuffer,
+                                               blackImages, node.m_LinearClampSampler, node.m_Id,
+                                               node.m_LoggedDefaultedBindings);
 
-                    cl->BindDescriptorSet(0, set0, pipe);
+                    cl->BindDescriptorSet(0, Detail::Set0ForPass(*device, node.m_Set0Desc, writes, perFrame), pipe);
                 }
 
                 cl->Draw(3, 1);

@@ -12,6 +12,7 @@
 #include "UI/Controls/EnumField.h"
 #include "UI/Controls/Label.h"
 #include "UI/Controls/TextField.h"
+#include "UI/Controls/Vector3Field.h"
 #include "UI/UIElement.h"
 
 #include <memory>
@@ -115,6 +116,57 @@ TEST(InspectorDisabledRow, ADropdownDisabledInAnEnabledRowKeepsItsOwnDimColor)
     ASSERT_NE(text, nullptr);
     EXPECT_NE(value->GetResolvedStyle().Visual.Color, text->GetResolvedStyle().Visual.Color)
         << "a dropdown in an enabled row takes the disabled row's color (inspector.css)";
+}
+
+// A Transform row that a component drives draws as a disabled field: its value boxes lose their box, its value and
+// label take the disabled row's text color, and an axis letter does not light under the pointer.
+TEST(InspectorDisabledRow, ADisabledTransformRowDrawsAsADisabledFieldAndItsAxisLetterDoesNotLight)
+{
+    auto root = std::make_unique<UIElement>();
+    root->AddClass("inspector-section");
+    root->AddClass("inspector-section-transform");
+    auto row = std::make_unique<UIElement>();
+    row->AddClass("inspector-transform-trs-row");
+    auto label = std::make_unique<GameEngine::Label>();
+    label->AddClass("inspector-field-label");
+    label->SetText("Local Position");
+    auto vector = std::make_unique<GameEngine::Vector3Field>();
+    vector->AddClass("inspector-vector3");
+    UIElement* labelPtr = label.get();
+    UIElement* vectorPtr = vector.get();
+    UIElement* rowPtr = row.get();
+    row->AddChild(std::move(label));
+    row->AddChild(std::move(vector));
+    root->AddChild(std::move(row));
+    GameEngine::TextField* reference = GameEngine::InspectorUI::AddTextRow(root.get(), "Tags", "forest, river");
+    ASSERT_NE(reference, nullptr);
+    GameEngine::InspectorUI::DisableRowOfControl(reference);
+    GameEngine::InspectorUI::DisableRow(rowPtr, "Driven");
+
+    InspectorLayoutFixture fixture;
+    fixture.ExtraSheets = {GE_UI_MODULE_SOURCE_DIR "/Assets/UI/controls/FloatField.css"};
+    if (!fixture.Build(std::move(root)))
+        GTEST_SKIP() << fixture.Diagnostic;
+
+    GameEngine::TextInput* text = nullptr;
+    for (const auto& child : reference->GetChildren())
+        text = text ? text : dynamic_cast<GameEngine::TextInput*>(child.get());
+    UIElement* input = FindByClass(vectorPtr, "float-field-input");
+    UIElement* axis = FindByClass(vectorPtr, "vector3-label-x");
+    ASSERT_NE(text, nullptr);
+    ASSERT_NE(input, nullptr);
+    ASSERT_NE(axis, nullptr);
+    const uint32_t disabledText = text->GetResolvedStyle().Visual.Color;
+    EXPECT_EQ(input->GetResolvedStyle().Visual.Color, disabledText) << "a driven value reads as editable";
+    EXPECT_EQ(labelPtr->GetResolvedStyle().Visual.Color, disabledText) << "a driven row's label reads as editable";
+    EXPECT_EQ(input->GetResolvedStyle().Visual.BackgroundColor >> 24, 0u) << "a driven value keeps its box (ARGB)";
+
+    const uint32_t restingAxis = axis->GetResolvedStyle().Visual.Color;
+    fixture.Ui->OnMouseMove(axis->GetLayoutX() + axis->GetLayoutWidth() * 0.5f,
+                            axis->GetLayoutY() + axis->GetLayoutHeight() * 0.5f);
+    fixture.Ui->Update(1.0f / 60.0f, true);
+    ASSERT_EQ(fixture.Ui->GetHoveredElement(), axis) << "premise: the pointer rests on the axis letter";
+    EXPECT_EQ(axis->GetResolvedStyle().Visual.Color, restingAxis) << "a driven axis letter lights under the pointer";
 }
 
 // An asset field in a disabled row draws as the disabled dropdown does: dim text and no picker

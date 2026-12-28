@@ -114,7 +114,7 @@ Current behavior:
 - `BeginFrame()` increments an internal `m_frameIndex` and derives the active frame slot from
   `m_device->GetFrameIndex() % m_FramesInFlight`. Calls `UpdateGPUBuffers()`.
 - `EndFrame()` clears dirty flags once culling work is scheduled.
-- Per-frame buffers (instances, the scatter-hot mirror, meshes, indirect-args) are created for each
+- Per-frame buffers (instances, the scatter-hot mirror, meshes) are created for each
   frame-in-flight slot, giving each in-flight frame its own stable view of scene data.
 - The far spheres (`GPUFarSphere`, 20 bytes per row: the far sphere and far bias that the scatter's far
   decision reads for a row whose mesh row carries far terms) exist only once a row holds one
@@ -135,8 +135,7 @@ Current behavior:
   an episode. The episode ends only at a buffer update that finds room in a frame that refused no row, so
   the order of a frame's frees and adds does not matter. The extraction counts the
   refused renderers (`RefusedRowCount`).
-  A world that holds refused renderers has no slot for them, so every structural change runs the full
-  extraction pass instead of the delta pass.
+  The first pass that finds a free row tries every refused renderer again.
 - `GetInstanceCount()` is one past the highest live row. A freed slot under it holds a tombstone, so
   the index of every other row stays the same. `AddInstance` takes the lowest free slot, and a removal
   drops the free slots at the end, so the count falls when the scene gets smaller.
@@ -158,8 +157,7 @@ Current behavior:
 GPUScene uses true per-frame buffers for frame-in-flight safety:
 
 - `struct GPUSceneFrameResources { BufferHandle instanceBuffer; BufferHandle scatterHotBuffer;
-  BufferHandle farSphereBuffer; BufferHandle meshBuffer; BufferHandle indirectArgsBuffer;
-  uint32_t instanceCapacity; };`
+  BufferHandle farSphereBuffer; BufferHandle meshBuffer; uint32_t instanceCapacity; };`
 
 - `static constexpr uint32_t kMaxFramesInFlight = IDevice::kMaxSupportedFramesInFlight;`
   (the compile-time upper bound defined once on `IDevice`; runtime frame count is queried
@@ -174,12 +172,11 @@ API:
   - `BufferHandle GetInstanceBuffer() const;`
   - `uint32_t GetInstanceCapacity() const;` (the rows the current slot's instance buffer holds; a
     binding range over the instance buffer reads it in the same frame)
-  - `BufferHandle GetIndirectArgsBuffer() const;`
+  - `BufferHandle GetMeshBuffer() const;`
 
 - Explicit per-frame accessors (for tests and advanced callers):
   - `BufferHandle GetInstanceBufferForFrame(uint32_t frameIndex) const;`
   - `BufferHandle GetScatterHotBufferForFrame(uint32_t frameIndex) const;`
-  - `BufferHandle GetIndirectArgsBufferForFrame(uint32_t frameIndex) const;`
 
 Update path:
 

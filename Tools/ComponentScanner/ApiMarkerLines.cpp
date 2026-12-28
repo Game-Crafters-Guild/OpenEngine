@@ -50,6 +50,12 @@ std::string MarkerList()
     return list;
 }
 
+bool IsMarker(std::string_view word)
+{
+    return word.starts_with("@") && std::any_of(std::begin(kMarkers), std::end(kMarkers),
+                                                [name = word.substr(1)](const auto& entry) { return entry.first == name; });
+}
+
 LineMarkers ReadLine(std::string_view line)
 {
     LineMarkers result;

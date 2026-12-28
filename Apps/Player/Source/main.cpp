@@ -1,8 +1,10 @@
 #include "PlayerApplication.h"
+#include "PlayerGameConfig.h"
 #include "PlayerHdrOptions.h"
 #include "PlayerLog.h"
 #include "PlayerFileOpenList.h"
 #include "PlayerRunOptions.h"
+#include "PlayerPerfReport.h"
 #include "Core/EngineLoggerBridge.h"
 #include "Core/Application.h"
 #include "Core/ApplicationPaths.h"
@@ -12,6 +14,7 @@
 #include "Engine/Build/PackagedGameLayout.h"
 #include "Logger/FileSink.h"
 #include "Logger/Logger.h"
+#include "Platform/Environment.h"
 #include "Platform/DiscreteGpuPreference.h"
 #include "Platform/Thread.h"
 #include "Scripting/NativeAotScriptsLibrary.h"
@@ -19,6 +22,7 @@
 #include "Scripting/ScriptingABI.h"
 #include "Scripting/ECSABI.h"
 #include "Types/PathUtils.h"
+#include "Types/Utf8CommandLine.h"
 #include "ECS/ECS.h"
 #include "ECS/Component/ComponentRegistry.h"
 #if GE_PLAYER_MOVIE_RECORDER
@@ -36,6 +40,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <system_error>
 #ifdef _WIN32
 #  include <windows.h>
 #endif
@@ -91,25 +96,31 @@ std::filesystem::path StagedContentRoot()
     return GameEngine::ApplicationPaths::InstallContentRootFor(GameEngine::ApplicationPaths::GetExecutableDirectory());
 }
 
-// Parse --config <path> from command line. Returns path to game.config.
+// Parse --config <path> from the command line, UTF-8 text. Returns path to game.config.
 std::filesystem::path ParseConfigPath(int argc, char** argv)
 {
     for (int i = 1; i < argc - 1; ++i)
     {
         if (std::string(argv[i]) == "--config")
-            return std::filesystem::path(argv[i + 1]);
+            return GameEngine::PathFromUtf8(argv[i + 1]);
     }
     // Default: the game.config the build staged.
     return StagedContentRoot() / "game.config";
 }
 
-// Parse --asset-root <path> from command line; nullopt when it is not given.
-std::optional<std::filesystem::path> ParseAssetRoot(int argc, char** argv)
+// Parse --asset-root <path> from command line as an absolute path; a relative one is relative to `launchFolder`,
+// where the user ran the command. nullopt when it is not given.
+std::optional<std::filesystem::path> ParseAssetRoot(int argc, char** argv, const std::filesystem::path& launchFolder)
 {
     for (int i = 1; i < argc - 1; ++i)
     {
         if (std::string(argv[i]) == "--asset-root")
-            return std::filesystem::path(argv[i + 1]);
+        {
+            const std::filesystem::path given = launchFolder / GameEngine::PathFromUtf8(argv[i + 1]);
+            std::error_code ec;
+            const std::filesystem::path absolute = std::filesystem::absolute(given, ec);
+            return (ec ? given : absolute).lexically_normal();
+        }
     }
     return std::nullopt;
 }
@@ -369,14 +380,17 @@ static int PlayerMainImpl(int argc, char** argv)
     // Ensure working directory matches executable for asset resolution.
     GameEngine::ApplicationPaths::EnsureWorkingDirectoryMatchesExecutable();
 
-    // Load game config. A user-passed --config that does not exist is a hard
+    // Load the configuration. A user-passed --config that does not exist is a hard
     // error — silently falling back to defaults ("My Game", no scene) renders
     // a black window with no explanation.
     std::filesystem::path configPath = ParseConfigPath(argc, argv);
     const bool configFromArgs = configPath != StagedContentRoot() / "game.config";
     if (configPath.is_relative() && !launchCwdEc)
         configPath = launchCwd / configPath;
-    GameEngine::GameConfig gameConfig = GameEngine::LoadGameConfig(configPath);
+    const std::optional<std::filesystem::path> cliAssetRoot =
+        ParseAssetRoot(argc, argv, launchCwdEc ? std::filesystem::path() : launchCwd);
+    GameEngine::GameConfig gameConfig = GameEngine::LoadPlayerGameConfig(
+        configPath, configFromArgs, cliAssetRoot.value_or(std::filesystem::path()));
 #if LOGGER_ENABLE_FILE_LOGGING
     GameEngine::OpenPlayerLogFile(heldLogRecords, GameEngine::StandardPaths::UserLogsRoot(gameConfig.gameName));
 #endif
@@ -402,8 +416,31 @@ static int PlayerMainImpl(int argc, char** argv)
     // or as fast as the machine allows with --unpaced.
     const std::optional<GameEngine::PlayerRunOptions> runOptions =
         GameEngine::ParsePlayerRunOptions(argc, argv, launchCwdEc ? std::filesystem::path() : launchCwd);
-    if (!runOptions)
+    if (!runOptions || !GameEngine::PlayerWindowFitsMode(*runOptions, gameConfig.windowMode))
         return 1;
+
+    if (!runOptions->PerfReportPath.empty())
+    {
+        const auto& report = runOptions->PerfReportPath;
+        std::error_code ec;
+        if (!report.has_filename() || std::filesystem::is_directory(report, ec) ||
+            (report.has_parent_path() && !std::filesystem::is_directory(report.parent_path(), ec)))
+        {
+            Logger::Log::Error("Player: --perf-report '{}' needs a file name in an existing folder.",
+                               GameEngine::PathToUtf8(report));
+            return 1;
+        }
+        const char* diagnostic = std::getenv("GE_RG_DIAG");
+        if ((diagnostic && diagnostic[0] == '1') || GameEngine::Platform::EnvironmentSwitchEnabled("GE_FRAME_TRACE", false))
+        {
+            Logger::Log::Error("Player: unset GE_RG_DIAG and GE_FRAME_TRACE before using --perf-report");
+            return 1;
+        }
+    }
+    if (!runOptions->Scene.empty())
+        gameConfig.startupScene = runOptions->Scene;
+    if (runOptions->VSync)
+        gameConfig.vsync = *runOptions->VSync;
 
     // --file-open-list: the list file is created and the record starts here; the list is written when this function
     // returns, after the application is destroyed. A path under the folder of game.config is listed relative to it.
@@ -429,25 +466,18 @@ static int PlayerMainImpl(int argc, char** argv)
     appConfig.Name = gameConfig.gameName;
     appConfig.WindowWidth = gameConfig.windowWidth;
     appConfig.WindowHeight = gameConfig.windowHeight;
+    if (runOptions->Window)
+    {
+        appConfig.WindowWidth = static_cast<GameEngine::uint32>(runOptions->Window->Rect.Width);
+        appConfig.WindowHeight = static_cast<GameEngine::uint32>(runOptions->Window->Rect.Height);
+    }
     appConfig.Fullscreen = (gameConfig.windowMode != GameEngine::WindowMode::Windowed);
     appConfig.Headless = runOptions->Headless;
     appConfig.HeadlessUnpaced = runOptions->Unpaced;
     appConfig.AudioOutput = runOptions->AudioOutput;
-    // Resolve the asset root to an absolute path. A relative value from the
-    // command line resolves against the LAUNCH cwd (where the user ran the
-    // command); without one, the root is the Assets/ the build staged.
-    std::filesystem::path assetRoot = GameEngine::ApplicationPaths::GetInstallAssetsRoot();
-    const std::optional<std::filesystem::path> cliAssetRoot = ParseAssetRoot(argc, argv);
-    if (cliAssetRoot)
-    {
-        assetRoot = *cliAssetRoot;
-        if (assetRoot.is_relative() && !launchCwdEc)
-            assetRoot = launchCwd / assetRoot;
-    }
-    std::error_code absEc;
-    if (auto absRoot = std::filesystem::absolute(assetRoot, absEc); !absEc)
-        assetRoot = absRoot;
-    appConfig.AssetDirectory = assetRoot.lexically_normal().string();
+    // Without --asset-root, the root is the Assets/ the build staged.
+    appConfig.AssetDirectory =
+        cliAssetRoot.value_or(GameEngine::ApplicationPaths::GetInstallAssetsRoot().lexically_normal());
 
     // Workspace root holds writable runtime data (shader cache, asset-db cache).
     // Default it to a per-user data directory instead of the executable dir — on
@@ -456,8 +486,7 @@ static int PlayerMainImpl(int argc, char** argv)
     // game-config/CLI override if one is ever added.
     if (appConfig.WorkspaceDirectory.empty())
     {
-        appConfig.WorkspaceDirectory =
-            GameEngine::StandardPaths::UserDataRoot(gameConfig.gameName).string();
+        appConfig.WorkspaceDirectory = GameEngine::StandardPaths::UserDataRoot(gameConfig.gameName);
     }
 
 #if GE_PLAYER_MOVIE_RECORDER
@@ -494,9 +523,10 @@ static int PlayerMainImpl(int argc, char** argv)
     {
         if (std::string(argv[i]) == "--write-movie")
         {
-            Logger::Log::Error(
-                "Player: movie recording is not compiled into this build "
-                "(reconfigure with -DPLAYER_MOVIE_RECORDER=ON)");
+            constexpr const char* kNotCompiledError =
+                "Movie recording is not compiled into this build (reconfigure with -DPLAYER_MOVIE_RECORDER=ON).";
+            Logger::Log::Error("Player: {}", kNotCompiledError);
+            GameEngine::WriteMovieErrorFile(runOptions->MovieErrorPath, kNotCompiledError);
             return 1;
         }
     }
@@ -588,6 +618,9 @@ static int PlayerMainImpl(int argc, char** argv)
     // Create and run the player application. Managed GameSystems tick through
     // ManagedSystemBridge in BOTH script modes (NativeAOT and CoreCLR packaged);
     // the Player has no PlayModeDriver to do it.
+    std::optional<GameEngine::PlayerPerfReport> perfReport;
+    if (!runOptions->PerfReportPath.empty())
+        perfReport.emplace(*runOptions);
     GameEngine::PlayerApplication app(
         appConfig, gameConfig,
         GameEngine::PlayerNeedsManagedSystemBridge(scriptsConfig, useNativeAOT),
@@ -595,7 +628,12 @@ static int PlayerMainImpl(int argc, char** argv)
         movieOptions,
 #endif
         runOptions->QuitAfterFrames, allowRuntimeHdrToggle, runOptions->ScreenshotPath,
-        runOptions->TextureListPath, runOptions->StartUnfocused);
+        runOptions->TextureListPath, runOptions->StartUnfocused, runOptions->Window,
+        perfReport ? &*perfReport : nullptr
+#if GE_PLAYER_MOVIE_RECORDER
+        , runOptions->MovieErrorPath
+#endif
+    );
     if (runOptions->Headless)
     {
         app.SetFixedFrameRate(runOptions->HeadlessFps);
@@ -612,8 +650,12 @@ static int PlayerMainImpl(int argc, char** argv)
             Logger::Log::Error("Player: Failed to initialize");
             return GameEngine::Application::kInitializeFailedExitCode;
         }
-        const int exitCode = app.Run();
+        int exitCode = app.Run();
+        if (perfReport && exitCode == 0 && !perfReport->Write(app.GetLastFramePhaseTimings(), gameConfig))
+            exitCode = 1;
         app.Shutdown();
+        if (exitCode == 0 && app.GetExitCode() != 0)
+            exitCode = app.GetExitCode();
         return exitCode;
     }
     catch (const std::exception& e)
@@ -639,13 +681,16 @@ static int RunPlayer(int argc, char** argv)
 }
 
 #ifdef _WIN32
-int WINAPI WinMain(_In_ HINSTANCE, _In_opt_ HINSTANCE, _In_ LPSTR, _In_ int)
+// The entry point of the Windows subsystem build (no console). It hands RunPlayer the arguments as UTF-8: the narrow
+// arguments of the C runtime are UTF-8 only from Windows 10 version 1903 on (cmake/Utf8CodePage.cmake).
+int WINAPI wWinMain(_In_ HINSTANCE, _In_opt_ HINSTANCE, _In_ PWSTR, _In_ int)
 {
-    return RunPlayer(__argc, __argv);
+    GameEngine::Utf8CommandLine commandLine(__argc, __wargv);
+    return RunPlayer(commandLine.Count(), commandLine.Values());
 }
-#endif
-
+#else
 int main(int argc, char** argv)
 {
     return RunPlayer(argc, argv);
 }
+#endif

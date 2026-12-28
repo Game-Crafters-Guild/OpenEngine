@@ -183,6 +183,8 @@ TEST(AnimationTimeline, SkipsTheEditorOnlyBlockUnread)
                 {"type", "position3d"},
                 {"name", "Move"},
                 {"targetPath", "Root"},
+                {"editorOnly", {{"syncMode", 7}}},
+                {"clips", nlohmann::json::array({{{"name", "Rain"}, {"editorOnly", {{"linkedMediaGroupGuid", 7}}}}})},
                 {"valueKeys", nlohmann::json::array({
                     {{"time", 0.0f}, {"value", nlohmann::json::array({0.0f, 0.0f, 0.0f})}, {"componentCount", 3u}},
                     {{"time", 1.0f}, {"value", nlohmann::json::array({1.0f, 0.0f, 0.0f})}, {"componentCount", 3u}}
@@ -197,6 +199,7 @@ TEST(AnimationTimeline, SkipsTheEditorOnlyBlockUnread)
     ASSERT_TRUE(LoadTimelineFromJson(doc, timeline, &error)) << error;
     ASSERT_EQ(timeline.Tracks.size(), 1u);
     EXPECT_EQ(timeline.Tracks[0].Type, TimelineTrackType::Position3D);
+    EXPECT_EQ(timeline.Tracks[0].Clips.size(), 1u);
 }
 
 TEST(AnimationTimeline, SamplesClipLocalTimeAndFadeWeight)

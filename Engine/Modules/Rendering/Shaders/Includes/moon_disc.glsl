@@ -97,27 +97,52 @@ float GE_MoonEarthshineFraction(vec3 sunInDisc)
     return GE_MOON_EARTHSHINE_AT_FULL_EARTH * 0.5 * (1.0 - sunInDisc.z);
 }
 
-// Radiance of the lunar surface at one disc sample, scene-linear on the sky's unitless scale: the
-// moon's illuminance (with the phase already in it) over the real moon's solid angle and the lit
-// share of its face, shaped by the texture's albedo (`albedo`, linear); the sunlit part in the moon's
-// color, the dark part in earthshine's; then the stylistic trim in stops
-// (SkyEnvironment::MoonExposureEV, 0 by default).
-vec3 GE_MoonSurfaceRadiance(vec3 albedo, float phaseMask, float illuminance, vec3 sunInDisc, float trimEv)
+// The displayed value of a middle gray surface (1.0 = display white): the auto exposure's default key.
+const float GE_MOON_DISPLAY_KEY = 0.18;
+
+// The ceiling on the mean of the moon's lit surface on screen, in stops over GE_MOON_DISPLAY_KEY. The
+// real moon is about 17 stops over a moonlit scene; under this ceiling its maria and phase stay readable.
+const float GE_MOON_DISC_CEILING_STOPS = 2.0;
+
+// The ceiling on the mean of the dark side's earthshine on screen, in stops over GE_MOON_DISPLAY_KEY:
+// about the level of a metered night sky beside the disc, so a crescent's dark side adds a faint disc.
+const float GE_MOON_EARTHSHINE_CEILING_STOPS = -2.0;
+
+// The factor that holds a surface whose mean shows at `shown` (1.0 = display white) under `ceilingStops`
+// over GE_MOON_DISPLAY_KEY. It is 1 up to one stop under the ceiling, then rolls off with a continuous slope.
+float GE_MoonCeilingScale(float shown, float ceilingStops)
+{
+    float knee = 0.5 * GE_MOON_DISPLAY_KEY * exp2(ceilingStops);
+    if (!(shown > knee))
+        return 1.0;
+    return (knee + knee * (1.0 - exp(-(shown - knee) / knee))) / shown;
+}
+
+// Radiance of the lunar surface at one disc sample, scene-linear on the sky's unitless scale, in a view
+// that applies the exposure `viewExposure`: the moon's real surface radiance, shaped by the art's albedo,
+// with each side under its own ceiling (GE_MoonCeilingScale), then the stylistic trim `trimEv` in stops.
+vec3 GE_MoonSurfaceRadiance(vec3 albedo, float phaseMask, float illuminance, vec3 sunInDisc, float trimEv,
+                            float viewExposure)
 {
     float realSolidAngle = GE_SKY_PI * GE_MOON_ANGULAR_RADIUS * GE_MOON_ANGULAR_RADIUS;
     float albedoPattern = dot(albedo, vec3(0.2126, 0.7152, 0.0722)) / GE_MOON_TEXTURE_MEAN;
-    float lit = illuminance / (realSolidAngle * GE_MoonLitFraction(sunInDisc));
-    vec3 color = mix(GE_MOON_EARTHSHINE_TINT * GE_MoonEarthshineFraction(sunInDisc), GE_MOON_TINT, phaseMask);
-    return color * (lit * albedoPattern * exp2(trimEv));
+    float litMean = illuminance / (realSolidAngle * GE_MoonLitFraction(sunInDisc));
+    // The earthshine's ceiling acts on its level at a full Earth, so the Earth's phase keeps its share.
+    float darkScale = GE_MoonCeilingScale(litMean * GE_MOON_EARTHSHINE_AT_FULL_EARTH * viewExposure,
+                                          GE_MOON_EARTHSHINE_CEILING_STOPS);
+    vec3 lit = GE_MOON_TINT * GE_MoonCeilingScale(litMean * viewExposure, GE_MOON_DISC_CEILING_STOPS);
+    vec3 dark = GE_MOON_EARTHSHINE_TINT * (GE_MoonEarthshineFraction(sunInDisc) * darkScale);
+    return mix(dark, lit, phaseMask) * (litMean * albedoPattern * exp2(trimEv));
 }
 
 // What the disc draws at moon UV `moonUv`, `t` drawn radii from its centre, from the art's tap
 // `albedo`: the surface's radiance times the disc profile and the art's alpha. The caller applies the
 // view ray's transmittance (perspective) or its horizon masks (the orthographic backdrop).
-vec3 GE_MoonDiscRadiance(vec4 albedo, vec2 moonUv, float t, vec3 sunInDisc, float illuminance, float trimEv)
+vec3 GE_MoonDiscRadiance(vec4 albedo, vec2 moonUv, float t, vec3 sunInDisc, float illuminance, float trimEv,
+                         float viewExposure)
 {
     return GE_MoonSurfaceRadiance(albedo.rgb, GE_MoonPhaseMask(moonUv, sunInDisc), illuminance, sunInDisc,
-                                  trimEv) *
+                                  trimEv, viewExposure) *
            GE_MoonDiscProfile(t) * albedo.a;
 }
 

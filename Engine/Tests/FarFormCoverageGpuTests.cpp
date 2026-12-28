@@ -718,8 +718,8 @@ TEST_F(FarRepresentationGpu, ABlockOfFarTreesFromAboveIsAsClosedAsItsMeshes)
     PrepareBenchForestTree(tree);
     if (HasFatalFailure())
         return;
-    constexpr int kBlockLow = -4;
-    constexpr int kBlockHigh = 5;
+    static constexpr int kBlockLow = -4;
+    static constexpr int kBlockHigh = 5;
     constexpr int kInnerLow = -2;
     constexpr int kInnerHigh = 3;
     const Vector<FarFrameRoot> roots =
@@ -759,9 +759,7 @@ TEST_F(FarRepresentationGpu, ABlockOfFarTreesFromAboveIsAsClosedAsItsMeshes)
 
 // A lone bench tree at 1.15 times the switch distance under TAA keeps its trunk and its lower canopy as its mesh does:
 // the trunk's mean coverage over the frames, its densest column, and the lower canopy's open share.
-// Disabled: the far trunk spreads over two to three pixels. Its densest column holds 57 of 96 samples (0.5938), 70 of
-// 96 with the coverage read at level 0, against the bound's 78 of 96 (0.8083); the fix is open.
-TEST_F(FarRepresentationGpu, DISABLED_ALoneFarTreeKeepsItsTrunkAsItsMesh)
+TEST_F(FarRepresentationGpu, ALoneFarTreeKeepsItsTrunkAsItsMesh)
 {
     BenchForestTree tree;
     PrepareBenchForestTree(tree);

@@ -10,6 +10,7 @@
 #include "Graph/GraphNode/GraphNodeSummary.h"
 #include "Input/KeyCodes.h"
 #include "Types/Fnv1a.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 #include "UI/Controls/SearchDialog.h"
 #include "UI/Interaction/Payload.h"
@@ -29,7 +30,7 @@ namespace {
 
 std::string TextureSamplerNameFromPath(const std::filesystem::path& path)
 {
-    std::string source = path.stem().string();
+    std::string source = PathToUtf8(path.stem());
     std::string name;
     name.reserve(source.size() + 4);
     for (const char c : source)
@@ -65,7 +66,7 @@ std::string ProjectRelativeTexturePath(const std::string& texturePath)
     /* Compare in the registry's folded key form: a lexical subtraction compares
        case, finds no relative path and stores the absolute path. */
     std::string relative;
-    if (!AssetRegistry::TryComputeCanonicalRelativePath(assetRoot, texturePath, relative))
+    if (!AssetRegistry::TryComputeCanonicalRelativePath(assetRoot, PathFromUtf8(texturePath), relative))
         return texturePath;
     return relative;
 }
@@ -113,7 +114,7 @@ void GraphPortDropSlot::AssignTexture(const std::string& texturePathIn)
     const std::string texturePath = ProjectRelativeTexturePath(texturePathIn);
     const std::string nodeId = m_NodeId;
     const std::string samplerName =
-        TextureSamplerNameFromPath(std::filesystem::path(texturePath));
+        TextureSamplerNameFromPath(PathFromUtf8(texturePath));
     Graph::Model* model = m_Model;
     auto onChanged = m_OnChanged;
     auto mutate = [model, nodeId, texturePath, samplerName, onChanged]()
@@ -186,7 +187,7 @@ void GraphPortDropSlot::OpenTexturePicker()
             {
                 AssetMetadata meta;
                 if (m_AssetRegistry->TryGetAssetMetadata(*guid, meta) && !meta.Path.empty())
-                    AssignTexture(meta.Path.string());
+                    AssignTexture(PathToUtf8(meta.Path));
             }
         }
         CloseTexturePicker();
@@ -272,7 +273,7 @@ UI::Interaction::DropFeedback GraphPortDropSlot::CanDrop(const UI::Interaction::
     if (std::filesystem::is_directory(path, ec))
         return {false, "Drop an image file"};
 
-    const std::string ext = path.extension().string();
+    const std::string ext = PathToUtf8(path.extension());
     if (!IsValidExtensionForAssetType(AssetType::Texture, ext))
         return {false, "Expected image texture"};
 
@@ -289,7 +290,7 @@ void GraphPortDropSlot::PerformDrop(const UI::Interaction::DropRequest& request)
     if (!feedback.Allowed)
         return;
 
-    AssignTexture(payload->paths[0].string());
+    AssignTexture(PathToUtf8(payload->paths[0]));
 }
 
 void GraphPortDropSlot::SetDropPreview(const UI::Interaction::DropPreviewState& state)

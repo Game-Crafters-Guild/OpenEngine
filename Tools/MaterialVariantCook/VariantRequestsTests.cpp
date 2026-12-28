@@ -113,6 +113,22 @@ TEST(MaterialCookVariants, EveryIblRowGetsOneTwinPerSkyLightKeyword)
     EXPECT_EQ(rows.size(), 11u);
 }
 
+// A depth head that a target lists (the CBT terrain's camera prepass head) holds the material's Shadows and IBL, but
+// its pass adds neither the contact shadows nor a sky light: it gets no twin. A colour row with the same keywords does.
+TEST(MaterialCookVariants, ADepthHeadRowGetsNoContactShadowOrSkyLightTwin)
+{
+    const auto keywords =
+        MaterialKeyword::Instanced | MaterialKeyword::ForwardPlus | MaterialKeyword::Shadows | MaterialKeyword::IBL;
+    std::vector<VariantRequest> rows = {{"head", keywords, VertexAttributeFlags::None, /*ColorPass=*/false}};
+    ExpandOptionalPassVariants(rows);
+    ExpandSkyLightVariants(rows);
+    ASSERT_EQ(rows.size(), 1u);
+    rows.front().ColorPass = true;
+    ExpandOptionalPassVariants(rows);
+    ExpandSkyLightVariants(rows);
+    EXPECT_EQ(rows.size(), 6u) << "the row, its contact shadow twin, and two sky light twins of each";
+}
+
 TEST(MaterialCookVariants, ExistingEnabledRowIsNotCookedTwice)
 {
     std::vector<VariantRequest> rows = {
@@ -171,6 +187,7 @@ TEST(MaterialCookVariants, TransmissionAddsAGrabRowForEveryColourRowTheTransmiss
         {"forward-color-ibl-gtao", colour | MaterialKeyword::IBL | MaterialKeyword::GTAO,
          VertexAttributeFlags::StandardMesh},
         {"forward-color-sssr", colour | MaterialKeyword::SSSRNormalRoughness, VertexAttributeFlags::StandardMesh},
+        {"forward-color-normal", colour | MaterialKeyword::NormalRoughness, VertexAttributeFlags::StandardMesh},
         {"forward-color-ibl-ddgi", colour | MaterialKeyword::IBL | MaterialKeyword::DDGI,
          VertexAttributeFlags::StandardMesh},
         {"forward-color-contact-shadows", colour | MaterialKeyword::ScreenSpaceShadows,
@@ -184,14 +201,14 @@ TEST(MaterialCookVariants, TransmissionAddsAGrabRowForEveryColourRowTheTransmiss
     auto glass = table;
     ExpandSceneColorGrabVariants(glass, true);
     ASSERT_EQ(glass.size(), table.size() + 3u);
-    EXPECT_EQ(glass[8].Name, "forward-color-scene-grab");
-    EXPECT_EQ(glass[8].PassKeywords, colour | MaterialKeyword::SceneColorGrab);
-    EXPECT_EQ(glass[9].Name, "forward-color-ibl-scene-grab");
-    EXPECT_EQ(glass[9].PassKeywords, colour | MaterialKeyword::IBL | MaterialKeyword::SceneColorGrab);
-    EXPECT_EQ(glass[9].VertexFlags, VertexAttributeFlags::SkinnedMesh);
+    EXPECT_EQ(glass[table.size() + 0u].Name, "forward-color-scene-grab");
+    EXPECT_EQ(glass[table.size() + 0u].PassKeywords, colour | MaterialKeyword::SceneColorGrab);
+    EXPECT_EQ(glass[table.size() + 1u].Name, "forward-color-ibl-scene-grab");
+    EXPECT_EQ(glass[table.size() + 1u].PassKeywords, colour | MaterialKeyword::IBL | MaterialKeyword::SceneColorGrab);
+    EXPECT_EQ(glass[table.size() + 1u].VertexFlags, VertexAttributeFlags::SkinnedMesh);
     // The transmissive pass of a view with screen-space reflections draws with their keyword.
-    EXPECT_EQ(glass[10].Name, "forward-color-sssr-scene-grab");
-    EXPECT_EQ(glass[10].PassKeywords,
+    EXPECT_EQ(glass[table.size() + 2u].Name, "forward-color-sssr-scene-grab");
+    EXPECT_EQ(glass[table.size() + 2u].PassKeywords,
               colour | MaterialKeyword::SSSRNormalRoughness | MaterialKeyword::SceneColorGrab);
 }
 
@@ -280,6 +297,7 @@ struct NotCookedViewState
     bool HeightFog;
     bool DDGI;
     bool Reflections;
+    bool NormalRoughness = false;
 };
 
 // The view states that no row of the table serves. The cook adds one only when the export's world pass reach
@@ -293,10 +311,22 @@ constexpr NotCookedViewState kNotCookedViewStates[] = {
     {kForwardColor, true, false, false, true},
     {kForwardColor, false, true, false, true},
     {kForwardColor, true, true, false, true},
+    // The same graph with the normal-only slice (DDGI shading-normal history requires an IBL pass).
+    {kForwardColor, false, false, false, false, true},
+    {kForwardColor, true, false, false, false, true},
+    {kForwardColor, false, true, false, false, true},
+    {kForwardColor, true, true, false, false, true},
+    // Normal-only slice without DDGI on an IBL pass (no consumer requests location 1 alone without DDGI).
+    {kForwardColorIbl, false, false, false, false, true},
+    {kForwardColorIbl, true, false, false, false, true},
+    {kForwardColorIbl, false, true, false, false, true},
+    {kForwardColorIbl, true, true, false, false, true},
     // A DDGI volume added to a project from a template (the templates turn the height fog on), with or without AO.
-    // The volume's shading-normal history adds the reflection slices on the frames its resolve runs.
+    // The volume's shading-normal history adds NormalRoughness (without SSR or under MSAA) or Reflections (with SSR).
     {kForwardColorIbl, false, true, true, false},
     {kForwardColorIbl, true, true, true, false},
+    {kForwardColorIbl, false, true, true, false, true},
+    {kForwardColorIbl, true, true, true, false, true},
     {kForwardColorIbl, false, true, true, true},
     {kForwardColorIbl, true, true, true, true},
     // An SSR effect added to a project from a template, with or without AO.
@@ -311,6 +341,7 @@ bool IsDeclaredNotCooked(MaterialKeyword pass, const WorldPassViewState& state)
                        {
                            // A pass without IBL takes no DDGI, so its gaps hold for either DDGI state.
                            return gap.Pass == pass && gap.Reflections == state.Reflections &&
+                                  gap.NormalRoughness == state.NormalRoughness &&
                                   gap.AmbientOcclusion == state.AmbientOcclusion &&
                                   gap.HeightFog == state.HeightFog &&
                                   (gap.DDGI == state.DDGI || !HasKeyword(pass, MaterialKeyword::IBL));
@@ -324,8 +355,8 @@ bool IsDeclaredNotCooked(MaterialKeyword pass, const WorldPassViewState& state)
 TEST(MaterialCookVariants, EveryWorldPassTheRendererFormsIsCookedUnlessDeclaredNotCooked)
 {
     // A new member of WorldPassViewState stops this from compiling: enumerate the new state below, then fix the count.
-    [[maybe_unused]] const auto [reflections, ambientOcclusion, heightFog, ddgi, skyLight, parallaxStepsView] =
-        WorldPassViewState{};
+    [[maybe_unused]] const auto [reflections, normalRoughness, ambientOcclusion, heightFog, ddgi, skyLight,
+                                 parallaxStepsView] = WorldPassViewState{};
     std::vector<VariantRequest> rows(std::begin(kMeshVariants), std::end(kMeshVariants));
     ExpandOptionalPassVariants(rows);
     ExpandSkyLightVariants(rows);
@@ -338,16 +369,27 @@ TEST(MaterialCookVariants, EveryWorldPassTheRendererFormsIsCookedUnlessDeclaredN
     EXPECT_TRUE(std::none_of(rows.begin(), rows.end(), [](const VariantRequest& row)
                              { return HasKeyword(row.PassKeywords, MaterialKeyword::RTShadowMask); }))
         << "a cooked row holds the ray-traced shadow mask keyword: decide the mode's rows and declare them here";
+    // Reflections (all three SSR slices) and NormalRoughness (location 1 alone) are mutually exclusive.
+    struct SliceMode
+    {
+        bool Reflections;
+        bool NormalRoughness;
+    };
+    constexpr SliceMode kSliceModes[] = {{false, false}, {true, false}, {false, true}};
     // The Parallax steps view is a debug view and is never cooked, so every state here has it off.
     for (const MaterialKeyword pass : {kForwardColor, kForwardColorIbl})
-        for (const bool slices : {false, true})
+        for (const SliceMode sliceMode : kSliceModes)
             for (const bool ao : {false, true})
                 for (const bool fog : {false, true})
                     for (const bool lit : {false, true})
                         for (const MaterialKeyword sky : skyLights)
                         {
-                            const WorldPassViewState state{
-                                .Reflections = slices, .AmbientOcclusion = ao, .HeightFog = fog, .DDGI = lit, .SkyLight = sky};
+                            const WorldPassViewState state{.Reflections = sliceMode.Reflections,
+                                                           .NormalRoughness = sliceMode.NormalRoughness,
+                                                           .AmbientOcclusion = ao,
+                                                           .HeightFog = fog,
+                                                           .DDGI = lit,
+                                                           .SkyLight = sky};
                             const MaterialKeyword worldPass = ComposeWorldPassViewKeywords(pass, state);
                             const bool expectCooked = !IsDeclaredNotCooked(pass, state);
                             // A paused view composes on its declared pass, which can already hold the contact-shadow mask.
@@ -357,9 +399,10 @@ TEST(MaterialCookVariants, EveryWorldPassTheRendererFormsIsCookedUnlessDeclaredN
                                 for (const VertexAttributeFlags bucket : buckets)
                                     EXPECT_EQ(HoldsRow(rows, key, bucket), expectCooked)
                                         << "world pass 0x" << std::hex << static_cast<uint64_t>(key) << " for vertex bucket 0x"
-                                        << static_cast<uint64_t>(bucket) << std::dec << " (reflections " << slices
-                                        << ", AO " << ao << ", fog " << fog << ", DDGI " << lit << ") expected "
-                                        << (expectCooked ? "cooked" : "declared not cooked");
+                                        << static_cast<uint64_t>(bucket) << std::dec << " (reflections "
+                                        << sliceMode.Reflections << ", normalOnly " << sliceMode.NormalRoughness
+                                        << ", AO " << ao << ", fog " << fog << ", DDGI "
+                                        << lit << ") expected " << (expectCooked ? "cooked" : "declared not cooked");
                         }
 }
 
@@ -405,4 +448,12 @@ TEST(MaterialCookVariants, TheCookAddsEachWorldPassAProjectReachesAndNoOther)
         MeshRowsFor({{.PassKeywords = kForwardColorIbl, .AmbientOcclusion = true, .Reflections = true}});
     EXPECT_FALSE(HoldsWorldPassInEveryBucket(notReached, gap));
     EXPECT_EQ(notReached.size(), MeshRowsFor({}).size()) << "a reach the table already cooks adds no row";
+
+    // A project with a DDGI volume and height fog reaches the fogged NormalRoughness variant automatically.
+    const WorldPassViewState fogAndDdgiNormal{.NormalRoughness = true, .HeightFog = true, .DDGI = true};
+    ASSERT_TRUE(IsDeclaredNotCooked(kForwardColorIbl, fogAndDdgiNormal));
+    const MaterialKeyword ddgiNormalGap = ComposeWorldPassViewKeywords(kForwardColorIbl, fogAndDdgiNormal);
+    const std::vector<VariantRequest> ddgiReached =
+        MeshRowsFor({{.PassKeywords = kForwardColorIbl, .HeightFog = true, .DDGI = true}});
+    EXPECT_TRUE(HoldsWorldPassInEveryBucket(ddgiReached, ddgiNormalGap));
 }

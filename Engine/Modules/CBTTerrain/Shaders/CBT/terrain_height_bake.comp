@@ -475,10 +475,9 @@ void main()
     float hU = LoadH(ap, sx, sz + 1);
     float dx = (hR - hL) / (spacingX * 2.0);
     float dz = (hU - hD) / (spacingZ * 2.0);
-    vec3 n = normalize(vec3(-dx, 1.0, -dz));
 
     ivec2 texel = CBT_AtlasSlotTexel(pc.Slot, ivec2(sx, sz), ap);
-    vec4 pk = vec4(n.x, n.z, 0.0, 0.0);   // RG16F = (normal.x, normal.z); Y reconstructed on read
+    vec4 pk = vec4(CBT_EncodeTerrainNormal(vec2(dx, dz)), 0.0, 0.0); // RG16F slope (cbt_atlas.glsl)
     imageStore(gAtlasNormalStorage, texel, pk);
 
     // Normal apron: duplicate the interior edge into the 1-texel apron (clamp-sample straddle

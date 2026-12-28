@@ -9,6 +9,7 @@
 #include "Types/FlatMap.h"
 #include "Types/Types.h"
 
+#include <atomic>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -103,6 +104,7 @@ class FarFormPreviews
 
     // Null once the renderer is released.
     Engine::Renderer::RenderServices* m_Services = nullptr;
+    std::weak_ptr<std::atomic<bool>> m_ServicesAlive;
     // By identity, each far form whose preview the inspector asked for.
     FlatMap<uint64, std::unique_ptr<Preview>> m_Previews;
     Vector<Rendering::TextureHandle> m_Retired;

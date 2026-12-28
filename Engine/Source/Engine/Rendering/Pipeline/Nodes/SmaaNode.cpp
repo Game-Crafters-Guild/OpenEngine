@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace GameEngine::Engine::Renderer::Pipeline::Nodes
 {
@@ -122,7 +123,8 @@ void SmaaNode::DeclareForView(ViewDeclare& d)
         return;
 
     // ── Resources (all transient: every pass fully overwrites its target) ──
-    const std::string base = "SMAA.View" + std::to_string(static_cast<uint32_t>(d.View.id));
+    // "SMAA.View<id>.<Target>": the view keeps each name after its first use.
+    constexpr std::string_view kNamePrefix = "SMAA.View";
 
     TextureDesc maskDesc{};
     maskDesc.width = w;
@@ -135,12 +137,12 @@ void SmaaNode::DeclareForView(ViewDeclare& d)
                      static_cast<uint32_t>(TextureUsage::ShaderResource);
     maskDesc.debugName = "SMAA.Edges";
     const RenderGraph::RGTexture edgesTex =
-        d.Frame.CreateTexture((base + ".Edges").c_str(), maskDesc);
+        d.Frame.CreateTexture(d.ViewName(kNamePrefix, ".Edges").c_str(), maskDesc);
 
     TextureDesc weightsDesc = maskDesc;
     weightsDesc.debugName = "SMAA.Weights";
     const RenderGraph::RGTexture weightsTex =
-        d.Frame.CreateTexture((base + ".Weights").c_str(), weightsDesc);
+        d.Frame.CreateTexture(d.ViewName(kNamePrefix, ".Weights").c_str(), weightsDesc);
 
     // Pool-backed: FinalCopy binds its input by physical handle at declaration.
     // RenderTarget: FinalCopy can publish this image as FinalColor, and hosts
@@ -158,7 +160,7 @@ void SmaaNode::DeclareForView(ViewDeclare& d)
     outDesc.persistent = true;
     outDesc.debugName = "SMAA.Output";
     const RenderGraph::RGTexture outColor =
-        d.Frame.ImportPersistentTexture((base + ".Output").c_str(), outDesc);
+        d.Frame.ImportPersistentTexture(d.ViewName(kNamePrefix, ".Output").c_str(), outDesc);
     if (!edgesTex.IsValid() || !weightsTex.IsValid() || !outColor.IsValid())
         return;
 
@@ -177,6 +179,7 @@ void SmaaNode::DeclareForView(ViewDeclare& d)
         d.PassName("SMAAEdges").c_str(), Rendering::PassPhase::kDefault,
         [&](RenderGraph::RGPassBuilder& p)
         {
+            p.RequestAsyncCompute();
             p.Read(input, RenderGraph::RGTextureRead::Sampled);
             p.Write(edgesTex, RenderGraph::RGTextureWrite::Storage);
         },
@@ -196,10 +199,10 @@ void SmaaNode::DeclareForView(ViewDeclare& d)
             dsDesc.transient = true;
             dsDesc.debugName = "SMAA.Edges.Set0";
             auto ds = dev->CreateDescriptorSet(dsDesc);
-            dev->UpdateStorageImageBinding(ds, 0, outTex);
             {
                 NamedDescriptorWriter wd(dev, ds, *m_EdgesMeta, 0);
-                if (!wd.TryAddCombinedImageSampler("uSceneColor", inputTex, m_LinearClampSampler))
+                if (!wd.TryAddStorageImage("uEdges", outTex) ||
+                    !wd.TryAddCombinedImageSampler("uSceneColor", inputTex, m_LinearClampSampler))
                 {
                     reportBindingMismatch("smaa_edges");
                     return;
@@ -220,6 +223,7 @@ void SmaaNode::DeclareForView(ViewDeclare& d)
         d.PassName("SMAAWeights").c_str(), Rendering::PassPhase::kDefault,
         [&](RenderGraph::RGPassBuilder& p)
         {
+            p.RequestAsyncCompute();
             p.Read(edgesTex, RenderGraph::RGTextureRead::Sampled);
             p.Write(weightsTex, RenderGraph::RGTextureWrite::Storage);
         },
@@ -239,10 +243,10 @@ void SmaaNode::DeclareForView(ViewDeclare& d)
             dsDesc.transient = true;
             dsDesc.debugName = "SMAA.Weights.Set0";
             auto ds = dev->CreateDescriptorSet(dsDesc);
-            dev->UpdateStorageImageBinding(ds, 0, outTex);
             {
                 NamedDescriptorWriter wd(dev, ds, *m_WeightsMeta, 0);
-                if (!wd.TryAddCombinedImageSampler("uEdges", inTex, m_LinearClampSampler))
+                if (!wd.TryAddStorageImage("uWeights", outTex) ||
+                    !wd.TryAddCombinedImageSampler("uEdges", inTex, m_LinearClampSampler))
                 {
                     reportBindingMismatch("smaa_weights");
                     return;
@@ -263,6 +267,7 @@ void SmaaNode::DeclareForView(ViewDeclare& d)
         d.PassName("SMAABlend").c_str(), Rendering::PassPhase::kDefault,
         [&](RenderGraph::RGPassBuilder& p)
         {
+            p.RequestAsyncCompute();
             p.Read(input, RenderGraph::RGTextureRead::Sampled);
             p.Read(weightsTex, RenderGraph::RGTextureRead::Sampled);
             p.Write(outColor, RenderGraph::RGTextureWrite::Storage);
@@ -284,10 +289,10 @@ void SmaaNode::DeclareForView(ViewDeclare& d)
             dsDesc.transient = true;
             dsDesc.debugName = "SMAA.Blend.Set0";
             auto ds = dev->CreateDescriptorSet(dsDesc);
-            dev->UpdateStorageImageBinding(ds, 0, outTex);
             {
                 NamedDescriptorWriter wd(dev, ds, *m_BlendMeta, 0);
                 const bool ok =
+                    wd.TryAddStorageImage("uOutColor", outTex) &&
                     wd.TryAddCombinedImageSampler("uSceneColor", colorTex, m_LinearClampSampler) &&
                     wd.TryAddCombinedImageSampler("uWeights", wTex, m_LinearClampSampler);
                 if (!ok)

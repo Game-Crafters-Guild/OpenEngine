@@ -70,9 +70,8 @@ export function detectPreset(config: string = "DebugFast"): string {
   const arch = detectArch();
   const vsYear = detectVsYear();
 
-  // Candidates in preference order. The non-unity `-local` preset is the
-  // documented daily driver (see CLAUDE.md: fast incremental, single-file
-  // changes recompile only that file), so it comes FIRST. The `-unity` preset
+  // Candidates in preference order. The non-unity `-local` preset
+  // recompiles only a changed file, so it comes FIRST. The `-unity` preset
   // is for cold/CI rebuilds and is frequently stale relative to `-local`.
   const candidates = [
     `vs${vsYear}-${arch}-local`,

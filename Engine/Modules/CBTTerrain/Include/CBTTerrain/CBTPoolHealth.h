@@ -108,8 +108,7 @@ inline const char* CBTPoolStateDescription(CBTPoolState state)
                "a few percent short of full), and the merge is freeing none — the topology is frozen. A "
                "static-camera edit or TargetPixelError change cannot re-tessellate until the "
                "camera moves. On a planar terrain the pool-pressure scale should have engaged "
-               "(pressureScale > 1; check GE_CBT_POOL_PRESSURE); on a planet raise "
-               "TargetPixelError, or enable the near-field gate.";
+               "(pressureScale > 1); on a planet raise TargetPixelError.";
     case CBTPoolState::NearCapacitySplitsBlocked:
         return "NEAR CAPACITY, SPLITS BLOCKED: the near-field gate is holding the pool below full, "
                "but splits are going unserved and the merge is freeing nothing, so detail is "

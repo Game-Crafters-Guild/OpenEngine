@@ -79,13 +79,19 @@ class CubeLutReload : public testing::Test
         fs::remove_all(m_Workspace, error);
     }
 
-    int32_t PushedEncoding(const GUID& lut)
+    CubeLutGpuBindingState Binding(const GUID& lut)
     {
         PostProcessSettings settings{};
         settings.LutIntensity = 1.0f;
         std::memcpy(settings.LutAssetGuidWords, lut.GetData().data(), sizeof(settings.LutAssetGuidWords));
         CubeLutGpuBindingState binding{};
         EXPECT_TRUE(m_Services->Textures().TryGetCubeLutGpuBinding(settings, binding));
+        return binding;
+    }
+
+    int32_t PushedEncoding(const GUID& lut)
+    {
+        const CubeLutGpuBindingState binding = Binding(lut);
         EXPECT_NE(binding.Flags, 0) << "the table uploaded";
         return binding.InputEncoding;
     }
@@ -113,7 +119,27 @@ TEST_F(CubeLutReload, AnEncodingChoiceReachesTheFrameAfterTheAssetReloads)
     EXPECT_EQ(PushedEncoding(lut), static_cast<int32_t>(CubeLutInputEncoding::ACEScct))
         << "the uploaded tables keep their encoding until the asset reloads";
 
-    assets.GetEventDispatcher().DispatchEvent(AssetEvent{AssetEventType::AssetReloaded, lut, AssetType::CubeLut, path.string()});
+    assets.GetEventDispatcher().DispatchEvent(AssetEvent{AssetEventType::AssetReloaded, lut, AssetType::CubeLut, path});
     m_Services->BeginWorldDrawFrame();
     EXPECT_EQ(PushedEncoding(lut), static_cast<int32_t>(CubeLutInputEncoding::Linear)) << "the choice, after the reload";
+}
+
+// A file that gives no table is read once and not again in each frame. Its write is an
+// AssetModified, never an AssetReloaded, and brings its table.
+TEST_F(CubeLutReload, ABrokenFileIsReadOnceAndItsRepairReachesTheFrame)
+{
+    const fs::path path = m_Workspace / "Assets" / "broken.cube";
+    std::ofstream(path, std::ios::binary) << "LUT_3D_SIZE 2\n0 0 0\n";
+    AssetManager& assets = EngineCore::GetInstance().GetAssetManager();
+    assets.GetRegistry().RegisterAsset(path);
+    const GUID lut = assets.GetRegistry().GetAssetGUID(path);
+    ASSERT_FALSE(lut.IsNull());
+    EXPECT_EQ(Binding(lut).Flags, 0) << "one of eight rows is no table";
+
+    std::ofstream(path, std::ios::binary) << kAcesCctLook;
+    EXPECT_EQ(Binding(lut).Flags, 0) << "without an event the file is not read again";
+
+    assets.GetEventDispatcher().DispatchEvent(AssetEvent{AssetEventType::AssetModified, lut, AssetType::CubeLut, path});
+    m_Services->BeginWorldDrawFrame();
+    EXPECT_NE(Binding(lut).Flags, 0) << "the write brings the table";
 }

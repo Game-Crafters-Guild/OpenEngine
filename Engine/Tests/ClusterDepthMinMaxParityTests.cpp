@@ -15,7 +15,7 @@
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
 #include "Source/Materials/Shader/SpirvInstructions.h"
 
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 #include <algorithm>
 #include <array>
@@ -195,7 +195,7 @@ std::vector<std::array<uint32_t, 2>> RunKernel(IDevice& device, const std::vecto
 
 TEST(ClusterDepthMinMaxParity, EveryWorkgroupSizeWritesTheSameTiles)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -229,7 +229,7 @@ TEST(ClusterDepthMinMaxParity, EveryWorkgroupSizeWritesTheSameTiles)
 // drops the slices of the tips and the lights that reach only them.
 TEST(ClusterDepthMinMax, ATileThatShowsSkyReportsNoFarBound)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
     const std::vector<uint8_t> kernel = LoadKernel("Shaders/cluster_depth_minmax.shaderpkg");

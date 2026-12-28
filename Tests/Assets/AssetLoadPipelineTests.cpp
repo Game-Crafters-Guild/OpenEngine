@@ -1,4 +1,4 @@
-#include <gtest/gtest.h>
+#include "AssetCore/AssetRegistry.h"
 #include "Assets/AssetDecodeCancellation.h"
 #include "Assets/AssetManager.h"
 #include "Assets/AssetTasks.h"
@@ -9,20 +9,27 @@
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Logger/CallbackSink.h"
 #include "Logger/Logger.h"
+#include "Memory/FrameJoinedScope.h"
 #include "TestTempDir.h"
+#include "Types/PathUtils.h"
+#include "../Jobs/HeldWorkers.h"
 #include <algorithm>
 #include <atomic>
-#include <mutex>
-#include <optional>
-#include <string_view>
-#include <thread>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <initializer_list>
 #include <iostream>
+#include <map>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string_view>
+#include <thread>
 #include <vector>
+#include <gtest/gtest.h>
 
 using namespace GameEngine;
 
@@ -196,7 +203,7 @@ protected:
             AssetMetadata metadata;
             metadata.Path = testDir / (prefix + std::to_string(i) + ".png");
             metadata.Guid = assetManager->GetRegistry().GetOrCreateAssetGUID(metadata.Path);
-            metadata.Name = metadata.Path.stem().string();
+            metadata.Name = metadata.Path.OnDisk().stem().string();
             metadata.Extension = ".png";
             metadata.Type = AssetType::Texture;
             metadata.FileSize = 64;
@@ -275,28 +282,6 @@ TEST_F(AssetLoadPipelineTest, SingleAssetCompletePipeline) {
     ASSERT_NE(asset, nullptr);
     EXPECT_EQ(asset->GetGUID(), metadata.Guid);
     EXPECT_TRUE(assetManager->IsAssetLoaded(metadata.Guid));
-}
-
-// UnloadAssetWithDependencies unloads the asset in a job on the pool: the handle completes
-// without failure and the asset is no longer loaded.
-TEST_F(AssetLoadPipelineTest, UnloadWithDependenciesRunsTheUnloadJob) {
-    const auto& metadata = testMetadata[0];
-    assetManager->GetRegistry().RegisterAssetMetadata(metadata);
-    auto future = assetManager->LoadAssetAsync(metadata.Guid, AssetLoadPriority::Normal);
-    ASSERT_EQ(future.wait_for(std::chrono::milliseconds(10000)), std::future_status::ready)
-        << "load did not complete within timeout";
-    ASSERT_NE(future.get(), nullptr);
-    ASSERT_TRUE(assetManager->IsAssetLoaded(metadata.Guid));
-
-    JobSystem::TaskHandle handle = assetManager->UnloadAssetWithDependencies(metadata.Guid);
-    ASSERT_TRUE(handle.IsValid());
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (!handle.IsDone() && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    ASSERT_TRUE(handle.IsDone()) << "the unload job did not finish within timeout";
-    EXPECT_TRUE(handle.IsCompleted()) << handle.GetErrorMessage();
-    EXPECT_FALSE(assetManager->IsAssetLoaded(metadata.Guid));
 }
 
 // A load request for an asset whose file is missing completes, delivers no asset and leaves
@@ -533,12 +518,11 @@ TEST_F(AssetLoadPipelineTest, CancelledLoadDoesNotSuppressRetry) {
 
     auto loadFuture = assetManager->LoadAssetAsync(target, AssetLoadPriority::Normal);
     // Public cancel trigger: unloading a GUID withdraws its in-flight load.
-    auto unloadFuture = assetManager->UnloadAssetAsync(target);
+    assetManager->UnloadAsset(target);
 
     ASSERT_EQ(loadFuture.wait_for(std::chrono::milliseconds(10000)), std::future_status::ready)
         << "a cancelled load must still resolve its waiters";
     SharedPtr<Asset> firstResult = loadFuture.get(); // null when the cancel won; the asset when it lost
-    unloadFuture.wait();
 
     // The pin: cancellation must not poison the suppression cache.
     EXPECT_FALSE(assetManager->IsLoadSuppressed(target))
@@ -581,6 +565,227 @@ TEST_F(AssetLoadPipelineTest, FailedDecodeKeepsItsSpecificSuppressionReason) {
     ASSERT_TRUE(assetManager->IsLoadSuppressed(metadata.Guid, &reason)) << "a failed decode suppresses retries";
     EXPECT_TRUE(reason.starts_with("Failed to load '")) << reason;
     EXPECT_NE(reason.find("JSON parse failed"), std::string::npos) << reason;
+}
+
+namespace {
+
+constexpr auto kDecodeTestTimeout = std::chrono::seconds(10);
+constexpr int kTestAudioFactoryPriority = 1000;
+
+// Counts completed file reads matching a filename and clears the hook on exit.
+class ScopedReadCounter final {
+public:
+    ScopedReadCounter(FileSystem::FileReadQueue& queue, std::filesystem::path filename)
+        : m_Queue(queue), m_Count(std::make_shared<std::atomic<int>>(0)) {
+        auto count = m_Count;
+        m_Queue.SetAfterReadHookForTests(
+            [count, targetName = FoldPathCaseForCompare(filename)](const FileSystem::FileRead& read,
+                                                                   const FileSystem::FileReadResult& result) {
+                if (read.Path && FoldPathCaseForCompare(read.Path->filename()) == targetName &&
+                    result.Status == FileSystem::FileReadStatus::Complete) {
+                    count->fetch_add(1, std::memory_order_release);
+                }
+            });
+    }
+
+    ~ScopedReadCounter() { m_Queue.SetAfterReadHookForTests({}); }
+
+    ScopedReadCounter(const ScopedReadCounter&) = delete;
+    ScopedReadCounter& operator=(const ScopedReadCounter&) = delete;
+
+    int Load() const { return m_Count->load(std::memory_order_acquire); }
+
+private:
+    FileSystem::FileReadQueue& m_Queue;
+    std::shared_ptr<std::atomic<int>> m_Count;
+};
+
+// Non-AudioAsset stub registered under AssetType::Audio to verify audio decode refuses it.
+class StubNonAudioAsset final : public Asset {
+public:
+    StubNonAudioAsset(const GUID& guid, const std::filesystem::path& path,
+                      std::shared_ptr<std::atomic<int>> loadCalls)
+        : Asset(guid, AssetType::Audio, path), m_LoadCalls(std::move(loadCalls)) {}
+
+    bool Load() override { return false; }
+
+    bool LoadFromData(std::span<const uint8>) override {
+        m_LoadCalls->fetch_add(1, std::memory_order_release);
+        SetState(AssetState::Loaded);
+        return true;
+    }
+
+    void Unload() override { SetState(AssetState::Unloaded); }
+
+private:
+    std::shared_ptr<std::atomic<int>> m_LoadCalls;
+};
+
+} // namespace
+
+TEST_F(AssetLoadPipelineTest, FailedModelDecodeSuppressesRetriesWithCanonicalPathReason) {
+    const std::string payload = "v invalid vertex data\nf 999/999/999\n";
+    const auto path = testDir / "CorruptModel.obj";
+    {
+        std::ofstream file(path, std::ios::binary);
+        file << payload;
+    }
+    const std::filesystem::path canonicalPath = std::filesystem::canonical(path);
+    AssetMetadata metadata = MakeMetadata(assetManager->GetRegistry(), path, payload, AssetType::Model);
+    assetManager->GetRegistry().RegisterAssetMetadata(metadata);
+
+    ScopedReadCounter readCounter(*readQueue, path.filename());
+
+    auto firstLoad = assetManager->LoadAssetAsync(metadata.Guid, AssetLoadPriority::High);
+    ASSERT_EQ(firstLoad.wait_for(kDecodeTestTimeout), std::future_status::ready)
+        << "the failed model load must resolve its waiters";
+    EXPECT_EQ(firstLoad.get(), nullptr);
+    EXPECT_EQ(readCounter.Load(), 1);
+
+    String reason;
+    ASSERT_TRUE(assetManager->IsLoadSuppressed(metadata.Guid, &reason))
+        << "a failed model decode must suppress retries";
+    EXPECT_EQ(reason, "Failed to load '" + PathToUtf8(canonicalPath) + "'");
+
+    auto secondLoad = assetManager->LoadAssetAsync(metadata.Guid, AssetLoadPriority::High);
+    ASSERT_EQ(secondLoad.wait_for(kDecodeTestTimeout), std::future_status::ready)
+        << "a suppressed retry must resolve immediately";
+    EXPECT_EQ(secondLoad.get(), nullptr);
+    EXPECT_EQ(readCounter.Load(), 1)
+        << "a suppressed model must not re-read or re-decode on a second request";
+}
+
+TEST_F(AssetLoadPipelineTest, FailedAudioDecodeSuppressesRetriesWithCanonicalPathReason) {
+    const std::string payload("RIFF\xff\xff\xff\xff" "WAVE", 12);
+    const auto path = testDir / "CorruptAudio.wav";
+    {
+        std::ofstream file(path, std::ios::binary);
+        file.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    }
+    const std::filesystem::path canonicalPath = std::filesystem::canonical(path);
+    AssetMetadata metadata = MakeMetadata(assetManager->GetRegistry(), path, payload, AssetType::Audio);
+    assetManager->GetRegistry().RegisterAssetMetadata(metadata);
+
+    ScopedReadCounter readCounter(*readQueue, path.filename());
+
+    auto firstLoad = assetManager->LoadAssetAsync(metadata.Guid, AssetLoadPriority::High);
+    ASSERT_EQ(firstLoad.wait_for(kDecodeTestTimeout), std::future_status::ready)
+        << "the failed audio load must resolve its waiters";
+    EXPECT_EQ(firstLoad.get(), nullptr);
+    EXPECT_EQ(readCounter.Load(), 1);
+
+    String reason;
+    ASSERT_TRUE(assetManager->IsLoadSuppressed(metadata.Guid, &reason))
+        << "a failed audio decode must suppress retries";
+    EXPECT_EQ(reason, "Failed to load '" + PathToUtf8(canonicalPath) + "'");
+
+    auto secondLoad = assetManager->LoadAssetAsync(metadata.Guid, AssetLoadPriority::High);
+    ASSERT_EQ(secondLoad.wait_for(kDecodeTestTimeout), std::future_status::ready)
+        << "a suppressed retry must resolve immediately";
+    EXPECT_EQ(secondLoad.get(), nullptr);
+    EXPECT_EQ(readCounter.Load(), 1)
+        << "a suppressed audio clip must not re-read or re-decode on a second request";
+}
+
+TEST_F(AssetLoadPipelineTest, AudioDecodeRejectsNonAudioAssetFactoryWithoutFallback) {
+    auto loadCalls = std::make_shared<std::atomic<int>>(0);
+    AssetTypeRegistry& typeRegistry = assetManager->GetAssetTypeRegistry();
+    typeRegistry.UnregisterAssetType(AssetType::Audio);
+    ASSERT_TRUE(typeRegistry.RegisterAssetType(AssetTypeRegistration(
+        AssetType::Audio, {".wav"},
+        [loadCalls](const AssetMetadata& metadata) -> SharedPtr<Asset> {
+            return std::make_shared<StubNonAudioAsset>(metadata.Guid, metadata.Path, loadCalls);
+        },
+        kTestAudioFactoryPriority)));
+
+    const AssetMetadata& metadata = testMetadata[2]; // audio_clip.wav
+    ASSERT_EQ(metadata.Type, AssetType::Audio);
+    assetManager->GetRegistry().RegisterAssetMetadata(metadata);
+    const std::filesystem::path canonicalPath = std::filesystem::canonical(metadata.Path);
+
+    auto loadFuture = assetManager->LoadAssetAsync(metadata.Guid, AssetLoadPriority::High);
+    ASSERT_EQ(loadFuture.wait_for(kDecodeTestTimeout), std::future_status::ready)
+        << "an audio load with a non-AudioAsset factory must still resolve";
+    EXPECT_EQ(loadFuture.get(), nullptr);
+    EXPECT_EQ(loadCalls->load(std::memory_order_acquire), 0)
+        << "audio decode must not fall back to Asset::LoadFromData for non-AudioAsset instances";
+
+    String reason;
+    ASSERT_TRUE(assetManager->IsLoadSuppressed(metadata.Guid, &reason))
+        << "rejecting a non-AudioAsset instance must suppress retries";
+    EXPECT_TRUE(reason.starts_with("Failed to load '" + PathToUtf8(canonicalPath) + "'")) << reason;
+    EXPECT_NE(reason.find("AudioAsset"), std::string::npos) << reason;
+}
+
+TEST_F(AssetLoadPipelineTest, CancelledDecodeDoesNotSuppressRetries) {
+    struct DecodeCase {
+        const char* Filename;
+        AssetType Type;
+        std::string Payload;
+    };
+    const std::vector<DecodeCase> decodeCases = {
+        {"cancelled_pipeline.rendergraph", AssetType::RenderPipeline, "{ this is not json"},
+        {"cancelled_model.obj", AssetType::Model, "v invalid vertex data\nf 999/999/999\n"},
+        {"cancelled_audio.wav", AssetType::Audio, std::string("RIFF\xff\xff\xff\xff" "WAVE", 12)},
+    };
+
+    auto cancelled = std::make_shared<std::atomic<bool>>(true);
+    auto live = std::make_shared<std::atomic<bool>>(false);
+    for (const DecodeCase& decodeCase : decodeCases) {
+        const auto path = testDir / decodeCase.Filename;
+        SCOPED_TRACE(decodeCase.Filename);
+        {
+            std::ofstream file(path, std::ios::binary);
+            file.write(decodeCase.Payload.data(), static_cast<std::streamsize>(decodeCase.Payload.size()));
+        }
+        const std::filesystem::path canonicalPath = std::filesystem::canonical(path);
+        AssetMetadata metadata =
+            MakeMetadata(assetManager->GetRegistry(), path, decodeCase.Payload, decodeCase.Type);
+        assetManager->GetRegistry().RegisterAssetMetadata(metadata);
+        const Vector<uint8> bytes(decodeCase.Payload.begin(), decodeCase.Payload.end());
+
+        EXPECT_EQ(DecodeAssetPayload(*assetManager, metadata.Guid, metadata, ByteBuffer::CopyOf(bytes), cancelled),
+                  nullptr);
+        EXPECT_FALSE(assetManager->IsLoadSuppressed(metadata.Guid))
+            << "a cancelled decode must not suppress retries";
+
+        EXPECT_EQ(DecodeAssetPayload(*assetManager, metadata.Guid, metadata, ByteBuffer::CopyOf(bytes), live),
+                  nullptr);
+        String reason;
+        ASSERT_TRUE(assetManager->IsLoadSuppressed(metadata.Guid, &reason))
+            << "an uncancelled decode failure must suppress retries";
+        EXPECT_TRUE(reason.starts_with("Failed to load '" + PathToUtf8(canonicalPath) + "'")) << reason;
+    }
+}
+
+TEST_F(AssetLoadPipelineTest, FailedAssetCreationSuppressesRetriesWhenNotCancelled) {
+    assetManager->GetAssetTypeRegistry().UnregisterAssetType(AssetType::Video);
+
+    const std::string payload = "unregistered payload";
+    const auto path = testDir / "unregistered_asset.unregisteredvideo";
+    {
+        std::ofstream file(path, std::ios::binary);
+        file << payload;
+    }
+    const std::filesystem::path canonicalPath = std::filesystem::canonical(path);
+    AssetMetadata metadata = MakeMetadata(assetManager->GetRegistry(), path, payload, AssetType::Video);
+    assetManager->GetRegistry().RegisterAssetMetadata(metadata);
+    const Vector<uint8> bytes(payload.begin(), payload.end());
+
+    auto cancelled = std::make_shared<std::atomic<bool>>(true);
+    auto live = std::make_shared<std::atomic<bool>>(false);
+
+    EXPECT_EQ(DecodeAssetPayload(*assetManager, metadata.Guid, metadata, ByteBuffer::CopyOf(bytes), cancelled),
+              nullptr);
+    EXPECT_FALSE(assetManager->IsLoadSuppressed(metadata.Guid))
+        << "a cancelled asset creation failure must not suppress retries";
+
+    EXPECT_EQ(DecodeAssetPayload(*assetManager, metadata.Guid, metadata, ByteBuffer::CopyOf(bytes), live), nullptr);
+    String reason;
+    ASSERT_TRUE(assetManager->IsLoadSuppressed(metadata.Guid, &reason))
+        << "an uncancelled asset creation failure must suppress retries";
+    EXPECT_TRUE(reason.starts_with("Failed to create Video asset instance for '" + PathToUtf8(canonicalPath) + "'"))
+        << reason;
 }
 
 TEST_F(AssetLoadPipelineTest, EjectDuringScanCancelsQueuedBacklog) {
@@ -757,8 +962,8 @@ TEST_F(AssetLoadPipelineTest, ShutdownMidScanDrainsDecodesAndLeavesPoolHealthy) 
 }
 
 TEST_F(AssetLoadPipelineTest, CancelledDecodesReleaseTheDecodeGate) {
-    // A decode that a won TaskHandle::Cancel stops before it runs releases its slot in the decode gate. If each
-    // won cancel leaks a slot, the gate shuts and no load decodes again.
+    // A queued decode that a cancel takes back releases its slot in the decode gate. If each such cancel leaks a
+    // slot, the gate shuts and no load decodes again.
     //
     // Deterministic shape: a private 4-worker pool fully occupied by blocker
     // tasks so submitted decodes stay queued; gate capped at 2 via env; two
@@ -819,16 +1024,14 @@ TEST_F(AssetLoadPipelineTest, CancelledDecodesReleaseTheDecodeGate) {
 
     // Cancel both (public trigger: unload withdraws the in-flight load): the
     // queued decode envelopes are dropped without running.
-    auto unload0 = localAm->UnloadAssetAsync(fleet[0].Guid);
-    auto unload1 = localAm->UnloadAssetAsync(fleet[1].Guid);
+    localAm->UnloadAsset(fleet[0].Guid);
+    localAm->UnloadAsset(fleet[1].Guid);
 
     // Free the workers; the pool pops and discards the cancelled envelopes,
     // which must release their gate slots.
     release.store(true, std::memory_order_relaxed);
     for (auto& b : blockers)
         b.Wait();
-    unload0.wait();
-    unload1.wait();
 
     // The gate must admit new decodes: two fresh loads complete.
     auto fut2 = localAm->LoadAssetAsync(fleet[2].Guid, AssetLoadPriority::Normal);
@@ -862,7 +1065,7 @@ public:
 
     AssetParseResult Parse(const AssetMetadata& metadata, AssetManager& assetManager) override {
         DecodeThread.store(std::this_thread::get_id(), std::memory_order_release);
-        if (metadata.Path.filename().string().rfind("hold", 0) == 0) {
+        if (metadata.Path.OnDisk().filename().string().rfind("hold", 0) == 0) {
             Entered.fetch_add(1, std::memory_order_release);
             if (Gate.wait_for(kHeldDecodeTimeout) != std::future_status::ready)
                 ADD_FAILURE() << "A held decode was not released in " << kHeldDecodeTimeout.count()
@@ -1035,7 +1238,7 @@ public:
     std::string GetName() const override { return "ShutdownProbeParser"; }
 
     AssetParseResult Parse(const AssetMetadata& metadata, AssetManager& assetManager) override {
-        if (metadata.Path.filename().string().rfind("hold", 0) == 0) {
+        if (metadata.Path.OnDisk().filename().string().rfind("hold", 0) == 0) {
             Entered.store(true, std::memory_order_release);
             const auto deadline = std::chrono::steady_clock::now() + kProbeTimeout;
             while (!IsAssetDecodeCancelled() && std::chrono::steady_clock::now() < deadline)
@@ -1298,6 +1501,316 @@ TEST(AssetManagerReadQueue, ShutdownTakesBackLoadsNotStartedAndTheirFuturesHoldN
     EXPECT_FALSE(probe->Entered.load(std::memory_order_acquire)) << "a decode ran after Shutdown took its load back";
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
+}
+
+TEST(AssetManagerReadQueue, ShutdownReturnsOnlyAfterTheLoadCallbacksRan) {
+    // The load resolves its promise, then its callback waits at a gate on a worker. Shutdown on another
+    // thread does not return while the callback waits, and returns after the callback is done.
+    constexpr auto kHeldWindow = std::chrono::seconds(1);
+    const auto root = TestUtils::MakeUniqueTempDirectory("asset_manager_shutdown_waits_for_callbacks");
+    std::filesystem::create_directories(root / "Assets");
+    std::ofstream(root / "Assets" / "probe.bin", std::ios::binary) << "probe payload";
+
+    JobSystem::WorkStealingThreadPool queuePool(2);
+    FileSystem::FileReadQueue readQueue{queuePool};
+    std::promise<void> callbackEntered;
+    std::future<void> entered = callbackEntered.get_future();
+    std::promise<void> openGate;
+    const std::shared_future<void> gate = openGate.get_future().share();
+    std::atomic<bool> callbackDone{false};
+    bool returnedWhileHeld = false;
+    bool callbackDoneAtReturn = false;
+    {
+        AssetManager assets;
+        ASSERT_TRUE(assets.Initialize(root / "Assets", &readQueue, root / "AssetDatabase.assetdb",
+                                      root / ".Cache" / "AssetDatabase"));
+        assets.WaitForStartupScan();
+        auto probe = std::make_shared<PoolProbeParser>(&queuePool, &queuePool);
+        ASSERT_TRUE(assets.GetParserRegistry().RegisterParser(probe, probe->GetPriority()));
+        const GUID guid = assets.ResolveAssetGuid("probe.bin");
+        ASSERT_FALSE(guid.IsNull());
+
+        // The workers are held until the callback is registered, so the callback runs on a worker.
+        std::optional<Tests::HeldWorkers> workers(std::in_place, queuePool);
+        assets.LoadAsset(
+            guid,
+            [&callbackEntered, gate, &callbackDone](Result<SharedPtr<Asset>, AssetError>) {
+                callbackEntered.set_value();
+                gate.wait_for(kProbeTimeout);
+                callbackDone.store(true, std::memory_order_release);
+            },
+            AssetLoadPriority::High);
+        workers.reset();
+        ASSERT_EQ(entered.wait_for(kProbeTimeout), std::future_status::ready) << "the load callback did not run";
+
+        std::promise<void> returnedPromise;
+        std::future<void> returned = returnedPromise.get_future();
+        std::thread shutdown([&assets, &returnedPromise, &callbackDone, &callbackDoneAtReturn] {
+            assets.Shutdown();
+            callbackDoneAtReturn = callbackDone.load(std::memory_order_acquire);
+            returnedPromise.set_value();
+        });
+        returnedWhileHeld = returned.wait_for(kHeldWindow) == std::future_status::ready;
+        openGate.set_value();
+        shutdown.join();
+    }
+
+    EXPECT_FALSE(returnedWhileHeld) << "Shutdown returned while a load callback was still running";
+    EXPECT_TRUE(callbackDoneAtReturn) << "Shutdown returned before the load callback was done";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+}
+
+namespace {
+
+// Records the thread and the job lane of each decode by file name. The decode of outer.bin loads inner.bin and waits
+// for it.
+class CallerProbeParser : public AssetParser {
+public:
+    AssetType GetAssetType() const override { return AssetType::Unknown; }
+    std::vector<std::string> GetSupportedExtensions() const override { return {".bin"}; }
+    int GetPriority() const override { return 1000; }
+    std::string GetName() const override { return "CallerProbeParser"; }
+
+    AssetParseResult Parse(const AssetMetadata& metadata, AssetManager& assetManager) override {
+        const std::string name = metadata.Path.OnDisk().filename().string();
+#if GE_DEBUG_INSTRUMENTATION
+        if (Memory::Detail::IsFrameJoined())
+            FrameJoinedDecodes.fetch_add(1);
+#endif
+        {
+            const char* lane = JobSystem::WorkStealingThreadPool::GetCurrentJobForTests();
+            std::lock_guard<std::mutex> lock(Mutex);
+            Threads.emplace(name, std::this_thread::get_id());
+            Order.push_back(name + " " + (lane ? lane : "no job"));
+        }
+        if (name == "outer.bin")
+            GotInner.store(assetManager.LoadAssetAsync(Inner, AssetLoadPriority::Normal).get() != nullptr);
+        return m_Inner.Parse(metadata, assetManager);
+    }
+
+    // The number of decodes of `name`, and whether `thread` ran each.
+    size_t DecodesOn(const std::string& name, std::thread::id thread) {
+        std::lock_guard<std::mutex> lock(Mutex);
+        const auto [first, last] = Threads.equal_range(name);
+        return static_cast<size_t>(std::count_if(first, last, [thread](const auto& entry) { return entry.second == thread; }));
+    }
+
+    // The name and the lane of each decode, in the order they started.
+    std::vector<std::string> DecodesInOrder() {
+        std::lock_guard<std::mutex> lock(Mutex);
+        return Order;
+    }
+
+    GUID Inner;
+    std::atomic<bool> GotInner{false};
+    std::atomic<int> FrameJoinedDecodes{0}; // decodes that could take frame memory
+    std::mutex Mutex;
+    std::multimap<std::string, std::thread::id> Threads;
+    std::vector<std::string> Order;
+
+private:
+    BinaryAssetParser m_Inner;
+};
+
+// A manager on a pool of its own whose workers a test holds, with the files a test names.
+struct BlockedCallerFixture {
+    std::filesystem::path Root;
+    JobSystem::WorkStealingThreadPool Pool;
+    FileSystem::FileReadQueue Reads{Pool};
+    std::shared_ptr<CallerProbeParser> Parser = std::make_shared<CallerProbeParser>();
+    AssetManager Assets;
+
+    BlockedCallerFixture(const char* name, size_t workers, std::initializer_list<const char*> files)
+        : Root(TestUtils::MakeUniqueTempDirectory(name)), Pool(workers) {
+        std::filesystem::create_directories(Root / "Assets");
+        for (const char* file : files)
+            std::ofstream(Root / "Assets" / file, std::ios::binary) << file;
+        EXPECT_TRUE(Assets.Initialize(Root / "Assets", &Reads, Root / "AssetDatabase.assetdb",
+                                      Root / ".Cache" / "AssetDatabase"));
+        Assets.WaitForStartupScan();
+        EXPECT_TRUE(Assets.GetParserRegistry().RegisterParser(Parser, Parser->GetPriority()));
+    }
+    ~BlockedCallerFixture() {
+        Assets.Shutdown();
+        std::error_code ec;
+        std::filesystem::remove_all(Root, ec);
+    }
+};
+
+// LoadAssetAsync(guid).get() on a thread of its own. A test whose call does not return fails, and leaves the fixture
+// to the threads that still wait for the load: the fixture's teardown would wait for them.
+struct BlockedCaller {
+    std::shared_future<SharedPtr<Asset>> Returned;
+    std::thread Thread;
+    std::thread::id Id;
+
+    BlockedCaller(AssetManager& assets, const GUID& guid) {
+        std::promise<SharedPtr<Asset>> returned;
+        Returned = returned.get_future().share();
+        Thread = std::thread([&assets, guid, returned = std::move(returned)]() mutable {
+            returned.set_value(assets.LoadAssetAsync(guid, AssetLoadPriority::High).get());
+        });
+        Id = Thread.get_id();
+    }
+    ~BlockedCaller() {
+        if (Returned.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+            Thread.join();
+        else
+            Thread.detach();
+    }
+
+    bool ReturnsInTime() const { return Returned.wait_for(kProbeTimeout) == std::future_status::ready; }
+};
+
+} // namespace
+
+// A thread that must have an asset now runs the load itself when no worker can: a load that another request queued
+// at a lower priority, and a load that its decode needs.
+TEST(AssetManagerBlockedCaller, RunsAQueuedLoadAndTheLoadItNeedsOnItsOwnThread) {
+    auto fixture = std::make_unique<BlockedCallerFixture>("asset_blocked_caller", 2,
+                                                          std::initializer_list<const char*>{"outer.bin", "inner.bin"});
+    fixture->Parser->Inner = fixture->Assets.ResolveAssetGuid("inner.bin");
+    const GUID outer = fixture->Assets.ResolveAssetGuid("outer.bin");
+    ASSERT_FALSE(outer.IsNull());
+
+    std::optional<Tests::HeldWorkers> workers(std::in_place, fixture->Pool);
+    AssetFuture queued = fixture->Assets.LoadAssetAsync(outer, AssetLoadPriority::Low);
+    BlockedCaller blocked(fixture->Assets, outer);
+    const bool returnedWhileHeld = blocked.ReturnsInTime();
+    workers.reset();
+    if (!returnedWhileHeld)
+        (void)fixture.release();
+    ASSERT_TRUE(returnedWhileHeld) << "the caller waited for a worker";
+    EXPECT_NE(blocked.Returned.get(), nullptr);
+    ASSERT_EQ(queued.wait_for(kProbeTimeout), std::future_status::ready) << "the request that queued the load never ended";
+    EXPECT_NE(queued.get(), nullptr) << "the request that queued the load got no asset";
+    EXPECT_TRUE(fixture->Parser->GotInner.load()) << "the decode did not get the asset it loads";
+    EXPECT_EQ(fixture->Parser->DecodesOn("outer.bin", blocked.Id), 1u);
+    EXPECT_EQ(fixture->Parser->DecodesOn("inner.bin", blocked.Id), 1u);
+}
+
+#if GE_DEBUG_INSTRUMENTATION
+// A decode on the frame's thread makes an asset that outlives the frame, so it is no part of the frame, as in a job:
+// the check of FrameMemory then finds a decode that takes frame memory.
+TEST(AssetManagerBlockedCaller, ADecodeOnTheFrameThreadIsNoPartOfTheFrame) {
+    BlockedCallerFixture fixture("asset_blocked_frame", 2, {"frame.bin"});
+    const GUID guid = fixture.Assets.ResolveAssetGuid("frame.bin");
+    ASSERT_FALSE(guid.IsNull());
+    const Memory::Detail::FrameJoinedScope frame(true);
+    EXPECT_TRUE(Tests::EndsWithEveryWorkerHeld(fixture.Pool, [&] {
+        EXPECT_NE(fixture.Assets.LoadAssetAsync(guid, AssetLoadPriority::High).get(), nullptr);
+    }));
+    EXPECT_EQ(fixture.Parser->DecodesOn("frame.bin", std::this_thread::get_id()), 1u);
+    EXPECT_EQ(fixture.Parser->FrameJoinedDecodes.load(), 0) << "the decode ran as a part of the frame";
+    EXPECT_TRUE(Memory::Detail::IsFrameJoined()) << "the call took the frame's thread out of the frame";
+}
+#endif
+
+// A job that waits for a load on the pool's one worker runs it there: nothing else could.
+TEST(AssetManagerBlockedCaller, AJobOnTheOnlyWorkerGetsItsLoad) {
+    // Leaked when the worker never comes back: the pool's shutdown joins it.
+    auto fixture = std::make_unique<BlockedCallerFixture>("asset_blocked_worker", 1, std::initializer_list<const char*>{"job.bin"});
+    const GUID guid = fixture->Assets.ResolveAssetGuid("job.bin");
+    ASSERT_FALSE(guid.IsNull());
+    auto got = std::make_shared<std::promise<bool>>();
+    std::future<bool> done = got->get_future();
+    fixture->Pool.EnqueueWork([&assets = fixture->Assets, guid, got] {
+        got->set_value(assets.LoadAssetAsync(guid, AssetLoadPriority::Normal).get() != nullptr);
+    });
+    const bool ended = done.wait_for(kProbeTimeout) == std::future_status::ready;
+    if (!ended)
+        (void)fixture.release();
+    ASSERT_TRUE(ended) << "the job waited for a load that only its own worker could run";
+    EXPECT_TRUE(done.get());
+}
+
+// The callback of another request for the same asset runs in a job, not on the blocked caller: the caller can hold
+// a lock that the callback takes.
+TEST(AssetManagerBlockedCaller, RunsNoCallbackOfAnotherRequest) {
+    auto fixture = std::make_unique<BlockedCallerFixture>("asset_blocked_callback", 2,
+                                                          std::initializer_list<const char*>{"shared.bin"});
+    const GUID guid = fixture->Assets.ResolveAssetGuid("shared.bin");
+    ASSERT_FALSE(guid.IsNull());
+    auto calledOn = std::make_shared<std::promise<std::thread::id>>();
+    std::future<std::thread::id> called = calledOn->get_future();
+
+    std::optional<Tests::HeldWorkers> workers(std::in_place, fixture->Pool);
+    fixture->Assets.LoadAsset(guid, [calledOn](Result<SharedPtr<Asset>, AssetError> result) {
+        calledOn->set_value(result.IsOk() && result.Value() ? std::this_thread::get_id() : std::thread::id());
+    }, AssetLoadPriority::Normal);
+    BlockedCaller blocked(fixture->Assets, guid);
+    const bool returnedWhileHeld = blocked.ReturnsInTime();
+    const bool calledWhileHeld = called.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+    workers.reset();
+    if (!returnedWhileHeld)
+        (void)fixture.release();
+    ASSERT_TRUE(returnedWhileHeld) << "the caller waited for a worker";
+    EXPECT_NE(blocked.Returned.get(), nullptr);
+    EXPECT_FALSE(calledWhileHeld) << "the callback did not wait for a worker";
+    ASSERT_EQ(called.wait_for(kProbeTimeout), std::future_status::ready) << "the callback never ran";
+    const std::thread::id thread = called.get();
+    EXPECT_NE(thread, std::thread::id()) << "the callback got no asset";
+    EXPECT_NE(thread, blocked.Id) << "the blocked caller ran the callback";
+}
+
+namespace {
+
+// The two forms of a request: LoadAssetAsync returns a future, LoadAsset takes a callback.
+enum class RequestForm { Future, Callback };
+
+// Loads first.bin, second.bin and third.bin at `loaded` with every worker held: the first has the one decode slot, the
+// others wait for it. Then requests each file of `joined` again at `requested`, lets the workers go and returns the
+// decodes in their order, each with its lane.
+std::vector<std::string> DecodesAfterAJoin(AssetLoadPriority loaded, std::initializer_list<const char*> joined,
+                                           AssetLoadPriority requested, RequestForm form = RequestForm::Future) {
+    const std::initializer_list<const char*> files = {"first.bin", "second.bin", "third.bin"};
+    BlockedCallerFixture fixture("asset_joined_load", 2, files);
+    std::map<std::string, GUID> guids;
+    for (const char* file : files)
+        guids[file] = fixture.Assets.ResolveAssetGuid(file);
+    std::vector<AssetFuture> futures;
+    {
+        const Tests::HeldWorkers workers(fixture.Pool);
+        for (const char* file : files)
+            futures.push_back(fixture.Assets.LoadAssetAsync(guids[file], loaded));
+        for (const char* file : joined) {
+            if (form == RequestForm::Future)
+                futures.push_back(fixture.Assets.LoadAssetAsync(guids[file], requested));
+            else
+                (void)fixture.Assets.LoadAsset(guids[file], [](Result<SharedPtr<Asset>, AssetError>) {}, requested);
+        }
+    }
+    for (AssetFuture& future : futures)
+        EXPECT_EQ(future.wait_for(kProbeTimeout), std::future_status::ready) << "a load did not end";
+    return fixture.Parser->DecodesInOrder();
+}
+
+} // namespace
+
+// A request that joins a load at a higher priority raises the load. While the load waits for a decode slot, it goes
+// ahead of the loads that keep the lower priority, and its decode runs in the lane of the new one.
+TEST(AssetManagerJoinedLoad, ARaisedLoadThatWaitsForASlotGoesAheadOfTheLowerLoads) {
+    const std::vector<std::string> expected{"first.bin Background", "third.bin Awaited", "second.bin Background"};
+    EXPECT_EQ(DecodesAfterAJoin(AssetLoadPriority::Low, {"third.bin"}, AssetLoadPriority::Awaited), expected);
+    EXPECT_EQ(DecodesAfterAJoin(AssetLoadPriority::Low, {"third.bin"}, AssetLoadPriority::Awaited, RequestForm::Callback),
+              expected);
+}
+
+// A load that has its slot runs already, and only its first job waits in the Background lane.
+TEST(AssetManagerJoinedLoad, ARaisedLoadThatHasItsSlotDecodesInTheAwaitedLane) {
+    EXPECT_EQ(DecodesAfterAJoin(AssetLoadPriority::Low, {"first.bin"}, AssetLoadPriority::Awaited),
+              (std::vector<std::string>{"first.bin Awaited", "second.bin Background", "third.bin Background"}));
+}
+
+TEST(AssetManagerJoinedLoad, RaisedLoadsStartInTheOrderInWhichTheyWereRaised) {
+    EXPECT_EQ(DecodesAfterAJoin(AssetLoadPriority::Normal, {"third.bin", "second.bin"}, AssetLoadPriority::High),
+              (std::vector<std::string>{"first.bin Background", "third.bin Background", "second.bin Background"}));
+}
+
+TEST(AssetManagerJoinedLoad, ALowerRequestThatJoinsDoesNotLowerTheLoad) {
+    EXPECT_EQ(DecodesAfterAJoin(AssetLoadPriority::Awaited, {"second.bin"}, AssetLoadPriority::Low),
+              (std::vector<std::string>{"first.bin Awaited", "second.bin Awaited", "third.bin Awaited"}));
 }
 
 TEST_F(AssetLoadPipelineTest, TexturesAndGltfModelsReadOnTheReadQueue) {

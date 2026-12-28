@@ -27,8 +27,10 @@
 //     lambda - 1.
 //   GrazingFootprintEndsARidgeRowWithoutAStep — along screen rows over a ridge field at a grazing
 //     angle, the shading moves from the ridge faces to the averaged far surface over a distance band:
-//     no two neighboring pixels differ by more than the critics' edge step (40 luma levels), while the
+//     no two neighboring pixels differ by more than the edge step (40 luma levels), while the
 //     near field keeps the level-0 map and the far field reads the whole footprint.
+//   ShadowReceiverOfFarPagedGround — the terrain shadow's receiver of far paged ground: the head-on
+//     footprint, the cosine against the unit mean surface and the draw level of its distance.
 //   SharedVertexDrawsOneHeight — every copy of a vertex in a converged tree, across facets of different
 //     depths, draws one height, including vertices in the blend at lambda 1.4 to 1.8. The positive
 //     control: a height chosen per facet (its centroid's level) cracks the same tree.
@@ -49,10 +51,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
 #include <map>
 #include <random>
-#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -68,6 +68,7 @@ float CBT_ChainLoad(uint word)
 }
 #define precise
 #include "CBTHeightChainExtracted.h"
+#include "CBTShadowReceiverExtracted.h"
 #undef precise
 } // namespace GameEngine::GlslShim::Shader
 
@@ -549,8 +550,7 @@ TEST(CBTHeightChainShim, GrazingFootprintEndsARidgeRowWithoutAStep)
     // 8 px over 1080 reference rows. Every pixel of a row sees the ground at its own distance and
     // grazing angle. A row over a ridge face shades the face (luma 60, the dark stripes the captures
     // show) where the normal is the level-0 map, the averaged far surface (luma 150) where it is the
-    // chain, and the mix between. An edge is a step above 40 luma levels between horizontal neighbors
-    // (the critics' vertical-edge instrument).
+    // chain, and the mix between. An edge is a step above 40 luma levels between horizontal neighbors.
     constexpr float kEyeHeight = 6.0f;
     constexpr float kPitchDeg = 30.0f;
     constexpr int kWidth = 3067;
@@ -622,44 +622,32 @@ TEST(CBTHeightChainShim, GrazingFootprintEndsARidgeRowWithoutAStep)
     EXPECT_FLOAT_EQ(Shader::CBT_GrazingShare(0.5f), 0.5f);
 }
 
-// The terrain surface takes its far normal's level from the level rule the test above pins, so the
-// fade it proves is the one drawn, and hands the terrain shadow its head-on footprint, which the
-// shadow widens by the same rule (TerrainShadowMap.FootprintWidensByTheDrawsLevelRule). A surface
-// that read the grazing level as lambda + log2(spread) or widened the footprint by the bare spread
-// would switch the footprint on at lambda 0, the ring a ridge field cuts into a staircase.
-TEST(CBTHeightChainShim, SurfaceTakesTheGrazingFootprintFromTheLevelRule)
+// Far paged ground gets the chain arm's receiver: the head-on footprint, the cosine against the unit mean surface
+// and the draw level of the distance. A 1 m lattice at 11 px error, 1080 rows and a 60-degree field of view draws
+// ground 2 km away at level 4.6, so its footprint is above 0 and the shadow reads the lit field there.
+TEST(CBTHeightChainShim, ShadowReceiverOfFarPagedGround)
 {
-    const std::string path = std::string(CBT_SHADER_SOURCE_DIR) + "/cbt_surface.glsl";
-    std::ifstream file(path);
-    ASSERT_TRUE(file.is_open()) << "cannot open " << path;
-    std::stringstream ss;
-    ss << file.rdbuf();
-    const std::string src = ss.str();
-    EXPECT_NE(src.find("float grazingLambda = CBT_GrazingLevel(lambda, spread);"), std::string::npos)
-        << "the far normal's level comes from the level rule";
-    EXPECT_NE(src.find("ge_ShadowReceiverFootprint = eyeDistance * pixelAngle;"), std::string::npos)
-        << "the terrain shadow takes the head-on footprint and widens it by the shared rule";
-    EXPECT_NE(src.find("ge_ShadowReceiverDrawLevel = lambda;"), std::string::npos)
-        << "the shared rule widens by the draw level the surface's own fade uses";
-    EXPECT_EQ(src.find("lambda + log2(spread)"), std::string::npos) << "the grazing level skips the fade";
-    EXPECT_EQ(src.find("pixelAngle * spread;"), std::string::npos) << "the shadow's footprint skips the fade";
-}
+    using GameEngine::GlslShim::vec3;
+    constexpr float kDistance = 2000.0f;
+    constexpr float kPi = 3.14159265f;
+    const float focal = 0.5f * 1080.0f / std::tan(0.5f * 60.0f * kPi / 180.0f);
+    const float scale = 11.0f / (focal * 1.0f);
+    const float pixelAngle = std::sqrt(2.0f) / focal;
+    const float level = Shader::CBT_ChainLevel(kDistance, scale);
+    EXPECT_NEAR(level, 4.556f, 0.01f) << "the draw level of ground 2 km away";
 
-// The terrain reads its inputs at the pixel center. A centroid input moves away from the center on a
-// partly covered MSAA pixel, so the splat and the shadow read their sharp fields at another place
-// there: a dotted line along each facet edge. The surface refuses to compile with centroid inputs.
-TEST(CBTHeightChainShim, SurfaceRefusesCentroidInputs)
-{
-    const std::string path = std::string(CBT_SHADER_SOURCE_DIR) + "/cbt_surface.glsl";
-    std::ifstream file(path);
-    ASSERT_TRUE(file.is_open()) << "cannot open " << path;
-    std::stringstream ss;
-    ss << file.rdbuf();
-    const std::string src = ss.str();
-    const size_t guard = src.find("#if defined(GE_SURFACE_INPUTS_AT_CENTROID)\n#error");
-    ASSERT_NE(guard, std::string::npos) << "the surface refuses centroid inputs";
-    EXPECT_LT(guard, src.find("SurfaceOutput EvaluateSurface(SurfaceInput sIn)"))
-        << "the refusal comes before the surface reads an input";
+    const float elevation = 10.0f * kPi / 180.0f;
+    const vec3 toEye(std::cos(elevation), std::sin(elevation), 0.0f);
+    const Shader::CBTShadowReceiver receiver =
+        Shader::CBT_ShadowReceiver(kDistance, pixelAngle, toEye, vec3(0.0f, 2.0f, 0.0f), level);
+    EXPECT_FLOAT_EQ(receiver.Footprint, kDistance * pixelAngle) << "the head-on footprint in meters";
+    EXPECT_GT(receiver.Footprint, 0.0f) << "0 skips the lit field";
+    EXPECT_NEAR(receiver.ViewCos, std::sin(elevation), 1e-6f) << "the cosine against the unit mean surface";
+    EXPECT_EQ(receiver.ToEye.y, toEye.y);
+    EXPECT_EQ(receiver.DrawLevel, level) << "the shadow widens by the draw's own level";
+    const Shader::CBTShadowReceiver below =
+        Shader::CBT_ShadowReceiver(kDistance, pixelAngle, vec3(toEye.x, -toEye.y, 0.0f), vec3(0.0f, 1.0f, 0.0f), level);
+    EXPECT_NEAR(below.ViewCos, std::sin(elevation), 1e-6f) << "a view from under the surface reads the same cosine";
 }
 
 TEST_F(CBTHeightChain, NormalChainMatchesTheChainSurfaceAtThreeMips)

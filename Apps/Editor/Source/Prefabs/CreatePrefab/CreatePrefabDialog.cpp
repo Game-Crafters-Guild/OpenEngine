@@ -1,9 +1,11 @@
 #include "Prefabs/CreatePrefab/CreatePrefabDialog.h"
 
 #include "Assets/AssetCreation.h"
+#include "Assets/AssetRename.h"
+#include "FileSystem/FileSystem.h"
 #include "Input/KeyCodes.h"
+#include "Inspectors/EditWindows/EditWindowScope.h"
 #include "Logger/Logger.h"
-#include "Platform/Capabilities.h"
 #include "Platform/Shell.h"
 #include "Types/StringUtils.h"
 #include "UI/ControlLayoutLoader.h"
@@ -36,29 +38,6 @@ constexpr std::array<std::string_view, 11> kRequiredIds = {
 };
 constexpr const char* kVisibleClass = "visible";
 constexpr const char* kHiddenClass = "hidden";
-constexpr std::string_view kForbiddenNameCharacters = "<>:\"/\\|?*";
-// Characters below this are control characters, which no file name may hold.
-constexpr unsigned char kFirstPrintableCharacter = 0x20;
-
-} // namespace
-
-std::string CreatePrefabDialog::DescribeNameProblem(const std::string& name)
-{
-    if (name.empty())
-        return "Enter a name for the prefab.";
-    for (const char character : name)
-    {
-        const bool control = static_cast<unsigned char>(character) < kFirstPrintableCharacter;
-        if (control || kForbiddenNameCharacters.find(character) != std::string_view::npos)
-            return "A prefab name cannot contain < > : \" / \\ | ? or *. Change the name.";
-    }
-    if (name.back() == '.')
-        return "A prefab name cannot end in a period. Change the name.";
-    return {};
-}
-
-namespace
-{
 
 // True for `folder` itself and every path under it.
 bool IsInsideFolder(const std::filesystem::path& path, const std::filesystem::path& folder)
@@ -81,6 +60,7 @@ CreatePrefabDialog::CreatePrefabDialog()
         return;
     m_Backdrop = backdrop.get();
     m_Backdrop->SetFocusable(true);
+    m_Backdrop->SetTabIndex(-1);
     m_NameRow = m_Backdrop->FindById("create-prefab-name-row"_sid);
     m_FilesRow = m_Backdrop->FindById("create-prefab-files-row"_sid);
     m_FilesLabel = dynamic_cast<Label*>(m_Backdrop->FindById("create-prefab-files"_sid));
@@ -102,13 +82,14 @@ CreatePrefabDialog::CreatePrefabDialog()
         return;
     }
     // Enter presses Create; Escape reverts an edit first, then closes the dialog.
-    m_NameField->SetOnEnter([this]() { OnCreateClicked(); });
+    m_NameField->SetOnEnter([this]() { RequestCreate(/*answersQuestion=*/false); });
     m_NameField->SetOnValueChanging([this](const std::string&) { OnNameEdited(); });
     m_BrowseButton->RegisterEventHandler(kEventButtonClick, [this](UIEvent&) { OnBrowseClicked(); });
-    m_CreateButton->RegisterEventHandler(kEventButtonClick, [this](UIEvent&) { OnCreateClicked(); });
+    m_CreateButton->RegisterEventHandler(kEventButtonClick,
+                                         [this](UIEvent& e) { RequestCreate(/*answersQuestion=*/e.ClickCount < 2); });
     cancelButton->RegisterEventHandler(kEventButtonClick, [this](UIEvent&) { Close(); });
     // Where no folder picker can name a folder inside the project, the dialog saves in the folder given.
-    if (!Platform::SupportsFolderPicker() || Platform::ProjectStorageIsSandboxed())
+    if (!Platform::SupportsFolderPicker(Platform::FolderPurpose::Location))
         m_BrowseButton->AddClass(kHiddenClass);
     m_Backdrop->RegisterEventHandler(kEventKeyDown,
                                      [this](UIEvent& e)
@@ -122,10 +103,19 @@ CreatePrefabDialog::CreatePrefabDialog()
     AddChild(std::move(backdrop));
 }
 
-void CreatePrefabDialog::Open(Request request, CreateHandler onCreate, ReplaceCheck canReplace)
+void CreatePrefabDialog::Open(Request request, CreateHandler onCreate, ReplaceCheck canReplace, EditWindowScope* scope)
 {
     if (!m_Backdrop || request.Names.empty())
         return;
+    const uint32_t opening = ++m_Openings;
+    m_HasRoots = scope ? scope->OpenCheck() : nullptr;
+    if (scope)
+        scope->AddCloseAction(
+            [this, opening, dialog = MakeWeakRef(this)]
+            {
+                if (dialog.Get() && opening == m_Openings)
+                    Close();
+            });
     const std::size_t prefabCount = request.Names.size();
     m_Folder = std::move(request.Folder);
     m_AssetsRoot = std::move(request.AssetsRoot);
@@ -178,17 +168,24 @@ void CreatePrefabDialog::Close()
     m_Open = false;
     m_OnCreate = nullptr;
     m_CanReplace = nullptr;
+    m_HasRoots = nullptr;
     ClearConflict();
     RemoveClass(kVisibleClass);
 }
 
-void CreatePrefabDialog::OnCreateClicked()
+void CreatePrefabDialog::RequestCreate(bool answersQuestion)
 {
     if (!m_Open || !m_OnCreate || !m_CreateButton->IsEnabled())
         return;
+    if (m_HasRoots && !m_HasRoots())
+    {
+        Close();
+        return;
+    }
     if (!m_Names.empty())
     {
-        std::string error = std::format("Every name for a prefab in {} is taken. Choose another folder.",
+        std::string error = std::format("No name for a prefab is free in {}, or the folder cannot be searched. Choose "
+                                        "another folder.",
                                         m_Folder.filename().string());
         const bool named = std::find(m_Files.begin(), m_Files.end(), std::filesystem::path()) == m_Files.end();
         if (!named || !m_OnCreate(m_Files, false, error))
@@ -200,14 +197,13 @@ void CreatePrefabDialog::OnCreateClicked()
         return;
     }
     const std::string name = TrimWhitespace(m_NameField->GetValue());
-    if (const std::string problem = DescribeNameProblem(name); !problem.empty())
+    if (const std::string problem = DescribeAssetNameProblem(name, ".prefab"); !problem.empty())
     {
         ShowError(problem);
         return;
     }
     const std::filesystem::path file = (m_Folder / (name + ".prefab")).lexically_normal();
-    std::error_code ec;
-    const bool exists = std::filesystem::exists(file, ec);
+    const bool exists = FileSystem::IsNameTaken(file);
     const bool replace = exists && file == m_ConflictFile;
     if (exists && !replace)
     {
@@ -222,8 +218,13 @@ void CreatePrefabDialog::OnCreateClicked()
                               "the name.",
                               file.filename().string()));
         m_CreateButton->SetText("Replace");
+        // The caret goes back into the name, so the person can type another one.
+        if (UIManager* manager = GetOwnerManager())
+            manager->FocusElement(m_NameField);
         return;
     }
+    if (replace && !answersQuestion)
+        return;
     std::string error;
     if (!m_OnCreate({file}, replace, error))
     {
@@ -235,7 +236,7 @@ void CreatePrefabDialog::OnCreateClicked()
 
 void CreatePrefabDialog::OnBrowseClicked()
 {
-    const std::filesystem::path picked = Platform::SelectFolder(m_Folder);
+    const std::filesystem::path picked = Platform::SelectFolder(Platform::FolderPurpose::Location, m_Folder);
     if (picked.empty())
         return;
     if (!IsInsideFolder(picked, m_AssetsRoot))

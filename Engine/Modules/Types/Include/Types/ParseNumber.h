@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 // Detect whether std::from_chars supports float/double on this platform.
 // MSVC and GCC 11+ (libstdc++) provide full charconv; Apple Clang does not.
@@ -304,6 +305,25 @@ inline std::optional<uint64_t> ParseUnsigned(std::string_view text, int base = 1
     if (ec != std::errc{} || ptr != end)
         return std::nullopt;
     return value;
+}
+
+/// Reads the digits that AppendHexBytes (FormatNumber.h) writes, two for each byte, in either case: "0aFF" is
+/// {0x0a, 0xff}, and empty text is no bytes. False for an odd count or any other character.
+inline bool ParseHexBytes(std::string_view text, std::vector<std::uint8_t>& outBytes)
+{
+    constexpr int kHexBase = 16;
+    constexpr std::size_t kDigitsPerByte = 2;
+    if (text.size() % kDigitsPerByte != 0)
+        return false;
+    outBytes.resize(text.size() / kDigitsPerByte);
+    for (std::size_t index = 0; index < outBytes.size(); ++index)
+    {
+        const auto byte = ParseUnsigned(text.substr(index * kDigitsPerByte, kDigitsPerByte), kHexBase);
+        if (!byte)
+            return false;
+        outBytes[index] = static_cast<std::uint8_t>(*byte);
+    }
+    return true;
 }
 
 /// The inverse of InsertThousandsSpaces (FormatNumber.h): "-300 000.0001" -> "-300000.0001". The integer

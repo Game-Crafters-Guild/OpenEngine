@@ -55,7 +55,7 @@ Blend keeps its authored alpha genuinely blended, at the cost of ordering within
 
 ### What it costs
 
-Dither and the opaque path write depth and get early-Z. Blend does not. Removing the discard for opaque grass measurably shortens the world pass, because a fragment module that carries a kill loses early-Z whether or not the kill is reachable. The first view to enter opaque mode compiles its own shader variant once per content hash per machine, then hits the disk cache. The Release measurements behind those statements, and the alternatives that were weighed and rejected (GPU sort, weighted blended order-independent transparency, and z-write-only variants), are in the grass render modes design record in the support repository.
+Dither and the opaque path write depth and get early-Z. Blend does not. Removing the discard for opaque grass measurably shortens the world pass, because a fragment module that carries a kill loses early-Z whether or not the kill is reachable. The first view to enter opaque mode compiles its own shader variant once per content hash per machine, then hits the disk cache. GPU sort, weighted blended order-independent transparency and z-write-only variants were weighed and rejected.
 
 ## Where opaque grass writes its depth
 

@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include "Memory/AllocationCountScope.h"
 #include "Types/StringUtils.h"
 
 #include <cctype>
@@ -73,6 +74,31 @@ TEST(StringUtilsTests, FormatGroupedIntegerPutsACommaBetweenEachThreeDigits)
     EXPECT_EQ(FormatGroupedInteger(1000), "1,000");
     EXPECT_EQ(FormatGroupedInteger(4194304), "4,194,304");
     EXPECT_EQ(FormatGroupedInteger(18446744073709551615ull), "18,446,744,073,709,551,615");
+}
+
+TEST(StringUtilsTests, FormatFixedNameJoinsItsPartsWithoutRequests)
+{
+    uint64_t requests;
+    {
+        const Memory::AllocationCountScope allocations(Memory::CountWindow::ThisThread);
+        const auto joined = FormatFixedName<64>("Pipeline.HZB.View", 42u, std::string_view(".Mip"), 7);
+        const auto exact = FormatFixedName<8>("SSRHiZ", 7u);
+        requests = allocations.Count();
+        EXPECT_STREQ(joined.data(), "Pipeline.HZB.View42.Mip7");
+        EXPECT_STREQ(exact.data(), "SSRHiZ7");
+    }
+    EXPECT_EQ(requests, 0u);
+}
+
+// A name that does not fit asserts in a debug build; a release build cuts it at the capacity.
+TEST(StringUtilsDeathTest, FormatFixedNameAssertsWhenTheTextDoesNotFit)
+{
+    EXPECT_DEBUG_DEATH(
+        {
+            const auto cut = FormatFixedName<8>("SSRHiZ", ".SPDFinalize");
+            EXPECT_STREQ(cut.data(), "SSRHiZ.");
+        },
+        "FormatFixedName: the text does not fit");
 }
 
 TEST(StringUtilsTests, FormatMebibytesKeepsADecimalOnlyBelowTen)
@@ -293,7 +319,6 @@ TEST(StringUtilsTests, IdentifierToWordsReadsIdentifiersAsWords)
         const char* Words;
     };
     const Case cases[] = {
-        // The owner's cases (#2231), verbatim.
         {"PrewarmSeconds", "Prewarm Seconds"},
         {"castsShadows", "Casts Shadows"},
         {"m_Value", "Value"},
@@ -460,6 +485,39 @@ TEST(StringUtilsTests, TrimAnyOfViewGivesAViewIntoTheText)
     EXPECT_EQ(TrimAnyOfView(text, " ab").data(), text.data() + text.size());
 }
 
+TEST(StringUtilsTests, FirstLineSkipsEmptyLinesAndEndsAtEitherLineEndByte)
+{
+    EXPECT_EQ(FirstLine("fatal: bad\r\nhint: more"), "fatal: bad");
+    EXPECT_EQ(FirstLine("one\rtwo"), "one");
+    EXPECT_EQ(FirstLine("\n\r\n  indented\nnext"), "  indented");
+    EXPECT_EQ(FirstLine("no line end"), "no line end");
+    EXPECT_EQ(FirstLine("\r\n\n"), "");
+    EXPECT_EQ(FirstLine(""), "");
+    const std::string text = "\nab\n";
+    EXPECT_EQ(FirstLine(text).data(), text.data() + 1);
+}
+
+TEST(StringUtilsTests, AppendJoinedKeepsThePrefixAndReusesTheString)
+{
+    std::string label = "Color spaces: ";
+    const size_t prefix = label.size();
+    const std::vector<std::string> spaces{"extended linear display space", "", "wide gamut"};
+    AppendJoined(label, std::vector<std::string>{}, ", ");
+    EXPECT_EQ(label, "Color spaces: ");
+    AppendJoined(label, spaces, ", ");
+    EXPECT_EQ(label, "Color spaces: extended linear display space, , wide gamut");
+
+    label.resize(prefix);
+    uint64_t requests;
+    {
+        Memory::AllocationCountScope allocations(Memory::CountWindow::ThisThread);
+        AppendJoined(label, spaces, ", ");
+        requests = allocations.Count();
+    }
+    EXPECT_EQ(requests, 0u);
+    EXPECT_EQ(label, "Color spaces: extended linear display space, , wide gamut");
+}
+
 TEST(StringUtilsTests, JoinPutsTheSeparatorBetweenEachPair)
 {
     EXPECT_EQ(Join(std::vector<std::string>{"a", "b", "c"}, ", "), "a, b, c");
@@ -555,6 +613,17 @@ TEST(StringUtilsTests, Utf8CharacterCountCountsCharactersNotBytes)
     EXPECT_EQ(Utf8CharacterCount("caf\xC3\xA9"), 4u) << "two bytes";
     EXPECT_EQ(Utf8CharacterCount("a\xE2\x80\xA6z"), 3u) << "three bytes";
     EXPECT_EQ(Utf8CharacterCount("\xF0\x9F\x8C\xB2!"), 2u) << "four bytes";
+}
+
+// The prefix ends before a character that does not fit, so it never ends inside a character.
+TEST(StringUtilsTests, Utf8PrefixEndsBetweenTwoCharacters)
+{
+    EXPECT_EQ(Utf8Prefix("Blade", 9), "Blade") << "text that fits stays whole";
+    EXPECT_EQ(Utf8Prefix("Blade", 3), "Bla");
+    EXPECT_EQ(Utf8Prefix("caf\xC3\xA9", 4), "caf") << "two bytes";
+    EXPECT_EQ(Utf8Prefix("a\xE2\x80\xA6z", 3), "a") << "three bytes";
+    EXPECT_EQ(Utf8Prefix("\xF0\x9F\x8C\xB2!", 4), "\xF0\x9F\x8C\xB2") << "four bytes end at the limit";
+    EXPECT_EQ(Utf8Prefix("\xF0\x9F\x8C\xB2!", 2), "") << "no whole character fits";
 }
 
 // The text loses the whitespace and one pair of matching quotes around it, and keeps every quote and

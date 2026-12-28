@@ -101,6 +101,11 @@ void MetalSwapchain::SetDisplaySync(bool enabled)
     }
 }
 
+bool MetalSwapchain::IsDisplaySynced() const
+{
+    return MetalLayerBridge::IsLayerDisplaySyncEnabled(m_Layer);
+}
+
 void MetalSwapchain::SetScRGBOutput(MetalDevice& device, bool enabled)
 {
     if (m_Layer == nullptr)

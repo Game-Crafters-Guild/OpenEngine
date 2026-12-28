@@ -2,7 +2,9 @@
 
 #include "VCSIntegration/VCSCommandExecutor.h"
 
+#include <chrono>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -21,7 +23,8 @@ public:
                          const std::filesystem::path& workingDir,
                          const std::vector<std::string>& args,
                          bool captureOutput = true,
-                         const VCSCommandExecutor::Environment& environment = {});
+                         const VCSCommandExecutor::Environment& environment = {},
+                         std::optional<std::chrono::milliseconds> timeout = std::nullopt);
 
     // Find Diversion executable in PATH and common locations
     static std::filesystem::path FindDiversionExecutable();

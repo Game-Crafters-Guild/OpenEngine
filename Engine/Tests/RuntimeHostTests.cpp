@@ -8,12 +8,13 @@
 // a scene loads: each scene loaded with no camera gives one warning when its load ends. A host
 // that begins its device at engine start creates it on a startup job, InitRendering joins it on
 // the main thread, and a shutdown before InitRendering joins the job. Render reports a frame that
-// the device skips, and a test that reads one frame renders until the host renders one.
+// the device skips, and a test that reads one frame renders until the host renders one. A pass
+// whose picture is missing gives one warning.
 //
-// The host opens a visible 64 x 64 window (RuntimeHostDesc has no hidden mode). The window shows
-// without activation, so the suite does not take the keyboard focus. It stays open for the
-// fixture's whole run, a frame or two plus the engine bring-up and shutdown: about 2 s with warm
-// caches, about 30 s cold.
+// The host opens a 64 x 64 window without a title bar (RuntimeHostDesc has no hidden mode) at a position
+// right of every monitor, so the window shows on no monitor. It shows without activation, so the suite
+// does not take the keyboard focus. It stays open for the fixture's whole run, a frame or two plus the engine
+// bring-up and shutdown: about 2 s with warm caches, about 30 s cold.
 // Skips when no window or render device can be created.
 //
 // A headless application brings the same host up with no window and no device: the scene
@@ -58,10 +59,15 @@
 #include "Engine/Settings/PlayerSettings.h"
 #include "Engine/Settings/PlayerSettingsHost.h"
 #include "EngineLogCapture.h"
+#include "FileSystem/Content/ContentArchive.h"
+#include "FileSystem/Content/ContentArchiveWriter.h"
+#include "FileSystem/Content/ContentSources.h"
+#include "FileSystem/FileReadQueue.h"
 #include "Input/InputSystem.h"
 #include "JobSystem/TaskHandle.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "NativeScripting/UserSystemRegistry.h"
+#include "Platform/Display.h"
 #include "Platform/Window.h"
 #include "PlatformServices/PlatformServices.h"
 #include "Rendering/Common/Utils.h"
@@ -73,6 +79,7 @@
 #include "ScopedPlatformCacheRoot.h"
 #include "Scripting/ScriptsConfig.h"
 #include "TestEnvVar.h"
+#include "TestUserSystem.h"
 #include "Types/Color.h"
 #include "UI/ResolvedStyle.h"
 #include "UI/UIElement.h"
@@ -91,6 +98,11 @@
 #include <string_view>
 #include <system_error>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
@@ -158,6 +170,7 @@ protected:
             std::make_unique<HostTestApplication>(Testing::ConfigureRuntimeHostTestEngine("RuntimeHostTest", m_Root));
 
         RuntimeHostDesc desc = Testing::MakeRuntimeHostTestDesc("RuntimeHostTest", m_RenderPipeline);
+        m_WindowX = desc.WindowX;
         desc.RenderQuality.DrawWorldAtFullDensity = m_ShipFullDensity;
         desc.AllowFaultInjectionFromEnvironment = m_AllowFaultInjectionFromEnvironment;
         RuntimeHostHooks hooks;
@@ -191,12 +204,12 @@ protected:
 
     // Renders frames until the host renders one. After Testing::kMostSkippedFramesInARow skipped frames in a row,
     // a failure that names the last skip's reason.
-    ::testing::AssertionResult RenderAFrame()
+    ::testing::AssertionResult RenderAFrame(RuntimeRenderTimestamps* timestamps = nullptr)
     {
         RuntimeFrameResult result = RuntimeFrameResult::Rendered;
         for (int frame = 0; frame < Testing::kMostSkippedFramesInARow; ++frame)
         {
-            result = m_Host->Render(1.0f / 60.0f);
+            result = m_Host->Render(1.0f / 60.0f, timestamps);
             if (result == RuntimeFrameResult::Rendered)
                 return ::testing::AssertionSuccess();
         }
@@ -264,6 +277,8 @@ protected:
     std::string m_RenderPipelineJson;
     std::vector<Logger::LogMessage> m_Records;
     std::optional<TestLog::ScopedEngineLogCapture> m_Capture;
+    // The x that SetUp asks for the client area of the host's window, at y 0: right of every monitor.
+    int32_t m_WindowX = 0;
 
     fs::path m_PreviousCwd;
     fs::path m_Root;
@@ -310,12 +325,44 @@ TEST_F(RuntimeHostFrame, FocusOnShowFalseReachesTheWindow)
         << "RuntimeHostDesc::FocusOnShow = false did not reach the window";
 }
 
+// The fixture's descriptor asks for a window without a title bar; the host's window carries it. The visible
+// check proves that this test reads the host's GLFW.
+TEST_F(RuntimeHostFrame, DecoratedFalseReachesTheWindow)
+{
+    ASSERT_EQ(glfwGetWindowAttrib(m_Host->GetWindow()->GetGLFWHandle(), GLFW_VISIBLE), GLFW_TRUE)
+        << "this test's GLFW does not see the host's window";
+    EXPECT_EQ(glfwGetWindowAttrib(m_Host->GetWindow()->GetGLFWHandle(), GLFW_DECORATED), GLFW_FALSE)
+        << "RuntimeHostDesc::Decorated = false did not reach the window";
+}
+
+// The fixture's descriptor asks for a window position right of every monitor; the host's window is created there.
+TEST_F(RuntimeHostFrame, TheAskedWindowPositionReachesTheWindow)
+{
+    if (glfwGetPlatform() == GLFW_PLATFORM_WAYLAND)
+        GTEST_SKIP() << "a Wayland window has no position";
+    int x = 0;
+    int y = 0;
+    m_Host->GetWindow()->GetPosition(x, y);
+    EXPECT_EQ(x, m_WindowX) << "RuntimeHostDesc::WindowX did not reach the window, or the system moved it onto a monitor";
+    EXPECT_EQ(y, 0) << "RuntimeHostDesc::WindowY did not reach the window, or the system moved it onto a monitor";
+}
+
 TEST_F(RuntimeHostFrame, OneFrameCallsTheCompositeHookOnceAndItsReadbackResolves)
 {
     ASSERT_EQ(m_Host->LoadRenderPipeline(), Engine::Renderer::PipelineResolveFailure::None);
     ASSERT_TRUE(PrepareWorld());
 
-    ASSERT_TRUE(RenderAFrame());
+    RuntimeRenderTimestamps t;
+    const auto before = RuntimeRenderTimestamps::Clock::now();
+    ASSERT_TRUE(RenderAFrame(&t));
+    EXPECT_LE(before, t.Begin);
+    EXPECT_LE(t.Begin, t.DeviceReady);
+    EXPECT_LE(t.DeviceReady, t.BuildBegin);
+    EXPECT_LT(t.BuildBegin, t.BuildEnd);
+    EXPECT_LE(t.BuildEnd, t.ExecuteBegin);
+    EXPECT_LT(t.ExecuteBegin, t.ExecuteEnd);
+    EXPECT_LE(t.ExecuteEnd, t.Presented);
+    EXPECT_LE(t.Presented, RuntimeRenderTimestamps::Clock::now());
     m_Host->GetRenderDeviceContext()->GetDevice()->WaitForIdle();
 
     EXPECT_EQ(m_Probe.Calls, 1) << "one rendered frame calls the composite hook once";
@@ -355,7 +402,12 @@ TEST_F(RuntimeHostFirstAcquireTimesOut, RenderReportsTheSkippedFrameAndTheNextFr
     // A start-up job creates the window's swapchain. The drain waits for it, so the first frame reaches the acquire.
     ASSERT_TRUE(device.DrainWindowTarget(m_Host->GetRenderDeviceContext()->GetWindowTarget()));
 
-    const RuntimeFrameResult skipped = m_Host->Render(1.0f / 60.0f);
+    RuntimeRenderTimestamps t;
+    t.BuildEnd = t.ExecuteEnd = t.Presented = RuntimeRenderTimestamps::Clock::now();
+    const RuntimeFrameResult skipped = m_Host->Render(1.0f / 60.0f, &t);
+    EXPECT_EQ(t.BuildEnd, RuntimeRenderTimestamps::Clock::time_point{});
+    EXPECT_EQ(t.ExecuteEnd, RuntimeRenderTimestamps::Clock::time_point{});
+    EXPECT_EQ(t.Presented, RuntimeRenderTimestamps::Clock::time_point{});
     EXPECT_EQ(skipped, RuntimeFrameResult::DeviceSkippedFrame) << Testing::GetFrameResultName(skipped);
     EXPECT_EQ(m_Probe.Calls, 0) << "a skipped frame does not call the composite hook";
     ASSERT_TRUE(RenderAFrame()) << "the frame after the skip renders";
@@ -396,6 +448,12 @@ TEST_F(RuntimeHostIgnoresTheForcedAcquireTimeout, TheFirstFrameRendersWithNoSkip
 TEST(RuntimeHostDesc, TheDefaultAllowsNoFaultInjectionFromTheEnvironment)
 {
     EXPECT_FALSE(RuntimeHostDesc{}.AllowFaultInjectionFromEnvironment);
+}
+
+// The Player builds its host description from the default, so a game's window has a title bar.
+TEST(RuntimeHostDesc, TheDefaultWindowHasATitleBar)
+{
+    EXPECT_TRUE(RuntimeHostDesc{}.Decorated);
 }
 
 // Each frame the host gives its renderer the window's pixel density, so the world is drawn at one pixel per
@@ -670,6 +728,142 @@ TEST_F(RuntimeHostFrame, PlayerSettingsApplyAWindowSizeToTheRealWindow)
     EXPECT_EQ(settings.GetDisplay(), wanted);
 }
 
+// Apply switches the present mode of the real swapchain from the next frame on, and the frame rate limit
+// reaches the application's frame wait.
+TEST_F(RuntimeHostFrame, PlayerSettingsSwitchVSyncAndTheFrameRateLimitBetweenFrames)
+{
+    ASSERT_EQ(m_Host->LoadRenderPipeline(), Engine::Renderer::PipelineResolveFailure::None);
+    ASSERT_TRUE(PrepareWorld());
+    Settings::PlayerSettings& settings = EngineCore::GetInstance().GetPlayerSettings();
+    const Rendering::IDevice* device = m_Host->GetRenderDeviceContext()->GetDevice();
+    ASSERT_NE(device, nullptr);
+    ASSERT_TRUE(RenderAFrame());
+    const bool shipped = settings.GetDisplay().VerticalSync;
+    ASSERT_EQ(device->IsPresentDisplayPaced(), shipped) << "the settings do not start on the host's presentation";
+    for (const bool enabled : {!shipped, shipped})
+    {
+        Settings::PlayerDisplaySettings display = settings.GetDisplay();
+        display.VerticalSync = enabled;
+        display.FrameRateLimit = enabled ? 0u : 144u;
+        settings.SetDisplay(display);
+        settings.Apply();
+        EXPECT_TRUE(RenderAFrame()) << "no frame rendered after VSync turned " << (enabled ? "on" : "off");
+        EXPECT_EQ(device->IsPresentDisplayPaced(), enabled) << "the present mode in use did not follow";
+        EXPECT_TRUE(RenderAFrame()); // the first frame reckons its cap before it takes up the new present mode
+        EXPECT_EQ(m_Application->GetFrameRateCap(), enabled ? 0.0 : 144.0);
+    }
+}
+
+// The game's UI handlers run between BeginFrame and Present, and a VSync change can recreate the swapchain
+// that the open frame draws to. So the device gets the change only as the next frame begins.
+TEST_F(RuntimeHostFrame, AVSyncChangeFromAUiHandlerWaitsForTheNextFrame)
+{
+    ASSERT_EQ(m_Host->LoadRenderPipeline(), Engine::Renderer::PipelineResolveFailure::None);
+    ASSERT_TRUE(PrepareWorld());
+    EngineCore::GetInstance().GetPrimaryWorld()->Create(Components::UIDocument{});
+    ASSERT_TRUE(RenderAFrame());
+    ASSERT_NE(GameUI::GetHost(), nullptr);
+    UIElement* root = GameUI::GetHost()->GetUIManager()->GetRootElement();
+    ASSERT_NE(root, nullptr);
+
+    Settings::PlayerSettings& settings = EngineCore::GetInstance().GetPlayerSettings();
+    const Rendering::IDevice* device = m_Host->GetRenderDeviceContext()->GetDevice();
+    const bool before = device->IsVsyncEnabled();
+    int handled = 0;
+    bool insideTheFrame = !before;
+    auto element = std::make_unique<UIElement>();
+    element->RegisterEventHandler(kEventAttachedToPanel,
+                                  [&](UIEvent&)
+                                  {
+                                      ++handled;
+                                      Settings::PlayerDisplaySettings display = settings.GetDisplay();
+                                      display.VerticalSync = !before;
+                                      settings.SetDisplay(display);
+                                      settings.Apply();
+                                      insideTheFrame = device->IsVsyncEnabled();
+                                  });
+    root->AddChild(std::move(element));
+
+    ASSERT_TRUE(RenderAFrame());
+    ASSERT_EQ(handled, 1) << "the handler did not run inside the frame";
+    EXPECT_EQ(insideTheFrame, before) << "the device got the change inside an open frame";
+    ASSERT_TRUE(RenderAFrame());
+    EXPECT_EQ(device->IsPresentDisplayPaced(), !before);
+    EXPECT_EQ(m_DeviceFailures, 0);
+}
+
+// With VSync on, the display holds a limit at its refresh rate. The CPU wait is then shorter than a
+// refresh, so it never makes a frame miss one. A lower limit, and any limit without VSync, is the wait.
+TEST_F(RuntimeHostFrame, ALimitAtTheRefreshRateIsLeftToVSync)
+{
+    ASSERT_EQ(m_Host->LoadRenderPipeline(), Engine::Renderer::PipelineResolveFailure::None);
+    ASSERT_TRUE(PrepareWorld());
+    const double refreshRate = Platform::GetMonitorRefreshRate(m_Host->GetWindow()->GetActiveMonitorIndex());
+    RecordProperty("refreshRate", std::to_string(refreshRate));
+    // The system can report a rate rounded down, so the choice can be up to one above it.
+    uint32_t atTheRefreshRate = 0;
+    for (const Settings::PlayerSettingRow& row : Settings::PlayerSettings::GetRows())
+        for (const Settings::PlayerSettingChoice& choice : row.Choices)
+            if (std::string_view(row.Key) == "frameRateLimit" && choice.Value >= refreshRate && choice.Value <= refreshRate + 1.0)
+                atTheRefreshRate = static_cast<uint32_t>(choice.Value);
+    constexpr uint32_t kBelow = 30;
+    if (atTheRefreshRate <= kBelow)
+        GTEST_SKIP() << "no limit of the row is at the display's " << refreshRate << " Hz";
+
+    const auto capFor = [this](bool vsync, uint32_t limit)
+    {
+        Settings::PlayerSettings& settings = EngineCore::GetInstance().GetPlayerSettings();
+        Settings::PlayerDisplaySettings display = settings.GetDisplay();
+        display.VerticalSync = vsync;
+        display.FrameRateLimit = limit;
+        settings.SetDisplay(display);
+        settings.Apply();
+        // The first frame can still be the one that takes up the new present mode.
+        EXPECT_TRUE(RenderAFrame());
+        EXPECT_TRUE(RenderAFrame());
+        return m_Application->GetFrameRateCap();
+    };
+    ASSERT_TRUE(RenderAFrame()); // the first frame of all takes up the start-up swapchain, after its cap is reckoned
+    EXPECT_GT(capFor(true, atTheRefreshRate), refreshRate * 1.05);
+    EXPECT_EQ(capFor(true, kBelow), kBelow);
+    EXPECT_EQ(capFor(false, atTheRefreshRate), atTheRefreshRate);
+}
+
+namespace
+{
+// The first read of the surface size after a VSync change gives 0x0, as for a minimized window.
+class RuntimeHostMinimizedAtAVSyncChange : public RuntimeHostFrame
+{
+protected:
+    Testing::ScopedEnvVar m_ForcedZeroSurface{"GE_VK_FORCE_ZERO_SURFACE_SIZE", "1"};
+};
+} // namespace
+
+TEST_F(RuntimeHostMinimizedAtAVSyncChange, TheSwapchainFollowsOnceTheSurfaceHasASize)
+{
+    ASSERT_EQ(m_Host->LoadRenderPipeline(), Engine::Renderer::PipelineResolveFailure::None);
+    ASSERT_TRUE(PrepareWorld());
+    const Rendering::IDevice* device = m_Host->GetRenderDeviceContext()->GetDevice();
+    if (device->GetAPI() != Rendering::GraphicsAPI::Vulkan)
+        GTEST_SKIP() << "the forced 0x0 surface is a fault injection of the Vulkan device";
+    ASSERT_TRUE(RenderAFrame());
+    const bool before = device->IsPresentDisplayPaced();
+    m_Capture.emplace(&m_Records, Logger::LogLevel::Warning);
+
+    Settings::PlayerSettings& settings = EngineCore::GetInstance().GetPlayerSettings();
+    Settings::PlayerDisplaySettings display = settings.GetDisplay();
+    display.VerticalSync = !before;
+    settings.SetDisplay(display);
+    settings.Apply();
+    // Skipped frames read the surface too, so the change can be through after the first call already. The log
+    // tells that the forced read happened.
+    ASSERT_TRUE(RenderAFrame());
+    ASSERT_NE(FindRecord("forcing a 0x0 surface"), nullptr) << "no read of the surface met the forced size";
+    ASSERT_TRUE(RenderAFrame());
+    EXPECT_EQ(device->IsPresentDisplayPaced(), !before) << "the change was lost with the 0x0 surface";
+    EXPECT_EQ(m_DeviceFailures, 0);
+}
+
 // The game reads the pointer in the window's cursor units, so the play surface it reads is the window's
 // size in those units: from the window's creation, before any frame, and again after a resize.
 TEST_F(RuntimeHostFrame, TheGamesInputHoldsTheWindowSizeFromTheStartAndAfterAResize)
@@ -916,6 +1110,55 @@ TEST_F(RuntimeHostFrame, ALoadCancelledWhileItsWorldIsHiddenShowsTheWorldInTheGa
     EXPECT_EQ(m_DeviceFailures, 0);
 }
 
+namespace
+{
+// The host over the engine's pipeline whose lens dirt pass always runs and names a picture that no asset source holds.
+class RuntimeHostMissingPicture : public RuntimeHostFrame
+{
+protected:
+    RuntimeHostMissingPicture()
+    {
+        std::ifstream file(fs::path(GE_RENDERER_REPO_ROOT) / "Engine/Assets/RenderPipelines/ForwardPlus.rendergraph");
+        nlohmann::json pipeline = nlohmann::json::parse(file);
+        for (nlohmann::json& pass : pipeline["passes"])
+        {
+            if (pass.value("id", "") != "BloomLensDirtComposite")
+                continue;
+            pass["assetTextures"]["uLensDirt"] = "Textures/Bloom/notInThisProject.png";
+            // The scene's color stands for the light on the lens, so the pass runs without the bloom.
+            pass["inputs"]["uLensBloom"] = "HDRCombined";
+            pass.erase("skipWhen");
+        }
+        m_RenderPipeline = "RenderPipelines/ForwardPlusMissingPicture.rendergraph";
+        m_RenderPipelineJson = pipeline.dump();
+    }
+
+    std::ptrdiff_t CountRecords(std::string_view text)
+    {
+        Logger::Log::Flush();
+        return std::count_if(m_Records.begin(), m_Records.end(), [text](const Logger::LogMessage& record)
+                             { return record.Message.find(text) != std::string::npos; });
+    }
+};
+} // namespace
+
+TEST_F(RuntimeHostMissingPicture, ThePassSaysOnceWhichPictureIsMissing)
+{
+    m_Capture.emplace(&m_Records, Logger::LogLevel::Warning);
+    ASSERT_EQ(m_Host->LoadRenderPipeline(), Engine::Renderer::PipelineResolveFailure::None);
+    ASSERT_TRUE(PrepareWorld());
+    for (int frame = 0; frame < 3; ++frame)
+        ASSERT_TRUE(RenderAFrame());
+    m_Host->GetRenderDeviceContext()->GetDevice()->WaitForIdle();
+
+    EXPECT_EQ(CountRecords("The pass 'BloomLensDirtComposite' draws without its picture, because "
+                           "'Textures/Bloom/notInThisProject.png' is not in this project. Add the file"),
+              1);
+    EXPECT_EQ(CountRecords("unwired set0 bindings [uLensDirt]"), 0)
+        << "the render pipeline names the picture, so the binding needs no wiring";
+    EXPECT_EQ(m_DeviceFailures, 0);
+}
+
 TEST_F(RuntimeHostFrame, AFramebufferResizeRecreatesTheSwapchainAtTheNewSize)
 {
     ASSERT_EQ(m_Host->LoadRenderPipeline(), Engine::Renderer::PipelineResolveFailure::None);
@@ -1052,9 +1295,7 @@ public:
             Application::Get()->RequestExit();
     }
     void OnDestroy(ECS::World&) override {}
-    const char* Name() const override { return "RuntimeHostTests.QuittingScript"; }
     void OnPostSimulation(ECS::World&, float) override { ++PostSimulations; }
-    bool HasPostSimulation() const override { return true; }
 };
 
 // The Player's frame: user scripts tick in Update, the host renders in Render.
@@ -1123,6 +1364,7 @@ protected:
     fs::path m_Root;
     std::unique_ptr<HeadlessTestApplication> m_Application;
     std::unique_ptr<RuntimeHost> m_Host;
+    QuittingScript m_Script;
 };
 } // namespace
 
@@ -1139,8 +1381,8 @@ TEST_F(HeadlessRuntimeHost, RunsTheScheduleAndAScriptOnAFixedStepWithNoWindowOrD
     Engine::Renderer::RenderingLoop* loop = EngineCore::GetInstance().GetRenderingLoop();
     ASSERT_NE(loop, nullptr) << "the engine's schedule runs without render services";
     FrameCountingSystem* system = loop->GetSystemManager()->AddSystem<FrameCountingSystem>();
-    QuittingScript script;
-    ASSERT_TRUE(NativeScripting::RegisterUserSystem(&script));
+    const NativeScripting::ScopedUserSystem registration(
+        m_Script, {.Name = "RuntimeHostTests.QuittingScript", .HasPostSimulation = true});
     ECS::World* world = EngineCore::GetInstance().EnsurePrimaryWorld();
     ASSERT_NE(world, nullptr);
     NativeScripting::StartUserSystems(*world);
@@ -1152,8 +1394,8 @@ TEST_F(HeadlessRuntimeHost, RunsTheScheduleAndAScriptOnAFixedStepWithNoWindowOrD
 
     EXPECT_EQ(m_Application->GetFrameCount(), static_cast<uint64>(kHeadlessFrames))
         << "the script's quit ends the run after the frame it was asked in";
-    EXPECT_EQ(script.Updates, kHeadlessFrames);
-    EXPECT_EQ(script.PostSimulations, kHeadlessFrames) << "the schedule's native post-simulation hook runs every frame";
+    EXPECT_EQ(m_Script.Updates, kHeadlessFrames);
+    EXPECT_EQ(m_Script.PostSimulations, kHeadlessFrames) << "the schedule's native post-simulation hook runs every frame";
     EXPECT_EQ(system->Updates, kHeadlessFrames) << "the engine's schedule ticks every frame";
     EXPECT_EQ(world->GetSimulationClock().GetTick(), static_cast<uint64>(kHeadlessFrames))
         << "a headless frame at the step rate runs one simulation step";
@@ -1161,6 +1403,257 @@ TEST_F(HeadlessRuntimeHost, RunsTheScheduleAndAScriptOnAFixedStepWithNoWindowOrD
     EXPECT_DOUBLE_EQ(m_Application->GetDeltaTime(), 1.0 / kHeadlessFps);
     EXPECT_GE(seconds, (kHeadlessFrames - 1) / kHeadlessFps)
         << "a headless fixed step is paced to real time, not run as fast as the CPU allows";
+}
+
+TEST_F(HeadlessRuntimeHost, PropagatesHeadlessFlagToEngineAndPrimaryWorldAcrossClear)
+{
+    ASSERT_TRUE(m_Host->InitWindow());
+    ASSERT_TRUE(m_Host->InitRendering());
+    ASSERT_EQ(m_Host->LoadRenderPipeline(), Engine::Renderer::PipelineResolveFailure::None);
+
+    EngineCore& engine = EngineCore::GetInstance();
+    EXPECT_TRUE(engine.IsHeadless());
+    ECS::World* world = engine.EnsurePrimaryWorld();
+    ASSERT_NE(world, nullptr);
+    EXPECT_TRUE(world->IsHeadless());
+
+    world->Clear();
+    EXPECT_TRUE(world->IsHeadless()) << "World::Clear must preserve the host's headless mode";
+}
+
+namespace
+{
+// An engine start whose content root (ApplicationConfig::ContentDirectory), a folder of the test's own, holds a packed
+// file with one file that has no loose copy. The folder goes after the engine has shut down and the mount is cleared.
+class EngineStartWithAPackedFile : public ::testing::Test
+{
+protected:
+    void SetUp() override
+    {
+        m_PreviousCwd = fs::current_path();
+        m_Root = fs::temp_directory_path() / ("engine-start-packed-" + GUID::Generate().ToString());
+        fs::create_directories(m_Root / "Assets");
+        fs::create_directories(ContentRoot());
+        m_PackedFile = ContentRoot() / m_PackedEntry;
+        WritePackedFile();
+    }
+
+    void WritePackedFile()
+    {
+        FileSystem::ContentArchiveWriter writer;
+        writer.Add(m_PackedEntry, {m_PackedBytes});
+        std::string error;
+        ASSERT_TRUE(writer.Write(Archive(), error)) << error;
+    }
+
+    // Writes `bytes` over the packed file at `offset`.
+    void Overwrite(std::streamoff offset, std::span<const char> bytes)
+    {
+        std::fstream file(Archive(), std::ios::in | std::ios::out | std::ios::binary);
+        ASSERT_TRUE(file.is_open());
+        file.seekp(offset);
+        file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        ASSERT_TRUE(file.good());
+    }
+
+    // The engine's start, with the test's content root, as a headless game with no scripts.
+    bool Start()
+    {
+        ScriptsConfig scripts{};
+        scripts.disableClr = true;
+        scripts.enableHotReload = false;
+        scripts.enableAsyncHotReload = false;
+        scripts.enableAutoProjectGeneration = false;
+        EngineCore::GetInstance().SetScriptsConfig(scripts);
+        ApplicationConfig config{};
+        config.Name = "EngineStartPackedTest";
+        config.WorkspaceDirectory = m_Root.string();
+        config.AssetDirectory = "Assets";
+        config.ContentDirectory = ContentRoot();
+        config.Headless = true;
+        m_Application = std::make_unique<HeadlessTestApplication>(config);
+        return m_Application->Initialize();
+    }
+
+    // The start fails, with one error line that names the packed file, `reason` and the fix; `byTheArchive`: the
+    // archive's own refusal, which adds a developer's fix.
+    void ExpectTheStartStops(std::string_view reason, bool byTheArchive = true)
+    {
+        std::vector<std::string> errors;
+        {
+            TestLog::ScopedEngineLogCapture capture(&errors, Logger::LogLevel::Error);
+            EXPECT_FALSE(Start()) << "a packed file that does not open stops the start";
+            Logger::Log::Flush();
+        }
+        const std::string folder = m_Root.filename().string();
+        const auto namesTheFile = [&](const std::string& line)
+        { return line.find(folder) != std::string::npos && line.find("Content.gepak") != std::string::npos; };
+        ASSERT_EQ(std::count_if(errors.begin(), errors.end(), namesTheFile), 1) << "one error names the packed file";
+        const std::string line = *std::find_if(errors.begin(), errors.end(), namesTheFile);
+        EXPECT_NE(line.find(reason), std::string::npos) << line;
+        EXPECT_NE(line.find("The game cannot start. To play it, reinstall the game or verify its files"), std::string::npos)
+            << line;
+        if (byTheArchive)
+            EXPECT_NE(line.find("export the game again"), std::string::npos) << line;
+    }
+
+    fs::path Archive() const { return ContentRoot() / fs::path(FileSystem::kContentArchiveFileName); }
+
+    void TearDown() override
+    {
+        if (m_Application)
+            m_Application->Shutdown();
+        m_Application.reset();
+        FileSystem::MountContent({});
+        std::error_code ec;
+        fs::current_path(m_PreviousCwd, ec);
+        fs::remove_all(m_Root, ec);
+    }
+
+    fs::path ContentRoot() const { return m_Root / "Content"; }
+
+    const std::string m_PackedEntry = "EngineStartPackedOnly-" + GUID::Generate().ToString() + ".bin";
+    const std::vector<uint8_t> m_PackedBytes = {7, 1, 9, 3, 5};
+    fs::path m_PackedFile;
+    fs::path m_PreviousCwd;
+    fs::path m_Root;
+    std::unique_ptr<HeadlessTestApplication> m_Application;
+};
+} // namespace
+
+// The engine mounts the game's content before it makes the read queue, so a read on a startup job (the first reader
+// that may run, before the asset scan and the renderer) finds a file that only the packed file holds. The mount logs
+// one line: how many files the packed file holds, and which calls read and list them.
+TEST_F(EngineStartWithAPackedFile, AReadBeforeTheRendererStartsComesFromThePackedFile)
+{
+    std::optional<FileSystem::ContentSources::Read> read;
+    std::vector<uint8_t> bytes;
+    std::string error;
+    EngineCore::GetInstance().SetStartupJobsHook(
+        [&](JobSystem::JobChannel&)
+        {
+            ByteBuffer buffer;
+            FileSystem::FileFacts facts;
+            read = FileSystem::MountedContent().ReadRange(m_PackedFile, 0, FileSystem::FileRead::kToEnd, buffer,
+                                                          facts, error);
+            bytes.assign(buffer.Data(), buffer.Data() + buffer.Size());
+        });
+    std::vector<std::string> lines;
+    {
+        TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Info);
+        ASSERT_TRUE(Start());
+    }
+
+    ASSERT_TRUE(read.has_value()) << "the engine's start ran no startup hook";
+    ASSERT_EQ(*read, FileSystem::ContentSources::Read::Done) << error;
+    EXPECT_EQ(bytes, m_PackedBytes);
+    EXPECT_EQ(std::ranges::count_if(lines,
+                                    [](const std::string& line)
+                                    {
+                                        return line.find("Game content: reading") != std::string::npos &&
+                                               line.find("1 file(s) in it") != std::string::npos &&
+                                               line.find("GameContent.ReadFile") != std::string::npos;
+                                    }),
+              1);
+}
+
+TEST_F(EngineStartWithAPackedFile, AFileCutShortStopsTheStart)
+{
+    fs::resize_file(Archive(), fs::file_size(Archive()) - 1);
+    ExpectTheStartStops("is truncated");
+}
+
+TEST_F(EngineStartWithAPackedFile, AnotherFormatVersionStopsTheStart)
+{
+    // The header's u32 format version is at byte 8, after the magic, little-endian.
+    constexpr std::streamoff kVersionAt = 8;
+    // A version far past any real one: the format's own number may grow without touching this test.
+    const std::array<char, 4> unknownVersion = {99, 0, 0, 0};
+    Overwrite(kVersionAt, unknownVersion);
+    ExpectTheStartStops("has format version 99");
+}
+
+TEST_F(EngineStartWithAPackedFile, ADamagedIndexStopsTheStart)
+{
+    // The index is the end of the file, and the header holds its hash.
+    std::array<char, 1> last{};
+    {
+        std::ifstream file(Archive(), std::ios::binary);
+        file.seekg(-1, std::ios::end);
+        file.read(last.data(), 1);
+        ASSERT_TRUE(file.good());
+    }
+    last[0] = static_cast<char>(last[0] ^ 0x5A);
+    Overwrite(static_cast<std::streamoff>(fs::file_size(Archive()) - 1), last);
+    ExpectTheStartStops("its index does not match its hash");
+}
+
+#if !defined(_WIN32)
+TEST_F(EngineStartWithAPackedFile, AFileThatCannotBeReadStopsTheStart)
+{
+    if (geteuid() == 0)
+        GTEST_SKIP() << "root reads a file with no read permission";
+    ASSERT_EQ(chmod(Archive().c_str(), 0), 0);
+    ExpectTheStartStops("cannot be opened");
+}
+
+// A root whose entries cannot be looked at may hold a packed file, so it is not read as a root with none.
+TEST_F(EngineStartWithAPackedFile, ARootThatCannotBeSearchedStopsTheStart)
+{
+    if (geteuid() == 0)
+        GTEST_SKIP() << "root searches a folder with no search permission";
+    ASSERT_EQ(chmod(ContentRoot().c_str(), S_IRUSR | S_IWUSR), 0);
+    ExpectTheStartStops("cannot be read as the content archive (Permission denied)", false);
+    chmod(ContentRoot().c_str(), S_IRWXU);
+}
+#endif
+
+TEST_F(EngineStartWithAPackedFile, AFolderWithThePackedFileNameStopsTheStart)
+{
+    fs::remove(Archive());
+    fs::create_directory(Archive());
+    ExpectTheStartStops("cannot be read as the content archive (it is not a file)", false);
+}
+
+// A root with no packed file starts with no error about it and logs no line about packed content.
+TEST_F(EngineStartWithAPackedFile, ARootWithNoPackedFileStartsAsADevelopmentRun)
+{
+    fs::remove(Archive());
+    std::vector<std::string> lines;
+    {
+        TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Info);
+        EXPECT_TRUE(Start());
+        Logger::Log::Flush();
+    }
+    for (const std::string& line : lines)
+    {
+        EXPECT_EQ(line.find("Content.gepak"), std::string::npos) << line;
+        EXPECT_EQ(line.find("Game content: reading"), std::string::npos) << line;
+    }
+}
+
+// The start rolls back what it did before the failed mount, so a second start in the same process mounts the file.
+TEST_F(EngineStartWithAPackedFile, AStartAfterAFailedStartReadsThePackedFile)
+{
+    fs::resize_file(Archive(), fs::file_size(Archive()) - 1);
+    ExpectTheStartStops("is truncated");
+    m_Application.reset();
+    WritePackedFile();
+
+    std::optional<FileSystem::ContentSources::Read> read;
+    ByteBuffer buffer;
+    std::string error;
+    EngineCore::GetInstance().SetStartupJobsHook(
+        [&](JobSystem::JobChannel&)
+        {
+            FileSystem::FileFacts facts;
+            read = FileSystem::MountedContent().ReadRange(m_PackedFile, 0, FileSystem::FileRead::kToEnd, buffer,
+                                                          facts, error);
+        });
+    ASSERT_TRUE(Start()) << "a second start in the same process works";
+    ASSERT_TRUE(read.has_value());
+    ASSERT_EQ(*read, FileSystem::ContentSources::Read::Done) << error;
+    EXPECT_EQ(std::vector<uint8_t>(buffer.Data(), buffer.Data() + buffer.Size()), m_PackedBytes);
 }
 
 namespace

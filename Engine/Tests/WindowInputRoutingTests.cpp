@@ -10,13 +10,15 @@
 #include "Input/KeyCodes.h"
 #include "Mathematics/Vector2.h"
 #include "Mathematics/VectorPrinting.h"
+#include "Platform/KeyStroke.h"
 #include "Platform/Window.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/ScrollView.h"
 #include "UI/Controls/Slider.h"
 #include "UI/Controls/TextField.h"
 #include "UI/Controls/Toggle.h"
-#include "UI/Interaction/FocusQueries.h"
+#include "UI/HandlerFaultGuard.h"
+#include "UI/Interaction/InputQueries.h"
 #include "UI/UIEvents.h"
 #include "UI/UIManager.h"
 #include "UIRgTestHarness.h"
@@ -25,6 +27,7 @@
 #include <filesystem>
 #include <fstream>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -78,9 +81,9 @@ struct RecordingSink final : Input::IRawInputSink
 {
     std::vector<std::string> events;
 
-    bool OnKey(int key, int action, int /*mods*/) override
+    bool OnKey(const Platform::KeyStroke& key, int action, int /*mods*/) override
     {
-        events.push_back("k" + std::to_string(key) + ":" + std::to_string(action));
+        events.push_back("k" + std::to_string(key.Place) + ":" + std::to_string(action));
         return false;
     }
     void OnChar(unsigned int codepoint) override
@@ -115,6 +118,36 @@ struct RecordingSink final : Input::IRawInputSink
         return false;
     }
 };
+
+// A German keyboard prints Z on the key that a US keyboard calls Y, and a French one prints it on W.
+constexpr Platform::KeyStroke kGermanZ{Input::kKeyCode_Y, Input::kKeyCode_Z};
+constexpr Platform::KeyStroke kFrenchZ{Input::kKeyCode_W, Input::kKeyCode_Z};
+
+// Takes the focus and notes each key event that reaches it, as "down 90" or "up 90".
+class KeyNotingPanel : public UIElement
+{
+  public:
+    std::vector<std::string> Keys;
+
+    void OnEvent(UIEvent& e) override
+    {
+        if (e.Id == kEventKeyDown || e.Id == kEventKeyUp)
+            Keys.push_back((e.Id == kEventKeyDown ? "down " : "up ") + std::to_string(e.Key));
+    }
+};
+
+KeyNotingPanel* AttachFocusedKeyNotingPanel(RouterFixture& f)
+{
+    auto root = std::make_unique<UIElement>();
+    root->SetId("root");
+    auto panelOwned = std::make_unique<KeyNotingPanel>();
+    KeyNotingPanel* panel = panelOwned.get();
+    panel->SetId("panel");
+    root->AddChild(std::move(panelOwned));
+    f.ui->SetRoot(std::move(root));
+    f.ui->SetFocusById("panel");
+    return panel;
+}
 
 constexpr Input::ContextId kGameplayContext = Input::HashInput("Test.Gameplay");
 constexpr Input::ActionId kGameplayAction = Input::HashInput("Test.Gameplay.Action");
@@ -199,6 +232,69 @@ TEST(WindowInputRoutingTests, FocusGainLeavesHeldStateAlone)
     WindowInputRouter::RouteFocusChange(f.config, /*focused=*/true);
 
     EXPECT_EQ(f.ui->GetModifierKeys(), Input::kModControl);
+}
+
+// Ctrl+Z is the key with the Z on it, for the host's shortcuts and for the controls. A held key is a place, so the game
+// reads W, A, S and D where they are.
+TEST(WindowInputRoutingTests, AShortcutIsThePrintedLetterAndAHeldKeyIsAPlace)
+{
+    for (const Platform::KeyStroke& printedZ : {kGermanZ, kFrenchZ})
+    {
+        RouterFixture f;
+        if (!f.Init())
+        {
+            GTEST_SKIP() << "Device init failed";
+        }
+        KeyNotingPanel* panel = AttachFocusedKeyNotingPanel(f);
+        std::vector<int> hostKeys;
+        f.config.onKeyPre = [&hostKeys](int key, int /*action*/, int /*mods*/)
+        {
+            hostKeys.push_back(key);
+            return false;
+        };
+
+        WindowInputRouter::RouteKey(f.config, printedZ, Input::kKeyActionPress, Input::kModControl);
+        EXPECT_EQ(hostKeys, std::vector<int>{Input::kKeyCode_Z});
+        EXPECT_EQ(panel->Keys, std::vector<std::string>{"down 90"});
+        EXPECT_TRUE(f.input.IsKeyDown(printedZ.Place));
+        EXPECT_FALSE(f.input.IsKeyDown(Input::kKeyCode_Z));
+        WindowInputRouter::RouteKey(f.config, printedZ, Input::kKeyActionRelease, Input::kModControl);
+
+        hostKeys.clear();
+        panel->Keys.clear();
+        WindowInputRouter::RouteKey(f.config, printedZ, Input::kKeyActionPress, 0);
+        EXPECT_EQ(hostKeys, std::vector<int>{printedZ.Place});
+        EXPECT_EQ(panel->Keys, std::vector<std::string>{"down " + std::to_string(printedZ.Place)});
+    }
+}
+
+// Ctrl can go up before the letter of its shortcut, and can go down while a letter is held.
+TEST(WindowInputRoutingTests, AControlSeesTheKeyComeUpThatItSawGoDown)
+{
+    RouterFixture f;
+    if (!f.Init())
+    {
+        GTEST_SKIP() << "Device init failed";
+    }
+    KeyNotingPanel* panel = AttachFocusedKeyNotingPanel(f);
+
+    WindowInputRouter::RouteKey(f.config, kGermanZ, Input::kKeyActionPress, Input::kModControl);
+    WindowInputRouter::RouteKey(f.config, kGermanZ, Input::kKeyActionRelease, 0);
+    EXPECT_EQ(panel->Keys, (std::vector<std::string>{"down 90", "up 90"}));
+
+    panel->Keys.clear();
+    WindowInputRouter::RouteKey(f.config, kGermanZ, Input::kKeyActionPress, 0);
+    WindowInputRouter::RouteKey(f.config, kGermanZ, Input::kKeyActionRepeat, Input::kModControl);
+    WindowInputRouter::RouteKey(f.config, kGermanZ, Input::kKeyActionRelease, Input::kModControl);
+    EXPECT_EQ(panel->Keys, (std::vector<std::string>{"down 89", "down 89", "up 89"}));
+
+    // Ctrl goes up while the key repeats. The window then loses the focus, and it tells that before the release.
+    panel->Keys.clear();
+    WindowInputRouter::RouteKey(f.config, kGermanZ, Input::kKeyActionPress, Input::kModControl);
+    WindowInputRouter::RouteKey(f.config, kGermanZ, Input::kKeyActionRepeat, 0);
+    WindowInputRouter::RouteFocusChange(f.config, /*focused=*/false);
+    WindowInputRouter::RouteKey(f.config, kGermanZ, Input::kKeyActionRelease, 0);
+    EXPECT_EQ(panel->Keys, (std::vector<std::string>{"down 90", "down 90", "up 90"}));
 }
 
 TEST(WindowInputRoutingTests, ClickAdoptsTheModifierMaskItCarries)
@@ -1885,6 +1981,62 @@ TEST(WindowInputRoutingTests, UnconsumedMousePressReachesBothSinks)
     EXPECT_EQ(runtime.events[0], "b0:1");
 }
 
+// A play surface that is a part of the window: the editor's Game View beside the panels.
+TEST(WindowInputRoutingTests, APressAndAWheelBesideTheSurfaceAreNotTheGames)
+{
+    RouterFixture f;
+    if (!f.Init())
+    {
+        GTEST_SKIP() << "Device init failed";
+    }
+    RecordingSink runtime;
+    bool under = true;
+    WindowInputRouterConfig::PlaySurface surface;
+    surface.gameplaySink = &runtime;
+    surface.isUnderPointer = [&under]() { return under; };
+    f.UsePlaySurface(std::move(surface));
+
+    WindowInputRouter::RouteMouseButton(f.config, /*button=*/0, /*pressed=*/true, /*mods=*/0);
+    WindowInputRouter::RouteScroll(f.config, /*dx=*/0.0f, /*dy=*/-1.0f, /*mods=*/0);
+    EXPECT_EQ(runtime.events, (std::vector<std::string>{"b0:1", "s0:-1"}));
+
+    runtime.events.clear();
+    under = false;
+    WindowInputRouter::RouteScroll(f.config, /*dx=*/0.0f, /*dy=*/-1.0f, /*mods=*/0);
+    WindowInputRouter::RouteMouseButton(f.config, /*button=*/1, /*pressed=*/true, /*mods=*/0);
+    f.input.Update(0.016f);
+    EXPECT_TRUE(f.input.IsMouseButtonDown(1)) << "the press stays the editor's";
+    // The button that went down over the surface comes up beside it.
+    WindowInputRouter::RouteMouseButton(f.config, /*button=*/0, /*pressed=*/false, /*mods=*/0);
+    EXPECT_EQ(runtime.events, std::vector<std::string>{"b0:0"});
+}
+
+// A press that closes a panel brings the surface under the pointer. It was a press on the panel all the same.
+TEST(WindowInputRoutingTests, APressAsksForTheSurfaceBeforeChromeActs)
+{
+    RouterFixture f;
+    if (!f.Init())
+    {
+        GTEST_SKIP() << "Device init failed";
+    }
+    Button* btn = AttachHoveredButton(f, "router_press_before_chrome.css");
+    ASSERT_NE(btn, nullptr);
+    // Beside the button, where the panel hears the press and no control takes it.
+    f.ui->OnMouseMove(btn->GetLayoutX() + 150.0f, btn->GetLayoutY() + 5.0f);
+    f.ui->Update(0.0f, /*interactive=*/true);
+    RecordingSink runtime;
+    bool under = false;
+    btn->GetParent()->RegisterEventHandler(kEventMouseDown, [&under](UIEvent&) { under = true; });
+    WindowInputRouterConfig::PlaySurface surface;
+    surface.gameplaySink = &runtime;
+    surface.isUnderPointer = [&under]() { return under; };
+    f.UsePlaySurface(std::move(surface));
+
+    WindowInputRouter::RouteMouseButton(f.config, /*button=*/0, /*pressed=*/true, /*mods=*/0);
+    ASSERT_TRUE(under) << "the panel never heard the press";
+    EXPECT_TRUE(runtime.events.empty());
+}
+
 TEST(WindowInputRoutingTests, RawButtonStateHookSeesConsumedPressesToo)
 {
     RouterFixture f;
@@ -3454,6 +3606,8 @@ TEST(WindowInputRoutingTests, ALockedPointerReachesOnlyTheGameplaySink)
     WindowInputRouterConfig::PlaySurface surface;
     surface.gameplaySink = &game;
     surface.pointerLocked = true;
+    // The editor's own pointer stays where the lock began, for example on the Play button.
+    surface.isUnderPointer = [] { return false; };
     f.UsePlaySurface(surface);
     // The host's own wheel hook is a stage like any other: a locked wheel skips it.
     int hostWheelTicks = 0;
@@ -3562,4 +3716,41 @@ TEST(WindowInputRoutingTests, ALockedMoveReachesGameplayInWindowClientUnits)
     runtime.Update(0.016f);
 
     EXPECT_EQ(runtime.GetMouseDelta(), Mathematics::Vector2(120.0f, -10.0f));
+}
+
+// The host's hooks run its shortcuts and commands under the UI fault guard. A hook that throws consumes its
+// event, so no later stage acts on it, and the next event is routed as usual.
+TEST(WindowInputRoutingTests, AHostHookThatThrowsConsumesItsEventAndTheNextIsRouted)
+{
+    RouterFixture f;
+    if (!f.Init())
+    {
+        GTEST_SKIP() << "Device init failed";
+    }
+    bool throwOnKey = true;
+    f.config.onKeyPre = [&throwOnKey](int, int, int) -> bool
+    {
+        if (throwOnKey)
+        {
+            throwOnKey = false;
+            throw std::runtime_error("shortcut");
+        }
+        return false;
+    };
+    f.config.onScrollPre = [](float, float) -> bool { throw std::runtime_error("wheel hook"); };
+    f.config.onMouseButtonPost = [](int, bool) { throw std::runtime_error("button hook"); };
+    const std::uint64_t faultsBefore = UI::Detail::HandlerFaultCount();
+
+    ASSERT_NO_THROW(WindowInputRouter::RouteKey(f.config, Input::kKeyCode_A, Input::kKeyActionPress, 0));
+    f.input.Update(0.016f);
+    EXPECT_FALSE(f.input.IsKeyDown(Input::kKeyCode_A)) << "the failed hook consumed the press";
+    WindowInputRouter::RouteKey(f.config, Input::kKeyCode_A, Input::kKeyActionRelease, 0);
+    WindowInputRouter::RouteKey(f.config, Input::kKeyCode_A, Input::kKeyActionPress, 0);
+    f.input.Update(0.016f);
+    EXPECT_TRUE(f.input.IsKeyDown(Input::kKeyCode_A)) << "the next press is routed";
+
+    ASSERT_NO_THROW(WindowInputRouter::RouteScroll(f.config, 0.0f, 1.0f, 0));
+    ASSERT_NO_THROW(WindowInputRouter::RouteMouseButton(f.config, 0, true, 0));
+    ASSERT_NO_THROW(WindowInputRouter::RouteMouseButton(f.config, 0, false, 0));
+    EXPECT_EQ(UI::Detail::HandlerFaultCount() - faultsBefore, 4u) << "the key, the wheel and both button edges";
 }

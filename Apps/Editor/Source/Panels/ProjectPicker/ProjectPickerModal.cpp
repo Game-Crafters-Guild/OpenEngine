@@ -1,6 +1,7 @@
 #include "Panels/ProjectPicker/ProjectPickerModal.h"
 #include "Panels/ProjectPicker/ProjectCard.h"
 #include "Platform/Capabilities.h"
+#include "Platform/Environment.h"
 #include "AssetCore/AssetTypes.h"
 #include "Assets/AssetManager.h"
 #include "UI/ControlLayoutLoader.h"
@@ -23,10 +24,12 @@
 #include "Editor/Settings/SettingsStore.h"
 #include "Editor/EditorPaths.h"
 #include "Projects/NewProjectLocation.h"
+#include "Projects/ProjectListText.h"
 #include "UI/Interaction/ContextMenuManipulator.h"
 #include "Core/Engine.h"
 #include "Input/KeyCodes.h"
 #include "Types/Color.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 #include <algorithm>
 #include <array>
@@ -39,7 +42,7 @@
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <system_error>
-#include <cstdlib>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -84,7 +87,7 @@ constexpr const char* kImportViewLayoutAssetPath = "UI/controls/ProjectPicker/Pr
 constexpr const char* kNewProjectActionsLayoutAssetPath =
     "UI/controls/ProjectPicker/ProjectPickerNewProjectActions.uxml";
 constexpr const char* kImportActionsLayoutAssetPath = "UI/controls/ProjectPicker/ProjectPickerImportActions.uxml";
-constexpr std::array<std::string_view, 21> kImportViewRequiredIds = {
+constexpr std::array<std::string_view, 23> kImportViewRequiredIds = {
     "import-project-view",
     "import-header",
     "import-title",
@@ -96,6 +99,8 @@ constexpr std::array<std::string_view, 21> kImportViewRequiredIds = {
     "import-folder-drop",
     "import-folder-browse",
     "import-reference-option",
+    "import-reference-label",
+    "import-copy-option",
     "import-archive-panel",
     "import-archive-drop",
     "import-archive-browse",
@@ -178,6 +183,16 @@ constexpr float kNativeWebViewSuppressionAfterHideSeconds = 0.11f;
 constexpr int kProjectPickerModalWindowZIndex = 10001;
 constexpr int kProjectPickerSearchClearZIndex = kProjectPickerModalWindowZIndex + 2;
 constexpr int kProjectPickerScrollbarZIndex = kProjectPickerModalWindowZIndex + 4;
+
+// Shows `text` in an error label; an empty text hides the label.
+void SetErrorText(Label* label, const std::string& text)
+{
+    if (!label)
+        return;
+    label->SetText(text);
+    label->Style().Set(Style::Display, text.empty() ? DisplayMode::None : DisplayMode::Block);
+    label->MarkDirty(UIElement::LayoutDirty | UIElement::VisualDirty);
+}
 
 // Lane between the card grid and the window edge: the bar is a layout sibling
 // of the clip viewport, so both gaps have to be margins on the bar itself
@@ -347,20 +362,6 @@ static std::string TrimProjectText(std::string value)
     return value;
 }
 
-static std::string SanitizeProjectName(std::string value)
-{
-    value = TrimProjectText(std::move(value));
-    for (char& c : value)
-    {
-        const unsigned char uc = static_cast<unsigned char>(c);
-        if (!std::isalnum(uc) && c != '_' && c != '-' && c != ' ')
-            c = '_';
-    }
-    if (value.empty() || value == "." || value == "..")
-        value = "Untitled Project";
-    return value;
-}
-
 static std::string FormatLastOpenedDate(int64_t unixSeconds)
 {
     const std::time_t timestamp = static_cast<std::time_t>(unixSeconds);
@@ -516,19 +517,6 @@ static std::string FormatStars(int64_t stars)
     return out.str();
 }
 
-// Display name from the project's settings; the folder name is the fallback.
-static std::string ReadProjectDisplayName(const std::filesystem::path& projectRoot)
-{
-    Editor::SettingsStore settings = Editor::OpenProjectSettings(projectRoot);
-    std::string err;
-    (void)settings.Load(&err);
-    std::string displayName;
-    if (settings.TryGetString("project.displayName", displayName) && !displayName.empty())
-        return displayName;
-    return projectRoot.filename().empty() ? projectRoot.string()
-                                          : projectRoot.filename().string();
-}
-
 static std::string FindProjectSceneThumbnail(const std::filesystem::path& projectRoot)
 {
     const std::filesystem::path thumbnailRoot = projectRoot / ".Editor" / "Thumbnails";
@@ -539,14 +527,14 @@ static std::string FindProjectSceneThumbnail(const std::filesystem::path& projec
     // A user-assigned cover always wins over generated scene thumbnails.
     const std::filesystem::path cover = thumbnailRoot / "cover.png";
     if (std::filesystem::exists(cover, ec))
-        return cover.generic_string();
+        return PathToUtf8(cover);
 
     // Fixed-name card thumbnail written by SceneThumbnailCapture on every scene
     // load/save. A single exists() (no directory walk), so it is web-safe and is
     // the newest capture — preferred over walking for a per-scene scenethumb.
     const std::filesystem::path card = thumbnailRoot / "card.png";
     if (std::filesystem::exists(card, ec))
-        return card.generic_string();
+        return PathToUtf8(card);
 
     // This runs from a UI callback (RefreshRecentProjectsList, including right
     // after a delete). Where the platform cannot walk a tree from that thread
@@ -559,7 +547,7 @@ static std::string FindProjectSceneThumbnail(const std::filesystem::path& projec
     {
         if (!it->is_regular_file(ec))
             continue;
-        const std::string fileName = it->path().filename().string();
+        const std::string fileName = PathToUtf8(it->path().filename());
         if (fileName.rfind("scenethumb_", 0) != 0 || it->path().extension() != ".png")
             continue;
         const auto modified = it->last_write_time(ec);
@@ -569,7 +557,7 @@ static std::string FindProjectSceneThumbnail(const std::filesystem::path& projec
             newestPath = it->path();
         }
     }
-    return newestPath.empty() ? std::string{} : newestPath.generic_string();
+    return newestPath.empty() ? std::string{} : PathToUtf8(newestPath);
 }
 
 } // namespace
@@ -586,6 +574,9 @@ ProjectPickerModal::ProjectPickerModal()
     // Geometry and the closed resting state come from .project-picker-modal;
     // Hide() installs the overrides that Show() later animates.
     Hide();
+
+    // A save writes the whole list back, so it starts from the list of the repaired file.
+    m_RepairedSubscription = Editor::SubscribePreferencesRepaired([this] { m_RecentsLoaded = false; });
 }
 
 void ProjectPickerModal::OnOwnerManagerChanged(UIManager* owner)
@@ -873,7 +864,7 @@ void ProjectPickerModal::BuildTree()
     // The location field stays editable everywhere; the Browse button
     // shows only where a folder picker exists (see SupportsFolderPicker).
     auto* locationBrowse = dynamic_cast<Button*>(newProjectView->FindById("new-project-location-browse"_sid));
-    if (Platform::SupportsFolderPicker())
+    if (Platform::SupportsFolderPicker(Platform::FolderPurpose::Location))
         locationBrowse->SetOnClick([this](UIEvent&) { OnNewProjectBrowseClicked(); });
     else
         locationBrowse->Style().Set(Style::Display, DisplayMode::None);
@@ -909,7 +900,7 @@ void ProjectPickerModal::BuildTree()
     auto* folderDrop = dynamic_cast<Button*>(importProjectView->FindById("import-folder-drop"_sid));
     UIElement* folderBrowseButton = importProjectView->FindById("import-folder-browse"_sid);
     UIElement* referenceOption = importProjectView->FindById("import-reference-option"_sid);
-    if (Platform::SupportsFolderPicker())
+    if (Platform::SupportsFolderPicker(Platform::FolderPurpose::Contents))
     {
         // The whole dropzone and its Browse button both open the picker. Button::OnEvent
         // stops the press, so a click on Browse does not also run the dropzone's handler.
@@ -925,6 +916,13 @@ void ProjectPickerModal::BuildTree()
         folderBrowseButton->Style().Set(Style::Display, DisplayMode::None);
         referenceOption->RemoveClass("selected");
         referenceOption->AddClass("disabled");
+    }
+    if (Platform::ProjectStorageIsSandboxed())
+    {
+        // SelectFolder imports a copy there.
+        dynamic_cast<Label*>(importProjectView->FindById("import-reference-label"_sid))
+            ->SetText("Copy into this browser - the folder on the disk stays as it is");
+        importProjectView->FindById("import-copy-option"_sid)->Style().Set(Style::Display, DisplayMode::None);
     }
 
     m_ImportArchiveView = importProjectView->FindById("import-archive-panel"_sid);
@@ -945,15 +943,19 @@ void ProjectPickerModal::BuildTree()
     m_ImportDestinationRow = importProjectView->FindById("import-destination-row"_sid);
     m_ImportDestinationField =
         dynamic_cast<TextField*>(importProjectView->FindById("import-destination-field"_sid));
-    importProjectView->FindById("import-destination-browse"_sid)
-        ->RegisterEventHandler(kEventButtonClick, [this](UIEvent&) {
-            const std::filesystem::path selected = Platform::SelectFolder(ResolveHomePath());
+    UIElement* destinationBrowse = importProjectView->FindById("import-destination-browse"_sid);
+    if (Platform::SupportsFolderPicker(Platform::FolderPurpose::Location))
+        destinationBrowse->RegisterEventHandler(kEventButtonClick, [this](UIEvent&) {
+            const std::filesystem::path selected =
+                Platform::SelectFolder(Platform::FolderPurpose::Location, ResolveHomePath());
             if (!selected.empty() && m_ImportDestinationField)
             {
-                m_ImportDestinationField->SetValue(NormalizePath(selected).generic_string());
+                m_ImportDestinationField->SetValue(PathToUtf8(NormalizePath(selected)));
                 MarkDirty(UIElement::LayoutDirty | UIElement::VisualDirty);
             }
         });
+    else
+        destinationBrowse->Style().Set(Style::Display, DisplayMode::None);
     m_ImportErrorLabel = dynamic_cast<Label*>(importProjectView->FindById("import-error"_sid));
 
     m_NewProjectActions = newProjectActions.get();
@@ -994,7 +996,7 @@ void ProjectPickerModal::BuildTree()
 
     ApplyModalButtonStyle(*browseButton, ModalButtonRole::Primary);
     ApplyCompactModalButtonLayout(*browseButton, "project-picker-button-w140");
-    if (Platform::SupportsFolderPicker())
+    if (Platform::SupportsFolderPicker(Platform::FolderPurpose::Contents))
         browseButton->RegisterEventHandler(kEventButtonClick, [this](UIEvent&) { OnBrowseClicked(); });
     else
         browseButton->Style().Set(Style::Display, DisplayMode::None);
@@ -1205,23 +1207,19 @@ std::filesystem::path ProjectPickerModal::ResolveHomePath() const
     const std::filesystem::path library = FileSystem::ProjectLibraryRoot();
     if (!library.empty())
         return library;
-    const char* home = std::getenv("HOME");
+    std::optional<std::filesystem::path> home = Platform::EnvironmentPath("HOME");
 #if defined(_WIN32)
-    if (!home || !home[0])
-        home = std::getenv("USERPROFILE");
-    if ((!home || !home[0]))
+    if (!home)
+        home = Platform::EnvironmentPath("USERPROFILE");
+    if (!home)
     {
-        const char* drive = std::getenv("HOMEDRIVE");
-        const char* path = std::getenv("HOMEPATH");
+        const std::optional<std::filesystem::path> drive = Platform::EnvironmentPath("HOMEDRIVE");
+        const std::optional<std::filesystem::path> path = Platform::EnvironmentPath("HOMEPATH");
         if (drive && path)
-        {
-            return std::filesystem::path(std::string(drive) + std::string(path));
-        }
+            return std::filesystem::path(drive->native() + path->native());
     }
 #endif
-    if (home && home[0])
-        return std::filesystem::path(home);
-    return {};
+    return home.value_or(std::filesystem::path());
 }
 
 std::filesystem::path ProjectPickerModal::NormalizePath(const std::filesystem::path& path) const
@@ -1244,7 +1242,7 @@ std::filesystem::path ProjectPickerModal::NormalizePath(const std::filesystem::p
 
 std::string ProjectPickerModal::NormalizePathKey(const std::filesystem::path& path) const
 {
-    std::string key = NormalizePath(path).string();
+    std::string key = PathToNativeUtf8(NormalizePath(path));
 #if defined(_WIN32)
     key = ToLowerAscii(key);
 #endif
@@ -1444,7 +1442,7 @@ void ProjectPickerModal::ShowLoading()
         const std::filesystem::path& pathForName = !m_PendingPath.empty() ? m_PendingPath : m_SelectedPath;
         if (!pathForName.empty())
         {
-            std::string folderName = pathForName.filename().string();
+            std::string folderName = PathToUtf8(pathForName.filename());
             if (!folderName.empty())
                 loadingText = "Loading " + folderName;
         }
@@ -1559,14 +1557,7 @@ void ProjectPickerModal::Update()
             // After HideLoading: the restored view's Update*Mode clears its
             // error label, so surface the failure last, on whichever flow
             // started the acquisition.
-            Label* errorLabel =
-                m_ShowingImportProject ? m_ImportErrorLabel : m_NewProjectErrorLabel;
-            if (errorLabel)
-            {
-                errorLabel->SetText(acquireStatus.Error);
-                errorLabel->Style().Set(Style::Display, DisplayMode::Block);
-                errorLabel->MarkDirty(UIElement::LayoutDirty | UIElement::VisualDirty);
-            }
+            SetErrorText(m_ShowingImportProject ? m_ImportErrorLabel : m_NewProjectErrorLabel, acquireStatus.Error);
         }
     }
 
@@ -1843,12 +1834,7 @@ void ProjectPickerModal::UpdateNewProjectTabView()
     UpdateCommunityStatusView();
     UpdateCreateProjectEnabled();
 
-    if (m_NewProjectErrorLabel)
-    {
-        m_NewProjectErrorLabel->SetText("");
-        m_NewProjectErrorLabel->Style().Set(Style::Display, DisplayMode::None);
-        m_NewProjectErrorLabel->MarkDirty(UIElement::LayoutDirty | UIElement::VisualDirty);
-    }
+    SetErrorText(m_NewProjectErrorLabel, "");
     MarkDirty(UIElement::LayoutDirty | UIElement::VisualDirty);
 }
 
@@ -1899,12 +1885,7 @@ void ProjectPickerModal::UpdateImportProjectMode()
             m_ImportGitRequirement->RemoveClass("hidden");
         m_ImportGitRequirement->MarkDirty(UIElement::StyleDirty | UIElement::LayoutDirty | UIElement::VisualDirty);
     }
-    if (m_ImportErrorLabel)
-    {
-        m_ImportErrorLabel->SetText("");
-        m_ImportErrorLabel->Style().Set(Style::Display, DisplayMode::None);
-        m_ImportErrorLabel->MarkDirty(UIElement::LayoutDirty | UIElement::VisualDirty);
-    }
+    SetErrorText(m_ImportErrorLabel, "");
     UpdateImportProjectEnabled();
     MarkDirty(UIElement::LayoutDirty | UIElement::VisualDirty);
 }
@@ -1925,12 +1906,7 @@ void ProjectPickerModal::ShowLibraryView()
     SetRecentProjectsVisible(true, false);
     UpdateLayoutForRecentProjects();
 
-    if (m_NewProjectErrorLabel)
-    {
-        m_NewProjectErrorLabel->SetText("");
-        m_NewProjectErrorLabel->Style().Set(Style::Display, DisplayMode::None);
-        m_NewProjectErrorLabel->MarkDirty(UIElement::LayoutDirty | UIElement::VisualDirty);
-    }
+    SetErrorText(m_NewProjectErrorLabel, "");
     MarkDirty(UIElement::LayoutDirty | UIElement::VisualDirty);
 }
 
@@ -1962,7 +1938,7 @@ void ProjectPickerModal::ShowNewProjectView()
 
         if (m_NewProjectLocationField)
             m_NewProjectLocationField->SetValue(
-                Editor::LoadNewProjectLocation(ResolveHomePath()).generic_string());
+                PathToUtf8(Editor::LoadNewProjectLocation(ResolveHomePath())));
     }
 
     UpdateNewProjectTabView();
@@ -1982,7 +1958,7 @@ void ProjectPickerModal::ShowImportProjectView()
     if (m_ImportDestinationField && TrimProjectText(m_ImportDestinationField->GetValue()).empty())
     {
         m_ImportDestinationField->SetValue(
-            Editor::LoadNewProjectLocation(ResolveHomePath()).generic_string());
+            PathToUtf8(Editor::LoadNewProjectLocation(ResolveHomePath())));
     }
     if (m_StackedScrim)
         m_StackedScrim->Style().Set(Style::Display, DisplayMode::Flex);
@@ -2006,8 +1982,6 @@ void ProjectPickerModal::OnNewProjectClicked()
 
 void ProjectPickerModal::OnNewProjectBrowseClicked()
 {
-    if (!Platform::SupportsFolderPicker())
-        return;
     std::filesystem::path initialPath;
     if (m_NewProjectLocationField)
     {
@@ -2023,24 +1997,17 @@ void ProjectPickerModal::OnNewProjectBrowseClicked()
     if (initialPath.empty())
         initialPath = ResolveHomePath();
 
-    const std::filesystem::path selected = Platform::SelectFolder(initialPath);
+    const std::filesystem::path selected = Platform::SelectFolder(Platform::FolderPurpose::Location, initialPath);
     if (!selected.empty() && m_NewProjectLocationField)
     {
-        m_NewProjectLocationField->SetValue(NormalizePath(selected).generic_string());
+        m_NewProjectLocationField->SetValue(PathToUtf8(NormalizePath(selected)));
         MarkDirty(UIElement::LayoutDirty | UIElement::VisualDirty);
     }
 }
 
 void ProjectPickerModal::OnCreateProjectClicked()
 {
-    auto setError = [this](const std::string& message) {
-        if (m_NewProjectErrorLabel)
-        {
-            m_NewProjectErrorLabel->SetText(message);
-            m_NewProjectErrorLabel->Style().Set(Style::Display, DisplayMode::Block);
-            m_NewProjectErrorLabel->MarkDirty(UIElement::LayoutDirty | UIElement::VisualDirty);
-        }
-    };
+    auto setError = [this](const std::string& message) { SetErrorText(m_NewProjectErrorLabel, message); };
 
     if (m_AcquireInFlight)
         return;
@@ -2073,13 +2040,13 @@ void ProjectPickerModal::OnCreateProjectClicked()
         entry = &m_TemplateCatalog.Entries[m_SelectedTemplate];
     }
 
-    const std::string projectName = SanitizeProjectName(
-        m_NewProjectNameField ? m_NewProjectNameField->GetValue() : std::string{});
+    const std::string projectName =
+        m_NewProjectNameField ? TrimProjectText(m_NewProjectNameField->GetValue()) : std::string{};
     const std::string locationText = m_NewProjectLocationField
         ? TrimProjectText(m_NewProjectLocationField->GetValue())
         : std::string{};
     const std::filesystem::path parent = NormalizePath(
-        locationText.empty() ? ResolveHomePath() : std::filesystem::path(locationText));
+        locationText.empty() ? ResolveHomePath() : PathFromUtf8IfValid(locationText).value_or(std::filesystem::path()));
     if (parent.empty())
     {
         setError("Choose a valid location for the project.");
@@ -2093,7 +2060,13 @@ void ProjectPickerModal::OnCreateProjectClicked()
         return;
     }
 
-    const std::filesystem::path projectPath = (parent / projectName).lexically_normal();
+    std::string nameProblem;
+    const std::filesystem::path projectPath = Editor::NewProjectFolder(parent, projectName, nameProblem);
+    if (projectPath.empty())
+    {
+        setError(nameProblem);
+        return;
+    }
     if (IsDefaultProjectPath(projectPath))
     {
         setError("The default project folder cannot be used for a new project.");
@@ -2108,7 +2081,7 @@ void ProjectPickerModal::OnCreateProjectClicked()
     if (m_NewProjectNameField)
         m_NewProjectNameField->SetValue(projectName);
     if (m_NewProjectLocationField)
-        m_NewProjectLocationField->SetValue(parent.generic_string());
+        m_NewProjectLocationField->SetValue(PathToUtf8(parent));
 
     // Both tabs materialize through the acquisition worker (template payload
     // copy or git clone); Update() polls it and opens the project on success.
@@ -2141,7 +2114,7 @@ void ProjectPickerModal::OnImportArchiveBrowseClicked()
     m_ImportArchivePath = selected;
     if (m_ImportArchiveDrop)
     {
-        m_ImportArchiveDrop->SetText(selected.filename().string());
+        m_ImportArchiveDrop->SetText(PathToUtf8(selected.filename()));
         m_ImportArchiveDrop->MarkDirty(UIElement::LayoutDirty | UIElement::VisualDirty);
     }
     UpdateImportProjectEnabled();
@@ -2175,14 +2148,7 @@ void ProjectPickerModal::UpdateImportProjectEnabled()
 
 void ProjectPickerModal::OnImportProjectClicked()
 {
-    auto setError = [this](const std::string& message) {
-        if (m_ImportErrorLabel)
-        {
-            m_ImportErrorLabel->SetText(message);
-            m_ImportErrorLabel->Style().Set(Style::Display, DisplayMode::Block);
-            m_ImportErrorLabel->MarkDirty(UIElement::LayoutDirty | UIElement::VisualDirty);
-        }
-    };
+    auto setError = [this](const std::string& message) { SetErrorText(m_ImportErrorLabel, message); };
 
     if (m_AcquireInFlight || m_ImportSourceMode == ImportSourceMode::Folder)
         return;
@@ -2197,7 +2163,7 @@ void ProjectPickerModal::OnImportProjectClicked()
             setError("Choose a .zip archive first.");
             return;
         }
-        entry.Name = SanitizeProjectName(m_ImportArchivePath.stem().string());
+        entry.Name = Editor::ImportedProjectName(PathToUtf8(m_ImportArchivePath.stem()));
         entry.Source.Type = Editor::ProjectSourceType::Zip;
         localArchive = m_ImportArchivePath;
     }
@@ -2215,7 +2181,7 @@ void ProjectPickerModal::OnImportProjectClicked()
             setError("Cloning requires Git. Install it from git-scm.com.");
             return;
         }
-        entry.Name = SanitizeProjectName(DeriveGitProjectName(url));
+        entry.Name = Editor::ImportedProjectName(DeriveGitProjectName(url));
         entry.Source.Type = Editor::ProjectSourceType::Git;
         entry.Source.Url = url;
     }
@@ -2225,14 +2191,14 @@ void ProjectPickerModal::OnImportProjectClicked()
         ? TrimProjectText(m_ImportDestinationField->GetValue())
         : std::string{};
     const std::filesystem::path parent = NormalizePath(
-        destinationText.empty() ? ResolveHomePath() : std::filesystem::path(destinationText));
+        destinationText.empty() ? ResolveHomePath() : PathFromUtf8IfValid(destinationText).value_or(std::filesystem::path()));
     std::error_code ec;
     if (parent.empty() || !std::filesystem::is_directory(parent, ec))
     {
         setError("Choose an existing folder to create the project in.");
         return;
     }
-    const std::filesystem::path projectPath = (parent / entry.Name).lexically_normal();
+    const std::filesystem::path projectPath = (parent / PathFromUtf8(entry.Name)).lexically_normal();
     if (IsDefaultProjectPath(projectPath))
     {
         setError("The default project folder cannot be used.");
@@ -2265,7 +2231,7 @@ void ProjectPickerModal::OnImportProjectClicked()
 
 void ProjectPickerModal::OnBrowseClicked()
 {
-    if (!Platform::SupportsFolderPicker())
+    if (!Platform::SupportsFolderPicker(Platform::FolderPurpose::Contents))
         return;
     // Determine initial path for folder picker
     std::filesystem::path initialPath;
@@ -2294,7 +2260,7 @@ void ProjectPickerModal::OnBrowseClicked()
         std::string lastBrowsedDir;
         if (prefs.TryGetString("lastBrowsedDirectory", lastBrowsedDir) && !lastBrowsedDir.empty())
         {
-            std::filesystem::path lastDir = std::filesystem::path(lastBrowsedDir);
+            const std::filesystem::path lastDir = PathFromUtf8IfValid(lastBrowsedDir).value_or(std::filesystem::path());
             std::error_code ec;
             if (std::filesystem::exists(lastDir, ec) && std::filesystem::is_directory(lastDir, ec))
             {
@@ -2307,7 +2273,9 @@ void ProjectPickerModal::OnBrowseClicked()
             initialPath = ResolveHomePath();
     }
 
-    std::filesystem::path selected = Platform::SelectFolder(initialPath);
+    std::string failure;
+    std::filesystem::path selected = Platform::SelectFolder(Platform::FolderPurpose::Contents, initialPath, &failure);
+    SetErrorText(m_ImportErrorLabel, failure);
     if (!selected.empty())
     {
         // Normalize the selected path
@@ -2316,7 +2284,7 @@ void ProjectPickerModal::OnBrowseClicked()
         // Prevent selecting the default project
         if (IsDefaultProjectPath(normalizedSelected))
         {
-            Logger::Log::Warning("Cannot select the default project folder. Please choose a different folder.");
+            SetErrorText(m_ImportErrorLabel, "This is the folder of the default project. Choose another folder.");
             return;
         }
         
@@ -2324,7 +2292,7 @@ void ProjectPickerModal::OnBrowseClicked()
         GameEngine::Editor::SettingsStore prefs = GameEngine::Editor::OpenEditorPreferences();
         std::string err;
         (void)prefs.Load(&err);
-        prefs.SetString("lastBrowsedDirectory", normalizedSelected.string());
+        prefs.SetString("lastBrowsedDirectory", PathToUtf8(normalizedSelected));
         (void)prefs.Save(&err);
         
         m_SelectedPath = normalizedSelected;
@@ -2443,7 +2411,7 @@ void ProjectPickerModal::PersistRecentProjects()
     {
         const std::string projectKey = NormalizePathKey(p);
         recentArray.push_back({
-            {"path", p.string()},
+            {"path", PathToUtf8(p)},
             {"lastOpened", m_RecentProjectLastOpened[projectKey]}
         });
     }
@@ -2468,7 +2436,7 @@ void ProjectPickerModal::DeleteRecentProject(const std::filesystem::path& path)
         {
             Logger::Log::Warning(
                 "ProjectPickerModal: refused to delete the open project '{}'",
-                normalized.string());
+                PathToUtf8(normalized));
             return;
         }
     }
@@ -2495,16 +2463,16 @@ void ProjectPickerModal::DeleteRecentProject(const std::filesystem::path& path)
         (library.empty() ? GameEngine::Editor::GetEditorGlobalPaths().projectsRoot : library)
             .lexically_normal();
     const std::filesystem::path rel = normalized.lexically_normal().lexically_relative(ownedRoot);
-    const bool underOwnedRoot = !rel.empty() && rel.begin()->string() != "..";
+    const bool underOwnedRoot = !rel.empty() && *rel.begin() != "..";
     if (!underOwnedRoot)
     {
         Logger::Log::Info("ProjectPickerModal: forgot external project '{}' (files kept)",
-                          normalized.string());
+                          PathToUtf8(normalized));
         return;
     }
 
-    // Off the UI thread: the tree may be large, or live behind a storage proxy
-    // that a synchronous walk from this thread would deadlock on.
+    // Off the UI thread: the tree may be large, or live in a storage where each
+    // entry of a walk costs a round trip to another thread.
     if (!m_TreeRemoval)
         m_TreeRemoval = std::make_unique<FileSystem::TreeRemoval>(EngineCore::GetInstance().GetJobSystem());
     m_TreeRemoval->Remove(normalized);
@@ -2539,7 +2507,8 @@ void ProjectPickerModal::LoadRecentProjects()
 
             if (!storedPath.empty())
             {
-                std::filesystem::path projectPath = std::filesystem::path(storedPath);
+                const std::filesystem::path projectPath =
+                    PathFromUtf8IfValid(storedPath).value_or(std::filesystem::path());
                 // Verify the path still exists
                 std::error_code ec;
                 if (std::filesystem::exists(projectPath, ec) && std::filesystem::is_directory(projectPath, ec))
@@ -2564,7 +2533,8 @@ void ProjectPickerModal::LoadRecentProjects()
     std::string lastProjectPath;
     if (prefs.TryGetString("lastProjectPath", lastProjectPath) && !lastProjectPath.empty())
     {
-        std::filesystem::path projectPath = std::filesystem::path(lastProjectPath);
+        const std::filesystem::path projectPath =
+            PathFromUtf8IfValid(lastProjectPath).value_or(std::filesystem::path());
         std::error_code ec;
         if (std::filesystem::exists(projectPath, ec) && std::filesystem::is_directory(projectPath, ec))
         {
@@ -2602,7 +2572,7 @@ void ProjectPickerModal::LoadRecentProjects()
     size_t found = 0;
     for (const std::filesystem::path& dir : FileSystem::ListDirectories(library))
     {
-        const std::string name = dir.filename().string();
+        const std::string name = PathToUtf8(dir.filename());
         if (name.empty() || name.front() == '.')
             continue;
         ++found;
@@ -2660,11 +2630,20 @@ void ProjectPickerModal::RefreshRecentProjectsList()
         openWorkspaceKey =
             NormalizePathKey(NormalizePath(EngineCore::GetInstance().GetWorkspaceRoot()));
 
+    // In a project library the folder's name is the whole path that the user knows.
+    const bool isLibrary = !FileSystem::ProjectLibraryRoot().empty();
+    std::vector<Editor::ListedProject> listed;
+    listed.reserve(m_RecentProjects.size());
+    for (const std::filesystem::path& path : m_RecentProjects)
+        listed.push_back({Editor::ReadProjectTitle(path),
+                          isLibrary ? PathToUtf8(path.filename()) : PathToNativeUtf8(path)});
+
     size_t projectIndex = 0;
-    for (const auto& projectPath : m_RecentProjects)
+    for (size_t listIndex = 0; listIndex < m_RecentProjects.size(); ++listIndex)
     {
-        const std::string fullPath = projectPath.string();
-        const std::string projectName = ReadProjectDisplayName(projectPath);
+        const std::filesystem::path& projectPath = m_RecentProjects[listIndex];
+        const std::string fullPath = PathToNativeUtf8(projectPath);
+        const std::string& projectName = listed[listIndex].Title;
         const std::string searchable = ToLowerAscii(projectName + " " + fullPath);
         if (!normalizedQuery.empty() && searchable.find(normalizedQuery) == std::string::npos)
             continue;
@@ -2691,10 +2670,10 @@ void ProjectPickerModal::RefreshRecentProjectsList()
             ? FormatEditedTime(openedIt->second)
             : "edited recently";
         const uintmax_t projectSizeBytes = CalculateProjectSizeBytes(projectPath);
-        auto card = std::make_unique<ProjectCard>(
-            projectIndex, projectName,
-            projectSizeBytes > 0 ? lastOpenedText + " · " + FormatProjectSize(projectSizeBytes) : lastOpenedText,
-            savedThumbnail);
+        const std::string facts =
+            projectSizeBytes > 0 ? lastOpenedText + " · " + FormatProjectSize(projectSizeBytes) : lastOpenedText;
+        auto card = std::make_unique<ProjectCard>(projectIndex, projectName,
+                                                  Editor::ProjectCardMeta(listed, listIndex, facts), savedThumbnail);
         std::filesystem::path pathToOpen = projectPath;
         card->RegisterEventHandler(kEventButtonClick, [this, pathToOpen](UIEvent&) { OnRecentProjectClicked(pathToOpen); });
 
@@ -2705,7 +2684,7 @@ void ProjectPickerModal::RefreshRecentProjectsList()
         {
             card->AddManipulator(ContextMenuManipulator::Create(
                 std::vector<ContextMenuManipulator::Item>{
-                    {.Path = "Delete project/Confirm delete",
+                    {.Path = Editor::DeleteProjectItemPath(pathToOpen),
                      .OnActivate = [this, pathToOpen]() { DeleteRecentProject(pathToOpen); }}}));
         }
 

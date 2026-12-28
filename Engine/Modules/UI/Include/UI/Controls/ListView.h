@@ -136,28 +136,19 @@ class ListView : public UIElement
     int GetItemCount() const;
     int GetSelectedIndex() const;
     void SetSelectedIndex(int index, bool scrollIntoView = true);
-    // Keyboard-aware selection helper used by editor panels to implement arrow-key
-    // navigation. When extendRange is true, selection is expanded/collapsed as a
-    // contiguous range using the current Shift anchor (matching Shift+click UX).
+    // Selects a row as a key does. With extendRange, the selection becomes the range from the Shift anchor to the row,
+    // as Shift+click does. The list handles the arrow keys itself.
     void SetSelectedIndexKeyboard(int index, bool extendRange, bool scrollIntoView = true);
     // Fires the item-activated callback for the currently selected item (if any).
     // Used by editor panels to implement Enter-key activation that mirrors double-click.
     void ActivateSelected()
     {
-        if (!m_OnItemActivated)
-            return;
-        // A full provider refresh (e.g. a column resize) clears m_SelectedId but leaves the
-        // selection model intact. Recover the id via GetSelectedIndex(), which validates the
-        // selection anchor against the provider — so Enter-to-activate survives a refresh and
-        // never dispatches a stale id.
-        ListId id = m_SelectedId;
-        if (id == 0 && m_Provider)
-        {
-            const int index = GetSelectedIndex();
-            if (index >= 0)
-                id = m_Provider->GetItemId(index);
-        }
-        if (id != 0)
+        // A provider refresh (e.g. a column resize) clears m_SelectedId and leaves the selection model intact, so the
+        // model decides.
+        const ListId id = m_Selection && m_Provider
+                              ? UI::Interaction::FindItemToOpen(*m_Provider, *m_Selection, m_SelectedId)
+                              : m_SelectedId;
+        if (m_OnItemActivated && id != 0)
             m_OnItemActivated(id);
     }
 
@@ -290,7 +281,6 @@ class ListView : public UIElement
     std::function<void(float)> m_OnItemResizeGesture;
     bool m_PickerActivation = false;
     int m_SelectedIndex = -1;
-    int m_ShiftAnchorIndex = -1; // cached index for Shift-range selection
 
     std::chrono::steady_clock::time_point m_LastClickTime{};
     ListId m_LastClickedId = 0;

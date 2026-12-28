@@ -795,7 +795,7 @@ namespace GameEngine.SourceGenerators
                 }
                 namesTaken.Add(model.Name, model.MetadataName);
                 filesTaken.Add(file, model.MetadataName);
-                spc.AddSource(file + ".g.cs", Emit(model, file));
+                spc.AddSource(EntitySystemGenerator.HintName(file), Emit(model, file));
             }
         }
 

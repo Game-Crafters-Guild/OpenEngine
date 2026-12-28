@@ -2,9 +2,11 @@
 
 #include "FileSystem/FileSystem.h"
 #include "FileSystem/NoFileIoScope.h"
+#include "FailedSave.h"
 #include "SharedFileReadInternal.h"
 
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 
@@ -52,6 +54,20 @@ FileIdentity IdentityOf(const struct stat& status)
     identity.Valid = true;
     return identity;
 }
+
+// The write time as std::filesystem::last_write_time gives it: its clock can have another epoch than the system clock.
+std::filesystem::file_time_type WriteTimeOf(const struct stat& status)
+{
+#ifdef __APPLE__
+    const timespec& written = status.st_mtimespec;
+#else
+    const timespec& written = status.st_mtim;
+#endif
+    const std::chrono::sys_time<std::chrono::nanoseconds> writtenAt{std::chrono::seconds(written.tv_sec) +
+                                                                    std::chrono::nanoseconds(written.tv_nsec)};
+    return std::chrono::time_point_cast<std::filesystem::file_time_type::duration>(
+        std::chrono::file_clock::from_sys(writtenAt));
+}
 #endif
 
 } // namespace
@@ -80,7 +96,7 @@ FileIdentity ReadFileIdentity(const std::filesystem::path& path)
     return IdentityOf(info);
 #else
     struct stat st;
-    if (stat(path.string().c_str(), &st) != 0)
+    if (stat(path.c_str(), &st) != 0)
         return {};
     return IdentityOf(st);
 #endif
@@ -121,19 +137,9 @@ std::optional<FileSystem::FileFacts> FileFactsOf(const struct stat& status)
 {
     if (!S_ISREG(status.st_mode))
         return std::nullopt;
-#ifdef __APPLE__
-    const timespec& written = status.st_mtimespec;
-#else
-    const timespec& written = status.st_mtim;
-#endif
-    // The ticks of std::filesystem::last_write_time: its clock can have another epoch than the system clock.
-    const std::chrono::sys_time<std::chrono::nanoseconds> writtenAt{std::chrono::seconds(written.tv_sec) +
-                                                                    std::chrono::nanoseconds(written.tv_nsec)};
-    const auto writeTime = std::chrono::time_point_cast<std::filesystem::file_time_type::duration>(
-        std::chrono::file_clock::from_sys(writtenAt));
     FileSystem::FileFacts facts;
     facts.Size = static_cast<int64_t>(status.st_size);
-    facts.WriteTime = static_cast<int64_t>(writeTime.time_since_epoch().count());
+    facts.WriteTime = static_cast<int64_t>(WriteTimeOf(status).time_since_epoch().count());
     facts.Id = IdentityOf(status).ToString();
     return facts;
 }
@@ -164,10 +170,85 @@ std::optional<FileFacts> ReadFileFacts(const std::filesystem::path& path)
     return FileFactsOf(info);
 #else
     struct stat status{};
-    if (::stat(path.c_str(), &status) != 0)
+#ifdef __EMSCRIPTEN__
+    const int failed = StatWholeFile(path, status);
+#else
+    const int failed = ::stat(path.c_str(), &status);
+#endif
+    if (failed != 0)
         return std::nullopt;
     return FileFactsOf(status);
 #endif
 }
+
+namespace
+{
+// The identity of the item at `path`; a link gives its own, not the one of its target. Invalid when no item opens, and
+// when the file system has no index for the item: it gives 0 or FILE_INVALID_FILE_ID (all ones) for every one then.
+FileIdentity IdentityOfEntry(const std::filesystem::path& path)
+{
+    const auto withIndex = [](FileIdentity identity)
+    {
+        identity.Valid = identity.Index != 0 && identity.Index != ~uint64{0};
+        return identity;
+    };
+#ifdef _WIN32
+    std::filesystem::path extendedPath;
+    const HANDLE handle = CreateFileW(SystemPathOf(path, extendedPath).c_str(), FILE_READ_ATTRIBUTES,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE)
+        return {};
+    BY_HANDLE_FILE_INFORMATION info{};
+    const bool read = GetFileInformationByHandle(handle, &info) != 0;
+    CloseHandle(handle);
+    return read ? withIndex(IdentityOf(info)) : FileIdentity{};
+#else
+    struct stat status{};
+    return ::lstat(path.c_str(), &status) == 0 ? withIndex(IdentityOf(status)) : FileIdentity{};
+#endif
+}
+} // namespace
+
+bool IsSameItem(const std::filesystem::path& first, const std::filesystem::path& second)
+{
+    assert(!NoFileIoScope::IsOn() && "IsSameItem reads the disk inside a NoFileIoScope mark");
+#ifdef _WIN32
+    std::filesystem::path extendedFirst;
+    std::filesystem::path extendedSecond;
+    std::error_code error;
+    return std::filesystem::equivalent(SystemPathOf(first, extendedFirst), SystemPathOf(second, extendedSecond), error);
+#else
+    // Not std::filesystem::equivalent: on macOS it is noexcept and allocates, so without memory it ends the program.
+    const FileIdentity item = ReadFileIdentity(first);
+    return item.Valid && item == ReadFileIdentity(second);
+#endif
+}
+
+bool RenameWouldReplace(const std::filesystem::path& from, const std::filesystem::path& to)
+{
+    assert(!NoFileIoScope::IsOn() && "RenameWouldReplace reads the disk inside a NoFileIoScope mark");
+    if (from == to || !IsNameTaken(to))
+        return false;
+    const FileIdentity item = IdentityOfEntry(from);
+    return !item.Valid || item != IdentityOfEntry(to);
+}
+
+#ifndef _WIN32
+std::optional<std::filesystem::file_time_type> ReadRegularFileWriteTime(const char* path, std::error_code& error)
+{
+    assert(!NoFileIoScope::IsOn() && "ReadRegularFileWriteTime reads a file's facts inside a NoFileIoScope mark");
+    error.clear();
+    struct stat status{};
+    if (::stat(path, &status) != 0)
+    {
+        error.assign(errno, std::generic_category());
+        return std::nullopt;
+    }
+    if (!S_ISREG(status.st_mode))
+        return std::nullopt;
+    return WriteTimeOf(status);
+}
+#endif
 
 } // namespace GameEngine::FileSystem

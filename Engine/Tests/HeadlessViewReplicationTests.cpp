@@ -40,9 +40,7 @@
 // compares against whatever the chain handed the transport, so a filtering pass
 // sneaking in between S2 and S4 leaves (2) green and only (3) can see it. Its
 // red arm TODAY is therefore a LOCAL FIXTURE MUTATION — a bilinear resample
-// declared between the finalize and the transport — not a production one, and
-// per landing 0's bar that red run is required before this pin is accepted
-// green. It was run; the commit message records what moved.
+// declared between the finalize and the transport — not a production one.
 //
 // ── NO GOLDEN, AND NO EXPECTATION READ FROM THE TABLE UNDER TEST ────────────
 // Every expectation is either same-frame relational (a block against the same

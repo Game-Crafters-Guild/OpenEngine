@@ -177,7 +177,7 @@ void ToggleBase::OnEvent(UIEvent& e)
     if (e.Id == kEventKeyDown)
     {
         // Keyboard activation when the control is focused.
-        if (e.Key == Input::kKeyCode_Space || e.Key == Input::kKeyCode_Enter)
+        if (Input::IsActivationKey(e.Key))
         {
             SetChecked(!IsChecked());
             e.Stop();

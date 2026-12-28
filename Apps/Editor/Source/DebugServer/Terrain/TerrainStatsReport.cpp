@@ -65,8 +65,6 @@ const char* WaterPlaneSourceName(CBTTerrainECS::CBTWaterPlaneSource source)
 {
     switch (source)
     {
-    case CBTTerrainECS::CBTWaterPlaneSource::SwitchedOff:
-        return "off";
     case CBTTerrainECS::CBTWaterPlaneSource::NoWater:
         return "none";
     case CBTTerrainECS::CBTWaterPlaneSource::Ocean:

@@ -12,7 +12,7 @@ namespace GameEngine::Engine::Renderer
 // folded to scene-linear by the reference-white anchor of 203 nits.
 //
 // This returns the map-less term (colour * nits / 203) in Color; a bound
-// emissive map multiplies it (GE_DDGIApplyEmissiveMap in
+// emissive map multiplies it (GE_DDGIApplyEmissiveMapLod in
 // Includes/ddgi_hit_shade.glsl). The divide lives here, and in the hardware
 // kernel, rather than in that shared shader step so the software lane's value is
 // pinnable in a unit test; dropping it makes DDGI emit 203x hot.

@@ -3,8 +3,10 @@
 The pass tests build small modules word by word and need no shader tool. The cook tests cook small
 shaders through shadercook.CookFile and need glslc, spirv-opt and spirv-val (the Vulkan SDK) and naga
 (toolchain/setup.py), found the way the cook finds them; without them those tests are skipped and the
-run exits 125, which CTest reports as SKIPPED.
+run exits 125, which CTest reports as SKIPPED. The WMI tests keep a query of Windows out of every script
+of Tools: when WMI answers late, the query can crash the interpreter.
 """
+import ast
 import subprocess
 import sys
 import tempfile
@@ -125,6 +127,31 @@ def AtomicAdd(result: int, value: int) -> tuple[int, ...]:
 
 def Bound(spv: bytes) -> int:
     return int.from_bytes(spv[kBoundWord * 4:(kBoundWord + 1) * 4], "little")
+
+
+class WmiTests(unittest.TestCase):
+    # An audit hook sees each query and each process, and cannot be removed: the search runs in its own interpreter.
+    def test_the_search_for_a_tool_starts_no_query_and_no_process(self):
+        search = ("import sys; sys.dont_write_bytecode = True; sys.path.insert(0, sys.argv[1]); import shadercook; "
+                  "seen = []; sys.addaudithook(lambda name, _: seen.append(name)); shadercook.FindTool('naga', None); "
+                  "print([name for name in seen if name in ('_wmi.exec_query', 'subprocess.Popen')])")
+        result = subprocess.run([sys.executable, "-I", "-c", search, str(Path(shadercook.__file__).parent)],
+                                capture_output=True, text=True, check=True)
+        self.assertEqual(result.stdout.strip(), "[]")
+
+    def test_no_script_of_tools_calls_a_function_of_platform_that_asks_wmi(self):
+        asks = {"system", "node", "release", "version", "machine", "processor", "uname", "platform", "win32_ver"}
+        repository = Path(__file__).resolve().parents[2]
+        # Not a walk of the folder: Tools/emsdk/setup.sh installs an SDK with thousands of scripts below it.
+        scripts = subprocess.run(["git", "-C", str(repository), "ls-files", "-z", "--", "Tools/*.py"],
+                                 capture_output=True, encoding="utf-8", check=True).stdout.split("\0")[:-1]
+        self.assertIn("Tools/ShaderCook/shadercook.py", scripts)
+        found = [f"{script}:{node.lineno}" for script in scripts
+                 for node in ast.walk(ast.parse((repository / script).read_text(encoding="utf-8")))
+                 if isinstance(node, ast.ImportFrom) and node.module == "platform"
+                 or isinstance(node, ast.Attribute) and node.attr in asks
+                 and isinstance(node.value, ast.Name) and node.value.id == "platform"]
+        self.assertEqual(found, [], "use sys.platform or os.uname()")
 
 
 class CountBitsInTheOperandsTypeTests(unittest.TestCase):

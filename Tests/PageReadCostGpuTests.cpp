@@ -1390,9 +1390,10 @@ TEST_P(PageReadCost, EachLookupReadsTheDirectReadsTexels)
     }
 }
 
+// Use --gtest_also_run_disabled_tests for a quiet Release measurement. The readback checks run by default.
 // Each property is <Form>.<Pattern>.<figure> with <figure>Spread beside it; each figure is the median over the rounds
 // of a difference taken within one round.
-TEST_P(PageReadCost, RecordsEachFormsGpuTimePerMegapixel)
+TEST_P(PageReadCost, DISABLED_RecordsEachFormsGpuTimePerMegapixel)
 {
     IQueryPool* pool = m_Device->GetQueryPool();
     if (pool == nullptr || !pool->IsValid())

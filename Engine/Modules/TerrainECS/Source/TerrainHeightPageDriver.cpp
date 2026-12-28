@@ -17,17 +17,18 @@
 #include "CBTTerrain/CBTPlanetShading.h"
 #include "Components/Terrain/Terrain.h"
 #include "Components/Terrain/TerrainPlanetRelief.h"
+#include "Memory/ScratchScope.h"
 #include "PageStreaming/GeneratedHeightPageProvider.h"
 #include "PageStreaming/PageStore/PageStoreAccess.h"
 #include "PageStreaming/PageStore/PageStoreReader.h"
 #include "Rendering/Core/Device.h"
 #include "Types/Fnv1a.h"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <format>
 #include <span>
-#include <vector>
 
 namespace GameEngine::TerrainECS
 {
@@ -161,7 +162,7 @@ void RequestPlanetSurfacePages(TerrainPages& pages, const PlanetPagedRequest& he
 }
 } // namespace
 
-void RequestPlanetHeightPages(TerrainService& service, const Rendering::IDevice& device, ECS::EntityHandle planet,
+void RequestPlanetHeightPages(TerrainService& service, const Rendering::IDevice* device, ECS::EntityHandle planet,
                               const Mathematics::WorldPosition& center, uint32 renderTerrain, std::string_view name,
                               const Components::Terrain& terrain,
                               const Components::TerrainPlanetRelief& relief,
@@ -191,11 +192,20 @@ void RequestPlanetHeightPages(TerrainService& service, const Rendering::IDevice&
     request.Shape.ReferenceRadius = radius;
     request.Shape.FaceSamples = faceSamples;
     // The narrow arm (the web) pages a planet as the desktop does, a level coarser where it would pass its
-    // slots, and draws the closed-form relief: it reads no pages.
-    const bool narrow = CBTTerrain::CBTDeviceRunsNarrowArm(
-        device.PreferredShaderSource() == Rendering::ShaderSourceKind::Wgsl, device.GetCapabilities().supportsShaderInt64);
-    request.FitToSlots = narrow;
-    request.GpuPages = !narrow;
+    // slots, and draws the closed-form relief: it reads no pages. A headless host streams CPU pages only.
+    if (device != nullptr)
+    {
+        const bool narrow = CBTTerrain::CBTDeviceRunsNarrowArm(
+            device->PreferredShaderSource() == Rendering::ShaderSourceKind::Wgsl,
+            device->GetCapabilities().supportsShaderInt64);
+        request.FitToSlots = narrow;
+        request.GpuPages = !narrow;
+    }
+    else
+    {
+        request.FitToSlots = false;
+        request.GpuPages = false;
+    }
     request.RenderTerrain = renderTerrain;
     if (pages.NeedsPlanetSource(planet, request.SourceIdentity))
     {
@@ -234,11 +244,12 @@ void RequestPlanetHeightPages(TerrainService& service, const Rendering::IDevice&
     }
     // The pages read the cameras and the views from the planet's center: each is subtracted in double, and
     // a camera is rounded once.
-    std::vector<Mathematics::Vector3> planetCameras;
-    planetCameras.reserve(cameras.size());
-    for (const Mathematics::WorldPosition& camera : cameras)
-        planetCameras.push_back(camera - center);
-    std::vector<PageRequestCamera> planetViews(views.begin(), views.end());
+    Memory::ScratchScope scratch;
+    const std::span<Mathematics::Vector3> planetCameras =
+        scratch.AllocateArrayForOverwrite<Mathematics::Vector3>(cameras.size());
+    std::ranges::transform(cameras, planetCameras.begin(),
+                           [&center](const Mathematics::WorldPosition& camera) { return camera - center; });
+    const std::span<PageRequestCamera> planetViews = scratch.CopyArray(views);
     for (PageRequestCamera& planetView : planetViews)
         planetView.Position = Mathematics::WorldPosition{} + planetView.Position.ExactOffsetFrom(center);
     const float32 fieldOfView = 2.0f * std::atan(1.0f / focalScale);
@@ -249,15 +260,15 @@ void RequestPlanetHeightPages(TerrainService& service, const Rendering::IDevice&
                                   MakePageLevelView(kPageLevelReferenceRows, fieldOfView, kSurfacePageTargetPixels));
 }
 
-void RequestTiledTerrainPages(TerrainService& service, const Rendering::IDevice& device, TiledTerrainData& tiled,
+void RequestTiledTerrainPages(TerrainService& service, const Rendering::IDevice* device, TiledTerrainData& tiled,
                               const TiledRenderExtent& extent, const TerrainHandle& renderTerrain,
                               std::string_view name, float32 originY, float32 heightScale, float32 targetPixelError,
                               std::span<const Mathematics::WorldPosition> cameras,
                               std::span<const PageRequestCamera> views, float32 focalScale)
 {
-    const bool gpuReadsPages = !CBTTerrain::CBTDeviceRunsNarrowArm(
-        device.PreferredShaderSource() == Rendering::ShaderSourceKind::Wgsl,
-        device.GetCapabilities().supportsShaderInt64);
+    const bool gpuReadsPages = device != nullptr && !CBTTerrain::CBTDeviceRunsNarrowArm(
+        device->PreferredShaderSource() == Rendering::ShaderSourceKind::Wgsl,
+        device->GetCapabilities().supportsShaderInt64);
     TerrainPages& pages = service.GetTerrainPages();
     const TiledTerrainBase& base = tiled.Config.Base;
     const bool generated = base.Source != Components::TerrainBaseSource::HeightmapAsset;
@@ -306,7 +317,7 @@ void RequestTiledTerrainPages(TerrainService& service, const Rendering::IDevice&
     }
 
     TerrainHeightSourceInputs inputs;
-    inputs.ModifiersPending = service.HeightModifiersMayApply() && !tiled.PageOverlayCurrent;
+    inputs.ModifiersPending = service.PagesLackModifiers(tiled);
     inputs.GeneratedBase = generated;
     inputs.CookedStoreOpen = store != nullptr;
     inputs.DecodedHeightmapBase = decoded;
@@ -322,6 +333,12 @@ void RequestTiledTerrainPages(TerrainService& service, const Rendering::IDevice&
     // The modifier system builds the overlay for every terrain with CPU pages: the CPU readers take
     // it on every GPU arm, and the GPU pages take it where they are drawn.
     const bool cpuPages = TerrainHeightHasCpuPages(inputs);
+    // A heightmap terrain waits while its store cooks, and while its decode is resolved again.
+    const bool waitsForSource =
+        !generated && !store && !decoded &&
+        (!service.GetHeightPageStores().NeverOpensStore(base.HeightmapGuid) ||
+         (base.Heightmap && !base.Heightmap->IsEmpty()));
+    tiled.HeightPagesFailed = !cpuPages && !waitsForSource;
     const HeightPageOverlayAllowance allowance = PageOverlayAllowance(
         cpuPages, samplesX, samplesZ, extent.UnifiedWidth, extent.UnifiedHeight, pages.Profile());
     tiled.PageOverlayByteCap = allowance.ByteCap;
@@ -366,19 +383,33 @@ void RequestTiledTerrainPages(TerrainService& service, const Rendering::IDevice&
                                                                     targetPixelError)
                                                 : PageLevelView{};
     pages.Request(request, cameras, view);
-    if (TerrainSurfaceIsPaged(inputs, tiled.SurfacePages))
+    if (device != nullptr && TerrainSurfaceIsPaged(inputs, tiled.SurfacePages))
         RequestSurfacePages(pages.Surface(), request, tiled.SurfacePages, extent, views, focalScale);
 }
 
-void UpdateHeightPages(TerrainService& service, TerrainRenderFeature& terrainFeature, TerrainPageFeature& pages,
+void UpdateHeightPages(TerrainService& service, TerrainRenderFeature* terrainFeature, TerrainPageFeature* pages,
                        uint64 frameIndex, float32 deltaSeconds, bool teleport, uint32 framesInFlight)
 {
     TerrainPages& heightPages = service.GetTerrainPages();
     heightPages.Update(frameIndex, deltaSeconds, teleport, framesInFlight);
-    heightPages.RestartOnDeviceEpoch(pages.DeviceEpoch());
-    pages.Publish(heightPages);
-    for (const HeightPageChange& change : heightPages.HeightChanges())
-        terrainFeature.AccumulateHeightChanges(TerrainHandle{change.Terrain, change.TerrainGeneration}, change.Cells);
+    if (pages != nullptr)
+    {
+        heightPages.RestartOnDeviceEpoch(pages->DeviceEpoch());
+        pages->Publish(heightPages);
+    }
+    else
+    {
+        // Headless hosts have no TerrainPageFeature to publish GPU page-table rects; drain them
+        // each tick so placement changes never grow m_ChangeRects unboundedly.
+        heightPages.ChangeRects().clear();
+        heightPages.Surface().ChangeRects().clear();
+    }
+    if (terrainFeature != nullptr)
+    {
+        for (const HeightPageChange& change : heightPages.HeightChanges())
+            terrainFeature->AccumulateHeightChanges(TerrainHandle{change.Terrain, change.TerrainGeneration},
+                                                    change.Cells);
+    }
     heightPages.HeightChanges().clear();
     if (heightPages.PlanetDirtyRegions().Count != 0u)
         service.AccumulatePlanetPageDirtyRegions(heightPages.PlanetDirtyRegions());

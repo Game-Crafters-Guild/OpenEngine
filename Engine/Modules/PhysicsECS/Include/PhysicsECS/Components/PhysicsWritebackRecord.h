@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Mathematics/Matrix3x3.h"
+#include "Mathematics/Vector3.h"
 #include "Mathematics/WorldPosition.h"
 #include "Physics/PhysicsTypes.h"
 #include "Types/Types.h"
@@ -16,10 +17,23 @@ struct PhysicsWritebackRecord
 {
     /// The backend pose (current, not interpolated) the writeback composed from.
     Physics::Transform AppliedPose{};
-    /// The position and basis bytes the writeback wrote to both Transform and WorldTransform.
+    /// The local position and basis bytes last written to Transform.
     Mathematics::WorldPosition WrittenPosition{};
     Mathematics::Matrix3x3 WrittenBasis;
+    /// The world position and basis bytes last written to WorldTransform.
+    Mathematics::WorldPosition WrittenWorldPosition{};
+    Mathematics::Matrix3x3 WrittenWorldBasis;
+    /// Parent WorldTransform bytes when composed under a parent, so parent motion invalidates the cache.
+    Mathematics::WorldPosition ParentWorldPosition{};
+    Mathematics::Matrix3x3 ParentWorldBasis;
+    /// Un-sheared world scale preserved across parent rotations under non-uniformly scaled ancestors.
+    Mathematics::Vector3 CachedWorldScale{1.0f, 1.0f, 1.0f};
+    bool HasCachedWorldScale = false;
+    bool HasParent = false;
     bool Valid = false;
+    /// The index of the parent entity, while HasParent is true. A game can give an entity another parent and another scale
+    /// in one frame.
+    uint32 ParentIndex = 0u;
 };
 
 } // namespace GameEngine::Components

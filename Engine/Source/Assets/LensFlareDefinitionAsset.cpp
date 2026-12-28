@@ -1,11 +1,12 @@
 #include "Assets/LensFlareDefinitionAsset.h"
 
+#include "AssetCore/AssetSave.h"
 #include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
 #include "Serialization/JsonRead.h"
+#include "Types/PathUtils.h"
 
 #include <format>
-#include <fstream>
 
 #include <nlohmann/json.hpp>
 
@@ -150,7 +151,7 @@ LensFlare::FlareElement ParseElement(const nlohmann::json& j, size_t index, Json
 
 } // namespace
 
-bool LensFlareDefinitionAsset::Save() const
+SaveResult LensFlareDefinitionAsset::Save() const
 {
     const LensFlare::FlareGlobals& g = m_Globals;
     nlohmann::json globals{
@@ -224,11 +225,8 @@ bool LensFlareDefinitionAsset::Save() const
         {"elements", std::move(elements)},
     };
 
-    std::ofstream out(GetPath(), std::ios::binary | std::ios::trunc);
-    if (!out.is_open())
-        return false;
-    out << document.dump(2) << '\n';
-    return out.good();
+    // A new file takes the place of the old one, so a write that fails keeps the old flare whole.
+    return ReplaceAssetFile(*this, GetPath(), document.dump(2) + "\n");
 }
 
 bool LensFlareDefinitionAsset::Load()
@@ -262,7 +260,7 @@ void LensFlareDefinitionAsset::Unload()
 
 bool LensFlareDefinitionAsset::Refuse(std::string_view reason)
 {
-    Logger::Log::Error("LensFlareDefinitionAsset: '{}' is not loaded: {}", GetPath().generic_string(), reason);
+    Logger::Log::Error("LensFlareDefinitionAsset: '{}' is not loaded: {}", PathToUtf8(GetPath()), reason);
     m_AtlasRef.clear();
     m_Globals = {};
     m_Elements.clear();
@@ -300,6 +298,7 @@ bool LensFlareDefinitionAsset::ParseFromText(const std::string& text)
 
     if (reader.Refused())
         return Refuse(reader.Refusal());
+    KeepSourceContent(text);
     return true;
 }
 

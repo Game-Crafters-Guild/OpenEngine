@@ -166,16 +166,16 @@ TEST(RuntimeDependencyStaging, PerConfigCandidatesAndLibPrefixSatisfyOneEntry)
     EXPECT_TRUE(fs::exists(dirs.Dest / "libEngine.so", ec));
 }
 
-// A file name matches a candidate in any letter case, the "lib" prefix too.
+// A file name matches a candidate in any letter case, the "lib" prefix and the library suffix too.
 TEST(RuntimeDependencyStaging, ACandidateMatchesAFileNameInAnyLetterCase)
 {
     StagingDirs dirs("ge_rds_letter_case");
-    Touch(dirs.Source / "LIBFoo.dll");
+    Touch(dirs.Source / "LIBFoo.DLL");
     constexpr RuntimeDependency kEntries[] = {{"Foo", "foo", true}};
 
     ASSERT_TRUE(StageCuratedDependencySet({dirs.Source}, dirs.Dest, kEntries, dirs.Errors))
         << (dirs.Errors.empty() ? "" : dirs.Errors.front());
-    EXPECT_TRUE(fs::exists(dirs.Dest / "LIBFoo.dll"));
+    EXPECT_TRUE(fs::exists(dirs.Dest / "LIBFoo.DLL"));
 }
 
 TEST(RuntimeDependencyStaging, ManagedAssembliesShipWithSidecarsAndWithoutEditorOnly)
@@ -643,7 +643,7 @@ TEST(RuntimeDependencyStaging, ALinkedConfigurationWithoutAStagedRuntimeIsRefuse
     EXPECT_NE(runtime.Refusal.find("links the SDK's 'Release' engine"), std::string::npos) << runtime.Refusal;
 }
 
-// Native modules are built against the editor's own configuration (#2806): beside another
+// Native modules are built against the editor's own configuration: beside another
 // configuration's engine they would load with mismatched class layouts, so that export is refused,
 // naming both configurations and only the ways out that work. A DebugFast editor's configuration is
 // no player configuration, so the settings key is offered only to an editor whose configuration is
@@ -657,7 +657,7 @@ TEST(RuntimeDependencyStaging, NativeModulesRefuseAnEngineOtherThanTheEditorsOwn
     const BuildPipeline::PackagedEngineRuntime fromDebugFast =
         BuildPipeline::ResolvePackagedEngineRuntime(fixture.Settings, "Release", "DebugFast", kScripts);
     EXPECT_TRUE(fromDebugFast.Dir.empty());
-    for (const char* named : {"'Release'", "'DebugFast'", "native C++ user scripts", "#2806"})
+    for (const char* named : {"'Release'", "'DebugFast'", "native C++ user scripts"})
         EXPECT_NE(fromDebugFast.Refusal.find(named), std::string::npos)
             << named << " missing from: " << fromDebugFast.Refusal;
     EXPECT_EQ(fromDebugFast.Refusal.find("buildConfig"), std::string::npos)

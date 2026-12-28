@@ -17,6 +17,10 @@ The composite evaluates `scene + replacement · weight · (traced − exported)`
 
 The table lists the buffers SSR adds to the world pass and keeps per view. Its radiance, hit data, reprojection, prefilter, and color history targets are not counted here.
 
+## The player's limit
+
+The `reflectionsLimit` row of the [player settings](../scripting/player-settings.mdx) is the most that a scene's volumes may use: Low, Medium and High cap the ray density (`SampleQuality`), and Off draws no screen-space reflections. High is the default. The cap never raises what a volume asks for. A change takes effect in the next frame.
+
 ## Limits
 
 - **Single-sample inputs.** The SSR slices are single-sample, so a multisampled view withholds them and the node stays disabled for that view.

@@ -25,8 +25,8 @@ inline constexpr uint8 kFbxImportGeometryVersion = 6u;
 // Salt the glTF loader folds into its parse-options hash beside the one above,
 // so a change to what LoadGLTF produces for the same file recooks its LODs
 // (their generated shells store whole vertices). v1: generated tangents for a
-// normal-mapped primitive without TANGENT.
-inline constexpr uint8 kGltfImportGeometryVersion = 1u;
+// normal-mapped primitive without TANGENT. v2: also for a clear coat normal map or anisotropy.
+inline constexpr uint8 kGltfImportGeometryVersion = 2u;
 
 struct FbxLoaderOptions {
     bool GenerateMissingTangents = true;

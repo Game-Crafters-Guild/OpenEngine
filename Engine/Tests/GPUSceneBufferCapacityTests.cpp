@@ -16,7 +16,7 @@
 
 #include "EngineLogCapture.h"
 #include "ScopedStdStreamCapture.h"
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 #include <algorithm>
 #include <array>
@@ -36,7 +36,7 @@ namespace
 {
 
 // The row-count/byte-count arithmetic below is written against this stride.
-static_assert(sizeof(GPUMesh) == 128, "GPUMesh row size drift breaks the capacity math below");
+static_assert(sizeof(GPUMesh) == 192, "GPUMesh row size drift breaks the capacity math below");
 
 // Copy rows out and unmap before returning, so no assertion can ever fire while
 // the allocation is still mapped. A gtest fatal failure inside a
@@ -98,7 +98,7 @@ class GPUSceneBufferCapacityTest : public ::testing::Test
   protected:
     void SetUp() override
     {
-        m_Device = CreateVulkanDeviceFast();
+        m_Device = MakeHeadlessDevice();
         if (!m_Device)
         {
             GTEST_SKIP() << "No Vulkan device available";
@@ -158,7 +158,7 @@ TEST_F(GPUSceneBufferCapacityTest, OversizedDeviceUpdateIsRejectedWholesale)
 
 TEST_F(GPUSceneBufferCapacityTest, MeshTableIsSizedFromDeclaredCapacity)
 {
-    // 9000 rows crosses the former 1 MiB placeholder (8192 rows at 128 B/row);
+    // 9000 rows crosses a 1 MiB table (5461 rows at 192 B/row);
     // the capacity declared to Initialize must be what sizes the GPU table.
     constexpr uint32_t kMaxMeshes = 9000;
     m_Scene = std::make_unique<GPUScene>(m_Device.get());

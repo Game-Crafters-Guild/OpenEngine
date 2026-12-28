@@ -1,5 +1,6 @@
 # Overlay of the baseline's GLFW 3.5.1 port. The source archive is unchanged;
-# Win32 active-window ownership and button-event coordinates are patched.
+# Win32 active-window ownership, Win32 button-event coordinates, Wayland key names and the size of a
+# maximized Wayland window are patched.
 # Notes: the glfw3 section of cmake/ports/README.md.
 if (VCPKG_TARGET_IS_EMSCRIPTEN)
     # emscripten has built-in glfw3 library
@@ -18,6 +19,8 @@ vcpkg_from_github(
     PATCHES
         0001-win32-owned-active-window.patch
         0002-win32-button-event-coordinates.patch
+        0003-wayland-key-name-without-keymap.patch
+        0004-wayland-title-bar-in-first-maximized-size.patch
 )
 
 if(VCPKG_TARGET_IS_LINUX)

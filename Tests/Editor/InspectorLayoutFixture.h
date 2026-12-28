@@ -4,12 +4,14 @@
 // not a restatement of a test's own CSS. Shared by the inspector layout tests.
 
 #include "SharedHeadlessDevice.h"
+#include "UI/Assets/CssImports.h"
 #include "UI/Parsers/CSSParser.h"
 #include "UI/UIElement.h"
 #include "UI/UIManager.h"
 #include "UI/UIStyle.h"
 #include "UIRgTestHarness.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -18,6 +20,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace InspectorLayoutTesting
@@ -43,19 +46,36 @@ inline GameEngine::StyleOrigin SheetOrigin(const std::string& path)
     return path.starts_with(GE_UI_MODULE_SOURCE_DIR) ? GameEngine::StyleOrigin::Control : GameEngine::StyleOrigin::Author;
 }
 
-// Reads, parses, and attaches each editor or UI-module control stylesheet in order, writing the
+// Keep only the parsed sheets across a single layout sweep. Each new UIManager still resolves
+// its own styles. A different file, different order or edited CSS must be read as authored.
+struct ParsedEditorSheet
+{
+    std::string Text;
+    GameEngine::StylesheetHandle Sheet;
+};
+using EditorSheets = std::vector<ParsedEditorSheet>;
+
+// Reads and attaches each editor or UI-module control stylesheet in order, writing the
 // first failure into `diagnostic`.
 inline bool AddEditorSheets(GameEngine::UIManager& ui, std::span<const std::string_view> sheetPaths,
-                            std::string& diagnostic)
+                            std::string& diagnostic, EditorSheets* reuse = nullptr)
 {
-    for (const std::string_view pathView : sheetPaths)
+    if (reuse)
+        reuse->resize(sheetPaths.size());
+    for (std::size_t i = 0; i < sheetPaths.size(); ++i)
     {
-        const std::string sheetPath(pathView);
-        const std::string css = ReadEditorFile(sheetPath);
+        const std::string sheetPath(sheetPaths[i]);
+        std::string css = ReadEditorFile(sheetPath);
         if (css.empty())
         {
             diagnostic = "stylesheet did not read: " + sheetPath;
             return false;
+        }
+        ParsedEditorSheet* cached = reuse ? &(*reuse)[i] : nullptr;
+        if (cached && cached->Sheet && cached->Sheet->SourceName == sheetPath && cached->Text == css)
+        {
+            ui.AddStylesheet(cached->Sheet);
+            continue;
         }
         GameEngine::Stylesheet sheet{};
         if (!GameEngine::UIParsing::CSSParser::ParseStylesFromString(css, sheet))
@@ -65,9 +85,26 @@ inline bool AddEditorSheets(GameEngine::UIManager& ui, std::span<const std::stri
         }
         sheet.SourceName = sheetPath;
         sheet.Origin = SheetOrigin(sheetPath);
-        ui.AddStylesheet(std::make_shared<const GameEngine::Stylesheet>(std::move(sheet)));
+        auto parsed = std::make_shared<const GameEngine::Stylesheet>(std::move(sheet));
+        ui.AddStylesheet(parsed);
+        if (cached)
+            *cached = {std::move(css), std::move(parsed)};
     }
     return true;
+}
+
+// The sheets that the editor's theme (Assets/UI/theme.css) imports, in its order: the one list of sheets that the
+// editor loads for every panel. Empty, with the cause in `diagnostic`, when the theme does not read.
+inline std::vector<std::string> EditorThemeSheets(std::string& diagnostic)
+{
+    constexpr std::string_view kThemeDir = "Assets/UI/";
+    const std::string theme = ReadEditorFile(std::string(kThemeDir) + "theme.css");
+    std::vector<std::string> sheets;
+    for (const GameEngine::UI::CssImportStatement& statement : GameEngine::UI::FindTopLevelCssImports(theme))
+        sheets.push_back(std::string(kThemeDir) + statement.Target);
+    if (sheets.empty())
+        diagnostic = "the editor theme has no sheet: " + std::string(kThemeDir) + "theme.css";
+    return sheets;
 }
 
 inline GameEngine::UIElement* FindByClass(GameEngine::UIElement* root, const std::string& className)
@@ -94,10 +131,13 @@ struct InspectorLayoutFixture
     uint32_t ViewportW = 800;
     uint32_t ViewportH = 600;
 
-    // Editor sheets loaded after tokens.css (which carries the tokens the rules resolve, such as
-    // --inspector-header-height) and inspector.css. A UI module control's sheet a test depends on
-    // goes here too; it gets the Control origin (SheetOrigin).
+    // The base sheets: every sheet of the editor's theme (EditorThemeSheets) when set, else tokens.css (which carries
+    // the tokens the rules resolve, such as --inspector-header-height), core.css and inspector.css.
+    bool UseEditorTheme = false;
+    // Editor sheets loaded after the base sheets. A UI module control's sheet a test depends on goes here too; it
+    // gets the Control origin (SheetOrigin).
     std::vector<std::string> ExtraSheets;
+    EditorSheets* ReuseSheets = nullptr; // Optional, owned by the test across its fresh fixtures.
     // The asset manager of the UI manager, for a panel that binds its layout file; null for none.
     GameEngine::AssetManager* Assets = nullptr;
 
@@ -116,12 +156,22 @@ struct InspectorLayoutFixture
         Ui = std::make_unique<GameEngine::UIManager>(Device, Assets);
         Ui->SetLayoutSizeOverride(ViewportW, ViewportH);
 
-        std::vector<std::string_view> sheets{"Assets/UI/theme/tokens.css", "Assets/UI/theme/core.css",
-                                             "Assets/UI/theme/inspector.css"};
+        std::vector<std::string> themeSheets;
+        if (UseEditorTheme)
+        {
+            themeSheets = EditorThemeSheets(Diagnostic);
+            if (themeSheets.empty())
+                return false;
+        }
+        std::vector<std::string_view> sheets;
+        if (UseEditorTheme)
+            sheets.assign(themeSheets.begin(), themeSheets.end());
+        else
+            sheets = {"Assets/UI/theme/tokens.css", "Assets/UI/theme/core.css", "Assets/UI/theme/inspector.css"};
         sheets.reserve(sheets.size() + ExtraSheets.size());
         for (const std::string& extraSheet : ExtraSheets)
             sheets.emplace_back(extraSheet);
-        if (!AddEditorSheets(*Ui, sheets, Diagnostic))
+        if (!AddEditorSheets(*Ui, sheets, Diagnostic, ReuseSheets))
             return false;
 
         // Editor controls inherit their font from the dock root. A bare fixture root

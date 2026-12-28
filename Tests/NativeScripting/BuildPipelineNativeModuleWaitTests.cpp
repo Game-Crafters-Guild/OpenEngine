@@ -1,11 +1,13 @@
 // BuildPipeline::Execute and the editor's native module builds: Execute waits for an
 // in-flight module build before its first step (step 0), fails naming a module whose
 // build failed, does not wait for an editor-only module (a game never ships one), and a
-// cancel requested before Execute ends it at once, with no Tick.
+// cancel requested before Execute ends it at once, with no Tick. A module that loads after
+// the pipeline was made adds its editor-only components to those that the export strips.
 // The module build is InFlightModuleBuild's real, fast-failing build. Execute runs with
 // empty settings, so after step 0 it stops at the output-directory check without
 // touching the engine.
 
+#include "ECS/Component/ComponentFieldRegistry.h"
 #include "Engine/Build/BuildPipeline.h"
 
 #include "InFlightModuleBuild.h"
@@ -24,6 +26,7 @@ namespace ns = GameEngine::NativeScripting;
 using GameEngine::BuildPipeline;
 using GameEngine::BuildProgress;
 using GameEngine::BuildSettings;
+using Fields = GameEngine::ECS::ComponentFieldRegistry;
 
 namespace
 {
@@ -76,6 +79,15 @@ void WaitFor(const std::atomic<bool>& flag, std::chrono::steady_clock::time_poin
 {
     while (!flag.load() && std::chrono::steady_clock::now() < deadline)
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
+}
+
+// The editor-only component of a game module that loads in a Tick.
+constexpr GameEngine::ECS::ComponentTypeId kSpawnHint = 0x5370776e48696e74ull;
+
+void RegisterSpawnHint()
+{
+    Fields::RegisterOwned(kSpawnHint, {}, "ExportWait::ExportWaitSpawnHint");
+    Fields::SetComponentEditorOnly(kSpawnHint);
 }
 
 bool AnyContains(const std::vector<std::string>& messages, const std::string& needle)
@@ -162,4 +174,66 @@ TEST(BuildPipelineNativeModuleWait, ExecuteDoesNotWaitForAnEditorOnlyModuleBuild
     EXPECT_FALSE(AnyContains(run.Messages, "Waiting for native module"));
     EXPECT_FALSE(AnyContains(run.Last.errors, "EZTree.Editor"));
     EXPECT_FALSE(run.Last.cancelled);
+}
+
+TEST(BuildPipelineNativeModuleWait, TheExportStripsTheEditorOnlyComponentsOfAModuleThatLoadsWhileItWaits)
+{
+    ScratchRoot root("ge_bpnmw_editor_only_names");
+    ns::Testing::InFlightModuleBuild build(root.Path / "src", root.Path / "cache", root.Path / "scratch", "EZTree",
+                                           ns::Testing::ModuleKind::Shipped, &RegisterSpawnHint);
+    BuildPipeline pipeline(&build.Manager());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(2);
+    build.TickUntilCompleted(deadline);
+    ASSERT_EQ(build.Completions(), 1) << "the module build never completed";
+
+    std::atomic<bool> done{false};
+    bool isStripped = false;
+    std::string error;
+    std::thread exportThread([&] {
+        const GameEngine::EditorOnlyComponentNames* const names = pipeline.TakeEditorOnlyComponents(error);
+        isStripped = names && names->Contains("ExportWaitSpawnHint");
+        done = true;
+    });
+    while (!done.load() && std::chrono::steady_clock::now() < deadline)
+    {
+        build.Manager().Tick();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    if (!done.load())
+        pipeline.RequestCancel(); // releases a waiter that no Tick served
+    exportThread.join();
+    Fields::UnregisterForTests(kSpawnHint);
+    EXPECT_TRUE(isStripped) << error;
+}
+
+// The closing Build panel blocks the main thread while the export waits, so no Tick comes.
+TEST(BuildPipelineNativeModuleWait, ACancelEndsTheReadOfTheEditorOnlyComponentsWithoutATick)
+{
+    ScratchRoot root("ge_bpnmw_editor_only_cancel");
+    ns::Testing::InFlightModuleBuild build(root.Path / "src", root.Path / "cache", root.Path / "scratch", "EZTree",
+                                           ns::Testing::ModuleKind::Shipped, nullptr);
+    BuildPipeline pipeline(&build.Manager());
+    std::string error;
+    EXPECT_NE(pipeline.TakeEditorOnlyComponents(error), nullptr) << "no module loaded, so no Tick is needed";
+    build.TickUntilCompleted(std::chrono::steady_clock::now() + std::chrono::minutes(2));
+    ASSERT_EQ(build.Completions(), 1) << "the module build never completed";
+
+    std::atomic<bool> done{false};
+    const GameEngine::EditorOnlyComponentNames* names = nullptr;
+    std::thread exportThread([&] {
+        names = pipeline.TakeEditorOnlyComponents(error);
+        done = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(200)); // the export waits for a Tick
+    EXPECT_FALSE(done.load());
+    pipeline.RequestCancel();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (!done.load() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    EXPECT_TRUE(done.load()) << "the cancel did not end the wait";
+    if (!done.load())
+        build.Manager().Tick(); // releases the thread, so that the failure does not hang the suite
+    exportThread.join();
+    EXPECT_EQ(names, nullptr);
+    EXPECT_EQ(error, "The export was canceled");
 }

@@ -48,13 +48,9 @@ struct TerrainParamsEntry
     uint GrassRootColor;
     uint GrassTipColor;
     uint GrassBacklightColor;
-    float GrassWindDirection;
-    float GrassWindGustSpeed;
-    float GrassWindGustScale;
     float GrassWindRestingLean;
     float GrassWindFlutterAmount;
     float GrassWindFlutterSpeed;
-    float GrassWindSeed;
     uint GrassBladeSegments;
     uint GrassAlbedoBindless;
     uint GrassAlphaBindless;
@@ -85,6 +81,7 @@ struct TerrainParamsEntry
     float GrassGroundTintHeight;
     float LatticeOverhangX;
     float LatticeOverhangZ;
+    float GrassInvLightBlendHeight;
 };
 
 layout(std430, set = 0, binding = 0) readonly buffer TerrainParamsBuffer

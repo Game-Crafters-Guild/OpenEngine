@@ -1,0 +1,370 @@
+#version 460
+
+// Form 1 GI terrain clipmap incremental bake (GI after-release survey, trace scene): writes RG32_UINT.
+// Supports unified (HeightMode 0), atlas + coarse fallback (HeightMode 1), and paged (GE_GI_CLIPMAP_PAGED) sources,
+// reusing terrain_material_albedo + terrain_blend_resolve + terrain_color_map when bindless materials are active.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#include "CBT/cbt_atlas.glsl"
+#include "CBT/cbt_domain.glsl"
+
+layout(set = 0, binding = 0, std140) uniform GITerrainClipmapBakeParams
+{
+    uvec4 uRect;               // x = storageOriginX, y = storageOriginZ, z = width, w = height
+    uvec4 uMode;               // x = level (0..8), y = heightMode (0=unified,1=atlas,2=paged,3=spherical), z = hasMaterialData, w = terrainRow
+    vec4 uLocalOriginTexel;    // x = terrainLocalOriginX (or tanOriginX), y = terrainLocalOriginZ (or tanOriginZ), z = texelSize, w = baseY
+    vec4 uTerrainBounds;       // x = sizeX, y = sizeZ, z = casterSizeX, w = casterSizeZ
+    vec4 uHeightAndFallback;   // x = heightScale, y = atlasCoarseDim, z = baseLatticeMeters, w = renderOriginRelX
+    vec4 uFallbackColor;       // rgb = linear fallback baseColor, a = renderOriginRelZ
+    uvec4 uAtlasParams0;       // x = atlasDim, y = slotStride, z = slotsPerRow, w = tileRes
+    uvec4 uAtlasParams1;       // x = tilesPerAxisX, y = tilesPerAxisZ, z = atlasSplatBindless, w = atlasSplatCoarseBindless
+    uvec4 uAtlasColorBindless; // x = atlasColorBindless, y = atlasColorCoarseBindless, z = 0, w = 0
+    vec4 uPlanetRelief;        // x = planetRadius, y = reliefAmplitude, z = reliefFrequency, w = float(reliefOctaves)
+    vec4 uTangentRight;        // xyz = tangent Right in world space, w = 0
+    vec4 uTangentUp;           // xyz = tangent Up in world space, w = 0
+    vec4 uTangentForward;      // xyz = tangent Forward in world space, w = 0
+};
+
+// Unified heightmap, atlas coarse fallback, or paged height cache (under GE_GI_CLIPMAP_PAGED).
+layout(set = 0, binding = 1) uniform sampler2D uHeight;
+// Resident atlas height texture (bound to uHeight dummy when not atlas-backed).
+layout(set = 0, binding = 2) uniform sampler2D uAtlasHeight;
+// Output 9-layer 256x256 RG32_UINT toroidal base clipmap.
+layout(set = 0, binding = 3, rg32ui) uniform writeonly uimage2DArray uClipmapBase;
+// Resident-window atlas indirection rows (bound to a dummy buffer when not atlas-backed).
+layout(std430, set = 0, binding = 4) readonly buffer GIAtlasIndirectionBuffer
+{
+    CBTTileAtlasSlot Rows[];
+} uAtlasRows;
+
+#ifndef GE_GI_CLIPMAP_NO_BINDLESS
+#include "Includes/bindless_textures.glsl"
+
+#define CBT_LAYER_TEX(texIdx) GE_BTEX(texIdx, GE_TS_REPEAT)
+#define CBT_LAYER_TEX_EDGE(texIdx) GE_BTEX(texIdx, GE_TS_CLAMP_ANISO)
+#define CBT_LAYER_TAP(slot, tex, uv, ddx, ddy, bias) textureGrad(CBT_LAYER_TEX(tex), uv, ddx, ddy).rgb
+#define CBT_LAYER_TAP_EDGE(slot, tex, uv, ddx, ddy, bias) \
+    textureGrad(CBT_LAYER_TEX_EDGE(tex), uv, ddx, ddy).rgb
+#include "Includes/terrain_material_albedo.glsl"
+
+layout(std430, set = 0, binding = 5) readonly buffer TerrainMaterialTableBuffer
+{
+    TerrainMaterialRecordData TerrainMaterials[];
+};
+
+#include "Includes/terrain_blend_width.glsl"
+#include "Includes/terrain_blend_resolve.glsl"
+#include "Includes/terrain_color_map.glsl"
+#include "CBT/cbt_terrain_params.glsl"
+#endif
+
+#ifdef GE_GI_CLIPMAP_PAGED
+#include "CBT/cbt_page.glsl"
+
+layout(std430, set = 0, binding = 6) readonly buffer GITerrainClipmapPageSlot
+{
+    uint uPageSlotWords[];
+};
+
+uint CBT_PageTableWord(uint index)
+{
+    return uPageSlotWords[CBT_PAGE_FADE_OFFSET + uPageSlotWords[4u] + index];
+}
+
+float CBT_PageSlotFade(uint slot)
+{
+    return uintBitsToFloat(uPageSlotWords[CBT_PAGE_FADE_OFFSET + slot]);
+}
+
+void CBT_PageUnresolved()
+{
+}
+
+CBTPageLevel CBT_PageLevelShape(uint level)
+{
+    uint at = CBT_PAGE_HEADER_WORDS + 4u * level;
+    CBTPageLevel shape;
+    shape.FirstEntry = uPageSlotWords[at];
+    shape.PagesX = uPageSlotWords[at + 1u];
+    shape.PagesZ = uPageSlotWords[at + 2u];
+    shape.Pad = 0u;
+    return shape;
+}
+
+float CBT_PageCacheBilinear(float texelX, float texelZ)
+{
+    return textureLod(uHeight, CBT_PageCacheUV(texelX, texelZ, vec2(textureSize(uHeight, 0))), 0.0).r;
+}
+
+CBTPageField PageFieldOfSlot()
+{
+    CBTPageField field;
+    field.Level0SamplesX = uPageSlotWords[0];
+    field.Level0SamplesZ = uPageSlotWords[1];
+    field.LevelCount = uPageSlotWords[2];
+    field.SlotsPerRow = uPageSlotWords[3];
+    field.FloorLevel = uPageSlotWords[5];
+    field.TierCount = uPageSlotWords[6];
+    field.DirectoryOffset = uPageSlotWords[7];
+    field.Pad = 0u;
+    return field;
+}
+#endif
+
+float SampleClipmapHeightWS(vec2 terrainUV, float texelSize, out AtlasResolve atlasOut)
+{
+    atlasOut.Resident = false;
+    atlasOut.SlotUV = vec2(0.0);
+    atlasOut.LocalUV = vec2(0.0);
+    atlasOut.Tile = ivec2(0);
+    atlasOut.Fade = 1.0;
+
+#ifdef GE_GI_CLIPMAP_PAGED
+    CBTPageField field = PageFieldOfSlot();
+    float baseCell = max(uTerrainBounds.x / max(float(field.Level0SamplesX - 1u), 1.0), 0.01);
+    float desiredLevel = max(0.0, log2(max(texelSize / baseCell, 1.0)));
+    float h01 = CBT_PageSample(terrainUV.x, terrainUV.y, desiredLevel, field);
+    return h01 * uHeightAndFallback.x + uLocalOriginTexel.w;
+#else
+    if (uMode.y == 1u && uAtlasParams0.x > 0u)
+    {
+        CBTAtlasParams ap;
+        ap.AtlasDim = uAtlasParams0.x;
+        ap.SlotStride = uAtlasParams0.y;
+        ap.SlotsPerRow = uAtlasParams0.z;
+        ap.TileRes = uAtlasParams0.w;
+        ap.TilesPerAxisX = uAtlasParams1.x;
+        ap.TilesPerAxisZ = uAtlasParams1.y;
+
+        ivec2 tile;
+        vec2 localUV;
+        CBT_AtlasTile(terrainUV, ap, tile, localUV);
+        uint rowIdx = CBT_AtlasRowIndex(tile, ap);
+        if (rowIdx < uint(uAtlasRows.Rows.length()))
+            atlasOut = CBT_AtlasResolve(terrainUV, ap, uAtlasRows.Rows[rowIdx]);
+        // Unified and atlas paths sample height at LOD 0 at one point per texel (no coarse prefilter).
+        float h01 = atlasOut.Resident
+                        ? textureLod(uAtlasHeight, atlasOut.SlotUV, 0.0).r
+                        : textureLod(uHeight, CBT_LatticeTextureUV(terrainUV, vec2(max(uHeightAndFallback.y, 1.0))), 0.0).r;
+        return h01 * uHeightAndFallback.x + uLocalOriginTexel.w;
+    }
+
+    vec2 dim = vec2(textureSize(uHeight, 0));
+    float h01 = textureLod(uHeight, CBT_LatticeTextureUV(terrainUV, dim), 0.0).r;
+    return h01 * uHeightAndFallback.x + uLocalOriginTexel.w;
+#endif
+}
+
+vec3 SampleClipmapBaseColor(vec2 terrainUV, vec3 posWS, vec3 posRelWS, float footprint, AtlasResolve atlasRes)
+{
+#ifdef GE_GI_CLIPMAP_NO_BINDLESS
+    return uFallbackColor.rgb;
+#else
+    if (uMode.z == 0u)
+        return uFallbackColor.rgb;
+
+    TerrainParamsEntry tp = terrains[uMode.w];
+    vec4 rawSplat = vec4(1.0, 0.0, 0.0, 0.0);
+    if (uMode.y == 1u)
+    {
+        if (atlasRes.Resident && uAtlasParams1.z != 0u)
+        {
+            rawSplat = textureLod(GE_BTEX(uAtlasParams1.z, GE_TS_CLAMP), atlasRes.SlotUV, 0.0);
+        }
+        else if (uAtlasParams1.w != 0u)
+        {
+            vec2 dim = vec2(textureSize(GE_BTEX(uAtlasParams1.w, GE_TS_CLAMP), 0));
+            rawSplat = textureLod(GE_BTEX(uAtlasParams1.w, GE_TS_CLAMP), CBT_LatticeTextureUV(terrainUV, dim), 0.0);
+        }
+    }
+    else if (tp.SplatmapBindless != 0u)
+    {
+        vec2 dim = vec2(textureSize(GE_BTEX(tp.SplatmapBindless, GE_TS_CLAMP), 0));
+        rawSplat = textureLod(GE_BTEX(tp.SplatmapBindless, GE_TS_CLAMP), CBT_LatticeTextureUV(terrainUV, dim), 0.0);
+    }
+
+    float splatSum = rawSplat.r + rawSplat.g + rawSplat.b + rawSplat.a;
+    vec4 normSplat = splatSum > 1e-5 ? (rawSplat / splatSum) : vec4(1.0, 0.0, 0.0, 0.0);
+
+    uint roles[4] = uint[4](tp.LayerRole[0], tp.LayerRole[1], tp.LayerRole[2], tp.LayerRole[3]);
+    vec4 weights = CBT_ResolveBlendWeights(normSplat, roles);
+
+    vec3 normalWS = vec3(0.0, 1.0, 0.0);
+    bool anyTextured = false;
+    for (int i = 0; i < 4; ++i)
+        anyTextured = anyTextured || (weights[i] > 0.0 && TerrainMaterials[roles[i]].AlbedoTex != 0u);
+    if (anyTextured && tp.NormalmapBindless != 0u)
+    {
+        vec2 ndim = vec2(textureSize(GE_BTEX(tp.NormalmapBindless, GE_TS_CLAMP), 0));
+        vec2 slope = textureLod(GE_BTEX(tp.NormalmapBindless, GE_TS_CLAMP), CBT_LatticeTextureUV(terrainUV, ndim), 0.0).rg;
+        normalWS = CBT_DecodeTerrainNormal(slope);
+    }
+
+    CBTTriplanarCtx tc = CBT_BuildTriplanarCtx(posRelWS, normalWS, terrainUV);
+    tc.dposdx = vec3(footprint, 0.0, 0.0);
+    tc.dposdy = vec3(0.0, footprint, footprint);
+    tc.dUVdx = vec2(footprint / max(uTerrainBounds.x, 0.0001), 0.0);
+    tc.dUVdy = vec2(0.0, footprint / max(uTerrainBounds.y, 0.0001));
+    float uvTiling = CBT_MaterialUVTiling(tp.MaterialTiling);
+
+    vec3 variationPos = vec3(posWS.x + tp.WorldOriginX, posWS.y, posWS.z + tp.WorldOriginZ);
+    vec3 color = vec3(0.0);
+    for (int i = 0; i < 4; ++i)
+    {
+        if (weights[i] > 0.0)
+        {
+            TerrainMaterialRecordData mat = TerrainMaterials[roles[i]];
+            CBTMaterialUV muv = CBT_MaterialUVs(mat, tc, uvTiling);
+            color += CBT_MaterialAlbedo(uint(i), mat, tc, muv, variationPos, footprint) * weights[i];
+        }
+    }
+
+    vec4 colorMap = vec4(0.0);
+    if (uMode.y == 1u)
+    {
+        if (atlasRes.Resident && uAtlasColorBindless.x != 0u)
+        {
+            colorMap = textureLod(GE_BTEX(uAtlasColorBindless.x, GE_TS_CLAMP), atlasRes.SlotUV, 0.0);
+        }
+        else if (uAtlasColorBindless.y != 0u)
+        {
+            vec2 cdim = vec2(textureSize(GE_BTEX(uAtlasColorBindless.y, GE_TS_CLAMP), 0));
+            colorMap = textureLod(GE_BTEX(uAtlasColorBindless.y, GE_TS_CLAMP), CBT_LatticeTextureUV(terrainUV, cdim), 0.0);
+        }
+    }
+    else if (tp.ColorMapBindless != 0u)
+    {
+        vec2 cdim = vec2(textureSize(GE_BTEX(tp.ColorMapBindless, GE_TS_CLAMP), 0));
+        colorMap = textureLod(GE_BTEX(tp.ColorMapBindless, GE_TS_CLAMP), CBT_LatticeTextureUV(terrainUV, cdim), 0.0);
+    }
+
+    return TerrainApplyColorMap(color, colorMap);
+#endif
+}
+
+vec3 SampleClipmapSphereBaseColor(vec2 faceUV, vec3 tanPos, vec3 sphereNormalWS, float footprint)
+{
+#ifdef GE_GI_CLIPMAP_NO_BINDLESS
+    return uFallbackColor.rgb;
+#else
+    if (uMode.z == 0u)
+        return uFallbackColor.rgb;
+
+    TerrainParamsEntry tp = terrains[uMode.w];
+    uint roles[4] = uint[4](tp.LayerRole[0], tp.LayerRole[1], tp.LayerRole[2], tp.LayerRole[3]);
+    vec4 weights = CBT_ResolveBlendWeights(vec4(1.0, 0.0, 0.0, 0.0), roles);
+
+    CBTTriplanarCtx tc = CBT_BuildTriplanarCtx(tanPos, sphereNormalWS, faceUV);
+    float faceSpan = max(1.5707963 * uPlanetRelief.x, 1.0);
+    tc.dposdx = vec3(footprint, 0.0, 0.0);
+    tc.dposdy = vec3(0.0, footprint, footprint);
+    tc.dUVdx = vec2(footprint / faceSpan, 0.0);
+    tc.dUVdy = vec2(0.0, footprint / faceSpan);
+    float uvTiling = CBT_MaterialUVTiling(tp.MaterialTiling);
+
+    vec3 color = vec3(0.0);
+    for (int i = 0; i < 4; ++i)
+    {
+        if (weights[i] > 0.0)
+        {
+            TerrainMaterialRecordData mat = TerrainMaterials[roles[i]];
+            CBTMaterialUV muv = CBT_MaterialUVs(mat, tc, uvTiling);
+            color += CBT_MaterialAlbedo(uint(i), mat, tc, muv, tanPos, footprint) * weights[i];
+        }
+    }
+    return color;
+#endif
+}
+
+void main()
+{
+    uint lx = gl_GlobalInvocationID.x;
+    uint lz = gl_GlobalInvocationID.y;
+    if (lx >= uRect.z || lz >= uRect.w)
+        return;
+
+    uint dstX = (uRect.x + lx) & 255u;
+    uint dstZ = (uRect.y + lz) & 255u;
+    int level = int(uMode.x);
+
+    float texelSize = uLocalOriginTexel.z;
+    float localX = uLocalOriginTexel.x + float(lx) * texelSize;
+    float localZ = uLocalOriginTexel.y + float(lz) * texelSize;
+
+    bool valid = false;
+    float heightWS = 0.0;
+    vec3 baseColor = vec3(0.0);
+    if (uMode.y == 3u)
+    {
+        float radius = uPlanetRelief.x;
+        float invR = radius > 0.0 ? (1.0 / radius) : 0.0;
+        float r2 = localX * localX + localZ * localZ;
+        float rr = r2 * invR * invR;
+        // Mark texels outside the upper hemisphere dome (r^2 > 0.99 * R^2) invalid.
+        valid = radius > 0.0 && rr <= 0.99;
+        if (valid)
+        {
+            float upComp = sqrt(max(1.0 - rr, 0.0));
+            vec3 horizNorm = uTangentRight.xyz * (localX * invR) + uTangentForward.xyz * (localZ * invR);
+            vec3 dir = normalize(horizNorm + uTangentUp.xyz * upComp);
+            uint octaves = uint(max(uPlanetRelief.w, 1.0));
+            float reliefH = CBT_PlanetRelief(dir, uPlanetRelief.y, uPlanetRelief.z, octaves);
+            float hOverR = reliefH * invR;
+            float uHSq = upComp * upComp + hOverR * (2.0 + hOverR);
+            if (uPlanetRelief.y != 0.0 && uHSq > 0.0)
+            {
+                dir = normalize(horizNorm + uTangentUp.xyz * sqrt(uHSq));
+                reliefH = CBT_PlanetRelief(dir, uPlanetRelief.y, uPlanetRelief.z, octaves);
+                hOverR = reliefH * invR;
+                uHSq = upComp * upComp + hOverR * (2.0 + hOverR);
+            }
+            if (uHSq < 0.0)
+            {
+                valid = false;
+            }
+            else
+            {
+                float uH = sqrt(uHSq);
+                // Store exact sphere+relief column height relative to the march paraboloid without cancellation.
+                float denomRelief = uH + upComp;
+                float reliefDelta = denomRelief > 0.0 ? (reliefH * (2.0 + hOverR) / denomRelief) : 0.0;
+                float onePlusU = 1.0 + upComp;
+                float sphereResidual = (0.5 * radius * rr * rr) / (onePlusU * onePlusU);
+                heightWS = reliefDelta - sphereResidual;
+
+                vec3 g3 = CBT_PlanetReliefGradient(dir, uPlanetRelief.y, uPlanetRelief.z, octaves);
+                vec3 gradTan = g3 - dot(g3, dir) * dir;
+                vec3 sphereNormalWS = normalize(dir - gradTan / max(radius + reliefH, 1.0));
+                uint face;
+                vec2 faceUV;
+                CBT_WorldDirToFaceUV(dir, face, faceUV);
+                float kappa = 0.5 * invR;
+                vec3 tanPos = uTangentRight.xyz * localX + uTangentForward.xyz * localZ +
+                              uTangentUp.xyz * (heightWS - kappa * r2);
+                baseColor = SampleClipmapSphereBaseColor(faceUV, tanPos, sphereNormalWS, texelSize);
+            }
+        }
+    }
+    else
+    {
+        float eps = max(1e-4 * texelSize, 1e-4);
+        valid = localX >= -eps && localX <= uTerrainBounds.z + eps &&
+                localZ >= -eps && localZ <= uTerrainBounds.w + eps;
+        if (valid)
+        {
+            vec2 terrainUV = clamp(vec2(localX / max(uTerrainBounds.x, 0.0001),
+                                        localZ / max(uTerrainBounds.y, 0.0001)),
+                                   vec2(0.0), vec2(1.0));
+            AtlasResolve atlasRes;
+            heightWS = SampleClipmapHeightWS(terrainUV, texelSize, atlasRes);
+            vec3 posWS = vec3(localX, heightWS, localZ);
+            vec3 posRelWS = vec3(localX + uHeightAndFallback.w, heightWS, localZ + uFallbackColor.a);
+            baseColor = SampleClipmapBaseColor(terrainUV, posWS, posRelWS, texelSize, atlasRes);
+        }
+    }
+
+    uint packedHeight = floatBitsToUint(heightWS);
+    uint packedColorValid = packUnorm4x8(vec4(clamp(baseColor, vec3(0.0), vec3(1.0)), valid ? 1.0 : 0.0));
+    imageStore(uClipmapBase, ivec3(int(dstX), int(dstZ), level), uvec4(packedHeight, packedColorValid, 0u, 0u));
+}

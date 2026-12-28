@@ -42,6 +42,7 @@ enum class ImageFileFormat : uint8_t
     Jpeg,
     Gif,
     Webp,
+    Dds,
 };
 
 /// The most file bytes ReadImageHeader and the decodes in Image/Decode.h accept; the decoder takes its input length as an int.

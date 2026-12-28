@@ -202,4 +202,19 @@ nlohmann::json AskForIndirectSlots(Rendering::IndirectSlotStats& stats, const nl
     return {{"passes", std::move(passes)}, {"draws", frame.draws}, {"reservedSlots", frame.reservedSlots}};
 }
 
+nlohmann::json BuildPipelineReadinessReport(const Rendering::FramePipelineWork::Counts& counts)
+{
+    nlohmann::json recent = nlohmann::json::array();
+    for (const Rendering::FramePipelineWork::Build& build : counts.RecentBuilds)
+        recent.push_back({{"pass", build.Pass},
+                          {"pipeline", build.Pipeline},
+                          {"ms", build.Milliseconds},
+                          {"waited", build.Kind == Rendering::FramePipelineWork::BuildKind::Waited}});
+    return {{"frameThreadCompiles", counts.Compiles},
+            {"lastFrameThreadCompile", counts.LastCompile},
+            {"frameBuilds", counts.Builds},
+            {"longestFrameBuildMs", counts.LongestBuildMs},
+            {"recentFrameBuilds", std::move(recent)}};
+}
+
 } // namespace GameEngine::Editor

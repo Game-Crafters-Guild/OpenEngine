@@ -16,6 +16,8 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -156,19 +158,40 @@ TEST(RGProfiling, ResolvesExactlyThePreviousFramesTimings)
     EXPECT_EQ(timings[1].PassId, 1u);
 }
 
-TEST(RGProfiling, ComputePassEntryCarriesItsQueue)
+namespace
 {
-    RG_REQUIRE_PROFILING_DEVICE(dev);
-    FramePools pools(dev.get());
-    RGFrame frame(dev.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
-    frame.SetProfilingEnabled(true);
+const RGFrame::RGPassTiming* FindPass(const RGFrame::RGProfilingSnapshot& profiling, const char* name)
+{
+    for (const RGFrame::RGPassTiming& pass : profiling.Passes)
+        if (std::strcmp(pass.Name, name) == 0)
+            return &pass;
+    return nullptr;
+}
 
+// The pass that RunDrawThenCullFrames adds to Draw and Cull.
+enum class ExtraPass : uint8_t
+{
+    None,
+    GraphicsBeside, // a graphics pass "Beside" that Cull does not feed: it gives Cull work to overlap
+    ComputeFirst    // a compute pass "Seed" with no inputs, declared before Draw: it opens the frame
+};
+
+// Three profiled frames of a graphics pass "Draw" and a compute pass "Cull" that reads Draw's target.
+// Returns the rows of the second frame, which the third frame resolves.
+RGFrame::RGProfilingSnapshot RunDrawThenCullFrames(IDevice* dev, RGFrame& frame, ExtraPass extra)
+{
     BufferDesc bd;
     bd.size = 256;
     bd.usage = static_cast<uint32_t>(BufferUsage::Storage);
     for (uint64_t n = 0; n < 3; ++n)
     {
         frame.BeginFrame(n);
+        if (extra == ExtraPass::ComputeFirst)
+        {
+            RGBuffer seed = frame.CreateBuffer("Seed", bd);
+            frame.AddComputePass("Seed", 0, [&](RGPassBuilder& p) { p.Write(seed); }, [](RGContext&) {});
+            frame.MarkOutput(seed);
+        }
         RGTexture t = frame.CreateTexture("T", ColorDesc());
         RGBuffer out = frame.CreateBuffer("Out", bd);
         frame.AddPass("Draw", 0, [&](RGPassBuilder& p) { p.AttachColor(0, t, {.Load = RGLoadOp::Clear}); },
@@ -176,22 +199,111 @@ TEST(RGProfiling, ComputePassEntryCarriesItsQueue)
         frame.AddComputePass("Cull", 0,
                              [&](RGPassBuilder& p)
                              {
+                                 p.RequestAsyncCompute();
                                  p.Read(t);
                                  p.Write(out);
                              },
                              [](RGContext&) {});
+        if (extra == ExtraPass::GraphicsBeside)
+        {
+            RGTexture beside = frame.CreateTexture("Beside", ColorDesc());
+            frame.AddPass("Beside", 0,
+                          [&](RGPassBuilder& p) { p.AttachColor(0, beside, {.Load = RGLoadOp::Clear}); },
+                          [](RGContext&) {});
+            frame.MarkOutput(beside);
+        }
         frame.MarkOutput(out);
         frame.Execute();
         dev->WaitForIdle();
         dev->GetQueryPool()->BeginFrame(dev->GetFrameIndex());
     }
+    return frame.LastFrameProfiling();
+}
 
-    const auto timings = frame.LastFrameProfiling().Passes;
-    ASSERT_EQ(timings.size(), 2u);
-    EXPECT_EQ(timings[0].Queue, RGQueue::Graphics);
-    EXPECT_EQ(timings[1].Queue, RGQueue::Compute);
-    EXPECT_STREQ(timings[1].Name, "Cull");
-    EXPECT_GE(timings[1].GpuSpanMs, 0.0);
+std::ptrdiff_t ComputeSubmissionCount(const RGFrame& frame)
+{
+    const auto& submissions = frame.Graph().Submissions();
+    return std::count_if(submissions.begin(), submissions.end(), [](const RGSubmission& s)
+                         { return s.PhysicalQueue == static_cast<uint8_t>(RGQueue::Compute); });
+}
+} // namespace
+
+// A row's queue is the queue that ran the pass, not the queue the pass declared.
+// A new RGFrame maps every queue onto graphics, as a device without a separate compute family does.
+TEST(RGProfiling, ComputePassOnTheSingleQueueMapReportsTheGraphicsQueue)
+{
+    RG_REQUIRE_PROFILING_DEVICE(dev);
+    FramePools pools(dev.get());
+    RGFrame frame(dev.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+    frame.SetProfilingEnabled(true);
+
+    const RGFrame::RGProfilingSnapshot profiling = RunDrawThenCullFrames(dev.get(), frame, ExtraPass::None);
+    ASSERT_EQ(ComputeSubmissionCount(frame), 0) << "every pass records on the graphics queue";
+    const RGFrame::RGPassTiming* draw = FindPass(profiling, "Draw");
+    const RGFrame::RGPassTiming* cull = FindPass(profiling, "Cull");
+    ASSERT_NE(draw, nullptr);
+    ASSERT_NE(cull, nullptr);
+    EXPECT_EQ(draw->Queue, RGQueue::Graphics);
+    EXPECT_EQ(cull->Queue, RGQueue::Graphics) << "Cull is declared for compute and runs on graphics";
+    EXPECT_GE(cull->GpuSpanMs, 0.0);
+}
+
+// A submission's label is the queue of its first pass. When a compute pass opens the frame on the single-queue
+// map, the only submission has the label Compute, and every pass still records on the graphics queue.
+TEST(RGProfiling, ComputePassThatOpensTheSingleQueueSubmissionReportsTheGraphicsQueue)
+{
+    RG_REQUIRE_PROFILING_DEVICE(dev);
+    FramePools pools(dev.get());
+    RGFrame frame(dev.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+    frame.SetProfilingEnabled(true);
+
+    const RGFrame::RGProfilingSnapshot profiling = RunDrawThenCullFrames(dev.get(), frame, ExtraPass::ComputeFirst);
+    const auto& submissions = frame.Graph().Submissions();
+    ASSERT_EQ(submissions.size(), 1u);
+    ASSERT_EQ(submissions[0].Queue, RGQueue::Compute) << "Seed opens the submission, so the label is Compute";
+    ASSERT_EQ(submissions[0].PhysicalQueue, static_cast<uint8_t>(RGQueue::Graphics));
+    ASSERT_EQ(profiling.Passes.size(), 3u);
+    for (const RGFrame::RGPassTiming& pass : profiling.Passes)
+        EXPECT_EQ(pass.Queue, RGQueue::Graphics) << pass.Name << " records on the graphics queue";
+}
+
+// With a separate compute queue, PlaceQueues moves a compute pass that no graphics work can overlap
+// into the graphics submission.
+TEST(RGProfiling, ComputePassThatPlaceQueuesMovesReportsTheGraphicsQueue)
+{
+    RG_REQUIRE_PROFILING_DEVICE(dev);
+    if (dev->GetComputeQueueFamilyIndex() == dev->GetGraphicsQueueFamilyIndex())
+        GTEST_SKIP() << "no separate compute queue family";
+    FramePools pools(dev.get());
+    RGFrame frame(dev.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+    frame.SetPhysicalQueueMap(RGFrame::kIdentityQueueMap);
+    frame.SetProfilingEnabled(true);
+
+    const RGFrame::RGProfilingSnapshot profiling = RunDrawThenCullFrames(dev.get(), frame, ExtraPass::None);
+    ASSERT_EQ(ComputeSubmissionCount(frame), 0) << "nothing runs beside Cull, so Cull moves to graphics";
+    const RGFrame::RGPassTiming* cull = FindPass(profiling, "Cull");
+    ASSERT_NE(cull, nullptr);
+    EXPECT_EQ(cull->Queue, RGQueue::Graphics);
+}
+
+TEST(RGProfiling, ComputePassBesideGraphicsWorkReportsTheComputeQueue)
+{
+    RG_REQUIRE_PROFILING_DEVICE(dev);
+    if (dev->GetComputeQueueFamilyIndex() == dev->GetGraphicsQueueFamilyIndex())
+        GTEST_SKIP() << "no separate compute queue family";
+    FramePools pools(dev.get());
+    RGFrame frame(dev.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+    frame.SetPhysicalQueueMap(RGFrame::kIdentityQueueMap);
+    frame.SetProfilingEnabled(true);
+
+    const RGFrame::RGProfilingSnapshot profiling = RunDrawThenCullFrames(dev.get(), frame, ExtraPass::GraphicsBeside);
+    ASSERT_EQ(ComputeSubmissionCount(frame), 1) << "Beside gives Cull work to overlap, so Cull keeps its queue";
+    const RGFrame::RGPassTiming* cull = FindPass(profiling, "Cull");
+    const RGFrame::RGPassTiming* beside = FindPass(profiling, "Beside");
+    ASSERT_NE(cull, nullptr);
+    ASSERT_NE(beside, nullptr);
+    EXPECT_EQ(cull->Queue, RGQueue::Compute);
+    EXPECT_EQ(beside->Queue, RGQueue::Graphics);
 }
 
 // A missed slot collection (the caller-order contract violated) must surface

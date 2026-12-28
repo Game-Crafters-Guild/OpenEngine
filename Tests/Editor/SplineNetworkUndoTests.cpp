@@ -1,8 +1,10 @@
 #include <gtest/gtest.h>
 
+#include "UndoRedo/DeleteEntitiesCommand.h"
 #include "UndoRedo/Spline/SplineNetworkRecordCommand.h"
 #include "UndoRedo/Spline/SplineUndoHelpers.h"
 #include "UndoRedo/UndoRedoService.h"
+#include "UndoStepAt.h"
 
 #include "Components/Name.h"
 #include "Components/Spline/SplineComponent.h"
@@ -15,10 +17,12 @@
 #include "Spline/SplineData.h"
 #include "SplineECS/SplineNetwork.h"
 #include "SplineECS/SplineService.h"
+#include "SplineRecipes/SplineRebuildGate.h"
 
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -84,6 +88,15 @@ class SplineNetworkUndoTest : public ::testing::Test
         return entity;
     }
 
+    // The position of `point` along X; no value when the entity has no points.
+    std::optional<float32> PointX(ECS::EntityHandle entity, uint32 point) const
+    {
+        const Spline::SplineData* data = m_World->HasComponent<Components::SplineComponent>(entity)
+                                             ? SplineECS::SplineService::Get().GetSplineData(SplineOf(entity))
+                                             : nullptr;
+        return data && point < data->Points.size() ? std::optional(data->Points[point].Position.x) : std::nullopt;
+    }
+
     SplineECS::SplineHandle SplineOf(ECS::EntityHandle entity) const
     {
         const auto* spline = m_World->GetComponent<Components::SplineComponent>(entity);
@@ -96,6 +109,36 @@ class SplineNetworkUndoTest : public ::testing::Test
         Editor::SplineUndo::CommitSplineDataOneShot(&SplineECS::SplineService::Get(), SplineOf(entity), m_World.get(), entity,
                                         nullptr, &m_Undo, "Move Spline Point",
                                         [&](Spline::SplineData* data) { data->SetPointPosition(point, position); });
+    }
+
+    // The whole road moves by `offset` in one undo step, so its length stays the same.
+    void Shift(ECS::EntityHandle entity, const Vector3& offset)
+    {
+        Editor::SplineUndo::CommitSplineDataOneShot(
+            &SplineECS::SplineService::Get(), SplineOf(entity), m_World.get(), entity, nullptr, &m_Undo, "Move Spline",
+            [&](Spline::SplineData* data)
+            {
+                for (uint32 point = 0; point < data->Points.size(); ++point)
+                    data->SetPointPosition(point, data->Points[point].Position + offset);
+            });
+    }
+
+    // What the gate of each spline recipe compares to see an edit of its spline.
+    SplineRecipes::SplineObservedInputs Observe(ECS::EntityHandle entity) const
+    {
+        const SplineECS::SplineHandle handle = SplineOf(entity);
+        return SplineRecipes::ObserveSpline(SplineECS::SplineService::Get(), handle.Index(), handle.Generation(), {}, {});
+    }
+
+    // The step just taken moved the only crossing to `crossingX`, and a recipe on `road` that had
+    // read `last` sees an edit.
+    void ExpectMoveIsSeen(ECS::EntityHandle road, float32 crossingX, SplineRecipes::SplineObservedInputs& last)
+    {
+        Derive();
+        EXPECT_NE(NodeAt(crossingX, 0.0f), nullptr) << "the network kept the crossing of the step before";
+        const SplineRecipes::SplineObservedInputs now = Observe(road);
+        EXPECT_FALSE(now == last) << "a recipe on the road takes the step for no change";
+        last = now;
     }
 
     void Derive() { SplineNetwork::Get().Update(*m_World); }
@@ -122,7 +165,7 @@ class SplineNetworkUndoTest : public ::testing::Test
     {
         ASSERT_NE(command, nullptr);
         m_Undo.Execute(std::move(command));
-        EXPECT_STREQ(m_Undo.GetUndoNameAt(m_Undo.GetUndoCount() - 1), expectedName);
+        EXPECT_STREQ(NewestUndoStep(m_Undo).GetName(), expectedName);
         Derive();
     }
 
@@ -133,6 +176,34 @@ class SplineNetworkUndoTest : public ::testing::Test
     bool m_OwnsSplines = false;
     bool m_OwnsNetwork = false;
 };
+
+// Two undos in a row, then two redos: the crossing follows each one, and a recipe on the road sees
+// each one as an edit. The road keeps its length, so only the version tells the steps apart.
+TEST_F(SplineNetworkUndoTest, EachUndoAndRedoOfTwoMovesIsSeenAsAnEdit)
+{
+    AddRoad("High Street", {{-50.0f, 0.0f, 0.0f}, {50.0f, 0.0f, 0.0f}});
+    const ECS::EntityHandle ford = AddRoad("Ford Road", {{10.0f, 0.0f, -50.0f}, {10.0f, 0.0f, 50.0f}});
+    Derive();
+    Shift(ford, {10.0f, 0.0f, 0.0f});
+    Derive();
+    Shift(ford, {10.0f, 0.0f, 0.0f});
+    Derive();
+    ASSERT_NE(NodeAt(30.0f, 0.0f), nullptr);
+
+    SplineRecipes::SplineObservedInputs last = Observe(ford);
+    for (const float32 crossingX : {20.0f, 10.0f})
+    {
+        SCOPED_TRACE(crossingX);
+        m_Undo.Undo();
+        ExpectMoveIsSeen(ford, crossingX, last);
+    }
+    for (const float32 crossingX : {20.0f, 30.0f})
+    {
+        SCOPED_TRACE(crossingX);
+        m_Undo.Redo();
+        ExpectMoveIsSeen(ford, crossingX, last);
+    }
+}
 
 // The rule rides on its meeting through a drag that ends it, a clear of the held record, and
 // the undo and redo of both.
@@ -244,6 +315,30 @@ TEST_F(SplineNetworkUndoTest, AttachAndDetachAreUndoSteps)
     Derive();
     ASSERT_NE(NodeAt(10.0f, 0.0f), nullptr);
     EXPECT_EQ(NodeAt(10.0f, 0.0f)->RuleHolder, church);
+}
+
+// The undo of a delete brings the entity back with its points, and the undo of the drag before the delete finds them.
+TEST_F(SplineNetworkUndoTest, UndoOfADeleteAndThenOfADragMovesThePointBack)
+{
+    // As EditorApplication and EngineCore do.
+    SplineECS::SplineService::RegisterWorldHooks(*m_World);
+    SplineECS::SplineService::Get().KeepReleasedSplinesOf(m_World->GetWorldId());
+    const ECS::EntityHandle road = AddRoad("High Street", {{-50.0f, 0.0f, 0.0f}, {50.0f, 0.0f, 0.0f}});
+    Drag(road, 1, {60.0f, 0.0f, 0.0f});
+    m_Undo.Execute(std::make_unique<Editor::DeleteEntitiesCommand>("Delete Entity", m_World.get(), nullptr,
+                                                                   std::vector<ECS::EntityHandle>{road}));
+    ASSERT_FALSE(m_World->IsValid(road));
+
+    m_Undo.Undo();
+    EXPECT_EQ(PointX(road, 1), 60.0f) << "undo of the delete";
+    m_Undo.Undo();
+    EXPECT_EQ(PointX(road, 1), 50.0f) << "undo of the drag";
+    m_Undo.Redo();
+    EXPECT_EQ(PointX(road, 1), 60.0f) << "redo of the drag";
+    m_Undo.Redo();
+    EXPECT_FALSE(m_World->IsValid(road));
+    m_Undo.Undo();
+    EXPECT_EQ(PointX(road, 1), 60.0f) << "undo of the second delete";
 }
 
 // A record with two meetings of its pair in reach is held until Keep lands it on one; undo

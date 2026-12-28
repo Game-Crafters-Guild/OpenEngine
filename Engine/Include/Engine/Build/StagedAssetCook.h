@@ -15,23 +15,25 @@ class WorkStealingThreadPool;
 namespace GameEngine
 {
 class AssetRegistry;
+class EditorOnlyComponentNames;
 class ParserRegistry;
 struct AssetManifest;
 struct TexturePackageCookStats;
 class TextureCookWorkers;
 
-/// The build's cook of the content it staged: strips the editor-only components from the staged
+/// The build's cook of the content it staged: strips the components that `editorOnly` names from the staged
 /// scenes (StripEditorOnlyComponentsFromStagedScenes), bakes the staged textures from the tree's
 /// `.assetmanifest` (StagePackagedTextureCooks, spread across `textureWorkers` when
 /// given, the manifest parsed on `manifestParsePool` when given), then rewrites every asset whose
 /// parser has a packaged form (CookStagedAssets). Returns false at the first failure, with `error`
 /// naming it, and when `cancelRequested` returns true; the build then fails and publishes nothing.
+/// `replacedTextureSources` gets each staged texture source that a payload replaced, for PackStagedContent.
 bool CookStagedContent(const std::filesystem::path& contentRoot, const AssetManifest& manifest,
                        const AssetRegistry& registry, const ParserRegistry& parsers,
-                       TextureCookWorkers* textureWorkers,
+                       const EditorOnlyComponentNames& editorOnly, TextureCookWorkers* textureWorkers,
                        JobSystem::WorkStealingThreadPool* manifestParsePool,
                        const std::function<bool()>& cancelRequested, TexturePackageCookStats& textureStats,
-                       std::string& error);
+                       std::vector<std::filesystem::path>& replacedTextureSources, std::string& error);
 
 /// Rewrites every staged asset whose parser has a packaged form (AssetParser::CookForPackage)
 /// in place, under `contentRoot`, the directory the manifest's output paths are relative to.
@@ -43,10 +45,14 @@ bool CookStagedAssets(const std::filesystem::path& contentRoot, const AssetManif
                       const ParserRegistry& parsers, const std::function<bool()>& cancelRequested,
                       std::string& error);
 
-/// Packs the shader cache folder `<contentRoot>/.Cache/Shaders` and `lodCaches` (files under `contentRoot`) into
-/// `<contentRoot>/Content.gepak`, each at its path under `contentRoot`, then removes the loose files. With nothing to
-/// pack it writes no archive. False with `error` naming the file that could not be packed, written or removed.
-bool PackStagedContent(const std::filesystem::path& contentRoot,
-                       const std::vector<std::filesystem::path>& lodCaches,
-                       std::string& error);
+/// Packs into `<contentRoot>/Content.gepak` the shader cache, `lodCaches`, the Tex folders, the cooked terrain folder,
+/// the engine files a Player opens by name and the impostor folder, the manifest's Packed entries but a library, a
+/// license or a file in a bundle folder (StagedAssetPlacements), and each shader file that is no Loose manifest entry;
+/// then removes what it packed, the stage stamp and the folders left empty. Writes no archive when nothing packs; false
+/// with `error` naming what failed.
+/// An entry whose staged file is in `replacedTextureSources` (CookStagedContent) ships as its packed payload; any other
+/// Packed entry with no staged file fails the pack.
+bool PackStagedContent(const std::filesystem::path& contentRoot, const AssetManifest& manifest,
+                       const std::vector<std::filesystem::path>& replacedTextureSources,
+                       const std::vector<std::filesystem::path>& lodCaches, std::string& error);
 } // namespace GameEngine

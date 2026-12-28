@@ -33,6 +33,7 @@
 #include "SceneView/SceneViewport/SceneViewport.h"
 #include "SceneView/SceneViewport/SceneViewportDropServices.h"
 #include "SceneView/SceneViewport/SceneViewportEdits.h"
+#include "Types/PathUtils.h"
 #include "UI/Interaction/DragDrop/DragDropManager.h"
 #include "UI/Interaction/Payload.h"
 #include "UI/UIManager.h"
@@ -80,17 +81,6 @@ std::vector<ECS::EntityHandle> GatherDropPreviewEntities(
     if (previewBillboard.IsValid())
         ignore.push_back(previewBillboard);
     return ignore;
-}
-
-void DestroyModelHierarchy(ECS::World& world, const Engine::Renderer::ModelEntityResult& model)
-{
-    if (!model.IsValid())
-        return;
-    // Submeshes first, then the root. A single-submesh model's root is one of
-    // its submeshes; the set destroy ignores the duplicate.
-    std::vector<ECS::EntityHandle> doomed = model.submeshEntities;
-    doomed.push_back(model.rootEntity);
-    world.DestroyEntitiesImmediate(doomed);
 }
 
 // The absolute path of the asset a bookmark names by GUID, or empty when the registry does not know it.
@@ -217,6 +207,7 @@ void SceneViewportDrop::CompleteSceneAssetDrop(ECS::World& world,
     const SceneViewportDropServices* services = Services();
     if (!services || !services->OnDropComplete || roots.empty())
         return;
+    Editor::GivePlacesToNewRows(world, roots);
     SceneViewportEdits edits(world, m_Pane.GetBinding());
     services->OnDropComplete(edits, roots, before.Items, before.Anchor);
 }
@@ -406,7 +397,7 @@ void SceneViewportDrop::PerformOnlineAssetDrop(const Editor::OnlineAssetDragPayl
                     Editor::RunWhenAssetLoaded(assets, assetGuid, AssetLoadPriority::High, &m_Pane, worldPtr,
                         [this, renderServices, worldPtr, assetGuid, mainFilePath, name = item.name, worldPos, before]()
                         { SpawnDeferredModelDrop(worldPtr, renderServices, assetGuid, mainFilePath, name, worldPos, before); },
-                        mainFilePath.filename().string());
+                        PathToUtf8(mainFilePath.filename()));
                     continue;
                 }
                 const double loadMs = MillisecondsSince(loadStart);
@@ -441,8 +432,6 @@ void SceneViewportDrop::PerformOnlineAssetDrop(const Editor::OnlineAssetDragPayl
                                 "[ModelLoad] SceneDrop(Polyhaven) '{}': TOTAL {:.1f}ms | assetLoad {:.1f}ms | create {:.1f}ms | exportMats {:.1f}ms",
                                 item.slug, MillisecondsSince(dropStart), loadMs, createMs, exportMs);
                             Editor::PlaceDroppedRoot(*world, result.rootEntity, worldPos);
-                            Editor::AppendUnorderedRootsToHierarchyEnd(
-                                *world, std::span(&result.rootEntity, 1));
                             droppedRoots.push_back(result.rootEntity);
                             continue;
                         }
@@ -771,7 +760,7 @@ void SceneViewportDrop::PerformDrop(const UI::Interaction::DropRequest& request)
                             if (sprite.IsValid())
                                 CompleteDeferredDrop(*worldPtr, sprite, before);
                         },
-                        filePath.filename().string());
+                        PathToUtf8(filePath.filename()));
                     return;
                 }
                 ECS::EntityHandle sprite = Editor::CreateSpriteEntityFromTexture(
@@ -816,7 +805,7 @@ void SceneViewportDrop::PerformDrop(const UI::Interaction::DropRequest& request)
             if (!flareEntity.IsValid())
                 continue;
 
-            world->AddComponentImmediate(flareEntity, Components::MakeName(absPath.stem().string()));
+            world->AddComponentImmediate(flareEntity, Components::MakeName(PathToUtf8(absPath.stem())));
 
             Components::Transform transform{};
             transform.Position = worldPos;
@@ -825,7 +814,6 @@ void SceneViewportDrop::PerformDrop(const UI::Interaction::DropRequest& request)
             Components::LensFlareSource source{};
             source.Flare.Set(flareGuid);
             world->AddComponentImmediate(flareEntity, source);
-            Editor::AppendUnorderedRootsToHierarchyEnd(*world, std::span(&flareEntity, 1));
             droppedRoots.push_back(flareEntity);
             continue;
         }
@@ -847,7 +835,8 @@ void SceneViewportDrop::PerformDrop(const UI::Interaction::DropRequest& request)
             if (assets.IsAssetLoaded(assetGuid))
             {
                 const ECS::EntityHandle root =
-                    SpawnDroppedModel(*world, *renderServices, assetGuid, absPath, absPath.stem().string(), worldPos);
+                    SpawnDroppedModel(*world, *renderServices, assetGuid, absPath, PathToUtf8(absPath.stem()),
+                                      worldPos);
                 if (root.IsValid())
                     droppedRoots.push_back(root);
                 continue;
@@ -856,10 +845,10 @@ void SceneViewportDrop::PerformDrop(const UI::Interaction::DropRequest& request)
             Editor::RunWhenAssetLoaded(assets, assetGuid, AssetLoadPriority::High, &m_Pane, worldPtr,
                 [this, renderServices, worldPtr, assetGuid, absPath, worldPos, before]()
                 {
-                    SpawnDeferredModelDrop(worldPtr, renderServices, assetGuid, absPath, absPath.stem().string(), worldPos,
-                                           before);
+                    SpawnDeferredModelDrop(worldPtr, renderServices, assetGuid, absPath, PathToUtf8(absPath.stem()),
+                                           worldPos, before);
                 },
-                absPath.filename().string());
+                PathToUtf8(absPath.filename()));
             continue;
         }
 
@@ -918,7 +907,6 @@ ECS::EntityHandle SceneViewportDrop::SpawnDroppedModel(ECS::World& world,
         return {};
     Editor::ExportModelMaterials(modelPath, modelGuid, result.submeshEntities, world, assets);
     Editor::PlaceDroppedRoot(world, result.rootEntity, worldPos);
-    Editor::AppendUnorderedRootsToHierarchyEnd(world, std::span(&result.rootEntity, 1));
     return result.rootEntity;
 }
 
@@ -983,7 +971,7 @@ bool SceneViewportDrop::PollDragPreviewDownload()
     {
         if (!image.HasContent())
         {
-            assets.UnloadAssetAsync(assetGuid).wait();
+            assets.UnloadAsset(assetGuid);
             return movedFromCache;
         }
     }
@@ -1007,7 +995,7 @@ void SceneViewportDrop::ClearDropPreviewModel()
 {
     ECS::World* world = m_Pane.GetWorld();
     if (m_DropPreviewModel.has_value() && world)
-        DestroyModelHierarchy(*world, *m_DropPreviewModel);
+        Editor::DestroyDroppedModel(*world, m_DropPreviewModel->rootEntity);
     m_DropPreviewModel.reset();
     m_DropPreviewAssetGuid = {};
 
@@ -1371,7 +1359,7 @@ void SceneViewportDrop::SetAssetFilesDropPreview(UI::Interaction::DragDropManage
         if (!modelAsset || !modelAsset->IsLoaded())
             return;
 
-        const std::string name = std::string("(Preview) ") + first.stem().string();
+        const std::string name = "(Preview) " + PathToUtf8(first.stem());
         Engine::Renderer::ModelEntityResult created = Engine::Renderer::ModelEntityFactory::CreateFromModel(
             *renderServices, *world, *modelAsset, assetGuid, name, Editor::GetFbxModelEntityFactoryOptions(first));
         if (!created.IsValid())

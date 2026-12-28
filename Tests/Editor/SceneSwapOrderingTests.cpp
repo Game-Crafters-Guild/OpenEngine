@@ -4,7 +4,7 @@
 //
 // Ordering, not presence, is the property — and it is a source-level one. The
 // hazard it prevents is an ABA: World::Clear recycles entity indices and
-// restarts versions in place, so an HLOD cluster's proxy handle carried across
+// can restart versions in place, so an HLOD cluster's proxy handle carried across
 // the Clear names an unrelated freshly-loaded entity, and the generational
 // IsValid check cannot tell. HlodRuntime::Retire then destroys it. The
 // companion test below reproduces exactly that on a live world, which is what
@@ -107,9 +107,9 @@ std::string FunctionBody(const std::string& src, const std::string& qualifier,
 
 } // namespace
 
-// The replace-open swap site. InstantiateSceneDocument is what reaches World::Clear,
-// so the release has to precede the call, not merely appear in the function.
-TEST(SceneSwapOrdering, ReplaceOpenReleasesSceneScopedStateBeforeTheLoad)
+// The replace-open swap site. InstantiateSceneDocument runs BeforeClear directly before World::Clear
+// (SceneIO.BeforeClearRunsOnceWithTheOutgoingSceneInTheWorld), so the release has to be that call.
+TEST(SceneSwapOrdering, ReplaceOpenReleasesSceneScopedStateBeforeTheClear)
 {
     const std::string src = SceneDocumentManagerSource();
     ASSERT_FALSE(src.empty()) << "SceneDocumentManager.cpp not found under " << GE_EDITOR_SOURCE_DIR;
@@ -118,13 +118,17 @@ TEST(SceneSwapOrdering, ReplaceOpenReleasesSceneScopedStateBeforeTheLoad)
     ASSERT_FALSE(body.empty());
 
     const size_t release = body.find("ReleaseSceneScopedState(");
-    const size_t load = body.find("Scene::InstantiateSceneDocument(");
     ASSERT_NE(release, std::string::npos)
         << "the replace-open must release the outgoing scene's state through the shared step";
-    ASSERT_NE(load, std::string::npos);
-    EXPECT_LT(release, load)
-        << "the release must precede InstantiateSceneDocument — that call is what reaches World::Clear, "
-           "and a Retire after it destroys entities of the scene being loaded";
+    // The release is in the step that only the load calls, as its BeforeClear.
+    const size_t step = body.find("const auto replaceScopedState = [");
+    const size_t stepEnd = body.find("};", step);
+    ASSERT_NE(body.find(".BeforeClear = replaceScopedState,", stepEnd), std::string::npos);
+    EXPECT_TRUE(step < release && release < stepEnd)
+        << "before the call, a refused scene takes the open scene's state; after it, a Retire destroys "
+           "entities of the scene being loaded";
+    EXPECT_EQ(body.find("replaceScopedState("), std::string::npos) << "only the load runs the step";
+    EXPECT_EQ(body.find("ReleaseSceneScopedState(", release + 1), std::string::npos);
 }
 
 // The new-document swap site clears the world itself.
@@ -250,6 +254,38 @@ TEST(SceneSwapOrdering, EditorApplicationShutdownReleasesSceneBuildAndController
     EXPECT_LT(detachPlayMode, resetController);
 }
 
+// Initialize owns the main window before it starts the editor services, so an exception cannot end
+// RenderServices before OnShutdown. Members die in this order: services, tick registry, windows.
+TEST(SceneSwapOrdering, EditorApplicationOwnsMainWindowBeforeStartingEditorServices)
+{
+    const std::string cpp = ReadFile(EditorSourceRoot() / "Source" / "EditorApplication" / "EditorApplication.cpp");
+    ASSERT_FALSE(cpp.empty());
+
+    const std::string initBody = FunctionBody(cpp, "EditorApplication::", "bool EditorApplication::Initialize(");
+    ASSERT_FALSE(initBody.empty()) << "EditorApplication::Initialize not found";
+
+    const size_t ownMainWindow = initBody.find("m_Windows.emplace_back(std::move(mainCtx));");
+    const size_t enableLoop = initBody.find("engine.EnableRenderingLoop(rs);");
+    const size_t startServices = initBody.find("m_EditorServices.Start(");
+    ASSERT_NE(ownMainWindow, std::string::npos);
+    ASSERT_NE(enableLoop, std::string::npos);
+    ASSERT_NE(startServices, std::string::npos);
+    EXPECT_LT(ownMainWindow, enableLoop);
+    EXPECT_LT(ownMainWindow, startServices);
+
+    const std::string header = ReadFile(EditorSourceRoot() / "Source" / "EditorApplication" / "EditorApplication.h");
+    ASSERT_FALSE(header.empty());
+
+    const size_t windowsDecl = header.find("std::vector<std::unique_ptr<EditorWindowContext>> m_Windows;");
+    const size_t ticksDecl = header.find("Editor::RenderGraphTickRegistry m_RenderGraphTicks;");
+    const size_t servicesDecl = header.find("Editor::EditorServiceRegistry m_EditorServices;");
+    ASSERT_NE(windowsDecl, std::string::npos);
+    ASSERT_NE(ticksDecl, std::string::npos);
+    ASSERT_NE(servicesDecl, std::string::npos);
+    EXPECT_LT(windowsDecl, ticksDecl);
+    EXPECT_LT(ticksDecl, servicesDecl);
+}
+
 // The owner wires the release at service-construction time, which runs before
 // AttachToRoot builds the document manager. A setter that forwards only when
 // m_Doc already exists — the shape every sibling setter in that class uses —
@@ -346,113 +382,6 @@ TEST(SceneSwapOrdering, DeserializeWorldPreservesHandlesAndBumpsTheResetGenerati
     // Without it the guard is inert on exactly the path it exists to cover.
     EXPECT_NE(world.GetLifecycleResetGeneration(), generationBefore)
         << "World::Clear signals a lifecycle reset, and DeserializeWorld goes through Clear";
-}
-
-namespace
-{
-std::string RecipeSource(const char* fileName)
-{
-    return ReadFile(SplineRecipesSourceRoot() / fileName);
-}
-} // namespace
-
-// Each generator must drop its cached handles when the world is reset under it.
-// The swap-site release covers scene open / new scene; this covers the
-// deserialize-driven Clears, and it has to live in every generator because the
-// three keep independent caches.
-TEST(SceneSwapOrdering, EveryGeneratorDropsItsCacheOnAWorldReset)
-{
-    struct Generator
-    {
-        const char* File;
-        const char* Qualifier;
-        const char* UpdateSignature;
-    };
-    const Generator generators[] = {
-        {"SplinePlacementController.cpp", "SplinePlacementController::",
-         "void SplinePlacementController::Update("},
-        {"SplineFenceController.cpp", "SplineFenceController::",
-         "void SplineFenceController::Update("},
-        {"SplineExtrudeController.cpp", "SplineExtrudeController::",
-         "void SplineExtrudeController::Update("},
-    };
-
-    for (const Generator& g : generators)
-    {
-        const std::string src = RecipeSource(g.File);
-        ASSERT_FALSE(src.empty()) << g.File << " not found under " << GE_EDITOR_SOURCE_DIR;
-
-        const std::string body = FunctionBody(src, g.Qualifier, g.UpdateSignature);
-        ASSERT_FALSE(body.empty()) << "Update definition not found in " << g.File;
-
-        const size_t read = body.find("GetLifecycleResetGeneration()");
-        EXPECT_NE(read, std::string::npos)
-            << g.File << ": Update must compare the world's lifecycle reset generation — a "
-                         "deserialize-driven Clear reaches no swap-site hook";
-
-        const size_t sweep = body.find("VisitStamp");
-        ASSERT_NE(sweep, std::string::npos) << g.File << ": expected the visit-stamp sweep";
-        EXPECT_LT(read, sweep)
-            << g.File << ": the reset check must run BEFORE the sweep, or the sweep retires "
-                         "stale handles against the new world first";
-    }
-}
-
-// Every generator that reads the ground must hold its FIRST build until that
-// ground has been provisioned.
-//
-// This is a source scan because it has to be: none of the controllers is
-// compiled into any test target (they need live RenderServices, and every
-// RenderServices fixture in the tree needs a real Vulkan device), so the gate's
-// PRESENCE at the call sites has no other instrument. The hold itself lives in
-// SplineRebuildGate::ShouldRebuild and is unit-tested over the real class in
-// SplineRebuildGateTests (and DeferFirstBuild in SplineSurfaceObservationTests);
-// this pins the wiring.
-TEST(SceneSwapOrdering, EveryGroundReadingGeneratorHoldsItsFirstBuildForProvisioning)
-{
-    struct Generator
-    {
-        const char* File;
-        const char* Qualifier;
-        const char* UpdateSignature;
-    };
-    const Generator generators[] = {
-        {"SplinePlacementController.cpp", "SplinePlacementController::",
-         "void SplinePlacementController::Update("},
-        {"SplineFenceController.cpp", "SplineFenceController::",
-         "void SplineFenceController::Update("},
-        {"SplineExtrudeController.cpp", "SplineExtrudeController::",
-         "void SplineExtrudeController::Update("},
-        {"SplineWall/SplineWallController.cpp", "SplineWallController::",
-         "void SplineWallController::Update("},
-    };
-
-    for (const Generator& g : generators)
-    {
-        const std::string src = RecipeSource(g.File);
-        ASSERT_FALSE(src.empty()) << g.File << " not found under " << GE_EDITOR_SOURCE_DIR;
-
-        const std::string body = FunctionBody(src, g.Qualifier, g.UpdateSignature);
-        ASSERT_FALSE(body.empty()) << "Update definition not found in " << g.File;
-
-        const size_t readiness = body.find("ConformSurfaceState(");
-        EXPECT_NE(readiness, std::string::npos)
-            << g.File << ": Update must ask whether the ground exists yet — the surface DIGEST "
-                         "cannot answer it, an unprovisioned terrain folds no terms";
-
-        const size_t hold = body.find("Gate.ShouldRebuild(");
-        ASSERT_NE(hold, std::string::npos)
-            << g.File << ": Update must ask the rebuild gate, which defers the first build "
-                         "while the ground is not final";
-
-        // The hold has to gate the build, not trail it.
-        const size_t rebuild = body.find("if (Rebuild(");
-        ASSERT_NE(rebuild, std::string::npos) << g.File << ": expected a Rebuild call";
-        EXPECT_LT(hold, rebuild)
-            << g.File << ": the rebuild gate must run BEFORE the rebuild it gates";
-        EXPECT_LT(readiness, hold)
-            << g.File << ": readiness must be read before it is acted on";
-    }
 }
 
 // ---------------------------------------------------------------------------

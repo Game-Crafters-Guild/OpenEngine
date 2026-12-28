@@ -79,6 +79,10 @@ constexpr float kFullPoolSplitPx = 6.0f;
 // A split threshold that keeps the walk pose's rest tree on the near-bias contention ramp, between its
 // foot (0.50) and its top (0.90), where the contention moves with the live count.
 constexpr float kContendedSplitPx = 12.0f;
+// A split threshold that keeps the far-field pose's rest tree on the contention ramp.
+constexpr float kFarFieldSplitPx = 6.0f;
+// A split threshold whose walk-pose tree asks for more than the pool holds.
+constexpr float kOverfullSplitPx = 4.0f;
 // Updates per stage. A stage converges in well under this many (the parent-metric suite converges in
 // 140); the rest stage then has to stay quiet for kQuietUpdates more.
 constexpr uint32_t kStageUpdates = 160u;
@@ -104,10 +108,9 @@ constexpr uint32_t kAreaMetricRestUpdates = 24u;
 constexpr float kJiggleM = 0.01f;
 constexpr uint32_t kJiggleUpdates = 48u;
 constexpr uint32_t kJiggleCounted = 32u;
-// The water plane the render feature sends for an authored opaque surface: the margin under the surface where
-// the seabed still refines (CBTRenderFeature.cpp kOpaqueWaterMarginM) and the coarsen factor of a facet under it
-// (kSubmergedCoarsen).
-constexpr float kWaterMarginM = 2.0f;
+// The water plane the render feature sends for an authored opaque surface: a faint path of 0 (opaque water, which
+// coarsens the seabed kCBTWaterShoreSlackM under it) and the coarsen factor of a facet there (kCBTSubmergedCoarsen).
+constexpr float kOpaqueWaterPathM = 0.0f;
 constexpr float kSubmergedCoarsen = 8.0f;
 // Water surfaces (world Y, m) under the shore poses' eye, 72.8 m. The ground on their eye planes spans 4.2 m to
 // 49.9 m, so each surface puts shorelines on the eye plane beside the eye.
@@ -148,6 +151,10 @@ const Arrival kArrivals[] = {
     {"walk", Above(256.0f, 2.0f, 64.0f, 0.0f, -4.0f), Above(256.0f, 2.0f, 100.0f, 0.0f, -10.0f),
      Above(256.0f, 302.0f, 64.0f, 0.0f, -4.0f)},
 };
+
+// 2 m over the corner at the origin, looking across the terrain: the near-bias far radius is under 300 m and the
+// diagonal is 724 m.
+const Pose kFarFieldPose = Above(2.0f, 2.0f, 2.0f, 45.0f, -2.0f);
 
 // A view along the ground from 30 m above the middle of the terrain, turned to `yawDeg`.
 Pose ShorePose(float yawDeg)
@@ -197,8 +204,9 @@ void ApplyShaping(CBTFrameParams& params, const Shaping& shaping, float nearBias
     if (shaping.WaterY)
     {
         params.WaterPlane[0] = *shaping.WaterY;
-        params.WaterPlane[1] = kWaterMarginM;
+        params.WaterPlane[1] = kOpaqueWaterPathM;
         params.WaterPlane[2] = kSubmergedCoarsen;
+        params.WaterShore = GameEngine::Mathematics::Vector4(kCBTWaterShoreSlackM, 0.0f, 0.0f, 0.0f);
     }
 }
 
@@ -258,6 +266,10 @@ struct RestTrace
     uint32_t RestStillMax = 0;
     int32_t KeepStepMax = 0;            // the highest off-frustum keep step over both stages
     uint32_t RestUpdatesChanging = 0; // the rest updates up to the last one that split or merged anything
+    uint32_t FirstSwing = 0;          // the first change of the live count past the latch's deadband at rest
+    std::vector<uint32_t> RestLive;   // the live count after each rest update
+    int32_t RestLatchEnd = 0;         // the rest latch (kWQRestLiveCount) of the last rest update
+    uint32_t RestLatchMoves = 0;      // the rest updates whose latch differs from the one before
     bool Quiet = false;
 };
 
@@ -432,10 +444,20 @@ class CBTRestSettle : public ::testing::Test
         t.RestLiveMin = t.MotionLive;
         c.Settle = kSettleLasted;
         uint32_t quiet = 0;
+        const uint32_t deadband = kDefaultBisectorPoolSize / kRestLatchDeadbandDivisor;
+        t.RestLive.reserve(kStageUpdates);
+        t.RestLatchEnd = inst.ReadWorkQueueCounter(kWQRestLiveCount);
         for (uint32_t i = 0; i < kStageUpdates; ++i)
         {
             RunUpdate(inst, c, p);
             const CBTTessellationStats s = inst.ReadTessellationStats();
+            const uint32_t before = t.RestLive.empty() ? t.MotionLive : t.RestLive.back();
+            const uint32_t swing = s.LiveCount > before ? s.LiveCount - before : before - s.LiveCount;
+            t.FirstSwing = t.FirstSwing == 0u && swing > deadband ? swing : t.FirstSwing;
+            t.RestLive.push_back(s.LiveCount);
+            const int32_t latch = inst.ReadWorkQueueCounter(kWQRestLiveCount);
+            t.RestLatchMoves += latch != t.RestLatchEnd ? 1u : 0u;
+            t.RestLatchEnd = latch;
             t.RestLiveMin = std::min(t.RestLiveMin, s.LiveCount);
             t.RestLiveEnd = s.LiveCount;
             t.KeepStepMax = std::max(t.KeepStepMax, s.OffFrustumKeepStep);
@@ -669,7 +691,7 @@ TEST_F(CBTRestSettle, NoMergeFlagStandsOnADiamondThatCanMerge)
 // alternate updates forever. Kernel_Reset latches the live count on every update with moving inputs; at
 // rest the latch follows only a move larger than 1/kRestLatchDeadbandDivisor of the pool, which a camera
 // jump's rebuild makes and a rest's own flips do not. The depth-target classify sets the live count
-// exactly: 2^depth facets.
+// exactly: 2^depth facets, whatever the latch.
 TEST_F(CBTRestSettle, TheRestLatchFollowsOnlyLargeMovesAtRest)
 {
     CBTInstance inst;
@@ -685,6 +707,10 @@ TEST_F(CBTRestSettle, TheRestLatchFollowsOnlyLargeMovesAtRest)
         return inst.ReadTessellationStats().LiveCount;
     };
     auto latched = [&] { return static_cast<uint32_t>(inst.ReadWorkQueueCounter(kWQRestLiveCount)); };
+    auto bracket = [&] {
+        return std::pair<int32_t, int32_t>(inst.ReadWorkQueueCounter(kWQRestBracketLow),
+                                           inst.ReadWorkQueueCounter(kWQRestBracketHigh));
+    };
 
     const uint32_t moving = run(8u, 0u);
     ASSERT_EQ(moving, 256u);
@@ -699,7 +725,127 @@ TEST_F(CBTRestSettle, TheRestLatchFollowsOnlyLargeMovesAtRest)
     ASSERT_EQ(large, 65536u);
     EXPECT_NE(latched(), moving) << "at rest a move past the deadband moves the latch";
     EXPECT_LE(large - latched(), deadband) << "the latch ends within the deadband of the tree it follows";
+
+    // After a turn at rest the latch bisects the bracket of its last two values. The fall turns the latch: it brackets
+    // 32768..65536, halves the bracket down to its low end, and the quiet tree then asks the latch past that end.
+    const uint32_t fallen = run(12u, 1u);
+    ASSERT_EQ(fallen, 4096u);
+    EXPECT_EQ(latched(), fallen) << "a quiet tree past the bracket end the latch stands on moves the latch in full";
+    EXPECT_EQ(bracket(), std::make_pair(0, 0)) << "a quiet tree past the bracket end the latch stands on ends the bracket";
+
+    // The rise turns the latch again: it brackets its last two values and halves the bracket toward the tree.
+    const uint32_t turned = run(13u, 1u);
+    ASSERT_EQ(turned, 8192u);
+    EXPECT_LE(std::abs(int32_t(latched()) - int32_t(turned)), int32_t(deadband))
+        << "a turned latch closes in on its own tree's live count";
+    EXPECT_LT(bracket().first, int32_t(turned)) << "the bracket holds the tree's live count";
+    EXPECT_GT(bracket().second, int32_t(turned)) << "the bracket holds the tree's live count";
+
+    // The latch holds still at its own tree; a new quiet tree at that latch shows that the scene changed.
+    const uint32_t risen = run(16u, 1u);
+    ASSERT_EQ(risen, 65536u);
+    EXPECT_EQ(latched(), risen) << "a quiet tree that differs from the last quiet tree at the latch moves it in full";
+
+    // A turn at 65536 opens a bracket again; then the camera moves and stops.
+    run(15u, 1u);
+    ASSERT_NE(bracket(), std::make_pair(0, 0)) << "the fall to 32768 must open a bracket for the test to say anything";
+    const uint32_t moved = run(15u, 0u);
+    EXPECT_EQ(latched(), moved) << "an update with moving inputs latches the live count again";
+    EXPECT_EQ(bracket(), std::make_pair(0, 0)) << "an update with moving inputs ends the bracket";
+    run(16u, 1u);
+    EXPECT_EQ(latched(), risen) << "after the camera stops again, the latch follows a rise in full";
     inst.Shutdown();
+}
+
+// A still camera low over one corner: most of the field lies past the near-bias far radius, so one latch move
+// moves the threshold of every far facet. The latch bisects the bracket of its turn, so the tree goes quiet
+// within the bisection's steps.
+TEST_F(CBTRestSettle, AContendedFarFieldGoesQuietAtRest)
+{
+    Shaping contended;
+    contended.SplitPx = kFarFieldSplitPx;
+    contended.KeepOcc = 0.0f;
+    contended.PoolPressure = 0u;
+    const RestTrace t = MotionThenRest(kFarFieldPose, contended);
+    const float occupancy = static_cast<float>(t.RestLiveEnd) / static_cast<float>(kDefaultBisectorPoolSize);
+    const uint32_t deadband = kDefaultBisectorPoolSize / kRestLatchDeadbandDivisor;
+    const uint32_t bisections =
+        t.FirstSwing > deadband ? static_cast<uint32_t>(std::ceil(std::log2(double(t.FirstSwing) / deadband))) : 0u;
+    std::string firstUpdates;
+    for (size_t i = 0; i < std::min<size_t>(t.RestLive.size(), 16u); ++i)
+        firstUpdates += std::to_string(t.RestLive[i]) + " ";
+    std::printf("[farfield] motion live %u, rest minimum %u, rest end %u (occupancy %.3f), latch %d, second half "
+                "%u..%u, first swing %u, latch moves %u, changing until rest update %u, quiet %d; first rest updates %s\n",
+                t.MotionLive, t.RestLiveMin, t.RestLiveEnd, occupancy, t.RestLatchEnd, t.RestStillMin, t.RestStillMax,
+                t.FirstSwing, t.RestLatchMoves, t.RestUpdatesChanging, t.Quiet ? 1 : 0, firstUpdates.c_str());
+    ASSERT_GT(occupancy, kContentionFreeOccupancy) << "the rest tree must sit on the contention ramp";
+    ASSERT_LT(occupancy, 0.90f) << "the rest tree must sit under the contention ramp's top";
+    EXPECT_TRUE(t.Quiet) << "the tree must stop changing at rest";
+    EXPECT_EQ(t.RestStillMin, t.RestStillMax) << "the live count must hold over the rest's second half";
+    EXPECT_LE(std::abs(t.RestLatchEnd - int32_t(t.RestLiveEnd)), int32_t(deadband))
+        << "the rest latch must end within the deadband of its own tree's live count";
+    // One follow, one turn and the halvings move the latch. A halving that continues the last move's way first waits
+    // for a quiet tree, so the changing updates outnumber the moves; this pose needs fewer than twice as many.
+    EXPECT_LE(t.RestLatchMoves, bisections + 2u) << "each move inside the bracket must halve it";
+    EXPECT_LE(t.RestUpdatesChanging, 2u * (bisections + 2u)) << "the tree must go quiet within the latch's moves";
+}
+
+// A walk pose whose tree outgrows the pool: the motion stage climbs the pressure step, so the rest starts above step
+// 0, and with the keep step off the step climbs on at rest while the pool is full. A new pressure step moves every
+// threshold that a bracket was opened under, so the step change ends the search and the latch follows the tree.
+TEST_F(CBTRestSettle, APressureStepChangeAtRestEndsTheLatchSearch)
+{
+    Shaping overfull;
+    overfull.SplitPx = kOverfullSplitPx;
+    overfull.KeepOcc = 0.0f;
+    CBTInstance inst;
+    ASSERT_TRUE(inst.Initialize(*m_Device, m_KernelSet));
+    ASSERT_TRUE(inst.InitializeRoots(kDomainPlanar));
+    const ShapedRelief relief(*m_Device, inst, overfull);
+    ASSERT_TRUE(relief.IsArmed()) << "the relief bound no height source, so the lattice is flat";
+    CBTClassifyDesc c = ScreenClassify(overfull);
+    CBTFrameParams p;
+    BuildParams(p, kArrivals[1].Rest, overfull);
+    c.Settle = kSettleMoved;
+    for (uint32_t i = 0; i < kStageUpdates; ++i)
+        RunUpdate(inst, c, p);
+    CBTTessellationStats stats = inst.ReadTessellationStats();
+    const int32_t arrivalStep = stats.PressureStep;
+    ASSERT_GT(arrivalStep, 0) << "the rest must start above pressure step 0 for the test to say anything";
+
+    const int32_t deadband = int32_t(kDefaultBisectorPoolSize / kRestLatchDeadbandDivisor);
+    c.Settle = kSettleLasted;
+    std::vector<uint32_t> words = inst.DebugReadWords(CBTBinding::WorkQueue, kWQCounterSlots);
+    uint32_t restarts = 0;
+    for (uint32_t i = 0; i < kStageUpdates; ++i)
+    {
+        // Kernel_Reset reads the live count that the previous update left.
+        const int32_t live = int32_t(stats.LiveCount);
+        const std::vector<uint32_t> before = std::move(words);
+        RunUpdate(inst, c, p);
+        stats = inst.ReadTessellationStats();
+        words = inst.DebugReadWords(CBTBinding::WorkQueue, kWQCounterSlots);
+        if (before[kWQRestBracketHigh] == 0u || words[kWQPressureStep] == before[kWQPressureStep])
+            continue;
+        SCOPED_TRACE(i);
+        ++restarts;
+        const int32_t latchBefore = int32_t(before[kWQRestLiveCount]);
+        std::printf("[pressure-restart] rest update %u: pressure step %d to %d, bracket %u..%u, latch %d, live %d; "
+                    "after: bracket %u..%u, latch %d\n",
+                    i, int32_t(before[kWQPressureStep]), int32_t(words[kWQPressureStep]), before[kWQRestBracketLow],
+                    before[kWQRestBracketHigh], latchBefore, live, words[kWQRestBracketLow],
+                    words[kWQRestBracketHigh], int32_t(words[kWQRestLiveCount]));
+        ASSERT_GT(std::abs(live - latchBefore), deadband)
+            << "the tree must lie past the deadband from the latch for the test to say anything";
+        EXPECT_EQ(words[kWQRestBracketLow], 0u) << "a pressure step change must end the bracket";
+        EXPECT_EQ(words[kWQRestBracketHigh], 0u) << "a pressure step change must end the bracket";
+        EXPECT_EQ(int32_t(words[kWQRestLiveCount]), live) << "after a pressure step change the latch follows the tree";
+    }
+    std::printf("[pressure-restart] arrival pressure step %d, step changes with a bracket open %u\n", arrivalStep,
+                restarts);
+    EXPECT_EQ(inst.ReadValidationErrorCount(), 0u) << "the rest tree must be conforming";
+    inst.Shutdown();
+    ASSERT_GT(restarts, 0u) << "a bracket must be open when the pressure step changes for the test to say anything";
 }
 
 // A pose whose tree fills the pool: at rest the pool refuses the splits it cannot serve, and nothing may

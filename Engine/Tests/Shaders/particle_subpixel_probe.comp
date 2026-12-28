@@ -1,0 +1,32 @@
+#version 450
+
+// Test-only probe (ParticleSubpixelHoldTests): each invocation evaluates GE_ParticleHeldSize and
+// GE_ParticlePixelSize for one sprite on the device, so the test measures the shipped GLSL.
+
+#include "Includes/particle_billboard.glsl"
+
+layout(local_size_x = 64) in;
+
+// Three vec4 per sprite. First: x = width, y = height, z = pixel size (in). Second: x = clip w, y = the
+// projection's [1][1], z = the raster's rows (in). Third: xy = the drawn width and height, z = the opacity
+// scale, w = the pixel size from the second vec4 (out).
+layout(set = 0, binding = 0) buffer ProbeSprites { vec4 sprites[]; } uSprites;
+
+layout(push_constant) uniform ProbePC
+{
+    // x = sprite count; yzw unused.
+    vec4 params;
+} pc;
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(pc.params.x))
+        return;
+    vec4 sprite = uSprites.sprites[3u * i];
+    vec4 projection = uSprites.sprites[3u * i + 1u];
+    float opacityScale;
+    vec2 drawn = GE_ParticleHeldSize(sprite.xy, sprite.z, opacityScale);
+    uSprites.sprites[3u * i + 2u] =
+        vec4(drawn, opacityScale, GE_ParticlePixelSize(projection.x, projection.y, projection.z));
+}

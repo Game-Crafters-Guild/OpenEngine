@@ -3,6 +3,7 @@
 #include "AssetDatabase/AssetDatabasePaths.h"
 #include "Assets/AssetRegistry.h"
 #include "Logger/Logger.h"
+#include "Types/PathUtils.h"
 
 #include <string>
 
@@ -39,7 +40,7 @@ std::optional<std::filesystem::path> ResolvePackagedTexturePayload(const Texture
     const auto root = registry.TryGetCacheRoot(guid);
     if (!root || !IsPayloadFilename(payload))
     {
-        Logger::Log::Error("TextureAsset[{}]: invalid packaged payload; rebuild the package", metadata.Path.string());
+        Logger::Log::Error("TextureAsset[{}]: invalid packaged payload; rebuild the package", PathToNativeUtf8(metadata.Path));
         return std::filesystem::path{};
     }
     return *root / AssetDatabase::kTextureCacheDirectoryName / payload;

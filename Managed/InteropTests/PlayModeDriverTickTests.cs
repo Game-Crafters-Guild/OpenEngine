@@ -48,7 +48,7 @@ namespace GameEngine.ManagedInteropTests
                 PlayModeDriver.Tick(0.016f);
                 Assert.That(probe!.UpdateCount, Is.EqualTo(0), "the bridge ticks the C# systems, not PlayModeDriver");
 
-                GameSystemRunner.Tick(0.016f);
+                GameSystemRunner.Tick(0.016f, 0.016f);
                 Assert.That(probe.UpdateCount, Is.EqualTo(1), "the runner's tick, which the bridge calls, runs the system");
             }
             finally

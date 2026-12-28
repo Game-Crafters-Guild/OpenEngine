@@ -89,9 +89,9 @@ void MoveTerrainX(TestZoneTiled::OneTileTerrain& terrain, float32 x)
 
 } // namespace
 
-// The sampler ratio gate's timed step (GE-329 piece 3b, preregistered): the inline full bake of one 1025 x 1025 tile
-// under a sculpt zone and a paint zone of the largest size, both over the whole tile, from the gathered stack: the
-// gather and two bakes come first, not timed. Disabled: it runs only in a timing window (--gtest_also_run_disabled_tests).
+// The sampler ratio gate's timed step: the inline full bake of one 1025 x 1025 tile under a sculpt zone and a paint
+// zone of the largest size, both over the whole tile, from the gathered stack: the gather and two bakes come first,
+// not timed. Disabled: it runs only in a timing window (--gtest_also_run_disabled_tests).
 TEST(TerrainZoneSamplerGate, DISABLED_InlineFullBakeUnderLargestZones)
 {
     TestZoneTiled::OneTileTerrain terrain;

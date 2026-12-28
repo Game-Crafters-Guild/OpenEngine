@@ -60,13 +60,9 @@ struct TerrainParamsEntry
     uint GrassRootColor;
     uint GrassTipColor;
     uint GrassBacklightColor;
-    float GrassWindDirection;
-    float GrassWindGustSpeed;
-    float GrassWindGustScale;
     float GrassWindRestingLean;
     float GrassWindFlutterAmount;
     float GrassWindFlutterSpeed;
-    float GrassWindSeed;
     uint GrassBladeSegments;
     uint GrassAlbedoBindless;
     uint GrassAlphaBindless;
@@ -97,8 +93,10 @@ struct TerrainParamsEntry
     float GrassGroundTintHeight;
     float LatticeOverhangX;
     float LatticeOverhangZ;
+    float GrassInvLightBlendHeight;
 };
 
+// A rejected slot keeps only a zero height and width. Check both before reading any other field.
 struct GrassBladeInstance
 {
     float WorldX;
@@ -196,8 +194,8 @@ layout(std430, set = 0, binding = 1) buffer TerrainGrassCellPlanBuffer
     GrassCellPlan Cells[kGrassMaxCells];
 } CellPlan;
 
-// Per-workgroup accepted tally, reduced to ONE atomic per cell rather than one per blade.
-shared uint sAccepted[gl_WorkGroupSize.x];
+#include "grass_workgroup_sum.glsl"
+
 // The terrain maps and pages, the ground resolve and the ground height, shared with the classify kernel.
 #include "TerrainGrass/grass_ground_height.glsl"
 #include "Includes/terrain_grass_canopy.glsl"
@@ -275,13 +273,13 @@ vec3 grassFromEye(vec3 posWS)
     return (posWS - grassRenderOriginWorld()) - Place.CameraPos.xyz;
 }
 
-// Screen pixels covered by a one-world-unit step along `dirWS` at `posWS`, to first order.
+// Screen pixels covered by a one-world-unit step along `dirWS` at `posRel`, a position relative to the render origin.
 //
 // Only uP[1][1] and the viewport HEIGHT appear, which is exact rather than an approximation: the
 // horizontal term wants the viewport WIDTH and uP[0][0], and since uP[0][0] = uP[1][1] / aspect
 // while width = height * aspect, the aspect cancels.
 //
-// The position is taken relative to the eye (grassFromEye) and rotated by the view rotation rather
+// The position is taken relative to the eye and rotated by the view rotation rather
 // than transformed by the full view matrix. The two agree, because the eye is the origin of view
 // space, and the relative form holds at any distance from the world origin.
 //
@@ -290,10 +288,10 @@ vec3 grassFromEye(vec3 posWS)
 // factor of z and would pin every blade past about a metre to the expansion ceiling. The C++ side
 // keeps that case out rather than this one guarding for it: an orthographic view publishes
 // viewport height 0, which the caller below reads as "size unknown" and answers with no floor.
-float grassProjectedPixelsPerUnit(vec3 posWS, vec3 dirWS)
+float grassProjectedPixelsPerUnit(vec3 posRel, vec3 dirWS)
 {
     mat3 viewRot = mat3(Place.ViewRotCol0.xyz, Place.ViewRotCol1.xyz, Place.ViewRotCol2.xyz);
-    vec3 posVS = viewRot * grassFromEye(posWS);
+    vec3 posVS = viewRot * (posRel - Place.CameraPos.xyz);
     vec3 dirVS = viewRot * dirWS;
     // Behind or at the eye the derivative below is meaningless; the clamp drives the result large,
     // which asks for no widening at all — the safe answer for a blade that is not on screen.
@@ -320,23 +318,17 @@ float grassMinWidthScale(vec3 rootWS, float bladeHeight, float bladeWidth, float
     // Height 0 means the view has not published a world pass yet, so the pixel size is not known.
     // Widening nothing is the only safe reading of that; dividing by it would send every blade to
     // the expansion ceiling for that frame.
-    if (Place.ViewRotCol0.w <= 0.0 || bladeWidth <= 0.0)
+    if (Place.ViewRotCol0.w <= 0.0)
         return 0.0;
-    vec3 evalPos = rootWS + vec3(0.0, bladeHeight * 0.5, 0.0);
+    vec3 evalPos = GrassWidthCenter(rootWS, bladeHeight, grassRenderOriginWorld());
     float pixelsPerUnit = grassProjectedPixelsPerUnit(evalPos, vec3(cos(yaw), 0.0, sin(yaw)));
-    if (pixelsPerUnit <= 0.0)
-        return kGrassMaxWidthExpansion;
-    return (kGrassMinPixelWidth / pixelsPerUnit) / bladeWidth;
+    return GrassFloorScale(pixelsPerUnit, bladeWidth);
 }
 
 vec3 sampleTerrainNormalWS(TerrainParamsEntry tp, vec2 uv)
 {
     if (GRASS_HAS_NORMALMAP(tp))
-    {
-        vec2 nXZ = grassLatticeTap(tp.NormalmapBindless, gGrassNormalmap, uv).rg;
-        float ny = sqrt(max(1.0 - dot(nXZ, nXZ), 0.0));
-        return normalize(vec3(nXZ.x, ny, nXZ.y));
-    }
+        return CBT_DecodeTerrainNormal(grassLatticeTap(tp.NormalmapBindless, gGrassNormalmap, uv).rg);
 
     if (tp.HeightmapBindless == 0u)
         return vec3(0.0, 1.0, 0.0);
@@ -360,6 +352,7 @@ vec3 sampleTerrainNormalWS(TerrainParamsEntry tp, vec2 uv)
 struct GrassGround
 {
     bool Readable;          // false: an atlas-backed terrain off its pages; no blade stands here
+    bool HasHeight;         // the surface footprint already sampled the root, even on a page miss
     float Height01;         // the root height in [0, 1] of the terrain's height range
     CBTSurfacePages Pages;  // the surface pages, when one answers (Pages.Resolved)
 };
@@ -367,13 +360,12 @@ struct GrassGround
 #if !defined(GE_COMPAT_PROFILE)
 // The footprint the terrain fragment at `posWS` takes its surface level from, never coarser. The face slopes
 // come from the paged heights one level-0 sample to each side.
-float grassGroundPixelFootprint(TerrainParamsEntry tp, vec2 uv, vec3 posWS)
+float grassGroundPixelFootprint(TerrainParamsEntry tp, vec2 uv, vec3 posWS, float h)
 {
     CBTPageField field = CBT_SurfPageField(0u);
     vec2 step = vec2(1.0f / float(max(field.Level0SamplesX, 2u) - 1u),
                      1.0f / float(max(field.Level0SamplesZ, 2u) - 1u));
     vec2 spacing = max(vec2(tp.WorldSizeX, tp.WorldSizeZ) * step, vec2(1e-4f));
-    float h = GrassSurface_PagedHeight01(uv);
     vec4 rise = vec4(h - GrassSurface_PagedHeight01(uv - vec2(step.x, 0.0f)),
                      GrassSurface_PagedHeight01(uv + vec2(step.x, 0.0f)) - h,
                      h - GrassSurface_PagedHeight01(uv - vec2(0.0f, step.y)),
@@ -391,12 +383,15 @@ GrassGround grassGroundAt(uint row, TerrainParamsEntry tp, vec2 uv, vec2 worldXZ
 {
     GrassGround g;
     g.Pages = CBT_SurfPagesNone();
-    g.Height01 = GrassGroundHeight01(row, tp, uv);
+    g.HasHeight = false;
+    g.Height01 = 0.0;
 #if !defined(GE_COMPAT_PROFILE)
-    if (GrassSurface_HeightPaged(row))
+    if (GrassSurface_HasPages(row))
     {
+        g.Height01 = GrassGroundHeight01(row, tp, uv);
+        g.HasHeight = true;
         vec3 rootWS = vec3(worldXZ.x, tp.WorldOriginY + g.Height01 * tp.HeightScale, worldXZ.y);
-        g.Pages = GrassSurface_Pages(row, tp, uv, grassGroundPixelFootprint(tp, uv, rootWS));
+        g.Pages = GrassSurface_Pages(tp, uv, grassGroundPixelFootprint(tp, uv, rootWS, g.Height01));
     }
 #endif
     g.Readable = GrassSurface_GroundReadable(tp.Flags, g.Pages.Resolved);
@@ -428,29 +423,28 @@ vec3 grassGroundNormalWS(TerrainParamsEntry tp, vec2 uv, GrassGround g)
 // TerrainAtlasTests oracles): grass must both reach MaskThreshold and lead the next-strongest
 // layer by min(0.18, MaskThreshold). The weights are the ground's, fade included: the blade and the
 // ground beside it take one answer while a page arrives.
-float grassMaskFactor(TerrainParamsEntry tp, vec2 uv, GrassGround g)
+float grassMaskFactor(TerrainParamsEntry tp, vec4 weights, GrassGround g)
 {
     // The coverage the ground darkens its canopy occlusion by (cbt_surface.glsl), so the ground
     // under the field and the blades standing on it agree on where the field is.
-    return GrassSplatCoverage(grassGroundWeights(tp, uv, g), min(tp.GrassLayerIndex, 3u), tp.GrassMaskThreshold,
+    return GrassSplatCoverage(weights, min(tp.GrassLayerIndex, 3u), tp.GrassMaskThreshold,
                               g.Pages.Resolved || tp.SplatmapBindless != 0u);
 }
 
-// First terrain row whose XZ footprint CONTAINS this point. Resolved per candidate, not per cell:
-// a cell straddling a terrain edge has slots on both sides, and picking one terrain for the whole
-// cell would drop every slot that landed on the neighbour, leaving a cell-wide bald strip along
-// every seam.
+// A terrain's authored footprint excludes the unused part of the last lattice tile.
+bool grassTerrainCovers(TerrainParamsEntry t, vec2 low, vec2 high)
+{
+    return (t.GrassEnabled & 1u) != 0u &&
+           low.x >= t.WorldOriginX && high.x <= t.WorldOriginX + t.WorldSizeX - t.LatticeOverhangX &&
+           low.y >= t.WorldOriginZ && high.y <= t.WorldOriginZ + t.WorldSizeZ - t.LatticeOverhangZ;
+}
+
+// A cell can cross a seam. Each blade takes the first terrain that contains its position.
 int resolveTerrainForPoint(vec2 p)
 {
-    int count = Place.CellWindow.w;
-    for (int i = 0; i < count; ++i)
+    for (int i = 0; i < Place.CellWindow.w; ++i)
     {
-        TerrainParamsEntry t = terrains[i];
-        if ((t.GrassEnabled & 1u) == 0u)
-            continue;
-        // The authored size, not the tile lattice's WorldSizeX/Z: no blade past the terrain's edge.
-        if (p.x >= t.WorldOriginX && p.x <= t.WorldOriginX + t.WorldSizeX - t.LatticeOverhangX &&
-            p.y >= t.WorldOriginZ && p.y <= t.WorldOriginZ + t.WorldSizeZ - t.LatticeOverhangZ)
+        if (grassTerrainCovers(terrains[i], p, p))
             return i;
     }
     return -1;
@@ -498,6 +492,11 @@ uint emitCellSlots()
 
     vec2 cellMin = vec2(float(cellX), float(cellZ)) * kGrassCellSize;
 
+    // Only the first row can win every overlap without checking an earlier terrain.
+    // Leave one cell of margin so rounding near an authored boundary uses the point test.
+    bool firstCoversCell = terrainIdx == 0 &&
+                           grassTerrainCovers(tp, cellMin - kGrassCellSize, cellMin + 2.0 * kGrassCellSize);
+
     uint seed = floatBitsToUint(tp.GrassPlacementSeed);
 
     uint acceptedByLane = 0u;
@@ -508,18 +507,8 @@ uint emitCellSlots()
 
         bool accepted = false;
         GrassBladeInstance blade;
-        blade.WorldX = 0.0;
-        blade.WorldZ = 0.0;
-        blade.RootY = 0.0;
-        blade.BladeHeight = 0.0;
-        blade.BladeWidth = 0.0;
-        blade.Yaw = 0.0;
-        blade.RandAndCoverage = 0u;
-        blade.BladeShape = 0u;
-        blade.TerrainIndex = uint(terrainIdx);
         blade.NormalX = 0.0;
         blade.NormalZ = 0.0;
-        blade.Flags = GrassPackFlags(lod, 0u, 0.0);
         blade.RootColor = 0u;
 
         if (slot < slotCount)
@@ -531,27 +520,9 @@ uint emitCellSlots()
                 float worldX = cellMin.x + s.CellU * kGrassCellSize;
                 float worldZ = cellMin.y + s.CellV * kGrassCellSize;
 
-                // Clumping, from the CELL's terrain for the same reason its density comes from
-                // there: the lattice is a field-scale property, and resolving it per candidate
-                // would make a cell straddling two terrains sample two different lattices and
-                // tear the tufts along the seam. The response AMOUNTS below come from the site
-                // terrain, which is where every other per-blade attribute comes from.
-                //
-                // A clump shapes a blade (height, facing, hue) and never moves or removes it: the
-                // candidate stands where the Halton lattice put it, so every part of the ground
-                // keeps the authored density (#4205).
-                bool clumped = tp.GrassClumpSize > 0.0;
-                GrassClumpSample clump;
-                uint clumpCode = 0u;
-                if (clumped)
-                {
-                    clump = GrassSampleClump(vec2(worldX, worldZ), tp.GrassClumpSize, seed);
-                    clumpCode = GrassClumpCodeFromRand(clump.ColorRand);
-                }
-
                 // The terrain this blade actually stands on, which is not necessarily the one whose
                 // density curve the cell used.
-                int siteIdx = resolveTerrainForPoint(vec2(worldX, worldZ));
+                int siteIdx = firstCoversCell ? 0 : resolveTerrainForPoint(vec2(worldX, worldZ));
                 if (siteIdx >= 0)
                 {
                     TerrainParamsEntry stp = terrains[siteIdx];
@@ -562,12 +533,29 @@ uint emitCellSlots()
                     // the canopy occlusion its root and the ground under it take.
                     GrassGround ground = grassGroundAt(uint(siteIdx), stp, uv, vec2(worldX, worldZ));
                     vec2 regional = ground.Pages.Resolved ? ground.Pages.Grass : grassRegionControls(stp, uv);
-                    float mask = ground.Readable ? GrassFieldCoverage(grassMaskFactor(stp, uv, ground), regional)
-                                                 : 0.0;
+                    // Root color uses the same four weights as the mask at this site.
+                    vec4 weights = vec4(0.0);
+                    float mask = 0.0;
+                    if (ground.Readable)
+                    {
+                        weights = grassGroundWeights(stp, uv, ground);
+                        mask = GrassFieldCoverage(grassMaskFactor(stp, weights, ground), regional);
+                    }
                     // The mask feather stays stochastic so splat boundaries keep their soft edge;
                     // the base density is now geometric, not a Bernoulli thinning of a fixed grid.
                     if (mask > 0.0 && s.MaskRand <= mask)
                     {
+                        // Only a surviving blade needs its nearest clump. Use the cell's
+                        // lattice across terrain seams and the site's response amounts below.
+                        bool clumped = tp.GrassClumpSize > 0.0;
+                        GrassClumpSample clump;
+                        uint clumpCode = 0u;
+                        if (clumped)
+                        {
+                            clump = GrassSampleClump(vec2(worldX, worldZ), tp.GrassClumpSize, seed);
+                            clumpCode = GrassClumpCodeFromRand(clump.ColorRand);
+                        }
+
                         float randomScaleAmount = max(0.0, stp.GrassRandomScale);
                         float randomScale = max(0.0, 1.0 + (s.ScaleRand * 2.0 - 1.0) * randomScaleAmount);
                         float bladeScale = randomScale * growth;
@@ -607,6 +595,9 @@ uint emitCellSlots()
 
                         blade.WorldX = worldX;
                         blade.WorldZ = worldZ;
+                        // Without surface pages the mask can reject a slot before any height read.
+                        if (!ground.HasHeight)
+                            ground.Height01 = GrassGroundHeight01(uint(siteIdx), stp, uv);
                         blade.RootY = stp.WorldOriginY + ground.Height01 * stp.HeightScale;
                         blade.BladeHeight = bladeHeight;
                         blade.BladeWidth = bladeWidth;
@@ -656,7 +647,7 @@ uint emitCellSlots()
                         // 1 cm along the normal, which moves a 1 m footprint's centre by under 1 cm.
                         vec3 rootWS = vec3(worldX, blade.RootY, worldZ);
                         GrassRootGround root;
-                        root.Weights = grassGroundWeights(stp, uv, ground);
+                        root.Weights = weights;
                         root.Paged = ground.Pages.Resolved;
                         root.PagedNormalXZ = ground.Pages.NormalXZ;
                         root.PagedColor = ground.Pages.Color;
@@ -678,8 +669,18 @@ uint emitCellSlots()
         uint ordinal = base + slot;
         if (slot < slotCount && ordinal < capacity)
         {
-            outInstances[lod == 0u ? ordinal : capacity - 1u - ordinal] = blade;
-            acceptedByLane += accepted ? 1u : 0u;
+            uint index = lod == 0u ? ordinal : capacity - 1u - ordinal;
+            if (accepted)
+            {
+                outInstances[index] = blade;
+                ++acceptedByLane;
+            }
+            else
+            {
+                // The wind and vertex stages check both dimensions before using any other field.
+                outInstances[index].BladeHeight = 0.0;
+                outInstances[index].BladeWidth = 0.0;
+            }
         }
     }
 
@@ -690,16 +691,8 @@ void main()
 {
     uint acceptedByLane = emitCellSlots();
 
-    // One atomic per CELL, not per blade: the tally only feeds the instrument that reports how much
-    // of the pool the mask left standing.
-    sAccepted[gl_LocalInvocationID.x] = acceptedByLane;
-    barrier();
-    for (uint stride = gl_WorkGroupSize.x / 2u; stride > 0u; stride >>= 1u)
-    {
-        if (gl_LocalInvocationID.x < stride)
-            sAccepted[gl_LocalInvocationID.x] += sAccepted[gl_LocalInvocationID.x + stride];
-        barrier();
-    }
-    if (gl_LocalInvocationID.x == 0u && sAccepted[0] > 0u)
-        atomicAdd(Args.AcceptedBlades, sAccepted[0]);
+    // Publish the accepted blade count with at most one atomic per cell.
+    SumGrassCounts(acceptedByLane);
+    if (gl_LocalInvocationID.x == 0u && sGrassSums[0] > 0u)
+        atomicAdd(Args.AcceptedBlades, sGrassSums[0]);
 }

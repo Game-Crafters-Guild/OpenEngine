@@ -12,14 +12,18 @@ layout(location = 3) flat in float vGrassWindStrength;
 #else
 layout(location = 3) flat in vec4 vGrassBlade; // x = wind gate, yzw = root ground colour
 #endif
-// The field coverage at the blade's site, one value per blade (the vertex modifier's
-// vGrassCoverage).
-layout(location = 4) flat in float vGrassCoverage;
+// xyz follows the blade from root to tip. Coverage is constant across the blade.
+layout(location = 4) GE_SURFACE_CENTROID in vec4 vGrassSpineAndCoverage;
 
 #if defined(GE_USER_GRASS_A2C)
 // The colour pipeline resolves this surface's alpha by alpha-to-coverage, so its depth-only variant
 // (the camera-prepass head) writes the same alpha for the same mask (adapter_forward.glsl).
 #define GE_SURFACE_ALPHA_TO_COVERAGE
+#endif
+#if defined(GE_USER_GRASS_DITHER)
+// The screen-door discard is in EvaluateSurface, so the motion head evaluates the surface and keeps
+// only the pixels the colour draw keeps.
+#define GE_SURFACE_DISCARDS_IN_EVALUATE
 #endif
 
 #include "Includes/bindless_textures.glsl"
@@ -143,13 +147,9 @@ struct TerrainParamsEntry
     uint GrassRootColor;
     uint GrassTipColor;
     uint GrassBacklightColor;
-    float GrassWindDirection;
-    float GrassWindGustSpeed;
-    float GrassWindGustScale;
     float GrassWindRestingLean;
     float GrassWindFlutterAmount;
     float GrassWindFlutterSpeed;
-    float GrassWindSeed;
     uint GrassBladeSegments;
     uint GrassAlbedoBindless;
     uint GrassAlphaBindless;
@@ -180,6 +180,7 @@ struct TerrainParamsEntry
     float GrassGroundTintHeight;
     float LatticeOverhangX;
     float LatticeOverhangZ;
+    float GrassInvLightBlendHeight;
 };
 
 layout(std430, set = 2, binding = 1) readonly buffer TerrainParamsBuffer
@@ -234,8 +235,8 @@ layout(std430, set = 2, binding = 4) readonly buffer TerrainMaterialTableBuffer
 #include "Includes/terrain_blend_resolve.glsl"
 
 // The terrain's own surface normal at a blade's XZ, for the triplanar projection weights the shared
-// albedo resolve blends its taps by: the pre-baked R16G16 world nx/nz normalmap the ground taps at
-// that point.
+// albedo resolve blends its taps by: the unified normal map's slope at that point, decoded as the ground
+// decodes it (CBT_DecodeTerrainNormal).
 //
 // Only called when a contributing material is TEXTURED. An untextured record resolves to its tint
 // through the value-noise variation and never touches the projection weights, so the shipped
@@ -243,10 +244,7 @@ layout(std430, set = 2, binding = 4) readonly buffer TerrainMaterialTableBuffer
 vec3 grassTerrainNormalWS(TerrainParamsEntry tp, vec2 uv)
 {
     if (tp.NormalmapBindless != 0u)
-    {
-        vec2 nXZ = GRASS_COMPAT_LATTICE_TAP(gGrassVtxNormalmap, uv).rg;
-        return normalize(vec3(nXZ.x, sqrt(max(1.0 - dot(nXZ, nXZ), 0.0)), nXZ.y));
-    }
+        return CBT_DecodeTerrainNormal(GRASS_COMPAT_LATTICE_TAP(gGrassVtxNormalmap, uv).rg);
     return vec3(0.0, 1.0, 0.0);
 }
 
@@ -417,35 +415,14 @@ vec3 GrassBladeCanopy(vec3 rootColor, vec3 groundColor, vec3 tip, bool rootFromG
 }
 
 const float kGrassNormalSettleRange = 0.55f;
-// Height fraction over which the same handover completes along the BLADE: fully settled onto the
-// terrain normal at the root, entirely the blade's own normal above this. It runs the WHOLE blade,
-// independent of the authored colour span (RootFadeStart / RootFadeEnd), which is a material
-// lever and must not compress the lighting handover.
-//
-// Spanning the whole blade is what keeps a dark band off the lower-middle of one. Under a low sun
-// the settle and the blade's own normal pull opposite ways -- a near-horizontal blade normal
-// catches more of a 15-degree sun than the terrain normal does -- so a range that ends early hands
-// the fragment to its own normal while the colour is still mostly ground, and the two disagree
-// across the gap. Measured into a 15-degree sun at eye height, blade/ground luma by height
-// fraction, over the marker mask:
-//
-//   0-5%  5-12  12-20  20-30  30-42  42-55  55-70  70-85  85-100
-//   0.95  0.89  0.75   0.75   0.99   1.31   1.63   1.93   2.16     at 0.55
-//   0.96  0.96  0.95   0.92   0.96   1.19   1.54   1.90   2.15     at 1.0
-//
-// The trough at 12-30% is the band. Over the full blade a ~4% shallow remains at 20-30% -- about
-// 1.3 levels at luma 30, below what reads as a band.
-//
-// The cost of the whole-blade settle is a HIGH sun. A blade settled onto the terrain's up-dominant
-// normal catches an overhead sun that its own near-horizontal normal does not, so it brightens a
-// noon field by up to 3.1 levels and moves blade-over-ground at noon from 1.103 to 1.148 -- away
-// from the contact identity the settle exists to serve. Into a low sun it costs 0.9 to 1.5 levels.
-// The light through the blade (GrassBladeTranslucency) is what lights the lower blade into a low
-// sun. The noon brightening is a look call, not a wash.
-//
-// It does not share a value with the far-LOD range above: one is a fraction of the far-LOD band
-// and the other a fraction of blade height, tuned against different measurements.
-const float kGrassNormalSettleBladeRange = 1.0f;
+
+// Close up, light the blade fully above the authored height. Distance can
+// still settle the whole blade onto the ground independently of its color.
+float GrassBladeLightWeight(float t, float invBlendHeight, float farSettle)
+{
+    return min(1.0f - farSettle, smoothstep(0.0f, 1.0f, t * invBlendHeight));
+}
+
 // THE LEAF'S FORM. The vertex stage shades a blade as a shallow rounded channel: the two edge
 // normals are the face normal turned by kGrassBladeFoldRadians about the spine, one each way, and
 // the hardware interpolates between them across the width. That is the blade's whole form; it
@@ -464,17 +441,9 @@ const float kGrassNormalSettleBladeRange = 1.0f;
 const float kGrassBladeRoughness = 0.55f;
 const float kGrassCanopyRoughness = 1.0f;
 
-// THE GROUND HANDOVER: how far this fragment's ALBEDO has left the ground it grows out of. 0 below
-// RootFadeStart, where the blade IS the ground, and 1 from RootFadeEnd up, where it is entirely its
-// canopy color. This is a material lever, authored on the component, and it moves the color only. It
-// does NOT shape the canopy: the canopy's own root-to-tip gradient (grassCanopyRise) runs the whole
-// blade whatever span is authored here, so a short handover cannot flatten the upper blade into one
-// color. The shading-normal settle also runs the whole blade: the lighting handover is the physical
-// part, and a shorter span for it is what put a dark band across the lower-middle of backlit blades
-// (kGrassNormalSettleBladeRange carries that measurement). The clamp pass keeps RootFadeEnd above
-// RootFadeStart, which smoothstep requires.
-//
-// The clamp pass also keeps RootFadeEnd at or below the tip, so the tip is always the canopy's color.
+// The root fade sets the transition to canopy color. Its span does not change
+// the lighting transition or the gradient from the root color to the tip color.
+// The component constrains RootFadeStart < RootFadeEnd <= 1.
 float GrassBladeColourRise(float rootFadeStart, float rootFadeEnd, float t)
 {
     return smoothstep(rootFadeStart, rootFadeEnd, t);
@@ -513,10 +482,56 @@ float GrassBladeSpecularWeight(float rise, float farSettle)
 {
     return 1.0f - rise * (1.0f - farSettle);
 }
+
+// Winding selects the visible side for the whole triangle. A folded edge can lean past the eye.
+// Reflect just its view component to keep the grazing angle without reversing the leaf.
+vec3 GrassBladeFacingNormal(vec3 normal, vec3 view, bool frontFacing)
+{
+    vec3 side = normal * (frontFacing ? 1.0f : -1.0f);
+    return side - view * (2.0f * min(dot(side, view), 0.0f));
+}
+
+// The spine points toward the tip. Atlas V runs down the blade. Recover the width
+// from the visible normal, undo its winding sign and follow the tile's U mirror.
+vec3 GrassMappedBladeNormal(vec3 n, vec3 spine, bool frontFacing, float uSign,
+                            vec3 packed, float strength)
+{
+    vec3 across = cross(spine, n);
+    if (dot(across, across) < 1e-8f)
+        return n;
+    across = normalize(across);
+    vec3 down = cross(across, n);
+    float widthSign = frontFacing ? uSign : -uSign;
+    vec3 mapped = normalize(across * (packed.x * widthSign) + down * packed.y + n * max(packed.z, 0.08f));
+    return normalize(mix(n, mapped, clamp(strength, 0.0f, 2.0f)));
+}
+
+vec3 GrassResolvedNormal(vec3 terrainNormal, vec3 bladeNormal, float bladeWeight)
+{
+    // A strong normal map can point straight down and cancel the terrain direction.
+    vec3 blended = mix(terrainNormal, bladeNormal, bladeWeight);
+    return normalize(dot(blended, blended) < 1e-8f ? terrainNormal : blended);
+}
+
+vec3 GrassMappedReflectionNormal(vec3 terrainNormal, vec3 mappedNormal, float bladeWeight, vec3 view)
+{
+    // A texture can tilt the reflection behind the eye. Correct the leaf
+    // before blending so a flat map never changes the ground on a backslope.
+    vec3 visible = GrassBladeFacingNormal(mappedNormal, view, true);
+    return GrassResolvedNormal(terrainNormal, visible, bladeWeight);
+}
+
+// The blade represents a spread of small leaf normals. A uniform 23 degree cap has
+// mean length (1 + cos(23 degrees)) / 2. Let the spread disappear with the blade
+// normal so a grounded root and a distant blade still receive the terrain's light.
+float GrassBladeMeanNormalLength(float bladeWeight)
+{
+    return 1.0f - 0.04f * bladeWeight;
+}
 // GE_SHARED_GRASS_BLADE_LOBE_END
 
 // LIGHT THROUGH THE BLADE. A blade is a thin leaf: some of the light that falls on it leaves through
-// its far face (the lighting model's diffuse transmission, GE_DiffuseTransmissionFarFace). So a face
+// its far face (diffuse transmission). So a face
 // turned from the sun is lit by the light through the leaf instead of going dark, and a field seen
 // against the sun glows at its tips. The authored colour stays what a sunlit face reflects; the
 // light through the leaf is light it scatters instead of absorbing, never more than it reflects, so
@@ -581,7 +596,7 @@ uint grassAtlasTile(TerrainParamsEntry tp, float tint)
     return min(uint(floor(fract(tint) * float(tileCount))), tileCount - 1u);
 }
 
-vec2 grassAtlasUV(TerrainParamsEntry tp, uint tile, float side, float heightT, float tint)
+vec2 grassAtlasUV(TerrainParamsEntry tp, uint tile, float side, float heightT, float tint, float flip)
 {
     uint cols = max(tp.GrassAtlasColumns, 1u);
     uint rows = max(tp.GrassAtlasRows, 1u);
@@ -590,33 +605,25 @@ vec2 grassAtlasUV(TerrainParamsEntry tp, uint tile, float side, float heightT, f
     uint tx = tile % cols;
     uint ty = tile / cols;
     vec2 localUv = vec2(clamp(side, 0.0, 1.0), 1.0 - clamp(heightT, 0.0, 1.0));
-    float flip = grassHash11(tint + 17.0) < 0.5 ? -1.0 : 1.0;
     localUv.x = flip < 0.0 ? 1.0 - localUv.x : localUv.x;
     localUv.x = clamp(localUv.x + (grassHash11(tint + 29.0) - 0.5) * 0.18, 0.0, 1.0);
     return (vec2(float(tx), float(ty)) + localUv) / vec2(float(cols), float(rows));
 }
 
-vec3 applyGrassNormalMap(TerrainParamsEntry tp, vec3 normalWS, vec3 viewDirWS, vec2 uv,
-                         vec2 ddx, vec2 ddy)
+vec3 applyGrassNormalMap(TerrainParamsEntry tp, vec3 normalWS, vec2 uv,
+                         vec2 ddx, vec2 ddy, float uSign)
 {
-    if (tp.GrassNormalBindless == 0u || tp.GrassNormalStrength <= 0.0)
-        return normalWS;
-
     // Z reconstructed — see GE_DecodeTangentNormal (uniform for RGB8 and BC5 payloads).
 #if defined(GE_COMPAT_PROFILE)
-    // Gradients come from the caller: this function early-returns above, so nothing here is in
-    // uniform control flow and WGSL rejects a derivative taken locally.
+    // The caller samples only when a normal map is assigned, so take the
+    // gradients before that branch to keep derivatives in uniform control flow.
     vec3 packed = GE_DecodeTangentNormal(
         textureGrad(sampler2D(gGrassBladeNormal, gGrassMapSampler), uv, ddx, ddy));
 #else
     vec3 packed = GE_DecodeTangentNormal(texture(GE_BTEX(tp.GrassNormalBindless, GE_TS_REPEAT), uv, ge_mipBiasParams.x));
 #endif
-    vec3 n = normalize(normalWS);
-    vec3 tangent = normalize(cross(abs(n.y) < 0.95 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), n));
-    vec3 bitangent = normalize(cross(n, tangent));
-    vec3 mapped = normalize(tangent * packed.x + bitangent * packed.y + n * max(packed.z, 0.08));
-    mapped = faceforward(mapped, -normalize(viewDirWS), n);
-    return normalize(mix(n, mapped, clamp(tp.GrassNormalStrength, 0.0, 2.0)));
+    return GrassMappedBladeNormal(normalWS, vGrassSpineAndCoverage.xyz, gl_FrontFacing, uSign,
+                                  packed, tp.GrassNormalStrength);
 }
 
 SurfaceOutput EvaluateSurface(SurfaceInput sIn)
@@ -664,7 +671,8 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
     vec3 col = GrassBladeCanopy(rootColor, groundedEnd, tip, rootFromGround, groundingStrength,
                                 tp.GrassGroundTintHeight, t);
     uint atlasTile = grassAtlasTile(tp, tint);
-    vec2 textureUv = grassAtlasUV(tp, atlasTile, side, t, tint);
+    float flip = grassHash11(tint + 17.0) < 0.5 ? -1.0 : 1.0;
+    vec2 textureUv = grassAtlasUV(tp, atlasTile, side, t, tint, flip);
     // Hoisted here, the last uniform-flow point before the blade-texture branches below: WGSL
     // rejects an implicit derivative inside them. The TAAU bias folds in, since textureGrad takes
     // no bias of its own. Zero on the profile that samples with an implicit derivative and never
@@ -724,7 +732,9 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
     // GRASS_A2C keyword's decision, at the end.
     float opacity = textureAlpha;
 
-    float viewFacing = abs(dot(normalize(sIn.normalWS), normalize(sIn.viewDirWS)));
+    vec3 normal = normalize(sIn.normalWS);
+    vec3 view = normalize(sIn.viewDirWS);
+    float viewFacing = abs(dot(normal, view));
     float fresnelTips = pow(clamp(1.0 - viewFacing, 0.0, 1.0), 2.2);
     vec3 lodColor = mix(groundedEnd, tip, smoothstep(0.08, 0.92, fresnelTips));
     col = mix(col, lodColor, smoothstep(0.15, 0.85, farLod) * 0.85);
@@ -786,55 +796,27 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
     float terrainFade = smoothstep(0.28, 0.92, farLod);
     col = mix(col, terrainColor, terrainFade * 0.92);
 
-    // The blade's OWN normal, turned to face the viewer. Blades are drawn two-sided, so half of
-    // them present the face whose normal points away; shading that face on its unflipped normal
-    // puts the lit side of the field on whichever blades happen to be yawed toward the sun.
-    vec3 bladeNormal = normalize(sIn.normalWS);
-    bladeNormal = faceforward(bladeNormal, -normalize(sIn.viewDirWS), bladeNormal);
+    vec3 bladeNormal = GrassBladeFacingNormal(normal, view, gl_FrontFacing);
 
-    float canopyOcclusion = GrassBladeCanopyOcclusion(tp.GrassCanopyOcclusion, vGrassCoverage, t);
+    float canopyOcclusion = GrassBladeCanopyOcclusion(tp.GrassCanopyOcclusion, vGrassSpineAndCoverage.w, t);
     o.metallic = 0.0;
-    // ONE settle term with two reasons to be settled, so the blade cannot end up shaded as a
-    // ribbon in either place the field needs it shaded as ground.
-    //
-    // Both settle onto `terrainNormal`, the GROUND'S OWN normal at this blade's foot, so the
-    // grounded end of a blade takes the same shading normal as the ground beside it and its DIRECT
-    // term matches under any sun. Settling onto anything else — including a fixed near-up vector —
-    // reintroduces an angle between a fragment coloured as terrain and the terrain it sits on, and
-    // the lower the sun the more of the base's light that angle costs.
-    //
-    // The NORMAL is all this settles. A root is not therefore indistinguishable from the ground:
-    // under a low sun a departure survives even with the contact's canopy shade taken out
-    // entirely -- measured with that shade pinned open, the 0.028-0.075 band's mean reaches
-    // 1.00 while its darkest quarter stays at 0.867. What is left is micro-normal mismatch between
-    // a blade base and the ground under a grazing sun.
-    //
-    // With DISTANCE, because per-blade normal variation is sub-pixel out there and feeds specular
-    // aliasing rather than form.
-    //
-    // Along the BLADE, because a fragment coloured as ground only READS as ground if it is LIT as
-    // ground. Colouring a fragment as the terrain while lighting it as a near-vertical ribbon is
-    // what makes the contact read wrong. The blade term here is the whole-blade smoothstep,
-    // complemented. It stays on the whole blade when the authored colour span is shorter, as the
-    // shipped quarter span is: the colour is a material choice, the lighting handover is not. What
-    // spanning the whole blade costs under a high sun is measured on kGrassNormalSettleBladeRange.
-    // Settling here also gives the blade its dark-root, bright-tip structure out of geometry rather
-    // than out of a second shade ramp.
+    // The root and distant field receive terrain light. The top of a nearby
+    // blade receives leaf light. Mix these contributions after projection.
     float farSettle = smoothstep(0.0, kGrassNormalSettleRange, farLod);
-    float normalSettle = max(farSettle, 1.0 - smoothstep(0.0, kGrassNormalSettleBladeRange, t));
-    // How much of the blade's own normal survives here: its form strength, faded out by the settle.
-    // Folding the two into one weight is an algebraic identity, not an approximation —
-    // mix(mix(C, B, f), C, s) == mix(C, B, f * (1 - s)) — so this is one mix and one normalize
-    // where the nested form needed two of each, and at f = 1 it reduces exactly to the
-    // mix(bladeNormal, terrainNormal, settle) it replaces.
-    float bladeWeight = 1.0 - normalSettle;
+    float bladeWeight = GrassBladeLightWeight(t, tp.GrassInvLightBlendHeight, farSettle);
     o.roughness = mix(kGrassCanopyRoughness, kGrassBladeRoughness, bladeWeight);
     float reflectionRise = GrassBladeReflectionRise(tp.GrassRootFadeStart, tp.GrassRootFadeEnd, t);
     o.specularWeight = GrassBladeSpecularWeight(GrassBladeGroundedRise(reflectionRise, groundingStrength), farSettle);
-    vec3 grassNormal = normalize(mix(terrainNormal, bladeNormal, bladeWeight));
-    // No brightness is handed back for the blade normal's departure from the terrain normal: the
-    // fold and the arched upper blade face the sky, and a noon field measured at 1.00x its ground
-    // with nothing handed back (P1, sun overhead, grass over the same frame at density 0).
+    // Sky and specular still need one resolved direction. Map the blade once
+    // before settling, so a normal map cannot perturb the ground at the root.
+    vec3 grassNormal = GrassResolvedNormal(terrainNormal, bladeNormal, bladeWeight);
+    o.geometricNormalWS = grassNormal;
+    o.normalWS = grassNormal;
+    if (tp.GrassNormalBindless != 0u && tp.GrassNormalStrength > 0.0)
+    {
+        bladeNormal = applyGrassNormalMap(tp, bladeNormal, textureUv, bladeDdx, bladeDdy, flip);
+        o.normalWS = GrassMappedReflectionNormal(terrainNormal, bladeNormal, bladeWeight, view);
+    }
     // The canopy shade: the light the field keeps off its own lower blades, sun and sky alike. It is
     // the share of the light that reaches the blade (lightVisibility), so it dims the diffuse, the
     // specular and the light through the blade alike. TWO-SIDED by construction: the ground under the
@@ -847,10 +829,16 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
 #if defined(GE_DIFFUSE_TRANSMISSION_ENABLED)
     GrassLeafLight leaf = GrassBladeLeafLight(o.baseColor, backlightColor, tp.GrassTranslucency, t);
     o.baseColor = leaf.Albedo;
+#ifdef GE_THIN_LAYER_SUPPORTED
+    o.hasDiffuseLayer = true;
+    o.diffuseBaseNormalWS = terrainNormal;
+    o.diffuseLayerNormalWS = bladeNormal;
+    o.diffuseLayerWeight = bladeWeight;
+    o.meanNormalLength = GrassBladeMeanNormalLength(bladeWeight);
+#endif
     o.diffuseTransmission = leaf.FarFaceShare;
     o.diffuseTransmissionAlbedo = leaf.FarFaceAlbedo;
 #endif
-    o.normalWS = applyGrassNormalMap(tp, grassNormal, sIn.viewDirWS, textureUv, bladeDdx, bladeDdy);
 #if defined(GE_USER_GRASS_DITHER)
     // Screen-door: the soft alpha becomes a per-pixel coverage test, so surviving
     // fragments are fully opaque and the pipeline's depth write stays valid.

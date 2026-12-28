@@ -31,5 +31,7 @@ public:
     static std::string Title(std::string_view subject, std::span<const std::string> fields);
     /// The objects a step names: "Rock_03", or "Rock_03 and 2 more"; empty for none.
     static std::string ObjectList(std::span<const std::string> names);
+    /// The files a step names, as UTF-8: "Rock.material", or "Rock.material and 2 more"; empty for none.
+    static std::string FileNames(std::span<const std::filesystem::path> paths);
 };
 } // namespace GameEngine::Editor

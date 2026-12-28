@@ -1,6 +1,7 @@
 #include "Rendering/Materials/Shader/ShaderPropertyTableCache.h"
 
 #include "ShaderSourceCache.h"
+#include "Types/PathUtils.h"
 
 namespace GameEngine::Rendering
 {
@@ -10,8 +11,8 @@ namespace
 
 std::string CacheKey(const ShaderPropertyTableInputs& inputs)
 {
-    return inputs.AdapterPath.generic_string() + "|" + inputs.SurfacePath.generic_string() + "|" +
-           inputs.VertexModifierPath.generic_string();
+    return PathToUtf8(inputs.AdapterPath) + "|" + PathToUtf8(inputs.SurfacePath) + "|" +
+           PathToUtf8(inputs.VertexModifierPath);
 }
 
 } // namespace
@@ -32,7 +33,7 @@ std::shared_ptr<const ShaderPropertyTable> ShaderPropertyTableCache::Build(
         if (path.empty())
             return;
         ShaderPropertySource source{};
-        source.File = path.generic_string();
+        source.File = PathToUtf8(path);
         source.Origin = origin;
         if (!ShaderSourceCache::Get().ReadText(path, source.Text))
         {

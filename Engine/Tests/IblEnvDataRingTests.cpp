@@ -218,6 +218,50 @@ TEST_F(IblEnvDataRingTest, TheBlockCarriesTheSkyBakeEyesUp)
 
 namespace
 {
+// A source that has content or not, as a sky that is on or off.
+class SwitchedSource final : public GameEngine::Engine::Renderer::IEnvironmentSource
+{
+  public:
+    explicit SwitchedSource(bool hasContent) : m_HasContent(hasContent) {}
+    const char* Name() const override { return "SwitchedSource"; }
+    GameEngine::Engine::Renderer::EnvironmentSourceIdentity Identity() const override
+    {
+        return {GameEngine::Engine::Renderer::EnvironmentSourceKind::Sky};
+    }
+    uint64_t InputDigest() const override { return m_HasContent ? 1u : 0u; }
+    bool HasActiveContent() const override { return m_HasContent; }
+    void ScheduleBake(const GameEngine::Engine::Renderer::EnvironmentBakeContext&) override {}
+
+  private:
+    bool m_HasContent;
+};
+} // namespace
+
+// The block says whether an environment source has content (iblUp.w), whatever the intensity: a sky light at 0 is an
+// environment with no light, not a missing one.
+TEST_F(IblEnvDataRingTest, TheBlockSaysWhetherASourceHasContent)
+{
+    constexpr size_t kHasContentByte = 252; // offsetof(EnvDataGpu, iblUp) + 12
+    const auto written = [this](float intensity)
+    {
+        const BufferHandle bound = RunDeviceFrame(intensity);
+        const auto* mapped = static_cast<const uint8_t*>(m_Device->MapBuffer(bound));
+        float value = -1.0f;
+        if (mapped)
+            std::memcpy(&value, mapped + kHasContentByte, sizeof(value));
+        m_Device->UnmapBuffer(bound);
+        return value;
+    };
+    EXPECT_EQ(written(1.0f), 0.0f) << "no source";
+    m_Feature->SetEnvironmentSource(std::make_unique<SwitchedSource>(false));
+    EXPECT_EQ(written(1.0f), 0.0f) << "a source with no content";
+    m_Feature->SetEnvironmentSource(std::make_unique<SwitchedSource>(true));
+    for (const float intensity : {0.0f, 0.5f, 1.0f})
+        EXPECT_EQ(written(intensity), 1.0f) << "intensity " << intensity;
+}
+
+namespace
+{
 // A sky source whose environment block holds a spherical planet's sky light, with no bake.
 class SphereSkyLight final : public GameEngine::Engine::Renderer::IEnvironmentSource
 {

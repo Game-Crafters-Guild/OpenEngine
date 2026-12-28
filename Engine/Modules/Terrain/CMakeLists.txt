@@ -31,9 +31,6 @@ target_link_libraries(Terrain
 # Image: the 16-bit PNG heightmap decode.
 target_link_libraries(Terrain PRIVATE Image)
 
-# The root CMakeLists finds GTest AFTER this module is added, so resolve it
-# here — otherwise the guard below never passes and TerrainTests silently
-# drops out of the build.
 if(BUILD_TESTING AND NOT TARGET GTest::gtest)
     find_package(GTest CONFIG QUIET)
 endif()

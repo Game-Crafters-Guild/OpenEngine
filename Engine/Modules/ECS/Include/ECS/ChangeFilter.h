@@ -15,12 +15,8 @@
 // movers froze. World members are one memory location no matter which
 // image's code runs (the design's M9/R10 dual-image hazard applies INSIDE
 // the host process, not just to the managed DLL).
-//
-// The only per-image state here is the consumer-lane env switch below
-// (process-constant, identical in every image).
 
 #include <cstdint>
-#include <cstdlib>
 
 namespace GameEngine::ECS
 {
@@ -43,26 +39,5 @@ struct ChangeGate
 {
     uint64_t LastRunVersion = 0;
 };
-
-namespace ChangeFilter
-{
-
-// Consumer-lane kill switch: GE_ECS_CHANGE_FILTER=0 disables every gated
-// consumer (each checks Enabled() before trusting its gate), restoring
-// pre-filter behavior exactly.
-// Stamping itself is always on — the write grants are the production
-// mechanism and their cost is one relaxed uint64 store per visited chunk
-// column (design R12: noise next to the callback).
-inline bool Enabled()
-{
-    static const bool enabled = []
-    {
-        const char* v = std::getenv("GE_ECS_CHANGE_FILTER");
-        return !(v && v[0] == '0');
-    }();
-    return enabled;
-}
-
-} // namespace ChangeFilter
 
 } // namespace GameEngine::ECS

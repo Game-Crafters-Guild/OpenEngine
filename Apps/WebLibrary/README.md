@@ -2,11 +2,13 @@
 
 The engine on a web page: a WebGPU renderer (clustered lighting, cascaded shadows, a physical sky) and an entity-component world behind a small TypeScript API.
 
-**Early access (alpha).** The engine and this API change between releases. Prereleases are published as `2026.10.0-alpha.1` and later under the `alpha` npm dist-tag (`npm install @game-crafters-guild/openengine-web@alpha`); nothing is published as `latest` yet.
+**Early access (alpha).** The engine and this API change between releases. Install the newest prerelease with `npm install @game-crafters-guild/openengine-web@alpha`. A plain `npm install` takes the `latest` tag, which can be an older version.
 
 The engine module and the engine pack carry third-party code and content; `THIRD_PARTY_NOTICES.md` beside this file holds their licenses.
 
-Status: the engine module is built from source: the `WebLibrary` target writes `opengine-core.st.js` and `.wasm` in a `wasm-release-singlethread` build and `opengine-core.mt.js` and `.wasm` in a `wasm-release` build, beside `opengine-core-binding.js`, and `Tools/Web/engine_pack.py` builds the `opengine-core.gepak` the module fetches from the same folder. The package that ships the module with this library is not published yet.
+The package holds the built engine, so a page needs no build step: the library (`opengine.mjs`), the engine module for one thread (`opengine-core.st.js` and `.wasm`) and for many (`opengine-core.mt.js` and `.wasm`), and the engine pack (`opengine-core.gepak`, the engine's shaders and textures).
+
+Before you write your own sky, lamp, ground, water, or collision test, look in [Which engine system to use](#which-engine-system-to-use).
 
 ## A model with an orbit camera
 
@@ -30,14 +32,85 @@ engine.onFrame(dt => robot.transform.rotateWorldY(20 * dt)); // 20 degrees per s
 engine.run();
 ```
 
+<!-- engine-systems: Tools/Docs/generate_engine_systems.py writes this part -->
+
+## Which engine system to use
+
+Find what you need in these two tables before you write your own version of it. Write your own only when no row fits, and tell the user.
+
+### Works on a page
+
+| You need | Use | Do not use |
+|---|---|---|
+| A camera or a cart that follows a path | Compute the position in `engine.onFrame` and write it with `entity.transform.position.set(x, y, z)`. | A fixed step for each frame: multiply the speed by the frame time |
+| Sky, sun, and time of day | `scene.sky.timeOfDay`, `scene.sky.latitude`, and `scene.sky.dayOfYear` move the sun. `scene.sun.intensity` is in lux. Stay between 6 and 18 hours: the night is not checked on the web. | A sky sphere, or a sun that you turn by hand |
+| A brighter or a darker picture | `scene.camera.set(Camera, { exposureCompensation: 1 })` makes the picture one stop brighter. | Lamps or a sun with false strengths |
+| A lamp | `scene.create('lamp').set(Light, { type: 'Point', intensity: 800 })`. | A bright material in place of a lamp |
+| Soft light that bounces between surfaces | Preview: `scene.create('GI').set(DDGIVolume, {})`, and scale its transform around the model and its floor. | Extra lamps that fill the dark parts |
+| An object with a shape of its own | `await scene.load(url)` with a `.glb` file. | Vertices that you write in code |
+| Thousands of trees, rocks, or crates | Load the model once. For each copy, `scene.create()` and `entity.set(MeshRenderer, { meshId, materialAssetGuid, modelAssetGuid })` with the values of the loaded mesh, as `examples/instancing` does. | One merged mesh |
+| Clips of a character | `model.animation.play('Run')` loops one clip. A page cannot blend two clips. | Bones that you turn in code |
+| Keys, mouse, gamepad, and touch | The browser's own events. Keep the state in variables and read it one time in `engine.onFrame`. | Listeners that each move the player |
+| Sound in the world, and music | The browser's Web Audio API. The library makes no sound. | A sound with the same strength at each distance |
+| Menus and the display over the game | HTML and CSS over the canvas. | Letters made of meshes |
+
+### In the engine, not on a page yet
+
+The engine has these systems for games that its editor makes. This version of the package gives a page no supported way to use them, also when a declaration file names the component. Tell the user before you build a stand-in.
+
+| You need | The engine's system | On a page today |
+|---|---|---|
+| Ground, hills, and mountains | `Terrain`, `TerrainModifierVolume`, `TerrainNoiseEffect` | Load the ground as a glTF model. |
+| A valley, a plateau, a crater, or a flat building site | `TerrainModifierVolume`, `TerrainFlattenEffect`, `TerrainHeightOffsetEffect`, `TerrainStampEffect` | Model the shape into the glTF ground. |
+| Snow, rock, dirt, and grass ground by height and slope | `TerrainSurfaceRulesEffect`, `TerrainPaintLayerEffect` | Give the glTF ground its materials in the modeling tool. |
+| The height of the ground at a point | `Ground.TryGetHeight` | Use a flat floor, or keep the heights of your ground model in a table of your own. |
+| Grass | `TerrainGrass` | Leave it out, or put it into the glTF model. |
+| Wind | `WindVolume` | Leave it out. Nothing on a page reads the wind. |
+| A road, a path, or a ski run | `SplineComponent`, `SplineExtrude` | Model the road into the glTF ground. |
+| A junction or a town square | `SplineNetworkMember`, `SplinePaving` | Model the junction into the glTF ground. |
+| A fence, a wall, or a barrier | `SplineFence`, `SplineWall`, `SplinePlacement` | Place copies of one glTF piece in a loop. |
+| Open sea, and boats on it | `OceanRenderer`, `OceanSurface`, `OceanWaveSpectrum`, `PhysicsBody`, `OceanBuoyancy` | Leave it out, or load a flat glTF surface if the user accepts it. |
+| A lake or a pond | `SplineComponent`, `SplineExtrude` | Load a flat glTF surface if the user accepts it. |
+| A river or a stream | `OceanRenderer`, `OceanSurface`, `SplineComponent`, `OceanSplineInput`, `TerrainModifierVolume`, `TerrainHeightOffsetEffect` | Load a flat glTF surface if the user accepts it. |
+| Clouds | `VolumetricClouds`, `PostProcessVolume` | Leave them out. The sky is clear. |
+| Haze, mist, and fog | `HeightFogEffect`, `PostProcessVolume`, `VolumetricFogEffect` | Leave it out. |
+| Snowfall, spray, smoke, and sparks | `ParticleEmitter3D`, `ParticleRenderer` | Leave them out. |
+| The look of the picture: contact shade, glow, color, dark corners, and focus | `PostProcessVolume`, `AmbientOcclusionEffect`, `BloomEffect`, `ColorGradeEffect`, `VignetteEffect`, `DepthOfFieldEffect` | Set the exposure and the time of day. Leave the other effects out. |
+| Reflections on wet or polished ground | `ScreenSpaceReflectionsEffect`, `PostProcessVolume` | Leave them out. |
+| Things that fall, collide, and push | `PhysicsBody`, `PhysicsCollider`, `BoxColliderShape`, `SphereColliderShape`, `CapsuleColliderShape` | Move objects in `engine.onFrame`. Nothing collides on a page. |
+| A player that walks | `CharacterController` | Move the model on a flat floor through `entity.transform`, and play its clips. |
+| Characters that find their way | `NavigationSurface`, `NavigationAgent` | Move the model along points that you choose. |
+| A start screen that hides unfinished work | `SceneLoader.IsReadyToShow`, `SplineRecipes.IsSceneSettled` | Show the bytes that `onProgress` reports, and lift the cover when `scene.load` resolves. No call says that each texture and shader is ready. |
+
+<!-- engine-systems: end -->
+
+## Serve the package
+
+Serve the package's folder as it is, with all its files together. The page maps the library's name to `opengine.mjs` before its module script:
+
+```html
+<script type="importmap">{ "imports": { "@game-crafters-guild/openengine-web": "./openengine-web/opengine.mjs" } }</script>
+```
+
+The library loads the engine module and the engine pack from the folder that `opengine.mjs` is served from. A bundler that copies the library's code into its own output file breaks this. Then copy the package's files into a folder that your site serves, and pass the address of that folder as `coreUrl`. The address must be absolute and must end in `/`:
+
+```js
+import { Engine } from '@game-crafters-guild/openengine-web';
+
+const canvas = document.querySelector('canvas');
+if (!canvas) throw new Error('The page needs a <canvas> element.');
+const engine = await Engine.create({ canvas, coreUrl: new URL('/openengine-web/', location.href).href });
+engine.run();
+```
+
 ## The ten calls
 
 | Call | What it does |
 |---|---|
 | `Engine.create({ canvas, threads, maxDrawingBufferPixels })` | Loads the engine, starts WebGPU on the canvas, and makes a world with a camera, a sun and a sky. The page sizes the canvas: its CSS size, or its `width` and `height` attributes when no CSS sizes it; the drawing buffer is that size times `devicePixelRatio`, lowered to fit `maxDrawingBufferPixels` (1,000,000 on a phone or tablet by default, no limit elsewhere; `Infinity` lifts it). |
 | `engine.run()` | Starts the frame loop (`engine.pause()` stops it). |
-| `scene.load(url)` | Fetches a glTF or GLB model and places it; resolves to its root entity. Each call places another copy; a URL is fetched once and later calls reuse it. |
-| `scene.create(name)` | Makes an empty entity; `scene.create({ name, mesh: 'plane' })` makes one that draws a built-in mesh (`'plane'`, `'cube'`, `'sphere'`, `'capsule'`, unit-sized, with the default material). |
+| `scene.load(url)` | Fetches a glTF or GLB model and places it; resolves to its root entity. Each call places another copy; a URL is fetched once and later calls reuse it. The URL must end in a file name with its extension (`robot.glb`), and a `.gltf` must embed its buffers and images. |
+| `scene.create(name)` | Makes an empty entity; `scene.create({ name, mesh: 'plane' })` makes one that draws a built-in mesh (`'plane'`, `'cube'`, `'sphere'`, `'capsule'`, with the default material). The plane, the cube and the sphere are 1 m wide; the capsule is 1 m wide and 2 m tall. |
 | `entity.transform` | `position` (meters), `rotation` (degrees), `quaternion`, `scale`, `parent`, `rotateX/Y/Z(degrees)` about the entity's own axes, `rotateWorldY(degrees)` about the world's up axis through the entity's position (exact under parents of uniform scale, mirrored or not; nothing under a parent scaled to zero or flattened). A positive turn takes +Y toward +Z about X, +Z toward +X about Y (clockwise seen from above) and +X toward +Y about Z. |
 | `scene.camera` + `OrbitControls` | The camera entity, and mouse orbit, zoom and pan around `controls.target`. |
 | `scene.sun` + `scene.sky` | The sun's `intensity` (lux) and `color`; the sky's `timeOfDay` (hours), `latitude`, `dayOfYear`, `northHeading` (degrees). |
@@ -47,7 +120,7 @@ engine.run();
 
 ## Adding a component to an entity
 
-Every entity is a set of components, and `entity.set(Component, values)` is the one call that adds one: `lamp.set(Light, { type: 'Point', intensity: 800 })` gives the entity a `Light` when it has none and otherwise updates the named fields, leaving the rest as they are. `entity.add(Light)` adds a component with the engine's defaults (and throws if the entity already has one), `entity.remove(Light)` takes it off, and `entity.has(Light)` asks. `entity.get(Light)` returns a live view, or `undefined` when the entity has no `Light`: reading `view.intensity` reads the engine, and assigning it writes the engine, so a value the engine changes (physics, animation, the sky driving the sun) is what the page sees next. The types name the components and their fields, so an editor completes them and a typo is a compile error: `Light`, `Camera`, `MeshRenderer`, `SkyEnvironment`, `DDGIVolume`, `LocalBounds` and `Transform` are exported beside `Engine` today, with their fields in camelCase and their units in the documentation of each field; the generated types that replace this first set name every component. A field that refers to another entity takes and returns an `Entity`, or null for none (`sky.set(SkyEnvironment, { sunLight: sun })`), and an asset field an `AssetRef` (`{ guid }`). `Transform` is on every entity, so `add` and `remove` do not take it.
+Every entity is a set of components, and `entity.set(Component, values)` is the one call that adds one: `lamp.set(Light, { type: 'Point', intensity: 800 })` gives the entity a `Light` when it has none and otherwise updates the named fields, leaving the rest as they are. `entity.add(Light)` adds a component with the engine's defaults (and throws if the entity already has one), `entity.remove(Light)` takes it off, and `entity.has(Light)` asks. `entity.get(Light)` returns a live view, or `undefined` when the entity has no `Light`: reading `view.intensity` reads the engine, and assigning it writes the engine, so a value the engine changes (an animation, the sky driving the sun) is what the page sees next. The types name the components and their fields, so an editor completes them and a typo is a compile error: `Light`, `Camera`, `MeshRenderer`, `SkyEnvironment`, `DDGIVolume`, `LocalBounds` and `Transform` are exported beside `Engine`, with their fields in camelCase and their units in the documentation of each field. `types/components.d.ts` lists every component that the engine reflects, with its fields, for reading: the library does not export the others yet. A field that refers to another entity takes and returns an `Entity`, or null for none (`sky.set(SkyEnvironment, { sunLight: sun })`), and an asset field an `AssetRef` (`{ guid }`). `Transform` is on every entity, so `add` and `remove` do not take it.
 
 Two views are written by hand rather than generated from a component: `entity.transform` (position, rotation and scale over the Transform's `position` and `basis`, and the hierarchy: `parent` and `children`) and `entity.bounds` (the LocalBounds box, which has no reflected field type, read for the page by the engine module). `entity.transform.children` lists the entities parented to it: a loaded model's root has its meshes below it, each with a `MeshRenderer` a page can read or copy onto entities of its own. `entity.id` is the entity's text, `index:version` (for example `5123:1`), the form the engine's error messages use: compare entities as objects or by this text, never as numbers.
 
@@ -109,7 +182,7 @@ engine.run();
 
 ## Playing a model's animation
 
-A skinned model with animation clips plays them through `entity.animation` on the entity `scene.load` returned: `fox.animation.clips` lists the clip names in the model's order, `fox.animation.play('Run', { speed: 1.5 })` plays one, looping, at a multiple of its authored rate (default 1), and `fox.animation.pause()` holds the pose. Calling `play` for the clip that is already playing keeps its place, so it changes the speed or resumes after a pause; another clip starts from its beginning. A clip name the model does not have throws, naming the ones it has. A change takes effect on the next frame. The model rests in its bind pose until the page plays a clip.
+A skinned model with animation clips plays them through `entity.animation` on the entity `scene.load` returned: `fox.animation.clips` lists the clip names in the model's order, `fox.animation.play('Run', { speed: 1.5 })` plays one, looping, at a multiple of its authored rate (default 1), and `fox.animation.pause()` holds the pose. `fox.animation.time` reads the time in seconds of the clip that plays now; it throws until a clip plays. Calling `play` for the clip that is already playing keeps its place, so it changes the speed or resumes after a pause; another clip starts from its beginning. A clip name the model does not have throws, naming the ones it has. A change takes effect on the next frame. The model rests in its bind pose until the page plays a clip.
 
 ```js
 import { Engine } from '@game-crafters-guild/openengine-web';
@@ -147,7 +220,7 @@ The engine keeps running while a model loads: frames, `onFrame` callbacks, the o
 
 ## Download progress
 
-The engine is a download of some 20 MB, and a model can be more; on a slow connection that is minutes. `Engine.create({ canvas, onProgress })` and `scene.load(url, { onProgress })` report the downloads as `{ phase, loaded, total }`, so a page can draw a bar and say how far it is. The bytes are network bytes when the server sends `Content-Length` (a file it compresses counts its compressed size), and otherwise the file's decompressed bytes; `loaded / total` is the fraction done either way, so show a percentage rather than megabytes. `total` is 0 while a size is unknown: a model the server compresses has none until it has arrived (draw the bar without a value then).
+The engine is a large download, and on a slow connection it takes minutes. A first visit loads the library, one engine module and the whole engine pack. In version `2026.11.0-alpha.2`, with the threaded module, that is 58 MB from a server that compresses the files with gzip, and 457 MB from a server that does not: turn on compression for `.js`, `.wasm` and `.gepak` files. `Engine.create({ canvas, onProgress })` and `scene.load(url, { onProgress })` report the downloads as `{ phase, loaded, total }`, so a page can draw a bar and say how far it is. The bytes are network bytes when the server sends `Content-Length` (a file it compresses counts its compressed size), and otherwise the file's decompressed bytes; `loaded / total` is the fraction done either way, so show a percentage rather than megabytes. `total` is 0 while a size is unknown: a model the server compresses has none until it has arrived (draw the bar without a value then).
 
 ```js
 import { Engine } from '@game-crafters-guild/openengine-web';
@@ -164,18 +237,17 @@ const engine = await Engine.create({ canvas, onProgress: ({ phase, loaded, total
 const model = await engine.scene.load('models/robot.glb', { onProgress: ({ loaded, total }) => { /* the 'model' phase */ } });
 ```
 
-`Engine.create` reports two phases, the engine module (`'wasm'`) and the engine pack (`'pack'`, when the folder serves it as parts), which download side by side: both report their totals, with `loaded` 0, before either reports bytes, so their sum is the whole download from the first report. `loaded` never decreases and each phase ends with `loaded` equal to `total`. With `onProgress`, `scene.load` fetches the model itself and hands the engine the bytes; a URL the engine already has reports nothing. A pack served whole (one `opengine-core.gepak`) is fetched by the engine module inside `Engine.create` and reports no progress.
+`Engine.create` reports two phases, the engine module (`'wasm'`) and the engine pack (`'pack'`, when the folder serves it as parts), which download side by side: both report their totals, with `loaded` 0, before either reports bytes, so their sum is the whole download from the first report. `loaded` never decreases and each phase ends with `loaded` equal to `total`. With `onProgress`, `scene.load` fetches the model itself and hands the engine the bytes; a URL the engine already has reports nothing. A pack served whole (one `opengine-core.gepak`), as the npm package ships it, is fetched by the engine module inside `Engine.create` and reports no progress: the bar is then full while the pack still downloads, so also show a text until `Engine.create` resolves.
 
 ## Examples
 
 `examples/model-viewer` is one page: pick a sample model or open your own `.glb` (or a `.gltf` with its buffers and images embedded; FBX is not supported on the web), orbit it, set the time of day, stand it on a floor, play its animation clips, and show the frame rate with F. It opens on the Fox sample playing its first clip. The panel's Animation section lists the shown model's clips (`entity.animation`), with a speed slider and a pause button, and names the playing clip beside the title of the closed panel; for a model without clips the section stays disabled and says so. Its engine calls are `main.js`; the control panel is `panel.js` and `panel.css` beside it. The Damaged helmet's model is CC BY-NC 4.0: its credit, shown while it is on screen, says so, and the page stays non-commercial. The SciFi and Flight helmets in its list are hosted by the demo site (`models/` beside the package); a copy of the package served elsewhere lists them but cannot load them. `coi-serviceworker.js` sits in the package root, beside the engine module; the models are loaded by URL from their sources, listed with their licenses in `examples/ASSET_PROVENANCE.md`.
 
-`examples/instancing` draws one model up to 100,000 times: each copy is an entity with its own `Transform` and the loaded model's `MeshRenderer` fields, placed on a spiral. With `?turntable=1` in the page's URL the panel has a turning switch: switched on, every copy turns about world up in `onFrame` through one `scene.query` over the copies' `Transform` (see Many entities at once). The switch is available only with the flag while the per-frame cost of 100,000 moving copies is brought down: at 100,000 copies the engine's transform pass and upload for the moved copies cost about 45 ms a frame, and turning starts off with the flag too. A slider sets the count and F shows the frame rate. The web renderer draws each mesh once per pass however many copies it has; creating the copies is still one call per copy, about a second at 100,000. The pages share their status line, download bar and frame-rate readout through `examples/shared/page-status.js`.
+`examples/instancing` draws one model up to 100,000 times: each copy is an entity with its own `Transform` and the loaded model's `MeshRenderer` fields, placed on a spiral. With `?turntable=1` in the page's URL the panel has a turning switch: switched on, every copy turns about world up in `onFrame` through one `scene.query` over the copies' `Transform` (see Many entities at once). The switch is available only with the flag, and it starts off: the engine moves and uploads every turned copy again in each frame, so the cost grows with the count. A slider sets the count and F shows the frame rate. The web renderer draws the copies of a mesh as instances, not with one draw call for each copy. The page makes several engine calls to create and place each copy. The pages share their status line, download bar and frame-rate readout through `examples/shared/page-status.js`.
 
 ## Known issues (alpha)
 
-- The A Beautiful Game chess set is held out of the list: only 15 of its 49 nodes draw, because nodes that share one mesh draw once. It returns in a later release, when every piece draws.
-- The model viewer's time of day runs from 6:00 to 18:00: the web renderer draws the hours outside that black for now. The night hours return with the engine's night lighting on the web.
+- The model viewer's time of day runs from 6:00 to 18:00. The night hours are not checked on the web yet: a page that sets `scene.sky.timeOfDay` to an hour outside this range can show a black picture.
 
 ## Browsers
 

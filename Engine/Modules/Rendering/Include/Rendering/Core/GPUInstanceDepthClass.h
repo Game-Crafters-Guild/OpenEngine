@@ -15,7 +15,6 @@
 #pragma once
 
 #include <cstdint>
-#include <cstdlib>
 
 namespace GameEngine
 {
@@ -47,6 +46,8 @@ enum class MaterialDepthClass : uint8_t
 //   bit  8     editor hidden              (the Scene View eye; the Scene View's color culls drop it)
 //   bit  9     shadow dynamic             (drawn every frame; never kept in a static shadow layer)
 //   bit 10     far quad                   (the quad of a far form, which faces the eye; no GI trace)
+//   bit 11     transmissive               (the material has the Transmission keyword: glass)
+//   bit 12     double-sided material      (DDGI probe classification)
 //   bits 16..31  16-bit world tag
 /// Set when the instance casts shadows. A shadow pass draws only such instances.
 inline constexpr uint32_t kInstanceFlagCastsShadows = 1u << 0;
@@ -71,8 +72,8 @@ inline constexpr uint32_t kInstanceFlagMirrored = 1u << 4;
 /// uses (RenderServicesSortedTransparent + the recordEntityBatch peel), so the
 /// GPU cull's transparent bucket membership is bit-identical to the CPU peel.
 /// Transmission is coerced to Opaque before m_AlphaMode is set (MaterialRegistry)
-/// so glass never gets this bit. Free bit 5 (bits 5..15 are unused). The scatter
-/// shader does not read it; the sorted transparent GPU pipeline does.
+/// so glass never gets this bit. The scatter shader does not read it; the sorted
+/// transparent GPU pipeline does.
 inline constexpr uint32_t kInstanceFlagSortedTransparent = 1u << 5;
 
 // DDGI publishes this instance's emissive as a sphere-proxy light record, so
@@ -106,6 +107,26 @@ inline constexpr uint32_t kInstanceFlagShadowDynamic = 1u << 9;
 /// so the GI trace leaves it out and no mover is added for it.
 inline constexpr uint32_t kInstanceFlagFarQuad = 1u << 10;
 
+/// Set when the instance's material is transmissive (IsTransmissiveMaterial: the Transmission keyword). Stamped at
+/// extraction, and stamped again when a registration changes the material's drawn state. A light ray that a glass
+/// surface does not stop reads this bit (the DDGI emitter-proxy shadow ray, through DDGI's TLAS mask).
+inline constexpr uint32_t kInstanceFlagTransmissive = 1u << 11;
+
+/// Set when the instance's material draws both faces, for every depth class (bit 3 covers shared-depth classes only).
+/// Stamped at extraction and again when a registration changes the material's drawn state. DDGI probe classification
+/// reads it: a back face of a double-sided surface is a surface, not the inside of a solid (ddgi_classify.glsl).
+inline constexpr uint32_t kInstanceFlagDoubleSided = 1u << 12;
+
+/// World mesh with a derived envelope and no animation carrier or vertex modifier.
+/// The color cull tests it at 1.05 radii: the frustum test, phase B's depth pyramid test and the draw scatter.
+/// Other producers keep the full safety margin.
+inline constexpr uint32_t kInstanceFlagRigidBounds = 1u << 13;
+
+/// A position modifier on an unskinned world mesh with a supported transform.
+/// Only the camera kernels can tighten its draw sphere, after adding a positive deformation margin.
+/// The draw scatter has no deformation margin and must never treat this as a rigid mesh.
+inline constexpr uint32_t kInstanceFlagBoundedMotion = 1u << 14;
+
 /// Whether an instance with these flags is a static caster: it casts shadows and is not dynamic, so a
 /// kept cascade holds it in the static layer.
 inline constexpr bool IsStaticShadowCaster(uint32_t instanceFlags)
@@ -130,23 +151,6 @@ inline constexpr bool InstanceInShadowPass(uint32_t instanceFlags, bool dropEdit
     if (dropEditorHidden && (instanceFlags & kInstanceFlagEditorHidden) != 0u)
         return false;
     return (instanceFlags & kInstanceFlagCastsShadows) != 0u;
-}
-
-/// Kill switch: GE_MIRRORED_WINDING=0 disables the parity stamp at extraction,
-/// reverting to pre-feature behavior (mirrored geometry renders inside-out;
-/// batch tables and draw stream identical to before the feature landed). Read
-/// once per process — the parity bit is never stamped when disabled, so no
-/// later layer (registry, table build, scatter) ever sees a parity-1 row. An
-/// inline function's function-local static has one process-wide instance, so
-/// the env var is read exactly once regardless of how many TUs call this.
-inline bool MirroredWindingEnabled()
-{
-    static const bool kEnabled = []
-    {
-        const char* v = std::getenv("GE_MIRRORED_WINDING");
-        return v == nullptr || v[0] != '0';
-    }();
-    return kEnabled;
 }
 
 /// The (bit 2, bit 3) contribution a class stamps into GPUInstance.flags. The

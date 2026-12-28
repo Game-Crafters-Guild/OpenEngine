@@ -80,12 +80,17 @@ uint32 FarFormUploadFrameSize(uint32 bakedFrameSize, float shownSizePx)
     return std::clamp(frameSize, std::min(kFarFormSmallestSwitchFrameSize, bakedFrameSize), bakedFrameSize);
 }
 
-uint64 FarFormMapBytes(const FarFormLayout& layout, bool transmission)
+uint32 FarFormMap0FrameSize(uint32 bakedFrameSize, uint32 frameSize)
+{
+    return std::min(bakedFrameSize, 2u * frameSize);
+}
+
+uint64 FarFormMapBytes(const FarFormMaps& maps)
 {
     uint64 bytes = 0;
-    for (uint32 level = 0; level < layout.MipCount; ++level)
-        bytes += 3u * FarFormAtlasLevelBytes(layout, level) +
-                 (transmission ? FarFormTransmissionLevelBytes(layout, level) : 0u);
+    for (const Vector<Vector<uint8>>* map : {&maps.Map0, &maps.Map1, &maps.Map2, &maps.Map3})
+        for (const Vector<uint8>& level : *map)
+            bytes += level.size();
     return bytes;
 }
 
@@ -111,8 +116,9 @@ void FarFormTable::RunRead(ReadJob& job)
                                            FarFormShownSizePx(job.Read.Match, job.DensityBudget, job.Preset));
     if (job.FrameSize == 0u)
         return;
-    // The read checked every level against the layout; the kept chain is the chain of the smaller side.
-    KeepLevelsFrom(job.Read.Maps.Map0, layout.FrameSize, job.FrameSize);
+    // The read checked every level against the layout; the kept chain is the chain of the smaller side, and map 0
+    // keeps one level more where the bake has it.
+    KeepLevelsFrom(job.Read.Maps.Map0, layout.FrameSize, FarFormMap0FrameSize(layout.FrameSize, job.FrameSize));
     KeepLevelsFrom(job.Read.Maps.Map1, layout.FrameSize, job.FrameSize);
     KeepLevelsFrom(job.Read.Maps.Map2, layout.FrameSize, job.FrameSize);
     if (!job.Read.Maps.Map3.empty())

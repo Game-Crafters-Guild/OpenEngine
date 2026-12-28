@@ -7,6 +7,7 @@
 #include "PageStreaming/Height/HeightPageLayer.h"
 #include "PageStreaming/PageStore/PageStoreReader.h"
 #include "PageStreaming/PageStore/PageStoreWriter.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <cassert>
@@ -54,7 +55,7 @@ std::string SaveHeightLayer(const HeightPageLayer& layer, const std::filesystem:
         if (!writer.WritePage(page.Address, encoded))
         {
             writer.Abandon();
-            return "writing a page of the height layer to " + target.string() + " failed";
+            return "writing a page of the height layer to " + PathToUtf8(target) + " failed";
         }
     }
     return writer.Finish();
@@ -68,18 +69,18 @@ std::string LoadHeightLayer(const std::filesystem::path& path, std::shared_ptr<H
     const PageStoreLayout& layout = reader.Layout();
     const PageStoreHeader& header = layout.Header;
     if (header.Units != PageHeightUnits::LayerMeters)
-        return path.string() +
+        return PathToUtf8(path) +
                " is a height store but not a height layer: the Terrain's Height Layer names a file that is not a "
                "planet's sculpt";
     if (header.Key != kHeightLayerFormatVersion)
-        return path.string() + " is height layer format " + std::to_string(header.Key) + " and this engine reads format " +
+        return PathToUtf8(path) + " is height layer format " + std::to_string(header.Key) + " and this engine reads format " +
                std::to_string(kHeightLayerFormatVersion);
     const bool layerSteps = std::all_of(header.StepPerLevel.begin(),
                                         header.StepPerLevel.begin() + static_cast<std::ptrdiff_t>(layout.Levels.size()),
                                         [](float32 step) { return step == kHeightLayerStep; });
     if ((header.FaceCount != 1u && header.FaceCount != kPageStoreMaxFaces) || header.ReferenceRadius != 0.0 ||
         !layerSteps)
-        return path.string() + " is a height layer of a shape its format does not allow: the file is damaged";
+        return PathToUtf8(path) + " is a height layer of a shape its format does not allow: the file is damaged";
 
     std::vector<HeightPageLayerPage> pages;
     pages.reserve(layout.Entries.size());
@@ -95,13 +96,13 @@ std::string LoadHeightLayer(const std::filesystem::path& path, std::shared_ptr<H
                 const std::span<uint8> bytes(reinterpret_cast<uint8*>(page.Deltas.data()),
                                              page.Deltas.size() * sizeof(float32));
                 if (!reader.ReadPageSamples(page.Address, bytes))
-                    return "reading a page of the height layer " + path.string() + " failed";
+                    return "reading a page of the height layer " + PathToUtf8(path) + " failed";
                 pages.push_back(std::move(page));
             }
         }
     auto layer = std::make_shared<HeightPageLayer>(header.FaceCount, layout.Levels);
     if (!HeightLayerAuthoredPages::Import(*layer, pages))
-        return path.string() + " holds a page outside its height layer";
+        return PathToUtf8(path) + " holds a page outside its height layer";
     out = std::move(layer);
     return {};
 }

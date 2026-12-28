@@ -2,11 +2,13 @@
 
 #include "Assets/Packages/PackageGitFetcher.h"
 #include "Assets/Packages/PackageGitSource.h"
+#include "Assets/AssetRegistry.h"
 #include "Assets/Packages/PackagesLockFile.h"
 #include "Assets/Packages/ProjectPackagesManifest.h"
 #include "AssetCore/PathNormalization.h"
 #include "Core/ApplicationPaths.h"
 #include "Logger/Logger.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <algorithm>
@@ -24,7 +26,6 @@ namespace
 
 constexpr std::string_view kFileSpecPrefix = "file:";
 constexpr std::string_view kEmbeddedSpec = "embedded";
-constexpr std::string_view kReservedAliases[] = {"project", "editor"};
 
 struct LocatedPackage
 {
@@ -58,7 +59,7 @@ bool TryResolvePackageDir(const std::string& name,
     }
     if (spec.starts_with(kFileSpecPrefix))
     {
-        const std::filesystem::path raw(spec.substr(kFileSpecPrefix.size()));
+        const std::filesystem::path raw = PathFromUtf8(spec.substr(kFileSpecPrefix.size()));
         if (raw.empty())
         {
             outError = "package '" + name + "': empty path in spec '" + spec + "'";
@@ -109,6 +110,8 @@ bool TryResolveGitPackageDir(const std::string& name,
             outWarnings.push_back(lockError + "; re-resolving git dependencies");
             state.Lock = PackagesLock{};
         }
+        for (const PackagesLockUnreadEntry& unread : state.Lock.Unread)
+            outWarnings.push_back(unread.Reason + "; the entry gives no pin");
     }
 
     // Honor the lock: the same manifest spec text resolves to the locked
@@ -196,6 +199,11 @@ std::filesystem::path ReadEnginePackageAuthoringRoot(const std::filesystem::path
 
 } // namespace
 
+bool IsReservedPackageAlias(std::string_view alias)
+{
+    return alias == kAssetSourceAliasProject || alias == kAssetSourceAliasEditor;
+}
+
 std::string SanitizePackageAlias(std::string_view packageName)
 {
     std::string alias;
@@ -274,7 +282,7 @@ PackageResolution PackageResolver::Resolve(const std::filesystem::path& projectR
                 std::string error;
                 if (!TryLoadPackageManifest(pkgManifestFile, manifest, error))
                 {
-                    result.Errors.push_back("engine package '" + entry.path().filename().string() +
+                    result.Errors.push_back("engine package '" + PathToNativeUtf8(entry.path().filename()) +
                                             "': " + error);
                     continue;
                 }
@@ -329,7 +337,7 @@ PackageResolution PackageResolver::Resolve(const std::filesystem::path& projectR
         if (!std::filesystem::exists(pkgManifestFile, ec))
         {
             result.Errors.push_back("package '" + name + "': no package.json at '" +
-                                    pkgManifestFile.generic_string() + "' (spec '" + spec + "')");
+                                    PathToUtf8(pkgManifestFile) + "' (spec '" + spec + "')");
             continue;
         }
 
@@ -342,15 +350,12 @@ PackageResolution PackageResolver::Resolve(const std::filesystem::path& projectR
         if (pkg.Manifest.Name != name)
         {
             result.Errors.push_back("package '" + name + "': dependency key does not match manifest name '" +
-                                    pkg.Manifest.Name + "' (" + pkgManifestFile.generic_string() + ")");
+                                    pkg.Manifest.Name + "' (" + PathToUtf8(pkgManifestFile) + ")");
             continue;
         }
 
         pkg.Alias = SanitizePackageAlias(name);
-        const bool reserved =
-            std::find(std::begin(kReservedAliases), std::end(kReservedAliases), pkg.Alias) !=
-            std::end(kReservedAliases);
-        if (reserved)
+        if (IsReservedPackageAlias(pkg.Alias))
         {
             result.Errors.push_back("package '" + name + "': mount alias '" + pkg.Alias +
                                     "' is reserved; rename the package");
@@ -391,10 +396,7 @@ PackageResolution PackageResolver::Resolve(const std::filesystem::path& projectR
         }
 
         pkg.Alias = SanitizePackageAlias(name);
-        const bool reserved =
-            std::find(std::begin(kReservedAliases), std::end(kReservedAliases), pkg.Alias) !=
-            std::end(kReservedAliases);
-        if (reserved)
+        if (IsReservedPackageAlias(pkg.Alias))
         {
             result.Errors.push_back("engine package '" + name + "': mount alias '" + pkg.Alias +
                                     "' is reserved; rename the package");
@@ -434,23 +436,19 @@ PackageResolution PackageResolver::Resolve(const std::filesystem::path& projectR
     // being a git spec) are dead — drop them with the next write.
     if (gitState.LockLoaded)
     {
-        for (auto it = gitState.Lock.Packages.begin(); it != gitState.Lock.Packages.end();)
+        const auto isDead = [&](const std::string& name)
         {
-            const auto depIt = projectManifest.Dependencies.find(it->first);
-            const bool stillGit =
-                depIt != projectManifest.Dependencies.end() && IsGitPackageSpec(depIt->second);
-            if (!stillGit)
-            {
-                gitState.LockDirty = true;
-                it = gitState.Lock.Packages.erase(it);
-            }
-            else
-            {
-                ++it;
-            }
-        }
+            const auto depIt = projectManifest.Dependencies.find(name);
+            return depIt == projectManifest.Dependencies.end() || !IsGitPackageSpec(depIt->second);
+        };
+        const std::size_t dropped =
+            std::erase_if(gitState.Lock.Packages, [&](const auto& pin) { return isDead(pin.first); }) +
+            std::erase_if(gitState.Lock.Unread,
+                          [&](const PackagesLockUnreadEntry& unread) { return isDead(unread.Name); });
+        if (dropped != 0)
+            gitState.LockDirty = true;
         if (gitState.LockDirty && !SavePackagesLock(gitState.LockFile, gitState.Lock))
-            result.Warnings.push_back("could not write " + gitState.LockFile.generic_string() +
+            result.Warnings.push_back("could not write " + PathToUtf8(gitState.LockFile) +
                                       "; git pins will re-resolve next open");
     }
 

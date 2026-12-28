@@ -14,19 +14,25 @@
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 struct cgltf_buffer;
 struct cgltf_data;
+struct cgltf_mesh;
 
 namespace GameEngine {
 
-/// The UTF-8 path of the file cgltf_load_buffers opens for `buffer` of the glTF file at the UTF-8 path
-/// `fullPath`: the text of `fullPath` up to its last '/' or '\', then the percent-decoded URI. Empty for a
-/// data URI, a URL or no URI (the binary chunk of a .glb).
-std::string ExternalGltfBufferPath(const cgltf_buffer& buffer, const std::string& fullPath);
+/// The UTF-8 path of the file a load reads for `buffer` of the glTF file at the UTF-8 path `fullPath`: the text
+/// of `fullPath` up to its last '/' or '\', then the URI's text (GltfUriText) with its percent escapes decoded.
+/// Empty for a data URI, a URL or no URI (the binary chunk of a .glb). Nothing when the URI is not UTF-8: the
+/// engine reads no file by that name, so the load refuses the model.
+std::optional<std::string> ExternalGltfBufferPath(const cgltf_buffer& buffer, const std::string& fullPath);
 
 /// True when `uri` is a data URI: the document's JSON holds its bytes, and no file is read for it.
 inline bool IsDataUri(std::string_view uri)
@@ -34,14 +40,38 @@ inline bool IsDataUri(std::string_view uri)
     return uri.starts_with("data:");
 }
 
-/// The external buffer files a load of `bytes`, the glTF or glb at `model`, opens, by the load's own rule
-/// (ExternalGltfBufferPath). Sorted, without duplicates. Empty for another format.
-Vector<std::filesystem::path> ExternalGltfBufferFiles(std::span<const uint8> bytes, const std::filesystem::path& model);
+/// `uri` with each %XX escape decoded to its byte, as cgltf_load_buffers decodes a buffer's URI. A '%' that two hex
+/// digits do not follow stays.
+std::string DecodeUriPercentEscapes(std::string_view uri);
 
-/// The file a load reads for the glTF image `uri` of the model at `model`: the URI as written (UTF-8, no
-/// percent-decode) relative to the model's folder. Empty for an empty URI, a data URI, a URL or a path with a root: the load
-/// and an export refuse it.
+/// The file a load reads for the glTF image `uri` of the model at `model`: the URI's text (GltfUriText), its
+/// percent escapes decoded as a buffer's are (DecodeUriPercentEscapes), relative to the model's folder. Empty for an
+/// empty URI, a data URI, a URL, a path with a root or a NUL, each checked after the decode: the load and an export
+/// refuse it.
 std::filesystem::path ExternalGltfImageFile(const std::filesystem::path& model, std::string_view uri);
+
+/// The text of the glTF image or buffer `uri` as cgltf keeps it, its JSON escapes undone (DecodeJsonStringText).
+/// Nothing when a part of it is not UTF-8, also after its percent escapes are decoded: the engine reads no file by
+/// that name, so the load, its step, the allocation budget and an export refuse the URI.
+std::optional<std::string> GltfUriText(std::string_view uri);
+
+/// The files a glTF document names, from one parse.
+struct GltfFileReferences
+{
+    /// The URI of each image as cgltf keeps it, in the file's order: empty for an image in a buffer view.
+    Vector<std::string> ImageUris;
+    /// The external buffer files a load opens (ExternalGltfBufferPath). Sorted, without duplicates.
+    Vector<std::filesystem::path> BufferFiles;
+    /// The index of each buffer whose URI is not UTF-8 (ExternalGltfBufferPath gives nothing), and its URI as cgltf
+    /// keeps it.
+    Vector<std::pair<size_t, std::string>> UnnamedBuffers;
+};
+
+/// The files that `bytes`, the .gltf or .glb file at `model`, names. Nothing when the file does not parse; then
+/// `parseFailure` holds cgltf's reason.
+std::optional<GltfFileReferences> ReadGltfFileReferences(std::span<const uint8> bytes,
+                                                         const std::filesystem::path& model,
+                                                         std::string& parseFailure);
 
 // The path by which a load's step names the buffer file at the UTF-8 path `utf8` (ModelAsset::NextLoadStep), and
 // by which its decode finds the bytes: the spelling, made lexically normal, so the step reads no file.
@@ -91,6 +121,12 @@ using GltfDocument = std::unique_ptr<cgltf_data, GltfDocumentRelease>;
 GltfDocument OpenGltfDocument(std::span<const uint8> bytes, const std::filesystem::path& path,
                               std::string* refusal);
 
+/// Gives each name of a parsed glTF `document` (its objects and its morph targets) as its author wrote it, in place:
+/// the JSON escapes decoded and the text made well-formed UTF-8. Call it once for each parse; OpenGltfDocument calls it.
+/// Returns the objects whose name the file does not give as UTF-8, as "node 3 ('Caf\uFFFD')", in file order: there a
+/// lone UTF-16 surrogate, a \u0000 and each ill-formed part became U+FFFD.
+std::vector<std::string> DecodeGltfNames(cgltf_data& document);
+
 struct Mesh;
 
 /**
@@ -109,12 +145,16 @@ class GltfAllocationBudget;
 /**
  * @brief Charges `budget` with the keys the glTF clip path sizes for animation `animationIndex` of
  *        `document`: one Animation::AnimKeyframe per element of the input of each channel with a
- *        sampler, an input, an output and a target node (a channel the clip path skips for its path
- *        is charged too).
+ *        sampler, an input, an output and a target node, times the mesh's morph targets for a weights
+ *        channel (a channel the clip path skips is charged too).
  *
  * @return Empty when every channel fits; otherwise the first channel that does not, described for a
  *         refusal: "channel 3 of animation 0 ('Walk') has a key time accessor " and the budget's reason.
  */
 std::string ChargeAnimationKeys(const cgltf_data& document, size_t animationIndex, GltfAllocationBudget& budget);
+
+/// The name LoadGLTF gives morph target `targetIndex` of `mesh`: the file's extras.targetNames entry
+/// (cgltf's target_names), or "morph_<index>" when the file names none.
+String MorphTargetName(const cgltf_mesh& mesh, size_t targetIndex);
 
 } // namespace GameEngine

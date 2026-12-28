@@ -1,6 +1,7 @@
 #include "../Tests/HotReloadBenchmark.h"
 #include "Assets/FileWatchingService.h"
 #include "Core/Engine.h"
+#include "HangGuard.h"
 #include "JobSystem/TaskDependencyGraph.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Jobs/HotReloadTasks.h"
@@ -58,11 +59,10 @@ class AsyncHotReloadTestSuite : public ::testing::Test
 };
 
 /**
- * @brief Test async hot-reload integration with ScriptManager
+ * @brief A background reload of the script manager comes to its end while the main thread updates.
  *
- * NOTE: This test was updated to reflect significant performance improvements.
- * The async hot-reload pipeline now completes in ~8-13ms (was originally >100ms).
- * This represents an 8-12x performance improvement while maintaining async behavior.
+ * The run starts the .NET SDK and the compile server, so its total time follows the load of the machine. Only a hang
+ * guard limits it.
  */
 TEST_F(AsyncHotReloadTestSuite, ScriptManagerAsyncIntegration)
 {
@@ -75,27 +75,22 @@ TEST_F(AsyncHotReloadTestSuite, ScriptManagerAsyncIntegration)
 
     // Test async hot-reload operation against the canonical ScriptAssemblies layout
     std::filesystem::path assemblyPathFs = scriptManager.GetScriptsAssemblyPath();
-    String assemblyPath = assemblyPathFs.string();
-    auto future = scriptManager.RecompileAndReloadAsync(assemblyPath);
+    auto future = scriptManager.RecompileAndReloadAsync(assemblyPathFs);
 
     // Simulate a main-thread pump to process main-thread tasks,
     // which is essential for production-like behavior in this test
     auto start = std::chrono::high_resolution_clock::now();
 
     // Simulate main thread loop that processes main thread tasks
-    while (future.wait_for(std::chrono::milliseconds(1)) == std::future_status::timeout)
+    StandstillGuard guard;
+    while (future.wait_for(std::chrono::milliseconds(1)) == std::future_status::timeout && guard.GoesOn())
     {
         // Process main thread tasks (this is what Engine::Update() does)
         engine.Update(0.016); // Simulate 60 FPS (16ms frame time)
-
-        // Prevent infinite loop in case of issues
-        auto elapsed = std::chrono::high_resolution_clock::now() - start;
-        if (elapsed > std::chrono::seconds(10))
-        {
-            break;
-        }
     }
 
+    ASSERT_EQ(future.wait_for(std::chrono::seconds(0)), std::future_status::ready)
+        << "the hot reload did not end within " << kHangGuard.count() << " s";
     auto stats = future.get();
     auto end = std::chrono::high_resolution_clock::now();
     auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end - start);
@@ -114,11 +109,8 @@ TEST_F(AsyncHotReloadTestSuite, ScriptManagerAsyncIntegration)
     // here to avoid flakiness while still catching egregious regressions.
     EXPECT_LE(stats.swapDuration.count(), 3000); // DEBUG/CI TEST THRESHOLD: <=3000ms main thread blocking (prod target: <1ms)
 
-    // Performance validation: allow generous bounds in DEBUG/CI but keep expectations documented
-    EXPECT_LT(duration.count(), 4000); // DEBUG/CI TEST TARGET: <4000ms total completion
-
     // Regression prevention: keep log for visibility without asserting on tight production numbers
-    Logger::Log::Info("Async hot-reload completed in {}ms (debug test target: <4000ms, prod: 8-13ms)", duration.count());
+    Logger::Log::Info("Async hot-reload completed in {}ms", duration.count());
     Logger::Log::Info("   Main thread blocking: {}ms (debug threshold: <=3000ms, prod target: <1ms)", stats.swapDuration.count());
 }
 
@@ -136,8 +128,7 @@ TEST_F(AsyncHotReloadTestSuite, FeatureFlagFallback)
 
     // Should fall back to synchronous hot-reload
     std::filesystem::path assemblyPathFs = scriptManager.GetScriptsAssemblyPath();
-    String assemblyPath = assemblyPathFs.string();
-    auto future = scriptManager.RecompileAndReloadAsync(assemblyPath);
+    auto future = scriptManager.RecompileAndReloadAsync(assemblyPathFs);
 
     auto stats = future.get();
 
@@ -158,8 +149,7 @@ TEST_F(AsyncHotReloadTestSuite, CancellationFunctionality)
 
     // Start async operation
     std::filesystem::path assemblyPathFs = scriptManager.GetScriptsAssemblyPath();
-    String assemblyPath = assemblyPathFs.string();
-    auto future = scriptManager.RecompileAndReloadAsync(assemblyPath);
+    auto future = scriptManager.RecompileAndReloadAsync(assemblyPathFs);
 
     // Cancel immediately
     scriptManager.CancelAsyncHotReload();
@@ -187,8 +177,7 @@ TEST_F(AsyncHotReloadTestSuite, ProgressTracking)
 
     // Start async operation
     std::filesystem::path assemblyPathFs = scriptManager.GetScriptsAssemblyPath();
-    String assemblyPath = assemblyPathFs.string();
-    auto future = scriptManager.RecompileAndReloadAsync(assemblyPath);
+    auto future = scriptManager.RecompileAndReloadAsync(assemblyPathFs);
 
     // Monitor progress
     std::vector<float> progressValues;
@@ -239,8 +228,7 @@ TEST_F(AsyncHotReloadTestSuite, ComponentEntryPointAsyncCommands)
 
     // Legacy ComponentEntryPoint path removed; simulate async reload via ScriptManager API
     std::filesystem::path assemblyPathFs = scriptManager.GetScriptsAssemblyPath();
-    String assemblyPath = assemblyPathFs.string();
-    auto future = scriptManager.RecompileAndReloadAsync(assemblyPath);
+    auto future = scriptManager.RecompileAndReloadAsync(assemblyPathFs);
     // Let it run briefly
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     // Cancel to ensure non-blocking behavior in CI
@@ -306,12 +294,11 @@ TEST_F(AsyncHotReloadTestSuite, PerformanceComparison)
     auto& scriptManager = engine.GetScriptManager();
 
     std::filesystem::path assemblyPathFs = scriptManager.GetScriptsAssemblyPath();
-    String assemblyPath = assemblyPathFs.string();
 
     // Test synchronous hot-reload
     scriptManager.SetAsyncHotReloadEnabled(false);
     auto syncStart = std::chrono::high_resolution_clock::now();
-    auto syncFuture = scriptManager.RecompileAndReloadAsync(assemblyPath);
+    auto syncFuture = scriptManager.RecompileAndReloadAsync(assemblyPathFs);
     auto syncStats = syncFuture.get();
     auto syncEnd = std::chrono::high_resolution_clock::now();
     auto syncDuration = std::chrono::duration_cast<std::chrono::milliseconds>(syncEnd - syncStart);
@@ -319,7 +306,7 @@ TEST_F(AsyncHotReloadTestSuite, PerformanceComparison)
     // Test asynchronous hot-reload
     scriptManager.SetAsyncHotReloadEnabled(true);
     auto asyncStart = std::chrono::high_resolution_clock::now();
-    auto asyncFuture = scriptManager.RecompileAndReloadAsync(assemblyPath);
+    auto asyncFuture = scriptManager.RecompileAndReloadAsync(assemblyPathFs);
 
     // Simulate main thread work while async operation runs
     auto mainThreadWorkStart = std::chrono::high_resolution_clock::now();
@@ -386,11 +373,10 @@ TEST_F(AsyncHotReloadTestSuite, MemoryLeakDetection)
     // Perform multiple hot-reload cycles
     const int cycles = 10;
     std::filesystem::path assemblyPathFs = scriptManager.GetScriptsAssemblyPath();
-    String assemblyPath = assemblyPathFs.string();
 
     for (int i = 0; i < cycles; ++i)
     {
-        auto future = scriptManager.RecompileAndReloadAsync(assemblyPath);
+        auto future = scriptManager.RecompileAndReloadAsync(assemblyPathFs);
         while (future.wait_for(std::chrono::milliseconds(1)) == std::future_status::timeout)
         {
             PumpMainThreadTasks();

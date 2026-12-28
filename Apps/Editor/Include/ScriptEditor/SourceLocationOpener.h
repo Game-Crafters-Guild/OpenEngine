@@ -3,7 +3,6 @@
 #include "EditorApplication/EditorApplication.h" // EditorApplication::EditorWindowContext
 
 #include <filesystem>
-#include <string>
 
 namespace GameEngine
 {
@@ -39,7 +38,7 @@ class SourceLocationOpener
 
     /// A log entry's source file at a 1-based line (0 = unknown). Only C# files
     /// follow the preference; native sources always open externally.
-    void OpenLogSourceFile(const std::string& file, int line) const;
+    void OpenLogSourceFile(const std::filesystem::path& file, int line) const;
 
   private:
     void OpenExternally(const std::filesystem::path& path) const;

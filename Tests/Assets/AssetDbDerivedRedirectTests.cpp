@@ -1,9 +1,10 @@
 // S2 of the derived-identity reconcile: offline move/rename/delete
 // discrimination. Under derived (path-hash) identity a rename changes the
 // GUID by construction, so healing is redirect emission, never rebinding:
-// the startup scan's tail matches absentees against the scan's !hadExisting
-// registrations and, on a match, journals a redirect old→new, migrates the
-// record's kv per-key copy-if-absent, and removes the ghost record —
+// the startup scan's tail matches absentees against the unpaired files (the
+// files that a scan registered without a store row) and, on a match,
+// journals a redirect old→new, migrates the record's kv per-key
+// copy-if-absent, and removes the ghost record —
 // references heal at resolve time (AssetRegistry::ResolveGuid chases store
 // redirects). Deletes stay tombstoned (no match → no redirect). Copies,
 // case-only renames, safe-save replaces, and path swaps are identity-neutral
@@ -24,14 +25,25 @@
 #include "AssetDatabase/RedirectChain.h"
 #include "Assets/AssetRegistry.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "EarlierProjectSession.h"
 #include "TestTempDir.h"
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <future>
+#include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 using namespace GameEngine;
@@ -88,18 +100,82 @@ GUID FindGuidByStorePath(const AssetRegistry::SourceEntry& entry, const std::str
     return GUID::Null();
 }
 
-// Sessions 1+2 of the standard choreography: session 1 persists the journal
-// (a fresh mount has no cache), session 2 opens the SQLite cache, populates
-// fingerprints, and writes the warm-start snapshot at Shutdown. Offline
-// mutations then happen between session 2 and the session under test.
+// The session before the one under test: it opens the SQLite cache, populates
+// fingerprints, and writes the journal and the warm-start snapshot at Shutdown.
+// Offline mutations then happen between it and the session under test.
 void PrimeDerivedMount(const std::filesystem::path& root)
 {
-    RunDerivedSession(root, [&](AssetRegistry& reg) { ASSERT_TRUE(reg.SaveToFile({})); });
+    TestUtils::LeaveDatabaseOfEarlierSession(MakeDerivedProjectDesc(root).AuthoritativeDbFile);
     RunDerivedSession(root, [&](AssetRegistry& reg) {
         auto pinned = reg.ProjectSourcePinned();
         ASSERT_TRUE(pinned);
         ASSERT_TRUE(pinned->Cache) << "with an existing .assetdb the SQLite cache must open";
     });
+}
+
+constexpr std::chrono::seconds kHoldTimeout{10};
+
+// One editor session that is closed while its startup scan registers its first batch: the batch waits until Shutdown
+// has stopped the scan, then writes its rows, and the scan ends without the reconcile.
+void RunSessionClosedDuringItsScan(const std::filesystem::path& root)
+{
+    std::promise<void> batchReached;
+    std::once_flag batchReachedOnce;
+    std::promise<void> closing;
+    const std::shared_future<void> closes = closing.get_future().share();
+    JobSystem::WorkStealingThreadPool pool(2);
+    AssetRegistry reg;
+    ASSERT_TRUE(reg.Initialize(&pool));
+    reg.SetBeforeBatchStoreWritesForTest([&] {
+        std::call_once(batchReachedOnce, [&] { batchReached.set_value(); });
+        if (closes.wait_for(kHoldTimeout) != std::future_status::ready)
+            return;
+        // Shutdown stops the scans before it takes their futures.
+        const auto deadline = std::chrono::steady_clock::now() + kHoldTimeout;
+        while (reg.IsStartupScanRunning(kAssetSourceAliasProject) && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+    });
+    EXPECT_TRUE(reg.RegisterSource(MakeDerivedProjectDesc(root)));
+    EXPECT_EQ(batchReached.get_future().wait_for(kHoldTimeout), std::future_status::ready)
+        << "the startup scan registered no file";
+    EXPECT_TRUE(reg.ProjectSourcePinned()->StartupScanIncomplete.load()) << "a scan that runs counts as complete";
+    closing.set_value();
+    reg.Shutdown();
+}
+
+// One editor session whose startup scan fails before it registers a file. A change of the session makes its close write
+// a new snapshot. `takeResult` runs between the end of the scan and the close.
+void RunSessionWhoseScanFails(const std::filesystem::path& root, const std::function<void(AssetRegistry&)>& takeResult)
+{
+    JobSystem::WorkStealingThreadPool pool(2);
+    AssetRegistry reg;
+    ASSERT_TRUE(reg.Initialize(&pool));
+    reg.SetBeforeBatchStoreWritesForTest([] { throw std::runtime_error("the test stops the scan with an error"); });
+    ASSERT_TRUE(reg.RegisterSource(MakeDerivedProjectDesc(root)));
+    const auto deadline = std::chrono::steady_clock::now() + kHoldTimeout;
+    while (reg.IsStartupScanRunning(kAssetSourceAliasProject) && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    EXPECT_FALSE(reg.IsStartupScanRunning(kAssetSourceAliasProject)) << "the close would stop the scan";
+    reg.ProjectSourcePinned()->StoreDirty.store(true);
+    takeResult(reg);
+    reg.Shutdown();
+}
+
+// What a stopped start must leave for the tests to show anything: a row for the new path, and no redirect yet.
+void ExpectStoppedStartWroteTheRow(const std::filesystem::path& root, const std::string& newRel, const GUID& oldGuid)
+{
+    AssetStore_TextJsonl store(nullptr);
+    ASSERT_TRUE(store.LoadFromFile(root / "AssetDatabase.assetdb", nullptr));
+    EXPECT_TRUE(store.LookupGuidByPath(newRel).has_value()) << "the stopped start wrote no row for the new path";
+    EXPECT_FALSE(store.ResolveRedirect(oldGuid).has_value()) << "the scan was not stopped before its reconcile";
+}
+
+// The GUID that the saved database has for `rel`; null when it has no row.
+GUID GuidInSavedStore(const std::filesystem::path& root, const std::string& rel)
+{
+    AssetStore_TextJsonl store(nullptr);
+    EXPECT_TRUE(store.LoadFromFile(root / "AssetDatabase.assetdb", nullptr));
+    return store.LookupGuidByPath(rel).value_or(GUID::Null());
 }
 
 } // namespace
@@ -215,6 +291,291 @@ TEST(AssetDbDerivedRedirect, OfflineRenameHealsWithRedirectAndRemovesGhost)
     fs::remove_all(root, ec);
 }
 
+// The start after the rename is closed before its scan ends. Its scan has already written the row of the new path,
+// so no later scan reports that path as new; the next start must pair it all the same.
+TEST(AssetDbDerivedRedirect, AnOfflineRenameSurvivesAStartClosedDuringItsScan)
+{
+    namespace fs = std::filesystem;
+    const fs::path root = TestUtils::MakeUniqueTempDirectory("ge_derived_rename_stopped");
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    WriteTextFile(root / "sub" / "a.txt", "alpha content");
+    WriteTextFile(root / "sub" / "keep.txt", "keeper content");
+    PrimeDerivedMount(root);
+    GUID oldGuid = GUID::Null();
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        oldGuid = FindGuidByStorePath(*reg.ProjectSourcePinned(), "sub/a.txt");
+        ASSERT_FALSE(oldGuid.IsNull());
+    });
+
+    fs::create_directories(root / "other", ec);
+    fs::rename(root / "sub" / "a.txt", root / "other" / "a_moved.txt", ec);
+    ASSERT_FALSE(ec) << ec.message();
+    RunSessionClosedDuringItsScan(root);
+    ExpectStoppedStartWroteTheRow(root, "other/a_moved.txt", oldGuid);
+
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        const auto pinned = reg.ProjectSourcePinned();
+        const GUID newGuid = FindGuidByStorePath(*pinned, "other/a_moved.txt");
+        ASSERT_FALSE(newGuid.IsNull());
+        EXPECT_EQ(reg.ResolveGuid(oldGuid), newGuid) << "a reference to the renamed file is lost for good";
+        EXPECT_TRUE(pinned->Cache->EnumerateUnpairedFiles().empty()) << "the next start compares the file again";
+    });
+
+    fs::remove_all(root, ec);
+}
+
+// The scan of the start after the rename fails. Each file left in the old folder has a row, so a list of folder times
+// would hide from the next start that one is gone. A wait or the tick can take the result before the close does.
+TEST(AssetDbDerivedRedirect, AnOfflineRenameSurvivesAStartWhoseScanFails)
+{
+    namespace fs = std::filesystem;
+    const std::array<std::pair<const char*, std::function<void(AssetRegistry&)>>, 3> takers{{
+        {"the close", [](AssetRegistry&) {}},
+        {"a wait", [](AssetRegistry& reg) { reg.WaitForStartupScan(); }},
+        {"the tick", [](AssetRegistry& reg) { reg.TickPersistence(); }},
+    }};
+    for (const auto& [taker, takeResult] : takers)
+    {
+        SCOPED_TRACE(std::string("the result is taken by ") + taker);
+        const fs::path root = TestUtils::MakeUniqueTempDirectory("ge_derived_rename_failed");
+        std::error_code ec;
+        fs::remove_all(root, ec);
+        WriteTextFile(root / "sub" / "a.txt", "alpha content");
+        WriteTextFile(root / "sub" / "keep.txt", "keeper content");
+        PrimeDerivedMount(root);
+        GUID oldGuid = GUID::Null();
+        RunDerivedSession(root, [&](AssetRegistry& reg) {
+            oldGuid = FindGuidByStorePath(*reg.ProjectSourcePinned(), "sub/a.txt");
+            ASSERT_FALSE(oldGuid.IsNull());
+        });
+
+        fs::create_directories(root / "other", ec);
+        fs::rename(root / "sub" / "a.txt", root / "other" / "a_moved.txt", ec);
+        ASSERT_FALSE(ec) << ec.message();
+        // The close takes a folder time as proof only when it is older than the step of the file clock.
+        fs::last_write_time(root / "sub", fs::last_write_time(root / "sub") - std::chrono::minutes(1));
+        RunSessionWhoseScanFails(root, takeResult);
+
+        RunDerivedSession(root, [&](AssetRegistry& reg) {
+            const auto pinned = reg.ProjectSourcePinned();
+            EXPECT_TRUE(pinned->SnapshotDirMtimeByPath.empty()) << "the close of the failed start proved folders";
+            const GUID newGuid = FindGuidByStorePath(*pinned, "other/a_moved.txt");
+            ASSERT_FALSE(newGuid.IsNull());
+            EXPECT_EQ(reg.ResolveGuid(oldGuid), newGuid) << "a reference to the renamed file is lost for good";
+        });
+
+        fs::remove_all(root, ec);
+    }
+}
+
+// The file is renamed again before the next start. Its first new path has a row and no file, with the same
+// fingerprint as the row of the old path: the reconcile must pair the three in their order, not find two absentees.
+TEST(AssetDbDerivedRedirect, TwoOfflineRenamesSurviveAStartClosedBetweenThem)
+{
+    namespace fs = std::filesystem;
+    const fs::path root = TestUtils::MakeUniqueTempDirectory("ge_derived_two_renames_stopped");
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    WriteTextFile(root / "sub" / "a.txt", "alpha content");
+    WriteTextFile(root / "sub" / "keep.txt", "keeper content");
+    PrimeDerivedMount(root);
+    GUID oldGuid = GUID::Null();
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        oldGuid = FindGuidByStorePath(*reg.ProjectSourcePinned(), "sub/a.txt");
+        ASSERT_FALSE(oldGuid.IsNull());
+    });
+
+    fs::rename(root / "sub" / "a.txt", root / "sub" / "b.txt", ec);
+    ASSERT_FALSE(ec) << ec.message();
+    RunSessionClosedDuringItsScan(root);
+    ExpectStoppedStartWroteTheRow(root, "sub/b.txt", oldGuid);
+    fs::rename(root / "sub" / "b.txt", root / "sub" / "c.txt", ec);
+    ASSERT_FALSE(ec) << ec.message();
+
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        const auto pinned = reg.ProjectSourcePinned();
+        const GUID newGuid = FindGuidByStorePath(*pinned, "sub/c.txt");
+        ASSERT_FALSE(newGuid.IsNull());
+        EXPECT_EQ(reg.ResolveGuid(oldGuid), newGuid) << "a reference to the first path is lost for good";
+        EXPECT_TRUE(FindGuidByStorePath(*pinned, "sub/b.txt").IsNull()) << "the path between the two is still an asset";
+    });
+
+    fs::remove_all(root, ec);
+}
+
+// Each stopped start leaves a row for a path that the next rename takes away. The files of three starts have one
+// fingerprint, and each old path leads to the last one.
+TEST(AssetDbDerivedRedirect, ThreeOfflineRenamesSurviveTwoStartsClosedBetweenThem)
+{
+    namespace fs = std::filesystem;
+    const fs::path root = TestUtils::MakeUniqueTempDirectory("ge_derived_three_renames_stopped");
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    WriteTextFile(root / "sub" / "a.txt", "alpha content");
+    PrimeDerivedMount(root);
+    fs::rename(root / "sub" / "a.txt", root / "sub" / "b.txt", ec);
+    ASSERT_FALSE(ec) << ec.message();
+    RunSessionClosedDuringItsScan(root);
+    fs::rename(root / "sub" / "b.txt", root / "sub" / "c.txt", ec);
+    ASSERT_FALSE(ec) << ec.message();
+    RunSessionClosedDuringItsScan(root);
+    const std::array<GUID, 3> old{GuidInSavedStore(root, "sub/a.txt"), GuidInSavedStore(root, "sub/b.txt"),
+                                  GuidInSavedStore(root, "sub/c.txt")};
+    ASSERT_EQ(std::ranges::count(old, GUID::Null()), 0) << "a stopped start wrote no row for its path";
+    fs::rename(root / "sub" / "c.txt", root / "sub" / "d.txt", ec);
+    ASSERT_FALSE(ec) << ec.message();
+
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        const GUID last = FindGuidByStorePath(*reg.ProjectSourcePinned(), "sub/d.txt");
+        ASSERT_FALSE(last.IsNull());
+        for (const GUID& guid : old)
+            EXPECT_EQ(reg.ResolveGuid(guid), last) << "a reference to an earlier path is lost for good";
+    });
+
+    fs::remove_all(root, ec);
+}
+
+// The row of the second stopped start is younger than the row of the path that the file has again.
+TEST(AssetDbDerivedRedirect, AFileThatGetsBackThePathOfAStoppedStartKeepsItsReferences)
+{
+    namespace fs = std::filesystem;
+    const fs::path root = TestUtils::MakeUniqueTempDirectory("ge_derived_path_again_stopped");
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    WriteTextFile(root / "sub" / "a.txt", "alpha content");
+    PrimeDerivedMount(root);
+    fs::rename(root / "sub" / "a.txt", root / "sub" / "b.txt", ec);
+    ASSERT_FALSE(ec) << ec.message();
+    RunSessionClosedDuringItsScan(root);
+    fs::rename(root / "sub" / "b.txt", root / "sub" / "c.txt", ec);
+    ASSERT_FALSE(ec) << ec.message();
+    RunSessionClosedDuringItsScan(root);
+    const GUID a = GuidInSavedStore(root, "sub/a.txt");
+    const GUID b = GuidInSavedStore(root, "sub/b.txt");
+    const GUID c = GuidInSavedStore(root, "sub/c.txt");
+    ASSERT_FALSE(a.IsNull() || b.IsNull() || c.IsNull()) << "a stopped start wrote no row for its path";
+    fs::rename(root / "sub" / "c.txt", root / "sub" / "b.txt", ec);
+    ASSERT_FALSE(ec) << ec.message();
+
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        EXPECT_EQ(reg.ResolveGuid(a), b) << "a reference to the first path is lost for good";
+        EXPECT_EQ(reg.ResolveGuid(c), b);
+        EXPECT_EQ(reg.ResolveGuid(b), b);
+    });
+
+    fs::remove_all(root, ec);
+}
+
+// The content of the two files is the same, so only the file id tells which one is which after the rename of their
+// folder. The rows of the stopped start are gone files too, and must not take each other.
+TEST(AssetDbDerivedRedirect, TwoEqualFilesOfAStoppedStartKeepTheirOwnNames)
+{
+    namespace fs = std::filesystem;
+    const fs::path root = TestUtils::MakeUniqueTempDirectory("ge_derived_twins_stopped");
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    WriteTextFile(root / "sub" / "keep.txt", "keeper content");
+    PrimeDerivedMount(root);
+    WriteTextFile(root / "pack" / "a.txt", "one content");
+    WriteTextFile(root / "pack" / "b.txt", "one content");
+    RunSessionClosedDuringItsScan(root);
+    const GUID a = GuidInSavedStore(root, "pack/a.txt");
+    const GUID b = GuidInSavedStore(root, "pack/b.txt");
+    ASSERT_FALSE(a.IsNull() || b.IsNull()) << "the stopped start wrote no row for the new files";
+    fs::rename(root / "pack", root / "set", ec);
+    ASSERT_FALSE(ec) << ec.message();
+
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        const auto pinned = reg.ProjectSourcePinned();
+        EXPECT_EQ(reg.ResolveGuid(a), FindGuidByStorePath(*pinned, "set/a.txt"));
+        EXPECT_EQ(reg.ResolveGuid(b), FindGuidByStorePath(*pinned, "set/b.txt"));
+    });
+
+    fs::remove_all(root, ec);
+}
+
+// Two files that one scan registered were there together, so neither is a rename of the other.
+TEST(AssetDbDerivedRedirect, TwoDeletedTwinsOfAStoppedStartStayApart)
+{
+    namespace fs = std::filesystem;
+    const fs::path root = TestUtils::MakeUniqueTempDirectory("ge_derived_deleted_twins_stopped");
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    WriteTextFile(root / "sub" / "keep.txt", "keeper content");
+    PrimeDerivedMount(root);
+    WriteTextFile(root / "pack" / "a.txt", "one content");
+    WriteTextFile(root / "pack" / "b.txt", "one content");
+    RunSessionClosedDuringItsScan(root);
+    const GUID a = GuidInSavedStore(root, "pack/a.txt");
+    const GUID b = GuidInSavedStore(root, "pack/b.txt");
+    ASSERT_FALSE(a.IsNull() || b.IsNull()) << "the stopped start wrote no row for the new files";
+    fs::remove_all(root / "pack", ec);
+    ASSERT_FALSE(ec) << ec.message();
+
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        EXPECT_EQ(reg.ResolveGuid(a), a);
+        EXPECT_EQ(reg.ResolveGuid(b), b);
+    });
+
+    fs::remove_all(root, ec);
+}
+
+// The copy is gone and has the content of the old row. The renamed file was edited, so only its file id finds that row.
+TEST(AssetDbDerivedRedirect, ADeletedCopyOfAStoppedStartTakesNoRenamedFile)
+{
+    namespace fs = std::filesystem;
+    const fs::path root = TestUtils::MakeUniqueTempDirectory("ge_derived_copy_stopped");
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    WriteTextFile(root / "sub" / "a.txt", "alpha content");
+    PrimeDerivedMount(root);
+    WriteTextFile(root / "pack" / "copy.txt", "alpha content");
+    RunSessionClosedDuringItsScan(root);
+    ASSERT_FALSE(GuidInSavedStore(root, "pack/copy.txt").IsNull()) << "the stopped start wrote no row for the copy";
+    const GUID oldGuid = GuidInSavedStore(root, "sub/a.txt");
+    ASSERT_FALSE(oldGuid.IsNull());
+    ASSERT_TRUE(fs::remove(root / "pack" / "copy.txt", ec)) << ec.message();
+    fs::rename(root / "sub" / "a.txt", root / "sub" / "new_name.txt", ec);
+    ASSERT_FALSE(ec) << ec.message();
+    WriteTextFile(root / "sub" / "new_name.txt", "alpha content, edited after the rename");
+
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        const GUID newGuid = FindGuidByStorePath(*reg.ProjectSourcePinned(), "sub/new_name.txt");
+        ASSERT_FALSE(newGuid.IsNull());
+        EXPECT_EQ(reg.ResolveGuid(oldGuid), newGuid) << "the deleted copy took the row of the renamed file";
+    });
+
+    fs::remove_all(root, ec);
+}
+
+// A reconcile compares a new file once. A file that a complete start knows beside its twin is not a rename of that
+// twin, so the later delete of the twin gives no redirect.
+TEST(AssetDbDerivedRedirect, AFileThatWasComparedOnceTakesNoLaterAbsentee)
+{
+    namespace fs = std::filesystem;
+    const fs::path root = TestUtils::MakeUniqueTempDirectory("ge_derived_compared_once");
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    WriteTextFile(root / "sub" / "a.txt", "alpha content");
+    PrimeDerivedMount(root);
+
+    WriteTextFile(root / "sub" / "twin.txt", "alpha content");
+    GUID deleted = GUID::Null();
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        deleted = FindGuidByStorePath(*reg.ProjectSourcePinned(), "sub/a.txt");
+        ASSERT_FALSE(deleted.IsNull());
+    });
+
+    ASSERT_TRUE(fs::remove(root / "sub" / "a.txt", ec)) << ec.message();
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        EXPECT_FALSE(reg.ProjectSourcePinned()->Store->ResolveRedirect(deleted).has_value())
+            << "a deleted file became a rename of its twin";
+    });
+
+    fs::remove_all(root, ec);
+}
+
 // Offline delete: no rename target exists, so the record stays a tombstone —
 // cache-flagged missing, journal record intact, no redirect. Pins that the
 // matcher never invents a redirect for a genuine delete.
@@ -280,15 +641,11 @@ TEST(AssetDbDerivedRedirect, OfflineDeleteStaysTombstonedWithoutRedirect)
 // Rename + edit within the same folder: the OS file id is destroyed
 // (delete + fresh write, as a git pull does) and the content hash no longer
 // matches the cached fingerprint, so the per-(dir, ext) 1:1 uniqueness tier is
-// the only one that fires — and co-location is not evidence. Her decision,
-// verbatim: "SF-4, demote using purely extension as a self heal matcher."
+// the only one that fires — and co-location is not evidence.
 //
-// So the pairing is recorded as an advisory cache suggestion and NOTHING else
+// The pairing is recorded as an advisory cache suggestion and NOTHING else
 // happens: no redirect, no kv migration, no ghost removal. The absentee's
 // outcome is byte-for-byte the no-match outcome — it stays a tombstone.
-//
-// Supersedes OfflineRenameWithEditHealsViaDirExtUniqueness, which pinned the
-// auto-heal this replaces.
 TEST(AssetDbDerivedRedirect, OfflineRenameWithEditSuggestsAndLeavesTombstone)
 {
     namespace fs = std::filesystem;
@@ -488,9 +845,7 @@ TEST(AssetDbDerivedRedirect, OfflineCopyDoesNotRedirect)
 #ifdef _WIN32
 // Case-only rename on a case-insensitive filesystem: the derive key
 // casefolds, so the GUID is unchanged — identity-neutral, no ghost, no
-// redirect. Registration casefolds canonical paths on this platform
-// (NormalizePathForMap), so the record keeps its original path key; the
-// new-cased path must still resolve to the same GUID.
+// redirect.
 TEST(AssetDbDerivedRedirect, OfflineCaseOnlyRenameKeepsIdentity)
 {
     namespace fs = std::filesystem;
@@ -521,11 +876,9 @@ TEST(AssetDbDerivedRedirect, OfflineCaseOnlyRenameKeepsIdentity)
         auto pinned = reg.ProjectSourcePinned();
         ASSERT_TRUE(pinned && pinned->Store && pinned->Cache);
 
-        // Identity-neutral: registration casefolds canonical paths on this
-        // platform (NormalizePathForMap), so the record keeps its original
-        // path key and no identity moves; what must hold is that the
-        // new-cased path resolves to the same GUID.
-        EXPECT_EQ(FindGuidByStorePath(*pinned, "sub/asset.txt"), guid)
+        // The GUID comes from the path without its letters' case, so the row keeps it. The row was the bare key, so it
+        // takes the new letters.
+        EXPECT_EQ(FindGuidByStorePath(*pinned, "sub/ASSET.txt"), guid)
             << "case-only rename minted a new identity or dropped the record";
         EXPECT_EQ(reg.GetAssetGUID(root / "sub" / "ASSET.txt"), guid)
             << "new-cased path does not resolve to the original identity";
@@ -853,10 +1206,10 @@ TEST(AssetDbDerivedRedirect, RegisteringTheOldPathAfterALiveRenameHealsTheKeptId
 
         AssetMetadata registrantMd{};
         ASSERT_TRUE(reg.TryGetAssetMetadata(registrantGuid, registrantMd));
-        EXPECT_EQ(registrantMd.Path.filename(), fs::path("a.txt"));
+        EXPECT_EQ(registrantMd.Path.OnDisk().filename(), fs::path("a.txt"));
         AssetMetadata renamedMd{};
         ASSERT_TRUE(reg.TryGetAssetMetadata(renamedGuid, renamedMd));
-        EXPECT_EQ(renamedMd.Path.filename(), fs::path("b.txt"));
+        EXPECT_EQ(renamedMd.Path.OnDisk().filename(), fs::path("b.txt"));
 
         // The manager was told to re-key its maps.
         EXPECT_EQ(remapOld, pathDerived);
@@ -923,12 +1276,113 @@ TEST(AssetDbDerivedRedirect, RegisteringTheOldPathAfterTheWatcherReassignedTheRe
 
         AssetMetadata md{};
         ASSERT_TRUE(reg.TryGetAssetMetadata(pathDerived, md));
-        EXPECT_EQ(md.Path.filename(), fs::path("a.txt"));
+        EXPECT_EQ(md.Path.OnDisk().filename(), fs::path("a.txt"));
         ASSERT_TRUE(reg.TryGetAssetMetadata(renamedGuid, md));
-        EXPECT_EQ(md.Path.filename(), fs::path("b.txt"));
+        EXPECT_EQ(md.Path.OnDisk().filename(), fs::path("b.txt"));
     });
 
     fs::remove_all(root, ec);
+}
+
+TEST(AssetDbDerivedRedirect, AClaimOfARenamedAssetKeepsItsImportSettings)
+{
+    namespace fs = std::filesystem;
+    const TestUtils::ScopedTempDir root(TestUtils::MakeUniqueTempDirectory("ge_derived_claim_settings"));
+    WriteTextFile(root.Path() / "a.txt", "alpha content");
+    const fs::path renamed = root.Path() / "b.txt";
+    const auto tagsOf = [&renamed](const AssetRegistry& reg)
+    {
+        std::string tags;
+        return reg.TryGetMetaValue(renamed, "tags", tags) ? tags : std::string("none");
+    };
+
+    GUID firstGuid;
+    RunDerivedSession(root.Path(), [&](AssetRegistry& reg) {
+        firstGuid = reg.GetAssetGUID(root.Path() / "a.txt");
+        ASSERT_TRUE(reg.SetMetaValue(root.Path() / "a.txt", "tags", "stone"));
+        fs::rename(root.Path() / "a.txt", renamed);
+        ASSERT_TRUE(reg.TryRenameAssetPath(root.Path() / "a.txt", renamed));
+        ASSERT_TRUE(reg.RegisterAsset(renamed, "project"));
+        ASSERT_NE(reg.GetAssetGUID(renamed), firstGuid) << "the claim did not move the record";
+        EXPECT_EQ(tagsOf(reg), "stone");
+    });
+    RunDerivedSession(root.Path(), [&](AssetRegistry& reg) {
+        EXPECT_EQ(tagsOf(reg), "stone") << "the settings are not in the asset database";
+        EXPECT_EQ(reg.ResolveGuid(firstGuid), reg.GetAssetGUID(renamed));
+    });
+}
+
+// The references of the material are read before the claims, and its file names the old GUID until the fix-up.
+TEST(AssetDbDerivedRedirect, AClaimKeepsTheReferencesToAnAssetAndFromIt)
+{
+    namespace fs = std::filesystem;
+    const TestUtils::ScopedTempDir root(TestUtils::MakeUniqueTempDirectory("ge_derived_claim_referrer"));
+    const fs::path original = root.Path() / "a.txt";
+    const fs::path material = root.Path() / "user.material";
+    WriteTextFile(original, "alpha content");
+    PrimeDerivedMount(root.Path());
+    RunDerivedSession(root.Path(), [&](AssetRegistry& reg) {
+        const auto renameAndClaim = [&reg](const fs::path& from, const fs::path& to)
+        {
+            fs::rename(from, to);
+            EXPECT_TRUE(reg.TryRenameAssetPath(from, to));
+            EXPECT_TRUE(reg.RegisterAsset(to, "project"));
+            return reg.GetAssetGUID(to);
+        };
+        const GUID texture = reg.GetAssetGUID(original);
+        WriteTextFile(material, "{\"tex\":\"" + texture.ToString() + "\"}");
+        ASSERT_TRUE(reg.RegisterAsset(material));
+        const GUID user = reg.GetAssetGUID(material);
+        ASSERT_EQ(reg.RefreshDependencies(user).size(), 1u);
+
+        const GUID claimedTexture = renameAndClaim(original, root.Path() / "b.txt");
+        ASSERT_NE(claimedTexture, texture) << "the claim did not move the record";
+        EXPECT_EQ(reg.ResolveGuid(texture), claimedTexture);
+        EXPECT_EQ(reg.GetDependencies(user), std::vector<GUID>{texture})
+            << "an export leaves the texture of the material out";
+
+        const fs::path renamedMaterial = root.Path() / "other.material";
+        const GUID claimedUser = renameAndClaim(material, renamedMaterial);
+        ASSERT_NE(claimedUser, user) << "the claim did not move the record";
+        EXPECT_EQ(reg.GetDependents(texture), std::vector<GUID>{claimedUser});
+        EXPECT_EQ(reg.GetDependencies(claimedUser), std::vector<GUID>{texture});
+
+        EXPECT_EQ(reg.FixUpRedirects(), 1u);
+        std::ifstream in(renamedMaterial, std::ios::binary);
+        const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+        EXPECT_NE(text.find(claimedTexture.ToString()), std::string::npos)
+            << "the redirect is gone, and the material still names the old GUID: " << text;
+    });
+}
+
+// A scene names a material by the GUID that it had before a rename. An export asks with that GUID.
+TEST(AssetDbDerivedRedirect, TheOldGuidOfAnAssetGivesWhatTheAssetNames)
+{
+    namespace fs = std::filesystem;
+    const TestUtils::ScopedTempDir root(TestUtils::MakeUniqueTempDirectory("ge_derived_old_guid_edges"));
+    const fs::path texture = root.Path() / "a.txt";
+    const fs::path material = root.Path() / "user.material";
+    const fs::path renamed = root.Path() / "other.material";
+    WriteTextFile(texture, "alpha content");
+    PrimeDerivedMount(root.Path());
+    GUID oldGuid;
+    std::vector<GUID> named;
+    RunDerivedSession(root.Path(), [&](AssetRegistry& reg) {
+        named = {reg.GetAssetGUID(texture)};
+        WriteTextFile(material, "{\"tex\":\"" + named.front().ToString() + "\"}");
+        ASSERT_TRUE(reg.RegisterAsset(material));
+        oldGuid = reg.GetAssetGUID(material);
+        ASSERT_EQ(reg.RefreshDependencies(oldGuid), named);
+        fs::rename(material, renamed);
+        ASSERT_TRUE(reg.TryRenameAssetPath(material, renamed));
+        ASSERT_TRUE(reg.RegisterAsset(renamed, "project"));
+        ASSERT_NE(reg.GetAssetGUID(renamed), oldGuid) << "the claim did not move the record";
+        EXPECT_EQ(reg.GetDependencies(oldGuid), named);
+    });
+    RunDerivedSession(root.Path(), [&](AssetRegistry& reg) {
+        EXPECT_EQ(reg.RefreshDependencies(oldGuid), named) << "after a restart";
+        EXPECT_EQ(reg.GetDependencies(oldGuid), named) << "after a restart";
+    });
 }
 
 // The session alias an aliased re-registration leaves behind is consulted
@@ -966,9 +1420,9 @@ TEST(AssetDbDerivedRedirect, RegisteringAnAliasedGuidRetiresTheAliasForGood)
         EXPECT_EQ(reg.ResolveSessionAlias(pathDerived), pathDerived);
         AssetMetadata md{};
         EXPECT_FALSE(reg.TryGetAssetMetadata(pathDerived, md))
-            << "a retired alias must not resurface as " << md.Path.string();
+            << "a retired alias must not resurface as " << md.Path.OnDisk().string();
         ASSERT_TRUE(reg.TryGetAssetMetadata(renamedGuid, md));
-        EXPECT_EQ(md.Path.filename(), fs::path("b.txt"));
+        EXPECT_EQ(md.Path.OnDisk().filename(), fs::path("b.txt"));
     });
 
     fs::remove_all(root, ec);
@@ -1033,6 +1487,37 @@ TEST(AssetDbDerivedRedirect, RegisteredAndRenamedAssetsKeepTheirFileNameCase)
     });
 
     fs::remove_all(root, ec);
+}
+
+// After a rename and a restart the row of a file still has the GUID from before the rename, and so has the material
+// that names it. The deletion of the material leaves the file its row.
+TEST(AssetDbDerivedRedirect, ADeletedMaterialLeavesARenamedFileItsImportSettings)
+{
+    namespace fs = std::filesystem;
+    const TestUtils::ScopedTempDir root(TestUtils::MakeUniqueTempDirectory("ge_derived_deleted_user"));
+    const fs::path texture = root.Path() / "a.txt";
+    const fs::path renamed = root.Path() / "b.txt";
+    const fs::path material = root.Path() / "user.material";
+    WriteTextFile(texture, "alpha content");
+    PrimeDerivedMount(root.Path());
+    RunDerivedSession(root.Path(), [&](AssetRegistry& reg) {
+        ASSERT_TRUE(reg.SetMetaValue(texture, "tags", "stone"));
+        WriteTextFile(material, "{\"tex\":\"" + reg.GetAssetGUID(texture).ToString() + "\"}");
+        ASSERT_TRUE(reg.RegisterAsset(material));
+        fs::rename(texture, renamed);
+        ASSERT_TRUE(reg.TryRenameAssetPath(texture, renamed));
+    });
+    RunDerivedSession(root.Path(), [&](AssetRegistry& reg) {
+        ASSERT_EQ(reg.RefreshDependencies(reg.GetAssetGUID(material)).size(), 1u);
+        fs::remove(material);
+        ASSERT_TRUE(reg.TryUnregisterAssetByPath(material));
+        std::string setting;
+        EXPECT_TRUE(reg.TryGetMetaValue(renamed, "tags", setting) && setting == "stone") << setting;
+    });
+    RunDerivedSession(root.Path(), [&](AssetRegistry& reg) {
+        std::string setting;
+        EXPECT_TRUE(reg.TryGetMetaValue(renamed, "tags", setting) && setting == "stone") << "after a restart";
+    });
 }
 
 // The spelling survives restarts: the store record keeps it (the folded form is
@@ -1358,7 +1843,7 @@ TEST(AssetDbDerivedRedirect, RecreateAtRenamedAwayPathClearsRedirect)
         ASSERT_TRUE(reg.TryGetAssetMetadata(oldGuid, md));
         EXPECT_EQ(md.Guid, oldGuid)
             << "recreated file is shadowed by the rename target's record";
-        EXPECT_EQ(md.Path.filename().string(), "a.txt");
+        EXPECT_EQ(md.Path.OnDisk().filename().string(), "a.txt");
 
         // The rename target itself is untouched.
         EXPECT_EQ(FindGuidByStorePath(*pinned, "sub/b.txt"), newGuid);
@@ -1390,10 +1875,9 @@ TEST(AssetDbDerivedRedirect, RecreateAtRenamedAwayPathClearsRedirect)
 // A's outgoing hop and RETARGETS the incoming one — C→A becomes C→B — so the
 // reborn file at a.txt never inherits references that were following a rename.
 //
-// The ruling this pins, verbatim: "If we identified a rename, the direction
-// should remain — asset C renamed to A: references to C now reference A; A
-// renamed to B: anything referencing A (including C's chain) references B. A
-// new file in A's path shouldn't replace the references."
+// A rename keeps its direction: with C renamed to A and A renamed to B, the
+// references to C and to A resolve to B. A new file at A's path takes back the
+// references to A only; those to C stay on B.
 TEST(AssetDbDerivedRedirect, RedirectChainRetargetsPastResurrectedSource)
 {
     namespace fs = std::filesystem;
@@ -1467,13 +1951,13 @@ TEST(AssetDbDerivedRedirect, RedirectChainRetargetsPastResurrectedSource)
         ASSERT_TRUE(reg.TryGetAssetMetadata(guidC, md))
             << "old-GUID metadata lookup broke when the chain target came alive";
         EXPECT_EQ(md.Guid, guidB);
-        EXPECT_EQ(md.Path.filename().string(), "b.txt");
+        EXPECT_EQ(md.Path.OnDisk().filename().string(), "b.txt");
 
         // The reborn file speaks for itself — it just does not speak for C.
         EXPECT_EQ(reg.ResolveGuid(guidA), guidA);
         ASSERT_TRUE(reg.TryGetAssetMetadata(guidA, md));
         EXPECT_EQ(md.Guid, guidA);
-        EXPECT_EQ(md.Path.filename().string(), "a.txt");
+        EXPECT_EQ(md.Path.OnDisk().filename().string(), "a.txt");
 
         // b.txt keeps its own identity and record.
         EXPECT_EQ(FindGuidByStorePath(*pinned, "sub/b.txt"), guidB);
@@ -1551,7 +2035,7 @@ TEST(AssetDbDerivedRedirect, LiveRecreateViaWatcherPathClearsRedirectImmediately
         ASSERT_TRUE(reg.TryGetAssetMetadata(oldGuid, md));
         EXPECT_EQ(md.Guid, oldGuid)
             << "recreated file is shadowed until the next restart";
-        EXPECT_EQ(md.Path.filename().string(), "a.txt");
+        EXPECT_EQ(md.Path.OnDisk().filename().string(), "a.txt");
         ASSERT_TRUE(reg.SaveToFile({}));
     });
 
@@ -1655,16 +2139,17 @@ struct DirectHarness
         std::filesystem::remove_all(Root, ec);
     }
 
-    bool Reconcile(const std::vector<ReconcileScanNewFile>* scanNewFiles,
+    bool Reconcile(const std::vector<IAssetDbCache::UnpairedFile>* unpairedFiles,
                    ReconcileStats& outStats,
                    std::vector<ReconcileHeal>* outHeals,
                    const ReconcileGhostRetention& retention = {},
-                   std::vector<GUID>* outCollected = nullptr)
+                   std::vector<GUID>* outCollected = nullptr,
+                   bool hasGaps = false)
     {
         const AssetIgnoreRules rules = AssetIgnoreRules::CreateDefault();
         return StartupReconcileAssetDatabase(Root, rules, Store, &Cache,
                                              ReconcileIdentityScheme::Derived,
-                                             nullptr, nullptr, scanNewFiles, retention, outStats,
+                                             nullptr, nullptr, unpairedFiles, hasGaps, retention, outStats,
                                              outHeals, outCollected);
     }
 };
@@ -1709,15 +2194,20 @@ TEST(AssetDbDerivedRedirect, DirectHealMigratesKvCopyIfAbsentAndIsReentrant)
     // Provenance row that must follow the identity.
     const GUID producedGuid("cccccccc-1111-2222-3333-444444444444");
     ASSERT_TRUE(h.Cache.RegisterProvenance(producedGuid, oldGuid, "importer"));
+    // A file that names the old GUID, and a file that the asset names, read before the heal.
+    const GUID referrer("dddddddd-1111-2222-3333-444444444444");
+    const GUID named("eeeeeeee-1111-2222-3333-444444444444");
+    ASSERT_TRUE(h.Cache.ReplaceDependencies(referrer, std::vector<GUID>{oldGuid}));
+    ASSERT_TRUE(h.Cache.ReplaceDependencies(oldGuid, std::vector<GUID>{named}));
 
-    ReconcileScanNewFile candidate{};
+    IAssetDbCache::UnpairedFile candidate{};
     candidate.Guid = newGuid;
     candidate.CanonicalRel = "sub/new.txt";
     candidate.Size = 7;
     candidate.Mtime = 111;
     candidate.FileId = "FILEID";
     candidate.ContentHash = "HASH";
-    const std::vector<ReconcileScanNewFile> candidates{candidate};
+    const std::vector<IAssetDbCache::UnpairedFile> candidates{candidate};
 
     ReconcileStats stats;
     std::vector<ReconcileHeal> heals;
@@ -1744,6 +2234,8 @@ TEST(AssetDbDerivedRedirect, DirectHealMigratesKvCopyIfAbsentAndIsReentrant)
 
     // Provenance followed the identity.
     EXPECT_EQ(h.Cache.GetProducer(producedGuid), newGuid);
+    EXPECT_EQ(h.Cache.CountDependents(oldGuid), 1u) << "the file still names the old GUID";
+    EXPECT_EQ(h.Cache.GetDependencies(newGuid), std::vector<GUID>{named}) << "the edges of the asset did not follow it";
 
     // Re-running with the same inputs is a no-op: the absentee is gone.
     ReconcileStats stats2;
@@ -1786,13 +2278,13 @@ TEST(AssetDbDerivedRedirect, DirectAmbiguousMatchEmitsNothing)
     ASSERT_TRUE(h.Cache.UpdateFileFingerprint(ghostA, 100, 7, "SAMEHASH", ""));
     ASSERT_TRUE(h.Cache.UpdateFileFingerprint(ghostB, 100, 7, "SAMEHASH", ""));
 
-    ReconcileScanNewFile candidate{};
+    IAssetDbCache::UnpairedFile candidate{};
     candidate.Guid = candGuid;
     candidate.CanonicalRel = "sub/y.bin";
     candidate.Size = 7;
     candidate.Mtime = 200;
     candidate.ContentHash = "SAMEHASH";
-    const std::vector<ReconcileScanNewFile> candidates{candidate};
+    const std::vector<IAssetDbCache::UnpairedFile> candidates{candidate};
 
     ReconcileStats stats;
     std::vector<ReconcileHeal> heals;
@@ -1806,6 +2298,173 @@ TEST(AssetDbDerivedRedirect, DirectAmbiguousMatchEmitsNothing)
     AssetRecord rec{};
     EXPECT_TRUE(h.Store.TryGetAsset(ghostA, rec));
     EXPECT_TRUE(h.Store.TryGetAsset(ghostB, rec));
+}
+
+namespace
+{
+
+// A row of the store and the cache with its fingerprint. Without a file on disk it is an absentee.
+GUID AddDirectRecord(DirectHarness& h, const std::string& rel, const std::string& hash, bool unpaired)
+{
+    IAssetDbCache::AssetUpsertBatchEntry entry{};
+    entry.Record.guid = GUID::Generate();
+    entry.Record.path = rel;
+    entry.HasFingerprint = true;
+    entry.Mtime = 100;
+    entry.Size = 7;
+    entry.ContentHash = hash;
+    entry.FileId = "id-" + rel;
+    entry.Unpaired = unpaired;
+    EXPECT_TRUE(h.Store.UpsertAsset(entry.Record, nullptr));
+    EXPECT_TRUE(h.Cache.UpsertAssetBatch({entry}));
+    return entry.Record.guid;
+}
+
+// The cache counts a session for each open.
+void StartNextSession(DirectHarness& h)
+{
+    h.Cache.Close();
+    ASSERT_TRUE(h.Cache.Open(h.Root / "AssetDbCache.sqlite"));
+    ASSERT_TRUE(h.Cache.EnsureSchema());
+}
+
+} // namespace
+
+// The mark of an unpaired file outlives the process with the facts that the reconcile compares, and ends with the
+// reconcile or with its row.
+TEST(AssetDbDerivedRedirect, DirectUnpairedMarkOutlivesTheSessionUntilItsReconcile)
+{
+    DirectHarness h("ge_derived_unpaired_mark");
+    (void)AddDirectRecord(h, "sub/known.txt", "HASH0", false);
+    const GUID first = AddDirectRecord(h, "sub/first.txt", "HASH1", true);
+    const GUID second = AddDirectRecord(h, "sub/second.txt", "HASH2", true);
+    const int64_t session = h.Cache.GetSessionCounter();
+    ASSERT_NO_FATAL_FAILURE(StartNextSession(h));
+
+    // A later write of the row, as a scan of the edited file does, keeps the mark.
+    IAssetDbCache::AssetUpsertBatchEntry edited{};
+    edited.Record.guid = first;
+    edited.Record.path = "sub/first.txt";
+    edited.HasFingerprint = true;
+    edited.Mtime = 200;
+    edited.Size = 9;
+    edited.ContentHash = "EDITED";
+    edited.FileId = "id-edited";
+    ASSERT_TRUE(h.Cache.UpsertAssetBatch({edited}));
+
+    ASSERT_TRUE(h.Cache.RemoveAsset(second));
+    const std::vector<IAssetDbCache::UnpairedFile> files = h.Cache.EnumerateUnpairedFiles();
+    ASSERT_EQ(files.size(), 1u);
+    EXPECT_EQ(files[0].Guid, first);
+    EXPECT_EQ(files[0].CanonicalRel, "sub/first.txt");
+    EXPECT_EQ(files[0].Mtime, 200);
+    EXPECT_EQ(files[0].Size, 9);
+    EXPECT_EQ(files[0].ContentHash, "EDITED");
+    EXPECT_EQ(files[0].FileId, "id-edited");
+    EXPECT_EQ(files[0].UnpairedSinceSession, session) << "a later write gave the mark another session";
+
+    const GUID meanwhile = AddDirectRecord(h, "sub/meanwhile.txt", "HASH3", true);
+    ASSERT_TRUE(h.Cache.MarkFilesPaired(files));
+    const std::vector<IAssetDbCache::UnpairedFile> left = h.Cache.EnumerateUnpairedFiles();
+    ASSERT_EQ(left.size(), 1u);
+    EXPECT_EQ(left[0].Guid, meanwhile) << "a file that a scan marked during the reconcile lost its mark";
+}
+
+// An unpaired file that is gone again gets no suggestion, and takes none from the file that is there.
+TEST(AssetDbDerivedRedirect, DirectAGoneUnpairedFileIsNoCandidateOfASuggestion)
+{
+    DirectHarness h("ge_derived_gone_unpaired");
+    const GUID absentee = AddDirectRecord(h, "sub/a.txt", "SAME", false);
+    const GUID gone = AddDirectRecord(h, "sub/b.txt", "SAME", true);
+    (void)AddDirectRecord(h, "other/x.txt", "OTHER", false);
+    (void)AddDirectRecord(h, "other/y.txt", "GONE", true);
+    ASSERT_NO_FATAL_FAILURE(StartNextSession(h));
+    const GUID present = AddDirectRecord(h, "sub/c.txt", "EDITED", true);
+    WriteDirectFile(h.Root / "sub" / "c.txt", "content");
+    (void)AddDirectRecord(h, "other/z.txt", "NEW", true);
+    WriteDirectFile(h.Root / "other" / "z.txt", "content");
+
+    const std::vector<IAssetDbCache::UnpairedFile> files = h.Cache.EnumerateUnpairedFiles();
+    ASSERT_EQ(files.size(), 4u);
+    ReconcileStats stats;
+    std::vector<ReconcileHeal> heals;
+    EXPECT_TRUE(h.Reconcile(&files, stats, &heals));
+
+    ASSERT_EQ(heals.size(), 1u) << "the gone file takes the absentee with its content";
+    EXPECT_EQ(heals[0].From, absentee);
+    EXPECT_EQ(heals[0].To, gone);
+    const std::vector<IAssetDbCache::RenameSuggestion> suggestions = h.Cache.EnumerateRenameSuggestions();
+    ASSERT_EQ(suggestions.size(), 1u) << "only the file at sub/c.txt has one absentee to suggest";
+    EXPECT_EQ(suggestions[0].MissingGuid, gone);
+    EXPECT_EQ(suggestions[0].CandidateGuid, present);
+}
+
+// The cache gives the unpaired files in no order that means something. Each gone one takes the path before its own.
+TEST(AssetDbDerivedRedirect, DirectGoneFilesAreComparedInTheOrderOfTheirScans)
+{
+    DirectHarness h("ge_derived_gone_order");
+    std::vector<GUID> chain{AddDirectRecord(h, "sub/a.txt", "SAME", false)};
+    for (const char* rel : {"sub/b.txt", "sub/c.txt", "sub/d.txt"})
+    {
+        ASSERT_NO_FATAL_FAILURE(StartNextSession(h));
+        chain.push_back(AddDirectRecord(h, rel, "SAME", true));
+    }
+    WriteDirectFile(h.Root / "sub" / "d.txt", "content");
+    std::vector<IAssetDbCache::UnpairedFile> files = h.Cache.EnumerateUnpairedFiles();
+    ASSERT_EQ(files.size(), 3u);
+    std::ranges::sort(files, std::greater{}, &IAssetDbCache::UnpairedFile::UnpairedSinceSession);
+
+    ReconcileStats stats;
+    std::vector<ReconcileHeal> heals;
+    EXPECT_TRUE(h.Reconcile(&files, stats, &heals));
+    ASSERT_EQ(heals.size(), 3u);
+    for (size_t i = 0; i < heals.size(); ++i)
+    {
+        EXPECT_EQ(heals[i].From, chain[i]);
+        EXPECT_EQ(heals[i].To, chain[i + 1]);
+    }
+}
+
+// The first rename is told by the content only, the second one by the file id. With a gap the second one heals, and the
+// file keeps its mark for the first one.
+TEST(AssetDbDerivedRedirect, DirectAGapHoldsTheFileOfAHeldEarlierPath)
+{
+    DirectHarness h("ge_derived_gap_chain");
+    const GUID first = AddDirectRecord(h, "sub/a.txt", "SAME", false);
+    const GUID second = AddDirectRecord(h, "sub/b.txt", "SAME", true);
+    ASSERT_NO_FATAL_FAILURE(StartNextSession(h));
+    IAssetDbCache::AssetUpsertBatchEntry moved{};
+    moved.Record.guid = GUID::Generate();
+    moved.Record.path = "sub/c.txt";
+    moved.HasFingerprint = true;
+    moved.Mtime = 100;
+    moved.Size = 7;
+    moved.ContentHash = "SAME";
+    moved.FileId = "id-sub/b.txt";
+    moved.Unpaired = true;
+    ASSERT_TRUE(h.Store.UpsertAsset(moved.Record, nullptr));
+    ASSERT_TRUE(h.Cache.UpsertAssetBatch({moved}));
+    WriteDirectFile(h.Root / "sub" / "c.txt", "content");
+
+    const std::vector<IAssetDbCache::UnpairedFile> files = h.Cache.EnumerateUnpairedFiles();
+    ASSERT_EQ(files.size(), 2u);
+    ReconcileStats stats;
+    std::vector<ReconcileHeal> heals;
+    EXPECT_TRUE(h.Reconcile(&files, stats, &heals, {}, nullptr, /*hasGaps=*/true));
+    ASSERT_EQ(heals.size(), 1u);
+    EXPECT_EQ(heals[0].From, second);
+    EXPECT_EQ(heals[0].To, moved.Record.guid);
+    EXPECT_EQ(stats.HeldFiles, (std::unordered_set<GUID>{second, moved.Record.guid}));
+
+    const std::vector<IAssetDbCache::UnpairedFile> held = h.Cache.EnumerateUnpairedFiles();
+    ASSERT_EQ(held.size(), 1u);
+    heals.clear();
+    ReconcileStats whole;
+    EXPECT_TRUE(h.Reconcile(&held, whole, &heals));
+    ASSERT_EQ(heals.size(), 1u);
+    EXPECT_EQ(heals[0].From, first);
+    EXPECT_EQ(heals[0].To, moved.Record.guid);
+    EXPECT_TRUE(whole.HeldFiles.empty());
 }
 
 // A heal-carrying journal flush appends {new record, redirect old->new, old
@@ -1899,12 +2558,16 @@ TEST(AssetDbDerivedRedirect, DirectTornHealAppendKeepsRedirectBeforeDelete)
 
     // And the completion sweep finishes the removal on the next reconcile.
     WriteDirectFile(h.Root / "sub" / "new.txt", "content");
+    const GUID referrer("dddddddd-1111-2222-3333-444444444444");
+    const GUID named("eeeeeeee-1111-2222-3333-444444444444");
+    ASSERT_TRUE(h.Cache.ReplaceDependencies(referrer, std::vector<GUID>{oldGuid}));
+    ASSERT_TRUE(h.Cache.ReplaceDependencies(oldGuid, std::vector<GUID>{named}));
     const AssetIgnoreRules rules = AssetIgnoreRules::CreateDefault();
     ReconcileStats stats;
     std::vector<ReconcileHeal> heals;
     (void)StartupReconcileAssetDatabase(h.Root, rules, reloaded, &h.Cache,
                                         ReconcileIdentityScheme::Derived,
-                                        nullptr, nullptr, nullptr, ReconcileGhostRetention{}, stats,
+                                        nullptr, nullptr, nullptr, /*hasGaps*/ false, ReconcileGhostRetention{}, stats,
                                         &heals, nullptr);
     EXPECT_EQ(stats.HealsCompleted, 1u);
     ASSERT_EQ(heals.size(), 1u);
@@ -1913,6 +2576,8 @@ TEST(AssetDbDerivedRedirect, DirectTornHealAppendKeepsRedirectBeforeDelete)
     EXPECT_FALSE(reloaded.TryGetAsset(oldGuid, rec))
         << "completion sweep did not finish the torn heal's removal";
     EXPECT_TRUE(reloaded.ResolveRedirect(oldGuid).has_value());
+    EXPECT_EQ(h.Cache.CountDependents(oldGuid), 1u) << "the file still names the old GUID";
+    EXPECT_EQ(h.Cache.GetDependencies(newGuid), std::vector<GUID>{named}) << "the edges of the asset did not follow it";
 }
 
 // ---------------------------------------------------------------------------
@@ -2051,7 +2716,7 @@ TEST(AssetDbDerivedRedirect, RemoveThenReaddRedirectReloadsWithoutConflict)
 // Retarget on rebirth, and the shared chase seam
 // ---------------------------------------------------------------------------
 
-// The multi-hop shape of the ruling: D->C->A->B, and A is reborn at its old
+// The multi-hop shape: D->C->A->B, and A is reborn at its old
 // path. A's outgoing hop goes; C's hop inherits A's chain-final target, so both
 // D and C still reach B. D's own hop is untouched — it points at C, which is
 // not a rebirth, and chasing it lands on B all the same.
@@ -2272,4 +2937,1099 @@ TEST(AssetDbDerivedRedirect, RetargetAppendReloadsWithoutConflict)
     const auto target = reloaded.ResolveRedirect(guidC);
     ASSERT_TRUE(target.has_value());
     EXPECT_EQ(*target, guidB);
+}
+
+// X's row at c.txt gave way to the GUID that c.txt derives, and X's old GUID
+// already has a row of its own at a.txt. The drain copies X's keys to the row
+// at c.txt but gives the old GUID no redirect: it names the file at a.txt.
+TEST(AssetDbDerivedRedirect, TheDrainGivesNoRedirectToADisplacedGuidWithARowOfItsOwn)
+{
+    DirectHarness h("ge_derived_drain_live_guid");
+    const GUID guidA("aaaaaaaa-9982-2222-3333-444444444444");
+    const GUID guidC("cccccccc-9982-2222-3333-444444444444");
+
+    AssetRecord recA{};
+    recA.guid = guidA;
+    recA.path = "sub/a.txt";
+    ASSERT_TRUE(h.Store.UpsertAsset(recA, nullptr));
+    AssetRecord recC{};
+    recC.guid = guidC;
+    recC.path = "sub/c.txt";
+    ASSERT_TRUE(h.Store.UpsertAsset(recC, nullptr));
+
+    AssetRecord displaced{};
+    displaced.guid = guidA;
+    displaced.path = "sub/c.txt";
+    displaced.kv.emplace("importer.setting", "x");
+
+    size_t redirected = 0;
+    size_t subassetRedirects = 0;
+    (void)MergeDisplacedStoreRecords({displaced}, h.Store, nullptr, redirected, subassetRedirects);
+
+    EXPECT_EQ(redirected, 0u);
+    EXPECT_FALSE(h.Store.ResolveRedirect(guidA).has_value())
+        << "the drain sent a live GUID on to another asset";
+    std::string value;
+    EXPECT_TRUE(h.Store.TryGetKeyValue(guidC, "importer.setting", value));
+    EXPECT_EQ(value, "x");
+}
+
+namespace
+{
+
+// Checks the two lookups of a saved reference: the asset loader's (the GUID itself) and the scene
+// reader's (ResolveGuid first, then the record of the resolved GUID).
+void ExpectGuidFindsFile(const AssetRegistry& reg, const GUID& guid, const char* fileName)
+{
+    AssetMetadata md{};
+    ASSERT_TRUE(reg.TryGetAssetMetadata(guid, md)) << guid.ToString();
+    EXPECT_EQ(md.Path.OnDisk().filename(), std::filesystem::path(fileName)) << guid.ToString();
+    AssetMetadata sceneMd{};
+    ASSERT_TRUE(reg.TryGetAssetMetadata(reg.ResolveGuid(guid), sceneMd)) << guid.ToString();
+    EXPECT_EQ(sceneMd.Path.OnDisk().filename(), std::filesystem::path(fileName)) << "scene lookup " << guid.ToString();
+}
+
+} // namespace
+
+// X moves a.txt to c.txt and a restart gives X the GUID of c.txt; the redirect
+// from a.txt's GUID to X stays. Then Y moves b.txt to a.txt in the next session.
+// The redirect stays, so a.txt's GUID finds X in that session, and Y's own GUID
+// finds Y. A later start that registers a.txt gives a.txt's GUID to Y.
+TEST(AssetDbDerivedRedirect, ARenameOntoANameThatAnotherAssetLeftKeepsTheOldGuidOnThatAsset)
+{
+    namespace fs = std::filesystem;
+    const fs::path root = TestUtils::MakeUniqueTempDirectory("ge_derived_rename_takes_left_name");
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root, ec);
+    WriteTextFile(root / "sub" / "a.txt", "x content");
+    WriteTextFile(root / "sub" / "b.txt", "y content");
+
+    GUID guidA = GUID::Null();
+    GUID guidB = GUID::Null();
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        guidA = reg.GetAssetGUID(root / "sub" / "a.txt");
+        guidB = reg.GetAssetGUID(root / "sub" / "b.txt");
+        ASSERT_FALSE(guidA.IsNull());
+        ASSERT_FALSE(guidB.IsNull());
+        fs::rename(root / "sub" / "a.txt", root / "sub" / "c.txt", ec);
+        ASSERT_FALSE(ec) << ec.message();
+        ASSERT_TRUE(reg.TryRenameAssetPath(root / "sub" / "a.txt", root / "sub" / "c.txt"));
+        ASSERT_TRUE(reg.SaveToFile({}));
+    });
+    // An edit makes the next scan register c.txt again, under the GUID its path derives.
+    WriteTextFile(root / "sub" / "c.txt", "x content, edited");
+
+    GUID guidC = GUID::Null();
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        auto pinned = reg.ProjectSourcePinned();
+        ASSERT_TRUE(pinned && pinned->Store);
+        guidC = reg.GetAssetGUID(root / "sub" / "c.txt");
+        ASSERT_FALSE(guidC.IsNull());
+        ASSERT_NE(guidC, guidA) << "precondition: the restart gives X the GUID of its path";
+        ASSERT_TRUE(pinned->Store->ResolveRedirect(guidA) == std::optional<GUID>(guidC))
+            << "precondition: the redirect from the left name to X stays";
+
+        fs::rename(root / "sub" / "b.txt", root / "sub" / "a.txt", ec);
+        ASSERT_FALSE(ec) << ec.message();
+        ASSERT_TRUE(reg.TryRenameAssetPath(root / "sub" / "b.txt", root / "sub" / "a.txt"));
+
+        ExpectGuidFindsFile(reg, guidB, "a.txt");
+        ExpectGuidFindsFile(reg, guidA, "c.txt");
+        ExpectGuidFindsFile(reg, guidC, "c.txt");
+        EXPECT_TRUE(pinned->Store->ResolveRedirect(guidA) == std::optional<GUID>(guidC))
+            << "the rename onto a.txt must keep the redirect of a.txt's GUID";
+        EXPECT_TRUE(pinned->Store->ResolveRedirect(guidB) == std::optional<GUID>(guidA));
+    });
+    WriteTextFile(root / "sub" / "a.txt", "y content, edited");
+    // An edit does not change the time of the folder, and a start skips a folder that has the time of the last close.
+    fs::last_write_time(root / "sub", fs::file_time_type::clock::now() + std::chrono::seconds(1));
+
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        EXPECT_EQ(reg.GetAssetGUID(root / "sub" / "a.txt"), guidA);
+        EXPECT_EQ(reg.GetAssetGUID(root / "sub" / "c.txt"), guidC);
+        ExpectGuidFindsFile(reg, guidB, "a.txt");
+        ExpectGuidFindsFile(reg, guidC, "c.txt");
+    });
+
+    fs::remove_all(root, ec);
+}
+
+// X moves a.txt to c.txt, a restart gives X the GUID of c.txt, and X moves back
+// to a.txt. The rename back retires the redirect of a.txt's GUID before it adds
+// c.txt's GUID to a.txt's GUID, so the store holds no cycle.
+TEST(AssetDbDerivedRedirect, ARenameBackToTheFirstNameAfterARestartLeavesNoCycle)
+{
+    namespace fs = std::filesystem;
+    const fs::path root = TestUtils::MakeUniqueTempDirectory("ge_derived_rename_back");
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root, ec);
+    WriteTextFile(root / "sub" / "a.txt", "x content");
+
+    GUID guidA = GUID::Null();
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        guidA = reg.GetAssetGUID(root / "sub" / "a.txt");
+        ASSERT_FALSE(guidA.IsNull());
+        fs::rename(root / "sub" / "a.txt", root / "sub" / "c.txt", ec);
+        ASSERT_FALSE(ec) << ec.message();
+        ASSERT_TRUE(reg.TryRenameAssetPath(root / "sub" / "a.txt", root / "sub" / "c.txt"));
+        ASSERT_TRUE(reg.SaveToFile({}));
+    });
+    WriteTextFile(root / "sub" / "c.txt", "x content, edited");
+
+    GUID guidC = GUID::Null();
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        auto pinned = reg.ProjectSourcePinned();
+        ASSERT_TRUE(pinned && pinned->Store);
+        guidC = reg.GetAssetGUID(root / "sub" / "c.txt");
+        ASSERT_TRUE(pinned->Store->ResolveRedirect(guidA) == std::optional<GUID>(guidC))
+            << "precondition: the restart gives X the GUID of c.txt and keeps the redirect";
+
+        fs::rename(root / "sub" / "c.txt", root / "sub" / "a.txt", ec);
+        ASSERT_FALSE(ec) << ec.message();
+        ASSERT_TRUE(reg.TryRenameAssetPath(root / "sub" / "c.txt", root / "sub" / "a.txt"));
+
+        EXPECT_FALSE(pinned->Store->ResolveRedirect(guidA).has_value())
+            << "the redirect of a.txt's GUID and the rename's own redirect make a cycle";
+        EXPECT_TRUE(pinned->Store->ResolveRedirect(guidC) == std::optional<GUID>(guidA));
+    });
+    WriteTextFile(root / "sub" / "a.txt", "x content, edited again");
+
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        auto pinned = reg.ProjectSourcePinned();
+        ASSERT_TRUE(pinned && pinned->Store);
+        EXPECT_EQ(reg.GetAssetGUID(root / "sub" / "a.txt"), guidA);
+        EXPECT_EQ(pinned->Store->EnumerateRedirects().size(), 1u);
+        AssetMetadata md{};
+        ASSERT_TRUE(reg.TryGetAssetMetadata(guidC, md));
+        EXPECT_EQ(md.Path.OnDisk().filename(), fs::path("a.txt"));
+    });
+
+    fs::remove_all(root, ec);
+}
+
+// X moves a.txt to c.txt and Y moves b.txt to a.txt in one session. After a
+// restart and one more start, Y's old GUID still finds Y at a.txt. It must not
+// lead on to X at c.txt through the older redirect of a.txt's GUID.
+TEST(AssetDbDerivedRedirect, AFileMovedOntoANameAnotherFileLeftInOneSessionKeepsItsOldGuid)
+{
+    namespace fs = std::filesystem;
+    const fs::path root = TestUtils::MakeUniqueTempDirectory("ge_derived_rename_swap_one_session");
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root, ec);
+    WriteTextFile(root / "sub" / "a.txt", "x content");
+    WriteTextFile(root / "sub" / "b.txt", "y content");
+
+    GUID guidA = GUID::Null();
+    GUID guidB = GUID::Null();
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        guidA = reg.GetAssetGUID(root / "sub" / "a.txt");
+        guidB = reg.GetAssetGUID(root / "sub" / "b.txt");
+        ASSERT_FALSE(guidA.IsNull());
+        ASSERT_FALSE(guidB.IsNull());
+        fs::rename(root / "sub" / "a.txt", root / "sub" / "c.txt", ec);
+        ASSERT_FALSE(ec) << ec.message();
+        ASSERT_TRUE(reg.TryRenameAssetPath(root / "sub" / "a.txt", root / "sub" / "c.txt"));
+        fs::rename(root / "sub" / "b.txt", root / "sub" / "a.txt", ec);
+        ASSERT_FALSE(ec) << ec.message();
+        ASSERT_TRUE(reg.TryRenameAssetPath(root / "sub" / "b.txt", root / "sub" / "a.txt"));
+        ASSERT_TRUE(reg.SaveToFile({}));
+    });
+    // Edits make the restart register both files again, under the GUIDs their paths derive.
+    WriteTextFile(root / "sub" / "a.txt", "y content, edited");
+    WriteTextFile(root / "sub" / "c.txt", "x content, edited");
+
+    GUID guidC = GUID::Null();
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        guidC = reg.GetAssetGUID(root / "sub" / "c.txt");
+        ASSERT_FALSE(guidC.IsNull());
+        ASSERT_NE(guidC, guidA) << "precondition: the restart gives X the GUID of c.txt";
+        ASSERT_EQ(reg.GetAssetGUID(root / "sub" / "a.txt"), guidA)
+            << "precondition: the restart gives Y the GUID of a.txt";
+    });
+
+    // The startup sweep of this start retires the redirect of a.txt's GUID.
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        ExpectGuidFindsFile(reg, guidB, "a.txt");
+        ExpectGuidFindsFile(reg, guidC, "c.txt");
+    });
+
+    fs::remove_all(root, ec);
+}
+
+// X moves a.txt to c.txt and back in one session, then a new file lands at
+// c.txt. The move back ends the redirect that the first move made, so a.txt's
+// GUID still finds X and not the new file.
+TEST(AssetDbDerivedRedirect, AMoveBackInOneSessionEndsTheRedirectOfTheFirstMove)
+{
+    namespace fs = std::filesystem;
+    const fs::path root = TestUtils::MakeUniqueTempDirectory("ge_derived_rename_back_one_session");
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root, ec);
+    WriteTextFile(root / "sub" / "a.txt", "x content");
+
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        auto pinned = reg.ProjectSourcePinned();
+        ASSERT_TRUE(pinned && pinned->Store);
+        const GUID guidA = reg.GetAssetGUID(root / "sub" / "a.txt");
+        ASSERT_FALSE(guidA.IsNull());
+        fs::rename(root / "sub" / "a.txt", root / "sub" / "c.txt", ec);
+        ASSERT_FALSE(ec) << ec.message();
+        ASSERT_TRUE(reg.TryRenameAssetPath(root / "sub" / "a.txt", root / "sub" / "c.txt"));
+        ASSERT_TRUE(pinned->Store->ResolveRedirect(guidA).has_value())
+            << "precondition: the first move adds a redirect";
+
+        fs::rename(root / "sub" / "c.txt", root / "sub" / "a.txt", ec);
+        ASSERT_FALSE(ec) << ec.message();
+        ASSERT_TRUE(reg.TryRenameAssetPath(root / "sub" / "c.txt", root / "sub" / "a.txt"));
+        EXPECT_FALSE(pinned->Store->ResolveRedirect(guidA).has_value())
+            << "the move back left the redirect of the first move";
+
+        WriteTextFile(root / "sub" / "c.txt", "w content");
+        ASSERT_TRUE(reg.RegisterAsset(root / "sub" / "c.txt"));
+        const GUID guidC = reg.GetAssetGUID(root / "sub" / "c.txt");
+        ASSERT_FALSE(guidC.IsNull());
+        ASSERT_NE(guidC, guidA);
+        ExpectGuidFindsFile(reg, guidA, "a.txt");
+        ExpectGuidFindsFile(reg, guidC, "c.txt");
+    });
+
+    fs::remove_all(root, ec);
+}
+
+namespace
+{
+
+void MoveAssetFile(AssetRegistry& reg, const std::filesystem::path& from, const std::filesystem::path& to)
+{
+    std::error_code ec;
+    std::filesystem::rename(from, to, ec);
+    ASSERT_FALSE(ec) << ec.message();
+    ASSERT_TRUE(reg.TryRenameAssetPath(from, to));
+}
+
+std::filesystem::path MakeEmptyRoot(const char* name)
+{
+    const std::filesystem::path root = TestUtils::MakeUniqueTempDirectory(name);
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root, ec);
+    return root;
+}
+
+} // namespace
+
+// Crate.txt moves to OldCrate.txt, then NewCrate.txt moves to Crate.txt. A reference to NewCrate finds
+// NewCrate in that session and after each start. A reference to Crate finds Crate in that session.
+TEST(AssetDbDerivedRedirect, AFileThatTakesALeftNameKeepsItsOwnReferences)
+{
+    namespace fs = std::filesystem;
+    const fs::path root = MakeEmptyRoot("ge_derived_take_left_name_refs");
+    const fs::path dir = root / "sub";
+    WriteTextFile(dir / "crate.txt", "gray box");
+    WriteTextFile(dir / "newcrate.txt", "red box");
+
+    GUID gray = GUID::Null();
+    GUID red = GUID::Null();
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        gray = reg.GetAssetGUID(dir / "crate.txt");
+        red = reg.GetAssetGUID(dir / "newcrate.txt");
+        ASSERT_FALSE(gray.IsNull());
+        ASSERT_FALSE(red.IsNull());
+        MoveAssetFile(reg, dir / "crate.txt", dir / "oldcrate.txt");
+        MoveAssetFile(reg, dir / "newcrate.txt", dir / "crate.txt");
+        ExpectGuidFindsFile(reg, gray, "oldcrate.txt");
+        ExpectGuidFindsFile(reg, red, "crate.txt");
+        ASSERT_TRUE(reg.SaveToFile({}));
+    });
+    for (int start = 1; start <= 2; ++start)
+    {
+        SCOPED_TRACE(start);
+        RunDerivedSession(root, [&](AssetRegistry& reg) { ExpectGuidFindsFile(reg, red, "crate.txt"); });
+    }
+    std::error_code ec;
+    fs::remove_all(root, ec);
+}
+
+namespace
+{
+
+// `left` moves to `third`, and `taker` moves to the name that `left` had. The project has its cache, so a start does
+// not register the files again. The own GUID of `taker` and the GUID that a scene saves find `taker` after each start.
+void ExpectTakerOfALeftNameIsFoundAfterEachStart(const char* left, const char* taker, const char* third,
+                                                 bool filesAreNew)
+{
+    namespace fs = std::filesystem;
+    SCOPED_TRACE(std::string(left) + " to " + third + ", " + taker + " to " + left);
+    const fs::path root = MakeEmptyRoot("ge_derived_taker_after_a_start");
+    const fs::path dir = root / "sub";
+    if (filesAreNew)
+        PrimeDerivedMount(root);
+    WriteTextFile(dir / left, "gray box");
+    WriteTextFile(dir / taker, "red box");
+    if (!filesAreNew)
+        PrimeDerivedMount(root);
+
+    GUID own = GUID::Null();
+    GUID saved = GUID::Null();
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        own = reg.GetAssetGUID(dir / taker);
+        MoveAssetFile(reg, dir / left, dir / third);
+        MoveAssetFile(reg, dir / taker, dir / left);
+        saved = reg.ResolveGuid(own);
+        ExpectGuidFindsFile(reg, own, left);
+        ExpectGuidFindsFile(reg, saved, left);
+        ASSERT_TRUE(reg.SaveToFile({}));
+    });
+    for (int start = 1; start <= 2; ++start)
+    {
+        SCOPED_TRACE(start);
+        RunDerivedSession(root, [&](AssetRegistry& reg) {
+            ExpectGuidFindsFile(reg, own, left);
+            ExpectGuidFindsFile(reg, saved, left);
+        });
+    }
+    std::error_code ec;
+    fs::remove_all(root, ec);
+}
+
+} // namespace
+
+// The order of the names decides the order in which a start meets the files.
+TEST(AssetDbDerivedRedirect, AFileThatTookALeftNameIsFoundAfterEachStart)
+{
+    std::array names = {"a.txt", "b.txt", "c.txt"};
+    do
+    {
+        ExpectTakerOfALeftNameIsFoundAfterEachStart(names[0], names[1], names[2], false);
+        ExpectTakerOfALeftNameIsFoundAfterEachStart(names[0], names[1], names[2], true);
+    } while (std::next_permutation(names.begin(), names.end(), std::less<std::string_view>()));
+}
+
+// plank.txt moves to barrel.txt, and a scene that is not saved keeps the first GUID. After a start crate.txt moves to
+// box.txt, and barrel.txt moves to crate.txt. The first GUID finds the plank, in that session and after each start.
+TEST(AssetDbDerivedRedirect, AReferenceFromBeforeAStartFindsAFileThatThenTookALeftName)
+{
+    namespace fs = std::filesystem;
+    const fs::path root = MakeEmptyRoot("ge_derived_first_guid_of_a_taker");
+    const fs::path dir = root / "sub";
+    WriteTextFile(dir / "plank.txt", "plank");
+    WriteTextFile(dir / "crate.txt", "crate");
+    PrimeDerivedMount(root);
+
+    GUID plank = GUID::Null();
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        plank = reg.GetAssetGUID(dir / "plank.txt");
+        MoveAssetFile(reg, dir / "plank.txt", dir / "barrel.txt");
+    });
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        MoveAssetFile(reg, dir / "crate.txt", dir / "box.txt");
+        MoveAssetFile(reg, dir / "barrel.txt", dir / "crate.txt");
+        ExpectGuidFindsFile(reg, plank, "crate.txt");
+    });
+    for (int start = 1; start <= 2; ++start)
+    {
+        SCOPED_TRACE(start);
+        RunDerivedSession(root, [&](AssetRegistry& reg) { ExpectGuidFindsFile(reg, plank, "crate.txt"); });
+    }
+    std::error_code ec;
+    fs::remove_all(root, ec);
+}
+
+// x.txt moves to y.txt, and after a start to z.txt. The table still has a row at y.txt, where no file is, so the next
+// start makes a record for it. The GUIDs of x.txt and y.txt go past that record and find z.txt.
+TEST(AssetDbDerivedRedirect, ARecordWithoutAFileDoesNotEndTheWayToAMovedFile)
+{
+    namespace fs = std::filesystem;
+    const fs::path root = MakeEmptyRoot("ge_derived_record_without_a_file");
+    const fs::path dir = root / "sub";
+    WriteTextFile(dir / "x.txt", "x");
+    PrimeDerivedMount(root);
+
+    GUID first = GUID::Null();
+    GUID second = GUID::Null();
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        first = reg.GetAssetGUID(dir / "x.txt");
+        MoveAssetFile(reg, dir / "x.txt", dir / "y.txt");
+    });
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        second = reg.GetAssetGUID(dir / "y.txt");
+        MoveAssetFile(reg, dir / "y.txt", dir / "z.txt");
+    });
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        ExpectGuidFindsFile(reg, first, "z.txt");
+        ExpectGuidFindsFile(reg, second, "z.txt");
+    });
+    std::error_code ec;
+    fs::remove_all(root, ec);
+}
+
+// Crate.txt and NewCrate.txt trade names over Third.txt. In that session each reference finds its file.
+// After a start no redirect forms a cycle.
+TEST(AssetDbDerivedRedirect, ASwapOverAThirdNameLeavesNoCycle)
+{
+    namespace fs = std::filesystem;
+    const fs::path root = MakeEmptyRoot("ge_derived_swap_over_third");
+    const fs::path dir = root / "sub";
+    WriteTextFile(dir / "crate.txt", "gray box");
+    WriteTextFile(dir / "newcrate.txt", "red box");
+
+    GUID gray = GUID::Null();
+    GUID red = GUID::Null();
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        auto pinned = reg.ProjectSourcePinned();
+        ASSERT_TRUE(pinned && pinned->Store);
+        gray = reg.GetAssetGUID(dir / "crate.txt");
+        red = reg.GetAssetGUID(dir / "newcrate.txt");
+        MoveAssetFile(reg, dir / "crate.txt", dir / "third.txt");
+        MoveAssetFile(reg, dir / "newcrate.txt", dir / "crate.txt");
+        MoveAssetFile(reg, dir / "third.txt", dir / "newcrate.txt");
+        ExpectGuidFindsFile(reg, gray, "newcrate.txt");
+        ExpectGuidFindsFile(reg, red, "crate.txt");
+        EXPECT_FALSE(pinned->Store->ResolveRedirect(red).has_value())
+            << "the redirect that leads back to the moved file must go";
+        ASSERT_TRUE(reg.SaveToFile({}));
+    });
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        auto pinned = reg.ProjectSourcePinned();
+        ASSERT_TRUE(pinned && pinned->Store);
+        for (const RedirectRecord& record : pinned->Store->EnumerateRedirects())
+        {
+            EXPECT_FALSE(
+                ChaseRedirectChain(*pinned->Store, record.from, RedirectTargetCheck::None, {}).CycleDetected)
+                << record.from.ToString();
+        }
+    });
+    std::error_code ec;
+    fs::remove_all(root, ec);
+}
+
+// X moves a.txt to c.txt, a start gives X the GUID of c.txt, Y moves b.txt to a.txt, and an undo moves Y
+// back. A reference to X finds X, and one to Y finds Y, in that session and after a start.
+TEST(AssetDbDerivedRedirect, AnUndoOfAMoveOntoALeftNameKeepsBothReferences)
+{
+    namespace fs = std::filesystem;
+    const fs::path root = MakeEmptyRoot("ge_derived_undo_left_name");
+    const fs::path dir = root / "sub";
+    WriteTextFile(dir / "a.txt", "x content");
+    WriteTextFile(dir / "b.txt", "y content");
+
+    GUID guidA = GUID::Null();
+    GUID guidB = GUID::Null();
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        guidA = reg.GetAssetGUID(dir / "a.txt");
+        guidB = reg.GetAssetGUID(dir / "b.txt");
+        MoveAssetFile(reg, dir / "a.txt", dir / "c.txt");
+        ASSERT_TRUE(reg.SaveToFile({}));
+    });
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        MoveAssetFile(reg, dir / "b.txt", dir / "a.txt");
+        MoveAssetFile(reg, dir / "a.txt", dir / "b.txt");
+        ExpectGuidFindsFile(reg, guidA, "c.txt");
+        ExpectGuidFindsFile(reg, guidB, "b.txt");
+        ASSERT_TRUE(reg.SaveToFile({}));
+    });
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        ExpectGuidFindsFile(reg, guidA, "c.txt");
+        ExpectGuidFindsFile(reg, guidB, "b.txt");
+    });
+    std::error_code ec;
+    fs::remove_all(root, ec);
+}
+
+namespace
+{
+
+// X moves first to third, Y moves second to first, and Z moves fourth to second, in one session. Then two
+// starts register every file again.
+void ExpectChainOfThreeKeepsEachLaterReference(const char* rootName, const char* first, const char* second,
+                                               const char* third, const char* fourth)
+{
+    namespace fs = std::filesystem;
+    const fs::path root = MakeEmptyRoot(rootName);
+    const fs::path dir = root / "sub";
+    WriteTextFile(dir / first, "x content");
+    WriteTextFile(dir / second, "y content");
+    WriteTextFile(dir / fourth, "z content");
+
+    GUID guidX = GUID::Null();
+    GUID guidY = GUID::Null();
+    GUID guidZ = GUID::Null();
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        guidX = reg.GetAssetGUID(dir / first);
+        guidY = reg.GetAssetGUID(dir / second);
+        guidZ = reg.GetAssetGUID(dir / fourth);
+        MoveAssetFile(reg, dir / first, dir / third);
+        MoveAssetFile(reg, dir / second, dir / first);
+        MoveAssetFile(reg, dir / fourth, dir / second);
+        ExpectGuidFindsFile(reg, guidX, third);
+        ExpectGuidFindsFile(reg, guidY, first);
+        ExpectGuidFindsFile(reg, guidZ, second);
+        ASSERT_TRUE(reg.SaveToFile({}));
+    });
+    for (int start = 1; start <= 2; ++start)
+    {
+        SCOPED_TRACE(start);
+        WriteTextFile(dir / first, start == 1 ? "y content, edited" : "y content, edited again");
+        WriteTextFile(dir / second, start == 1 ? "z content, edited" : "z content, edited again");
+        WriteTextFile(dir / third, start == 1 ? "x content, edited" : "x content, edited again");
+        RunDerivedSession(root, [&](AssetRegistry& reg) {
+            // Each start registers every path again. Z's own GUID names no path, so it still finds Z.
+            ExpectGuidFindsFile(reg, guidZ, second);
+        });
+    }
+    std::error_code ec;
+    fs::remove_all(root, ec);
+}
+
+} // namespace
+
+TEST(AssetDbDerivedRedirect, AChainOfThreeKeepsTheLastFilesReferenceInBothNameOrders)
+{
+    ExpectChainOfThreeKeepsEachLaterReference("ge_derived_chain_three_ab", "a.txt", "b.txt", "c.txt", "d.txt");
+    ExpectChainOfThreeKeepsEachLaterReference("ge_derived_chain_three_dc", "d.txt", "c.txt", "a.txt", "b.txt");
+}
+
+// X moves a.txt to c.txt and keeps a.txt's GUID for the session. A new file at a.txt takes that GUID, and X
+// moves to the GUID of c.txt. The file that X made follows X.
+TEST(AssetDbDerivedRedirect, AFileThatARenamedAssetMadeFollowsItWhenANewFileTakesItsGuid)
+{
+    namespace fs = std::filesystem;
+    const fs::path root = MakeEmptyRoot("ge_derived_provenance_follows");
+    const fs::path dir = root / "sub";
+    WriteTextFile(dir / "a.txt", "x content");
+    WriteTextFile(dir / "made.txt", "made by x");
+    PrimeDerivedMount(root);
+
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        const GUID guidA = reg.GetAssetGUID(dir / "a.txt");
+        const GUID made = reg.GetAssetGUID(dir / "made.txt");
+        ASSERT_TRUE(reg.RegisterProvenance(made, guidA, "Test"));
+        MoveAssetFile(reg, dir / "a.txt", dir / "c.txt");
+        WriteTextFile(dir / "a.txt", "new content");
+        ASSERT_TRUE(reg.RegisterAsset(dir / "a.txt"));
+        ASSERT_EQ(reg.GetAssetGUID(dir / "a.txt"), guidA) << "precondition: the new file takes a.txt's GUID";
+        const GUID guidC = reg.GetAssetGUID(dir / "c.txt");
+        ASSERT_NE(guidC, guidA) << "precondition: X moves to the GUID of c.txt";
+        EXPECT_EQ(reg.GetProducer(made), guidC);
+    });
+    std::error_code ec;
+    fs::remove_all(root, ec);
+}
+
+// crate.txt is deleted, then barrel.txt moves to crate.txt. The barrel takes crate.txt's GUID, and a
+// reference to the barrel by its own GUID still finds it, in that session and after a start.
+TEST(AssetDbDerivedRedirect, AFileMovedOntoTheNameOfADeletedFileKeepsItsOwnReferences)
+{
+    namespace fs = std::filesystem;
+    const fs::path root = MakeEmptyRoot("ge_derived_move_onto_deleted_name");
+    const fs::path dir = root / "sub";
+    WriteTextFile(dir / "crate.txt", "crate");
+    WriteTextFile(dir / "barrel.txt", "barrel");
+
+    GUID barrel = GUID::Null();
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        barrel = reg.GetAssetGUID(dir / "barrel.txt");
+        ASSERT_FALSE(barrel.IsNull());
+        std::error_code ec;
+        fs::remove(dir / "crate.txt", ec);
+        ASSERT_FALSE(ec) << ec.message();
+        ASSERT_TRUE(reg.TryUnregisterAssetByPath(dir / "crate.txt"));
+        MoveAssetFile(reg, dir / "barrel.txt", dir / "crate.txt");
+        ExpectGuidFindsFile(reg, barrel, "crate.txt");
+        ASSERT_TRUE(reg.SaveToFile({}));
+    });
+    RunDerivedSession(root, [&](AssetRegistry& reg) { ExpectGuidFindsFile(reg, barrel, "crate.txt"); });
+    std::error_code ec;
+    fs::remove_all(root, ec);
+}
+
+// X moves a.txt to c.txt and then to C.txt, a change of letter case only; Y moves b.txt to a.txt. Each
+// reference finds its file in that session, and Y's after a start.
+TEST(AssetDbDerivedRedirect, AMoveThatChangesOnlyLetterCaseKeepsBothReferences)
+{
+    namespace fs = std::filesystem;
+    const fs::path root = MakeEmptyRoot("ge_derived_letter_case_move");
+    const fs::path dir = root / "sub";
+    WriteTextFile(dir / "a.txt", "x content");
+    WriteTextFile(dir / "b.txt", "y content");
+
+    GUID guidX = GUID::Null();
+    GUID guidY = GUID::Null();
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        guidX = reg.GetAssetGUID(dir / "a.txt");
+        guidY = reg.GetAssetGUID(dir / "b.txt");
+        MoveAssetFile(reg, dir / "a.txt", dir / "c.txt");
+        MoveAssetFile(reg, dir / "c.txt", dir / "C.txt");
+        MoveAssetFile(reg, dir / "b.txt", dir / "a.txt");
+        AssetMetadata md{};
+        ASSERT_TRUE(reg.TryGetAssetMetadata(guidX, md));
+        EXPECT_EQ(md.Path.OnDisk().filename(), "C.txt");
+        ASSERT_TRUE(reg.TryGetAssetMetadata(reg.ResolveGuid(guidX), md));
+        EXPECT_EQ(md.Path.OnDisk().filename(), "C.txt");
+        ExpectGuidFindsFile(reg, guidY, "a.txt");
+        ASSERT_TRUE(reg.SaveToFile({}));
+    });
+    RunDerivedSession(root, [&](AssetRegistry& reg) { ExpectGuidFindsFile(reg, guidY, "a.txt"); });
+    std::error_code ec;
+    fs::remove_all(root, ec);
+}
+
+// a.txt moves to c.txt and c.txt is deleted; a new a.txt takes a.txt's GUID, and its old redirect to
+// c.txt's GUID stays. When b.txt moves to c.txt, c.txt's GUID finds b's file there.
+TEST(AssetDbDerivedRedirect, ANameThatTwoFilesMovedToFindsTheFileThatIsThereNow)
+{
+    namespace fs = std::filesystem;
+    const fs::path root = MakeEmptyRoot("ge_derived_two_moves_to_one_name");
+    const fs::path dir = root / "sub";
+    WriteTextFile(dir / "a.txt", "first a");
+    WriteTextFile(dir / "b.txt", "b");
+
+    GUID ids[3] = {GUID::Null(), GUID::Null(), GUID::Null()};
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        auto pinned = reg.ProjectSourcePinned();
+        ASSERT_TRUE(pinned && pinned->Store);
+        const GUID guidA = reg.GetAssetGUID(dir / "a.txt");
+        const GUID guidB = reg.GetAssetGUID(dir / "b.txt");
+        MoveAssetFile(reg, dir / "a.txt", dir / "c.txt");
+        const std::optional<GUID> guidC = pinned->Store->ResolveRedirect(guidA);
+        ASSERT_TRUE(guidC.has_value());
+        std::error_code ec;
+        fs::remove(dir / "c.txt", ec);
+        ASSERT_TRUE(reg.TryUnregisterAssetByPath(dir / "c.txt"));
+        WriteTextFile(dir / "a.txt", "second a");
+        ASSERT_TRUE(reg.RegisterAsset(dir / "a.txt"));
+        ASSERT_EQ(reg.GetAssetGUID(dir / "a.txt"), guidA);
+        ASSERT_TRUE(pinned->Store->ResolveRedirect(guidA) == guidC);
+
+        MoveAssetFile(reg, dir / "b.txt", dir / "c.txt");
+        ASSERT_TRUE(pinned->Store->ResolveRedirect(guidB) == guidC);
+        ExpectGuidFindsFile(reg, *guidC, "c.txt");
+        ExpectGuidFindsFile(reg, guidA, "a.txt");
+        ExpectGuidFindsFile(reg, guidB, "c.txt");
+        ASSERT_TRUE(reg.SaveToFile({}));
+        ids[0] = guidA;
+        ids[1] = guidB;
+        ids[2] = *guidC;
+    });
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        ExpectGuidFindsFile(reg, ids[0], "a.txt");
+        ExpectGuidFindsFile(reg, ids[1], "c.txt");
+        ExpectGuidFindsFile(reg, ids[2], "c.txt");
+    });
+    std::error_code ec;
+    fs::remove_all(root, ec);
+}
+
+// The shape above with e.txt moved to f.txt first and moved back last. The move back erases a redirect,
+// which must not change what c.txt's GUID finds.
+TEST(AssetDbDerivedRedirect, AnUndoOfAnotherMoveKeepsWhatANameThatTwoFilesMovedToFinds)
+{
+    namespace fs = std::filesystem;
+    const fs::path root = MakeEmptyRoot("ge_derived_two_moves_to_one_name_undo");
+    const fs::path dir = root / "sub";
+    WriteTextFile(dir / "a.txt", "first a");
+    WriteTextFile(dir / "b.txt", "b");
+    WriteTextFile(dir / "e.txt", "e");
+
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        auto pinned = reg.ProjectSourcePinned();
+        ASSERT_TRUE(pinned && pinned->Store);
+        const GUID guidA = reg.GetAssetGUID(dir / "a.txt");
+        const GUID guidB = reg.GetAssetGUID(dir / "b.txt");
+        MoveAssetFile(reg, dir / "e.txt", dir / "f.txt");
+        MoveAssetFile(reg, dir / "a.txt", dir / "c.txt");
+        std::error_code ec;
+        fs::remove(dir / "c.txt", ec);
+        ASSERT_TRUE(reg.TryUnregisterAssetByPath(dir / "c.txt"));
+        WriteTextFile(dir / "a.txt", "second a");
+        ASSERT_TRUE(reg.RegisterAsset(dir / "a.txt"));
+        MoveAssetFile(reg, dir / "b.txt", dir / "c.txt");
+        const std::optional<GUID> guidC = pinned->Store->ResolveRedirect(guidB);
+        ASSERT_TRUE(guidC.has_value());
+        ASSERT_TRUE(pinned->Store->ResolveRedirect(guidA) == guidC);
+        ExpectGuidFindsFile(reg, *guidC, "c.txt");
+
+        MoveAssetFile(reg, dir / "f.txt", dir / "e.txt");
+        ASSERT_TRUE(pinned->Store->ResolveRedirect(guidA) == guidC);
+        ASSERT_TRUE(pinned->Store->ResolveRedirect(guidB) == guidC);
+        ExpectGuidFindsFile(reg, *guidC, "c.txt");
+        ExpectGuidFindsFile(reg, guidA, "a.txt");
+        ExpectGuidFindsFile(reg, guidB, "c.txt");
+    });
+    std::error_code ec;
+    fs::remove_all(root, ec);
+}
+
+// X moves a.txt to c.txt and Y moves b.txt to a.txt; both moves are undone and done again, twice. Each
+// reference finds its file after every step of that session.
+TEST(AssetDbDerivedRedirect, AnUndoAndRedoOfTwoDependentMovesKeepsBothReferences)
+{
+    namespace fs = std::filesystem;
+    const fs::path root = MakeEmptyRoot("ge_derived_undo_redo_two_moves");
+    const fs::path dir = root / "sub";
+    WriteTextFile(dir / "a.txt", "x");
+    WriteTextFile(dir / "b.txt", "y");
+
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        const GUID gx = reg.GetAssetGUID(dir / "a.txt");
+        const GUID gy = reg.GetAssetGUID(dir / "b.txt");
+        for (int round = 0; round < 2; ++round)
+        {
+            SCOPED_TRACE(round);
+            MoveAssetFile(reg, dir / "a.txt", dir / "c.txt");
+            MoveAssetFile(reg, dir / "b.txt", dir / "a.txt");
+            ExpectGuidFindsFile(reg, gx, "c.txt");
+            ExpectGuidFindsFile(reg, gy, "a.txt");
+            MoveAssetFile(reg, dir / "a.txt", dir / "b.txt");
+            ExpectGuidFindsFile(reg, gx, "c.txt");
+            ExpectGuidFindsFile(reg, gy, "b.txt");
+            MoveAssetFile(reg, dir / "c.txt", dir / "a.txt");
+            ExpectGuidFindsFile(reg, gx, "a.txt");
+            ExpectGuidFindsFile(reg, gy, "b.txt");
+        }
+    });
+    std::error_code ec;
+    fs::remove_all(root, ec);
+}
+
+// crate.txt moves to box.txt, barrel.txt moves to crate.txt, box.txt is deleted, and a new barrel.txt is made. The
+// redirects of both files still lead to the GUID of box.txt, which finds nothing. A scene that is saved now names
+// the files that are there. A file that goes away and comes back later is found again.
+TEST(AssetDbDerivedRedirect, AFileAtALeftNameIsFoundAfterTheFileThatLeftItIsDeleted)
+{
+    namespace fs = std::filesystem;
+    const fs::path root = MakeEmptyRoot("ge_derived_left_name_after_a_delete");
+    const fs::path dir = root / "sub";
+    WriteTextFile(dir / "crate.txt", "crate");
+    WriteTextFile(dir / "barrel.txt", "barrel");
+    PrimeDerivedMount(root);
+
+    GUID crate = GUID::Null();
+    GUID barrel = GUID::Null();
+    std::error_code ec;
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        MoveAssetFile(reg, dir / "crate.txt", dir / "box.txt");
+        MoveAssetFile(reg, dir / "barrel.txt", dir / "crate.txt");
+        fs::remove(dir / "box.txt", ec);
+        ASSERT_TRUE(reg.TryUnregisterAssetByPath(dir / "box.txt"));
+        WriteTextFile(dir / "barrel.txt", "new barrel");
+        ASSERT_TRUE(reg.RegisterAsset(dir / "barrel.txt"));
+
+        // What a save of a scene writes.
+        crate = reg.ResolveGuid(reg.GetAssetGUID(dir / "crate.txt"));
+        barrel = reg.ResolveGuid(reg.GetAssetGUID(dir / "barrel.txt"));
+        ASSERT_NE(crate, barrel);
+        ExpectGuidFindsFile(reg, crate, "crate.txt");
+        ExpectGuidFindsFile(reg, barrel, "barrel.txt");
+
+        // The registry does not know yet that the file is gone, and a scene is saved again.
+        fs::remove(dir / "crate.txt", ec);
+        EXPECT_EQ(reg.ResolveGuid(crate), crate);
+        WriteTextFile(dir / "crate.txt", "crate");
+        ASSERT_TRUE(reg.SaveToFile({}));
+    });
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        ExpectGuidFindsFile(reg, crate, "crate.txt");
+        ExpectGuidFindsFile(reg, barrel, "barrel.txt");
+    });
+    fs::remove_all(root, ec);
+}
+
+// x.txt moves to y.txt and then to z.txt in one session. The GUIDs of x.txt and z.txt find z.txt, in
+// that session and after a start.
+TEST(AssetDbDerivedRedirect, AFileMovedTwiceIsFoundByTheGuidsOfItsFirstAndLastNames)
+{
+    namespace fs = std::filesystem;
+    const fs::path root = MakeEmptyRoot("ge_derived_moved_twice");
+    const fs::path dir = root / "sub";
+    WriteTextFile(dir / "x.txt", "x");
+
+    GUID first = GUID::Null();
+    GUID last = GUID::Null();
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        first = reg.GetAssetGUID(dir / "x.txt");
+        MoveAssetFile(reg, dir / "x.txt", dir / "y.txt");
+        MoveAssetFile(reg, dir / "y.txt", dir / "z.txt");
+        last = reg.ResolveGuid(first);
+        ASSERT_NE(last, first);
+        ExpectGuidFindsFile(reg, first, "z.txt");
+        ExpectGuidFindsFile(reg, last, "z.txt");
+        ASSERT_TRUE(reg.SaveToFile({}));
+    });
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        ExpectGuidFindsFile(reg, first, "z.txt");
+        ExpectGuidFindsFile(reg, last, "z.txt");
+    });
+    std::error_code ec;
+    fs::remove_all(root, ec);
+}
+
+// a.txt and d.txt each move to c.txt, c.txt is deleted and a new file takes the old name back; then b.txt
+// moves to c.txt. Three live files redirect to c.txt's GUID, which has no record; it finds b's file at c.txt.
+// An unrelated move and its undo, at each step, change the order of the redirect table.
+TEST(AssetDbDerivedRedirect, ANameThatThreeFilesMovedToFindsTheFileThatIsThereNow)
+{
+    namespace fs = std::filesystem;
+    for (int unrelatedAt = -1; unrelatedAt < 4; ++unrelatedAt)
+    {
+        SCOPED_TRACE(unrelatedAt);
+        const fs::path root = MakeEmptyRoot("ge_derived_three_moves_to_one_name");
+        const fs::path dir = root / "sub";
+        WriteTextFile(dir / "a.txt", "first a");
+        WriteTextFile(dir / "d.txt", "first d");
+        WriteTextFile(dir / "b.txt", "b");
+        WriteTextFile(dir / "e.txt", "e");
+
+        RunDerivedSession(root, [&](AssetRegistry& reg) {
+            auto pinned = reg.ProjectSourcePinned();
+            ASSERT_TRUE(pinned && pinned->Store);
+            const GUID guidA = reg.GetAssetGUID(dir / "a.txt");
+            const GUID guidD = reg.GetAssetGUID(dir / "d.txt");
+            const GUID guidB = reg.GetAssetGUID(dir / "b.txt");
+            const auto unrelatedMove = [&](int step) {
+                if (step == unrelatedAt)
+                    MoveAssetFile(reg, dir / "e.txt", dir / "f.txt");
+            };
+            const auto takeNameBack = [&](const char* name) {
+                MoveAssetFile(reg, dir / name, dir / "c.txt");
+                std::error_code ec;
+                fs::remove(dir / "c.txt", ec);
+                ASSERT_TRUE(reg.TryUnregisterAssetByPath(dir / "c.txt"));
+                WriteTextFile(dir / name, "second");
+                ASSERT_TRUE(reg.RegisterAsset(dir / name));
+            };
+            unrelatedMove(0);
+            takeNameBack("a.txt");
+            unrelatedMove(1);
+            takeNameBack("d.txt");
+            unrelatedMove(2);
+            MoveAssetFile(reg, dir / "b.txt", dir / "c.txt");
+            unrelatedMove(3);
+            if (unrelatedAt >= 0)
+                MoveAssetFile(reg, dir / "f.txt", dir / "e.txt");
+
+            const std::optional<GUID> guidC = pinned->Store->ResolveRedirect(guidB);
+            ASSERT_TRUE(guidC.has_value());
+            ASSERT_TRUE(pinned->Store->ResolveRedirect(guidA) == guidC);
+            ASSERT_TRUE(pinned->Store->ResolveRedirect(guidD) == guidC);
+            ExpectGuidFindsFile(reg, *guidC, "c.txt");
+            ExpectGuidFindsFile(reg, guidA, "a.txt");
+            ExpectGuidFindsFile(reg, guidD, "d.txt");
+            ExpectGuidFindsFile(reg, guidB, "c.txt");
+        });
+        std::error_code ec;
+        fs::remove_all(root, ec);
+    }
+}
+
+// y.txt moves to c.txt, c.txt is deleted and a new y.txt takes the name back; then x.txt moves to c.txt. A
+// saved table can hold one of the two redirects through a second GUID M: X -> M -> C or Y -> M -> C. Either
+// way c.txt's GUID and M find x's file at c.txt, also across an unrelated move and its undo.
+TEST(AssetDbDerivedRedirect, ARedirectThroughASecondGuidKeepsWhatANameThatTwoFilesMovedToFinds)
+{
+    namespace fs = std::filesystem;
+    for (int variant = 0; variant < 4; ++variant)
+    {
+        SCOPED_TRACE(variant);
+        const bool throughX = (variant & 1) != 0;
+        const bool unrelated = (variant & 2) != 0;
+        const fs::path root = MakeEmptyRoot("ge_derived_two_moves_through_second_guid");
+        const fs::path dir = root / "sub";
+        WriteTextFile(dir / "y.txt", "first y");
+        WriteTextFile(dir / "x.txt", "x");
+        WriteTextFile(dir / "e.txt", "e");
+
+        RunDerivedSession(root, [&](AssetRegistry& reg) {
+            auto pinned = reg.ProjectSourcePinned();
+            ASSERT_TRUE(pinned && pinned->Store);
+            const GUID guidY = reg.GetAssetGUID(dir / "y.txt");
+            const GUID guidX = reg.GetAssetGUID(dir / "x.txt");
+            if (unrelated)
+                MoveAssetFile(reg, dir / "e.txt", dir / "f.txt");
+            MoveAssetFile(reg, dir / "y.txt", dir / "c.txt");
+            std::error_code ec;
+            fs::remove(dir / "c.txt", ec);
+            ASSERT_TRUE(reg.TryUnregisterAssetByPath(dir / "c.txt"));
+            WriteTextFile(dir / "y.txt", "second y");
+            ASSERT_TRUE(reg.RegisterAsset(dir / "y.txt"));
+            MoveAssetFile(reg, dir / "x.txt", dir / "c.txt");
+            const std::optional<GUID> guidC = pinned->Store->ResolveRedirect(guidX);
+            ASSERT_TRUE(guidC.has_value());
+            const GUID middle = GUID::Generate();
+            ASSERT_TRUE(pinned->Store->AddRedirect(throughX ? guidX : guidY, middle));
+            ASSERT_TRUE(pinned->Store->AddRedirect(middle, *guidC));
+            if (unrelated)
+                MoveAssetFile(reg, dir / "f.txt", dir / "e.txt");
+
+            ASSERT_TRUE(pinned->Store->ResolveRedirect(throughX ? guidX : guidY) == middle);
+            ASSERT_TRUE(pinned->Store->ResolveRedirect(throughX ? guidY : guidX) == guidC);
+            ASSERT_TRUE(pinned->Store->ResolveRedirect(middle) == guidC);
+            ExpectGuidFindsFile(reg, *guidC, "c.txt");
+            ExpectGuidFindsFile(reg, middle, "c.txt");
+            ExpectGuidFindsFile(reg, guidX, "c.txt");
+            ExpectGuidFindsFile(reg, guidY, "y.txt");
+        });
+        std::error_code ec;
+        fs::remove_all(root, ec);
+    }
+}
+
+// A file is renamed away, a second one takes its name, and a new file takes the name of the second one.
+TEST(AssetDbDerivedRedirect, ANewFileTakesTheNameThatTwoRenamesLeft)
+{
+    namespace fs = std::filesystem;
+    const TestUtils::ScopedTempDir temp(TestUtils::MakeUniqueTempDirectory("ge_three_names"));
+    const fs::path root = temp.Path() / "Assets";
+    WriteTextFile(root / "p.txt", "the first file");
+    WriteTextFile(root / "q.txt", "the second file");
+    WriteTextFile(root / "made.txt", "made by the second file");
+    PrimeDerivedMount(root);
+    GUID guids[3];
+    const char* const names[3] = {"x.txt", "p.txt", "q.txt"};
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        auto pinned = reg.ProjectSourcePinned();
+        ASSERT_TRUE(pinned && pinned->Store);
+        const GUID first = reg.GetAssetGUID(root / "p.txt");
+        const GUID second = reg.GetAssetGUID(root / "q.txt");
+        ASSERT_TRUE(pinned->Store->SetKeyValue(first, "setting", "of the first file", nullptr));
+        ASSERT_TRUE(pinned->Store->SetKeyValue(second, "setting", "of the second file", nullptr));
+        const GUID made = reg.GetAssetGUID(root / "made.txt");
+        ASSERT_TRUE(reg.RegisterProvenance(made, second, "Test"));
+        fs::rename(root / "p.txt", root / "x.txt");
+        ASSERT_TRUE(reg.TryRenameAssetPath(root / "p.txt", root / "x.txt"));
+        fs::rename(root / "q.txt", root / "p.txt");
+        ASSERT_TRUE(reg.TryRenameAssetPath(root / "q.txt", root / "p.txt"));
+        std::vector<std::pair<GUID, std::string>> moved;
+        reg.SetGuidRemapCallback([&](const GUID&, const GUID& newGuid, const fs::path& path)
+                                 { moved.emplace_back(newGuid, path.filename().string()); });
+
+        WriteTextFile(root / "q.txt", "the new file");
+        ASSERT_TRUE(reg.RegisterAsset(root / "q.txt")) << "the GUID of its path is still in use";
+
+        for (int i = 0; i < 3; ++i)
+        {
+            guids[i] = reg.GetAssetGUID(root / names[i]);
+            AssetRecord row{};
+            ASSERT_TRUE(pinned->Store->TryGetAsset(guids[i], row)) << names[i];
+            EXPECT_EQ(row.path, names[i]);
+            const auto setting = row.kv.find("setting");
+            EXPECT_EQ(setting != row.kv.end() ? setting->second : "none",
+                      i == 0 ? "of the first file" : i == 1 ? "of the second file" : "none");
+        }
+        EXPECT_EQ(guids[1], first);
+        EXPECT_EQ(guids[2], second);
+        const std::vector<std::pair<GUID, std::string>> expected{{guids[0], "x.txt"}, {guids[1], "p.txt"}};
+        EXPECT_EQ(moved, expected);
+        EXPECT_EQ(reg.GetProducer(made), guids[1]);
+        reg.ScanDirectory(root, true);
+        EXPECT_EQ(reg.GetProducer(made), guids[1]) << "after a scan";
+    });
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        for (int i = 0; i < 3; ++i)
+            EXPECT_EQ(reg.GetAssetGUID(root / names[i]), guids[i]) << names[i];
+    });
+}
+
+// A start skips a file that did not change, so its row still has the GUID that the file had before its last rename.
+TEST(AssetDbDerivedRedirect, AFileRenamedInTwoSessionsKeepsItsSettings)
+{
+    namespace fs = std::filesystem;
+    for (const bool haveEachOthersNames : {false, true})
+    {
+        SCOPED_TRACE(haveEachOthersNames ? "the two files have the names of each other" : "one file has a new name");
+        const TestUtils::ScopedTempDir temp(TestUtils::MakeUniqueTempDirectory("ge_two_sessions"));
+        const fs::path root = temp.Path() / "Assets";
+        const fs::path renamed = root / (haveEachOthersNames ? "b.txt" : "x.txt");
+        const fs::path other = root / (haveEachOthersNames ? "a.txt" : "b.txt");
+        WriteTextFile(root / "a.txt", "the first file");
+        WriteTextFile(root / "b.txt", "the other file");
+        WriteTextFile(root / "made.txt", "made by the first file");
+        PrimeDerivedMount(root);
+        const auto expectSettings = [&](const AssetRegistry& reg, const fs::path& first)
+        {
+            std::string ofFirst, ofOther;
+            EXPECT_TRUE(reg.TryGetMetaValue(first, "setting", ofFirst) && ofFirst == "of the first file") << ofFirst;
+            EXPECT_TRUE(reg.TryGetMetaValue(other, "setting", ofOther) && ofOther == "of the other file") << ofOther;
+        };
+        RunDerivedSession(root, [&](AssetRegistry& reg) {
+            ASSERT_TRUE(reg.SetMetaValue(root / "a.txt", "setting", "of the first file"));
+            ASSERT_TRUE(reg.SetMetaValue(root / "b.txt", "setting", "of the other file"));
+            ASSERT_TRUE(reg.RegisterProvenance(reg.GetAssetGUID(root / "made.txt"), reg.GetAssetGUID(root / "a.txt"),
+                                               "Test"));
+            MoveAssetFile(reg, root / "a.txt", root / "x.txt");
+            if (haveEachOthersNames)
+            {
+                MoveAssetFile(reg, root / "b.txt", root / "a.txt");
+                MoveAssetFile(reg, root / "x.txt", root / "b.txt");
+            }
+        });
+        GUID inScene;
+        RunDerivedSession(root, [&](AssetRegistry& reg) {
+            expectSettings(reg, renamed);
+            inScene = reg.GetAssetGUID(renamed);
+            MoveAssetFile(reg, renamed, root / "c.txt");
+            expectSettings(reg, root / "c.txt");
+            EXPECT_EQ(reg.GetProducer(reg.GetAssetGUID(root / "made.txt")), reg.GetAssetGUID(root / "c.txt"));
+        });
+        // The row of the file knows the file, so a rename in a closed project is found too.
+        fs::rename(root / "c.txt", root / "d.txt");
+        for (const char* start : {"the next start", "the start after it"})
+        {
+            SCOPED_TRACE(start);
+            RunDerivedSession(root, [&](AssetRegistry& reg) {
+                expectSettings(reg, root / "d.txt");
+                ExpectGuidFindsFile(reg, inScene, "d.txt");
+            });
+        }
+    }
+}
+
+// A scene that is saved between two renames of a file holds the GUID of the name in the middle. A new file can take the
+// first name, and with it the GUID that the renamed file has until the editor closes. A part of the file follows it.
+TEST(AssetDbDerivedRedirect, AFileMovedTwiceIsFoundByTheGuidOfItsMiddleName)
+{
+    namespace fs = std::filesystem;
+    const String part = "animation:0";
+    for (const bool hasNewFile : {false, true})
+    {
+        SCOPED_TRACE(hasNewFile ? "a new file has the first name" : "no file has the first name");
+        const TestUtils::ScopedTempDir temp(TestUtils::MakeUniqueTempDirectory("ge_middle_name"));
+        const fs::path root = temp.Path() / "Assets";
+        WriteTextFile(root / "x.txt", "x");
+        GUID middle;
+        const auto expectFound = [&](const AssetRegistry& reg, const char* fileName)
+        {
+            ExpectGuidFindsFile(reg, middle, fileName);
+            EXPECT_EQ(reg.ResolveGuid(GUID::Derive(middle, part)), GUID::Derive(reg.ResolveGuid(middle), part));
+        };
+        RunDerivedSession(root, [&](AssetRegistry& reg) {
+            const GUID first = reg.GetAssetGUID(root / "x.txt");
+            ASSERT_TRUE(reg.RegisterSubassetDeriveKeys(root / "x.txt", {part}));
+            MoveAssetFile(reg, root / "x.txt", root / "y.txt");
+            middle = reg.ResolveGuid(first);
+            ASSERT_NE(middle, first);
+            MoveAssetFile(reg, root / "y.txt", root / "z.txt");
+            expectFound(reg, "z.txt");
+            MoveAssetFile(reg, root / "z.txt", root / "y.txt");
+            expectFound(reg, "y.txt");
+            MoveAssetFile(reg, root / "y.txt", root / "x.txt");
+            expectFound(reg, "x.txt");
+            MoveAssetFile(reg, root / "x.txt", root / "z.txt");
+            if (hasNewFile)
+            {
+                WriteTextFile(root / "x.txt", "a new x");
+                ASSERT_TRUE(reg.RegisterAsset(root / "x.txt"));
+                expectFound(reg, "z.txt");
+            }
+        });
+        for (const char* start : {"the next start", "the start after it"})
+        {
+            SCOPED_TRACE(start);
+            RunDerivedSession(root, [&](AssetRegistry& reg) { expectFound(reg, "z.txt"); });
+        }
+    }
 }

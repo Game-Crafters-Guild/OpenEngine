@@ -3,16 +3,24 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <span>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 #include "Types/FlatMap.h"
+#include "Types/FlatSet.h"
 #include "Types/ScopedSubscription.h"
+#include "Types/Types.h"
 #include "AssetCore/GUID.h"
 #include "SceneBvh/ThreadedBvhPool.h"
+#include "Engine/Rendering/DDGISkinnedGeometry.h"
+#include "Engine/Rendering/DDGITraceFrame.h"
 #include "Engine/Rendering/MeshGPURegistry.h"
 #include "Mathematics/Geometry.h"
 #include "Mathematics/Matrix4x4.h"
+#include "Mathematics/Vector3.h"
+#include "Mathematics/Vector3Int.h"
 #include "Rendering/Core/Handle.h"
 #include "SceneBvh/TlasPacker.h"
 #include "SceneBvh/UberMaterial.h"
@@ -27,6 +35,8 @@ namespace Rendering
 class GPUScene;
 struct GPUInstance;
 class IDevice;
+struct ShaderMeta;
+struct TlasInstanceData;
 namespace RenderGraph
 {
 class RGFrame;
@@ -39,12 +49,112 @@ namespace GameEngine::Engine::Renderer
 {
 class MaterialSystem;
 class DDGIMaterialMapAtlas;
+class SceneAccelerationStructureService;
+struct ExtractedLight;
+
+/// Reflected compute pipeline state cached by DDGI and GI reference features.
+struct DDGIComputeKernel
+{
+    DDGIComputeKernel();
+    ~DDGIComputeKernel();
+    DDGIComputeKernel(DDGIComputeKernel&&) noexcept;
+    DDGIComputeKernel& operator=(DDGIComputeKernel&&) noexcept;
+    DDGIComputeKernel(const DDGIComputeKernel&) = delete;
+    DDGIComputeKernel& operator=(const DDGIComputeKernel&) = delete;
+
+    Rendering::ComputePipelineId PipelineId{};
+    std::unique_ptr<Rendering::ShaderMeta> Meta;
+    Rendering::DescriptorSetLayoutDesc Set0Layout{};
+    bool LoadAttempted = false;
+};
+
+/// Loads a compute shader package once and interns its pipeline and set-0 layout on `device`.
+bool LoadDDGIComputeKernel(Rendering::IDevice* device, const char* shaderPkgPath,
+                           DDGIComputeKernel& out, const char* debugName);
+
+/// Maximum analytic lights packed into a DDGI / GI reference DDGILightBuffer.
+inline constexpr uint32_t kDDGIMaxPackedLights = 256u;
+
+/// std430 packed light record matching Includes/light_packed_fields.glsl (144 bytes).
+struct DDGIPackedLightGpu
+{
+    uint32_t Type = 0u;
+    uint32_t CastsShadows = 0u;
+    uint32_t AreaShape = 0u;
+    uint32_t CastsLight = 1u;
+    Mathematics::Vector3 PositionWS{0.0f, 0.0f, 0.0f};
+    float Range = 0.0f;
+    Mathematics::Vector3 DirectionWS{0.0f, 0.0f, 0.0f};
+    float Intensity = 0.0f;
+    Mathematics::Vector3 Color{0.0f, 0.0f, 0.0f};
+    float AreaWidth = 1.0f;
+    float AreaHeight = 1.0f;
+    float AreaRadius = 0.5f;
+    float Decay = 2.0f;
+    float SpotCosInner = 1.0f;
+    float SpotCosOuter = 1.0f;
+    float FogContribution = 1.0f;
+    float FogDensityBoost = 0.0f;
+    float FogOriginFade = 0.2f;
+    Mathematics::Vector3 AreaRightWS{1.0f, 0.0f, 0.0f};
+    float FogAnisotropy = 0.25f;
+    Mathematics::Vector3 AreaUpWS{0.0f, 1.0f, 0.0f};
+    float FalloffMode = 0.0f;
+    int32_t ShadowSlot = -1;
+    int32_t ShadowSlotReserved[3] = {-1, -1, -1};
+};
+static_assert(sizeof(DDGIPackedLightGpu) == 144u,
+              "DDGIPackedLightGpu must match Includes/light_packed_fields.glsl");
+
+/// Packs one world-space extracted light into the DDGILightBuffer record layout.
+DDGIPackedLightGpu PackDDGIExtractedLight(const ExtractedLight& in);
+
+/// Packs analytic world lights (Directional, Point, Spot, Area) into DDGILightBuffer bytes,
+/// excluding DDGI sphere proxies (type 3) and volume lights (type 5).
+void PackDDGIAnalyticLights(std::span<const ExtractedLight> lights, std::vector<uint8_t>& outBytes,
+                            uint32_t& outLightCount);
+
+/// Builds the hardware-ray-query TLAS instance rows for all static and skinned instances
+/// admitted by DDGITracesInstance whose BLAS is ready.
+void BuildDDGITlasInstanceRows(std::span<const Rendering::GPUInstance> instances,
+                               const SceneAccelerationStructureService& sceneAS,
+                               std::span<const DDGISkinnedGeometry::SkinnedTlasRow> skinnedRows,
+                               std::vector<Rendering::TlasInstanceData>& outRows);
 
 /// Whether the DDGI lanes trace `instance`. A shadows-only instance
 /// (Rendering::kInstanceFlagShadowsOnly) is a shadow proxy for geometry another
 /// renderer draws, and that geometry already bounces and occludes indirect light:
 /// tracing the proxy as well would count it twice.
 bool DDGITracesInstance(const Rendering::GPUInstance& instance);
+
+/// 6-bit GI TLAS visibility masks mirrored in Includes/ddgi_hit_shade.glsl (new classes take spare bit 6 or 7).
+inline constexpr uint32_t kGITraceMaskStatic  = 1u << 0;  // 0x01
+inline constexpr uint32_t kGITraceMaskMover   = 1u << 1;  // 0x02
+inline constexpr uint32_t kGITraceMaskSkinned = 1u << 2;  // 0x04
+inline constexpr uint32_t kGITraceMaskGlass   = 1u << 3;  // 0x08 (kInstanceFlagTransmissive)
+inline constexpr uint32_t kGITraceMaskFoliage = 1u << 4;  // 0x10 (MaterialAlphaMode::Mask)
+inline constexpr uint32_t kGITraceMaskTerrain = 1u << 5;  // 0x20 (terrain trace-scene tiles)
+
+/// High-byte customIndex tag for terrain BLAS tiles; bits 8..15 hold ring index and bits 0..7 hold slot index.
+inline constexpr uint32_t kGITerrainCustomIndexTag = 0x00FF0000u;
+
+/// True when a TLAS hit customIndex encodes a terrain BLAS tile rather than a GPUScene instance slot.
+inline constexpr bool IsGITerrainCustomIndex(uint32_t customIndex) noexcept
+{
+    return (customIndex & kGITerrainCustomIndexTag) == kGITerrainCustomIndexTag;
+}
+
+// Composite ray-query cull masks: emitter-proxy shadow rays read kGIRayMaskOpaqueShadow (skips glass),
+// and gi_cache_shade.comp bounce rays use the gather mask (0x3F). Probe and classify rays trace 0xFFu;
+// kGIRayMaskProbe currently has no production reader.
+inline constexpr uint32_t kGIRayMaskProbe =
+    kGITraceMaskStatic | kGITraceMaskGlass | kGITraceMaskFoliage | kGITraceMaskTerrain;  // 0x39
+inline constexpr uint32_t kGIRayMaskGather = 0x3Fu;
+inline constexpr uint32_t kGIRayMaskOpaqueShadow =
+    kGITraceMaskStatic | kGITraceMaskMover | kGITraceMaskSkinned | kGITraceMaskFoliage | kGITraceMaskTerrain;  // 0x37
+
+/// Classifies a traced `instance` into its 6-bit GI TLAS mask: glass > skinned > foliage > mover > static.
+uint32_t ClassifyGITraceMask(const Rendering::GPUInstance& instance, bool isMover, bool isFoliage);
 
 /// The mesh index whose plan slot an instance of `meshIndex` traces: a derived mesh row
 /// (MeshGPURegistry::AcquireDerivedRow) draws its source's geometry, so it takes its source's index from
@@ -60,12 +170,8 @@ uint32_t DDGIPlanMeshIndex(const FlatMap<uint32_t, uint32_t>& sourceByDerivedInd
 // a plain compute shader can walk with no ray-query, no buffer_reference and
 // no int64 support.
 //
-// The two lanes deliberately share the hardware lane's instance filter (see
-// DDGIProbeFeature::DeclareProbePasses) so a scene traces the same geometry
-// whichever lane is active: skinned instances are excluded (their vertices
-// move after upload and nothing refits them), and so are camera-relative
-// sector-tagged instances (neither lane rebases them yet), and shadows-only
-// instances (DDGITracesInstance).
+// Both lanes trace the instances that DDGITracesInstance keeps, skinned ones included (each lane
+// re-poses them every tick), with the instance's sector composed into its world matrix.
 //
 // PER-INSTANCE MATERIALS. One BLAS per mesh, shared by every instance of it;
 // the material a hit shades with rides on the INSTANCE record (TlasPacker.h
@@ -131,11 +237,8 @@ class DDGISceneService
     // stays behind the occluder for as long as it keeps moving — the very case
     // the cheap path exists to serve.
     //
-    // Material-value edits are also ungated. Call DeclareMaterialUploads after
-    // Tick, including held-solve frames, to submit any pending record patches.
-    // Returns true when a scene update was prepared; rebuilds/re-packs can
-    // replace buffer handles, while material patches preserve them. Render-thread only.
-    bool Tick(float deltaTimeSeconds);
+    /// Advances the software trace scene for `frameSector`; returns true when buffers or material patches updated.
+    bool Tick(float deltaTimeSeconds, const Mathematics::Vector3Int& frameSector = {});
 
     // Submit material-value patches through the frame's upload ring and an
     // ordered GPU copy, never by overwriting an in-flight buffer on the CPU.
@@ -192,22 +295,27 @@ class DDGISceneService
     };
     const SceneBuffers& GetSceneBuffers() const { return m_Buffers; }
 
+    /// Total live device bytes owned by the software BVH/TLAS buffers (0 when empty or released).
+    uint64_t GetSoftwareSceneMemoryBytes() const
+    {
+        return m_Buffers.PackedSceneBytes + m_Buffers.NodesBytes + m_Buffers.TriangleIndicesBytes +
+               m_Buffers.TriangleMaterialsBytes + m_Buffers.VertexDataBytes;
+    }
+
     // Instances that survived the filter AND resolved to real geometry in the
     // most recent rebuild. Zero with valid-looking buffers means every
     // candidate mesh was still streaming in.
     uint32_t GetParticipatingInstanceCount() const { return m_ParticipatingInstanceCount; }
 
   private:
+    friend struct DDGISceneServiceTestAccess;
     // One mesh the participating instances reference, resolved down to its CPU
-    // geometry. The shared_ptrs are what keeps `Geometry` alive across the
-    // rebuild: a ModelAsset's meshes live in the asset, and a generated mesh
-    // lives in the registry entry's cpuMesh.
+    // geometry. Weak: the plan must not keep a model in memory, and the service
+    // is not ticked while no volume is enabled. A rebuild locks it.
     struct ResolvedMesh
     {
         uint32_t GpuMeshIndex = 0;
-        const GameEngine::Mesh* Geometry = nullptr;
-        std::shared_ptr<GameEngine::Asset> AssetOwner;
-        std::shared_ptr<const GameEngine::Mesh> CpuMeshOwner;
+        std::weak_ptr<const GameEngine::Mesh> Geometry;
         // Material slot this mesh's pooled BLAS stamps onto its triangles: the
         // first participant's. Only reached by an instance that declares no
         // material of its own, which this service never emits — it is the
@@ -230,6 +338,9 @@ class DDGISceneService
         // as a DDGI sphere-proxy light, so the software lane must exclude it
         // from per-hit emissive exactly as the hardware lane does.
         bool GIEmitter = false;
+        // Mirrors GPUInstance flag bit 12: the material draws both faces, so the
+        // software classify reads its back faces as the hardware lane does.
+        bool DoubleSided = false;
     };
 
     // Structure covers geometry, table layout, bindings and slot assignments.
@@ -242,14 +353,18 @@ class DDGISceneService
         uint64_t Full      = 0;
     };
 
-    // Rebuilds m_PlanMeshes/m_PlanParticipants from the live scene and returns
-    // its hashes. Anything that can change the built result is in Full, so a
-    // mesh that finishes streaming in later moves it and re-arms the gate.
-    PlanHashes SweepScene();
+    // Rebuilds m_PlanMeshes/m_PlanParticipants relative to `frameSector` and returns its hashes.
+    PlanHashes SweepScene(const Mathematics::Vector3Int& frameSector);
+
+    // Logs a Warning the first time `gpuMeshIndex` fails to resolve to traceable geometry, with its registry key
+    // and `failure`; later failures of the same row stay silent for the life of the service.
+    void WarnUntracedRowOnce(uint32_t gpuMeshIndex, const GUID& keyGuid, uint32_t keySubmesh,
+                             std::string_view failure);
 
     // Builds every plan mesh's BVH, pools them, packs the TLAS and uploads
-    // everything.
-    void RebuildFromPlan();
+    // everything. Returns false, and changes nothing, when a mesh of the plan
+    // has left memory since the sweep.
+    bool RebuildFromPlan();
 
     // The transform-only path: re-packs the TLAS and instance records against
     // the BLAS pool the last full rebuild produced and re-uploads only the
@@ -299,7 +414,8 @@ class DDGISceneService
     uint64_t m_BuiltTransforms = 0;
     float m_IdleTimerMs       = 0.0f;
 
-    // Sweep output, retained between the observation and the gate firing.
+    // Sweep output, retained between the observation and the gate firing. Its
+    // meshes are weak, so a mesh can leave memory before the gate fires.
     std::vector<ResolvedMesh> m_PlanMeshes;
     std::vector<SkinnedRefitRange> m_SkinnedRefitRanges;  // rebuilt with the plan
     std::vector<Participant> m_PlanParticipants;
@@ -311,11 +427,13 @@ class DDGISceneService
     // Rebuilt every sweep: gpuMeshIndex -> index into m_PlanMeshes, or a
     // not-resolvable marker so the second instance of a mesh that is still
     // streaming in does not repeat the asset lookup.
-    std::unordered_map<uint32_t, uint32_t> m_PlanMeshSlotByGpuIndex;
+    FastHashMap<uint32_t, uint32_t> m_PlanMeshSlotByGpuIndex;
     // Content hash of a baked uber material -> its slot in m_PlanMaterials.
     // Multi-mapped: a bucket is scanned with an exact byte compare, so a hash
     // collision costs a comparison rather than two materials merging.
     std::unordered_multimap<uint64_t, uint32_t> m_PlanMaterialSlotByHash;
+    // Mesh rows whose resolve failure WarnUntracedRowOnce has reported.
+    FlatSet<uint32_t> m_WarnedUntracedRows;
 
     // What the last full rebuild left behind for the transform-only path to
     // re-pack against: where each plan mesh's BLAS sits in the (unchanged)
@@ -327,6 +445,7 @@ class DDGISceneService
     std::vector<Mathematics::AABB> m_BuiltLocalBounds;
 
     SceneBuffers m_Buffers{};
+    DDGITraceFrame m_TraceFrame{};
     uint32_t m_ParticipatingInstanceCount = 0;
 
     // A rebuild replaces every buffer while a previously submitted trace

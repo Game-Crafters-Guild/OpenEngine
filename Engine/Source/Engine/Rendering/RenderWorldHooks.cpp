@@ -3,6 +3,8 @@
 #include "Animation/AnimationEventCollectorStore.h"
 #include "Animation/AnimationGraph/AnimationGraphStore.h"
 #include "Components/Animation/Animator.h"
+#include "Components/Animation/AnimatorRef.h"
+#include "Components/Animation/HumanoidRetargeterComponent.h"
 #include "Components/Animation/SkeletonRef.h"
 #include "Components/Rendering/MeshGPUData.h"
 #include "Core/Engine.h"
@@ -10,6 +12,8 @@
 #include "ECS/Entity.h"
 #include "ECS/World.h"
 #include "ECSModules/Rendering/SkeletonStore.h"
+#include "Engine/Rendering/Playback/Playback.h"
+#include "Engine/Rendering/Playback/WorldPlayback.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Rendering/Core/GPUScene.h"
 #include "Logger/Logger.h"
@@ -107,11 +111,32 @@ void ReleaseAnimatorRuntime(Components::Animator& animator)
     animator.pendingGraphParamCount = 0;
 }
 
+namespace
+{
+// The playback of a part belongs to the world that the component leaves: a copy of its bytes in another world holds
+// a part of its own.
+void ReleasePartPlayback(const ECS::World& world, ECS::EntityHandle entity, Components::AnimatorRef&)
+{
+    WorldPlayback::ReleasePartInWorld(world.GetWorldId(), entity);
+}
+
+// A part that an AnimatorRef drives stays when only its retargeter leaves: AnimationSystem plays it on from its times.
+void ReleaseRetargeterPlayback(const ECS::World& world, ECS::EntityHandle entity,
+                               Components::HumanoidRetargeterComponent&)
+{
+    WorldPlayback::ReleaseRetargeterPartInWorld(world.GetWorldId(), entity);
+}
+} // namespace
+
 void RegisterRenderWorldHooks(ECS::World& world)
 {
     world.RegisterOnRemove<Components::MeshGPUData>(&ReleaseMeshGpuInstance);
     world.RegisterOnRemove<Components::SkeletonRef>(&ReleaseSkeletonRuntime);
     world.RegisterOnRemove<Components::Animator>(&ReleaseAnimatorRuntime);
+    world.RegisterOnRemove<Components::AnimatorRef>(&ReleasePartPlayback);
+    world.RegisterOnRemove<Components::HumanoidRetargeterComponent>(&ReleaseRetargeterPlayback);
+    world.RegisterOnCapture<Components::AnimatorRef>(&Playback::CaptureTimes);
+    world.RegisterOnCapture<Components::HumanoidRetargeterComponent>(&Playback::CaptureTimes);
     world.RegisterOnSet<Components::Animator>(&ClampAnimatorPlaybackInputs);
 }
 

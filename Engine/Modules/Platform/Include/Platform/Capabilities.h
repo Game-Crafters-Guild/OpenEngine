@@ -23,13 +23,32 @@ bool SupportsDynamicNativeModules();
 bool SupportsMultipleWindows();
 
 /**
- * @brief Worker-thread budget for the engine JobSystem.
- * The processors this process may run on (JobSystem::AvailableProcessors)
- * on desktop; on threaded wasm a smaller budget matched
- * to the pre-spawned pthread pool; 0 on single-threaded wasm, where the
- * JobSystem runs inline.
+ * @brief What a program uses its engine JobSystem for.
  */
-std::uint32_t RecommendedWorkerCount();
+enum class WorkerPoolUse : std::uint8_t
+{
+    Editor,   ///< Imports, bakes and compiles beside the frame.
+    Runtime,  ///< The frame and the loads of a game, or the work of a tool.
+    Headless, ///< A run without a render device: a dedicated server or a simulation.
+};
+
+/**
+ * @brief Worker-thread budget for the engine JobSystem.
+ * WorkerCountFor over the processors and the fast cores of this process
+ * (JobSystem::AvailableProcessors, JobSystem::ProcessorCores) on desktop; on
+ * threaded wasm a smaller budget matched to the pre-spawned pthread pool; 0 on
+ * single-threaded wasm, where the JobSystem runs inline.
+ */
+std::uint32_t RecommendedWorkerCount(WorkerPoolUse use);
+
+/**
+ * @brief The desktop rule. The editor gets one worker for each processor. A
+ * runtime gets the same up to eight processors, and above that one for each
+ * fast core, with four processors left to the main, audio and driver threads,
+ * and never fewer than eight. A headless run builds no pipelines and gets one
+ * worker for each processor, at most eight.
+ */
+std::uint32_t WorkerCountFor(WorkerPoolUse use, std::uint32_t processors, std::uint32_t fastCores);
 
 /**
  * @brief The most blocking threads the engine JobSystem creates for its job
@@ -43,13 +62,6 @@ std::uint32_t RecommendedWorkerCount();
 std::uint32_t BlockingThreadBudget();
 
 /**
- * @brief Whether libraries may create worker pools in addition to the engine's
- * reserved threads. False when a fixed host pool has no spare thread budget;
- * libraries use their synchronous mode or the engine JobSystem there.
- */
-bool SupportsAuxiliaryThreadPools();
-
-/**
  * @brief Whether a socket can listen for inbound connections. False on wasm,
  * whose BSD socket layer tunnels through a WebSocket relay and can only dial
  * out; a listener there binds, never accepts, and parks its thread forever.
@@ -57,10 +69,11 @@ bool SupportsAuxiliaryThreadPools();
 bool SupportsInboundSockets();
 
 /**
- * @brief Whether a directory tree can be walked synchronously from the UI
- * thread. False on wasm: the project tree lives in OPFS behind WASMFS's proxy,
- * and a walk from the frame thread blocks the thread that services that proxy —
- * a deadlock, not slowness. Callers skip or defer the walk when this is false.
+ * @brief Whether the UI thread may walk a folder tree in a frame. False on
+ * wasm: each entry of the project's storage costs a blocking round trip to the
+ * storage's worker, and the thread also waits for each folder that another
+ * thread uses. Callers skip or defer the walk when this is false. The start may
+ * walk before the first frame, while no other thread uses the storage.
  */
 bool SupportsSynchronousDirectoryWalk();
 
@@ -92,9 +105,7 @@ bool SupportsExternalFileChanges();
 /**
  * @brief Whether the project tree lives in storage the OS file dialogs cannot
  * address. True on wasm: a folder picked by the browser is imported into the
- * origin's storage rather than opened in place, so a "choose a folder" flow
- * that expects to name a location inside the project must browse the project
- * tree itself instead.
+ * origin's storage rather than opened in place.
  */
 bool ProjectStorageIsSandboxed();
 

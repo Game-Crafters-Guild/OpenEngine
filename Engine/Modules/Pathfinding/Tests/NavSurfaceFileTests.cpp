@@ -189,7 +189,8 @@ TEST(NavSurfaceFileTests, AnotherFormatVersionIsRefused)
     NavSurfaceData read;
     std::string error;
     EXPECT_FALSE(ReadNavSurface(bytes, read, error));
-    EXPECT_EQ(error, "the file is format version 3 and this engine reads version 2: bake the surface again");
+    EXPECT_EQ(error, "the file is format version " + std::to_string(otherVersion) + " and this engine reads version " +
+                         std::to_string(kNavSurfaceFormatVersion) + ": bake the surface again");
     EXPECT_TRUE(read.Profiles.empty());
 }
 

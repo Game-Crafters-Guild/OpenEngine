@@ -17,6 +17,7 @@ namespace GameEngine::Editor
 enum class NativeScriptState : std::uint8_t
 {
     None,     ///< No native build or load has reported yet.
+    Waiting,  ///< The modules of the opened project start when a build from before its open ends.
     Building, ///< A native module build is running.
     Loaded,   ///< The native modules built and loaded.
     Failed,   ///< The last native build failed; the last good build stays loaded.

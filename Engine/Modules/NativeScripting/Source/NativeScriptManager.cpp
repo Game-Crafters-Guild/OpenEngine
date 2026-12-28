@@ -8,23 +8,31 @@
 #include "Memory/FrameJoinedScope.h"
 #include "NativeScripting/BuildCacheRecord.h"
 #include "NativeScripting/CMakeInvoker.h"
+#include "FileSystem/FileSystem.h"              // CopyFileContents
 #include "FileSystem/ScopedFileLock.h"
 #include "NativeScripting/EngineBuildIdentity.h"
+#include "NativeScripting/ModuleMark.h"
 #include "NativeScripting/NativeScriptingABI.h"
 #include "NativeScripting/NativeSourceTree.h"
 #include "NativeSourceTree.h" // NativeSourceTree, the extension lists
 #include "IdeWorkspaceFiles.h" // private: the IDE presets
+#include "ModuleStartFailure.h"
 #include "NativeScripting/PrebuiltModuleBinaries.h"
-#include "NativeScripting/ToolchainFingerprint.h"
+#include "NativeScripting/SdkManifest.h" // ReadSdkInterface
 #include "NativeScripting/UserModuleHandle.h"
 #include "NativeScripting/UserProjectGenerator.h"
 #include "NativeScripting/UserSystemRegistry.h" // ClearUserSystems on reload
+#include "Platform/Process.h"                   // GetCurrentProcessId
+#include "Platform/Shell.h"                     // IsProcessRunning
 #include "PluginAPI/EnginePlugin.h"             // registration hold + abort purge (C12)
+#include "Types/ParseNumber.h"
 #include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <algorithm>
+#include <cassert>
 #include <iterator>
+#include <limits>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
@@ -34,6 +42,7 @@
 #include <system_error>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 
 namespace GameEngine
 {
@@ -71,21 +80,111 @@ bool RemoveModuleBuild(const std::filesystem::path& entry, const std::string& mo
     return std::filesystem::remove_all(entry, removeEc) > 0 && !removeEc;
 }
 
-// Surfaces silent scan misses of a build that ran the component scan: an empty result, a
-// conservatively-skipped struct, or a macro-free component stranded in a .cpp all build green but
-// register nothing. A build that did not scan (no source changed) has no counts and logs nothing.
+// True when `build` is a build of the module that `config` describes: its folder is in the active folder of `config`, or
+// in the folder of the binaries that the package ships.
+bool IsBuildOf(const NativeBuildConfig& config, const std::filesystem::path& build)
+{
+    const std::filesystem::path builds = build.parent_path().parent_path();
+    std::error_code ec;
+    return std::filesystem::equivalent(builds, EffectiveActiveDir(config), ec) ||
+           (!config.PrebuiltDir.empty() && std::filesystem::equivalent(builds, config.PrebuiltDir, ec));
+}
+
+// The file name, without the extension, of the image copy number `number` of the process `processId`. It is short,
+// because the Windows loader takes a path of at most 260 characters.
+std::string ImageCopyName(std::uint64_t processId, std::uint64_t number)
+{
+    return std::to_string(processId) + "-" + std::to_string(number);
+}
+
+// Copies the module image `image` beside itself and returns the copy; empty when the copy fails. The copy has the module
+// extension, by which RemoveModuleBuild finds the images of a build. Main thread.
+std::filesystem::path CopyModuleImage(const std::filesystem::path& image)
+{
+    // One count for the process, because a copy can stay mapped after the manager that loaded it ended.
+    static std::uint64_t s_CopyCount = 0;
+    std::filesystem::path copy;
+    std::error_code ec;
+    do
+    {
+        copy = image.parent_path() / ImageCopyName(Platform::GetCurrentProcessId(), ++s_CopyCount);
+        copy += image.extension();
+    } while (std::filesystem::exists(copy, ec)); // an ended process that had the id of this one can leave a copy
+    return FileSystem::CopyFileContents(image, copy) ? copy : std::filesystem::path{};
+}
+
+// The process that made `file`, when `file` is an image copy: a regular file (no link) with the extension of a module
+// image and exactly a name of ImageCopyName.
+std::optional<int> ProcessOfImageCopy(const std::filesystem::path& file, const std::filesystem::path& imageExtension)
+{
+    std::error_code ec;
+    if (file.extension() != imageExtension ||
+        std::filesystem::symlink_status(file, ec).type() != std::filesystem::file_type::regular)
+        return std::nullopt;
+    const std::string name = PathToUtf8(file.stem());
+    const std::size_t dash = name.find('-');
+    if (dash == std::string::npos)
+        return std::nullopt;
+    const std::optional<std::uint64_t> processId = ParseUnsigned(std::string_view(name).substr(0, dash));
+    const std::optional<std::uint64_t> number = ParseUnsigned(std::string_view(name).substr(dash + 1));
+    constexpr std::uint64_t kLastProcessId = std::numeric_limits<int>::max();
+    if (!processId || !number || *processId == 0 || *processId > kLastProcessId ||
+        name != ImageCopyName(*processId, *number))
+        return std::nullopt;
+    return static_cast<int>(*processId);
+}
+
+// Deletes the image copies of ended processes in the folder `build`, which holds an image of the module `moduleId`.
+void RemoveCopiesOfEndedProcesses(const std::filesystem::path& build, const std::string& moduleId)
+{
+    const std::filesystem::path imageExtension = std::filesystem::path(PrebuiltModuleFileName(moduleId)).extension();
+    std::vector<std::filesystem::path> copies;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(build, ec), end; !ec && it != end; it.increment(ec))
+    {
+        const std::optional<int> processId = ProcessOfImageCopy(it->path(), imageExtension);
+        if (processId && !Platform::IsProcessRunning(*processId))
+            copies.push_back(it->path());
+    }
+    int removed = 0;
+    for (const std::filesystem::path& copy : copies)
+    {
+        std::error_code removeEc;
+        if (std::filesystem::remove(copy, removeEc))
+            ++removed;
+        else if (removeEc)
+            Logger::Log::Warning("[NativeScripting] cannot delete '{}', a copy of a module image whose process ended: "
+                                 "{}. Close the program that uses the file, or make sure that its folder is writable. "
+                                 "The next load tries again.",
+                                 PathToUtf8(copy), removeEc.message());
+    }
+    if (removed > 0)
+        Logger::Log::Info("[NativeScripting] deleted {} image copies of ended processes from {}", removed,
+                          PathToUtf8(build));
+}
+
+// The most lines of one kind (errors, scan warnings) that one build writes to the log.
+constexpr std::size_t kMaxBuildLogLines = 40;
+
+// Logs each mistake that the scans of a build warned about: code that compiles and does nothing.
+void LogScanWarnings(const ComponentScanStats& stats)
+{
+    const std::size_t logged = std::min(stats.Warnings.size(), kMaxBuildLogLines);
+    for (std::size_t i = 0; i < logged; ++i)
+        Logger::Log::Warning("[NativeScripting] {}", stats.Warnings[i]);
+    if (stats.Warnings.size() > logged)
+        Logger::Log::Warning("[NativeScripting] … {} more scan warnings: fix the ones above, then build again",
+                             stats.Warnings.size() - logged);
+}
+
+// Surfaces what a build that ran the scans does without an error: a scan that finds no component, and a component that
+// Add Component does not offer. A build that did not scan (no source changed) has no counts, and logs nothing.
 void LogScanMisses(const ComponentScanStats& stats, const NativeBuildConfig& config)
 {
     if (stats.Reflected == 0)
         Logger::Log::Warning("[NativeScripting] component scan of {} found 0 components — "
                              "check that components inherit {} and are declared in a header",
                              PathToUtf8(config.SourceDir), config.DetectBase);
-    if (stats.Skipped > 0)
-        Logger::Log::Warning("[NativeScripting] component scan skipped {} struct(s) with "
-                             "non-POD/virtual/macro-hidden fields (see scan output)", stats.Skipped);
-    if (stats.SourceFileWarnings > 0)
-        Logger::Log::Warning("[NativeScripting] {} component(s) inheriting {} are in .cpp files and "
-                             "will NOT be registered — move them to a header", stats.SourceFileWarnings, config.DetectBase);
     if (stats.Elements > 0)
         Logger::Log::Info("[NativeScripting] {} component(s) are held in a field of another component, so Add "
                           "Component does not offer them; to add one on its own as well, register it with "
@@ -102,29 +201,38 @@ bool LogFail(NativeBuildResult& result, std::string msg)
     return false;
 }
 
-// True for a compiler or linker error line of a build's output: MSVC ("file(line,col): error C…" /
-// "error LNK"), clang/gcc ("file:line:col: error:"), and "fatal error".
-bool IsCompilerErrorLine(std::string_view line)
+// True for an error line of a build's output: the scanner ("error: file:line:"), MSVC ("file(line,col):
+// error C…" / "error LNK"), clang/gcc ("file:line:col: error:"), and "fatal error".
+bool IsBuildErrorLine(std::string_view line)
 {
-    return line.find(": error") != std::string_view::npos || line.find("error C") != std::string_view::npos ||
-           line.find("fatal error") != std::string_view::npos;
+    return TrimWhitespaceView(line).starts_with("error: ") || line.find(": error") != std::string_view::npos ||
+           line.find("error C") != std::string_view::npos || line.find("fatal error") != std::string_view::npos;
 }
 
-// Log each compiler or linker error line of the captured build output, so the build console shows
-// why the build failed (not just "exit 1"). Capped so a large build cannot flood the log.
-void LogCompilerErrors(const std::string& buildOutput, const std::filesystem::path& buildDir)
+// True for the note under the error about an abstract type that names a function without a definition: MSVC ("'void
+// Bomb::Detonate(int)': is abstract") and clang ("unimplemented pure virtual method 'Detonate' in 'Mine'"). GCC's note has
+// another text and gets no line. MSBuild prints the text of a note on a line of its own, without the word "note:".
+bool NamesAnAbstractFunction(std::string_view line)
 {
-    constexpr int kMaxErrorLines = 40;
+    return line.find("': is abstract") != std::string_view::npos ||
+           line.find("unimplemented pure virtual method") != std::string_view::npos;
+}
+
+// Log each scanner, compiler or linker error line of the captured build output, so the build console
+// shows why the build failed (not just "exit 1"). A note gets a line only when the error without it does not
+// say what to write. Capped, notes included, so a large build cannot flood the log.
+void LogBuildErrors(const std::string& buildOutput, const std::filesystem::path& buildDir)
+{
     std::istringstream stream(buildOutput);
     std::string line;
-    int logged = 0;
+    std::size_t logged = 0;
     while (std::getline(stream, line))
     {
         if (!line.empty() && line.back() == '\r')
             line.pop_back();
-        if (!IsCompilerErrorLine(line))
+        if (!IsBuildErrorLine(line) && !NamesAnAbstractFunction(line))
             continue;
-        if (logged >= kMaxErrorLines)
+        if (logged >= kMaxBuildLogLines)
         {
             Logger::Log::Error("[NativeScripting]   … more errors truncated; see the build output in {}",
                                PathToUtf8(buildDir));
@@ -150,7 +258,7 @@ std::string DescribeBuildBreak(const std::string& buildOutput)
         else if (line.find("too many errors emitted") != std::string_view::npos ||
                  line.find("error C1003") != std::string_view::npos)
             stoppedAtLimit = true;
-        else if (IsCompilerErrorLine(line))
+        else if (IsBuildErrorLine(line))
             ++errors;
     }
     if (errors == 0)
@@ -164,9 +272,7 @@ std::string DescribeBuildBreak(const std::string& buildOutput)
     return text;
 }
 
-// The first line of a build's output that reports a compiler or linker error ("file.cpp(296):
-// error C2059: ..." from MSVC, "file.cpp:296:5: error: ..." from clang and gcc), else the
-// result's one-line failure summary.
+// The first error line of a build's output (IsBuildErrorLine), else the result's one-line failure summary.
 std::string FirstErrorLine(const NativeBuildResult& result)
 {
     std::size_t start = 0;
@@ -176,12 +282,8 @@ std::string FirstErrorLine(const NativeBuildResult& result)
         if (end == std::string::npos)
             end = result.Output.size();
         const std::string_view line(result.Output.data() + start, end - start);
-        if (line.find(": error") != std::string_view::npos || line.find(": fatal error") != std::string_view::npos)
-        {
-            const std::size_t first = line.find_first_not_of(" \t");
-            const std::size_t last = line.find_last_not_of(" \t\r");
-            return std::string(line.substr(first, last - first + 1));
-        }
+        if (IsBuildErrorLine(line))
+            return std::string(TrimWhitespaceView(line));
         start = end + 1;
     }
     return result.Error;
@@ -271,7 +373,6 @@ struct ModuleOutcome
     std::filesystem::path ActiveDir;
     NativeBuildResult Result;
     std::string FullDigest;
-    std::string AbiDigest;
     bool IsPackageModule = false;
     std::size_t LoadOrder = 0;
     // The modules whose public headers this module can include (NativeBuildConfig::Dependencies).
@@ -367,6 +468,7 @@ bool NativeScriptManager::Initialize(JobSystem::WorkStealingThreadPool* jobSyste
         m_Initialized = true;
         m_ShutDown = false;
     }
+    m_CancelBuild.store(false, std::memory_order_relaxed); // set by an earlier Shutdown
     // Warm the fast-build toolchain (Ninja + cached MSVC env) so it is ready before the first
     // user build: a job with a JobSystem; without one, POSIX detects here and Windows does not.
     m_Toolchain.WarmAsync(jobSystem);
@@ -383,7 +485,7 @@ void NativeScriptManager::Shutdown()
     // build only while none is in flight, so m_BuildTask is the only job of the channel.
     m_CancelBuild.store(true, std::memory_order_relaxed);
     // Same lifetime rule for the toolchain warm job: Detect() uses m_Toolchain. JoinWarm cancels
-    // the probes, so it runs before the build wait: a build waits in WaitUntilReady until the
+    // the probes, so it runs before the build wait: a build waits in WaitForDetection until the
     // detection completes.
     m_Toolchain.JoinWarm();
     m_BuildTask.Wait();
@@ -416,14 +518,21 @@ void NativeScriptManager::WatchSources()
     m_WatchedTrees.clear();
 
     std::vector<std::filesystem::path> roots;
+    // The folder of each included file, watched without its subfolders and for every extension.
+    std::vector<std::filesystem::path> includedFileFolders;
     for (const NativeBuildConfig& config : ModuleConfigs())
     {
-        const std::vector<std::filesystem::path> treeRoots = m_WatchedTrees.emplace_back(config).Roots();
-        for (const std::filesystem::path& root : treeRoots)
+        const NativeSourceTree& tree = m_WatchedTrees.emplace_back(config);
+        for (const std::filesystem::path& root : tree.Roots())
             roots.push_back(root.lexically_normal());
+        for (const std::filesystem::path& file : tree.IncludedFiles())
+            includedFileFolders.push_back(file.parent_path().lexically_normal());
     }
-    std::sort(roots.begin(), roots.end());
-    roots.erase(std::unique(roots.begin(), roots.end()), roots.end());
+    for (std::vector<std::filesystem::path>* folders : {&roots, &includedFileFolders})
+    {
+        std::sort(folders->begin(), folders->end());
+        folders->erase(std::unique(folders->begin(), folders->end()), folders->end());
+    }
 
     // FilePattern takes std::unordered_set<std::string> at the FileWatchingService API boundary.
     std::unordered_set<std::string> extensions;
@@ -441,13 +550,48 @@ void NativeScriptManager::WatchSources()
                 PathToUtf8(root));
             continue;
         }
-        const FilePattern pattern(root, ".*", extensions, /*recursive*/ true);
-        m_WatchSubscriptions.push_back(MakeUnique<FileWatchSubscription>(
-            service.Subscribe(pattern, [this](const FileChangeEvent& e) { OnFileChanged(e); })));
+        SubscribeToChanges(FilePattern(root, ".*", extensions, /*recursive*/ true));
         Logger::Log::Info("[NativeScripting] watching native sources under {}", PathToUtf8(root));
     }
+    // A folder that is gone held files that are gone: the digest of the next pass sees that.
+    for (const std::filesystem::path& folder : includedFileFolders)
+    {
+        std::error_code ec;
+        if (!std::filesystem::is_directory(folder, ec))
+            continue;
+        SubscribeToChanges(FilePattern(folder, ".*", {}, /*recursive*/ false));
+    }
+    if (!includedFileFolders.empty())
+        Logger::Log::Info("[NativeScripting] watching {} folder(s) that hold files outside the module folders that "
+                          "the last builds read",
+                          includedFileFolders.size());
     if (!m_WatchSubscriptions.empty())
         service.StartWatching();
+}
+
+void NativeScriptManager::SubscribeToChanges(const FilePattern& pattern)
+{
+    m_WatchSubscriptions.push_back(MakeUnique<FileWatchSubscription>(FileWatchingService::GetInstance().Subscribe(
+        pattern, [this](const FileChangeEvent& event) { OnFileChanged(event); })));
+}
+
+void NativeScriptManager::RewatchWhenIncludedFilesChanged()
+{
+    if (m_WatchedTrees.empty())
+        return;
+    std::vector<std::filesystem::path> watched;
+    for (const NativeSourceTree& tree : m_WatchedTrees)
+        watched.insert(watched.end(), tree.IncludedFiles().begin(), tree.IncludedFiles().end());
+    std::vector<std::filesystem::path> listed;
+    for (const NativeBuildConfig& config : ModuleConfigs())
+    {
+        if (config.BuildDir.empty())
+            continue;
+        const std::vector<std::filesystem::path> files = ReadIncludedFileList(config.BuildDir);
+        listed.insert(listed.end(), files.begin(), files.end());
+    }
+    if (watched != listed)
+        WatchSources();
 }
 
 void NativeScriptManager::OnFileChanged(const FileChangeEvent& event)
@@ -482,6 +626,13 @@ void NativeScriptManager::Tick()
 
     if (m_IdeWorkspacePending && m_Toolchain.DetectionFinished())
         WriteIdeWorkspaceFiles();
+    if (m_IncludedFilesUnknown && m_Toolchain.DetectionFinished() &&
+        !m_HotReloadDeferred.load(std::memory_order_relaxed))
+    {
+        m_IncludedFilesUnknown = false;
+        if (m_Toolchain.NinjaReady())
+            RequestRebuild();
+    }
 
     // The editor-only modules a pass held back build as soon as its shipped modules are applied,
     // unless a rebuild is requested or a source change settles: that pass goes first (KickBuild
@@ -522,6 +673,9 @@ void NativeScriptManager::Tick()
         m_RebuildRequested.store(false, std::memory_order_relaxed);
         KickBuild();
     }
+
+    if (m_TickTask)
+        std::exchange(m_TickTask, nullptr)();
 }
 
 bool NativeScriptManager::IsModuleBuildPendingLocked() const
@@ -555,27 +709,43 @@ void NativeScriptManager::RecordModuleOutcomeLocked(const std::string& moduleId,
         m_FailedShippedModules.push_back(moduleId);
 }
 
-std::uint64_t NativeScriptManager::MappedGeneration(const std::string& moduleId) const
+const NativeScriptManager::LoadedModule* NativeScriptManager::MappedModule(const std::string& moduleId) const
 {
-    std::uint64_t generation = 0;
+    const LoadedModule* newest = nullptr;
     for (const LoadedModule& module : m_LoadedModules)
     {
-        if (module.ModuleId == moduleId)
-            generation = std::max(generation, module.Generation);
+        if (module.ModuleId == moduleId && (!newest || module.Generation > newest->Generation))
+            newest = &module;
     }
-    return generation;
+    return newest;
 }
 
-std::vector<NativeModuleDependency> NativeScriptManager::IncludedModulesOf(const std::string& moduleId) const
+std::filesystem::path NativeScriptManager::MappedBuild(const std::string& moduleId) const
+{
+    const LoadedModule* module = MappedModule(moduleId);
+    return module ? module->Path : std::filesystem::path{};
+}
+
+bool NativeScriptManager::IsLive(const NativeBuildConfig& config) const
+{
+    const LoadedModule* module = MappedModule(config.ModuleName);
+    return module && module->Generation == ModuleLoadGeneration(config.ModuleName) && IsBuildOf(config, module->Path);
+}
+
+const NativeBuildConfig* NativeScriptManager::ConfigOf(const std::string& moduleId) const
 {
     for (const NativeBuildConfig& config : m_PackageConfigs)
     {
         if (config.ModuleName == moduleId)
-            return IncludedDependencies(config);
+            return &config;
     }
-    if (m_HaveConfig && m_BuildConfig.ModuleName == moduleId)
-        return IncludedDependencies(m_BuildConfig);
-    return {};
+    return m_HaveConfig && m_BuildConfig.ModuleName == moduleId ? &m_BuildConfig : nullptr;
+}
+
+std::vector<NativeModuleDependency> NativeScriptManager::IncludedModulesOf(const std::string& moduleId) const
+{
+    const NativeBuildConfig* config = ConfigOf(moduleId);
+    return config ? IncludedDependencies(*config) : std::vector<NativeModuleDependency>{};
 }
 
 void NativeScriptManager::WarnOfModulesLeftOnOlderHeaders(const std::vector<std::string>& flushed,
@@ -609,15 +779,16 @@ void NativeScriptManager::RecordNotLoadedLocked(const std::string& moduleId, Nat
 
 void NativeScriptManager::WarnOfOlderHeaders(const std::string& moduleId, std::string* output) const
 {
-    const FlatMap<std::string, std::uint64_t>* atLoad = m_IncludedGenerations.Find(moduleId);
-    if (!atLoad || MappedGeneration(moduleId) == 0)
+    const LoadedModule* module = MappedModule(moduleId);
+    const NativeBuildConfig* config = ConfigOf(moduleId);
+    if (!module || module->HasLeft || !config || !IsBuildOf(*config, module->Path))
         return;
     std::vector<NativeModuleDependency> newer;
     for (const NativeModuleDependency& included : IncludedModulesOf(moduleId))
     {
         // No entry: the module did not include that module when it loaded, so it uses none of its headers.
-        const std::uint64_t* generation = atLoad->Find(included.ModuleName);
-        if (generation && MappedGeneration(included.ModuleName) > *generation)
+        const std::filesystem::path* build = module->IncludedBuilds.Find(included.ModuleName);
+        if (build && MappedBuild(included.ModuleName) != *build)
             newer.push_back(included);
     }
     if (newer.empty())
@@ -686,6 +857,21 @@ NativeScriptManager::ModuleBuildWaitResult NativeScriptManager::WaitForModuleBui
     return result;
 }
 
+bool NativeScriptManager::RunInTick(std::function<void()> task, const std::function<bool()>& isCancelled)
+{
+    std::unique_lock<std::mutex> lock(m_SettleMutex);
+    assert(m_TickThread != std::this_thread::get_id() && "the Tick that runs the task would never come");
+    m_TickTask = std::move(task);
+    ++m_SettleWaiters;
+    while (m_TickTask && !m_ShutDown && !isCancelled())
+        m_SettleCondition.wait_for(lock, kSettleCancelCheckPeriod);
+    const bool hasRun = !m_TickTask;
+    m_TickTask = nullptr;
+    --m_SettleWaiters;
+    m_SettleCondition.notify_all(); // Shutdown waits for the last waiter to leave
+    return hasRun;
+}
+
 void NativeScriptManager::ProcessSettledChange()
 {
     if (m_HotReloadDeferred.load(std::memory_order_relaxed))
@@ -747,14 +933,14 @@ bool NativeScriptManager::TriggerDeferredHotReloadIfPending()
             if (deferred.Result.Registered)
             {
                 RecordLoadedBuild(deferred.BuildDir, deferred.ActiveDir, deferred.ModuleId, deferred.FullDigest,
-                                  deferred.AbiDigest, deferred.Dll);
+                                  deferred.Dll);
                 if (m_OnAfterReload)
                     m_OnAfterReload();
-            }
-            if (deferred.Result.Registered)
                 loadedInFlush.push_back(deferred.ModuleId);
+            }
             else
             {
+                LoadLastBuildAgain(deferred.ModuleId);
                 notLoaded.push_back(NotLoadedModule{deferred.ModuleId, false});
                 RecordNotLoadedLocked(deferred.ModuleId, deferred.Result);
             }
@@ -778,9 +964,9 @@ bool NativeScriptManager::TriggerDeferredHotReloadIfPending()
 NativeBuildResult NativeScriptManager::BuildAndLoad(const NativeBuildConfig& config)
 {
     NativeBuildResult result;
-    if (!config.PrebuiltDir.empty() && TryLoadPrebuiltPackageModule(config, result))
+    if (!config.PrebuiltDir.empty() && (TryLoadPrebuiltPackageModule(config, &config.PackageDefinitions, result) ||
+                                        !BuildsInPlaceOfPrebuilt(config, result)))
         return result;
-    result = NativeBuildResult{};
     const std::filesystem::path dll = BuildOnly(config, result);
     if (!dll.empty())
         LoadModule(dll, config.ModuleName, result);
@@ -801,8 +987,10 @@ bool NativeScriptManager::LoadPrebuiltUserModule(const std::filesystem::path& pr
         prebuiltConfig.ModuleName = moduleId;
         prebuiltConfig.PrebuiltDir = prebuiltDir;
         NativeBuildResult prebuiltResult;
-        if (TryLoadPrebuiltPackageModule(prebuiltConfig, prebuiltResult))
+        if (TryLoadPrebuiltPackageModule(prebuiltConfig, /*packageDefinitions=*/nullptr, prebuiltResult))
             return true;
+        Logger::Log::Warning("[NativeScripting] the finished module '{}' in '{}' is not used: {}", moduleId,
+                             PathToUtf8(prebuiltDir), prebuiltResult.Error);
     }
 
     if (projectRoot.empty())
@@ -813,7 +1001,7 @@ bool NativeScriptManager::LoadPrebuiltUserModule(const std::filesystem::path& pr
 
     // `projectRoot` is a project root or a package module's writable cache dir. The editor's record
     // (WriteBuildCache) is in the cache of the running configuration. No source digest is checked
-    // here; the engine identity check below covers a machine-global package cache.
+    // here; LoadModule refuses a module of another engine version.
     std::filesystem::path buildDir;
     std::optional<BuildCacheRecord> cache = FindNativeModuleBuildRecord(projectRoot, EngineBuildConfiguration(), buildDir);
     if (!cache)
@@ -853,73 +1041,21 @@ bool NativeScriptManager::LoadPrebuiltUserModule(const std::filesystem::path& pr
         return false;
     }
 
-    // Engine-identity validation, BEFORE the DLL is mapped. It has to happen here: a module
-    // built against a different engine typically faults inside DLL_PROCESS_ATTACH, so the
-    // exported AbiVersion/toolchain handshakes in LoadModule — which only run once the image
-    // is mapped — never get the chance to refuse it.
-    //
-    // Two disjoint cases, distinguished by whether an engine_abi marker was staged:
-    //  - Packaged game (marker present): the record's build-time abiDigest must equal the
-    //    marker the packager wrote for the engine it ships.
-    //  - Dev cache (no marker): nothing built the marker, and the runtime cannot recompute an
-    //    abiDigest (no import lib, no toolchain). Compare the engine that BUILT the DLL
-    //    against the engine about to load it, both read off the running image.
-    const std::string expectedEngineAbi = ReadEngineAbiMarker(buildDir);
-    if (!expectedEngineAbi.empty())
-    {
-        if (cache->AbiDigest.empty())
-        {
-            Logger::Log::Error("[NativeScripting] REFUSING prebuilt user module {}: its record carries no "
-                               "engine-ABI digest, so compatibility with this game's engine (abi={}) cannot be "
-                               "verified. Rebuild the scripts and repackage the game.",
-                               cache->DllPath, expectedEngineAbi);
-            return false;
-        }
-        if (cache->AbiDigest != expectedEngineAbi)
-        {
-            Logger::Log::Error("[NativeScripting] REFUSING prebuilt user module {}: it was built against a "
-                               "different engine (module abi={}, shipped engine abi={}). Rebuild the scripts "
-                               "and repackage the game.",
-                               cache->DllPath, cache->AbiDigest, expectedEngineAbi);
-            return false;
-        }
-    }
-    else if (const std::string& hostEngineBuild = EngineBuildIdentity(); hostEngineBuild.empty())
-    {
-        // The platform has no linker stamp to read (see EngineBuildIdentity). Unknown is not
-        // mismatch: refusing every module here would break native scripting outright, so keep
-        // the pre-guard behaviour and say why the guard is inactive.
-        Logger::Log::Warning("[NativeScripting] loading prebuilt user module {} UNVERIFIED: this engine build "
-                             "cannot identify itself on this platform, so the engine it was built against "
-                             "cannot be checked.",
-                             cache->DllPath);
-    }
-    else if (cache->EngineBuildId.empty())
-    {
-        // Written before this record line existed, or by a writer that does not stamp it.
-        // The cache slot is machine-global and shared by every worktree, so "unknown" is far
-        // more likely to be another engine's build than this one's — refuse and rebuild.
-        Logger::Log::Warning("[NativeScripting] skipping prebuilt user module {}: its build record predates "
-                             "engine-identity stamping, so the engine it was built against (this one is {}) "
-                             "is unknown. It will be rebuilt.",
-                             cache->DllPath, hostEngineBuild);
-        return false;
-    }
-    else if (cache->EngineBuildId != hostEngineBuild)
-    {
-        Logger::Log::Warning("[NativeScripting] skipping prebuilt user module {}: it was built against engine "
-                             "build {}, this engine is build {}. Loading it would run its static initializers "
-                             "against a different Engine binary. It will be rebuilt.",
-                             cache->DllPath, cache->EngineBuildId, hostEngineBuild);
-        return false;
-    }
-
     // Resolve a relative DLL path against the project root. A game packaged by the
     // Build pipeline writes a relocatable RELATIVE path (e.g.
     // "NativeScripts/UserScripts.dll") so the package keeps working after it is
     // moved or copied to another machine; the editor's own live cache records an
     // absolute path, which passes through here unchanged.
-    std::filesystem::path dllPath = cache->DllPath;
+    const std::optional<std::filesystem::path> parsedDllPath = PathFromUtf8IfValid(cache->DllPath);
+    if (!parsedDllPath)
+    {
+        Logger::Log::Warning("[NativeScripting] prebuilt user module '{}' in '{}' has an invalid UTF-8 path in its "
+                             "build record. Open the project in the editor to rebuild the scripts, or package the "
+                             "game again.",
+                             moduleId, PathToUtf8(buildDir));
+        return false;
+    }
+    std::filesystem::path dllPath = *parsedDllPath;
     if (dllPath.is_relative())
         dllPath = projectRoot / dllPath;
 
@@ -943,16 +1079,28 @@ std::filesystem::path NativeScriptManager::BuildOnly(const NativeBuildConfig& co
 {
     // Local copy: the toolchain step below fills NinjaExe/MsvcEnvBatch.
     NativeBuildConfig cfg = config;
+    if (const std::string mismatch = DescribeSdkMismatch(cfg); !mismatch.empty())
+    {
+        LogFail(result, "the native module '" + cfg.ModuleName + "' does not build. " + mismatch);
+        return {};
+    }
 
-    // Use the fast-build toolchain (Ninja + cached MSVC env) when it's warmed up; otherwise
-    // leave these empty so CMakeInvoker falls back to the default generator. The accessors
-    // are thread-safe, so this is fine on the build worker. We're already off the UI thread
-    // here, so wait out the one-time async detection rather than letting the FIRST build race
-    // it onto the slow VS/MSBuild generator (the warm only takes a couple seconds for vcvars).
-    if (m_Toolchain.WaitUntilReady(std::chrono::seconds(20)))
+    const auto isCanceled = [this] { return m_CancelBuild.load(std::memory_order_relaxed); };
+
+    // The fast-build toolchain stays empty when the search ended without it: CMakeInvoker then uses the default
+    // generator. That one is slow and names no file that the build read, so a build waits for a search that runs. The
+    // wait is in a job of the build channel: it holds neither the UI thread nor a compute worker.
+    if (!m_Toolchain.DetectionFinished())
+        SetBuildStage("looking for the compiler");
+    if (m_Toolchain.WaitForDetection(isCanceled))
     {
         cfg.NinjaExe = m_Toolchain.NinjaExe();
         cfg.MsvcEnvBatch = m_Toolchain.EnvBatch();
+    }
+    if (isCanceled())
+    {
+        RecordCanceledBuild(cfg.ModuleName, result);
+        return {};
     }
 
     // The component scan is a step of the generated build. A scanner that the SDK manifest names but the
@@ -986,15 +1134,39 @@ std::filesystem::path NativeScriptManager::BuildOnly(const NativeBuildConfig& co
     // The result is the copy that the newest link stamped: a folder of its own under the active
     // folder, with its debug data, that no later link writes.
     const std::filesystem::path dll = CMakeInvoker::ConfigureAndBuild(
-        cfg, /*forceConfigure=*/changed, result.Output, buildError,
-        [this] { return m_CancelBuild.load(std::memory_order_relaxed); });
+        cfg, /*forceConfigure=*/changed, result.Output, buildError, isCanceled);
+    // The output of a canceled build names the compilers that the cancel ended as errors. An error of the user comes
+    // again with the next build.
+    if (dll.empty() && isCanceled())
+    {
+        RecordCanceledBuild(cfg.ModuleName, result);
+        return {};
+    }
     result.Configured = true;
+    ComponentScanStats scan;
+    if (!cfg.ComponentScannerExe.empty())
+        scan = CMakeInvoker::ScanSummaryOf(result.Output);
+    // Also for a failed build: when the error is outside the module, the next build does not scan again.
+    LogScanWarnings(scan);
+    // An engine build that ran meanwhile gave the module old and new engine headers, and a compile error can come from
+    // that alone. An object can also be newer than a header that it did not see, so the next build compiles them all.
+    if (const std::string mismatch = DescribeSdkMismatch(cfg); !mismatch.empty())
+    {
+        std::string error = "the native module '" + cfg.ModuleName + "' does not load. " + mismatch;
+        if (std::string treeError; !CMakeInvoker::DeleteBuildTree(cfg, treeError, isCanceled))
+            error += " Before that, delete the folder '" + PathToUtf8(CMakeInvoker::BuildTreeDir(cfg)) +
+                     "', because the editor could not (" + treeError + ").";
+        LogFail(result, error);
+        return {};
+    }
     if (dll.empty())
     {
-        LogCompilerErrors(result.Output, cfg.BuildDir); // surface the actual compiler/linker errors
+        LogBuildErrors(result.Output, cfg.BuildDir); // surface the actual scanner/compiler/linker errors
         if (const std::string size = DescribeBuildBreak(result.Output); !size.empty())
             buildError += ": " + size;
-        for (const std::string& line : DescribeNotPublicIncludes(result.Output, cfg))
+        std::vector<std::string> fixes = DescribeNotPublicIncludes(result.Output, cfg);
+        std::ranges::move(CMakeInvoker::DescribeUnreadMembers(result.Output), std::back_inserter(fixes));
+        for (const std::string& line : fixes)
         {
             Logger::Log::Error("[NativeScripting]   {}", line);
             result.Output += line + "\n";
@@ -1010,10 +1182,50 @@ std::filesystem::path NativeScriptManager::BuildOnly(const NativeBuildConfig& co
         return {};
     }
     result.Compiled = true;
-    if (!cfg.ComponentScannerExe.empty())
-        LogScanMisses(CMakeInvoker::ScanSummaryOf(result.Output), cfg);
+    LogScanMisses(scan, cfg);
+    RecordIncludedFiles(cfg);
     result.LoadedModulePath = dll;
     return dll;
+}
+
+void NativeScriptManager::RecordCanceledBuild(const std::string& moduleName, NativeBuildResult& result)
+{
+    result.Error = "the build was canceled";
+    Logger::Log::Info("[NativeScripting] the build of '{}' was canceled; it runs again when the project opens next",
+                      moduleName);
+}
+
+void NativeScriptManager::RecordIncludedFiles(const NativeBuildConfig& config)
+{
+    if (config.NinjaExe.empty())
+    {
+        // Only Ninja names the files that a build read. An older list is not the list of this build, so it goes.
+        if (!RemoveIncludedFileList(config.BuildDir))
+            Logger::Log::Warning("[NativeScripting] native module '{}': cannot delete {}, the list of the files that an "
+                                 "older build read, so the module does not build again when Ninja is there. Delete "
+                                 "that file.",
+                                 config.ModuleName, PathToUtf8(config.BuildDir / kIncludedFilesFileName));
+        // A build without Ninja stays without it for the session: its warning comes once for each module.
+        if (m_ModulesWarnedOfNoNinja.Insert(config.ModuleName))
+            Logger::Log::Warning("[NativeScripting] native module '{}': the module builds without Ninja, so an edit of "
+                                 "a file that it includes from outside its folders does not rebuild it: {}",
+                                 config.ModuleName, m_Toolchain.DescribeWhatIsMissing());
+        return;
+    }
+    SetBuildStage("reading the files that the build read");
+    std::string error;
+    const std::vector<std::filesystem::path> readFiles = CMakeInvoker::ReadCompilerInputs(
+        config, error, [this] { return m_CancelBuild.load(std::memory_order_relaxed); });
+    if (!error.empty())
+    {
+        Logger::Log::Warning("[NativeScripting] native module '{}': {}", config.ModuleName, error);
+        return;
+    }
+    if (!WriteIncludedFileList(config.BuildDir, NativeSourceTree::IncludedFilesOf(config, readFiles)))
+        Logger::Log::Warning("[NativeScripting] native module '{}': cannot write {}, so an edit of a file that it "
+                             "includes from outside its folders does not rebuild it. Give the editor access to the "
+                             "folder, then save a source of the module.",
+                             config.ModuleName, PathToUtf8(config.BuildDir / kIncludedFilesFileName));
 }
 
 void NativeScriptManager::LoadModule(const std::filesystem::path& dll, const std::string& moduleId,
@@ -1022,35 +1234,66 @@ void NativeScriptManager::LoadModule(const std::filesystem::path& dll, const std
     result.LoadedModulePath = dll;
     result.ModuleId = moduleId;
 
-    // Already mapped this process (e.g. a repeated cached load with no source change):
-    // the registrars ran on the first map, so don't open a duplicate handle or re-register.
-    if (std::any_of(m_LoadedModules.begin(), m_LoadedModules.end(),
-                    [&dll](const LoadedModule& m) { return m.Path == dll; }))
+    // `dll` is the latest load of its module (e.g. a repeated cached load with no source change): its
+    // registrations are the live ones, so don't open a duplicate handle or re-register.
+    bool isListed = false;
+    FlatMap<std::string, std::filesystem::path> includedBuilds;
+    for (const LoadedModule& module : m_LoadedModules)
     {
+        if (module.Path != dll)
+            continue;
+        isListed = true;
+        includedBuilds = module.IncludedBuilds;
+        if (module.Generation != ModuleLoadGeneration(module.ModuleId))
+            continue;
         result.Loaded = true;
         result.Registered = true;
         return;
     }
 
+    // The system loader runs the registrars of a file only once while the process holds its image, and it can hold the
+    // image of a build that this manager unloaded. The registrations of that image are gone or replaced, so a copy of
+    // the file loads in its place. The list answers for a loaded build, because the Windows loader compares path text.
+    std::filesystem::path image = dll;
+    if (isListed || UserModuleHandle::IsFileMapped(dll))
+    {
+        image = CopyModuleImage(dll);
+        if (image.empty())
+            return (void)LogFail(result, "cannot copy '" + PathToUtf8(dll) + "' to load it again. Make sure that no "
+                                         "other program has it open, that its folder is writable and that the disk has "
+                                         "free space, then save a source of the module.");
+    }
+
+    // The code of a module runs while the system loads its file, so the mark is read from the file before that. A
+    // missing file has no mark, and the system loader says that it is missing.
+    if (std::error_code existsEc; std::filesystem::exists(image, existsEc))
+    {
+        const ModuleMarkRead read = ReadModuleMark(image);
+        const std::string mismatch = DescribeModuleMarkMismatch(HostModuleMark(m_EditorInterface), read);
+        if (!mismatch.empty())
+        {
+            const std::string repair = read.IsReadable        ? ". " + DescribeRepairOfMark(moduleId)
+                                       : ConfigOf(moduleId) ? ", then save a source of the module."
+                                                              : ", then start the game again.";
+            return (void)LogFail(result, "the native module '" + moduleId + "' in '" + PathToUtf8(dll) +
+                                             "' does not load: " + mismatch + repair);
+        }
+    }
+
     // We are committed to running this module's registrars below (static init + Register_v1), so
     // drop THIS module's previously-registered user systems HERE — pairing the clear with the
     // actual re-register rather than the caller, scoped to the owning module so a package module
-    // reload never wipes the project module's systems (or vice versa). An edit-then-revert that
-    // resolves to an already-mapped DLL hits the early-return above (systems kept, not wiped).
+    // reload never wipes the project module's systems (or vice versa). A load of the live image
+    // returned above (systems kept, not wiped).
     // Components self-clear (keyed registry); the user-system registry is append-only, so it
     // needs the explicit per-module drop.
+    ++m_AppliedBuilds;
     ClearUserSystems(moduleId);
 
     // Everything the module registers while it loads (static init at LoadLibrary + Register_v1)
-    // is stamped with its module id + this load's generation (C12): the user-system registry
-    // reads the id, and every other registry reads the ECS-side stamp. Reset on every exit path.
+    // is stamped with its module id + this load's generation (C12). Reset on every exit path.
     const std::uint64_t generation = ++m_ModuleGenerations.GetOrInsert(moduleId);
-    SetActiveRegistrationModule(moduleId);
-    const ECS::ActiveRegistrationModuleScope ecsModuleScope(moduleId, generation);
-    struct ActiveModuleScope
-    {
-        ~ActiveModuleScope() { SetActiveRegistrationModule({}); }
-    } activeModuleScope;
+    const ECS::ActiveRegistrationModuleScope moduleScope(moduleId, generation);
 
     // Loader-lock contract: engine-plugin registrations made during static init
     // mutate the registry immediately, but their late-registration replays
@@ -1063,20 +1306,17 @@ void NativeScriptManager::LoadModule(const std::filesystem::path& dll, const std
         ~RegistrationHoldScope() { Plugins::EnginePluginRegistry::Get().EndRegistrationHold(); }
     } registrationHoldScope;
 
-    // A handshake abort below unmaps a DLL whose registrars already ran: every
-    // registration stamped with this load's generation must be dropped first,
-    // or the registries dangle into the dead image (plugins, component
+    // A refusal below comes after the registrars of the DLL ran: every
+    // registration stamped with this load's generation must be dropped while
+    // the image is mapped, or the registries dangle into it (plugins, component
     // handlers, reflected field tables, schemas, schedule registrations).
     // Filled in once the image below is mapped and passed to PurgeAbortedRegistrations
     // on any handshake refusal.
     std::uint64_t mappedImageBase = 0;
     std::uint64_t mappedImageSize = 0;
 
-    // Load + pre-flight checks — plain-integer exports, safe to call across a
-    // mismatched toolchain — before Register_v1 runs any of the module's real C++.
-    // (C10 caveat: component static initializers already ran at LoadLibrary; the
-    // checks still gate registration/system wiring, and PurgeAbortedRegistrations
-    // drops what static init registered when a check refuses the module.)
+    // The component static initializers run at LoadLibrary, before Register_v1.
+    // PurgeAbortedRegistrations drops what they registered when Register_v1 refuses.
     // Bracket the raw map: the image's static initializers run inside this
     // constructor, before its base is knowable, so anything they hand to an
     // engine-owned object can only be attributed once the range below exists.
@@ -1106,75 +1346,68 @@ void NativeScriptManager::LoadModule(const std::filesystem::path& dll, const std
     } imageMapWindow{m_ImageObserver, mappedImageBase, mappedImageSize};
     if (m_ImageObserver.ImageMapBegin)
         m_ImageObserver.ImageMapBegin();
-    auto handle = MakeUnique<UserModuleHandle>(dll);
+    auto handle = MakeUnique<UserModuleHandle>(image);
     if (handle->IsValid())
     {
         mappedImageBase = handle->ImageBase();
         mappedImageSize = handle->ImageSize();
     }
     imageMapWindow.Close();
+    // The system refused the file before any code of the module ran, so nothing registered: a module whose own start
+    // fails stays mapped and says so in Register_v1 (UserModuleEntry.cpp).
     if (!handle->IsValid())
-        return (void)LogFail(result, "LoadLibrary failed: " + handle->LastError());
+        return (void)LogFail(result, "cannot load the module: " + handle->LastError() +
+                                         ". If the text names a missing symbol or procedure, the module calls a "
+                                         "function that this engine does not have. Change the call and build the "
+                                         "module again. Get a new version of a module that you have no sources of.");
+    if (mappedImageSize == 0)
+        Logger::Log::Warning("[NativeScripting] module '{}': the address range of {} is unknown, so its unload does "
+                             "not release its UI handlers and finished jobs. Restart the program after a new build of "
+                             "the module.",
+                             moduleId, PathToUtf8(image));
 
-    const auto rejectModule = [&](std::string reason) {
+    const auto rejectModule = [&](std::string reason, bool hasStarted) {
         // Cleanup can invoke module code. Record the reason and enqueue its
         // diagnostic before any of those callbacks run.
         LogFail(result, std::move(reason));
         PurgeAbortedRegistrations(moduleId, generation, mappedImageBase, mappedImageSize);
+        // The global objects of a module whose start failed are not complete, or have ended already when its DllMain
+        // refused, and one of them can have given its address to the engine. So the image stays, as a superseded one
+        // does that something still uses.
+        if (!hasStarted)
+            return handle->LeaveMapped();
         handle.reset();
-        // Match the successful-unload path: this notification means the handle
-        // has been released, including the module's detach/static destructors.
+        // Match the successful-unload path: this notification means the handle has been released.
         if (mappedImageBase && m_ImageObserver.ImageUnmapped)
             m_ImageObserver.ImageUnmapped(mappedImageBase);
     };
 
-    auto abiFn = handle->GetFunction<std::uint32_t (*)()>("GE_UserModule_AbiVersion_v1");
-    if (!abiFn)
-    {
-        return rejectModule("user module missing GE_UserModule_AbiVersion_v1 export");
-    }
-    const std::uint32_t moduleAbi = abiFn();
-    if (moduleAbi != GE_USERMODULE_ABI_VERSION)
-    {
-        return rejectModule("ABI version mismatch: module=" + std::to_string(moduleAbi) + " host=" +
-                            std::to_string(GE_USERMODULE_ABI_VERSION) + " — rebuild user scripts against this engine");
-    }
-
-    // Toolchain handshake: same engine ABI version does not imply a compatible
-    // build — a different MSVC update, CRT flavor, or _ITERATOR_DEBUG_LEVEL changes
-    // STL layouts and corrupts memory far from the cause. Compare field-by-field
-    // and refuse with the specific difference. A module exporting all zeroes was
-    // built by a pre-fingerprint SDK and is refused the same way (rebuild fixes it).
-    auto fingerprintFn =
-        handle->GetFunction<void (*)(GE_ToolchainFingerprint*)>("GE_UserModule_ToolchainFingerprint_v1");
-    if (!fingerprintFn)
-    {
-        return rejectModule("user module missing GE_UserModule_ToolchainFingerprint_v1 export");
-    }
-    GE_ToolchainFingerprint moduleFingerprint{};
-    fingerprintFn(&moduleFingerprint);
-    const std::string fingerprintMismatch =
-        DescribeToolchainFingerprintMismatch(HostToolchainFingerprint(), moduleFingerprint);
-    if (!fingerprintMismatch.empty())
-    {
-        return rejectModule("toolchain fingerprint mismatch — rebuild user scripts against this engine: " +
-                            fingerprintMismatch);
-    }
     result.Loaded = true;
 
-    // Register. The host API carries the version + (empty for now) service registry.
+    // Register. The host API carries the (empty for now) service registry.
     // Components already self-registered via static init at load.
+    GE_ModuleStartFailure startFailure{};
     GE_UserModuleHostApi hostApi{};
     hostApi.StructSize = static_cast<std::uint32_t>(sizeof(GE_UserModuleHostApi));
-    hostApi.AbiVersion = GE_USERMODULE_ABI_VERSION;
     hostApi.Services = nullptr;
+    hostApi.StartFailure = &startFailure;
     auto regFn = handle->GetFunction<int (*)(const GE_UserModuleHostApi*)>("GE_UserModule_Register_v1");
     if (regFn)
     {
         const int rc = regFn(&hostApi);
+        if (rc == GE_MODULE_START_FAILED)
+        {
+            const NativeBuildConfig* config = ConfigOf(moduleId);
+            const std::string repair = DescribeRepairOfStart(config);
+            return rejectModule("the native module '" + moduleId + "' does not load: " +
+                                    DescribeModuleStartFailure(startFailure, image,
+                                                               config ? config->SourceDir : std::filesystem::path{}) +
+                                    (repair.empty() ? "" : ". " + repair),
+                                /*hasStarted=*/false);
+        }
         if (rc != 0)
         {
-            return rejectModule("GE_UserModule_Register_v1 returned " + std::to_string(rc));
+            return rejectModule("GE_UserModule_Register_v1 returned " + std::to_string(rc), /*hasStarted=*/true);
         }
     }
 
@@ -1196,11 +1429,12 @@ void NativeScriptManager::LoadModule(const std::filesystem::path& dll, const std
     // into it. When this load REPLACED an older mapped version of the same module,
     // the replay above re-owned those registrations — UnloadSupersededModuleVersions
     // decides, per the quiesce ledger, whether the old image can actually be unmapped.
-    m_LoadedModules.push_back(LoadedModule{handle.release(), dll, moduleId, generation});
-    FlatMap<std::string, std::uint64_t> includedGenerations;
-    for (const NativeModuleDependency& included : IncludedModulesOf(moduleId))
-        includedGenerations.InsertOrAssign(included.ModuleName, MappedGeneration(included.ModuleName));
-    m_IncludedGenerations.InsertOrAssign(moduleId, std::move(includedGenerations));
+    if (!isListed)
+    {
+        for (const NativeModuleDependency& included : IncludedModulesOf(moduleId))
+            includedBuilds.InsertOrAssign(included.ModuleName, MappedBuild(included.ModuleName));
+    }
+    m_LoadedModules.push_back(LoadedModule{handle.release(), dll, moduleId, generation, std::move(includedBuilds)});
     Logger::Log::Info("[NativeScripting] loaded user module: {} (module '{}' generation {})",
                       PathToUtf8(dll), moduleId, generation);
     UnloadSupersededModuleVersions(moduleId, generation);
@@ -1211,7 +1445,7 @@ void NativeScriptManager::UnloadSupersededModuleVersions(const std::string& modu
 {
     const bool anySuperseded =
         std::any_of(m_LoadedModules.begin(), m_LoadedModules.end(), [&](const LoadedModule& m) {
-            return m.ModuleId == moduleId && m.Generation < currentGeneration;
+            return m.IsSuperseded(moduleId, currentGeneration);
         });
     if (!anySuperseded)
         return;
@@ -1224,7 +1458,7 @@ void NativeScriptManager::UnloadSupersededModuleVersions(const std::string& modu
         // only unreclaimed address space until the editor restarts.
         const std::size_t supersededImages = static_cast<std::size_t>(
             std::count_if(m_LoadedModules.begin(), m_LoadedModules.end(), [&](const LoadedModule& m) {
-                return m.ModuleId == moduleId && m.Generation < currentGeneration;
+                return m.IsSuperseded(moduleId, currentGeneration);
             }));
         std::string pins = m_EditorModulePinReport ? m_EditorModulePinReport(moduleId) : std::string{};
         if (pins.empty())
@@ -1256,7 +1490,7 @@ void NativeScriptManager::UnloadSupersededModuleVersions(const std::string& modu
     // refusal to unload, not permission to discard live resource ownership.
     for (const auto& m : m_LoadedModules)
     {
-        if (m.ModuleId != moduleId || m.Generation >= currentGeneration || !m.Handle)
+        if (!m.IsSuperseded(moduleId, currentGeneration) || !m.Handle)
             continue;
         const std::uint64_t base = m.Handle->ImageBase();
         const std::uint64_t size = m.Handle->ImageSize();
@@ -1273,7 +1507,7 @@ void NativeScriptManager::UnloadSupersededModuleVersions(const std::string& modu
     {
         for (const auto& m : m_LoadedModules)
         {
-            if (m.ModuleId != moduleId || m.Generation >= currentGeneration || !m.Handle)
+            if (!m.IsSuperseded(moduleId, currentGeneration) || !m.Handle)
                 continue;
             const std::uint64_t base = m.Handle->ImageBase();
             const std::uint64_t size = m.Handle->ImageSize();
@@ -1298,16 +1532,18 @@ void NativeScriptManager::UnloadSupersededModuleVersions(const std::string& modu
 
     for (auto it = m_LoadedModules.begin(); it != m_LoadedModules.end();)
     {
-        if (it->ModuleId != moduleId || it->Generation >= currentGeneration)
+        if (!it->IsSuperseded(moduleId, currentGeneration))
         {
             ++it;
             continue;
         }
         Logger::Log::Info("[NativeScripting] unloading superseded module image: {} ('{}' generation {} -> "
-                          "{}); its static destructors run now and its copy becomes deletable",
+                          "{}); its copy becomes deletable",
                           PathToUtf8(it->Path), moduleId, it->Generation, currentGeneration);
         const std::uint64_t base = it->Handle->ImageBase();
-        it->Handle->Reset(); // FreeLibrary / dlclose — DLL_PROCESS_DETACH runs the image's static dtors
+        // FreeLibrary / dlclose. It runs the static destructors of the image, except on macOS for an image with a
+        // thread_local: the loader keeps that one mapped and runs none.
+        it->Handle->Reset();
         // Only now: while the image was mapped its range still had to attribute
         // addresses (a callable released above is destroyed inside it).
         if (base && m_ImageObserver.ImageUnmapped)
@@ -1320,15 +1556,69 @@ void NativeScriptManager::UnloadSupersededModuleVersions(const std::string& modu
 void NativeScriptManager::PurgeAbortedRegistrations(std::string_view moduleId, std::uint64_t generation,
                                                     std::uint64_t imageBase, std::uint64_t imageSize)
 {
+    ClearUserSystems(moduleId);
+    const std::size_t purgedPlugins = PurgeRegistrations(moduleId, generation, imageBase, imageSize);
+    Logger::Log::Warning("[NativeScripting] module '{}' load aborted: purged its generation-{} "
+                         "registrations ({} engine plugin(s))",
+                         moduleId, generation, purgedPlugins);
+}
+
+std::size_t NativeScriptManager::PurgeRegistrations(std::string_view moduleId, std::uint64_t generation,
+                                                    std::uint64_t imageBase, std::uint64_t imageSize)
+{
     const std::size_t purgedPlugins =
         Plugins::EnginePluginRegistry::Get().PurgeModulePlugins(moduleId, generation);
     m_ModuleRegistrationPurge.Invoke(moduleId, generation);
-    ClearUserSystems(moduleId);
     if (imageBase && imageSize && m_ImageObserver.ImageUnmapping)
         m_ImageObserver.ImageUnmapping(imageBase, imageSize);
-    Logger::Log::Warning("[NativeScripting] module '{}' load aborted: purged its generation-{} "
-                         "registrations ({} engine plugin(s)) before unmapping",
-                         moduleId, generation, purgedPlugins);
+    return purgedPlugins;
+}
+
+void NativeScriptManager::RetireModulesOfOtherProjects()
+{
+    // The last load first: a module can use the services of a module that loaded before it.
+    std::vector<std::string> leaving;
+    for (auto module = m_LoadedModules.rbegin(); module != m_LoadedModules.rend(); ++module)
+    {
+        const std::string& moduleId = module->ModuleId;
+        if (module->HasLeft || ContainsModule(leaving, moduleId) || m_EditorModuleIds.Contains(moduleId))
+            continue;
+        const NativeBuildConfig* config = ConfigOf(moduleId);
+        if (!config || !IsBuildOf(*config, module->Path))
+            leaving.push_back(moduleId);
+    }
+    if (leaving.empty())
+        return;
+
+    // A closed world keeps the column size of each component that it held. With this snapshot, the next load that
+    // registers such a component can change the size.
+    if (m_OnBeforeReload)
+        m_OnBeforeReload();
+    for (const std::string& moduleId : leaving)
+        RetireModule(moduleId);
+}
+
+void NativeScriptManager::RetireModule(const std::string& moduleId)
+{
+    Logger::Log::Info("[NativeScripting] module '{}' is not of the open project, so it leaves the engine: '{}'",
+                      moduleId, PathToUtf8(MappedBuild(moduleId)));
+    // The user systems first, as at the end of Play: an OnDestroy can use a plugin and name a component of the module.
+    ClearUserSystems(moduleId);
+    Plugins::EnginePluginRegistry::Get().ShutDownModulePlugins(moduleId);
+    // A generation above the last load makes each registration of the module a leftover. The reconcile comes before
+    // the purge: it ends the live pipelines only while the module has node types.
+    const std::uint64_t generation = ++m_ModuleGenerations.GetOrInsert(moduleId);
+    if (m_ModuleReconcile)
+        m_ModuleReconcile(moduleId, generation);
+    // Each load, because a type that a later build stopped declaring has the generation of an older one. The last load
+    // first, because the purge of a load can bring back what it replaced.
+    for (auto module = m_LoadedModules.rbegin(); module != m_LoadedModules.rend(); ++module)
+    {
+        if (module->ModuleId != moduleId || module->HasLeft)
+            continue;
+        PurgeRegistrations(moduleId, module->Generation, module->Handle->ImageBase(), module->Handle->ImageSize());
+        module->HasLeft = true;
+    }
 }
 
 EventSubscription NativeScriptManager::AddModuleRegistrationPurgeHandler(ModuleRegistrationPurgeHandler handler)
@@ -1347,6 +1637,15 @@ void NativeScriptManager::SetBuildConfig(const NativeBuildConfig& config)
     m_BuildConfig = config;
     m_HaveConfig = true;
     m_IdeWorkspacePending = true;
+    {
+        // The next pass records the outcome of each module of these configs.
+        std::lock_guard<std::mutex> settleLock(m_SettleMutex);
+        m_FailedShippedModules.clear();
+        m_FirstBuildErrors.Clear();
+        // A build that still runs is of the configs before this one, and nothing here waits for it.
+        m_ShippedModulesBuilding.clear();
+    }
+    RetireModulesOfOtherProjects();
     PruneStaleModuleCopies(EffectiveActiveDir(m_BuildConfig), m_BuildConfig.BuildDir, m_BuildConfig.ModuleName);
 }
 
@@ -1355,12 +1654,8 @@ void NativeScriptManager::WriteIdeWorkspaceFiles()
     m_IdeWorkspacePending = false;
     if (!m_Toolchain.NinjaReady())
     {
-#if defined(_WIN32)
-        Logger::Log::Info("[NativeScripting] Install Ninja (it comes with the CMake tools of Visual Studio) to build "
-                          "this project from an IDE.");
-#else
-        Logger::Log::Info("[NativeScripting] Install Ninja to build this project from an IDE.");
-#endif
+        Logger::Log::Info("[NativeScripting] the editor writes no presets for a build from an IDE: {}",
+                          m_Toolchain.DescribeWhatIsMissing());
         return;
     }
     NativeBuildConfig config = m_BuildConfig;
@@ -1418,7 +1713,10 @@ void NativeScriptManager::PruneStaleModuleCopies(const std::filesystem::path& ac
     // each copy still mapped in this session. A kept copy keeps its whole folder.
     std::vector<std::filesystem::path> kept;
     if (const std::optional<BuildCacheRecord> cache = ReadBuildCacheRecord(buildDir))
-        kept.push_back(PathFromUtf8(cache->DllPath));
+    {
+        if (std::optional<std::filesystem::path> recorded = PathFromUtf8IfValid(cache->DllPath))
+            kept.push_back(std::move(*recorded));
+    }
     if (std::filesystem::path stamped = ReadModuleStamp(activeDir, moduleId); !stamped.empty())
         kept.push_back(std::move(stamped));
     for (const LoadedModule& loaded : m_LoadedModules)
@@ -1436,10 +1734,12 @@ void NativeScriptManager::PruneStaleModuleCopies(const std::filesystem::path& ac
                    std::filesystem::equivalent(entry, copy.parent_path(), eqEc);
         };
         std::error_code entryEc;
-        if (std::filesystem::equivalent(entry, stampFile, entryEc) || std::filesystem::equivalent(entry, lockFile, entryEc) ||
-            std::any_of(kept.begin(), kept.end(), holdsKeptCopy))
+        if (std::filesystem::equivalent(entry, stampFile, entryEc) ||
+            std::filesystem::equivalent(entry, lockFile, entryEc))
             continue;
-        if (RemoveModuleBuild(entry, moduleId))
+        if (std::any_of(kept.begin(), kept.end(), holdsKeptCopy))
+            RemoveCopiesOfEndedProcesses(entry, moduleId);
+        else if (RemoveModuleBuild(entry, moduleId))
             ++pruned;
     }
     if (pruned > 0)
@@ -1448,11 +1748,31 @@ void NativeScriptManager::PruneStaleModuleCopies(const std::filesystem::path& ac
 
 void NativeScriptManager::RecordLoadedBuild(const std::filesystem::path& buildDir,
                                             const std::filesystem::path& activeDir, const std::string& moduleId,
-                                            const std::string& digest, const std::string& abiDigest,
-                                            const std::filesystem::path& dll)
+                                            const std::string& digest, const std::filesystem::path& dll)
 {
-    WriteBuildCacheRecord(buildDir, BuildCacheRecord{digest, dll.generic_string(), abiDigest, EngineBuildIdentity()});
+    if (!WriteBuildCacheRecord(buildDir, BuildCacheRecord{digest, PathToUtf8(dll)}))
+        Logger::Log::Warning("[NativeScripting] native module '{}': cannot write the build record '{}', so the next "
+                             "editor session does not find the build that is loaded now. Make sure that the file is "
+                             "writable and that the disk has free space, then save a source of the module.",
+                             moduleId, PathToUtf8(buildDir / kBuildCacheFileName));
     PruneStaleModuleCopies(activeDir, buildDir, moduleId);
+}
+
+bool NativeScriptManager::TryLeaveToItsProject(const std::string& moduleId, const std::filesystem::path& activeDir,
+                                               bool linked) const
+{
+    const NativeBuildConfig* config = ConfigOf(moduleId);
+    if (config && EffectiveActiveDir(*config) == activeDir)
+        return false;
+    if (linked)
+        Logger::Log::Info("[NativeScripting] the build of module '{}' ended after its project closed. It does not load "
+                          "into the open project. It loads when you open its own project again.",
+                          moduleId);
+    else
+        Logger::Log::Info("[NativeScripting] the build of module '{}' failed after its project closed. Open its "
+                          "project to build it again.",
+                          moduleId);
+    return true;
 }
 
 bool NativeScriptManager::AreModulesPending() const
@@ -1536,6 +1856,7 @@ void NativeScriptManager::KickBuild()
         m_InitialPackageOutcomesPending == kInitialPassNotRun || m_DeferredEditorModulesInitialPass;
     m_DeferredEditorModules.clear();
     m_DeferredEditorModulesInitialPass = false;
+    m_IncludedFilesUnknown = false;
     std::size_t configIndex = 0;
 
     for (const NativeBuildConfig& config : configs)
@@ -1575,7 +1896,7 @@ void NativeScriptManager::KickBuild()
         if (!config.PrebuiltDir.empty())
         {
             NativeBuildResult prebuilt;
-            if (TryLoadPrebuiltPackageModule(config, prebuilt))
+            if (TryLoadPrebuiltPackageModule(config, &config.PackageDefinitions, prebuilt))
             {
                 RecordModuleOutcomeLocked(config.ModuleName, true);
                 if (m_OnAfterReload)
@@ -1584,21 +1905,40 @@ void NativeScriptManager::KickBuild()
                     m_OnBuildComplete(prebuilt);
                 continue;
             }
+            if (!BuildsInPlaceOfPrebuilt(config, prebuilt))
+            {
+                RecordNotLoadedLocked(config.ModuleName, prebuilt);
+                RecordModuleOutcomeLocked(config.ModuleName, false);
+                if (m_OnBuildComplete)
+                    m_OnBuildComplete(prebuilt);
+                continue;
+            }
         }
 
         std::string fullDigest;
-        std::string abiDigest;
-        ComputeDigests(config, fullDigest, abiDigest);
+        std::uint64_t foldersHash = 0;
+        ComputeDigests(config, fullDigest, foldersHash);
         const std::optional<BuildCacheRecord> cache = ReadBuildCacheRecord(config.BuildDir);
+        const std::optional<std::filesystem::path> cachedDll =
+            cache ? PathFromUtf8IfValid(cache->DllPath) : std::nullopt;
+        if (cache && !cachedDll)
+            Logger::Log::Warning("[NativeScripting] module '{}' build record has an invalid UTF-8 path; rebuilding",
+                                 config.ModuleName);
 
-        // Fully up to date: source set + engine ABI unchanged and the previously-built DLL is
+        // The digest covers the included files that the list names. Without a list (the last build ran without
+        // Ninja), an edit of one of them is not seen, so the module builds again as soon as Ninja is there.
+        const bool includedFilesUnknown = m_BuildChannel && !HasIncludedFileList(config.BuildDir);
+
+        // Fully up to date: the sources, the definitions and the engine's interface are the same, and the DLL is
         // present -> load it directly, skip cmake entirely.
         NativeBuildResult cached;
-        if (cache && !fullDigest.empty() && cache->Digest == fullDigest &&
-            LoadCachedDll(cache->DllPath, config.ModuleName, cached))
+        if (cache && cachedDll && !fullDigest.empty() && cache->Digest == fullDigest &&
+            !(includedFilesUnknown && m_Toolchain.NinjaReady()) &&
+            LoadCachedDll(*cachedDll, config.ModuleName, cached))
         {
             Logger::Log::Info("[NativeScripting] module '{}' up to date — loaded cached DLL (no rebuild)",
                               config.ModuleName);
+            m_IncludedFilesUnknown |= includedFilesUnknown;
             // The cached path skips BuildOnly, and with it the project regeneration — but the
             // persisted CMakeLists doubles as the IDE entry point and carries a baked
             // last-known-good SDK path. Refresh it on every engine touch of the project
@@ -1608,11 +1948,9 @@ void NativeScriptManager::KickBuild()
             std::string projectError;
             if (UserProjectGenerator::Generate(config, projectChanged, projectError).empty())
                 Logger::Log::Warning("[NativeScripting] could not refresh user CMakeLists: {}", projectError);
-            // The cached path registers the module just like a fresh build, so fire the after-reload
-            // hook here too — otherwise a scene that loaded before the cached DLL mapped (the common
-            // project-open race) never gets its preserved unknown components re-applied. There are no
-            // pre-existing placed instances to migrate on a cold cached open, so the before-hook
-            // (layout snapshot) is intentionally not fired.
+            // As after a build, the after-hook migrates the placed components (another editor of the project can have
+            // written the record, so this DLL can have another layout) and applies the components that a scene kept as
+            // text because it loaded before the module.
             RecordModuleOutcomeLocked(config.ModuleName, true);
             if (m_OnAfterReload)
                 m_OnAfterReload();
@@ -1621,17 +1959,12 @@ void NativeScriptManager::KickBuild()
             continue;
         }
 
-        // The full digest is stale, so a rebuild is needed. If only the SOURCES changed (the cached
-        // build's ABI digest still matches — same engine), optimistically load the last-good DLL
-        // right now so the module, and any scene components depending on it, is available
-        // immediately instead of waiting out the cold cmake+compile; the background build below
-        // hot-swaps it when ready. On an in-session edit the last-good DLL is already mapped, so
-        // LoadModule no-ops. Skipped when the engine ABI changed (loading a DLL built against a
-        // different engine could crash) or there is no usable cached DLL — the preserve/re-apply
-        // path covers data safety in those cases.
+        // Only the sources changed: the last good DLL loads now, so the scene has its components during the build.
+        // Not when a build of the module is live, because the record can name an older one. Not when the DLL is for
+        // another engine version or other packages.
         NativeBuildResult optimistic;
-        if (cache && !cache->AbiDigest.empty() && cache->AbiDigest == abiDigest &&
-            LoadCachedDll(cache->DllPath, config.ModuleName, optimistic))
+        if (!IsLive(config) && cache && cachedDll && IsBuiltFor(config, *cachedDll) &&
+            LoadCachedDll(*cachedDll, config.ModuleName, optimistic))
         {
             Logger::Log::Info("[NativeScripting] loaded last-good module '{}' optimistically; "
                               "rebuilding in background",
@@ -1639,7 +1972,7 @@ void NativeScriptManager::KickBuild()
             if (m_OnAfterReload)
                 m_OnAfterReload();
         }
-        staleModules.push_back(StaleModule{config, fullDigest, abiDigest, isPackageModule, configIndex - 1});
+        staleModules.push_back(StaleModule{config, fullDigest, foldersHash, isPackageModule, configIndex - 1});
     }
 
     // The initial pass owes the signal a count: package modules that loaded
@@ -1721,13 +2054,17 @@ void NativeScriptManager::DispatchBuildBatch(std::vector<StaleModule> staleModul
             outcome.BuildDir = stale.Config.BuildDir;
             outcome.ActiveDir = EffectiveActiveDir(stale.Config);
             outcome.FullDigest = stale.FullDigest;
-            outcome.AbiDigest = stale.AbiDigest;
             outcome.IsPackageModule = stale.IsPackageModule;
             outcome.LoadOrder = stale.LoadOrder;
             outcome.IncludedModules = IncludedDependencies(stale.Config);
             try
             {
+                const std::filesystem::file_time_type buildStart = std::filesystem::file_time_type::clock::now();
                 outcome.Dll = BuildOnly(stale.Config, outcome.Result);
+                // The record's digest is the one that the next pass computes while no source changes.
+                if (!outcome.Dll.empty() && !stale.FullDigest.empty())
+                    outcome.FullDigest =
+                        ToHexDigest(NativeSourceTree(stale.Config).HashIncludedFiles(stale.FoldersHash, buildStart));
             }
             catch (const std::exception& e)
             {
@@ -1755,6 +2092,10 @@ void NativeScriptManager::DispatchBuildBatch(std::vector<StaleModule> staleModul
             m_BuildInFlight.store(false, std::memory_order_relaxed);
             m_ShippedModulesBuilding.clear();
             m_ModulesBuilding.clear();
+            RewatchWhenIncludedFilesChanged();
+            std::erase_if(outcomes, [this](const ModuleOutcome& outcome) {
+                return TryLeaveToItsProject(outcome.ModuleId, outcome.ActiveDir, !outcome.Dll.empty());
+            });
             std::stable_sort(outcomes.begin(), outcomes.end(),
                              [](const ModuleOutcome& a, const ModuleOutcome& b) { return a.LoadOrder < b.LoadOrder; });
             std::vector<std::string> batch;
@@ -1784,11 +2125,10 @@ void NativeScriptManager::DispatchBuildBatch(std::vector<StaleModule> staleModul
                 if (initialPackagePass && outcome.IsPackageModule && m_InitialPackageOutcomesPending > 0)
                     --m_InitialPackageOutcomesPending;
                 // A build dispatched before play-mode began completes on the worker
-                // regardless of play state; loading it mid-play would clear +
-                // re-register live systems without OnDestroy/OnStart. Stash the built
-                // DLL (and everything the load needs) for the play-exit flush instead.
-                // Failures carry no DLL and touch no engine state, so they report
-                // immediately.
+                // regardless of play state. Loading it mid-play would end the module's
+                // systems until the next Play, so the play-exit flush loads it: stash the
+                // built DLL and everything the load needs. Failures carry no DLL and
+                // touch no engine state, so they report immediately.
                 if (!outcome.Dll.empty() && m_HotReloadDeferred.load(std::memory_order_relaxed))
                 {
                     Logger::Log::Info(
@@ -1796,7 +2136,7 @@ void NativeScriptManager::DispatchBuildBatch(std::vector<StaleModule> staleModul
                     m_DeferredBuildLoads.push_back(DeferredBuildLoad{outcome.Dll, outcome.ModuleId,
                                                                      outcome.BuildDir, outcome.ActiveDir,
                                                                      std::move(outcome.Result),
-                                                                     outcome.FullDigest, outcome.AbiDigest,
+                                                                     outcome.FullDigest,
                                                                      !m_EditorModuleIds.Contains(outcome.ModuleId)});
                     continue;
                 }
@@ -1817,10 +2157,12 @@ void NativeScriptManager::DispatchBuildBatch(std::vector<StaleModule> staleModul
                     if (outcome.Result.Registered)
                     {
                         RecordLoadedBuild(outcome.BuildDir, outcome.ActiveDir, outcome.ModuleId, outcome.FullDigest,
-                                          outcome.AbiDigest, outcome.Dll);
+                                          outcome.Dll);
                         if (m_OnAfterReload)
                             m_OnAfterReload();
                     }
+                    else
+                        LoadLastBuildAgain(outcome.ModuleId);
                     const auto swapEnd = std::chrono::steady_clock::now();
                     using SwapMs = std::chrono::duration<double, std::milli>;
                     Logger::Log::Info("[NativeScripting] module swap '{}' main-thread hitch: {:.2f} ms "
@@ -1866,60 +2208,94 @@ void NativeScriptManager::ProcessMainThreadTasks()
             m_MainThreadTasks.pop();
         }
         task(); // run outside the lock — the task may load/register and re-enter
+        ++m_AppliedBuilds;
     }
+}
+
+std::string NativeScriptManager::DescribeRepairOfMark(const std::string& moduleId) const
+{
+    const NativeBuildConfig* config = ConfigOf(moduleId);
+    if (!config)
+        return "Open the project in an editor of this engine, which builds its scripts again. Export an exported game again.";
+    const std::string mismatch = DescribeSdkMismatch(*config);
+    return mismatch.empty() ? "Save a source of the module, which builds it again." : mismatch;
+}
+
+std::string NativeScriptManager::DescribeRepairOfStart(const NativeBuildConfig* config)
+{
+    if (!config)
+        return "Repair that code in the project, then export the game again.";
+    return config->SourceDir.empty() ? "" : "Repair that code, then save the file.";
+}
+
+std::string NativeScriptManager::DescribeSdkMismatch(const NativeBuildConfig& config) const
+{
+    if (config.EngineInterfaceHeader.empty())
+        return {}; // the config names no SDK
+    const std::optional<SdkInterface> sdk = ReadSdkInterface(config.EngineInterfaceHeader);
+    if (!sdk)
+        return DescribeIncompleteSdk(config);
+    if (*sdk == config.Interface && sdk->Engine == EngineInterface() &&
+        (m_EditorInterface == 0u || sdk->Editor == m_EditorInterface))
+        return {};
+    return config.InstalledSdk ? "The engine was updated while the editor runs. Start the editor again."
+                               : "The engine was built again. Build the Editor to its end, and start it again.";
+}
+
+bool NativeScriptManager::IsBuiltFor(const NativeBuildConfig& config, const std::filesystem::path& dll) const
+{
+    const ModuleMarkRead read = ReadModuleMark(dll);
+    return DescribeModuleMarkMismatch(HostModuleMark(m_EditorInterface), read).empty() &&
+           read.Mark->PackageDefinitions == HashPackageDefinitions(config.PackageDefinitions);
 }
 
 void NativeScriptManager::ComputeDigests(const NativeBuildConfig& config, std::string& outFull,
-                                         std::string& outAbi) const
+                                         std::uint64_t& outFoldersHash) const
 {
-    // ABI inputs first — config + the engine binary's link stamp (which every relink changes) +
-    // compile-definitions. The hash after just these IS the ABI digest: a cached DLL whose ABI
-    // digest still matches was built against the same engine, so it is safe to optimistic-load.
-    // An engine that cannot be identified leaves both digests empty, which matches no record.
-    const std::optional<std::uint64_t> hash = HashEngineAbiInputs(config);
-    if (!hash)
-    {
-        outAbi.clear();
-        outFull.clear();
-        return;
-    }
-    outAbi = ToHexDigest(*hash);
-
-    // Continue the SAME running hash over the watched sources -> the full digest, which
-    // additionally differs on any source edit/add/remove. Keeping the ABI inputs as the
-    // prefix is what makes the ABI digest a snapshot of the full digest mid-stream.
-    outFull = ToHexDigest(NativeSourceTree(config).Hash(*hash));
+    const NativeSourceTree tree(config);
+    outFoldersHash = tree.HashFolders(HashEngineInputs(config));
+    outFull = ToHexDigest(tree.HashIncludedFiles(outFoldersHash, std::filesystem::file_time_type::max()));
 }
 
 bool NativeScriptManager::TryLoadPrebuiltPackageModule(const NativeBuildConfig& config,
+                                                       const std::vector<std::string>* packageDefinitions,
                                                        NativeBuildResult& outResult)
 {
     if (config.PrebuiltDir.empty())
         return false;
 
-    const PrebuiltModuleLookup lookup =
-        FindPrebuiltModule(config.PrebuiltDir, HostToolchainFingerprint(), config.ModuleName,
-                           ComputeEngineAbiDigest(config));
+    const PrebuiltModuleLookup lookup = FindPrebuiltModule(config.PrebuiltDir, HostModuleMark(m_EditorInterface),
+                                                           config.ModuleName, packageDefinitions);
     if (lookup.Dll.empty())
     {
-        Logger::Log::Info("[NativeScripting] module '{}': prebuilt binaries unusable — {}; "
-                          "building from source",
-                          config.ModuleName, lookup.Reason);
+        outResult.Error = lookup.Reason;
         return false;
     }
+    // No prune visits the folder of the shipped binaries.
+    RemoveCopiesOfEndedProcesses(lookup.Dll.parent_path(), config.ModuleName);
     if (!LoadCachedDll(lookup.Dll, config.ModuleName, outResult))
-    {
-        // The DLL's own exported fingerprint handshake (LoadModule) is the
-        // final gate; a refusal there means the shipped marker lied.
-        Logger::Log::Warning("[NativeScripting] module '{}': prebuilt '{}' failed to load ({}); "
-                             "building from source",
-                             config.ModuleName, PathToUtf8(lookup.Dll), outResult.Error);
-        outResult = NativeBuildResult{};
         return false;
-    }
     Logger::Log::Info("[NativeScripting] module '{}': loaded prebuilt binary '{}' (no build)",
                       config.ModuleName, PathToUtf8(lookup.Dll));
     return true;
+}
+
+bool NativeScriptManager::BuildsInPlaceOfPrebuilt(const NativeBuildConfig& config, NativeBuildResult& result) const
+{
+    const std::string finished = "package '" + (config.PackageName.empty() ? config.ModuleName : config.PackageName) +
+                                 "': its finished module '" + config.ModuleName + "' ";
+    std::string reason = std::exchange(result, NativeBuildResult{}).Error;
+    if (reason.ends_with('.'))
+        reason.pop_back();
+    if (!config.SourceDir.empty() && HasWatchedNativeSource(config.SourceDir))
+    {
+        Logger::Log::Info("[NativeScripting] {}is not used: {}. The module builds from its sources.", finished, reason);
+        return true;
+    }
+    result.ModuleId = config.ModuleName;
+    return LogFail(result, finished + "does not load: " + reason +
+                               ". The package has no sources. Get a new version of it, or ask its author to build it "
+                               "again with this engine.");
 }
 
 bool NativeScriptManager::LoadCachedDll(const std::filesystem::path& dll, const std::string& moduleId,
@@ -1928,8 +2304,33 @@ bool NativeScriptManager::LoadCachedDll(const std::filesystem::path& dll, const 
     std::error_code ec;
     if (!std::filesystem::exists(dll, ec))
         return false;
+    if (m_OnBeforeReload)
+        m_OnBeforeReload();
     LoadModule(dll, moduleId, result);
     return result.Registered; // a stale/invalid cached DLL falls through to a fresh build
+}
+
+void NativeScriptManager::LoadLastBuildAgain(const std::string& moduleId)
+{
+    const NativeBuildConfig* config = ConfigOf(moduleId);
+    const std::filesystem::path build = MappedBuild(moduleId);
+    if (!config || build.empty() || !IsBuildOf(*config, build) || IsLive(*config))
+        return;
+    NativeBuildResult result;
+    if (!LoadCachedDll(build, moduleId, result))
+    {
+        Logger::Log::Error("[NativeScripting] native module '{}': the engine refused the new build, and the last build "
+                           "does not load again. A scene that holds the module's components cannot be saved until the "
+                           "module loads. Repair the module, then save one of its source files. Reason: {}",
+                           moduleId, result.Error.empty() ? "'" + PathToUtf8(build) + "' is missing" : result.Error);
+        return;
+    }
+    if (m_OnAfterReload)
+        m_OnAfterReload();
+    Logger::Log::Warning("[NativeScripting] native module '{}': the engine refused the new build, so the last build is "
+                         "loaded again and the scenes keep the module's components. Repair the module, then save one "
+                         "of its source files.",
+                         moduleId);
 }
 
 } // namespace NativeScripting

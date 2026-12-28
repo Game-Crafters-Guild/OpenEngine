@@ -1,5 +1,7 @@
 #include "TerrainGrass/GrassPlacementElisionInputs.h"
 
+#include "Terrain/TerrainTypes.h"
+
 #include <gtest/gtest.h>
 
 #include <array>
@@ -65,6 +67,38 @@ TEST(GrassPlacementElision, IdenticalInputsProduceIdenticalBytes)
     const Rendering::ElisionInputBlob second = Build(fixture.Make());
     EXPECT_TRUE(first == second);
     EXPECT_GT(first.SizeBytes(), 0u);
+}
+
+// Placement never reads wind. A moving gust must leave both terrain rows reusable, while an
+// edit on either side of the wind fields must still invalidate the placement.
+TEST(GrassPlacementElision, WindAloneKeepsEveryTerrainPlacement)
+{
+    const Fixture fixture;
+    std::array<Terrain::TerrainGPUParams, 2> rows{};
+    auto inputs = fixture.Make();
+    inputs.TerrainParams = {reinterpret_cast<const uint8*>(rows.data()), sizeof(rows)};
+    const auto base = Build(inputs);
+    for (auto& row : rows)
+    {
+        row.GrassWindStrength = 0.25f;
+        row.GrassWindRestingLean = 0.4f;
+        row.GrassWindFlutterAmount = 0.6f;
+        row.GrassWindFlutterSpeed = 1.0f;
+        EXPECT_TRUE(Build(inputs) == base);
+
+        row.GrassRange += 1.0f;
+        EXPECT_FALSE(Build(inputs) == base);
+        row.GrassRange -= 1.0f;
+        ++row.GrassLayerIndex;
+        EXPECT_FALSE(Build(inputs) == base);
+        --row.GrassLayerIndex;
+        ++row.GrassBacklightColor;
+        EXPECT_FALSE(Build(inputs) == base);
+        --row.GrassBacklightColor;
+        ++row.GrassBladeSegments;
+        EXPECT_FALSE(Build(inputs) == base);
+        --row.GrassBladeSegments;
+    }
 }
 
 // The other half: every term the kernels read must be able to force a recompute. A term left out

@@ -8,23 +8,31 @@
 #include <cstring>
 #include <iterator>
 #include <limits>
+#include <span>
 #include <string>
 #include <utility>
 
+#include "Engine/Rendering/DDGIEligibleView.h"
 #include "Engine/Rendering/DDGIGlossyAtlasLayout.h"
 #include "Engine/Rendering/DDGIEmissive.h"
 #include "Engine/Rendering/DDGIMaterialMapAtlas.h"
 #include "Engine/Rendering/DDGISceneService.h"
 #include "Engine/Rendering/DDGISkinnedGeometry.h"
+#include "Engine/Rendering/GIStaticSetTracker.h"
+#include "Engine/Rendering/GITraceSceneService.h"
+#include "Engine/Rendering/GIWorldLightGrid.h"
+#include "Engine/Rendering/GIWorldRadianceCache.h"
 #include "Engine/Rendering/IEnvironmentSource.h"  // complete type for GetFeature<ImageBasedLightingFeature>
 #include "Engine/Rendering/ImageBasedLightingFeature.h"
-#include "Engine/Rendering/Pipeline/Nodes/PipelineNodeUtils.h"  // Pipeline::Nodes::Detail::BindStorageImageByName
 #include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "Engine/Rendering/ViewRegistry.h"
 #include "Logger/Logger.h"
 #include "Mathematics/Interpolation.h"
 #include "Mathematics/Matrix4x4.h"
 #include "Mathematics/Vector4.h"
+#include "Mathematics/VectorOps.h"
+#include "Platform/ThermalState.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/GPUScene.h"
 #include "Rendering/Core/NamedDescriptorWriter.h"
@@ -60,6 +68,31 @@ uint64_t DepthStateBytes(int32_t probeTotal, int32_t depthTile)
            sizeof(float) * 4;
 }
 
+// Writes zero into a cascade's irradiance and depth atlases each time the grid
+// clears. The trace samples both as the previous field before this tick's
+// upload writes them, and a zero field gives no bounce light.
+void DeclareAtlasClear(Rendering::RenderGraph::RGFrame& frame, Rendering::RenderGraph::RGTexture irradiance,
+                       Rendering::RenderGraph::RGTexture depth, const char* passName)
+{
+    namespace RG = Rendering::RenderGraph;
+    frame.AddPass(
+        passName, Rendering::PassPhase::kEarlySetup,
+        [irradiance, depth](RG::RGPassBuilder& p)
+        {
+            p.PreventCulling();
+            p.Write(irradiance, RG::RGTextureWrite::CopyDst);
+            p.Write(depth, RG::RGTextureWrite::CopyDst);
+        },
+        [irradiance, depth](RG::RGContext& ctx)
+        {
+            if (!ctx.Cmd)
+                return;
+            const ColorLinear kZero(0.0f, 0.0f, 0.0f, 0.0f);
+            ctx.Cmd->ClearColorImageSubresource(ctx.GetTexture(irradiance), 0, 0, kZero);
+            ctx.Cmd->ClearColorImageSubresource(ctx.GetTexture(depth), 0, 0, kZero);
+        });
+}
+
 // One float per irradiance texel — see CascadeGrid::TemporalState.
 uint64_t TemporalStateBytes(int32_t probeTotal)
 {
@@ -68,7 +101,6 @@ uint64_t TemporalStateBytes(int32_t probeTotal)
 
 constexpr int32_t kMinProbesPerAxis = 2;
 constexpr int32_t kMaxProbesPerAxis = 32;
-constexpr float kMaxSaneWorldUnits = 1.0e6f;
 
 // Metres between neighbouring probes on one axis: a row of N probes has N-1
 // gaps. GLSL mirror: GE_DDGIProbeMaxDistance's spacing.
@@ -127,54 +159,10 @@ uint64_t GlossyHistoryBytes(int32_t probeTotal)
     return n * texels * (sizeof(float) * 4 + sizeof(float));
 }
 
-// std430-friendly packed light record, laid out to match
-// Includes/light_packed_fields.glsl EXACTLY — the same field list
-// Includes/ddgi_hit_shade.glsl's GE_DDGILightPacked struct is generated
-// from, and the same layout Pipeline::Nodes::LightUploadNode's
-// (file-local, non-exported) GPULightPacked already uses for the forward
-// pass's own LightBuffer. DDGI cannot bind THAT buffer directly — it is
-// republished per-view by a perView=true node, invisible to this frame-scope
-// feature's Declare — so it packs an independent copy from the same CPU
-// source (RenderServices::GetWorldLights). Two packers, one field list; if
-// light_packed_fields.glsl ever changes, both must change together (a
-// shared packer function is a reasonable follow-up once a third consumer
-// makes the duplication actually cost something).
-struct DDGIPackedLight
-{
-    uint32_t type = 0;
-    uint32_t castsShadows = 0;
-    uint32_t areaShape = 0;
-    uint32_t castsLight = 1;
-    float positionWS[3] = {};
-    float range = 0.0f;
-    float directionWS[3] = {};
-    float intensity = 0.0f;
-    float color[3] = {};
-    float areaWidth = 1.0f;
-    float areaHeight = 1.0f;
-    float areaRadius = 0.5f;
-    float decay = 2.0f;
-    float spotCosInner = 1.0f;
-    float spotCosOuter = 1.0f;
-    float fogContribution = 1.0f;
-    float fogDensityBoost = 0.0f;
-    float fogOriginFade = 0.2f;
-    float areaRightWS[3] = {1.0f, 0.0f, 0.0f};
-    float fogAnisotropy = 0.25f;
-    float areaUpWS[3] = {0.0f, 1.0f, 0.0f};
-    float falloffMode = 0.0f;
-    int32_t shadowSlot = -1;  // unshadowed for DDGI NEE purposes (probes ignore point-shadow atlas slots)
-    int32_t shadowSlotReserved[3] = {-1, -1, -1};
-};
-static_assert(sizeof(DDGIPackedLight) == 144, "must match light_packed_fields.glsl's stride");
-
-constexpr uint32_t kDDGIMaxLights = 256;  // NEE loop cost bound — see ddgi_hit_shade.glsl's cost note
-
 // A published emitter proxy is a LOCAL light: without a finite range every
 // probe in the volume shades against it whatever the distance. Scaled off the
 // source radius rather than fixed, so a large emitter reaches proportionally
 // further, with a floor so a tiny one still lights its immediate surroundings.
-constexpr float GE_PI_F = 3.14159265358979323846f;
 constexpr float kDDGIEmitterRangeScale = 32.0f;
 constexpr float kDDGIEmitterMinRange = 8.0f;
 }  // namespace
@@ -188,15 +176,19 @@ DDGIProbeFeature::~DDGIProbeFeature()
     m_VariabilityRing.Destroy(m_Device);
     if (m_ProbeStateFallback.IsValid() && m_Device)
         m_Device->DestroyBuffer(m_ProbeStateFallback);
-    if (m_SceneAS && m_TlasSlot.IsValid())
-        m_SceneAS->ReleaseTlasChannel(m_TlasSlot);
-    for (const RetiredBuffer& r : m_RetiredInstanceBuffers)
-        if (r.Buffer.IsValid() && m_Device)
-            m_Device->DestroyBuffer(r.Buffer);
-    if (m_TlasInstanceStaging.IsValid() && m_Device)
-        m_Device->DestroyBuffer(m_TlasInstanceStaging);
+    ReleaseHardwareLane();
     m_SceneService.reset();  // destroys its own GPU buffers before m_Device dangles
     m_MapAtlas.reset();   // ...and so does the atlas (which the service points at)
+}
+
+uint64_t DDGIProbeFeature::GetSoftwareSceneMemoryBytes() const
+{
+    return m_SceneService ? m_SceneService->GetSoftwareSceneMemoryBytes() : 0u;
+}
+
+uint64_t DDGIProbeFeature::GetMapAtlasMemoryBytes() const
+{
+    return m_MapAtlas ? m_MapAtlas->GetTotalGpuBytes() : 0u;
 }
 
 bool DDGIProbeFeature::Initialize(Rendering::IDevice* device, SceneAccelerationStructureService* sceneAS,
@@ -262,15 +254,7 @@ void DDGIProbeFeature::OnDeviceRebuilt(Rendering::IDevice* device)
     m_AtlasSampler = {};
     m_GlossyResolveDepthSampler = {};
     m_ProbeStateFallback = {};
-    m_RetiredInstanceBuffers.clear();
-    m_TlasInstanceStaging = {};
-    m_StagedInstanceHash = 0;
-    m_TlasContentValid = false;
-    m_BuiltInstanceHash = 0;
-    m_TlasBuildExecuted.reset();
-    m_PendingTlasHash = 0;
-    m_HaveContentEpoch = false;
-    m_LastContentEpoch = 0;
+    m_TlasSlot = {};
     m_C0Refl = {};
     m_C1Refl = {};
     m_Classify = {};
@@ -287,11 +271,16 @@ void DDGIProbeFeature::OnDeviceRebuilt(Rendering::IDevice* device)
     // the next Throttle tick re-creates it (ExposureReadbackFeature's rule).
     m_VariabilityRing.Destroy(device);
     m_SolveBudget.SetConvergedThrottle(false);
+    m_HaveObservedStaticSet = false;
+    m_LastObservedChangeFrame = 0;
+    m_LastObservedVolumeGenSig = 0;
+    m_HasRadianceCacheState = false;
     m_RoughBlend = {};
     m_RoughUpload = {};
     m_GlossyBlend = {};
     m_GlossyUpload = {};
     m_MapBlit = {};
+    m_MapMip = {};
     m_SwRefit = {};
 
     // The skinned cache is device-scoped end to end — posed buffers,
@@ -399,6 +388,7 @@ void DDGIProbeFeature::SetActiveVolume(const DDGIVolumeDesc& desc)
         // (ComputeFineCascadeBounds always derives from m_Volume fresh).
         m_C0.NeedsClear = true;
         m_C1.NeedsClear = true;
+        m_HaveObservedStaticSet = false;
     }
     else if (fineCascadeGeometryChanged)
     {
@@ -408,43 +398,7 @@ void DDGIProbeFeature::SetActiveVolume(const DDGIVolumeDesc& desc)
 
 bool DDGIProbeFeature::LoadKernel(const char* shaderPkgPath, KernelPipeline& out, const char* debugName)
 {
-    if (out.LoadAttempted)
-        return out.PipelineId.IsValid();
-    out.LoadAttempted = true;
-
-    Rendering::ShaderPackage pkg{};
-    std::string loadErr;
-    if (!Rendering::LoadShaderPkg(shaderPkgPath, m_Device->PreferredShaderSource(), pkg, &loadErr))
-    {
-        Logger::Log::Warning("DDGIProbeFeature: failed to load {}: {}", shaderPkgPath, loadErr);
-        return false;
-    }
-    auto itCs = pkg.stageBytes.find("cs");
-    if (itCs == pkg.stageBytes.end() || itCs->second.empty())
-    {
-        Logger::Log::Warning("DDGIProbeFeature: {} missing cs stage", shaderPkgPath);
-        return false;
-    }
-
-    out.Meta = std::make_unique<Rendering::ShaderMeta>(std::move(pkg.meta));
-
-    Rendering::ComputePipelineDesc cd{};
-    cd.ComputeShader = std::make_shared<const std::vector<uint8_t>>(std::move(itCs->second));
-    cd.DebugName = debugName;
-
-    out.Set0Layout = Rendering::DescriptorSetLayoutDesc{};
-    auto patchLayout = [&](uint32_t setIndex, Rendering::DescriptorSetLayoutDesc& dsl)
-    {
-        if (setIndex == 0)
-            out.Set0Layout = dsl;
-    };
-    std::string err;
-    Rendering::MaterialHelper::ApplyShaderMetaToComputeDesc(
-        *m_Device, *out.Meta, cd, Rendering::MaterialBuilder::MergeMode::Auto, {true, 128}, patchLayout,
-        &err);
-
-    out.PipelineId = m_Device->InternComputePipeline(std::move(cd));
-    return out.PipelineId.IsValid();
+    return LoadDDGIComputeKernel(m_Device, shaderPkgPath, out, debugName);
 }
 
 void DDGIProbeFeature::LoadKernelsIfNeeded()
@@ -465,6 +419,7 @@ void DDGIProbeFeature::LoadKernelsIfNeeded()
     LoadKernel("Shaders/ddgi_glossy_blend.shaderpkg", m_GlossyBlend, "DDGI.GlossyBlend");
     LoadKernel("Shaders/ddgi_glossy_upload.shaderpkg", m_GlossyUpload, "DDGI.GlossyUpload");
     LoadKernel("Shaders/ddgi_map_atlas_blit.shaderpkg", m_MapBlit, "DDGI.MapBlit");
+    LoadKernel("Shaders/ddgi_map_atlas_mip.shaderpkg", m_MapMip, "DDGI.MapMip");
 }
 
 Mathematics::Vector3 DDGIProbeFeature::ComputeVolumeHalfExtents(const Mathematics::Matrix4x4& worldMatrix)
@@ -649,7 +604,8 @@ bool DDGIProbeFeature::EnsureCascadeGpuResources(CascadeGrid& grid, const Mathem
     Rendering::BufferDesc rayDesc{};
     rayDesc.size = static_cast<uint64_t>(grid.ProbeTotal) * static_cast<uint64_t>(grid.AllocatedRaysPerProbe) *
                   sizeof(float) * 4;
-    rayDesc.usage = static_cast<uint32_t>(Rendering::BufferUsage::Storage);
+    rayDesc.usage = static_cast<uint32_t>(Rendering::BufferUsage::Storage) |
+                    static_cast<uint32_t>(Rendering::BufferUsage::TransferSrc);
     rayDesc.memoryUsage = Rendering::BufferMemoryUsage::DeviceLocal;
     rayDesc.debugName = names.RayBuffer;
     grid.RayBuffer = m_Device->CreateBuffer(rayDesc);
@@ -691,8 +647,10 @@ bool DDGIProbeFeature::EnsureCascadeGpuResources(CascadeGrid& grid, const Mathem
     atlasDesc.arrayLayers = 1;
     atlasDesc.sampleCount = 1;
     atlasDesc.format = static_cast<uint32_t>(kProbeAtlasFormat);
+    // TransferDst: DeclareAtlasClear writes both atlases each time the grid clears.
     atlasDesc.usage = static_cast<uint32_t>(Rendering::TextureUsage::UnorderedAccess |
-                                            Rendering::TextureUsage::ShaderResource);
+                                            Rendering::TextureUsage::ShaderResource |
+                                            Rendering::TextureUsage::TransferDst);
     // Upload storage-writes these atlases and the trace SAMPLES them, so their
     // sampled descriptors must claim GENERAL rather than ping-ponging the layout
     // every frame — ShadowMinMaxPyramid.cpp states the same invariant for the
@@ -815,6 +773,7 @@ void DDGIProbeFeature::DispatchClear(Rendering::RenderGraph::RGFrame& frame, Ren
         passName, Rendering::PassPhase::kEarlySetup,
         [targetRG](RG::RGPassBuilder& p)
         {
+            p.RequestAsyncCompute();
             p.PreventCulling();
             p.Write(targetRG, RG::RGBufferWrite::Storage);
         },
@@ -949,6 +908,9 @@ Rendering::BufferHandle DDGIProbeFeature::UploadCascadeVolumeData(CascadeGrid& g
     ubo.Params2[3] = GlossyResolveConsumeActive() ? 1 : 0;
     WriteGridMinCell(gridMinCell, ubo.GridMinCell);
     std::memcpy(mapped, &ubo, sizeof(ubo));
+    // The slot stays mapped across frames. WebGPU publishes such a mapping only
+    // through declared ranges after its first submit (IDevice::FlushMappedRange).
+    device->FlushMappedRange(slot, 0, sizeof(ubo));
     return slot;
 }
 
@@ -1088,7 +1050,7 @@ void DDGIProbeFeature::DeclareCascadeGridPasses(Rendering::RenderGraph::RGFrame&
     // phase is a sort key among ready clusters rather than a partition, so the
     // ordering that actually binds is the declared edge: DispatchClear writes
     // each target through an imported RGBuffer and the trace/blend read the
-    // same physical handle. Four targets: irradiance/depth state default to
+    // same physical handle. The state buffers and both atlases default to
     // zero; probe state defaults to zero offset + ACTIVE (w=1), so a freshly
     // allocated probe is usable immediately rather than spuriously excluded
     // until its first classify tick lands.
@@ -1115,14 +1077,20 @@ void DDGIProbeFeature::DeclareCascadeGridPasses(Rendering::RenderGraph::RGFrame&
         // fails to execute cannot expose uninitialized allocation contents.
         // Windowed uploads refresh only the probes visited this tick; the
         // allocation-wide clear is therefore required before the first window.
-        // Blend kernels separately reject non-finite traced radiance and
-        // discard poisoned history before arithmetic. A bad later trace can
-        // darken one visit but cannot permanently contaminate the state.
+        // Blend kernels reject traced radiance that is not finite or has a
+        // negative channel, and reset such history before arithmetic.
         // The -1 hit distance uses the same miss encoding as traced rays.
         const Mathematics::Vector4 rayMissFill(0.0f, 0.0f, 0.0f, -1.0f);
         const uint32_t rayElementCount =
             static_cast<uint32_t>(grid.ProbeTotal) * static_cast<uint32_t>(grid.AllocatedRaysPerProbe);
         DispatchClear(frame, grid.RayBuffer, rayElementCount, rayMissFill, names.ClearRayBuffer);
+        // The trace below samples the atlases before this tick's upload writes them.
+        DeclareAtlasClear(frame,
+                          frame.ImportExternalTexture(names.IrradianceAtlas, grid.IrradianceAtlas,
+                                                      Rendering::ResourceState::UnorderedAccess),
+                          frame.ImportExternalTexture(names.DepthAtlas, grid.DepthAtlas,
+                                                      Rendering::ResourceState::UnorderedAccess),
+                          names.ClearAtlases);
         grid.NeedsClear = false;
     }
 
@@ -1178,13 +1146,17 @@ void DDGIProbeFeature::DeclareCascadeGridPasses(Rendering::RenderGraph::RGFrame&
     // state nothing reads. Skipping it is what makes 0 the free A/B control
     // against Adaptive rather than merely a visual one, and matches the
     // reference's own `if (classifyStrength > 0)` prep gate (gi_probes.js:2690).
+    // Shift probe lattice origins into the active trace anchor sector frame so classify and trace
+    // rays align with the anchor-relative TLAS/BVH and packed lights (invariant at sector (0,0,0)).
+    const Mathematics::Vector3 traceGridMin = gridMinWS - shared.AnchorOriginWS;
+
     if (m_Volume.ProbePlacement == Components::DDGIProbePlacement::Adaptive && classifyKernelReady &&
         m_Volume.ClassifyStrength > 0.0f)
     {
         ClassifyParamsUBO cp{};
-        cp.GridMinWS[0] = gridMinWS[0];
-        cp.GridMinWS[1] = gridMinWS[1];
-        cp.GridMinWS[2] = gridMinWS[2];
+        cp.GridMinWS[0] = traceGridMin[0];
+        cp.GridMinWS[1] = traceGridMin[1];
+        cp.GridMinWS[2] = traceGridMin[2];
         cp.GridSizeWS[0] = gridSizeWS[0];
         cp.GridSizeWS[1] = gridSizeWS[1];
         cp.GridSizeWS[2] = gridSizeWS[2];
@@ -1221,6 +1193,7 @@ void DDGIProbeFeature::DeclareCascadeGridPasses(Rendering::RenderGraph::RGFrame&
                     [swNodesRG = shared.SwNodesRG, swVertexDataRG = shared.SwVertexDataRG,
                      swPackedSceneRG = shared.SwPackedSceneRG, probeCellRG, probeStateRG](RG::RGPassBuilder& p)
                     {
+                        p.RequestAsyncCompute();
                         p.PreventCulling();
                         p.Read(swPackedSceneRG, RG::RGBufferRead::Storage);
                         // Order after the skinned BVH refit's writes — the
@@ -1285,15 +1258,18 @@ void DDGIProbeFeature::DeclareCascadeGridPasses(Rendering::RenderGraph::RGFrame&
                 const RG::RGAccelerationStructure tlasRG = frame.ImportAccelerationStructure("DDGI.TLAS", tlasSlot);
                 frame.AddComputePass(
                     names.Classify, Rendering::PassPhase::kEarlySetup,
-                    [probeCellRG, probeStateRG, tlasRG](RG::RGPassBuilder& p)
+                    [probeCellRG, probeStateRG, tlasRG, instancesRG = shared.GpuInstancesRG](RG::RGPassBuilder& p)
                     {
+                        p.RequestAsyncCompute();
                         p.PreventCulling();
                         p.Read(tlasRG);
+                        p.Read(instancesRG, RG::RGBufferRead::Storage);
                         p.Write(probeCellRG, RG::RGBufferWrite::Storage);
                         p.Write(probeStateRG, RG::RGBufferWrite::Storage);
                     },
                     [this, classifyUb, probeStateBuf, probeStateBytes, probeCellBuf, probeCellBytes, classifyPipe,
-                     classifyLayout, classifyMeta, probesThisTick, tlasSlot](RG::RGContext& ctx)
+                     classifyLayout, classifyMeta, probesThisTick, tlasSlot, gpuInstanceBuffer = shared.GpuInstanceBuffer,
+                     gpuInstanceBytes = shared.GpuInstanceBytes](RG::RGContext& ctx)
                     {
                         auto* dev = ctx.GetDevice();
                         auto* cl = ctx.Cmd;
@@ -1310,6 +1286,9 @@ void DDGIProbeFeature::DeclareCascadeGridPasses(Rendering::RenderGraph::RGFrame&
                                             sizeof(ClassifyParamsUBO));
                         wd.AddStorageBuffer("DDGIProbeState", probeStateBuf, 0, probeStateBytes);
                         wd.AddStorageBuffer("DDGIProbeCellRW", probeCellBuf, 0, probeCellBytes);
+                        // The sidedness of a back-face hit's instance (GPUInstance flag bit 12,
+                        // kInstanceFlagDoubleSided).
+                        wd.AddStorageBuffer("DDGIInstanceBuffer", gpuInstanceBuffer, 0, gpuInstanceBytes);
                         if (!wd.TryAddAccelerationStructure("uTlas", tlasSlot))
                         {
                             m_HardwareLaneFailed.store(true, std::memory_order_release);
@@ -1372,9 +1351,9 @@ void DDGIProbeFeature::DeclareCascadeGridPasses(Rendering::RenderGraph::RGFrame&
                   "must match ddgi_trace_sw.comp's DDGIVolumeParams");
 
     TraceParamsUBO tp{};
-    tp.GridMinWS[0] = gridMinWS[0];
-    tp.GridMinWS[1] = gridMinWS[1];
-    tp.GridMinWS[2] = gridMinWS[2];
+    tp.GridMinWS[0] = traceGridMin[0];
+    tp.GridMinWS[1] = traceGridMin[1];
+    tp.GridMinWS[2] = traceGridMin[2];
     // The previous-frame depth atlas's interior tile resolution, for the
     // recursive bounce's Chebyshev gather (GE_DDGIDepthTexelUV) — rides the
     // .w lane the kernels' grid math ignores, like BounceIntensity below.
@@ -1443,9 +1422,14 @@ void DDGIProbeFeature::DeclareCascadeGridPasses(Rendering::RenderGraph::RGFrame&
         mapAtlasTracked
             ? frame.ImportExternalTexture("DDGI.MaterialMapAtlas", shared.MapAtlas,
                                           Rendering::ResourceState::ShaderResource,
-                                          Rendering::TextureFormat::RGBA8_UNORM, 1,
-                                          std::max(m_MapAtlas->GetLayerCount(), 1u))
+                                          Rendering::TextureFormat::RGBA8_UNORM,
+                                          DDGIMaterialMapAtlas::kMipCount,
+                                          m_MapAtlas->GetTextureLayerCount())
             : RG::RGTexture{};
+    const RG::RGBuffer mapTableRG =
+        shared.MapTable.IsValid()
+            ? frame.ImportExternalBuffer("DDGI.MaterialMapTable", shared.MapTable, shared.MapTableBytes)
+            : RG::RGBuffer{};
     // The miss path samples the IBL irradiance cube, which the sky bake writes in
     // the frames after a scene opens. Importing it under the bake's name and
     // handle lands on the same graph resource, so the traces are ordered after
@@ -1483,6 +1467,22 @@ void DDGIProbeFeature::DeclareCascadeGridPasses(Rendering::RenderGraph::RGFrame&
         if (!traceUb.Valid())
             return;
         *traceUb.Ptr = tp;
+        if (&grid == &m_C0)
+        {
+            m_TickC0TraceParamsBuffer = traceUb.Buffer;
+            m_TickC0TraceParamsOffset = traceUb.Offset;
+            m_TickC0TraceParamsBytes = sizeof(TraceParamsUBO);
+            m_TickC0ProbeStateBuffer = probeStateBufTrace;
+            m_TickC0ProbeStateBytes = probeStateBytesTrace;
+        }
+        else if (&grid == &m_C1)
+        {
+            m_TickC1TraceParamsBuffer = traceUb.Buffer;
+            m_TickC1TraceParamsOffset = traceUb.Offset;
+            m_TickC1TraceParamsBytes = sizeof(TraceParamsUBO);
+            m_TickC1ProbeStateBuffer = probeStateBufTrace;
+            m_TickC1ProbeStateBytes = probeStateBytesTrace;
+        }
 
         const Rendering::ComputePipelineId tracePipe = m_TraceHw.PipelineId;
         const Rendering::DescriptorSetLayoutDesc traceLayout = m_TraceHw.Set0Layout;
@@ -1490,17 +1490,74 @@ void DDGIProbeFeature::DeclareCascadeGridPasses(Rendering::RenderGraph::RGFrame&
         const Rendering::TlasSlotHandle tlasSlot = m_TlasSlot;
         const RG::RGAccelerationStructure tlasRG = frame.ImportAccelerationStructure("DDGI.TLAS", tlasSlot);
 
+        const bool cacheReady = m_TickRadianceCache.IsValidFor(frame);
+        const GIWorldRadianceCache::FrameBindings cache =
+            cacheReady ? m_TickRadianceCache : GIWorldRadianceCache::FrameBindings{};
+        const GIWorldLightGrid::FrameBindings lightGrid = m_TickLightGrid;
+        Rendering::BufferHandle fallbackCacheParamsBuf{};
+        uint64_t fallbackCacheParamsOffset = 0u;
+        Rendering::BufferHandle fallbackCacheDummyBuf{};
+        uint64_t fallbackCacheDummyOffset = 0u;
+        if (!cache.Valid)
+        {
+            auto disabledUb = frame.AllocUpload<GIWorldRadianceCache::ParamsGPU>();
+            auto dummySsbo = frame.AllocUpload(256u, 256u);
+            if (!disabledUb.Valid() || !dummySsbo.Ptr)
+                return;
+            *disabledUb.Ptr = GIWorldRadianceCache::ParamsGPU{};
+            std::memset(dummySsbo.Ptr, 0, 256u);
+            fallbackCacheParamsBuf = disabledUb.Buffer;
+            fallbackCacheParamsOffset = disabledUb.Offset;
+            fallbackCacheDummyBuf = dummySsbo.Buffer;
+            fallbackCacheDummyOffset = dummySsbo.Offset;
+        }
+        Rendering::BufferHandle fallbackLgParamsBuf{};
+        uint64_t fallbackLgParamsOffset = 0u;
+        Rendering::BufferHandle fallbackLgDummyBuf{};
+        uint64_t fallbackLgDummyOffset = 0u;
+        if (!lightGrid.Valid)
+        {
+            auto disabledLgUb = frame.AllocUpload<GIWorldLightGrid::GridParamsGPU>();
+            auto dummyLgSsbo = frame.AllocUpload(sizeof(GIWorldLightGrid::LightTemporalGPU), 256u);
+            if (!disabledLgUb.Valid() || !dummyLgSsbo.Ptr)
+                return;
+            *disabledLgUb.Ptr = GIWorldLightGrid::GridParamsGPU{};
+            std::memset(dummyLgSsbo.Ptr, 0, sizeof(GIWorldLightGrid::LightTemporalGPU));
+            fallbackLgParamsBuf = disabledLgUb.Buffer;
+            fallbackLgParamsOffset = disabledLgUb.Offset;
+            fallbackLgDummyBuf = dummyLgSsbo.Buffer;
+            fallbackLgDummyOffset = dummyLgSsbo.Offset;
+        }
+
         frame.AddComputePass(
             names.TraceHW, Rendering::PassPhase::kDefault,
-            [mapAtlasRG, mapAtlasTracked, skyIrradianceRG, rayRG, irradianceRG, depthAtlasRG,
-             probeStateRG, tlasRG](RG::RGPassBuilder& p)
+            [mapAtlasRG, mapAtlasTracked, mapTableRG, skyIrradianceRG, rayRG, irradianceRG, depthAtlasRG,
+             probeStateRG, tlasRG, instancesRG = shared.GpuInstancesRG, cache, lightGrid](RG::RGPassBuilder& p)
             {
+                p.RequestAsyncCompute();
                 p.PreventCulling();
                 p.Read(tlasRG);
+                p.Read(instancesRG, RG::RGBufferRead::Storage);
                 if (mapAtlasTracked)
                     p.Read(mapAtlasRG, RG::RGTextureRead::Sampled);
+                if (mapTableRG.IsValid())
+                    p.Read(mapTableRG, RG::RGBufferRead::Storage);
                 if (skyIrradianceRG.IsValid())
                     p.Read(skyIrradianceRG, RG::RGTextureRead::Sampled);
+                if (cache.Valid)
+                {
+                    p.Read(cache.CheckRG, RG::RGBufferRead::Storage);
+                    p.Write(cache.CheckRG, RG::RGBufferWrite::Storage);
+                    p.Read(cache.PayloadRG, RG::RGBufferRead::Storage);
+                    p.Write(cache.PayloadRG, RG::RGBufferWrite::Storage);
+                    p.Read(cache.WorklistsRG, RG::RGBufferRead::Storage);
+                    p.Write(cache.WorklistsRG, RG::RGBufferWrite::Storage);
+                }
+                if (lightGrid.Valid)
+                {
+                    p.Read(lightGrid.CellMetaRG, RG::RGBufferRead::Storage);
+                    p.Read(lightGrid.CellIndicesRG, RG::RGBufferRead::Storage);
+                }
                 p.Write(rayRG, RG::RGBufferWrite::Storage);
                 p.Read(probeStateRG, RG::RGBufferRead::Storage);
                 p.Read(irradianceRG, RG::RGTextureRead::Sampled);
@@ -1521,7 +1578,10 @@ void DDGIProbeFeature::DeclareCascadeGridPasses(Rendering::RenderGraph::RGFrame&
              skinnedRowMap = shared.SkinnedRowMapBuffer, skinnedRowMapOffset = shared.SkinnedRowMapOffset,
              skinnedRowMapBytes = shared.SkinnedRowMapBytes, skinnedGeomRows = shared.SkinnedGeomRowsBuffer,
              skinnedGeomRowsOffset = shared.SkinnedGeomRowsOffset,
-             skinnedGeomRowsBytes = shared.SkinnedGeomRowsBytes, traceExecuted](RG::RGContext& ctx)
+             skinnedGeomRowsBytes = shared.SkinnedGeomRowsBytes, cache, fallbackCacheParamsBuf,
+             fallbackCacheParamsOffset, fallbackCacheDummyBuf, fallbackCacheDummyOffset,
+             lightGrid, fallbackLgParamsBuf, fallbackLgParamsOffset, fallbackLgDummyBuf,
+             fallbackLgDummyOffset, traceExecuted](RG::RGContext& ctx)
             {
                 auto* dev = ctx.GetDevice();
                 auto* cl = ctx.Cmd;
@@ -1553,10 +1613,54 @@ void DDGIProbeFeature::DeclareCascadeGridPasses(Rendering::RenderGraph::RGFrame&
                 }
                 wd.AddStorageBuffer("DDGIRayBuffer", rayBuf, 0, traceRayBytes);
                 wd.AddStorageBuffer("DDGIProbeStateRO", probeStateBufTrace, 0, probeStateBytesTrace);
-                // Textured base colour and emission. Both are skipped together
-                // when the scene has no maps at all: with no layer ever
-                // assigned every material record reads -1, so the kernel never
-                // samples the atlas and never indexes the table.
+                if (cache.Valid)
+                {
+                    wd.AddUniformBuffer("GICacheParams", cache.ParamsBuffer, cache.ParamsOffset,
+                                        cache.ParamsBytes);
+                    wd.AddStorageBuffer("GICacheCheck", ctx.GetBuffer(cache.CheckRG), 0u,
+                                        cache.CheckBytes);
+                    wd.AddStorageBuffer("GICachePayload", ctx.GetBuffer(cache.PayloadRG), 0u,
+                                        cache.PayloadBytes);
+                    wd.AddStorageBuffer("GICacheWorklists", ctx.GetBuffer(cache.WorklistsRG), 0u,
+                                        cache.WorklistsBytes);
+                    wd.AddStorageBuffer("GICacheNonStaticMask", cache.NonStaticMaskBuffer,
+                                        cache.NonStaticMaskOffset, cache.NonStaticMaskBytes);
+                }
+                else
+                {
+                    wd.AddUniformBuffer("GICacheParams", fallbackCacheParamsBuf, fallbackCacheParamsOffset,
+                                        sizeof(GIWorldRadianceCache::ParamsGPU));
+                    wd.AddStorageBuffer("GICacheCheck", fallbackCacheDummyBuf, fallbackCacheDummyOffset,
+                                        256u);
+                    wd.AddStorageBuffer("GICachePayload", fallbackCacheDummyBuf, fallbackCacheDummyOffset,
+                                        256u);
+                    wd.AddStorageBuffer("GICacheWorklists", fallbackCacheDummyBuf, fallbackCacheDummyOffset,
+                                        256u);
+                    wd.AddStorageBuffer("GICacheNonStaticMask", fallbackCacheDummyBuf, fallbackCacheDummyOffset,
+                                        256u);
+                }
+                if (lightGrid.Valid)
+                {
+                    wd.AddUniformBuffer("GILightGridParams", lightGrid.ParamsBuffer, lightGrid.ParamsOffset,
+                                        lightGrid.ParamsBytes);
+                    wd.AddStorageBuffer("GILightGridCellMeta", ctx.GetBuffer(lightGrid.CellMetaRG), 0u,
+                                        lightGrid.CellMetaBytes);
+                    wd.AddStorageBuffer("GILightGridCellIndices", ctx.GetBuffer(lightGrid.CellIndicesRG), 0u,
+                                        lightGrid.CellIndicesBytes);
+                    wd.AddStorageBuffer("GILightTemporalBuffer", lightGrid.TemporalBuffer,
+                                        lightGrid.TemporalOffset, lightGrid.TemporalBytes);
+                }
+                else
+                {
+                    wd.AddUniformBuffer("GILightGridParams", fallbackLgParamsBuf, fallbackLgParamsOffset,
+                                        sizeof(GIWorldLightGrid::GridParamsGPU));
+                    wd.AddStorageBuffer("GILightGridCellMeta", fallbackLgDummyBuf, fallbackLgDummyOffset,
+                                        sizeof(GIWorldLightGrid::LightTemporalGPU));
+                    wd.AddStorageBuffer("GILightGridCellIndices", fallbackLgDummyBuf, fallbackLgDummyOffset,
+                                        sizeof(GIWorldLightGrid::LightTemporalGPU));
+                    wd.AddStorageBuffer("GILightTemporalBuffer", fallbackLgDummyBuf, fallbackLgDummyOffset,
+                                        sizeof(GIWorldLightGrid::LightTemporalGPU));
+                }
                 if (mapAtlas.IsValid() && mapSampler.IsValid())
                     wd.AddCombinedImageSampler("ge_ddgiMapAtlas", mapAtlas, mapSampler);
                 if (mapTable.IsValid())
@@ -1573,9 +1677,6 @@ void DDGIProbeFeature::DeclareCascadeGridPasses(Rendering::RenderGraph::RGFrame&
                 Rendering::PipelineHandle pipe = ctx.GetOrCreatePipelineVariant(tracePipe);
                 if (!pipe.IsValid())
                 {
-                    // See classify's identical handling above and
-                    // m_HardwareLaneFailed's doc — sticky fallback to the
-                    // software lane instead of retrying every tick.
                     m_HardwareLaneFailed.store(true, std::memory_order_release);
                     return;
                 }
@@ -1607,6 +1708,7 @@ void DDGIProbeFeature::DeclareCascadeGridPasses(Rendering::RenderGraph::RGFrame&
              swNodesRG = shared.SwNodesRG, swVertexDataRG = shared.SwVertexDataRG,
              swPackedSceneRG = shared.SwPackedSceneRG, skyIrradianceRG](RG::RGPassBuilder& p)
             {
+                p.RequestAsyncCompute();
                 p.PreventCulling();
                 if (mapAtlasTracked)
                     p.Read(mapAtlasRG, RG::RGTextureRead::Sampled);
@@ -1748,6 +1850,7 @@ void DDGIProbeFeature::DeclareCascadeGridPasses(Rendering::RenderGraph::RGFrame&
             names.DepthBlend, Rendering::PassPhase::kDefault,
             [rayRG, depthStateRG, probeCellRG](RG::RGPassBuilder& p)
             {
+                p.RequestAsyncCompute();
                 p.PreventCulling();
                 p.Read(rayRG, RG::RGBufferRead::Storage);
                 p.Read(probeCellRG, RG::RGBufferRead::Storage);
@@ -1788,6 +1891,7 @@ void DDGIProbeFeature::DeclareCascadeGridPasses(Rendering::RenderGraph::RGFrame&
         names.Blend, Rendering::PassPhase::kDefault,
         [rayRG, temporalStateRG, probeCellRG, irradianceStateRG, depthStateRG, fineDepth](RG::RGPassBuilder& p)
         {
+            p.RequestAsyncCompute();
             p.PreventCulling();
             p.Read(rayRG, RG::RGBufferRead::Storage);
             p.Write(irradianceStateRG, RG::RGBufferWrite::Storage);
@@ -1881,6 +1985,7 @@ void DDGIProbeFeature::DeclareCascadeGridPasses(Rendering::RenderGraph::RGFrame&
         names.Upload, Rendering::PassPhase::kDefault,
         [irradianceRG, depthAtlasRG, probeCellRG, irradianceStateRG, depthStateRG, fineDepth](RG::RGPassBuilder& p)
         {
+            p.RequestAsyncCompute();
             p.PreventCulling();
             p.Read(probeCellRG, RG::RGBufferRead::Storage);
             p.Read(irradianceStateRG, RG::RGBufferRead::Storage);
@@ -1907,11 +2012,12 @@ void DDGIProbeFeature::DeclareCascadeGridPasses(Rendering::RenderGraph::RGFrame&
             wd.AddStorageBuffer("DDGIIrradianceStateRO", stateBuf2, 0, stateBytes2);
             wd.AddStorageBuffer("DDGIDepthStateRO", depthStateBuf, 0, depthStateBytes);
             wd.AddStorageBuffer("DDGIProbeCellRO", probeCellBuf, 0, probeCellBytes);
+            // No dispatch without both atlases: a missing one would leave its binding unwritten.
+            if (!atlasTex.IsValid() || !depthAtlasTex.IsValid())
+                return;
+            wd.AddStorageImage("uIrradianceAtlas", atlasTex);
+            wd.AddStorageImage("uDepthAtlas", depthAtlasTex);
             wd.Flush();
-            Pipeline::Nodes::Detail::BindStorageImageByName(dev, ds, *uploadMeta, "uIrradianceAtlas",
-                                                             atlasTex);
-            Pipeline::Nodes::Detail::BindStorageImageByName(dev, ds, *uploadMeta, "uDepthAtlas",
-                                                             depthAtlasTex);
             Rendering::PipelineHandle pipe = ctx.GetOrCreatePipelineVariant(uploadPipe);
             if (!pipe.IsValid())
                 return;
@@ -1950,6 +2056,7 @@ void DDGIProbeFeature::DeclareCascadeGridPasses(Rendering::RenderGraph::RGFrame&
             names.DepthUpload, Rendering::PassPhase::kDefault,
             [depthStateRG, depthAtlasRG, probeCellRG](RG::RGPassBuilder& p)
             {
+                p.RequestAsyncCompute();
                 p.PreventCulling();
                 p.Read(depthStateRG, RG::RGBufferRead::Storage);
                 p.Read(probeCellRG, RG::RGBufferRead::Storage);
@@ -1972,9 +2079,10 @@ void DDGIProbeFeature::DeclareCascadeGridPasses(Rendering::RenderGraph::RGFrame&
                                     sizeof(DepthUploadParamsUBO));
                 wd.AddStorageBuffer("DDGIDepthStateRO", depthStateBuf, 0, depthStateBytes);
                 wd.AddStorageBuffer("DDGIProbeCellRO", probeCellBuf, 0, probeCellBytes);
+                if (!depthAtlasTex.IsValid())
+                    return;
+                wd.AddStorageImage("uDepthAtlas", depthAtlasTex);
                 wd.Flush();
-                Pipeline::Nodes::Detail::BindStorageImageByName(dev, ds, *depthUploadMeta, "uDepthAtlas",
-                                                                 depthAtlasTex);
                 Rendering::PipelineHandle pipe = ctx.GetOrCreatePipelineVariant(depthUploadPipe);
                 if (!pipe.IsValid())
                     return;
@@ -2294,6 +2402,7 @@ void DDGIProbeFeature::DeclareReflectionPasses(Rendering::RenderGraph::RGFrame& 
         names.RoughBlend, Rendering::PassPhase::kDefault,
         [rayRG, probeCellRG, roughStateRG](RG::RGPassBuilder& p)
         {
+            p.RequestAsyncCompute();
             p.PreventCulling();
             p.Read(rayRG, RG::RGBufferRead::Storage);
             p.Write(roughStateRG, RG::RGBufferWrite::Storage);
@@ -2344,7 +2453,7 @@ void DDGIProbeFeature::DeclareReflectionPasses(Rendering::RenderGraph::RGFrame& 
     *roughUploadUb.Ptr = rup;
 
     const Rendering::TextureHandle roughAtlasTex = refl.RoughAtlas;
-    // Declared so a reader of the atlas (the glossy resolve, the world pass) orders after this upload.
+    // Declared so atlas readers (glossy resolve, world pass) order behind this upload.
     const RG::RGTexture roughAtlasRG =
         frame.ImportExternalTexture(names.RoughAtlas, roughAtlasTex, Rendering::ResourceState::UnorderedAccess);
     const Rendering::ComputePipelineId roughUploadPipe = m_RoughUpload.PipelineId;
@@ -2354,6 +2463,7 @@ void DDGIProbeFeature::DeclareReflectionPasses(Rendering::RenderGraph::RGFrame& 
         names.RoughUpload, Rendering::PassPhase::kDefault,
         [roughStateRG, roughAtlasRG](RG::RGPassBuilder& p)
         {
+            p.RequestAsyncCompute();
             p.PreventCulling();
             p.Read(roughStateRG, RG::RGBufferRead::Storage);
             p.Write(roughAtlasRG, RG::RGTextureWrite::Storage);
@@ -2374,9 +2484,10 @@ void DDGIProbeFeature::DeclareReflectionPasses(Rendering::RenderGraph::RGFrame& 
             wd.AddUniformBuffer("DDGIParams", roughUploadUb.Buffer, roughUploadUb.Offset,
                                 sizeof(RoughUploadParamsUBO));
             wd.AddStorageBuffer("DDGIRoughStateRO", roughStateBuf, 0, roughStateBytes);
+            if (!roughAtlasTex.IsValid())
+                return;
+            wd.AddStorageImage("uRoughAtlas", roughAtlasTex);
             wd.Flush();
-            Pipeline::Nodes::Detail::BindStorageImageByName(dev, ds, *roughUploadMeta, "uRoughAtlas",
-                                                            roughAtlasTex);
             Rendering::PipelineHandle pipe = ctx.GetOrCreatePipelineVariant(roughUploadPipe);
             if (!pipe.IsValid())
                 return;
@@ -2431,6 +2542,7 @@ void DDGIProbeFeature::DeclareReflectionPasses(Rendering::RenderGraph::RGFrame& 
         names.GlossyBlend, Rendering::PassPhase::kDefault,
         [rayRG, probeCellRG, glossyNumRG, glossyWeightRG](RG::RGPassBuilder& p)
         {
+            p.RequestAsyncCompute();
             p.PreventCulling();
             p.Read(rayRG, RG::RGBufferRead::Storage);
             p.Write(glossyNumRG, RG::RGBufferWrite::Storage);
@@ -2486,7 +2598,7 @@ void DDGIProbeFeature::DeclareReflectionPasses(Rendering::RenderGraph::RGFrame& 
     *glossyUploadUb.Ptr = gup;
 
     const Rendering::TextureHandle glossyAtlasTex = refl.GlossyAtlas;
-    // Declared so a reader of the atlas (the glossy resolve, the world pass) orders after this upload.
+    // Declared so atlas readers (glossy resolve, world pass) order behind this upload.
     const RG::RGTexture glossyAtlasRG =
         frame.ImportExternalTexture(names.GlossyAtlas, glossyAtlasTex, Rendering::ResourceState::UnorderedAccess);
     const Rendering::ComputePipelineId glossyUploadPipe = m_GlossyUpload.PipelineId;
@@ -2496,6 +2608,7 @@ void DDGIProbeFeature::DeclareReflectionPasses(Rendering::RenderGraph::RGFrame& 
         names.GlossyUpload, Rendering::PassPhase::kDefault,
         [glossyNumRG, glossyWeightRG, glossyAtlasRG](RG::RGPassBuilder& p)
         {
+            p.RequestAsyncCompute();
             p.PreventCulling();
             p.Read(glossyNumRG, RG::RGBufferRead::Storage);
             p.Read(glossyWeightRG, RG::RGBufferRead::Storage);
@@ -2518,9 +2631,10 @@ void DDGIProbeFeature::DeclareReflectionPasses(Rendering::RenderGraph::RGFrame& 
                                 sizeof(GlossyUploadParamsUBO));
             wd.AddStorageBuffer("DDGIGlossyNumeratorRO", glossyNumBuf, 0, glossyNumBytes);
             wd.AddStorageBuffer("DDGIGlossyWeightRO", glossyWeightBuf, 0, glossyWeightBytes);
+            if (!glossyAtlasTex.IsValid())
+                return;
+            wd.AddStorageImage("uGlossyAtlas", glossyAtlasTex);
             wd.Flush();
-            Pipeline::Nodes::Detail::BindStorageImageByName(dev, ds, *glossyUploadMeta, "uGlossyAtlas",
-                                                            glossyAtlasTex);
             Rendering::PipelineHandle pipe = ctx.GetOrCreatePipelineVariant(glossyUploadPipe);
             if (!pipe.IsValid())
                 return;
@@ -2531,148 +2645,19 @@ void DDGIProbeFeature::DeclareReflectionPasses(Rendering::RenderGraph::RGFrame& 
     refl.GlossyAtlasUploaded = true;
 }
 
-namespace
-{
-// GE_DDGI_ATLAS_TRACE=1 reports whether each material-map layer's blit is
-// actually RECORDED. A layer that is armed every frame but never recorded is
-// a different defect from one that records and still samples black.
-bool DDGIAtlasTraceEnabled()
-{
-    static const bool kOn = []
-    {
-        const char* v = std::getenv("GE_DDGI_ATLAS_TRACE");
-        return v && v[0] != '\0' && v[0] != '0';
-    }();
-    return kOn;
-}
-}  // namespace
-
 void DDGIProbeFeature::DeclareMapAtlasPasses(Rendering::RenderGraph::RGFrame& frame)
 {
-    namespace RG = Rendering::RenderGraph;
     if (!m_MapAtlas)
         return;
-    m_MapAtlas->Refresh();
 
-    const auto pending = m_MapAtlas->GetPendingBlits();
-    if (DDGIAtlasTraceEnabled())
-        Logger::Log::Info("[DDGIAtlasTrace] pending={} blitPipeline={}", pending.size(),
-                          m_MapBlit.PipelineId.IsValid() ? "valid" : "INVALID");
-    if (pending.empty() || !m_MapBlit.PipelineId.IsValid())
-        return;
-
-    const Rendering::TextureHandle atlas = m_MapAtlas->GetTexture();
-    const Rendering::SamplerHandle sampler = m_MapAtlas->GetSampler();
-    if (!atlas.IsValid() || !sampler.IsValid())
-        return;
-
-    // The atlas is a persistent device texture, so the graph only learns about
-    // it through an import. Without the import plus the Write/Read pair below,
-    // nothing emits the StorageWrite->SampledRead barrier between this blit and
-    // the trace kernels that sample the atlas later in the SAME frame, and the
-    // fill is never visible to them. Layers are filled once and never rewritten,
-    // so a missed barrier is permanent rather than a one-frame artifact.
-    const RG::RGTexture atlasRG = frame.ImportExternalTexture(
-        "DDGI.MaterialMapAtlas", atlas, Rendering::ResourceState::ShaderResource,
-        Rendering::TextureFormat::RGBA8_UNORM, 1, std::max(m_MapAtlas->GetLayerCount(), 1u));
-
-    struct BlitParamsUBO
-    {
-        uint32_t LayerAndSize[4];
-    };
-
-    const Rendering::ComputePipelineId blitPipe = m_MapBlit.PipelineId;
-    const Rendering::DescriptorSetLayoutDesc blitLayout = m_MapBlit.Set0Layout;
-    const Rendering::ShaderMeta* blitMeta = m_MapBlit.Meta.get();
-    constexpr uint32_t kBlitGroupSize = 8;
-    const uint32_t groups = (DDGIMaterialMapAtlas::kLayerSize + kBlitGroupSize - 1) / kBlitGroupSize;
-
-    for (const DDGIMaterialMapAtlas::PendingBlit& blit : pending)
-    {
-        if (!blit.Source.IsValid())
-            continue;
-        auto ub = frame.AllocUpload<BlitParamsUBO>();
-        if (!ub.Valid())
-            return;
-        // The source is a streamed material texture whose GPU upload is encoded
-        // outside the graph (TextureService::FlushPendingUploads, frame top).
-        // Importing it and declaring the sampled read puts that read under the
-        // graph's hazard tracking, so this dispatch cannot observe the texture
-        // ahead of the upload that filled it. Without it the very first blit of
-        // a freshly streamed map can sample an empty texture, and PendingBlit's
-        // Recorded latch then keeps that empty layer forever.
-        const RG::RGTexture sourceRG =
-            frame.ImportExternalTexture("DDGI.MapBlit.Source", blit.Source,
-                                        Rendering::ResourceState::ShaderResource);
-        ub.Ptr->LayerAndSize[0] = blit.Layer;
-        ub.Ptr->LayerAndSize[1] = DDGIMaterialMapAtlas::kLayerSize;
-        ub.Ptr->LayerAndSize[2] = 0;
-        ub.Ptr->LayerAndSize[3] = 0;
-
-        // kEarlySetup, like the hardware lane's AS build: the trace kernels
-        // sample this atlas in the SAME frame's kDefault phase, so the fill
-        // has to be recorded ahead of them.
-        frame.AddComputePass(
-            "DDGI.MapBlit", Rendering::PassPhase::kEarlySetup,
-            [atlasRG, sourceRG, layer = blit.Layer](RG::RGPassBuilder& p)
-            {
-                p.PreventCulling();
-                p.Read(sourceRG, RG::RGTextureRead::Sampled);
-                RG::RGRange range = RG::RGRange::All();
-                range.BaseMip = 0;
-                range.MipCount = 1;
-                range.BaseLayer = layer;
-                range.LayerCount = 1;
-                p.Write(atlasRG, RG::RGTextureWrite::Storage, range);
-            },
-            [ub, atlas, sampler, source = blit.Source, blitPipe, blitLayout, blitMeta,
-             layerIdx = blit.Layer, recorded = blit.Recorded](RG::RGContext& ctx)
-            {
-                auto* dev = ctx.GetDevice();
-                auto* cl = ctx.Cmd;
-                if (!dev || !cl || !blitMeta)
-                    return;
-                Rendering::DescriptorSetDesc dsDesc{};
-                dsDesc.layout = blitLayout;
-                dsDesc.transient = true;
-                dsDesc.debugName = "DDGI.MapBlit.Set0";
-                auto ds = dev->CreateDescriptorSet(dsDesc);
-                Rendering::NamedDescriptorWriter wd(dev, ds, *blitMeta, 0);
-                wd.AddCombinedImageSampler("uSourceTexture", source, sampler);
-                // Instance name, not block name — see DDGIClearParams's fix.
-                wd.AddUniformBuffer("DDGIParams", ub.Buffer, ub.Offset, sizeof(BlitParamsUBO));
-                wd.Flush();
-                // A silent false here is an unbound write target: the dispatch runs
-                // and stores nothing. This helper's result must never be dropped.
-                if (!Pipeline::Nodes::Detail::BindStorageImageByName(dev, ds, *blitMeta, "uAtlas",
-                                                                     atlas))
-                {
-                    Logger::Log::Error(
-                        "DDGI.MapBlit: 'uAtlas' storage-image bind FAILED (set valid={}, image valid={}) "
-                        "— layer {} would be left unwritten; skipping the dispatch",
-                        ds.IsValid(), atlas.IsValid(), layerIdx);
-                    return;
-                }
-                if (DDGIAtlasTraceEnabled())
-                    Logger::Log::Info("[DDGIAtlasTrace] uAtlas bound OK for layer {}", layerIdx);
-                Rendering::PipelineHandle pipe = ctx.GetOrCreatePipelineVariant(blitPipe);
-                if (!pipe.IsValid())
-                    return;
-                cl->SetPipeline(pipe);
-                cl->BindDescriptorSet(0, ds, pipe);
-                cl->Dispatch(groups, groups, 1);
-                // Acknowledge only here. Every early return above leaves the
-                // layer unfilled, and the atlas re-arms it next Refresh — the
-                // alternative (consuming at declaration) turns a one-frame
-                // pipeline miss into a permanently black map, because the
-                // layout hash has no reason to move again.
-                if (recorded)
-                    recorded->store(true, std::memory_order_release);
-                if (DDGIAtlasTraceEnabled())
-                    Logger::Log::Info("[DDGIAtlasTrace] RECORDED blit for layer {}",
-                                      layerIdx);
-            });
-    }
+    DDGIMaterialMapAtlas::AtlasPassKernels kernels{};
+    kernels.BlitPipeline = m_MapBlit.PipelineId;
+    kernels.BlitLayout = m_MapBlit.Set0Layout;
+    kernels.BlitMeta = m_MapBlit.Meta.get();
+    kernels.MipPipeline = m_MapMip.PipelineId;
+    kernels.MipLayout = m_MapMip.Set0Layout;
+    kernels.MipMeta = m_MapMip.Meta.get();
+    m_MapAtlas->DeclareAtlasPasses(frame, kernels);
 }
 
 void DDGIProbeFeature::DeclareSwSkinnedRefit(Rendering::RenderGraph::RGFrame& frame,
@@ -2690,6 +2675,8 @@ void DDGIProbeFeature::DeclareSwSkinnedRefit(Rendering::RenderGraph::RGFrame& fr
     if (ranges.empty())
         return;
 
+    // The refit poses every skinned row of the scene, also a row that no view draws.
+    services.RequireEveryPose(frame);
     const SkinPaletteAtlas& palette = services.GetSkinPaletteAtlas();
     m_SkinnedGeometry->Tick(frame, instances, palette.GetBuffer(), palette.GetBufferBytes(),
                             /*hardwareLane=*/false);
@@ -2750,6 +2737,7 @@ void DDGIProbeFeature::DeclareSwSkinnedRefit(Rendering::RenderGraph::RGFrame& fr
         "DDGI.SwSkinnedRefit", Rendering::PassPhase::kEarlySetup,
         [nodesRG, vertsRG, posedHandles](RG::RGPassBuilder& p)
         {
+            p.RequestAsyncCompute();
             p.PreventCulling();
             p.Write(nodesRG, RG::RGBufferWrite::Storage);
             p.Write(vertsRG, RG::RGBufferWrite::Storage);
@@ -2791,13 +2779,25 @@ void DDGIProbeFeature::DeclareSwSkinnedRefit(Rendering::RenderGraph::RGFrame& fr
     m_TickSwVertexDataRG = vertsRG;
 }
 
-bool DDGIProbeFeature::ClaimHardwareLane()
+bool DDGIProbeFeature::ClaimHardwareLane(RenderServices& services)
 {
-    if (m_TlasSlot.IsValid())
+    auto& traceScene = services.EnsureFeature<GITraceSceneService>();
+    if (!traceScene.IsInitialized())
+        traceScene.Initialize(m_Device, m_SceneAS, m_GpuScene, m_Materials);
+    m_TraceScene = &traceScene;
+    m_TraceSceneAlive = traceScene.GetAliveToken();
+
+    if (m_TlasSlot.IsValid() && traceScene.IsViewpointClaimed(0u))
         return true;
-    m_TlasSlot = m_SceneAS->AcquireTlasChannel("DDGI");
+    if (!traceScene.ClaimViewpoint(0u, "DDGI"))
+        return false;
+    m_TlasSlot = traceScene.GetTlasSlot(0u);
     if (!m_TlasSlot.IsValid())
         return false;
+    // Establish the static-set baseline immediately on the claim frame using the volume's
+    // real finest probe spacing without advancing the staging retire clock a second time.
+    if (!traceScene.StaticSet().HasUpdated())
+        traceScene.SyncStaticSetBaseline(ComputeFinestProbeSpacingMeters());
     // Entries built for the software lane carry no BLAS to build.
     if (m_SkinnedGeometry)
         m_SkinnedGeometry->RetireAll();
@@ -2806,77 +2806,81 @@ bool DDGIProbeFeature::ClaimHardwareLane()
 
 void DDGIProbeFeature::ReleaseHardwareLane()
 {
-    if (!m_TlasSlot.IsValid())
-        return;
-    // The channel's TLAS dies with it; nothing below may trust it again.
-    m_SceneAS->ReleaseTlasChannel(m_TlasSlot);
+    if (m_TraceScene && m_TraceSceneAlive && m_TraceSceneAlive->load(std::memory_order_acquire) &&
+        m_TraceScene->IsViewpointClaimed(0u))
+    {
+        m_TraceScene->ReleaseViewpoint(0u);
+    }
+    const bool hadSlot = m_TlasSlot.IsValid();
     m_TlasSlot = {};
-    m_TlasContentValid = false;
-    m_BuiltInstanceHash = 0;
-    m_PendingTlasHash = 0;
-    m_TlasBuildExecuted.reset();
-    m_HaveContentEpoch = false;
-    m_LastContentEpoch = 0;
+    m_HaveObservedStaticSet = false;
+    m_LastObservedChangeFrame = 0;
+    m_LastObservedVolumeGenSig = 0;
     // No backend handle may outlive the claim: an unclaimed pool is purged,
     // which restarts handle ids.
-    if (m_SkinnedGeometry)
+    if (hadSlot && m_SkinnedGeometry)
         m_SkinnedGeometry->RetireAll();
 }
 
-bool DDGIProbeFeature::TickHardwareLane(Rendering::RenderGraph::RGFrame& frame, bool anyBlasBecameReady,
+Mathematics::Vector3Int DDGIProbeFeature::ResolveTraceAnchorSector(const ViewRegistry& views) const
+{
+    if (const Rendering::CameraData* cam = FindDDGIPrimaryCamera(views, m_Volume.WorldId))
+        return CameraRenderOriginSector(*cam);
+    const Mathematics::Vector3 volCenter = m_Volume.GridMinWS + m_Volume.GridSizeWS * 0.5f;
+    return ComputeRenderOriginSector(Mathematics::WorldPosition{
+        static_cast<double>(volCenter.x), static_cast<double>(volCenter.y), static_cast<double>(volCenter.z)});
+}
+
+float DDGIProbeFeature::ComputeFinestProbeSpacingMeters() const
+{
+    if (m_C1.GpuGridValid && m_Volume.EnableFineCascade)
+    {
+        Mathematics::Vector3 fineMinWS{};
+        Mathematics::Vector3 fineSizeWS{1.0f, 1.0f, 1.0f};
+        Mathematics::Vector3Int fineMinCell{};
+        ComputeFineCascadeBounds(m_Volume, fineMinWS, fineSizeWS, fineMinCell);
+        return std::min({ProbeSpacing(fineSizeWS.x, m_C1.ProbeCount[0]),
+                         ProbeSpacing(fineSizeWS.y, m_C1.ProbeCount[1]),
+                         ProbeSpacing(fineSizeWS.z, m_C1.ProbeCount[2])});
+    }
+    if (m_C0.GpuGridValid)
+    {
+        return std::min({ProbeSpacing(m_Volume.GridSizeWS.x, m_C0.ProbeCount[0]),
+                         ProbeSpacing(m_Volume.GridSizeWS.y, m_C0.ProbeCount[1]),
+                         ProbeSpacing(m_Volume.GridSizeWS.z, m_C0.ProbeCount[2])});
+    }
+    return 1.0f;
+}
+
+bool DDGIProbeFeature::TickHardwareLane(Rendering::RenderGraph::RGFrame& frame, RenderServices& services,
+                                        bool anyBlasBecameReady, const Mathematics::Vector3Int& anchorSector,
                                         const std::vector<Rendering::GPUInstance>& instances,
                                         Rendering::BufferHandle skinPaletteBuffer,
                                         uint64_t skinPaletteBytes, bool solveWillRun)
 {
-    namespace RG = Rendering::RenderGraph;
-    Rendering::IAccelerationStructureBackend* backend = m_SceneAS->GetBackend();
-    if (!backend)
-        return false;
-
-    // 1. TLAS exec confirmation (M4): a declared build becomes trusted
-    // content only after its execution is confirmed (RTShadowMaskService::
-    // Schedule's discipline, mirrored) — a declared-but-uncalled pass (RG
-    // culling, device loss between declare and execute) must not leave
-    // m_TlasContentValid claiming valid content the epoch/hash gate below
-    // would then trust across frames. Single/shared across cascades — one
-    // scene, one TLAS.
-    if (m_TlasBuildExecuted)
+    if (!m_TraceScene || !m_TraceSceneAlive || !m_TraceSceneAlive->load(std::memory_order_acquire) ||
+        !m_TraceScene->IsInitialized())
     {
-        if (m_TlasBuildExecuted->load(std::memory_order_acquire))
-        {
-            m_TlasContentValid = true;
-            m_BuiltInstanceHash = m_PendingTlasHash;
-        }
-        m_TlasBuildExecuted.reset();
+        if (!ClaimHardwareLane(services))
+            return false;
     }
 
-    // Drain retired instance-staging buffers every tick regardless of
-    // whether a new one is staged below — same frame-margin discipline as
-    // the shared BLAS pool's own retirement queues.
     ++m_FrameClock;
-    constexpr uint64_t kRetireMargin = Rendering::IDevice::kMaxSupportedFramesInFlight + 1;
-    std::erase_if(m_RetiredInstanceBuffers,
-                  [&](const RetiredBuffer& r)
-                  {
-                      if (m_FrameClock - r.FrameStamp <= kRetireMargin)
-                          return false;
-                      m_Device->DestroyBuffer(r.Buffer);
-                      return true;
-                  });
 
-    // Skinned per-instance BLASes: skin-compute + rebuild declared here so the
-    // instance filter below can reference confirmed skinned rows, and so a
-    // pose change (BLAS content moving under a stable address) forces a TLAS
-    // rebuild even when the instance list hashes identical.
-    // Held solve (strict idle-gating, camera moving): skip the skin-compute +
-    // rebuild work entirely — nothing below the gate consumes it this tick,
-    // and the first accepted tick re-skins from the live palettes before the
-    // trace runs (the skin pass and AS pass both declare in kEarlySetup).
+    // Update the shared GI static-set tracker's finest probe spacing for sub-probe classification.
+    m_TraceScene->SetFinestProbeSpacingMeters(ComputeFinestProbeSpacingMeters());
+
+    // Declared here so the filter below sees confirmed skinned rows and a pose change forces a TLAS rebuild.
+    // A held solve skips skinning and BLAS work. An accepted tick builds unready entries at once and
+    // refits at most kMaxHardwareRefitsPerTick ready entries; the others keep their last refitted pose.
     DDGISkinnedGeometry::TickResult skinned;
     if (m_SkinnedGeometry && solveWillRun)
+    {
+        // The skinned BLASes pose every skinned row of the scene, also a row that no view draws.
+        services.RequireEveryPose(frame);
         skinned = m_SkinnedGeometry->Tick(frame, instances, skinPaletteBuffer, skinPaletteBytes,
                                           /*hardwareLane=*/true);
-    const bool skinnedActive = !skinned.Builds.empty() || !skinned.TlasRows.empty();
+    }
     m_TickSkinnedRowMapBuffer = skinned.RowMapBuffer;
     m_TickSkinnedRowMapOffset = skinned.RowMapOffset;
     m_TickSkinnedRowMapBytes = skinned.RowMapBytes;
@@ -2884,221 +2888,20 @@ bool DDGIProbeFeature::TickHardwareLane(Rendering::RenderGraph::RGFrame& frame, 
     m_TickSkinnedGeomRowsOffset = skinned.GeomRowsOffset;
     m_TickSkinnedGeomRowsBytes = skinned.GeomRowsBytes;
 
-    // 2. Collect+claim this frame's pending BLAS builds (shared pool; may be
-    // empty if every mesh DDGI needs is already Ready) — collected BEFORE
-    // the epoch gate below so a pending BLAS build still gets recorded even
-    // on a tick where DDGI's own TLAS content is unchanged.
-    std::shared_ptr<SceneAccelerationStructureService::BuildConfirmToken> blasConfirmToken;
-    std::vector<SceneAccelerationStructureService::PendingBlasBuild> builds =
-        m_SceneAS->CollectPendingBuilds(blasConfirmToken);
+    GITraceSceneService::ViewpointTickDesc tickDesc{};
+    tickDesc.ViewpointIndex = 0u;
+    tickDesc.AnchorSector = anchorSector;
+    tickDesc.AnyBlasBecameReady = anyBlasBecameReady;
+    tickDesc.Instances = instances;
+    tickDesc.SkinnedRows = skinned.TlasRows;
+    tickDesc.PendingSkinnedBuilds = skinned.Builds;
+    tickDesc.SkinnedConfirmToken = std::move(skinned.ConfirmToken);
+    tickDesc.PassName = "DDGI.ASBuild";
+    tickDesc.TlasDebugName = "DDGI.TLAS";
 
-    // 3. Epoch gate (M4): an unchanged GPUScene content epoch, no BLAS that
-    // just became ready, and already-confirmed TLAS content means the
-    // current TLAS is exact — skip rebuilding the CPU instance list AND
-    // declaring a TLAS build entirely (only a pending BLAS build, if any,
-    // still needs a pass).
-    const uint64_t contentEpoch = m_GpuScene->GetContentEpoch();
-    const bool epochChanged = !m_HaveContentEpoch || contentEpoch != m_LastContentEpoch;
-    m_HaveContentEpoch = true;
-    m_LastContentEpoch = contentEpoch;
-    const bool needRefresh = epochChanged || anyBlasBecameReady || !m_TlasContentValid || skinnedActive;
-
-    bool doTlasBuild = false;
-    Rendering::BufferHandle instanceBuffer{};
-    uint32_t instanceCount = 0;
-    if (needRefresh)
-    {
-        // 4. Refresh: rebuild the filtered instance list and hash it — the
-        // epoch signal over-invalidates (any GPUScene content change bumps
-        // it, not just transforms DDGI's filter cares about), the hash
-        // keeps those spurious bumps off the GPU (RTShadowMaskService's
-        // exact rationale).
-        std::vector<Rendering::TlasInstanceData> instanceScratch;
-        instanceScratch.reserve(instances.size());
-        for (uint32_t i = 0; i < instances.size(); ++i)
-        {
-            const Rendering::GPUInstance& inst = instances[i];
-            if (inst.skinPaletteOffset != 0u)
-                continue;
-            if (!DDGITracesInstance(inst))
-                continue;
-            if (!m_SceneAS->IsBlasReady(inst.meshIndex))
-                continue;
-            const Mathematics::Matrix4x4 worldMatrix =
-                ComposeWorldModelMatrix(inst.transform, inst.sectorPacked[0], inst.sectorPacked[1]);
-            const float* elements = worldMatrix.Data();
-            bool sane = std::isfinite(inst.boundingRadius) && inst.boundingRadius < kMaxSaneWorldUnits;
-            for (int f = 0; f < 16 && sane; ++f)
-                sane = std::isfinite(elements[f]) && std::fabs(elements[f]) < kMaxSaneWorldUnits;
-            if (!sane)
-                continue;
-
-            Rendering::TlasInstanceData dst{};
-            for (uint32_t r = 0; r < 3; ++r)
-                for (uint32_t c = 0; c < 4; ++c)
-                    dst.Transform[r * 4 + c] = elements[c * 4 + r];
-            dst.CustomIndexAndMask = (i & 0x00FFFFFFu) | (0xFFu << 24);
-            dst.SbtOffsetAndFlags = Rendering::kTlasInstanceFlagTriangleFacingCullDisable << 24;
-            dst.BlasAddress = m_SceneAS->GetBlasAddress(inst.meshIndex);
-            instanceScratch.push_back(dst);
-        }
-        for (const DDGISkinnedGeometry::SkinnedTlasRow& row : skinned.TlasRows)
-        {
-            const Rendering::GPUInstance& inst = instances[row.InstanceIndex];
-            if (!DDGITracesInstance(inst))
-                continue;
-            const Mathematics::Matrix4x4 worldMatrix =
-                ComposeWorldModelMatrix(inst.transform, inst.sectorPacked[0], inst.sectorPacked[1]);
-            const float* elements = worldMatrix.Data();
-            bool sane = std::isfinite(inst.boundingRadius) && inst.boundingRadius < kMaxSaneWorldUnits;
-            for (int f = 0; f < 16 && sane; ++f)
-                sane = std::isfinite(elements[f]) && std::fabs(elements[f]) < kMaxSaneWorldUnits;
-            if (!sane)
-                continue;
-            Rendering::TlasInstanceData dst{};
-            for (uint32_t r = 0; r < 3; ++r)
-                for (uint32_t c = 0; c < 4; ++c)
-                    dst.Transform[r * 4 + c] = elements[c * 4 + r];
-            dst.CustomIndexAndMask = (row.InstanceIndex & 0x00FFFFFFu) | (0xFFu << 24);
-            dst.SbtOffsetAndFlags = Rendering::kTlasInstanceFlagTriangleFacingCullDisable << 24;
-            dst.BlasAddress = row.BlasAddress;
-            instanceScratch.push_back(dst);
-        }
-        instanceCount = static_cast<uint32_t>(instanceScratch.size());
-
-        uint64_t refreshHash = 1469598103934665603ull ^ instanceCount;  // FNV-1a, count-seeded
-        const auto* bytes = reinterpret_cast<const uint8_t*>(instanceScratch.data());
-        const size_t byteCount = static_cast<size_t>(instanceCount) * sizeof(Rendering::TlasInstanceData);
-        for (size_t b = 0; b < byteCount; ++b)
-        {
-            refreshHash ^= bytes[b];
-            refreshHash *= 1099511628211ull;
-        }
-        doTlasBuild = !m_TlasContentValid || refreshHash != m_BuiltInstanceHash || !skinned.Builds.empty();
-
-        if (doTlasBuild && refreshHash != m_BuiltInstanceHash)
-        {
-            // What the trace actually sees, once per content change: a probe
-            // ray that leaks through a wall is far more often a wall that is
-            // not in this list than a weighting fault.
-            Logger::Log::Info("DDGI: trace scene rebuilt with {} of {} instances", instanceCount,
-                              instances.size());
-            for (const Rendering::TlasInstanceData& d : instanceScratch)
-            {
-                const uint32_t idx = d.CustomIndexAndMask & 0x00FFFFFFu;
-                const Rendering::GPUInstance& gi = instances[idx];
-                Logger::Log::Debug("DDGI:   instance {} at ({:.2f}, {:.2f}, {:.2f}) scale ({:.2f}, {:.2f}, {:.2f}) "
-                                   "normalCols ({:.3f} {:.3f} {:.3f}) ({:.3f} {:.3f} {:.3f}) ({:.3f} {:.3f} {:.3f})",
-                                   idx, d.Transform[3], d.Transform[7], d.Transform[11], d.Transform[0],
-                                   d.Transform[5], d.Transform[10], gi.normalMatrixCol0.x, gi.normalMatrixCol0.y,
-                                   gi.normalMatrixCol0.z, gi.normalMatrixCol1.x, gi.normalMatrixCol1.y,
-                                   gi.normalMatrixCol1.z, gi.normalMatrixCol2.x, gi.normalMatrixCol2.y,
-                                   gi.normalMatrixCol2.z);
-            }
-        }
-
-        if (doTlasBuild)
-        {
-            if (m_TlasInstanceStaging.IsValid() && refreshHash == m_StagedInstanceHash)
-            {
-                // Pose-only rebuild: the instance bytes already staged are
-                // identical, so the build re-reads them — no allocation, no
-                // host write, no CPU-write-vs-in-flight-read hazard.
-                instanceBuffer = m_TlasInstanceStaging;
-            }
-            else
-            {
-                Rendering::BufferDesc instDesc{};
-                instDesc.size = std::max<uint64_t>(instanceCount, 1u) * sizeof(Rendering::TlasInstanceData);
-                instDesc.usage = static_cast<uint32_t>(Rendering::BufferUsage::AccelerationStructureBuildInput |
-                                                       Rendering::BufferUsage::ShaderDeviceAddress);
-                instDesc.memoryUsage = Rendering::BufferMemoryUsage::Upload;
-                instDesc.flags = Rendering::BufferCreateFlags::PersistentlyMapped;
-                instDesc.debugName = "DDGI.TlasInstances";
-                instanceBuffer = m_Device->CreateBuffer(instDesc);
-                void* instanceMapped = instanceBuffer.IsValid() ? m_Device->MapBuffer(instanceBuffer) : nullptr;
-                if (!instanceMapped)
-                {
-                    if (instanceBuffer.IsValid())
-                        m_Device->DestroyBuffer(instanceBuffer);
-                    return false;
-                }
-                if (instanceCount > 0)
-                    std::memcpy(instanceMapped, instanceScratch.data(),
-                                instanceCount * sizeof(Rendering::TlasInstanceData));
-                // Retire the PREVIOUS staging buffer (in-flight frames may
-                // still read it); the new one lives in the member until it is
-                // replaced in turn.
-                if (m_TlasInstanceStaging.IsValid())
-                    m_RetiredInstanceBuffers.push_back(
-                        RetiredBuffer{m_TlasInstanceStaging, m_FrameClock});
-                m_TlasInstanceStaging = instanceBuffer;
-                m_StagedInstanceHash = refreshHash;
-            }
-            if (!backend->PrepareTlas(m_TlasSlot, instanceCount))
-                return false;
-            m_PendingTlasHash = refreshHash;
-            m_TlasContentValid = false;  // until the exec confirmation above sees it ran
-            m_TlasBuildExecuted = std::make_shared<std::atomic<bool>>(false);
-        }
-    }
-
-    if (doTlasBuild || !builds.empty() || !skinned.Builds.empty())
-    {
-        // 5. AS build pass (BLAS batch + this feature's TLAS, conditionally).
-        // A TLAS build writes the graph's DDGI.TLAS, which the classify and
-        // trace passes read, so they schedule after it and wait for it across
-        // queues; a BLAS-only tick has no tracked output and is kept by
-        // PreventCulling, as RTShadowMaskService's ASBuild is. recordTlas is captured
-        // separately from doTlasBuild's outer scope so a builds-only tick
-        // (TLAS unchanged, but a mesh's BLAS is ready to build) declares a
-        // pass that skips RecordTlasBuild rather than replaying a stale one.
-        const bool recordTlas = doTlasBuild;
-        auto tlasExecuted = m_TlasBuildExecuted;  // null unless doTlasBuild
-        auto blasBuilds = std::make_shared<std::vector<SceneAccelerationStructureService::PendingBlasBuild>>(
-            std::move(builds));
-        auto skinnedBuilds = std::make_shared<std::vector<DDGISkinnedGeometry::PendingSkinnedBuild>>(
-            std::move(skinned.Builds));
-        auto skinnedConfirm = skinned.ConfirmToken;
-        const Rendering::TlasSlotHandle tlasSlot = m_TlasSlot;
-        const RG::RGAccelerationStructure tlasRG =
-            recordTlas ? frame.ImportAccelerationStructure("DDGI.TLAS", tlasSlot) : RG::RGAccelerationStructure{};
-        frame.AddPass(
-            "DDGI.ASBuild", Rendering::PassPhase::kEarlySetup,
-            [skinnedBuilds, tlasRG](RG::RGPassBuilder& p)
-            {
-                p.PreventCulling();
-                if (tlasRG.IsValid())
-                    p.Write(tlasRG);
-                // Order this pass after the skin-compute writes it consumes.
-                for (const auto& b : *skinnedBuilds)
-                    if (b.SkinnedRG.IsValid())
-                        p.Read(b.SkinnedRG, RG::RGBufferRead::Storage);
-            },
-            [backend, blasBuilds, skinnedBuilds, skinnedConfirm, blasConfirmToken, tlasSlot,
-             instanceBuffer, instanceCount, recordTlas, tlasExecuted](RG::RGContext& ctx)
-            {
-                if (!ctx.Cmd)
-                    return;
-                backend->RecordPreBuildBarrier(*ctx.Cmd);
-                for (const auto& b : *blasBuilds)
-                    backend->RecordBlasBuild(*ctx.Cmd, b.Handle, b.Geometry);
-                for (const auto& b : *skinnedBuilds)
-                    backend->RecordBlasBuild(*ctx.Cmd, b.Handle, b.Geometry);
-                if (recordTlas)
-                    backend->RecordTlasBuild(*ctx.Cmd, tlasSlot, instanceBuffer, 0, instanceCount);
-                if (blasConfirmToken)
-                    blasConfirmToken->MarkExecuted();
-                if (skinnedConfirm)
-                    skinnedConfirm->store(true, std::memory_order_release);
-                if (tlasExecuted)
-                    tlasExecuted->store(true, std::memory_order_release);
-            });
-    }
-
-    if (!m_TlasContentValid && !m_TlasBuildExecuted)
-        return false;  // no confirmed TLAS and no build in flight — nothing to trace against yet
-    return true;
+    const bool ready = m_TraceScene->TickViewpoint(frame, tickDesc);
+    m_TlasSlot = m_TraceScene->GetTlasSlot(0u);
+    return ready && m_TlasSlot.IsValid();
 }
 
 void DDGIProbeFeature::DeclareProbePasses(Rendering::RenderGraph::RGFrame& frame, RenderServices& services,
@@ -3109,6 +2912,18 @@ void DDGIProbeFeature::DeclareProbePasses(Rendering::RenderGraph::RGFrame& frame
         return;
     if (!m_Volume.Enabled)
     {
+        if (m_HasGridWorldId)
+        {
+            if (auto* lightGrid = services.GetFeature<GIWorldLightGrid>())
+                lightGrid->RemoveWorld(m_LastGridWorldId);
+            m_HasGridWorldId = false;
+        }
+        if (m_HasCacheWorldId)
+        {
+            if (auto* radianceCache = services.GetFeature<GIWorldRadianceCache>())
+                radianceCache->RemoveWorld(m_LastCacheWorldId);
+            m_HasCacheWorldId = false;
+        }
         ReleaseHardwareLane();
         return;
     }
@@ -3142,7 +2957,15 @@ void DDGIProbeFeature::DeclareProbePasses(Rendering::RenderGraph::RGFrame& frame
     const bool useHardware = m_SceneAS && m_Device->GetCapabilities().supportsRayQuery && !forceSoftware &&
                              !m_HardwareLaneFailed.load(std::memory_order_acquire);
     if (!useHardware)
+    {
+        if (m_HasCacheWorldId)
+        {
+            if (auto* radianceCache = services.GetFeature<GIWorldRadianceCache>())
+                radianceCache->RemoveWorld(m_LastCacheWorldId);
+            m_HasCacheWorldId = false;
+        }
         ReleaseHardwareLane();
+    }
     if (!useHardware && !m_SceneService)
         return;  // no hardware lane available and the software lane never initialized
 
@@ -3196,6 +3019,18 @@ void DDGIProbeFeature::DeclareProbePasses(Rendering::RenderGraph::RGFrame& frame
     // layer indices into its uber-material records, so the layout must already
     // be current when DDGISceneService::Tick runs below.
     DeclareMapAtlasPasses(frame);
+    m_TickLightGrid = {};
+    m_TickRadianceCache = {};
+    m_TickC0TraceParamsBuffer = {};
+    m_TickC0TraceParamsOffset = 0u;
+    m_TickC0TraceParamsBytes = 0u;
+    m_TickC0ProbeStateBuffer = {};
+    m_TickC0ProbeStateBytes = 0u;
+    m_TickC1TraceParamsBuffer = {};
+    m_TickC1TraceParamsOffset = 0u;
+    m_TickC1TraceParamsBytes = 0u;
+    m_TickC1ProbeStateBuffer = {};
+    m_TickC1ProbeStateBytes = 0u;
 
     // The idle gate is sampled here, ahead of the lane tick, so the lane can
     // skip skinned skin/rebuild work on a held tick — but the HOLD itself is
@@ -3208,12 +3043,15 @@ void DDGIProbeFeature::DeclareProbePasses(Rendering::RenderGraph::RGFrame& frame
     m_TickSwNodesRG = {};
     m_TickSwVertexDataRG = {};
 
+    const Mathematics::Vector3Int anchorSector = ResolveTraceAnchorSector(services.Views());
+    const Mathematics::Vector3 anchorOriginWS = SectorToWorld(anchorSector);
+
     if (useHardware)
     {
-        if (!ClaimHardwareLane())
+        if (!ClaimHardwareLane(services))
             return;
         const SkinPaletteAtlas& palette = services.GetSkinPaletteAtlas();
-        if (!TickHardwareLane(frame, anyBlasBecameReady, instances, palette.GetBuffer(),
+        if (!TickHardwareLane(frame, services, anyBlasBecameReady, anchorSector, instances, palette.GetBuffer(),
                               palette.GetBufferBytes(), solveWillRun))
             return;
     }
@@ -3223,7 +3061,7 @@ void DDGIProbeFeature::DeclareProbePasses(Rendering::RenderGraph::RGFrame& frame
         // cycle (epoch/hash-gated, same discipline as the hardware lane's
         // TLAS gate above — see its Tick doc) — no TLAS/BLAS bookkeeping
         // needed here at all.
-        m_SceneService->Tick(deltaTimeSeconds);
+        m_SceneService->Tick(deltaTimeSeconds, anchorSector);
         if (!m_SceneService->GetSceneBuffers().IsValid())
             return;  // scene still resolving (streaming meshes) — nothing to trace against yet
         const auto& sw = m_SceneService->GetSceneBuffers();
@@ -3263,7 +3101,23 @@ void DDGIProbeFeature::DeclareProbePasses(Rendering::RenderGraph::RGFrame& frame
         m_SolveBudget.OnRestResume();
         m_SolveWasHeld = false;
     }
-    m_SolveBudget.Tick(std::max(0.0f, deltaTimeSeconds * 1000.0f));
+    m_SolveBudget.Tick(std::max(0.0f, deltaTimeSeconds * 1000.0f), Platform::GetThermalState());
+    // Live L2 radiance-cache toggle: clear diffuse + reflection probe history and drop converged
+    // throttle (plus in-flight variability readbacks) BEFORE ReadbackConvergence() or RaysPerTick().
+    const bool useRadianceCache = useHardware && GIWorldRadianceCache::IsEnabled();
+    if (m_HasRadianceCacheState && useRadianceCache != m_LastRadianceCacheEnabled)
+    {
+        m_C0.NeedsClear = true;
+        m_C1.NeedsClear = true;
+        m_C0Refl.NeedsClear = true;
+        m_C1Refl.NeedsClear = true;
+        m_SolveBudget.SetConvergedThrottle(false);
+        m_VariabilityRing.DropPendings();
+        m_HaveObservedStaticSet = false;
+    }
+    m_LastRadianceCacheEnabled = useRadianceCache;
+    m_HasRadianceCacheState = true;
+
     // Converged-field throttle: read the newest finished reduction and move
     // the budget's cap BEFORE this tick's windows are sized from it.
     // Once throttled the readback must keep running so a change can release
@@ -3284,68 +3138,54 @@ void DDGIProbeFeature::DeclareProbePasses(Rendering::RenderGraph::RGFrame& frame
         m_VariabilityRing.DropPendings();
     }
 
-    // 6. Pack this frame's lights ONCE from the SAME CPU source
-    // LightUploadNode uses, into DDGI's own buffer (see DDGIPackedLight's
-    // doc for why this cannot share the forward pass's per-view LightBuffer)
-    // — shared by both cascades' trace this tick.
-    const auto lights = services.GetWorldLights(m_Volume.WorldId);
-    const size_t lightCount = std::min<size_t>(lights.size(), kDDGIMaxLights);
-
-    // Emissive NEE tier 1: an instance flagged MeshRenderer.giEmitter publishes
-    // its emissive as a type-3 SPHERE PROXY light, so every probe samples it
-    // directly instead of waiting for a trace ray to land on it — the reason a
-    // small bright emitter otherwise never converges. Both trace lanes exclude
-    // these surfaces from per-hit emissive (GPUInstance flag bit 6 / instance
-    // record slot 16), so the energy is delivered exactly once.
-    //
-    // Emitters are gathered BEFORE the upload is sized, because they share the
-    // one buffer and the same kDDGIMaxLights ceiling the NEE loop costs against.
-    struct EmitterProxy
+    // Wake converged-throttle patrol when a static change box or 32 m grid bump overlaps this volume.
+    // Cost per frame: one signature over the grid cells inside the volume; while throttled, one pass over the retained change boxes.
+    if (useHardware && m_TraceScene && m_TraceSceneAlive &&
+        m_TraceSceneAlive->load(std::memory_order_acquire) && m_TraceScene->StaticSet().HasUpdated())
     {
-        Mathematics::Vector3 CenterWS;
-        float Radius = 0.0f;
-        ColorLinear Radiance;  // rgb; alpha is unused
-    };
-    std::vector<EmitterProxy> emitters;
-    if (lightCount < kDDGIMaxLights)
-    {
-        m_EmitterAreas.Update(*m_MeshRegistry, instances);
-        // materialIndex -> scene-linear emissive; re-derived only when the
-        // material registry changed.
-        m_EmitterMaterials.Refresh(*m_Materials);
-
-        for (size_t instanceIndex = 0; instanceIndex < instances.size(); ++instanceIndex)
+        const GIStaticSetTracker& staticSet = m_TraceScene->StaticSet();
+        const Mathematics::WorldPosition volMinWS{
+            static_cast<double>(m_Volume.GridMinWS.x), static_cast<double>(m_Volume.GridMinWS.y),
+            static_cast<double>(m_Volume.GridMinWS.z)};
+        const Mathematics::WorldPosition volMaxWS{
+            volMinWS.X + static_cast<double>(m_Volume.GridSizeWS.x),
+            volMinWS.Y + static_cast<double>(m_Volume.GridSizeWS.y),
+            volMinWS.Z + static_cast<double>(m_Volume.GridSizeWS.z)};
+        const uint64_t trackerFrame = staticSet.LastUpdatedFrameIndex();
+        const uint64_t volumeGenSig = staticSet.ComputeRegionGenerationSignature(volMinWS, volMaxWS);
+        if (m_HaveObservedStaticSet && m_SolveBudget.IsConvergedThrottled())
         {
-            const Rendering::GPUInstance& inst = instances[instanceIndex];
-            if (lightCount + emitters.size() >= kDDGIMaxLights)
-                break;
-            if ((inst.flags & Rendering::kInstanceFlagGIEmitter) == 0u)
-                continue;
-            const DDGIEmitterMaterials::Emitter* emitter = m_EmitterMaterials.Find(inst.materialIndex);
-            if (!emitter)
-                continue;  // flagged but not actually emissive — nothing to publish
-            if (!(inst.boundingRadius > 0.0f))
-                continue;
-            EmitterProxy proxy{};
-            // The DDGI lights are world space: the sector-local center is composed against sector (0,0,0).
-            proxy.CenterWS = Rendering::SectorLocalPointRelativeTo(inst.boundingCenter, inst.sectorPacked[0],
-                                                                   inst.sectorPacked[1], Mathematics::Vector3Int{});
-            proxy.Radius = inst.boundingRadius;
-            // Weight the proxy by the mesh's mean projected area (A/4, or A/2
-            // when both faces emit), not the bounding sphere's area: thin
-            // panels and strips can have a large sphere while emitting very
-            // little power. Keep the sphere for visibility and for GPU-only
-            // meshes without CPU geometry.
-            const std::optional<float> surfaceArea = m_EmitterAreas.GetSurfaceArea(instanceIndex);
-            const float projectedArea = surfaceArea
-                ? ComputeDDGIEmitterProjectedArea(*surfaceArea, emitter->DoubleSided)
-                : GE_PI_F * proxy.Radius * proxy.Radius;
-            if (!(projectedArea > 0.0f))
-                continue;
-            const DDGIEmissive& emissive = emitter->Emissive;
-            proxy.Radiance = ColorLinear(emissive.Color.r * projectedArea, emissive.Color.g * projectedArea,
-                                         emissive.Color.b * projectedArea);
-            emitters.push_back(proxy);
+            const bool boxChanged = staticSet.HasChangeBoxIntersecting(volMinWS, volMaxWS, m_LastObservedChangeFrame);
+            const bool regionStale = (volumeGenSig != m_LastObservedVolumeGenSig);
+            if (boxChanged || regionStale)
+            {
+                m_SolveBudget.SetConvergedThrottle(false);
+                m_VariabilityRing.DropPendings();
+            }
+        }
+        m_LastObservedChangeFrame = trackerFrame;
+        m_LastObservedVolumeGenSig = volumeGenSig;
+        m_HaveObservedStaticSet = true;
+    }
+
+    // 6. Gather analytic lights and GI emitter proxies relative to the active trace anchor sector.
+    size_t analyticCount = 0u;
+    size_t emitterCount = 0u;
+    GatherProbeLights(services, m_Volume.WorldId, instances, useHardware, m_EmitterAreas,
+                      m_EmitterMaterials, m_PackedLightsScratch, m_GridInputsScratch,
+                      &analyticCount, &emitterCount, anchorSector);
+
+    if (useHardware)
+    {
+        if (auto* lightGrid = services.GetFeature<GIWorldLightGrid>(); lightGrid && lightGrid->IsInitialized())
+        {
+            if (m_HasGridWorldId && m_LastGridWorldId != m_Volume.WorldId)
+                lightGrid->RemoveWorld(m_LastGridWorldId);
+            const Mathematics::Vector3 anchorWS = (m_Volume.GridMinWS - anchorOriginWS) + m_Volume.GridSizeWS * 0.5f;
+            m_TickLightGrid =
+                lightGrid->DeclareBuildPassWithLights(frame, m_GridInputsScratch, anchorWS, m_Volume.WorldId);
+            m_LastGridWorldId = m_Volume.WorldId;
+            m_HasGridWorldId = true;
         }
     }
 
@@ -3356,85 +3196,21 @@ void DDGIProbeFeature::DeclareProbePasses(Rendering::RenderGraph::RGFrame& frame
             if ((inst.flags & Rendering::kInstanceFlagGIEmitter) != 0u)
                 ++flagged;
         Logger::Log::Info("[DDGIEmitter] instances={} flagged={} published={} analyticLights={}",
-                          instances.size(), flagged, emitters.size(), lightCount);
+                          instances.size(), flagged, emitterCount, analyticCount);
     }
 
-    const size_t totalLights = lightCount + emitters.size();
-    const size_t lightBytes = sizeof(uint32_t) * 4 + totalLights * sizeof(DDGIPackedLight);
-    // 256, not 16: this buffer binds as a compute ReadOnlyStorage, and WebGPU requires a
-    // 256-byte storage-buffer offset alignment (looser on Vulkan). The default AllocUpload
-    // alignment is already 256; the explicit 16 undercut it and failed CreateBindGroup on web.
+    const size_t totalLights = m_PackedLightsScratch.size();
+    const size_t lightBytes = sizeof(uint32_t) * 4 + totalLights * sizeof(PackedLight);
+    // 256, not 16: WebGPU requires 256-byte storage-buffer offset alignment.
     auto lightAlloc = frame.AllocUpload(lightBytes, 256);
     if (!lightAlloc.Ptr)
         return;
     std::memset(lightAlloc.Ptr, 0, sizeof(uint32_t) * 4);
     *reinterpret_cast<uint32_t*>(lightAlloc.Ptr) = static_cast<uint32_t>(totalLights);
-    auto* outLights = reinterpret_cast<DDGIPackedLight*>(static_cast<uint8_t*>(lightAlloc.Ptr) + 16);
-    for (size_t li = 0; li < lightCount; ++li)
+    if (totalLights > 0u)
     {
-        const auto& in = lights[li];
-        DDGIPackedLight p{};
-        p.type = static_cast<uint32_t>(in.type);
-        p.castsShadows = in.castsShadows;
-        p.areaShape = static_cast<uint32_t>(in.areaShape);
-        p.castsLight = in.castsLight;
-        const float inner = std::clamp(in.innerAngle, 0.0f, 3.1415926f);
-        const float outer = std::clamp(in.outerAngle, 0.0f, 3.1415926f);
-        p.spotCosInner = std::cos(std::min(inner, outer));
-        p.spotCosOuter = std::cos(std::max(inner, outer));
-        const Mathematics::Vector3 position = in.positionWS - Mathematics::WorldPosition{};
-        p.positionWS[0] = position.x;
-        p.positionWS[1] = position.y;
-        p.positionWS[2] = position.z;
-        p.range = in.range;
-        p.directionWS[0] = in.directionWS[0];
-        p.directionWS[1] = in.directionWS[1];
-        p.directionWS[2] = in.directionWS[2];
-        p.areaRightWS[0] = in.rightWS[0];
-        p.areaRightWS[1] = in.rightWS[1];
-        p.areaRightWS[2] = in.rightWS[2];
-        p.areaUpWS[0] = in.upWS[0];
-        p.areaUpWS[1] = in.upWS[1];
-        p.areaUpWS[2] = in.upWS[2];
-        p.intensity = in.intensity;
-        p.color[0] = in.color[0];
-        p.color[1] = in.color[1];
-        p.color[2] = in.color[2];
-        p.areaWidth = std::max(in.areaWidth, 0.001f);
-        p.areaHeight = std::max(in.areaHeight, 0.001f);
-        p.areaRadius = std::max(in.areaRadius, 0.001f);
-        p.falloffMode = static_cast<float>(static_cast<uint32_t>(in.falloff));
-        p.decay = std::max(in.decay, 0.0f);
-        p.fogContribution = std::max(in.fogContribution, 0.0f);
-        p.fogDensityBoost = std::max(in.fogDensityBoost, 0.0f);
-        p.fogOriginFade = Math::Clamp01(in.fogOriginFade);
-        p.fogAnisotropy = std::clamp(in.fogAnisotropy, -0.95f, 0.95f);
-        outLights[li] = p;
-    }
-
-    // Sphere proxies land AFTER the analytic lights, so an existing scene's
-    // light indices are untouched.
-    for (size_t ei = 0; ei < emitters.size(); ++ei)
-    {
-        const EmitterProxy& e = emitters[ei];
-        DDGIPackedLight p{};
-        p.type = 3u;  // sphere proxy — see ddgi_hit_shade.glsl's NEE loop
-        p.castsShadows = 1u;
-        p.castsLight = 1u;
-        p.positionWS[0] = e.CenterWS[0];
-        p.positionWS[1] = e.CenterWS[1];
-        p.positionWS[2] = e.CenterWS[2];
-        // Range bounds the NEE loop's distance test. An emitter is a local
-        // light; without a finite range every probe in the volume would shade
-        // against it regardless of distance.
-        p.range = std::max(e.Radius * kDDGIEmitterRangeScale, kDDGIEmitterMinRange);
-        p.intensity = 1.0f;  // radiance rides in color; the proxy carries no separate scale
-        p.color[0] = e.Radiance.r;
-        p.color[1] = e.Radiance.g;
-        p.color[2] = e.Radiance.b;
-        p.areaRadius = e.Radius;  // source radius: the solid-angle term
-        p.decay = 2.0f;
-        outLights[lightCount + ei] = p;
+        std::memcpy(static_cast<uint8_t*>(lightAlloc.Ptr) + 16, m_PackedLightsScratch.data(),
+                    totalLights * sizeof(PackedLight));
     }
 
     m_LastTickTimeMs = m_LastTickTimeMs < 0.0f ? (1000.0f / 60.0f)
@@ -3502,11 +3278,13 @@ void DDGIProbeFeature::DeclareProbePasses(Rendering::RenderGraph::RGFrame& frame
         }
     }
     shared.TickTimeMs = m_LastTickTimeMs;
+    shared.AnchorOriginWS = anchorOriginWS;
     shared.UseSoftwareLane = !useHardware;
     if (useHardware)
     {
         shared.GpuInstanceBuffer = m_GpuScene->GetInstanceBuffer();
         shared.GpuInstanceBytes = static_cast<uint64_t>(instances.size()) * sizeof(Rendering::GPUInstance);
+        shared.GpuInstancesRG = m_GpuScene->ImportFrameResources(frame).Instances;
         shared.MeshGeomBuffer = m_SceneAS->PublishMeshGeometry();
         shared.MeshGeomBytes = m_SceneAS->GetMeshGeometryCapacityBytes();
     }
@@ -3528,6 +3306,68 @@ void DDGIProbeFeature::DeclareProbePasses(Rendering::RenderGraph::RGFrame& frame
         shared.SwTlasBase = sw.TlasBase;
     }
 
+    GIWorldRadianceCache* radianceCache = nullptr;
+    if (useRadianceCache)
+    {
+        auto& ensured = services.EnsureFeature<GIWorldRadianceCache>();
+        if (!ensured.IsInitialized())
+            ensured.Initialize(m_Device);
+        if (ensured.IsInitialized())
+            radianceCache = &ensured;
+    }
+    if (m_HasCacheWorldId && (!radianceCache || m_LastCacheWorldId != m_Volume.WorldId))
+    {
+        if (auto* prevCache = services.GetFeature<GIWorldRadianceCache>())
+            prevCache->RemoveWorld(m_LastCacheWorldId);
+        m_HasCacheWorldId = false;
+    }
+    if (radianceCache)
+    {
+        auto* traceScene = services.GetFeature<GITraceSceneService>();
+        const Mathematics::Vector3 anchorLocal = (m_Volume.GridMinWS - anchorOriginWS) + m_Volume.GridSizeWS * 0.5f;
+        GIWorldRadianceCache::PreTraceInputs preInputs{};
+        preInputs.WorldId = m_Volume.WorldId;
+        preInputs.AnchorSector = anchorSector;
+        preInputs.AnchorLocal = anchorLocal;
+        preInputs.DeltaTimeSeconds = std::max(deltaTimeSeconds, 0.0f);
+        preInputs.TraceBiasWS = m_C0.MinCellWS * 0.005f;
+        preInputs.SkyScale = shared.SkyIntensityScale;
+        preInputs.RadianceClamp = m_Volume.RadianceClamp;
+        preInputs.BounceIntensity = m_Volume.BounceIntensity;
+        preInputs.TotalLightCount = shared.LightCount;
+        preInputs.InstanceCount = static_cast<uint32_t>(instances.size());
+        preInputs.StaticSet = traceScene ? &traceScene->StaticSet() : nullptr;
+        preInputs.HasMovers = traceScene && traceScene->StaticSet().MoverInstanceCount() > 0u;
+        preInputs.HasFoliage = traceScene && traceScene->StaticSet().FoliageInstanceCount() > 0u;
+        preInputs.MaterialParamsBuffer = shared.MaterialParamsBuffer;
+        preInputs.MaterialParamsOffset = shared.MaterialParamsOffset;
+        preInputs.MaterialParamsSize = shared.MaterialParamsSize;
+        preInputs.MapTableBuffer = shared.MapTable;
+        preInputs.MapTableBytes = shared.MapTableBytes;
+        preInputs.MapAtlasTexture = shared.MapAtlas;
+        preInputs.MapAtlasSampler = shared.MapSampler;
+        if (shared.MapAtlas.IsValid() && m_MapAtlas)
+        {
+            preInputs.MapAtlasRG = frame.ImportExternalTexture(
+                "DDGI.MaterialMapAtlas", shared.MapAtlas, Rendering::ResourceState::ShaderResource,
+                Rendering::TextureFormat::RGBA8_UNORM, DDGIMaterialMapAtlas::kMipCount,
+                m_MapAtlas->GetTextureLayerCount());
+        }
+        if (shared.MapTable.IsValid())
+        {
+            preInputs.MapTableRG =
+                frame.ImportExternalBuffer("DDGI.MaterialMapTable", shared.MapTable, shared.MapTableBytes);
+        }
+        preInputs.PrimarySunLightIndex =
+            SelectPrimarySun(m_PackedLightsScratch, preInputs.SunDirectionWS, preInputs.SunRadiance);
+        m_TickRadianceCache = radianceCache->DeclarePreTracePasses(frame, preInputs);
+        if (m_TickRadianceCache.Valid)
+        {
+            m_LastCacheWorldId = m_Volume.WorldId;
+            m_HasCacheWorldId = true;
+        }
+    }
+
     uint32_t c0ProbeBase = 0;
     uint32_t c0ProbesThisTick = 0;
     DeclareCascadeGridPasses(frame, m_C0, m_Volume.GridMinWS, m_Volume.GridSizeWS, m_Volume.GridMinCell, shared,
@@ -3537,6 +3377,75 @@ void DDGIProbeFeature::DeclareProbePasses(Rendering::RenderGraph::RGFrame& frame
     if (m_Volume.EnableFineCascade && m_C1.GpuGridValid)
         DeclareCascadeGridPasses(frame, m_C1, fineMinWS, fineSizeWS, fineMinCell, shared, kC1DebugNames,
                                  &c1ProbeBase, &c1ProbesThisTick);
+
+    if (radianceCache && m_TickRadianceCache.Valid && m_TlasSlot.IsValid())
+    {
+        GIWorldRadianceCache::PostTraceInputs postInputs{};
+        postInputs.TlasSlot = m_TlasSlot;
+        postInputs.TlasRG = frame.ImportAccelerationStructure("DDGI.TLAS", m_TlasSlot);
+        postInputs.GpuInstanceBuffer = shared.GpuInstanceBuffer;
+        postInputs.GpuInstanceBytes = shared.GpuInstanceBytes;
+        postInputs.GpuInstancesRG = shared.GpuInstancesRG;
+        postInputs.MeshGeomBuffer = shared.MeshGeomBuffer;
+        postInputs.MeshGeomBytes = shared.MeshGeomBytes;
+        postInputs.LightBuffer = shared.LightBuffer;
+        postInputs.LightOffset = shared.LightOffset;
+        postInputs.LightBytes = shared.LightBytes;
+        postInputs.LightGrid = m_TickLightGrid;
+        postInputs.DdgiParamsBuffer = m_TickC0TraceParamsBuffer;
+        postInputs.DdgiParamsOffset = m_TickC0TraceParamsOffset;
+        postInputs.DdgiParamsBytes = m_TickC0TraceParamsBytes;
+        postInputs.ProbeStateBuffer = m_TickC0ProbeStateBuffer;
+        postInputs.ProbeStateBytes = m_TickC0ProbeStateBytes;
+        if (m_TickC0ProbeStateBuffer.IsValid() && m_TickC0ProbeStateBytes > 0u)
+        {
+            postInputs.ProbeStateRG = frame.ImportExternalBuffer(
+                kC0DebugNames.ProbeState, m_TickC0ProbeStateBuffer, m_TickC0ProbeStateBytes);
+        }
+        const Rendering::TextureHandle c0Depth = m_C0.DepthAtlas;
+        if (m_C0.IrradianceAtlas.IsValid() && c0Depth.IsValid() && m_AtlasSampler.IsValid())
+        {
+            postInputs.PrevIrradianceAtlas = m_C0.IrradianceAtlas;
+            postInputs.PrevDepthAtlas = c0Depth;
+            postInputs.AtlasSampler = m_AtlasSampler;
+            postInputs.PrevIrradianceRG = frame.ImportExternalTexture(
+                kC0DebugNames.IrradianceAtlas, m_C0.IrradianceAtlas,
+                Rendering::ResourceState::UnorderedAccess);
+            postInputs.PrevDepthRG = frame.ImportExternalTexture(
+                kC0DebugNames.DepthAtlas, c0Depth, Rendering::ResourceState::UnorderedAccess);
+        }
+        const Rendering::TextureHandle c1Depth = m_C1.DepthAtlas;
+        if (m_Volume.EnableFineCascade && m_C1.GpuGridValid && m_C1.AtlasEverUploaded &&
+            m_TickC1TraceParamsBuffer.IsValid() && m_TickC1ProbeStateBuffer.IsValid() &&
+            m_TickC1ProbeStateBytes > 0u && m_C1.IrradianceAtlas.IsValid() && c1Depth.IsValid() &&
+            m_AtlasSampler.IsValid())
+        {
+            postInputs.DdgiFineParamsBuffer = m_TickC1TraceParamsBuffer;
+            postInputs.DdgiFineParamsOffset = m_TickC1TraceParamsOffset;
+            postInputs.DdgiFineParamsBytes = m_TickC1TraceParamsBytes;
+            postInputs.ProbeStateFineBuffer = m_TickC1ProbeStateBuffer;
+            postInputs.ProbeStateFineBytes = m_TickC1ProbeStateBytes;
+            postInputs.ProbeStateFineRG = frame.ImportExternalBuffer(
+                kC1DebugNames.ProbeState, m_TickC1ProbeStateBuffer, m_TickC1ProbeStateBytes);
+            postInputs.PrevIrradianceAtlasFine = m_C1.IrradianceAtlas;
+            postInputs.PrevDepthAtlasFine = c1Depth;
+            postInputs.PrevIrradianceFineRG = frame.ImportExternalTexture(
+                kC1DebugNames.IrradianceAtlas, m_C1.IrradianceAtlas,
+                Rendering::ResourceState::UnorderedAccess);
+            postInputs.PrevDepthFineRG = frame.ImportExternalTexture(
+                kC1DebugNames.DepthAtlas, c1Depth, Rendering::ResourceState::UnorderedAccess);
+        }
+        if (shared.SkyIrradiance.IsValid() && shared.SkySampler.IsValid())
+        {
+            postInputs.SkyIrradiance = shared.SkyIrradiance;
+            postInputs.SkySampler = shared.SkySampler;
+            postInputs.SkyIrradianceRG = frame.ImportExternalTexture(
+                "IBL_Irradiance", shared.SkyIrradiance, Rendering::ResourceState::ShaderResource,
+                Rendering::TextureFormat::R16G16B16A16_FLOAT, 1u,
+                ImageBasedLightingFeature::kNumCaptureFaces);
+        }
+        radianceCache->DeclarePostTracePasses(frame, m_TickRadianceCache, postInputs);
+    }
 
     // Convergence reduction: one slot per tick, both cascades' partial sums
     // side by side, declared after each cascade's blend so it sees this
@@ -3618,6 +3527,7 @@ void DDGIProbeFeature::DeclareVariabilityPass(Rendering::RenderGraph::RGFrame& f
         names.Variability, Rendering::PassPhase::kDefault,
         [temporalRG](RG::RGPassBuilder& p)
         {
+            p.RequestAsyncCompute();
             p.PreventCulling();
             p.Read(temporalRG, RG::RGBufferRead::Storage);
         },
@@ -3684,15 +3594,150 @@ void DDGIProbeFeature::ReadbackConvergence()
                           m_SolveBudget.RaysPerTick());
 }
 
+void DDGIProbeFeature::GatherProbeLights(RenderServices& services, uint64_t worldId,
+                                         std::span<const Rendering::GPUInstance> instances, bool useHardware,
+                                         DDGIEmitterAreas& emitterAreas,
+                                         DDGIEmitterMaterials& emitterMaterials,
+                                         std::vector<PackedLight>& outPackedLights,
+                                         std::vector<GIWorldLightGrid::LightInput>& outGridInputs,
+                                         size_t* outAnalyticCount, size_t* outEmitterCount,
+                                         const Mathematics::Vector3Int& anchorSector)
+{
+    outPackedLights.clear();
+    outGridInputs.clear();
+
+    const Mathematics::WorldPosition anchorOrigin =
+        Mathematics::WorldPosition::FromSector(anchorSector, Mathematics::Vector3{});
+    const size_t maxProbeLights =
+        useHardware ? static_cast<size_t>(GIWorldLightGrid::kMaxGridLights) : kDDGIMaxPackedLights;
+    const auto worldLights = services.GetWorldLights(worldId);
+
+    size_t analyticCount = 0u;
+    for (const ExtractedLight& in : worldLights)
+    {
+        if (outPackedLights.size() >= maxProbeLights)
+            break;
+        uint32_t ddgiType = GIWorldLightGrid::kInvalidLightType;
+        if (!GIWorldLightGrid::TryMapAnalyticLightType(in.type, ddgiType))
+            continue;
+
+        const uint32_t lightIndex = static_cast<uint32_t>(outPackedLights.size());
+        PackedLight p = PackDDGIExtractedLight(in);
+        p.Type = ddgiType;
+        p.PositionWS = in.positionWS - anchorOrigin;
+        outPackedLights.push_back(p);
+
+        if (useHardware)
+        {
+            GIWorldLightGrid::LightInput gridInput = GIWorldLightGrid::MakeAnalyticLightInput(in, lightIndex);
+            gridInput.PositionWS = p.PositionWS;
+            outGridInputs.push_back(gridInput);
+        }
+        ++analyticCount;
+    }
+
+    // Sphere proxies land after analytic lights and share the lane light ceiling.
+    size_t emitterCount = 0u;
+    if (outPackedLights.size() < maxProbeLights && !instances.empty())
+    {
+        emitterAreas.Update(services.GetMeshGPURegistry(), instances);
+        emitterMaterials.Refresh(services.Materials());
+
+        for (size_t instanceIndex = 0u; instanceIndex < instances.size(); ++instanceIndex)
+        {
+            if (outPackedLights.size() >= maxProbeLights)
+                break;
+            const Rendering::GPUInstance& inst = instances[instanceIndex];
+            if ((inst.flags & Rendering::kInstanceFlagGIEmitter) == 0u)
+                continue;
+            const DDGIEmitterMaterials::Emitter* emitter = emitterMaterials.Find(inst.materialIndex);
+            if (!emitter || !(inst.boundingRadius > 0.0f))
+                continue;
+
+            const Mathematics::Vector3 centerWS = Rendering::SectorLocalPointRelativeTo(
+                inst.boundingCenter, inst.sectorPacked[0], inst.sectorPacked[1], anchorSector);
+            const float radius = inst.boundingRadius;
+            const std::optional<float> surfaceArea = emitterAreas.GetSurfaceArea(instanceIndex);
+            const float projectedArea =
+                surfaceArea ? ComputeDDGIEmitterProjectedArea(*surfaceArea, emitter->DoubleSided)
+                            : Mathematics::Pi * radius * radius;
+            if (!(projectedArea > 0.0f))
+                continue;
+
+            const DDGIEmissive& emissive = emitter->Emissive;
+            const ColorLinear radiance(emissive.Color.r * projectedArea, emissive.Color.g * projectedArea,
+                                       emissive.Color.b * projectedArea, 1.0f);
+            const float range = std::max(radius * kDDGIEmitterRangeScale, kDDGIEmitterMinRange);
+            const uint32_t lightIndex = static_cast<uint32_t>(outPackedLights.size());
+
+            PackedLight p{};
+            p.Type = 3u;
+            p.CastsShadows = 1u;
+            p.CastsLight = 1u;
+            p.PositionWS = centerWS;
+            p.Range = range;
+            p.Intensity = 1.0f;
+            p.Color = Mathematics::Vector3(radiance.r, radiance.g, radiance.b);
+            p.AreaRadius = radius;
+            p.Decay = 2.0f;
+            outPackedLights.push_back(p);
+
+            if (useHardware)
+            {
+                const uint64_t stableKey = GIWorldLightGrid::MakeEmitterStableKey(
+                    instanceIndex, inst.meshIndex, inst.materialIndex);
+                outGridInputs.push_back(GIWorldLightGrid::MakeEmitterLightInput(
+                    stableKey, lightIndex, centerWS, radius, range, radiance));
+            }
+            ++emitterCount;
+        }
+    }
+
+    if (outAnalyticCount)
+        *outAnalyticCount = analyticCount;
+    if (outEmitterCount)
+        *outEmitterCount = emitterCount;
+}
+
+uint32_t DDGIProbeFeature::SelectPrimarySun(std::span<const PackedLight> packedLights,
+                                            Mathematics::Vector3& outDirectionWS, ColorLinear& outRadiance)
+{
+    uint32_t bestIndex = GIWorldRadianceCache::kInvalidLightIndex;
+    float bestLuma = 0.0f;
+    for (uint32_t lightIdx = 0u; lightIdx < static_cast<uint32_t>(packedLights.size()); ++lightIdx)
+    {
+        const PackedLight& packed = packedLights[lightIdx];
+        if (packed.Type != 0u || packed.CastsLight == 0u || !std::isfinite(packed.Intensity) ||
+            !(packed.Intensity > 0.0f))
+            continue;
+        const float r = std::max(packed.Color.x, 0.0f) * packed.Intensity;
+        const float g = std::max(packed.Color.y, 0.0f) * packed.Intensity;
+        const float b = std::max(packed.Color.z, 0.0f) * packed.Intensity;
+        const float luma = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+        if (std::isfinite(luma) && luma > bestLuma)
+        {
+            bestLuma = luma;
+            bestIndex = lightIdx;
+            outDirectionWS = packed.DirectionWS;
+            outRadiance = ColorLinear(r, g, b, 1.0f);
+        }
+    }
+    return bestIndex;
+}
+
 void DDGIProbeFeature::OnFrameSubmittedRG(Rendering::RenderGraph::RGFrame& frame,
                                           const Rendering::IDevice::GpuSyncToken& token)
 {
     m_VariabilityRing.OnFrameSubmitted(frame, token);
+    if (m_MapAtlas)
+        m_MapAtlas->OnFrameSubmittedRG(frame, token);
 }
 
 void DDGIProbeFeature::OnFrameStreamRetiredRG(Rendering::RenderGraph::RGFrame& frame)
 {
     m_VariabilityRing.OnFrameStreamRetired(frame);
+    if (m_MapAtlas)
+        m_MapAtlas->OnFrameStreamRetiredRG(frame);
 }
 
 }  // namespace GameEngine::Engine::Renderer

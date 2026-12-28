@@ -276,8 +276,8 @@ inline Mathematics::Vector3F64 AnyTangent(const Mathematics::Vector3F64& dir)
 // The tests hold two invariants: the channel order of the tint stays the same (no hue shift), and the
 // variation fades to the flat tint as the pixel footprint grows past the noise cell.
 
-// The value at one integer lattice corner, in [0, 1) (Includes/terrain_material_albedo.glsl CBT_Hash31
-// mirror, equal bit for bit). The eight cells that share a corner pass the same integers, so they read one value.
+// The value at one integer lattice corner, in [0, 1). CBT_VariationCell in terrain_material_albedo.glsl
+// shares the X and XY hashes across corners. This reference evaluates each corner independently.
 inline float VariationHash31(int32_t x, int32_t y, int32_t z)
 {
     const uint32_t xy = Hashing::PcgHash32(static_cast<uint32_t>(y) + Hashing::PcgHash32(static_cast<uint32_t>(x)));

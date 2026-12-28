@@ -1,9 +1,9 @@
 #include "ColorPicker/ColorPickerPresenter.h"
 
 #include "Assets/AssetRegistry.h"
-#include "ColorPicker/ColorPickerScope.h"
 #include "ColorPicker/ColorPickerWindow/ColorPickerWindow.h"
 #include "Core/Engine.h"
+#include "Inspectors/EditWindows/EditWindowScope.h"
 #include "Logger/Logger.h"
 #include "Mathematics/Vector2.h"
 #include "Panels/ColorPicker.h"
@@ -39,7 +39,7 @@ void ColorPickerPresenter::Open(uint32_t initialArgb, float initialIntensity, Co
         return;
     }
 
-    ColorPickerScope* scope = callbacks.scope;
+    EditWindowScope* scope = callbacks.scope;
     if (scope)
         callbacks = scope->Bind(std::move(callbacks));
 

@@ -8,6 +8,7 @@
 #include "FileSystem/FileReadQueue.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "TestTempDir.h"
+#include "../Jobs/HeldWorkers.h"
 
 #include <gtest/gtest.h>
 
@@ -21,6 +22,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 using namespace GameEngine;
 
@@ -323,6 +325,26 @@ TEST_F(AssetStaleFailureTest, SaveDuringAFailingFirstReadLoadsTheSavedBytes)
     EXPECT_EQ(TextOf(request.get()), "good") << "the read of the old bytes failed and nothing read the saved bytes";
     EXPECT_FALSE(m_Manager.IsLoadSuppressed(m_Guid));
     EXPECT_EQ(m_ReadParser->Reads.load(), 2u);
+}
+
+// A thread that waits for the asset runs its load when no worker can. The load of the saved bytes is a new load:
+// the same thread runs that one too.
+TEST_F(AssetStaleFailureTest, AThreadThatRunsTheLoadItWaitsForLoadsTheSavedBytesToo)
+{
+    Tests::HeldWorkers workers(m_Pool);
+    std::promise<SharedPtr<Asset>> returnedPromise;
+    std::future<SharedPtr<Asset>> returned = returnedPromise.get_future();
+    std::thread caller([&] { returnedPromise.set_value(m_Manager.LoadAssetAsync(m_Guid).get()); });
+    const bool decodeReached = m_Parser->Decode.WaitReached();
+    Save("good");
+    ReleaseDecode();
+    const std::future_status whileHeld = returned.wait_for(std::chrono::seconds(10));
+    workers.Release();
+    caller.join();
+
+    EXPECT_TRUE(decodeReached) << "the caller waited for a worker";
+    EXPECT_EQ(whileHeld, std::future_status::ready) << "the caller waited for a worker to load the saved bytes";
+    EXPECT_EQ(TextOf(returned.get()), "good");
 }
 
 TEST_F(AssetStaleFailureTest, AssetRemovedDuringAMarkedFailingLoadEndsTheLoad)

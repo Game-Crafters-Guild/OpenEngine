@@ -71,6 +71,8 @@ class TextInput : public BaseField, public ITextMeasurable
 
     // Caret/selection state accessors.
     int GetCaretIndex() const { return m_CaretIndex; }
+    // True while the field holds typed text that Enter or the loss of the focus has not committed yet.
+    bool HasUncommittedText() const { return m_IsEditing && GetValue() != m_OriginalValue; }
     int GetSelectionStart() const { return m_SelectionStart; }
     int GetSelectionEnd() const { return m_SelectionEnd; }
     float GetCaretForceVisibleUntil() const { return m_CaretForceVisible.Until(); }

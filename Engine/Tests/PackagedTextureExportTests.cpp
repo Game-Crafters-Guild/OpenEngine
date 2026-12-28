@@ -5,12 +5,27 @@
 #include "Assets/RuntimeHumanoidProfile.h"
 #include "Assets/TextureAsset.h"
 #include "Assets/TextureCook.h"
+#include "Core/ApplicationPaths.h"
 #include "Core/Engine.h"
 #include "Engine/Build/BuildPipeline.h"
+#include "FileSystem/Content/ContentArchive.h"
+#include "FileSystem/Content/ContentSources.h"
 #include "FileSystem/FileReadQueue.h"
+#include "FileSystem/FileSystem.h"
+#include "FileSystem/SharedFileRead.h"
+#include "Rendering/Sky/SkyRenderer.h"
 #include "Terrain/Heightfield.h"
 #include "Types/FlatMap.h"
+#include "Types/ByteBuffer.h"
+#include "Types/PathUtils.h"
+#include "Types/StringUtils.h"
+#include "../Source/Assets/ModelAssetLoadFbx.h"
 #include "EngineLogCapture.h"
+#include "ExportWithoutCookedPrograms.h"
+#include "ExportWithoutMaterialCook.h"
+#include "PackedExportChecks.h"
+#include "ScopedShippedContent.h"
+#include "SharedShaderCache.h"
 #include "TestTempDir.h"
 
 #include <algorithm>
@@ -20,8 +35,11 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <iterator>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -50,6 +68,9 @@ std::set<std::string> DirectoryNames(const fs::path& directory)
         names.insert(entry.path().filename().string());
     return names;
 }
+
+constexpr std::string_view kIconSvg =
+    R"(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="16"><rect width="32" height="16" fill="red"/></svg>)";
 
 std::string ImageBytes()
 {
@@ -132,7 +153,7 @@ protected:
         for (int i = 0; i < 16; ++i)
             stamp.append("\x80\x40\x20\x83", 4);
         WriteFile(Assets / "Stamp.hdr", stamp);
-        WriteFile(Assets / "Icon.svg", R"(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="16"><rect width="32" height="16" fill="red"/></svg>)");
+        WriteFile(Assets / "Icon.svg", kIconSvg);
         // Opaque mandatory dependencies; this fixture does not render text or retarget a rig.
         WriteFile(Assets / "Fonts/Roboto-Regular.ttf", "TTFDATA");
         WriteFile(Assets / kRuntimeHumanoidProfilePath, "{}");
@@ -145,8 +166,7 @@ protected:
         Config.AssetDirectory = Assets.string();
         Config.AssetDatabaseFile = (Project / "AssetDatabase.assetdb").string();
         Config.AssetDatabaseCacheDirectory = (Project / ".Cache/AssetDatabase").string();
-        ASSERT_TRUE(Engine.Initialize(Config));
-        Engine.GetAssetManager().WaitForStartupScan();
+        ASSERT_NO_FATAL_FAILURE(StartTheProject());
         ASSERT_TRUE(Engine.GetAssetManager().GetRegistry().SetMetaValue(
             Assets / "Color.tga", kTextureUsageMetaKey, "color"));
     }
@@ -154,7 +174,41 @@ protected:
     {
         TextureAsset::SetGpuTranscodeTarget(PreviousTarget);
         Engine.Shutdown();
+        // The engine's shutdown keeps the export's Content.gepak mounted and open; the temporary folder goes after.
+        FileSystem::MountContent({});
+        TestUtils::ShareCookedPrograms(Project / ".Build/MaterialVariantCook");
         fs::current_path(PreviousDirectory);
+    }
+    // Starts the engine on the project.
+    void StartTheProject()
+    {
+        ASSERT_TRUE(Engine.Initialize(Config));
+        TestUtils::UseSharedShaderCache();
+        Engine.GetAssetManager().WaitForStartupScan();
+    }
+    // The paths under the export's content root that its Content.gepak holds.
+    std::set<std::string> PackedFiles() const
+    {
+        std::string error;
+        const auto archive = FileSystem::ContentArchive::Open(Output / FileSystem::kContentArchiveFileName, error);
+        EXPECT_TRUE(archive.has_value()) << error;
+        if (!archive)
+            return {};
+        const std::vector<std::string> paths = archive->Paths();
+        return {paths.begin(), paths.end()};
+    }
+    // Starts the engine on the export as its Player starts: the content root is the Linux executable's folder, so the
+    // start mounts the export's Content.gepak. The user data is the test's own.
+    void StartTheExportedGame()
+    {
+        Engine.Shutdown();
+        ApplicationConfig runtime;
+        runtime.WorkspaceDirectory = Output.string();
+        runtime.AssetDirectory = (Output / "Assets").string();
+        runtime.ContentDirectory = Output;
+        runtime.AssetDatabaseFile = (Temporary.Path() / "RuntimeUserData/AssetDatabase.assetdb").string();
+        runtime.AssetDatabaseCacheDirectory = (Temporary.Path() / "RuntimeUserData/.Cache/AssetDatabase").string();
+        ASSERT_TRUE(Engine.Initialize(runtime));
     }
     // Mounts the project again with two more heightmaps. The scene's entity, the scene's prefab override and
     // the placed prefab's own entity each name a terrain heightmap that carries a usage, beside a layer texture.
@@ -164,8 +218,7 @@ protected:
         WriteFile(Assets / "Ridge.tga", ImageBytes());
         WriteFile(Assets / "Peak.tga", ImageBytes());
         ASSERT_TRUE(fs::exists(Config.AssetDatabaseFile));
-        ASSERT_TRUE(Engine.Initialize(Config));
-        Engine.GetAssetManager().WaitForStartupScan();
+        ASSERT_NO_FATAL_FAILURE(StartTheProject());
         AssetRegistry& registry = Engine.GetAssetManager().GetRegistry();
         const GUID height = registry.GetAssetGUID(Assets / "Height.tga");
         const GUID color = registry.GetAssetGUID(Assets / "Color.tga");
@@ -178,22 +231,25 @@ protected:
         ASSERT_TRUE(registry.SetMetaValue(Assets / "Height.tga", kTextureUsageMetaKey, "packed"));
         ASSERT_TRUE(registry.SetMetaValue(Assets / "Ridge.tga", kTextureUsageMetaKey, "packed"));
         ASSERT_TRUE(registry.SetMetaValue(Assets / "Peak.tga", kTextureUsageMetaKey, "packed"));
-        WriteFile(Assets / "Prefabs/Hill.prefab", "[prefab name=\"Hill\" version=1]\n[entity id=\"lid\"]\n"
+        WriteFile(Assets / "Prefabs/Hill.prefab", "[prefab name=\"Hill\" version=1]\n[entity id=\"root\"]\n"
+                                                  "Name.value = \"Hill\"\n[entity id=\"lid\" parent=\"root\"]\n"
                                                   "Terrain.terrainAsset = \"" + peak.ToString() + "\"\n");
         ASSERT_TRUE(registry.RegisterAsset(Assets / "Prefabs/Hill.prefab"));
         const fs::path scene = Assets / "Scenes/Field.scene";
-        WriteFile(scene, "[scene name=\"Field\" version=1]\n\n[entity id=\"e_ground\"]\n"
+        WriteFile(scene, "[scene name=\"Field\" version=1]\n"
+                         "[resource id=\"hill_prefab\" path=\"Prefabs/Hill.prefab\"]\n\n[entity id=\"e_ground\"]\n"
                          "Terrain.terrainAsset = \"" + height.ToString() + "\"\n"
                          "Terrain.layerAlbedo0 = \"" + color.ToString() + "\"\n\n"
-                         "[prefab id=\"hill\" source=\"Prefabs/Hill.prefab\"]\n"
+                         "[prefab id=\"hill\" source=\"hill_prefab\"]\n"
                          "lid/Terrain.terrainAsset = \"" + ridge.ToString() + "\"\n");
         ASSERT_TRUE(registry.RegisterAsset(scene));
         TerrainScene = registry.GetAssetGUID(scene);
         ASSERT_FALSE(TerrainScene.IsNull());
         ASSERT_FALSE(registry.RefreshDependencies(TerrainScene).empty()) << "the scene names no asset";
     }
-    // Exports the terrain scene: the three heightmap sources ship, and the layer texture ships its payload only.
-    void ExpectTheTerrainExportShipsItsHeightmapSources()
+    // Exports the terrain scene with `pipeline`: the three heightmap sources ship, and the layer texture ships its
+    // payload only.
+    void ExpectTheTerrainExportShipsItsHeightmapSources(BuildPipeline& pipeline)
     {
         BuildSettings build;
         build.platformName = "Linux";
@@ -204,17 +260,22 @@ protected:
         build.buildConfiguration = "Release";
         build.playerConfig.gameName = "TextureExportProbe";
         build.scenes = {"Scenes/Field.scene"};
-        BuildPipeline pipeline(nullptr);
         BuildProgress progress;
         ASSERT_TRUE(pipeline.Execute(build, [&progress](const BuildProgress& current) { progress = current; }))
             << progress.statusMessage << '\n' << testing::PrintToString(progress.errors);
-        ASSERT_TRUE(fs::exists(Output / "Assets/Scenes/Field.scene")) << "the scene did not ship";
-        EXPECT_TRUE(fs::exists(Output / "Assets/Height.tga")) << "the terrain heightmap's source did not ship";
-        EXPECT_TRUE(fs::exists(Output / "Assets/Ridge.tga")) << "the prefab override's heightmap source did not ship";
-        EXPECT_TRUE(fs::exists(Output / "Assets/Peak.tga")) << "the placed prefab's heightmap source did not ship";
-        EXPECT_FALSE(fs::exists(Output / "Assets/Color.tga")) << "a layer texture's source shipped beside its payload";
+        ASSERT_TRUE(PackedFiles().contains("Assets/Scenes/Field.scene")) << "the scene did not ship";
+        EXPECT_TRUE(TestUtils::ShipsPackedOnly(Output, "Assets/Height.tga", ImageBytes()))
+            << "the terrain heightmap's source did not ship";
+        EXPECT_TRUE(TestUtils::ShipsPackedOnly(Output, "Assets/Ridge.tga", ImageBytes()))
+            << "the prefab override's heightmap source did not ship";
+        EXPECT_TRUE(TestUtils::ShipsPackedOnly(Output, "Assets/Peak.tga", ImageBytes()))
+            << "the placed prefab's heightmap source did not ship";
+        EXPECT_TRUE(TestUtils::ShipsNowhere(Output, "Assets/Color.tga"))
+            << "a layer texture's source shipped beside its payload";
+        const std::optional<std::vector<uint8_t>> heightBytes = TestUtils::PackedFileBytes(Output, "Assets/Height.tga");
+        ASSERT_TRUE(heightBytes.has_value());
         Terrain::HeightfieldData heightfield;
-        EXPECT_TRUE(heightfield.LoadFromPNG16(Output / "Assets/Height.tga"));
+        EXPECT_TRUE(heightfield.LoadFromPNG16(*heightBytes, Output / "Assets/Height.tga"));
     }
     TestUtils::ScopedTempDir Temporary{TestUtils::MakeUniqueTempDirectory("packaged_texture_export")};
     const fs::path PreviousDirectory = fs::current_path();
@@ -229,6 +290,7 @@ protected:
 };
 } // namespace
 
+// The only test of this file that proves that an export packs its cooked programs.
 TEST_F(PackagedTextureExportTest, ShipsCookedTexturesAndKeepsOnlySourcesAPathReaderOpens)
 {
     const GUID color = Engine.GetAssetManager().GetRegistry().GetAssetGUID(Assets / "Color.tga");
@@ -247,20 +309,24 @@ TEST_F(PackagedTextureExportTest, ShipsCookedTexturesAndKeepsOnlySourcesAPathRea
     BuildProgress progress;
     ASSERT_TRUE(pipeline.Execute(build, [&progress](const BuildProgress& current) { progress = current; }))
         << progress.statusMessage << '\n' << testing::PrintToString(progress.errors);
-    EXPECT_FALSE(fs::exists(Output / "Assets/Color.tga"));
-    // Unclassified textures keep their sources beside their payloads.
-    EXPECT_TRUE(fs::exists(Output / "Assets/Unclassified.tga"));
-    EXPECT_TRUE(fs::exists(Output / "Assets/Height.tga"));
-    EXPECT_TRUE(fs::exists(Output / "Assets/Icon.svg"));
-    EXPECT_TRUE(fs::exists(Output / "Assets/Fonts/Roboto-Regular.ttf"));
-    // One payload per texture (BC7 for the colour texture and BC6H for the HDR stamp where the
-    // encoder exists, RGBA8 for the two LDR textures no material classifies), and each one also
+    EXPECT_TRUE(TestUtils::ShipsNowhere(Output, "Assets/Color.tga"));
+    // Unclassified textures ship their sources in Content.gepak beside their payloads.
+    EXPECT_TRUE(TestUtils::ShipsPackedOnly(Output, "Assets/Unclassified.tga", ImageBytes()));
+    EXPECT_TRUE(TestUtils::ShipsPackedOnly(Output, "Assets/Height.tga", ImageBytes()));
+    EXPECT_TRUE(TestUtils::ShipsPackedOnly(Output, "Assets/Icon.svg", kIconSvg));
+    // A font ships in Content.gepak only. The game reads it from there when it starts.
+    EXPECT_TRUE(PackedFiles().contains("Assets/Fonts/Roboto-Regular.ttf"))
+        << "the font is not in Content.gepak: the game does not find it at run time";
+    EXPECT_FALSE(fs::exists(Output / "Assets/Fonts/Roboto-Regular.ttf")) << "the font also ships as a loose file";
+    // One payload per texture in Content.gepak (BC7 for the colour texture and BC6H for the HDR stamp where
+    // the encoder exists, RGBA8 for the two LDR textures no material classifies), and each one also
     // lands in the project's cache.
     std::set<std::string> cooked;
-    for (const auto& entry : fs::recursive_directory_iterator(Output))
-        if (entry.is_regular_file() && entry.path().extension() == ".ktx2")
-            cooked.insert(entry.path().filename().string());
+    for (const std::string& file : PackedFiles())
+        if (fs::path(file).extension() == ".ktx2")
+            cooked.insert(fs::path(file).filename().string());
     EXPECT_EQ(cooked.size(), 4u);
+    EXPECT_TRUE(TestUtils::PacksTheCookedPrograms(Output, Project / ".Build/MaterialVariantCook"));
     const fs::path projectCache = Project / ".Cache/Tex";
     for (const auto& name : cooked)
         EXPECT_TRUE(fs::exists(projectCache / name)) << name << " is not in the project cache";
@@ -278,7 +344,8 @@ TEST_F(PackagedTextureExportTest, ShipsCookedTexturesAndKeepsOnlySourcesAPathRea
     }
     EXPECT_EQ(DirectoryNames(projectCache), cacheBefore);
 
-    // Exercise the same logical paths and GUIDs through both Player load paths.
+    // Exercise the same logical paths and GUIDs through both Player load paths, with the export's content mounted.
+    ASSERT_NO_FATAL_FAILURE(StartTheExportedGame());
     for (const bool asynchronous : {false, true})
     {
         SCOPED_TRACE(asynchronous ? "read queue" : "synchronous");
@@ -303,20 +370,16 @@ TEST_F(PackagedTextureExportTest, ShipsCookedTexturesAndKeepsOnlySourcesAPathRea
     }
 
     // A direct CPU reader uses the owning engine outside an async load.
-    Engine.Shutdown();
-    ApplicationConfig runtime;
-    runtime.WorkspaceDirectory = Output.string();
-    runtime.AssetDirectory = (Output / "Assets").string();
-    runtime.AssetDatabaseFile = (Temporary.Path() / "RuntimeUserData/AssetDatabase.assetdb").string();
-    runtime.AssetDatabaseCacheDirectory = (Temporary.Path() / "RuntimeUserData/.Cache/AssetDatabase").string();
-    ASSERT_TRUE(Engine.Initialize(runtime));
     // The heightmap reads the way TerrainService::ResolveHeightmapAsset does: the registered
     // path, decoded with 16-bit precision.
     AssetMetadata heightmap{};
     ASSERT_TRUE(Engine.GetAssetManager().GetRegistry().TryGetAssetMetadata(
         Engine.GetAssetManager().GetRegistry().GetAssetGUID(Output / "Assets/Height.tga"), heightmap));
+    ByteBuffer heightBytes;
+    ASSERT_TRUE(ReadFileBytesShared(heightmap.Path, heightBytes)) << heightmap.Path.Shown();
     Terrain::HeightfieldData heightfield;
-    EXPECT_TRUE(heightfield.LoadFromPNG16(heightmap.Path)) << heightmap.Path;
+    EXPECT_TRUE(heightfield.LoadFromPNG16({heightBytes.Data(), heightBytes.Size()}, heightmap.Path))
+        << heightmap.Path.Shown();
     // A CPU reader of the BC7 payload reads its RGBA8 decode, every level.
     TextureAsset::SetGpuTranscodeTarget(TextureGpuTranscodeTarget::BC7);
     TextureAsset cpu(color, Output / "Assets/Color.tga");
@@ -328,6 +391,37 @@ TEST_F(PackagedTextureExportTest, ShipsCookedTexturesAndKeepsOnlySourcesAPathRea
     ASSERT_NE(cpu.GetPixelData(), nullptr);
     EXPECT_NEAR(cpu.GetPixelData()[0], 80, 2);
     EXPECT_NEAR(cpu.GetPixelData()[2], 180, 2);
+}
+
+// A project texture at the path where the sky opens the engine's moon picture by name is cooked, and the cook
+// removes its staged source. The exported game's Content.gepak must still hold the engine's moon picture at that path.
+TEST_F(PackagedTextureExportTest, AProjectTextureAtTheMoonPathLeavesTheMoonWhereTheSkyReadsIt)
+{
+    const fs::path engineMoon = ApplicationPaths::GetInstallAssetsRoot() / Rendering::kSkyMoonFullTextureRelativePath;
+    const fs::path projectMoon = Assets / Rendering::kSkyMoonFullTextureRelativePath;
+    fs::create_directories(projectMoon.parent_path());
+    ASSERT_TRUE(fs::copy_file(engineMoon, projectMoon)) << engineMoon;
+    AssetRegistry& registry = Engine.GetAssetManager().GetRegistry();
+    ASSERT_TRUE(registry.RegisterAsset(projectMoon));
+    ASSERT_TRUE(registry.SetMetaValue(projectMoon, kTextureUsageMetaKey, "color"));
+    BuildSettings build;
+    build.platformName = "Linux";
+    build.projectRoot = Project;
+    build.prebuiltPlayerDirectory = Runtime;
+    build.outputDirectory = Output;
+    build.compileScripts = false;
+    build.buildConfiguration = "Release";
+    build.playerConfig.gameName = "TextureExportProbe";
+    TestUtils::ExportWithoutMaterialCook pipeline;
+    BuildProgress progress;
+    ASSERT_TRUE(pipeline.Execute(build, [&progress](const BuildProgress& current) { progress = current; }))
+        << progress.statusMessage << '\n' << testing::PrintToString(progress.errors);
+    std::ifstream engineMoonFile(engineMoon, std::ios::binary);
+    const std::string engineMoonBytes{std::istreambuf_iterator<char>(engineMoonFile), std::istreambuf_iterator<char>()};
+    ASSERT_FALSE(engineMoonBytes.empty()) << engineMoon;
+    EXPECT_TRUE(TestUtils::ShipsPackedOnly(Output, std::string("Assets/") + Rendering::kSkyMoonFullTextureRelativePath,
+                                           engineMoonBytes))
+        << "the texture cook removed the moon picture the sky opens by name";
 }
 
 // The engine gives its asset manager its own file read queue, so engine loads run on the job
@@ -359,7 +453,7 @@ TEST_F(PackagedTextureExportTest, TemplateSymbolsFollowTheRequestedBuildConfigur
         build.compileScripts = false;
         build.buildConfiguration = configuration;
         build.playerConfig.gameName = "TextureExportProbe";
-        BuildPipeline pipeline(nullptr);
+        TestUtils::ExportWithoutMaterialCook pipeline;
         BuildProgress progress;
         ASSERT_TRUE(pipeline.Execute(build, [&progress](const BuildProgress& current) { progress = current; }))
             << progress.statusMessage << '\n' << testing::PrintToString(progress.errors);
@@ -385,19 +479,13 @@ TEST_F(PackagedTextureExportTest, ACpuReaderOfAPackagedHdrTextureReadsItsFloatDe
     build.compileScripts = false;
     build.buildConfiguration = "Release";
     build.playerConfig.gameName = "TextureExportProbe";
-    BuildPipeline pipeline(nullptr);
+    TestUtils::ExportWithoutMaterialCook pipeline;
     BuildProgress progress;
     ASSERT_TRUE(pipeline.Execute(build, [&progress](const BuildProgress& current) { progress = current; }))
         << progress.statusMessage << '\n' << testing::PrintToString(progress.errors);
-    EXPECT_FALSE(fs::exists(Output / "Assets/Stamp.hdr"));
+    EXPECT_TRUE(TestUtils::ShipsNowhere(Output, "Assets/Stamp.hdr"));
 
-    Engine.Shutdown();
-    ApplicationConfig runtime;
-    runtime.WorkspaceDirectory = Output.string();
-    runtime.AssetDirectory = (Output / "Assets").string();
-    runtime.AssetDatabaseFile = (Temporary.Path() / "RuntimeUserData/AssetDatabase.assetdb").string();
-    runtime.AssetDatabaseCacheDirectory = (Temporary.Path() / "RuntimeUserData/.Cache/AssetDatabase").string();
-    ASSERT_TRUE(Engine.Initialize(runtime));
+    ASSERT_NO_FATAL_FAILURE(StartTheExportedGame());
     const GUID stamp = Engine.GetAssetManager().GetRegistry().GetAssetGUID(Output / "Assets/Stamp.hdr");
     ASSERT_FALSE(stamp.IsNull());
     TextureAsset cpu(stamp, Output / "Assets/Stamp.hdr");
@@ -428,16 +516,16 @@ TEST_F(PackagedTextureExportTest, AProjectCacheThatCannotBeWrittenDoesNotFailThe
     build.compileScripts = false;
     build.buildConfiguration = "Release";
     build.playerConfig.gameName = "TextureExportProbe";
-    BuildPipeline pipeline(nullptr);
+    TestUtils::ExportWithoutMaterialCook pipeline;
     BuildProgress progress;
     EXPECT_TRUE(pipeline.Execute(build, [&progress](const BuildProgress& current) { progress = current; }))
         << progress.statusMessage << '\n' << testing::PrintToString(progress.errors);
-    EXPECT_FALSE(fs::exists(Output / "Assets/Color.tga")) << "the export did not stage its cooked textures";
+    EXPECT_TRUE(TestUtils::ShipsNowhere(Output, "Assets/Color.tga")) << "the export did not stage its cooked textures";
 }
 
-// Publishing a cooked texture into the project cache removes that texture's artifacts of the same
-// output under older keys there (an editor that adopts the export's artifact never cooks it, so
-// never sweeps them); the texture's artifact of another output and another texture's files stay.
+// Publishing a cooked texture into the project cache removes that texture's artifacts of an older
+// source there, in every output (an editor that adopts the export's artifact never cooks it, so
+// never sweeps them); another texture's files stay.
 TEST_F(PackagedTextureExportTest, PublishingIntoTheProjectCacheRemovesTheTexturesOlderArtifacts)
 {
     const GUID color = Engine.GetAssetManager().GetRegistry().GetAssetGUID(Assets / "Color.tga");
@@ -450,8 +538,8 @@ TEST_F(PackagedTextureExportTest, PublishingIntoTheProjectCacheRemovesTheTexture
     const fs::path stale = cache / TextureCookArtifactName(color, 0, TextureCookInputs{}, output);
     const fs::path otherOutputArtifact = cache / TextureCookArtifactName(color, 0, TextureCookInputs{}, otherOutput);
     const fs::path other = cache / TextureCookArtifactName(GUID::Generate(), 0, TextureCookInputs{}, output);
-    WriteFile(stale, "an artifact under an older key");
-    WriteFile(otherOutputArtifact, "the texture's artifact of another output");
+    WriteFile(stale, "an artifact of an older source");
+    WriteFile(otherOutputArtifact, "that source's artifact of another output");
     WriteFile(other, "another texture's artifact");
     BuildSettings build;
     build.platformName = "Linux";
@@ -461,7 +549,7 @@ TEST_F(PackagedTextureExportTest, PublishingIntoTheProjectCacheRemovesTheTexture
     build.compileScripts = false;
     build.buildConfiguration = "Release";
     build.playerConfig.gameName = "TextureExportProbe";
-    BuildPipeline pipeline(nullptr);
+    TestUtils::ExportWithoutMaterialCook pipeline;
     BuildProgress progress;
     ASSERT_TRUE(pipeline.Execute(build, [&progress](const BuildProgress& current) { progress = current; }))
         << progress.statusMessage << '\n' << testing::PrintToString(progress.errors);
@@ -469,8 +557,8 @@ TEST_F(PackagedTextureExportTest, PublishingIntoTheProjectCacheRemovesTheTexture
     for (const auto& name : DirectoryNames(cache))
         current += name.rfind(color.ToString(), 0) == 0 ? 1 : 0;
     EXPECT_FALSE(fs::exists(stale)) << "the colour texture's older artifact stayed in the project cache";
-    EXPECT_TRUE(fs::exists(otherOutputArtifact)) << "the color texture's artifact of another output was removed";
-    EXPECT_EQ(current, 2u) << "the color texture's files are not its current artifact and its other output's";
+    EXPECT_FALSE(fs::exists(otherOutputArtifact)) << "the older source's artifact of another output stayed";
+    EXPECT_EQ(current, 1u) << "the color texture has files besides its current artifact";
     EXPECT_TRUE(fs::exists(other)) << "another texture's artifact was removed";
 }
 
@@ -484,7 +572,8 @@ TEST_F(PackagedTextureExportTest, ATerrainHeightmapWithAUsageShipsItsSource)
     ASSERT_NO_FATAL_FAILURE(RemountAndWriteTerrainScene());
     ASSERT_FALSE(Engine.GetAssetManager().GetRegistry().GetResolvedDependencyEdges(TerrainScene).empty())
         << "the scene has no dependency edge";
-    ExpectTheTerrainExportShipsItsHeightmapSources();
+    TestUtils::ExportWithoutMaterialCook pipeline;
+    ExpectTheTerrainExportShipsItsHeightmapSources(pipeline);
 }
 
 // The export reads which textures a scene names as a heightmap from the scene itself: a project
@@ -507,7 +596,8 @@ TEST_F(PackagedTextureExportTest, ATerrainHeightmapShipsItsSourceWhenTheProjectC
     })) << "the user got no line that the project's dependency cache did not open";
     ASSERT_TRUE(Engine.GetAssetManager().GetRegistry().GetResolvedDependencyEdges(TerrainScene).empty())
         << "the project's dependency cache opened";
-    ExpectTheTerrainExportShipsItsHeightmapSources();
+    TestUtils::ExportWithoutMaterialCook pipeline;
+    ExpectTheTerrainExportShipsItsHeightmapSources(pipeline);
 }
 
 // An export reads the edges of each scene and prefab from its file once: the texture cook takes them from the
@@ -528,7 +618,9 @@ TEST_F(PackagedTextureExportTest, AnExportReadsEachSceneAndPrefabFileOnce)
             std::make_shared<DependencyReadCountingParser>(engineParser, reads, readsMutex)));
         ASSERT_NE(parsers.FindParser(file), engineParser) << "the counting parser is not found first for " << file;
     }
-    ExpectTheTerrainExportShipsItsHeightmapSources();
+    // The material cook runs, as in the export of a game: it must not read the edges again.
+    TestUtils::ExportWithoutCookedPrograms pipeline;
+    ExpectTheTerrainExportShipsItsHeightmapSources(pipeline);
     const int* sceneReads = reads.Find(TerrainScene);
     const int* prefabReads = reads.Find(hill);
     EXPECT_EQ(sceneReads != nullptr ? *sceneReads : 0, 1) << "reads of the scene file";
@@ -536,9 +628,9 @@ TEST_F(PackagedTextureExportTest, AnExportReadsEachSceneAndPrefabFileOnce)
 }
 
 // A packaged FBX model loads its texture files as their cooked payloads, so their sources do not ship. The alpha
-// merge decodes the opacity map and the base color it merges into, and a folder search reads the disk, so those
-// sources ship. A base color whose opacity map is not there is not decoded: only its payload ships.
-TEST_F(PackagedTextureExportTest, AnFbxModelLoadsItsCookedTexturesAndShipsOnlyTheSourcesItsImportReadsFromDisk)
+// merge decodes the opacity map and the base color it merges into, and a folder search reads a source by its path, so
+// those sources ship in Content.gepak. A base color whose opacity map is not there is not decoded: only its payload ships.
+TEST_F(PackagedTextureExportTest, AnFbxModelLoadsItsCookedTexturesAndShipsOnlyTheSourcesItsImportReads)
 {
     static constexpr std::string_view kCrateFbx = R"(; FBX 7.5.0 project file
 FBXHeaderExtension:  {
@@ -639,8 +731,7 @@ Connections:  {
                                             "Textures/Wood/WoodGrain.tga"};
     for (const auto& name : names)
         WriteFile(Assets / name, ImageBytes());
-    ASSERT_TRUE(Engine.Initialize(Config));
-    Engine.GetAssetManager().WaitForStartupScan();
+    ASSERT_NO_FATAL_FAILURE(StartTheProject());
     std::array<GUID, 10> textures;
     for (size_t index = 0; index < names.size(); ++index)
         ASSERT_FALSE((textures[index] = Engine.GetAssetManager().GetRegistry().GetAssetGUID(Assets / names[index])).IsNull());
@@ -660,21 +751,20 @@ Connections:  {
     build.compileScripts = false;
     build.buildConfiguration = "Release";
     build.playerConfig.gameName = "TextureExportProbe";
-    BuildPipeline pipeline(nullptr);
+    TestUtils::ExportWithoutMaterialCook pipeline;
     BuildProgress progress;
     ASSERT_TRUE(pipeline.Execute(build, [&progress](const BuildProgress& current) { progress = current; }))
         << progress.statusMessage << '\n' << testing::PrintToString(progress.errors);
-    ASSERT_TRUE(fs::exists(Output / "Assets/Crate.fbx"));
+    ASSERT_TRUE(PackedFiles().contains("Assets/Crate.fbx")) << "the model did not ship";
     for (size_t index = 0; index < names.size(); ++index)
-        EXPECT_EQ(fs::exists(Output / "Assets" / names[index]), index >= 5) << names[index];
+    {
+        if (index >= 5)
+            EXPECT_TRUE(TestUtils::ShipsPackedOnly(Output, "Assets/" + names[index], ImageBytes()));
+        else
+            EXPECT_TRUE(TestUtils::ShipsNowhere(Output, "Assets/" + names[index]));
+    }
 
-    Engine.Shutdown();
-    ApplicationConfig runtime;
-    runtime.WorkspaceDirectory = Output.string();
-    runtime.AssetDirectory = (Output / "Assets").string();
-    runtime.AssetDatabaseFile = (Temporary.Path() / "RuntimeUserData/AssetDatabase.assetdb").string();
-    runtime.AssetDatabaseCacheDirectory = (Temporary.Path() / "RuntimeUserData/.Cache/AssetDatabase").string();
-    ASSERT_TRUE(Engine.Initialize(runtime));
+    ASSERT_NO_FATAL_FAILURE(StartTheExportedGame());
     ModelAsset model(crate, Output / "Assets/Crate.fbx");
     ASSERT_TRUE(model.Load());
     ASSERT_EQ(model.GetMaterials().size(), 5u);
@@ -747,8 +837,7 @@ Connections:  {
     const std::array<std::string, 2> names{"Textures/T_Slab_C.tga", "Textures/T_Moss_C.tga"};
     for (const auto& name : names)
         WriteFile(Assets / name, ImageBytes());
-    ASSERT_TRUE(Engine.Initialize(Config));
-    Engine.GetAssetManager().WaitForStartupScan();
+    ASSERT_NO_FATAL_FAILURE(StartTheProject());
     std::array<GUID, 2> textures;
     for (size_t index = 0; index < names.size(); ++index)
         ASSERT_FALSE((textures[index] = Engine.GetAssetManager().GetRegistry().GetAssetGUID(Assets / names[index])).IsNull());
@@ -763,18 +852,12 @@ Connections:  {
     build.compileScripts = false;
     build.buildConfiguration = "Release";
     build.playerConfig.gameName = "TextureExportProbe";
-    BuildPipeline pipeline(nullptr);
+    TestUtils::ExportWithoutMaterialCook pipeline;
     BuildProgress progress;
     ASSERT_TRUE(pipeline.Execute(build, [&progress](const BuildProgress& current) { progress = current; }))
         << progress.statusMessage << '\n' << testing::PrintToString(progress.errors);
 
-    Engine.Shutdown();
-    ApplicationConfig runtime;
-    runtime.WorkspaceDirectory = Output.string();
-    runtime.AssetDirectory = (Output / "Assets").string();
-    runtime.AssetDatabaseFile = (Temporary.Path() / "RuntimeUserData/AssetDatabase.assetdb").string();
-    runtime.AssetDatabaseCacheDirectory = (Temporary.Path() / "RuntimeUserData/.Cache/AssetDatabase").string();
-    ASSERT_TRUE(Engine.Initialize(runtime));
+    ASSERT_NO_FATAL_FAILURE(StartTheExportedGame());
     ModelAsset model(slab, Output / "Assets/Slab.fbx");
     ASSERT_TRUE(model.Load());
     ASSERT_EQ(model.GetMaterials().size(), 2u);
@@ -806,8 +889,17 @@ protected:
         std::string_view File;     // The file name that the FBX states; slots that state one name share one texture.
     };
 
+    // Where the files under Assets/Textures are when the model loads: loose, or only in a packed file mounted at the
+    // project, as an exported game has them. The registry keeps the entries of the startup scan in both.
+    enum class TexturePlace
+    {
+        Loose,
+        Packed,
+    };
+
     std::unique_ptr<ModelAsset> Load(int materials, std::initializer_list<Slot> slots,
-                                     std::initializer_list<std::string_view> images)
+                                     std::initializer_list<std::string_view> images,
+                                     TexturePlace place = TexturePlace::Loose)
     {
         std::string fbx = "; FBX 7.5.0 project file\nFBXHeaderExtension:  {\n    FBXHeaderVersion: 1003\n"
                           "    FBXVersion: 7500\n}\nObjects:  {\n";
@@ -838,6 +930,8 @@ protected:
         if (!Engine.Initialize(Config))
             return nullptr;
         Engine.GetAssetManager().WaitForStartupScan();
+        if (place == TexturePlace::Packed)
+            ShipTexturesPacked();
         auto model = std::make_unique<ModelAsset>(
             Engine.GetAssetManager().GetRegistry().GetAssetGUID(Assets / "Probe.fbx"), Assets / "Probe.fbx");
         if (!model->Load() || model->GetMaterials().size() != static_cast<size_t>(materials))
@@ -850,6 +944,25 @@ protected:
     {
         return Engine.GetAssetManager().GetRegistry().GetAssetGUID((Assets / "Textures" / image).lexically_normal()).ToString();
     }
+
+private:
+    // Moves every file under Assets/Textures into a packed file mounted at the project, and removes the folder.
+    void ShipTexturesPacked()
+    {
+        FileSystem::ScopedShippedContent::Files files;
+        for (const auto& entry : fs::recursive_directory_iterator(Assets / "Textures"))
+        {
+            if (!entry.is_regular_file())
+                continue;
+            std::ifstream input(entry.path(), std::ios::binary);
+            files.emplace_back(PathToUtf8(entry.path().lexically_relative(Project)),
+                               std::vector<std::uint8_t>(std::istreambuf_iterator<char>(input), {}));
+        }
+        fs::remove_all(Assets / "Textures");
+        Shipped.emplace(Temporary.Path() / "Probe.gepak", Project, files);
+    }
+
+    std::optional<FileSystem::ScopedShippedContent> Shipped;
 };
 } // namespace
 
@@ -957,3 +1070,204 @@ TEST_F(FbxMapSearchTest, AMissingFileIsWarnedAboutOncePerFileNameAndSlotKind)
     EXPECT_EQ(colorWarnings, 1);
     EXPECT_EQ(normalWarnings, 1);
 }
+
+// The two folder searches find the textures that only the game's packed file holds as they find them loose, and they
+// read each folder in name order: one texture by its stem in a subfolder, where a material of that stem sorts first;
+// one by its stem and a suffix; and of two pictures of one name in two subfolders, the one in the first folder.
+TEST_F(FbxMapSearchTest, TheFolderSearchesFindTheSameTexturesLooseAndPacked)
+{
+    for (const TexturePlace place : {TexturePlace::Loose, TexturePlace::Packed})
+    {
+        SCOPED_TRACE(place == TexturePlace::Loose ? "loose" : "packed");
+        WriteFile(Assets / "Textures/Sub/T_Stone.material", "not a picture");
+        const auto model = Load(3,
+                                {{0, "DiffuseColor", "T_Stone.tga"},
+                                 {1, "DiffuseColor", "T_Moss.tga"},
+                                 {2, "DiffuseColor", "T_Clay.tga"}},
+                                {"Sub/T_Stone.tga", "T_Moss_B.tga", "Sub/T_Clay.tga", "Alt/T_Clay.tga"}, place);
+        ASSERT_NE(model, nullptr);
+        const std::array<std::string_view, 3> expected = {"Sub/T_Stone.tga", "T_Moss_B.tga", "Alt/T_Clay.tga"};
+        for (size_t index = 0; index < expected.size(); ++index)
+        {
+            const std::string guid = Guid(expected[index]);
+            EXPECT_NE(guid, GUID().ToString()) << expected[index] << " is not in the registry";
+            EXPECT_EQ(std::string(model->GetMaterials()[index].DiffuseTexture.c_str()), guid) << expected[index];
+        }
+    }
+}
+
+// Both searches take every picture the engine reads, the imported formats and the cook's sources alike: a `.ktx2` by
+// stem and by stem and suffix, a `.psd` by stem. A `.dds`, which the engine refuses, does not answer before the `.png`
+// of its stem. A folder at the path that the FBX names is not a picture: the searches go on to the file.
+TEST_F(FbxMapSearchTest, TheFolderSearchesTakeEveryPictureTheEngineReadsLooseAndPacked)
+{
+    for (const TexturePlace place : {TexturePlace::Loose, TexturePlace::Packed})
+    {
+        SCOPED_TRACE(place == TexturePlace::Loose ? "loose" : "packed");
+        const auto model = Load(5,
+                                {{0, "DiffuseColor", "T_Paint.tga"},
+                                 {1, "DiffuseColor", "T_Rock.tga"},
+                                 {2, "DiffuseColor", "T_Sketch.tga"},
+                                 {3, "DiffuseColor", "T_Ink.tga"},
+                                 {4, "DiffuseColor", "T_Odd.tga"}},
+                                {"Sub/T_Paint.ktx2", "Sub/T_Rock_B.ktx2", "Sub/T_Sketch.psd", "Sub/T_Ink.dds",
+                                 "Sub/T_Ink.png", "T_Odd.tga/x.png", "Sub/T_Odd.tga"},
+                                place);
+        ASSERT_NE(model, nullptr);
+        const auto slot = [&](size_t index) { return std::string(model->GetMaterials()[index].DiffuseTexture.c_str()); };
+        EXPECT_EQ(slot(0), Guid("Sub/T_Paint.ktx2"));
+        EXPECT_EQ(slot(1), Guid("Sub/T_Rock_B.ktx2"));
+        EXPECT_FALSE(slot(2).empty()) << "Sub/T_Sketch.psd";
+        EXPECT_EQ(slot(3), Guid("Sub/T_Ink.png"));
+        EXPECT_EQ(slot(4), Guid("Sub/T_Odd.tga"));
+    }
+}
+
+// A texture that the searches find only in a format that the engine refuses leaves its slot empty, and the warning
+// names the file and the fix: a `.dds` found by its stem, a `.tif` by its stem and a suffix.
+TEST_F(FbxMapSearchTest, ATextureFoundOnlyInARefusedFormatIsNamedInTheWarning)
+{
+    for (const TexturePlace place : {TexturePlace::Loose, TexturePlace::Packed})
+    {
+        SCOPED_TRACE(place == TexturePlace::Loose ? "loose" : "packed");
+        std::vector<std::string> lines;
+        std::unique_ptr<ModelAsset> model;
+        {
+            GameEngine::TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+            model = Load(3,
+                         {{0, "DiffuseColor", "T_Ink.tga"}, {1, "DiffuseColor", "T_Scan.tga"},
+                          {2, "DiffuseColor", "T_Both.tga"}},
+                         {"Sub/T_Ink.dds", "Sub/T_Scan_B.tif", "Sub/T_Both.dds", "Sub/T_Both.png"}, place);
+            Logger::Log::Flush();
+        }
+        ASSERT_NE(model, nullptr);
+        EXPECT_TRUE(model->GetMaterials()[0].DiffuseTexture.empty());
+        EXPECT_TRUE(model->GetMaterials()[1].DiffuseTexture.empty());
+        const auto warned = [&lines](std::string_view text)
+        {
+            return std::ranges::any_of(lines, [text](const std::string& line)
+                                       { return line.find(text) != std::string::npos; });
+        };
+        EXPECT_TRUE(warned("T_Ink.dds'. Texture 'T_Ink' is DDS, which the engine does not decode; convert it"));
+        EXPECT_TRUE(warned("T_Scan_B.tif'. Texture 'T_Scan_B' is TIFF, which the engine does not decode; convert it"));
+        // A refused file beside a picture of its stem is not named: the picture fills the slot.
+        EXPECT_EQ(std::string(model->GetMaterials()[2].DiffuseTexture.c_str()), Guid("Sub/T_Both.png"));
+        EXPECT_TRUE(warned("texture 'T_Ink.tga' is found only as")); // The form of the line below.
+        EXPECT_FALSE(warned("texture 'T_Both.tga' is"));
+    }
+}
+
+// A file that the FBX names in a format the engine refuses is not read: the picture of its stem in the same folder
+// fills the slot, and with none the warning names the file: a `.dds` named in Textures and one named beside the model,
+// each with and without a `.png` twin (the files beside the model stay loose in both runs), and a `.tif` beside the
+// `.tga` that the FBX names. A file without an extension is refused and named too.
+TEST_F(FbxMapSearchTest, AFileNamedInARefusedFormatGivesWayToThePictureOfItsStem)
+{
+    for (const TexturePlace place : {TexturePlace::Loose, TexturePlace::Packed})
+    {
+        SCOPED_TRACE(place == TexturePlace::Loose ? "loose" : "packed");
+        WriteFile(Assets / "T_Bark.dds", "not a picture");
+        WriteFile(Assets / "T_Bark.png", ImageBytes());
+        WriteFile(Assets / "T_Knot.dds", "not a picture");
+        std::vector<std::string> lines;
+        std::unique_ptr<ModelAsset> model;
+        {
+            GameEngine::TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+            model = Load(8,
+                         {{0, "DiffuseColor", "T_Wood.dds"}, {1, "DiffuseColor", "T_Tar.dds"},
+                          {2, "DiffuseColor", "T_Bark.dds"}, {3, "DiffuseColor", "T_Scan.tga"},
+                          {4, "DiffuseColor", "T_Knot.dds"}, {5, "DiffuseColor", "T_Ash.exr"},
+                          {6, "DiffuseColor", "T_Leaf.webp"}, {7, "DiffuseColor", "T_Bare"}},
+                         {"T_Wood.dds", "T_Wood.png", "T_Tar.dds", "T_Scan.tif", "Sub/T_Scan.png", "T_Ash.exr",
+                          "T_Leaf.webp", "T_Bare"},
+                         place);
+            Logger::Log::Flush();
+        }
+        ASSERT_NE(model, nullptr);
+        const auto slot = [&](size_t index) { return std::string(model->GetMaterials()[index].DiffuseTexture.c_str()); };
+        EXPECT_EQ(slot(0), Guid("T_Wood.png"));
+        EXPECT_TRUE(slot(1).empty());
+        EXPECT_EQ(slot(2), Engine.GetAssetManager().GetRegistry().GetAssetGUID(Assets / "T_Bark.png").ToString());
+        EXPECT_EQ(slot(3), Guid("Sub/T_Scan.png"));
+        EXPECT_TRUE(slot(4).empty());
+        const auto warned = [&lines](std::string_view text)
+        {
+            return std::ranges::any_of(lines, [text](const std::string& line)
+                                       { return line.find(text) != std::string::npos; });
+        };
+        EXPECT_TRUE(warned("T_Tar.dds'. Texture 'T_Tar' is DDS, which the engine does not decode; convert it"));
+        EXPECT_TRUE(warned("T_Knot.dds'. Texture 'T_Knot' is DDS, which the engine does not decode; convert it"));
+        // An `.exr`, a texture to the asset types that nothing decodes, and a `.webp` are refused and named too.
+        EXPECT_TRUE(slot(5).empty());
+        EXPECT_TRUE(slot(6).empty());
+        EXPECT_TRUE(warned("T_Ash.exr'. Texture 'T_Ash' is OpenEXR, which the engine does not decode; convert it"));
+        EXPECT_TRUE(warned("T_Leaf.webp'. Texture 'T_Leaf' is WebP, which the engine does not decode; convert it"));
+        EXPECT_TRUE(slot(7).empty());
+        EXPECT_TRUE(warned("T_Bare'. Texture 'T_Bare' is a file without an extension, which the engine does not decode"));
+    }
+}
+
+// A `.dds` outside the project that the FBX names by a relative path is named as a file outside the project, with its
+// format and the fix.
+TEST_F(FbxMapSearchTest, ARefusedFileOutsideTheProjectIsNamedWithItsFormat)
+{
+    WriteFile(Temporary.Path() / "Outside" / "T_Far.dds", "not a picture");
+    std::vector<std::string> lines;
+    std::unique_ptr<ModelAsset> model;
+    {
+        GameEngine::TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+        model = Load(1, {{0, "DiffuseColor", "../../Outside/T_Far.dds"}}, {});
+        Logger::Log::Flush();
+    }
+    ASSERT_NE(model, nullptr);
+    EXPECT_TRUE(std::string(model->GetMaterials()[0].DiffuseTexture.c_str()).empty());
+    const auto warned = [&lines](std::string_view text)
+    {
+        return std::ranges::any_of(lines, [text](const std::string& line) { return line.find(text) != std::string::npos; });
+    };
+    EXPECT_TRUE(warned("T_Far.dds', which is outside the project"));
+    EXPECT_TRUE(warned("T_Far.dds'. Texture 'T_Far' is DDS, which the engine does not decode; convert it"));
+}
+
+#if GE_DEBUG_INSTRUMENTATION
+// The texture searches of one model load, and those of its list of texture files, list each folder once: two missing
+// textures, each searched by stem and by stem and suffix at Textures and at textures, list no folder twice (letter case
+// folded where the volume ignores it).
+TEST_F(FbxMapSearchTest, OneModelsTextureSearchesListEachFolderOnce)
+{
+    ASSERT_NE(Load(2, {{0, "DiffuseColor", "T_Gone.tga"}, {1, "NormalMap", "T_Lost.tga"}},
+                   {"Sub/T_Other.png", "Sub/Deep/T_Else.png"}, TexturePlace::Packed),
+              nullptr);
+    const auto expectEachFolderOnce = [](const std::vector<fs::path>& listed, const char* search)
+    {
+        SCOPED_TRACE(search);
+        std::map<std::string, int> times;
+        for (const fs::path& folder : listed)
+        {
+            const std::string text = PathToUtf8(folder.lexically_normal());
+            ++times[FileSystem::IsCaseSensitive() ? text : ToLowerAscii(text)];
+        }
+        // The control: the searches reach the packed subfolders.
+        const auto reachesDeep = [](const auto& entry) { return EndsWithIgnoreCase(entry.first, "Sub/Deep"); };
+        EXPECT_TRUE(std::ranges::any_of(times, reachesDeep)) << listed.size() << " listings";
+        for (const auto& [folder, count] : times)
+            EXPECT_EQ(count, 1) << folder;
+    };
+
+    ModelAsset model(Engine.GetAssetManager().GetRegistry().GetAssetGUID(Assets / "Probe.fbx"), Assets / "Probe.fbx");
+    std::vector<fs::path> listedByLoad;
+    FileSystem::SetFolderListingRecordForTest(&listedByLoad);
+    const bool loaded = model.Load();
+    FileSystem::SetFolderListingRecordForTest(nullptr);
+    ASSERT_TRUE(loaded);
+    ASSERT_TRUE(model.GetMaterials()[0].DiffuseTexture.empty());
+    expectEachFolderOnce(listedByLoad, "load");
+
+    std::vector<fs::path> listedByFileUses;
+    FileSystem::SetFolderListingRecordForTest(&listedByFileUses);
+    const auto uses = FbxImport::ListTextureFileUses(Assets / "Probe.fbx");
+    FileSystem::SetFolderListingRecordForTest(nullptr);
+    EXPECT_TRUE(uses.empty());
+    expectEachFolderOnce(listedByFileUses, "file uses");
+}
+#endif

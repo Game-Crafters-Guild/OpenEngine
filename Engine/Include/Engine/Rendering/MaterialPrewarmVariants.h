@@ -163,7 +163,7 @@ inline Vector<Rendering::ShaderVariantKey> MaterialPrewarmVariantKeys(
                 const VertexAttributeFlags depthLayout = StrippedDepthVertexFlags(headColorLayout);
                 const DepthSegmentPipelineChoice head = ChooseDepthHeadPipeline(
                     depthPassKeywords, pass, alphaTest, vertexModified,
-                    DepthPassOffersSharedDepth(pass, depthLayout, false), writesReliefDepth,
+                    DepthPassOffersSharedDepth(pass, false), writesReliefDepth,
                     Rendering::HasKeyword(base.materialKeywords, MaterialKeyword::SurfaceShadesAlongRay));
                 const VertexAttributeFlags drawn = DepthHeadVertexFlags(depthLayout, headColorLayout, vertexModified,
                                                                         coverageReadsVertexColor, head.Keywords);

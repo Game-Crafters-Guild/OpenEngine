@@ -296,6 +296,16 @@ TEST_F(InspectorEntityNameFieldTest, LiveTypingAndCommitProduceOneRenameRevision
     EXPECT_EQ(m_SignatureChanges, 0);
 }
 
+TEST_F(InspectorEntityNameFieldTest, ALongNameIsCutBetweenCharacters)
+{
+    Mount();
+    Type(std::string(62, 'a'));
+    ASSERT_TRUE(Input()->OnChar(0xE9)) << "a letter of two bytes";
+    EXPECT_EQ(m_World.GetComponent<Components::Name>(m_Entity)->View(), std::string(62, 'a'));
+    Commit();
+    EXPECT_EQ(m_World.GetComponent<Components::Name>(m_Entity)->View(), std::string(62, 'a'));
+}
+
 TEST_F(InspectorEntityNameFieldTest, UndoRemovesTheNameComponentCreatedByRenaming)
 {
     m_World.RemoveComponentImmediate<Components::Name>(m_Entity);

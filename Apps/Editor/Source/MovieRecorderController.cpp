@@ -2,11 +2,13 @@
 
 #include "Core/ApplicationPaths.h"
 #include "Core/Engine.h"
+#include "Core/StandardPaths.h"
 #include "Editor/Settings/EditorSettingsRegistry.h"
 #include "Editor/Settings/Render/RenderPipelineSettings.h"
 #include "Editor/Settings/SettingsStore.h"
 #include "Engine/Build/GameConfig.h"
 #include "GameView/GameViewController.h"
+#include "GameView/GameViewMovieCapture.h"
 #include "Logger/Logger.h"
 #include "Panels/MovieRecorderPanel.h"
 #include "PlayMode/PlayModeManager.h"
@@ -18,8 +20,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
+#include <fstream>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -62,6 +67,82 @@ constexpr MovieRecorderResolutionPreset kResolutionPresets[] = {
     {"4k30", "4K 30", 3840, 2160, 30, 45000},
     {"8k30", "8K 30", 7680, 4320, 30, 140000},
 };
+
+constexpr size_t kMaxStandaloneErrorBytes = 4096;
+constexpr std::string_view kStandalonePlayerAppName = "Movie Recorder";
+
+std::string PlayerLogNextStep()
+{
+    return " See the Player log in " + PathToUtf8(StandardPaths::UserLogsRoot(kStandalonePlayerAppName)) + ".";
+}
+
+std::string ReadAndRemoveStandaloneError(const std::filesystem::path& errorPath)
+{
+    if (errorPath.empty())
+    {
+        return {};
+    }
+
+    std::string message;
+    {
+        std::ifstream file(errorPath, std::ios::binary);
+        if (file)
+        {
+            message.resize(kMaxStandaloneErrorBytes);
+            file.read(message.data(), static_cast<std::streamsize>(message.size()));
+            message.resize(static_cast<size_t>(file.gcount()));
+        }
+    }
+
+    std::error_code removeError;
+    std::filesystem::remove(errorPath, removeError);
+    return TrimWhitespace(message);
+}
+
+bool HasNonEmptyOutputFile(const std::filesystem::path& outputPath)
+{
+    if (outputPath.empty())
+    {
+        return false;
+    }
+
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(outputPath, ec) || ec)
+    {
+        return false;
+    }
+    const std::uintmax_t size = std::filesystem::file_size(outputPath, ec);
+    return !ec && size > 0;
+}
+
+bool StartsWithFailurePrefix(std::string_view message)
+{
+    return message.starts_with("Recording failed") ||
+           message.starts_with("Movie capture failed") ||
+           message.starts_with("Movie finalization failed") ||
+           message.starts_with("Movie audio failed");
+}
+
+std::string FormatStandaloneFailureMessage(const Platform::ProcessExitStatus& exitStatus,
+                                           const std::string& reportedError)
+{
+    if (!reportedError.empty())
+    {
+        std::string withAdvice = GameViewMovieCapture::WithEditorEncoderAdvice(reportedError);
+        return StartsWithFailurePrefix(withAdvice) ? withAdvice : ("Recording failed: " + withAdvice);
+    }
+    if (exitStatus.Signal != 0)
+    {
+        return "Recording failed: Player terminated by signal " + std::to_string(exitStatus.Signal) + "." +
+               PlayerLogNextStep();
+    }
+    if (exitStatus.Known)
+    {
+        return "Recording failed: Player exited with code " + std::to_string(exitStatus.ExitCode) + "." +
+               PlayerLogNextStep();
+    }
+    return "Recording failed: Player exited unexpectedly." + PlayerLogNextStep();
+}
 } // namespace
 
 std::span<const MovieRecorderResolutionPreset> GetMovieRecorderResolutionPresets()
@@ -269,6 +350,10 @@ void MovieRecorderController::RegisterView(IMovieRecorderView* view)
         return;
     }
     m_Views.push_back(view);
+    if (!m_LastStatus.empty())
+    {
+        view->OnRecorderStatus(m_LastStatus, m_LastStatusWarning);
+    }
 }
 
 void MovieRecorderController::UnregisterView(IMovieRecorderView* view)
@@ -306,6 +391,8 @@ void MovieRecorderController::NotifyExternalRecordingFinished(const std::filesys
 
 void MovieRecorderController::EmitStatus(const std::string& message, bool warning)
 {
+    m_LastStatus = message;
+    m_LastStatusWarning = warning;
     for (auto* view : m_Views)
     {
         view->OnRecorderStatus(message, warning);
@@ -457,7 +544,7 @@ bool MovieRecorderController::IsCapturing() const
 
 bool MovieRecorderController::IsSessionActive() const
 {
-    return m_RecordAfterPlayStarts || m_StandalonePlayerPid != 0 || IsCapturing();
+    return m_RecordAfterPlayStarts || m_StandalonePlayer.IsValid() || IsCapturing();
 }
 
 bool MovieRecorderController::StopActiveRecording()
@@ -615,7 +702,7 @@ bool MovieRecorderController::StartPlayModeRecording()
         options.codec = Video::VideoCodec::HEVC; // HDR needs 10-bit Main10
     const bool manualBitrate = CodecUsesBitrate(settings.Codec) && !settings.ConstantQuality;
     options.bitrateKbps = manualBitrate ? static_cast<uint32_t>(settings.BitrateKbps) : 0u;
-    options.requireHardwareAcceleration = settings.EncoderMode != "software-ok";
+    options.requireHardwareAcceleration = settings.EncoderMode != MovieRecorderPrefs::kEncoderModeAllowSoftware;
     options.recordAudio = settings.RecordAudio;
     options.fadeInEnabled = settings.FadeIn;
     options.fadeOutEnabled = settings.FadeOut;
@@ -656,7 +743,8 @@ bool MovieRecorderController::StartPlayModeRecording()
 
 void MovieRecorderController::StartStandaloneRecording(const Settings& settings, const std::filesystem::path& requestedOutput)
 {
-    if (m_StandalonePlayerPid != 0 && Platform::IsProcessRunning(m_StandalonePlayerPid))
+    PollStandalonePlayerExit();
+    if (m_StandalonePlayer.IsValid())
     {
         EmitStatus("A recording is already in progress. Wait for it to complete.", true);
         return;
@@ -704,9 +792,9 @@ void MovieRecorderController::StartStandaloneRecording(const Settings& settings,
     }
 
     std::vector<std::string> args = {
-        "--config", gameConfig.string(),
-        "--asset-root", EngineCore::GetInstance().GetResolvedAssetRoot().string(),
-        "--write-movie", output.string(),
+        "--config", PathToNativeUtf8(gameConfig),
+        "--asset-root", PathToNativeUtf8(EngineCore::GetInstance().GetResolvedAssetRoot()),
+        "--write-movie", PathToNativeUtf8(output),
         "--movie-codec", settings.Codec,
         "--fixed-fps", std::to_string(settings.Fps),
         "--quit-after", std::to_string(settings.FrameCount),
@@ -716,7 +804,7 @@ void MovieRecorderController::StartStandaloneRecording(const Settings& settings,
         args.push_back("--movie-bitrate");
         args.push_back(std::to_string(settings.BitrateKbps));
     }
-    if (settings.EncoderMode == "hardware")
+    if (settings.EncoderMode == MovieRecorderPrefs::kEncoderModeHardware)
     {
         args.push_back("--require-hardware-encoder");
     }
@@ -742,20 +830,36 @@ void MovieRecorderController::StartStandaloneRecording(const Settings& settings,
         args.push_back("--movie-temporal-dither");
     }
 
-    const int pid = Platform::LaunchDetachedGetPid(player, args, player.parent_path());
-    if (pid == 0)
+    const auto errorFile = gameConfig.parent_path() / "movie_error.txt";
+    std::error_code removeError;
+    std::filesystem::remove(errorFile, removeError);
+    args.push_back("--movie-error-file");
+    args.push_back(PathToNativeUtf8(errorFile));
+
+    LaunchStandalonePlayer(player, args, output, errorFile);
+}
+
+bool MovieRecorderController::LaunchStandalonePlayer(const std::filesystem::path& player,
+                                                     const std::vector<std::string>& args,
+                                                     const std::filesystem::path& output,
+                                                     const std::filesystem::path& errorFile)
+{
+    Platform::ChildProcess playerProcess = Platform::ChildProcess::Launch(player, args, player.parent_path());
+    if (!playerProcess.IsValid())
     {
-        EmitStatus("Could not launch Player.");
-        return;
+        EmitStatus("Could not launch Player. See the Editor log.", true);
+        return false;
     }
 
-    m_StandalonePlayerPid = pid;
+    m_StandalonePlayer = std::move(playerProcess);
     m_StandalonePlayerOutputPath = output;
-    m_LastRecordingOutputPath = output;
+    m_StandalonePlayerErrorPath = errorFile;
 
     FireRecordingStarted(output);
-    EmitStatus("Recording launched: " + output.filename().string());
-    Logger::Log::Info("MovieRecorder: launched '{}' -> '{}' (pid {})", player.string(), output.string(), pid);
+    EmitStatus("Recording launched: " + PathToUtf8(output.filename()));
+    Logger::Log::Info("MovieRecorder: launched '{}' -> '{}' (pid {})", PathToUtf8(player), PathToUtf8(output),
+                      m_StandalonePlayer.GetPid());
+    return true;
 }
 
 std::filesystem::path MovieRecorderController::WriteMovieGameConfig(const Settings& settings)
@@ -770,18 +874,20 @@ std::filesystem::path MovieRecorderController::WriteMovieGameConfig(const Settin
 
     // The project's game config, with the recording's own window, vsync off and HDR off.
     GameConfig cfg = LoadProjectGameConfig(wsRoot);
-    cfg.gameName = "Movie Recorder";
+    cfg.gameName = std::string(kStandalonePlayerAppName);
     cfg.windowWidth = static_cast<uint32_t>(settings.Width);
     cfg.windowHeight = static_cast<uint32_t>(settings.Height);
     cfg.windowMode = WindowMode::Windowed;
     cfg.vsync = false;
     cfg.hdrEnabled = false;
-    cfg.renderPipeline = LoadActiveRenderPipelinePathFromProjectSettings(wsRoot).generic_string();
+    cfg.renderPipeline = PathToUtf8(LoadActiveRenderPipelinePathFromProjectSettings(wsRoot));
     if (cfg.renderPipeline.empty())
     {
         cfg.renderPipeline = "RenderPipelines/ForwardPlus.rendergraph";
     }
 
+    // The recording plays the open scene, never the scene that the project starts on.
+    cfg.startupScene.clear();
     if (m_GetCurrentScenePath)
     {
         if (auto scenePath = m_GetCurrentScenePath())
@@ -827,23 +933,47 @@ void MovieRecorderController::ExitPlayModeAfterRecording()
 
 void MovieRecorderController::PollStandalonePlayerExit()
 {
-    if (m_StandalonePlayerPid == 0)
+    if (!m_StandalonePlayer.IsValid())
     {
         return;
     }
-    if (Platform::IsProcessRunning(m_StandalonePlayerPid))
+    const std::optional<Platform::ProcessExitStatus> exitStatus = m_StandalonePlayer.PollExit();
+    if (!exitStatus)
     {
         return;
     }
 
-    const std::filesystem::path outputPath = m_StandalonePlayerOutputPath;
-    m_StandalonePlayerPid = 0;
+    const std::filesystem::path outputPath = std::move(m_StandalonePlayerOutputPath);
+    const std::filesystem::path errorPath = std::move(m_StandalonePlayerErrorPath);
     m_StandalonePlayerOutputPath.clear();
+    m_StandalonePlayerErrorPath.clear();
 
-    // The Player waits for encoder finalization before exiting, so the output
-    // is complete once the process is gone.
+    const std::string reportedError = ReadAndRemoveStandaloneError(errorPath);
+    const std::string fileName = PathToUtf8(outputPath.filename());
+
+    if (!exitStatus->Succeeded() || !reportedError.empty())
+    {
+        const std::string message = FormatStandaloneFailureMessage(*exitStatus, reportedError);
+        EmitStatus(message, true);
+        Logger::Log::Error("MovieRecorder: standalone recording '{}' failed: {}", PathToUtf8(outputPath), message);
+        return;
+    }
+
+    if (!HasNonEmptyOutputFile(outputPath))
+    {
+        const std::string message =
+            (fileName.empty() ? "Recording failed: Player exited without writing a recording."
+                              : ("Recording failed: Player exited without writing " + fileName + ".")) +
+            PlayerLogNextStep();
+        EmitStatus(message, true);
+        Logger::Log::Error("MovieRecorder: standalone recording '{}' exited without writing output", PathToUtf8(outputPath));
+        return;
+    }
+
+    // The Player waits for encoder finalization before exiting, so a zero exit
+    // with no error and a non-empty output file means the recording completed.
     m_LastRecordingOutputPath = outputPath;
-    EmitStatus("Recording complete: " + outputPath.filename().string());
+    EmitStatus("Recording complete: " + fileName);
     FireRecordingFinished(outputPath);
 }
 
@@ -920,17 +1050,22 @@ void MovieRecorderController::HandleRecordAfterPlayStarts()
     }
 
     const auto state = m_PlayMode->GetState();
+    const std::string why = state == PlayModeState::Edit ? m_PlayMode->DescribeEntryNotStarted() : std::string();
     // Play waits for the script build: the recording starts when play does, or is dropped below
     // once the wait ends without play (Cancel, a failed build).
-    if (state == PlayModeState::Edit && m_PlayMode->GetEntryGate().GetPhase() == PlayModeEntryGate::Phase::Waiting)
+    if (state == PlayModeState::Edit && why.empty() &&
+        m_PlayMode->GetEntryGate().GetPhase() == PlayModeEntryGate::Phase::Waiting)
         return;
     if (state == PlayModeState::Edit || state == PlayModeState::ChangeReview)
     {
         m_RecordAfterPlayStarts = false;
         m_ExitPlayModeWhenRecordingStops = false;
-        EmitStatus(state == PlayModeState::ChangeReview
-                       ? "Resolve play mode changes before recording."
-                       : "Could not start play mode recording.");
+        if (state == PlayModeState::ChangeReview)
+            EmitStatus("Resolve play mode changes before recording.");
+        else if (why.empty())
+            EmitStatus("Could not start Play Mode recording.");
+        else
+            EmitStatus("Could not start Play Mode recording. " + why);
     }
 }
 

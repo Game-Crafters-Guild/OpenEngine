@@ -54,13 +54,18 @@ struct JobChannelDesc
  *    destroyed before it (the pool's destructor asserts that no channel is
  *    still registered). Never one per object or per frame.
  *  - A job must not wait on a job of its own channel: with a cap of 1 that
- *    wait never returns. Waiting on a compute handle is allowed. Waiting on
- *    another channel's job needs a free blocking thread for that job, which
- *    holds only while the pool's budget covers the sum of the registered
- *    channels' caps; below that, the waiter can hold the last thread and the
- *    job it waits on never starts. On the threaded web build the budget is
- *    below that sum, so there no channel job may wait on another channel's job. The pool's shutdown order
- *    releases both kinds of wait.
+ *    wait never returns (TaskHandle::Wait asserts on it in Debug builds,
+ *    whether or not the target has finished). Waiting on a compute handle is
+ *    allowed. Waiting on another channel's job needs a free blocking thread for
+ *    that job, which holds only while the pool's budget covers the sum of the
+ *    registered channels' caps; below that, the waiter can hold the last thread
+ *    and the job it waits on never starts. On the threaded web build the budget
+ *    is below that sum, so there no channel job may wait on another channel's
+ *    job. The pool's shutdown order releases both kinds of wait.
+ *  - A job may wait on its owner between pieces of work (a movie recording's
+ *    job waits for its next frame). The job then lasts until the owner ends
+ *    it, and the pool's shutdown does not release that wait: the owner ends
+ *    the job before the channel is destroyed.
  *  - The cap bounds concurrency until the pool's shutdown gate; it is not a
  *    lock. No consumer may use a cap of 1 as mutual exclusion over shared
  *    state.

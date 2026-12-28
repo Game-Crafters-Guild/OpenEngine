@@ -11,6 +11,7 @@
 #include "Engine/Build/LinuxRuntimeTemplate.h"
 #include "Engine/Build/ShellUtil.h"
 #include "Logger/Logger.h"
+#include "Platform/Environment.h"
 #include "Platform/Process.h"
 #include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
@@ -19,8 +20,10 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -173,34 +176,23 @@ bool WriteSteamDeckLaunchScript(const std::filesystem::path& packageDir)
     return true;
 }
 
-bool WriteSteamDeckIconAndDesktop(const std::filesystem::path& packageDir,
-                                  const std::filesystem::path& editorSdkDir,
-                                  const std::string& displayName)
+// The launcher's name is apart from each file of the package, so no game name replaces the Player, launch.sh or a
+// data file. The desktop entry names the launcher for the install script.
+bool WriteSteamDeckIconDesktopAndLauncher(const std::filesystem::path& packageDir,
+                                          const std::filesystem::path& editorSdkDir,
+                                          const std::string& gameName)
 {
     const auto iconSrc = editorSdkDir / "AppIcon.png";
-    const auto iconDst = packageDir / "icon.png";
     std::error_code ec;
-    std::filesystem::copy_file(iconSrc, iconDst, std::filesystem::copy_options::overwrite_existing, ec);
+    std::filesystem::copy_file(iconSrc, packageDir / "icon.png", std::filesystem::copy_options::overwrite_existing,
+                               ec);
     if (ec)
-    {
         Logger::Log::Warning("Build: Steam Deck icon not copied from {}: {}", iconSrc.string(), ec.message());
-        return false;
-    }
 
-    const auto desktopPath = packageDir / "gameengine-player.desktop";
-    std::ofstream desktop(desktopPath, std::ios::binary | std::ios::trunc);
-    if (!desktop)
+    const std::string launcherName = WriteSteamDeckDesktopEntryAndLauncher(packageDir, gameName);
+    if (launcherName.empty())
         return false;
-
-    desktop << kSteamDeckDesktopEntry;
-
-    const auto launcherPath = packageDir / displayName;
-    std::ofstream launcher(launcherPath, std::ios::binary | std::ios::trunc);
-    if (!launcher)
-        return false;
-    launcher << "#!/usr/bin/env bash\n"
-             << "exec \"$(dirname \"$0\")/launch.sh\" \"$@\"\n";
-    ApplyExecutablePermissions(launcherPath);
+    ApplyExecutablePermissions(packageDir / PathFromUtf8(launcherName));
     return true;
 }
 
@@ -230,8 +222,8 @@ std::filesystem::path SteamDeckDefaultBuildOutputDir()
     if (const char* home = std::getenv("HOME"))
         return std::filesystem::path(home) / "Library" / "Application Support" / "GameEngine" / "Build" / "SteamDeck";
 #elif defined(_WIN32)
-    if (const char* appData = std::getenv("APPDATA"))
-        return std::filesystem::path(appData) / "GameEngine" / "Build" / "SteamDeck";
+    if (const std::optional<std::filesystem::path> appData = Platform::EnvironmentPath("APPDATA"))
+        return *appData / "GameEngine" / "Build" / "SteamDeck";
 #else
     if (const char* xdgDataHome = std::getenv("XDG_DATA_HOME"))
         return std::filesystem::path(xdgDataHome) / "GameEngine" / "Build" / "SteamDeck";
@@ -247,8 +239,8 @@ std::filesystem::path SteamDeckSharedTemplateCacheDir()
     if (const char* home = std::getenv("HOME"))
         return std::filesystem::path(home) / "Library" / "Application Support" / "GameEngine" / "ExportTemplates" / "SteamDeck" / "steamdeck-player";
 #elif defined(_WIN32)
-    if (const char* appData = std::getenv("APPDATA"))
-        return std::filesystem::path(appData) / "GameEngine" / "ExportTemplates" / "SteamDeck" / "steamdeck-player";
+    if (const std::optional<std::filesystem::path> appData = Platform::EnvironmentPath("APPDATA"))
+        return *appData / "GameEngine" / "ExportTemplates" / "SteamDeck" / "steamdeck-player";
 #else
     if (const char* xdgDataHome = std::getenv("XDG_DATA_HOME"))
         return std::filesystem::path(xdgDataHome) / "GameEngine" / "ExportTemplates" / "SteamDeck" / "steamdeck-player";
@@ -359,9 +351,9 @@ bool ExecuteSteamDeckTemplateExport(const BuildSettings& settings,
         return false;
 
     const auto packageDir = exportSettings.outputDirectory;
-    if (!WriteSteamDeckLaunchScript(packageDir))
+    if (!WriteSteamDeckLaunchScript(packageDir) ||
+        !WriteSteamDeckIconDesktopAndLauncher(packageDir, settings.editorSDKPath, settings.playerConfig.gameName))
         return false;
-    WriteSteamDeckIconAndDesktop(packageDir, settings.editorSDKPath, settings.playerConfig.gameName);
     ApplyExecutablePermissions(packageDir / "Player");
 
     // Archive the candidate before replacing the existing package. A failure

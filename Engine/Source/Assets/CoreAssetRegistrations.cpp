@@ -31,6 +31,7 @@
 #include "Ocean/OceanFFTCollisionAsset.h"
 #include "Ocean/OceanPreset/OceanPresetAsset.h"
 #include "Ocean/OceanSettingsAsset.h"
+#include "Types/PathUtils.h"
 
 #include "AssetCore/AssetTypes.h"
 #include "Logger/Logger.h"
@@ -69,7 +70,7 @@ SharedPtr<Asset> CreateBinaryAsset(const AssetMetadata& metadata)
 // A .shader file is a program description; every other shader extension is source text.
 SharedPtr<Asset> CreateShaderAsset(const AssetMetadata& metadata)
 {
-    std::string ext = metadata.Path.extension().string();
+    std::string ext = PathToNativeUtf8(metadata.Path.OnDisk().extension());
     std::transform(ext.begin(), ext.end(), ext.begin(),
                    [](unsigned char c)
                    { return static_cast<char>(std::tolower(c)); });
@@ -79,116 +80,108 @@ SharedPtr<Asset> CreateShaderAsset(const AssetMetadata& metadata)
     return std::make_shared<ShaderSourceAsset>(metadata.Guid, metadata.Path);
 }
 
-// Registers a factory for the type under the type's default extensions. A type
-// that is already registered keeps its registration.
+// Registers a factory for the type under the type's default extensions; the log line names
+// the type (AssetTypeDisplayName). A type that is already registered keeps its registration.
 void RegisterCoreType(AssetTypeRegistry& typeRegistry, AssetType type, AssetFactory factory,
-                      const String& description, int32 priority = kCoreAssetTypePriority)
+                      int32 priority = kCoreAssetTypePriority)
 {
     if (typeRegistry.IsAssetTypeRegistered(type))
         return;
 
+    const String typeName = AssetTypeDisplayName(type);
     const AssetTypeRegistration registration(type, GetDefaultExtensionsForAssetType(type),
-                                             std::move(factory), description, priority);
+                                             std::move(factory), priority);
     if (typeRegistry.RegisterAssetType(registration))
-        Logger::Log::Info("{} type registered successfully", description);
+        Logger::Log::Info("{} type registered successfully", typeName);
     else
-        Logger::Log::Warning("Failed to register {} type", description);
+        Logger::Log::Warning("Failed to register {} type", typeName);
 }
 } // namespace
 
 void RegisterCoreAssetTypes(AssetTypeRegistry& typeRegistry)
 {
-    RegisterCoreType(typeRegistry, AssetType::Audio, &CreateAssetAtPath<AudioAsset>, "Audio Asset");
+    RegisterCoreType(typeRegistry, AssetType::Audio, &CreateAssetAtPath<AudioAsset>);
 
     // Not on wasm: model decode is the desktop import pipeline (see
     // ParserRegistry); wasm loads cooked meshes instead.
 #if !defined(__EMSCRIPTEN__)
-    RegisterCoreType(typeRegistry, AssetType::Model, &CreateAssetAtPath<ModelAsset>, "Model Asset");
+    RegisterCoreType(typeRegistry, AssetType::Model, &CreateAssetAtPath<ModelAsset>);
 #endif
 
-    RegisterCoreType(typeRegistry, AssetType::Texture, &CreateAssetAtPath<TextureAsset>, "Texture Asset");
-    RegisterCoreType(typeRegistry, AssetType::CubeLut, &CreateAssetAtPath<CubeLutAsset>, "Cube LUT Asset");
-    RegisterCoreType(typeRegistry, AssetType::Animation, &CreateAssetAtPath<AnimationClip>, "Animation Asset");
+    RegisterCoreType(typeRegistry, AssetType::Texture, &CreateAssetAtPath<TextureAsset>);
+    RegisterCoreType(typeRegistry, AssetType::CubeLut, &CreateAssetAtPath<CubeLutAsset>);
+    RegisterCoreType(typeRegistry, AssetType::Animation, &CreateAssetAtPath<AnimationClip>);
 
     // Humanoid retargeting. The compound extensions (.profile.json /
     // .humanoidrig.json / .retargetmap.json) are recognized via AssetParser
     // subclasses; these factories construct the right Asset subclass once the
     // type is known.
     RegisterCoreType(typeRegistry, AssetType::SkeletonProfile,
-                     &CreateAssetAtPath<Animation::SkeletonProfile>, "Skeleton Profile");
+                     &CreateAssetAtPath<Animation::SkeletonProfile>);
 
     // Animation libraries provide stable names for clip, timeline, montage, and
     // controller references.
     RegisterCoreType(typeRegistry, AssetType::AnimationLibrary,
-                     &CreateAssetAtPath<Animation::AnimationLibrary>, "Animation Library");
+                     &CreateAssetAtPath<Animation::AnimationLibrary>);
     RegisterCoreType(typeRegistry, AssetType::AnimationController,
-                     &CreateAssetAtPath<Animation::AnimationController>, "Animation Controller");
+                     &CreateAssetAtPath<Animation::AnimationController>);
     RegisterCoreType(typeRegistry, AssetType::SpriteFrames,
-                     &CreateAssetAtPath<Animation::SpriteFrames>, "Sprite Frames");
-    RegisterCoreType(typeRegistry, AssetType::Timeline, &CreateAssetAtPath<Animation::TimelineAsset>, "Timeline Asset");
+                     &CreateAssetAtPath<Animation::SpriteFrames>);
+    RegisterCoreType(typeRegistry, AssetType::Timeline, &CreateAssetAtPath<Animation::TimelineAsset>);
     RegisterCoreType(typeRegistry, AssetType::AnimationGraph,
-                     &CreateAssetAtPath<AnimationGraphAsset>, "Animation Graph");
-    RegisterCoreType(typeRegistry, AssetType::ClipSet, &CreateAssetAtPath<ClipSetAsset>, "Clip Set Asset");
+                     &CreateAssetAtPath<AnimationGraphAsset>);
+    RegisterCoreType(typeRegistry, AssetType::ClipSet, &CreateAssetAtPath<ClipSetAsset>);
     RegisterCoreType(typeRegistry, AssetType::HumanoidRig,
-                     &CreateAssetAtPath<Animation::HumanoidRig>, "Humanoid Rig");
+                     &CreateAssetAtPath<Animation::HumanoidRig>);
     RegisterCoreType(typeRegistry, AssetType::RetargetMap,
-                     &CreateAssetAtPath<Animation::RetargetMap>, "Retarget Map");
+                     &CreateAssetAtPath<Animation::RetargetMap>);
 
-    RegisterCoreType(typeRegistry, AssetType::Material, &CreateAssetAtPath<MaterialAsset>, "Material Asset");
-    RegisterCoreType(typeRegistry, AssetType::Shader, &CreateShaderAsset, "Shader Asset");
+    RegisterCoreType(typeRegistry, AssetType::Material, &CreateAssetAtPath<MaterialAsset>);
+    RegisterCoreType(typeRegistry, AssetType::Shader, &CreateShaderAsset);
 
     // Script compilation and hot-reload remain the responsibility of
     // ScriptManager; the asset system just loads script text.
-    RegisterCoreType(typeRegistry, AssetType::Script, &CreateAssetAtPath<ScriptAsset>, "Script Asset",
+    RegisterCoreType(typeRegistry, AssetType::Script, &CreateAssetAtPath<ScriptAsset>,
                      kScriptAssetTypePriority);
 
     // Text content for inspector and tooling (runtime loads via SceneIO).
-    RegisterCoreType(typeRegistry, AssetType::Scene, &CreateSceneTextAsset, "Scene Asset");
-    RegisterCoreType(typeRegistry, AssetType::Prefab, &CreateSceneTextAsset, "Prefab Asset");
+    RegisterCoreType(typeRegistry, AssetType::Scene, &CreateSceneTextAsset);
+    RegisterCoreType(typeRegistry, AssetType::Prefab, &CreateSceneTextAsset);
 
-    RegisterCoreType(typeRegistry, AssetType::NavigationGrid, &CreateAssetAtPath<NavGridAsset>,
-                     "Navigation Grid Asset");
-    RegisterCoreType(typeRegistry, AssetType::NavigationSurfaceData, &CreateAssetAtPath<NavSurfaceAsset>,
-                     "Navigation Surface Data");
-    RegisterCoreType(typeRegistry, AssetType::DayCycleProfile, &CreateAssetAtPath<DayCycleProfile>,
-                     "Day Cycle Profile");
-    RegisterCoreType(typeRegistry, AssetType::AiOptionSet, &CreateAssetAtPath<AIECS::AiOptionSetAsset>,
-                     "AI Option Set");
-    RegisterCoreType(typeRegistry, AssetType::AiStateTree, &CreateAssetAtPath<AIECS::AiStateTreeAsset>,
-                     "AI Program");
+    RegisterCoreType(typeRegistry, AssetType::NavigationGrid, &CreateAssetAtPath<NavGridAsset>);
+    RegisterCoreType(typeRegistry, AssetType::NavigationSurfaceData, &CreateAssetAtPath<NavSurfaceAsset>);
+    RegisterCoreType(typeRegistry, AssetType::DayCycleProfile, &CreateAssetAtPath<DayCycleProfile>);
+    RegisterCoreType(typeRegistry, AssetType::AiOptionSet, &CreateAssetAtPath<AIECS::AiOptionSetAsset>);
+    RegisterCoreType(typeRegistry, AssetType::AiStateTree, &CreateAssetAtPath<AIECS::AiStateTreeAsset>);
 
     // The ocean decodes its wave spectrum payload itself.
-    RegisterCoreType(typeRegistry, AssetType::OceanDepthCache, &CreateAssetAtPath<Ocean::OceanDepthCache>,
-                     "Ocean Depth Cache");
-    RegisterCoreType(typeRegistry, AssetType::OceanWaveSpectrum, &CreateBinaryAsset, "Ocean Wave Spectrum");
-    RegisterCoreType(typeRegistry, AssetType::OceanFFTCollision, &CreateAssetAtPath<Ocean::OceanFFTCollision>,
-                     "Ocean FFT Collision");
-    RegisterCoreType(typeRegistry, AssetType::OceanSettings, &CreateAssetAtPath<Ocean::OceanSettings>,
-                     "Ocean Settings");
-    RegisterCoreType(typeRegistry, AssetType::OceanPreset, &CreateAssetAtPath<Ocean::OceanPreset>, "Ocean Preset");
+    RegisterCoreType(typeRegistry, AssetType::OceanDepthCache, &CreateAssetAtPath<Ocean::OceanDepthCache>);
+    RegisterCoreType(typeRegistry, AssetType::OceanWaveSpectrum, &CreateBinaryAsset);
+    RegisterCoreType(typeRegistry, AssetType::OceanFFTCollision, &CreateAssetAtPath<Ocean::OceanFFTCollision>);
+    RegisterCoreType(typeRegistry, AssetType::OceanSettings, &CreateAssetAtPath<Ocean::OceanSettings>);
+    RegisterCoreType(typeRegistry, AssetType::OceanPreset, &CreateAssetAtPath<Ocean::OceanPreset>);
 
     // Raw terrain heightmaps (.r16/.r32). 16-bit PNG heightmaps import as
     // regular Texture assets; this type covers only the raw formats textures
     // don't own. The HeightfieldData loaders decode them at bake time (square
     // dims inferred from file size).
-    RegisterCoreType(typeRegistry, AssetType::TerrainHeightmap, &CreateBinaryAsset, "Terrain Heightmap");
+    RegisterCoreType(typeRegistry, AssetType::TerrainHeightmap, &CreateBinaryAsset);
 
     // One zone's brush-authored R32F offset field, R8 weight mask or RGBA32F
     // colour, GUID-referenced from a TerrainSculptZone / TerrainPaintZone /
     // TerrainColorZone component.
     // TerrainZonePayloadCodec decodes/encodes it in TerrainService at bake and
     // save time.
-    RegisterCoreType(typeRegistry, AssetType::TerrainZoneData, &CreateBinaryAsset, "Terrain Zone Data");
+    RegisterCoreType(typeRegistry, AssetType::TerrainZoneData, &CreateBinaryAsset);
 
     // A terrain's authored height layer, GUID-referenced from the Terrain
     // component. TerrainService reads it (LoadHeightLayer); the editor's save writes it.
-    RegisterCoreType(typeRegistry, AssetType::TerrainHeightLayer, &CreateBinaryAsset, "Terrain Height Layer");
+    RegisterCoreType(typeRegistry, AssetType::TerrainHeightLayer, &CreateBinaryAsset);
 
-    RegisterCoreType(typeRegistry, AssetType::RenderPipeline, &CreateAssetAtPath<RenderPipelineAsset>,
-                     "Render Pipeline Asset");
+    RegisterCoreType(typeRegistry, AssetType::RenderPipeline, &CreateAssetAtPath<RenderPipelineAsset>);
 
     // Material and game-logic graphs.
-    RegisterCoreType(typeRegistry, AssetType::Graph, &CreateAssetAtPath<GraphAsset>, "Graph Asset");
+    RegisterCoreType(typeRegistry, AssetType::Graph, &CreateAssetAtPath<GraphAsset>);
 }
 
 } // namespace GameEngine

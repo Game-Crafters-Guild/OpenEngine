@@ -10,7 +10,7 @@
 //
 // Level 0 is half the map's side: each texel averages the 2 x 2 map samples it covers. Level k > 0
 // averages 2 x 2 texels of level k - 1, a texel past the source's edge repeating the edge. One
-// dispatch per level, 8 x 8 threads per group, one thread per texel written.
+// dispatch per dirty level over the rectangle uBand ([x, y) x [z, w)), 8 x 8 threads per group.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -20,6 +20,8 @@ layout(set = 0, binding = 0, std140) uniform TerrainShadowFieldLitParams
     uvec4 uLevel;
     // x = the map's texel (meters between samples); yzw = unused.
     vec4 uMap;
+    // Dirty rectangle written at this level: x = first col, y = end col, z = first row, w = end row.
+    uvec4 uBand;
 };
 
 layout(set = 0, binding = 1, rg16f) uniform readonly image2D uClearance;
@@ -39,9 +41,9 @@ vec2 MapSample(ivec2 at)
 
 void main()
 {
-    ivec2 texel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 texel = ivec2(uBand.xz + gl_GlobalInvocationID.xy);
     ivec2 targetSize = imageSize(uTarget);
-    if (texel.x >= targetSize.x || texel.y >= targetSize.y)
+    if (texel.x >= int(uBand.y) || texel.y >= int(uBand.w) || texel.x >= targetSize.x || texel.y >= targetSize.y)
         return;
     ivec2 base = texel * 2;
     vec2 sum = vec2(0.0);

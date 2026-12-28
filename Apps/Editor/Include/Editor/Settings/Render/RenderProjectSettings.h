@@ -20,28 +20,16 @@ class PlayerSettings;
 namespace GameEngine::Editor
 {
 
-static constexpr uint32_t kDefaultDirectionalShadowResolution = 2048u;
-// Cascade projection mode (rendering.directionalShadowProjection, "stable" |
-// "close"). Stable fixes the splits and fits a bounding sphere, so
-// worldPerTexel cannot move and the shadow texel lattice stays welded to the
-// world; Close follows the SDSM depth bounds with a tight AABB for a sharper
-// map that re-quantizes as the camera moves. Defaults to Stable: a crawling
-// shadow edge is a correctness-grade artifact, Close's sharpness is an
-// optimisation -- but Stable's cost is content-dependent and can be severe
-// (2.5x coarser cascade-0 texels at a ground-level pose on measured content),
-// so it is opt-in rather than the default.
-static constexpr bool kDefaultDirectionalShadowStableProjection = false;
-
 class SettingsStore;
 
-// Reads/writes the directional-shadow member of the already-loaded project
-// SettingsStore. The caller owns Load()/Save(), allowing the settings page and
-// the renderer apply path to share one store transaction with sibling render
-// settings instead of performing a shadow-only filesystem load.
+// Reads/writes rendering.directionalShadowResolution in the already-loaded project
+// SettingsStore through Rendering::DirectionalShadowProjectSettings. The caller owns
+// Load()/Save(), so the page and the apply path share one store transaction.
 uint32_t GetDirectionalShadowResolution(const SettingsStore& store);
 void SetDirectionalShadowResolution(SettingsStore& store, uint32_t resolution);
 
-// Same contract, for the cascade projection mode. True selects Stable.
+// Same contract, for the cascade projection mode
+// (rendering.directionalShadowProjection). True selects Stable, false Close.
 bool GetDirectionalShadowStableProjection(const SettingsStore& store);
 void SetDirectionalShadowStableProjection(SettingsStore& store, bool stable);
 
@@ -108,10 +96,12 @@ void ApplyProjectRenderSettings(Engine::Renderer::RenderServices& renderServices
 // RenderServices: MSAA sample count (rendering.msaa), AA mode
 // (rendering.aaMode), TAAU render scale (rendering.taaRenderScale),
 // render-scale mode + dynamic target (rendering.drsMode / drsTargetFps),
-// full-density drawing (rendering.drawWorldAtFullDensity), directional
-// shadow resolution (rendering.directionalShadowResolution), and mesh LOD
-// selection + budgets (rendering.lodMode / lodErrorBudgetPx /
-// lodSkinnedBudgetScale).
+// full-density drawing (rendering.drawWorldAtFullDensity), the sun's shadow
+// map size and projection (rendering.directionalShadowResolution /
+// directionalShadowProjection), and mesh LOD selection + budgets
+// (rendering.lodMode / lodErrorBudgetPx / lodSkinnedBudgetScale). A built game
+// applies the same keys from its game.config (RuntimeHost::InitRendering).
+// The reflections limit and the ambient occlusion limit have no key: they go back to the engine default.
 //
 // Applies ALL of them: the renderer's state for these knobs afterwards is a
 // total function of projectRoot's settings file, because an absent key applies

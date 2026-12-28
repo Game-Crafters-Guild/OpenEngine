@@ -28,7 +28,9 @@
 #include "Ocean/OceanPlanarReflection.h"
 #include "Ocean/OceanQuery.h"
 #include "Ocean/OceanRasterDepthCapture.h"
+#include "Ocean/OceanRecentMaximum.h"
 #include "Ocean/OceanSeabedDepth.h"
+#include "Ocean/OceanSeabedVisibility.h"
 #include "Ocean/OceanTypes.h"
 #include "Ocean/OceanTime.h"
 #include "Ocean/OceanUnderwater.h"
@@ -44,6 +46,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -79,11 +82,7 @@ struct OceanViewSubmersion
 class OceanRenderFeature : public Engine::Renderer::IRenderFeature
 {
 public:
-    void SetWaterMaterials(std::vector<OceanWaterMaterialGPU> materials)
-    {
-        std::lock_guard<std::mutex> lock(m_Mutex);
-        m_WaterMaterials = std::move(materials);
-    }
+    void SetWaterMaterials(std::vector<OceanWaterMaterialGPU> materials);
     // Uploads the water-body material table for the surface draw: a 16-byte
     // count lane, then the materials, their footprints taken from the anchor
     // frame into `viewFrame`. Returns an invalid allocation on failure.
@@ -105,12 +104,14 @@ public:
     // outSampledCascades (optional): the RG imports of every dynamic sim cascade
     // the command binds, for the consuming pass's declared sampled reads. Points
     // into contributor scratch — consume before the next build for this view.
-    // `passKeywords` are the keywords of the pass the surface draws in.
+    // `passKeywords` are the keywords of the pass the surface draws in, and `passFormats` is its format key
+    // (OceanForwardContributor::BuildForwardCommand).
     bool BuildSurfaceCommandForView(Engine::Renderer::RenderServices& rs,
                                     Rendering::RenderGraph::RGFrame& frame,
                                     ::GameEngine::Rendering::ViewId viewId,
                                     uint32 frameIndex,
                                     Rendering::MaterialKeyword passKeywords,
+                                    const std::optional<::GameEngine::Rendering::PipelineFormatKey>& passFormats,
                                     Engine::Renderer::DrawCommand& outCommand,
                                     std::span<const Rendering::RenderGraph::RGTexture>*
                                         outSampledCascades = nullptr);
@@ -132,7 +133,8 @@ public:
     // ---- Camera-snapped concentric clipmap-ring mesh (single indexed draw) ----
     ::GameEngine::Rendering::BufferHandle GetGridVB() const { return m_GridVB; }
     ::GameEngine::Rendering::BufferHandle GetGridIB() const { return m_GridIB; }
-    uint32 GetGridIndexCount() const { return m_GridIndexCount; }
+    /// The feature owns these counts and updates them when it rebuilds the grid.
+    const OceanRingIndexCounts& GetGridIndexCounts() const { return m_GridIndexCounts; }
 
     // ---- FFT wave simulation (the reference parity) ----
     bool IsFFTReady() const { return m_FFTReady; }
@@ -543,12 +545,50 @@ public:
     // Written by OceanExtractionSystem (ECS thread), read at emit/execute time.
     void SetParams(const OceanParamsGPU& params);
     OceanParamsGPU GetParams() const;
+    // Updates only the simulation time of the published ocean params (used by fixed-step
+    // buoyancy in deterministic CPU-only mode so multi-step frames sample per-tick wave phase).
+    void SetParamsTime(float32 time);
+
+    // Deterministic CPU-only mode skips camera-centered GPU readbacks (FFT, dynamic waves, raster
+    // depth) so fixed-step CPU ocean queries are step-count independent within the same build.
+    // Enabled by default on the engine's headless OceanRenderFeature.
+    void SetDeterministicCpuOnly(bool enabled)
+    {
+        m_DeterministicCpuOnly.store(enabled, std::memory_order_release);
+    }
+    bool IsDeterministicCpuOnly() const
+    {
+        return m_DeterministicCpuOnly.load(std::memory_order_acquire);
+    }
+
+    struct OceanDeterministicTimeConfig
+    {
+        float32 Scale = 1.0f;
+        float32 Offset = 0.0f;
+        float32 FixedTime = 0.0f;
+        bool UseFixedTime = false;
+    };
+    void SetDeterministicTimeConfig(const OceanDeterministicTimeConfig& config)
+    {
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        m_DeterministicTimeConfig = config;
+    }
+    OceanDeterministicTimeConfig GetDeterministicTimeConfig() const
+    {
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        return m_DeterministicTimeConfig;
+    }
+
     // The frame's anchor (ResolveOceanAnchor), set by OceanExtractionSystem once per update that holds
     // water: its records and every camera-snapped cascade are in this frame.
     void SetAnchor(const OceanAnchor& anchor)
     {
         std::lock_guard<std::mutex> lock(m_Mutex);
-        m_Anchor = anchor;
+        if (m_Anchor != anchor)
+        {
+            m_Anchor = anchor;
+            m_WaterPlaneChangeSerial.fetch_add(1u, std::memory_order_release);
+        }
     }
     OceanAnchor GetAnchor() const
     {
@@ -558,13 +598,19 @@ public:
     void SetInputStats(const OceanInputFrameStats& stats);
     OceanInputFrameStats GetInputStats() const;
     void SetTypedInputPackets(std::vector<OceanInputDrawPacket> packets);
-    std::vector<OceanInputDrawPacket> GetTypedInputPackets() const;
+    // The sorted packets of the last SetTypedInputPackets. Never null, and never changed after they are published, so a
+    // query on any thread reads them with no copy.
+    std::shared_ptr<const std::vector<OceanInputDrawPacket>> GetTypedInputPackets() const;
 
     // Record this view's submersion sample: the flag (ANDed with the authored look) and the camera's
     // depth under the displaced surface (negative above it). The pre-world node calls it once per
     // view; the post-world underwater node reads the depth for its overlay.
     void SetUnderwaterActive(::GameEngine::Rendering::ViewId viewId, bool active, float submergedDepth);
+    // The surface's water with this view's overlay flag. The underwater colors never enter it.
     OceanParamsGPU GetParamsForView(::GameEngine::Rendering::ViewId viewId) const;
+    // The water for the passes that shade only what is seen through water (the underwater pass, the light
+    // shafts): with UnderwaterColors on, the underwater set wherever the camera is.
+    OceanParamsGPU GetUnderwaterPassParamsForView(::GameEngine::Rendering::ViewId viewId) const;
     float GetSubmergedDepthForView(::GameEngine::Rendering::ViewId viewId) const;
     /// Height in meters of the camera above the displaced surface under it at which the
     /// surface starts to cull back faces. It covers the error of the CPU surface sample
@@ -608,6 +654,14 @@ public:
     /// The submersion of `camera`. The volumes and exclusions are in the frame of GetAnchor(), so the eye goes
     /// there in double and rounds once; at anchor (0,0) it is cameraPos, bit for bit.
     OceanViewSubmersion SampleViewSubmersion(const ::GameEngine::Rendering::CameraData& camera) const;
+    /// The water that hides the seabed from `camera`, whose near plane lies `nearM` ahead of its eye
+    /// (OceanSeabedVisibility.h), when the ocean draws an unbroken surface: the least fog density and the largest
+    /// refraction strength over the ocean and its water materials. The floor and the crest under the eye are held.
+    OceanSeabedCover GetSeabedCover(const ::GameEngine::Rendering::CameraData& camera, float nearM) const;
+    /// The largest vertical distance (m) of the FFT or Gerstner waves from the sea level this frame: the waves that
+    /// the height-field readback measured (ReflectedCausticsSurfaceDisplacementBound), or the clamp while a local FFT
+    /// stream that the readback does not see is ready. The dynamic waves are not in it.
+    float ResolveSurfaceDisplacementBound(const OceanParamsGPU& params, uint32 localFFTReadyMask) const;
     /// Fills `out` for the underwater pass of `camera`, reusing its storage. The portal records and the water
     /// materials are in the view's ocean frame (OceanCameraSector(camera)), the frame the pass reads positions in.
     void FillUnderwaterPortalData(OceanUnderwaterPortalData &out, const ::GameEngine::Rendering::CameraData& camera,
@@ -687,7 +741,8 @@ public:
         float ChopBias = 0.0f;
         float Coverage = 1.0f;
         float Feather = 0.0f;
-        OceanCpuTextureRG Texture;
+        // Null without a loaded texture: weight and chop are then 1 before the scale and the bias.
+        std::shared_ptr<const OceanCpuTextureRG> Texture;
     };
     struct WaterBodyWaveOverrideSample
     {
@@ -707,6 +762,32 @@ public:
     void SetWaterBodyWaveOverrides(const std::vector<WaterBodyWaveBox>& boxes,
                                    const std::vector<WaterBodyWavePolygon>& polygons,
                                    const std::vector<WaterBodyWaveTextureBox>& textures = {});
+
+    /// Thread-safe read-only snapshot of calm water plane geometry and colors for GI tracing.
+    struct WaterPlaneSnapshot
+    {
+        bool HasOcean = false;
+        bool ConstrainSurface = false;
+        float SeaLevel = 0.0f;
+        ColorLinear DeepColor{0.05f, 0.07f, 0.20f, 1.0f};
+        ColorLinear ShallowColor{0.42f, 0.75f, 0.69f, 1.0f};
+        OceanAnchor Anchor{};
+        std::vector<WaterBodyBox> WaterBodies;
+        std::vector<WaterBodyPolygon> WaterBodyPolygons;
+        std::vector<OceanWaterMaterialGPU> WaterMaterials;
+    };
+
+    /// Monotonic serial incremented whenever ocean water-plane state changes; read lock-free before CopyWaterPlaneSnapshot.
+    uint64_t GetWaterPlaneChangeSerial() const
+    {
+        return m_WaterPlaneChangeSerial.load(std::memory_order_acquire);
+    }
+
+    /// Copies the current calm ocean parameters, anchor, water bodies and material overrides under one lock.
+    void CopyWaterPlaneSnapshot(WaterPlaneSnapshot& out) const;
+    /// True when the calm water snapshot contains at least one traceable water plane (unbounded ocean
+    /// or a drawn confining water box/polygon). Lock-free when HasOcean() is false; zero allocations.
+    bool HasTraceableWaterPlanes() const;
     // (x, z) in the frame of GetAnchor(), the frame of the water-body records.
     bool IsSurfaceQueryAllowed(float x, float z) const;
     // True when the visible water may reach into the view-projection `viewProj`
@@ -755,7 +836,11 @@ public:
                         bool planarReflectionAvailable);
 
     bool HasOcean() const { return m_HasOcean.load(std::memory_order_acquire); }
-    void SetHasOcean(bool value) { m_HasOcean.store(value, std::memory_order_release); }
+    void SetHasOcean(bool value)
+    {
+        if (m_HasOcean.exchange(value, std::memory_order_acq_rel) != value)
+            m_WaterPlaneChangeSerial.fetch_add(1u, std::memory_order_release);
+    }
     // The surface writes depth from its own node. The claim is true while some view sees the water and
     // a block the surface is drawn from changes (the surface parameters, the global or local FFT
     // spectrum; the ocean time only when the surface displaces). PublishDepthClaim sets it.
@@ -882,6 +967,11 @@ private:
     friend class OceanFeatureCollisionProvider;
     friend struct OceanGPUQueryTestAccess;
 
+    // The highest the surface rises over the sea level under the eye of `camera` and the corners of its near plane
+    // `nearM` ahead, or `waveBoundM` when a sample does not read the drawn waves.
+    float32 SeabedEyeCrest(const OceanParamsGPU& params, float32 waveBoundM,
+                           const ::GameEngine::Rendering::CameraData& camera, float32 nearM) const;
+
     // SampleSurface, and per axis the rate of the sample's displacement against the analytic wave
     // displacement: the wave weight and chop, the typed inputs that blend the waves away and the
     // clamps. The collision provider reads it for the water velocity of an AnalyticGerstner sample.
@@ -904,7 +994,7 @@ private:
 
     ::GameEngine::Rendering::BufferHandle m_GridVB;
     ::GameEngine::Rendering::BufferHandle m_GridIB;
-    uint32 m_GridIndexCount = 0;
+    OceanRingIndexCounts m_GridIndexCounts{};
     uint32 m_GridVertexCount = 0;
     uint32 m_RingCellsPerTile = 0;
 
@@ -1016,7 +1106,9 @@ private:
     OceanParamsGPU m_Params;
     OceanAnchor m_Anchor; // guarded by m_Mutex
     OceanInputFrameStats m_InputStats;
-    std::vector<OceanInputDrawPacket> m_TypedInputPackets; // guarded by m_Mutex
+    // The pointer is guarded by m_Mutex.
+    std::shared_ptr<const std::vector<OceanInputDrawPacket>> m_TypedInputPackets =
+        std::make_shared<const std::vector<OceanInputDrawPacket>>();
     OceanUnderwaterSettings m_UnderwaterSettings; // guarded by m_Mutex
     struct UnderwaterViewState
     {
@@ -1024,6 +1116,8 @@ private:
         float SubmergedDepth = 0.0f;
     };
     FlatMap<::GameEngine::Rendering::ViewId, UnderwaterViewState> m_UnderwaterByView; // guarded by m_Mutex
+    // Puts the underwater set into `params` while UnderwaterColors is on. Call with m_Mutex held.
+    void ApplyUnderwaterColors(OceanParamsGPU& params) const;
     struct PendingSurfaceQueryBatch
     {
         OceanSurfaceQueryHandle Handle = 0;
@@ -1037,6 +1131,9 @@ private:
     std::atomic<OceanSurfaceQueryHandle> m_NextSurfaceQueryHandle{1};
     mutable std::unique_ptr<OceanFeatureCollisionProvider> m_CollisionProvider;
     std::atomic<bool> m_HasOcean{false};
+    std::atomic<uint64_t> m_WaterPlaneChangeSerial{1u};
+    std::atomic<bool> m_DeterministicCpuOnly{false};
+    OceanDeterministicTimeConfig m_DeterministicTimeConfig{}; // guarded by m_Mutex
     std::atomic<bool> m_WaterInViewSincePublish{false};
     std::atomic<bool> m_SurfaceDepthChanging{false};
     std::atomic<bool> m_SurfaceDepthInputsChanged{false};
@@ -1074,6 +1171,10 @@ private:
     std::vector<WaterBodyWavePolygon> m_WaterBodyWavePolygons;
     std::vector<WaterBodyWaveTextureBox> m_WaterBodyWaveTextureBoxes;
     bool m_WaterBodiesConstrainSurface = false;
+    // The wave bounds of the seabed cover's floor and the crests under the eyes of its cameras
+    // (OceanSeabedHeldWaveBound), written under the lock.
+    mutable OceanRecentMaximum m_SeabedFloorHold;
+    mutable OceanRecentMaximum m_SeabedEyeCrestHold;
     // Hidden boxes and polygons, set with their lists. The sum lets the plane-mode
     // test of the default path (no body hidden) skip the lock and the scan. The setters write it under the
     // lock; a read outside the lock sees the old or the new lists, as a read under the lock does.

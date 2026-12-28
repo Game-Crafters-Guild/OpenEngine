@@ -1,0 +1,1023 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// ShadeSurfacePoint + Sun Mode pass for GIWorldRadianceCache.
+// Full updates trace 1 sun ray, 1-2 light-grid reservoir rays, 1 bounce ray, and probe term P.
+// Sun Mode runs 1/3 full + 2/3 sun-only updates at equal ray cost with dynamic bounce cap [8, 32].
+
+#include "Includes/ddgi_common.glsl"
+#include "Includes/ddgi_trace_common.glsl"
+#include "Includes/surface_io.glsl"
+
+#define GE_GI_CACHE_PARAMS_BINDING 0
+#define GE_GI_CACHE_CHECK_BINDING 7
+#define GE_GI_CACHE_CHECK_READONLY
+#define GE_GI_CACHE_PAYLOAD_BINDING 8
+#define GE_GI_CACHE_PAYLOAD_READONLY
+#define GE_GI_CACHE_WORKLIST_BINDING 9
+#define GE_GI_CACHE_REQUESTS_BINDING 10
+#define GE_GI_CACHE_CHANGEBOX_BINDING 11
+#define GE_GI_CACHE_NONSTATIC_MASK_BINDING 26
+#include "Includes/gi_cache_common.glsl"
+
+#define GE_GI_LIGHT_GRID_PARAMS_BINDING 1
+#define GE_GI_LIGHT_GRID_CELL_META_BINDING 12
+#define GE_GI_LIGHT_GRID_CELL_INDICES_BINDING 13
+#define GE_GI_LIGHT_GRID_TEMPORAL_BINDING 14
+#include "Includes/gi_light_grid_common.glsl"
+
+const uint GE_GI_TRACE_MASK_STATIC = 0x01u;
+const uint GE_GI_TRACE_MASK_MOVER = 0x02u;
+const uint GE_GI_TRACE_MASK_SKINNED = 0x04u;
+const uint GE_GI_TRACE_MASK_GLASS = 0x08u;
+const uint GE_GI_TRACE_MASK_FOLIAGE = 0x10u;
+const uint GE_GI_TRACE_MASK_TERRAIN = 0x20u;
+const uint GE_GI_RAY_MASK_SOLID = GE_GI_TRACE_MASK_STATIC | GE_GI_TRACE_MASK_MOVER |
+                                  GE_GI_TRACE_MASK_SKINNED | GE_GI_TRACE_MASK_TERRAIN;  // 0x27
+const uint GE_GI_RAY_MASK_MOVERS = GE_GI_TRACE_MASK_MOVER | GE_GI_TRACE_MASK_SKINNED;   // 0x06
+const uint GE_GI_RAY_MASK_OPAQUE_SHADOW = 0x37u;
+const uint GE_GI_RAY_MASK_GATHER = 0x3Fu;
+const uint GE_GI_INSTANCE_FLAG_EMITTER = 64u;
+const uint GE_GI_INSTANCE_FLAG_DOUBLE_SIDED = 4096u;
+
+layout(std140, set = 0, binding = 2) uniform DDGIVolumeParams
+{
+    vec4 uGridMinWS;
+    vec4 uGridSizeWS;
+    ivec4 uProbeCount;
+    vec4 uParams0;
+    uvec4 uDispatch0;
+    vec4 uParams1;
+    ivec4 uGridMinCell;
+} DDGIParams;
+
+layout(set = 0, binding = 3) uniform accelerationStructureEXT uTlas;
+layout(set = 0, binding = 4) uniform sampler2D uPrevIrradianceAtlas;
+layout(set = 0, binding = 5) uniform sampler2D uPrevDepthAtlas;
+layout(set = 0, binding = 6) uniform samplerCube ge_ddgiSkyIrradiance;
+
+layout(std430, set = 0, binding = 15) readonly buffer DDGILightBuffer
+{
+    uvec4 ge_ddgiLightHeader;
+    GE_DDGILightPacked ge_ddgiLights[];
+};
+
+layout(std430, set = 0, binding = 16) readonly buffer DDGIProbeStateRO
+{
+    vec4 ge_ddgiProbeState[];
+};
+
+layout(std430, set = 0, binding = 17) readonly buffer DDGIInstanceBuffer
+{
+    GE_DDGIInstance ge_ddgiInstances[];
+};
+
+layout(std430, set = 0, binding = 18) readonly buffer DDGIMeshGeometryBuffer
+{
+    GE_MeshGeometryDesc ge_ddgiMeshGeometry[];
+};
+
+layout(std430, set = 0, binding = 19) writeonly buffer GICacheShadeStaging
+{
+    GE_GICacheShadeStaging ge_giCacheShadeStaging[];
+};
+
+layout(std430, set = 0, binding = 20) readonly buffer DDGIMapTable
+{
+    GE_DDGIMaterialMapRecord ge_ddgiMapTable[];
+};
+
+layout(set = 0, binding = 21) uniform sampler2DArray ge_ddgiMapAtlas;
+
+layout(std140, set = 0, binding = 22) uniform DDGIVolumeParamsFine
+{
+    vec4 uGridMinWS;
+    vec4 uGridSizeWS;
+    ivec4 uProbeCount;
+    vec4 uParams0;
+    uvec4 uDispatch0;
+    vec4 uParams1;
+    ivec4 uGridMinCell;
+} DDGIParamsFine;
+
+layout(set = 0, binding = 23) uniform sampler2D uPrevIrradianceAtlasFine;
+layout(set = 0, binding = 24) uniform sampler2D uPrevDepthAtlasFine;
+layout(std430, set = 0, binding = 25) readonly buffer DDGIProbeStateFineRO
+{
+    vec4 ge_ddgiProbeStateFine[];
+};
+
+layout(std430, set = 0, binding = 27) readonly buffer DDGIMaterialBuffer
+{
+    GE_DDGIMaterialData ge_ddgiMaterials[];
+};
+#include "Includes/material_row_index.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void GE_GIShadeResolveMaterialSurface(uint matIdx, vec2 hitUV, float footprintWS, bool isEmitter,
+                                      out vec3 outDiffuse, out vec3 outEmission)
+{
+    GE_DDGIMaterialData mat = ge_ddgiMaterials[GE_MATERIAL_ROW_INDEX(ge_ddgiMaterials, matIdx)];
+    GE_DDGIMaterialMapRecord maps = ge_ddgiMapTable[GE_MATERIAL_ROW_INDEX(ge_ddgiMapTable, matIdx)];
+    GE_DDGIResolveMaterialSurface(ge_ddgiMapAtlas, mat, maps, hitUV, footprintWS, isEmitter,
+                                  outDiffuse, outEmission);
+}
+
+// Skinned secondary bounce hits read bind-pose geometry normals.
+void GE_GIShadeHitSurface(int instIdx, uint primIdx, vec2 bary, vec3 rayDir, out vec3 outNormalWS,
+                          out vec2 outUV, out uint outMaterialIdx, out uint outBodyId, out bool outIsEmitter)
+{
+    outNormalWS = -rayDir;
+    outUV = vec2(0.0);
+    outMaterialIdx = 0u;
+    outBodyId = 0u;  // 0 = world static frame; reserved for per-body local-frame registration
+    outIsEmitter = false;
+
+    if (instIdx < 0 || uint(instIdx) >= GICacheParams.uMisc.w)
+        return;
+
+    GE_DDGIInstance inst = ge_ddgiInstances[instIdx];
+    outMaterialIdx = inst.materialIndex;
+    outIsEmitter = (inst.flags & GE_GI_INSTANCE_FLAG_EMITTER) != 0u;
+
+    if (inst.meshIndex >= uint(ge_ddgiMeshGeometry.length()))
+        return;
+    GE_MeshGeometryDesc mesh = ge_ddgiMeshGeometry[inst.meshIndex];
+    if (mesh.VertexAddress == uint64_t(0) || mesh.IndexAddress == uint64_t(0))
+        return;
+
+    uint i0 = GE_DDGIFetchIndex(mesh, primIdx * 3u + 0u);
+    uint i1 = GE_DDGIFetchIndex(mesh, primIdx * 3u + 1u);
+    uint i2 = GE_DDGIFetchIndex(mesh, primIdx * 3u + 2u);
+    vec3 p0 = GE_DDGIFetchPosition(mesh, mesh.FirstVertex + i0);
+    vec3 p1 = GE_DDGIFetchPosition(mesh, mesh.FirstVertex + i1);
+    vec3 p2 = GE_DDGIFetchPosition(mesh, mesh.FirstVertex + i2);
+    vec3 nOS = cross(p1 - p0, p2 - p0);
+    float len = length(nOS);
+    if (len > 1.0e-12)
+    {
+        mat3 normalMat = mat3(inst.normalMatrixCol0.xyz, inst.normalMatrixCol1.xyz, inst.normalMatrixCol2.xyz);
+        vec3 nWS = normalMat * (nOS / len);
+        float nLen = length(nWS);
+        if (nLen > 1.0e-8)
+            outNormalWS = nWS / nLen;
+    }
+    if (dot(outNormalWS, rayDir) > 0.0)
+        outNormalWS = -outNormalWS;
+
+    if (mesh.UV0OffsetBytes != GE_DDGI_NO_UV0)
+    {
+        vec2 uv0 = GE_DDGIFetchUV0(mesh, mesh.FirstVertex + i0);
+        vec2 uv1 = GE_DDGIFetchUV0(mesh, mesh.FirstVertex + i1);
+        vec2 uv2 = GE_DDGIFetchUV0(mesh, mesh.FirstVertex + i2);
+        outUV = uv0 * (1.0 - bary.x - bary.y) + uv1 * bary.x + uv2 * bary.y;
+    }
+}
+
+float GE_GIShadeRand01(inout uint state)
+{
+    state = GE_GICacheMix32A(state + 0x9E3779B9u);
+    return float(state & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
+
+vec3 GE_GIShadeSampleCosineHemisphere(vec3 normalWS, inout uint rng)
+{
+    float u1 = GE_GIShadeRand01(rng);
+    float u2 = GE_GIShadeRand01(rng);
+    float r = sqrt(max(u1, 0.0));
+    float phi = 2.0 * GE_GI_CACHE_PI * u2;
+    vec3 localDir = vec3(r * cos(phi), r * sin(phi), sqrt(max(1.0 - u1, 0.0)));
+
+    vec3 helper = abs(normalWS.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 T = normalize(cross(helper, normalWS));
+    vec3 B = cross(normalWS, T);
+    return normalize(T * localDir.x + B * localDir.y + normalWS * localDir.z);
+}
+
+// Feather width as a fraction of the C1 half-extent, measured inward from its edge.
+const float GE_GI_FINE_CASCADE_FEATHER = 0.15;
+
+float GE_GIShadeFineCascadeWeight(vec3 posWS)
+{
+    vec3 fineCenter = DDGIParamsFine.uGridMinWS.xyz + DDGIParamsFine.uGridSizeWS.xyz * 0.5;
+    vec3 fineHalfExtent = max(DDGIParamsFine.uGridSizeWS.xyz * 0.5, vec3(1.0e-4));
+    vec3 normalizedOffset = abs(posWS - fineCenter) / fineHalfExtent;
+    float edgeDist = max(normalizedOffset.x, max(normalizedOffset.y, normalizedOffset.z));
+    return 1.0 - clamp((edgeDist - (1.0 - GE_GI_FINE_CASCADE_FEATHER)) / GE_GI_FINE_CASCADE_FEATHER,
+                       0.0, 1.0);
+}
+
+vec3 GE_GIShadeSampleProbeCascadeCoarse(vec3 posWS, vec3 normalWS)
+{
+    GE_DDGIGridInfo grid;
+    grid.gridMinWS = DDGIParams.uGridMinWS.xyz;
+    grid.minCell = DDGIParams.uGridMinCell.xyz;
+    grid.gridSizeWS = DDGIParams.uGridSizeWS.xyz;
+    grid.probeCount = DDGIParams.uProbeCount.xyz;
+    grid.probeTotal = DDGIParams.uProbeCount.w;
+    grid.minCellWS = DDGIParams.uParams0.x;
+    grid.normalBiasScale = DDGIParams.uParams0.y;
+    grid.hysteresis = DDGIParams.uParams0.z;
+    grid.intensity = DDGIParams.uParams0.w;
+
+    int depthOctRes = int(DDGIParams.uGridMinWS.w);
+    float chebyshevStrength = DDGIParams.uParams1.y;
+    float classifyStrength = DDGIParams.uParams1.w;
+
+    if (any(lessThan(posWS, grid.gridMinWS)) ||
+        any(greaterThan(posWS, grid.gridMinWS + grid.gridSizeWS)))
+        return vec3(0.0);
+
+    vec3 biasedPos = posWS + GE_DDGISurfaceBias(normalWS, grid.minCellWS, grid.normalBiasScale);
+    vec3 gridSpace = clamp(GE_DDGIWorldToGridSpace(grid, biasedPos), vec3(0.0),
+                           vec3(grid.probeCount - ivec3(1)));
+    ivec3 base = clamp(ivec3(floor(gridSpace)), ivec3(0), max(grid.probeCount - ivec3(2), ivec3(0)));
+    vec3 frac = clamp(gridSpace - vec3(base), vec3(0.0), vec3(1.0));
+
+    vec3 numerator = vec3(0.0);
+    float denom = 0.0;
+    for (int i = 0; i < 8; ++i)
+    {
+        ivec3 offset = ivec3(i & 1, (i >> 1) & 1, (i >> 2) & 1);
+        ivec3 coord = min(base + offset, grid.probeCount - ivec3(1));
+        vec3 trilinear3 = mix(vec3(1.0) - frac, frac, vec3(offset));
+        float trilinear = trilinear3.x * trilinear3.y * trilinear3.z;
+        if (trilinear <= 0.0)
+            continue;
+
+        int probeIdx = GE_DDGIProbeIndex(grid, coord);
+        vec4 state = GE_DDGIProbeStateApply(ge_ddgiProbeState[probeIdx], classifyStrength);
+        if (state.w <= 0.0)
+            continue;
+
+        vec3 probePosWS = GE_DDGIProbePosition(grid, probeIdx) + state.xyz;
+        vec3 toPoint = biasedPos - probePosWS;
+        float distToPoint = length(toPoint);
+        vec3 towardPoint = distToPoint > 1.0e-5 ? (toPoint / distToPoint) : normalWS;
+
+        vec2 depthUV = GE_DDGIDepthTexelUV(grid, probeIdx, towardPoint, depthOctRes);
+        vec2 moments = GE_DDGIBoundedMoments(textureLod(uPrevDepthAtlas, depthUV, 0.0));
+        float weight = GE_DDGIBackfaceWeight(-towardPoint, normalWS, chebyshevStrength) *
+                       GE_DDGIVisibilityWeight(moments, distToPoint, chebyshevStrength,
+                                               grid.minCellWS, depthOctRes);
+        weight *= trilinear * state.w;
+
+        vec2 irrUV = GE_DDGIProbeTexelUV(grid, probeIdx, normalWS);
+        numerator += textureLod(uPrevIrradianceAtlas, irrUV, 0.0).rgb * weight;
+        denom += weight;
+    }
+    if (denom <= 1.0e-4)
+        return vec3(0.0);
+    return numerator / denom;
+}
+
+vec3 GE_GIShadeSampleProbeCascadeFine(vec3 posWS, vec3 normalWS)
+{
+    GE_DDGIGridInfo grid;
+    grid.gridMinWS = DDGIParamsFine.uGridMinWS.xyz;
+    grid.minCell = DDGIParamsFine.uGridMinCell.xyz;
+    grid.gridSizeWS = DDGIParamsFine.uGridSizeWS.xyz;
+    grid.probeCount = DDGIParamsFine.uProbeCount.xyz;
+    grid.probeTotal = DDGIParamsFine.uProbeCount.w;
+    grid.minCellWS = DDGIParamsFine.uParams0.x;
+    grid.normalBiasScale = DDGIParamsFine.uParams0.y;
+    grid.hysteresis = DDGIParamsFine.uParams0.z;
+    grid.intensity = DDGIParamsFine.uParams0.w;
+
+    int depthOctRes = int(DDGIParamsFine.uGridMinWS.w);
+    float chebyshevStrength = DDGIParamsFine.uParams1.y;
+    float classifyStrength = DDGIParamsFine.uParams1.w;
+
+    if (any(lessThan(posWS, grid.gridMinWS)) ||
+        any(greaterThan(posWS, grid.gridMinWS + grid.gridSizeWS)))
+        return vec3(0.0);
+
+    vec3 biasedPos = posWS + GE_DDGISurfaceBias(normalWS, grid.minCellWS, grid.normalBiasScale);
+    vec3 gridSpace = clamp(GE_DDGIWorldToGridSpace(grid, biasedPos), vec3(0.0),
+                           vec3(grid.probeCount - ivec3(1)));
+    ivec3 base = clamp(ivec3(floor(gridSpace)), ivec3(0), max(grid.probeCount - ivec3(2), ivec3(0)));
+    vec3 frac = clamp(gridSpace - vec3(base), vec3(0.0), vec3(1.0));
+
+    vec3 numerator = vec3(0.0);
+    float denom = 0.0;
+    for (int i = 0; i < 8; ++i)
+    {
+        ivec3 offset = ivec3(i & 1, (i >> 1) & 1, (i >> 2) & 1);
+        ivec3 coord = min(base + offset, grid.probeCount - ivec3(1));
+        vec3 trilinear3 = mix(vec3(1.0) - frac, frac, vec3(offset));
+        float trilinear = trilinear3.x * trilinear3.y * trilinear3.z;
+        if (trilinear <= 0.0)
+            continue;
+
+        int probeIdx = GE_DDGIProbeIndex(grid, coord);
+        vec4 state = GE_DDGIProbeStateApply(ge_ddgiProbeStateFine[probeIdx], classifyStrength);
+        if (state.w <= 0.0)
+            continue;
+
+        vec3 probePosWS = GE_DDGIProbePosition(grid, probeIdx) + state.xyz;
+        vec3 toPoint = biasedPos - probePosWS;
+        float distToPoint = length(toPoint);
+        vec3 towardPoint = distToPoint > 1.0e-5 ? (toPoint / distToPoint) : normalWS;
+
+        vec2 depthUV = GE_DDGIDepthTexelUV(grid, probeIdx, towardPoint, depthOctRes);
+        vec2 moments = GE_DDGIBoundedMoments(textureLod(uPrevDepthAtlasFine, depthUV, 0.0));
+        float weight = GE_DDGIBackfaceWeight(-towardPoint, normalWS, chebyshevStrength) *
+                       GE_DDGIVisibilityWeight(moments, distToPoint, chebyshevStrength,
+                                               grid.minCellWS, depthOctRes);
+        weight *= trilinear * state.w;
+
+        vec2 irrUV = GE_DDGIProbeTexelUV(grid, probeIdx, normalWS);
+        numerator += textureLod(uPrevIrradianceAtlasFine, irrUV, 0.0).rgb * weight;
+        denom += weight;
+    }
+    if (denom <= 1.0e-4)
+        return vec3(0.0);
+    return numerator / denom;
+}
+
+// Samples the probe irradiance term P at posWS using the volume's ChebyshevStrength and C1/C0 blend.
+vec3 GE_GIShadeSampleProbeTermP(vec3 posWS, vec3 normalWS)
+{
+    if ((GICacheParams.uStateFlags.y & GE_GI_STATE_USE_PROBE_TERM) == 0u || DDGIParams.uProbeCount.w <= 0)
+        return vec3(0.0);
+
+    if (DDGIParamsFine.uProbeCount.w > 0)
+    {
+        float fineW = GE_GIShadeFineCascadeWeight(posWS);
+        if (fineW >= 1.0)
+            return GE_GIShadeSampleProbeCascadeFine(posWS, normalWS);
+        if (fineW > 0.0)
+            return mix(GE_GIShadeSampleProbeCascadeCoarse(posWS, normalWS),
+                       GE_GIShadeSampleProbeCascadeFine(posWS, normalWS), fineW);
+    }
+    return GE_GIShadeSampleProbeCascadeCoarse(posWS, normalWS);
+}
+
+float GE_GIShadeTraceSunVisibility(vec3 origin, vec3 toSun, uint lastResetStamp, bool hasMovers,
+                                   bool hasFoliage, inout bool ioHitMover, inout bool ioCrossedBox)
+{
+    rayQueryEXT solidRq;
+    rayQueryInitializeEXT(solidRq, uTlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                          GE_GI_RAY_MASK_SOLID, origin, 0.002, toSun, GE_DDGI_T_MAX);
+    while (rayQueryProceedEXT(solidRq)) { }
+
+    if (rayQueryGetIntersectionTypeEXT(solidRq, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+    {
+        float hitT = rayQueryGetIntersectionTEXT(solidRq, true);
+        if (GE_GICacheSegmentCrossesNewerBox(origin, origin + toSun * hitT, lastResetStamp))
+            ioCrossedBox = true;
+
+        if (hasMovers)
+        {
+            rayQueryEXT moverRq;
+            rayQueryInitializeEXT(moverRq, uTlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                                  GE_GI_RAY_MASK_MOVERS, origin, 0.002, toSun, hitT + 0.004);
+            while (rayQueryProceedEXT(moverRq)) { }
+            if (rayQueryGetIntersectionTypeEXT(moverRq, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+                ioHitMover = true;
+        }
+        return 0.0;
+    }
+
+    if (GE_GICacheSegmentCrossesNewerBox(origin, origin + toSun * 256.0, lastResetStamp))
+        ioCrossedBox = true;
+
+    if (!hasFoliage)
+        return 1.0;
+
+    // Accumulate exact product (1 - coverage) across up to 8 foliage layers along the sun ray.
+    float transmittance = 1.0;
+    float tCur = 0.002;
+    for (uint layer = 0u; layer < 8u; ++layer)
+    {
+        rayQueryEXT folRq;
+        rayQueryInitializeEXT(folRq, uTlas, gl_RayFlagsOpaqueEXT, GE_GI_TRACE_MASK_FOLIAGE,
+                              origin, tCur, toSun, GE_DDGI_T_MAX);
+        while (rayQueryProceedEXT(folRq)) { }
+        if (rayQueryGetIntersectionTypeEXT(folRq, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+            break;
+
+        float hitT = rayQueryGetIntersectionTEXT(folRq, true);
+        int instIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(folRq, true);
+        float coverage = 0.5;
+        if (instIdx >= 0 && uint(instIdx) < GICacheParams.uMisc.w)
+        {
+            uint matIdx = ge_ddgiInstances[instIdx].materialIndex;
+            GE_DDGIMaterialMapRecord maps = ge_ddgiMapTable[GE_MATERIAL_ROW_INDEX(ge_ddgiMapTable, matIdx)];
+            if (maps.Layers.x >= 0.0)
+            {
+                float meanAlpha = textureLod(ge_ddgiMapAtlas, vec3(0.5, 0.5, maps.Layers.x), 6.0).a;
+                if (meanAlpha > 0.001 && meanAlpha < 0.999)
+                    coverage = meanAlpha;
+                else if (maps.Layers.w > 0.001 && maps.Layers.w < 0.999)
+                    coverage = clamp(1.0 - maps.Layers.w, 0.05, 0.95);
+            }
+            else if (maps.Layers.w > 0.001 && maps.Layers.w < 0.999)
+            {
+                coverage = clamp(1.0 - maps.Layers.w, 0.05, 0.95);
+            }
+        }
+        transmittance *= max(1.0 - coverage, 0.0);
+        if (transmittance <= 1.0e-3)
+            return 0.0;
+        tCur = hitT + max(0.002, hitT * 1.0e-4);
+        if (tCur >= GE_DDGI_T_MAX)
+            break;
+    }
+    return transmittance;
+}
+
+// Fallback omits local lights; returns emission + directSun + shaped hitP.
+vec3 GE_GIShadeFallbackSurfaceRadiance(vec3 hitPos, vec3 hitNormal, vec3 hitAlbedo, vec3 hitEmission,
+                                       float traceBias, uint lastResetStamp, bool hasMovers,
+                                       bool hasFoliage, inout bool ioHitMover, inout bool ioCrossedBox)
+{
+    vec3 directSun = vec3(0.0);
+    vec3 toSun = GE_GICacheSafeNormalize(-GICacheParams.uSunDirWS.xyz, vec3(0.0, 1.0, 0.0));
+    float ndotlSun = dot(hitNormal, toSun);
+    if (ndotlSun > 0.0 && any(greaterThan(GICacheParams.uSunRadiance.rgb, vec3(0.0))))
+    {
+        float sunVis = GE_GIShadeTraceSunVisibility(hitPos + hitNormal * traceBias, toSun, lastResetStamp,
+                                                    hasMovers, hasFoliage, ioHitMover, ioCrossedBox);
+        vec3 safeSunRad = GE_GICacheIsNonFiniteVec3(GICacheParams.uSunRadiance.rgb)
+                              ? vec3(0.0)
+                              : max(GICacheParams.uSunRadiance.rgb, vec3(0.0));
+        directSun = hitAlbedo * (sunVis * safeSunRad * (ndotlSun / GE_GI_CACHE_PI));
+    }
+    vec3 hitP = GE_GIShadeSampleProbeTermP(hitPos, hitNormal);
+    vec3 bounceRad = GE_DDGIShapeBounce(hitAlbedo, GICacheParams.uShadeParams.w, hitP,
+                                        GICacheParams.uShadeParams.z);
+    return hitEmission + directSun + bounceRad;
+}
+
+vec3 GE_GIShadeEvaluateLightCandidate(uint lightIdx, vec3 posWS, vec3 normalWS, out float outDist,
+                                      out vec3 outToLight, out uint outType, out float outProxyRadius)
+{
+    outDist = GE_DDGI_T_MAX;
+    outToLight = vec3(0.0, 1.0, 0.0);
+    outType = 0u;
+    outProxyRadius = 0.0;
+
+    GE_DDGILightPacked lp = ge_ddgiLights[lightIdx];
+    if (lp.meta.w == 0u || lp.meta.x == 0u)
+        return vec3(0.0);
+
+    outType = lp.meta.x;
+    outProxyRadius = lp.areaParams.y;
+    vec3 delta = lp.posRange.xyz - posWS;
+    float dist = length(delta);
+    if (dist < 1.0e-5 || dist > lp.posRange.w)
+        return vec3(0.0);
+
+    vec3 toLight = delta / dist;
+    float ndotl = dot(normalWS, toLight);
+    if (ndotl <= 0.0)
+        return vec3(0.0);
+
+    if (outType == 2u)
+    {
+        float dirLenSq = dot(lp.dirIntensity.xyz, lp.dirIntensity.xyz);
+        if (dirLenSq < 1.0e-12)
+            return vec3(0.0);
+        float cosAngle = dot(lp.dirIntensity.xyz * inversesqrt(dirLenSq), -toLight);
+        if (!(cosAngle >= lp.spotParams.x))
+            return vec3(0.0);
+    }
+
+    float meanIntensity = lp.dirIntensity.w;
+    if (lightIdx < GILightGridParams.uLightCounts.y)
+    {
+        GE_GILightTemporal temporal = ge_giLightTemporal[lightIdx];
+        if (outType == 3u)
+            meanIntensity = temporal.CurrentIntensity > 1.0e-6
+                                ? (temporal.MeanIntensity / temporal.CurrentIntensity)
+                                : 0.0;
+        else
+            meanIntensity = temporal.MeanIntensity;
+    }
+    if (meanIntensity <= 0.0)
+        return vec3(0.0);
+
+    float atten = GE_DDGILocalLightAttenuation(dist, lp.posRange.w, lp.areaParams.z, lp.areaUp.w);
+    outDist = dist;
+    outToLight = toLight;
+    // Returns arriving irradiance in E/PI units so diffuse * lightMean matches NEE outgoing radiance.
+    return (lp.colorAreaWidth.rgb * meanIntensity * atten * ndotl) / GE_GI_CACHE_PI;
+}
+
+bool GE_GIShadeTraceLightShadow(vec3 origin, vec3 toLight, float dist, uint lightType, float proxyRadius,
+                                float traceBias, uint lastResetStamp, bool hasMovers,
+                                inout bool ioHitMover, inout bool ioCrossedBox)
+{
+    float shadowT = (lightType == 3u) ? max(dist - proxyRadius - traceBias * 2.0, GE_DDGI_RAY_EPS)
+                                      : max(dist - traceBias * 2.0, GE_DDGI_RAY_EPS);
+    uint shadowMask = (lightType == 3u) ? GE_GI_RAY_MASK_OPAQUE_SHADOW : 0xFFu;
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, uTlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                          shadowMask, origin, GE_DDGI_RAY_EPS, toLight, shadowT);
+    while (rayQueryProceedEXT(rq)) { }
+
+    if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+    {
+        float hitT = rayQueryGetIntersectionTEXT(rq, true);
+        if (GE_GICacheSegmentCrossesNewerBox(origin, origin + toLight * hitT, lastResetStamp))
+            ioCrossedBox = true;
+        if (hasMovers)
+        {
+            rayQueryEXT moverRq;
+            rayQueryInitializeEXT(moverRq, uTlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                                  GE_GI_RAY_MASK_MOVERS, origin, GE_DDGI_RAY_EPS, toLight, hitT + 0.004);
+            while (rayQueryProceedEXT(moverRq)) { }
+            if (rayQueryGetIntersectionTypeEXT(moverRq, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+                ioHitMover = true;
+        }
+        return false;
+    }
+    if (GE_GICacheSegmentCrossesNewerBox(origin, origin + toLight * shadowT, lastResetStamp))
+        ioCrossedBox = true;
+    return true;
+}
+
+void main()
+{
+    uint workIdx = gl_GlobalInvocationID.x;
+    uint shadeBudget = GICacheParams.uBudgets.y;
+    if (workIdx >= shadeBudget)
+        return;
+    ge_giCacheShadeStaging[workIdx].Slot = GE_GI_CACHE_INVALID_SLOT;
+
+    uint cBase = (GICacheParams.uStateFlags.w & 1u) * GE_GI_COUNTER_SLOT_STRIDE;
+    uint n0 = min(ge_giCacheWorklists[cBase + GE_GI_CNT_P0], GICacheParams.uWorklistCaps.x);
+    uint p1Limit = min(GICacheParams.uWorklistCaps.y, max(shadeBudget / 4u, 1u));
+    uint n1 = min(ge_giCacheWorklists[cBase + GE_GI_CNT_P1], p1Limit);
+    uint n2 = min(ge_giCacheWorklists[cBase + GE_GI_CNT_P2], GICacheParams.uWorklistCaps.z);
+    uint n3 = min(ge_giCacheWorklists[cBase + GE_GI_CNT_P3], GICacheParams.uWorklistCaps.w);
+    uint totalQueued = min(n0 + n1 + n2 + n3, shadeBudget);
+    if (workIdx >= totalQueued)
+        return;
+
+    uint slot = GE_GI_CACHE_INVALID_SLOT;
+    bool isPriorityCell = false;
+    if (workIdx < n0)
+    {
+        slot = ge_giCacheWorklists[GICacheParams.uWorklistOffsets.x + workIdx];
+        isPriorityCell = true;
+    }
+    else if (workIdx < n0 + n1)
+    {
+        slot = ge_giCacheWorklists[GICacheParams.uWorklistOffsets.y + (workIdx - n0)];
+        isPriorityCell = true;
+    }
+    else if (workIdx < n0 + n1 + n2)
+    {
+        slot = ge_giCacheWorklists[GICacheParams.uWorklistOffsets.z + (workIdx - n0 - n1)];
+    }
+    else
+    {
+        slot = ge_giCacheWorklists[GICacheParams.uWorklistOffsets.w + (workIdx - n0 - n1 - n2)];
+    }
+
+    uint capacity = GICacheParams.uConfig.x;
+    if (slot >= capacity)
+        return;
+    uint check = ge_giCacheCheck[slot];
+    if (check == GE_GI_CACHE_EMPTY || check == GE_GI_CACHE_TOMBSTONE)
+        return;
+
+    bool sunMode = (GICacheParams.uStateFlags.y & GE_GI_STATE_SUN_MODE_ACTIVE) != 0u;
+    bool hasMovers = (GICacheParams.uStateFlags.y & GE_GI_STATE_HAS_MOVERS) != 0u;
+    bool hasFoliage = (GICacheParams.uStateFlags.y & GE_GI_STATE_HAS_FOLIAGE) != 0u;
+
+    // Sun Mode: 1/3 full updates + 2/3 sun-only updates (same total ray budget as still mode).
+    // Priority cells (pending reset or mover/moving-light flag) keep a full update.
+    uint fullQuota = totalQueued / 3u;
+    bool isFullUpdate = (!sunMode) || isPriorityCell || (workIdx < fullQuota);
+
+    if (isFullUpdate)
+    {
+        atomicAdd(ge_giCacheWorklists[cBase + GE_GI_CNT_FULL_UPDATES], 1u);
+        atomicAdd(ge_giCacheWorklists[cBase + GE_GI_CNT_RAYS_TRACED], 4u);
+    }
+    else
+    {
+        atomicAdd(ge_giCacheWorklists[cBase + GE_GI_CNT_SUN_ONLY_UPDATES], 1u);
+        atomicAdd(ge_giCacheWorklists[cBase + GE_GI_CNT_RAYS_TRACED], 1u);
+    }
+
+    ivec3 secOff;
+    vec3 locInSec;
+    vec3 surfacePosRelAnchor;
+    GE_GICacheUnpackPosition(slot, capacity, secOff, locInSec, surfacePosRelAnchor);
+
+    vec3 normalWS;
+    uint bodyId;
+    GE_GICacheUnpackNormalBody(ge_giCachePayload[3u * capacity + slot], normalWS, bodyId);
+
+    uint plane4 = ge_giCachePayload[4u * capacity + slot];
+    vec3 diffuse;
+    uint level, flags4;
+    GE_GICacheUnpackDiffuseLevelFlags(plane4, diffuse, level, flags4);
+
+    float oldSunVis;
+    uint bounceN, gen8, lightN, ctrlFlags;
+    GE_GICacheUnpackPlane6(ge_giCachePayload[6u * capacity + slot], oldSunVis, bounceN, gen8, lightN, ctrlFlags);
+
+    vec3 lightMean = GE_UnpackRGB9E5(ge_giCachePayload[7u * capacity + slot]);
+    vec3 bounceResidual;
+    uint lastResetStamp;
+    GE_GICacheUnpackBounceResidual(ge_giCachePayload[8u * capacity + slot],
+                                   ge_giCachePayload[9u * capacity + slot], bounceResidual, lastResetStamp);
+    vec3 oldProbeTermP = GE_UnpackRGB9E5(ge_giCachePayload[10u * capacity + slot]);
+    uint plane11 = ge_giCachePayload[11u * capacity + slot];
+
+    float traceBias = max(GICacheParams.uShadeParams.x, 0.002);
+    vec3 rayOrigin = surfacePosRelAnchor + normalWS * traceBias;
+    uint frameStamp16 = GICacheParams.uMisc.x & 0xFFFFu;
+
+    bool hitMover = false;
+    bool rayCrossedBox = false;
+    bool pendingLightReset = (ctrlFlags & GE_GI_P6_PENDING_LIGHT_RESET) != 0u;
+    bool pendingBounceReset = (ctrlFlags & GE_GI_P6_PENDING_BOUNCE_RESET) != 0u;
+
+    // 1. Sun ray (runs on BOTH full and sun-only updates).
+    float newSunVis = 0.0;
+    vec3 toSun = GE_GICacheSafeNormalize(-GICacheParams.uSunDirWS.xyz, vec3(0.0, 1.0, 0.0));
+    if (dot(normalWS, toSun) > 0.0 && any(greaterThan(GICacheParams.uSunRadiance.rgb, vec3(0.0))))
+    {
+        newSunVis = GE_GIShadeTraceSunVisibility(rayOrigin, toSun, lastResetStamp, hasMovers, hasFoliage,
+                                                 hitMover, rayCrossedBox);
+    }
+
+    // 2. Probe term P (runs on BOTH full and sun-only updates; uses DDGIParams.uParams1.y).
+    vec3 newProbeTermP = GE_GIShadeSampleProbeTermP(surfacePosRelAnchor, normalWS);
+
+    bool cellHasMovingLight = false;
+    bool didReset = false;
+    uint writeMask = GE_GI_SHADE_WRITE_SUN_AND_P;
+    uint outPlane7 = 0u;
+    uint outPlane8 = 0u;
+    uint outPlane9 = 0u;
+
+    if (isFullUpdate)
+    {
+        uint rng = GE_GICacheMix32A(slot ^ (GICacheParams.uConfig.z * 0x9E3779B9u));
+
+        // 3. Direct lighting: extra directional lights (up to 4 total in uDirectionalIndices, skipping
+        //    the primary sun handled by sunVis) plus light-grid reservoir sampling using MeanIntensity.
+        vec3 lightSample = vec3(0.0);
+        uint lightCount = GICacheParams.uMisc.z;
+        if (GILightGridParams.uGridConfig.w != 0u && lightCount > 0u)
+        {
+            uint primarySunIdx = uint(GICacheParams.uOriginSector.w);
+            uint dirCount = min(GILightGridParams.uLightCounts.w, 4u);
+            for (uint d = 0u; d < dirCount; ++d)
+            {
+                uint dirIdx = GILightGridParams.uDirectionalIndices[d];
+                if (dirIdx >= lightCount || dirIdx == primarySunIdx)
+                    continue;
+                GE_DDGILightPacked lp = ge_ddgiLights[dirIdx];
+                if (lp.meta.w == 0u || lp.meta.x != 0u)
+                    continue;
+                float dirLenSq = dot(lp.dirIntensity.xyz, lp.dirIntensity.xyz);
+                if (dirLenSq < 1.0e-12)
+                    continue;
+                vec3 toDirLight = -lp.dirIntensity.xyz * inversesqrt(dirLenSq);
+                float ndotl = dot(normalWS, toDirLight);
+                if (ndotl <= 0.0)
+                    continue;
+                float dirIntensity = lp.dirIntensity.w;
+                if (dirIdx < GILightGridParams.uLightCounts.y)
+                {
+                    GE_GILightTemporal temporal = ge_giLightTemporal[dirIdx];
+                    dirIntensity = temporal.MeanIntensity;
+                    if ((temporal.Flags & GE_GI_LIGHT_FLAG_STEPPED) != 0u)
+                        pendingLightReset = true;
+                }
+                if (dirIntensity <= 0.0)
+                    continue;
+                vec3 dirRad = max(lp.colorAreaWidth.rgb * dirIntensity, vec3(0.0));
+                if (dot(dirRad, vec3(1.0)) <= 0.0)
+                    continue;
+                float dirVis = GE_GIShadeTraceSunVisibility(rayOrigin, toDirLight, lastResetStamp,
+                                                            hasMovers, hasFoliage, hitMover, rayCrossedBox);
+                lightSample += (dirVis * dirRad * ndotl) / GE_GI_CACHE_PI;
+            }
+
+            uint lgCascade, lgCellFlat;
+            if (GE_GILightGridLocateCell(surfacePosRelAnchor, lgCascade, lgCellFlat))
+            {
+                uint lgMetaX = ge_giCellMeta[lgCellFlat].x;
+                cellHasMovingLight = (lgMetaX & GE_GI_CELL_FLAG_MOVING) != 0u;
+                if ((lgMetaX & GE_GI_CELL_FLAG_RESET_THIS_FRAME) != 0u)
+                    pendingLightReset = true;
+
+                uint maxPerCell = min(GILightGridParams.uGridConfig.y, 64u);
+                uint cellLightCount = min(lgMetaX & GE_GI_CELL_COUNT_MASK, maxPerCell);
+                uint cellBase = lgCellFlat * maxPerCell;
+
+                if (cellLightCount <= 2u)
+                {
+                    for (uint k = 0u; k < cellLightCount; ++k)
+                    {
+                        uint lIdx = ge_giCellIndices[cellBase + k];
+                        if (lIdx >= lightCount)
+                            continue;
+                        float dist, proxyRadius;
+                        vec3 toLight;
+                        uint lType;
+                        vec3 contrib = GE_GIShadeEvaluateLightCandidate(lIdx, surfacePosRelAnchor, normalWS, dist,
+                                                                        toLight, lType, proxyRadius);
+                        if (dot(contrib, vec3(1.0)) <= 0.0)
+                            continue;
+                        if (GE_GIShadeTraceLightShadow(rayOrigin, toLight, dist, lType, proxyRadius,
+                                                       traceBias, lastResetStamp, hasMovers,
+                                                       hitMover, rayCrossedBox))
+                        {
+                            lightSample += contrib;
+                        }
+                    }
+                }
+                else
+                {
+                    // Two independent weighted reservoirs over all lights in this cell.
+                    uint chosenIdx[2] = uint[2](0xFFFFFFFFu, 0xFFFFFFFFu);
+                    float chosenW[2] = float[2](0.0, 0.0);
+                    vec3 chosenContrib[2] = vec3[2](vec3(0.0), vec3(0.0));
+                    float chosenDist[2] = float[2](0.0, 0.0);
+                    vec3 chosenDir[2] = vec3[2](vec3(0.0), vec3(0.0));
+                    uint chosenType[2] = uint[2](0u, 0u);
+                    float chosenRadius[2] = float[2](0.0, 0.0);
+                    float sumW = 0.0;
+
+                    for (uint k = 0u; k < cellLightCount; ++k)
+                    {
+                        uint lIdx = ge_giCellIndices[cellBase + k];
+                        if (lIdx >= lightCount)
+                            continue;
+                        float dist, proxyRadius;
+                        vec3 toLight;
+                        uint lType;
+                        vec3 contrib = GE_GIShadeEvaluateLightCandidate(lIdx, surfacePosRelAnchor, normalWS, dist,
+                                                                        toLight, lType, proxyRadius);
+                        float w = dot(contrib, vec3(0.2126, 0.7152, 0.0722));
+                        if (w <= 0.0)
+                            continue;
+                        sumW += w;
+                        for (uint s = 0u; s < 2u; ++s)
+                        {
+                            if (GE_GIShadeRand01(rng) * sumW < w)
+                            {
+                                chosenIdx[s] = lIdx;
+                                chosenW[s] = w;
+                                chosenContrib[s] = contrib;
+                                chosenDist[s] = dist;
+                                chosenDir[s] = toLight;
+                                chosenType[s] = lType;
+                                chosenRadius[s] = proxyRadius;
+                            }
+                        }
+                    }
+
+                    for (uint s = 0u; s < 2u; ++s)
+                    {
+                        if (chosenIdx[s] == 0xFFFFFFFFu || chosenW[s] <= 0.0)
+                            continue;
+                        if (GE_GIShadeTraceLightShadow(rayOrigin, chosenDir[s], chosenDist[s], chosenType[s],
+                                                       chosenRadius[s], traceBias, lastResetStamp, hasMovers,
+                                                       hitMover, rayCrossedBox))
+                        {
+                            lightSample += chosenContrib[s] * (sumW / (2.0 * chosenW[s]));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Bounce ray (cosine-weighted hemisphere; short-ray corner rule -> finest level).
+        vec3 bounceDir = GE_GIShadeSampleCosineHemisphere(normalWS, rng);
+        bool hasBounceSample = false;
+        vec3 bounceSample = vec3(0.0);
+
+        rayQueryEXT bRq;
+        rayQueryInitializeEXT(bRq, uTlas, gl_RayFlagsOpaqueEXT, GE_GI_RAY_MASK_GATHER,
+                              rayOrigin, GE_DDGI_RAY_EPS, bounceDir, GE_DDGI_T_MAX);
+        while (rayQueryProceedEXT(bRq)) { }
+
+        if (rayQueryGetIntersectionTypeEXT(bRq, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+        {
+            if (GE_GICacheSegmentCrossesNewerBox(rayOrigin, rayOrigin + bounceDir * 256.0, lastResetStamp))
+                rayCrossedBox = true;
+            bounceSample = texture(ge_ddgiSkyIrradiance, bounceDir).rgb * max(GICacheParams.uShadeParams.y, 0.0);
+            hasBounceSample = true;
+        }
+        else
+        {
+            float hitT = rayQueryGetIntersectionTEXT(bRq, true);
+            vec3 hitPos = rayOrigin + bounceDir * hitT;
+            if (GE_GICacheSegmentCrossesNewerBox(rayOrigin, hitPos, lastResetStamp))
+                rayCrossedBox = true;
+
+            int hitInstIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(bRq, true);
+            uint hitPrimIdx = uint(rayQueryGetIntersectionPrimitiveIndexEXT(bRq, true));
+            vec2 hitBary = rayQueryGetIntersectionBarycentricsEXT(bRq, true);
+            bool hitFrontFace = rayQueryGetIntersectionFrontFaceEXT(bRq, true);
+            bool hitIsTerrain = (hitInstIdx >= 0) && GE_GIIsTerrainCustomIndex(uint(hitInstIdx));
+
+            if (hitIsTerrain)
+            {
+                if (!hitFrontFace)
+                {
+                    bounceSample = vec3(0.0);
+                    hasBounceSample = true;
+                }
+                else
+                {
+                    const vec3 kNeutralTerrainAlbedo = vec3(0.35);
+                    bounceSample = GE_GIShadeFallbackSurfaceRadiance(
+                        hitPos, vec3(0.0, 1.0, 0.0), kNeutralTerrainAlbedo, vec3(0.0), traceBias,
+                        lastResetStamp, hasMovers, hasFoliage, hitMover, rayCrossedBox);
+                    hasBounceSample = true;
+                }
+            }
+            else
+            {
+                bool hitIsMover = false;
+                if ((GICacheParams.uStateFlags.y & GE_GI_STATE_HAS_NONSTATIC_MASK) != 0u)
+                {
+                    if (hitInstIdx >= 0 && uint(hitInstIdx) < GICacheParams.uMisc.w)
+                    {
+                        hitIsMover = GE_GICacheIsNonStaticInstance(uint(hitInstIdx)) ||
+                                     (ge_ddgiInstances[hitInstIdx].skinPaletteOffset != 0u);
+                        if (hitIsMover)
+                            hitMover = true;
+                    }
+                }
+                else if (hasMovers)
+                {
+                    float moverEps = max(0.002, hitT * 1.0e-4);
+                    rayQueryEXT moverCheckRq;
+                    rayQueryInitializeEXT(moverCheckRq, uTlas,
+                                          gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                                          GE_GI_RAY_MASK_MOVERS, rayOrigin, max(hitT - moverEps, GE_DDGI_RAY_EPS),
+                                          bounceDir, hitT + moverEps);
+                    while (rayQueryProceedEXT(moverCheckRq)) { }
+                    if (rayQueryGetIntersectionTypeEXT(moverCheckRq, true) !=
+                        gl_RayQueryCommittedIntersectionNoneEXT)
+                    {
+                        hitIsMover = true;
+                        hitMover = true;
+                    }
+                }
+
+                bool hitDoubleSided = (hitInstIdx >= 0 && uint(hitInstIdx) < GICacheParams.uMisc.w) &&
+                                      ((ge_ddgiInstances[hitInstIdx].flags & GE_GI_INSTANCE_FLAG_DOUBLE_SIDED) != 0u);
+                if (!hitFrontFace && !hitDoubleSided)
+                {
+                    bounceSample = vec3(0.0);
+                    hasBounceSample = true;
+                }
+                else
+                {
+                    vec3 hitNormal;
+                    vec2 hitUV;
+                    uint hitMatIdx, hitBodyId;
+                    bool hitIsEmitter;
+                    GE_GIShadeHitSurface(hitInstIdx, hitPrimIdx, hitBary, bounceDir, hitNormal, hitUV,
+                                         hitMatIdx, hitBodyId, hitIsEmitter);
+
+                    uint targetLevel = GE_GICacheLevelForHit(hitPos, hitT);
+                    if (hitIsMover)
+                    {
+                        vec3 hitDiff, hitEmit;
+                        GE_GIShadeResolveMaterialSurface(hitMatIdx, hitUV, GE_GICacheCellSize(targetLevel),
+                                                         hitIsEmitter, hitDiff, hitEmit);
+                        bounceSample = GE_GIShadeFallbackSurfaceRadiance(
+                            hitPos, hitNormal, hitDiff, hitEmit, traceBias, lastResetStamp, hasMovers,
+                            hasFoliage, hitMover, rayCrossedBox);
+                        hasBounceSample = true;
+                    }
+                    else
+                    {
+                        uint needSubBit, primSlot;
+                        uint hitSlot = GE_GICacheLookupWithSplit(hitPos, hitNormal, targetLevel, hitBodyId,
+                                                                 capacity, needSubBit, primSlot);
+                        if (hitSlot != GE_GI_CACHE_INVALID_SLOT)
+                        {
+                            uint hitP6 = ge_giCachePayload[6u * capacity + hitSlot];
+                            if (GE_GICacheIsUnshaded(hitP6))
+                            {
+                                vec3 hitDiff;
+                                uint hitLvl, hitFlags;
+                                GE_GICacheUnpackDiffuseLevelFlags(ge_giCachePayload[4u * capacity + hitSlot],
+                                                                  hitDiff, hitLvl, hitFlags);
+                                vec3 hitEmit = GE_UnpackRGB9E5(ge_giCachePayload[5u * capacity + hitSlot]);
+                                bounceSample = GE_GIShadeFallbackSurfaceRadiance(
+                                    hitPos, hitNormal, hitDiff, hitEmit, traceBias, lastResetStamp,
+                                    hasMovers, hasFoliage, hitMover, rayCrossedBox);
+                            }
+                            else
+                            {
+                                bounceSample = GE_GICacheEvaluateRadiance(hitSlot, capacity,
+                                                                          GICacheParams.uSunDirWS.xyz,
+                                                                          GICacheParams.uSunRadiance.rgb,
+                                                                          GICacheParams.uShadeParams.w,
+                                                                          GICacheParams.uShadeParams.z);
+                            }
+                            hasBounceSample = true;
+                        }
+                        else if (hitInstIdx >= 0 && uint(hitInstIdx) < GICacheParams.uMisc.w)
+                        {
+                            GE_GICacheEnqueueRequest(hitPos, hitNormal, hitBodyId, targetLevel, needSubBit,
+                                                     uint(hitInstIdx), hitMatIdx, hitUV,
+                                                     GE_GICacheCellSize(targetLevel), hitIsEmitter,
+                                                     false, vec3(0.0), vec3(0.0));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Apply resets triggered by light grid, sun jump, or ray crossing a newer change box.
+        if (pendingLightReset || rayCrossedBox)
+        {
+            lightN = 0u;
+            lightMean = vec3(0.0);
+            didReset = true;
+        }
+        if (pendingBounceReset || rayCrossedBox)
+        {
+            bounceN = 0u;
+            bounceResidual = vec3(0.0);
+            didReset = true;
+        }
+        if (didReset)
+            lastResetStamp = frameStamp16;
+
+        // Update light running mean (cap 2 while seeing moving light, else 8).
+        uint lightCap = cellHasMovingLight ? 2u : 8u;
+        lightN = min(lightN + 1u, lightCap);
+        float alphaL = 1.0 / float(max(lightN, 1u));
+        lightMean = mix(lightMean, lightSample, alphaL);
+
+        // Update unshaped bounce residual running mean: mean(bounceSample - P) in arriving E/PI units,
+        // with prior pseudo-count warmup (kBouncePriorSamples = 8) so bounceN=1 blends smoothly from P.
+        if (hasBounceSample)
+        {
+            const float kBouncePriorSamples = 8.0;
+            float bounceCap = clamp(GICacheParams.uSunRadiance.w, 8.0, 32.0);
+            uint nextBounceN = min(bounceN + 1u, uint(ceil(bounceCap)));
+            float effN = min(float(nextBounceN) + kBouncePriorSamples, bounceCap);
+            float alphaB = 1.0 / max(effN, 1.0);
+            vec3 residualSample = bounceSample - newProbeTermP;
+            bounceResidual = mix(bounceResidual, residualSample, alphaB);
+            bounceN = min(nextBounceN, 255u);
+        }
+
+        // Refresh seesMoverOrMovingLight flag in Plane 4.
+        if (hitMover || cellHasMovingLight)
+            writeMask |= GE_GI_SHADE_WRITE_SET_MOVER;
+        else
+            writeMask |= GE_GI_SHADE_WRITE_CLEAR_MOVER;
+
+        // Clear consumed pending reset flags and stage updated Planes 7..9.
+        ctrlFlags &= ~(GE_GI_P6_PENDING_LIGHT_RESET | GE_GI_P6_PENDING_BOUNCE_RESET);
+        outPlane7 = GE_PackRGB9E5(lightMean);
+        GE_GICachePackBounceResidual(bounceResidual, lastResetStamp, outPlane8, outPlane9);
+        writeMask |= GE_GI_SHADE_WRITE_FULL_PLANES;
+    }
+    else
+    {
+        if (rayCrossedBox)
+            ctrlFlags |= GE_GI_P6_PENDING_LIGHT_RESET | GE_GI_P6_PENDING_BOUNCE_RESET;
+        if (hitMover)
+            writeMask |= GE_GI_SHADE_WRITE_SET_MOVER;
+    }
+
+    // Change stamp: reset always stamps; >25% sunVis or probe-term change stamps only when Sun Mode is OFF.
+    bool stampChange = didReset;
+    if (!sunMode)
+    {
+        if (abs(newSunVis - oldSunVis) > 0.25)
+            stampChange = true;
+        float oldPLuma = dot(oldProbeTermP, vec3(0.2126, 0.7152, 0.0722));
+        float newPLuma = dot(newProbeTermP, vec3(0.2126, 0.7152, 0.0722));
+        if (abs(newPLuma - oldPLuma) > 0.25 * max(oldPLuma, 1.0e-4) && (newPLuma > 1.0e-3 || oldPLuma > 1.0e-3))
+            stampChange = true;
+    }
+    if (stampChange)
+        writeMask |= GE_GI_SHADE_WRITE_CHANGE_STAMP;
+
+    GE_GICacheShadeStaging rec;
+    rec.Slot = slot;
+    rec.WriteMask = writeMask;
+    rec.Plane6 = GE_GICachePackPlane6(newSunVis, bounceN, gen8, lightN, ctrlFlags | GE_GI_P6_PAYLOAD_READY);
+    rec.Plane7 = outPlane7;
+    rec.Plane8 = outPlane8;
+    rec.Plane9 = outPlane9;
+    rec.Plane10 = GE_PackRGB9E5(newProbeTermP);
+    rec.FrameStamp16 = frameStamp16;
+    ge_giCacheShadeStaging[workIdx] = rec;
+}

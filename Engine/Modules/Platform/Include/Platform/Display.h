@@ -60,6 +60,9 @@ void InvalidateMonitors();
 int GetActiveMonitorIndexForWindow(GLFWwindow* window);
 MonitorInfo GetMonitorInfoForWindow(GLFWwindow* window);
 MonitorInfo GetPrimaryMonitorInfo();
+/// The refresh rate in Hz of the monitor with this index in the kept list, 0 when it is not known.
+/// Cheap enough for every frame: it copies no monitor.
+double GetMonitorRefreshRate(int monitorIndex);
 
 // Live + potential EDR headroom multipliers (relative to SDR white) of the display the
 // given window is on (falls back to the main display when the window is off-screen/null).

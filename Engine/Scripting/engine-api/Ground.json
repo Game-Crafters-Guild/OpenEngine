@@ -1,0 +1,105 @@
+{
+  "format": 1,
+  "name": "Ground",
+  "hash": "0x1f216d8fac68d368",
+  "constants": [],
+  "enums": [
+    {
+      "id": "Ground.GroundHeightState",
+      "name": "GroundHeightState",
+      "cpp": "GameEngine::TerrainECS::Script::GroundHeightState",
+      "header": "TerrainECS/GroundScriptApi.h",
+      "line": 21,
+      "doc": "What TryGetHeight knows about the ground at a place.",
+      "underlying": "UInt8",
+      "values": [
+        {
+          "name": "Loading",
+          "value": 0
+        },
+        {
+          "name": "Ready",
+          "value": 1
+        },
+        {
+          "name": "NoGround",
+          "value": 2
+        },
+        {
+          "name": "Failed",
+          "value": 3
+        }
+      ]
+    }
+  ],
+  "events": [],
+  "functions": [
+    {
+      "id": "Ground.TryGetHeight",
+      "name": "TryGetHeight",
+      "cpp": "GameEngine::TerrainECS::Script::TryGetHeight",
+      "header": "TerrainECS/GroundScriptApi.h",
+      "line": 50,
+      "doc": "The exact height of the terrain at a place. It never waits; ask again while State is Loading. True when the height is there. A call that finds no height makes the terrain load it, so a later call has it. It answers for the terrain only, not for a mesh on it.",
+      "thread": "main",
+      "try": true,
+      "context": "ECS::World",
+      "returns": {
+        "kind": "Bool"
+      },
+      "params": [
+        {
+          "name": "place",
+          "kind": "WorldPosition"
+        },
+        {
+          "name": "ground",
+          "kind": "Record",
+          "type": "Ground.GroundHeight",
+          "out": true
+        }
+      ]
+    }
+  ],
+  "handles": [],
+  "records": [
+    {
+      "id": "Ground.GroundHeight",
+      "name": "GroundHeight",
+      "cpp": "GameEngine::TerrainECS::Script::GroundHeight",
+      "header": "TerrainECS/GroundScriptApi.h",
+      "line": 36,
+      "doc": "The ground at a place.",
+      "size": 32,
+      "align": 8,
+      "fields": [
+        {
+          "name": "Point",
+          "doc": "The place, moved onto the ground. Zero while State is not Ready.",
+          "kind": "WorldPosition",
+          "offset": 0,
+          "default": [
+            "0",
+            "0",
+            "0"
+          ]
+        },
+        {
+          "name": "Height",
+          "doc": "On a flat terrain, the Y of Point. On a planet, the height above the planet's radius.",
+          "kind": "Float",
+          "offset": 24,
+          "default": "0"
+        },
+        {
+          "name": "State",
+          "doc": "Whether the height is there, and if not, whether to ask again.",
+          "kind": "Enum",
+          "type": "Ground.GroundHeightState",
+          "offset": 28,
+          "default": "Loading"
+        }
+      ]
+    }
+  ]
+}

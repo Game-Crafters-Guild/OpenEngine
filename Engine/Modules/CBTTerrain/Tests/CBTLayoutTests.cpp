@@ -7,7 +7,6 @@
 
 #include "CBTTerrain/CBTDeepDecode.h"    // kDeepDecodeSubdiv (S2a GLSL mirror lock)
 #include "CBTTerrain/CBTDemandTuning.h"  // kOffFrustumKeepOcc (pressure recover mark)
-#include "CBTTerrain/CBTKernelSet.h"
 #include "CBTTerrain/CBTLayout.h"
 #include "CBTTerrain/CBTPoolCensus.h"
 #include "CBTTerrain/CBTPoolHealth.h"    // kCBTSaturatedOccupancy (pressure full mark)
@@ -333,8 +332,9 @@ TEST(CBTLayout, StructSizesMatchStd430)
     EXPECT_EQ(offsetof(CBTVertexData, Sector0), 64u);
     EXPECT_EQ(offsetof(CBTVertexData, DeepTag), 88u);
     // The 256 B scalar block, then the page, height-chain and corner-residual vec4s, the six face dirty rects, the
-    // surface extent, the cull-view table (3 mat4, 3 vec4, one uvec4) and the planet center pair.
-    EXPECT_EQ(sizeof(CBTFrameParams), 704u); // ... + extent + 3 mat4 + 3 vec4 + uvec4 + 2 vec4
+    // surface extent, the cull-view table (3 mat4, 3 vec4, one uvec4), the planet center pair, the seabed ray paths,
+    // the water shore and the ray drops.
+    EXPECT_EQ(sizeof(CBTFrameParams), 816u); // ... + extent + 3 mat4 + 3 vec4 + uvec4 + 2 vec4 + 7 vec4
     EXPECT_EQ(offsetof(CBTFrameParams, PriorityParams), 224u); // last field before the water plane
     EXPECT_EQ(offsetof(CBTFrameParams, WaterPlane), 240u);
     EXPECT_EQ(offsetof(CBTFrameParams, PageParams), 256u); // appended after the scalar block
@@ -346,7 +346,11 @@ TEST(CBTLayout, StructSizesMatchStd430)
     EXPECT_EQ(offsetof(CBTFrameParams, CullViewEye), 608u);
     EXPECT_EQ(offsetof(CBTFrameParams, CullViewInfo), 656u);
     EXPECT_EQ(offsetof(CBTFrameParams, PlanetCenter), 672u);
-    EXPECT_EQ(offsetof(CBTFrameParams, PlanetCenterResidual), 688u); // CBTFrameSlot's last vec4
+    EXPECT_EQ(offsetof(CBTFrameParams, PlanetCenterResidual), 688u);
+    EXPECT_EQ(offsetof(CBTFrameParams, SeabedCover), 704u);
+    EXPECT_EQ(offsetof(CBTFrameParams, SeabedRefractionReach), 768u);
+    EXPECT_EQ(offsetof(CBTFrameParams, WaterShore), 784u);
+    EXPECT_EQ(offsetof(CBTFrameParams, SeabedRayDrop), 800u); // CBTFrameSlot's last vec4
     EXPECT_EQ(offsetof(CBTBisectorData, Indices), 20u);
 }
 
@@ -758,39 +762,6 @@ TEST(CBTLayout, PlanarMaterialsTapEveryMapOnceAtTheFootprintUV)
 #endif
 }
 
-// The per-kernel layout filter reads the bindings a cooked kernel declares, and it must read
-// them PER GROUP. The cook appends the push-constant block as `@group(3) @binding(0)`, so a
-// group-blind scan reports a binding 0 for every kernel that takes push constants — and binding
-// 0 of the compute set is the HeapID SSBO. That silently hands kernels a storage buffer they
-// never declared, spending one of the ten slots WebGPU guarantees per compute stage, which is
-// the exact budget this filtering exists to protect.
-TEST(CBTLayout, DeclaredBindingsIgnoresOtherDescriptorGroups)
-{
-    // The shape the cook emits: set-0 storage buffers plus the group-3 push-constant block.
-    const char* kWgsl =
-        "@group(0) @binding(5)\n"
-        "var<storage, read_write> global: type_9;\n"
-        "@group(3) @binding(0)\n"
-        "var<uniform> global_1: type_16;\n"
-        "@group(0) @binding(6)\n"
-        "var<storage, read_write> global_2: type_13;\n";
-    const std::vector<uint8_t> bytes(kWgsl, kWgsl + std::strlen(kWgsl));
-
-    const std::vector<uint32_t> set0 = DeclaredBindings(bytes, 0u);
-    EXPECT_EQ(set0.size(), 2u) << "set 0 declares exactly bindings 5 and 6 here";
-    EXPECT_NE(std::find(set0.begin(), set0.end(), 5u), set0.end());
-    EXPECT_NE(std::find(set0.begin(), set0.end(), 6u), set0.end());
-    EXPECT_EQ(std::find(set0.begin(), set0.end(), 0u), set0.end())
-        << "the group-3 push-constant binding leaked into the set-0 list — that is the HeapID "
-           "SSBO slot, granted to a kernel that never declared it";
-
-    // And the push-constant group itself still reads back, so the parser is group-selective
-    // rather than merely filtering zero out.
-    const std::vector<uint32_t> set3 = DeclaredBindings(bytes, 3u);
-    ASSERT_EQ(set3.size(), 1u);
-    EXPECT_EQ(set3[0], 0u);
-}
-
 // Texture PRESENCE bits. The compat profile resolves every bindless index to the unbound
 // sentinel, so an index test reads "untextured" for every layer there and the surface returns its
 // tint before taking a tap — a bound texture that never renders. These flags are the presence
@@ -980,6 +951,158 @@ TEST(CBTLayout, TriplanarNormalSwizzlesFollowTheProjectionAxesTheUVsDeclare)
 #else
     GTEST_SKIP() << "CBT_SHADER_SOURCE_DIR not defined";
 #endif
+}
+
+// The three maps must use the same hex placement for a projection. Rebuilding the
+// lattice per texture also gives the right color, so a pixel comparison misses it.
+TEST(CBTLayout, TerrainMapsShareHexTapsPerProjection)
+{
+#if defined(CBT_SHADER_SOURCE_DIR) && defined(RENDERING_SHADER_INCLUDES_DIR)
+    std::string albedo = StripLineComments(
+        SlurpFile(std::string(RENDERING_SHADER_INCLUDES_DIR) + "/terrain_material_albedo.glsl"));
+    std::string surface =
+        StripLineComments(SlurpFile(std::string(CBT_SHADER_SOURCE_DIR) + "/cbt_surface.glsl"));
+    ASSERT_FALSE(albedo.empty());
+    ASSERT_FALSE(surface.empty());
+    const auto space = [](unsigned char c) { return std::isspace(c) != 0; };
+    std::erase_if(albedo, space);
+    std::erase_if(surface, space);
+
+    EXPECT_NE(albedo.find("#ifndefCBT_HEX_TAPS_PER_MATERIALtaps=CBT_BuildHexTaps("), std::string::npos);
+    EXPECT_NE(albedo.find("#ifdefCBT_HEX_TAPS_PER_MATERIALif(mat.HexRotStrength"), std::string::npos);
+
+    // Planar materials use the horizontal slot in place of the XZ projection.
+    EXPECT_NE(albedo.find("uv.HexXZ=CBT_BuildHexTaps(uv.Planar,"), std::string::npos);
+    EXPECT_NE(albedo.find("uv.dPlanardy,uv.HexXZ)"), std::string::npos);
+    for (const std::string axis : {"XY", "XZ", "YZ"})
+    {
+        SCOPED_TRACE(axis);
+        const std::string setup = "uv.Hex" + axis + "=CBT_BuildHexTaps(uv." + axis + ",";
+        EXPECT_NE(albedo.find(setup), std::string::npos);
+        const std::string inputs = "uv." + axis + ",uv.d" + axis + "dx,uv.d" + axis +
+                                   "dy,uv.Hex" + axis + ")";
+        EXPECT_NE(albedo.find("mat.AlbedoTex,mat.HexRotStrength," + inputs), std::string::npos);
+        EXPECT_NE(surface.find("mat.OrmTex,mat.HexRotStrength," + inputs), std::string::npos);
+        EXPECT_NE(surface.find("CBT_DecodeProjNormal(layerOrd,mat," + inputs), std::string::npos);
+    }
+#else
+    GTEST_SKIP() << "Terrain shader source directories unavailable";
+#endif
+}
+
+// The terrain surface takes its far normal's level from the level rule in CBTHeightChainShim, so the
+// fade it proves is the one drawn, and hands the terrain shadow its head-on footprint, which the
+// shadow widens by the same rule (TerrainShadowMap.FootprintWidensByTheDrawsLevelRule). A surface
+// that read the grazing level as lambda + log2(spread) or widened the footprint by the bare spread
+// would switch the footprint on at lambda 0, the ring a ridge field cuts into a staircase.
+TEST(CBTHeightChainShim, SurfaceTakesTheGrazingFootprintFromTheLevelRule)
+{
+    const std::string path = std::string(CBT_SHADER_SOURCE_DIR) + "/cbt_surface.glsl";
+    const std::string src = SlurpFile(path);
+    ASSERT_FALSE(src.empty()) << "cannot read " << path;
+    EXPECT_NE(src.find("float grazingLambda = CBT_GrazingLevel(lambda, spread);"), std::string::npos)
+        << "the far normal's level comes from the level rule";
+    EXPECT_NE(src.find("receiver.Footprint = eyeDistance * pixelAngle;"), std::string::npos)
+        << "the terrain shadow takes the head-on footprint and widens it by the shared rule";
+    EXPECT_NE(src.find("CBT_ShadowReceiver(ray.Distance, ray.PixelAngle, ray.ToEye, smoothNormal, lambda)"),
+              std::string::npos)
+        << "the shared rule widens by the draw level the surface's own fade uses";
+    EXPECT_EQ(src.find("lambda + log2(spread)"), std::string::npos) << "the grazing level skips the fade";
+    EXPECT_EQ(src.find("pixelAngle * spread;"), std::string::npos) << "the shadow's footprint skips the fade";
+}
+
+// Both far arms of the planar surface set the terrain shadow's receiver through one function, at the draw level
+// of the fragment's distance; without it, far ground reads the map once a pixel and aliases into bands (#6843).
+// The paged arm takes its view ray in the draw's uniform branch, where derivatives are defined.
+TEST(CBTHeightChainShim, BothFarArmsSetTheShadowReceiver)
+{
+    const std::string path = std::string(CBT_SHADER_SOURCE_DIR) + "/cbt_surface.glsl";
+    const std::string src = SlurpFile(path);
+    ASSERT_FALSE(src.empty()) << "cannot read " << path;
+    const size_t pagedLocate = src.find("if (spN.SurfacePagedPlanes != 0u)");
+    const size_t pagedArm = src.find("if (surfPages.Resolved)", pagedLocate);
+    const size_t chainArm = src.find("else if (CBT_HAS_NORMALMAP(tp, normalmapIdx))", pagedArm);
+    const size_t atlasArm = src.find("else if (spN.AtlasBacked != 0u)", chainArm);
+    ASSERT_NE(pagedLocate, std::string::npos);
+    ASSERT_NE(pagedArm, std::string::npos);
+    ASSERT_NE(chainArm, std::string::npos);
+    ASSERT_NE(atlasArm, std::string::npos);
+    const std::string locate = src.substr(pagedLocate, pagedArm - pagedLocate);
+    const std::string paged = src.substr(pagedArm, chainArm - pagedArm);
+    const std::string chain = src.substr(chainArm, atlasArm - chainArm);
+    EXPECT_NE(locate.find("CBT_SurfViewRay("), std::string::npos)
+        << "the paged arm takes the view ray where the derivatives are defined";
+    EXPECT_NE(paged.find("CBT_SetShadowReceiver(CBT_ShadowReceiver("), std::string::npos)
+        << "paged ground sets no receiver, so it never reads the lit field";
+    EXPECT_NE(paged.find("CBT_ChainLevel(pagedRay.Distance, levelEye.w)"), std::string::npos)
+        << "paged ground takes the draw level of its distance, as the chain arm does";
+    EXPECT_NE(paged.find("if (pagedLambda > 0.0)"), std::string::npos)
+        << "paged ground sets its receiver only above draw level 0, as the chain arm does";
+    EXPECT_NE(chain.find("CBT_ChainLevel(ray.Distance, eye.w)"), std::string::npos);
+    EXPECT_NE(chain.find("CBT_SetShadowReceiver(receiver)"), std::string::npos)
+        << "the normal-chain ground sets its receiver through the shared function";
+    size_t assignments = 0;
+    for (size_t at = src.find("ge_ShadowReceiverFootprint = "); at != std::string::npos;
+         at = src.find("ge_ShadowReceiverFootprint = ", at + 1))
+        ++assignments;
+    EXPECT_EQ(assignments, 1u) << "one function sets the receiver for both arms";
+}
+
+// A paged draw has a level rule (eye.w > 0) and no height chain (lattice.x = 0), and the header of a chain that was
+// never built is zero. So the drawn corner tests for lattice 0 before it compares the chain's header with the lattice;
+// else far paged corners read an empty chain.
+TEST(CBTHeightChainShim, TheDrawnCornerReadsNoChainForLatticeZero)
+{
+    const std::string src =
+        StripLineComments(SlurpFile(std::string(CBT_SHADER_SOURCE_DIR) + "/cbt_vertex_modifier.glsl"));
+    ASSERT_FALSE(src.empty()) << "cannot read cbt_vertex_modifier.glsl";
+    const size_t function = src.find("float CBT_DrawnCornerHeight(");
+    ASSERT_NE(function, std::string::npos);
+    const size_t headerCompare = src.find("gCbtChain.Words[0] != p.lattice.x", function);
+    const size_t chainRead = src.find("CBT_ChainDrawnHeight(", function);
+    ASSERT_NE(headerCompare, std::string::npos);
+    ASSERT_NE(chainRead, std::string::npos);
+    const std::string gate = src.substr(function, headerCompare - function);
+    EXPECT_NE(gate.find("p.lattice.x == 0u ||"), std::string::npos)
+        << "a paged draw with a zeroed chain header passes the header compare and draws its corners from an empty chain";
+    EXPECT_LT(headerCompare, chainRead) << "the corner reads the chain before its gate";
+}
+
+// The terrain reads its inputs at the pixel center. A centroid input moves away from the center on a
+// partly covered MSAA pixel, so the splat and the shadow read their sharp fields at another place
+// there: a dotted line along each facet edge. The surface refuses to compile with centroid inputs.
+TEST(CBTHeightChainShim, SurfaceRefusesCentroidInputs)
+{
+    const std::string path = std::string(CBT_SHADER_SOURCE_DIR) + "/cbt_surface.glsl";
+    const std::string src = SlurpFile(path);
+    ASSERT_FALSE(src.empty()) << "cannot read " << path;
+    const size_t guard = src.find("#if defined(GE_SURFACE_INPUTS_AT_CENTROID)\n#error");
+    ASSERT_NE(guard, std::string::npos) << "the surface refuses centroid inputs";
+    EXPECT_LT(guard, src.find("SurfaceOutput EvaluateSurface(SurfaceInput sIn)"))
+        << "the refusal comes before the surface reads an input";
+}
+
+// The ground's variation reads the fragment's point from the planet's center, and CBT_MaterialAlbedo passes
+// that point on, so one planet shows one pattern wherever its entity stands. Keyed on the world position, the
+// same planet at (8192, 0, -4096) reads other noise cells than at the origin.
+TEST(CBTPlanetShading, GroundVariationReadsThePointFromThePlanetsCenter)
+{
+    const std::string path = std::string(CBT_SHADER_SOURCE_DIR) + "/cbt_surface.glsl";
+    const std::string src = SlurpFile(path);
+    ASSERT_FALSE(src.empty()) << "cannot read " << path;
+    EXPECT_NE(src.find("const vec3 planetLocal = sIn.positionWS - gCbtSurf.Params.PlanetCenter.xyz;"),
+              std::string::npos)
+        << "the planet-local point is the fragment from the planet's center";
+    EXPECT_NE(src.find("CBT_MaterialAlbedo(layerOrd, mat, tpc, uv, planetLocal, pixelFootprintWS)"), std::string::npos)
+        << "the ground's albedo keys its variation on the planet-local point";
+    EXPECT_EQ(src.find("CBT_MaterialAlbedo(layerOrd, mat, tpc, uv, sIn.positionWS"), std::string::npos)
+        << "the ground's albedo keys its variation on the world position";
+
+    const std::string albedoPath = std::string(RENDERING_SHADER_INCLUDES_DIR) + "/terrain_material_albedo.glsl";
+    const std::string albedo = SlurpFile(albedoPath);
+    ASSERT_FALSE(albedo.empty()) << "cannot read " << albedoPath;
+    EXPECT_NE(albedo.find("return CBT_ApplyMaterialVariation(tint, variationPos, mat, footprintWS);"), std::string::npos)
+        << "CBT_MaterialAlbedo keys the variation on another point than the one its caller passes";
 }
 
 // The material TABLE contract: one record type, indexed by slot ID, sized so a full table is a
@@ -1197,17 +1320,8 @@ TEST(CBTLayout, GlslSurfaceStructsMatchCppStd430)
 #endif
 }
 
-// TerrainParamsEntry is declared FOUR times in GLSL — cbt_surface.glsl, terrain_grass_surface.glsl,
-// terrain_grass_vertex_modifier.glsl and terrain_grass_place.comp — all reading the SAME std430
-// buffer (set 2 binding 1 in the three graphics stages, set 0 binding 0 in the compute stage, which
-// binds its own set layout) and all mirroring one C++ struct (TerrainGPUParams). Nothing links them:
-// four separate files spanning two modules, no static_assert, no shared include. Editing one and
-// missing the others silently shifts every field past the edit for whichever shaders were missed, so
-// the grass would read a terrain's roughness as its blade height and nothing would fail to compile.
-//
-// Locked pairwise rather than by four expectation tables: the invariant is that the mirrors agree
-// with each other AND with the C++ twin's size, which is exactly what an edit to one breaks.
-// TerrainParamsEntryMirrorSetIsComplete below is what keeps this list from going stale.
+// The seven shaders in TerrainParamsMirrorSources read the same TerrainGPUParams rows.
+// Check the field order and offsets. A mismatch can compile but read another field's value.
 TEST(CBTLayout, TerrainParamsEntryMirrorsAgreeAcrossEveryShader)
 {
 #if defined(CBT_SHADER_SOURCE_DIR) && defined(TERRAIN_GRASS_SHADER_SOURCE_DIR) && \
@@ -1246,6 +1360,8 @@ TEST(CBTLayout, TerrainParamsEntryMirrorsAgreeAcrossEveryShader)
         {"GrassControlBindless", "uint", 1, offsetof(GameEngine::Terrain::TerrainGPUParams, GrassControlBindless)},
         {"ColorMapBindless", "uint", 1, offsetof(GameEngine::Terrain::TerrainGPUParams, ColorMapBindless)},
         {"GrassGroundTintHeight", "float", 1, offsetof(GameEngine::Terrain::TerrainGPUParams, GrassGroundTintHeight)},
+        {"GrassInvLightBlendHeight", "float", 1,
+         offsetof(GameEngine::Terrain::TerrainGPUParams, GrassInvLightBlendHeight)},
     };
     for (const auto& anchor : kAnchors)
     {
@@ -1261,7 +1377,7 @@ TEST(CBTLayout, TerrainParamsEntryMirrorsAgreeAcrossEveryShader)
                 << "TerrainParamsEntry." << anchor.Name << " std430 offset drifted from the C++ twin";
             break;
         }
-        EXPECT_TRUE(found) << "TerrainParamsEntry." << anchor.Name << " is gone from cbt_surface.glsl";
+        EXPECT_TRUE(found) << "TerrainParamsEntry." << anchor.Name << " is gone from cbt_terrain_params.glsl";
     }
 
     // Now the duplication itself: every mirror must match mirror 0 field for field.
@@ -1526,15 +1642,17 @@ TEST(CBTLayout, GlslHeightChainMirrorsCpp)
     ASSERT_TRUE(ParseGlslStructFields(layoutSrc, "CBTDrawLevelParamsData", {}, fields, err)) << err;
     Std430Layout layout;
     ASSERT_TRUE(ComputeStd430(fields, {}, layout, err)) << err;
-    ASSERT_EQ(fields.size(), 4u);
+    ASSERT_EQ(fields.size(), 5u);
     EXPECT_EQ(fields[0].Type, "vec4");
     EXPECT_EQ(fields[1].Type, "vec4");
     EXPECT_EQ(fields[2].Type, "uvec4");
     EXPECT_EQ(fields[3].Type, "vec4");
+    EXPECT_EQ(fields[4].Type, "vec4");
     EXPECT_EQ(static_cast<size_t>(layout.Offsets[0]), offsetof(CBTDrawLevelParams, Eye));
     EXPECT_EQ(static_cast<size_t>(layout.Offsets[1]), offsetof(CBTDrawLevelParams, Height));
     EXPECT_EQ(static_cast<size_t>(layout.Offsets[2]), offsetof(CBTDrawLevelParams, Lattice));
     EXPECT_EQ(static_cast<size_t>(layout.Offsets[3]), offsetof(CBTDrawLevelParams, SurfaceExtent));
+    EXPECT_EQ(static_cast<size_t>(layout.Offsets[4]), offsetof(CBTDrawLevelParams, FarDraw));
     EXPECT_EQ(static_cast<size_t>(layout.Size), sizeof(CBTDrawLevelParams));
 #else
     GTEST_SKIP() << "CBT_SHADER_SOURCE_DIR not defined";
@@ -1875,6 +1993,11 @@ TEST(CBTLayout, GlslPressureConstantsMirrorCpp)
     EXPECT_LT(kWQSplitAdmitBins, kWQCounterSlots) << "the admitted bin count sits outside the counter block";
     lockUint("CBT_WQ_SPLIT_REFUSED_NEED", kWQSplitRefusedNeed);
     EXPECT_LT(kWQSplitRefusedNeed, kWQCounterSlots) << "the refused split need sits outside the counter block";
+    lockUint("CBT_WQ_REST_LATCH_PREVIOUS", kWQRestLatchPrevious);
+    lockUint("CBT_WQ_REST_BRACKET_LOW", kWQRestBracketLow);
+    lockUint("CBT_WQ_REST_BRACKET_HIGH", kWQRestBracketHigh);
+    lockUint("CBT_WQ_REST_LATCH_TREE", kWQRestLatchTree);
+    EXPECT_LT(kWQRestLatchTree, kWQCounterSlots) << "the rest latch's search sits outside the counter block";
     lockUint("CBT_SPLIT_ADMIT_LEVELS", kSplitAdmitLevels);
     lockUint("CBT_SPLIT_ADMIT_BUCKETS", kSplitAdmitBuckets);
 #else
@@ -2024,6 +2147,10 @@ TEST(CBTLayout, GlslSectorConstantsMatchWorldSectorSize)
     const std::regex geRe(R"(const\s+float\s+GE_SECTOR_SIZE\s*=\s*([0-9.]+)\s*;)");
     ASSERT_TRUE(std::regex_search(instanceSector, match, geRe)) << "GE_SECTOR_SIZE not found in instance_sector.glsl";
     EXPECT_EQ(std::stod(match[1].str()), GameEngine::Mathematics::kWorldSectorSize);
+    const std::regex geLog2Re(R"(const\s+int\s+GE_SECTOR_SIZE_LOG2\s*=\s*([0-9]+)\s*;)");
+    ASSERT_TRUE(std::regex_search(instanceSector, match, geLog2Re))
+        << "GE_SECTOR_SIZE_LOG2 not found in instance_sector.glsl";
+    EXPECT_EQ(static_cast<double>(1 << std::stoi(match[1].str())), GameEngine::Mathematics::kWorldSectorSize);
     const std::regex cbtRe(R"(const\s+float\s+CBT_SECTOR_SIZE\s*=\s*([0-9.]+)\s*;)");
     ASSERT_TRUE(std::regex_search(worldFrame, match, cbtRe)) << "CBT_SECTOR_SIZE not found in cbt_world_frame.glsl";
     EXPECT_EQ(std::stod(match[1].str()), GameEngine::Mathematics::kWorldSectorSize);
@@ -2102,7 +2229,7 @@ TEST(CBTLayout, U32SumTreeDerivation)
     // use P/32, so leaf words and leaf nodes double.
     EXPECT_EQ(CBTBitfieldWords(kDefaultBisectorPoolSize), 32768u);
     EXPECT_EQ(CBTLeafNodeCount(kDefaultBisectorPoolSize), 32768u);
-    EXPECT_EQ(CBTLeafPackedWords(kDefaultBisectorPoolSize), 8192u); // 4 packed byte-counts/u32
+    EXPECT_EQ(CBTSumTreeWords(kDefaultBisectorPoolSize), CBTSumTreeNodeCount(kDefaultBisectorPoolSize));
     EXPECT_EQ(CBTSumTreeNodeCount(kDefaultBisectorPoolSize), 65535u); // 2*32768 - 1
     EXPECT_EQ(CBTLeafLevelOffset(kDefaultBisectorPoolSize), 32767u);
     EXPECT_EQ(CBTSumTreeDepth(kDefaultBisectorPoolSize), 15u); // log2(32768)

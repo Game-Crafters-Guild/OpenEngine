@@ -31,9 +31,11 @@
 #include "Mathematics/WorldPosition.h"
 #include "Assets/MeshLODGeometry.h"
 #include "Assets/ModelAsset.h"
+#include "Engine/Rendering/MeshGPURegistry.h"
 #include "Engine/Rendering/RenderOrigin.h"
+#include "ECSModules/Rendering/SkeletonStore.h"
 
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 #include <cmath>
 #include <cstring>
@@ -52,6 +54,7 @@ struct HzbCullPC
 {
     uint32_t instanceCount;
     uint32_t sliceOffset;
+    uint32_t collectStats;
 };
 
 // Mirrors hzb_culling.comp's OcclusionStatsBuffer / GPUCullingPipeline::OcclusionStats.
@@ -163,7 +166,7 @@ class HzbCullingComputeTest : public ::testing::Test
   protected:
     void SetUp() override
     {
-        m_Device = CreateVulkanDeviceFast();
+        m_Device = MakeHeadlessDevice();
         if (!m_Device)
             GTEST_SKIP() << "No Vulkan device available";
 
@@ -427,6 +430,7 @@ class HzbCullingComputeTest : public ::testing::Test
         HzbCullPC pc{};
         pc.instanceCount = n;
         pc.sliceOffset = 0u;
+        pc.collectStats = m_CollectStats ? 1u : 0u;
 
         auto cl = m_Device->CreateCommandList(IDevice::QueueType::Graphics);
         cl->Begin();
@@ -456,6 +460,7 @@ class HzbCullingComputeTest : public ::testing::Test
     Mathematics::Vector3Int m_OriginSector{0, 0, 0};
     // The culled view; unset is the identity view of MakeCullingData.
     std::optional<CullView> m_View;
+    bool m_CollectStats = true;
 };
 
 // Phase B (mode 2): the full §5-A2 rule end to end.
@@ -491,37 +496,127 @@ TEST_F(HzbCullingComputeTest, PhaseBAppliesCorrectedPrevVisibleRule)
     EXPECT_EQ(r.stats.hzbCulled, 1u);      // inst0
     EXPECT_EQ(r.stats.recovered, 2u);      // inst1, inst3
     EXPECT_EQ(r.stats.prevVisibleNew, 3u); // inst1, inst2, inst3 (h == true)
+
+    m_CollectStats = false;
+    const CullResult unread = RunCull(kHzbModePhaseB, instances, prevSeed, hzb);
+    EXPECT_EQ(unread.visibility, r.visibility);
+    EXPECT_EQ(unread.prevVisible, r.prevVisible);
+    EXPECT_EQ(unread.stats.frustumPassed, 0u);
+    EXPECT_EQ(unread.stats.hzbCulled, 0u);
+    EXPECT_EQ(unread.stats.recovered, 0u);
+    EXPECT_EQ(unread.stats.prevVisibleNew, 0u);
 }
 
-// Phase B: the kernel passes the margined radius to SpherePassesHzb. With the raw radius, a pose
-// past the bind-pose sphere can be occlusion-culled while it shows past an occluder, and the
-// prevVisible drop keeps that hole from frame to frame.
+// Phase B tests a drawn instance at its draw radius. Here the rigid sphere is occluded
+// at 1.05 and an unclassified mesh keeps the view margin, clearing the occluder.
 //
 // Geometry (near=0.1, far=100, occluder depth 0.02 ⇔ viewZ≈4.77):
-//   inst0 viewZ=6, r=1: raw nearest z=5 → ndc≈0.0190 < 0.02 (occluded raw);
-//                       margin 2 nearest z=4 → ndc≈0.0240 ≥ 0.02 (visible).
-//   inst1 viewZ=50, r=1: occluded even with margin (nearest z=48 → ndc≈0.0011).
-TEST_F(HzbCullingComputeTest, PhaseBOcclusionTestUsesMarginedRadius)
+//   inst0 viewZ=6, r=1: margin 2 nearest z=4 → ndc≈0.0240 ≥ 0.02 (visible).
+//   inst1 viewZ=6, r=1, rigid: margin 1.05 nearest z=4.95 → ndc≈0.0192 < 0.02 (occluded).
+//   inst2 viewZ=50, r=1: occluded even with margin (nearest z=48 → ndc≈0.0011).
+TEST_F(HzbCullingComputeTest, PhaseBOcclusionTestUsesTheDrawRadius)
 {
     TextureHandle hzb = MakeHzb(kOccluderDepth);
 
-    const std::vector<GPUInstance> instances = {
+    std::vector<GPUInstance> instances = {
+        MakeInstance(/*viewZ=*/6.0f, /*radius=*/1.0f),
         MakeInstance(/*viewZ=*/6.0f, /*radius=*/1.0f),
         MakeInstance(/*viewZ=*/50.0f, /*radius=*/1.0f),
     };
-    const std::vector<uint32_t> prevSeed = {0u, 0u};
+    instances[1].flags = kInstanceFlagRigidBounds;
+    const std::vector<uint32_t> prevSeed = {0u, 0u, 0u};
 
     const CullResult r = RunCull(kHzbModePhaseB, instances, prevSeed, hzb, /*margin0=*/2.0f);
 
-    EXPECT_EQ(r.visibility[0], 1u) << "margined sphere clears the occluder — must recover";
-    EXPECT_EQ(r.visibility[1], 0u) << "margin must not blanket-pass a deeply occluded instance";
-    EXPECT_EQ(r.prevVisible[0], 1u);
-    EXPECT_EQ(r.prevVisible[1], 0u);
+    EXPECT_EQ(r.visibility, (std::vector<uint32_t>{1u, 0u, 0u}))
+        << "the margined sphere clears the occluder; the rigid sphere and the deep one do not";
+    EXPECT_EQ(r.prevVisible, (std::vector<uint32_t>{1u, 0u, 0u}));
 
-    EXPECT_EQ(r.stats.frustumPassed, 2u);
-    EXPECT_EQ(r.stats.hzbCulled, 1u);
+    EXPECT_EQ(r.stats.frustumPassed, 3u);
+    EXPECT_EQ(r.stats.hzbCulled, 2u);
     EXPECT_EQ(r.stats.recovered, 1u);
     EXPECT_EQ(r.stats.prevVisibleNew, 1u);
+}
+
+TEST_F(HzbCullingComputeTest, BoundedMotionNeedsThePositiveEnvelopeBeforeTightening)
+{
+    // The wall at z=4.77 hides a radius of 1.05 * (1 + 0.2) at z=6.15.
+    // A larger sway reaches the viewer's side. A missing margin must retain the original safety factor.
+    std::vector<GPUInstance> instances(5u, MakeInstance(6.15f, 1.0f));
+    for (GPUInstance& instance : instances)
+    {
+        instance.transform = Mathematics::Matrix4x4::Identity();
+        instance.flags = kInstanceFlagBoundedMotion;
+    }
+    instances[1].materialIndex = 1u;
+    instances[2].materialIndex = 2u;
+    instances[3].materialIndex = 3u;
+    instances[4].flags = 0u;
+    const std::vector<float> margins{0.2f, 0.5f, 0.0f};
+    const std::vector<uint32_t> hidden(instances.size(), 0u);
+    const auto result = RunCull(kHzbModePhaseB, instances, hidden, MakeHzb(kOccluderDepth),
+                                kCullMarginConservative, 0xFFFFFFFFu, 0u, margins);
+    EXPECT_EQ(result.visibility, (std::vector<uint32_t>{0u, 1u, 1u, 1u, 1u}));
+    EXPECT_EQ(result.prevVisible, result.visibility);
+    EXPECT_EQ(result.stats.hzbCulled, 1u);
+}
+
+TEST_F(HzbCullingComputeTest, BoundedMotionKeepsCameraHistoryAndTheShadowMargin)
+{
+    // The center is 0.25 m past the right plane. The 0.2 m expanded sphere
+    // reaches the plane only with the 1.5 margin used for history and shadows.
+    constexpr float kViewZ = 3.0f;
+    constexpr float kHalfFov = 1.0472f * 0.5f;
+    GPUInstance instance = MakeInstance(kViewZ, 0.1f);
+    instance.transform = Mathematics::Matrix4x4::Identity();
+    instance.flags = kInstanceFlagBoundedMotion | kInstanceFlagCastsShadows;
+    instance.boundingCenter.x = kViewZ * std::tan(kHalfFov) + 0.25f / std::cos(kHalfFov);
+    const auto hzb = MakeHzb(0.0f);
+    const auto cull = [&](uint32_t mode, uint32_t previous, uint32_t pass)
+    {
+        return RunCull(mode, {instance}, {previous}, hzb, kCullMarginConservative, 0xFFFFFFFFu, pass, {0.1f});
+    };
+    const auto a = cull(kHzbModePhaseA, 1u, 0u);
+    const auto b = cull(kHzbModePhaseB, 0u, 0u);
+    EXPECT_EQ(a.visibility, (std::vector<uint32_t>{2u}));
+    EXPECT_EQ(b.visibility, a.visibility);
+    EXPECT_EQ(b.prevVisible, (std::vector<uint32_t>{1u}));
+    EXPECT_EQ(cull(kHzbModePhaseB, 0u, kCullPassShadowDispatch).visibility, (std::vector<uint32_t>{1u}));
+}
+
+TEST_F(HzbCullingComputeTest, BothPhasesKeepRigidBoundsInHistoryBeyondTheDrawMargin)
+{
+    constexpr float kViewZ = 3.0f;
+    constexpr float kHalfFov = 1.0472f * 0.5f;
+    std::vector<GPUInstance> instances(3u, MakeInstance(kViewZ, 0.1f));
+    for (auto& instance : instances)
+        instance.boundingCenter.x = kViewZ * std::tan(kHalfFov) + 0.125f / std::cos(kHalfFov);
+    instances[0].flags = kInstanceFlagRigidBounds;
+    instances[1].flags = kInstanceFlagRigidBounds;
+    instances[1].boundingCenter.x = kViewZ * std::tan(kHalfFov) + 0.102f / std::cos(kHalfFov);
+    const auto hzb = MakeHzb(0.0f);
+    const auto a = RunCull(kHzbModePhaseA, instances, {1u, 1u, 1u}, hzb, kCullMarginConservative);
+    const auto b = RunCull(kHzbModePhaseB, instances, {0u, 0u, 0u}, hzb, kCullMarginConservative);
+    // The outer rigid sphere still participates in the next frame's HZB and LOD history.
+    const std::vector<uint32_t> expected{2u, 1u, 1u};
+    EXPECT_EQ(a.visibility, expected);
+    EXPECT_EQ(b.visibility, expected);
+    EXPECT_EQ(b.prevVisible, (std::vector<uint32_t>{1u, 1u, 1u}));
+}
+
+// A rigid sphere in the LOD-only band tests occlusion with the view margin, so its level and fade
+// stay current behind an occluder that hides only its draw sphere. The occluder depth 0.0338 lies
+// between the nearest depths of the 1.5 sphere (0.0341) and the 1.05 sphere (0.0336).
+TEST_F(HzbCullingComputeTest, LodOnlyBandTestsOcclusionWithTheViewMargin)
+{
+    constexpr float kViewZ = 3.0f;
+    constexpr float kHalfFov = 1.0472f * 0.5f;
+    GPUInstance instance = MakeInstance(kViewZ, 0.1f);
+    instance.boundingCenter.x = kViewZ * std::tan(kHalfFov) + 0.125f / std::cos(kHalfFov);
+    instance.flags = kInstanceFlagRigidBounds;
+    const CullResult b = RunCull(kHzbModePhaseB, {instance}, {0u}, MakeHzb(0.0338f), kCullMarginConservative);
+    EXPECT_EQ(b.visibility, (std::vector<uint32_t>{2u}));
+    EXPECT_EQ(b.prevVisible, (std::vector<uint32_t>{1u}));
 }
 
 // The deformation margin reaches both phases the way it reaches the frustum
@@ -669,6 +764,30 @@ TEST(ViewCullingInput, CarriesTheOriginSectorOfTheView)
     EXPECT_EQ(MakeViewCullingInput(context).originSector, context.OriginSector);
 }
 
+// After a camera cut an instance that the last frame did not see is absent from the history. Phase A leaves it out,
+// phase B draws it in the same frame, and the history then holds it: no frame drops it.
+TEST_F(HzbCullingComputeTest, AnInstanceThatACutRevealsIsInTheSliceOfPhaseBInTheSameFrame)
+{
+    const std::vector<GPUInstance> instances = {MakeInstance(/*viewZ=*/3.0f, /*radius=*/0.5f)};
+    const TextureHandle emptyDepth = MakeHzb(0.0f);
+
+    CullView away{};
+    away.Forward = Vector3(0.0f, 0.0f, -1.0f);
+    away.View = Mathematics::MakeLookAtLH(Vector3(0.0f, 0.0f, 0.0f), away.Forward, Vector3(0.0f, 1.0f, 0.0f));
+    away.Proj = MakeCullingData(1u, kHzbModePhaseB).projMatrix;
+    away.ViewProj = away.Proj * away.View;
+    m_View = away;
+    const CullResult beforeTheCut = RunCull(kHzbModePhaseB, instances, {1u}, emptyDepth);
+    ASSERT_EQ(beforeTheCut.prevVisible[0], 0u) << "the instance is behind the camera before the cut";
+
+    m_View.reset();
+    const CullResult phaseA = RunCull(kHzbModePhaseA, instances, beforeTheCut.prevVisible, emptyDepth);
+    const CullResult phaseB = RunCull(kHzbModePhaseB, instances, phaseA.prevVisible, emptyDepth);
+    EXPECT_EQ(phaseA.visibility[0], 0u) << "phase A draws only what the last frame saw";
+    EXPECT_EQ(phaseB.visibility[0], 1u) << "phase B must draw the revealed instance in the frame of the cut";
+    EXPECT_EQ(phaseB.prevVisible[0], 1u);
+}
+
 TEST_F(HzbCullingComputeTest, PhaseAGatesOnPrevVisible)
 {
     TextureHandle hzb = MakeHzb(kOccluderDepth);
@@ -782,4 +901,79 @@ TEST_F(HzbCullingComputeTest, OrthographicBoundsDoNotShrinkWithDistance)
                                 1.0f, 0xFFFFFFFFu, 0u, {0.0f}, CullProjection::Orthographic);
     EXPECT_EQ(result.visibility, (std::vector<uint32_t>{1u}));
     EXPECT_EQ(result.stats.recovered, 1u);
+}
+
+// A seated person's hair: the pose takes it 0.5 m below its bind place, into the view, while its bind sphere lies
+// outside the top plane by more than the view's margin. The pose reach that its model's registration wrote keeps it
+// drawn. The same part 4 m up, with its whole figure out of the picture, stays culled.
+TEST_F(HzbCullingComputeTest, ASeatedPersonsHairIsDrawnWhereThePoseTookIt)
+{
+    GPUScene scene(m_Device.get());
+    ASSERT_TRUE(scene.Initialize(64u, 16u));
+    MeshGPURegistry registry;
+    registry.Initialize(m_Device.get());
+    registry.SetGPUScene(&scene);
+
+    // Two joints: the hips at 1.0 m and the head at 1.6 m. The hair is a skinned triangle about 1.725 m.
+    auto& store = GameEngine::Engine::Renderer::SkeletonStore::Instance();
+    const uint32 skeletonId = store.CreateSkeleton(2);
+    const float jointY[2] = {1.0f, 1.6f};
+    for (uint32_t bone = 0; bone < 2; ++bone)
+    {
+        float* inverseBind = store.Get(skeletonId)->InverseBind.data() + bone * 16;
+        std::fill(inverseBind, inverseBind + 16, 0.0f);
+        inverseBind[0] = inverseBind[5] = inverseBind[10] = inverseBind[15] = 1.0f;
+        inverseBind[13] = -jointY[bone];
+    }
+    Mesh hair{};
+    hair.Vertices.resize(3);
+    const float xs[3] = {-0.1f, 0.1f, 0.0f};
+    const float ys[3] = {1.65f, 1.65f, 1.8f};
+    for (uint32_t i = 0; i < 3; ++i)
+    {
+        hair.Vertices[i].Position[0] = xs[i];
+        hair.Vertices[i].Position[1] = ys[i];
+        hair.Vertices[i].Normal[2] = 1.0f;
+    }
+    hair.Indices = {0, 1, 2};
+    hair.MinBounds[0] = -0.1f;
+    hair.MinBounds[1] = 1.65f;
+    hair.MaxBounds[0] = 0.1f;
+    hair.MaxBounds[1] = 1.8f;
+    hair.Skinned = true;
+    hair.Joints0.assign(12, 1u);
+    hair.Weights0.assign(12, 0.0f);
+    for (uint32_t i = 0; i < 3; ++i)
+        hair.Weights0[i * 4] = 1.0f;
+    const GUID guid = GUID::Generate();
+    ModelAsset asset(guid, "synthetic://seated.glb");
+    asset.SetMeshesForTest({std::move(hair)});
+    asset.SetSkeletonIdForTest(skeletonId);
+    const std::vector<MeshGPUHandle> handles = registry.RegisterModelMeshes(guid, asset);
+    ASSERT_EQ(handles.size(), 1u);
+    const MeshGPUEntry* entry = registry.Find(handles[0]);
+    ASSERT_NE(entry, nullptr);
+
+    // The camera is 1 m away; the 60 degree view's top plane passes y = tan(30 degrees) = 0.577 there.
+    constexpr float kBindY = 0.9f;
+    constexpr float kSeatedDrop = 0.5f;
+    const float radius = entry->bounds.Radius();
+    const float topY = std::tan(1.0472f * 0.5f);
+    ASSERT_LT(kBindY - kSeatedDrop + radius, topY) << "precondition: the seated hair is in the picture";
+    ASSERT_GT((kBindY - topY) * std::cos(1.0472f * 0.5f), radius * kCullMarginConservative)
+        << "precondition: the bind sphere is outside the top plane with the view's margin";
+    const auto row = [&](float y) {
+        GPUInstance inst = MakeInstance(1.0f, radius);
+        inst.boundingCenter.y = y;
+        inst.transform = Mathematics::Matrix4x4::Identity();
+        inst.normalMatrixCol1.w = entry->poseReach;
+        inst.skinPaletteOffset = 64u;
+        return inst;
+    };
+    const CullResult r = RunCull(kHzbModePhaseA, {row(kBindY), row(4.0f)}, {1u, 1u}, MakeHzb(0.0f),
+                                 kCullMarginConservative);
+    EXPECT_EQ(r.visibility, (std::vector<uint32_t>{1u, 0u}));
+
+    registry.Shutdown();
+    scene.Shutdown();
 }

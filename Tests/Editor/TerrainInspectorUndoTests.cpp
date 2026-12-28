@@ -1,6 +1,7 @@
-// The terrain inspectors' edits as undo steps: a drag or a typed value of a terrain area's Weight, and a
-// click of the terrain's Cast Shadows or Receive Shadows toggle, each record one step that Undo reverts.
-// The Weight box shows the clamped value after typing, and Escape during a Weight drag keeps the value.
+// The terrain inspectors' edits as undo steps: a drag or a typed value of a terrain area's Weight, a drag of the
+// grass's Root Fade, and a click of the terrain's Cast Shadows or Receive Shadows toggle, each record one step that
+// Undo reverts. The Weight box shows the clamped value after typing, and Escape during a Weight or a Root Fade drag
+// keeps the value.
 //
 // BOUNDARY: the registered inspectors are built in process over a live World. A drag is driven through
 // the slider's own notifications (value changing, then value changed at the release, or the cancel that
@@ -13,6 +14,7 @@
 #include "Terrain/TerrainModifier/TerrainModifierInspectors.h"
 
 #include "Components/Terrain/Terrain.h"
+#include "Components/Terrain/TerrainGrass.h"
 #include "Components/Terrain/TerrainModifierVolume.h"
 #include "Core/Application.h"
 #include "Core/Engine.h"
@@ -41,6 +43,10 @@ namespace
 constexpr float kWeightBefore = 0.25f;
 constexpr float kWeightDragged = 0.75f;
 constexpr float kWeightMax = 1.0f;
+// The default grass's Root Fade, and the ends of a drag of both thumbs.
+const Components::TerrainGrass kRootFadeBefore{};
+constexpr float kRootFadeDraggedStart = 0.1f;
+constexpr float kRootFadeDraggedEnd = 0.6f;
 
 using EditorTesting::FindFirst;
 using EditorTesting::FindLabel;
@@ -113,6 +119,20 @@ class TerrainInspectorUndoTest : public ::testing::Test
     float StoredWeight(ECS::EntityHandle entity)
     {
         return world.GetComponent<Components::TerrainModifierVolume>(entity)->Weight;
+    }
+
+    // Builds the grass inspector for a new terrain with the default grass.
+    ECS::EntityHandle InspectGrass()
+    {
+        RegisterTerrainInspector();
+        const ECS::EntityHandle entity = world.Create(Components::Terrain{}, Components::TerrainGrass{}).GetHandle();
+        Inspect<Components::TerrainGrass>(entity);
+        return entity;
+    }
+
+    const Components::TerrainGrass& StoredRootFade(ECS::EntityHandle entity)
+    {
+        return *world.GetComponent<Components::TerrainGrass>(entity);
     }
 
     // Clicks the terrain's toggle `label` once: one undo step, and Undo puts the flag back.
@@ -209,6 +229,47 @@ TEST_F(TerrainInspectorUndoTest, EscapeDuringAWeightDragKeepsTheValue)
     ASSERT_TRUE(weight->NotifyCancelled()) << "the Weight slider has no cancel for Escape";
 
     EXPECT_EQ(StoredWeight(entity), kWeightBefore) << "Escape keeps the Weight from before the drag";
+    EXPECT_EQ(undo.GetUndoCount(), 0u) << "a cancelled drag records no undo step";
+}
+
+TEST_F(TerrainInspectorUndoTest, ARootFadeDragIsOneUndoStepThatPutsBothEndsBack)
+{
+    ECS::EntityHandle entity;
+    ASSERT_NO_FATAL_FAILURE(entity = InspectGrass());
+    Slider* fade = FindRowControl<Slider>(parent, "Root Fade");
+    ASSERT_NE(fade, nullptr) << "the grass inspector shows no Root Fade slider";
+
+    for (const float end : {0.4f, kRootFadeDraggedEnd})
+    {
+        fade->SetRangeValuesWithoutNotify(kRootFadeDraggedStart, end);
+        fade->NotifyValueChanging();
+    }
+    fade->NotifyValueChanged();
+
+    ASSERT_FLOAT_EQ(StoredRootFade(entity).RootFadeStart, kRootFadeDraggedStart);
+    ASSERT_FLOAT_EQ(StoredRootFade(entity).RootFadeEnd, kRootFadeDraggedEnd);
+    EXPECT_EQ(undo.GetUndoCount(), 1u) << "a drag of the Root Fade slider is one undo step";
+    undo.Undo();
+    EXPECT_FLOAT_EQ(StoredRootFade(entity).RootFadeStart, kRootFadeBefore.RootFadeStart)
+        << "Undo keeps the dragged low end";
+    EXPECT_FLOAT_EQ(StoredRootFade(entity).RootFadeEnd, kRootFadeBefore.RootFadeEnd) << "Undo keeps the dragged high end";
+}
+
+TEST_F(TerrainInspectorUndoTest, EscapeDuringARootFadeDragKeepsBothEnds)
+{
+    ECS::EntityHandle entity;
+    ASSERT_NO_FATAL_FAILURE(entity = InspectGrass());
+    Slider* fade = FindRowControl<Slider>(parent, "Root Fade");
+    ASSERT_NE(fade, nullptr) << "the grass inspector shows no Root Fade slider";
+    fade->SetRangeValuesWithoutNotify(kRootFadeDraggedStart, kRootFadeDraggedEnd);
+    fade->NotifyValueChanging();
+    ASSERT_FLOAT_EQ(StoredRootFade(entity).RootFadeEnd, kRootFadeDraggedEnd) << "the drag previews the Root Fade";
+
+    ASSERT_TRUE(fade->NotifyCancelled()) << "the Root Fade slider has no cancel for Escape";
+
+    EXPECT_FLOAT_EQ(StoredRootFade(entity).RootFadeStart, kRootFadeBefore.RootFadeStart);
+    EXPECT_FLOAT_EQ(StoredRootFade(entity).RootFadeEnd, kRootFadeBefore.RootFadeEnd)
+        << "Escape keeps the Root Fade from before the drag";
     EXPECT_EQ(undo.GetUndoCount(), 0u) << "a cancelled drag records no undo step";
 }
 

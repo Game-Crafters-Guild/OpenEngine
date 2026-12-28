@@ -81,7 +81,7 @@ void Button::SetOnClick(EventHandler handler)
         m_OnClickToken = RegisterEventHandler(kEventButtonClick, std::move(handler));
 }
 
-void Button::TriggerClick(int mods)
+void Button::TriggerClick(int mods, int clickCount)
 {
     // Clicks are handler-table subscriptions only: additive, keyed and individually
     // revocable, so a second listener (the scripting ABI, a panel, a test) can never
@@ -93,6 +93,7 @@ void Button::TriggerClick(int mods)
     e.Target = this;
     e.CurrentTarget = this;
     e.Mods = mods;
+    e.ClickCount = clickCount;
     // Compile-time id: with nothing subscribed this is one bit test, no map probe.
     DispatchEvent<kEventButtonClick>(e);
 }
@@ -166,7 +167,7 @@ void Button::OnEvent(UIEvent& e)
                 RemoveClass("pressed");
             if (inside)
             {
-                TriggerClick(e.Mods);
+                TriggerClick(e.Mods, e.ClickCount);
             }
             e.Stop();
         }
@@ -178,7 +179,7 @@ void Button::OnEvent(UIEvent& e)
     {
         // Keyboard activation: when the button is focused, Space/Enter should
         // trigger a click using the same event pipeline as mouse input.
-        if (e.Key == Input::kKeyCode_Space || e.Key == Input::kKeyCode_Enter)
+        if (Input::IsActivationKey(e.Key))
         {
             TriggerClick(e.Mods);
             e.Stop();

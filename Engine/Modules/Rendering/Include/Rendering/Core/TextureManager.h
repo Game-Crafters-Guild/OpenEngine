@@ -1,7 +1,7 @@
 #pragma once
 
 #include "Handle.h"
-#include <mutex>
+#include "ResourceHandleTable.h"
 
 namespace GameEngine::Rendering {
 
@@ -36,11 +36,7 @@ public:
      * @param handle Texture handle
      * @return The stored backend pointer, or nullptr if the handle is not alive
      *
-     * Returns the stored pointer BY VALUE, loaded under m_Mutex. The manager must
-     * never hand out a pointer into m_Textures: GenerationalVector::Get() yields an
-     * interior pointer, and a concurrent CreateTexture reallocates the backing
-     * vector out from under it. Registration runs on ECS extraction workers
-     * (TextureService::GetOrUpload), so that is a live race, not a theoretical one.
+     * Takes no lock, so command recording can call it for each draw on any thread.
      */
     void* GetTexture(TextureHandle handle) const;
 
@@ -89,13 +85,7 @@ private:
     TextureManager() = default;
     ~TextureManager() = default;
 
-    // Thread safety for global access
-    mutable std::mutex m_Mutex;
-
-    // Texture storage using simplified generational vector of void pointers
-    GenerationalVector<void*> m_Textures;
-    // Track alive handles for iteration when needed (e.g., shutdown sweep)
-    std::vector<TextureHandle> m_Handles;
+    ResourceHandleTable<TextureHandle> m_Textures;
 };
 
 // === Clean C-style API Functions ===
@@ -135,49 +125,34 @@ inline TextureManager& TextureManager::Instance() {
 }
 
 inline TextureHandle TextureManager::CreateTexture(void* texture) {
-    std::lock_guard<std::mutex> lock(m_Mutex);
-    TextureHandle h = m_Textures.Create(texture);
-    if (h.IsValid()) m_Handles.push_back(h);
-    return h;
+    return m_Textures.Create(texture);
 }
 
 inline void* TextureManager::GetTexture(TextureHandle handle) const {
-    std::lock_guard<std::mutex> lock(m_Mutex);
-    void* const* slot = m_Textures.Get(handle);
-    return slot ? *slot : nullptr;
+    return m_Textures.Get(handle);
 }
 
 inline void TextureManager::DestroyTexture(TextureHandle handle) {
-    std::lock_guard<std::mutex> lock(m_Mutex);
     m_Textures.Destroy(handle);
-    auto it = std::remove(m_Handles.begin(), m_Handles.end(), handle);
-    if (it != m_Handles.end()) m_Handles.erase(it, m_Handles.end());
 }
 
 inline bool TextureManager::IsValidTexture(TextureHandle handle) const {
-    std::lock_guard<std::mutex> lock(m_Mutex);
-    return m_Textures.IsValid(handle);
+    return m_Textures.IsAlive(handle);
 }
 
 inline size_t TextureManager::GetTextureCount() const {
-    std::lock_guard<std::mutex> lock(m_Mutex);
     return m_Textures.Size();
 }
 
 inline void TextureManager::Clear() {
-    std::lock_guard<std::mutex> lock(m_Mutex);
     m_Textures.Clear();
-    m_Handles.clear();
 }
 
 inline std::vector<TextureHandle> TextureManager::GetAllHandlesCopy() const {
-    std::lock_guard<std::mutex> lock(m_Mutex);
-    return m_Handles;
+    return m_Textures.CopyLiveHandles();
 }
 
 inline TextureManager::TextureStats TextureManager::GetStats() const {
-    std::lock_guard<std::mutex> lock(m_Mutex);
-
     TextureStats stats;
     stats.TotalTextures = m_Textures.Size();
 

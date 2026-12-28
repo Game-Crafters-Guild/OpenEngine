@@ -5,6 +5,8 @@
 #include "ECS/Component/ComponentRegistry.h"
 #include "ECS/ModuleRegistration.h"
 
+#include "Logger/Logger.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -30,15 +32,17 @@ struct Entry
     // component with no policy flags / enum bindings stays copy-free.
     std::span<const FieldInfo> Fields;
     std::vector<FieldInfo> Owned;  // filled lazily on first mutation; Fields then views it
+    // The text of a NameRecord: a name outlives the image that registered it. NativeScriptManager unmaps an image when
+    // it refuses a load, and when nothing of a replaced version is registered any more.
     std::string_view CanonicalName;
-    // RegisterOwned storage: field names + canonical name deep-copied from the caller (the
+    // RegisterOwned storage: field names deep-copied from the caller (the
     // scripting ABI passes marshaled temporaries). OwnedStrings is filled once per registration
     // and never resized afterwards — Owned's Name views point into it, and a resize would move
     // the (SSO) string objects out from under them.
     std::vector<std::string> OwnedStrings;
-    std::string OwnedName;
     bool DoNotSerialize = false;   // "// [DoNotSerialize]" runtime/derived component — scene skips it
     bool EditorOnly = false;       // "// @ge-editor-only" — a game export strips it from staged scenes
+    bool HeldByOthers = false;     // a field of another component holds it; no entity adds it on its own
     ScriptWrite ScriptAccess = ScriptWrite::Allowed; // a struct-level @ge-readonly or @ge-engine-internal
     std::string_view Writer;                         // the system that writes it, for a refused script write
     // The byte runs a script's write takes from the script, kept with Fields (UpdateScriptWritableRanges).
@@ -48,6 +52,7 @@ struct Entry
     // so entries of an unmapping module MUST be purged with it, and an entry
     // still stamped with an older generation blocks that image's unload.
     ModuleRegistrationStamp Module;
+    std::vector<std::uint64_t> Loads; // ComponentFieldRegistry::GetLoads
 };
 
 // Node-based map: an Entry (and its Owned storage) is address-stable across other inserts, so a span
@@ -101,9 +106,36 @@ void UpdateScriptWritableRanges(Entry& e)
     }
 }
 
-// FindByName's index: each canonical name a type registered with, in registration order. A record never
-// moves, and its Name does not change after the append, so FindByName reads the index on any thread with no
-// lock while the main thread registers. The writers lock only each other out.
+// The entry of `typeId` for a new registration. Of the earlier one only the name and the loads stay: each mark of the
+// component and of its fields is set after the registration, so a reload that takes a mark away clears it here.
+Entry& BeginRegistration(ComponentTypeId typeId)
+{
+    Entry& entry = FieldTables()[typeId];
+    Entry fresh;
+    fresh.CanonicalName = entry.CanonicalName;
+    fresh.Module = std::move(entry.Module);
+    fresh.Loads = std::move(entry.Loads);
+    entry = std::move(fresh);
+    return entry;
+}
+
+// Gives the entry the stamp of the module that registers now.
+void StampModule(Entry& e)
+{
+    const ModuleRegistrationStamp& active = GetActiveRegistrationModule();
+    if (active.ModuleId != e.Module.ModuleId)
+        e.Loads.clear();
+    if (active.IsSet() && (e.Loads.empty() || e.Loads.back() != active.Generation))
+        e.Loads.push_back(active.Generation);
+    e.Module = active;
+}
+
+// GetNamesRevision: each change of a name or of a [DoNotSerialize] mark counts it up. Main thread only, as FieldTables.
+std::uint64_t s_NamesRevision = 0;
+
+// FindByName's index, which also holds the text of each canonical name: each one a type registered with, in
+// registration order. A record never moves, and its Name does not change after the append, so FindByName reads the
+// index on any thread with no lock while the main thread registers. The writers lock only each other out.
 struct NameRecord
 {
     std::string Name;
@@ -156,24 +188,24 @@ bool HoldsId(const NameRecord& record, ComponentTypeId typeId)
 
 // Gives `typeId` the name `name` in the index, and takes its other name from it. An empty name removes
 // the type from the index. A type holds at most one record, and a record that no type holds is used
-// again before a new record is appended.
-void PublishName(ComponentTypeId typeId, std::string_view name)
+// again before a new record is appended. Returns the index's own text of the name, which lives until the program ends.
+std::string_view PublishName(ComponentTypeId typeId, std::string_view name)
 {
     NameIndex& index = Names();
     const std::lock_guard lock(index.WriterMutex);
     NameRecord* const held = FindRecord(index, [typeId](const NameRecord& record) { return HoldsId(record, typeId); });
     if (held && held->Name == name)
-        return;
+        return held->Name;
     if (held)
         held->Id.store(0, std::memory_order_relaxed);
     if (name.empty())
-        return;
+        return {};
     NameRecord* const unused =
         FindRecord(index, [name](const NameRecord& record) { return HoldsId(record, 0) && record.Name == name; });
     if (unused)
     {
         unused->Id.store(typeId, std::memory_order_relaxed);
-        return;
+        return unused->Name;
     }
     const std::size_t count = index.Count.load(std::memory_order_relaxed);
     if (count != 0 && count % NameRecordBlock::kRecords == 0)
@@ -186,33 +218,26 @@ void PublishName(ComponentTypeId typeId, std::string_view name)
     record.Name.assign(name);
     record.Id.store(typeId, std::memory_order_relaxed);
     index.Count.store(count + 1, std::memory_order_release);
+    return record.Name;
 }
 } // namespace
 
 void ComponentFieldRegistry::Register(ComponentTypeId typeId, std::span<const FieldInfo> fields,
                                       std::string_view canonicalName)
 {
-    Entry& e = FieldTables()[typeId];
-    e.Owned.clear();   // re-registration (hot-reload) re-points to the fresh constexpr source;
-    e.OwnedStrings.clear();
-    if (!e.OwnedName.empty())
-        e.CanonicalName = {}; // was viewing OwnedName — don't leave it dangling
-    e.OwnedName.clear();
+    Entry& e = BeginRegistration(typeId);
     e.Fields = fields; // any following Set* calls re-apply via copy-on-write
     if (!canonicalName.empty())
-        e.CanonicalName = canonicalName;
-    e.Module = GetActiveRegistrationModule();
+        e.CanonicalName = PublishName(typeId, canonicalName);
+    StampModule(e);
     UpdateScriptWritableRanges(e);
-    PublishName(typeId, e.CanonicalName);
+    ++s_NamesRevision;
 }
 
 void ComponentFieldRegistry::RegisterOwned(ComponentTypeId typeId, std::span<const FieldInfo> fields,
                                            std::string_view canonicalName)
 {
-    Entry& e = FieldTables()[typeId];
-    e.Owned.clear();
-    e.OwnedStrings.clear();
-    e.OwnedName.clear();
+    Entry& e = BeginRegistration(typeId);
 
     // Copy the name strings first, sized exactly: the FieldInfo Name views built below point into
     // these strings, so the vector must never reallocate after this loop.
@@ -226,19 +251,17 @@ void ComponentFieldRegistry::RegisterOwned(ComponentTypeId typeId, std::span<con
     e.Fields = e.Owned;
 
     if (!canonicalName.empty())
-    {
-        e.OwnedName.assign(canonicalName);
-        e.CanonicalName = e.OwnedName;
-    }
-    e.Module = GetActiveRegistrationModule();
+        e.CanonicalName = PublishName(typeId, canonicalName);
+    StampModule(e);
     UpdateScriptWritableRanges(e);
-    PublishName(typeId, e.CanonicalName);
+    ++s_NamesRevision;
 }
 
 void ComponentFieldRegistry::UnregisterForTests(ComponentTypeId typeId)
 {
     FieldTables().erase(typeId);
     PublishName(typeId, {});
+    ++s_NamesRevision;
 }
 
 std::size_t ComponentFieldRegistry::PurgeModuleFieldTables(std::string_view moduleId, std::uint64_t generation)
@@ -260,6 +283,8 @@ std::size_t ComponentFieldRegistry::PurgeModuleFieldTables(std::string_view modu
             ++it;
         }
     }
+    if (purged != 0)
+        ++s_NamesRevision;
     return purged;
 }
 
@@ -352,6 +377,15 @@ void ComponentFieldRegistry::SetFieldEnum(ComponentTypeId typeId, std::string_vi
         field->EnumNames = enumNames;
 }
 
+void ComponentFieldRegistry::ReportFieldEnumMismatch(ComponentTypeId typeId, std::string_view fieldName,
+                                                     std::string_view enumName)
+{
+    Logger::Log::Warning("[ECS] The field '{}' of the component '{}' shows and saves a number: the build found an enum '{}', but "
+                         "the field's type does not have the same enumerators. Fix: declare the field's enum in full in its "
+                         "header, with no macro or #if for an enumerator, and give no other enum its name.",
+                         fieldName, GetCanonicalName(typeId), enumName);
+}
+
 std::string_view ComponentFieldRegistry::GetCanonicalName(ComponentTypeId typeId)
 {
     const auto it = FieldTables().find(typeId);
@@ -396,6 +430,29 @@ ComponentTypeId ComponentFieldRegistry::FindByName(std::string_view name)
     return record ? record->Id.load(std::memory_order_relaxed) : 0;
 }
 
+std::vector<ComponentTypeId> ComponentFieldRegistry::GetNamedTypes()
+{
+    std::vector<ComponentTypeId> types;
+    types.reserve(FieldTables().size());
+    for (const auto& [typeId, entry] : FieldTables())
+        if (!entry.CanonicalName.empty())
+            types.push_back(typeId);
+    return types;
+}
+
+FieldTableLoads ComponentFieldRegistry::GetLoads(ComponentTypeId typeId)
+{
+    const auto it = FieldTables().find(typeId);
+    if (it == FieldTables().end())
+        return {};
+    return {it->second.Module.ModuleId, it->second.Loads};
+}
+
+std::uint64_t ComponentFieldRegistry::GetNamesRevision()
+{
+    return s_NamesRevision;
+}
+
 const FieldInfo* ComponentFieldRegistry::FindField(ComponentTypeId typeId, std::string_view fieldName)
 {
     for (const FieldInfo& field : Get(typeId))
@@ -414,8 +471,10 @@ bool ComponentFieldRegistry::Has(ComponentTypeId typeId)
 void ComponentFieldRegistry::SetComponentDoNotSerialize(ComponentTypeId typeId)
 {
     const auto it = FieldTables().find(typeId);
-    if (it != FieldTables().end())
-        it->second.DoNotSerialize = true;
+    if (it == FieldTables().end())
+        return;
+    it->second.DoNotSerialize = true;
+    ++s_NamesRevision;
 }
 
 bool ComponentFieldRegistry::IsComponentDoNotSerialize(ComponentTypeId typeId)
@@ -435,6 +494,21 @@ bool ComponentFieldRegistry::IsComponentEditorOnly(ComponentTypeId typeId)
 {
     const auto it = FieldTables().find(typeId);
     return it != FieldTables().end() && it->second.EditorOnly;
+}
+
+void ComponentFieldRegistry::SetComponentHeldByOthers(ComponentTypeId typeId)
+{
+    const auto it = FieldTables().find(typeId);
+    if (it == FieldTables().end())
+        return;
+    it->second.HeldByOthers = true;
+    ++s_NamesRevision;
+}
+
+bool ComponentFieldRegistry::IsComponentHeldByOthers(ComponentTypeId typeId)
+{
+    const auto it = FieldTables().find(typeId);
+    return it != FieldTables().end() && it->second.HeldByOthers;
 }
 
 void ComponentFieldRegistry::SetComponentScriptWrite(ComponentTypeId typeId, ScriptWrite access, std::string_view writer)
@@ -458,6 +532,36 @@ bool ComponentFieldRegistry::ResolveStructArray(const FieldInfo& field, StructAr
     out.Stride = static_cast<std::uint32_t>(stride);
     out.Count = static_cast<std::uint32_t>(field.Size / stride);
     return true;
+}
+
+namespace
+{
+// The entity fields of `fields`, a table whose first byte is at `offset` in the component. `holder` names the field of
+// the component that holds the table, and is empty for the component's own.
+void AppendEntityFieldsOf(std::span<const FieldInfo> fields, std::uint32_t offset, std::string_view holder,
+                          std::uint32_t depth, std::vector<EntityFieldRun>& out)
+{
+    for (const FieldInfo& field : fields)
+    {
+        const std::string_view name = holder.empty() ? field.Name : holder;
+        if (field.Type == FieldTypeId::EntityHandle && field.Size >= sizeof(EntityHandle))
+        {
+            out.push_back({offset + field.Offset, static_cast<std::uint32_t>(field.Size / sizeof(EntityHandle)), name});
+            continue;
+        }
+        StructArrayLayout layout;
+        if (depth >= kMaxStructArrayDepth || !ComponentFieldRegistry::ResolveStructArray(field, layout))
+            continue;
+        for (std::uint32_t element = 0; element < layout.Count; ++element)
+            AppendEntityFieldsOf(layout.ElementFields, offset + field.Offset + element * layout.Stride, name, depth + 1,
+                                 out);
+    }
+}
+} // namespace
+
+void ComponentFieldRegistry::AppendEntityFields(ComponentTypeId typeId, std::vector<EntityFieldRun>& out)
+{
+    AppendEntityFieldsOf(Get(typeId), 0, {}, 0, out);
 }
 
 namespace {

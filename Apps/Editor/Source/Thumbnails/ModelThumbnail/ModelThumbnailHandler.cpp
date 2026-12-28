@@ -1,5 +1,6 @@
 #include "Thumbnails/ModelThumbnail/ModelThumbnailHandler.h"
 #include "Thumbnails/ModelThumbnail/ModelThumbnailHandlerShared.h"
+#include "Types/PathUtils.h"
 
 #include "Assets/AssetManager.h"
 #include "Assets/MaterialAsset.h"
@@ -29,6 +30,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -66,14 +68,16 @@ void PrewarmMaterialBaseShader(Engine::Renderer::RenderServices& services, Asset
 ModelThumbnailHandler::ModelThumbnailHandler(AssetManager* assetManager,
                                              Engine::Renderer::RenderServices* renderServices)
     : m_AssetManager(assetManager), m_RenderServices(renderServices),
-      m_AnimationSystem(std::make_unique<Engine::Renderer::AnimationSystem>(renderServices)),
-      m_HumanoidRetargetSystem(std::make_unique<Engine::Renderer::HumanoidRetargetSystem>(renderServices)),
       m_SkinningUploadSystem(std::make_unique<Engine::Renderer::SkinningUploadSystem>(renderServices)),
       m_TransformSystem(std::make_unique<Engine::Renderer::TransformHierarchySystem>()),
       m_ExtractionSystem(std::make_unique<Engine::Renderer::RenderExtractionSystem>(renderServices)),
       m_LensFlareExtractionSystem(
           std::make_unique<Engine::Renderer::LensFlareExtractionSystem>(renderServices))
 {
+    const auto pairMaps = std::make_shared<Engine::Renderer::PairRetargetMaps>();
+    m_AnimationSystem = std::make_unique<Engine::Renderer::AnimationSystem>(renderServices, pairMaps);
+    m_HumanoidRetargetSystem = std::make_unique<Engine::Renderer::HumanoidRetargetSystem>(renderServices, pairMaps);
+
     // Each resident slot can bind one UI texture, and the browser's PNG tiles,
     // icons and glyph pages share the same registry: the slots take at most
     // half of its default limit (a device can clamp the limit lower).
@@ -96,6 +100,8 @@ ModelThumbnailHandler::ModelThumbnailHandler(AssetManager* assetManager,
     // Mark thumbnails dirty on model hot-reload / file change.
     if (m_AssetManager)
     {
+        m_FilesChangedSub = m_AssetManager->FilesChanged.Subscribe(
+            [this](std::span<const GUID> changed) { RetryFailedImports(changed); });
         auto& dispatcher = m_AssetManager->GetEventDispatcher();
         m_AssetEventCallbackHandle = dispatcher.AddCallback([this](const AssetEvent& ev)
                                                             {
@@ -1169,7 +1175,7 @@ bool ModelThumbnailHandler::ResolveModelThumbnailPath(const std::filesystem::pat
 
     if (guid.IsNull())
     {
-        Logger::Log::Warning("ModelThumbnailHandler: GUID null after resolve for '{}'", assetPath.string());
+        Logger::Log::Warning("ModelThumbnailHandler: GUID null after resolve for '{}'", PathToNativeUtf8(assetPath));
         return false;
     }
 
@@ -1579,7 +1585,7 @@ bool ModelThumbnailHandler::IsEngineThumbnailReadyForWindow(uint64_t windowId,
 }
 
 bool ModelThumbnailHandler::RegisterReadyThumbnailsRG(uint64_t windowId, UIManager* ui,
-                                                      Rendering::RenderGraph::RGFrame* pureFrame)
+                                                      Rendering::RenderGraph::RGFrame& frame)
 {
     if (windowId == 0 || !ui)
         return false;
@@ -1617,10 +1623,9 @@ bool ModelThumbnailHandler::RegisterReadyThumbnailsRG(uint64_t windowId, UIManag
                 [](const RenderLane& lane) { return lane.inFlightSlot != kMaxResidentSlots; });
             Logger::Log::Info(
                 "[ThumbRegDiag] RenderGraph slots={} occupied={} ready={} inFlight={} evicted={} "
-                "busyLanes={}/{} pending={} pngServedReleases={} arm={}",
+                "busyLanes={}/{} pending={} pngServedReleases={}",
                 ws.slots.size(), occupied, ready, inflight, ws.evictedUiKeys.size(), busyLanes,
-                ws.lanes.size(), ws.pending.size(), PendingGridSlotReleaseCount(),
-                pureFrame ? "pure" : "hybrid");
+                ws.lanes.size(), ws.pending.size(), PendingGridSlotReleaseCount());
         }
     }
 
@@ -1686,45 +1691,22 @@ bool ModelThumbnailHandler::RegisterReadyThumbnailsRG(uint64_t windowId, UIManag
         if (!slot.uiBound)
             changed = true;
 
-        if (pureFrame)
-        {
-            // Registration is idempotent while dims/space are unchanged; the
-            // PUBLISH is the per-frame value RenderRG consumes — every ready
-            // slot must publish on every pure frame (a missed publish renders
-            // nothing that frame by design). The declared read in the UI pass
-            // is the producer→sampler edge when this slot also rendered this
-            // frame (dedup-by-physical lands on the same id).
-            // The slot's own tonemap always emits tonemapped display-referred
-            // linear [0,1] (TonemapParams.outEncoding stays 1; no thumbnail
-            // path keys it on the display mode), so the truthful stamp is a
-            // constant DisplayLinearSdr — constant because the producer is,
-            // not because of what the display happens to be. In SDR the
-            // composite is unchanged; under HDR output the slot follows the
-            // UI white with the chrome around it.
-            ui->SetExternalTextureRG(slot.uiKey, naturalW, naturalH,
-                                      UI::UITextureSpace::DisplayLinearSdr(),
-                                      Rendering::TextureFormat::R16G16B16A16_FLOAT);
-            const std::string importName =
-                std::string("Editor.ModelThumb.Slot") + std::to_string(i);
-            const Rendering::RenderGraph::RGTexture tex = pureFrame->ImportExternalTexture(
-                importName.c_str(), slot.deviceTex,
-                slot.deviceTexInitialized ? Rendering::ResourceState::ShaderResource
-                                          : Rendering::ResourceState::Undefined,
-                Rendering::TextureFormat::R16G16B16A16_FLOAT);
-            if (tex.IsValid())
-                ui->PublishExternalTextureRG(slot.uiKey, *pureFrame, tex);
-            slot.uiBound = true;
-        }
-        else
-        {
-            // Hybrid: stable device handle (single buffer — changes only on
-            // resize/evict), so this is churn-free after the first bind; the
-            // device overload's no-change early-out absorbs repeats.
-            // Same producer, same space as the RenderGraph arm above.
-            ui->SetExternalTexture(slot.uiKey, slot.deviceTex, naturalW, naturalH,
-                                   UI::UITextureSpace::DisplayLinearSdr());
-            slot.uiBound = true;
-        }
+        // Every ready slot publishes in every frame: a slot that does not publish draws nothing. The UI
+        // pass's read orders it after this frame's encode of the slot. The slot's tonemap always writes
+        // display-referred linear [0, 1], so its space is a constant DisplayLinearSdr.
+        ui->SetExternalTextureRG(slot.uiKey, naturalW, naturalH,
+                                  UI::UITextureSpace::DisplayLinearSdr(),
+                                  Rendering::TextureFormat::R16G16B16A16_FLOAT);
+        const std::string importName =
+            std::string("Editor.ModelThumb.Slot") + std::to_string(i);
+        const Rendering::RenderGraph::RGTexture tex = frame.ImportExternalTexture(
+            importName.c_str(), slot.deviceTex,
+            slot.deviceTexInitialized ? Rendering::ResourceState::ShaderResource
+                                      : Rendering::ResourceState::Undefined,
+            Rendering::TextureFormat::R16G16B16A16_FLOAT);
+        if (tex.IsValid())
+            ui->PublishExternalTextureRG(slot.uiKey, frame, tex);
+        slot.uiBound = true;
     }
 
     return changed;
@@ -1836,7 +1818,7 @@ void ModelThumbnailHandler::TickRenderImpl(uint64_t windowId, RenderArm arm)
     // and NOT slot.ready. Animated slots toggle between ready/in-flight
     // and bound/unbound every frame as their texture is re-rendered, and
     // gating teardown on those would cause spawn-teardown-spawn flicker
-    // for animated thumbnails (RegisterReadyThumbnails removes the
+    // for animated thumbnails (RegisterReadyThumbnailsRG removes the
     // uiBound flag while a slot is in-flight, briefly opening a window
     // where the check would fire mid-cycle).
     //
@@ -1963,7 +1945,7 @@ std::string ModelThumbnailHandler::GetOrRequestMaterial(
     int /*desiredSize*/,
     std::function<void(const std::string&)> onReady)
 {
-    Logger::Log::Trace("MaterialThumb: GetOrRequestMaterial called for '{}'", assetPath.string());
+    Logger::Log::Trace("MaterialThumb: GetOrRequestMaterial called for '{}'", PathToNativeUtf8(assetPath));
     if (!m_AssetManager)
     {
         if (onReady)
@@ -1994,7 +1976,7 @@ std::string ModelThumbnailHandler::GetOrRequestMaterial(
     if (guid.IsNull())
     {
         Logger::Log::Warning("MaterialThumb: GUID is null for resolved path '{}' (original '{}')",
-            resolvedPath.string(), assetPath.string());
+            PathToNativeUtf8(resolvedPath), PathToNativeUtf8(assetPath));
         if (onReady)
             onReady({});
         return {};

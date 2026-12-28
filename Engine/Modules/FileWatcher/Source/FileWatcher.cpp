@@ -1,11 +1,15 @@
 #include "FileWatcher/FileWatcher.h"
+#include "FileWatcher/ChangeRecords.h"
+#include "FileSystem/FileSystem.h"
 #include "Logger/Logger.h"
 #include "Platform/Thread.h"
 #include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <algorithm>
+#include <optional>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #ifdef PLATFORM_WINDOWS
@@ -138,6 +142,48 @@ class CloseWalkOnExit
     DirectoryTreeWalk& m_Walk;
 };
 #endif
+
+// The snapshot key of a reported path (FileWatcher::PolledFileKey): the path on Windows, its native text elsewhere.
+#ifdef PLATFORM_WINDOWS
+const std::filesystem::path& SnapshotKeyOf(const std::filesystem::path& path)
+{
+    return path;
+}
+#else
+const std::string& SnapshotKeyOf(const std::filesystem::path& path)
+{
+    return path.native();
+}
+#endif
+
+// What is at `path` itself, not at the target of a link. `none` when the path cannot be looked at.
+std::filesystem::file_type ReadEntryType(const std::filesystem::path& path)
+{
+    std::error_code ec;
+    std::filesystem::path extended;
+    return std::filesystem::symlink_status(FileSystem::SystemPathOf(path, extended), ec).type();
+}
+
+// Whether it is certain that no file is at `path`. A link that points to nothing is an entry, and so is a path that
+// cannot be looked at.
+bool IsNoFileAt(const std::filesystem::path& path)
+{
+    const std::filesystem::file_type type = ReadEntryType(path);
+    return type == std::filesystem::file_type::not_found || type == std::filesystem::file_type::directory;
+}
+
+// Whether the file of `oldPath` moved to `newPath`. A path that still has an entry of its own did not move: a symbolic
+// link to the file, a second name of it (a hard link), or a new file.
+bool HasLeftFor(const std::filesystem::path& oldPath, const std::filesystem::path& newPath)
+{
+    if (IsNoFileAt(oldPath))
+        return true;
+    // A filesystem that ignores case finds one entry under both spellings.
+    std::error_code ec;
+    return std::filesystem::is_regular_file(std::filesystem::symlink_status(oldPath, ec)) &&
+           std::filesystem::is_regular_file(std::filesystem::symlink_status(newPath, ec)) &&
+           std::filesystem::equivalent(oldPath, newPath, ec) && std::filesystem::hard_link_count(newPath, ec) == 1;
+}
 } // namespace
 
 #ifdef PLATFORM_MACOS
@@ -184,6 +230,8 @@ bool FileWatcher::StartChangeSignal()
     if (stream == nullptr)
         return false;
 
+    // FSEvents delivers on a dispatch queue, not on a job. The callback on this serial queue only queues
+    // a notice and wakes the watch thread.
     dispatch_queue_t queue =
         dispatch_queue_create("com.gameengine.filewatcher.fsevents", DISPATCH_QUEUE_SERIAL);
     FSEventStreamSetDispatchQueue(stream, queue);
@@ -323,7 +371,8 @@ bool FileWatcher::StartWatching(const std::filesystem::path& directory, bool rec
         m_NormalizedWatchBase = m_WatchDirectory;
     m_NormalizedWatchBase = m_NormalizedWatchBase.lexically_normal();
 
-    // Start watching thread
+    // A thread of its own, not a job: it waits for change notices, wakes at debounce deadlines and owed
+    // rescans, and walks on a timer where no notices arrive. The job system has no timed job.
     m_Watching = true;
     m_WatchThread = std::thread(&FileWatcher::WatchingThread, this);
 
@@ -334,35 +383,23 @@ bool FileWatcher::StartWatching(const std::filesystem::path& directory, bool rec
 
 void FileWatcher::StopWatching()
 {
-    if (!m_WatchThread.joinable())
+    if (m_WatchThread.joinable())
     {
-        m_PendingEvents.clear();
-        m_LostEventsRescanOwed = false;
-#ifdef PLATFORM_WINDOWS
-        m_PendingRenameOldPath.clear();
-        m_HasPendingRenameOldPath = false;
-#endif
-        return;
+        Logger::Log::Debug("Stopping file watcher");
+
+        // RequestStop ends every wait in the watch loops at once: the timed and notice loops wait on m_WakeCv,
+        // the Windows loop also on m_StopEvent. Stop returns after a running callback; a new wait must end on it too.
+        RequestStop();
+        m_WatchThread.join();
+        m_Watching = false;
+
+        Logger::Log::Debug("File watcher stopped");
     }
 
-    Logger::Log::Debug("Stopping file watcher");
-
-    // RequestStop ends every wait in the watch loops at once: the timed and notice loops wait on m_WakeCv,
-    // the Windows loop also on m_StopEvent. Stop returns after a running callback; a new wait must end on it too.
-    RequestStop();
-    m_WatchThread.join();
-
-    m_Watching = false;
-
-    // The watch thread has exited, so its pending state is safe to clear.
+    // No watch thread runs now, so its pending state is safe to clear.
     m_PendingEvents.clear();
+    m_PendingDeletedEvents.clear();
     m_LostEventsRescanOwed = false;
-#ifdef PLATFORM_WINDOWS
-    m_PendingRenameOldPath.clear();
-    m_HasPendingRenameOldPath = false;
-#endif
-
-    Logger::Log::Debug("File watcher stopped");
 }
 
 void FileWatcher::RequestStop()
@@ -432,8 +469,8 @@ bool FileWatcher::ShouldWatchFile(const std::filesystem::path& path) const
 
 bool FileWatcher::IsWatchedFileName(std::string_view fileName) const
 {
-    // The engine's own persistence files: watching them makes a feedback loop.
-    if (fileName == "AssetDatabase.assetdb" || fileName == "AssetDatabase.assetdb.tmp")
+    // The engine's own persistence file: watching it makes a feedback loop. Its temporary file has a build extension.
+    if (fileName == "AssetDatabase.assetdb")
         return false;
 
     // Hidden files (.DS_Store, .gitkeep), as AssetRegistry ignores them. An asset root's
@@ -497,6 +534,24 @@ HANDLE OpenWatchRoot(const std::filesystem::path& directory)
                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
 }
+
+// An action that is not known counts as a modification.
+ChangeRecordAction ActionOf(DWORD action)
+{
+    switch (action)
+    {
+    case FILE_ACTION_ADDED:
+        return ChangeRecordAction::Added;
+    case FILE_ACTION_REMOVED:
+        return ChangeRecordAction::Removed;
+    case FILE_ACTION_RENAMED_OLD_NAME:
+        return ChangeRecordAction::RenamedOldName;
+    case FILE_ACTION_RENAMED_NEW_NAME:
+        return ChangeRecordAction::RenamedNewName;
+    default:
+        return ChangeRecordAction::Modified;
+    }
+}
 } // namespace
 
 uint32 FileWatcher::IssueDirectoryRead(void* directory, OVERLAPPED& overlapped, std::vector<uint8>& buffer)
@@ -549,7 +604,7 @@ void FileWatcher::WatchWindows()
     if (hDir == INVALID_HANDLE_VALUE)
     {
         DWORD error = GetLastError();
-        Logger::Log::Error("❌ Failed to open directory for watching: {} (error: {})", PathToUtf8(m_WatchDirectory), error);
+        Logger::Log::Error("Failed to open directory for watching: {} (error: {})", PathToUtf8(m_WatchDirectory), error);
         return;
     }
 
@@ -656,7 +711,9 @@ void FileWatcher::WatchWindows()
             waitResult = WaitForMultipleObjects(2, waitHandles, FALSE, MillisecondsUntil(wakeAt));
         NoteWaitEnded(waitResult == WAIT_OBJECT_0 || waitResult == WAIT_OBJECT_0 + 1, rescanAt);
 
-        ProcessReadyDebouncedEvents();
+        // Change records come first: they can hold the new path of a held Deleted that is due.
+        if (waitResult != WAIT_OBJECT_0)
+            ProcessReadyDebouncedEvents();
 
         if (waitResult == WAIT_OBJECT_0 + 1)
             break; // RequestStop
@@ -711,6 +768,7 @@ void FileWatcher::WatchWindows()
         {
             ProcessWindowsFileChanges(buffer.data(), bytesReturned);
         }
+        ProcessReadyDebouncedEvents();
 
         hasPendingRead = false;
 
@@ -763,6 +821,7 @@ void FileWatcher::ProcessWindowsFileChanges(uint8* buffer, uint32 bufferSize)
     const uint8* ptr = begin;
 
     constexpr size_t kHeaderSize = offsetof(FILE_NOTIFY_INFORMATION, FileName);
+    std::vector<ChangeRecord> records;
 
     while (ptr + kHeaderSize <= end)
     {
@@ -788,99 +847,7 @@ void FileWatcher::ProcessWindowsFileChanges(uint8* buffer, uint32 bufferSize)
         std::wstring wfilename(info->FileName, fileNameBytes / sizeof(wchar_t));
         std::filesystem::path filePath = m_WatchDirectory / std::filesystem::path(wfilename);
 
-        // Skip if this is in an excluded directory OR the specific file is filtered
-        // (build artifacts, persistence .tmp files, hidden files, etc.). ShouldWatchFile
-        // catches file-level exclusions that ShouldExcludeDirectory doesn't (e.g.
-        // AssetDatabase.assetdb.tmp in the watch root itself).
-        if (ShouldExcludeDirectory(filePath) || !ShouldWatchFile(filePath))
-        {
-            // Avoid log spam: excluded paths (build output, .tmp files, etc.) can
-            // change very frequently and are not interesting to the asset system.
-        }
-        else
-        {
-            auto emit = [this](FileChangeEvent& event)
-            {
-                Logger::Log::Debug("Windows file change detected: {} ({})",
-                                   PathToUtf8(event.Path), static_cast<int>(event.Type));
-                NotifyReportedChange(event);
-            };
-
-            const auto nowTs = std::filesystem::file_time_type::clock::now();
-
-            switch (info->Action)
-            {
-            case FILE_ACTION_ADDED:
-            {
-                FileChangeEvent event;
-                event.Path = filePath;
-                event.Type = FileChangeType::Created;
-                event.Timestamp = nowTs;
-                emit(event);
-                break;
-            }
-            case FILE_ACTION_REMOVED:
-            {
-                FileChangeEvent event;
-                event.Path = filePath;
-                event.Type = FileChangeType::Deleted;
-                event.Timestamp = nowTs;
-                emit(event);
-                break;
-            }
-            case FILE_ACTION_MODIFIED:
-            {
-                FileChangeEvent event;
-                event.Path = filePath;
-                event.Type = FileChangeType::Modified;
-                event.Timestamp = nowTs;
-                emit(event);
-                break;
-            }
-            case FILE_ACTION_RENAMED_OLD_NAME:
-            {
-                // Store for pairing with FILE_ACTION_RENAMED_NEW_NAME.
-                // If an old name is already pending (unexpected), flush it as a delete
-                // so the system does not get stuck with a stale pending path.
-                if (m_HasPendingRenameOldPath && !m_PendingRenameOldPath.empty())
-                {
-                    FileChangeEvent flush;
-                    flush.Path = m_PendingRenameOldPath;
-                    flush.Type = FileChangeType::Deleted;
-                    flush.Timestamp = nowTs;
-                    emit(flush);
-                }
-                m_PendingRenameOldPath = filePath;
-                m_HasPendingRenameOldPath = true;
-                break;
-            }
-            case FILE_ACTION_RENAMED_NEW_NAME:
-            {
-                FileChangeEvent event;
-                event.Path = filePath;
-                event.Type = FileChangeType::Renamed;
-                event.Timestamp = nowTs;
-                if (m_HasPendingRenameOldPath)
-                {
-                    event.OldPath = m_PendingRenameOldPath;
-                    m_PendingRenameOldPath.clear();
-                    m_HasPendingRenameOldPath = false;
-                }
-                emit(event);
-                break;
-            }
-            default:
-            {
-                // Treat unknown actions as modified.
-                FileChangeEvent event;
-                event.Path = filePath;
-                event.Type = FileChangeType::Modified;
-                event.Timestamp = nowTs;
-                emit(event);
-                break;
-            }
-            }
-        }
+        records.push_back({ActionOf(info->Action), filePath});
 
         // Move to next notification
         const uint32 next = info->NextEntryOffset;
@@ -909,19 +876,39 @@ void FileWatcher::ProcessWindowsFileChanges(uint8* buffer, uint32 bufferSize)
 
         ptr += next;
     }
+
+    // An excluded path (build output, a .tmp file) can change very often, so nothing is logged for it.
+    const auto isWatched = [this](const std::filesystem::path& path) { return ShouldWatchFile(path); };
+    for (const FileChangeEvent& event : EventsOfRecords(records, isWatched))
+    {
+        Logger::Log::Debug("Windows file change detected: {} ({})", PathToUtf8(event.Path),
+                           static_cast<int>(event.Type));
+        NotifyReportedChange(event);
+    }
 }
 #endif
 
-#ifdef PLATFORM_WINDOWS
-bool FileWatcher::ForEachWatchedFile(
-    FunctionRef<void(const std::filesystem::path&, std::filesystem::file_time_type)> visit)
+bool FileWatcher::ForEachWatchedFile(FunctionRef<void(const PolledFileKey&, std::filesystem::file_time_type)> visit)
 {
+    return ForEachWatchedFileUnder({}, true, visit);
+}
+
+#ifdef PLATFORM_WINDOWS
+bool FileWatcher::ForEachWatchedFileUnder(
+    const std::filesystem::path& folder, bool wholeSubtree,
+    FunctionRef<void(const PolledFileKey&, std::filesystem::file_time_type)> visit)
+{
+    const std::filesystem::path start = folder.empty() ? m_WatchDirectory : m_WatchDirectory / folder;
+    // A folder that a change named can be gone already: its files are gone with it.
+    std::error_code ec;
+    if (!folder.empty() && !std::filesystem::is_directory(start, ec))
+        return true;
     // A stop is checked at every entry: a walk of a large tree takes hundreds of
     // milliseconds, and StopWatching waits for the walk.
     m_DirectoriesOpened.fetch_add(1, std::memory_order_relaxed);
-    if (m_Recursive)
+    if (m_Recursive && wholeSubtree)
     {
-        std::filesystem::recursive_directory_iterator iter(m_WatchDirectory);
+        std::filesystem::recursive_directory_iterator iter(start);
         const std::filesystem::recursive_directory_iterator end;
         for (; iter != end; ++iter)
         {
@@ -943,7 +930,7 @@ bool FileWatcher::ForEachWatchedFile(
         return true;
     }
 
-    for (const auto& entry : std::filesystem::directory_iterator(m_WatchDirectory))
+    for (const auto& entry : std::filesystem::directory_iterator(start))
     {
         if (m_ShouldStop.load(std::memory_order_relaxed))
             return false;
@@ -953,15 +940,9 @@ bool FileWatcher::ForEachWatchedFile(
     return true;
 }
 #else
-bool FileWatcher::ForEachWatchedFile(
-    FunctionRef<void(const std::filesystem::path&, std::filesystem::file_time_type)> visit)
-{
-    return ForEachWatchedFileUnder({}, true, visit);
-}
-
 bool FileWatcher::ForEachWatchedFileUnder(
     const std::filesystem::path& folder, bool wholeSubtree,
-    FunctionRef<void(const std::filesystem::path&, std::filesystem::file_time_type)> visit)
+    FunctionRef<void(const PolledFileKey&, std::filesystem::file_time_type)> visit)
 {
     // A stop is checked at every entry: a walk of a large tree takes hundreds of
     // milliseconds, and StopWatching waits for the walk.
@@ -997,31 +978,23 @@ bool FileWatcher::ForEachWatchedFileUnder(
             continue;
         }
 
-        std::error_code error;
-        if (type == DirectoryTreeWalk::EntryType::Symlink)
-        {
-            // A link to a file is watched as that file. The walk does not follow a link to a directory.
-            const std::filesystem::file_status target = std::filesystem::status(walk.CurrentPath(), error);
-            if (error && target.type() != std::filesystem::file_type::not_found)
-                throw std::filesystem::filesystem_error("status", walk.CurrentPath(), error);
-            if (!std::filesystem::is_regular_file(target))
-                continue;
-        }
-        else if (type != DirectoryTreeWalk::EntryType::RegularFile)
-        {
+        if (type != DirectoryTreeWalk::EntryType::RegularFile && type != DirectoryTreeWalk::EntryType::Symlink)
             continue;
-        }
-
         if (!IsWatchedFileName(walk.CurrentName()) ||
             IsExcludedRelativePath(walk.CurrentRelativePath(), m_ExclusionScratch))
             continue;
-        const std::filesystem::file_time_type lastWrite = std::filesystem::last_write_time(walk.CurrentPath(), error);
+
+        // A link to a file is watched as that file. The walk does not follow a link to a directory.
+        std::error_code error;
+        const std::optional<std::filesystem::file_time_type> lastWrite =
+            FileSystem::ReadRegularFileWriteTime(walk.CurrentPathText().c_str(), error);
         // A file removed after its folder was listed is gone, as a file that was not listed.
         if (error == std::errc::no_such_file_or_directory)
             continue;
         if (error)
-            throw std::filesystem::filesystem_error("last_write_time", walk.CurrentPath(), error);
-        visit(walk.CurrentPath(), lastWrite);
+            throw std::filesystem::filesystem_error("stat", std::filesystem::path(walk.CurrentPathText()), error);
+        if (lastWrite)
+            visit(walk.CurrentPathText(), *lastWrite);
     }
     return true;
 }
@@ -1029,88 +1002,211 @@ bool FileWatcher::ForEachWatchedFileUnder(
 
 void FileWatcher::SnapshotWatchedFiles()
 {
-    ForEachWatchedFile([this](const std::filesystem::path& path, std::filesystem::file_time_type lastWrite) {
+    ForEachWatchedFile([this](const PolledFileKey& path, std::filesystem::file_time_type lastWrite) {
         m_PolledFiles[path] = PolledFile{lastWrite, ReadFileIdentity(path), 0};
     });
+    m_TreeVolume = ReadFileIdentity(m_WatchDirectory).Volume;
 }
 
-void FileWatcher::NotifyReportedChange(const FileChangeEvent& event)
+void FileWatcher::NotifyReportedChange(FileChangeEvent event)
 {
     // The snapshot holds what subscribers have been told, recorded before they
     // are told: a write that lands after the record moves the timestamp, so a
     // later rescan still reports it. A path with no entry of its own is, in the
     // common case, a directory: the platform reports a directory renamed or
     // deleted as one event, and the files under it move or go with it.
-    if (!event.OldPath.empty() && m_PolledFiles.erase(event.OldPath) == 0)
-        MoveSnapshotEntriesUnder(event.OldPath, event.Path);
+    PolledFile renamedFile{std::filesystem::file_time_type::min(), FileIdentity{}, 0};
+    bool isFolderRenamed = false;
+    if (!event.OldPath.empty())
+    {
+        if (const auto old = m_PolledFiles.find(SnapshotKeyOf(event.OldPath)); old != m_PolledFiles.end())
+        {
+            renamedFile = old->second;
+            renamedFile.LastScan = 0;
+            m_PolledFiles.erase(old);
+        }
+        else
+        {
+            isFolderRenamed = true;
+            const std::vector<std::filesystem::path> files = MoveSnapshotEntriesUnder(event.OldPath, event.Path);
+            // A subscriber lists the files of a renamed folder itself, but not of one whose new name is gone again.
+            if (ReadEntryType(event.Path) == std::filesystem::file_type::not_found)
+            {
+                for (const std::filesystem::path& file : files)
+                    NotifyFileChange({event.Path / file, event.OldPath / file, event.Type, event.Timestamp});
+            }
+        }
+    }
     if (event.Type == FileChangeType::Deleted)
     {
-        if (m_PolledFiles.erase(event.Path) == 0)
-            EraseSnapshotEntriesUnder(event.Path);
+        PolledFile file{};
+        if (const auto entry = m_PolledFiles.find(SnapshotKeyOf(event.Path)); entry != m_PolledFiles.end())
+        {
+            file = entry->second;
+            m_PolledFiles.erase(entry);
+        }
+        else if (m_PendingDeletedEvents.contains(event.Path))
+        {
+            // The file went with its folder. The held event has the file's identity.
+            return;
+        }
+        else
+        {
+            HoldDeletedEventsUnder(event);
+        }
+        HoldDeletedEvent(event, file);
     }
     else
     {
+        // A new name without its old one: the watcher ignores the old one, or its record came in another request.
+        const bool hasLostOldName = event.Type == FileChangeType::Renamed && event.OldPath.empty();
+        if (hasLostOldName)
+            event.Type = FileChangeType::Created;
+        bool isReplaced = false;
         std::error_code ec;
         const std::filesystem::file_status status = std::filesystem::status(event.Path, ec);
         if (!std::filesystem::exists(status))
         {
             // Gone again already. Subscribers are about to hear the path exists,
-            // so it keeps an entry with no timestamp, and a rescan that finds it
-            // missing reports the deletion.
-            m_PolledFiles[event.Path] = PolledFile{std::filesystem::file_time_type::min(), FileIdentity{}, 0};
+            // so it keeps an entry, and a rescan that finds it missing reports the
+            // deletion. The event of the next path of a renamed file needs its identity.
+            if (!isFolderRenamed)
+                m_PolledFiles[SnapshotKeyOf(event.Path)] = renamedFile;
         }
         else if (std::filesystem::is_regular_file(status))
         {
             const auto lastWrite = std::filesystem::last_write_time(event.Path, ec);
-            m_PolledFiles[event.Path] =
-                PolledFile{ec ? std::filesystem::file_time_type::min() : lastWrite, ReadFileIdentity(event.Path), 0};
+            const PolledFile file{ec ? std::filesystem::file_time_type::min() : lastWrite,
+                                  ReadFileIdentity(event.Path), 0};
+            PolledFile& known = m_PolledFiles[SnapshotKeyOf(event.Path)];
+            isReplaced = m_PendingDeletedEvents.contains(event.Path) ||
+                         (known.Identity.Valid && file.Identity.Valid && known.Identity != file.Identity);
+            if (event.Type == FileChangeType::Created && known.LastScan != 0 && file.Identity.Valid &&
+                known.Identity == file.Identity)
+            {
+                // Subscribers heard of the file when a scan found it.
+                if (known.LastWrite == file.LastWrite)
+                    return;
+                event.Type = FileChangeType::Modified;
+            }
+            known = file;
+            // Windows reports a move to another folder as a removal and an addition. A file that moved twice at once
+            // was never seen at the path between.
+            if (event.Type != FileChangeType::Modified && !renamedFile.Identity.Valid)
+            {
+                if (const std::optional<std::filesystem::path> oldPath = TakeHeldDeletedOf(event.Path, file))
+                {
+                    event.Type = FileChangeType::Renamed;
+                    event.OldPath = *oldPath;
+                }
+            }
         }
-        // A directory gets no entry: a scan sees files only. So the files in a
-        // directory that appears are reported by a rescan as created.
+        else
+        {
+            // An event that came while this folder was gone left an entry for it.
+            m_PolledFiles.erase(SnapshotKeyOf(event.Path));
+        }
+        // Many programs save under an ignored name and then give the new file the name of the old one. Subscribers did
+        // not hear that the old one went.
+        if (hasLostOldName && isReplaced && event.Type == FileChangeType::Created)
+            event.Type = FileChangeType::Modified;
+        NotifyFileChange(event);
+        // A directory gets no entry: a scan sees files only. The platform does not
+        // name the files in a directory that comes in one step.
+        const bool hasNewPath = event.Type == FileChangeType::Created || event.Type == FileChangeType::Renamed;
+        if (hasNewPath && m_Recursive && ReadEntryType(event.Path) == std::filesystem::file_type::directory)
+            ReportFilesOfNewFolder(event);
     }
-    NotifyFileChange(event);
 }
 
-void FileWatcher::MoveSnapshotEntriesUnder(const std::filesystem::path& oldDirectory,
-                                           const std::filesystem::path& newDirectory)
+void FileWatcher::ReportFilesOfNewFolder(const FileChangeEvent& folder)
 {
-    std::vector<std::pair<std::filesystem::path, PolledFile>> moved;
+    const auto record = [&](const PolledFileKey& path, std::filesystem::file_time_type lastWrite)
+    {
+        // The first snapshot can have a file of a folder that came during its walk. No subscriber heard of it.
+        const auto known = m_PolledFiles.find(path);
+        if (folder.Type == FileChangeType::Created && known != m_PolledFiles.end() && known->second.LastScan == 0)
+            RecordAppearedFile(path, lastWrite);
+        else
+            RecordScannedFile(path, lastWrite);
+    };
+    BeginScan();
+    try
+    {
+        if (!ForEachWatchedFileUnder(RelativePathUnderRoot(folder.Path, m_WatchDirectory), true, record))
+            return;
+    }
+    catch (const std::filesystem::filesystem_error& e)
+    {
+        OweRescan();
+        Logger::Log::Warning("FileWatcher: the new folder '{}' could not be read ({}); a rescan reports its files",
+                             PathToUtf8(folder.Path), e.what());
+        return;
+    }
+    ReportModifiedFiles();
+    ReportAppearedFiles();
+}
+
+std::vector<std::filesystem::path> FileWatcher::MoveSnapshotEntriesUnder(const std::filesystem::path& oldDirectory,
+                                                                         const std::filesystem::path& newDirectory)
+{
+    std::vector<std::filesystem::path> files;
+    std::vector<PolledFile> entries;
     for (auto it = m_PolledFiles.begin(); it != m_PolledFiles.end();)
     {
-        const std::filesystem::path relative = RelativePathUnderRoot(it->first, oldDirectory);
+        std::filesystem::path relative = RelativePathUnderRoot(it->first, oldDirectory);
         if (relative.empty())
         {
             ++it;
             continue;
         }
-        // Renaming a directory keeps its files' timestamps and identities.
-        moved.emplace_back(newDirectory / relative, it->second);
+        files.push_back(std::move(relative));
+        entries.push_back(it->second);
         it = m_PolledFiles.erase(it);
     }
-    for (auto& [path, polled] : moved)
-        m_PolledFiles[std::move(path)] = polled;
+    // Renaming a directory keeps its files' timestamps and identities.
+    for (size_t index = 0; index < files.size(); ++index)
+        m_PolledFiles[SnapshotKeyOf(newDirectory / files[index])] = entries[index];
+    return files;
 }
 
-void FileWatcher::EraseSnapshotEntriesUnder(const std::filesystem::path& directory)
+void FileWatcher::HoldDeletedEventsUnder(const FileChangeEvent& deletedFolder)
 {
-    erase_if(m_PolledFiles, [&directory](const auto& entry)
-             { return !RelativePathUnderRoot(entry.first, directory).empty(); });
+    bool hasHeldAny = false;
+    for (auto it = m_PolledFiles.begin(); it != m_PolledFiles.end();)
+    {
+        if (RelativePathUnderRoot(it->first, deletedFolder.Path).empty())
+        {
+            ++it;
+            continue;
+        }
+        FileChangeEvent event = deletedFolder;
+        event.Path = it->first;
+        HoldDeletedEvent(event, it->second);
+        hasHeldAny = true;
+        it = m_PolledFiles.erase(it);
+    }
+    if (!hasHeldAny)
+        return;
+    // For a large folder this loop takes longer than the hold, and no new path is read meanwhile. So each hold
+    // starts now.
+    const auto deadline = std::chrono::steady_clock::now() + kDeletedEventHold;
+    for (auto& [path, held] : m_PendingDeletedEvents)
+        held.Deadline = deadline;
 }
 
 void FileWatcher::RescanAfterLostEvents()
 {
     Logger::Log::Warning("FileWatcher: change events under '{}' were lost; rescanning to report what changed",
                          PathToUtf8(m_WatchDirectory));
-#ifdef PLATFORM_WINDOWS
-    // An old name still waiting for its new one may have lost it. The rescan
-    // reports that rename, or the deletion, itself.
-    m_PendingRenameOldPath.clear();
-    m_HasPendingRenameOldPath = false;
-#endif
+    ScanWholeTree();
+}
+
+void FileWatcher::ScanWholeTree()
+{
     try
     {
         PollOnce();
-        m_LostEventsRescanOwed = false;
     }
     catch (const std::filesystem::filesystem_error& e)
     {
@@ -1118,12 +1214,17 @@ void FileWatcher::RescanAfterLostEvents()
         // which is likely while the burst of changes that overflowed the
         // platform's buffer is still landing. A failed walk reports nothing, so
         // walking again reports every change once.
-        m_LostEventsRescanOwed = true;
-        m_LastOwedRescanWalk = std::chrono::steady_clock::now();
+        OweRescan();
         Logger::Log::Warning("FileWatcher: rescan of '{}' failed ({}); while the watcher is idle it walks again "
                              "once per poll interval, until a walk succeeds",
                              PathToUtf8(m_WatchDirectory), e.what());
     }
+}
+
+void FileWatcher::OweRescan()
+{
+    m_LostEventsRescanOwed = true;
+    m_LastOwedRescanWalk = std::chrono::steady_clock::now();
 }
 
 void FileWatcher::RetryOwedLostEventsRescan()
@@ -1144,8 +1245,7 @@ void FileWatcher::RetryOwedLostEventsRescan()
         // that keeps failing would repeat it every poll interval.
         return;
     }
-    m_LostEventsRescanOwed = false;
-    Logger::Log::Info("FileWatcher: the rescan of '{}' owed since events were lost has reported what changed",
+    Logger::Log::Info("FileWatcher: the owed rescan of '{}' has reported what changed",
                       PathToUtf8(m_WatchDirectory));
 }
 
@@ -1385,11 +1485,8 @@ void FileWatcher::MergeScanFolders()
 void FileWatcher::ScanFolders()
 {
     // As PollOnce: nothing is reported until every folder is read.
-    ++m_ScanNumber;
-    m_ScanModified.clear();
-    m_ScanAppeared.clear();
-    m_ScanAppearedByIdentity.clear();
-    const auto record = [this](const std::filesystem::path& path, std::filesystem::file_time_type lastWrite)
+    BeginScan();
+    const auto record = [this](const PolledFileKey& path, std::filesystem::file_time_type lastWrite)
     { RecordScannedFile(path, lastWrite); };
     for (const ScanFolder& folder : m_ScanFolders)
     {
@@ -1399,11 +1496,10 @@ void FileWatcher::ScanFolders()
     ReportScanChanges(true);
 }
 
-bool FileWatcher::IsInScanFolders(const std::filesystem::path& path) const
+bool FileWatcher::IsInScanFolders(std::string_view text) const
 {
     // The walk and m_WatchDirectory / Relative spell a folder the same way, so a text compare
     // is exact. It runs once per snapshot file per scan, so it allocates nothing.
-    const std::string_view text = path.native();
     for (const ScanFolder& folder : m_ScanFolders)
     {
         std::string_view base = folder.Absolute.native();
@@ -1445,8 +1541,12 @@ std::chrono::steady_clock::time_point FileWatcher::NextDebounceDeadline() const
     auto earliest = std::chrono::steady_clock::time_point::max();
     for (const auto& pending : m_PendingEvents)
         earliest = std::min(earliest, pending.second);
-    for (const auto& held : m_PendingDeletedEvents)
-        earliest = std::min(earliest, held.second.Deadline);
+    for (const auto& [path, held] : m_PendingDeletedEvents)
+    {
+        // A deletion that waits for an owed rescan is due when that rescan has read the tree.
+        if (!m_LostEventsRescanOwed || IsNewPathRuledOut(held))
+            earliest = std::min(earliest, held.Deadline);
+    }
     return earliest;
 }
 
@@ -1473,28 +1573,42 @@ void FileWatcher::PollOnce()
     // Nothing is reported until the walk completes: a walk that throws or stops
     // reports nothing and leaves the snapshot as it was, so the next walk reports
     // each change once.
+    BeginScan();
+    for (auto& [path, held] : m_PendingDeletedEvents)
+        ++held.ScansStarted;
+    const bool walked = ForEachWatchedFile(
+        [this](const PolledFileKey& path, std::filesystem::file_time_type lastWrite)
+        { RecordScannedFile(path, lastWrite); });
+    if (!walked)
+        return;
+    m_LastWholeScan = m_ScanNumber;
+    m_LostEventsRescanOwed = false;
+    ReportScanChanges(false);
+}
+
+void FileWatcher::BeginScan()
+{
     ++m_ScanNumber;
     m_ScanModified.clear();
     m_ScanAppeared.clear();
     m_ScanAppearedByIdentity.clear();
-    const bool walked = ForEachWatchedFile(
-        [this](const std::filesystem::path& path, std::filesystem::file_time_type lastWrite)
-        { RecordScannedFile(path, lastWrite); });
-    if (!walked)
-        return;
-    ReportScanChanges(false);
 }
 
-void FileWatcher::RecordScannedFile(const std::filesystem::path& path, std::filesystem::file_time_type lastWrite)
+void FileWatcher::RecordAppearedFile(const PolledFileKey& path, std::filesystem::file_time_type lastWrite)
+{
+    const PolledFile scanned{lastWrite, ReadFileIdentity(path), m_ScanNumber};
+    // The first file with an identity wins: hard links share one.
+    if (scanned.Identity.Valid)
+        m_ScanAppearedByIdentity.emplace(scanned.Identity, m_ScanAppeared.size());
+    m_ScanAppeared.push_back(AppearedFile{path, scanned, false});
+}
+
+void FileWatcher::RecordScannedFile(const PolledFileKey& path, std::filesystem::file_time_type lastWrite)
 {
     const auto previous = m_PolledFiles.find(path);
     if (previous == m_PolledFiles.end())
     {
-        const PolledFile scanned{lastWrite, ReadFileIdentity(path), m_ScanNumber};
-        // The first file with an identity wins: hard links share one.
-        if (scanned.Identity.Valid)
-            m_ScanAppearedByIdentity.emplace(scanned.Identity, m_ScanAppeared.size());
-        m_ScanAppeared.push_back(AppearedFile{path, scanned, false});
+        RecordAppearedFile(path, lastWrite);
         return;
     }
 
@@ -1505,6 +1619,26 @@ void FileWatcher::RecordScannedFile(const std::filesystem::path& path, std::file
 }
 
 void FileWatcher::ReportScanChanges(bool inScanFoldersOnly)
+{
+    ReportModifiedFiles();
+    ReportGoneFiles(inScanFoldersOnly);
+    ReportAppearedFiles();
+}
+
+void FileWatcher::ReportModifiedFiles()
+{
+    for (const ModifiedFile& modified : m_ScanModified)
+    {
+        modified.Entry->second = modified.Scanned;
+        FileChangeEvent event;
+        event.Path = modified.Entry->first;
+        event.Type = FileChangeType::Modified;
+        event.Timestamp = modified.Scanned.LastWrite;
+        NotifyFileChange(event);
+    }
+}
+
+void FileWatcher::ReportGoneFiles(bool inScanFoldersOnly)
 {
 #ifndef PLATFORM_WINDOWS
     // A file that the scan did not read keeps its entry: mark it as found, so the gone pass skips it.
@@ -1519,62 +1653,62 @@ void FileWatcher::ReportScanChanges(bool inScanFoldersOnly)
 #else
     (void)inScanFoldersOnly;
 #endif
-    for (const ModifiedFile& modified : m_ScanModified)
-    {
-        modified.Entry->second = modified.Scanned;
-        FileChangeEvent event;
-        event.Path = modified.Entry->first;
-        event.Type = FileChangeType::Modified;
-        event.Timestamp = modified.Scanned.LastWrite;
-        NotifyFileChange(event);
-    }
-
-    // Every path the previous scan saw that is gone now. Its identity showing
-    // up under a new path in this scan, with the timestamp it had, is a
-    // rename; anything else was deleted. The timestamp is part of the match
-    // because an inode is not unique over time: ext4 and xfs hand a deleted
-    // file's inode to the next file created, so within one poll "delete A,
-    // create B" can present B under A's identity. rename() preserves mtime
-    // and a new file has a new one, so a mismatch falls through to
-    // Deleted + Created; a rename followed by an edit inside one poll takes
-    // that path too, which is what every poll reported before pairing.
+    // Every path the previous scan saw that is gone now. The file at a new path in this scan is
+    // a rename; anything else is deleted, until a later scan finds the file. A scan can miss a path that has a file:
+    // a link without its target, or the old spelling on a filesystem that ignores case.
     bool anyGone = false;
-    for (const auto& [path, polled] : m_PolledFiles)
+    for (auto& [path, polled] : m_PolledFiles)
     {
-        if (polled.LastScan == m_ScanNumber)
+        const bool found = polled.LastScan == m_ScanNumber;
+        // A file that moves during the scan can be found at its old path and at its new one, and so can a file whose
+        // old folder this scan did not read.
+        AppearedFile* const moved = FindNewPathOf(path, polled);
+        if (moved == nullptr && (found || !IsNoFileAt(path)))
+        {
+            polled.LastScan = m_ScanNumber;
             continue;
+        }
         anyGone = true;
-
+        if (moved != nullptr)
+        {
+            // Drops the entry below, also when the scan found the old path.
+            polled.LastScan = 0;
+            ReportMove(path, *moved);
+            continue;
+        }
         FileChangeEvent event;
-        auto renamedTo = polled.Identity.Valid ? m_ScanAppearedByIdentity.find(polled.Identity)
-                                               : m_ScanAppearedByIdentity.end();
-        if (renamedTo != m_ScanAppearedByIdentity.end() &&
-            m_ScanAppeared[renamedTo->second].Scanned.LastWrite != polled.LastWrite)
-        {
-            renamedTo = m_ScanAppearedByIdentity.end();
-        }
-        if (renamedTo != m_ScanAppearedByIdentity.end())
-        {
-            AppearedFile& renamed = m_ScanAppeared[renamedTo->second];
-            renamed.IsRenameTarget = true;
-            event.Path = renamed.Path;
-            event.OldPath = path;
-            event.Type = FileChangeType::Renamed;
-            event.Timestamp = renamed.Scanned.LastWrite;
-            m_ScanAppearedByIdentity.erase(renamedTo);
-            Logger::Log::Debug("FileWatcher: '{}' -> '{}' paired as a rename by file identity",
-                               PathToUtf8(event.OldPath), PathToUtf8(event.Path));
-        }
-        else
-        {
-            event.Path = path;
-            event.Type = FileChangeType::Deleted;
-            event.Timestamp = std::filesystem::file_time_type::clock::now();
-        }
-        NotifyFileChange(event);
+        event.Path = path;
+        event.Type = FileChangeType::Deleted;
+        event.Timestamp = std::filesystem::file_time_type::clock::now();
+        HoldDeletedEvent(event, polled);
     }
+
     if (anyGone)
         erase_if(m_PolledFiles, [this](const auto& entry) { return entry.second.LastScan != m_ScanNumber; });
+}
+
+void FileWatcher::ReportAppearedFiles()
+{
+    // A path that came back is a replaced file, whatever became of the file that was there.
+    if (!m_PendingDeletedEvents.empty())
+    {
+        for (const AppearedFile& appeared : m_ScanAppeared)
+            m_PendingDeletedEvents.erase(appeared.Path);
+    }
+
+    // The files that an earlier scan missed.
+    for (auto held = m_PendingDeletedEvents.begin(); held != m_PendingDeletedEvents.end();)
+    {
+        AppearedFile* const moved = FindNewPathOf(SnapshotKeyOf(held->first), held->second.File);
+        if (moved == nullptr)
+        {
+            ++held;
+            continue;
+        }
+        const std::filesystem::path oldPath = held->first;
+        held = m_PendingDeletedEvents.erase(held);
+        ReportMove(oldPath, *moved);
+    }
 
     for (AppearedFile& appeared : m_ScanAppeared)
     {
@@ -1590,24 +1724,142 @@ void FileWatcher::ReportScanChanges(bool inScanFoldersOnly)
     }
 }
 
+FileWatcher::AppearedFile* FileWatcher::FindNewPathOf(const PolledFileKey& oldPath, const PolledFile& file)
+{
+    if (m_ScanAppearedByIdentity.empty() || !file.Identity.Valid)
+        return nullptr;
+    const auto found = m_ScanAppearedByIdentity.find(file.Identity);
+    if (found == m_ScanAppearedByIdentity.end() || !file.IsMovedTo(m_ScanAppeared[found->second].Scanned))
+        return nullptr;
+    AppearedFile& appeared = m_ScanAppeared[found->second];
+    return HasLeftFor(oldPath, appeared.Path) ? &appeared : nullptr;
+}
+
+void FileWatcher::ReportMove(const std::filesystem::path& oldPath, AppearedFile& moved)
+{
+    moved.IsRenameTarget = true;
+    m_ScanAppearedByIdentity.erase(moved.Scanned.Identity);
+
+    FileChangeEvent event;
+    event.Path = moved.Path;
+    event.OldPath = oldPath;
+    event.Type = FileChangeType::Renamed;
+    event.Timestamp = moved.Scanned.LastWrite;
+    Logger::Log::Debug("FileWatcher: '{}' -> '{}' paired as a rename by file identity",
+                       PathToUtf8(event.OldPath), PathToUtf8(event.Path));
+    NotifyFileChange(event);
+}
+
+void FileWatcher::HoldDeletedEvent(const FileChangeEvent& event, const PolledFile& file)
+{
+    if (!m_Callback || !ShouldWatchFile(event.Path))
+        return;
+
+    // A replace-rename (or a delete-then-rewrite save) makes the path reappear within the hold
+    // window, and tearing down the asset's registration in between would lose
+    // its identity. ProcessReadyDebouncedEvents fires the survivors.
+    const auto now = std::chrono::steady_clock::now();
+    m_PendingEvents.erase(event.Path);
+    m_LastEventTimes[event.Path] = now;
+    m_PendingDeletedEvents[event.Path] = {event, file, m_ScanNumber, now + kDeletedEventHold, 0};
+}
+
+std::optional<std::filesystem::path> FileWatcher::TakeHeldDeletedOf(const std::filesystem::path& newPath,
+                                                                    const PolledFile& file)
+{
+    const auto held = std::find_if(m_PendingDeletedEvents.begin(), m_PendingDeletedEvents.end(),
+                                   [&](const auto& entry)
+                                   {
+                                       return entry.first != newPath && entry.second.File.IsMovedTo(file) &&
+                                              HasLeftFor(entry.first, newPath);
+                                   });
+    if (held == m_PendingDeletedEvents.end())
+        return std::nullopt;
+    std::filesystem::path oldPath = held->first;
+    m_PendingDeletedEvents.erase(held);
+    return oldPath;
+}
+
+bool FileWatcher::IsNewPathRuledOut([[maybe_unused]] const PendingDeletedEvent& held) const
+{
+#ifdef PLATFORM_WINDOWS
+    // The platform reports the new path itself, right after the removal, unless that event was lost.
+    if (!m_LostEventsRescanOwed)
+        return true;
+#endif
+    // Under a root that is gone no scan can look for a new path.
+    return m_LastWholeScan > held.MissedInScan || held.ScansStarted >= kMaxScansOfAHold || m_WatchDirectoryMissing;
+}
+
+std::vector<FileChangeEvent> FileWatcher::TakeCertainDeletes()
+{
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<PendingDeletedEvent> due;
+    for (auto held = m_PendingDeletedEvents.begin(); held != m_PendingDeletedEvents.end();)
+    {
+        if (now < held->second.Deadline || !IsNewPathRuledOut(held->second))
+        {
+            ++held;
+            continue;
+        }
+        due.push_back(std::move(held->second));
+        held = m_PendingDeletedEvents.erase(held);
+    }
+    if (due.empty())
+        return {};
+
+    const auto uncertain = std::stable_partition(due.begin(), due.end(), [](const PendingDeletedEvent& held)
+                                                 { return IsNoFileAt(held.Event.Path); });
+    // The root is the last look: under a root that goes meanwhile no path has a file.
+    const bool isTreeThere = IsWatchedTreeThere();
+    const auto firstKept = isTreeThere ? uncertain : due.begin();
+    for (auto kept = firstKept; kept != due.end(); ++kept)
+    {
+        // A deleted folder has no entry.
+        if (kept->File.Identity.Valid)
+            m_PolledFiles.try_emplace(SnapshotKeyOf(kept->Event.Path), kept->File);
+    }
+    // A platform that reports each change makes no scan by itself. A root that comes back is scanned.
+    if (isTreeThere && firstKept != due.end())
+        OweRescan();
+
+    std::vector<FileChangeEvent> deleted;
+    deleted.reserve(static_cast<size_t>(firstKept - due.begin()));
+    for (auto gone = due.begin(); gone != firstKept; ++gone)
+        deleted.push_back(std::move(gone->Event));
+    return deleted;
+}
+
+bool FileWatcher::IsWatchedTreeThere()
+{
+    std::error_code ec;
+    if (!std::filesystem::exists(m_WatchDirectory, ec) || ec)
+        return false;
+    const bool isEmpty = std::filesystem::is_empty(m_WatchDirectory, ec);
+    if (ec)
+        return false;
+    const uint64 volume = ReadFileIdentity(m_WatchDirectory).Volume;
+    if (!isEmpty)
+        m_TreeVolume = volume;
+    return volume == m_TreeVolume;
+}
+
+void FileWatcher::LookForNewPathsOfDueDeletes()
+{
+    const auto now = std::chrono::steady_clock::now();
+    const bool scanDue = std::any_of(m_PendingDeletedEvents.begin(), m_PendingDeletedEvents.end(),
+                                     [&](const auto& entry)
+                                     { return now >= entry.second.Deadline && !IsNewPathRuledOut(entry.second); });
+    if (scanDue && !m_LostEventsRescanOwed && CheckWatchRootPresent())
+        ScanWholeTree();
+}
+
 void FileWatcher::NotifyFileChangeDebounced(const FileChangeEvent& event)
 {
     if (!m_Callback)
         return;
 
     const auto now = std::chrono::steady_clock::now();
-
-    // Hold Deleted events instead of firing them: a replace-rename (or a
-    // delete-then-rewrite save) makes the path reappear within the hold
-    // window, and tearing down the asset's registration in between would lose
-    // its identity. ProcessReadyDebouncedEvents fires the survivors.
-    if (event.Type == FileChangeType::Deleted)
-    {
-        m_PendingEvents.erase(event.Path);
-        m_LastEventTimes[event.Path] = now;
-        m_PendingDeletedEvents[event.Path] = {event, now + kDeletedEventHold};
-        return;
-    }
 
     // Preserve semantics for Created/Renamed and ensure oldPath isn't lost:
     // only debounce Modified events.
@@ -1679,6 +1931,7 @@ void FileWatcher::ProcessReadyDebouncedEvents()
 {
     if (m_PendingEvents.empty() && m_PendingDeletedEvents.empty())
         return;
+    LookForNewPathsOfDueDeletes();
 
     auto now = std::chrono::steady_clock::now();
     std::vector<std::filesystem::path> readyEvents;
@@ -1712,22 +1965,7 @@ void FileWatcher::ProcessReadyDebouncedEvents()
         }
     }
 
-    // Held Deleted events that survived the hold window are real deletions.
-    std::vector<FileChangeEvent> readyDeleted;
-    for (auto it = m_PendingDeletedEvents.begin(); it != m_PendingDeletedEvents.end();)
-    {
-        if (now >= it->second.Deadline)
-        {
-            readyDeleted.push_back(it->second.Event);
-            it = m_PendingDeletedEvents.erase(it);
-        }
-        else
-        {
-            ++it;
-        }
-    }
-
-    for (const auto& event : readyDeleted)
+    for (const FileChangeEvent& event : TakeCertainDeletes())
     {
         if (m_Callback && ShouldWatchFile(event.Path))
         {

@@ -83,9 +83,6 @@ class TextureCookUsageTag : public testing::Test
         config.WorkspaceDirectory = s_Workspace.string();
         config.EnableEditor = false;
         ASSERT_TRUE(engine.Initialize(config));
-        // As in the editor, the only host that writes these tags: an async reload's payload is
-        // adopted by the asset hot-reload drain.
-        engine.GetAssetManager().SetHotReloadEnabled(true);
     }
 
     static void TearDownTestSuite()
@@ -208,7 +205,7 @@ class TextureCookUsageTag : public testing::Test
             }
             if (step.ReadAsset)
             {
-                std::ifstream file(metadata.Path, std::ios::binary);
+                std::ifstream file(metadata.Path.OnDisk(), std::ios::binary);
                 const std::vector<uint8> bytes{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
                 state.AssetBytes = ByteBuffer::CopyOf(bytes);
             }
@@ -450,6 +447,49 @@ TEST_F(TextureCookUsageTag, ChangingATexturesTypeRecooksItWithAndWithoutTheVaria
     setType("color");
     EXPECT_TRUE(PumpUntil([&] { return ResidentFormat(loaded) == TextureFormat::BC7 && companionOf(loaded) == nullptr; }))
         << "after the change back to colour, the companion must be gone";
+}
+
+// A second bind of the session can ask for a reload under settings that the first load already read. The cooked
+// artifact is then the one that the texture holds: it keeps its payload, and nothing uploads it again.
+TEST_F(TextureCookUsageTag, AReloadThatEndsAtTheArtifactTheTextureHoldsKeepsItsPayload)
+{
+    if (!IsTextureCookEncoderAvailable())
+        GTEST_SKIP() << "BC encoder unavailable";
+    TextureAsset::SetGpuTranscodeTarget(TextureGpuTranscodeTarget::BC7);
+    GUID texture;
+    const fs::path path = WriteTexture(texture, 16);
+    ASSERT_FALSE(texture.IsNull());
+    ASSERT_TRUE(Assets().GetRegistry().SetMetaValue(path, kTextureUsageMetaKey, "packed"));
+    const AssetLoadHandle load = Assets().LoadAsset(texture, [](Result<SharedPtr<Asset>, AssetError>) {});
+    ASSERT_TRUE(PumpUntil([&] { return load.IsComplete(); }));
+    const auto loaded = std::dynamic_pointer_cast<TextureAsset>(load.GetResult());
+    ASSERT_NE(loaded, nullptr);
+    ASSERT_EQ(loaded->GetFormat(), TextureFormat::BC7);
+
+    size_t reloads = 0;
+    size_t unchanged = 0;
+    AssetEventDispatcher& events = Assets().GetEventDispatcher();
+    const auto callback = events.AddCallback(
+        [&](const AssetEvent& event)
+        {
+            if (event.AssetGuid != texture)
+                return;
+            reloads += event.EventType == AssetEventType::AssetReloaded ? 1 : 0;
+            unchanged += event.EventType == AssetEventType::AssetReloadUnchanged ? 1 : 0;
+        });
+    const void* const payload = loaded->GetPixelData();
+    m_Textures.RequestRecook(texture, AssetLoadPriority::High);
+    EXPECT_TRUE(PumpUntil([&] { return !Assets().IsReloadInFlight(texture); }));
+    EXPECT_EQ(loaded->GetPixelData(), payload) << "the reload decoded the artifact that the texture holds";
+    EXPECT_EQ(reloads, 0u);
+    EXPECT_EQ(unchanged, 1u);
+
+    ASSERT_TRUE(Assets().GetRegistry().SetMetaValue(path, kTextureUsageMetaKey, "mask"));
+    m_Textures.RequestRecook(texture, AssetLoadPriority::High);
+    EXPECT_TRUE(PumpUntil([&] { return !Assets().IsReloadInFlight(texture); }));
+    EXPECT_EQ(loaded->GetFormat(), TextureFormat::BC4);
+    EXPECT_EQ(reloads, 1u);
+    events.RemoveCallback(callback);
 }
 
 // A colour texture a data slot also binds: no one cooked artefact serves both, so the tag the

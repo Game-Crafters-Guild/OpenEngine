@@ -15,6 +15,12 @@ bool SplineObservedInputs::operator==(const SplineObservedInputs& other) const
            std::memcmp(FrameMatrix.Data(), other.FrameMatrix.Data(), sizeof(float32) * 16u) == 0;
 }
 
+bool SplineChangedSince(const SplineECS::SplineService& splineService, const SplineObservedInputs& seen)
+{
+    const auto* data = splineService.GetSplineData(SplineECS::SplineHandle(seen.DataIndex, seen.DataGeneration));
+    return data ? data->Version != seen.SplineVersion || data->IsValid() != seen.Valid : seen.Valid;
+}
+
 SplineObservedInputs ObserveSpline(const SplineECS::SplineService& splineService,
                                    uint32 dataIndex,
                                    uint32 dataGeneration,

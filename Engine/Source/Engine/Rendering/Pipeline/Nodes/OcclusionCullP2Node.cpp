@@ -38,7 +38,7 @@ void OcclusionCullP2Node::DeclareForView(ViewDeclare& d)
     // sit after HZBBuild in the blueprint). Its mip count drives the shader's
     // mip clamp. When "View.HZB" is unpublished (node unwired) the texture is
     // invalid and ScheduleOcclusionCullPass no-ops, leaving the reservation
-    // unconsumed — safe while ScatterB is unwired.
+    // unconsumed: phase B's slice keeps what phase A wrote.
     const RenderGraph::RGTexture hzb = d.ResolveTexture(m_InputKey);
     uint32_t mipCount = 0u;
     if (hzb.IsValid())

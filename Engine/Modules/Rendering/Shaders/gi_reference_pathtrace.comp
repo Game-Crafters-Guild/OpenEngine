@@ -1,0 +1,936 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Hardware ray-query reference path tracer for indoor and outdoor GI validation (modes: 0 Full, 1 IndirectDiffuse, 2 AirPoints).
+// Models Lambertian meshes, Form 1 terrain height clipmap, analytic calm water planes (Fresnel F0 = 0.02 + diffuse),
+// emissives, analytic NEE, sky radiance cube mip 0, alpha cutouts, back-face blocking, and Russian roulette.
+
+#include "Includes/ddgi_trace_common.glsl"
+#include "Includes/surface_io.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const float GE_GIREF_PI = 3.14159265358979323846;
+const float GE_GIREF_RAY_EPS = 1.0e-4;
+const float GE_GIREF_T_MAX = 1.0e5;
+// Mirrors Rendering::kInstanceFlagDoubleSided (GPUInstanceDepthClass.h).
+const uint GE_GIREF_INSTANCE_FLAG_DOUBLE_SIDED = 1u << 12u;
+
+const uint GE_GIREF_MODE_FULL = 0u;
+const uint GE_GIREF_MODE_INDIRECT_DIFFUSE = 1u;
+const uint GE_GIREF_MODE_AIR_POINTS = 2u;
+
+const uint GE_GIREF_HIT_NONE = 0u;
+const uint GE_GIREF_HIT_MESH = 1u;
+const uint GE_GIREF_HIT_TERRAIN = 2u;
+const uint GE_GIREF_HIT_WATER = 3u;
+const float GE_GIREF_WATER_F0 = 0.02;
+
+struct GE_GIAirPointDesc
+{
+    vec4 PositionAndFlag;  // xyz = world position, w > 0.5 = full-sphere mean irradiance
+    vec4 NormalAndPad;     // xyz = hemisphere unit normal (when w <= 0.5), w = unused
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer DDGIInstanceBuffer
+{
+    GE_DDGIInstance ge_ddgiInstances[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer DDGIMaterialBuffer
+{
+    GE_DDGIMaterialData ge_ddgiMaterials[];
+};
+#include "Includes/material_row_index.glsl"
+
+layout(std430, set = 0, binding = 2) readonly buffer DDGILightBuffer
+{
+    uvec4 ge_ddgiLightHeader;  // x = analytic light count
+    GE_DDGILightPacked ge_ddgiLights[];
+};
+
+layout(set = 0, binding = 3) uniform samplerCube ge_giSkyRadiance;
+
+layout(std430, set = 0, binding = 4) readonly buffer DDGIMeshGeometryBuffer
+{
+    GE_MeshGeometryDesc ge_ddgiMeshGeometry[];
+};
+
+layout(std140, set = 0, binding = 5) uniform GIReferenceParamsBlock
+{
+    mat4 uInvViewProjCamRel; // clip (NDC, reverse-Z) -> camera-relative offset (world - uCameraPosWS.xyz)
+    vec4 uCameraPosWS; // xyz = world eye position; w > 0.5 = editor 2D orthographic view (rays start on the near plane)
+    uvec4 uDispatch0;    // x = width, y = height, z = mode, w = lightCount
+    uvec4 uDispatch1;    // x = sampleBase, y = samplesPerDispatch, z = maxBounces, w = rrStartBounce
+    uvec4 uDispatch2;    // x = airPointCount, y = seedSalt, z = waterEnabled, w = pad
+    vec4 uSceneParams;   // x = skyIntensityScale, y = rayBiasScale, z = pad, w = pad
+    uvec4 uClipmapHeader;                  // x = levelCount, y = res, z = floatBitsToUint(baseTexel), w = maxSteps
+    vec4 uClipmapLevelOriginRelXZTexel[9]; // x = relX, y = relZ, z = texelSize, w = invTexelSize
+    uvec4 uClipmapLevelStorageOrigin[9];   // x = originX & 255, y = originZ & 255, z = 0, w = 0
+    vec4 uClipmapCurvatureParams;          // x = tanOriginRelX, y = tanOriginRelZ, z = kappa, w = planetRadius
+    vec4 uClipmapTangentRight;             // xyz = Right, w = 0
+    vec4 uClipmapTangentUp;                // xyz = Up, w = tanOriginRelY
+    vec4 uClipmapTangentForward;           // xyz = Forward, w = 0
+} GIReferenceParams;
+
+layout(set = 0, binding = 6, rgba32f) uniform image2D uAccumTarget;
+
+layout(std430, set = 0, binding = 7) readonly buffer GIAirPointInput
+{
+    GE_GIAirPointDesc ge_giAirPoints[];
+};
+
+layout(std430, set = 0, binding = 8) buffer GIAirPointAccum
+{
+    vec4 ge_giAirPointAccum[];
+};
+
+layout(set = 0, binding = 9) uniform accelerationStructureEXT uTlas;
+
+layout(set = 0, binding = 10) uniform sampler2DArray ge_ddgiMapAtlas;
+
+layout(std430, set = 0, binding = 11) readonly buffer DDGIMapTable
+{
+    GE_DDGIMaterialMapRecord ge_ddgiMapTable[];
+};
+
+layout(std430, set = 0, binding = 12) readonly buffer DDGISkinnedRowMap
+{
+    uint ge_ddgiSkinnedRowMap[];
+};
+
+layout(std430, set = 0, binding = 13) readonly buffer DDGISkinnedGeomRows
+{
+    GE_MeshGeometryDesc ge_ddgiSkinnedGeomRows[];
+};
+
+layout(set = 0, binding = 14) uniform usampler2DArray uClipmapBase;
+
+layout(set = 0, binding = 15) uniform sampler2DArray uClipmapMinMax;
+
+struct GE_GIWaterPlaneRecordRaw
+{
+    vec4 PlaneMeta;
+    vec4 BoundsXZ;
+    vec4 BaseColorPriority;
+    vec4 Optics;
+};
+
+layout(std430, set = 0, binding = 16) readonly buffer GIWaterPlaneBuffer
+{
+    uvec4 uWaterHeader;
+    GE_GIWaterPlaneRecordRaw uWaterPlanes[64];
+    vec4 uWaterPolyVertPairs[256];
+};
+
+layout(std430, set = 0, binding = 17) buffer GITerrainCounters
+{
+    uint ge_giTerrainStepCapTerminations;
+    uint ge_giTerrainBackFacingTerminations;
+    uint ge_giTerrainCountersPad0;
+    uint ge_giTerrainCountersPad1;
+};
+
+uvec2 GE_GIClipmapFetchBase(int level, int sx, int sz)
+{
+    return texelFetch(uClipmapBase, ivec3(sx, sz, level), 0).xy;
+}
+
+vec2 GE_GIClipmapFetchMinMax(int level, int mip, int mx, int mz)
+{
+    return texelFetch(uClipmapMinMax, ivec3(mx, mz, level), mip).xy;
+}
+
+#include "Includes/gi_terrain_march.glsl"
+
+uint GE_GIWaterPlaneCount()
+{
+    return uWaterHeader.x;
+}
+
+vec4 GE_GIWaterReadPlaneMeta(uint index)
+{
+    return uWaterPlanes[index].PlaneMeta;
+}
+
+vec4 GE_GIWaterReadPlaneBounds(uint index)
+{
+    return uWaterPlanes[index].BoundsXZ;
+}
+
+vec4 GE_GIWaterReadPlaneColorPriority(uint index)
+{
+    return uWaterPlanes[index].BaseColorPriority;
+}
+
+vec2 GE_GIWaterReadPolyVert(uint vertIndex)
+{
+    vec4 pair = uWaterPolyVertPairs[vertIndex >> 1u];
+    return (vertIndex & 1u) == 0u ? vec2(pair.x, pair.y) : vec2(pair.z, pair.w);
+}
+
+#include "Includes/gi_water_trace.glsl"
+
+// Bit-level IEEE-754 finite checks survive Metal -ffast-math where isnan/isinf fold away.
+bool GE_GIREFIsFiniteFloat(float v)
+{
+    return (floatBitsToUint(v) & 0x7F800000u) != 0x7F800000u;
+}
+
+bool GE_GIREFIsFiniteVec3(vec3 v)
+{
+    return GE_GIREFIsFiniteFloat(v.x) && GE_GIREFIsFiniteFloat(v.y) && GE_GIREFIsFiniteFloat(v.z);
+}
+
+bool GE_GIREFIsFiniteVec4(vec4 v)
+{
+    return GE_GIREFIsFiniteVec3(v.xyz) && GE_GIREFIsFiniteFloat(v.w);
+}
+
+GE_GITerrainClipmapDesc GE_GIREFBuildClipmapDesc()
+{
+    GE_GITerrainClipmapDesc desc;
+    desc.LevelCount = int(GIReferenceParams.uClipmapHeader.x);
+    desc.MaxMarchSteps = int(GIReferenceParams.uClipmapHeader.w);
+    for (int i = 0; i < kGE_GIClipmapMaxLevels; ++i)
+    {
+        desc.LevelOriginRelXZTexel[i] = GIReferenceParams.uClipmapLevelOriginRelXZTexel[i];
+        desc.LevelStorageOriginX[i] = GIReferenceParams.uClipmapLevelStorageOrigin[i].x;
+        desc.LevelStorageOriginZ[i] = GIReferenceParams.uClipmapLevelStorageOrigin[i].y;
+    }
+    desc.CurvatureParams = GIReferenceParams.uClipmapCurvatureParams;
+    desc.TangentRight = GIReferenceParams.uClipmapTangentRight;
+    desc.TangentUp = GIReferenceParams.uClipmapTangentUp;
+    desc.TangentForward = GIReferenceParams.uClipmapTangentForward;
+    return desc;
+}
+
+// Slope-safe normal offset clears bilinear root rounding and cell creases without jumping over meters-tall meshes.
+float GE_GIREFTerrainSurfaceBias(float hitT, float biasScale, vec3 normalWS, float texelSize)
+{
+    float baseBias = max(GE_GIREF_RAY_EPS, hitT * biasScale);
+    float slopeScale = 1.0 / max(normalWS.y, 0.25);
+    return max(baseBias, texelSize * 0.02 * slopeScale);
+}
+
+// Altitude-scaled bias prevents fp32 plane self-intersection at high water elevations (|y| >= 1024 m).
+float GE_GIREFWaterSurfaceBias(float hitT, float biasScale, float surfaceY)
+{
+    float baseBias = max(GE_GIREF_RAY_EPS, hitT * biasScale);
+    return max(baseBias, abs(surfaceY) * 1.0e-5);
+}
+
+uint GE_GIREFPcgStep(inout uint state)
+{
+    state = state * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float GE_GIREFNextFloat(inout uint state)
+{
+    return float(GE_GIREFPcgStep(state) >> 8u) * (1.0 / 16777216.0);
+}
+
+uint GE_GIREFSeedRng(uint index, uint sampleIndex, uint seedSalt)
+{
+    uint s = index * 1664525u + 1013904223u;
+    s ^= sampleIndex * 2246822519u + 3266489917u;
+    s ^= seedSalt * 668265263u + 374761393u;
+    s = GE_GIREFPcgStep(s);
+    s = GE_GIREFPcgStep(s);
+    return s;
+}
+
+void GE_GIREFBuildOrthonormalBasis(vec3 n, out vec3 tangent, out vec3 bitangent)
+{
+    float s = n.z >= 0.0 ? 1.0 : -1.0;
+    float a = -1.0 / (s + n.z);
+    float b = n.x * n.y * a;
+    tangent = vec3(1.0 + s * n.x * n.x * a, s * b, -s * n.x);
+    bitangent = vec3(b, s + n.y * n.y * a, -n.y);
+}
+
+vec3 GE_GIREFSampleCosineHemisphere(vec3 n, float u1, float u2)
+{
+    float r = sqrt(clamp(u1, 0.0, 1.0));
+    float phi = 2.0 * GE_GIREF_PI * u2;
+    float x = r * cos(phi);
+    float y = r * sin(phi);
+    float z = sqrt(max(1.0 - u1, 0.0));
+    vec3 t;
+    vec3 b;
+    GE_GIREFBuildOrthonormalBasis(n, t, b);
+    return normalize(t * x + b * y + n * z);
+}
+
+vec3 GE_GIREFSampleUniformSphere(float u1, float u2)
+{
+    float z = 1.0 - 2.0 * u1;
+    float r = sqrt(max(1.0 - z * z, 0.0));
+    float phi = 2.0 * GE_GIREF_PI * u2;
+    return vec3(r * cos(phi), r * sin(phi), z);
+}
+
+GE_MeshGeometryDesc GE_GIREFFetchMeshDesc(int instanceIdx, GE_DDGIInstance inst)
+{
+    uint skinnedRow = uint(instanceIdx) < uint(ge_ddgiSkinnedRowMap.length())
+                          ? ge_ddgiSkinnedRowMap[instanceIdx]
+                          : 0xFFFFFFFFu;
+    return skinnedRow != 0xFFFFFFFFu ? ge_ddgiSkinnedGeomRows[skinnedRow]
+                                     : ge_ddgiMeshGeometry[inst.meshIndex];
+}
+
+bool GE_GIREFAcceptAlphaCandidate(int instanceIdx, uint primitiveIdx, vec2 bary)
+{
+    GE_DDGIInstance inst = ge_ddgiInstances[instanceIdx];
+    uint mapRow = GE_MATERIAL_ROW_INDEX(ge_ddgiMapTable, inst.materialIndex);
+    GE_DDGIMaterialMapRecord maps = ge_ddgiMapTable[mapRow];
+    float alphaCutoff = maps.Layers.w;
+    if (alphaCutoff <= 0.0)
+        return true;
+
+    // Baked diffuse layers already carry baseColor.a * albedo.a in alpha; unmapped/overflow uses flat alpha.
+    float opacity;
+    if (maps.Layers.x >= 0.0)
+    {
+        GE_MeshGeometryDesc mesh = GE_GIREFFetchMeshDesc(instanceIdx, inst);
+        vec2 hitUV = GE_DDGITriangleUV(mesh, primitiveIdx, bary);
+        uint matRow = GE_MATERIAL_ROW_INDEX(ge_ddgiMaterials, inst.materialIndex);
+        vec2 mapUV = GE_TransformUV(hitUV, ge_ddgiMaterials[matRow].TextureST[0],
+                                    ge_ddgiMaterials[matRow].TextureST2[0]);
+        opacity = textureLod(ge_ddgiMapAtlas, vec3(mapUV, maps.Layers.x), 0.0).a;
+    }
+    else
+    {
+        GE_DDGIMaterialData mat =
+            ge_ddgiMaterials[GE_MATERIAL_ROW_INDEX(ge_ddgiMaterials, inst.materialIndex)];
+        opacity = GE_DDGIMatBaseColor(mat).a;
+    }
+    return opacity >= alphaCutoff;
+}
+
+struct GE_GIREFHit
+{
+    uint Kind;
+    float HitT;
+    int InstanceIdx;
+    uint PrimitiveIdx;
+    vec2 Barycentrics;
+    bool FrontFace;
+    vec3 SurfaceNormalWS;
+    vec3 SurfaceBaseColor;
+    float SurfaceTexelSize;
+    bool StepCapHit;
+};
+
+GE_GIREFHit GE_GIREFTraceClosest(vec3 origin, vec3 dir, float tMin, float tMax)
+{
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, uTlas, gl_RayFlagsNoOpaqueEXT, 0xFFu, origin, tMin, dir, tMax);
+    while (rayQueryProceedEXT(rq))
+    {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT)
+        {
+            int candInst = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+            uint candPrim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
+            vec2 candBary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+            if (GE_GIREFAcceptAlphaCandidate(candInst, candPrim, candBary))
+                rayQueryConfirmIntersectionEXT(rq);
+        }
+    }
+
+    GE_GIREFHit result;
+    result.Kind = GE_GIREF_HIT_NONE;
+    result.HitT = 0.0;
+    result.InstanceIdx = 0;
+    result.PrimitiveIdx = 0u;
+    result.Barycentrics = vec2(0.0);
+    result.FrontFace = true;
+    result.SurfaceNormalWS = vec3(0.0, 1.0, 0.0);
+    result.SurfaceBaseColor = vec3(0.0);
+    result.SurfaceTexelSize = 0.0;
+    result.StepCapHit = false;
+
+    float bestT = tMax;
+    if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+    {
+        result.Kind = GE_GIREF_HIT_MESH;
+        result.HitT = rayQueryGetIntersectionTEXT(rq, true);
+        result.InstanceIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+        result.PrimitiveIdx = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+        result.Barycentrics = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+        result.FrontFace = rayQueryGetIntersectionFrontFaceEXT(rq, true);
+        bestT = result.HitT;
+    }
+
+    if (GIReferenceParams.uClipmapHeader.x > 0u)
+    {
+        GE_GITerrainClipmapDesc clipDesc = GE_GIREFBuildClipmapDesc();
+        GE_GITerrainMarchHit terrainHit = GE_GITerrainMarch(clipDesc, origin, dir, tMin, bestT);
+        if (terrainHit.Hit && terrainHit.HitT >= tMin &&
+            (result.Kind == GE_GIREF_HIT_NONE || terrainHit.HitT < bestT))
+        {
+            bestT = terrainHit.HitT;
+            result.Kind = GE_GIREF_HIT_TERRAIN;
+            result.HitT = terrainHit.HitT;
+            result.FrontFace = true;
+            result.SurfaceNormalWS = terrainHit.NormalWS;
+            result.SurfaceBaseColor = terrainHit.BaseColor;
+            int hitLv = clamp(terrainHit.HitLevel, 0, kGE_GIClipmapMaxLevels - 1);
+            result.SurfaceTexelSize = clipDesc.LevelOriginRelXZTexel[hitLv].z;
+            result.StepCapHit = terrainHit.StepCapHit;
+        }
+    }
+
+    if (GIReferenceParams.uDispatch2.z != 0u && uWaterHeader.x > 0u)
+    {
+        GE_GIWaterHit waterHit = GE_GIWaterTrace(origin, dir, tMin, bestT);
+        if (waterHit.Hit && waterHit.HitT >= tMin &&
+            (result.Kind == GE_GIREF_HIT_NONE || waterHit.HitT < bestT))
+        {
+            bestT = waterHit.HitT;
+            result.Kind = GE_GIREF_HIT_WATER;
+            result.HitT = waterHit.HitT;
+            result.FrontFace = dir.y < 0.0;
+            result.SurfaceNormalWS = waterHit.NormalWS;
+            result.SurfaceBaseColor = waterHit.BaseColor;
+            result.SurfaceTexelSize = 0.0;
+            result.StepCapHit = false;
+        }
+    }
+
+    return result;
+}
+
+bool GE_GIREFIsOccluded(vec3 origin, vec3 dir, float tMin, float tMax)
+{
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, uTlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsNoOpaqueEXT,
+                          0xFFu, origin, tMin, dir, tMax);
+    while (rayQueryProceedEXT(rq))
+    {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT)
+        {
+            int candInst = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+            uint candPrim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
+            vec2 candBary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+            if (GE_GIREFAcceptAlphaCandidate(candInst, candPrim, candBary))
+            {
+                rayQueryConfirmIntersectionEXT(rq);
+                rayQueryTerminateEXT(rq);
+            }
+        }
+    }
+    if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+        return true;
+
+    if (GIReferenceParams.uClipmapHeader.x > 0u)
+    {
+        GE_GITerrainClipmapDesc clipDesc = GE_GIREFBuildClipmapDesc();
+        GE_GITerrainMarchHit terrainHit = GE_GITerrainMarch(clipDesc, origin, dir, tMin, tMax);
+        if (terrainHit.Hit && terrainHit.HitT >= tMin && terrainHit.HitT <= tMax)
+        {
+            if (terrainHit.StepCapHit)
+                atomicAdd(ge_giTerrainStepCapTerminations, 1u);
+            return true;
+        }
+    }
+
+    if (GIReferenceParams.uDispatch2.z != 0u && uWaterHeader.x > 0u)
+    {
+        GE_GIWaterHit waterHit = GE_GIWaterTrace(origin, dir, tMin, tMax);
+        if (waterHit.Hit && waterHit.HitT >= tMin && waterHit.HitT <= tMax)
+            return true;
+    }
+
+    return false;
+}
+
+vec3 GE_GIREFSafeAreaRight(vec3 normal, vec3 hintRight)
+{
+    vec3 right = hintRight - normal * dot(hintRight, normal);
+    if (dot(right, right) < 1.0e-6)
+    {
+        vec3 fallback = abs(normal.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+        return normalize(cross(fallback, normal));
+    }
+    return normalize(right);
+}
+
+vec3 GE_GIREFEvaluateDirectNEE(vec3 hitPosWS, vec3 hitNormalWS, vec3 albedo, uint lightCount,
+                               float surfaceBias, inout uint rng)
+{
+    vec3 origin = hitPosWS + hitNormalWS * surfaceBias;
+    vec3 result = vec3(0.0);
+    for (uint i = 0u; i < lightCount; ++i)
+    {
+        GE_DDGILightPacked lp = ge_ddgiLights[i];
+        if (lp.meta.w == 0u)
+            continue;
+        uint type = lp.meta.x;
+        // Accept only analytic lights (0=Dir, 1=Point, 2=Spot, 4=Area); skip DDGI proxies (3) and Volume (5).
+        if (type != 0u && type != 1u && type != 2u && type != 4u)
+            continue;
+
+        vec3 toLight;
+        float dist = GE_GIREF_T_MAX;
+        float weight = 1.0;
+        float effectiveRange = lp.posRange.w;
+
+        if (type == 0u)
+        {
+            toLight = normalize(-lp.dirIntensity.xyz);
+        }
+        else if (type == 4u)
+        {
+            vec3 lightCenter = lp.posRange.xyz;
+            vec3 lightNormal = normalize(lp.dirIntensity.xyz);
+            vec3 right = GE_GIREFSafeAreaRight(lightNormal, lp.areaRight.xyz);
+            vec3 up = normalize(cross(lightNormal, right));
+            uint shape = lp.meta.z;
+            float width = max(lp.colorAreaWidth.w, 0.001);
+            float height = max(lp.areaParams.x, 0.001);
+            float radius = max(lp.areaParams.y, 0.001);
+            float u1 = GE_GIREFNextFloat(rng);
+            float u2 = GE_GIREFNextFloat(rng);
+            vec3 samplePos = lightCenter;
+            float sourceArea = width * height;
+            bool oneSided = true;
+            float extent = 0.5 * length(vec2(width, height));
+
+            if (shape == 0u)
+            {
+                samplePos = lightCenter + right * ((u1 - 0.5) * width) + up * ((u2 - 0.5) * height);
+            }
+            else if (shape == 1u)
+            {
+                float r = radius * sqrt(u1);
+                float phi = 2.0 * GE_GIREF_PI * u2;
+                samplePos = lightCenter + right * (r * cos(phi)) + up * (r * sin(phi));
+                sourceArea = GE_GIREF_PI * radius * radius;
+                extent = radius;
+            }
+            else if (shape == 2u)
+            {
+                vec3 sphereDir = GE_GIREFSampleUniformSphere(u1, u2);
+                samplePos = lightCenter + sphereDir * radius;
+                sourceArea = 4.0 * GE_GIREF_PI * radius * radius;
+                oneSided = false;
+                extent = radius;
+            }
+            else
+            {
+                // Cylinder (shape == 3u): axis along up, radius in (right, normal) plane.
+                float phi = 2.0 * GE_GIREF_PI * u1;
+                float yOff = (u2 - 0.5) * height;
+                samplePos = lightCenter + (right * cos(phi) + lightNormal * sin(phi)) * radius + up * yOff;
+                sourceArea = 2.0 * GE_GIREF_PI * radius * height;
+                oneSided = false;
+                extent = length(vec2(radius, 0.5 * height));
+            }
+
+            vec3 delta = samplePos - hitPosWS;
+            dist = length(delta);
+            effectiveRange = max(lp.posRange.w + extent, 0.001);
+            if (dist < 1.0e-5 || dist > effectiveRange)
+                continue;
+            toLight = delta / dist;
+            if (oneSided)
+            {
+                float facing = dot(-toLight, lightNormal);
+                if (facing <= 0.0)
+                    continue;
+                weight *= facing;
+            }
+            weight *= max(sourceArea, 0.001);
+        }
+        else
+        {
+            vec3 delta = lp.posRange.xyz - hitPosWS;
+            dist = length(delta);
+            if (dist < 1.0e-5 || dist > effectiveRange)
+                continue;
+            toLight = delta / dist;
+            if (type == 2u)
+            {
+                float cosAngle = dot(normalize(lp.dirIntensity.xyz), -toLight);
+                float cosInner = lp.areaParams.w;
+                float cosOuter = lp.spotParams.x;
+                float spotFactor = clamp((cosAngle - cosOuter) / max(cosInner - cosOuter, 1.0e-4), 0.0, 1.0);
+                if (spotFactor <= 0.0)
+                    continue;
+                weight *= spotFactor;
+            }
+        }
+
+        float ndotl = dot(hitNormalWS, toLight);
+        if (ndotl <= 0.0)
+            continue;
+
+        float shadowT = (type == 0u) ? GE_GIREF_T_MAX : max(dist - surfaceBias * 2.0, GE_GIREF_RAY_EPS);
+        if (GE_GIREFIsOccluded(origin, toLight, GE_GIREF_RAY_EPS, shadowT))
+            continue;
+
+        float atten = (type == 0u)
+                          ? 1.0
+                          : GE_DDGILocalLightAttenuation(dist, effectiveRange, max(lp.areaParams.z, 0.0),
+                                                         lp.areaUp.w);
+        vec3 radiance = lp.colorAreaWidth.rgb * lp.dirIntensity.w * atten * weight;
+        result += (albedo / GE_GIREF_PI) * radiance * ndotl;
+    }
+    return result;
+}
+
+vec3 GE_GIREFSampleSkyMiss(vec3 rayDirWS, float skyScale)
+{
+    if (skyScale <= 0.0)
+        return vec3(0.0);
+    return textureLod(ge_giSkyRadiance, normalize(rayDirWS), 0.0).rgb * skyScale;
+}
+
+vec3 GE_GIREFTraceRadiance(vec3 origin, vec3 dir, uint maxBounces, uint rrStartBounce,
+                           uint lightCount, float skyScale, float biasScale, inout uint rng)
+{
+    vec3 throughput = vec3(1.0);
+    vec3 radiance = vec3(0.0);
+
+    for (uint bounce = 0u; bounce < maxBounces; ++bounce)
+    {
+        GE_GIREFHit hit = GE_GIREFTraceClosest(origin, dir, GE_GIREF_RAY_EPS, GE_GIREF_T_MAX);
+        if (hit.Kind == GE_GIREF_HIT_NONE)
+        {
+            radiance += throughput * GE_GIREFSampleSkyMiss(dir, skyScale);
+            break;
+        }
+
+        vec3 hitPosWS = origin + dir * hit.HitT;
+        vec3 hitNormalWS = vec3(0.0, 1.0, 0.0);
+        float surfaceBias = max(GE_GIREF_RAY_EPS, hit.HitT * biasScale);
+        vec3 nextDir = vec3(0.0, 1.0, 0.0);
+
+        if (hit.Kind == GE_GIREF_HIT_TERRAIN)
+        {
+            if (hit.StepCapHit)
+            {
+                atomicAdd(ge_giTerrainStepCapTerminations, 1u);
+                break;
+            }
+            hitNormalWS = normalize(hit.SurfaceNormalWS);
+            if (dot(hitNormalWS, dir) >= 0.0)
+            {
+                atomicAdd(ge_giTerrainBackFacingTerminations, 1u);
+                break;
+            }
+            surfaceBias = GE_GIREFTerrainSurfaceBias(hit.HitT, biasScale, hitNormalWS, hit.SurfaceTexelSize);
+            vec3 albedo = clamp(hit.SurfaceBaseColor, vec3(0.0), vec3(1.0));
+            radiance += throughput * GE_GIREFEvaluateDirectNEE(hitPosWS, hitNormalWS, albedo,
+                                                               lightCount, surfaceBias, rng);
+            throughput *= albedo;
+            nextDir = GE_GIREFSampleCosineHemisphere(hitNormalWS, GE_GIREFNextFloat(rng), GE_GIREFNextFloat(rng));
+        }
+        else if (hit.Kind == GE_GIREF_HIT_WATER)
+        {
+            if (!hit.FrontFace)
+                break;
+            hitNormalWS = vec3(0.0, 1.0, 0.0);
+            surfaceBias = GE_GIREFWaterSurfaceBias(hit.HitT, biasScale, hitPosWS.y);
+            vec3 waterAlbedo = clamp(hit.SurfaceBaseColor, vec3(0.0), vec3(1.0));
+            float cosTheta = clamp(dot(-dir, hitNormalWS), 0.0, 1.0);
+            float oneMinusCos = 1.0 - cosTheta;
+            float m2 = oneMinusCos * oneMinusCos;
+            float fresnel = clamp(GE_GIREF_WATER_F0 + (1.0 - GE_GIREF_WATER_F0) * (m2 * m2 * oneMinusCos),
+                                  GE_GIREF_WATER_F0, 1.0);
+            radiance += throughput * GE_GIREFEvaluateDirectNEE(hitPosWS, hitNormalWS,
+                                                               (1.0 - fresnel) * waterAlbedo,
+                                                               lightCount, surfaceBias, rng);
+            // Stochastic Fresnel split: specular weight F/F = 1, diffuse weight (1-F)*albedo/(1-F) = albedo.
+            if (GE_GIREFNextFloat(rng) < fresnel)
+            {
+                nextDir = normalize(reflect(dir, hitNormalWS));
+            }
+            else
+            {
+                throughput *= waterAlbedo;
+                nextDir = GE_GIREFSampleCosineHemisphere(hitNormalWS, GE_GIREFNextFloat(rng), GE_GIREFNextFloat(rng));
+            }
+        }
+        else
+        {
+            GE_DDGIInstance inst = ge_ddgiInstances[hit.InstanceIdx];
+            bool doubleSided = (inst.flags & GE_GIREF_INSTANCE_FLAG_DOUBLE_SIDED) != 0u;
+            if (!hit.FrontFace && !doubleSided)
+                break;
+
+            GE_MeshGeometryDesc mesh = GE_GIREFFetchMeshDesc(hit.InstanceIdx, inst);
+            mat3 normalMatrix = mat3(inst.normalMatrixCol0.xyz, inst.normalMatrixCol1.xyz,
+                                     inst.normalMatrixCol2.xyz);
+            hitNormalWS = GE_DDGITriangleNormalWS(mesh, hit.PrimitiveIdx, normalMatrix);
+            if (dot(hitNormalWS, dir) > 0.0)
+                hitNormalWS = -hitNormalWS;
+
+            GE_DDGIMaterialData mat =
+                ge_ddgiMaterials[GE_MATERIAL_ROW_INDEX(ge_ddgiMaterials, inst.materialIndex)];
+            GE_DDGIMaterialMapRecord maps =
+                ge_ddgiMapTable[GE_MATERIAL_ROW_INDEX(ge_ddgiMapTable, inst.materialIndex)];
+
+            vec2 hitUV = GE_DDGITriangleUV(mesh, hit.PrimitiveIdx, hit.Barycentrics);
+            vec2 mapUV = GE_TransformUV(hitUV, mat.TextureST[0], mat.TextureST2[0]);
+
+            // Baked diffuse layers carry baseColor * albedo * (1 - metalness); overflow (< -2.5) uses encoded mean.
+            vec3 albedo;
+            if (maps.Layers.x >= 0.0)
+                albedo = textureLod(ge_ddgiMapAtlas, vec3(mapUV, maps.Layers.x), 0.0).rgb;
+            else if (maps.Layers.x < -2.5)
+                albedo = GE_DDGIDecodeMeanDiffuse(maps.Layers.z);
+            else
+                albedo = GE_DDGIDiffuseAlbedo(GE_DDGIMatBaseColor(mat).rgb, GE_DDGIMatMetalRough(mat).x);
+
+            vec4 emissionParam = GE_DDGIMatEmission(mat);
+            vec3 emissive = emissionParam.rgb * (emissionParam.w * (1.0 / GE_EMISSION_PAPERWHITE_NITS));
+            if (maps.Layers.y < -1.5)
+                emissive = vec3(0.0);
+            else if (maps.Layers.y >= 0.0)
+                emissive *= textureLod(ge_ddgiMapAtlas, vec3(mapUV, maps.Layers.y), 0.0).rgb;
+
+            // Include full emissive radiance without kInstanceFlagGIEmitter suppression.
+            radiance += throughput * emissive;
+            radiance += throughput * GE_GIREFEvaluateDirectNEE(hitPosWS, hitNormalWS, albedo,
+                                                               lightCount, surfaceBias, rng);
+
+            // Cosine-weighted hemisphere PDF (cos(theta) / PI) cancels Lambertian (albedo / PI) * cos(theta).
+            throughput *= albedo;
+            nextDir = GE_GIREFSampleCosineHemisphere(hitNormalWS, GE_GIREFNextFloat(rng), GE_GIREFNextFloat(rng));
+        }
+
+        float maxChannel = max(throughput.r, max(throughput.g, throughput.b));
+        if (maxChannel <= 0.0)
+            break;
+
+        if (bounce >= rrStartBounce)
+        {
+            float surviveProb = clamp(maxChannel, 0.05, 0.99);
+            if (GE_GIREFNextFloat(rng) >= surviveProb)
+                break;
+            throughput /= surviveProb;
+        }
+
+        origin = hitPosWS + hitNormalWS * surfaceBias;
+        dir = nextDir;
+    }
+
+    return radiance;
+}
+
+void GE_GIREFGenerateCameraRayAtUv(vec2 uv, out vec3 rayOrigin, out vec3 rayDir)
+{
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    // Reverse-Z: z = 1.0 maps to near plane, z = 0.5 maps farther forward (safe for infinite far).
+    // Unproject in camera-relative space so near/mid subtraction stays precise away from world origin.
+    vec4 nearClip = GIReferenceParams.uInvViewProjCamRel * vec4(ndc, 1.0, 1.0);
+    vec4 midClip = GIReferenceParams.uInvViewProjCamRel * vec4(ndc, 0.5, 1.0);
+    vec3 pNearRel = nearClip.xyz / max(abs(nearClip.w), 1.0e-7);
+    vec3 pMidRel = midClip.xyz / max(abs(midClip.w), 1.0e-7);
+    rayDir = normalize(pMidRel - pNearRel);
+    rayOrigin = (GIReferenceParams.uCameraPosWS.w > 0.5)
+                    ? (GIReferenceParams.uCameraPosWS.xyz + pNearRel)
+                    : GIReferenceParams.uCameraPosWS.xyz;
+}
+
+void GE_GIREFGenerateCameraRay(ivec2 pixel, uvec2 extent, inout uint rng,
+                               out vec3 rayOrigin, out vec3 rayDir)
+{
+    vec2 jitter = vec2(GE_GIREFNextFloat(rng), GE_GIREFNextFloat(rng));
+    vec2 uv = (vec2(pixel) + jitter) / vec2(extent);
+    GE_GIREFGenerateCameraRayAtUv(uv, rayOrigin, rayDir);
+}
+
+void main()
+{
+    uint width = GIReferenceParams.uDispatch0.x;
+    uint height = GIReferenceParams.uDispatch0.y;
+    uint mode = GIReferenceParams.uDispatch0.z;
+    uint lightCount = min(GIReferenceParams.uDispatch0.w, ge_ddgiLightHeader.x);
+
+    uint sampleBase = GIReferenceParams.uDispatch1.x;
+    uint samplesPerDispatch = max(GIReferenceParams.uDispatch1.y, 1u);
+    uint maxBounces = max(GIReferenceParams.uDispatch1.z, 1u);
+    uint rrStartBounce = GIReferenceParams.uDispatch1.w;
+
+    uint airPointCount = GIReferenceParams.uDispatch2.x;
+    uint seedSalt = GIReferenceParams.uDispatch2.y;
+    float skyScale = max(GIReferenceParams.uSceneParams.x, 0.0);
+    float biasScale = GIReferenceParams.uSceneParams.y > 0.0 ? GIReferenceParams.uSceneParams.y : 1.0e-4;
+
+    if (mode == GE_GIREF_MODE_AIR_POINTS)
+    {
+        uint pointIdx = gl_WorkGroupID.x * 64u + gl_LocalInvocationIndex;
+        if (pointIdx >= airPointCount)
+            return;
+
+        GE_GIAirPointDesc airPoint = ge_giAirPoints[pointIdx];
+        bool fullSphere = airPoint.PositionAndFlag.w > 0.5;
+        vec3 airPos = airPoint.PositionAndFlag.xyz;
+        vec3 airNormal = length(airPoint.NormalAndPad.xyz) > 1.0e-5
+                             ? normalize(airPoint.NormalAndPad.xyz)
+                             : vec3(0.0, 1.0, 0.0);
+
+        vec4 accum = (sampleBase == 0u) ? vec4(0.0) : ge_giAirPointAccum[pointIdx];
+        vec4 batchSum = vec4(0.0);
+        uint validCount = 0u;
+        for (uint s = 0u; s < samplesPerDispatch; ++s)
+        {
+            uint sampleIdx = sampleBase + s;
+            uint rng = GE_GIREFSeedRng(pointIdx, sampleIdx, seedSalt ^ 0xA17501u);
+            float u1 = GE_GIREFNextFloat(rng);
+            float u2 = GE_GIREFNextFloat(rng);
+            vec3 dir = fullSphere ? GE_GIREFSampleUniformSphere(u1, u2)
+                                  : GE_GIREFSampleCosineHemisphere(airNormal, u1, u2);
+            // Both hemisphere irradiance and spherical mean irradiance scale incoming radiance by PI.
+            vec3 incomingL = GE_GIREFTraceRadiance(airPos, dir, maxBounces, rrStartBounce,
+                                                   lightCount, skyScale, biasScale, rng);
+            vec4 sampleVal = vec4(max(incomingL * GE_GIREF_PI, vec3(0.0)), 1.0);
+            if (GE_GIREFIsFiniteVec4(sampleVal))
+            {
+                batchSum += sampleVal;
+                validCount += 1u;
+            }
+        }
+        if (validCount > 0u)
+        {
+            float prevWeight = float(sampleBase);
+            float totalWeight = prevWeight + float(validCount);
+            accum = (accum * prevWeight + batchSum) / totalWeight;
+        }
+        ge_giAirPointAccum[pointIdx] = accum;
+        return;
+    }
+
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= int(width) || pixel.y >= int(height))
+        return;
+
+    uint pixelIdx = uint(pixel.y) * width + uint(pixel.x);
+    vec4 accum = (sampleBase == 0u) ? vec4(0.0) : imageLoad(uAccumTarget, pixel);
+    float primaryCenterHitT = accum.a;
+    if (sampleBase == 0u)
+    {
+        vec3 centerOrigin;
+        vec3 centerDir;
+        GE_GIREFGenerateCameraRayAtUv((vec2(pixel) + vec2(0.5)) / vec2(width, height),
+                                      centerOrigin, centerDir);
+        GE_GIREFHit centerHit = GE_GIREFTraceClosest(centerOrigin, centerDir, GE_GIREF_RAY_EPS, GE_GIREF_T_MAX);
+        // Primary hit distance: > 0 surface hit, 0 sky miss or not finite, < 0 terrain march at its step limit (-t).
+        if (centerHit.Kind == GE_GIREF_HIT_NONE || !GE_GIREFIsFiniteFloat(centerHit.HitT))
+            primaryCenterHitT = 0.0;
+        else if (centerHit.StepCapHit)
+            primaryCenterHitT = -max(centerHit.HitT, GE_GIREF_RAY_EPS);
+        else
+            primaryCenterHitT = max(centerHit.HitT, GE_GIREF_RAY_EPS);
+    }
+
+    vec3 batchSum = vec3(0.0);
+    uint validCount = 0u;
+
+    for (uint s = 0u; s < samplesPerDispatch; ++s)
+    {
+        uint sampleIdx = sampleBase + s;
+        uint rng = GE_GIREFSeedRng(pixelIdx, sampleIdx, seedSalt);
+        vec3 rayOrigin;
+        vec3 rayDir;
+        GE_GIREFGenerateCameraRay(pixel, uvec2(width, height), rng, rayOrigin, rayDir);
+
+        vec3 sampleRgb = vec3(0.0);
+        if (mode == GE_GIREF_MODE_FULL)
+        {
+            sampleRgb = GE_GIREFTraceRadiance(rayOrigin, rayDir, maxBounces, rrStartBounce,
+                                              lightCount, skyScale, biasScale, rng);
+        }
+        else
+        {
+            // IndirectDiffuse: incoming indirect diffuse irradiance E_indirect at primary surface hit.
+            GE_GIREFHit primary = GE_GIREFTraceClosest(rayOrigin, rayDir, GE_GIREF_RAY_EPS, GE_GIREF_T_MAX);
+            bool validPrimary = false;
+            vec3 hitNormalWS = vec3(0.0, 1.0, 0.0);
+            float surfaceBias = max(GE_GIREF_RAY_EPS, primary.HitT * biasScale);
+
+            if (primary.Kind == GE_GIREF_HIT_MESH)
+            {
+                GE_DDGIInstance inst = ge_ddgiInstances[primary.InstanceIdx];
+                bool doubleSided = (inst.flags & GE_GIREF_INSTANCE_FLAG_DOUBLE_SIDED) != 0u;
+                if (primary.FrontFace || doubleSided)
+                {
+                    GE_MeshGeometryDesc mesh = GE_GIREFFetchMeshDesc(primary.InstanceIdx, inst);
+                    mat3 normalMatrix = mat3(inst.normalMatrixCol0.xyz, inst.normalMatrixCol1.xyz,
+                                             inst.normalMatrixCol2.xyz);
+                    hitNormalWS = GE_DDGITriangleNormalWS(mesh, primary.PrimitiveIdx, normalMatrix);
+                    if (dot(hitNormalWS, rayDir) > 0.0)
+                        hitNormalWS = -hitNormalWS;
+                    validPrimary = true;
+                }
+            }
+            else if (primary.Kind == GE_GIREF_HIT_TERRAIN)
+            {
+                if (primary.StepCapHit)
+                {
+                    atomicAdd(ge_giTerrainStepCapTerminations, 1u);
+                }
+                else
+                {
+                    hitNormalWS = normalize(primary.SurfaceNormalWS);
+                    if (dot(hitNormalWS, rayDir) < 0.0)
+                    {
+                        surfaceBias = GE_GIREFTerrainSurfaceBias(primary.HitT, biasScale, hitNormalWS,
+                                                                 primary.SurfaceTexelSize);
+                        validPrimary = true;
+                    }
+                    else
+                    {
+                        atomicAdd(ge_giTerrainBackFacingTerminations, 1u);
+                    }
+                }
+            }
+            else if (primary.Kind == GE_GIREF_HIT_WATER)
+            {
+                if (primary.FrontFace)
+                {
+                    hitNormalWS = vec3(0.0, 1.0, 0.0);
+                    float waterHitY = rayOrigin.y + rayDir.y * primary.HitT;
+                    surfaceBias = GE_GIREFWaterSurfaceBias(primary.HitT, biasScale, waterHitY);
+                    validPrimary = true;
+                }
+            }
+
+            if (validPrimary)
+            {
+                vec3 hitPosWS = rayOrigin + rayDir * primary.HitT;
+                vec3 bounceOrigin = hitPosWS + hitNormalWS * surfaceBias;
+                vec3 bounceDir = GE_GIREFSampleCosineHemisphere(hitNormalWS, GE_GIREFNextFloat(rng),
+                                                                 GE_GIREFNextFloat(rng));
+                vec3 indirectL = GE_GIREFTraceRadiance(bounceOrigin, bounceDir, maxBounces,
+                                                       rrStartBounce, lightCount, skyScale,
+                                                       biasScale, rng);
+                sampleRgb = indirectL * GE_GIREF_PI;
+            }
+        }
+
+        if (GE_GIREFIsFiniteVec3(sampleRgb))
+        {
+            batchSum += max(sampleRgb, vec3(0.0));
+            validCount += 1u;
+        }
+    }
+
+    if (validCount > 0u)
+    {
+        float prevWeight = float(sampleBase);
+        float totalWeight = prevWeight + float(validCount);
+        accum.rgb = (accum.rgb * prevWeight + batchSum) / totalWeight;
+    }
+    if (sampleBase == 0u)
+        accum.a = primaryCenterHitT;
+
+    imageStore(uAccumTarget, pixel, accum);
+}

@@ -1,7 +1,7 @@
 // The sky's three LUTs, run on a real device, against a CPU reference of the same atmosphere.
 //
 // The transmittance, multiscatter and sky-view passes (sky_*_lut.comp) are dispatched exactly as
-// SkyRenderNode dispatches them, with SkyRenderer::FillDefaultAtmosphere's constants and a white
+// SkyRenderNode dispatches them, with SkyRenderer::FillAtmosphere's constants and a white
 // unit sun, and their texels are compared against a double-precision integral of the same model:
 // Rayleigh and Mie densities with their scale heights, Mie absorption and the ozone layer, Rayleigh
 // and the aerosol's three-lobe phase, the sun's transmittance integrated
@@ -21,6 +21,8 @@
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/Pipeline/PipelineTypes.h"
+#include "Rendering/Sky/AtmosphereTransmittance.h"
+#include "Rendering/Sky/SkyAerosol.h"
 #include "Rendering/Sky/SkyIrradianceTable.h"
 #include "Rendering/Sky/SkyPlanet.h"
 #include "Rendering/Sky/SkyRenderer.h"
@@ -38,6 +40,7 @@
 #include <filesystem>
 #include <functional>
 #include <iomanip>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -104,19 +107,43 @@ Atmosphere FromGpu(const AtmosphereParametersGPU& a)
     return atmo;
 }
 
+struct AtmosphereRaySpan
+{
+    double Start = 0.0;
+    double End = 0.0;
+    bool HitsAtmosphere = false;
+};
+
+// Forward [Start, End] span inside the atmosphere shell for a ray from radius r along zenith cosine mu.
+AtmosphereRaySpan AtmosphereSpan(const Atmosphere& a, double r, double mu)
+{
+    const double rMu = r * mu;
+    const double shell = (r - a.TopRadius) * (r + a.TopRadius);
+    const double disc = rMu * rMu - shell;
+    if (r > a.TopRadius)
+    {
+        if (mu >= 0.0 || disc <= 0.0)
+            return {};
+        const double sFar = -rMu + std::sqrt(disc);
+        return {shell / sFar, sFar, true};
+    }
+    const double sFar = std::max(0.0, -rMu + std::sqrt(std::max(disc, 0.0)));
+    return {0.0, sFar, sFar > 0.0};
+}
+
 double DistanceToTop(const Atmosphere& a, double r, double mu)
 {
-    const double disc = r * r * (mu * mu - 1.0) + a.TopRadius * a.TopRadius;
-    return std::max(0.0, -r * mu + std::sqrt(std::max(disc, 0.0)));
+    return AtmosphereSpan(a, r, mu).End;
 }
 
 // Nearest forward distance to the ground, or a negative value when the ray misses it.
 double DistanceToGround(const Atmosphere& a, double r, double mu)
 {
-    const double disc = r * r * (mu * mu - 1.0) + a.PlanetRadius * a.PlanetRadius;
+    const double rMu = r * mu;
+    const double disc = rMu * rMu - (r - a.PlanetRadius) * (r + a.PlanetRadius);
     if (mu >= 0.0 || disc < 0.0)
         return -1.0;
-    return -r * mu - std::sqrt(disc);
+    return -rMu - std::sqrt(disc);
 }
 
 struct Medium
@@ -145,17 +172,20 @@ Medium MediumAt(const Atmosphere& a, double h)
 }
 
 // Transmittance from radius r along zenith cosine mu to the top of the atmosphere, 0 when the
-// planet is in the way. 512 midpoint steps in double precision, as the LUT pass takes in float.
+// planet is in the way. Integrates 512 midpoint steps in double precision across the shell span.
 Rgb TransmittanceToTop(const Atmosphere& a, double r, double mu)
 {
     if (DistanceToGround(a, r, mu) >= 0.0)
         return {0.0, 0.0, 0.0};
+    const AtmosphereRaySpan span = AtmosphereSpan(a, r, mu);
+    if (!span.HitsAtmosphere)
+        return {1.0, 1.0, 1.0};
     constexpr int kSteps = 512;
-    const double ds = DistanceToTop(a, r, mu) / kSteps;
+    const double ds = (span.End - span.Start) / kSteps;
     Rgb tau{};
     for (int i = 0; i < kSteps; ++i)
     {
-        const double s = (i + 0.5) * ds;
+        const double s = span.Start + (i + 0.5) * ds;
         const Medium m = MediumAt(a, std::sqrt(r * r + s * s + 2.0 * r * mu * s) - a.PlanetRadius);
         for (int c = 0; c < 3; ++c)
             tau[c] += m.Extinction[c] * ds;
@@ -180,7 +210,11 @@ Rgb PsiMs(const Atmosphere& a, double r, double muSun)
     constexpr int kSteps = 32;
     Rgb l2{};
     Rgb fms{};
-    for (int iAz = 0; iAz < kSqrt; ++iAz)
+    // Reflecting across the sun's XY plane negates only z. The path lengths, altitude,
+    // sun zenith and ground bounce agree for each pair. Integrate one ray with both weights.
+    static_assert(kSqrt % 2 == 0);
+    constexpr int kAzimuthSamples = kSqrt / 2;
+    for (int iAz = 0; iAz < kAzimuthSamples; ++iAz)
         for (int iZen = 0; iZen < kSqrt; ++iZen)
         {
             const double cosZ = (iZen + 0.5) / kSqrt * 2.0 - 1.0;
@@ -222,7 +256,7 @@ Rgb PsiMs(const Atmosphere& a, double r, double muSun)
                     l2[c] += path[c] * toSun[c] * std::max(groundSunCos, 0.0) * a.GroundAlbedo[c] / kPi;
             }
         }
-    const double weight = 4.0 * kPi / (kSqrt * kSqrt) / (4.0 * kPi);
+    const double weight = 4.0 * kPi / (kAzimuthSamples * kSqrt) / (4.0 * kPi);
     Rgb psi{};
     for (int c = 0; c < 3; ++c)
         psi[c] = l2[c] * weight / (1.0 - fms[c] * weight);
@@ -244,19 +278,27 @@ double AerosolPhase(double cosTheta)
 
 // Radiance reaching the camera along dir (planet-local, +Y up) per unit sun illuminance: single
 // scattering over singleScatterSteps even analytic steps, plus multiple scattering through Psi_ms over
-// 128 analytic steps growing quadratically from the camera when withMultiscatter (Psi_ms varies
-// slowly along the ray, the aerosol near the ground does not). The scattering angle is the
-// same at every step, so miePhase, when given, is the aerosol's phase at it in place of AerosolPhase.
+// 128 analytic steps growing quadratically from where the ray enters the air when withMultiscatter
+// (Psi_ms varies slowly along the ray, the aerosol near the ground does not). The scattering angle
+// is the same at every step, so miePhase, when given, is the aerosol's phase at it in place of
+// AerosolPhase.
 Rgb SkyRadiance(const Atmosphere& a, const double dir[3], const double sun[3], int singleScatterSteps,
                 bool withMultiscatter, double cameraHeight = kCameraHeight,
                 std::optional<double> miePhase = std::nullopt)
 {
     const double r0 = a.PlanetRadius + cameraHeight;
     const double mu = dir[1];
-    double tEnd = DistanceToTop(a, r0, mu);
+    const AtmosphereRaySpan span = AtmosphereSpan(a, r0, mu);
+    if (!span.HitsAtmosphere)
+        return {0.0, 0.0, 0.0};
+    const double tStart = span.Start;
+    double tEnd = span.End;
     const double tGround = DistanceToGround(a, r0, mu);
     if (tGround >= 0.0)
         tEnd = std::min(tEnd, tGround);
+    const double marchSpan = tEnd - tStart;
+    if (marchSpan <= 0.0)
+        return {0.0, 0.0, 0.0};
 
     const double cosTheta = dir[0] * sun[0] + dir[1] * sun[1] + dir[2] * sun[2];
     const double phaseRayleigh = 3.0 / (16.0 * kPi) * (1.0 + cosTheta * cosTheta);
@@ -272,8 +314,8 @@ Rgb SkyRadiance(const Atmosphere& a, const double dir[3], const double sun[3], i
         {
             const double u0 = static_cast<double>(i) / steps;
             const double u1 = static_cast<double>(i + 1) / steps;
-            const double t0 = single ? u0 * tEnd : u0 * u0 * tEnd;
-            const double dt = single ? tEnd / steps : (u1 * u1 - u0 * u0) * tEnd;
+            const double t0 = tStart + (single ? u0 * marchSpan : u0 * u0 * marchSpan);
+            const double dt = single ? marchSpan / steps : (u1 * u1 - u0 * u0) * marchSpan;
             const double t = t0 + 0.5 * dt;
             const double p[3] = {dir[0] * t, r0 + dir[1] * t, dir[2] * t};
             const double rp = std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
@@ -303,11 +345,10 @@ Rgb SkyRadiance(const Atmosphere& a, const double dir[3], const double sun[3], i
     return radiance;
 }
 
-// The direction a sky-view LUT texel centre stores (GE_SkyViewLutUvToDir with the ContinueHorizon
-// fold of sky_view_lut.comp at the planet's horizon), in the planet-local frame the pass builds for a
-// camera cameraHeight up on +Y: east = +X, up = +Y, north = +Z.
+// The direction a sky-view LUT texel centre stores (GE_SkyViewLutUvToDir, with optional
+// ContinueHorizon fold), in the planet-local frame: east = +X, up = +Y, north = +Z.
 void SkyViewTexelDirection(const Atmosphere& a, uint32_t x, uint32_t y, double out[3],
-                           double cameraHeight = kCameraHeight)
+                           double cameraHeight = kCameraHeight, bool foldBelowHorizon = true)
 {
     const double u = (x + 0.5) / kSkyViewSize;
     const double v = (y + 0.5) / kSkyViewSize;
@@ -318,6 +359,8 @@ void SkyViewTexelDirection(const Atmosphere& a, uint32_t x, uint32_t y, double o
     out[0] = std::cos(elev) * std::cos(az);
     out[1] = std::sin(elev);
     out[2] = std::cos(elev) * std::sin(az);
+    if (!foldBelowHorizon)
+        return;
     const double radiusRatio = a.PlanetRadius / (a.PlanetRadius + cameraHeight);
     const double foldSin = -std::sqrt(std::max(0.0, 1.0 - radiusRatio * radiusRatio)) + 0.002;
     if (out[1] < foldSin)
@@ -327,6 +370,15 @@ void SkyViewTexelDirection(const Atmosphere& a, uint32_t x, uint32_t y, double o
         out[1] = foldSin;
         out[2] = foldCos * std::sin(az);
     }
+}
+
+// The sky-view row whose texel centre sits nearest to a signed elevation in degrees.
+uint32_t SkyViewRowAtSignedElevation(double elevationDegrees)
+{
+    const double delta = elevationDegrees / 180.0;
+    const double s = std::copysign(std::sqrt(2.0 * std::fabs(delta)), delta);
+    const long row = std::lround(0.5 * (s + 1.0) * kSkyViewSize - 0.5);
+    return static_cast<uint32_t>(std::clamp<long>(row, 0, static_cast<long>(kSkyViewSize - 1u)));
 }
 
 // The sky-view row whose texel centres sit closest above the given elevation.
@@ -344,6 +396,30 @@ std::string Describe(const Rgb& v)
     return text.str();
 }
 
+// Compare transmittance channels in optical depth (-ln T). Below the smallest fp16 normal,
+// require only that the LUT is below it too.
+void ExpectOpticalDepthMatches(const Rgb& got, const Rgb& expected, double r, double mu)
+{
+    constexpr double kHalfSmallestNormal = 6.103515625e-5;
+    for (int c = 0; c < 3; ++c)
+    {
+        if (expected[c] < kHalfSmallestNormal)
+        {
+            EXPECT_LT(got[c], kHalfSmallestNormal)
+                << "r " << r << " mu " << mu << " channel " << c << ": LUT " << Describe(got);
+            continue;
+        }
+        EXPECT_GT(got[c], 0.0) << "r " << r << " mu " << mu << " channel " << c << ": LUT " << Describe(got)
+                               << ", exact " << Describe(expected);
+        if (got[c] <= 0.0)
+            continue;
+        const double depth = -std::log(expected[c]);
+        EXPECT_NEAR(-std::log(got[c]), depth, depth * 0.015 + 1e-3)
+            << "r " << r << " mu " << mu << " channel " << c << ": LUT " << Describe(got) << ", exact "
+            << Describe(expected);
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // The device side: the three passes as SkyRenderNode runs them.
 
@@ -356,7 +432,7 @@ class SkyAtmosphereLutReferenceTest : public ::testing::Test
         if (!m_Device)
             GTEST_SKIP() << "No Vulkan device available";
 
-        SkyRenderer::FillDefaultAtmosphere(m_AtmoGpu, SkyPlanet{});
+        SkyRenderer::FillAtmosphere(m_AtmoGpu, SkyPlanet{}, SkyAerosol::CrispDay());
         m_Atmo = FromGpu(m_AtmoGpu);
 
         m_TransmittancePipe = MakePipeline("sky_transmittance_lut", m_TransmittanceLayout,
@@ -856,20 +932,7 @@ TEST_F(SkyAtmosphereLutReferenceTest, TheTransmittanceLookupMatchesTheIntegralAt
         // blue at an optical depth over 14, and through a typical day's (0.15) every channel at 16 to
         // 23 (T 1e-7 to 1e-10), below fp16's smallest normal value: there the LUT has to read as dark
         // as fp16 can hold, no more.
-        for (int c = 0; c < 3; ++c)
-        {
-            constexpr double kHalfSmallestNormal = 6.103515625e-5;
-            if (expected[c] < kHalfSmallestNormal)
-            {
-                EXPECT_LT(got[i][c], kHalfSmallestNormal)
-                    << "mu " << queries[i][1] << " channel " << c << ": LUT " << Describe(got[i]);
-                continue;
-            }
-            const double depth = -std::log(expected[c]);
-            EXPECT_NEAR(-std::log(got[i][c]), depth, depth * 0.015 + 1e-3)
-                << "mu " << queries[i][1] << " channel " << c << ": LUT " << Describe(got[i]) << ", exact "
-                << Describe(expected);
-        }
+        ExpectOpticalDepthMatches(got[i], expected, r, queries[i][1]);
     }
     for (int c = 0; c < 3; ++c)
         EXPECT_EQ(got[3][c], 0.0) << "a sun 1.1 degrees below the horizon reaches the camera through the planet: "
@@ -1949,4 +2012,332 @@ TEST_F(SkyAtmosphereLutReferenceTest, TheSkyIrradianceTableIsRedderAtALowSun)
     ASSERT_GT(noon.b, 0.0f);
     EXPECT_GT(low.r / low.b, noon.r / noon.b) << "the sky at a sun 2 degrees up reads " << low.r << ", " << low.g
                                                << ", " << low.b;
+}
+
+// From 400 km orbit, vacuum rays return 1, atmospheric limb chords match the chord integral,
+// planet-occluded rays return 0, and transmittance is continuous across r = TopRadius.
+TEST_F(SkyAtmosphereLutReferenceTest, SpaceTransmittanceMatchesVacuumLimbAndPlanetShadow)
+{
+    const double rOrbit = m_Atmo.PlanetRadius + 400000.0;
+    const std::vector<std::array<double, 2>> queries = {
+        {rOrbit, 0.5},
+        {rOrbit, -0.15},
+        {rOrbit, -0.3347},
+        {rOrbit, -0.310},
+        {rOrbit, -0.50},
+        {m_Atmo.TopRadius - 1.0, -0.16},
+        {m_Atmo.TopRadius + 1.0, -0.16},
+        {m_Atmo.TopRadius - 1.0, 0.5},
+        {m_Atmo.TopRadius + 1.0, 0.5},
+    };
+    const std::vector<Rgb> got = LookUpTransmittance(queries);
+    ASSERT_EQ(got.size(), queries.size());
+
+    for (const size_t vacuumIdx : {size_t{0u}, size_t{1u}, size_t{7u}, size_t{8u}})
+        for (int c = 0; c < 3; ++c)
+            EXPECT_NEAR(got[vacuumIdx][c], 1.0, 1e-3)
+                << "vacuum query " << vacuumIdx << " (r=" << queries[vacuumIdx][0] << ", mu=" << queries[vacuumIdx][1]
+                << "): LUT " << Describe(got[vacuumIdx]);
+
+    for (const size_t limbIdx : {size_t{2u}, size_t{3u}})
+    {
+        const Rgb expected = TransmittanceToTop(m_Atmo, queries[limbIdx][0], queries[limbIdx][1]);
+        ExpectOpticalDepthMatches(got[limbIdx], expected, queries[limbIdx][0], queries[limbIdx][1]);
+    }
+
+    for (int c = 0; c < 3; ++c)
+        EXPECT_EQ(got[4][c], 0.0) << "planet-shadowed space ray must return 0: " << Describe(got[4]);
+
+    for (int c = 0; c < 3; ++c)
+        EXPECT_NEAR(got[6][c], got[5][c], 2e-3)
+            << "discontinuity across r = TopRadius +- 1 m at mu = -0.16: below " << Describe(got[5]) << ", above "
+            << Describe(got[6]);
+}
+
+// Downward planet-hitting rays from space (200 km) and upper atmosphere (80 km) cluster steps at
+// the dense ground aerosol and match the 4096-step double integral within 3 %.
+TEST_F(SkyAtmosphereLutReferenceTest, DownwardViewFromSpaceMatchesIntegralThroughGroundAerosol)
+{
+    m_AtmoGpu.belowHorizonMode = 2u;
+    Upload(m_AtmoUbo, &m_AtmoGpu, sizeof(m_AtmoGpu));
+
+    double sun[3];
+    SunDirection(20.0, sun);
+    const uint32_t nadirRow = 0u;
+    const uint32_t pitch45Row = SkyViewRowAtSignedElevation(-45.0);
+    const uint32_t sunColumn = kSkyViewSize / 2u;
+
+    for (const double altitude : {200000.0, 80000.0})
+    {
+        const std::vector<Rgb> lut = RunSkyView(sun, false, altitude);
+        for (const uint32_t row : {nadirRow, pitch45Row})
+        {
+            double dir[3];
+            SkyViewTexelDirection(m_Atmo, sunColumn, row, dir, altitude, false);
+            ASSERT_GT(DistanceToGround(m_Atmo, m_Atmo.PlanetRadius + altitude, dir[1]), 0.0)
+                << "altitude " << altitude << " row " << row << " must hit the planet";
+            const Rgb expected = SkyRadiance(m_Atmo, dir, sun, 4096, false, altitude);
+            const Rgb& actual = lut[static_cast<size_t>(row) * kSkyViewSize + sunColumn];
+            EXPECT_LT(WorstRatioError(actual, expected), 0.03)
+                << "altitude " << altitude << " m, row " << row << " (sinEl=" << dir[1] << "): LUT "
+                << Describe(actual) << ", integral " << Describe(expected);
+        }
+        if (altitude > m_Atmo.TopRadius - m_Atmo.PlanetRadius)
+        {
+            // Above the shell, zenith rays hit the outer sphere behind the camera (tEnd <= tStart),
+            // and horizontal rays miss it; both must write exact zero radiance.
+            const uint32_t zenithRow = kSkyViewSize - 1u;
+            const uint32_t horizontalRow = SkyViewRowAtSignedElevation(0.0);
+            for (const uint32_t row : {zenithRow, horizontalRow})
+            {
+                const Rgb& vacuum = lut[static_cast<size_t>(row) * kSkyViewSize + sunColumn];
+                for (int c = 0; c < 3; ++c)
+                    EXPECT_EQ(vacuum[c], 0.0)
+                        << "altitude " << altitude << " m, row " << row << " channel " << c << ": LUT "
+                        << Describe(vacuum);
+            }
+        }
+    }
+}
+
+// Orbital limb chords grazing dense perigee air (2-5 km) split steps at perigee and match the
+// 4096-step double integral within 3 % across the twilight limb.
+TEST_F(SkyAtmosphereLutReferenceTest, SpaceLimbChordMatchesIntegralAcrossPerigee)
+{
+    double sun[3];
+    SunDirection(-17.5, sun);
+    const uint32_t sunColumn = kSkyViewSize / 2u;
+
+    // At 300 km in ContinueHorizon mode, row 71 folds to foldSin (perigee 4.1 km).
+    constexpr double kOrbitAltitude = 300000.0;
+    const std::vector<Rgb> lut300 = RunSkyView(sun, false, kOrbitAltitude);
+    const double r300 = m_Atmo.PlanetRadius + kOrbitAltitude;
+    const double foldSin300 = -std::sqrt(1.0 - (m_Atmo.PlanetRadius / r300) * (m_Atmo.PlanetRadius / r300)) + 0.002;
+    const uint32_t limbRow300 = SkyViewRowAtSignedElevation(std::asin(foldSin300) * 180.0 / kPi - 0.5);
+    double dir300[3];
+    SkyViewTexelDirection(m_Atmo, sunColumn, limbRow300, dir300, kOrbitAltitude, true);
+    const double perigee300 = r300 * std::sqrt(1.0 - dir300[1] * dir300[1]) - m_Atmo.PlanetRadius;
+    ASSERT_GT(perigee300, 2000.0);
+    ASSERT_LT(perigee300, 5000.0);
+    const Rgb expected300 = SkyRadiance(m_Atmo, dir300, sun, 4096, false, kOrbitAltitude);
+    const Rgb& actual300 = lut300[static_cast<size_t>(limbRow300) * kSkyViewSize + sunColumn];
+    EXPECT_LT(WorstRatioError(actual300, expected300), 0.03)
+        << "300 km limb (perigee " << perigee300 << " m): LUT " << Describe(actual300) << ", integral "
+        << Describe(expected300);
+
+    // At 290 km unfolded, row 72 grazes the air at a perigee of 2.1 km.
+    m_AtmoGpu.belowHorizonMode = 2u;
+    Upload(m_AtmoUbo, &m_AtmoGpu, sizeof(m_AtmoGpu));
+    SunDirection(-17.0, sun);
+    constexpr double kLowLimbAltitude = 290000.0;
+    const std::vector<Rgb> lut290 = RunSkyView(sun, false, kLowLimbAltitude);
+    const double r290 = m_Atmo.PlanetRadius + kLowLimbAltitude;
+    constexpr uint32_t kLimbRow290 = 72u;
+    double dir290[3];
+    SkyViewTexelDirection(m_Atmo, sunColumn, kLimbRow290, dir290, kLowLimbAltitude, false);
+    const double perigee290 = r290 * std::sqrt(1.0 - dir290[1] * dir290[1]) - m_Atmo.PlanetRadius;
+    ASSERT_GT(perigee290, 2000.0);
+    ASSERT_LT(perigee290, 3000.0);
+    const Rgb expected290 = SkyRadiance(m_Atmo, dir290, sun, 4096, false, kLowLimbAltitude);
+    const Rgb& actual290 = lut290[static_cast<size_t>(kLimbRow290) * kSkyViewSize + sunColumn];
+    EXPECT_LT(WorstRatioError(actual290, expected290), 0.03)
+        << "290 km limb (perigee " << perigee290 << " m): LUT " << Describe(actual290) << ", integral "
+        << Describe(expected290);
+}
+
+// Inside the air at twilight, falling horizon rays gather their lit scattering near the eye across
+// the shell; keep the folded horizon row within 3% of the 4096-step integral on channels whose sun
+// transmittance at the eye exceeds the rgba16f smallest normal (6.1035e-5).
+TEST_F(SkyAtmosphereLutReferenceTest, TwilightHorizonFromAltitudeMatchesIntegralNearEye)
+{
+    constexpr double kHalfSmallestNormal = 6.103515625e-5;
+    const uint32_t foldedRow = SkyViewRowAtSignedElevation(-10.0);
+
+    struct Probe
+    {
+        double Altitude;
+        double SunElevationDegrees;
+        std::vector<uint32_t> Columns;
+    };
+    const Probe probes[] = {
+        {5000.0, -2.0, {0u, 64u}},
+        {10000.0, -2.0, {0u, 64u}},
+        {20000.0, -4.0, {0u, 64u}},
+        {45000.0, -4.0, {0u}},
+        {60000.0, -5.0, {0u}},
+        {60000.0, -6.0, {0u}},
+    };
+
+    for (const Probe& probe : probes)
+    {
+        double sun[3];
+        SunDirection(probe.SunElevationDegrees, sun);
+        const Rgb sunTransAtEye = TransmittanceToTop(m_Atmo, m_Atmo.PlanetRadius + probe.Altitude, sun[1]);
+        const std::vector<Rgb> lut = RunSkyView(sun, false, probe.Altitude);
+        for (const uint32_t column : probe.Columns)
+        {
+            double dir[3];
+            SkyViewTexelDirection(m_Atmo, column, foldedRow, dir, probe.Altitude, true);
+            const Rgb expected = SkyRadiance(m_Atmo, dir, sun, 4096, false, probe.Altitude);
+            const Rgb& actual = lut[static_cast<size_t>(foldedRow) * kSkyViewSize + column];
+            int checkedChannels = 0;
+            for (int c = 0; c < 3; ++c)
+            {
+                if (sunTransAtEye[c] < kHalfSmallestNormal)
+                    continue;
+                ++checkedChannels;
+                const double relErr = std::fabs(actual[c] / expected[c] - 1.0);
+                EXPECT_LT(relErr, 0.03)
+                    << "altitude " << probe.Altitude << " m, sun " << probe.SunElevationDegrees
+                    << " deg, col " << column << ", ch " << c << " (relErr=" << (relErr * 100.0)
+                    << "%): LUT " << Describe(actual) << ", integral " << Describe(expected);
+            }
+            ASSERT_GT(checkedChannels, 0)
+                << "altitude " << probe.Altitude << " m, sun " << probe.SunElevationDegrees
+                << " deg, col " << column << ": no channel above fp16 transmittance normal floor";
+        }
+    }
+}
+
+// Each aerosol preset runs through the full GPU LUT chain (transmittance, multiscatter, sky-view)
+// and matches the double-precision reference integral within 5% at both 10:00 (41.61 deg, default
+// latitude 40 deg equinox) and 12:00 (50.0 deg). Moving from Pristine to Hazy increases zenith
+// luminance (nits) and reduces the zenith blue-to-red ratio monotonically.
+TEST_F(SkyAtmosphereLutReferenceTest, EachAerosolPresetMatchesTheDoublePrecisionReferenceAndOrdersZenithRadiance)
+{
+    constexpr double kReferenceWhiteNits = 203.0;
+    constexpr double kShippedSunLux = 100000.0;
+    constexpr double kSunElevationsDeg[2] = {41.6095, 50.0};
+    constexpr const char* kHourLabels[2] = {"10h", "12h"};
+
+    // CrispDay reproduces main's shipped Mie constants bit-for-bit at scale 1 (zero look regression).
+    AtmosphereParametersGPU crispAtmo{};
+    SkyRenderer::FillAtmosphere(crispAtmo, SkyPlanet{}, ResolveSkyAerosol(SkyAerosolPreset::CrispDay, 0.0f));
+    EXPECT_EQ(crispAtmo.mieScaleHeight, 1200.0f);
+    EXPECT_EQ(crispAtmo.betaMie[0], 3.20463e-5f);
+    EXPECT_EQ(crispAtmo.betaMie[1], 4.5e-5f);
+    EXPECT_EQ(crispAtmo.betaMie[2], 6.43085e-5f);
+    EXPECT_EQ(crispAtmo.mieAbsorption[0], 3.56071e-6f);
+    EXPECT_EQ(crispAtmo.mieAbsorption[1], 5.0e-6f);
+    EXPECT_EQ(crispAtmo.mieAbsorption[2], 7.14539e-6f);
+
+    // Pristine reproduces exact Hillaire 2020 table 1 Mie coefficients at scale 1 (bit-for-bit).
+    AtmosphereParametersGPU pristineAtmo{};
+    SkyRenderer::FillAtmosphere(pristineAtmo, SkyPlanet{}, ResolveSkyAerosol(SkyAerosolPreset::Pristine, 0.0f));
+    for (int c = 0; c < 3; ++c)
+    {
+        EXPECT_EQ(pristineAtmo.betaMie[c], 3.996e-6f) << "channel " << c;
+        EXPECT_EQ(pristineAtmo.mieAbsorption[c], 0.444e-6f) << "channel " << c;
+    }
+
+    const std::array<SkyAerosolPreset, 4> presets = {
+        SkyAerosolPreset::Pristine,
+        SkyAerosolPreset::CrispDay,
+        SkyAerosolPreset::TypicalDay,
+        SkyAerosolPreset::Hazy,
+    };
+
+    double prevNits[2] = {0.0, 0.0};
+    double prevBlueToRed[2] = {1e9, 1e9};
+
+    for (const SkyAerosolPreset preset : presets)
+    {
+        const std::string presetName(SkyAerosolPresetName(preset));
+        const SkyAerosol aerosol = ResolveSkyAerosol(preset, 0.0f);
+        SkyRenderer::FillAtmosphere(m_AtmoGpu, SkyPlanet{}, aerosol);
+        m_Atmo = FromGpu(m_AtmoGpu);
+        Upload(m_AtmoUbo, &m_AtmoGpu, sizeof(m_AtmoGpu));
+        RunTransmittanceAndMultiscatter();
+
+        // Under clear-day-anchored lux, the top-of-atmosphere solar source is held at CrispDay's lift
+        // across all presets so adding haze dims the sun beam while keeping CrispDay unchanged.
+        const float sunIntensity =
+            static_cast<float>((kShippedSunLux / kReferenceWhiteNits) * SkySourceIlluminanceScale());
+
+        for (int h = 0; h < 2; ++h)
+        {
+            double sun[3];
+            SunDirection(kSunElevationsDeg[h], sun);
+            const std::vector<Rgb> lut = RunSkyView(sun, true, kCameraHeight, sunIntensity);
+
+            const uint32_t zenithCol = kSkyViewSize / 2u;
+            const uint32_t zenithRow = kSkyViewSize - 1u;
+            double dir[3];
+            SkyViewTexelDirection(m_Atmo, zenithCol, zenithRow, dir);
+            const Rgb refUnit = SkyRadiance(m_Atmo, dir, sun, 1024, true);
+            const Rgb refScaled{refUnit[0] * sunIntensity, refUnit[1] * sunIntensity, refUnit[2] * sunIntensity};
+            const Rgb& actual = lut[static_cast<size_t>(zenithRow) * kSkyViewSize + zenithCol];
+
+            // 32x32 multiscatter LUT bilinear interpolation sits at ~4.1% on blue at Hazy (AOD 0.30, 12h).
+            EXPECT_LT(WorstRatioError(actual, refScaled), 0.05)
+                << presetName << " at " << kHourLabels[h] << ": LUT " << Describe(actual) << ", reference "
+                << Describe(refScaled);
+
+            const double nits = (0.2126 * actual[0] + 0.7152 * actual[1] + 0.0722 * actual[2]) * kReferenceWhiteNits;
+            const double blueToRed = actual[2] / std::max(actual[0], 1e-30);
+            RecordProperty(presetName + "_" + kHourLabels[h] + "_ZenithNits", std::to_string(nits));
+            RecordProperty(presetName + "_" + kHourLabels[h] + "_ZenithBlueToRed", std::to_string(blueToRed));
+
+            if (preset != SkyAerosolPreset::Pristine)
+            {
+                EXPECT_GT(nits, prevNits[h])
+                    << presetName << " at " << kHourLabels[h] << " should brighten zenith over previous preset";
+                EXPECT_LT(blueToRed, prevBlueToRed[h])
+                    << presetName << " at " << kHourLabels[h] << " should lower zenith B:R over previous preset";
+            }
+            prevNits[h] = nits;
+            prevBlueToRed[h] = blueToRed;
+        }
+    }
+}
+
+// Custom aerosol optical depth matches every named preset bit-for-bit at its anchor, clamps alpha
+// outside [Pristine, Hazy], and changes Mie coefficients smoothly with zero jump around anchors.
+TEST(SkyAerosolModel, CustomOpticalDepthInterpolatesContinuouslyAcrossPresetAnchors)
+{
+    const std::array<SkyAerosolPreset, 4> presets = {
+        SkyAerosolPreset::Pristine,
+        SkyAerosolPreset::CrispDay,
+        SkyAerosolPreset::TypicalDay,
+        SkyAerosolPreset::Hazy,
+    };
+
+    for (const SkyAerosolPreset preset : presets)
+    {
+        const SkyAerosol named = ResolveSkyAerosol(preset, 0.0f);
+        const SkyAerosol customAtAnchor = ResolveSkyAerosol(SkyAerosolPreset::Custom, named.OpticalDepth550);
+        EXPECT_EQ(customAtAnchor, named) << SkyAerosolPresetName(preset);
+
+        AtmosphereParametersGPU atAnchor{};
+        AtmosphereParametersGPU nudgedUp{};
+        AtmosphereParametersGPU nudgedDown{};
+        SkyRenderer::FillAtmosphere(atAnchor, SkyPlanet{}, named);
+        SkyRenderer::FillAtmosphere(
+            nudgedUp, SkyPlanet{}, ResolveSkyAerosol(SkyAerosolPreset::Custom, named.OpticalDepth550 + 0.0005f));
+        SkyRenderer::FillAtmosphere(
+            nudgedDown, SkyPlanet{}, ResolveSkyAerosol(SkyAerosolPreset::Custom, named.OpticalDepth550 - 0.0005f));
+
+        // Every channel must move smoothly across the anchor rather than jumping on a preset switch.
+        for (int c = 0; c < 3; ++c)
+        {
+            const float upDiff = std::fabs(nudgedUp.betaMie[c] - atAnchor.betaMie[c]);
+            const float downDiff = std::fabs(nudgedDown.betaMie[c] - atAnchor.betaMie[c]);
+            EXPECT_LT(upDiff, 0.12f * atAnchor.betaMie[c] + 1e-6f) << SkyAerosolPresetName(preset) << " c=" << c;
+            EXPECT_LT(downDiff, 0.12f * atAnchor.betaMie[c] + 1e-6f) << SkyAerosolPresetName(preset) << " c=" << c;
+        }
+        // Moving off the anchor must actually change betaMie (not be ignored).
+        EXPECT_NE(nudgedUp.betaMie[1], atAnchor.betaMie[1]) << SkyAerosolPresetName(preset);
+    }
+
+    EXPECT_FLOAT_EQ(SkyAerosol::Hazy().OpticalDepth550, 0.30f);
+    EXPECT_FLOAT_EQ(SkyAerosolOpticalDepthForPreset(SkyAerosolPreset::Hazy), 0.30f);
+    EXPECT_EQ(SkyAerosolPresetDescription(SkyAerosolPreset::Hazy), "Milky sky, faint shadows");
+    EXPECT_NEAR(AngstromExponentForOpticalDepth(0.225f), 1.15f, 1e-5f);
+    EXPECT_FLOAT_EQ(AngstromExponentForOpticalDepth(0.005f), SkyAerosol::kPristineAngstromExponent);
+    EXPECT_FLOAT_EQ(AngstromExponentForOpticalDepth(0.50f), SkyAerosol::kHazyAngstromExponent);
+    EXPECT_FLOAT_EQ(AngstromExponentForOpticalDepth(1.0f), SkyAerosol::kHazyAngstromExponent);
+    EXPECT_FLOAT_EQ(SanitisedAerosolOpticalDepth(0.0f), SkyAerosol::kMinOpticalDepth);
+    EXPECT_FLOAT_EQ(SanitisedAerosolOpticalDepth(10.0f), SkyAerosol::kMaxOpticalDepth);
+    EXPECT_FLOAT_EQ(SanitisedAerosolOpticalDepth(std::numeric_limits<float>::quiet_NaN()),
+                    SkyAerosol::kCrispDayOpticalDepth);
 }

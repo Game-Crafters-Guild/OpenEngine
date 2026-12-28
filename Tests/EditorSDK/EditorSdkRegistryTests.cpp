@@ -23,8 +23,11 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
+#include <future>
 #include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace ed = GameEngine::Editor;
@@ -177,6 +180,47 @@ TEST(EditorComponentTraits, SecondHostOfARegisteredSectionIsRefused)
 
     registry.Register(firstHostTypeId, ed::EditorComponentTraits{});
     ecs::ComponentRegistry::UnregisterComponentForTests(hostedTypeId);
+}
+
+// A claim that fails hard would leave a lock held that its caller has: the next registration would wait for ever.
+TEST(EditorComponentTraits, AClaimRunsWithoutALockOfTheRegistry)
+{
+    auto& registry = ed::EditorComponentTraitsRegistry::Get();
+    const ecs::ComponentTypeId someComponent =
+        ecs::ComponentRegistry::RegisterBlobComponent("EditorSdkTestClaimedByNobody", sizeof(int));
+    const ecs::ComponentTypeId firstHostTypeId = 0xE014;
+    const ecs::ComponentTypeId secondHostTypeId = 0xE015;
+    const ecs::ComponentTypeId otherTypeId = 0xE016;
+    ed::EditorComponentTraits first;
+    first.HostsInspectorSection = [](ecs::ComponentTypeId) { return false; };
+    registry.Register(firstHostTypeId, first);
+
+    std::thread otherThread;
+    std::promise<void> registered;
+    std::future_status status = std::future_status::timeout;
+    ed::EditorComponentTraits second;
+    second.HostsInspectorSection = [&](ecs::ComponentTypeId) {
+        if (!otherThread.joinable())
+        {
+            otherThread = std::thread([&] {
+                registry.Register(otherTypeId, ed::EditorComponentTraits{});
+                registered.set_value();
+            });
+            status = registered.get_future().wait_for(std::chrono::seconds(5));
+        }
+        return false;
+    };
+    registry.Register(secondHostTypeId, second);
+    EXPECT_TRUE(otherThread.joinable()) << "the claim did not run";
+    if (otherThread.joinable())
+        otherThread.join();
+    EXPECT_EQ(status, std::future_status::ready) << "another registration waited for the claim";
+    ed::EditorComponentTraits out;
+    EXPECT_TRUE(registry.TryGet(secondHostTypeId, out));
+
+    for (const ecs::ComponentTypeId typeId : {firstHostTypeId, secondHostTypeId})
+        registry.Register(typeId, ed::EditorComponentTraits{});
+    ecs::ComponentRegistry::UnregisterComponentForTests(someComponent);
 }
 
 TEST(EditorPickProviders, RegistrationReplacesAndSnapshotIterates)

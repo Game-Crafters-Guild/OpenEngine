@@ -1,7 +1,6 @@
 #pragma once
 
 #include <atomic>
-#include <chrono>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -9,6 +8,7 @@
 #include "UI/Controls/DockPanel.h"
 #include "UI/Controls/AxisModel.h"  // StringId, SortDirection, TrackDef
 #include "UI/Interaction/Selection.h"
+#include "UI/TypeAhead.h"
 #include "UI/UiCoalescedPost.h"
 #include "MissingAssetTracker.h"
 #include "VersionControl/EditorVersionControlService.h"
@@ -200,7 +200,6 @@ private:
 
     /// Finder-style: letter/digit jumps to next item whose name starts with that character.
     bool TryAssetsViewTypeAhead(UIEvent& e, bool useGrid);
-    void ResetAssetsTypeAheadState();
 
     // Per-panel controller instance
     std::unique_ptr<AssetsBrowserController> m_Controller;
@@ -216,7 +215,7 @@ private:
     bool m_AssetPreviewEnabled = false;
 
     // VCS refresh subscription (supports multiple Assets panels). The listener
-    // fires on the provider's status thread and only calls m_VcsRefresh.Request.
+    // fires in a status poll and only calls m_VcsRefresh.Request.
     UI::UiCoalescedPost m_VcsRefresh;
     EditorVersionControlService::Subscription m_VcsSubscription;
 
@@ -234,8 +233,7 @@ private:
     std::vector<std::filesystem::path> m_LastSelectionPaths;
     bool m_SuppressSelectionUndo = false;
 
-    std::chrono::steady_clock::time_point m_AssetsTypeAheadLastKeyTime{};
-    int m_AssetsTypeAheadRepeatKey = -1;
+    UI::TypeAhead m_TypeAhead;
     std::function<void(float)> m_OnGridIconSizeChanged;
 };
 

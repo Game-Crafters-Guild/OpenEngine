@@ -42,8 +42,7 @@ std::string ReadFirstLine(const fs::path& file)
 }
 
 // Directory holding this tree's git metadata. `.git` is a directory in a primary
-// clone but a FILE containing "gitdir: <path>" in a linked worktree, and this repo
-// is worked mostly through linked worktrees, so both forms are load-bearing.
+// clone but a FILE containing "gitdir: <path>" in a linked worktree. Both forms occur.
 std::optional<fs::path> ResolveGitDir(const fs::path& gitEntry)
 {
     std::error_code ec;

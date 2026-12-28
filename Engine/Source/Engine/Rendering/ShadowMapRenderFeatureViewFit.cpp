@@ -13,6 +13,8 @@
 #include "Engine/Rendering/RenderServices.h"
 
 #include "Components/Rendering/PostProcessEffects/ShadowSettingsEffect.h"
+#include "Mathematics/MatrixOps.h"
+#include "Mathematics/Vector3.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/GPUScene.h"
 
@@ -24,6 +26,7 @@ namespace GameEngine
 namespace Engine::Renderer
 {
 
+using Mathematics::SameVector;
 using Mathematics::Vector3;
 
 namespace
@@ -32,11 +35,6 @@ namespace
 bool SameFloats(const float* a, const float* b, size_t count)
 {
     return std::memcmp(a, b, count * sizeof(float)) == 0;
-}
-
-bool SameVector(const Vector3& a, const Vector3& b)
-{
-    return a.x == b.x && a.y == b.y && a.z == b.z;
 }
 
 } // namespace
@@ -110,11 +108,11 @@ bool ShadowMapRenderFeature::SameFitInputs(const ViewCascadeFitInputs& a,
                                 a.Settings.DepthBias, a.Settings.NormalBias};
     const float settingsB[4] = {b.Settings.MaxShadowDistance, b.Settings.SplitLambda,
                                 b.Settings.DepthBias, b.Settings.NormalBias};
-    const float configA[4] = {a.LightAngularDiameter, a.Cascade0TexelSize, a.CascadeTexelRatio,
-                              a.PcssMaxPenumbra};
-    const float configB[4] = {b.LightAngularDiameter, b.Cascade0TexelSize, b.CascadeTexelRatio,
-                              b.PcssMaxPenumbra};
-    if (!SameFloats(settingsA, settingsB, 4) || !SameFloats(configA, configB, 4))
+    const float configA[6] = {a.LightAngularDiameter, a.Cascade0TexelSize,      a.CascadeTexelRatio,
+                              a.PcssMaxPenumbra,      a.ReaderSquareHalfExtent, a.ReaderSquareHeight};
+    const float configB[6] = {b.LightAngularDiameter, b.Cascade0TexelSize,      b.CascadeTexelRatio,
+                              b.PcssMaxPenumbra,      b.ReaderSquareHalfExtent, b.ReaderSquareHeight};
+    if (!SameFloats(settingsA, settingsB, 4) || !SameFloats(configA, configB, 6))
         return false;
     if (!SameVector(a.LightDirection, b.LightDirection) ||
         a.LightCascadeCount != b.LightCascadeCount || a.NumCascades != b.NumCascades ||
@@ -126,7 +124,7 @@ bool ShadowMapRenderFeature::SameFitInputs(const ViewCascadeFitInputs& a,
 }
 
 ShadowMapRenderFeature::ViewCascadeFitInputs ShadowMapRenderFeature::GatherFitInputs(
-    RenderServices& rs, uint64_t worldId, const Rendering::CameraData& camera,
+    RenderServices& rs, Rendering::ViewId viewId, uint64_t worldId, const Rendering::CameraData& camera,
     const ExtractedLight& light, const DirectionalShadowSettings& authored) const
 {
     ViewCascadeFitInputs inputs{};
@@ -152,6 +150,11 @@ ShadowMapRenderFeature::ViewCascadeFitInputs ShadowMapRenderFeature::GatherFitIn
     inputs.Cascade0TexelSize = m_Config.Cascade0TexelSize;
     inputs.CascadeTexelRatio = m_Config.CascadeTexelRatio;
     inputs.PcssMaxPenumbra = m_PcssMaxPenumbra;
+    if (const CascadeEyeReaderSquare* square = FindEyeReaderSquare(viewId))
+    {
+        inputs.ReaderSquareHalfExtent = square->HalfExtentWorld;
+        inputs.ReaderSquareHeight = square->Height;
+    }
 
     // Scene bounds for the fit clamp. GPUScene reports them in WORLD space; the
     // fit works render-origin-relative, so they are rebased with the origin the
@@ -203,7 +206,7 @@ const CascadeFrameData& ShadowMapRenderFeature::RefitView(RenderServices& rs, Re
                                                           ViewCascadeFit& record)
 {
     ApplyRuntimeShadowSettings(inputs.Settings.MaxShadowDistance, inputs.Settings.SplitLambda,
-                               inputs.Settings.DepthBias, inputs.Settings.NormalBias);
+                               inputs.Settings.DepthBias, inputs.Settings.NormalBias, inputs.DistanceFadeFraction);
     const bool sdsm = SupportsSdsm(rs.GetDevice());
     if (sdsm)
         ResolveSdsmReadback(rs, viewId);
@@ -218,7 +221,12 @@ const CascadeFrameData& ShadowMapRenderFeature::RefitView(RenderServices& rs, Re
         camera, nearPlane, farPlane, inputs.LightDirection, sdsm ? &GetSDSMBounds(viewId) : nullptr,
         viewId, inputs.HasSceneBounds ? &inputs.SceneBounds : nullptr,
         sdsm ? &GetShadowReceivers(viewId) : nullptr);
+    const uint32_t fittedCascades = frame.NumCascades;
     frame.NumCascades = std::min(frame.NumCascades, inputs.LightCascadeCount);
+    // The new last cascade also serves the depths past its split, which its reader outline does not hold: it keeps its
+    // footprint planes.
+    if (frame.NumCascades != 0 && frame.NumCascades < fittedCascades)
+        frame.CasterOutline[frame.NumCascades - 1] = {};
     // Penumbra comes from the light's own angular size — the same light this
     // fit was built for, so the penumbra cannot disagree with the geometry it
     // filters.
@@ -238,10 +246,11 @@ const CascadeFrameData& ShadowMapRenderFeature::FitViewCascades(
     ViewCascadeFit& record = m_ViewFits[viewId];
     record.Authored = authored;
     record.HasAuthored = true;
-    ViewCascadeFitInputs inputs = GatherFitInputs(rs, worldId, camera, light, authored);
+    ViewCascadeFitInputs inputs = GatherFitInputs(rs, viewId, worldId, camera, light, authored);
     ApplySceneDistanceFit(record, inputs);
     const bool reuse = record.FittedForCull && SameFitInputs(record.Inputs, inputs);
     record.FittedForCull = false;
+    record.RefitAfterCull = !reuse;
     if (!reuse)
         return RefitView(rs, viewId, inputs, record);
     // Another view's fit may have run since: the rest of this node's declaration
@@ -249,9 +258,15 @@ const CascadeFrameData& ShadowMapRenderFeature::FitViewCascades(
     // view has passed through it, so they read a view's range from
     // GetCachedFrameData, never from the config.
     ApplyRuntimeShadowSettings(inputs.Settings.MaxShadowDistance, inputs.Settings.SplitLambda,
-                               inputs.Settings.DepthBias, inputs.Settings.NormalBias);
+                               inputs.Settings.DepthBias, inputs.Settings.NormalBias, inputs.DistanceFadeFraction);
     CacheFrameData(viewId, record.Frame);
     return record.Frame;
+}
+
+bool ShadowMapRenderFeature::CullUsedDeclaredFit(Rendering::ViewId viewId) const
+{
+    const auto fit = m_ViewFits.find(viewId);
+    return fit != m_ViewFits.end() && !fit->second.RefitAfterCull;
 }
 
 const CascadeFrameData* ShadowMapRenderFeature::FitViewCascadesForCulling(
@@ -270,7 +285,15 @@ const CascadeFrameData* ShadowMapRenderFeature::FitViewCascadesForCulling(
     if (camera.proj[0][0] == 0.0f && camera.proj[1][1] == 0.0f)
         return nullptr;
     ViewCascadeFit& record = it->second;
-    ViewCascadeFitInputs inputs = GatherFitInputs(rs, view.worldId, camera, *primary, record.Authored);
+    // The cull fits each view once per frame: the step from its last camera is the camera's frame-to-frame move.
+    const Mathematics::Vector3Int sector = CameraRenderOriginSector(camera);
+    record.CameraStepRel = record.HasCamera && record.CameraSector == sector
+                               ? Mathematics::Inverse(camera.viewRel) * record.CameraViewRel
+                               : Mathematics::Matrix4x4::Identity();
+    record.CameraViewRel = camera.viewRel;
+    record.CameraSector = sector;
+    record.HasCamera = true;
+    ViewCascadeFitInputs inputs = GatherFitInputs(rs, view.id, view.worldId, camera, *primary, record.Authored);
     ApplySceneDistanceFit(record, inputs);
     const CascadeFrameData& frame = RefitView(rs, view.id, inputs, record);
     record.FittedForCull = true;

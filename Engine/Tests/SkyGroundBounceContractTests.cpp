@@ -6,7 +6,7 @@
 // hemisphere, and a surface in shadow received clear-sky irradiance with no light from
 // the ground — a shadowed neutral read blue instead of dark and desaturated.
 //
-// Properties worth pinning in source, because each failed silently in review:
+// Properties worth pinning in source, because each fails silently:
 //   1. The bounce MATH has ONE implementation. What a lit floor is worth must be computed
 //      in one place; a second inlined copy is how the two consumers drift apart, and the
 //      drift is invisible until someone compares a cube face against a background pixel.
@@ -503,9 +503,8 @@ TEST(SkyGroundBounceContract, BounceAddsTheNightGlowsShareToTheMoonlitFloor)
 // mis-gating the analytic branch to it would paint a floor for rays that miss the planet
 // entirely (looking up, or from altitude past the horizon).
 //
-// Kept deliberately: the branch commit's own message flagged this test as redundant
-// against one mutation, but review found two it is the only test to catch (mis-gating the
-// analytic branch to the above-surface path, and dropping the miss guard).
+// Only this test catches mis-gating the analytic branch to the above-surface path, and
+// dropping the miss guard.
 TEST(SkyGroundBounceContract, AboveSurfacePathKeepsTheIntersectionAndItsMissGuard)
 {
     const std::string composite = LoadComposite();

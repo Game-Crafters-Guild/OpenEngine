@@ -3,14 +3,148 @@
 
 #include "AssetCore/DepEdge.h"
 #include "AssetCore/GUID.h"
+#include "Assets/AssetDecodeInputFiles.h"
+#include "Types/PathUtils.h"
+#include "Types/StringUtils.h"
 
 #include <cstdint>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace GameEngine
 {
+
+namespace
+{
+
+// The first position at or after `position` that holds no space, tab or line end.
+size_t SkipWhitespace(const std::string& text, size_t position)
+{
+    while (position < text.size() &&
+           (text[position] == ' ' || text[position] == '\t' || text[position] == '\r' || text[position] == '\n'))
+        ++position;
+    return position;
+}
+
+} // namespace
+
+bool UILayoutAssetParser::CanParse(const std::filesystem::path& filePath) const
+{
+    // For .xml, sniff the content to decide whether this is a UI layout XML vs generic XML.
+    if (ToLowerAscii(PathToUtf8(filePath.extension())) == ".xml")
+    {
+        // Detect the first element tag in the file's first bytes only, read from the game's packed file when it
+        // holds the file, else from the disk. A sniff inside a decode reads its own file, not the decode's inputs.
+        constexpr uint64 kSniffBytes = 8192;
+        const ScopedAssetDecodeInputFiles readsItsOwnFile(nullptr);
+        ByteBuffer storage;
+        const ByteBuffer* bytes = ReadAssetDecodeInputFile({filePath, kSniffBytes}, storage);
+        if (!bytes)
+        {
+            return false;
+        }
+
+        std::string text(reinterpret_cast<const char*>(bytes->Data()), bytes->Size());
+
+        // Strip UTF-8 BOM if present.
+        if (text.size() >= 3 &&
+            static_cast<unsigned char>(text[0]) == 0xEF &&
+            static_cast<unsigned char>(text[1]) == 0xBB &&
+            static_cast<unsigned char>(text[2]) == 0xBF)
+        {
+            text.erase(0, 3);
+        }
+
+        // Very small non-validating scan: skip whitespace, comments, and XML declarations,
+        // then read the first start tag name.
+        size_t position = 0;
+        for (int steps = 0; steps < 64; ++steps)
+        {
+            position = SkipWhitespace(text, position);
+            if (position >= text.size())
+                return false;
+
+            if (text.compare(position, 4, "<!--") == 0)
+            {
+                const size_t end = text.find("-->", position + 4);
+                if (end == std::string::npos)
+                    return false;
+                position = end + 3;
+                continue;
+            }
+            if (text.compare(position, 2, "<?") == 0)
+            {
+                const size_t end = text.find("?>", position + 2);
+                if (end == std::string::npos)
+                    return false;
+                position = end + 2;
+                continue;
+            }
+            if (text.compare(position, 9, "<!DOCTYPE") == 0 || text.compare(position, 9, "<!doctype") == 0)
+            {
+                const size_t end = text.find('>', position + 2);
+                if (end == std::string::npos)
+                    return false;
+                position = end + 1;
+                continue;
+            }
+
+            if (text[position] != '<')
+            {
+                // Not a tag; skip one char and continue.
+                ++position;
+                continue;
+            }
+
+            // Found '<'
+            ++position;
+            if (position >= text.size())
+                return false;
+
+            if (text[position] == '/' || text[position] == '!' || text[position] == '?')
+            {
+                // Closing tag or other markup; skip until next '>' and continue.
+                const size_t end = text.find('>', position);
+                if (end == std::string::npos)
+                    return false;
+                position = end + 1;
+                continue;
+            }
+
+            // Parse tag name [A-Za-z0-9_:-]+ until whitespace or '>' or '/'.
+            const size_t nameStart = position;
+            while (position < text.size())
+            {
+                const char character = text[position];
+                if (character == ' ' || character == '\t' || character == '\r' || character == '\n' ||
+                    character == '>' || character == '/')
+                    break;
+                ++position;
+            }
+            if (position <= nameStart)
+                return false;
+
+            const std::string name = ToLowerAscii(std::string_view(text).substr(nameStart, position - nameStart));
+
+            // Heuristic: treat known UI root/control element names as UILayout.
+            if (name == "ui" || name == "uielement" || name == "label" || name == "button" ||
+                name == "checkbox" || name == "toggle" || name == "slider" || name == "foldout" ||
+                name == "accordion" || name == "accordionitem" || name == "dropdown")
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        return false;
+    }
+
+    // For .uxml/.xaml, extension match is sufficient.
+    return AssetParser::CanParse(filePath);
+}
 
 namespace
 {
@@ -100,6 +234,17 @@ bool UILayoutAssetParser::ExtractDependencies(const GUID& referrer,
     });
 
     return true;
+}
+
+std::vector<std::string> UILayoutAssetParser::FindInlineStyles(std::string_view body)
+{
+    std::vector<std::string> styles;
+    ScanAttribute(body, "style", [&styles](std::string_view value)
+    {
+        if (value.find(':') != std::string_view::npos)
+            styles.emplace_back(value);
+    });
+    return styles;
 }
 
 } // namespace GameEngine

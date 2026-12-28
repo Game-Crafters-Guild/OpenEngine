@@ -16,12 +16,16 @@ void main()
     // Include the last source row/column for odd extents (up to 3x3).
     ivec2 begin = pix * srcSize / size;
     ivec2 end = (pix + 1) * srcSize / size;
+    // Reuse the four samples without changing the order of the weighted sum.
+    bool quad = all(equal(end - begin, ivec2(2)));
+    vec4 depths = vec4(0.0);
     // Beyond any linear view depth and within f32 range (WGSL rejects FLT_MAX spelled out).
     float nearest = 1e30;
     for (int y = begin.y; y < end.y; ++y)
     for (int x = begin.x; x < end.x; ++x)
     {
         float z = imageLoad(uDepthIn, ivec2(x, y)).r;
+        if (quad) depths[(y - begin.y) * 2 + (x - begin.x)] = z;
         if (z > 0.0) nearest = min(nearest, z);
     }
     float sum = 0.0;
@@ -29,7 +33,7 @@ void main()
     for (int y = begin.y; y < end.y; ++y)
     for (int x = begin.x; x < end.x; ++x)
     {
-        float z = imageLoad(uDepthIn, ivec2(x, y)).r;
+        float z = quad ? depths[(y - begin.y) * 2 + (x - begin.x)] : imageLoad(uDepthIn, ivec2(x, y)).r;
         if (z <= 0.0) continue;
         float w = 1.0 - smoothstep(0.0, max(0.05 * nearest, 1e-3), abs(z - nearest));
         sum += z * w;

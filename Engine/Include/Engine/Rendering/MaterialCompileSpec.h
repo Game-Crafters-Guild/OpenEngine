@@ -33,6 +33,8 @@ struct MaterialCompileSpec
     // binding instead would re-derive the march for a hex-tiled material, whose hexTiling the
     // synthetic doc does not carry either. Always equal to the key's Parallax bit.
     bool parallax = false;
+
+    bool operator==(const MaterialCompileSpec&) const = default;
 };
 
 } // namespace Engine::Renderer

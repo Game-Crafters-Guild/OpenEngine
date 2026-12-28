@@ -30,6 +30,14 @@ struct WorldTestAccess
         return world.commandBuffers.size();
     }
 
+    // The byte size of the block that holds the singleton of `typeId`; 0 when the world has none.
+    static std::size_t SingletonBlockSize(const World& world, ComponentTypeId typeId)
+    {
+        std::shared_lock lock(world.worldMutex);
+        const World::SingletonEntry* entry = world.m_Singletons.Find(typeId);
+        return entry ? entry->Size : 0;
+    }
+
     // Lowers the world's entity limit, so a test reaches it without kMaxEntities entities. Call it on an empty world.
     static void SetEntityLimit(World& world, std::size_t limit) { world.m_EntityLimit = limit; }
 

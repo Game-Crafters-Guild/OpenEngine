@@ -4,12 +4,14 @@
 #include "Engine/Build/CancellableShellProcess.h"
 #include "Engine/Build/DotnetHost.h"
 #include "Logger/Logger.h"
+#include "Platform/Environment.h"
 #include "Scripting/CoreCLRHost.h"
 #include "Scripting/PackageScriptCompile.h"
 #include "Scripting/PathResolver.h"
 #include "Scripting/ScriptManager.h"
 #include "Scripting/ScriptTargetFramework.h"
 #include "Types/FlatMap.h"
+#include "Types/PathUtils.h"
 
 #include "Jobs/CompileServerClient.h"
 #include "Jobs/CompileServerUtil.h"
@@ -17,6 +19,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -222,8 +225,9 @@ std::vector<uint8_t> ReadAssemblyBytes(const String& assemblyPath, Jobs::IAssemb
         return bytes;
     }
 
+    // The pipeline makes this text with PathToNativeUtf8, so it is valid UTF-8.
+    const std::filesystem::path filePath = PathFromUtf8(assemblyPath);
     std::error_code ec;
-    const std::filesystem::path filePath(assemblyPath);
     const auto fileSize = std::filesystem::file_size(filePath, ec);
     if (ec)
     {
@@ -329,7 +333,10 @@ void AssemblyPrepTask::Execute()
             bool fileRead = false;
             try
             {
-                std::ifstream file(m_AssemblyPath, std::ios::binary);
+                const std::optional<std::filesystem::path> assemblyFile = PathFromUtf8IfValid(m_AssemblyPath);
+                std::ifstream file;
+                if (assemblyFile)
+                    file.open(*assemblyFile, std::ios::binary);
                 if (file.is_open())
                 {
                     file.seekg(0, std::ios::end);
@@ -489,7 +496,7 @@ bool AssemblyPrepTask::LoadAssemblyFromStream()
             std::ofstream tempFile(tempAssembly, std::ios::binary);
             if (!tempFile.is_open())
             {
-                m_ErrorMessage = std::format("the temporary assembly file {} could not be created. {}", tempAssembly.string(), kTemporaryFolderAdvice);
+                m_ErrorMessage = std::format("the temporary assembly file {} could not be created. {}", PathToNativeUtf8(tempAssembly), kTemporaryFolderAdvice);
                 return false;
             }
 
@@ -502,7 +509,7 @@ bool AssemblyPrepTask::LoadAssemblyFromStream()
                 tempFile.close();
                 std::error_code ec;
                 std::filesystem::remove(tempAssembly, ec);
-                m_ErrorMessage = std::format("the temporary assembly file {} could not be written. {}", tempAssembly.string(), kTemporaryFolderAdvice);
+                m_ErrorMessage = std::format("the temporary assembly file {} could not be written. {}", PathToNativeUtf8(tempAssembly), kTemporaryFolderAdvice);
                 return false;
             }
 
@@ -513,7 +520,7 @@ bool AssemblyPrepTask::LoadAssemblyFromStream()
                 tempFile.close();
                 std::error_code ec;
                 std::filesystem::remove(tempAssembly, ec);
-                m_ErrorMessage = std::format("the temporary assembly file {} could not be flushed. {}", tempAssembly.string(), kTemporaryFolderAdvice);
+                m_ErrorMessage = std::format("the temporary assembly file {} could not be flushed. {}", PathToNativeUtf8(tempAssembly), kTemporaryFolderAdvice);
                 return false;
             }
 
@@ -522,7 +529,7 @@ bool AssemblyPrepTask::LoadAssemblyFromStream()
             // Verify that the temporary assembly file was created successfully
             if (!std::filesystem::exists(tempAssembly))
             {
-                m_ErrorMessage = std::format("the temporary assembly file {} was not created. {}", tempAssembly.string(), kTemporaryFolderAdvice);
+                m_ErrorMessage = std::format("the temporary assembly file {} was not created. {}", PathToNativeUtf8(tempAssembly), kTemporaryFolderAdvice);
                 return false;
             }
 
@@ -538,7 +545,7 @@ bool AssemblyPrepTask::LoadAssemblyFromStream()
             }
 
             Logger::Log::Debug("[HotReload] Temporary assembly file created successfully: {} ({} bytes)",
-                               tempAssembly.string(), fileSize);
+                               PathToNativeUtf8(tempAssembly), fileSize);
         }
 
         CheckCancellation();
@@ -571,7 +578,7 @@ bool AssemblyPrepTask::LoadAssemblyFromStream()
 
                 if (preloadResult == 0)
                 {
-                    Logger::Log::Info("[HotReload] Stage 3: Assembly context pre-loaded successfully ⚡");
+                    Logger::Log::Info("[HotReload] Stage 3: Assembly context pre-loaded successfully");
 
                     // Signal that preloaded context is ready
                     if (m_PreloadSync)
@@ -711,8 +718,8 @@ void AssemblyPrepTask::ExtractAssemblyMetadata()
     try
     {
         // Extract assembly name from file path
-        std::filesystem::path assemblyPath(m_AssemblyPath);
-        m_AssemblyName = assemblyPath.stem().string();
+        const std::filesystem::path assemblyPath = PathFromUtf8IfValid(m_AssemblyPath).value_or(std::filesystem::path());
+        m_AssemblyName = PathToUtf8(assemblyPath.stem());
 
         // Extract version information from assembly content
         std::string assemblyContent(reinterpret_cast<const char*>(m_AssemblyBytes.data()), m_AssemblyBytes.size());
@@ -811,11 +818,11 @@ void AssemblySwapTask::Execute()
             SetResult(HotReloadResult::Success);
             if (MetPerformanceTarget())
             {
-                Logger::Log::Info("[HotReload] Stage 3: Assembly swap completed in {}ms ✅", m_SwapDuration.count());
+                Logger::Log::Info("[HotReload] Stage 3: Assembly swap completed in {}ms", m_SwapDuration.count());
             }
             else
             {
-                Logger::Log::Warning("[HotReload] Stage 3: Assembly swap took {}ms (target: <1ms) ⚠️", m_SwapDuration.count());
+                Logger::Log::Warning("[HotReload] Stage 3: Assembly swap took {}ms (target: <1ms)", m_SwapDuration.count());
             }
         }
         else if (m_ErrorMessage.find("Engine not initialized") != std::string::npos)
@@ -1037,6 +1044,11 @@ void AssemblySwapTask::UpdateAssemblyReferences()
     }
 }
 
+static bool IsCompileTimeLoggingEnabled()
+{
+    return Platform::EnvironmentSwitchEnabled("GE_LOG_COMPILE_TIMES", false);
+}
+
 // Concrete implementation of ICompiler
 class DotNetCompiler : public Jobs::ICompiler
 {
@@ -1064,7 +1076,7 @@ class DotNetCompiler : public Jobs::ICompiler
         }
 
         // Find project file
-        std::filesystem::path assemblyDir = std::filesystem::path(assemblyPath).parent_path();
+        std::filesystem::path assemblyDir = PathFromUtf8IfValid(assemblyPath).value_or(std::filesystem::path()).parent_path();
         std::filesystem::path projectFile;
 
         for (const auto& entry : std::filesystem::directory_iterator(assemblyDir))
@@ -1085,8 +1097,7 @@ class DotNetCompiler : public Jobs::ICompiler
         // Execute compilation
         result.success = ExecuteCompilationAttempt(projectFile, result);
 #ifndef NDEBUG
-        const char* env = std::getenv("GE_LOG_COMPILE_TIMES");
-        if (env && std::string(env) == "1")
+        if (IsCompileTimeLoggingEnabled())
         {
             auto t1 = std::chrono::steady_clock::now();
             auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
@@ -1135,8 +1146,7 @@ class DotNetCompiler : public Jobs::ICompiler
 
 static bool DisableCompileServerEnv()
 {
-    const char* env = std::getenv("GE_DISABLE_COMPILE_SERVER");
-    return env && std::string(env) == "1";
+    return Platform::EnvironmentSwitchEnabled("GE_DISABLE_COMPILE_SERVER", false);
 }
 
 namespace Jobs
@@ -1163,7 +1173,7 @@ class CompileServerCompiler : public Jobs::ICompiler
         //   <workspaceRoot>/<assembliesRoot>/GameEngine.Scripts.dll
         // so we treat the parent of the assemblies directory as the workspace root, falling back to the
         // assembly directory itself if needed.
-        std::filesystem::path asmPath = std::filesystem::path(assemblyPath);
+        const std::filesystem::path asmPath = PathFromUtf8IfValid(assemblyPath).value_or(std::filesystem::path());
         std::filesystem::path projectRoot;
         try
         {
@@ -1194,14 +1204,14 @@ class CompileServerCompiler : public Jobs::ICompiler
             return result;
         }
 
-        // Enumerate all .cs files (optional short-lived cache controlled by GE_CACHE_FILE_LISTS=1)
+        // Enumerate all .cs files (optional short-lived cache controlled by GE_CACHE_FILE_LISTS).
         std::vector<std::string> allFiles;
         bool usedCache = false;
-        const char* cacheEnv = std::getenv("GE_CACHE_FILE_LISTS");
+        const bool cacheFileLists = Platform::EnvironmentSwitchEnabled("GE_CACHE_FILE_LISTS", false);
         static FlatMap<std::string, std::pair<std::vector<std::string>, std::chrono::steady_clock::time_point>> s_Cache;
-        if (cacheEnv && std::string(cacheEnv) == "1")
+        if (cacheFileLists)
         {
-            if (const auto* cached = s_Cache.Find(projectRoot.string()))
+            if (const auto* cached = s_Cache.Find(PathToUtf8(projectRoot)))
             {
                 auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - cached->second).count();
                 if (ageMs < 2000)
@@ -1224,7 +1234,7 @@ class CompileServerCompiler : public Jobs::ICompiler
                 // CS0579 duplicate attribute errors if compiled alongside user scripts.
                 if (it->is_directory(ec))
                 {
-                    auto name = it->path().filename().string();
+                    auto name = PathToUtf8(it->path().filename());
                     if (name == "obj" || name == "bin")
                     {
                         it.disable_recursion_pending();
@@ -1234,8 +1244,8 @@ class CompileServerCompiler : public Jobs::ICompiler
 
                 if (it->is_regular_file(ec) && it->path().extension() == ".cs")
                 {
-                    const auto fileName = it->path().filename().string();
-                    const auto pstr = it->path().generic_string();
+                    const auto fileName = PathToUtf8(it->path().filename());
+                    const auto pstr = PathToUtf8(it->path());
 
                     // Filter out MSBuild-generated files that add assembly-level attributes
                     // or globals; these are the root cause of CS0579 when multiple obj/
@@ -1255,12 +1265,11 @@ class CompileServerCompiler : public Jobs::ICompiler
                     allFiles.push_back(pstr);
                 }
             }
-            if (cacheEnv && std::string(cacheEnv) == "1")
+            if (cacheFileLists)
             {
-                s_Cache.InsertOrAssign(projectRoot.string(), {allFiles, std::chrono::steady_clock::now()});
+                s_Cache.InsertOrAssign(PathToUtf8(projectRoot), {allFiles, std::chrono::steady_clock::now()});
             }
-            const char* logEnv = std::getenv("GE_LOG_COMPILE_TIMES");
-            if (logEnv && std::string(logEnv) == "1")
+            if (IsCompileTimeLoggingEnabled())
             {
                 auto enumEnd = std::chrono::steady_clock::now();
                 auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(enumEnd - enumStart).count();
@@ -1284,16 +1293,15 @@ class CompileServerCompiler : public Jobs::ICompiler
             "Debug";
 #endif
         auto changedFiles = TakeChangedFilesForNextCompile();
-        // Build deeper AffectedFiles inference when enabled via GE_AFFECTS_INFERENCE=1
-        const char* inferEnv = std::getenv("GE_AFFECTS_INFERENCE");
-        bool doInfer = (inferEnv && std::string(inferEnv) == "1");
+        // Build deeper AffectedFiles inference when GE_AFFECTS_INFERENCE is enabled.
+        const bool doInfer = Platform::EnvironmentSwitchEnabled("GE_AFFECTS_INFERENCE", false);
         std::vector<std::string> affectedFiles = changedFiles;
         if (doInfer)
         {
             std::set<std::string> acc(affectedFiles.begin(), affectedFiles.end());
             auto addIfExists = [&](const std::filesystem::path& p)
             {
-                std::error_code ec; if (std::filesystem::exists(p, ec)) acc.insert(p.generic_string()); };
+                std::error_code ec; if (std::filesystem::exists(p, ec)) acc.insert(PathToUtf8(p)); };
             auto findNearestCsproj = [&](std::filesystem::path start)
             {
                 std::error_code ec;
@@ -1305,7 +1313,7 @@ class CompileServerCompiler : public Jobs::ICompiler
                     {
                         if (it->is_regular_file(ec) && it->path().extension() == ".csproj")
                         {
-                            acc.insert(it->path().generic_string());
+                            acc.insert(PathToUtf8(it->path()));
                             return; // first found is enough
                         }
                     }
@@ -1316,12 +1324,12 @@ class CompileServerCompiler : public Jobs::ICompiler
             };
             for (const auto& cf : changedFiles)
             {
-                std::filesystem::path p(cf);
+                const std::filesystem::path p = PathFromUtf8IfValid(cf).value_or(std::filesystem::path());
                 if (p.extension() == ".cs")
                 {
-                    auto stem = p.stem().string();
-                    addIfExists(p.parent_path() / (stem + ".g.cs"));
-                    addIfExists(p.parent_path() / (stem + ".generated.cs"));
+                    auto stem = PathToUtf8(p.stem());
+                    addIfExists(p.parent_path() / PathFromUtf8(stem + ".g.cs"));
+                    addIfExists(p.parent_path() / PathFromUtf8(stem + ".generated.cs"));
                     // Look for nearest .csproj and include it as affected metadata (does not force full)
                     findNearestCsproj(p.parent_path());
                 }
@@ -1331,11 +1339,11 @@ class CompileServerCompiler : public Jobs::ICompiler
 
         std::ostringstream json;
         json << "{";
-        json << "\"ProjectRoot\":\"" << projectRoot.generic_string() << "\",";
+        json << "\"ProjectRoot\":\"" << PathToUtf8(projectRoot) << "\",";
         json << "\"Config\":\"" << config << "\",";
         json << "\"Tfm\":\"" << kScriptTargetFramework << "\",";
         // AffectedFiles heuristic: default to ChangedFiles; trigger full rebuild on .csproj change
-        json << "\"EngineBinDir\":\"" << ScriptingPaths::ResolveEngineManagedDirectory().generic_string() << "\",";
+        json << "\"EngineBinDir\":\"" << PathToUtf8(ScriptingPaths::ResolveEngineManagedDirectory()) << "\",";
         json << ScriptSurfaceRequestField();
 
         bool forceFull = false;
@@ -1506,8 +1514,7 @@ class CompileServerCompiler : public Jobs::ICompiler
         }
 
 #ifndef NDEBUG
-        const char* env = std::getenv("GE_LOG_COMPILE_TIMES");
-        if (env && std::string(env) == "1")
+        if (IsCompileTimeLoggingEnabled())
         {
             auto t1 = std::chrono::steady_clock::now();
             auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();

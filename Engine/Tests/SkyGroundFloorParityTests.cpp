@@ -66,8 +66,8 @@ constexpr uint32_t kDirections = 64u;
 
 // Resolve the staged probe SPIR-V by walking up from the EXECUTABLE, never from the
 // working directory. This target declares no WORKING_DIRECTORY, so a CWD-relative lookup
-// silently misses whenever the binary is run from its own directory -- which is the fast
-// loop CLAUDE.md documents -- and the suite then skips instead of running. Anchoring to
+// silently misses whenever the binary is run from its own directory, and the suite then
+// skips instead of running. Anchoring to
 // the executable is the same rule the runtime itself follows.
 std::filesystem::path FindProbeSpv()
 {

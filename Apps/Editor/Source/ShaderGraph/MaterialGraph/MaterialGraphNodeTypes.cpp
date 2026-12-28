@@ -5,9 +5,12 @@
 #include "Graph/GraphValue.h"
 #include "Rendering/ShaderGraph/SgGraphFileIO.h"
 #include "Rendering/ShaderGraph/SgPseudoNodes.h"
+#include "Rendering/ShaderGraph/SgTypes.h"
+#include "Types/ParseNumber.h"
 #include "Logger/Logger.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -277,6 +280,54 @@ void AttachKnownMaterialParameters(NodeTypeMeta& meta)
                            {"variableName", "param"}};
 }
 
+Graph::GraphValue GraphValueFromPortDefault(const ShaderGraph::SgPortMeta& port)
+{
+    if (port.GraphType == "float")
+    {
+        float value = 0.0f;
+        if (ParseStrictDecimalFloat(port.DefaultExpression, value))
+            return Graph::GraphValue(value);
+    }
+    else if (port.GraphType == "int")
+    {
+        if (const std::optional<int64_t> value = ParseInt(port.DefaultExpression); value && std::in_range<int>(*value))
+            return Graph::GraphValue(static_cast<int>(*value));
+    }
+    else if (port.GraphType == "bool")
+    {
+        if (port.DefaultExpression == "true")
+            return Graph::GraphValue(true);
+        if (port.DefaultExpression == "false")
+            return Graph::GraphValue(false);
+    }
+    return Graph::GraphValue(port.DefaultExpression);
+}
+
+NodePortTemplate MakeReflectedInputPortTemplate(const ShaderGraph::SgPortMeta& port)
+{
+    NodePortTemplate templ;
+    templ.Id = port.Name;
+    templ.Direction = Graph::PortDirection::In;
+    templ.DataType = port.GraphType;
+    templ.DisplayName = port.DisplayName;
+    if (!port.RangeMin.empty() && !port.RangeMax.empty())
+    {
+        float minVal = 0.0f;
+        float maxVal = 0.0f;
+        if (ParseStrictDecimalFloat(port.RangeMin, minVal) && ParseStrictDecimalFloat(port.RangeMax, maxVal) &&
+            minVal <= maxVal)
+        {
+            templ.Min = minVal;
+            templ.Max = maxVal;
+        }
+    }
+    if (!port.DefaultExpression.empty())
+        templ.DefaultValue = GraphValueFromPortDefault(port);
+    else if (!ShaderGraph::DefaultSurfacePortExpression(port).empty())
+        templ.UsesImplicitDefault = true;
+    return templ;
+}
+
 
 } // namespace
 
@@ -383,6 +434,33 @@ void GraphNodeRegistry::RegisterMaterialConstantsAndOrganization()
              {"Comment", "Comment", "Organization", {}});
 }
 
+NodeTypeMeta GraphNodeRegistry::BuildMaterialNodeMeta(const ShaderGraph::SgNodeDefinition& def)
+{
+    using namespace ShaderGraph;
+
+    NodeTypeMeta meta;
+    meta.TypeId = def.TypeId;
+    meta.DisplayName = def.DisplayName;
+    meta.Category = def.Category;
+    if (def.Overloads.empty())
+        return meta;
+
+    const SgNodeOverload& overload = def.Overloads.front();
+    meta.Ports.reserve(overload.Inputs.size() + overload.Outputs.size());
+    for (const SgPortMeta& port : overload.Inputs)
+        meta.Ports.push_back(MakeReflectedInputPortTemplate(port));
+    for (const SgPortMeta& port : overload.Outputs)
+    {
+        NodePortTemplate outPort;
+        outPort.Id = port.Name;
+        outPort.Direction = Graph::PortDirection::Out;
+        outPort.DataType = port.GraphType;
+        outPort.DisplayName = port.DisplayName;
+        meta.Ports.push_back(std::move(outPort));
+    }
+    return meta;
+}
+
 void GraphNodeRegistry::RegisterMaterialTypesFromShaderGraph()
 {
     using namespace ShaderGraph;
@@ -396,15 +474,7 @@ void GraphNodeRegistry::RegisterMaterialTypesFromShaderGraph()
         if (def.Overloads.empty())
             continue;
 
-        const SgNodeOverload& overload = def.Overloads.front();
-        std::vector<NodePortTemplate> ports;
-        ports.reserve(overload.Inputs.size() + overload.Outputs.size());
-        for (const SgPortMeta& port : overload.Inputs)
-            ports.push_back({port.Name, Graph::PortDirection::In, port.GraphType, port.DisplayName});
-        for (const SgPortMeta& port : overload.Outputs)
-            ports.push_back({port.Name, Graph::PortDirection::Out, port.GraphType, port.DisplayName});
-
-        Register(Graph::kKindIdMaterial, {def.TypeId, def.DisplayName, def.Category, std::move(ports)});
+        Register(Graph::kKindIdMaterial, BuildMaterialNodeMeta(def));
     }
 
     if (const NodeTypeMeta* sample2d = Find(Graph::kKindIdMaterial, "SampleTexture2D"))

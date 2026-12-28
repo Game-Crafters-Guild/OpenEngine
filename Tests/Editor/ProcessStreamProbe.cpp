@@ -19,6 +19,16 @@
 //                        at once without reading stdin. macOS and Linux: the same with a forked
 //                        descendant that sends its stdout and stderr to /dev/null
 //   linger <ms>          sleeps <ms> milliseconds
+//   stream-lines <ms>    writes "line" on stdout, flushed, then pauses for at least 1 ms, until the pipe closes or
+//                        <ms> milliseconds elapse
+//   child-tree <ms> <pidFile>  starts a grandchild running "linger <ms>", writes
+//                        "child=<pid>\ngrandchild=<pid>\n" atomically to <pidFile>,
+//                        then sleeps <ms> milliseconds
+//   spawn-detached-linger <ms> <pidFile>  starts a lingering descendant that keeps stdout and stderr
+//                        open, writes "child=<pid>\ngrandchild=<pid>\n" atomically to <pidFile>,
+//                        prints "parent-done", and exits 0 immediately
+//   spawn-stubborn-linger <ms> <pidFile>  macOS and Linux: the same with a descendant that ignores SIGTERM
+//   spawn-own-group-linger <ms> <pidFile>  macOS and Linux: the same with a descendant in a process group of its own
 //   folder               Windows: prints "folder=<name of the folder that holds this program>"
 //   fork-exit            macOS and Linux: forks a child that ends through std::exit(0), waits for it, then prints
 //                        "temp-folder-kept=1" when its temp folder still exists, else "temp-folder-kept=0"
@@ -27,6 +37,11 @@
 //   pid-sleep            macOS and Linux: prints "pid=<process id>", then sleeps 30 s without reading stdin
 //   stdin-closed <ms>    macOS and Linux: closes stdin unread, prints "closed", then sleeps <ms> milliseconds
 //   read-then-write <n>  macOS and Linux: reads 4096 bytes of stdin with read(), then does what write-then-read <n> does
+//   push / pull / update / sync / status / --no-optional-locks
+//                        when GE_TEST_VCS_STUB_MODE is set: stand-in VCS command ("status" and
+//                        "--no-optional-locks" exit 0; remote commands run "env" with optional
+//                        GE_TEST_VCS_STUB_OUT, "auth-fail", "permission-denied", "local-permission-denied",
+//                        or "linger" with GE_TEST_VCS_STUB_MS and optional GE_TEST_VCS_STUB_PIDFILE)
 
 #include "Types/ParseNumber.h"
 
@@ -36,10 +51,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <iterator>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 
@@ -51,7 +68,9 @@
 #  endif
 #  include <windows.h>
 #else
+#  include <cerrno>
 #  include <fcntl.h>
+#  include <signal.h>
 #  include <sys/wait.h>
 #  include <unistd.h>
 #endif
@@ -169,6 +188,146 @@ int Linger(unsigned long long milliseconds)
 {
     std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
     return 0;
+}
+
+int StreamLines(unsigned long long milliseconds)
+{
+    constexpr std::chrono::milliseconds kPause{1};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        if (std::fputs("line\n", stdout) < 0 || std::fflush(stdout) != 0)
+            return 0;
+        std::this_thread::sleep_for(kPause);
+    }
+    return 0;
+}
+
+bool WritePidFileAtomically(const std::filesystem::path& pidFile,
+                            std::uint64_t childPid,
+                            std::uint64_t grandchildPid)
+{
+    std::filesystem::path tempFile = pidFile;
+    tempFile += ".tmp";
+    {
+        std::ofstream output(tempFile, std::ios::binary | std::ios::trunc);
+        if (!output)
+            return false;
+        output << "child=" << childPid << "\ngrandchild=" << grandchildPid << "\n";
+        output.flush();
+        if (!output)
+            return false;
+    }
+    std::error_code error;
+    std::filesystem::rename(tempFile, pidFile, error);
+    return !error;
+}
+
+int ChildTree(unsigned long long milliseconds, const std::filesystem::path& pidFile)
+{
+#if defined(_WIN32)
+    wchar_t self[MAX_PATH];
+    if (::GetModuleFileNameW(nullptr, self, MAX_PATH) == 0)
+        return 3;
+    std::wstring commandLine = L"\"" + std::wstring(self) + L"\" linger " + std::to_wstring(milliseconds);
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION grandchild{};
+    if (!::CreateProcessW(nullptr, commandLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                          nullptr, nullptr, &startup, &grandchild))
+        return 3;
+    const std::uint64_t grandchildPid = static_cast<std::uint64_t>(grandchild.dwProcessId);
+    ::CloseHandle(grandchild.hThread);
+    ::CloseHandle(grandchild.hProcess);
+    if (!WritePidFileAtomically(pidFile, static_cast<std::uint64_t>(::GetCurrentProcessId()), grandchildPid))
+        return 3;
+    std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
+    return 0;
+#else
+    std::fflush(stdout);
+    const pid_t grandchild = ::fork();
+    if (grandchild < 0)
+        return 3;
+    if (grandchild == 0)
+    {
+        const int nullFd = ::open("/dev/null", O_WRONLY);
+        if (nullFd >= 0)
+        {
+            ::dup2(nullFd, STDOUT_FILENO);
+            ::dup2(nullFd, STDERR_FILENO);
+            ::close(nullFd);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
+        ::_exit(0);
+    }
+    if (!WritePidFileAtomically(pidFile, static_cast<std::uint64_t>(::getpid()),
+                                static_cast<std::uint64_t>(grandchild)))
+        return 3;
+    std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
+    int status = 0;
+    while (::waitpid(grandchild, &status, 0) < 0 && errno == EINTR) {}
+    return 0;
+#endif
+}
+
+// Which signals to the group of the parent end the descendant of SpawnDetachedLinger.
+enum class LingerEnd
+{
+    AnySignal,
+    OnlySigkill, // it ignores SIGTERM; macOS and Linux
+    None,        // it is in a group of its own; macOS and Linux
+};
+
+int SpawnDetachedLinger(unsigned long long milliseconds, const char* pidFilePath, [[maybe_unused]] LingerEnd end)
+{
+    const std::filesystem::path pidFile(std::u8string_view(reinterpret_cast<const char8_t*>(pidFilePath)));
+#if defined(_WIN32)
+    wchar_t self[MAX_PATH];
+    if (::GetModuleFileNameW(nullptr, self, MAX_PATH) == 0)
+        return 3;
+    std::wstring commandLine = L"\"" + std::wstring(self) + L"\" linger " + std::to_wstring(milliseconds);
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = ::GetStdHandle(STD_INPUT_HANDLE);
+    startup.hStdOutput = ::GetStdHandle(STD_OUTPUT_HANDLE);
+    startup.hStdError = ::GetStdHandle(STD_ERROR_HANDLE);
+    PROCESS_INFORMATION descendant{};
+    if (!::CreateProcessW(nullptr, commandLine.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+                          nullptr, nullptr, &startup, &descendant))
+        return 3;
+    const std::uint64_t descendantPid = static_cast<std::uint64_t>(descendant.dwProcessId);
+    ::CloseHandle(descendant.hThread);
+    ::CloseHandle(descendant.hProcess);
+    if (!WritePidFileAtomically(pidFile, static_cast<std::uint64_t>(::GetCurrentProcessId()), descendantPid))
+        return 3;
+    std::fputs("parent-done\n", stdout);
+    std::fflush(stdout);
+    return 0;
+#else
+    std::fflush(stdout);
+    std::fflush(stderr);
+    if (end == LingerEnd::OnlySigkill)
+        ::signal(SIGTERM, SIG_IGN); // the descendant inherits it
+    const pid_t descendant = ::fork();
+    if (descendant < 0)
+        return 3;
+    if (descendant > 0 && end == LingerEnd::None && ::setpgid(descendant, descendant) != 0)
+        return 3;
+    if (descendant == 0)
+    {
+        // Keep stdout and stderr open so the test verifies the parent returns
+        // without waiting for a lingering descendant holding the pipes.
+        std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
+        ::_exit(0);
+    }
+    if (!WritePidFileAtomically(pidFile, static_cast<std::uint64_t>(::getpid()),
+                                static_cast<std::uint64_t>(descendant)))
+        return 3;
+    std::fputs("parent-done\n", stdout);
+    std::fflush(stdout);
+    return 0;
+#endif
 }
 
 // Writes each piece of stdin to stdout as soon as it is read, so its output fills
@@ -344,6 +503,86 @@ int ReadThenWrite(std::size_t length)
     return WriteThenRead(length);
 }
 #endif
+
+std::string FormatEnvVarLine(const char* name)
+{
+    const char* value = std::getenv(name);
+    if (value != nullptr)
+        return "[" + std::string(name) + "=" + value + "]\n";
+    return "[" + std::string(name) + " unset]\n";
+}
+
+std::optional<std::filesystem::path> ReadPathEnv(const char* narrowName, const wchar_t* wideName)
+{
+#if defined(_WIN32)
+    (void)narrowName;
+    if (const wchar_t* value = _wgetenv(wideName); value != nullptr && value[0] != L'\0')
+        return std::filesystem::path(value);
+#else
+    (void)wideName;
+    if (const char* value = std::getenv(narrowName); value != nullptr && value[0] != '\0')
+        return std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(value)));
+#endif
+    return std::nullopt;
+}
+
+// Stand-in VCS remote command for tests when GE_TEST_VCS_STUB_MODE is set.
+int RunVcsStub(const std::string& mode, const char* stubMode)
+{
+    if (mode == "--no-optional-locks" || mode == "status")
+        return 0;
+    if (mode != "push" && mode != "pull" && mode != "update" && mode != "sync")
+        return 2;
+
+    const std::string_view behavior(stubMode);
+    if (behavior == "env")
+    {
+        const std::string report = FormatEnvVarLine("GIT_TERMINAL_PROMPT") + FormatEnvVarLine("GCM_INTERACTIVE");
+        std::fputs(report.c_str(), stdout);
+        std::fflush(stdout);
+        if (const std::optional<std::filesystem::path> outPath =
+                ReadPathEnv("GE_TEST_VCS_STUB_OUT", L"GE_TEST_VCS_STUB_OUT"))
+        {
+            std::ofstream out(*outPath, std::ios::binary | std::ios::trunc);
+            out << report;
+        }
+        return 0;
+    }
+    if (behavior == "auth-fail")
+    {
+        std::fputs("fatal: could not read Username for 'https://example.invalid': terminal prompts disabled\n", stderr);
+        std::fflush(stderr);
+        return 128;
+    }
+    if (behavior == "permission-denied")
+    {
+        std::fputs("git@example.invalid: Permission denied (publickey).\n"
+                   "fatal: Could not read from remote repository.\n",
+                   stderr);
+        std::fflush(stderr);
+        return 128;
+    }
+    if (behavior == "local-permission-denied")
+    {
+        std::fputs("error: unable to unlink old 'Assets/foo': Permission denied\n", stderr);
+        std::fflush(stderr);
+        return 1;
+    }
+    if (behavior == "linger")
+    {
+        unsigned long long ms = 4000;
+        if (const char* msEnv = std::getenv("GE_TEST_VCS_STUB_MS"); msEnv != nullptr && msEnv[0] != '\0')
+        {
+            if (const auto parsed = GameEngine::ParseUnsigned(msEnv))
+                ms = *parsed;
+        }
+        if (const std::optional<std::filesystem::path> pidFile =
+                ReadPathEnv("GE_TEST_VCS_STUB_PIDFILE", L"GE_TEST_VCS_STUB_PIDFILE"))
+            return ChildTree(ms, *pidFile);
+        return Linger(ms);
+    }
+    return 2;
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -351,6 +590,12 @@ int main(int argc, char** argv)
     if (argc < 2)
         return 2;
     const std::string mode = argv[1];
+    if (const char* stubMode = std::getenv("GE_TEST_VCS_STUB_MODE"); stubMode != nullptr && stubMode[0] != '\0')
+    {
+        if (mode == "push" || mode == "pull" || mode == "update" || mode == "sync" ||
+            mode == "--no-optional-locks" || mode == "status")
+            return RunVcsStub(mode, stubMode);
+    }
     // The count of a mode that takes one; nullopt when the argument is missing or is not a whole number.
     const std::optional<std::uint64_t> count = argc == 3 ? GameEngine::ParseUnsigned(argv[2]) : std::nullopt;
     if (mode == "streams")
@@ -375,6 +620,21 @@ int main(int argc, char** argv)
         return Sleep();
     if (mode == "linger" && count)
         return Linger(*count);
+    if (mode == "stream-lines" && count)
+        return StreamLines(*count);
+    if (mode == "child-tree" && argc == 4)
+    {
+        if (const std::optional<std::uint64_t> ms = GameEngine::ParseUnsigned(argv[2]))
+        {
+            const std::filesystem::path pidFile(std::u8string_view(reinterpret_cast<const char8_t*>(argv[3])));
+            return ChildTree(*ms, pidFile);
+        }
+    }
+    if (mode == "spawn-detached-linger" && argc == 4)
+    {
+        if (const std::optional<std::uint64_t> ms = GameEngine::ParseUnsigned(argv[2]))
+            return SpawnDetachedLinger(*ms, argv[3], LingerEnd::AnySignal);
+    }
     if (mode == "echo")
         return Echo();
     if (mode == "read-then-sleep" && count)
@@ -387,6 +647,12 @@ int main(int argc, char** argv)
     if (mode == "folder")
         return Folder();
 #else
+    if ((mode == "spawn-stubborn-linger" || mode == "spawn-own-group-linger") && argc == 4)
+    {
+        const LingerEnd end = mode == "spawn-stubborn-linger" ? LingerEnd::OnlySigkill : LingerEnd::None;
+        if (const std::optional<std::uint64_t> ms = GameEngine::ParseUnsigned(argv[2]))
+            return SpawnDetachedLinger(*ms, argv[3], end);
+    }
     if (mode == "fork-exit")
         return ForkExit();
     if (mode == "pid-sleep")

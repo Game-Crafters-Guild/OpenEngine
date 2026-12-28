@@ -10,6 +10,7 @@
 #include "Components/Name.h"
 #include "Components/Transform.h"
 #include "Core/Engine.h"
+#include "ECS/ECSTemplates.h"
 #include "ECS/Reflection.h"
 #include "ECS/World.h"
 #include "Mathematics/Vector2.h"
@@ -214,7 +215,7 @@ void DescribeFieldValue(const ECS::World& world, ECS::EntityHandle entity, const
     const Scene::ISceneComponentSchema* schema = Scene::SceneSchemaRegistry::Find(entry.Component);
     if (!schema)
         return;
-    const ECS::ComponentTypeId type = Scene::SceneSchemaRegistry::ComponentTypeForSchema(*schema);
+    const ECS::ComponentTypeId type = schema->GetOwnedComponentType();
     const std::string_view fieldName = InspectorFieldForSceneKey(type, entry.Field);
     // A key with an index names an array element, which has no value of its own here.
     if (fieldName.empty() || !EqualsIgnoreCase(entry.Field, fieldName))
@@ -236,13 +237,13 @@ std::string FieldLabelOf(const Scene::PrefabOverride& entry)
         return "Name";
     if (const Scene::ISceneComponentSchema* schema = Scene::SceneSchemaRegistry::Find(entry.Component))
     {
-        const ECS::ComponentTypeId type = Scene::SceneSchemaRegistry::ComponentTypeForSchema(*schema);
+        const ECS::ComponentTypeId type = schema->GetOwnedComponentType();
         const std::string_view fieldName = InspectorFieldForSceneKey(type, entry.Field);
         for (const ECS::FieldInfo& field : ECS::ComponentFieldRegistry::Get(type))
             if (!fieldName.empty() && field.Name == fieldName)
-                return IdentifierToWords(entry.Component) + ": " + FieldDisplayName(field);
+                return ComponentNameInFileAsWords(entry.Component) + ": " + FieldDisplayName(field);
     }
-    return IdentifierToWords(entry.Component) + ": " + IdentifierToWords(entry.Field);
+    return ComponentNameInFileAsWords(entry.Component) + ": " + IdentifierToWords(entry.Field);
 }
 
 // The label and the prefab value of a changed field. The template entity holds the prefab's values.
@@ -281,11 +282,11 @@ PrefabOverrideRow DescribeRow(ECS::World& world, ECS::EntityHandle entity, const
             break;
         case Scene::PrefabOverrideKind::AddedComponent:
             row.Kind = PrefabOverrideRowKind::AddedComponent;
-            row.Label = IdentifierToWords(entry.Component);
+            row.Label = ComponentNameInFileAsWords(entry.Component);
             break;
         case Scene::PrefabOverrideKind::RemovedComponent:
             row.Kind = PrefabOverrideRowKind::RemovedComponent;
-            row.Label = IdentifierToWords(entry.Component);
+            row.Label = ComponentNameInFileAsWords(entry.Component);
             break;
         case Scene::PrefabOverrideKind::RemovedChild:
             row.Kind = PrefabOverrideRowKind::RemovedEntity;
@@ -301,12 +302,12 @@ std::string DescribeStaleLine(const Scene::SceneDegradation::Skip& skip)
     if (skip.component.empty())
         return "Removed entity";
     if (skip.field.empty())
-        return IdentifierToWords(skip.component);
+        return ComponentNameInFileAsWords(skip.component);
     if (EqualsIgnoreCase(skip.component, kTransformToken))
         return TransformLabelOf(skip.field);
     if (EqualsIgnoreCase(skip.component, kNameToken))
         return "Name";
-    return IdentifierToWords(skip.component) + ": " + IdentifierToWords(skip.field);
+    return ComponentNameInFileAsWords(skip.component) + ": " + IdentifierToWords(skip.field);
 }
 
 // True for an orphaned override that the load recorded on the instance's root. A line under a child that the

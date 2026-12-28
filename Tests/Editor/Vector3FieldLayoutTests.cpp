@@ -37,6 +37,7 @@
 #include <string>
 
 using namespace GameEngine;
+using InspectorLayoutTesting::EditorSheets;
 using InspectorLayoutTesting::FindByClass;
 using InspectorLayoutTesting::InspectorLayoutFixture;
 
@@ -355,13 +356,14 @@ bool RowIsBeside(InspectorLayoutFixture& /*fixture*/, Vector3Field& field)
 // True when `holds` is true for the row in `host` at `inspectorWidth` in both cell forms; a Transform row has one.
 template <typename Predicate>
 bool RowHoldsAt(uint32_t inspectorWidth, Predicate holds, RowHost host = RowHost::SectionBody,
-                const Rendering::Vector3& value = kLongAndNegativeValue)
+                const Rendering::Vector3& value = kLongAndNegativeValue, EditorSheets* sheets = nullptr)
 {
     for (const char* fieldClass : {static_cast<const char*>(nullptr), "inspector-vector3"})
     {
         if (host == RowHost::Transform && !fieldClass)
             continue;
         InspectorLayoutFixture fixture;
+        fixture.ReuseSheets = sheets;
         Vector3Field* field = LayOutInspectorRow(fixture, inspectorWidth, fieldClass, host, value);
         if (!field || !holds(fixture, *field))
             return false;
@@ -375,16 +377,17 @@ template <typename Predicate>
 uint32_t NarrowestInspectorWhere(Predicate holds, RowHost host = RowHost::SectionBody,
                                  const Rendering::Vector3& value = kLongAndNegativeValue)
 {
-    if (!RowHoldsAt(kWidestSearchedPx, holds, host, value))
+    EditorSheets sheets;
+    if (!RowHoldsAt(kWidestSearchedPx, holds, host, value, &sheets))
         return 0;
-    if (RowHoldsAt(kNarrowestSearchedPx, holds, host, value))
+    if (RowHoldsAt(kNarrowestSearchedPx, holds, host, value, &sheets))
         return kNarrowestSearchedPx;
     uint32_t fails = kNarrowestSearchedPx;
     uint32_t passes = kWidestSearchedPx;
     while (passes - fails > 1)
     {
         const uint32_t middle = fails + (passes - fails) / 2;
-        if (RowHoldsAt(middle, holds, host, value))
+        if (RowHoldsAt(middle, holds, host, value, &sheets))
             passes = middle;
         else
             fails = middle;
@@ -533,6 +536,7 @@ TEST(Vector3FieldLayout, AWholeValueKeepsItsClearanceInsideTheMaskTheRendererSna
     constexpr float kBoxWidthsPx[] = {45.0f, 45.671875f, 46.0f, 47.25f};
     constexpr float kOffsetsPx[] = {0.0f, 0.25f, 0.5f, 0.75f};
     const float values[] = {kLongAndNegativeValue.x, kLongAndNegativeValue.z};
+    EditorSheets sheets;
     bool anyMaskSnapsLeft = false;
     for (const float boxPx : kBoxWidthsPx)
     {
@@ -558,6 +562,7 @@ TEST(Vector3FieldLayout, AWholeValueKeepsItsClearanceInsideTheMaskTheRendererSna
                 editor->Style().Set(Style::Width, StyleLength::Px(boxPx));
 
                 InspectorLayoutFixture fixture;
+                fixture.ReuseSheets = &sheets;
                 fixture.ExtraSheets = {"Assets/UI/theme/widgets.css",
                                        GE_UI_MODULE_SOURCE_DIR "/Assets/UI/controls/FloatField.css"};
                 if (!fixture.Build(std::move(vector)))

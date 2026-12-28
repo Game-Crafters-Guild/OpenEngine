@@ -51,6 +51,7 @@ RuleEditTarget MakeEditTarget(const InspectorContext& ctx)
     RuleEditTarget target;
     target.World = ctx.World;
     target.GetWorld = std::make_shared<std::function<ECS::World*()>>(ctx.GetWorld);
+    target.EditWindows = std::make_shared<std::function<Editor::EditWindowScope*()>>(ctx.EditWindows);
     target.Entity = ctx.Entity;
     target.Notifications = ctx.ChangeNotifications;
     target.Undo = ctx.Undo;

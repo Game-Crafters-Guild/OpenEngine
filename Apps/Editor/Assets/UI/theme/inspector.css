@@ -1,9 +1,35 @@
-/* Default vertical gap, indent and label width for inspector property rows; Settings -> UI updates
-   these custom properties via stylesheet injection. */
-.inspector-panel {
+/* Row gap, indent, label share and value minimum of every Inspector row host; Settings > UI sets them by stylesheet
+   injection. --inspector-value-min-width is the narrowest usable value column (a slider row: 54px slider, 4px gap,
+   65px box); a row too narrow for it beside the 45% label puts its control on its own line under the label. */
+:root {
 	--inspector-row-gap: 4px;
 	--inspector-row-indent: 0px;
-	--inspector-label-width: 37%;
+	--inspector-label-width: 45%;
+	/* A slider row: the slider's minimum (40px of track inside its 7px insets), the gap and the number box. A box with
+	   a unit or a percent sign holds its widest value, "100 %" (InspectorPercentRowLayoutTests measures it). */
+	--inspector-slider-min-width: 54px;
+	--inspector-slider-row-gap: 4px;
+	--inspector-number-box-width: 65px;
+	--inspector-suffixed-box-width: 76px;
+	--inspector-value-min-width: calc(var(--inspector-slider-min-width) + var(--inspector-slider-row-gap) + var(--inspector-number-box-width));
+	/* A two-thumb slider row (Root Fade): a value at each end and a slider with room for both thumbs apart. */
+	--inspector-range-value-width: 36px;
+	--inspector-range-slider-min-width: 72px;
+	/* A slider of named stops (the Sky's day time stop): the slider's minimum (InspectorDrag::
+	   kInspectorWideSliderMinWidthPx sets it on the slider), the gap and the box of the stop's name. */
+	--inspector-wide-slider-min-width: 120px;
+	--inspector-stop-name-gap: 8px;
+	--inspector-stop-name-width: 64px;
+	/* The Sky's hour slider beside its label: 100px of track inside its 7px insets, so that a hand can drag the hours
+	   of a day. It sets where the time of day row stacks; a stacked row gives the slider the rest of its column. */
+	--inspector-time-of-day-slider-min-width: 114px;
+	/* A row label's padding above and below its text beside its control, and the gap between the lines of a row
+	   that wraps. A stacked label (InspectorRow) has no padding and is 2px over its control; the height that its label
+	   gives up goes half above and half below the stacked row, so each label reads with its own control. */
+	--inspector-label-padding-y: 4px;
+	--inspector-row-line-gap: 4px;
+	--inspector-stacked-label-gap: 2px;
+	--inspector-stacked-row-space: calc(2 * var(--inspector-label-padding-y) + var(--inspector-row-line-gap) - var(--inspector-stacked-label-gap));
 }
 
 /* Inspector scrollview content margins; min-width: 0 so flex children (e.g. Vector3) can shrink without clipping. */
@@ -339,6 +365,7 @@
 	font-size: var(--ui_font_size_header);
 	font-weight: 500;
 	line-height: normal;
+	text-align: left;
 	white-space: nowrap;
 	overflow: hidden;
 	text-overflow: ellipsis;
@@ -637,6 +664,23 @@
 	color: #FFFFFF;
 }
 
+/* A Transform row that a component drives is disabled (TransformInspector): it takes the disabled field look of
+   FloatField.css and of .inspector-row:disabled, with no box and no accent under the pointer. The input rule carries
+   one more pseudo-class than the box and hover rules above, so it wins over both. */
+.inspector-transform-trs-row:disabled {
+	--float-field-disabled-text: var(--ui_color_text_disabled);
+}
+
+.inspector-transform-trs-row > .inspector-field-label:disabled {
+	color: var(--ui_color_text_disabled);
+}
+
+.inspector-section.inspector-section-transform .inspector-transform-trs-row .inspector-vector3.vector3-field .float-field:disabled .float-field-input,
+.inspector-section.inspector-section-transform .inspector-transform-trs-row .inspector-vector3.vector3-field .float-field:disabled:hover .float-field-input {
+	background-color: transparent;
+	border-color: transparent;
+	color: var(--ui_color_text_disabled);
+}
 
 .inspector-section-header-row {
 	display: flex;
@@ -963,8 +1007,7 @@ button.flare-element-header-menu,
 .inspector-section-icon.inspector-section-icon-audio-listener {
 	background-image: url("editor:Icons/music-note-icon@32px.svg");
 }
-.inspector-section-icon.inspector-section-icon-animator,
-.inspector-section-icon.inspector-section-icon-animated-node {
+.inspector-section-icon.inspector-section-icon-animator {
 	background-image: url("editor:Icons/film.svg");
 }
 .inspector-section-icon.inspector-section-icon-lod-group {
@@ -976,14 +1019,16 @@ button.flare-element-header-menu,
 
 /* The component title inside .inspector-section-header-row. It fills its row by shrinking the
    width below against the row's fixed-width siblings, and carries no flex basis: a basis of 0
-   fills a row and collapses the same label to no height at all in a column. */
+   fills a row and collapses the same label to no height at all in a column. The row has the height
+   of one line, so a title that does not fit ends in an ellipsis. Its tooltip has the full text,
+   unless SetHeaderTooltip gave the header another one. */
 .inspector-section-header {
 	margin-bottom: 0px;
 	font-weight: normal;
 	font-size: 13px;
-	overflow-wrap: break-word;
-	word-wrap: break-word;
-	word-break: break-word;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
 	max-width: 100%;
 	min-width: 0;
 	text-align: left;
@@ -1186,12 +1231,12 @@ button.flare-element-header-menu,
 	padding-right: 0px;
 }
 
-/* A section title with a status badge takes the label column's 37 %, so the header's 8 px gap puts the
+/* A section title with a status badge takes the label column's share, so the header's 8 px gap puts the
    badge at the left edge of the value column, as the rows below place their fields. */
 .inspector-component-section-title.foldout-title-badged {
-	flex: 0 0 37%;
-	width: 37%;
-	max-width: 37%;
+	flex: 0 0 var(--inspector-label-width);
+	width: var(--inspector-label-width);
+	max-width: var(--inspector-label-width);
 }
 
 /* A section nested inside a section indents instead of pulling out, the way the material inspector
@@ -1417,6 +1462,7 @@ button.flare-element-header-menu,
 	flex: 0 0 auto;
 	min-width: 100px;
 	max-width: 200px;
+	text-align: left;
 }
 
 /* One line, ellipsized: a long property name never wraps a row taller or
@@ -1430,7 +1476,7 @@ button.flare-element-header-menu,
 	color: var(--ui_color_text_dim);
 	text-align: left;
 	cursor: default;
-	padding: 4px 0;
+	padding: var(--inspector-label-padding-y) 0;
 	white-space: nowrap;
 	overflow: hidden;
 	text-overflow: ellipsis;
@@ -1446,7 +1492,8 @@ button.flare-element-header-menu,
 
 /* Non-Transform sections: align toggles and value fields from horizontal center, vertically aligned */
 .inspector-section:not(.inspector-section-transform) .inspector-section-body .inspector-row {
-	flex-wrap: nowrap;
+	flex-wrap: wrap;
+	row-gap: var(--inspector-row-line-gap);
 	align-items: center;
 	padding-left: var(--inspector-row-indent, 0px);
 }
@@ -1454,30 +1501,37 @@ button.flare-element-header-menu,
 	align-items: flex-start;
 }
 .inspector-section:not(.inspector-section-transform) .inspector-section-body .inspector-row .inspector-label-cell {
-	flex: 0 0 var(--inspector-label-width, 37%);
-	width: var(--inspector-label-width, 37%);
+	flex-grow: 1;
+	flex-shrink: 0;
+	flex-basis: var(--inspector-label-width);
+	width: var(--inspector-label-width);
 	min-width: 0;
-	max-width: var(--inspector-label-width, 37%);
+	max-width: none;
 }
 /* Bare labels (no cell wrapper) take the label column width. */
 .inspector-section:not(.inspector-section-transform) .inspector-section-body .inspector-row > .inspector-label {
-	flex: 0 0 var(--inspector-label-width, 37%);
-	width: var(--inspector-label-width, 37%);
+	flex-grow: 1;
+	flex-shrink: 0;
+	flex-basis: var(--inspector-label-width);
+	width: var(--inspector-label-width);
 	min-width: 0;
-	max-width: var(--inspector-label-width, 37%);
+	max-width: none;
 }
 /* Value column: field and (when present) direct toggle fill remaining space after the label. */
 .inspector-section:not(.inspector-section-transform) .inspector-section-body .inspector-row .inspector-field,
 .inspector-section:not(.inspector-section-transform) .inspector-section-body .inspector-row > toggle,
 .inspector-section:not(.inspector-section-transform) .inspector-section-body .inspector-row > .toggle {
-	flex: 1 1 0%;
+	flex: 10000 1 0%;
 	min-width: 0;
 	align-self: center;
 }
+/* Value column: grows 10000 times faster than the label, so a label alone on its line takes the whole row. */
 .inspector-section:not(.inspector-section-transform) .inspector-section-body .inspector-row .inspector-field {
 	margin-right: 0;
 	width: auto;
 	max-width: none;
+	flex: 10000 1 0%;
+	min-width: var(--inspector-value-min-width);
 }
 /* A Vector3 row too narrow for its field beside the label (Vector3Row): the label on one line and the field across
    the row under it, in every host of a row. The host rules of a row are more specific, so the properties that they
@@ -1485,7 +1539,7 @@ button.flare-element-header-menu,
 .inspector-row.inspector-row-stacked {
 	flex-direction: column;
 	align-items: flex-start !important;
-	row-gap: 4px;
+	row-gap: var(--inspector-row-line-gap);
 }
 .inspector-row.inspector-row-stacked .inspector-label-cell {
 	flex: 0 0 auto !important;
@@ -1495,11 +1549,52 @@ button.flare-element-header-menu,
 	width: 100% !important;
 	align-self: stretch !important;
 }
+/* A stacked row (InspectorRow, Vector3Row): the label is its text's height, 2px over its control, and wraps. Its
+   space goes half above the row and half below it as padding, so it adds to the host's row gap. The host rules
+   are more specific, so the line gap is important here. */
+.inspector-row.inspector-row-wrapped {
+	row-gap: var(--inspector-stacked-label-gap) !important;
+	margin-top: calc(var(--inspector-stacked-row-space) / 2);
+	padding-bottom: calc(var(--inspector-stacked-row-space) / 2);
+}
+.inspector-label.inspector-row-wrapped {
+	padding-top: 0;
+	padding-bottom: 0;
+	white-space: normal;
+	text-overflow: clip;
+}
 /* Toggle-only value column: flex container for optional left/center/right alignment. */
 .inspector-section:not(.inspector-section-transform) .inspector-section-body .inspector-row .inspector-field.inspector-field-toggle {
 	display: flex;
 	justify-content: flex-start;
 	align-items: center;
+}
+/* A toggle row (InspectorDrag::AddToggleRow) never stacks, in every host: the label takes at least the label column
+   and as much more as its text needs, and the switch sits at the row's end. A label longer than the row wraps beside
+   the switch. The host rules of a row are more specific, so these properties are important here. */
+.inspector-row.inspector-toggle-row {
+	flex-wrap: nowrap !important;
+}
+.inspector-label-cell.inspector-toggle-row {
+	flex: 1 1 auto !important;
+	width: auto !important;
+	min-width: var(--inspector-label-width) !important;
+	max-width: none !important;
+}
+.inspector-label.inspector-toggle-row {
+	white-space: normal;
+	text-overflow: clip;
+}
+.inspector-field.inspector-toggle-row {
+	display: flex !important;
+	flex-direction: row !important;
+	align-items: center !important;
+	flex: 10000 0 0% !important;
+	width: auto !important;
+	min-width: var(--toggle-width) !important;
+	max-width: none !important;
+	margin-right: 0 !important;
+	justify-content: flex-end !important;
 }
 /* Toggle nudge by panel class: middle = 19px, right = 38px (left = no class). */
 .inspector-panel.inspector-toggle-offset .inspector-section:not(.inspector-section-transform) .inspector-section-body .inspector-row > toggle,
@@ -1529,6 +1624,14 @@ button.flare-element-header-menu,
 	color: var(--ui_color_axis_z);
 }
 
+/* A disabled axis letter takes no drag: it greys as a disabled label does and does not light under the pointer. */
+.vector3-label:disabled,
+.vector3-label-x:disabled:hover,
+.vector3-label-y:disabled:hover,
+.vector3-label-z:disabled:hover {
+	color: var(--ui_color_text_disabled);
+}
+
 .inspector-field {
 	flex: 0 1 auto;
 	min-width: 75px;
@@ -1548,10 +1651,10 @@ button.flare-element-header-menu,
 }
 
 .inspector-column-label-cell {
-	flex: 0 0 var(--inspector-label-width, 37%);
-	width: var(--inspector-label-width, 37%);
+	flex: 0 0 var(--inspector-label-width);
+	width: var(--inspector-label-width);
 	min-width: 0;
-	max-width: var(--inspector-label-width, 37%);
+	max-width: var(--inspector-label-width);
 }
 
 .inspector-column-field {
@@ -1562,6 +1665,29 @@ button.flare-element-header-menu,
 	margin-right: 0;
 }
 
+/* A column row inside the Inspector (ShipRuleRow) takes the Inspector rows' two forms, so that it lines up with the
+   rows beside it: its control on its own line below the step, the 45% label column at and above it. */
+.inspector-column-row.inspector-column-row-stacks {
+	flex-wrap: wrap;
+	row-gap: var(--inspector-row-line-gap);
+}
+
+.inspector-column-label-cell.inspector-column-row-stacks {
+	flex-grow: 1;
+	max-width: none;
+}
+
+.inspector-column-field.inspector-column-row-stacks {
+	flex-grow: 10000;
+	min-width: var(--inspector-value-min-width);
+}
+
+/* A row that continues the row above (a caption, an action) has an empty label cell: it holds the label column
+   beside the field and takes no height above a field on its own line. */
+.inspector-column-row.inspector-column-row-continues {
+	row-gap: 0;
+}
+
 /* Color swatch and RGB readout on one line inside an inspector field cell. */
 .inspector-color-swatch-field {
 	flex-direction: row;
@@ -1569,26 +1695,126 @@ button.flare-element-header-menu,
 	gap: 6px;
 }
 
+/* The readout beside a color swatch stays on one line inside the column and ends in an ellipsis when the column
+   is too narrow; its tooltip then shows the whole value. */
+.inspector-color-swatch-value {
+	flex: 1 1 0%;
+	min-width: 0;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
 .inspector-field.inspector-slider-with-value {
 	display: flex;
 	flex-direction: row;
 	align-items: center;
-	gap: 4px;
+	gap: var(--inspector-slider-row-gap);
 	overflow: hidden;
 }
 
+/* The slider takes the room that the number box leaves. Its minimum is 40px of track inside the 7px track
+   insets: a shorter slider cannot set a value, so a slider row drops it (.inspector-slider-row). */
 .inspector-field.inspector-slider-with-value > .property-slider {
-	flex: 1 1 0;
-	min-width: 80px;
+	flex: 10000 1 var(--inspector-slider-min-width);
+	min-width: var(--inspector-slider-min-width);
+	direction: ltr;
 }
 
+/* The number box keeps its width beside its slider and takes the whole column when the slider leaves the row. */
 .inspector-field.inspector-slider-with-value > .inspector-slider-value-field {
-	/* Width is an inline override (kInspectorSliderValueFieldWidthPx); this
-	   flex basis only needs to agree with it. */
-	flex: 0 0 60px;
-	width: 60px;
-	min-width: 60px;
-	max-width: 60px;
+	flex: 1 0 var(--inspector-number-box-width);
+	min-width: var(--inspector-number-box-width);
+}
+
+/* A value column that holds more than a plain slider row needs a wider minimum, so that its row stacks until the
+   slider fits. The host rules of a row are more specific, so the minimum is important here. */
+.inspector-field.inspector-slider-row-suffixed {
+	min-width: calc(var(--inspector-value-min-width) - var(--inspector-number-box-width) + var(--inspector-suffixed-box-width)) !important;
+}
+
+/* The Sky's time of day: the animate toggle, then a slider row of the hour slider and its box. The basis holds all
+   three, so the row stacks until they fit beside the label. A stacked column shrinks to the toggle and a plain slider
+   row, and its slider row drops a slider that is shorter than its minimum. */
+.inspector-field.inspector-toggle-slider-field {
+	flex-basis: calc(var(--toggle-width) + var(--inspector-slider-row-gap) + var(--inspector-time-of-day-slider-min-width) + var(--inspector-slider-row-gap) + var(--inspector-number-box-width)) !important;
+	min-width: calc(var(--inspector-value-min-width) + var(--toggle-width) + var(--inspector-slider-row-gap)) !important;
+}
+
+/* Root Fade: the low value, then a slider row of the two-thumb slider and the high value. */
+.inspector-field.inspector-range-slider-field {
+	min-width: calc(2 * var(--inspector-range-value-width) + var(--inspector-range-slider-min-width) + 2 * var(--inspector-slider-row-gap)) !important;
+}
+
+/* The Sky's day time stop: a four-stop slider and the name of its stop. */
+.inspector-field.inspector-day-stop-field {
+	flex-direction: row !important;
+	align-items: center !important;
+	gap: var(--inspector-stop-name-gap) !important;
+	min-width: calc(var(--inspector-wide-slider-min-width) + var(--inspector-stop-name-gap) + var(--inspector-stop-name-width)) !important;
+}
+.inspector-value.inspector-day-stop-value {
+	width: var(--inspector-stop-name-width) !important;
+	padding-left: 8px;
+	padding-right: 8px;
+}
+
+/* A slider row in steps: one line of the value box's height, filled from the right (rtl: unit, number box, then
+   the slider). When the slider's minimum no longer fits beside the number box, it wraps to a second line that the
+   row clips: the number box takes the column and the row keeps its height. Children lay out ltr again. */
+.inspector-slider-with-value.inspector-slider-row {
+	display: flex;
+	flex: 1 1 0%;
+	min-width: 0;
+	flex-direction: row;
+	direction: rtl;
+	flex-wrap: wrap;
+	align-items: center;
+	align-content: flex-start;
+	gap: var(--inspector-slider-row-gap);
+	height: var(--value_box_height, 26px);
+	overflow: hidden;
+}
+
+.inspector-slider-row-trailing {
+	order: -2;
+	direction: ltr;
+}
+
+.inspector-slider-row-number {
+	order: -1;
+	direction: ltr;
+	flex: 1 0 var(--inspector-number-box-width);
+	min-width: var(--inspector-number-box-width);
+}
+
+/* A number box with a unit or a percent sign after its value. The rule of a box beside its slider is more specific,
+   so the width is important here. */
+.inspector-slider-row-number.inspector-slider-row-suffixed {
+	flex: 1 0 var(--inspector-suffixed-box-width) !important;
+	min-width: var(--inspector-suffixed-box-width) !important;
+}
+
+.property-slider.inspector-slider-row-slider {
+	flex: 10000 1 var(--inspector-slider-min-width);
+	min-width: var(--inspector-slider-min-width);
+	direction: ltr;
+}
+
+/* A two-thumb slider needs room for both thumbs apart on its track, so its row drops it sooner. */
+.property-slider.inspector-slider-row-range {
+	flex: 10000 1 var(--inspector-range-slider-min-width);
+	min-width: var(--inspector-range-slider-min-width);
+	direction: ltr;
+}
+
+/* A curve with the rows of its selected key, on the whole row under the curve's label row. */
+.inspector-curve-row-body {
+	display: flex;
+	flex-direction: column;
+	align-items: stretch;
+	gap: 4px;
+	margin-bottom: var(--inspector-row-gap, 4px);
 }
 
 .inspector-field.inspector-slider-with-value > .inspector-slider-unit {
@@ -1597,15 +1823,16 @@ button.flare-element-header-menu,
 }
 
 /* A value field with a suffix is the padded box itself and sizes its text input beside the suffix
-   (theme/core.css, .has-suffix), so only a field without one fills and pads its text input. */
-.inspector-field.inspector-slider-with-value > .inspector-slider-value-field:not(.has-suffix) .float-field-input,
-.inspector-field.inspector-slider-with-value > .inspector-slider-value-field:not(.has-suffix) .int-field-input {
+   (theme/core.css, .has-suffix), so only a field without one fills and pads its text input. Its left padding
+   is the 12px of every other number field; the right padding is 2px, so the 65px box keeps 49px for the text. */
+.inspector-slider-with-value > .inspector-slider-row-number:not(.has-suffix) .float-field-input,
+.inspector-slider-with-value > .inspector-slider-row-number:not(.has-suffix) .int-field-input {
 	box-sizing: border-box;
 	width: 100%;
 	min-width: 0;
 	max-width: 100%;
-	padding-left: 5px;
-	padding-right: 5px;
+	padding-left: 12px;
+	padding-right: 2px;
 }
 
 .inspector-field TextInput {
@@ -1669,8 +1896,8 @@ button.flare-element-header-menu,
 
 /* The value at each end of a two-thumb range slider row (grass Root Fade). */
 .inspector-range-value {
-	flex: 0 0 36px;
-	min-width: 36px;
+	flex: 0 0 var(--inspector-range-value-width);
+	min-width: var(--inspector-range-value-width);
 	font-size: 12px;
 	color: var(--ui_color_text_dim);
 	text-align: center;
@@ -1761,7 +1988,7 @@ button.flare-element-header-menu,
 .inspector-field-label {
 	margin-top: 4px;
 	margin-bottom: 8px;
-	text-align: start;
+	text-align: left;
 	font-size: 13px;
 	cursor: default;
 	align-self: flex-start;
@@ -1903,81 +2130,72 @@ button.flare-element-header-menu,
 	align-self: stretch;
 }
 
-/* --- Per-submesh LOD results (Model inspector, Phase C3a) --- */
-/* One collapsible foldout per submesh; the header packs a count summary, a live
-   preview-level indicator, and a provenance pill to the right of the name. */
+/* Per-submesh LOD foldouts (Model inspector).
+   Line 1 holds chevron, submesh name and provenance badge; line 2 holds counts and preview state. */
 .lod-submesh-foldout {
 	margin-top: 2px;
 }
 
-.lod-submesh-foldout > .foldout-header {
-	gap: 6px;
-	padding: 4px 8px;
+.lod-submesh-header {
+	flex-wrap: wrap;
+	row-gap: 2px;
+	column-gap: 6px;
+	padding: 5px 8px;
 	background-color: var(--ui_color_list_row_background);
 }
 
-.lod-submesh-foldout > .foldout-header:hover {
+.lod-submesh-header:hover {
 	background-color: var(--ui_color_list_row_background);
 }
 
-.lod-submesh-foldout > .foldout-header.pressed {
+.lod-submesh-header.pressed {
 	background-color: rgba(0, 0, 0, 0.23);
 }
 
-/* Let a long submesh name shrink and ellipsize instead of overrunning the
-   fixed-width count/indicator/badge to its right. */
-.lod-submesh-foldout > .foldout-header > .foldout-title {
-	flex: 1 1 auto;
+/* Zero flex-basis keeps the badged title and provenance badge on line 1 of the wrapping header. */
+.lod-submesh-title.foldout-title-badged {
+	flex: 1 1 0%;
+}
+
+/* Full-width second line inside the header, indented under the title past the 12 px chevron and 6 px gap. */
+.lod-submesh-meta {
+	display: flex;
+	flex-direction: row;
+	flex-wrap: wrap;
+	align-items: center;
+	row-gap: 2px;
+	column-gap: 8px;
+	flex: 0 0 100%;
 	min-width: 0;
-	white-space: nowrap;
-	overflow: hidden;
-	text-overflow: ellipsis;
+	padding-left: 18px;
 }
 
 .lod-submesh-counts {
-	flex: 0 0 auto;
-	font-size: 12px;
+	flex: 0 1 auto;
+	min-width: 0;
+	font-size: var(--ui_font_size_small);
 	color: var(--ui_color_text_dim);
+	overflow-wrap: break-word;
 }
 
 .lod-submesh-active {
 	flex: 0 0 auto;
-	font-size: 12px;
+	font-size: var(--ui_font_size_small);
 	color: var(--ui_color_accent_blue);
+	white-space: nowrap;
 }
 
 .lod-submesh-active.clamped {
-	color: #D9A039;
+	color: var(--ui_color_warning_text);
 }
 
-/* Provenance pill: modeled on .render-graph-validation-pill severity colors.
-   Shared by anything naming where a value came from — an LOD chain's origin,
-   the package a read-only asset belongs to. */
+/* Provenance pill naming the package a read-only asset belongs to (TextureInspector). */
 .inspector-provenance-badge {
 	flex: 0 0 auto;
 	font-size: 12px;
 	padding: 0 7px;
 	border-radius: 8px;
-}
-
-.inspector-provenance-badge.generated {
-	color: #D0E4FF;
-	background-color: #2A4360;
-}
-
-.inspector-provenance-badge.authored {
-	color: #D6F5DD;
-	background-color: #2E5A38;
-}
-
-.inspector-provenance-badge.lod0only {
-	color: #C9C9C9;
-	background-color: #3A3A3A;
-}
-
-.inspector-provenance-badge.warn {
-	color: #2A2200;
-	background-color: #D9A039;
+	white-space: nowrap;
 }
 
 /* Names the package an asset belongs to, beside its type line. Neutral: which
@@ -2203,30 +2421,35 @@ button.flare-element-header-menu,
 }
 
 .inspector-asset-content > .inspector-row {
-	flex-wrap: nowrap;
+	flex-wrap: wrap;
+	row-gap: var(--inspector-row-line-gap);
 	align-items: center;
 	margin-bottom: 0;
 	padding-left: var(--inspector-row-indent, 0px);
 }
 
 .inspector-asset-content > .inspector-row .inspector-label-cell {
-	flex: 0 0 var(--inspector-label-width, 37%);
-	width: var(--inspector-label-width, 37%);
+	flex-grow: 1;
+	flex-shrink: 0;
+	flex-basis: var(--inspector-label-width);
+	width: var(--inspector-label-width);
 	min-width: 0;
-	max-width: var(--inspector-label-width, 37%);
+	max-width: none;
 }
 
 .inspector-asset-content > .inspector-row > .inspector-label {
-	flex: 0 0 var(--inspector-label-width, 37%);
-	width: var(--inspector-label-width, 37%);
+	flex-grow: 1;
+	flex-shrink: 0;
+	flex-basis: var(--inspector-label-width);
+	width: var(--inspector-label-width);
 	min-width: 0;
-	max-width: var(--inspector-label-width, 37%);
+	max-width: none;
 }
 
 .inspector-asset-content > .inspector-row .inspector-field,
 .inspector-asset-content > .inspector-row > toggle,
 .inspector-asset-content > .inspector-row > .toggle {
-	flex: 1 1 0%;
+	flex: 10000 1 0%;
 	min-width: 0;
 	align-self: center;
 }
@@ -2235,6 +2458,8 @@ button.flare-element-header-menu,
 	margin-right: 0;
 	width: auto;
 	max-width: none;
+	flex: 10000 1 0%;
+	min-width: var(--inspector-value-min-width);
 }
 
 .inspector-asset-content .inspector-foldout > .foldout-header {
@@ -2317,30 +2542,35 @@ button.flare-element-header-menu,
 }
 
 .inspector-asset-content .inspector-foldout .inspector-row {
-	flex-wrap: nowrap;
+	flex-wrap: wrap;
+	row-gap: var(--inspector-row-line-gap);
 	align-items: center;
 	margin-bottom: 0;
 	padding-left: var(--inspector-row-indent, 0px);
 }
 
 .inspector-asset-content .inspector-foldout .inspector-row .inspector-label-cell {
-	flex: 0 0 var(--inspector-label-width, 37%);
-	width: var(--inspector-label-width, 37%);
+	flex-grow: 1;
+	flex-shrink: 0;
+	flex-basis: var(--inspector-label-width);
+	width: var(--inspector-label-width);
 	min-width: 0;
-	max-width: var(--inspector-label-width, 37%);
+	max-width: none;
 }
 
 .inspector-asset-content .inspector-foldout .inspector-row > .inspector-label {
-	flex: 0 0 var(--inspector-label-width, 37%);
-	width: var(--inspector-label-width, 37%);
+	flex-grow: 1;
+	flex-shrink: 0;
+	flex-basis: var(--inspector-label-width);
+	width: var(--inspector-label-width);
 	min-width: 0;
-	max-width: var(--inspector-label-width, 37%);
+	max-width: none;
 }
 
 .inspector-asset-content .inspector-foldout .inspector-row .inspector-field,
 .inspector-asset-content .inspector-foldout .inspector-row > toggle,
 .inspector-asset-content .inspector-foldout .inspector-row > .toggle {
-	flex: 1 1 0%;
+	flex: 10000 1 0%;
 	min-width: 0;
 	align-self: center;
 }
@@ -2349,6 +2579,8 @@ button.flare-element-header-menu,
 	margin-right: 0;
 	width: auto;
 	max-width: none;
+	flex: 10000 1 0%;
+	min-width: var(--inspector-value-min-width);
 }
 
 .inspector-asset-content .inspector-foldout .inspector-row .inspector-field.inspector-field-toggle {
@@ -2434,13 +2666,6 @@ button.flare-element-header-menu,
 	margin-top: 8px;
 }
 
-.inspector-field.spline-point-nav-field {
-	display: flex;
-	flex-direction: row;
-	align-items: center;
-	gap: 4px;
-}
-
 .spline-point-nav-button.inspector-button {
 	margin-top: 0;
 	padding: 0;
@@ -2459,10 +2684,6 @@ button.flare-element-header-menu,
 	background-color: transparent;
 	border-color: transparent;
 	opacity: 1.0;
-}
-
-.spline-point-nav-label {
-	margin-left: 6px;
 }
 
 /* Sits inline in a field row like the value fields above it; the shared
@@ -2510,7 +2731,8 @@ button.inspector-button.inspector-new-material-button,
 }
 
 .rp-foldout .inspector-row {
-	flex-wrap: nowrap;
+	flex-wrap: wrap;
+	row-gap: var(--inspector-row-line-gap);
 	align-items: center;
 	min-height: var(--inspector-row-height, 27px);
 	margin-bottom: var(--inspector-row-gap);
@@ -2518,22 +2740,37 @@ button.inspector-button.inspector-new-material-button,
 }
 
 .rp-foldout .inspector-row .inspector-label-cell {
-	flex: 0 0 var(--inspector-label-width, 37%);
-	width: var(--inspector-label-width, 37%);
+	flex-grow: 1;
+	flex-shrink: 0;
+	flex-basis: var(--inspector-label-width);
+	width: var(--inspector-label-width);
 	min-width: 0;
-	max-width: var(--inspector-label-width, 37%);
+	max-width: none;
 }
 
 .rp-foldout .inspector-row > .inspector-label {
-	flex: 0 0 var(--inspector-label-width, 37%);
-	width: var(--inspector-label-width, 37%);
+	flex-grow: 1;
+	flex-shrink: 0;
+	flex-basis: var(--inspector-label-width);
+	width: var(--inspector-label-width);
 	min-width: 0;
-	max-width: var(--inspector-label-width, 37%);
+	max-width: none;
 	white-space: nowrap;
 }
 
 .rp-foldout .inspector-row .inspector-field {
-	flex: 1 1 0%;
+	width: auto;
+	max-width: none;
+	margin-right: 0;
+	align-self: center;
+	flex: 10000 1 0%;
+	min-width: var(--inspector-value-min-width);
+}
+
+/* A Settings-style value cell in a render pipeline row (RenderPipelineInspector) takes the value column and grows as
+   an Inspector field does. The settings row rules are more specific, so its flex is important here. */
+.settings-row-field.rp-settings-field {
+	flex: 10000 1 0% !important;
 	min-width: 0;
 	width: auto;
 	max-width: none;
@@ -2696,67 +2933,21 @@ button.inspector-button.inspector-new-material-button,
 	padding-left: 12px;
 }
 
-/* Apply the configured Inspector Row Gap exactly once between spline point
-   subheaders and value rows. */
+/* The configured Inspector Row Gap stands once before and once after the open Control Points foldout. Its value rows
+   take the full width of the section, as the component's rows do, so the content has no side padding. */
 .spline-control-points-foldout {
 	margin-bottom: var(--inspector-row-gap);
 }
 
-.spline-control-points-foldout > .foldout-header,
-.spline-control-point-foldout > .foldout-header {
+.spline-control-points-foldout > .foldout-header {
 	border-radius: var(--ui_radius_sm) 0 0 var(--ui_radius_sm);
-}
-
-.spline-control-point-foldout > .foldout-header {
-	margin-right: -8px;
 }
 
 .spline-control-points-foldout > .foldout-content {
 	padding-top: var(--inspector-row-gap);
-	gap: 0;
-}
-
-/* Spline control point value rows are already .inspector-row items, so their
-   inner vertical rhythm should come only from row margin-bottom. Outdent the
-   row box through both foldout paddings so its 37% label/value split matches
-   the component rows above, then indent only the label text. */
-.spline-control-point-foldout > .foldout-content {
-	margin-left: -22px;
-	margin-right: -8px;
-	padding-top: var(--inspector-row-gap);
 	padding-left: 0;
 	padding-right: 0;
-	gap: 0px;
-}
-
-.spline-control-point-foldout > .foldout-content > .inspector-row {
-	margin-bottom: var(--inspector-row-gap);
-}
-
-/* The outer Control Points foldout supplies the gap before Default Radius. */
-.spline-control-points-foldout > .foldout-content > .spline-control-point-foldout:last-child > .foldout-content > .inspector-row:last-child {
-	margin-bottom: 0;
-}
-
-.spline-control-point-foldout .inspector-vector3 {
-	margin-bottom: 0;
-}
-
-.spline-control-point-foldout > .foldout-content > .inspector-row > .inspector-label-cell {
-	box-sizing: border-box;
-	padding-left: 44px;
-}
-
-/* Nested point controls finish at the outer Control Points header edge. */
-.spline-control-point-foldout > .foldout-content > .inspector-row > .inspector-field {
-	margin-right: -16px;
-}
-
-/* Keep only the X axis marker in the label/value gutter. The Vector3 control
-   itself remains full-width, so its first and last input boxes align with the
-   scalar fields on both edges. */
-.spline-control-point-foldout .inspector-vector3 > .vector3-label-x {
-	margin-left: -19px;
+	gap: 0;
 }
 
 /* Material Properties foldout: its content adds no indent, so the material's rows line up with
@@ -2866,17 +3057,6 @@ button.inspector-button.inspector-new-material-button,
 .inspector-section-drag-indicator-below {
 	border-bottom-width: 2px;
 	border-bottom-color: #4a9eff;
-}
-
-/* Mesh Renderer material: each slot is a nested InspectorSection; drag the header to reorder */
-.inspector-mesh-material-slots-container {
-	flex-direction: column;
-	align-self: stretch;
-	width: 100%;
-}
-
-.inspector-mesh-material-slot {
-	margin-top: 4px;
 }
 
 .texture-preview {
@@ -3134,29 +3314,33 @@ button.inspector-button.inspector-new-material-button,
 }
 
 /* MeshRenderer "Material Properties" foldout: BuildMaterialInspectorUI roots in foldout-content,
-   not under .inspector-section-body, so the non-Transform row rules above never applied — rows
-   kept flex-wrap:wrap and lost the label/value column flex, which reads as uneven row height vs
-   other inspector properties. */
+   not under .inspector-section-body, so the non-Transform row rules above do not apply. These rules give
+   its rows the same label and value columns and the same two forms. */
 .material-properties-foldout .material-inspector .inspector-row {
-	flex-wrap: nowrap;
+	flex-wrap: wrap;
+	row-gap: var(--inspector-row-line-gap);
 	align-items: center;
 }
 .material-properties-foldout .material-inspector .inspector-row .inspector-label-cell {
-	flex: 0 0 var(--inspector-label-width, 37%);
-	width: var(--inspector-label-width, 37%);
+	flex-grow: 1;
+	flex-shrink: 0;
+	flex-basis: var(--inspector-label-width);
+	width: var(--inspector-label-width);
 	min-width: 0;
-	max-width: var(--inspector-label-width, 37%);
+	max-width: none;
 }
 .material-properties-foldout .material-inspector .inspector-row > .inspector-label {
-	flex: 0 0 var(--inspector-label-width, 37%);
-	width: var(--inspector-label-width, 37%);
+	flex-grow: 1;
+	flex-shrink: 0;
+	flex-basis: var(--inspector-label-width);
+	width: var(--inspector-label-width);
 	min-width: 0;
-	max-width: var(--inspector-label-width, 37%);
+	max-width: none;
 }
 .material-properties-foldout .material-inspector .inspector-row .inspector-field,
 .material-properties-foldout .material-inspector .inspector-row > toggle,
 .material-properties-foldout .material-inspector .inspector-row > .toggle {
-	flex: 1 1 0%;
+	flex: 10000 1 0%;
 	min-width: 0;
 	align-self: center;
 }
@@ -3164,6 +3348,8 @@ button.inspector-button.inspector-new-material-button,
 	margin-right: 0;
 	width: auto;
 	max-width: none;
+	flex: 10000 1 0%;
+	min-width: var(--inspector-value-min-width);
 }
 .material-properties-foldout .material-inspector .inspector-row .inspector-field.inspector-field-toggle {
 	display: flex;
@@ -3272,23 +3458,19 @@ button.inspector-button.inspector-new-material-button,
 }
 
 /* A title with a badge after it (InspectorSection::SetHeaderBadge sets the class) takes its text's
-   width, and at least the 37% label column of the rows below, so the badge starts on the value
+   width, and at least the label column of the rows below, so the badge starts on the value
    column when the title is short and after the title's text when it is long, never over it. The
    title box starts --inspector-section-header-badge-offset further right than the value column's
    offset from the split (the row's padding, the dot and the icon): the negative margin takes that
    offset back, and the padding is the offset plus the 6 px kept between a long title's text and the
-   badge. A title that does not fit beside its badge stays on the header's one line and ends in an
-   ellipsis. */
+   badge. */
 .inspector-section-header-badged {
 	--inspector-section-header-badge-offset: 27px;
 	flex: 0 1 auto;
 	width: auto;
-	min-width: 37%;
+	min-width: var(--inspector-label-width);
 	padding-right: calc(var(--inspector-section-header-badge-offset) + 6px);
 	margin-right: calc(-1 * var(--inspector-section-header-badge-offset));
-	white-space: nowrap;
-	overflow: hidden;
-	text-overflow: ellipsis;
 }
 
 /* Inline notice for an inspector state the user should know about — e.g. a modifier type that

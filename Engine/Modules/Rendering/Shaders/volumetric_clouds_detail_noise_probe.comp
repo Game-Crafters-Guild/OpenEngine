@@ -1,0 +1,26 @@
+#version 450
+
+// Test-only device coverage for volumetric_clouds_detail_noise.glsl: the three channels at a texel of the volume, or the
+// mean that a reader takes in place of the volume (x) and the volume's resolution (y). w = 1 marks a write.
+#extension GL_GOOGLE_include_directive : require
+#include "Includes/storage_access.glsl"
+#include "../../VolumetricClouds/Shaders/volumetric_clouds_detail_noise.glsl"
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer DetailNoiseInputs
+{
+    ivec4 texels[]; // w = 1 asks for the mean and the resolution
+};
+
+layout(std430, set = 0, binding = 1) GE_STORAGE_WRITEONLY buffer DetailNoiseOutputs
+{
+    vec4 noise[];
+};
+
+void main()
+{
+    ivec4 texel = texels[gl_GlobalInvocationID.x];
+    vec3 constants = vec3(kDetailNoiseMean, float(kDetailNoiseResolution), 0.0);
+    noise[gl_GlobalInvocationID.x] = vec4(texel.w == 1 ? constants : VcDetailNoise(texel.xyz), 1.0);
+}

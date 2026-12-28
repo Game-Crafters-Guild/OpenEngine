@@ -1,8 +1,12 @@
 // The function name a record keeps, cut from the literal function text of clang, GCC and MSVC.
 
 #include "LoggerInternals.h"
+#include "Logger/Backtrace.h"
 
 #include <gtest/gtest.h>
+
+#include <string>
+#include <typeinfo>
 
 namespace
 {
@@ -46,6 +50,22 @@ TEST(FunctionNameTest, ConstMemberLosesItsQualifier)
 {
     EXPECT_EQ(QualifiedFunctionName("void Rendering::Pass::Execute(int) const"), "Rendering::Pass::Execute");
     EXPECT_EQ(QualifiedFunctionName("Rendering::Pass::Execute"), "Rendering::Pass::Execute");
+}
+
+namespace Probe
+{
+struct DemangledType
+{
+};
+} // namespace Probe
+
+// Clang and GCC give a type_info an Itanium name, which DemangleSymbol makes readable; MSVC gives a readable one.
+TEST(FunctionNameTest, TypeNameIsReadableOnEveryCompiler)
+{
+    EXPECT_NE(Logger::DemangleSymbol(typeid(Probe::DemangledType).name()).find("Probe::DemangledType"),
+              std::string::npos);
+    EXPECT_EQ(Logger::DemangleSymbol("not a mangled name"), "not a mangled name");
+    EXPECT_TRUE(Logger::DemangleSymbol(nullptr).empty());
 }
 
 } // namespace

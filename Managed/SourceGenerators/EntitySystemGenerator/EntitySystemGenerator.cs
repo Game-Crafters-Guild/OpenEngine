@@ -19,15 +19,20 @@ namespace GameEngine.SourceGenerators
         private const string IEntitySystemFqn = "GameEngine.Scripting.IEntitySystem";
         private const string IComponentFqn = "GameEngine.Scripting.IComponent";
         private const string WithoutAttributeFqn = "GameEngine.Scripting.WithoutAttribute";
+        private const string IncludeDisabledAttributeFqn = "GameEngine.Scripting.IncludeDisabledAttribute";
         private const string StructLayoutAttributeFqn =
             "System.Runtime.InteropServices.StructLayoutAttribute";
         private const string GameSystemFqn = "GameEngine.Scripting.GameSystem";
         private const string AfterAttributeFqn = "GameEngine.Scripting.AfterAttribute";
         private const string BeforeAttributeFqn = "GameEngine.Scripting.BeforeAttribute";
+        private const string SimulationSystemAttributeFqn = "GameEngine.Scripting.SimulationSystemAttribute";
+        private const string UpdateEveryNRunsAttributeFqn = "GameEngine.Scripting.UpdateEveryNRunsAttribute";
+        private const string UpdateRateHzAttributeFqn = "GameEngine.Scripting.UpdateRateHzAttribute";
         private const string ReadOnlyOptionalFqn = "GameEngine.Scripting.ReadOnlyOptional";
         private const string EntityCommandsFqn = "GameEngine.Scripting.EntityCommands";
         private const string EntityFqn = "GameEngine.Entity";
         private const string BuiltInComponentAttributeFqn = "GameEngine.Scripting.BuiltInComponentAttribute";
+        private const uint DefaultMaxCatchUp = 4u;
 
         public void Initialize(IncrementalGeneratorInitializationContext context)
         {
@@ -80,7 +85,7 @@ namespace GameEngine.SourceGenerators
         {
             var structSyntax = (StructDeclarationSyntax)ctx.Node;
             var structSymbol = ctx.SemanticModel.GetDeclaredSymbol(structSyntax, ct);
-            if (structSymbol == null)
+            if (structSymbol == null || !IsFirstPartWithBaseList(structSymbol, structSyntax, ct))
                 return null;
 
             // Check if the struct implements IEntitySystem.
@@ -140,7 +145,7 @@ namespace GameEngine.SourceGenerators
                         if (propSyntax is PropertyDeclarationSyntax pds
                             && pds.ExpressionBody != null)
                         {
-                            var constValue = ctx.SemanticModel
+                            var constValue = ctx.SemanticModel.Compilation.GetSemanticModel(pds.SyntaxTree)
                                 .GetConstantValue(pds.ExpressionBody.Expression, ct);
                             if (constValue.HasValue && constValue.Value is int orderVal)
                             {
@@ -151,6 +156,9 @@ namespace GameEngine.SourceGenerators
                     break;
                 }
             }
+
+            model.IncludesDisabled = structSymbol.GetAttributes().Any(
+                attr => attr.AttributeClass?.ToDisplayString() == IncludeDisabledAttributeFqn);
 
             // Extract [Without] attribute.
             model.ExcludedComponents = new List<ComponentTypeInfo>();
@@ -186,6 +194,7 @@ namespace GameEngine.SourceGenerators
                                             ? null
                                             : excludedType.ContainingNamespace.ToDisplayString(),
                                         FullName = excludedType.ToDisplayString(),
+                                        QualifiedName = excludedType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
                                         BuiltInNativeName = builtInName,
                                     });
                                 }
@@ -217,6 +226,77 @@ namespace GameEngine.SourceGenerators
                         model.RunBefore.Add(beforeType.ToDisplayString());
                     }
                 }
+                else if (attrName == SimulationSystemAttributeFqn)
+                {
+                    model.IsSimulation = true;
+                }
+                else if (attrName == UpdateEveryNRunsAttributeFqn)
+                {
+                    if (model.RateAttributeCount > 0)
+                        model.InvalidRateReason = "cannot combine [UpdateEveryNRuns] with [UpdateRateHz]; keep only one rate attribute on the system";
+                    model.RateAttributeCount++;
+                    if (attr.ConstructorArguments.Length == 1
+                        && attr.ConstructorArguments[0].Value is uint everyNRuns)
+                    {
+                        if (everyNRuns == 0u)
+                        {
+                            model.InvalidRateReason = "everyNRuns must be >= 1; pass a positive divisor";
+                        }
+                        else if (everyNRuns > 1u)
+                        {
+                            model.RateKind = 1;
+                            model.RateDivisor = everyNRuns;
+                        }
+                    }
+                }
+                else if (attrName == UpdateRateHzAttributeFqn)
+                {
+                    if (model.RateAttributeCount > 0)
+                        model.InvalidRateReason = "cannot combine [UpdateEveryNRuns] with [UpdateRateHz]; keep only one rate attribute on the system";
+                    model.RateAttributeCount++;
+                    if (attr.ConstructorArguments.Length >= 1
+                        && attr.ConstructorArguments[0].Value is double rateHz)
+                    {
+                        byte rateTime = 0;
+                        uint maxCatchUp = DefaultMaxCatchUp;
+                        if (attr.ConstructorArguments.Length == 2
+                            && attr.ConstructorArguments[1].Value is uint capArg)
+                        {
+                            maxCatchUp = capArg;
+                        }
+                        else if (attr.ConstructorArguments.Length >= 3)
+                        {
+                            if (attr.ConstructorArguments[1].Value is byte timeByte)
+                                rateTime = timeByte;
+                            if (attr.ConstructorArguments[2].Value is uint cap3)
+                                maxCatchUp = cap3;
+                        }
+                        double period = rateHz > 0.0 ? (1.0 / rateHz) : 0.0;
+                        float stepDelta = (float)period;
+                        if (double.IsNaN(rateHz) || double.IsInfinity(rateHz) || rateHz <= 0.0
+                            || double.IsNaN(period) || double.IsInfinity(period) || period <= 0.0
+                            || float.IsNaN(stepDelta) || float.IsInfinity(stepDelta) || stepDelta <= 0.0f)
+                        {
+                            model.InvalidRateReason = "rateHz must be finite and greater than 0 with a representable float step period; pass a positive finite rate in Hz";
+                        }
+                        else if (maxCatchUp == 0u)
+                        {
+                            model.InvalidRateReason = "maxCatchUp must be >= 1; pass a positive catch-up step cap";
+                        }
+                        else
+                        {
+                            model.RateKind = 2;
+                            model.RateHz = rateHz;
+                            model.RateTime = rateTime;
+                            model.RateMaxCatchUp = maxCatchUp;
+                        }
+                    }
+                }
+            }
+
+            if (model.InvalidRateReason == null && model.IsSimulation && model.RateKind == 2 && model.RateTime == 1)
+            {
+                model.InvalidRateReason = "a simulation system always uses the fixed step; remove SystemTime.Real";
             }
 
             // Find Execute methods.
@@ -250,12 +330,14 @@ namespace GameEngine.SourceGenerators
                         ? null
                         : param.Type.ContainingNamespace?.ToDisplayString();
                     ep.FullTypeName = param.Type.ToDisplayString();
+                    ep.QualifiedTypeName = param.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
                     ep.RefKind = param.RefKind;
                     ep.Location = param.Locations.FirstOrDefault();
 
                     // Determine parameter role.
                     if (param.Type.SpecialType == SpecialType.System_Single
-                        && param.Name == "deltaTime")
+                        && (param.Name == "deltaTime"
+                            || (model.IsSimulation && param.Name == "fixedDeltaTime")))
                     {
                         ep.Role = ParameterRole.DeltaTime;
                     }
@@ -276,6 +358,7 @@ namespace GameEngine.SourceGenerators
                         ep.Role = ParameterRole.OptionalReadOnlyComponent;
                         var innerType = namedOpt.TypeArguments[0];
                         ep.InnerFullTypeName = innerType.ToDisplayString();
+                        ep.QualifiedTypeName = innerType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
                         ep.RefKind = param.RefKind;
 
                         bool isComponent = false;
@@ -398,7 +481,7 @@ namespace GameEngine.SourceGenerators
         {
             var classSyntax = (ClassDeclarationSyntax)ctx.Node;
             var classSymbol = ctx.SemanticModel.GetDeclaredSymbol(classSyntax, ct);
-            if (classSymbol == null)
+            if (classSymbol == null || !IsFirstPartWithBaseList(classSymbol, classSyntax, ct))
                 return null;
 
             // Must not be abstract — we only generate for concrete subclasses.
@@ -465,7 +548,7 @@ namespace GameEngine.SourceGenerators
                         if (propSyntax is PropertyDeclarationSyntax pds
                             && pds.ExpressionBody != null)
                         {
-                            var constValue = ctx.SemanticModel
+                            var constValue = ctx.SemanticModel.Compilation.GetSemanticModel(pds.SyntaxTree)
                                 .GetConstantValue(pds.ExpressionBody.Expression, ct);
                             if (constValue.HasValue && constValue.Value is int orderVal)
                             {
@@ -555,10 +638,10 @@ namespace GameEngine.SourceGenerators
                 return;
 
             var source = GenerateGameSystemSource(model);
-            var hintName = model.Namespace != null
-                ? $"{model.Namespace}.{model.ClassName}.GameSystem.g.cs"
-                : $"{model.ClassName}.GameSystem.g.cs";
-            ctx.AddSource(hintName, source);
+            var fileName = model.Namespace != null
+                ? $"{model.Namespace}.{model.ClassName}.GameSystem"
+                : $"{model.ClassName}.GameSystem";
+            ctx.AddSource(HintName(fileName), source);
         }
 
         /// <summary>
@@ -569,8 +652,6 @@ namespace GameEngine.SourceGenerators
             var sb = new StringBuilder(512);
 
             sb.AppendLine("// <auto-generated/>");
-            sb.AppendLine("using System;");
-            sb.AppendLine("using System.Runtime.CompilerServices;");
             sb.AppendLine();
 
             bool hasNamespace = model.Namespace != null;
@@ -592,20 +673,20 @@ namespace GameEngine.SourceGenerators
             sb.AppendLine("{");
 
             sb.Append(indent2);
-            sb.AppendLine("[ModuleInitializer]");
+            sb.AppendLine("[global::System.Runtime.CompilerServices.ModuleInitializer]");
             sb.Append(indent2);
             sb.AppendLine("internal static void __RegisterGameSystem()");
             sb.Append(indent2);
             sb.AppendLine("{");
 
             sb.Append(indent3);
-            sb.AppendLine("GameEngine.Scripting.Runtime.GameSystemRunner.RegisterGameSystem(");
+            sb.AppendLine("global::GameEngine.Scripting.Runtime.GameSystemRunner.RegisterGameSystem(");
             sb.Append(indent3);
             sb.Append("    \"");
             sb.Append(model.FullName);
             sb.AppendLine("\",");
             sb.Append(indent3);
-            sb.Append("    () => new ");
+            sb.Append("    () => new global::");
             sb.Append(model.FullName);
             sb.AppendLine("(),");
             sb.Append(indent3);
@@ -666,6 +747,26 @@ namespace GameEngine.SourceGenerators
             }
 
             return sb.ToString();
+        }
+
+        // Each part of a type that has a base list is a candidate of its own; only the first one gives the output.
+        private static bool IsFirstPartWithBaseList(
+            INamedTypeSymbol type, TypeDeclarationSyntax part, CancellationToken ct) =>
+            type.DeclaringSyntaxReferences.Select(reference => reference.GetSyntax(ct))
+                .First(syntax => syntax is TypeDeclarationSyntax { BaseList: not null }) == part;
+
+        /// <summary>
+        /// The hint name of the generated file <paramref name="fileName"/>. Roslyn compares hint names without case and
+        /// throws on the second of two equal ones, so the name carries a hash (FNV-1a) of its exact text.
+        /// </summary>
+        internal static string HintName(string fileName)
+        {
+            const uint kFnvOffsetBasis = 2166136261;
+            const uint kFnvPrime = 16777619;
+            uint hash = kFnvOffsetBasis;
+            foreach (char character in fileName)
+                hash = unchecked((hash ^ character) * kFnvPrime);
+            return $"{fileName}.{hash:x8}.g.cs";
         }
 
         /// <summary>
@@ -762,6 +863,17 @@ namespace GameEngine.SourceGenerators
                     Diagnostics.GE0013_MustNotBeNested,
                     model.StructLocation,
                     model.StructName));
+                hasErrors = true;
+            }
+
+            // GE0051: invalid rate attribute.
+            if (model.InvalidRateReason != null)
+            {
+                diagnostics.Add(Diagnostic.Create(
+                    Diagnostics.GE0051_InvalidUpdateRate,
+                    model.StructLocation,
+                    model.StructName,
+                    model.InvalidRateReason));
                 hasErrors = true;
             }
 
@@ -1070,10 +1182,10 @@ namespace GameEngine.SourceGenerators
             }
 
             var source = GenerateSource(model);
-            var hintName = model.Namespace != null
-                ? $"{model.Namespace}.{model.StructName}.g.cs"
-                : $"{model.StructName}.g.cs";
-            ctx.AddSource(hintName, source);
+            var fileName = model.Namespace != null
+                ? $"{model.Namespace}.{model.StructName}"
+                : model.StructName;
+            ctx.AddSource(HintName(fileName), source);
         }
 
         /// <summary>
@@ -1089,12 +1201,6 @@ namespace GameEngine.SourceGenerators
             sb.AppendLine("// <auto-generated/>");
             sb.AppendLine("#pragma warning disable CS0162 // Unreachable code");
             sb.AppendLine("#pragma warning disable CS0219 // Variable assigned but never used");
-            sb.AppendLine("using System;");
-            sb.AppendLine("using System.Runtime.CompilerServices;");
-            sb.AppendLine("using GameEngine.ECS;");
-            sb.AppendLine("using GameEngine.ECS.Internal;");
-            sb.AppendLine("using GameEngine.Scripting;");
-            sb.AppendLine("using GameEngine.Scripting.Runtime;");
             sb.AppendLine();
 
             bool hasNamespace = model.Namespace != null;
@@ -1160,7 +1266,7 @@ namespace GameEngine.SourceGenerators
             // Type IDs are resolved lazily in __EnsureTypeIds (called from __Execute)
             // because [ModuleInitializer] runs before engine components are registered.
             sb.Append(indent2);
-            sb.AppendLine("[System.Runtime.CompilerServices.ModuleInitializer]");
+            sb.AppendLine("[global::System.Runtime.CompilerServices.ModuleInitializer]");
             sb.Append(indent2);
             sb.AppendLine("internal static void __RegisterSystem()");
             sb.Append(indent2);
@@ -1168,7 +1274,7 @@ namespace GameEngine.SourceGenerators
 
             sb.AppendLine();
             sb.Append(indent3);
-            sb.AppendLine("GameSystemRunner.RegisterEntitySystem(");
+            sb.AppendLine("global::GameEngine.Scripting.Runtime.GameSystemRunner.RegisterEntitySystem(");
             sb.Append(indent4);
             sb.Append("\"");
             sb.Append(model.FullName);
@@ -1222,6 +1328,37 @@ namespace GameEngine.SourceGenerators
                 }
             }
 
+            if (model.IsSimulation || model.RateKind != 0)
+            {
+                sb.AppendLine(",");
+                sb.Append(indent4);
+                sb.Append(model.IsSimulation
+                    ? "cadence: global::GameEngine.Scripting.SystemCadence.Simulation"
+                    : "cadence: global::GameEngine.Scripting.SystemCadence.Frame");
+            }
+
+            if (model.RateKind == 1)
+            {
+                sb.AppendLine(",");
+                sb.Append(indent4);
+                sb.Append("rate: global::GameEngine.Scripting.SystemRate.EveryNRuns(");
+                sb.Append(model.RateDivisor.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                sb.Append("u)");
+            }
+            else if (model.RateKind == 2)
+            {
+                sb.AppendLine(",");
+                sb.Append(indent4);
+                sb.Append("rate: global::GameEngine.Scripting.SystemRate.Hz(");
+                sb.Append(model.RateHz.ToString("R", System.Globalization.CultureInfo.InvariantCulture));
+                sb.Append(", ");
+                sb.Append(model.RateTime == 1
+                    ? "global::GameEngine.Scripting.SystemTime.Real, "
+                    : "global::GameEngine.Scripting.SystemTime.Gameplay, ");
+                sb.Append(model.RateMaxCatchUp.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                sb.Append("u)");
+            }
+
             sb.AppendLine(");");
 
             sb.Append(indent2);
@@ -1245,19 +1382,19 @@ namespace GameEngine.SourceGenerators
                 sb.Append(MangledName(comp.FullTypeName));
                 if (comp.BuiltInNativeName != null)
                 {
-                    sb.Append(" = Ecs.GetComponentTypeIdByName(\"");
+                    sb.Append(" = global::GameEngine.ECS.Ecs.GetComponentTypeIdByName(\"");
                     sb.Append(comp.BuiltInNativeName);
                     sb.AppendLine("\");");
                 }
                 else
                 {
-                    sb.Append(" = Ecs.RegisterBlobComponent(");
+                    sb.Append(" = global::GameEngine.ECS.Ecs.RegisterBlobComponent(");
                     sb.AppendLine();
                     sb.Append(indent4);
                     sb.Append("\"");
                     sb.Append(comp.FullTypeName);
-                    sb.Append("\", (uint)Unsafe.SizeOf<");
-                    sb.Append(comp.FullTypeName);
+                    sb.Append("\", (uint)global::System.Runtime.CompilerServices.Unsafe.SizeOf<");
+                    sb.Append(comp.QualifiedTypeName);
                     sb.AppendLine(">());");
                 }
             }
@@ -1272,19 +1409,19 @@ namespace GameEngine.SourceGenerators
                     sb.Append(MangledName(exc.FullName));
                     if (exc.BuiltInNativeName != null)
                     {
-                        sb.Append(" = Ecs.GetComponentTypeIdByName(\"");
+                        sb.Append(" = global::GameEngine.ECS.Ecs.GetComponentTypeIdByName(\"");
                         sb.Append(exc.BuiltInNativeName);
                         sb.AppendLine("\");");
                     }
                     else
                     {
-                        sb.Append(" = Ecs.RegisterBlobComponent(");
+                        sb.Append(" = global::GameEngine.ECS.Ecs.RegisterBlobComponent(");
                         sb.AppendLine();
                         sb.Append(indent4);
                         sb.Append("\"");
                         sb.Append(exc.FullName);
-                        sb.Append("\", (uint)Unsafe.SizeOf<");
-                        sb.Append(exc.FullName);
+                        sb.Append("\", (uint)global::System.Runtime.CompilerServices.Unsafe.SizeOf<");
+                        sb.Append(exc.QualifiedName);
                         sb.AppendLine(">());");
                     }
                 }
@@ -1299,19 +1436,19 @@ namespace GameEngine.SourceGenerators
                 sb.Append(MangledName(innerName));
                 if (opt.InnerBuiltInNativeName != null)
                 {
-                    sb.Append(" = Ecs.GetComponentTypeIdByName(\"");
+                    sb.Append(" = global::GameEngine.ECS.Ecs.GetComponentTypeIdByName(\"");
                     sb.Append(opt.InnerBuiltInNativeName);
                     sb.AppendLine("\");");
                 }
                 else
                 {
-                    sb.Append(" = Ecs.RegisterBlobComponent(");
+                    sb.Append(" = global::GameEngine.ECS.Ecs.RegisterBlobComponent(");
                     sb.AppendLine();
                     sb.Append(indent4);
                     sb.Append("\"");
                     sb.Append(innerName);
-                    sb.Append("\", (uint)Unsafe.SizeOf<");
-                    sb.Append(innerName);
+                    sb.Append("\", (uint)global::System.Runtime.CompilerServices.Unsafe.SizeOf<");
+                    sb.Append(opt.QualifiedTypeName);
                     sb.AppendLine(">());");
                 }
             }
@@ -1338,7 +1475,7 @@ namespace GameEngine.SourceGenerators
 
             // Required type IDs array.
             sb.Append(indent4);
-            sb.Append("Span<ulong> __req = stackalloc ulong[] { ");
+            sb.Append("global::System.Span<ulong> __req = stackalloc ulong[] { ");
             for (int i = 0; i < components.Count; i++)
             {
                 if (i > 0) sb.Append(", ");
@@ -1351,7 +1488,7 @@ namespace GameEngine.SourceGenerators
             if (excluded != null && excluded.Count > 0)
             {
                 sb.Append(indent4);
-                sb.Append("Span<ulong> __exc = stackalloc ulong[] { ");
+                sb.Append("global::System.Span<ulong> __exc = stackalloc ulong[] { ");
                 for (int i = 0; i < excluded.Count; i++)
                 {
                     if (i > 0) sb.Append(", ");
@@ -1362,13 +1499,18 @@ namespace GameEngine.SourceGenerators
 
                 sb.Append(indent4);
                 sb.AppendLine(
-                    "__queryHandle = ChunkQueryNative.CreateCachedQuery(worldHandle, __req, __exc);");
+                    "__queryHandle = global::GameEngine.ECS.Internal.ChunkQueryNative.CreateCachedQuery(worldHandle, __req, __exc);");
             }
             else
             {
                 sb.Append(indent4);
                 sb.AppendLine(
-                    "__queryHandle = ChunkQueryNative.CreateCachedQuery(worldHandle, __req, default);");
+                    "__queryHandle = global::GameEngine.ECS.Internal.ChunkQueryNative.CreateCachedQuery(worldHandle, __req, default);");
+            }
+            if (model.IncludesDisabled)
+            {
+                sb.Append(indent4);
+                sb.AppendLine("global::GameEngine.ECS.Internal.ChunkQueryNative.IncludeDisabled(__queryHandle);");
             }
 
             sb.Append(indent3);
@@ -1377,7 +1519,7 @@ namespace GameEngine.SourceGenerators
 
             // Reset query and iterate.
             sb.Append(indent3);
-            sb.AppendLine("ChunkQueryNative.ResetQuery(__queryHandle, out int __archetypeCount);");
+            sb.AppendLine("global::GameEngine.ECS.Internal.ChunkQueryNative.ResetQuery(__queryHandle, out int __archetypeCount);");
             sb.AppendLine();
             sb.Append(indent3);
             sb.Append("var __instance = default(");
@@ -1387,7 +1529,7 @@ namespace GameEngine.SourceGenerators
             if (model.HasEntityCommands)
             {
                 sb.Append(indent3);
-                sb.AppendLine("var __commands = new GameEngine.Scripting.EntityCommands(worldHandle);");
+                sb.AppendLine("var __commands = new global::GameEngine.Scripting.EntityCommands(worldHandle);");
             }
 
             sb.Append(indent3);
@@ -1396,7 +1538,7 @@ namespace GameEngine.SourceGenerators
             sb.AppendLine("{");
 
             sb.Append(indent4);
-            sb.AppendLine("ChunkQueryNative.GetArchetypeInfo(__queryHandle, __a,");
+            sb.AppendLine("global::GameEngine.ECS.Internal.ChunkQueryNative.GetArchetypeInfo(__queryHandle, __a,");
             sb.Append(indent5);
             sb.AppendLine("out _, out int __chunkCount);");
 
@@ -1409,7 +1551,7 @@ namespace GameEngine.SourceGenerators
                 sb.Append(indent4);
                 sb.Append("bool __has_");
                 sb.Append(mangledInner);
-                sb.Append(" = ChunkQueryNative.ArchetypeHasComponent(__queryHandle, __a, __typeId_");
+                sb.Append(" = global::GameEngine.ECS.Internal.ChunkQueryNative.ArchetypeHasComponent(__queryHandle, __a, __typeId_");
                 sb.Append(mangledInner);
                 sb.AppendLine(");");
             }
@@ -1435,8 +1577,8 @@ namespace GameEngine.SourceGenerators
                 {
                     sb.Append("var __span_");
                     sb.Append(mangledComp);
-                    sb.Append(" = ChunkQueryNative.GetChunkSpan<");
-                    sb.Append(comp.FullTypeName);
+                    sb.Append(" = global::GameEngine.ECS.Internal.ChunkQueryNative.GetChunkSpan<");
+                    sb.Append(comp.QualifiedTypeName);
                     sb.AppendLine(">(");
                     sb.Append(indent6);
                     sb.Append("__queryHandle, __a, __c, __typeId_");
@@ -1447,8 +1589,8 @@ namespace GameEngine.SourceGenerators
                 {
                     sb.Append("var __span_");
                     sb.Append(mangledComp);
-                    sb.Append(" = ChunkQueryNative.GetChunkReadOnlySpan<");
-                    sb.Append(comp.FullTypeName);
+                    sb.Append(" = global::GameEngine.ECS.Internal.ChunkQueryNative.GetChunkReadOnlySpan<");
+                    sb.Append(comp.QualifiedTypeName);
                     sb.AppendLine(">(");
                     sb.Append(indent6);
                     sb.Append("__queryHandle, __a, __c, __typeId_");
@@ -1463,16 +1605,16 @@ namespace GameEngine.SourceGenerators
                 string innerName = opt.InnerFullTypeName!;
                 string mangledInner = MangledName(innerName);
                 sb.Append(indent5);
-                sb.Append("ReadOnlySpan<");
-                sb.Append(innerName);
+                sb.Append("global::System.ReadOnlySpan<");
+                sb.Append(opt.QualifiedTypeName);
                 sb.Append("> __span_");
                 sb.Append(mangledInner);
                 sb.Append(" = __has_");
                 sb.Append(mangledInner);
                 sb.AppendLine();
                 sb.Append(indent6);
-                sb.Append("? ChunkQueryNative.GetChunkReadOnlySpan<");
-                sb.Append(innerName);
+                sb.Append("? global::GameEngine.ECS.Internal.ChunkQueryNative.GetChunkReadOnlySpan<");
+                sb.Append(opt.QualifiedTypeName);
                 sb.Append(">(__queryHandle, __a, __c, __typeId_");
                 sb.Append(mangledInner);
                 sb.AppendLine(")");
@@ -1488,7 +1630,7 @@ namespace GameEngine.SourceGenerators
             for (int i = 1; i < components.Count; i++)
             {
                 sb.Append(indent5);
-                sb.Append("__count = Math.Min(__count, __span_");
+                sb.Append("__count = global::System.Math.Min(__count, __span_");
                 sb.Append(MangledName(components[i].FullTypeName));
                 sb.AppendLine(".Length);");
             }
@@ -1498,7 +1640,7 @@ namespace GameEngine.SourceGenerators
                 sb.Append(indent5);
                 sb.Append("if (__has_");
                 sb.Append(mangledInner);
-                sb.Append(") __count = Math.Min(__count, __span_");
+                sb.Append(") __count = global::System.Math.Min(__count, __span_");
                 sb.Append(mangledInner);
                 sb.AppendLine(".Length);");
             }
@@ -1513,9 +1655,9 @@ namespace GameEngine.SourceGenerators
             {
                 sb.Append(indent5);
                 sb.AppendLine(
-                    "var __entities = ChunkQueryNative.GetChunkEntities(__queryHandle, __a, __c);");
+                    "var __entities = global::GameEngine.ECS.Internal.ChunkQueryNative.GetChunkEntities(__queryHandle, __a, __c);");
                 sb.Append(indent5);
-                sb.AppendLine("__count = Math.Min(__count, __entities.Length);");
+                sb.AppendLine("__count = global::System.Math.Min(__count, __entities.Length);");
             }
 
             // Inner entity loop.
@@ -1536,14 +1678,14 @@ namespace GameEngine.SourceGenerators
                 sb.Append(mangledInner);
                 sb.AppendLine();
                 sb.Append(indent6);
-                sb.Append("    ? new ReadOnlyOptional<");
-                sb.Append(innerName);
+                sb.Append("    ? new global::GameEngine.Scripting.ReadOnlyOptional<");
+                sb.Append(opt.QualifiedTypeName);
                 sb.Append(">(__span_");
                 sb.Append(mangledInner);
                 sb.AppendLine("[__i])");
                 sb.Append(indent6);
-                sb.Append("    : ReadOnlyOptional<");
-                sb.Append(innerName);
+                sb.Append("    : global::GameEngine.Scripting.ReadOnlyOptional<");
+                sb.Append(opt.QualifiedTypeName);
                 sb.AppendLine(">.None;");
             }
 
@@ -1625,7 +1767,7 @@ namespace GameEngine.SourceGenerators
             sb.Append(indent3);
             sb.AppendLine("{");
             sb.Append(indent4);
-            sb.AppendLine("ChunkQueryNative.DestroyCachedQuery(__queryHandle);");
+            sb.AppendLine("global::GameEngine.ECS.Internal.ChunkQueryNative.DestroyCachedQuery(__queryHandle);");
             sb.Append(indent4);
             sb.AppendLine("__queryHandle = 0;");
             sb.Append(indent3);
@@ -1667,8 +1809,17 @@ namespace GameEngine.SourceGenerators
         public bool ExecuteIsAsync;
         public List<ExecuteParameter>? Parameters;
         public List<ComponentTypeInfo>? ExcludedComponents;
+        public bool IncludesDisabled;
         public List<string>? RunAfter;
         public List<string>? RunBefore;
+        public bool IsSimulation;
+        public byte RateKind; // 0 = EveryRun, 1 = EveryNRuns, 2 = Hz
+        public uint RateDivisor;
+        public double RateHz;
+        public byte RateTime; // 0 = Gameplay, 1 = Real
+        public uint RateMaxCatchUp;
+        public int RateAttributeCount;
+        public string? InvalidRateReason;
 
         // Set after validation.
         public List<ExecuteParameter>? ValidComponentParameters;
@@ -1684,11 +1835,14 @@ namespace GameEngine.SourceGenerators
             return StructName == other.StructName
                 && Namespace == other.Namespace
                 && FullName == other.FullName
+                && Equals(StructLocation, other.StructLocation)
                 && IsPartial == other.IsPartial
                 && IsNested == other.IsNested
                 && HasInstanceFields == other.HasInstanceFields
+                && Equals(InstanceFieldLocation, other.InstanceFieldLocation)
                 && Order == other.Order
                 && ExecuteMethodCount == other.ExecuteMethodCount
+                && Equals(ExecuteLocation, other.ExecuteLocation)
                 && ExecuteIsStatic == other.ExecuteIsStatic
                 && ExecuteIsGeneric == other.ExecuteIsGeneric
                 && ExecuteIsAsync == other.ExecuteIsAsync
@@ -1697,8 +1851,16 @@ namespace GameEngine.SourceGenerators
                 && HasEntityCommands == other.HasEntityCommands
                 && SequenceEqual(Parameters, other.Parameters)
                 && SequenceEqual(ExcludedComponents, other.ExcludedComponents)
+                && IncludesDisabled == other.IncludesDisabled
                 && StringListEqual(RunAfter, other.RunAfter)
-                && StringListEqual(RunBefore, other.RunBefore);
+                && StringListEqual(RunBefore, other.RunBefore)
+                && IsSimulation == other.IsSimulation
+                && RateKind == other.RateKind
+                && RateDivisor == other.RateDivisor
+                && RateHz.Equals(other.RateHz)
+                && RateTime == other.RateTime
+                && RateMaxCatchUp == other.RateMaxCatchUp
+                && InvalidRateReason == other.InvalidRateReason;
         }
 
         public override bool Equals(object? obj) => Equals(obj as EntitySystemModel);
@@ -1713,6 +1875,13 @@ namespace GameEngine.SourceGenerators
             hash = hash * 31 + (HasEntityCommands ? 1 : 0);
             hash = hash * 31 + (RunAfter?.Count ?? 0);
             hash = hash * 31 + (RunBefore?.Count ?? 0);
+            hash = hash * 31 + (IsSimulation ? 1 : 0);
+            hash = hash * 31 + RateKind;
+            hash = hash * 31 + (int)RateDivisor;
+            hash = hash * 31 + RateHz.GetHashCode();
+            hash = hash * 31 + RateTime;
+            hash = hash * 31 + (int)RateMaxCatchUp;
+            hash = hash * 31 + (InvalidRateReason?.GetHashCode() ?? 0);
             return hash;
         }
 
@@ -1743,6 +1912,11 @@ namespace GameEngine.SourceGenerators
         public string TypeName = "";
         public string? TypeNamespace;
         public string FullTypeName = "";
+        /// <summary>
+        /// The component as generated code writes it, with global:: in the type arguments too. For an optional parameter,
+        /// this is its inner type.
+        /// </summary>
+        public string QualifiedTypeName = "";
         public RefKind RefKind;
         public ParameterRole Role;
         public bool ImplementsIComponent;
@@ -1771,6 +1945,7 @@ namespace GameEngine.SourceGenerators
             if (other is null) return false;
             return Name == other.Name
                 && FullTypeName == other.FullTypeName
+                && QualifiedTypeName == other.QualifiedTypeName
                 && RefKind == other.RefKind
                 && Role == other.Role
                 && ImplementsIComponent == other.ImplementsIComponent
@@ -1779,6 +1954,7 @@ namespace GameEngine.SourceGenerators
                 && IsEngineOwnedMirror == other.IsEngineOwnedMirror
                 && Equals(WholeValueAssignment, other.WholeValueAssignment)
                 && InnerFullTypeName == other.InnerFullTypeName
+                && Equals(Location, other.Location)
                 && BuiltInNativeName == other.BuiltInNativeName
                 && InnerBuiltInNativeName == other.InnerBuiltInNativeName;
         }
@@ -1792,12 +1968,15 @@ namespace GameEngine.SourceGenerators
         public string TypeName = "";
         public string? TypeNamespace;
         public string FullName = "";
+        /// <summary>The type as generated code writes it, with global:: in the type arguments too.</summary>
+        public string QualifiedName = "";
         public string? BuiltInNativeName;
 
         public bool Equals(ComponentTypeInfo? other)
         {
             if (other is null) return false;
             return FullName == other.FullName
+                && QualifiedName == other.QualifiedName
                 && BuiltInNativeName == other.BuiltInNativeName;
         }
 
@@ -1825,6 +2004,7 @@ namespace GameEngine.SourceGenerators
             return ClassName == other.ClassName
                 && Namespace == other.Namespace
                 && FullName == other.FullName
+                && Equals(ClassLocation, other.ClassLocation)
                 && IsPartial == other.IsPartial
                 && IsNested == other.IsNested
                 && HasPublicParameterlessConstructor == other.HasPublicParameterlessConstructor
@@ -1901,7 +2081,7 @@ namespace GameEngine.SourceGenerators
             id: "GE0004",
             title: "Component parameter type does not implement IComponent",
             messageFormat:
-                "Parameter type '{0}' does not implement IComponent. Implement IComponent on '{0}', or use a parameter that Execute also takes: 'float deltaTime', EntityCommands, or an Entity to get the current entity.",
+                "Parameter type '{0}' does not implement IComponent. Implement IComponent on '{0}', or use a parameter that Execute also takes: 'float deltaTime', 'float fixedDeltaTime' in a [SimulationSystem], EntityCommands, or an Entity to get the current entity.",
             category: Category,
             defaultSeverity: DiagnosticSeverity.Error,
             isEnabledByDefault: true);
@@ -2316,6 +2496,15 @@ namespace GameEngine.SourceGenerators
             messageFormat:
                 "'{0}' has [{1}] but its arguments {2}, because the engine writes the fields in their order",
             category: "GameEngine.AI",
+            defaultSeverity: DiagnosticSeverity.Error,
+            isEnabledByDefault: true);
+
+        public static readonly DiagnosticDescriptor GE0051_InvalidUpdateRate = new(
+            id: "GE0051",
+            title: "Invalid system update rate attribute",
+            messageFormat:
+                "Entity system '{0}' has an invalid update rate: {1}",
+            category: Category,
             defaultSeverity: DiagnosticSeverity.Error,
             isEnabledByDefault: true);
     }

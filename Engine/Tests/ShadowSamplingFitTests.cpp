@@ -20,6 +20,7 @@
 #include "Engine/Rendering/ShadowMapRenderFeature.h"
 
 #include "Components/Rendering/Light.h"
+#include "Engine/Rendering/DirectionalShadowProjectSettings.h"
 #include "Engine/Rendering/RenderOrigin.h"
 #include "Mathematics/Matrix4x4.h"
 #include "Mathematics/MatrixOps.h"
@@ -252,15 +253,16 @@ TEST(ShadowSamplingFit, NoSnapshotFallsBackToCurrentFrame)
     }
 }
 
-TEST(ShadowSamplingFit, ProjectResolutionOverrideIsOwnedAndNormalizedByShadowFeature)
+TEST(ShadowSamplingFit, ProjectSettingsSetTheCascadeSizeAtTheNearestStep)
 {
     ShadowMapRenderFeature feature;
+    EXPECT_EQ(feature.GetResolutionSource(), GameEngine::Rendering::DirectionalShadowSizeSource::Default);
 
-    EXPECT_FALSE(feature.GetProjectResolutionOverride().has_value());
-    feature.SetProjectResolutionOverride(5000u);
+    GameEngine::Rendering::DirectionalShadowProjectSettings settings;
+    settings.Resolution = 5000u;
+    feature.ApplyProjectSettings(settings);
 
-    ASSERT_TRUE(feature.GetProjectResolutionOverride().has_value());
-    EXPECT_EQ(*feature.GetProjectResolutionOverride(), 4096u);
+    EXPECT_EQ(feature.GetResolutionSource(), GameEngine::Rendering::DirectionalShadowSizeSource::ProjectSetting);
     EXPECT_EQ(feature.GetConfig().Resolution, 4096u);
 }
 

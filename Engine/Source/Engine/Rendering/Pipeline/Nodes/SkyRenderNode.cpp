@@ -59,10 +59,7 @@ static uint32_t FallingStarSlots(const Rendering::SkySettings& settings)
 
 static void FillAtmosphereFromSettings(const Rendering::SkySettings& settings, Rendering::AtmosphereParametersGPU& atmo)
 {
-    Rendering::SkyRenderer::FillDefaultAtmosphere(atmo, settings.planet);
-    atmo.groundAlbedo[0] = settings.groundAlbedo.r;
-    atmo.groundAlbedo[1] = settings.groundAlbedo.g;
-    atmo.groundAlbedo[2] = settings.groundAlbedo.b;
+    SkyRenderFeature::FillScatteringAtmosphere(settings, atmo);
     atmo.groundBrightness = settings.groundBrightness;
     atmo.groundNightColor[0] = settings.groundNightColor.r;
     atmo.groundNightColor[1] = settings.groundNightColor.g;
@@ -225,23 +222,7 @@ static void MixDigest(uint64_t& h, const void* data, size_t bytes)
     h = GameEngine::Hashing::Fnv1a64(data, bytes, h);
 }
 
-// Digest of the settings the multiscatter and sky-view LUT bakes read. Used by the dirty gates to
-// skip the dispatches when nothing a LUT depends on has changed. Saves ~0.026 ms / frame on static
-// skies (the common editor-idle case).
-//
-// IMPORTANT: only hash the fields the LUT shaders actually read. SkyEnvironmentSystem updates
-// settings.skyTimeSeconds and several other fields every frame (for the stars' twinkle and the falling
-// stars, animated in the star billboard pass), but the LUT shaders don't sample those; hashing them would force
-// redundant LUT recomputes every frame and defeat the gate.
-//
-// LUT shader inputs (see sky_view_lut.comp main()):
-//   - uSky.sunDirectionWS   (settings.scatteringSunDir)
-//   - uSky.sunColor         (settings.sunSourceColor, the LUT pass's own fill)
-//   - uSky.sunIntensity     (settings.sunSourceIntensity, the LUT pass's own fill)
-//   - uSky.moonDirectionWS  (settings.moonDirWS)
-//   - uSky.moonIntensity    (settings.moonIntensity, 0 while the moon is hidden)
-//   - all uAtmos.* fields   (filled from settings via FillAtmosphereFromSettings)
-//   - uSky.cameraPositionWS (sky-view only: the LUT's eye, see SkyViewLutDigest)
+// The sky view follows the visible lights. Its eye enters SkyViewLutDigest separately.
 static uint64_t ComputeSkyLutSettingsDigest(const Rendering::SkySettings& settings)
 {
     Rendering::AtmosphereParametersGPU atmo{};
@@ -260,17 +241,6 @@ static uint64_t ComputeSkyLutSettingsDigest(const Rendering::SkySettings& settin
     MixDigest(h, &moonIntensity, sizeof(moonIntensity));
     if (moonIntensity > 0.0f)
         MixDigest(h, &settings.moonDirWS, sizeof(settings.moonDirWS));
-    return h;
-}
-
-// The digest of the atmosphere block alone: the sky irradiance table is per unit white sun, so the
-// sun and the moon do not enter it.
-static uint64_t ComputeSkyAtmosphereDigest(const Rendering::SkySettings& settings)
-{
-    Rendering::AtmosphereParametersGPU atmo{};
-    FillAtmosphereFromSettings(settings, atmo);
-    uint64_t h = GameEngine::Hashing::kFnv1a64OffsetBasis;
-    MixDigest(h, &atmo, sizeof(atmo));
     return h;
 }
 
@@ -308,22 +278,23 @@ static bool NeedsSkyHorizonMean(const Rendering::SkySettings& settings)
            settings.belowHorizonMode != static_cast<uint32_t>(Rendering::SkyBelowHorizonMode::StylizedGround);
 }
 
+static bool UsesSkyHorizonFog(const Engine::Renderer::RenderServices& rs, const Rendering::ViewDesc& view)
+{
+    const PostProcessSettings post = rs.GetEffectivePostProcessSettings(view.id, view.worldId);
+    return post.IsHeightFogActive() &&
+           post.HeightFogColorMode == static_cast<int32>(::GameEngine::Components::HeightFogColorMode::SkyHorizon);
+}
+
 static bool AnyViewUsesSkyHorizonFog(const Engine::Renderer::RenderServices& rs)
 {
     for (const auto& view : rs.Views().GetViews())
-    {
-        if (!view.Participates() || view.worldPaused)
-            continue;
-        const PostProcessSettings post = rs.GetEffectivePostProcessSettings(view.id, view.worldId);
-        if (post.IsHeightFogActive() &&
-            post.HeightFogColorMode == static_cast<int32>(::GameEngine::Components::HeightFogColorMode::SkyHorizon))
+        if (view.Participates() && !view.worldPaused && UsesSkyHorizonFog(rs, view))
             return true;
-    }
     return false;
 }
 
 // True when the frame declares the horizon ring mean pass: the backdrop needs the mean and a live view uses
-// Sky Horizon fog. Declare and RequestPipelinesAhead both use it.
+// Sky Horizon fog. A paused view asks for the pass by its own fog, which its first live frame declares it for.
 static bool DeclaresSkyHorizonMean(const Engine::Renderer::RenderServices& rs, const Rendering::SkySettings& settings)
 {
     return NeedsSkyHorizonMean(settings) && AnyViewUsesSkyHorizonFog(rs);
@@ -574,32 +545,21 @@ void SkyRenderNode::Declare(RenderPipelineInstance& instance, const PipelineDecl
         return;
     }
 
-    // LUT imports at their HONEST state: never-computed content is
-    // discardable (Common → Undefined first transition); computed LUTs are
-    // sampled-persisted across frames. Dedup-by-handle makes the per-view
-    // draw's re-imports land on these same ids.
+    // Dedup-by-handle makes the per-view draw's re-imports of the LUTs land on
+    // these same ids.
     const uint64_t digest = ComputeSkyLutSettingsDigest(settings);
     const Rendering::SkyPlanet planet = settings.planet;
+    const Rendering::SkyAerosol aerosol = settings.aerosol;
     const Mathematics::Vector3 lutCamera = ResolveSkyViewLutCamera(rs, planet);
     const Rendering::SkyViewLutEye lutEye = Rendering::ResolveSkyViewLutEye(lutCamera, planet);
     const uint64_t skyViewDigest = SkyViewLutDigest(digest, lutEye);
-    const bool transCurrent = renderer.IsTransmittanceCurrentFor(planet);
-    const bool multiscatterCurrent = renderer.IsMultiscatterCurrentFor(digest);
+    const bool transCurrent = renderer.IsTransmittanceCurrentFor(planet, aerosol);
+    const uint64_t scatteringDigest = sky.GetScatteringDigest();
+    const bool multiscatterCurrent = renderer.IsMultiscatterCurrentFor(scatteringDigest);
     const bool skyViewCurrent = renderer.SkyViewLutState(Rendering::SkyViewLut::Camera).IsCurrentFor(skyViewDigest);
-    const RenderGraph::RGTexture trans = ctx.Frame.ImportExternalTexture(
-        "Sky_Transmittance_LUT", renderer.GetTransmittanceLutTexture(),
-        transCurrent ? Rendering::ResourceState::ShaderResource
-                     : Rendering::ResourceState::Common);
-    const RenderGraph::RGTexture multiscatter = ctx.Frame.ImportExternalTexture(
-        "Sky_Multiscatter_LUT", renderer.GetMultiscatterLutTexture(),
-        multiscatterCurrent ? Rendering::ResourceState::ShaderResource
-                            : Rendering::ResourceState::Common);
-    // The format makes the LUT readable by the render graph's readback (capture_resource).
-    const RenderGraph::RGTexture skyView = ctx.Frame.ImportExternalTexture(
-        "Sky_View_LUT", renderer.GetSkyViewLutTexture(),
-        skyViewCurrent ? Rendering::ResourceState::ShaderResource
-                       : Rendering::ResourceState::Common,
-        Rendering::SkyRenderer::SkyViewLutFormat(renderer.GetDevice()->PreferredShaderSource()));
+    const RenderGraph::RGTexture trans = renderer.ImportTransmittanceLut(ctx.Frame);
+    const RenderGraph::RGTexture multiscatter = renderer.ImportMultiscatterLut(ctx.Frame);
+    const RenderGraph::RGTexture skyView = renderer.ImportSkyViewLut(ctx.Frame, Rendering::SkyViewLut::Camera);
 
     // Dirty gates AT DECLARATION (the activation predicates' immediate-mode
     // form). Settings digests, plus the sky-view LUT's eye (its band; on a
@@ -611,7 +571,7 @@ void SkyRenderNode::Declare(RenderPipelineInstance& instance, const PipelineDecl
         ctx.Frame.AddComputePass(
             m_TransmittancePassName.c_str(), Rendering::PassPhase::kEarlySetup,
             [&](RenderGraph::RGPassBuilder& p) { p.Write(trans, RenderGraph::RGTextureWrite::Storage); },
-            [this, rendererPtr, planet](RenderGraph::RGContext& c)
+            [this, rendererPtr, planet, aerosol](RenderGraph::RGContext& c)
             {
                 auto* cl = c.Cmd;
                 auto* dev = c.GetDevice();
@@ -619,7 +579,7 @@ void SkyRenderNode::Declare(RenderPipelineInstance& instance, const PipelineDecl
                     return;
 
                 Rendering::AtmosphereParametersGPU atmo{};
-                Rendering::SkyRenderer::FillDefaultAtmosphere(atmo, planet);
+                Rendering::SkyRenderer::FillAtmosphere(atmo, planet, aerosol);
 
                 const uint32_t slot = rendererPtr->GetFrameSlot(dev);
                 Rendering::BufferHandle buf = rendererPtr->GetTransmittanceAtmoUBO(slot);
@@ -643,8 +603,10 @@ void SkyRenderNode::Declare(RenderPipelineInstance& instance, const PipelineDecl
                 const auto& cfg = rendererPtr->GetConfig();
                 cl->Dispatch(DivCeil(cfg.transmittanceLutWidth, kSkyComputeWorkgroupSize),
                              DivCeil(cfg.transmittanceLutHeight, kSkyComputeWorkgroupSize), 1);
-                rendererPtr->MarkTransmittanceComputed(planet);
+                rendererPtr->MarkTransmittanceComputed(planet, aerosol);
             });
+        // Every later import of a computed LUT claims ShaderResource, so the frame that writes it ends in ShaderReadOnly.
+        ctx.Frame.MarkOutput(trans, RenderGraph::RGImageLayout::ShaderReadOnly);
     }
     if (!multiscatterCurrent)
     {
@@ -665,8 +627,8 @@ void SkyRenderNode::Declare(RenderPipelineInstance& instance, const PipelineDecl
                 if (!cl || !dev)
                     return;
 
-                Rendering::AtmosphereParametersGPU atmo{};
-                FillAtmosphereFromSettings(skyPtr->GetSettings(), atmo);
+                const auto& atmo = skyPtr->GetScatteringAtmosphere();
+                const uint64_t recordedDigest = skyPtr->GetScatteringDigest();
 
                 const uint32_t slot = rendererPtr->GetFrameSlot(dev);
                 Rendering::BufferHandle bAtmo = rendererPtr->GetMultiscatterAtmoUBO(slot);
@@ -693,9 +655,9 @@ void SkyRenderNode::Declare(RenderPipelineInstance& instance, const PipelineDecl
                 const auto& cfg = rendererPtr->GetConfig();
                 cl->Dispatch(DivCeil(cfg.multiscatterLutSize, kSkyComputeWorkgroupSize),
                              DivCeil(cfg.multiscatterLutSize, kSkyComputeWorkgroupSize), 1);
-                rendererPtr->MarkMultiscatterComputed(
-                    ComputeSkyLutSettingsDigest(skyPtr->GetSettings()));
+                rendererPtr->MarkMultiscatterComputed(recordedDigest);
             });
+        ctx.Frame.MarkOutput(multiscatter, RenderGraph::RGImageLayout::ShaderReadOnly);
     }
     if (!skyViewCurrent)
     {
@@ -711,7 +673,6 @@ void SkyRenderNode::Declare(RenderPipelineInstance& instance, const PipelineDecl
             },
             [this, rendererPtr, skyPtr, lutEye](RenderGraph::RGContext& c)
             { RecordCameraSkyViewLut(c, *rendererPtr, skyPtr->GetSettings(), lutEye); });
-        // Every later import of a computed LUT claims ShaderResource, so the frame that writes it ends in ShaderReadOnly.
         ctx.Frame.MarkOutput(skyView, RenderGraph::RGImageLayout::ShaderReadOnly);
     }
     if (DeclaresSkyHorizonMean(rs, settings))
@@ -721,17 +682,19 @@ void SkyRenderNode::Declare(RenderPipelineInstance& instance, const PipelineDecl
                               ComputeAtmosphereHorizonMeanDigest(skyViewDigest), skyViewDigest, 0.0f,
                               /*averageAlongRow=*/false);
     }
+    // Even when this frame skips the table, collect the last completed readback.
     renderer.PollSkyIrradianceTable();
-    DeclareSkyIrradianceTable(ctx, renderer, settings, trans, multiscatter);
+    if (sky.AtmosphereUsesSkyIrradianceTable())
+        DeclareSkyIrradianceTable(ctx, renderer, sky.GetScatteringAtmosphere(), scatteringDigest, trans, multiscatter);
 
     // The image-based lighting bakes from the sky over the ground under the camera, at the ground's
-    // bake height, which follows the ground at a limited speed on the clock. When the camera's eye is at that
+    // bake height, which follows the ground at a limited speed on the real clock. When the camera's eye is at that
     // height, the camera's LUT has that eye. Else the surface LUT has it, baked when fresh or stale.
     const auto* ibl = rs.GetFeature<ImageBasedLightingFeature>();
     const std::optional<float> cubesBakeAltitude =
         ibl ? std::optional<float>(ibl->GetSkyBakeEyeAltitude() / planet.AtmosphereScale()) : std::nullopt;
     const float bakeAltitude =
-        renderer.TrackSurfaceBakeAltitude(settings, lutCamera, Time::GetCumulativeSeconds(), cubesBakeAltitude);
+        renderer.TrackSurfaceBakeAltitude(settings, lutCamera, Time::GetCumulativeRealSeconds(), cubesBakeAltitude);
     const Rendering::SkyViewLutEye surfaceEye = Rendering::ResolveSurfaceSkyViewLutEye(lutCamera, planet, bakeAltitude);
     if (surfaceEye.Altitude == lutEye.Altitude)
         return;
@@ -741,7 +704,7 @@ void SkyRenderNode::Declare(RenderPipelineInstance& instance, const PipelineDecl
         return;
     if (renderer.SkyViewLutState(Rendering::SkyViewLut::Surface).IsCurrentFor(surfaceDigest))
         return;
-    const RenderGraph::RGTexture surfaceSkyView = renderer.ImportSurfaceSkyViewLut(ctx.Frame);
+    const RenderGraph::RGTexture surfaceSkyView = renderer.ImportSkyViewLut(ctx.Frame, Rendering::SkyViewLut::Surface);
     const auto skyUpload = ctx.Frame.AllocUpload<SkyUBOGPU>();
     if (!skyUpload.Valid())
         return;
@@ -770,16 +733,15 @@ void SkyRenderNode::Declare(RenderPipelineInstance& instance, const PipelineDecl
 }
 
 void SkyRenderNode::DeclareSkyIrradianceTable(const PipelineDeclareContext& ctx, Rendering::SkyRenderer& renderer,
-                                              const Rendering::SkySettings& settings, RenderGraph::RGTexture trans,
-                                              RenderGraph::RGTexture multiscatter)
+                                              const Rendering::AtmosphereParametersGPU& scattering, uint64_t atmosphereDigest,
+                                              RenderGraph::RGTexture trans, RenderGraph::RGTexture multiscatter)
 {
-    const uint64_t atmosphereDigest = ComputeSkyAtmosphereDigest(settings);
     if (renderer.IsSkyIrradianceTableCurrentFor(atmosphereDigest))
         return;
     const auto atmoUpload = ctx.Frame.AllocUpload<Rendering::AtmosphereParametersGPU>();
     if (!atmoUpload.Valid())
         return;
-    FillAtmosphereFromSettings(settings, *atmoUpload.Ptr);
+    *atmoUpload.Ptr = scattering;
     const Rendering::BufferHandle slot = renderer.BeginSkyIrradianceTableWrite(ctx.Frame, atmosphereDigest);
     if (!slot.IsValid())
         return;
@@ -1031,9 +993,8 @@ bool DrawsSkyWithHeightFog(const PostProcessSettings& settings, const Rendering:
 
 void SkyRenderNode::RequestPipelinesAhead(const ViewPipelinesAhead& ahead)
 {
-    // The gates of Declare and DeclareForView. A live view asks after its declare, so the view's published
-    // buffers give the draw's height fog variant as the record picks it. A paused view asks before its
-    // nodes declare, so it does not ask for the draw: a live frame of the view asks for it.
+    // The gates of Declare and DeclareForView. The buffers that the view publishes give the draw's height
+    // fog variant as the record picks it.
     IDevice* device = ahead.Services.GetDevice();
     auto* sky = ahead.Services.GetFeature<SkyRenderFeature>();
     if (!device || !sky || !sky->IsInitialized() || !sky->HasActiveSettings())
@@ -1044,18 +1005,18 @@ void SkyRenderNode::RequestPipelinesAhead(const ViewPipelinesAhead& ahead)
         device->RequestComputePipeline(renderer.EnsureTransmittanceId(*device));
         device->RequestComputePipeline(renderer.EnsureMultiscatterId(*device));
         device->RequestComputePipeline(renderer.EnsureSkyViewLutId(*device));
+        // A live view can enable height correction or switch to a sphere before the next record.
         device->RequestComputePipeline(renderer.EnsureSkyIrradianceTableId(*device));
     }
-    if (DeclaresSkyHorizonMean(ahead.Services, sky->GetSettings()))
+    if (DeclaresSkyHorizonMean(ahead.Services, sky->GetSettings()) ||
+        (NeedsSkyHorizonMean(sky->GetSettings()) && UsesSkyHorizonFog(ahead.Services, ahead.View)))
         device->RequestComputePipeline(renderer.EnsureSkyHorizonMeanId(*device));
-    if (ahead.View.worldPaused)
-        return;
     const bool heightFog =
         DrawsSkyWithHeightFog(ahead.Services.GetEffectivePostProcessSettings(ahead.View.id, ahead.View.worldId),
                               renderer, ahead.PublishesBuffer(Names::Res::ViewParams),
                               ahead.PublishesBuffer(Names::Res::HeightFogParams));
     if (const std::optional<Rendering::PipelineFormatKey> key = ahead.SingleColorTargetKey(m_OutputRef))
-        device->RequestGraphicsPipeline(renderer.EnsureSkyRenderId(*device, heightFog), *key);
+        ahead.RequestGraphics(renderer.EnsureSkyRenderId(*device, heightFog), *key, PipelineNeed::Needed);
 }
 
 SkyRenderNode::SkyHeightFog SkyRenderNode::ResolveSkyHeightFog(ViewDeclare& d, const Rendering::SkyRenderer& renderer)
@@ -1095,13 +1056,13 @@ void SkyRenderNode::DeclareForView(ViewDeclare& d)
     const uint32_t viewKey = static_cast<uint32_t>(viewId);
 
     const auto& settings = sky.GetSettings();
-    const Rendering::TextureHandle skySourceTex = settings.environmentTexture.IsValid()
-                                                      ? settings.environmentTexture
-                                                      : renderer.GetSkyViewLutTexture();
-    // Dedup-by-handle lands these on the frame-scope Declare's ids when the
-    // LUT path is active; the HDRI env texture imports fresh as sampled.
-    const RenderGraph::RGTexture skySource = d.Frame.ImportExternalTexture(
-        "Sky_Backdrop_Source", skySourceTex, Rendering::ResourceState::ShaderResource);
+    // Dedup-by-handle lands these on the frame-scope Declare's ids when that Declare imported the
+    // texture. A gradient sky binds the camera's LUT and bakes nothing into it.
+    const RenderGraph::RGTexture skySource =
+        settings.environmentTexture.IsValid()
+            ? d.Frame.ImportExternalTexture("Sky_Backdrop_Source", settings.environmentTexture,
+                                            Rendering::ResourceState::ShaderResource)
+            : renderer.ImportSkyViewLut(d.Frame, Rendering::SkyViewLut::Camera);
     d.PublishTexture(Names::Res::SkyBackdrop, skySource);
     PatchHeightFogParamsWithSkyHorizonMean(d, viewId, d.ResolveBuffer(Names::Res::HeightFogParams));
 
@@ -1121,18 +1082,18 @@ void SkyRenderNode::DeclareForView(ViewDeclare& d)
     const PipelineBufferBindingRG compensation =
         starsUp ? ResolveViewExposureCompensation(d) : PipelineBufferBindingRG{};
     const bool drawsStars = starsUp && compensation.IsValid();
-    const bool starsUndoCompensation =
-        d.Services.GetEffectivePostProcessSettings(viewId, d.View.worldId).IsAutoExposureActive();
+    // The exposure the tonemap applies: the history while Auto exposure resolves, else the static
+    // exposure. The moon disc's ceiling reads it, and the stars undo the compensation the history took.
+    const PostProcessSettings& viewSettings = d.Services.GetEffectivePostProcessSettings(viewId, d.View.worldId);
+    const bool autoExposureResolves = viewSettings.IsAutoExposureActive();
+    const float staticExposure = viewSettings.Exposure;
     if (!out.IsValid() || !exposure.IsValid())
         return;
 
     // AT DECLARATION: the world arm (later in blueprint order) reads this
     // when deciding Clear-vs-Load for its color attach.
     rs.Views().MarkViewSkyBackdropScheduled(viewId);
-    const RenderGraph::RGTexture trans = d.Frame.ImportExternalTexture(
-        "Sky_Transmittance_LUT", renderer.GetTransmittanceLutTexture(),
-        renderer.IsTransmittanceComputed() ? Rendering::ResourceState::ShaderResource
-                                           : Rendering::ResourceState::Common);
+    const RenderGraph::RGTexture trans = renderer.ImportTransmittanceLut(d.Frame);
 
     // Viewport snapshot at declaration (the old exec's GetTextureSize +
     // fallback chain dies).
@@ -1169,7 +1130,7 @@ void SkyRenderNode::DeclareForView(ViewDeclare& d)
                 p.Read(fog.Params.Graph, RenderGraph::RGBufferRead::Uniform);
         },
         [this, rendererPtr, skyPtr, rsPtr, viewId, viewKey, vpX, vpY, vpW, vpH, exposure,
-         starsUndoCompensation, fog](RenderGraph::RGContext& passCtx)
+         autoExposureResolves, staticExposure, fog](RenderGraph::RGContext& passCtx)
         {
             auto* cl = passCtx.Cmd;
             auto* dev = passCtx.GetDevice();
@@ -1222,7 +1183,8 @@ void SkyRenderNode::DeclareForView(ViewDeclare& d)
                 (tanHalfFovY <= 0.0f && camData->cameraPos.w > 0.5f) ? 1.0f : 0.0f;
             skyUbo.viewportResolution[0] = vw;
             skyUbo.viewportResolution[1] = vh;
-            skyUbo.starsUndoCompensation = starsUndoCompensation ? 1.0f : 0.0f;
+            skyUbo.autoExposureResolves = autoExposureResolves ? 1.0f : 0.0f;
+            skyUbo.staticExposure = staticExposure;
 
             const uint32_t slot = rendererPtr->GetFrameSlot(dev);
             Rendering::BufferHandle bSky = GetOrCreatePerViewSkyUBO(dev, viewKey, slot);

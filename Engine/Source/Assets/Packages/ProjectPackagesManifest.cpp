@@ -1,11 +1,10 @@
 #include "Assets/Packages/ProjectPackagesManifest.h"
 
+#include "FileSystem/FileSystem.h"
 #include "FileSystem/SharedFileRead.h"
+#include "Types/PathUtils.h"
 
 #include "Assets/Packages/PackageManifest.h"
-
-#include <fstream>
-#include <sstream>
 
 #include <nlohmann/json.hpp>
 
@@ -17,14 +16,19 @@ namespace
 
 // Shared parse-mutate-rewrite plumbing for the manifest edit helpers. JSON
 // comments do not survive a rewrite (nlohmann strips them on parse).
+// `outDoc` is null when there is no manifest.
 bool LoadManifestDoc(const std::filesystem::path& manifestFile,
                      nlohmann::json& outDoc,
                      std::string& outError)
 {
+    outDoc = nullptr;
     String text;
-    if (!ReadFileTextShared(manifestFile, text))
+    const OptionalFileRead read = ReadOptionalFileText(manifestFile, text);
+    if (read == OptionalFileRead::Absent)
+        return true;
+    if (read == OptionalFileRead::Unreadable)
     {
-        outError = "Packages/manifest.json (" + manifestFile.generic_string() + "): cannot open file";
+        outError = "Packages/manifest.json (" + PathToUtf8(manifestFile) + "): cannot open file";
         return false;
     }
 
@@ -32,7 +36,7 @@ bool LoadManifestDoc(const std::filesystem::path& manifestFile,
                                    /*ignore_comments=*/true);
     if (outDoc.is_discarded() || !outDoc.is_object())
     {
-        outError = "Packages/manifest.json (" + manifestFile.generic_string() + "): not a JSON object";
+        outError = "Packages/manifest.json (" + PathToUtf8(manifestFile) + "): not a JSON object";
         return false;
     }
     return true;
@@ -42,19 +46,13 @@ bool SaveManifestDoc(const std::filesystem::path& manifestFile,
                      const nlohmann::json& doc,
                      std::string& outError)
 {
-    std::ofstream out(manifestFile, std::ios::binary | std::ios::trunc);
-    if (!out.is_open())
-    {
-        outError = "Packages/manifest.json (" + manifestFile.generic_string() + "): cannot write file";
-        return false;
-    }
-    out << doc.dump(2) << '\n';
-    if (!out.good())
-    {
-        outError = "Packages/manifest.json (" + manifestFile.generic_string() + "): write failed";
-        return false;
-    }
-    return true;
+    // The whole text is made first, and a new file takes the place of the old one, so a write that fails keeps the old
+    // manifest whole.
+    std::string reason;
+    if (FileSystem::ReplaceFileContents(manifestFile, doc.dump(2) + "\n", &reason))
+        return true;
+    outError = "Packages/manifest.json (" + PathToUtf8(manifestFile) + "): cannot write file: " + reason;
+    return false;
 }
 
 } // namespace
@@ -66,14 +64,13 @@ bool TryLoadProjectPackagesManifest(const std::filesystem::path& manifestFile,
     out = ProjectPackagesManifest{};
     outError.clear();
 
-    std::error_code ec;
-    if (!std::filesystem::exists(manifestFile, ec))
-        return true; // no manifest = zero packages, zero noise
-
     String text;
-    if (!ReadFileTextShared(manifestFile, text))
+    const OptionalFileRead read = ReadOptionalFileText(manifestFile, text);
+    if (read == OptionalFileRead::Absent)
+        return true; // no manifest = zero packages, zero noise
+    if (read == OptionalFileRead::Unreadable)
     {
-        outError = "Packages/manifest.json (" + manifestFile.generic_string() + "): cannot open file";
+        outError = "Packages/manifest.json (" + PathToUtf8(manifestFile) + "): cannot open file";
         return false;
     }
 
@@ -82,12 +79,12 @@ bool TryLoadProjectPackagesManifest(const std::filesystem::path& manifestFile,
                               /*ignore_comments=*/true);
     if (doc.is_discarded())
     {
-        outError = "Packages/manifest.json (" + manifestFile.generic_string() + "): not valid JSON";
+        outError = "Packages/manifest.json (" + PathToUtf8(manifestFile) + "): not valid JSON";
         return false;
     }
     if (!doc.is_object())
     {
-        outError = "Packages/manifest.json (" + manifestFile.generic_string() + "): root must be a JSON object";
+        outError = "Packages/manifest.json (" + PathToUtf8(manifestFile) + "): root must be a JSON object";
         return false;
     }
 
@@ -96,7 +93,7 @@ bool TryLoadProjectPackagesManifest(const std::filesystem::path& manifestFile,
         const auto& deps = doc["dependencies"];
         if (!deps.is_object())
         {
-            outError = "Packages/manifest.json (" + manifestFile.generic_string() +
+            outError = "Packages/manifest.json (" + PathToUtf8(manifestFile) +
                        "): field 'dependencies': must be an object of name -> spec";
             return false;
         }
@@ -104,13 +101,13 @@ bool TryLoadProjectPackagesManifest(const std::filesystem::path& manifestFile,
         {
             if (!IsValidPackageName(name))
             {
-                outError = "Packages/manifest.json (" + manifestFile.generic_string() +
+                outError = "Packages/manifest.json (" + PathToUtf8(manifestFile) +
                            "): field 'dependencies': '" + name + "' is not a valid package name";
                 return false;
             }
             if (!specNode.is_string() || specNode.get<std::string>().empty())
             {
-                outError = "Packages/manifest.json (" + manifestFile.generic_string() +
+                outError = "Packages/manifest.json (" + PathToUtf8(manifestFile) +
                            "): field 'dependencies." + name + "': spec must be a non-empty string";
                 return false;
             }
@@ -123,7 +120,7 @@ bool TryLoadProjectPackagesManifest(const std::filesystem::path& manifestFile,
         const auto& disabled = doc["disabled"];
         if (!disabled.is_array())
         {
-            outError = "Packages/manifest.json (" + manifestFile.generic_string() +
+            outError = "Packages/manifest.json (" + PathToUtf8(manifestFile) +
                        "): field 'disabled': must be an array of package names";
             return false;
         }
@@ -131,7 +128,7 @@ bool TryLoadProjectPackagesManifest(const std::filesystem::path& manifestFile,
         {
             if (!item.is_string())
             {
-                outError = "Packages/manifest.json (" + manifestFile.generic_string() +
+                outError = "Packages/manifest.json (" + PathToUtf8(manifestFile) +
                            "): field 'disabled': must be an array of package names";
                 return false;
             }
@@ -149,32 +146,21 @@ bool SetPackageDisabledInProjectManifest(const std::filesystem::path& manifestFi
 {
     outError.clear();
 
-    nlohmann::json doc = nlohmann::json::object();
-    std::error_code ec;
-    const bool manifestExists = std::filesystem::exists(manifestFile, ec);
-    if (ec)
-    {
-        outError = "Packages/manifest.json (" + manifestFile.generic_string() +
-                   "): cannot inspect file";
+    nlohmann::json doc;
+    if (!LoadManifestDoc(manifestFile, doc, outError))
         return false;
-    }
-    if (manifestExists)
-    {
-        if (!LoadManifestDoc(manifestFile, doc, outError))
-            return false;
-    }
-    else if (!disabled)
+    if (doc.is_null())
     {
         // Enabling a package when no opt-out manifest exists is already the
         // desired state; keep the project free of an unnecessary empty file.
-        return true;
-    }
-    else
-    {
+        if (!disabled)
+            return true;
+        doc = nlohmann::json::object();
+        std::error_code ec;
         std::filesystem::create_directories(manifestFile.parent_path(), ec);
         if (ec)
         {
-            outError = "Packages/manifest.json (" + manifestFile.generic_string() +
+            outError = "Packages/manifest.json (" + PathToUtf8(manifestFile) +
                        "): cannot create parent directory";
             return false;
         }
@@ -220,15 +206,13 @@ bool AddPackageToProjectManifest(const std::filesystem::path& manifestFile,
         return false;
     }
 
-    nlohmann::json doc = nlohmann::json::object();
-    std::error_code ec;
-    if (std::filesystem::exists(manifestFile, ec))
+    nlohmann::json doc;
+    if (!LoadManifestDoc(manifestFile, doc, outError))
+        return false;
+    if (doc.is_null())
     {
-        if (!LoadManifestDoc(manifestFile, doc, outError))
-            return false;
-    }
-    else
-    {
+        doc = nlohmann::json::object();
+        std::error_code ec;
         std::filesystem::create_directories(manifestFile.parent_path(), ec);
     }
 

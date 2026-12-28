@@ -6,6 +6,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -209,4 +210,29 @@ TEST_F(AssetSerializationTest, NavGrid_EmptyFileFailsGracefully)
     GUID guid = GUID::Generate();
     NavGridAsset asset(guid, filePath);
     EXPECT_FALSE(asset.Load());
+}
+
+// A save puts a new file in place of the grid's file and never writes into the old one, so a save that fails keeps
+// the old grid whole. A hard link to the old file keeps its bytes.
+TEST_F(AssetSerializationTest, NavGrid_SaveReplacesTheFileAndDoesNotWriteIntoIt)
+{
+    GridSettings settings;
+    settings.Width = 2;
+    settings.Depth = 2;
+    const uint32 cellCount = settings.Width * settings.Depth;
+    const std::vector<float32> costs(cellCount, 1.0f);
+    const std::vector<uint8> blocked(cellCount, 0);
+    const auto filePath = m_TempDir / "replaced.navgrid";
+    WriteString(filePath, "old grid");
+    std::filesystem::create_hard_link(filePath, m_TempDir / "replaced.link");
+
+    std::string reason;
+    ASSERT_TRUE(NavGridAsset::SaveToFile(filePath, settings, costs.data(), blocked.data(), cellCount, reason))
+        << reason;
+
+    std::ifstream link(m_TempDir / "replaced.link", std::ios::binary);
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(link), std::istreambuf_iterator<char>()), "old grid");
+    link.close();
+    NavGridAsset asset(GUID::Generate(), filePath);
+    EXPECT_TRUE(asset.Load());
 }

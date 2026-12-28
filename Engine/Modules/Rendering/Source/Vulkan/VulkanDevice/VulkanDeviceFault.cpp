@@ -142,7 +142,8 @@ std::string FormatDeviceFaultInfo(const VkDeviceFaultInfoEXT& info,
     return out;
 }
 
-std::string QueryAndFormatDeviceFault(PFN_vkGetDeviceFaultInfoEXT getFaultInfo, VkDevice device)
+std::string QueryAndFormatDeviceFault(PFN_vkGetDeviceFaultInfoEXT getFaultInfo, VkDevice device,
+                                      std::vector<DeviceFaultAddressRange>* faultRanges)
 {
     if (getFaultInfo == nullptr || device == VK_NULL_HANDLE)
     {
@@ -197,6 +198,12 @@ std::string QueryAndFormatDeviceFault(PFN_vkGetDeviceFaultInfoEXT getFaultInfo, 
     // The second call reports what it actually wrote; never format past that.
     const uint32_t writtenAddressCount = std::min(counts.addressInfoCount, addressCapacity);
     const uint32_t writtenVendorCount  = std::min(counts.vendorInfoCount, vendorCapacity);
+    if (faultRanges != nullptr)
+    {
+        for (uint32_t i = 0; i < writtenAddressCount; ++i)
+            faultRanges->push_back(ResolveDeviceFaultAddressRange(addressInfos[i].reportedAddress,
+                                                                  addressInfos[i].addressPrecision));
+    }
 
     std::string report = FormatDeviceFaultInfo(info,
                                                addressInfos.empty() ? nullptr : addressInfos.data(),

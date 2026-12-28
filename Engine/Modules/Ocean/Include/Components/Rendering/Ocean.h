@@ -258,7 +258,7 @@ struct OceanSurface
     float32 SubSurfaceBase = 0.0f;
     // @ge-tooltip Forward-scatter lobe intensity toward the sun.
     // @ge-range 0 10
-    float32 SubSurfaceSun = 1.7f;
+    float32 SubSurfaceSun = 0.2f;
     // @ge-tooltip Falloff of the sun-facing subsurface scatter lobe.
     // @ge-range 1 16
     float32 SubSurfaceSunFallOff = 5.0f;
@@ -462,6 +462,29 @@ struct OceanSurface
     float32 GodRayDensity = 32.0f;     // angular frequency of the shafts
     // @ge-tooltip Projects caustics onto submerged scene geometry in the underwater pass.
     bool CausticsOnGeometry = true;
+
+    // The water that the underwater pass and its light shafts draw, when it is not the surface's. The
+    // surface keeps DeepColor and the depth fog in every view. A color times UnderwaterColorIntensity
+    // is the light of the water itself, in the scene's own light scale.
+    // @ge-tooltip Gives the water that is seen through, under the surface, the colors and fog below. Off, it has the surface's.
+    bool UnderwaterColors = false;
+    // @ge-tooltip Color that the water fades to in the distance, seen through the water.
+    ColorLinear UnderwaterDeepColor{0.05f, 0.07f, 0.20f, 1.0f};
+    // @ge-tooltip Color of the light in the water near the surface, seen through the water.
+    ColorLinear UnderwaterShallowColor{0.42f, 0.75f, 0.69f, 1.0f};
+    // @ge-tooltip Multiplies the two underwater colors. The product is the water's own light, in the units of the scene's lights.
+    // @ge-range 0 100000
+    float32 UnderwaterColorIntensity = 1.0f;
+    // @ge-tooltip Per-channel water extinction per meter, seen through the water. Lower values let the eye see farther.
+    ColorLinear UnderwaterFogDensity{0.9f, 0.3f, 0.35f, 1.0f};
+    // @ge-tooltip Meters of clear water around the camera, seen through the water, before the fog starts to build.
+    // @ge-range 0 250
+    float32 UnderwaterFogStartDistance = 0.0f;
+    // The light that comes down from above loses this much on its way to what stands under the sea's rest level, seen
+    // from any camera. It is a rate of its own: water dims light on its way down less than it dims a sight line. Only an
+    // open sea has it: with a confined surface or a bounded underwater volume in the world no light is filtered.
+    // @ge-tooltip Per-channel loss of sunlight and sky light per meter of water above a surface under the sea. 0 (the default) lets all of it through. Red highest gives blue-green depths. No effect while a water body confines the surface or the world has a bounded underwater volume.
+    ColorLinear UnderwaterLightAttenuation{0.0f, 0.0f, 0.0f, 1.0f};
     // Caustics reflected onto geometry above the water; 0 (the default) declares no pass.
     // @ge-tooltip Brightness of the caustics the water reflects onto geometry above it. 0 turns them off (the default).
     // @ge-range 0 4
@@ -552,10 +575,7 @@ struct OceanSurface
     TextureRef NormalTexture;
 };
 
-// Renderer-level configuration for the ocean. Separate from OceanSurface (the
-// per-material look) so a project can dial the LOD/scale budget and the global
-// wind in one place, and pick a quality tier. One per scene, alongside the
-// OceanSurface. All optional — the defaults reproduce the built-in behavior.
+// One renderer per scene controls quality, mesh density and simulation settings.
 struct OceanRenderer
 {
     // Quality tier. Gates which simulations run. The FFT resolution + cascade-array
@@ -673,26 +693,7 @@ struct OceanRenderer
     // @ge-range 1 100000
     float32 RasterDepthCaptureDeepWaterDepth = 60000.0f;
 
-    // --- Global wind (drives the spectrum when authored here) ---
-    // The reference renderer exposes a single global wind that every spectrum
-    // reads. GlobalWindSpeed (m/s) and GlobalWindDirection (degrees, 0 = +X) feed
-    // the FFT spectrum; GlobalWindTurbulence is the directional spread
-    // (0 = waves all along the wind, higher = a more chaotic, spread sea). These
-    // override the OceanWaveSpectrum's own wind when this renderer is present, so
-    // wind lives in one place. Set GlobalWindSpeed to 0 for a flat calm sea.
-    // @ge-tooltip Global wind speed in meters per second for FFT and Gerstner waves.
-    // @ge-range 0 40
-    float32 GlobalWindSpeed = 8.0f;
-    // @ge-tooltip Global wind direction in degrees. 0 points along world +X.
-    // @ge-range -180 180
-    float32 GlobalWindDirection = 30.0f;
-    // @ge-tooltip Directional spread of global wind waves. Higher values make a more chaotic sea.
-    // @ge-range 0 1
-    float32 GlobalWindTurbulence = 0.145f;
-
-    // Optional asset-backed global wave spectrum. When assigned it replaces the
-    // first scene OceanWaveSpectrum component as the FFT base spectrum,
-    // while the GlobalWind* controls above may still override wind if enabled.
+    // The asset replaces the scene's wave profile. Wind Volume supplies the air velocity.
     // @ge-tooltip Optional asset-backed global wave spectrum.
     OceanWaveSpectrumRef SpectrumAsset;
 
@@ -792,6 +793,7 @@ struct OceanWaterBody
     // and the compact local wave packet from that spectrum instead of the scalar
     // LocalWave fields below. When a local FFT stream is available, spectrum bodies
     // can also blend to that stream; otherwise the compact packet remains active.
+    // @ge-tooltip Use this entity's Ocean Wave Spectrum for this body only, with the wind at the center of its bounds.
     bool UseLocalSpectrum = false;
     // Optional asset-backed local spectrum. When assigned it takes precedence over
     // the same-entity OceanWaveSpectrum component, letting multiple bounded bodies
@@ -864,6 +866,7 @@ struct OceanPolygonWaterBody
     // When this entity also has an OceanWaveSpectrum, derive WaveWeight, WaveChop,
     // and the compact local wave packet from that spectrum instead of the scalar
     // LocalWave fields below.
+    // @ge-tooltip Use this entity's Ocean Wave Spectrum for this body only, with the wind at the center of its bounds.
     bool UseLocalSpectrum = false;
     // Optional asset-backed local spectrum. When assigned it takes precedence over
     // the same-entity OceanWaveSpectrum component.
@@ -1125,11 +1128,9 @@ struct OceanUnderwaterVolume
     float32 ExtentZ = 30.0f;
 };
 
-// Suppresses the underwater overlay inside a box, even when the camera is below
-// the global sea plane or inside an OceanUnderwaterVolume. Use for dry interiors,
-// portal volumes, submarines, tunnels, or aquarium glass spaces that should not
-// inherit the ocean fog/tint. Place on an entity; its world position is the box
-// center. Inert when the ocean's Underwater toggle is off.
+// A box of air under water, centered on its entity: a dry room, a tunnel, a submarine. No underwater overlay is drawn in
+// it (with the ocean's Underwater toggle on), and a room in it is lit as at its ceiling (UnderwaterLightAttenuation).
+// The light counts the first four boxes of a world.
 struct OceanUnderwaterExclusionVolume
 {
     // @ge-range 0 500
@@ -1192,8 +1193,8 @@ struct OceanWaterInteraction
     // @ge-range 0.1 50
     float32 Radius = 2.0f;
 
-    // Wake strength: vertical displacement per (meter/second) of horizontal speed.
-    // The injected dent scales with speed, so faster bodies carve deeper wakes.
+    // Wake strength: the pushes of one pass over the footprint add up to this many meters for each meter/second of
+    // horizontal speed, at any frame rate. Faster bodies carve deeper wakes.
     // @ge-range 0 5
     float32 Strength = 0.15f;
 
@@ -1210,8 +1211,8 @@ struct OceanWaterInteraction
     // @ge-range 0 50
     float32 MinVerticalSpeed = 0.5f;
 
-    // Absolute clamp on the auto-generated impulse amplitude, preventing teleports
-    // or one-frame spawn corrections from injecting extreme waves.
+    // Absolute clamp in meters on the push of one pass over the footprint. It keeps a spawn correction from
+    // injecting an extreme wave.
     // @ge-range 0 10
     float32 MaxAmplitude = 2.0f;
 
@@ -1240,26 +1241,15 @@ struct OceanWaterInteraction
     uint32 DebugSubsteps = 1u;
 };
 
-// Wind-driven wave spectrum. Higher wind speed → bigger, longer waves. Drives
-// the FFT spectrum (the reference parity) and small legacy/local wave packets.
+// Wave response to sustained horizontal wind at the water surface.
 struct OceanWaveSpectrum
 {
-    // Sustained wind speed (m/s). 0 is flat calm; typical: 2 (calm) .. 20 (storm).
-    // @ge-range 0 40
-    float32 WindSpeed = 8.0f;
-
-    // Wind heading in degrees (0 = +X, 90 = +Z).
-    // @ge-range -180 180
-    float32 WindDirectionDegrees = 30.0f;
-
-    // --- FFT spectrum (the reference parity) ---
-    // Directional spreading of the FFT spectrum (the reference WindTurbulence). 0 = all
-    // waves travel along the wind, higher = more spread/chaotic sea.
+    // @ge-label FFT Spread
+    // @ge-tooltip At 0, FFT waves favor the direction set by Wind Volume. At 1, they spread evenly in all directions.
     // @ge-range 0 1
     float32 Turbulence = 0.145f;
 
-    // Overall wave energy multiplier (the reference _multiplier). Scales the per-octave
-    // power curve; the dominant knob for calm vs. rough seas.
+    // @ge-tooltip Strength of FFT waves at the current wind speed. Lower it for a sheltered lake.
     // @ge-range 0 10
     float32 Multiplier = 1.0f;
 
@@ -1301,13 +1291,12 @@ struct OceanWaveSpectrum
     bool OctaveDisabled[14] = {false, false, false, false, false, false, false,
                                false, false, false, false, false, false, false};
 
-    // --- Legacy local wave-packet controls ---
-    // Directional spreading for bounded water-body wave packets: 0 = along wind,
-    // 1 = spread.
+    // @ge-label Gerstner Spread
+    // @ge-tooltip At 0, Gerstner waves follow Wind Volume. Raise this value to spread them around the wind direction.
     // @ge-range 0 1
     float32 DirectionalSpread = 0.35f;
 
-    // Overall amplitude scale for generated local wave packets.
+    // @ge-tooltip Height scale for Gerstner waves and local wave packets. Use Multiplier for FFT waves.
     // @ge-range 0 4
     float32 AmplitudeScale = 1.0f;
 
@@ -1406,6 +1395,7 @@ struct OceanDepthCacheSource
     bool BakeOnlyMeshDepthContributors = false;
     bool BakeLoadMissingAssets = true;
     bool BakeIncludeDisabledRenderers = false;
+    // A skinned mesh bakes in its bind pose, at its entity's world transform: where its model places it.
     bool BakeIncludeSkinnedMeshes = false;
     // Include Terrain/TiledTerrain heightfields in the editor scene bake. Mesh
     // triangles and terrain heightfields are composed into one cache; overlaps use

@@ -7,6 +7,7 @@
 #include "PathfindingECS/NavigationSurfaceRuntime.h"
 #include "PathfindingECS/Systems/NavigationSurfaceSystem.h"
 #include "PathfindingECS/Systems/NavigationWorldHooks.h"
+#include "NavigationTestModels.h"
 #include "NavigationTestSurfaces.h"
 #include "Assets/AssetManager.h"
 #include "Assets/FileWatchingService.h"
@@ -496,29 +497,6 @@ protected:
         out << "navgrid probe revision " << revision;
     }
 
-    // Writes an 8 m floor quad of two triangles as an .obj under the asset root and registers it. Nothing
-    // loads it. Returns its GUID, null when the registry refuses the file.
-    GUID RegisterFloorModel() const
-    {
-        const std::filesystem::path floorPath = assetRoot / "NavigationFloor.obj";
-        {
-            std::ofstream out(floorPath, std::ios::binary);
-            out << "v -4 0 -4\nv 4 0 -4\nv 4 0 4\nv -4 0 4\nf 1 3 2\nf 1 4 3\n";
-        }
-        const auto registered = engine->GetAssetManager().GetRegistry().RegisterAssetByPath(floorPath);
-        return registered.IsOk() ? registered.Value() : GUID::Null();
-    }
-
-    // A mesh renderer that shows `model` at the origin.
-    void CreateModelRenderer(const GUID& model)
-    {
-        auto renderer = world->Create();
-        Components::MeshRenderer meshRenderer{};
-        meshRenderer.modelAssetGuid.Set(model);
-        renderer.Set(meshRenderer);
-        renderer.Set(Components::WorldTransform{});
-    }
-
     std::filesystem::path testDir;
     std::filesystem::path originalCwd;
     std::filesystem::path assetRoot;
@@ -590,12 +568,12 @@ TEST_F(NavigationAssetWatchTest, BakeWaitsForAModelStillLoadingAndThenReadsIt)
     world = std::make_unique<ECS::World>();
     RegisterNavigationWorldHooks(*world);
 
-    const GUID model = RegisterFloorModel();
+    const GUID model = Testing::RegisterFloorModel(engine->GetAssetManager());
     ASSERT_FALSE(model.IsNull());
     AssetManager& assets = engine->GetAssetManager();
     ASSERT_FALSE(assets.IsAssetLoaded(model));
 
-    CreateModelRenderer(model);
+    Testing::CreateModelRenderer(*world, model);
     auto entity = world->Create();
     Components::NavigationSurface surface{};
     surface.Mode = Components::NavigationSurfaceMode::Grid;
@@ -632,7 +610,7 @@ TEST_F(NavigationAssetWatchTest, TheSnapshotCopiesAModelsMesh)
 {
     world = std::make_unique<ECS::World>();
     RegisterNavigationWorldHooks(*world);
-    const GUID model = RegisterFloorModel();
+    const GUID model = Testing::RegisterFloorModel(engine->GetAssetManager());
     ASSERT_FALSE(model.IsNull());
     AssetFuture load = engine->GetAssetManager().LoadAssetAsync(model);
     ASSERT_EQ(load.wait_for(std::chrono::seconds(20)), std::future_status::ready);
@@ -642,7 +620,7 @@ TEST_F(NavigationAssetWatchTest, TheSnapshotCopiesAModelsMesh)
     const auto& floor = static_cast<const ModelAsset&>(*asset);
     ASSERT_EQ(floor.GetMeshCount(), 1u);
     ASSERT_FALSE(floor.GetMesh(0).Vertices.empty());
-    CreateModelRenderer(model);
+    Testing::CreateModelRenderer(*world, model);
     world->ProcessCommands();
 
     const NavigationGeometrySources sources = SnapshotNavigationGeometrySources(*world, nullptr);
@@ -662,7 +640,9 @@ TEST_F(NavigationAssetWatchTest, GeneratedMeshIsNoModelTheBakeWaitsFor)
     chunk.Set(Components::WorldTransform{});
     world->ProcessCommands();
 
-    EXPECT_TRUE(FindUnloadedNavigationModels(*world).empty());
+    std::vector<UnloadedNavigationModel> unloaded;
+    FindUnloadedNavigationModels(*world, unloaded);
+    EXPECT_TRUE(unloaded.empty());
 }
 
 // Shutdown-order hazard: the editor destroys the SystemManager (and every

@@ -55,10 +55,14 @@ namespace GameEngine.ManagedBindingTests
             Assert.That(initialQuality.MsaaSamples, Is.EqualTo(4u));
             Assert.That(initialQuality.RenderScaleMode, Is.EqualTo(DynamicResolutionMode.Off));
             Assert.That(initialQuality.LodErrorBudgetPx, Is.EqualTo(10f));
+            Assert.That(initialQuality.ReflectionsLimit, Is.EqualTo(ScreenSpaceReflectionsLimit.High));
+            Assert.That(initialQuality.AmbientOcclusionLimit, Is.EqualTo(AmbientOcclusionLimit.High));
 
             PlayerDisplaySettings initialDisplay = PlayerSettings.GetDisplay();
             Assert.That(initialDisplay.WindowWidth, Is.EqualTo(1280u));
             Assert.That(initialDisplay.WindowHeight, Is.EqualTo(720u));
+            Assert.That(initialDisplay.VerticalSync, Is.True);
+            Assert.That(initialDisplay.FrameRateLimit, Is.EqualTo(0u));
 
             PlayerQualitySettings draft = initialQuality;
             draft.AntiAliasing = AntiAliasingMode.FXAA;
@@ -69,6 +73,8 @@ namespace GameEngine.ManagedBindingTests
             draft.DynamicResolutionTargetFps = 90f;
             draft.DrawWorldAtFullDensity = true;
             draft.LodErrorBudgetPx = 25f;
+            draft.ReflectionsLimit = ScreenSpaceReflectionsLimit.Low;
+            draft.AmbientOcclusionLimit = AmbientOcclusionLimit.Medium;
             PlayerSettings.SetQuality(draft);
 
             PlayerQualitySettings stored = PlayerSettings.GetQuality();
@@ -80,6 +86,8 @@ namespace GameEngine.ManagedBindingTests
             Assert.That(stored.DynamicResolutionTargetFps, Is.EqualTo(90f));
             Assert.That(stored.DrawWorldAtFullDensity, Is.True);
             Assert.That(stored.LodErrorBudgetPx, Is.EqualTo(25f));
+            Assert.That(stored.ReflectionsLimit, Is.EqualTo(ScreenSpaceReflectionsLimit.Low));
+            Assert.That(stored.AmbientOcclusionLimit, Is.EqualTo(AmbientOcclusionLimit.Medium));
 
             Assert.That(GE_TestScene_GetPlayerSettingsAppliedState(
                 out byte appliedAaBefore, out _, out _, out _, out _, out _, out _, out _, out _, out int resizesBefore),
@@ -92,9 +100,13 @@ namespace GameEngine.ManagedBindingTests
             {
                 WindowWidth = 1600u,
                 WindowHeight = 900u,
+                VerticalSync = false,
+                FrameRateLimit = 120u,
             };
             PlayerSettings.SetDisplay(displayDraft);
             PlayerSettings.Apply();
+            Assert.That(PlayerSettings.GetDisplay().VerticalSync, Is.False);
+            Assert.That(PlayerSettings.GetDisplay().FrameRateLimit, Is.EqualTo(120u));
 
             Assert.That(GE_TestScene_GetPlayerSettingsAppliedState(
                 out byte appliedAa,
@@ -199,7 +211,7 @@ namespace GameEngine.ManagedBindingTests
         public void RowsExposeMetadataChoicesAndDraftReadWrite()
         {
             int rowCount = PlayerSettings.GetRows(Span<PlayerSettingRowInfo>.Empty);
-            Assert.That(rowCount, Is.EqualTo(10));
+            Assert.That(rowCount, Is.EqualTo(14));
 
             Span<PlayerSettingRowInfo> shortSpan = stackalloc PlayerSettingRowInfo[2];
             Assert.That(PlayerSettings.GetRows(shortSpan), Is.EqualTo(rowCount),

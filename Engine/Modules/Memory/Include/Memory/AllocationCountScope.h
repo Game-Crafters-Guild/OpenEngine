@@ -12,20 +12,25 @@ enum class CountWindow : std::uint8_t
     ThisThread,
     /// Allocations made on every thread while the scope is open: the window for a path
     /// that forks units onto workers, whose allocations a `ThisThread` window misses.
-    /// It also counts a worker's own first-use allocations (its first task-slab release):
-    /// before the window opens, run a unit on each worker and confirm where it ran, because a
-    /// thread that waits on a fork can run the unit itself.
+    /// It also counts each thread's own first-use allocations, such as a forking thread's
+    /// tagged queue: warm the path before the window opens. A thread that waits on a fork can
+    /// run the unit itself, so a warm-up that must reach a worker confirms where its unit ran.
     Process,
 };
 
-/// Counts global `operator new` calls (every form) from construction until `Count()`.
+/// Counts global `operator new` calls (every form) from construction until `Count()`. On Windows a hooked
+/// image also installs a default `std::pmr` resource that allocates through the hook, so requests of the
+/// default resource count on every platform (`Source/HookedDefaultResource.inl`).
 ///
 /// It sees the allocations of every image that carries the allocation hook: every test
 /// executable in every configuration, and `Engine`, `Editor`, `Player`,
 /// `GameEngine.Native`, `EditorSDK` and native user modules where
-/// `GE_DEBUG_INSTRUMENTATION` is 1 (Debug, DebugFast). A Release production image
-/// carries no hook, so its own allocations are not counted. Allocations that bypass
-/// `operator new` (`std::malloc`, `std::aligned_alloc`) are never counted.
+/// `GE_DEBUG_INSTRUMENTATION` is 1 (Debug, DebugFast).
+/// On macOS, where global `operator new` coalesces process-wide, a request counts when its caller (past
+/// `libc++` and `libc++abi`) is a hooked image or `Engine`, so GPU drivers and MoltenVK are not counted.
+/// A Release production image carries no hook and its own allocations are not counted, except `Engine`
+/// on macOS. Allocations that bypass `operator new` (`std::malloc`, `std::aligned_alloc`, and an explicit
+/// `std::pmr::new_delete_resource()` on Windows) are never counted.
 ///
 /// Counts are a measurement for tests and labs, never timing. Overlapping scopes each
 /// read their own delta.

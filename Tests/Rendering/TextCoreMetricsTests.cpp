@@ -1,7 +1,10 @@
 #include "Platform/Shell.h"
+#include "Rendering/Common/Utils.h"
 #include "Rendering/Text/FTUtils.h"
+#include <cstdint>
 #include <filesystem>
 #include <string>
+#include <vector>
 #include <gtest/gtest.h>
 using GameEngine::Rendering::Text::FreeTypeLib;
 using GameEngine::Rendering::Text::FreeTypeFace;
@@ -39,7 +42,8 @@ TEST(TextCoreMetrics, WidthIncreasesWithMoreCharacters)
     ASSERT_TRUE(std::filesystem::exists(font)) << font << " is not staged";
 
     FreeTypeLib lib; ASSERT_TRUE(lib.Init());
-    FreeTypeFace face; ASSERT_TRUE(face.NewFace(lib.Lib(), font.c_str()));
+    const std::vector<uint8_t> bytes = GameEngine::Rendering::Utils::ReadFile(font);
+    FreeTypeFace face; ASSERT_TRUE(face.NewMemoryFace(lib.Lib(), bytes.data(), bytes.size()));
     face.SetPixelSizes(32);
 
     const float shortWidth = MeasureAdvanceWidth(face.Face(), "Hi");
@@ -57,7 +61,8 @@ TEST(TextCoreMetrics, HeightRoughlyEqualsFontSize)
     ASSERT_TRUE(std::filesystem::exists(font)) << font << " is not staged";
 
     FreeTypeLib lib; ASSERT_TRUE(lib.Init());
-    FreeTypeFace face; ASSERT_TRUE(face.NewFace(lib.Lib(), font.c_str()));
+    const std::vector<uint8_t> bytes = GameEngine::Rendering::Utils::ReadFile(font);
+    FreeTypeFace face; ASSERT_TRUE(face.NewMemoryFace(lib.Lib(), bytes.data(), bytes.size()));
     face.SetPixelSizes(48);
     float lineHeight = 0.0f;
     if (face.Face()->size)

@@ -99,6 +99,21 @@
 	background-color: var(--ui_color_badge_neutral);
 }
 
+.foldout-badge.foldout-badge-info {
+	color: var(--ui_color_badge_info_text);
+	background-color: var(--ui_color_badge_info);
+}
+
+.foldout-badge.foldout-badge-success {
+	color: var(--ui_color_badge_success_text);
+	background-color: var(--ui_color_badge_success);
+}
+
+.foldout-badge.foldout-badge-warning {
+	color: var(--ui_color_badge_warning_text);
+	background-color: var(--ui_color_warning_badge);
+}
+
 .foldout-content {
 	display: flex;
 	flex-direction: column;

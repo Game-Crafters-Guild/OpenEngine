@@ -30,12 +30,12 @@ What it does, in order:
   2. Overlays the engine shader sources the material pipeline composes against,
      and the bundled UI fallback font (the browser sandbox exposes no system
      fonts).
-  3. Cooks the built-in .shaderpkg set to WGSL under the compat profile
+  3. Cooks the engine's built-in shader programs to WGSL under the compat profile
      (Tools/Web/builtin_shader_cook.py).
   4. Cooks the project's material variant set with MaterialVariantCook --web,
      into the shader cache the runtime probes. --verify is always on: a variant
      that only resolves with a compiler present is not a variant this runtime
-     can draw.
+     can draw. Every package then keeps SPIR-V only for a stage without WGSL.
   5. Packs the staged tree into content.gepak + shaders.gepak (the content
      archive, written and checked by ContentArchiveTool from the folder of
      --material-cook), emits player-manifest.json, and copies the player
@@ -43,6 +43,9 @@ What it does, in order:
 
 The dist is the unit of deployment; the staging tree is an implementation
 detail and is written under --out/.staging so a failed export is inspectable.
+--out must not exist or be empty: the script deletes nothing that it did not
+write. The editor's Web export passes its own staging folder beside the build
+folder, then checks the build folder and replaces it with the dist.
 
 === player-manifest.json, schema version 1 ==============================
 
@@ -209,7 +212,8 @@ def CopyEngineRuntimeAssets(engineShaders: Path, font: Path, staging: Path) -> N
 
 
 def CookMaterialVariants(materialCook: Path, project: Path, engineShaders: Path,
-                         shaderCook: Path, staging: Path) -> None:
+                         shaderCook: Path, staging: Path,
+                         importedMaterials: Path | None = None) -> None:
     command = [str(materialCook),
                "--project", str(project.resolve()),
                "--engine-shaders", str(engineShaders.resolve()),
@@ -218,6 +222,8 @@ def CookMaterialVariants(materialCook: Path, project: Path, engineShaders: Path,
                "--verify"]
     for root in kPackageShaderRoots:
         command.extend(["--package-shaders", str(root.resolve())])
+    if importedMaterials is not None:
+        command.extend(["--imported-materials", str(importedMaterials.resolve())])
     print(f"export: {' '.join(command)}")
     result = subprocess.run(command, capture_output=True, text=True)
     if result.returncode != 0:
@@ -236,7 +242,7 @@ def SplitStagedFiles(staging: Path) -> tuple[list[str], list[str]]:
     content: list[str] = []
     shaders: list[str] = []
     for path in StagedRelativePaths(staging):
-        isShader = path.startswith(f"{kShaderAssetDir}/") or path.startswith(f"{kWorkspaceDir}/")
+        isShader = path.startswith((f"{kShaderAssetDir}/", f"{kVariantCacheDir}/"))
         (shaders if isShader else content).append(path)
     return content, shaders
 
@@ -270,27 +276,31 @@ def CopyTemplate(template: Path, outDir: Path) -> None:
 
 def Export(args: argparse.Namespace) -> None:
     outDir: Path = args.out
+    if outDir.exists() and (not outDir.is_dir() or any(outDir.iterdir())):
+        raise ExportError(f"the output folder {outDir} is not empty. The export writes into a new or empty "
+                          f"folder and deletes nothing: give --out a folder that does not exist or is empty.")
     staging = outDir / ".staging"
     archiveTool = content_archive.FindToolBeside(args.material_cook)
-    if outDir.exists():
-        shutil.rmtree(outDir)
     staging.mkdir(parents=True)
 
     CopyProjectContent(args.project, args.content_list, staging, args.game_config)
     CopyEngineRuntimeAssets(args.engine_shaders, args.font, staging)
 
-    print("export: cooking built-in shader packages to WGSL")
-    failures = builtin_shader_cook.CookBuiltinPackages(
+    print("export: cooking the built-in shader programs to WGSL")
+    failures = builtin_shader_cook.CookRuntimePrograms(
         args.shaderpkg_dir, args.engine_shaders, staging / kShaderAssetDir)
-    for packageName, error in failures:
-        print(f"  FAILED {packageName}: {error.splitlines()[0] if error else ''}", file=sys.stderr)
+    for name, error in failures:
+        print(f"  FAILED {name}: {error.splitlines()[0] if error else ''}", file=sys.stderr)
     if failures:
-        raise ExportError(f"{len(failures)} built-in shader package(s) failed to cook")
+        raise ExportError(f"{len(failures)} built-in shader program(s) failed to cook")
 
     CookMaterialVariants(args.material_cook, args.project, args.engine_shaders,
-                         args.shadercook, staging)
+                         args.shadercook, staging, args.imported_materials)
     if not (staging / kVariantCacheDir).is_dir():
         raise ExportError("material variant cook produced no shader cache")
+    # A browser reads only the WGSL of a package.
+    builtin_shader_cook.StripShaderPkgSpirv(builtin_shader_cook.FindShaderReflect(args.shaderpkg_dir),
+                                            sorted(staging.rglob("*.shaderpkg")))
 
     contentFiles, shaderFiles = SplitStagedFiles(staging)
     manifestPacks = [
@@ -329,7 +339,8 @@ def main() -> int:
     parser.add_argument("--content-list", type=Path, required=True,
                         help="JSON list of the files to ship, written by the engine's web export "
                              "(StageWebExportContent)")
-    parser.add_argument("--out", type=Path, required=True, help="dist directory to create")
+    parser.add_argument("--out", type=Path, required=True,
+                        help="dist directory to create; it must not exist or be empty")
     parser.add_argument("--template", type=Path, required=True,
                         help="directory holding the built WebPlayer.{html,js,wasm} and "
                              "THIRD_PARTY_NOTICES.md (the WebPlayer target's bin directory)")
@@ -338,6 +349,9 @@ def main() -> int:
     parser.add_argument("--material-cook", type=Path, required=True,
                         help="path to the built MaterialVariantCook; its folder also holds the "
                              "ContentArchiveTool that writes the packs")
+    parser.add_argument("--imported-materials", type=Path,
+                        help="folder of the shipped imported materials' sets that the cook "
+                             "makes programs for; the editor writes it")
     parser.add_argument("--game-config", type=Path,
                         help="game.config to ship instead of the project's own; the editor "
                              "supplies one derived from its build settings")

@@ -1,199 +1,50 @@
 #version 460
 
-// Terrain shadow bake: one terrain's sun-space clearance map and ground map (terrain_shadow.glsl).
-// One workgroup per line of up to 4096 samples (256 threads, runs of 16), scanned from the sun's side.
-// Heights are the drawn surface: the height texture, or with GE_TERRAIN_SHADOW_PAGED the height pages.
+// Terrain shadow bake, second step: one terrain's sun-space clearance map and ground map (terrain_shadow.glsl).
+// One workgroup per tile of 64 samples by 4 lines, one sample a thread, from the carries of terrain_shadow_scan.comp.
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0, std140) uniform TerrainShadowBakeParams
-{
-    // The grid in the terrain's local frame (its corner at the origin): GE_TerrainShadowGrid.
-    vec4 uCenterTerrain;  // x, y = grid centre X, Z; z, w = terrain extent X, Z
-    vec4 uSunTexel;       // x, y = sun horizontal direction X, Z; z = tan(elevation); w = texel (m)
-    vec4 uRange;          // x = u of sample 0, y = v of line 0, z = samples per line, w = lines
-    vec4 uBake;           // x = first line this dispatch bakes; y = metres per normalized height;
-                          // z = tan of the sun disc's lower edge's elevation
-    vec4 uCasters;        // x, y = the extent X, Z that casts (the authored size, inside the lattice)
-};
+#include "Includes/terrain_shadow_bake_steps.glsl"
 
-// The height source: the height texture, or with GE_TERRAIN_SHADOW_PAGED the height page cache.
-layout(set = 0, binding = 1) uniform sampler2D uHeight;
 layout(set = 0, binding = 2, rg16f) uniform writeonly image2D uClearance;
 // The ground of each sample, in metres above the base: every receiver measures from it.
 layout(set = 0, binding = 3, r32f) uniform writeonly image2D uGround;
 
-float gHeightScale = 1.0;
-vec2 gTerrainSize = vec2(1.0);
-
-vec2 GE_TerrainShadowReadClearance(vec2 gridCoord)
+layout(std430, set = 0, binding = 5) readonly buffer TerrainShadowCarries
 {
-    return vec2(0.0); // the bake writes the map; it never reads it
-}
-
-float GE_TerrainShadowReadMapGround(vec2 gridCoord)
-{
-    return 0.0; // the bake writes the stored ground; it never reads it
-}
-
-#ifdef GE_TERRAIN_SHADOW_PAGED
-#include "CBT/cbt_page.glsl"
-
-// This frame's slot of the terrain's page-table ring, the one the CBT draw binds: the field's header,
-// one CBTPageLevel per level, one arrival fade per cache slot, then the height table's words.
-layout(std430, set = 0, binding = 4) readonly buffer TerrainShadowPageSlot
-{
-    uint uPageSlotWords[];
+    vec4 uCarries[];
 };
-
-// cbt_page.glsl's taps over the slot, as the CBT draw defines them over its ring slot (cbt_layout.glsl).
-uint CBT_PageTableWord(uint index)
-{
-    return uPageSlotWords[CBT_PAGE_FADE_OFFSET + uPageSlotWords[4u] + index];
-}
-
-float CBT_PageSlotFade(uint slot)
-{
-    return uintBitsToFloat(uPageSlotWords[CBT_PAGE_FADE_OFFSET + slot]);
-}
-
-// The draw's update counts the walks that find no page; the bake reads the same table.
-void CBT_PageUnresolved()
-{
-}
-
-CBTPageLevel CBT_PageLevelShape(uint level)
-{
-    uint at = CBT_PAGE_HEADER_WORDS + 4u * level;
-    CBTPageLevel shape;
-    shape.FirstEntry = uPageSlotWords[at];
-    shape.PagesX = uPageSlotWords[at + 1u];
-    shape.PagesZ = uPageSlotWords[at + 2u];
-    shape.Pad = 0u;
-    return shape;
-}
-
-float CBT_PageCacheBilinear(float texelX, float texelZ)
-{
-    return textureLod(uHeight, CBT_PageCacheUV(texelX, texelZ, vec2(textureSize(uHeight, 0))), 0.0).r;
-}
-
-CBTPageField PageFieldOfSlot()
-{
-    CBTPageField field;
-    field.Level0SamplesX = uPageSlotWords[0];
-    field.Level0SamplesZ = uPageSlotWords[1];
-    field.LevelCount = uPageSlotWords[2];
-    field.SlotsPerRow = uPageSlotWords[3];
-    field.FloorLevel = uPageSlotWords[5];
-    field.TierCount = uPageSlotWords[6];
-    field.DirectoryOffset = uPageSlotWords[7];
-    field.Pad = 0u;
-    return field;
-}
-
-CBTPageField gPageField;
-
-// The terrain's height at (x, z) in its local frame, clamped to its edge: CBT_SampleHeight's paged
-// resolve at level 0 (the finest resident page, else its first resident ancestor) without the base.
-float GE_TerrainShadowReadGround(float x, float z)
-{
-    vec2 terrainUV = clamp(vec2(x, z) / gTerrainSize, 0.0, 1.0);
-    return CBT_PageSample(terrainUV.x, terrainUV.y, 0.0, gPageField) * gHeightScale;
-}
-#else
-// The terrain's height at (x, z) in its local frame, clamped to its edge: CBT_SampleHeight's
-// lattice sample (cbt_atlas.glsl CBT_LatticeTextureUV) without the base height.
-float GE_TerrainShadowReadGround(float x, float z)
-{
-    vec2 dim = vec2(textureSize(uHeight, 0));
-    vec2 terrainUV = clamp(vec2(x, z) / gTerrainSize, 0.0, 1.0);
-    return textureLod(uHeight, (terrainUV * (dim - 1.0) + 0.5) / dim, 0.0).r * gHeightScale;
-}
-#endif
-
-#define GE_TERRAIN_SHADOW_READS_TERRAIN 1
-#include "Includes/terrain_shadow.glsl"
-
-const uint kRunLength = 16u;
-const uint kRuns = 256u;
-
-shared vec4 sRunTop[kRuns];
-
-GE_TerrainShadowGrid BakeGrid()
-{
-    GE_TerrainShadowGrid g;
-    g.CenterX = uCenterTerrain.x;
-    g.CenterZ = uCenterTerrain.y;
-    g.TerrainX = 0.0;
-    g.TerrainZ = 0.0;
-    // The caster test's extent: a tiled terrain casts inside its authored size, not its whole lattice.
-    g.TerrainSizeX = uCasters.x;
-    g.TerrainSizeZ = uCasters.y;
-    g.SunX = uSunTexel.x;
-    g.SunZ = uSunTexel.y;
-    g.TanElevation = uSunTexel.z;
-    g.Texel = uSunTexel.w;
-    g.UMin = uRange.x;
-    g.VMin = uRange.y;
-    g.SamplesU = uRange.z;
-    g.SamplesV = uRange.w;
-    return g;
-}
 
 void main()
 {
-    gHeightScale = uBake.y;
-    gTerrainSize = uCenterTerrain.zw;
-#ifdef GE_TERRAIN_SHADOW_PAGED
-    gPageField = PageFieldOfSlot();
-#endif
-    GE_TerrainShadowGrid g = BakeGrid();
-    uint lineIndex = gl_WorkGroupID.x + uint(uBake.x);
-    float line = float(lineIndex);
-    uint run = gl_LocalInvocationID.x;
-    uint first = run * kRunLength;
-
-    // 1. The run's highest caster seen from its first sample.
+    GE_TerrainShadowGrid g = BeginBake();
     float tanLower = uBake.z;
-    vec4 runTop = GE_TerrainShadowCasterCarry(kGE_TerrainShadowNoCaster);
-    for (uint i = 0u; i < kRunLength; ++i)
-    {
-        float caster = GE_TerrainShadowCasterAndGround(g, float(first + i), line).x;
-        runTop = GE_TerrainShadowHigherCarry(
-            runTop, GE_TerrainShadowCarryDownwind(g, GE_TerrainShadowCasterCarry(caster), float(i), tanLower));
-    }
-    sRunTop[run] = runTop;
-    barrier();
+    uint stored = GE_TerrainShadowStoredSample(gl_LocalInvocationID.x, kTileSamples);
+    uint i = stored % kTileSamples;
+    uint tile = gl_WorkGroupID.x;
+    uint k = tile * kTileSamples + i;
+    // Rows of tiles count from the map's first line: the first row holds the dispatch's first line.
+    uint tileRow = uint(uBake.x) / kGE_TerrainShadowBlockLines + gl_WorkGroupID.y;
+    uint line = tileRow * kGE_TerrainShadowBlockLines + stored / kTileSamples;
 
-    // 2. Suffix scan: after it, sRunTop[r] is the highest caster at or upwind of run r, seen from
-    //    run r's first sample.
-    for (uint offset = 1u; offset < kRuns; offset <<= 1u)
-    {
-        vec4 merged = sRunTop[run];
-        if (run + offset < kRuns)
-            merged = GE_TerrainShadowHigherCarry(
-                merged, GE_TerrainShadowCarryDownwind(g, sRunTop[run + offset], float(offset * kRunLength), tanLower));
-        barrier();
-        sRunTop[run] = merged;
-        barrier();
-    }
-
-    // 3. Walk the run downwind from the carry of everything upwind of it.
-    vec4 carry = run + 1u < kRuns ? sRunTop[run + 1u] : GE_TerrainShadowCasterCarry(kGE_TerrainShadowNoCaster);
-    if (lineIndex >= uint(g.SamplesV))
+    // The dispatch's lines alone have carries; a sample past the line's end is not stored.
+    bool stores = float(k) <= g.SamplesU - 1.0 && line >= uint(uBake.x) && line < min(uint(uBake.w), uint(g.SamplesV));
+    vec2 cg = stores ? GE_TerrainShadowCasterAndGround(g, float(k), float(line), true)
+                     : vec2(kGE_TerrainShadowNoCaster, 0.0);
+    SuffixCarry(g, stored - i, i, kTileSamples, 1u, GE_TerrainShadowCasterCarry(cg.x));
+    if (!stores)
         return;
-    for (int i = int(kRunLength) - 1; i >= 0; --i)
-    {
-        uint k = first + uint(i);
-        vec2 cg = GE_TerrainShadowCasterAndGround(g, float(k), line);
-        vec4 seen = GE_TerrainShadowCarryDownwind(g, carry, 1.0, tanLower);
-        if (float(k) <= g.SamplesU - 1.0)
-        {
-            ivec2 texel = ivec2(int(k), int(lineIndex));
-            imageStore(uClearance, texel, vec4(GE_TerrainShadowSampleValue(g, seen, cg.y, tanLower), 0.0, 0.0));
-            imageStore(uGround, texel, vec4(cg.y, 0.0, 0.0, 0.0));
-        }
-        carry = GE_TerrainShadowHigherCarry(GE_TerrainShadowCasterCarry(cg.x), seen);
-    }
+
+    // The casters upwind of the sample: those of the next tiles, then those of its own, which are nearer and win a tie.
+    vec4 beyond = GE_TerrainShadowCasterCarry(kGE_TerrainShadowNoCaster);
+    if (tile + 1u < kTilesPerLine)
+        beyond = uCarries[CarrySlot(line, tile + 1u)];
+    vec4 seen = GE_TerrainShadowCarryDownwind(g, beyond, float(kTileSamples - i), tanLower);
+    if (i + 1u < kTileSamples)
+        seen = GE_TerrainShadowHigherCarry(GE_TerrainShadowCarryDownwind(g, sCarry[stored], 1.0, tanLower), seen);
+
+    ivec2 texel = ivec2(int(k), int(line));
+    imageStore(uClearance, texel, vec4(GE_TerrainShadowSampleValue(g, seen, cg.y, tanLower), 0.0, 0.0));
+    imageStore(uGround, texel, vec4(cg.y, 0.0, 0.0, 0.0));
 }

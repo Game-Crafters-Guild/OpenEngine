@@ -6,7 +6,7 @@
 // clock: movie capture pins a fixed recording delta, and backpressure can stall
 // rendering past one frame, both of which make wall time jump between adjacent
 // recorded frames. Time::GetCumulativeSeconds() also caps each frame's advance
-// (kMaxAnimationDeltaSeconds), so a multi-second hitch bleeds across the
+// (SimulationClock::kMaxFrameDeltaSeconds), so a multi-second hitch bleeds across the
 // recovery frames instead of snapping animation phase forward in one step.
 //
 // A wall clock defeats all of that, and carries a second failure the cap cannot
@@ -26,6 +26,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -185,4 +186,20 @@ TEST(ShaderAnimationClockContract, NoRendererSourceReadsTheWallClock)
            "\nA wall clock breaks capture determinism, escapes the per-frame hitch cap, and"
            "\nloses fp32 resolution as machine uptime grows. To time a DURATION for profiling,"
            "\nuse the millisecond/microsecond helpers instead — those are not banned here.";
+}
+
+// The LOD crossfade, the sky light's share and its bake height follow the camera, which can move in a paused world. On
+// the animation clock each of them would stop halfway at a pause.
+TEST(ShaderAnimationClockContract, TheChangesThatFollowTheCameraReadTheRealClock)
+{
+    const std::vector<ScannedFile> files = ScanRendererSources();
+    for (const char* path : {"Engine/Source/Engine/Rendering/RenderServicesGpuDriven.cpp",
+                             "Engine/Source/Engine/Rendering/Pipeline/Nodes/WorldRenderNode.cpp",
+                             "Engine/Source/Engine/Rendering/Pipeline/Nodes/SkyRenderNode.cpp"})
+    {
+        const auto file = std::ranges::find(files, path, &ScannedFile::RelativePath);
+        ASSERT_NE(file, files.end()) << path;
+        EXPECT_NE(file->Source.find("Time::GetCumulativeRealSeconds()"), std::string::npos) << path;
+        EXPECT_EQ(file->Source.find("Time::GetCumulativeSeconds()"), std::string::npos) << path;
+    }
 }

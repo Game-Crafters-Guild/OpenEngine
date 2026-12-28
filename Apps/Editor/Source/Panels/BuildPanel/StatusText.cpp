@@ -2,6 +2,7 @@
 
 #include "Assets/AssetRegistry.h"
 #include "Engine/Build/BuildPipeline.h"
+#include "Engine/Build/GameConfig.h"
 #include "Projects/ProjectStartupScene.h"
 #include "Types/StringUtils.h"
 

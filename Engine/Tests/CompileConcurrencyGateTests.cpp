@@ -1,10 +1,12 @@
 // CompileConcurrencyGate: at most `cap` tasks run at once, every submitted task drains (Normal
-// before Background), no work runs inline on the submitter, a throwing dispatch leaks or strands
-// nothing, and Close destroys the queued work unrun.
+// before Background, a waiting shader compile before a waiting pipeline build up to a bound), no
+// work runs inline on the submitter, a throwing dispatch leaks or strands nothing, Close destroys
+// the queued work unrun, and a warm burst allocates nothing in the gate.
 
 #include "Engine/Rendering/CompileConcurrencyGate.h"
 
 #include "JobSystem/TaskTypes.h"
+#include "Memory/AllocationCountScope.h"
 
 #include <gtest/gtest.h>
 
@@ -24,6 +26,7 @@
 #include <vector>
 
 using GameEngine::Engine::Renderer::CompileConcurrencyGate;
+using GameEngine::Engine::Renderer::CompileGateWork;
 using GameEngine::Engine::Renderer::ComputeShaderCompileConcurrencyCap;
 using JobSystem::JobPriority;
 
@@ -144,6 +147,48 @@ class ManualExecutor
 };
 
 constexpr auto kDrainTimeout = std::chrono::seconds(60);
+
+// A task's kind and submit index, logged when the task runs. With ManualExecutor the run order is
+// the admission order.
+struct RunRecord
+{
+    CompileGateWork Kind;
+    int Index;
+};
+
+// Submits a Normal task of `kind` that logs {kind, index} when it runs.
+void SubmitLogged(CompileConcurrencyGate& gate, std::vector<RunRecord>& log, CompileGateWork kind, int index)
+{
+    gate.Submit([&log, kind, index]() { log.push_back({kind, index}); }, JobPriority::Normal, kind);
+}
+
+// The 1-based admission slots of the logged tasks of `kind`, in order.
+std::vector<size_t> SlotsOf(const std::vector<RunRecord>& log, CompileGateWork kind)
+{
+    std::vector<size_t> slots;
+    for (size_t position = 0; position < log.size(); ++position)
+        if (log[position].Kind == kind)
+            slots.push_back(position + 1);
+    return slots;
+}
+
+// Submits every task of `tasks`: every third on the Background lane, every second as a pipeline build.
+void SubmitMixedBurst(CompileConcurrencyGate& gate, std::vector<std::function<void()>>& tasks)
+{
+    for (size_t i = 0; i < tasks.size(); ++i)
+        gate.Submit(std::move(tasks[i]), i % 3 == 0 ? JobPriority::Background : JobPriority::Normal,
+                    i % 2 == 0 ? CompileGateWork::PipelineBuild : CompileGateWork::ShaderCompile);
+}
+
+// The submit indices of the logged tasks of `kind`, in run order.
+std::vector<int> IndicesOf(const std::vector<RunRecord>& log, CompileGateWork kind)
+{
+    std::vector<int> indices;
+    for (const RunRecord& record : log)
+        if (record.Kind == kind)
+            indices.push_back(record.Index);
+    return indices;
+}
 } // namespace
 
 TEST(CompileConcurrencyGate, DispatchIsNeverInline)
@@ -161,7 +206,7 @@ TEST(CompileConcurrencyGate, DispatchIsNeverInline)
             if (std::this_thread::get_id() == submittingThread)
                 ranInline.store(true);
         },
-        JobPriority::Normal);
+        JobPriority::Normal, CompileGateWork::ShaderCompile);
 
     ASSERT_TRUE(executor.WaitForCompleted(1, kDrainTimeout));
     EXPECT_FALSE(ranInline.load()) << "work must never run on the submitting thread";
@@ -181,7 +226,7 @@ TEST(CompileConcurrencyGate, ThrowingPumpDropsJobWithoutLeakOrStrand)
     std::atomic<int> ran{0};
     for (int i = 0; i < 3; ++i)
         gate.Submit([&ran, guard = MakeDestroyGuard(destroyed)]() { ran.fetch_add(1); },
-                    JobPriority::Normal);
+                    JobPriority::Normal, CompileGateWork::ShaderCompile);
 
     executor.RunAll();
 
@@ -211,7 +256,7 @@ TEST(CompileConcurrencyGate, AdmitFailurePumpsConcurrentlyStrandedJob)
                 Fired = true;
                 // Land a second submit in the unlock->throw window: cap is full,
                 // so it goes to a pending lane, then this admit dispatch throws.
-                Gate->Submit(std::move(ExtraJob), JobPriority::Normal);
+                Gate->Submit(std::move(ExtraJob), JobPriority::Normal, CompileGateWork::ShaderCompile);
                 throw std::runtime_error("dispatch failed mid-window");
             }
             Queue.push_back(std::move(work));
@@ -239,7 +284,7 @@ TEST(CompileConcurrencyGate, AdmitFailurePumpsConcurrentlyStrandedJob)
     try
     {
         gate.Submit([&ran, guard = MakeDestroyGuard(destroyed)]() { ran.fetch_add(1); },
-                    JobPriority::Normal);
+                    JobPriority::Normal, CompileGateWork::ShaderCompile);
     }
     catch (const std::exception&)
     {
@@ -275,7 +320,7 @@ TEST(CompileConcurrencyGate, DestroyWithPendingDoesNotCrash)
                 { executor.Dispatch(std::move(work), priority); });
 
             for (int i = 0; i < 10; ++i)
-                gate.Submit([guard = MakeDestroyGuard(destroyed)]() {}, JobPriority::Normal);
+                gate.Submit([guard = MakeDestroyGuard(destroyed)]() {}, JobPriority::Normal, CompileGateWork::ShaderCompile);
 
             EXPECT_EQ(gate.Running(), 2u);
             EXPECT_EQ(gate.PendingCount(), 8u);
@@ -297,7 +342,7 @@ TEST(CompileConcurrencyGate, CloseCancelsQueuedTasksUnrun)
     std::atomic<int> ran{0};
     for (int i = 0; i < 10; ++i)
         gate.Submit([&ran, guard = MakeDestroyGuard(destroyed)]() { ran.fetch_add(1); },
-                    i % 2 == 0 ? JobPriority::Normal : JobPriority::Background);
+                    i % 2 == 0 ? JobPriority::Normal : JobPriority::Background, CompileGateWork::ShaderCompile);
 
     EXPECT_EQ(gate.Close(), 8u);
     EXPECT_EQ(destroyed.load(), 8) << "every queued closure is destroyed by Close";
@@ -316,7 +361,7 @@ TEST(CompileConcurrencyGate, SubmitAfterCloseDestroysWorkUnrun)
 
     std::atomic<int> destroyed{0};
     std::atomic<int> ran{0};
-    gate.Submit([&ran, guard = MakeDestroyGuard(destroyed)]() { ran.fetch_add(1); }, JobPriority::Background);
+    gate.Submit([&ran, guard = MakeDestroyGuard(destroyed)]() { ran.fetch_add(1); }, JobPriority::Background, CompileGateWork::ShaderCompile);
     executor.RunAll();
 
     EXPECT_EQ(destroyed.load(), 1) << "the refused closure is destroyed once";
@@ -335,7 +380,7 @@ TEST(CompileConcurrencyGate, RunningTasksFinishOnceAfterClose)
     std::atomic<int> destroyed{0};
     std::atomic<int> ran{0};
     for (int i = 0; i < 10; ++i)
-        gate.Submit([&ran, guard = MakeDestroyGuard(destroyed)]() { ran.fetch_add(1); }, JobPriority::Normal);
+        gate.Submit([&ran, guard = MakeDestroyGuard(destroyed)]() { ran.fetch_add(1); }, JobPriority::Normal, CompileGateWork::ShaderCompile);
 
     gate.Close();
     executor.RunAll();
@@ -359,10 +404,10 @@ TEST(CompileConcurrencyGate, NormalLaneDrainsBeforeBackground)
                                 });
 
     std::vector<std::string> order;
-    gate.Submit([&order]() { order.push_back("A_normal"); }, JobPriority::Normal);         // admitted
-    gate.Submit([&order]() { order.push_back("X_background"); }, JobPriority::Background); // pending
-    gate.Submit([&order]() { order.push_back("B_normal"); }, JobPriority::Normal);         // pending
-    gate.Submit([&order]() { order.push_back("C_normal"); }, JobPriority::Normal);         // pending
+    gate.Submit([&order]() { order.push_back("A_normal"); }, JobPriority::Normal, CompileGateWork::ShaderCompile);         // admitted
+    gate.Submit([&order]() { order.push_back("X_background"); }, JobPriority::Background, CompileGateWork::ShaderCompile); // pending
+    gate.Submit([&order]() { order.push_back("B_normal"); }, JobPriority::Normal, CompileGateWork::ShaderCompile);         // pending
+    gate.Submit([&order]() { order.push_back("C_normal"); }, JobPriority::Normal, CompileGateWork::ShaderCompile);         // pending
 
     executor.RunAll();
 
@@ -392,9 +437,9 @@ TEST(CompileConcurrencyGate, AwaitedWorkIsAdmittedAtOnce)
                                 });
 
     std::vector<std::string> order;
-    gate.Submit([&order]() { order.push_back("A_normal"); }, JobPriority::Normal);         // admitted
-    gate.Submit([&order]() { order.push_back("X_background"); }, JobPriority::Background); // pending
-    gate.Submit([&order]() { order.push_back("W_awaited"); }, JobPriority::Awaited);       // dispatched
+    gate.Submit([&order]() { order.push_back("A_normal"); }, JobPriority::Normal, CompileGateWork::ShaderCompile);         // admitted
+    gate.Submit([&order]() { order.push_back("X_background"); }, JobPriority::Background, CompileGateWork::ShaderCompile); // pending
+    gate.Submit([&order]() { order.push_back("W_awaited"); }, JobPriority::Awaited, CompileGateWork::PipelineBuild);       // dispatched
     ASSERT_EQ(dispatched.size(), 2u);
     EXPECT_EQ(dispatched[1], JobPriority::Awaited);
     EXPECT_EQ(gate.PendingCount(), 1u);
@@ -407,9 +452,184 @@ TEST(CompileConcurrencyGate, AwaitedWorkIsAdmittedAtOnce)
     EXPECT_EQ(gate.HighWater(), 1u);
 }
 
+// The cold start of an exported game: pipeline builds of about 2 s each fill the six slots, 23 more
+// wait, then 35 variant compiles queue. Each compile is cheap and comes before the build of its own
+// pipeline, so the first freed slot goes to a compile, not to the build backlog.
+TEST(CompileConcurrencyGate, AWaitingShaderCompileTakesTheFirstFreedSlot)
+{
+    constexpr uint32_t kCap = 6;
+    constexpr int kBuilds = 29;
+    constexpr int kCompiles = 35;
+    ManualExecutor executor;
+    CompileConcurrencyGate gate(kCap, [&executor](std::function<void()> work, JobPriority priority)
+                                { executor.Dispatch(std::move(work), priority); });
+
+    std::vector<RunRecord> log;
+    for (int i = 0; i < kBuilds; ++i)
+        SubmitLogged(gate, log, CompileGateWork::PipelineBuild, i);
+    for (int i = 0; i < kCompiles; ++i)
+        SubmitLogged(gate, log, CompileGateWork::ShaderCompile, i);
+    executor.RunAll();
+
+    const std::vector<size_t> compileSlots = SlotsOf(log, CompileGateWork::ShaderCompile);
+    const std::vector<size_t> buildSlots = SlotsOf(log, CompileGateWork::PipelineBuild);
+    ASSERT_EQ(compileSlots.size(), static_cast<size_t>(kCompiles));
+    ASSERT_EQ(buildSlots.size(), static_cast<size_t>(kBuilds));
+    RecordProperty("FirstCompileSlot", static_cast<int>(compileSlots.front()));
+    RecordProperty("LastCompileSlot", static_cast<int>(compileSlots.back()));
+    RecordProperty("LastBuildSlot", static_cast<int>(buildSlots.back()));
+    EXPECT_EQ(compileSlots.front(), kCap + 1) << "the first freed slot goes to a waiting compile";
+    // One build goes after each kMaxBuildPassOvers compiles while builds wait.
+    EXPECT_EQ(compileSlots.back(), kCap + kCompiles + (kCompiles - 1) / CompileConcurrencyGate::kMaxBuildPassOvers);
+    EXPECT_EQ(gate.HighWater(), kCap);
+    EXPECT_EQ(gate.Running(), 0u);
+    EXPECT_EQ(gate.PendingCount(), 0u);
+}
+
+// A steady stream of compiles does not starve a waiting build: it goes after kMaxBuildPassOvers compiles.
+TEST(CompileConcurrencyGate, AWaitingPipelineBuildIsPassedOverAtMostTheLimit)
+{
+    constexpr int kCompiles = static_cast<int>(CompileConcurrencyGate::kMaxBuildPassOvers) + 3;
+    ManualExecutor executor;
+    CompileConcurrencyGate gate(1, [&executor](std::function<void()> work, JobPriority priority)
+                                { executor.Dispatch(std::move(work), priority); });
+
+    std::vector<RunRecord> log;
+    SubmitLogged(gate, log, CompileGateWork::ShaderCompile, 0); // admitted
+    SubmitLogged(gate, log, CompileGateWork::PipelineBuild, 0); // waits
+    for (int i = 1; i < kCompiles; ++i)
+        SubmitLogged(gate, log, CompileGateWork::ShaderCompile, i);
+    executor.RunAll();
+
+    const std::vector<size_t> buildSlots = SlotsOf(log, CompileGateWork::PipelineBuild);
+    ASSERT_EQ(buildSlots.size(), 1u);
+    EXPECT_EQ(buildSlots.front(), 2u + CompileConcurrencyGate::kMaxBuildPassOvers)
+        << "the build goes right after the running compile and kMaxBuildPassOvers waiting compiles";
+    EXPECT_EQ(log.size(), static_cast<size_t>(kCompiles) + 1u);
+}
+
+// A waiting Normal pipeline build goes before Background work that waits longer, so the project
+// warm-up does not take the slot of a build that a frame waits for.
+TEST(CompileConcurrencyGate, AWaitingPipelineBuildGoesBeforeBackgroundWork)
+{
+    ManualExecutor executor;
+    CompileConcurrencyGate gate(1, [&executor](std::function<void()> work, JobPriority priority)
+                                { executor.Dispatch(std::move(work), priority); });
+
+    std::vector<std::string> order;
+    gate.Submit([&order]() { order.push_back("compile"); }, JobPriority::Normal, CompileGateWork::ShaderCompile);       // admitted
+    gate.Submit([&order]() { order.push_back("background"); }, JobPriority::Background, CompileGateWork::ShaderCompile); // waits
+    gate.Submit([&order]() { order.push_back("build"); }, JobPriority::Normal, CompileGateWork::PipelineBuild);         // waits
+    executor.RunAll();
+
+    EXPECT_EQ(order, (std::vector<std::string>{"compile", "build", "background"}));
+    EXPECT_EQ(gate.PendingCount(), 0u);
+}
+
+// Background work leaves one slot free, so Normal work that comes while it runs starts at once. A gate of one slot
+// still runs Background work.
+TEST(CompileConcurrencyGate, NormalWorkThatComesLaterStartsWhileBackgroundWorkRuns)
+{
+    ManualExecutor executor;
+    std::vector<JobPriority> admitted;
+    const auto dispatch = [&executor, &admitted](std::function<void()> work, JobPriority priority)
+    {
+        admitted.push_back(priority);
+        executor.Dispatch(std::move(work), priority);
+    };
+    CompileConcurrencyGate gate(2, dispatch);
+    int ran = 0;
+    const auto count = [&ran]() { ++ran; };
+    gate.Submit(count, JobPriority::Background, CompileGateWork::PipelineBuild);
+    gate.Submit(count, JobPriority::Background, CompileGateWork::PipelineBuild);
+    gate.Submit(count, JobPriority::Normal, CompileGateWork::ShaderCompile);
+    EXPECT_EQ(admitted, (std::vector{JobPriority::Background, JobPriority::Normal}))
+        << "Background work holds each slot, and the load's own work waits for it";
+    executor.RunAll();
+    EXPECT_EQ(ran, 3) << "the Background work that waited is lost";
+    EXPECT_EQ(gate.PendingCount(), 0u);
+    EXPECT_EQ(gate.Running(), 0u);
+
+    CompileConcurrencyGate oneSlot(1, dispatch);
+    oneSlot.Submit(count, JobPriority::Background, CompileGateWork::PipelineBuild);
+    EXPECT_EQ(oneSlot.Running(), 1u) << "a gate of one slot runs no Background work";
+    executor.RunAll();
+}
+
+// Inside each kind the gate admits in submit order.
+TEST(CompileConcurrencyGate, EachKindIsAdmittedInSubmitOrder)
+{
+    ManualExecutor executor;
+    CompileConcurrencyGate gate(1, [&executor](std::function<void()> work, JobPriority priority)
+                                { executor.Dispatch(std::move(work), priority); });
+
+    std::vector<RunRecord> log;
+    SubmitLogged(gate, log, CompileGateWork::ShaderCompile, 0); // admitted
+    SubmitLogged(gate, log, CompileGateWork::PipelineBuild, 0);
+    SubmitLogged(gate, log, CompileGateWork::ShaderCompile, 1);
+    SubmitLogged(gate, log, CompileGateWork::PipelineBuild, 1);
+    SubmitLogged(gate, log, CompileGateWork::ShaderCompile, 2);
+    SubmitLogged(gate, log, CompileGateWork::ShaderCompile, 3);
+    SubmitLogged(gate, log, CompileGateWork::PipelineBuild, 2);
+    executor.RunAll();
+
+    EXPECT_EQ(IndicesOf(log, CompileGateWork::ShaderCompile), (std::vector<int>{0, 1, 2, 3}));
+    EXPECT_EQ(IndicesOf(log, CompileGateWork::PipelineBuild), (std::vector<int>{0, 1, 2}));
+}
+
+// The gate keeps its queue and slot storage: after a warm burst, a burst of the same size over
+// every lane and kind allocates nothing in the gate.
+TEST(CompileConcurrencyGate, AWarmBurstAllocatesNothing)
+{
+    constexpr uint32_t kCap = 2;
+    constexpr size_t kBurst = 48;
+    // FIFO on the test thread, in storage reserved up front.
+    struct ReservedExecutor
+    {
+        std::vector<std::function<void()>> Queue;
+        size_t Head = 0;
+
+        void RunAll()
+        {
+            while (Head < Queue.size())
+            {
+                std::function<void()> job = std::move(Queue[Head]);
+                ++Head;
+                job();
+            }
+            Queue.clear();
+            Head = 0;
+        }
+    } executor;
+    executor.Queue.reserve(kBurst + kCap);
+    CompileConcurrencyGate gate(kCap, [&executor](std::function<void()> work, JobPriority)
+                                { executor.Queue.push_back(std::move(work)); });
+
+    int ran = 0;
+    std::vector<std::function<void()>> warm;
+    std::vector<std::function<void()>> measured;
+    for (size_t i = 0; i < kBurst; ++i)
+    {
+        warm.emplace_back([&ran]() { ++ran; });
+        measured.emplace_back([&ran]() { ++ran; });
+    }
+
+    SubmitMixedBurst(gate, warm);
+    executor.RunAll();
+    {
+        GameEngine::Memory::AllocationCountScope scope(GameEngine::Memory::CountWindow::ThisThread);
+        SubmitMixedBurst(gate, measured);
+        executor.RunAll();
+        EXPECT_EQ(scope.Count(), 0u) << "the gate allocated in a warm burst";
+    }
+    EXPECT_EQ(ran, static_cast<int>(2 * kBurst));
+    EXPECT_EQ(gate.Running(), 0u);
+    EXPECT_EQ(gate.PendingCount(), 0u);
+}
+
 // The real main-thread + BeginFrame shape: many concurrent submitters, mixed
-// lanes. Concurrency must never exceed cap and everything must drain, the
-// Background lane included.
+// lanes and kinds. Concurrency must never exceed cap and everything must drain, the
+// Background lane and the passed-over pipeline builds included.
 TEST(CompileConcurrencyGate, ConcurrentMultiSubmitterStress)
 {
     constexpr uint32_t kCap = 6;
@@ -435,6 +655,8 @@ TEST(CompileConcurrencyGate, ConcurrentMultiSubmitterStress)
                 {
                     const JobPriority prio =
                         (j % 3 == 0) ? JobPriority::Background : JobPriority::Normal;
+                    const CompileGateWork kind =
+                        (j % 3 == 2) ? CompileGateWork::PipelineBuild : CompileGateWork::ShaderCompile;
                     gate.Submit(
                         [&concurrent, &observedPeak, &completed]()
                         {
@@ -449,7 +671,7 @@ TEST(CompileConcurrencyGate, ConcurrentMultiSubmitterStress)
                             concurrent.fetch_sub(1, std::memory_order_acq_rel);
                             completed.fetch_add(1, std::memory_order_acq_rel);
                         },
-                        prio);
+                        prio, kind);
                 }
             });
     }
@@ -464,7 +686,7 @@ TEST(CompileConcurrencyGate, ConcurrentMultiSubmitterStress)
     EXPECT_EQ(gate.PendingCount(), 0u) << "gate leaked a pending job";
 }
 
-// The cap leaves two pool workers to the frame's own jobs: over the Player's 8-worker pool the gate
+// The cap leaves two pool workers to the frame's own jobs: over an 8-worker pool the gate
 // admits at most 6 compiles at once, whatever the core count or the env override.
 TEST(CompileConcurrencyGate, CapOverAnEightWorkerPoolAdmitsAtMostSix)
 {
@@ -476,7 +698,7 @@ TEST(CompileConcurrencyGate, CapOverAnEightWorkerPoolAdmitsAtMostSix)
     CompileConcurrencyGate gate(cap, [&executor](std::function<void()> work, JobPriority priority)
                                 { executor.Dispatch(std::move(work), priority); });
     for (int i = 0; i < kSubmitted; ++i)
-        gate.Submit([] {}, JobPriority::Background);
+        gate.Submit([] {}, JobPriority::Background, CompileGateWork::ShaderCompile);
     EXPECT_GE(gate.HighWater(), 1u);
     EXPECT_LE(gate.HighWater(), kPoolWorkers - kFrameWorkers) << "the gate admitted compiles into the frame's workers";
     executor.RunAll();

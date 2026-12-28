@@ -106,23 +106,19 @@
 	background-color: var(--ui_color_bg_item_hover);
 }
 
-/* Phantom rows: ghost the cell + tint label red so the user can see the
-   asset is missing at this path. The MissingAssetTracker injects these
-   rows into the grid/list provider — see InjectPhantomsForCurrentDir. */
+/* An asset that the scene uses and whose file is gone (AssetsGridDataProvider::InjectPhantomsForCurrentDir): the sign
+   of the Missing Assets tab in place of an icon, and the name in the error color. */
+.grid-cell.missing-asset .thumb,
+.list-item.missing-asset .list-item-icon {
+	background-image: url("editor:Icons/alert-circle.svg");
+	background-image-tint: var(--ui_color_error_text);
+}
 .grid-cell.missing-asset .thumb {
-	opacity: 0.35;
+	background-size: 60% 60%;
 }
-.grid-cell.missing-asset .label {
-	color: #d96a6a;
-	opacity: 0.85;
-}
-.list-item.missing-asset .thumb,
-.list-item.missing-asset .icon {
-	opacity: 0.35;
-}
-.list-item.missing-asset .label {
-	color: #d96a6a;
-	opacity: 0.85;
+.grid-cell.missing-asset .grid-title,
+.list-item.missing-asset .list-label {
+	color: var(--ui_color_error_text);
 }
 
 .grid-cell.selected .thumb {
@@ -385,6 +381,7 @@
 	text-overflow: ellipsis;
 	white-space: nowrap;
 	word-break: normal;
+	text-align: left;
 	order: 3;
 	background-image: url("editor:Icons/Folder@64px.svg");
 	background-size: var(--ui_tree_icon_size) var(--ui_tree_icon_size);
@@ -947,6 +944,7 @@ ListView {
 	gap: 8px;
 	width: 100%;
 	box-sizing: border-box;
+	text-align: left;
 }
 
 .assets-list-row {
@@ -1085,6 +1083,7 @@ ListView {
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
+	text-align: left;
 	min-height: 20px;
 }
 
@@ -1299,6 +1298,12 @@ ListView {
 	flex-direction: row;
 	align-items: center;
 	min-width: 0;
+}
+
+/* Editor table cells keep names anchored to the column start even when a name begins
+   with an RTL letter; centered or right-aligned columns override text-align on their cell label. */
+.table-view-row .table-view-cell {
+	text-align: left;
 }
 
 /* Cell content fills its TableView cell; width lives on the cell wrapper, not on the content. */

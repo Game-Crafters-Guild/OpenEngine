@@ -20,4 +20,12 @@ ParticleStackReference ResolveParticleStackReference(const AssetManager& assets,
     return ParticleStackReference::Loading;
 }
 
+std::shared_ptr<const Particles::CompiledParticleStack> FindRunningStack(const AssetManager& assets, const GUID& stack)
+{
+    if (stack.IsNull())
+        return nullptr;
+    const auto asset = std::dynamic_pointer_cast<Particles::ParticleStackAsset>(assets.GetAsset(stack));
+    return asset ? asset->Compiled() : nullptr;
+}
+
 } // namespace GameEngine::ParticleInspectors

@@ -93,7 +93,7 @@ constexpr const char* kFillActionClass = "inspector-action-button-fill";
 std::string NoSelectionHint()
 {
     return "Select a state to rename it, add a child state or remove it" +
-           ScribeDocument::BindingInParentheses(kShortcutGroup, kRemoveStateShortcut) + ".";
+           CatalogShortcutInParentheses(kShortcutGroup, kRemoveStateShortcut) + ".";
 }
 
 // The line after Remove State: the state that went, the count of the states under it, and that undo puts them back,
@@ -525,16 +525,16 @@ AIECS::AiStateTreeSource MakeNewAiProgram()
 
 // Writes NewAIProgram.scribe in `folder` as one undo step: one root state with no tasks and no children, written by
 // the format's writer. A failed create logs its cause.
-EditorDirectoryItemOutcome CreateAiProgramInFolder(const std::filesystem::path& folder, UndoRedoService* undo)
+EditorMenuItemOutcome CreateAiProgramInFolder(const std::filesystem::path& folder, UndoRedoService* undo)
 {
     std::string text;
     std::string error;
     if (!AIECS::WriteAiStateTree(MakeNewAiProgram(), text, error))
     {
         Logger::Log::Error("Create AI Program: the writer refused the new program: {}", error);
-        return EditorDirectoryItemOutcome::CreateFailed();
+        return EditorMenuItemOutcome::CreateFailed();
     }
-    return EditorDirectoryItemOutcome::Created(
+    return EditorMenuItemOutcome::Created(
         CreateAssetFile(folder, "NewAIProgram", ".scribe", [&text](const std::string&) { return text; },
                         "Create AI Program", undo, EngineCore::GetInstance().TryGetAssetManager())
             .path);
@@ -724,8 +724,9 @@ void ScribePanel::Refresh()
             document->CheckNames();
     }
     const uint64 version = document ? document->GetVersion() : 0;
+    const std::filesystem::path path = document ? document->GetPath() : std::filesystem::path();
     const bool sameDocument = IsSameDocument(m_ShownDocument, document);
-    if (!m_NeedsBuild && sameDocument && version == m_ShownVersion)
+    if (!m_NeedsBuild && sameDocument && version == m_ShownVersion && path == m_ShownPath)
         return;
     if (!sameDocument)
     {
@@ -735,6 +736,7 @@ void ScribePanel::Refresh()
     }
     m_ShownDocument = document;
     m_ShownVersion = version;
+    m_ShownPath = path;
     m_NeedsBuild = false;
     Build();
 }
@@ -1372,11 +1374,38 @@ void ScribePanel::SaveDocument(AfterSave after)
 void ScribePanel::WriteDocument(AfterSave after)
 {
     m_SaveError.clear();
-    const std::shared_ptr<ScribeDocument>& document = GetDocument();
-    const bool written = !document || document->Save(m_SaveError);
+    const std::shared_ptr<ScribeDocument> document = GetDocument();
+    if (!document)
+    {
+        EndSave(after, {});
+        return;
+    }
+    m_SaveWaitsForAnswer = true;
+    SaveProgramOrAsk(
+        document, *this,
+        [panelRef = MakeWeakRef(this), after](const std::string& error)
+        {
+            if (ScribePanel* panel = panelRef.Get())
+                panel->EndSave(after, error);
+        },
+        [panelRef = MakeWeakRef(this), after]
+        {
+            ScribePanel* panel = panelRef.Get();
+            if (!panel)
+                return;
+            panel->m_SaveWaitsForAnswer = false;
+            if (after == AfterSave::OpenPending)
+                panel->CancelPendingOpen();
+        });
+}
+
+void ScribePanel::EndSave(AfterSave after, const std::string& error)
+{
+    m_SaveWaitsForAnswer = false;
+    m_SaveError = error;
     if (after == AfterSave::OpenPending)
     {
-        if (written)
+        if (error.empty())
             m_Workspace->ConfirmPendingOpen();
         else
             m_Workspace->CancelPendingOpen();
@@ -1412,9 +1441,9 @@ void ScribePanel::ConfirmPendingOpen()
         openConfirm->SetOnCancel([this]() { CancelPendingOpen(); });
         AddToWindowRoot(*this, std::move(modal));
     }
-    // The open waits while its prompt or the refused-program confirm of its Save shows.
+    // The open waits while its prompt or a question of its Save shows.
     const ConfirmActionModal* saveConfirm = m_SaveConfirm.Get();
-    if (openConfirm->IsVisible() || (saveConfirm && saveConfirm->IsVisible()))
+    if (openConfirm->IsVisible() || (saveConfirm && saveConfirm->IsVisible()) || m_SaveWaitsForAnswer)
         return;
     const std::string shown = document->GetPath().filename().string();
     openConfirm->Show("Save the changes to " + shown + "?",

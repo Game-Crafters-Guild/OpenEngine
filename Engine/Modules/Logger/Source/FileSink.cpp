@@ -4,6 +4,7 @@
 
 #include "Logger/LogLevel.h"
 #include "Logger/Logger.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <cctype>
@@ -13,6 +14,18 @@
 
 namespace Logger
 {
+
+namespace
+{
+// Backup `index` of the log file `file`: "Editor.log" gives "Editor.2.log".
+std::filesystem::path BackupPath(const std::filesystem::path& file, size_t index)
+{
+	std::filesystem::path name = file.stem();
+	name += "." + std::to_string(index);
+	name += file.extension();
+	return file.parent_path() / name;
+}
+} // namespace
 
 FileLogLevel ResolveFileLogLevel()
 {
@@ -48,20 +61,20 @@ FileLogLevel ResolveFileLogLevel()
 	return resolved;
 }
 
-void AnnounceFileSink(std::string_view announcement, std::string_view filename, const FileLogLevel& level)
+void AnnounceFileSink(std::string_view announcement, const std::filesystem::path& file, const FileLogLevel& level)
 {
 	if (!level.unrecognizedValue.empty())
 	{
 		Log::Warning("{}='{}' names no log level; the log file falls back to {}", kFileLogLevelEnvVar,
 					 level.unrecognizedValue, LogLevelToString(level.level));
 	}
-	Log::Info("{} '{}' (records {} and above; override with {}=<debug|info|warn|error>)", announcement, filename,
-			  LogLevelToString(level.level), kFileLogLevelEnvVar);
+	Log::Info("{} '{}' (records {} and above; override with {}=<debug|info|warn|error>)", announcement,
+			  GameEngine::PathToNativeUtf8(file), LogLevelToString(level.level), kFileLogLevelEnvVar);
 }
 
 FileSink::FileSink(const Config& config)
 	: m_Config(config)
-	, m_CurrentFilename(config.filename)
+	, m_Path(config.path)
 	, m_CurrentSize(0)
 {
 	OpenFile();
@@ -88,7 +101,7 @@ void FileSink::Write(const LogMessage& message)
 
 	// The level is always written: a log file whose lines carry no severity cannot
 	// be triaged, and FileSink::Config deliberately has no switch for it.
-	std::string formatted =
+	const std::string_view formatted =
 	    FormatMessage(message, m_Config.includeTimestamp, /*includeLevel=*/true, m_Config.includeSource);
 	m_File << formatted << '\n';
 	m_CurrentSize += formatted.size() + 1; // account for newline
@@ -121,12 +134,12 @@ std::string FileSink::GetName() const
 bool FileSink::IsAvailable() const
 {
 	// A failed open is final for the session (see OpenFile), so the sink says so.
-	return !m_CurrentFilename.empty() && !m_OpenFailed.load(std::memory_order_relaxed);
+	return !m_Path.empty() && !m_OpenFailed.load(std::memory_order_relaxed);
 }
 
 void FileSink::OpenFile()
 {
-	if (m_CurrentFilename.empty() || m_OpenFailed.load(std::memory_order_relaxed))
+	if (m_Path.empty() || m_OpenFailed.load(std::memory_order_relaxed))
 	{
 		return;
 	}
@@ -134,8 +147,7 @@ void FileSink::OpenFile()
 		// Ensure parent directory exists (if any). This keeps the sink robust when
 		// callers pass paths like "Logs/Editor.txt" without pre-creating the folder.
 		std::error_code ec;
-		std::filesystem::path path(m_CurrentFilename);
-		std::filesystem::path parent = path.parent_path();
+		const std::filesystem::path parent = m_Path.parent_path();
 		if (!parent.empty())
 		{
 			std::filesystem::create_directories(parent, ec);
@@ -144,7 +156,7 @@ void FileSink::OpenFile()
 				// Use stderr directly — going through Logger here would
 				// recurse back into us via any FileSinks already attached.
 				std::fprintf(stderr, "FileSink: failed to create directory '%s': %s\n",
-				             parent.string().c_str(), ec.message().c_str());
+				             GameEngine::PathToNativeUtf8(parent).c_str(), ec.message().c_str());
 			}
 		}
 
@@ -154,7 +166,7 @@ void FileSink::OpenFile()
 		// mid-session must never discard what this session has already written.
 		mode |= (m_Config.append || m_HasOpened) ? ios::app : ios::trunc;
 
-		m_File.open(m_CurrentFilename.c_str(), mode);
+		m_File.open(m_Path, mode);
 	if (!m_File.is_open())
 	{
 		// Write() reopens on every line while the file is closed, so retrying is
@@ -166,7 +178,7 @@ void FileSink::OpenFile()
 		std::fprintf(stderr,
 		             "FileSink: cannot open '%s' for writing - no further attempts will be made. "
 		             "Point the log at a writable path to restore it.\n",
-		             m_CurrentFilename.c_str());
+		             GameEngine::PathToNativeUtf8(m_Path).c_str());
 		m_CurrentSize = 0;
 		return;
 	}
@@ -174,7 +186,7 @@ void FileSink::OpenFile()
 
 	// Compute current file size for rotation bookkeeping.
 		ec.clear();
-	auto fileSize = std::filesystem::file_size(path, ec);
+	auto fileSize = std::filesystem::file_size(m_Path, ec);
 	if (!ec)
 	{
 		m_CurrentSize = static_cast<size_t>(fileSize);
@@ -211,38 +223,33 @@ void FileSink::RotateIfNeeded()
 
 void FileSink::RotateFile()
 {
-	if (m_CurrentFilename.empty())
+	if (m_Path.empty())
 	{
 		return;
 	}
 
 	namespace fs = std::filesystem;
 	std::error_code ec;
-	fs::path basePath(m_CurrentFilename);
-	fs::path directory = basePath.parent_path();
-	fs::path stem = basePath.stem();
-	fs::path extension = basePath.extension();
+	const fs::path& basePath = m_Path;
 
 	// Delete the oldest backup if it exists
 	if (m_Config.maxBackupFiles > 0)
 	{
-		fs::path oldest = directory / (stem.string() + "." + std::to_string(m_Config.maxBackupFiles) + extension.string());
-		fs::remove(oldest, ec);
+		fs::remove(BackupPath(basePath, m_Config.maxBackupFiles), ec);
 	}
 
 	// Shift existing backups up (file.(n-1) -> file.n)
-	for (size_t i = m_Config.maxBackupFiles; i-- > 1;)
+	for (size_t backupIndex = m_Config.maxBackupFiles; backupIndex-- > 1;)
 	{
-		fs::path src = directory / (stem.string() + "." + std::to_string(i) + extension.string());
-		fs::path dst = directory / (stem.string() + "." + std::to_string(i + 1) + extension.string());
+		const fs::path src = BackupPath(basePath, backupIndex);
 		if (fs::exists(src, ec))
 		{
-			fs::rename(src, dst, ec);
+			fs::rename(src, BackupPath(basePath, backupIndex + 1), ec);
 		}
 	}
 
 	// Current log becomes first backup
-	fs::path firstBackup = directory / (stem.string() + ".1" + extension.string());
+	const fs::path firstBackup = BackupPath(basePath, 1);
 	CloseFile();
 	if (fs::exists(basePath, ec))
 	{
@@ -262,7 +269,7 @@ void FileSink::RotateFile()
 			std::fprintf(stderr,
 			             "FileSink: cannot rotate '%s' (%s) - continuing without rotation. "
 			             "Give each process its own log path to restore it.\n",
-			             m_CurrentFilename.c_str(), renameEc.message().c_str());
+			             GameEngine::PathToNativeUtf8(m_Path).c_str(), renameEc.message().c_str());
 			// Reopens in append mode (m_HasOpened), preserving the file we could
 			// not rotate, and restores m_CurrentSize from it.
 			OpenFile();

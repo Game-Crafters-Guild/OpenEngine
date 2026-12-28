@@ -73,6 +73,8 @@ void ExpectQualityEqual(const ScriptApi::PlayerQualitySettings& actual,
     EXPECT_FLOAT_EQ(actual.DynamicResolutionTargetFps, expected.DynamicResolutionTargetFps);
     EXPECT_EQ(actual.DrawWorldAtFullDensity, expected.DrawWorldAtFullDensity);
     EXPECT_FLOAT_EQ(actual.LodErrorBudgetPx, expected.LodErrorBudgetPx);
+    EXPECT_EQ(actual.ReflectionsLimit, expected.ReflectionsLimit);
+    EXPECT_EQ(actual.AmbientOcclusionLimit, expected.AmbientOcclusionLimit);
 }
 
 void ExpectDisplayEqual(const ScriptApi::PlayerDisplaySettings& actual,
@@ -80,6 +82,8 @@ void ExpectDisplayEqual(const ScriptApi::PlayerDisplaySettings& actual,
 {
     EXPECT_EQ(actual.WindowWidth, expected.WindowWidth);
     EXPECT_EQ(actual.WindowHeight, expected.WindowHeight);
+    EXPECT_EQ(actual.VerticalSync, expected.VerticalSync);
+    EXPECT_EQ(actual.FrameRateLimit, expected.FrameRateLimit);
 }
 
 std::string LastScriptError()
@@ -177,11 +181,15 @@ TEST_F(PlayerSettingsScriptApiTest, QualityDisplayAndResetRoundTripEveryFieldThr
     EXPECT_FLOAT_EQ(initialQuality.DynamicResolutionTargetFps, 60.0f);
     EXPECT_FALSE(initialQuality.DrawWorldAtFullDensity);
     EXPECT_FLOAT_EQ(initialQuality.LodErrorBudgetPx, 10.0f);
+    EXPECT_EQ(initialQuality.ReflectionsLimit, ScriptApi::ScreenSpaceReflectionsLimit::High);
+    EXPECT_EQ(initialQuality.AmbientOcclusionLimit, ScriptApi::AmbientOcclusionLimit::High);
 
     ScriptApi::PlayerDisplaySettings initialDisplay{};
     ASSERT_EQ(table.GetDisplay(&initialDisplay), GE_Result_Ok);
     EXPECT_EQ(initialDisplay.WindowWidth, 1280u);
     EXPECT_EQ(initialDisplay.WindowHeight, 720u);
+    EXPECT_TRUE(initialDisplay.VerticalSync);
+    EXPECT_EQ(initialDisplay.FrameRateLimit, 0u);
 
     ScriptApi::PlayerQualitySettings quality{};
     quality.AntiAliasing = ScriptApi::AntiAliasingMode::FXAA;
@@ -192,6 +200,8 @@ TEST_F(PlayerSettingsScriptApiTest, QualityDisplayAndResetRoundTripEveryFieldThr
     quality.DynamicResolutionTargetFps = 90.0f;
     quality.DrawWorldAtFullDensity = true;
     quality.LodErrorBudgetPx = 22.5f;
+    quality.ReflectionsLimit = ScriptApi::ScreenSpaceReflectionsLimit::Low;
+    quality.AmbientOcclusionLimit = ScriptApi::AmbientOcclusionLimit::Medium;
     ASSERT_EQ(table.SetQuality(&quality), GE_Result_Ok);
 
     ScriptApi::PlayerQualitySettings stored{};
@@ -204,13 +214,17 @@ TEST_F(PlayerSettingsScriptApiTest, QualityDisplayAndResetRoundTripEveryFieldThr
     EXPECT_FLOAT_EQ(stored.DynamicResolutionTargetFps, 90.0f);
     EXPECT_TRUE(stored.DrawWorldAtFullDensity);
     EXPECT_FLOAT_EQ(stored.LodErrorBudgetPx, 22.5f);
+    EXPECT_EQ(stored.ReflectionsLimit, ScriptApi::ScreenSpaceReflectionsLimit::Low);
+    EXPECT_EQ(stored.AmbientOcclusionLimit, ScriptApi::AmbientOcclusionLimit::Medium);
 
-    ScriptApi::PlayerDisplaySettings display{1600u, 900u};
+    ScriptApi::PlayerDisplaySettings display{1600u, 900u, false, 60u};
     ASSERT_EQ(table.SetDisplay(&display), GE_Result_Ok);
     ScriptApi::PlayerDisplaySettings storedDisplay{};
     ASSERT_EQ(table.GetDisplay(&storedDisplay), GE_Result_Ok);
     EXPECT_EQ(storedDisplay.WindowWidth, 1600u);
     EXPECT_EQ(storedDisplay.WindowHeight, 900u);
+    EXPECT_FALSE(storedDisplay.VerticalSync);
+    EXPECT_EQ(storedDisplay.FrameRateLimit, 60u);
 
     ASSERT_EQ(table.Apply(), GE_Result_Ok);
     EXPECT_EQ(m_Renderer.GetDefaultAntiAliasingMode(), Engine::Renderer::AntiAliasingMode::FXAA);
@@ -300,7 +314,7 @@ TEST_F(PlayerSettingsScriptApiTest, PresetAndRowFunctionsHandleInRangeAndOutOfRa
 
     std::int32_t rowCount = 0;
     ASSERT_EQ(table.GetRows(nullptr, 0, &rowCount), GE_Result_Ok);
-    ASSERT_EQ(rowCount, 10);
+    ASSERT_EQ(rowCount, 14);
 
     ScriptApi::PlayerSettingRowInfo shortRows[2] = {};
     std::int32_t shortWritten = 0;

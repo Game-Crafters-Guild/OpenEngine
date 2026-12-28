@@ -2,6 +2,8 @@
 
 #include "AI/StateTree/StateTreeCompileError.h"
 #include "AIECS/Assets/AiStateTree/AiStateTreeSource.h"
+#include "Assets/DocumentFile.h"
+#include "Events/Event.h"
 #include "Types/Types.h"
 
 #include <filesystem>
@@ -94,8 +96,11 @@ class ScribeDocument : public std::enable_shared_from_this<ScribeDocument>
     static std::shared_ptr<ScribeDocument> Open(const std::filesystem::path& path, UndoRedoService* undo,
                                                 const AIECS::AiRegistry* names, std::string& outError);
 
-    const std::filesystem::path& GetPath() const { return m_Path; }
+    /// The path of the program's file, also after a move of the file.
+    std::filesystem::path GetPath() const { return m_File.GetPath(); }
     const AIECS::AiStateTreeSource& GetSource() const { return m_Source; }
+    /// The program without a drag in progress, as the undo history knows it.
+    const AIECS::AiStateTreeSource& GetCommittedSource() const { return EditBase(); }
     /// The compile refusal first when the compile refuses, then one refusal per unregistered name and per
     /// repeated state name, in state order. Empty when the program compiles and every name is registered and unique.
     const std::vector<AI::StateTreeCompileError>& GetRefusals() const { return m_Refusals; }
@@ -113,9 +118,7 @@ class ScribeDocument : public std::enable_shared_from_this<ScribeDocument>
     static const char* CurveWord(AI::CurvePreset preset);
     /// The muted word before the row's name ("Option", "Consider"); empty for a row whose name is its kind.
     static const char* KindWord(const ScribeOutlineRow& row);
-    /// The binding of a shortcut catalog entry for a sentence, " (Ctrl+Z)"; empty for an entry with no binding.
-    static std::string BindingInParentheses(const char* group, const char* name);
-    /// The binding of the editor's Undo (Global > Undo) in the form of BindingInParentheses.
+    /// The binding of the editor's Undo (Global > Undo) in the form of CatalogShortcutInParentheses.
     static std::string UndoBindingInParentheses();
     /// The option that scores `state` in its Utility parent, with the parent in `outUtility`; null when the state
     /// has no option.
@@ -157,8 +160,19 @@ class ScribeDocument : public std::enable_shared_from_this<ScribeDocument>
     void SetNoiseMargin(uint16 state, float32 margin, Phase phase);
 
     /// Writes the source to the file through WriteAiStateTree, and reports the write to the asset manager so
-    /// that the asset reloads. False with the reason in `outError`.
-    bool Save(std::string& outError);
+    /// that the asset reloads. The reason of a Failed is in `outError`.
+    DocumentSave Save(std::string& outError);
+    /// The user chose that the next save replaces the text for which the last save returned ChangedOnDisk.
+    void AcceptDiskChange() { m_File.AcceptChange(); }
+    /// Shows the program that the file has now, without the unsaved edits. False with the reason in `outError` when the
+    /// file does not read or parse: the document then stays as it is. A document without unsaved edits does this by
+    /// itself when the file changes.
+    bool Reload(std::string& outError);
+    /// Writes the source to `newFile`, which does not become the file of the document. False with the reason in
+    /// `outError`.
+    bool SaveACopy(const std::filesystem::path& newFile, std::string& outError) const;
+    /// UnsavedDocumentOwner::TakeNewTexts for this program.
+    void TakeNewText();
 
     /// Shows `source`, ends a preview and checks the program again. The edit command calls it for Do and Undo.
     void ReplaceSource(AIECS::AiStateTreeSource source);
@@ -175,7 +189,8 @@ class ScribeDocument : public std::enable_shared_from_this<ScribeDocument>
     // The source that an edit starts from: the source before the preview while a preview shows.
     const AIECS::AiStateTreeSource& EditBase() const;
 
-    std::filesystem::path m_Path;
+    DocumentFile m_File;
+    EventSubscription m_FileChanges; // AssetManager::FilesChanged
     UndoRedoService* m_Undo = nullptr;
     const AIECS::AiRegistry* m_Names = nullptr;
     AIECS::AiStateTreeSource m_Source;

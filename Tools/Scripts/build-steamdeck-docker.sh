@@ -333,7 +333,6 @@ cmake_configure_args=(
   --preset "$preset"
   -DCMAKE_TOOLCHAIN_FILE="\$linux_vcpkg_root/scripts/buildsystems/vcpkg.cmake"
   -DVCPKG_ROOT="\$linux_vcpkg_root"
-  -DGE_SKIP_VCPKG_VERIFY=ON
 )
 if [[ "\${GE_LINUX_CROSS_COMPILE_X64:-0}" == "1" ]]; then
   cmake_configure_args+=(
@@ -518,7 +517,7 @@ Type=Application
 Version=1.0
 Name=__APP_NAME__
 Comment=Open Engine Player
-Exec="__INSTALL_DIR__/__APP_NAME__"
+Exec="__INSTALL_DIR__/launch-game.sh"
 Path=__INSTALL_DIR__
 Icon=__INSTALL_DIR__/icon.png
 Terminal=false

@@ -95,7 +95,9 @@ std::vector<uint8_t> ReadbackToRgba8Srgb(const ViewReadbackResult& result,
 // readback buffer and the token's timeline, so the ticket can never resolve.
 // TryGet fails such a ticket observably (IsConsumed flips true, the dead handle
 // is forgotten without a Destroy) so holders retry or error instead of polling
-// forever. ──
+// forever. TryGet fails a stamped ticket the same way when its token carries no
+// completion information (GpuSyncStatus::Unknown). A buffer that does not map yet
+// is retried (WebGPU maps asynchronously). ──
 class RGReadbackTicket
 {
   public:

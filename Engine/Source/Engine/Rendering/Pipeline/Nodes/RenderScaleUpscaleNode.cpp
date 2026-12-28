@@ -49,10 +49,6 @@ bool RenderScaleUpscaleNode::LoadShaders(IDevice* device)
     if (device == nullptr)
         return false;
 
-    if (!m_LinearClampSampler.IsValid())
-        m_LinearClampSampler =
-            device->CreateSampler(SamplerDesc::MaterialLinearClamp("SpatialUpscale.LinearClamp"));
-
     ShaderPackage pkg{};
     std::string loadErr;
     if (!LoadShaderPkg("Shaders/spatial_upscale.shaderpkg", device->PreferredShaderSource(), pkg, &loadErr))
@@ -150,6 +146,9 @@ void RenderScaleUpscaleNode::DeclareForView(ViewDeclare& d)
         stitchThrough();
         return;
     }
+    // The texture service owns the sampler: the node never destroys it.
+    if (!m_LinearClampSampler.IsValid())
+        m_LinearClampSampler = d.Services.Textures().GetSampler(SamplerPreset::LinearClamp);
 
     // The output resolves through the blueprint, whose declaration carries
     // extent.basis "output" — that is what places this node on the display side
@@ -240,8 +239,8 @@ void RenderScaleUpscaleNode::DeclareForView(ViewDeclare& d)
     // gizmo passes attach it for depth testing at the display extent. The
     // source is single-sample: under MSAA it is the resolved internal depth.
     const bool multisampledRaster = d.Frame.Graph().ResourceDesc(d.ViewDepth.Id).SampleCount > 1;
-    m_DepthUpsample.Declare(d.Frame, multisampledRaster ? d.ViewDepthResolved : d.ViewDepth, d.ViewOutputDepth,
-                            outW, outH, d.PassName("RenderScaleDepthUpsample"));
+    m_DepthUpsample.Declare(d.Services.Textures(), d.Frame, multisampledRaster ? d.ViewDepthResolved : d.ViewDepth,
+                            d.ViewOutputDepth, outW, outH, d.PassName("RenderScaleDepthUpsample"));
 }
 
 } // namespace GameEngine::Engine::Renderer::Pipeline::Nodes

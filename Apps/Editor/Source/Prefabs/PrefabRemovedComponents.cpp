@@ -1,12 +1,12 @@
 #include "Prefabs/PrefabRemovedComponents.h"
 
+#include "Editor/Entities/EntityDisplayName.h"
 #include "InspectorRegistry.h"
 #include "Inspectors/ComponentIconClass.h"
 #include "Inspectors/InspectorOverrideRows.h"
 #include "UI/InspectorSection.h"
 
 #include "Scene/SceneSchemaRegistry.h"
-#include "Types/StringUtils.h"
 
 #include <memory>
 
@@ -25,10 +25,10 @@ PrefabRemovedComponents::PrefabRemovedComponents(const std::vector<std::string>&
     AddClass("prefab-removed-components");
     for (const std::string& component : components)
     {
-        auto section = std::make_unique<InspectorSection>(IdentifierToWords(component));
+        auto section = std::make_unique<InspectorSection>(ComponentNameInFileAsWords(component));
         // The icon the component's live header shows.
         const Scene::ISceneComponentSchema* schema = Scene::SceneSchemaRegistry::Find(component);
-        const ECS::ComponentTypeId typeId = schema ? Scene::SceneSchemaRegistry::ComponentTypeForSchema(*schema) : 0;
+        const ECS::ComponentTypeId typeId = schema ? schema->GetOwnedComponentType() : 0;
         section->SetHeaderIconClass(ComponentIconClass(nullptr, {}, typeId));
         section->SetEnabledTogglePlaceholder(true);
         section->SetOverridden(true);

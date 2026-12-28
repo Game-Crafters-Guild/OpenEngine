@@ -25,6 +25,7 @@
 #include "UI/UIElement.h"
 #include "UndoRedo/UndoRedoService.h"
 
+#include "EarlierProjectSession.h"
 #include "StagedTestPaths.h"
 #include "TestTempDir.h"
 
@@ -114,6 +115,7 @@ class DayCycleEditorTests : public ::testing::Test
         for (const char* file : {"Default.daycycle.json", "ClearDay.daycycle.json"})
             std::filesystem::copy_file(TestPaths::ExecutableDirectory() / "Assets" / "DayCycles" / file,
                                        Root / "Editor" / "DayCycles" / file, ec);
+        TestUtils::LeaveDatabaseOfEarlierSession(Root / "AssetDatabase.assetdb");
         ASSERT_TRUE(Assets.Initialize(Root / "Project", nullptr, Root / "AssetDatabase.assetdb", Root / "Cache"));
         AssetSourceDesc editor{};
         editor.Alias = "editor";
@@ -160,8 +162,7 @@ class DayCycleEditorTests : public ::testing::Test
     }
 
     // The asset for the file at `path` as the asset browser hands it to the inspector: the GUID the
-    // registry gives the file and the path the registry stores for it, which need not be spelled as
-    // `path` is (the registry folds case and separators).
+    // registry gives the file and the path of its row.
     DayCycleProfile RegisteredAsset(const std::filesystem::path& path)
     {
         const GUID guid = Assets.ResolveAssetGuid(path);

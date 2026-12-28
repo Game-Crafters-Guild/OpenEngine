@@ -53,7 +53,7 @@ namespace GameEngine.Scripting
         CustomNative = 6,
     }
 
-    [StructLayout(LayoutKind.Explicit, Size = 564)]
+    [StructLayout(LayoutKind.Explicit, Size = 636)]
     [BuiltInComponent("GameEngine::Components::OceanSurface")]
     public partial struct OceanSurface : IComponent
     {
@@ -330,53 +330,74 @@ namespace GameEngine.Scripting
         [FieldOffset(496)]
         public bool CausticsOnGeometry;
 
+        [FieldOffset(497)]
+        public bool UnderwaterColors;
+
         [FieldOffset(500)]
-        public float ReflectedCausticsStrength;
-
-        [FieldOffset(504)]
-        public float ReflectedCausticsHeight;
-
-        [FieldOffset(508)]
-        public float ReflectedCausticsFalloff;
-
-        [FieldOffset(512)]
-        public bool Flow;
-
-        [FieldOffset(513)]
-        public bool DynamicWaves;
-
-        [FieldOffset(514)]
-        public bool ClipSurface;
+        public ColorLinear UnderwaterDeepColor;
 
         [FieldOffset(516)]
-        public float DefaultClippingState;
-
-        [FieldOffset(520)]
-        public bool Albedo;
-
-        [FieldOffset(524)]
-        public float IntersectionFoamDepth;
-
-        [FieldOffset(528)]
-        public float IntersectionFoamStrength;
+        public ColorLinear UnderwaterShallowColor;
 
         [FieldOffset(532)]
-        public float FoamNormalStrength;
+        public float UnderwaterColorIntensity;
 
         [FieldOffset(536)]
+        public ColorLinear UnderwaterFogDensity;
+
+        [FieldOffset(552)]
+        public float UnderwaterFogStartDistance;
+
+        [FieldOffset(556)]
+        public ColorLinear UnderwaterLightAttenuation;
+
+        [FieldOffset(572)]
+        public float ReflectedCausticsStrength;
+
+        [FieldOffset(576)]
+        public float ReflectedCausticsHeight;
+
+        [FieldOffset(580)]
+        public float ReflectedCausticsFalloff;
+
+        [FieldOffset(584)]
+        public bool Flow;
+
+        [FieldOffset(585)]
+        public bool DynamicWaves;
+
+        [FieldOffset(586)]
+        public bool ClipSurface;
+
+        [FieldOffset(588)]
+        public float DefaultClippingState;
+
+        [FieldOffset(592)]
+        public bool Albedo;
+
+        [FieldOffset(596)]
+        public float IntersectionFoamDepth;
+
+        [FieldOffset(600)]
+        public float IntersectionFoamStrength;
+
+        [FieldOffset(604)]
+        public float FoamNormalStrength;
+
+        [FieldOffset(608)]
         public float FoamBubbleCoverage;
 
-        [FieldOffset(540)]
+        [FieldOffset(612)]
         public float FoamBubbleParallax;
 
-        [FieldOffset(544)]
+        [FieldOffset(616)]
         public float FoamRoughness;
 
-        [FieldOffset(548)]
+        [FieldOffset(620)]
         public AssetGuid NormalTexture;
     }
 
-    [StructLayout(LayoutKind.Explicit, Size = 228)]
+    [StructLayout(LayoutKind.Explicit, Size = 216)]
     [BuiltInComponent("GameEngine::Components::OceanRenderer")]
     public partial struct OceanRenderer : IComponent
     {
@@ -477,39 +498,30 @@ namespace GameEngine.Scripting
         public float RasterDepthCaptureDeepWaterDepth;
 
         [FieldOffset(108)]
-        public float GlobalWindSpeed;
-
-        [FieldOffset(112)]
-        public float GlobalWindDirection;
-
-        [FieldOffset(116)]
-        public float GlobalWindTurbulence;
-
-        [FieldOffset(120)]
         public AssetGuid SpectrumAsset;
 
-        [FieldOffset(136)]
+        [FieldOffset(124)]
         public uint CollisionProvider;
 
-        [FieldOffset(140)]
+        [FieldOffset(128)]
         public AssetGuid FFTCollisionAsset;
 
-        [FieldOffset(156)]
+        [FieldOffset(144)]
         public uint MaxCollisionQueryCount;
 
-        [FieldOffset(160)]
+        [FieldOffset(148)]
         public AssetGuid AnimatedWavesCollisionSettings;
 
-        [FieldOffset(176)]
+        [FieldOffset(164)]
         public AssetGuid DynamicWaveSettings;
 
-        [FieldOffset(192)]
+        [FieldOffset(180)]
         public AssetGuid FoamSettings;
 
-        [FieldOffset(208)]
+        [FieldOffset(196)]
         public AssetGuid ShadowSettings;
 
-        [FieldOffset(224)]
+        [FieldOffset(212)]
         public bool CombineCascade;
     }
 
@@ -1140,7 +1152,7 @@ namespace GameEngine.Scripting
         public uint DebugSubsteps;
     }
 
-    [StructLayout(LayoutKind.Explicit, Size = 240)]
+    [StructLayout(LayoutKind.Explicit, Size = 232)]
     [BuiltInComponent("GameEngine::Components::OceanWaveSpectrum")]
     public partial struct OceanWaveSpectrum : IComponent
     {
@@ -1153,24 +1165,18 @@ namespace GameEngine.Scripting
         }
 
         [FieldOffset(0)]
-        public float WindSpeed;
-
-        [FieldOffset(4)]
-        public float WindDirectionDegrees;
-
-        [FieldOffset(8)]
         public float Turbulence;
 
-        [FieldOffset(12)]
+        [FieldOffset(4)]
         public float Multiplier;
 
-        [FieldOffset(16)]
+        [FieldOffset(8)]
         public float Chop;
 
-        [FieldOffset(20)]
+        [FieldOffset(12)]
         public float GravityScale;
 
-        [FieldOffset(24)]
+        [FieldOffset(16)]
         public float LoopPeriod;
 
         [InlineArray(14)]
@@ -1179,7 +1185,7 @@ namespace GameEngine.Scripting
             private float m_Element;
         }
 
-        [FieldOffset(28)]
+        [FieldOffset(20)]
         public SpectrumPowerArray SpectrumPower;
 
         [InlineArray(14)]
@@ -1188,7 +1194,7 @@ namespace GameEngine.Scripting
             private float m_Element;
         }
 
-        [FieldOffset(84)]
+        [FieldOffset(76)]
         public ChopScalesArray ChopScales;
 
         [InlineArray(14)]
@@ -1197,7 +1203,7 @@ namespace GameEngine.Scripting
             private float m_Element;
         }
 
-        [FieldOffset(140)]
+        [FieldOffset(132)]
         public GravityScalesArray GravityScales;
 
         [InlineArray(14)]
@@ -1206,28 +1212,28 @@ namespace GameEngine.Scripting
             private bool m_Element;
         }
 
-        [FieldOffset(196)]
+        [FieldOffset(188)]
         public OctaveDisabledArray OctaveDisabled;
 
-        [FieldOffset(212)]
+        [FieldOffset(204)]
         public float DirectionalSpread;
 
-        [FieldOffset(216)]
+        [FieldOffset(208)]
         public float AmplitudeScale;
 
-        [FieldOffset(220)]
+        [FieldOffset(212)]
         public float MaxWavelength;
 
-        [FieldOffset(224)]
+        [FieldOffset(216)]
         public float Weight;
 
-        [FieldOffset(228)]
+        [FieldOffset(220)]
         public float MaxHorizontalDisplacement;
 
-        [FieldOffset(232)]
+        [FieldOffset(224)]
         public float MaxVerticalDisplacement;
 
-        [FieldOffset(236)]
+        [FieldOffset(228)]
         public float RespectShallowWaterAttenuation;
     }
 

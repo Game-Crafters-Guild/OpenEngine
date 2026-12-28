@@ -1,3 +1,4 @@
+#include "LogCapture.h"
 #include "SolidTga.h"
 #include "UIRgTestHarness.h"
 
@@ -5,7 +6,6 @@
 #include "Assets/AssetManager.h"
 #include "FileSystem/FileReadQueue.h"
 #include "JobSystem/WorkStealingThreadPool.h"
-#include "Logger/CallbackSink.h"
 #include "Logger/Logger.h"
 #include "Memory/AllocationCountScope.h"
 #include "UI/BackgroundImageCache.h"
@@ -18,6 +18,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -26,6 +27,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 using namespace GameEngine;
 
@@ -37,46 +39,24 @@ constexpr const char* kCss = R"(
 #root { display: flex; width: 128px; height: 128px; }
 #icon { width: 64px; height: 64px; background-image: url("icon.tga"); }
 )";
-constexpr const char* kWarningSubject = "UI: background image";
-constexpr const char* kWarningResult = "it stays blank";
+constexpr const char* kFailedLoadSubject = "UI: background image";
+constexpr const char* kFailedLoadResult = "it stays blank";
 constexpr int kPaints = 60;
 constexpr int kMaxWaitPaints = 2000;
 constexpr uint32_t kSeededTextureId = 0xCAFEBABEu;
 
-// Counts the log lines that report a background image that stays blank.
-struct FailedLoadWarnings
+bool IsFailedLoadReport(const std::string& line)
 {
-    Logger::CallbackSink* Sink = nullptr;
-    std::uint64_t CallbackId = 0;
-    std::shared_ptr<std::atomic<int>> Count = std::make_shared<std::atomic<int>>(0);
-
-    FailedLoadWarnings()
-    {
-        Logger::Log::Initialize({});
-        auto sink = std::make_unique<Logger::CallbackSink>();
-        Sink = sink.get();
-        CallbackId = Sink->RegisterCallback(
-            [count = Count](const Logger::LogMessage& message)
-            {
-                if (message.Message.find(kWarningSubject) != std::string::npos &&
-                    message.Message.find(kWarningResult) != std::string::npos)
-                    count->fetch_add(1);
-            });
-        Logger::Log::AddSink(std::move(sink));
-    }
-    ~FailedLoadWarnings() { Sink->UnregisterCallback(CallbackId); }
-
-    int Read() const
-    {
-        Logger::Log::Flush();
-        return Count->load();
-    }
-};
+    return line.find(kFailedLoadSubject) != std::string::npos && line.find(kFailedLoadResult) != std::string::npos;
+}
 
 // One raster image drawn by one element, painted through the render graph the
 // way the editor paints. The image file is not a TGA, so its load fails.
 struct BrokenImageFixture
 {
+    // Declared first: the capture outlives every object that logs.
+    std::vector<std::string> LogLines;
+    TestLog::ScopedLogCapture LogCapture{&LogLines};
     std::filesystem::path Root;
     std::filesystem::path ImagePath;
     JobSystem::WorkStealingThreadPool Pool{2};
@@ -85,7 +65,6 @@ struct BrokenImageFixture
     GUID Guid;
     std::unique_ptr<UIManager> Ui;
     std::unique_ptr<UiRgHarness> Rg;
-    FailedLoadWarnings Warnings;
 
     bool Build(Rendering::IDevice* device, const char* name)
     {
@@ -127,12 +106,26 @@ struct BrokenImageFixture
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
 
+    // The log lines that report this image as blank. A worker logs only before
+    // the load completes, so read once no load is in flight.
+    int FailedLoadReports() const
+    {
+        Logger::Log::Flush();
+        return static_cast<int>(std::count_if(LogLines.begin(), LogLines.end(), IsFailedLoadReport));
+    }
+
+    // The load failed and its completion ran: nothing is in flight.
+    bool LoadHasFailed() const
+    {
+        return Assets.IsLoadSuppressed(Guid) && Ui->BackgroundImages().PendingCount() == 0;
+    }
+
     // Paints until the first load has failed and said so.
     bool PaintUntilTheFirstLoadFails()
     {
-        for (int i = 0; i < kMaxWaitPaints && Warnings.Read() == 0; ++i)
+        for (int i = 0; i < kMaxWaitPaints && !LoadHasFailed(); ++i)
             Frame();
-        return Warnings.Read() == 1;
+        return FailedLoadReports() == 1;
     }
 
     // Paints until a paint starts the load. The completion stays in the
@@ -151,7 +144,7 @@ struct BrokenImageFixture
         UITesting::WriteSolidTga(ImagePath, 4, 4, 255, 255, 255);
         Assets.ClearLoadSuppressed(Guid);
         Assets.GetEventDispatcher().DispatchEvent(
-            AssetEvent(AssetEventType::AssetModified, Guid, AssetType::Texture, ImagePath.string()));
+            AssetEvent(AssetEventType::AssetModified, Guid, AssetType::Texture, ImagePath));
     }
 };
 
@@ -177,7 +170,7 @@ TEST(UIBackgroundImageFailedLoad, LoadsOnceAndWarnsOnce)
     }
 
     EXPECT_EQ(paintsThatLoad, 0);
-    EXPECT_EQ(fx.Warnings.Read(), 1);
+    EXPECT_EQ(fx.FailedLoadReports(), 1);
     EXPECT_FALSE(fx.Ui->BackgroundImages().HasRasterForTesting(fx.Guid));
 }
 
@@ -220,7 +213,7 @@ TEST(UIBackgroundImageFailedLoad, AFailedLoadThatCompletesAfterAChangeDoesNotBlo
     for (int i = 0; i < kMaxWaitPaints && !fx.Ui->BackgroundImages().HasRasterForTesting(fx.Guid); ++i)
         fx.Frame();
     EXPECT_TRUE(fx.Ui->BackgroundImages().HasRasterForTesting(fx.Guid));
-    EXPECT_EQ(fx.Warnings.Read(), 0);
+    EXPECT_EQ(fx.FailedLoadReports(), 0);
 }
 
 // A failed image answers a request at once with no texture and starts no load.
@@ -248,7 +241,7 @@ TEST(UIBackgroundImageFailedLoad, ARequestForAFailedImageAnswersAtOnce)
     }
 
     EXPECT_EQ(answers, kPaints);
-    EXPECT_EQ(fx.Warnings.Read(), 1);
+    EXPECT_EQ(fx.FailedLoadReports(), 1);
 }
 
 // A load with no texture that completes after the image has a texture leaves
@@ -278,7 +271,7 @@ TEST(UIBackgroundImageFailedLoad, AnEmptyCompletionKeepsATextureThatIsAlreadyThe
                                       [&answered](Rendering::TextureHandle handle, uint32_t, uint32_t)
                                       { answered = handle; });
     EXPECT_EQ(answered.id, kSeededTextureId);
-    EXPECT_EQ(fx.Warnings.Read(), 0);
+    EXPECT_EQ(fx.FailedLoadReports(), 0);
 }
 
 namespace GameEngine::UI

@@ -106,12 +106,19 @@ TextureHandle RGResourcePool::GetOrCreateTexture(std::string_view name, const Te
                 *outNeedsFreshInit = e.NeedsFreshInit;
             return e.Handle;
         }
+        const TextureHandle h = m_Device->CreateTexture(wanted);
+        if (!h.IsValid())
+        {
+            if (outNeedsFreshInit)
+                *outNeedsFreshInit = false;
+            return h;
+        }
         // Old may be in flight — its views go with it, not before it.
         m_DeferredTex.push_back({e.Handle, frameIndex, std::move(e.MipViews)});
         e.MipViews.clear();
         m_TexNameByHandle.erase(e.Handle);
-        e.Handle = m_Device->CreateTexture(wanted);
-        m_TexNameByHandle[e.Handle] = name;
+        e.Handle = h;
+        m_TexNameByHandle[h] = name;
         e.Desc = wanted;
         e.Desc.debugName = nullptr; // callers pass stack strings; never store the pointer
         e.Bytes = EstimateBytes(wanted);
@@ -120,18 +127,24 @@ TextureHandle RGResourcePool::GetOrCreateTexture(std::string_view name, const Te
         e.NeedsFreshInit = true;
         if (outNeedsFreshInit)
             *outNeedsFreshInit = true;
-        return e.Handle;
+        return h;
+    }
+    const TextureHandle h = m_Device->CreateTexture(desc);
+    if (!h.IsValid())
+    {
+        if (outNeedsFreshInit)
+            *outNeedsFreshInit = false;
+        return h;
     }
     TexEntry e{};
-    e.Handle = m_Device->CreateTexture(desc);
+    e.Handle = h;
     e.Desc = desc;
     e.Desc.debugName = nullptr; // callers pass stack strings; never store the pointer
     e.Bytes = EstimateBytes(desc);
     e.LastUsedFrame = frameIndex;
     e.State = ResourceState::Undefined;
     e.NeedsFreshInit = true;
-    const TextureHandle h = e.Handle;
-    m_Tex.emplace(std::string(name), e);
+    m_Tex.emplace(std::string(name), std::move(e));
     m_TexNameByHandle[h] = name;
     if (outNeedsFreshInit)
         *outNeedsFreshInit = true;
@@ -155,8 +168,15 @@ BufferHandle RGResourcePool::GetOrCreateBuffer(std::string_view name, const Buff
                 *outNeedsZeroInit = e.NeedsZeroInit;
             return e.Handle;
         }
+        const BufferHandle h = m_Device->CreateBuffer(desc);
+        if (!h.IsValid())
+        {
+            if (outNeedsZeroInit)
+                *outNeedsZeroInit = false;
+            return h;
+        }
         m_DeferredBuf.push_back({e.Handle, frameIndex});
-        e.Handle = m_Device->CreateBuffer(desc);
+        e.Handle = h;
         e.Desc = desc;
         e.Desc.debugName = nullptr; // callers pass stack strings; never store the pointer
         e.Bytes = EstimateBytes(desc);
@@ -166,17 +186,23 @@ BufferHandle RGResourcePool::GetOrCreateBuffer(std::string_view name, const Buff
         e.ContentKey = 0;
         if (outNeedsZeroInit)
             *outNeedsZeroInit = true;
-        return e.Handle;
+        return h;
+    }
+    const BufferHandle h = m_Device->CreateBuffer(desc);
+    if (!h.IsValid())
+    {
+        if (outNeedsZeroInit)
+            *outNeedsZeroInit = false;
+        return h;
     }
     BufEntry e{};
-    e.Handle = m_Device->CreateBuffer(desc);
+    e.Handle = h;
     e.Desc = desc;
     e.Desc.debugName = nullptr; // callers pass stack strings; never store the pointer
     e.Bytes = EstimateBytes(desc);
     e.LastUsedFrame = frameIndex;
     e.State = ResourceState::Undefined;
     e.NeedsZeroInit = true;
-    const BufferHandle h = e.Handle;
     m_Buf.emplace(std::string(name), e);
     if (outNeedsZeroInit)
         *outNeedsZeroInit = true;

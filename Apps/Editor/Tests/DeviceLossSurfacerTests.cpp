@@ -170,6 +170,7 @@ TEST(DeviceLossSurfacer, AnswerIsAppliedOnALaterPollOnThePollingThread)
     actions.SaveAll = [&] {
         savedAll = true;
         savedOn = std::this_thread::get_id();
+        return std::string{};
     };
     actions.ExitApp = [&] { exited = true; };
 
@@ -189,6 +190,84 @@ TEST(DeviceLossSurfacer, AnswerIsAppliedOnALaterPollOnThePollingThread)
     EXPECT_TRUE(savedAll);
     EXPECT_TRUE(exited);
     EXPECT_EQ(savedOn, pollingThread);
+}
+
+// A save that has something to say does not exit. A second prompt shows its text and offers the same exit without it.
+TEST(DeviceLossSurfacer, ASaveThatLeavesADocumentAsksBeforeItExits)
+{
+    std::mutex mutex;
+    std::vector<std::string> messages;
+    const std::vector<int> answers{0, 0, 1}; // Save All & Restart, Save Again, Restart Anyway
+    DeviceLossSurfacer surfacer(
+        [&](const std::string&, const std::string& message, const std::vector<std::string>&, int)
+        {
+            const std::lock_guard<std::mutex> lock(mutex);
+            messages.push_back(message);
+            return answers.at(messages.size() - 1);
+        });
+    int saves = 0;
+    int restarts = 0;
+    int closes = 0;
+    DeviceLossSurfacer::Actions actions;
+    actions.SaveAll = [&]
+    {
+        ++saves;
+        return std::string("'House.scene' was not saved: the disk is full.");
+    };
+    actions.RestartAndExit = [&]
+    {
+        ++restarts;
+        EXPECT_EQ(saves, 2) << "the editor exits before the user chose to leave the documents";
+    };
+    actions.ExitApp = [&] { ++closes; };
+
+    const auto deadline = Clock::now() + Ms(2000);
+    while (restarts == 0 && Clock::now() < deadline)
+    {
+        surfacer.Poll(DeviceHealth::Failed, nullptr, actions);
+        std::this_thread::sleep_for(Ms(1));
+    }
+
+    EXPECT_EQ(restarts, 1);
+    EXPECT_EQ(closes, 0);
+    ASSERT_EQ(messages.size(), 3u);
+    EXPECT_EQ(messages[1], "'House.scene' was not saved: the disk is full.");
+    EXPECT_EQ(messages[2], messages[1]);
+    for (int i = 0; i < 50; ++i)
+        surfacer.Poll(DeviceHealth::Failed, nullptr, actions);
+    EXPECT_EQ(restarts, 1) << "the answer was applied again";
+}
+
+// macOS and Linux show no such dialog and give the default answer at once, and the web shows its text only. The work is
+// saved once, and the editor stays, because nobody chose to leave without the rest.
+TEST(DeviceLossSurfacer, WithoutASystemDialogTheSaveRunsOnce)
+{
+    std::atomic<int> prompts{0};
+    DeviceLossSurfacer surfacer(
+        [&prompts](const std::string&, const std::string&, const std::vector<std::string>&, int defaultButton)
+        {
+            prompts.fetch_add(1);
+            return defaultButton;
+        });
+    int saves = 0;
+    int exits = 0;
+    DeviceLossSurfacer::Actions actions;
+    actions.SaveAll = [&saves]
+    {
+        ++saves;
+        return std::string("'House.scene' was not saved: the disk is full.");
+    };
+    actions.RestartAndExit = [&exits] { ++exits; };
+    actions.ExitApp = [&exits] { ++exits; };
+
+    for (int i = 0; i < 200; ++i)
+    {
+        surfacer.Poll(DeviceHealth::Failed, nullptr, actions);
+        std::this_thread::sleep_for(Ms(1));
+    }
+    EXPECT_EQ(saves, 1);
+    EXPECT_EQ(prompts.load(), 2);
+    EXPECT_EQ(exits, 0);
 }
 
 // Non-terminal health must not prompt at all — the toast path owns those.

@@ -1,0 +1,6 @@
+<!-- A row of the Spline inspector's control point list (Inspectors/Spline/PointList/SplinePointList.cpp): the point's
+     index and its location. The ids are the contract with that file. -->
+<UIElement class="spline-point-row">
+  <Label id="SplinePointRowName" class="spline-point-row-name" />
+  <Label id="SplinePointRowPosition" class="spline-point-row-position" />
+</UIElement>

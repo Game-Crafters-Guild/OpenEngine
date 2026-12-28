@@ -1,6 +1,7 @@
 #version 450
 
 #include "Includes/compat_profile.glsl"
+#include "Includes/ibl_sampling.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -20,20 +21,12 @@ const uint  SAMPLE_COUNT = 128u;
 layout(constant_id = 0) const uint kSpecBaseSizeBits = 256u;
 layout(constant_id = 1) const uint kSpecMipCountBits = 5u;
 
-float RadicalInverse_VdC(uint bits)
+// The dispatch writes the faces faceBase .. faceBase + groupCountZ - 1. A whole bake dispatches six
+// faces from face 0; the sky's spread bake dispatches one face a frame.
+layout(push_constant) uniform PushConstants
 {
-    bits = (bits << 16u) | (bits >> 16u);
-    bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
-    bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
-    bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
-    bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
-    return float(bits) * 2.3283064365386963e-10; // / 0x100000000
-}
-
-vec2 Hammersley(uint i, uint N)
-{
-    return vec2(float(i) / float(N), RadicalInverse_VdC(i));
-}
+    uint faceBase;
+};
 
 vec3 CubemapDirection(int face, vec2 uv)
 {
@@ -46,26 +39,6 @@ vec3 CubemapDirection(int face, vec2 uv)
     if (face == 3) return normalize(vec3( u, -1.0,  v)); // -Y
     if (face == 4) return normalize(vec3( u,  v,  1.0)); // +Z
     return             normalize(vec3(-u,  v, -1.0));    // -Z
-}
-
-void BuildTangentBasis(vec3 N, out vec3 T, out vec3 B)
-{
-    vec3 up = (abs(N.z) < 0.999) ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
-    T = normalize(cross(up, N));
-    B = cross(N, T);
-}
-
-vec3 ImportanceSampleGGX(vec2 Xi, float roughness, vec3 N)
-{
-    float a = roughness * roughness;
-    float phi = 2.0 * PI * Xi.x;
-    float cosTheta = sqrt((1.0 - Xi.y) / (1.0 + (a * a - 1.0) * Xi.y));
-    float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
-
-    vec3 H = vec3(cos(phi) * sinTheta, sin(phi) * sinTheta, cosTheta);
-    vec3 T, B;
-    BuildTangentBasis(N, T, B);
-    return normalize(H.x * T + H.y * B + H.z * N);
 }
 
 // Radiance sanitize: NaN -> 0, clamp to the fp16 finite maximum so a diverged
@@ -81,7 +54,7 @@ vec3 GE_SanitizeRadiance(vec3 c)
 void main()
 {
     ivec3 size = GE_ARRAY_IMAGE_SIZE(uSpecEnv, 6);
-    ivec3 gid  = ivec3(gl_GlobalInvocationID);
+    ivec3 gid  = ivec3(gl_GlobalInvocationID) + ivec3(0, 0, int(faceBase));
     if (gid.x >= size.x || gid.y >= size.y || gid.z >= size.z) return;
 
     vec2 uv   = (vec2(gid.xy) + vec2(0.5)) / vec2(size.xy);

@@ -4,6 +4,7 @@
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Logger/Logger.h"
 #include "Scripting/ScriptManager.h"
+#include "Types/PathUtils.h"
 
 #include <chrono>
 #include <condition_variable>
@@ -25,6 +26,13 @@ HotReloadPipeline::PipelineStats SubmissionRefused() {
     refused.result = HotReloadResult::Cancelled;
     refused.errorMessage = "Pipeline stages could not be submitted (thread pool shutting down)";
     return refused;
+}
+
+HotReloadPipeline::PipelineStats NothingToCompile() {
+    HotReloadPipeline::PipelineStats current;
+    current.success = true;
+    current.result = HotReloadResult::AlreadyCurrent;
+    return current;
 }
 
 std::chrono::milliseconds ToMilliseconds(std::chrono::steady_clock::duration duration) {
@@ -56,7 +64,6 @@ struct HotReloadPipeline::Run {
     // The "Script compiles" job. A failed compile throws, which fails the
     // handle with the compiler's message.
     void CompileAndRead(CompilationTask& compilation, Jobs::IAssemblyLoader* loader) {
-        CompileStarted.store(true);
         compilation.Execute();
         CompileEnd = std::chrono::steady_clock::now();
         AssemblyBytes = ReadAssemblyBytes(AssemblyPath, loader, CancelToken.get());
@@ -67,6 +74,9 @@ struct HotReloadPipeline::Run {
     // terminal at submission added no dependency edge) or the preparation failed; the run
     // then ends with its reason and never reaches the swap.
     void Prepare(const JobSystem::TaskHandle& compile) {
+        if (Published.load()) {
+            return; // The run was not needed, or it was cancelled.
+        }
         if (!compile.IsCompleted()) {
             throw std::runtime_error("The compile did not complete");
         }
@@ -156,9 +166,10 @@ void HotReloadPipeline::JoinRuns() {
     m_Lifetime->CloseAndWait();
 }
 
-std::future<HotReloadPipeline::PipelineStats> HotReloadPipeline::ExecuteAsync(const String& assemblyPath) {
+std::future<HotReloadPipeline::PipelineStats> HotReloadPipeline::ExecuteAsync(const std::filesystem::path& assembly,
+                                                                              std::function<bool()> isNeeded) {
     auto run = std::make_shared<Run>();
-    run->AssemblyPath = assemblyPath;
+    run->AssemblyPath = PathToNativeUtf8(assembly);
     std::future<PipelineStats> result = run->Result.get_future();
 
     // Last wins: the run in flight is superseded before this one starts.
@@ -176,16 +187,23 @@ std::future<HotReloadPipeline::PipelineStats> HotReloadPipeline::ExecuteAsync(co
         CancelRun(*superseded, supersededStages, HotReloadResult::CancelledByNewOperation, "Superseded by newer change");
     }
     m_Progress.store(0.0f);
-    Logger::Log::Info("🚀 Starting async hot-reload pipeline for: {}", assemblyPath);
+    Logger::Log::Info("Starting async hot-reload pipeline for: {}", run->AssemblyPath);
 
     // Stage 1 is one "Script compiles" job that compiles and reads the bytes:
     // it queues behind any other compile of the process instead of meeting it
     // at the compile server's pipe, and it holds no compute worker.
-    auto compilation = std::make_unique<CompilationTask>(assemblyPath, m_CompilerFactory ? m_CompilerFactory() : nullptr,
+    auto compilation = std::make_unique<CompilationTask>(run->AssemblyPath, m_CompilerFactory ? m_CompilerFactory() : nullptr,
                                                          run->CancelToken);
     std::unique_ptr<Jobs::IAssemblyLoader> loader = m_LoaderFactory ? m_LoaderFactory() : nullptr;
     JobSystem::TaskHandle compile = m_Compiles.Submit(
-        [run, compilation = std::move(compilation), loader = std::move(loader)] { run->CompileAndRead(*compilation, loader.get()); });
+        [this, run, isNeeded = std::move(isNeeded), compilation = std::move(compilation), loader = std::move(loader)] {
+            run->CompileStarted.store(true);
+            if (isNeeded && !isNeeded()) {
+                Publish(*run, NothingToCompile());
+            } else {
+                run->CompileAndRead(*compilation, loader.get());
+            }
+        });
     if (!compile.IsValid()) {
         Publish(*run, SubmissionRefused());
         return result;
@@ -256,9 +274,12 @@ void HotReloadPipeline::StartSwap(const std::shared_ptr<Run>& run) {
 
     // With no frame loop (no engine, or a standalone host such as dotnet
     // test) no main thread pumps the queue or ticks managed code, so the swap
-    // runs here.
+    // runs here. An engine that still initializes pumps it later.
+    // IsInitializing first: an engine that becomes ready between the two reads
+    // is then seen as initialized.
     auto& engine = EngineCore::GetInstance();
-    if (!engine.IsInitialized() || engine.IsStandaloneHosted()) {
+    const bool hasEngine = engine.IsInitializing() || engine.IsInitialized();
+    if (!hasEngine || engine.IsStandaloneHosted()) {
         RunSwap(*run);
         return;
     }
@@ -276,7 +297,7 @@ void HotReloadPipeline::StartSwap(const std::shared_ptr<Run>& run) {
 void HotReloadPipeline::RunSwap(Run& run) {
     // Cancel and supersede end the run first; its swap then never runs.
     if (run.Published.load() || run.CancelToken->load()) {
-        Logger::Log::Info("[Pipeline] ℹ️ Swap skipped: the run ended before the swap ran");
+        Logger::Log::Info("[Pipeline] Swap skipped: the run ended before the swap ran");
         return;
     }
     AssemblySwapTask swap(&m_ThreadPool, run.AssemblyPath, run.Preload, run.CancelToken);
@@ -363,14 +384,16 @@ bool HotReloadPipeline::Publish(Run& run, PipelineStats stats) {
         }
     }
 
-    if (stats.success) {
-        Logger::Log::Info("[Pipeline] ✅ Hot-reload pipeline completed in {}ms (compile {}ms, read {}ms, prepare {}ms, swap {}ms)",
+    if (stats.result == HotReloadResult::AlreadyCurrent) {
+        Logger::Log::Info("[Pipeline] Nothing to compile: the scripts did not change since their last build");
+    } else if (stats.success) {
+        Logger::Log::Info("[Pipeline] Hot-reload pipeline completed in {}ms (compile {}ms, read {}ms, prepare {}ms, swap {}ms)",
                           stats.totalDuration.count(), stats.compilationDuration.count(), stats.fileLoadDuration.count(),
                           stats.assemblyPrepDuration.count(), stats.swapDuration.count());
     } else if (IsCancellation(stats.result)) {
-        Logger::Log::Info("[Pipeline] ℹ️ Hot-reload pipeline cancelled: {}", stats.errorMessage);
+        Logger::Log::Info("[Pipeline] Hot-reload pipeline cancelled: {}", stats.errorMessage);
     } else {
-        Logger::Log::Error("[Pipeline] ❌ Hot-reload pipeline failed: {}", stats.errorMessage);
+        Logger::Log::Error("[Pipeline] Hot-reload pipeline failed: {}", stats.errorMessage);
     }
 
     if (m_RunCompletedCallback) {
@@ -406,7 +429,7 @@ void HotReloadPipeline::CancelOverdueRun(std::chrono::steady_clock::time_point n
     if (!run || now - run->Start < kRunTimeout) {
         return;
     }
-    Logger::Log::Error("[Pipeline] ❌ Pipeline timeout after {}ms", ToMilliseconds(kRunTimeout).count());
+    Logger::Log::Error("[Pipeline] Pipeline timeout after {}ms", ToMilliseconds(kRunTimeout).count());
     CancelRun(*run, stages, HotReloadResult::UnknownError, "Pipeline execution timeout");
 }
 

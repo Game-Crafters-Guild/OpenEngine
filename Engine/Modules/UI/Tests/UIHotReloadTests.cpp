@@ -15,10 +15,12 @@
 #include "UI/Controls/Mount.h"
 #include "UI/Controls/TextField.h"
 #include "Rendering/Core/Device.h"
+#include "UIHotReloadTestAccess.h"
 #include "UIRgTestHarness.h"
 #include "Assets/AssetManager.h"
 #include "FileSystem/FileReadQueue.h"
 #include "AssetCore/AssetEvents.h"
+#include "Types/PathUtils.h"
 
 #include <gtest/gtest.h>
 #include <chrono>
@@ -155,11 +157,10 @@ TEST(UIHotReloadTests, ImportGraphTraversal_NoCrash)
 	ui.AddStylesheet(styleA->GetStylesheetHandle());
 	auto hotReload = std::make_unique<UIHotReload>(ui, assets);
 
-	hotReload->RegisterStyleBinding(guidA, /*target=*/nullptr, UIHotReload::StyleBindMode::Global);
+	hotReload->RegisterStyleBinding(guidA, /*target=*/nullptr, styleA->GetCascadeHandles(assets));
 
-	// Exercise ApplyStyleReload on the imported GUID; this used to crash when mutating
-	// the import graph while iterating.
-	ASSERT_NO_THROW(hotReload->ApplyStyleNow(importedGuid));
+	// The reload of an imported style changes the import graph that its search for importers reads.
+	ASSERT_NO_THROW(UIHotReloadTestAccess::ApplyStyleReload(*hotReload, importedGuid));
 }
 
 TEST(UIHotReloadTests, AssetSaveReloadsStyleAndAppliesOnNextUpdate)
@@ -439,8 +440,8 @@ static bool OpenAndCloseStyledPanel(UIManager& ui, const UIStyleAsset& style)
 }
 
 // A panel that attaches a stylesheet and closes leaves a binding holding its
-// snapshots. With no style event to release them, the next registration does,
-// so a session that only opens and closes panels holds a bounded number of
+// snapshots. With no style event to release them, the next Update does, so a
+// session that only opens and closes panels holds a bounded number of
 // snapshots instead of one more per panel.
 TEST(UIHotReloadTests, ClosedPanelsDoNotAccumulateStylesheetSnapshotsWithoutStyleEvents)
 {
@@ -596,7 +597,7 @@ TEST(UIHotReloadTests, AssetReloadedEventAppliesStyleOnNextUpdate)
         f << "#root { width: 220px; height: 20px; }\n";
     }
     ASSERT_EQ(assets.ReloadAssetNow(guidA), ReloadOutcome::Reloaded);
-    assets.GetEventDispatcher().DispatchEvent(AssetEvent(AssetEventType::AssetReloaded, guidA, AssetType::UIStyle, pathA.string()));
+    assets.GetEventDispatcher().DispatchEvent(AssetEvent(AssetEventType::AssetReloaded, guidA, AssetType::UIStyle, pathA));
 
     ui.Update(0.0f, /*interactive=*/false);
     DriveUiRender(ui, rg);
@@ -811,6 +812,68 @@ TEST(UIHotReloadTests, ImportedLeaf_ModifiedStillPropagatesAfterProjectRebind)
     fs::remove_all(root, ec);
 }
 
+// The folder name holds letters outside the code page. The layout loads through the manager and
+// through its own file read. The manager that reloads the layout announces the reload with the
+// path of the file.
+TEST(UIHotReloadTests, ALayoutReloadInAFolderWithLettersOutsideTheCodePageAnnouncesThePathOfTheFile)
+{
+    auto dev = MakeHeadlessDevice();
+    if (!dev)
+    {
+        GTEST_SKIP() << "No device";
+    }
+    UIRegistration::RegisterBuiltInControls();
+
+    namespace fs = std::filesystem;
+    const fs::path assetRoot = fs::temp_directory_path() / PathFromUtf8("ui_hot_reload_\xCE\xA9\xD7\x90");
+    std::error_code ec;
+    fs::remove_all(assetRoot, ec);
+    fs::create_directories(assetRoot);
+    const fs::path layoutPath = assetRoot / "two_scripts.uxml";
+    {
+        std::ofstream f(layoutPath);
+        f << "<UIElement id=\"root\"><Label id=\"lbl\">Hello</Label></UIElement>\n";
+    }
+
+    JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
+    AssetManager assets;
+    ASSERT_TRUE(assets.Initialize(assetRoot, &readQueue));
+    ASSERT_TRUE(assets.GetRegistry().RegisterAsset(layoutPath));
+    const GUID layoutGuid = assets.GetRegistry().GetAssetGUID(layoutPath);
+    ASSERT_FALSE(layoutGuid.IsNull());
+    auto* layout = dynamic_cast<UILayoutAsset*>(assets.LoadAssetAsync(layoutGuid, AssetLoadPriority::Normal).get().get());
+    ASSERT_NE(layout, nullptr);
+    UILayoutAsset direct(GUID::Generate(), layoutPath);
+    ASSERT_TRUE(direct.Load());
+    EXPECT_NE(direct.GetRoot(), nullptr);
+    UIManager ui(dev.get(), &assets);
+    ASSERT_TRUE(ui.LoadLayoutFromAsset(*layout));
+    ui.Update(0.0f, /*interactive=*/false);
+
+    std::vector<fs::path> reloadedPaths;
+    const uint32 handle = assets.GetEventDispatcher().AddCallback(
+        [&reloadedPaths, layoutGuid](const AssetEvent& e)
+        {
+            if (e.EventType == AssetEventType::AssetReloaded && e.AssetGuid == layoutGuid)
+                reloadedPaths.push_back(e.AssetPath);
+        });
+    {
+        std::ofstream f(layoutPath);
+        f << "<UIElement id=\"root\"><Label id=\"lbl\">World</Label></UIElement>\n";
+    }
+    assets.GetEventDispatcher().DispatchEvent(
+        AssetEvent(AssetEventType::AssetModified, layoutGuid, AssetType::UILayout, layoutPath));
+    ui.Update(0.0f, /*interactive=*/false);
+    assets.GetEventDispatcher().RemoveCallback(handle);
+
+    ASSERT_EQ(reloadedPaths.size(), 1u);
+    // The check compares files, because the folder for temporary files can have two spellings.
+    EXPECT_TRUE(fs::equivalent(reloadedPaths.front(), layoutPath, ec)) << PathToUtf8(reloadedPaths.front());
+    assets.Shutdown();
+    fs::remove_all(assetRoot, ec);
+}
+
 TEST(UIHotReloadTests, AssetModifiedEventReloadsLayoutAndReconcilesOnNextUpdate)
 {
     auto dev = MakeHeadlessDevice();
@@ -884,7 +947,7 @@ TEST(UIHotReloadTests, AssetModifiedEventReloadsLayoutAndReconcilesOnNextUpdate)
              "</UIElement>\n";
     }
     assets.GetEventDispatcher().DispatchEvent(
-        AssetEvent(AssetEventType::AssetModified, guidLayout, AssetType::UILayout, pathLayout.string()));
+        AssetEvent(AssetEventType::AssetModified, guidLayout, AssetType::UILayout, pathLayout));
 
     // Next update should reload the asset and reconcile the live tree in-place.
     ui.Update(0.0f, /*interactive=*/false);
@@ -959,7 +1022,7 @@ TEST(UIHotReloadTests, TextureAssetReloadedEvictsBackgroundCache)
 
     // Dispatch AssetReloaded(Texture) and pump Update once.
     assets.GetEventDispatcher().DispatchEvent(
-        AssetEvent(AssetEventType::AssetReloaded, guid, AssetType::Texture, pngPath.string()));
+        AssetEvent(AssetEventType::AssetReloaded, guid, AssetType::Texture, pngPath));
 
     ui.Update(0.0f, /*interactive=*/false);
 
@@ -1007,7 +1070,7 @@ TEST(UIHotReloadTests, TextureAssetModifiedEvictsBackgroundCache)
     ASSERT_TRUE(ui.BackgroundImages().HasRasterForTesting(guid));
 
     assets.GetEventDispatcher().DispatchEvent(
-        AssetEvent(AssetEventType::AssetModified, guid, AssetType::Texture, pngPath.string()));
+        AssetEvent(AssetEventType::AssetModified, guid, AssetType::Texture, pngPath));
 
     ui.Update(0.0f, /*interactive=*/false);
 
@@ -1056,7 +1119,7 @@ TEST(UIHotReloadTests, FontAssetReloadedEvictsFontAtlasMapping)
     ASSERT_TRUE(ui.HasFontAtlasKeyForTesting(atlasKey));
 
     assets.GetEventDispatcher().DispatchEvent(
-        AssetEvent(AssetEventType::AssetReloaded, fontGuid, AssetType::Font, fontPath.string()));
+        AssetEvent(AssetEventType::AssetReloaded, fontGuid, AssetType::Font, fontPath));
 
     ui.Update(0.0f, /*interactive=*/false);
 
@@ -1214,7 +1277,7 @@ TEST(UIHotReloadTests, FoldoutExpandedSurvivesLayoutReload)
              "</UIElement>\n";
     }
     assets.GetEventDispatcher().DispatchEvent(
-        AssetEvent(AssetEventType::AssetModified, guidLayout, AssetType::UILayout, pathLayout.string()));
+        AssetEvent(AssetEventType::AssetModified, guidLayout, AssetType::UILayout, pathLayout));
 
     ui.Update(0.0f, /*interactive=*/false);
     DriveUiRender(ui, rg);
@@ -1278,7 +1341,7 @@ TEST(UIHotReloadTests, AccordionItemExpandedSurvivesLayoutReload)
              "</UIElement>\n";
     }
     assets.GetEventDispatcher().DispatchEvent(
-        AssetEvent(AssetEventType::AssetModified, guidLayout, AssetType::UILayout, pathLayout.string()));
+        AssetEvent(AssetEventType::AssetModified, guidLayout, AssetType::UILayout, pathLayout));
 
     ui.Update(0.0f, /*interactive=*/false);
     DriveUiRender(ui, rg);
@@ -1340,7 +1403,7 @@ TEST(UIHotReloadTests, TextFieldValueSurvivesLayoutReload)
              "</UIElement>\n";
     }
     assets.GetEventDispatcher().DispatchEvent(
-        AssetEvent(AssetEventType::AssetModified, guidLayout, AssetType::UILayout, pathLayout.string()));
+        AssetEvent(AssetEventType::AssetModified, guidLayout, AssetType::UILayout, pathLayout));
 
     ui.Update(0.0f, /*interactive=*/false);
     DriveUiRender(ui, rg);
@@ -1445,7 +1508,7 @@ TEST(UIHotReloadTests, ReconcileReplacesWhenOnlyTheTagDiffers)
              "</UIElement>\n";
     }
     assets.GetEventDispatcher().DispatchEvent(
-        AssetEvent(AssetEventType::AssetModified, guid, AssetType::UILayout, path.string()));
+        AssetEvent(AssetEventType::AssetModified, guid, AssetType::UILayout, path));
     ui.Update(0.0f, /*interactive=*/false);
     DriveUiRender(ui, rg);
 
@@ -1517,7 +1580,7 @@ TEST(UIHotReloadTests, ReconcilePreservesAnElementWhoseTagIsUnchanged)
              "</UIElement>\n";
     }
     assets.GetEventDispatcher().DispatchEvent(
-        AssetEvent(AssetEventType::AssetModified, guid, AssetType::UILayout, path.string()));
+        AssetEvent(AssetEventType::AssetModified, guid, AssetType::UILayout, path));
     ui.Update(0.0f, /*interactive=*/false);
     DriveUiRender(ui, rg);
 
@@ -1637,7 +1700,7 @@ TEST(UIHotReloadTests, ReconcileAnnouncesToTheBoundTargetAfterReplacingElements)
              "</UIElement>\n";
     }
     assets.GetEventDispatcher().DispatchEvent(
-        AssetEvent(AssetEventType::AssetModified, guidA, AssetType::UILayout, pathA.string()));
+        AssetEvent(AssetEventType::AssetModified, guidA, AssetType::UILayout, pathA));
     ui.Update(0.0f, /*interactive=*/false);
     DriveUiRender(ui, rg);
 
@@ -1928,7 +1991,7 @@ TEST(UIHotReloadTests, ControlSheetLosesEqualSpecificityTieToHostSheetAcrossRelo
     std::ofstream(controlPath, std::ios::trunc) << ".probe { width: 60px; height: 30px; }\n";
     ASSERT_EQ(assets.ReloadAssetNow(controlGuid), ReloadOutcome::Reloaded);
     assets.GetEventDispatcher().DispatchEvent(
-        AssetEvent(AssetEventType::AssetReloaded, controlGuid, AssetType::UIStyle, controlPath.string()));
+        AssetEvent(AssetEventType::AssetReloaded, controlGuid, AssetType::UIStyle, controlPath));
     ui.Update(0.0f, false);
     DriveUiRender(ui, rg);
     EXPECT_NEAR(probeRaw->GetLayoutHeight(), 30.0f, 1.0f) << "the reload did not reach the element";
@@ -1942,32 +2005,6 @@ TEST(UIHotReloadTests, ControlSheetLosesEqualSpecificityTieToHostSheetAcrossRelo
     EXPECT_NEAR(probeRaw->GetLayoutHeight(), 30.0f, 1.0f) << "the rebuilt control sheet does not style the element";
     EXPECT_NEAR(probeRaw->GetLayoutWidth(), 120.0f, 1.0f) << "the rebuilt control sheet won a tie against the host sheet";
 }
-
-namespace GameEngine
-{
-struct UIHotReloadTestAccess
-{
-    static size_t LayoutBindingCount(const UIManager& ui)
-    {
-        return ui.m_HotReload ? ui.m_HotReload->m_LayoutBindings.size() : 0u;
-    }
-
-    static size_t StyleBindingCount(const UIManager& ui)
-    {
-        return ui.m_HotReload ? ui.m_HotReload->m_StyleBindings.size() : 0u;
-    }
-
-    static size_t AppliedRootClassCount(const UIManager& ui)
-    {
-        if (!ui.m_HotReload)
-            return 0u;
-        size_t total = 0u;
-        for (const auto& binding : ui.m_HotReload->m_LayoutBindings)
-            total += binding.appliedRootClasses.size();
-        return total;
-    }
-};
-} // namespace GameEngine
 
 // Repeated menu-to-mission screen swaps leave UIHotReload with only live screens'
 // bindings and root classes, while a live detached panel keeps its binding.

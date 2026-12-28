@@ -10,7 +10,6 @@
 
 #include <algorithm>
 #include <cstring>
-#include <fstream>
 #include <string_view>
 
 #include "Types/FlatSet.h"
@@ -183,14 +182,9 @@ bool ShaderProgramIndex::Write(const std::filesystem::path& path, std::vector<En
 
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
-    const std::filesystem::path temp = FileSystem::MakeTemporarySiblingPath(path);
-    {
-        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-        if (!out.write(bytes.data(), static_cast<std::streamsize>(bytes.size())))
-            return fail("could not write the program index " + PathToUtf8(temp));
-    }
-    if (!FileSystem::PublishFile(temp, path))
-        return fail("could not publish the program index " + PathToUtf8(path));
+    std::string reason;
+    if (!FileSystem::ReplaceFileContents(path, bytes, &reason))
+        return fail("could not write the program index " + PathToUtf8(path) + ": " + reason);
     return true;
 }
 
@@ -317,5 +311,11 @@ void ShaderProgramIndex::CountLookup(bool served) const
 ShaderProgramIndex::Counts ShaderProgramIndex::GetCounts() const
 {
     return {m_Hits.load(std::memory_order_relaxed), m_Misses.load(std::memory_order_relaxed)};
+}
+
+bool ShaderProgramIndex::IsFirstMissOf(uint64_t inputKey) const
+{
+    std::lock_guard lock(m_MissedKeysMutex);
+    return m_MissedKeys.Insert(inputKey);
 }
 } // namespace GameEngine::Rendering

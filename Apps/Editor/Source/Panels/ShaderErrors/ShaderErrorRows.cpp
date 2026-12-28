@@ -70,7 +70,8 @@ bool ParseShaderDiagnosticLine(std::string_view line, std::string& outFile, size
                 break;
             }
         }
-        outFile = std::string(line.substr(0, fileEnd));
+        const std::string_view file = line.substr(0, fileEnd);
+        outFile = IsValidUtf8(file) ? std::string(file) : std::string();
         outLine = lineNo;
         outMessage = std::string(rest);
         return true;

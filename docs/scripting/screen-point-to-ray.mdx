@@ -44,7 +44,7 @@ Give the point in the units of `GetMousePosition` (see [Mouse position](../input
 - The direction has length 1, so a distance along the ray is in meters.
 - A perspective camera gives rays that spread from the camera. An orthographic camera gives parallel rays along its forward axis, each from its own point of the near plane.
 - The ray uses the camera as the renderer draws it: its field of view or orthographic size, its anamorphic squeeze, and its aspect ratio preset.
-- The active game camera is the one that the Game View and the Player draw: the first entity with an enabled `Camera` component.
+- The active game camera is the one that the Game View and the Player draw: of the active entities with an enabled `Camera` component, the one that stands first in the scene. That is the order of the Hierarchy with **Sort By** set to **Custom**. An entity that a script or a spawn makes stands after its siblings.
 
 ## No ray
 
@@ -71,11 +71,11 @@ On a click, cast the ray against the scene and select the entity it hits. The na
 namespace Input = GameEngine::Input::Script;
 namespace Mathematics = GameEngine::Mathematics;
 
-if (!Input::WasMouseButtonPressed(input, GameEngine::Input::MouseButton::Left) || !Input::IsPointerInWindow(input))
+if (!Input::WasMouseButtonPressed(GameEngine::Input::MouseButton::Left) || !Input::IsPointerInWindow())
     return;
 
 GameEngine::Rendering::Script::WorldRay cursorRay;
-if (!GameEngine::Rendering::Script::ScreenPointToRay(world, Input::GetMousePosition(input), cursorRay))
+if (!GameEngine::Rendering::Script::ScreenPointToRay(world, Input::GetMousePosition(), cursorRay))
     return; // no camera, or the cursor is in a black bar
 
 const Mathematics::WorldRay ray{cursorRay.origin, cursorRay.direction};

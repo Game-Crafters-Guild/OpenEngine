@@ -10,6 +10,7 @@
 #include "AssetCore/AssetTypes.h"
 #include "AssetCore/GUID.h"
 #include "Assets/AssetManager.h"
+#include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
 #include "Engine/AI/AiProgramLoader.h"
 #include "FileSystem/FileReadQueue.h"

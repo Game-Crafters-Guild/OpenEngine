@@ -3,6 +3,7 @@
 #include "MetalIndirectCount/MetalIndirectCountResources.h"
 
 #include <algorithm>
+#include <utility>
 
 namespace GameEngine
 {
@@ -26,8 +27,9 @@ size_t AlignUp(size_t value, size_t alignment)
 }
 } // namespace
 
-MetalIndirectCommandArena::MetalIndirectCommandArena(MetalIndirectCountResources& resources)
-    : m_Resources(resources)
+MetalIndirectCommandArena::MetalIndirectCommandArena(MetalIndirectCountResources& resources,
+                                                       NS::SharedPtr<MTL::ResidencySet> residency)
+    : m_Resources(resources), m_ResidencySet(std::move(residency))
 {
 }
 
@@ -40,6 +42,21 @@ MetalIndirectCommandArena::~MetalIndirectCommandArena()
     for (UploadPage& page : m_UploadPages)
     {
         page.Buffer->release();
+    }
+}
+
+void MetalIndirectCommandArena::ReserveCommands(uint32_t commands)
+{
+    while (static_cast<uint64_t>(m_CommandPages.size()) * kCommandPageCapacity < commands)
+    {
+        MTL::IndirectCommandBuffer* buffer = m_Resources.CreateCommandPage(kCommandPageCapacity);
+        if (buffer == nullptr)
+        {
+            return;
+        }
+        m_ResidencySet->addAllocation(buffer);
+        m_PagesAdded = true;
+        m_CommandPages.push_back(CommandPage{buffer, 0});
     }
 }
 
@@ -57,20 +74,7 @@ MetalIndirectCommandArena::CommandRange MetalIndirectCommandArena::AllocateComma
         }
         ++m_CurrentCommandPage;
     }
-    if (m_CommandPageRefused)
-    {
-        return CommandRange{};
-    }
-    MTL::IndirectCommandBuffer* buffer = m_Resources.CreateCommandPage(kCommandPageCapacity);
-    if (buffer == nullptr)
-    {
-        m_CommandPageRefused = true;
-        return CommandRange{};
-    }
-    const uint32_t taken = std::min(count, kCommandPageCapacity);
-    m_CommandPages.push_back(CommandPage{buffer, taken});
-    m_CurrentCommandPage = m_CommandPages.size() - 1;
-    return CommandRange{buffer, 0, taken};
+    return CommandRange{};
 }
 
 void MetalIndirectCommandArena::ReuseCommands()
@@ -80,7 +84,6 @@ void MetalIndirectCommandArena::ReuseCommands()
         page.Used = 0;
     }
     m_CurrentCommandPage = 0;
-    m_CommandPageRefused = false;
     m_UploadPageRefused = false;
 }
 
@@ -109,9 +112,21 @@ MetalIndirectCommandArena::UploadRange MetalIndirectCommandArena::AllocateUpload
         m_UploadPageRefused = true;
         return UploadRange{};
     }
+    m_ResidencySet->addAllocation(buffer);
+    m_PagesAdded = true;
     m_UploadPages.push_back(UploadPage{buffer, alignedBytes});
     m_CurrentUploadPage = m_UploadPages.size() - 1;
     return UploadRange{buffer, 0, static_cast<uint8_t*>(buffer->contents()), buffer->gpuAddress()};
+}
+
+void MetalIndirectCommandArena::BindResidency(MTL::CommandBuffer* buffer)
+{
+    if (m_PagesAdded)
+    {
+        m_ResidencySet->commit();
+        m_PagesAdded = false;
+    }
+    buffer->useResidencySet(m_ResidencySet.get());
 }
 
 void MetalIndirectCommandArena::Reset()

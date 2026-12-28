@@ -5,7 +5,7 @@
 // (stable GUID, content hash, resolved material GUID, mesh handle selector,
 // cluster-relative transform, chosen LOD, render layers), and the merged proxy
 // geometry per material submesh —
-// so repeat editor loads and the meshopt-free packaged Player skip the merge
+// so repeat editor loads skip the merge
 // entirely (design v0.2 §4.3, §10). Mirrors the .gelod discipline
 // (MeshLODCache.h): little-endian, magic + format version, atomic temp+rename
 // write, fully bounds-checked read that never applies an out-of-range index.
@@ -43,7 +43,8 @@ inline constexpr uint32 kHlodCacheFormatVersion = 3u;
 // Bump when the baker changes produced proxy geometry for an unchanged input +
 // config. Folded into ConfigHash so a baker change makes every prior cook a miss.
 // v2 preserves the selected authored LOD's RGBA instead of baking white.
-inline constexpr uint32 kHlodBakerVersion = 2u;
+// v3 takes the UV1 of an own-vertex level from that level: meshes with UV1 now keep own levels.
+inline constexpr uint32 kHlodBakerVersion = 3u;
 
 // Whole-file cache identity, persisted in the header.
 struct HlodCacheKey {

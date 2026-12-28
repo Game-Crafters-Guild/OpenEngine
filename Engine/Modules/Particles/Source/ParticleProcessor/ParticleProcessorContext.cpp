@@ -1,6 +1,7 @@
 #include "Particles/ParticleProcessor/ParticleProcessorRegistry.h"
 
 #include "Mathematics/Interpolation.h"
+#include "Processors/ParticleAnchorPlace.h"
 
 #include <algorithm>
 #include <cmath>
@@ -119,6 +120,27 @@ std::span<const float> ParticleProcessorContext::SampleInputs(const ParticleValu
         const auto custom = Channels.Get<float>(channel);
         for (size_t k = 0; k < count; ++k)
             out[k] = custom[Particles[k]];
+        break;
+    }
+    case ParticleDriver::DistanceToEmitter:
+    case ParticleDriver::DistanceToTarget1:
+    case ParticleDriver::DistanceToTarget2:
+    case ParticleDriver::DistanceToTarget3:
+    case ParticleDriver::DistanceToTarget4:
+    {
+        const auto distance = DistanceFrameOf(Emitter, input.Driver);
+        if (!distance)
+        {
+            // Nothing to be near: the end of the curves, which a repeating range would wrap to their start.
+            std::fill(out.begin(), out.end(), 1.0f);
+            return out;
+        }
+        const auto positions = Channels.Positions();
+        for (size_t k = 0; k < count; ++k)
+        {
+            const Vector3 offset = Emitter.SimulationToWorldPoint(positions[Particles[k]]) - distance->Origin;
+            out[k] = (offset - distance->Across * Vector3::Dot(offset, distance->Across)).Length();
+        }
         break;
     }
     case ParticleDriver::NormalizedAge:

@@ -5,10 +5,8 @@
 
 namespace GameEngine
 {
-// Standard, OS-correct directories for user data/caches/saves.
-//
-// These APIs are intentionally *paths-only*. Higher-level systems can build
-// preferences/settings persistence on top as needed.
+// Standard, OS-correct directories for user data/caches/saves. `appName` is UTF-8 text; a name that is not valid
+// UTF-8 gives the folder `App`.
 class StandardPaths
 {
   public:

@@ -135,18 +135,18 @@ BufferHandle MetalDevice::CreateBuffer(const BufferDesc& desc)
     }
 
     std::lock_guard<std::recursive_mutex> lock(m_ResourceMutex);
+    if ((wrapper.usage & BufferUsage::ShaderDeviceAddress) != BufferUsage::None)
+    {
+        if (!PrepareAddressSetChange())
+        {
+            buffer->release();
+            return INVALID_BUFFER_HANDLE;
+        }
+        m_DeviceAddressBuffers.push_back(buffer);
+    }
     if ((wrapper.usage & BufferUsage::Indirect) != BufferUsage::None)
     {
         m_IndirectArgumentBuffers.push_back(buffer);
-    }
-    if ((wrapper.usage & BufferUsage::ShaderDeviceAddress) != BufferUsage::None)
-    {
-        m_DeviceAddressBuffers.push_back(buffer);
-        if (m_BdaResidencySet != nullptr)
-        {
-            m_BdaResidencySet->addAllocation(static_cast<const MTL::Allocation*>(buffer));
-            m_ResidencyDirty = true;
-        }
     }
     return FromGeneric<BufferTag>(m_Buffers.Create(std::move(wrapper)));
 }
@@ -168,14 +168,9 @@ void MetalDevice::DestroyBuffer(BufferHandle handle)
     }
     if ((buf->usage & BufferUsage::ShaderDeviceAddress) != BufferUsage::None)
     {
-        m_DeviceAddressBuffers.erase(
-            std::remove(m_DeviceAddressBuffers.begin(), m_DeviceAddressBuffers.end(), buf->buffer),
-            m_DeviceAddressBuffers.end());
-        if (m_BdaResidencySet != nullptr && buf->buffer != nullptr)
-        {
-            m_BdaResidencySet->removeAllocation(static_cast<const MTL::Allocation*>(buf->buffer));
-            m_ResidencyDirty = true;
-        }
+        // Commands of this frame can hold the address and not be submitted yet, so the buffer stays in the address
+        // set until its release.
+        m_RetiredAddressBuffers[m_FrameIndex.load(std::memory_order_relaxed)].push_back(buf->buffer);
     }
     ScrubResidency(buf->buffer);
     DeferRelease(buf->buffer);
@@ -581,13 +576,56 @@ bool MetalDevice::IsPipelineAlive(PipelineHandle pipeline) const
     return m_Pipelines.IsValid(ToGeneric(pipeline));
 }
 
-bool MetalDevice::IsTextureFormatSupported(TextureFormat format, uint32_t /*usageFlags*/) const
+bool MetalDevice::IsTextureFormatSupported(TextureFormat format, uint32_t usageFlags) const
 {
-    // A format the engine can't map to an MTLPixelFormat can't be created at
-    // all; that mapping is the dominant gate. (Per-usage caps — e.g. a format
-    // usable as sampled but not as a render target — aren't probed here; texture
-    // creation still validates against the actual descriptor.)
-    return MetalMappings::ToMTLPixelFormat(format) != MTL::PixelFormatInvalid;
+    const MTL::PixelFormat mtlFormat = MetalMappings::ToMTLPixelFormat(format);
+    if (mtlFormat == MTL::PixelFormatInvalid)
+    {
+        return false;
+    }
+
+    const bool isCompressed = IsBlockCompressedFormat(format);
+    if (isCompressed && !m_Capabilities.supportsTextureCompressionBC)
+    {
+        return false;
+    }
+
+    // Both 24-bit depth formats map to 32-bit float depth, which has a different texel size.
+    // Refuse them; callers use preferredDepthAndStencilFormat.
+    if (format == TextureFormat::D24_UNORM_S8_UINT || format == TextureFormat::X8_D24_UNORM_PACK32)
+    {
+        return false;
+    }
+
+    if (usageFlags == 0)
+    {
+        return true;
+    }
+
+    const TextureUsage usage = static_cast<TextureUsage>(usageFlags);
+    const bool isDepthStencil = IsDepthFormat(format) || format == TextureFormat::S8_UINT;
+    const bool isSrgb = format == TextureFormat::RGBA8_SRGB || format == TextureFormat::BGRA8_SRGB ||
+                        format == TextureFormat::BC1_SRGB || format == TextureFormat::BC7_SRGB;
+
+    if ((usage & TextureUsage::DepthStencil) != TextureUsage::None && !isDepthStencil)
+    {
+        return false;
+    }
+    if ((usage & TextureUsage::RenderTarget) != TextureUsage::None && (isDepthStencil || isCompressed))
+    {
+        return false;
+    }
+    if ((usage & TextureUsage::UnorderedAccess) != TextureUsage::None &&
+        (isDepthStencil || isCompressed || isSrgb))
+    {
+        return false;
+    }
+    if ((usage & TextureUsage::ShaderResource) != TextureUsage::None && format == TextureFormat::S8_UINT)
+    {
+        return false;
+    }
+
+    return true;
 }
 
 TextureViewHandle MetalDevice::CreateTextureView(TextureHandle texture, const TextureViewDesc& desc)
@@ -804,7 +842,8 @@ void MetalDevice::DestroySampler(SamplerHandle handle)
 
 MetalDevice::StageLibraryCounts MetalDevice::GetStageLibraryCounts() const
 {
-    return {m_ShippedStageCount.load(std::memory_order_relaxed), m_CompiledStageCount.load(std::memory_order_relaxed)};
+    return {m_ShippedStageCount.load(std::memory_order_relaxed), m_CompiledStageCount.load(std::memory_order_relaxed),
+            m_ReusedVertexCount.load(std::memory_order_relaxed)};
 }
 
 MTL::Function* MetalDevice::NewStageFunction(const std::vector<uint8_t>& source, MetalShaderStage stage,
@@ -859,6 +898,15 @@ MTL::Function* MetalDevice::NewStageFunction(const std::vector<uint8_t>& source,
     {
         msl.assign(reinterpret_cast<const char*>(source.data()), source.size());
     }
+    if (stage == MetalShaderStage::Vertex)
+    {
+        if (MTL::Function* cached = m_VertexFunctions.Acquire(msl, entry))
+        {
+            m_ReusedVertexCount.fetch_add(1, std::memory_order_relaxed);
+            return cached;
+        }
+    }
+
     NS::Error* error = nullptr;
     MTL::CompileOptions* compileOptions = MakeMetalCompileOptions();
     const auto libraryStart = std::chrono::steady_clock::now();
@@ -878,6 +926,10 @@ MTL::Function* MetalDevice::NewStageFunction(const std::vector<uint8_t>& source,
     if (fn == nullptr)
     {
         Logger::Log::Error("MetalDevice: entry point '{}' not found in MSL source for '{}'", entry, debugName);
+    }
+    else if (stage == MetalShaderStage::Vertex)
+    {
+        m_VertexFunctions.Remember(std::move(msl), std::move(entry), fn);
     }
     return fn;
 }
@@ -1049,6 +1101,9 @@ PipelineHandle MetalDevice::CreateConcreteGraphicsPipeline(const GraphicsPipelin
     }
     pd->setRasterSampleCount(std::max<uint8_t>(1, fk.RasterizationSamples));
     pd->setAlphaToCoverageEnabled(gd.ColorBlend.alphaToCoverageEnable);
+    // Metal requires an explicit input primitive topology class for layered rendering
+    // (vertex shaders that write [[render_target_array_index]]).
+    pd->setInputPrimitiveTopology(MetalMappings::ToMTLPrimitiveTopologyClass(gd.Topology));
     // DrawIndexedIndirectCount runs indirect command buffer commands that
     // inherit this pipeline from the render encoder; Metal requires the
     // pipeline to opt in, and any graphics pipeline may issue such a draw.
@@ -1535,10 +1590,12 @@ void MetalDevice::UpdateDescriptorSet(DescriptorSetHandle descriptorSet, const D
                 m_AccelerationStructures->GetTlasDeviceAddress(update.accelerationStructures[i]);
             if (resourceId == 0)
             {
+                const ::GenerationalVector::Handle tlasHandle =
+                    ToGenerationalHandle<::GenerationalVector::Handle>(update.accelerationStructures[i]);
                 Logger::Log::Error(
-                    "MetalDevice::UpdateDescriptorSet: TLAS slot {} has no acceleration structure yet "
+                    "MetalDevice::UpdateDescriptorSet: TLAS slot {} (gen {}) has no acceleration structure yet "
                     "(binding {})",
-                    update.accelerationStructures[i].id, update.binding);
+                    tlasHandle.Index(), tlasHandle.Generation(), update.binding);
                 continue;
             }
             const uint32_t slotId =

@@ -132,3 +132,29 @@ TEST(SchedulerTests, ChainCancelMidwayPreventsFurtherSteps) {
     ASSERT_EQ(seen.size(), 1u);
 }
 
+
+namespace {
+int g_InvokedTasks = 0;
+
+// An owner's invoker: it counts each task and runs it.
+void CountingInvoker(std::function<void()>& task) {
+    ++g_InvokedTasks;
+    task();
+}
+} // namespace
+
+TEST(SchedulerTests, EachTaskRunsThroughTheOwnersInvoker) {
+    g_InvokedTasks = 0;
+    DefaultScheduler sch(&CountingInvoker);
+    std::vector<int> seen;
+    const auto t0 = Clock::now();
+    sch.ScheduleNext([&]{ seen.push_back(1); });
+    sch.ScheduleAt(t0, [&]{ seen.push_back(2); });
+    const TaskToken cancelled = sch.ScheduleNext([&]{ seen.push_back(3); });
+    ASSERT_TRUE(sch.Cancel(cancelled));
+    EXPECT_EQ(sch.ProcessDue(t0), 2u);
+    EXPECT_EQ(g_InvokedTasks, 2) << "a cancelled task never reaches the invoker";
+    ASSERT_EQ(seen.size(), 2u);
+    EXPECT_EQ(seen[0], 1);
+    EXPECT_EQ(seen[1], 2);
+}

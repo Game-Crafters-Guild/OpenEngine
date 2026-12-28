@@ -5,10 +5,12 @@
 #include "DayCycle/DayCycleUi.h"
 #include "DayCycle/DayCycleWorkingCopy.h"
 #include "FileSystem/SharedFileRead.h"
+#include "SceneView/SceneViewNoticeOverlay.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/Label.h"
 #include "UI/UIElement.h"
 #include "UI/UIEvents.h"
+#include "UnsavedDocuments/ChangedFileQuestion.h"
 
 #include <utility>
 
@@ -61,25 +63,47 @@ void FollowUnsavedMark(Label& caption, Button& save, const std::shared_ptr<DayCy
     });
 }
 
-void SaveOrCopy(const std::shared_ptr<DayCycleWorkingCopy>& profile, Label* caption,
+// Tells why a save or a reload failed: beside Save, and in a notice after the Inspector built its rows again.
+void ShowFailure(const UIElement::WeakRef<Label>& caption, const char* title, const std::string& reason)
+{
+    if (Label* shown = caption.Get())
+        shown->SetText(reason);
+    else
+        ShowSceneViewNoticeOrDialog(title, reason);
+}
+
+// `window` shows the questions. It stays when the Inspector builds its rows again while a question waits.
+void SaveOrCopy(const std::shared_ptr<DayCycleWorkingCopy>& profile, const UIElement::WeakRef<Label>& caption,
+                const UIElement::WeakRef<UIElement>& window,
                 const std::function<void(const std::filesystem::path&)>& onCopied)
 {
     std::string error;
     if (profile->GetSaveAction() == DayCycleSaveAction::SaveInPlace)
     {
-        if (!profile->Save(error) && caption)
-            caption->SetText(error);
+        const DocumentSave save = profile->Save(error);
+        UIElement* asked = window.Get();
+        if (save == DocumentSave::Failed)
+            ShowFailure(caption, "Day Cycle Profile not saved", error);
+        if (save == DocumentSave::ChangedOnDisk && asked)
+            AskAboutChangedDayCycleProfile(
+                *asked, profile,
+                [profile, caption, window, onCopied](const std::string& notReloaded)
+                {
+                    if (!notReloaded.empty())
+                        ShowFailure(caption, "Day Cycle Profile not reloaded", notReloaded);
+                    else if (profile->IsDirty())
+                        SaveOrCopy(profile, caption, window, onCopied);
+                });
         return;
     }
     const std::shared_ptr<DayCycleWorkingCopy> copy = profile->SaveCopy(error);
     if (!copy)
     {
-        if (caption)
-            caption->SetText(error);
+        ShowFailure(caption, "Day Cycle Profile not saved", error);
         return;
     }
-    if (caption)
-        caption->SetText("Saved as " + copy->GetPath().filename().string());
+    if (Label* shown = caption.Get())
+        shown->SetText("Saved as " + copy->GetPath().filename().string());
     if (onCopied)
         onCopied(copy->GetPath());
 }
@@ -124,7 +148,8 @@ UIElement& AddDayCycleSaveButton(UIElement& parent, const std::shared_ptr<DayCyc
     ShowUnsavedMark(*caption, *save, *profile);
     FollowUnsavedMark(*caption, *save, profile);
     save->SetOnClick([profile, ref = UIElement::MakeWeakRef(caption), onCopied = std::move(onCopied)](UIEvent&) {
-        SaveOrCopy(profile, ref.Get(), onCopied);
+        if (Label* clicked = ref.Get())
+            SaveOrCopy(profile, ref, UIElement::MakeWeakRef(&WindowRootOf(*clicked)), onCopied);
     });
     return *group;
 }

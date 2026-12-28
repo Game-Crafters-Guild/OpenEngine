@@ -92,15 +92,18 @@ bool OceanDynWaves::Initialize(IDevice* device)
 
     // Layout: UBO(0), prev-state sampler(1), output-state storage image(2),
     // seabed-depth sampler(3) for shallow-water attenuation.
-    m_Layout = DescriptorSetLayoutDesc{};
-    m_Layout.debugName = "OceanDynWaves_Set0";
+    m_SetDesc = {};
+    m_SetDesc.transient = true;
+    m_SetDesc.debugName = "OceanDynWaves_DS";
+    auto& layout = m_SetDesc.layout;
+    layout.debugName = "OceanDynWaves_Set0";
     auto addBinding = [&](uint32 binding, DescriptorType type) {
         DescriptorBinding b{};
         b.binding = binding;
         b.type = type;
         b.count = 1;
         b.shaderStages = kShaderStageCompute;
-        m_Layout.bindings.push_back(b);
+        layout.bindings.push_back(b);
     };
     addBinding(0, DescriptorType::UniformBuffer);
     addBinding(1, DescriptorType::CombinedImageSampler);
@@ -109,8 +112,8 @@ bool OceanDynWaves::Initialize(IDevice* device)
 
     ComputePipelineDesc cd{};
     cd.ComputeShader = shaderBytes;
-    Rendering::ApplyMetaImageShapeToLayout(result.meta, m_Layout);
-    cd.DescriptorSetLayouts.push_back(m_Device->InternDescriptorSetLayout(m_Layout));
+    Rendering::ApplyMetaImageShapeToLayout(result.meta, layout);
+    cd.DescriptorSetLayouts.push_back(m_Device->InternDescriptorSetLayout(layout));
     cd.DebugName = "OceanDynWaves";
     m_Pipe = m_Device->InternComputePipeline(cd);
     if (!m_Pipe.IsValid())
@@ -216,8 +219,19 @@ void OceanDynWaves::SetShallowWaterInputs(TextureHandle seabedDepth,
 }
 
 void OceanDynWaves::SetFrameInputs(const OceanWaveImpulseGPU* impulses, uint32 count,
-                                   float waveSpeed, float damping, float deltaTime)
+                                   float waveSpeed, float damping, float deltaTime,
+                                   uint32 bodyPushes, const OceanAnchor& anchor)
 {
+    for (uint32 i = 0u; i < m_PendingImpulseCount; ++i)
+    {
+        Mathematics::Vector4& center = m_Params.Impulses[i].CenterRadiusAmp;
+        const Mathematics::Vector3 moved =
+            OceanPointInAnchor(Mathematics::Vector3(center[0], 0.0f, center[1]), m_ImpulseAnchor, anchor);
+        center[0] = moved.x;
+        center[1] = moved.z;
+    }
+    m_ImpulseAnchor = anchor;
+
     const uint32 n = std::min(count, kMaxOceanWaveImpulses);
     if (n > 0)
         m_SimulatedSecondsSinceImpulse = 0.0f;
@@ -226,9 +240,26 @@ void OceanDynWaves::SetFrameInputs(const OceanWaveImpulseGPU* impulses, uint32 c
             std::min(kQuiescentSeconds, m_SimulatedSecondsSinceImpulse + deltaTime);
     if (impulses && n > 0)
     {
-        std::memcpy(m_Params.Impulses, impulses,
-                    static_cast<size_t>(n) * sizeof(OceanWaveImpulseGPU));
-        m_PendingImpulseCount = n;
+        // The list of a frame that ran no fixed step waits for the next step: its pushes of bodies stay, and the
+        // rest stays until a newer frame has some of its own. When the list is full, the oldest pushes go.
+        const bool waiting = m_UseFixedStep && m_PendingSubsteps == 0u;
+        const uint32 waitingPushes = waiting ? m_PendingBodyPushes : 0u;
+        const uint32 waitingOthers = waiting ? m_PendingImpulseCount - m_PendingBodyPushes : 0u;
+        const uint32 newPushes = std::min(bodyPushes, n);
+        const uint32 newOthers = n - newPushes;
+        const uint32 others = newOthers > 0u ? newOthers : waitingOthers;
+        const uint32 pushes = std::min(waitingPushes + newPushes, kMaxOceanWaveImpulses - others);
+        const uint32 dropped = waitingPushes + newPushes - pushes;
+        const uint32 droppedWaiting = std::min(dropped, waitingPushes);
+        const uint32 droppedNew = dropped - droppedWaiting;
+        const auto bytes = [](uint32 impulseCount) { return impulseCount * sizeof(OceanWaveImpulseGPU); };
+        std::memmove(m_Params.Impulses + others, m_Params.Impulses + waitingOthers + droppedWaiting,
+                     bytes(waitingPushes - droppedWaiting));
+        std::memcpy(m_Params.Impulses, impulses, bytes(newOthers));
+        std::memcpy(m_Params.Impulses + others + (waitingPushes - droppedWaiting), impulses + newOthers + droppedNew,
+                    bytes(newPushes - droppedNew));
+        m_PendingBodyPushes = pushes;
+        m_PendingImpulseCount = others + pushes;
     }
     m_Params.WaveSpeed = waveSpeed;
     if (!m_UseFixedStep)
@@ -286,6 +317,7 @@ void OceanDynWaves::FinishSubsteps()
 {
     m_PendingSubsteps = 0u;
     m_PendingImpulseCount = 0u;
+    m_PendingBodyPushes = 0u;
     m_Params.ImpulseCount = 0u;
 }
 
@@ -319,11 +351,7 @@ void OceanDynWaves::RecordDispatch(IDevice* device, CommandList* cl,
     // read target samples zeroed (calm-water) contents — no clear needed.
     cl->SetPipeline(pipe);
 
-    DescriptorSetDesc dsDesc{};
-    dsDesc.layout = m_Layout;
-    dsDesc.transient = true;
-    dsDesc.debugName = "OceanDynWaves_DS";
-    DescriptorSetHandle ds = device->CreateDescriptorSet(dsDesc);
+    DescriptorSetHandle ds = device->CreateDescriptorSet(m_SetDesc);
 
     device->UpdateBufferBinding(ds, 0, paramsBuffer, paramsOffset, sizeof(OceanDynWavesParamsGPU));
     device->UpdateCombinedImageSamplerBinding(ds, 1, prevState, m_Sampler);

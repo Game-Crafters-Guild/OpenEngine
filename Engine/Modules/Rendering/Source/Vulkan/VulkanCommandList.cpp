@@ -8,20 +8,25 @@
 #include "VulkanMappings.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <format>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <span>
+#include <type_traits>
 #include <vector>
 
 #include "Logger/Logger.h"
 #include "Memory/ScratchScope.h"
 #include "Rendering/Core/BarrierMapping.h"
 #include "Rendering/Core/RenderingDebugFlags.h"
+#include "Types/Fnv1a.h"
 #include "Types/InlineVector.h"
 #include "Types/StringUtils.h"
 
+#include "Core/RenderPassAttachmentLayers.h"
 #include "TextureUsagePolicy.h"
 #include "VulkanHandleHelpers.h"
 
@@ -29,14 +34,6 @@ namespace GameEngine
 {
 namespace Rendering
 {
-
-// Forward declaration for VulkanResourceUtils (defined in VulkanResources.cpp;
-// no public header — mirrors the forward decl in VulkanDevice.cpp). Used to map
-// the engine TextureFormat carried in SecondaryBeginInfo to the native VkFormat.
-namespace VulkanResourceUtils
-{
-VkFormat GetVulkanFormat(TextureFormat format);
-} // namespace VulkanResourceUtils
 
 namespace
 {
@@ -90,7 +87,42 @@ SrcStageAccess SrcMasksForOldLayout(VkImageLayout layout)
         return {VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT};
     }
 }
+
+uint32_t ResolveVulkanAttachmentLayerCount(const VulkanTexture* texture, bool useView, const TextureViewDesc& viewDesc)
+{
+    if (texture == nullptr)
+    {
+        return 1u;
+    }
+    return ResolveAttachmentLayerCount(texture->extent.depth, texture->arrayLayers, useView, viewDesc);
+}
 } // namespace
+
+VkImageLayout VulkanCommandList::LookupSubresourceLayout(Handle handle, uint32_t mip, uint32_t layer,
+                                                         VkImageLayout fallback) const
+{
+    static_assert(MakeSubKey(Handle{1u}, 0u, 0u) != MakeSubKey(Handle{1u}, 0u, 256u),
+                  "MakeSubKey must separate layer 0 and layer 256");
+    static_assert(MakeSubKey(Handle{1u}, 0u, 0u) != MakeSubKey(Handle{1u}, 0u, 2047u),
+                  "MakeSubKey must separate layer 0 and layer 2047");
+    static_assert(MakeSubKey(Handle{1u}, 0u, 256u) != MakeSubKey(Handle{1u}, 0u, 2047u),
+                  "MakeSubKey must separate layer 256 and layer 2047");
+    static_assert(MakeSubKey(Handle{1u}, 0u, 0xFFFFFFu) != MakeSubKey(Handle{1u}, 1u, 0u),
+                  "MakeSubKey layer bits must not overlap mip bits");
+    static_assert(MakeSubKey(Handle{1u}, 0u, 2047u) != MakeSubKey(Handle{2u}, 0u, 2047u),
+                  "MakeSubKey must separate distinct handles");
+    const auto found = m_SubresourceLayouts.find(MakeSubKey(handle, mip, layer));
+    return found != m_SubresourceLayouts.end() ? found->second : fallback;
+}
+
+void VulkanCommandList::SeedSubresourceLayoutRange(Handle handle, uint32_t baseMip, uint32_t baseLayer,
+                                                   uint32_t layerCount, VkImageLayout layout)
+{
+    for (uint32_t offset = 0u; offset < layerCount; ++offset)
+    {
+        m_SubresourceLayouts[MakeSubKey(handle, baseMip, baseLayer + offset)] = layout;
+    }
+}
 
 VulkanCommandList::VulkanCommandList(VulkanDevice* device, IDevice::QueueType queue, VkCommandBuffer commandBuffer, VkCommandPool commandPool)
     : m_Device(device), m_CommandPool(commandPool)
@@ -154,12 +186,8 @@ VulkanCommandList::~VulkanCommandList()
             int ord = 0;
             if (m_QueueType == IDevice::QueueType::Compute) ord = 1;
             else if (m_QueueType == IDevice::QueueType::Transfer) ord = 2;
-            // Route to the matching level bucket: a secondary recycled as a primary
-            // (or the reverse) is a level mismatch Vulkan rejects on next acquire.
-            const int level = m_IsSecondary ? VulkanDevice::ThreadCommandPoolEntry::kLevelSecondary
-                                            : VulkanDevice::ThreadCommandPoolEntry::kLevelPrimary;
             std::lock_guard<std::mutex> lock(entry->recycleMutex);
-            entry->freeCmd[level][ord].push_back(m_CommandBuffer);
+            entry->freeCmd[ord].push_back(m_CommandBuffer);
         }
         else
         {
@@ -170,108 +198,11 @@ VulkanCommandList::~VulkanCommandList()
     m_CommandPool = VK_NULL_HANDLE;
 }
 
-void VulkanCommandList::ExecuteSecondaryCommandBuffers(const VkCommandBuffer* secondaries, uint32_t count)
+size_t VulkanCommandList::AttachmentViewKeyHasher::operator()(const AttachmentViewKey& key) const noexcept
 {
-    if (m_CommandBuffer == VK_NULL_HANDLE || count == 0 || !secondaries) return;
-    vkCmdExecuteCommands(m_CommandBuffer, count, secondaries);
-}
-
-// Abstract CommandList::BeginSecondary override — delegates to the
-// Vulkan-specific BeginSecondary(SecondaryInheritance) with format conversion.
-void VulkanCommandList::BeginSecondary(const SecondaryBeginInfo& info)
-{
-    // SecondaryBeginInfo carries engine TextureFormat values (see the struct doc:
-    // "TextureFormat cast to uint32_t"); map each to the native VkFormat through
-    // the same conversion texture creation uses, so the secondary's inheritance
-    // rendering formats match the primary render pass's attachment formats. (A raw
-    // static_cast<VkFormat> here is a bug — the two enums do not share numbering.)
-    SecondaryInheritance inheritance{};
-    inheritance.colorAttachmentCount = info.colorAttachmentCount;
-    for (uint32_t i = 0; i < info.colorAttachmentCount; ++i)
-        inheritance.colorFormats[i] =
-            VulkanResourceUtils::GetVulkanFormat(static_cast<TextureFormat>(info.colorFormats[i]));
-    // depthFormat == 0 is the "no depth" sentinel (mirrors PipelineFormatKey). This
-    // branch is belt-and-suspenders: TextureFormat 0 is Unknown, which the format
-    // table already maps to VK_FORMAT_UNDEFINED — the explicit sentinel just makes
-    // the "no depth attachment inherited" intent obvious.
-    inheritance.depthFormat =
-        info.depthFormat == 0
-            ? VK_FORMAT_UNDEFINED
-            : VulkanResourceUtils::GetVulkanFormat(static_cast<TextureFormat>(info.depthFormat));
-    inheritance.sampleCount = static_cast<VkSampleCountFlagBits>(info.sampleCount);
-    inheritance.depthReadOnly = info.depthReadOnly;
-    BeginSecondary(inheritance);
-}
-
-// Abstract CommandList::ExecuteSecondary override — extracts VkCommandBuffers
-// from the VulkanCommandList wrappers and calls vkCmdExecuteCommands.
-void VulkanCommandList::ExecuteSecondary(CommandList* const* secondaries, uint32_t count)
-{
-    if (m_CommandBuffer == VK_NULL_HANDLE || count == 0 || !secondaries) return;
-    InlineVector<VkCommandBuffer, 16> vkCBs;
-    vkCBs.Reserve(count);
-    for (uint32_t i = 0; i < count; ++i)
-    {
-        auto* vcl = static_cast<VulkanCommandList*>(secondaries[i]);
-        vkCBs.PushBack(vcl->GetVkCommandBuffer());
-    }
-    vkCmdExecuteCommands(m_CommandBuffer, count, vkCBs.begin());
-}
-
-void VulkanCommandList::BeginSecondary(const SecondaryInheritance& inheritance)
-{
-    if (m_CommandBuffer == VK_NULL_HANDLE) return;
-    // BeginSecondary must only be called on secondary-level command buffers
-    // (allocated via AcquireSecondaryCmdBuffer / AcquireThreadSecondaryCmdBuffer).
-    // Calling this on a primary-level CB will produce a Vulkan validation error.
-
-    m_IsSecondary = true;
-    // The primary records no state for a pass filled by secondaries, so this is
-    // the ONLY place the inherited render pass's read-only depth reaches the
-    // depth-write-enable dynamic state (SetPipeline). Assigned unconditionally:
-    // a recycled list must not carry the previous pass's value.
-    m_DepthReadOnly = inheritance.depthReadOnly;
-
-    VkResult resetResult = vkResetCommandBuffer(m_CommandBuffer, 0);
-    if (resetResult != VK_SUCCESS) return;
-
-    // Build inheritance rendering info for dynamic rendering
-    VkCommandBufferInheritanceRenderingInfo inheritRendering{};
-    inheritRendering.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO;
-    inheritRendering.colorAttachmentCount = inheritance.colorAttachmentCount;
-    inheritRendering.pColorAttachmentFormats = inheritance.colorFormats;
-    inheritRendering.depthAttachmentFormat = inheritance.depthFormat;
-    inheritRendering.stencilAttachmentFormat = inheritance.stencilFormat;
-    inheritRendering.rasterizationSamples = inheritance.sampleCount;
-    inheritRendering.viewMask = inheritance.viewMask;
-
-    VkCommandBufferInheritanceInfo inheritInfo{};
-    inheritInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
-    inheritInfo.pNext = &inheritRendering;
-    inheritInfo.renderPass = VK_NULL_HANDLE; // dynamic rendering
-    inheritInfo.framebuffer = VK_NULL_HANDLE;
-
-    VkCommandBufferBeginInfo beginInfo{};
-    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
-                    | VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
-    beginInfo.pInheritanceInfo = &inheritInfo;
-
-    VkResult result = vkBeginCommandBuffer(m_CommandBuffer, &beginInfo);
-    if (result == VK_SUCCESS)
-    {
-        m_IsRecording = true;
-        m_HasBegun = true;
-        m_HasEnded = false;
-        m_UsedResources.clear();
-        m_SubresourceLayouts.clear();
-        m_LegacySwapchainAttachment = INVALID_HANDLE;
-        m_BoundDescriptorSets.fill(VK_NULL_HANDLE);
-        m_BoundDescriptorSetCount = 0;
-        m_BoundDescriptorBuffers.clear();
-        m_LastGraphicsLayout = VK_NULL_HANDLE;
-        m_LastComputeLayout = VK_NULL_HANDLE;
-    }
+    static_assert(std::has_unique_object_representations_v<AttachmentViewKey>,
+                  "AttachmentViewKey hashes as its bytes, so it must hold no padding");
+    return static_cast<size_t>(Hashing::Fnv1a64Value(Hashing::kFnv1a64OffsetBasis, key));
 }
 
 TextureViewHandle VulkanCommandList::GetOrCreateAttachmentView(TextureHandle texture,
@@ -286,19 +217,37 @@ TextureViewHandle VulkanCommandList::GetOrCreateAttachmentView(TextureHandle tex
     static_assert(sizeof(TextureViewDesc) == 56,
                   "TextureViewDesc changed — update AttachmentViewKey to cover the new field");
 
+    // Normalize multi-layer attachment views: clamp to remaining slices and promote View2D to
+    // View2DArray so vkCreateImageView satisfies VUID-VkImageViewCreateInfo-imageViewType-04973.
+    TextureViewDesc effectiveDesc = desc;
+    if (const VulkanTexture* vulkanTexture = GetVulkanTexture(texture))
+    {
+        bool baseLayerInRange = false;
+        const uint32_t resolvedLayers = ResolveAttachmentLayerCount(
+            vulkanTexture->extent.depth, vulkanTexture->arrayLayers, true, desc, &baseLayerInRange);
+        if (baseLayerInRange)
+        {
+            effectiveDesc.layerCount = resolvedLayers;
+        }
+        if (effectiveDesc.viewType == TextureViewType::View2D && resolvedLayers > 1u)
+        {
+            effectiveDesc.viewType = TextureViewType::View2DArray;
+        }
+    }
+
     AttachmentViewKey key;
     key.Texture = texture.id;
-    key.FormatOverride = desc.formatOverride;
-    key.Packed = ((static_cast<uint32_t>(desc.aspect) & 0xFFu) << 24) |
-                 ((static_cast<uint32_t>(desc.viewType) & 0xFFu) << 16) |
-                 ((static_cast<uint32_t>(desc.r) & 0xFu) << 12) |
-                 ((static_cast<uint32_t>(desc.g) & 0xFu) << 8) |
-                 ((static_cast<uint32_t>(desc.b) & 0xFu) << 4) |
-                 (static_cast<uint32_t>(desc.a) & 0xFu);
-    key.BaseMip = desc.baseMip;
-    key.LevelCount = desc.levelCount;
-    key.BaseLayer = desc.baseLayer;
-    key.LayerCount = desc.layerCount;
+    key.FormatOverride = effectiveDesc.formatOverride;
+    key.Packed = ((static_cast<uint32_t>(effectiveDesc.aspect) & 0xFFu) << 24) |
+                 ((static_cast<uint32_t>(effectiveDesc.viewType) & 0xFFu) << 16) |
+                 ((static_cast<uint32_t>(effectiveDesc.r) & 0xFu) << 12) |
+                 ((static_cast<uint32_t>(effectiveDesc.g) & 0xFu) << 8) |
+                 ((static_cast<uint32_t>(effectiveDesc.b) & 0xFu) << 4) |
+                 (static_cast<uint32_t>(effectiveDesc.a) & 0xFu);
+    key.BaseMip = effectiveDesc.baseMip;
+    key.LevelCount = effectiveDesc.levelCount;
+    key.BaseLayer = effectiveDesc.baseLayer;
+    key.LayerCount = effectiveDesc.layerCount;
 
     // Hits revalidate against the texture's CURRENT VkImage: swapchain handles
     // are byte-identical across swapchain recreation and the 8-bit handle
@@ -316,7 +265,7 @@ TextureViewHandle VulkanCommandList::GetOrCreateAttachmentView(TextureHandle tex
         m_AttachmentViewCache.erase(it);
     }
 
-    TextureViewHandle view = m_Device->CreateTextureView(texture, desc);
+    TextureViewHandle view = m_Device->CreateTextureView(texture, effectiveDesc);
     if (view.IsValid())
         m_AttachmentViewCache.emplace(key, AttachmentViewEntry{view, image});
     return view;
@@ -351,11 +300,13 @@ void VulkanCommandList::ReleaseAttachmentViews(bool destroyAll)
 void VulkanCommandList::OnSubmitted()
 {
     ReleaseAttachmentViews(false);
+    m_CompactionRecordBatches.Clear();
     m_CommandBuffer = VK_NULL_HANDLE;
 }
 
 void VulkanCommandList::Begin()
 {
+    m_CompactionRecordBatches.Clear();
     if (m_CommandBuffer == VK_NULL_HANDLE)
     {
         // Buffer was submitted (OnSubmitted nulled it) or not yet assigned.
@@ -369,6 +320,10 @@ void VulkanCommandList::Begin()
         {
             return;
         }
+        // The buffer comes from the pool of the thread that calls Begin, which can be another
+        // thread than the one that made this list. It goes back to that pool after its submit.
+        m_ThreadPoolOwner = VulkanDevice::t_CachedPool.entry;
+        m_PoolGeneration = m_Device->GetThreadPoolGeneration();
     }
 
     VkResult resetResult = vkResetCommandBuffer(m_CommandBuffer, 0);
@@ -379,7 +334,8 @@ void VulkanCommandList::Begin()
 
     VkCommandBufferBeginInfo beginInfo{};
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    beginInfo.flags = 0;
+    // The GPU runs each recording once: a submit takes the buffer from the list (OnSubmitted).
+    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 
     VkResult result = vkBeginCommandBuffer(m_CommandBuffer, &beginInfo);
     if (result == VK_SUCCESS)
@@ -393,6 +349,8 @@ void VulkanCommandList::Begin()
         m_BoundDescriptorSets.fill(VK_NULL_HANDLE);
         m_BoundDescriptorSetCount = 0;
         m_BoundDescriptorBuffers.clear();
+        m_BoundDescriptorBufferSets = {};
+        m_BindCounts = {};
         m_LastGraphicsLayout = VK_NULL_HANDLE;
         m_LastComputeLayout = VK_NULL_HANDLE;
         // Sweep dead-texture attachment views on reactivation too: a command
@@ -431,7 +389,16 @@ void VulkanCommandList::End()
     {
         m_IsRecording = false;
         m_HasEnded = true;
+        m_Device->DebugAddBindCounts(m_BindCounts);
     }
+}
+
+void VulkanCommandList::CountDescriptorBind(VkPipelineBindPoint bindPoint, uint32_t set)
+{
+    auto& binds = bindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS ? m_BindCounts.descriptorBindsGraphics
+                                                               : m_BindCounts.descriptorBindsCompute;
+    if (set < std::size(binds))
+        ++binds[set];
 }
 
 void VulkanCommandList::MaybeCaptureDescriptorState()
@@ -611,6 +578,18 @@ void VulkanCommandList::ValidatePipelineMatchesActiveScope(PipelineHandle pipeli
 #endif
 }
 
+namespace
+{
+// The record of a pipeline that this device made and can bind, or null. Each call is one lookup.
+const VulkanPipeline* FindBindablePipeline(PipelineHandle handle, VkDevice device)
+{
+    const VulkanPipeline* record = GetVulkanPipelineConst(handle);
+    if (!record || (record->device != VK_NULL_HANDLE && record->device != device) || record->pipeline == VK_NULL_HANDLE)
+        return nullptr;
+    return record;
+}
+} // namespace
+
 void VulkanCommandList::SetPipeline(PipelineHandle pipeline)
 {
     if (m_CommandBuffer == VK_NULL_HANDLE || !m_IsRecording)
@@ -618,27 +597,23 @@ void VulkanCommandList::SetPipeline(PipelineHandle pipeline)
         return;
     }
 
-    VkPipeline vkPipeline = m_Device->GetVkPipeline(pipeline);
-    if (vkPipeline != VK_NULL_HANDLE)
+    // One lookup: every field below comes from this record.
+    const VulkanPipeline* record = FindBindablePipeline(pipeline, m_Device->GetVkDevice());
+    if (record)
     {
-        PipelineType pipelineType = m_Device->GetPipelineType(pipeline);
-        VkPipelineBindPoint bindPoint = (pipelineType == PipelineType::Compute) ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS;
+        const VkPipeline vkPipeline = record->pipeline;
+        VkPipelineBindPoint bindPoint = (record->type == PipelineType::Compute) ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS;
 
         m_CurrentBindPoint = bindPoint;
-        m_CurrentPipelineLayout = m_Device->GetPipelineLayout(pipeline);
+        m_CurrentPipelineLayout = record->layout;
         m_CurrentPipelineHandle = pipeline;
-        m_Device->SetCurrentPipelineHandle(pipeline);
 
 // Debug-only: verify pipeline rasterizationSamples vs current color attachment samples if inside a render pass
 #ifndef NDEBUG
         if (bindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS && m_DynamicRenderingBegun && m_CurrentColorAttachment != INVALID_HANDLE)
         {
             // Retrieve pipeline rasterization samples from pipeline object (stored at creation time)
-            uint32_t pipelineSamples = 1;
-            if (const VulkanPipeline* pl = GetVulkanPipeline(pipeline))
-            {
-                pipelineSamples = pl->rasterizationSamples ? pl->rasterizationSamples : 1;
-            }
+            const uint32_t pipelineSamples = record->rasterizationSamples ? record->rasterizationSamples : 1;
             uint32_t attachmentSamples = static_cast<uint32_t>(m_CurrentColorSamples);
             if (attachmentSamples == 0)
                 attachmentSamples = 1;
@@ -655,9 +630,9 @@ void VulkanCommandList::SetPipeline(PipelineHandle pipeline)
 
         // Debug: count pipeline binds per frame
         if (bindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS)
-            m_Device->DebugIncPipelineBindGraphics();
+            ++m_BindCounts.pipelineBindsGraphics;
         else
-            m_Device->DebugIncPipelineBindCompute();
+            ++m_BindCounts.pipelineBindsCompute;
 
         vkCmdBindPipeline(m_CommandBuffer, bindPoint, vkPipeline);
 
@@ -666,27 +641,12 @@ void VulkanCommandList::SetPipeline(PipelineHandle pipeline)
         // write nothing, and therefore what makes its read-only layout legal and
         // its VK_ATTACHMENT_STORE_OP_NONE content-preserving.
         // Non-read-only passes respect each pipeline's compiled depthWriteEnable.
-        // A secondary command buffer (A2.4-P0-R parallel record) inherits the
-        // primary's dynamic render pass but never runs BeginRenderPass, so it must
-        // set this dynamic state itself — dynamic state does not cross
-        // vkCmdExecuteCommands, and BeginRenderPass records none of it on the
-        // primary when the pass is filled by secondaries. m_DepthReadOnly gets
-        // there through SecondaryBeginInfo::depthReadOnly (RGFrame's fork phase
-        // reads it off the same RenderPassDesc the primary is begun with); a
-        // forked pass that attaches depth read-only is not hypothetical.
         if (bindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS
-            && (m_DynamicRenderingBegun || m_IsSecondary)
+            && m_DynamicRenderingBegun
             && m_Device->GetCmdSetDepthWriteEnable())
         {
             auto setDepthWriteEnable = m_Device->GetCmdSetDepthWriteEnable();
-            if (m_DepthReadOnly)
-            {
-                setDepthWriteEnable(m_CommandBuffer, VK_FALSE);
-            }
-            else if (const VulkanPipeline* vp = GetVulkanPipeline(pipeline))
-            {
-                setDepthWriteEnable(m_CommandBuffer, vp->depthWriteEnable ? VK_TRUE : VK_FALSE);
-            }
+            setDepthWriteEnable(m_CommandBuffer, !m_DepthReadOnly && record->depthWriteEnable ? VK_TRUE : VK_FALSE);
         }
 
         // Refined policy: only invalidate descriptor cache if pipeline layout changed
@@ -700,12 +660,9 @@ void VulkanCommandList::SetPipeline(PipelineHandle pipeline)
     }
     else
     {
-        // The bind cannot happen, so forget whatever was tracked from a previous
-        // SetPipeline: otherwise a following Dispatch/Draw passes the "a pipeline is
-        // bound" test and silently runs against the WRONG pipeline. A dead-but-
-        // IsValid() handle here is exactly what an in-place device rebuild leaves in
-        // any cache that outlived it. Every consumer of m_CurrentPipelineLayout
-        // already early-returns on VK_NULL_HANDLE, so clearing is safe.
+        // The bind cannot happen, so clear the tracked pipeline: SetConstants and the push
+        // constant setters then return early, and Dispatch refuses to run. A draw has no such
+        // test in Release: it records with the pipeline of an earlier bind on this list, or none.
         m_CurrentPipelineHandle = PipelineHandle{};
         m_CurrentPipelineLayout = VK_NULL_HANDLE;
         if (!m_WarnedNullPipelineBind)
@@ -727,14 +684,14 @@ void VulkanCommandList::SetVertexBuffer(BufferHandle buffer, uint32_t slot)
 
 #ifndef NDEBUG
     // Debug helper: detect binding buffers as vertex buffers without Vertex usage
-    if (VulkanBuffer* vb = GetVulkanBuffer(buffer))
+    if (VulkanBuffer* vulkanBuffer = GetVulkanBuffer(buffer))
     {
-        const uint32_t usageBits = static_cast<uint32_t>(vb->usage);
+        const uint32_t usageBits = static_cast<uint32_t>(vulkanBuffer->usage);
         if ((usageBits & static_cast<uint32_t>(BufferUsage::Vertex)) == 0u)
         {
             Logger::Log::Error("VulkanCommandList: SetVertexBuffer binding buffer without Vertex usage. handle={}, "
                                "debugName='{}', usageBits={:#x}",
-                               buffer.id, vb->debugName, usageBits);
+                               buffer.id, vulkanBuffer->debugName, usageBits);
         }
     }
 #endif
@@ -744,6 +701,16 @@ void VulkanCommandList::SetVertexBuffer(BufferHandle buffer, uint32_t slot)
     {
         VkDeviceSize offset = 0;
         vkCmdBindVertexBuffers(m_CommandBuffer, slot, 1, &vkBuffer, &offset);
+    }
+    else if (!m_WarnedNullVertexBufferBind)
+    {
+        m_WarnedNullVertexBufferBind = true;
+        Logger::Log::Error("VulkanCommandList: SetVertexBuffer(handle={}, slot={}) resolved to a null VkBuffer: the "
+                           "bind is skipped, and a draw reads the buffer that an earlier bind on this list left at "
+                           "this slot, or no buffer. The handle is empty or its buffer was destroyed (a device "
+                           "rebuild destroys every buffer); bind a live buffer. This command list reports it once. "
+                           "Last marker/pass='{}'",
+                           buffer.id, slot, m_LastMarkerName);
     }
 }
 
@@ -759,6 +726,16 @@ void VulkanCommandList::SetIndexBuffer(BufferHandle buffer, IndexType indexType)
     {
         VkIndexType vkIndexType = (indexType == IndexType::Uint32) ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
         vkCmdBindIndexBuffer(m_CommandBuffer, vkBuffer, 0, vkIndexType);
+    }
+    else if (!m_WarnedNullIndexBufferBind)
+    {
+        m_WarnedNullIndexBufferBind = true;
+        Logger::Log::Error("VulkanCommandList: SetIndexBuffer(handle={}) resolved to a null VkBuffer: the bind is "
+                           "skipped, and an indexed draw reads the index buffer that an earlier bind on this list "
+                           "left, or no index buffer. The handle is empty or its buffer was destroyed (a device "
+                           "rebuild destroys every buffer); bind a live buffer. This command list reports it once. "
+                           "Last marker/pass='{}'",
+                           buffer.id, m_LastMarkerName);
     }
 }
 
@@ -862,10 +839,11 @@ void VulkanCommandList::SetConstants(uint32_t slot, size_t size, const void* dat
         return;
     }
 
-    // Determine the pipeline's declared push constant layout (size/mask)
+    // Determine the pipeline's declared push constant layout (size/mask). One lookup serves the whole write.
+    const VulkanPipeline* pl = GetVulkanPipeline(m_CurrentPipelineHandle);
     uint32_t declaredSize = 0;
     VkShaderStageFlags declaredStages = static_cast<VkShaderStageFlags>(VK_SHADER_STAGE_ALL);
-    if (const VulkanPipeline* pl = GetVulkanPipeline(m_CurrentPipelineHandle))
+    if (pl)
     {
         declaredSize = pl->pushConstantSize;
         if (pl->pushConstantStagesMask != 0)
@@ -880,7 +858,7 @@ void VulkanCommandList::SetConstants(uint32_t slot, size_t size, const void* dat
     if (size > effectiveMax)
     {
         if (m_Device->ClaimFirstPushConstantRefusalReport(m_CurrentPipelineHandle, kWholePushBlock))
-            LogPushConstantBlockRefusal(GetVulkanPipeline(m_CurrentPipelineHandle), 0, size, effectiveMax,
+            LogPushConstantBlockRefusal(pl, 0, size, effectiveMax,
                                         m_LastMarkerName);
         assert(false && "Push constants exceed declared/effective limit; use a UBO.");
         return;
@@ -890,13 +868,12 @@ void VulkanCommandList::SetConstants(uint32_t slot, size_t size, const void* dat
     if (size > deviceLimit)
     {
         if (m_Device->ClaimFirstPushConstantRefusalReport(m_CurrentPipelineHandle, kWholePushBlock))
-            LogPushConstantBlockRefusal(GetVulkanPipeline(m_CurrentPipelineHandle), 0, size, deviceLimit,
+            LogPushConstantBlockRefusal(pl, 0, size, deviceLimit,
                                         m_LastMarkerName);
         assert(false && "Push constants exceed device maxPushConstantsSize");
         return;
     }
     // Determine stage flags from actual declared ranges when available; otherwise fallback.
-    const VulkanPipeline* pl = GetVulkanPipeline(m_CurrentPipelineHandle);
     if (pl && !pl->pushRanges.empty())
     {
         VkShaderStageFlags stages = 0;
@@ -960,10 +937,11 @@ void VulkanCommandList::SetConstants(uint32_t slot, uint32_t offset, size_t size
     {
         return;
     }
-    // Determine declared push constant size/stages
+    // Determine declared push constant size/stages. One lookup serves the whole write.
+    const VulkanPipeline* pl = GetVulkanPipeline(m_CurrentPipelineHandle);
     uint32_t declaredSize = 0;
     VkShaderStageFlags declaredStages = static_cast<VkShaderStageFlags>(VK_SHADER_STAGE_ALL);
-    if (const VulkanPipeline* pl = GetVulkanPipeline(m_CurrentPipelineHandle))
+    if (pl)
     {
         declaredSize = pl->pushConstantSize;
         if (pl->pushConstantStagesMask != 0)
@@ -977,7 +955,7 @@ void VulkanCommandList::SetConstants(uint32_t slot, uint32_t offset, size_t size
     if (size > effectiveMax || (offset + size) > effectiveMax)
     {
         if (m_Device->ClaimFirstPushConstantRefusalReport(m_CurrentPipelineHandle, kWholePushBlock))
-            LogPushConstantBlockRefusal(GetVulkanPipeline(m_CurrentPipelineHandle), offset, size, effectiveMax,
+            LogPushConstantBlockRefusal(pl, offset, size, effectiveMax,
                                         m_LastMarkerName);
         assert(false && "Push constants exceed declared/effective limit (offset)");
         return;
@@ -986,13 +964,12 @@ void VulkanCommandList::SetConstants(uint32_t slot, uint32_t offset, size_t size
     if ((offset + size) > deviceLimit)
     {
         if (m_Device->ClaimFirstPushConstantRefusalReport(m_CurrentPipelineHandle, kWholePushBlock))
-            LogPushConstantBlockRefusal(GetVulkanPipeline(m_CurrentPipelineHandle), offset, size, deviceLimit,
+            LogPushConstantBlockRefusal(pl, offset, size, deviceLimit,
                                         m_LastMarkerName);
         assert(false && "Push constants exceed device maxPushConstantsSize (offset)");
         return;
     }
     // Prefer declared push constant ranges to derive exact stages for the written span
-    const VulkanPipeline* pl = GetVulkanPipeline(m_CurrentPipelineHandle);
     if (pl && !pl->pushRanges.empty())
     {
         VkShaderStageFlags stages = 0;
@@ -1135,7 +1112,9 @@ void VulkanCommandList::BindDescriptorSet(uint32_t set, DescriptorSetHandle desc
     {
         return;
     }
-    VkPipelineLayout vkLayout = m_Device->GetPipelineLayout(pipeline);
+    // The bound pipeline's layout came from its record at SetPipeline; any other pipeline is looked up.
+    VkPipelineLayout vkLayout =
+        pipeline == m_CurrentPipelineHandle ? m_CurrentPipelineLayout : m_Device->GetPipelineLayout(pipeline);
     if (vkLayout == VK_NULL_HANDLE)
     {
         return;
@@ -1154,14 +1133,12 @@ void VulkanCommandList::BindDescriptorSet(uint32_t set, DescriptorSetHandle desc
         auto fpOff  = m_Device->FpCmdSetDescriptorBufferOffsetsEXT();
         if (!fpBind || !fpOff) return;
 
-        // Locate this allocation's backing buffer among those already bound; if new,
-        // append it and re-issue the bind with the full array. Appended-only ordering
-        // keeps every earlier set's buffer index stable, so a set placed in a spill
-        // block cannot shift an earlier set's descriptors out from under its offset —
-        // the single-buffer bind this replaced hardcoded index 0 for every set, which
-        // corrupted any draw whose sets straddled the primary region and a spill block.
+        // Find this allocation's buffer among the bound buffers. A new buffer is appended and the whole
+        // array is bound again; the append keeps earlier buffer indices. That bind makes every earlier
+        // offset invalid on both bind points, so the offsets of all tracked sets are set again after it.
         uint32_t bufIdx = 0;
         bool found = false;
+        bool reboundBuffers = false;
         for (uint32_t i = 0; i < static_cast<uint32_t>(m_BoundDescriptorBuffers.size()); ++i)
         {
             if (m_BoundDescriptorBuffers[i].Buffer == lookup.alloc.Buffer)
@@ -1211,18 +1188,26 @@ void VulkanCommandList::BindDescriptorSet(uint32_t set, DescriptorSetHandle desc
                 infos.PushBack(info);
             }
             fpBind(m_CommandBuffer, static_cast<uint32_t>(infos.Size()), infos.begin());
+            reboundBuffers = true;
         }
         const VkDeviceSize offset = lookup.alloc.Offset;
-        fpOff(m_CommandBuffer, bindPoint, vkLayout, set, 1, &bufIdx, &offset);
+        assert(set < kDescriptorBufferSets &&
+               "set number past the descriptor-buffer sets that a spill sets again; raise kDescriptorBufferSets");
+        const bool tracked = set < kDescriptorBufferSets;
+        if (tracked)
+        {
+            const size_t bindPointIndex = bindPoint == VK_PIPELINE_BIND_POINT_COMPUTE ? 1 : 0;
+            m_BoundDescriptorBufferSets[bindPointIndex][set] = {vkLayout, bufIdx, offset, ++m_DescriptorBufferBindOrder};
+        }
+        if (reboundBuffers)
+            SetBoundDescriptorBufferOffsetsAgain(fpOff); // a tracked set is the newest entry, so it goes last
+        if (!reboundBuffers || !tracked)
+            fpOff(m_CommandBuffer, bindPoint, vkLayout, set, 1, &bufIdx, &offset);
 
-        if (bindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS)
-            m_Device->DebugIncDescriptorBindGraphics(set);
-        else
-            m_Device->DebugIncDescriptorBindCompute(set);
+        CountDescriptorBind(bindPoint, set);
         if (set < m_BoundDescriptorSets.size())
         {
             m_BoundDescriptorSets[set] = VK_NULL_HANDLE; // not a VkDescriptorSet
-            m_BoundSetPipelines[set] = pipeline;
             uint32_t desired = set + 1;
             if (m_BoundDescriptorSetCount < desired)
                 m_BoundDescriptorSetCount = desired;
@@ -1251,16 +1236,12 @@ void VulkanCommandList::BindDescriptorSet(uint32_t set, DescriptorSetHandle desc
     // vkCmdBindDescriptorBuffersEXT — otherwise the subsequent
     // vkCmdSetDescriptorBufferOffsetsEXT fires VUID-...-08065 (no DB bound).
     m_BoundDescriptorBuffers.clear();
-    // Debug: count descriptor binds per frame
-    if (bindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS)
-        m_Device->DebugIncDescriptorBindGraphics(set);
-    else
-        m_Device->DebugIncDescriptorBindCompute(set);
+    m_BoundDescriptorBufferSets = {};
+    CountDescriptorBind(bindPoint, set);
     // Cache for potential rebind on pipeline switches
     if (set < m_BoundDescriptorSets.size())
     {
         m_BoundDescriptorSets[set] = vkSet;
-        m_BoundSetPipelines[set] = pipeline;
         // Maintain contiguous count from 0
         if (vkSet != VK_NULL_HANDLE)
         {
@@ -1280,6 +1261,38 @@ void VulkanCommandList::BindDescriptorSet(uint32_t set, DescriptorSetHandle desc
             reinterpret_cast<uint64_t>(vkSet),
             static_cast<uint64_t>(pipeline),
             reinterpret_cast<uint64_t>(vkLayout));
+    }
+}
+
+void VulkanCommandList::SetBoundDescriptorBufferOffsetsAgain(PFN_vkCmdSetDescriptorBufferOffsetsEXT setOffsets)
+{
+    // Replaying in the order of the original binds disturbs no set that those binds left valid.
+    struct Entry
+    {
+        VkPipelineBindPoint BindPoint;
+        uint32_t Set;
+        const BoundDescriptorBufferSet* Bound;
+    };
+    constexpr std::array<VkPipelineBindPoint, kDescriptorBufferBindPoints> kBindPoints = {
+        VK_PIPELINE_BIND_POINT_GRAPHICS, VK_PIPELINE_BIND_POINT_COMPUTE};
+    std::array<Entry, kDescriptorBufferBindPoints * kDescriptorBufferSets> entries;
+    size_t count = 0;
+    for (size_t bindPointIndex = 0; bindPointIndex < kDescriptorBufferBindPoints; ++bindPointIndex)
+    {
+        for (uint32_t set = 0; set < kDescriptorBufferSets; ++set)
+        {
+            const BoundDescriptorBufferSet& bound = m_BoundDescriptorBufferSets[bindPointIndex][set];
+            if (bound.Layout != VK_NULL_HANDLE)
+                entries[count++] = {kBindPoints[bindPointIndex], set, &bound};
+        }
+    }
+    std::sort(entries.begin(), entries.begin() + count,
+              [](const Entry& a, const Entry& b) { return a.Bound->BindOrder < b.Bound->BindOrder; });
+    for (size_t i = 0; i < count; ++i)
+    {
+        const Entry& entry = entries[i];
+        setOffsets(m_CommandBuffer, entry.BindPoint, entry.Bound->Layout, entry.Set, 1, &entry.Bound->BufferIndex,
+                   &entry.Bound->Offset);
     }
 }
 
@@ -1534,14 +1547,13 @@ void VulkanCommandList::DrawIndexedIndirectCount(BufferHandle commandBuffer,
     MaybeCaptureDescriptorState();
     if (m_Device && !m_Device->SupportsDrawIndirectCount())
     {
-        static bool s_LoggedFallback = false;
-        if (!s_LoggedFallback)
+        static std::atomic<bool> s_LoggedFallback{false}; // lists record at the same time
+        if (!s_LoggedFallback.load(std::memory_order_relaxed) && !s_LoggedFallback.exchange(true))
         {
             Logger::Log::Warning(
                 "VulkanCommandList: drawIndirectCount unsupported; falling back to "
                 "vkCmdDrawIndexedIndirect over the full record range (relies on "
                 "unused records having indexCount=0).");
-            s_LoggedFallback = true;
         }
         // IMPLICIT CONTRACT — important: this fallback ignores the count buffer
         // and draws ALL maxDrawCount records. Producers MUST zero-fill any
@@ -1692,7 +1704,7 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc)
     // attachment may carry, and it preserves the contents only while nothing
     // writes the attachment. What suppresses the writes is
     // vkCmdSetDepthWriteEnable(VK_FALSE), which SetPipeline issues only inside a
-    // dynamic render pass or a secondary inheriting one; a legacy render pass
+    // dynamic render pass; a legacy render pass
     // leaves every pipeline's compiled depthWriteEnable in force, so NONE there
     // could leave the contents undefined. Falling back to STORE keeps them
     // (never DONT_CARE, which discards them): it costs the sync-hazard freedom,
@@ -1708,6 +1720,20 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc)
     InlineVector<VkAttachmentLoadOp, 8> colorLoads;
     InlineVector<VkAttachmentStoreOp, 8> colorStores;
     InlineVector<VkImageView, 9> views;
+    // A render pass without dynamic rendering reads clear value N for attachment N, so each
+    // value is added where its attachment is added: 8 colors, 8 color resolves, depth.
+    InlineVector<VkClearValue, 17> clearValues;
+    const auto colorClearValue = [&desc](uint32_t slot)
+    {
+        VkClearValue value{};
+        value.color = VulkanMappings::TranslateClearColor(desc.clearColorValue[slot]);
+        return value;
+    };
+    VkClearValue depthClearValue{};
+    depthClearValue.depthStencil.depth = desc.clearDepthValue;
+    depthClearValue.depthStencil.stencil = desc.clearStencilValue;
+    // A resolve target is never cleared: its load op is DONT_CARE.
+    const VkClearValue resolveClearValue{};
 
     InlineVector<uint32_t, 8> colorSlots;
     for (uint32_t i = 0; i < 8; ++i)
@@ -1729,6 +1755,7 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc)
                                  ? VK_ATTACHMENT_LOAD_OP_CLEAR
                                  : (desc.colorLoadOp[i] == RenderPassDesc::LoadOp::Load ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE));
         colorStores.PushBack(toStoreOp(desc.colorStoreOp[i]));
+        clearValues.PushBack(colorClearValue(i));
         // Use explicit view if provided for this color slot (for legacy swapchain fast-path only)
         if (desc.useColorView[i])
         {
@@ -1757,6 +1784,7 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc)
                         ? VK_ATTACHMENT_LOAD_OP_CLEAR
                         : (desc.depthLoadOp == RenderPassDesc::LoadOp::Load ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE);
         depthStore = toStoreOp(desc.depthStoreOp);
+        clearValues.PushBack(depthClearValue);
         stencilLoad = desc.clearStencil || desc.stencilLoadOp == RenderPassDesc::LoadOp::Clear
                           ? VK_ATTACHMENT_LOAD_OP_CLEAR
                           : (desc.stencilLoadOp == RenderPassDesc::LoadOp::Load ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE);
@@ -1808,10 +1836,9 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc)
         renderPassInfo.renderArea.offset = {0, 0};
         renderPassInfo.renderArea.extent = {sc.width, sc.height};
 
-        VkClearValue clearValues[1]{};
-        clearValues[0].color = VulkanMappings::TranslateClearColor(desc.clearColorValue[0]);
+        const VkClearValue swapchainClearValue = colorClearValue(0);
         renderPassInfo.clearValueCount = 1;
-        renderPassInfo.pClearValues = clearValues;
+        renderPassInfo.pClearValues = &swapchainClearValue;
 
         vkCmdBeginRenderPass(m_CommandBuffer, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
         m_LegacyRenderPassBegun = true;
@@ -1852,9 +1879,6 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc)
             desc.useColorView[slot] ||
             (desc.resolveColorTargets[slot].IsValid() && desc.useColorResolveView[slot]);
     }
-    usesTransientAttachmentViews = usesTransientAttachmentViews ||
-        (desc.resolveDepthTarget.IsValid() && desc.useDepthResolveView) ||
-        (desc.resolveStencilTarget.IsValid() && desc.useStencilResolveView);
 
     auto createTransientFramebuffer = [&](VkRenderPass rp,
                                           uint32_t attachmentCount,
@@ -1877,8 +1901,6 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc)
         m_PendingFramebufferDestroys.push_back(fb);
         return fb;
     };
-
-    uint32_t legacyExtraAttachments = 0; // number of resolve attachments added in legacy path
 
     // Only create legacy render pass/framebuffer when dynamic rendering is NOT active
     if (!m_DynamicRenderingActive)
@@ -1906,9 +1928,8 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc)
                 ++colorResolveCount;
             }
         }
-        const bool anyDSResolve = (desc.resolveDepthTarget != INVALID_HANDLE) || (desc.resolveStencilTarget != INVALID_HANDLE);
 
-        if (!anyColorResolve && !anyDSResolve)
+        if (!anyColorResolve)
         {
             // Fallback to cached legacy render pass without resolves
             renderPass = m_Device->GetOrCreateRenderPass(
@@ -1958,11 +1979,12 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc)
         }
         else
         {
-            // Build a one-off VkRenderPass2 with color/depth resolve attachments.
+            // Build a one-off VkRenderPass2 with color resolve attachments.
             // Pushed to m_PendingRenderPassDestroys and destroyed in Begin() on the
             // next frame, after the GPU fence guarantees the command buffer has completed.
             std::vector<VkAttachmentDescription> attachments;
             attachments.reserve(colorCount + (hasDepth ? 1u : 0u) + colorResolveCount);
+            clearValues.Clear();
             std::vector<VkAttachmentReference> colorRefs(colorCount);
             std::vector<VkAttachmentReference> colorResolveRefs(colorCount);
 
@@ -1999,6 +2021,7 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc)
                 cad.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
                 uint32_t colorIndex = static_cast<uint32_t>(attachments.size());
                 attachments.push_back(cad);
+                clearValues.PushBack(colorClearValue(slot));
                 colorRefs[ci] = {colorIndex, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
                 TextureHandle th = desc.colorTargets[slot];
                 if (desc.useColorView[slot])
@@ -2025,6 +2048,7 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc)
                     rad.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
                     uint32_t resolveIndex = static_cast<uint32_t>(attachments.size());
                     attachments.push_back(rad);
+                    clearValues.PushBack(resolveClearValue);
                     colorResolveRefs[ci] = {resolveIndex, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
                     TextureHandle rth = desc.resolveColorTargets[slot];
                     if (desc.useColorResolveView[slot])
@@ -2044,7 +2068,6 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc)
             }
 
             int32_t depthAttachIndex = -1;
-            int32_t depthResolveAttachIndex = -1;
             if (hasDepth)
             {
                 VkAttachmentDescription dad{};
@@ -2064,6 +2087,7 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc)
                 dad.finalLayout = depthLayout;
                 depthAttachIndex = static_cast<int32_t>(attachments.size());
                 attachments.push_back(dad);
+                clearValues.PushBack(depthClearValue);
                 // Depth view
                 if (desc.useDepthView)
                 {
@@ -2074,41 +2098,9 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc)
                 {
                     fbViews.push_back(m_Device->GetVkImageView(desc.depthTarget));
                 }
-
-                // Depth/stencil resolve target if provided
-                if (desc.resolveDepthTarget.IsValid() || desc.resolveStencilTarget.IsValid())
-                {
-                    TextureHandle rdst = desc.resolveDepthTarget.IsValid() ? desc.resolveDepthTarget : desc.resolveStencilTarget;
-                    VkAttachmentDescription dsrad{};
-                    dsrad.format = m_Device->GetVkImageFormat(rdst);
-                    dsrad.samples = VK_SAMPLE_COUNT_1_BIT;
-                    dsrad.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-                    dsrad.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-                    dsrad.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-                    dsrad.stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
-                    dsrad.initialLayout = queryInitialLayout(rdst, VK_IMAGE_LAYOUT_UNDEFINED);
-                    dsrad.finalLayout = depthLayout;
-                    depthResolveAttachIndex = static_cast<int32_t>(attachments.size());
-                    attachments.push_back(dsrad);
-                    // Resolve view
-                    if (desc.resolveDepthTarget.IsValid() && desc.useDepthResolveView)
-                    {
-                        TextureViewHandle rtvh = GetOrCreateAttachmentView(rdst, desc.depthResolveViewDesc);
-                        fbViews.push_back(m_Device->GetVkImageView(rtvh));
-                    }
-                    else if (desc.resolveStencilTarget.IsValid() && desc.useStencilResolveView)
-                    {
-                        TextureViewHandle rtvh = GetOrCreateAttachmentView(rdst, desc.stencilResolveViewDesc);
-                        fbViews.push_back(m_Device->GetVkImageView(rtvh));
-                    }
-                    else
-                    {
-                        fbViews.push_back(m_Device->GetVkImageView(rdst));
-                    }
-                }
             }
 
-            // Build subpass2 + ds resolve chain
+            // Build subpass2
             // Convert color refs to VkAttachmentReference2
             std::vector<VkAttachmentReference2> colorRefs2(colorCount);
             std::vector<VkAttachmentReference2> colorResolveRefs2(colorCount);
@@ -2134,62 +2126,6 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc)
                 depthRef2.attachment = static_cast<uint32_t>(depthAttachIndex);
             }
 
-            VkSubpassDescriptionDepthStencilResolve dsResolve{};
-            dsResolve.sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE;
-            dsResolve.pNext = nullptr;
-            dsResolve.depthResolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-            dsResolve.stencilResolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-            VkAttachmentReference2 depthResolveRef2{VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, nullptr, VK_ATTACHMENT_UNUSED, depthRefLayout, (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)};
-
-            if (hasDepth && depthResolveAttachIndex >= 0)
-            {
-                // Map requested modes and clamp to capabilities
-                const auto& caps = m_Device->GetCapabilities();
-
-                // Helper to map Vulkan resolve flags to engine capability bits for verification (using shared mapping logic)
-                auto hasDepthMode = [&](VkResolveModeFlagBits m)
-                { return VulkanMappings::CheckDepthResolveSupport(caps, m); };
-                auto hasStencilMode = [&](VkResolveModeFlagBits m)
-                { return VulkanMappings::CheckStencilResolveSupport(caps, m); };
-
-                VkResolveModeFlagBits reqDepth = dsResolve.depthResolveMode;
-                VkResolveModeFlagBits reqStencil = dsResolve.stencilResolveMode;
-                if (desc.useDepthResolveMode)
-                    reqDepth = VulkanMappings::TranslateResolveModeToVulkan(desc.depthResolveMode);
-                if (desc.useStencilResolveMode)
-                    reqStencil = VulkanMappings::TranslateResolveModeToVulkan(desc.stencilResolveMode);
-                if (!hasDepthMode(reqDepth))
-                {
-                    if (hasDepthMode(VK_RESOLVE_MODE_SAMPLE_ZERO_BIT))
-                        reqDepth = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-                    else if (hasDepthMode(VK_RESOLVE_MODE_AVERAGE_BIT))
-                        reqDepth = VK_RESOLVE_MODE_AVERAGE_BIT;
-                    else if (hasDepthMode(VK_RESOLVE_MODE_MIN_BIT))
-                        reqDepth = VK_RESOLVE_MODE_MIN_BIT;
-                    else if (hasDepthMode(VK_RESOLVE_MODE_MAX_BIT))
-                        reqDepth = VK_RESOLVE_MODE_MAX_BIT;
-                }
-                if (!hasStencilMode(reqStencil))
-                {
-                    if (hasStencilMode(VK_RESOLVE_MODE_SAMPLE_ZERO_BIT))
-                        reqStencil = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-                    else if (hasStencilMode(VK_RESOLVE_MODE_AVERAGE_BIT))
-                        reqStencil = VK_RESOLVE_MODE_AVERAGE_BIT;
-                    else if (hasStencilMode(VK_RESOLVE_MODE_MIN_BIT))
-                        reqStencil = VK_RESOLVE_MODE_MIN_BIT;
-                    else if (hasStencilMode(VK_RESOLVE_MODE_MAX_BIT))
-                        reqStencil = VK_RESOLVE_MODE_MAX_BIT;
-                }
-                dsResolve.depthResolveMode = reqDepth;
-                dsResolve.stencilResolveMode = reqStencil;
-                depthResolveRef2.attachment = static_cast<uint32_t>(depthResolveAttachIndex);
-                dsResolve.pDepthStencilResolveAttachment = &depthResolveRef2;
-            }
-            else
-            {
-                dsResolve.pDepthStencilResolveAttachment = nullptr;
-            }
-
             VkSubpassDescription2 subpass2{};
             subpass2.sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2;
             subpass2.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
@@ -2197,7 +2133,6 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc)
             subpass2.pColorAttachments = colorRefs2.data();
             subpass2.pResolveAttachments = colorResolveCount ? colorResolveRefs2.data() : nullptr;
             subpass2.pDepthStencilAttachment = hasDepth ? &depthRef2 : nullptr;
-            subpass2.pNext = (hasDepth && depthResolveAttachIndex >= 0) ? &dsResolve : nullptr;
 
             // Convert attachment descriptions to *_2
             std::vector<VkAttachmentDescription2> attachments2;
@@ -2231,7 +2166,6 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc)
             m_PendingRenderPassDestroys.push_back(renderPass);
             m_LegacyOneOffUsesRP2 = true;
 
-            legacyExtraAttachments = colorResolveCount + ((hasDepth && depthResolveAttachIndex >= 0) ? 1u : 0u);
             framebuffer = createTransientFramebuffer(renderPass,
                                                      static_cast<uint32_t>(fbViews.size()),
                                                      fbViews.data(),
@@ -2269,28 +2203,38 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc)
         // used to desync layer 0 from the graph's per-cell state (VUID-09600 on
         // sliced cube bakes). Per-command-list tracking is consulted first because
         // it already reflects this frame's hoisted import transitions.
-        auto ensureAttachmentColorLayout = [&](TextureHandle th, uint32_t baseMip, uint32_t baseLayer)
+        auto ensureAttachmentColorLayout = [this](TextureHandle textureHandle, uint32_t baseMip, uint32_t baseLayer,
+                                                  uint32_t layerCount)
         {
-            if (!th.IsValid() || !m_Device)
+            if (!textureHandle.IsValid() || !m_Device || layerCount == 0u)
                 return;
-            if (m_Device->IsSwapchainTextureHandle(th))
+            if (m_Device->IsSwapchainTextureHandle(textureHandle))
                 return;
-            VkImageLayout tracked = VK_IMAGE_LAYOUT_UNDEFINED;
-            auto it = m_SubresourceLayouts.find(MakeSubKey(th, baseMip, baseLayer));
-            if (it != m_SubresourceLayouts.end())
-                tracked = it->second;
-            else
-                tracked = m_Device->GetTrackedImageLayout(th);
-            if (tracked == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
-                return;
-            ResourceState srcState = ResourceState::Undefined;
-            if (tracked == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
-                srcState = ResourceState::ShaderResource;
-            else if (tracked == VK_IMAGE_LAYOUT_GENERAL)
-                srcState = ResourceState::UnorderedAccess;
-            Barrier(ResourceBarrier::CreateTextureBarrier(
-                th, srcState, ResourceState::RenderTarget,
-                baseMip, 1u, baseLayer, 1u));
+            const VkImageLayout deviceTracked = m_Device->GetTrackedImageLayout(textureHandle);
+            uint32_t runOffset = 0u;
+            while (runOffset < layerCount)
+            {
+                const VkImageLayout runLayout =
+                    LookupSubresourceLayout(textureHandle, baseMip, baseLayer + runOffset, deviceTracked);
+                uint32_t runEnd = runOffset + 1u;
+                while (runEnd < layerCount &&
+                       LookupSubresourceLayout(textureHandle, baseMip, baseLayer + runEnd, deviceTracked) == runLayout)
+                {
+                    ++runEnd;
+                }
+                if (runLayout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+                {
+                    ResourceState srcState = ResourceState::Undefined;
+                    if (runLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                        srcState = ResourceState::ShaderResource;
+                    else if (runLayout == VK_IMAGE_LAYOUT_GENERAL)
+                        srcState = ResourceState::UnorderedAccess;
+                    Barrier(ResourceBarrier::CreateTextureBarrier(
+                        textureHandle, srcState, ResourceState::RenderTarget,
+                        baseMip, 1u, baseLayer + runOffset, runEnd - runOffset));
+                }
+                runOffset = runEnd;
+            }
         };
 
         // Build VkRenderingAttachmentInfo for colors (at most 8 attachments)
@@ -2311,9 +2255,11 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc)
                 continue;
 
             ensureSwapchainColorLayout(th);
-            ensureAttachmentColorLayout(th,
-                                        desc.useColorView[i] ? desc.colorViewDesc[i].baseMip : 0u,
-                                        desc.useColorView[i] ? desc.colorViewDesc[i].baseLayer : 0u);
+            ensureAttachmentColorLayout(
+                th,
+                desc.useColorView[i] ? desc.colorViewDesc[i].baseMip : 0u,
+                desc.useColorView[i] ? desc.colorViewDesc[i].baseLayer : 0u,
+                ResolveVulkanAttachmentLayerCount(GetVulkanTexture(th), desc.useColorView[i], desc.colorViewDesc[i]));
 
             if (!m_CurrentColorAttachment.IsValid())
             {
@@ -2350,7 +2296,9 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc)
                 ensureAttachmentColorLayout(
                     desc.resolveColorTargets[i],
                     desc.useColorResolveView[i] ? desc.colorResolveViewDesc[i].baseMip : 0u,
-                    desc.useColorResolveView[i] ? desc.colorResolveViewDesc[i].baseLayer : 0u);
+                    desc.useColorResolveView[i] ? desc.colorResolveViewDesc[i].baseLayer : 0u,
+                    ResolveVulkanAttachmentLayerCount(GetVulkanTexture(desc.resolveColorTargets[i]),
+                                                      desc.useColorResolveView[i], desc.colorResolveViewDesc[i]));
 
                 // MSAA resolve validation: src must be MSAA, dst must be single-sample
                 VkSampleCountFlagBits srcSamples = m_Device->GetVkImageSamples(desc.colorTargets[i]);
@@ -2476,68 +2424,7 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc)
             dv.depthStencil.stencil = desc.clearStencilValue;
             depthAttach.clearValue = dv;
         }
-        // Optional depth resolve setup (VK_KHR_depth_stencil_resolve via dynamic rendering)
-        if (useDepth && desc.resolveDepthTarget.IsValid())
-        {
-            VkSampleCountFlagBits srcSamples = m_Device->GetVkImageSamples(desc.depthTarget);
-            VkSampleCountFlagBits dstSamples = m_Device->GetVkImageSamples(desc.resolveDepthTarget);
-            if (srcSamples > VK_SAMPLE_COUNT_1_BIT && dstSamples == VK_SAMPLE_COUNT_1_BIT)
-            {
-                VkImageView resolveDepthView = VK_NULL_HANDLE;
-                if (desc.useDepthResolveView)
-                {
-                    TextureViewHandle drtvh = GetOrCreateAttachmentView(desc.resolveDepthTarget, desc.depthResolveViewDesc);
-                    resolveDepthView = m_Device->GetVkImageView(drtvh);
-                }
-                else
-                {
-                    resolveDepthView = m_Device->GetVkImageView(desc.resolveDepthTarget);
-                }
-                depthAttach.resolveImageView = resolveDepthView;
-                depthAttach.resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-                depthAttach.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT; // widely supported for depth
-                VkResolveModeFlagBits requestedDepth = depthAttach.resolveMode;
-                if (desc.useDepthResolveMode)
-                {
-                    switch (desc.depthResolveMode)
-                    {
-                    case RenderPassDesc::ResolveMode::Average:
-                        requestedDepth = VK_RESOLVE_MODE_AVERAGE_BIT;
-                        break;
-                    case RenderPassDesc::ResolveMode::SampleZero:
-                        requestedDepth = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-                        break;
-                    case RenderPassDesc::ResolveMode::Min:
-                        requestedDepth = VK_RESOLVE_MODE_MIN_BIT;
-                        break;
-                    case RenderPassDesc::ResolveMode::Max:
-                        requestedDepth = VK_RESOLVE_MODE_MAX_BIT;
-                        break;
-                    }
-                }
-                // Clamp to supported depth resolve modes
-                {
-                    const auto& caps = m_Device->GetCapabilities();
-                    auto hasMode = [&](VkResolveModeFlagBits m)
-                    { return (caps.supportedDepthResolveModes & m) != 0; };
-                    if (!hasMode(requestedDepth))
-                    {
-                        Logger::Log::Warning("RenderGraph Warning: Requested depth resolve mode not supported; "
-                                             "clamping to a supported mode.");
-                        if (hasMode(VK_RESOLVE_MODE_SAMPLE_ZERO_BIT))
-                            requestedDepth = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-                        else if (hasMode(VK_RESOLVE_MODE_AVERAGE_BIT))
-                            requestedDepth = VK_RESOLVE_MODE_AVERAGE_BIT;
-                        else if (hasMode(VK_RESOLVE_MODE_MIN_BIT))
-                            requestedDepth = VK_RESOLVE_MODE_MIN_BIT;
-                        else if (hasMode(VK_RESOLVE_MODE_MAX_BIT))
-                            requestedDepth = VK_RESOLVE_MODE_MAX_BIT;
-                    }
-                    depthAttach.resolveMode = requestedDepth;
-                }
-            }
-        }
-        // Optional stencil attachment and resolve setup
+        // Optional stencil attachment setup
         VkRenderingAttachmentInfo stencilAttach{};
         stencilAttach.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
         bool useStencil = false;
@@ -2563,67 +2450,6 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc)
                 sv.depthStencil.stencil = desc.clearStencilValue;
                 sv.depthStencil.depth = 0.0f;  // reverse-Z (value unused on stencil-only path; flip for consistency)
                 stencilAttach.clearValue = sv;
-
-                if (desc.resolveStencilTarget != INVALID_HANDLE)
-                {
-                    VkSampleCountFlagBits srcS = m_Device->GetVkImageSamples(desc.depthTarget);
-                    VkSampleCountFlagBits dstS = m_Device->GetVkImageSamples(desc.resolveStencilTarget);
-                    if (srcS > VK_SAMPLE_COUNT_1_BIT && dstS == VK_SAMPLE_COUNT_1_BIT)
-                    {
-                        VkImageView resolveStencilView = VK_NULL_HANDLE;
-                        if (desc.useStencilResolveView)
-                        {
-                            TextureViewHandle srtvh = GetOrCreateAttachmentView(desc.resolveStencilTarget, desc.stencilResolveViewDesc);
-                            resolveStencilView = m_Device->GetVkImageView(srtvh);
-                        }
-                        else
-                        {
-                            resolveStencilView = m_Device->GetVkImageView(desc.resolveStencilTarget);
-                        }
-                        stencilAttach.resolveImageView = resolveStencilView;
-                        stencilAttach.resolveImageLayout = VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL;
-                        stencilAttach.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-                        VkResolveModeFlagBits requestedStencil = stencilAttach.resolveMode;
-                        if (desc.useStencilResolveMode)
-                        {
-                            switch (desc.stencilResolveMode)
-                            {
-                            case RenderPassDesc::ResolveMode::Average:
-                                requestedStencil = VK_RESOLVE_MODE_AVERAGE_BIT;
-                                break;
-                            case RenderPassDesc::ResolveMode::SampleZero:
-                                requestedStencil = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-                                break;
-                            case RenderPassDesc::ResolveMode::Min:
-                                requestedStencil = VK_RESOLVE_MODE_MIN_BIT;
-                                break;
-                            case RenderPassDesc::ResolveMode::Max:
-                                requestedStencil = VK_RESOLVE_MODE_MAX_BIT;
-                                break;
-                            }
-                        }
-                        // Clamp to supported stencil resolve modes
-                        {
-                            const auto& caps = m_Device->GetCapabilities();
-                            auto hasMode = [&](VkResolveModeFlagBits m)
-                            { return (caps.supportedStencilResolveModes & m) != 0; };
-                            if (!hasMode(requestedStencil))
-                            {
-                                Logger::Log::Warning("RenderGraph Warning: Requested stencil resolve mode not "
-                                                     "supported; clamping to a supported mode.");
-                                if (hasMode(VK_RESOLVE_MODE_SAMPLE_ZERO_BIT))
-                                    requestedStencil = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-                                else if (hasMode(VK_RESOLVE_MODE_AVERAGE_BIT))
-                                    requestedStencil = VK_RESOLVE_MODE_AVERAGE_BIT;
-                                else if (hasMode(VK_RESOLVE_MODE_MIN_BIT))
-                                    requestedStencil = VK_RESOLVE_MODE_MIN_BIT;
-                                else if (hasMode(VK_RESOLVE_MODE_MAX_BIT))
-                                    requestedStencil = VK_RESOLVE_MODE_MAX_BIT;
-                            }
-                            stencilAttach.resolveMode = requestedStencil;
-                        }
-                    }
-                }
             }
         }
 
@@ -2632,12 +2458,31 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc)
         VkExtent2D extent{0, 0};
         auto applyMipShift = [](VkExtent3D e, uint32_t baseMip)
         { e.width = std::max(1u, e.width >> baseMip); e.height = std::max(1u, e.height >> baseMip); return e; };
+        static constexpr const char* kBeginRenderPassCaller = "VulkanCommandList::BeginRenderPass";
+        // Derive VkRenderingInfo::layerCount from all bound attachment and resolve views; mismatched counts
+        // clamp to the minimum so every view covers [0, layerCount).
+        uint32_t passLayerCount = 0;
+
         bool extentInitialized = false;
         for (uint32_t i = 0; i < 8; ++i)
         {
             TextureHandle th = desc.colorTargets[i];
             if (th == INVALID_HANDLE)
                 continue;
+            RecordPassLayerCount(
+                passLayerCount,
+                ResolveVulkanAttachmentLayerCount(GetVulkanTexture(th), desc.useColorView[i], desc.colorViewDesc[i]),
+                kBeginRenderPassCaller);
+            if (desc.resolveColorTargets[i].IsValid() &&
+                m_Device->GetVkImageSamples(th) > VK_SAMPLE_COUNT_1_BIT &&
+                m_Device->GetVkImageSamples(desc.resolveColorTargets[i]) == VK_SAMPLE_COUNT_1_BIT)
+            {
+                RecordPassLayerCount(
+                    passLayerCount,
+                    ResolveVulkanAttachmentLayerCount(GetVulkanTexture(desc.resolveColorTargets[i]),
+                                                      desc.useColorResolveView[i], desc.colorResolveViewDesc[i]),
+                    kBeginRenderPassCaller);
+            }
             VkExtent3D e = m_Device->GetVkImageExtent(th);
             uint32_t baseMip = desc.useColorView[i] ? desc.colorViewDesc[i].baseMip : 0u;
             e = applyMipShift(e, baseMip);
@@ -2658,6 +2503,11 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc)
         // larger color target will violate VUID-VkRenderingInfo-pNext-06079/06080 and can trigger device loss.
         if (useDepth && desc.depthTarget != INVALID_HANDLE)
         {
+            RecordPassLayerCount(
+                passLayerCount,
+                ResolveVulkanAttachmentLayerCount(GetVulkanTexture(desc.depthTarget), desc.useDepthView,
+                                                  desc.depthViewDesc),
+                kBeginRenderPassCaller);
             VkExtent3D e = m_Device->GetVkImageExtent(desc.depthTarget);
             uint32_t baseMip = desc.useDepthView ? desc.depthViewDesc.baseMip : 0u;
             e = applyMipShift(e, baseMip);
@@ -2687,30 +2537,46 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc)
         ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
         ri.renderArea.offset = {0, 0};
         ri.renderArea.extent = extent;
-        ri.layerCount = 1;
-        if (desc.useSecondaryCommandBuffers)
-            ri.flags |= VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+        ri.layerCount = ClampPassLayerCountToLimit(
+            passLayerCount, m_Device->GetCapabilities().maxRenderTargetArrayLayers, kBeginRenderPassCaller);
         m_DynamicRenderingBegun = true;
 
-        // Seed subresource layout tracking for attachments so subsequent copies use correct oldLayout
+        // Seed subresource layout tracking for attachments and resolve targets so subsequent copies use valid oldLayout.
         for (uint32_t i = 0; i < 8; ++i)
         {
             TextureHandle th = desc.colorTargets[i];
             if (th != INVALID_HANDLE)
             {
-                uint32_t baseMip = desc.useColorView[i] ? desc.colorViewDesc[i].baseMip : 0u;
-                uint32_t baseLayer = desc.useColorView[i] ? desc.colorViewDesc[i].baseLayer : 0u;
-                m_SubresourceLayouts[MakeSubKey(th, baseMip, baseLayer)] = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                const uint32_t baseMip = desc.useColorView[i] ? desc.colorViewDesc[i].baseMip : 0u;
+                const uint32_t baseLayer = desc.useColorView[i] ? desc.colorViewDesc[i].baseLayer : 0u;
+                const uint32_t layerCount = ResolveVulkanAttachmentLayerCount(
+                    GetVulkanTexture(th), desc.useColorView[i], desc.colorViewDesc[i]);
+                SeedSubresourceLayoutRange(th, baseMip, baseLayer, layerCount,
+                                           VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                if (desc.resolveColorTargets[i].IsValid())
+                {
+                    const uint32_t resolveBaseMip =
+                        desc.useColorResolveView[i] ? desc.colorResolveViewDesc[i].baseMip : 0u;
+                    const uint32_t resolveBaseLayer =
+                        desc.useColorResolveView[i] ? desc.colorResolveViewDesc[i].baseLayer : 0u;
+                    const uint32_t resolveLayerCount = ResolveVulkanAttachmentLayerCount(
+                        GetVulkanTexture(desc.resolveColorTargets[i]), desc.useColorResolveView[i],
+                        desc.colorResolveViewDesc[i]);
+                    SeedSubresourceLayoutRange(desc.resolveColorTargets[i], resolveBaseMip, resolveBaseLayer,
+                                               resolveLayerCount, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                }
             }
         }
         if (useDepth && desc.depthTarget != INVALID_HANDLE)
         {
-            VkImageLayout depthLayoutSeed = desc.depthReadOnly
-                                                ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
-                                                : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-            uint32_t baseMip = desc.useDepthView ? desc.depthViewDesc.baseMip : 0u;
-            uint32_t baseLayer = desc.useDepthView ? desc.depthViewDesc.baseLayer : 0u;
-            m_SubresourceLayouts[MakeSubKey(desc.depthTarget, baseMip, baseLayer)] = depthLayoutSeed;
+            const VkImageLayout depthLayoutSeed = desc.depthReadOnly
+                                                      ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                                      : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            const uint32_t baseMip = desc.useDepthView ? desc.depthViewDesc.baseMip : 0u;
+            const uint32_t baseLayer = desc.useDepthView ? desc.depthViewDesc.baseLayer : 0u;
+            const uint32_t layerCount = ResolveVulkanAttachmentLayerCount(
+                GetVulkanTexture(desc.depthTarget), desc.useDepthView, desc.depthViewDesc);
+            SeedSubresourceLayoutRange(desc.depthTarget, baseMip, baseLayer, layerCount, depthLayoutSeed);
         }
 
         ri.colorAttachmentCount = static_cast<uint32_t>(colorAttachments.Size());
@@ -2730,8 +2596,8 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc)
             else
             {
                 // Report whether a depth target exists and why we might be skipping it, but gate spam
-                static bool sNoDepthPrinted = false;
-                if (!sNoDepthPrinted)
+                static std::atomic<bool> s_NoDepthPrinted{false}; // lists record at the same time
+                if (!s_NoDepthPrinted.exchange(true))
                 {
                     int hasDepthInt = (desc.depthTarget != INVALID_HANDLE) ? 1 : 0;
                     if (hasDepthInt)
@@ -2749,7 +2615,6 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc)
                     {
                         Logger::Log::Info("[BeginRendering] no-depth (hasDepth=0)");
                     }
-                    sNoDepthPrinted = true;
                 }
             }
         }
@@ -2762,46 +2627,38 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc)
         }
         beginRendering(m_CommandBuffer, &ri);
         m_DepthReadOnly = desc.depthReadOnly;
-        // A2.4-P0-R: when this render pass will be filled by secondary command
-        // buffers (VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT), the ONLY
-        // commands legal inside the instance on THIS primary are vkCmdExecuteCommands
-        // and vkCmdEndRendering — no state-setting. Each secondary sets its own
-        // depth-write-enable (SetPipeline, m_IsSecondary) and viewport/scissor
-        // (the pass exec). Recording them here would be dead state AND a VVL error.
-        if (!desc.useSecondaryCommandBuffers)
+        // Set a safe default for dynamic depth write enable. The per-pipeline
+        // value is applied in SetPipeline() based on each pipeline's depthWriteEnable.
+        // Read-only passes always force FALSE; non-read-only passes default to TRUE
+        // until the first SetPipeline call refines it.
+        if (useDepth && m_Device->GetCmdSetDepthWriteEnable())
         {
-            // Set a safe default for dynamic depth write enable. The per-pipeline
-            // value is applied in SetPipeline() based on each pipeline's depthWriteEnable.
-            // Read-only passes always force FALSE; non-read-only passes default to TRUE
-            // until the first SetPipeline call refines it.
-            if (useDepth && m_Device->GetCmdSetDepthWriteEnable())
-            {
-                m_Device->GetCmdSetDepthWriteEnable()(m_CommandBuffer, desc.depthReadOnly ? VK_FALSE : VK_TRUE);
-            }
-            // Set a default viewport and scissor matching the render area so draws work without explicit calls
-            VkViewport viewport{};
-            viewport.x = 0.0f;
-            if (m_Device->SupportsNegativeViewportHeight())
-            {
-                viewport.y = static_cast<float>(extent.height);
-                viewport.height = -static_cast<float>(extent.height);
-            }
-            else
-            {
-                viewport.y = 0.0f;
-                viewport.height = static_cast<float>(extent.height);
-            }
-            viewport.width = static_cast<float>(extent.width);
-            viewport.minDepth = 0.0f;
-            viewport.maxDepth = 1.0f;
-            vkCmdSetViewport(m_CommandBuffer, 0, 1, &viewport);
-
-            VkRect2D scissor{};
-            scissor.offset.x = 0;
-            scissor.offset.y = 0;
-            scissor.extent = extent;
-            vkCmdSetScissor(m_CommandBuffer, 0, 1, &scissor);
+            m_Device->GetCmdSetDepthWriteEnable()(m_CommandBuffer, desc.depthReadOnly ? VK_FALSE : VK_TRUE);
         }
+        // Set a default viewport and scissor matching the render area so draws work without explicit calls
+        VkViewport viewport{};
+        viewport.x = 0.0f;
+        if (m_Device->SupportsNegativeViewportHeight())
+        {
+            viewport.y = static_cast<float>(extent.height);
+            viewport.height = -static_cast<float>(extent.height);
+        }
+        else
+        {
+            viewport.y = 0.0f;
+            viewport.height = static_cast<float>(extent.height);
+        }
+        viewport.width = static_cast<float>(extent.width);
+        viewport.minDepth = 0.0f;
+        viewport.maxDepth = 1.0f;
+        vkCmdSetViewport(m_CommandBuffer, 0, 1, &viewport);
+
+        VkRect2D scissor{};
+        scissor.offset.x = 0;
+        scissor.offset.y = 0;
+        scissor.extent = extent;
+        vkCmdSetScissor(m_CommandBuffer, 0, 1, &scissor);
+
         // If any color target is the swapchain backbuffer, mark for Present wait selection
         for (uint32_t i = 0; i < 8; ++i)
         {
@@ -2829,7 +2686,8 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc)
                 u.BaseMip = desc.useColorView[i] ? desc.colorViewDesc[i].baseMip : 0;
                 u.LevelCount = desc.useColorView[i] ? (desc.colorViewDesc[i].levelCount == 0 ? 1u : desc.colorViewDesc[i].levelCount) : 1u;
                 u.BaseLayer = desc.useColorView[i] ? desc.colorViewDesc[i].baseLayer : 0;
-                u.LayerCount = desc.useColorView[i] ? (desc.colorViewDesc[i].layerCount == 0 ? 1u : desc.colorViewDesc[i].layerCount) : 1u;
+                u.LayerCount =
+                    ResolveVulkanAttachmentLayerCount(GetVulkanTexture(th), desc.useColorView[i], desc.colorViewDesc[i]);
                 u.AspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
                 m_UsedResources.push_back(u);
             }
@@ -2846,7 +2704,8 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc)
             u.BaseMip = desc.useDepthView ? desc.depthViewDesc.baseMip : 0;
             u.LevelCount = desc.useDepthView ? (desc.depthViewDesc.levelCount == 0 ? 1u : desc.depthViewDesc.levelCount) : 1u;
             u.BaseLayer = desc.useDepthView ? desc.depthViewDesc.baseLayer : 0;
-            u.LayerCount = desc.useDepthView ? (desc.depthViewDesc.layerCount == 0 ? 1u : desc.depthViewDesc.layerCount) : 1u;
+            u.LayerCount = ResolveVulkanAttachmentLayerCount(GetVulkanTexture(desc.depthTarget), desc.useDepthView,
+                                                             desc.depthViewDesc);
             u.AspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT; // conservative
             m_UsedResources.push_back(u);
         }
@@ -2872,30 +2731,8 @@ void VulkanCommandList::BeginRenderPass(const RenderPassDesc& desc)
     renderPassInfo.renderArea.offset = {0, 0};
     renderPassInfo.renderArea.extent = {width, height};
 
-    // Build clear values in the same order as attachments
-    std::vector<VkClearValue> clearValues;
-    // Include placeholders for resolve attachments on legacy path to match attachment count
-    clearValues.reserve(colorCount + (hasDepth ? 1u : 0u) + legacyExtraAttachments);
-    for (uint32_t i = 0; i < colorCount; ++i)
-    {
-        VkClearValue cv{};
-        cv.color = VulkanMappings::TranslateClearColor(desc.clearColorValue[i]);
-        clearValues.push_back(cv);
-    }
-    if (hasDepth)
-    {
-        VkClearValue dv{};
-        dv.depthStencil.depth = desc.clearDepthValue;
-        dv.depthStencil.stencil = desc.clearStencilValue;
-        clearValues.push_back(dv);
-    }
-    for (uint32_t i = 0; i < legacyExtraAttachments; ++i)
-    {
-        VkClearValue dummy{};
-        clearValues.push_back(dummy);
-    }
-    renderPassInfo.clearValueCount = static_cast<uint32_t>(clearValues.size());
-    renderPassInfo.pClearValues = clearValues.data();
+    renderPassInfo.clearValueCount = static_cast<uint32_t>(clearValues.Size());
+    renderPassInfo.pClearValues = clearValues.begin();
 
     if (m_LegacyOneOffUsesRP2)
     {
@@ -3330,6 +3167,15 @@ void VulkanCommandList::RecordStateAfterBarriers(const std::vector<ResourceBarri
             for (uint32_t layer = range.baseLayer; layer < range.baseLayer + range.layerCount; ++layer)
                 m_SubresourceLayouts[MakeSubKey(barrier.textureHandle, mip, layer)] = layout;
     }
+}
+
+void VulkanCommandList::InheritLayoutRecord(const CommandList& previous)
+{
+    const auto& source = static_cast<const VulkanCommandList&>(previous).m_SubresourceLayouts;
+    // Clear and insert, not assign: an assignment allocates new buckets, and a clear keeps them.
+    m_SubresourceLayouts.clear();
+    for (const auto& entry : source)
+        m_SubresourceLayouts.insert(entry);
 }
 
 VkPipelineStageFlags VulkanCommandList::QueueExpressibleStages(VkPipelineStageFlags stages) const

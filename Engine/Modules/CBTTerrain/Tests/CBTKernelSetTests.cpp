@@ -12,6 +12,8 @@
 #include "Logger/LogSink.h"
 #include "Logger/Logger.h"
 
+#include <algorithm>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -78,6 +80,35 @@ std::string FirstLineContaining(const std::vector<std::string>& lines, std::stri
 
 } // namespace
 
+// Push constants occupy binding zero in group three. Counting that binding in group zero
+// would spend a WebGPU storage slot on HeapID for kernels that never read it.
+TEST(CBTLayout, DeclaredBindingsIgnoresOtherDescriptorGroups)
+{
+    // The shape the cook emits: set-0 storage buffers plus the group-3 push-constant block.
+    const char* kWgsl =
+        "@group(0) @binding(5)\n"
+        "var<storage, read_write> global: type_9;\n"
+        "@group(3) @binding(0)\n"
+        "var<uniform> global_1: type_16;\n"
+        "@group(0) @binding(6)\n"
+        "var<storage, read_write> global_2: type_13;\n";
+    const std::vector<uint8_t> bytes(kWgsl, kWgsl + std::strlen(kWgsl));
+
+    const std::vector<uint32_t> set0 = DeclaredBindings(bytes, 0u);
+    EXPECT_EQ(set0.size(), 2u) << "set 0 declares exactly bindings 5 and 6 here";
+    EXPECT_NE(std::find(set0.begin(), set0.end(), 5u), set0.end());
+    EXPECT_NE(std::find(set0.begin(), set0.end(), 6u), set0.end());
+    EXPECT_EQ(std::find(set0.begin(), set0.end(), 0u), set0.end())
+        << "the group-3 push-constant binding leaked into the set-0 list — that is the HeapID "
+           "SSBO slot, granted to a kernel that never declared it";
+
+    // And the push-constant group itself still reads back, so the parser is group-selective
+    // rather than merely filtering zero out.
+    const std::vector<uint32_t> set3 = DeclaredBindings(bytes, 3u);
+    ASSERT_EQ(set3.size(), 1u);
+    EXPECT_EQ(set3[0], 0u);
+}
+
 TEST(CBTKernelSet, LoadsAndCreatesAllPipelines)
 {
     auto device = MakeHeadlessDevice();
@@ -114,7 +145,8 @@ TEST(CBTKernelSet, PendingUntilItsRequestedBuildsRunThenReady)
     // Stands in for the engine's worker dispatcher; declared after the device, so a
     // job never run is destroyed while the device lives.
     std::vector<std::function<void()>> heldBuilds;
-    device->SetPipelineBuildDispatcher({.Dispatch = [&heldBuilds](std::function<void()> build, GameEngine::Rendering::PipelineBuildPriority)
+    device->SetPipelineBuildDispatcher({.Dispatch = [&heldBuilds](std::function<void()> build, GameEngine::Rendering::PipelineBuildPriority,
+                                                                     std::string_view)
                                        { heldBuilds.push_back(std::move(build)); }});
 
     CBTKernelSet kernels;

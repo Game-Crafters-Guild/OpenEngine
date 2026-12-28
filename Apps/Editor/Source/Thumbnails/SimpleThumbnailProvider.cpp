@@ -37,7 +37,7 @@ std::string SimpleThumbnailProvider::GetOrRequest(const std::filesystem::path& a
                                                   bool StaticModelListThumbnail) {
     (void)StaticModelListThumbnail;
     // Build cache key
-    std::string key = assetPath.string() + "|" + std::to_string(desiredSize);
+    std::string key = PathToNativeUtf8(assetPath) + "|" + std::to_string(desiredSize);
 
     {
         std::lock_guard<std::mutex> lock(m_Mutex);
@@ -64,7 +64,7 @@ std::string SimpleThumbnailProvider::GetOrRequest(const std::filesystem::path& a
     if (isImage && !m_AssetsRoot.empty()) {
         auto rel = std::filesystem::relative(assetPath, m_AssetsRoot, ec);
         if (!ec && !rel.empty()) {
-            relStr = rel.generic_string();
+            relStr = PathToUtf8(rel);
         }
     }
 
@@ -77,8 +77,8 @@ std::string SimpleThumbnailProvider::GetOrRequest(const std::filesystem::path& a
         auto rootAbs = std::filesystem::absolute(m_AssetsRoot, ecAbs);
         auto assetAbs = std::filesystem::absolute(assetPath, ecAbs);
         if (!ecAbs) {
-            auto rootStr = rootAbs.generic_string();
-            auto assetStr = assetAbs.generic_string();
+            auto rootStr = PathToUtf8(rootAbs);
+            auto assetStr = PathToUtf8(assetAbs);
             if (assetStr.rfind(rootStr, 0) == 0) {
                 auto trimmed = assetStr.substr(rootStr.size());
                 if (!trimmed.empty() && (trimmed[0] == '/' || trimmed[0] == '\\')) {
@@ -93,12 +93,12 @@ std::string SimpleThumbnailProvider::GetOrRequest(const std::filesystem::path& a
         // path relative to the Assets/ root from the editor's point
         // of view.
         if (relStr.empty() && assetPath.is_relative()) {
-            relStr = assetPath.generic_string();
+            relStr = PathToUtf8(assetPath);
         }
 
         if (relStr.empty()) {
             Logger::Log::Warning("SimpleThumbnailProvider: failed to compute relative path for image '{}' (assetsRoot='{}')",
-                                 assetPath.string(), m_AssetsRoot.string());
+                                 PathToNativeUtf8(assetPath), PathToNativeUtf8(m_AssetsRoot));
         }
     }
 

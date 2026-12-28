@@ -102,6 +102,25 @@ uint32_t ViewLodPolicy::LevelAtRadius(const Rendering::GPUMesh& row, float radiu
                            DensityToCoverage(viewportHeightPx, sse.DensityBudget));
 }
 
+float ViewLodPolicy::LevelStartDiameterPx(const Rendering::GPUMesh& row, uint32_t level, uint32_t viewportHeightPx,
+                                          ViewSseScales sse) const
+{
+    if (level >= row.lodCount)
+        return 0.0f;
+    // The scan picks a finer level at a larger radius, so a bisection finds the edge: `starts` picks `level` or a
+    // coarser one and `finer` does not. 2^24 px is above every switch point; 40 halvings reach float precision.
+    constexpr float kMaxRadiusPx = 16777216.0f;
+    constexpr int kHalvings = 40;
+    float starts = 0.0f;
+    float finer = kMaxRadiusPx;
+    for (int halving = 0; halving < kHalvings; ++halving)
+    {
+        const float middle = 0.5f * (starts + finer);
+        (LevelAtRadius(row, middle, viewportHeightPx, sse) >= level ? starts : finer) = middle;
+    }
+    return 2.0f * starts * row.lodCoverageScale / std::exp2(m_GlobalBias);
+}
+
 void ViewLodPolicy::SetGlobalBias(float biasLog2)
 {
     m_GlobalBias = ClampKnob(biasLog2, LodProjectSettings::kMinLodGlobalBias,
@@ -132,6 +151,18 @@ float ViewLodPolicy::EffectiveDensityBudget(float budgetPx) const
     if (budgetPx <= 0.0f)
         return 0.0f;
     return m_DensityBudget * Rendering::kDefaultLodErrorBudgetPx / budgetPx;
+}
+
+ViewSseScales ViewLodPolicy::SseScales(Rendering::LodSelectionMode mode, uint32_t viewportHeightPx, float budgetPx,
+                                       float skinnedBudgetScale) const
+{
+    ViewSseScales scales;
+    scales.Default = Rendering::LodSseThresholdToCoverage(viewportHeightPx, budgetPx);
+    scales.Tight = Rendering::LodSseThresholdToCoverage(viewportHeightPx, budgetPx * skinnedBudgetScale);
+    // Mode Off draws LOD0 everywhere, so no budget may coarsen it.
+    if (mode != Rendering::LodSelectionMode::Off)
+        scales.DensityBudget = EffectiveDensityBudget(budgetPx);
+    return scales;
 }
 
 float ViewLodPolicy::DensityToCoverage(uint32_t viewportHeightPx, float densityBudget)

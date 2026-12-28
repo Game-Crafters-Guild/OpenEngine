@@ -1,0 +1,33 @@
+#version 450
+
+// Test-only device coverage for volumetric_clouds_half_rate.glsl: the pixel that a march texel stands for, and whether
+// two depths match. w = 1 marks a write.
+#extension GL_GOOGLE_include_directive : require
+#include "Includes/storage_access.glsl"
+#include "../../VolumetricClouds/Shaders/volumetric_clouds_half_rate.glsl"
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+struct HalfRateInput
+{
+    ivec4 texelPhase; // xy = the march texel, z = the phase
+    vec4 sizeDepths;  // xy = the view's size in pixels, zw = two device depths
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer HalfRateInputs
+{
+    HalfRateInput inputs[];
+};
+
+layout(std430, set = 0, binding = 1) GE_STORAGE_WRITEONLY buffer HalfRateOutputs
+{
+    vec4 marched[];
+};
+
+void main()
+{
+    HalfRateInput i = inputs[gl_GlobalInvocationID.x];
+    ivec2 pixel = GE_CloudMarchedPixel(i.texelPhase.xy, i.texelPhase.z, ivec2(i.sizeDepths.xy));
+    float match = GE_CloudDepthsMatch(i.sizeDepths.z, i.sizeDepths.w) ? 1.0 : 0.0;
+    marched[gl_GlobalInvocationID.x] = vec4(vec2(pixel), match, 1.0);
+}

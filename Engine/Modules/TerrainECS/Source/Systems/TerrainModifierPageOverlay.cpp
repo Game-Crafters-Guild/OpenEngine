@@ -3,6 +3,7 @@
 // modifier from its first paged frame. Also the level-0 rect a bake changed on the surface, for the surface pages.
 
 #include "TerrainECS/TerrainModifierSystem.h"
+#include "ModifierStack/TerrainModifierGroundDirt.h"
 #include "TerrainRowBands.h"
 #include "TerrainECS/TerrainSurface/TerrainSurfaceStore.h"
 
@@ -84,6 +85,25 @@ std::optional<PageSampleRect> LatticeRect(const TileLattice& lattice, float32 mi
     return rect;
 }
 
+// The level-0 rects under the boxes of `dirt`. They can overlap.
+std::vector<PageSampleRect> LatticeRects(const TileLattice& lattice, const FrameGroundDirt& dirt)
+{
+    std::vector<PageSampleRect> rects;
+    for (const GroundBox& box : dirt.Boxes)
+        if (const std::optional<PageSampleRect> rect = LatticeRect(lattice, box.MinX, box.MinZ, box.MaxX, box.MaxZ))
+            rects.push_back(*rect);
+    return rects;
+}
+
+// The rect around `rects`, or none for no rects.
+std::optional<PageSampleRect> BoundsOf(std::span<const PageSampleRect> rects)
+{
+    std::optional<PageSampleRect> bounds;
+    for (const PageSampleRect& rect : rects)
+        bounds = bounds ? PageStreaming::Union(*bounds, rect) : rect;
+    return bounds;
+}
+
 // True when rects `a` and `b` overlap or share a side.
 bool RectsTouch(const PageSampleRect& a, const PageSampleRect& b)
 {
@@ -151,7 +171,7 @@ void ReleaseHeightPageOverlay(TiledTerrainData& tiled)
 void TerrainModifierSystem::BakeHeightPageOverlay(TiledTerrainData& tiled, float32 heightScale,
                                                   float32 terrainOriginY,
                                                   const std::vector<ResolvedModifier>& modifiers, bool fullBake,
-                                                  const DirtyUnion& heightDirty, bool readBakedTiles)
+                                                  const FrameGroundDirt& heightDirty, bool readBakedTiles)
 {
     GE_CPU_PROFILE_SCOPE("Terrain.PageOverlay");
     tiled.HeightBakeReport.PageOverlayComposedSamples = 0;
@@ -204,15 +224,14 @@ void TerrainModifierSystem::BakeHeightPageOverlay(TiledTerrainData& tiled, float
     }
     tiled.PageOverlayRefusedBytes = 0;
 
-    // An edit writes the dirty rect into the layer it holds: a sample outside the rect keeps its
+    // An edit writes the dirty rects into the layer it holds: a sample outside them keeps its
     // delta, and a sample a modifier left or reached holds the new delta (zero where none reaches).
-    std::optional<PageSampleRect> dirty;
-    if (heightDirty.Any)
-        dirty = LatticeRect(*lattice, heightDirty.MinX, heightDirty.MinZ, heightDirty.MaxX, heightDirty.MaxZ);
+    const std::vector<PageSampleRect> dirtyRects = PageStreaming::PageRunRects(LatticeRects(*lattice, heightDirty));
+    const std::optional<PageSampleRect> dirty = BoundsOf(dirtyRects);
     const bool edit = !fullBake && previous && tiled.PageOverlayCurrent && previous->FitsLevels(levels);
     if (edit && !dirty)
         return; // nothing under the terrain's height changed
-    const std::vector<PageSampleRect> writes = edit ? std::vector<PageSampleRect>{*dirty} : reach;
+    const std::vector<PageSampleRect>& writes = edit ? dirtyRects : reach;
 
     std::vector<BakeBandRegion> regions;
     std::vector<std::vector<float32>> deltas(writes.size());
@@ -237,7 +256,8 @@ void TerrainModifierSystem::BakeHeightPageOverlay(TiledTerrainData& tiled, float
 
     if (edit)
     {
-        previous->WriteLevel0(0, *dirty, deltas.front());
+        for (std::size_t region = 0; region < writes.size(); ++region)
+            previous->WriteLevel0(0, writes[region], deltas[region]);
         PublishPageOverlay(tiled, tiled.PageOverlay, *dirty);
         if (previous->Bytes() > tiled.PageOverlayByteCap)
         {
@@ -292,7 +312,7 @@ uint64 TerrainModifierSystem::ComposeLatticeDeltaBand(const TiledTerrainPlacemen
 }
 
 void TerrainModifierSystem::PublishSurfaceChanged(TiledTerrainData& tiled, bool fullBake,
-                                                  const DirtyUnion& heightDirty, const DirtyUnion& splatDirty)
+                                                  const FrameGroundDirt& splatDirty)
 {
     const std::optional<TileLattice> lattice = MakeTileLattice(tiled);
     if (!lattice)
@@ -300,21 +320,14 @@ void TerrainModifierSystem::PublishSurfaceChanged(TiledTerrainData& tiled, bool 
     std::optional<PageSampleRect> changed;
     if (fullBake)
         changed = PageSampleRect{0u, 0u, lattice->SamplesX - 1u, lattice->SamplesZ - 1u};
-    for (const DirtyUnion* dirty : {&heightDirty, &splatDirty})
-    {
-        if (fullBake || !dirty->Any)
-            continue;
-        const std::optional<PageSampleRect> reach =
-            LatticeRect(*lattice, dirty->MinX, dirty->MinZ, dirty->MaxX, dirty->MaxZ);
-        if (reach)
-            changed = changed ? PageStreaming::Union(*changed, *reach) : *reach;
-    }
+    else
+        changed = BoundsOf(LatticeRects(*lattice, splatDirty));
     if (!changed)
         return;
     AddSurfaceChange(tiled, *changed, kEverySurfacePlane);
 }
 
-void TerrainModifierSystem::PublishGrassSurfaceChanged(TiledTerrainData& tiled, bool entire, const DirtyUnion& dirty)
+void TerrainModifierSystem::PublishGrassSurfaceChanged(TiledTerrainData& tiled, bool entire, const FrameGroundDirt& dirty)
 {
     const std::optional<TileLattice> lattice = MakeTileLattice(tiled);
     if (!lattice)
@@ -322,8 +335,8 @@ void TerrainModifierSystem::PublishGrassSurfaceChanged(TiledTerrainData& tiled, 
     std::optional<PageSampleRect> changed;
     if (entire)
         changed = PageSampleRect{0u, 0u, lattice->SamplesX - 1u, lattice->SamplesZ - 1u};
-    else if (dirty.Any)
-        changed = LatticeRect(*lattice, dirty.MinX, dirty.MinZ, dirty.MaxX, dirty.MaxZ);
+    else
+        changed = BoundsOf(LatticeRects(*lattice, dirty));
     if (!changed)
         return;
     AddSurfaceChange(tiled, *changed, kGrassSurfacePlanes);

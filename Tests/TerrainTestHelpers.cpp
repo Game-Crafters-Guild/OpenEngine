@@ -7,6 +7,7 @@
 #include "PageStreaming/Height/HeightPageLayer.h"
 #include "PageStreaming/PageStore/PageStoreFormat.h"
 #include "Terrain/Heightfield.h"
+#include "TerrainECS/StreamingConfig.h"
 #include "TerrainECS/TerrainRuleNoise.h"
 #include "TerrainECS/TerrainService.h"
 
@@ -40,6 +41,14 @@ void UseNoiseBaseHeightmap(Components::Terrain& terrain)
 {
     terrain.BaseSource = Components::TerrainBaseSource::HeightmapAsset;
     terrain.TerrainAssetGuid.Set(NoiseBaseHeightmapGuid());
+}
+
+TerrainECS::StreamingConfig StreamingConfigBoundByTilesOnly()
+{
+    TerrainECS::StreamingConfig config;
+    config.IntegrationBudgetMs = 1.0e6f;
+    config.IntegrationBudgetMsTeleport = 1.0e6f;
+    return config;
 }
 
 void PlaceTiledTerrainCorner(TerrainECS::TiledTerrainData& tiled, float64 cornerX, float64 cornerZ)

@@ -1,8 +1,8 @@
-// Far-field drain CURE probes (round-9 far-field-drain, design candidate 3) — and the measured
+// Far-field drain CURE probes (far-field-drain, design candidate 3) — and the measured
 // FALSIFICATION of the design's core premise. The design recommended a conformity-safe reseed of the
 // INTERIOR of a wholly-horizon-invisible root region (CBTInstance::RegionFreeToBase, driven by
 // FarFieldReseedDetector), on the belief that ~90% of the pool is stranded in an invisible far field
-// the LEB merge cannot cascade out of. Driving the REAL GPU kernels at her scene (R=50000, relief
+// the LEB merge cannot cascade out of. Driving the REAL GPU kernels at one planet scene (R=50000, relief
 // 1250, alt 4000) shows two things:
 //
 //   1. The region-reseed KERNEL is watertight (boundary conformity, the design's slice-2 gate): free a
@@ -11,14 +11,14 @@
 //      retained neighbors' back-links; LINK writes INVALID toward retained neighbors) keeps the
 //      base/refined seam a valid domain boundary. Re-entry rebuilds it, still conforming.
 //
-//   2. But the CURE has nothing to reclaim, because the premise is FALSE at her pose. The ~90%
+//   2. But the CURE has nothing to reclaim, because the premise is FALSE at this pose. The ~90%
 //      occupancy is the VISIBLE near face (the +Z the camera looks at, roots 16-19 here), deeply
 //      refined; the horizon-invisible far side is already COARSE (a handful of bisectors per root). On
 //      a look-away the previously-refined face MERGES cleanly to base under a static camera (474k -> a
 //      few) — the uniform horizon-merge cascades fine; it does NOT deadlock. So the detector's
 //      interior-invisible free set holds almost no bisectors and the reseed drains nothing. The merge
 //      stall the design measured is a STATIC-camera phenomenon on the VISIBLE, distance-graded near
-//      field — not a stranded invisible far field. See the far-field-reseed report HTML.
+//      field — not a stranded invisible far field.
 //
 // The detector's decision logic (hysteresis, edit non-interference, rate-limit) is locked by pure-CPU
 // tests independent of the GPU.
@@ -55,7 +55,7 @@ namespace
 // S2a 96B CBTVertexData (sector tail appended; corner word offsets unchanged).
 constexpr uint32_t kVertexWordsPerSlot = sizeof(CBTVertexData) / 4u; // 24
 constexpr uint32_t kSphereBaseDepthLocal = 5u;
-const Vector3 kDescentDir(0.03f, 0.0f, 1.0f);  // her oblique +Z pose
+const Vector3 kDescentDir(0.03f, 0.0f, 1.0f);  // the oblique +Z pose
 const Vector3 kAwayDir(0.03f, 0.0f, -1.0f);    // the antipodal look-away (+Z goes behind the horizon)
 
 uint32_t HeapDepth(uint64_t h)
@@ -123,7 +123,7 @@ class CBTFarFieldReseedProbe : public ::testing::Test
 
     // Camera eye (planet-centre space) for the given altitude looking at the surface point under
     // `lookDir` — the horizon mirror uses the identical camera.
-    Vector3 HerEye(float radius, float altM, Vector3 lookDir = kDescentDir) const
+    Vector3 ObliqueEye(float radius, float altM, Vector3 lookDir = kDescentDir) const
     {
         const Vector3 dir = lookDir.Normalize();
         const Vector3 surf = dir * radius;
@@ -131,13 +131,13 @@ class CBTFarFieldReseedProbe : public ::testing::Test
         return surf + dir * altM - tangent * (altM * 1.4f);
     }
 
-    // Her planet seen from HerEye, with the shipped demand shaping. The merge threshold is half of splitPx.
-    void BuildHerParams(CBTFrameParams& p, float radius, float altM, float splitPx, Vector3 lookDir = kDescentDir)
+    // The planet seen from ObliqueEye, with the shipped demand shaping. The merge threshold is half of splitPx.
+    void BuildSceneParams(CBTFrameParams& p, float radius, float altM, float splitPx, Vector3 lookDir = kDescentDir)
     {
         const Vector3 dir = lookDir.Normalize();
         p = CBTFrameParams{};
         WritePlanet(p, {radius, 1250.0f, 6.0f, 4u});
-        WriteCameraFrame(p, {HerEye(radius, altM, lookDir), dir * radius, dir, 1.1f, 0.5f, 8000000.0f, splitPx,
+        WriteCameraFrame(p, {ObliqueEye(radius, altM, lookDir), dir * radius, dir, 1.1f, 0.5f, 8000000.0f, splitPx,
                              kSphereBaseDepthLocal + kMaxDecodeSubdiv});
         WriteShippedSphereDemandShaping(p, 1.0f);
         WriteShippedPriority(p);
@@ -151,7 +151,7 @@ class CBTFarFieldReseedProbe : public ::testing::Test
         for (int di = 0; di < 6; ++di)
         {
             CBTFrameParams p;
-            BuildHerParams(p, radius, descent[di], splitPx, lookDir);
+            BuildSceneParams(p, radius, descent[di], splitPx, lookDir);
             for (uint32_t f = 0; f < 40u; ++f)
             {
                 c.GateVertexEval = (frame == 0u) ? 0u : 1u;
@@ -169,7 +169,7 @@ class CBTFarFieldReseedProbe : public ::testing::Test
                        std::array<uint32_t, kSphereRootCount>& rootLive, uint32_t& visMask,
                        uint32_t& liveMask)
     {
-        const Vector3 C = HerEye(radius, altM, lookDir);
+        const Vector3 C = ObliqueEye(radius, altM, lookDir);
         const float floorR = radius - kReliefEnvelope * std::abs(1250.0f);
         const auto heap = inst.DebugReadWords(CBTBinding::HeapID, kDefaultBisectorPoolSize * 2u);
         const auto vtx =
@@ -250,7 +250,7 @@ TEST_F(CBTFarFieldReseedProbe, RegionFreeOfRefinedFaceIsConforming)
     // Validate the freed state by running one update at the AWAY pose (so the freed face is not
     // immediately re-refined) — the tree must be conforming through the free AND the next update.
     CBTFrameParams p;
-    BuildHerParams(p, radius, 4000.0f, 6.5f, kAwayDir);
+    BuildSceneParams(p, radius, 4000.0f, 6.5f, kAwayDir);
     c.GateVertexEval = 0u;
     RunFrame(inst, c, p, frame++);
     const uint32_t valErrors = ValidationErrors(inst);
@@ -298,7 +298,7 @@ TEST_F(CBTFarFieldReseedProbe, FreedRegionReentryRebuildsConforming)
     inst.RegionFreeToBase(refinedMask);
     // Settle one away-frame, then look back at the freed face and rebuild.
     CBTFrameParams pa;
-    BuildHerParams(pa, radius, 4000.0f, 6.5f, kAwayDir);
+    BuildSceneParams(pa, radius, 4000.0f, 6.5f, kAwayDir);
     c.GateVertexEval = 0u;
     RunFrame(inst, c, pa, frame++);
     const CBTTessellationStats sFreed = inst.ReadTessellationStats();
@@ -306,7 +306,7 @@ TEST_F(CBTFarFieldReseedProbe, FreedRegionReentryRebuildsConforming)
     for (uint32_t f = 0; f < 40u; ++f, ++frame)
     {
         CBTFrameParams p;
-        BuildHerParams(p, radius, 4000.0f, 6.5f, kDescentDir); // look back
+        BuildSceneParams(p, radius, 4000.0f, 6.5f, kDescentDir); // look back
         c.GateVertexEval = 1u;
         RunFrame(inst, c, p, frame);
     }
@@ -376,7 +376,7 @@ TEST_F(CBTFarFieldReseedProbe, HorizonInvisibleFarFieldIsNotStranded)
     for (uint32_t f = 0; f < 60u; ++f, ++frame)
     {
         CBTFrameParams p;
-        BuildHerParams(p, radius, 4000.0f, 6.5f, kAwayDir);
+        BuildSceneParams(p, radius, 4000.0f, 6.5f, kAwayDir);
         c.GateVertexEval = 1u;
         RunFrame(inst, c, p, frame);
     }

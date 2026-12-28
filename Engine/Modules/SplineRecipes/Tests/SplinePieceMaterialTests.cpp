@@ -1,6 +1,5 @@
-// The material of a spawned spline piece: the recipe's override when set and renderable, else none, so the
-// piece follows its model's slot. The bind needs no RenderServices and is tested here; the override's
-// registration needs a live RenderServices (see the note at the end of this file).
+// The material of a spawned spline piece: the recipe's override when set, else none, so the piece follows its
+// model's slot. How an override gets registered is in RecipeMaterialLoadTests.cpp.
 
 #include <gtest/gtest.h>
 
@@ -147,18 +146,3 @@ TEST(SplinePieceMaterial, ClearingTheOverrideLetsThePieceFollowItsModel)
     EXPECT_TRUE(mr.materialAssetGuid.IsNull())
         << "a cleared override must leave the piece following its model, not keep the old override";
 }
-
-// Registration note — why EnsureOverrideMaterialRegistered has no test here.
-//
-// It needs a live RenderServices, and every RenderServices fixture in the tree
-// requires a real Vulkan device (MaterialBridgeIntegrationTests GTEST_SKIPs
-// without one), so a unit test here would silently skip headless. What the
-// function must guarantee is instead stated in its contract and checked by the
-// arc's runtime editor gate: RegisterOneStandaloneMaterial is void with silent
-// failure exits, so Ensure* re-reads the registry after the attempt, warns once
-// per GUID on failure, and returns renderability; callers bind the override
-// only on true, so a failed registration degrades to the caller's registered
-// fallback instead of binding a GUID render extraction refuses (what that
-// refusal looks like per piece is stated in SplinePieceMaterial.h). The return
-// is re-evaluated per rebuild, so a GUID registered later by any other path
-// starts applying without an editor restart.

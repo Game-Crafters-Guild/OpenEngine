@@ -38,6 +38,9 @@ float32 MaxTerrainExtentMetres(float32 samplesPerMeter);
 // inverse of MaxTerrainExtentMetres for the longer side.
 float32 MaxTerrainSamplesPerMeter(float32 sizeX, float32 sizeZ);
 
+// Whether PlanarTerrainSizeError refuses a planar terrain of this size and density.
+bool IsPlanarTerrainSizeRefused(float32 sizeX, float32 sizeZ, float32 samplesPerMeter);
+
 // Empty when a planar terrain of this size and density can be built, else the message that
 // states the limit and the fix. Creation, a scene file and a component write all use this rule.
 std::string PlanarTerrainSizeError(float32 sizeX, float32 sizeZ, float32 samplesPerMeter);

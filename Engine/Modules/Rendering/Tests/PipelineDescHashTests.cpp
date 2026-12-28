@@ -6,8 +6,14 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
 #include <new>
+#include <thread>
+#include <vector>
 
 using namespace GameEngine::Rendering;
 
@@ -261,27 +267,6 @@ TEST(PipelineCache_Concrete, MissThenInsertThenHit)
     EXPECT_EQ(stats.Inserts, 1u);
 }
 
-TEST(PipelineCache_Concrete, TagInvalidation)
-{
-    PipelineCache cache;
-    auto id = cache.InternGraphicsPipeline(MakeMinimalGraphicsDesc());
-    auto fk = MakeFormatKey(43, 124, 1);
-    const uint64_t key = PipelineCache::CombineGraphicsKey(id, fk);
-
-    PipelineCache::ConcreteInsertInfo info;
-    info.Handle = PipelineHandle{42};
-    info.FormatKey = fk;
-    info.PipelineIdValue = id.Value;
-    info.Tags = {0xDEADBEEFull};
-    cache.InsertConcrete(key, info);
-
-    PipelineHandle out{};
-    EXPECT_TRUE(cache.TryGetConcrete(key, out));
-
-    EXPECT_EQ(cache.InvalidateByTag(0xDEADBEEFull), 1u);
-    EXPECT_FALSE(cache.TryGetConcrete(key, out));
-}
-
 // =====================================================================
 // LRU eviction
 // =====================================================================
@@ -467,35 +452,18 @@ TEST(PipelineCache_L1, ClearInvalidatesL1)
     EXPECT_TRUE(cache.TryGetConcrete(key, out));      // miss → fills L1
     EXPECT_TRUE(cache.TryGetConcrete(key, out));      // L1 hit
     const auto preClearStats = cache.GetStats();
+    const uint64_t previousEpoch = cache.GetCacheEpoch();
 
-    cache.Clear();
+    cache.ClearConcreteOnly();
 
-    // Lookup after Clear: the L1 entry's stale epoch forces a re-check
+    EXPECT_NE(cache.GetCacheEpoch(), previousEpoch);
+
+    // Lookup after ClearConcreteOnly: the L1 entry's stale epoch forces a re-check
     // against the cache, which is now empty → miss.
     EXPECT_FALSE(cache.TryGetConcrete(key, out));
     const auto postStats = cache.GetStats();
     EXPECT_GT(postStats.L1Misses, preClearStats.L1Misses);
     EXPECT_GT(postStats.Misses, preClearStats.Misses);
-}
-
-TEST(PipelineCache_L1, InvalidateByTagInvalidatesL1)
-{
-    PipelineCache cache;
-    auto id = cache.InternGraphicsPipeline(MakeMinimalGraphicsDesc());
-    auto fk = MakeFormatKey(43, 124, 1);
-    const uint64_t key = PipelineCache::CombineGraphicsKey(id, fk);
-
-    PipelineCache::ConcreteInsertInfo info = MakeConcreteInsert(7, id, 43);
-    info.Tags = {0xCAFEBABEull};
-    cache.InsertConcrete(key, info);
-
-    PipelineHandle out{};
-    EXPECT_TRUE(cache.TryGetConcrete(key, out));
-    EXPECT_TRUE(cache.TryGetConcrete(key, out)); // L1 hit
-
-    EXPECT_EQ(cache.InvalidateByTag(0xCAFEBABEull), 1u);
-
-    EXPECT_FALSE(cache.TryGetConcrete(key, out)); // fresh epoch, entry gone
 }
 
 // =====================================================================
@@ -548,56 +516,6 @@ TEST(PipelineCache_Integration, SameMaterialTwoPassesYieldsOneInternAndTwoConcre
 }
 
 // =====================================================================
-// Issue #2 — Clear() tombstones unpinned intern entries so the desc
-// storage compacts and a re-intern of the same content gets a fresh id.
-// =====================================================================
-
-TEST(PipelineCache_Clear, TombstonesUnpinnedInternEntries)
-{
-    PipelineCache cache;
-
-    auto id1 = cache.InternGraphicsPipeline(MakeMinimalGraphicsDesc());
-    EXPECT_TRUE(id1.IsValid());
-    EXPECT_EQ(cache.GetStats().GraphicsPipelineCount, 1u);
-    EXPECT_NE(cache.LookupGraphicsPipeline(id1), nullptr);
-
-    cache.Clear();
-
-    // Unpinned entries tombstone: live count drops to 0 AND the old id
-    // resolves to null (Live=false). Lookup-by-id is the load-bearing
-    // invariant; without it, callers still holding id1 would dereference
-    // stale Desc state.
-    EXPECT_EQ(cache.GetStats().GraphicsPipelineCount, 0u);
-    EXPECT_EQ(cache.LookupGraphicsPipeline(id1), nullptr)
-        << "Tombstoned id must lookup to null so any straggler holders fail safely";
-
-    // Re-interning identical content must NOT alias to the tombstoned slot.
-    // The new id refers to a live entry; current implementation keeps ids
-    // monotonic (id2 > id1) but the contract this test enforces is the
-    // observable lookup behavior, not the numeric value.
-    auto id2 = cache.InternGraphicsPipeline(MakeMinimalGraphicsDesc());
-    EXPECT_TRUE(id2.IsValid());
-    EXPECT_EQ(cache.GetStats().GraphicsPipelineCount, 1u);
-    EXPECT_NE(cache.LookupGraphicsPipeline(id2), nullptr);
-    EXPECT_NE(id1.Value, id2.Value)
-        << "Re-intern after Clear must not alias to the tombstoned id";
-}
-
-TEST(PipelineCache_Clear, PreservesPinnedInternEntries)
-{
-    PipelineCache cache;
-    auto id = cache.InternGraphicsPipeline(MakeMinimalGraphicsDesc());
-    cache.PinGraphicsPipeline(id);
-    EXPECT_EQ(cache.GetStats().GraphicsPipelineCount, 1u);
-
-    cache.Clear();
-
-    // Pinned entry stays Live — its id remains valid across Clear (caller
-    // is holding a long-lived id for feature code or compute pipelines).
-    EXPECT_EQ(cache.GetStats().GraphicsPipelineCount, 1u);
-}
-
-// =====================================================================
 // Issue #1 — LRU eviction moves the cache to a fresh epoch so stale L1 entries fail their
 // validity check on the next lookup. Defends against slot recycling
 // returning the wrong handle.
@@ -620,9 +538,12 @@ TEST(PipelineCache_L1, LruEvictionInvalidatesL1)
     EXPECT_TRUE(cache.TryGetConcrete(kA, out)); // populate L1 for A
     EXPECT_TRUE(cache.TryGetConcrete(kB, out)); // populate L1 for B
 
+    const uint64_t previousEpoch = cache.GetCacheEpoch();
     // Capture stats before the eviction-triggering insert.
     const auto statsBefore = cache.GetStats();
     cache.InsertConcrete(kC, MakeConcreteInsert(3, id, 45)); // evicts A (LRU)
+
+    EXPECT_NE(cache.GetCacheEpoch(), previousEpoch);
 
     // Eviction must have moved the cache to a fresh epoch: a stale L1 entry for A
     // (still pointing at handle 1) is now invalidated. If a future
@@ -736,6 +657,7 @@ TEST(PipelineCache_L1, DoesNotServeAnEntryLeftByADeadCache)
     alignas(PipelineCache) std::byte storage[sizeof(PipelineCache)];
 
     auto* first = new (storage) PipelineCache();
+    const uint64_t firstEpoch = first->GetCacheEpoch();
     const auto id = first->InternGraphicsPipeline(MakeMinimalGraphicsDesc());
     const uint64_t key = PipelineCache::CombineGraphicsKey(id, MakeFormatKey(43, 124, 1));
     first->InsertConcrete(key, MakeConcreteInsert(1, id, 43));
@@ -743,9 +665,11 @@ TEST(PipelineCache_L1, DoesNotServeAnEntryLeftByADeadCache)
     PipelineHandle out{};
     ASSERT_TRUE(first->TryGetConcrete(key, out)); // fills this thread's L1 entry
     ASSERT_EQ(out.id, PipelineHandle{1}.id);
+    EXPECT_EQ(first->GetCacheEpoch(), firstEpoch);
     first->~PipelineCache();
 
     auto* second = new (storage) PipelineCache();
+    EXPECT_NE(second->GetCacheEpoch(), firstEpoch);
     PipelineHandle stale{};
     const bool hit = second->TryGetConcrete(key, stale);
     second->~PipelineCache();
@@ -755,4 +679,128 @@ TEST(PipelineCache_L1, DoesNotServeAnEntryLeftByADeadCache)
            "occupying its address. The new cache has never had anything "
            "inserted, so every lookup against it must miss. Whatever validates "
            "an L1 entry must not be a value a later cache can repeat.";
+}
+
+// =====================================================================
+// A pipeline desc built while other layouts are interned
+// =====================================================================
+
+namespace
+{
+constexpr uint32_t kRaceBindings = 8;
+// Each cache's layout storage grows several times while it takes these, and each growth moves the first layout.
+constexpr uint32_t kRaceLayoutsPerCache = 64;
+constexpr uint32_t kRaceCaches = 2000;
+
+DescriptorSetLayoutDesc MakeRaceLayout(uint32_t firstBinding)
+{
+    DescriptorSetLayoutDesc layout;
+    for (uint32_t binding = 0; binding < kRaceBindings; ++binding)
+        layout.bindings.push_back(DescriptorBinding{firstBinding + binding, DescriptorType::StorageBuffer, 1, kShaderStageCompute});
+    return layout;
+}
+
+// Fills the caches in order with distinct layouts. `current` names the cache that is filling; the count of
+// caches means that all are full.
+void FillCachesWithLayouts(std::vector<std::unique_ptr<PipelineCache>>& caches, std::atomic<uint32_t>& current)
+{
+    for (uint32_t cache = 0; cache < caches.size(); ++cache)
+    {
+        current.store(cache, std::memory_order_release);
+        for (uint32_t layout = 1; layout <= kRaceLayoutsPerCache; ++layout)
+            caches[cache]->InternDescriptorSetLayout(MakeRaceLayout(layout * kRaceBindings));
+    }
+    current.store(static_cast<uint32_t>(caches.size()), std::memory_order_release);
+}
+} // namespace
+
+// The backend builds a pipeline desc on a worker while other code interns layouts. Each layout in the desc is a
+// whole copy of the interned layout, whatever the layout storage does at the same time.
+TEST(PipelineCache_BuildDesc, ADescBuiltWhileLayoutsAreInternedHoldsWholeCopiesOfItsLayouts)
+{
+    std::vector<std::unique_ptr<PipelineCache>> caches;
+    caches.reserve(kRaceCaches);
+    ComputePipelineDesc compute;
+    for (uint32_t cache = 0; cache < kRaceCaches; ++cache)
+    {
+        caches.push_back(std::make_unique<PipelineCache>());
+        // The first layout has the same id in every cache.
+        compute.DescriptorSetLayouts = {caches.back()->InternDescriptorSetLayout(MakeRaceLayout(0))};
+    }
+    GraphicsPipelineDesc graphics = MakeMinimalGraphicsDesc();
+    graphics.DescriptorSetLayouts = compute.DescriptorSetLayouts;
+    const PipelineFormatKey formats = MakeFormatKey(43, 124, 1);
+
+    std::atomic<uint32_t> current{0};
+    std::thread filler(FillCachesWithLayouts, std::ref(caches), std::ref(current));
+    uint64_t torn = 0;
+    for (uint32_t cache = 0; cache < kRaceCaches; cache = current.load(std::memory_order_acquire))
+    {
+        const PipelineDesc computeDesc = PipelineCache::BuildPipelineDescForCompute(compute, *caches[cache]);
+        const PipelineDesc graphicsDesc = PipelineCache::BuildPipelineDescForGraphics(graphics, formats, *caches[cache]);
+        if (computeDesc.descriptorSetLayouts.at(0).bindings.size() != kRaceBindings ||
+            graphicsDesc.descriptorSetLayouts.at(0).bindings.size() != kRaceBindings)
+            ++torn;
+    }
+    filler.join();
+    EXPECT_EQ(torn, 0u) << "a desc held a layout that the layout storage moved while the desc copied it";
+}
+
+// =====================================================================
+// A count of set layouts read while other pipelines are interned
+// =====================================================================
+
+namespace
+{
+constexpr uint32_t kRaceSetLayouts = 4;
+constexpr uint32_t kRacePipelinesPerCache = 64;
+
+// A pipeline with no set layouts; each push constant size gives a distinct pipeline.
+GraphicsPipelineDesc MakeRacePipeline(uint32_t pushConstantSize)
+{
+    GraphicsPipelineDesc pipeline = MakeMinimalGraphicsDesc();
+    pipeline.PushConstants.Size = pushConstantSize;
+    return pipeline;
+}
+
+// Fills the caches in order with distinct pipelines. `current` names the cache that is filling; the count of
+// caches means that all are full.
+void FillCachesWithPipelines(std::vector<std::unique_ptr<PipelineCache>>& caches, std::atomic<uint32_t>& current)
+{
+    for (uint32_t cache = 0; cache < caches.size(); ++cache)
+    {
+        current.store(cache, std::memory_order_release);
+        for (uint32_t pipeline = 1; pipeline <= kRacePipelinesPerCache; ++pipeline)
+            caches[cache]->InternGraphicsPipeline(MakeRacePipeline(pipeline * 4));
+    }
+    current.store(static_cast<uint32_t>(caches.size()), std::memory_order_release);
+}
+} // namespace
+
+// A draw build reads the set layout count of its pipeline while workers intern other pipelines. The count is
+// the interned count, whatever the pipeline storage does at the same time.
+TEST(PipelineCache_SetLayoutCount, ACountReadWhilePipelinesAreInternedIsTheInternedCount)
+{
+    std::vector<std::unique_ptr<PipelineCache>> caches;
+    caches.reserve(kRaceCaches);
+    GraphicsPipelineId first{};
+    for (uint32_t cache = 0; cache < kRaceCaches; ++cache)
+    {
+        caches.push_back(std::make_unique<PipelineCache>());
+        GraphicsPipelineDesc pipeline = MakeMinimalGraphicsDesc();
+        pipeline.DescriptorSetLayouts.assign(kRaceSetLayouts, DescriptorSetLayoutId{1});
+        // The first pipeline has the same id in every cache.
+        first = caches.back()->InternGraphicsPipeline(std::move(pipeline));
+    }
+
+    std::atomic<uint32_t> current{0};
+    std::thread filler(FillCachesWithPipelines, std::ref(caches), std::ref(current));
+    uint64_t wrong = 0;
+    for (uint32_t cache = 0; cache < kRaceCaches; cache = current.load(std::memory_order_acquire))
+    {
+        if (caches[cache]->GetGraphicsPipelineSetLayoutCount(first) != kRaceSetLayouts)
+            ++wrong;
+    }
+    filler.join();
+    EXPECT_EQ(wrong, 0u) << "a count was read from pipeline storage that interning moved at the same time";
 }

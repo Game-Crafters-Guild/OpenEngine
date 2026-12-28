@@ -1,7 +1,13 @@
 #pragma once
 
+#include "Types/StringHash.h"
+#include "Types/Types.h"
+
+#include <array>
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
-#include <filesystem>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -25,16 +31,9 @@ uint32_t SceneDiffStateColorArgb(SceneDiffState state);
 // Human-readable state name used in marker tooltips.
 const char* SceneDiffStateLabel(SceneDiffState state);
 
-// Scene schemas compare property names lowercase — SceneIO folds every key
-// with ToLowerAscii before dispatch, and schemas keep their comparisons
-// lowercase to match. Diff keys preserve the file's authored casing for
-// display, so anything that feeds a key back into ISceneComponentSchema
-// Apply* must fold the field through this first.
-std::string SceneSchemaFieldName(std::string_view field);
-
 struct ScenePropertyDiff
 {
-    std::string Key;
+    std::string Key; // "Component.field", in the letter case of the file
     std::string OriginalValue;
     std::string CurrentValue;
     SceneDiffState State = SceneDiffState::Unchanged;
@@ -59,31 +58,43 @@ struct SceneObjectDiff
     bool WasReparented() const { return OriginalParent != CurrentParent; }
 };
 
-// Parses the stable, human-readable scene schema and aligns sections and
-// properties by identity rather than by line number. This keeps a reordered
-// entity from turning the rest of a scene into a noisy text diff.
+// The stable key of the entity with the scene id `sceneId` (its SceneEntityTag).
+std::string EntityStableKey(std::string_view sceneId);
+// The scene id in the stable key of an entity. The key of another object has no scene id, so it stays whole.
+std::string_view SceneIdOfKey(std::string_view stableKey);
+
+// How many entities changed, by state: added, modified, removed.
+using SceneChangeCounts = std::array<uint32_t, 3>;
+
+// What differs between a scene file and its base revision, as the editor panels read it for each row. An entity
+// that it does not name is the same in both files.
+struct SceneChanges
+{
+    template <typename Value>
+    using ByString = FastHashMap<std::string, Value, StringHash, std::equal_to<>>;
+
+    // The added, modified and removed entities, by stable key.
+    ByString<SceneObjectDiff> Entities;
+    // The stable keys of the removed entities, in ascending order.
+    std::vector<std::string> RemovedKeys;
+    // The added and modified entities below each entity of the current file, by the scene id of the upper one.
+    ByString<SceneChangeCounts> DescendantCounts;
+    // False when version control gave no base revision, so there is nothing to compare the file with.
+    bool HasBase = false;
+    // The sections that the comparison parsed. Zero for a file that holds the lines of its base.
+    size_t ParsedSections = 0;
+};
+
+// Compares every object of the two scenes, the unchanged ones too. Parses the stable, human-readable scene schema and
+// aligns sections and properties by identity rather than by line number. This keeps a reordered entity from turning
+// the rest of a scene into a noisy text diff.
 std::vector<SceneObjectDiff> BuildSceneDiff(std::string_view originalContent,
                                             std::string_view currentContent);
 
-// Builds a scene diff against the active VCS provider's base revision. Returns
-// an empty vector when no provider/base primitive is available or the file is
-// ignored. Intended for in-place editor decorations as well as the Diff panel.
-//
-// A base read spawns a provider process, so every result, an empty one too, is
-// memoized on the active provider, the file's size and write time, and its
-// status. Decoration paths may call this per selection change and per commit.
-std::vector<SceneObjectDiff> LoadVersionControlledSceneDiff(const std::filesystem::path& scenePath);
-
-// Drops the memoized baselines. Required whenever the base revision itself can
-// have moved under an unchanged working file — a commit, checkout, or any other
-// provider status change.
-void InvalidateVersionControlledSceneDiffCache();
-
-// Drops only the memos whose file status no longer matches what they were built
-// under, and reports whether any went. Provider status notifications fire on a
-// timer regardless of whether anything changed, so they must go through this
-// rather than through the unconditional invalidate — otherwise every poll costs
-// a fresh baseline read on the UI thread.
-bool InvalidateVersionControlledSceneDiffsWhoseStatusChanged();
+// The entities that differ between the two scenes. Two texts with the same lines are not parsed; a line end of CR LF
+// equals LF, because version control can check a file out with other line ends than its base. `abort` ends the
+// comparison at the next section; what it gives then is void.
+SceneChanges FindSceneChanges(std::string_view originalContent, std::string_view currentContent,
+                              const std::atomic<bool>& abort);
 
 } // namespace GameEngine::Editor

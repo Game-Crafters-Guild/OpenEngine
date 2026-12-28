@@ -8,9 +8,10 @@
 // GE_SHARED_GRASS_BLADE_WIND_BEGIN
 struct GrassBladeWind
 {
-    vec2 Lean;           // the lean vector: the resting lean, the gust response and the flutter
+    vec2 Lean;           // the lean vector at this frame's clock: the resting lean, the gust response and the flutter
     float Gate;          // the wind strength after the volumes, clamped to [0, 1]
     uint GustAndRestDir; // bits 0-10: the gust level; bits 16-31: the resting lean direction as an angle
+    vec2 PrevLean;       // the lean vector at the clock of the view's previous frame (the motion pass reads it)
 };
 
 const uint kGrassBladeWindRestDirShift = 16u;

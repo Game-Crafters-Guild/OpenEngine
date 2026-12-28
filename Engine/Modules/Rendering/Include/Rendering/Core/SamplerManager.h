@@ -1,7 +1,7 @@
 #pragma once
 
 #include "Handle.h"
-#include <mutex>
+#include "ResourceHandleTable.h"
 
 namespace GameEngine::Rendering {
 
@@ -36,10 +36,7 @@ public:
      * @param handle Sampler handle
      * @return The stored backend sampler, or nullptr if the handle is not alive
      *
-     * Returns the stored pointer BY VALUE, loaded under m_Mutex. The manager must
-     * never hand out a pointer into m_Samplers: GenerationalVector::Get() yields an
-     * interior pointer, and a concurrent CreateSampler reallocates the backing
-     * vector out from under it.
+     * Takes no lock, so command recording can call it for each draw on any thread.
      */
     void* GetSampler(SamplerHandle handle) const;
 
@@ -83,13 +80,7 @@ private:
     SamplerManager() = default;
     ~SamplerManager() = default;
 
-    // Thread safety for global access
-    mutable std::mutex m_Mutex;
-
-    // Sampler storage using simplified generational vector of opaque backend handles
-    GenerationalVector<void*> m_Samplers;
-    // Track alive handles for iteration when needed (e.g., shutdown)
-    std::vector<SamplerHandle> m_Handles;
+    ResourceHandleTable<SamplerHandle> m_Samplers;
 };
 
 // === Clean C-style API Functions ===
@@ -129,44 +120,30 @@ inline SamplerManager& SamplerManager::Instance() {
 }
 
 inline SamplerHandle SamplerManager::CreateSampler(void* sampler) {
-    std::lock_guard<std::mutex> lock(m_Mutex);
-    SamplerHandle h = m_Samplers.Create(sampler);
-    if (h.IsValid()) m_Handles.push_back(h);
-    return h;
+    return m_Samplers.Create(sampler);
 }
 
 inline void* SamplerManager::GetSampler(SamplerHandle handle) const {
-    std::lock_guard<std::mutex> lock(m_Mutex);
-    void* const* slot = m_Samplers.Get(handle);
-    return slot ? *slot : nullptr;
+    return m_Samplers.Get(handle);
 }
 
 inline void SamplerManager::DestroySampler(SamplerHandle handle) {
-    std::lock_guard<std::mutex> lock(m_Mutex);
     m_Samplers.Destroy(handle);
-    auto it = std::remove(m_Handles.begin(), m_Handles.end(), handle);
-    if (it != m_Handles.end()) m_Handles.erase(it, m_Handles.end());
 }
 
 inline bool SamplerManager::IsValidSampler(SamplerHandle handle) const {
-    std::lock_guard<std::mutex> lock(m_Mutex);
-    return m_Samplers.IsValid(handle);
+    return m_Samplers.IsAlive(handle);
 }
 
 inline size_t SamplerManager::GetSamplerCount() const {
-    std::lock_guard<std::mutex> lock(m_Mutex);
     return m_Samplers.Size();
 }
 
 inline void SamplerManager::Clear() {
-    std::lock_guard<std::mutex> lock(m_Mutex);
     m_Samplers.Clear();
-    m_Handles.clear();
 }
 
 inline SamplerManager::SamplerStats SamplerManager::GetStats() const {
-    std::lock_guard<std::mutex> lock(m_Mutex);
-
     SamplerStats stats;
     stats.TotalSamplers = m_Samplers.Size();
 
@@ -174,8 +151,7 @@ inline SamplerManager::SamplerStats SamplerManager::GetStats() const {
 }
 
 inline std::vector<SamplerHandle> SamplerManager::GetAllHandlesCopy() const {
-    std::lock_guard<std::mutex> lock(m_Mutex);
-    return m_Handles;
+    return m_Samplers.CopyLiveHandles();
 }
 
 // === C-style API Functions ===

@@ -15,9 +15,8 @@
 // The color/depth instanced variant maps use the structurally-identical
 // machinery (same InstancedL1Slot, same shared_mutex, same double-check), but
 // driving GetOrCompile{Color,Depth}Variant needs a live RGContext + a ready
-// material build context; they are additionally exercised by the in-editor
-// cold-parallel-record soak (GE_PARALLEL_RECORD=1 records a cold cache under
-// Vulkan validation from frame 1).
+// material build context: WarmFrameGraphAllocationTests records whole ForwardPlus
+// frames on workers with cold caches from its first frame.
 //
 // Sanitizers: MSVC has no ThreadSanitizer, so "TSAN-style" is unavailable here;
 // the high worker count x repeat count maximizes interleavings, and the test is
@@ -47,7 +46,7 @@
 #include "Rendering/Materials/Shader/ShaderMeta.h"
 #include "Types/StringId.h"
 
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 using namespace GameEngine;
 using namespace GameEngine::Rendering;
@@ -103,7 +102,7 @@ void RunConcurrently(unsigned workers, Fn&& body)
 // -----------------------------------------------------------------------------
 TEST(RenderingRecordCacheThreaded, SharedDepthPipelineIdConcurrentInsertsConverge)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -193,7 +192,7 @@ TEST(RenderingRecordCacheThreaded, SharedDepthPipelineIdConcurrentInsertsConverg
 // -----------------------------------------------------------------------------
 TEST(RenderingRecordCacheThreaded, PerPassDescriptorCacheConcurrentInsertsConverge)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -294,7 +293,7 @@ TEST(RenderingRecordCacheThreaded, PerPassDescriptorCacheConcurrentInsertsConver
 // -----------------------------------------------------------------------------
 TEST(RenderingRecordCacheThreaded, BinderSetBuilderAndWarnMapsConcurrent)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 

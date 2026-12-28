@@ -3,6 +3,7 @@
 #include "Components/Rendering/Camera.h"
 #include "Rendering/Camera/CameraTypes.h"
 #include "Rendering/Core/Device.h"
+#include "Rendering/Core/Pipeline/FramePipelineWork.h"
 
 #include <nlohmann/json.hpp>
 
@@ -82,5 +83,9 @@ nlohmann::json DescribeBufferResidency(const Rendering::IDevice::MemoryResidency
 // That request asks for the tally (IndirectSlotStats::StartCounting), and the object holds the last
 // ended app frame that the tally counted. Any other request gets null and asks for nothing.
 nlohmann::json AskForIndirectSlots(Rendering::IndirectSlotStats& stats, const nlohmann::json& params);
+
+// `get_render_stats`' `renderServices.pipelineReadiness` object: the shader compiles on the frame thread, and the
+// pipeline builds that the threads of a frame ran or waited for, since the editor started, with their names.
+nlohmann::json BuildPipelineReadinessReport(const Rendering::FramePipelineWork::Counts& counts);
 
 } // namespace GameEngine::Editor

@@ -52,8 +52,9 @@ The goal is that IoL `Console.WriteLine` appears in the same logfile as the rest
 1. `ScriptManager` boots the CLR and loads `GameEngine.CoreBridge` and `GameEngine.HotReload` using `CoreCLRHost` + `ScriptingABI`.
 2. `HotReloadManager` scans `GameEngine.Scripts.dll` for `[InitializeOnLoad]` methods.
 3. Before invoking IoL methods, HotReload ensures that **console redirection** is installed:
-   - `EngineLogWriter.Install` (or equivalent) sets `Console.Out` (and often `Console.Error`) to an `EngineLogWriter` instance.
+   - `EngineLogWriter.Install` (or equivalent) sets `Console.Out` and `Console.Error` to two `EngineLogWriter` instances.
 4. Inside IoL code, any `Console.WriteLine` calls go through `EngineLogWriter.WriteLine`.
+5. Text written to `Console.Out` goes into the log at the Info level. Text written to `Console.Error` goes into the log at the Error level, so the Log panel's Errors filter shows it. A `Write` or `WriteLine` call with a string is one log entry, and a multi-line string, such as an exception with its stack trace, stays in one entry. The writer does not join calls: `Write` followed by `WriteLine` gives two entries, and `WriteLine` with a number or a character gives one entry for the value and one for the line break.
 
 **EngineLogWriter routing rules (simplified):**
 
@@ -72,7 +73,7 @@ The Editor shares the engine's logger state. At startup it calls
 and passes that state to `GameEngine.Native` through `GE_SetHostLoggerState`.
 The host and ABI then use the same sinks, levels, and queue.
 
-The Editor configures its logger (console + a file sink) on startup and passes the logfile path through the environment variable **`GE_LOGFILE`**. The file sink is always attached: `-logfile` chooses the path, and without it the Editor writes a per-process default under the user cache directory.
+The Editor configures its logger (console + a file sink) on startup and passes the logfile path through the environment variable **`GE_LOGFILE`**. The file sink is always attached, and `-logfile` chooses the path. Without `-logfile`, the Editor writes a per-process file, `Editor-<pid>.log`, into `GameEngine/Logs` in the user cache folder: `%LOCALAPPDATA%` on Windows, `~/Library/Caches` on macOS, and `$XDG_CACHE_HOME` (else `~/.cache`) on Linux. When `GE_EDITOR_USER_DATA_ROOT` names a folder, that file goes into `Cache/Logs` in that folder.
 
 For standalone hosts that have not shared a configured logger, `Engine/Source/Scripting/ScriptingABI.cpp` retains a **lazy bridge** in `EnsureNativeLoggerConfiguredFromEnv()` that runs on first `GE_Log` call:
 
@@ -81,7 +82,7 @@ For standalone hosts that have not shared a configured logger, `Engine/Source/Sc
   - Log a one-shot debug message and **do nothing else**.
 - Otherwise (no sinks yet):
   - Initialize the logger with a default config (`GlobalMinLevel = Debug`).
-  - Read `GE_LOGFILE` via `std::getenv`.
+  - Read `GE_LOGFILE` as a path (`Platform::EnvironmentPath`, which reads the wide environment on Windows, so a folder with letters outside the system code page keeps them).
   - If non-empty:
     - Attach a `FileSink` pointing at `GE_LOGFILE`.
     - Log an info message:
@@ -128,6 +129,7 @@ To guard against regressions, there are both native and managed tests that exerc
   - `EngineLogWriterRoutingTests`
     - Asserts that when a project context is registered and has an `EngineNativeBinding`, `EngineLogWriter` routes through the managed `binding.Log` delegate (no DllImport), and the native fallback flag is not set.
     - Asserts that when no project context is available, `EngineLogWriter` falls back to `GE_Log` via P/Invoke and marks the one-time native-fallback flag.
+    - Asserts that a `Console.Out` line reaches `binding.Log` at `GE_Log_Info` and a `Console.Error` line at `GE_Log_Error`.
 
 These tests are the primary safety net for IoL logging and the `GE_LOGFILE` bridge. When modifying the logging behavior, update these tests (or add new ones) to document and protect the intended behavior.
 
@@ -140,7 +142,7 @@ When IoL logs do not appear where expected:
    - Project scripts live under `<project>/Assets` and `<project>/ScriptAssemblies/GameEngine.Scripts.dll` is up to date. Check editor-owned scripts separately in the installed assets folder.
 2. **Check `GE_LOGFILE`:**
    - The Editor exports it on every run, so it should be set whether or not `-logfile` was passed. The Editor logs the path it chose as `Editor logfile: ...`.
-   - Inside the process, `std::getenv("GE_LOGFILE")` should return that path.
+   - Inside the process, `std::getenv("GE_LOGFILE")` should return that path. On Windows it is UTF-8 text from Windows 10 version 1903 on.
 3. **Look for the bridge diagnostics in the log:**
    - `GameEngine.Native logger attached to GE_LOGFILE: ...` (info).
    - Or `[ScriptingABI] GE_LOGFILE not set; GE_Log will use preconfigured sinks only.` (warning).

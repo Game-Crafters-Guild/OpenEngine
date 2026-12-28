@@ -138,8 +138,7 @@ std::vector<Dropdown::Option> DefaultChannelOptions()
 // The honest notice for an effect the sphere bake does not apply yet — the height-offset and
 // paint-layer effects below. Shown only when a planet is present, so a planar-only scene stays
 // uncluttered. Keep the supported list in lockstep with IsSphereSupportedModifier (Noise, Flatten,
-// Stamp, Sculpt zones). Answers her #12 confusion: a greyed gizmo on a planet now explains itself
-// instead of silently doing nothing.
+// Stamp, Sculpt zones).
 void AddSphereUnsupportedNotice(const InspectorContext& ctx)
 {
     if (!AnyActiveSphericalTerrain(ctx.World))
@@ -710,6 +709,7 @@ void AddTerrainEffectButton(const InspectorContext& ctx)
         return;
     button->AddClass("inspector-picker-button-after-sections");
     button->SetPopupWidth(kTerrainEffectPickerPopupWidthPx);
+    button->SetEditWindows(ctx.EditWindows);
 }
 
 // A volume that holds no effect component bakes nothing. Say so where the fix is,
@@ -919,6 +919,8 @@ void RegisterTerrainModifierInspectors()
             comp->UseVolumeHeight ? "Offset from the volume height"
                                   : "World-space Y height to flatten to "
                                     "(planar terrains; spherical reads this as a radius)");
+        // Under the row that its fix names first.
+        Editor::AddFlattenWallNotice(ctx);
 
         AddBlendModeDropdown(ctx.Parent, comp->Blend,
             [w, e, n](TerrainModifierBlend blend) {
@@ -1174,7 +1176,8 @@ void RegisterTerrainModifierInspectors()
         AddComponentFloatRowWithDrag<TerrainNoiseEffect>(
             ctx.Parent, "Edge Rounding", comp->ErosionEdgeRounding, w, e, n,
             [](TerrainNoiseEffect& u, float v) { u.ErosionEdgeRounding = Math::Clamp01(v); },
-            "0 = crisp branching creases, 1 = rounded");
+            "How the fine gullies branch: 0 = straight, meeting at sharp angles; 1 = bending and curling, "
+            "with fewer of them along the ridges");
 
         AddComponentFloatRowWithDrag<TerrainNoiseEffect>(
             ctx.Parent, "Erosion Fade", comp->ErosionFade, w, e, n,

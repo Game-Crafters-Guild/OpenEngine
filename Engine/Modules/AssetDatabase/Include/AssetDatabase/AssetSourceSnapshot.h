@@ -42,9 +42,9 @@ struct AssetSourceSnapshotRecord
     std::string Hash;        // Cached content hash (FNV1a64 hex string typically).
                               // Lets the consumer reuse the hash instead of
                               // recomputing when the stat-confirm above passes.
-                              // May be empty for records written before the
-                              // hash was available.
-    // v4: identity payload reserved for a future "snapshot replay
+                              // Empty when the file could not be read; the time
+                              // of its folder then proves nothing.
+    // Identity payload reserved for a future "snapshot replay
     // bypasses JSONL store enumeration" optimization. As of Phase B/C,
     // PopulateHotCachesFromSource still walks the JSONL store
     // (missing/kv records aren't in the snapshot), so these fields are
@@ -60,11 +60,13 @@ struct AssetSourceSnapshotRecord
     std::optional<uint64_t> WholeFileHash;
 };
 
-// v5: per-directory mtime, captured at the previous Shutdown. Used by the
+// Per-directory mtime, captured at the previous Shutdown. Used by the
 // warm-path scan + reconcile to skip subtrees whose mtime hasn't changed
 // since the snapshot was written — Windows updates a directory's mtime
 // when files are added/removed/renamed within it, so this gates the
 // per-file walk + per-record exists-check on actual structural change.
+// A listed folder has each folder below it in the list too, also one without an asset: the
+// scan does not enter an unchanged folder, so it cannot find a folder that the list lacks.
 struct AssetSourceSnapshotDirectory
 {
     std::string CanonicalPath;  // canonical relative dir path, forward slashes.
@@ -88,7 +90,7 @@ struct AssetSourceSnapshotDirectory
 // Binary on-disk format (little-endian):
 //
 //   u32 magic                  = 0x47455353  ("GESS" — GameEngine Source Snapshot)
-//   u32 version                = 2
+//   u32 version                = kVersion
 //   u64 mountPathHash          = 64-bit hash of the mount root path (sanity check
 //                                so a snapshot file isn't accidentally loaded for
 //                                a different mount). Hash function is std::hash
@@ -130,14 +132,21 @@ class AssetSourceSnapshot
 {
 public:
     static constexpr uint32_t kMagic = 0x47455353u;  // "GESS"
-    static constexpr uint32_t kVersion = 2;
+    // A change to the layout or to its meaning takes the number of main plus one when it lands, whatever it had before:
+    // a list that an editor wrote between two landings must not pass.
+    // 3: the paths have the letters of the files.
+    // 4: a row also follows a file from 'ss' to 'ß'.
+    // 5: the list has each folder that the scan would enter, and a folder's time proves that its files have records.
+    // 6: a folder's time also proves that each of its files has a content hash.
+    // 7: it also proves that each row has its file, but for the rows that are marked as missing.
+    static constexpr uint32_t kVersion = 7;
 
     // Save the snapshot to `snapshotFile`. The file is written atomically via
     // a temp+rename so a crash mid-write doesn't corrupt the existing file.
     // `ignoreRulesSignature` is a u64 hash of the active ignore rules; pass 0
     // to skip the staleness gate (legacy behavior; the loader will accept
-    // any signature). `directories` is the per-subdir mtime payload added
-    // in v5; pass an empty vector to write a v5 file with no directory
+    // any signature). `directories` is the per-subdir mtime payload;
+    // pass an empty vector to write a file with no directory
     // entries (loader handles that case as "no gating possible"). Returns
     // true on success; on failure, outError (if non-null) gets a
     // human-readable explanation and the existing file is left untouched.

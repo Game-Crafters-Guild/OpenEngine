@@ -39,11 +39,12 @@ GE_INSTANTIATE_ENGINE_COMPONENT(Components::LocalBounds);
 GE_INSTANTIATE_ENGINE_COMPONENT(Components::MeshGPUData);
 GE_INSTANTIATE_ENGINE_COMPONENT(Components::SkyEnvironment);
 GE_INSTANTIATE_ENGINE_COMPONENT(Components::MeasureComponent);
-// Engine code that does not include ECSTemplates.h reads these (SplineRecipes, Scene, TerrainECS).
+// Engine code that does not include ECSTemplates.h reads these (SplineRecipes, Scene, TerrainECS, Ocean).
 GE_INSTANTIATE_ENGINE_COMPONENT(Components::MeshRenderer);
 GE_INSTANTIATE_ENGINE_COMPONENT(Components::SplinePaving);
 GE_INSTANTIATE_ENGINE_COMPONENT(Components::PrefabInstance);
 GE_INSTANTIATE_ENGINE_COMPONENT(Components::SplineComponent);
+GE_INSTANTIATE_ENGINE_COMPONENT(Components::HierarchyOrder);
 // The editor reads and adds it: the far form tracker and the inspector.
 GE_INSTANTIATE_ENGINE_COMPONENT(Components::FarRepresentation);
 } // namespace GameEngine::ECS

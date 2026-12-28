@@ -1,6 +1,6 @@
 // PipelineCache.h — pipeline interning + concrete (id, formats) cache.
 //
-// Three responsibilities:
+// Two responsibilities:
 //
 //  1) Intern tables — `InternGraphicsPipeline(desc)`, `InternComputePipeline`,
 //     `InternDescriptorSetLayout`. Identical content (after the desc's
@@ -12,9 +12,6 @@
 //     | (formatKey.Hash() & 0xFFFFFFFF)` → `PipelineHandle`. Miss creation
 //     is driven by `IDevice`; the cache exposes `TryGetConcrete` /
 //     `InsertConcrete`.
-//
-//  3) Tag-based selective invalidation: `RenderingHotReloadBridge` invalidates
-//     entries by SPIR-V or material tag.
 
 #pragma once
 
@@ -27,8 +24,8 @@
 #include <list>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace GameEngine::Rendering
@@ -70,6 +67,12 @@ public:
     bool TryCopyDescriptorSetLayout(DescriptorSetLayoutId id, DescriptorSetLayoutDesc& outDesc) const;
     bool TryCopyGraphicsPipeline(GraphicsPipelineId id, GraphicsPipelineDesc& outDesc) const;
     bool TryCopyComputePipeline(ComputePipelineId id, ComputePipelineDesc& outDesc) const;
+    // The layouts of @p ids by value, copied under one hold of the cache mutex.
+    // An invalid or freed id gives an empty layout at its index.
+    std::vector<DescriptorSetLayoutDesc> CopyDescriptorSetLayouts(std::span<const DescriptorSetLayoutId> ids) const;
+    // The count of descriptor set layouts of an interned graphics pipeline, read
+    // under the cache mutex. 0 for an invalid or freed id.
+    uint32_t GetGraphicsPipelineSetLayoutCount(GraphicsPipelineId id) const;
 
     // Pin: prevent the interned desc from being freed when its concrete
     // refcount drops to zero. Used for material variants of active scenes
@@ -93,8 +96,8 @@ public:
     // Insert a concrete entry. Bumps the interned desc's refcount and may
     // trigger LRU eviction. Returns false, inserting nothing, when
     // `InvalidationEpoch` is set and the cache was invalidated since that value
-    // was read from GetInvalidationEpoch: a build that started before a hot
-    // reload or a device rebuild must not publish into the cleared cache.
+    // was read from GetInvalidationEpoch: a build that started before a
+    // device rebuild must not publish into the cleared cache.
     struct ConcreteInsertInfo
     {
         PipelineHandle Handle{};
@@ -102,14 +105,17 @@ public:
         uint32_t PipelineIdValue = 0;  // GraphicsPipelineId or ComputePipelineId .Value
         bool IsCompute = false;
         bool Pinned = false;
-        std::vector<uint64_t> Tags; // for hot-reload selective invalidation
         std::optional<uint64_t> InvalidationEpoch;
     };
     bool InsertConcrete(uint64_t combinedKey, const ConcreteInsertInfo& info);
 
-    // Moves on Clear, ClearConcreteOnly and an InvalidateByTag* that removed an
-    // entry, and on nothing else (LRU eviction leaves it alone). A pipeline build
-    // reads it when it starts and hands it back to InsertConcrete.
+    // Identifies this cache and changes when a saved unpinned pipeline id may have expired,
+    // including on LRU eviction. Read before interning and compare before reusing ids.
+    uint64_t GetCacheEpoch() const { return m_CacheEpoch.load(std::memory_order_acquire); }
+
+    // Moves on ClearConcreteOnly and on nothing else (LRU eviction leaves it
+    // alone). A pipeline build reads it when it starts and hands it back to
+    // InsertConcrete.
     uint64_t GetInvalidationEpoch() const { return m_InvalidationEpoch.load(std::memory_order_acquire); }
 
     // ---- Capacity / eviction ----
@@ -118,23 +124,12 @@ public:
     void SetCapacity(size_t maxEntries);
     size_t GetCapacity() const;
 
-    // ---- Tag-based selective invalidation (hot reload) ----
+    // ---- Clear ----
 
-    // Removes all entries whose `Tags` contained the given tag. Returns
-    // number of removed entries.
-    size_t InvalidateByTag(uint64_t tag);
-    size_t InvalidateByTags(const std::vector<uint64_t>& tags);
-
-    void Clear();
-
-    // Q6 device-lost re-provision (design §8): drop every concrete backend pipeline
-    // entry while KEEPING the intern tables (desc + SPIR-V) intact, so PSOs
-    // lazily recompile from RAM against the warm-reloaded backend pipeline cache. The
-    // concrete PipelineHandles are already dead (the in-place rebuild destroyed
-    // the backend pipelines and deregistered the handles), so this must NOT route
-    // through DestroyPipeline — it only forgets the map. Unlike Clear(), it does
-    // not tombstone interned descs (that would force a full re-intern instead of
-    // a warm recompile).
+    // Drop concrete pipeline entries without destroying handles, keeping interned
+    // descriptors live. Used by device rebuild, so every pipeline recompiles lazily
+    // from its retained descriptor on the next use.
+    // Interned descriptors stay live until the cache is destroyed; each distinct shader content keeps one entry.
     void ClearConcreteOnly();
 
     // ---- Stats ----
@@ -188,10 +183,6 @@ private:
     std::list<uint64_t> m_LruList; // front = most recent. LRU mode only.
     size_t m_Capacity = 0;         // 0 == unlimited
 
-    // ---- Tag indices ----
-    std::unordered_map<uint64_t, std::vector<uint64_t>> m_KeyToTags;
-    std::unordered_map<uint64_t, std::unordered_set<uint64_t>> m_TagToKeys;
-
     // ---- Intern tables ----
     // Hash → id; vector indexed by id.Value-1.
     std::unordered_map<uint64_t, uint32_t> m_GraphicsHashToId;
@@ -222,12 +213,9 @@ private:
     // reissues a dead cache's address to the next one.
     static uint64_t NextCacheEpoch() noexcept;
 
-    // Redrawn on `Clear`, `InvalidateByTag*` and LRU eviction to signal TLS L1
-    // entries that they're stale, and drawn once at construction so no entry an
-    // earlier cache left behind can validate against this one. Eviction never
-    // destroys the pipeline it drops from the map, so this guards against a
-    // recycled L1 slot index serving an unrelated key — not against a dangling
-    // handle.
+    // Clears and LRU eviction advance this epoch. Evicted pipelines stay alive.
+    // Thread-local lookups and holders of unpinned ids check it before reuse.
+    // A new cache gets a distinct epoch even at the same address.
     std::atomic<uint64_t> m_CacheEpoch{NextCacheEpoch()};
 
     // See GetInvalidationEpoch. Written under m_Mutex, so InsertConcrete's check
@@ -236,9 +224,8 @@ private:
 
     // Internal: caller holds m_Mutex.
     void EnforceCapacity_NoLock();
-    size_t RemoveKey_NoLock(uint64_t key);
+    void RemoveKey_NoLock(uint64_t key);
     void DecrementInternRefcount_NoLock(const ConcreteEntry& entry);
-    size_t InvalidateByTag_NoLock(uint64_t tag);
 };
 
 } // namespace GameEngine::Rendering

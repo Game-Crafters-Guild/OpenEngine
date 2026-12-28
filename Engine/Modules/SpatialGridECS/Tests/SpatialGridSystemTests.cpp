@@ -121,13 +121,14 @@ TEST(SpatialGridSystemTests, ARootMoverWrittenInAStepIsFoundInTheNextStepOfTheFr
     EXPECT_EQ(FoundInTwoStepsOfOneFrame(world, mover), (std::vector<uint32>{0u, 1u}));
 }
 
-// A child mover keeps the place of the last hierarchy update for the rest of the frame.
-TEST(SpatialGridSystemTests, AChildMoverKeepsItsPlaceUntilTheHierarchyUpdate)
+// A child mover takes its simulated place, composed from the Transforms up its Parent chain: a step's write
+// is found by the next step of the same frame, before any hierarchy update.
+TEST(SpatialGridSystemTests, AChildMoverWrittenInAStepIsFoundInTheNextStepOfTheFrame)
 {
     ECS::World world;
     const ECS::EntityHandle parent = world.Create(Components::Transform{}).GetHandle();
     const ECS::EntityHandle mover = world.Create(Components::SpatialGridMover{}, Components::Parent{parent}).GetHandle();
-    EXPECT_EQ(FoundInTwoStepsOfOneFrame(world, mover), (std::vector<uint32>{0u, 0u}));
+    EXPECT_EQ(FoundInTwoStepsOfOneFrame(world, mover), (std::vector<uint32>{0u, 1u}));
 }
 
 // A mover whose Parent holds an empty handle is a root: a write in one step is found in the next step.

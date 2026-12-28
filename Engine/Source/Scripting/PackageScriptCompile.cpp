@@ -1,9 +1,14 @@
 #include "Scripting/PackageScriptCompile.h"
 #include "Scripting/PathResolver.h"
+#include "Scripting/ScriptGeneratorFailures.h"
 #include "Scripting/ScriptTargetFramework.h"
+#include "ScriptBuildInputs.h"
 
+#include "Jobs/CompileServerClient.h"
 #include "Logger/Logger.h"
+#include "Types/PathUtils.h"
 
+#include <format>
 #include <sstream>
 #include <system_error>
 
@@ -13,10 +18,8 @@ namespace GameEngine
 namespace
 {
 
-// Matches the native client's long-standing convention (and the server's
-// ShouldIncludeSource filter): paths are emitted as generic (forward-slash)
-// strings with no further escaping — the engine never places quotes or
-// backslashes in the roots it controls.
+// Paths go out as generic UTF-8 text, which the server reads. They are not escaped:
+// a Windows file name holds no quote, and the generic form holds no backslash.
 void AppendJsonPathArray(std::ostringstream& json, const char* field,
                          const std::vector<std::filesystem::path>& paths)
 {
@@ -27,61 +30,24 @@ void AppendJsonPathArray(std::ostringstream& json, const char* field,
         if (!first)
             json << ",";
         first = false;
-        json << "\"" << p.generic_string() << "\"";
+        json << "\"" << PathToUtf8(p) << "\"";
     }
     json << "],";
 }
 
-// Enumerate user-authored .cs sources under `root`, skipping generated trees
-// (obj/bin/ScriptAssemblies) and MSBuild-generated files — the same filters the
-// project-scripts request applies, so package modules and project scripts see
-// identical inclusion rules.
 void AppendJsonSourceFiles(std::ostringstream& json, const std::vector<std::filesystem::path>& roots)
 {
     json << "\"AllFiles\":[";
     bool first = true;
+    const auto appendSource = [&json, &first](const std::filesystem::directory_entry& file) {
+        if (file.path().extension() != ".cs")
+            return;
+        const std::string path = PathToUtf8(file.path());
+        json << (first ? "\"" : ",\"") << path << "\"";
+        first = false;
+    };
     for (const auto& root : roots)
-    {
-        if (root.empty())
-            continue;
-        std::error_code ec;
-        std::filesystem::recursive_directory_iterator it(root, ec);
-        if (ec)
-            continue;
-        for (; it != std::filesystem::recursive_directory_iterator(); ++it)
-        {
-            try
-            {
-                if (it->is_directory())
-                {
-                    const std::string name = it->path().filename().string();
-                    if (name == "obj" || name == "bin" || name == "ScriptAssemblies")
-                    {
-                        it.disable_recursion_pending();
-                        continue;
-                    }
-                }
-                if (!it->is_regular_file() || it->path().extension() != ".cs")
-                    continue;
-                const std::string fileName = it->path().filename().string();
-                const std::string pstr = it->path().generic_string();
-                if (fileName == "AssemblyInfo.cs" ||
-                    (fileName.size() > 5 && fileName.rfind(".g.cs") == fileName.size() - 5) ||
-                    pstr.find(".NETCoreApp,Version=") != std::string::npos ||
-                    pstr.find("/obj/") != std::string::npos)
-                {
-                    continue;
-                }
-                if (!first)
-                    json << ",";
-                first = false;
-                json << "\"" << pstr << "\"";
-            }
-            catch (...)
-            { /* ignore bad entries */
-            }
-        }
-    }
+        VisitScriptFiles(root, appendSource);
     json << "],";
 }
 
@@ -103,13 +69,13 @@ std::string BuildCompileServerRequestJson(const CompileServerRequestDesc& desc)
 {
     std::ostringstream json;
     json << "{";
-    json << "\"ProjectRoot\":\"" << desc.ProjectRoot.generic_string() << "\",";
+    json << "\"ProjectRoot\":\"" << PathToUtf8(desc.ProjectRoot) << "\",";
     if (!desc.AssemblyName.empty())
         json << "\"AssemblyName\":\"" << desc.AssemblyName << "\",";
     json << "\"Config\":\"" << desc.Config << "\",";
     json << "\"Tfm\":\"" << desc.Tfm << "\",";
     if (!desc.EngineBinDir.empty())
-        json << "\"EngineBinDir\":\"" << desc.EngineBinDir.generic_string() << "\",";
+        json << "\"EngineBinDir\":\"" << PathToUtf8(desc.EngineBinDir) << "\",";
     json << ScriptSurfaceRequestField();
     if (!desc.References.empty())
         AppendJsonPathArray(json, "References", desc.References);
@@ -139,6 +105,17 @@ std::string BuildCompileServerRequestJson(const CompileServerRequestDesc& desc)
     return json.str();
 }
 
+std::string DescribeCompileError(const CompileServerDiagnostic& error, const std::filesystem::path& projectRoot)
+{
+    const std::string text = std::format("error {}: {}", error.Code, error.MessageUtf8);
+    // The server puts the project folder here when an error has no source file.
+    const std::filesystem::path file = PathFromUtf8(error.FileUtf8);
+    if (file.extension() != ".cs")
+        return text;
+    const std::filesystem::path inProject = RelativePathUnderRoot(file, projectRoot);
+    return std::format("{}({},{}): {}", PathToUtf8(inProject.empty() ? file : inProject), error.Line, error.Column, text);
+}
+
 std::string GeneratePackageModuleCsprojXml(const PackageCodeModule& module,
                                            const std::filesystem::path& projectDir,
                                            const std::filesystem::path& outputDir,
@@ -150,7 +127,7 @@ std::string GeneratePackageModuleCsprojXml(const PackageCodeModule& module,
     // package; absolute otherwise.
     std::error_code ec;
     std::filesystem::path rel = std::filesystem::relative(module.RootDir, projectDir, ec);
-    std::string includeRoot = (!ec && !rel.empty()) ? rel.generic_string() : module.RootDir.generic_string();
+    std::string includeRoot = PathToUtf8((!ec && !rel.empty()) ? rel : module.RootDir);
     if (!includeRoot.empty() && includeRoot.back() != '/')
         includeRoot += '/';
     std::string includeRootWin = includeRoot;
@@ -160,10 +137,10 @@ std::string GeneratePackageModuleCsprojXml(const PackageCodeModule& module,
             ch = '\\';
     }
 
-    std::string engineBinDirStr = engineBinDir.generic_string();
+    std::string engineBinDirStr = PathToUtf8(engineBinDir);
     if (!engineBinDirStr.empty() && engineBinDirStr.back() != '/')
         engineBinDirStr += '/';
-    std::string outputDirStr = outputDir.generic_string();
+    std::string outputDirStr = PathToUtf8(outputDir);
     if (!outputDirStr.empty() && outputDirStr.back() != '/')
         outputDirStr += '/';
 
@@ -191,6 +168,7 @@ std::string GeneratePackageModuleCsprojXml(const PackageCodeModule& module,
         xml << "</DefineConstants>\n";
     }
     xml << "    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>\n";
+    xml << "    " << kGeneratorFailuresAreErrorsProperty << "\n";
     xml << "  </PropertyGroup>\n";
     xml << "  <ItemGroup>\n";
     // obj/bin are MSBuild output trees; their generated AssemblyInfo .cs files
@@ -210,7 +188,7 @@ std::string GeneratePackageModuleCsprojXml(const PackageCodeModule& module,
         {
             if (!it->is_regular_file())
                 continue;
-            const std::string fn = it->path().filename().string();
+            const std::string fn = PathToUtf8(it->path().filename());
             if (ScriptingPaths::IsScriptSurfaceAssembly(fn))
             {
                 xml << "    <Reference Include=\"" << fn.substr(0, fn.size() - 4) << "\">\n";
@@ -224,7 +202,7 @@ std::string GeneratePackageModuleCsprojXml(const PackageCodeModule& module,
         {
             Logger::Log::Warning("[Packages] no GameEngine.*.ABI.dll found in '{}' while generating the csproj "
                                  "for package module '{}'",
-                                 engineBinDir.generic_string(), module.AssemblyName);
+                                 PathToUtf8(engineBinDir), module.AssemblyName);
         }
     }
     xml << "  </ItemGroup>\n";
@@ -251,8 +229,8 @@ std::string GeneratePackageModuleCsprojXml(const PackageCodeModule& module,
         xml << "  <ItemGroup>\n";
         for (const auto& dep : dependencyAssemblyPaths)
         {
-            xml << "    <Reference Include=\"" << dep.stem().generic_string() << "\">\n";
-            xml << "      <HintPath>" << dep.generic_string() << "</HintPath>\n";
+            xml << "    <Reference Include=\"" << PathToUtf8(dep.stem()) << "\">\n";
+            xml << "      <HintPath>" << PathToUtf8(dep) << "</HintPath>\n";
             xml << "      <Private>false</Private>\n";
             xml << "    </Reference>\n";
         }

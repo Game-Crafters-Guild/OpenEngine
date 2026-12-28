@@ -3,6 +3,8 @@
 // mesh-draw diagnostics ring they feed.
 #include "RenderServicesDetail.h"
 
+#include "MeshDrawIssuedTally.h"
+
 #include "Engine/Rendering/TextureService.h"
 
 #include "Core/DebugMetrics.h"
@@ -32,34 +34,48 @@ using namespace ::GameEngine::Rendering;
 
 namespace
 {
+// One entry of the recent diagnostics. The pass and the reason are static text.
+struct RecentMeshDrawDiagnostic
+{
+    const char* Pass = nullptr;
+    const char* Reason = nullptr;
+    uint32_t ViewId = 0;
+    uint32_t MaterialIndex = 0;
+    uint32_t MeshIndex = 0;
+    uint32_t MaxDrawCount = 0;
+    size_t EntityKeyCount = 0;
+    size_t CommandCount = 0;
+    size_t SlotCount = 0;
+};
+
+// A read shows the entries since the last drop: the window grows to the capacity, then drops its oldest
+// kMeshDrawDiagnosticsDropped entries. Readers that index from an earlier size depend on this rule.
+constexpr size_t kMeshDrawDiagnosticsCapacity = kRecentMeshDrawDiagnosticsCapacity;
+constexpr size_t kMeshDrawDiagnosticsDropped = 128;
+
 std::mutex g_MeshDrawDiagnosticsMutex;
+// Push `n` is at `g_MeshDrawDiagnostics[n % capacity]`. Both are guarded by the mutex.
+std::array<RecentMeshDrawDiagnostic, kMeshDrawDiagnosticsCapacity> g_MeshDrawDiagnostics;
+uint64_t g_MeshDrawDiagnosticsPushed = 0;
 
-std::vector<RenderServices::MeshDrawDiagnostic> g_MeshDrawDiagnostics;
+#if GE_ENABLE_METRICS
+// Every issued draw that a closed tally counted: the MeshDrawIssued/Count monitor.
+std::atomic<uint64_t> g_MeshDrawsIssued{0};
+#endif
 
-void PushRecentMeshDrawDiagnostic(const char* pass,
-                                  const char* reason,
-                                  Rendering::ViewId viewId,
-                                  uint32_t materialIndex,
-                                  uint32_t meshIndex,
-                                  uint32_t maxDrawCount,
-                                  size_t entityKeyCount,
-                                  size_t commandCount,
-                                  size_t slotCount)
+size_t VisibleMeshDrawDiagnostics(uint64_t pushed)
+{
+    if (pushed <= kMeshDrawDiagnosticsCapacity)
+        return static_cast<size_t>(pushed);
+    constexpr size_t kKept = kMeshDrawDiagnosticsCapacity - kMeshDrawDiagnosticsDropped;
+    return kKept + 1u + static_cast<size_t>((pushed - kMeshDrawDiagnosticsCapacity - 1u) % kMeshDrawDiagnosticsDropped);
+}
+
+void PushRecentMeshDrawDiagnostic(const RecentMeshDrawDiagnostic& diagnostic)
 {
     std::lock_guard lock(g_MeshDrawDiagnosticsMutex);
-    if (g_MeshDrawDiagnostics.size() >= 256)
-        g_MeshDrawDiagnostics.erase(g_MeshDrawDiagnostics.begin(),
-                                    g_MeshDrawDiagnostics.begin() + 128);
-    auto& d = g_MeshDrawDiagnostics.emplace_back();
-    d.pass = pass ? pass : "unknown";
-    d.reason = reason ? reason : "unknown";
-    d.viewId = static_cast<uint32_t>(viewId);
-    d.materialIndex = materialIndex;
-    d.meshIndex = meshIndex;
-    d.maxDrawCount = maxDrawCount;
-    d.entityKeyCount = entityKeyCount;
-    d.commandCount = commandCount;
-    d.slotCount = slotCount;
+    g_MeshDrawDiagnostics[g_MeshDrawDiagnosticsPushed % kMeshDrawDiagnosticsCapacity] = diagnostic;
+    ++g_MeshDrawDiagnosticsPushed;
 }
 
 float MeshDiagReasonCode(const char* reason)
@@ -69,7 +85,6 @@ float MeshDiagReasonCode(const char* reason)
     if (std::strcmp(reason, "pass-no-draws") == 0) return 1.0f;
     if (std::strcmp(reason, "material-null") == 0) return 2.0f;
     if (std::strcmp(reason, "scope-opaque-filter") == 0) return 3.0f;
-    if (std::strcmp(reason, "scope-transmissive-filter") == 0) return 4.0f;
     if (std::strcmp(reason, "mesh-entry-missing") == 0) return 5.0f;
     if (std::strcmp(reason, kMeshNotDrawableReason) == 0) return 6.0f;
     if (std::strcmp(reason, "index-count-zero") == 0) return 7.0f;
@@ -101,8 +116,8 @@ void LogMeshDrawSkipDiagnostic(const char* pass,
                                bool supportsBufferDeviceAddress,
                                size_t slotCount)
 {
-    PushRecentMeshDrawDiagnostic(pass, reason, viewId, materialIndex, meshIndex,
-                                 0u, 0u, 0u, slotCount);
+    PushRecentMeshDrawDiagnostic({pass, reason, static_cast<uint32_t>(viewId), materialIndex, meshIndex, 0u, 0u, 0u,
+                                  slotCount});
 
 #if GE_ENABLE_METRICS
     static std::atomic<int> s_Count{0};
@@ -135,8 +150,8 @@ void LogMeshPassDiagnostic(const char* pass,
                            size_t commandCount,
                            size_t slotCount)
 {
-    PushRecentMeshDrawDiagnostic(pass, reason, viewId, 0u, 0u, 0u,
-                                 entityKeyCount, commandCount, slotCount);
+    PushRecentMeshDrawDiagnostic({pass, reason, static_cast<uint32_t>(viewId), 0u, 0u, 0u, entityKeyCount,
+                                  commandCount, slotCount});
 
 #if GE_ENABLE_METRICS
     static std::atomic<int> s_Count{0};
@@ -174,7 +189,7 @@ bool DrawAttributionEnabled()
 
 void LogDrawAttribution(const char* pass, Rendering::ViewId viewId, size_t entityKeyCount,
                         uint32_t drawsIssued, uint32_t pipelineBinds, uint32_t descriptorBinds,
-                        bool consolidationActive, uint32_t liveGroupCount)
+                        uint32_t liveGroupCount)
 {
     // Prime interval: the per-frame call-site count is typically a divisor of
     // a round number, so a round modulus would sample the SAME site forever.
@@ -184,39 +199,40 @@ void LogDrawAttribution(const char* pass, Rendering::ViewId viewId, size_t entit
         return;
     Logger::Log::Info(
         "[DrawAttrib] pass={} view={} keys={} draws={} pipelineBinds={} descriptorBinds={} "
-        "consolidation={} liveGroups={}",
+        "liveGroups={}",
         pass ? pass : "?", static_cast<uint32_t>(viewId), entityKeyCount, drawsIssued,
-        pipelineBinds, descriptorBinds, consolidationActive ? "on" : "off", liveGroupCount);
+        pipelineBinds, descriptorBinds, liveGroupCount);
 }
 
-void PushMeshDrawIssuedDiagnostic(const char* pass,
-                                  Rendering::ViewId viewId,
-                                  uint32_t materialIndex,
-                                  uint32_t meshIndex,
-                                  uint32_t maxDrawCount,
-                                  size_t slotCount)
+void AppendIssuedMeshDrawDiagnostics(const char* pass, Rendering::ViewId viewId, const IssuedMeshDraw* draws,
+                                     uint64_t drawCount)
 {
-    PushRecentMeshDrawDiagnostic(pass, "issued", viewId, materialIndex, meshIndex,
-                                 maxDrawCount, 0u, 0u, slotCount);
+    if (drawCount == 0u)
+        return;
+    {
+        std::lock_guard lock(g_MeshDrawDiagnosticsMutex);
+        const uint64_t kept = std::min<uint64_t>(drawCount, kMeshDrawDiagnosticsCapacity);
+        for (uint64_t drawIndex = drawCount - kept; drawIndex < drawCount; ++drawIndex)
+        {
+            const IssuedMeshDraw& draw = draws[drawIndex % kMeshDrawDiagnosticsCapacity];
+            g_MeshDrawDiagnostics[(g_MeshDrawDiagnosticsPushed + drawIndex) % kMeshDrawDiagnosticsCapacity] = {
+                pass, "issued", static_cast<uint32_t>(viewId), draw.MaterialIndex, draw.MeshIndex,
+                draw.MaxDrawCount, 0u, 0u, draw.SlotCount};
+        }
+        g_MeshDrawDiagnosticsPushed += drawCount;
+    }
 
 #if GE_ENABLE_METRICS
-    static std::atomic<int> s_Count{0};
-    const int sampleIndex = s_Count.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint64_t issued = g_MeshDrawsIssued.fetch_add(drawCount, std::memory_order_relaxed) + drawCount;
+    const IssuedMeshDraw& last = draws[(drawCount - 1u) % kMeshDrawDiagnosticsCapacity];
     auto& metrics = GameEngine::Debug::DebugMetrics::Get();
-    metrics.PushSample("Render/MeshDrawIssued/Count", static_cast<float>(sampleIndex));
+    metrics.PushSample("Render/MeshDrawIssued/Count", static_cast<float>(issued));
     metrics.PushSample("Render/MeshDrawIssued/Pass", (pass && std::strcmp(pass, "depth") == 0) ? 2.0f : 1.0f);
     metrics.PushSample("Render/MeshDrawIssued/View", static_cast<float>(viewId));
-    metrics.PushSample("Render/MeshDrawIssued/Material", static_cast<float>(materialIndex));
-    metrics.PushSample("Render/MeshDrawIssued/Mesh", static_cast<float>(meshIndex));
-    metrics.PushSample("Render/MeshDrawIssued/MaxDrawCount", static_cast<float>(maxDrawCount));
-    metrics.PushSample("Render/MeshDrawIssued/SlotCount", static_cast<float>(slotCount));
-#else
-    (void)pass;
-    (void)viewId;
-    (void)materialIndex;
-    (void)meshIndex;
-    (void)maxDrawCount;
-    (void)slotCount;
+    metrics.PushSample("Render/MeshDrawIssued/Material", static_cast<float>(last.MaterialIndex));
+    metrics.PushSample("Render/MeshDrawIssued/Mesh", static_cast<float>(last.MeshIndex));
+    metrics.PushSample("Render/MeshDrawIssued/MaxDrawCount", static_cast<float>(last.MaxDrawCount));
+    metrics.PushSample("Render/MeshDrawIssued/SlotCount", static_cast<float>(last.SlotCount));
 #endif
 }
 
@@ -500,8 +516,32 @@ std::optional<PointShadowCameraCull> MakePointShadowCullInputs(
 
 std::vector<RenderServices::MeshDrawDiagnostic> RenderServices::GetRecentMeshDrawDiagnostics() const
 {
-    std::lock_guard lock(g_MeshDrawDiagnosticsMutex);
-    return g_MeshDrawDiagnostics;
+    // The copy under the lock is plain data; the strings are made after it.
+    std::vector<RecentMeshDrawDiagnostic> entries;
+    entries.reserve(kMeshDrawDiagnosticsCapacity);
+    {
+        std::lock_guard lock(g_MeshDrawDiagnosticsMutex);
+        const size_t count = VisibleMeshDrawDiagnostics(g_MeshDrawDiagnosticsPushed);
+        for (uint64_t push = g_MeshDrawDiagnosticsPushed - count; push < g_MeshDrawDiagnosticsPushed; ++push)
+            entries.push_back(g_MeshDrawDiagnostics[push % kMeshDrawDiagnosticsCapacity]);
+    }
+
+    std::vector<MeshDrawDiagnostic> diagnostics(entries.size());
+    for (size_t entryIndex = 0; entryIndex < entries.size(); ++entryIndex)
+    {
+        const RecentMeshDrawDiagnostic& entry = entries[entryIndex];
+        MeshDrawDiagnostic& d = diagnostics[entryIndex];
+        d.pass = entry.Pass ? entry.Pass : "unknown";
+        d.reason = entry.Reason ? entry.Reason : "unknown";
+        d.viewId = entry.ViewId;
+        d.materialIndex = entry.MaterialIndex;
+        d.meshIndex = entry.MeshIndex;
+        d.maxDrawCount = entry.MaxDrawCount;
+        d.entityKeyCount = entry.EntityKeyCount;
+        d.commandCount = entry.CommandCount;
+        d.slotCount = entry.SlotCount;
+    }
+    return diagnostics;
 }
 
 Rendering::DescriptorSetLayoutDesc CreateMaterialTextureSetLayout(Rendering::IDevice* device)

@@ -6,6 +6,8 @@
 #include "Types/Types.h"
 
 #include <cstddef>
+#include <memory>
+#include <utility>
 
 namespace GameEngine
 {
@@ -29,22 +31,30 @@ namespace ECS
 //
 // It mutates archetypes, so it runs exclusively within its wave, and it runs at
 // all only when a structural change or a Parent edit could have moved the
-// answer. With nothing in the world disabled it exits on two archetype-level
-// counts.
+// answer. With nothing in the world disabled, an update costs one compare, and
+// two archetype-level counts after a structural change.
+//
+// DisabledInHierarchyStepSystem is the same pass in each fixed step. The two
+// share one derivation, so each change is derived once.
 class DisabledInHierarchySystem : public ISystem
 {
   public:
+    using Derivation = HierarchyTagDerivation<Disabled, DisabledInHierarchy>;
+
+    DisabledInHierarchySystem() : DisabledInHierarchySystem(std::make_shared<Derivation>()) {}
+    explicit DisabledInHierarchySystem(std::shared_ptr<Derivation> derivation) : m_Derivation(std::move(derivation)) {}
+
     const char* GetName() const override { return "DisabledInHierarchy"; }
     bool RequiresExclusiveUpdate() const override { return true; }
     void Update(World& world, float32 deltaTime) override;
 
     // Tags added plus tags removed by the last update that ran, and the number
     // of updates that derived at all — the diagnostics the tests assert on.
-    std::size_t GetLastPropagatedCount() const { return m_Derivation.GetLastPropagatedCount(); }
-    std::size_t GetDerivationCount() const { return m_Derivation.GetDerivationCount(); }
+    std::size_t GetLastPropagatedCount() const { return m_Derivation->GetLastPropagatedCount(); }
+    std::size_t GetDerivationCount() const { return m_Derivation->GetDerivationCount(); }
 
   private:
-    HierarchyTagDerivation<Disabled, DisabledInHierarchy> m_Derivation;
+    std::shared_ptr<Derivation> m_Derivation;
 };
 
 } // namespace ECS

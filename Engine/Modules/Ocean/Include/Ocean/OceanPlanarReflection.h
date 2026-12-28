@@ -32,6 +32,10 @@ struct ViewDeclare;
 namespace GameEngine::Ocean
 {
 
+class OceanClipSim;
+struct OceanAnchor;
+struct OceanParamsGPU;
+
 /// The pass keywords of the planar mirror's world pass: the IBL and sky light of the view it reflects
 /// (`declaringWorldPass`) and that view's height fog (`fog`). The mirror runs no cluster cull, cascade pass or
 /// depth prepass, so it draws without ForwardPlus, Shadows and the other per-view keywords.
@@ -109,8 +113,9 @@ public:
 
     // Records the reflection capture of d.View for this frame. Returns true when
     // the view's reflection texture is available to bind on its ocean surface
-    // this frame. seaLevel is the calm water plane the camera is mirrored across.
-    bool DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d, float seaLevel, float resolutionScale);
+    // this frame. The camera mirrors across params.SeaLevel.
+    bool DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d, const OceanParamsGPU& params,
+                        const OceanClipSim& clip, const OceanAnchor& anchor, float resolutionScale);
 
     // The mirror of a main view; null when the view has none.
     const Mirror* Find(::GameEngine::Rendering::ViewId viewId) const;
@@ -144,10 +149,11 @@ public:
 
 private:
     friend struct OceanPlanarReflectionTestAccess;
+    class MirrorCull;
 
     // Allocate the mirror's persistent reflection view + camera, configured to
     // receive extraction submissions but skip the active pipeline.
-    void EnsureView(Engine::Renderer::RenderServices& rs, Mirror& mirror,
+    void EnsureView(Engine::Renderer::RenderServices& rs, Mirror& mirror, ::GameEngine::Rendering::ViewId source,
                     ::GameEngine::Rendering::RenderLayerMask renderLayerMask, uint64_t worldId);
 
     // (Re)create the mirror's scaled colour target (and the shared sampler) when
@@ -165,6 +171,11 @@ private:
     // projection. viewProj is recomputed so culling + the world pass agree.
     static ::GameEngine::Rendering::CameraData MakeMirroredCamera(
         const ::GameEngine::Rendering::CameraData& main, float seaLevel);
+
+    // A unit plane normal through the reflected eye. Zero lets the full capture draw.
+    static Mathematics::Vector3 DrawPlane(const Rendering::CameraData& main, const OceanParamsGPU& params,
+                                          const OceanClipSim& clip, const OceanAnchor& anchor,
+                                          uint32 width, uint32 height, bool letterboxed);
 
     ::GameEngine::Rendering::IDevice* m_Device = nullptr;
     Engine::Renderer::RenderServices* m_RenderServices = nullptr;

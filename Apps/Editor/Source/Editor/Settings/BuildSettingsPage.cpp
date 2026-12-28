@@ -1,6 +1,5 @@
 #include "Editor/Settings/BuildSettingsPage.h"
 
-#include "Editor/Assets/AssetRelativePath.h"
 #include "Editor/Settings/BuildFolderDefaults.h"
 #include "Editor/Settings/BuildRenderPipelineSettings.h"
 #include "Editor/DragDropPayloads.h"
@@ -10,7 +9,6 @@
 #include "Panels/BuildPanel.h"
 
 #include "AssetCore/AssetTypes.h"
-#include "AssetCore/GUID.h"
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
 #include "Core/Engine.h"
@@ -18,6 +16,7 @@
 #include "Engine/Build/BuildPlatforms.h"
 #include "Engine/Build/GameConfig.h"
 #include "Engine/Build/PlayerBuildConfig.h"
+#include "Types/PathUtils.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/Dropdown.h"
 #include "UI/Controls/Label.h"
@@ -31,7 +30,6 @@
 #include "UI/UIElement.h"
 #include "UI/UIEvents.h"
 
-#include <algorithm>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -142,115 +140,19 @@ void SetBlockVisibleDeferred(UIElement* block, bool visible)
 }
 
 // ---------------------------------------------------------------------------
-// Render pipeline options
-// ---------------------------------------------------------------------------
-
-std::vector<SettingsFieldDescriptor::DropdownField::Option> CollectRenderPipelineOptions(
-    const std::string& selectedPath)
-{
-    using Option = SettingsFieldDescriptor::DropdownField::Option;
-
-    auto& assetManager = EngineCore::GetInstance().GetAssetManager();
-    auto& registry = assetManager.GetRegistry();
-
-    std::vector<Option> options;
-    const auto guids = registry.GetAssetsByType(AssetType::RenderPipeline);
-    options.reserve(guids.size() + 2);
-
-    for (const GUID& guid : guids)
-    {
-        AssetMetadata metadata{};
-        if (!registry.TryGetAssetMetadata(guid, metadata))
-            continue;
-        if (metadata.Type != AssetType::RenderPipeline)
-            continue;
-
-        const std::string rel = TryMakeAssetRelativePathString(assetManager, metadata.Path);
-        if (rel.empty())
-            continue;
-
-        options.push_back(Option{rel, std::filesystem::path(rel).stem().string()});
-    }
-
-    std::sort(options.begin(), options.end(),
-              [](const Option& a, const Option& b) { return a.Value < b.Value; });
-    options.erase(std::unique(options.begin(), options.end(),
-                              [](const Option& a, const Option& b) { return a.Value == b.Value; }),
-                  options.end());
-    std::sort(options.begin(), options.end(),
-              [](const Option& a, const Option& b) { return a.Label < b.Label; });
-
-    // A configured pipeline whose asset is gone stays selectable and is marked,
-    // so opening the page cannot silently retarget the build.
-    if (!selectedPath.empty())
-    {
-        const bool found = std::any_of(options.begin(), options.end(),
-                                       [&](const Option& option) { return option.Value == selectedPath; });
-        if (!found)
-        {
-            options.push_back(Option{selectedPath,
-                                     std::filesystem::path(selectedPath).stem().string() +
-                                         " (missing)"});
-        }
-    }
-
-    if (options.empty())
-        options.push_back(Option{kDefaultBuildRenderPipelinePath, "ForwardPlus"});
-
-    return options;
-}
-
-// ---------------------------------------------------------------------------
 // Scene list
 // ---------------------------------------------------------------------------
 
-// A bookmark as a single relative scene path, when it refers to a .scene asset.
+// A bookmark as a single relative scene path, when it refers to a .scene asset or to an entity of one.
 std::vector<std::string> BookmarkToScenePaths(const Bookmark& bookmark)
 {
-    auto& assetManager = EngineCore::GetInstance().GetAssetManager();
-    AssetRegistry& registry = assetManager.GetRegistry();
     std::vector<std::string> out;
-
-    if (bookmark.Type == BookmarkType::Entity)
-    {
-        const size_t separator = bookmark.Reference.find('|');
-        if (separator == std::string::npos)
-            return out;
-        const std::string scenePath = bookmark.Reference.substr(0, separator);
-        if (scenePath.empty())
-            return out;
-        const std::filesystem::path path(scenePath);
-        const std::string ext = path.extension().string();
-        if (ext != ".scene" && ext != ".SCENE")
-            return out;
-        std::string rel = scenePath;
-        if (path.is_absolute())
-        {
-            rel = TryMakeAssetRelativePathString(assetManager, path);
-            if (rel.empty())
-                return out;
-        }
-        out.push_back(std::move(rel));
+    const std::filesystem::path path = FindBookmarkedFile(bookmark);
+    if (LowerCaseExtension(path) != ".scene")
         return out;
-    }
-
-    if (bookmark.Type == BookmarkType::Scene || bookmark.Type == BookmarkType::Asset)
-    {
-        if (bookmark.Reference.empty())
-            return out;
-        const GUID guid(bookmark.Reference);
-        if (guid.IsNull())
-            return out;
-        AssetMetadata metadata;
-        if (!registry.TryGetAssetMetadata(guid, metadata) || metadata.Path.empty())
-            return out;
-        const std::string ext = metadata.Path.extension().string();
-        if (ext != ".scene" && ext != ".SCENE")
-            return out;
-        std::string rel = TryMakeAssetRelativePathString(assetManager, metadata.Path);
-        if (!rel.empty())
-            out.push_back(std::move(rel));
-    }
+    std::string rel = EngineCore::GetInstance().GetAssetManager().GetRegistry().GetPathInSource(path);
+    if (!rel.empty())
+        out.push_back(std::move(rel));
     return out;
 }
 
@@ -281,12 +183,10 @@ class BuildSceneListDropTarget final : public UIElement, public UI::Interaction:
                 return;
             if (!g_DragState.active || g_DragState.assetPath.empty())
                 return;
-            const std::string ext = g_DragState.assetPath.extension().string();
-            if (ext != ".scene" && ext != ".SCENE")
+            if (LowerCaseExtension(g_DragState.assetPath) != ".scene")
                 return;
             auto& assetManager = EngineCore::GetInstance().GetAssetManager();
-            const std::string rel =
-                TryMakeAssetRelativePathString(assetManager, g_DragState.assetPath);
+            const std::string rel = assetManager.GetRegistry().GetPathInSource(g_DragState.assetPath);
             if (rel.empty())
                 return;
             if (m_OnDrop)
@@ -322,8 +222,7 @@ class BuildSceneListDropTarget final : public UIElement, public UI::Interaction:
                 std::error_code ec;
                 if (path.empty() || std::filesystem::is_directory(path, ec))
                     return {false, "Drop .scene files only"};
-                const std::string ext = path.extension().string();
-                if (ext != ".scene" && ext != ".SCENE")
+                if (LowerCaseExtension(path) != ".scene")
                     return {false, "Drop .scene assets only"};
             }
             return {true, {}};
@@ -349,7 +248,7 @@ class BuildSceneListDropTarget final : public UIElement, public UI::Interaction:
             std::vector<std::string> relativePaths;
             for (const auto& absolutePath : assetPayload->paths)
             {
-                std::string rel = TryMakeAssetRelativePathString(assetManager, absolutePath);
+                std::string rel = assetManager.GetRegistry().GetPathInSource(absolutePath);
                 if (!rel.empty())
                     relativePaths.push_back(std::move(rel));
             }
@@ -526,7 +425,7 @@ std::filesystem::path ResolveBuildIconAbsolutePath(const std::string& relativePa
     if (relativePath.empty())
         return {};
     const auto& assetManager = EngineCore::GetInstance().GetAssetManager();
-    const std::filesystem::path candidate = assetManager.GetAssetRoot() / relativePath;
+    const std::filesystem::path candidate = assetManager.GetAssetRoot() / PathFromUtf8(relativePath);
     std::error_code ec;
     if (std::filesystem::is_regular_file(candidate, ec))
         return candidate;
@@ -553,8 +452,7 @@ class BuildIconDropSlot final : public UIElement, public UI::Interaction::IDropT
             if (!IsSupportedBuildIconImage(g_DragState.assetPath))
                 return;
             auto& assetManager = EngineCore::GetInstance().GetAssetManager();
-            const std::string rel =
-                TryMakeAssetRelativePathString(assetManager, g_DragState.assetPath);
+            const std::string rel = assetManager.GetRegistry().GetPathInSource(g_DragState.assetPath);
             if (rel.empty())
                 return;
             ApplyRelativePath(rel);
@@ -582,7 +480,7 @@ class BuildIconDropSlot final : public UIElement, public UI::Interaction::IDropT
             return;
         }
         RemoveClass("settings-build-icon-slot-empty");
-        UI::Layout::SetBackgroundPath(*this, previewPath.string());
+        UI::Layout::SetBackgroundPath(*this, PathToUtf8(previewPath));
     }
 
     bool AcceptsPayload(UI::Interaction::PayloadTypeId typeId) const override
@@ -625,7 +523,7 @@ class BuildIconDropSlot final : public UIElement, public UI::Interaction::IDropT
         {
             if (!IsSupportedBuildIconImage(absolutePath))
                 continue;
-            const std::string rel = TryMakeAssetRelativePathString(assetManager, absolutePath);
+            const std::string rel = assetManager.GetRegistry().GetPathInSource(absolutePath);
             if (rel.empty())
                 continue;
             ApplyRelativePath(rel);
@@ -791,7 +689,8 @@ std::unique_ptr<UIElement> CreatePlatformRenderPipelineBlock(const std::string& 
     row->AddChild(MakeRowLabel("Render pipeline"));
 
     std::vector<Dropdown::Option> options;
-    for (const auto& option : CollectRenderPipelineOptions(selected))
+    for (const auto& option :
+         CollectBuildRenderPipelineOptions(EngineCore::GetInstance().GetAssetManager(), selected))
         options.push_back(Dropdown::Option{option.Value, option.Label});
 
     auto dropdown = std::make_unique<Dropdown>();
@@ -1001,7 +900,10 @@ void AppendBuildPageFields(SettingsCategoryDescriptor& build, const BuildSetting
         pipeline.SearchKeywords = "build render pipeline rendergraph forward clustered gameconfig";
         SettingsFieldDescriptor::DropdownField control;
         control.OptionsProvider = []()
-        { return CollectRenderPipelineOptions(ResolveBuildGlobalRenderPipeline()); };
+        {
+            return CollectBuildRenderPipelineOptions(EngineCore::GetInstance().GetAssetManager(),
+                                                     ResolveBuildGlobalRenderPipeline());
+        };
         control.DefaultValue = kDefaultBuildRenderPipelinePath;
         control.Get = []() { return ResolveBuildGlobalRenderPipeline(); };
         control.Set = [](const std::string& value) { SaveBuildGlobalRenderPipeline(value); };

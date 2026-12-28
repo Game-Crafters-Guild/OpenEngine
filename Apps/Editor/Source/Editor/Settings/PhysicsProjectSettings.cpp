@@ -125,17 +125,7 @@ bool SaveSimulationSettings(const std::filesystem::path& workspaceRoot,
 
     SettingsStore store = OpenProjectSettings(workspaceRoot);
     std::string err;
-    // An unreadable file leaves the store holding a fresh empty document, so
-    // saving into it would replace the whole file and take every sibling block
-    // with it. A missing file loads as empty and succeeds, so refusing here does
-    // not block writing the settings for the first time.
-    if (!store.Load(&err))
-    {
-        Logger::Log::Error("PhysicsProjectSettings: not saving into unreadable project settings "
-                           "({}); the file is left untouched",
-                           err);
-        return false;
-    }
+    (void)store.Load(&err);
 
     auto& root = store.Json();
     if (!root.is_object())

@@ -38,7 +38,6 @@
 #include "TestCameraEye.h"
 
 #include <algorithm>
-#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -50,7 +49,7 @@ using namespace GameEngine;
 using namespace GameEngine::Components;
 using namespace GameEngine::Engine::Renderer;
 
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 namespace {
 
@@ -94,10 +93,7 @@ Components::WorldTransform WorldAt(float x, float y, float z) {
 }
 
 Components::SceneEntityTag Tag(const std::string& s) {
-    Components::SceneEntityTag t{};
-    std::memset(t.value, 0, sizeof(t.value));
-    std::strncpy(t.value, s.c_str(), sizeof(t.value) - 1);
-    return t;
+    return Components::MakeSceneEntityTag(s);
 }
 
 Components::LocalBounds BoxBounds(float extent) {
@@ -261,7 +257,7 @@ void ExpectDestroyedMemberMakesClusterStale(Rendering::IDevice* device, bool par
 } // namespace
 
 TEST(HlodRuntimeReconcile, ReconcileSpawnsEvictedProxiesAndTagsMembers) {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -305,7 +301,7 @@ TEST(HlodRuntimeReconcile, ReconcileSpawnsEvictedProxiesAndTagsMembers) {
 
     // C7: retire must release every proxy mesh registration — it is the ONLY
     // release path. SceneDocumentManager mirrors this call before World::Clear
-    // on File > New (Clear restarts entity versions, so surviving cluster
+    // on File > New (Clear can restart entity versions, so surviving cluster
     // handles would alias freshly-seeded entities).
     const std::vector<GameEngine::Rendering::MeshGPUKey> proxyKeys = cluster.ProxyMeshKeys;
     ASSERT_FALSE(proxyKeys.empty());
@@ -324,7 +320,7 @@ TEST(HlodRuntimeReconcile, ReconcileSpawnsEvictedProxiesAndTagsMembers) {
 // Members in one cell on two layers bake into one cluster per layer set, and each proxy draws on its
 // members' layers: no proxy draws a member in a view that does not draw that member.
 TEST(HlodRuntimeReconcile, ProxyLayersEqualTheirMembersLayers) {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -377,7 +373,7 @@ TEST(HlodRuntimeReconcile, ProxyLayersEqualTheirMembersLayers) {
 }
 
 TEST(HlodRuntimeReconcile, SelectSystemFlipsResidencyByCoverage) {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -448,7 +444,7 @@ TEST(HlodRuntimeReconcile, SelectSystemFlipsResidencyByCoverage) {
 // kLodGeneratorVersion bump) must be rejected fail-visibly — members-only, no
 // proxies — never silently drawn beside freshly-cooked members.
 TEST(HlodRuntimeReconcile, StaleConfigHashBakeIsRejectedAtReconcile) {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -481,7 +477,7 @@ TEST(HlodRuntimeReconcile, StaleConfigHashBakeIsRejectedAtReconcile) {
 }
 
 TEST(HlodRuntimeReconcile, MovedMemberFallsBackToMembersOnlyAndStaysStale) {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -547,14 +543,14 @@ TEST(HlodRuntimeReconcile, MovedMemberFallsBackToMembersOnlyAndStaysStale) {
 }
 
 TEST(HlodRuntimeReconcile, DestroyedParentedMemberMakesClusterStaleInStillScene) {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
     ExpectDestroyedMemberMakesClusterStale(device.get(), true, "hlod_reconcile_destroyed_parented.gehlod");
 }
 
 TEST(HlodRuntimeReconcile, DestroyedRootMemberMakesClusterStaleInStillScene) {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
     ExpectDestroyedMemberMakesClusterStale(device.get(), false, "hlod_reconcile_destroyed_root.gehlod");
@@ -602,7 +598,7 @@ bool FarClusterIsStaleAfterMove(Rendering::IDevice* device, double moveMeters, c
 // 300 km out a 32-bit world translation has a step of 31.25 mm, so a move from x = 300,000.000 to
 // 300,000.010 m must not hide in it.
 TEST(HlodRuntimeReconcile, FarMemberMovedTenMillimetersMakesItsClusterStale) {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
     EXPECT_TRUE(FarClusterIsStaleAfterMove(device.get(), 0.010, "hlod_reconcile_far_move.gehlod"))
@@ -611,7 +607,7 @@ TEST(HlodRuntimeReconcile, FarMemberMovedTenMillimetersMakesItsClusterStale) {
 
 // A move under the stored precision (1/4096 m) must not make a reload stale.
 TEST(HlodRuntimeReconcile, FarMemberMovedUnderTheStoredPrecisionKeepsItsClusterFresh) {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
     EXPECT_FALSE(FarClusterIsStaleAfterMove(device.get(), 1.0e-6, "hlod_reconcile_far_jitter.gehlod"))
@@ -620,7 +616,7 @@ TEST(HlodRuntimeReconcile, FarMemberMovedUnderTheStoredPrecisionKeepsItsClusterF
 
 // The proxy at its placed position draws on its members' exact vertices 300 km out.
 TEST(HlodRuntimeReconcile, FarProxyDrawsOnItsMembersExactVertices) {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 

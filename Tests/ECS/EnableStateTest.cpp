@@ -497,6 +497,29 @@ TEST(EnableStateTest, TheCachedQueryExcludesDisabledRowsLikeTheNativeQuery)
     EXPECT_EQ(CachedQueryEntityCount(inactive), 1u) << "requiring the tag asks for the rows that carry it";
 }
 
+// IncludeDisabled also takes effect on a query that has its archetypes already.
+TEST(EnableStateTest, TheCachedQueryWithDisabledVisitsWhatIsOff)
+{
+    World world(nullptr);
+    AutoComponentRegistrar<Position>::EnsureRegistered();
+    AutoComponentRegistrar<Velocity>::EnsureRegistered();
+    MakeMover(world, 1.0f);
+    Entity(&world, MakeMover(world, 2.0f)).SetEnabled(false);
+    Entity(&world, MakeMover(world, 3.0f)).SetEnabled<Velocity>(false);
+
+    CachedQuery movers(&world, {GetComponentTypeId<Position>(), GetComponentTypeId<Velocity>()}, {});
+    ASSERT_EQ(CachedQueryEntityCount(movers), 1u);
+    movers.IncludeDisabled();
+    EXPECT_EQ(CachedQueryEntityCount(movers), 3u);
+
+    CachedQuery positions(&world, {GetComponentTypeId<Position>()}, {});
+    positions.IncludeDisabled();
+    positions.Refresh();
+    for (std::size_t i = 0; i < positions.GetArchetypeCount(); ++i)
+        EXPECT_TRUE(positions.ArchetypeHasComponent(i, GetComponentTypeId<Velocity>()))
+            << "an optional component that is off is there for a query that visits what is off";
+}
+
 TEST(EnableStateTest, TheCachedQueryReportsASwitchedOffOptionalAsAbsent)
 {
     World world(nullptr);

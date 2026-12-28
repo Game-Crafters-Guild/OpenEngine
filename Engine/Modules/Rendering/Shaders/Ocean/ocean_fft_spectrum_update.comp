@@ -15,13 +15,11 @@ layout(set = 0, binding = 4, rgba32f)   uniform writeonly image2DArray uDisplace
 
 void main()
 {
-    const uint res = uResolution;
     const ivec3 id = ivec3(gl_GlobalInvocationID);
-    if (uint(id.x) >= res || uint(id.y) >= res || uint(id.z) >= uCascadeCount)
+    if (id.x >= GE_FFT_BAND_SIZE || id.y >= GE_FFT_BAND_SIZE || uint(id.z) >= uCascadeCount)
         return;
 
-    const ivec2 center = ivec2(res / 2u);
-    const ivec2 coord = id.xy - center;
+    const ivec2 coord = id.xy - ivec2(GE_FFT_BAND_SIZE / 2);
 
     const float worldSize = OceanFFTWorldSize(uint(id.z));
     const vec2 k = GE_FFT_PI2 * vec2(coord) / worldSize;

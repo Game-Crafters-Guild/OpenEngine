@@ -7,7 +7,11 @@
 #include "Assets/MeshLODGeometry.h"
 #include "Assets/MeshLODGenerator.h"
 #include "Engine/Rendering/MeshLODThresholds.h"
+#include "ECSModules/Rendering/SkeletonStore.h"
+#include "Engine/Rendering/MeshPoolGrowth.h"
 #include "Engine/Rendering/ModelMaterialBridge.h"
+#include "Mathematics/Geometry.h"
+#include "Mathematics/MatrixOps.h"
 #include "Logger/Logger.h"
 #include "Memory/ScratchScope.h"
 #include "Rendering/Core/CommandList.h" // IndexType
@@ -27,12 +31,7 @@
 namespace
 {
 
-// Initial commit per bucket stream pool. Streams grow by adding sibling pools
-// so existing entries keep stable BufferHandles/offsets while later large
-// meshes can still upload.
-constexpr uint64_t kBucketCoreInitialBytes  = 16ull << 20; // 16 MB
-constexpr uint64_t kBucketOtherInitialBytes = 8ull  << 20; // 8 MB
-constexpr uint64_t kBucketIndexInitialBytes = 4ull  << 20; // 4 MB
+constexpr uint32_t kWideVertexBytes = 96u; // 48 MiB at the first pool's vertex count
 
 // Per-stream alignment MUST equal that stream's stride. The draw call
 // binds a single vertexOffset (resp. firstIndex) that is applied across
@@ -91,6 +90,59 @@ struct UploadVertexBlock
     std::span<const float> Colours;
 };
 
+// One optional stream of a chain in upload order: LOD0's array, then the array of each own-vertex level, so that
+// every stream holds one vertexOffset. LOD0 alone uploads its array as it is.
+template <class T>
+std::span<const T> ChainStream(const GameEngine::Vector<T>& level0,
+                               std::span<const GameEngine::MeshLevelStreams* const> levels,
+                               const GameEngine::Vector<T>& (*streamOf)(const GameEngine::MeshLevelStreams&, size_t),
+                               size_t uvIndex, GameEngine::Memory::ScratchScope& scratch)
+{
+    if (levels.empty())
+        return level0;
+    size_t count = level0.size();
+    for (const GameEngine::MeshLevelStreams* level : levels)
+        count += streamOf(*level, uvIndex).size();
+    const std::span<T> chain = scratch.AllocateArrayForOverwrite<T>(count);
+    auto next = std::copy(level0.begin(), level0.end(), chain.begin());
+    for (const GameEngine::MeshLevelStreams* level : levels)
+    {
+        const GameEngine::Vector<T>& stream = streamOf(*level, uvIndex);
+        next = std::copy(stream.begin(), stream.end(), next);
+    }
+    return chain;
+}
+
+const GameEngine::Vector<GameEngine::uint16>& LevelJoints0(const GameEngine::MeshLevelStreams& level, size_t)
+{
+    return level.Joints0;
+}
+
+const GameEngine::Vector<float>& LevelWeights0(const GameEngine::MeshLevelStreams& level, size_t)
+{
+    return level.Weights0;
+}
+
+const GameEngine::Vector<GameEngine::uint16>& LevelJoints1(const GameEngine::MeshLevelStreams& level, size_t)
+{
+    return level.Joints1;
+}
+
+const GameEngine::Vector<float>& LevelWeights1(const GameEngine::MeshLevelStreams& level, size_t)
+{
+    return level.Weights1;
+}
+
+const GameEngine::Vector<float>& LevelTexCoords1(const GameEngine::MeshLevelStreams& level, size_t)
+{
+    return level.TexCoords1;
+}
+
+const GameEngine::Vector<float>& LevelExtraTexCoords(const GameEngine::MeshLevelStreams& level, size_t uvIndex)
+{
+    return level.ExtraTexCoords[uvIndex];
+}
+
 GameEngine::Rendering::PrimitiveTopology ToRenderingTopology(GameEngine::MeshPrimitiveTopology topology)
 {
     using GameEngine::MeshPrimitiveTopology;
@@ -111,29 +163,24 @@ uint64_t AlignUp(uint64_t value, uint64_t alignment)
 }
 
 // A range of `bytes` in `pool`, its size rounded up to the pool's alignment so
-// every offset in the pool stays a multiple of it.
+// every offset in the pool stays a multiple of it. Invalid when the pool is full
+// (IsMeshPoolFull) or has no room.
 GameEngine::Memory::RangeAllocator::Allocation AllocateInPool(GameEngine::Rendering::MeshGPUStreamPool& pool,
                                                               uint64_t bytes)
 {
+    if (GameEngine::Rendering::IsMeshPoolFull(pool.capacityBytes, pool.allocator->Used()))
+        return {};
     return pool.allocator->Allocate(AlignUp(bytes, pool.alignmentBytes));
 }
 
+// The capacity of the pool that a stream adds for an upload that none of its pools has room for. sizes is in bytes.
 uint64_t NextPoolCapacity(const std::vector<GameEngine::Rendering::MeshGPUStreamPool>& pools,
-                          uint64_t initialCapacity,
+                          GameEngine::Rendering::MeshPoolSizes sizes,
                           uint64_t requestedBytes,
                           uint64_t alignmentBytes)
 {
-    const uint64_t requestedAligned = AlignUp(requestedBytes, alignmentBytes);
-    uint64_t capacity = std::max(initialCapacity, requestedAligned);
-    if (!pools.empty())
-    {
-        const uint64_t lastCapacity = pools.back().capacityBytes;
-        const uint64_t doubled = lastCapacity > (std::numeric_limits<uint64_t>::max() / 2u)
-            ? std::numeric_limits<uint64_t>::max()
-            : lastCapacity * 2u;
-        capacity = std::max(capacity, doubled);
-    }
-    return capacity;
+    const uint64_t lastCapacity = pools.empty() ? 0u : pools.back().capacityBytes;
+    return GameEngine::Rendering::NextMeshPoolSize(sizes, lastCapacity, AlignUp(requestedBytes, alignmentBytes));
 }
 
 void ReclaimPools(std::vector<GameEngine::Rendering::MeshGPUStreamPool>& pools, uint64_t frameIndex)
@@ -191,6 +238,21 @@ GameEngine::Rendering::BufferHandle GetPoolBuffer(
     return {};
 }
 
+// Sets a flag for its lifetime and gives it back its prior value on every exit path.
+class ScopedFlag
+{
+  public:
+    explicit ScopedFlag(bool& flag) : m_Flag(flag), m_Prior(flag) { m_Flag = true; }
+    ~ScopedFlag() { m_Flag = m_Prior; }
+
+    ScopedFlag(const ScopedFlag&)            = delete;
+    ScopedFlag& operator=(const ScopedFlag&) = delete;
+
+  private:
+    bool& m_Flag;
+    bool  m_Prior;
+};
+
 } // namespace
 
 namespace GameEngine
@@ -235,6 +297,8 @@ void MeshGPURegistry::Initialize(IDevice* device)
 {
     assert(device && "MeshGPURegistry requires a valid IDevice");
     TableScope scope(*this);
+    assert(m_Entries.Size() == 0 &&
+           "MeshGPURegistry::Initialize(device) cannot upgrade a registry already populated in CPU-only mode");
     m_Device = device;
 }
 
@@ -250,7 +314,7 @@ void MeshGPURegistry::Shutdown()
     m_ModelHandles.clear();
     m_ModelMaterials.Clear();
     m_Entries.Clear();
-    ++m_ContentRevision;
+    MarkRowsChanged();
 
     // Destroy all bucket pool VkBuffers.
     if (m_Device)
@@ -272,6 +336,7 @@ void MeshGPURegistry::Shutdown()
         }
     }
     m_Buckets.clear();
+    m_SharedIndexRanges.Clear();
 
     m_CurrentFrameIndex = 0;
     m_Device   = nullptr;
@@ -310,15 +375,76 @@ void MeshGPURegistry::BeginFrame(uint64_t frameIndex)
     }
 }
 
+namespace
+{
+// The reach holds this many figure radii about the figure's bind centre. The view margin 1.5 of the camera's, the first
+// cascade's, the light views' and the CPU stream's culls takes it to 1.35; the far cascades' 1.05 to about 0.95. The
+// worst measured pose (a sword in one attack) is 1.33 radii out; every other part stays within 0.95.
+constexpr float kPoseReachFigureRadii = 0.9f;
+
+// The bind box of what can carry a skinned part: the bounds of every skinned mesh of the file (the data of each part's
+// sphere) and the bind position of every joint.
+// The joints give a part from its own file (a hair bound to a body's skeleton) the body's extent.
+bool SkinnedFigureBox(const ModelAsset& asset, Mathematics::AABB& figure)
+{
+    figure = Mathematics::AABB::Empty();
+    bool skinned = false;
+    for (uint32_t i = 0; i < asset.GetMeshCount(); ++i)
+    {
+        const Mesh& mesh = asset.GetMesh(i);
+        if (!mesh.IsSkinned())
+            continue;
+        skinned = true;
+        figure.Expand(Mathematics::Vector3(mesh.MinBounds[0], mesh.MinBounds[1], mesh.MinBounds[2]));
+        figure.Expand(Mathematics::Vector3(mesh.MaxBounds[0], mesh.MaxBounds[1], mesh.MaxBounds[2]));
+    }
+    const auto* skeleton = Engine::Renderer::SkeletonStore::Instance().Get(asset.GetSkeletonId());
+    if (!skinned || !skeleton)
+        return skinned;
+    for (size_t bone = 0; bone < skeleton->BoneCount && (bone + 1) * 16 <= skeleton->InverseBind.size(); ++bone)
+    {
+        const Mathematics::Matrix4x4 bind =
+            Mathematics::Inverse(Mathematics::Matrix4x4::FromColumnMajor(skeleton->InverseBind.data() + bone * 16));
+        figure.Expand(bind.TransformPoint(Mathematics::Vector3(0.0f, 0.0f, 0.0f)));
+    }
+    return true;
+}
+} // namespace
+
+std::vector<MeshGPUHandle> MeshGPURegistry::WritePoseReaches(const ModelAsset& asset,
+                                                             std::span<const MeshGPUHandle> handles)
+{
+    Mathematics::BoundingBox figure;
+    if (Mathematics::AABB box; SkinnedFigureBox(asset, box))
+        figure = Mathematics::BoundingBox::FromMinMax(box.min, box.max);
+    const uint32_t count = std::min<uint32_t>(asset.GetMeshCount(), static_cast<uint32_t>(handles.size()));
+    std::vector<MeshGPUHandle> changed;
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        MeshGPUEntry* entry = m_Entries.Get(Handle(static_cast<Detail::HandleType>(handles[i])));
+        if (!entry)
+            continue;
+        // A rigid part has no reach, also when a reload of its file took its weights away.
+        float reach = 0.0f;
+        if (asset.GetMesh(i).IsSkinned())
+        {
+            // The sphere about the part's bind centre that holds the figure's sphere, grown to the measured pose reach.
+            const float offset = (figure.center - entry->bounds.center).Length();
+            reach = std::max(0.0f, offset + kPoseReachFigureRadii * figure.Radius() - entry->bounds.Radius());
+        }
+        if (reach != entry->poseReach)
+            changed.push_back(handles[i]);
+        entry->poseReach = reach;
+        entry->PoseReachWritten = true;
+    }
+    return changed;
+}
+
 std::vector<MeshGPUHandle> MeshGPURegistry::RegisterModelMeshes(
     const GUID& assetGuid,
     const ModelAsset& asset)
 {
     TableScope scope(*this);
-
-    // Fast path: already registered?
-    if (const auto registered = m_ModelHandles.find(assetGuid); registered != m_ModelHandles.end())
-        return registered->second;
 
     using Clock = std::chrono::high_resolution_clock;
     const auto tStart = Clock::now();
@@ -326,24 +452,60 @@ std::vector<MeshGPUHandle> MeshGPURegistry::RegisterModelMeshes(
     const uint32_t meshCount = asset.GetMeshCount();
     std::vector<MeshGPUHandle> handles;
     handles.reserve(meshCount);
-
+    // The submeshes that this call uploads: no part can have drawn them.
+    std::vector<MeshGPUHandle> uploaded;
+    // True when a submesh registered before this call has no pose reach yet, such as one the blend shape pass
+    // registered alone. False on a repeat call.
+    bool reachOwed = false;
     for (uint32_t i = 0; i < meshCount; ++i)
     {
-        MeshGPUKey key{assetGuid, i};
-        MeshGPUHandle h = RegisterModelSubmesh(key, asset);
-        handles.push_back(h);
+        // A submesh registered already, also one the blend shape pass registered alone, is left as it is: new content
+        // reaches it through ReloadModelMeshes.
+        const MeshGPUKey key{assetGuid, i};
+        if (const auto registered = m_KeyToHandle.find(key); registered != m_KeyToHandle.end())
+        {
+            handles.push_back(registered->second);
+            const MeshGPUEntry* entry = m_Entries.Get(Handle(static_cast<Detail::HandleType>(registered->second)));
+            reachOwed |= entry && !entry->PoseReachWritten;
+            continue;
+        }
+        handles.push_back(RegisterModelSubmesh(key, asset));
+        uploaded.push_back(handles.back());
     }
 
-    m_ModelHandles.insert_or_assign(assetGuid, handles);
+    bool rowsOweReach = false;
+    // The figure walks every bone, so a call that finds every reach written writes none.
+    if (!uploaded.empty() || reachOwed)
+    {
+        // The row of a part that drew a submesh before this call holds the old reach: the change log names the mesh,
+        // and the extraction writes the row again.
+        for (const MeshGPUHandle mesh : WritePoseReaches(asset, handles))
+        {
+            if (std::find(uploaded.begin(), uploaded.end(), mesh) != uploaded.end())
+                continue;
+            NoteFollowChange(assetGuid, mesh);
+            rowsOweReach = true;
+        }
+    }
 
-    const double totalMs = std::chrono::duration<double, std::milli>(Clock::now() - tStart).count();
-    uint32_t totalVerts = 0;
-    for (uint32_t i = 0; i < meshCount; ++i)
-        totalVerts += static_cast<uint32_t>(asset.GetMesh(i).Vertices.size());
-    Logger::Log::Trace(
-        "[ModelLoad]   MeshUpload: {} submeshes, {} verts: {:.1f}ms",
-        meshCount, totalVerts, totalMs);
+    // RegisterModelSubmesh appends each new handle to the model's list, and the list is never reassigned here: a
+    // handle listed for a submesh past the asset's count stays listed, so UnregisterModel frees it.
+    m_ModelHandles.try_emplace(assetGuid);
 
+    if (!uploaded.empty())
+    {
+        const double totalMs = std::chrono::duration<double, std::milli>(Clock::now() - tStart).count();
+        uint32_t totalVerts = 0;
+        for (uint32_t i = 0; i < meshCount; ++i)
+            totalVerts += static_cast<uint32_t>(asset.GetMesh(i).Vertices.size());
+        Logger::Log::Trace(
+            "[ModelLoad]   MeshUpload: {} submeshes, {} verts: {:.1f}ms",
+            meshCount, totalVerts, totalMs);
+    }
+
+    // Announced last, with no registry state touched afterward.
+    if (rowsOweReach)
+        NotifyUnregister(assetGuid);
     return handles;
 }
 
@@ -361,7 +523,8 @@ void MeshGPURegistry::KeepModelMaterials(const GUID& assetGuid, std::shared_ptr<
     if (!state || !m_ModelHandles.contains(assetGuid))
         return;
 
-    // The first write onto an entry is not a change: no part has drawn that entry's follow material yet.
+    // The first write onto an entry is not a change: no part has drawn that entry's follow material yet. It moves the
+    // content revision, so that a part which waits for a material is tried again.
     bool followChanged = false;
     for (uint32_t submesh = 0; submesh < state->FollowMaterials.size(); ++submesh)
     {
@@ -374,9 +537,14 @@ void MeshGPURegistry::KeepModelMaterials(const GUID& assetGuid, std::shared_ptr<
         const GUID& follow = state->FollowMaterials[submesh];
         if (entry->FollowMaterialKept && entry->FollowMaterial == follow)
             continue;
-        followChanged = followChanged || entry->FollowMaterialKept;
+        if (entry->FollowMaterialKept)
+        {
+            followChanged = true;
+            NoteFollowChange(assetGuid, found->second);
+        }
         entry->FollowMaterial = follow;
         entry->FollowMaterialKept = true;
+        ++m_ContentRevision;
     }
     m_ModelMaterials.InsertOrAssign(assetGuid, std::move(state));
 
@@ -419,7 +587,7 @@ static GPUMesh BuildGpuMeshRow(const MeshGPUEntry& entry, LodSelectionMode lodMo
         row.lodIndexCount[k]   = present ? entry.lodIndexCount[k]   : 0u;
         // Zero for every index-only chain (entry.lodVertexOffset stays 0), so
         // those rows are byte-identical to pre-C1 in the reserved-tail bytes
-        // 104..120 (the zero-diff guarantee / ElvenRealm oracle). Non-zero for
+        // 152..184 (the zero-diff guarantee / ElvenRealm oracle). Non-zero for
         // own-vertex levels — authored or generated attribute-honest shells.
         row.lodVertexOffset[k] = present ? entry.lodVertexOffset[k] : 0u;
     }
@@ -433,6 +601,7 @@ static GPUMesh BuildGpuMeshRow(const MeshGPUEntry& entry, LodSelectionMode lodMo
     // global defaults for no-data / sloppy / coarsest / absent slots. Authored
     // rows keep lodFlags == 0 in every mode — byte-identical selection to the
     // pre-SSE path.
+    uint32_t errorOnlyCount = entry.lodErrorOnlyCount;
     if (lodMode == LodSelectionMode::Off)
     {
         DeriveLODThresholdsOff(MeshGPUEntry::kMaxEntryLODs, row.lodThreshold);
@@ -457,10 +626,15 @@ static GPUMesh BuildGpuMeshRow(const MeshGPUEntry& entry, LodSelectionMode lodMo
         // Meshopt errors are normalized to the max AABB axis; the SSE mapping
         // uses the original reference metric, independently of culling growth.
         const float maxExtent = entry.lodReferenceMaxExtent;
+        const bool skinned =
+            (entry.vertexFlags & (VertexAttributeFlags::HasJoints |
+                                  VertexAttributeFlags::HasWeights)) !=
+            VertexAttributeFlags::None;
         row.lodFlags = DeriveLODThresholds(
             entry.lodError, entry.lodSloppy, entry.lodCount, entry.lodAuthored,
             entry.lodReferenceRadius, maxExtent, MeshGPURegistry::kDefaultLODThresholds,
-            MeshGPUEntry::kMaxEntryLODs, row.lodThreshold);
+            MeshGPUEntry::kMaxEntryLODs, row.lodThreshold,
+            skinned ? kPosedLodErrorFloor : kLodErrorFloor);
         // Only a row carrying an SSE slot has anything for the ceiling to
         // clamp; leaving it 0 elsewhere keeps the tail word zero for authored
         // and coverage-space rows.
@@ -468,13 +642,16 @@ static GPUMesh BuildGpuMeshRow(const MeshGPUEntry& entry, LodSelectionMode lodMo
             row.lodSseScaleCeil = LodSseScaleCeil(entry.lodReferenceRadius, maxExtent);
         // Skinned/character chains take the tighter per-view budget — their
         // erosion is salient well below the prop budget (the per-class ask).
-        const bool skinned =
-            (entry.vertexFlags & (VertexAttributeFlags::HasJoints |
-                                  VertexAttributeFlags::HasWeights)) !=
-            VertexAttributeFlags::None;
         if (row.lodFlags != 0u && skinned)
+        {
             row.lodFlags |= kGPUMeshLodTightClassBit;
+            if (entry.lodCount > kPosedFirstErrorOnlyLevel)
+                errorOnlyCount = std::max(errorOnlyCount, entry.lodCount - kPosedFirstErrorOnlyLevel);
+        }
     }
+    // The density need does not reach these levels (lod_select.glsl, ge_ScanLOD).
+    row.lodFlags |= (errorOnlyCount & GE_LOD_ERROR_ONLY_MASK)
+                    << GE_LOD_ERROR_ONLY_SHIFT;
     if (derived)
     {
         // A derived row with no sphere of its own keeps its source's sphere and level scale.
@@ -505,8 +682,11 @@ static GPUMesh BuildGpuMeshRow(const MeshGPUEntry& entry, LodSelectionMode lodMo
 // and the healing does not fire for that one mesh — the trap this sentinel
 // exists to close, at 2^-64. An explicit "upload completed" bit would remove
 // even that; it costs a byte on every entry for a case no engine will meet.
-static uint64_t ContentHashForUploadedEntry(const MeshGPUEntry& entry, uint64_t contentHash)
+static uint64_t ContentHashForUploadedEntry(const MeshGPUEntry& entry, uint64_t contentHash,
+                                            bool hasDevice, bool cpuGeometryValid)
 {
+    if (!hasDevice)
+        return cpuGeometryValid ? contentHash : 0u;
     const bool uploadCompleted =
         entry.uploadSeq != 0u && entry.bucketKey != VertexAttributeFlags::None;
     return uploadCompleted ? contentHash : 0u;
@@ -518,7 +698,34 @@ MeshGPUHandle MeshGPURegistry::RegisterSubmesh(const MeshGPUKey& key,
 {
     TableScope scope(*this);
     ++m_ComputedContentHashCount;
-    return RegisterHashedSubmesh(key, mesh, ComputeMeshContentHash(mesh), retainCpuMesh);
+    return RegisterHashedSubmesh(key, mesh, ComputeMeshContentHash(mesh), retainCpuMesh, AnnouncedReplaces::Each);
+}
+
+MeshGPUHandle MeshGPURegistry::RegisterMorphedSubmesh(const MeshGPUKey& key,
+                                                       const Mesh& mesh,
+                                                       MeshGPUHandle source,
+                                                       uint64_t sourceContentHash)
+{
+    TableScope scope(*this);
+    if (std::find(m_MorphedCopies.begin(), m_MorphedCopies.end(), key) == m_MorphedCopies.end())
+        m_MorphedCopies.push_back(key);
+    // The source's hash covers every stream that the copy did not change.
+    uint64_t contentHash = Hashing::Fnv1a64Values(sourceContentHash, mesh.Vertices);
+    contentHash = Hashing::Fnv1a64Value(contentHash, mesh.MinBounds);
+    contentHash = Hashing::Fnv1a64Value(contentHash, mesh.MaxBounds);
+
+    const MeshGPUEntry* sourceEntry = Find(source);
+    const bool sameIndices = sourceEntry && sourceEntry->contentHash == sourceContentHash;
+    const MeshGPUHandle copy = RegisterHashedSubmesh(key, mesh, contentHash, /*retainCpuMesh=*/false,
+                                                     AnnouncedReplaces::LostRow, sameIndices ? source : MeshGPUHandle{});
+    if (MeshGPUEntry* entry = m_Entries.Get(Handle(static_cast<Detail::HandleType>(copy))))
+    {
+        // A new entry can move the table.
+        sourceEntry = Find(source);
+        entry->MorphSource = source;
+        entry->MorphSourceHash = sourceEntry ? sourceEntry->contentHash : 0u;
+    }
+    return copy;
 }
 
 MeshGPUHandle MeshGPURegistry::RegisterModelSubmesh(const MeshGPUKey& key, const ModelAsset& asset)
@@ -527,13 +734,16 @@ MeshGPUHandle MeshGPURegistry::RegisterModelSubmesh(const MeshGPUKey& key, const
     const std::span<const uint64> contentHashes = asset.GetMeshContentHashes();
     if (contentHashes.size() != asset.GetMeshCount())
         return RegisterSubmesh(key, mesh);
-    return RegisterHashedSubmesh(key, mesh, contentHashes[key.submeshIndex], /*retainCpuMesh=*/false);
+    return RegisterHashedSubmesh(key, mesh, contentHashes[key.submeshIndex], /*retainCpuMesh=*/false,
+                                 AnnouncedReplaces::Each);
 }
 
 MeshGPUHandle MeshGPURegistry::RegisterHashedSubmesh(const MeshGPUKey& key,
                                                       const Mesh& mesh,
                                                       uint64_t contentHash,
-                                                      bool retainCpuMesh)
+                                                      bool retainCpuMesh,
+                                                      AnnouncedReplaces announced,
+                                                      MeshGPUHandle indexSource)
 {
     TableScope scope(*this);
 
@@ -543,9 +753,13 @@ MeshGPUHandle MeshGPURegistry::RegisterHashedSubmesh(const MeshGPUKey& key,
         const MeshGPUHandle registeredHandle = registered->second;
         Handle raw(static_cast<Detail::HandleType>(registeredHandle));
         MeshGPUEntry* existing = m_Entries.Get(raw);
-        if (existing && existing->contentHash == contentHash)
+        const bool existingValidForMode =
+            m_Device ? (existing && existing->uploadSeq != 0u &&
+                        existing->bucketKey != VertexAttributeFlags::None)
+                     : (existing && existing->contentHash != 0u);
+        if (existing && existing->contentHash == contentHash && existingValidForMode)
         {
-            // Unchanged content: reuse the cached GPU upload.
+            // Unchanged content: reuse the cached upload / CPU-only entry.
             if (retainCpuMesh && !existing->cpuMesh)
             {
                 existing->cpuMesh = std::make_shared<Mesh>(mesh);
@@ -560,16 +774,21 @@ MeshGPUHandle MeshGPURegistry::RegisterHashedSubmesh(const MeshGPUKey& key,
             // so entity references (handle + GPUInstance.meshIndex) stay valid.
             ReleaseEntryToBucket(*existing);
             const uint32_t oldGpuMeshIndex = existing->gpuMeshIndex;
+            // An empty entry (the sentinel of a mesh that streams in) gave no reader any content to derive from.
+            const bool replacedContent = existing->indexCount > 0;
 
-            MeshGPUEntry updated = UploadMesh(mesh);
-            updated.contentHash = ContentHashForUploadedEntry(updated, contentHash);
+            bool cpuGeometryValid = false;
+            MeshGPUEntry updated = UploadMesh(mesh, &cpuGeometryValid, Find(indexSource));
+            updated.contentHash =
+                ContentHashForUploadedEntry(updated, contentHash, m_Device != nullptr, cpuGeometryValid);
             updated.cpuMesh = retainCpuMesh ? std::make_shared<Mesh>(mesh)
                                                       : existing->cpuMesh;
             updated.FollowMaterial = existing->FollowMaterial;
             updated.FollowMaterialKept = existing->FollowMaterialKept;
+            updated.poseReach = existing->poseReach;
+            updated.PoseReachWritten = existing->PoseReachWritten;
 
             const bool needRow = m_GPUScene && updated.indexCount > 0;
-            bool freedGpuRow = false;
             if (needRow && oldGpuMeshIndex != ~0u)
             {
                 m_GPUScene->UpdateMesh(oldGpuMeshIndex, BuildGpuMeshRow(updated, m_LodSelectionMode));
@@ -583,33 +802,35 @@ MeshGPUHandle MeshGPURegistry::RegisterHashedSubmesh(const MeshGPUKey& key,
             {
                 m_GPUScene->RemoveMesh(oldGpuMeshIndex);
                 updated.gpuMeshIndex = ~0u;
-                freedGpuRow = true;
             }
 
+            const bool rowHolds =
+                replacedContent && updated.indexCount > 0 && updated.gpuMeshIndex == oldGpuMeshIndex;
             *existing = std::move(updated);
-            ++m_ContentRevision;
+            if (rowHolds)
+                ++m_ContentRevision;
+            else
+                MarkRowsChanged();
             const MeshGPUHandle handle = registeredHandle;
             RefreshDerivedRows(handle);
 
-            // Valid -> sentinel: the handle stays live but its GPU mesh row
-            // was just freed, and a later AddMesh may hand that row to a
-            // different mesh. Consumers caching row indices only hear about
-            // freed rows through the unregister notification (UnregisterModel
-            // fires it) — emit the same event here so the empty-content
-            // re-register shape can't leave them referencing a recycled row.
-            // Notified after the entry update so subscribers observe the
-            // sentinel state, from the handle copied out of the map: a
-            // re-entrant subscriber (register of a new key, unregister of
-            // this one) can change m_KeyToHandle and move its entries.
-            if (freedGpuRow)
+            // The old content is gone: readers that keep data derived from it (shadow layers, light maps, cached
+            // submissions) must derive it again, and a freed row can go to another mesh. Notified after the entry
+            // update, from the handle copied out of the map: a re-entrant subscriber can change m_KeyToHandle.
+            if (replacedContent && (announced == AnnouncedReplaces::Each || !rowHolds))
+            {
+                NoteChange(key.assetGuid, handle);
                 NotifyUnregister(key.assetGuid);
+            }
             return handle;
         }
     }
 
-    // Upload to GPU.
-    MeshGPUEntry entry = UploadMesh(mesh);
-    entry.contentHash = ContentHashForUploadedEntry(entry, contentHash);
+    // Upload to GPU (or populate CPU-only metadata when no device is attached).
+    bool cpuGeometryValid = false;
+    MeshGPUEntry entry = UploadMesh(mesh, &cpuGeometryValid, Find(indexSource));
+    entry.contentHash =
+        ContentHashForUploadedEntry(entry, contentHash, m_Device != nullptr, cpuGeometryValid);
     if (retainCpuMesh)
         entry.cpuMesh = std::make_shared<Mesh>(mesh);
 
@@ -653,7 +874,7 @@ bool MeshGPURegistry::UnregisterSubmesh(const MeshGPUKey& key)
     }
 
     m_KeyToHandle.erase(key);
-    ++m_ContentRevision;
+    MarkRowsChanged();
 
     if (const auto model = m_ModelHandles.find(key.assetGuid); model != m_ModelHandles.end())
     {
@@ -673,7 +894,10 @@ bool MeshGPURegistry::UnregisterSubmesh(const MeshGPUKey& key)
     // last, with no registry state touched afterward: a re-entrant
     // subscriber may mutate the containers.
     if (freedGpuRow)
+    {
+        NoteFollowChange(key.assetGuid, handle);
         NotifyUnregister(key.assetGuid);
+    }
 
     return true;
 }
@@ -681,6 +905,62 @@ bool MeshGPURegistry::UnregisterSubmesh(const MeshGPUKey& key)
 GPUMesh MeshGPURegistry::BuildRow(const MeshGPUEntry& entry, LodSelectionMode mode, const MeshGPURowOverride& derived)
 {
     return BuildGpuMeshRow(entry, mode, &derived);
+}
+
+// The entry fields that BuildGpuMeshRow derives the level selection from: level and index counts, achieved errors,
+// provenance, authored coverages, the culling bounds and LOD0's metric.
+static void WriteLevelSelection(MeshGPUEntry& entry, const Mesh& mesh, const MeshLODGeometry& geometry)
+{
+    const uint32_t lodCount = geometry.LevelCount;
+    const bool authoredChain = mesh.HasAuthoredLODs();
+    entry.indexCount = static_cast<uint32_t>(mesh.Indices.size());
+    entry.lodCount = lodCount;
+    // Threshold provenance is the EXPLICIT authored flag, never the presence of
+    // vertex blocks: generated attribute-honest shells own vertices too but must
+    // take the sloppy-capped derived table, not the authored default table.
+    entry.lodAuthored = authoredChain && lodCount > 1;
+    // The error-only levels end the mesh's chain, so a chain the upload cut short keeps only those in its prefix.
+    const uint32_t firstErrorOnly = mesh.LODCount() - std::min<uint32_t>(mesh.ErrorOnlyLODCount, mesh.LODCount() - 1u);
+    entry.lodErrorOnlyCount = static_cast<uint8_t>(lodCount > firstErrorOnly ? lodCount - firstErrorOnly : 0u);
+    // The achieved errors are absolute-LOD indexed; the ExtraLOD arrays are parallel to ExtraLODs (LOD1..N), so
+    // LOD k>=1 reads slot k-1.
+    for (uint32_t k = 0; k < lodCount; ++k)
+    {
+        entry.lodIndexCount[k] = static_cast<uint32_t>(mesh.LODIndices(k).size());
+        if (k >= 1u && (k - 1u) < mesh.ExtraLODErrors.size())
+        {
+            entry.lodError[k]  = mesh.ExtraLODErrors[k - 1u];
+            entry.lodSloppy[k] = (k - 1u) < mesh.ExtraLODSloppy.size()
+                                     ? mesh.ExtraLODSloppy[k - 1u] : 0u;
+        }
+    }
+
+    // Authored switch coverages give the switch points directly. A chain that the upload cut to LOD0 copies none, so
+    // no switch point names a level that the GPU does not hold. Entry k is the coverage at which LOD k ends; the
+    // coarsest level has none.
+    if (authoredChain && lodCount > 1 && !mesh.ExtraLODCoverage.empty())
+    {
+        const uint32_t covCount = std::min<uint32_t>(
+            {static_cast<uint32_t>(mesh.ExtraLODCoverage.size()),
+             lodCount > 0u ? lodCount - 1u : 0u, MeshGPUEntry::kMaxEntryLODs});
+        for (uint32_t k = 0; k < covCount; ++k)
+            entry.lodCoverage[k] = mesh.ExtraLODCoverage[k];
+        entry.lodCoverageCount = covCount;
+    }
+
+    entry.bounds = geometry.Bounds;
+    entry.lodReferenceRadius = geometry.ReferenceBounds.Radius();
+    const auto& referenceExtent = geometry.ReferenceBounds.halfExtents;
+    entry.lodReferenceMaxExtent = 2.0f * std::max({referenceExtent.x, referenceExtent.y, referenceExtent.z});
+}
+
+GPUMesh MeshGPURegistry::BuildSelectionRow(const Mesh& mesh, LodSelectionMode mode)
+{
+    const MeshLODGeometry geometry = ResolveMeshLODGeometry(mesh);
+    MeshGPUEntry entry{};
+    entry.vertexFlags = MeshVertexFlags(mesh, geometry);
+    WriteLevelSelection(entry, mesh, geometry);
+    return BuildGpuMeshRow(entry, mode);
 }
 
 MeshGPUHandle MeshGPURegistry::AcquireDerivedRow(MeshGPUHandle source, const MeshGPURowOverride& row)
@@ -728,7 +1008,7 @@ void MeshGPURegistry::FreeDerivedRowEntry(MeshGPUHandle derived)
     if (const MeshGPUEntry* entry = m_Entries.Get(raw); entry && m_GPUScene && entry->gpuMeshIndex != ~0u)
         m_GPUScene->RemoveMesh(entry->gpuMeshIndex);
     m_Entries.Destroy(raw);
-    ++m_ContentRevision;
+    MarkRowsChanged();
 }
 
 bool MeshGPURegistry::CarriesFarTerms(MeshGPUHandle handle) const
@@ -765,7 +1045,6 @@ void MeshGPURegistry::RefreshDerivedRows(MeshGPUHandle source)
             m_GPUScene->UpdateMesh(gpuMeshIndex, entry->indexCount > 0u
                                                      ? BuildGpuMeshRow(*entry, m_LodSelectionMode, &derived.Row)
                                                      : GPUMesh{});
-        ++m_ContentRevision;
     }
 }
 
@@ -1036,6 +1315,7 @@ void MeshGPURegistry::UnregisterModel(const GUID& assetGuid)
     DropDerivedRows(*modelHandles);
     for (MeshGPUHandle handle : *modelHandles)
     {
+        NoteFollowChange(assetGuid, handle);
         Handle raw(static_cast<Detail::HandleType>(handle));
         if (MeshGPUEntry* entry = m_Entries.Get(raw))
         {
@@ -1064,7 +1344,7 @@ void MeshGPURegistry::UnregisterModel(const GUID& assetGuid)
     m_ModelMaterials.Erase(assetGuid);
     m_ModelHandles.erase(assetGuid);
 
-    ++m_ContentRevision;
+    MarkRowsChanged();
 
     // Notify subscribers AFTER the buffers are gone, with no registry state
     // touched afterward: a re-entrant subscriber may mutate the containers.
@@ -1086,73 +1366,89 @@ MeshGPUReloadReport MeshGPURegistry::ReloadModelMeshes(const GUID& assetGuid, co
 
     const uint32_t newCount = asset.GetMeshCount();
     report.SubmeshesTotal = newCount;
+    bool reachChanged = false;
 
-    std::vector<MeshGPUHandle> handles;
-    handles.reserve(newCount);
-    for (uint32_t i = 0; i < newCount; ++i)
     {
-        const MeshGPUKey key{assetGuid, i};
+        // The replaces and removals below send no event of their own: subscribers hear of the reload once, below.
+        const ScopedFlag deferEvents(m_DeferChangeEvents);
 
-        // Snapshot the resident content hash first: RegisterSubmesh re-uploads
-        // in place when the geometry differs and takes the dedup fast path when
-        // it does not, and the hash is the only way to tell those apart after
-        // the fact.
-        //
-        // A prior hash of 0 is excluded because 0 is not a hash: it is the
-        // sentinel an INCOMPLETE upload stores (see ContentHashForUploadedEntry),
-        // and it is the one value RegisterSubmesh's dedup can never match, so it
-        // always re-uploads. Without the exclusion a submesh that failed to
-        // upload twice compares 0 == 0 and would be reported as an upload this
-        // pass skipped — the opposite of what it did.
-        const MeshGPUEntry* before = FindByKey(key);
-        const uint64_t priorHash = before ? before->contentHash : 0;
+        std::vector<MeshGPUHandle> handles;
+        handles.reserve(newCount);
+        for (uint32_t i = 0; i < newCount; ++i)
+        {
+            const MeshGPUKey key{assetGuid, i};
 
-        const MeshGPUHandle handle = RegisterModelSubmesh(key, asset);
-        handles.push_back(handle);
+            // Snapshot the resident content hash first: RegisterSubmesh re-uploads
+            // in place when the geometry differs and takes the dedup fast path when
+            // it does not, and the hash is the only way to tell those apart after
+            // the fact.
+            //
+            // A prior hash of 0 is excluded because 0 is not a hash: it is the
+            // sentinel an INCOMPLETE upload stores (see ContentHashForUploadedEntry),
+            // and it is the one value RegisterSubmesh's dedup can never match, so it
+            // always re-uploads. Without the exclusion a submesh that failed to
+            // upload twice compares 0 == 0 and would be reported as an upload this
+            // pass skipped — the opposite of what it did.
+            const MeshGPUEntry* before = FindByKey(key);
+            const uint64_t priorHash = before ? before->contentHash : 0;
 
-        const MeshGPUEntry* after = Find(handle);
-        if (priorHash != 0 && after && after->contentHash == priorHash)
-            ++report.SubmeshesUnchanged;
+            const MeshGPUHandle handle = RegisterModelSubmesh(key, asset);
+            handles.push_back(handle);
+            // The registration names a replaced mesh itself. A new or filled one changes the model too.
+            if (priorHash == 0)
+                NoteChange(assetGuid, handle);
+
+            const MeshGPUEntry* after = Find(handle);
+            if (priorHash != 0 && after && after->contentHash == priorHash)
+                ++report.SubmeshesUnchanged;
+            else
+                ++report.SubmeshesReuploaded;
+        }
+
+        // A re-import that dropped submeshes leaves the stale keys resident and
+        // still drawing pre-reload geometry. The stale set is derived from the
+        // resident KEYS, never from the handle list's length: RegisterSubmesh
+        // accepts any submesh index, so a model's indices need not be dense, and
+        // the list is append-ordered rather than index-addressed. A key past a gap
+        // would otherwise survive here AND be dropped from the list below, leaving
+        // it uploaded and drawing where UnregisterModel — which walks that same
+        // list — can never reach it again. Collected before unregistering, since
+        // UnregisterSubmesh mutates m_KeyToHandle; sorted so GPU rows are freed in
+        // submesh order rather than hash order.
+        std::vector<MeshGPUKey> stale;
+        for (const auto& [key, handle] : m_KeyToHandle)
+        {
+            if (key.assetGuid == assetGuid && key.submeshIndex >= newCount)
+                stale.push_back(key);
+        }
+        std::sort(stale.begin(), stale.end(),
+                  [](const MeshGPUKey& a, const MeshGPUKey& b) { return a.submeshIndex < b.submeshIndex; });
+        for (const MeshGPUKey& key : stale)
+        {
+            if (UnregisterSubmesh(key))
+                ++report.SubmeshesRemoved;
+        }
+
+        // Re-key the model's handle list from the reloaded submesh order. Both loops
+        // above already maintain it incrementally; assigning makes the post-state
+        // independent of which mix of paths ran.
+        if (handles.empty())
+            m_ModelHandles.erase(assetGuid);
         else
-            ++report.SubmeshesReuploaded;
+        {
+            // The row of a part holds the reach, and the event below names no mesh.
+            for (const MeshGPUHandle mesh : WritePoseReaches(asset, handles))
+            {
+                NoteFollowChange(assetGuid, mesh);
+                reachChanged = true;
+            }
+            m_ModelHandles.insert_or_assign(assetGuid, std::move(handles));
+        }
     }
 
-    // A re-import that dropped submeshes leaves the stale keys resident and
-    // still drawing pre-reload geometry. The stale set is derived from the
-    // resident KEYS, never from the handle list's length: RegisterSubmesh
-    // accepts any submesh index, so a model's indices need not be dense, and
-    // the list is append-ordered rather than index-addressed. A key past a gap
-    // would otherwise survive here AND be dropped from the list below, leaving
-    // it uploaded and drawing where UnregisterModel — which walks that same
-    // list — can never reach it again. Collected before unregistering, since
-    // UnregisterSubmesh mutates m_KeyToHandle; sorted so GPU rows are freed in
-    // submesh order rather than hash order.
-    std::vector<MeshGPUKey> stale;
-    for (const auto& [key, handle] : m_KeyToHandle)
-    {
-        if (key.assetGuid == assetGuid && key.submeshIndex >= newCount)
-            stale.push_back(key);
-    }
-    std::sort(stale.begin(), stale.end(),
-              [](const MeshGPUKey& a, const MeshGPUKey& b) { return a.submeshIndex < b.submeshIndex; });
-    for (const MeshGPUKey& key : stale)
-    {
-        if (UnregisterSubmesh(key))
-            ++report.SubmeshesRemoved;
-    }
-
-    // Re-key the model's handle list from the reloaded submesh order. Both loops
-    // above already maintain it incrementally; assigning makes the post-state
-    // independent of which mix of paths ran.
-    if (handles.empty())
-        m_ModelHandles.erase(assetGuid);
-    else
-        m_ModelHandles.insert_or_assign(assetGuid, std::move(handles));
-
-    // Same contract as UnregisterModel: announce last, with no registry state
-    // touched afterward. A model whose every submesh was byte-identical changed
-    // nothing on the GPU, so it owes no invalidation.
-    if (report.ChangedAnything())
+    // Announced last, with no registry state touched afterward. A model whose meshes and pose reaches are the same
+    // owes no event; every other reload sends exactly this one. A skeleton-only reload changes only the reaches.
+    if (report.ChangedAnything() || reachChanged)
         NotifyUnregister(assetGuid);
 
     return report;
@@ -1175,6 +1471,7 @@ MeshGPUReprovisionReport MeshGPURegistry::ReprovisionAfterDeviceRebuild(
     // bookkeeping (offsets) goes with it: every entry is re-uploaded below into a
     // fresh allocation, so no recorded offset is trusted across the rebuild.
     m_Buckets.clear();
+    m_SharedIndexRanges.Clear();
 
     // Immediately after the pools are gone and BEFORE anything is re-uploaded.
     // Every outstanding stamp targeted storage that no longer exists, so the
@@ -1183,7 +1480,7 @@ MeshGPUReprovisionReport MeshGPURegistry::ReprovisionAfterDeviceRebuild(
     // below the new base would read RESIDENT against freed memory. The
     // re-upload loop then mints fresh stamps that mean what they say.
     m_Residency.ResetAfterDeviceRebuild();
-    ++m_ContentRevision;
+    MarkRowsChanged();
     m_Entries.ForEach([](auto /*handle*/, MeshGPUEntry& entry) { entry.uploadSeq = 0u; });
 
     // The residency log latches on the first pool and then stays quiet while
@@ -1221,6 +1518,8 @@ MeshGPUReprovisionReport MeshGPURegistry::ReprovisionAfterDeviceRebuild(
         entry.joints1PoolIndex = kInvalidMeshGPUPoolIndex;
         entry.weights1PoolIndex = kInvalidMeshGPUPoolIndex;
         entry.extraUvPoolIndex.fill(kInvalidMeshGPUPoolIndex);
+        // The stamp is cleared already, so no residency change marks this entry change.
+        MarkRowsChanged();
         ++report.Tombstoned;
     };
 
@@ -1287,6 +1586,8 @@ MeshGPUReprovisionReport MeshGPURegistry::ReprovisionAfterDeviceRebuild(
         fresh.contentHash = keepContentHash;
         fresh.FollowMaterial = entry->FollowMaterial;
         fresh.FollowMaterialKept = entry->FollowMaterialKept;
+        fresh.poseReach = entry->poseReach;
+        fresh.PoseReachWritten = entry->PoseReachWritten;
 
         // Restore the GPUScene row IN PLACE at its original index so GPUInstance
         // .meshIndex references stay valid (F9). AddMesh only when the entry had no
@@ -1335,6 +1636,9 @@ MeshGPUReprovisionReport MeshGPURegistry::ReprovisionAfterDeviceRebuild(
     for (const MeshGPUHandle source : sources)
         RefreshDerivedRows(source);
 
+    // The loop re-uploaded or tombstoned entries after the revision moved above, so a reader that cached
+    // during the loop (in a source lookup) must see a new revision now.
+    MarkRowsChanged();
     return report;
 }
 
@@ -1374,8 +1678,48 @@ ScopedSubscription MeshGPURegistry::SubscribeReload(ReloadCallback callback)
     return subscription;
 }
 
+void MeshGPURegistry::NoteChange(const GUID& assetGuid, MeshGPUHandle mesh)
+{
+    const uint64_t change = m_ChangeCount.load(std::memory_order_relaxed);
+    m_Changes[change % kRetainedChanges] = {assetGuid, mesh};
+    m_ChangeCount.store(change + 1u, std::memory_order_release);
+}
+
+void MeshGPURegistry::NoteFollowChange(const GUID& assetGuid, MeshGPUHandle mesh)
+{
+    NoteChange(assetGuid, mesh);
+    for (auto key = m_MorphedCopies.begin(); key != m_MorphedCopies.end();)
+    {
+        const auto found = m_KeyToHandle.find(*key);
+        if (found == m_KeyToHandle.end())
+        {
+            key = m_MorphedCopies.erase(key);
+            continue;
+        }
+        const MeshGPUEntry* copy = m_Entries.Get(Handle(static_cast<Detail::HandleType>(found->second)));
+        if (copy && copy->MorphSource == mesh)
+            NoteChange(key->assetGuid, found->second);
+        ++key;
+    }
+}
+
+bool MeshGPURegistry::ReadChangesSince(uint64_t& cursor, std::vector<MeshGPUChange>& out) const
+{
+    TableScope scope(*this);
+    out.clear();
+    const uint64_t end = m_ChangeCount.load(std::memory_order_relaxed);
+    const uint64_t first = std::exchange(cursor, end);
+    if (first > end || end - first > kRetainedChanges)
+        return false;
+    for (uint64_t change = first; change < end; ++change)
+        out.push_back(m_Changes[change % kRetainedChanges]);
+    return true;
+}
+
 void MeshGPURegistry::NotifyUnregister(const GUID& assetGuid)
 {
+    if (m_DeferChangeEvents)
+        return;
     const auto block = m_ReloadSubscribers;
     std::shared_ptr<const ReloadSubscriberBlock::Snapshot> snapshot;
     {
@@ -1414,18 +1758,22 @@ void MeshGPURegistry::NotifyUnregister(const GUID& assetGuid)
 
 // ---- Private helpers ----
 
-MeshGPUEntry MeshGPURegistry::UploadMesh(const Mesh& mesh)
+MeshGPUEntry MeshGPURegistry::UploadMesh(const Mesh& mesh, bool* outCpuGeometryValid,
+                                         const MeshGPUEntry* indexSource)
 {
+    if (outCpuGeometryValid)
+        *outCpuGeometryValid = false;
+
     AssetDbProfiler::StageScope profileScope(AssetDbProfiler::IsOnMainThread()
         ? AssetDbProfiler::Bucket::UploadMeshMain
         : AssetDbProfiler::Bucket::UploadMeshWorker);
 
     MeshGPUEntry entry{};
 
-    if (!m_Device)
+    if (mesh.Vertices.empty())
         return entry;
 
-    static_assert(MeshGPUEntry::kMaxEntryLODs == MeshLODConfig::kMaxLODs);
+    static_assert(MeshGPUEntry::kMaxEntryLODs == MeshLODConfig::kMaxChainLODs);
     const MeshLODGeometry geometry = ResolveMeshLODGeometry(mesh);
     if (geometry.Issue != MeshLODGeometryIssue::None) {
         const char* reason = "";
@@ -1442,15 +1790,28 @@ MeshGPUEntry MeshGPURegistry::UploadMesh(const Mesh& mesh)
     const VertexAttributeFlags flags = MeshVertexFlags(mesh, geometry);
     if (flags == VertexAttributeFlags::None)
         return entry;
+    if (outCpuGeometryValid)
+        *outCpuGeometryValid = true;
+
+    entry.vertexFlags = flags;
+    entry.topology = ToRenderingTopology(mesh.PrimitiveTopology);
+
+    if (!m_Device)
+    {
+        entry.bounds = geometry.Bounds;
+        entry.lodReferenceRadius = geometry.ReferenceBounds.Radius();
+        const auto& referenceExtent = geometry.ReferenceBounds.halfExtents;
+        entry.lodReferenceMaxExtent =
+            2.0f * std::max({referenceExtent.x, referenceExtent.y, referenceExtent.z});
+        return entry;
+    }
+
     if (mesh.HasColor0() && !HasFlag(flags, VertexAttributeFlags::HasColor))
     {
         Logger::Log::Warning(
             "MeshGPURegistry: mesh '{}' has a non-finite vertex color stream; uploading it "
             "without vertex colors, so shading reads the default white.", mesh.Name);
     }
-
-    entry.vertexFlags = flags;
-    entry.topology = ToRenderingTopology(mesh.PrimitiveTopology);
 
     const uint32_t baseVertCount = static_cast<uint32_t>(mesh.Vertices.size());
     const uint32_t coreStride    = CoreVertexStride(flags);
@@ -1464,7 +1825,6 @@ MeshGPUEntry MeshGPURegistry::UploadMesh(const Mesh& mesh)
     // (AuthoredLodImport) and generated attribute-honest sloppy shells — the
     // upload mechanics are identical; only threshold PROVENANCE differs
     // (mesh.HasAuthoredLODs(), the explicit flag).
-    const bool authoredChain = mesh.HasAuthoredLODs();
     const uint32_t lodCount = geometry.LevelCount;
     const bool hasColour = HasFlag(flags, VertexAttributeFlags::HasColor);
     const bool hasTangent = HasFlag(flags, VertexAttributeFlags::HasTangent);
@@ -1478,6 +1838,9 @@ MeshGPUEntry MeshGPURegistry::UploadMesh(const Mesh& mesh)
     uint32_t lodVertexOffset[MeshGPUEntry::kMaxEntryLODs] = {}; // relative, in vertices
     uint32_t maxLevelVertCount = baseVertCount; // for the per-LOD u16/u32 decision
     uint32_t vertCount = baseVertCount;
+    // The joints, weights and UV1..UV7 of each own-vertex level, in upload order.
+    std::array<const MeshLevelStreams*, MeshGPUEntry::kMaxEntryLODs> levelStreams{};
+    uint32_t levelStreamCount = 0;
     for (uint32_t k = 1; k < lodCount && k <= mesh.ExtraLODVertices.size(); ++k)
     {
         const auto& block = mesh.ExtraLODVertices[k - 1u];
@@ -1490,6 +1853,8 @@ MeshGPUEntry MeshGPURegistry::UploadMesh(const Mesh& mesh)
             hasColour ? std::span<const float>(mesh.ExtraLODColor0[k - 1u]) : std::span<const float>();
         assert(vertexBlockCount < vertexBlocks.size() && "an upload has at most one vertex block per LOD level");
         vertexBlocks[vertexBlockCount++] = {block, blockColours};
+        if (mesh.CarriesLevelStreams())
+            levelStreams[levelStreamCount++] = &mesh.ExtraLODStreams[k - 1u];
     }
 
     const size_t coreBytes = static_cast<size_t>(vertCount) * coreStride;
@@ -1502,6 +1867,12 @@ MeshGPUEntry MeshGPURegistry::UploadMesh(const Mesh& mesh)
     // width.
     const bool     use16Indices = (maxLevelVertCount <= 65535u);
     const uint32_t indexStride  = use16Indices ? 2u : 4u;
+    const uint32_t indexType =
+        static_cast<uint32_t>(use16Indices ? IndexType::Uint16 : IndexType::Uint32);
+    // The range is bound with the entry's bucket, so the source must be in the bucket that this mesh gets.
+    const bool sharesIndices = indexSource && indexSource->bucketKey == flags &&
+                               indexSource->indexType == indexType && indexSource->lodCount == lodCount &&
+                               IsFlushResident(*indexSource);
 
     // Staging for the streams built below. UpdateBuffer copies each one before it returns.
     Memory::ScratchScope scratch;
@@ -1553,7 +1924,12 @@ MeshGPUEntry MeshGPURegistry::UploadMesh(const Mesh& mesh)
 
     const void* ibSrc;
     size_t      ibBytes;
-    if (use16Indices)
+    if (sharesIndices)
+    {
+        ibSrc   = nullptr; // the indices are on the GPU already
+        ibBytes = 0;
+    }
+    else if (use16Indices)
     {
         // Pad to an even index count so the upload size is a multiple of 4 (see
         // kIndexUploadAlignmentBytes). The pad index is outside every LOD's count
@@ -1586,28 +1962,38 @@ MeshGPUEntry MeshGPURegistry::UploadMesh(const Mesh& mesh)
     // --- Optional streams the upload copies from the mesh as they are ---
     const size_t cBytes = HasFlag(flags, VertexAttributeFlags::HasColor)
                               ? static_cast<size_t>(vertCount) * 4u * sizeof(float) : 0;
-    const size_t uv1Bytes = HasFlag(flags, VertexAttributeFlags::HasUV1)
-                              ? mesh.TexCoords1.size() * sizeof(float) : 0;
-    const size_t jBytes = HasFlag(flags, VertexAttributeFlags::HasJoints)
-                              ? mesh.Joints0.size() * sizeof(uint16_t) : 0;
-    const size_t wBytes = HasFlag(flags, VertexAttributeFlags::HasWeights)
-                              ? mesh.Weights0.size() * sizeof(float)    : 0;
-    const size_t j1Bytes = HasFlag(flags, VertexAttributeFlags::HasJoints1)
-                              ? mesh.Joints1.size() * sizeof(uint16_t) : 0;
-    const size_t w1Bytes = HasFlag(flags, VertexAttributeFlags::HasWeights1)
-                              ? mesh.Weights1.size() * sizeof(float)    : 0;
-    std::array<size_t, 6> extraUvBytes{};
-    for (size_t i = 0; i < extraUvBytes.size(); ++i)
+    // Each stream holds LOD0's values, then each own-vertex level's, as the core stream does.
+    const std::span<const MeshLevelStreams* const> ownLevels(levelStreams.data(), levelStreamCount);
+    const std::span<const float> uv1 = HasFlag(flags, VertexAttributeFlags::HasUV1)
+        ? ChainStream(mesh.TexCoords1, ownLevels, LevelTexCoords1, 0u, scratch) : std::span<const float>();
+    const std::span<const uint16> joints0 = HasFlag(flags, VertexAttributeFlags::HasJoints)
+        ? ChainStream(mesh.Joints0, ownLevels, LevelJoints0, 0u, scratch) : std::span<const uint16>();
+    const std::span<const float> weights0 = HasFlag(flags, VertexAttributeFlags::HasWeights)
+        ? ChainStream(mesh.Weights0, ownLevels, LevelWeights0, 0u, scratch) : std::span<const float>();
+    const std::span<const uint16> joints1 = HasFlag(flags, VertexAttributeFlags::HasJoints1)
+        ? ChainStream(mesh.Joints1, ownLevels, LevelJoints1, 0u, scratch) : std::span<const uint16>();
+    const std::span<const float> weights1 = HasFlag(flags, VertexAttributeFlags::HasWeights1)
+        ? ChainStream(mesh.Weights1, ownLevels, LevelWeights1, 0u, scratch) : std::span<const float>();
+    std::array<std::span<const float>, 6> extraUv{};
+    for (size_t i = 0; i < extraUv.size(); ++i)
     {
         if (HasFlag(flags, kExtraUvFlags[i]) && i < mesh.ExtraTexCoords.size())
-            extraUvBytes[i] = mesh.ExtraTexCoords[i].size() * sizeof(float);
+            extraUv[i] = ChainStream(mesh.ExtraTexCoords[i], ownLevels, LevelExtraTexCoords, i, scratch);
     }
+    const size_t uv1Bytes = uv1.size_bytes();
+    const size_t jBytes = joints0.size_bytes();
+    const size_t wBytes = weights0.size_bytes();
+    const size_t j1Bytes = joints1.size_bytes();
+    const size_t w1Bytes = weights1.size_bytes();
+    std::array<size_t, 6> extraUvBytes{};
+    for (size_t i = 0; i < extraUvBytes.size(); ++i)
+        extraUvBytes[i] = extraUv[i].size_bytes();
 
     // --- Allocate bucket ranges (append sibling pools on overflow) ---
     MeshGPUBucket& bucket = GetOrCreateBucket(flags);
 
     auto allocateStream = [&](std::vector<MeshGPUStreamPool>& pools,
-                              uint64_t initialCapacity,
+                              MeshPoolSizes sizes,
                               uint32_t stride,
                               size_t srcBytes,
                               const char* debugName,
@@ -1630,8 +2016,8 @@ MeshGPUEntry MeshGPURegistry::UploadMesh(const Mesh& mesh)
             }
         }
 
-        const uint64_t capacity = NextPoolCapacity(pools, initialCapacity, srcBytes, stride);
-        if (!CreateBucketStreamPool(pools, capacity, stride, debugName))
+        const uint64_t capacity = NextPoolCapacity(pools, sizes, srcBytes, stride);
+        if (!CreateBucketStreamPool(pools, capacity, stride, debugName, /*storageReadable=*/false))
         {
             Logger::Log::Warning(
                 "MeshGPURegistry: failed to create sibling pool '{}' (capacity={} bytes) for mesh flags={:x}.",
@@ -1690,10 +2076,10 @@ MeshGPUEntry MeshGPURegistry::UploadMesh(const Mesh& mesh)
     struct VertexStreamRequest
     {
         std::vector<MeshGPUStreamPool>* pools = nullptr;
-        uint64_t initialCapacity = 0;
         uint32_t stride = 1;
         size_t bytes = 0;
         const char* debugName = nullptr;
+        bool storageReadable = false;
         Memory::RangeAllocator::Allocation* alloc = nullptr;
         uint32_t* poolIndex = nullptr;
     };
@@ -1701,10 +2087,10 @@ MeshGPUEntry MeshGPURegistry::UploadMesh(const Mesh& mesh)
     std::array<VertexStreamRequest, kMaxVertexStreams> vertexStreamSlots{};
     size_t vertexStreamCount = 0;
     auto addVertexStream = [&](std::vector<MeshGPUStreamPool>& pools,
-                               uint64_t initialCapacity,
                                uint32_t stride,
                                size_t bytes,
                                const char* debugName,
+                               bool storageReadable,
                                Memory::RangeAllocator::Allocation& alloc,
                                uint32_t& poolIndex)
     {
@@ -1712,36 +2098,36 @@ MeshGPUEntry MeshGPURegistry::UploadMesh(const Mesh& mesh)
             return;
         assert(vertexStreamCount < kMaxVertexStreams && "kMaxVertexStreams must count every vertex stream an upload can write");
         vertexStreamSlots[vertexStreamCount++] = VertexStreamRequest{
-            &pools, initialCapacity, stride, bytes, debugName, &alloc, &poolIndex};
+            &pools, stride, bytes, debugName, storageReadable, &alloc, &poolIndex};
     };
 
-    addVertexStream(bucket.corePools, kBucketCoreInitialBytes, coreStride,
-                    coreBytes, "MeshGPU.Bucket.CoreVB",
+    addVertexStream(bucket.corePools, coreStride,
+                    coreBytes, "MeshGPU.Bucket.CoreVB", /*storageReadable=*/true,
                     coreSub, corePoolIndex);
-    addVertexStream(bucket.tangentPools, kBucketOtherInitialBytes, 16u,
-                    tBytes, "MeshGPU.Bucket.TangentVB",
+    addVertexStream(bucket.tangentPools, 16u,
+                    tBytes, "MeshGPU.Bucket.TangentVB", /*storageReadable=*/false,
                     tangentSub, tangentPoolIndex);
-    addVertexStream(bucket.colorPools, kBucketOtherInitialBytes, 16u,
-                    cBytes, "MeshGPU.Bucket.ColorVB",
+    addVertexStream(bucket.colorPools, 16u,
+                    cBytes, "MeshGPU.Bucket.ColorVB", /*storageReadable=*/false,
                     colorSub, colorPoolIndex);
-    addVertexStream(bucket.uv1Pools, kBucketOtherInitialBytes, 8u,
-                    uv1Bytes, "MeshGPU.Bucket.UV1VB",
+    addVertexStream(bucket.uv1Pools, 8u,
+                    uv1Bytes, "MeshGPU.Bucket.UV1VB", /*storageReadable=*/false,
                     uv1Sub, uv1PoolIndex);
-    addVertexStream(bucket.jointsPools, kBucketOtherInitialBytes, 8u,
-                    jBytes, "MeshGPU.Bucket.JointsVB",
+    addVertexStream(bucket.jointsPools, 8u,
+                    jBytes, "MeshGPU.Bucket.JointsVB", /*storageReadable=*/true,
                     jointsSub, jointsPoolIndex);
-    addVertexStream(bucket.weightsPools, kBucketOtherInitialBytes, 16u,
-                    wBytes, "MeshGPU.Bucket.WeightsVB",
+    addVertexStream(bucket.weightsPools, 16u,
+                    wBytes, "MeshGPU.Bucket.WeightsVB", /*storageReadable=*/true,
                     weightsSub, weightsPoolIndex);
-    addVertexStream(bucket.joints1Pools, kBucketOtherInitialBytes, 8u,
-                    j1Bytes, "MeshGPU.Bucket.Joints1VB",
+    addVertexStream(bucket.joints1Pools, 8u,
+                    j1Bytes, "MeshGPU.Bucket.Joints1VB", /*storageReadable=*/true,
                     joints1Sub, joints1PoolIndex);
-    addVertexStream(bucket.weights1Pools, kBucketOtherInitialBytes, 16u,
-                    w1Bytes, "MeshGPU.Bucket.Weights1VB",
+    addVertexStream(bucket.weights1Pools, 16u,
+                    w1Bytes, "MeshGPU.Bucket.Weights1VB", /*storageReadable=*/true,
                     weights1Sub, weights1PoolIndex);
     for (size_t i = 0; i < extraUvBytes.size(); ++i)
-        addVertexStream(bucket.extraUvPools[i], kBucketOtherInitialBytes, 8u,
-                        extraUvBytes[i], kExtraUvDebugNames[i],
+        addVertexStream(bucket.extraUvPools[i], 8u,
+                        extraUvBytes[i], kExtraUvDebugNames[i], /*storageReadable=*/false,
                         extraUvSub[i], extraUvPoolIndex[i]);
     const std::span<VertexStreamRequest> vertexStreams(vertexStreamSlots.data(), vertexStreamCount);
 
@@ -1803,6 +2189,17 @@ MeshGPUEntry MeshGPURegistry::UploadMesh(const Mesh& mesh)
     if (!vertexAllocated)
     {
         const uint32_t newGroupIndex = static_cast<uint32_t>(bucket.corePools.size());
+        // Halve the first group for wide layouts only if two meshes the size of this upload still fit.
+        uint64_t firstVertices = kVertexPoolSizes.First;
+        if (newGroupIndex == 0 && vertCount <= kVertexPoolSizes.First / 4u)
+        {
+            uint32_t bytesPerVertex = 0;
+            for (const auto& stream : vertexStreams)
+                bytesPerVertex += stream.stride;
+            if (bytesPerVertex >= kWideVertexBytes)
+                firstVertices /= 2u;
+        }
+
         bool createdGroup = true;
         // The streams whose pool this group created: the first createdStreamCount of vertexStreams.
         size_t createdStreamCount = 0;
@@ -1818,11 +2215,10 @@ MeshGPUEntry MeshGPURegistry::UploadMesh(const Mesh& mesh)
                 break;
             }
 
-            const uint64_t capacity = NextPoolCapacity(*stream.pools,
-                                                       stream.initialCapacity,
-                                                       stream.bytes,
-                                                       stream.stride);
-            if (!CreateBucketStreamPool(*stream.pools, capacity, stream.stride, stream.debugName))
+            const MeshPoolSizes sizes{firstVertices * stream.stride, kVertexPoolSizes.Largest * stream.stride};
+            const uint64_t capacity = NextPoolCapacity(*stream.pools, sizes, stream.bytes, stream.stride);
+            if (!CreateBucketStreamPool(*stream.pools, capacity, stream.stride, stream.debugName,
+                                        stream.storageReadable))
             {
                 Logger::Log::Warning(
                     "MeshGPURegistry: failed to create vertex sibling pool '{}' (capacity={} bytes) for mesh flags={:x}.",
@@ -1857,7 +2253,7 @@ MeshGPUEntry MeshGPURegistry::UploadMesh(const Mesh& mesh)
     // stride: firstIndex still divides by indexStride below, and 4 is a multiple
     // of both stride widths, so the derived firstIndex is unchanged in value.
     const uint32_t indexPoolAlignment = std::max(indexStride, kIndexUploadAlignmentBytes);
-    allocated = allocated && allocateStream(indexPools, kBucketIndexInitialBytes, indexPoolAlignment,
+    allocated = allocated && allocateStream(indexPools, kIndexPoolSizes, indexPoolAlignment,
                                             ibBytes, use16Indices ? "MeshGPU.Bucket.IB16" : "MeshGPU.Bucket.IB32",
                                             indexSub, indexPoolIndex);
 
@@ -1904,6 +2300,12 @@ MeshGPUEntry MeshGPURegistry::UploadMesh(const Mesh& mesh)
     entry.uploadSeq = uploadSeq;
 
     // --- Commit ---
+    if (sharesIndices)
+    {
+        indexSub = indexSource->indexSubAlloc;
+        indexPoolIndex = indexSource->indexPoolIndex;
+        ShareIndexRange(*indexSource);
+    }
     entry.bucketKey = flags;
     entry.corePoolIndex = corePoolIndex;
     entry.indexPoolIndex = indexPoolIndex;
@@ -1934,14 +2336,13 @@ MeshGPUEntry MeshGPURegistry::UploadMesh(const Mesh& mesh)
     updateStream(indexPools, indexPoolIndex, indexSub, ibBytes, ibSrc);
     updateStream(bucket.tangentPools, tangentPoolIndex, tangentSub, tBytes, tangents.data());
     updateStream(bucket.colorPools, colorPoolIndex, colorSub, cBytes, colours);
-    updateStream(bucket.uv1Pools, uv1PoolIndex, uv1Sub, uv1Bytes, mesh.TexCoords1.data());
-    updateStream(bucket.jointsPools, jointsPoolIndex, jointsSub, jBytes, mesh.Joints0.data());
-    updateStream(bucket.weightsPools, weightsPoolIndex, weightsSub, wBytes, mesh.Weights0.data());
-    updateStream(bucket.joints1Pools, joints1PoolIndex, joints1Sub, j1Bytes, mesh.Joints1.data());
-    updateStream(bucket.weights1Pools, weights1PoolIndex, weights1Sub, w1Bytes, mesh.Weights1.data());
+    updateStream(bucket.uv1Pools, uv1PoolIndex, uv1Sub, uv1Bytes, uv1.data());
+    updateStream(bucket.jointsPools, jointsPoolIndex, jointsSub, jBytes, joints0.data());
+    updateStream(bucket.weightsPools, weightsPoolIndex, weightsSub, wBytes, weights0.data());
+    updateStream(bucket.joints1Pools, joints1PoolIndex, joints1Sub, j1Bytes, joints1.data());
+    updateStream(bucket.weights1Pools, weights1PoolIndex, weights1Sub, w1Bytes, weights1.data());
     for (size_t i = 0; i < extraUvBytes.size(); ++i)
-        updateStream(bucket.extraUvPools[i], extraUvPoolIndex[i], extraUvSub[i],
-                     extraUvBytes[i], i < mesh.ExtraTexCoords.size() ? mesh.ExtraTexCoords[i].data() : nullptr);
+        updateStream(bucket.extraUvPools[i], extraUvPoolIndex[i], extraUvSub[i], extraUvBytes[i], extraUv[i].data());
 
     entry.coreSubAlloc    = coreSub;
     entry.indexSubAlloc   = indexSub;
@@ -1957,56 +2358,20 @@ MeshGPUEntry MeshGPURegistry::UploadMesh(const Mesh& mesh)
     entry.vertexOffset = static_cast<uint32_t>(coreSub.Offset / coreStride);
     entry.firstIndex   = static_cast<uint32_t>(indexSub.Offset / indexStride);
 
-    entry.indexType  = use16Indices ? static_cast<uint32_t>(IndexType::Uint16)
-                                    : static_cast<uint32_t>(IndexType::Uint32);
+    entry.indexType  = indexType;
     entry.indexCount = lodCounts[0];
 
-    // Record per-LOD ranges relative to the index allocation base, plus the
-    // achieved-error carrier (absolute-LOD indexed; LOD0 has no error). ExtraLOD
-    // error/sloppy arrays are parallel to ExtraLODs (LOD1..N), so LOD k>=1 reads
-    // slot k-1.
-    entry.lodCount = lodCount;
-    // Threshold provenance is the EXPLICIT authored flag, never the presence of
-    // vertex blocks: generated attribute-honest shells own vertices too but must
-    // take the sloppy-capped derived table, not the authored default table.
-    entry.lodAuthored = authoredChain && lodCount > 1;
+    // Record per-LOD ranges relative to the index allocation base.
     for (uint32_t k = 0; k < lodCount; ++k)
     {
         entry.lodFirstIndex[k] = entry.firstIndex + lodLocalOffset[k];
-        entry.lodIndexCount[k] = lodCounts[k];
         // Invariant (amendment #4): a level with no indices has no vertex block,
         // so its relative vertex offset must be 0 — the scatter's lodIndexCount==0
         // fallback then composes a correct LOD0 vertexOffset. Enforced here rather
         // than only asserted so it holds in every build config.
         entry.lodVertexOffset[k] = (lodCounts[k] != 0u) ? lodVertexOffset[k] : 0u;
-        if (k >= 1u && (k - 1u) < mesh.ExtraLODErrors.size())
-        {
-            entry.lodError[k]  = mesh.ExtraLODErrors[k - 1u];
-            entry.lodSloppy[k] = (k - 1u) < mesh.ExtraLODSloppy.size()
-                                     ? mesh.ExtraLODSloppy[k - 1u] : 0u;
-        }
     }
-
-    // Authored switch coverages seed the direct-coverage threshold path. Copied
-    // only for an honored authored chain: a chain dropped to LOD0-only over
-    // optional streams keeps lodCount==1, so this stays 0 and never seeds
-    // thresholds for a LOD the GPU did not upload (C2 precondition above).
-    // ExtraLODCoverage is parallel to ExtraLODs (leaving-LOD-k), matching
-    // entry.lodCoverage; the coarsest present slot has no coverage.
-    if (authoredChain && lodCount > 1 && !mesh.ExtraLODCoverage.empty())
-    {
-        const uint32_t covCount = std::min<uint32_t>(
-            {static_cast<uint32_t>(mesh.ExtraLODCoverage.size()),
-             lodCount > 0u ? lodCount - 1u : 0u, MeshGPUEntry::kMaxEntryLODs});
-        for (uint32_t k = 0; k < covCount; ++k)
-            entry.lodCoverage[k] = mesh.ExtraLODCoverage[k];
-        entry.lodCoverageCount = covCount;
-    }
-
-    entry.bounds = geometry.Bounds;
-    entry.lodReferenceRadius = geometry.ReferenceBounds.Radius();
-    const auto& referenceExtent = geometry.ReferenceBounds.halfExtents;
-    entry.lodReferenceMaxExtent = 2.0f * std::max({referenceExtent.x, referenceExtent.y, referenceExtent.z});
+    WriteLevelSelection(entry, mesh, geometry);
 
     // Every write this upload owns has been ISSUED — which is residency for
     // host-visible pools, where the stream write IS the copy. Closing the
@@ -2045,19 +2410,22 @@ MeshGPUBucket& MeshGPURegistry::GetOrCreateBucket(MeshGPUBucketKey key)
 bool MeshGPURegistry::CreateBucketStreamPool(std::vector<MeshGPUStreamPool>& pools,
                                              uint64_t capacityBytes,
                                              uint64_t alignmentBytes,
-                                             const char* debugName) const
+                                             const char* debugName,
+                                             bool storageReadable) const
 {
     if (!m_Device || capacityBytes == 0)
         return false;
 
     BufferDesc desc{};
     desc.size        = capacityBytes;
-    // Stream classification by debug-name prefix: VBs vs IB pools differ
-    // only by usage flag. Cheap and avoids threading an extra parameter
-    // through every call site.
+    // Index pools carry "IB" in their debug name; every other pool is a vertex pool.
     const bool isIndex = (debugName && std::strstr(debugName, "IB") != nullptr);
     desc.usage       = static_cast<uint32_t>(isIndex ? BufferUsage::Index
                                                      : BufferUsage::Vertex);
+    // Compute skinning (DDGI.SkinPositions) binds CoreVB and the joint/weight
+    // pools as storage buffers on both the hardware and software lanes.
+    if (storageReadable)
+        desc.usage |= static_cast<uint32_t>(BufferUsage::Storage);
     // When ray query is available, pool VB/IB double as BLAS geometry input,
     // read in place via device address (position leads the binding-0
     // interleaved stream, so triangles read at suballocation offset + full
@@ -2131,6 +2499,28 @@ void MeshGPURegistry::LogPoolMemoryResidency(BufferHandle buffer, const char* de
         m_FirstPoolMemoryResidency = residency;
 }
 
+MeshGPURegistry::IndexRangeKey MeshGPURegistry::IndexRangeOf(const MeshGPUEntry& entry)
+{
+    return {entry.bucketKey, entry.indexType, entry.indexPoolIndex, entry.indexSubAlloc.Offset};
+}
+
+void MeshGPURegistry::ShareIndexRange(const MeshGPUEntry& source)
+{
+    uint32_t& entryCount = m_SharedIndexRanges.GetOrInsert(IndexRangeOf(source));
+    entryCount = std::max(entryCount, 1u) + 1u; // the first share also counts the source
+}
+
+bool MeshGPURegistry::LeaveSharedIndexRange(const MeshGPUEntry& entry)
+{
+    const IndexRangeKey range = IndexRangeOf(entry);
+    uint32_t* entryCount = m_SharedIndexRanges.Find(range);
+    if (!entryCount)
+        return false;
+    if (--*entryCount == 1u)
+        m_SharedIndexRanges.Erase(range);
+    return true;
+}
+
 void MeshGPURegistry::ReleaseEntryToBucket(MeshGPUEntry& entry)
 {
     // FIRST statement, above the bucket lookup, because that lookup returns
@@ -2175,7 +2565,11 @@ void MeshGPURegistry::ReleaseEntryToBucket(MeshGPUEntry& entry)
     freeDeferred(bucket.weights1Pools, entry.weights1PoolIndex, entry.weights1SubAlloc);
     for (size_t i = 0; i < entry.extraUvSubAlloc.size(); ++i)
         freeDeferred(bucket.extraUvPools[i], entry.extraUvPoolIndex[i], entry.extraUvSubAlloc[i]);
-    if (entry.indexSubAlloc.IsValid())
+    if (entry.indexSubAlloc.IsValid() && LeaveSharedIndexRange(entry))
+    {
+        entry.indexSubAlloc = {};
+    }
+    else if (entry.indexSubAlloc.IsValid())
     {
         const bool use16 = (entry.indexType == static_cast<uint32_t>(IndexType::Uint16));
         freeDeferred(use16 ? bucket.ib16Pools : bucket.ib32Pools,

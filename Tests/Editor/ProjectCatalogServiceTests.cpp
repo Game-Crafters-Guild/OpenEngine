@@ -8,6 +8,7 @@
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Projects/ProjectCatalogService.h"
 #include "ScopedEditorUserDataRoot.h"
+#include "Types/PathUtils.h"
 #include "../TestTempDir.h"
 
 #include <chrono>
@@ -150,6 +151,47 @@ TEST(ProjectCatalogService, ACachedThumbnailIsNamedByTheFnv1a64OfItsUrl)
     ASSERT_EQ(snapshot.Catalog.Entries.size(), 1u);
     EXPECT_TRUE(snapshot.Catalog.Entries[0].ThumbnailRef.ends_with("/thumbnails/cached-project-c0f02665da59a8e7.png"))
         << "thumbnail reference: '" << snapshot.Catalog.Entries[0].ThumbnailRef << "'";
+}
+
+// A local thumbnail reference is UTF-8 text from the manifest: one in a folder whose name holds a Greek and a Hebrew
+// letter, which no single-byte code page holds together, is found and kept. The source is missing, so the fetch
+// reads the cached manifest and resolves the reference against the source's folder.
+TEST(ProjectCatalogService, ALocalThumbnailInAFolderWithLettersOfTwoScriptsIsKept)
+{
+    constexpr const char* kThumbnail = "\xCE\xA9\xD7\x90/art.png";
+    const ScopedTempDir sourceFolder(MakeUniqueTempDirectory("ge_catalog_source"));
+    {
+        const fs::path image = sourceFolder.Path() / GameEngine::PathFromUtf8(kThumbnail);
+        fs::create_directories(image.parent_path());
+        std::ofstream out(image, std::ios::binary);
+        out << "png";
+    }
+    ScopedUserDataRoot userData(sourceFolder.Path() / "missing.json");
+    const fs::path cacheRoot = userData.Root() / "user" / "CommunityCache";
+    fs::create_directories(cacheRoot);
+    {
+        std::ofstream out(cacheRoot / "manifest.json", std::ios::binary);
+        out << "{\"schemaVersion\": 1, \"name\": \"Test\", \"projects\": [{\"id\": \"local-art\", "
+               "\"name\": \"Local Art\", \"thumbnail\": \""
+            << kThumbnail << "\"}]}";
+    }
+
+    JobSystem::WorkStealingThreadPool pool(1);
+    ProjectCatalogService service(pool);
+    service.RequestCommunityFetch();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    CommunityCatalogSnapshot snapshot;
+    bool ready = false;
+    while (!ready && std::chrono::steady_clock::now() < deadline)
+    {
+        ready = service.PollCommunity(snapshot) && snapshot.State == CommunityCatalogState::Ready;
+        if (!ready)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(ready) << "the fetch did not fall back to the cached manifest";
+    ASSERT_EQ(snapshot.Catalog.Entries.size(), 1u);
+    EXPECT_EQ(snapshot.Catalog.Entries[0].ThumbnailRef,
+              GameEngine::PathToUtf8(sourceFolder.Path()) + "/" + kThumbnail);
 }
 
 // The fetch is requested and queued behind the pool's only blocking thread, which a job of

@@ -15,7 +15,7 @@
 //   * snapshot ordering is (Priority, Path), and a row keeps its separator,
 //   * module-stamped registrations pin the module (C12 unload refusal),
 //   * folder context-menu items dispatch with their folder, in a range of
-//     their own.
+//     their own, and asset menu items with their files, in another.
 //
 // Links EditorSDK.dll — the same registry Editor.exe and module DLLs share.
 // The registry is process-wide: every test uses its own paths.
@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -182,12 +183,17 @@ TEST(EditorMenuRegistry, ModuleStampedItemsPinTheModule)
 
     ecs::SetActiveRegistrationModule("sdkTest.menu.module", 7);
     const auto registration = registry.RegisterMenuItem({"Tools/SdkTest Pin", 0, [] {}});
+    registry.RegisterAssetMenuItem({"SdkTest Pin File", 0, {},
+                                    [](std::span<const std::filesystem::path>) { return true; },
+                                    [](std::span<const std::filesystem::path>, ed::UndoRedoService*)
+                                    { return ed::EditorMenuItemOutcome::NoFile(); }});
     ecs::ClearActiveRegistrationModule();
 
     std::vector<std::string> pins;
     registry.AppendModulePins("sdkTest.menu.module", pins);
-    ASSERT_EQ(pins.size(), 1u);
+    ASSERT_EQ(pins.size(), 2u);
     EXPECT_NE(pins[0].find("Tools/SdkTest Pin"), std::string::npos);
+    EXPECT_NE(pins[1].find("asset menu item 'SdkTest Pin File'"), std::string::npos) << pins[1];
 
     pins.clear();
     registry.AppendModulePins("sdkTest.menu.otherModule", pins);
@@ -256,7 +262,7 @@ TEST(EditorMenuRegistry, FolderMenuItemsDispatchTheFolderAndKeepTheirId)
     const auto received = std::make_shared<std::filesystem::path>();
     registry.RegisterDirectoryMenuItem({"SdkTest Folder Item", 0, {}, [received](const std::filesystem::path& folder) {
                                             *received = folder;
-                                            return ed::EditorDirectoryItemOutcome::NoFile();
+                                            return ed::EditorMenuItemOutcome::NoFile();
                                         }});
     const auto findItem = [&] {
         const auto items = registry.DirectoryMenuSnapshot();
@@ -283,7 +289,7 @@ TEST(EditorMenuRegistry, FolderMenuItemsDispatchTheFolderAndKeepTheirId)
     const auto replaced = std::make_shared<bool>(false);
     registry.RegisterDirectoryMenuItem({"SdkTest Folder Item", 0, {}, [replaced](const std::filesystem::path&) {
                                             *replaced = true;
-                                            return ed::EditorDirectoryItemOutcome::NoFile();
+                                            return ed::EditorMenuItemOutcome::NoFile();
                                         }});
     EXPECT_EQ(findItem(), id);
     EXPECT_TRUE(registry.TryInvokeDirectoryItem(id, "Assets", countReveal, countFailure));
@@ -301,7 +307,7 @@ TEST(EditorMenuRegistry, FolderMenuItemThatCreatesAFileAsksTheRevealForIt)
 {
     auto& registry = ed::EditorMenuRegistry::Get();
     registry.RegisterDirectoryMenuItem({"SdkTest Folder Create", 0, {}, [](const std::filesystem::path& folder) {
-                                            return ed::EditorDirectoryItemOutcome::Created(folder / "NewThing.asset");
+                                            return ed::EditorMenuItemOutcome::Created(folder / "NewThing.asset");
                                         }});
     const auto items = registry.DirectoryMenuSnapshot();
     const auto it = std::find_if(items.begin(), items.end(), [](const ed::EditorDirectoryMenuItemSnapshot& item) {
@@ -324,10 +330,10 @@ TEST(EditorMenuRegistry, FolderMenuItemThatWroteNoFileReportsTheFailedCreate)
 {
     auto& registry = ed::EditorMenuRegistry::Get();
     registry.RegisterDirectoryMenuItem({"SdkTest/Create Fails", 0, {}, [](const std::filesystem::path&) {
-                                            return ed::EditorDirectoryItemOutcome::CreateFailed();
+                                            return ed::EditorMenuItemOutcome::CreateFailed();
                                         }});
     registry.RegisterDirectoryMenuItem({"SdkTest/Create Writes Nothing", 0, {}, [](const std::filesystem::path&) {
-                                            return ed::EditorDirectoryItemOutcome::Created({});
+                                            return ed::EditorMenuItemOutcome::Created({});
                                         }});
     const auto items = registry.DirectoryMenuSnapshot();
     for (const char* path : {"SdkTest/Create Fails", "SdkTest/Create Writes Nothing"})
@@ -349,4 +355,61 @@ TEST(EditorMenuRegistry, FolderMenuItemThatWroteNoFileReportsTheFailedCreate)
         EXPECT_EQ(failures[0].first, path);
         EXPECT_EQ(failures[0].second, std::filesystem::path("Assets/Props"));
     }
+}
+
+// An asset menu item shows only for the selections its AppliesTo accepts, runs on those files with the undo service of
+// the panel, reports a created file to the reveal and a failed create with the folder of the first file, and takes ids
+// no folder item, toolbar item or fixed-id command can.
+TEST(EditorMenuRegistry, AssetMenuItemsShowForTheFilesTheyApplyToAndRunOnThem)
+{
+    auto& registry = ed::EditorMenuRegistry::Get();
+    const auto received = std::make_shared<std::vector<std::filesystem::path>>();
+    const auto undoReceived = std::make_shared<ed::UndoRedoService*>(nullptr);
+    // A stand-in the registry only forwards; nothing dereferences it.
+    int undoMarker = 0;
+    auto* const undo = reinterpret_cast<ed::UndoRedoService*>(&undoMarker);
+    registry.RegisterAssetMenuItem(
+        {"SdkTest File Pair", 0, {}, [](std::span<const std::filesystem::path> files) { return files.size() == 2; },
+         [received, undoReceived](std::span<const std::filesystem::path> files, ed::UndoRedoService* undo) {
+             received->assign(files.begin(), files.end());
+             *undoReceived = undo;
+             return files.front().stem() == "Fails" ? ed::EditorMenuItemOutcome::CreateFailed()
+                                                    : ed::EditorMenuItemOutcome::Created("Assets/Props/Pair.asset");
+         }});
+    const std::vector<std::filesystem::path> one = {"Assets/Props/A.png"};
+    const std::vector<std::filesystem::path> two = {"Assets/Props/A.png", "Assets/Props/B.png"};
+    const auto findItem = [&registry](std::span<const std::filesystem::path> files) {
+        const auto items = registry.AssetMenuSnapshot(files);
+        const auto it = std::find_if(items.begin(), items.end(), [](const ed::EditorAssetMenuItemSnapshot& item) {
+            return item.Path == "SdkTest File Pair";
+        });
+        return it == items.end() ? 0u : it->CommandId;
+    };
+    EXPECT_EQ(findItem(one), 0u) << "the item does not apply to one file";
+    const uint32_t id = findItem(two);
+    ASSERT_NE(id, 0u);
+    for (const auto& folderItem : registry.DirectoryMenuSnapshot())
+        EXPECT_NE(folderItem.CommandId, id);
+
+    std::vector<std::filesystem::path> revealed;
+    std::vector<std::filesystem::path> failedIn;
+    const auto reveal = [&revealed](const std::filesystem::path& created) { revealed.push_back(created); };
+    const auto fail = [&failedIn](std::string_view, const std::filesystem::path& folder) { failedIn.push_back(folder); };
+    EXPECT_TRUE(registry.TryInvokeAssetItem(id, two, undo, reveal, fail));
+    EXPECT_EQ(*received, two);
+    EXPECT_EQ(*undoReceived, undo);
+    ASSERT_EQ(revealed.size(), 1u);
+    EXPECT_EQ(revealed[0], std::filesystem::path("Assets/Props/Pair.asset"));
+    EXPECT_TRUE(failedIn.empty());
+
+    const std::vector<std::filesystem::path> failing = {"Assets/Props/Fails.png", "Assets/Props/B.png"};
+    EXPECT_TRUE(registry.TryInvokeAssetItem(id, failing, undo, reveal, fail));
+    ASSERT_EQ(failedIn.size(), 1u);
+    EXPECT_EQ(failedIn[0], std::filesystem::path("Assets/Props"));
+    EXPECT_EQ(revealed.size(), 1u);
+    EXPECT_FALSE(registry.TryInvokeDirectoryItem(id, "Assets/Props", {}, {}));
+
+    registry.RegisterCommand({id, [](std::string*) { return true; }});
+    EXPECT_EQ(registry.InvokeCommand(id, nullptr), ed::EditorCommandResult::NotFound)
+        << "a fixed-id command may not take an asset menu item's id";
 }

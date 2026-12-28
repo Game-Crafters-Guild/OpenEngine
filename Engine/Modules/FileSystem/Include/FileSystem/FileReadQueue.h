@@ -1,5 +1,6 @@
 #pragma once
 
+#include "FileSystem/Content/ContentSources.h"
 #include "FileSystem/FileFacts.h"
 #include "Types/ByteBuffer.h"
 #include "Types/Types.h"
@@ -26,7 +27,7 @@ namespace GameEngine::FileSystem
 /// When a read tries its file again.
 enum class ReadRetry : uint8
 {
-    None,       ///< one try
+    None,       ///< one try; a try opens the file once more when the system refuses to read it (SharedFileRead.h)
     SaveWindow, ///< for a file that a save can replace during the read: a try that does not complete is tried
                 ///< again, at most 5 tries 10 ms apart; a complete try that gets no byte (an empty file) gets one
                 ///< more try after 10 ms, then the read fails
@@ -42,6 +43,8 @@ enum class ReadWant : uint8
 
 /// One read: `Bytes` bytes of the file at `*Path`, from byte `Offset`, or, when `Bytes` is kToEnd, every byte
 /// from `Offset` to the end of the file, with the size the file has when the read opens it. The caller owns the path.
+/// The path can hold another file than at the caller's last read: a caller that took `Offset` out of the file compares
+/// the facts.
 struct FileRead
 {
     static constexpr uint64 kToEnd = ~uint64{0};
@@ -54,6 +57,10 @@ struct FileRead
     /// When set, the read first reads the file's facts (ReadFileFacts); equal facts end it Unchanged and the
     /// file is not opened for reading.
     std::optional<FileFacts> SkipIfFactsEqual;
+    /// The file as an archive of the mounted content holds it, found by the caller, or null: the read then looks up
+    /// `*Path`. The caller keeps it in place as it keeps the path; its Archive keeps the archive open across a
+    /// MountContent. A Complete read of it gives no Facts, so it makes no text.
+    const ContentSources::PackedFile* Packed = nullptr;
 };
 
 /// How one read of a batch ended.
@@ -77,7 +84,8 @@ struct FileReadResult
     /// The hash of the range when Complete and the read wants Fnv1a64.
     std::optional<uint64> Digest;
     /// The facts of the file the read held, read after its last byte: a file that grew during the read has a
-    /// larger Size than the range. Set when Complete, and when Unchanged (the facts it compared).
+    /// larger Size than the range. Set when Complete (not for a FileRead::Packed read), and when Unchanged (the facts
+    /// it compared).
     FileFacts Facts;
     std::string Error;
 };
@@ -104,12 +112,18 @@ class FileReadQueue
     void Submit(std::span<const FileRead> reads, std::span<FileReadResult> results, ::JobSystem::JobPriority priority,
                 std::shared_ptr<const std::atomic<bool>> cancel, std::function<void()> continuation);
 
+    /// Runs the batch `reads` on the calling thread and writes the outcome of reads[i] to results[i] (the same
+    /// size), beside the two batches that the queue reads at once: for a thread that must have the bytes before it
+    /// can go on. The queue's destructor, the job system's shutdown and a set `cancel` (may be null) act as in Submit.
+    void ReadOnThisThread(std::span<const FileRead> reads, std::span<FileReadResult> results,
+                          const std::atomic<bool>* cancel);
+
     /// Test hook: run `hook` on the read job just before each try of each read of a batch. Set it before
     /// the first Submit. Pass an empty function to clear it.
     void SetBeforeReadHookForTests(std::function<void(const FileRead&)> hook);
 
-    /// Test hook: run `hook` on the read job in each try that opens its file, after the try takes the size
-    /// and before it reads the first byte. Set it before the first Submit. Pass an empty function to clear it.
+    /// Test hook: run `hook` on the read job at each open of a file, after the read takes its size and before it
+    /// reads the first byte. Set it before the first Submit. Pass an empty function to clear it.
     void SetAfterOpenHookForTests(std::function<void(const FileRead&)> hook);
 
     /// Test hook: run `hook` on the read job after each try of each read of a batch, with the try's result

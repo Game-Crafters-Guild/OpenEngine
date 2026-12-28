@@ -7,10 +7,15 @@
 #include "Assets/RuntimeAssetMetadata.h"
 #include "Engine/Rendering/MeshLODThresholds.h"
 #include "FarRepresentationCacheDetail.h"
+#include "FileSystem/Content/ContentArchive.h"
+#include "FileSystem/Content/ContentSources.h"
+#include "FileSystem/Content/ContentFileReader.h"
 #include "FileSystem/FileSystem.h"
 #include "FileSystem/SharedFileRead.h"
+#include "Logger/Logger.h"
 #include "Mathematics/Vector3.h"
 #include "Types/Fnv1a.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <algorithm>
@@ -19,7 +24,6 @@
 #include <cmath>
 #include <cstring>
 #include <format>
-#include <fstream>
 #include <limits>
 #include <optional>
 #include <string>
@@ -247,7 +251,8 @@ FarFormSwitch MeasureFarFormSwitch(const ModelAsset& model, const FarCombination
         if (geometry.LevelCount == 0u)
             continue;
         const uint64 nodes = 1u + mesh.ExtraPlacements.size();
-        measured.Triangles += nodes * (mesh.LODIndices(geometry.LevelCount - 1u).size() / 3u);
+        const uint32 coarsest = std::min<uint32>(geometry.LevelCount, mesh.ConfiguredLODCount()) - 1u;
+        measured.Triangles += nodes * (mesh.LODIndices(coarsest).size() / 3u);
     }
     measured.SizePx = Rendering::LodDensityDiameterPx(measured.Triangles, Rendering::kLodDensityBudgetHigh);
     const uint32 atLeast = static_cast<uint32>(std::clamp(std::ceil(measured.SizePx), 1.0f,
@@ -424,7 +429,7 @@ bool CollectFarSourceInputs(AssetRegistry& registry, const GUID& model, const Fa
         const std::optional<uint64_t> contentHash = registry.TryGetWholeFileHash(metadata.Path);
         if (!contentHash)
         {
-            error = std::format("cannot read '{}', which the impostor depends on", metadata.Path.generic_string());
+            error = std::format("cannot read '{}', which the impostor depends on", PathToUtf8(metadata.Path));
             return false;
         }
         const uint64 settingsHash =
@@ -489,6 +494,36 @@ bool ReadParts(const uint8* data, std::size_t size, std::size_t& cursor, const F
     return AreValidFarFormParts(parts, combination);
 }
 
+// The far form file's bytes: the header, the match record, the four maps, then the parts.
+void WriteFarFormBytes(std::ostream& os, const FarFormFile& file)
+{
+    WriteScalar(os, kFarFormMagic);
+    WriteScalar(os, kFarFormFormatVersion);
+    WriteGuid(os, file.Model);
+    WriteScalar(os, static_cast<uint32>(file.Combination.Materials.size()));
+    for (const GUID& material : file.Combination.Materials)
+        WriteGuid(os, material);
+    WriteScalar(os, file.Key.Identity);
+    WriteScalar(os, file.Key.Source);
+    WriteScalar(os, file.Key.Shader);
+    WriteScalar(os, file.Key.Config);
+    WriteScalar(os, file.Layout.FrameCount);
+    WriteScalar(os, file.Layout.FrameSize);
+    WriteScalar(os, file.Layout.MipCount);
+    WriteScalar(os, file.Layout.SphereCenter.x);
+    WriteScalar(os, file.Layout.SphereCenter.y);
+    WriteScalar(os, file.Layout.SphereCenter.z);
+    WriteScalar(os, file.Layout.SphereRadius);
+    WriteMatchRecord(os, file.Match);
+    WriteMaps(os, file.Maps.Map0);
+    WriteMaps(os, file.Maps.Map1);
+    WriteMaps(os, file.Maps.Map2);
+    // Map 3's level count: the layout's, or 0 for a form whose materials let no light through.
+    WriteScalar(os, static_cast<uint32>(file.Maps.Map3.size()));
+    WriteMaps(os, file.Maps.Map3);
+    WriteParts(os, file.Layout.Parts);
+}
+
 } // namespace
 
 bool WriteFarFormFile(const std::filesystem::path& path, const FarFormFile& file)
@@ -510,46 +545,8 @@ bool WriteFarFormFile(const std::filesystem::path& path, const FarFormFile& file
     }
 
     std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
-    const std::filesystem::path temp = FileSystem::MakeTemporarySiblingPath(path);
-    {
-        std::ofstream os(temp, std::ios::binary | std::ios::trunc);
-        if (!os)
-            return false;
-        WriteScalar(os, kFarFormMagic);
-        WriteScalar(os, kFarFormFormatVersion);
-        WriteGuid(os, file.Model);
-        WriteScalar(os, static_cast<uint32>(file.Combination.Materials.size()));
-        for (const GUID& material : file.Combination.Materials)
-            WriteGuid(os, material);
-        WriteScalar(os, file.Key.Identity);
-        WriteScalar(os, file.Key.Source);
-        WriteScalar(os, file.Key.Shader);
-        WriteScalar(os, file.Key.Config);
-        WriteScalar(os, file.Layout.FrameCount);
-        WriteScalar(os, file.Layout.FrameSize);
-        WriteScalar(os, file.Layout.MipCount);
-        WriteScalar(os, file.Layout.SphereCenter.x);
-        WriteScalar(os, file.Layout.SphereCenter.y);
-        WriteScalar(os, file.Layout.SphereCenter.z);
-        WriteScalar(os, file.Layout.SphereRadius);
-        WriteMatchRecord(os, file.Match);
-        WriteMaps(os, file.Maps.Map0);
-        WriteMaps(os, file.Maps.Map1);
-        WriteMaps(os, file.Maps.Map2);
-        // Map 3's level count: the layout's, or 0 for a form whose materials let no light through.
-        WriteScalar(os, static_cast<uint32>(file.Maps.Map3.size()));
-        WriteMaps(os, file.Maps.Map3);
-        WriteParts(os, file.Layout.Parts);
-        os.flush();
-        if (!os.good())
-        {
-            os.close();
-            std::filesystem::remove(temp, ec);
-            return false;
-        }
-    }
-    return FileSystem::PublishFile(temp, path);
+    std::filesystem::create_directories(FileSystem::ExtendedLengthPath(path.parent_path()), ec);
+    return FileSystem::ReplaceFileContents(path, [&file](std::ostream& os) { WriteFarFormBytes(os, file); });
 }
 
 namespace
@@ -600,22 +597,31 @@ constexpr std::size_t kFarFormTailBytes = 4 * sizeof(uint64) + 3 * sizeof(uint32
 constexpr std::size_t kFarMatchRecordBytes =
     3 * sizeof(float) + 3 * sizeof(uint32) + kFarMatchMaxSizes * (4 * sizeof(float) + 4 * sizeof(uint32));
 
+// Reads and parses the header of the far form in `reader` into `out`; `cursor` ends after the header. Missing when the
+// file does not open.
+FarFormStatus ReadFarFormFileHeader(FileSystem::ContentFileReader& reader, const GUID& model,
+                                    const FarCombination& combination, const FarFormKey* expectKey, std::size_t& cursor,
+                                    FarFormFile& out)
+{
+    if (reader.Size() < 0)
+        return FarFormStatus::Missing;
+    const std::size_t headerBytes = kFarFormHeadBytes + combination.Materials.size() * GUID::kSize +
+                                    kFarFormTailBytes + kFarMatchRecordBytes;
+    Vector<uint8> header(headerBytes);
+    const std::size_t read = static_cast<std::size_t>(std::max<int64>(reader.ReadAt(0, header.data(), headerBytes), 0));
+    cursor = 0;
+    return ParseFarFormHeader(header.data(), read, cursor, model, combination, expectKey, out);
+}
+
 } // namespace
 
 FarFormStatus ReadFarFormHeader(const std::filesystem::path& path, const GUID& model, const FarCombination& combination,
                                 const FarFormKey* expectKey, FarMatchRecord& match)
 {
-    std::ifstream in(path, std::ios::binary);
-    if (!in)
-        return FarFormStatus::Missing;
-    const std::size_t headerBytes = kFarFormHeadBytes + combination.Materials.size() * GUID::kSize +
-                                    kFarFormTailBytes + kFarMatchRecordBytes;
-    Vector<uint8> header(headerBytes);
-    in.read(reinterpret_cast<char*>(header.data()), static_cast<std::streamsize>(headerBytes));
+    FileSystem::ContentFileReader reader(path);
     std::size_t cursor = 0;
     FarFormFile file;
-    const FarFormStatus status = ParseFarFormHeader(header.data(), static_cast<std::size_t>(in.gcount()), cursor,
-                                                    model, combination, expectKey, file);
+    const FarFormStatus status = ReadFarFormFileHeader(reader, model, combination, expectKey, cursor, file);
     if (status == FarFormStatus::Hit)
         match = std::move(file.Match);
     return status;
@@ -625,19 +631,10 @@ FarFormFileCheck CheckFarFormFile(const std::filesystem::path& path, const GUID&
                                   const FarFormKey* expectKey)
 {
     FarFormFileCheck check;
-    std::ifstream in(path, std::ios::binary);
-    std::error_code sizeError;
-    const std::uintmax_t fileBytes = std::filesystem::file_size(path, sizeError);
-    if (!in || sizeError)
-        return check;
-    const std::size_t headerBytes = kFarFormHeadBytes + combination.Materials.size() * GUID::kSize +
-                                    kFarFormTailBytes + kFarMatchRecordBytes;
-    Vector<uint8> header(headerBytes);
-    in.read(reinterpret_cast<char*>(header.data()), static_cast<std::streamsize>(headerBytes));
+    FileSystem::ContentFileReader reader(path);
     std::size_t cursor = 0;
     FarFormFile file;
-    check.Status = ParseFarFormHeader(header.data(), static_cast<std::size_t>(in.gcount()), cursor, model, combination,
-                                      expectKey, file);
+    check.Status = ReadFarFormFileHeader(reader, model, combination, expectKey, cursor, file);
     if (check.Status != FarFormStatus::Hit)
         return check;
     // Each map level is its byte count, then its bytes (WriteMaps).
@@ -646,20 +643,18 @@ FarFormFileCheck CheckFarFormFile(const std::filesystem::path& path, const GUID&
         wholeBytes += kWideBlockMapCount * (sizeof(uint64) + FarFormAtlasLevelBytes(file.Layout, level));
     // Map 3 follows its level count, the layout's or 0.
     uint32 transmissionLevels = 0;
-    in.clear();
-    in.seekg(static_cast<std::streamoff>(wholeBytes));
-    in.read(reinterpret_cast<char*>(&transmissionLevels), sizeof(transmissionLevels));
+    const bool levelsRead =
+        reader.ReadAt(wholeBytes, &transmissionLevels, sizeof(transmissionLevels)) == int64{sizeof(transmissionLevels)};
     wholeBytes += sizeof(uint32);
     if (transmissionLevels == file.Layout.MipCount)
         for (uint32 level = 0; level < file.Layout.MipCount; ++level)
             wholeBytes += sizeof(uint64) + FarFormTransmissionLevelBytes(file.Layout, level);
     // The parts follow the maps: their count, then a fixed size each (WriteParts).
     uint32 partCount = 0;
-    in.seekg(static_cast<std::streamoff>(wholeBytes));
-    in.read(reinterpret_cast<char*>(&partCount), sizeof(partCount));
+    const bool partsRead = reader.ReadAt(wholeBytes, &partCount, sizeof(partCount)) == int64{sizeof(partCount)};
     wholeBytes += sizeof(uint32) + static_cast<uint64>(partCount) * kFarFormPartBytes;
-    if (!in || (transmissionLevels != 0u && transmissionLevels != file.Layout.MipCount) ||
-        partCount > combination.Materials.size() || wholeBytes != fileBytes)
+    if (!levelsRead || !partsRead || (transmissionLevels != 0u && transmissionLevels != file.Layout.MipCount) ||
+        partCount > combination.Materials.size() || wholeBytes != static_cast<uint64>(reader.Size()))
     {
         check.Status = FarFormStatus::Corrupt;
         return check;
@@ -720,7 +715,8 @@ void RemoveSupersededFarFormFiles(const std::filesystem::path& kept, const GUID&
                                   const std::atomic<uint64>& generation, uint64 keptGeneration)
 {
     std::error_code existsError;
-    if (!std::filesystem::is_regular_file(kept, existsError))
+    std::filesystem::path extended;
+    if (!std::filesystem::is_regular_file(FileSystem::SystemPathOf(kept, extended), existsError))
         return;
     const std::filesystem::path keptFiles[] = {kept};
     FileSystem::RemoveSupersededSiblings(keptFiles, FarFormFilePrefix(model, identity), kFarFormFileExtension,
@@ -766,7 +762,7 @@ std::string DescribeFarForm(const AssetRegistry& registry, const GUID& model, co
     {
         AssetMetadata metadata{};
         return registry.TryGetAssetMetadata(asset, metadata) && !metadata.Path.empty()
-                   ? metadata.Path.filename().string()
+                   ? PathToNativeUtf8(metadata.Path.OnDisk().filename())
                    : asset.ToString();
     };
     Vector<std::string> materials;
@@ -803,46 +799,43 @@ std::filesystem::path FarFormBuildListFile(const std::filesystem::path& assetRoo
     return assetRoot / kFarFormPackageFolder / "built.gefarlist";
 }
 
+namespace
+{
+
+// The build list's bytes: the header, then one entry for each far form.
+void WriteFarFormBuildListBytes(std::ostream& os, std::span<const FarFormBuildEntry> entries)
+{
+    WriteScalar(os, kFarFormBuildListMagic);
+    WriteScalar(os, kFarFormBuildListVersion);
+    WriteScalar(os, static_cast<uint32>(entries.size()));
+    for (const FarFormBuildEntry& entry : entries)
+    {
+        WriteGuid(os, entry.Model);
+        WriteScalar(os, static_cast<uint32>(entry.Combination.Materials.size()));
+        for (const GUID& material : entry.Combination.Materials)
+            WriteGuid(os, material);
+        WriteScalar(os, entry.Key.Identity);
+        WriteScalar(os, entry.Key.Source);
+        WriteScalar(os, entry.Key.Shader);
+        WriteScalar(os, entry.Key.Config);
+        WriteScalar(os, entry.Placements);
+        WriteScalar(os, static_cast<uint8>(entry.State));
+    }
+}
+
+} // namespace
+
 bool WriteFarFormBuildList(const std::filesystem::path& path, std::span<const FarFormBuildEntry> entries)
 {
     std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
-    const std::filesystem::path temp = FileSystem::MakeTemporarySiblingPath(path);
-    {
-        std::ofstream os(temp, std::ios::binary | std::ios::trunc);
-        if (!os)
-            return false;
-        WriteScalar(os, kFarFormBuildListMagic);
-        WriteScalar(os, kFarFormBuildListVersion);
-        WriteScalar(os, static_cast<uint32>(entries.size()));
-        for (const FarFormBuildEntry& entry : entries)
-        {
-            WriteGuid(os, entry.Model);
-            WriteScalar(os, static_cast<uint32>(entry.Combination.Materials.size()));
-            for (const GUID& material : entry.Combination.Materials)
-                WriteGuid(os, material);
-            WriteScalar(os, entry.Key.Identity);
-            WriteScalar(os, entry.Key.Source);
-            WriteScalar(os, entry.Key.Shader);
-            WriteScalar(os, entry.Key.Config);
-            WriteScalar(os, entry.Placements);
-            WriteScalar(os, static_cast<uint8>(entry.State));
-        }
-        os.flush();
-        if (!os.good())
-        {
-            os.close();
-            std::filesystem::remove(temp, ec);
-            return false;
-        }
-    }
-    return FileSystem::PublishFile(temp, path);
+    std::filesystem::create_directories(FileSystem::ExtendedLengthPath(path.parent_path()), ec);
+    return FileSystem::ReplaceFileContents(path,
+                                           [entries](std::ostream& os) { WriteFarFormBuildListBytes(os, entries); });
 }
 
 FarFormBuildListStatus ReadFarFormBuildList(const std::filesystem::path& path, Vector<FarFormBuildEntry>& entries)
 {
-    std::error_code existsError;
-    if (!std::filesystem::exists(path, existsError))
+    if (!FileSystem::ContentOrDiskHasFile(path))
         return FarFormBuildListStatus::Missing;
     ByteBuffer buffer;
     if (!ReadFileBytesShared(path, buffer))

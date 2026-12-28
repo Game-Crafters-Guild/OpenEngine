@@ -27,6 +27,8 @@ namespace GameEngine
 namespace Engine::Renderer
 {
 
+struct IssuedMeshDraw;
+
 // 4x4 identity matrix for fallback transforms and camera UBOs.
 static const Mathematics::Matrix4x4 kIdentity4x4 = Mathematics::Matrix4x4::Identity();
 
@@ -127,26 +129,15 @@ inline constexpr uint8_t ProbeFaceCullingIndex(uint32_t face)
 // encoding of the same field.
 inline constexpr uint32_t kWorldPassInstanceTag =
     static_cast<uint32_t>(DepthPassType::Count) << 16;
-inline constexpr uint32_t WorldPassInstanceIndex(
-    uint8_t sliceCascadeIndex, Rendering::GPUDrawStreamBuilder::SlicePhase phase)
+inline constexpr uint32_t WorldPassInstanceIndex(uint8_t sliceCascadeIndex)
 {
-    return kWorldPassInstanceTag | (static_cast<uint32_t>(sliceCascadeIndex) << 1)
-           | (phase == Rendering::GPUDrawStreamBuilder::SlicePhase::B ? 1u : 0u);
+    return kWorldPassInstanceTag | static_cast<uint32_t>(sliceCascadeIndex);
 }
 // Every probe face is its own key, and no world key can land in the depth
-// encoding's space (its low half spans 9 bits, well inside one << 16 block).
-static_assert(WorldPassInstanceIndex(ProbeFaceCullingIndex(0),
-                                     Rendering::GPUDrawStreamBuilder::SlicePhase::A)
-                  != WorldPassInstanceIndex(ProbeFaceCullingIndex(1),
-                                            Rendering::GPUDrawStreamBuilder::SlicePhase::A),
+// encoding's space (its low half spans 8 bits, well inside one << 16 block).
+static_assert(WorldPassInstanceIndex(ProbeFaceCullingIndex(0)) != WorldPassInstanceIndex(ProbeFaceCullingIndex(1)),
               "two probe faces of one view must not share a per-pass descriptor cache key");
-static_assert(WorldPassInstanceIndex(Rendering::GPUDrawStreamBuilder::kCascadeIndexNone,
-                                     Rendering::GPUDrawStreamBuilder::SlicePhase::A)
-                  != WorldPassInstanceIndex(Rendering::GPUDrawStreamBuilder::kCascadeIndexNone,
-                                            Rendering::GPUDrawStreamBuilder::SlicePhase::B),
-              "a view's phase-A and phase-B world passes must not share a key");
-static_assert(WorldPassInstanceIndex(0xFFu, Rendering::GPUDrawStreamBuilder::SlicePhase::B)
-                  < kWorldPassInstanceTag + (1u << 16),
+static_assert(WorldPassInstanceIndex(0xFFu) < kWorldPassInstanceTag + (1u << 16),
               "world pass keys must stay inside their own DepthPassType block");
 // kPointShadowFaceCount now lives in the public Engine/Rendering/ShadowFrameInfo.h
 // (PointShadowFrameInfo needs it, and that type is carried on FeatureDeclareContext).
@@ -199,6 +190,7 @@ std::optional<PointShadowCameraCull> MakePointShadowCullInputs(
 
 // Mesh-draw skip/issue diagnostics: append to the shared recent-diagnostics ring
 // (surfaced by RenderServices::GetRecentMeshDrawDiagnostics and DebugMetrics).
+// `pass` and `reason` are static text: the ring keeps the pointers.
 // The residency gate's refusal reason is a named constant because the recorders
 // that emit it and the reason->metric-code mapping live in different files: one
 // definition is what keeps a rename from silently orphaning the mapping and
@@ -213,14 +205,15 @@ void LogMeshDrawSkipDiagnostic(const char* pass, const char* reason,
 void LogMeshPassDiagnostic(const char* pass, const char* reason,
                            ::GameEngine::Rendering::ViewId viewId,
                            size_t entityKeyCount, size_t commandCount, size_t slotCount);
-void PushMeshDrawIssuedDiagnostic(const char* pass, ::GameEngine::Rendering::ViewId viewId,
-                                  uint32_t materialIndex, uint32_t meshIndex,
-                                  uint32_t maxDrawCount, size_t slotCount);
+// The close of a MeshDrawIssuedTally: appends the newest of `drawCount` issued draws to the ring under one lock
+// and pushes the MeshDrawIssued monitor samples of the last draw. `draws` is the tally's ring: the draw `i` is at
+// `draws[i % kRecentMeshDrawDiagnosticsCapacity]`.
+void AppendIssuedMeshDrawDiagnostics(const char* pass, ::GameEngine::Rendering::ViewId viewId,
+                                     const IssuedMeshDraw* draws, uint64_t drawCount);
 
 // GE_DRAW_ATTRIBUTION=1: per-pass draw-submission attribution (draws issued,
 // non-redundant pipeline/descriptor binds) logged throttled from the world
-// color pass and the depth recorder. The A/B evidence channel for the
-// GE_DRAW_CONSOLIDATION kill-switch. Read once per process.
+// color pass and the depth recorder. Read once per process.
 bool DrawAttributionEnabled();
 // Throttled emit: one log per 127 calls of a single global tick shared by all
 // call sites. The prime interval rotates the sample across every (pass, view,
@@ -229,7 +222,7 @@ bool DrawAttributionEnabled();
 void LogDrawAttribution(const char* pass, ::GameEngine::Rendering::ViewId viewId,
                         size_t entityKeyCount, uint32_t drawsIssued,
                         uint32_t pipelineBinds, uint32_t descriptorBinds,
-                        bool consolidationActive, uint32_t liveGroupCount);
+                        uint32_t liveGroupCount);
 
 // Bytes of the CompatInstanceList a pass table binds: the view's instance index
 // list as uploaded at its first pass declaration, 0 for the fallback. The

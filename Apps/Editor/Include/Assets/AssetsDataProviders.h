@@ -1,6 +1,7 @@
 #pragma once
 
 #include <functional>
+#include <memory>
 #include <vector>
 #include <string>
 #include <cstdint>
@@ -10,6 +11,7 @@
 #include "UI/Controls/TreeView.h"
 #include "UI/Controls/GridView.h"
 #include "UI/Controls/ListView.h"
+#include "UI/Interaction/Selection.h"
 
 namespace GameEngine {
 
@@ -45,7 +47,8 @@ public:
 	    TreeId FindIdForPath(const std::filesystem::path& path) const;
 
     // Notify the provider that the direct children of a directory may have changed.
-    // Returns true if a known node was invalidated.
+    // Returns true if a known node was invalidated. For a directory that has no node yet, or is gone, that is
+    // the nearest one above: the file watcher can report only the files of a folder that came or went.
     bool OnDirectoryChanged(const std::filesystem::path& dir);
     // Notify the provider that a directory path was renamed/moved.
     // Returns true if a known node was updated.
@@ -91,6 +94,8 @@ public:
 
 private:
     void EnsureChildrenBuilt(TreeId parent) const; // lazy child population
+    // The node of `dir` or of the nearest folder above that exists and that the tree shows. 0 outside the root.
+    TreeId FindNearestShown(const std::filesystem::path& dir) const;
     void RefreshOnlineAssets();
     TreeId m_NextPolyhavenCategoryChildId = kPolyhavenCategoryChildIdBase;
     struct Node { TreeId id; std::string label; std::filesystem::path path; std::string key; std::vector<TreeId> children; bool expandable = false; bool isSmartFolder = false; std::string smartFolderId; bool isOnlineAsset = false; std::string onlineAssetCategory; std::string polyhavenCategorySlug; };
@@ -162,6 +167,14 @@ public:
     const std::filesystem::path& GetCurrentDirectory() const { return m_CurrentDir; }
     std::filesystem::path GetPath(GridId id) const;
     GridId FindIdForPath(const std::filesystem::path& path) const;
+    // Notes a changed path for ConsumeStaleListing. A path outside the folder that is shown, or that a scan reads, does
+    // nothing.
+    void NoteChange(const std::filesystem::path& changed);
+    // Forgets the noted changes, and returns true when they make the listing stale: an entry of the folder changed, or
+    // a folder in it came or went. The file watcher can report only the files of such a folder.
+    // While a scan runs, returns false and keeps the changes: a new scan would drop the one that runs, and a long
+    // series of changes would never show. Ask again when the scan has landed.
+    bool ConsumeStaleListing();
     bool IsDirectory(GridId id) const;
     // True when the entry is a phantom row representing a scene asset reference
     // whose target file doesn't exist on disk. Phantom rows are injected into
@@ -170,6 +183,9 @@ public:
     bool IsPhantom(GridId id) const;
     // True for the ".." row that leads to the parent folder: navigation, not an item with a name.
     static bool IsUpEntry(GridId id) { return id == kUpEntryId; }
+    // The selection of the grid and the list. The path of the ".." row is the folder above, so the row is never
+    // selected: a delete, a drag or a tag would take that folder.
+    static std::unique_ptr<UI::Interaction::SelectionModel> CreateItemSelection();
     // Return the GUID the phantom row represents (Null for non-phantom rows).
     GUID GetPhantomGuid(GridId id) const;
 
@@ -240,8 +256,17 @@ public:
     static DirectoryScan ScanDirectory(const std::filesystem::path& dir, const TagSortKeyResolver& tags);
     // Every request that replaces the listing takes a new generation; a scan
     // applies only if no newer request was made since it started.
-    uint64_t NextListingGeneration() { return ++m_ListingGeneration; }
+    uint64_t NextListingGeneration();
     uint64_t GetListingGeneration() const { return m_ListingGeneration; }
+    struct ScanRequest
+    {
+        std::filesystem::path Dir;
+        uint64_t Generation = 0;
+    };
+    // Takes a new generation for a scan of `dir`. The scan runs until it lands, a newer request replaces it, or the
+    // last holder of the request lets go, as for a posted action that is dropped.
+    std::shared_ptr<const ScanRequest> BeginDirectoryScan(const std::filesystem::path& dir);
+    bool IsScanRunning() const { return FindRunningScan() != nullptr; }
     // Replaces the listing with a finished scan and applies the active filter
     // and sort. Returns false, and changes nothing, for a superseded scan.
     bool ApplyDirectoryScan(DirectoryScan scan, uint64_t generation);
@@ -294,6 +319,10 @@ private:
     bool m_FoldersFirst = true;
     TagSortKeyResolver m_TagSortKeyResolver;
     uint64_t m_ListingGeneration = 0;
+    std::weak_ptr<const ScanRequest> m_ScanRequest;
+    // The changes since the listing was read, or since its scan began.
+    bool m_HasEntryChanged = false;
+    FastHashMap<std::string, std::filesystem::path> m_ChangedFolders; // by AssetPathKey
     AssetRegistry* m_AssetRegistry = nullptr;
     class MissingAssetTracker* m_MissingAssetTracker = nullptr;
     // Phantom IDs come from this base + a counter so they don't collide with
@@ -302,6 +331,7 @@ private:
     static constexpr GridId kUpEntryId = 0x8000000000000001ull;
     static constexpr GridId kLoadingPlaceholderId = 0x8000000000000002ull;
     void RebuildIndexById();
+    std::shared_ptr<const ScanRequest> FindRunningScan() const;
 };
 
 // Adapter to make AssetsGridDataProvider work with ListView

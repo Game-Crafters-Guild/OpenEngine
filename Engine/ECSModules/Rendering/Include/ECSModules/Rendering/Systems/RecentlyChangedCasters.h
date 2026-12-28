@@ -21,8 +21,7 @@ class RecentlyChangedCasters
 {
   public:
     /// A caster that is not dynamic by itself draws as dynamic until it is still for this many runs (one a frame).
-    /// It is more than CascadeShadowCache::kMaxCaptureDelay, so a caster that changes more often than a static
-    /// layer can be captured stays out of the static layers.
+    /// So a caster that changes more often stays out of the static layers, and does not drop them at each change.
     static constexpr uint32 kRecentlyChangedFrames = 128u;
     /// Casters still for their recent frames join the static class on each run that is a multiple of this, so
     /// the static layers are drawn again once an interval and not once for each caster.
@@ -31,9 +30,10 @@ class RecentlyChangedCasters
     /// up to this, so a caster that moves every few hundred runs stays dynamic.
     static constexpr uint32 kMaxRecentlyChangedFrames = 8u * kRecentlyChangedFrames;
 
-    /// Sets kInstanceFlagShadowDynamic on a written caster row that is not dynamic by itself and returns true.
-    /// The flag is not in the computed flags, so it breaks no continuity.
-    static bool MarkChanged(Rendering::GPUInstance& row);
+    /// Sets kInstanceFlagShadowDynamic on a written caster row that is not dynamic by itself and returns true. The
+    /// flag is not in the computed flags, so it breaks no continuity. A static caster that keeps every caster input
+    /// of `previous` (SameCasterRow; null: a new row or a change outside it) stays static, and the call returns false.
+    static bool MarkChanged(Rendering::GPUInstance& row, const Rendering::GPUInstance* previous);
 
     /// Counts one run. Call once a frame, before the row writes of the frame.
     void NextRun() { ++m_Run; }
@@ -45,9 +45,10 @@ class RecentlyChangedCasters
         Add
     };
 
-    /// Starts the recent frames of the caster in `slot` when `changed` (MarkChanged returned true), else forgets
-    /// it. `previous` is the row before the write. Call before the write.
-    void TrackWrite(uint32 slot, bool changed, const Rendering::GPUInstance& previous, RowWrite write);
+    /// Starts the recent frames of the caster in `slot` when `changed` (MarkChanged returned true), else forgets it.
+    /// An update over `previous` with `keepsCasterInputs` true keeps the waiting or static state. Call before the write.
+    void TrackWrite(uint32 slot, bool changed, const Rendering::GPUInstance& previous, bool keepsCasterInputs,
+                    RowWrite write);
 
     /// On a run that is a multiple of kJoinIntervalFrames, calls `join` for each caster still for its recent
     /// frames whose row in `rows` is a live caster of the world `worldKey16`, with the row and the row without

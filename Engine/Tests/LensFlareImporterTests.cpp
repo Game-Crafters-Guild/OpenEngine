@@ -12,9 +12,11 @@
 //   * legacy elements resolve sprites via elementTextureID when SpriteName
 //     is missing.
 #include "Assets/LensFlareImporter.h"
+#include "AssetCore/AssetSave.h"
 #include "Assets/FlareAtlasAsset.h"
 #include "Assets/LensFlareDefinitionAsset.h"
 #include "EngineLogCapture.h"
+#include "Types/PathUtils.h"
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -206,6 +208,24 @@ TEST_F(LensFlareImporterTest, ImportFolderBindsFlaresToCoveringAtlas)
     EXPECT_TRUE(readmeSkipped);
 }
 
+// A folder import of sources named "Café" writes outputs with the same name. The code page spells
+// this name, but the importer keeps names as UTF-8 text. This test is red only on a machine whose
+// code page is not UTF-8.
+TEST_F(LensFlareImporterTest, ImportFolderKeepsANameTheCodePageSpells)
+{
+    const std::string name = "Caf\xC3\xA9";
+    std::ofstream(m_Dir / PathFromUtf8(name + ".txt"), std::ios::binary) << kAtlasDoc;
+    std::ofstream(m_Dir / PathFromUtf8(name + ".png"), std::ios::binary) << "png-bytes";
+    std::ofstream(m_Dir / PathFromUtf8(name + "Flare.txt"), std::ios::binary) << kFlareDoc;
+
+    const fs::path outDir = m_Dir / "out";
+    std::vector<LensFlareImport::FolderImportEntry> report;
+    EXPECT_EQ(LensFlareImport::ImportFolder(m_Dir, outDir, "Flares", report), 2);
+    EXPECT_TRUE(fs::exists(outDir / PathFromUtf8(name + ".flareatlas")));
+    EXPECT_TRUE(fs::exists(outDir / PathFromUtf8(name + ".png")));
+    EXPECT_TRUE(fs::exists(outDir / PathFromUtf8(name + "Flare.lensflare")));
+}
+
 TEST_F(LensFlareImporterTest, DefinitionSaveRoundTripsEditableSettings)
 {
     const fs::path path = Write("Editable.lensflare", R"({"atlas":"Original.flareatlas"})");
@@ -249,7 +269,7 @@ TEST_F(LensFlareImporterTest, DefinitionSaveRoundTripsEditableSettings)
     element.Tint = {0.25f, 0.5f, 1.0f, 0.7f};
     authored.EditElements().push_back(element);
 
-    ASSERT_TRUE(authored.Save());
+    ASSERT_EQ(authored.Save(), SaveAnswer::Saved);
 
     LensFlareDefinitionAsset reloaded(GUID::Generate(), path);
     ASSERT_TRUE(reloaded.Load());

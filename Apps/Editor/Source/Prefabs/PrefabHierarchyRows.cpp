@@ -10,10 +10,12 @@
 #include "Assets/AssetRegistry.h"
 #include "Components/Hierarchy.h"
 #include "Components/PrefabInstance.h"
+#include "Components/SceneLostPrefab.h"
 #include "Core/Engine.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
 #include "Scene/PrefabAuthoring.h"
+#include "Scene/SceneIO.h"
 #include "Types/FlatMap.h"
 #include "UI/Controls/Label.h"
 #include "UI/StyleUtil.h"
@@ -48,7 +50,8 @@ enum class PrefabEntityMark
     Added,
 };
 
-// The missing prefabs' last paths, read again after a change to the world's structure.
+// The missing prefabs' last paths, read again after a change to the world's structure and after
+// ForgetMissingPrefabPaths.
 struct MissingPrefabPaths
 {
     uint64 WorldId = 0;
@@ -57,16 +60,22 @@ struct MissingPrefabPaths
     FlatMap<GUID, std::string> Paths; // prefab GUID -> its last path under the asset root
 };
 
-MissingPrefabPaths& MissingPathsFor(const ECS::World& world)
+MissingPrefabPaths& MissingPaths()
 {
     static MissingPrefabPaths s_Paths;
-    if (s_Paths.WorldId != world.GetWorldId() || s_Paths.StructuralVersion != world.GetStructuralChangeVersion())
-    {
-        s_Paths.WorldId = world.GetWorldId();
-        s_Paths.StructuralVersion = world.GetStructuralChangeVersion();
-        s_Paths.Read = false;
-    }
     return s_Paths;
+}
+
+MissingPrefabPaths& MissingPathsFor(const ECS::World& world)
+{
+    MissingPrefabPaths& paths = MissingPaths();
+    if (paths.WorldId != world.GetWorldId() || paths.StructuralVersion != world.GetStructuralChangeVersion())
+    {
+        paths.WorldId = world.GetWorldId();
+        paths.StructuralVersion = world.GetStructuralChangeVersion();
+        paths.Read = false;
+    }
+    return paths;
 }
 
 PrefabEntityMark FindEntityMark(ECS::World& world, ECS::EntityHandle entity)
@@ -109,7 +118,16 @@ std::string MissingPrefabTooltip(const std::string& path, const GUID& source)
 {
     const std::string file = path.empty() ? source.ToString() : path + " (" + source.ToString() + ")";
     return "Prefab file missing: " + file +
-           ". Restore it or delete this entity. While it is missing, the scene cannot be opened again.";
+           ". Restore it or delete this entity. While it is missing, the scene cannot be saved.";
+}
+
+// Why the instance root `entity` has no prefab, and what to do.
+std::string DescribeMissingSource(const ECS::World& world, ECS::EntityHandle entity, const AssetRegistry& registry)
+{
+    if (std::string lost = Scene::DescribeLostPrefab(world, entity); !lost.empty())
+        return lost;
+    const GUID source = world.GetComponent<Components::PrefabInstance>(entity)->Source;
+    return MissingPrefabTooltip(FindMissingPrefabPath(MissingPathsFor(world), registry, source), source);
 }
 
 // Shows the override dot or the added plus in the row's left gutter, drawn by the row's own
@@ -182,6 +200,11 @@ PrefabRowState ClassifyPrefabRow(ECS::World& world, ECS::EntityHandle entity, co
         state.Role = PrefabRowRole::InstanceRoot;
         state.SourceMissing = !registry.TryGetAssetMetadata(instance->Source, metadata);
     }
+    else if (world.HasComponent<Components::SceneLostPrefab>(entity))
+    {
+        state.Role = PrefabRowRole::InstanceRoot;
+        state.SourceMissing = true;
+    }
     for (const auto* parent = world.GetComponent<Components::Parent>(entity);
          parent && parent->Entity.IsValid() && world.IsValid(parent->Entity);
          parent = world.GetComponent<Components::Parent>(parent->Entity))
@@ -223,13 +246,14 @@ void DecoratePrefabRow(ECS::World& world, ECS::EntityHandle entity, HierarchyRow
     if (!parts.Title)
         return;
     if (state.SourceMissing)
-    {
-        const GUID source = world.GetComponent<Components::PrefabInstance>(entity)->Source;
-        const std::string& path = FindMissingPrefabPath(MissingPathsFor(world), registry, source);
-        parts.Title->SetTooltip(MissingPrefabTooltip(path, source));
-    }
+        parts.Title->SetTooltip(DescribeMissingSource(world, entity, registry));
     else if (wasMissing)
         parts.Title->SetTooltip("");
+}
+
+void ForgetMissingPrefabPaths()
+{
+    MissingPaths().Read = false;
 }
 
 void SetShownText(Label& label, const std::string& text)

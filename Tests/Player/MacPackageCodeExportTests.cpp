@@ -12,9 +12,8 @@
 #include "Engine/Build/BuildPipeline.h"
 #include "NativeScripting/BuildCacheRecord.h"
 #include "NativeScripting/EngineBuildIdentity.h"
-#include "NativeScripting/NativeBuildConfig.h"
 #include "NativeScripting/NativeScriptManager.h"
-#include "NativeScripting/SdkManifest.h"
+#include "NativeScripting/FakeModule.h"
 #include "TestTempDir.h"
 
 #include <gtest/gtest.h>
@@ -76,32 +75,23 @@ bool IsMachO(const fs::path& path)
 }
 
 // What the editor leaves after building a native module: the module under a content-addressed
-// shadow-copy name and its build record naming it, stamped with the engine it was built against.
+// shadow-copy name and its build record naming it. Its mark has the hash of `defines`.
 // The image is a real dylib carrying the build machine's SDK rpath, like the editor's builds.
-void WriteEditorBuild(const fs::path& buildDir, const fs::path& dylib, const std::string& abiDigest,
+void WriteEditorBuild(const fs::path& buildDir, const fs::path& dylib, const std::vector<std::string>& defines,
                       const fs::path& image = GE_MAC_BUNDLE_FIXTURE_DYLIB)
 {
     fs::create_directories(dylib.parent_path());
     fs::copy_file(image, dylib, fs::copy_options::overwrite_existing);
     fs::permissions(dylib, fs::perms::owner_write, fs::perm_options::add);
+    // Before install_name_tool, which signs the image again.
+    ASSERT_TRUE(ns::Testing::ReplaceMark(dylib, ns::Testing::MarkForThisEngine(defines))) << dylib;
     RunAndCapture("install_name_tool -add_rpath '" + std::string(kBuildMachineRpath) + "' " + Quoted(dylib));
-    ASSERT_TRUE(ns::WriteBuildCacheRecord(buildDir, ns::BuildCacheRecord{"digest", dylib.string(), abiDigest}));
-}
-
-// The shipping engine's identity as the export computes it from the staged SDK, for a module
-// compiled with `defines`.
-std::string EngineAbiDigest(const fs::path& sdk, const std::vector<std::string>& defines)
-{
-    ns::NativeBuildConfig config;
-    std::string error;
-    EXPECT_TRUE(ns::LoadSdkManifest(sdk, config, error)) << error;
-    ns::AppendPackageDefines(config, defines);
-    return ns::ComputeRuntimeEngineAbiDigest(std::move(config));
+    ASSERT_TRUE(ns::WriteBuildCacheRecord(buildDir, ns::BuildCacheRecord{"digest", dylib.string()}));
 }
 
 // Counts the Player's loads that reach a module image: ImageMapBegin fires right before the
-// load, after the manager found the record and the image it names. The fixture dylib exports no
-// user-module entry points, so each load itself fails.
+// load, after the manager found the record and the image it names. The fixture dylib refuses its
+// registration, so each load itself fails.
 int ModuleMapBegins(const fs::path& moduleRoot, const std::string& moduleName)
 {
     int mapBegins = 0;
@@ -132,9 +122,9 @@ class MacPackageCodeExportTest : public testing::Test
         fs::create_directories(templateApp / "MacOS");
         fs::copy_file("/usr/bin/true", templateApp / "MacOS/Player");
         WriteFile(Sdk / "nativescripting/manifest.txt",
-                  "includedir=include\nimportlib=lib/libEngine.dylib\nenginebinary=lib/libEngine.dylib\n");
+                  "includedir=include\nimportlib=lib/libEngine.dylib\ninterface=generated-include/EngineInterface.h\n");
+        WriteFile(Sdk / "generated-include/EngineInterface.h", ns::Testing::EngineInterfaceText());
         WriteFile(Sdk / "include/Engine.h", "#pragma once\n");
-        // A real image: the engine-ABI digest reads its LC_UUID.
         fs::create_directories(Sdk / "lib");
         fs::copy_file(GE_MAC_BUNDLE_FIXTURE_DYLIB, Sdk / "lib/libEngine.dylib", fs::copy_options::overwrite_existing);
 
@@ -161,14 +151,14 @@ class MacPackageCodeExportTest : public testing::Test
             ASSERT_EQ(module.AssemblyName, kRuntimeModule) << "only the runtime module ships";
             const fs::path moduleCache = ns::NativeModuleCacheDir(module.CacheDir, ns::EngineBuildConfiguration());
             WriteEditorBuild(moduleCache / "build", moduleCache / "active/libProbePack_1a2b3c4d.dylib",
-                             EngineAbiDigest(Sdk, module.Defines));
+                             module.Defines);
             runtimeModuleFound = true;
         }
         ASSERT_TRUE(runtimeModuleFound);
         const fs::path packageCache = ns::NativeModuleCacheDir(Package / ".Cache", ns::EngineBuildConfiguration());
         WriteEditorBuild(packageCache / "build-editor",
                          packageCache / "active-editor/libProbePack.Editor_5e6f7a8b.dylib",
-                         EngineAbiDigest(Sdk, CollectAllPackageDefines(resolution)));
+                         CollectAllPackageDefines(resolution));
         WriteProjectScriptsBuild(GE_MAC_BUNDLE_FIXTURE_DYLIB);
 
         ApplicationConfig config;
@@ -191,7 +181,7 @@ class MacPackageCodeExportTest : public testing::Test
     {
         const fs::path projectCache = ns::NativeModuleCacheDir(Project / ".Cache", ns::EngineBuildConfiguration());
         WriteEditorBuild(projectCache / "build", projectCache / "active/libUserScripts_0c0d0e0f.dylib",
-                         EngineAbiDigest(Sdk, CollectAllPackageDefines(PackageResolver::Resolve(Project))), image);
+                         CollectAllPackageDefines(PackageResolver::Resolve(Project)), image);
     }
 
     bool Export(BuildProgress& progress)

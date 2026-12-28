@@ -41,19 +41,8 @@ std::string GroundTintHeightInactiveNote(bool automaticRootColor, bool splatRoot
 // shortens it when the authored density cannot be carried that far, so the word "hard" has to go.
 std::string RangeTooltip();
 
-// What the Range row has to admit when the budget fit shortened it, or empty when it did not.
-//
-// `authoredRange` and `deliveredRange` in metres. Empty when they agree, so the row stays quiet in
-// the case where the authored number is the whole truth.
-//
-// `textureCards` selects which density the note names, and it must be the SAME choice the placement
-// compute makes (`textureGrass ? GrassTextureCardsPerSquareMeter : GrassDensity`): a card terrain is
-// fitted on cards/m2, so a note telling its author to lower a blade density names a dial that had
-// nothing to do with the shortening.
-//
-// Scoped to THIS terrain's authored values. The runtime fits the maximum density and range across
-// every active grass terrain at once, so a scene with several disagreeing terrains can deliver a
-// shorter range than this row predicts; it can never deliver a longer one.
-std::string RangeFitNote(float authoredRange, float deliveredRange, bool textureCards);
+// Report the session override and any range limit at this terrain's blade or card density.
+// Another terrain can shorten the range further because all terrains share the view budget.
+std::string RangeFitNote(float authoredRange, float deliveredRange, bool textureCards, float densityScale);
 
 } // namespace GameEngine::Editor::TerrainGrassVocabulary

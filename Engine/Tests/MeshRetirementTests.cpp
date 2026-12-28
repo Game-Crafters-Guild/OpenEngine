@@ -284,7 +284,7 @@ TEST_F(MeshRetirementTest, BulkInstanceRemovalDoesNotLeavePartialFreeSlotOwnersh
     EXPECT_TRUE(reusedB == first || reusedB == second);
 }
 
-TEST(MeshRetirementHandleTest, FifoWrapMoveAndResetPreserveGenerationIdentity)
+TEST(MeshRetirementHandleTest, FifoWrapMoveAndClearPreserveGenerationIdentity)
 {
     HandleManager manager;
     std::array<Handle, 8> handles;
@@ -310,7 +310,7 @@ TEST(MeshRetirementHandleTest, FifoWrapMoveAndResetPreserveGenerationIdentity)
     HandleManager assigned;
     assigned = std::move(moved);
     EXPECT_EQ(assigned.Size(), 8u);
-    assigned.Reset();
+    assigned.Clear();
     EXPECT_EQ(assigned.Size(), 0u);
     EXPECT_EQ(assigned.Create().Index(), 0u);
 }

@@ -7,6 +7,7 @@ endif()
 add_executable(NoiseTests
     FractalNoise2DTests.cpp
     FractalNoise3DTests.cpp
+    GradientCurl3DRowTests.cpp
     GradientCurl3DTests.cpp
     InterleavedGradientNoiseTests.cpp
     NoiseGoldenTests.cpp

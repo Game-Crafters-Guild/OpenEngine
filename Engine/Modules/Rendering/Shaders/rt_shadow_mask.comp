@@ -54,6 +54,7 @@
 // ground that covers more than one of the map's samples reads the lit field over
 // its footprint, through the raster path's function (GE_TerrainShadowFootprintLit).
 
+#include "Includes/interleaved_gradient_noise.glsl"
 #include "Includes/shadow_distance_fade.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
@@ -70,7 +71,8 @@ layout(set = 0, binding = 2, std140) uniform RTShadowMaskParams
                         // w = tan(light angular half-angle); 0 = hard shadow
     vec4 uTemporal;     // x = cone-jitter phase (a short frame cycle while TAA
                         // resolves the jitter, else 0), y = rays per pixel,
-                        // z = authored distance fade fraction, w reserved
+                        // z = authored distance fade fraction, w = the view's ray mask
+                        // (0..255): the TLAS instance-mask bits of the render layers the view draws
     // The terrain's clearance map in the full world frame, ShadowData's terrainShadowGrid* layout.
     vec4 uTerrainGrid0;
     vec4 uTerrainGrid1;
@@ -169,17 +171,15 @@ const float kPi = 3.14159265358979;
 const vec2 kR2 = vec2(0.7548776662, 0.5698402910);
 
 
-// Two decorrelated [0,1) hashes for one pixel (Dave Hoskins hash22). The seed is
-// offset by the jitter phase so the field advances each frame ONLY when the
-// caller passes a nonzero phase (TAA on) — phase 0 leaves it frame-stable, so a
-// non-TAA frame is spatially dithered but never shimmers. The caller keeps the
-// phase to a short cycle: the first fract() stage loses its low bits once the
-// seed reaches the tens of thousands, and neighbour pixels then share samples.
-vec2 SoftShadowHash(vec2 seed)
+// Two decorrelated [0, 1) IGN seeds offset across frames by the R2 low-discrepancy step.
+// Rotating the second coordinate by 90 degrees keeps both dimensions uncorrelated and blue-noise.
+// Phase 0 stays deterministic with TAA off; multiplying by rayCount avoids repeating rays across frames.
+vec2 SoftShadowSeed(vec2 pixel, float phase, int rayCount)
 {
-    vec3 p3 = fract(vec3(seed.xyx) * vec3(0.1031, 0.1030, 0.0973));
-    p3 += dot(p3, p3.yzx + 33.33);
-    return fract((p3.xx + p3.yz) * p3.zy);
+    vec2 base = vec2(
+        GE_InterleavedGradientNoise(pixel),
+        GE_InterleavedGradientNoise(vec2(pixel.y + 13.0, -pixel.x + 29.0)));
+    return fract(base + fract((phase * float(rayCount)) * kR2));
 }
 
 // Shirley concentric mapping of a unit square [-1,1]^2 onto the unit disk:
@@ -269,7 +269,7 @@ void main()
     vec3 bitangent = vec3(0.0);
     if (tanHalfAngle > 0.0)
     {
-        h = SoftShadowHash(vec2(pix) + uTemporal.x * vec2(113.0, 71.7));
+        h = SoftShadowSeed(vec2(pix), uTemporal.x, rayCount);
         // Orthonormal frame around the light direction; guard the near-parallel
         // up vector so the cross product never degenerates.
         vec3 up   = (abs(uLightDirWS.y) < 0.999) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
@@ -292,7 +292,7 @@ void main()
         rayQueryEXT rq;
         rayQueryInitializeEXT(rq, uTlas,
                               gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
-                              0xFFu, origin, uRayParams.x, rayDir, uRayParams.y);
+                              uint(uTemporal.w), origin, uRayParams.x, rayDir, uRayParams.y);
         while (rayQueryProceedEXT(rq))
         {
             // Opaque-only rays auto-commit triangle hits; nothing to confirm.

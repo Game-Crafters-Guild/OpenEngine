@@ -9,8 +9,8 @@
 //     terrain. Height in meters in particular is measured from the TERRAIN'S
 //     BASE; calling it world Y would be wrong in exactly the way an author
 //     discovers after moving a terrain and watching the band stay put.
-//   * The per-row IGNORED state. The Shape::Global review's finding was that a
-//     row which does nothing must say so AT THE ROW, because at a real Inspector
+//   * The per-row IGNORED state. A row
+//     which does nothing must say so AT THE ROW, because at a real Inspector
 //     width a summary at the top of the effect is off screen.
 //   * The arm's COUNT. A missed release leaves the throttle armed for every
 //     later edit, so the terrain never settles again — the failure is silent,
@@ -685,7 +685,7 @@ TEST(TerrainInteractiveEditArm, AnArmThatNeverArmedReleasesNothing)
     EXPECT_EQ(TerrainInteractiveModifierEditArmCount(), 0);
 }
 
-// ---- Fresh-condition default (visual-critic finding 9) ---------------------
+// ---- Fresh-condition default ----------------------------------------------
 
 // The component's zero-initialized band is [0, 1]. For a DEGREES condition that
 // is [0 deg, 1 deg] — very nearly the empty band, and the one almost-inert state
@@ -925,11 +925,10 @@ TEST(TerrainRuleVocabulary, EveryBandShapeCarriesTheOutcomeSentence)
 
 // ---- The section's standing help ------------------------------------------
 //
-// Her report: "my new tool erased the layer I painted first and nothing told me."
 // A rules effect composites into the same splat the volume's other effects wrote,
 // so a rule DOES take back ground a paint layer earlier in the stack put down —
-// and the section help was the only surface that could say so before the first
-// bake rather than after it.
+// and the section help is the only surface that can say so before the first bake
+// rather than after it.
 TEST(TerrainRuleVocabulary, TheSectionHelpWarnsThatARuleTakesGroundFromTheStackBeneathIt)
 {
     const std::string help = Lower(std::string(Vocab::SurfaceRulesSectionHelp()));

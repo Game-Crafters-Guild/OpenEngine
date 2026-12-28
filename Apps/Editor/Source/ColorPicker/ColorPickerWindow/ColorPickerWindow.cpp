@@ -8,7 +8,6 @@
 #include "UI/Controls/Button.h"
 #include "UI/UIElement.h"
 #include "UI/UIManager.h"
-#include "UI/Parsers/CSSParser.h"
 #include "UI/Assets/UIStyleAsset.h"
 #include "UI/UIAccentStyleHelper.h"
 #include "UI/UICursorHelper.h"
@@ -275,26 +274,6 @@ std::unique_ptr<EditorApplication::EditorWindowContext> ColorPickerWindow::Creat
         if (a && a->GetType() == AssetType::UIStyle)
         {
             ctx->ui->AttachStyleFromAsset(*static_cast<UIStyleAsset*>(a.get()));
-        }
-    }
-    
-    // Load ColorPickerWindow-specific styles
-    {
-        static const char* kColorPickerWindowCSS =
-            ".colorpicker-window-root { position: absolute; left: 0; top: 0; width: 100%; height: 100%; background-color: #252526; } "
-            ".colorpicker-window-panel { display: flex; flex-direction: column; justify-content: space-between; align-items: stretch; gap: 12px; padding: 16px; background-color: #252526; width: 100%; height: 100%; } "
-            ".colorpicker-picker-container { flex: 0 0 auto; overflow: visible; } "
-            ".colorpicker-button-row { display: flex; flex-direction: row; justify-content: flex-end; align-items: center; gap: 12px; margin-bottom: 8px; margin-left: 8px; margin-right: 8px; } "
-            ".colorpicker-button-group { display: flex; flex-direction: row; justify-content: flex-end; gap: 12px; } "
-            ".colorpicker-apply-btn { min-width: 130px; padding: 8px 20px; color: #ffffff; border: none; border-radius: 6px; font-size: 14px; text-align: center; } "
-            ".colorpicker-cancel-btn { min-width: 130px; padding: 8px 20px; background-color: #555; color: #ffffff; border: none; border-radius: 6px; font-size: 14px; text-align: center; } "
-            ".colorpicker-cancel-btn:hover { background-color: #666; } "
-            ".colorpicker-cancel-btn:active { background-color: #444; }";
-        
-        auto windowSheet = std::make_shared<Stylesheet>();
-        if (UIParsing::CSSParser::ParseStylesFromString(kColorPickerWindowCSS, *windowSheet))
-        {
-            ctx->ui->AddStylesheet(windowSheet);
         }
     }
 

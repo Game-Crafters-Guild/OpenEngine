@@ -7,6 +7,7 @@
 #include "PlayMode/PlayModeManager.h"
 #include "Scene/SceneAutoSaveSettings.h"
 #include "Scene/SceneEditorController.h"
+#include "Scene/SubsceneChanges/SubsceneChangeWatch.h"
 #include "Editor/Settings/InterfaceSettingsPage.h"
 #include "Editor/Settings/StartupSettingsPage.h"
 #include "Editor/Settings/AssetPreviewSettings.h"
@@ -59,6 +60,8 @@ void EditorApplication::MigrateLegacySharedTreePreferences()
     auto prefs = Editor::OpenEditorPreferences();
     std::string err;
     prefs.Load(&err);
+    if (!err.empty())
+        return; // a broken file lacks these keys only until its repair
     MigrateLegacySharedTreePrefs(prefs, &err);
 }
 
@@ -483,6 +486,9 @@ void EditorApplication::InitializeAssetsGridAndSmartFolderSettings(SettingsPanel
     Editor::RegisterPrefabEditor(*m_ChangeNotifications, m_UndoRedo.get(), m_ThumbnailProvider.get(),
                                  [this]() { return m_PlayMode && m_PlayMode->IsPlayingOrPaused(); },
                                  [this]() { return m_SceneEditor ? m_SceneEditor->GetDocument() : nullptr; });
+    // Subscenes: what a save of the open scene does not keep.
+    Editor::RegisterSubsceneChanges(*m_ChangeNotifications,
+                                    [this]() { return m_PlayMode && m_PlayMode->IsPlayingOrPaused(); });
     // Shared info-card background / outline / shadow on UI > Appearance.
     Editor::RegisterInfoCardAppearanceSettingsCategory();
     // Asset Preview (scroll-wheel dolly) registers declaratively and seeds
@@ -707,7 +713,8 @@ void EditorApplication::InitializeInspectorSettings(SettingsPanel* settingsPanel
             ApplyInspectorToggleAlign(v);
         });
 
-    // VSync toggle: applies to the main window device only (editor preference, not per-project)
+    // VSync toggle (editor preference, not per-project). The windows share the main window's device, and each
+    // window's swapchain follows at its next frame.
     settingsPanel->SetOnVsyncChanged([this](bool enabled)
     {
         if (!m_Windows.empty() && m_Windows[0]->renderCtx)

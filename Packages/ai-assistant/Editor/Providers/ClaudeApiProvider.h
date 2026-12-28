@@ -3,6 +3,8 @@
 #include "ApiKeyStore.h"
 #include "IAgentProvider.h"
 
+#include <cstdint>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -44,6 +46,12 @@ public:
     /// The API key step when it fails: no key saved and none in the environment. Sends nothing.
     std::optional<SetupStep> FindSetupProblemWithoutRunning(
         std::span<const std::filesystem::path> pathFolders) const override;
+    /// A CheckSetup() that ended Ready, or a turn that succeeded, with the key saved now. A check that
+    /// starts keeps the last pass; its end stores its own result, and a key change drops the pass.
+    bool SetupChecked() const override;
+    /// The saved key changed: SetupChecked() is false until a check or a turn that starts after this
+    /// call passes; a check or a turn that started before it stores no pass. Any thread.
+    void ForgetSetupCheck();
 
     /// Reads the key once: refuses with the API key step's finding and fix when there is
     /// none; otherwise streams the turn from kEndpoint (ClaudeApiStream) with it.
@@ -59,7 +67,17 @@ public:
     static std::unordered_map<std::string, std::string> BuildRequestHeaders(std::string_view key);
 
 private:
+    /// The key generation that a check or a turn takes when it starts.
+    uint64_t KeyGeneration() const;
+    /// Stores `ready` when no key change came after `generation` was taken.
+    void StoreReady(bool ready, uint64_t generation) const;
+
     ApiKeyStore m_Keys;
     std::string m_ModelsUrl;
+    /// Guards m_Ready and m_KeyGeneration, which checks and turns write on their own threads.
+    mutable std::mutex m_ReadyMutex;
+    mutable bool m_Ready = false;
+    /// Moves with each ForgetSetupCheck().
+    mutable uint64_t m_KeyGeneration = 0;
 };
 } // namespace GameEngine

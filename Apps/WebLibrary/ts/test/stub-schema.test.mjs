@@ -10,6 +10,16 @@ import { fileURLToPath } from 'node:url';
 import { StubAbi } from '../dist/test/stub-abi.js';
 
 const kMirrorDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../Managed/Scripting.Bindings/Generated/Components');
+const kComponentsDts = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../components.d.ts');
+
+/** Reflected member name as PageReflection / ComponentScanner emits tsName (lower the leading capital run, keeping the last before a lowercase letter). */
+function toTsName(name) {
+    let run = 0;
+    while (run < name.length && name[run] >= 'A' && name[run] <= 'Z') ++run;
+    if (run === 0) return name;
+    const lower = (run === name.length || run <= 1) ? run : run - 1;
+    return name.slice(0, lower).toLowerCase() + name.slice(lower);
+}
 
 /** Every mirrored component's public member names, by component name. */
 function mirrorMembers() {
@@ -51,4 +61,27 @@ test('the stub lays out Transform as the engine reflects it: the position a Worl
     const stub = JSON.parse(new StubAbi().reflectionJson()).components.find((component) => component.name === 'Transform');
     const pick = ({ name, tsName, kind, offset, size, count }) => ({ name, tsName, kind, offset, size, count });
     assert.deepEqual(stub.fields.map(pick), engineFields);
+});
+
+test('every field declared in components.d.ts matches a reflected engine component field', () => {
+    const mirrors = mirrorMembers();
+    const dts = fs.readFileSync(kComponentsDts, 'utf8');
+    const interfaces = [...dts.matchAll(/^export interface (\w+)\s*\{([\s\S]*?)^\}/gm)];
+    assert.ok(interfaces.length > 0, `${kComponentsDts} declares no exported component interfaces`);
+
+    const drifted = [];
+    for (const [, componentName, body] of interfaces) {
+        const engineFields = mirrors.get(componentName);
+        assert.ok(engineFields, `${componentName} in components.d.ts has no C# mirror under ${kMirrorDir}`);
+        const engineTsNames = new Set([...engineFields].map(toTsName));
+        const cleanBody = body.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*/g, '');
+        const fields = [...cleanBody.matchAll(/^\s*(?:readonly\s+)?(\w+)\??\s*:/gm)].map((match) => match[1]);
+        assert.ok(fields.length > 0, `components.d.ts interface ${componentName} parsed zero fields`);
+        for (const field of fields) {
+            if (!engineTsNames.has(field)) {
+                drifted.push(`${componentName}.${field} (engine tsNames: ${[...engineTsNames].sort().join(', ')})`);
+            }
+        }
+    }
+    assert.deepEqual(drifted, [], `components.d.ts declares fields absent from the reflected engine mirrors:\n${drifted.join('\n')}`);
 });

@@ -1,23 +1,28 @@
 #include "VersionControl/EditorVersionControlService.h"
 
 #include "Editor/Vcs/EditorVcsProviderRegistry.h"
+#include "EditorContext.h"
 #include "Logger/Logger.h"
 #include "VCSIntegration/IVCSIntegration.h"
 
+#include <chrono>
 #include <utility>
 
 namespace GameEngine
 {
 
-EditorVersionControlService::EditorVersionControlService()
+EditorVersionControlService::EditorVersionControlService(JobSystem::WorkStealingThreadPool& pool)
+    : m_RemoteOperations(pool)
+    , m_StatusPolls(pool)
+    , m_Scene(pool)
 {
-    // Provider (re)registration after startup means a package module loaded or
-    // hot-reloaded. The observer fires from the module DLL's static init —
-    // under the Windows loader lock — so it must only RECORD the work:
-    // shutting an integration down joins its poll thread (thread exit needs
-    // the loader lock → deadlock) and Initialize spawns processes. The editor
-    // pumps the deferred work on the next frame.
-    Editor::EditorVcsProviderRegistry::Get().SetRegistrationObserver(
+    auto& registry = Editor::EditorVcsProviderRegistry::Get();
+    registry.SetRemoteOperationRunner(&m_RemoteOperations);
+
+    // A registration after startup runs in a package module's static init, under the Windows
+    // loader lock, so the observer only records the work: a shutdown waits for a running status
+    // poll and Initialize starts processes. PumpDeferredWork runs it at the next frame.
+    registry.SetRegistrationObserver(
         [this](const Editor::EditorVcsProviderDescriptor& descriptor,
                IVCSIntegration* replacedIntegration) {
             if (replacedIntegration)
@@ -33,7 +38,10 @@ EditorVersionControlService::EditorVersionControlService()
 
 EditorVersionControlService::~EditorVersionControlService()
 {
-    Editor::EditorVcsProviderRegistry::Get().SetRegistrationObserver({});
+    auto& registry = Editor::EditorVcsProviderRegistry::Get();
+    registry.SetRegistrationObserver({});
+    if (registry.RemoteOperationRunner() == &m_RemoteOperations)
+        registry.SetRemoteOperationRunner(nullptr);
     Shutdown();
 }
 
@@ -43,10 +51,16 @@ EditorVersionControlService::AddListener(Listener cb)
     return m_StatusChanged.Subscribe(std::move(cb));
 }
 
+Editor::SceneVersionControl* EditorVersionControlService::SceneOf(const EditorContext* context)
+{
+    return context && !context->UIReplayActive && context->VcsService ? &context->VcsService->Scene() : nullptr;
+}
+
 void EditorVersionControlService::Broadcast()
 {
+    m_Scene.NotifyStatusPolled();
     // Invoke keeps the subscriber list alive through a local shared_ptr, so a
-    // status thread already inside here does not follow freed state if the
+    // status poll already inside here does not follow freed state if the
     // service is destroyed mid-broadcast.
     m_StatusChanged.Invoke();
 }
@@ -67,6 +81,16 @@ void EditorVersionControlService::NotifyProvidersReady()
 
 void EditorVersionControlService::PumpDeferredWork()
 {
+    // Polls are due by time, so every tick checks them, also a tick with no
+    // deferred work.
+    m_StatusPolls.PollWhenDue(std::chrono::steady_clock::now());
+    RunDeferredProviderWork();
+    // Last, so the scene never asks a provider that this tick shuts down.
+    m_Scene.Update();
+}
+
+void EditorVersionControlService::RunDeferredProviderWork()
+{
     if (m_PendingDisconnects.empty() && !m_ReinitPending)
         return;
 
@@ -77,6 +101,9 @@ void EditorVersionControlService::PumpDeferredWork()
     const bool reinit = m_ReinitPending && m_ProvidersReady;
     if (reinit)
         m_ReinitPending = false;
+
+    if (!disconnects.empty())
+        StopProviderJobs();
 
     for (IVCSIntegration* replaced : disconnects)
     {
@@ -91,8 +118,16 @@ void EditorVersionControlService::PumpDeferredWork()
         ReinitializeProviders();
 }
 
+void EditorVersionControlService::StopProviderJobs()
+{
+    m_RemoteOperations.CancelAndWait();
+    m_Scene.StopJobs();
+}
+
 void EditorVersionControlService::ShutdownIntegrations()
 {
+    StopProviderJobs();
+
     // Shut down every registered integration to allow clean re-init (e.g.
     // when switching projects or VCS types).
     for (const auto& provider : Editor::EditorVcsProviderRegistry::Get().Snapshot())
@@ -149,18 +184,13 @@ void EditorVersionControlService::ReinitializeProviders()
     if (!registry.TryGet(typeId, provider))
         return;
 
-    if (provider.Initialize(m_ProjectRoot, [this]() { Broadcast(); }))
+    if (provider.Initialize(m_ProjectRoot, m_StatusPolls, [this]() { Broadcast(); }))
     {
         // The one success line for the whole claim path — first detection,
         // gate-open detection, and re-detects all land here.
         Logger::Log::Info("VCS: provider '{}' claimed workspace {}", typeId, m_ProjectRoot.string());
-        // The provider's background poll thread waits one full polling
-        // interval before its first status query, so listeners would read a
-        // stale empty ("Clean") snapshot for up to that interval right after
-        // a claim. Kick an eager refresh so untracked/modified badges land
-        // within one git-status duration of the claim instead. RefreshStatus
-        // wakes the poll thread; its completion fires the status-changed
-        // callback wired above, which re-broadcasts with real data.
+        // Until the first poll ends, listeners read an empty ("Clean") snapshot. RefreshStatus asks
+        // for a poll at the next tick; its end fires the status-changed callback, which broadcasts.
         if (provider.Integration)
             provider.Integration().RefreshStatus();
         Broadcast(); // initial refresh for the newly-connected repository

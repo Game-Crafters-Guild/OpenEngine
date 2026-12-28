@@ -1,0 +1,84 @@
+---
+title: Recording frame times in the Player
+description: Save a bounded run of desktop Player frame times, CPU phases, queue submissions and optional GPU pass measurements to JSON.
+---
+
+Run the desktop Player with a game configuration and an existing output folder. A relative report path uses the folder where you started the command. The Player checks the output folder before gameplay. After the run it writes a temporary file beside the destination and replaces the destination only after the write succeeds. Use a fresh filename for each run and check the exit code before reading it.
+
+```text title="Record 300 frames after a 120-frame warmup"
+Player --config game.config --asset-root Assets --scene Scenes/Main.scene --vsync off --perf-warmup 120 --perf-frames 300 --perf-report frames.json
+```
+
+The Player loads the scene and waits for startup readiness before counting warmup frames. It uses the scene's active game camera. Scripts and simulation continue to run. Use a scene with a repeatable camera path and compare the first and last camera poses in the report. If the game loads another scene before the startup scene is ready, or in the frame that reveals it, the Player waits for that load too, and `scene` in the report still names the startup scene. If that load waits for the game's `Reveal()`, the Player gives no report until the game calls it.
+
+| Option | Effect |
+| --- | --- |
+| `--perf-report <file>` and `--perf-frames <count>` | Supply both. Record 1 to 4096 frames. |
+| `--perf-warmup <count>` | Discard 0 to 4096 ready frames before recording. The default is 60. |
+| `--perf-no-passes` | Keep CPU, presentation and submission statistics without collecting per-pass GPU profiles. Use this mode first when comparing throughput. |
+| `--perf-pipeline-statistics` | Request GPU work counts for each pass and draw producer. Omit `--headless` and `--perf-no-passes`. |
+| `--scene <path>` | Override the startup scene for this run. The path is relative to the asset root. |
+| `--vsync on` or `--vsync off` | Override the game's presentation request for this run. The display or compositor can still pace presentation. |
+
+For CPU-only simulation, use [headless mode](../getting-started/running-headless.mdx). With `--unpaced`, the simulation still advances by the fixed step. The report measures elapsed wall time.
+
+```text title="Record CPU time in a headless run"
+Player --config game.config --asset-root Assets --headless --unpaced --perf-report cpu.json --perf-frames 300
+```
+
+## Read the result
+
+- `periodMs` reports the median, 95th and 99th percentiles by nearest rank, and the maximum. The top-level `framesOverTwiceMedian` counts measured periods strictly longer than twice the reported median. Each entry in `frames` contains an elapsed period and the CPU phases. The period spans update starts, with the last interval ending at loop exit if no later update runs. The CPU phases include waits. Avoid adding them to the period.
+- `sync` contains the frame-slot fence wait, image acquisition and presentation times when available. `lastGpuPeriodMs` measures the spacing of GPU frame ends, including idle gaps. The device reports this value later as a frame slot returns. A missing reading is null.
+- Each frame's `view` gives the internal render size (`renderWidth`, `renderHeight`), output size (`outputWidth`, `outputHeight`) in pixels and the color target's sample count (`colorSamples`, 1 for single sampling). Compare these values across runs. Display density and dynamic resolution can change the internal size even when `device.width` and `device.height` stay fixed. Headless frames and frames without a single identifiable world view report `null`.
+- `device.requestedVsync` is the VSync value at the first measured frame, after a change in the player settings too. `device.displayPaced` says whether the swapchain in use shows each frame at a refresh of the display. `device.frameRateLimit` is the player's limit in frames per second, 0 for none.
+- `device.graphicsFamily` and `device.computeFamily` describe hardware queue families. `device.asyncComputeEnabled` says whether this frame stream maps compute to a separate queue. A device can expose a separate family with async compute disabled. Even when enabled, the scheduler may run some or all compute passes on graphics.
+- `graph` includes CPU time for compilation, scheduling, barriers and submissions. Some of these intervals nest. `computeSubmissions` counts actual compute submissions and `queueWaits` counts cross-queue timeline waits in that frame's submissions. Each submission waits at most once per other queue. A producer from an earlier frame may have finished already, so the wait count can vary even with the same passes. A wait count gives no duration.
+- `graph.recordAndSubmitMs` measures CPU wall time from the end of submission planning through command recording and submission. It includes worker joins, barrier recording (`barrierEmitMs`) and queue calls (`submitMs`). Avoid adding these times together. `workerPasses` counts passes that used parallel recording, including any the calling thread recorded as part of the job. A zero means all recording ran inline. This is normal for a small scene: a pass with few draws records inline, and so does a large pass that is the only one of its submission.
+- `lastExtraction` gives the latest completed world extraction available to a rendered frame. It can repeat across frames and is null before the first extraction. Headless rows omit it. `totalMs` measures the extraction. A fast or delta update reports dirty entities patched (`patched`) and rows refreshed separately (`refreshed`). The `delta` flag marks an incremental update of changed records, and `deltaPrepared` counts the records it prepared. A structural edit can also trigger a full update. The `escalationBits` field records the reasons for leaving the fast path.
+- Match `gpuProfiles` to `frames` by `graphFrame`. The Player collects delayed results for a bounded number of extra frames outside the sample. Compare the number of profiles, resolved passes and failed reads before using GPU results. Headless runs have no profiles. A build without GPU profiling can still report CPU times.
+- Each pass gives its declared queue and the physical queue selected for that frame. Queue values are 0 for graphics, 1 for compute and 2 for transfer. Device queue family indices are separate. A compute pass can run on graphics.
+- `skipped` lists passes that reported a skip and its reason (0 cached, 1 deferred, 2 missing input). `scopes` lists any recorded work inside passes. Each `passRow` indexes the profile's `passes` array from zero. The pass already includes that work.
+- A GPU span can cover several passes sharing an encoder. The renderer counts shared spans once in `distinctSpanGpuMs`. Distinct spans can overlap too. Use the frame period for throughput comparisons. Use pass timings to locate work for investigation.
+
+## Count GPU work
+
+Use a separate run to find passes that process many primitives or shade many fragments. On a Vulkan device with pipeline statistics enabled, the renderer records every pass inline and inserts extra queries. This changes CPU and GPU timing. Omit the flag when you measure throughput.
+
+```text title="Collect pipeline statistics for 30 frames"
+Player --config game.config --asset-root Assets --perf-report work.json --perf-frames 30 --perf-pipeline-statistics
+```
+
+The report includes a top-level `pipelineStatistics` object only when you request counters. It records `requested`, `supported`, and `enabled`. When `enabled` is true, avoid comparing the CPU and GPU times with a run that had counters off. Metal and Vulkan devices without query support report `supported: false` and `enabled: false`. The Player can still report timestamps. A build without GPU profiling has no GPU profiles.
+
+For each entry in `gpuProfiles`, `pipelineStatistics.measuredPasses` and `pipelineStatistics.measuredScopes` count the rows that have counters. Compare them with the lengths of `passes` and `scopes`. A named scope groups work from one draw producer. A scope ending in `.Other` includes draws without a registered producer and work outside draws. Use `passRow` to find the parent pass. When a pass has `stats` and scope rows, the counters in those rows add up to the pass counters. Count the pass or its scopes once.
+
+- A measured row has a `stats` object. Check `inputAssemblyVertices`, `inputAssemblyPrimitives`, `vertexShaderInvocations`, `clippingInvocations`, and `clippingPrimitives` for geometry work. Check `fragmentShaderInvocations` and `computeShaderInvocations` for shader work. Multiple fragments can cover the same pixel.
+- A row without counters has `statsMissing`. The device can lack support (`unsupported`), the pass can run outside the graphics queue (`notGraphicsQueue`), or the frame can exhaust its queries (`queriesUsedUp`). The other reasons are `off` for inactive counters and `notReady` for a pending result. Only a zero in `stats` means the GPU measured zero.
+
+## Locate CPU time in a rendered frame
+
+If a frame has a long `renderMs`, compare its `renderStages` with those of a typical frame. These six consecutive intervals measure CPU time in milliseconds, including waits. The Player records them even with `--perf-no-passes`. Headless frames omit `renderStages` and `graph`.
+
+| Field in `renderStages` | What the host does |
+| --- | --- |
+| `beginFrameMs` | Start rendering and wait for the device to finish `BeginFrame`. |
+| `prepareMs` | Prepare the camera, render targets, lights, and UI before building the graph. |
+| `buildFrameGraphMs` | Declare the frame's passes and resources in `BuildFrameGraph`. |
+| `compositeMs` | Set up the final image, overlays, and remaining passes before execution. |
+| `executeMs` | Execute the graph, including command recording and submission. |
+| `finishMs` | Finish the frame after graph execution through the return from `Present`. |
+
+The six intervals cover the host's part of `renderMs`. The Player can also spend time outside the host. Times in `sync` and `graph` overlap these intervals. For example, `executeMs` includes `graph.recordAndSubmitMs`. Adding the two would count that work twice.
+
+If `executeMs` grows, check the plan for that frame in `graph`.
+
+- `compiledPlans` is 1 for a new plan and 0 for a reuse.
+- `planReuses` is 1 when the graph reuses a plan and 0 otherwise. A lookup and restore still take time in `compileMs`. DebugFast can also compile a plan to check a reuse. The report counts that frame as a reuse.
+- `retainedPlanBytes` measures the CPU memory that the graph reserves for plans. It includes storage that the graph can reuse after it drops a plan.
+
+## Compare runs
+
+For comparisons, keep the build, hardware, scene, camera, resolution, frame cap and background activity consistent. Use Release builds. Record the build revision and GPU model alongside the files. Use a separate run for pass profiling, which adds overhead.
+
+Run other captures separately. Remove `--quit-after`, movie, screenshot and file or texture list flags, and turn off `GE_RG_DIAG` and `GE_FRAME_TRACE`. If the game exits early, the camera is unavailable on a ready windowed frame, or the report cannot be written, check the Player log and the nonzero exit code.

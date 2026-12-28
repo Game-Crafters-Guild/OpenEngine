@@ -14,13 +14,17 @@
 #include "Engine/Build/CancellableShellProcess.h"
 #include "EngineLogCapture.h"
 #include "OpenDescriptors.h"
+#include "VCSProcessTreeTestSupport.h"
 
 #include "Platform/Process.h"
+#include "Platform/ProcessTree.h"
 #include "Platform/Shell.h"
 #include "Types/ParseNumber.h"
 #include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
+#include "../HangGuard.h"
+#include "../InheritablePipe.h"
 #include "../ScopedCurrentPath.h"
 #include "../TestEnvVar.h"
 #include "../TestTempDir.h"
@@ -49,7 +53,7 @@
 #  include <windows.h>
 #else
 #  include <cerrno>
-#  include <ctime>
+#  include <fcntl.h>
 #  include <signal.h>
 #  include <stdexcept>
 #  include <unistd.h>
@@ -472,6 +476,17 @@ TEST(RunProcessCapturedTests, ChildInheritsOnlyItsOutputPipe)
     EXPECT_EQ(result.exitCode, 0) << result.output;
     EXPECT_NE(result.output.find("holds=0"), std::string::npos) << result.output;
 }
+#elif defined(__APPLE__)
+TEST(RunProcessCapturedTests, ChildInheritsOnlyItsOutputPipe)
+{
+    const GameEngine::TestUtils::InheritablePipe pipe;
+    ASSERT_TRUE(pipe.IsValid());
+
+    const ShellProcessResult result = RunProcessCaptured(
+        "/bin/sh", {"-c", GameEngine::TestUtils::kExitZeroWithoutDescriptor, pipe.WriteEnd()}, kArgvEchoTimeout);
+
+    EXPECT_EQ(result.exitCode, 0) << "the child holds the pipe of another thread: " << result.output;
+}
 #endif
 
 TEST(RunProcessCapturedTests, MissingExecutableFailsWithoutOutput)
@@ -891,35 +906,56 @@ TEST(CancellableShellProcessTests, ArgvRunCancelEndsARunInTheMiddleOfItsPayload)
     ProcessLaunch launch = ProbeLaunch({"read-then-sleep", "4096"});
     launch.StdinPayload.assign(1024u * 1024u, 'p');
     std::atomic<bool> sawRead{false};
+    std::chrono::steady_clock::time_point readAt;
     CancellableShellProcess proc;
-    const auto begin = std::chrono::steady_clock::now();
 
     const ShellProcessResult result = proc.Run(
         launch, [&sawRead] { return sawRead.load(); },
-        [&sawRead](const std::string& line) {
-            if (line == "read=4096")
-                sawRead.store(true);
+        [&sawRead, &readAt](const std::string& line) {
+            if (line != "read=4096")
+                return;
+            readAt = std::chrono::steady_clock::now();
+            sawRead.store(true);
         });
-    const auto elapsed = std::chrono::steady_clock::now() - begin;
+    const auto elapsed = std::chrono::steady_clock::now() - readAt;
 
     EXPECT_TRUE(sawRead.load());
     EXPECT_TRUE(result.cancelled);
-    EXPECT_LT(elapsed, std::chrono::seconds(10));  // the child sleeps 30 s unless killed
+    EXPECT_LT(elapsed, std::chrono::seconds(10));  // after its line the child sleeps 30 s unless killed
 }
 
-// POSIX only: the descriptor count, the thread CPU clock and three of the probe modes that these tests start exist off
-// Windows only.
+// POSIX only: the descriptor count and three of the probe modes that these tests start exist off Windows only.
 #if !defined(_WIN32)
 namespace {
 using GameEngine::Testing::OpenDescriptorCount;
 
-// CPU seconds that the calling thread used.
-double ThreadCpuSeconds()
+// Counts the passes of the argv Run()'s poll loop: Run() calls its cancel callback once a
+// pass until the run is cancelled.
+struct LoopPasses
 {
-    timespec now{};
-    ::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now);
-    return static_cast<double>(now.tv_sec) + static_cast<double>(now.tv_nsec) / 1e9;
-}
+    std::chrono::steady_clock::time_point begin = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point last = begin;
+    int count = 0;
+
+    void Count()
+    {
+        ++count;
+        last = std::chrono::steady_clock::now();
+    }
+
+    // The most passes a loop that waits makes: one per poll() wait waited out, one more, and the
+    // passes for ready pipes. A busy machine only makes fewer; a loop that does not wait makes thousands.
+    int HonestMost() const
+    {
+        const auto waitedMs = std::chrono::duration_cast<std::chrono::milliseconds>(last - begin).count();
+        return static_cast<int>(waitedMs / kPollWaitMs) + 1 + kReadyPasses;
+    }
+
+    // The wait of one pass when no pipe is ready: kPollMs in CancellableShellProcess.cpp.
+    static constexpr int kPollWaitMs = 15;
+    // A few payload chunks, output lines and end-of-file wake-ups, with room to spare.
+    static constexpr int kReadyPasses = 32;
+};
 } // namespace
 
 // POSIX only: the Windows arm writes a payload on a thread, and a throw that leaves Run()
@@ -930,19 +966,20 @@ TEST(CancellableShellProcessTests, ArgvRunLeavesNoChildAndNoPipeWhenTheLineCallb
     launch.StdinPayload.assign(1024u * 1024u, 'p');
     const int openBefore = OpenDescriptorCount();
     pid_t child = -1;
+    std::chrono::steady_clock::time_point throwAt;
     CancellableShellProcess proc;
-    const auto begin = std::chrono::steady_clock::now();
 
     EXPECT_THROW(proc.Run(launch, NeverCancel,
-                          [&child](const std::string& line)
+                          [&child, &throwAt](const std::string& line)
                           {
                               child = static_cast<pid_t>(std::stoi(line.substr(4)));  // "pid=<n>"
+                              throwAt = std::chrono::steady_clock::now();
                               throw std::runtime_error("the line callback failed");
                           }),
                  std::runtime_error);
-    const auto elapsed = std::chrono::steady_clock::now() - begin;
+    const auto elapsed = std::chrono::steady_clock::now() - throwAt;
 
-    EXPECT_LT(elapsed, std::chrono::seconds(10));  // the child sleeps 30 s unless killed
+    EXPECT_LT(elapsed, std::chrono::seconds(10));  // after its line the child sleeps 30 s unless killed
     ASSERT_GT(child, 0);
     errno = 0;
     EXPECT_EQ(::kill(child, 0), -1) << "the child is alive or not reaped";
@@ -964,32 +1001,46 @@ TEST(CancellableShellProcessTests, ArgvRunWaitsWithoutSpinningAfterTheChildClose
     ProcessLaunch launch = ProbeLaunch({"stdin-closed", "1000"});
     launch.StdinPayload.assign(1024u * 1024u, 'p');
     std::vector<std::string> lines;
-    const double cpuBefore = ThreadCpuSeconds();
+    CancellableShellProcess proc;
+    LoopPasses passes;
 
-    const ShellProcessResult result = RunCollecting(launch, lines);
-    const double cpuSeconds = ThreadCpuSeconds() - cpuBefore;
+    const ShellProcessResult result = proc.Run(
+        launch,
+        [&passes]
+        {
+            passes.Count();
+            return false;
+        },
+        [&lines](const std::string& line) { lines.push_back(line); });
 
     EXPECT_EQ(result.exitCode, 0) << result.stderrTail;
     EXPECT_EQ(lines, (std::vector<std::string>{"closed"}));
-    EXPECT_LT(cpuSeconds, 0.25) << "the run loop used the CPU while it waited on the child";
+    RecordProperty("loopPasses", passes.count);
+    EXPECT_LE(passes.count, passes.HonestMost()) << "the run loop did not wait while it waited on the child";
 }
 
 TEST(CancellableShellProcessTests, ArgvRunWaitsWithoutSpinningWhileThePayloadWaitsForRoom)
 {
     // The child reads 4 KiB of a 1 MiB payload and no more; the run is cancelled after 1 s.
-    // A poll loop that does not wait while the pipe is full uses the CPU for that second.
+    // A poll loop that does not wait while the pipe is full makes thousands of passes in that second.
     ProcessLaunch launch = ProbeLaunch({"read-then-sleep", "4096"});
     launch.StdinPayload.assign(1024u * 1024u, 'p');
     CancellableShellProcess proc;
-    const auto cancelAt = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-    const double cpuBefore = ThreadCpuSeconds();
+    LoopPasses passes;
+    const auto cancelAt = passes.begin + std::chrono::seconds(1);
 
     const ShellProcessResult result = proc.Run(
-        launch, [cancelAt] { return std::chrono::steady_clock::now() > cancelAt; }, [](const std::string&) {});
-    const double cpuSeconds = ThreadCpuSeconds() - cpuBefore;
+        launch,
+        [&passes, cancelAt]
+        {
+            passes.Count();
+            return passes.last > cancelAt;
+        },
+        [](const std::string&) {});
 
     EXPECT_TRUE(result.cancelled);
-    EXPECT_LT(cpuSeconds, 0.05) << "the run loop used the CPU while the payload waited for room";
+    RecordProperty("loopPasses", passes.count);
+    EXPECT_LE(passes.count, passes.HonestMost()) << "the run loop did not wait while the payload waited for room";
 }
 
 TEST(CancellableShellProcessTests, ArgvRunNeverWaitsInAWriteWhileTheChildWritesBetweenReads)
@@ -1009,6 +1060,252 @@ TEST(CancellableShellProcessTests, ArgvRunNeverWaitsInAWriteWhileTheChildWritesB
     EXPECT_EQ(result.exitCode, 0) << result.stderrTail;
     const std::vector<std::string> expected = {std::string(kLineBytes, 'o'), "bytes=" + std::to_string(payload.size() - 4096u)};
     EXPECT_EQ(lines, expected);
+}
+#endif
+
+namespace {
+using GameEngine::Tests::kHangGuard;
+// A descendant holds the output for this time when nothing ends it. A wait for its end stops at the hang guard, so a
+// descendant that is gone by then was ended.
+constexpr std::chrono::seconds kDescendantLife = kHangGuard * 2;
+const std::string kDescendantLifeMs = std::to_string(std::chrono::milliseconds(kDescendantLife).count());
+// The time that a wrong end of a process that must go on gets to show.
+constexpr std::chrono::milliseconds kWrongEndShowsWithin{1000};
+
+// A canceled run whose child started a descendant that holds the output, and then exited.
+struct RunWithADescendant
+{
+    ShellProcessResult Result;
+    std::chrono::steady_clock::duration UntilTheReturn{};
+    std::optional<GameEngine::VCSTestSupport::WatchedProcess> Descendant;
+};
+
+// Fills `run`. `mode` is the probe mode that starts the descendant. The cancel comes when the child says that it is
+// done.
+void CancelARunWithADescendant(const char* mode, bool cancelEndsProcessTree, RunWithADescendant& run)
+{
+    const GameEngine::TestUtils::ScopedTempDir folder(
+        GameEngine::TestUtils::MakeUniqueTempDirectory("cancel-process-tree"));
+    const std::filesystem::path pidFile = folder.Path() / "pids.txt";
+    ProcessLaunch launch = ProbeLaunch({mode, kDescendantLifeMs, pidFile.string()});
+    launch.CancelEndsProcessTree = cancelEndsProcessTree;
+    bool isChildDone = false;
+    CancellableShellProcess proc;
+    const auto begin = std::chrono::steady_clock::now();
+    run.Result = proc.Run(
+        launch, [&isChildDone] { return isChildDone; },
+        [&](const std::string& line)
+        {
+            if (line != "parent-done")
+                return;
+            isChildDone = true;
+            if (const auto pids = GameEngine::VCSTestSupport::TryReadPidFile(pidFile))
+                run.Descendant.emplace(pids->Grandchild);
+        });
+    run.UntilTheReturn = std::chrono::steady_clock::now() - begin;
+}
+} // namespace
+
+// The script of an export waits for a tool that holds a file. Windows does not remove a file that a program holds.
+TEST(CancellableShellProcessTests, ArgvRunCancelEndsTheToolOfAScriptAndFreesItsFile)
+{
+    const GameEngine::TestUtils::ScopedTempDir folder(
+        GameEngine::TestUtils::MakeUniqueTempDirectory("cancel-process-tree"));
+    const std::filesystem::path pidFile = folder.Path() / "pids.txt";
+    const std::filesystem::path heldFile = folder.Path() / "content.gepak";
+    // One line that both shells read.
+    const std::filesystem::path script = folder.Path() / "export.cmd";
+    std::ofstream(script) << '"' << ProbePath().string() << "\" child-tree " << kDescendantLifeMs << " \""
+                          << pidFile.string() << "\" > \"" << heldFile.string() << "\"\n";
+#if defined(_WIN32)
+    ProcessLaunch launch{.Executable = "cmd", .Arguments = {"/d", "/c", script.string()}};
+#else
+    ProcessLaunch launch{.Executable = "sh", .Arguments = {script.string()}};
+#endif
+    launch.CancelEndsProcessTree = true;
+    GameEngine::VCSTestSupport::WatchedChildTree tool;
+    CancellableShellProcess proc;
+
+    const ShellProcessResult result = proc.Run(launch, [&] { return tool.Open(pidFile); }, nullptr);
+
+    ASSERT_TRUE(tool.Child.has_value()) << "the probe wrote no process ids: " << result.stderrTail;
+    EXPECT_TRUE(result.cancelled);
+    ASSERT_TRUE(tool.Child->WaitUntilDead(kHangGuard)) << "the tool goes on after the cancel";
+    ASSERT_TRUE(tool.Grandchild->WaitUntilDead(kHangGuard)) << "the child of the tool goes on after the cancel";
+    std::error_code error;
+    std::filesystem::remove(heldFile, error);
+    EXPECT_FALSE(error) << "the file is held after the cancel: " << error.message();
+}
+
+// A program can leave a process behind for later work. Only a cancel ends it.
+TEST(CancellableShellProcessTests, ArgvRunWithNoCancelLeavesADescendantOfALaunchThatAsksForTheTree)
+{
+    ProcessLaunch launch = ProbeLaunch({"stdin-holder", kDescendantLifeMs});
+    launch.CancelEndsProcessTree = true;
+    ProbeDescendant descendant;
+    CancellableShellProcess proc;
+
+    const ShellProcessResult result =
+        proc.Run(launch, NeverCancel, [&descendant](const std::string& line) { descendant.OpenFromLine(line); });
+
+    EXPECT_EQ(result.exitCode, 0) << result.stderrTail;
+    ASSERT_TRUE(descendant.IsOpen()) << "the probe named no descendant";
+    std::this_thread::sleep_for(kWrongEndShowsWithin);
+    EXPECT_TRUE(descendant.IsAlive()) << "the end of the run ended the process";
+}
+
+#if defined(_WIN32)
+// The system closes the handles of a program that ends, also in a crash, so the tools of an editor end with it. The
+// first hold stands for an editor that is in a job itself.
+TEST(ProcessTreeTests, AProgramThatIsInAJobAlreadyIsHeldAndEndsWithTheObject)
+{
+    std::wstring commandLine = L"\"" + ProbePath().wstring() + L"\" linger " +
+                               std::to_wstring(std::chrono::milliseconds(kDescendantLife).count());
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION program{};
+    ASSERT_TRUE(::CreateProcessW(nullptr, commandLine.data(), nullptr, nullptr, FALSE,
+                                 CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &startup, &program));
+    const GameEngine::VCSTestSupport::WatchedProcess watched(program.dwProcessId);
+    GameEngine::Platform::ProcessTree job;
+    {
+        GameEngine::Platform::ProcessTree tree;
+        EXPECT_TRUE(job.Hold(program.hProcess));
+        EXPECT_TRUE(tree.Hold(program.hProcess)) << "error " << ::GetLastError();
+        ::ResumeThread(program.hThread);
+        EXPECT_TRUE(watched.IsAlive());
+    }
+    ::CloseHandle(program.hThread);
+    ::CloseHandle(program.hProcess);
+
+    EXPECT_TRUE(watched.WaitUntilDead(kHangGuard)) << "the program goes on after the end of its tree";
+}
+#endif
+
+#if !defined(_WIN32)
+// SIGKILL follows SIGTERM, so a process that ignores SIGTERM ends too.
+TEST(CancellableShellProcessTests, ArgvRunCancelEndsADescendantThatIgnoresSigterm)
+{
+    RunWithADescendant run;
+    CancelARunWithADescendant("spawn-stubborn-linger", true, run);
+
+    ASSERT_TRUE(run.Descendant.has_value()) << "the probe wrote no process ids: " << run.Result.stderrTail;
+    EXPECT_TRUE(run.Result.cancelled);
+    EXPECT_LT(run.UntilTheReturn, kHangGuard) << "Run() waited for the descendant";
+    EXPECT_TRUE(run.Descendant->WaitUntilDead(kHangGuard)) << "the descendant goes on after the cancel";
+}
+
+// Ninja gives each compiler a process group of its own, so a signal to the group of the child does not reach it.
+TEST(CancellableShellProcessTests, ArgvRunCancelEndsADescendantInItsOwnGroup)
+{
+    RunWithADescendant run;
+    CancelARunWithADescendant("spawn-own-group-linger", true, run);
+
+    ASSERT_TRUE(run.Descendant.has_value()) << "the probe wrote no process ids: " << run.Result.stderrTail;
+    EXPECT_TRUE(run.Result.cancelled);
+    EXPECT_LT(run.UntilTheReturn, kHangGuard) << "Run() waited for the descendant";
+    EXPECT_TRUE(run.Descendant->WaitUntilDead(kHangGuard)) << "the descendant goes on after the cancel";
+}
+#endif
+
+// A dotnet launch can start servers that other builds use. They hold the output, and the cancel leaves them.
+TEST(CancellableShellProcessTests, ArgvRunCancelLeavesADescendantOfALaunchThatDoesNotAskForTheTree)
+{
+    RunWithADescendant run;
+    CancelARunWithADescendant("spawn-detached-linger", false, run);
+
+    ASSERT_TRUE(run.Descendant.has_value()) << "the probe wrote no process ids: " << run.Result.stderrTail;
+    EXPECT_TRUE(run.Result.cancelled);
+    EXPECT_LT(run.UntilTheReturn, kHangGuard) << "Run() waited for the descendant";
+    EXPECT_TRUE(run.Descendant->IsAlive()) << "the cancel ended a process that can serve other builds";
+}
+
+#if !defined(_WIN32)
+// The C# runtime handles SIGTERM with a write to a pipe. A child before its exec is a copy of this process and shares
+// the pipe, so a signal to that child would end the editor.
+TEST(CancellableShellProcessTests, ShellRunCancelAtTheFirstLookSignalsNoCopyOfThisProcess)
+{
+    static int writeEnd = -1;
+    int ends[2] = {-1, -1};
+    ASSERT_EQ(::pipe(ends), 0);
+    ASSERT_EQ(::fcntl(ends[0], F_SETFL, O_NONBLOCK), 0);
+    writeEnd = ends[1];
+    struct sigaction writeToThePipe{};
+    writeToThePipe.sa_handler = [](int) { [[maybe_unused]] const ssize_t written = ::write(writeEnd, "x", 1); };
+    struct sigaction before{};
+    ASSERT_EQ(::sigaction(SIGTERM, &writeToThePipe, &before), 0);
+    constexpr int kRuns = 5; // most of them reach the child before its exec when nothing prevents it
+    int canceledRuns = 0;
+    for (int run = 0; run < kRuns; ++run)
+    {
+        CancellableShellProcess proc;
+        canceledRuns += proc.Run("sleep 1", {}, [] { return true; }, nullptr).cancelled ? 1 : 0;
+    }
+    ::sigaction(SIGTERM, &before, nullptr);
+    char byte = 0;
+    const ssize_t got = ::read(ends[0], &byte, 1);
+    ::close(ends[0]);
+    ::close(ends[1]);
+
+    EXPECT_EQ(canceledRuns, kRuns);
+    EXPECT_LT(got, 0) << "the signal of a cancel reached a child that was still a copy of this process";
+}
+
+// An export compiles its Metal libraries with xargs, which is a descendant of the shell.
+TEST(CancellableShellProcessTests, ShellRunCancelEndsADescendantOfTheShell)
+{
+    std::optional<GameEngine::VCSTestSupport::WatchedProcess> descendant;
+    CancellableShellProcess proc;
+    const auto begin = std::chrono::steady_clock::now();
+    const ShellProcessResult result = proc.Run(
+        "sleep " + std::to_string(kDescendantLife.count()) + " & echo $!; wait", {},
+        [&descendant] { return descendant.has_value(); },
+        [&descendant](const std::string& line)
+        {
+            if (const auto pid = GameEngine::ParseUnsigned(line))
+                descendant.emplace(*pid);
+        });
+    const auto untilTheReturn = std::chrono::steady_clock::now() - begin;
+
+    ASSERT_TRUE(descendant.has_value()) << "the shell wrote no process id: " << result.output;
+    EXPECT_TRUE(result.cancelled);
+    EXPECT_LT(untilTheReturn, kHangGuard) << "Run() waited for the descendant";
+    EXPECT_TRUE(descendant->WaitUntilDead(kHangGuard)) << "the descendant goes on after the cancel";
+}
+
+// The shell closes its output and goes on. The run then waits for the end of the shell only, and Kill() still ends the
+// tree. "set -m" gives the descendant a process group of its own.
+TEST(CancellableShellProcessTests, ShellRunKillEndsTheTreeOfAShellThatClosedItsOutput)
+{
+    std::optional<GameEngine::VCSTestSupport::WatchedProcess> descendant;
+    std::atomic<bool> isDescendantStarted{false};
+    std::atomic<bool> hasReturned{false};
+    CancellableShellProcess proc;
+    std::thread killer([&] {
+        while (!isDescendantStarted && !hasReturned)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        std::this_thread::sleep_for(std::chrono::milliseconds(200)); // the shell closes its output in this time
+        proc.Kill();
+    });
+    const auto begin = std::chrono::steady_clock::now();
+    const ShellProcessResult result = proc.Run(
+        "trap '' TERM; set -m; sleep " + std::to_string(kDescendantLife.count()) +
+            " >/dev/null 2>&1 & echo $!; exec >/dev/null 2>&1; wait",
+        {}, NeverCancel,
+        [&](const std::string& line)
+        {
+            if (const auto pid = GameEngine::ParseUnsigned(line))
+                descendant.emplace(*pid);
+            isDescendantStarted = descendant.has_value();
+        });
+    const auto untilTheReturn = std::chrono::steady_clock::now() - begin;
+    hasReturned = true;
+    killer.join();
+
+    ASSERT_TRUE(descendant.has_value()) << "the shell wrote no process id: " << result.output;
+    EXPECT_TRUE(result.cancelled);
+    EXPECT_LT(untilTheReturn, kHangGuard) << "Run() waited for the shell, which ignores SIGTERM";
+    EXPECT_TRUE(descendant->WaitUntilDead(kHangGuard)) << "the descendant goes on after the cancel";
 }
 #endif
 
@@ -1035,6 +1332,22 @@ TEST(CancellableShellProcessTests, ArgvRunReturnsWhenTheChildExitsThoughADescend
     ASSERT_TRUE(descendant.IsOpen()) << "the probe named no descendant";
     EXPECT_TRUE(descendant.IsAlive()) << "Run() waited for the descendant that holds the child's stdin";
 }
+
+#if defined(__APPLE__)
+TEST(CancellableShellProcessTests, ArgvRunChildInheritsOnlyItsOwnPipeEnds)
+{
+    const GameEngine::TestUtils::InheritablePipe pipe;
+    ASSERT_TRUE(pipe.IsValid());
+    ProcessLaunch launch;
+    launch.Executable = "/bin/sh";
+    launch.Arguments = {"-c", GameEngine::TestUtils::kExitZeroWithoutDescriptor, pipe.WriteEnd()};
+    std::vector<std::string> lines;
+
+    const ShellProcessResult result = RunCollecting(launch, lines);
+
+    EXPECT_EQ(result.exitCode, 0) << "the child holds the pipe of another thread: " << result.stderrTail;
+}
+#endif
 
 #if defined(_WIN32)
 TEST(CancellableShellProcessTests, ArgvRunChildInheritsOnlyItsOwnPipeEnds)
@@ -1173,6 +1486,57 @@ TEST(CancellableShellProcessTests, ShellRunStartsTheCommandProcessorByItsFullPat
     EXPECT_FALSE(expected.empty());
     EXPECT_TRUE(GameEngine::EqualsIgnoreCase(GameEngine::PathToUtf8(GameEngine::PathFromUtf8(firstWord)), expected))
         << result.output;
+}
+
+// The shell waits for the file "tried", for at most about 60 s, so it runs while the test replaces the file.
+TEST(CancellableShellProcessTests, ShellRunHoldsNoFileThatThisProcessHadOpenAtTheStart)
+{
+    const GameEngine::TestUtils::ScopedTempDir directory(
+        GameEngine::TestUtils::MakeUniqueTempDirectory("csp shell file"));
+    const std::filesystem::path target = directory.Path() / "target";
+    const std::filesystem::path written = directory.Path() / "written";
+    std::ofstream(target) << "old";
+    std::ofstream file(written); // its handle is inheritable
+    ASSERT_TRUE(file.is_open());
+    std::vector<std::string> lines;
+    std::optional<DWORD> replaceError;
+    const auto replaceAfterTheFirstLine = [&](const std::string& line) {
+        lines.push_back(line);
+        if (replaceError)
+            return;
+        file.close();
+        const BOOL replaced = ::MoveFileExW(written.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING);
+        replaceError = replaced ? ERROR_SUCCESS : ::GetLastError();
+        std::ofstream(directory.Path() / "tried");
+    };
+    CancellableShellProcess proc;
+
+    const ShellProcessResult result =
+        proc.Run("echo started& (for /L %i in (1,1,60) do @if not exist tried ping -n 2 127.0.0.1 >nul)& "
+                 "echo ended& exit 7",
+                 directory.Path(), NeverCancel, replaceAfterTheFirstLine);
+
+    EXPECT_EQ(replaceError, std::optional<DWORD>(ERROR_SUCCESS)) << "the shell holds the file of this process";
+    EXPECT_EQ(lines, (std::vector<std::string>{"started", "ended"}));
+    EXPECT_EQ(result.exitCode, 7) << result.output;
+}
+
+// A handle list that names a handle that is not inheritable makes the system refuse the start.
+TEST(CancellableShellProcessTests, ShellRunStartsWhenTheInputOfThisProcessIsNotInheritable)
+{
+    const HANDLE input = ::GetStdHandle(STD_INPUT_HANDLE);
+    const HANDLE notInheritable =
+        ::CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    ASSERT_NE(notInheritable, INVALID_HANDLE_VALUE);
+    ASSERT_TRUE(::SetStdHandle(STD_INPUT_HANDLE, notInheritable));
+    CancellableShellProcess proc;
+
+    const ShellProcessResult result = proc.Run(kEchoCommand, {}, NeverCancel, nullptr);
+
+    ::SetStdHandle(STD_INPUT_HANDLE, input);
+    ::CloseHandle(notInheritable);
+    EXPECT_EQ(result.exitCode, 0);
+    EXPECT_NE(result.output.find("CSP_marker_12345"), std::string::npos) << result.output;
 }
 
 namespace {
@@ -1338,14 +1702,17 @@ TEST(CancellableShellProcessTests, ArgvRunKillMidRunEndsTheChildPromptly)
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         proc.Kill();
     });
-    const auto begin = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point startedAt;
 
     const ShellProcessResult result =
-        proc.Run(ProbeLaunch({"sleep"}), NeverCancel, [&started](const std::string&) { started.store(true); });
-    const auto elapsed = std::chrono::steady_clock::now() - begin;
+        proc.Run(ProbeLaunch({"sleep"}), NeverCancel, [&started, &startedAt](const std::string&) {
+            startedAt = std::chrono::steady_clock::now();
+            started.store(true);
+        });
+    const auto elapsed = std::chrono::steady_clock::now() - startedAt;
     killer.join();
 
     EXPECT_TRUE(result.cancelled);
     EXPECT_NE(result.exitCode, 0);
-    EXPECT_LT(elapsed, std::chrono::seconds(10));  // the probe sleeps 30 s unless killed
+    EXPECT_LT(elapsed, std::chrono::seconds(10));  // after its line the probe sleeps 30 s unless killed
 }

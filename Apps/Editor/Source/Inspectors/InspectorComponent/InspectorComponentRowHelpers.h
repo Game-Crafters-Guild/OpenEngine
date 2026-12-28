@@ -546,7 +546,7 @@ inline SliderWithFloatValueRow AddComponentMultiplierPercentRow(
     field->SetValue(initial * 100.0f);
     field->SetSuffix("%");
     field->SetSuffixAlignment(SuffixAlignment::AfterText);
-    ApplySliderFloatValueFieldStyle(field, kInspectorPercentValueFieldWidthPx);
+    UseSuffixedSliderRowNumber(row);
 
     auto show = [field, rowLabel, labelFor](float value)
     {

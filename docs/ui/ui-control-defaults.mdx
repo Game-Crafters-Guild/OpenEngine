@@ -157,7 +157,7 @@ void SetMarkdown(std::string_view markdown);
 ```cpp title="Show the patch notes"
 using namespace GameEngine;
 
-if (auto* notes = dynamic_cast<MarkdownText*>(ui.GetRootElement()->FindById("PatchNotes"_sid)))
+if (MarkdownText* notes = ui.GetRootElement()->FindById<MarkdownText>("PatchNotes"_sid).Get())
     notes->SetMarkdown("## 1.2\n- **Lanterns** light the gate\n- Fixed `F` framing");
 ```
 

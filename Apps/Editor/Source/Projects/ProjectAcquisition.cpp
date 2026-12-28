@@ -6,7 +6,9 @@
 #include "FileSystem/FileSystem.h"
 #include "Logger/Logger.h"
 #include "Projects/ProjectStartupScene.h"
-#include "Projects/SubprocessStream.h"
+#include "Engine/Build/CancellableShellProcess.h"
+#include "Engine/Build/GameConfig.h"
+#include "Platform/Capabilities.h"
 #include "Platform/HttpClient.h"
 #include "Platform/Process.h"
 #include "Core/Application.h"
@@ -75,17 +77,29 @@ void RemoveTreeForce(const fs::path& root)
 
 bool RunGit(const fs::path& git, const std::vector<std::string>& args, std::string& outError)
 {
-    const SubprocessResult result = RunSubprocessStreaming(git, args, [](const std::string&) {});
-    if (!result.Spawned)
+    // The spawn calls link on every platform but fail with an opaque errno where the platform cannot create a process.
+    if (!Platform::SupportsProcessCreation())
+    {
+        Logger::Log::Warning("Project acquisition: cannot run '{}' (no process creation on this platform).",
+                             PathToUtf8(git));
+        outError = "Could not start git.";
+        return false;
+    }
+    ProcessLaunch launch;
+    launch.Executable = PathToUtf8(git);
+    launch.Arguments = args;
+    CancellableShellProcess process;
+    const ShellProcessResult result = process.Run(launch, {}, {});
+    if (result.exitCode == ShellProcessResult::kNotStarted)
     {
         outError = "Could not start git.";
         return false;
     }
-    if (result.ExitCode != 0)
+    if (result.exitCode != 0)
     {
-        outError = result.StderrTail.empty()
-            ? "git exited with code " + std::to_string(result.ExitCode)
-            : result.StderrTail;
+        outError = result.stderrTail.empty()
+            ? "git exited with code " + std::to_string(result.exitCode)
+            : result.stderrTail;
         return false;
     }
     return true;
@@ -108,7 +122,9 @@ bool CopyTemplatePayload(const fs::path& templateDir, const fs::path& destinatio
             continue;
         // Streamed, not fs::copy: the template is a preloaded read-only tree and
         // the destination may be OPFS, which has no permission bits to preserve.
-        if (!FileSystem::CopyTree(it->path(), destination / it->path().filename()))
+        // A project holds no link into its template.
+        if (!FileSystem::CopyTree(it->path(), destination / it->path().filename(), FileSystem::ExistingFiles::Replace,
+                                  FileSystem::Links::Follow))
         {
             outError = "Copy failed: " + PathToUtf8(it->path().filename());
             return false;
@@ -122,22 +138,24 @@ bool CopyTemplatePayload(const fs::path& templateDir, const fs::path& destinatio
     return true;
 }
 
-// Move the acquired content into the destination; fs::rename when possible
-// (same volume), recursive copy otherwise.
-bool MoveTree(const fs::path& from, const fs::path& to, std::string& outError)
+// Moves what `from` holds into the folder `to`: fs::rename when possible (same volume), recursive copy otherwise.
+// `to` itself stays, because it can be a link to another place.
+bool MoveChildren(const fs::path& from, const fs::path& to, std::string& outError)
 {
     std::error_code ec;
-    fs::rename(from, to, ec);
-    if (!ec)
-        return true;
-    fs::copy(from, to, fs::copy_options::recursive, ec);
-    if (ec)
+    std::vector<fs::path> children;
+    for (fs::directory_iterator it(from, ec), end; !ec && it != end; it.increment(ec))
+        children.push_back(it->path());
+    for (size_t i = 0; i < children.size() && !ec; ++i)
     {
-        outError = "Move failed: " + ec.message();
-        return false;
+        const fs::path target = to / children[i].filename();
+        fs::rename(children[i], target, ec);
+        if (ec)
+            fs::copy(children[i], target, fs::copy_options::recursive, ec);
     }
-    RemoveTreeForce(from);
-    return true;
+    if (ec)
+        outError = "Move failed: " + ec.message();
+    return !ec;
 }
 
 // Extracts the archive into destination. When innerRoot is non-empty, only the
@@ -282,63 +300,81 @@ void ProjectAcquisition::PublishTo(SharedState& state, ProjectAcquireState statu
 void ProjectAcquisition::RunWorker(const std::shared_ptr<SharedState>& state,
                                    ProjectAcquireRequest request, WorkerContext context)
 {
-    const fs::path destination = request.Destination;
-
-    // Only ever delete a destination this worker created — an "already
-    // exists" verdict from the UI thread can go stale (or come back false on
-    // IO error), and force-deleting a folder we didn't make is data loss.
-    std::error_code ec;
-    const bool destinationExisted = fs::exists(destination, ec);
+    DestinationFolder folder{.Path = request.Destination};
     try
     {
-        Acquire(state, std::move(request), std::move(context), destinationExisted);
+        Acquire(state, std::move(request), std::move(context), folder);
     }
     catch (const std::exception& exception)
     {
-        Fail(*state, destination, destinationExisted,
-             std::string("The project could not be created: ") + exception.what());
+        Fail(*state, folder, std::string("The project could not be created: ") + exception.what());
     }
 }
 
-void ProjectAcquisition::Fail(SharedState& state, const fs::path& destination, bool destinationExisted,
-                              std::string error)
+bool ProjectAcquisition::TakeEmptyFolder(DestinationFolder& folder, std::string& outError)
 {
-    if (!destinationExisted)
-        RemoveTreeForce(destination);
-    PublishTo(state, ProjectAcquireState::Failed, destination, std::move(error));
+    // The creation itself tells who made the folder: a look before it can fail, and another program can make the
+    // folder after the look.
+    std::error_code ec;
+    if (fs::create_directories(folder.Path, ec))
+        folder.IsNew = true;
+    if (ec)
+    {
+        outError = "Could not create the project folder: " + FileSystem::SystemReason(ec) + ".";
+        return false;
+    }
+    if (fs::is_empty(folder.Path, ec))
+        return true;
+    outError = (ec ? "The system does not tell if the destination folder is empty: " + FileSystem::SystemReason(ec)
+                   : std::string("The destination folder is not empty")) +
+               ". Choose another name or another location.";
+    return false;
+}
+
+bool ProjectAcquisition::BeginWriting(DestinationFolder& folder, std::string& outError)
+{
+    folder.HasProject = TakeEmptyFolder(folder, outError);
+    return folder.HasProject;
+}
+
+void ProjectAcquisition::Fail(SharedState& state, const DestinationFolder& folder, std::string error)
+{
+    std::error_code ignored;
+    if (folder.IsNew && folder.HasProject)
+        RemoveTreeForce(folder.Path);
+    else if (folder.IsNew)
+        fs::remove(folder.Path, ignored); // Fails when files of somebody else are in it.
+    PublishTo(state, ProjectAcquireState::Failed, folder.Path, std::move(error));
 }
 
 void ProjectAcquisition::Acquire(const std::shared_ptr<SharedState>& state, ProjectAcquireRequest request,
-                                 WorkerContext context, bool destinationExisted)
+                                 WorkerContext context, DestinationFolder& folder)
 {
     const fs::path& destination = request.Destination;
     std::error_code ec;
-    if (destinationExisted && !fs::is_empty(destination, ec))
-    {
-        PublishTo(*state, ProjectAcquireState::Failed, destination,
-                "The destination folder already exists and is not empty.");
-        return;
-    }
-
-    fs::create_directories(destination, ec);
-    if (ec)
-    {
-        PublishTo(*state, ProjectAcquireState::Failed, destination,
-                "Could not create the project folder: " + ec.message());
-        return;
-    }
-
     std::string error;
+    // Before a clone or a download, so that a folder that cannot take the project is refused at once.
+    if (!TakeEmptyFolder(folder, error))
+    {
+        Fail(*state, folder, std::move(error));
+        return;
+    }
+
     switch (request.Entry.Source.Type)
     {
     case ProjectSourceType::None:
+        if (!BeginWriting(folder, error))
+        {
+            Fail(*state, folder, std::move(error));
+            return;
+        }
         break;
 
     case ProjectSourceType::Local:
-        if (!CopyTemplatePayload(request.CatalogRoot / request.Entry.Source.Path, destination,
-                                 error))
+        if (!BeginWriting(folder, error) ||
+            !CopyTemplatePayload(request.CatalogRoot / request.Entry.Source.Path, destination, error))
         {
-            Fail(*state, destination, destinationExisted, std::move(error));
+            Fail(*state, folder, std::move(error));
             return;
         }
         break;
@@ -347,7 +383,7 @@ void ProjectAcquisition::Acquire(const std::shared_ptr<SharedState>& state, Proj
     {
         if (context.GitExecutable.empty())
         {
-            Fail(*state, destination, destinationExisted,
+            Fail(*state, folder,
                  "Cloning community projects requires Git. Install it from git-scm.com and retry.");
             return;
         }
@@ -393,7 +429,7 @@ void ProjectAcquisition::Acquire(const std::shared_ptr<SharedState>& state, Proj
         if (!RunGit(context.GitExecutable, cloneArgs, error))
         {
             RemoveTreeForce(staging);
-            Fail(*state, destination, destinationExisted, "Clone failed: " + error);
+            Fail(*state, folder, "Clone failed: " + error);
             return;
         }
         if (!subfolder.empty())
@@ -405,7 +441,7 @@ void ProjectAcquisition::Acquire(const std::shared_ptr<SharedState>& state, Proj
             if (!RunGit(context.GitExecutable, sparseArgs, error))
             {
                 RemoveTreeForce(staging);
-                Fail(*state, destination, destinationExisted, "Sparse checkout failed: " + error);
+                Fail(*state, folder, "Sparse checkout failed: " + error);
                 return;
             }
         }
@@ -415,20 +451,16 @@ void ProjectAcquisition::Acquire(const std::shared_ptr<SharedState>& state, Proj
         if (!fs::is_directory(contentRoot, ec) || fs::is_empty(contentRoot, ec))
         {
             RemoveTreeForce(staging);
-            Fail(*state, destination, destinationExisted,
+            Fail(*state, folder,
                  subfolder.empty() ? "The repository is empty."
                                    : "The repository has no folder '" + subfolder + "'.");
             return;
         }
 
-        // Replace the (empty) destination with the acquired tree; if the
-        // remove fails the copy fallback in MoveTree merges into it instead.
-        fs::remove(destination, ec);
-        ec.clear();
-        if (!MoveTree(contentRoot, destination, error))
+        if (!BeginWriting(folder, error) || !MoveChildren(contentRoot, destination, error))
         {
             RemoveTreeForce(staging);
-            Fail(*state, destination, destinationExisted, std::move(error));
+            Fail(*state, folder, std::move(error));
             return;
         }
         RemoveTreeForce(staging);
@@ -445,7 +477,7 @@ void ProjectAcquisition::Acquire(const std::shared_ptr<SharedState>& state, Proj
             response = HttpClient::Get(request.Entry.Source.Url, {}, {.MaxResponseBytes = kMaxProjectArchiveBytes});
             if (!response.success || response.statusCode != 200 || response.body.empty())
             {
-                Fail(*state, destination, destinationExisted,
+                Fail(*state, folder,
                      "Download failed: " +
                          (response.error.empty() ? "HTTP " + std::to_string(response.statusCode)
                                                  : response.error));
@@ -457,9 +489,10 @@ void ProjectAcquisition::Acquire(const std::shared_ptr<SharedState>& state, Proj
         {
             archive = ZipArchiveReader::OpenFile(request.LocalArchivePath, &error);
         }
-        if (!archive || !ExtractProjectArchive(*archive, destination, request.Entry.Source.Path, error))
+        if (!archive || !BeginWriting(folder, error) ||
+            !ExtractProjectArchive(*archive, destination, request.Entry.Source.Path, error))
         {
-            Fail(*state, destination, destinationExisted, std::move(error));
+            Fail(*state, folder, std::move(error));
             return;
         }
 
@@ -486,7 +519,7 @@ void ProjectAcquisition::Acquire(const std::shared_ptr<SharedState>& state, Proj
                         fs::rename(child, destination / child.filename(), ec);
                         if (ec)
                         {
-                            Fail(*state, destination, destinationExisted,
+                            Fail(*state, folder,
                                  "Could not restructure the extracted archive: " + ec.message());
                             return;
                         }
@@ -500,7 +533,7 @@ void ProjectAcquisition::Acquire(const std::shared_ptr<SharedState>& state, Proj
     }
 
     case ProjectSourceType::Unsupported:
-        Fail(*state, destination, destinationExisted, request.Entry.Source.RefusalReason);
+        Fail(*state, folder, request.Entry.Source.RefusalReason);
         return;
     }
 

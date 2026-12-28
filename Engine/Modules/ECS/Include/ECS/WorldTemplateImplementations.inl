@@ -2,6 +2,8 @@
 #ifndef GE_ECS_WORLD_TEMPLATE_IMPLEMENTATIONS_INL
 #define GE_ECS_WORLD_TEMPLATE_IMPLEMENTATIONS_INL
 
+#include "ECS/StampAudit.h"
+
 // WorldTemplateImplementations.inl
 // Template implementations for World class methods with C++20 Auto-Registration.
 // All component read/write goes through the colocated ArchetypeTable.
@@ -20,8 +22,7 @@ template<Component T>
 void World::AddComponent(EntityHandle entity, const T& component) {
     AutoComponentRegistrar<T>::EnsureRegistered();
 
-    auto& buffer = GetCommandBuffer();
-    if (!buffer.TryPush(Command::addComponent(entity, component))) {
+    if (!TryPushCommand(Command::addComponent(entity, component))) {
         AddComponentImmediate(entity, component);
     }
 }
@@ -44,12 +45,11 @@ template<Component T>
 void World::RemoveComponent(EntityHandle entity) {
     AutoComponentRegistrar<T>::EnsureRegistered();
 
-    auto& buffer = GetCommandBuffer();
     Command cmd;
     cmd.type = Command::REMOVE_COMPONENT;
     cmd.entity = entity;
     cmd.componentType = GetComponentTypeId<T>();
-    if (!buffer.TryPush(std::move(cmd))) {
+    if (!TryPushCommand(std::move(cmd))) {
         RemoveComponentImpl<T>(entity);
     }
 }
@@ -90,8 +90,16 @@ T* World::GetComponentLookup(EntityHandle entity) {
         // place (e.g. the editor's set_component handler), so stamp the
         // requested column of the owning chunk. Whole-column false positives
         // by design; false negatives never.
-        if (component)
+        if (component) {
+#if GE_DEBUG_INSTRUMENTATION
+            if (IsStampAuditArmed()) {
+                const ArchetypeTable& table = metadata->archetype->GetTable();
+                StampAuditLog::RecordGrant(nullptr, table, metadata->chunkIndex,
+                                           static_cast<std::size_t>(table.FindColumnIndex(typeId)));
+            }
+#endif
             metadata->archetype->StampColumnVersion(metadata->chunkIndex, typeId, NextGlobalSystemVersion());
+        }
     }
 
     return component;
@@ -100,6 +108,15 @@ T* World::GetComponentLookup(EntityHandle entity) {
 template<Component T>
 T* World::GetComponentForWrite(EntityHandle entity) {
     return GetComponentLookup<T, /*Stamp=*/true>(entity);
+}
+
+template<Component T, typename V>
+bool World::WriteAndMarkIfDifferent(EntityHandle entity, V T::* field, const std::type_identity_t<V>& value) {
+    const T* current = GetComponent<T>(entity);
+    if (!current || current->*field == value)
+        return false;
+    GetComponentForWrite<T>(entity)->*field = value;
+    return true;
 }
 
 template<Component T>
@@ -115,12 +132,6 @@ void World::GetComponentsBatch(std::span<const EntityHandle> entities,
                                std::span<std::tuple<const Ts*...>> out) const {
     assert(entities.size() == out.size());
     (AutoComponentRegistrar<Ts>::EnsureRegistered(), ...);
-
-    // Known serial residue (refit impl review F3): column resolution still
-    // runs FindColumnIndex per entity per type under the shared hold. A
-    // per-(archetype, type) column-index cache would amortize it to one
-    // lookup per archetype run — the next lever if a profile names this
-    // loop, deliberately not built speculatively.
 
     // One-time component-size registration (first touch per type per world)
     // — the same shared-then-unique upgrade GetComponentLookup performs,
@@ -141,15 +152,32 @@ void World::GetComponentsBatch(std::span<const EntityHandle> entities,
     }
 
     std::shared_lock lock(worldMutex);
+    // The lock keeps chunk addresses stable. Reuse the first row's column pointers
+    // within each run, including null pointers for components the archetype lacks.
+    using Row = std::tuple<const Ts*...>;
+    const ArchetypeChunk* previousChunk = nullptr;
+    Row columns{};
     for (std::size_t index = 0; index < entities.size(); ++index) {
         const EntityMetadata* metadata = FindLiveMetadata(entities[index]);
-        if (!metadata || !metadata->archetype) {
+        const Archetype* archetype = metadata ? metadata->archetype : nullptr;
+        if (!archetype || !archetype->HasTable()) {
             out[index] = {};
             continue;
         }
-        const Archetype* archetype = metadata->archetype;
-        out[index] = std::tuple<const Ts*...>{
-            archetype->GetComponentAt<Ts>(metadata->GetLocation())...};
+        const auto chunks = archetype->GetTable().GetChunks();
+        if (metadata->chunkIndex >= chunks.size()) {
+            out[index] = {};
+            continue;
+        }
+        const ArchetypeChunk* chunk = &chunks[metadata->chunkIndex];
+        assert(metadata->indexInChunk < chunk->GetCount() && "IndexInChunk out of range");
+        if (chunk != previousChunk) {
+            columns = Row{archetype->GetComponentAt<Ts>({metadata->chunkIndex, 0})...};
+            previousChunk = chunk;
+        }
+        out[index] = std::apply([&](const Ts*... base) {
+            return Row{(base ? base + metadata->indexInChunk : nullptr)...};
+        }, columns);
     }
 }
 
@@ -303,7 +331,7 @@ EntityHandle World::CreateHandle(const Components&... components) {
     // Eliminates FindColumnIndex (linear scan) and bounds checks on every entity creation.
     // Keyed on (WorldId, Generation) to survive World address reuse and Clear() cycles.
     // - WorldId: monotonic uint64 assigned per World instance — immune to address reuse.
-    // - Generation: incremented on Clear() and destruction — catches same-World reset.
+    // - Generation: m_WorldGeneration — catches destroyed archetypes and moved columns in the same World.
     struct CachedArchetypeLookup {
         uint64 CachedWorldId = 0;
         Archetype* CachedArchetype = nullptr;

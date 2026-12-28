@@ -5,6 +5,7 @@
 #include "PageStreaming/PageStore/PageStoreFormat.h"
 #include "Types/Types.h"
 
+#include <limits>
 #include <memory>
 #include <span>
 #include <vector>
@@ -65,21 +66,31 @@ public:
     /// The pinned pages, then each face's quadtree as PageRequester walks it, with the exact
     /// distance to the page's region between R + its min and R + its max height, and the horizon
     /// on the floor sphere (CBT_CornerOccluded's rule). `cameras` are relative to the planet's center;
-    /// the wedge lies in the plane tangent to the sphere at each camera's foot.
-    void Build(std::span<const PageRequestCamera> cameras, const PageLevelView& view,
+    /// the wedge lies in the plane tangent to the sphere at each camera's foot. Returns false, `out`
+    /// untouched, when the cameras and the view equal the last build's since Configure (PageRequester::Build).
+    bool Build(std::span<const PageRequestCamera> cameras, const PageLevelView& view,
                std::vector<PageStreaming::PageWant>& out);
     /// Build at `view`, then one level coarser everywhere (the pixel error doubled) while the pages
-    /// pass `slots`. The walk ends: the pinned pages fit a quarter of the slots.
-    PageSlotFit BuildWithinSlots(std::span<const PageRequestCamera> cameras, const PageLevelView& view, uint32 slots,
-                                 std::vector<PageStreaming::PageWant>& out);
+    /// pass `slots`. The walk ends: the pinned pages fit a quarter of the slots. Returns false, `out` and
+    /// `fit` untouched, when the cameras, the view and `slots` equal the last build's since Configure.
+    bool BuildWithinSlots(std::span<const PageRequestCamera> cameras, const PageLevelView& view, uint32 slots,
+                          std::vector<PageStreaming::PageWant>& out, PageSlotFit& fit);
 
     uint32 FirstPinnedLevel() const { return m_FirstPinned; }
     const std::vector<PageStreaming::PageStoreLevel>& Levels() const { return m_Levels; }
+    /// The pages every walk since construction visited: it stands while the builds return false.
+    uint64 PagesWalked() const { return m_PagesWalked; }
 
 private:
+    // BuildWithinSlots' slots for a request with no limit.
+    static constexpr uint32 kNoSlotLimit = std::numeric_limits<uint32>::max();
+
     // A camera on the sphere and its wedge: defined in the .cpp.
     struct Camera;
     Camera PrepareCamera(const PageRequestCamera& view) const;
+    // One walk of the pyramid at `view`: Build's pages.
+    void Walk(std::span<const PageRequestCamera> cameras, const PageLevelView& view,
+              std::vector<PageStreaming::PageWant>& out);
     // Each visited page's geometry on the sphere, built once per address: defined in the .cpp.
     struct PageShapes;
 
@@ -96,6 +107,11 @@ private:
     PageRequestArea m_Area = PageRequestArea::Disc;
     float64 m_FloorRadius = 0.0; ///< R + the lowest height of the six top pages
     std::unique_ptr<PageShapes> m_Shapes;
+    std::vector<PageRequestCamera> m_BuiltCameras; // the last build's inputs
+    PageLevelView m_BuiltView;
+    uint32 m_BuiltSlots = 0;
+    bool m_Built = false;
+    uint64 m_PagesWalked = 0;
 };
 
 } // namespace GameEngine::TerrainECS

@@ -16,14 +16,6 @@ namespace GameEngine::TerrainECS
 namespace
 {
 
-// True when `a` and `b` ask a requester for the same pages: every member equal.
-bool SameCamera(const PageRequestCamera& a, const PageRequestCamera& b)
-{
-    const Mathematics::Vector3& f = a.Forward;
-    return a.Position == b.Position && f.x == b.Forward.x && f.y == b.Forward.y && f.z == b.Forward.z &&
-           a.HorizontalHalfFov == b.HorizontalHalfFov && a.HasDirection == b.HasDirection;
-}
-
 constexpr float32 kReferenceRows = static_cast<float32>(kPageLevelReferenceRows);
 constexpr float32 kBlendStart = 0.75f;
 // Positive when the bearing of (bx, bz) is greater than the bearing of (ax, az), the two less than
@@ -34,6 +26,13 @@ float32 BearingTurn(float32 ax, float32 az, float32 bx, float32 bz)
 }
 
 } // namespace
+
+bool SamePageCamera(const PageRequestCamera& a, const PageRequestCamera& b)
+{
+    const Mathematics::Vector3& f = a.Forward;
+    return a.Position == b.Position && f.x == b.Forward.x && f.y == b.Forward.y && f.z == b.Forward.z &&
+           a.HorizontalHalfFov == b.HorizontalHalfFov && a.HasDirection == b.HasDirection;
+}
 
 PageLevelView MakePageLevelView(uint32 renderHeight, float32 verticalFovRadians, float32 targetPixelError)
 {
@@ -226,7 +225,7 @@ bool PageRequester::Build(std::span<const PageRequestCamera> cameras, const Page
                           std::vector<PageStreaming::PageWant>& out)
 {
     // A parked camera asks for the same set: the walk below depends only on these and Configure.
-    if (m_Built && view == m_BuiltView && std::ranges::equal(cameras, m_BuiltCameras, SameCamera))
+    if (m_Built && view == m_BuiltView && std::ranges::equal(cameras, m_BuiltCameras, SamePageCamera))
         return false;
     m_Built = true;
     m_BuiltView = view;

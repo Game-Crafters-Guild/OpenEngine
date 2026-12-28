@@ -24,7 +24,6 @@
 
 #include <gtest/gtest.h>
 
-#include <cstring>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -58,10 +57,7 @@ Mesh MakeTriangle(uint32 lodCount = 1u) {
 }
 
 SceneEntityTag MakeTag(const char* id) {
-    SceneEntityTag t{};
-    std::memset(t.value, 0, sizeof(t.value));
-    std::strncpy(t.value, id, sizeof(t.value) - 1);
-    return t;
+    return MakeSceneEntityTag(id);
 }
 
 // A model registry the resolver reads from. Owns the assets so the Mesh
@@ -141,6 +137,31 @@ TEST(HlodMemberGather, GathersEligibleStaticMember) {
     EXPECT_EQ(gathered.Entities[0], e.GetHandle());
     EXPECT_NE(m.MeshContentHash, 0ull);
     EXPECT_NE(m.MeshHandleKey, 0ull);
+}
+
+// A proxy shows its members' baked levels at every distance past its switch, and a continuation level is
+// correct only where the per-instance error pick selects it, so the bake takes the last configured level.
+TEST(HlodMemberGather, BakesTheCoarsestConfiguredLevelOfAChainThatContinues) {
+    ECS::World world(nullptr);
+    ModelBank bank;
+    const GUID modelGuid = GUID::Derive(GUID::Null(), "model/continued");
+    Mesh mesh = MakeTriangle(7u);
+    mesh.ContinuationLODCount = 3u;
+    bank.Add(modelGuid, {mesh});
+
+    ECS::Entity e = world.Create();
+    e.Set(WorldAt(0.0f, 0.0f, 0.0f));
+    e.Set(UnitBounds());
+    e.Set(MakeTag("continued_1"));
+    MeshRenderer mr{};
+    mr.materialAssetGuid.Set(GUID::Derive(GUID::Null(), "material/continued"));
+    mr.modelAssetGuid.Set(modelGuid);
+    e.Set(mr);
+    world.ProcessCommands();
+
+    const GatheredMembers gathered = GatherHlodMembers(world, bank.Resolver());
+    ASSERT_EQ(gathered.Members.size(), 1u);
+    EXPECT_EQ(gathered.Members[0].ChosenLod, 3u);
 }
 
 TEST(HlodMemberGather, ExcludesSkinnedMorphDisabledAndUnresolved) {

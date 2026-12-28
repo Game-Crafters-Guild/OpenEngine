@@ -4,7 +4,10 @@
 #include "UI/Controls/DockPanel.h"
 
 #include <atomic>
+#include <cstddef>
 #include <memory>
+#include <string>
+#include <vector>
 
 namespace GameEngine
 {
@@ -12,7 +15,8 @@ namespace GameEngine
 class Label;
 class Button;
 
-// Lists scene asset references whose GUID is unknown to the AssetRegistry.
+// Lists scene asset references whose GUID is unknown to the AssetRegistry, and below them the assets that are used only
+// because of their path (AssetShownByPath).
 // Repopulates whenever the tracker fires a listener event (typically after a
 // scene load or an explicit Refresh click).
 class MissingAssetsPanel : public DockPanel
@@ -32,6 +36,8 @@ class MissingAssetsPanel : public DockPanel
     void DetachTracker();
     void OnRefreshClicked();
     void RebuildList();
+    void AddShownByPath(const std::vector<AssetShownByPath>& shown);
+    static std::string StatusText(std::size_t missing, std::size_t shownByPath);
 
     MissingAssetTracker* m_Tracker = nullptr;
     MissingAssetTracker::Subscription m_TrackerSubscription;

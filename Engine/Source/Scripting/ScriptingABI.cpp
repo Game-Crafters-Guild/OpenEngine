@@ -2,28 +2,25 @@
 #include <atomic>
 
 #include "AbiHandles.h"
-#include "Core/ApplicationPaths.h"
 #include "Core/DebugMetrics.h"
 #include "Core/Engine.h"
 #include "DllEngineBootstrap.h"
 #include "Logger/FileSink.h"
 #include "Logger/Logger.h"
+#include "Platform/Environment.h"
+#include "Platform/Process.h"
 #include "Scripting/PathResolver.h"
 #include "Scripting/ScriptManager.h"
-#include <cstdlib>
+#include "Types/FlatMap.h"
+#include "Types/PathUtils.h"
 #include <filesystem>
-#include <functional>
 #include <mutex>
 #include <string_view>
-#include <thread>
-#include <unordered_map>
 
 #include "ECS/Entity.h"
+#include "ECS/ModuleRegistration.h"
 #include "Scripting/ScriptingService.h"
 #include <fstream>
-#ifdef _WIN32
-#include <windows.h>
-#endif
 
 #if LOGGER_ENABLE_FILE_LOGGING
 static bool gNativeLoggerConfiguredFromEnv = false;
@@ -31,11 +28,11 @@ static bool gNativeLoggerConfiguredFromEnv = false;
 
 // Per-domain token cache to accelerate GE_Invoke after the first lookup
 static std::mutex g_tokenCacheMutex;
-static std::unordered_map<uint64_t, std::unordered_map<std::string, uint64_t>> g_tokenByDomainAndName;
+static GameEngine::FlatMap<uint64_t, GameEngine::FlatMap<std::string, uint64_t>> g_tokenByDomainAndName;
 static void PurgeTokenCacheForDomain(uint64_t domain)
 {
     std::lock_guard<std::mutex> _lock(g_tokenCacheMutex);
-    g_tokenByDomainAndName.erase(domain);
+    g_tokenByDomainAndName.Erase(domain);
 }
 
 #if GE_DEBUG_INSTRUMENTATION
@@ -76,24 +73,6 @@ extern "C"
 static GE_Result EnsureEngineInitialized()
 {
     return GameEngine::DllBootstrap::EnsureEngineInitialized();
-}
-
-// The trace goes beside the executable, as the host's trace does, and never into the working directory.
-static void SA_DebugWrite(const char* msg)
-{
-#if defined(GE_VERBOSE)
-    try
-    {
-        const std::filesystem::path p = GameEngine::ApplicationPaths::GetExecutableDirectory() / "scriptingabi-debug.txt";
-        std::ofstream ofs(p, std::ios::app | std::ios::out);
-        ofs << msg << "\n";
-    }
-    catch (...)
-    {
-    }
-#else
-    (void)msg;
-#endif
 }
 
 // Centralized mapping from managed CoreBridge error codes to GE_Result
@@ -142,24 +121,9 @@ static std::filesystem::path ResolveFirstExisting(const std::initializer_list<st
 }
 #endif
 
-// Ensure that the logger instance inside GameEngine.Native is configured to
-// write to the same logfile as the host Editor when one is present.
-//
-// Background: the Logger module is built as a static library and linked
-// into both the Editor executable and the GameEngine.Native DLL. This
-// means each binary gets its own Logger::Log::LoggerState instance. The
-// Editor configures its instance (console + a FileSink) in
-// Apps/Editor/Source/main.cpp, but the GameEngine.Native copy would remain
-// unconfigured by default, causing messages routed through GE_Log from the
-// managed side (e.g., EngineLogWriter / Console.WriteLine from
-// InitializeOnLoad) to miss the Editor's logfile.
-//
-// To bridge this, we lazily initialize the GameEngine.Native logger on
-// first GE_Log call, using the GE_LOGFILE environment variable the Editor
-// exports for every run — the explicit -logfile path when one was given, and
-// a per-process default under the user cache directory otherwise. This keeps
-// responsibilities clear (Editor owns the log path; the native DLL mirrors it
-// when needed) while avoiding any dependency on Editor-specific types here.
+// On its first call, when the logger has no sink, attaches a FileSink to GE_LOGFILE. The Editor exports GE_LOGFILE for
+// every run: the -logfile path when one was given, and the Editor's per-process default file otherwise. GE_Log and the
+// failed fallback load of a package call it first, so their lines reach the Editor's log file.
 static void EnsureNativeLoggerConfiguredFromEnv()
 {
 #if LOGGER_ENABLE_FILE_LOGGING
@@ -183,11 +147,11 @@ static void EnsureNativeLoggerConfiguredFromEnv()
     cfg.GlobalMinLevel = Logger::LogLevel::Debug;
     Logger::Log::Initialize(cfg);
 
-    const char* logFile = std::getenv("GE_LOGFILE");
-    if (logFile && logFile[0] != '\0')
+    const std::optional<std::filesystem::path> logFile = GameEngine::Platform::EnvironmentPath("GE_LOGFILE");
+    if (logFile)
     {
         Logger::FileSink::Config fileCfg;
-        fileCfg.filename = logFile;
+        fileCfg.path = *logFile;
         fileCfg.append = true;
         fileCfg.minLevel = Logger::Log::GetLogLevel();
         fileCfg.includeTimestamp = true;
@@ -195,7 +159,7 @@ static void EnsureNativeLoggerConfiguredFromEnv()
         fileCfg.includeSource = true;
 #endif
         Logger::Log::AddSink(std::make_unique<Logger::FileSink>(fileCfg));
-        Logger::Log::Info("GameEngine.Native logger attached to GE_LOGFILE: {}", fileCfg.filename);
+        Logger::Log::Info("GameEngine.Native logger attached to GE_LOGFILE: {}", GameEngine::PathToNativeUtf8(*logFile));
     }
     else
     {
@@ -221,9 +185,6 @@ static GE_Result EnsureClrInitialized()
     path chosen;
     if (auto rc = GameEngine::ScriptingPaths::ResolveScriptsRuntimeConfig(); !rc.empty())
     {
-#if defined(GE_VERBOSE)
-        Logger::Log::Info("EnsureClrInitialized: central runtimeconfig candidate='{}' exists={}", rc.string(), exists(rc) ? "Y" : "N");
-#endif
         if (exists(rc))
         {
             if (clr.Initialize(rc) || clr.IsInitialized())
@@ -235,25 +196,14 @@ static GE_Result EnsureClrInitialized()
 
     if (chosen.empty())
     {
-        SA_DebugWrite("EnsureClrInitialized: CLR Initialize failed for all candidates");
         Logger::Log::Error("EnsureClrInitialized: could not initialize CLR for any runtimeconfig candidate");
         return GE_Result_Fail;
     }
 
-    SA_DebugWrite("EnsureClrInitialized: CLR initialized");
-#if defined(GE_VERBOSE)
-    Logger::Log::Info("EnsureClrInitialized: CLR initialized with {}", chosen.string());
-#endif
-
     // Initialize CoreBridge using centralized resolver
     path coreBridge = GameEngine::ScriptingPaths::ResolveCoreBridgeDll();
-    SA_DebugWrite((std::string("EnsureClrInitialized: chosen CoreBridge='") + coreBridge.string() + "' exists=" + (std::filesystem::exists(coreBridge) ? "Y" : "N")).c_str());
-#if defined(GE_VERBOSE)
-    Logger::Log::Info("EnsureClrInitialized: probing CoreBridge, candidate='{}' exists={}", coreBridge.string(), std::filesystem::exists(coreBridge) ? "Y" : "N");
-#endif
     if (!coreBridge.empty())
     {
-        SA_DebugWrite("EnsureClrInitialized: calling InitializeCoreBridge");
         bool coreBridgeOk = clr.InitializeCoreBridge(coreBridge);
         if (!coreBridgeOk)
         {
@@ -261,27 +211,19 @@ static GE_Result EnsureClrInitialized()
             return GE_Result_Fail;
         }
         (void)clr.InitializeDiagnosticsSink();
-#if defined(GE_VERBOSE)
-        Logger::Log::Info("EnsureClrInitialized: CoreBridge initialized from {}", coreBridge.string());
-#endif
         // Proactively bind managed delegates for HRM fast paths (best-effort)
         try
         {
             auto& eng2 = GameEngine::EngineCore::GetInstance();
             auto& clr2 = eng2.GetScriptManager().GetCLRHost();
             void* ptr = clr2.GetManagedFunction(
-                std::string(),
+                std::filesystem::path(),
                 std::string("GameEngine.CoreBridge.CoreBridge, GameEngine.CoreBridge"),
                 std::string("Debug_ForceRebindDelegates"));
             if (ptr)
             {
                 int (*fn)() = reinterpret_cast<int (*)()>(ptr);
-                int mask = fn();
-                SA_DebugWrite((std::string("EnsureClrInitialized: Debug_ForceRebindDelegates mask=") + std::to_string(mask)).c_str());
-            }
-            else
-            {
-                SA_DebugWrite("EnsureClrInitialized: Debug_ForceRebindDelegates not found");
+                fn();
             }
         }
         catch (...)
@@ -313,7 +255,7 @@ GE_API void ResetNativeLoggerBridgeForTests()
 
 // Storage for managed callbacks registered by CoreBridge (id -> function pointer)
 static std::mutex g_cbMutex;
-static std::unordered_map<uint32_t, void*> g_managedCallbacks;
+static GameEngine::FlatMap<uint32_t, void*> g_managedCallbacks;
 
 // Cached managed callbacks registered by CoreBridge
 static std::mutex g_hotReloadCbMutex;
@@ -334,8 +276,8 @@ static int (*g_cbUnloadDomain)(uint64_t) = nullptr;
 static void* GetManagedCallbackPtr(uint32_t id)
 {
     std::lock_guard<std::mutex> lock(g_cbMutex);
-    auto it = g_managedCallbacks.find(id);
-    return (it != g_managedCallbacks.end()) ? it->second : nullptr;
+    void* const* callback = g_managedCallbacks.Find(id);
+    return callback ? *callback : nullptr;
 }
 
 static void EnsureTokenCallbacksResolved()
@@ -541,7 +483,7 @@ extern "C"
             if (id == 0 || fnPtr == nullptr)
                 return GE_Result_InvalidArg;
             std::lock_guard<std::mutex> lock(g_cbMutex);
-            g_managedCallbacks[static_cast<uint32_t>(id)] = fnPtr;
+            g_managedCallbacks.InsertOrAssign(static_cast<uint32_t>(id), fnPtr);
             if (id == GE_CB_PreloadAssemblyContext || id == GE_CB_SwapPreloadedContext)
             {
                 Logger::Log::Info("Registered HRM callback id={} ptr={}", (uint32_t)id, fnPtr);
@@ -561,13 +503,13 @@ extern "C"
             if (!outFnPtr)
                 return GE_Result_InvalidArg;
             std::lock_guard<std::mutex> lock(g_cbMutex);
-            auto it = g_managedCallbacks.find(static_cast<uint32_t>(id));
-            if (it == g_managedCallbacks.end())
+            void* const* callback = g_managedCallbacks.Find(static_cast<uint32_t>(id));
+            if (!callback)
             {
                 *outFnPtr = nullptr;
                 return GE_Result_NotFound;
             }
-            *outFnPtr = it->second;
+            *outFnPtr = *callback;
             return GE_Result_Ok;
         }
         catch (...)
@@ -583,9 +525,6 @@ extern "C"
             return GE_Result_InvalidArg;
         g_diagSink = *sink; // shallow copy of function pointers and userData
         g_diagSinkSet = true;
-#if defined(GE_VERBOSE)
-        Logger::Log::Debug("Diagnostics sink subscribed");
-#endif
         return GE_Result_Ok;
     }
 
@@ -596,9 +535,6 @@ extern "C"
             return GE_Result_InvalidArg;
         g_diagSink = GE_DiagnosticsSink{};
         g_diagSinkSet = false;
-#if defined(GE_VERBOSE)
-        Logger::Log::Debug("Diagnostics sink unsubscribed");
-#endif
         return GE_Result_Ok;
     }
 
@@ -808,15 +744,7 @@ extern "C"
             // Load bytes via CLR host (prefer CoreBridge fast path; fallback to temp file + HRM path)
             auto& clr = eng.GetScriptManager().GetCLRHost();
             uint64_t id = 0ULL;
-#if defined(GE_VERBOSE)
-            fprintf(stderr, "[DEBUG] GE_ScriptsDomainCreateFromPackage: entryCount=%u firstLen=%u flags=0x%08X\n", entryCount, entryCount > 0 ? entries[0].assembly.length : 0u, flags);
-#endif
-            SA_DebugWrite("ScriptingABI: calling AcceptPackage");
             int32_t acceptRc = clr.AcceptPackage(entries, entryCount, flags, outDomain);
-            SA_DebugWrite("ScriptingABI: after AcceptPackage");
-#if defined(GE_VERBOSE)
-            fprintf(stderr, "[DEBUG] AcceptPackage managed rc=%d outDomain=%llu\n", acceptRc, (unsigned long long)(outDomain ? *outDomain : 0ull));
-#endif
             if (acceptRc >= 0)
             {
                 // Prefer the domain id reported by managed AcceptPackage (same ALC/type identity)
@@ -828,9 +756,6 @@ extern "C"
                 {
                     id = clr.GetCurrentRuntimeDomainId();
                 }
-#if defined(GE_VERBOSE)
-                fprintf(stderr, "[DEBUG] AcceptPackage: current managed domain id=%llu\n", (unsigned long long)id);
-#endif
             }
             else
             {
@@ -840,28 +765,15 @@ extern "C"
                     return GE_Result_NotFound;
                 }
                 // Fallback: write bytes to temp file and use path-based loader
-                std::string pidPart;
-#if defined(_WIN32)
-                pidPart = std::to_string(static_cast<unsigned long>(::GetCurrentProcessId()));
-#else
-                // On non-Windows platforms, derive a reasonably unique suffix from the current thread id
-                auto tidHash = std::hash<std::thread::id>{}(std::this_thread::get_id());
-                pidPart = std::to_string(static_cast<unsigned long>(tidHash));
-#endif
+                const std::string processId = std::to_string(GameEngine::Platform::GetCurrentProcessId());
                 std::filesystem::path tmp = std::filesystem::temp_directory_path() /
-                                            std::filesystem::path("GE_Scripts_" + pidPart + ".dll");
-#if defined(GE_VERBOSE)
-                fprintf(stderr, "[DEBUG] AcceptPackage: falling back to temp path load: %s\n", tmp.string().c_str());
-#endif
+                                            std::filesystem::path("GE_Scripts_" + processId + ".dll");
                 try
                 {
                     std::ofstream ofs(tmp, std::ios::binary);
                     ofs.write(reinterpret_cast<const char*>(primary.assembly.data), primary.assembly.length);
                     ofs.close();
                     bool ok = clr.PreloadAndSwapFromPath(tmp);
-#if defined(GE_VERBOSE)
-                    fprintf(stderr, "[DEBUG] Fallback PreloadAndSwapFromPath => %s\n", ok ? "OK" : "FAIL");
-#endif
                     if (!ok)
                         return GE_Result_Fail;
                     id = clr.GetCurrentRuntimeDomainId();
@@ -873,14 +785,13 @@ extern "C"
                 }
                 catch (...)
                 {
-#if defined(GE_VERBOSE)
-                    fprintf(stderr, "[DEBUG] AcceptPackage: exception writing/loading temp file\n");
-#endif
                     {
                         std::error_code ec;
                         std::filesystem::remove(tmp, ec);
                     }
 
+                    EnsureNativeLoggerConfiguredFromEnv();
+                    Logger::Log::Error("GE_ScriptsDomainCreateFromPackage: the fallback load of {} threw an exception", tmp.string());
                     return GE_Result_Fail;
                 }
             }
@@ -955,12 +866,10 @@ extern "C"
                     uint64_t cached = 0ULL;
                     {
                         std::lock_guard<std::mutex> _lock(g_tokenCacheMutex);
-                        auto itDom = g_tokenByDomainAndName.find(dom2);
-                        if (itDom != g_tokenByDomainAndName.end())
+                        if (const auto* tokens = g_tokenByDomainAndName.Find(dom2))
                         {
-                            auto itTok = itDom->second.find(method);
-                            if (itTok != itDom->second.end())
-                                cached = itTok->second;
+                            if (const uint64_t* token = tokens->Find(method))
+                                cached = *token;
                         }
                     }
                     if (cached != 0ULL)
@@ -975,22 +884,15 @@ extern "C"
                         // token likely invalid (domain swapped/unloaded) → purge and continue
                         {
                             std::lock_guard<std::mutex> _lock(g_tokenCacheMutex);
-                            auto itDom = g_tokenByDomainAndName.find(dom2);
-                            if (itDom != g_tokenByDomainAndName.end())
-                                itDom->second.erase(method);
+                            if (auto* tokens = g_tokenByDomainAndName.Find(dom2))
+                                tokens->Erase(method);
                         }
                     }
                 }
             }
 
             int32_t keep = *outResult; // capture to verify clobbering behavior
-#if defined(GE_VERBOSE)
-            /* debug removed to reduce hot-path logs */
-#endif
             int32_t rc = clr.InvokeInDomain(domain, method.c_str(), effectiveLen, outResult);
-#if defined(GE_VERBOSE)
-            /* debug removed to reduce hot-path logs */
-#endif
             if (rc == 0)
             {
                 // Best-effort: cache token for future invokes to hit fast path
@@ -1006,7 +908,7 @@ extern "C"
                     if (q2 == GE_Result_Ok && token2 != 0ULL)
                     {
                         std::lock_guard<std::mutex> _lock(g_tokenCacheMutex);
-                        g_tokenByDomainAndName[dom2][method] = token2;
+                        g_tokenByDomainAndName.GetOrInsert(dom2).InsertOrAssign(method, token2);
                     }
                 }
                 return GE_Result_Ok;
@@ -1030,13 +932,10 @@ extern "C"
                     // cache token for future calls
                     {
                         std::lock_guard<std::mutex> _lock(g_tokenCacheMutex);
-                        g_tokenByDomainAndName[dom2][method] = token;
+                        g_tokenByDomainAndName.GetOrInsert(dom2).InsertOrAssign(method, token);
                     }
                     int32_t alt = 0;
                     GE_Result irc = GE_InvokeByToken(dom2, token, &alt);
-#if defined(GE_VERBOSE)
-                    /* debug removed to reduce hot-path logs */
-#endif
                     if (irc == GE_Result_Ok)
                     {
                         *outResult = alt;
@@ -1047,13 +946,6 @@ extern "C"
 
             // managed failed: ensure outResult unchanged
             *outResult = keep;
-            // Additional diagnostics: report current runtime domain id from managed
-            uint64_t curDom = clr.GetCurrentRuntimeDomainId();
-            (void)curDom;
-
-#if defined(GE_VERBOSE)
-            Logger::Log::Debug("GE_Invoke: failure; current managed runtime domain id={} (requested domain={})", curDom, (uint64_t)domain);
-#endif
             return GE_Result_Fail;
         }
         catch (...)
@@ -1262,7 +1154,7 @@ extern "C"
                 auto& eng = GameEngine::EngineCore::GetInstance();
                 auto& clr = eng.GetScriptManager().GetCLRHost();
                 void* ptr = clr.GetManagedFunction(
-                    /*assemblyPath*/ std::string(),
+                    std::filesystem::path(),
                     /*typeName*/ std::string("GameEngine.CoreBridge.CoreBridge, GameEngine.CoreBridge"),
                     /*methodName*/ std::string("PreloadAssemblyContext"));
                 if (ptr)
@@ -1309,7 +1201,7 @@ extern "C"
                 auto& eng = GameEngine::EngineCore::GetInstance();
                 auto& clr = eng.GetScriptManager().GetCLRHost();
                 void* ptr = clr.GetManagedFunction(
-                    std::string(),
+                    std::filesystem::path(),
                     std::string("GameEngine.CoreBridge.CoreBridge, GameEngine.CoreBridge"),
                     std::string("SwapPreloadedContext"));
                 if (ptr)
@@ -1317,8 +1209,11 @@ extern "C"
             }
             if (!g_cbSwapPreloadedContext)
                 return GE_Result_NotFound;
+            GameEngine::ECS::BeginManagedLoad();
             int rc = g_cbSwapPreloadedContext();
             GE_Result r = MapManagedRcToGeResult(rc);
+            if (GameEngine::CoreCLRHost::IsSwapRefused(rc))
+                GameEngine::ECS::CancelManagedLoad();
             if (r == GE_Result_Ok)
             {
                 // Synchronize native legacy singleton with the new managed current domain
@@ -1351,7 +1246,7 @@ extern "C"
                 auto& eng = GameEngine::EngineCore::GetInstance();
                 auto& clr = eng.GetScriptManager().GetCLRHost();
                 void* ptr = clr.GetManagedFunction(
-                    std::string(),
+                    std::filesystem::path(),
                     std::string("GameEngine.CoreBridge.CoreBridge, GameEngine.CoreBridge"),
                     std::string("CleanupOldContext"));
                 if (ptr)
@@ -1423,7 +1318,7 @@ extern "C"
                 auto& eng = GameEngine::EngineCore::GetInstance();
                 auto& clr = eng.GetScriptManager().GetCLRHost();
                 void* ptr = clr.GetManagedFunction(
-                    std::string(),
+                    std::filesystem::path(),
                     std::string("GameEngine.CoreBridge.CoreBridge, GameEngine.CoreBridge"),
                     std::string("GetHotReloadMetrics"));
                 if (ptr)
@@ -1454,7 +1349,7 @@ extern "C"
                 auto& eng = GameEngine::EngineCore::GetInstance();
                 auto& clr = eng.GetScriptManager().GetCLRHost();
                 void* ptr = clr.GetManagedFunction(
-                    std::string(),
+                    std::filesystem::path(),
                     std::string("GameEngine.CoreBridge.CoreBridge, GameEngine.CoreBridge"),
                     std::string("ResetHotReloadMetrics"));
                 if (ptr)
@@ -1485,7 +1380,7 @@ extern "C"
                 auto& eng = GameEngine::EngineCore::GetInstance();
                 auto& clr = eng.GetScriptManager().GetCLRHost();
                 void* ptr = clr.GetManagedFunction(
-                    std::string(),
+                    std::filesystem::path(),
                     std::string("GameEngine.CoreBridge.CoreBridge, GameEngine.CoreBridge"),
                     std::string("GetHotReloadMetricsEx"));
                 if (ptr)
@@ -1502,7 +1397,7 @@ extern "C"
                 auto& eng = GameEngine::EngineCore::GetInstance();
                 auto& clr = eng.GetScriptManager().GetCLRHost();
                 void* ptr2 = clr.GetManagedFunction(
-                    std::string(),
+                    std::filesystem::path(),
                     std::string("GameEngine.CoreBridge.CoreBridge, GameEngine.CoreBridge"),
                     std::string("GetHotReloadMetrics"));
                 if (ptr2)
@@ -1626,7 +1521,7 @@ extern "C"
                 auto& clr = eng.GetScriptManager().GetCLRHost();
 
                 void* ptr = clr.GetManagedFunction(
-                    std::string(),
+                    std::filesystem::path(),
                     std::string("GameEngine.CoreBridge.CoreBridge, GameEngine.CoreBridge"),
                     std::string("GetPerfCountersPacked"));
                 if (ptr)
@@ -1660,7 +1555,7 @@ extern "C"
 
                 auto& clr = eng.GetScriptManager().GetCLRHost();
                 void* ptr = clr.GetManagedFunction(
-                    std::string(),
+                    std::filesystem::path(),
                     std::string("GameEngine.CoreBridge.CoreBridge, GameEngine.CoreBridge"),
                     std::string("Debug_GetPathMask"));
                 if (ptr)
@@ -1713,7 +1608,7 @@ extern "C"
                 auto& eng = GameEngine::EngineCore::GetInstance();
                 auto& clr = eng.GetScriptManager().GetCLRHost();
                 void* ptr = clr.GetManagedFunction(
-                    std::string(),
+                    std::filesystem::path(),
                     std::string("GameEngine.CoreBridge.CoreBridge, GameEngine.CoreBridge"),
                     std::string("GetEditorMetricsPacked64"));
                 if (ptr)

@@ -15,11 +15,10 @@ void main()
 {
     const uint res = uResolution;
     const ivec3 id = ivec3(gl_GlobalInvocationID);
-    if (uint(id.x) >= res || uint(id.y) >= res || uint(id.z) >= uCascadeCount)
+    if (id.x >= GE_FFT_BAND_SIZE || id.y >= GE_FFT_BAND_SIZE || uint(id.z) >= uCascadeCount)
         return;
 
-    const ivec2 center = ivec2(res / 2u);
-    const ivec2 coord = id.xy - center;
+    const ivec2 coord = id.xy - ivec2(GE_FFT_BAND_SIZE / 2);
 
     if (coord.x == 0 && coord.y == 0)
     {
@@ -48,7 +47,9 @@ void main()
         return;
     }
 
-    uint rngState = OceanWangHash(uint(id.z) * res * res + uint(id.y) * res + uint(id.x));
+    // The random phase belongs to the frequency's original full-grid index.
+    const uvec2 full = uvec2(id.xy + ivec2(GE_FFT_BAND_BEGIN));
+    uint rngState = OceanWangHash(uint(id.z) * res * res + full.y * res + full.x);
 
     // Authored per-octave power LUT, with the Pierson-Moskowitz wind cutoff. The
     // per-octave gravity scale tunes this band's dispersion; a muted octave gets

@@ -34,6 +34,10 @@ struct RuntimeEmitter
     float32 pitchHanded = 1.0f;
     // Set by a teardown loop and read by the one EraseIf pass that follows that loop.
     bool erasePending = false;
+    // True while the clip cannot play after the emitter's voice ended or did not start. No start is
+    // tried until the clip GUID, the enabled state or the clip's load count changes.
+    bool startHeld = false;
+    std::uint32_t heldLoadCount = 0; // the clip's load count when the hold began
 };
 
 // The EraseIf predicate of the teardown loops. It only reads the record.
@@ -59,6 +63,18 @@ void StopEmitterVoice(Audio::AudioSystem& audio, RuntimeEmitter& rt)
         rt.voice = Audio::AudioEmitterHandle{};
     }
     rt.started = false;
+    rt.startHeld = false;
+}
+
+// Holds the emitter's start while its clip cannot play (failed, loading, or no frames to loop).
+// A clip that can play is not held: a voice stopped at the voice limit starts again.
+void HoldStartWhileTheClipCannotPlay(const Audio::AudioSystem& audio, RuntimeEmitter& rt)
+{
+    const Audio::AudioClipLoadStatus status = audio.GetClipLoadStatus(rt.clip);
+    if (status.CanPlay)
+        return;
+    rt.startHeld = true;
+    rt.heldLoadCount = status.LoadCount;
 }
 
 Audio::AudioAttenuationModel ToAttenuationModel(AudioEmitterAttenuation attenuation)
@@ -231,6 +247,7 @@ void AudioEmitterSystem::Update(ECS::World& world, float32 /*deltaTime*/)
                    }
                    rt.guid = guid;
                    rt.started = false;
+                   rt.startHeld = false;
                    rt.clip = guid.IsNull() ? Audio::AudioClipHandle{} : m_Audio->ResolveClip(guid);
                }
 
@@ -245,11 +262,15 @@ void AudioEmitterSystem::Update(ECS::World& world, float32 /*deltaTime*/)
                    return;
                }
 
-               // If voice handle expired (one-shots), clear but do not restart unless not started yet.
+               // A voice that ended without a stop from this system: clear it. A one-shot does not
+               // start again; a looping voice does, unless its clip cannot play.
                if (rt.voice.IsValid() && !m_Audio->IsAlive(rt.voice))
                {
                    rt.voice = Audio::AudioEmitterHandle{};
+                   HoldStartWhileTheClipCannotPlay(*m_Audio, rt);
                }
+               if (rt.startHeld && m_Audio->GetClipLoadStatus(rt.clip).LoadCount != rt.heldLoadCount)
+                   rt.startHeld = false;
 
                // If user changed bus/channel in the inspector, stop current voice so we restart on the new bus.
                if (rt.voice.IsValid() && emitter.bus != rt.busUsedAtStart)
@@ -270,7 +291,8 @@ void AudioEmitterSystem::Update(ECS::World& world, float32 /*deltaTime*/)
                opts.falloff = MakeFalloff(emitter);
 
                // Start if requested.
-               const bool shouldStart = !rt.voice.IsValid() && (emitter.loop || (emitter.playOnStart && !rt.started));
+               const bool shouldStart = !rt.voice.IsValid() && !rt.startHeld &&
+                                        (emitter.loop || (emitter.playOnStart && !rt.started));
                if (shouldStart)
                {
                    if (spatialize)
@@ -290,6 +312,11 @@ void AudioEmitterSystem::Update(ECS::World& world, float32 /*deltaTime*/)
                        rt.falloffApplied = opts.falloff;
                        rt.volumeHanded = emitter.volume;
                        rt.pitchHanded = emitter.pitch;
+                   }
+                   if (!m_Audio->IsAlive(rt.voice))
+                   {
+                       rt.voice = Audio::AudioEmitterHandle{};
+                       HoldStartWhileTheClipCannotPlay(*m_Audio, rt);
                    }
                }
 

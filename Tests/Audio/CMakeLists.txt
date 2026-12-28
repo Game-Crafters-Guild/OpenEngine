@@ -3,19 +3,23 @@
 # AudioListener +Z-forward convention pins, the Silent output's parity with the
 # Device output, Ogg Vorbis decode and playback against the staged
 # Engine/Tests/Fixtures/Audio clips, AudioSystem live voice control
-# (volume, pitch, pan, pause and resume), the AudioSystem master mute, and the
-# distance a sound is heard at far from the world origin.
+# (volume, pitch, pan, pause and resume), the AudioSystem master mute, the
+# distance a sound is heard at far from the world origin, the gain of each output channel
+# that a voice reads back against its level in the mix, and the ramp of a gain change.
 
 find_package(GTest REQUIRED)
 
 add_executable(AudioECSTests
     AudioAacRefusalTests.cpp
     AudioDecodeBoundTests.cpp
+    AudioEmitterRetryTests.cpp
     AudioEmitterSystemTests.cpp
+    AudioGainRampTests.cpp
     AudioListenerSystemTests.cpp
     AudioMasterMuteTests.cpp
     AudioOggVorbisTests.cpp
     AudioOutputTests.cpp
+    AudioVoiceChannelGainTests.cpp
     AudioVoiceControlTests.cpp
     AudioWorldPositionTests.cpp
 )
@@ -46,5 +50,4 @@ if(TARGET StageTestAssets)
     add_dependencies(AudioECSTests StageTestAssets)
 endif()
 
-include(GoogleTest)
-gtest_discover_tests(AudioECSTests)
+ge_discover_tests(AudioECSTests)

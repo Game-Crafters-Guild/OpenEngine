@@ -1,5 +1,5 @@
-// Hazards found by adversarial review of the slice-3a branch, each locked by the property it
-// violated rather than by the shape of the probe that found it.
+// Hazards of the element type registry, each locked by the property it
+// violates.
 //
 // The unifying theme is that a registry which lets anyone register anything is not made safe
 // by a careful unregister. Three of these are ways a registration could reach somewhere it had

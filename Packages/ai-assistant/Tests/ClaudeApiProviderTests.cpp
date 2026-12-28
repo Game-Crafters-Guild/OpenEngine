@@ -15,10 +15,12 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <future>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -355,6 +357,57 @@ TEST(ClaudeApiProviderTests, TheEnvironmentKeyPassesBothStepsAndNoFieldOrLogLine
     EXPECT_EQ(TestLog::CountLinesContaining(lines, std::string_view(kKey).substr(0, 8)), 0u);
 }
 
+// The pass changes only when a check ends or the key changes: a check that starts, and one that is
+// stopped, keep it; a failed check and a key write drop it.
+TEST(ClaudeApiProviderTests, ThePassChangesWhenACheckEndsOrTheKeyChanges)
+{
+    const ScopedEnvironmentVariable noKey("ANTHROPIC_API_KEY", nullptr);
+    FakeApiKeyStore keys;
+    keys.Data->Saved = "fixture-saved-key";
+    LoopbackServer models([](LoopbackServer&, SocketHandle client) { SendModels(client); });
+    ClaudeApiProvider provider = Provider(keys, models.Url("/v1/models"));
+
+    ASSERT_TRUE(provider.CheckSetup({}, SetupSurface::SettingsPage, {}).Ready());
+    ASSERT_TRUE(provider.SetupChecked());
+    CancelToken stopped;
+    stopped.Cancel();
+    provider.CheckSetup(stopped, SetupSurface::SettingsPage, {});
+    EXPECT_TRUE(provider.SetupChecked()) << "a check that started and was stopped dropped the pass";
+
+    keys.Data->Saved.reset();
+    EXPECT_FALSE(provider.CheckSetup({}, SetupSurface::SettingsPage, {}).Ready());
+    EXPECT_FALSE(provider.SetupChecked()) << "a failed check kept the pass";
+
+    keys.Data->Saved = "fixture-saved-key";
+    ASSERT_TRUE(provider.CheckSetup({}, SetupSurface::SettingsPage, {}).Ready());
+    provider.ForgetSetupCheck();
+    EXPECT_FALSE(provider.SetupChecked()) << "a key write kept the pass";
+}
+
+// A check that read the old key stores no pass once the key changed while it ran.
+TEST(ClaudeApiProviderTests, ACheckOfTheOldKeyStoresNoPassAfterTheKeyChanged)
+{
+    using namespace std::chrono_literals;
+    const ScopedEnvironmentVariable noKey("ANTHROPIC_API_KEY", nullptr);
+    FakeApiKeyStore keys;
+    keys.Data->Saved = "fixture-old-key";
+    std::promise<void> asked;
+    LoopbackServer models([&asked](LoopbackServer& self, SocketHandle client) {
+        asked.set_value();
+        self.WaitForSignals(1, 30s);
+        SendModels(client);
+    });
+    ClaudeApiProvider provider = Provider(keys, models.Url("/v1/models"));
+
+    std::thread check([&provider] { provider.CheckSetup({}, SetupSurface::SettingsPage, {}); });
+    const bool reached = asked.get_future().wait_for(10s) == std::future_status::ready;
+    provider.ForgetSetupCheck();
+    models.Signal();
+    check.join();
+    ASSERT_TRUE(reached) << "the check sent no request";
+    EXPECT_FALSE(provider.SetupChecked()) << "a check of the old key stored its pass after the key changed";
+}
+
 TEST(ClaudeApiProviderTests, ASavedKeyWorksWithoutTheEnvironmentVariable)
 {
     const ScopedEnvironmentVariable noKey("ANTHROPIC_API_KEY", nullptr);
@@ -467,7 +520,7 @@ TEST(ClaudeApiProviderTests, TheKeyNotCheckedFixNamesTheCheckOfThePlaceItShowsIn
     ASSERT_EQ(notice.Steps.size(), 2u);
     ASSERT_EQ(reply.Steps.size(), 2u);
     EXPECT_EQ(page.Steps[1].Fix, "Check the network, then click Check again.");
-    EXPECT_EQ(notice.Steps[1].Fix, "Check the network, then click Check.");
+    EXPECT_EQ(notice.Steps[1].Fix, "Check the network, then click Check setup.");
     EXPECT_EQ(reply.Steps[1].Fix, "Check the network, then send the prompt again.");
 }
 

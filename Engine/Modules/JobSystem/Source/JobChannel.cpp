@@ -28,7 +28,7 @@ JobChannel::~JobChannel()
         }
         else
         {
-            m_Pool.HandOnToBlockingThreads(std::move(job.Envelope), job.Channel);
+            m_Pool.HandOnToBlockingThreads(std::move(job.Envelope), job.Channel, job.ChannelId);
         }
     }
 }
@@ -40,6 +40,10 @@ void JobChannel::SetBeforeDispatchHookForTests(std::function<void()> hook)
 
 bool JobChannel::Admit(UniquePtr<TaskBase> envelope, Detail::ChannelSlot& slot)
 {
+    if (envelope->HasInlineTaskData())
+    {
+        static_cast<Detail::HandleTask*>(envelope.get())->SetChannelId(m_State->Id());
+    }
     switch (m_State->Admit(envelope, slot))
     {
     case Detail::JobChannelState::Admission::Queued:
@@ -50,13 +54,13 @@ bool JobChannel::Admit(UniquePtr<TaskBase> envelope, Detail::ChannelSlot& slot)
         // its caller gets what a Submit after the gate gets; an Enqueue job
         // runs here, on the caller.
         m_Pool.DisposeEnvelopeAfterGate(std::move(envelope),
-                                        WorkStealingThreadPool::ChannelContext(m_State->Name()));
+                                        WorkStealingThreadPool::ChannelContext(m_State->Name(), m_State->Id()));
         return false;
     case Detail::JobChannelState::Admission::Dispatch:
         break;
     }
     m_State->RunBeforeDispatchHook();
-    m_Pool.DispatchToBlockingThreads(std::move(envelope), m_State->Name());
+    m_Pool.DispatchToBlockingThreads(std::move(envelope), m_State->Name(), m_State->Id());
     return true;
 }
 

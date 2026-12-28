@@ -1,0 +1,5 @@
+<!-- SubmeshLodSummary (ModelInspector.cpp): secondary summary line of a submesh LOD foldout header. -->
+<UIElement class="lod-submesh-meta">
+  <Label id="lod-submesh-counts" class="lod-submesh-counts" />
+  <Label id="lod-submesh-active" class="lod-submesh-active hidden" />
+</UIElement>

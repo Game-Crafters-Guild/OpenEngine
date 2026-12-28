@@ -1,28 +1,5 @@
-// Regression: a job-pool worker must never park on a future whose producer
-// (the asset decode task) runs on the same pool.
-//
-// This reproduces the CreateLoadHandle futureWaitTask starvation that wedged
-// ElvenRealm/Demo_unity.scene on a cold-cache open (fresh isolated appdata ->
-// full-project FBX/thumbnail import storm -> flood of callback-loads). Each
-// LoadAsset(guid, callback) submits a "futureWaitTask" that blocks on the decode
-// future (AssetManager::CreateLoadHandle, the inner lambda's fut.get()); the
-// decode itself is submitted to the SAME pool by the load's chain step
-// (AssetIOService::SubmitRead -> SubmitChainDecode). When more callback-loads
-// than pool workers are in flight, the futureWaitTasks saturate every worker and
-// the decode producers starve in the queue -> the loads never complete.
-//
-// Real-scene deadlock signature (cdb ~*kn), for greppability:
-//   main   : WorkStealingThreadPool::Wait  <- ECS::SystemManager::UpdateWaveBased
-//   workers: SubmitTask<AssetManager::CreateLoadHandle::<lambda>>::Execute
-//            -> shared_future<shared_ptr<Asset>>::get -> condition_variable::wait
-//
-// Field trigger = cold-cache concurrent load flood (isolated/cold launches; a
-// transient dangling AssetDatabase was one such instance, not a one-off). Recovery
-// on a pre-fix binary: clear+rebuild <project>/.Cache/AssetDatabase.
-//
-// Pre-fix this test DEADLOCKS (times out -> RED). The continuation fix fires the
-// callback on decode completion instead of parking a worker, so all loads
-// complete regardless of pool size or load count (GREEN).
+// Regression: a job-pool worker must never park on a future whose producer (the asset decode) runs on the same pool.
+// More callback loads than workers are in flight, and every load must end.
 
 #include <gtest/gtest.h>
 

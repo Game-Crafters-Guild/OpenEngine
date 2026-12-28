@@ -249,7 +249,7 @@ TEST(AssetRegistryConcurrency, ConcurrentFirstRegistrationConvergesOnOneGuid)
                     metadataBatch.push_back(std::move(md));
             }
             if (!metadataBatch.empty())
-                (void)reg.RegisterAssetMetadataBatch(std::move(metadataBatch), nullptr);
+                (void)reg.RegisterAssetMetadataBatch(std::move(metadataBatch));
         });
 
         go.store(true, std::memory_order_release);
@@ -805,6 +805,18 @@ TEST(AssetRegistryConcurrency, ShutdownOfACancelledStartupScanRecordsNoDirectori
     ASSERT_FALSE(records.empty()) << "the snapshot has no records, so it cannot name a directory";
     EXPECT_TRUE(directories.empty()) << "the snapshot of a cancelled startup scan records " << directories.size()
                                      << " directories";
+
+    // The next complete session changes no asset, and still writes the directories for the start after it.
+    {
+        JobSystem::WorkStealingThreadPool pool(2);
+        AssetRegistry reg;
+        ASSERT_TRUE(reg.Initialize(tmpRoot, &pool));
+        reg.WaitForStartupScan();
+        reg.Shutdown();
+    }
+    ASSERT_TRUE(LoadSnapshot(snapshotFile, records, directories));
+    EXPECT_EQ(directories.size(), completeDirectories.size())
+        << "each start walks the whole tree until an asset changes";
 
     fs::remove_all(tmpRoot, ec);
 }

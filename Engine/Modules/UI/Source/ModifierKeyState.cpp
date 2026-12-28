@@ -61,7 +61,7 @@ void ModifierKeyState::Derive(int mods, int ignoreMask)
     m_Alt = (m_LeftAlt || m_RightAlt) || (effective & Input::kModAlt) != 0;
     m_Ctrl = (m_LeftCtrl || m_RightCtrl) || (effective & Input::kModControl) != 0;
     m_Super = (m_LeftSuper || m_RightSuper) || (effective & Input::kModSuper) != 0;
-    m_PrimaryModifier = Input::IsPrimaryShortcutModifier(Mask());
+    m_PrimaryModifier = Input::IsPrimaryModifierHeld(Mask());
 }
 
 int ModifierKeyState::Mask() const

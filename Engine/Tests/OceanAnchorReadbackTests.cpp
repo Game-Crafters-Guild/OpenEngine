@@ -22,6 +22,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <numbers>
 #include <vector>
 
@@ -43,6 +44,13 @@ struct OceanReadbackTestAccess
         field.m_ReadOriginZ = originZ;
         field.m_ReadAnchor = anchor;
         field.m_HasData = true;
+    }
+
+    static auto& HeightSamples(OceanHeightField& field) { return field.m_CPUDisplacements; }
+
+    static float MaxVerticalDisplacement(const OceanHeightField& field)
+    {
+        return field.MeasureMaxVerticalDisplacement();
     }
 
     static void FillDynWaves(OceanDynWavesReadback& readback, const OceanAnchor& anchor, float originX, float originZ)
@@ -123,6 +131,28 @@ float BaseTileCorner(float eye)
 }
 
 } // namespace
+
+TEST(OceanAnchorReadback, VerticalMaximumIncludesEverySampleAndIgnoresNaNs)
+{
+    OceanHeightField field;
+    OceanReadbackTestAccess::FillHeightField(field, kFarAnchor, 0.0f, 0.0f);
+    auto& samples = OceanReadbackTestAccess::HeightSamples(field);
+    samples.front().Dy = -0.0f;
+    samples[1].Dy = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_EQ(Bits(OceanReadbackTestAccess::MaxVerticalDisplacement(field)), Bits(0.0f));
+
+    samples.front().Dy = 3.0f;
+    samples[samples.size() / 2].Dy = -4.0f;
+    for (size_t i = samples.size() - 16; i < samples.size(); ++i)
+    {
+        samples[i].Dy = -5.0f;
+        EXPECT_EQ(OceanReadbackTestAccess::MaxVerticalDisplacement(field), 5.0f) << i;
+        samples[i].Dy = 0.0f;
+    }
+    EXPECT_EQ(OceanReadbackTestAccess::MaxVerticalDisplacement(field), 4.0f);
+    samples.front().Dy = std::numeric_limits<float>::infinity();
+    EXPECT_EQ(OceanReadbackTestAccess::MaxVerticalDisplacement(field), std::numeric_limits<float>::infinity());
+}
 
 // Near the origin the height field and the dynamic-wave tiles snap as the 32-bit world formula, bit for bit, and
 // the height query's pattern offset is +0.

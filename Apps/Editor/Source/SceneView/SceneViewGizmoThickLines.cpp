@@ -1,14 +1,18 @@
-// Thick gizmo lines: camera-facing quads for widths the line pipeline cannot draw.
+// Thick gizmo lines: camera-facing quads for widths the line pipeline cannot draw. The CPU emits one GizmoThickLine
+// for each line, and gizmo_thick_line.vert makes its quad.
 
 #include "SceneView/SceneViewGizmos.h"
 
-#include "Mathematics/VectorOps.h"
+#include "Mathematics/Vector2.h"
+#include "SceneView/Gizmos/GizmoUnitCircle.h"
 
 #include <cmath>
+#include <optional>
 
 namespace GameEngine::Editor::SceneTools
 {
 
+using Mathematics::Vector2;
 using Mathematics::Vector3;
 
 namespace
@@ -18,86 +22,61 @@ constexpr float kThickLineWorldHalfWidthScale = 0.01f; // thickness 2 -> 0.02 wo
 constexpr float kScreenThicknessWorldScale = 0.0011f;
 constexpr float kDegenerateLengthSq = 1.0e-8f;
 
-// Unit tangent and bitangent for a wire circle around `normal`; false for a
-// degenerate normal.
-bool BuildCircleBasis(const Vector3& normal, Vector3& outTangent, Vector3& outBitangent)
+// The width of a thick line as its vertex stage reads it: `HalfWidth` meters times the view distance to the power
+// `DistancePower`.
+struct ThickPen
 {
-    if (normal.LengthSquared() < kDegenerateLengthSq)
-        return false;
-    BuildPlaneBasis(normal.NormalizeOrZero(), outTangent, outBitangent);
-    return true;
+    float HalfWidth = 0.0f;
+    float DistancePower = 0.0f;
+};
+
+ThickPen MakePen(float thickness, bool constantScreenSpaceWidth, bool smartDistanceScaling)
+{
+    if (!constantScreenSpaceWidth)
+        return {thickness * kThickLineWorldHalfWidthScale, 0.0f};
+    // sqrt(distance * reference), with the reference folded into the width.
+    if (smartDistanceScaling)
+        return {thickness * kScreenThicknessWorldScale * std::sqrt(kGizmoSmartDistanceReference), 0.5f};
+    return {thickness * kScreenThicknessWorldScale, 1.0f};
 }
 
-// Point `index` of a `segments`-segment circle; index `segments` closes it.
-GizmoPoint CirclePoint(const GizmoPoint& center,
-                       const Vector3& tangent,
-                       const Vector3& bitangent,
-                       float radius,
-                       int index,
-                       int segments)
+GizmoThickLine MakeLine(const ThickPen& pen, const Vector3& from, const Vector3& to)
 {
-    const float t = static_cast<float>(index) / static_cast<float>(segments);
-    const float a = t * 2.0f * Mathematics::Pi;
-    const float cs = std::cos(a);
-    const float sn = std::sin(a);
-    return center + tangent * (radius * cs) + bitangent * (radius * sn);
+    return GizmoThickLine{.From = from, .HalfWidth = pen.HalfWidth, .To = to, .DistancePower = pen.DistancePower};
+}
+
+// The radius vectors of a wire circle in the plane of its normal.
+struct CircleRadii
+{
+    Vector3 A;
+    Vector3 B;
+};
+
+// Empty for a non-positive radius, fewer than 3 segments or a degenerate normal.
+std::optional<CircleRadii> MakeCircleRadii(const Vector3& normal, float radius, int segments)
+{
+    if (radius <= 0.0f || segments < 3 || normal.LengthSquared() < kDegenerateLengthSq)
+        return std::nullopt;
+    Vector3 tangent;
+    Vector3 bitangent;
+    BuildPlaneBasis(normal.NormalizeOrZero(), tangent, bitangent);
+    return CircleRadii{tangent * radius, bitangent * radius};
 }
 } // namespace
 
-std::optional<std::array<GizmoPoint, 6>> BuildThickLineQuad(const GizmoRenderContext& context,
-                                                            const GizmoPoint& a,
-                                                            const GizmoPoint& b,
-                                                            float thickness,
-                                                            bool constantScreenSpaceWidth,
-                                                            bool smartDistanceScaling)
+float ThickLineHalfWidth(const GizmoRenderContext& context,
+                         const GizmoPoint& point,
+                         float thickness,
+                         bool constantScreenSpaceWidth,
+                         bool smartDistanceScaling)
 {
+    const ThickPen pen = MakePen(thickness, constantScreenSpaceWidth, smartDistanceScaling);
     const Mathematics::WorldPosition* eye = context.GetCameraWorldPosition();
-    if (!eye)
-        return std::nullopt;
-
-    const Vector3 seg = b - a;
-    if (seg.LengthSquared() < kDegenerateLengthSq)
-        return std::nullopt;
-
-    // Compute a screen-aligned perpendicular: cross(segDir, viewDir) gives a
-    // vector that lies in the segment plane and is perpendicular to the view
-    // direction, which makes the quad face the camera.
-    const GizmoPoint mid = GizmoPoint::Midpoint(a, b);
-    const Vector3 view = mid - context.ToDrawFrame(*eye);
-    Vector3 perp = Vector3::Cross(seg, view);
-    const float perpLenSq = perp.LengthSquared();
-    if (perpLenSq < kDegenerateLengthSq)
-        return std::nullopt;
-    perp = perp * (1.0f / std::sqrt(perpLenSq));
-
-    // In ortho mode (2D view, ortho 3D), camera-to-segment distance no longer
-    // controls projected scale — the orthographic visible height does. Use
-    // that as the effective "distance" so thickness stays at a constant pixel
-    // size across zoom levels (otherwise zooming in inflates the world half-
-    // width, producing the staircased / pixelated look on the marquee).
-    const float dist = context.HasOrthoHeight()
-        ? context.GetOrthoHeight() * kOrthoEffectiveDistanceFactor
-        : view.Length();
-
-    float worldHalfWidth;
-    if (constantScreenSpaceWidth)
-    {
-        // Approximate world-space half width for a stable on-screen thickness.
-        worldHalfWidth = smartDistanceScaling
-            ? thickness * kScreenThicknessWorldScale * std::sqrt(dist * kGizmoSmartDistanceReference)
-            : thickness * kScreenThicknessWorldScale * dist;
-    }
-    else
-    {
-        worldHalfWidth = thickness * kThickLineWorldHalfWidthScale;
-    }
-
-    const Vector3 offset = perp * worldHalfWidth;
-    const GizmoPoint p0 = a - offset;
-    const GizmoPoint p1 = a + offset;
-    const GizmoPoint p2 = b + offset;
-    const GizmoPoint p3 = b - offset;
-    return std::array<GizmoPoint, 6>{p0, p1, p2, p0, p2, p3};
+    if (pen.DistancePower == 0.0f || !eye)
+        return pen.HalfWidth;
+    const float distance = context.HasOrthoHeight() ? context.GetOrthoHeight() * kOrthoEffectiveDistanceFactor
+                                                    : (point - context.ToDrawFrame(*eye)).Length();
+    return pen.HalfWidth * std::pow(distance, pen.DistancePower);
 }
 
 void DrawThickLine(GizmoRenderContext& context,
@@ -110,41 +89,55 @@ void DrawThickLine(GizmoRenderContext& context,
 {
     // Thin lines: keep the line-pipeline path so single-pixel strokes still
     // share groups with other gizmo line draws.
-    if (thickness > kThinLineThickness)
+    if (thickness <= kThinLineThickness || !context.HasCameraWorldPosition())
     {
-        if ((b - a).LengthSquared() < kDegenerateLengthSq)
-            return;
-        if (const auto quad =
-                BuildThickLineQuad(context, a, b, thickness, constantScreenSpaceWidth, smartDistanceScaling))
-        {
-            context.DrawTriangles(quad->data(), quad->size(), color);
-            return;
-        }
+        context.DrawColoredLine(a, b, color, thickness);
+        return;
     }
-
-    context.DrawColoredLine(a, b, color, thickness);
+    if ((b - a).LengthSquared() < kDegenerateLengthSq)
+        return;
+    const GizmoThickLine line = MakeLine(MakePen(thickness, constantScreenSpaceWidth, smartDistanceScaling),
+                                         a.FromRenderOrigin(), b.FromRenderOrigin());
+    context.DrawThickLines({&line, 1u}, color);
 }
 
-void AppendThickLineTriangles(const GizmoRenderContext& context,
-                              const GizmoPoint& a,
-                              const GizmoPoint& b,
-                              float thickness,
-                              bool constantScreenSpaceWidth,
-                              bool smartDistanceScaling,
-                              std::vector<GizmoPoint>& outVertices)
+void AppendThickLine(const GizmoPoint& a,
+                     const GizmoPoint& b,
+                     float thickness,
+                     bool constantScreenSpaceWidth,
+                     bool smartDistanceScaling,
+                     std::vector<GizmoThickLine>& outLines)
 {
-    if (thickness <= kThinLineThickness)
+    if (thickness <= kThinLineThickness || (b - a).LengthSquared() < kDegenerateLengthSq)
         return;
+    outLines.push_back(MakeLine(MakePen(thickness, constantScreenSpaceWidth, smartDistanceScaling),
+                                a.FromRenderOrigin(), b.FromRenderOrigin()));
+}
 
-    const auto quad = BuildThickLineQuad(context, a, b, thickness, constantScreenSpaceWidth, smartDistanceScaling);
-    if (!quad)
+void AppendThickPolyline(const GizmoPoint& base,
+                         std::span<const Vector3> offsets,
+                         float thickness,
+                         bool constantScreenSpaceWidth,
+                         bool smartDistanceScaling,
+                         std::vector<GizmoThickLine>& outLines)
+{
+    if (thickness <= kThinLineThickness || offsets.size() < 2u)
         return;
-    outVertices.insert(outVertices.end(), quad->begin(), quad->end());
+    const ThickPen pen = MakePen(thickness, constantScreenSpaceWidth, smartDistanceScaling);
+    const Vector3& origin = base.FromRenderOrigin();
+    Vector3 from = origin + offsets.front();
+    for (const Vector3& offset : offsets.subspan(1))
+    {
+        const Vector3 to = origin + offset;
+        if ((to - from).LengthSquared() >= kDegenerateLengthSq)
+            outLines.push_back(MakeLine(pen, from, to));
+        from = to;
+    }
 }
 
 void DrawThickWireCircle(GizmoRenderContext& context,
                          const GizmoPoint& center,
-                         const Mathematics::Vector3& normal,
+                         const Vector3& normal,
                          float radius,
                          const Color& color,
                          float thickness,
@@ -152,46 +145,42 @@ void DrawThickWireCircle(GizmoRenderContext& context,
                          bool smartDistanceScaling,
                          int segments)
 {
-    if (radius <= 0.0f || segments < 3)
-        return;
-    Vector3 tangent;
-    Vector3 bitangent;
-    if (!BuildCircleBasis(normal, tangent, bitangent))
-        return;
-
-    GizmoPoint prev = CirclePoint(center, tangent, bitangent, radius, 0, segments);
-    for (int i = 1; i <= segments; ++i)
+    if (thickness <= kThinLineThickness || !context.HasCameraWorldPosition())
     {
-        const GizmoPoint p = CirclePoint(center, tangent, bitangent, radius, i, segments);
-        DrawThickLine(context, prev, p, color, thickness, constantScreenSpaceLineWidth, smartDistanceScaling);
-        prev = p;
+        if (const std::optional<CircleRadii> radii = MakeCircleRadii(normal, radius, segments))
+        {
+            GizmoLineBatch batch(context, color, thickness);
+            DrawCircleInto(batch, center, radii->A, 1.0f, radii->B, 1.0f, segments);
+        }
+        return;
     }
+    static thread_local std::vector<GizmoThickLine> s_Lines;
+    s_Lines.clear();
+    AppendThickWireCircle(center, normal, radius, thickness, constantScreenSpaceLineWidth, smartDistanceScaling, s_Lines,
+                          segments);
+    context.DrawThickLines(s_Lines, color);
 }
 
-void AppendThickWireCircleTriangles(const GizmoRenderContext& context,
-                                    const GizmoPoint& center,
-                                    const Mathematics::Vector3& normal,
-                                    float radius,
-                                    float thickness,
-                                    bool constantScreenSpaceLineWidth,
-                                    bool smartDistanceScaling,
-                                    std::vector<GizmoPoint>& outVertices,
-                                    int segments)
+void AppendThickWireCircle(const GizmoPoint& center,
+                           const Vector3& normal,
+                           float radius,
+                           float thickness,
+                           bool constantScreenSpaceLineWidth,
+                           bool smartDistanceScaling,
+                           std::vector<GizmoThickLine>& outLines,
+                           int segments)
 {
-    if (radius <= 0.0f || segments < 3)
+    const std::optional<CircleRadii> radii = MakeCircleRadii(normal, radius, segments);
+    if (!radii || thickness <= kThinLineThickness)
         return;
-    Vector3 tangent;
-    Vector3 bitangent;
-    if (!BuildCircleBasis(normal, tangent, bitangent))
-        return;
-
-    GizmoPoint prev = CirclePoint(center, tangent, bitangent, radius, 0, segments);
-    for (int i = 1; i <= segments; ++i)
+    const ThickPen pen = MakePen(thickness, constantScreenSpaceLineWidth, smartDistanceScaling);
+    const Vector3& middle = center.FromRenderOrigin();
+    Vector3 from = middle + radii->A;
+    for (const Vector2& unitPoint : UnitCircle(segments).subspan(1))
     {
-        const GizmoPoint p = CirclePoint(center, tangent, bitangent, radius, i, segments);
-        AppendThickLineTriangles(context, prev, p, thickness, constantScreenSpaceLineWidth,
-                                 smartDistanceScaling, outVertices);
-        prev = p;
+        const Vector3 to = middle + radii->A * unitPoint.x + radii->B * unitPoint.y;
+        outLines.push_back(MakeLine(pen, from, to));
+        from = to;
     }
 }
 

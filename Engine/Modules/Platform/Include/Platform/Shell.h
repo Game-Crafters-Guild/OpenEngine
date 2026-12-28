@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -22,23 +23,65 @@ bool OpenPath(const std::filesystem::path& path);
 // itself.
 bool ShowInFileManager(const std::filesystem::path& path);
 
-// Starts `executable` with `arguments` and returns at once; no shell reads the arguments. On Windows a name without
-// a folder starts the first native program in a PATH folder, a full path starts the native program that it names,
-// and a relative path, a command script or any other file starts nothing.
+// Starts `executable` with `arguments`, UTF-8 text that no shell reads, and returns at once. On Windows a name without
+// a folder starts the first native program in a PATH folder and a full path the native program that it names; a
+// relative path, a command script, any other file or an argument that is not UTF-8 starts nothing. On macOS and Linux
+// the program's three streams are /dev/null.
 bool LaunchDetached(const std::filesystem::path& executable,
                     const std::vector<std::string>& arguments = {},
                     const std::filesystem::path& workingDirectory = {});
 
-// Launch an executable and return its OS process ID on platforms that support
-// it (macOS/Linux: posix_spawn pid_t cast to int). Returns 0 on failure or on
-// platforms without PID tracking (Windows).
-int LaunchDetachedGetPid(const std::filesystem::path& executable,
-                         const std::vector<std::string>& arguments = {},
-                         const std::filesystem::path& workingDirectory = {});
-
 // Returns true if the process with the given PID is still alive.
 // Always returns false for pid <= 0 or on platforms without support (web).
 bool IsProcessRunning(int pid);
+
+// How a child process started by ChildProcess::Launch ended.
+struct ProcessExitStatus
+{
+    int ExitCode = 0;
+    // POSIX signal number when the child was ended by a signal; 0 otherwise.
+    int Signal = 0;
+    // False only when the operating system could not report an exit status.
+    bool Known = false;
+
+    bool Succeeded() const { return Known && Signal == 0 && ExitCode == 0; }
+};
+
+// A launched child process whose exit status can be polled without blocking.
+// Move-only; destroying an active handle releases it without terminating the child.
+class ChildProcess
+{
+public:
+    ChildProcess() = default;
+    ~ChildProcess();
+
+    ChildProcess(const ChildProcess&) = delete;
+    ChildProcess& operator=(const ChildProcess&) = delete;
+    ChildProcess(ChildProcess&& other) noexcept;
+    ChildProcess& operator=(ChildProcess&& other) noexcept;
+
+    // Starts `executable` with `arguments`, UTF-8 text that no shell reads, as LaunchDetached reads them,
+    // and returns a handle that owns its exit status. Invalid on failure or on web.
+    static ChildProcess Launch(const std::filesystem::path& executable,
+                               const std::vector<std::string>& arguments = {},
+                               const std::filesystem::path& workingDirectory = {});
+
+    bool IsValid() const;
+    int GetPid() const { return m_Pid; }
+
+    // Non-blocking check for process exit. Returns std::nullopt while the child still runs or when invalid.
+    // Once the child exits, releases the OS handle (IsValid becomes false) and returns its exit status.
+    std::optional<ProcessExitStatus> PollExit();
+
+private:
+    // Releases the OS handle without terminating the child.
+    void Reset();
+
+#if defined(_WIN32)
+    void* m_Handle = nullptr; // HANDLE
+#endif
+    int m_Pid = 0;
+};
 
 	// Open a C# script file in the user's preferred external editor together with a
 	// companion project file (typically an auto-generated .csproj) that provides
@@ -67,19 +110,31 @@ bool IsProcessRunning(int pid);
 	bool OpenSourceWithProject(const std::filesystem::path& sourcePath,
 	                          const std::filesystem::path& projectDir);
 
-	// Whether SelectFolder can present a picker at all. Always true on desktop.
-	// On web it requires the File System Access API (showDirectoryPicker):
-	// present in Chrome/Edge, absent in Firefox and Safari, and disabled by
-	// default in Brave. UI offers a browse affordance only when this is true —
-	// SelectFolder's empty return cannot distinguish "cancelled" from
-	// "impossible".
-	bool SupportsFolderPicker();
+	// What the caller does with the folder that the user picks. On desktop one dialog serves both. A page gets the
+	// files of a picked folder and no path, so it can copy a folder and cannot name a place on the user's disk.
+	enum class FolderPurpose
+	{
+		Location, // the caller writes into the folder, or keeps its path
+		Contents, // the caller reads the files that the folder has
+	};
+
+	// Whether SelectFolder can present a picker for `purpose`. Always true on desktop.
+	// On web it is false for a Location. For Contents it requires the File System
+	// Access API (showDirectoryPicker): present in Chrome/Edge, absent in Firefox
+	// and Safari, and disabled by default in Brave. UI offers a browse affordance
+	// only when this is true — SelectFolder's empty return cannot distinguish
+	// "cancelled" from "impossible".
+	bool SupportsFolderPicker(FolderPurpose purpose);
 
 	// Show a native folder selection dialog and return the selected folder path.
 	// Returns an empty path if the user cancelled or an error occurred.
 	// The initialPath parameter is optional and can be used to set the initial
 	// directory shown in the dialog.
-	std::filesystem::path SelectFolder(const std::filesystem::path& initialPath = {});
+	// On web a folder that is picked for its Contents is copied into the browser's
+	// storage, under a name that no folder there has, and the returned path is that
+	// copy. When the copy fails, `failure` (when not null) gets a text for the user.
+	std::filesystem::path SelectFolder(FolderPurpose purpose, const std::filesystem::path& initialPath = {},
+	                                   std::string* failure = nullptr);
 
     // Show a native file selection dialog and return the selected file path.
     // Returns an empty path if the user cancelled or an error occurred.
@@ -121,12 +176,6 @@ bool IsProcessRunning(int pid);
     // relaunch the app after an unrecoverable device loss (Option-3: real TDR needs a
     // process restart).
     std::filesystem::path GetExecutablePath();
-
-    // Move a file or folder to the OS trash / Recycle Bin so the user can recover it
-    // outside the editor. Returns true if the item was removed from its original
-    // location via the trash. False means the caller should fall back to a normal
-    // delete (or keep a staging copy for undo).
-    bool MoveToTrash(const std::filesystem::path& path);
 
     // Release files a picker or an OS drop handed the application through
     // transient staging, once the application has copied what it needs. On

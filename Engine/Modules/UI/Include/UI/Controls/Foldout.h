@@ -1,6 +1,8 @@
 #pragma once
 
 #include "UI/UIElement.h"
+
+#include <cstdint>
 #include <functional>
 #include <string>
 
@@ -22,13 +24,26 @@ class Foldout : public UIElement
     void SetTitle(const std::string& title);
     const std::string& GetTitle() const { return m_Title; }
 
+    /// Tooltip applied to the header title label (for example, to reveal an ellipsized name).
+    void SetTitleTooltip(const std::string& tooltip);
+
     // Optional icon class applied to the icon element (e.g., for font icons)
     void SetIconClass(const std::string& iconClass);
     const std::string& GetIconClass() const { return m_IconClass; }
 
-    // Shows a short status pill after the title (for example "Generating"), with the tooltip on the
-    // pill. Empty text hides it. The rows below do not move.
-    void SetHeaderBadge(const std::string& text, const std::string& tooltip);
+    /// Visual tone of a foldout header badge pill.
+    enum class BadgeKind : std::uint8_t
+    {
+        Neutral,
+        Info,
+        Success,
+        Warning,
+    };
+
+    /// Shows a short status pill after the title (for example "Generating"), with the tooltip on the
+    /// pill and the requested tone. Empty text hides it. The rows below do not move.
+    void SetHeaderBadge(const std::string& text, const std::string& tooltip,
+                        BadgeKind kind = BadgeKind::Neutral);
 
     // Expanded/collapsed state
     void SetExpanded(bool expanded);

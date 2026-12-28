@@ -1,5 +1,6 @@
 #include "MetalCommandList.h"
 
+#include "Core/RenderPassAttachmentLayers.h"
 #include "MetalClearTexel.h"
 #include "MetalDevice.h"
 #include "MetalMappings.h"
@@ -84,6 +85,7 @@ void MetalCommandList::Begin()
     // The GPU-driven fence orders encoders within this command buffer only.
     m_GpuDrivenFenceSignaled = false;
     m_PassMayDrawIndirectCount = false;
+    m_CompactionRecordBatch = 0u;
     m_IndirectCount.BeginCommandBuffer();
 }
 
@@ -108,8 +110,8 @@ void MetalCommandList::RecordTimestampQuery(MetalQueryPool& pool, uint32_t query
                                             TimestampPoint point)
 {
     m_TimestampPool = &pool;
-    const bool encoderOpen =
-        m_RenderEncoder != nullptr || m_BlitEncoder != nullptr || m_ComputeEncoder != nullptr;
+    const bool encoderOpen = m_RenderEncoder != nullptr || m_BlitEncoder != nullptr ||
+                             m_ComputeEncoder != nullptr || m_AccelerationStructureEncoder != nullptr;
 
     if (point == TimestampPoint::SpanBegin)
     {
@@ -276,6 +278,7 @@ MTL::CommandBuffer* MetalCommandList::Detach()
     }
     m_CommandBuffer = nullptr;
     m_IsRecording = false;
+    m_CompactionRecordBatch = 0u;
     return cb; // ownership (+1) transfers to the caller, uncommitted
 }
 
@@ -332,6 +335,19 @@ void MetalCommandList::EndActiveEncoders()
     LatchEncoderEndSample();
 }
 
+namespace
+{
+template <typename DescriptorT>
+void AttachEncoderSamples(DescriptorT* passDescriptor, MTL::CounterSampleBuffer* sampleBuffer,
+                          const MetalQueryPool::EncoderSampleSlots& slots)
+{
+    auto* attachment = passDescriptor->sampleBufferAttachments()->object(0);
+    attachment->setSampleBuffer(sampleBuffer);
+    attachment->setStartOfEncoderSampleIndex(slots.Start);
+    attachment->setEndOfEncoderSampleIndex(slots.End);
+}
+} // namespace
+
 MTL::BlitCommandEncoder* MetalCommandList::EnsureBlitEncoder()
 {
     if (m_CommandBuffer == nullptr || !m_IsRecording)
@@ -349,12 +365,9 @@ MTL::BlitCommandEncoder* MetalCommandList::EnsureBlitEncoder()
     MetalQueryPool::EncoderSampleSlots slots;
     if (TryBeginEncoderSamples(/*splitStages=*/false, sampleBuffer, slots))
     {
-        MTL::BlitPassDescriptor* bpd = MTL::BlitPassDescriptor::blitPassDescriptor(); // autoreleased
-        auto* attachment = bpd->sampleBufferAttachments()->object(0);
-        attachment->setSampleBuffer(sampleBuffer);
-        attachment->setStartOfEncoderSampleIndex(slots.Start);
-        attachment->setEndOfEncoderSampleIndex(slots.End);
-        m_BlitEncoder = m_CommandBuffer->blitCommandEncoder(bpd); // autoreleased
+        MTL::BlitPassDescriptor* passDescriptor = MTL::BlitPassDescriptor::blitPassDescriptor(); // autoreleased
+        AttachEncoderSamples(passDescriptor, sampleBuffer, slots);
+        m_BlitEncoder = m_CommandBuffer->blitCommandEncoder(passDescriptor); // autoreleased
     }
     else
     {
@@ -386,12 +399,9 @@ MTL::ComputeCommandEncoder* MetalCommandList::EnsureComputeEncoder()
     MetalQueryPool::EncoderSampleSlots slots;
     if (TryBeginEncoderSamples(/*splitStages=*/false, sampleBuffer, slots))
     {
-        MTL::ComputePassDescriptor* cpd = MTL::ComputePassDescriptor::computePassDescriptor(); // autoreleased
-        auto* attachment = cpd->sampleBufferAttachments()->object(0);
-        attachment->setSampleBuffer(sampleBuffer);
-        attachment->setStartOfEncoderSampleIndex(slots.Start);
-        attachment->setEndOfEncoderSampleIndex(slots.End);
-        m_ComputeEncoder = m_CommandBuffer->computeCommandEncoder(cpd); // autoreleased
+        MTL::ComputePassDescriptor* passDescriptor = MTL::ComputePassDescriptor::computePassDescriptor(); // autoreleased
+        AttachEncoderSamples(passDescriptor, sampleBuffer, slots);
+        m_ComputeEncoder = m_CommandBuffer->computeCommandEncoder(passDescriptor); // autoreleased
     }
     else
     {
@@ -433,7 +443,20 @@ MTL::AccelerationStructureCommandEncoder* MetalCommandList::EnsureAccelerationSt
     }
     const NS::SharedPtr<NS::AutoreleasePool> autoreleasePool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
     EndActiveEncoders();
-    m_AccelerationStructureEncoder = m_CommandBuffer->accelerationStructureCommandEncoder(); // autoreleased
+    MTL::CounterSampleBuffer* sampleBuffer = nullptr;
+    MetalQueryPool::EncoderSampleSlots slots;
+    if (TryBeginEncoderSamples(/*splitStages=*/false, sampleBuffer, slots))
+    {
+        MTL::AccelerationStructurePassDescriptor* passDescriptor =
+            MTL::AccelerationStructurePassDescriptor::accelerationStructurePassDescriptor(); // autoreleased
+        AttachEncoderSamples(passDescriptor, sampleBuffer, slots);
+        m_AccelerationStructureEncoder =
+            m_CommandBuffer->accelerationStructureCommandEncoder(passDescriptor); // autoreleased
+    }
+    else
+    {
+        m_AccelerationStructureEncoder = m_CommandBuffer->accelerationStructureCommandEncoder(); // autoreleased
+    }
     if (m_AccelerationStructureEncoder != nullptr)
     {
         m_AccelerationStructureEncoder->retain();
@@ -450,6 +473,39 @@ MTL::AccelerationStructureCommandEncoder* MetalCommandList::EnsureAccelerationSt
 // Render passes
 // ---------------------------------------------------------------------------
 
+namespace
+{
+bool IsLayeredMetalTexture(const MTL::Texture* texture)
+{
+    if (texture == nullptr)
+    {
+        return false;
+    }
+    switch (texture->textureType())
+    {
+    case MTL::TextureType2DArray:
+    case MTL::TextureType2DMultisampleArray:
+    case MTL::TextureTypeCube:
+    case MTL::TextureTypeCubeArray:
+    case MTL::TextureType3D:
+        return true;
+    case MTL::TextureType1D:
+    case MTL::TextureType1DArray:
+    case MTL::TextureType2D:
+    case MTL::TextureType2DMultisample:
+    case MTL::TextureTypeTextureBuffer:
+        return false;
+    }
+    return false;
+}
+
+void TrackAttachmentLayering(const MTL::Texture* texture, bool& anyAttachment, bool& allAttachmentsLayered)
+{
+    anyAttachment = true;
+    allAttachmentsLayered = allAttachmentsLayered && IsLayeredMetalTexture(texture);
+}
+} // namespace
+
 MTL::Texture* MetalCommandList::ResolveAttachmentTexture(TextureHandle handle, bool useView,
                                                          const TextureViewDesc& viewDesc)
 {
@@ -463,14 +519,15 @@ MTL::Texture* MetalCommandList::ResolveAttachmentTexture(TextureHandle handle, b
         return tex->texture;
     }
     const uint32_t levelCount = viewDesc.levelCount != 0 ? viewDesc.levelCount : 1;
-    const uint32_t layerCount = viewDesc.layerCount != 0 ? viewDesc.layerCount : 1;
+    const uint32_t layerCount = ResolveAttachmentLayerCount(tex->depth, tex->arrayLayers, true, viewDesc);
     MTL::PixelFormat format = viewDesc.formatOverride != 0
                                   ? MetalMappings::ToMTLPixelFormat(static_cast<TextureFormat>(viewDesc.formatOverride))
                                   : tex->texture->pixelFormat();
-    MTL::TextureType type = layerCount > 1 ? MTL::TextureType2DArray : MTL::TextureType2D;
+    const bool arrayView = layerCount > 1u || viewDesc.viewType == TextureViewType::View2DArray;
+    MTL::TextureType type = arrayView ? MTL::TextureType2DArray : MTL::TextureType2D;
     if (tex->sampleCount > 1)
     {
-        type = MTL::TextureType2DMultisample;
+        type = arrayView ? MTL::TextureType2DMultisampleArray : MTL::TextureType2DMultisample;
     }
     MTL::Texture* view = m_Device.GetOrCreateAttachmentView(handle, format, type, NS::Range(viewDesc.baseMip, levelCount),
                                                             NS::Range(viewDesc.baseLayer, layerCount));
@@ -504,6 +561,12 @@ void MetalCommandList::BeginRenderPass(const RenderPassDesc& desc)
     m_PassDepthReadOnly = false;
     m_PassFormatKey = {};
 
+    static constexpr const char* kBeginRenderPassCaller = "MetalCommandList::BeginRenderPass";
+    // Track the layered pass slice count and whether every bound attachment has a layered texture type.
+    uint32_t passLayerCount = 0;
+    bool anyAttachment = false;
+    bool allAttachmentsLayered = true;
+
     for (uint32_t i = 0; i < desc.colorTargetCount && i < std::size(desc.colorTargets); ++i)
     {
         MTL::Texture* texture =
@@ -513,6 +576,11 @@ void MetalCommandList::BeginRenderPass(const RenderPassDesc& desc)
         {
             continue;
         }
+        RecordPassLayerCount(
+            passLayerCount,
+            ResolveAttachmentLayerCount(tex->depth, tex->arrayLayers, desc.useColorView[i], desc.colorViewDesc[i]),
+            kBeginRenderPassCaller);
+        TrackAttachmentLayering(texture, anyAttachment, allAttachmentsLayered);
         MTL::RenderPassColorAttachmentDescriptor* att = rpd->colorAttachments()->object(i);
         att->setTexture(texture);
         const RenderPassDesc::LoadOp loadOp =
@@ -525,8 +593,18 @@ void MetalCommandList::BeginRenderPass(const RenderPassDesc& desc)
         {
             MTL::Texture* resolve = ResolveAttachmentTexture(
                 desc.resolveColorTargets[i], desc.useColorResolveView[i], desc.colorResolveViewDesc[i]);
+            MetalTexture* resolveTexture = m_Device.GetMetalTexture(desc.resolveColorTargets[i]);
             if (resolve != nullptr)
             {
+                if (resolveTexture != nullptr)
+                {
+                    RecordPassLayerCount(passLayerCount,
+                                         ResolveAttachmentLayerCount(resolveTexture->depth, resolveTexture->arrayLayers,
+                                                                     desc.useColorResolveView[i],
+                                                                     desc.colorResolveViewDesc[i]),
+                                         kBeginRenderPassCaller);
+                }
+                TrackAttachmentLayering(resolve, anyAttachment, allAttachmentsLayered);
                 att->setResolveTexture(resolve);
                 store = store == MTL::StoreActionStore ? MTL::StoreActionStoreAndMultisampleResolve
                                                        : MTL::StoreActionMultisampleResolve;
@@ -560,6 +638,11 @@ void MetalCommandList::BeginRenderPass(const RenderPassDesc& desc)
         }
         if (depthTexture != nullptr && depth != nullptr)
         {
+            RecordPassLayerCount(
+                passLayerCount,
+                ResolveAttachmentLayerCount(depth->depth, depth->arrayLayers, desc.useDepthView, desc.depthViewDesc),
+                kBeginRenderPassCaller);
+            TrackAttachmentLayering(depthTexture, anyAttachment, allAttachmentsLayered);
             MTL::RenderPassDepthAttachmentDescriptor* att = rpd->depthAttachment();
             att->setTexture(depthTexture);
             // Vulkan parity: read-only depth passes always LOAD — the engine
@@ -571,35 +654,7 @@ void MetalCommandList::BeginRenderPass(const RenderPassDesc& desc)
             att->setLoadAction(MetalMappings::ToMTLLoadAction(loadOp));
             att->setClearDepth(static_cast<double>(desc.clearDepthValue));
 
-            MTL::StoreAction store = MetalMappings::ToMTLStoreAction(desc.depthStoreOp);
-            if (desc.resolveDepthTarget.IsValid())
-            {
-                MTL::Texture* resolve = ResolveAttachmentTexture(desc.resolveDepthTarget, desc.useDepthResolveView,
-                                                                 desc.depthResolveViewDesc);
-                if (resolve != nullptr)
-                {
-                    att->setResolveTexture(resolve);
-                    store = store == MTL::StoreActionStore ? MTL::StoreActionStoreAndMultisampleResolve
-                                                           : MTL::StoreActionMultisampleResolve;
-                    const RenderPassDesc::ResolveMode mode =
-                        desc.useDepthResolveMode ? desc.depthResolveMode : RenderPassDesc::ResolveMode::SampleZero;
-                    switch (mode)
-                    {
-                    case RenderPassDesc::ResolveMode::Min:
-                        att->setDepthResolveFilter(MTL::MultisampleDepthResolveFilterMin);
-                        break;
-                    case RenderPassDesc::ResolveMode::Max:
-                        att->setDepthResolveFilter(MTL::MultisampleDepthResolveFilterMax);
-                        break;
-                    case RenderPassDesc::ResolveMode::SampleZero:
-                    case RenderPassDesc::ResolveMode::Average:
-                    default:
-                        att->setDepthResolveFilter(MTL::MultisampleDepthResolveFilterSample0);
-                        break;
-                    }
-                }
-            }
-            att->setStoreAction(store);
+            att->setStoreAction(MetalMappings::ToMTLStoreAction(desc.depthStoreOp));
 
             // Combined depth/stencil formats need the stencil attachment set
             // alongside depth or Metal validation rejects the pass.
@@ -621,6 +676,15 @@ void MetalCommandList::BeginRenderPass(const RenderPassDesc& desc)
             m_PassFormatKey.DepthFormat = depth->format;
             m_PassFormatKey.RasterizationSamples = static_cast<uint8_t>(std::max(1u, depth->sampleCount));
         }
+    }
+
+    const uint32_t clampedPassLayerCount = ClampPassLayerCountToLimit(
+        passLayerCount, m_Device.GetCapabilities().maxRenderTargetArrayLayers, kBeginRenderPassCaller);
+    // Metal requires renderTargetArrayLength >= 1 when a vertex shader writes
+    // [[render_target_array_index]], and requires every attached texture to be layered when non-zero.
+    if (clampedPassLayerCount > 1u || (anyAttachment && allAttachmentsLayered && clampedPassLayerCount == 1u))
+    {
+        rpd->setRenderTargetArrayLength(clampedPassLayerCount);
     }
 
     // GE_METAL_DUMP_PASSES=1: log the color target count and the depth state (clear, load, store) of each render pass.
@@ -1006,8 +1070,8 @@ void AssertSetDeclaresShaderWrites(uint32_t setIndex, const MetalDescriptorSet& 
 
 void MetalCommandList::BindDescriptorSet(uint32_t set, DescriptorSetHandle descriptorSet, PipelineHandle pipeline)
 {
-    // The stamp is read under the lookup's lock, before the rebuild: an update after the lookup leaves an older stamp in
-    // the record, so the next bind walks again.
+    // The lookup rebuilds a stale compact list and reads its stamp under one lock: an update after the lookup leaves an
+    // older stamp in the record, so the next bind walks again.
     uint64_t residentsVersion = 0;
     MetalDescriptorSet* ds = m_Device.GetMetalDescriptorSetAndResidentsVersion(descriptorSet, residentsVersion);
     if (ds == nullptr || ds->argumentBuffer == nullptr)
@@ -1018,11 +1082,6 @@ void MetalCommandList::BindDescriptorSet(uint32_t set, DescriptorSetHandle descr
     {
         ValidateSetAgainstPipeline(set, *ds, *mp);
         AssertSetDeclaresShaderWrites(set, *ds, *mp);
-    }
-
-    if (ds->residentsDirty)
-    {
-        ds->RebuildCompactResidents();
     }
 
     // GE_METAL_DUMP_CAMERA=1: print the first uVP column of every uniform buffer bound to set 0 in depth-touching

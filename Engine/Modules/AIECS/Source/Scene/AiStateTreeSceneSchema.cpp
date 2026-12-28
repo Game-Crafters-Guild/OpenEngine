@@ -192,6 +192,25 @@ class AiStateTreeSceneSchema final : public Scene::ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "AiStateTree"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::AiStateTree>();
+    }
+
+    // The run state comes from other components of the entity.
+    bool LinesFollowComponentBytes() const override { return false; }
+
+    // Before the first AI tick after a load, and as long as the program does not load, the agent holds its loaded path
+    // and no AiStateTree.
+    std::span<const ECS::ComponentTypeId> GetOtherSourceTypes() const override
+    {
+        static const std::array<ECS::ComponentTypeId, 1> types{ECS::GetComponentTypeId<Components::AiSavedStatePath>()};
+        return types;
+    }
+
+    // Serialize writes the run state only when its context is a game save. IsPresent reads no context, so it counts
+    // the component absent.
+    bool IsSavedState(const ECS::World&, ECS::EntityHandle) const override { return false; }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, const Scene::SceneWriteContext& ctx,
                    std::vector<std::string>& outLines) const override

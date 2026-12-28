@@ -22,13 +22,12 @@
 #include "FileSystem/FileReadQueue.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Jobs/JoinOnScopeExit.h"
+#include "ScopedCurrentPath.h"
 
 #include "Assets/ParserRegistry.h"
 #include "Assets/BinaryAsset.h"
 
-#include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -113,7 +112,7 @@ class HeldBinaryParser : public AssetParser
     {
         // Only the files named for it are held; everything else decodes
         // normally, so one test can have a load stuck and another free.
-        if (metadata.Path.filename().string().rfind("hold", 0) == 0)
+        if (metadata.Path.OnDisk().filename().string().rfind("hold", 0) == 0)
         {
             Entered.fetch_add(1, std::memory_order_release);
             Gate.wait();
@@ -130,16 +129,6 @@ class HeldBinaryParser : public AssetParser
     BinaryAssetParser m_Inner;
 };
 
-// The registry stores paths normalised (lower case, forward slashes), so a
-// resident asset's path is compared in that form rather than verbatim.
-std::string LowerGeneric(const std::filesystem::path& path)
-{
-    std::string s = path.generic_string();
-    std::transform(s.begin(), s.end(), s.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return s;
-}
-
 // Wait until at least `count` decodes are inside the parser, i.e. running.
 bool WaitForDecodesToEnter(const HeldBinaryParser& parser, int count,
                            std::chrono::seconds budget = std::chrono::seconds(20))
@@ -152,6 +141,19 @@ bool WaitForDecodesToEnter(const HeldBinaryParser& parser, int count,
         std::this_thread::yield();
     }
     return true;
+}
+
+std::string ContentOf(const Asset& asset)
+{
+    const auto& binary = dynamic_cast<const BinaryAsset&>(asset);
+    return std::string(reinterpret_cast<const char*>(binary.GetData()), static_cast<size_t>(binary.GetDataSize()));
+}
+
+// Deletes a file as the editor does: the assets hear of it, and then the file goes.
+void DeleteAssetFile(AssetManager& assets, const std::filesystem::path& file)
+{
+    assets.UnregisterAssetPath(file);
+    std::filesystem::remove(file);
 }
 
 using GameEngine::Tests::JoinOnScopeExit;
@@ -446,7 +448,117 @@ TEST(SourceRebindAsync, ALoadRequestedWhileTheEjectIsPendingIsRefusedAndRetriesA
     ASSERT_TRUE(assets.IsAssetLoaded(afterGuid));
     SharedPtr<Asset> loaded = assets.GetAsset(afterGuid);
     ASSERT_TRUE(loaded != nullptr);
-    EXPECT_EQ(LowerGeneric(loaded->GetPath()), LowerGeneric(projectB.Assets / "shared_0.bin"));
+    EXPECT_EQ(loaded->GetPath(), AssetPath(projectB.Assets / "shared_0.bin"));
+
+    assets.Shutdown();
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+}
+
+// A deleted file has no record, and its asset stays in memory. The next project gives the same path the same GUID,
+// so the asset of the project before must go with it: an edit would write into that project.
+TEST(SourceRebindAsync, TheAssetOfADeletedFileDoesNotAnswerForTheNextProjectsFile)
+{
+    const auto root = MakeUniqueTempDir();
+    const ProjectDirs projectA = MakeProject(root, "ProjectA", 0);
+    const ProjectDirs projectB = MakeProject(root, "ProjectB", 0);
+    WriteAssetFile(projectA.Assets, "Material.bin", "the first project's material");
+    WriteAssetFile(projectB.Assets, "Material.bin", "the next project's material");
+
+    JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
+    AssetManager assets;
+    ASSERT_TRUE(assets.Initialize(&readQueue));
+    ASSERT_TRUE(assets.RegisterSource(MakeSource(projectA, "project")));
+    assets.WaitForStartupScan("project");
+
+    const std::filesystem::path fileA = projectA.Assets / "Material.bin";
+    const GUID guid = assets.ResolveAssetGuid(fileA, "project");
+    ASSERT_TRUE(assets.LoadAssetAsync(guid).get() != nullptr);
+
+    // The folder "AssetsOfAnother" starts with the name of the source's folder and is not in it.
+    const GUID outside = GUID::Generate();
+    assets.RegisterLoadedAsset(outside, std::make_shared<BinaryAsset>(
+                                            outside, projectA.Root / "AssetsOfAnother" / "Material.bin",
+                                            AssetType::Unknown));
+    // An asset that the program made has a name in place of a file. The working directory below is in the source.
+    const GUID made = GUID::Generate();
+    assets.RegisterLoadedAsset(made, std::make_shared<BinaryAsset>(made, std::filesystem::path("<made>"),
+                                                                   AssetType::Unknown));
+
+    DeleteAssetFile(assets, fileA);
+    ASSERT_FALSE(assets.GetRegistry().IsAssetRegistered(guid));
+
+    std::atomic<bool> rebound{false};
+    {
+        const TestUtils::ScopedCurrentPath inTheSource(projectA.Assets);
+        ASSERT_TRUE(inTheSource.IsActive());
+        ASSERT_TRUE(assets.BeginRebindSource("project", MakeRebind(projectB),
+                                             [&rebound](bool ok) { rebound.store(ok, std::memory_order_release); }));
+    }
+    ASSERT_TRUE(ConvergeOnUpdate(assets, rebound));
+    EXPECT_FALSE(assets.IsAssetLoaded(guid)) << "the asset of the first project stayed loaded";
+    EXPECT_TRUE(assets.IsAssetLoaded(outside));
+    EXPECT_TRUE(assets.IsAssetLoaded(made));
+
+    const std::filesystem::path fileB = projectB.Assets / "Material.bin";
+    ASSERT_EQ(assets.ResolveAssetGuid(fileB, "project"), guid);
+    SharedPtr<Asset> asset = assets.GetAsset(guid);
+    if (!asset)
+        asset = assets.LoadAssetAsync(guid).get();
+    ASSERT_TRUE(asset != nullptr);
+    EXPECT_EQ(asset->GetPath(), AssetPath(fileB));
+    EXPECT_EQ(ContentOf(*asset), "the next project's material");
+
+    assets.Shutdown();
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+}
+
+// The same for a load that runs while its file is deleted and the project changes: it ends after both, and its asset
+// must not come in.
+TEST(SourceRebindAsync, ALoadOfADeletedFileThatEndsAfterTheRebindBringsNoAssetIn)
+{
+    const auto root = MakeUniqueTempDir();
+    const ProjectDirs projectA = MakeProject(root, "ProjectA", 0);
+    const ProjectDirs projectB = MakeProject(root, "ProjectB", 1);
+    WriteAssetFile(projectA.Assets, "hold_0.bin", "the first project's material");
+
+    JobSystem::WorkStealingThreadPool pool(2);
+    FileSystem::FileReadQueue readQueue{pool};
+    AssetManager assets;
+    ASSERT_TRUE(assets.Initialize(&readQueue));
+
+    auto held = std::make_shared<HeldBinaryParser>();
+    std::promise<void> release;
+    held->Gate = release.get_future().share();
+    ASSERT_TRUE(assets.GetParserRegistry().RegisterParser(held, held->GetPriority()));
+
+    ASSERT_TRUE(assets.RegisterSource(MakeSource(projectA, "project")));
+    assets.WaitForStartupScan("project");
+
+    const std::filesystem::path file = projectA.Assets / "hold_0.bin";
+    const GUID guid = assets.ResolveAssetGuid(file, "project");
+    ASSERT_FALSE(guid.IsNull());
+    std::atomic<bool> ended{false};
+    AssetLoadHandle load = assets.LoadAsset(
+        guid, [&ended](Result<SharedPtr<Asset>, AssetError>) { ended.store(true, std::memory_order_release); });
+    const bool entered = WaitForDecodesToEnter(*held, 1);
+    if (!entered)
+        release.set_value();
+    ASSERT_TRUE(entered);
+
+    DeleteAssetFile(assets, file);
+    std::atomic<bool> rebound{false};
+    const bool started = assets.BeginRebindSource(
+        "project", MakeRebind(projectB), [&rebound](bool ok) { rebound.store(ok, std::memory_order_release); });
+    EXPECT_FALSE(rebound.load(std::memory_order_acquire)) << "the project changed while a load of the old one ran";
+    release.set_value();
+    ASSERT_TRUE(started);
+
+    EXPECT_TRUE(ConvergeOnUpdate(assets, rebound));
+    EXPECT_TRUE(ConvergeOnUpdate(assets, ended));
+    EXPECT_FALSE(assets.IsAssetLoaded(guid)) << "the load of the deleted file brought its asset in";
 
     assets.Shutdown();
     std::error_code ec;
@@ -530,6 +642,7 @@ TEST(SourceRebindAsync, UnregisterSourceCompletesThroughUpdate)
                                              { unregistered.store(ok, std::memory_order_release); }));
     EXPECT_TRUE(ConvergeOnUpdate(assets, unregistered));
     EXPECT_TRUE(assets.GetSourceRoot("package-under-test").empty());
+    EXPECT_FALSE(assets.IsSourceMounted("package-under-test"));
 
     EXPECT_FALSE(assets.BeginUnregisterSource("package-under-test"));
 

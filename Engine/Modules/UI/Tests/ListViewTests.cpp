@@ -3,6 +3,7 @@
 #include <chrono>
 #include <functional>
 #include <iostream>
+#include <set>
 #include <thread>
 
 #include "UI/Controls/ListView.h"
@@ -35,6 +36,17 @@ public:
 private:
     int m_Count;
     float m_Height;
+};
+
+// Rows whose order the test changes.
+class ItemOrderList final : public ListChangeTrackingProvider {
+public:
+    explicit ItemOrderList(std::vector<ListId> ids) : Ids(std::move(ids)) {}
+    int GetItemCount() const override { return static_cast<int>(Ids.size()); }
+    ListId GetItemId(int index) const override { return Ids[static_cast<std::size_t>(index)]; }
+    float GetItemHeight(int /*index*/) const override { return 24.0f; }
+
+    std::vector<ListId> Ids;
 };
 
 // Test provider with variable heights
@@ -229,6 +241,102 @@ TEST(ListViewTests, HomeEndGoToExtremes)
 
     SendListKey(view, Input::kKeyCode_Home);
     EXPECT_EQ(view.GetSelectedIndex(), 0);
+}
+
+// Another order gives the index of an item to another one. The range starts at the item all the same.
+TEST(ListViewTests, AShiftRangeStartsAtItsItemAfterANewOrder)
+{
+    using ItemIds = std::set<UI::Interaction::ItemId>;
+    ItemOrderList provider({1, 2, 3, 4, 5});
+    UI::Interaction::SelectionModel model;
+    ListView view;
+    view.SetDataProvider(&provider);
+    view.SetSelectionModel(&model);
+    const auto selected = [&model]
+    {
+        const std::vector<UI::Interaction::ItemId> ids = model.GetSelection();
+        return ItemIds(ids.begin(), ids.end());
+    };
+
+    view.SetSelectedIndex(0, /*scrollIntoView*/ false);
+    provider.Ids = {5, 4, 3, 2, 1};
+    view.RefreshFromProvider();
+    SendListKey(view, Input::kKeyCode_Up, Input::kModShift);
+    EXPECT_EQ(selected(), (ItemIds{1, 2}));
+
+    model.Clear();
+    provider.Ids = {11, 12, 13, 14};
+    view.RefreshFromProvider();
+    SendListKey(view, Input::kKeyCode_End, Input::kModShift);
+    EXPECT_EQ(selected(), ItemIds{14}) << "nothing of the folder before gives the range a start";
+}
+
+// A row that only navigates, as the ".." row of a folder, takes the keyboard and is never part of a selection.
+TEST(ListViewTests, AnItemThatOnlyNavigatesIsNeverSelected)
+{
+    using ItemIds = std::set<UI::Interaction::ItemId>;
+    UniformHeightProvider provider(4);
+    UI::Interaction::SelectionModel model([](UI::Interaction::ItemId id) { return id != 1; });
+    ListView view;
+    view.SetDataProvider(&provider);
+    view.SetSelectionModel(&model);
+    const auto selected = [&model]
+    {
+        const std::vector<UI::Interaction::ItemId> ids = model.GetSelection();
+        return ItemIds(ids.begin(), ids.end());
+    };
+
+    SendListKey(view, Input::kKeyCode_A, Input::kModControl);
+    EXPECT_EQ(selected(), (ItemIds{2, 3, 4}));
+    EXPECT_FALSE(model.IsHighlighted(1));
+    ListId activated = 0;
+    view.SetOnItemActivated([&activated](ListId id) { activated = id; });
+    view.ActivateSelected();
+    EXPECT_EQ(activated, 2u) << "Enter opens an item that the user sees selected";
+
+    view.SetSelectedIndex(2, /*scrollIntoView*/ false);
+    SendListKey(view, Input::kKeyCode_Home, Input::kModShift);
+    EXPECT_EQ(selected(), (ItemIds{2, 3}));
+    model.Toggle(1);
+    EXPECT_EQ(selected(), (ItemIds{2, 3})) << "a click with Ctrl takes it neither";
+    view.ActivateSelected();
+    EXPECT_EQ(activated, 3u) << "the range began there, and the row at its end is not selected";
+
+    SendListKey(view, Input::kKeyCode_Home, 0);
+    EXPECT_EQ(selected(), ItemIds{});
+    EXPECT_TRUE(model.IsHighlighted(1)) << "the user sees where the keyboard stands";
+    view.ActivateSelected();
+    EXPECT_EQ(activated, 1u);
+}
+
+TEST(ListViewTests, TheArrowsMoveTheSelectionByOneRow)
+{
+    UniformHeightProvider provider(3);
+    UI::Interaction::SelectionModel model;
+    ListView view;
+    view.SetDataProvider(&provider);
+    view.SetSelectionModel(&model);
+
+    SendListKey(view, Input::kKeyCode_Down);
+    EXPECT_EQ(view.GetSelectedIndex(), 0) << "with no selection an arrow selects the first row";
+    SendListKey(view, Input::kKeyCode_Down);
+    EXPECT_EQ(view.GetSelectedIndex(), 1);
+    SendListKey(view, Input::kKeyCode_Down);
+    SendListKey(view, Input::kKeyCode_Down);
+    EXPECT_EQ(view.GetSelectedIndex(), 2) << "the last row ends the way down";
+    SendListKey(view, Input::kKeyCode_Up, Input::kModShift);
+    EXPECT_EQ(model.GetSelection().size(), 2u) << "Shift extends the selection";
+    SendListKey(view, Input::kKeyCode_Up);
+    EXPECT_EQ(view.GetSelectedIndex(), 0);
+    EXPECT_EQ(model.GetSelection().size(), 1u);
+    SendListKey(view, Input::kKeyCode_Down, Input::kModAlt);
+    EXPECT_EQ(view.GetSelectedIndex(), 0) << "Alt with an arrow belongs to the panel";
+
+    SendListKey(view, Input::kKeyCode_Down);
+    view.SetSelectedId(0);
+    EXPECT_EQ(view.GetSelectedIndex(), -1);
+    SendListKey(view, Input::kKeyCode_Down);
+    EXPECT_EQ(view.GetSelectedIndex(), 0) << "an arrow starts from the row that was selected before";
 }
 
 // The scroll view clamps a scroll against the content height it was last told. Rows appended
@@ -448,6 +556,62 @@ void WaitOutDoubleClickInterval()
 }
 
 } // namespace
+
+// The user sees where the keyboard stands, also on an item that the selection cannot hold.
+TEST(ListViewTests, AnItemThatOnlyNavigatesIsDrawnAsSelectedWhileNothingIs)
+{
+    UI::Interaction::SelectionModel model([](UI::Interaction::ItemId id) { return id != 1; });
+    ListClickFixture fx;
+    if (!fx.Build())
+        GTEST_SKIP() << "No device";
+    fx.List->SetSelectionModel(&model);
+    const auto isDrawnSelected = [&fx](int index) { return fx.List->GetCellForIndex(index)->HasClass("selected"); };
+
+    fx.ClickRow(0);
+    EXPECT_TRUE(isDrawnSelected(0));
+    fx.List->RefreshFromProvider();
+    fx.Pump();
+    EXPECT_TRUE(isDrawnSelected(0)) << "a refresh keeps it";
+
+    fx.ClickRow(1);
+    EXPECT_FALSE(isDrawnSelected(0));
+    EXPECT_TRUE(isDrawnSelected(1));
+    fx.ClickRow(0, Input::kModControl);
+    EXPECT_FALSE(isDrawnSelected(0)) << "the other item is selected";
+}
+
+// The row that goes up has one id in each folder. The press on it in the folder before starts no range in this one.
+TEST(ListViewTests, AShiftRangeDoesNotStartAtTheRowUpOfAnotherFolder)
+{
+    constexpr ListId kRowUp = 1;
+    ItemOrderList provider({kRowUp, 2, 3});
+    UI::Interaction::SelectionModel model([](UI::Interaction::ItemId id) { return id != kRowUp; });
+    ListView view;
+    view.SetDataProvider(&provider);
+    view.SetSelectionModel(&model);
+
+    view.SetSelectedIndex(0, /*scrollIntoView*/ false);
+    ASSERT_EQ(model.GetAnchor(), kRowUp);
+    provider.Ids = {kRowUp, 12, 13, 14};
+    view.RefreshFromProvider();
+    SendListKey(view, Input::kKeyCode_End, Input::kModShift);
+    EXPECT_EQ(model.GetSelection(), std::vector<UI::Interaction::ItemId>{14});
+}
+
+// A panel selects an item itself, such as a file that it made. A click with Shift goes on from there.
+TEST(ListViewTests, AShiftClickStartsAtTheItemThatThePanelSelected)
+{
+    UI::Interaction::SelectionModel model;
+    ListClickFixture fx;
+    if (!fx.Build())
+        GTEST_SKIP() << "No device";
+    fx.List->SetSelectionModel(&model);
+    model.SetSingle(3);
+    fx.ClickRow(0, Input::kModShift);
+    const std::vector<UI::Interaction::ItemId> ids = model.GetSelection();
+    const std::set<UI::Interaction::ItemId> selected(ids.begin(), ids.end());
+    EXPECT_EQ(selected, (std::set<UI::Interaction::ItemId>{1, 2, 3}));
+}
 
 TEST(ListViewTests, PickerActivationCommitsOnFirstClick)
 {

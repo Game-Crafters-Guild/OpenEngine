@@ -1,10 +1,11 @@
 #pragma once
 
 #include "Editor/Settings/SettingsRowVisibility.h"
+#include "Events/Event.h"
 #include "UI/Controls/DockPanel.h"
 #include "UI/Controls/TreeView.h"
 #include "UI/EditorSearchBars.h"
-#include "ColorPicker/ColorPickerScope.h"
+#include "Inspectors/EditWindows/EditWindowScope.h"
 #include "InspectorRegistry.h"
 #include "UI/Interaction/Selection.h"
 #include "Types/FlatMap.h"
@@ -467,7 +468,7 @@ private:
     
     // Closed whenever content-page elements are destroyed: a colour picker the
     // page opened closes with it instead of calling into the destroyed page.
-    Editor::ColorPickerScope m_PageColorPickers;
+    Editor::EditWindowScope m_PageColorPickers;
     // UI accent color (Settings > UI): swatch opens the editor color picker
     UIElement* m_UIAccentColorSwatch = nullptr;
     uint32_t m_UIAccentColor; // Initialized to AccentStyleHelper::kDefaultAccentColor.
@@ -533,6 +534,8 @@ private:
     bool m_InitialTreeFocusApplied = false;
     bool m_InitialTreeScrollApplied = false;
     uint64_t m_SceneViewCameraSettingsListenerId = 0;
+    EventSubscription m_KeyboardLayoutChanged; // Set by the Keyboard Shortcuts page.
+    EventSubscription m_RepairedSubscription;
     
     SettingsCategory m_CurrentCategory = SettingsCategory::UIAppearance;
     

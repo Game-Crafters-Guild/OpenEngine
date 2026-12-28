@@ -4,8 +4,10 @@
 #include "EngineLogCapture.h"
 
 #include "Scene/FieldSerializerRegistry.h"
+#include "Scene/KeptSceneLines.h"
 #include "Scene/ReflectionSceneSchema.h"
 #include "Scene/RenderLayerMaskText.h"
+#include "Scene/SavedAssetPathTextsTesting.h"
 #include "Scene/SceneDoc.h"
 #include "Scene/SceneEngineEmbedMaterializer.h"
 #include "Scene/DrivenFieldListerLedger.h"
@@ -27,27 +29,33 @@
 #include "Assets/MaterialAsset.h"
 #include "Assets/ModelMaterialSlotTable.h"
 #include "Assets/Packages/ProjectPackagesManifest.h"
+#include "Assets/Parsers/SceneAssetParser.h"
 
 #include "Components/Audio/AudioEmitter.h"
 #include "Components/Hierarchy.h"
+#include "Components/HierarchyQueries.h"
 #include "Components/Name.h"
 #include "Components/PrefabInstance.h"
 #include "Animation/AnimationTimeline.h"
 #include "Animation/TimelineSerializer.h"
-#include "Components/Animation/AnimatedNodeRef.h"
 #include "Components/Animation/AnimatedSprite2D.h"
 #include "Components/Animation/Animator.h"
+#include "Components/Animation/BoneSocket.h"
 #include "Components/Animation/HumanoidRetargeterComponent.h"
 #include "Components/Animation/ValueCurve.h"
 #include "Components/Rendering/Camera.h"
 #include "Components/Rendering/LODGroup.h"
+#include "Components/Rendering/MorphTargetWeights.h"
 #include "Components/Rendering/Ocean.h"
 #include "Components/Rendering/Light.h"
 #include "Components/Rendering/SkySunDrive.h"
+#include "Components/Rendering/Skybox.h"
 #include "Components/Rendering/FarRepresentation.h"
 #include "Components/Rendering/MeshRenderer.h"
 #include "Components/Navigation/NavigationAgent.h"
 #include "Components/Navigation/NavigationSurface.h"
+#include "Core/Engine.h"
+#include "Engine/Rendering/Camera.h"
 #include "Engine/Rendering/MeshNameRegistry.h"
 #include "Engine/Rendering/PostProcessEffectRegistry.h"
 #include "Components/Rendering/ParticleRenderer.h"
@@ -83,11 +91,14 @@
 #include "Components/SceneEntityTag.h"
 #include "Components/SceneSubsceneInstance.h"
 #include "Components/SceneViewHidden.h"
-#include "Components/SceneWind.h"
+#include "Components/Rendering/WindVolume.h"
+#include "Components/Spline/SplineComponent.h"
 #include "Components/Spline/SplineExtrude.h"
 #include "Components/Spline/SplineFence.h"
 #include "Components/Spline/SplineWall.h"
 #include "Components/Spline/SplinePlacement.h"
+#include "Components/Markup/Markup.h"
+#include "Components/Measure/MeasureComponent.h"
 #include "Components/TemplateGroundPlaceholder.h"
 #include "Components/Terrain/Terrain.h"
 #include "Terrain/TerrainTypes.h" // kMaxTerrainMaterialLayers (the paint-layer clamp bound)
@@ -114,14 +125,15 @@
 #include "Memory/Testing/EngineAllocationsCounted.h"
 #include "Components/Navigation/NavigationSource.h"
 #include "Components/Terrain/GroundStreamingSource.h"
+#include "PathfindingECS/Components/NavigationObstacle.h"
 #include "PhysicsECS/Components/BoxColliderShape.h"
+#include "PhysicsECS/Components/CharacterController.h"
 #include "PhysicsECS/Components/PhysicsBody.h"
 #include "SplineECS/SplineService.h"
 #include "TerrainECS/Scene/TerrainSceneSchemas.h"
 #include "TerrainECS/TerrainSizingPlan.h"
 #include "TerrainECS/SurfaceHeightQuery.h"
 #include "TerrainGrass/Scene/TerrainGrassSceneSchemas.h"
-#include "Types/Fnv1a.h"
 #include "Types/StringUtils.h"
 
 #include <algorithm>
@@ -134,14 +146,24 @@
 #include <format>
 #include <fstream>
 #include <functional>
+#include <array>
 #include <iterator>
 #include <sstream>
+#include <span>
 #include <limits>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
+#include "CommentStripper.h"
+#include "ScopedGameModule.h"
+#include "ScopedDeepTempDir.h"
 #include "ShearedNodeBasis.h"
 #include "StagedTestPaths.h"
+#include "StructParser.h"
+#include "TestTempDir.h"
+#include "TypeHierarchy.h"
+#include "ECS/WorldTestAccess.h"
 
 using namespace GameEngine;
 
@@ -158,6 +180,14 @@ struct BlockScanProbe
     std::int32_t Value = 0;
 };
 GE_REFLECT(BlockScanProbe, Value);
+
+// A component of the kept line tests. Its schema writes Target, which is no reflected field.
+struct KeptReferenceProbe
+{
+    std::int32_t Order = 0;
+    ECS::EntityHandle Target{};
+};
+GE_REFLECT(KeptReferenceProbe, Order);
 
 // Components of the switch line tests. Only reflection saves SwitchLineProbe, so its lines come after the lines of
 // the hand-written schemas; the token of SwitchLineProbeTail starts with its token.
@@ -200,6 +230,7 @@ class HealthSchema final : public Scene::ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "Health"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override { return ECS::GetComponentTypeId<Health>(); }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const Scene::SceneWriteContext& ctx, std::vector<std::string>& outLines) const override
     {
@@ -236,6 +267,7 @@ class DebugMarkerSchema final : public Scene::ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "DebugMarker"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override { return ECS::GetComponentTypeId<DebugMarker>(); }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const Scene::SceneWriteContext& ctx, std::vector<std::string>& outLines) const override
     {
@@ -281,6 +313,7 @@ class MatUserSchema final : public Scene::ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "MatUser"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override { return ECS::GetComponentTypeId<MatUser>(); }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const Scene::SceneWriteContext& ctx, std::vector<std::string>& outLines) const override
     {
@@ -355,6 +388,7 @@ class MatUserV2Schema final : public Scene::ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "MatUserV2"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override { return ECS::GetComponentTypeId<MatUserV2>(); }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const Scene::SceneWriteContext& ctx, std::vector<std::string>& outLines) const override
     {
@@ -457,6 +491,9 @@ class FakeAssetResolver final : public Scene::ISceneAssetResolver
     // Mirrors the editor resolver: AssetRegistry::RegisterAssetByPath fails for
     // paths that aren't on disk, so GetOrCreateAssetGuid returns Null for them.
     void SetMintRequiresFileOnDisk(bool require) { m_MintRequiresFileOnDisk = require; }
+    // Mirrors a packaged game on a volume with letter case: the identity store finds a listed asset in any letter case,
+    // and TryGetGuidAndType needs the exact one.
+    void SetStoreIgnoresCase(bool ignoresCase) { m_StoreIgnoresCase = ignoresCase; }
     // A further mount searched after the primary root, in registration order —
     // the editor mount, for a scene shipped with the editor.
     void AddMountRoot(std::filesystem::path root) { m_MountRoots.push_back(std::move(root)); }
@@ -464,14 +501,14 @@ class FakeAssetResolver final : public Scene::ISceneAssetResolver
     {
         const auto abs = (m_Root / relPath).lexically_normal();
         m_GuidToPath[g] = {abs, t};
-        m_PathToGuid[abs.lexically_normal().generic_string()] = {g, t};
+        m_PathToGuid[PathToUtf8(abs.lexically_normal())] = {g, t};
     }
     void Unbind(const GUID& g)
     {
         auto it = m_GuidToPath.find(g);
         if (it == m_GuidToPath.end())
             return;
-        m_PathToGuid.erase(it->second.first.lexically_normal().generic_string());
+        m_PathToGuid.erase(PathToUtf8(it->second.first.lexically_normal()));
         m_GuidToPath.erase(it);
     }
     int MintCalls() const { return m_MintCalls; }
@@ -517,10 +554,18 @@ class FakeAssetResolver final : public Scene::ISceneAssetResolver
         ++m_MintCalls;
         if (m_MintRequiresFileOnDisk && !std::filesystem::exists(abs))
             return GUID::Null();
-        const auto key = abs.lexically_normal().generic_string();
+        const auto key = PathToUtf8(abs.lexically_normal());
         auto it = m_PathToGuid.find(key);
         if (it != m_PathToGuid.end())
             return it->second.first;
+        if (m_StoreIgnoresCase)
+        {
+            for (const auto& [listedPath, asset] : m_PathToGuid)
+            {
+                if (EqualsIgnoreCase(listedPath, key))
+                    return asset.first;
+            }
+        }
         // Mint a deterministic GUID (NFC + lowercase) and bind it.
         const GUID g = GUID::Derive(GUID::Null(), key);
         m_GuidToPath[g] = {abs.lexically_normal(), AssetType::Unknown};
@@ -538,7 +583,7 @@ class FakeAssetResolver final : public Scene::ISceneAssetResolver
     }
     bool TryGetGuidAndType(const std::filesystem::path& abs, GUID& outGuid, AssetType& outType) const override
     {
-        const auto key = abs.lexically_normal().generic_string();
+        const auto key = PathToUtf8(abs.lexically_normal());
         auto it = m_PathToGuid.find(key);
         if (it == m_PathToGuid.end())
             return false;
@@ -555,6 +600,7 @@ class FakeAssetResolver final : public Scene::ISceneAssetResolver
     std::vector<std::filesystem::path> m_MountRoots;
     mutable int m_MintCalls = 0;
     bool m_MintRequiresFileOnDisk = false;
+    bool m_StoreIgnoresCase = false;
 };
 
 static std::filesystem::path MakeTempPath(const char* filename)
@@ -681,9 +727,9 @@ TEST(SceneIO, Load_EntityWithoutName_GetsNameFromSceneId)
 }
 
 // A raw component write (GE_ECSABI_SetComponentBytes) can fill all 64 bytes of a
-// Name or SceneEntityTag with no terminator. Saving must write exactly those 64
+// Name with no terminator. Saving must write exactly those 64
 // bytes, not run on into the next entity's value in the same chunk column.
-TEST(SceneIO, Save_NameAndTagWithNoTerminatorWriteOnlyTheirOwnBytes)
+TEST(SceneIO, Save_ANameWithNoTerminatorWritesOnlyItsOwnBytes)
 {
     const auto scenePath = MakeTempPath("name_no_terminator.scene");
 
@@ -692,12 +738,6 @@ TEST(SceneIO, Save_NameAndTagWithNoTerminatorWriteOnlyTheirOwnBytes)
     const ECS::EntityHandle neighbour = world.CreateEntity();
     ASSERT_TRUE(full.IsValid());
     ASSERT_TRUE(neighbour.IsValid());
-    Components::SceneEntityTag fullTag{};
-    std::memset(fullTag.value, 'f', sizeof(fullTag.value));
-    world.AddComponentImmediate(full, fullTag);
-    Components::SceneEntityTag neighbourTag{};
-    std::memcpy(neighbourTag.value, "neighbour_tag", 14);
-    world.AddComponentImmediate(neighbour, neighbourTag);
     Components::Name fullName{};
     std::memset(fullName.value, 'a', sizeof(fullName.value));
     world.AddComponentImmediate(full, fullName);
@@ -705,18 +745,30 @@ TEST(SceneIO, Save_NameAndTagWithNoTerminatorWriteOnlyTheirOwnBytes)
     std::memcpy(neighbourName.value, "Neighbour", 10);
     world.AddComponentImmediate(neighbour, neighbourName);
 
-    const std::string fullTagText(sizeof(fullTag.value), 'f');
     const std::string fullNameText(sizeof(fullName.value), 'a');
-    EXPECT_EQ(world.GetComponent<Components::SceneEntityTag>(full)->View(), fullTagText);
     EXPECT_EQ(world.GetComponent<Components::Name>(full)->View(), fullNameText);
 
     ASSERT_TRUE(Scene::WriteSceneFile(world, scenePath, Scene::SceneWriteOptions{}));
     std::string body;
     ASSERT_TRUE(ReadFile(scenePath, body));
-    EXPECT_NE(body.find("[entity id=\"" + fullTagText + "\""), std::string::npos) << body;
-    EXPECT_EQ(body.find("fneighbour_tag"), std::string::npos) << body;
     EXPECT_NE(body.find("Name.value = \"" + fullNameText + "\"\n"), std::string::npos) << body;
     EXPECT_EQ(body.find("aNeighbour"), std::string::npos) << body;
+}
+
+// MakeName keeps the first 63 bytes of a longer ASCII text, then a null byte, and fills the rest of a
+// shorter text's buffer with null bytes.
+TEST(ComponentsName, MakeNameKeepsTheFirst63BytesAndFillsTheRestWithNullBytes)
+{
+    const std::string longText(80, 'L');
+    const Components::Name longName = Components::MakeName(longText);
+    constexpr std::size_t kKept = sizeof(longName.value) - 1;
+    EXPECT_EQ(std::string_view(longName.value, kKept), std::string_view(longText).substr(0, kKept));
+    EXPECT_EQ(longName.value[kKept], '\0');
+
+    const Components::Name shortName = Components::MakeName("Flare");
+    EXPECT_EQ(shortName.View(), "Flare");
+    const Components::Name allNull{};
+    EXPECT_EQ(std::memcmp(shortName.value + 5, allNull.value + 5, sizeof(shortName.value) - 5), 0);
 }
 
 // The far mark that the model placement path writes on a placement's root saves with its model and reads back.
@@ -728,9 +780,7 @@ TEST(SceneIO, ASceneKeepsTheFarMarkThroughSaveAndLoad)
         ECS::World world;
         const ECS::EntityHandle root = world.CreateEntity();
         world.AddComponentImmediate(root, Components::Transform{});
-        Components::SceneEntityTag tag{};
-        std::memcpy(tag.value, "tree", 5);
-        world.AddComponentImmediate(root, tag);
+        world.AddComponentImmediate(root, Components::MakeSceneEntityTag("tree"));
         Components::FarRepresentation mark;
         mark.Model.Set(model);
         world.AddComponentImmediate(root, mark);
@@ -749,21 +799,108 @@ TEST(SceneIO, ASceneKeepsTheFarMarkThroughSaveAndLoad)
     EXPECT_EQ(mark->Model.ToGuid(), model);
 }
 
-// A save that names another file to preserve from carries that file's comments into the target.
-TEST(SceneIO, Save_PreserveFromCarriesTheNamedFilesComments)
+// A scene in a folder whose path passes the 260 characters of a plain Windows path saves, and the saved file loads.
+TEST(SceneIO, ASceneUnderALongPathSavesAndLoads)
 {
-    const auto source = MakeTempPath("preserve_from_source.scene");
-    const auto target = MakeTempPath("preserve_from_target.scene");
+    const TestUtils::ScopedDeepTempDir root("SceneIOLongPath");
+    const auto scenePath = root.Path() / TestUtils::LongRelativeFolder(300) / "deep.scene";
+    {
+        ECS::World world;
+        const ECS::EntityHandle entity = world.CreateEntity();
+        world.AddComponentImmediate(entity, Components::Transform{});
+        world.AddComponentImmediate(entity, Components::MakeSceneEntityTag("deep"));
+        ASSERT_TRUE(Scene::WriteSceneFile(world, scenePath, Scene::SceneWriteOptions{}));
+    }
+    ECS::World loaded;
+    EXPECT_TRUE(Scene::ReadSceneInto(loaded, scenePath, Scene::SceneReadOptions{}));
+    EXPECT_TRUE(FindByTag(loaded, "deep").IsValid());
+}
+
+// An autosave backup in a folder whose path passes the 260 characters of a plain Windows path names the scene that
+// it is the backup of.
+TEST(SceneIO, ABackupUnderALongPathReadsTheSceneItIsTheBackupOf)
+{
+    const TestUtils::ScopedDeepTempDir root("SceneIOLongPathBackup");
+    const auto backupPath = root.Path() / TestUtils::LongRelativeFolder(300) / "Scene.backup.scene";
+    ECS::World world;
+    Scene::SceneWriteOptions options{};
+    options.backupOf = "Scenes/deep.scene";
+    ASSERT_TRUE(Scene::WriteSceneFile(world, backupPath, options));
+    EXPECT_EQ(Scene::ReadSceneBackupOf(backupPath), "Scenes/deep.scene");
+}
+
+// A backup that is there and does not read now can hold work, so it is not a missing one. A link whose target is gone
+// stands for that: its name is taken and it gives no file.
+TEST(SceneIO, ABackupThatIsThereAndDoesNotReadIsNotAMissingOne)
+{
+    const TestUtils::ScopedTempDir root(TestUtils::MakeUniqueTempDirectory("SceneIOUnreadBackup"));
+    EXPECT_EQ(Scene::ReadSceneBackupOf(root.Path() / "gone.scene"), "");
+    EXPECT_EQ(Scene::ReadSceneBackupOf(root.Path()), "") << "a folder is no backup";
+    const auto backup = root.Path() / "Scene.backup.scene";
+    std::error_code error;
+    std::filesystem::create_symlink(root.Path() / "gone.scene", backup, error);
+    if (error)
+        GTEST_SKIP() << "this user cannot create a link: " << error.message();
+    EXPECT_FALSE(Scene::ReadSceneBackupOf(backup).has_value());
+}
+
+TEST(SceneIO, TheHeaderNameIsTheFileNameOfTheLastSave)
+{
+    const TestUtils::ScopedTempDir root(TestUtils::MakeUniqueTempDirectory("SceneIOHeaderName"));
+    const auto yard = root.Path() / "Yard.scene";
+    const auto garden = root.Path() / "Garden.scene";
+    ECS::World world;
+    ASSERT_TRUE(Scene::WriteSceneFile(world, yard, {}));
+    EXPECT_EQ(Scene::ReadSceneHeaderName(yard), "Yard");
+    std::filesystem::rename(yard, garden);
+    EXPECT_EQ(Scene::ReadSceneHeaderName(garden), "Yard");
+    EXPECT_EQ(Scene::ReadSceneHeaderName(yard), "") << "a file that is not there";
+}
+
+// A save removes the temporary file that a writer which died left beside the scene.
+TEST(SceneIO, ASaveRemovesTheTemporaryFileOfAWriterThatDied)
+{
+    const TestUtils::ScopedTempDir root(TestUtils::MakeUniqueTempDirectory("SceneIOStaleTemporary"));
+    const auto scenePath = root.Path() / "stale.scene";
+    // A process id that no running process has.
+    const auto stale = root.Path() / "stale.scene.ge-2147483600-77-0.tmp";
+    std::ofstream(stale, std::ios::binary) << "x";
+    ECS::World world;
+    ASSERT_TRUE(Scene::WriteSceneFile(world, scenePath, Scene::SceneWriteOptions{}));
+    EXPECT_FALSE(std::filesystem::exists(stale)) << "the temporary file of a writer that died stays";
+}
+
+// A copy of the scene that a person named with a date is no temporary file of the engine: a save keeps it.
+TEST(SceneIO, ASaveKeepsACopyThatAPersonNamedWithADate)
+{
+    const TestUtils::ScopedTempDir root(TestUtils::MakeUniqueTempDirectory("SceneIODatedCopy"));
+    const auto scenePath = root.Path() / "Camp.scene";
+    const auto copy = root.Path() / "Camp.scene.2026-12-26.tmp";
+    std::ofstream(copy, std::ios::binary) << "my camp";
+    ECS::World world;
+    ASSERT_TRUE(Scene::WriteSceneFile(world, scenePath, Scene::SceneWriteOptions{}));
+    std::string bytes;
+    ASSERT_TRUE(ReadFile(copy, bytes)) << "the save removed the copy";
+    EXPECT_EQ(bytes, "my camp");
+}
+
+// A save that gets the kept lines of another file writes that file's comments into the target.
+TEST(SceneIO, Save_WritesTheCommentsOfTheKeptLinesThatItGets)
+{
+    const auto source = MakeTempPath("kept_lines_source.scene");
+    const auto target = MakeTempPath("kept_lines_target.scene");
     std::error_code ec;
     std::filesystem::remove(target, ec);
     {
         std::ofstream out(source, std::ios::binary | std::ios::trunc);
-        out << "[scene name=\"preserve_from_source\" version=1]\n\n; the source's closing comment\n";
+        out << "[scene name=\"kept_lines_source\" version=1]\n\n; the source's closing comment\n";
     }
 
     ECS::World world;
     Scene::SceneWriteOptions options{};
-    options.preserveFrom = source;
+    const std::optional<Scene::KeptSceneLines> kept = Scene::ReadKeptSceneLines(source, nullptr);
+    ASSERT_TRUE(kept);
+    options.keptLines = &*kept;
     ASSERT_TRUE(Scene::WriteSceneFile(world, target, options));
     std::string body;
     ASSERT_TRUE(ReadFile(target, body));
@@ -812,7 +949,7 @@ TEST(SceneIO, Save_VideoPathWithNoTerminatorWritesOnlyItsOwnBytes)
     ECS::World world;
     const ECS::EntityHandle e = world.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    world.AddComponentImmediate(e, Components::SceneEntityTag{{'v', '\0'}});
+    world.AddComponentImmediate(e, Components::MakeSceneEntityTag("v"));
     Components::VideoTextureComponent video{};
     std::memset(video.videoPath, 'v', sizeof(video.videoPath));
     world.AddComponentImmediate(e, video);
@@ -909,9 +1046,7 @@ TEST(SceneIO, Save_FallbackIdCollision_ReloadLeavesNameEmpty)
     world.AddComponentImmediate(tagged, Components::Transform{});
     world.AddComponentImmediate(untagged, Components::Transform{});
     const std::string collidingId = "e_" + std::to_string(untagged.Index);
-    Components::SceneEntityTag tag{};
-    std::memcpy(tag.value, collidingId.data(), collidingId.size());
-    world.AddComponentImmediate(tagged, tag);
+    world.AddComponentImmediate(tagged, Components::MakeSceneEntityTag(collidingId));
     const std::string suffixedId = collidingId + "_2";
 
     ASSERT_TRUE(Scene::WriteSceneFile(world, scenePath, Scene::SceneWriteOptions{}));
@@ -987,18 +1122,18 @@ TEST(SceneIO, Load_NoAddReflectedComponentFromScene)
     const std::string src =
         "[scene name=\"NoAdd\" version=1]\n"
         "\n"
-        "[entity id=\"animated_node\"]\n"
-        "AnimatedNodeRef.nodeIndex = 7\n";
+        "[entity id=\"morph_part\"]\n"
+        "MorphTargetWeights.weightCount = 7\n";
     ASSERT_TRUE(WriteFile(scenePath, src));
 
     ECS::World world;
     ASSERT_TRUE(Scene::ReadSceneInto(world, scenePath, Scene::SceneReadOptions{}));
 
-    auto h = FindByTag(world, "animated_node");
+    auto h = FindByTag(world, "morph_part");
     ASSERT_TRUE(h.IsValid());
-    const auto* node = world.GetComponent<Components::AnimatedNodeRef>(h);
-    ASSERT_NE(node, nullptr);
-    EXPECT_EQ(node->nodeIndex, 7u);
+    const auto* morph = world.GetComponent<Components::MorphTargetWeights>(h);
+    ASSERT_NE(morph, nullptr);
+    EXPECT_EQ(morph->weightCount, 7u);
 }
 
 TEST(SceneIO, LoadBasicScene_EntitiesAndParenting)
@@ -1217,7 +1352,7 @@ TEST(SceneIO, TheSwitchLineSkipsALineOfALongerTokenThatStartsWithItsToken)
     EnsureSwitchLineProbesJoined();
     ECS::World world;
     const ECS::EntityHandle entity = world.CreateEntity();
-    world.AddComponentImmediate(entity, Components::SceneEntityTag{{'p', 'a', 'i', 'r', '\0'}});
+    world.AddComponentImmediate(entity, Components::MakeSceneEntityTag("pair"));
     world.AddComponentImmediate(entity, SwitchLineProbeTail{});
     world.AddComponentImmediate(entity, SwitchLineProbe{5});
     ASSERT_TRUE(world.SetComponentEnabledImmediate(entity, ECS::GetComponentTypeId<SwitchLineProbe>(), false));
@@ -1239,7 +1374,7 @@ TEST(SceneIO, TheSwitchLineFindsLinesWrittenInAnotherLetterCase)
     EnsureSwitchLineProbesJoined();
     ECS::World world;
     const ECS::EntityHandle entity = world.CreateEntity();
-    world.AddComponentImmediate(entity, Components::SceneEntityTag{{'c', 'a', 's', 'e', '\0'}});
+    world.AddComponentImmediate(entity, Components::MakeSceneEntityTag("case"));
     world.AddComponentImmediate(entity, SwitchLineCaseProbe{});
     ASSERT_TRUE(world.SetComponentEnabledImmediate(entity, ECS::GetComponentTypeId<SwitchLineCaseProbe>(), false));
 
@@ -1313,7 +1448,7 @@ TEST(SceneIO, EverySwitchableComponentKeepsItsSwitchOffAcrossSaveAndLoad)
     std::vector<std::string> notCreatable;
     for (const Scene::ISceneComponentSchema* schema : Scene::SceneSchemaRegistry::GetAllSorted())
         AddSwitchedOffProbe(w1, schema->GetComponentName(),
-                            Scene::SceneSchemaRegistry::ComponentTypeForSchema(*schema), schema, probes,
+                            schema->GetOwnedComponentType(), schema, probes,
                             notCreatable);
     for (const ECS::ComponentTypeId typeId : ECS::ComponentFactory::DefaultByteTypes())
         if (const Scene::ISceneComponentSchema* fallback =
@@ -1321,7 +1456,7 @@ TEST(SceneIO, EverySwitchableComponentKeepsItsSwitchOffAcrossSaveAndLoad)
             AddSwitchedOffProbe(w1, fallback->GetComponentName(), typeId, nullptr, probes, notCreatable);
     ASSERT_FALSE(probes.empty());
 
-    // The reviewed red cases and their controls are in the set, so a broken enumeration cannot
+    // The known red cases and their controls are in the set, so a broken enumeration cannot
     // pass silently; a terrain effect keeps its own field and is not.
     const auto covered = [&](std::string_view token) {
         return std::any_of(probes.begin(), probes.end(), [&](const SwitchProbe& p) { return p.Token == token; });
@@ -1367,11 +1502,11 @@ TEST(SceneIO, SaveThenLoad_OceanPresetFieldIdentities)
     const auto scenePath = MakeTempPath("ocean_preset_fields.scene");
     ECS::World originalWorld;
     const auto entity = originalWorld.CreateEntity();
-    originalWorld.AddComponentImmediate(entity, Components::SceneEntityTag{{'o', 'c', 'e', 'a', 'n', '\0'}});
+    originalWorld.AddComponentImmediate(entity, Components::MakeSceneEntityTag("ocean"));
     Components::OceanPresetBinding binding{};
     binding.Overrides[0].FieldIdentifier = HashStringId("Surface.FoamRoughness");
     binding.Overrides[2].FieldIdentifier = HashStringId("Renderer.GravityMultiplier");
-    binding.Overrides[511].FieldIdentifier = HashStringId("Spectrum.WindSpeed");
+    binding.Overrides[511].FieldIdentifier = HashStringId("Spectrum.Multiplier");
     originalWorld.AddComponentImmediate(entity, binding);
     ASSERT_TRUE(Scene::WriteSceneFile(originalWorld, scenePath, Scene::SceneWriteOptions{}));
 
@@ -1392,7 +1527,7 @@ TEST(SceneIO, SaveThenLoad_GroundStreamingSourceRadius)
     const auto scenePath = MakeTempPath("ground_streaming_source.scene");
     ECS::World originalWorld;
     const auto entity = originalWorld.CreateEntity();
-    originalWorld.AddComponentImmediate(entity, Components::SceneEntityTag{{'s', 'p', 'a', 'w', 'n', '\0'}});
+    originalWorld.AddComponentImmediate(entity, Components::MakeSceneEntityTag("spawn"));
     originalWorld.AddComponentImmediate(entity, Components::GroundStreamingSource{50.0f});
     ASSERT_TRUE(Scene::WriteSceneFile(originalWorld, scenePath, Scene::SceneWriteOptions{}));
 
@@ -1405,6 +1540,49 @@ TEST(SceneIO, SaveThenLoad_GroundStreamingSourceRadius)
     EXPECT_EQ(loaded->Radius, 50.0f);
 }
 
+// A bone socket saves and loads every authored field; its status is derived each session and is not saved.
+TEST(SceneIO, SaveThenLoad_BoneSocketKeepsItsFieldsAndNotItsStatus)
+{
+    const auto scenePath = MakeTempPath("bone_socket.scene");
+    ECS::World originalWorld;
+    const auto entity = originalWorld.CreateEntity();
+    originalWorld.AddComponentImmediate(entity, Components::MakeSceneEntityTag("hand"));
+    Components::BoneSocket socket{};
+    socket.HumanBone = Animation::HumanBone::RightHand;
+    socket.SetBoneName("hand_r");
+    socket.PositionOffset = {0.05f, -0.02f, 0.1f};
+    socket.RotationOffset = Mathematics::Quaternion::FromAxisAngle({0.0f, 1.0f, 0.0f}, 0.5f);
+    socket.InheritBoneScale = true;
+    originalWorld.AddComponentImmediate(entity, socket);
+    originalWorld.AddComponentImmediate(entity, Components::BoneSocketStatus{Components::BoneSocketState::Attached});
+    const auto writeResult = Scene::WriteSceneFile(originalWorld, scenePath, Scene::SceneWriteOptions{});
+    ASSERT_TRUE(writeResult) << writeResult.Error->message;
+
+    std::string saved;
+    ASSERT_TRUE(ReadFile(scenePath, saved));
+    EXPECT_NE(saved.find("BoneSocket.BoneName"), std::string::npos);
+    EXPECT_EQ(saved.find("BoneSocketStatus"), std::string::npos) << "the derived status was saved";
+
+    ECS::World loadedWorld;
+    const auto readResult = Scene::ReadSceneInto(loadedWorld, scenePath, Scene::SceneReadOptions{});
+    ASSERT_TRUE(readResult) << readResult.Error->message;
+    const auto loadedEntity = FindByTag(loadedWorld, "hand");
+    ASSERT_TRUE(loadedEntity.IsValid());
+    const auto* loaded = loadedWorld.GetComponent<Components::BoneSocket>(loadedEntity);
+    ASSERT_NE(loaded, nullptr) << "the scene did not keep the socket";
+    EXPECT_EQ(loaded->HumanBone, Animation::HumanBone::RightHand);
+    EXPECT_EQ(loaded->BoneNameView(), "hand_r");
+    EXPECT_FLOAT_EQ(loaded->PositionOffset.x, 0.05f);
+    EXPECT_FLOAT_EQ(loaded->PositionOffset.y, -0.02f);
+    EXPECT_FLOAT_EQ(loaded->PositionOffset.z, 0.1f);
+    EXPECT_NEAR(loaded->RotationOffset.GetGLM().w, socket.RotationOffset.GetGLM().w, 1e-6f);
+    EXPECT_NEAR(loaded->RotationOffset.GetGLM().y, socket.RotationOffset.GetGLM().y, 1e-6f);
+    EXPECT_TRUE(loaded->InheritBoneScale);
+    const auto* status = loadedWorld.GetComponent<Components::BoneSocketStatus>(loadedEntity);
+    ASSERT_NE(status, nullptr) << "a socket holds its status from creation";
+    EXPECT_EQ(status->State, Components::BoneSocketState::Pending) << "the status starts again in each session";
+}
+
 // The ocean's shallow clarity window saves and loads as authored values, and a
 // scene written without the two lines loads the defaults the shader used as
 // literals (8 m of path, floor 0.22).
@@ -1413,7 +1591,7 @@ TEST(SceneIO, SaveThenLoad_OceanShallowClarityWindow)
     const auto scenePath = MakeTempPath("ocean_shallow_clarity.scene");
     ECS::World originalWorld;
     const auto entity = originalWorld.CreateEntity();
-    originalWorld.AddComponentImmediate(entity, Components::SceneEntityTag{{'o', 'c', 'e', 'a', 'n', '\0'}});
+    originalWorld.AddComponentImmediate(entity, Components::MakeSceneEntityTag("ocean"));
     Components::OceanSurface surface{};
     surface.ShallowClarityDistance = 2.5f;
     surface.ShallowClarityFloor = 0.05f;
@@ -1471,8 +1649,8 @@ TEST(SceneIO, SaveThenLoad_RoundTripCoreComponents)
     ASSERT_TRUE(root.IsValid());
     ASSERT_TRUE(child.IsValid());
 
-    w1.AddComponentImmediate(root, Components::SceneEntityTag{{'r', 'o', 'o', 't', '\0'}});
-    w1.AddComponentImmediate(child, Components::SceneEntityTag{{'c', 'h', 'i', 'l', 'd', '\0'}});
+    w1.AddComponentImmediate(root, Components::MakeSceneEntityTag("root"));
+    w1.AddComponentImmediate(child, Components::MakeSceneEntityTag("child"));
 
     Components::Name rn{};
     std::memset(rn.value, 0, sizeof(rn.value));
@@ -1514,7 +1692,7 @@ TEST(SceneIO, SaveThenLoad_FarPositionRoundTripsExactly)
 
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'f', 'a', 'r', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("far"));
     w1.AddComponentImmediate(e, Components::Transform::FromTRS(far, Mathematics::Quaternion{}, Mathematics::Vector3{1, 1, 1}));
     ASSERT_TRUE(Scene::WriteSceneFile(w1, scenePath, Scene::SceneWriteOptions{}));
 
@@ -1526,6 +1704,25 @@ TEST(SceneIO, SaveThenLoad_FarPositionRoundTripsExactly)
         << std::format("({}, {}, {})", t->Position.X, t->Position.Y, t->Position.Z);
 }
 
+// The size of an obstacle loads back at the same bits: six digits are not enough for each float.
+TEST(SceneIO, SaveThenLoad_NavigationObstacleKeepsItsSizeExactly)
+{
+    const auto scenePath = MakeTempPath("navigation-obstacle.scene");
+    const Components::NavigationObstacle authored{1234.5678f, 0.12345678f, true};
+    ECS::World w1;
+    const ECS::EntityHandle rock = w1.CreateEntity();
+    w1.AddComponentImmediate(rock, Components::MakeSceneEntityTag("rock"));
+    w1.AddComponentImmediate(rock, authored);
+    ASSERT_TRUE(Scene::WriteSceneFile(w1, scenePath, Scene::SceneWriteOptions{}));
+
+    ECS::World w2;
+    ASSERT_TRUE(Scene::ReadSceneInto(w2, scenePath, Scene::SceneReadOptions{}));
+    const auto* loaded = w2.GetComponent<Components::NavigationObstacle>(FindByTag(w2, "rock"));
+    ASSERT_NE(loaded, nullptr);
+    EXPECT_EQ(loaded->Radius, authored.Radius);
+    EXPECT_EQ(loaded->Height, authored.Height);
+}
+
 // A navigation agent saves the surface it walks as the surface entity's scene id and loads it back as
 // that entity in the loaded world.
 TEST(SceneIO, SaveThenLoad_NavigationAgentSurfaceIsAnEntityReference)
@@ -1535,8 +1732,8 @@ TEST(SceneIO, SaveThenLoad_NavigationAgentSurfaceIsAnEntityReference)
     ECS::World w1;
     const ECS::EntityHandle surface = w1.CreateEntity();
     const ECS::EntityHandle agent = w1.CreateEntity();
-    w1.AddComponentImmediate(surface, Components::SceneEntityTag{{'g', 'r', 'o', 'u', 'n', 'd', '\0'}});
-    w1.AddComponentImmediate(agent, Components::SceneEntityTag{{'u', 'n', 'i', 't', '\0'}});
+    w1.AddComponentImmediate(surface, Components::MakeSceneEntityTag("ground"));
+    w1.AddComponentImmediate(agent, Components::MakeSceneEntityTag("unit"));
     w1.AddComponentImmediate(surface, Components::NavigationSurface{});
     Components::NavigationAgent authored{};
     authored.Surface = surface;
@@ -1625,7 +1822,7 @@ TEST(SceneIO, SaveThenLoad_RepeatedRoundTripsKeepNonUnitScaleAndRotation)
             ECS::World authored;
             const ECS::EntityHandle e = authored.CreateEntity();
             ASSERT_TRUE(e.IsValid());
-            authored.AddComponentImmediate(e, Components::SceneEntityTag{{'p', 'o', 's', 'e', 'd', '\0'}});
+            authored.AddComponentImmediate(e, Components::MakeSceneEntityTag("posed"));
             authored.AddComponentImmediate(
                 e, Components::Transform::FromTRS(Mathematics::WorldPosition::FromVector3(pose.position),
                                                   pose.rotation, pose.scale));
@@ -1723,7 +1920,7 @@ TEST(SceneIO, SaveThenLoad_AShearedBasisRoundTripsExactly)
 
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'s', 'h', 'e', 'a', 'r', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("shear"));
     w1.AddComponentImmediate(e, sheared);
     ASSERT_TRUE(Scene::WriteSceneFile(w1, scenePath, Scene::SceneWriteOptions{}));
     std::string text;
@@ -1760,7 +1957,7 @@ TEST(SceneIO, Save_ARotationTimesAnUnequalScaleWritesRotationAndScale)
                                                 << scale.z << ")");
                 ECS::World world;
                 const ECS::EntityHandle e = world.CreateEntity();
-                world.AddComponentImmediate(e, Components::SceneEntityTag{{'p', 'l', 'a', 'i', 'n', '\0'}});
+                world.AddComponentImmediate(e, Components::MakeSceneEntityTag("plain"));
                 world.AddComponentImmediate(
                     e, Components::Transform::FromTRS(Mathematics::WorldPosition{2.0, -3.0, 5.0},
                                                       Mathematics::Quaternion::FromAxisAngle(axis, Mathematics::ToRadians(angle)),
@@ -1831,7 +2028,7 @@ TEST(SceneIO, Load_ABasisLineBesideARotationOrScaleLineIsRefused)
 
 // A block with both forms keeps the form of its first form key beside a malformed position line or a malformed later
 // line of that form. Each line of the other form and each malformed line has a row. A save writes the kept form, and
-// the text of each malformed line whose row says that the text is kept.
+// the text of each malformed line.
 TEST(SceneIO, Load_BothBasisFormsBesideAMalformedLineKeepTheFirstForm)
 {
     const auto scenePath = MakeTempPath("both-forms-beside-a-malformed-line.scene");
@@ -1872,12 +2069,10 @@ TEST(SceneIO, Load_BothBasisFormsBesideAMalformedLineKeepTheFirstForm)
         Mathematics::WorldPosition Position;
         const char* FailedField;
         const char* FailedLine;
-        // False when the line fails before a line of its block adds the component: no saved line holds its field yet.
-        bool TextKept;
     };
-    const Case cases[] = {{"turned", {1.0, 2.0, 3.0}, "scale", "Transform.scale = (1, oops, 1)", true},
-                          {"moved", {}, "position", "Transform.position = (1, oops, 3)", false},
-                          {"kept", {4.0, 5.0, 6.0}, "scale", "Transform.scale = (1, oops, 1)", true}};
+    const Case cases[] = {{"turned", {1.0, 2.0, 3.0}, "scale", "Transform.scale = (1, oops, 1)"},
+                          {"moved", {}, "position", "Transform.position = (1, oops, 3)"},
+                          {"kept", {4.0, 5.0, 6.0}, "scale", "Transform.scale = (1, oops, 1)"}};
     const auto savedPath = MakeTempPath("both-forms-beside-a-malformed-line-saved.scene");
     ASSERT_TRUE(Scene::WriteSceneFile(world, savedPath, Scene::SceneWriteOptions{}));
     std::string saved;
@@ -1896,9 +2091,9 @@ TEST(SceneIO, Load_BothBasisFormsBesideAMalformedLineKeepTheFirstForm)
                                       [&block](const Scene::SceneDegradation::Skip& skip)
                                       { return skip.entityId == block.EntityId && skip.field == block.FailedField; });
         ASSERT_NE(row, report.skips.end()) << block.EntityId;
-        EXPECT_EQ(row->preserved, block.TextKept) << block.EntityId;
+        EXPECT_TRUE(row->preserved) << block.EntityId;
         const std::string section = EntitySection(saved, block.EntityId);
-        EXPECT_EQ(section.find(block.FailedLine) != std::string::npos, block.TextKept) << saved;
+        EXPECT_NE(section.find(block.FailedLine), std::string::npos) << saved;
         EXPECT_NE(section.find("Transform.rotation = "), std::string::npos) << saved;
         EXPECT_NE(section.find("Transform.scale = "), std::string::npos) << saved;
         EXPECT_EQ(section.find("Transform.basis"), std::string::npos) << saved;
@@ -2190,7 +2385,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripSplinePlacementPools)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'r', 'e', 'c', 'i', 'p', 'e', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("recipe"));
 
     Components::SplinePlacement authored{};
     authored.StraightPool[0] = PoolTestRef(1);
@@ -2261,7 +2456,7 @@ TEST(SceneIO, Load_SplinePlacementWithoutPlantModeKeyStaysBaseAnchored)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'p', 'l', 'n', 't', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("plnt"));
 
     Components::SplinePlacement authored{};
     authored.StraightPool[0] = PoolTestRef(1);
@@ -2322,7 +2517,7 @@ TEST(SceneIO, SaveThenLoad_SplinePlacementPoolHoleSurvives)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'h', 'o', 'l', 'e', 'y', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("holey"));
 
     Components::SplinePlacement authored{};
     authored.StraightPool[0] = PoolTestRef(1);
@@ -2437,13 +2632,13 @@ TEST(SceneIO, ReflectionSchema_AKeyMatchesItsFieldInAnyAsciiLetterCase)
         EXPECT_EQ(w.GetComponent<Components::ColorFilterEffect>(e)->Color[1], 0.25f);
     }
     {
-        const ECS::ComponentTypeId typeId = ECS::ComponentFieldRegistry::FindByName("SceneWind");
+        const ECS::ComponentTypeId typeId = ECS::ComponentFieldRegistry::FindByName("WindVolume");
         ASSERT_NE(typeId, 0u);
-        const Scene::ReflectionSceneSchema schema(typeId, "SceneWind");
+        const Scene::ReflectionSceneSchema schema(typeId, "WindVolume");
         ECS::World w;
         const ECS::EntityHandle e = w.CreateEntity();
         ASSERT_TRUE(schema.ApplyProperty(w, e, loadCtx, "LAYERS1.SPEED", "17", &err)) << err;
-        EXPECT_EQ(w.GetComponent<Components::SceneWind>(e)->Layers[1].Speed, 17.0f);
+        EXPECT_EQ(w.GetComponent<Components::WindVolume>(e)->Layers[1].Speed, 17.0f);
     }
 }
 
@@ -2458,7 +2653,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripSplineFence)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'f', 'e', 'n', 'c', 'e', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("fence"));
 
     Components::SplineFence authored{};
     using Components::SplineFencePartKind;
@@ -2534,7 +2729,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripEverySpanGrade)
         ECS::World w1;
         const ECS::EntityHandle e = w1.CreateEntity();
         ASSERT_TRUE(e.IsValid());
-        w1.AddComponentImmediate(e, Components::SceneEntityTag{{'f', 'e', 'n', 'c', 'e', '\0'}});
+        w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("fence"));
         Components::SplineFence authored{};
         authored.SpanGrade = grade;
         w1.AddComponentImmediate(e, authored);
@@ -2567,7 +2762,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripSplineExtrude)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'e', 'x', 't', 'r', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("extr"));
 
     Components::SplineExtrude authored{};
     authored.Profile = Components::SplineExtrudeProfile::Crown;
@@ -2642,7 +2837,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripSplineWall)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'w', 'a', 'l', 'l', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("wall"));
 
     Components::SplineWall authored{};
     authored.Thickness = 1.35f;
@@ -2689,7 +2884,7 @@ TEST(SceneIO, SaveThenLoad_SplineRecipeOverrideMaterialSetAndUnset)
     ECS::World w1;
     const ECS::EntityHandle set = w1.CreateEntity();
     ASSERT_TRUE(set.IsValid());
-    w1.AddComponentImmediate(set, Components::SceneEntityTag{{'s', 'e', 't', '\0'}});
+    w1.AddComponentImmediate(set, Components::MakeSceneEntityTag("set"));
     Components::SplinePlacement placementSet{};
     placementSet.StraightPool[0] = PoolTestRef(1);
     placementSet.OverrideMaterial = MaterialTestRef(41);
@@ -2701,7 +2896,7 @@ TEST(SceneIO, SaveThenLoad_SplineRecipeOverrideMaterialSetAndUnset)
 
     const ECS::EntityHandle unset = w1.CreateEntity();
     ASSERT_TRUE(unset.IsValid());
-    w1.AddComponentImmediate(unset, Components::SceneEntityTag{{'u', 'n', 's', 'e', 't', '\0'}});
+    w1.AddComponentImmediate(unset, Components::MakeSceneEntityTag("unset"));
     Components::SplinePlacement placementUnset{};
     placementUnset.StraightPool[0] = PoolTestRef(3);
     w1.AddComponentImmediate(unset, placementUnset);
@@ -2743,7 +2938,7 @@ TEST(SceneIO, SaveThenLoad_SplineFenceOverrideLinesAndUntouchedTable)
     ECS::World w1;
     const ECS::EntityHandle gated = w1.CreateEntity();
     ASSERT_TRUE(gated.IsValid());
-    w1.AddComponentImmediate(gated, Components::SceneEntityTag{{'o', 'v', 'r', '\0'}});
+    w1.AddComponentImmediate(gated, Components::MakeSceneEntityTag("ovr"));
     Components::SplineFence withGate{};
     withGate.Parts[0].Mesh = PoolTestRef(51);
     withGate.Overrides[0] = {2u, 1u, Components::SplineSpanOverrideKind::Gate, 0u};
@@ -2751,7 +2946,7 @@ TEST(SceneIO, SaveThenLoad_SplineFenceOverrideLinesAndUntouchedTable)
 
     const ECS::EntityHandle plain = w1.CreateEntity();
     ASSERT_TRUE(plain.IsValid());
-    w1.AddComponentImmediate(plain, Components::SceneEntityTag{{'p', 'l', 'n', '\0'}});
+    w1.AddComponentImmediate(plain, Components::MakeSceneEntityTag("pln"));
     Components::SplineFence withoutOverrides{};
     withoutOverrides.Parts[0].Mesh = PoolTestRef(52);
     w1.AddComponentImmediate(plain, withoutOverrides);
@@ -2789,7 +2984,7 @@ TEST(SceneIO, SaveThenLoad_SplineFenceEmptyPartSlotsSurvive)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'h', 'o', 'l', 'e', 'd', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("holed"));
 
     Components::SplineFence authored{};
     authored.Parts[0] = {};
@@ -2810,17 +3005,6 @@ TEST(SceneIO, SaveThenLoad_SplineFenceEmptyPartSlotsSurvive)
     EXPECT_EQ(loaded->Parts[2], authored.Parts[2]);
 }
 
-namespace
-{
-Components::SceneEntityTag MakeSceneTag(const char* value)
-{
-    Components::SceneEntityTag tag{};
-    std::memset(tag.value, 0, sizeof(tag.value));
-    std::strncpy(tag.value, value, sizeof(tag.value) - 1);
-    return tag;
-}
-} // namespace
-
 // A RuntimeOnlyEntity-tagged entity (e.g. an HLOD proxy) is engine-created runtime state:
 // WriteSceneFile must drop the whole entity, mirroring the prefab-instance exclusion,
 // while untagged entities round-trip untouched.
@@ -2834,11 +3018,11 @@ TEST(SceneIO, SaveThenLoad_RuntimeOnlyEntityExcludedFromScene)
     ASSERT_TRUE(keeper.IsValid());
     ASSERT_TRUE(proxy.IsValid());
 
-    w1.AddComponentImmediate(keeper, MakeSceneTag("keeper"));
+    w1.AddComponentImmediate(keeper, Components::MakeSceneEntityTag("keeper"));
     w1.AddComponentImmediate(keeper, Components::Transform::FromTRS(
         Mathematics::WorldPosition{1.0, 2.0, 3.0}, Mathematics::Quaternion{}, Mathematics::Vector3{1, 1, 1}));
 
-    w1.AddComponentImmediate(proxy, MakeSceneTag("hlod_proxy"));
+    w1.AddComponentImmediate(proxy, Components::MakeSceneEntityTag("hlod_proxy"));
     w1.AddComponentImmediate(proxy, Components::RuntimeOnlyEntity{});
     w1.AddComponentImmediate(proxy, Components::Transform::FromTRS(
         Mathematics::WorldPosition{9.0, 9.0, 9.0}, Mathematics::Quaternion{}, Mathematics::Vector3{1, 1, 1}));
@@ -2880,8 +3064,8 @@ TEST(SceneIO, Save_RuntimeOnlyEntityAndTagAbsentFromOutput)
     ASSERT_TRUE(keeper.IsValid());
     ASSERT_TRUE(proxy.IsValid());
 
-    w1.AddComponentImmediate(keeper, MakeSceneTag("keeper"));
-    w1.AddComponentImmediate(proxy, MakeSceneTag("hlod_proxy"));
+    w1.AddComponentImmediate(keeper, Components::MakeSceneEntityTag("keeper"));
+    w1.AddComponentImmediate(proxy, Components::MakeSceneEntityTag("hlod_proxy"));
     w1.AddComponentImmediate(proxy, Components::RuntimeOnlyEntity{});
 
     ASSERT_TRUE(Scene::WriteSceneFile(w1, scenePath, Scene::SceneWriteOptions{}));
@@ -2902,9 +3086,9 @@ TEST(SceneIO, SaveThenLoad_TagComponentKeepsItsPresence)
     ECS::World w1;
     const ECS::EntityHandle ground = w1.CreateEntity();
     const ECS::EntityHandle other = w1.CreateEntity();
-    w1.AddComponentImmediate(ground, MakeSceneTag("ground"));
+    w1.AddComponentImmediate(ground, Components::MakeSceneEntityTag("ground"));
     w1.AddComponentImmediate(ground, Components::TemplateGroundPlaceholder{});
-    w1.AddComponentImmediate(other, MakeSceneTag("other"));
+    w1.AddComponentImmediate(other, Components::MakeSceneEntityTag("other"));
     ASSERT_TRUE(Scene::WriteSceneFile(w1, scenePath, Scene::SceneWriteOptions{}));
 
     std::string text;
@@ -2974,7 +3158,7 @@ TEST(SceneIO, Load_AComponentThatCannotBeAddedIsReportedAsNotCreated)
 }
 
 // Duplicating a tagged entity keeps the tag, so a cloned proxy stays runtime-only (and
-// stays out of saves). CloneEntity is the primitive under editor duplicate/undo.
+// stays out of saves). CloneEntityBytes is the primitive under editor duplicate/undo.
 TEST(SceneIO, CloneEntity_KeepsRuntimeOnlyTag)
 {
     ECS::World world;
@@ -2982,7 +3166,7 @@ TEST(SceneIO, CloneEntity_KeepsRuntimeOnlyTag)
     ASSERT_TRUE(src.IsValid());
     world.AddComponentImmediate(src, Components::RuntimeOnlyEntity{});
 
-    const ECS::EntityHandle clone = world.CloneEntity(src);
+    const ECS::EntityHandle clone = world.CloneEntityBytes(src);
     ASSERT_TRUE(clone.IsValid());
     EXPECT_NE(clone, src);
     EXPECT_TRUE(world.HasComponent<Components::RuntimeOnlyEntity>(clone));
@@ -3003,14 +3187,14 @@ PlacerWithGeneratedChildren MakePlacerWithGeneratedChildren(ECS::World& world, i
 {
     PlacerWithGeneratedChildren out;
     out.placer = world.CreateEntity();
-    world.AddComponentImmediate(out.placer, MakeSceneTag("placer"));
+    world.AddComponentImmediate(out.placer, Components::MakeSceneEntityTag("placer"));
     world.AddComponentImmediate(out.placer, Components::Transform::FromTRS(
         Mathematics::WorldPosition{4.0, 0.0, 6.0}, Mathematics::Quaternion{}, Mathematics::Vector3{1, 1, 1}));
 
     for (int i = 0; i < pieceCount; ++i)
     {
         const ECS::EntityHandle piece = world.CreateEntity();
-        world.AddComponentImmediate(piece, MakeSceneTag(("piece_" + std::to_string(i)).c_str()));
+        world.AddComponentImmediate(piece, Components::MakeSceneEntityTag("piece_" + std::to_string(i)));
         world.AddComponentImmediate(piece, Components::RuntimeOnlyEntity{});
         world.AddComponentImmediate(piece, Components::Parent{out.placer});
         world.AddComponentImmediate(piece, Components::Transform::FromTRS(
@@ -3081,7 +3265,7 @@ TEST(SceneIO, Save_ChildOfUnnamedGeneratedParentNamesTheParentByIndexAndVersion)
     const ECS::EntityHandle parent = world.CreateEntity();
     world.AddComponentImmediate(parent, Components::RuntimeOnlyEntity{});
     const ECS::EntityHandle child = world.CreateEntity();
-    world.AddComponentImmediate(child, MakeSceneTag("lamp"));
+    world.AddComponentImmediate(child, Components::MakeSceneEntityTag("lamp"));
     world.AddComponentImmediate(child, Components::Parent{parent});
 
     const Scene::SceneIOResult result = Scene::WriteSceneFile(world, scenePath, Scene::SceneWriteOptions{});
@@ -3131,7 +3315,7 @@ TEST(SceneIO, Save_RefusesAnAuthoredEntityParentedUnderAGeneratedOne)
     ECS::World w1;
     const auto built = MakePlacerWithGeneratedChildren(w1, 2);
     const ECS::EntityHandle stray = w1.CreateEntity();
-    w1.AddComponentImmediate(stray, MakeSceneTag("stray"));
+    w1.AddComponentImmediate(stray, Components::MakeSceneEntityTag("stray"));
     w1.AddComponentImmediate(stray, Components::Parent{built.pieces[0]});
     w1.AddComponentImmediate(stray, Components::Transform{});
 
@@ -3152,29 +3336,10 @@ TEST(SceneIO, Save_RefusesAnAuthoredEntityParentedUnderAGeneratedOne)
     EXPECT_TRUE(FindByTag(w2, "stray").IsValid());
 }
 
-namespace
-{
-// The serialized HierarchyOrder line for one tagged entity, or "" if absent.
-std::string SavedHierarchyOrderLine(const std::string& sceneText, const std::string& tag)
-{
-    const std::string header = "[entity id=\"" + tag + "\"";
-    const size_t start = sceneText.find(header);
-    if (start == std::string::npos)
-        return {};
-    const size_t end = sceneText.find("\n[", start + 1);
-    const std::string block = sceneText.substr(start, end == std::string::npos ? end : end - start);
-    const size_t orderAt = block.find("HierarchyOrder.order");
-    if (orderAt == std::string::npos)
-        return {};
-    const size_t lineEnd = block.find('\n', orderAt);
-    return block.substr(orderAt, lineEnd == std::string::npos ? lineEnd : lineEnd - orderAt);
-}
-} // namespace
-
-// Sibling order is re-densified per parent group before writing. Runtime-only entities must
-// not take part: they share a parent with authored siblings, so counting them makes an
-// authored entity's saved order depend on how many pieces a generator happened to emit —
-// the file churns on a change the user never made and cannot see.
+// A save numbers the siblings of each parent again. Runtime-only entities must not take part: they
+// share a parent with authored siblings, so counting them gives an authored entity a place line that
+// depends on how many pieces a generator happened to emit — the file churns on a change the user
+// never made and cannot see.
 TEST(SceneIO, Save_AuthoredSiblingOrderIsIndependentOfGeneratedPieceCount)
 {
     const auto pathFew = MakeTempPath("sibling_order_few.scene");
@@ -3185,7 +3350,7 @@ TEST(SceneIO, Save_AuthoredSiblingOrderIsIndependentOfGeneratedPieceCount)
         ECS::World w;
         const auto built = MakePlacerWithGeneratedChildren(w, pieceCount);
         const ECS::EntityHandle authored = w.CreateEntity();
-        w.AddComponentImmediate(authored, MakeSceneTag("authored_child"));
+        w.AddComponentImmediate(authored, Components::MakeSceneEntityTag("authored_child"));
         w.AddComponentImmediate(authored, Components::Parent{built.placer});
         w.AddComponentImmediate(authored, Components::Transform{});
         EXPECT_TRUE(Scene::WriteSceneFile(w, path, Scene::SceneWriteOptions{}));
@@ -3198,10 +3363,11 @@ TEST(SceneIO, Save_AuthoredSiblingOrderIsIndependentOfGeneratedPieceCount)
     const std::string few = saveWithPieceCount(pathFew, 3);
     const std::string many = saveWithPieceCount(pathMany, 9);
 
-    const std::string orderFew = SavedHierarchyOrderLine(few, "authored_child");
-    const std::string orderMany = SavedHierarchyOrderLine(many, "authored_child");
-    ASSERT_FALSE(orderFew.empty()) << few;
-    EXPECT_EQ(orderFew, orderMany) << "few:\n" << few << "\nmany:\n" << many;
+    for (const std::string& text : {few, many})
+    {
+        EXPECT_NE(text.find("[entity id=\"authored_child\""), std::string::npos) << text;
+        EXPECT_EQ(text.find("HierarchyOrder.order"), std::string::npos) << text;
+    }
 }
 
 // Siblings with no HierarchyOrder keep the order of their handles, which is creation order in a new world.
@@ -3212,12 +3378,12 @@ TEST(SceneIO, Save_SiblingsWithNoHierarchyOrderAreWrittenInCreationOrder)
 
     ECS::World w;
     const ECS::EntityHandle parent = w.CreateEntity();
-    w.AddComponentImmediate(parent, MakeSceneTag("parent"));
+    w.AddComponentImmediate(parent, Components::MakeSceneEntityTag("parent"));
     w.AddComponentImmediate(parent, Components::Transform{});
     for (const char* tag : {"child_c", "child_b", "child_a"})
     {
         const ECS::EntityHandle child = w.CreateEntity();
-        w.AddComponentImmediate(child, MakeSceneTag(tag));
+        w.AddComponentImmediate(child, Components::MakeSceneEntityTag(tag));
         w.AddComponentImmediate(child, Components::Parent{parent});
         w.AddComponentImmediate(child, Components::Transform{});
     }
@@ -3233,9 +3399,42 @@ TEST(SceneIO, Save_SiblingsWithNoHierarchyOrderAreWrittenInCreationOrder)
     EXPECT_LT(second, third) << text;
 }
 
+// The editor takes a snapshot at Play, and the load of another scene then clears the world. That scene is larger than
+// the one of the snapshot, so its entities take slots that the world used before and new ones.
+TEST(SceneIO, Save_ASceneOpenedAfterASnapshotKeepsTheOrderOfItsFile)
+{
+    const auto scenePath = MakeTempPath("order_after_snapshot.scene");
+    std::string authored = "[scene name=\"Large\" version=1]\n";
+    for (int i = 9; i >= 0; --i)
+        authored += "\n[entity id=\"root_" + std::to_string(i) + "\"]\n";
+    for (int i = 9; i >= 0; --i)
+        authored += "\n[entity id=\"child_" + std::to_string(i) + "\" parent=\"root_9\"]\n";
+    const auto openAndSave = [&](ECS::World& w)
+    {
+        std::string saved;
+        EXPECT_TRUE(WriteFile(scenePath, authored));
+        EXPECT_TRUE(Scene::ReadSceneInto(w, scenePath, Scene::SceneReadOptions{}));
+        EXPECT_EQ(w.GetEntityCount(), 20u);
+        EXPECT_TRUE(Scene::WriteSceneFile(w, scenePath, Scene::SceneWriteOptions{}));
+        EXPECT_TRUE(ReadFile(scenePath, saved));
+        return saved;
+    };
+    ECS::World fresh;
+    const std::string expected = openAndSave(fresh);
+    ASSERT_LT(expected.find("[entity id=\"child_9\""), expected.find("[entity id=\"child_0\"")) << expected;
+
+    ECS::World played;
+    for (int i = 0; i < 3; ++i)
+        played.CreateEntity();
+    const auto snapshot = played.SerializeWorld();
+    EXPECT_EQ(openAndSave(played), expected) << "the game loaded the scene during Play";
+    played.DeserializeWorld(snapshot);
+    EXPECT_EQ(openAndSave(played), expected) << "the user opened the scene after Stop";
+}
+
 // Duplicating an entity copies its SceneEntityTag, so two live entities can share the same scene id.
 // Saving must reassign the collision (EnsureTags) — otherwise the loader rejects the file with
-// "Duplicate entity id" and the scene won't open.
+// the lines of both entities and the scene won't open.
 TEST(SceneIO, SaveThenLoad_DuplicateEntityTagsAreMadeUnique)
 {
     const auto scenePath = MakeTempPath("duplicate_tags.scene");
@@ -3247,8 +3446,8 @@ TEST(SceneIO, SaveThenLoad_DuplicateEntityTagsAreMadeUnique)
     ASSERT_TRUE(b.IsValid());
 
     // Both entities carry the identical scene id, exactly as a clone of the original would.
-    w1.AddComponentImmediate(a, Components::SceneEntityTag{{'p', 'o', 'i', 'n', 't', '_', 'l', 'i', 'g', 'h', 't', '\0'}});
-    w1.AddComponentImmediate(b, Components::SceneEntityTag{{'p', 'o', 'i', 'n', 't', '_', 'l', 'i', 'g', 'h', 't', '\0'}});
+    w1.AddComponentImmediate(a, Components::MakeSceneEntityTag("point_light"));
+    w1.AddComponentImmediate(b, Components::MakeSceneEntityTag("point_light"));
 
     Components::Name na{};
     std::memset(na.value, 0, sizeof(na.value));
@@ -3305,7 +3504,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripLightPhysicalUnits)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'l', 'i', 'g', 'h', 't', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("light"));
 
     Components::Light l{};
     l.Type = Components::LightType::Spot;
@@ -3339,7 +3538,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripLightAngularDiameter)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'l', 'i', 'g', 'h', 't', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("light"));
 
     Components::Light l{};
     l.Type = Components::LightType::Directional;
@@ -3380,8 +3579,8 @@ TEST(SceneIO, SaveThenLoad_RoundTripAudioEmitterFalloff)
     const ECS::EntityHandle defaultEntity = w1.CreateEntity();
     ASSERT_TRUE(authoredEntity.IsValid());
     ASSERT_TRUE(defaultEntity.IsValid());
-    w1.AddComponentImmediate(authoredEntity, Components::SceneEntityTag{{'a', 'u', 't', 'h', '\0'}});
-    w1.AddComponentImmediate(defaultEntity, Components::SceneEntityTag{{'d', 'e', 'f', '\0'}});
+    w1.AddComponentImmediate(authoredEntity, Components::MakeSceneEntityTag("auth"));
+    w1.AddComponentImmediate(defaultEntity, Components::MakeSceneEntityTag("def"));
 
     Components::AudioEmitter authored{};
     authored.attenuation = Components::AudioEmitterAttenuation::Linear;
@@ -3418,7 +3617,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripAnimatedSprite2D)
     ECS::World w1;
     const ECS::EntityHandle entity = w1.CreateEntity();
     ASSERT_TRUE(entity.IsValid());
-    w1.AddComponentImmediate(entity, Components::SceneEntityTag{{'s', 'p', 'r', '\0'}});
+    w1.AddComponentImmediate(entity, Components::MakeSceneEntityTag("spr"));
     Components::AnimatedSprite2D authored{};
     authored.spriteFramesGuid.Set(GUID("1a2b3c4d-5e6f-7081-9203-a4b5c6d7e8f9"));
     authored.SetAnimationName("run");
@@ -3451,7 +3650,7 @@ TEST(SceneIO, HumanoidRetargeterComponentIsNeverSaved)
     ECS::World w1;
     const ECS::EntityHandle entity = w1.CreateEntity();
     ASSERT_TRUE(entity.IsValid());
-    w1.AddComponentImmediate(entity, Components::SceneEntityTag{{'r', 't', 'g', '\0'}});
+    w1.AddComponentImmediate(entity, Components::MakeSceneEntityTag("rtg"));
     Components::HumanoidRetargeterComponent retargeter{};
     retargeter.SourceClipIndex = 3;
     w1.AddComponentImmediate(entity, retargeter);
@@ -3475,7 +3674,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripCameraExposure)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'c', 'a', 'm', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("cam"));
     Components::Camera c{};
     c.ExposureControl = Components::ExposureMode::Physical;
     c.ManualExposureEV = 12.5f;
@@ -3543,7 +3742,7 @@ TEST(SceneIO, CameraHasNoAutoExposureKeyProperty)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'c', 'a', 'm', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("cam"));
     w1.AddComponentImmediate(e, Components::Camera{});
     ASSERT_TRUE(Scene::WriteSceneFile(w1, savedPath, Scene::SceneWriteOptions{}));
     std::string saved;
@@ -3580,7 +3779,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripCameraAutoExposureMeterByName)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'c', 'a', 'm', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("cam"));
     Components::Camera lights{};
     lights.AutoExposureMeter = Components::ExposureMeter::Lights;
     w1.AddComponentImmediate(e, lights);
@@ -3643,7 +3842,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripSkyAmbientGradientTint)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'s', 'k', 'y', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("sky"));
 
     Components::SkyEnvironment s{};
     s.AmbientTintSky.r = 0.62f;    s.AmbientTintSky.g = 0.30f;    s.AmbientTintSky.b = 0.85f;    // purple
@@ -3680,7 +3879,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripSkySunSize)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'s', 'u', 'n', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("sun"));
 
     Components::SkyEnvironment s{};
     s.SunSize = 2.75f;
@@ -3756,7 +3955,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripSkySunPathAndSanitizes)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'s', 'k', 'y', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("sky"));
     Components::SkyEnvironment s{};
     s.Latitude = -33.9f;
     s.DayOfYear = 355;
@@ -3815,7 +4014,7 @@ TEST(SceneIO, SkyCustomSunPathRoundTripsAndSanitizes)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'s', 'k', 'y', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("sky"));
     Components::SkyEnvironment s{};
     s.SunPath = Components::SkySunPathKind::Custom;
     s.Latitude = 51.5f;
@@ -3887,7 +4086,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripSkyGradientMode)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'g', 'r', 'a', 'd', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("grad"));
 
     Components::SkyEnvironment s{};
     s.Mode = Components::SkyMode::Gradient;
@@ -3959,7 +4158,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripAmbientLightGradient)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'a', 'm', 'b', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("amb"));
 
     Components::AmbientLight a{};
     a.Mode = Components::AmbientLightMode::Gradient;
@@ -3996,7 +4195,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripAmbientLightFlat)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'a', 'm', 'f', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("amf"));
 
     Components::AmbientLight a{};
     a.Mode = Components::AmbientLightMode::Flat;
@@ -4030,7 +4229,7 @@ TEST(SceneIO, Save_WithoutAmbientLight_EmitsNoAmbientLightLines)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'a', 'm', 'n', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("amn"));
     w1.AddComponentImmediate(e, Components::Transform{});
 
     ASSERT_TRUE(Scene::WriteSceneFile(w1, scenePath, Scene::SceneWriteOptions{}));
@@ -4050,7 +4249,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripExposureAdjustmentEffect)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'v', 'o', 'l', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("vol"));
     w1.AddComponentImmediate(e, Components::PostProcessVolume{});
     Components::ExposureAdjustmentEffect adjust{};
     adjust.Compensation = -1.5f;
@@ -4087,7 +4286,7 @@ TEST(SceneIO, PostProcessVolumeLookIsSavedAndLoadedByName)
         ECS::World w1;
         const ECS::EntityHandle e = w1.CreateEntity();
         ASSERT_TRUE(e.IsValid());
-        w1.AddComponentImmediate(e, Components::SceneEntityTag{{'l', 'o', 'k', '\0'}});
+        w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("lok"));
         Components::PostProcessVolume volume{};
         volume.Look = look;
         w1.AddComponentImmediate(e, volume);
@@ -4110,6 +4309,31 @@ TEST(SceneIO, PostProcessVolumeLookIsSavedAndLoadedByName)
         ASSERT_NE(loaded, nullptr);
         EXPECT_EQ(loaded->Look, look) << name;
     }
+}
+
+// A volume requires a Transform. A scene saved with a volume on an entity with no Transform loads with the
+// identity Transform on that entity, and the next save writes it.
+TEST(SceneIO, AVolumeSavedWithoutATransformLoadsWithTheIdentityTransform)
+{
+    const auto path = MakeTempPath("volume_without_transform.scene");
+    ASSERT_TRUE(WriteFile(path,
+                          "[scene name=\"VolumeWithoutTransform\" version=1]\n\n"
+                          "[entity id=\"vol\"]\n"
+                          "PostProcessVolume.isGlobal = true\n"));
+    ECS::World world;
+    ASSERT_TRUE(Scene::ReadSceneInto(world, path, Scene::SceneReadOptions{}));
+    const ECS::EntityHandle volume = FindByTag(world, "vol");
+    ASSERT_NE(world.GetComponent<Components::PostProcessVolume>(volume), nullptr);
+    const auto* transform = world.GetComponent<Components::Transform>(volume);
+    ASSERT_NE(transform, nullptr);
+    const Components::Transform identity{};
+    EXPECT_EQ(std::memcmp(transform, &identity, sizeof(identity)), 0);
+
+    const auto resaved = MakeTempPath("volume_without_transform_resaved.scene");
+    ASSERT_TRUE(Scene::WriteSceneFile(world, resaved, Scene::SceneWriteOptions{}));
+    std::string saved;
+    ASSERT_TRUE(ReadFile(resaved, saved));
+    EXPECT_NE(saved.find("Transform.position"), std::string::npos) << saved;
 }
 
 // A look the engine does not have (Reinhard was an operator, never a look) keeps the default and
@@ -4331,7 +4555,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripVignetteEffect)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'v', 'i', 'g', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("vig"));
     w1.AddComponentImmediate(e, Components::PostProcessVolume{});
     Components::VignetteEffect vig{};
     vig.Intensity = 0.2f;
@@ -4392,7 +4616,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripShadowSettingsEffect)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'s', 'h', 'd', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("shd"));
     w1.AddComponentImmediate(e, Components::PostProcessVolume{});
     Components::ShadowSettingsEffect shadow{};
     shadow.Enabled = true;
@@ -4436,7 +4660,7 @@ TEST(SceneIO, Load_ShadowSettingsEffectModeDefaultsAndFutureFallback)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'s', 'h', 'm', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("shm"));
     w1.AddComponentImmediate(e, Components::PostProcessVolume{});
     Components::ShadowSettingsEffect shadow{};
     shadow.Mode = Components::DirectionalShadowMode::RayTraced;
@@ -4487,7 +4711,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripDebandEffect)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'d', 'e', 'b', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("deb"));
     w1.AddComponentImmediate(e, Components::PostProcessVolume{});
     Components::DebandEffect deband{};
     deband.Enabled = false;
@@ -4506,7 +4730,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripDebandEffect)
 }
 
 // A scene whose DebandEffect predates thresholdLsb (no such line) loads the
-// component with the reviewed 6-LSB default, and an out-of-range hand-edited
+// component with the 6-LSB default, and an out-of-range hand-edited
 // threshold clamps to the extraction/env range instead of poisoning the gate.
 TEST(SceneIO, Load_DebandEffectThresholdDefaultsAndClamps)
 {
@@ -4515,7 +4739,7 @@ TEST(SceneIO, Load_DebandEffectThresholdDefaultsAndClamps)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'d', 'b', 'd', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("dbd"));
     w1.AddComponentImmediate(e, Components::PostProcessVolume{});
     Components::DebandEffect deband{};
     deband.ThresholdLsb = 3.5f;
@@ -4565,7 +4789,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripBloomControls)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'b', 'l', 'm', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("blm"));
     w1.AddComponentImmediate(e, Components::PostProcessVolume{});
     Components::BloomEffect bloom{};
     bloom.ScatteringAmount = 0.35f;
@@ -4699,7 +4923,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripCubeLutEffect)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'l', 'u', 't', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("lut"));
     w1.AddComponentImmediate(e, Components::PostProcessVolume{});
     Components::CubeLutEffect lut{};
     lut.Enabled = true;
@@ -4731,7 +4955,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripAtmosphericCloudOpacity)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'c', 'l', 'o', 'u', 'd', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("cloud"));
 
     Components::AtmosphericCloudLayer cloud{};
     cloud.CloudColor[0] = 2.0f;
@@ -4759,7 +4983,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripVolumetricClouds)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'v', 'c', 'l', 'd', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("vcld"));
 
     Components::VolumetricClouds clouds{};
     clouds.Enabled = true;
@@ -4780,6 +5004,11 @@ TEST(SceneIO, SaveThenLoad_RoundTripVolumetricClouds)
     clouds.DetailNoiseWeights[2] = 0.75f;
     clouds.ForwardScattering = 0.5f;
     clouds.HistoryWeight = 0.9f;
+    clouds.MultipleScattering = 0.25f;
+    clouds.SkyLighting = 1.5f;
+    clouds.CastShadows = true;
+    clouds.ShadowStrength = 0.75f;
+    clouds.ShadowDistance = 2500.0f;
     w1.AddComponentImmediate(e, clouds);
     ASSERT_TRUE(Scene::WriteSceneFile(w1, scenePath, Scene::SceneWriteOptions{}));
 
@@ -4804,6 +5033,11 @@ TEST(SceneIO, SaveThenLoad_RoundTripVolumetricClouds)
     EXPECT_FLOAT_EQ(loaded->DetailNoiseWeights[2], 0.75f);
     EXPECT_FLOAT_EQ(loaded->ForwardScattering, 0.5f);
     EXPECT_FLOAT_EQ(loaded->HistoryWeight, 0.9f);
+    EXPECT_FLOAT_EQ(loaded->MultipleScattering, 0.25f);
+    EXPECT_FLOAT_EQ(loaded->SkyLighting, 1.5f);
+    EXPECT_TRUE(loaded->CastShadows);
+    EXPECT_FLOAT_EQ(loaded->ShadowStrength, 0.75f);
+    EXPECT_FLOAT_EQ(loaded->ShadowDistance, 2500.0f);
 }
 
 // Enabled=false is the state that gates the whole effect off, and it is the
@@ -4816,7 +5050,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripVolumetricCloudsDisabled)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'v', 'c', 'o', 'f', 'f', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("vcoff"));
 
     Components::VolumetricClouds clouds{};
     clouds.Enabled = false;
@@ -4927,6 +5161,55 @@ TEST(SceneIO, LoadCubeLutEffect_AuthoredRelativePath_ResolvesAgainstAssetRoot)
     ASSERT_TRUE(resolver.TryGetGuidAndType(lutAbs, minted, mintedType));
     EXPECT_EQ(c->LutAssetGuid.ToGuid(), minted);
 
+    std::filesystem::remove_all(root, ec);
+}
+
+// A scene in a folder of four Hebrew letters, with a CJK letter in its name, refers to a .cube beside it. No
+// single-byte Windows code page holds these letters together, so a conversion through the code page throws. This test
+// is red only on a machine whose code page is not UTF-8.
+TEST(SceneIO, ASceneInAFolderOutsideTheCodePageKeepsItsAssetReferenceThroughSaveAndLoad)
+{
+    const auto root = std::filesystem::temp_directory_path() / "ge_scene_outside_code_page";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const std::string folderUtf8 = "\xD7\x90\xD7\x91\xD7\x92\xD7\x93";
+    const auto folder = root / PathFromUtf8(folderUtf8);
+    std::filesystem::create_directories(folder, ec);
+    const auto lut = (folder / PathFromUtf8("\xE4\xB8\xAD.cube")).lexically_normal();
+    const auto scenePath = folder / PathFromUtf8("\xE4\xB8\xAD.scene");
+    const std::string lutText = folderUtf8 + "/\xE4\xB8\xAD.cube";
+    ASSERT_TRUE(WriteFile(lut, "TITLE \"t\"\nLUT_3D_SIZE 2\n"));
+    ASSERT_TRUE(WriteFile(scenePath, MakeAuthoredCubeLutScene(lutText.c_str())));
+
+    FakeAssetResolver resolver;
+    resolver.SetRoot(root);
+    resolver.SetMintRequiresFileOnDisk(true);
+    Scene::SceneReadOptions readOptions;
+    readOptions.AssetResolver = &resolver;
+    readOptions.AssetRootOverride = root;
+    Scene::SceneInstantiateOptions instantiateOptions;
+    instantiateOptions.ClearWorldFirst = true;
+    ECS::World world;
+    ASSERT_TRUE(Scene::ReadSceneInto(world, scenePath, readOptions, instantiateOptions));
+    GUID minted = GUID::Null();
+    AssetType mintedType = AssetType::Unknown;
+    ASSERT_TRUE(resolver.TryGetGuidAndType(lut, minted, mintedType)) << "the read did not resolve the .cube";
+
+    Scene::SceneWriteOptions writeOptions;
+    writeOptions.assetResolver = &resolver;
+    writeOptions.assetRootOverride = root;
+    ASSERT_TRUE(Scene::WriteSceneFile(world, scenePath, writeOptions));
+    std::string body;
+    ASSERT_TRUE(ReadFile(scenePath, body));
+    EXPECT_NE(body.find(lutText), std::string::npos) << body;
+
+    ECS::World reloaded;
+    ASSERT_TRUE(Scene::ReadSceneInto(reloaded, scenePath, readOptions, instantiateOptions));
+    const ECS::EntityHandle entity = FindByTag(reloaded, "lut");
+    ASSERT_TRUE(entity.IsValid());
+    const auto* effect = reloaded.GetComponent<Components::CubeLutEffect>(entity);
+    ASSERT_NE(effect, nullptr);
+    EXPECT_EQ(effect->LutAssetGuid.ToGuid(), minted);
     std::filesystem::remove_all(root, ec);
 }
 
@@ -5094,32 +5377,50 @@ TEST(SceneIO, LoadFromSecondaryMount_ResourcePathResolvesOnThatMount)
 
 namespace
 {
-// The prefab file that the fixtures below place: a root and nothing under it.
-const char* const kAfterClearPrefabFile = "after_clear_crate.prefab";
-const char* const kAfterClearPrefab = "[prefab version=1]\n[entity id=\"root\"]\n";
+const char* const kGoodOne = "[entity id=\"good_one\"]\nTransform.position = (1, 2, 3)\n";
 
-// A scene whose entity "bad_one" names "crate.no_such_child" as its parent, a member that the prefab
-// does not have. The read accepts the name, and the placement refuses it after World::Clear.
-// "good_one" comes first, so the abort strands it in the world.
-bool WriteSceneFailingAfterTheClear(const std::filesystem::path& scenePath)
+// Ends the memory of `World` for entities when a load applies a line with an embed. The load stops at the next entity.
+struct EndOfMemory final : Scene::ISceneEmbedMaterializer
 {
-    return WriteFile(scenePath.parent_path() / kAfterClearPrefabFile, kAfterClearPrefab) &&
-           WriteFile(scenePath, std::string("[scene name=\"PartialLoad\" version=1]\n"
-                                            "[resource id=\"bp\" path=\"") +
-                                    kAfterClearPrefabFile +
-                                    "\"]\n"
-                                    "\n"
-                                    "[entity id=\"good_one\"]\n"
-                                    "Transform.position = (1, 2, 3)\n"
-                                    "\n"
-                                    "[prefab id=\"crate\" source=\"bp\"]\n"
-                                    "\n"
-                                    "[entity id=\"bad_one\" parent=\"crate.no_such_child\"]\n");
+    explicit EndOfMemory(ECS::World& world) : World(world) {}
+
+    bool Materialize(const Scene::SceneReadContext&, const GUID& embedGuid, std::string_view, AssetType assetType,
+                     std::string_view, const std::unordered_map<std::string, std::string>&, AssetReference& outRef,
+                     std::string*) override
+    {
+        ECS::WorldTestAccess::SetEntityLimit(World, World.GetEntityCount());
+        outRef = AssetReference(embedGuid, assetType, "<test-embed>");
+        return true;
+    }
+
+    ECS::World& World;
+};
+
+constexpr std::string_view kSubsceneNotPlaced = "The subscene \"part\" is not placed: ";
+
+// Writes a scene with `entities`, an entity with an embed and a subscene. A load with EndOfMemory places the entities
+// and stops at the subscene.
+bool WriteSceneThatStopsAtItsSubscene(const std::filesystem::path& scene, const std::string& entities)
+{
+    const std::filesystem::path part = scene.parent_path() / "stops_part.scene";
+    return WriteFile(part, "[scene name=\"Part\" version=1]\n[entity id=\"crate\"]\n") &&
+           WriteFile(scene, "[scene name=\"Stops\" version=1]\n[resource id=\"part\" path=\"" + PathToUtf8(part) +
+                                "\"]\n[embed id=\"mat\" type=\"Material\"]\n" + entities +
+                                "[entity id=\"painted\"]\nMatUser.material = #mat\n"
+                                "[subscene id=\"part\" source=\"part\"]\nenabled = true\n");
 }
 
-// A prefab instance whose source file does not exist: the scene parses and validates cleanly (the
-// [resource] id it names IS declared, which is all ValidateDocument checks), and the read of its
-// sources fails before the world is touched.
+// The report row of the load of `scene`, a scene with one instance whose prefab does not load.
+Scene::SceneDegradation::Skip RowOfTheLostPrefab(ECS::World& world, const std::filesystem::path& scene,
+                                                 const Scene::SceneReadOptions& options)
+{
+    Scene::SceneInstantiateResult loaded = Scene::ReadSceneInto(world, scene, options);
+    EXPECT_TRUE(loaded) << loaded.Error->message;
+    EXPECT_EQ(loaded.Degradation.skips.size(), 1u);
+    return loaded.Degradation.skips.empty() ? Scene::SceneDegradation::Skip{} : loaded.Degradation.skips.front();
+}
+
+// A prefab instance whose source file does not exist.
 const char* const kSceneWithAMissingPrefab =
     "[scene name=\"PartialLoad\" version=1]\n"
     "[resource id=\"bp\" path=\"no_such_prefab.prefab\"]\n"
@@ -5130,71 +5431,46 @@ const char* const kSceneWithAMissingPrefab =
     "[prefab id=\"bad_one\" source=\"bp\"]\n";
 } // namespace
 
-// The failure that strands a half-loaded world says so. Nothing else in the API
-// can tell a caller whether the world it is holding survived: the return is a
-// bare false, and every phase before the clear fails the same way.
-TEST(SceneIO, ReplaceLoadFailingAfterClear_ReportsTheWorldWasCleared)
+// A load that runs out of memory after the clear leaves no part of either scene, and the error says that the world was
+// cleared. The report is empty: a row of it would be about an entity that is gone.
+TEST(SceneIO, ALoadThatStopsAfterTheClearLeavesAnEmptyWorldAndNoReport)
 {
-    const auto scenePath = MakeTempPath("partial_after_clear.scene");
-    ASSERT_TRUE(WriteSceneFailingAfterTheClear(scenePath));
-
-    // The outgoing scene, tagged so its survival is checkable by identity. A
-    // handle would not do: Clear restarts entity versions, so a stale handle can
-    // pass IsValid against an unrelated incoming entity.
+    const auto scenePath = MakeTempPath("stops_after_clear.scene");
+    ASSERT_TRUE(WriteSceneThatStopsAtItsSubscene(scenePath, "[entity id=\"fence\"]\n"
+                                                            "SplineFence.SpanGrade = Cantilevered\n"));
     ECS::World world;
-    const ECS::EntityHandle outgoing = world.CreateEntity();
-    world.AddComponentImmediate(outgoing, Components::SceneEntityTag{"outgoing_scene_entity"});
-    world.ProcessCommands();
-    ASSERT_TRUE(FindByTag(world, "outgoing_scene_entity").IsValid());
+    (void)world.CreateEntity();
+    EndOfMemory end(world);
 
-    const auto readResult = Scene::ReadSceneInto(world, scenePath, Scene::SceneReadOptions{});
-    ASSERT_FALSE(readResult);
-
-    const auto& err = *readResult.Error;
-    EXPECT_TRUE(err.worldCleared)
-        << "the clear ran before the instantiate failed, so the caller's scene is gone: " << err.message;
-    EXPECT_EQ(err.message, "Missing parent 'crate.no_such_child'");
-
-    // The damage the flag is claiming, asserted rather than assumed: the
-    // outgoing scene is gone, and what replaced it is a half-applied incoming
-    // one — the entity instantiated before the abort is complete.
-    EXPECT_FALSE(FindByTag(world, "outgoing_scene_entity").IsValid())
-        << "the previous scene must be gone — that is what makes this failure different";
-    const ECS::EntityHandle good = FindByTag(world, "good_one");
-    ASSERT_TRUE(good.IsValid());
-    EXPECT_NE(world.GetComponent<Components::Transform>(good), nullptr);
+    const auto stopped = Scene::ReadSceneInto(world, scenePath, {}, {.EmbedMaterializer = &end});
+    ASSERT_FALSE(stopped);
+    EXPECT_TRUE(stopped.Error->worldCleared);
+    EXPECT_TRUE(stopped.Error->message.starts_with(kSubsceneNotPlaced)) << stopped.Error->message;
+    EXPECT_EQ(world.GetEntityCount(), 0u);
+    EXPECT_TRUE(stopped.Degradation.skips.empty());
 }
 
-// A missing prefab is an error IN THE SCENE: the line the error names is a line of the scene file,
-// so the file must be the scene, not the prefab path that does not exist. The message carries
-// what the line alone cannot: which file is missing, the resource that names it, and what to do.
+// A missing prefab is an error in the scene: the row names the line of the instance in the scene file. The message has
+// what the line alone cannot say: which file is missing, the resource that names it, and what to do.
 TEST(SceneIO, MissingPrefabIsReportedAtTheSceneLineWithThePathAndTheFix)
 {
     const auto scenePath = MakeTempPath("missing_prefab.scene");
     ASSERT_TRUE(WriteFile(scenePath, kSceneWithAMissingPrefab));
 
-    // With no asset root the resource resolves next to the scene, so the scene's directory stands in
-    // for the project: the path the loader searched is spelled relative to it.
-    Scene::SceneReadOptions options{};
-    options.ProjectRoot = scenePath.parent_path();
+    // With no asset root the resource resolves beside the scene, so the folder of the scene stands in for the project.
     ECS::World world;
-    const auto readResult = Scene::ReadSceneInto(world, scenePath, options);
-    ASSERT_FALSE(readResult);
-
-    const auto& err = *readResult.Error;
-    EXPECT_EQ(err.file.lexically_normal(), scenePath.lexically_normal())
-        << "line " << err.line << " is a line of the scene, so the file is the scene: " << err.file;
-    EXPECT_EQ(err.line, 7) << "the [prefab] instance the load stopped on";
-    EXPECT_NE(err.message.find("Prefab file not found at no_such_prefab.prefab."), std::string::npos)
-        << "where the loader looked, relative to the project: " << err.message;
-    EXPECT_EQ(err.message.find(scenePath.parent_path().generic_string()), std::string::npos)
-        << "the absolute path belongs in the log, not the message: " << err.message;
-    EXPECT_NE(err.message.find("The prefab on line 7 uses resource \"bp\", which line 2 declares."),
-              std::string::npos)
-        << "both lines involved, the instance and the declaration: " << err.message;
-    EXPECT_NE(err.message.find("Restore the file, change line 2, or remove the prefab on line 7"),
-              std::string::npos)
-        << "the cause alone leaves the user to guess the fix: " << err.message;
+    const Scene::SceneDegradation::Skip row =
+        RowOfTheLostPrefab(world, scenePath, {.ProjectRoot = scenePath.parent_path()});
+    EXPECT_EQ(row.kind, Scene::SceneDegradation::SkipKind::LostFile);
+    EXPECT_EQ(row.entityId, "bad_one");
+    EXPECT_EQ(row.file.lexically_normal(), scenePath.lexically_normal());
+    EXPECT_EQ(row.line, 7);
+    EXPECT_TRUE(row.preserved);
+    EXPECT_EQ(row.message, "the instance has no parts, because its prefab did not load: " +
+                               PathToUtf8(scenePath.filename()) +
+                               ":7: Prefab file not found at no_such_prefab.prefab. The prefab on line 7 uses resource "
+                               "\"bp\", which line 2 declares. Restore the file, change line 2, or remove the prefab "
+                               "on line 7, then open the scene again.");
 }
 
 // Outside the project, or with no project named, a relative spelling would point nowhere: the
@@ -5205,60 +5481,147 @@ TEST(SceneIO, MissingPrefabOutsideTheProjectNamesTheAbsolutePath)
     ASSERT_TRUE(WriteFile(scenePath, kSceneWithAMissingPrefab));
 
     ECS::World world;
-    const auto readResult = Scene::ReadSceneInto(world, scenePath, Scene::SceneReadOptions{});
-    ASSERT_FALSE(readResult);
-
-    const auto& err = *readResult.Error;
+    const Scene::SceneDegradation::Skip row = RowOfTheLostPrefab(world, scenePath, {});
     const std::string searched = (scenePath.parent_path() / "no_such_prefab.prefab").lexically_normal().generic_string();
-    EXPECT_NE(err.message.find("Prefab file not found at " + searched + "."), std::string::npos)
-        << err.message;
+    EXPECT_NE(row.message.find("Prefab file not found at " + searched + "."), std::string::npos) << row.message;
 }
 
-// A missing prefab fails the read, so the world is not cleared and the outgoing scene stays.
-TEST(SceneIO, AMissingPrefabFailsBeforeTheClear)
+// A [prefab] section whose source is a scene file is a lost prefab too, and the row names the section's line.
+TEST(SceneIO, ASceneUsedAsAPrefabIsReportedAtTheSceneLine)
 {
-    const auto scenePath = MakeTempPath("missing_prefab_before_clear.scene");
-    ASSERT_TRUE(WriteFile(scenePath, kSceneWithAMissingPrefab));
-    ECS::World world;
-    const ECS::EntityHandle outgoing = world.CreateEntity();
-    world.AddComponentImmediate(outgoing, Components::SceneEntityTag{"outgoing_scene_entity"});
-    world.ProcessCommands();
-
-    const auto readResult = Scene::ReadSceneInto(world, scenePath, Scene::SceneReadOptions{});
-    ASSERT_FALSE(readResult);
-
-    EXPECT_FALSE(readResult.Error->worldCleared);
-    EXPECT_TRUE(FindByTag(world, "outgoing_scene_entity").IsValid());
-    EXPECT_FALSE(FindByTag(world, "good_one").IsValid());
-}
-
-// A [prefab] section whose source is a scene file fails the read, before the world is cleared, and
-// the error names the section's line.
-TEST(SceneIO, ASceneUsedAsAPrefabFailsBeforeTheClear)
-{
-    const auto scenePath = MakeTempPath("scene_as_prefab_before_clear.scene");
-    ASSERT_TRUE(WriteFile(scenePath.parent_path() / "before_clear_not_a_prefab.scene",
-                          "[scene name=\"NotAPrefab\" version=1]\n"));
-    ASSERT_TRUE(WriteFile(scenePath, "[scene name=\"PartialLoad\" version=1]\n"
-                                     "[resource id=\"bp\" path=\"before_clear_not_a_prefab.scene\"]\n"
-                                     "\n"
-                                     "[entity id=\"good_one\"]\n"
-                                     "\n"
+    const auto scenePath = MakeTempPath("scene_as_prefab.scene");
+    ASSERT_TRUE(WriteFile(scenePath.parent_path() / "not_a_prefab.scene", "[scene name=\"NotAPrefab\" version=1]\n"));
+    ASSERT_TRUE(WriteFile(scenePath, "[scene name=\"S\" version=1]\n"
+                                     "[resource id=\"bp\" path=\"not_a_prefab.scene\"]\n"
                                      "[prefab id=\"bad_one\" source=\"bp\"]\n"));
+
+    ECS::World world;
+    const Scene::SceneDegradation::Skip row = RowOfTheLostPrefab(world, scenePath, {});
+    EXPECT_EQ(row.file, scenePath);
+    EXPECT_EQ(row.line, 3);
+    EXPECT_NE(row.message.find("which is a scene, not a prefab"), std::string::npos) << row.message;
+}
+
+// BeforeClear runs once, while the world still holds the outgoing scene. An additive load does not run it.
+TEST(SceneIO, BeforeClearRunsOnceWithTheOutgoingSceneInTheWorld)
+{
+    const auto scenePath = MakeTempPath("before_clear_runs.scene");
+    ASSERT_TRUE(WriteFile(scenePath, std::string("[scene name=\"Next\" version=1]\n") + kGoodOne));
     ECS::World world;
     const ECS::EntityHandle outgoing = world.CreateEntity();
-    world.AddComponentImmediate(outgoing, Components::SceneEntityTag{"outgoing_scene_entity"});
-    world.ProcessCommands();
+    std::vector<std::size_t> entitiesAtRelease;
+    Scene::SceneInstantiateOptions options{
+        .BeforeClear = [&] { entitiesAtRelease.push_back(world.IsValid(outgoing) ? world.GetEntityCount() : 0u); }};
 
-    const auto readResult = Scene::ReadSceneInto(world, scenePath, Scene::SceneReadOptions{});
-    ASSERT_FALSE(readResult);
+    ASSERT_TRUE(Scene::ReadSceneInto(world, scenePath, Scene::SceneReadOptions{}, options));
+    EXPECT_EQ(entitiesAtRelease, std::vector<std::size_t>{1u});
 
-    EXPECT_FALSE(readResult.Error->worldCleared);
-    EXPECT_EQ(readResult.Error->file, scenePath);
-    EXPECT_EQ(readResult.Error->line, 6);
-    EXPECT_NE(readResult.Error->message.find("which is a scene, not a prefab"), std::string::npos)
-        << readResult.Error->message;
-    EXPECT_TRUE(FindByTag(world, "outgoing_scene_entity").IsValid());
+    options.ClearWorldFirst = false;
+    ASSERT_TRUE(Scene::ReadSceneInto(world, scenePath, Scene::SceneReadOptions{}, options));
+    EXPECT_EQ(entitiesAtRelease.size(), 1u);
+}
+
+namespace
+{
+// The names of the entities with a place in the Hierarchy, in the order of their places.
+std::vector<std::string> NamesByPlace(ECS::World& world)
+{
+    std::vector<std::pair<std::int32_t, std::string>> placed;
+    world.Query<ECS::Read<Components::HierarchyOrder>, ECS::Read<Components::Name>>().Each(
+        [&placed](ECS::EntityHandle, const Components::HierarchyOrder& order, const Components::Name& name)
+        { placed.emplace_back(order.order, std::string(name.View())); });
+    std::sort(placed.begin(), placed.end());
+    std::vector<std::string> names;
+    for (auto& [place, name] : placed)
+        names.push_back(std::move(name));
+    return names;
+}
+
+std::string NameOfTheCameraThatDraws(ECS::World& world)
+{
+    const auto camera = Engine::Renderer::FindActiveCamera(world);
+    const auto* const name = camera ? world.GetComponent<Components::Name>(camera->entity) : nullptr;
+    return name ? std::string(name->View()) : std::string();
+}
+
+void AddSceneText(ECS::World& world, const std::string& entities, bool clearWorldFirst)
+{
+    const auto scenePath = MakeTempPath(clearWorldFirst ? "places_first.scene" : "places_added.scene");
+    ASSERT_TRUE(WriteFile(scenePath, "[scene name=\"Places\" version=1]\n" + entities));
+    const auto read =
+        Scene::ReadSceneInto(world, scenePath, Scene::SceneReadOptions{}, {.ClearWorldFirst = clearWorldFirst});
+    ASSERT_TRUE(read) << read.Error->message;
+}
+} // namespace
+
+// A file that no editor saved holds no places. The load gives them, so an entity that the running game makes stands
+// after all of them. An entity that somebody writes into a saved file stands after the one before it there.
+TEST(SceneIO, ALoadGivesAPlaceToEachEntityThatHasNone)
+{
+    ECS::World world;
+    ASSERT_NO_FATAL_FAILURE(AddSceneText(world,
+                                         "[entity id=\"a\"]\nName.value = \"No place\"\n"
+                                         "[entity id=\"b\"]\nName.value = \"At 20\"\nHierarchyOrder.order = 20\n"
+                                         "[entity id=\"c\"]\nName.value = \"Also no place\"\n"
+                                         "[entity id=\"d\"]\nName.value = \"At 10\"\nHierarchyOrder.order = 10\n",
+                                         /*clearWorldFirst=*/true));
+    EXPECT_EQ(NamesByPlace(world), (std::vector<std::string>{"No place", "At 10", "At 20", "Also no place"}));
+}
+
+// The camera of a scene that is added has the place 0 in its file. It stands behind the cameras that the world holds,
+// with a place and without one, and the parts of an entity keep their places under it.
+TEST(SceneIO, TheRootsOfAnAddedSceneStandBehindTheOnesThatTheWorldHolds)
+{
+    const std::string added = "[entity id=\"cam\"]\nName.value = \"Added camera\"\nHierarchyOrder.order = 0\n"
+                              "Transform.position = (0, 0, 0)\nCamera.fovY = 60\n"
+                              "[entity id=\"part\" parent=\"cam\"]\nName.value = \"Part\"\n"
+                              "HierarchyOrder.order = 0\n";
+    for (const bool worldHoldsAPlace : {true, false})
+    {
+        SCOPED_TRACE(worldHoldsAPlace);
+        ECS::World world;
+        const auto addCamera = [&world](const char* name)
+        {
+            const ECS::EntityHandle entity = world.CreateEntity();
+            world.AddComponentImmediate(entity, Components::MakeName(name));
+            world.AddComponentImmediate(entity, Components::Camera{});
+            return entity;
+        };
+        const ECS::EntityHandle first = addCamera("First camera");
+        if (worldHoldsAPlace)
+            world.AddComponentImmediate(first, Components::HierarchyOrder{30});
+        addCamera("Later camera");
+        ASSERT_NO_FATAL_FAILURE(AddSceneText(world, added, /*clearWorldFirst=*/false));
+
+        EXPECT_EQ(NameOfTheCameraThatDraws(world), "First camera");
+        EXPECT_EQ(NamesByPlace(world), (std::vector<std::string>{"Part", "First camera", "Later camera", "Added camera"}));
+        world.DestroyEntityImmediate(first);
+        EXPECT_EQ(NameOfTheCameraThatDraws(world), "Later camera");
+    }
+}
+
+// The text of an id stays for the life of the process, so a game that adds a zone and takes it out again and again gets the
+// ids of the zone that is gone. Two zones at one time have different ids.
+TEST(SceneIO, AnAddedSceneTakesTheIdsOfOneThatIsGone)
+{
+    const auto scenePath = MakeTempPath("added_zone.scene");
+    ASSERT_TRUE(WriteFile(scenePath, "[scene name=\"Zone\" version=1]\n[entity id=\"well\"]\n"));
+    ECS::World world;
+    const auto add = [&world, &scenePath]
+    { return static_cast<bool>(Scene::ReadSceneInto(world, scenePath, {}, {.ClearWorldFirst = false})); };
+    ASSERT_TRUE(add());
+    ASSERT_TRUE(add());
+    const ECS::EntityHandle first = FindByTag(world, "import_1.well");
+    ASSERT_TRUE(first.IsValid());
+    EXPECT_TRUE(FindByTag(world, "import_2.well").IsValid());
+
+    world.DestroyEntityImmediate(first);
+    ASSERT_TRUE(add());
+    EXPECT_TRUE(FindByTag(world, "import_1.well").IsValid()) << "each load makes new ids";
+
+    ASSERT_TRUE(world.SetEntityEnabledImmediate(FindByTag(world, "import_1.well"), false));
+    ASSERT_TRUE(add());
+    EXPECT_TRUE(FindByTag(world, "import_3.well").IsValid()) << "a zone that is switched off keeps its ids";
 }
 
 // A prefab file read many times by one scene is read and parsed once: a change to the file after its
@@ -5374,11 +5737,67 @@ TEST(SceneIO, DuplicateEntityIdNamesBothLinesAndTheFix)
 
     const auto& err = *readResult.Error;
     EXPECT_EQ(err.line, 6);
-    EXPECT_NE(err.message.find("Duplicate entity id \"same\". Line 3 already uses this id."),
-              std::string::npos)
-        << err.message;
-    EXPECT_NE(err.message.find("Give one of the two entities a different id."), std::string::npos)
-        << err.message;
+    EXPECT_EQ(err.message, "Two objects have the id \"same\": an entity on line 3 and an entity on line 6. "
+                           "Change the id on line 6 to \"same_2\" in a text editor. "
+                           "A parent or a reference that uses the old id then means the object on line 3.");
+}
+
+// The objects of a subscene have ids that start with its id. With the id of another object, one id would name two.
+TEST(SceneIO, ASubsceneWithTheIdOfAnotherObjectIsRefused)
+{
+    const auto scenePath = MakeTempPath("subscene_id.scene");
+    struct Case
+    {
+        const char* Sections;
+        const char* OtherName;
+        int OtherLine;
+        int SubsceneLine;
+    };
+    const Case cases[] = {
+        {"[entity id=\"village\"]\n[subscene id=\"village\" source=\"v\"]\n", "an entity", 3, 4},
+        {"[subscene id=\"village\" source=\"v\"]\n[entity id=\"village\"]\n", "an entity", 4, 3},
+        {"[prefab id=\"village\" source=\"v\"]\n[subscene id=\"village\" source=\"v\"]\n", "a prefab instance", 3, 4},
+        {"[subscene id=\"village\" source=\"v\"]\n[subscene id=\"village\" source=\"v\"]\n", "a subscene", 3, 4},
+    };
+    for (const Case& given : cases)
+    {
+        SCOPED_TRACE(given.Sections);
+        ASSERT_TRUE(WriteFile(scenePath, "[scene name=\"Main\" version=1]\n[resource id=\"v\" path=\"v.scene\"]\n" +
+                                             std::string(given.Sections)));
+        ECS::World world;
+        const auto readResult = Scene::ReadSceneInto(world, scenePath, Scene::SceneReadOptions{});
+        ASSERT_FALSE(readResult);
+        EXPECT_EQ(readResult.Error->line, given.SubsceneLine);
+        EXPECT_EQ(readResult.Error->message,
+                  std::format("Two objects have the id \"village\": {0} on line {1} and a subscene on line {2}. Change "
+                              "the id on line {2} to \"village_2\" in a text editor. A parent or a reference that uses "
+                              "the old id then means the object on line {1}. In each field and each parent that names "
+                              "an object of the subscene on line {2}, change \"village.\" to \"village_2.\".",
+                              given.OtherName, given.OtherLine, given.SubsceneLine));
+    }
+}
+
+// A load that left such a section out would lose it at the next save.
+TEST(SceneIO, ASectionThatPlacesAFileNeedsAnIdAndASource)
+{
+    const auto scenePath = MakeTempPath("section_without_id.scene");
+    for (const std::string type : {"subscene", "prefab"})
+    {
+        for (const std::string attributes :
+             {"source=\"v\"", "id=\"\" source=\"v\"", "id=\"yard\"", "id=\"yard\" source=\"\""})
+        {
+            const std::string section = "[" + type + " " + attributes + "]\n";
+            SCOPED_TRACE(section);
+            ASSERT_TRUE(WriteFile(scenePath, "[scene name=\"Main\" version=1]\n"
+                                             "[resource id=\"v\" path=\"v.scene\"]\n" + section));
+            ECS::World world;
+            const auto readResult = Scene::ReadSceneInto(world, scenePath, Scene::SceneReadOptions{});
+            ASSERT_FALSE(readResult);
+            EXPECT_EQ(readResult.Error->line, 3);
+            EXPECT_EQ(readResult.Error->message, "Line 3: a [" + type + "] section needs id and source: [" + type +
+                                                     " id=\"...\" source=\"...\"]");
+        }
+    }
 }
 
 // Entities whose parents form a cycle are refused, and a chain of the same entities without the cycle loads.
@@ -5412,64 +5831,93 @@ TEST(SceneIO, AParentCycleIsRefused)
     EXPECT_TRUE(loaded) << loaded.Error->message;
 }
 
-// The mirror case, and the reason the flag cannot just be "mode == Replace":
-// a failure raised before the clear leaves the world untouched.
-//
-// The cleared failure that runs first is the arm, not the setup. The flag is
-// false by default and a pre-clear failure returns before anything assigns it,
-// so against a fresh error record this EXPECT_FALSE holds whether the flag is
-// computed or merely never written. Only a stale true carried in from the load
-// before it separates those, which is what makes the per-load reset a tested
-// contract rather than an implementation detail.
-TEST(SceneIO, ReplaceLoadFailingBeforeClear_LeavesTheWorldAndSaysSo)
+// A part of an instance is under the instance's root, so a parent chain that leaves an instance through one of its
+// parts and comes back to it is a cycle too. The read refuses it, before the clear.
+TEST(SceneIO, AParentCycleThroughAPartOfAnInstanceIsRefused)
 {
-    const auto clearedPath = MakeTempPath("arms_stale_cleared_flag.scene");
-    ASSERT_TRUE(WriteSceneFailingAfterTheClear(clearedPath));
-
-    const auto scenePath = MakeTempPath("fails_before_clear.scene");
-    // Duplicate entity ids fail ValidateDocument, which runs before World::Clear.
-    ASSERT_TRUE(WriteFile(scenePath,
-                          "[scene name=\"Dupes\" version=1]\n"
-                          "\n"
-                          "[entity id=\"same\"]\n"
-                          "Transform.position = (0, 0, 0)\n"
-                          "\n"
-                          "[entity id=\"same\"]\n"
-                          "Transform.position = (1, 1, 1)\n"));
-
+    const auto prefabPath = MakeTempPath("cycle_lamp.prefab");
+    ASSERT_TRUE(WriteFile(prefabPath, "[prefab version=1]\n[entity id=\"root\"]\n[entity id=\"bulb\" parent=\"root\"]\n"));
+    const auto cyclePath = MakeTempPath("parent_cycle_through_a_part.scene");
+    ASSERT_TRUE(WriteFile(cyclePath, "[scene name=\"Cycle\" version=1]\n"
+                                     "[resource id=\"lamp\" path=\"cycle_lamp.prefab\"]\n"
+                                     "[prefab id=\"lamp\" source=\"lamp\" parent=\"moth\"]\n"
+                                     "[entity id=\"moth\" parent=\"lamp.bulb\"]\n"));
     ECS::World world;
-    world.CreateEntity();
-    world.ProcessCommands();
-
-    const auto readResult = Scene::ReadSceneInto(world, clearedPath, Scene::SceneReadOptions{});
-    ASSERT_FALSE(readResult);
-    ASSERT_TRUE(readResult.Error->worldCleared);
-
-    const std::size_t before = world.GetEntityCount();
-
-    const auto readResult2 = Scene::ReadSceneInto(world, scenePath, Scene::SceneReadOptions{});
-    ASSERT_FALSE(readResult2);
-
-    const auto& err = *readResult2.Error;
-    EXPECT_FALSE(err.worldCleared)
-        << "this load never reached the clear, so the previous load's true must not survive into it: "
-        << err.message;
-    EXPECT_EQ(world.GetEntityCount(), before) << "a pre-clear failure must not touch the world";
+    const auto refused = Scene::ReadSceneInto(world, cyclePath, Scene::SceneReadOptions{});
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.Error->message, "Cycle detected in parent chain");
+    EXPECT_FALSE(refused.Error->worldCleared);
 }
 
-// An additive load never clears, whatever it does to its own entities.
-TEST(SceneIO, AdditiveLoadFailing_NeverReportsTheWorldWasCleared)
+// A failure before the clear leaves the world as it was.
+TEST(SceneIO, ReplaceLoadFailingBeforeClear_LeavesTheWorldAndSaysSo)
+{
+    const auto scenePath = MakeTempPath("fails_before_clear.scene");
+    // Duplicate entity ids fail ValidateDocument, which runs before World::Clear.
+    ASSERT_TRUE(WriteFile(scenePath, "[scene name=\"Dupes\" version=1]\n[entity id=\"same\"]\n[entity id=\"same\"]\n"));
+    ECS::World world;
+    const ECS::EntityHandle outgoing = world.CreateEntity();
+
+    const auto refused = Scene::ReadSceneInto(world, scenePath, Scene::SceneReadOptions{});
+    ASSERT_FALSE(refused);
+    EXPECT_FALSE(refused.Error->worldCleared);
+    EXPECT_EQ(world.GetEntityCount(), 1u);
+    EXPECT_TRUE(world.IsValid(outgoing));
+}
+
+// An additive load never clears, and a failed one leaves none of its entities: the scene stops at its subscene, and so
+// does a scene that places it as a subscene.
+TEST(SceneIO, AdditiveLoadFailing_LeavesTheWorldAsItWas)
 {
     const auto scenePath = MakeTempPath("partial_additive.scene");
-    ASSERT_TRUE(WriteSceneFailingAfterTheClear(scenePath));
+    ASSERT_TRUE(WriteSceneThatStopsAtItsSubscene(scenePath, kGoodOne));
+    const auto outerPath = scenePath.parent_path() / "partial_additive_outer.scene";
+    ASSERT_TRUE(WriteFile(outerPath, "[scene name=\"Outer\" version=1]\n[resource id=\"part\" path=\"" +
+                                         PathToUtf8(scenePath) +
+                                         "\"]\n[entity id=\"outer_one\"]\n[subscene id=\"yard\" source=\"part\"]\n"));
 
-    ECS::World world;
-    world.CreateEntity();
-    world.ProcessCommands();
+    for (const std::filesystem::path& path : {scenePath, outerPath})
+    {
+        SCOPED_TRACE(PathToUtf8(path));
+        ECS::World world;
+        const ECS::EntityHandle open = world.CreateEntity();
+        EndOfMemory end(world);
+        const auto stopped =
+            Scene::ReadSceneInto(world, path, {}, {.ClearWorldFirst = false, .EmbedMaterializer = &end});
+        ASSERT_FALSE(stopped);
+        EXPECT_TRUE(stopped.Error->message.starts_with(kSubsceneNotPlaced)) << stopped.Error->message;
+        EXPECT_FALSE(stopped.Error->worldCleared);
+        EXPECT_EQ(world.GetEntityCount(), 1u);
+        EXPECT_TRUE(world.IsValid(open));
+    }
+}
 
-    const auto readResult = Scene::ReadSceneInto(world, scenePath, Scene::SceneReadOptions{}, Scene::SceneInstantiateOptions{.ClearWorldFirst = false});
-    ASSERT_FALSE(readResult);
-    EXPECT_FALSE(readResult.Error->worldCleared);
+// The clean-up of a failed additive load names what the load created: an entity that other code made meanwhile stays.
+TEST(SceneIO, AdditiveLoadFailing_KeepsAnEntityThatOtherCodeMadeDuringTheLoad)
+{
+    const auto scenePath = MakeTempPath("partial_additive_embed.scene");
+    ASSERT_TRUE(WriteSceneThatStopsAtItsSubscene(scenePath, ""));
+
+    struct EntityMaker final : Scene::ISceneEmbedMaterializer
+    {
+        ECS::World World;
+        ECS::EntityHandle Made;
+        EndOfMemory End{World};
+
+        bool Materialize(const Scene::SceneReadContext& context, const GUID& embedGuid, std::string_view embedId,
+                         AssetType assetType, std::string_view typeName,
+                         const std::unordered_map<std::string, std::string>& properties, AssetReference& outRef,
+                         std::string* outError) override
+        {
+            Made = World.CreateEntity();
+            return End.Materialize(context, embedGuid, embedId, assetType, typeName, properties, outRef, outError);
+        }
+    } maker;
+
+    ASSERT_FALSE(Scene::ReadSceneInto(maker.World, scenePath, {},
+                                      {.ClearWorldFirst = false, .EmbedMaterializer = &maker}));
+    EXPECT_TRUE(maker.World.IsValid(maker.Made));
+    EXPECT_EQ(maker.World.GetEntityCount(), 1u);
 }
 
 // ---------------------------------------------------------------------------
@@ -5727,6 +6175,369 @@ TEST(SceneIO, WritingThePreservedFieldSupersedesTheAuthoredText)
     EXPECT_NE(saved.find("SplineFence.SpanGrade = Stepped"), std::string::npos)
         << "the written value itself must reach the file:\n"
         << saved;
+}
+
+namespace
+{
+// Transform.rotation takes four numbers, so the load refuses this line and a save keeps it as written. Transform has
+// no reflected field of this name: the save compares the text of the field.
+const char* const kSceneWithARotationOfThreeNumbers = "[scene name=\"Yard\" version=1]\n"
+                                                      "\n"
+                                                      "[entity id=\"crate\"]\n"
+                                                      "Transform.position = (1, 2, 3)\n"
+                                                      "Transform.rotation = (0, 90, 0)\n";
+
+// Loads kSceneWithARotationOfThreeNumbers from the file `file` into `world` and returns the crate.
+ECS::EntityHandle LoadCrateWithAKeptRotation(ECS::World& world, const char* file)
+{
+    const auto scenePath = MakeTempPath(file);
+    EXPECT_TRUE(WriteFile(scenePath, kSceneWithARotationOfThreeNumbers));
+    const Scene::SceneInstantiateResult loaded = Scene::ReadSceneInto(world, scenePath, Scene::SceneReadOptions{});
+    EXPECT_TRUE(loaded);
+    EXPECT_EQ(loaded.Degradation.skips.size(), 1u);
+    if (loaded.Degradation.skips.size() == 1u)
+    {
+        EXPECT_EQ(loaded.Degradation.skips[0].field, "rotation");
+        EXPECT_TRUE(loaded.Degradation.skips[0].preserved) << "precondition: the save keeps the line";
+    }
+    return FindByTag(world, "crate");
+}
+} // namespace
+
+// A person turns an object whose rotation line could not be read, and saves. The file holds the new rotation, not the
+// old line, also when this save is the first one after the load.
+TEST(SceneIO, AnEditBeforeTheFirstSaveReplacesTheKeptLineOfAFieldWithoutReflectedBytes)
+{
+    ECS::World world;
+    const ECS::EntityHandle crate = LoadCrateWithAKeptRotation(world, "kept_rotation_edited.scene");
+    auto* transform = world.GetComponentForWrite<Components::Transform>(crate);
+    ASSERT_NE(transform, nullptr);
+    *transform = Components::Transform::FromTRS(transform->Position, Mathematics::Quaternion{0.6f, 0.0f, 0.8f, 0.0f},
+                                                Mathematics::Vector3{1.0f, 1.0f, 1.0f});
+
+    const auto savedPath = MakeTempPath("kept_rotation_edited_saved.scene");
+    ASSERT_TRUE(Scene::WriteSceneFile(world, savedPath));
+
+    std::string saved;
+    ASSERT_TRUE(ReadFile(savedPath, saved));
+    EXPECT_EQ(saved.find("(0, 90, 0)"), std::string::npos) << saved;
+    ECS::World reopened;
+    const Scene::SceneInstantiateResult again = Scene::ReadSceneInto(reopened, savedPath, Scene::SceneReadOptions{});
+    ASSERT_TRUE(again);
+    EXPECT_FALSE(again.Degradation.IsDegraded());
+    const auto* turned = reopened.GetComponent<Components::Transform>(FindByTag(reopened, "crate"));
+    ASSERT_NE(turned, nullptr);
+    EXPECT_NEAR(turned->GetRotation().GetGLM().y, 0.8f, 1e-5f) << saved;
+}
+
+// The other half of the rule: an edit of another field of the component keeps the line, in each save.
+TEST(SceneIO, AnEditOfAnotherFieldLeavesTheKeptLineOfAFieldWithoutReflectedBytes)
+{
+    ECS::World world;
+    const ECS::EntityHandle crate = LoadCrateWithAKeptRotation(world, "kept_rotation_moved.scene");
+    auto* transform = world.GetComponentForWrite<Components::Transform>(crate);
+    ASSERT_NE(transform, nullptr);
+    transform->Position = Mathematics::WorldPosition{4.0, 5.0, 6.0};
+
+    for (const char* file : {"kept_rotation_moved_saved.scene", "kept_rotation_moved_saved_again.scene"})
+    {
+        const auto savedPath = MakeTempPath(file);
+        ASSERT_TRUE(Scene::WriteSceneFile(world, savedPath));
+        std::string saved;
+        ASSERT_TRUE(ReadFile(savedPath, saved));
+        EXPECT_NE(saved.find("Transform.position = (4, 5, 6)\n"), std::string::npos) << saved;
+        EXPECT_NE(saved.find("Transform.rotation = (0, 90, 0)\n"), std::string::npos) << saved;
+    }
+}
+
+// The scale of a Transform is computed from its basis, so a turn can move its last digit: after a turn by 120 degrees
+// about y, a scale of 1 reads 0.99999994. That is no edit of the scale, so a save keeps the refused scale line. A small
+// edit of the scale takes its place.
+TEST(SceneIO, ATurnThatRoundsTheScaleLeavesTheKeptScaleLine)
+{
+    const auto scenePath = MakeTempPath("kept_scale_turned.scene");
+    ASSERT_TRUE(WriteFile(scenePath, "[scene name=\"Yard\" version=1]\n\n[entity id=\"crate\"]\n"
+                                     "Transform.scale = (2, oops, 2)\n"));
+    ECS::World world;
+    const Scene::SceneInstantiateResult loaded = Scene::ReadSceneInto(world, scenePath, Scene::SceneReadOptions{});
+    ASSERT_TRUE(loaded);
+    ASSERT_EQ(loaded.Degradation.skips.size(), 1u);
+    ASSERT_TRUE(loaded.Degradation.skips[0].preserved) << "precondition: the save keeps the line";
+    auto* transform = world.GetComponentForWrite<Components::Transform>(FindByTag(world, "crate"));
+    ASSERT_NE(transform, nullptr);
+    const Mathematics::Quaternion turn =
+        Mathematics::Quaternion::FromAxisAngle({0.0f, 1.0f, 0.0f}, Mathematics::ToRadians(120.0f));
+
+    *transform = Components::Transform::FromTRS(transform->Position, turn, transform->GetScale());
+    ASSERT_NE(transform->GetScale().x, 1.0f) << "precondition: the turn rounds the scale";
+    const std::string turned = SavedSceneText(world, "kept_scale_turned_saved.scene");
+    EXPECT_NE(turned.find("Transform.scale = (2, oops, 2)\n"), std::string::npos) << turned;
+
+    // The first save gave the object a place in the hierarchy, so its components moved.
+    transform = world.GetComponentForWrite<Components::Transform>(FindByTag(world, "crate"));
+    ASSERT_NE(transform, nullptr);
+    *transform = Components::Transform::FromTRS(transform->Position, turn, {1.0f, 1.0001f, 1.0f});
+    const std::string scaled = SavedSceneText(world, "kept_scale_edited_saved.scene");
+    EXPECT_EQ(scaled.find("oops"), std::string::npos) << scaled;
+}
+
+// A scale that mirrors two axes is a half turn, so the scale line behind the refused rotation line changes the
+// rotation. Nobody changed the field after the load, so a save keeps the refused line.
+TEST(SceneIO, AKeptLineStaysWhenALaterLineOfItsBlockChangesTheField)
+{
+    const auto scenePath = MakeTempPath("kept_rotation_before_scale.scene");
+    ASSERT_TRUE(WriteFile(scenePath, "[scene name=\"Yard\" version=1]\n\n[entity id=\"crate\"]\n"
+                                     "Transform.rotation = (0, 90, 0)\n"
+                                     "Transform.scale = (-1, 1, -1)\n"));
+    ECS::World world;
+    ASSERT_TRUE(Scene::ReadSceneInto(world, scenePath, Scene::SceneReadOptions{}));
+    const auto* transform = world.GetComponent<Components::Transform>(FindByTag(world, "crate"));
+    ASSERT_NE(transform, nullptr);
+    ASSERT_NEAR(transform->GetRotation().GetGLM().y, 1.0f, 1e-5f) << "precondition: the scale line turns the crate";
+
+    const std::string saved = SavedSceneText(world, "kept_rotation_before_scale_saved.scene");
+    EXPECT_NE(saved.find("Transform.rotation = (0, 90, 0)\n"), std::string::npos) << saved;
+}
+
+namespace
+{
+// Writes the entity and the order of a KeptReferenceProbe. A program that a module brings can change how a schema
+// writes the same bytes: WritesNoEntity is that change.
+class KeptReferenceProbeSchema final : public Scene::ISceneComponentSchema
+{
+  public:
+    static inline bool WritesNoEntity = false;
+
+    std::string_view GetComponentName() const override { return "KeptReferenceProbe"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<KeptReferenceProbe>();
+    }
+
+    // The line names an entity.
+    bool LinesFollowComponentBytes() const override { return false; }
+
+    void Serialize(const ECS::World& world, ECS::EntityHandle entity, const Scene::SceneWriteContext& ctx,
+                   std::vector<std::string>& outLines) const override
+    {
+        const auto* probe = world.GetComponent<KeptReferenceProbe>(entity);
+        if (!probe)
+            return;
+        const std::string target = Scene::FormatEntityReferenceForSave(ctx, probe->Target);
+        outLines.push_back("KeptReferenceProbe.target = " +
+                           (WritesNoEntity ? "none" : target.empty() ? Scene::FormatQuoted({}) : target));
+        outLines.push_back("KeptReferenceProbe.order = " + std::to_string(probe->Order));
+    }
+
+    bool ApplyProperty(ECS::World& world, ECS::EntityHandle entity, const Scene::SceneReadContext& ctx,
+                       std::string_view property, std::string_view value, std::string* outError) const override
+    {
+        KeptReferenceProbe probe;
+        Scene::CopyStoredComponent(probe, world.GetComponent<KeptReferenceProbe>(entity));
+        if (property != "target" && property != "order")
+            return Scene::ReportUnknownField(ctx, GetComponentName(), property, outError);
+        if (property == "target" ? !Scene::TryResolveEntityReference(ctx, value, probe.Target)
+                                 : !Scene::ParseInteger(value, probe.Order, outError))
+            return false;
+        world.AddComponentImmediate(entity, probe);
+        return true;
+    }
+};
+
+// Joins the probe to the registries that a load reads. The registries are process-wide.
+bool JoinKeptReferenceProbe()
+{
+    ECS::ComponentFieldRegistry::Register(ECS::GetComponentTypeId<KeptReferenceProbe>(),
+                                          ECS::Reflection<KeptReferenceProbe>::Fields,
+                                          ECS::ComponentTypeName<KeptReferenceProbe>());
+    ECS::ComponentRegistry::RegisterComponent<KeptReferenceProbe>(
+        std::string(ECS::ComponentTypeName<KeptReferenceProbe>()));
+    Scene::SceneSchemaRegistry::Register(std::make_unique<KeptReferenceProbeSchema>());
+    return true;
+}
+
+bool EnsureKeptReferenceProbeJoined()
+{
+    static const bool joined = JoinKeptReferenceProbe();
+    return joined;
+}
+
+// Loads a scene from the file `file` whose lever names an entity that the scene does not have, and returns the lever.
+ECS::EntityHandle LoadLeverWithAKeptReference(ECS::World& world, const char* file)
+{
+    EXPECT_TRUE(EnsureKeptReferenceProbeJoined());
+    const auto scenePath = MakeTempPath(file);
+    EXPECT_TRUE(WriteFile(scenePath, "[scene name=\"Gate\" version=1]\n"
+                                     "\n"
+                                     "[entity id=\"door\"]\n"
+                                     "[entity id=\"lever\"]\n"
+                                     "KeptReferenceProbe.target = \"gone\"\n"
+                                     "KeptReferenceProbe.order = 5\n"));
+    const Scene::SceneInstantiateResult loaded = Scene::ReadSceneInto(world, scenePath, Scene::SceneReadOptions{});
+    EXPECT_TRUE(loaded);
+    EXPECT_EQ(loaded.Degradation.skips.size(), 1u);
+    if (loaded.Degradation.skips.size() == 1u)
+        EXPECT_TRUE(loaded.Degradation.skips[0].preserved) << "precondition: the save keeps the line";
+    return FindByTag(world, "lever");
+}
+} // namespace
+
+// A reference to an entity that the scene does not have is a kept line too. The entity that a person sets in its
+// place is saved, also by the first save after the load.
+TEST(SceneIO, AReferenceSetBeforeTheFirstSaveReplacesTheKeptLine)
+{
+    ECS::World world;
+    const ECS::EntityHandle lever = LoadLeverWithAKeptReference(world, "kept_reference_set.scene");
+    auto* probe = world.GetComponentForWrite<KeptReferenceProbe>(lever);
+    ASSERT_NE(probe, nullptr);
+    probe->Target = FindByTag(world, "door");
+
+    const std::string saved = SavedSceneText(world, "kept_reference_set_saved.scene");
+
+    EXPECT_NE(saved.find("KeptReferenceProbe.target = \"door\"\n"), std::string::npos) << saved;
+    EXPECT_EQ(saved.find("\"gone\""), std::string::npos) << saved;
+}
+
+// The component is as the load left it, and only the text of its field is different: the save keeps the line.
+TEST(SceneIO, AKeptLineStaysWhenTheSchemaWritesTheSameComponentInAnotherWay)
+{
+    ECS::World world;
+    LoadLeverWithAKeptReference(world, "kept_reference_other_text.scene");
+    KeptReferenceProbeSchema::WritesNoEntity = true;
+    const std::string saved = SavedSceneText(world, "kept_reference_other_text_saved.scene");
+    KeptReferenceProbeSchema::WritesNoEntity = false;
+
+    EXPECT_NE(saved.find("KeptReferenceProbe.target = \"gone\"\n"), std::string::npos) << saved;
+}
+
+// A line waited for its field, and the field that a module brought did not take it. The line stays until a write.
+TEST(SceneIO, ALineThatItsNewFieldDoesNotTakeIsKeptUntilAWrite)
+{
+    ASSERT_TRUE(EnsureKeptReferenceProbeJoined());
+    ECS::World world;
+    const ECS::EntityHandle door = world.CreateEntity();
+    world.AddComponentImmediate(door, Components::MakeName("door"));
+    const ECS::EntityHandle lever = world.CreateEntity();
+    world.AddComponentImmediate(lever, KeptReferenceProbe{});
+    ECS::PreservedField line;
+    line.Component = "KeptReferenceProbe";
+    line.Field = "target";
+    line.RawText = "\"gone\"";
+    line.TypeId = ECS::GetComponentTypeId<KeptReferenceProbe>();
+    line.AwaitsField = true;
+    Scene::KeepUnappliedLine(world, lever, line);
+    const std::string kept = SavedSceneText(world, "kept_after_its_field_came.scene");
+    EXPECT_NE(kept.find("KeptReferenceProbe.target = \"gone\"\n"), std::string::npos) << kept;
+
+    world.GetComponentForWrite<KeptReferenceProbe>(lever)->Target = door;
+    const std::string written = SavedSceneText(world, "kept_after_its_field_came_written.scene");
+    EXPECT_EQ(written.find("\"gone\""), std::string::npos) << written;
+}
+
+// No line in front of the refused lines adds their component, and in most cases no other line does. The component has
+// its defaults, the load report says that a save keeps each line, and the save does.
+TEST(SceneIO, RefusedLinesAreKeptWhenNoLineInFrontOfThemAddsTheirComponent)
+{
+    const std::vector<std::string> cases[] = {
+        {"Light.type = Bogus"},
+        {"Light.type = Bogus", "Light.intensity = bright"},
+        {"Transform.rotation = (0, 90, 0)"},
+        {"Transform.rotation = (0, 90, 0)", "Transform.scale = (1, oops, 1)"},
+        {"SplineFence.SpanGrade = Cantilevered"},
+        {"BoxColliderShape.halfExtents = (1, oops, 1)"},
+    };
+    for (const std::vector<std::string>& refused : cases)
+    {
+        SCOPED_TRACE(refused.front());
+        for (const char* goodLine : {"", "Transform.position = (1, 2, 3)\n"})
+        {
+            std::string text = "[scene name=\"Refused\" version=1]\n\n[entity id=\"lamp\"]\n";
+            for (const std::string& line : refused)
+                text += line + "\n";
+            const auto scenePath = MakeTempPath("refused_lines_alone.scene");
+            ASSERT_TRUE(WriteFile(scenePath, text + goodLine));
+            ECS::World world;
+            const Scene::SceneInstantiateResult loaded =
+                Scene::ReadSceneInto(world, scenePath, Scene::SceneReadOptions{});
+            ASSERT_TRUE(loaded);
+            EXPECT_EQ(loaded.Degradation.DroppedCount(), 0u);
+            EXPECT_EQ(Scene::OutstandingSkipCount(world, loaded.Degradation), refused.size());
+
+            const std::string saved = SavedSceneText(world, "refused_lines_alone_saved.scene");
+            for (const std::string& line : refused)
+                EXPECT_NE(saved.find(line + "\n"), std::string::npos) << saved;
+            EXPECT_NE(saved.find(goodLine), std::string::npos) << saved;
+        }
+    }
+}
+
+// The other line of the block names no field, so only the switch line tells about the component. The component is there
+// with its switch off, and a save writes the switch line.
+TEST(SceneIO, AComponentWithASwitchLineAndAMisspelledLineStaysOff)
+{
+    const auto scenePath = MakeTempPath("switch_beside_misspelled.scene");
+    ASSERT_TRUE(WriteFile(scenePath, "[scene name=\"Off\" version=1]\n\n[entity id=\"lamp\"]\n"
+                                     "Light.enabled = false\nLight.brightness = 2\n"));
+    ECS::World world;
+    ASSERT_TRUE(Scene::ReadSceneInto(world, scenePath, Scene::SceneReadOptions{}));
+    EXPECT_TRUE(world.HasComponent<Components::Light>(FindByTag(world, "lamp")));
+
+    const std::string saved = SavedSceneText(world, "switch_beside_misspelled_saved.scene");
+    EXPECT_NE(saved.find("Light.enabled = false\n"), std::string::npos) << saved;
+}
+
+// A save cannot keep these lines: the component writes no line for the field, or has no field of that name. The load
+// adds no component for them, and none that such a component requires. A `Disabled` with a refused line would switch
+// the object off, whatever the line says. The lines count as lost while the entity lives, so the save asks first.
+TEST(SceneIO, LinesThatASaveCannotKeepAddNoComponent)
+{
+    const std::vector<std::string> cases[] = {
+        {"Disabled.present = flase"},
+        {"Disabled.presnt = false"},
+        {"SkyEnvironment.AerosolOpticalDepth = thick"},
+        {"SkyEnvironment.AerosolOpticalDepth = thick", "SkyEnvironment.haze = 1"},
+        {"Spline.closed = @@"},
+    };
+    for (const std::vector<std::string>& refused : cases)
+    {
+        SCOPED_TRACE(refused.front());
+        std::string text = "[scene name=\"Lost\" version=1]\n\n[entity id=\"lamp\"]\nName.value = \"lamp\"\n";
+        for (const std::string& line : refused)
+            text += line + "\n";
+        const auto scenePath = MakeTempPath("lines_not_kept.scene");
+        ASSERT_TRUE(WriteFile(scenePath, text));
+        ECS::World world;
+        const Scene::SceneInstantiateResult loaded = Scene::ReadSceneInto(world, scenePath, Scene::SceneReadOptions{});
+        ASSERT_TRUE(loaded);
+        EXPECT_EQ(loaded.Degradation.DroppedCount(), refused.size());
+        EXPECT_EQ(Scene::OutstandingSkipCount(world, loaded.Degradation), refused.size());
+
+        const std::string saved = SavedSceneText(world, "lines_not_kept_saved.scene");
+        const std::string nameOnly = "[entity id=\"lamp\"]\nName.value = \"lamp\"\n";
+        const size_t object = saved.find(nameOnly);
+        ASSERT_NE(object, std::string::npos) << saved;
+        EXPECT_EQ(saved.find_first_not_of('\n', object + nameOnly.size()), std::string::npos) << saved;
+    }
+}
+
+// The schema cannot add its component, so the entity does not have it and a save loses the line. The line counts until
+// the entity goes, so the save asks first.
+TEST(SceneIO, ALineOfAComponentThatTheLoadCouldNotAddCountsAsLost)
+{
+    EnsureSwitchLineProbesJoined();
+    const auto scenePath = MakeTempPath("component_not_added.scene");
+    ASSERT_TRUE(WriteFile(scenePath, "[scene name=\"NotAdded\" version=1]\n\n[entity id=\"lamp\"]\n"
+                                     "SwitchLineProbeTail.value = 7\n"));
+    ECS::World world;
+    const Scene::SceneInstantiateResult loaded = Scene::ReadSceneInto(world, scenePath, Scene::SceneReadOptions{});
+    ASSERT_TRUE(loaded);
+    const ECS::EntityHandle lamp = FindByTag(world, "lamp");
+    ASSERT_FALSE(world.HasComponent<SwitchLineProbeTail>(lamp)) << "precondition: the load adds no component";
+    EXPECT_EQ(loaded.Degradation.DroppedCount(), 1u);
+    EXPECT_EQ(Scene::OutstandingSkipCount(world, loaded.Degradation), 1u);
+
+    world.DestroyEntityImmediate(lamp);
+    EXPECT_EQ(Scene::OutstandingSkipCount(world, loaded.Degradation), 0u);
 }
 
 // The accepted residual, pinned so it is a decision rather than a surprise. A raw write that sets
@@ -6078,56 +6889,6 @@ TEST(SceneIO, RemovingAndReAddingTheComponentDropsThePreservedText)
         << saved;
 }
 
-// A load can degrade AND then fail after World::Clear. The world it leaves behind holds the
-// half-applied incoming scene — including the field overrides applied before the abort — and a save
-// of that world re-emits their authored text. Returning false without the census would hand the
-// caller preserved content it was never told about, so the degraded-save guard never arms for a
-// scene that is carrying exactly the data the guard exists to protect.
-TEST(SceneIO, DegradedLoadThatThenFailsAfterClearStillReportsItsCensus)
-{
-    const auto scenePath = MakeTempPath("degrade_then_fail.scene");
-    ASSERT_TRUE(WriteFile(scenePath.parent_path() / kAfterClearPrefabFile, kAfterClearPrefab));
-    ASSERT_TRUE(WriteFile(scenePath,
-                          "[scene name=\"DegradeThenFail\" version=1]\n"
-                          "[resource id=\"bp\" path=\"after_clear_crate.prefab\"]\n"
-                          "\n"
-                          "[entity id=\"fence\"]\n"
-                          "SplineFence.SpanGrade = Cantilevered\n"
-                          "SplineFence.Seed = 4242\n"
-                          "\n"
-                          "[prefab id=\"crate\" source=\"bp\"]\n"
-                          "\n"
-                          "[entity id=\"bad_one\" parent=\"crate.no_such_child\"]\n"));
-
-    ECS::World world;
-    Scene::SceneReadOptions opts{};
-
-    const Scene::SceneInstantiateResult readResult = Scene::ReadSceneInto(world, scenePath, opts);
-    const Scene::SceneDegradation& degradation = readResult.Degradation;
-    ASSERT_FALSE(readResult);
-    ASSERT_TRUE(readResult.Error->worldCleared)
-        << "this test is only meaningful if the failure lands after the clear";
-
-    ASSERT_EQ(degradation.skips.size(), 1u)
-        << "the census gathered before the abort must still reach the caller";
-    EXPECT_EQ(degradation.skips[0].component, "SplineFence");
-    EXPECT_EQ(degradation.skips[0].field, "SpanGrade");
-    EXPECT_TRUE(degradation.skips[0].preserved);
-
-    // What the census is warning about, asserted rather than assumed: the world really is carrying
-    // the authored text, and a save really does write it back. The save flattens the placed crate,
-    // whose source no resolver names.
-    const auto savedPath = MakeTempPath("degrade_then_fail_saved.scene");
-    Scene::SceneWriteOptions flatten{};
-    flatten.preservePrefabInstances = false;
-    ASSERT_TRUE(Scene::WriteSceneFile(world, savedPath, flatten));
-    std::string saved;
-    ASSERT_TRUE(ReadFile(savedPath, saved));
-    EXPECT_NE(saved.find("SplineFence.SpanGrade = Cantilevered"), std::string::npos)
-        << "the adopted world carries the preserved text the census names:\n"
-        << saved;
-}
-
 // World::Clear drops field overrides along with preserved components. Entity indices are recycled, so
 // an override that outlived its scene would reattach to an unrelated entity in the next one.
 TEST(SceneIO, ReopeningAnotherSceneDropsTheFirstScenesFieldOverrides)
@@ -6190,7 +6951,7 @@ TEST(SceneIO, LoadLegacyVolumeExposure_RevivesAsExposureAdjustment)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'p', 'p', 'v', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("ppv"));
     w1.AddComponentImmediate(e, Components::PostProcessVolume{});
     ASSERT_TRUE(Scene::WriteSceneFile(w1, scenePath, Scene::SceneWriteOptions{}));
 
@@ -6646,7 +7407,7 @@ TEST(SceneIO, ScreenSpaceReflectionsEffectSerializesLiteralKeysAndClampsOnLoad)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'s', 's', 'r', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("ssr"));
     w1.AddComponentImmediate(e, Components::PostProcessVolume{});
     SSSR authored{};
     authored.Enabled = true;
@@ -6872,7 +7633,7 @@ TEST(SceneIO, UnknownFieldIsReportedWithItsLineAndTheSceneLoads)
     Logger::Log::Flush();
     ASSERT_EQ(TestLog::CountLinesContaining(logLines, "SceneIO unknown-field capture self test"), 1u)
         << "the log capture is not receiving engine warnings; the reads below would be false";
-    logLines.clear();
+    capture.Clear();
 
     ECS::World world;
     Scene::SceneReadOptions opts{};
@@ -6995,7 +7756,7 @@ TEST(SceneIO, RenderLayersRoundTripAsLayerNumbers)
     const auto scenePath = MakeTempPath("render_layers_round_trip.scene");
     ECS::World source;
     const auto entity = source.CreateEntity();
-    source.AddComponentImmediate(entity, Components::SceneEntityTag{{'m', '\0'}});
+    source.AddComponentImmediate(entity, Components::MakeSceneEntityTag("m"));
     Components::MeshRenderer renderer{};
     renderer.RenderLayers = Rendering::RenderLayerMask::FromLayer(1) | Rendering::RenderLayerMask::FromLayer(2);
     source.AddComponentImmediate(entity, renderer);
@@ -7019,7 +7780,7 @@ TEST(SceneIO, CameraLayersAtAllRoundTripAsTheWordAll)
     const auto scenePath = MakeTempPath("camera_layers_all.scene");
     ECS::World source;
     const auto entity = source.CreateEntity();
-    source.AddComponentImmediate(entity, Components::SceneEntityTag{{'c', '\0'}});
+    source.AddComponentImmediate(entity, Components::MakeSceneEntityTag("c"));
     Components::Camera camera{};
     camera.VolumeLayers = Rendering::RenderLayerMask::FromLayer(4);
     source.AddComponentImmediate(entity, camera);
@@ -7045,7 +7806,7 @@ TEST(SceneIO, CameraWorldDrawingPausedRoundTrips)
     const auto scenePath = MakeTempPath("camera_world_drawing_paused.scene");
     ECS::World source;
     const auto entity = source.CreateEntity();
-    source.AddComponentImmediate(entity, Components::SceneEntityTag{{'c', '\0'}});
+    source.AddComponentImmediate(entity, Components::MakeSceneEntityTag("c"));
     Components::Camera camera{};
     camera.WorldDrawingPaused = true;
     source.AddComponentImmediate(entity, camera);
@@ -7124,7 +7885,7 @@ TEST(SceneIO, ReflectionProbeCapturedLayersRoundTrip)
     const auto scenePath = MakeTempPath("probe_captured_layers.scene");
     ECS::World source;
     const auto entity = source.CreateEntity();
-    source.AddComponentImmediate(entity, Components::SceneEntityTag{{'p', '\0'}});
+    source.AddComponentImmediate(entity, Components::MakeSceneEntityTag("p"));
     Components::ReflectionProbe probe{};
     probe.CapturedLayers = Rendering::RenderLayerMask::FromLayer(1) | Rendering::RenderLayerMask::FromLayer(3);
     source.AddComponentImmediate(entity, probe);
@@ -7254,7 +8015,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripColorGradeEffect)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'c', 'g', 'r', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("cgr"));
     w1.AddComponentImmediate(e, Components::PostProcessVolume{});
     Components::ColorGradeEffect grade{};
     grade.ShadowsColor[0] = 0.05f;
@@ -7327,7 +8088,7 @@ TEST(SceneIO, PostProcessSchemaCollapse_SceneResaveIsByteIdentical)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'p', 'p', 'x', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("ppx"));
     // Author a Name so the loader's fill-Name-from-entity-id fallback does not
     // add state on load (the fixed point would otherwise gain a Name line).
     Components::Name name{};
@@ -7446,7 +8207,7 @@ TEST(SceneIO, LoadLegacyLightWithoutUnitFields_DefaultsToUnitless)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'l', 'e', 'g', 'a', 'c', 'y', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("legacy"));
     Components::Light l{};
     l.Intensity = 2.0f; // left Unitless / temperature off (the pre-physical-units state)
     w1.AddComponentImmediate(e, l);
@@ -7491,7 +8252,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripAllTerrainGrassSettings)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'t', 'e', 'r', 'r', 'a', 'i', 'n', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("terrain"));
 
     Components::Terrain terrain{};
     terrain.MaterialTiling = 7.5f;
@@ -7531,18 +8292,15 @@ TEST(SceneIO, SaveThenLoad_RoundTripAllTerrainGrassSettings)
     grass.Range = 620.0f;
     grass.DensityFalloff = 3.5f;
     grass.PlacementSeed = 11.25f;
-    grass.WindDirection = -1.25f;
-    grass.WindGustSpeed = 1.4f;
-    grass.WindGustScale = 0.08f;
     grass.WindStrength = 3.5f;
     grass.WindRestingLean = 0.2f;
     grass.WindFlutterAmount = 0.31f;
     grass.WindFlutterSpeed = 4.6f;
-    grass.WindSeed = 9.5f;
     grass.Brightness = 1.35f;
     grass.RandomBrightness = 0.22f;
     grass.GroundingStrength = 0.25f;
     grass.GroundTintHeight = 0.7f;
+    grass.LightBlendHeight = 0.86f;
     grass.CanopyShade = 1.5f;
     grass.GroundDarkening = 0.55f;
     grass.SoilColor = 0xFF112244u;
@@ -7597,14 +8355,14 @@ TEST(SceneIO, SaveThenLoad_RoundTripAllTerrainGrassSettings)
     EXPECT_NE(saved.find("TerrainGrass.range = 620"), std::string::npos);
     EXPECT_NE(saved.find("TerrainGrass.densityFalloff = 3.5"), std::string::npos);
     EXPECT_NE(saved.find("TerrainGrass.placementSeed = 11.25"), std::string::npos);
-    EXPECT_NE(saved.find("TerrainGrass.windDirection = -1.25"), std::string::npos);
-    EXPECT_NE(saved.find("TerrainGrass.windGustSpeed = 1.4"), std::string::npos);
-    EXPECT_NE(saved.find("TerrainGrass.windGustScale = 0.08"), std::string::npos);
+    EXPECT_EQ(saved.find("TerrainGrass.windDirection ="), std::string::npos);
+    EXPECT_EQ(saved.find("TerrainGrass.windGustSpeed ="), std::string::npos);
+    EXPECT_EQ(saved.find("TerrainGrass.windGustScale ="), std::string::npos);
     EXPECT_NE(saved.find("TerrainGrass.windStrength = 3.5"), std::string::npos);
     EXPECT_NE(saved.find("TerrainGrass.windRestingLean = 0.2"), std::string::npos);
     EXPECT_NE(saved.find("TerrainGrass.windFlutterAmount = 0.31"), std::string::npos);
     EXPECT_NE(saved.find("TerrainGrass.windFlutterSpeed = 4.6"), std::string::npos);
-    EXPECT_NE(saved.find("TerrainGrass.windSeed = 9.5"), std::string::npos);
+    EXPECT_EQ(saved.find("TerrainGrass.windSeed ="), std::string::npos);
     EXPECT_NE(saved.find("TerrainGrass.brightness = 1.35"), std::string::npos);
     EXPECT_NE(saved.find("TerrainGrass.randomBrightness = 0.22"), std::string::npos);
     EXPECT_NE(saved.find("TerrainGrass.groundingStrength = 0.25"), std::string::npos);
@@ -7668,18 +8426,15 @@ TEST(SceneIO, SaveThenLoad_RoundTripAllTerrainGrassSettings)
     EXPECT_FLOAT_EQ(loadedGrass->Range, 620.0f);
     EXPECT_FLOAT_EQ(loadedGrass->DensityFalloff, 3.5f);
     EXPECT_FLOAT_EQ(loadedGrass->PlacementSeed, 11.25f);
-    EXPECT_FLOAT_EQ(loadedGrass->WindDirection, -1.25f);
-    EXPECT_FLOAT_EQ(loadedGrass->WindGustSpeed, 1.4f);
-    EXPECT_FLOAT_EQ(loadedGrass->WindGustScale, 0.08f);
     EXPECT_FLOAT_EQ(loadedGrass->WindStrength, 3.5f);
     EXPECT_FLOAT_EQ(loadedGrass->WindRestingLean, 0.2f);
     EXPECT_FLOAT_EQ(loadedGrass->WindFlutterAmount, 0.31f);
     EXPECT_FLOAT_EQ(loadedGrass->WindFlutterSpeed, 4.6f);
-    EXPECT_FLOAT_EQ(loadedGrass->WindSeed, 9.5f);
     EXPECT_FLOAT_EQ(loadedGrass->Brightness, 1.35f);
     EXPECT_FLOAT_EQ(loadedGrass->RandomBrightness, 0.22f);
     EXPECT_FLOAT_EQ(loadedGrass->GroundingStrength, 0.25f);
     EXPECT_FLOAT_EQ(loadedGrass->GroundTintHeight, 0.7f);
+    EXPECT_FLOAT_EQ(loadedGrass->LightBlendHeight, 0.86f);
     EXPECT_FLOAT_EQ(loadedGrass->CanopyShade, 1.5f);
     EXPECT_FLOAT_EQ(loadedGrass->GroundDarkening, 0.55f);
     EXPECT_EQ(loadedGrass->SoilColor, 0xFF112244u);
@@ -7979,7 +8734,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripTerrainSeaLevel)
         const auto scenePath = MakeTempPath(fileName);
         ECS::World w1;
         const ECS::EntityHandle e = w1.CreateEntity();
-        w1.AddComponentImmediate(e, Components::SceneEntityTag{{'i', 's', 'l', 'e', '\0'}});
+        w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("isle"));
         Components::Terrain terrain{};
         terrain.SeaLevel = seaLevel;
         w1.AddComponentImmediate(e, terrain);
@@ -8009,7 +8764,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripTerrainHeightFunctionAndSeed)
     const auto scenePath = MakeTempPath("terrain_height_function.scene");
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'i', 's', 'l', 'e', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("isle"));
     w1.AddComponentImmediate(e, MakeName("isle"));
     Components::Terrain terrain{};
     terrain.BaseSource = Components::TerrainBaseSource::Function;
@@ -8042,7 +8797,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripGeneratedNoiseVolume)
     const auto scenePath = MakeTempPath("terrain_generated_noise.scene");
     ECS::World w1;
     const ECS::EntityHandle entity = w1.CreateEntity();
-    w1.AddComponentImmediate(entity, Components::SceneEntityTag{{'n', 'z', '\0'}});
+    w1.AddComponentImmediate(entity, Components::MakeSceneEntityTag("nz"));
     w1.AddComponentImmediate(entity, MakeName("Terrain Noise"));
     Components::TerrainModifierVolume volume{};
     volume.Shape = Components::TerrainVolumeShape::Global;
@@ -8142,7 +8897,7 @@ TEST(SceneIO, Load_TerrainHeightFunctionNameTooLongIsRefused)
     EXPECT_EQ(degradation.skips[0].component, "Terrain");
     EXPECT_EQ(degradation.skips[0].field, "heightFunction");
     EXPECT_EQ(degradation.skips[0].line, 5);
-    EXPECT_NE(degradation.skips[0].message.find("heightFunction must be a quoted name of at most 63 characters"),
+    EXPECT_NE(degradation.skips[0].message.find("heightFunction must be a name of at most 63 characters"),
               std::string::npos)
         << degradation.skips[0].message;
     const auto* loaded = world.GetComponent<Components::Terrain>(FindByTag(world, "isle"));
@@ -8160,7 +8915,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripPlanetTerrainFields)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'p', 'l', 'a', 'n', 'e', 't', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("planet"));
 
     Components::Terrain terrain{};
     terrain.Domain = Components::TerrainDomain::Spherical;
@@ -8219,7 +8974,7 @@ TEST(SceneIO, SaveThenLoad_PlanarTerrainOmitsPlanetBlock)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'f', 'l', 'a', 't', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("flat"));
     Components::Terrain terrain{}; // default: planar
     terrain.SizeX = 512.0f;
     w1.AddComponentImmediate(e, terrain);
@@ -8708,7 +9463,7 @@ TEST(SceneIO, SaveThenLoad_TerrainMaterialLayersRoundTrip)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'l', 'a', 'y', 'e', 'r', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("layer"));
     Components::Terrain terrain{};
     terrain.MaterialTiling = 3.0f;
     for (uint32 i = 0; i < 4; ++i)
@@ -8750,7 +9505,7 @@ TEST(SceneIO, SaveThenLoad_TerrainMaterialLibraryRoundTrips)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'m', 'a', 't', 'l', 'i', 'b', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("matlib"));
     Components::Terrain terrain{};
     terrain.MaterialLibraryGuid.Set(GUID(kLibraryGuid));
     w1.AddComponentImmediate(e, terrain);
@@ -8783,7 +9538,7 @@ TEST(SceneIO, SaveThenLoad_TerrainLayerRoleSlotsRoundTrip)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'r', 'o', 'l', 'e', 's', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("roles"));
     Components::Terrain terrain{};
     for (uint32 i = 0; i < 4; ++i)
         terrain.LayerRoleSlot[i] = kRoleSlots[i];
@@ -8811,7 +9566,7 @@ TEST(SceneIO, SaveThenLoad_TerrainDefaultLayerRolesWriteNoLines)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'i', 'd', 'e', 'n', 't', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("ident"));
     w1.AddComponentImmediate(e, Components::Terrain{});
 
     ASSERT_TRUE(Scene::WriteSceneFile(w1, scenePath, Scene::SceneWriteOptions{}));
@@ -8871,7 +9626,7 @@ TEST(SceneIO, SaveThenLoad_TerrainRoleSlotsSaveUnderTheCurrentKeyName)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'m', 'i', 'g', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("mig"));
     Components::Terrain terrain{};
     terrain.LayerRoleSlot[2] = 4u;
     w1.AddComponentImmediate(e, terrain);
@@ -8920,7 +9675,7 @@ TEST(SceneIO, SaveThenLoad_TerrainWithoutLibraryWritesNoLibraryLine)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'n', 'o', 'l', 'i', 'b', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("nolib"));
     w1.AddComponentImmediate(e, Components::Terrain{});
 
     ASSERT_TRUE(Scene::WriteSceneFile(w1, scenePath, Scene::SceneWriteOptions{}));
@@ -8967,7 +9722,7 @@ TEST(SceneIO, SaveThenLoad_UntexturedTerrainWritesNoLayerLines)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'p', 'l', 'a', 'i', 'n', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("plain"));
     w1.AddComponentImmediate(e, Components::Terrain{});
 
     ASSERT_TRUE(Scene::WriteSceneFile(w1, scenePath, Scene::SceneWriteOptions{}));
@@ -8998,7 +9753,7 @@ TEST(SceneIO, Load_ATerrainCBTBlockIsAComponentNoTypeRegisters)
     Logger::Log::Flush();
     ASSERT_EQ(TestLog::CountLinesContaining(logLines, "SceneIO TerrainCBT capture self test"), 1u)
         << "the capture is not receiving engine warnings";
-    logLines.clear();
+    capture.Clear();
 
     ECS::World w;
     const Scene::SceneDegradation report = LoadSceneTextWithReport(w, scenePath, src);
@@ -9072,7 +9827,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripHeightFogEffectCamelCaseProperties)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'p', 'o', 's', 't', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("post"));
 
     Components::HeightFogEffect fog{};
     fog.Enabled = true;
@@ -9257,7 +10012,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripVolumetricFogEffectCamelCaseProperties)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'v', 'f', 'o', 'g', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("vfog"));
 
     Components::VolumetricFogEffect fog{};
     fog.Enabled = false;
@@ -9426,7 +10181,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripFilmSimulationEffectGrainAndGateModes)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'f', 'i', 'l', 'm', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("film"));
 
     Components::FilmSimulationEffect film{};
     film.Enabled = false;
@@ -9590,7 +10345,7 @@ TEST(SceneIO, Load_AnUnregisteredComponentWarnsOnceAndEachDroppedFieldIsReported
     Logger::Log::Flush();
     ASSERT_EQ(CountLinesContaining(logLines, "SceneIO warning capture self test"), 1u)
         << "the capture is not receiving engine warnings; every count below would be a false zero";
-    logLines.clear();
+    capture.Clear();
 
     ECS::World w;
     const auto readResult = Scene::ReadSceneInto(w, scenePath, Scene::SceneReadOptions{});
@@ -9631,9 +10386,9 @@ TEST(SceneIO, SaveThenLoad_RoundTripParticleComponents)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'g', 'p', 'u', 'p', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("gpup"));
     const ECS::EntityHandle child = w1.CreateEntity();
-    w1.AddComponentImmediate(child, Components::SceneEntityTag{{'k', 'i', 'd', '\0'}});
+    w1.AddComponentImmediate(child, Components::MakeSceneEntityTag("kid"));
     w1.AddComponentImmediate(child, Components::ParticleEmitter3D{});
 
     Components::ParticleEmitter3D emitter;
@@ -9649,6 +10404,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripParticleComponents)
     const GUID stack = GUID::Derive(GUID::Null(), "particle/stack");
     emitter.Stack.Set(stack);
     emitter.SubEmitters[2].Emitter = child;
+    emitter.Targets[1].Entity = child;
     w1.AddComponentImmediate(e, emitter);
 
     ASSERT_TRUE(Scene::WriteSceneFile(w1, scenePath, Scene::SceneWriteOptions{}));
@@ -9659,6 +10415,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripParticleComponents)
     EXPECT_NE(saved.find("ParticleEmitter3D.Dimension = World2D"), std::string::npos) << saved;
     EXPECT_NE(saved.find("ParticleEmitter3D.Stack = "), std::string::npos) << saved;
     EXPECT_NE(saved.find("ParticleEmitter3D.SubEmitters2.Emitter = "), std::string::npos) << saved;
+    EXPECT_NE(saved.find("ParticleEmitter3D.Targets1.Entity = "), std::string::npos) << saved;
 
     ECS::World w2;
     const auto readResult = Scene::ReadSceneInto(w2, scenePath, Scene::SceneReadOptions{});
@@ -9685,6 +10442,9 @@ TEST(SceneIO, SaveThenLoad_RoundTripParticleComponents)
     EXPECT_EQ(loadedEmitter->SubEmitters[2].Emitter, loadedChild);
     for (const uint32 slot : {0u, 1u, 3u})
         EXPECT_FALSE(loadedEmitter->SubEmitters[slot].Emitter.IsValid()) << slot;
+    EXPECT_EQ(loadedEmitter->Targets[1].Entity, loadedChild);
+    for (const uint32 slot : {0u, 2u, 3u})
+        EXPECT_FALSE(loadedEmitter->Targets[slot].Entity.IsValid()) << slot;
 }
 
 TEST(SceneIO, Save_EntitySectionsFollowHierarchyDepthFirstNotLexicalTagOrder)
@@ -9696,8 +10456,8 @@ TEST(SceneIO, Save_EntitySectionsFollowHierarchyDepthFirstNotLexicalTagOrder)
     const ECS::EntityHandle child = w.CreateEntity();
     ASSERT_TRUE(parent.IsValid() && child.IsValid());
 
-    w.AddComponentImmediate(parent, Components::SceneEntityTag{{'z', 'z', 'z', '\0'}});
-    w.AddComponentImmediate(child, Components::SceneEntityTag{{'a', 'a', 'a', '\0'}});
+    w.AddComponentImmediate(parent, Components::MakeSceneEntityTag("zzz"));
+    w.AddComponentImmediate(child, Components::MakeSceneEntityTag("aaa"));
 
     Components::HierarchyOrder ho{};
     ho.order = 0;
@@ -9740,7 +10500,7 @@ TEST(SceneIO, Save_PreservesLeadingCommentBlock)
     ECS::World w;
     const ECS::EntityHandle e = w.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w.AddComponentImmediate(e, Components::SceneEntityTag{{'r', 'o', 'o', 't', '\0'}});
+    w.AddComponentImmediate(e, Components::MakeSceneEntityTag("root"));
     Components::Name nm{};
     std::memset(nm.value, 0, sizeof(nm.value));
     std::memcpy(nm.value, "Root", 4);
@@ -9874,12 +10634,11 @@ static void LoadSaveAndReloadPrefabScene(const std::vector<std::pair<std::string
                                          const std::function<void(ECS::World&)>& edit, ECS::World& reloaded,
                                          std::string& savedText)
 {
-    const auto dir = std::filesystem::temp_directory_path() / "GameEngine_SceneIOTests";
     for (const auto& [file, text] : prefabs)
-        ASSERT_TRUE(WriteFile(dir / file, text));
+        ASSERT_TRUE(WriteFile(MakeTempPath(file.c_str()), text));
     const auto scenePath = MakeTempPath(sceneFile.c_str());
     ASSERT_TRUE(WriteFile(scenePath, scene));
-    resolver.SetRoot(dir);
+    resolver.SetRoot(scenePath.parent_path());
     Scene::SceneReadOptions loadOptions{};
     loadOptions.AssetResolver = &resolver;
     const auto readResult = Scene::ReadSceneInto(world, scenePath, loadOptions);
@@ -9898,6 +10657,234 @@ static void LoadSaveAndReloadPrefabScene(const std::vector<std::pair<std::string
     ASSERT_TRUE(readResult2)
         << readResult2.Error->message << "\n"
         << savedText;
+}
+
+// Saves the `reloaded` world of LoadSaveAndReloadPrefabScene over the file that it came from.
+static std::string SaveReloadedPrefabScene(ECS::World& reloaded, const std::string& sceneFile, FakeAssetResolver& resolver)
+{
+    const auto outPath = MakeTempPath((std::filesystem::path(sceneFile).stem().string() + "_out.scene").c_str());
+    EXPECT_TRUE(Scene::WriteSceneFile(reloaded, outPath, {.assetResolver = &resolver}));
+    std::string saved;
+    EXPECT_TRUE(ReadFile(outPath, saved));
+    return saved;
+}
+
+// The ids of all entities, as the Hierarchy lists them with every row open.
+static std::vector<std::string> IdsInHierarchyOrder(ECS::World& world)
+{
+    std::vector<ECS::EntityHandle> rows;
+    world.Query<ECS::Read<Components::SceneEntityTag>>().IncludeDisabled().Each(
+        [&rows](ECS::EntityHandle entity, const Components::SceneEntityTag&) { rows.push_back(entity); });
+    std::sort(rows.begin(), rows.end(), [&world](ECS::EntityHandle a, ECS::EntityHandle b)
+              { return Components::PrecedesInHierarchy(world, a, b); });
+    std::vector<std::string> ids;
+    for (const ECS::EntityHandle row : rows)
+        ids.emplace_back(world.GetComponent<Components::SceneEntityTag>(row)->View());
+    return ids;
+}
+
+static const std::vector<std::pair<std::string, std::string>> kPlacesPrefab = {
+    {"places_crate.prefab", "[prefab version=1]\n[entity id=\"root\"]\n[entity id=\"lid\" parent=\"root\"]\n"}};
+static const std::string kPlacesScene = "[scene name=\"S\" version=1]\n[resource id=\"p\" path=\"places_crate.prefab\"]\n";
+
+// The sections of a file stand in the order of the Hierarchy, and a load follows it, so a save adds no place.
+TEST(SceneIO, Save_AFileInTheOrderOfTheHierarchyGetsNoPlaces)
+{
+    FakeAssetResolver resolver;
+    ECS::World world;
+    ECS::World reloaded;
+    std::string saved;
+    LoadSaveAndReloadPrefabScene(kPlacesPrefab, "places_none.scene",
+                                 kPlacesScene + "[entity id=\"house\"]\n[entity id=\"door\" parent=\"house\"]\n"
+                                                "[entity id=\"window\" parent=\"house\"]\n[entity id=\"road\"]\n"
+                                                "[prefab id=\"chest\" source=\"p\" parent=\"house\"]\n"
+                                                "[prefab id=\"crate\" source=\"p\"]\n",
+                                 resolver, world, [](ECS::World&) {}, reloaded, saved);
+    EXPECT_EQ(saved.find("HierarchyOrder"), std::string::npos) << saved;
+    EXPECT_EQ(IdsInHierarchyOrder(reloaded), (std::vector<std::string>{"house", "door", "window", "chest", "chest.lid",
+                                                                       "road", "crate", "crate.lid"}))
+        << saved;
+    EXPECT_EQ(SaveReloadedPrefabScene(reloaded, "places_none.scene", resolver), saved);
+}
+
+// A person drags the rows under the house into each order that they can have. The file holds the [prefab] sections
+// behind the [entity] ones, and the next open lists the rows in the order of the drag.
+TEST(SceneIO, Save_EachOrderOfTheRowsStaysThroughALoad)
+{
+    std::vector<std::string> order = {"bed", "chest", "crate", "desk"};
+    do
+    {
+        SCOPED_TRACE(::testing::PrintToString(order));
+        FakeAssetResolver resolver;
+        ECS::World world;
+        ECS::World reloaded;
+        std::string saved;
+        LoadSaveAndReloadPrefabScene(kPlacesPrefab, "places_each.scene",
+                                     kPlacesScene + "[entity id=\"house\"]\n[entity id=\"bed\" parent=\"house\"]\n"
+                                                    "[entity id=\"desk\" parent=\"house\"]\n"
+                                                    "[prefab id=\"chest\" source=\"p\" parent=\"house\"]\n"
+                                                    "[prefab id=\"crate\" source=\"p\" parent=\"house\"]\n",
+                                     resolver, world,
+                                     [&order](ECS::World& w) {
+                                         std::int32_t place = 0;
+                                         for (const std::string& id : order)
+                                             w.AddComponentImmediate(FindByTag(w, id), Components::HierarchyOrder{place++});
+                                     },
+                                     reloaded, saved);
+        std::vector<std::string> expected = {"house"};
+        for (const std::string& id : order)
+        {
+            expected.push_back(id);
+            if (id.starts_with('c'))
+                expected.push_back(id + ".lid");
+        }
+        EXPECT_EQ(IdsInHierarchyOrder(reloaded), expected) << saved;
+        EXPECT_EQ(SaveReloadedPrefabScene(reloaded, "places_each.scene", resolver), saved);
+    } while (std::next_permutation(order.begin(), order.end()));
+}
+
+// The file has no section for the parts of an instance, so it holds the places of the objects that stand among them. A
+// person drags the two objects to each pair of rows. The scene can also remove a part of the instance.
+TEST(SceneIO, Save_ObjectsAmongThePartsOfAnInstanceStayThere)
+{
+    const auto isPart = [](const std::string& id) { return id.starts_with("box."); };
+    for (const bool hasArm : {true, false})
+    {
+        std::vector<std::string> order = {"box.lid", "box.tray", "coin", "gem"};
+        if (hasArm)
+            order.insert(order.begin(), "box.arm");
+        do
+        {
+            // The prefab says how its parts follow each other: arm, lid, tray.
+            std::vector<std::string> parts;
+            std::ranges::copy_if(order, std::back_inserter(parts), isPart);
+            if (!std::ranges::is_sorted(parts))
+                continue;
+            SCOPED_TRACE(::testing::PrintToString(order));
+            FakeAssetResolver resolver;
+            ECS::World world;
+            ECS::World reloaded;
+            std::string saved;
+            LoadSaveAndReloadPrefabScene(
+                {{"places_box.prefab", "[prefab version=1]\n[entity id=\"root\"]\n[entity id=\"arm\" parent=\"root\"]\n"
+                                       "[entity id=\"lid\" parent=\"root\"]\n[entity id=\"tray\" parent=\"root\"]\n"}},
+                "places_parts.scene",
+                std::string("[scene name=\"S\" version=1]\n[resource id=\"p\" path=\"places_box.prefab\"]\n"
+                            "[entity id=\"coin\" parent=\"box\"]\n[entity id=\"gem\" parent=\"box\"]\n"
+                            "[prefab id=\"box\" source=\"p\"]\n") +
+                    (hasArm ? "" : "-entity arm\n"),
+                resolver, world,
+                [&order](ECS::World& w) {
+                    std::int32_t place = 0;
+                    for (const std::string& id : order)
+                        w.AddComponentImmediate(FindByTag(w, id), Components::HierarchyOrder{place++});
+                },
+                reloaded, saved);
+            std::vector<std::string> expected = order;
+            expected.insert(expected.begin(), "box");
+            EXPECT_EQ(IdsInHierarchyOrder(reloaded), expected) << saved;
+            EXPECT_EQ(SaveReloadedPrefabScene(reloaded, "places_parts.scene", resolver), saved);
+        } while (std::next_permutation(order.begin(), order.end()));
+    }
+}
+
+// The prefab gets more parts while no scene is open. An object that stands behind all parts stays behind the new ones, and
+// one between two parts keeps its row.
+TEST(SceneIO, Load_AnObjectBehindAllPartsStaysLastWhenThePrefabHasMoreParts)
+{
+    const std::string prefab = "[prefab version=1]\n[entity id=\"root\"]\n[entity id=\"lid\" parent=\"root\"]\n"
+                               "[entity id=\"tray\" parent=\"root\"]\n";
+    FakeAssetResolver resolver;
+    ECS::World world;
+    ECS::World reloaded;
+    std::string saved;
+    LoadSaveAndReloadPrefabScene({{"places_grown.prefab", prefab}}, "places_grown.scene",
+                                 "[scene name=\"S\" version=1]\n[resource id=\"p\" path=\"places_grown.prefab\"]\n"
+                                 "[entity id=\"gem\" parent=\"box.lid\"]\n"
+                                 "[entity id=\"coin\" parent=\"box\"]\nHierarchyOrder.order = 10\n"
+                                 "[entity id=\"flag\" parent=\"box\"]\nHierarchyOrder.order = 30\n"
+                                 "[prefab id=\"box\" source=\"p\"]\n",
+                                 resolver, world, [](ECS::World&) {}, reloaded, saved);
+    EXPECT_EQ(IdsInHierarchyOrder(reloaded),
+              (std::vector<std::string>{"box", "box.lid", "gem", "coin", "box.tray", "flag"}))
+        << saved;
+    EXPECT_EQ(SaveReloadedPrefabScene(reloaded, "places_grown.scene", resolver), saved);
+
+    ASSERT_TRUE(WriteFile(MakeTempPath("places_grown.prefab"), prefab + "[entity id=\"knob\" parent=\"lid\"]\n"
+                                                                        "[entity id=\"hinge\" parent=\"root\"]\n"));
+    ECS::World opened;
+    const auto readResult = Scene::ReadSceneInto(opened, MakeTempPath("places_grown_out.scene"), {.AssetResolver = &resolver});
+    ASSERT_TRUE(readResult) << readResult.Error->message;
+    EXPECT_EQ(IdsInHierarchyOrder(opened), (std::vector<std::string>{"box", "box.lid", "box.lid.knob", "gem", "coin",
+                                                                     "box.tray", "box.hinge", "flag"}))
+        << saved;
+    EXPECT_EQ(SaveReloadedPrefabScene(opened, "places_grown.scene", resolver), saved);
+}
+
+// Each prefab numbers its parts by its own file, so an instance lists them as the prefab does when it is open alone.
+TEST(SceneIO, Load_ThePartsOfANestedPrefabStandAsInItsFile)
+{
+    const struct
+    {
+        const char* Name;
+        std::vector<std::pair<std::string, std::string>> Prefabs;
+        std::vector<std::string> Expected;
+    } cases[] = {
+        {"the place of the root in its own file is not the place of an instance",
+         {{"places_box.prefab", "[prefab version=1]\n[entity id=\"root\"]\nHierarchyOrder.order = 0\n"},
+          {"places_outer.prefab", "[prefab version=1]\n[resource id=\"b\" path=\"places_box.prefab\"]\n[entity id=\"root\"]\n"
+                                  "[entity id=\"front\" parent=\"root\"]\n"
+                                  "[entity id=\"back\" parent=\"root\"]\nHierarchyOrder.order = 30\n"
+                                  "[prefab id=\"one\" source=\"b\" parent=\"root\"]\nHierarchyOrder.order = 10\n"
+                                  "[prefab id=\"two\" source=\"b\" parent=\"root\"]\n"}},
+         {"shelf", "shelf.front", "shelf.one", "shelf.two", "shelf.back"}},
+        {"an object of a variant stands in front of a part of its base",
+         {{"places_base.prefab", "[prefab version=1]\n[entity id=\"root\"]\n[entity id=\"left\" parent=\"root\"]\n"
+                                 "[entity id=\"right\" parent=\"root\"]\n"},
+          {"places_outer.prefab", "[prefab version=1]\n[resource id=\"b\" path=\"places_base.prefab\"]\n"
+                                  "[prefab id=\"root\" source=\"b\"]\n"
+                                  "[entity id=\"own\" parent=\"root\"]\nHierarchyOrder.order = 0\n"}},
+         {"shelf", "shelf.own", "shelf.left", "shelf.right"}},
+    };
+    for (const auto& [name, prefabs, expected] : cases)
+    {
+        SCOPED_TRACE(name);
+        FakeAssetResolver resolver;
+        ECS::World world;
+        ECS::World reloaded;
+        std::string saved;
+        LoadSaveAndReloadPrefabScene(prefabs, "places_nested.scene",
+                                     "[scene name=\"S\" version=1]\n[resource id=\"p\" path=\"places_outer.prefab\"]\n"
+                                     "[prefab id=\"shelf\" source=\"p\"]\n",
+                                     resolver, world, [](ECS::World&) {}, reloaded, saved);
+        EXPECT_EQ(IdsInHierarchyOrder(world), expected);
+        EXPECT_EQ(IdsInHierarchyOrder(reloaded), expected) << saved;
+    }
+}
+
+// A script, a spawn or a tool makes an object and an instance without a HierarchyOrder. They stand last, and the file
+// says so with a place line where the order of its sections does not tell it. The save gives them no component.
+TEST(SceneIO, Save_WhatHasNoPlaceInTheWorldIsSavedLast)
+{
+    FakeAssetResolver resolver;
+    ECS::World world;
+    ECS::World reloaded;
+    std::string saved;
+    LoadSaveAndReloadPrefabScene(
+        kPlacesPrefab, "places_made.scene",
+        kPlacesScene + "[entity id=\"road\"]\n[prefab id=\"crate\" source=\"p\"]\n", resolver, world,
+        [](ECS::World& w)
+        {
+            w.RemoveComponentImmediate<Components::HierarchyOrder>(FindByTag(w, "crate"));
+            w.AddComponentImmediate(w.CreateEntity(), Components::MakeSceneEntityTag("made"));
+        },
+        reloaded, saved);
+
+    const std::vector<std::string> rows{"road", "crate", "crate.lid", "made"};
+    ASSERT_EQ(IdsInHierarchyOrder(world), rows);
+    EXPECT_EQ(IdsInHierarchyOrder(reloaded), rows) << saved;
+    for (const char* const id : {"crate", "made"})
+        EXPECT_FALSE(world.HasComponent<Components::HierarchyOrder>(FindByTag(world, id))) << id;
 }
 
 // An edit to a child of an instance is saved as an override at the child's address, so it survives
@@ -9969,15 +10956,45 @@ TEST(SceneIO, PrefabInstanceChildClearedMaterialStaysClearedAfterSaveAndLoad)
     EXPECT_TRUE(renderer->materialAssetGuid.IsNull()) << saved;
 }
 
+// A plain save writes no line for a terrain without water, so the instance has to say that it cleared the level.
+TEST(SceneIO, PrefabInstanceClearedSeaLevelStaysClearedAfterSaveAndLoad)
+{
+    FakeAssetResolver resolver;
+    ECS::World world;
+    ECS::World reloaded;
+    std::string saved;
+    LoadSaveAndReloadPrefabScene(
+        {{"sea_level.prefab",
+          "[prefab version=1]\n"
+          "[entity id=\"root\"]\n"
+          "Name.value = \"Island\"\n"
+          "Terrain.seaLevel = 12\n"}},
+        "sea_level.scene",
+        "[scene name=\"S\" version=1]\n"
+        "[resource id=\"p\" path=\"sea_level.prefab\"]\n"
+        "[prefab id=\"island\" source=\"p\"]\n",
+        resolver, world,
+        [](ECS::World& w) {
+            auto* terrain = w.GetComponentForWrite<Components::Terrain>(FindByTag(w, "island"));
+            ASSERT_NE(terrain, nullptr);
+            ASSERT_EQ(terrain->SeaLevel, 12.0f);
+            terrain->SeaLevel = Components::kNoTerrainSeaLevel;
+        },
+        reloaded, saved);
+
+    const auto* terrain = reloaded.GetComponent<Components::Terrain>(FindByTag(reloaded, "island"));
+    ASSERT_NE(terrain, nullptr) << saved;
+    EXPECT_EQ(terrain->SeaLevel, Components::kNoTerrainSeaLevel) << saved;
+}
+
 // Writes the prefab files and the scene under the test folder and loads the scene; returns the load
 // error (empty when the load succeeds). `report` receives the load report.
 static Scene::SceneIOError LoadPrefabSceneError(const std::vector<std::pair<std::string, std::string>>& prefabs,
                                         const std::string& sceneFile, const std::string& scene,
                                         ECS::World& world, Scene::SceneDegradation* report = nullptr)
 {
-    const auto dir = std::filesystem::temp_directory_path() / "GameEngine_SceneIOTests";
     for (const auto& [file, text] : prefabs)
-        EXPECT_TRUE(WriteFile(dir / file, text));
+        EXPECT_TRUE(WriteFile(MakeTempPath(file.c_str()), text));
     const auto scenePath = MakeTempPath(sceneFile.c_str());
     EXPECT_TRUE(WriteFile(scenePath, scene));
     Scene::SceneInstantiateResult loaded = Scene::ReadSceneInto(world, scenePath);
@@ -10073,6 +11090,105 @@ TEST(SceneIO, PrefabInstanceAddedTagComponentRoundTrips)
         << saved;
 }
 
+// Two components of a game have one short name. An instance adds one and removes the other: both lines have the full
+// name of their component, and the load reads them.
+TEST(SceneIO, AnAddedAndARemovedComponentWithOneShortNameRoundTrip)
+{
+    const TestUtils::ScopedGameModule game;
+    const ECS::Test::RelayoutComponent combat = game.AddComponent("SceneIOCombat::SceneIOShield");
+    const ECS::Test::RelayoutComponent vehicles = game.AddComponent("SceneIOVehicles::SceneIOShield");
+    FakeAssetResolver resolver;
+    ECS::World world;
+    ECS::World reloaded;
+    std::string saved;
+    LoadSaveAndReloadPrefabScene(
+        {{"full_names.prefab", "[prefab version=1]\n"
+                               "[entity id=\"root\"]\n"
+                               "Name.value = \"Crate\"\n"
+                               "[entity id=\"lid\" parent=\"root\"]\n"
+                               "SceneIOVehicles::SceneIOShield.Value = 2\n"}},
+        "full_names.scene",
+        "[scene name=\"S\" version=1]\n"
+        "[resource id=\"p\" path=\"full_names.prefab\"]\n"
+        "[prefab id=\"crate\" source=\"p\"]\n",
+        resolver, world,
+        [&combat, &vehicles](ECS::World& w)
+        {
+            const ECS::EntityHandle lid = FindByTag(w, "crate.lid");
+            EXPECT_EQ(vehicles.Get(w, lid), std::vector<float>{2.0f});
+            EXPECT_TRUE(combat.Set(w, lid, {5.0f}));
+            EXPECT_TRUE(w.RemoveComponentByTypeIdImmediate(lid, vehicles.Id()));
+        },
+        reloaded, saved);
+
+    EXPECT_NE(saved.find("\n+lid/SceneIOCombat::SceneIOShield\n"), std::string::npos) << saved;
+    EXPECT_NE(saved.find("\n-lid/SceneIOVehicles::SceneIOShield\n"), std::string::npos) << saved;
+    const ECS::EntityHandle lid = FindByTag(reloaded, "crate.lid");
+    EXPECT_EQ(combat.Get(reloaded, lid), std::vector<float>{5.0f}) << saved;
+    EXPECT_FALSE(reloaded.HasComponent(lid, vehicles.Id())) << saved;
+}
+
+// A script reload moves a component to another namespace. The instances in the world keep the old type, and the prefab
+// gives its component to the new one. A save writes only the value that an instance changed, and after a restart each
+// value is on the new component.
+TEST(SceneIO, AReloadThatMovesAComponentOfAPrefabWritesNoOverride)
+{
+    struct Case
+    {
+        std::string_view Module;
+        std::string Old;
+        std::string Moved;
+    };
+    for (const Case& game : {Case{"ScopedGameModule", "SceneIOCombat::SceneIOMoved", "SceneIOVitals::SceneIOMoved"},
+                             Case{ECS::kManagedModuleId, "SceneIOCombat.SceneIOMoved", "SceneIOVitals.SceneIOMoved"}})
+    {
+        SCOPED_TRACE(game.Module);
+        FakeAssetResolver resolver;
+        const auto prefabPath = MakeTempPath("moved_component.prefab");
+        const auto scenePath = MakeTempPath("moved_component.scene");
+        resolver.SetRoot(scenePath.parent_path());
+        ASSERT_TRUE(WriteFile(prefabPath, "[prefab version=1]\n[entity id=\"root\"]\nSceneIOMoved.Value = 3\n"));
+        ASSERT_TRUE(WriteFile(scenePath, "[scene name=\"S\" version=1]\n"
+                                         "[resource id=\"p\" path=\"moved_component.prefab\"]\n"
+                                         "[prefab id=\"guard\" source=\"p\"]\n"
+                                         "[prefab id=\"captain\" source=\"p\"]\n"
+                                         "SceneIOMoved.Value = 5\n"));
+        Scene::SceneReadOptions readOptions{};
+        readOptions.AssetResolver = &resolver;
+        std::string saved;
+        {
+            const TestUtils::ScopedGameModule before(game.Module, 1);
+            const TestUtils::ScopedGameModule after(game.Module, 2);
+            const ECS::Test::RelayoutComponent old = before.AddComponent(game.Old);
+            ECS::World world;
+            const auto readResult = Scene::ReadSceneInto(world, scenePath, readOptions);
+            ASSERT_TRUE(readResult) << readResult.Error->message;
+            (void)after.AddComponent(game.Moved);
+            ASSERT_EQ(old.Get(world, FindByTag(world, "guard")), std::vector<float>{3.0f});
+
+            Scene::SceneWriteOptions writeOptions{};
+            writeOptions.assetResolver = &resolver;
+            const auto writeResult = Scene::WriteSceneFile(world, scenePath, writeOptions);
+            ASSERT_TRUE(writeResult) << writeResult.Error->message;
+            ASSERT_TRUE(ReadFile(scenePath, saved));
+        }
+        EXPECT_EQ(saved.find("\n+"), std::string::npos) << saved;
+        EXPECT_EQ(saved.find("\n-"), std::string::npos) << saved;
+        const std::size_t changedValue = saved.find("\nSceneIOMoved.Value = 5\n");
+        ASSERT_NE(changedValue, std::string::npos) << saved;
+        EXPECT_EQ(saved.find("SceneIOMoved"), changedValue + 1) << saved;
+        EXPECT_EQ(saved.rfind("SceneIOMoved"), changedValue + 1) << saved;
+
+        const TestUtils::ScopedGameModule restarted(game.Module, 1);
+        const ECS::Test::RelayoutComponent moved = restarted.AddComponent(game.Moved);
+        ECS::World reopened;
+        const auto readResult = Scene::ReadSceneInto(reopened, scenePath, readOptions);
+        ASSERT_TRUE(readResult) << readResult.Error->message;
+        EXPECT_EQ(moved.Get(reopened, FindByTag(reopened, "guard")), std::vector<float>{3.0f}) << saved;
+        EXPECT_EQ(moved.Get(reopened, FindByTag(reopened, "captain")), std::vector<float>{5.0f}) << saved;
+    }
+}
+
 // An override whose address names no entity of the prefab is a load-report row, and so are the
 // removal of a component no module registers and the removal of a component the entity does not
 // have; the load goes on.
@@ -10112,6 +11228,175 @@ TEST(SceneIO, OrphanedOverrideAndUnknownRemovalAreLoadReportRows)
     EXPECT_EQ(report.skips[1].kind, Scene::SceneDegradation::SkipKind::Unapplied);
     EXPECT_EQ(report.skips[2].kind, Scene::SceneDegradation::SkipKind::Unapplied);
     EXPECT_TRUE(report.skips[1].address.empty());
+}
+
+// A component and a component that it requires directly (ECS/RequiredComponents.h), each with the token that a
+// scene file names it by.
+struct NamedRequirement
+{
+    ECS::ComponentTypeId Requirer = 0;
+    ECS::ComponentTypeId Required = 0;
+    std::string RequirerToken;
+    std::string RequiredToken;
+};
+
+// Every requirement that the registered components declare and that a scene file can name on both sides.
+static std::vector<NamedRequirement> RequirementsAFileCanName()
+{
+    Scene::EnsureBuiltInSchemasRegistered();
+    std::vector<NamedRequirement> out;
+    for (const auto& [requirer, handler] : ECS::ComponentRegistry::GetAllHandlers())
+    {
+        const ECS::ComponentRegistry::ComponentInfo* info = ECS::ComponentRegistry::GetComponentInfo(requirer);
+        const std::string_view requirerToken = Scene::SceneSchemaRegistry::SchemaTokenForComponentType(requirer);
+        if (!info || requirerToken.empty())
+            continue;
+        for (const ECS::ComponentTypeId required : info->Required)
+        {
+            const std::string_view requiredToken = Scene::SceneSchemaRegistry::SchemaTokenForComponentType(required);
+            if (!requiredToken.empty())
+                out.push_back({requirer, required, std::string(requirerToken), std::string(requiredToken)});
+        }
+    }
+    return out;
+}
+
+// A prefab whose child "lid" holds `token` from a bare line, with its default values.
+static std::string PrefabWithLidHolding(std::string_view token)
+{
+    return "[prefab version=1]\n"
+           "[entity id=\"root\"]\n"
+           "Name.value = \"Crate\"\n"
+           "[entity id=\"lid\" parent=\"root\"]\n"
+           "Name.value = \"Lid\"\n" +
+           std::string(token) + "\n";
+}
+
+// A scene with one instance "inst" of `stem`.prefab and the override lines `body`.
+static std::string SceneWithInstanceOf(const std::string& stem, const std::string& body)
+{
+    return "[scene name=\"S\" version=1]\n[resource id=\"p\" path=\"" + stem + ".prefab\"]\n" +
+           "[prefab id=\"inst\" source=\"p\"]\n" + body;
+}
+
+// A removal of a component that another component of the member requires is a load-report row that names the
+// member, both components and the fix; the load goes on and the member keeps the component. The test covers every
+// requirement that the registered components declare and a scene file can name.
+TEST(SceneIO, OverrideThatRemovesARequiredComponentIsALoadReportRow)
+{
+    const std::vector<NamedRequirement> requirements = RequirementsAFileCanName();
+    ASSERT_FALSE(requirements.empty());
+    std::string covered;
+    for (const NamedRequirement& requirement : requirements)
+        covered += requirement.RequirerToken + ">" + requirement.RequiredToken + " ";
+    RecordProperty("requirements", covered);
+    for (const NamedRequirement& requirement : requirements)
+    {
+        SCOPED_TRACE(requirement.RequirerToken + " requires " + requirement.RequiredToken);
+        const std::string stem = "requires_" + requirement.RequirerToken + "_" + requirement.RequiredToken;
+        ECS::World world;
+        Scene::SceneDegradation report;
+        const std::string error =
+            LoadPrefabSceneError({{stem + ".prefab", PrefabWithLidHolding(requirement.RequirerToken)}},
+                                 stem + ".scene", SceneWithInstanceOf(stem, "-lid/" + requirement.RequiredToken + "\n"),
+                                 world, &report)
+                .message;
+        ASSERT_EQ(error, "");
+        const ECS::EntityHandle lid = FindByTag(world, "inst.lid");
+        ASSERT_TRUE(world.HasComponent(lid, requirement.Requirer));
+        EXPECT_TRUE(world.HasComponent(lid, requirement.Required));
+        ASSERT_EQ(report.skips.size(), 1u);
+        const Scene::SceneDegradation::Skip& row = report.skips[0];
+        EXPECT_EQ(row.entityId, "inst.lid");
+        EXPECT_EQ(row.component, requirement.RequiredToken);
+        EXPECT_EQ(row.line, 4);
+        EXPECT_EQ(row.kind, Scene::SceneDegradation::SkipKind::Unapplied);
+        EXPECT_FALSE(row.preserved);
+        EXPECT_EQ(row.message, "'-lid/" + requirement.RequiredToken + "' removes " + requirement.RequiredToken +
+                                   ", which " + requirement.RequirerToken + " of this entity requires. Delete the line.");
+    }
+}
+
+// A member that lost a component and a component that it required saves a removal line for each, and the save
+// loads back without either, in the order that the save writes the lines. The test covers every requirement that
+// the registered components declare and a scene file can name.
+TEST(SceneIO, MemberThatLostARequirerAndItsRequirementLoadsBackWithoutBoth)
+{
+    const std::vector<NamedRequirement> requirements = RequirementsAFileCanName();
+    ASSERT_FALSE(requirements.empty());
+    for (const NamedRequirement& requirement : requirements)
+    {
+        SCOPED_TRACE(requirement.RequirerToken + " requires " + requirement.RequiredToken);
+        const std::string stem = "lost_" + requirement.RequirerToken + "_" + requirement.RequiredToken;
+        FakeAssetResolver resolver;
+        ECS::World world;
+        ECS::World reloaded;
+        std::string saved;
+        LoadSaveAndReloadPrefabScene(
+            {{stem + ".prefab", PrefabWithLidHolding(requirement.RequirerToken)}}, stem + ".scene",
+            SceneWithInstanceOf(stem, ""), resolver, world,
+            [&requirement](ECS::World& w) {
+                const ECS::EntityHandle lid = FindByTag(w, "inst.lid");
+                ASSERT_TRUE(w.RemoveComponentByTypeIdImmediate(lid, requirement.Requirer));
+                ASSERT_TRUE(w.RemoveComponentByTypeIdImmediate(lid, requirement.Required));
+            },
+            reloaded, saved);
+        EXPECT_NE(saved.find("-lid/" + requirement.RequirerToken + "\n"), std::string::npos) << saved;
+        EXPECT_NE(saved.find("-lid/" + requirement.RequiredToken + "\n"), std::string::npos) << saved;
+        const ECS::EntityHandle lid = FindByTag(reloaded, "inst.lid");
+        ASSERT_TRUE(lid.IsValid()) << saved;
+        EXPECT_FALSE(reloaded.HasComponent(lid, requirement.Requirer)) << saved;
+        EXPECT_FALSE(reloaded.HasComponent(lid, requirement.Required)) << saved;
+    }
+}
+
+// Two lines that remove the same component of a member remove it once, and the second line is the row of a
+// component that the entity does not have. The test covers a reflected schema and a hand-written schema.
+TEST(SceneIO, SecondLineThatRemovesTheSameComponentIsALoadReportRow)
+{
+    for (const std::string token : {"CrtEffect", "BoxColliderShape"})
+    {
+        SCOPED_TRACE(token);
+        const std::string stem = "removed_twice_" + token;
+        ECS::World world;
+        Scene::SceneDegradation report;
+        const std::string error =
+            LoadPrefabSceneError({{stem + ".prefab", PrefabWithLidHolding(token)}}, stem + ".scene",
+                                 SceneWithInstanceOf(stem, "-lid/" + token + "\n-lid/" + token + "\n"), world, &report)
+                .message;
+        ASSERT_EQ(error, "");
+        const ECS::EntityHandle lid = FindByTag(world, "inst.lid");
+        ASSERT_TRUE(lid.IsValid());
+        EXPECT_FALSE(Scene::SceneSchemaRegistry::Find(token)->IsPresent(world, lid));
+        ASSERT_EQ(report.skips.size(), 1u);
+        const Scene::SceneDegradation::Skip& row = report.skips[0];
+        EXPECT_EQ(row.entityId, "inst.lid");
+        EXPECT_EQ(row.line, 5);
+        EXPECT_EQ(row.kind, Scene::SceneDegradation::SkipKind::Unapplied);
+        EXPECT_FALSE(row.preserved);
+        EXPECT_EQ(row.message, "'-lid/" + token + "' removes a component the entity does not have. Delete the line.");
+    }
+}
+
+// A section removes a chain of three requirements (SphereColliderShape requires PhysicsCollider, which requires
+// Transform) in the line order that needs three passes, with no row.
+TEST(SceneIO, RemovalLinesOfAChainOfThreeRequirementsApplyInAnyOrder)
+{
+    ECS::World world;
+    Scene::SceneDegradation report;
+    const std::string error =
+        LoadPrefabSceneError({{"chain_of_three.prefab", PrefabWithLidHolding("SphereColliderShape")}},
+                             "chain_of_three.scene",
+                             SceneWithInstanceOf("chain_of_three",
+                                                 "-lid/Transform\n-lid/PhysicsCollider\n-lid/SphereColliderShape\n"),
+                             world, &report)
+            .message;
+    ASSERT_EQ(error, "");
+    EXPECT_TRUE(report.skips.empty());
+    const ECS::EntityHandle lid = FindByTag(world, "inst.lid");
+    ASSERT_TRUE(lid.IsValid());
+    for (const char* token : {"SphereColliderShape", "PhysicsCollider", "Transform"})
+        EXPECT_FALSE(Scene::SceneSchemaRegistry::Find(token)->IsPresent(world, lid)) << token;
 }
 
 // An override line under a child that the same instance removes is its own kind of load-report row: the
@@ -10204,24 +11489,8 @@ TEST(SceneIO, RemovedEntityWithNoAddressRootSeparatorAndHashSourceStateTheFix)
         << hashSource;
 }
 
-// A [prefab] section that names no source is refused with its line and the form it takes.
-TEST(SceneIO, PrefabSectionWithoutASourceIsRefused)
-{
-    ECS::World world;
-    const std::string error = LoadPrefabSceneError({{"no_source.prefab", kOverrideKindsPrefab}}, "no_source.scene",
-                                                   "[scene name=\"S\" version=1]\n"
-                                                   "[resource id=\"p\" path=\"no_source.prefab\"]\n"
-                                                   "[prefab id=\"inst\"]\n"
-                                                   "Name.value = \"x\"\n",
-                                                   world).message;
-    EXPECT_NE(error.find("Line 3: a [prefab] section needs id and source: [prefab id=\"...\" source=\"...\"]"),
-              std::string::npos)
-        << error;
-}
-
-// A section that adds and removes one component at one address, and a component name on a line of
-// its own, are refused with the line and the fix.
-TEST(SceneIO, AddAndRemoveOfOneComponentAndABareComponentLineAreRefused)
+// A section that adds and removes one component at one address is refused with both lines.
+TEST(SceneIO, AddAndRemoveOfOneComponentIsRefused)
 {
     ECS::World world;
     const std::string both = LoadPrefabSceneError({{"add_remove.prefab", kOverrideKindsPrefab}}, "add_remove.scene",
@@ -10234,16 +11503,39 @@ TEST(SceneIO, AddAndRemoveOfOneComponentAndABareComponentLineAreRefused)
     EXPECT_NE(both.find("Line 4 adds DebugMarker to \"lid\" and line 5 removes it. Keep one of the two lines."),
               std::string::npos)
         << both;
+}
 
-    const std::string bare = LoadPrefabSceneError({{"bare_line.prefab", kOverrideKindsPrefab}}, "bare_line.scene",
-                                                  "[scene name=\"S\" version=1]\n"
-                                                  "[resource id=\"p\" path=\"bare_line.prefab\"]\n"
-                                                  "[prefab id=\"inst\" source=\"p\"]\n"
-                                                  "DebugMarker\n",
-                                                  world).message;
-    EXPECT_NE(bare.find("Line 4: 'DebugMarker' names a component on a line of its own. Write +DebugMarker"),
-              std::string::npos)
-        << bare;
+// The name of a component alone in the section of an instance is a row of the load report. The scene opens, and the
+// instance keeps what the prefab has.
+TEST(SceneIO, ANameOfAComponentAloneInAnInstanceIsARowOfTheLoadReport)
+{
+    ECS::World world;
+    Scene::SceneDegradation report;
+    const std::string error = LoadPrefabSceneError({{"bare_line.prefab", kOverrideKindsPrefab}}, "bare_line.scene",
+                                                   "[scene name=\"S\" version=1]\n"
+                                                   "[resource id=\"p\" path=\"bare_line.prefab\"]\n"
+                                                   "[prefab id=\"inst\" source=\"p\"]\n"
+                                                   "DebugMarker\n"
+                                                   "lid/DebugMarker\n"
+                                                   "/DebugMarker\n"
+                                                   "lid/Name.value = \"Cover\"\n",
+                                                   world, &report).message;
+    ASSERT_EQ(error, "");
+    ASSERT_EQ(report.skips.size(), 3u);
+    EXPECT_EQ(report.skips[2].message.rfind("'/DebugMarker' is not an assignment", 0), 0u) << report.skips[2].message;
+    for (std::size_t index = 0; index < 2; ++index)
+    {
+        const std::string text = index == 0 ? "DebugMarker" : "lid/DebugMarker";
+        const Scene::SceneDegradation::Skip& row = report.skips[index];
+        EXPECT_EQ(row.line, 4 + static_cast<int>(index));
+        EXPECT_EQ(row.message.rfind("'" + text + "' is only the name of a component", 0), 0u) << row.message;
+        EXPECT_NE(row.message.find("write +" + text + " in the section of the prefab instance"), std::string::npos)
+            << row.message;
+    }
+    const Scene::ISceneComponentSchema* marker = Scene::SceneSchemaRegistry::Find("DebugMarker");
+    EXPECT_FALSE(marker->IsPresent(world, FindByTag(world, "inst")));
+    EXPECT_TRUE(marker->IsPresent(world, FindByTag(world, "inst.lid")));
+    EXPECT_EQ(EntityName(world, FindByTag(world, "inst.lid")), "Cover");
 }
 
 // A prefab holds an instance of another prefab, with its own override line; a scene's instance
@@ -10331,10 +11623,11 @@ TEST(SceneIO, VariantChainAppliesEachLayer)
     EXPECT_EQ(saved.find("lid/"), std::string::npos) << "an unedited variant writes no override\n" << saved;
 }
 
-// A prefab that holds itself through another is refused with the chain.
-TEST(SceneIO, PrefabCycleIsRefusedWithTheChain)
+// A prefab that holds itself through another did not load, and the row has the chain.
+TEST(SceneIO, PrefabCycleIsReportedWithTheChain)
 {
     ECS::World world;
+    Scene::SceneDegradation report;
     const Scene::SceneIOError error = LoadPrefabSceneError(
         {{"cycle_a.prefab", "[prefab version=1]\n[resource id=\"b\" path=\"cycle_b.prefab\"]\n"
                             "[entity id=\"root\"]\n[prefab id=\"b1\" source=\"b\" parent=\"root\"]\n"},
@@ -10342,19 +11635,23 @@ TEST(SceneIO, PrefabCycleIsRefusedWithTheChain)
                             "[entity id=\"root\"]\n[prefab id=\"a1\" source=\"a\" parent=\"root\"]\n"}},
         "cycle.scene",
         "[scene name=\"S\" version=1]\n[resource id=\"p\" path=\"cycle_a.prefab\"]\n[prefab id=\"inst\" source=\"p\"]\n",
-        world);
-    EXPECT_NE(error.message.find("Prefab cycle: cycle_a.prefab places cycle_b.prefab places cycle_a.prefab."),
+        world, &report);
+    ASSERT_EQ(error.message, "");
+    EXPECT_EQ(world.GetEntityCount(), 1u);
+    ASSERT_EQ(report.skips.size(), 1u);
+    EXPECT_NE(report.skips[0].message.find("cycle_b.prefab:4: Prefab cycle: cycle_a.prefab places cycle_b.prefab "
+                                           "places cycle_a.prefab."),
               std::string::npos)
-        << error.message;
-    EXPECT_FALSE(error.worldCleared) << "the read refuses the cycle before the world is cleared";
-    EXPECT_EQ(error.file.filename(), "cycle_b.prefab");
-    EXPECT_EQ(error.line, 4);
+        << report.skips[0].message;
+    EXPECT_EQ(report.skips[0].file.filename(), "cycle.scene");
+    EXPECT_EQ(report.skips[0].line, 3);
 }
 
-// A subscene loop that does not go through the root scene fails the read, before the world is cleared.
-TEST(SceneIO, SubsceneLoopIsRefusedBeforeTheClear)
+// A subscene loop that does not go through the root scene ends at the section that closes it.
+TEST(SceneIO, SubsceneLoopEndsAtTheSectionThatClosesIt)
 {
     ECS::World world;
+    Scene::SceneDegradation report;
     const Scene::SceneIOError error = LoadPrefabSceneError(
         {{"sub_loop_b.scene", "[scene name=\"B\" version=1]\n[resource id=\"c\" path=\"sub_loop_c.scene\"]\n"
                               "[subscene id=\"next\" source=\"c\"]\nenabled = true\n"},
@@ -10363,13 +11660,17 @@ TEST(SceneIO, SubsceneLoopIsRefusedBeforeTheClear)
         "sub_loop.scene",
         "[scene name=\"S\" version=1]\n[resource id=\"b\" path=\"sub_loop_b.scene\"]\n"
         "[subscene id=\"area\" source=\"b\"]\nenabled = true\n",
-        world);
-    EXPECT_NE(error.message.find("Scene cycle: sub_loop_b.scene places sub_loop_c.scene places sub_loop_b.scene."),
+        world, &report);
+    ASSERT_EQ(error.message, "");
+    EXPECT_TRUE(FindByTag(world, "area.next.back").IsValid());
+    EXPECT_EQ(world.GetEntityCount(), 3u);
+    ASSERT_EQ(report.skips.size(), 1u);
+    EXPECT_NE(report.skips[0].message.find("sub_loop_c.scene:3: Scene cycle: sub_loop_b.scene places sub_loop_c.scene "
+                                           "places sub_loop_b.scene."),
               std::string::npos)
-        << error.message;
-    EXPECT_FALSE(error.worldCleared) << "the read refuses the loop before the world is cleared";
-    EXPECT_EQ(error.file.filename(), "sub_loop_c.scene");
-    EXPECT_EQ(error.line, 3);
+        << report.skips[0].message;
+    EXPECT_EQ(report.skips[0].file.filename(), "sub_loop_c.scene");
+    EXPECT_EQ(report.skips[0].line, 3);
 }
 
 // Two instances of one prefab give their children two scene identities.
@@ -10423,9 +11724,8 @@ TEST(SceneIO, AnUnknownComponentInAPrefabIsKeptOnEveryInstance)
     }
 }
 
-// An entity whose path is longer than the tag holds gets the hashed scene identity ending in its
-// own id; an override on it saves at the address its parent chain gives and survives a load.
-TEST(SceneIO, OverrideAtASeventyCharacterPathRoundTripsWithAHashedTag)
+// An override on an entity with a long path saves at the address that its parent chain gives and survives a load.
+TEST(SceneIO, OverrideAtASeventyCharacterPathRoundTrips)
 {
     const std::string first(40, 'a');
     const std::string second(20, 'b');
@@ -10435,7 +11735,6 @@ TEST(SceneIO, OverrideAtASeventyCharacterPathRoundTripsWithAHashedTag)
     std::string saved;
     const std::string path = "inst." + first + "." + second + ".lamp";
     ASSERT_EQ(path.size(), 71u);
-    const std::string tag = std::format("{:016x}~lamp", Hashing::Fnv1a64(path));
     LoadSaveAndReloadPrefabScene(
         {{"long_path.prefab", "[prefab version=1]\n[entity id=\"root\"]\n[entity id=\"" + first +
                                   "\" parent=\"root\"]\n[entity id=\"" + second + "\" parent=\"" + first +
@@ -10443,50 +11742,15 @@ TEST(SceneIO, OverrideAtASeventyCharacterPathRoundTripsWithAHashedTag)
         "long_path.scene",
         "[scene name=\"S\" version=1]\n[resource id=\"p\" path=\"long_path.prefab\"]\n[prefab id=\"inst\" source=\"p\"]\n",
         resolver, world,
-        [&tag](ECS::World& w) {
-            const ECS::EntityHandle lamp = FindByTag(w, tag);
+        [&path](ECS::World& w) {
+            const ECS::EntityHandle lamp = FindByTag(w, path);
             ASSERT_TRUE(lamp.IsValid());
             w.AddComponentImmediate(lamp, MakeName("Edited"));
         },
         reloaded, saved);
 
     EXPECT_NE(saved.find(first + "." + second + ".lamp/Name.value = \"Edited\"\n"), std::string::npos) << saved;
-    EXPECT_EQ(EntityName(reloaded, FindByTag(reloaded, tag)), "Edited") << saved;
-}
-
-// A path of 63 characters is its own scene identity and one of 64 is hashed; an edit at either
-// saves at its address and survives a load.
-TEST(SceneIO, PathsOf63And64CharactersTakeTheVerbatimAndTheHashedTag)
-{
-    const std::string first(46, 'a');
-    for (const std::size_t secondLength : {6u, 7u})
-    {
-        const std::string second(secondLength, 'b');
-        const std::string path = "inst." + first + "." + second + ".lamp";
-        const std::string tag = path.size() <= 63 ? path : std::format("{:016x}~lamp", Hashing::Fnv1a64(path));
-        FakeAssetResolver resolver;
-        ECS::World world;
-        ECS::World reloaded;
-        std::string saved;
-        LoadSaveAndReloadPrefabScene(
-            {{"boundary_path.prefab", "[prefab version=1]\n[entity id=\"root\"]\n[entity id=\"" + first +
-                                          "\" parent=\"root\"]\n[entity id=\"" + second + "\" parent=\"" + first +
-                                          "\"]\n[entity id=\"lamp\" parent=\"" + second + "\"]\nName.value = \"Lamp\"\n"}},
-            "boundary_path.scene",
-            "[scene name=\"S\" version=1]\n[resource id=\"p\" path=\"boundary_path.prefab\"]\n"
-            "[prefab id=\"inst\" source=\"p\"]\n",
-            resolver, world,
-            [&tag](ECS::World& w) {
-                const ECS::EntityHandle lamp = FindByTag(w, tag);
-                ASSERT_TRUE(lamp.IsValid()) << tag;
-                w.AddComponentImmediate(lamp, MakeName("Edited"));
-            },
-            reloaded, saved);
-
-        EXPECT_NE(saved.find(first + "." + second + ".lamp/Name.value = \"Edited\"\n"), std::string::npos)
-            << path.size() << "\n" << saved;
-        EXPECT_EQ(EntityName(reloaded, FindByTag(reloaded, tag)), "Edited") << path.size() << "\n" << saved;
-    }
+    EXPECT_EQ(EntityName(reloaded, FindByTag(reloaded, path)), "Edited") << saved;
 }
 
 // An entity dragged from one instance into another keeps its member tag; the save writes it as an
@@ -10519,34 +11783,8 @@ TEST(SceneIO, EntityDraggedIntoAnotherInstanceSavesAsAnAddedEntity)
     EXPECT_EQ(parent->Entity, FindByTag(reloaded, "b"));
 }
 
-// Two paths whose hashed scene identities are equal are refused, naming both. The two ids below
-// were found by a collision search over Fnv1a64 for exactly these paths.
-TEST(SceneIO, TwoPathsWithOneHashedTagAreRefused)
-{
-    const std::string pad(40, 'p');
-    const std::string pathA = "inst." + pad + ".1b1a48d118660cee.lamp";
-    const std::string pathB = "inst." + pad + ".7c20ac7af06f69d5.lamp";
-    ASSERT_EQ(Hashing::Fnv1a64(pathA), Hashing::Fnv1a64(pathB));
-    ECS::World world;
-    const Scene::SceneIOError error = LoadPrefabSceneError(
-        {{"collide_lamp.prefab", "[prefab version=1]\n[entity id=\"root\"]\n[entity id=\"lamp\" parent=\"root\"]\n"},
-         {"collide.prefab", "[prefab version=1]\n[resource id=\"lamp\" path=\"collide_lamp.prefab\"]\n"
-                            "[entity id=\"root\"]\n[entity id=\"" + pad + "\" parent=\"root\"]\n"
-                            "[prefab id=\"1b1a48d118660cee\" source=\"lamp\" parent=\"" + pad + "\"]\n"
-                            "[prefab id=\"7c20ac7af06f69d5\" source=\"lamp\" parent=\"" + pad + "\"]\n"}},
-        "collide.scene",
-        "[scene name=\"S\" version=1]\n[resource id=\"p\" path=\"collide.prefab\"]\n[prefab id=\"inst\" source=\"p\"]\n",
-        world);
-    EXPECT_NE(error.message.find("\"" + pathA + "\" and \"" + pathB + "\". Shorten an id in one of the chains."),
-              std::string::npos)
-        << error.message;
-    // The entity that takes the identity second, where it is authored.
-    EXPECT_EQ(error.file.filename(), "collide_lamp.prefab");
-    EXPECT_EQ(error.line, 3);
-}
-
-// The marker holds only the source GUID, so a save with no asset database to name the
-// prefab's path is refused with the fix rather than writing a [resource] line with no path.
+// The marker holds only the source GUID, so a save that cannot name the prefab's path is refused with the fix rather
+// than writing a [resource] line with no path. Without an asset database, the prefab itself is fine.
 TEST(SceneIO, Save_RefusesAPrefabInstanceWhoseSourceTheAssetDatabaseCannotName)
 {
     const auto dir = std::filesystem::temp_directory_path() / "GameEngine_SceneIOTests";
@@ -10562,13 +11800,21 @@ TEST(SceneIO, Save_RefusesAPrefabInstanceWhoseSourceTheAssetDatabaseCannotName)
     const ECS::EntityHandle inst = FindByTag(world, "inst");
     ASSERT_NE(world.GetComponent<Components::PrefabInstance>(inst), nullptr);
 
-    const auto writeResult = Scene::WriteSceneFile(world, (dir / "unnamed_source_out.scene").lexically_normal(), {});
-    ASSERT_FALSE(writeResult);
-    EXPECT_NE(writeResult.Error->message.find("the asset database does not know its source prefab"),
-              std::string::npos)
-        << writeResult.Error->message;
-    EXPECT_NE(writeResult.Error->message.find("or delete the instance."), std::string::npos)
-        << writeResult.Error->message;
+    const auto outPath = (dir / "unnamed_source_out.scene").lexically_normal();
+    FakeAssetResolver knowsNoAsset;
+    const auto withDatabase = Scene::WriteSceneFile(world, outPath, {.assetResolver = &knowsNoAsset});
+    ASSERT_FALSE(withDatabase);
+    EXPECT_EQ(withDatabase.Error->message,
+              "Cannot save prefab instance 'inst': the project has no prefab with the GUID " +
+                  world.GetComponent<Components::PrefabInstance>(inst)->Source.ToString() +
+                  ". Put the prefab back, or delete the instance, then save again.");
+
+    ASSERT_EQ(EngineCore::GetInstance().TryGetAssetManager(), nullptr);
+    const auto withoutDatabase = Scene::WriteSceneFile(world, outPath, {});
+    ASSERT_FALSE(withoutDatabase);
+    EXPECT_EQ(withoutDatabase.Error->message,
+              "Cannot save prefab instance 'inst': the save has no asset database that knows the path of its prefab. "
+              "Save while the engine runs, or set SceneWriteOptions::assetResolver.");
 }
 
 // A scene written before prefabs places instances with [blueprint] sections; the load refuses it
@@ -10585,46 +11831,81 @@ TEST(SceneIO, Load_RefusesABlueprintSectionAndNamesTheMigrationScript)
     ASSERT_FALSE(readResult);
     const std::string& message = readResult.Error->message;
     EXPECT_NE(message.find("Unknown section [blueprint] at line 3."), std::string::npos) << message;
-    EXPECT_NE(message.find("migrate_blueprints_to_prefabs.py"), std::string::npos) << message;
+    EXPECT_NE(message.find("convert_project.py"), std::string::npos) << message;
 }
 
-// Loads a scene that places one instance of a prefab whose text is `prefab`, and returns the load's
-// error message (empty when the load succeeds).
-static std::string LoadErrorForPrefab(const char* stem, const std::string& prefab)
+// Opens a scene with one instance of a prefab whose text is `prefab`, which is refused. The scene opens without the
+// parts of the instance, the report names the instance, and a save keeps its lines. Returns the reason in the report,
+// as "<line of the prefab file>: <message>".
+static std::string ReasonOfTheRefusedPrefab(const std::string& stem, const std::string& prefab)
 {
-    const auto dir = std::filesystem::temp_directory_path() / "GameEngine_SceneIOTests";
-    const std::string prefabFile = std::string(stem) + ".prefab";
-    const auto scenePath = MakeTempPath((std::string(stem) + ".scene").c_str());
-    EXPECT_TRUE(WriteFile(dir / prefabFile, prefab));
+    const std::string prefabFile = stem + ".prefab";
+    const std::string lines = "Name.value = \"Gift\"\nlid/Name.value = \"Cover\"\n";
+    const auto scenePath = MakeTempPath((stem + ".scene").c_str());
+    EXPECT_TRUE(WriteFile(MakeTempPath(prefabFile.c_str()), prefab));
     EXPECT_TRUE(WriteFile(scenePath, "[scene name=\"S\" version=1]\n"
                                      "[resource id=\"p\" path=\"" + prefabFile + "\"]\n"
-                                     "[prefab id=\"inst\" source=\"p\"]\n"));
+                                     "[prefab id=\"inst\" source=\"p\"]\n" + lines));
+    FakeAssetResolver resolver;
+    resolver.SetRoot(scenePath.parent_path());
     ECS::World world;
-    return Scene::ReadSceneInto(world, scenePath).Error.value_or(Scene::SceneIOError{}).message;
+    const Scene::SceneDegradation::Skip row = RowOfTheLostPrefab(
+        world, scenePath, {.AssetResolver = &resolver, .ProjectRoot = scenePath.parent_path()});
+    EXPECT_EQ(row.entityId, "inst");
+    EXPECT_EQ(row.line, 3);
+
+    std::string saved;
+    EXPECT_TRUE(Scene::WriteSceneFile(world, scenePath, {.assetResolver = &resolver}));
+    EXPECT_TRUE(ReadFile(scenePath, saved));
+    EXPECT_NE(saved.find(lines), std::string::npos) << saved;
+
+    const std::string start = "the instance has no parts, because its prefab did not load: " + prefabFile + ":";
+    EXPECT_TRUE(row.message.starts_with(start)) << row.message;
+    return row.message.substr(std::min(start.size(), row.message.size()));
+}
+
+// A load that left such an object out would lose it at the next save.
+TEST(SceneIO, AnObjectWithoutAnIdIsRefusedInASceneAndInAPrefab)
+{
+    const auto scenePath = MakeTempPath("object_without_id.scene");
+    for (const std::string header : {"[entity]", "[entity id=\"\"]", "[entity parent=\"root\"]"})
+    {
+        SCOPED_TRACE(header);
+        const std::string objects = "[entity id=\"root\"]\n" + header + "\nName.value = \"Lamp\"\n";
+        const std::string message = "Line 3: an [entity] section needs an id: [entity id=\"...\"]";
+        ASSERT_TRUE(WriteFile(scenePath, "[scene name=\"S\" version=1]\n" + objects));
+        ECS::World world;
+        const Scene::SceneInstantiateResult readResult = Scene::ReadSceneInto(world, scenePath);
+        ASSERT_FALSE(readResult);
+        EXPECT_EQ(readResult.Error->line, 3);
+        EXPECT_EQ(readResult.Error->message, message);
+        EXPECT_EQ(ReasonOfTheRefusedPrefab("object_without_id", "[prefab version=1]\n" + objects), "3: " + message);
+    }
 }
 
 // A prefab file whose header is still [blueprint ...] is refused with the conversion that fixes it.
 TEST(SceneIO, PrefabFileWithABlueprintHeaderNamesTheMigrationScript)
 {
-    const std::string message = LoadErrorForPrefab("blueprint_header", "[blueprint name=\"Crate\" version=1]\n"
-                                                                        "[entity id=\"root\"]\n");
-    EXPECT_NE(message.find("Unknown section [blueprint] at line 1."), std::string::npos) << message;
-    EXPECT_NE(message.find("migrate_blueprints_to_prefabs.py"), std::string::npos) << message;
+    const std::string message = ReasonOfTheRefusedPrefab("blueprint_header", "[blueprint name=\"Crate\" version=1]\n"
+                                                                             "[entity id=\"root\"]\n");
+    EXPECT_TRUE(message.starts_with("1: Unknown section [blueprint] at line 1.")) << message;
+    EXPECT_NE(message.find("convert_project.py"), std::string::npos) << message;
 }
 
 // A prefab has exactly one root, the entity with id "root"; a second one is refused with both lines
 // and the fix.
 TEST(SceneIO, PrefabWithTwoRootsIsRefusedWithBothLines)
 {
-    const std::string message = LoadErrorForPrefab("two_roots", "[prefab version=1]\n"
-                                                                "[entity id=\"root\"]\n"
-                                                                "[entity id=\"other\"]\n");
+    const std::string message = ReasonOfTheRefusedPrefab("two_roots", "[prefab version=1]\n"
+                                                                      "[entity id=\"root\"]\n"
+                                                                      "[entity id=\"other\"]\n");
+    EXPECT_TRUE(message.starts_with("3: ")) << message;
     EXPECT_NE(message.find("two roots, \"root\" at line 2 and \"other\" at line 3"), std::string::npos) << message;
     EXPECT_NE(message.find("give \"other\" a parent"), std::string::npos) << message;
 }
 
 // An id holding '.', '/' or '~' is refused in a scene and in a prefab, with the line and the fix.
-TEST(SceneIO, IdHoldingADotSlashOrTildeIsRefused)
+TEST(SceneIO, IdHoldingADotASlashOrATildeIsRefused)
 {
     for (const char* id : {"a.b", "a/b", "a~b"})
     {
@@ -10637,27 +11918,12 @@ TEST(SceneIO, IdHoldingADotSlashOrTildeIsRefused)
         EXPECT_NE(message.find(std::string("Entity id \"") + id + "\" at line 2"), std::string::npos) << message;
         EXPECT_NE(message.find("Rename it, for example to \"a_b\""), std::string::npos) << message;
 
-        const std::string prefabMessage =
-            LoadErrorForPrefab("id_separator", std::string("[prefab version=1]\n[entity id=\"root\"]\n[entity id=\"") +
-                                                   id + "\" parent=\"root\"]\n");
-        EXPECT_NE(prefabMessage.find(std::string("Entity id \"") + id + "\" at line 3"), std::string::npos)
-            << prefabMessage;
+        const std::string prefabMessage = ReasonOfTheRefusedPrefab(
+            "id_separator",
+            std::string("[prefab version=1]\n[entity id=\"root\"]\n[entity id=\"") + id + "\" parent=\"root\"]\n");
+        EXPECT_TRUE(prefabMessage.starts_with(std::string("3: Entity id \"") + id + "\" at line 3")) << prefabMessage;
+        EXPECT_NE(prefabMessage.find("Rename it, for example to \"a_b\""), std::string::npos) << prefabMessage;
     }
-}
-
-// An id in a prefab file is at most 46 characters, so the hashed scene identity keeps it whole; a
-// 47-character id is refused with the fix. A scene keeps the 63-character limit of the tag.
-TEST(SceneIO, PrefabIdLongerThan46CharactersIsRefused)
-{
-    const std::string id47(47, 'a');
-    const std::string message = LoadErrorForPrefab(
-        "long_id", "[prefab version=1]\n[entity id=\"root\"]\n[entity id=\"" + id47 + "\" parent=\"root\"]\n");
-    EXPECT_NE(message.find("is 47 characters"), std::string::npos) << message;
-    EXPECT_NE(message.find("Shorten the id to 46 characters"), std::string::npos) << message;
-
-    EXPECT_EQ(LoadErrorForPrefab("id_46", "[prefab version=1]\n[entity id=\"root\"]\n[entity id=\"" +
-                                              std::string(46, 'a') + "\" parent=\"root\"]\n"),
-              "");
 }
 
 // The policies SaveThenLoad_NavigationSourcePolicyOnEntitiesAndPrefabs authors, as `world` holds them.
@@ -10765,6 +12031,70 @@ TEST(SceneIO, Save_PreservesSubsceneInstanceAndDoesNotFlatten)
     EXPECT_NE(saved.find("[subscene id=\"area\""), std::string::npos);
     EXPECT_NE(saved.find("offset = (100, 0, 0)"), std::string::npos);
     EXPECT_EQ(saved.find("[entity id=\"area.root\""), std::string::npos);
+}
+
+// A scene may name its subscene by the path alone. A save into another file adds the GUID, and the next saves into that
+// file change nothing. A save into the scene itself keeps the line as a person wrote it.
+TEST(SceneIO, Save_WritesTheResourceOfASubsceneOnceIntoAFileThatIsSavedAgain)
+{
+    const auto dir = std::filesystem::temp_directory_path() / "GameEngine_SceneIOTests";
+    const auto scenePath = MakeTempPath("subscene_by_path.scene");
+    const auto slotPath = MakeTempPath("subscene_by_path_slot.scene");
+    std::filesystem::remove(slotPath);
+    ASSERT_TRUE(WriteFile(dir / "town.scene", "[scene name=\"Town\" version=1]\n[entity id=\"root\"]\nName.value = \"Town\"\n"));
+    const std::string line = "[resource id=\"town\" path=\"town.scene\"]\n";
+    ASSERT_TRUE(WriteFile(scenePath, "[scene name=\"Main\" version=1]\n" + line + "\n[subscene id=\"area\" source=\"town\"]\n"));
+
+    FakeAssetResolver resolver;
+    resolver.SetRoot(dir);
+    ECS::World world;
+    ASSERT_TRUE(Scene::ReadSceneInto(world, scenePath, {.AssetResolver = &resolver}));
+
+    std::array<std::string, 3> saves;
+    for (std::string& saved : saves)
+    {
+        ASSERT_TRUE(Scene::WriteSceneFile(world, slotPath, {.assetResolver = &resolver}));
+        ASSERT_TRUE(ReadFile(slotPath, saved));
+    }
+    const std::string guid = resolver.GetOrCreateAssetGuid(dir / "town.scene").ToString();
+    EXPECT_NE(saves[0].find(" path=\"town.scene\" guid=\"" + guid + "\"]\n"), std::string::npos) << saves[0];
+    EXPECT_EQ(saves[1], saves[0]);
+    EXPECT_EQ(saves[2], saves[0]);
+
+    for (int save = 0; save < 2; ++save)
+        ASSERT_TRUE(Scene::WriteSceneFile(world, scenePath, {.assetResolver = &resolver}));
+    std::string inPlace;
+    ASSERT_TRUE(ReadFile(scenePath, inPlace));
+    EXPECT_NE(inPlace.find(line), std::string::npos) << inPlace;
+    EXPECT_EQ(inPlace.find("[resource"), inPlace.rfind("[resource")) << inPlace;
+}
+
+// Nothing can name a [resource] without an id. A load accepts it, so a save does not lose it.
+TEST(SceneIO, Save_AResourceLineWithoutAnIdStaysAsItIs)
+{
+    const auto dir = std::filesystem::temp_directory_path() / "GameEngine_SceneIOTests";
+    const auto scenePath = MakeTempPath("resource_without_id.scene");
+    ASSERT_TRUE(WriteFile(dir / "town.scene", "[scene name=\"Town\" version=1]\n[entity id=\"root\"]\n"));
+    const std::string header = "[scene name=\"Main\" version=1]\n";
+    ASSERT_TRUE(WriteFile(scenePath, header + "[resource id=\"town\" path=\"town.scene\"]\n"
+                                              "[subscene id=\"area\" source=\"town\"]\n"));
+    ECS::World world;
+    ASSERT_TRUE(Scene::ReadSceneInto(world, scenePath));
+
+    const std::string lines = "[resource path=\"town.scene\"]\n[resource id=\"\" path=\"Wall.mat\"]\n";
+    ASSERT_TRUE(WriteFile(scenePath, header + lines));
+    std::array<std::string, 2> saves;
+    for (std::string& saved : saves)
+    {
+        ASSERT_TRUE(Scene::WriteSceneFile(world, scenePath));
+        ASSERT_TRUE(ReadFile(scenePath, saved));
+    }
+    EXPECT_NE(saves[0].find(lines), std::string::npos) << saves[0];
+    EXPECT_EQ(saves[1], saves[0]);
+
+    ECS::World again;
+    const Scene::SceneInstantiateResult readResult = Scene::ReadSceneInto(again, scenePath);
+    EXPECT_TRUE(readResult) << "the subscene has no line of its own: " << saves[0];
 }
 
 TEST(SceneIO, Save_PreservesCommentBlocksBeforeSections)
@@ -11077,9 +12407,6 @@ TEST(SceneIO, Save_PersistsDerivedEmbedIdentityOnFirstWrite)
 
     // Closing the round trip on the block that was migrated: the header this save
     // produced, read back, resolves to the identity the file started with.
-    // (Reloading the saved file wholesale would not test this — save rewrites the
-    // entity's `#mat` reference into a bare-GUID ref, so nothing resolves the embed
-    // id afterwards. That linkage gap predates persisted identity.)
     const size_t headerBegin = saved.find("[embed ");
     ASSERT_NE(headerBegin, std::string::npos);
     const size_t headerEnd = saved.find('\n', headerBegin);
@@ -11502,6 +12829,621 @@ TEST(SceneIO, EngineEmbedMaterializer_LoadsTextureSlot)
     const MaterialDocument& document = load.Material->GetDocument();
     ASSERT_TRUE(document.textures.contains("albedoMap"));
     EXPECT_EQ(document.textures.at("albedoMap"), textureGuid);
+}
+
+// One run of the program with a world. Its asset manager holds no material of an earlier run.
+class EmbeddedMaterialRun
+{
+  public:
+    explicit EmbeddedMaterialRun(FakeAssetResolver& resolver) : m_Resolver(resolver) {}
+
+    void Load(const std::filesystem::path& scenePath)
+    {
+        Scene::SceneEngineEmbedMaterializer materializer(m_Assets);
+        Scene::SceneReadOptions readOptions;
+        readOptions.AssetResolver = &m_Resolver;
+        Scene::SceneInstantiateOptions options;
+        options.EmbedMaterializer = &materializer;
+        const Scene::SceneInstantiateResult result = Scene::ReadSceneInto(m_World, scenePath, readOptions, options);
+        ASSERT_TRUE(result) << result.Error->message;
+        ASSERT_TRUE(result.Degradation.skips.empty()) << result.Degradation.skips[0].message;
+    }
+
+    // Saves the world to `target`, with the sections that `source` holds, and gives the text of the file.
+    void Save(const std::filesystem::path& source, const std::filesystem::path& target, std::string& text)
+    {
+        const std::optional<Scene::KeptSceneLines> kept = Scene::ReadKeptSceneLines(source, &m_Resolver);
+        ASSERT_TRUE(kept);
+        Save(*kept, target, text);
+    }
+
+    void Save(const Scene::KeptSceneLines& kept, const std::filesystem::path& target, std::string& text)
+    {
+        Scene::SceneWriteOptions options;
+        options.assetResolver = &m_Resolver;
+        options.keptLines = &kept;
+        const Scene::SceneIOResult result = Scene::WriteSceneFile(m_World, target, options);
+        ASSERT_TRUE(result) << result.Error->message;
+        ASSERT_TRUE(ReadFile(target, text));
+    }
+
+    // The roughness of the material of the entity `id`. Null when no loaded material is on it.
+    std::optional<MaterialValue> Roughness(std::string_view id)
+    {
+        const ECS::EntityHandle entity = FindByTag(m_World, std::string(id));
+        const auto* renderer = entity.IsValid() ? m_World.GetComponent<Components::MeshRenderer>(entity) : nullptr;
+        if (!renderer || !m_Assets.IsAssetLoaded(renderer->materialAssetGuid.ToGuid()))
+            return std::nullopt;
+        const auto material =
+            std::dynamic_pointer_cast<MaterialAsset>(m_Assets.GetAsset(renderer->materialAssetGuid.ToGuid()));
+        return material ? std::optional(material->GetDocument().properties.at("roughness")) : std::nullopt;
+    }
+
+  private:
+    FakeAssetResolver& m_Resolver;
+    AssetManager m_Assets;
+    ECS::World m_World;
+};
+
+// Open the scene, save it two times, close the program, open the scene again.
+TEST(SceneIO, Save_AMaterialOfTheSceneFileIsThereInTheNextRun)
+{
+    const TestUtils::ScopedTempDir root(TestUtils::MakeUniqueTempDirectory("SceneIOEmbedNextRun"));
+    const auto scenePath = root.Path() / "Yard.scene";
+    ASSERT_TRUE(WriteFile(scenePath, "[scene name=\"Yard\" version=1]\n\n"
+                                     "[embed id=\"red_paint\" type=\"Material\"]\nroughness = 0.25\n\n"
+                                     "[entity id=\"shed\"]\nMeshRenderer.material = #red_paint\n"));
+    FakeAssetResolver resolver;
+    resolver.SetRoot(root.Path());
+
+    std::string saved;
+    {
+        EmbeddedMaterialRun run(resolver);
+        ASSERT_NO_FATAL_FAILURE(run.Load(scenePath));
+        ASSERT_EQ(run.Roughness("shed"), MaterialValue(0.25f));
+        ASSERT_NO_FATAL_FAILURE(run.Save(scenePath, scenePath, saved));
+        ASSERT_NO_FATAL_FAILURE(run.Save(scenePath, scenePath, saved));
+        EXPECT_EQ(run.Roughness("shed"), MaterialValue(0.25f)) << "a save takes no material from the open scene";
+    }
+
+    EXPECT_NE(saved.find("MeshRenderer.material = #red_paint\n"), std::string::npos) << saved;
+    EmbeddedMaterialRun nextRun(resolver);
+    ASSERT_NO_FATAL_FAILURE(nextRun.Load(scenePath));
+    EXPECT_EQ(nextRun.Roughness("shed"), MaterialValue(0.25f)) << saved;
+}
+
+// The line of the entity has the GUID of the section in place of its name: the next save brings the material back.
+TEST(SceneIO, Save_AMaterialWhoseLineHasOnlyItsGuidIsBackInTheNextRun)
+{
+    const TestUtils::ScopedTempDir root(TestUtils::MakeUniqueTempDirectory("SceneIOEmbedGuidLine"));
+    const auto scenePath = root.Path() / "Yard.scene";
+    const std::string guid = GUID::Generate().ToString();
+    ASSERT_TRUE(WriteFile(scenePath, "[scene name=\"Yard\" version=1]\n\n[embed id=\"red_paint\" type=\"Material\" guid=\"" +
+                                         guid + "\"]\nroughness = 0.25\n\n[entity id=\"shed\"]\nMeshRenderer.material = [guid=\"" +
+                                         guid + "\"]\n"));
+    FakeAssetResolver resolver;
+    resolver.SetRoot(root.Path());
+
+    std::string saved;
+    {
+        EmbeddedMaterialRun run(resolver);
+        ASSERT_NO_FATAL_FAILURE(run.Load(scenePath));
+        EXPECT_FALSE(run.Roughness("shed").has_value()) << "only a line with a name builds the material";
+        ASSERT_NO_FATAL_FAILURE(run.Save(scenePath, scenePath, saved));
+    }
+
+    EmbeddedMaterialRun nextRun(resolver);
+    ASSERT_NO_FATAL_FAILURE(nextRun.Load(scenePath));
+    EXPECT_EQ(nextRun.Roughness("shed"), MaterialValue(0.25f)) << saved;
+}
+
+// Save As, then one more save of the new file in the same run. One material is in the scene file, one in a file that
+// the scene includes, and neither section has a `guid`.
+TEST(SceneIO, Save_UnderAnotherNameKeepsTheMaterialsOfTheFileAndOfAnInclude)
+{
+    const TestUtils::ScopedTempDir root(TestUtils::MakeUniqueTempDirectory("SceneIOEmbedSaveAs"));
+    const auto scenePath = root.Path() / "Yard.scene";
+    const auto copyPath = root.Path() / "Yard Copy.scene";
+    ASSERT_TRUE(WriteFile(root.Path() / "Paints.scene", "[scene name=\"Paints\" version=1]\n\n"
+                                                        "[embed id=\"blue_paint\" type=\"Material\"]\n"
+                                                        "roughness = 0.75\n"));
+    ASSERT_TRUE(WriteFile(scenePath, "[scene name=\"Yard\" version=1]\n\n[include path=\"Paints.scene\"]\n\n"
+                                     "[embed id=\"red_paint\" type=\"Material\"]\nroughness = 0.25\n\n"
+                                     "[entity id=\"shed\"]\nMeshRenderer.material = #red_paint\n\n"
+                                     "[entity id=\"gate\"]\nMeshRenderer.material = #blue_paint\n"));
+    FakeAssetResolver resolver;
+    resolver.SetRoot(root.Path());
+
+    std::string saved;
+    {
+        EmbeddedMaterialRun run(resolver);
+        ASSERT_NO_FATAL_FAILURE(run.Load(scenePath));
+        ASSERT_NO_FATAL_FAILURE(run.Save(scenePath, copyPath, saved));
+        ASSERT_NO_FATAL_FAILURE(run.Save(copyPath, copyPath, saved));
+    }
+
+    EmbeddedMaterialRun nextRun(resolver);
+    ASSERT_NO_FATAL_FAILURE(nextRun.Load(copyPath));
+    EXPECT_EQ(nextRun.Roughness("shed"), MaterialValue(0.25f)) << saved;
+    EXPECT_EQ(nextRun.Roughness("gate"), MaterialValue(0.75f)) << saved;
+}
+
+// A quoted value of a header line ends at the next quotation mark. On macOS and Linux, the name of a file can have one.
+TEST(SceneIO, Save_AQuotationMarkInTheNameOfTheFileLeavesASceneThatLoads)
+{
+    ECS::World world;
+    ASSERT_TRUE(world.Create(Components::MakeName("Shed")).IsValid());
+    const std::pair<const char*, const char*> firstLineByFile[] = {
+        {"The \"old\" yard.scene", "[scene version=1]"},
+        {"The old yard.scene", "[scene name=\"The old yard\" version=1]"}};
+    for (const auto& [name, firstLine] : firstLineByFile)
+    {
+        SCOPED_TRACE(name);
+        Scene::SceneWriteOptions options;
+        options.preservePrefabInstances = false;
+        std::string text;
+        const Scene::SceneIOResult made = Scene::MakeSceneFileText(world, name, Scene::KeptSceneLines{}, options,
+                                                                   Scene::SceneTextUse::File, text);
+        ASSERT_TRUE(made) << made.Error->message;
+        EXPECT_EQ(text.substr(0, text.find('\n')), firstLine);
+        Scene::SceneDoc document;
+        std::string error;
+        ASSERT_TRUE(Scene::ParseDocument(name, text, document, &error)) << error << " in\n" << text;
+        EXPECT_EQ(document.name, PathToNativeUtf8(std::filesystem::path(name).stem()));
+        EXPECT_EQ(document.entities.size(), 1u) << text;
+    }
+}
+
+// The save is refused only where the path to the include has the character: in another folder.
+TEST(SceneIO, SaveAsRefusal_NamesAnIncludePathThatNoLineCanHoldAndAMissingInclude)
+{
+    ECS::World world;
+    const std::filesystem::path project = std::filesystem::temp_directory_path() / "SceneIOQuotationMark";
+    Scene::KeptSceneLines kept{{}, "[scene name=\"House\" version=1]\n[include path=\"Paints.scene\"]\n"};
+    for (const char* folder : {"The \"old\" town", "The\told town"})
+    {
+        kept.File = project / folder / "House.scene";
+        const std::string refusal = Scene::DescribeSaveAsRefusal(world, kept, project / "House.scene", nullptr);
+        EXPECT_NE(refusal.find(std::string(folder) + "/Paints.scene"), std::string::npos) << refusal;
+        EXPECT_EQ(Scene::DescribeSaveAsRefusal(world, kept, kept.File.parent_path() / "Mill.scene", nullptr), "");
+    }
+    kept.File = project / "Town" / "House.scene";
+    EXPECT_EQ(Scene::DescribeSaveAsRefusal(world, kept, project / "House.scene", nullptr), "");
+
+    // The include is not on the disk. The new scene would still include itself.
+    const std::string use = Scene::DescribeSaveAsRefusal(world, kept, project / "Town" / "Paints.scene", nullptr);
+    EXPECT_NE(use.find("uses this file as an include"), std::string::npos) << use;
+}
+
+#ifndef _WIN32 // no file name on Windows has a quotation mark
+// The new scene names the prefab, the subscene and the material by their GUIDs alone, and the next run finds them.
+TEST(SceneIO, Save_AssetsWithAQuotationMarkInTheirPathsAreThereInTheNextRun)
+{
+    const TestUtils::ScopedTempDir root(TestUtils::MakeUniqueTempDirectory("SceneIOQuotedAssets"));
+    FakeAssetResolver resolver;
+    resolver.SetRoot(root.Path());
+    const GUID crate = GUID::Generate();
+    const GUID yard = GUID::Generate();
+    const GUID brick = GUID::Generate();
+    resolver.Bind(crate, "The \"old\" crate.prefab", AssetType::Prefab);
+    resolver.Bind(yard, "The \"old\" yard.scene", AssetType::Scene);
+    resolver.Bind(brick, "The \"old\" brick.material", AssetType::Material);
+    ASSERT_TRUE(WriteFile(root.Path() / "The \"old\" crate.prefab", "[prefab version=1]\n\n[entity id=\"root\"]\n"));
+    ASSERT_TRUE(WriteFile(root.Path() / "The \"old\" yard.scene",
+                          "[scene name=\"Yard\" version=1]\n\n[entity id=\"well\"]\n"));
+
+    ECS::World world;
+    ASSERT_TRUE(world.Create(Components::MakeSceneEntityTag("crate"), Components::PrefabInstance{crate}).IsValid());
+    Components::SceneSubsceneInstance subscene;
+    std::string_view("The \"old\" yard.scene").copy(subscene.sourcePath, sizeof(subscene.sourcePath) - 1);
+    yard.ToString().copy(subscene.sourceGuid, sizeof(subscene.sourceGuid) - 1);
+    ASSERT_TRUE(world.Create(Components::MakeSceneEntityTag("yard"), subscene).IsValid());
+    for (const char* id : {"wall", "floor"})
+    {
+        Components::MeshRenderer renderer;
+        renderer.materialAssetGuid.Set(brick);
+        ASSERT_TRUE(world.Create(Components::MakeSceneEntityTag(id), renderer).IsValid());
+    }
+
+    const auto scenePath = root.Path() / "House.scene";
+    const auto save = [&](ECS::World& saved)
+    {
+        Scene::SceneWriteOptions options;
+        options.assetResolver = &resolver;
+        std::vector<std::string> warnings;
+        {
+            ScopedEngineLogCapture capture(&warnings, Logger::LogLevel::Warning);
+            const Scene::SceneIOResult result = Scene::WriteSceneFile(saved, scenePath, options);
+            ASSERT_TRUE(result) << result.Error->message;
+        }
+        std::erase_if(warnings, [](const std::string& line) { return line.find("GUID alone") == std::string::npos; });
+        ASSERT_EQ(warnings.size(), 1u) << "one line for the save, not one for each object";
+        EXPECT_NE(warnings[0].find("'The \"old\" brick.material' and 2 others. Rename"), std::string::npos)
+            << warnings[0];
+    };
+    ASSERT_NO_FATAL_FAILURE(save(world));
+
+    // The second round saves the scene that was loaded, over its own file.
+    for (const char* run : {"the next run", "the run after a second save"})
+    {
+        SCOPED_TRACE(run);
+        Scene::SceneReadOptions readOptions;
+        readOptions.AssetResolver = &resolver;
+        ECS::World loaded;
+        const Scene::SceneInstantiateResult result = Scene::ReadSceneInto(loaded, scenePath, readOptions);
+        ASSERT_TRUE(result) << result.Error->message;
+        EXPECT_TRUE(result.Degradation.skips.empty()) << result.Degradation.skips[0].message;
+        const auto* instance = loaded.GetComponent<Components::PrefabInstance>(FindByTag(loaded, "crate"));
+        ASSERT_NE(instance, nullptr);
+        EXPECT_EQ(instance->Source, crate);
+        EXPECT_TRUE(FindByTag(loaded, "yard.well").IsValid());
+        const auto* renderer = loaded.GetComponent<Components::MeshRenderer>(FindByTag(loaded, "wall"));
+        ASSERT_NE(renderer, nullptr);
+        EXPECT_EQ(renderer->materialAssetGuid.ToGuid(), brick);
+        ASSERT_NO_FATAL_FAILURE(save(loaded));
+    }
+
+    // The user renames two of the files, as the Console says. Their lines have a path again.
+    std::filesystem::rename(root.Path() / "The \"old\" crate.prefab", root.Path() / "Crate.prefab");
+    std::filesystem::rename(root.Path() / "The \"old\" yard.scene", root.Path() / "Yard.scene");
+    resolver.Unbind(crate);
+    resolver.Unbind(yard);
+    resolver.Bind(crate, "Crate.prefab", AssetType::Prefab);
+    resolver.Bind(yard, "Yard.scene", AssetType::Scene);
+    Scene::SceneWriteOptions options;
+    options.assetResolver = &resolver;
+    ASSERT_TRUE(Scene::WriteSceneFile(world, scenePath, options));
+    std::string text;
+    ASSERT_TRUE(ReadFile(scenePath, text));
+    EXPECT_NE(text.find("path=\"Crate.prefab\" guid=\"" + crate.ToString() + "\"]"), std::string::npos) << text;
+    EXPECT_NE(text.find("path=\"Yard.scene\" guid=\"" + yard.ToString() + "\"]"), std::string::npos) << text;
+}
+#endif
+
+// Without a GUID there is no other name for the asset. An autosave that writes no file would lose the other objects
+// too, so it leaves only the sky out. A subscene stops each save, because no load would take the file.
+TEST(SceneIO, Save_AnAssetWithoutAGuidWhosePathNoLineCanHoldIsRefused)
+{
+    ECS::World sky;
+    Components::Skybox skybox;
+    std::string_view("The \"old\" sky.hdr").copy(skybox.HDRIPath, sizeof(skybox.HDRIPath) - 1);
+    ASSERT_TRUE(sky.Create(Components::MakeSceneEntityTag("sky"), skybox).IsValid());
+    ECS::World town;
+    Components::SceneSubsceneInstance subscene;
+    std::string_view("The \"old\" yard.scene").copy(subscene.sourcePath, sizeof(subscene.sourcePath) - 1);
+    ASSERT_TRUE(town.Create(Components::MakeSceneEntityTag("yard"), subscene).IsValid());
+
+    Scene::SceneWriteOptions autosave;
+    autosave.backupOf = "Yard.scene";
+    std::string text;
+    const auto save = [&text](ECS::World& world, const Scene::SceneWriteOptions& options)
+    {
+        return Scene::MakeSceneFileText(world, "Yard.scene", Scene::KeptSceneLines{}, options, Scene::SceneTextUse::File,
+                                        text);
+    };
+    const Scene::SceneIOResult refused = save(sky, {});
+    ASSERT_FALSE(refused);
+    EXPECT_NE(refused.Error->message.find("'The \"old\" sky.hdr'"), std::string::npos) << refused.Error->message;
+    EXPECT_TRUE(save(sky, autosave));
+    EXPECT_FALSE(save(town, {}));
+    EXPECT_FALSE(save(town, autosave));
+}
+
+// A load takes the identity of a material without a `guid` from the asset at the path of the scene. The kept lines hold
+// it, so a save finds the material also when another asset is at that path now.
+TEST(SceneIO, Save_TheKeptLinesNameTheMaterialAfterAnotherAssetTookThePath)
+{
+    const TestUtils::ScopedTempDir root(TestUtils::MakeUniqueTempDirectory("SceneIOKeptIdentity"));
+    const auto scenePath = root.Path() / "Yard.scene";
+    ASSERT_TRUE(WriteFile(scenePath, "[scene name=\"Yard\" version=1]\n\n"
+                                     "[embed id=\"red_paint\" type=\"Material\"]\nroughness = 0.25\n\n"
+                                     "[entity id=\"shed\"]\nMeshRenderer.material = #red_paint\n"));
+    FakeAssetResolver resolver;
+    resolver.SetRoot(root.Path());
+    EmbeddedMaterialRun run(resolver);
+    ASSERT_NO_FATAL_FAILURE(run.Load(scenePath));
+    const std::optional<Scene::KeptSceneLines> kept = Scene::ReadKeptSceneLines(scenePath, &resolver);
+    ASSERT_TRUE(kept);
+    resolver.Bind(GUID::Generate(), "Yard.scene", AssetType::Scene);
+
+    std::string saved;
+    ASSERT_NO_FATAL_FAILURE(run.Save(*kept, scenePath, saved));
+    EXPECT_NE(saved.find("MeshRenderer.material = #red_paint\n"), std::string::npos) << saved;
+    EmbeddedMaterialRun nextRun(resolver);
+    ASSERT_NO_FATAL_FAILURE(nextRun.Load(scenePath)) << saved;
+    EXPECT_EQ(nextRun.Roughness("shed"), MaterialValue(0.25f)) << saved;
+}
+
+// A newer editor or another tool wrote sections of its own into the scene. A save, a save under another name and an
+// autosave backup have them word for word, once, in their order.
+TEST(SceneIO, Save_KeepsTheSectionsOfATypeThatTheLoaderDoesNotKnow)
+{
+    const TestUtils::ScopedTempDir root(TestUtils::MakeUniqueTempDirectory("SceneIOUnknownSections"));
+    const auto scenePath = root.Path() / "Yard.scene";
+    const std::string unknownSections = "; painted by hand\n"
+                                        "[tile_map id=\"ground\" width=2]\n"
+                                        "; the path to the shed\n"
+                                        "row0 = \"gd\"\n"
+                                        "tint = #ff8800\n\n"
+                                        "; under the grass\n"
+                                        "[tile_map_layer index=0]\n"
+                                        "visible = true\n\n"
+                                        "; over the grass\n"
+                                        "[tile_map_layer index=1]\n"
+                                        "visible = false\n";
+    ASSERT_TRUE(WriteFile(scenePath, "[scene name=\"Yard\" version=1]\n\n" + unknownSections +
+                                         "\n; keep the shed locked\n[entity id=\"shed\"]\nName.value = \"Shed\"\n"));
+    ECS::World world;
+    ASSERT_TRUE(Scene::ReadSceneInto(world, scenePath, Scene::SceneReadOptions{}));
+    const std::optional<Scene::KeptSceneLines> kept = Scene::ReadKeptSceneLines(scenePath, nullptr);
+    ASSERT_TRUE(kept);
+
+    const auto expectSections = [&](const std::filesystem::path& file, const Scene::SceneWriteOptions& options)
+    {
+        SCOPED_TRACE(file.filename().string());
+        std::string saved;
+        ASSERT_TRUE(Scene::WriteSceneFile(world, file, options));
+        ASSERT_TRUE(ReadFile(file, saved));
+        EXPECT_NE(saved.find(unknownSections), std::string::npos) << saved;
+        EXPECT_EQ(saved.find("[tile_map "), saved.rfind("[tile_map ")) << saved;
+        EXPECT_NE(saved.find("; keep the shed locked\n[entity id=\"shed\"]"), std::string::npos) << saved;
+        std::string savedAgain;
+        ASSERT_TRUE(Scene::WriteSceneFile(world, file, options));
+        ASSERT_TRUE(ReadFile(file, savedAgain));
+        EXPECT_EQ(savedAgain, saved);
+        ECS::World reopened;
+        EXPECT_TRUE(Scene::ReadSceneInto(reopened, file, Scene::SceneReadOptions{})) << saved;
+    };
+    const Scene::SceneHierarchyUi hierarchy{};
+    const Scene::SceneEditorCamera camera{};
+    Scene::SceneWriteOptions options{};
+    options.hierarchyUi = &hierarchy;
+    options.editorCamera = &camera;
+    expectSections(scenePath, options);
+    options.keptLines = &*kept;
+    expectSections(root.Path() / "Copy.scene", options);
+    options.backupOf = "Yard.scene";
+    expectSections(root.Path() / "Backup.scene", options);
+}
+
+// The last section of an unknown type is directly before the sections of the editor, so a comment at its end is before
+// [hierarchy_ui]. A save of a game writes no section of the editor.
+TEST(SceneIO, Save_KeepsTheCommentsBeforeTheSectionsOfTheEditor)
+{
+    const TestUtils::ScopedTempDir root(TestUtils::MakeUniqueTempDirectory("SceneIOEditorComments"));
+    const auto scenePath = root.Path() / "Yard.scene";
+    ASSERT_TRUE(WriteFile(scenePath, "[scene name=\"Yard\" version=1]\n\n"
+                                     "[tile_map id=\"ground\"]\n"
+                                     "row0 = \"gd\"\n"
+                                     "; redo the north corner\n\n"
+                                     "[hierarchy_ui]\nexpanded = \"\"\n\n"
+                                     "; the view from the gate\n"
+                                     "[editor_camera]\ndistance = 3\n\n"
+                                     "; the end\n"));
+    ECS::World world;
+    const Scene::SceneHierarchyUi hierarchy{};
+    const Scene::SceneEditorCamera camera{};
+    Scene::SceneWriteOptions options{};
+    options.hierarchyUi = &hierarchy;
+    options.editorCamera = &camera;
+    std::string saved;
+    for (int save = 1; save <= 2; ++save)
+    {
+        ASSERT_TRUE(Scene::WriteSceneFile(world, scenePath, options));
+        ASSERT_TRUE(ReadFile(scenePath, saved));
+        EXPECT_NE(saved.find("\n; redo the north corner\n[hierarchy_ui]\n"), std::string::npos) << saved;
+        EXPECT_NE(saved.find("\n; the view from the gate\n[editor_camera]\n"), std::string::npos) << saved;
+        EXPECT_TRUE(saved.ends_with("\n\n; the end\n")) << saved;
+    }
+    for (int save = 1; save <= 2; ++save)
+    {
+        ASSERT_TRUE(Scene::WriteSceneFile(world, scenePath, Scene::SceneWriteOptions{}));
+        ASSERT_TRUE(ReadFile(scenePath, saved));
+        EXPECT_TRUE(saved.ends_with("\n\n; redo the north corner\n; the view from the gate\n; the end\n")) << saved;
+    }
+}
+
+// The kept lines are a small part of a large scene: no line of an object is in them. The file has a section of each
+// type that a load reads, and none of them counts as one of an unknown type.
+TEST(SceneIO, KeptSceneLines_AreTheCommentsAndTheSectionsThatNoObjectHolds)
+{
+    const TestUtils::ScopedTempDir root(TestUtils::MakeUniqueTempDirectory("SceneIOKeptLines"));
+    const auto scenePath = root.Path() / "Yard.scene";
+    ASSERT_TRUE(WriteFile(scenePath, "; the yard behind the house\n"
+                                     "[scene name=\"Yard\" version=1]\n\n"
+                                     "[include path=\"Paints.scene\"]\n"
+                                     "[resource id=\"crate\" path=\"Crate.prefab\"]\n\n"
+                                     "; the paint of the shed\n"
+                                     "[embed id=\"red_paint\" type=\"Material\"]\n"
+                                     "; no shine\n"
+                                     "roughness = 0.25\n\n"
+                                     "; keep the shed locked\n"
+                                     "[entity id=\"shed\"]\n"
+                                     "; in the body of an object\n"
+                                     "Name.value = \"Shed\"\n\n"
+                                     "[entity id=\"gate\"]\n"
+                                     "Name.value = \"Gate\"\n\n"
+                                     "[prefab id=\"box\" source=\"crate\"]\n"
+                                     "Name.value = \"Box\"\n\n"
+                                     "[subscene id=\"cellar\" source=\"crate\"]\n"
+                                     "offset = (0, -3, 0)\n\n"
+                                     "[hierarchy_ui]\n"
+                                     "expanded = \"shed\"\n\n"
+                                     "[editor_camera]\n"
+                                     "distance = 3\n\n"
+                                     "; the end\n"));
+    const std::optional<Scene::KeptSceneLines> kept = Scene::ReadKeptSceneLines(scenePath, nullptr);
+    ASSERT_TRUE(kept);
+    EXPECT_EQ(kept->File, scenePath);
+    EXPECT_EQ(kept->Text, "; the yard behind the house\n"
+                          "[scene name=\"Yard\" version=1]\n"
+                          "\n[include path=\"Paints.scene\"]\n"
+                          "[resource id=\"crate\" path=\"Crate.prefab\"]\n"
+                          "\n; the paint of the shed\n"
+                          "[embed id=\"red_paint\" type=\"Material\"]\n"
+                          "; no shine\n"
+                          "roughness = 0.25\n"
+                          "\n; keep the shed locked\n"
+                          "[entity id=\"shed\"]\n"
+                          "\n; the end\n");
+
+    // A write that broke off leaves an empty file, and a file with another content is no scene. No load reads the last
+    // text: a save that kept its broken header behind the material would write a file that does not open.
+    for (const char* text : {"", "\n; a comment only\n", "roughness = 0.25\n[scene name=\"Yard\" version=1]\n",
+                             "[entity id=\"shed\"]\n",
+                             "[scene name=\"Yard\" version=1]\n[embed id=\"red_paint\" type=\"Material\"]\n"
+                             "roughness = 0.25\n[entity id=\"shed\"\nName.value = \"Shed\"\n"})
+    {
+        ASSERT_TRUE(WriteFile(scenePath, text));
+        EXPECT_FALSE(Scene::ReadKeptSceneLines(scenePath, nullptr)) << text;
+    }
+    EXPECT_FALSE(Scene::ReadKeptSceneLines(root.Path() / "Gone.scene", nullptr));
+}
+
+// One folder can have two texts: in other letters where the disk ignores the letter case, or through a link. A volume
+// that keeps the letter case has only the link, and Windows can refuse to make one.
+TEST(SceneIO, Save_OfASceneThatWasOpenedByAnotherTextOfItsFolderKeepsTheIncludePath)
+{
+    const TestUtils::ScopedTempDir root(TestUtils::MakeUniqueTempDirectory("SceneIOIncludeSpelling"));
+    const std::filesystem::path scene = std::filesystem::path("Scenes") / "Yard.scene";
+    std::filesystem::create_directories(root.Path() / "Scenes" / "Shared");
+    std::filesystem::create_directories(root.Path() / "Levels" / "Night");
+    ASSERT_TRUE(WriteFile(root.Path() / "Scenes" / "Shared" / "Paints.scene",
+                          "[scene name=\"Paints\" version=1]\n\n[embed id=\"blue_paint\" type=\"Material\"]\n"
+                          "roughness = 0.75\n"));
+    ASSERT_TRUE(WriteFile(root.Path() / scene, "[scene name=\"Yard\" version=1]\n\n"
+                                               "[include path=\"Shared/Paints.scene\"]\n\n"
+                                               "[entity id=\"gate\"]\nMeshRenderer.material = #blue_paint\n"));
+    std::error_code noLink;
+    std::filesystem::create_directory_symlink(root.Path(), root.Path() / "Again", noLink);
+    FakeAssetResolver resolver;
+    resolver.SetRoot(root.Path());
+
+    int texts = 0;
+    for (const std::filesystem::path& opened :
+         {FoldPathCase(root.Path() / scene, PathLetterCase::Ignored), root.Path() / "Again" / scene})
+    {
+        SCOPED_TRACE(PathToUtf8(opened));
+        if (!std::filesystem::exists(opened))
+            continue;
+        ++texts;
+        EmbeddedMaterialRun run(resolver);
+        ASSERT_NO_FATAL_FAILURE(run.Load(opened));
+        std::string saved;
+        ASSERT_NO_FATAL_FAILURE(run.Save(opened, root.Path() / "Scenes" / "Copy.scene", saved));
+        EXPECT_NE(saved.find("[include path=\"Shared/Paints.scene\"]\n"), std::string::npos) << saved;
+        ASSERT_NO_FATAL_FAILURE(run.Save(opened, root.Path() / "Levels" / "Night" / "Yard.scene", saved));
+        EXPECT_NE(saved.find("[include path=\"../../Scenes/Shared/Paints.scene\"]\n"), std::string::npos) << saved;
+    }
+    EXPECT_GT(texts, 0);
+}
+
+// The path of an [include] is relative to the file that holds the line, so a copy in another folder has another path to
+// the same file.
+TEST(SceneIO, Save_InAnotherFolderNamesTheSameIncludedFile)
+{
+    const TestUtils::ScopedTempDir root(TestUtils::MakeUniqueTempDirectory("SceneIOIncludeSaveAs"));
+    const auto scenePath = root.Path() / "Scenes" / "Yard.scene";
+    const auto copyPath = root.Path() / "Levels" / "Night" / "Yard.scene";
+    std::filesystem::create_directories(root.Path() / "Scenes" / "Shared");
+    std::filesystem::create_directories(copyPath.parent_path());
+    ASSERT_TRUE(WriteFile(root.Path() / "Scenes" / "Shared" / "Paints.scene",
+                          "[scene name=\"Paints\" version=1]\n\n[embed id=\"blue_paint\" type=\"Material\"]\n"
+                          "roughness = 0.75\n"));
+    ASSERT_TRUE(WriteFile(scenePath, "[scene name=\"Yard\" version=1]\n\n[include path=\"Shared/Paints.scene\"]\n\n"
+                                     "[entity id=\"gate\"]\nMeshRenderer.material = #blue_paint\n"));
+    FakeAssetResolver resolver;
+    resolver.SetRoot(root.Path());
+
+    std::string saved;
+    {
+        EmbeddedMaterialRun run(resolver);
+        ASSERT_NO_FATAL_FAILURE(run.Load(scenePath));
+        ASSERT_NO_FATAL_FAILURE(run.Save(scenePath, copyPath, saved));
+        EXPECT_NE(saved.find("[include path=\"../../Scenes/Shared/Paints.scene\"]\n"), std::string::npos) << saved;
+        ASSERT_NO_FATAL_FAILURE(run.Save(copyPath, copyPath, saved));
+    }
+
+    EmbeddedMaterialRun nextRun(resolver);
+    ASSERT_NO_FATAL_FAILURE(nextRun.Load(copyPath)) << saved;
+    EXPECT_EQ(nextRun.Roughness("gate"), MaterialValue(0.75f)) << saved;
+}
+
+// An instance of a prefab in the scene wears a material of the scene file: the override keeps its `#` line.
+TEST(SceneIO, Save_AnOverrideKeepsTheMaterialOfTheSceneFile)
+{
+    const TestUtils::ScopedTempDir root(TestUtils::MakeUniqueTempDirectory("SceneIOEmbedOverride"));
+    const auto scenePath = root.Path() / "Yard.scene";
+    ASSERT_TRUE(WriteFile(root.Path() / "Crate.prefab", "[prefab version=1]\n\n[entity id=\"root\"]\n"
+                                                        "Name.value = \"Crate\"\nMeshRenderer.receiveShadows = true\n"));
+    ASSERT_TRUE(WriteFile(scenePath, "[scene name=\"Yard\" version=1]\n\n"
+                                     "[resource id=\"crate\" path=\"Crate.prefab\"]\n\n"
+                                     "[embed id=\"red_paint\" type=\"Material\"]\nroughness = 0.25\n\n"
+                                     "[prefab id=\"crate1\" source=\"crate\"]\n"
+                                     "MeshRenderer.material = #red_paint\n"));
+    FakeAssetResolver resolver;
+    resolver.SetRoot(root.Path());
+
+    std::string saved;
+    {
+        EmbeddedMaterialRun run(resolver);
+        ASSERT_NO_FATAL_FAILURE(run.Load(scenePath));
+        ASSERT_EQ(run.Roughness("crate1"), MaterialValue(0.25f));
+        ASSERT_NO_FATAL_FAILURE(run.Save(scenePath, scenePath, saved));
+    }
+
+    EmbeddedMaterialRun nextRun(resolver);
+    ASSERT_NO_FATAL_FAILURE(nextRun.Load(scenePath));
+    EXPECT_EQ(nextRun.Roughness("crate1"), MaterialValue(0.25f)) << saved;
+}
+
+// A load refuses a file in which a resource and an embed have one id. The line that a save adds for a prefab takes
+// another id.
+TEST(SceneIO, Save_ANewResourceDoesNotTakeTheIdOfAMaterialOfTheFile)
+{
+    const TestUtils::ScopedTempDir root(TestUtils::MakeUniqueTempDirectory("SceneIOEmbedResourceId"));
+    const auto scenePath = root.Path() / "Yard.scene";
+    const auto paintsPath = root.Path() / "Paints.scene";
+    ASSERT_TRUE(WriteFile(root.Path() / "Crate.prefab", "[prefab version=1]\n\n[entity id=\"root\"]\n"
+                                                        "Name.value = \"Crate\"\n"));
+    ASSERT_TRUE(WriteFile(scenePath, "[scene name=\"Yard\" version=1]\n\n"
+                                     "[resource id=\"crate\" path=\"Crate.prefab\"]\n\n"
+                                     "[prefab id=\"crate1\" source=\"crate\"]\n"));
+    ASSERT_TRUE(WriteFile(paintsPath, "[scene name=\"Paints\" version=1]\n\n"
+                                      "[embed id=\"res_1\" type=\"Material\"]\nroughness = 0.25\n"));
+    FakeAssetResolver resolver;
+    resolver.SetRoot(root.Path());
+
+    EmbeddedMaterialRun run(resolver);
+    ASSERT_NO_FATAL_FAILURE(run.Load(scenePath));
+    std::string saved;
+    ASSERT_NO_FATAL_FAILURE(run.Save(paintsPath, root.Path() / "Out.scene", saved));
+    EXPECT_NE(saved.find("[embed id=\"res_1\""), std::string::npos) << saved;
+    EXPECT_NE(saved.find("[resource id=\"res_2\" path=\"Crate.prefab\""), std::string::npos) << saved;
+}
+
+// The included file has the first id that a save gives to a resource. The scene opens again after its save.
+TEST(SceneIO, Save_ANewResourceDoesNotTakeTheIdOfAResourceOfAnInclude)
+{
+    const TestUtils::ScopedTempDir root(TestUtils::MakeUniqueTempDirectory("SceneIOIncludeResourceId"));
+    const auto scenePath = root.Path() / "Yard.scene";
+    ASSERT_TRUE(WriteFile(root.Path() / "Crate.prefab", "[prefab version=1]\n\n[entity id=\"root\"]\n"
+                                                        "Name.value = \"Crate\"\n"));
+    ASSERT_TRUE(WriteFile(root.Path() / "Parts.scene", "[scene name=\"Parts\" version=1]\n\n"
+                                                       "[resource id=\"res_1\" path=\"Crate.prefab\"]\n"));
+    ASSERT_TRUE(WriteFile(scenePath, "[scene name=\"Yard\" version=1]\n\n[include path=\"Parts.scene\"]\n\n"
+                                     "[prefab id=\"crate1\" source=\"res_1\"]\n"));
+    FakeAssetResolver resolver;
+    resolver.SetRoot(root.Path());
+
+    std::string saved;
+    EmbeddedMaterialRun run(resolver);
+    ASSERT_NO_FATAL_FAILURE(run.Load(scenePath));
+    ASSERT_NO_FATAL_FAILURE(run.Save(scenePath, scenePath, saved));
+    EXPECT_NE(saved.find("[resource id=\"res_2\" path=\"Crate.prefab\""), std::string::npos) << saved;
+
+    EmbeddedMaterialRun nextRun(resolver);
+    ASSERT_NO_FATAL_FAILURE(nextRun.Load(scenePath)) << saved;
 }
 
 TEST(SceneIO, EngineEmbedMaterializer_RefusedEmbedNamesTheSceneAndTheEmbed)
@@ -12095,29 +14037,8 @@ TEST(SceneIO, ParseFails_WhenSubsceneEnabledIsNotBool)
 
 TEST(SceneIO, PrefabFileWithNoRootIsRefused)
 {
-    const auto dir = std::filesystem::temp_directory_path() / "GameEngine_SceneIOTests";
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-
-    const auto bpPath = (dir / "empty.prefab").lexically_normal();
-    const auto scenePath = (dir / "scene_uses_empty_bp.scene").lexically_normal();
-
-    const std::string bp =
-        "[prefab name=\"Empty\" version=1]\n";
-    ASSERT_TRUE(WriteFile(bpPath, bp));
-
-    const std::string scene =
-        "[scene name=\"Main\" version=1]\n"
-        "[resource id=\"bp\" path=\"empty.prefab\"]\n"
-        "[prefab id=\"inst\" source=\"bp\"]\n";
-    ASSERT_TRUE(WriteFile(scenePath, scene));
-
-    ECS::World world;
-    const auto readResult = Scene::ReadSceneInto(world, scenePath, Scene::SceneReadOptions{});
-    ASSERT_FALSE(readResult);
-    const auto& err = *readResult.Error;
-    EXPECT_EQ(err.file.lexically_normal(), bpPath.lexically_normal());
-    EXPECT_NE(err.message.find("Prefab file has no root. Add one [entity id=\"root\"]"), std::string::npos) << err.message;
+    const std::string message = ReasonOfTheRefusedPrefab("empty", "[prefab name=\"Empty\" version=1]\n");
+    EXPECT_TRUE(message.starts_with("1: Prefab file has no root. Add one [entity id=\"root\"]")) << message;
 }
 
 TEST(SceneValue, ParseAssetRef_PathAndGuid)
@@ -12668,6 +14589,8 @@ TEST(SceneValue, FormatAssetRef_RoundTrips)
 TEST(SceneValue, FormatAssetRef_GuidOnly)
 {
     EXPECT_EQ(Scene::FormatAssetRef("", "abc"), "[guid=\"abc\"]");
+    EXPECT_EQ(Scene::FormatAssetRef("The \"old\" crate.fbx", "abc"), "[guid=\"abc\"]");
+    EXPECT_EQ(Scene::FormatAssetRef("Two\nlines.fbx", "abc"), "[guid=\"abc\"]");
 }
 
 TEST(SceneValue, FormatAssetRef_PathOnly)
@@ -12790,9 +14713,7 @@ static std::string SaveMatUserV2AndReadBack(HealHarness& h, const GUID& g, std::
 {
     ECS::World w;
     auto e = w.CreateEntity();
-    Components::SceneEntityTag tag{};
-    std::strcpy(tag.value, "ent");
-    w.AddComponentImmediate(e, tag);
+    w.AddComponentImmediate(e, Components::MakeSceneEntityTag("ent"));
     MatUserV2 mu{};
     SetMatUserV2(mu, g, path);
     w.AddComponentImmediate(e, mu);
@@ -12866,9 +14787,7 @@ TEST(SceneIO_HealOnSave, NoResolver_EmitsAuthoredFieldsAsIs)
 
     ECS::World w;
     auto e = w.CreateEntity();
-    Components::SceneEntityTag tag{};
-    std::strcpy(tag.value, "ent");
-    w.AddComponentImmediate(e, tag);
+    w.AddComponentImmediate(e, Components::MakeSceneEntityTag("ent"));
     MatUserV2 mu{};
     SetMatUserV2(mu, h.matGuid, "Materials/Mat.material");
     w.AddComponentImmediate(e, mu);
@@ -12914,6 +14833,229 @@ TEST(SceneIO_HealOnSave, AuthoredPathEqualToAssetRoot_SavesSingleDot)
     EXPECT_EQ(saved.find(h.projectRoot.generic_string()), std::string::npos) << saved;
 }
 
+// A path-only reference in a folder named "Café" gets its GUID on save. The code page spells
+// this name, but the path text is UTF-8. This test is red only on a machine whose code page is
+// not UTF-8.
+TEST(SceneIO_HealOnSave, PathOnlyInAFolderTheCodePageSpells_LooksUpGuid)
+{
+    HealHarness h("pathonly_cafe");
+    const std::string folderUtf8 = "Caf\xC3\xA9";
+    const GUID cafeGuid = GUID::Derive(GUID::Null(), "cafe-folder-material");
+    const std::filesystem::path relative = PathFromUtf8(folderUtf8) / "Mat.material";
+    h.resolver.Bind(cafeGuid, relative, AssetType::Material);
+    std::error_code error;
+    std::filesystem::create_directories(h.projectRoot / PathFromUtf8(folderUtf8), error);
+    ASSERT_FALSE(error) << error.message();
+    ASSERT_TRUE(WriteFile(h.projectRoot / relative, "{}"));
+
+    const std::string saved = SaveMatUserV2AndReadBack(h, GUID::Null(), folderUtf8 + "/Mat.material");
+    ASSERT_FALSE(saved.empty());
+    EXPECT_NE(saved.find(cafeGuid.ToString()), std::string::npos) << saved;
+}
+
+namespace
+{
+// Saves one MatUserV2 entity for each of `references` (tag, GUID, authored path) and returns the saved text.
+std::string SaveMatUserV2EntitiesAndReadBack(HealHarness& h,
+                                             std::span<const std::tuple<const char*, GUID, std::string_view>> references)
+{
+    ECS::World w;
+    for (const auto& [tagText, guid, path] : references)
+    {
+        const ECS::EntityHandle e = w.CreateEntity();
+        w.AddComponentImmediate(e, Components::MakeSceneEntityTag(tagText));
+        MatUserV2 mu{};
+        SetMatUserV2(mu, guid, path);
+        w.AddComponentImmediate(e, mu);
+    }
+    Scene::SceneWriteOptions opts;
+    opts.assetResolver = &h.resolver;
+    if (!Scene::WriteSceneFile(w, h.scenePath, opts))
+        return {};
+    std::string saved;
+    EXPECT_TRUE(ReadFile(h.scenePath, saved));
+    return saved;
+}
+
+// The paths that a save of `instances` instances of Crate.prefab resolves on disk. The prefab's two entities name
+// Materials/Mat.material and Materials/Other.material, and each instance swaps them, so a save writes all four lines.
+std::size_t CountDiskResolutionsOfACrateSave(HealHarness& h, const GUID& otherGuid, int instances)
+{
+    const std::string mat = "[path=\"Materials/Mat.material\" guid=\"" + h.matGuid.ToString() + "\"]";
+    const std::string other = "[path=\"Materials/Other.material\" guid=\"" + otherGuid.ToString() + "\"]";
+    EXPECT_TRUE(WriteFile(h.projectRoot / "Crate.prefab", "[prefab version=1]\n"
+                                                          "[entity id=\"root\"]\n"
+                                                          "MatUserV2.mat = " + mat + "\n"
+                                                          "[entity id=\"lid\" parent=\"root\"]\n"
+                                                          "MatUserV2.mat = " + other + "\n"));
+    std::string scene = "[scene name=\"Crates\" version=1]\n[resource id=\"p\" path=\"Crate.prefab\"]\n";
+    for (int index = 0; index < instances; ++index)
+        scene += "[prefab id=\"crate" + std::to_string(index) + "\" source=\"p\"]\nMatUserV2.mat = " + other +
+                 "\nlid/MatUserV2.mat = " + mat + "\n";
+    EXPECT_TRUE(WriteFile(h.scenePath, scene));
+    ECS::World world;
+    Scene::SceneReadOptions readOptions{};
+    readOptions.AssetResolver = &h.resolver;
+    const auto loaded = Scene::ReadSceneInto(world, h.scenePath, readOptions);
+    EXPECT_TRUE(loaded) << loaded.Error->message;
+
+    Scene::SceneWriteOptions writeOptions{};
+    writeOptions.assetResolver = &h.resolver;
+    const Scene::ScopedAssetPathResolutionCountForTesting resolutions;
+    const auto written = Scene::WriteSceneFile(world, h.projectRoot / "Saved.scene", writeOptions);
+    EXPECT_TRUE(written) << written.Error->message;
+    return resolutions.Count();
+}
+} // namespace
+
+// A save resolves each different asset path on disk once, whatever the count of prefab instances that name it: the
+// asset root, the prefab and its two materials, for one instance and for 16.
+TEST(SceneIO_HealOnSave, ASaveResolvesEachDifferentAssetPathOnDiskOnce)
+{
+    HealHarness h("resolveonce");
+    const GUID otherGuid = GUID::Derive(GUID::Null(), "other-material");
+    h.resolver.Bind(otherGuid, "Materials/Other.material", AssetType::Material);
+    ASSERT_TRUE(WriteFile(h.projectRoot / "Materials/Other.material", "{}"));
+
+    EXPECT_EQ(CountDiskResolutionsOfACrateSave(h, otherGuid, 1), 4u);
+    EXPECT_EQ(CountDiskResolutionsOfACrateSave(h, otherGuid, 16), 4u);
+}
+
+namespace
+{
+// A component whose schema counts the calls of its Serialize, for the tests of what a save costs.
+struct SerializeCountProbe
+{
+    float value = 0.0f;
+};
+
+int g_SerializeCountProbeCalls = 0;
+
+class SerializeCountProbeSchema final : public Scene::ISceneComponentSchema
+{
+  public:
+    std::string_view GetComponentName() const override { return "SerializeCountProbe"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<SerializeCountProbe>();
+    }
+
+    void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const Scene::SceneWriteContext& ctx,
+                   std::vector<std::string>& outLines) const override
+    {
+        ++g_SerializeCountProbeCalls;
+        if (const auto* probe = world.GetComponent<SerializeCountProbe>(entity))
+            outLines.push_back("SerializeCountProbe.value = " + Scene::FormatFloat(probe->value));
+    }
+
+    bool ApplyProperty(ECS::World& world, ECS::EntityHandle entity, const Scene::SceneReadContext& ctx,
+                       std::string_view property, std::string_view value, std::string* outError) const override
+    {
+        if (property != "value")
+            return Scene::ReportUnknownField(ctx, GetComponentName(), property, outError);
+        SerializeCountProbe probe{};
+        if (!Scene::ParseFloat(value, probe.value))
+        {
+            if (outError)
+                *outError = "SerializeCountProbe.value must be a number";
+            return false;
+        }
+        world.AddComponentImmediate(entity, probe);
+        return true;
+    }
+};
+
+GE_REGISTER_SCENE_SCHEMA(SerializeCountProbeSchema)
+
+// The SerializeCountProbe Serialize calls of a save of `instances` instances of Probe.prefab. The prefab's root and
+// lid each hold the probe, and each instance gives its lid's probe a value of its own.
+int CountProbeSerializeCallsOfASave(HealHarness& h, int instances)
+{
+    EXPECT_TRUE(WriteFile(h.projectRoot / "Probe.prefab", "[prefab version=1]\n"
+                                                          "[entity id=\"root\"]\n"
+                                                          "SerializeCountProbe.value = 1\n"
+                                                          "[entity id=\"lid\" parent=\"root\"]\n"
+                                                          "SerializeCountProbe.value = 2\n"));
+    std::string scene = "[scene name=\"Probes\" version=1]\n[resource id=\"p\" path=\"Probe.prefab\"]\n";
+    for (int index = 0; index < instances; ++index)
+        scene += "[prefab id=\"probe" + std::to_string(index) + "\" source=\"p\"]\nlid/SerializeCountProbe.value = " +
+                 std::to_string(10 + index) + "\n";
+    EXPECT_TRUE(WriteFile(h.scenePath, scene));
+    ECS::World world;
+    Scene::SceneReadOptions readOptions{};
+    readOptions.AssetResolver = &h.resolver;
+    const auto loaded = Scene::ReadSceneInto(world, h.scenePath, readOptions);
+    EXPECT_TRUE(loaded) << loaded.Error->message;
+
+    Scene::SceneWriteOptions writeOptions{};
+    writeOptions.assetResolver = &h.resolver;
+    const std::filesystem::path savedPath = h.projectRoot / "Saved.scene";
+    g_SerializeCountProbeCalls = 0;
+    const auto written = Scene::WriteSceneFile(world, savedPath, writeOptions);
+    const int calls = g_SerializeCountProbeCalls;
+    EXPECT_TRUE(written) << written.Error->message;
+    std::string saved;
+    EXPECT_TRUE(ReadFile(savedPath, saved));
+    for (int index = 0; index < instances; ++index)
+        EXPECT_NE(saved.find("lid/SerializeCountProbe.value = " + std::to_string(10 + index) + "\n"), std::string::npos)
+            << saved;
+    return calls;
+}
+} // namespace
+
+// A save writes each component of a prefab's entity once, whatever the count of instances, and an instance's
+// component that holds the same bytes as its prefab's costs no Serialize. Each instance changes its lid: one call for
+// each lid, and one for the prefab's lid.
+TEST(SceneIO_HealOnSave, ASaveSerializesEachComponentOfAPrefabOnceAndNoComponentThatTheInstanceKeeps)
+{
+    HealHarness h("serializeonce");
+    EXPECT_EQ(CountProbeSerializeCallsOfASave(h, 1), 2);
+    EXPECT_EQ(CountProbeSerializeCallsOfASave(h, 16), 17);
+}
+
+// A save writes each asset path as the text of the file that the path reaches on disk, relative to the asset root:
+// a path through a folder link, a path in another letter case, and an authored `alias:` path. Two references to
+// one path in one save write the same text.
+TEST(SceneIO_HealOnSave, ASaveWritesThePathTextsOfALinkAnotherLetterCaseAndAnAlias)
+{
+    HealHarness h("pathtexts");
+    std::error_code error;
+    std::filesystem::create_directory_symlink(h.projectRoot / "Materials", h.projectRoot / "Linked", error);
+    if (error)
+        GTEST_SKIP() << "This process cannot make a folder link: " << error.message();
+    const GUID linkedGuid = GUID::Derive(GUID::Null(), "linked-material");
+    h.resolver.Bind(linkedGuid, "Linked/Mat.material", AssetType::Material);
+    const GUID otherCaseGuid = GUID::Derive(GUID::Null(), "other-case-material");
+    h.resolver.Bind(otherCaseGuid, "materials/MAT.material", AssetType::Material);
+    const bool volumeIgnoresCase = std::filesystem::equivalent(h.projectRoot / "materials/MAT.material",
+                                                               h.projectRoot / h.matRel, error);
+    const std::tuple<const char*, GUID, std::string_view> references[] = {
+        {"plain", h.matGuid, ""},
+        {"linked", linkedGuid, ""},
+        {"othercase", otherCaseGuid, ""},
+        {"alias", GUID::Null(), "alias:Materials/Mat.material"},
+        {"aliasagain", GUID::Null(), "alias:Materials/Mat.material"},
+    };
+
+    const std::string expected = std::format(
+        "[scene name=\"main\" version=1]\n\n"
+        "[entity id=\"plain\"]\n"
+        "MatUserV2.mat = [path=\"Materials/Mat.material\" guid=\"{}\"]\n\n"
+        "[entity id=\"linked\"]\n"
+        "MatUserV2.mat = [path=\"Materials/Mat.material\" guid=\"{}\"]\n\n"
+        "[entity id=\"othercase\"]\n"
+        "MatUserV2.mat = [path=\"{}\" guid=\"{}\"]\n\n"
+        "[entity id=\"alias\"]\n"
+        "MatUserV2.mat = [path=\"alias:Materials/Mat.material\"]\n\n"
+        "[entity id=\"aliasagain\"]\n"
+        "MatUserV2.mat = [path=\"alias:Materials/Mat.material\"]\n",
+        h.matGuid.ToString(), linkedGuid.ToString(),
+        volumeIgnoresCase ? "Materials/Mat.material" : "materials/MAT.material", otherCaseGuid.ToString());
+
+    const std::string saved = SaveMatUserV2EntitiesAndReadBack(h, references);
+    EXPECT_TRUE(saved.starts_with(expected)) << saved;
+}
+
 TEST(SceneIO_LoadFallback, CrossProjectGuidMiss_FallsBackToPath)
 {
     HealHarness h("xprojload");
@@ -12954,6 +15096,29 @@ TEST(SceneIO_LoadFallback, CrossProjectGuidMiss_FallsBackToPath)
     EXPECT_FALSE(storedGuid.IsNull());
     EXPECT_NE(storedGuid, unknownGuid);
     EXPECT_GE(h.resolver.MintCalls(), 1);
+}
+
+// A packaged game lists a cooked texture and has no source file for it. The path of a reference with an unknown GUID
+// finds the row also when its letter case differs.
+TEST(SceneIO_LoadFallback, AnUnknownGuidTakesTheListedAssetWhosePathHasAnotherLetterCase)
+{
+    HealHarness h("othercaserow");
+    h.resolver.SetStoreIgnoresCase(true);
+    const GUID wall = GUID::Derive(GUID::Null(), "cooked-wall");
+    h.resolver.Bind(wall, "Textures/Wall.png", AssetType::Texture);
+    ASSERT_TRUE(WriteFile(h.scenePath, "[scene name=\"x\" version=1]\n\n"
+                                       "[entity id=\"ent\"]\n"
+                                       "MatUserV2.mat = [path=\"textures/wall.png\" guid=\"" +
+                                           GUID::Derive(GUID::Null(), "guid-of-another-project").ToString() + "\"]\n"));
+    Scene::SceneReadOptions options;
+    options.AssetResolver = &h.resolver;
+    options.AssetRootOverride = h.projectRoot;
+
+    ECS::World world;
+    ASSERT_TRUE(Scene::ReadSceneInto(world, h.scenePath, options));
+    const auto* user = world.GetComponent<MatUserV2>(FindByTag(world, "ent"));
+    ASSERT_NE(user, nullptr);
+    EXPECT_EQ(GUID(std::string(user->guid)), wall);
 }
 
 namespace
@@ -13011,6 +15176,42 @@ TEST(SceneIO_LoadFallback, AbsentAssetKeepsItsAuthoredPathThroughLoadAndSave)
     EXPECT_NE(saved.find(referenceLine + "\n"), std::string::npos) << saved;
 }
 
+// A path with a ':' after its first part names no file (on Windows that ':' starts a drive or a file stream), also when
+// a file of that name is on disk. The scene loads with the reference missing, says so once and saves the text that it
+// read.
+TEST(SceneIO_LoadFallback, ColonPathLoadsMissingWarnsOnceAndKeepsItsText)
+{
+    HealHarness h("colonpath");
+    h.resolver.SetMintRequiresFileOnDisk(true);
+#ifndef _WIN32
+    // macOS and Linux can hold this file: without the refusal the load binds the reference to it.
+    EXPECT_TRUE(WriteFile(h.projectRoot / "Materials" / "C:Colon.material", "{}"));
+#endif
+    const std::string referenceLine = "MeshRenderer.material = [path=\"Materials/C:Colon.material\" guid=\"" +
+                                      GUID::Derive(GUID::Null(), "material-at-a-colon-path").ToString() + "\"]";
+    EXPECT_TRUE(WriteFile(h.scenePath, "[scene name=\"x\" version=1]\n\n[entity id=\"ent\"]\n" + referenceLine + "\n"));
+
+    std::vector<std::string> warnings;
+    std::string saved;
+    {
+        TestLog::ScopedEngineLogCapture capture(&warnings, Logger::LogLevel::Warning);
+        ECS::World w;
+        ASSERT_TRUE(LoadHarnessScene(h, w));
+        saved = SaveHarnessSceneAndReadBack(h, w);
+        Logger::Log::Flush();
+    }
+
+    EXPECT_NE(saved.find(referenceLine + "\n"), std::string::npos) << saved;
+    EXPECT_EQ(h.resolver.MintCalls(), 0);
+    int refusals = 0;
+    for (const std::string& line : warnings)
+    {
+        if (line.find("'Materials/C:Colon.material' names no file") != std::string::npos)
+            ++refusals;
+    }
+    EXPECT_EQ(refusals, 1) << "the load and the save refuse the path three times, and one Warning says so";
+}
+
 // Leaving play mode and a snapshot undo or redo restore the world from a snapshot; the next save
 // must still write the authored path.
 TEST(SceneIO_LoadFallback, AbsentAssetKeepsItsAuthoredPathThroughASnapshotRestore)
@@ -13025,6 +15226,98 @@ TEST(SceneIO_LoadFallback, AbsentAssetKeepsItsAuthoredPathThroughASnapshotRestor
 
     const std::string saved = SaveHarnessSceneAndReadBack(h, w);
     EXPECT_NE(saved.find(referenceLine + "\n"), std::string::npos) << saved;
+}
+
+namespace
+{
+// Adds a scene to `w` that names the absent asset by Old/Stale.material. With `stops`, its load fails after it read the
+// reference.
+bool AddSceneWithAnotherPath(HealHarness& h, ECS::World& w, const GUID& absentGuid, bool stops)
+{
+    const std::filesystem::path added = h.projectRoot / "Added.scene";
+    const std::string entities = "[entity id=\"other\"]\nMeshRenderer.material = [path=\"Old/Stale.material\" guid=\"" +
+                                 absentGuid.ToString() + "\"]\n";
+    EXPECT_TRUE(stops ? WriteSceneThatStopsAtItsSubscene(added, entities)
+                      : WriteFile(added, "[scene name=\"Added\" version=1]\n" + entities));
+    EndOfMemory end(w);
+    Scene::SceneReadOptions options;
+    options.AssetResolver = &h.resolver;
+    options.AssetRootOverride = h.projectRoot;
+    return static_cast<bool>(Scene::ReadSceneInto(
+        w, added, options, {.ClearWorldFirst = false, .EmbedMaterializer = stops ? &end : nullptr}));
+}
+} // namespace
+
+TEST(SceneIO_LoadFallback, AnAddedSceneDoesNotChangeThePathOfAnAbsentAsset)
+{
+    const GUID absentGuid = GUID::Derive(GUID::Null(), "material-whose-file-is-gone");
+    for (const bool stops : {false, true})
+    {
+        SCOPED_TRACE(stops ? "the added scene fails to load" : "the added scene loads");
+        HealHarness h(stops ? "addedstops" : "addedloads");
+        const std::string referenceLine = WriteAbsentAssetScene(h, absentGuid);
+        ECS::World w;
+        ASSERT_TRUE(LoadHarnessScene(h, w));
+        ASSERT_NE(AddSceneWithAnotherPath(h, w, absentGuid, stops), stops);
+
+        const std::string saved = SaveHarnessSceneAndReadBack(h, w);
+        EXPECT_NE(saved.find(referenceLine + "\n"), std::string::npos) << saved;
+        EXPECT_EQ(saved.find("Stale.material"), std::string::npos) << saved;
+    }
+}
+
+TEST(SceneIO_LoadFallback, AnAddedSceneBringsThePathOfAnAbsentAssetThatHasNone)
+{
+    HealHarness h("addedbringspath");
+    const GUID absentGuid = GUID::Derive(GUID::Null(), "material-whose-file-is-gone");
+    WriteAbsentAssetScene(h, absentGuid);
+    const std::string guidPart = "guid=\"" + absentGuid.ToString() + "\"]\n";
+    ASSERT_TRUE(WriteFile(h.scenePath, "[scene name=\"x\" version=1]\n\n[entity id=\"ent\"]\n"
+                                       "MeshRenderer.material = [" + guidPart));
+    ECS::World w;
+    ASSERT_TRUE(LoadHarnessScene(h, w));
+    ASSERT_TRUE(AddSceneWithAnotherPath(h, w, absentGuid, false));
+
+    const std::string saved = SaveHarnessSceneAndReadBack(h, w);
+    EXPECT_EQ(saved.find("material = [" + guidPart), std::string::npos) << saved;
+    EXPECT_NE(saved.find("material = [path=\"Old/Stale.material\" " + guidPart), std::string::npos) << saved;
+}
+
+// The second line of one scene names the asset by its GUID alone.
+TEST(SceneIO_LoadFallback, ALineWithoutAPathKeepsThePathOfAnAbsentAsset)
+{
+    HealHarness h("absentlatergap");
+    const GUID absentGuid = GUID::Derive(GUID::Null(), "material-whose-file-is-gone");
+    const std::string referenceLine = WriteAbsentAssetScene(h, absentGuid);
+    std::ofstream(h.scenePath, std::ios::binary | std::ios::app)
+        << "\n[entity id=\"second\"]\nMeshRenderer.material = [guid=\"" << absentGuid.ToString() << "\"]\n";
+    ECS::World w;
+    ASSERT_TRUE(LoadHarnessScene(h, w));
+
+    const std::string saved = SaveHarnessSceneAndReadBack(h, w);
+    const std::size_t first = saved.find(referenceLine + "\n");
+    ASSERT_NE(first, std::string::npos) << saved;
+    EXPECT_NE(saved.find(referenceLine + "\n", first + 1), std::string::npos) << saved;
+}
+
+// A revert to the committed version of a line applies that line to the open scene, as the Inspector does.
+TEST(SceneIO_LoadFallback, ALineAppliedToTheOpenSceneSetsThePathOfAnAbsentAsset)
+{
+    HealHarness h("absentrevert");
+    const GUID absentGuid = GUID::Derive(GUID::Null(), "material-whose-file-is-gone");
+    WriteAbsentAssetScene(h, absentGuid);
+    ECS::World w;
+    ASSERT_TRUE(LoadHarnessScene(h, w));
+
+    const std::string committed = "[path=\"Materials/Committed.material\" guid=\"" + absentGuid.ToString() + "\"]";
+    Scene::SceneReadContext context{};
+    context.TargetWorld = &w;
+    std::string error;
+    ASSERT_TRUE(Scene::SceneSchemaRegistry::Find("MeshRenderer")
+                    ->ApplyProperty(w, FindByTag(w, "ent"), context, "material", committed, &error))
+        << error;
+    const std::string saved = SaveHarnessSceneAndReadBack(h, w);
+    EXPECT_NE(saved.find("MeshRenderer.material = " + committed + "\n"), std::string::npos) << saved;
 }
 
 // The recorded path matters only while the GUID names no asset: once the asset is known, at
@@ -13085,7 +15378,7 @@ TEST(SceneIO, Load_ARemovedTerrainModifierBlockIsAComponentNoTypeRegisters)
     Logger::Log::Flush();
     ASSERT_EQ(TestLog::CountLinesContaining(logLines, "SceneIO removed-modifier capture self test"), 1u)
         << "the capture is not receiving engine warnings";
-    logLines.clear();
+    capture.Clear();
 
     ECS::World w;
     const Scene::SceneDegradation report = LoadSceneTextWithReport(w, scenePath, src);
@@ -13171,24 +15464,70 @@ bool IsAssetFolderName(const std::filesystem::path& name)
     return EqualsIgnoreCase(name.string(), "assets");
 }
 
+// The Assets folder of the project that holds the committed scene `file`, or the scene's own folder when no
+// folder between it and `repo` has that name.
+std::filesystem::path AssetFolderOf(const std::filesystem::path& file, const std::filesystem::path& repo)
+{
+    std::filesystem::path folder = file.parent_path();
+    while (!IsAssetFolderName(folder.filename()) && folder != repo)
+        folder = folder.parent_path();
+    return folder == repo ? file.parent_path() : folder;
+}
+
+// True when `declared` has the field that the scene key `key` names: the field, a value inside it ("First.Height",
+// whose second name is not checked), or one element of an array of asset references ("Spawn0").
+bool DeclaresField(const ComponentScanner::ParsedStruct& declared, std::string_view key)
+{
+    for (const ComponentScanner::FieldDecl& field : declared.Fields)
+    {
+        if (!key.starts_with(field.Name))
+            continue;
+        const std::string_view rest = key.substr(field.Name.size());
+        if (rest.empty() || rest.front() == '.' || (field.ArrayExtent && IsAsciiDigit(rest.front())))
+            return true;
+    }
+    return false;
+}
+
+// True when a C++ header under `assetFolder` declares `component` with each field that the scene writes, as the
+// component scanner reads it. The project's own native module registers it, and this suite loads no project module.
+bool ProjectDeclaresComponent(const std::filesystem::path& assetFolder, const ECS::PreservedComponent& component)
+{
+    std::error_code error;
+    for (std::filesystem::recursive_directory_iterator entries(assetFolder, error), end; !error && entries != end;
+         entries.increment(error))
+    {
+        const std::filesystem::path extension = entries->path().extension();
+        std::string header;
+        if ((extension != ".h" && extension != ".hpp") || !ReadFile(entries->path(), header))
+            continue;
+        std::vector<ComponentScanner::SourceWarning> warnings;
+        for (const ComponentScanner::ParsedStruct& declared :
+             ComponentScanner::StructParser::Parse(ComponentScanner::CommentStripper::Strip(header).Text, warnings))
+            if (declared.Name == component.Name && ComponentScanner::InheritsBase(declared.Bases, "ComponentBase"))
+                return std::ranges::all_of(component.Props, [&declared](const auto& property)
+                                           { return DeclaresField(declared, property.first); });
+    }
+    return false;
+}
+
 // Reads the committed scene `file` of the repository `repo` into `world`. The scene resolves its asset references
-// against its own project's Assets folder and the editor's, as the editor does; a path reference must name a file on
-// disk.
+// against its own project's Assets folder and the editor's, as the editor does: the editor's source holds both
+// Apps/Editor/Assets and the engine content of Engine/Assets (Engine/Assets/README.md). A path reference must name a
+// file on disk.
 Scene::SceneInstantiateResult ReadCommittedScene(ECS::World& world, const std::filesystem::path& file,
                                                  const std::filesystem::path& repo)
 {
     const std::filesystem::path editorAssets = repo / "Apps/Editor/Assets";
-    std::filesystem::path assetRoot = file.parent_path();
-    while (!IsAssetFolderName(assetRoot.filename()) && assetRoot != repo)
-        assetRoot = assetRoot.parent_path();
-    if (assetRoot == repo)
-        assetRoot = file.parent_path();
+    const std::filesystem::path engineAssets = repo / "Engine/Assets";
+    const std::filesystem::path assetRoot = AssetFolderOf(file, repo);
 
     FakeAssetResolver resolver;
     resolver.SetRoot(assetRoot);
     resolver.SetMintRequiresFileOnDisk(true);
     if (assetRoot != editorAssets)
         resolver.AddMountRoot(editorAssets);
+    resolver.AddMountRoot(engineAssets);
 
     Scene::SceneReadOptions opts{};
     opts.AssetResolver = &resolver;
@@ -13240,10 +15579,10 @@ bool EntityBlockHoldsKey(const std::string& text, std::string_view id, std::stri
 } // namespace
 
 // Every committed scene loads with every authored line applied: no field the schema refuses or does
-// not have, and no component this build does not register. The subject is the authored text in the
-// repository, so the test reads the source tree, not the staged copy, which holds only some of these
-// scenes. Each scene resolves its asset references against its own project's Assets folder and the
-// editor's, as the editor does; a path reference must name a file on disk.
+// not have, and no component or field that neither this build nor the scene's own project declares. The
+// subject is the authored text in the repository, so the test reads the source tree, not the staged copy,
+// which holds only some of these scenes. Each scene resolves its asset references against its own project's
+// Assets folder and the editor's, as the editor does; a path reference must name a file on disk.
 TEST(SceneIO, CommittedScenesLoadWithNoSkippedFieldAndNoUnknownComponent)
 {
     Scene::EnsureTerrainSceneSchemasRegistered();
@@ -13276,10 +15615,730 @@ TEST(SceneIO, CommittedScenesLoadWithNoSkippedFieldAndNoUnknownComponent)
                               << skip.field << ": " << skip.message;
             for (const auto& [entity, components] : world.GetUnresolvedComponents().Map())
                 for (const auto& component : components)
-                    ADD_FAILURE() << relative << ": no registered component is named " << component.Name;
+                    if (!ProjectDeclaresComponent(AssetFolderOf(entry.path(), repo), component))
+                        ADD_FAILURE() << relative << ": no registered component is named " << component.Name
+                                      << ", and no header of its project has `struct " << component.Name
+                                      << " : ECS::ComponentBase` with each field that the scene writes";
         }
     }
     EXPECT_GT(scenes, 0) << "no committed scene found under " << repo.generic_string();
+}
+
+namespace
+{
+// Reads scenes as a game does (Application::Initialize with EnableEditor false) until it goes out of scope.
+class GameSceneReads
+{
+  public:
+    GameSceneReads() { Scene::SetReadsEditorOnlyComponents(false); }
+    ~GameSceneReads() { Scene::SetReadsEditorOnlyComponents(true); }
+    GameSceneReads(const GameSceneReads&) = delete;
+    GameSceneReads& operator=(const GameSceneReads&) = delete;
+};
+
+// The editor-only components that the entities of `world` hold, counted per entity and type.
+int CountEditorOnlyComponents(ECS::World& world, const std::vector<ECS::ComponentTypeId>& editorOnlyTypes)
+{
+    int count = 0;
+    world.Query<ECS::Read<Components::SceneEntityTag>>().IncludeDisabled().Each(
+        [&](ECS::EntityHandle entity, const Components::SceneEntityTag&)
+        {
+            for (const ECS::ComponentTypeId type : editorOnlyTypes)
+                count += world.HasComponent(entity, type) ? 1 : 0;
+        });
+    return count;
+}
+} // namespace
+
+// A game reads every scene and prefab of every project template with every line applied and no editor-only
+// component in its world, so a new project's first run logs no error for the template's authoring aids (the
+// Basic 3D ground marker). The editor reads the same files with those components: the control that the walk sees them.
+TEST(SceneIO, AGameReadsEveryProjectTemplateSceneWithNoSkipAndNoEditorOnlyComponent)
+{
+    Scene::EnsureTerrainSceneSchemasRegistered();
+    const ScopedSplineService splines;
+    std::vector<ECS::ComponentTypeId> editorOnlyTypes;
+    for (const ECS::ComponentTypeId type : ECS::ComponentFactory::DefaultByteTypes())
+        if (ECS::ComponentFieldRegistry::IsComponentEditorOnly(type))
+            editorOnlyTypes.push_back(type);
+    ASSERT_FALSE(editorOnlyTypes.empty()) << "no registered component is editor-only";
+
+    const std::filesystem::path repo(GE_REPO_SOURCE_DIR);
+    const std::filesystem::path templates = repo / "Apps/Editor/ProjectTemplates";
+    int files = 0;
+    int inTheEditor = 0;
+    std::error_code error;
+    for (std::filesystem::recursive_directory_iterator entries(templates, error), end; !error && entries != end;
+         entries.increment(error))
+    {
+        const std::filesystem::path extension = entries->path().extension();
+        if (!entries->is_regular_file() || (extension != ".scene" && extension != ".prefab"))
+            continue;
+        ++files;
+        const auto relative = entries->path().lexically_relative(repo).generic_string();
+        {
+            ECS::World editorWorld;
+            if (ReadCommittedScene(editorWorld, entries->path(), repo))
+                inTheEditor += CountEditorOnlyComponents(editorWorld, editorOnlyTypes);
+        }
+
+        const GameSceneReads gameReads;
+        ECS::World world;
+        const Scene::SceneInstantiateResult readResult = ReadCommittedScene(world, entries->path(), repo);
+        if (!readResult)
+        {
+            ADD_FAILURE() << relative << ": " << readResult.Error->message;
+            continue;
+        }
+        for (const auto& skip : readResult.Degradation.skips)
+            ADD_FAILURE() << relative << ':' << skip.line << ' ' << skip.entityId << ' ' << skip.component << '.'
+                          << skip.field << ": " << skip.message;
+        for (const auto& [entity, components] : world.GetUnresolvedComponents().Map())
+            for (const auto& component : components)
+                ADD_FAILURE() << relative << ": no registered component is named " << component.Name;
+        EXPECT_EQ(CountEditorOnlyComponents(world, editorOnlyTypes), 0) << relative;
+    }
+    EXPECT_FALSE(error) << "cannot list the project templates under " << templates.generic_string() << ": "
+                        << error.message();
+    EXPECT_GT(files, 0) << "no project template scene found under " << templates.generic_string();
+    EXPECT_GT(inTheEditor, 0) << "no template scene holds an editor-only component, so the game read checks nothing";
+}
+
+static const char* const kMeasuredLidPrefab = "[prefab version=1]\n"
+                                              "[entity id=\"root\"]\n"
+                                              "Name.value = \"Crate\"\n"
+                                              "[entity id=\"lid\" parent=\"root\"]\n"
+                                              "Name.value = \"Lid\"\n"
+                                              "Measure.start = (0, 0, 0)\n"
+                                              "Measure.end = (1, 0, 0)\n";
+
+// A scene that places `prefabFile` (kMeasuredLidPrefab) and removes the measure of its lid on line 4.
+static std::string SceneThatRemovesTheLidMeasure(const std::string& prefabFile)
+{
+    return "[scene name=\"S\" version=1]\n[resource id=\"p\" path=\"" + prefabFile +
+           "\"]\n[prefab id=\"inst\" source=\"p\"]\n-lid/Measure\n";
+}
+
+// A prefab instance's line that removes an editor-only component reads in a game with no error and no record: the
+// game read skips the component, so the line has nothing to remove. The editor read removes the component.
+TEST(SceneIO, AGameReadsTheRemovalOfAnEditorOnlyComponentWithNoRecord)
+{
+    {
+        ECS::World editorWorld;
+        Scene::SceneDegradation report;
+        ASSERT_EQ(LoadPrefabSceneError({{"measured_lid_editor.prefab", kMeasuredLidPrefab}}, "measured_lid_editor.scene",
+                                       SceneThatRemovesTheLidMeasure("measured_lid_editor.prefab"), editorWorld,
+                                       &report)
+                      .message,
+                  "");
+        EXPECT_TRUE(report.skips.empty());
+        const ECS::EntityHandle lid = FindByTag(editorWorld, "inst.lid");
+        ASSERT_TRUE(lid.IsValid());
+        EXPECT_FALSE(editorWorld.HasComponent<Components::MeasureComponent>(lid)) << "the editor read applies the line";
+    }
+
+    const GameSceneReads gameReads;
+    ECS::World world;
+    Scene::SceneDegradation report;
+    ASSERT_EQ(LoadPrefabSceneError({{"measured_lid_game.prefab", kMeasuredLidPrefab}}, "measured_lid_game.scene",
+                                   SceneThatRemovesTheLidMeasure("measured_lid_game.prefab"), world, &report)
+                  .message,
+              "");
+    for (const Scene::SceneDegradation::Skip& skip : report.skips)
+        ADD_FAILURE() << "line " << skip.line << ' ' << skip.entityId << ": " << skip.message;
+    const ECS::EntityHandle lid = FindByTag(world, "inst.lid");
+    ASSERT_TRUE(lid.IsValid());
+    EXPECT_FALSE(world.HasComponent<Components::MeasureComponent>(lid));
+}
+
+namespace
+{
+// Keeps MarkupService alive for an editor read of Markup lines when no test above started one.
+class ScopedMarkupService
+{
+  public:
+    ScopedMarkupService() : m_Owns(!MarkupECS::MarkupService::IsInitialized())
+    {
+        if (m_Owns)
+            MarkupECS::MarkupService::Initialize();
+    }
+    ~ScopedMarkupService()
+    {
+        if (m_Owns)
+            MarkupECS::MarkupService::Shutdown();
+    }
+    ScopedMarkupService(const ScopedMarkupService&) = delete;
+    ScopedMarkupService& operator=(const ScopedMarkupService&) = delete;
+
+  private:
+    bool m_Owns = false;
+};
+
+bool IsRegisteredEditorOnlyToken(std::string_view token)
+{
+    const Scene::ISceneComponentSchema* schema = Scene::SceneSchemaRegistry::Find(token);
+    if (!schema)
+        return false;
+    const ECS::ComponentTypeId typeId = schema->GetOwnedComponentType();
+    return typeId != 0 && ECS::ComponentFieldRegistry::IsComponentEditorOnly(typeId);
+}
+
+void ExpectNoUnresolved(ECS::World& world)
+{
+    for (const auto& [entity, components] : world.GetUnresolvedComponents().Map())
+        for (const auto& component : components)
+            ADD_FAILURE() << "unresolved component " << component.Name;
+}
+
+void ExpectNoSkipsOrUnresolved(ECS::World& world, const Scene::SceneDegradation& report)
+{
+    for (const Scene::SceneDegradation::Skip& skip : report.skips)
+        ADD_FAILURE() << "line " << skip.line << ' ' << skip.entityId << ' ' << skip.component << '.' << skip.field
+                      << ": " << skip.message;
+    ExpectNoUnresolved(world);
+}
+
+void ExpectReportMatchesExported(const Scene::SceneDegradation& gameReport,
+                                 const Scene::SceneDegradation& exportedReport)
+{
+    EXPECT_EQ(gameReport.skips.size(), exportedReport.skips.size());
+    const std::size_t count = std::min(gameReport.skips.size(), exportedReport.skips.size());
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        SCOPED_TRACE(i);
+        const Scene::SceneDegradation::Skip& gameSkip = gameReport.skips[i];
+        const Scene::SceneDegradation::Skip& exportedSkip = exportedReport.skips[i];
+        EXPECT_EQ(gameSkip.entityId, exportedSkip.entityId);
+        EXPECT_EQ(gameSkip.component, exportedSkip.component);
+        EXPECT_EQ(gameSkip.field, exportedSkip.field);
+        EXPECT_EQ(gameSkip.message, exportedSkip.message);
+        EXPECT_EQ(gameSkip.preserved, exportedSkip.preserved);
+        EXPECT_EQ(gameSkip.kind, exportedSkip.kind);
+        EXPECT_EQ(gameSkip.address, exportedSkip.address);
+    }
+}
+
+void ExpectEntityMatchesExported(ECS::World& gameWorld, ECS::World& exportedWorld, const std::string& tag)
+{
+    SCOPED_TRACE(tag);
+    const ECS::EntityHandle gameEntity = FindByTag(gameWorld, tag);
+    const ECS::EntityHandle exportedEntity = FindByTag(exportedWorld, tag);
+    ASSERT_TRUE(gameEntity.IsValid());
+    ASSERT_TRUE(exportedEntity.IsValid());
+    EXPECT_EQ(gameWorld.HasComponent<Components::Markup>(gameEntity),
+              exportedWorld.HasComponent<Components::Markup>(exportedEntity));
+    EXPECT_EQ(gameWorld.HasComponent<Components::MarkupVolume>(gameEntity),
+              exportedWorld.HasComponent<Components::MarkupVolume>(exportedEntity));
+    EXPECT_EQ(gameWorld.HasComponent<Components::SplineComponent>(gameEntity),
+              exportedWorld.HasComponent<Components::SplineComponent>(exportedEntity));
+    EXPECT_EQ(gameWorld.HasComponent<Components::Name>(gameEntity),
+              exportedWorld.HasComponent<Components::Name>(exportedEntity));
+    EXPECT_EQ(EntityName(gameWorld, gameEntity), EntityName(exportedWorld, exportedEntity));
+    EXPECT_EQ(gameWorld.HasComponent<Components::Transform>(gameEntity),
+              exportedWorld.HasComponent<Components::Transform>(exportedEntity));
+    if (const auto* gameTransform = gameWorld.GetComponent<Components::Transform>(gameEntity))
+    {
+        const auto* exportedTransform = exportedWorld.GetComponent<Components::Transform>(exportedEntity);
+        ASSERT_NE(exportedTransform, nullptr);
+        EXPECT_DOUBLE_EQ(gameTransform->Position.X, exportedTransform->Position.X);
+        EXPECT_DOUBLE_EQ(gameTransform->Position.Y, exportedTransform->Position.Y);
+        EXPECT_DOUBLE_EQ(gameTransform->Position.Z, exportedTransform->Position.Z);
+    }
+}
+} // namespace
+
+// A game read of an unexported scene skips Markup-owned Name and Spline components on entities carrying
+// Markup (matching StripEditorOnlyComponents), while keeping Transform and non-markup Name and Spline.
+TEST(SceneIO, AGameReadSkipsMarkupOwnedNameAndSplineToMatchExport)
+{
+    Scene::EnsureBuiltInSchemasRegistered();
+    const ScopedSplineService splines;
+
+    const std::string authoredPrefab =
+        "[prefab version=1]\n"
+        "[entity id=\"root\"]\n"
+        "Name.value = \"Area\"\n"
+        "[entity id=\"marker\" parent=\"root\"]\n"
+        "Markup.status = \"Proposed\"\n"
+        "Name.value = \"Prefab Marker\"\n"
+        "Spline.type = 0\n"
+        "Spline.closed = true\n"
+        "Spline.pointCount = 2\n"
+        "Spline.point0.position = (0, 0, 0)\n"
+        "Spline.point1.position = (2, 0, 0)\n"
+        "Transform.position = (1, 2, 3)\n"
+        "[entity id=\"e_77\" parent=\"root\"]\n"
+        "Markup.status = \"Proposed\"\n"
+        "Name.value = \"AutoId Prefab Marker\"\n"
+        "Transform.position = (4, 5, 6)\n";
+
+    auto makeScene = [](std::string_view prefabFile)
+    {
+        return "[scene name=\"MarkupGameRead\" version=1]\n"
+               "[resource id=\"area\" path=\"" +
+               std::string(prefabFile) +
+               "\"]\n"
+               "[entity id=\"lake\"]\n"
+               "Markup.status = \"Proposed\"\n"
+               "MarkupVolume.shape = Box\n"
+               "Name.value = \"Lake Shore\"\n"
+               "Spline.type = 0\n"
+               "Spline.closed = true\n"
+               "Spline.pointCount = 2\n"
+               "Spline.point0.position = (0, 0, 0)\n"
+               "Spline.point1.position = (4, 0, 0)\n"
+               "Transform.position = (40, 0, 12)\n"
+               "[entity id=\"e_42\"]\n"
+               "Markup.status = \"Proposed\"\n"
+               "Name.value = \"AutoId Note\"\n"
+               "Transform.position = (3, 0, 4)\n"
+               "[entity id=\"pond\"]\n"
+               "markup.status = \"Proposed\"\n"
+               "name.value = \"Pond\"\n"
+               "spline.type = 0\n"
+               "spline.pointCount = 2\n"
+               "spline.point0.position = (0, 0, 0)\n"
+               "spline.point1.position = (1, 0, 0)\n"
+               "[entity id=\"road\"]\n"
+               "Name.value = \"Road\"\n"
+               "Spline.type = 0\n"
+               "Spline.closed = false\n"
+               "Spline.pointCount = 2\n"
+               "Spline.point0.position = (0, 0, 0)\n"
+               "Spline.point1.position = (10, 0, 0)\n"
+               "[prefab id=\"inst\" source=\"area\"]\n";
+    };
+
+    // Control: an editor read of the scene keeps Markup, Name, Spline, and Transform.
+    {
+        const std::string editorOnlyScene =
+            "[scene name=\"MarkupEditorControl\" version=1]\n"
+            "[entity id=\"lake\"]\n"
+            "Markup.status = \"Proposed\"\n"
+            "MarkupVolume.shape = Box\n"
+            "Name.value = \"Lake Shore\"\n"
+            "Spline.type = 0\n"
+            "Spline.closed = true\n"
+            "Spline.pointCount = 2\n"
+            "Spline.point0.position = (0, 0, 0)\n"
+            "Spline.point1.position = (4, 0, 0)\n"
+            "Transform.position = (40, 0, 12)\n"
+            "[entity id=\"e_42\"]\n"
+            "Markup.status = \"Proposed\"\n"
+            "Name.value = \"AutoId Note\"\n"
+            "Transform.position = (3, 0, 4)\n"
+            "[entity id=\"pond\"]\n"
+            "markup.status = \"Proposed\"\n"
+            "name.value = \"Pond\"\n"
+            "spline.type = 0\n"
+            "spline.pointCount = 2\n"
+            "spline.point0.position = (0, 0, 0)\n"
+            "spline.point1.position = (1, 0, 0)\n"
+            "[entity id=\"road\"]\n"
+            "Name.value = \"Road\"\n"
+            "Spline.type = 0\n"
+            "Spline.closed = false\n"
+            "Spline.pointCount = 2\n"
+            "Spline.point0.position = (0, 0, 0)\n"
+            "Spline.point1.position = (10, 0, 0)\n";
+        const ScopedMarkupService markupService;
+        ECS::World editorWorld;
+        Scene::SceneDegradation editorReport;
+        ASSERT_EQ(LoadPrefabSceneError({}, "markup_read_editor.scene", editorOnlyScene, editorWorld, &editorReport)
+                      .message,
+                  "");
+        ExpectNoSkipsOrUnresolved(editorWorld, editorReport);
+        const ECS::EntityHandle lake = FindByTag(editorWorld, "lake");
+        ASSERT_TRUE(lake.IsValid());
+        EXPECT_TRUE(editorWorld.HasComponent<Components::Markup>(lake));
+        EXPECT_TRUE(editorWorld.HasComponent<Components::MarkupVolume>(lake));
+        EXPECT_TRUE(editorWorld.HasComponent<Components::SplineComponent>(lake));
+        EXPECT_EQ(EntityName(editorWorld, lake), "Lake Shore");
+        const ECS::EntityHandle pond = FindByTag(editorWorld, "pond");
+        ASSERT_TRUE(pond.IsValid());
+        EXPECT_TRUE(editorWorld.HasComponent<Components::Markup>(pond));
+        EXPECT_TRUE(editorWorld.HasComponent<Components::SplineComponent>(pond));
+        EXPECT_EQ(EntityName(editorWorld, pond), "Pond");
+        const ECS::EntityHandle road = FindByTag(editorWorld, "road");
+        ASSERT_TRUE(road.IsValid());
+        EXPECT_EQ(EntityName(editorWorld, road), "Road");
+        EXPECT_TRUE(editorWorld.HasComponent<Components::SplineComponent>(road));
+    }
+
+    const GameSceneReads gameReads;
+
+    ECS::World gameWorld;
+    Scene::SceneDegradation gameReport;
+    ASSERT_EQ(LoadPrefabSceneError({{"markup_read_game.prefab", authoredPrefab}}, "markup_read_game.scene",
+                                   makeScene("markup_read_game.prefab"), gameWorld, &gameReport)
+                  .message,
+              "");
+    ExpectNoSkipsOrUnresolved(gameWorld, gameReport);
+
+    const std::string exportedPrefab =
+        SceneAssetParser::StripEditorOnlyComponents(authoredPrefab, &IsRegisteredEditorOnlyToken);
+    const std::string exportedScene = SceneAssetParser::StripEditorOnlyComponents(
+        makeScene("markup_read_exported.prefab"), &IsRegisteredEditorOnlyToken);
+
+    ECS::World exportedWorld;
+    Scene::SceneDegradation exportedReport;
+    ASSERT_EQ(LoadPrefabSceneError({{"markup_read_exported.prefab", exportedPrefab}}, "markup_read_exported.scene",
+                                   exportedScene, exportedWorld, &exportedReport)
+                  .message,
+              "");
+    ExpectNoSkipsOrUnresolved(exportedWorld, exportedReport);
+
+    for (const char* tag : {"lake", "e_42", "pond", "road", "inst", "inst.marker", "inst.e_77"})
+        ExpectEntityMatchesExported(gameWorld, exportedWorld, tag);
+
+    const ECS::EntityHandle lake = FindByTag(gameWorld, "lake");
+    EXPECT_FALSE(gameWorld.HasComponent<Components::Markup>(lake));
+    EXPECT_FALSE(gameWorld.HasComponent<Components::MarkupVolume>(lake));
+    EXPECT_FALSE(gameWorld.HasComponent<Components::SplineComponent>(lake));
+    EXPECT_EQ(EntityName(gameWorld, lake), "lake");
+    ASSERT_NE(gameWorld.GetComponent<Components::Transform>(lake), nullptr);
+    EXPECT_DOUBLE_EQ(gameWorld.GetComponent<Components::Transform>(lake)->Position.X, 40.0);
+    EXPECT_DOUBLE_EQ(gameWorld.GetComponent<Components::Transform>(lake)->Position.Z, 12.0);
+
+    const ECS::EntityHandle autoId = FindByTag(gameWorld, "e_42");
+    EXPECT_FALSE(gameWorld.HasComponent<Components::Markup>(autoId));
+    EXPECT_FALSE(gameWorld.HasComponent<Components::Name>(autoId));
+
+    const ECS::EntityHandle pond = FindByTag(gameWorld, "pond");
+    EXPECT_FALSE(gameWorld.HasComponent<Components::Markup>(pond));
+    EXPECT_FALSE(gameWorld.HasComponent<Components::SplineComponent>(pond));
+    EXPECT_EQ(EntityName(gameWorld, pond), "pond");
+
+    const ECS::EntityHandle road = FindByTag(gameWorld, "road");
+    EXPECT_EQ(EntityName(gameWorld, road), "Road");
+    EXPECT_TRUE(gameWorld.HasComponent<Components::SplineComponent>(road));
+
+    const ECS::EntityHandle marker = FindByTag(gameWorld, "inst.marker");
+    EXPECT_FALSE(gameWorld.HasComponent<Components::Markup>(marker));
+    EXPECT_FALSE(gameWorld.HasComponent<Components::SplineComponent>(marker));
+    EXPECT_EQ(EntityName(gameWorld, marker), "marker");
+
+    const ECS::EntityHandle prefabAutoId = FindByTag(gameWorld, "inst.e_77");
+    EXPECT_FALSE(gameWorld.HasComponent<Components::Markup>(prefabAutoId));
+    EXPECT_FALSE(gameWorld.HasComponent<Components::Name>(prefabAutoId));
+}
+
+static std::string MakeMarkupOverrideScene(std::string_view prefabFile)
+{
+    return "[scene name=\"MarkupOverride\" version=1]\n"
+           "[resource id=\"p\" path=\"" +
+           std::string(prefabFile) +
+           "\"]\n"
+           "[prefab id=\"inst\" source=\"p\"]\n"
+           "+blank/Markup\n"
+           "blank/Markup.status = \"Proposed\"\n"
+           "blank/Name.value = \"Blank Note\"\n"
+           "+blank/Spline\n"
+           "blank/Spline.type = 0\n"
+           "blank/Spline.pointCount = 2\n"
+           "blank/Spline.point0.position = (0, 0, 0)\n"
+           "blank/Spline.point1.position = (3, 0, 0)\n"
+           "+named/Markup\n"
+           "named/Markup.status = \"Proposed\"\n"
+           "named/Name.value = \"Named Note\"\n"
+           "named/Spline.closed = true\n"
+           "road/Name.value = \"Overridden Road\"\n"
+           "road/Spline.closed = true\n"
+           "Name.value = \"Root Override\"\n";
+}
+
+static std::string MakeNestedMarkupPrefab(std::string_view baseFile)
+{
+    return "[prefab version=1]\n"
+           "[resource id=\"base\" path=\"" +
+           std::string(baseFile) +
+           "\"]\n"
+           "[entity id=\"root\"]\n"
+           "Name.value = \"Nested Parent\"\n"
+           "[prefab id=\"child\" parent=\"root\" source=\"base\"]\n";
+}
+
+static std::string MakeVariantMarkupPrefab(std::string_view baseFile)
+{
+    return "[prefab version=1]\n"
+           "[resource id=\"base\" path=\"" +
+           std::string(baseFile) +
+           "\"]\n"
+           "[prefab id=\"root\" source=\"base\"]\n"
+           "road/Name.value = \"Variant Base Road\"\n";
+}
+
+static std::string MakeMarkupRemovalScene(std::string_view baseFile, std::string_view nestedFile,
+                                          std::string_view variantFile)
+{
+    return "[scene name=\"MarkupPrefabRemoval\" version=1]\n"
+           "[resource id=\"p\" path=\"" +
+           std::string(baseFile) +
+           "\"]\n"
+           "[resource id=\"nested\" path=\"" +
+           std::string(nestedFile) +
+           "\"]\n"
+           "[resource id=\"variant\" path=\"" +
+           std::string(variantFile) +
+           "\"]\n"
+           "[prefab id=\"inst\" source=\"p\"]\n"
+           "-note/Spline\n"
+           "note/Name.value = \"Overridden Note\"\n"
+           "road/Name.value = \"Sibling Road\"\n"
+           "[prefab id=\"added\" source=\"p\"]\n"
+           "+note/Spline\n"
+           "note/Spline.type = 0\n"
+           "note/Spline.pointCount = 2\n"
+           "note/Spline.point0.position = (0, 0, 0)\n"
+           "note/Spline.point1.position = (3, 0, 0)\n"
+           "[prefab id=\"bare_added\" source=\"p\"]\n"
+           "+note/Spline\n"
+           "[prefab id=\"local_markup\" source=\"p\"]\n"
+           "note/Markup.status = \"Approved\"\n"
+           "-note/Spline\n"
+           "note/Name.value = \"Section Markup Note\"\n"
+           "+road/Spline\n"
+           "[prefab id=\"unmarked\" source=\"p\"]\n"
+           "-note/Markup\n"
+           "-note/Spline\n"
+           "note/Name.value = \"Now Real\"\n"
+           "[prefab id=\"nest\" source=\"nested\"]\n"
+           "-child.note/Spline\n"
+           "child.note/Name.value = \"Nested Note\"\n"
+           "child.road/Name.value = \"Nested Road\"\n"
+           "[prefab id=\"var\" source=\"variant\"]\n"
+           "-note/Spline\n"
+           "note/Name.value = \"Variant Note\"\n"
+           "road/Name.value = \"Variant Road\"\n";
+}
+
+// A game read skips markup-owned prefab overrides only where that same [prefab] section adds or
+// sets Markup at that address (matching StripEditorOnlyComponents's file-local rule), without
+// affecting non-markup siblings or overrides in sections that do not carry Markup for the address.
+TEST(SceneIO, AGameReadSkipsMarkupOwnedPrefabOverridesWithoutAffectingSiblings)
+{
+    Scene::EnsureBuiltInSchemasRegistered();
+    const ScopedSplineService splines;
+
+    const std::string cleanPrefab =
+        "[prefab version=1]\n"
+        "[entity id=\"root\"]\n"
+        "Name.value = \"Area\"\n"
+        "[entity id=\"blank\" parent=\"root\"]\n"
+        "Transform.position = (2, 0, 0)\n"
+        "[entity id=\"named\" parent=\"root\"]\n"
+        "Name.value = \"Base Named\"\n"
+        "Spline.type = 0\n"
+        "Spline.closed = false\n"
+        "Spline.pointCount = 2\n"
+        "Spline.point0.position = (0, 0, 0)\n"
+        "Spline.point1.position = (2, 0, 0)\n"
+        "[entity id=\"road\" parent=\"root\"]\n"
+        "Name.value = \"Original Road\"\n"
+        "Spline.type = 0\n"
+        "Spline.closed = false\n"
+        "Spline.pointCount = 2\n"
+        "Spline.point0.position = (0, 0, 0)\n"
+        "Spline.point1.position = (5, 0, 0)\n";
+
+    // Control: an editor read applies all overrides normally.
+    {
+        const ScopedMarkupService markupService;
+        ECS::World editorWorld;
+        Scene::SceneDegradation editorReport;
+        ASSERT_EQ(LoadPrefabSceneError({{"markup_ovr_editor.prefab", cleanPrefab}}, "markup_ovr_editor.scene",
+                                       MakeMarkupOverrideScene("markup_ovr_editor.prefab"), editorWorld, &editorReport)
+                      .message,
+                  "");
+        ExpectNoSkipsOrUnresolved(editorWorld, editorReport);
+        const ECS::EntityHandle blank = FindByTag(editorWorld, "inst.blank");
+        ASSERT_TRUE(blank.IsValid());
+        EXPECT_TRUE(editorWorld.HasComponent<Components::Markup>(blank));
+        EXPECT_TRUE(editorWorld.HasComponent<Components::SplineComponent>(blank));
+        EXPECT_EQ(EntityName(editorWorld, blank), "Blank Note");
+        const ECS::EntityHandle named = FindByTag(editorWorld, "inst.named");
+        ASSERT_TRUE(named.IsValid());
+        EXPECT_TRUE(editorWorld.HasComponent<Components::Markup>(named));
+        EXPECT_EQ(EntityName(editorWorld, named), "Named Note");
+        const ECS::EntityHandle road = FindByTag(editorWorld, "inst.road");
+        ASSERT_TRUE(road.IsValid());
+        EXPECT_EQ(EntityName(editorWorld, road), "Overridden Road");
+        EXPECT_TRUE(editorWorld.HasComponent<Components::SplineComponent>(road));
+        EXPECT_EQ(EntityName(editorWorld, FindByTag(editorWorld, "inst")), "Root Override");
+    }
+
+    const GameSceneReads gameReads;
+
+    ECS::World gameWorld;
+    Scene::SceneDegradation gameReport;
+    ASSERT_EQ(LoadPrefabSceneError({{"markup_ovr_game.prefab", cleanPrefab}}, "markup_ovr_game.scene",
+                                   MakeMarkupOverrideScene("markup_ovr_game.prefab"), gameWorld, &gameReport)
+                  .message,
+              "");
+    ExpectNoSkipsOrUnresolved(gameWorld, gameReport);
+
+    const std::string exportedPrefab =
+        SceneAssetParser::StripEditorOnlyComponents(cleanPrefab, &IsRegisteredEditorOnlyToken);
+    const std::string exportedScene = SceneAssetParser::StripEditorOnlyComponents(
+        MakeMarkupOverrideScene("markup_ovr_exported.prefab"), &IsRegisteredEditorOnlyToken);
+
+    ECS::World exportedWorld;
+    Scene::SceneDegradation exportedReport;
+    ASSERT_EQ(LoadPrefabSceneError({{"markup_ovr_exported.prefab", exportedPrefab}}, "markup_ovr_exported.scene",
+                                   exportedScene, exportedWorld, &exportedReport)
+                  .message,
+              "");
+    ExpectNoSkipsOrUnresolved(exportedWorld, exportedReport);
+
+    for (const char* tag : {"inst", "inst.blank", "inst.named", "inst.road"})
+        ExpectEntityMatchesExported(gameWorld, exportedWorld, tag);
+
+    const ECS::EntityHandle blank = FindByTag(gameWorld, "inst.blank");
+    ASSERT_TRUE(blank.IsValid());
+    EXPECT_FALSE(gameWorld.HasComponent<Components::Markup>(blank));
+    EXPECT_FALSE(gameWorld.HasComponent<Components::SplineComponent>(blank));
+    EXPECT_EQ(EntityName(gameWorld, blank), "blank");
+
+    // Member with base Name/Spline in the clean prefab keeps its base Name/Spline while skipping
+    // the scene's markup-owned overrides, matching the exported read.
+    const ECS::EntityHandle named = FindByTag(gameWorld, "inst.named");
+    ASSERT_TRUE(named.IsValid());
+    EXPECT_FALSE(gameWorld.HasComponent<Components::Markup>(named));
+    EXPECT_EQ(EntityName(gameWorld, named), "Base Named");
+    ASSERT_TRUE(gameWorld.HasComponent<Components::SplineComponent>(named));
+    const auto* namedSpline = gameWorld.GetComponent<Components::SplineComponent>(named);
+    const SplineECS::SplineHandle namedHandle(namedSpline->SplineDataIndex, namedSpline->SplineDataGeneration);
+    ASSERT_NE(SplineECS::SplineService::Get().GetSplineData(namedHandle), nullptr);
+    EXPECT_FALSE(SplineECS::SplineService::Get().GetSplineData(namedHandle)->Closed);
+
+    const ECS::EntityHandle road = FindByTag(gameWorld, "inst.road");
+    ASSERT_TRUE(road.IsValid());
+    EXPECT_EQ(EntityName(gameWorld, road), "Overridden Road");
+    ASSERT_TRUE(gameWorld.HasComponent<Components::SplineComponent>(road));
+    const auto* roadSpline = gameWorld.GetComponent<Components::SplineComponent>(road);
+    const SplineECS::SplineHandle roadHandle(roadSpline->SplineDataIndex, roadSpline->SplineDataGeneration);
+    ASSERT_NE(SplineECS::SplineService::Get().GetSplineData(roadHandle), nullptr);
+    EXPECT_TRUE(SplineECS::SplineService::Get().GetSplineData(roadHandle)->Closed);
+    EXPECT_EQ(EntityName(gameWorld, FindByTag(gameWorld, "inst")), "Root Override");
+
+    // Each file is read with the export's file-local rule: a [prefab] section skips Name and Spline
+    // lines (-, + and fields) only at an address where that same section adds or sets Markup. The
+    // development read matches the exported read for nested prefabs, variants, +Spline and -Spline.
+    const std::string markupPrefab =
+        "[prefab version=1]\n"
+        "[entity id=\"root\"]\n"
+        "Name.value = \"Area\"\n"
+        "[entity id=\"note\" parent=\"root\"]\n"
+        "Markup.status = \"Proposed\"\n"
+        "Name.value = \"Original Note\"\n"
+        "Spline.type = 0\n"
+        "Spline.closed = true\n"
+        "Spline.pointCount = 2\n"
+        "Spline.point0.position = (0, 0, 0)\n"
+        "Spline.point1.position = (1, 0, 0)\n"
+        "Transform.position = (1, 0, 0)\n"
+        "[entity id=\"road\" parent=\"root\"]\n"
+        "Name.value = \"Original Road\"\n";
+
+    ECS::World removalWorld;
+    Scene::SceneDegradation removalReport;
+    ASSERT_EQ(LoadPrefabSceneError({{"markup_rem_game.prefab", markupPrefab},
+                                    {"markup_nested_game.prefab", MakeNestedMarkupPrefab("markup_rem_game.prefab")},
+                                    {"markup_variant_game.prefab", MakeVariantMarkupPrefab("markup_rem_game.prefab")}},
+                                   "markup_rem_game.scene",
+                                   MakeMarkupRemovalScene("markup_rem_game.prefab", "markup_nested_game.prefab",
+                                                          "markup_variant_game.prefab"),
+                                   removalWorld, &removalReport)
+                  .message,
+              "");
+    ExpectNoUnresolved(removalWorld);
+
+    const std::string exportedMarkupPrefab =
+        SceneAssetParser::StripEditorOnlyComponents(markupPrefab, &IsRegisteredEditorOnlyToken);
+    const std::string exportedNestedPrefab = SceneAssetParser::StripEditorOnlyComponents(
+        MakeNestedMarkupPrefab("markup_rem_exported.prefab"), &IsRegisteredEditorOnlyToken);
+    const std::string exportedVariantPrefab = SceneAssetParser::StripEditorOnlyComponents(
+        MakeVariantMarkupPrefab("markup_rem_exported.prefab"), &IsRegisteredEditorOnlyToken);
+    const std::string exportedRemovalScene = SceneAssetParser::StripEditorOnlyComponents(
+        MakeMarkupRemovalScene("markup_rem_exported.prefab", "markup_nested_exported.prefab",
+                               "markup_variant_exported.prefab"),
+        &IsRegisteredEditorOnlyToken);
+
+    ECS::World exportedRemovalWorld;
+    Scene::SceneDegradation exportedRemovalReport;
+    ASSERT_EQ(LoadPrefabSceneError({{"markup_rem_exported.prefab", exportedMarkupPrefab},
+                                    {"markup_nested_exported.prefab", exportedNestedPrefab},
+                                    {"markup_variant_exported.prefab", exportedVariantPrefab}},
+                                   "markup_rem_exported.scene", exportedRemovalScene, exportedRemovalWorld,
+                                   &exportedRemovalReport)
+                  .message,
+              "");
+    ExpectNoUnresolved(exportedRemovalWorld);
+
+    ExpectReportMatchesExported(removalReport, exportedRemovalReport);
+    EXPECT_EQ(removalReport.skips.size(), 4u);
+    if (removalReport.skips.size() == 4u)
+    {
+        EXPECT_EQ(removalReport.skips[0].entityId, "inst.note");
+        EXPECT_EQ(removalReport.skips[0].component, "Spline");
+        EXPECT_EQ(removalReport.skips[1].entityId, "unmarked.note");
+        EXPECT_EQ(removalReport.skips[1].component, "Spline");
+        EXPECT_EQ(removalReport.skips[2].entityId, "nest.child.note");
+        EXPECT_EQ(removalReport.skips[2].component, "Spline");
+        EXPECT_EQ(removalReport.skips[3].entityId, "var.note");
+        EXPECT_EQ(removalReport.skips[3].component, "Spline");
+    }
+
+    for (const char* tag :
+         {"inst.note", "inst.road", "added.note", "bare_added.note", "local_markup.note", "local_markup.road",
+          "unmarked.note", "nest.child.note", "nest.child.road", "var.note", "var.road"})
+        ExpectEntityMatchesExported(removalWorld, exportedRemovalWorld, tag);
+
+    const ECS::EntityHandle note = FindByTag(removalWorld, "inst.note");
+    ASSERT_TRUE(note.IsValid());
+    EXPECT_FALSE(removalWorld.HasComponent<Components::Markup>(note));
+    EXPECT_FALSE(removalWorld.HasComponent<Components::SplineComponent>(note));
+    EXPECT_EQ(EntityName(removalWorld, note), "Overridden Note");
+    EXPECT_EQ(EntityName(removalWorld, FindByTag(removalWorld, "inst.road")), "Sibling Road");
+
+    const ECS::EntityHandle addedNote = FindByTag(removalWorld, "added.note");
+    ASSERT_TRUE(addedNote.IsValid());
+    EXPECT_FALSE(removalWorld.HasComponent<Components::Markup>(addedNote));
+    EXPECT_TRUE(removalWorld.HasComponent<Components::SplineComponent>(addedNote));
+    EXPECT_EQ(EntityName(removalWorld, addedNote), "note");
+
+    const ECS::EntityHandle bareAddedNote = FindByTag(removalWorld, "bare_added.note");
+    ASSERT_TRUE(bareAddedNote.IsValid());
+    EXPECT_FALSE(removalWorld.HasComponent<Components::Markup>(bareAddedNote));
+    EXPECT_TRUE(removalWorld.HasComponent<Components::SplineComponent>(bareAddedNote));
+    EXPECT_EQ(EntityName(removalWorld, bareAddedNote), "note");
+
+    const ECS::EntityHandle localMarkupNote = FindByTag(removalWorld, "local_markup.note");
+    ASSERT_TRUE(localMarkupNote.IsValid());
+    EXPECT_FALSE(removalWorld.HasComponent<Components::Markup>(localMarkupNote));
+    EXPECT_FALSE(removalWorld.HasComponent<Components::SplineComponent>(localMarkupNote));
+    EXPECT_EQ(EntityName(removalWorld, localMarkupNote), "note");
+    EXPECT_TRUE(removalWorld.HasComponent<Components::SplineComponent>(FindByTag(removalWorld, "local_markup.road")));
+
+    const ECS::EntityHandle unmarkedNote = FindByTag(removalWorld, "unmarked.note");
+    ASSERT_TRUE(unmarkedNote.IsValid());
+    EXPECT_FALSE(removalWorld.HasComponent<Components::Markup>(unmarkedNote));
+    EXPECT_FALSE(removalWorld.HasComponent<Components::SplineComponent>(unmarkedNote));
+    EXPECT_EQ(EntityName(removalWorld, unmarkedNote), "Now Real");
+
+    const ECS::EntityHandle nestedNote = FindByTag(removalWorld, "nest.child.note");
+    ASSERT_TRUE(nestedNote.IsValid());
+    EXPECT_FALSE(removalWorld.HasComponent<Components::Markup>(nestedNote));
+    EXPECT_FALSE(removalWorld.HasComponent<Components::SplineComponent>(nestedNote));
+    EXPECT_EQ(EntityName(removalWorld, nestedNote), "Nested Note");
+    EXPECT_EQ(EntityName(removalWorld, FindByTag(removalWorld, "nest.child.road")), "Nested Road");
+
+    const ECS::EntityHandle variantNote = FindByTag(removalWorld, "var.note");
+    ASSERT_TRUE(variantNote.IsValid());
+    EXPECT_FALSE(removalWorld.HasComponent<Components::Markup>(variantNote));
+    EXPECT_FALSE(removalWorld.HasComponent<Components::SplineComponent>(variantNote));
+    EXPECT_EQ(EntityName(removalWorld, variantNote), "Variant Note");
+    EXPECT_EQ(EntityName(removalWorld, FindByTag(removalWorld, "var.road")), "Variant Road");
 }
 
 // Design driven fields 3e: no committed scene or prefab holds a line of a field that another component drives, such
@@ -13552,6 +16611,51 @@ TEST(SceneIO, HandleFrameBenchNamesOnlyFilesItHoldsInTheirLetterCase)
     EXPECT_EQ(named.size(), kNamedPaths);
 }
 
+// The fixed step bench (Engine/Tests/Fixtures/FixedStepBench, made by its generate_fixture.py) holds the bodies
+// that its systems move and count, under the names that they look for. A box that may sleep, or a name that
+// changes, makes the scene do less work with no error.
+TEST(SceneIO, FixedStepBenchHoldsTheBodiesItsSystemsMove)
+{
+    constexpr uint32 kWalkers = 50;
+    constexpr uint32 kBoxes = 300;
+    constexpr uint32 kKinematicFloors = 1;
+    constexpr uint32 kStaticBodies = 5; // the ground and the four walls of the tray
+
+    const auto fixtureRoot = ResolveStagedFixturePath("Engine/Tests/Fixtures/FixedStepBench");
+    const std::filesystem::path assetRoot = fixtureRoot / "Assets";
+    const std::string startupScene = LoadGameConfig(fixtureRoot / "game.config").startupScene;
+    ECS::World world;
+    Scene::SceneReadOptions opts;
+    opts.AssetRootOverride = assetRoot;
+    const Scene::SceneInstantiateResult readResult =
+        Scene::ReadSceneInto(world, assetRoot / PathFromUtf8(startupScene), opts);
+    ASSERT_TRUE(readResult) << readResult.Error->message;
+
+    uint32 walkers = 0;
+    world.Query<ECS::Read<Components::CharacterController>, ECS::Read<Components::Name>>().Each(
+        [&walkers](const Components::CharacterController&, const Components::Name& name)
+        { walkers += name.View().starts_with("Walker ") ? 1 : 0; });
+    EXPECT_EQ(walkers, kWalkers);
+
+    uint32 boxes = 0;
+    uint32 kinematicFloors = 0;
+    uint32 staticBodies = 0;
+    world.Query<ECS::Read<Components::PhysicsBody>, ECS::Read<Components::BoxColliderShape>, ECS::Read<Components::Name>>()
+        .Each(
+            [&](const Components::PhysicsBody& body, const Components::BoxColliderShape&, const Components::Name& name)
+            {
+                if (body.motionType == Physics::MotionType::Static)
+                    ++staticBodies;
+                else if (body.motionType == Physics::MotionType::Kinematic)
+                    kinematicFloors += name.View() == "Tray Floor" ? 1 : 0;
+                else
+                    boxes += !body.allowSleep && name.View().starts_with("Box ") ? 1 : 0;
+            });
+    EXPECT_EQ(boxes, kBoxes) << "dynamic boxes that never sleep";
+    EXPECT_EQ(kinematicFloors, kKinematicFloors);
+    EXPECT_EQ(staticBodies, kStaticBodies);
+}
+
 // The values of generate_fixture.py that set what the fixture measures: the streaming radius, the far
 // clip, and the camera path from tile (0,2) east along the row to tile (7,2), then north-west to tile (2,7).
 TEST(SceneIO, TiledStreamFixtureKeepsItsStreamingRadiusFarClipAndCameraPath)
@@ -13619,7 +16723,7 @@ TEST(SceneIO, SaveThenLoad_RoundTripTerrainNoiseErosionFields)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'e', 'r', 'o', 'd', 'e', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("erode"));
 
     Components::TerrainModifierVolume volume{};
     volume.Shape = Components::TerrainVolumeShape::Circle;
@@ -13709,7 +16813,7 @@ TEST(SceneIO, SaveAndLoad_PreservesNonFiniteAndNegativeZeroFloatsAcrossSchemas)
     ECS::World source;
     const ECS::EntityHandle entity = source.CreateEntity();
     ASSERT_TRUE(entity.IsValid());
-    source.AddComponentImmediate(entity, Components::SceneEntityTag{{'s', 'p', 'e', 'c', '\0'}});
+    source.AddComponentImmediate(entity, Components::MakeSceneEntityTag("spec"));
 
     Components::TerrainModifierVolume volume{};
     volume.Shape = Components::TerrainVolumeShape::Global;
@@ -13736,10 +16840,7 @@ TEST(SceneIO, SaveAndLoad_PreservesNonFiniteAndNegativeZeroFloatsAcrossSchemas)
     for (size_t caseIndex = 0; caseIndex < 4; ++caseIndex)
     {
         const ECS::EntityHandle probe = source.CreateEntity();
-        Components::SceneEntityTag tag{};
-        ASSERT_LT(kSingleTags[caseIndex].size(), sizeof(tag.value));
-        std::memcpy(tag.value, kSingleTags[caseIndex].data(), kSingleTags[caseIndex].size());
-        source.AddComponentImmediate(probe, tag);
+        source.AddComponentImmediate(probe, Components::MakeSceneEntityTag(kSingleTags[caseIndex]));
         Components::LODGroup lodGroup{};
         lodGroup.Bias = singleCases[caseIndex];
         source.AddComponentImmediate(probe, lodGroup);
@@ -13859,6 +16960,8 @@ TEST(SceneIO, Load_NonFiniteValuesInClampedReflectedFieldsAreRefusedAndKeepPrior
         desc.ComponentName = "ClampedSplitRgbProbe";
         desc.DisplayName = "Clamped Split RGB Probe";
         desc.FieldIO = kProbeIO;
+        desc.DrawnBy = {"ClampedSplitRgbProbe"};
+        desc.IsOn = +[](const ECS::World&, const ECS::EntityHandle&) { return false; };
         Rendering::PostProcessEffectRegistry::Register(desc);
         return true;
     }();
@@ -14076,6 +17179,7 @@ TEST(SceneIO, Load_NonFiniteValuesInClampedTerrainSchemaFieldsAreRefusedAndKeepP
     ASSERT_NE(legacyGrass, nullptr);
     EXPECT_TRUE(std::isfinite(legacyGrass->Translucency));
     EXPECT_FLOAT_EQ(legacyGrass->Translucency, 0.4f);
+    EXPECT_FLOAT_EQ(legacyGrass->LightBlendHeight, 0.75f);
     EXPECT_TRUE(std::isfinite(legacyGrass->BladeHeight));
     EXPECT_FLOAT_EQ(legacyGrass->BladeHeight, 0.8f);
 
@@ -14495,9 +17599,7 @@ TEST(SceneIO_SchemaContract, EnumerateVisitorPropertyNamesMatchApplyProperty)
 {
     ECS::World w;
     auto e = w.CreateEntity();
-    Components::SceneEntityTag tag{};
-    std::strcpy(tag.value, "ent");
-    w.AddComponentImmediate(e, tag);
+    w.AddComponentImmediate(e, Components::MakeSceneEntityTag("ent"));
 
     // Seed an entity with a real asset reference via the schema's own
     // ApplyProperty so we know the slot is initially populated.
@@ -14580,7 +17682,7 @@ TEST(SceneIO, TheSceneViewEyeIsNeverSaved)
     const auto scenePath = MakeTempPath("sceneview_eye.scene");
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'e', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("e"));
     w1.AddComponentImmediate(e, Components::MeshRenderer{});
     w1.AddComponentImmediate(e, Components::SceneViewHidden{});
     w1.AddComponentImmediate(e, Components::SceneViewHiddenInHierarchy{});
@@ -14612,7 +17714,7 @@ TEST(SceneIO, MeshRendererShadowCastingRoundTripsByName)
     for (const Components::ShadowCasting mode : modes)
     {
         const ECS::EntityHandle e = w1.CreateEntity();
-        w1.AddComponentImmediate(e, Components::SceneEntityTag{{'m', static_cast<char>('0' + static_cast<int>(mode)), '\0'}});
+        w1.AddComponentImmediate(e, Components::MakeSceneEntityTag(std::format("m{}", static_cast<int>(mode))));
         Components::MeshRenderer mr{};
         mr.shadowCasting = mode;
         w1.AddComponentImmediate(e, mr);
@@ -14740,6 +17842,56 @@ TEST(SceneIO, Load_ALineThatIsNotAnAssignmentIsALoadReportRow)
     EXPECT_TRUE(FindByTag(w, "inst").IsValid());
 }
 
+// The lines below a header belong to its object. A header that lost its ']', as after a conflict that a person joined by
+// hand, must not give them to the object before it. Scenes, prefabs and saved games have one reader.
+TEST(SceneIO, Load_AHeaderWithoutItsEndStopsTheLoad)
+{
+    const std::string objects = "\n"
+                                "[entity id=\"door\"]\n"
+                                "Name.value = \"Door\"\n"
+                                "\n"
+                                "[entity id=\"stove\"\n"
+                                "Name.value = \"Stove\"\n";
+    for (const char* type : {"scene", "prefab"})
+    {
+        SCOPED_TRACE(type);
+        const auto path = MakeTempPath(std::format("header_without_its_end.{}", type).c_str());
+        ASSERT_TRUE(WriteFile(path, std::format("[{} name=\"House\" version=1]\n", type) + objects));
+        ECS::World w;
+        const auto result = Scene::ReadSceneInto(w, path, Scene::SceneReadOptions{});
+        ASSERT_FALSE(result) << "the door has the name of the stove";
+        EXPECT_EQ(result.Error->file, path);
+        EXPECT_EQ(result.Error->line, 6);
+        EXPECT_EQ(result.Error->message,
+                  "The section header at line 6 does not end with ']'. Correct the line, then load again");
+        EXPECT_EQ(w.GetEntityCount(), 0u);
+    }
+}
+
+// The save of a text with a line break puts the rest of the text on lines of their own. Such a line can begin with '[',
+// also with the name of a section, and is no header: a player cannot repair a saved game that does not load.
+TEST(SceneIO, Load_TheRestOfATextAfterABracketStopsNoLoad)
+{
+    ECS::World w;
+    const Scene::SceneDegradation report = LoadSceneTextWithReport(w, MakeTempPath("text_after_a_bracket.scene"),
+                                                                   "[scene name=\"House\" version=1]\n"
+                                                                   "\n"
+                                                                   "[entity id=\"door\"]\n"
+                                                                   "Name.value = \"Door\n"
+                                                                   "[E] to open\"\n"
+                                                                   "[Scene 2] The door\"\n"
+                                                                   "\n"
+                                                                   "[entity id=\"stove\"]\n"
+                                                                   "Name.value = \"Stove\"\n");
+    ASSERT_EQ(report.skips.size(), 3u);
+    EXPECT_EQ(report.skips[1].line, 5);
+    EXPECT_EQ(report.skips[1].message, NotAnAssignmentMessage("[E] to open\""));
+    EXPECT_EQ(report.skips[2].line, 6);
+    EXPECT_EQ(report.skips[2].message, NotAnAssignmentMessage("[Scene 2] The door\""));
+    EXPECT_TRUE(FindByTag(w, "door").IsValid());
+    EXPECT_TRUE(FindByTag(w, "stove").IsValid());
+}
+
 // Every hand-written schema reports a field name its component does not have through
 // ReportUnknownField: in a scene load the name goes to the load report and the apply succeeds;
 // outside a load the apply is refused with the one message.
@@ -14790,7 +17942,7 @@ TEST(SceneIO, MeshRenderer_MeshNameSavesAsStringAndRoundTrips)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'m', 'n', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("mn"));
     Components::MeshRenderer mr{};
     mr.MeshNameId = nameId;
     w1.AddComponentImmediate(e, mr);
@@ -14946,7 +18098,7 @@ TEST(SceneIO, MeshRenderer_MeshNameAuthoredCaseFolded)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'m', 'n', '2', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("mn2"));
     Components::MeshRenderer mr{}; // MeshNameId left 0 so no selector line is written.
     w1.AddComponentImmediate(e, mr);
     ASSERT_TRUE(Scene::WriteSceneFile(w1, scenePath, Scene::SceneWriteOptions{}));
@@ -15109,7 +18261,7 @@ TEST(SceneIO, Load_RetiredSkySunColorKeysConvertToSunTintAndResaveClean)
     ASSERT_EQ(CountLinesContaining(logLines, "SceneIO sky log-capture self test"), 1u)
         << "the log capture is not receiving engine warnings — every count below would be a "
            "false zero";
-    logLines.clear();
+    capture.Clear();
 
     ECS::World w;
     const auto readResult = Scene::ReadSceneInto(w, scenePath, Scene::SceneReadOptions{});
@@ -15212,7 +18364,7 @@ TEST(SceneIO, Load_RetiredSkySunColorKeysConvertToSunTintAndResaveClean)
             << "an authored night LEVEL must be dropped, never reinterpreted as a multiplier";
 
     // Warn ONCE per process: a second load of the same scene is silent.
-    logLines.clear();
+    capture.Clear();
     ECS::World w2;
     const auto readResult4 = Scene::ReadSceneInto(w2, scenePath, Scene::SceneReadOptions{});
     ASSERT_TRUE(readResult4)
@@ -15237,10 +18389,10 @@ TEST(SceneIO, ParticleRendererAndBudgetRoundTrip)
     const auto scenePath = MakeTempPath("particle_rendering.scene");
     ECS::World source;
     const auto entity = source.CreateEntity();
-    source.AddComponentImmediate(entity, Components::SceneEntityTag{{'f','x','\0'}});
+    source.AddComponentImmediate(entity, Components::MakeSceneEntityTag("fx"));
     source.AddComponentImmediate(entity, Components::ParticleEmitter3D{});
     Components::ParticleRenderer renderer;
-    renderer.Lighting = Components::ParticleLightingMode::SixWay;
+    renderer.Lighting = Components::ParticleLightingMode::Lit;
     renderer.Columns = 8;
     renderer.Rows = 4;
     renderer.FrameCount = 30;
@@ -15253,19 +18405,15 @@ TEST(SceneIO, ParticleRendererAndBudgetRoundTrip)
     renderer.ThinningStart = 20;
     renderer.ThinningEnd = 40;
     renderer.RenderLayers = GameEngine::Rendering::RenderLayerMask::FromLayer(2);
-    renderer.SixWayContrast = 1.5f;
-    renderer.SixWayLayout = Components::ParticleSixWayLayout::TopLeftRightBottomBackFront;
     renderer.Billboard = Components::ParticleBillboard::FaceCameraYAlongVelocity;
     renderer.DrawOrder = Components::ParticleDrawOrder::ViewDepth;
     renderer.EmissionIntensity = 12.0f;
     renderer.EmissionColor = {0.8f, 0.4f, 0.1f, 0.75f};
     const GUID emission = GUID::Derive(GUID::Null(), "emission-particle-test");
-    const GUID positive = GUID::Derive(GUID::Null(), "positive-particle-test");
-    const GUID negative = GUID::Derive(GUID::Null(), "negative-particle-test");
+    const GUID sheet = GUID::Derive(GUID::Null(), "sheet-particle-test");
     const GUID mesh = GUID::Derive(GUID::Null(), "particle/mesh1");
     renderer.EmissionTexture.Set(emission);
-    renderer.SixWayMapA.Set(positive);
-    renderer.SixWayMapB.Set(negative);
+    renderer.Sheet.Set(sheet);
     renderer.Meshes[1].Set(mesh);
     source.AddComponentImmediate(entity, renderer);
     source.AddComponentImmediate(entity, Components::ParticleWorldSettings{1200});
@@ -15273,7 +18421,8 @@ TEST(SceneIO, ParticleRendererAndBudgetRoundTrip)
     ASSERT_TRUE(Scene::WriteSceneFile(source, scenePath, Scene::SceneWriteOptions{}));
     std::string saved;
     ASSERT_TRUE(ReadFile(scenePath, saved));
-    EXPECT_NE(saved.find("ParticleRenderer.SixWayLayout = TopLeftRightBottomBackFront"), std::string::npos) << saved;
+    EXPECT_NE(saved.find("ParticleRenderer.Lighting = Lit"), std::string::npos) << saved;
+    EXPECT_NE(saved.find("ParticleRenderer.Sheet = "), std::string::npos) << saved;
     EXPECT_NE(saved.find("ParticleRenderer.RenderLayers = [2]"), std::string::npos) << saved;
     EXPECT_NE(saved.find("ParticleRenderer.Meshes1 = "), std::string::npos) << saved;
     EXPECT_EQ(saved.find("ParticleRenderer.Meshes0 = "), std::string::npos) << saved;
@@ -15289,6 +18438,45 @@ TEST(SceneIO, ParticleRendererAndBudgetRoundTrip)
     ASSERT_NE(result.GetComponent<Components::ParticleWorldSettings>(restored), nullptr);
     EXPECT_EQ(result.GetComponent<Components::ParticleWorldSettings>(restored)->MaxParticles, 1200u);
     EXPECT_FALSE(result.HasComponent<Components::ParticlePlayback>(restored));
+}
+
+// A scene written before the Particle Sheet: the six-way lighting mode and its four fields are refused by name,
+// and the rest of the renderer loads.
+TEST(SceneIO, AParticleRendererSixWayLineIsRefusedByName)
+{
+    const auto scenePath = MakeTempPath("particle_six_way.scene");
+    ASSERT_TRUE(WriteFile(scenePath, "[scene name=\"SixWay\" version=1]\n\n"
+                                     "[entity id=\"fx\"]\n"
+                                     "ParticleRenderer.Columns = 4\n"
+                                     "ParticleRenderer.Lighting = SixWay\n"
+                                     "ParticleRenderer.SixWayMapA = [guid=\"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\"]\n"
+                                     "ParticleRenderer.SixWayMapB = [guid=\"aaaaaaaa-bbbb-cccc-dddd-ffffffffffff\"]\n"
+                                     "ParticleRenderer.SixWayLayout = RightTopBackRgba\n"
+                                     "ParticleRenderer.SixWayContrast = 1.5\n"));
+    ECS::World world;
+    const Scene::SceneInstantiateResult readResult = Scene::ReadSceneInto(world, scenePath, Scene::SceneReadOptions{});
+    ASSERT_TRUE(readResult) << readResult.Error->message;
+    const auto* renderer = world.GetComponent<Components::ParticleRenderer>(FindByTag(world, "fx"));
+    ASSERT_NE(renderer, nullptr);
+    EXPECT_EQ(renderer->Columns, 4u);
+    EXPECT_EQ(renderer->Lighting, Components::ParticleLightingMode::Unlit);
+    std::vector<std::string> refused;
+    for (const auto& skip : readResult.Degradation.skips)
+        refused.push_back(skip.field + ": " + skip.message);
+    for (const char* field : {"Lighting", "SixWayMapA", "SixWayMapB", "SixWayLayout", "SixWayContrast"})
+        EXPECT_EQ(std::count_if(refused.begin(), refused.end(),
+                                [field](const std::string& row) { return row.starts_with(std::string(field) + ": "); }),
+                  1)
+            << field << "\n" << ::testing::PrintToString(refused);
+    EXPECT_NE(std::find(refused.begin(), refused.end(),
+                        "SixWayMapA: ParticleRenderer has no field named 'SixWayMapA': delete the line or correct the "
+                        "spelling"),
+              refused.end())
+        << ::testing::PrintToString(refused);
+    EXPECT_NE(std::find(refused.begin(), refused.end(),
+                        "Lighting: ParticleRenderer.lighting: unknown enum value 'SixWay'"),
+              refused.end())
+        << ::testing::PrintToString(refused);
 }
 
 // A reflected component's asset references are listed by the keys its scene lines use, which is
@@ -15368,7 +18556,7 @@ TEST(SceneIO, SkySunDriveRoundTripsAndSanitizes)
     const auto scenePath = MakeTempPath("sky_sun_drive.scene");
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'s', 'k', 'y', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("sky"));
     Components::SkyEnvironment s{};
     s.DriveSunColor = false;
     s.SunIlluminanceSource = Components::SkySunIlluminanceSource::Curve;
@@ -15444,7 +18632,7 @@ TEST(SceneIO, SkyMoonlightRoundTripsAndSanitizes)
     const auto scenePath = MakeTempPath("sky_moonlight.scene");
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'s', 'k', 'y', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("sky"));
     Components::SkyEnvironment s{};
     s.MoonlightIlluminance = 0.25f;
     w1.AddComponentImmediate(e, s);
@@ -15501,7 +18689,7 @@ TEST(SceneIO, TheDefaultSunIlluminanceCurveSurvivesSaveAndLoad)
     const auto scenePath = MakeTempPath("sky_default_curve.scene");
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'s', 'k', 'y', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("sky"));
     w1.AddComponentImmediate(e, Components::SkyEnvironment{});
     ASSERT_TRUE(Scene::WriteSceneFile(w1, scenePath, Scene::SceneWriteOptions{}));
     ECS::World w2;
@@ -15528,7 +18716,7 @@ TEST(SceneIO, CameraExposureCompensationCurveRoundTrips)
     ECS::World w1;
     const ECS::EntityHandle e = w1.CreateEntity();
     ASSERT_TRUE(e.IsValid());
-    w1.AddComponentImmediate(e, Components::SceneEntityTag{{'c', 'a', 'm', '\0'}});
+    w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("cam"));
     w1.AddComponentImmediate(e, authored);
     ASSERT_TRUE(Scene::WriteSceneFile(w1, path, Scene::SceneWriteOptions{}));
     std::string saved;
@@ -15684,14 +18872,13 @@ TEST(SceneIO, ReadOnAWorkerThenInstantiateEqualsOneCall)
 TEST(SceneIO, AReadErrorCarriesFileAndLineAcrossThreads)
 {
     const auto scenePath = MakeTempPath("split_reader_bad.scene");
-    const auto badSource = scenePath.parent_path() / "split_reader_bad_area.scene";
-    ASSERT_TRUE(WriteFile(badSource, "[scene name=\"BadArea\" version=1]\n"
+    const auto badSource = scenePath.parent_path() / "split_reader_bad_parts.scene";
+    ASSERT_TRUE(WriteFile(badSource, "[scene name=\"BadParts\" version=1]\n"
                                      "[resource id=\"s\" path=\"chunk.scene\"]\n"
                                      "[subscene id=\"area\" source=\"s\"]\n"
                                      "enabled = \"yes\"\n"));
     ASSERT_TRUE(WriteFile(scenePath, "[scene name=\"Split\" version=1]\n"
-                                     "[resource id=\"area\" path=\"split_reader_bad_area.scene\"]\n"
-                                     "[subscene id=\"part\" source=\"area\"]\n"));
+                                     "[include path=\"split_reader_bad_parts.scene\"]\n"));
 
     const Scene::SceneReadResult read = ReadDocumentOnAWorker(scenePath);
     ASSERT_TRUE(read.Error.has_value());
@@ -15776,6 +18963,30 @@ void ExpectValidateDocumentFailure(const std::string& sceneText, const std::stri
     EXPECT_EQ(errorLine, expectedLine);
 }
 } // namespace
+
+TEST(SceneIO, ApplyingAWarmComponentBlockRequestsNoMemory)
+{
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+
+    ECS::World world;
+    const ECS::EntityHandle entity = world.CreateEntity();
+    ASSERT_TRUE(entity.IsValid());
+    const Scene::SceneReadContext ctx{};
+    const HealthSchema schema;
+    Scene::SceneDoc::ComponentProps block{"health", "Health", {{"value", {"10", 2, "value"}}}};
+    Scene::ApplyComponentBlock(world, ctx, schema, entity, block, "unit", {}, 1, nullptr);
+    ASSERT_NE(world.GetComponent<Health>(entity), nullptr);
+
+    block.props.front().second.value = "25";
+    Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+    Scene::ApplyComponentBlock(world, ctx, schema, entity, block, "unit", {}, 1, nullptr);
+#if !defined(_ITERATOR_DEBUG_LEVEL) || _ITERATOR_DEBUG_LEVEL == 0
+    // The debug standard library can allocate an iterator proxy for each empty vector.
+    EXPECT_EQ(scope.Count(), 0u);
+#endif
+    EXPECT_EQ(world.GetComponent<Health>(entity)->value, 25.0f);
+}
 
 // Validating a scene formats no reference context on valid properties and allocates at most
 // constant hash-table storage independent of entity and property counts.
@@ -15909,4 +19120,133 @@ TEST(SceneIO, ASlugKeepsAsciiLettersAndDigitsLoweredAndJoinsRunsWithOneUnderscor
     EXPECT_EQ(Scene::SlugifyDisplayNameForSceneEntityId("Caf\xC3\xA9 Bar"), "caf_bar");
     EXPECT_EQ(Scene::SlugifyDisplayNameForSceneEntityId("a_b!c\td"), "abcd");
     EXPECT_EQ(Scene::SlugifyDisplayNameForSceneEntityId(""), "");
+}
+
+// SkyEnvironment aerosol preset serializes by name (with Custom carrying AerosolOpticalDepth),
+// clamps out-of-range AOD, records a preserved skip for unknown preset tokens, and defaults legacy
+// scenes without the key to CrispDay.
+TEST(SceneIO, SkyEnvironmentAerosolPresetAndCustomOpticalDepthRoundTrip)
+{
+    for (const Rendering::SkyAerosolPreset preset :
+         {Rendering::SkyAerosolPreset::Pristine, Rendering::SkyAerosolPreset::CrispDay,
+          Rendering::SkyAerosolPreset::TypicalDay, Rendering::SkyAerosolPreset::Hazy})
+    {
+        const std::string name(Rendering::SkyAerosolPresetName(preset));
+        const auto scenePath = MakeTempPath(("sky_aerosol_" + name + ".scene").c_str());
+        ECS::World w1;
+        const ECS::EntityHandle e = w1.CreateEntity();
+        w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("sky"));
+        Components::SkyEnvironment sky{};
+        sky.AerosolPreset = preset;
+        sky.AerosolOpticalDepth = Rendering::SkyAerosolOpticalDepthForPreset(preset);
+        w1.AddComponentImmediate(e, sky);
+        ASSERT_TRUE(Scene::WriteSceneFile(w1, scenePath, Scene::SceneWriteOptions{}));
+
+        std::string saved;
+        ASSERT_TRUE(ReadFile(scenePath, saved));
+        EXPECT_NE(saved.find("SkyEnvironment.AerosolPreset = " + name + "\n"), std::string::npos) << saved;
+        EXPECT_EQ(saved.find("SkyEnvironment.AerosolOpticalDepth = "), std::string::npos) << saved;
+
+        ECS::World w2;
+        const Scene::SceneInstantiateResult readResult = Scene::ReadSceneInto(w2, scenePath, Scene::SceneReadOptions{});
+        ASSERT_TRUE(readResult);
+        EXPECT_TRUE(readResult.Degradation.skips.empty()) << name;
+        const auto* loaded = w2.GetComponent<Components::SkyEnvironment>(FindByTag(w2, "sky"));
+        ASSERT_NE(loaded, nullptr);
+        EXPECT_EQ(loaded->AerosolPreset, preset) << name;
+        EXPECT_FLOAT_EQ(loaded->AerosolOpticalDepth, Rendering::SkyAerosolOpticalDepthForPreset(preset)) << name;
+        if (preset == Rendering::SkyAerosolPreset::Hazy)
+            EXPECT_FLOAT_EQ(loaded->AerosolOpticalDepth, 0.30f);
+    }
+
+    // Custom preset saves and reloads both AerosolPreset and AerosolOpticalDepth.
+    {
+        const auto scenePath = MakeTempPath("sky_aerosol_custom.scene");
+        ECS::World w1;
+        const ECS::EntityHandle e = w1.CreateEntity();
+        w1.AddComponentImmediate(e, Components::MakeSceneEntityTag("sky"));
+        Components::SkyEnvironment sky{};
+        sky.AerosolPreset = Rendering::SkyAerosolPreset::Custom;
+        sky.AerosolOpticalDepth = 0.42f;
+        w1.AddComponentImmediate(e, sky);
+        ASSERT_TRUE(Scene::WriteSceneFile(w1, scenePath, Scene::SceneWriteOptions{}));
+
+        std::string saved;
+        ASSERT_TRUE(ReadFile(scenePath, saved));
+        EXPECT_NE(saved.find("SkyEnvironment.AerosolPreset = Custom\n"), std::string::npos) << saved;
+        EXPECT_NE(saved.find("SkyEnvironment.AerosolOpticalDepth = 0.42\n"), std::string::npos) << saved;
+
+        ECS::World w2;
+        ASSERT_TRUE(Scene::ReadSceneInto(w2, scenePath, Scene::SceneReadOptions{}));
+        const auto* loaded = w2.GetComponent<Components::SkyEnvironment>(FindByTag(w2, "sky"));
+        ASSERT_NE(loaded, nullptr);
+        EXPECT_EQ(loaded->AerosolPreset, Rendering::SkyAerosolPreset::Custom);
+        EXPECT_FLOAT_EQ(loaded->AerosolOpticalDepth, 0.42f);
+    }
+
+    // Reverse key order (AerosolOpticalDepth before AerosolPreset = Custom) preserves the authored AOD,
+    // and out-of-range AOD clamps to [0.005, 1.0].
+    {
+        const auto path = MakeTempPath("sky_aerosol_reverse_and_clamp.scene");
+        ASSERT_TRUE(WriteFile(path,
+                              "[scene name=\"AerosolOrder\" version=1]\n\n"
+                              "[entity id=\"sky\"]\n"
+                              "SkyEnvironment.AerosolOpticalDepth = 0.35\n"
+                              "SkyEnvironment.AerosolPreset = custom\n"
+                              "[entity id=\"clamped_hi\"]\n"
+                              "SkyEnvironment.AerosolPreset = Custom\n"
+                              "SkyEnvironment.AerosolOpticalDepth = 4.5\n"
+                              "[entity id=\"clamped_lo\"]\n"
+                              "SkyEnvironment.AerosolPreset = Custom\n"
+                              "SkyEnvironment.AerosolOpticalDepth = 0.0001\n"));
+        ECS::World w;
+        ASSERT_TRUE(Scene::ReadSceneInto(w, path, Scene::SceneReadOptions{}));
+        const auto* sky = w.GetComponent<Components::SkyEnvironment>(FindByTag(w, "sky"));
+        ASSERT_NE(sky, nullptr);
+        EXPECT_EQ(sky->AerosolPreset, Rendering::SkyAerosolPreset::Custom);
+        EXPECT_FLOAT_EQ(sky->AerosolOpticalDepth, 0.35f);
+        EXPECT_FLOAT_EQ(w.GetComponent<Components::SkyEnvironment>(FindByTag(w, "clamped_hi"))->AerosolOpticalDepth,
+                        Rendering::SkyAerosol::kMaxOpticalDepth);
+        EXPECT_FLOAT_EQ(w.GetComponent<Components::SkyEnvironment>(FindByTag(w, "clamped_lo"))->AerosolOpticalDepth,
+                        Rendering::SkyAerosol::kMinOpticalDepth);
+    }
+
+    // Unknown preset token keeps CrispDay default, records one preserved skip naming valid presets,
+    // and continues loading sibling properties.
+    {
+        const auto path = MakeTempPath("sky_aerosol_unknown.scene");
+        ASSERT_TRUE(WriteFile(path,
+                              "[scene name=\"UnknownAerosol\" version=1]\n\n"
+                              "[entity id=\"sky\"]\n"
+                              "SkyEnvironment.TimeOfDayHours = 15\n"
+                              "SkyEnvironment.AerosolPreset = Smoggy\n"));
+        ECS::World w;
+        const Scene::SceneInstantiateResult result = Scene::ReadSceneInto(w, path, Scene::SceneReadOptions{});
+        ASSERT_TRUE(result);
+        ASSERT_EQ(result.Degradation.skips.size(), 1u);
+        const Scene::SceneDegradation::Skip& skip = result.Degradation.skips.front();
+        EXPECT_EQ(skip.component, "SkyEnvironment");
+        EXPECT_EQ(skip.field, "AerosolPreset");
+        EXPECT_TRUE(skip.preserved);
+        EXPECT_NE(skip.message.find("CrispDay"), std::string::npos) << skip.message;
+        const auto* sky = w.GetComponent<Components::SkyEnvironment>(FindByTag(w, "sky"));
+        ASSERT_NE(sky, nullptr);
+        EXPECT_EQ(sky->AerosolPreset, Rendering::SkyAerosolPreset::CrispDay);
+        EXPECT_FLOAT_EQ(sky->TimeOfDayHours, 15.0f);
+    }
+
+    // Legacy scene without aerosol keys loads as CrispDay (0.06).
+    {
+        const auto path = MakeTempPath("sky_aerosol_legacy.scene");
+        ASSERT_TRUE(WriteFile(path,
+                              "[scene name=\"LegacySky\" version=1]\n\n"
+                              "[entity id=\"sky\"]\n"
+                              "SkyEnvironment.TimeOfDayHours = 11\n"));
+        ECS::World w;
+        ASSERT_TRUE(Scene::ReadSceneInto(w, path, Scene::SceneReadOptions{}));
+        const auto* sky = w.GetComponent<Components::SkyEnvironment>(FindByTag(w, "sky"));
+        ASSERT_NE(sky, nullptr);
+        EXPECT_EQ(sky->AerosolPreset, Rendering::SkyAerosolPreset::CrispDay);
+        EXPECT_FLOAT_EQ(sky->AerosolOpticalDepth, Rendering::SkyAerosol::kCrispDayOpticalDepth);
+    }
 }

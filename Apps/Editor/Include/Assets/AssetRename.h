@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <string>
+#include <string_view>
 
 namespace GameEngine
 {
@@ -21,11 +22,16 @@ struct AssetRenameValidation
 /// folder's whole name.
 std::string AssetRenameEditableName(const std::filesystem::path& path);
 
-/// Validates `newName` (the editable name: a file's name without its extension, a folder's
-/// whole name) as the new name for the asset or folder at `currentPath`. Rejects empty names,
-/// path separators and characters no supported filesystem accepts, hidden-file dots, names
-/// Windows reserves, over-long names, and collisions with an existing sibling (a case-only
-/// change of the same file is allowed). `Reason` is the message shown to the user.
+/// What is wrong with `name` as the editable name of an asset file with `extension` (its dot included), or of a folder
+/// when `extension` is empty. The text is for the person who typed the name. It is empty for a name that every system
+/// takes: letters of any language are fine. Refused are an empty name, path separators and characters that a supported
+/// file system refuses, a dot at the start (a hidden file), a dot or a space at the end, a name that Windows reserves,
+/// and a name that is too long. The Assets panel, Save As, Create Prefab and the project picker use this rule.
+std::string DescribeAssetNameProblem(const std::string& name, std::string_view extension);
+
+/// Validates `newName` (the editable name) as the new name for the asset or folder at `currentPath`. Refuses what
+/// DescribeAssetNameProblem refuses, and a collision with an existing sibling (a case-only change of the same file is
+/// allowed). `Reason` is the message shown to the user.
 AssetRenameValidation ValidateAssetRename(const std::string& newName, const std::filesystem::path& currentPath);
 
 /// The `.material` that `Create -> Surface Shader` pairs with a shader: same stem,

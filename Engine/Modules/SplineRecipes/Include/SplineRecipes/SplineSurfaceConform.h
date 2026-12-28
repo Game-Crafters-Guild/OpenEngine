@@ -27,13 +27,12 @@ namespace GameEngine::TerrainECS { class TerrainModifierSystem; }
 namespace GameEngine::SplineRecipes
 {
 
+class RecipeBuildStates;
+enum class RecipeKind : uint8;
+
 // The shared conform ray of the placement, fence and extrude controllers and the width-envelope gizmo.
 // Each recipe conforms to its author's SplineConformTarget, but the gizmo always takes the whole scene,
 // so over a prop the drawn centerline can sit on the prop while the pieces stand on the terrain.
-
-// Every RuntimeOnlyEntity-tagged entity: the ignore list of the conform rays (PickOptions::IgnoreEntities),
-// so recipe output, HLOD proxies and other engine-spawned entities are never their own ground.
-[[nodiscard]] std::vector<ECS::EntityHandle> CollectConformRayIgnoreList(ECS::World& world);
 
 // The conform-ray misses of one placement rebuild. A miss keeps the sample's authored altitude, so the piece
 // hangs over ground the ray did not find; the rebuild reports the misses once, with a count and a witness.
@@ -45,8 +44,8 @@ struct ConformMissTally
     // Rays that crossed a mesh whose BVH is still being built. They are not misses: the rebuild
     // holds (HoldForPendingBvh) and casts them again once the BVH is published.
     uint32 PendingBvh = 0;
-    // Terrain hits whose height came from a coarse page (Scene::PickHit::CoarseHeight). A finer page can
-    // land there later and move the hit.
+    // Hits that read coarse ground: a terrain hit (Scene::PickHit::CoarseHeight), or a mesh hit with coarse
+    // terrain under it. A finer page can land there later and move the hit.
     uint32 CoarseHeights = 0;
 
     // The first missing sample is kept as the witness: it is the one a reader can
@@ -54,18 +53,28 @@ struct ConformMissTally
     void Record(bool hit, bool bvhPending, const Mathematics::Vector3& sample);
 };
 
-// Casts a ray down from above `sample` through Scene::RaycastScene; true, with `outHit` and `outNormal`, on a hit.
-// `sample` and `outHit` are in the build frame of `anchor` (WorldPosition::FrameAnchor): the ray starts at
-// anchor + sample in double, and the hit rounds once to its offset from the anchor.
-// The targets are the terrain and the renderers with a CPU mesh in every process; a pending BVH counts in `tally`.
-// `target` is the author's ground: Scene takes the nearest surface, TerrainOnly ignores meshes and primitives.
+// Casts a ray down from above anchor + `sample` in double: true on a hit, with `outHit` in meters from `anchor`. `target`
+// Scene takes the nearest terrain or CPU mesh, never generated output, and needs the scene TLAS ready first
+// (HoldForSceneMeshes or SceneTlasReader::Ready). It reads the loaded terrain heights and never a file: a build
+// asks for the heights under its run first (RunHeightsLanded).
 bool ConformRayDown(ECS::World& world, const Mathematics::WorldPosition& anchor, const Mathematics::Vector3& sample,
-                    std::span<const ECS::EntityHandle> ignore,
                     Mathematics::Vector3& outHit,
                     Mathematics::Vector3* outNormal = nullptr,
                     ConformMissTally* tally = nullptr,
                     Components::SplineConformTarget target =
                         Components::SplineConformTarget::Scene);
+
+// Whether the conform rays of `recipe` land on the scene's meshes.
+template <typename RecipeT>
+[[nodiscard]] bool LandsOnSceneMeshes(const RecipeT& recipe)
+{
+    if constexpr (requires { recipe.ConformMode; })
+    {
+        if (recipe.ConformMode == Components::SplinePlacementConform::None)
+            return false;
+    }
+    return recipe.ConformTarget == Components::SplineConformTarget::Scene;
+}
 
 // A rebuild held on a mesh whose BVH is still being built: the controller keeps its previous output and its
 // rebuild gate asks again on the next frame. The conform never waits for a BVH, because a wait stalls the frame.
@@ -73,7 +82,18 @@ struct ConformHold
 {
     bool Held = false;     // the last rebuild held; the controller clears it before each rebuild
     bool Reported = false; // the hold was logged; cleared when a rebuild lands
+    uint64 MeshesSince = 0; // the world version at which the held rebuild came due; 0 when it does not wait for meshes
+    uint32 MeshWaitUpdates = 0; // the updates that the rebuild waits for meshes, this one included
 };
+
+// Whether a rebuild whose rays land on the scene's meshes must hold before its first ray, and then `hold` is marked
+// held: the work of the scene TLAS runs, or its tree is older than the frame in which the rebuild came due. The conform
+// never waits for that work. A tree that is asked for after that frame (Scene::SceneTlasReader) ends the hold.
+[[nodiscard]] bool HoldForSceneMeshes(ECS::World& world, ConformHold& hold);
+
+// Sets the state of a recipe that HoldForSceneMeshes held in this update. Pending in the first one: each rebuild waits
+// that long for its tree. Held after it: meshes moved or loaded.
+void ReportMeshWait(RecipeBuildStates& states, RecipeKind kind, ECS::EntityHandle recipe, const ConformHold& hold);
 
 // Ends a rebuild's conform once every ray is cast: true when a ray crossed a pending BVH, and then
 // `hold` is marked held and the hold is logged once ("Held: BVH pending"); false lets the rebuild
@@ -117,8 +137,8 @@ inline constexpr float32 kGroundReadSlackMetres = 4.0f;
 // Components::ReadsSurface for the extrude and "conforms at all" for the placement and fence.
 [[nodiscard]] uint64 ObservedSurfaceRevision(bool readsSurface, uint64 worldDigest);
 
-// The term a Scene-conform recipe adds to its surface digest, and the scene TLAS version and
-// run bounds (in the build frame of Anchor) it was read at.
+// The term a Scene-conform recipe adds to its surface digest, the run bounds (in the build frame of Anchor) that it was
+// read for, and the last scene TLAS version at which it was right.
 struct SceneConformDigest
 {
     static constexpr uint64 kNotRead = ~0ull;
@@ -128,10 +148,9 @@ struct SceneConformDigest
     uint64 Value = 0u;
 };
 
-// Folds the pickable meshes a conform ray from `runBounds` (in the build frame of `anchor`) can reach into
-// `digest.Value` by entity, model, transform version and bounds; a runtime-only entity never counts. Call
-// `tlas.RequestCurrent` first. Walks `tlas` only when no work is in flight and its version, the anchor or the
-// bounds changed. Returns true when it walked. Main thread only.
+// Folds the meshes that a conform ray from `runBounds` (in the build frame of `anchor`) can reach into `digest.Value`,
+// generated output left out. Walks `tlas`, and returns true, when it is ready and the anchor, the bounds or a mesh there
+// changed (SceneTlas::HasChangedIn). Keep `tlas` current with a Scene::SceneTlasReader. Main thread only.
 bool RefreshSceneConformDigest(ECS::World& world, Scene::SceneTlas& tlas, const Mathematics::WorldPosition& anchor,
                                const Mathematics::AABB& runBounds, SceneConformDigest& digest);
 
@@ -164,6 +183,13 @@ inline constexpr float32 kConformHoldMarginMetres = 50.0f;
                                                uint32 dataIndex, uint32 dataGeneration,
                                                const Mathematics::Matrix4x4& frameMatrix);
 
+// Asks for the finest terrain heights under a run, `reachMetres` wide on each side of it, and returns whether none is
+// on its way. A recipe that is due calls it on each update until then, keeps its pieces, and casts its rays after it. A
+// terrain with no heights holds no run here: DeferFirstBuild waits for it, for a limited time.
+[[nodiscard]] bool RunHeightsLanded(ECS::World& world, const SplineECS::SplineService& splineService, uint32 dataIndex,
+                                    uint32 dataGeneration, const Mathematics::WorldPosition& anchor,
+                                    const Mathematics::Matrix4x4& frameMatrix, float32 reachMetres);
+
 // The longest time, in seconds of delta time, that DeferFirstBuild holds a recipe's first build for its ground.
 // About three times the 37 s wait measured on a 2859-entity island scene in DebugFast. The cause of that wait is not
 // known, so this is an empirical bound. Under a fixed timestep, delta time is simulated time.
@@ -173,7 +199,7 @@ inline constexpr float32 kFirstBuildDeferBudgetSeconds = 120.0f;
 // of delta time. Twice the slowest measured cold-cache scene load (32.4 s for 20,804 meshes).
 inline constexpr float32 kConformHoldBudgetSeconds = 65.0f;
 
-// A MeshRenderer whose model is not loaded: a conform target that can still land.
+// A MeshRenderer whose model is not loaded or not bound yet: a conform target that can still land.
 struct PendingConformTarget
 {
     Mathematics::WorldPosition Position; // the entity's WorldTransform translation
@@ -181,7 +207,7 @@ struct PendingConformTarget
     bool LoadFailed = false; // the asset manager refuses to load the model again
 };
 
-// The MeshRenderers whose models are not loaded. A runtime-only entity, a primitive and a null
+// The MeshRenderers whose models are not loaded or not bound yet. A runtime-only entity, a primitive and a null
 // model never count. Empty when the engine has no asset manager.
 [[nodiscard]] std::vector<PendingConformTarget> CollectPendingConformTargets(ECS::World& world);
 

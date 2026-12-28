@@ -1,16 +1,20 @@
 #include <gtest/gtest.h>
 
+#include "Core/CpuProfiler.h"
 #include "Core/WindowInputRouter.h"
 #include "Editor/Hierarchy/HierarchyEntity/HierarchyEntityCommands.h"
 #include "EditorContextMenu/DirectoryMenuEditItems.h"
+#include "Editor/Shortcuts/DiagnosticShortcuts.h"
 #include "Editor/Shortcuts/EditorShortcuts.h"
 #include "EditorInputActions.h"
+#include "SceneView/SceneViewNoticeOverlay.h"
 #include "SceneView/SceneViewport/SceneViewCameraGesture.h"
 #include "Terrain/TerrainBrush/TerrainBrushSettings.h"
 #include "UI/Controls/ItemSizeSlider.h"
 #include "UI/Interaction/ItemResizeGesture.h"
 #include "UI/UIEvents.h"
 
+#include "EditorFaceCoverage.h"
 #include "Input/InputSystem.h"
 #include "Input/KeyCodes.h"
 #include "Platform/Capabilities.h"
@@ -22,19 +26,24 @@
 #include <filesystem>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace
 {
 using namespace GameEngine;
 using Editor::DefaultShortcutBindings;
+using Editor::FindShortcutConflicts;
 using Editor::LoadShortcutBindings;
 using Editor::SaveShortcutBindings;
 using Editor::SettingsStore;
 using Editor::ShortcutBinding;
 using Editor::ShortcutCatalogEntry;
+using Editor::TakeShortcut;
+using Editor::WithShortcutInSlot;
 using Editor::GetShortcutCatalog;
 
 // The store never touches disk in these tests: Load()/Save() are not called,
@@ -98,8 +107,8 @@ void SetUserDataRoot(const std::string& root)
 
 // The process-wide binding cache loads the editor preferences file. For one test, point the
 // preferences at an empty user-data directory so lookups see the catalog defaults and not this
-// machine's rebinds; afterwards put the previous root back. Saving any binding drops what is
-// cached, on the way in and on the way out.
+// machine's rebinds; afterwards put the previous root back. A save into an empty store makes the
+// lookups give the defaults, on the way in and on the way out.
 struct ScopedCatalogDefaultBindings
 {
     std::string Previous;
@@ -113,16 +122,16 @@ struct ScopedCatalogDefaultBindings
         std::filesystem::remove_all(root);
         std::filesystem::create_directories(root);
         SetUserDataRoot(root.string());
-        DropCachedBindings();
+        UseDefaultBindings();
     }
 
     ~ScopedCatalogDefaultBindings()
     {
         SetUserDataRoot(Previous);
-        DropCachedBindings();
+        UseDefaultBindings();
     }
 
-    static void DropCachedBindings()
+    static void UseDefaultBindings()
     {
         auto store = MakeStore();
         SaveShortcutBindings(store, ManualEntry(), {});
@@ -183,13 +192,61 @@ TEST(EditorShortcutsBindings, SavingTheDefaultSetRemovesTheOverrideKey)
     EXPECT_TRUE(StoreKeyOf(store).empty());
 }
 
-TEST(EditorShortcutsBindings, SavingAnEmptyListRemovesTheOverrideKey)
+TEST(EditorShortcutsBindings, AnActionSavedWithoutAShortcutDoesNotGetItsDefaultBack)
 {
     auto store = MakeStore();
     const auto entry = ActionEntry();
-    SaveShortcutBindings(store, entry, {{Input::kKeyCode_K, 0}});
     SaveShortcutBindings(store, entry, {});
+    EXPECT_TRUE(LoadShortcutBindings(store, entry).empty());
+    SaveShortcutBindings(store, entry, DefaultShortcutBindings(entry));
     EXPECT_TRUE(StoreKeyOf(store).empty());
+}
+
+TEST(EditorShortcutsBindings, ABindingTypedIntoASecondSlotStaysOnlyInTheFirst)
+{
+    const std::vector<ShortcutBinding> both = DefaultShortcutBindings(DualDefaultEntry());
+    EXPECT_EQ(WithShortcutInSlot(both, 0, both[1]), std::vector<ShortcutBinding>{both[1]});
+    EXPECT_EQ(WithShortcutInSlot({}, 0, both[0]), std::vector<ShortcutBinding>{both[0]});
+}
+
+// Universal Search has one shortcut, and Save Scene can have a second one after the changed slot.
+TEST(EditorShortcutsBindings, SaveSceneTakesTheOnlyShortcutOfUniversalSearch)
+{
+    const ShortcutCatalogEntry* save = FindCatalogEntry("Global", "Save Scene");
+    const ShortcutCatalogEntry* search = FindCatalogEntry("Global", "Universal Search");
+    ASSERT_NE(save, nullptr);
+    ASSERT_NE(search, nullptr);
+    const ShortcutBinding wanted = DefaultShortcutBindings(*search).front();
+    auto store = MakeStore();
+    TakeShortcut(store, *save, 0, wanted, {&search, 1}, std::nullopt);
+    EXPECT_EQ(LoadShortcutBindings(store, *save).front(), wanted);
+    EXPECT_TRUE(LoadShortcutBindings(store, *search).empty());
+}
+
+TEST(EditorShortcutsBindings, AShortcutTakenForTheFirstSlotLeavesTheOtherAction)
+{
+    const ShortcutBinding wanted{Input::kKeyCode_K, Input::kModAlt};
+    const ShortcutBinding other{Input::kKeyCode_L, Input::kModAlt};
+    auto store = MakeStore();
+    const ShortcutCatalogEntry manual = ManualEntry();
+    const ShortcutCatalogEntry* giver = &manual;
+    SaveShortcutBindings(store, manual, {wanted, other});
+    TakeShortcut(store, DualDefaultEntry(), 0, wanted, {&giver, 1}, std::nullopt);
+    EXPECT_EQ(LoadShortcutBindings(store, ManualEntry()), std::vector<ShortcutBinding>{other});
+    EXPECT_EQ(LoadShortcutBindings(store, DualDefaultEntry()),
+              (std::vector<ShortcutBinding>{wanted, DefaultShortcutBindings(DualDefaultEntry())[1]}));
+}
+
+TEST(EditorShortcutsBindings, ASwapGivesTheOtherActionTheShortcutOfTheChangedSlot)
+{
+    const std::vector<ShortcutBinding> before = DefaultShortcutBindings(DualDefaultEntry());
+    const ShortcutCatalogEntry manual = ManualEntry();
+    const ShortcutCatalogEntry* giver = &manual;
+    const ShortcutBinding wanted = DefaultShortcutBindings(manual).front();
+    auto store = MakeStore();
+    TakeShortcut(store, DualDefaultEntry(), 0, wanted, {&giver, 1}, before[0]);
+    EXPECT_EQ(LoadShortcutBindings(store, ManualEntry()), std::vector<ShortcutBinding>{before[0]});
+    EXPECT_EQ(LoadShortcutBindings(store, DualDefaultEntry()), (std::vector<ShortcutBinding>{wanted, before[1]}));
 }
 
 TEST(EditorShortcutsBindings, LegacyObjectFormStillLoads)
@@ -239,6 +296,24 @@ TEST(EditorShortcutsFormat, FormatsModifierOrderAndSentinels)
     const std::string scroll =
         Editor::FormatShortcutBinding(Editor::kShortcutKeyMouseScroll, Input::kModControl);
     EXPECT_EQ(scroll, "Ctrl+Scroll");
+}
+
+// What a French and a German keyboard print. The settings page, the menus and the tooltips show it.
+TEST(EditorShortcutsFormat, AKeyHasTheNameThatTheKeyboardPrints)
+{
+    using Editor::ShortcutKeyName;
+    EXPECT_EQ(ShortcutKeyName(Input::kKeyCode_W, "z"), "Z");
+    EXPECT_EQ(ShortcutKeyName(Input::kKeyCode_LeftBracket, "\xC3\xBC"), "\xC3\xBC") << "an umlaut";
+    EXPECT_EQ(ShortcutKeyName(Input::kKeyCode_Slash, "-"), "-");
+    EXPECT_EQ(ShortcutKeyName(Input::kKeyCode_W, ""), "W");
+}
+
+TEST(EditorShortcutsFormat, ASignAndAKeyOfTheNumberPadHaveNames)
+{
+    EXPECT_EQ(Editor::ShortcutKeyName(Input::kKeyCode_Comma, ""), ",");
+    EXPECT_EQ(Editor::ShortcutKeyName(Input::kKeyCode_LeftBracket, ""), "[");
+    EXPECT_EQ(Editor::ShortcutKeyName(Input::kKeyCode_NumPad7, ""), "Num 7");
+    EXPECT_EQ(Editor::ShortcutKeyName(Input::kKeyCode_NumPadAdd, ""), "Num +");
 }
 
 TEST(EditorShortcutsFormat, CountsModifiersAndClassifiesModifierKeys)
@@ -350,6 +425,26 @@ TEST(EditorShortcutsBindings, EditMenuRowsShowTheKeysTheKeyMapBinds)
     EXPECT_EQ(buildEntityMenu().ShortcutOf("Rename"), "F3") << "the menu shows a key the key map no longer binds";
 }
 
+// The settings page saves a binding and writes the file after that. A text that follows the save shows the new key, and
+// the new key works.
+TEST(EditorShortcutsBindings, AChangedBindingCountsAsSoonAsItIsSaved)
+{
+    ScopedCatalogDefaultBindings defaults;
+    const ShortcutCatalogEntry* translate = FindCatalogEntry("Transform Tool", "Translate Mode");
+    ASSERT_NE(translate, nullptr);
+    std::string shown;
+    const EventSubscription saved = Editor::ShortcutBindingsSaved().Subscribe(
+        [&shown](const ShortcutCatalogEntry&, const std::vector<ShortcutBinding>&)
+        { shown = Editor::CatalogShortcutLabel("Transform Tool", "Translate Mode"); });
+    auto store = Editor::OpenEditorPreferences();
+    SaveShortcutBindings(store, *translate, {{Input::kKeyCode_Y, 0}});
+    ASSERT_TRUE(store.Save());
+
+    EXPECT_EQ(shown, "Y");
+    EXPECT_TRUE(Editor::MatchesCatalogShortcut("Transform Tool", "Translate Mode", Input::kKeyCode_Y, 0));
+    EXPECT_FALSE(Editor::MatchesCatalogShortcut("Transform Tool", "Translate Mode", Input::kKeyCode_W, 0));
+}
+
 // Design 4.2.1: the primary modifier with Shift and P creates a prefab in the Hierarchy, and no other
 // entry of the catalog binds that chord.
 TEST(EditorShortcutsBindings, TheCreatePrefabKeyIsPrimaryShiftPAndBindsNothingElse)
@@ -369,7 +464,7 @@ TEST(EditorShortcutsBindings, TheCreatePrefabKeyIsPrimaryShiftPAndBindsNothingEl
                                                std::string_view(candidate.displayName) == "Create Prefab";
                                     });
     ASSERT_NE(entry, catalog.end());
-    EXPECT_EQ(Editor::FindShortcutConflict(*entry, Input::kKeyCode_P, chord), nullptr);
+    EXPECT_TRUE(FindShortcutConflicts(*entry, Input::kKeyCode_P, chord).empty());
     EXPECT_EQ(Editor::CatalogShortcutLabel("Hierarchy", "Create Prefab"),
               Editor::FormatShortcutBinding(Input::kKeyCode_P, chord));
 }
@@ -442,7 +537,27 @@ TEST(EditorShortcutsBindings, TheTerrainBrushRowsNameTheKeysTheBrushTakesAndTheC
     ASSERT_NE(back, nullptr);
     ASSERT_NE(forward, nullptr);
     EXPECT_EQ(back->defaultKey, SceneViewCameraGesture::kPreviousViewKey);
-    EXPECT_EQ(forward->defaultKey, SceneViewCameraGesture::kNextViewKey);}
+    EXPECT_EQ(forward->defaultKey, SceneViewCameraGesture::kNextViewKey);
+}
+
+// The Shortcuts settings page and the menus show these names in the Editor's faces, which have no
+// fallback face: a character that a face lacks draws the missing-glyph box.
+TEST(EditorShortcutsBindings, CatalogNamesHoldOnlyCharactersThatTheEditorFacesDraw)
+{
+    EditorTesting::EditorFaceCoverage faces;
+    ASSERT_TRUE(faces.LoadEditorFaces(std::filesystem::path(GE_EDITOR_SOURCE_DIR)));
+
+    std::string failures;
+    for (const ShortcutCatalogEntry& entry : GetShortcutCatalog())
+    {
+        for (const char* name : {entry.groupLabel, entry.displayName})
+        {
+            for (const std::string& lacked : faces.DescribeLackedCharacters(name))
+                failures += "\n  " + std::string(entry.groupLabel) + " / " + entry.displayName + ": " + lacked;
+        }
+    }
+    EXPECT_TRUE(failures.empty()) << "replace each character with words that the faces draw:" << failures;
+}
 
 TEST(EditorShortcutsBindings, StoredBareWheelCannotReplaceItemResizeDefaults)
 {
@@ -484,10 +599,10 @@ TEST(EditorShortcutsConflicts, WheelBindingsInDifferentPanelsDoNotConflict)
     ASSERT_NE(cycle, nullptr);
 
     for (const ShortcutBinding& binding : DefaultShortcutBindings(*resize))
-        EXPECT_EQ(Editor::FindShortcutConflict(*resize, binding.key, binding.mods), nullptr)
+        EXPECT_TRUE(FindShortcutConflicts(*resize, binding.key, binding.mods).empty())
             << Editor::FormatShortcutBinding(binding.key, binding.mods);
     for (const ShortcutBinding& binding : DefaultShortcutBindings(*cycle))
-        EXPECT_EQ(Editor::FindShortcutConflict(*cycle, binding.key, binding.mods), nullptr)
+        EXPECT_TRUE(FindShortcutConflicts(*cycle, binding.key, binding.mods).empty())
             << Editor::FormatShortcutBinding(binding.key, binding.mods);
 }
 
@@ -500,7 +615,8 @@ TEST(EditorShortcutsConflicts, WheelBindingsInOnePanelStillConflict)
     const ShortcutCatalogEntry* dolly = FindCatalogEntry("Asset Preview", "Dolly In/Out");
     ASSERT_NE(cycle, nullptr);
     ASSERT_NE(dolly, nullptr);
-    EXPECT_EQ(Editor::FindShortcutConflict(*cycle, Editor::kShortcutKeyMouseScroll, 0), dolly);
+    EXPECT_EQ(FindShortcutConflicts(*cycle, Editor::kShortcutKeyMouseScroll, 0),
+              std::vector<const ShortcutCatalogEntry*>{dolly});
 }
 
 // Keys stay global: only the wheel is scoped to a panel.
@@ -511,8 +627,54 @@ TEST(EditorShortcutsConflicts, KeyBindingsStillConflictAcrossGroups)
     const ShortcutCatalogEntry* saveScene = FindCatalogEntry("Global", "Save Scene");
     ASSERT_NE(resize, nullptr);
     ASSERT_NE(saveScene, nullptr);
+    const ShortcutCatalogEntry* saveScript = FindCatalogEntry("Script Editor", "Save");
     const ShortcutBinding saveDefault = DefaultShortcutBindings(*saveScene).front();
-    EXPECT_EQ(Editor::FindShortcutConflict(*resize, saveDefault.key, saveDefault.mods), saveScene);
+    EXPECT_EQ(FindShortcutConflicts(*resize, saveDefault.key, saveDefault.mods),
+              (std::vector<const ShortcutCatalogEntry*>{saveScene, saveScript}));
+}
+
+// The catalog gives Delete, F2 and others to several actions on purpose.
+TEST(EditorShortcutsConflicts, ADefaultThatTheCatalogSharesIsNoConflict)
+{
+    ScopedCatalogDefaultBindings defaults;
+    for (const ShortcutCatalogEntry& entry : GetShortcutCatalog())
+        for (const ShortcutBinding& binding : DefaultShortcutBindings(entry))
+            EXPECT_EQ(Editor::NameShortcutActions(FindShortcutConflicts(entry, binding.key, binding.mods)), "")
+                << entry.groupLabel << " / " << entry.displayName << " "
+                << Editor::FormatShortcutBinding(binding.key, binding.mods);
+}
+
+TEST(EditorShortcutsConflicts, ADefaultThatAnotherActionTookIsAConflict)
+{
+    ScopedCatalogDefaultBindings defaults;
+    const ShortcutCatalogEntry* save = FindCatalogEntry("Global", "Save Scene");
+    const ShortcutCatalogEntry* search = FindCatalogEntry("Global", "Universal Search");
+    ASSERT_TRUE(save && search);
+    const ShortcutBinding wanted = DefaultShortcutBindings(*search).front();
+    auto preferences = Editor::OpenEditorPreferences();
+    TakeShortcut(preferences, *save, 0, wanted, {&search, 1}, std::nullopt);
+    ASSERT_TRUE(preferences.Save(nullptr));
+    EXPECT_EQ(FindShortcutConflicts(*search, wanted.key, wanted.mods), std::vector<const ShortcutCatalogEntry*>{save});
+}
+
+// Save Scene and the script editor's Save share their shortcuts.
+TEST(EditorShortcutsConflicts, AShortcutThatTwoOtherActionsHaveIsNamedAndTakenFromBoth)
+{
+    ScopedCatalogDefaultBindings defaults;
+    const ShortcutCatalogEntry* search = FindCatalogEntry("Global", "Universal Search");
+    ASSERT_NE(search, nullptr);
+    const ShortcutBinding wanted = DefaultShortcutBindings(*FindCatalogEntry("Global", "Save Scene")).front();
+    const std::vector<const ShortcutCatalogEntry*> others = FindShortcutConflicts(*search, wanted.key, wanted.mods);
+    ASSERT_EQ(others.size(), 2u);
+    EXPECT_EQ(Editor::NameShortcutActions(others), "\"Save Scene\" in Global\n\"Save\" in Script Editor");
+    auto store = MakeStore();
+    TakeShortcut(store, *search, 0, wanted, others, std::nullopt);
+    for (const ShortcutCatalogEntry* other : others)
+    {
+        const std::vector<ShortcutBinding> left = LoadShortcutBindings(store, *other);
+        EXPECT_EQ(std::find(left.begin(), left.end(), wanted), left.end()) << other->displayName;
+    }
+    EXPECT_EQ(LoadShortcutBindings(store, *search).front(), wanted);
 }
 
 // The size slider's tooltip names the Resize Items chord the gesture really uses, and follows a
@@ -540,8 +702,11 @@ TEST(ItemSizeSliderTooltip, NamesTheLiveBindingAndFollowsARebind)
     EXPECT_EQ(slider.GetTooltip().find(defaultChord), std::string::npos) << slider.GetTooltip();
 
     SaveShortcutBindings(store, resizeItems, {});
+    EXPECT_NE(slider.GetTooltip().find("Bind Resize Items"), std::string::npos) << slider.GetTooltip();
+
+    SaveShortcutBindings(store, resizeItems, DefaultShortcutBindings(resizeItems));
     EXPECT_NE(slider.GetTooltip().find(defaultChord), std::string::npos)
-        << "clearing the rebind did not bring back the default chord: " << slider.GetTooltip();
+        << "the reset did not bring back the default chord: " << slider.GetTooltip();
 }
 
 namespace
@@ -669,6 +834,21 @@ TEST(EditorReservedShortcuts, EditorChordsReachTheEditorAndBareKeysReachTheGame)
     EXPECT_TRUE(input.Game.WasKeyPressed(Input::kKeyCode_A)) << "an unreserved chord is the game's";
 }
 
+TEST(EditorReservedShortcuts, OnlyGAloneTogglesTheGizmos)
+{
+    ScopedCatalogDefaultBindings defaults;
+    EditorAndGame input;
+    input.GameViewActiveInPlay = false;
+    for (const int mods : {Input::kModControl, Input::kModSuper, Input::kModShift, Input::kModAlt})
+    {
+        SCOPED_TRACE(testing::Message() << "mods=" << mods);
+        input.Tap(Input::kKeyCode_G, mods);
+        EXPECT_FALSE(input.Editor.WasActionTriggered(EditorInput::kEditorToggleGizmos));
+    }
+    input.Tap(Input::kKeyCode_G, 0);
+    EXPECT_TRUE(input.Editor.WasActionTriggered(EditorInput::kEditorToggleGizmos));
+}
+
 TEST(EditorReservedShortcuts, RebindingOrDisablingAShortcutMovesItsKeyToTheGame)
 {
     ScopedCatalogDefaultBindings defaults;
@@ -752,3 +932,45 @@ TEST(EditorReservedShortcuts, AFocusedGameTakesTheDiagnosticKeysAndTheEditorKeep
     input.Tap(Input::kKeyCode_F3, Input::kModControl);
     EXPECT_FALSE(input.Editor.WasActionTriggered(EditorInput::kEditorShowUIDemo)) << "Ctrl+F3 is not F3";
 }
+
+namespace
+{
+std::string s_SceneViewNotice;
+}
+
+namespace GameEngine::Editor
+{
+// The Scene View's banner, which this target does not compile. DiagnosticShortcuts.cpp raises it.
+void ShowSceneViewNotice(std::string text)
+{
+    s_SceneViewNotice = std::move(text);
+}
+} // namespace GameEngine::Editor
+
+#if GE_ENABLE_CPU_PROFILING
+TEST(EditorDiagnosticShortcuts, F2TurnsTheCpuProfilerOnAndASecondF2ExportsItsReading)
+{
+    ScopedCatalogDefaultBindings defaults;
+    EditorAndGame input;
+    input.GameViewActiveInPlay = false;
+    int exports = 0;
+    const Editor::DiagnosticShortcuts shortcuts([&exports] { ++exports; }, [] {});
+    const Profiling::CpuProfiler& profiler = Profiling::CpuProfiler::Get();
+    const auto pressF2 = [&](int mods)
+    {
+        input.Tap(Input::kKeyCode_F2, mods);
+        shortcuts.Update(input.Editor);
+    };
+
+    pressF2(0);
+    EXPECT_TRUE(profiler.IsEnabled());
+    EXPECT_EQ(exports, 0);
+    EXPECT_EQ(s_SceneViewNotice, "CPU profiler on. Press F2 again to export, Shift+F2 to turn it off.");
+    pressF2(0);
+    EXPECT_TRUE(profiler.IsEnabled()) << "an export stopped the recording";
+    EXPECT_EQ(exports, 1);
+    pressF2(Input::kModShift);
+    EXPECT_FALSE(profiler.IsEnabled());
+    EXPECT_EQ(exports, 1);
+}
+#endif

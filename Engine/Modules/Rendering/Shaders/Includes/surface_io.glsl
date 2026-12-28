@@ -40,6 +40,12 @@ const float GE_EMISSION_PAPERWHITE_NITS = 203.0;
 #define GE_SURFACE_NORMAL_DISTRIBUTION
 #endif
 
+// A thin layer over a base resolves both faces together in the base lighting path.
+#if defined(GE_DIFFUSE_TRANSMISSION_ENABLED) && !defined(GE_SURFACE_NORMAL_DISTRIBUTION) \
+    && !defined(GE_SHEEN_ENABLED) && !defined(GE_CLEARCOAT_ENABLED) && !defined(GE_FUZZ_ENABLED)
+#define GE_THIN_LAYER_SUPPORTED
+#endif
+
 // The relief's depth. Pass keyword ParallaxDepthOffset: a marching variant, or a surface shaded along the view
 // ray, writes the depth of its shaded point. Pass keyword ParallaxDepthFromPrepass: a marching colour variant
 // after a prepass rebuilds the hit from the depth the prepass wrote.
@@ -69,6 +75,7 @@ struct SurfaceInput
     // it is the PRECISE small-magnitude position — the one coordinate world-anchored
     // texture tiling / procedural detail can derive from without fp32 ULP(|world|)
     // quantization (0.5 m at Earth radius) shredding UVs and their derivatives.
+    // Its origin is the sector GE_SurfaceOriginSector() of the forward adapter.
     vec3 positionRelWS;
     vec3 viewDirWS;     // from surface point toward camera
     // From the surface point to the eye of the camera that draws the pass, in meters, not normalized. Built
@@ -94,8 +101,8 @@ struct SurfaceInput
 #ifdef GE_USER_PARTICLE_BUFFER
     vec4 particleAnimation;
     mat3 particleBasis;
-    float particleColorScale; // unlit colour and emission multiplier, 1/exposure (default: 1)
-    float particleNearFade;   // a sprite's near-camera fade, also in custom0.a (default: 1)
+    float particleColorScale; // unlit colour and emission multiplier, exposure^(weight - 1) (default: 1)
+    float particleColorFade;  // what a sprite's colour and emission take beyond its alpha (default: 1)
 #endif
 
     // Per-texture affine UV transform rows.
@@ -113,7 +120,8 @@ struct SurfaceInput
     // Metres along the view ray from the polygon to the depth the camera prepass wrote at this pixel,
     // >= 0: the relief hit, unless something nearer stands inside the relief.
     float prepassDepthOffset;
-    // A bound on the error of prepassDepthOffset, metres (GE_ParallaxOffsetError).
+    // A bound on the error of prepassDepthOffset, metres (GE_ParallaxOffsetError). Negative: the prepass
+    // stored the samples' floor, and the surface is shaded on the polygon (GE_ParallaxStoresFloor).
     float prepassDepthOffsetError;
 #endif
 #endif
@@ -132,6 +140,7 @@ struct SurfaceOutput
     float metallic;
     float roughness;
     vec3 normalWS;
+    vec3 geometricNormalWS; // unperturbed surface normal for shadow bias; equals normalWS without a normal map
     vec3 coatNormalWS; // clear-coat shading normal; == normalWS unless a coat normal map perturbs it (GE_COAT_NORMAL_ENABLED)
     vec3 emissive;
     float opacity;
@@ -211,6 +220,11 @@ struct SurfaceOutput
     // premultiplied by its weight (rgb), and that weight (a); screen-space reflections replace it
     // together with the standard lobe and environmentReflectionWeight. Default 0.
     vec4 emittedReflection;
+
+    // The unit up of a plane that the surface's environment reflection cannot look under (water: its rest level). The
+    // environment term mirrors a reflection ray under the plane to above it, joined over the lobe's width at the
+    // plane (environment_horizon.glsl). Zero (default): no plane.
+    vec3 environmentHorizonUp;
 #ifdef GE_USER_PARTICLE_LIT
     vec3 particlePositive;
     vec3 particleNegative;
@@ -224,10 +238,18 @@ struct SurfaceOutput
     float diffuseTransmission;
     vec3 diffuseTransmissionAlbedo;
 #endif
+#ifdef GE_THIN_LAYER_SUPPORTED
+    // A thin layer above an opaque base can supply a normal for each surface.
+    // The weight sets the fraction covered by the layer. The default is one sheet.
+    bool hasDiffuseLayer;
+    float diffuseLayerWeight;
+    vec3 diffuseBaseNormalWS;
+    vec3 diffuseLayerNormalWS;
+#endif
 
-#ifdef GE_SURFACE_NORMAL_DISTRIBUTION
+#if defined(GE_SURFACE_NORMAL_DISTRIBUTION) || defined(GE_THIN_LAYER_SUPPORTED)
     // The length of the mean of the unit normals that the pixel stands for, 0..1, default 1: 1 where they agree,
-    // toward 0 as they spread. normalWS is the direction of that mean. The diffuse light and the irradiance read it.
+    // toward 0 as they spread. For a thin layer this describes its own normal distribution.
     float meanNormalLength;
 #endif
 #ifdef GE_PARALLAX_MARCH
@@ -283,6 +305,7 @@ SurfaceOutput DefaultSurfaceOutput()
     o.metallic = 0.0;
     o.roughness = 0.5;
     o.normalWS = ge_InterpolatedNormalWS;
+    o.geometricNormalWS = ge_InterpolatedNormalWS;
     o.coatNormalWS = ge_InterpolatedNormalWS; // mirrors normalWS; the coat lobe reads it only under GE_COAT_NORMAL_ENABLED
     o.emissive = vec3(0.0);
     o.opacity = 1.0;
@@ -320,6 +343,7 @@ SurfaceOutput DefaultSurfaceOutput()
     o.environmentSpecularCoverage = 1.0;
     o.environmentReflectionWeight = vec3(0.0);
     o.emittedReflection = vec4(0.0);
+    o.environmentHorizonUp = vec3(0.0);
 #ifdef GE_USER_PARTICLE_LIT
     o.particlePositive = vec3(1.0);
     o.particleNegative = vec3(1.0);
@@ -329,7 +353,13 @@ SurfaceOutput DefaultSurfaceOutput()
     o.diffuseTransmission = 0.0;
     o.diffuseTransmissionAlbedo = vec3(0.0);
 #endif
-#ifdef GE_SURFACE_NORMAL_DISTRIBUTION
+#ifdef GE_THIN_LAYER_SUPPORTED
+    o.hasDiffuseLayer = false;
+    o.diffuseLayerWeight = 0.0;
+    o.diffuseBaseNormalWS = vec3(0.0);
+    o.diffuseLayerNormalWS = vec3(0.0);
+#endif
+#if defined(GE_SURFACE_NORMAL_DISTRIBUTION) || defined(GE_THIN_LAYER_SUPPORTED)
     o.meanNormalLength = 1.0;
 #endif
 #ifdef GE_PARALLAX_MARCH
@@ -383,7 +413,7 @@ SurfaceInput DefaultSurfaceInput()
     si.particleAnimation = vec4(0.0);
     si.particleBasis = mat3(1.0);
     si.particleColorScale = 1.0;
-    si.particleNearFade = 1.0;
+    si.particleColorFade = 1.0;
 #endif
 #ifdef GE_COMPAT_PROFILE
     // Whole-array stores, no loop: the WGSL cook turns a loop-indexed store into a private array the

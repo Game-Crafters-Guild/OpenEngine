@@ -1,4 +1,4 @@
-// Decider parity (transparency-scale Risk 3 / review F7). Locks the case table of
+// Decider parity. Locks the case table of
 // IsOrderDependentBlendMaterial — the single predicate that decides sorted-set
 // membership in all three places (extraction class bit, collection filter, opaque
 // batch peel). A one-case drift here double-draws or vanishes an instance, the

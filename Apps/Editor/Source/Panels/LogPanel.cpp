@@ -8,6 +8,7 @@
 #include "Platform/Clipboard.h"
 #include "Platform/ContextMenu.h"
 #include "ScriptEditor/SourceLocation.h"
+#include "Types/PathUtils.h"
 #include "UI/ControlLayoutLoader.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/Label.h"
@@ -139,7 +140,7 @@ std::string EntriesCopied(size_t count)
 /// The detail header's button text: the file name and line the button opens.
 std::string SourceButtonLabel(const LogModel::SourceToOpen& source)
 {
-    std::string label = std::filesystem::path(source.File).filename().string();
+    std::string label = PathToUtf8(source.File.filename());
     if (source.Line > 0)
         label += ":" + std::to_string(source.Line);
     return label;
@@ -149,9 +150,10 @@ std::string SourceButtonLabel(const LogModel::SourceToOpen& source)
 /// opens in the external editor, which receives no line.
 std::string SourceButtonTooltip(const LogModel::SourceToOpen& source)
 {
+    const std::string file = PathToUtf8(source.File);
     if (Editor::IsCSharpSource(source.File))
-        return "Open " + source.File + " at line " + std::to_string(source.Line) + " in the script editor.";
-    return "Open " + source.File + " in the external editor. It opens at the top of the file, not at the line.";
+        return "Open " + file + " at line " + std::to_string(source.Line) + " in the script editor.";
+    return "Open " + file + " in the external editor. It opens at the top of the file, not at the line.";
 }
 
 } // namespace
@@ -421,7 +423,8 @@ void LogPanel::ShowDetail(const LogModel::Entry& entry)
         const std::vector<Logger::BacktraceFrame>& frames = *entry.Backtrace;
         for (size_t index = 0; index < frames.size(); ++index)
             m_DetailFrames->AddChild(BuildBacktraceFrameRow(
-                index, frames[index], [this](const std::string& file, int line) { OpenSource(file, line); }));
+                index, frames[index],
+                [this](const std::filesystem::path& file, int line) { OpenSource(file, line); }));
     }
 
     if (m_DetailPane->HasClass(kHiddenClass))
@@ -540,7 +543,7 @@ void LogPanel::OpenSelectedSource()
         OpenSource(source->File, source->Line);
 }
 
-void LogPanel::OpenSource(const std::string& file, int line)
+void LogPanel::OpenSource(const std::filesystem::path& file, int line)
 {
     if (!file.empty() && m_OnOpenSourceFile)
         m_OnOpenSourceFile(file, line);

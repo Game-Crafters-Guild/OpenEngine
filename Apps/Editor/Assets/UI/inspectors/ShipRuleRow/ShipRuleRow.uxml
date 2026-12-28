@@ -1,27 +1,23 @@
 <!-- ShipRuleRow (Apps/Editor/Include/Inspectors/ShipRules/ShipRuleRow.h): the Ship in builds row of an asset
      selection, the line under it and Clear rule. The ids are the contract with ShipRuleRow.cpp. -->
 <UIElement class="ship-rule-body">
-  <UIElement class="inspector-row inspector-column-row ship-rule-row">
-    <UIElement class="inspector-label-cell inspector-column-label-cell">
+  <UIElement class="inspector-row inspector-column-row inspector-column-row-stacks ship-rule-row">
+    <UIElement class="inspector-label-cell inspector-column-label-cell inspector-column-row-stacks">
       <Label id="ship-rule-label" class="inspector-label" text="Ship in builds" />
     </UIElement>
-    <UIElement class="inspector-field inspector-column-field">
+    <UIElement class="inspector-field inspector-column-field inspector-column-row-stacks">
       <Dropdown id="ship-rule-dropdown" class="inspector-dropdown" />
     </UIElement>
   </UIElement>
-  <UIElement id="ship-rule-caption-row" class="inspector-row inspector-column-row ship-rule-caption-row">
-    <UIElement class="inspector-label-cell inspector-column-label-cell">
-      <Label class="inspector-label" text="" />
-    </UIElement>
-    <UIElement class="inspector-field inspector-column-field">
+  <UIElement id="ship-rule-caption-row" class="inspector-row inspector-column-row inspector-column-row-stacks inspector-column-row-continues ship-rule-caption-row">
+    <UIElement class="inspector-label-cell inspector-column-label-cell inspector-column-row-stacks" />
+    <UIElement class="inspector-field inspector-column-field inspector-column-row-stacks">
       <Label id="ship-rule-caption" class="inspector-field-caption" />
     </UIElement>
   </UIElement>
-  <UIElement id="ship-rule-clear-row" class="inspector-row inspector-column-row ship-rule-clear-row">
-    <UIElement class="inspector-label-cell inspector-column-label-cell">
-      <Label class="inspector-label" text="" />
-    </UIElement>
-    <UIElement class="inspector-field inspector-column-field">
+  <UIElement id="ship-rule-clear-row" class="inspector-row inspector-column-row inspector-column-row-stacks inspector-column-row-continues ship-rule-clear-row">
+    <UIElement class="inspector-label-cell inspector-column-label-cell inspector-column-row-stacks" />
+    <UIElement class="inspector-field inspector-column-field inspector-column-row-stacks">
       <Button id="ship-rule-clear" text="Clear rule" />
     </UIElement>
   </UIElement>

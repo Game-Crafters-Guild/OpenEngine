@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Panels/Animation/CurveDisplayScope.h"
+#include "Panels/Animation/KeyDrag.h"
 
 #include "UI/UIElement.h"
 #include "UI/UIEvents.h"
@@ -10,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-namespace GameEngine { namespace Animation { class AnimationClip; } }
+namespace GameEngine { namespace Animation { class AnimationClip; struct AnimChannel; } }
 
 namespace GameEngine
 {
@@ -23,6 +24,7 @@ public:
     {
         int Channel = -1;
         float KeyTime = -1.0f;
+        bool operator==(const SelectedKey&) const = default;
     };
 
     enum class EditGesture
@@ -33,25 +35,13 @@ public:
         Lattice
     };
 
-    using KeyframeEditedFn = std::function<void(int channel, int component, float currentTime, float newTime, float newValue)>;
+    /// The keys of a running drag of the pointer, all of them at each move. False when the drag is over: the keys stay.
+    using KeysDraggedFn = std::function<bool(uint32 component, const std::vector<Editor::DraggedKey>& keys)>;
     using KeyframeSelectedFn = std::function<void(int channel, int component, int keyIndex, float keyTime)>;
     using KeyframeContextMenuFn = std::function<void(int channel, float keyTime, float screenX, float screenY)>;
     using TangentEditedFn = std::function<void(int channel, int component, float keyTime, bool incoming, float tangent, float weight)>;
     using EditGestureFn = std::function<void(EditGesture)>;
-    /// One key's time change committed during a retime gesture.
-    /// `originalTime` is the snapshot at gesture start (unchanged for the
-    /// whole gesture); `newTime` is the proposed new time for this commit.
-    /// During live-update commits the consumer must look up the key by its
-    /// *current* live time and move it to `newTime`; CurvesGraphView keeps
-    /// that live time internally so callers receive a clean delta each call.
-    struct RetimeChange { int channel; float originalTime; float newTime; };
-    /// Batch fired both per MouseMove (live updates) and on MouseUp (final).
-    /// Entries are pre-sorted into a safe order (rightward shifts → descending
-    /// originalTime; leftward → ascending) so time-based key lookups don't
-    /// trample siblings mid-batch.
-    using RetimeAppliedFn = std::function<void(const std::vector<RetimeChange>&)>;
     using IsChannelLockedFn = std::function<bool(int channel)>;
-    using LatticeEditedFn = std::function<void(int channel, float keyTime, float newValue)>;
     using InsertKeyFn = std::function<void(int channel, float time)>;
     /// One sample from a freehand DrawCurve stroke.
     struct DrawCurveSample { float time; float value; };
@@ -64,6 +54,9 @@ public:
 
     CurvesGraphView();
     void SetClip(const Animation::AnimationClip* clip);
+    /// Shows `copy` in the place of the shown clip. The copy has the same channels and keys, so the selection, the range
+    /// and a running drag stay. SetClip() drops them.
+    void ContinueWithCopy(const Animation::AnimationClip* copy);
     const Animation::AnimationClip* GetClip() const { return m_Clip; }
     void SetTimeRange(float rangeStart, float rangeEnd);
     void SetValueRange(float valueMin, float valueMax);
@@ -78,6 +71,11 @@ public:
     void SetVisibleChannels(const std::vector<int>& channels);
     void SetPinnedCurves(std::vector<PinnedCurve> curves);
     void FitVisibleCurves() { RecomputeValueRange(); }
+    /// Widens [ioMin, ioMax] to hold every value the view draws for `component` of `channel`: its keys, and each
+    /// segment's line as the view draws it. A morph weight has one curve, read for any component. Frame All and the
+    /// value fit use it.
+    static void ExtendToShownValues(const Animation::AnimChannel& channel, uint32 component, float& ioMin,
+                                    float& ioMax);
     void SetSelectedCurve(int channel, uint32 component);
     void SetChannelColors(const std::unordered_map<uint32, uint32>& colors);
     void SetShowGrid(bool show);
@@ -105,13 +103,12 @@ public:
     void RestoreSelection(std::vector<SelectedKey> keys, int selectedChannel, uint32 selectedComponent);
     void SetOnSeekToTime(std::function<void(float)> fn) { m_OnSeekToTime = std::move(fn); }
     void SetOnPan(std::function<void(float deltaTimeSeconds)> fn) { m_OnPan = std::move(fn); }
-    void SetOnKeyframeEdited(KeyframeEditedFn fn) { m_OnKeyframeEdited = std::move(fn); }
+    void SetOnKeysDragged(KeysDraggedFn fn) { m_OnKeysDragged = std::move(fn); }
     void SetOnKeyframeSelected(KeyframeSelectedFn fn) { m_OnKeyframeSelected = std::move(fn); }
     void SetOnKeyframeContextMenu(KeyframeContextMenuFn fn) { m_OnKeyframeContextMenu = std::move(fn); }
     void SetOnTangentEdited(TangentEditedFn fn) { m_OnTangentEdited = std::move(fn); }
     void SetOnEditStarted(EditGestureFn fn) { m_OnEditStarted = std::move(fn); }
     void SetOnEditFinished(EditGestureFn fn) { m_OnEditFinished = std::move(fn); }
-    void SetOnRetimeApplied(RetimeAppliedFn fn) { m_OnRetimeApplied = std::move(fn); }
     void SetIsChannelLocked(IsChannelLockedFn fn) { m_IsChannelLocked = std::move(fn); }
 
     /// Public snapshot of the retime region for undo plumbing. The panel
@@ -131,7 +128,6 @@ public:
         m_RetimeHover        = RetimeHover::None;
         MarkDirty(VisualDirty);
     }
-    void SetOnLatticeEdited(LatticeEditedFn fn) { m_OnLatticeEdited = std::move(fn); }
     void SetOnInsertKeyAt(InsertKeyFn fn) { m_OnInsertKeyAt = std::move(fn); }
     void SetOnDrawCurveCommitted(DrawCurveCommittedFn fn) { m_OnDrawCurveCommitted = std::move(fn); }
     void SetOnSelectionChanged(std::function<void()> fn) { m_OnSelectionChanged = std::move(fn); }
@@ -149,6 +145,10 @@ public:
     enum class CurveTool { Select, Retime, Lattice, DrawCurve };
     void SetActiveTool(CurveTool tool);
     CurveTool GetActiveTool() const { return m_ActiveTool; }
+
+    /// Lattice tool: builds the lattice again from the selected keys as they are now. Call it after a change of the keys that
+    /// is no drag of the lattice, because the lattice holds the values from when it was built.
+    void RefreshLattice();
 
     /// Lattice tool: change the number of control points. Clamped to [2..16].
     /// Calling this while the tool is active rebuilds the lattice using the
@@ -168,6 +168,16 @@ public:
     void ToggleLatticeBasis();
     void SetLatticeBasis(LatticeBasis basis);
     LatticeBasis GetLatticeBasis() const { return m_LatticeBasis; }
+    /// A lattice control point: its time, its value, and its value when the gesture started.
+    struct LatticeCP { float Time = 0.0f; float Value = 0.0f; float BaselineValue = 0.0f; };
+    /// The lattice's control points. Empty when the lattice is off.
+    const std::vector<LatticeCP>& GetLatticePointsForTest() const { return m_LatticePoints; }
+    /// The value the view draws for a component of a channel of its clip at `time`.
+    float GetShownValueForTest(int channel, uint32 component, float time) const;
+    /// A flat line the view draws outside a channel's keys, from time Start to End at the value the players hold.
+    struct HeldLine { float Start = 0.0f; float End = 0.0f; float Value = 0.0f; };
+    /// The held lines of a component of a channel of its clip: before its first key and after its last.
+    std::vector<HeldLine> GetHeldLinesForTest(int channel, uint32 component) const;
     void SetKeyInsertionEnabled(bool enabled) { m_KeyInsertionEnabled = enabled; }
     bool IsKeyInsertionEnabled() const { return m_KeyInsertionEnabled; }
     void ApplyValueZoom(float scrollY);
@@ -175,9 +185,13 @@ public:
     void OnGeneratePrimitives(UI::PrimitiveEmitContext& ctx, const ResolvedStyle& style,
                               float x, float y, float w, float h) override;
 private:
+    /// Writes the held lines within the view to `outLines` and returns their count.
+    uint32 FindHeldLines(const Animation::AnimChannel& channel, uint32 component,
+                         std::array<HeldLine, 2>& outLines) const;
     struct KeyDragSnapshot
     {
         int Channel = -1;
+        size_t Index = 0u; // at the press
         float CurrentTime = -1.0f;
         float CurrentValue = 0.0f;
         float InitialTime = -1.0f;
@@ -205,13 +219,18 @@ private:
         float StartValue = 0.0f;
     };
 
+    bool IsLocked(int channel) const { return m_IsChannelLocked && m_IsChannelLocked(channel); }
+    /// Makes m_DragKeys of the selected keys, each one in its own channel. A key of a locked channel stays where it is.
+    void TakeSelectionAsDragKeys();
+    /// Sends the present times and values of m_DragKeys, and the selection follows them.
+    void SendDragKeys();
     void RecomputeValueRange();
     float ComputeValueSnapStep(float valueRange) const;
     float ComputeTimeSnap(float t) const;
-    /// Build (or rebuild) the lattice from the current selection using the
+    /// Build (or rebuild) the lattice from `keys` using the
     /// configured m_LatticePointCount. Returns true if the lattice is now
     /// active. Skipped mid-drag so a captured gesture isn't invalidated.
-    bool RebuildLatticeFromSelection();
+    bool RebuildLattice(const std::vector<SelectedKey>& keys);
 
     std::unordered_map<uint32, uint32> m_ChannelColors;
     const Animation::AnimationClip* m_Clip = nullptr;
@@ -243,6 +262,8 @@ private:
     bool m_BoxSelecting = false;
     bool m_PendingEmptyAction = false;
     bool m_BoxSelectModifierDown = false;
+    float m_DragStartTime = 0.0f;
+    float m_DragStartValue = 0.0f;
     float m_DragCurrentTime = 0.0f;
     float m_DragCurrentValue = 0.0f;
     float m_EmptyActionStartX = 0.0f;
@@ -257,6 +278,7 @@ private:
     float m_ScaleInitialValueExtent = 0.0f;
     std::vector<SelectedKey> m_BoxSelectionSeed;
     std::vector<KeyDragSnapshot> m_DragKeys;
+    std::vector<SelectedKey> m_LockedDragKeys; // the selected keys that the drag leaves
     HandleDragSnapshot m_PrimaryHandleDrag;
     HandleDragSnapshot m_SecondaryHandleDrag;
     std::function<void(float)> m_OnSeekToTime;
@@ -265,15 +287,13 @@ private:
     bool m_PanHorizontalOnly = false;
     float m_PanLastGlobalX = 0.0f;
     float m_PanLastGlobalY = 0.0f;
-    KeyframeEditedFn m_OnKeyframeEdited;
+    KeysDraggedFn m_OnKeysDragged;
     KeyframeSelectedFn m_OnKeyframeSelected;
     KeyframeContextMenuFn m_OnKeyframeContextMenu;
     TangentEditedFn m_OnTangentEdited;
     EditGestureFn m_OnEditStarted;
     EditGestureFn m_OnEditFinished;
-    RetimeAppliedFn m_OnRetimeApplied;
     IsChannelLockedFn m_IsChannelLocked;
-    LatticeEditedFn m_OnLatticeEdited;
     InsertKeyFn m_OnInsertKeyAt;
     DrawCurveCommittedFn m_OnDrawCurveCommitted;
     /// Live state for the freehand DrawCurve gesture.
@@ -344,11 +364,8 @@ private:
     /// to translate semantics.
     float m_RetimeReferenceDist = 0.0f;
     RetimeMode m_RetimeMode = RetimeMode::Scale;
-    /// Snapshot + live-tracking for the affected keys. originalTime is the
-    /// time at gesture start (immutable). liveTime tracks the key's current
-    /// position so per-move commits can find it by its present time. newTime
-    /// is the proposed time for the next commit.
-    struct RetimePreviewEntry { int channel; float originalTime; float liveTime; float newTime; };
+    /// A key that the gesture moves: its place and its time at the press, and its present time.
+    struct RetimePreviewEntry { int channel; size_t index; float originalTime; float newTime; };
     std::vector<RetimePreviewEntry> m_RetimePreview;
     /// HUD text shown during drag; updated each MouseMove.
     float m_RetimeDeltaSeconds = 0.0f;
@@ -380,9 +397,8 @@ private:
     /// for visual feedback (the matching handle/body brightens).
     enum class RetimeHover : uint8_t { None, LeftHandle, RightHandle, Body };
     RetimeHover m_RetimeHover = RetimeHover::None;
-    struct LatticeCP { float Time = 0.0f; float Value = 0.0f; float BaselineValue = 0.0f; };
-    // Per-entry snapshot captured at drag start: channel + key time + baseline value.
-    struct LatticeDragEntry { int Channel = -1; float Time = 0.0f; float BaselineValue = 0.0f; };
+    // Per-entry snapshot captured when the lattice activates: channel + key time + baseline value.
+    struct LatticeEntry { int Channel = -1; float Time = 0.0f; float BaselineValue = 0.0f; };
     /// Variable-N control points. Default N=5; user can change via the [ and ]
     /// keys while the lattice tool is active. Layout is N CPs evenly spaced in
     /// time across the selection's bounds; each CP's Value is initialized by
@@ -397,13 +413,14 @@ private:
     int m_LatticeDragIndex = -1;
     int m_LatticeHoverIndex = -1; // CP under cursor, -1 = none. Drives the hover highlight.
     float m_LatticeAnchorY = 0.0f;
-    std::vector<LatticeDragEntry> m_LatticeDragKeys;
+    /// The keys of m_LatticeBaselineKeyValues at the press, with their baseline value.
+    std::vector<Editor::DraggedKey> m_LatticeDragKeys;
     /// Per-key snapshot taken when the lattice activates: channel, key time,
     /// baseline value at that time. The lattice keeps operating on this set
     /// even after the user deselects (so the deformer outlives the selection
     /// instead of becoming a non-interactive overlay), and rebuilds when the
     /// selection changes to a different non-empty set.
-    std::vector<LatticeDragEntry> m_LatticeBaselineKeyValues;
+    std::vector<LatticeEntry> m_LatticeBaselineKeyValues;
 };
 
 } // namespace GameEngine

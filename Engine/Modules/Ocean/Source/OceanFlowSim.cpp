@@ -183,15 +183,18 @@ bool OceanFlowSim::Initialize(IDevice* device)
     auto shaderBytes = std::make_shared<const std::vector<uint8_t>>(std::move(it->second));
 
     // Layout: UBO(0), output-flow storage image(1), flow-map samplers(2..5).
-    m_Layout = DescriptorSetLayoutDesc{};
-    m_Layout.debugName = "OceanFlow_Set0";
+    m_SetDesc = {};
+    m_SetDesc.transient = true;
+    m_SetDesc.debugName = "OceanFlow_DS";
+    auto& layout = m_SetDesc.layout;
+    layout.debugName = "OceanFlow_Set0";
     auto addBinding = [&](uint32 binding, DescriptorType type) {
         DescriptorBinding b{};
         b.binding = binding;
         b.type = type;
         b.count = 1;
         b.shaderStages = kShaderStageCompute;
-        m_Layout.bindings.push_back(b);
+        layout.bindings.push_back(b);
     };
     addBinding(0, DescriptorType::UniformBuffer);
     addBinding(1, DescriptorType::StorageImage);
@@ -200,8 +203,8 @@ bool OceanFlowSim::Initialize(IDevice* device)
 
     ComputePipelineDesc cd{};
     cd.ComputeShader = shaderBytes;
-    Rendering::ApplyMetaImageShapeToLayout(result.meta, m_Layout);
-    cd.DescriptorSetLayouts.push_back(m_Device->InternDescriptorSetLayout(m_Layout));
+    Rendering::ApplyMetaImageShapeToLayout(result.meta, layout);
+    cd.DescriptorSetLayouts.push_back(m_Device->InternDescriptorSetLayout(layout));
     cd.DebugName = "OceanFlow";
     m_Pipe = m_Device->InternComputePipeline(cd);
     if (!m_Pipe.IsValid())
@@ -251,15 +254,18 @@ void OceanFlowSim::SetPolygonSources(const OceanFlowPolygonGPU* polygons, uint32
 void OceanFlowSim::SetFlowMapSources(const OceanFlowMapSourceGPU* sources,
                                      const TextureHandle* textures,
                                      uint32 count,
-                                     const OceanCpuTextureRG* cpuTextures)
+                                     const std::shared_ptr<const OceanCpuTextureRG>* cpuTextures)
 {
-    const uint32 n = (sources && textures) ? std::min(count, kMaxOceanFlowMapSources) : 0u;
+    const uint32 n = (sources && (textures || cpuTextures)) ? std::min(count, kMaxOceanFlowMapSources) : 0u;
     bool changed =
         m_Params.FlowMapCount != n ||
         (n > 0 && std::memcmp(m_Params.FlowMaps, sources,
                               static_cast<size_t>(n) * sizeof(OceanFlowMapSourceGPU)) != 0);
     for (uint32 i = 0; i < n; ++i)
-        changed = changed || m_FlowMapTextures[i] != textures[i];
+    {
+        const TextureHandle nextTexture = textures ? textures[i] : TextureHandle{};
+        changed = changed || m_FlowMapTextures[i] != nextTexture;
+    }
 
     m_Params.FlowMapCount = n;
     m_FlowMapTextures.fill({});
@@ -276,7 +282,8 @@ void OceanFlowSim::SetFlowMapSources(const OceanFlowMapSourceGPU* sources,
                 static_cast<size_t>(n) * sizeof(OceanFlowMapSourceGPU));
     for (uint32 i = 0; i < n; ++i)
     {
-        m_FlowMapTextures[i] = textures[i];
+        if (textures)
+            m_FlowMapTextures[i] = textures[i];
         if (cpuTextures)
             m_FlowMapCpuTextures[i] = cpuTextures[i];
     }
@@ -333,7 +340,8 @@ OceanCurrentSample OceanFlowSim::SampleFlow(float worldX, float worldZ) const
         const float halfZ = std::max(map.OriginExtent[3], 1e-3f);
         const float u = (worldX - map.OriginExtent[0]) / (2.0f * halfX) + 0.5f;
         const float v = (worldZ - map.OriginExtent[1]) / (2.0f * halfZ) + 0.5f;
-        m_FlowMapCpuTextures[i].SampleLinear(u, v, encodedX, encodedZ);
+        if (const OceanCpuTextureRG* texture = m_FlowMapCpuTextures[i].get())
+            texture->SampleLinear(u, v, encodedX, encodedZ);
         const float decodedX = (encodedX - 0.5f) * 2.0f;
         const float decodedZ = (encodedZ - 0.5f) * 2.0f;
         sample.FlowX += (decodedX * map.StrengthFeather[0] + map.StrengthFeather[2]) * weight;
@@ -374,11 +382,7 @@ void OceanFlowSim::RecordDispatch(IDevice* device, CommandList* cl,
     // covers reader-less frames. No manual barriers in here.
     cl->SetPipeline(pipe);
 
-    DescriptorSetDesc dsDesc{};
-    dsDesc.layout = m_Layout;
-    dsDesc.transient = true;
-    dsDesc.debugName = "OceanFlow_DS";
-    DescriptorSetHandle ds = device->CreateDescriptorSet(dsDesc);
+    DescriptorSetHandle ds = device->CreateDescriptorSet(m_SetDesc);
 
     device->UpdateBufferBinding(ds, 0, paramsBuffer, paramsOffset, sizeof(OceanFlowParamsGPU));
     device->UpdateStorageImageBinding(ds, 1, flow);

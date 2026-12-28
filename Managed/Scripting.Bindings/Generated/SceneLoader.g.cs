@@ -11,6 +11,19 @@ using System.Runtime.InteropServices;
 namespace GameEngine.Scripting
 {
     /// <summary>
+    /// Where a scene load is. Loading: it waits to start or loads. Ready: the scene is ready to show, and the load waits for Reveal. The three ends are Revealed (the scene shows), Failed (the engine log gives the reason) and Cancelled (a newer load or the end of the play session ended it before it was revealed). None: the operation is no load, or scripts started more than 64 newer loads.
+    /// </summary>
+    public enum SceneLoadState : byte
+    {
+        None = 0,
+        Loading = 1,
+        Ready = 2,
+        Revealed = 3,
+        Failed = 4,
+        Cancelled = 5,
+    }
+
+    /// <summary>
     /// When a load that is ready to show is revealed: the new scene shows and its game starts.
     /// </summary>
     public enum SceneRevealPolicy : byte
@@ -32,6 +45,9 @@ namespace GameEngine.Scripting
         {
         }
 
+        /// <summary>
+        /// The load's number. 0 is no load: the functions answer None, 0 or false for it and Reveal does nothing.
+        /// </summary>
         [FieldOffset(0)]
         public ulong Id;
     }
@@ -41,14 +57,15 @@ namespace GameEngine.Scripting
     /// </summary>
     public static unsafe partial class SceneLoader
     {
-        private static readonly BindingTable s_Table = BindingTable.Acquire("SceneLoader", 0x74971FB8AE2A2B78UL, 7);
+        private static readonly BindingTable s_Table = BindingTable.Acquire("SceneLoader", 0x7290AF4626E8A9E9UL, 8);
         private static readonly delegate* unmanaged[Cdecl]<SceneLoadOperation*, double*, int> s_EstimatedSecondsRemaining = (delegate* unmanaged[Cdecl]<SceneLoadOperation*, double*, int>)s_Table[0];
-        private static readonly delegate* unmanaged[Cdecl]<byte*, int> s_IsLoading = (delegate* unmanaged[Cdecl]<byte*, int>)s_Table[1];
-        private static readonly delegate* unmanaged[Cdecl]<SceneLoadOperation*, byte*, int> s_IsProgressShown = (delegate* unmanaged[Cdecl]<SceneLoadOperation*, byte*, int>)s_Table[2];
-        private static readonly delegate* unmanaged[Cdecl]<SceneLoadOperation*, byte*, int> s_IsReadyToShow = (delegate* unmanaged[Cdecl]<SceneLoadOperation*, byte*, int>)s_Table[3];
-        private static readonly delegate* unmanaged[Cdecl]<byte*, int, SceneRevealPolicy, byte, SceneLoadOperation*, int> s_Load = (delegate* unmanaged[Cdecl]<byte*, int, SceneRevealPolicy, byte, SceneLoadOperation*, int>)s_Table[4];
-        private static readonly delegate* unmanaged[Cdecl]<SceneLoadOperation*, float*, int> s_Progress = (delegate* unmanaged[Cdecl]<SceneLoadOperation*, float*, int>)s_Table[5];
-        private static readonly delegate* unmanaged[Cdecl]<SceneLoadOperation*, int> s_Reveal = (delegate* unmanaged[Cdecl]<SceneLoadOperation*, int>)s_Table[6];
+        private static readonly delegate* unmanaged[Cdecl]<SceneLoadOperation*, SceneLoadState*, int> s_GetState = (delegate* unmanaged[Cdecl]<SceneLoadOperation*, SceneLoadState*, int>)s_Table[1];
+        private static readonly delegate* unmanaged[Cdecl]<byte*, int> s_IsLoading = (delegate* unmanaged[Cdecl]<byte*, int>)s_Table[2];
+        private static readonly delegate* unmanaged[Cdecl]<SceneLoadOperation*, byte*, int> s_IsProgressShown = (delegate* unmanaged[Cdecl]<SceneLoadOperation*, byte*, int>)s_Table[3];
+        private static readonly delegate* unmanaged[Cdecl]<SceneLoadOperation*, byte*, int> s_IsReadyToShow = (delegate* unmanaged[Cdecl]<SceneLoadOperation*, byte*, int>)s_Table[4];
+        private static readonly delegate* unmanaged[Cdecl]<byte*, int, SceneRevealPolicy, byte, SceneLoadOperation*, int> s_Load = (delegate* unmanaged[Cdecl]<byte*, int, SceneRevealPolicy, byte, SceneLoadOperation*, int>)s_Table[5];
+        private static readonly delegate* unmanaged[Cdecl]<SceneLoadOperation*, float*, int> s_Progress = (delegate* unmanaged[Cdecl]<SceneLoadOperation*, float*, int>)s_Table[6];
+        private static readonly delegate* unmanaged[Cdecl]<SceneLoadOperation*, int> s_Reveal = (delegate* unmanaged[Cdecl]<SceneLoadOperation*, int>)s_Table[7];
 
         /// <summary>
         /// The estimate of the seconds until the new scene is ready to show, at the last frame the load ran. 0 once it is ready, and from the frame a pauseWorldDrawing load resumes the world.
@@ -60,6 +77,19 @@ namespace GameEngine.Scripting
             int code = s_EstimatedSecondsRemaining(&load, &result);
             if (code != 0 && code != BindingErrors.NotInitialized)
                 BindingErrors.Throw(code, "SceneLoader.EstimatedSecondsRemaining");
+            return result;
+        }
+
+        /// <summary>
+        /// Where the load is. A game that waits for a load reads it once per frame until the load ends: a load that failed never becomes ready to show. It also answers how a load ended that a newer Load replaced.
+        /// </summary>
+        /// <remarks>Call it on the main thread. A call from any other thread, or from a job, throws EngineCallException.</remarks>
+        public static SceneLoadState GetState(SceneLoadOperation load)
+        {
+            SceneLoadState result = default;
+            int code = s_GetState(&load, &result);
+            if (code != 0 && code != BindingErrors.NotInitialized)
+                BindingErrors.Throw(code, "SceneLoader.GetState");
             return result;
         }
 
@@ -103,7 +133,7 @@ namespace GameEngine.Scripting
         }
 
         /// <summary>
-        /// Replaces the shown scene with `scene`, a .scene file relative to the project's asset root. The load starts at the next frame boundary, never inside a system. A newer Load cancels this one, and the functions then refuse this operation. `pauseWorldDrawing` pauses the world until the scene has drawn complete frames, or until the load fails or a newer Load without `pauseWorldDrawing` cancels it (SceneLoadRequest::PauseWorldDrawing).
+        /// Replaces the shown scene with `scene`, a .scene file relative to the project's asset root. The load starts at the next frame boundary, never inside a system. A newer Load cancels this one, and then only GetState still answers for this operation: the other functions refuse it. `pauseWorldDrawing` pauses the world until the scene has drawn complete frames, or until the load fails or a newer Load without `pauseWorldDrawing` cancels it (SceneLoadRequest::PauseWorldDrawing).
         /// </summary>
         /// <remarks>Call it on the main thread. A call from any other thread, or from a job, throws EngineCallException.</remarks>
         public static SceneLoadOperation Load(string scene, SceneRevealPolicy reveal = SceneRevealPolicy.AtReady, bool pauseWorldDrawing = false)

@@ -3,6 +3,8 @@
 #include "AssetCore/GUID.h"
 #include "ECS/Entity.h"
 #include "ECS/Systems.h"
+#include "Mathematics/Matrix3x3.h"
+#include "Mathematics/Vector3.h"
 #include "Types/Color.h"
 #include "Types/Types.h"
 
@@ -69,9 +71,11 @@ private:
     GUID m_BoundSkyboxHdriGuid{};
 
     // The light the sky drove last frame, the fields it drove (SkySunIlluminance::kDrives*), and the
-    // last colour and Intensity it wrote there.
+    // last target, basis, colour and Intensity it wrote there.
     ECS::EntityHandle m_DrivenLight{};
     uint8 m_DrivenFields = 0;
+    Mathematics::Vector3 m_DrivenLightTowardSun{0.0f, 0.0f, 0.0f};
+    Mathematics::Matrix3x3 m_DrivenLightBasis{};
     ColorLinear m_DrivenLightColor{0.0f, 0.0f, 0.0f};
     float32 m_DrivenLightIntensity = 0.0f;
     // The sky's noon reference while the curve drove, in lux: the Intensity a light is handed back

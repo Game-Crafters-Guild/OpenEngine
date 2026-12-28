@@ -4,6 +4,7 @@
 #include "AiAssistantSettings.h"
 #include "SetupJobs.h"
 #include "Providers/CancelToken.h"
+#include "Providers/ClaudeApiProvider.h"
 #include "Providers/IAgentProvider.h"
 #include "Providers/SetupStatus.h"
 
@@ -23,6 +24,21 @@ namespace
 std::string ProblemText(const SetupStep& step)
 {
     return step.Fix.empty() ? step.Found : step.Found + " " + step.Fix;
+}
+
+// What the failed step `step` is: the login step that found no login, the key step, and a program step
+// that ran nothing or could not start (the look's result, a path that names no file). A login step that
+// failed otherwise, and a command script, which is there but not run, are Other.
+AgentSetupWatch::ProblemKind KindOf(const SetupStep& step)
+{
+    if (step.Name == CliSessionProvider::kLoggedInStep)
+        return step.Found == CliSessionProvider::kNotLoggedInFinding ? AgentSetupWatch::ProblemKind::SignedOut
+                                                                     : AgentSetupWatch::ProblemKind::Other;
+    if (step.Name == ClaudeApiProvider::kApiKeyStep)
+        return AgentSetupWatch::ProblemKind::KeyMissing;
+    if (step.PicksProgram && step.ExitCode == -1 && !CliSessionProvider::IsCommandScript(step.Program))
+        return AgentSetupWatch::ProblemKind::ProgramMissing;
+    return AgentSetupWatch::ProblemKind::Other;
 }
 
 SetupStatus FailedStatus(std::string found)
@@ -80,7 +96,8 @@ bool AgentSetupWatch::Update(const std::string& providerId)
 {
     const State shownState = m_State;
     const std::string shownProblem = m_Problem;
-    const bool shownLogin = m_LoginProblem;
+    const ProblemKind shownKind = m_ProblemKind;
+    const bool shownCheckSetupLeads = m_CheckSetupLeads;
     const uint64_t generation = AiAssistantSettings::SetupGeneration();
     if (!m_Started || providerId != m_ProviderId || generation != m_SeenGeneration)
     {
@@ -90,32 +107,42 @@ bool AgentSetupWatch::Update(const std::string& providerId)
         Start(/*wholeCheck=*/false);
     }
     TakeResult();
-    // The first prompt ran the check, and it passed.
-    if (m_State == State::NotChecked)
+    // The state follows the provider's own pass: a turn's check sets Ready, and a pass that the provider
+    // dropped (a changed key) drops Ready, with no word from a page.
+    const bool passing = m_State == State::Ready || m_State == State::ReadyLimited;
+    if (m_State == State::NotChecked || passing)
     {
-        const std::shared_ptr<CliSessionProvider> session = AgentSessionState::Get().SessionProvider(m_ProviderId);
-        if (session && session->SetupChecked())
+        const std::shared_ptr<IAgentProvider> provider = AgentSessionState::Get().Provider(m_ProviderId);
+        const bool checked = provider && provider->SetupChecked();
+        if (m_State == State::NotChecked && checked)
             m_State = State::Ready;
+        else if (passing && !checked)
+            m_State = State::NotChecked;
     }
-    return m_State != shownState || m_Problem != shownProblem || m_LoginProblem != shownLogin;
+    return m_State != shownState || m_Problem != shownProblem || m_ProblemKind != shownKind ||
+           m_CheckSetupLeads != shownCheckSetupLeads;
 }
 
 void AgentSetupWatch::CheckNow()
 {
-    if (m_Started)
-        Start(/*wholeCheck=*/true);
+    if (!m_Started)
+        return;
+    m_SeenGeneration = AiAssistantSettings::SetupGeneration();
+    Start(/*wholeCheck=*/true);
 }
 
 void AgentSetupWatch::Start(bool wholeCheck)
 {
     Cancel();
     m_Problem.clear();
-    m_LoginProblem = false;
+    m_ProblemKind = ProblemKind::None;
+    m_CheckSetupLeads = false;
     std::shared_ptr<IAgentProvider> provider = AgentSessionState::Get().Provider(m_ProviderId);
     if (!provider)
     {
         m_State = State::NotReady;
-        m_Problem = "Unknown connection '" + m_ProviderId + "': choose one in Settings > AI Assistant.";
+        m_Problem = "Unknown provider '" + m_ProviderId + "': choose one in the provider menu.";
+        m_ProblemKind = ProblemKind::Other;
         return;
     }
     m_State = State::Checking;
@@ -197,7 +224,8 @@ void AgentSetupWatch::Show(const SetupStatus& status)
     }
     m_State = State::NotReady;
     m_Problem = problem ? ProblemText(*problem) : std::string();
-    m_LoginProblem = problem && problem->Name == CliSessionProvider::kLoggedInStep;
+    m_ProblemKind = problem ? KindOf(*problem) : ProblemKind::Other;
+    m_CheckSetupLeads = problem && problem->Name == CliSessionProvider::kLoggedInStep && !problem->PicksProgram;
 }
 
 void AgentSetupWatch::Cancel()

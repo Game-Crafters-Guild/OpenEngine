@@ -38,6 +38,7 @@ DownloadInProgressModal::DownloadInProgressModal()
         return;
     m_Backdrop = backdrop.get();
     m_Backdrop->SetFocusable(true);
+    m_Backdrop->SetTabIndex(-1);
     m_Title = m_Backdrop->FindById("download-progress-title"_sid);
     m_Message = m_Backdrop->FindById("download-progress-message"_sid);
     if (auto* cancel = dynamic_cast<Button*>(m_Backdrop->FindById("download-progress-cancel"_sid)))

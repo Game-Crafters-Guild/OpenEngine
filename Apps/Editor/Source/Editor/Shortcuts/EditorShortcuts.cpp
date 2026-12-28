@@ -5,14 +5,17 @@
 #include "Input/InputSystem.h"
 #include "Input/KeyCodes.h"
 #include "Platform/Capabilities.h"
+#include "Platform/KeyStroke.h"
 #include "SceneView/SceneViewport/SceneViewCameraGesture.h"
 #include "UI/Interaction/ItemResizeGesture.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -25,10 +28,11 @@ namespace
 std::string KeyCodeDisplayName(int keyCode)
 {
     using namespace Input;
-    if (keyCode >= kKeyCode_A && keyCode <= kKeyCode_Z)
-        return std::string(1, static_cast<char>('A' + (keyCode - kKeyCode_A)));
-    if (keyCode >= kKeyCode_0 && keyCode <= kKeyCode_9)
-        return std::string(1, static_cast<char>('0' + (keyCode - kKeyCode_0)));
+    // The code of a letter, a digit or a sign is its ASCII code.
+    if (keyCode > kKeyCode_Space && keyCode <= kKeyCode_GraveAccent)
+        return std::string(1, static_cast<char>(keyCode));
+    if (keyCode >= kKeyCode_NumPad0 && keyCode <= kKeyCode_NumPad9)
+        return "Num " + std::to_string(keyCode - kKeyCode_NumPad0);
     switch (keyCode)
     {
         case kKeyCode_Space:      return "Space";
@@ -58,6 +62,12 @@ std::string KeyCodeDisplayName(int keyCode)
         case kKeyCode_F10:        return "F10";
         case kKeyCode_F11:        return "F11";
         case kKeyCode_F12:        return "F12";
+        case kKeyCode_NumPadDecimal:  return "Num .";
+        case kKeyCode_NumPadDivide:   return "Num /";
+        case kKeyCode_NumPadMultiply: return "Num *";
+        case kKeyCode_NumPadSubtract: return "Num -";
+        case kKeyCode_NumPadAdd:      return "Num +";
+        case kKeyCode_NumPadEnter:    return "Num Enter";
         case kKeyCode_LeftShift:
         case kKeyCode_RightShift:   return "Shift";
         case kKeyCode_LeftControl:
@@ -103,33 +113,51 @@ std::string ShortcutStoreKey(const ShortcutCatalogEntry& entry)
 std::atomic<int> g_ShortcutCaptureArmed{0};
 std::atomic<bool> g_ShortcutCaptureConsumedKey{false};
 
-// Per-entry binding cache so per-event lookups (key handlers, scroll) do not
-// re-read Preferences.json from disk. Main-thread only, like the UI event
-// dispatch that consumes it. Invalidated by SaveShortcutBindings; edits made
-// by another editor process are picked up on this process's next save/restart.
-uint64_t g_BindingCacheGeneration = 1;
-uint64_t g_BindingCacheLoadedGeneration = 0;
-std::vector<std::vector<ShortcutBinding>> g_CachedBindings;
+// The bindings of each catalog entry.
+using CatalogBindings = std::vector<std::vector<ShortcutBinding>>;
 
-const std::vector<std::vector<ShortcutBinding>>& CachedCatalogBindings()
+CatalogBindings LoadCatalogBindings(const SettingsStore& store)
 {
-    if (g_BindingCacheLoadedGeneration != g_BindingCacheGeneration)
-    {
-        const auto& catalog = GetShortcutCatalog();
-        auto store = OpenEditorPreferences();
-        store.Load(nullptr);
-        g_CachedBindings.clear();
-        g_CachedBindings.reserve(catalog.size());
-        for (const auto& entry : catalog)
-            g_CachedBindings.push_back(LoadShortcutBindings(store, entry));
-        g_BindingCacheLoadedGeneration = g_BindingCacheGeneration;
-    }
-    return g_CachedBindings;
+    const auto& catalog = GetShortcutCatalog();
+    CatalogBindings bindings;
+    bindings.reserve(catalog.size());
+    for (const auto& entry : catalog)
+        bindings.push_back(LoadShortcutBindings(store, entry));
+    return bindings;
 }
 
-void InvalidateBindingCache()
+// Kept so per-event lookups (key handlers, scroll) do not read Preferences.json. Main thread only, like the UI event
+// dispatch that asks. SaveShortcutBindings fills it from its store; an edit by another editor process counts from this
+// process's next save or start.
+std::optional<CatalogBindings> g_CachedBindings;
+
+const CatalogBindings& CachedCatalogBindings()
 {
-    ++g_BindingCacheGeneration;
+    if (!g_CachedBindings)
+    {
+        auto store = OpenEditorPreferences();
+        store.Load(nullptr);
+        g_CachedBindings = LoadCatalogBindings(store);
+    }
+    return *g_CachedBindings;
+}
+
+bool IsDefaultShortcut(const ShortcutCatalogEntry& entry, const ShortcutBinding& binding)
+{
+    const std::vector<ShortcutBinding> defaults = DefaultShortcutBindings(entry);
+    return std::find(defaults.begin(), defaults.end(), binding) != defaults.end();
+}
+
+// Keeps the first of equal bindings, in the order of the slots.
+void RemoveRepeatedBindings(std::vector<ShortcutBinding>& bindings)
+{
+    auto kept = bindings.begin();
+    for (const ShortcutBinding& binding : bindings)
+    {
+        if (std::find(bindings.begin(), kept, binding) == kept)
+            *kept++ = binding;
+    }
+    bindings.erase(kept, bindings.end());
 }
 
 constexpr const char* kItemResizeGroupLabel = "View Navigation";
@@ -194,8 +222,21 @@ std::string FormatShortcutBinding(int keyCode, int mods)
 #endif
     }
     if (!out.empty()) out += "+";
-    out += KeyCodeDisplayName(keyCode);
+    // The code is what Input::ShortcutKey gives for these modifiers: the printed key or a place.
+    out += ShortcutKeyName(keyCode, Input::IsPrimaryShortcutModifier(mods) ? Platform::PrintedKeyText(keyCode)
+                                                                           : Platform::PrintedText(keyCode));
     return out;
+}
+
+std::string ShortcutKeyName(int keyCode, std::string_view printed)
+{
+    if (printed.empty())
+        return KeyCodeDisplayName(keyCode);
+    // An umlaut or a sign shows as it is, and a letter as its capital, which is what stands on the key.
+    std::string name(printed);
+    if (name.size() == 1 && name.front() >= 'a' && name.front() <= 'z')
+        name.front() = static_cast<char>(name.front() - 'a' + 'A');
+    return name;
 }
 
 const std::vector<ShortcutCatalogEntry>& GetShortcutCatalog()
@@ -361,6 +402,8 @@ std::vector<ShortcutBinding> LoadShortcutBindings(const SettingsStore& store,
     };
     if (it->is_array())
     {
+        if (it->empty())
+            return out;
         for (const auto& el : *it)
         {
             ShortcutBinding c;
@@ -384,9 +427,7 @@ void SaveShortcutBindings(SettingsStore& store,
                         const std::vector<ShortcutBinding>& bindings)
 {
     const std::string key = ShortcutStoreKey(entry);
-    const bool isDefault = bindings == DefaultShortcutBindings(entry);
-    InvalidateBindingCache();
-    if (isDefault || bindings.empty())
+    if (bindings == DefaultShortcutBindings(entry))
     {
         store.Remove(key);
     }
@@ -402,7 +443,36 @@ void SaveShortcutBindings(SettingsStore& store,
         }
         store.SetJson(key, arr);
     }
+    // The caller writes the file later, so the lookups take the bindings from the store.
+    g_CachedBindings = LoadCatalogBindings(store);
     ShortcutBindingsSaved().Invoke(entry, LoadShortcutBindings(store, entry));
+}
+
+std::vector<ShortcutBinding> WithShortcutInSlot(std::vector<ShortcutBinding> bindings, size_t slot,
+                                                const ShortcutBinding& wanted)
+{
+    if (slot < bindings.size())
+        bindings[slot] = wanted;
+    else
+        bindings.push_back(wanted);
+    RemoveRepeatedBindings(bindings);
+    return bindings;
+}
+
+void TakeShortcut(SettingsStore& store, const ShortcutCatalogEntry& taker, size_t slot, const ShortcutBinding& wanted,
+                  std::span<const ShortcutCatalogEntry* const> givers, const std::optional<ShortcutBinding>& inReturn)
+{
+    for (const ShortcutCatalogEntry* giver : givers)
+    {
+        std::vector<ShortcutBinding> left = LoadShortcutBindings(store, *giver);
+        if (inReturn)
+            std::replace(left.begin(), left.end(), wanted, *inReturn);
+        else
+            std::erase(left, wanted);
+        RemoveRepeatedBindings(left);
+        SaveShortcutBindings(store, *giver, left);
+    }
+    SaveShortcutBindings(store, taker, WithShortcutInSlot(LoadShortcutBindings(store, taker), slot, wanted));
 }
 
 Event<const ShortcutCatalogEntry&, const std::vector<ShortcutBinding>&>& ShortcutBindingsSaved()
@@ -433,11 +503,13 @@ void ApplyShortcutBindings(Input::InputSystem& input,
     }
 }
 
-const ShortcutCatalogEntry* FindShortcutConflict(const ShortcutCatalogEntry& self,
-                                                 int key, int mods)
+std::vector<const ShortcutCatalogEntry*> FindShortcutConflicts(const ShortcutCatalogEntry& self, int key, int mods)
 {
+    std::vector<const ShortcutCatalogEntry*> conflicts;
     if (key == 0)
-        return nullptr;
+        return conflicts;
+    const ShortcutBinding wanted{key, mods};
+    const bool isOwnDefault = IsDefaultShortcut(self, wanted);
     const auto& catalog = GetShortcutCatalog();
     const auto& cached = CachedCatalogBindings();
     for (size_t i = 0; i < catalog.size(); ++i)
@@ -447,20 +519,31 @@ const ShortcutCatalogEntry* FindShortcutConflict(const ShortcutCatalogEntry& sel
             continue;
         if (key == kShortcutKeyMouseScroll && std::strcmp(e.groupLabel, self.groupLabel) != 0)
             continue;
+        if (isOwnDefault && IsDefaultShortcut(e, wanted))
+            continue;
         if (e.readOnly)
         {
             if ((e.defaultKey == key && e.defaultMods == mods) ||
                 (e.defaultKey2 == key && e.defaultKey2 != 0 && e.defaultMods2 == mods))
-                return &e;
+                conflicts.push_back(&e);
             continue;
         }
-        for (const auto& c : cached[i])
-        {
-            if (c.key == key && c.mods == mods)
-                return &e;
-        }
+        if (std::find(cached[i].begin(), cached[i].end(), wanted) != cached[i].end())
+            conflicts.push_back(&e);
     }
-    return nullptr;
+    return conflicts;
+}
+
+std::string NameShortcutActions(std::span<const ShortcutCatalogEntry* const> entries)
+{
+    std::string names;
+    for (const ShortcutCatalogEntry* entry : entries)
+    {
+        if (!names.empty())
+            names += "\n";
+        names += std::string("\"") + entry->displayName + "\" in " + entry->groupLabel;
+    }
+    return names;
 }
 
 void ApplyShortcutOverridesFromPreferences(Input::InputSystem& input)

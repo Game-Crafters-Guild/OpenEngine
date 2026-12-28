@@ -1,0 +1,189 @@
+---
+title: Joined shapes
+description: Joining elements into one shape from a style sheet with shape-join, shape-part and shape-group, so a bubble and its tail, a tab and its page or a badge and its button paint one fill, one border and one shadow.
+---
+
+A joined shape is one shape made of several elements. Its fill, its border, its gradient and its shadow go around the whole shape once. A translucent fill shows the same everywhere, and no border line crosses the place where two elements meet.
+
+Use it for a speech bubble with a tail, a tab joined to its page, a card with cut-outs, a badge joined to its button, a radial menu segment, a tooltip with two arrows, and a panel with a narrower header.
+
+## Join an element to its parent
+
+Give a child `shape-join: add`. The child joins the shape of its parent. The parent paints the joined shape with its own `background-color`, `border`, `box-shadow` and `glow`. The child paints none of these while it is joined. Its text and its children paint as usual.
+
+```css title="A speech bubble with a tail at the middle of its bottom edge"
+.card-paint  { background-color: rgba(13, 15, 19, 0.64); border: 2px solid rgba(255, 255, 255, 0.13);
+               box-shadow: 0 4px 10px rgba(0, 0, 0, 0.45); }
+.bubble      { border-radius: 14px; padding: 12px 16px; }
+.bubble-tail { position: absolute; left: 74px; bottom: -40px; width: 48px; height: 40px;
+               shape-join: add; shape-part: polygon(0 0, 100% 0, 50% 100%); }
+```
+
+```xml title="The bubble and its tail"
+<uielement class="bubble card-paint">
+  <uielement class="bubble-tail"/>
+  <label text="Over here!"/>
+</uielement>
+```
+
+![A translucent speech bubble with a tail at the middle of its bottom edge, one fill and one outline round both](img/joined-shapes-speech-bubble.png)
+*A speech bubble over a speaker's head: the tail points down at the speaker.*
+
+Put a part so that it touches or overlaps the edge of its group. A part whose edge lies on the group's edge along its whole length has no border line across the join, at any display scale.
+
+## The three properties
+
+| Property | Values | Initial | Meaning |
+|---|---|---|---|
+| `shape-join` | `none`, `add`, `subtract` or `intersect`, then optionally `round <length>` | `none` | The element's silhouette joins its group's shape. `round` blends the join over that width, in CSS px. Without it, two parts that touch along only part of an edge blend over 1 device pixel, and other parts join exactly. |
+| `shape-part` | `auto`, `polygon()`, `circle()`, `ellipse()` or `inset()` | `auto` | The silhouette inside the element's border box. `auto` is the border box with its `border-radius`. Points and radii are in px or in percentages of the border box. |
+| `shape-group` | `none`, `box` or `parts` | `none` | The element paints the joined shape of its parts. `box`: its own border box joins too. `parts`: only its parts. |
+
+These rules decide which group a part joins and how the shape is built:
+
+- A part joins its nearest ancestor that has a `shape-group`. With none, it joins its parent. So a bubble with a tail needs no declaration on the bubble.
+- Parts that add join first. Then parts that subtract or intersect cut the shape, in tree order.
+- A part with `display: none`, `visibility: hidden` or `opacity: 0` does not join.
+- An element with `shape-group` is never a part of an outer group. It paints its own joined shape.
+- A part's `transform` moves its piece of the shape. A moved, scaled, rotated, skewed or mirrored part paints where the element is drawn, with the border's width on each of its sides.
+- A script changes a shape as it changes any style: with a class or a transition. A change of a part repaints its group in the next frame.
+
+## Borders
+
+The joined shape has the border of its group. A part that lies beyond a side of the group takes the color and the width of that side. A part that sets its own border width keeps that width along its edges. With a `dotted` or `dashed` border, the dots or dashes run along the edges of the group's own box and stop where a part crosses the edge. The edges of the parts take a solid line.
+
+## The seven cases
+
+Every case below uses the `.card-paint` rule of the first example on the group.
+
+### A speech bubble with a tail at a corner
+
+![A translucent bubble whose tail leaves near its bottom-left corner at a slant, with one outline round both](img/joined-shapes-bubble-tail.png)
+*The tail joins with 2 declarations. Its box's top edge lies on the bubble's outer edge: 2 px of border past the padding box.*
+
+```css title="A tail that leaves a corner at a slant"
+.bubble      { border-radius: 14px; padding: 12px 16px; }
+.bubble-tail { position: absolute; left: 6px; bottom: -46px; width: 84px; height: 44px;
+               shape-join: add; shape-part: polygon(31% 0, 100% 0, 0 100%); }
+```
+
+### A selected tab joined to its page
+
+![A tab view whose selected tab and page are one shape with a rounded join](img/joined-shapes-tab.png)
+*The tab and the page join with 3 declarations. A tab that is not selected keeps its own box.*
+
+```xml title="A tab view"
+<uielement class="tab-view card-paint">
+  <uielement class="tab-strip">
+    <uielement class="tab"><label text="Lighting"/></uielement>
+    <uielement class="tab tab-selected"><label text="Audio"/></uielement>
+  </uielement>
+  <uielement class="tab-page"/>
+</uielement>
+```
+
+```css title="The selected tab and the page form the shape"
+.tab-view     { shape-group: parts; }
+.tab          { padding: 6px 14px; border-radius: 8px 8px 0 0; background-color: rgba(13, 15, 19, 0.4); }
+.tab-page     { flex-grow: 1; border-radius: 8px; shape-join: add; }
+.tab-selected { border-radius: 8px 8px 0 0; shape-join: add round 12px; }
+```
+
+### A card with cut-outs
+
+![A card with three round notches; the border goes round each notch](img/joined-shapes-notched-card.png)
+*Each cut-out is one element with one declaration.*
+
+```css title="Three punched notches"
+.ticket       { border-radius: 12px; }
+.ticket-punch { position: absolute; width: 32px; height: 32px; border-radius: 50%; shape-join: subtract; }
+.ticket-punch-top   { top: -18px; left: 50%; margin-left: -16px; }
+.ticket-punch-left  { left: -18px; top: 50%; margin-top: -16px; }
+.ticket-punch-right { right: -18px; top: 50%; margin-top: -16px; }
+```
+
+### A badge joined to its button
+
+![A button with a count badge at its top-right corner, joined with a rounded join](img/joined-shapes-badge.png)
+*The badge joins with 1 declaration. Its text paints over the joined fill.*
+
+```css title="A count on a button"
+.inbox-button { border-radius: 12px; }
+.inbox-count  { position: absolute; top: -12px; right: -36px; padding: 4px 12px; border-radius: 17px;
+                shape-join: add round 12px; }
+```
+
+### A radial menu segment
+
+![A ring cut to a wedge, with one outline](img/joined-shapes-radial-segment.png)
+*A hole subtracts and a wedge intersects: 2 declarations for each item.*
+
+```css title="One item of a radial menu"
+.radial-item  { width: 240px; height: 240px; border-radius: 50%; }
+.radial-hole  { position: absolute; left: 62px; top: 62px; width: 116px; height: 116px; border-radius: 50%;
+                shape-join: subtract; }
+.radial-wedge { position: absolute; left: 0; top: 0; width: 100%; height: 100%;
+                shape-join: intersect; shape-part: polygon(50% 50%, -12% -58%, 112% -58%); }
+```
+
+A menu of 8 items repeats these rules with a different wedge for each item. A radial menu control can set the wedge of each item from its index.
+
+### A tooltip with two arrows
+
+![A tooltip with one arrow up and one arrow down, both joined](img/joined-shapes-two-arrows.png)
+*`PopoverArrow` is a joined part, so a popup can have more than one.*
+
+```xml title="Two arrows"
+<uielement class="link-tip card-paint">
+  <PopoverArrow class="link-tip-from" side="up"/>
+  <PopoverArrow class="link-tip-to" side="down"/>
+  <label text="Linked to Door 3"/>
+</uielement>
+```
+
+```css title="The two arrow boxes"
+.link-tip-from { position: absolute; top: -18px; left: 42px; width: 32px; height: 16px; }
+.link-tip-to   { position: absolute; bottom: -18px; right: 42px; width: 32px; height: 16px; }
+```
+
+### A panel joined to a narrower header
+
+![A window whose title tab is narrower than its body, joined with a rounded join](img/joined-shapes-panel-header.png)
+*The header and the body join with 3 declarations.*
+
+```css title="A header narrower than its panel"
+.window       { shape-group: parts; align-items: center; }
+.window-title { padding: 8px 24px; border-radius: 12px 12px 0 0; shape-join: add round 16px; }
+.window-body  { align-self: stretch; flex-grow: 1; border-radius: 10px; shape-join: add; }
+```
+
+## Limits
+
+- A group joins at most 8 parts, its own box included. A `polygon()` takes at most 8 points.
+- A part does not join through an element between it and its group that clips its children (`overflow: hidden`). Put `shape-group` on the clipping element instead.
+- A pointer press hits a part by its box, not by its shape.
+- A background image and the focus outline follow the group's own box, not the joined shape.
+- The group paints the shape. A part paints no background, border or shadow of its own, so a group with no paint of its own shows nothing of its parts.
+- A part's `opacity` does not fade its piece: the piece paints at the group's opacity. `opacity: 0` takes the part out of the shape. To fade a part, fade the group, or hide the part with `visibility: hidden` or `transform: scale(0)`.
+- Two parts that touch along only part of an edge keep a faint line there at some display scales, and their rings cross the joint. Overlap them by a pixel, or make one edge lie on the other along its whole length.
+- Under a scale that differs on its two axes, or a skew, a part keeps the border's width on each side, but its soft edge has one width for the whole part. When the scale on one axis is r times the scale on the other, the soft edge across the sides that face along the larger axis is √r px wide (1.4 px at 2 to 1, 2 px at 4 to 1, 3.2 px at 10 to 1), and 1/√r px wide across the other sides. Under a 30° skew, it is 0.87 px wide across the slanted sides. An even scale and a rotation keep a soft edge of 1 px.
+
+## When a shape is wrong
+
+A mistake paints a working picture and logs one line that names the element and the fix, once for each element.
+
+| Mistake | What paints |
+|---|---|
+| A part that does not touch the rest of the shape | A separate piece with the group's paint. For a gap of up to 4 px the line gives the `round` that bridges it |
+| More than 8 parts | The first ones join; the rest paint as ordinary boxes |
+| A polygon of more than 8 points | The part joins as its border box |
+| A part under an element that clips, between it and its group | The part paints as its own box |
+| A part with its own border color, on any side | The group's border color |
+| A part with an `opacity` between 0 and 1 | The piece at the group's opacity |
+| A group that paints no background, border, shadow or glow | Nothing of its parts |
+| A part that lies beyond two sides in different border colors | The color of the side it lies farthest beyond |
+| A dotted or dashed group whose parts lie beyond sides in different colors | One solid outline round the parts, in the color of the first part's side |
+| A `parts` group with no part that adds | Nothing |
+| A dotted or dashed border on a `parts` group | A solid outline |
+| `shape-join` on an element with `shape-group` | The element's own joined shape |
+| A value a property does not take | The declaration is ignored, and the line names the values the property takes |

@@ -3,8 +3,8 @@
 // CBTRenderFeature — owns the single C3 CBT GPU instance (compute kernels +
 // persistent buffers + material) and the per-frame drive state that CBTUpdateSystem
 // pushes from the ECS world. CBTRenderNode records the update and the forward draw from this
-// feature each frame; the feature draws the same tree into the ocean's planar mirrors through a
-// registered forward emit. Lazily initialized on the render thread (first DeclareForView).
+// feature each frame; the feature draws the same tree into the ocean's planar mirrors and the
+// reflection probe faces through a registered forward emit. Lazily initialized on the render thread.
 
 #include <array>
 #include <atomic>
@@ -23,6 +23,7 @@
 #include "CBTTerrainECS/CBTValidationReadback.h"
 #include "CBTTerrainECS/CBTWaterPlane.h"
 #include "CBTTerrainECS/TerrainShadowBake.h"
+#include "CBTTerrainECS/Terrain/TerrainSkyVisibilityBake.h"
 #include "Components/Terrain/Terrain.h" // kNoTerrainSeaLevel
 #include "ECS/ECS.h"
 #include "Engine/Rendering/DrawBindings.h"
@@ -205,6 +206,14 @@ class CBTRenderFeature final : public Engine::Renderer::IRenderFeature
         m_ActivityReadback.OnFrameStreamRetired(frame);
     }
     const CBTTerrain::CBTClassifyDesc& GetClassify() const { return m_Classify; }
+    /// Height changes of source this frame. A paged source also changes where a page is assigned, released or fades.
+    CBTTerrain::HeightChangeCells ChangedHeightCells(const TerrainShadowSource& source) const
+    {
+        CBTTerrain::HeightChangeCells changed = m_Classify.TexelCells;
+        if (source.IsPaged())
+            changed.Unite(m_Classify.PageCells);
+        return changed;
+    }
     // True when the kernels run the planar off-frustum keep step: a planar domain, the screen-space metric and
     // demand tuning on. The keep step, its floor and the rest phase mean nothing otherwise.
     bool RunsOffFrustumKeepStep() const;
@@ -282,12 +291,23 @@ class CBTRenderFeature final : public Engine::Renderer::IRenderFeature
     Rendering::TextureHandle GetBoundHeightmap() const { return m_BoundHeightmap; }
     // The page cache the full-profile draw binds as gPageCache this frame, or an invalid handle (the flat default).
     Rendering::TextureHandle GetDrawPageCache() const { return m_DrawPageCache; }
+    // True when the active spherical planet reads committed GPU height pages that carry edits (sculpt overlay
+    // or modifiers) on top of the closed-form planet relief. Safe before or after BuildFrameParams; zero allocations.
+    bool DrawnSphericalPlanetReadsEditedPages(const Engine::Renderer::RenderServices& rs) const;
     // The surface plane caches the surface reads this frame (invalid: a plane it does not read).
     const std::array<Rendering::TextureHandle, 4>& GetDrawSurfacePlanes() const { return m_DrawSurfacePlanes; }
     // The terrain's shadow source set by the most recent BuildFrameParams (no height texture when
     // none is bound or the terrain is atlas-backed), and the bake that turns it into the map.
     const TerrainShadowSource& GetTerrainShadowSource() const { return m_TerrainShadowSource; }
     TerrainShadowBake& GetTerrainShadowBake() { return m_TerrainShadowBake; }
+    // The level scale of the most recent BuildFrameParams' draw (CBTDrawLevelParams::Eye.w): a fragment d
+    // meters from the eye draws at level log2(d x scale); 0 when the draw has no level rule.
+    float GetDrawLevelScale() const { return m_DrawLevel.Eye[3]; }
+    /// Consumer pull entry point for the active planar terrain's horizon clipmap; returns an invalid frame
+    /// when CBT is inactive, non-planar, or not declared in `frame`.
+    TerrainSkyVisibilityFrame DeclareTerrainSkyVisibilityForConsumer(Engine::Renderer::RenderServices& rs,
+                                                                     Rendering::RenderGraph::RGFrame& frame,
+                                                                     Rendering::ViewId viewId, uint64_t worldId);
 
     // Draw/producer inseparability (the fix for the entity-deletion device-lost):
     // the CBT forward draw consumes the CBT.Update compute pass's output, so it may
@@ -324,9 +344,9 @@ class CBTRenderFeature final : public Engine::Renderer::IRenderFeature
     /// The read updates with an unresolved page sample since the feature started.
     uint64_t GetUnresolvedPageUpdates() const { return m_UnresolvedPageUpdates.load(std::memory_order_relaxed); }
 
-    /// At the claim of the update: cull view 0 is `viewId`, then view-major its derived views and each other
-    /// drawing view of `graphViews` with its derived views, up to kCBTMaxCullViews. Each listed view draws its
-    /// own stream, an unlisted one every leaf. The table is in `params`: a changed table makes the update run.
+    /// At the claim of the update: cull view 0 is `viewId`, then view-major its derived views and each other drawing
+    /// view of `graphViews` with its derived views, up to kCBTMaxCullViews, each with its ocean seabed cover. A listed
+    /// view draws its own stream, an unlisted one every leaf; a changed table in `params` makes the update run.
     void BuildCullViewTable(Engine::Renderer::RenderServices& rs, Rendering::ViewId viewId,
                             std::span<const Rendering::ViewId> graphViews, CBTTerrain::CBTFrameParams& params);
     /// The views of this frame's cull-view table, cull view 0 (the view that claimed the update) first.
@@ -339,9 +359,10 @@ class CBTRenderFeature final : public Engine::Renderer::IRenderFeature
     // graphics variant failed to compile (DescriptorSetLayouts empty), the POC's
     // silent-null-variant trap (plan §9). The draw reads the record and the stream of the view's
     // cull view, or the ALL record and stream for a view the table does not list.
-    // The DrawBindings span points into feature-owned storage stable for the frame.
+    // The DrawBindings span points into feature-owned storage stable for the frame. `material` is m_Material or
+    // m_ProbeFaceMaterial.
     bool BuildDrawCommand(Engine::Renderer::RenderServices& rs, Rendering::ViewId viewId,
-                          Rendering::MaterialKeyword passKeywords,
+                          Rendering::MaterialKeyword passKeywords, Engine::Renderer::Material& material,
                           Engine::Renderer::DrawCommand& outCmd);
 
     // Builds the camera-prepass head of `colorDraw`: the same draw with the material's depth-only variant (the
@@ -351,11 +372,18 @@ class CBTRenderFeature final : public Engine::Renderer::IRenderFeature
                           const Engine::Renderer::DrawCommand& colorDraw,
                           Engine::Renderer::DrawCommand& outHead) const;
 
-    // Emits this frame's terrain draw into the world pass of `viewId`, with its reads of the update.
-    // `withPrepassHead`: the depth-only head goes into the camera prepass once built; else the draw
-    // writes its own depth. Call only in a graph that claimed this frame's update (UpdateDeclaredInGraph).
+    // Emits this frame's terrain draw and its reads of the update into the world pass of `viewId`; call only in the
+    // graph that claimed the update. `withPrepassHead`: the head goes into the camera prepass, else the draw writes
+    // its own depth. `probeFace`: a reflection probe face, which no cull-view table lists (it logs no note) and which
+    // draws with the probe face material.
     void EmitForwardDraw(Engine::Renderer::RenderServices& rs, Rendering::RenderGraph::RGFrame& frame,
-                         Rendering::ViewId viewId, Rendering::MaterialKeyword passKeywords, bool withPrepassHead);
+                         Rendering::ViewId viewId, Rendering::MaterialKeyword passKeywords, bool withPrepassHead,
+                         bool probeFace);
+    // Emits the far terrain draw of a reflection probe face: `faceDraw` again with no far plane (FarDraw), behind the
+    // face's other draws, less the ground under the water's surface. Not under the compat profile (its vertex stage
+    // reads no draw-level block), nor where there is water on a device without clip distances.
+    void EmitProbeFaceFarDraw(Engine::Renderer::RenderServices& rs, Rendering::RenderGraph::RGFrame& frame,
+                              Rendering::ViewId viewId, const Engine::Renderer::DrawCommand& faceDraw);
 
     // Composes the mesh-free contributor color keywords for a CBT draw from world-pass keywords
     // and optional per-frame reflections and height-fog overrides. Shared by live declare and prewarm.
@@ -370,20 +398,26 @@ class CBTRenderFeature final : public Engine::Renderer::IRenderFeature
     void RequestColorPipelines(Engine::Renderer::RenderServices& rs,
                                std::optional<Rendering::MaterialKeyword> worldPassKeywords,
                                const std::optional<Rendering::PipelineFormatKey>& worldColorFormats);
+    // Requests the camera-prepass head of the view's terrain draw (BuildPrepassHead) and its device pipeline for the
+    // view's prepass formats. A paused view asks for it, so its first live frame draws the head, and the world pass
+    // reads the prepass depth as the paused warm keyed it. Main thread.
+    void RequestPrepassHead(Engine::Renderer::RenderServices& rs, Rendering::ViewId viewId);
 
     // Whether the loaded kernels carry the narrow (u32) heap, which caps the decode depth
     // at the heap's own range (TerrainProvisioning). False until the kernels are loaded.
     bool UsesNarrowHeap() const { return m_KernelSet.IsNarrowHeap(); }
 
   private:
+    friend struct TerrainSkyVisibilityBakeTestAccess;
+
     // Loads the kernel programs and requests their pipelines (EnsureInitialized's
     // first step). False when the programs are missing.
     bool RequestKernels(Rendering::IDevice& device);
     bool EnsureMaterial(Engine::Renderer::RenderServices& rs);
-    // The registered forward emit. It draws the terrain into an ocean planar mirror
-    // (ForwardEmitPurpose::PlanarReflection) in the graph that claimed this frame's update. The mirror
-    // draws the tree of the view that declares it, through its own cull view's stream.
-    void EmitPlanarReflectionDraw(Engine::Renderer::ForwardEmitContext& ctx);
+    // The registered forward emit: the terrain into an ocean planar mirror and into a reflection probe face, in the
+    // graph that claimed this frame's update. A mirror draws its cull view's stream; a probe face draws every leaf,
+    // then every leaf again with no far plane (EmitProbeFaceFarDraw).
+    void EmitFollowerDraw(Engine::Renderer::ForwardEmitContext& ctx);
     // The candidates of this frame's cull-view table, in table order (BuildCullViewTable), into
     // m_CullViewCandidates.
     void CollectCullViewCandidates(Engine::Renderer::RenderServices& rs, Rendering::ViewId claimingView,
@@ -399,16 +433,17 @@ class CBTRenderFeature final : public Engine::Renderer::IRenderFeature
     // unified heightmap (invalid until uploaded).
     static Rendering::TextureHandle BoundHeightSource(bool atlasBacked, Rendering::TextureHandle atlas,
                                                       Rendering::TextureHandle heightmap);
-    // The draw's prefiltered height chain for this frame: the level rule of TerrainECS PageLevelRule
-    // for the CBT camera, written into `out.HeightChain` (Classify's cull) and this frame's draw-level
-    // ring slot (the vertex modifier), with the chain grown for the terrain's lattice. Off (scale 0,
-    // the cached corners at every distance) on the sphere, the narrow heap, an atlas-backed or paged
-    // terrain, a heightmap not yet uploaded, or a lattice without a height-range pyramid.
+    // Writes the draw's level rule (TerrainECS PageLevelRule) into this frame's draw-level slot for a paged draw (the
+    // lattice in `heightPageWords`, empty when not paged) or a chained draw: a unified draw whose lattice has a
+    // height-range pyramid and a height chain, which this also turns on (`out.HeightChain`). Other draws get none.
     void ApplyHeightChain(const TerrainECS::TerrainInstanceInfo& terrain, const Rendering::CameraData& camera,
-                          uint32_t frameIndex, CBTTerrain::CBTFrameParams& out);
+                          std::span<const uint32_t> heightPageWords, uint32_t frameIndex,
+                          CBTTerrain::CBTFrameParams& out);
     // The height page cache the update samples for terrain `terrainIndex` when its height is paged
     // (TerrainPageFeature latched its page table and created the cache) and these kernels
     // read pages (the wide arm); invalid otherwise. Its page-table words go to `words`.
+    Rendering::TextureHandle PagedHeightSource(const Engine::Renderer::RenderServices& rs, uint32_t terrainIndex,
+                                               std::span<const uint32_t>& words, uint64_t& version) const;
     Rendering::TextureHandle PagedHeightSource(uint32_t terrainIndex, std::span<const uint32_t>& words,
                                                uint64_t& version) const;
     // The CBTTerrain::kCBTSurfacePlane* bits of terrain `terrainIndex`'s paged surface, its committed
@@ -435,10 +470,17 @@ class CBTRenderFeature final : public Engine::Renderer::IRenderFeature
     // GE_CBT_VALIDATE's counter readback; destroyed with the feature, before the device.
     CBTValidationReadback m_ValidationReadback;
     Engine::Renderer::Material* m_Material = nullptr;
+    // The same document with no lighting keyword of its own, for reflection probe faces (CBTTerrainMaterial.h).
+    Engine::Renderer::Material* m_ProbeFaceMaterial = nullptr;
     // Set-2 SSBO bindings by reflected name, one set per draw arm: cull views 0 to kCBTMaxCullViews - 1, then
     // ALL. A draw command holds a span into its arm; the arm keeps its size and values within a frame, so the
     // span stays valid until the world pass records.
     std::array<std::vector<Engine::Renderer::DrawBindings::BufferEntry>, CBTTerrain::kCBTMaxCullViews + 1u> m_DrawBuffers;
+    // This frame's draw-level block as uploaded (ApplyHeightChain), and the probe faces' far terrain draw: the ALL
+    // arm's bindings with its own draw-level block, filled once in frame m_ProbeFarDrawFrame for every face.
+    CBTTerrain::CBTDrawLevelParams m_DrawLevel{};
+    std::vector<Engine::Renderer::DrawBindings::BufferEntry> m_ProbeFarDrawBuffers;
+    uint64_t m_ProbeFarDrawFrame = ~0ull;
     // This frame's cull-view table (BuildCullViewTable), its candidates, and the views logged as unlisted.
     std::vector<Rendering::ViewId> m_CullViews;
     std::vector<Engine::Renderer::ViewRegistry::DerivedCullView> m_CullViewCandidates;
@@ -509,7 +551,9 @@ class CBTRenderFeature final : public Engine::Renderer::IRenderFeature
     // BuildFrameParams, read by CBTRenderNode for the CBT.Update read edge.
     Rendering::TextureHandle m_BoundHeightmap{};
     TerrainShadowSource m_TerrainShadowSource{};
+    CBTTerrain::PlanarTerrainBounds m_PlanarHorizonBounds{};
     TerrainShadowBake m_TerrainShadowBake;
+    TerrainSkyVisibilityBake m_TerrainSkyVisibilityBake;
     Rendering::IDevice* m_Device = nullptr;
     // The owning RenderServices (set by EnsureInitialized), for TerrainSourceChanged.
     Engine::Renderer::RenderServices* m_Services = nullptr;
@@ -520,8 +564,8 @@ class CBTRenderFeature final : public Engine::Renderer::IRenderFeature
     // Render->extraction confirmation counter (see NotifyUpdateRecorded).
     std::atomic<uint64_t> m_UpdateRecordCount{0};
     Rendering::DrawProducerId m_DrawProducer = Rendering::DrawProducerRegistry::Register("Terrain");
-    // EmitPlanarReflectionDraw's registration with RenderServices, made at the first bring-up.
-    ScopedSubscription m_PlanarReflectionEmit;
+    // EmitFollowerDraw's registration with RenderServices, made at the first bring-up.
+    ScopedSubscription m_FollowerEmit;
     bool m_Initialized = false;
     bool m_InitAttempted = false; // one bring-up attempt; failures don't retry-spam
     bool m_Active = false;

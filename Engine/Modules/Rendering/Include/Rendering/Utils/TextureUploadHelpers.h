@@ -13,6 +13,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace GameEngine
@@ -61,6 +62,15 @@ inline size_t AlignUp(size_t value, size_t alignment)
 }
 } // namespace Detail
 
+/// Optional render-thread storage for repeated uploads. Clear it when the device is rebuilt.
+/// Staging buffers and submitted GPU command buffers retain their normal per-upload lifetime.
+struct TextureUploadCommands
+{
+    IDevice* Owner = nullptr;
+    std::unique_ptr<CommandList> Recorder;
+    std::vector<CommandList*> Lists;
+};
+
 // Upload one or more 2D or 3D textures in a single command list submission.
 // Each texture must already be created with TextureUsage::TransferDst.
 // Source layout is each entry's SourceState; final state is ShaderResource.
@@ -74,7 +84,8 @@ inline size_t AlignUp(size_t value, size_t alignment)
 inline bool UploadTexturesBatched(IDevice* device,
                                   const TextureUploadEntry* entries,
                                   size_t count,
-                                  const char* stagingDebugName = "TexUploadStaging")
+                                  const char* stagingDebugName = "TexUploadStaging",
+                                  TextureUploadCommands* reuse = nullptr)
 {
     if (!device || !entries || count == 0)
         return false;
@@ -128,8 +139,14 @@ inline bool UploadTexturesBatched(IDevice* device,
     // Reusable padding buffer when row-pitch alignment forces a copy.
     // Kept outside the loop so allocations amortize across the batch.
     std::vector<unsigned char> padded;
-    std::unique_ptr<CommandList> cl;
-    std::vector<CommandList*> commandLists;
+    // Return scratch only after dispatch. A failed recording can leave the list open.
+    TextureUploadCommands commands;
+    if (reuse)
+        commands = std::exchange(*reuse, {});
+    auto& cl = commands.Recorder;
+    auto& commandLists = commands.Lists;
+    if (commands.Owner != device)
+        cl.reset();
 
     try
     {
@@ -176,7 +193,8 @@ inline bool UploadTexturesBatched(IDevice* device,
             device->UpdateBuffer(scratch[i].Staging, 0, uploadSize, uploadPixels);
         }
 
-        cl = device->CreateCommandList(IDevice::QueueType::Graphics);
+        if (!cl)
+            cl = device->CreateCommandList(IDevice::QueueType::Graphics);
         if (!cl)
             return false;
         cl->Begin();
@@ -206,6 +224,17 @@ inline bool UploadTexturesBatched(IDevice* device,
     // Exceptions after entering the device's void dispatch cannot establish
     // whether any copy ran. Propagate them; never report a pre-submit failure.
     device->ExecuteCommandLists(commandLists);
+    if (reuse)
+    {
+        commandLists.clear();
+        reuse->Lists = std::move(commandLists);
+        // Metal detaches the submitted buffer. Begin acquires a new one on the next upload.
+        if (device->GetAPI() == GraphicsAPI::Metal)
+        {
+            reuse->Owner = device;
+            reuse->Recorder = std::move(cl);
+        }
+    }
 
     // Cleanup defers actual staging deallocation through the backend. No copy
     // is submitted until every staging allocation and the command list exist.

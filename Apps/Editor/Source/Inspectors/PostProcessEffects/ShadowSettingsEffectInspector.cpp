@@ -74,13 +74,12 @@ void RegisterShadowSettingsEffectInspector()
         };
         auto* mode = InspectorUI::AddDropdownRow(
             ctx.Parent, "Mode", kModeOptions, static_cast<int>(effect->Mode),
-            "Directional shadow sampling for opaque receivers. Cascades = shadow maps "
-            "(default). Ray Traced = per-pixel ray-query mask: hard edges, no "
-            "peter-panning; applies live, no restart. Experimental gaps: skinned and "
-            "terrain casters don't cast, cutout foliage casts solid, and transparent "
-            "receivers keep cascades. While casters are moving the mask rebuilds and "
-            "those frames render cascades. Falls back to Cascades on GPUs without "
-            "ray query.");
+            "Directional shadow sampling for opaque surfaces. Cascades = shadow maps "
+            "(default). Ray Traced = a ray toward the sun from every pixel, softened by the "
+            "light's Angular Diameter; applies live, no restart. In Ray Traced mode, skinned "
+            "meshes (characters) cast no sun shadow, cutout foliage casts a solid shadow, and "
+            "transparent surfaces keep the cascade shadow. The terrain casts through its own shadow "
+            "map in both modes. Falls back to Cascades on GPUs without ray query.");
         mode->SetOnValueChanged([w, e, n, undo](const std::string& value)
             {
                 int selected = 0;

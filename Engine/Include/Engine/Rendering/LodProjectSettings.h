@@ -150,10 +150,8 @@ struct LodProjectSettings
     // rendering.* setting written by anything else survives.
     void WriteTo(nlohmann::json& rendering) const;
 
-    // Read-only load from <workspaceRoot>/.Editor/ProjectSettings.json — the
-    // editor's startup apply and the build pipeline's cook. The WRITE side is
-    // Editor::SaveLodProjectSettings: atomic writes and the schemaVersion
-    // convention are SettingsStore's, and the settings page is the only writer.
+    // Reads <workspaceRoot>/.Editor/ProjectSettings.json for tests. The editor reads and writes through SettingsStore,
+    // which also knows a broken file.
     static LodProjectSettings Load(const std::filesystem::path& workspaceRoot);
 
     // The value in effect for a field whose key is absent — the engine's

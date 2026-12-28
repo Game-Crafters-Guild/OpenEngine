@@ -8,6 +8,7 @@
 #include "UI/ui_sdf_common.glsl"
 #include "UI/ui_derivatives.glsl"
 #include "UI/sdf_functions.glsl"
+#include "UI/shape_parts.glsl"
 #include "UI/text_mask_gamma.glsl"
 
 #if !defined(GE_COMPAT_PROFILE)
@@ -177,8 +178,13 @@ void main()
         bool insetShadow = (flags & COLOR_GLYPH_BIT) != 0u;
         bool hasEffects = (effects.z > 0.0 || effects.w > 0.0 ||
                            effects.x != 0.0 || effects.y != 0.0 || insetShadow);
+        // A joined shape (UI/shape_parts.glsl): every contour below is the
+        // union of its parts, and elemRect is the group's own border box.
+        bool joined = (flags & SHAPE_PARTS_BIT) != 0u;
+        uint firstPart = prim.packed.y & SHAPE_FIRST_SLOT_MASK;
+        uint partCount = (prim.packed.y >> SHAPE_PART_COUNT_SHIFT) + 1u;
         vec4 pad = prim.uvRect;
-        vec4 elemRect = hasEffects
+        vec4 elemRect = (hasEffects || joined)
             ? vec4(rect.x + pad.x, rect.y + pad.y,
                    rect.z - pad.x - pad.z, rect.w - pad.y - pad.w)
             : rect;
@@ -191,34 +197,48 @@ void main()
         vec4 radX = clamp(prim.radii, vec4(0.0), vec4(halfW));
         vec4 radY = clamp(prim.radiiY, vec4(0.0), vec4(halfH));
 
+        float pxEdge = transformedSpace ? rectEdgeFootprint(p, elemRect, dpdx, dpdy) : px;
+        // The outer (x) and inner (y) fields of a joined shape, from one loop.
+        // A plain Rect tests the bit and skips the loop.
+        vec2 joinedFields = vec2(0.0);
+        if (joined)
+            joinedFields = evaluateJoinedShape(p, firstPart, partCount, px, px);
+        // The fill covers this pixel of a joined shape: an outer shadow under it does not show.
+        bool fillCoversPixel = joined && !insetShadow && joinedFields.x >= 0.5 * max(px, pxEdge);
+
         // Shadow. Outer drop-shadows composite behind the fill; inset shadows
         // wait until after fill/border so they sit on the background and under
         // the border, matching CSS box-shadow: inset.
         vec4 shadowCol = uiPaintColor(prim.colors.z);
         float shadowA = 0.0;
-        if (shadowCol.a > 0.0 && (effects.z > 0.0 || effects.x != 0.0 || effects.y != 0.0 || insetShadow))
+        if (shadowCol.a > 0.0 && (effects.z > 0.0 || effects.x != 0.0 || effects.y != 0.0 || insetShadow) &&
+            !fillCoversPixel)
         {
             vec2 shadowP = p - effects.xy;
-            float sdShadow = roundedRectSDF(shadowP, elemRect, radX, radY);
             float blur = max(effects.z, 0.5);
+            float sdShadow;
+            // The Gaussian reads the depth inside the shape up to about one and a half blurs.
+            if (joined)
+                sdShadow = evaluateJoinedShape(shadowP, firstPart, partCount, px, 2.0 * blur + px).x;
+            else
+                sdShadow = roundedRectSDF(shadowP, elemRect, radX, radY);
             shadowA = evaluateShadowAlpha(sdShadow, blur);
         }
+
+        // Element fill + border
+        float sdOuter = joined ? joinedFields.x : roundedRectSDF(p, elemRect, radX, radY);
 
         // Glow (around)
         vec4 glowCol = uiPaintColor(prim.colors.w);
         float glowA = 0.0;
         if (glowCol.a > 0.0 && effects.w > 0.0)
         {
-            float sdGlow = roundedRectSDF(p, elemRect, radX, radY);
             float glowR = effects.w;
-            float outside = max(-sdGlow, 0.0);
+            float outside = max(-sdOuter, 0.0);
             glowA = exp(-(outside * outside) / (glowR * glowR * 0.5));
-            glowA *= (1.0 - sdfCoverage(sdGlow, px));
+            glowA *= (1.0 - sdfCoverage(sdOuter, px));
         }
 
-        // Element fill + border
-        float pxEdge = transformedSpace ? rectEdgeFootprint(p, elemRect, dpdx, dpdy) : px;
-        float sdOuter = roundedRectSDF(p, elemRect, radX, radY);
         float aOuter = sdfCoverage(sdOuter, pxEdge);
 
         if (!insetShadow)
@@ -241,13 +261,17 @@ void main()
 
         if (aOuter > 0.0)
         {
-            // Straight-alpha colour + coverage for this element's own paint.
-            vec4 elemColor;
-            if (!hasBorder || colBorder.a <= 0.0)
+            // Coverage inside the border. A joined shape's inner contour is
+            // its parts' (each part's record holds its ring widths).
+            bool ringed = hasBorder && colBorder.a > 0.0;
+            float aInner = aOuter;
+            if (ringed && joined)
             {
-                elemColor = vec4(colFill.rgb, colFill.a * aOuter);
+                // A joined edge runs the inner field past the outer contour; the fill
+                // never covers more than the outer contour does.
+                aInner = min(sdfCoverage(joinedFields.y, pxEdge), aOuter);
             }
-            else
+            else if (ringed)
             {
                 vec4 inner = vec4(elemRect.x + bw.x, elemRect.y + bw.y,
                                   max(0.0, elemRect.z - (bw.x + bw.z)),
@@ -261,7 +285,17 @@ void main()
                 vec4 radInnerX = max(vec4(0.0), radX - vec4(bw.x, bw.z, bw.z, bw.x));
                 vec4 radInnerY = max(vec4(0.0), radY - vec4(bw.y, bw.y, bw.w, bw.w));
                 float sdInner = roundedRectSDF(p, inner, radInnerX, radInnerY);
-                float aInner = sdfCoverage(sdInner, pxEdge);
+                aInner = sdfCoverage(sdInner, pxEdge);
+            }
+
+            // Straight-alpha colour + coverage for this element's own paint.
+            vec4 elemColor;
+            if (!ringed)
+            {
+                elemColor = vec4(colFill.rgb, colFill.a * aOuter);
+            }
+            else
+            {
                 // Ring coverage as the difference of the two box-filter
                 // coverages. Both are linear in their distance field, so the
                 // difference is the exact covered area of the band at every
@@ -298,17 +332,7 @@ void main()
                 // Inside the padding box (under the border). Offset-shape
                 // coverage is the un-shadowed interior; the rest of the fill
                 // receives the inset.
-                float inside = aOuter;
-                if (hasBorder && colBorder.a > 0.0)
-                {
-                    vec4 inner = vec4(elemRect.x + bw.x, elemRect.y + bw.y,
-                                      max(0.0, elemRect.z - (bw.x + bw.z)),
-                                      max(0.0, elemRect.w - (bw.y + bw.w)));
-                    vec4 radInnerX = max(vec4(0.0), radX - vec4(bw.x, bw.z, bw.z, bw.x));
-                    vec4 radInnerY = max(vec4(0.0), radY - vec4(bw.y, bw.y, bw.w, bw.w));
-                    inside = sdfCoverage(roundedRectSDF(p, inner, radInnerX, radInnerY), pxEdge);
-                }
-                float sA = shadowCol.a * (1.0 - shadowA) * inside;
+                float sA = shadowCol.a * (1.0 - shadowA) * aInner;
                 float outFillA = sA + elemColor.a * (1.0 - sA);
                 elemColor.rgb = (outFillA > 0.0)
                     ? (shadowCol.rgb * sA + elemColor.rgb * elemColor.a * (1.0 - sA)) / outFillA

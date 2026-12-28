@@ -9,6 +9,17 @@
 #include <charconv>
 #include <limits>
 
+namespace GameEngine::ComponentScanner
+{
+
+bool SameMembers(const EnumDecl& a, const EnumDecl& b)
+{
+    return std::equal(a.Members.begin(), a.Members.end(), b.Members.begin(), b.Members.end(),
+                      [](const EnumMember& x, const EnumMember& y) { return x.Name == y.Name && x.Value == y.Value; });
+}
+
+} // namespace GameEngine::ComponentScanner
+
 namespace GameEngine::ComponentScanner::EnumScanner
 {
 namespace
@@ -136,6 +147,10 @@ std::optional<std::vector<EnumMember>> ParseMembers(std::string_view body, int b
         else
             next = value + 1;
     }
+    // A last `Count` one past the enumerator before it counts the values: no scene or script may pick it.
+    if (members.size() >= 2 && members.back().Name == "Count" &&
+        members.back().Value == members[members.size() - 2].Value + 1)
+        members.pop_back();
     return members;
 }
 
@@ -215,14 +230,11 @@ std::size_t MatchEnum(std::string_view src, std::size_t pos, std::string& outNam
     return MatchEnumRest(src, i, outName, outUnderlying, outBody);
 }
 
-} // namespace
-
-std::vector<EnumDecl> Scan(std::string_view strippedSource)
+// Every enum with a body. One with a value that ParseMembers cannot read has no members.
+std::vector<EnumDecl> ScanAll(std::string_view strippedSource)
 {
     std::vector<EnumDecl> result;
-    // The line of `countedTo`, advanced as the scan moves forward.
-    int line = 1;
-    std::size_t countedTo = 0;
+    LineCounter lines(strippedSource);
     std::size_t pos = strippedSource.find("enum");
     while (pos != kNoMatch)
     {
@@ -237,33 +249,34 @@ std::vector<EnumDecl> Scan(std::string_view strippedSource)
             continue;
         }
 
-        line += static_cast<int>(std::count(strippedSource.begin() + static_cast<std::ptrdiff_t>(countedTo),
-                                            strippedSource.begin() + static_cast<std::ptrdiff_t>(pos), '\n'));
-        countedTo = pos;
+        EnumDecl decl;
+        decl.DeclLine = lines.LineAt(pos);
         // The body ends at the '}' just before `end`.
-        const std::size_t bodyStart = end - 1 - body.size();
-        const int bodyLine = line + static_cast<int>(std::count(strippedSource.begin() + static_cast<std::ptrdiff_t>(pos),
-                                                                strippedSource.begin() + static_cast<std::ptrdiff_t>(bodyStart), '\n'));
-        if (std::optional<std::vector<EnumMember>> members = ParseMembers(body, bodyLine); members && !members->empty())
-        {
-            EnumDecl decl;
-            decl.Name = std::move(name);
-            decl.Members = std::move(*members);
-            decl.Scoped = scoped;
-            decl.DeclLine = line;
-            if (underlying)
-                decl.Underlying = std::string(TrimAnyOfView(*underlying, kWhiteSpace));
-            result.push_back(std::move(decl));
-        }
+        const int bodyLine = lines.LineAt(end - 1 - body.size());
+        decl.Name = std::move(name);
+        decl.Members = ParseMembers(body, bodyLine).value_or(std::vector<EnumMember>{});
+        decl.Scoped = scoped;
+        if (underlying)
+            decl.Underlying = std::string(TrimAnyOfView(*underlying, kWhiteSpace));
+        result.push_back(std::move(decl));
         pos = strippedSource.find("enum", end);
     }
+    return result;
+}
+
+} // namespace
+
+std::vector<EnumDecl> Scan(std::string_view strippedSource)
+{
+    std::vector<EnumDecl> result = ScanAll(strippedSource);
+    std::erase_if(result, [](const EnumDecl& decl) { return decl.Members.empty(); });
     return result;
 }
 
 std::vector<ScopedEnumDecl> ScanScoped(std::string_view strippedSource)
 {
     std::vector<ScopedEnumDecl> result;
-    for (EnumDecl& decl : Scan(strippedSource))
+    for (EnumDecl& decl : ScanAll(strippedSource))
     {
         const std::size_t lineStart = FunctionParser::LineOffset(strippedSource, decl.DeclLine);
         const std::size_t keyword = strippedSource.find("enum", lineStart);

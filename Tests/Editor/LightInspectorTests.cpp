@@ -3,18 +3,26 @@
 #include "Components/Rendering/Light.h"
 #include "Components/Rendering/SkyEnvironment.h"
 #include "Components/Transform.h"
+#include "Core/Application.h"
+#include "Core/Engine.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
 #include "EditorChangeNotifications.h"
+#include "Engine/Rendering/RenderServices.h"
+#include "Engine/Rendering/ShadowMapRenderFeature.h"
 #include "InspectorRegistry.h"
 #include "Inspectors/LightInspector.h"
 #include "Input/KeyCodes.h"
 #include "Inspectors/InspectorDragHelpers.h"
 #include "Inspectors/LuxText.h"
+#include "Rendering/Core/Device.h"
+#include "UI/Controls/Checkbox.h"
 #include "UI/Controls/FloatField.h"
+#include "UI/Controls/InspectorNotice.h"
 #include "UI/Controls/Label.h"
 #include "UI/Controls/Slider.h"
 #include "UI/Controls/TextField.h"
+#include "UI/Controls/Toggle.h"
 #include "UI/StyleProperties.h"
 #include "UI/UIElement.h"
 #include "UI/UIEvents.h"
@@ -291,6 +299,51 @@ TEST(LightInspectorLayoutTests, SkyDrivenIntensityReadoutRefreshesWithoutRebuild
     EXPECT_EQ(field->GetChildren()[0].get(), value);
 }
 
+TEST(LightInspectorLayoutTests, SkyDrivenLightNoticeStatesCrispDayRuleAndColorRowShowsOwnerOnly)
+{
+    ECS::World world;
+    UIElement root;
+    Components::Light light{};
+    light.Type = Components::LightType::Directional;
+    light.Intensity = 100000.0f;
+    light.IntensityUnit = Components::LightUnit::Lux;
+    light.Color[0] = 0.72f;
+    light.Color[1] = 0.66f;
+    light.Color[2] = 0.58f;
+    const ECS::EntityHandle entity = world.Create(light, Components::Transform{}).GetHandle();
+    Components::SkyEnvironment sky{};
+    sky.SunLight = entity;
+    sky.SunIlluminanceSource = Components::SkySunIlluminanceSource::Light;
+    world.Create(sky);
+
+    RegisterLightInspector();
+    InspectorFn* inspector = InspectorRegistry::Get().TryGetComponentInspector<Components::Light>();
+    ASSERT_NE(inspector, nullptr);
+    InspectorContext context{};
+    context.Parent = &root;
+    context.World = &world;
+    context.Entity = entity;
+    (*inspector)(context);
+
+    constexpr const char* kExpectedNotice =
+        "Sky Environment sets this light's direction and color from the time of day. "
+        "Intensity is the overhead sun on a crisp day. The sky's Atmosphere preset makes it weaker or stronger.";
+    auto* notice = FindFirst<EditorUI::InspectorNotice>(root);
+    ASSERT_NE(notice, nullptr);
+    EXPECT_NE(FindLabel(*notice, kExpectedNotice), nullptr);
+
+    UIElement* colorRow = EditorTesting::FindLabelRow(root, "Color");
+    ASSERT_NE(colorRow, nullptr);
+    ASSERT_EQ(colorRow->GetChildren().size(), 2u);
+    UIElement* colorField = colorRow->GetChildren().back().get();
+    ASSERT_EQ(colorField->GetChildren().size(), 2u);
+    auto* colorValue = dynamic_cast<Label*>(colorField->GetChildren()[1].get());
+    ASSERT_NE(colorValue, nullptr);
+    EXPECT_EQ(colorValue->GetText(), "set by the sky");
+    EXPECT_FALSE(colorValue->IsEnabled());
+    EXPECT_EQ(FindLabel(*colorField, "(0.72, 0.66, 0.58)"), nullptr);
+}
+
 // A number row of the light inspector that the shared typed rows build, by its label and the value it reads.
 struct LightNumberRow
 {
@@ -429,5 +482,115 @@ TEST_P(LightInspectorNumberRowTests, EnterAfterTypingWritesTheValueToEachLightAs
 
 INSTANTIATE_TEST_SUITE_P(EachTypedRowKind, LightInspectorNumberRowTests, ::testing::ValuesIn(kLightNumberRows),
     [](const ::testing::TestParamInfo<LightNumberRow>& info) { return std::string(info.param.TestName); });
+
+enum class SunInspectorBuild
+{
+    Built,
+    NoDevice,
+    NoRayQuery,
+    NoRenderingLoop,
+};
+
+// Builds the inspector of a shadow-casting directional light into `root`, over render services on a headless device
+// whose shadow filter is `quality`. With `needsRayQuery`, a device that cannot run the Ray Traced mode builds nothing.
+SunInspectorBuild BuildShadowCastingSunInspector(UIElement& root, Engine::Renderer::ShadowFilterQuality quality,
+                                                 bool needsRayQuery)
+{
+    auto& engine = EngineCore::GetInstance();
+    if (!engine.IsInitialized())
+    {
+        ApplicationConfig config{};
+        config.AssetDirectory = ".";
+        config.WorkspaceDirectory = ".";
+        config.EnableEditor = true;
+        if (!engine.Initialize(config))
+            return SunInspectorBuild::NoRenderingLoop;
+    }
+    Rendering::DeviceDesc desc{};
+#if defined(__APPLE__)
+    desc.preferredAPI = Rendering::GraphicsAPI::Metal;
+#else
+    desc.preferredAPI = Rendering::GraphicsAPI::Vulkan;
+#endif
+    desc.enableDebugLayer = false;
+    desc.enableDynamicRendering = true;
+    auto device = Rendering::DeviceFactory::CreateDevice(desc);
+    if (!device || !device->Initialize(desc))
+        return SunInspectorBuild::NoDevice;
+    if (needsRayQuery && !device->GetCapabilities().supportsRayQuery)
+    {
+        device->Shutdown();
+        return SunInspectorBuild::NoRayQuery;
+    }
+
+    bool loopEnabled = false;
+    {
+        Engine::Renderer::RenderServices services;
+        if (services.Initialize(device.get()))
+        {
+            services.EnsureFeature<Engine::Renderer::ShadowMapRenderFeature>().SetFilterQuality(quality);
+            loopEnabled = engine.EnableRenderingLoop(&services);
+        }
+        if (loopEnabled)
+        {
+            ECS::World world;
+            Components::Light light{};
+            light.Type = Components::LightType::Directional;
+            light.CastsShadows = true;
+            const ECS::EntityHandle entity = world.Create(light).GetHandle();
+            RegisterLightInspector();
+            if (InspectorFn* inspector = InspectorRegistry::Get().TryGetComponentInspector<Components::Light>())
+            {
+                InspectorContext context{};
+                context.Parent = &root;
+                context.World = &world;
+                context.Entity = entity;
+                (*inspector)(context);
+            }
+            engine.DisableRenderingLoop();
+        }
+        services.Shutdown();
+    }
+    device->Shutdown();
+    return loopEnabled ? SunInspectorBuild::Built : SunInspectorBuild::NoRenderingLoop;
+}
+
+// The Ray Traced shadow mode softens its mask with the light's Angular Diameter under any filter, so a directional
+// light shows the row whenever the device can run that mode, also under a filter that does not read it.
+TEST(LightInspectorShadowRowTests, AngularDiameterShowsUnderAnyFilterWhenTheRayTracedModeCanRun)
+{
+    UIElement root;
+    const SunInspectorBuild build =
+        BuildShadowCastingSunInspector(root, Engine::Renderer::ShadowFilterQuality::Grid3x3, /*needsRayQuery=*/true);
+    if (build == SunInspectorBuild::NoDevice)
+        GTEST_SKIP() << "No headless GPU device available";
+    if (build == SunInspectorBuild::NoRayQuery)
+        GTEST_SKIP() << "The device cannot run the Ray Traced shadow mode";
+    ASSERT_EQ(build, SunInspectorBuild::Built) << "the rendering loop did not start over the test's render services";
+
+    ASSERT_NE(FindLabel(root, "Filter Quality"), nullptr) << "the inspector built no shadow rows";
+    EXPECT_NE(FindLabel(root, "Angular Diameter (deg)"), nullptr)
+        << "a 3x3 Grid PCF light hides Angular Diameter, which the Ray Traced mode reads";
+}
+
+// Under the PCSS filter the receiver-plane bias is a boolean row like the light's other ones: the shared toggle row,
+// with the switch at the row's end (InspectorDrag::AddToggleRow), and no checkbox.
+TEST(LightInspectorShadowRowTests, ThePcssReceiverPlaneBiasRowIsAToggleRow)
+{
+    UIElement root;
+    const SunInspectorBuild build =
+        BuildShadowCastingSunInspector(root, Engine::Renderer::ShadowFilterQuality::PCSS, /*needsRayQuery=*/false);
+    if (build == SunInspectorBuild::NoDevice)
+        GTEST_SKIP() << "No headless GPU device available";
+    ASSERT_EQ(build, SunInspectorBuild::Built) << "the rendering loop did not start over the test's render services";
+
+    Label* label = FindLabel(root, "PCSS Receiver Plane Bias");
+    ASSERT_NE(label, nullptr) << "the PCSS filter shows no receiver-plane bias row";
+    UIElement* row = label->GetParent() ? label->GetParent()->GetParent() : nullptr;
+    ASSERT_NE(row, nullptr);
+    EXPECT_TRUE(row->HasClass("inspector-toggle-row")) << "the row is not the shared toggle row";
+    EXPECT_NE(FindFirst<Toggle>(*row), nullptr) << "the row has no switch";
+    EXPECT_EQ(FindFirst<Checkbox>(root), nullptr) << "the Light inspector still builds a checkbox";
+}
 
 } // namespace

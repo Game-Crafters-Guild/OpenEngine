@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Types/StringId.h"
+
 #include <chrono>
 #include <functional>
 #include <string>
@@ -27,9 +29,13 @@ struct StatusBarItem
 {
     /// Unique among the items; names the item's label, `StatusBarItem.<Id>`, for UI tree readers.
     std::string Id;
-    /// The item's display now. Polled on the main thread, a few times a second, so it reads
-    /// counters rather than doing work.
-    std::function<StatusBarItemDisplay()> Display;
+    /// Writes the item's display now into `display`, which holds what it wrote at the last poll
+    /// (empty at the first); a field it leaves alone shows what it wrote before. Assigning an
+    /// unchanged text again asks for no memory. Polled on the main thread, a few times a second,
+    /// so it reads counters rather than doing work.
+    std::function<void(StatusBarItemDisplay& display)> Display;
+    /// Optional click / keyboard activation callback attached when the label is created.
+    std::function<void()> OnClick = {};
 };
 
 /**
@@ -58,7 +64,16 @@ class StatusBarItemRegistry
     void Update(std::chrono::duration<double> elapsed, UIElement* root);
 
   private:
-    std::vector<StatusBarItem> m_Items;
+    struct PolledItem
+    {
+        StatusBarItem Item;
+        /// The id of the item's label, hashed once.
+        StringId LabelId = 0;
+        /// The item writes into this at each poll; it keeps its memory from poll to poll.
+        StatusBarItemDisplay Display;
+    };
+
+    std::vector<PolledItem> m_Items;
     std::chrono::duration<double> m_SinceLastPoll{kPollInterval};
 };
 

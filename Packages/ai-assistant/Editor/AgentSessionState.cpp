@@ -57,6 +57,14 @@ ApiKeyStore AgentSessionState::ApiKeys() const
     return m_ApiKeys;
 }
 
+void AgentSessionState::ForgetApiKeyCheck()
+{
+    std::lock_guard lock(m_Mutex);
+    // The connection of this id always holds a ClaudeApiProvider (Provider()).
+    if (const std::shared_ptr<IAgentProvider>& provider = FindOrAdd(ClaudeApiProvider::kId).Provider)
+        static_cast<ClaudeApiProvider&>(*provider).ForgetSetupCheck();
+}
+
 void AgentSessionState::UseApiConnectionForTesting(ApiKeyStore keys, std::string modelsUrl)
 {
     std::lock_guard lock(m_Mutex);

@@ -19,6 +19,8 @@ Changes take effect immediately in the viewport.
 
 The PostProcessVolume is an ECS component that controls how the final image looks. Add it to any entity in the scene.
 
+A volume's entity always has a Transform. When you add a volume to an entity that has no Transform, the entity gets the identity Transform: no offset from its parent (or from the world origin when it has no parent), no rotation, and a scale of 1. A scene file with a volume on an entity that has no Transform loads the same way. A global volume (**Global** on) ignores its Transform and affects the whole world. A local volume (**Global** off) is a shape that its Transform places, rotates, and sizes.
+
 ### Properties
 
 | Property | Default | Range | Description |
@@ -151,7 +153,7 @@ Bloom adds a glow effect around bright areas of the image.
 The post-processing passes are defined in the render pipeline asset (`ForwardPlus.rendergraph`). You can edit pass parameters directly:
 
 1. Select the `.rendergraph` asset in the Project panel
-2. In the Inspector, expand the FullscreenShader passes (BloomThreshold, BloomCombine, Tonemap)
+2. In the Inspector, expand the post-processing passes (BloomThreshold, BloomCombine, Tonemap)
 3. Edit the **pushConstants** section to change default values
 
 These defaults are the base values used when no PostProcessVolume exists in the scene. When a PostProcessVolume is present and the pass has `ppOverrides: true`, the volume's values override the JSON defaults.
@@ -207,6 +209,7 @@ The system is fully modular. You can use just tonemapping without bloom, or add 
 
 | Symptom | Cause | Fix |
 |---------|-------|-----|
+| An effect is on and nothing changes | The render pipeline has no pass for it, its package is missing, the graphics device cannot draw it, or the lens of the camera blurs too little | Read the log: one line names the effect, the reason and what to do |
 | Scene looks too dark | Exposure too low | Raise the Camera exposure, or add an Exposure Adjustment effect with positive compensation |
 | Scene looks washed out | No tonemapping | Ensure Tonemap pass is enabled |
 | No bloom visible | Threshold too high or no bright pixels | Lower Bloom Threshold or increase light intensity |

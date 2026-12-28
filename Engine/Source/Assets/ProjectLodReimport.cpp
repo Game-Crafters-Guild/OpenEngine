@@ -6,6 +6,7 @@
 #include "Assets/LodAssetSettings.h"
 #include "Assets/ModelAsset.h"
 #include "Logger/Logger.h"
+#include "Types/PathUtils.h"
 
 namespace GameEngine {
 
@@ -36,15 +37,15 @@ ProjectLodReimportResult ReimportProjectLods(AssetManager& assets)
         if (!model || !model->IsLoaded())
         {
             Logger::Log::Warning("Reimport LODs: '{}' could not be loaded, skipping",
-                                 meta.Path.filename().string());
+                                 PathToUtf8(meta.Path.OnDisk().filename()));
             ++result.Skipped;
             continue;
         }
 
-        const uint32 lods = model->GenerateLODs(resolved.Config, resolved.GenerateSkinned);
+        const uint32 lods = model->GenerateLODs(resolved.Config);
         assets.GetEventDispatcher().DispatchEvent(
-            AssetEvent(AssetEventType::AssetReloaded, guid, AssetType::Model, meta.Path.string()));
-        Logger::Log::Info("Reimport LODs: '{}' -> {} level(s)", meta.Path.filename().string(), lods);
+            AssetEvent(AssetEventType::AssetReloaded, guid, AssetType::Model, meta.Path));
+        Logger::Log::Info("Reimport LODs: '{}' -> {} level(s)", PathToUtf8(meta.Path.OnDisk().filename()), lods);
         ++result.Regenerated;
     }
 

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <iterator>
 #include <utility>
 
 namespace GameEngine::Editor
@@ -17,6 +18,11 @@ const char* HistoryGraph::Node::GetName() const
 std::string HistoryGraph::Node::GetDescription() const
 {
     return Command->GetDescription();
+}
+
+std::string HistoryGraph::Node::GetSkipReason() const
+{
+    return Command->GetSkipReason();
 }
 
 std::string HistoryGraph::Node::GetTitle() const
@@ -36,6 +42,12 @@ const HistoryGraph::Node* HistoryGraph::Find(NodeId id) const
     return found != m_Nodes.end() && found->Id == id ? &*found : nullptr;
 }
 
+bool HistoryGraph::IsAt(const IEditorCommand& command) const
+{
+    const Node* current = Find(m_Current);
+    return current && current->Command->Holds(command);
+}
+
 HistoryGraph::NodeId HistoryGraph::GetDocumentRevision(const void* document) const
 {
     for (const Node* node = Find(m_Current); node; node = Find(node->Parent))
@@ -43,6 +55,22 @@ HistoryGraph::NodeId HistoryGraph::GetDocumentRevision(const void* document) con
             return node->Id;
     const NodeId* rootRevision = m_RootDocumentRevisions.Find(document);
     return rootRevision ? *rootRevision : 0;
+}
+
+bool HistoryGraph::HoldsWorkOutside(const void* document) const
+{
+    std::size_t notApplied = 0;
+    for (const Node& node : m_Nodes)
+    {
+        if (IsSelectionStepTypeName(node.GetTypeName()))
+            continue;
+        if (!node.Documents.Contains(document) || node.Command->HoldsFileContent())
+            return true;
+        ++notApplied;
+    }
+    for (const Node* node = Find(m_Current); node; node = Find(node->Parent))
+        notApplied -= IsSelectionStepTypeName(node->GetTypeName()) ? 0u : 1u;
+    return notApplied != 0;
 }
 
 std::vector<HistoryGraph::NodeId> HistoryGraph::GetAncestors() const
@@ -90,6 +118,12 @@ void HistoryGraph::Append(NodeId id, std::unique_ptr<IEditorCommand> command, st
     Trim(maxCount, maxBytes);
 }
 
+void HistoryGraph::MakeRoom()
+{
+    m_Nodes.emplace_back(); // by the growth rule of the vector, which keeps the room
+    m_Nodes.pop_back();
+}
+
 void HistoryGraph::AddDocument(NodeId id, const void* document)
 {
     if (Node* node = FindMutable(id))
@@ -124,80 +158,77 @@ bool HistoryGraph::Redo()
     return child != 0 && Checkout(child);
 }
 
-bool HistoryGraph::Checkout(NodeId destination)
+bool HistoryGraph::CheckoutHasNonSelectionStep(NodeId destination) const
 {
-    m_LastPassedOver.clear();
+    std::vector<NodeId> steps;
+    if (!CollectPath(destination, steps))
+        return false;
+    for (const NodeId id : steps)
+    {
+        if (const Node* node = Find(id); node && !IsSelectionStepTypeName(node->GetTypeName()))
+            return true;
+    }
+    return false;
+}
+
+ReplayResult HistoryGraph::ReplayStep(NodeId id, const std::function<void()>& stepReplayed)
+{
+    const Node& node = *Find(id);
+    const bool isUndo = m_Current == id;
+    assert((isUndo || m_Current == node.Parent) && "A step starts at its revision or at the parent of it");
+    const NodeId reached = isUndo ? node.Parent : id;
+    const ReplayResult result = isUndo ? node.Command->TryUndo() : node.Command->TryRedo();
+    if (result != ReplayResult::Refused)
+    {
+        m_Current = reached;
+        FindMutable(id)->PassedOver = result == ReplayResult::PassedOver;
+    }
+    if (stepReplayed)
+        stepReplayed();
+    return result;
+}
+
+bool HistoryGraph::Checkout(NodeId destination, const std::function<void()>& stepReplayed)
+{
+    m_LastSkipped.clear();
     if (destination == m_Current)
         return true;
-    if (destination != m_Root && !Find(destination))
+
+    std::vector<NodeId> steps;
+    if (!CollectPath(destination, steps))
         return false;
 
-    std::vector<NodeId> backwards;
-    std::vector<NodeId> forwards;
-    NodeId left = m_Current;
-    NodeId right = destination;
-    // Parents precede their children because node IDs are never reused.
-    while (left != right)
+    std::size_t done = 0;
+    bool arrived = false;
+    try
     {
-        if (left > right)
-        {
-            backwards.push_back(left);
-            left = Find(left)->Parent;
-        }
-        else
-        {
-            forwards.push_back(right);
-            right = Find(right)->Parent;
-        }
+        while (done < steps.size() && ReplayStep(steps[done], stepReplayed) != ReplayResult::Refused)
+            ++done;
+        arrived = done == steps.size();
+        while (!arrived && done > 0 && ReplayStep(steps[done - 1], stepReplayed) != ReplayResult::Refused)
+            --done;
     }
-
-    std::vector<NodeId> passedOver;
-    std::size_t undone = 0;
-    for (NodeId id : backwards)
+    catch (...)
     {
-        const ReplayResult result = Find(id)->Command->TryUndo();
-        if (result == ReplayResult::Refused)
-        {
-            RestoreUndone(backwards, undone);
-            return false;
-        }
-        if (result == ReplayResult::PassedOver)
-            passedOver.push_back(id);
-        ++undone;
+        // With the step that threw, because the exception can come after its change.
+        steps.resize(done + 1);
+        FinishReplay(steps);
+        throw;
     }
+    steps.resize(done);
+    FinishReplay(steps);
+    if (arrived)
+        std::copy_if(steps.begin(), steps.end(), std::back_inserter(m_LastSkipped),
+                     [this](NodeId id) { return Find(id)->PassedOver || !Find(id)->GetSkipReason().empty(); });
+    return arrived;
+}
 
-    std::reverse(forwards.begin(), forwards.end());
-    std::size_t redone = 0;
-    for (NodeId id : forwards)
-    {
-        const ReplayResult result = Find(id)->Command->TryRedo();
-        if (result == ReplayResult::Refused)
-        {
-            while (redone > 0)
-                Find(forwards[--redone])->Command->TryUndo();
-            RestoreUndone(backwards, undone);
-            return false;
-        }
-        if (result == ReplayResult::PassedOver)
-            passedOver.push_back(id);
-        ++redone;
-    }
-
-    for (NodeId id : backwards)
+void HistoryGraph::FinishReplay(const std::vector<NodeId>& steps)
+{
+    for (NodeId id : steps)
         SetPreferredChild(Find(id)->Parent, id);
-    for (NodeId id : forwards)
-        SetPreferredChild(Find(id)->Parent, id);
-    for (NodeId id : backwards)
-        FindMutable(id)->PassedOver = std::find(passedOver.begin(), passedOver.end(), id) != passedOver.end();
-    for (NodeId id : forwards)
-        FindMutable(id)->PassedOver = std::find(passedOver.begin(), passedOver.end(), id) != passedOver.end();
-    m_Current = destination;
-    m_LastPassedOver = std::move(passedOver);
-    for (NodeId id : backwards)
+    for (NodeId id : steps)
         Find(id)->Command->NotifyReplay();
-    for (NodeId id : forwards)
-        Find(id)->Command->NotifyReplay();
-    return true;
 }
 
 std::vector<std::unique_ptr<IEditorCommand>> HistoryGraph::TakeActiveCommands()
@@ -207,6 +238,35 @@ std::vector<std::unique_ptr<IEditorCommand>> HistoryGraph::TakeActiveCommands()
         commands.push_back(std::move(FindMutable(id)->Command));
     *this = {};
     return commands;
+}
+
+bool HistoryGraph::CollectPath(NodeId destination, std::vector<NodeId>& steps) const
+{
+    steps.clear();
+    if (destination == m_Current)
+        return true;
+    if (destination != m_Root && !Find(destination))
+        return false;
+
+    std::vector<NodeId> forwards;
+    NodeId left = m_Current;
+    NodeId right = destination;
+    // Parents precede their children because node IDs are never reused.
+    while (left != right)
+    {
+        if (left > right)
+        {
+            steps.push_back(left);
+            left = Find(left)->Parent;
+        }
+        else
+        {
+            forwards.push_back(right);
+            right = Find(right)->Parent;
+        }
+    }
+    steps.insert(steps.end(), forwards.rbegin(), forwards.rend());
+    return true;
 }
 
 HistoryGraph::Node* HistoryGraph::FindMutable(NodeId id)
@@ -228,12 +288,6 @@ void HistoryGraph::SetPreferredChild(NodeId id, NodeId child)
         m_RootPreferredChild = child;
 }
 
-void HistoryGraph::RestoreUndone(const std::vector<NodeId>& backwards, std::size_t count)
-{
-    while (count > 0)
-        Find(backwards[--count])->Command->TryRedo();
-}
-
 bool HistoryGraph::ExceedsBudget(std::size_t maxCount, std::size_t maxBytes) const
 {
     if (maxCount != 0 && m_Nodes.size() > maxCount)
@@ -243,37 +297,39 @@ bool HistoryGraph::ExceedsBudget(std::size_t maxCount, std::size_t maxBytes) con
 
 void HistoryGraph::Trim(std::size_t maxCount, std::size_t maxBytes)
 {
-    while (ExceedsBudget(maxCount, maxBytes))
+    while (ExceedsBudget(maxCount, maxBytes) && RemoveOldestBranchEnd())
     {
-        const auto path = GetAncestors();
-        FlatSet<NodeId> onPath;
-        FlatSet<NodeId> parents;
-        for (NodeId id : path)
-            onPath.Insert(id);
-        for (const Node& node : m_Nodes)
-            parents.Insert(node.Parent);
-        const auto leaf = std::find_if(m_Nodes.begin(), m_Nodes.end(), [&onPath, &parents](const Node& node)
-                                       { return !onPath.Contains(node.Id) && !parents.Contains(node.Id); });
-        if (leaf != m_Nodes.end())
-        {
-            const NodeId parent = leaf->Parent;
-            const bool preferred = PreferredChild(parent) == leaf->Id;
-            m_TotalMemoryBytes -= leaf->MemoryBytes;
-            m_Nodes.erase(leaf);
-            if (preferred)
-                SetPreferredChild(parent, NewestChild(parent));
-            continue;
-        }
-        assert(path.size() > 1 && "ExceedsBudget guarantees at least two revisions when no off-path leaf remains");
-        const NodeId newRoot = path.front();
-        const Node* rootNode = Find(newRoot);
-        for (const void* document : rootNode->Documents)
-            m_RootDocumentRevisions.InsertOrAssign(document, newRoot);
-        m_RootPreferredChild = PreferredChild(newRoot);
-        m_Root = newRoot;
-        m_TotalMemoryBytes -= rootNode->MemoryBytes;
-        std::erase_if(m_Nodes, [newRoot](const Node& node) { return node.Id == newRoot; });
     }
+    while (ExceedsBudget(maxCount, maxBytes))
+        MoveRootToOldestRevision();
+}
+
+bool HistoryGraph::RemoveOldestBranchEnd()
+{
+    // Every revision before the current one on its path has a child, so a childless one is off the path.
+    const auto end = std::find_if(m_Nodes.begin(), m_Nodes.end(), [this](const Node& node)
+                                  { return node.PreferredChild == 0 && node.Id != m_Current; });
+    if (end == m_Nodes.end())
+        return false;
+    const NodeId parent = end->Parent;
+    const bool preferred = PreferredChild(parent) == end->Id;
+    m_TotalMemoryBytes -= end->MemoryBytes;
+    m_Nodes.erase(end);
+    if (preferred)
+        SetPreferredChild(parent, NewestChild(parent));
+    return true;
+}
+
+void HistoryGraph::MoveRootToOldestRevision()
+{
+    assert(m_Nodes.size() > 1 && m_Nodes.front().Parent == m_Root && "the newest revision stays");
+    const Node& oldest = m_Nodes.front();
+    for (const void* document : oldest.Documents)
+        m_RootDocumentRevisions.InsertOrAssign(document, oldest.Id);
+    m_RootPreferredChild = oldest.PreferredChild;
+    m_Root = oldest.Id;
+    m_TotalMemoryBytes -= oldest.MemoryBytes;
+    m_Nodes.erase(m_Nodes.begin());
 }
 
 HistoryGraph::NodeId HistoryGraph::NewestChild(NodeId parent) const

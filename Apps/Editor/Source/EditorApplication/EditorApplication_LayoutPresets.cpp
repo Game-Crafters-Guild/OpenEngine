@@ -10,10 +10,12 @@
 #include "Panels/RenameLayoutModal.h"
 #include "Panels/SaveSceneChangesModal.h"
 #include "Platform/Shell.h"
+#include "PlayMode/PlayModeFullscreen.h"
 #include "UI/Controls/LayoutPresetToolbar.h"
 #include "UI/UIElement.h"
 #include "UI/UIManager.h"
 
+#include <algorithm>
 #include <fstream>
 #include <memory>
 #include <string>
@@ -24,6 +26,10 @@
 
 namespace GameEngine
 {
+namespace
+{
+constexpr const char* kLayoutPresetsKey = "ui.layoutPresets";
+}
 
 void EditorApplication::RenameLayoutPreset(int index, const std::string& newName)
 {
@@ -244,6 +250,50 @@ void EditorApplication::InitializeLayoutPresets()
     m_ActiveLayoutPresetIndex = -1;
 }
 
+void EditorApplication::AppendSavedLayoutPresets(const nlohmann::json& saved)
+{
+    const auto itPresets = saved.find("presets");
+    if (itPresets == saved.end() || !itPresets->is_array())
+        return;
+    for (const auto& p : *itPresets)
+    {
+        if (!p.is_object())
+            continue;
+
+        const auto itName = p.find("name");
+        const auto itLayout = p.find("layout");
+        if (itName == p.end() || !itName->is_string())
+            continue;
+        if (itLayout == p.end() || !itLayout->is_object())
+            continue;
+
+        std::unique_ptr<DockNode> layout = DockNodeFromJson(*itLayout);
+        if (!layout)
+            continue;
+
+        LayoutPreset lp;
+        lp.name = itName->get<std::string>();
+        lp.layout = std::move(layout);
+        m_LayoutPresets.emplace_back(std::move(lp));
+    }
+}
+
+void EditorApplication::ReloadLayoutPresetList()
+{
+    if (m_LayoutPresets.empty())
+        return; // The dock is not built yet; the load after it reads the file.
+    const int active = m_ActiveLayoutPresetIndex;
+    const std::string activeName =
+        active >= 0 && active < static_cast<int>(m_LayoutPresets.size()) ? m_LayoutPresets[active].name : "";
+    m_LayoutPresets.erase(m_LayoutPresets.begin() + 1, m_LayoutPresets.end());
+    AppendSavedLayoutPresets(
+        Editor::ReadProjectSettingsGroup(EngineCore::GetInstance().GetWorkspaceRoot(), kLayoutPresetsKey));
+    const auto kept = std::ranges::find(m_LayoutPresets, activeName, &LayoutPreset::name);
+    m_ActiveLayoutPresetIndex =
+        kept == m_LayoutPresets.end() ? -1 : static_cast<int>(kept - m_LayoutPresets.begin());
+    SyncLayoutPresetToolbar();
+}
+
 void EditorApplication::LoadLayoutPresetsFromPreferences()
 {
     // Load persisted presets from the project folder so they travel with the
@@ -258,43 +308,10 @@ void EditorApplication::LoadLayoutPresetsFromPreferences()
     const auto& workspaceRoot = EngineCore::GetInstance().GetWorkspaceRoot();
     if (workspaceRoot.empty())
         return;
-    GameEngine::Editor::SettingsStore prefs = GameEngine::Editor::OpenProjectSettings(workspaceRoot);
-    std::string err;
-    (void)prefs.Load(&err); // missing file is OK
-
-    const auto& root = prefs.Json();
-    const auto it = root.find("ui.layoutPresets");
-    if (it == root.end() || !it->is_object())
+    const nlohmann::json obj = Editor::ReadProjectSettingsGroup(workspaceRoot, kLayoutPresetsKey);
+    if (obj.empty())
         return;
-
-    const nlohmann::json& obj = *it;
-
-    // Append user presets (skip index 0).
-    const auto itPresets = obj.find("presets");
-    if (itPresets != obj.end() && itPresets->is_array())
-    {
-        for (const auto& p : *itPresets)
-        {
-            if (!p.is_object())
-                continue;
-
-            const auto itName = p.find("name");
-            const auto itLayout = p.find("layout");
-            if (itName == p.end() || !itName->is_string())
-                continue;
-            if (itLayout == p.end() || !itLayout->is_object())
-                continue;
-
-            std::unique_ptr<DockNode> layout = DockNodeFromJson(*itLayout);
-            if (!layout)
-                continue;
-
-            LayoutPreset lp;
-            lp.name = itName->get<std::string>();
-            lp.layout = std::move(layout);
-            m_LayoutPresets.emplace_back(std::move(lp));
-        }
-    }
+    AppendSavedLayoutPresets(obj);
 
     // Restore active preset selection.
     int desired = -1;
@@ -399,7 +416,7 @@ void EditorApplication::SaveLayoutPresetsToPreferences() const
     }
     obj["presets"] = std::move(presets);
 
-    prefs.SetJson("ui.layoutPresets", obj);
+    prefs.SetJson(kLayoutPresetsKey, obj);
     (void)prefs.Save(&err);
 }
 
@@ -430,7 +447,7 @@ void EditorApplication::SaveWorkingLayout()
 
     // Play fullscreen swaps in a Game-View-only tree; the working layout is
     // the one it put aside.
-    const DockNode* layout = m_PlayPrevDockLayout.get();
+    const DockNode* layout = m_PlayFullscreen->GetSavedDockLayout();
     if (!layout)
     {
         Editor::LayoutPresetController::SyncSplitRatios(

@@ -3,11 +3,14 @@
 #include "Components/Terrain/Terrain.h"
 #include "Components/Terrain/TerrainGrass.h"
 #include "Components/Transform.h"
+#include "Core/CpuProfiler.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h"
 #include "ECS/World.h"
 #include "Mathematics/Interpolation.h"
+#include "ModifierStack/TerrainModifierGroundDirt.h"
 #include "ModifierStack/TerrainModifierStack/TerrainModifierStackFrames.h"
+#include "ModifierStack/TerrainModifierStack/TerrainModifierStackChange.h"
 #include "Terrain/TerrainTypes.h"
 #include "TerrainECS/TerrainAtlas.h"
 #include "TerrainECS/TerrainBakeFrame.h"
@@ -33,15 +36,61 @@ uint64 TiledKey(uint32 index, uint32 generation)
     return (static_cast<uint64>(generation) << 32) | index;
 }
 
-// Copies the inclusive tile-local rect of `tile` into the unified map at (dstX, dstZ), resampling
-// a tile whose map is on a coarser lattice than its unified region. Returns whether a byte changed.
+// A tile whose map composed in this update, and the tile texels it composed.
+struct RecomposedTile
+{
+    TileCoord Coord;
+    std::vector<BakeBandRegion> Rects;
+};
+
+// The rect that holds every texel of a width x height lattice.
+BakeBandRegion WholeLattice(uint32 width, uint32 height)
+{
+    return BakeBandRegion{0, 0, static_cast<int32>(width) - 1, static_cast<int32>(height) - 1};
+}
+
+// Adds to `dirt` the ground under the changed texels of `grass`, whose lattice spans the rect of `source`. A map reads
+// the field bilinearly, so a texel reaches one step on each side.
+void AddGrassChanges(const TerrainGrassField& grass, const TerrainColorGrassSource& source, FrameGroundDirt& dirt)
+{
+    if (grass.Width < 2 || grass.Height < 2)
+        return;
+    const float32 stepX = source.SizeX / static_cast<float32>(grass.Width - 1);
+    const float32 stepZ = source.SizeZ / static_cast<float32>(grass.Height - 1);
+    for (const BakeBandRegion& rect : grass.ColorChanges.Rects)
+        dirt.Boxes.push_back(GroundBox{source.OriginX + stepX * static_cast<float32>(rect.MinX - 1),
+                                       source.OriginZ + stepZ * static_cast<float32>(rect.MinZ - 1),
+                                       source.OriginX + stepX * static_cast<float32>(rect.MaxX + 1),
+                                       source.OriginZ + stepZ * static_cast<float32>(rect.MaxZ + 1)});
+}
+
+// True when a map that read version `readVersion` of `grass` is out of date and the field's record does not name
+// every texel that changed since.
+bool GrassNeedsWholeMap(const TerrainGrassField& grass, uint64 readVersion)
+{
+    return readVersion != grass.Version && (readVersion != grass.ColorReadVersion || grass.ColorChanges.Whole);
+}
+
+// Empties the field's record: every map that follows it is current.
+void TakeGrassChanges(TerrainGrassField& grass)
+{
+    grass.ColorChanges.Clear();
+    grass.ColorReadVersion = grass.Version;
+}
+
+// Copies the texels `rect` of `tile`'s region into the unified map, whose region of the tile starts at (dstX, dstZ). A
+// tile whose map is on a coarser lattice than its unified region is resampled. Returns whether a byte changed.
 bool CopyTileIntoUnified(const TerrainColorMap& tile, uint32 regionDim, TerrainColorMap& unified, uint32 dstX,
-                         uint32 dstZ)
+                         uint32 dstZ, const BakeBandRegion& rect)
 {
     bool changed = false;
     const bool native = tile.Width == regionDim && tile.Height == regionDim;
-    for (uint32 z = 0; z < regionDim && dstZ + z < unified.Height; ++z)
-        for (uint32 x = 0; x < regionDim && dstX + x < unified.Width; ++x)
+    const uint32 x0 = static_cast<uint32>(rect.MinX);
+    const uint32 z0 = static_cast<uint32>(rect.MinZ);
+    const uint32 x1 = static_cast<uint32>(rect.MaxX) + 1u;
+    const uint32 z1 = static_cast<uint32>(rect.MaxZ) + 1u;
+    for (uint32 z = z0; z < z1 && dstZ + z < unified.Height; ++z)
+        for (uint32 x = x0; x < x1 && dstX + x < unified.Width; ++x)
         {
             uint8 texel[kTerrainColorMapChannels] = {0, 0, 0, 0};
             if (tile.IsActive() && native)
@@ -68,25 +117,6 @@ bool CopyTileIntoUnified(const TerrainColorMap& tile, uint32 regionDim, TerrainC
     return changed;
 }
 
-void MarkDirty(TerrainColorMap& map, uint32 x0, uint32 z0, uint32 x1, uint32 z1)
-{
-    if (!map.Dirty)
-    {
-        map.DirtyMinX = x0;
-        map.DirtyMinZ = z0;
-        map.DirtyMaxX = x1;
-        map.DirtyMaxZ = z1;
-    }
-    else
-    {
-        map.DirtyMinX = std::min(map.DirtyMinX, x0);
-        map.DirtyMinZ = std::min(map.DirtyMinZ, z0);
-        map.DirtyMaxX = std::max(map.DirtyMaxX, x1);
-        map.DirtyMaxZ = std::max(map.DirtyMaxZ, z1);
-    }
-    map.Dirty = true;
-}
-
 bool AnyTileColorMapActive(const TiledTerrainData& tiled)
 {
     return std::any_of(tiled.Tiles.begin(), tiled.Tiles.end(),
@@ -110,9 +140,9 @@ void UpdateUntiledTerrain(TerrainData& data, const TerrainBakeFrame& frame, cons
 }
 
 // Assembles the unified map of a tiled terrain from the maps of its tiles. Copies every tile when the map has no
-// texels, changes size or `terrainChanged` is true; else copies only the tiles in `recomposed`.
+// texels, changes size or `terrainChanged` is true; else copies only the texels `recomposed` names.
 void UpdateUnifiedMap(TiledTerrainData& tiled, const TiledRenderExtent& extent, bool terrainChanged,
-                      std::span<const TileCoord> recomposed)
+                      std::span<const RecomposedTile> recomposed)
 {
     TerrainColorMap& map = tiled.ColorUnifiedMap;
     if (!AnyTileColorMapActive(tiled))
@@ -121,7 +151,7 @@ void UpdateUnifiedMap(TiledTerrainData& tiled, const TiledRenderExtent& extent, 
         {
             std::vector<uint8>{}.swap(map.Pixels);
             ++map.Version;
-            MarkDirty(map, 0, 0, extent.UnifiedWidth, extent.UnifiedHeight);
+            map.MarkDirty(0, 0, extent.UnifiedWidth, extent.UnifiedHeight);
         }
         map.Width = extent.UnifiedWidth;
         map.Height = extent.UnifiedHeight;
@@ -139,27 +169,39 @@ void UpdateUnifiedMap(TiledTerrainData& tiled, const TiledRenderExtent& extent, 
         map.Pixels.assign(static_cast<size_t>(map.Width) * map.Height * kTerrainColorMapChannels, 0);
     }
     const uint32 regionDim = tiled.Config.TileConfig.HeightmapWidth;
+    const BakeBandRegion wholeRegion = WholeLattice(regionDim, regionDim);
     bool changed = rebuild;
     for (auto& [coord, tileData] : tiled.Tiles)
     {
         if (!tileData || coord.X < 0 || coord.Z < 0)
             continue;
-        const bool wanted = rebuild || std::find(recomposed.begin(), recomposed.end(), coord) != recomposed.end();
-        if (!wanted)
-            continue;
+        std::span<const BakeBandRegion> rects{&wholeRegion, 1};
+        if (!rebuild)
+        {
+            const auto it = std::find_if(recomposed.begin(), recomposed.end(),
+                                         [&coord](const RecomposedTile& tile) { return tile.Coord == coord; });
+            if (it == recomposed.end())
+                continue;
+            // A map on a coarser lattice than the region changes the whole region.
+            if (tileData->ColorMap.Width == regionDim && tileData->ColorMap.Height == regionDim)
+                rects = it->Rects;
+        }
         const uint32 dstX = static_cast<uint32>(coord.X) * extent.TileInteriorX;
         const uint32 dstZ = static_cast<uint32>(coord.Z) * extent.TileInteriorZ;
-        if (CopyTileIntoUnified(tileData->ColorMap, regionDim, map, dstX, dstZ))
+        for (const BakeBandRegion& rect : rects)
         {
+            if (!CopyTileIntoUnified(tileData->ColorMap, regionDim, map, dstX, dstZ, rect))
+                continue;
             changed = true;
             if (!rebuild)
-                MarkDirty(map, dstX, dstZ, std::min(map.Width, dstX + regionDim),
-                          std::min(map.Height, dstZ + regionDim));
+                map.MarkDirty(dstX + static_cast<uint32>(rect.MinX), dstZ + static_cast<uint32>(rect.MinZ),
+                              std::min(map.Width, dstX + static_cast<uint32>(rect.MaxX) + 1u),
+                              std::min(map.Height, dstZ + static_cast<uint32>(rect.MaxZ) + 1u));
         }
     }
     map.Initialized = true;
     if (rebuild)
-        MarkDirty(map, 0, 0, map.Width, map.Height);
+        map.MarkDirty(0, 0, map.Width, map.Height);
     if (changed)
         ++map.Version;
 }
@@ -185,9 +227,7 @@ TerrainColorGroundWrite TerrainColorMapBaker::ResolveGroundWrite(const ECS::Worl
     const ColorLinear soil = ColorUtils::ArgbToLinear(grass->SoilColor);
     write.Enabled = true;
     write.Amount = amount;
-    write.SoilLinear[0] = soil.r;
-    write.SoilLinear[1] = soil.g;
-    write.SoilLinear[2] = soil.b;
+    write.SoilLinear = ColorLinear(soil.r, soil.g, soil.b);
     write.GrassLayer = std::min(grass->LayerIndex, Terrain::kMaxTerrainMaterialLayers - 1u);
     write.MaskThreshold = Math::Clamp01(grass->MaskThreshold);
     return write;
@@ -237,8 +277,9 @@ uint64 TerrainColorMapBaker::InputsStamp(const TerrainColorComposeInputs& inputs
     if (inputs.Write.Enabled)
     {
         hash = Hashing::Fnv1a64Value(hash, inputs.Write.Amount);
-        for (const float32 channel : inputs.Write.SoilLinear)
-            hash = Hashing::Fnv1a64Value(hash, channel);
+        hash = Hashing::Fnv1a64Value(hash, inputs.Write.SoilLinear.r);
+        hash = Hashing::Fnv1a64Value(hash, inputs.Write.SoilLinear.g);
+        hash = Hashing::Fnv1a64Value(hash, inputs.Write.SoilLinear.b);
         hash = Hashing::Fnv1a64Value(hash, inputs.Write.GrassLayer);
         hash = Hashing::Fnv1a64Value(hash, inputs.Write.MaskThreshold);
     }
@@ -252,16 +293,18 @@ uint64 TerrainColorMapBaker::InputsStamp(const TerrainColorComposeInputs& inputs
 void TerrainColorMapBaker::UpdateSingle(TerrainData& data, const TerrainColorComposeInputs& inputs, uint64 stamp)
 {
     TerrainColorMap& map = data.ColorMap;
-    const bool whole = map.InputsStamp != stamp || data.SplatColorDirtyFull || !map.Initialized
+    const bool whole = map.InputsStamp != stamp || data.SplatColorDirty.Whole || !map.Initialized
         || map.Width != inputs.Width || map.Height != inputs.Height;
     if (whole)
         ComposeTerrainColorMap(map, inputs);
-    else if (!data.SplatColorDirty.IsEmpty())
-        ComposeTerrainColorMap(map, inputs, data.SplatColorDirty.MinX, data.SplatColorDirty.MinZ,
-                               data.SplatColorDirty.MaxX - 1, data.SplatColorDirty.MaxZ - 1);
+    else if (!data.SplatColorDirty.Rects.empty())
+    {
+        MakeDisjointRects(data.SplatColorDirty.Rects, kGroundCellSamples);
+        ComposeTerrainColorMap(map, inputs, data.SplatColorDirty.Rects);
+    }
     map.InputsStamp = stamp;
-    data.SplatColorDirtyFull = false;
-    data.SplatColorDirty = {};
+    data.SplatColorDirty.Clear();
+    TakeGrassChanges(data.GrassField); // a change of the grass moves the stamp, which composes the whole map
 }
 
 uint64 TerrainColorMapBaker::FrameZonesStamp(uint64 zonesStamp, const TerrainBakeFrame& frame)
@@ -273,19 +316,21 @@ uint64 TerrainColorMapBaker::FrameZonesStamp(uint64 zonesStamp, const TerrainBak
     return Hashing::Fnv1a64Value(hash, std::bit_cast<uint64>(frame.ExactCorner().Z));
 }
 
-void TerrainColorMapBaker::Update(ECS::World& world, TerrainService& service, const TerrainModifierStackFrames& frames)
+void TerrainColorMapBaker::Update(ECS::World& world, TerrainService& service, const TerrainModifierStackFrames& frames,
+                                  JobSystem::WorkStealingThreadPool* pool)
 {
     if (service.IsInteractiveModifierEdit())
         return;
 
+    GE_CPU_PROFILE_SCOPE("Terrain.ColorMap");
     // The tiled terrains this update reaches; the state of any other is dropped below, so a
     // destroyed or re-provisioned terrain leaves nothing behind.
     m_Live.clear();
 
     world.Query<ECS::Read<Components::Terrain>, ECS::Read<Components::WorldTransform>>().Each(
-        [this, &world, &service, &frames](ECS::EntityHandle entity, const Components::Terrain& terrain,
-                                          const Components::WorldTransform& transform)
-        { UpdateTerrain(world, service, frames, entity, terrain, transform); });
+        [this, &world, &service, &frames, pool](ECS::EntityHandle entity, const Components::Terrain& terrain,
+                                                const Components::WorldTransform& transform)
+        { UpdateTerrain(world, service, frames, entity, terrain, transform, pool); });
     m_Tiled.EraseIf([this](uint64 key, const TiledState&)
                     { return std::find(m_Live.begin(), m_Live.end(), key) == m_Live.end(); });
 }
@@ -293,23 +338,22 @@ void TerrainColorMapBaker::Update(ECS::World& world, TerrainService& service, co
 void TerrainColorMapBaker::UpdateTerrain(ECS::World& world, TerrainService& service,
                                          const TerrainModifierStackFrames& frames, ECS::EntityHandle entity,
                                          const Components::Terrain& terrain,
-                                         const Components::WorldTransform& transform)
+                                         const Components::WorldTransform& transform,
+                                         JobSystem::WorkStealingThreadPool* pool)
 {
     if (terrain.Domain != Components::TerrainDomain::Planar)
         return;
     const TerrainColorGroundWrite write = ResolveGroundWrite(world, entity);
     // The map composes in the terrain's bake frame, from the zones of the stack in that frame.
     const TerrainBakeFrame frame(transform.GetPosition(), terrain.SizeX, terrain.SizeZ);
-    const ModifierStack& stack = *frames.Find(frame.Anchor());
-    const std::span<const ResolvedModifier> zones = stack.ColorZones;
-    const uint64 zonesStamp = FrameZonesStamp(stack.ColorZonesStamp, frame);
+    const std::shared_ptr<const ModifierStack>& stack = frames.Find(frame.Anchor());
 
     if (terrain.TiledTerrainHandle == 0 && terrain.TiledTerrainGeneration == 0)
     {
         TerrainData* data = service.GetTerrainData({terrain.TerrainDataHandle, terrain.TerrainDataGeneration});
         if (!data || data->Heightfield.GetWidth() < 2 || data->Heightfield.GetHeight() < 2)
             return;
-        UpdateUntiledTerrain(*data, frame, write, zones, zonesStamp);
+        UpdateUntiledTerrain(*data, frame, write, stack->ColorZones, FrameZonesStamp(stack->ColorZonesStamp, frame));
         return;
     }
 
@@ -320,24 +364,28 @@ void TerrainColorMapBaker::UpdateTerrain(ECS::World& world, TerrainService& serv
     m_Live.push_back(tiledKey);
     // The reference stays valid: UpdateTiledTerrain adds no entry to m_Tiled and erases none.
     TiledState& state = m_Tiled.GetOrInsert(tiledKey);
-    UpdateTiledTerrain(*tiled, state, frame, write, zones, zonesStamp);
+    UpdateTiledTerrain(*tiled, state, service, frame, write, stack, pool);
 }
 
-void TerrainColorMapBaker::UpdateTiledTerrain(TiledTerrainData& tiled, TiledState& state, const TerrainBakeFrame& frame,
+void TerrainColorMapBaker::UpdateTiledTerrain(TiledTerrainData& tiled, TiledState& state,
+                                              const TerrainService& service, const TerrainBakeFrame& frame,
                                               const TerrainColorGroundWrite& write,
-                                              std::span<const ResolvedModifier> zones, uint64 zonesStamp)
+                                              const std::shared_ptr<const ModifierStack>& stack,
+                                              JobSystem::WorkStealingThreadPool* pool)
 {
+    const std::span<const ResolvedModifier> zones = stack->ColorZones;
     const float32 originX = frame.CornerX();
     const float32 originZ = frame.CornerZ();
     const TiledRenderExtent extent = ComputeTiledRenderExtent(tiled.Config);
     const bool unified =
         extent.UnifiedWidth <= kMaxUnifiedTiledResolution && extent.UnifiedHeight <= kMaxUnifiedTiledResolution;
     const float32 tileSize = tiled.Config.TileWorldSize;
-    const TerrainGrassField& terrainGrass = unified ? tiled.GrassUnifiedField : tiled.GrassCoarseField;
+    TerrainGrassField& terrainGrass = unified ? tiled.GrassUnifiedField : tiled.GrassCoarseField;
     const TerrainColorGrassSource terrainGrassSource{&terrainGrass, originX, originZ, extent.WorldSizeX,
                                                      extent.WorldSizeZ};
 
-    // Everything a tile's map depends on besides its own splat and grass field.
+    // Everything a tile's map depends on besides its splat, its grass field and the zones, whose changes name the
+    // texels they reached.
     TerrainColorComposeInputs terrainInputs;
     terrainInputs.Width = extent.TilesPerAxisX;
     terrainInputs.Height = extent.TilesPerAxisZ;
@@ -347,10 +395,17 @@ void TerrainColorMapBaker::UpdateTiledTerrain(TiledTerrainData& tiled, TiledStat
     terrainInputs.SizeZ = extent.WorldSizeZ;
     terrainInputs.Splat.HasSplatmap = true;
     terrainInputs.Write = write;
-    const uint64 terrainStamp = InputsStamp(terrainInputs, terrainGrass.Version, zonesStamp);
+    const uint64 terrainStamp = InputsStamp(terrainInputs, 0, FrameZonesStamp(0, frame));
     const bool terrainChanged = state.Stamp != terrainStamp;
+    const uint64 zonesStamp = stack->ColorZonesStamp;
+    const uint64 lastZonesStamp = state.Stack ? state.Stack->ColorZonesStamp : 0;
+    FrameGroundDirt zonesDirt;
+    const bool zonesDirtIsKnown = TakeZoneChanges(state, stack, service, frame, zonesDirt);
+    FrameGroundDirt grassDirt;
+    AddGrassChanges(terrainGrass, terrainGrassSource, grassDirt);
 
-    std::vector<TileCoord> recomposed;
+    std::vector<RecomposedTile> recomposed;
+    std::vector<BakeBandRegion> rects;
     // The exact positions of the lattice being composed (FillExactGridAxes).
     std::vector<float64> exactX;
     std::vector<float64> exactZ;
@@ -378,19 +433,43 @@ void TerrainColorMapBaker::UpdateTiledTerrain(TiledTerrainData& tiled, TiledStat
             : terrainGrassSource;
         inputs.Write = write;
         inputs.Zones = zones;
-        const uint64 stamp = Hashing::Fnv1a64Value(terrainStamp, ownGrass ? tile.GrassField.Version : ~0ull);
-        if (tile.ColorMap.InputsStamp == stamp && !tile.SplatColorDirtyFull && tile.ColorMap.Initialized
-            && tile.ColorMap.Width == inputs.Width && tile.ColorMap.Height == inputs.Height)
+        TerrainColorMap& map = tile.ColorMap;
+        TerrainGrassField& grass = ownGrass ? tile.GrassField : terrainGrass;
+        const uint64 stamp = Hashing::Fnv1a64Value(terrainStamp, ownGrass ? 1u : 0u);
+        const bool whole = map.InputsStamp != stamp || tile.SplatColorDirty.Whole || !map.Initialized
+            || map.Width != inputs.Width || map.Height != inputs.Height || GrassNeedsWholeMap(grass, map.GrassVersion)
+            || (map.ZonesStamp != zonesStamp && !(zonesDirtIsKnown && map.ZonesStamp == lastZonesStamp));
+        // A texel's compose reads the splat of that texel only, so a splat rect recomposes that rect.
+        rects = tile.SplatColorDirty.Rects;
+        if (whole)
+        {
+            rects.assign(1u, WholeLattice(inputs.Width, inputs.Height));
+        }
+        else
+        {
+            const GroundLattice lattice{inputs.OriginX, inputs.OriginZ, tileSize, tileSize, inputs.Width, inputs.Height};
+            FrameGroundDirt ownGrassDirt;
+            if (ownGrass)
+                AddGrassChanges(grass, inputs.Grass, ownGrassDirt);
+            AppendSampleRects(ownGrass ? ownGrassDirt : grassDirt, lattice, 1, 0, rects);
+            AppendSampleRects(zonesDirt, lattice, 1, 0, rects);
+            MakeDisjointRects(rects, kGroundCellSamples);
+        }
+        tile.SplatColorDirty.Clear();
+        map.InputsStamp = stamp;
+        map.GrassVersion = grass.Version;
+        map.ZonesStamp = zonesStamp;
+        if (ownGrass)
+            TakeGrassChanges(grass);
+        if (rects.empty())
             continue;
         FillExactGridAxes(inputs.OriginX, inputs.OriginZ, tileSize, tileSize,
                           ExactTileCorner(frame.ExactCorner(), tileSize, coord), inputs.Width, inputs.Height, exactX,
                           exactZ);
         inputs.ExactX = exactX;
         inputs.ExactZ = exactZ;
-        ComposeTerrainColorMap(tile.ColorMap, inputs);
-        tile.ColorMap.InputsStamp = stamp;
-        tile.SplatColorDirtyFull = false;
-        recomposed.push_back(coord);
+        ComposeTerrainColorMap(map, inputs, rects, pool);
+        recomposed.push_back({coord, rects});
     }
 
     const bool residencyChanged = state.Revision != tiled.Revision;
@@ -404,15 +483,40 @@ void TerrainColorMapBaker::UpdateTiledTerrain(TiledTerrainData& tiled, TiledStat
         // The coarse map: the write and the zones evaluated on the coarse splat, whose
         // texels that never streamed read splat layer 0, so the soil continues past the
         // resident window rather than stopping at its frontier.
-        if (residencyChanged || terrainChanged || !recomposed.empty() || !tiled.ColorCoarseMap.Initialized)
+        TerrainColorMap& coarse = tiled.ColorCoarseMap;
+        if (residencyChanged || terrainChanged || !recomposed.empty() || !coarse.Initialized
+            || coarse.GrassVersion != terrainGrass.Version || coarse.ZonesStamp != zonesStamp)
         {
             ComposeCoarseMap(tiled, frame, extent, terrainGrassSource, write, zones, exactX, exactZ);
-            tiled.ColorCoarseMap.InputsStamp = terrainStamp;
+            coarse.InputsStamp = terrainStamp;
+            coarse.GrassVersion = terrainGrass.Version;
+            coarse.ZonesStamp = zonesStamp;
         }
         tiled.ColorMapActive = tiled.ColorCoarseMap.IsActive() || AnyTileColorMapActive(tiled);
     }
+    TakeGrassChanges(terrainGrass);
     state.Stamp = terrainStamp;
     state.Revision = tiled.Revision;
+}
+
+bool TerrainColorMapBaker::TakeZoneChanges(TiledState& state, const std::shared_ptr<const ModifierStack>& stack,
+                                           const TerrainService& service, const TerrainBakeFrame& frame,
+                                           FrameGroundDirt& dirt)
+{
+    const std::shared_ptr<const ModifierStack>& gathered = stack->Gathered ? stack->Gathered : stack;
+    bool known = false;
+    if (state.Stack && state.Stack->ColorZonesStamp == gathered->ColorZonesStamp)
+        known = true;
+    else if (state.Stack)
+    {
+        const ModifierListChange change =
+            CompareModifierLists(state.Stack->ColorZones, state.Stack->ColorZoneHashes, gathered->ColorZones,
+                                 gathered->ColorZoneHashes, service);
+        dirt = change.Ground.InFrame(frame);
+        known = change.Any();
+    }
+    state.Stack = gathered;
+    return known;
 }
 
 void TerrainColorMapBaker::ComposeCoarseMap(TiledTerrainData& tiled, const TerrainBakeFrame& frame,

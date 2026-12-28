@@ -31,6 +31,8 @@ struct RGRange
     uint32_t BaseLayer = 0;
     uint32_t LayerCount = kRemaining;
     static constexpr RGRange All() { return {}; }
+
+    bool operator==(const RGRange&) const = default;
 };
 
 // Logical queue indices are fixed: Graphics=0, Compute=1, Transfer=2 — arrays

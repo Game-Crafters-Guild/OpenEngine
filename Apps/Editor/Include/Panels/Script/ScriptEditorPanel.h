@@ -5,8 +5,11 @@
 #include <filesystem>
 #include <vector>
 #include <string>
+#include "Assets/DocumentFile.h"
 #include "UI/Controls/DockPanel.h"
+#include "UI/PeriodicRefreshHandle.h"
 #include "Events/Event.h"
+#include "UnsavedDocuments/UnsavedDocumentOwner.h"
 
 namespace GameEngine {
 
@@ -18,7 +21,6 @@ class Dropdown;
 class Label;
 class TextField;
 class CompletionPopup;
-class SaveSceneChangesModal;
 namespace Editor { class UndoRedoService; class ScriptHistoryDocument; }
 
 /**
@@ -53,7 +55,7 @@ struct ScriptMethod {
  * - File path tracking
  * - Unsaved changes detection
  */
-class ScriptEditorPanel : public DockPanel {
+class ScriptEditorPanel : public DockPanel, public Editor::UnsavedDocumentOwner {
 public:
     std::string_view DeclaredTabIconClass() const override { return "script-icon"; }
 
@@ -64,6 +66,7 @@ public:
     // inside the panel: the key is also offered to a merely-hovered panel, and
     // consuming it there would swallow the app's Save Scene binding.
     void OnEvent(UIEvent& e) override;
+    void OnOwnerManagerChanged(UIManager* owner) override;
 
     /**
      * @brief Open a script file for editing.
@@ -71,7 +74,6 @@ public:
      * @return true if the file was successfully opened
      */
     bool OpenScript(const std::filesystem::path& scriptPath);
-    void PromptSaveBeforeQuit(std::function<void()> onProceed);
 
     /**
      * @brief Save the current script to disk.
@@ -79,17 +81,17 @@ public:
      */
     bool SaveScript();
 
-    /**
-     * @brief Check if there are unsaved changes.
-     * @return true if the script has been modified since last save
-     */
-    bool HasUnsavedChanges() const { return m_HasUnsavedChanges; }
+    // The opened scripts with unsaved text, also those that the panel does not show. The save shows a script whose file
+    // changed on disk with the question about it. The discard puts each script back to the text of its file.
+    std::vector<std::string> UnsavedDocumentNames() const override;
+    void SaveUnsavedDocuments(UIElement* questionRoot, Editor::DocumentsSaved onDone) override;
+    void DiscardUnsavedDocuments() override;
 
     /**
      * @brief Get the currently open script path.
      * @return Path to the current script, or empty if none is open
      */
-    const std::filesystem::path& GetCurrentScriptPath() const { return m_CurrentScriptPath; }
+    std::filesystem::path GetCurrentScriptPath() const;
 
     /**
      * @brief Set callback for when a C# script has been written to disk.
@@ -183,13 +185,31 @@ private:
     void OnTextChanged();
     void OnSaveButtonClicked();
     void UpdateTitle();
-    bool LoadScriptFromFile(const std::filesystem::path& path);
-    bool SaveScriptAndThen(std::function<void()> onSaved);
-    SaveSceneChangesModal* CreateSavePrompt();
-    void PromptDiskConflict(std::function<void()> onSaved);
-    void ConfirmDiskOverwrite();
-    void ReloadConflictingScript();
-    bool WriteScriptToFile(const std::filesystem::path& path, const std::string& content);
+    // Puts `document` into the panel, with its text also when that is not saved.
+    void ShowDocument(const std::shared_ptr<Editor::ScriptHistoryDocument>& document);
+    // The text of `document`. The control holds it while the panel shows the script, so also a change that nobody
+    // reported to the panel is asked about, saved, and kept when another script opens.
+    const std::string& TextOf(const Editor::ScriptHistoryDocument& document) const;
+    bool HasUnsavedText(const Editor::ScriptHistoryDocument& document) const;
+    // ChangedOnDisk when the file has a text that nobody saw. The answer to AskAboutDiskChange lets a save replace it.
+    // After Failed, `reason` is for the text about it (Editor::DescribeSourceAssetNotSaved).
+    Editor::DocumentSave SaveDocument(const std::shared_ptr<Editor::ScriptHistoryDocument>& document,
+                                      std::string& reason);
+    // Saves the opened scripts from `next` on. A script that changed on disk waits for its answer when `asks` is true,
+    // else its text goes into a new file.
+    void SaveUnsavedScripts(size_t next, bool asks, std::vector<std::string> notInTheirFiles,
+                            Editor::DocumentsSaved onDone);
+    // Writes the text into a new file beside the script and shows the text of the script's file. Says where it is, or
+    // why it is not written.
+    static std::string MoveTextToANewFile(Editor::ScriptHistoryDocument& document);
+    // The element whose window shows a question: the panel, or m_QuestionRoot when no window shows the panel.
+    UIElement& QuestionAnchor();
+    // Asks about the shown script, whose file changed on disk. `onReplace` runs when the next save may write over the
+    // file. `onReload` gets true when the panel shows the text of the file, and false when the file does not read: the
+    // panel then keeps its text.
+    void AskAboutDiskChange(std::function<void()> onReplace, std::function<void(bool isReloaded)> onReload);
+    // Drops the edits of the shown script and shows the text of its file. False when the file does not read.
+    bool ReloadShownScript();
     void OnSearchTextChanged(const std::string& searchText);
     void FindAllMatches(const std::string& searchText);
     void NavigateToMatch(int index);
@@ -211,11 +231,8 @@ private:
     void ScanMethodNames(const std::string& source);
     void AcceptCompletion(const std::string& text);
 
-    SaveSceneChangesModal* m_QuitModal = nullptr;
-    UIElement::WeakRef<SaveSceneChangesModal> m_DiskConflictModal;
-    std::weak_ptr<Editor::ScriptHistoryDocument> m_ConflictingDocument;
-    std::string m_ConflictDiskText;
-    std::function<void()> m_AfterConflictSave;
+    // Where the panel asks while no window shows it (SaveUnsavedDocuments).
+    UIElement::WeakRef<UIElement> m_QuestionRoot;
 
     // UI elements (owned by UI tree via DockPanel::AddChild)
     ScrollView* m_ScrollView = nullptr;
@@ -226,13 +243,11 @@ private:
     TextField* m_SearchField = nullptr;
 
     // State
-    std::filesystem::path m_CurrentScriptPath;
     // C# gets Inspector variable parsing, the members outline and the saved
     // hook; every other language (GLSL, plain text) is edit-and-save only.
     bool m_IsCSharpScript = false;
     std::string m_LastSavedContent;
     std::string m_LastUndoContent; // For tracking undo states
-    bool m_HasUnsavedChanges = false;
     bool m_IsLoading = false;
     bool m_IsUndoRedoOperation = false;
     bool m_SyncingTextScaleDropdown = false;
@@ -245,7 +260,13 @@ private:
 
     // Undo/Redo service (not owned)
     void RefreshFromHistoryDocument();
+    bool IsShownScriptUnsaved() const;
     std::shared_ptr<Editor::ScriptHistoryDocument> m_HistoryDocument;
+    std::filesystem::path m_TitlePath; // of m_HistoryDocument when the title was made
+    PeriodicRefreshHandle m_TitleRefresh;
+    // Each script that was opened. It holds the unsaved text of a script that is not shown: the undo history holds a
+    // document only as long as it has a step of it, and the open of a scene clears the history.
+    std::vector<std::shared_ptr<Editor::ScriptHistoryDocument>> m_OpenedDocuments;
     EventSubscription m_HistoryDocumentSubscription;
     Editor::UndoRedoService* m_UndoRedo = nullptr;
 
@@ -261,6 +282,7 @@ private:
     std::vector<ScriptMethod> m_ScriptMethods;
 
     // Callbacks
+    std::function<void()> m_CancelQuestion; // of the last AskAboutDiskChange
     std::function<void(const std::filesystem::path&)> m_OnCSharpScriptSaved;
     std::function<void(const std::filesystem::path&, const std::vector<ScriptVariable>&)> m_OnCSharpScriptOpened;
     std::function<void(const std::vector<ScriptVariable>&)> m_OnScriptVariablesChanged;

@@ -1,8 +1,13 @@
 #include "ReflectionEmitter.h"
 
+#include "CppText.h"
+#include "MemberCount.h"
 #include "NumberFormat.h"
+#include "SystemChecks.h"
 
 #include "Types/FlatMap.h"
+
+#include <algorithm>
 
 namespace GameEngine::ComponentScanner::ReflectionEmitter
 {
@@ -24,41 +29,6 @@ std::string FieldRangeArgs(const FieldRange& range)
 {
     const std::string max = range.Max ? CppFloatLiteral(*range.Max) : "::std::numeric_limits<float>::infinity()";
     return CppFloatLiteral(range.Min) + ", " + max;
-}
-
-std::string CppStringLiteral(const std::string& value)
-{
-    std::string out = "\"";
-    for (char c : value)
-    {
-        switch (c)
-        {
-        case '\\': out += "\\\\"; break;
-        case '"': out += "\\\""; break;
-        case '\n': out += "\\n"; break;
-        case '\r': out += "\\r"; break;
-        case '\t': out += "\\t"; break;
-        default:
-        {
-            const unsigned char code = static_cast<unsigned char>(c);
-            if (code < 0x20 || code == 0x7F)
-            {
-                // A C++ numeric escape is octal, three digits: ESC is "\033", DEL "\177".
-                out += '\\';
-                out += static_cast<char>('0' + code / 64);
-                out += static_cast<char>('0' + (code / 8) % 8);
-                out += static_cast<char>('0' + code % 8);
-            }
-            else
-            {
-                out += c;
-            }
-            break;
-        }
-        }
-    }
-    out += '"';
-    return out;
 }
 
 std::string JoinNames(const std::vector<const ReflectedStruct*>& structs)
@@ -116,6 +86,9 @@ std::string FormatRegisterBlock(const std::string& qualified, const ReflectedStr
     if (r.EditorOnly)
         out += "GE_REFLECT_COMPONENT_EDITORONLY(" + qualified + ");\n";
 
+    if (r.Element)
+        out += "GE_REFLECT_COMPONENT_HELD_BY_OTHERS(" + qualified + ");\n";
+
     if (r.EngineInternal)
         out += "GE_REFLECT_COMPONENT_ENGINE_INTERNAL(" + qualified + ", " + CppStringLiteral(r.Writer) + ");\n";
     else if (r.ReadOnly)
@@ -123,9 +96,41 @@ std::string FormatRegisterBlock(const std::string& qualified, const ReflectedStr
 
     // Bind enum-typed fields to their value-name table (emitted above) for name serialization.
     for (const ReflectedField& f : r.Fields)
-        if (const EnumDecl* ed = enums.Match(f.Type))
+        if (const EnumDecl* ed = enums.Of(f))
             out += "GE_REFLECT_ENUM_FIELD(" + qualified + ", " + f.Name + ", " + ed->Name + ")\n";
 
+    return out;
+}
+
+// The checks that each component has as many members as its table has fields: a scene does not save a member without one.
+std::string FormatMemberChecks(const std::vector<ReflectedStruct>& reflected)
+{
+    std::vector<CountedStruct> counted;
+    for (const ReflectedStruct& r : reflected)
+        for (const SourcePlace& place : r.CheckedAt)
+            counted.push_back(CountedStruct{QualifiedName(r.Namespace, r.Name), place.File, place.Line, r.Fields.size()});
+    return MemberCount::EmitChecks(counted);
+}
+
+// The value-name table of an enum, and the check that the compiler makes of it for the type of each field that gets it.
+std::string FormatEnumTable(const EnumDecl& declared)
+{
+    std::string out = "GE_REFLECT_ENUM_TABLE_BEGIN(" + declared.Name + ")\n";
+    for (const EnumMember& member : declared.Members)
+    {
+        const std::string entry = "\"" + member.Name + "\", " + std::to_string(member.Value);
+        out += member.Label ? "    GE_REFLECT_ENUM_TABLE_LABELED_VALUE(" + entry + ", " + CppStringLiteral(*member.Label) + ")\n"
+                            : "    GE_REFLECT_ENUM_TABLE_VALUE(" + entry + ")\n";
+    }
+    out += "GE_REFLECT_ENUM_TABLE_END()\n";
+
+    // A header after the enum can define a macro with the name of an enumerator, as system headers do with ERROR.
+    for (const EnumMember& member : declared.Members)
+        out += "#undef " + member.Name + "\n";
+    out += "GE_REFLECT_ENUM_CHECK_BEGIN(" + declared.Name + ")\n";
+    for (const EnumMember& member : declared.Members)
+        out += "    GE_REFLECT_ENUM_CHECK_VALUE(" + member.Name + ")\n";
+    out += "GE_REFLECT_ENUM_CHECK_END()\n";
     return out;
 }
 
@@ -135,6 +140,82 @@ void AppendFlag(std::string& flags, const char* flag)
     if (!flags.empty())
         flags += " | ";
     flags += flag;
+}
+
+// A static_assert on `check`, a concept in ECS::Detail (GameSDK/System.h), with its template arguments. The #line before it
+// puts the error at `line` of `file`.
+std::string FormatSystemAssert(const std::string& file, int line, const std::string& check, const std::string& arguments,
+                               const std::string& message)
+{
+    return StaticAssertAt(file, line, "::GameEngine::ECS::Detail::" + check + "<" + arguments + ">", message);
+}
+
+// The checks that the engine can create the system number `index`, which no type of the module inherits. The struct makes each
+// compiler name the functions that an abstract type does not define; for an array, MSVC names none. It calls no constructor,
+// so a missing default constructor gives only the error of CanBeCreated.
+std::string FormatCreationChecks(const ReflectedSystem& system, const std::string& qualified, std::size_t index)
+{
+    const std::string because = "the engine cannot create the system '" + qualified + "', because it ";
+    const std::string isAbstract = because + "is abstract: it does not define a function that is declared with `= 0`. Fix: define the "
+                                             "function in the system with `override`. Make a base for the systems of another module a "
+                                             "template. A system that inherits this one only through a template argument is not "
+                                             "registered: inherit it directly.";
+    const std::string hasNoConstructor = because + "has no public default constructor. Fix: declare one as public, or give each "
+                                                   "parameter of its constructor a default value.";
+    return FormatSystemAssert(system.File, system.Line, "IsNotAbstract", qualified, isAbstract) + "#line " +
+           std::to_string(system.Line) + "\nnamespace { struct ge_system_object_" + std::to_string(index) + " { " + qualified +
+           " ge_object; }; }\n" +
+           FormatSystemAssert(system.File, system.Line, "CanBeCreated", qualified, hasNoConstructor);
+}
+
+// True when the registration asserts that the adapter can call the hook `name` of `system`: only for a hook that the scanner
+// found in the text of the system.
+bool AssertsHook(const ReflectedSystem& system, std::string_view name)
+{
+    return std::any_of(system.Hooks.begin(), system.Hooks.end(),
+                       [name](const DeclaredHook& declared) { return declared.Hook->Name == name; });
+}
+
+// The concept that the registration asserts for `check` in `system`.
+std::string_view ConceptFor(const SystemConstantCheck& check, const ReflectedSystem& system)
+{
+    return !check.ConceptBesideTheStepHook.empty() && AssertsHook(system, "OnFixedUpdate") ? check.ConceptBesideTheStepHook
+                                                                                          : check.Concept;
+}
+
+// The asserts for each system, for its ForEach, for each hook that the system or a base of it declares, and for each constant
+// that one of them names. A system that another type inherits can be a base only, so the engine need not be able to create it.
+std::string FormatSystemChecks(const std::vector<ReflectedSystem>& systems)
+{
+    std::string out;
+    for (std::size_t i = 0; i < systems.size(); ++i)
+    {
+        const ReflectedSystem& system = systems[i];
+        const std::string qualified = QualifiedName(system.Namespace, system.Name);
+        if (!system.IsABase)
+            out += FormatCreationChecks(system, qualified, i);
+        for (const ForEachCheck& check : system.ForEachChecks)
+            out += FormatSystemAssert(system.File, check.Line, check.Concept, check.Arguments, check.Message);
+        for (const DeclaredHook& declared : system.Hooks)
+        {
+            const std::string hook(declared.Hook->Name);
+            std::string message = "the engine cannot call the hook '" + hook + "' of the system '" + qualified + "'";
+            if (!declared.Base.empty())
+                message += ", which its base '" + declared.Base + "' declares";
+            message += ". Fix: declare it public as `" + std::string(declared.Hook->Declaration) + "`";
+            if (!declared.Base.empty())
+                message += " in the base or in the system, inherit the base as public";
+            out += FormatSystemAssert(system.File, declared.Line, hook + "Fits", qualified,
+                                      message + ", or give a function of your own another name.");
+        }
+        for (const NamedConstant& constant : system.Constants)
+        {
+            const std::string through = constant.Base.empty() ? "" : ", through its base '" + constant.Base + "',";
+            out += FormatSystemAssert(system.File, constant.Line, std::string(ConceptFor(*constant.Check, system)), qualified,
+                                      "the system '" + qualified + "'" + through + " " + std::string(constant.Check->Mistake));
+        }
+    }
+    return out;
 }
 
 // Drop trailing whitespace and end with exactly one newline.
@@ -199,25 +280,14 @@ std::string EmitGeneratedCpp(const std::vector<ReflectedStruct>& reflected, cons
     FlatMap<std::string, const EnumDecl*> usedEnums;
     for (const ReflectedStruct& r : reflected)
         for (const ReflectedField& f : r.Fields)
-            if (const EnumDecl* ed = enums.Match(f.Type))
+            if (const EnumDecl* ed = enums.Of(f))
                 usedEnums.InsertOrAssign(ed->Name, ed);
 
     if (!usedEnums.Empty())
     {
         out += "// --- enum value-name tables (constexpr; bound to fields below) ---\n";
         for (const auto& [name, ed] : usedEnums)
-        {
-            out += "GE_REFLECT_ENUM_TABLE_BEGIN(" + ed->Name + ")\n";
-            for (const EnumMember& member : ed->Members)
-            {
-                if (member.Label)
-                    out += "    GE_REFLECT_ENUM_TABLE_LABELED_VALUE(\"" + member.Name + "\", " + std::to_string(member.Value) +
-                           ", " + CppStringLiteral(*member.Label) + ")\n";
-                else
-                    out += "    GE_REFLECT_ENUM_TABLE_VALUE(\"" + member.Name + "\", " + std::to_string(member.Value) + ")\n";
-            }
-            out += "GE_REFLECT_ENUM_TABLE_END()\n";
-        }
+            out += FormatEnumTable(*ed);
         out += "\n";
     }
 
@@ -233,6 +303,8 @@ std::string EmitGeneratedCpp(const std::vector<ReflectedStruct>& reflected, cons
         }
     }
 
+    // Last, because each check has a #line.
+    out += FormatMemberChecks(reflected);
     return TrimEndWithNewline(std::move(out));
 }
 
@@ -245,10 +317,10 @@ std::string EmitSystemRegistrationCpp(const std::vector<ReflectedSystem>& system
 
     std::string out;
     out += "// AUTO-GENERATED by ComponentScanner --detect-system-base -- do not edit by hand.\n";
-    out += "// One RegisterUserSystem(new UserSystemAdapter<T>) per ECS::SystemBase-derived user\n";
-    out += "// system; the adapter forwards the system's optional OnStart/OnUpdate/OnDestroy.\n";
+    out += "// One RegisterSystem<T> per ECS::SystemBase-derived user system. It leaves out a base that the engine\n";
+    out += "// cannot create. Each started world has its own object of each system.\n";
     out += "\n";
-    out += "#include \"GameSDK/System.h\"  // UserSystemAdapter + RegisterUserSystem + the typed Query API\n";
+    out += "#include \"GameSDK/System.h\"  // RegisterSystem + the typed Query API\n";
     out += "\n";
 
     for (const std::string& inc : includes)
@@ -272,11 +344,14 @@ std::string EmitSystemRegistrationCpp(const std::vector<ReflectedSystem>& system
         {
             const std::string q = QualifiedName(s->Namespace, s->Name);
             out += "[[maybe_unused]] const bool ge_user_system_" + std::to_string(n++) + " =\n";
-            out += "    ::GameEngine::NativeScripting::RegisterUserSystem(\n";
-            out += "        new ::GameEngine::ECS::UserSystemAdapter<" + q + ">(\"" + q + "\"));\n";
+            out += "    ::GameEngine::ECS::Detail::RegisterSystem<" + q + ">(\"" + q + "\");\n";
         }
     }
     out += "} // namespace\n";
+
+    if (const std::string checks = FormatSystemChecks(systems); !checks.empty())
+        out += "\n// The engine must be able to create each system, and to use every hook and every constant that it declares.\n" +
+               checks;
 
     return TrimEndWithNewline(std::move(out));
 }

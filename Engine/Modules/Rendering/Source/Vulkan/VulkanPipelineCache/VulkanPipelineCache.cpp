@@ -8,6 +8,7 @@
 #include "Types/Fnv1a.h"
 #include "Types/PathUtils.h"
 #include <chrono>
+#include <format>
 #include <fstream>
 
 #ifdef _WIN32
@@ -46,11 +47,14 @@ bool VulkanPipelineCache::Initialize()
     }
 
     // A cache folder that cannot be created keeps the cache in memory: the device still starts.
-    if (m_Config.PersistToDisk && !CreateCacheDirectory())
+    std::error_code folderError;
+    if (m_Config.PersistToDisk)
+        std::filesystem::create_directories(m_Config.CacheDirectory, folderError);
+    if (folderError)
     {
-        Logger::Log::Warning("PipelineCache: cannot create the cache folder {}; the pipeline cache stays in memory "
-                             "for this session. Make the folder writable.",
-                             PathToUtf8(m_Config.CacheDirectory));
+        Logger::Log::Warning("PipelineCache: cannot create the cache folder {} ({}); the pipeline cache stays in "
+                             "memory for this session. Make the folder writable.",
+                             PathToUtf8(LoggedCacheFolder()), folderError.message());
         m_Config.PersistToDisk = false;
     }
 
@@ -69,14 +73,17 @@ bool VulkanPipelineCache::Initialize()
     // Seed from the persisted cache when a valid file exists. LoadCacheData makes the one read
     // of the file; a second read here could race a concurrent save of another engine process.
     // An in-memory cache starts empty: no file is read.
-    std::optional<LoadedCache> loaded;
+    CacheRead read;
     if (m_Config.PersistToDisk)
-        loaded = LoadCacheData();
-    if (loaded)
     {
-        createInfo.initialDataSize = loaded->Payload.size();
-        createInfo.pInitialData = loaded->Payload.data();
-        m_PersistedPayload = loaded->Identity;
+        read = LoadCacheData();
+        LogCacheRead(read);
+    }
+    if (read.Cache)
+    {
+        createInfo.initialDataSize = read.Cache->Payload.size();
+        createInfo.pInitialData = read.Cache->Payload.data();
+        m_PersistedPayload = read.Cache->Identity;
     }
 
     VkResult result = vkCreatePipelineCache(m_Device, &createInfo, nullptr, &m_PipelineCache);
@@ -98,9 +105,13 @@ void VulkanPipelineCache::Shutdown(bool saveToDisk)
         return;
     }
 
-    // Save cache before shutdown (skipped during device rebuild — see header — and
-    // for an in-memory cache, which owns no file).
-    if (saveToDisk && m_Config.PersistToDisk)
+    const Statistics statistics = GetStatistics();
+    Logger::Log::Info("PipelineCache: {} pipelines created since the cache started, {} of them served by the cache "
+                      "(the driver reports a hit for graphics pipelines on Vulkan 1.3 or later)",
+                      statistics.TotalPipelines, statistics.CacheHits);
+
+    // Save cache before shutdown (skipped during device rebuild — see header).
+    if (saveToDisk)
         SaveCache();
 
     // Destroy Vulkan pipeline cache
@@ -113,27 +124,74 @@ void VulkanPipelineCache::Shutdown(bool saveToDisk)
     m_Initialized = false;
 }
 
+VulkanPipelineCache::DriverData
+VulkanPipelineCache::ReadDriverData(FunctionRef<VkResult(size_t* size, void* data)> getData, uint64_t maxBytes)
+{
+    DriverData data;
+    for (int read = 0; read < kMaxDataReads; ++read)
+    {
+        size_t size = 0;
+        data.Result = getData(&size, nullptr);
+        data.Size = size;
+        if (data.Result != VK_SUCCESS || size == 0 || size > maxBytes)
+        {
+            data.Bytes.clear();
+            return data;
+        }
+        data.Bytes.resize(size);
+        data.Result = getData(&size, data.Bytes.data());
+        if (data.Result == VK_SUCCESS)
+        {
+            data.Bytes.resize(size);
+            data.Size = size;
+            return data;
+        }
+        if (data.Result != VK_INCOMPLETE)
+            break;
+    }
+    data.Bytes.clear();
+    return data;
+}
+
 bool VulkanPipelineCache::SaveCache()
 {
-    if (m_PipelineCache == VK_NULL_HANDLE)
+    if (m_PipelineCache == VK_NULL_HANDLE || !m_Config.PersistToDisk)
     {
         return false;
     }
 
-    // Get cache data size
-    size_t cacheSize = 0;
-    VkResult result = vkGetPipelineCacheData(m_Device, m_PipelineCache, &cacheSize, nullptr);
-    if (result != VK_SUCCESS || cacheSize == 0)
+    const DriverData driverData = ReadDriverData(
+        [this](size_t* size, void* data) { return vkGetPipelineCacheData(m_Device, m_PipelineCache, size, data); },
+        m_Config.MaxCacheSize);
+    const std::vector<uint8_t>& cacheData = driverData.Bytes;
+    const uint64_t cacheSize = driverData.Size;
+    if (driverData.Result == VK_INCOMPLETE)
+    {
+        Logger::Log::Info("PipelineCache: new pipelines came during each of {} reads of the driver's data; {} stays as "
+                          "it is until the next save",
+                          kMaxDataReads, DescribeCacheFile());
+        return false;
+    }
+    if (driverData.Result != VK_SUCCESS)
+    {
+        Logger::Log::Warning("PipelineCache: vkGetPipelineCacheData failed: {}", static_cast<int>(driverData.Result));
+        return false;
+    }
+    if (cacheSize == 0)
     {
         return false;
     }
 
-    // Get cache data
-    std::vector<uint8_t> cacheData(cacheSize);
-    result = vkGetPipelineCacheData(m_Device, m_PipelineCache, &cacheSize, cacheData.data());
-    if (result != VK_SUCCESS)
+    // The load refuses a payload above the limit. The data holds every pipeline of the seed, so a
+    // file kept from before would only grow again: the next start begins with an empty cache.
+    if (!FitsTheLimit(cacheSize))
     {
-        Logger::Log::Warning("PipelineCache: vkGetPipelineCacheData failed: {}", static_cast<int>(result));
+        std::error_code ec;
+        std::filesystem::remove(GetCacheFilePath(), ec);
+        m_PersistedPayload.reset();
+        Logger::Log::Warning("PipelineCache: {} bytes pass the limit of {} bytes; {} is removed, so the next start "
+                             "builds its pipelines again and saves only the pipelines that it uses",
+                             cacheSize, m_Config.MaxCacheSize, DescribeCacheFile());
         return false;
     }
 
@@ -142,6 +200,7 @@ bool VulkanPipelineCache::SaveCache()
     {
         Logger::Log::Info("PipelineCache: {} bytes unchanged since the last read or write; the file is not rewritten",
                           cacheSize);
+        std::lock_guard<std::mutex> lock(m_StatisticsMutex);
         m_Statistics.CacheSize = cacheSize;
         return true;
     }
@@ -151,7 +210,7 @@ bool VulkanPipelineCache::SaveCache()
     header.PayloadSize = current.Size;
     header.PayloadHash = current.Hash;
 
-    // Processes that share this folder save here at device teardown while others read at device start.
+    // Processes that share this folder save here while others read at device start.
     // Write a per-process temporary file and rename it over the destination, so a reader never sees a
     // partial file.
     auto cachePath = GetCacheFilePath();
@@ -159,7 +218,8 @@ bool VulkanPipelineCache::SaveCache()
         std::error_code ec;
         std::filesystem::create_directories(cachePath.parent_path(), ec);
         if (ec)
-            Logger::Log::Warning("PipelineCache: create_directories failed: {} path={}", ec.message(), PathToUtf8(cachePath.parent_path()));
+            Logger::Log::Warning("PipelineCache: cannot create the cache folder {} ({})",
+                                 PathToUtf8(LoggedCacheFolder()), ec.message());
     }
     std::filesystem::path tempPath = cachePath;
     tempPath += "." + std::to_string(
@@ -170,13 +230,13 @@ bool VulkanPipelineCache::SaveCache()
 #endif
         ) + ".tmp";
 
-    Logger::Log::Info("PipelineCache: Saving {} bytes to {}", cacheData.size(), PathToUtf8(cachePath));
+    Logger::Log::Info("PipelineCache: Saving {} bytes to {}", cacheData.size(), DescribeCacheFile());
     {
         std::ofstream file(tempPath, std::ios::binary | std::ios::trunc);
         if (!file.is_open())
         {
-            Logger::Log::Warning("PipelineCache: failed to open temp cache file for writing: {}",
-                                 PathToUtf8(tempPath));
+            Logger::Log::Warning("PipelineCache: cannot open a temporary file beside {} for writing",
+                                 DescribeCacheFile());
             return false;
         }
         file.write(reinterpret_cast<const char*>(&header), sizeof(header));
@@ -186,7 +246,7 @@ bool VulkanPipelineCache::SaveCache()
             file.close();
             std::error_code ec;
             std::filesystem::remove(tempPath, ec);
-            Logger::Log::Warning("PipelineCache: failed writing temp cache file: {}", PathToUtf8(tempPath));
+            Logger::Log::Warning("PipelineCache: cannot write the temporary file beside {}", DescribeCacheFile());
             return false;
         }
     }
@@ -197,53 +257,51 @@ bool VulkanPipelineCache::SaveCache()
     {
         std::error_code ec;
         std::filesystem::remove(tempPath, ec);
-        Logger::Log::Warning("PipelineCache: atomic publish failed: {} ({} -> {})",
-                             renameEc.message(), PathToUtf8(tempPath), PathToUtf8(cachePath));
+        Logger::Log::Warning("PipelineCache: cannot replace {} with the temporary file ({})", DescribeCacheFile(),
+                             renameEc.message());
         return false;
     }
 
     m_PersistedPayload = current;
+    std::lock_guard<std::mutex> lock(m_StatisticsMutex);
     m_Statistics.CacheSize = cacheSize;
     return true;
 }
 
 bool VulkanPipelineCache::LoadCache()
 {
-    return LoadCacheData().has_value();
+    return LoadCacheData().Cache.has_value();
 }
 
-std::optional<VulkanPipelineCache::LoadedCache> VulkanPipelineCache::LoadCacheData()
+VulkanPipelineCache::CacheRead VulkanPipelineCache::LoadCacheData()
 {
-    // A concurrent writer (another engine process saving on its device
-    // teardown) or a torn file must degrade to a cold cache — never throw
-    // and never hand unvalidated sizes to an allocation. try/catch is the
+    // A concurrent writer (another engine process that saves) or a torn
+    // file must degrade to a cold cache — never throw and never hand
+    // unvalidated sizes to an allocation. try/catch is the
     // final backstop (e.g. bad_alloc); every expected inconsistency is
     // handled explicitly below.
     try
     {
-        auto cachePath = GetCacheFilePath();
-        std::ifstream file(cachePath, std::ios::binary);
+        std::ifstream file(GetCacheFilePath(), std::ios::binary);
         if (!file.is_open())
         {
-            return std::nullopt;
+            return {};
         }
 
         CacheHeader header;
         file.read(reinterpret_cast<char*>(&header), sizeof(header));
         if (file.gcount() != sizeof(header))
         {
-            return std::nullopt;
+            return {.Refusal = "the file is shorter than its header"};
         }
 
         if (header.Magic != kCacheMagic || header.Version != m_Config.CacheVersion)
         {
-            return std::nullopt;
+            return {.Refusal = "another file layout version"};
         }
-        if (header.PayloadSize == 0 || header.PayloadSize > m_Config.MaxCacheSize)
+        if (header.PayloadSize == 0 || !FitsTheLimit(header.PayloadSize))
         {
-            Logger::Log::Warning("PipelineCache: implausible payload size {} in {}; ignoring cache",
-                                 header.PayloadSize, PathToUtf8(cachePath));
-            return std::nullopt;
+            return {.Refusal = "the payload size is zero or above the limit"};
         }
 
         // The payload size comes from the file end and must match the header. tellg reports -1
@@ -252,12 +310,12 @@ std::optional<VulkanPipelineCache::LoadedCache> VulkanPipelineCache::LoadCacheDa
         const std::streamoff endPos = file.tellg();
         if (endPos < static_cast<std::streamoff>(sizeof(header)))
         {
-            return std::nullopt;
+            return {.Refusal = "the file end cannot be read"};
         }
         const uint64_t payloadSize = static_cast<uint64_t>(endPos) - sizeof(header);
         if (payloadSize != header.PayloadSize)
         {
-            return std::nullopt;
+            return {.Refusal = "the file size differs from the size in its header"};
         }
 
         file.seekg(sizeof(header));
@@ -266,7 +324,7 @@ std::optional<VulkanPipelineCache::LoadedCache> VulkanPipelineCache::LoadCacheDa
         file.read(reinterpret_cast<char*>(loaded.Payload.data()), static_cast<std::streamsize>(payloadSize));
         if (file.gcount() != static_cast<std::streamsize>(payloadSize))
         {
-            return std::nullopt;
+            return {.Refusal = "the payload cannot be read"};
         }
         file.close();
 
@@ -274,17 +332,64 @@ std::optional<VulkanPipelineCache::LoadedCache> VulkanPipelineCache::LoadCacheDa
         if (m_Config.EnableValidation &&
             Hashing::Fnv1a64(loaded.Payload.data(), loaded.Payload.size()) != header.PayloadHash)
         {
-            Logger::Log::Warning("PipelineCache: checksum mismatch in {}; ignoring cache", PathToUtf8(cachePath));
-            return std::nullopt;
+            return {.Refusal = "the checksum differs"};
         }
+        // A driver may drop the data of another device or driver version without an error.
+        if (const std::string_view refusal = DriverHeaderRefusal(loaded.Payload); !refusal.empty())
+            return {.Refusal = std::string(refusal)};
 
-        return loaded;
+        return {.Cache = std::move(loaded)};
     }
     catch (const std::exception& e)
     {
-        Logger::Log::Warning("PipelineCache: load failed ({}); starting cold", e.what());
-        return std::nullopt;
+        return {.Refusal = std::format("the read failed: {}", e.what())};
     }
+}
+
+std::string_view VulkanPipelineCache::DriverHeaderRefusal(const std::vector<uint8_t>& payload) const
+{
+    if (!m_Config.DeviceProperties)
+        return {};
+    VkPipelineCacheHeaderVersionOne header{};
+    if (payload.size() < sizeof(header))
+        return "the driver header is cut short";
+    std::memcpy(&header, payload.data(), sizeof(header));
+    if (header.headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE || header.headerSize < sizeof(header))
+        return "the driver header is not of version one";
+    const VkPhysicalDeviceProperties& device = *m_Config.DeviceProperties;
+    if (header.vendorID != device.vendorID)
+        return "another GPU vendor wrote it: the vendor ID differs";
+    if (header.deviceID != device.deviceID)
+        return "another GPU wrote it: the device ID differs";
+    if (std::memcmp(header.pipelineCacheUUID, device.pipelineCacheUUID, VK_UUID_SIZE) != 0)
+        return "another driver version wrote it: the pipeline cache UUID differs";
+    return {};
+}
+
+std::filesystem::path VulkanPipelineCache::LoggedCacheFolder() const
+{
+    // The folder above the cache folder names the game or the editor; the folders above it are the user's.
+    std::filesystem::path directory = m_Config.CacheDirectory;
+    if (!directory.has_filename())
+        directory = directory.parent_path();
+    return directory.parent_path().filename() / directory.filename();
+}
+
+std::string VulkanPipelineCache::DescribeCacheFile() const
+{
+    return PathToUtf8(LoggedCacheFolder() / m_Config.CacheFileName);
+}
+
+void VulkanPipelineCache::LogCacheRead(const CacheRead& read) const
+{
+    if (read.Cache)
+        Logger::Log::Info("PipelineCache: {} holds {} bytes; the cache starts from them", DescribeCacheFile(),
+                          read.Cache->Payload.size());
+    else if (!read.Refusal.empty())
+        Logger::Log::Info("PipelineCache: {} is not used ({}); the cache starts empty", DescribeCacheFile(),
+                          read.Refusal);
+    else
+        Logger::Log::Info("PipelineCache: no file {}; the cache starts empty", DescribeCacheFile());
 }
 
 void VulkanPipelineCache::ClearCache()
@@ -296,7 +401,7 @@ void VulkanPipelineCache::ClearCache()
     }
     m_PersistedPayload.reset();
 
-    // Reset statistics
+    std::lock_guard<std::mutex> lock(m_StatisticsMutex);
     m_Statistics = {};
 }
 
@@ -322,20 +427,6 @@ void VulkanPipelineCache::RecordPipelineCreation(double creationTimeMs, bool was
 std::filesystem::path VulkanPipelineCache::GetCacheFilePath() const
 {
     return m_Config.CacheDirectory / m_Config.CacheFileName;
-}
-
-bool VulkanPipelineCache::CreateCacheDirectory()
-{
-    try
-    {
-        std::filesystem::create_directories(m_Config.CacheDirectory);
-        return true;
-    }
-    catch (const std::exception& e)
-    {
-        Logger::Log::Warning("PipelineCache: failed to create directory: {}", e.what());
-        return false;
-    }
 }
 
 // Pipeline Creation Timer Implementation

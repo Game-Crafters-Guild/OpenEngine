@@ -4,6 +4,7 @@
 #include "JsonFields.h"
 
 #include "Types/PathUtils.h"
+#include "Types/StringUtils.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -80,14 +81,6 @@ std::vector<std::filesystem::path> SubfoldersNewestFirst(const std::filesystem::
     return subfolders;
 }
 
-// The first non-empty line of `text`, without its line ending.
-std::string_view FirstLine(std::string_view text)
-{
-    while (!text.empty() && (text.front() == '\n' || text.front() == '\r'))
-        text.remove_prefix(1);
-    const std::size_t end = text.find_first_of("\r\n");
-    return end == std::string_view::npos ? text : text.substr(0, end);
-}
 } // namespace
 
 std::vector<std::string> CodexSessionProvider::TurnArguments(const AgentTurnRequest& request) const
@@ -209,10 +202,20 @@ SetupStep CodexSessionProvider::CheckLogin(const CancelToken& cancel, SetupSurfa
         step.PicksProgram = true;
         return step;
     }
+    // Only the program's own "Not logged in" answer is a missing login; any other failed status is not.
     if (output.ExitCode != 0)
     {
-        step.Found = "Not logged in.";
-        step.Fix = TerminalFix("codex login", surface);
+        constexpr std::string_view kNotLoggedInAnswer = "Not logged in";
+        if (output.Stderr.find(kNotLoggedInAnswer) != std::string::npos ||
+            output.Stdout.find(kNotLoggedInAnswer) != std::string::npos)
+        {
+            step.Found = std::string(kNotLoggedInFinding);
+            step.Fix = TerminalFix("codex login", surface);
+            return step;
+        }
+        step.Found =
+            "\"codex login status\" printed no login status (exit code " + std::to_string(output.ExitCode) + ").";
+        step.Fix = "Run \"codex login status\" in a terminal to see the error.";
         return step;
     }
 

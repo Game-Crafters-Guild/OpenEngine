@@ -274,6 +274,14 @@ TEST(PathUtilsTests, ANameWithNoExtensionHasAnEmptyLowerCaseExtension)
     EXPECT_EQ(LowerCaseExtension(""), "");
 }
 
+TEST(PathUtilsTests, TheLowerCaseFileNameIsUtf8WithOnlyItsAsciiLettersFolded)
+{
+    EXPECT_EQ(LowerCaseFileName("Shaders/Tint.GLSL"), "tint.glsl");
+    // Greek capital omega and Hebrew alef: no code page holds both.
+    EXPECT_EQ(LowerCaseFileName(PathFromUtf8("Shaders/\xCE\xA9\xD7\x90_Tint.GLSL")), "\xCE\xA9\xD7\x90_tint.glsl");
+    EXPECT_EQ(LowerCaseFileName("Shaders/"), "") << "a path that ends in a separator has no file name";
+}
+
 TEST(PathUtilsTests, ARelativePathInsideTheRootIsContained)
 {
     EXPECT_TRUE(IsContainedRelativePath("a.bin"));
@@ -404,3 +412,23 @@ TEST(PathUtilsTests, FoldPathCaseForCompareKeepsUnpairedUtf16UnitsDistinct)
     EXPECT_TRUE(RelativePathUnderRoot(FoldPathCaseForCompare(replacement / L"a.txt"), foldedFirst).empty());
 }
 #endif
+
+// An authored path that names a drive, a server or nothing, or that walks out of its root, is refused. The root is the
+// source root when it holds the folder, else the folder.
+TEST(PathUtilsTests, AnAuthoredPathIsRefusedOutsideItsRoot)
+{
+    const fs::path root("/project/Assets");
+    const fs::path folder = root / "UI" / "Menus";
+    const fs::path sheet = folder / "a.css";
+    for (const char* authored : {"C:x", "C:/x", "c:/x", "//server/x", "", "../../x"})
+    {
+        SCOPED_TRACE(authored);
+        const AuthoredPathJoin join = JoinAuthoredPath(sheet, authored, folder, {});
+        EXPECT_TRUE(join.File.empty()) << join.File;
+        EXPECT_FALSE(join.Refusal.empty());
+    }
+    EXPECT_EQ(JoinAuthoredPath(sheet, "../../x", folder, root).File, (root / "x").lexically_normal());
+    EXPECT_TRUE(JoinAuthoredPath(sheet, "../../../x", folder, root).File.empty());
+    EXPECT_EQ(JoinAuthoredPath(sheet, "/x", folder, root).File, (root / "x").lexically_normal());
+    EXPECT_EQ(JoinAuthoredPath(sheet, "/x", folder, fs::path("/elsewhere")).File, (folder / "x").lexically_normal());
+}

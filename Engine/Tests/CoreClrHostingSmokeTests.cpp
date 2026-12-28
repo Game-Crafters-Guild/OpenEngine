@@ -46,7 +46,7 @@ TEST(CoreClrHostingSmoke, InitializeAndSanityPing)
         ASSERT_TRUE(host.Initialize(runtimeConfig));
 
         void* fnPtr = host.GetManagedFunction(
-            String(coreBridgeDll.string().c_str()),
+            coreBridgeDll,
             String("GameEngine.CoreBridge.CoreBridge, GameEngine.CoreBridge"),
             String("SanityPing"));
 

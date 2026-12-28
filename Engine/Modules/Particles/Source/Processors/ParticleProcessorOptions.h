@@ -17,6 +17,15 @@ inline constexpr std::array<ParticleEnumOption, 3> kParticleSpaceOptions = {{
     {"local", "Emitter Local", static_cast<uint32>(ParticleSpace::Local), "particle-choice-move"},
 }};
 
+inline constexpr std::array<ParticleEnumOption, 6> kParticleAnchorOptions = {{
+    {"emitter", "Emitter", static_cast<uint32>(ParticleAnchor::Emitter), "particle-choice-emission"},
+    {"world", "World", static_cast<uint32>(ParticleAnchor::World), "particle-choice-move"},
+    {"target1", "Target 1", static_cast<uint32>(ParticleAnchor::Target1), "particle-choice-attract"},
+    {"target2", "Target 2", static_cast<uint32>(ParticleAnchor::Target2), "particle-choice-attract"},
+    {"target3", "Target 3", static_cast<uint32>(ParticleAnchor::Target3), "particle-choice-attract"},
+    {"target4", "Target 4", static_cast<uint32>(ParticleAnchor::Target4), "particle-choice-attract"},
+}};
+
 inline constexpr std::array<ParticleEnumOption, 3> kParticleOperationOptions = {{
     {"set", "Set", static_cast<uint32>(ParticleOperation::Set)},
     {"add", "Add", static_cast<uint32>(ParticleOperation::Add)},

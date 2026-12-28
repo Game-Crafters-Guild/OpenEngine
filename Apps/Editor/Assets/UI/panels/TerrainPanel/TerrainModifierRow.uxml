@@ -1,7 +1,10 @@
 <UIElement class="terrain-modifier-row">
   <EnableDot id="TerrainModifierRowSwitch" class="terrain-modifier-row-switch" />
   <UIElement id="TerrainModifierRowContent" class="terrain-modifier-row-content">
-    <Label id="TerrainModifierRowName" class="terrain-modifier-row-name" />
+    <UIElement class="terrain-modifier-row-name-cell">
+      <Label id="TerrainModifierRowName" class="terrain-modifier-row-name" />
+      <UIElement id="TerrainModifierRowWallMark" class="terrain-modifier-row-wall-mark hidden" />
+    </UIElement>
     <UIElement class="terrain-modifier-row-shape-column">
       <UIElement id="TerrainModifierRowShapeIcon" class="terrain-modifier-row-shape-icon" />
       <Label id="TerrainModifierRowShape" class="terrain-modifier-row-shape" />

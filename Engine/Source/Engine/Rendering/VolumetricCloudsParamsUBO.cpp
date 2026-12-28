@@ -44,6 +44,8 @@ void FillVolumetricCloudsParamsUBO(const PostProcessSettings& settings,
     out.baseSpeed = settings.CloudsBaseSpeed;
     out.detailSpeed = settings.CloudsDetailSpeed;
     out.historyWeight = settings.CloudsHistoryWeight;
+    out.multipleScattering = settings.CloudsMultipleScattering;
+    out.skyLighting = settings.CloudsSkyLighting;
 }
 
 void FillVolumetricCloudsNoiseOrigin(const Mathematics::Vector3Int& renderOriginSector,

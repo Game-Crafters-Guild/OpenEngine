@@ -3,6 +3,8 @@
 #include "Types/Types.h"
 #include "Rendering/RenderLayerMask.h"
 #include "Components/Rendering/Look.h"
+#include "Components/Transform.h"
+#include "ECS/RequiredComponents.h"
 
 namespace GameEngine {
 namespace Components {
@@ -80,3 +82,11 @@ struct PostProcessVolume {
 
 } // namespace Components
 } // namespace GameEngine
+
+// Every volume entity holds a Transform, so render extraction reads every volume. A global volume
+// ignores it. A volume added to an entity with no Transform gets the identity Transform.
+template <>
+struct GameEngine::ECS::Detail::RequiredComponents<GameEngine::Components::PostProcessVolume>
+{
+    using type = TypeList<GameEngine::Components::Transform>;
+};

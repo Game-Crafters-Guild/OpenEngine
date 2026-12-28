@@ -10,7 +10,7 @@ namespace GameEngine::Editor
 static bool IsCopyMods(int mods)
 {
     // Primary shortcut: Ctrl on Windows/Linux, Cmd on macOS.
-    return Input::IsPrimaryShortcutModifier(mods);
+    return Input::IsPrimaryModifierHeld(mods);
 }
 
 static void RenderAssetPathsGhost(const UI::Interaction::DragPayload& payload,

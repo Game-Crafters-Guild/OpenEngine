@@ -3,8 +3,7 @@
 // render_origin_decode_probe.comp — which reads sectorPacked at the shipped
 // struct offset and runs the shipped ge_UnpackInstanceSector — and asserts the
 // device-decoded ivec3 matches both the C++ PackSector input and the C++
-// UnpackSector mirror. This closes the review's "zero device coverage for the
-// GLSL decode" gap: a transposed mask / wrong shift / sign-extension slip / or a
+// UnpackSector mirror. A transposed mask / wrong shift / sign-extension slip / or a
 // std430 offset drift of sectorPacked fails on real hardware here.
 
 #include <gtest/gtest.h>
@@ -17,7 +16,7 @@
 #include "Rendering/Core/Pipeline/PipelineTypes.h"
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
 
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 #include <array>
 #include <cstring>
@@ -40,7 +39,7 @@ class RenderOriginDecodeComputeTest : public ::testing::Test
   protected:
     void SetUp() override
     {
-        m_Device = CreateVulkanDeviceFast();
+        m_Device = MakeHeadlessDevice();
         if (!m_Device)
             GTEST_SKIP() << "No Vulkan device available";
 

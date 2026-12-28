@@ -5,6 +5,7 @@
 
 #include "Components/Rendering/ReflectionProbe.h"
 #include "Components/Transform.h"
+#include "Core/CpuProfiler.h"
 #include "Core/Engine.h"
 #include "ECS/Components.h"
 #include "ECS/ECS.h"
@@ -107,6 +108,7 @@ void ReflectionProbeGizmo::SetHovered(GameEngine::ECS::EntityHandle entity)
 
 void ReflectionProbeGizmo::Render(GizmoRenderContext& context)
 {
+    GE_CPU_PROFILE_SCOPE("Gizmo.ReflectionProbes");
     GameEngine::ECS::World* world = context.GetWorld();
     if (!world)
         return;
@@ -137,11 +139,14 @@ void ReflectionProbeGizmo::Render(GizmoRenderContext& context)
                       return;
 
                   const GizmoPoint pos = context.ToDrawFrame(xf.GetPosition());
+                  const float iconRadius = ComputeGizmoIconWorldRadius(pos - camPos, orthoHeight);
+                  // A probe that is neither selected nor hovered draws its icon only.
+                  if (!emphasize && !context.IsInView(pos, iconRadius))
+                      return;
                   Vector3 right;
                   Vector3 up;
                   BuildBillboardBasis(camPos - pos, right, up);
 
-                  const float iconRadius = ComputeGizmoIconWorldRadius(pos - camPos, orthoHeight);
                   const Color iconColor(emphasize ? 0.65f : 0.36f,
                                         emphasize ? 0.90f : 0.76f,
                                         1.0f,

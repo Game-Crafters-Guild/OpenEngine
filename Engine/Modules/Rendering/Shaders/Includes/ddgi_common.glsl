@@ -81,18 +81,64 @@ float GE_DDGIGlossyLobeWeight(float cosDir)
     return d32 * d32;  // power 64
 }
 
+const int GE_DDGI_RAYS_PER_PROBE_DEFAULT = 64;
+const int GE_DDGI_RAYS_MIN = 32;
+const int GE_DDGI_RAYS_MAX = 256;
+
+const float GE_DDGI_T_MAX = 1.0e30;
+const float GE_DDGI_RAY_EPS = 1.0e-3;
+
+// Mirrors Rendering::kInstanceFlagDoubleSided (GPUInstanceDepthClass.h).
+// Shared by the hardware classify and trace kernels so both agree on whether a
+// surface's back face is an authored second side or the inside of a solid.
+const uint GE_DDGI_INSTANCE_FLAG_DOUBLE_SIDED = 1u << 12u;
+
+// Ray-buffer distance encoding (DDGIRayBuffer[i].w):
+//   w >= 0.0   front-face or double-sided hit at distance w (radiance in rgb)
+//   w == -1.0  sky miss (sky irradiance already resolved into rgb)
+//   w <= -2.0  single-sided back-face hit at distance (-w - 2.0), rgb = (0,0,0)
+// The -2.0 offset keeps every valid back-face hit (<= -2.001) disjoint from the
+// -1.0 sky-miss sentinel, so depth moments keep the real occluder distance,
+// diffuse irradiance excludes the ray from its cosine weight sum, and
+// reflection lobes assign zero coverage.
+const float GE_DDGI_RAY_MISS = -1.0;
+const float GE_DDGI_RAY_BACKFACE_OFFSET = 2.0;
+
+float GE_DDGIEncodeBackfaceDistance(float hitT)
+{
+    return -(max(hitT, GE_DDGI_RAY_EPS) + GE_DDGI_RAY_BACKFACE_OFFSET);
+}
+
+bool GE_DDGIRayIsBackface(float rayDistance)
+{
+    return rayDistance <= -GE_DDGI_RAY_BACKFACE_OFFSET;
+}
+
+bool GE_DDGIRayIsMiss(float rayDistance)
+{
+    return rayDistance < 0.0 && !GE_DDGIRayIsBackface(rayDistance);
+}
+
+float GE_DDGIRayHitDistance(float rayDistance)
+{
+    return GE_DDGIRayIsBackface(rayDistance)
+               ? max(-rayDistance - GE_DDGI_RAY_BACKFACE_OFFSET, GE_DDGI_RAY_EPS)
+               : rayDistance;
+}
+
 // Directional COVERAGE of a traced ray: does this ray carry radiance the
 // reflection lobes are entitled to claim authority over?
 //
 // Reflection is composited over the prefiltered environment cube rather than
 // blended with it (Includes/ibl.glsl), so a lobe must report not just what it
 // saw but how much of its solid angle it actually saw ANYTHING for. A local
-// hit is real reflected radiance and always counts. A true miss (hitT -1)
-// already carries this engine's sky term (the trace kernels resolve it at
-// miss, ddgi_trace_hw.comp/ddgi_trace_sw.comp), but that term is a coarse
-// probe-side approximation of the very cube the consumer would otherwise
-// sample directly -- so by default a miss claims NO coverage and the real
-// prefiltered cube shows through instead. This mirrors the upstream
+// front-face hit is real reflected radiance and always counts. A single-sided
+// back-face hit (w <= -2) carries zero radiance and claims no coverage. A true
+// miss (hitT -1) already carries this engine's sky term (the trace kernels
+// resolve it at miss, ddgi_trace_hw.comp/ddgi_trace_sw.comp), but that term is
+// a coarse probe-side approximation of the very cube the consumer would
+// otherwise sample directly -- so by default a miss claims NO coverage and the
+// real prefiltered cube shows through instead. This mirrors the upstream
 // library's `reflectionSkyFallback`, which is likewise default-off.
 //
 // Rays that claim no coverage still count toward the lobe's DENOMINATOR (see
@@ -105,15 +151,10 @@ float GE_DDGIRayCoverage(float hitT)
 {
     if (hitT >= 0.0)
         return 1.0;
+    if (GE_DDGIRayIsBackface(hitT))
+        return 0.0;
     return GE_DDGI_REFLECTION_SKY_FALLBACK;
 }
-
-const int GE_DDGI_RAYS_PER_PROBE_DEFAULT = 64;
-const int GE_DDGI_RAYS_MIN = 32;
-const int GE_DDGI_RAYS_MAX = 256;
-
-const float GE_DDGI_T_MAX = 1.0e30;
-const float GE_DDGI_RAY_EPS = 1.0e-3;
 
 // Sample-side normal bias: push the irradiance-lookup sample point off the
 // shaded surface by this fraction of the grid's minimum cell size, so a
@@ -173,15 +214,32 @@ const float GE_DDGI_TRACE_SURFACE_BIAS_CELL = 0.005;
 // gain of 1 stops being merely bright and becomes divergent.
 const float GE_DDGI_MAX_BOUNCE_ALBEDO = 0.9;
 
+// The recursive one-bounce-behind term: this tick's hit re-emits last tick's
+// blended irradiance at the hit point. Shared by both trace lanes and the world
+// radiance cache so every path enforces the exact same hue-preserving gain bound
+// (GE_DDGI_MAX_BOUNCE_ALBEDO) and luminance ceiling (radianceClamp, where 0 means
+// zero bounce admitted rather than unbounded).
+vec3 GE_DDGIShapeBounce(vec3 albedo, float bounceIntensity, vec3 incomingIrradiance,
+                        float radianceClamp)
+{
+    vec3 gain = max(albedo * bounceIntensity, vec3(0.0));
+    float peak = max(gain.r, max(gain.g, gain.b));
+    gain *= GE_DDGI_MAX_BOUNCE_ALBEDO / max(peak, GE_DDGI_MAX_BOUNCE_ALBEDO);
+
+    vec3 bounce = gain * incomingIrradiance;
+    float radClamp = max(radianceClamp, 0.0);
+    float luma = dot(bounce, vec3(0.2126, 0.7152, 0.0722));
+    return bounce * (radClamp / max(max(radClamp, luma), 1.0e-6));
+}
+
 // NOTE: GE_MeshGeometryDesc (the per-mesh vertex/index device-address
 // descriptor) is NOT declared here even though it is conceptually "common"
 // — its VertexAddress/IndexAddress fields are uint64_t, which needs
 // GL_EXT_shader_explicit_arithmetic_types_int64. This file is included by
 // every DDGI kernel, including the plain-compute ones (blend/upload/clear)
 // that never enable that extension, so putting a uint64_t-bearing struct
-// here would fail to compile for them. See Includes/ddgi_hit_shade.glsl,
-// which already requires that extension for its buffer_reference
-// declarations and is included only by kernels that do.
+// here would fail to compile for them. See Includes/ddgi_trace_common.glsl,
+// which guards its int64 and buffer_reference declarations under !GE_DDGI_SOFTWARE_TRACE.
 
 // One probe grid's placement and resolution (DDGIVolumeDesc). Each kernel fills
 // it from its own parameter record, which the CPU writes every tick.
@@ -203,11 +261,11 @@ struct GE_DDGIGridInfo
 // whole-cell scroll keeps each probe that stays inside in its slot. grid.minCell comes
 // from the CPU; never round gridMinWS here, it can sit midway between two cells.
 
-// GLSL's % follows C: negative operands give a negative result, which would
-// index outside the atlas for any grid whose min corner sits below the origin.
-int GE_DDGIWrap(int v, int m)
+// The remainder of value by modulus in [0, modulus), for modulus > 0. % and / see no negative
+// operand: GLSL leaves % undefined there, and a driver can return the unsigned remainder.
+int GE_DDGIWrap(int value, int modulus)
 {
-    return ((v % m) + m) % m;
+    return value >= 0 ? value % modulus : modulus - 1 - (-(value + 1)) % modulus;
 }
 
 // Grid coordinate (0..res-1 within the current box) of the probe held in
@@ -232,14 +290,23 @@ bool GE_DDGIFinite(vec4 value)
     return all(lessThan(floatBitsToUint(value) & uvec4(0x7f800000u), uvec4(0x7f800000u)));
 }
 
-vec4 GE_DDGIFiniteRay(vec4 ray)
+// Radiance is valid when it is finite and no channel is negative. A finite
+// negative channel cannot occur in valid light. As history it feeds the
+// bounce, and the luma-only change tests let it stay for thousands of ticks.
+bool GE_DDGIValidRadiance(vec3 radiance)
+{
+    return GE_DDGIFinite(vec4(radiance, 0.0)) && all(greaterThanEqual(radiance, vec3(0.0)));
+}
+
+vec4 GE_DDGIValidRay(vec4 ray)
 {
     // An invalid lighting sample contributes no energy this visit. Keep its
-    // finite distance for visibility; the next valid visit can recover.
-    if (!GE_DDGIFinite(vec4(ray.rgb, 0.0)))
+    // finite distance (including negative back-face distance) for visibility;
+    // the next valid visit can recover.
+    if (!GE_DDGIValidRadiance(ray.rgb))
         ray.rgb = vec3(0.0);
     if (!GE_DDGIFinite(vec4(ray.w)))
-        ray.w = -1.0;
+        ray.w = GE_DDGI_RAY_MISS;
     return ray;
 }
 
@@ -629,12 +696,16 @@ float GE_DDGIProbeMaxDistance(GE_DDGIGridInfo grid)
 
 float GE_DDGIBoundedProbeDistance(float rayDistance, float maxDistance)
 {
-    return rayDistance < 0.0 ? maxDistance : min(rayDistance, maxDistance);
+    return GE_DDGIRayIsMiss(rayDistance)
+               ? maxDistance
+               : min(GE_DDGIRayHitDistance(rayDistance), maxDistance);
 }
 
 float GE_DDGIReflectionProbeDistance(float rayDistance, GE_DDGIGridInfo grid)
 {
-    return rayDistance < 0.0 ? length(grid.gridSizeWS) : rayDistance;
+    return GE_DDGIRayIsMiss(rayDistance)
+               ? length(grid.gridSizeWS)
+               : GE_DDGIRayHitDistance(rayDistance);
 }
 
 // The two moment pairs of a depth-atlas texel (layout above). Every tap names
@@ -675,6 +746,15 @@ float GE_DDGIHysteresisWeight(float hysteresis, float updateDtMs)
     float dt = max(updateDtMs, 0.0);
     float exponent = min(dt / GE_DDGI_HYSTERESIS_DT_REF_MS, 1.0);
     return pow(clamp(hysteresis, 0.0, 0.999), exponent);
+}
+
+// High-byte customIndex tag for terrain BLAS tiles (mirrored in DDGISceneService.h).
+const uint GE_GI_TERRAIN_CUSTOM_INDEX_TAG = 0x00FF0000u;
+
+// True when a TLAS hit customIndex encodes a terrain BLAS tile rather than a GPUScene instance row.
+bool GE_GIIsTerrainCustomIndex(uint instanceIdx)
+{
+    return (instanceIdx & GE_GI_TERRAIN_CUSTOM_INDEX_TAG) == GE_GI_TERRAIN_CUSTOM_INDEX_TAG;
 }
 
 #endif // GE_DDGI_COMMON_GLSL

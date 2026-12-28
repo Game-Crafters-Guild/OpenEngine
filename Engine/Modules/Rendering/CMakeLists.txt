@@ -1,6 +1,7 @@
 # Modern GPU-Driven Rendering Library
 cmake_minimum_required(VERSION 3.20)
 project(GameEngineRendering LANGUAGES CXX)
+ge_run_custom_commands_side_by_side()
 
 # C++20 requirement for modern features
 set(CMAKE_CXX_STANDARD 20)
@@ -21,10 +22,6 @@ if(EMSCRIPTEN)
     set(RENDERING_BUILD_VULKAN OFF CACHE BOOL "Build Vulkan backend" FORCE)
 endif()
 option(RENDERING_BUILD_TESTS "Build unit tests" ON)
-
-# Optional GPU culling examples (visual/sample apps). The automated GPU culling test
-# suite is controlled by standard BUILD_TESTING / RENDERING_BUILD_TESTS options.
-option(RENDERING_ENABLE_GPU_CULLING "Build GPU culling examples" OFF)
 
 # Platform detection. Emscripten first: it reports UNIX and would otherwise
 # classify as Linux.
@@ -329,10 +326,10 @@ if(GLSLC_EXECUTABLE)
         world_depthonly.frag
     )
     # Add tonemap and shadow-moment shaders to compile lists
-    list(APPEND FRAGMENT_SHADERS tonemap.frag copy.frag evsm_write.frag evsm_blur_h.frag evsm_blur_v.frag
+    list(APPEND FRAGMENT_SHADERS tonemap.frag copy.frag
                                 msm_write.frag msm_blur_h.frag msm_blur_v.frag
-                                bloom_threshold.frag bloom_downsample.frag bloom_combine.frag cas.frag post_fx_ldr_stack.frag selection_outline.frag selection_mask.frag selection_mask_alpha.frag)
-    list(APPEND VERTEX_SHADERS selection_mask.vert selection_mask_alpha.vert)
+                                bloom_downsample.frag bloom_combine.frag cas.frag post_fx_ldr_stack.frag selection_outline.frag selection_mask.frag selection_mask_alpha.frag)
+    list(APPEND VERTEX_SHADERS selection_mask.vert selection_mask_alpha.vert selection_mask_alpha_uv1.vert)
     # Lens flare (instanced additive screen-space quads)
     list(APPEND VERTEX_SHADERS lens_flare.vert)
     list(APPEND FRAGMENT_SHADERS lens_flare.frag)
@@ -347,6 +344,8 @@ if(GLSLC_EXECUTABLE)
     # Skeleton overlay shaders
     list(APPEND VERTEX_SHADERS lines.vert)
     list(APPEND FRAGMENT_SHADERS lines.frag)
+    # The Scene View's instanced gizmo geometry (the web editor cooks its packages: builtin_shader_cook.py)
+    list(APPEND VERTEX_SHADERS gizmo_thick_line.vert gizmo_marker.vert gizmo_line_shape.vert)
     # The Scene View's world mark-up glow (desktop only: never in the web cook)
     list(APPEND VERTEX_SHADERS markup_glow.vert)
     list(APPEND VERTEX_SHADERS markup_glow_mesh.vert)
@@ -355,8 +354,6 @@ if(GLSLC_EXECUTABLE)
     set(COMPUTE_SHADERS
         frustum_culling.comp
         visibility_compaction.comp
-        visibility_union.comp
-        runtime_visibility_aggregate.comp
         draw_command_scatter.comp
         compact_visible_transforms.comp
         minimal_test.comp
@@ -513,6 +510,13 @@ if(GLSLC_EXECUTABLE)
         # clear) are plain compute and stay in the generic COMPUTE_SHADERS glob.
         list(REMOVE_ITEM COMPUTE_SHADERS ddgi_trace_hw.comp)
         list(REMOVE_ITEM COMPUTE_SHADERS ddgi_classify.comp)
+        list(REMOVE_ITEM COMPUTE_SHADERS gi_cache_split.comp)
+        list(REMOVE_ITEM COMPUTE_SHADERS gi_cache_shade.comp)
+        list(REMOVE_ITEM COMPUTE_SHADERS gi_reference_pathtrace.comp)
+        # gi_terrain_clipmap_bake.comp includes CBT/cbt_atlas.glsl, CBT/cbt_terrain_params.glsl, and
+        # CBT/cbt_page.glsl under the CBT module's shader root, compiled in bindless, paged, and
+        # no-bindless variants via dedicated commands below.
+        list(REMOVE_ITEM COMPUTE_SHADERS gi_terrain_clipmap_bake.comp)
 
     # Compile vertex / fragment / compute shaders. Each produces an .spv file
     # which is accumulated into GE_ALL_SHADER_SPV_OUTPUTS; the single
@@ -617,6 +621,13 @@ if(GLSLC_EXECUTABLE)
         DEFINES -DHZB_BUILD_FROM_DEPTH
         DEPENDS ${GE_SHADER_COMMON_INCLUDES}
         COMMENT "Compiling compute shader: hzb_build.comp (from depth)")
+    # The depth source of a multisampled view's occlusion pyramid: the farthest sample of each pixel.
+    ge_compile_shader(
+        OUTPUT ${SHADER_OUTPUT_DIR}/hzb_build_from_multisampled_depth.comp.spv
+        SOURCE ${SHADER_SOURCE_DIR}/hzb_build.comp
+        DEFINES -DHZB_BUILD_FROM_MULTISAMPLED_DEPTH
+        DEPENDS ${GE_SHADER_COMMON_INCLUDES}
+        COMMENT "Compiling compute shader: hzb_build.comp (from multisampled depth)")
 
     # The glow over a multisampled pane: the same fragment source reading its scene depth as a
     # sampler2DMS (desktop only: never in the web cook).
@@ -628,7 +639,7 @@ if(GLSLC_EXECUTABLE)
         COMMENT "Compiling fragment shader: markup_glow_ms.frag")
 
     # The sky and its stars with the height fog's sky fill (GE_SKY_HEIGHT_FOG), drawn for a view whose
-    # height fog is active (desktop only: the web graph declares no height fog).
+    # height fog is active.
     ge_compile_shader(
         OUTPUT ${SHADER_OUTPUT_DIR}/sky_render_fog.frag.spv
         SOURCE ${SHADER_SOURCE_DIR}/sky_render.frag
@@ -666,6 +677,14 @@ if(GLSLC_EXECUTABLE)
         DEFINES -DSKINNED_8
         DEPENDS ${GE_SHADER_COMMON_INCLUDES}
         COMMENT "Compiling vertex shader: taa_motion_vectors_skinned8.vert")
+
+    # Eight-influence shadow casters: the shared skinned depth stage with the second joint and weight set (SKINNED_8).
+    ge_compile_shader(
+        OUTPUT ${SHADER_OUTPUT_DIR}/shadow_depth_shared_skinned8.vert.spv
+        SOURCE ${SHADER_SOURCE_DIR}/shadow_depth_shared_skinned.vert
+        DEFINES -DSKINNED_8
+        DEPENDS ${GE_SHADER_COMMON_INCLUDES}
+        COMMENT "Compiling vertex shader: shadow_depth_shared_skinned8.vert")
 
     # draw_command_scatter.comp: dedicated vulkan1.3/spv1.6 command (subgroup
     # arithmetic for the P0 shadow-arc per-slice triangle reduction). Output path
@@ -717,6 +736,18 @@ if(GLSLC_EXECUTABLE)
             COMMENT "Compiling compute shader (vulkan1.3): draw_command_scatter.comp [SCATTER_COMPACT SCATTER_STATS]")
     endif()
 
+    # The row passes of the draw stream, with the count of the rows that one invocation reads: DrawStreamRowPassTests.
+    if(BUILD_TESTING)
+        foreach(_row_pass draw_stream_row_sums draw_stream_group_compact)
+            ge_compile_shader(
+                OUTPUT ${SHADER_OUTPUT_DIR}/${_row_pass}_reads.comp.spv
+                SOURCE ${SHADER_SOURCE_DIR}/${_row_pass}.comp
+                DEFINES -DGE_COUNT_ROW_READS
+                DEPENDS ${GE_SHADER_COMMON_INCLUDES}
+                COMMENT "Compiling compute shader: ${_row_pass}.comp [GE_COUNT_ROW_READS]")
+        endforeach()
+    endif()
+
     # rt_shadow_mask.comp: dedicated vulkan1.3/spv1.6 command (GL_EXT_ray_query
     # needs SPIR-V >= 1.4). Output path matches the generic rule's
     # ${name}.comp.spv so _ge_add_shaderpkg_compute's dependency is unchanged.
@@ -735,17 +766,60 @@ if(GLSLC_EXECUTABLE)
             COMMENT "Compiling compute shader (vulkan1.3): rt_shadow_mask.comp")
     endif()
 
-    # The terrain shadow bake's paged arm (TerrainShadowBake): the same source with
-    # GE_TERRAIN_SHADOW_PAGED reads the ground through the CBT's shared page resolve,
-    # CBT/cbt_page.glsl under the CBT module's shader root.
+    # Terrain sky-visibility horizon bake's paged arm: reads ground via CBT/cbt_page.glsl.
     set(GE_CBT_SHADER_ROOT "${CMAKE_SOURCE_DIR}/Engine/Modules/CBTTerrain/Shaders")
     ge_compile_shader(
-        OUTPUT ${SHADER_OUTPUT_DIR}/terrain_shadow_bake_paged.comp.spv
-        SOURCE ${SHADER_SOURCE_DIR}/terrain_shadow_bake.comp
-        DEFINES -DGE_TERRAIN_SHADOW_PAGED=1
+        OUTPUT ${SHADER_OUTPUT_DIR}/terrain_sky_visibility_bake_paged.comp.spv
+        SOURCE ${SHADER_SOURCE_DIR}/terrain_sky_visibility_bake.comp
+        DEFINES -DGE_TERRAIN_SKY_VIS_PAGED=1
         INCLUDE_DIRS ${GE_CBT_SHADER_ROOT}
         DEPENDS ${GE_SHADER_COMMON_INCLUDES} ${GE_CBT_SHADER_ROOT}/CBT/cbt_page.glsl
-        COMMENT "Compiling compute shader: terrain_shadow_bake.comp (paged)")
+        COMMENT "Compiling compute shader: terrain_sky_visibility_bake.comp (paged)")
+
+    # The paged arms of the terrain shadow bake's two steps (TerrainShadowBake): the same sources with
+    # GE_TERRAIN_SHADOW_PAGED read the ground through the CBT's shared page resolve,
+    # CBT/cbt_page.glsl under the CBT module's shader root.
+    foreach(_ge_shadow_step terrain_shadow_scan terrain_shadow_bake)
+        ge_compile_shader(
+            OUTPUT ${SHADER_OUTPUT_DIR}/${_ge_shadow_step}_paged.comp.spv
+            SOURCE ${SHADER_SOURCE_DIR}/${_ge_shadow_step}.comp
+            DEFINES -DGE_TERRAIN_SHADOW_PAGED=1
+            INCLUDE_DIRS ${GE_CBT_SHADER_ROOT}
+            DEPENDS ${GE_SHADER_COMMON_INCLUDES} ${GE_CBT_SHADER_ROOT}/CBT/cbt_page.glsl
+            COMMENT "Compiling compute shader: ${_ge_shadow_step}.comp (paged)")
+    endforeach()
+
+    # Form 1 GI terrain clipmap bake (GITraceSceneFeature): unified/atlas, paged height pages, and
+    # set-0-only fallback (no bindless set, for compat devices and standalone device tests).
+    ge_compile_shader(
+        OUTPUT ${SHADER_OUTPUT_DIR}/gi_terrain_clipmap_bake.comp.spv
+        SOURCE ${SHADER_SOURCE_DIR}/gi_terrain_clipmap_bake.comp
+        INCLUDE_DIRS ${GE_CBT_SHADER_ROOT}
+        DEPENDS ${GE_SHADER_COMMON_INCLUDES}
+                ${GE_CBT_SHADER_ROOT}/CBT/cbt_atlas.glsl
+                ${GE_CBT_SHADER_ROOT}/CBT/cbt_domain.glsl
+                ${GE_CBT_SHADER_ROOT}/CBT/cbt_terrain_params.glsl
+        COMMENT "Compiling compute shader: gi_terrain_clipmap_bake.comp")
+    ge_compile_shader(
+        OUTPUT ${SHADER_OUTPUT_DIR}/gi_terrain_clipmap_bake_paged.comp.spv
+        SOURCE ${SHADER_SOURCE_DIR}/gi_terrain_clipmap_bake.comp
+        DEFINES -DGE_GI_CLIPMAP_PAGED=1
+        INCLUDE_DIRS ${GE_CBT_SHADER_ROOT}
+        DEPENDS ${GE_SHADER_COMMON_INCLUDES}
+                ${GE_CBT_SHADER_ROOT}/CBT/cbt_atlas.glsl
+                ${GE_CBT_SHADER_ROOT}/CBT/cbt_domain.glsl
+                ${GE_CBT_SHADER_ROOT}/CBT/cbt_terrain_params.glsl
+                ${GE_CBT_SHADER_ROOT}/CBT/cbt_page.glsl
+        COMMENT "Compiling compute shader: gi_terrain_clipmap_bake.comp (paged)")
+    ge_compile_shader(
+        OUTPUT ${SHADER_OUTPUT_DIR}/gi_terrain_clipmap_bake_nobindless.comp.spv
+        SOURCE ${SHADER_SOURCE_DIR}/gi_terrain_clipmap_bake.comp
+        DEFINES -DGE_GI_CLIPMAP_NO_BINDLESS=1
+        INCLUDE_DIRS ${GE_CBT_SHADER_ROOT}
+        DEPENDS ${GE_SHADER_COMMON_INCLUDES}
+                ${GE_CBT_SHADER_ROOT}/CBT/cbt_atlas.glsl
+                ${GE_CBT_SHADER_ROOT}/CBT/cbt_domain.glsl
+        COMMENT "Compiling compute shader: gi_terrain_clipmap_bake.comp (no-bindless)")
 
     # ddgi_trace_hw.comp: dedicated vulkan1.3/spv1.6 command (GL_EXT_ray_query
     # needs SPIR-V >= 1.4) — same treatment as rt_shadow_mask.comp above.
@@ -782,6 +856,39 @@ if(GLSLC_EXECUTABLE)
             COMMENT "Compiling compute shader (vulkan1.3): ddgi_classify.comp")
     endif()
 
+    # gi_cache_split.comp and gi_cache_shade.comp use GL_EXT_ray_query (SPIR-V >= 1.4).
+    foreach(_gi_rq_shader IN ITEMS gi_cache_split.comp gi_cache_shade.comp)
+        set(_gi_rq_src "")
+        foreach(_shader_dir IN LISTS GE_SHADER_SOURCE_DIRS)
+            if(EXISTS "${_shader_dir}/${_gi_rq_shader}")
+                set(_gi_rq_src "${_shader_dir}/${_gi_rq_shader}")
+                break()
+            endif()
+        endforeach()
+        if(_gi_rq_src)
+            ge_compile_shader(VULKAN13
+                OUTPUT ${SHADER_OUTPUT_DIR}/${_gi_rq_shader}.spv SOURCE ${_gi_rq_src}
+                DEPENDS ${GE_SHADER_COMMON_INCLUDES}
+                COMMENT "Compiling compute shader (vulkan1.3): ${_gi_rq_shader}")
+        endif()
+    endforeach()
+
+    # gi_reference_pathtrace.comp: dedicated vulkan1.3/spv1.6 command (GL_EXT_ray_query + buffer_reference).
+    set(GI_REF_PATHTRACE_COMP_SRC "")
+    foreach(_shader_dir IN LISTS GE_SHADER_SOURCE_DIRS)
+        if(EXISTS "${_shader_dir}/gi_reference_pathtrace.comp")
+            set(GI_REF_PATHTRACE_COMP_SRC "${_shader_dir}/gi_reference_pathtrace.comp")
+            break()
+        endif()
+    endforeach()
+    if(GI_REF_PATHTRACE_COMP_SRC)
+        set(GI_REF_PATHTRACE_COMP_SPV ${SHADER_OUTPUT_DIR}/gi_reference_pathtrace.comp.spv)
+        ge_compile_shader(VULKAN13
+            OUTPUT ${GI_REF_PATHTRACE_COMP_SPV} SOURCE ${GI_REF_PATHTRACE_COMP_SRC}
+            DEPENDS ${GE_SHADER_COMMON_INCLUDES}
+            COMMENT "Compiling compute shader (vulkan1.3): gi_reference_pathtrace.comp")
+    endif()
+
     message(STATUS "✅ Configured automatic GLSL to SPIR-V compilation")
 
 else()
@@ -808,6 +915,7 @@ set(RENDERING_CORE_SOURCES
 	    # Core interfaces
 	    Source/Core/Device.cpp
 	    Source/Core/DescriptorSetCache.cpp
+	    Source/Core/NamedDescriptorWriter.cpp
 	    Source/Core/DrawProducerRegistry.cpp
 	    Source/Core/RendererProfile.cpp
 	    Source/Core/CommandList.cpp
@@ -817,6 +925,7 @@ set(RENDERING_CORE_SOURCES
 	    Source/Materials/Shader/ShaderProfileDefines.cpp
 	    # Immediate-mode render graph (the RenderGraph rewrite; dirs rename to
 	    # RenderGraph in this slice-9 commit)
+	    Source/Core/RenderGraph/RGCompiledPlan.cpp
 	    Source/Core/RenderGraph/RGCrossFrameAccesses.cpp
 	    Source/Core/RenderGraph/RGGraph.cpp
 	    Source/Core/RenderGraph/RGFrame.cpp
@@ -833,17 +942,25 @@ set(RENDERING_CORE_SOURCES
 	    Source/Core/Pipeline/PipelineTypes.cpp
 	    Source/Core/Pipeline/PipelineCache.cpp
 	    Source/Core/Pipeline/PipelineBuildTable.cpp
+	    Source/Core/Pipeline/FramePipelineWork.cpp
 	    Source/Core/Pipeline/PipelineDescTranslator.cpp
 	    Source/Core/BindlessResourceManager.cpp
+	    Source/Core/GpuAddressBindingRecord.cpp
 	    Source/Core/SpecializationConstants.cpp
+	    Source/Core/WitnessSchedule.cpp
 	    # Note: BufferManager, TextureManager, PipelineManager, SamplerManager are header-only
 	    # and compiled inline with VulkanDevice.cpp which provides the Vulkan context
+		    Source/Core/ContentRevision.cpp
 		    Source/Core/GPUScene.cpp
+		    Source/Core/InstanceBoundsBlocks.cpp
 		    Source/Core/GPUCulling.cpp
 		    Source/Core/PrevVisibleResetTracker.cpp
 		    Source/Core/GPUDrawStreamBuilder.cpp
+		    Source/Core/RowPassRecorder.cpp
 		    Source/Core/IndirectSlotStats.cpp
 		    Source/Core/ScatterStatsReadback.cpp
+		    Source/Core/RetiredBufferQueue.cpp
+		    Source/Core/ImmutableBlockBuffer.cpp
 		    Source/Core/RecomputeElision.cpp
 		    Source/Core/FrustumCullingStrategy.cpp
 		    Source/Core/HzbCullingStrategy.cpp
@@ -861,7 +978,6 @@ set(RENDERING_CORE_SOURCES
 	    # ShaderDesc sidecar utilities (added later with target_sources below)
 
     # Modular pass implementations
-    Source/Core/HotReloadIntegration.cpp
 
 	    Source/Passes/SRGBEncodePass.cpp
     Source/Passes/MsaaColorResolvePass.cpp
@@ -891,6 +1007,7 @@ set(RENDERING_VULKAN_SOURCES
     Source/Vulkan/DeviceHealthState.cpp
     Source/Vulkan/VulkanGpu/VulkanGpuCheckpoints.cpp
     Source/Vulkan/VulkanDevice/VulkanDeviceFault.cpp
+    Source/Vulkan/VulkanDevice/VulkanAddressBindingReport.cpp
     Source/Vulkan/VulkanToolingInfo.cpp
     Source/Vulkan/VulkanCommandList.cpp
     Source/Vulkan/VulkanResources.cpp
@@ -934,6 +1051,10 @@ set_property(SOURCE Source/WebGPU/WebGpuSurfaceBridge.cpp APPEND PROPERTY
 # VulkanDevice.cpp keep their own parsers.
 set_property(SOURCE Source/Core/RenderGraph/RGWindowFrame.cpp Source/Metal/MetalCommandList.cpp Source/Metal/MetalDevice.cpp Source/Metal/MetalResources.cpp Source/Vulkan/VulkanDevice/VulkanDevice.cpp APPEND PROPERTY
     INCLUDE_DIRECTORIES ${CMAKE_SOURCE_DIR}/Engine/Modules/Platform/Include)
+# VulkanDevice.cpp's teardown waits through Platform's internal header-only ThreadStartWait.h, which includes
+# <windows.h> and so stays out of Platform's public headers.
+set_property(SOURCE Source/Vulkan/VulkanDevice/VulkanDevice.cpp APPEND PROPERTY
+    INCLUDE_DIRECTORIES ${CMAKE_SOURCE_DIR}/Engine/Modules/Platform/Source)
 
 set(RENDERING_METAL_SOURCES
     # Single TU that defines the metal-cpp *_PRIVATE_IMPLEMENTATION symbols.
@@ -1075,11 +1196,6 @@ find_package(nlohmann_json CONFIG QUIET)
         )
         target_include_directories(GameEngineRendering PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/Include)
         target_link_libraries(GameEngineRendering PUBLIC nlohmann_json::nlohmann_json)
-            # Reflection cache
-            target_sources(GameEngineRendering PRIVATE
-                Source/Materials/ReflectionCache.cpp
-                Include/Rendering/Materials/ReflectionCache.h
-            )
 
         message(STATUS "nlohmann_json found and linked")
     else()
@@ -1227,6 +1343,11 @@ if(RENDERING_HAS_WEBGPU)
             target_link_libraries(GameEngineRendering PUBLIC ntdll userenv ws2_32)
         endif()
     endif()
+endif()
+
+# The Vulkan device and the WebGPU device both make a Vulkan instance.
+if(RENDERING_PLATFORM_WINDOWS AND (RENDERING_HAS_VULKAN OR RENDERING_HAS_WEBGPU))
+    target_sources(GameEngineRendering PRIVATE Source/Vulkan/VulkanDriverModulePin_Win32.cpp)
 endif()
 
 if(RENDERING_HAS_METAL)
@@ -1384,11 +1505,15 @@ if (GLSLC_EXECUTABLE AND TARGET CompileShaders AND (TARGET ShaderReflect OR GE_S
     _ge_add_shaderpkg_graphics(selection_outline fullscreen_noinput.vert selection_outline.frag)
     _ge_add_shaderpkg_graphics(selection_mask selection_mask.vert selection_mask.frag)
     _ge_add_shaderpkg_graphics(selection_mask_alpha selection_mask_alpha.vert selection_mask_alpha.frag)
+    _ge_add_shaderpkg_graphics(selection_mask_alpha_uv1 selection_mask_alpha_uv1.vert selection_mask_alpha.frag)
     # Default world debug pipeline used by RenderServices (Editor Scene/Game view)
     _ge_add_shaderpkg_graphics(world_debug world_debug.vert world_debug.frag)
     _ge_add_shaderpkg_graphics(world_depthonly world_debug.vert world_depthonly.frag)
     # Editor SceneView gizmo/grid pipelines
     _ge_add_shaderpkg_graphics(editor_lines lines.vert lines.frag)
+    _ge_add_shaderpkg_graphics(gizmo_thick_line gizmo_thick_line.vert lines.frag)
+    _ge_add_shaderpkg_graphics(gizmo_marker gizmo_marker.vert lines.frag)
+    _ge_add_shaderpkg_graphics(gizmo_line_shape gizmo_line_shape.vert lines.frag)
     _ge_add_shaderpkg_graphics(markup_glow markup_glow.vert markup_glow.frag)
     _ge_add_shaderpkg_graphics(markup_glow_ms markup_glow.vert markup_glow_ms.frag)
     # A region's display: its walls and lid from a vertex buffer, the glow's fragment stage.
@@ -1452,8 +1577,24 @@ if (GLSLC_EXECUTABLE AND TARGET CompileShaders AND (TARGET ShaderReflect OR GE_S
     _ge_add_shaderpkg_compute(camera_eye_rel_probe camera_eye_rel_probe.comp)
     # Device-coverage probe for the world position of a vertex on the sector path (test-only).
     _ge_add_shaderpkg_compute(sector_vertex_world_position_probe sector_vertex_world_position_probe.comp)
+    # Device-coverage probe for the texture coordinates of the shipped triplanar surface (test-only).
+    _ge_add_shaderpkg_compute(triplanar_surface_probe triplanar_surface_probe.comp)
     # Device-coverage probe for the flat cloud layer's world-fixed noise lattice (test-only).
     _ge_add_shaderpkg_compute(cloud_layer_lattice_probe cloud_layer_lattice_probe.comp)
+    # Device-coverage probe for the light of one point of a volumetric cloud (test-only).
+    _ge_add_shaderpkg_compute(volumetric_clouds_inscatter_probe volumetric_clouds_inscatter_probe.comp)
+    # Device-coverage probe for the pixels that the half-rate cloud march draws (test-only).
+    _ge_add_shaderpkg_compute(volumetric_clouds_half_rate_probe volumetric_clouds_half_rate_probe.comp)
+    # Device-coverage probe for where the cloud march reads the cloud toward the sun (test-only).
+    _ge_add_shaderpkg_compute(volumetric_clouds_sun_samples_probe volumetric_clouds_sun_samples_probe.comp)
+    # Device-coverage probe for the clouds' detail noise and the mean that stands in for it (test-only).
+    _ge_add_shaderpkg_compute(volumetric_clouds_detail_noise_probe volumetric_clouds_detail_noise_probe.comp)
+    # Device-coverage probe for the clouds that a pixel shows after the resolve (test-only).
+    _ge_add_shaderpkg_compute(volumetric_clouds_resolve_probe volumetric_clouds_resolve_probe.comp)
+    # Device-coverage probe for how a point of the world reads the clouds' shadow map (test-only).
+    _ge_add_shaderpkg_compute(cloud_shadow_probe cloud_shadow_probe.comp)
+    # Device-coverage probe for Form 1 GI terrain clipmap march and analytic water trace (test-only).
+    _ge_add_shaderpkg_compute(gi_terrain_march_probe gi_terrain_march_probe.comp)
     _ge_add_shaderpkg_compute(volumetric_fog_filter volumetric_fog_filter.comp)
     _ge_add_shaderpkg_compute(volumetric_fog_integrate volumetric_fog_integrate.comp)
     _ge_add_shaderpkg_compute(volumetric_fog_temporal volumetric_fog_temporal.comp)
@@ -1461,6 +1602,7 @@ if (GLSLC_EXECUTABLE AND TARGET CompileShaders AND (TARGET ShaderReflect OR GE_S
     _ge_add_shaderpkg_compute(volumetric_clouds_shape_noise volumetric_clouds_shape_noise.comp)
     _ge_add_shaderpkg_compute(volumetric_clouds_detail_noise volumetric_clouds_detail_noise.comp)
     _ge_add_shaderpkg_compute(volumetric_clouds_noise_normalize volumetric_clouds_noise_normalize.comp)
+    _ge_add_shaderpkg_compute(volumetric_clouds_shadow volumetric_clouds_shadow.comp)
     _ge_add_shaderpkg_graphics(volumetric_clouds_march fullscreen_noinput.vert volumetric_clouds_march.frag)
     _ge_add_shaderpkg_graphics(volumetric_clouds_resolve fullscreen_noinput.vert volumetric_clouds_resolve.frag)
     _ge_add_shaderpkg_graphics(volumetric_clouds_composite fullscreen_noinput.vert volumetric_clouds_composite.frag)
@@ -1469,12 +1611,44 @@ if (GLSLC_EXECUTABLE AND TARGET CompileShaders AND (TARGET ShaderReflect OR GE_S
     # plus its plane-aware spatial denoise (plain compute, generic glob rule).
     _ge_add_shaderpkg_compute(rt_shadow_mask rt_shadow_mask.comp)
     _ge_add_shaderpkg_compute(rt_shadow_denoise rt_shadow_denoise.comp)
-    # Terrain shadows: the sun-space clearance map bake (TerrainShadowBake), from the height texture
-    # or from the height pages.
+    # Terrain shadows: the two steps of the sun-space clearance map's bake (TerrainShadowBake), from the
+    # height texture or from the height pages.
+    _ge_add_shaderpkg_compute(terrain_shadow_scan terrain_shadow_scan.comp)
+    _ge_add_shaderpkg_compute(terrain_shadow_scan_paged terrain_shadow_scan_paged.comp)
     _ge_add_shaderpkg_compute(terrain_shadow_bake terrain_shadow_bake.comp)
     _ge_add_shaderpkg_compute(terrain_shadow_bake_paged terrain_shadow_bake_paged.comp)
+    # Terrain sky visibility: 12 MiB nested horizon clipmap bake (unified height or height pages).
+    _ge_add_shaderpkg_compute(terrain_sky_visibility_bake terrain_sky_visibility_bake.comp)
+    _ge_add_shaderpkg_compute(terrain_sky_visibility_bake_paged terrain_sky_visibility_bake_paged.comp)
+    # A test package of the bake with uGround renamed, which the bake must refuse at load
+    # (RenderPipelineDeclareTests). It goes to the path Engine/CMakeLists.txt sets, never to Shaders/;
+    # the package command repeats _ge_add_shaderpkg_compute, which writes only to Shaders/.
+    get_property(_GE_RENAMED_BAKE_PKG GLOBAL PROPERTY GE_TERRAIN_SHADOW_BAKE_RENAMED_BINDING_PKG)
+    if(BUILD_TESTING AND _GE_RENAMED_BAKE_PKG)
+        get_filename_component(_GE_RENAMED_BAKE_DIR "${_GE_RENAMED_BAKE_PKG}" DIRECTORY)
+        set(_GE_RENAMED_BAKE_SPV "${_GE_RENAMED_BAKE_DIR}/terrain_shadow_bake.comp.spv")
+        file(MAKE_DIRECTORY "${_GE_RENAMED_BAKE_DIR}")
+        ge_compile_shader(
+            OUTPUT ${_GE_RENAMED_BAKE_SPV}
+            SOURCE ${SHADER_SOURCE_DIR}/terrain_shadow_bake.comp
+            DEFINES -DuGround=uGroundRenamed
+            DEPENDS ${GE_SHADER_COMMON_INCLUDES}
+            COMMENT "Compiling compute shader: terrain_shadow_bake.comp (uGround renamed, test)")
+        add_custom_command(
+            OUTPUT  "${_GE_RENAMED_BAKE_PKG}"
+            COMMAND "${_GE_SHADERREFLECT_CMD}" --cs "${_GE_RENAMED_BAKE_SPV}" --out "${_GE_RENAMED_BAKE_PKG}"
+            DEPENDS "${_GE_RENAMED_BAKE_SPV}" ${_GE_SHADERREFLECT_TOOL_DEP}
+            COMMENT "Packaging compute shaderpkg: terrain_shadow_bake (uGround renamed, test)"
+            VERBATIM)
+        add_custom_target(TerrainShadowBakeRenamedBindingShader DEPENDS "${_GE_RENAMED_BAKE_PKG}")
+    endif()
     # ... and its lit field's mip chain, the shadow averaged over a far pixel (TerrainShadowFieldLit).
     _ge_add_shaderpkg_compute(terrain_shadow_field_lit terrain_shadow_field_lit.comp)
+    # Form 1 GI terrain clipmap bake and min/max acceleration pyramid (GITraceSceneFeature).
+    _ge_add_shaderpkg_compute(gi_terrain_clipmap_bake gi_terrain_clipmap_bake.comp)
+    _ge_add_shaderpkg_compute(gi_terrain_clipmap_bake_paged gi_terrain_clipmap_bake_paged.comp)
+    _ge_add_shaderpkg_compute(gi_terrain_clipmap_bake_nobindless gi_terrain_clipmap_bake_nobindless.comp)
+    _ge_add_shaderpkg_compute(gi_terrain_clipmap_minmax gi_terrain_clipmap_minmax.comp)
     _ge_add_shaderpkg_compute(screen_space_shadow screen_space_shadow.comp)
     _ge_add_shaderpkg_compute(screen_space_shadow_prepare screen_space_shadow_prepare.comp)
     _ge_add_shaderpkg_compute(screen_space_shadow_resolve screen_space_shadow_resolve.comp)
@@ -1496,8 +1670,19 @@ if (GLSLC_EXECUTABLE AND TARGET CompileShaders AND (TARGET ShaderReflect OR GE_S
     _ge_add_shaderpkg_compute(ddgi_glossy_resolve ddgi_glossy_resolve.comp)
     _ge_add_shaderpkg_compute(ddgi_glossy_resolve_blur ddgi_glossy_resolve_blur.comp)
     _ge_add_shaderpkg_compute(ddgi_map_atlas_blit ddgi_map_atlas_blit.comp)
+    _ge_add_shaderpkg_compute(ddgi_map_atlas_mip ddgi_map_atlas_mip.comp)
+    _ge_add_shaderpkg_compute(gi_light_grid_build gi_light_grid_build.comp)
+    _ge_add_shaderpkg_compute(gi_cache_recenter gi_cache_recenter.comp)
+    _ge_add_shaderpkg_compute(gi_cache_requests gi_cache_requests.comp)
+    _ge_add_shaderpkg_compute(gi_cache_evict gi_cache_evict.comp)
+    _ge_add_shaderpkg_compute(gi_cache_split gi_cache_split.comp)
+    _ge_add_shaderpkg_compute(gi_cache_shade gi_cache_shade.comp)
+    _ge_add_shaderpkg_compute(gi_cache_commit gi_cache_commit.comp)
     _ge_add_shaderpkg_compute(ddgi_skin_positions ddgi_skin_positions.comp)
     _ge_add_shaderpkg_compute(ddgi_bvh_refit ddgi_bvh_refit.comp)
+    # Editor/test GI reference path tracer; lives in the shared GE_SHADERPKG_OUTPUTS list
+    # alongside editor_lines and the test probes (the Player never loads this package).
+    _ge_add_shaderpkg_compute(gi_reference_pathtrace gi_reference_pathtrace.comp)
 
     # RenderPipeline node built-ins (Forward+ scaffolding)
     _ge_add_shaderpkg_compute(clustered_light_cull clustered_light_cull.comp)
@@ -1555,7 +1740,7 @@ if (GLSLC_EXECUTABLE AND TARGET CompileShaders AND (TARGET ShaderReflect OR GE_S
     _ge_add_shaderpkg_compute(ffx_dof_blur ffx_dof_blur.comp)
     _ge_add_shaderpkg_compute(ffx_dof_composite ffx_dof_composite.comp)
     _ge_add_shaderpkg_graphics(crt fullscreen_noinput.vert crt.frag)
-    _ge_add_shaderpkg_graphics(bloom_threshold fullscreen_noinput.vert bloom_threshold.frag)
+    _ge_add_shaderpkg_compute(bloom_threshold bloom_threshold.comp)
     _ge_add_shaderpkg_graphics(bloom_blur_h fullscreen_noinput.vert bloom_blur_h.frag)
     _ge_add_shaderpkg_graphics(bloom_blur_v fullscreen_noinput.vert bloom_blur_v.frag)
     _ge_add_shaderpkg_graphics(bloom_downsample fullscreen_noinput.vert bloom_downsample.frag)
@@ -1568,6 +1753,7 @@ if (GLSLC_EXECUTABLE AND TARGET CompileShaders AND (TARGET ShaderReflect OR GE_S
     _ge_add_shaderpkg_compute(frustum_culling frustum_culling.comp)
     _ge_add_shaderpkg_compute(hzb_build hzb_build.comp)
     _ge_add_shaderpkg_compute(hzb_build_from_depth hzb_build_from_depth.comp)
+    _ge_add_shaderpkg_compute(hzb_build_from_multisampled_depth hzb_build_from_multisampled_depth.comp)
     _ge_add_shaderpkg_compute(hzb_spd hzb_spd.comp)
     _ge_add_shaderpkg_compute(hzb_spd_finalize hzb_spd_finalize.comp)
     # The reflection traversal pyramid (MAX, nearest): the same SPD pair built
@@ -1580,9 +1766,8 @@ if (GLSLC_EXECUTABLE AND TARGET CompileShaders AND (TARGET ShaderReflect OR GE_S
     # scatter — one dispatch per view, see sorted_transparent_drain.comp).
     _ge_add_shaderpkg_compute(sorted_transparent_sort sorted_transparent_sort.comp)
     _ge_add_shaderpkg_compute(sorted_transparent_drain sorted_transparent_drain.comp)
-    _ge_add_shaderpkg_compute(visibility_union visibility_union.comp)
-    _ge_add_shaderpkg_compute(runtime_visibility_aggregate runtime_visibility_aggregate.comp)
     _ge_add_shaderpkg_compute(draw_command_scatter draw_command_scatter.comp)
+    _ge_add_shaderpkg_compute(draw_stream_row_sums draw_stream_row_sums.comp)
     _ge_add_shaderpkg_compute(draw_stream_group_compact draw_stream_group_compact.comp)
     _ge_add_shaderpkg_compute(draw_command_scatter_compact draw_command_scatter_compact.comp)
     _ge_add_shaderpkg_compute(draw_command_scatter_stats draw_command_scatter_stats.comp)
@@ -1792,13 +1977,14 @@ if(GTest_FOUND OR TARGET GTest::gtest)
         GTest::gtest
         GTest::gtest_main
     )
+    target_include_directories(ShaderGraphCompilerTests PRIVATE ${CMAKE_SOURCE_DIR}/Tests) # TestTempDir.h
     # rendering_test_link_image splices Logger's objects in; do not also link Logger
     # directly or its .obj files get pulled in twice (LNK2005).
     rendering_test_link_image(ShaderGraphCompilerTests)
     rendering_test_shader_paths(ShaderGraphCompilerTests)
     # Its shader-graph node staging follows the output-layout sweep at the end of
     # this file: the staging is keyed by the directory the executable lands in.
-    gtest_discover_tests(ShaderGraphCompilerTests)
+    ge_discover_tests(ShaderGraphCompilerTests)
 
     add_executable(RenderingReverseZMathTests Tests/ReverseZMathTests.cpp)
     set_target_properties(RenderingReverseZMathTests PROPERTIES FOLDER "Rendering/Tests")
@@ -1825,6 +2011,14 @@ if(GTest_FOUND OR TARGET GTest::gtest)
         CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON FOLDER "Rendering/Tests")
     add_test(NAME RenderingReverseZProbeTests COMMAND $<TARGET_FILE:RenderingReverseZProbeTests>)
     set_tests_properties(RenderingReverseZProbeTests PROPERTIES TIMEOUT 60 LABELS "Headless")
+
+    # Clear values of a Vulkan render pass without dynamic rendering, with resolve attachments.
+    add_executable(RenderingVulkanRenderPassClearTests Tests/VulkanRenderPassClearTests.cpp)
+    target_link_libraries(RenderingVulkanRenderPassClearTests PRIVATE GameEngineRendering FileSystemObjects GTest::gtest GTest::gtest_main)
+    set_target_properties(RenderingVulkanRenderPassClearTests PROPERTIES
+        CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON FOLDER "Rendering/Tests")
+    add_test(NAME RenderingVulkanRenderPassClearTests COMMAND $<TARGET_FILE:RenderingVulkanRenderPassClearTests>)
+    set_tests_properties(RenderingVulkanRenderPassClearTests PROPERTIES TIMEOUT 60 LABELS "Headless")
 
     # The sun's path from latitude and day of year (Rendering/Sky/SolarPath.h), and the sky's
     # sun and moon placement built on it: pure CPU maths, no device and no shaders.
@@ -1863,10 +2057,10 @@ if(GTest_FOUND OR TARGET GTest::gtest)
     rendering_test_shader_paths(RenderingTextureFormatTablesTests)
     add_test(NAME RenderingTextureFormatTablesTests COMMAND RenderingTextureFormatTablesTests)
 
-    # Global resource managers (Texture/Buffer/Pipeline/Sampler): handle lifecycle
-    # and the value-return contract that keeps their GenerationalVector storage
-    # from escaping the accessor's lock. Header-only containers, so no device and
-    # no shader paths — just the module for the headers.
+    # Global resource managers (Texture/Buffer/Pipeline/Sampler) and their
+    # ResourceHandleTable: handle lifecycle and lookups that take no lock beside
+    # creates and destroys. Header-only containers, so no device and no shader
+    # paths — just the module for the headers.
     add_executable(ResourceHandleManagerTests Tests/ResourceHandleManagerTests.cpp)
     set_target_properties(ResourceHandleManagerTests PROPERTIES FOLDER "Rendering/Tests")
     target_link_libraries(ResourceHandleManagerTests PRIVATE
@@ -1879,8 +2073,10 @@ if(GTest_FOUND OR TARGET GTest::gtest)
 
     # ── RenderGraph (render-graph v2) isolation tests ───────────────────────────────
     # Shared render graph test support (TestSupport/RGPassQuery.h, TestSupport/FramePools.h,
-    # TestSupport/AllocationCountSkip.h): the exact/subtree/family pass-name matchers, shared
-    # frame pools and the count tests' skip rule for suites in
+    # TestSupport/AllocationCountSkip.h, TestSupport/RGRecordStubDevice.h,
+    # TestSupport/RGFrameTestAccess.h): the exact/subtree/family pass-name matchers, shared
+    # frame pools, the count tests' skip rule, a device with no driver and the switch that
+    # records a small test frame on workers, for suites in
     # Rendering and Engine. INTERFACE = include dir only — consumers already
     # link the right engine flavour (Engine.dll import lib OR the static
     # GameEngineRendering), and linking GameEngineRendering from here would
@@ -1916,11 +2112,15 @@ if(GTest_FOUND OR TARGET GTest::gtest)
         Tests/RenderGraph/RGAttachUsageTests.cpp
         Tests/RenderGraph/RGFrameDeviceRebuildTests.cpp
         Tests/RenderGraph/RGRecordTests.cpp
+        Tests/RenderGraph/RGCompiledPlanTests.cpp
+        Tests/RenderGraph/RGIdlePassTests.cpp
+        Tests/RenderGraph/WitnessScheduleTests.cpp
         Tests/RenderGraph/QueueOwnershipTransferExemptionTests.cpp
         Tests/RenderGraph/RGReadbackRingTests.cpp
         Tests/RenderGraph/RGContextTests.cpp
         Tests/RenderGraph/RGProfilingTests.cpp
         Tests/RenderGraph/RGGpuDrivenCoreTests.cpp
+        Tests/RenderGraph/DrawStreamRowPassScheduleTests.cpp
         Tests/RenderGraph/RGPassQueryTests.cpp
         Tests/RenderGraph/RGCopyPipelineTests.cpp
         Tests/RenderGraph/ShaderLoaderFallbackTests.cpp
@@ -1931,12 +2131,16 @@ if(GTest_FOUND OR TARGET GTest::gtest)
     # Include dir (for "Rendering/Core/RenderGraph/..") + module root (for "Tests/RenderGraph/.." test headers).
     target_include_directories(RenderGraphTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Include ${CMAKE_CURRENT_SOURCE_DIR})
     if(RENDERING_HAS_VULKAN)
-        # The retirement regression observes the real backend's timeline wait.
-        target_include_directories(RenderGraphTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Source ${VMA_INCLUDE_DIRS})
+        # The retirement regression observes the real backend's timeline wait. Engine/Tests: the
+        # recording device that logs which list each barrier and submission holds.
+        target_include_directories(RenderGraphTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Source ${VMA_INCLUDE_DIRS}
+                                                            ${CMAKE_SOURCE_DIR}/Engine/Tests)
     endif()
+    # JobSystem: the record-on-worker tests run their passes as jobs of a pool of their own.
     target_link_libraries(RenderGraphTests PRIVATE
         GameEngineRendering
         FileSystemObjects
+        JobSystem
         RenderGraphTestSupport
         GTest::gtest
         GTest::gtest_main
@@ -2121,6 +2325,37 @@ if(GTest_FOUND OR TARGET GTest::gtest)
     add_dependencies(DeviceLifecycleTests CompileShaders)
     add_test(NAME DeviceLifecycleTests COMMAND DeviceLifecycleTests)
 
+    # What a device loss reports: the idle wait's loss and the names of fault addresses.
+    # Losses are injected as result codes; no test faults the GPU.
+    add_executable(DeviceLossReportTests Tests/DeviceLossReportTests.cpp)
+    set_target_properties(DeviceLossReportTests PROPERTIES FOLDER "Rendering/Tests")
+    target_link_libraries(DeviceLossReportTests PRIVATE
+        GameEngineRendering
+        FileSystemObjects
+        GTest::gtest
+        GTest::gtest_main
+    )
+    rendering_test_shader_paths(DeviceLossReportTests)
+    # LogCapture.h: the tests read the loss lines the device logs.
+    target_include_directories(DeviceLossReportTests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_SOURCE_DIR}/Engine/Tests)
+    add_dependencies(DeviceLossReportTests CompileShaders)
+    add_test(NAME DeviceLossReportTests COMMAND DeviceLossReportTests)
+
+    # The record that names a fault address: made-up ranges, no device.
+    add_executable(GpuAddressBindingRecordTests Tests/GpuAddressBindingRecordTests.cpp)
+    set_target_properties(GpuAddressBindingRecordTests PROPERTIES FOLDER "Rendering/Tests")
+    target_link_libraries(GpuAddressBindingRecordTests PRIVATE
+        GameEngineRendering
+        FileSystemObjects
+        GTest::gtest
+        GTest::gtest_main
+    )
+    # Source/Core/GpuAddressBindingRecord.h: the record is internal to the module.
+    target_include_directories(GpuAddressBindingRecordTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME GpuAddressBindingRecordTests COMMAND GpuAddressBindingRecordTests)
+
     # The device reads its fault injection from the environment only when its host
     # allows it (DeviceDesc::allowFaultInjectionFromEnvironment). Pure: no device.
     add_executable(RenderingFaultInjectionFromEnvTests Tests/FaultInjectionFromEnvTests.cpp)
@@ -2167,22 +2402,6 @@ if(GTest_FOUND OR TARGET GTest::gtest)
     add_dependencies(DeferredViewDestroyTimelineTests CompileShaders)
     add_test(NAME DeferredViewDestroyTimelineTests COMMAND DeferredViewDestroyTimelineTests)
 
-    # A2.4-D5: per-thread command-pool free/used lists are level-segregated so a
-    # retired secondary is never handed out as a primary. Device-gated (skips
-    # without a Vulkan device).
-    add_executable(CommandPoolLevelSegregationTests Tests/CommandPoolLevelSegregationTests.cpp)
-    set_target_properties(CommandPoolLevelSegregationTests PROPERTIES FOLDER "Rendering/Tests")
-    target_link_libraries(CommandPoolLevelSegregationTests PRIVATE
-        GameEngineRendering
-        FileSystemObjects
-        GTest::gtest
-        GTest::gtest_main
-    )
-    rendering_test_shader_paths(CommandPoolLevelSegregationTests)
-    target_include_directories(CommandPoolLevelSegregationTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    add_dependencies(CommandPoolLevelSegregationTests CompileShaders)
-    add_test(NAME CommandPoolLevelSegregationTests COMMAND CommandPoolLevelSegregationTests)
-
     # The per-thread command-pool cache is process-wide, so two devices alive at
     # once on one thread must still get separate pool entries. Device-gated
     # (skips without a Vulkan device).
@@ -2198,6 +2417,22 @@ if(GTest_FOUND OR TARGET GTest::gtest)
     target_include_directories(ThreadCommandPoolDeviceIdentityTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     add_dependencies(ThreadCommandPoolDeviceIdentityTests CompileShaders)
     add_test(NAME ThreadCommandPoolDeviceIdentityTests COMMAND ThreadCommandPoolDeviceIdentityTests)
+
+    # The graphics driver DLLs stay loaded until the process ends.
+    if(RENDERING_PLATFORM_WINDOWS)
+        add_executable(VulkanDriverModulePinTests Tests/VulkanDriverModulePinTests.cpp)
+        set_target_properties(VulkanDriverModulePinTests PROPERTIES FOLDER "Rendering/Tests")
+        target_link_libraries(VulkanDriverModulePinTests PRIVATE
+            GameEngineRendering
+            FileSystemObjects
+            GTest::gtest
+            GTest::gtest_main
+        )
+        rendering_test_shader_paths(VulkanDriverModulePinTests)
+        target_include_directories(VulkanDriverModulePinTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/Tests)
+        add_dependencies(VulkanDriverModulePinTests CompileShaders)
+        add_test(NAME VulkanDriverModulePinTests COMMAND VulkanDriverModulePinTests)
+    endif()
 
     # GPU resource lifetime: destruction is always deferred outside teardown.
     # Device-gated — skips when no Vulkan device can be created.
@@ -2519,9 +2754,6 @@ if(RENDERING_HAS_VULKAN)
     if (TARGET RenderingCascadedShadowExample)
         target_include_directories(RenderingCascadedShadowExample PRIVATE ${Vulkan_INCLUDE_DIRS})
     endif()
-    if (RENDERING_ENABLE_GPU_CULLING AND TARGET RenderingVisualCullingExample)
-        target_include_directories(RenderingVisualCullingExample PRIVATE ${Vulkan_INCLUDE_DIRS})
-    endif()
 
     # Add VMA headers for examples that need them
     if(VMA_FOUND)
@@ -2530,9 +2762,6 @@ if(RENDERING_HAS_VULKAN)
         endif()
         if (TARGET RenderingCascadedShadowExample)
             target_include_directories(RenderingCascadedShadowExample PRIVATE ${VMA_INCLUDE_DIRS})
-        endif()
-        if (RENDERING_ENABLE_GPU_CULLING AND TARGET RenderingVisualCullingExample)
-            target_include_directories(RenderingVisualCullingExample PRIVATE ${VMA_INCLUDE_DIRS})
         endif()
     endif()
 endif()
@@ -2571,35 +2800,6 @@ if (TARGET RenderingIntegratedBindlessExample)
         FOLDER "Rendering/Examples"
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>/Examples"
     )
-endif()
-
-if (RENDERING_ENABLE_GPU_CULLING)
-    if (TARGET RenderingGPUSceneExample)
-        set_target_properties(RenderingGPUSceneExample PROPERTIES
-            CXX_STANDARD 20
-            CXX_STANDARD_REQUIRED ON
-            FOLDER "Rendering/Examples"
-            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>/Examples"
-        )
-    endif()
-
-    if (TARGET RenderingGPUCullingExample)
-        set_target_properties(RenderingGPUCullingExample PROPERTIES
-            CXX_STANDARD 20
-            CXX_STANDARD_REQUIRED ON
-            FOLDER "Rendering/Examples"
-            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>/Examples"
-        )
-    endif()
-
-    if (TARGET RenderingVisualCullingExample)
-        set_target_properties(RenderingVisualCullingExample PROPERTIES
-            CXX_STANDARD 20
-            CXX_STANDARD_REQUIRED ON
-            FOLDER "Rendering/Examples"
-            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>/Examples"
-        )
-    endif()
 endif()
 
 if(BUILD_TESTING)
@@ -2847,9 +3047,12 @@ if(GTest_FOUND)
             Tests/ShaderProgramIndexTests.cpp
             Tests/ShaderPackageContainerTests.cpp
             Tests/ShaderSourceCacheTests.cpp
+            Tests/ShaderFilesFromMountedContentTests.cpp
             Tests/SpirvInstructionsTests.cpp
+            Tests/UISdfNonUniformAccessTests.cpp
             Tests/ShaderComposeErrorSurfacingTests.cpp
             Tests/ShaderComposerPackageRootsTests.cpp
+            Tests/MaterialBuildFolderTextTests.cpp
             Tests/ShaderComposerKeywordDiagnosticsTests.cpp
             Tests/ShaderComposerTextureSlotsTests.cpp
             Tests/ShaderComposerVertexModifierTests.cpp
@@ -2862,13 +3065,15 @@ if(GTest_FOUND)
             Tests/SurfaceShaderTemplateTests.cpp
             Tests/ProjectSurfaceSceneGrabTests.cpp
             Tests/ForwardAdapterVariantCompileTests.cpp
+            Tests/VulkanLayeredRenderingTests.cpp
             Tests/VertexDeformationClockTests.cpp
             Tests/DeformationMotionVariantTests.cpp)
-        target_link_libraries(ShaderVariantKeyTests PRIVATE GameEngineRendering FileSystemObjects GTest::gtest GTest::gtest_main)
+        target_link_libraries(ShaderVariantKeyTests PRIVATE GameEngineRendering FileSystemObjects FileSystemTestSupport GTest::gtest GTest::gtest_main)
         # Module-private headers (Source/Materials/Shader/ShaderSourceCache.h) by module path; the
         # engine headers for the projection depth terms (Engine/Rendering/CameraUtils.h); the far form's
         # frame grid (FarFrameGrid.h) by its bare name; the shared test temp folders (TestTempDir.h).
         target_include_directories(ShaderVariantKeyTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_SOURCE_DIR}/Engine/Modules/TerrainGrass/Include
             ${GLSL_HOST_SHIM_DIR} ${CMAKE_CURRENT_BINARY_DIR}/generated ${CMAKE_SOURCE_DIR}/Engine/Include
             ${CMAKE_SOURCE_DIR}/Engine/Source/Engine/Rendering/FarRepresentation ${CMAKE_SOURCE_DIR}/Tests)
         rendering_test_shader_paths(ShaderVariantKeyTests)
@@ -3048,8 +3253,10 @@ if(GTest_FOUND)
         rendering_test_shader_paths(ReflectNestedResourcesTests)
         add_test(NAME ReflectNestedResourcesTests COMMAND $<TARGET_FILE:ReflectNestedResourcesTests>)
 
-        # Expanded metadata coverage tests (stage IO, SSBOs, samplers, local size)
-        add_executable(ShaderReflectionMetadataCoverageTests Tests/ShaderReflectionMetadataCoverageTests.cpp)
+        # Check compiled reflection and the C++ layout mirrors in the same process.
+        add_executable(ShaderReflectionMetadataCoverageTests
+            Tests/ShaderReflectionMetadataCoverageTests.cpp
+            Tests/ShaderReflectionDiffTests.cpp)
         target_link_libraries(ShaderReflectionMetadataCoverageTests PRIVATE GameEngineRendering FileSystemObjects GTest::gtest GTest::gtest_main nlohmann_json::nlohmann_json)
         rendering_test_shader_paths(ShaderReflectionMetadataCoverageTests)
         set_target_properties(ShaderReflectionMetadataCoverageTests PROPERTIES
@@ -3088,7 +3295,11 @@ if(GTest_FOUND)
             FOLDER "Rendering/Tests"
         )
         add_test(NAME ShaderReflectionConflictTests COMMAND $<TARGET_FILE:ShaderReflectionConflictTests>)
-        add_dependencies(ShaderReflectionMetadataCoverageTests CompileShaders)
+        if(TARGET CompileShaderPkgs)
+            add_dependencies(ShaderReflectionMetadataCoverageTests CompileShaderPkgs)
+        else()
+            add_dependencies(ShaderReflectionMetadataCoverageTests CompileShaders)
+        endif()
         add_dependencies(ShaderSpecConstantsReflectionTests CompileShaders)
         add_dependencies(ShaderUBOReflectionTests CompileShaders)
         add_dependencies(ShaderReflectionConflictTests CompileShaders)
@@ -3151,6 +3362,7 @@ if(GTest_FOUND)
         add_executable(ShaderReflectCLIValidationTests Tests/ShaderReflectCLIValidationTests.cpp)
         target_link_libraries(ShaderReflectCLIValidationTests PRIVATE Engine GTest::gtest GTest::gtest_main nlohmann_json::nlohmann_json)
         target_compile_definitions(ShaderReflectCLIValidationTests PRIVATE GE_SHADER_REFLECT_FILENAME="ShaderReflect${CMAKE_EXECUTABLE_SUFFIX}")
+        target_include_directories(ShaderReflectCLIValidationTests PRIVATE ${CMAKE_SOURCE_DIR}/Tests) # TestTempDir.h
         rendering_test_shader_paths(ShaderReflectCLIValidationTests)
         set_target_properties(ShaderReflectCLIValidationTests PROPERTIES
             CXX_STANDARD 20
@@ -3721,6 +3933,18 @@ if(GTest_FOUND)
     add_test(NAME DescriptorSetCacheTests COMMAND $<TARGET_FILE:DescriptorSetCacheTests>)
 endif()
 
+# GPUScene slot buffers on a stub device: which buffers a flush destroys, and when
+if(GTest_FOUND)
+    add_executable(GPUSceneSlotRetireTests Tests/GPUSceneSlotRetireTests.cpp)
+    target_link_libraries(GPUSceneSlotRetireTests PRIVATE GameEngineRendering FileSystemObjects GTest::gtest GTest::gtest_main)
+    set_target_properties(GPUSceneSlotRetireTests PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        FOLDER "Rendering/Tests"
+    )
+    add_test(NAME GPUSceneSlotRetireTests COMMAND $<TARGET_FILE:GPUSceneSlotRetireTests>)
+endif()
+
 # Descriptor writer array tests
 if(GTest_FOUND)
     add_executable(DescriptorWriterArrayTests Tests/DescriptorWriterArrayTests.cpp)
@@ -3740,11 +3964,6 @@ message(STATUS "Bindless buffer example configured for modern GPU-driven buffer 
 message(STATUS "Integrated bindless + render graph example configured for seamless GPU-driven rendering!")
 message(STATUS "Bindless performance test suite configured for comprehensive benchmarking!")
 message(STATUS "GPU Scene Management example configured for Phase 2 GPU-driven rendering!")
-if (RENDERING_ENABLE_GPU_CULLING)
-    message(STATUS "GPU Culling Pipeline example configured for Phase 2 GPU-driven culling!")
-    message(STATUS "Visual GPU Culling example configured for windowed demonstration!")
-    message(STATUS "GPU Culling automated test suite configured for quality assurance!")
-endif()
 
 # Tests (disabled for now)
 # if(RENDERING_BUILD_TESTS)

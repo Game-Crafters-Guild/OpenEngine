@@ -6,6 +6,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "Events/Event.h"
 #include "Projects/ProjectAcquisition.h"
 #include "Projects/ProjectCatalogService.h"
 #include "UI/UIElement.h"
@@ -142,6 +143,7 @@ private:
     // per-card OPFS stats FindProjectSceneThumbnail does on web. Cleared on load.
     std::unordered_map<std::string, std::string> m_ProjectThumbnailPathCache;
     bool m_RecentsLoaded = false; /* Defer LoadRecentProjects until first Show() to avoid blocking startup on Windows/Linux */
+    EventSubscription m_RepairedSubscription;
     bool m_RefreshRecentsPosted = false;
     UIElement* m_RecentProjectsContainer = nullptr;
     UIElement* m_RecentProjectsScroll = nullptr;

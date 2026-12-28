@@ -26,6 +26,8 @@
 //       search.
 //   6 = GE_QuadSearchLanesAmong under a ballot that leaves out quad index a.x (4 = none), a.y the search key; cases
 //       4q to 4q+3 are one quad. Result: x = the mask, y = the quad index this invocation ran at.
+//   8 = can this whole search use the minimum radius? a = maximum depth, reference, cascade, cap world.
+//       b.x = 1 for an uncovered disk. Result: reads, quad index, selected radius, full search radius.
 layout(local_size_x = 64) in;
 
 struct PcssProbeCase
@@ -65,8 +67,10 @@ float FieldDepth(ivec2 c)
 }
 
 // The shared search's depth read (shadow_quad_search.glsl): the one field, for every depthSource.
+int ge_blockerReads = 0;
 float GE_QuadSearchDepth(int depthSource, ivec2 texel)
 {
+    ++ge_blockerReads;
     return FieldDepth(texel);
 }
 
@@ -200,7 +204,7 @@ void main()
     }
     else if (op == 5u)
     {
-        // GE_SampleCascade's PCSS branch with the search of GE_QuadBlockerSearch, against today's.
+        // Compare the full shared search with the per-pixel search.
         vec2 sc = vec2(cos(c.a.w), sin(c.a.w));
         int verdict = EarlyOut(c.a.xy, c.a.z, c.b.xy, f);
         bool needsSearch = verdict == kPcssQueryUndecided;
@@ -226,5 +230,22 @@ void main()
         uint leftOut = 1u << uint(c.a.x + 0.5);
         uint lanes = GE_QuadSearchLanesAmong(uint(c.a.y + 0.5), GE_QuadActiveLanes() & ~leftOut);
         results[i] = vec4(float(lanes), float(gl_SubgroupInvocationID & 3u), 0.0, 0.0);
+    }
+    else if (op == 8u)
+    {
+        uint lanes = GE_QuadSearchLanes(uint(c.a.z));
+        bool minimum = GE_QuadSearchAtMinimum(lanes, c.b.x == 0.0, c.a.x, c.a.y, f.params.x, f.params.y,
+                                              f.params.z, c.a.w);
+        // Low and high receivers sample opposite halves of the field. Count the reads of the selected search,
+        // then run the full search with the same inputs.
+        vec2 uv = vec2(c.a.y, 0.5);
+        float selected = GE_QuadSearchAverageBlocker(lanes, vec2(1, 0), 0, ivec2(kFieldSize), uv, c.a.y,
+                                                      vec2(0), 2.0, minimum ? 0 : 16);
+        int reads = ge_blockerReads;
+        float full = GE_QuadSearchAverageBlocker(lanes, vec2(1, 0), 0, ivec2(kFieldSize), uv, c.a.y,
+                                                  vec2(0), 2.0, 16);
+        results[i] = vec4(float(reads), float(gl_SubgroupInvocationID & 3u),
+                          GE_PcssPenumbraTexels(selected, c.a.y, f.params.x, f.params.y, f.params.z, c.a.w),
+                          GE_PcssPenumbraTexels(full, c.a.y, f.params.x, f.params.y, f.params.z, c.a.w));
     }
 }

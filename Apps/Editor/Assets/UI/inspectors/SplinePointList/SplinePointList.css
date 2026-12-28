@@ -1,0 +1,111 @@
+/* The control points of the Spline inspector (Inspectors/Spline/PointList/SplinePointList.cpp): the list of the
+   points, and under it the value rows of the selected one. */
+
+.spline-point-column {
+	flex-direction: column;
+	min-width: 0;
+}
+
+.spline-point-steps {
+	flex-direction: row;
+	align-items: center;
+	gap: 4px;
+	min-width: 0;
+}
+
+.spline-point-index {
+	flex: 1 1 0;
+	min-width: 0;
+	max-width: 64px;
+}
+
+/* The number box ends where its field ends, so the last number stands beside it. The inspector's least width of a value
+   box (theme/widgets.css) is wider than this field. */
+.spline-point-steps .spline-point-index.int-field .int-field-input {
+	min-width: 0;
+	padding: 4px 8px;
+}
+
+/* The shared ListView: it makes rows only for the points in view. Its height is set from the number of points. It
+   starts under the title of the Control Points header. */
+.spline-point-list-rows {
+	flex-shrink: 0;
+	min-width: 0;
+	margin-left: 22px;
+	margin-bottom: var(--inspector-row-gap);
+}
+
+/* One line with the row plates of the other editor lists (panels/TerrainPanel/TerrainModifierRow.css). */
+.spline-point-row {
+	flex-direction: row;
+	align-items: center;
+	gap: 8px;
+	height: 22px;
+	min-width: 0;
+	overflow: hidden;
+	padding-left: 4px;
+	padding-right: 6px;
+	border-radius: 3px;
+}
+
+.spline-point-row:hover {
+	background-color: var(--ui_color_bg_row_hover);
+}
+
+/* The list sets "selected" on the row it binds; the state has no pseudo-class. */
+.spline-point-row.selected {
+	background-color: var(--ui_color_bg_selected);
+}
+
+.spline-point-row-name {
+	flex-shrink: 0;
+	color: var(--ui_color_text);
+}
+
+/* The location ends at the row's right edge. A narrow panel cuts its end, and the row's tooltip has all of it. */
+.spline-point-row-position {
+	flex-grow: 1;
+	flex-shrink: 1;
+	flex-basis: 0;
+	min-width: 0;
+	text-align: right;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	color: var(--ui_color_text_dim);
+}
+
+/* The name of the selected point over its values. Without a selected point it says what to do. */
+.spline-point-heading {
+	padding-left: 22px;
+	margin-bottom: var(--inspector-row-gap);
+	font-weight: 500;
+	white-space: normal;
+	color: var(--ui_color_text);
+}
+
+.spline-point-heading.no-point {
+	font-weight: normal;
+	color: var(--ui_color_text_dim);
+}
+
+/* The columns of a value row lie under those of the component's rows. Only the text of its label is indented. */
+.spline-point-value-label {
+	box-sizing: border-box;
+	padding-left: 22px;
+}
+
+.inspector-vector3.spline-point-vector {
+	margin-bottom: 0;
+}
+
+/* Only the X letter stands in the gutter beside the label: the first and the last box of a vector keep the edges of the
+   number boxes. */
+.inspector-vector3.spline-point-vector > .vector3-label-x {
+	margin-left: -19px;
+}
+
+/* The foldout supplies the gap before Default Radius. The host rules of a row also set this margin. */
+.spline-point-delete-row {
+	margin-bottom: 0 !important;
+}

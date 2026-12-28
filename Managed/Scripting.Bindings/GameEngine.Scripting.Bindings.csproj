@@ -11,8 +11,9 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AssemblyName>GameEngine.Scripting.Bindings</AssemblyName>
     <RootNamespace>GameEngine.Scripting</RootNamespace>
-    <!-- The XML documentation is what a game developer reads in the editor's completion. The
-         generated records' fields carry no documentation of their own. -->
+    <!-- The XML documentation is what a game developer reads in the editor's completion. Enum
+         values, constants and component fields carry no summary. A component struct, a component
+         enum and a record field carry one only when the header has a /// comment for it. -->
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);CS1591</NoWarn>
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>

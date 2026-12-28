@@ -13,9 +13,9 @@ namespace EditorUI
 class InspectorNotice;
 }
 
-/// The AI Assistant panel's setup notice above the prompt: shown while the connection is not ready,
-/// with the finding, Set up... and Check. Show() sets it from the watch's state any number of
-/// times; a state shown before Bind() shows once the layout binds.
+/// The AI Assistant panel's setup notice above the prompt: shown while the provider is not ready,
+/// with the finding, Open settings and Check setup. Show() sets it from the watch's state any number
+/// of times; a state shown before Bind() shows once the layout binds.
 class AgentSetupNotice
 {
 public:
@@ -25,8 +25,8 @@ public:
     void Bind(UIElement& host, EditorUI::InspectorNotice& notice);
     /// Forgets the elements of a layout that no longer binds; the state is kept for the next Bind().
     void Unbind();
-    /// `checkFirst`: Check is the notice's main action (a login the user fixes outside the editor);
-    /// otherwise Set up... is.
+    /// `checkFirst`: Check setup is the notice's main action (a login the user fixes outside the
+    /// editor); otherwise Open settings is.
     void Show(AgentSetupWatch::State state, const std::string& problem, bool checkFirst);
 
 private:

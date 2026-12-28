@@ -4,11 +4,14 @@
 #include "Assets/AssetLoadStep.h"
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
+#include "Assets/AuthoredLodImport.h"
 #include "Assets/ModelAsset.h"
+#include "Assets/RuntimeAssetMetadata.h"
 #include "Core/EngineLoggerBridge.h"
 #include "Engine/Build/AssetCollector.h"
 #include "Logger/CallbackSink.h"
 #include "Logger/Logger.h"
+#include "ScopedShippedContent.h"
 #include "TestTempDir.h"
 #include "Types/PathUtils.h"
 
@@ -327,6 +330,51 @@ TEST_F(ModelReferenceCollection, GltfImageThatTheLoadReadsShipsAndNotASameNamedF
     EXPECT_TRUE(readImage) << "the model does not read its image from the shipped files";
 }
 
+// The slot table is an import setting, so the model file does not name the material that the table assigns.
+TEST_F(ModelReferenceCollection, AMaterialThatOnlyTheSlotTableOfItsModelNamesShipsWithItsTexture)
+{
+    const fs::path tree = m_ProjectAssets / "Models" / "Tree.gltf";
+    WriteTextFile(tree, R"({"asset": {"version": "2.0"}, "materials": [{"name": "Bark"}]})");
+    const fs::path oak = m_ProjectAssets / "Materials" / "Oak.material";
+    WriteTextFile(oak, R"({"schemaVersion": 3, "materialName": "Oak", "textures": {"Albedo": "Materials/Oak.png"}})");
+    WriteTextFile(m_ProjectAssets / "Materials" / "Oak.png", "PNGDATA");
+    WriteEmptyScene(m_ProjectAssets);
+    Mount();
+    AssetRegistry& registry = m_AssetManager.GetRegistry();
+    ASSERT_TRUE(registry.SetMetaValue(tree, kModelMaterialSlotsMetaKey,
+                                      "[(\"Bark\", 0, [guid=\"" + registry.GetAssetGUID(oak).ToString() + "\"])]"));
+    const AssetManifest manifest = CollectSceneNaming(m_AssetManager, m_ProjectAssets, "Models/Tree.gltf");
+
+    ASSERT_NE(FindByOutputPath(manifest, "Assets/Models/Tree.gltf"), nullptr) << "the model did not ship";
+    EXPECT_NE(FindByOutputPath(manifest, "Assets/Materials/Oak.material"), nullptr)
+        << "the material that the slot table assigns did not ship";
+    EXPECT_NE(FindByOutputPath(manifest, "Assets/Materials/Oak.png"), nullptr)
+        << "the texture of that material did not ship";
+}
+
+// The LOD models that a person selects in the Model Inspector are import settings of the model.
+TEST_F(ModelReferenceCollection, TheLodModelsOfAModelShipWithIt)
+{
+    const fs::path models = m_ProjectAssets / "Models";
+    constexpr const char* kTriangle = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+    for (const char* name : {"Tree.obj", "TreeLow.obj", "TreeFar.obj"})
+        WriteTextFile(models / name, kTriangle);
+    WriteEmptyScene(m_ProjectAssets);
+    Mount();
+    AssetRegistry& registry = m_AssetManager.GetRegistry();
+    ASSERT_TRUE(SaveLodSlotRef(registry, models / "Tree.obj", 1u, registry.GetAssetGUID(models / "TreeLow.obj"), {}));
+    ASSERT_TRUE(SaveLodSlotRef(registry, models / "Tree.obj", 2u, registry.GetAssetGUID(models / "TreeFar.obj"), {}));
+    const AssetManifest filled = CollectSceneNaming(m_AssetManager, m_ProjectAssets, "Models/Tree.obj");
+    EXPECT_NE(FindByOutputPath(filled, "Assets/Models/TreeLow.obj"), nullptr) << "the model of LOD1 did not ship";
+    EXPECT_NE(FindByOutputPath(filled, "Assets/Models/TreeFar.obj"), nullptr) << "the model of LOD2 did not ship";
+
+    // An empty LOD1 ends the chain, so the game does not use the model of LOD2.
+    ASSERT_TRUE(SaveLodSlotRef(registry, models / "Tree.obj", 1u, GUID::Null(), {}));
+    const AssetManifest cleared = CollectSceneNaming(m_AssetManager, m_ProjectAssets, "Models/Tree.obj");
+    EXPECT_NE(FindByOutputPath(cleared, "Assets/Models/Tree.obj"), nullptr) << "the model did not ship";
+    EXPECT_EQ(FindByOutputPath(cleared, "Assets/Models/TreeFar.obj"), nullptr) << "a model after an empty slot shipped";
+}
+
 TEST_F(ModelReferenceCollection, GltfImageThatIsNotThereGivesOneWarningThatNamesTheModelAndTheImage)
 {
     WriteHeroGltf(m_ProjectAssets / "Models" / "Hero" / "Hero.gltf", kHeroGltf);
@@ -429,6 +477,24 @@ TEST_F(ModelReferenceCollection, GltfBufferFileThatIsNotThereGivesOneWarningThat
                                "/Models/Hero/Hero.bin'."),
               std::string::npos)
         << messages[0];
+}
+
+// An exported game holds a glTF's image and buffer in its packed file only: the scan finds them there and gives no
+// warning that they are not there.
+TEST_F(ModelReferenceCollection, GltfImageAndBufferThatOnlyThePackedFileHoldsGiveNoWarning)
+{
+    WriteHeroGltf(m_ProjectAssets / "Models" / "Hero" / "Hero.gltf", kHeroGltf);
+    const FileSystem::ScopedShippedContent shipped(
+        m_Root.Path() / "Content.gepak", fs::weakly_canonical(m_ProjectAssets),
+        {{"Models/Hero/Hero.bin", std::vector<std::uint8_t>(36, 0)}, {"Models/Hero/Hero_albedo.png", {'p'}}});
+    WarningCapture warnings("is not there");
+    Mount();
+    const GUID heroGuid = m_AssetManager.GetRegistry().GetAssetGUID(m_ProjectAssets / "Models" / "Hero" / "Hero.gltf");
+    ASSERT_FALSE(heroGuid.IsNull());
+    (void)m_AssetManager.GetRegistry().GetDependencies(heroGuid);
+
+    const std::vector<std::string> messages = warnings.Messages();
+    EXPECT_TRUE(messages.empty()) << messages.front();
 }
 
 TEST_F(ModelReferenceCollection, GlbExternalBufferShipsWithItsModelAndTheModelLoadsFromTheShippedFiles)
@@ -994,4 +1060,155 @@ TEST_F(ModelReferenceCollection, FbxTextureNamedByItsRealPathUnderALinkedRootShi
         << "the texture the model names by its real path did not ship";
     const std::vector<std::string> messages = warnings.Messages();
     EXPECT_TRUE(messages.empty()) << messages.front();
+}
+
+// The export ships the image files the load reads for URIs with escapes: the files the decoded URIs name.
+TEST_F(ModelReferenceCollection, GltfImageUrisWithEscapesShipTheFilesTheLoadReads)
+{
+    const fs::path heroDir = m_ProjectAssets / "Models" / "Hero";
+    std::string gltf = kHeroGltf;
+    const std::string images = R"([{"uri": "Hero_albedo.png"}])";
+    gltf.replace(gltf.find(images), images.size(), R"([{"uri": "My%20Rock.png"}, {"uri": "Gr\u00fcn.png"}])");
+    WriteTextFile(heroDir / "Hero.gltf", gltf);
+    const float positions[] = {0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+    std::ofstream(heroDir / "Hero.bin", std::ios::binary)
+        .write(reinterpret_cast<const char*>(positions), sizeof(positions));
+    for (const char* image : {"My Rock.png", "Gr\xC3\xBCn.png"})
+        WriteTextFile(heroDir / PathFromUtf8(image), "PNGDATA");
+    WriteTextFile(m_ProjectAssets / "Scenes" / "Field.scene", "[scene name=\"Field\" version=1]\n");
+    Mount();
+    const GUID heroGuid = m_AssetManager.GetRegistry().GetAssetGUID(heroDir / "Hero.gltf");
+    ASSERT_FALSE(heroGuid.IsNull());
+    WriteTextFile(m_ProjectAssets / "Scenes" / "Field.scene",
+                  "[scene name=\"Field\" version=1]\n"
+                  "[resource id=\"hero\" path=\"Models/Hero/Hero.gltf\" guid=\"" + heroGuid.ToString() + "\"]\n");
+
+    AssetCollector collector(m_AssetManager);
+    const AssetManifest manifest = collector.CollectFromScenes({"Scenes/Field.scene"});
+    for (const char* image : {"My Rock.png", "Gr\xC3\xBCn.png"})
+        EXPECT_NE(FindByOutputPath(manifest, std::string("Assets/Models/Hero/") + image), nullptr)
+            << image << " did not ship";
+    EXPECT_TRUE(manifest.unresolvedDependencies.empty());
+}
+
+// The scene that places the model at `model`, its path relative to the assets.
+void WriteFieldSceneOf(const fs::path& assets, const GUID& model, const std::string& path)
+{
+    WriteTextFile(assets / "Scenes" / "Field.scene",
+                  "[scene name=\"Field\" version=1]\n"
+                  "[resource id=\"hero\" path=\"" + path + "\" guid=\"" + model.ToString() + "\"]\n");
+}
+
+// The 36 bytes of Hero.bin: the triangle's positions.
+void WriteHeroBin(const fs::path& file)
+{
+    const float positions[] = {0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+    std::ofstream(file, std::ios::binary).write(reinterpret_cast<const char*>(positions), sizeof(positions));
+}
+
+// Names that are not UTF-8 (a code page 1252 byte, a lone surrogate) do not hide the files the model reads: the export
+// ships its image and its buffer.
+TEST_F(ModelReferenceCollection, GltfWithNamesThatAreNotUtf8ShipsItsImageAndItsBuffer)
+{
+    const fs::path heroDir = m_ProjectAssets / "Models" / "Hero";
+    std::string gltf = kHeroGltf;
+    const std::string nodes = R"("nodes": [{"mesh": 0}])";
+    gltf.replace(gltf.find(nodes), nodes.size(), "\"nodes\": [{\"mesh\": 0, \"name\": \"Caf\xE9\"}, {\"name\": \"Half \\ud83d\"}]");
+    WriteTextFile(heroDir / "Hero.gltf", gltf);
+    WriteHeroBin(heroDir / "Hero.bin");
+    WriteTextFile(heroDir / "Hero_albedo.png", "PNGDATA");
+    WriteTextFile(m_ProjectAssets / "Scenes" / "Field.scene", "[scene name=\"Field\" version=1]\n");
+    Mount();
+    const GUID heroGuid = m_AssetManager.GetRegistry().GetAssetGUID(heroDir / "Hero.gltf");
+    ASSERT_FALSE(heroGuid.IsNull());
+    WriteFieldSceneOf(m_ProjectAssets, heroGuid, "Models/Hero/Hero.gltf");
+
+    AssetCollector collector(m_AssetManager);
+    const AssetManifest manifest = collector.CollectFromScenes({"Scenes/Field.scene"});
+    for (const char* file : {"Hero_albedo.png", "Hero.bin"})
+        EXPECT_NE(FindByOutputPath(manifest, std::string("Assets/Models/Hero/") + file), nullptr)
+            << file << " did not ship";
+}
+
+// An image path that is not UTF-8 names no file: the load's step reads none for it, the dependency scan gives no edge
+// and warns, and the model's other image still ships.
+TEST_F(ModelReferenceCollection, GltfImageNamedByAPathThatIsNotUtf8IsNotReadAndGivesAWarning)
+{
+    const fs::path heroDir = m_ProjectAssets / "Models" / "Hero";
+    std::string gltf = kHeroGltf;
+    const std::string images = R"([{"uri": "Hero_albedo.png"}])";
+    gltf.replace(gltf.find(images), images.size(), "[{\"uri\": \"Hero_albedo.png\"}, {\"uri\": \"Caf\xE9.png\"}]");
+    WriteTextFile(heroDir / "Hero.gltf", gltf);
+    WriteHeroBin(heroDir / "Hero.bin");
+    WriteTextFile(heroDir / "Hero_albedo.png", "PNGDATA");
+    WriteTextFile(m_ProjectAssets / "Scenes" / "Field.scene", "[scene name=\"Field\" version=1]\n");
+    WarningCapture warnings("not UTF-8");
+    Mount();
+    const GUID heroGuid = m_AssetManager.GetRegistry().GetAssetGUID(heroDir / "Hero.gltf");
+    ASSERT_FALSE(heroGuid.IsNull());
+    (void)m_AssetManager.GetRegistry().GetDependencies(heroGuid);
+    const std::vector<std::string> messages = warnings.Messages();
+    ASSERT_FALSE(messages.empty()) << "the scan does not warn";
+    EXPECT_NE(messages[0].find("Hero.gltf"), std::string::npos) << messages[0];
+    EXPECT_NE(messages[0].find("the engine reads no file by that name"), std::string::npos) << messages[0];
+
+    // The step names Hero.bin, so it read the document; a lone surrogate and a percent escape name no file either.
+    std::string stepGltf = gltf;
+    stepGltf.replace(stepGltf.find("\"Caf"), 0, "\"Caf\\ude00.png\"}, {\"uri\": \"Caf%E9.png\"}, {\"uri\": ");
+    const std::vector<uint8> bytes(stepGltf.begin(), stepGltf.end());
+    bool namesTheBuffer = false;
+    for (const AssetLoadFile& file : HeroLoadStepFiles(m_AssetManager, bytes, heroDir / "Hero.gltf"))
+    {
+        namesTheBuffer = namesTheBuffer || file.Path.filename() == "Hero.bin";
+        EXPECT_EQ(PathToUtf8(file.Path).find("Caf"), std::string::npos) << "the step reads " << PathToUtf8(file.Path);
+    }
+    EXPECT_TRUE(namesTheBuffer) << "the step names no file: the decode reads the disk";
+
+    WriteFieldSceneOf(m_ProjectAssets, heroGuid, "Models/Hero/Hero.gltf");
+    AssetCollector collector(m_AssetManager);
+    const AssetManifest manifest = collector.CollectFromScenes({"Scenes/Field.scene"});
+    EXPECT_NE(FindByOutputPath(manifest, "Assets/Models/Hero/Hero_albedo.png"), nullptr) << "the good image did not ship";
+    EXPECT_TRUE(manifest.unresolvedDependencies.empty()) << "the scan gives an edge to a file the path does not name";
+}
+
+// A buffer path that is not UTF-8 names no file: the load's step does not read one for it, and still names the model's
+// other buffer.
+TEST_F(ModelReferenceCollection, GltfBufferNamedByAPathThatIsNotUtf8IsNotReadByTheLoadStep)
+{
+    const fs::path heroDir = m_ProjectAssets / "Models" / "Hero";
+    fs::create_directories(heroDir);
+    WriteHeroBin(heroDir / "Hero.bin");
+    Mount();
+    std::string gltf = kHeroGltf;
+    const std::string buffers = R"([{"byteLength": 36, "uri": "Hero.bin"}])";
+    gltf.replace(gltf.find(buffers), buffers.size(),
+                 "[{\"byteLength\": 36, \"uri\": \"Hero.bin\"}, {\"byteLength\": 36, \"uri\": \"Caf\xE9.bin\"}, "
+                 "{\"byteLength\": 36, \"uri\": \"Caf\\ude00.bin\"}, {\"byteLength\": 36, \"uri\": \"Caf%E9.bin\"}]");
+    const std::vector<uint8> bytes(gltf.begin(), gltf.end());
+    bool namesTheBuffer = false;
+    for (const AssetLoadFile& file : HeroLoadStepFiles(m_AssetManager, bytes, heroDir / "Hero.gltf"))
+    {
+        namesTheBuffer = namesTheBuffer || file.Path.filename() == "Hero.bin";
+        EXPECT_EQ(PathToUtf8(file.Path).find("Caf"), std::string::npos) << "the step reads " << PathToUtf8(file.Path);
+    }
+    EXPECT_TRUE(namesTheBuffer) << "the step names no file: the decode reads the disk";
+}
+
+// The warning for an image that is not there gives the image's path as text, its JSON escapes undone.
+TEST_F(ModelReferenceCollection, GltfImageThatIsNotThereIsNamedInTheWarningByItsDecodedText)
+{
+    const fs::path heroDir = m_ProjectAssets / "Models" / "Hero";
+    std::string gltf = kHeroGltf;
+    const std::string images = R"([{"uri": "Hero_albedo.png"}])";
+    gltf.replace(gltf.find(images), images.size(), R"([{"uri": "H\u00e9ro.png"}])");
+    WriteHeroGltf(heroDir / "Hero.gltf", gltf);
+    WarningCapture warnings("which is not there");
+    Mount();
+    const GUID heroGuid = m_AssetManager.GetRegistry().GetAssetGUID(heroDir / "Hero.gltf");
+    ASSERT_FALSE(heroGuid.IsNull());
+    (void)m_AssetManager.GetRegistry().GetDependencies(heroGuid);
+
+    const std::vector<std::string> messages = warnings.Messages();
+    ASSERT_EQ(messages.size(), 1u) << "a missing image of a model gives one warning";
+    EXPECT_NE(messages[0].find("names the image 'H\xC3\xA9ro.png'"), std::string::npos) << messages[0];
 }

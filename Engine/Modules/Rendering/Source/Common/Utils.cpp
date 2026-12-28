@@ -1,7 +1,10 @@
 #include "Rendering/Common/Utils.h"
 #include "Rendering/Core/Device.h"
 
+#include "FileSystem/Content/ContentSources.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
+#include "Types/ByteBuffer.h"
 
 #include <chrono>
 #include <fstream>
@@ -52,21 +55,12 @@ bool FileExists(const std::string& path) noexcept
     return std::filesystem::exists(path, ec);
 }
 
-std::vector<uint8_t> ReadFile(const std::string& path)
+std::vector<uint8_t> ReadFile(const std::filesystem::path& path)
 {
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
-    if (!file.is_open())
-    {
+    ByteBuffer bytes;
+    if (!ReadFileBytesShared(path, bytes))
         return {};
-    }
-
-    size_t size = file.tellg();
-    file.seekg(0, std::ios::beg);
-
-    std::vector<uint8_t> data(size);
-    file.read(reinterpret_cast<char*>(data.data()), size);
-
-    return data;
+    return std::vector<uint8_t>(bytes.Data(), bytes.Data() + bytes.Size());
 }
 
 bool WriteFile(const std::string& path, const std::vector<uint8_t>& data)
@@ -95,7 +89,7 @@ std::optional<std::vector<uint8_t>> TryLoadShaderBlob(const char* name)
             return out;
     }
 
-    const std::string resolved = ResolveShaderPath(name);
+    const std::filesystem::path resolved = ResolveShaderPath(name);
     if (!resolved.empty())
         return ReadFile(resolved);
     return std::nullopt;
@@ -143,7 +137,7 @@ std::vector<uint8_t> LoadShaderFile(const char* name)
     return {};
 }
 
-std::string ResolveShaderPath(const char* name)
+std::filesystem::path ResolveShaderPath(const char* name)
 {
     namespace fs = std::filesystem;
     if (!name || !name[0])
@@ -152,12 +146,7 @@ std::string ResolveShaderPath(const char* name)
     fs::path in(name);
 
     if (in.is_absolute())
-    {
-        std::error_code ec;
-        if (fs::exists(in, ec))
-            return in.string();
-        return {};
-    }
+        return FileSystem::ContentOrDiskHasFile(in) ? in : fs::path{};
 
     if (!g_shaderPathResolver)
     {
@@ -166,14 +155,9 @@ std::string ResolveShaderPath(const char* name)
         return {};
     }
 
-    fs::path resolved = g_shaderPathResolver(in);
-    if (!resolved.empty())
-    {
-        std::error_code ec;
-        if (fs::exists(resolved, ec))
-            return resolved.string();
-    }
-
+    const fs::path resolved = g_shaderPathResolver(in);
+    if (!resolved.empty() && FileSystem::ContentOrDiskHasFile(resolved))
+        return resolved;
     return {};
 }
 

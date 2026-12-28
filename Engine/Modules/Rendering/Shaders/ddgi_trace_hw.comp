@@ -3,27 +3,22 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
-// DDGI hardware ray-query trace kernel (M2, single grid, diffuse only).
-// One workgroup per probe (probeBase + gl_WorkGroupID.x), GE_DDGI_TRACE_THREADS
-// threads striding over the probe's rays (so raysPerProbe may exceed the
-// workgroup width).
-// Ray directions are a spherical-Fibonacci set (Includes/ddgi_common.glsl's
-// GE_DDGIRayDirection — shared verbatim with ddgi_blend.comp, which must
-// reconstruct the SAME directions for its cosine-weighted gather), rotated by
-// the frameIndex epoch's basis: identity under DDGIJitterMode::Gated (fixed
-// set, flicker-free), a fresh random rotation per tick under MonteCarlo. Infinite
-// bounce: a hit reads the PREVIOUS frame's uploaded probe field at its own
-// position (no recursive tracing) — the same trick the ported library uses.
-// That fetch is Includes/ddgi_hit_shade.glsl's GE_DDGISampleBounce, shared
-// with ddgi_trace_sw.comp and matching the forward consumer's gather.
-//
-// The TLAS is a real descriptor binding (DescriptorType::AccelerationStructure),
-// not an accelerationStructureEXT(uvec2) address cast: MSL's
-// raytracing::acceleration_structure is always resource-bound, so SPIRV-Cross
-// cannot translate OpConvertUToAccelerationStructureKHR at all. A descriptor
-// binding is the one form both Vulkan and Metal can carry.
+// DDGI hardware ray-query trace kernel (one workgroup per probe, 64 threads striding rays).
+// When GIWorldRadianceCache is active, shaded static probe hits read cached cell radiance;
+// non-static hits, misses, failed inserts, and unshaded cells run per-hit direct NEE.
 
 #include "Includes/ddgi_hit_shade.glsl"
+#define GE_GI_CACHE_PARAMS_BINDING 10
+#define GE_GI_CACHE_CHECK_BINDING 11
+#define GE_GI_CACHE_PAYLOAD_BINDING 12
+#define GE_GI_CACHE_WORKLIST_BINDING 13
+#define GE_GI_CACHE_NONSTATIC_MASK_BINDING 24
+#include "Includes/gi_cache_common.glsl"
+#define GE_GI_LIGHT_GRID_PARAMS_BINDING 20
+#define GE_GI_LIGHT_GRID_CELL_META_BINDING 21
+#define GE_GI_LIGHT_GRID_CELL_INDICES_BINDING 22
+#define GE_GI_LIGHT_GRID_TEMPORAL_BINDING 23
+#include "Includes/gi_light_grid_common.glsl"
 
 const uint GE_DDGI_TRACE_THREADS = 64u;
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
@@ -58,9 +53,9 @@ layout(std430, set = 0, binding = 19) readonly buffer DDGISkinnedGeomRows
 
 layout(std430, set = 0, binding = 7) buffer DDGIRayBuffer
 {
-    // xyz = radiance, w = hitT. Negative w encodes: -1 = true miss (sky
-    // already resolved into rgb); a future glossy pass (M6) may add further
-    // negative-encoded classes, mirroring the ported library's convention.
+    // xyz = radiance, w = hitT. Negative w encodes: GE_DDGI_RAY_MISS (-1) = true
+    // miss (sky already resolved into rgb); w <= -GE_DDGI_RAY_BACKFACE_OFFSET (-2)
+    // = single-sided back-face hit (rgb = 0, distance = -w - 2).
     vec4 ge_ddgiRays[];
 };
 
@@ -77,6 +72,55 @@ GE_DDGIGridInfo GE_DDGIBuildGridInfo()
     g.hysteresis = DDGIParams.uParams0.z;
     g.intensity = DDGIParams.uParams0.w;
     return g;
+}
+
+// Evaluates directional lights plus local lights from the hit's world light-grid cell.
+// Falls back to the full light array when the hit is outside cascade 7 or the grid is disabled.
+vec3 GE_DDGIEvaluateDirectNEELightGrid(accelerationStructureEXT tlas, vec3 hitPosWS, vec3 hitNormalWS,
+                                       vec3 albedo, uint lightCount, float traceBiasWS)
+{
+    if (GILightGridParams.uGridConfig.w == 0u)
+        return GE_DDGIEvaluateDirectNEE(tlas, hitPosWS, hitNormalWS, albedo, lightCount, traceBiasWS);
+
+    uint cascade = 0u;
+    uint cellFlat = 0u;
+    if (!GE_GILightGridLocateCell(hitPosWS, cascade, cellFlat))
+        return GE_DDGIEvaluateDirectNEE(tlas, hitPosWS, hitNormalWS, albedo, lightCount, traceBiasWS);
+
+    vec3 result = vec3(0.0);
+    uint dirCount = min(GILightGridParams.uLightCounts.w, 4u);
+    for (uint d = 0u; d < dirCount; ++d)
+    {
+        uint dirIdx = GILightGridParams.uDirectionalIndices[d];
+        if (dirIdx < lightCount)
+            result += GE_DDGIEvaluateSingleLightNEE(tlas, hitPosWS, hitNormalWS, albedo, dirIdx,
+                                                    traceBiasWS, -1.0);
+    }
+
+    uint maxLightsPerCell = min(GILightGridParams.uGridConfig.y, 64u);
+    uint cellLightCount = min(ge_giCellMeta[cellFlat].x & GE_GI_CELL_COUNT_MASK, maxLightsPerCell);
+    uint cellBase = cellFlat * maxLightsPerCell;
+    for (uint k = 0u; k < cellLightCount; ++k)
+    {
+        uint localIdx = ge_giCellIndices[cellBase + k];
+        if (localIdx >= lightCount)
+            continue;
+        float temporalIntensity = -1.0;
+        if (localIdx < GILightGridParams.uLightCounts.y)
+        {
+            GE_GILightTemporal temporal = ge_giLightTemporal[localIdx];
+            uint type = ge_ddgiLights[localIdx].meta.x;
+            if (type == 3u)
+                temporalIntensity = temporal.CurrentIntensity > 1.0e-6
+                                        ? (temporal.MeanIntensity / temporal.CurrentIntensity)
+                                        : 0.0;
+            else
+                temporalIntensity = temporal.MeanIntensity;
+        }
+        result += GE_DDGIEvaluateSingleLightNEE(tlas, hitPosWS, hitNormalWS, albedo, localIdx,
+                                                traceBiasWS, temporalIntensity);
+    }
+    return result;
 }
 
 // Shades one ray of one probe and writes its slot of the ray buffer.
@@ -97,14 +141,50 @@ void GE_DDGITraceRay(GE_DDGIGridInfo grid, int probeIdx, vec3 probePosWS, uint r
         // Miss: sky irradiance in the ray direction. Resolved once here
         // (rather than deferred to the blend pass) so the blend kernel never
         // needs the sky binding at all.
-        ge_ddgiRays[outIdx] = vec4(GE_DDGISampleSkyMiss(dir, DDGIParams.uParams1.z), -1.0);
+        ge_ddgiRays[outIdx] = vec4(GE_DDGISampleSkyMiss(dir, DDGIParams.uParams1.z), GE_DDGI_RAY_MISS);
         return;
     }
+
     float hitT = rayQueryGetIntersectionTEXT(rq, true);
     int instanceIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
     uint primitiveIdx = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
 
-    GE_DDGIInstance inst = ge_ddgiInstances[instanceIdx];
+    GE_DDGIInstance inst;
+    if (!GE_DDGITryFetchInstance(uint(instanceIdx), inst))
+    {
+        // Back-face hits come from buried probes underneath terrain: contribute zero radiance
+        // while preserving hit distance per the three-way DDGI ray distance contract.
+        if (!rayQueryGetIntersectionFrontFaceEXT(rq, true))
+        {
+            ge_ddgiRays[outIdx] = vec4(0.0, 0.0, 0.0, GE_DDGIEncodeBackfaceDistance(hitT));
+            return;
+        }
+        // Terrain hits have no material row: shade them with a fixed albedo and an up normal.
+        const vec3 kNeutralTerrainAlbedo = vec3(0.35);
+        vec3 hitPosWS = probePosWS + dir * hitT;
+        vec3 hitNormalWS = vec3(0.0, 1.0, 0.0);
+        float traceBias = grid.minCellWS * GE_DDGI_TRACE_SURFACE_BIAS_CELL;
+        vec3 direct = GE_DDGIEvaluateDirectNEELightGrid(uTlas, hitPosWS, hitNormalWS,
+                                                        kNeutralTerrainAlbedo,
+                                                        DDGIParams.uDispatch0.w, traceBias);
+        vec3 bounce = GE_DDGIShapeBounce(kNeutralTerrainAlbedo, DDGIParams.uGridSizeWS.w,
+                                         GE_DDGISampleBounce(grid, hitPosWS, hitNormalWS,
+                                                             DDGIParams.uParams1.y,
+                                                             DDGIParams.uParams1.w, depthOctRes),
+                                         DDGIParams.uParams1.x);
+        ge_ddgiRays[outIdx] = vec4(direct + bounce, hitT);
+        return;
+    }
+    bool frontFace = rayQueryGetIntersectionFrontFaceEXT(rq, true);
+    bool doubleSided = (inst.flags & GE_DDGI_INSTANCE_FLAG_DOUBLE_SIDED) != 0u;
+    if (!frontFace && !doubleSided)
+    {
+        // Single-sided back-face hit: contribute zero radiance (prevents interior/back-wall
+        // light leaks) while preserving the real hit distance for Chebyshev visibility moments.
+        ge_ddgiRays[outIdx] = vec4(0.0, 0.0, 0.0, GE_DDGIEncodeBackfaceDistance(hitT));
+        return;
+    }
+
     uint skinnedRow = uint(instanceIdx) < uint(ge_ddgiSkinnedRowMap.length())
                           ? ge_ddgiSkinnedRowMap[instanceIdx]
                           : 0xFFFFFFFFu;
@@ -113,18 +193,69 @@ void GE_DDGITraceRay(GE_DDGIGridInfo grid, int probeIdx, vec3 probePosWS, uint r
     mat3 normalMatrix = mat3(inst.normalMatrixCol0.xyz, inst.normalMatrixCol1.xyz,
                              inst.normalMatrixCol2.xyz);
     vec3 hitNormalWS = GE_DDGITriangleNormalWS(mesh, primitiveIdx, normalMatrix);
-    // Face the normal toward the incoming ray (BLAS triangles carry no
-    // facing-cull guarantee here — GE_TriangleFacingCullDisable is set for
-    // occlusion rays only, this trace hits front AND back faces).
+    // Double-sided back-face hits shade from the opposite side, so face the
+    // normal toward the incoming ray.
     if (dot(hitNormalWS, dir) > 0.0)
         hitNormalWS = -hitNormalWS;
 
     vec3 hitPosWS = probePosWS + dir * hitT;
+    // 8-bit rigid-body frame index reserved for per-body local-frame cell keys (0 = world static frame).
+    uint bodyId = 0u;
+    bool hitNonStatic = (skinnedRow != 0xFFFFFFFFu) || (inst.skinPaletteOffset != 0u) ||
+                        GE_GICacheIsNonStaticInstance(uint(instanceIdx));
+
+    // Hardware L2 World Radiance Cache consumer: evaluate cached cell radiance with current sun
+    // and skip the per-hit light loop and material atlas read on static cache hits.
+    // Non-static hits (SubProbeMover, Mover, Skinned) bypass cache lookup & insertion and shade directly.
+    if (GICacheParams.uConfig.w != 0u && !hitNonStatic)
+    {
+        uint capacity = GICacheParams.uConfig.x;
+        uint level = GE_GICacheLevelForHit(hitPosWS, hitT);
+        uint needSubBit = 0u;
+        uint primSlot = GE_GI_CACHE_INVALID_SLOT;
+        uint slot = GE_GICacheLookupWithSplit(hitPosWS, hitNormalWS, level, bodyId, capacity,
+                                              needSubBit, primSlot);
+        if (slot != GE_GI_CACHE_INVALID_SLOT)
+        {
+            uint frameStamp16 = GICacheParams.uMisc.x & 0xFFFFu;
+            uint p11 = ge_giCachePayload[11u * capacity + slot];
+            if ((p11 >> 16u) != frameStamp16)
+                ge_giCachePayload[11u * capacity + slot] = (p11 & 0xFFFFu) | (frameStamp16 << 16u);
+            uint p6 = ge_giCachePayload[6u * capacity + slot];
+            if (GE_GICacheIsUnshaded(p6))
+            {
+                // Unshaded cell (never received a shade pass yet): evaluate direct NEE and shaped
+                // probe bounce using the cell's stored diffuse and emission so cold cuts never dip black.
+                vec3 cellDiff;
+                uint cellLvl, cellFlags;
+                GE_GICacheUnpackDiffuseLevelFlags(ge_giCachePayload[4u * capacity + slot], cellDiff,
+                                                  cellLvl, cellFlags);
+                vec3 cellEmit = GE_UnpackRGB9E5(ge_giCachePayload[5u * capacity + slot]);
+                vec3 cellP = GE_UnpackRGB9E5(ge_giCachePayload[10u * capacity + slot]);
+                if (ge_giCachePayload[10u * capacity + slot] == 0u)
+                {
+                    cellP = GE_DDGISampleBounce(grid, hitPosWS, hitNormalWS, DDGIParams.uParams1.y,
+                                                DDGIParams.uParams1.w, depthOctRes);
+                }
+                float traceBias = grid.minCellWS * GE_DDGI_TRACE_SURFACE_BIAS_CELL;
+                vec3 direct = GE_DDGIEvaluateDirectNEELightGrid(uTlas, hitPosWS, hitNormalWS, cellDiff,
+                                                                DDGIParams.uDispatch0.w, traceBias);
+                vec3 bounce = GE_DDGIShapeBounce(cellDiff, DDGIParams.uGridSizeWS.w, cellP,
+                                                 DDGIParams.uParams1.x);
+                ge_ddgiRays[outIdx] = vec4(direct + cellEmit + bounce, hitT);
+                return;
+            }
+            vec3 rad = GE_GICacheEvaluateRadiance(slot, capacity, GICacheParams.uSunDirWS.xyz,
+                                                  GICacheParams.uSunRadiance.rgb,
+                                                  DDGIParams.uGridSizeWS.w, DDGIParams.uParams1.x);
+            ge_ddgiRays[outIdx] = vec4(rad, hitT);
+            return;
+        }
+    }
+
     GE_DDGIMaterialData mat =
         ge_ddgiMaterials[GE_MATERIAL_ROW_INDEX(ge_ddgiMaterials, inst.materialIndex)];
     vec3 albedo = GE_DDGIMatBaseColor(mat).rgb;
-    // Authored emission (colour x nits) folded to scene-linear by the reference-
-    // white anchor, matching the raster surface and the software lane's CPU bake.
     vec3 emissive = GE_DDGIMatEmission(mat).rgb * (GE_DDGIMatEmission(mat).w * (1.0 / GE_EMISSION_PAPERWHITE_NITS));
 
     // Textured albedo and emission — the terms that actually carry colour
@@ -133,26 +264,88 @@ void GE_DDGITraceRay(GE_DDGIGridInfo grid, int probeIdx, vec3 probePosWS, uint r
     // most authored content. Keyed by the SAME materialIndex as the param block
     // above, and sampling the SAME atlas through the SAME single uv transform
     // the software lane uses, so the two lanes shade a hit identically.
-    GE_DDGIMaterialMapRecord maps = ge_ddgiMapTable[inst.materialIndex];
+    GE_DDGIMaterialMapRecord maps =
+        ge_ddgiMapTable[GE_MATERIAL_ROW_INDEX(ge_ddgiMapTable, inst.materialIndex)];
     vec2 hitUV = GE_DDGITriangleUV(mesh, primitiveIdx,
                                    rayQueryGetIntersectionBarycentricsEXT(rq, true));
-    vec2 mapUV = hitUV * maps.UvTransform.xy + maps.UvTransform.zw;
-    albedo = GE_DDGIApplyAlbedoMap(albedo, maps.Layers.x, mapUV);
-    emissive = GE_DDGIApplyEmissiveMap(emissive, maps.Layers.y, mapUV);
-    // Published as a sphere-proxy light (GPUInstance flag bit 6), so the NEE
-    // loop already delivers this surface's energy to every probe. Adding it
-    // again here would count it twice — and the result would look BRIGHTER,
-    // which is exactly why this exclusion is not optional.
-    if ((inst.flags & GE_DDGI_INSTANCE_FLAG_GI_EMITTER) != 0u)
+    vec2 mapUV = GE_TransformUV(hitUV, mat.TextureST[0], mat.TextureST2[0]);
+    float hitFootprint = (GICacheParams.uConfig.w != 0u && !hitNonStatic)
+                             ? GE_GICacheCellSize(GE_GICacheLevelForHit(hitPosWS, hitT))
+                             : max(hitT, grid.minCellWS) * (2.0 / sqrt(max(float(raysPerProbe), 1.0)));
+    float mapLod = GE_DDGIMapLod(hitFootprint, mat.TextureST[0], mat.TextureST2[0]);
+    albedo = GE_DDGIResolveDiffuseAlbedo(albedo, GE_DDGIMatMetalRough(mat).x,
+                                         maps.Layers.x, maps.Layers.z, mapUV, mapLod);
+    emissive = GE_DDGIApplyEmissiveMapLod(emissive, maps.Layers.y, mapUV, mapLod);
+    // Published as a sphere-proxy light (GPUInstance flag bit 6), so per-hit emission is excluded.
+    bool isEmitter = (inst.flags & GE_DDGI_INSTANCE_FLAG_GI_EMITTER) != 0u;
+    if (isEmitter)
         emissive = vec3(0.0);
-    albedo = GE_DDGIDiffuseAlbedo(albedo,
-                                  GE_DDGIApplyMetallicMap(GE_DDGIMatMetalRough(mat).x, maps.Layers.z, mapUV));
+
+    if (GICacheParams.uConfig.w != 0u && !hitNonStatic)
+    {
+        vec3 probeTermP = GE_DDGISampleBounce(grid, hitPosWS, hitNormalWS, DDGIParams.uParams1.y,
+                                              DDGIParams.uParams1.w, depthOctRes);
+        uint capacity = GICacheParams.uConfig.x;
+        uint level = GE_GICacheLevelForHit(hitPosWS, hitT);
+        uint needSubBit = 0u;
+        uint primSlot = GE_GI_CACHE_INVALID_SLOT;
+        uint existing = GE_GICacheLookupWithSplit(hitPosWS, hitNormalWS, level, bodyId, capacity,
+                                                  needSubBit, primSlot);
+        if (existing == GE_GI_CACHE_INVALID_SLOT)
+        {
+            uint h1, chk;
+            ivec3 secOff;
+            vec3 locInSec;
+            uvec3 locCell;
+            GE_GICacheComputeKey(hitPosWS, hitNormalWS, level, bodyId, needSubBit,
+                                 h1, chk, secOff, locInSec, locCell);
+            uint cBase = (GICacheParams.uStateFlags.w & 1u) * GE_GI_COUNTER_SLOT_STRIDE;
+            if (all(greaterThanEqual(secOff, ivec3(-512))) && all(lessThanEqual(secOff, ivec3(511))))
+            {
+                bool inserted = false;
+                uint newSlot = GE_GICacheFindOrInsertSlot(h1, chk, capacity, inserted);
+                if (newSlot == GE_GI_CACHE_INVALID_SLOT)
+                {
+                    atomicAdd(ge_giCacheWorklists[cBase + GE_GI_CNT_FAILED_INSERTS], 1u);
+                }
+                else if (inserted)
+                {
+                    uint flags4 = ((needSubBit == 0u) ? GE_GI_CELL_FLAG_UNTESTED_SPLIT : 0u) |
+                                  (isEmitter ? GE_GI_CELL_FLAG_IS_EMITTER : 0u);
+                    uint gen8 = GICacheParams.uStateFlags.x & 0xFFu;
+                    // Publish Plane 6 atomically with STAMP_LIVE_GEN for same-frame GI.CacheEvict.
+                    GE_GICacheWriteNewCell(newSlot, capacity, secOff, locInSec, hitNormalWS, bodyId,
+                                           albedo, emissive, level, flags4, gen8, probeTermP,
+                                           GICacheParams.uMisc.x, GE_GI_P6_STAMP_LIVE_GEN);
+                    if (needSubBit == 1u && primSlot != GE_GI_CACHE_INVALID_SLOT &&
+                        (atomicOr(ge_giCachePayload[6u * capacity + primSlot], 0u) & GE_GI_P6_PAYLOAD_READY) != 0u)
+                    {
+                        atomicOr(ge_giCachePayload[4u * capacity + primSlot],
+                                 GE_GI_CELL_FLAG_HAS_SIBLING << 28u);
+                    }
+                }
+            }
+            else
+            {
+                atomicAdd(ge_giCacheWorklists[cBase + GE_GI_CNT_FAILED_INSERTS], 1u);
+            }
+        }
+        // Cache misses and failed inserts evaluate direct NEE immediately so camera cuts and
+        // saturated probe windows never lose direct lighting (steady-state shaded hits stay 0-NEE).
+        float traceBias = grid.minCellWS * GE_DDGI_TRACE_SURFACE_BIAS_CELL;
+        vec3 direct = GE_DDGIEvaluateDirectNEELightGrid(uTlas, hitPosWS, hitNormalWS, albedo,
+                                                        DDGIParams.uDispatch0.w, traceBias);
+        vec3 initBounce = GE_DDGIShapeBounce(albedo, DDGIParams.uGridSizeWS.w, probeTermP,
+                                             DDGIParams.uParams1.x);
+        ge_ddgiRays[outIdx] = vec4(direct + emissive + initBounce, hitT);
+        return;
+    }
 
     float traceBias = grid.minCellWS * GE_DDGI_TRACE_SURFACE_BIAS_CELL;
-    vec3 direct = GE_DDGIEvaluateDirectNEE(uTlas, hitPosWS, hitNormalWS, albedo,
-                                           DDGIParams.uDispatch0.w, traceBias);
+    vec3 direct = GE_DDGIEvaluateDirectNEELightGrid(uTlas, hitPosWS, hitNormalWS, albedo,
+                                                    DDGIParams.uDispatch0.w, traceBias);
     // Recursive bounce, shaped by the ONE shared implementation both lanes
-    // call (Includes/ddgi_hit_shade.glsl's GE_DDGIShapeBounce) — it carries
+    // call (Includes/ddgi_common.glsl's GE_DDGIShapeBounce) — it carries
     // the convergence argument, the hue-preserving gain bound and the
     // firefly ceiling, and it is the only place either kernel may shape this
     // term. BounceIntensity rides in uGridSizeWS.w, the radiance clamp in
@@ -164,7 +357,6 @@ void GE_DDGITraceRay(GE_DDGIGridInfo grid, int probeIdx, vec3 probePosWS, uint r
                                                          DDGIParams.uParams1.y,
                                                          DDGIParams.uParams1.w, depthOctRes),
                                      DDGIParams.uParams1.x);
-
     ge_ddgiRays[outIdx] = vec4(direct + emissive + bounce, hitT);
 }
 

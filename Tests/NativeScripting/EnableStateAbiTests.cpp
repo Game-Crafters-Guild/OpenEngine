@@ -8,6 +8,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
@@ -105,6 +106,34 @@ TEST(EnableStateAbi, TheInterfaceResolvesTheSameTagAsTheTypedApi)
               GE_Result_Ok);
     EXPECT_EQ(disabledId, GameEngine::ECS::GetComponentTypeId<GameEngine::ECS::Disabled>())
         << "the managed entity switch resolves the tag by this name";
+}
+
+// A managed side that has the version and the size of this table finds IncludeDisabled in its last place.
+TEST(EnableStateAbi, TheLastFunctionOfTheTableMakesAQueryVisitWhatIsOff)
+{
+    const GE_ECS_Interface_v4* iface = Interface();
+    ASSERT_NE(iface, nullptr);
+    EXPECT_EQ(iface->abiVersion, GE_ECS_ABI_VERSION_ENCODE(4u, 2u));
+    EXPECT_EQ(offsetof(GE_ECS_Interface_v4, CachedQueryIncludeDisabled) + sizeof(void*), sizeof(GE_ECS_Interface_v4));
+    ASSERT_NE(iface->CachedQueryIncludeDisabled, nullptr);
+    EXPECT_EQ(iface->CachedQueryIncludeDisabled(0), GE_Result_InvalidArg);
+
+    using EnableStateAbiTestTypes::Switchable;
+    GameEngine::ECS::AutoComponentRegistrar<Switchable>::EnsureRegistered();
+    World world(nullptr);
+    const GameEngine::ECS::EntityHandle entity = world.CreateEntity();
+    world.AddComponentImmediate(entity, Switchable{});
+    world.SetEntityEnabledImmediate(entity, false);
+    const GE_ECS_ComponentTypeId required = GameEngine::ECS::GetComponentTypeId<Switchable>();
+    GE_Handle query = 0;
+    ASSERT_EQ(iface->CachedQueryCreate(HandleOf(&world), &required, 1, nullptr, 0, &query), GE_Result_Ok);
+    uint32_t archetypes = 0;
+    ASSERT_EQ(iface->CachedQueryReset(query, &archetypes), GE_Result_Ok);
+    EXPECT_EQ(archetypes, 0u);
+    ASSERT_EQ(iface->CachedQueryIncludeDisabled(query), GE_Result_Ok);
+    ASSERT_EQ(iface->CachedQueryReset(query, &archetypes), GE_Result_Ok);
+    EXPECT_EQ(archetypes, 1u);
+    EXPECT_EQ(iface->CachedQueryDestroy(query), GE_Result_Ok);
 }
 
 TEST(EnableStateAbi, ANotToggleableComponentHasNoTag)

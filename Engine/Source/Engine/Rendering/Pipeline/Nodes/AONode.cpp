@@ -1,10 +1,11 @@
 #include "Engine/Rendering/Pipeline/Nodes/AONode.h"
 
-#include "Engine/Rendering/Pipeline/Nodes/PipelineNodeUtils.h"
+#include "Engine/Rendering/DDGIProbeFeature.h"
 #include "Engine/Rendering/Pipeline/RenderPipeline.h"
 #include "Engine/Rendering/PostProcessSettings.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Logger/Logger.h"
+#include "Mathematics/Interpolation.h"
 #include "Rendering/Core/NamedDescriptorWriter.h"
 #include "Rendering/Core/NamedPushConstantWriter.h"
 #include "Rendering/Core/Pipeline/PipelineTypes.h"
@@ -17,8 +18,9 @@
 #include <cmath>
 #include <initializer_list>
 #include <iterator>
-#include <nlohmann/json.hpp>
 #include <string>
+
+#include <nlohmann/json.hpp>
 
 namespace GameEngine::Engine::Renderer::Pipeline::Nodes
 {
@@ -53,10 +55,19 @@ struct PassBindings
             Items.at(Count++) = binding;
     }
 };
-// GtaoQualitySettings::MaxDepthMip caps the chain, so mip pass names are literals.
+// GtaoQualitySettings::MaxDepthMip caps the half-res chain; mip 0 comes from GTAOPrepare.
 constexpr const char* kDepthMipPassNames[] = {"GTAODepthMip1", "GTAODepthMip2", "GTAODepthMip3",
-                                             "GTAODepthMip4", "GTAODepthMip5"};
+                                             "GTAODepthMip4"};
 constexpr char kPoolPrefix[] = "Pipeline.GTAO.View";
+
+constexpr bool PresetFitsPassTable(GtaoQuality quality)
+{
+    const GtaoQualitySettings settings = GetGtaoQualitySettings(quality);
+    return settings.MaxDepthMip >= 1 &&
+           settings.MaxDepthMip - 1 <= std::size(kDepthMipPassNames) &&
+           settings.ResolutionDivisor >= 1 &&
+           settings.ResolutionDivisor <= 4;
+}
 
 bool CameraContinuous(const CameraData& previous, const CameraData& current, float radius)
 {
@@ -78,6 +89,66 @@ bool CameraContinuous(const CameraData& previous, const CameraData& current, flo
             rotationTrace += previous.view[column][row] * current.view[column][row];
     return (rotationTrace - 1.0f) * 0.5f > 0.9f;
 }
+
+// Resolves effective GTAO parameters for `viewId` in `worldId`, returning false when GTAO stays
+// inactive (the player's limit is Off, device lacks float32-filterable, view is letterboxed, or
+// effective intensity is at or below threshold). Shared by AONode::IsActiveForView and AONode::DeclareForView.
+bool TryResolveEffectiveAOSettings(const Engine::Renderer::RenderServices& services,
+                                   Rendering::ViewId viewId, uint64_t worldId,
+                                   PostProcessSettings& outSettings)
+{
+    // Off holds also for the occlusion that a DDGI volume turns on with no authored effect.
+    if (services.GetAmbientOcclusionLimit() == AmbientOcclusionLimit::Off)
+        return false;
+    if (const IDevice* device = services.GetDevice();
+        device && !device->GetCapabilities().supportsFilterableFloat32)
+        return false;
+    if (services.Views().GetViewLetterbox(viewId).active)
+        return false;
+
+    PostProcessSettings settings = services.GetEffectivePostProcessSettings(viewId, worldId);
+    const auto* ddgi = services.GetFeature<Engine::Renderer::DDGIProbeFeature>();
+    const bool ddgiActive = ddgi && ddgi->GetActiveVolume().Enabled &&
+                            ddgi->GetActiveVolume().WorldId == worldId;
+    if (ddgiActive)
+    {
+        if (settings.AOAuthoredWeight > 0.0f)
+        {
+            constexpr PostProcessSettings kDefaultSettings{};
+            const float authoredWeight = Math::Clamp01(settings.AOAuthoredWeight);
+            const float unauthoredWeight = 1.0f - authoredWeight;
+            const float authoredIntensity = std::max(0.0f, settings.AOIntensity);
+            const float giIntensity = AONode::kGiDefaultAOIntensity * unauthoredWeight;
+            const float totalIntensity = giIntensity + authoredIntensity;
+            settings.AOIntensity = totalIntensity;
+            if (totalIntensity > 0.0f)
+            {
+                // Weight radius and thickness by each side's intensity share so a local
+                // disabled AO volume (authoredIntensity == 0) fades GI occlusion out at
+                // contact scale instead of pulling radius/thickness toward 1.5 m / 1.0 m.
+                const float authoredRadius = std::max(
+                    0.0f, (settings.AORadius - kDefaultSettings.AORadius * unauthoredWeight) / authoredWeight);
+                const float authoredThickness = std::max(
+                    0.0f, (settings.AOThickness - kDefaultSettings.AOThickness * unauthoredWeight) / authoredWeight);
+                const float authoredShapeShare = authoredIntensity / totalIntensity;
+                settings.AORadius = AONode::kGiDefaultAORadius * (1.0f - authoredShapeShare) +
+                                    authoredRadius * authoredShapeShare;
+                settings.AOThickness = AONode::kGiDefaultAOThickness * (1.0f - authoredShapeShare) +
+                                       authoredThickness * authoredShapeShare;
+            }
+        }
+        else if (!settings.IsAOActive())
+        {
+            settings.AOIntensity = AONode::kGiDefaultAOIntensity;
+            settings.AORadius = AONode::kGiDefaultAORadius;
+            settings.AOThickness = AONode::kGiDefaultAOThickness;
+        }
+    }
+    if (!settings.IsAOActive())
+        return false;
+    outSettings = settings;
+    return true;
+}
 } // namespace
 
 bool AONode::Initialize(std::string nodeId, std::string nodeJson, std::string* outError)
@@ -91,7 +162,7 @@ bool AONode::Initialize(std::string nodeId, std::string nodeJson, std::string* o
         if (!ParseGtaoQuality(j.value("quality", std::string("medium")), m_Quality))
         {
             if (outError)
-                *outError = "GTAO quality must be medium, high or ultra";
+                *outError = "GTAO quality must be low, medium, high or ultra";
             return false;
         }
     }
@@ -112,30 +183,37 @@ void AONode::Declare(RenderPipelineInstance& instance, const PipelineDeclareCont
 
 AONode::ViewState& AONode::ViewStateFor(uint32_t viewId)
 {
-    auto [it, inserted] = m_Views.try_emplace(viewId);
-    if (inserted)
-    {
-        const std::string base = kPoolPrefix + std::to_string(viewId);
-        it->second.OutputPool = base;
-        it->second.DepthMipsPool = base + ".DepthMips";
-        it->second.HistoryPool = {base + ".History0", base + ".History1"};
-        it->second.SurfacePool = {base + ".Surface0", base + ".Surface1"};
-    }
-    return it->second;
+    if (ViewState* existing = m_Views.Find(viewId))
+        return *existing;
+    ViewState& state = m_Views.GetOrInsert(viewId);
+    const std::string base = kPoolPrefix + std::to_string(viewId);
+    state.OutputPool = base;
+    state.DepthMipsPool = base + ".DepthMips";
+    state.HistoryPool = {base + ".History0", base + ".History1"};
+    state.SurfacePool = {base + ".Surface0", base + ".Surface1"};
+    return state;
+}
+
+bool AONode::IsActiveForView(const Engine::Renderer::RenderServices& services,
+                             Rendering::ViewId viewId, uint64_t worldId)
+{
+    PostProcessSettings resolved{};
+    return TryResolveEffectiveAOSettings(services, viewId, worldId, resolved);
 }
 
 void AONode::DeclareForView(ViewDeclare& d)
 {
-    const auto quality = GetGtaoQualitySettings(m_Quality);
+    const GtaoQuality limitedQuality = LimitGtaoQuality(m_Quality, d.Services.GetAmbientOcclusionLimit());
+    const auto quality = GetGtaoQualitySettings(limitedQuality);
     if (!m_Sampler.IsValid())
         return;
     for (size_t i = 0; i < StageCount; ++i)
         if (DispatchesStage(i, quality) && !m_Shaders[i].Pipeline.IsValid())
             return;
-    const auto settings = d.Services.GetEffectivePostProcessSettings(d.View.id, d.View.worldId);
     const uint32_t viewId = static_cast<uint32_t>(d.View.id);
     ViewState& view = ViewStateFor(viewId);
-    if (!settings.IsAOActive())
+    PostProcessSettings settings{};
+    if (!TryResolveEffectiveAOSettings(d.Services, d.View.id, d.View.worldId, settings))
     {
         view.Committed = {};
         return;
@@ -153,14 +231,13 @@ void AONode::DeclareForView(ViewDeclare& d)
     const auto viewParams = d.ResolveBuffer(Names::Res::ViewParams);
     if (!viewParams.IsValid())
         return;
-    // Subrect depth has a different UV-to-projection mapping.
-    if (d.Services.Views().GetViewLetterbox(d.View.id).active)
-        return;
 
     const uint32_t aoW = (w + quality.ResolutionDivisor - 1) / quality.ResolutionDivisor;
     const uint32_t aoH = (h + quality.ResolutionDivisor - 1) / quality.ResolutionDivisor;
+    const uint32_t mipW = std::max(1u, w >> 1);
+    const uint32_t mipH = std::max(1u, h >> 1);
     uint32_t levels = 1;
-    for (uint32_t extent = std::max(w, h); extent > 1 && levels <= quality.MaxDepthMip; extent >>= 1)
+    for (uint32_t extent = std::max(mipW, mipH); extent > 1 && levels < quality.MaxDepthMip; extent >>= 1)
         ++levels;
     auto desc = [](uint32_t width, uint32_t height, TextureFormat format)
     {
@@ -172,20 +249,21 @@ void AONode::DeclareForView(ViewDeclare& d)
         result.usage = static_cast<uint32_t>(TextureUsage::UnorderedAccess | TextureUsage::ShaderResource);
         return result;
     };
-    auto mipDesc = desc(w, h, TextureFormat::R32_FLOAT);
+    auto mipDesc = desc(mipW, mipH, TextureFormat::R32_FLOAT);
     mipDesc.mipLevels = levels;
     // Pooled ownership also provides stable per-mip storage views.
     const auto depthMips = d.Frame.ImportPersistentTexture(view.DepthMipsPool.c_str(), mipDesc);
     const auto guide = d.Frame.CreateTexture("GTAO.Guide", desc(aoW, aoH, TextureFormat::R32G32_FLOAT));
-    const auto aoDesc = desc(aoW, aoH, TextureFormat::R16G16B16A16_FLOAT);
-    const auto fullDesc = desc(w, h, TextureFormat::R16G16B16A16_FLOAT);
+    const auto aoDesc = desc(aoW, aoH, TextureFormat::RGBA8_UNORM);
+    const auto fullDesc = desc(w, h, TextureFormat::RGBA8_UNORM);
     const auto rawAO = d.Frame.CreateTexture("GTAO.Raw", aoDesc);
-    // Half-res AO keeps its temporal history half-res too; only the final
-    // upsample allocates a full-res output. Full-res temporal publishes history.
-    const bool needsSpatialOutput = quality.ResolutionDivisor == 2 || !m_Temporal;
+    // Sub-resolution AO keeps its temporal history at sweep resolution; only the
+    // final upsample allocates a full-res output. Full-res temporal publishes history.
+    const bool needsSpatialOutput = quality.ResolutionDivisor > 1 || !m_Temporal;
     const auto spatial = needsSpatialOutput ? d.Frame.ImportPersistentTexture(view.OutputPool.c_str(), fullDesc)
                                             : RenderGraph::RGTexture{};
-    const auto denoised = m_Temporal || quality.ResolutionDivisor == 2 ? d.Frame.CreateTexture("GTAO.Denoised", aoDesc) : spatial;
+    const auto denoised =
+        m_Temporal || quality.ResolutionDivisor > 1 ? d.Frame.CreateTexture("GTAO.Denoised", aoDesc) : spatial;
     if (!depthMips.IsValid() || !guide.IsValid() || !rawAO.IsValid() || !denoised.IsValid() ||
         (needsSpatialOutput && !spatial.IsValid()))
         return;
@@ -198,7 +276,7 @@ void AONode::DeclareForView(ViewDeclare& d)
         const auto* currentCamera = d.Services.Views().FindCameraData(d.View.cameraId);
         if (!currentCamera)
             return;
-        const GtaoHistoryKey historyKey{w, h, static_cast<uint32_t>(d.View.cameraId), m_Quality,
+        const GtaoHistoryKey historyKey{w, h, static_cast<uint32_t>(d.View.cameraId), limitedQuality,
                                         settings.AORadius, settings.AOThickness, settings.AOIntensity, d.View.worldId};
         const uint32_t parity = view.Committed.Parity ^ 1u;
         bool freshAO = false;
@@ -224,6 +302,7 @@ void AONode::DeclareForView(ViewDeclare& d)
     {
         d.Frame.AddComputePass(d.PassName(name).c_str(), PassPhase::kDefault, [&](RenderGraph::RGPassBuilder& p)
                                {
+                p.RequestAsyncCompute();
                 for (size_t i = 0; i < bindings.Count; ++i)
                 {
                     const auto& b = bindings.Items[i];
@@ -256,23 +335,15 @@ void AONode::DeclareForView(ViewDeclare& d)
                         if (!texture.IsValid()) return;
                         wd.AddCombinedImageSampler(b.Name, texture, m_Sampler);
                     }
+                    else if (b.Mip != ~0u)
+                    {
+                        const auto mipView = ctx.GetOrCreatePooledMipView(b.Texture, b.Mip);
+                        if (!mipView.IsValid() || !wd.TryAddStorageImage(b.Name, mipView)) return;
+                    }
                     else
                     {
-                        uint32_t slot = 0;
-                        DescriptorType type{};
-                        if (!Rendering::TryGetSet0BindingByName(*shader.Meta, b.Name, slot, type)) return;
-                        if (b.Mip != ~0u)
-                        {
-                            const auto mipView = ctx.GetOrCreatePooledMipView(b.Texture, b.Mip);
-                            if (!mipView.IsValid()) return;
-                            dev->UpdateStorageImageBinding(ds, slot, mipView);
-                        }
-                        else
-                        {
-                            const auto texture = ctx.GetTexture(b.Texture);
-                            if (!texture.IsValid()) return;
-                            dev->UpdateStorageImageBinding(ds, slot, texture);
-                        }
+                        const auto texture = ctx.GetTexture(b.Texture);
+                        if (!texture.IsValid() || !wd.TryAddStorageImage(b.Name, texture)) return;
                     }
                 }
                 wd.Flush();
@@ -288,6 +359,7 @@ void AONode::DeclareForView(ViewDeclare& d)
                         else if (member.Name == "noiseFrame") pcw.Add(member.Name, m_Temporal ? static_cast<uint32_t>(frame & 7u) : 0u);
                         else if (member.Name == "historyValid") pcw.Add(member.Name, historyValid ? 1u : 0u);
                         else if (member.Name == "frameIndex") pcw.Add(member.Name, static_cast<uint32_t>(frame));
+                        else if (member.Name == "resolutionDivisor") pcw.Add(member.Name, quality.ResolutionDivisor);
                         else if (!settings.TryWriteField(member.Name, pcw)) return;
                     }
                     pcw.Flush(cl);
@@ -297,15 +369,23 @@ void AONode::DeclareForView(ViewDeclare& d)
                 view.ChainValid = true;
                 if (commitsHistory) view.Committed = view.Pending; });
     };
-    addPass(Prepare, "GTAOPrepare", {{"uDepth", depth, Access::Sampled}, {"uGuide", guide, Access::StorageWrite}, {"uDepthOut", depthMips, Access::StorageWrite, 0}}, w, h);
-    static_assert(GetGtaoQualitySettings(GtaoQuality::Medium).MaxDepthMip <= std::size(kDepthMipPassNames) &&
-                      GetGtaoQualitySettings(GtaoQuality::High).MaxDepthMip <= std::size(kDepthMipPassNames) &&
-                      GetGtaoQualitySettings(GtaoQuality::Ultra).MaxDepthMip <= std::size(kDepthMipPassNames),
-                  "one pass name literal per producible depth mip");
+    const uint32_t prepareW = quality.ResolutionDivisor == 1 ? mipW : std::max(aoW, mipW);
+    const uint32_t prepareH = quality.ResolutionDivisor == 1 ? mipH : std::max(aoH, mipH);
+    addPass(Prepare, "GTAOPrepare",
+            {{"uDepth", depth, Access::Sampled},
+             {"uGuide", guide, Access::StorageWrite},
+             {"uDepthOut", depthMips, Access::StorageWrite, 0}},
+            prepareW, prepareH);
+    static_assert(PresetFitsPassTable(GtaoQuality::Low) &&
+                      PresetFitsPassTable(GtaoQuality::Medium) &&
+                      PresetFitsPassTable(GtaoQuality::High) &&
+                      PresetFitsPassTable(GtaoQuality::Ultra),
+                  "each preset fits the depth mip pass table and 4-bit guide offset packing");
     for (uint32_t mip = 1; mip < levels; ++mip)
         addPass(DepthMip, kDepthMipPassNames[mip - 1],
-                {{"uDepthIn", depthMips, Access::StorageRead, mip - 1}, {"uDepthOut", depthMips, Access::StorageWrite, mip}},
-                std::max(1u, w >> mip), std::max(1u, h >> mip));
+                {{"uDepthIn", depthMips, Access::StorageRead, mip - 1},
+                 {"uDepthOut", depthMips, Access::StorageWrite, mip}},
+                std::max(1u, mipW >> mip), std::max(1u, mipH >> mip));
     addPass(Sweep, "GTAO", {{"uDepth", depth, Access::Sampled}, {"uGuide", guide, Access::Sampled}, {"uDepthMips", depthMips, Access::Sampled}, {"uAO", rawAO, Access::StorageWrite}}, aoW, aoH);
     addPass(Blur, "GTAOBlur", {{"uAOIn", rawAO, Access::Sampled}, {"uDepth", depth, Access::Sampled}, {"uGuide", guide, Access::Sampled}, {"uAOOut", denoised, Access::StorageWrite}}, aoW, aoH);
     if (m_Temporal)
@@ -324,22 +404,20 @@ void AONode::DeclareForView(ViewDeclare& d)
 
 bool AONode::DispatchesStage(size_t stage, const GtaoQualitySettings& quality) const
 {
-    return (stage != Temporal || m_Temporal) && (stage != Upsample || quality.ResolutionDivisor != 1);
+    return (stage != Temporal || m_Temporal) && (stage != Upsample || quality.ResolutionDivisor > 1);
 }
 
 void AONode::RequestPipelinesAhead(const ViewPipelinesAhead& ahead)
 {
-    // The gates of DeclareForView: a loaded shader for each stage it dispatches, the view's AO settings and
-    // no letterbox.
+    // The gates of DeclareForView: a loaded shader for each stage it dispatches and IsActiveForView.
     IDevice* device = ahead.Services.GetDevice();
     if (!device)
         return;
     LoadShaders(device);
-    if (!m_Sampler.IsValid() ||
-        !ahead.Services.GetEffectivePostProcessSettings(ahead.View.id, ahead.View.worldId).IsAOActive() ||
-        ahead.Services.Views().GetViewLetterbox(ahead.View.id).active)
+    if (!m_Sampler.IsValid() || !IsActiveForView(ahead.Services, ahead.View.id, ahead.View.worldId))
         return;
-    const auto quality = GetGtaoQualitySettings(m_Quality);
+    const auto quality =
+        GetGtaoQualitySettings(LimitGtaoQuality(m_Quality, ahead.Services.GetAmbientOcclusionLimit()));
     for (size_t i = 0; i < StageCount; ++i)
         if (DispatchesStage(i, quality) && !m_Shaders[i].Pipeline.IsValid())
             return;
@@ -357,7 +435,7 @@ void AONode::LoadShaders(IDevice* device)
     {
         // Reflected float depth samplers require float32-filterable on WebGPU.
         // Keep the effect inactive instead of invalidating the shared encoder.
-        LOG_INFO("AONode: GTAO needs float32-filterable; the effect stays inactive.");
+        // Pipeline::UndrawnEffects says so when a scene has it on.
         return;
     }
     static constexpr const char* paths[StageCount] = {

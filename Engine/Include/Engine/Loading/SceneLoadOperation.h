@@ -2,6 +2,7 @@
 
 #include "Events/Event.h"
 
+#include <cstdint>
 #include <memory>
 #include <string_view>
 
@@ -17,8 +18,25 @@ struct SceneLoadState;
 class SceneLoadOperation
 {
   public:
+    /// Where a load is. The last three are its ends, one for each event that ends a load.
+    enum class State : uint8_t
+    {
+        /// The operation belongs to no load.
+        None,
+        /// The load waits to start or loads.
+        Loading,
+        /// Ready was raised. A SceneRevealPolicy::WhenGameReleases load waits here for Reveal().
+        Ready,
+        Revealed,
+        Failed,
+        Cancelled
+    };
+
     /// An operation that belongs to no load: its events are never raised.
     SceneLoadOperation() = default;
+
+    /// For code that polls once per frame in place of the events. It is set before the event is raised.
+    State GetState() const;
 
     /// The bar of a loading screen, 0 to 1 (docs/scripting/scene-loader.mdx, Show load progress).
     /// It never goes down, rises at most 0.1 in any 250 ms before ready, and is 1 from ready.
@@ -27,7 +45,8 @@ class SceneLoadOperation
     /// stays true. A shorter load stays false: a game can skip the bar for it.
     bool IsProgressShown() const;
     /// The estimate of the seconds until the new scene is ready to show, at the last frame the
-    /// load ran. 0 once it is ready, and from the frame a PauseWorldDrawing load resumes the world.
+    /// load ran. 0 while the load waits for its turn, once it is ready, and from the frame a PauseWorldDrawing load
+    /// resumes the world.
     double EstimatedSecondsRemaining() const;
     /// True from the frame of Ready.
     bool IsReadyToShow() const;
@@ -46,11 +65,13 @@ class SceneLoadOperation
     /// SceneRevealPolicy::WhenGameReleases.
     Event<>& Revealed() const;
     /// A newer SceneLoadMode::Single load replaced this one, or SceneLoader::CancelAll() ended it,
-    /// before it was revealed.
+    /// before it was revealed. A SceneLoadMode::Additive load also ends so when a Single load clears the world
+    /// before it starts.
+    /// A scene that the load placed and that stays starts its autoplay Animators with no event.
     Event<>& Cancelled() const;
-    /// The load stopped with the reason: the scene could not be read (the world that was
-    /// shown is untouched), could not be instantiated, or OnInstantiated refused it. An
-    /// Additive load also fails, before it touches the world, when another load is in progress.
+    /// The load stopped with the reason: the scene could not be read, had a prefab that could not
+    /// be built, or did not fit in a world (the world that was shown is untouched), or the load
+    /// stopped after the clear, or OnInstantiated refused the scene.
     Event<std::string_view>& Failed() const;
 
   private:

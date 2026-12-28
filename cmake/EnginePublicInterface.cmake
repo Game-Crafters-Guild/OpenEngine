@@ -51,6 +51,7 @@ function(_ge_engine_public_interface_lists)
     # tree, <vcpkg> the vcpkg install tree of the target triplet.
     set(_GE_PUBLIC_INCLUDE_EXCEPTIONS
         "Engine|<build>/generated|generated headers (EngineVersion.h, ...); #3695"
+        "Engine|<build>/engine-interface|EngineInterface.h: the Editor, the package modules and the module tests"
         "Engine|<src>/Engine/Modules/VolumetricFog/Include|#3695"
         "Engine|<src>/Engine/Modules/HeightFog/Include|#3695"
         "Engine|<src>/Engine/Modules/Particles/Include|#3695"

@@ -1,9 +1,11 @@
 #include "Core/CpuProfiler.h"
 
+#include "ECS/Systems.h"
+
 #include <algorithm>
-#include <cstdio>
-#include <cstdlib>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 namespace GameEngine::Profiling
 {
@@ -34,6 +36,97 @@ CpuProfiler& CpuProfiler::Get()
 }
 
 #if GE_ENABLE_CPU_PROFILING
+
+namespace
+{
+
+// One row of one level of the flattened tree: a main-thread scope (Node), or an ECS system that ran on a job
+// worker (Worker, named WorkerName).
+struct LevelRow
+{
+    const CpuProfiler::CallNode* Node = nullptr;
+    std::string_view WorkerName;
+    const CpuProfiler::Sample* Worker = nullptr;
+    double TotalMs = 0.0;
+};
+
+// The first node named `name` in a depth-first walk below `node`, or null.
+const CpuProfiler::CallNode* FindNode(const CpuProfiler::CallNode& node, std::string_view name)
+{
+    for (const auto& child : node.children)
+    {
+        if (child->name == name)
+            return child.get();
+        if (const CpuProfiler::CallNode* found = FindNode(*child, name))
+            return found;
+    }
+    return nullptr;
+}
+
+} // namespace
+
+// One row for each child of `node`, then its subtree. The children of `workerParent` also hold a row for each ECS
+// system with runs on a job worker. selfMs subtracts the main-thread children only: a worker row ran beside them.
+void CpuProfiler::FlattenLevel(const CallNode& node, int depth, const CallNode* workerParent,
+                               std::vector<TreeRow>& out) const
+{
+    std::vector<LevelRow> level;
+    level.reserve(node.children.size());
+    for (const auto& child : node.children)
+        level.push_back({child.get(), {}, nullptr, child->totalMs});
+    if (&node == workerParent)
+    {
+        for (const auto& [name, sample] : m_LastFrameSamples)
+        {
+            if (sample.workerSystemCount > 0)
+                level.push_back({nullptr, name, &sample, sample.workerSystemMs});
+        }
+    }
+    std::sort(level.begin(), level.end(), [](const LevelRow& a, const LevelRow& b) { return a.TotalMs > b.TotalMs; });
+
+    for (const LevelRow& entry : level)
+    {
+        CpuProfiler::TreeRow row;
+        row.depth = depth;
+        if (!entry.Node)
+        {
+            row.name.assign(entry.WorkerName.data(), entry.WorkerName.size());
+            row.totalMs = entry.Worker->workerSystemMs;
+            row.selfMs = entry.Worker->workerSystemMs;
+            row.callCount = entry.Worker->workerSystemCount;
+            row.onWorker = true;
+            out.push_back(std::move(row));
+            continue;
+        }
+        double childrenMs = 0.0;
+        for (const auto& grandchild : entry.Node->children)
+            childrenMs += grandchild->totalMs;
+        row.name.assign(entry.Node->name.data(), entry.Node->name.size());
+        row.totalMs = entry.Node->totalMs;
+        row.selfMs = std::max(0.0, entry.Node->totalMs - childrenMs);
+        row.callCount = entry.Node->callCount;
+        out.push_back(std::move(row));
+        FlattenLevel(*entry.Node, depth + 1, workerParent, out);
+    }
+}
+
+void CpuProfiler::FlattenFrame(std::vector<TreeRow>& out) const
+{
+    const CallNode* systemsScope = FindNode(m_LastFrameRoot, kEcsSystemsScopeName);
+    FlattenLevel(m_LastFrameRoot, 0, systemsScope ? systemsScope : &m_LastFrameRoot, out);
+}
+
+void CpuProfiler::CollectWorkerScopes(std::vector<WorkerScope>& out) const
+{
+    for (const auto& [name, sample] : m_LastFrameSamples)
+    {
+        if (sample.offMainCount > sample.workerSystemCount)
+            out.push_back({std::string(name), sample.offMainMs - sample.workerSystemMs,
+                           sample.offMainCount - sample.workerSystemCount});
+    }
+    std::sort(out.begin(), out.end(),
+              [](const WorkerScope& a, const WorkerScope& b) { return a.totalMs > b.totalMs; });
+}
 
 // One definition, in Engine.dll, for the same reason as Get(): a header-inline
 // PushScope would give each image its own thread_local stack, so a nested
@@ -75,7 +168,8 @@ void CpuProfiler::PopScope(double totalMs)
 void CpuProfiler::CopyFrameTree(std::vector<TreeRow>& out)
 {
     out.clear();
-    FlattenTreeInto(m_LastFrameRoot, 0, out);
+    // Only BeginFrame writes the last frame's buffers, on the main thread, so this main-thread read takes no lock.
+    FlattenFrame(out);
 }
 
 std::size_t CpuProfiler::GetFrameHistorySize() const
@@ -93,25 +187,50 @@ void CpuProfiler::CopyFrameHistoryTotals(std::vector<float>& out) const
         out.push_back(static_cast<float>(e.totalMs));
 }
 
-void CpuProfiler::CopyFrameTreeAtHistoryIndex(std::size_t idx, std::vector<TreeRow>& out) const
-{
-    out.clear();
-    std::scoped_lock lock(m_Mutex);
-    if (idx >= m_FrameHistory.size())
-        return;
-    out = m_FrameHistory[idx].rows;
-}
-
-void CpuProfiler::SnapshotFrameHistory(std::vector<FrameHistoryEntry>& out) const
+CpuProfiler::Reading CpuProfiler::SnapshotReading() const
 {
     std::scoped_lock lock(m_Mutex);
-    out.assign(m_FrameHistory.begin(), m_FrameHistory.end());
+    Reading reading;
+    reading.frames.assign(m_FrameHistory.begin(), m_FrameHistory.end());
+    const FrameHistoryEntry* worst = nullptr;
+    for (const FrameHistoryEntry& frame : m_FrameHistory)
+    {
+        if (frame.number > m_RecordedFramesAtArm && (!worst || frame.totalMs > worst->totalMs))
+            worst = &frame;
+    }
+    if (m_OlderWorstFrame && (!worst || m_OlderWorstFrame->totalMs > worst->totalMs))
+    {
+        worst = &*m_OlderWorstFrame;
+        reading.olderWorstFrame = m_OlderWorstFrame;
+    }
+    reading.worstFrameNumber = worst ? worst->number : 0;
+    return reading;
 }
 
 void CpuProfiler::ClearFrameHistory()
 {
     std::scoped_lock lock(m_Mutex);
     m_FrameHistory.clear();
+    m_OlderWorstFrame.reset();
+}
+
+void CpuProfiler::SetEnabled(bool enabled)
+{
+    if (m_Enabled.exchange(enabled, std::memory_order_relaxed) == enabled)
+        return;
+    std::scoped_lock lock(m_Mutex);
+    if (!enabled)
+    {
+        m_HasCutFrame = true;
+        return;
+    }
+    m_OlderWorstFrame.reset();
+    m_RecordedFramesAtArm = m_RecordedFrames;
+}
+
+void CpuProfiler::DiscardLiveFrame()
+{
+    m_DiscardLiveFrame = !t_ScopeStack.empty();
 }
 
 void CpuProfiler::BeginFrame()
@@ -127,7 +246,18 @@ void CpuProfiler::BeginFrame()
     }
 
     if (!IsEnabled())
+    {
+        // What the cut frame recorded must not count in the first frame after the next arm.
+        if (std::exchange(m_HasCutFrame, false))
+        {
+            std::scoped_lock lock(m_Mutex);
+            m_FrameSamples.clear();
+            m_FrameRoot = CallNode{};
+            t_ScopeStack.clear();
+            m_DiscardLiveFrame = false;
+        }
         return;
+    }
     std::scoped_lock lock(m_Mutex);
 
     // Swap, don't clear: readers get the frame that just finished, because
@@ -151,188 +281,47 @@ void CpuProfiler::BeginFrame()
     // scrub across past frames. Skip the very first BeginFrame after
     // enable: at that moment m_LastFrameRoot is empty and would add a
     // zero-entry spike.
-    if (!m_LastFrameRoot.children.empty())
+    const bool discard = std::exchange(m_DiscardLiveFrame, false);
+    if (!m_LastFrameRoot.children.empty() && !discard)
     {
         FrameHistoryEntry entry;
-        FlattenTreeInto(m_LastFrameRoot, 0, entry.rows);
+        entry.number = ++m_RecordedFrames;
+        FlattenFrame(entry.rows);
+        CollectWorkerScopes(entry.workerScopes);
         for (const auto& child : m_LastFrameRoot.children)
             entry.totalMs += child->totalMs;
         m_FrameHistory.push_back(std::move(entry));
         while (m_FrameHistory.size() > kFrameHistorySize)
+        {
+            FrameHistoryEntry& oldest = m_FrameHistory.front();
+            if (oldest.number > m_RecordedFramesAtArm &&
+                (!m_OlderWorstFrame || oldest.totalMs > m_OlderWorstFrame->totalMs))
+                m_OlderWorstFrame = std::move(oldest);
             m_FrameHistory.pop_front();
+        }
     }
 }
 
-void CpuProfiler::RequestDump()
-{
-    m_DumpRequested.store(true, std::memory_order_relaxed);
-}
-
-void CpuProfiler::RequestDump(std::string contextLine)
-{
-    {
-        std::scoped_lock lock(m_Mutex);
-        m_PendingDumpContext = std::move(contextLine);
-    }
-    m_DumpRequested.store(true, std::memory_order_relaxed);
-}
-
-bool CpuProfiler::EndFrameAndTryDumpToLog(std::function<void(std::string_view)> logLine)
-{
-    const bool enabled = IsEnabled();
-    const bool dumpPending = m_DumpRequested.load(std::memory_order_relaxed);
-    if (!enabled && !dumpPending)
-        return false;
-
-    // Track worst frame since last dump (so users can dump *after* an interaction
-    // and still capture the spike).
-    std::vector<std::pair<std::string_view, Sample>> worstSnap;
-    double worstScore = 0.0;
-    std::string worstMaxName;
-    double worstMaxMs = 0.0;
-    std::string pendingContext;
-    bool doDump = false;
-    {
-        std::scoped_lock lock(m_Mutex);
-
-        if (enabled)
-        {
-            // Compute score for the current frame. Prefer overall EditorApplication.Update time
-            // when present; otherwise use max single-scope time.
-            double frameMaxMs = 0.0;
-            std::string_view frameMaxName;
-            for (const auto& kv : m_FrameSamples)
-            {
-                if (kv.second.totalMs > frameMaxMs)
-                {
-                    frameMaxMs = kv.second.totalMs;
-                    frameMaxName = kv.first;
-                }
-            }
-            double frameScore = frameMaxMs;
-            if (auto it = m_FrameSamples.find("EditorApplication.Update"); it != m_FrameSamples.end())
-            {
-                frameScore = it->second.totalMs;
-            }
-
-            if (!m_HasWorstFrame || frameScore > m_WorstFrameScore)
-            {
-                m_HasWorstFrame = true;
-                m_WorstFrameScore = frameScore;
-                m_WorstFrameMaxMs = frameMaxMs;
-                m_WorstFrameMaxName.assign(frameMaxName.data(), frameMaxName.size());
-                m_WorstFrameSnap.clear();
-                m_WorstFrameSnap.reserve(m_FrameSamples.size());
-                for (const auto& kv : m_FrameSamples)
-                {
-                    m_WorstFrameSnap.emplace_back(kv.first, kv.second);
-                }
-            }
-        }
-
-        // Only consume the pending flag once there's data to dump, so a
-        // dump requested with an empty history doesn't get silently eaten.
-        if (m_DumpRequested.load(std::memory_order_relaxed) && m_HasWorstFrame)
-        {
-            m_DumpRequested.store(false, std::memory_order_relaxed);
-            doDump = true;
-        }
-        if (doDump)
-        {
-            worstSnap = m_WorstFrameSnap;
-            worstScore = m_WorstFrameScore;
-            worstMaxName = m_WorstFrameMaxName;
-            worstMaxMs = m_WorstFrameMaxMs;
-            pendingContext = std::move(m_PendingDumpContext);
-
-            // Reset worst tracking so the next dump captures the next spike window.
-            m_HasWorstFrame = false;
-            m_WorstFrameScore = 0.0;
-            m_WorstFrameMaxMs = 0.0;
-            m_WorstFrameMaxName.clear();
-            m_WorstFrameSnap.clear();
-            m_PendingDumpContext.clear();
-        }
-    }
-
-    if (!doDump)
-        return false;
-
-    if (!logLine)
-        return false;
-
-    if (!pendingContext.empty())
-    {
-        logLine(pendingContext);
-    }
-
-    // Sort worst frame snapshot by total time (descending).
-    std::sort(worstSnap.begin(), worstSnap.end(),
-              [](const auto& a, const auto& b) { return a.second.totalMs > b.second.totalMs; });
-
-    {
-        char hdr[256];
-        std::snprintf(hdr, sizeof(hdr),
-                      "[CPU Profiler] ---- worst frame since last dump (score=%.2f ms, max=%s %.2f ms) ----",
-                      worstScore,
-                      worstMaxName.empty() ? "<none>" : worstMaxName.c_str(),
-                      worstMaxMs);
-        logLine(hdr);
-    }
-
-    // Limit output by default to keep logs usable; can be overridden with
-    // GE_CPU_PROF_MAX_LINES (e.g., 200). Use 0 to print all.
-    std::size_t maxLines = 64;
-    if (const char* env = std::getenv("GE_CPU_PROF_MAX_LINES"))
-    {
-        if (env[0] != '\0')
-        {
-            char* end = nullptr;
-            const long v = std::strtol(env, &end, 10);
-            if (end != env && v >= 0)
-            {
-                maxLines = (std::size_t)v;
-            }
-        }
-    }
-
-    const std::size_t n = (maxLines == 0) ? worstSnap.size() : std::min<std::size_t>(worstSnap.size(), maxLines);
-    for (std::size_t i = 0; i < n; ++i)
-    {
-        const auto& [name, s] = worstSnap[i];
-        // Format without iostream (avoid allocations); caller can provide a logger that formats.
-        // We emit a simple line that can be pasted back to the assistant.
-        // Example: "  12.34 ms  x120  TransformTool.ApplyTranslationDelta"
-        char buf[256];
-        std::snprintf(buf, sizeof(buf), "  %7.2f ms  x%u  %.*s",
-                      s.totalMs,
-                      (unsigned)s.count,
-                      (int)name.size(),
-                      name.data());
-        logLine(buf);
-    }
-    if (worstSnap.size() > n)
-    {
-        char buf[128];
-        std::snprintf(buf, sizeof(buf), "  ... (%zu more)", worstSnap.size() - n);
-        logLine(buf);
-    }
-    logLine("[CPU Profiler] ------------------------------------------------");
-    return true;
-}
-
-void CpuProfiler::AddSample(std::string_view name, double ms, bool offMainThread)
+void CpuProfiler::AddSample(std::string_view name, double ms, bool offMainThread, CpuScopeKind kind)
 {
     if (!IsEnabled())
         return;
     if (name.empty())
         return;
     std::scoped_lock lock(m_Mutex);
-    Sample& s = m_FrameSamples[name];
+    SplitSample& s = m_FrameSamples[name];
     s.totalMs += ms;
     s.count += 1;
     if (offMainThread)
+    {
         s.offMainCount += 1;
+        s.offMainMs += ms;
+    }
+    if (offMainThread && kind == CpuScopeKind::EcsSystem)
+    {
+        s.workerSystemMs += ms;
+        s.workerSystemCount += 1;
+    }
 }
 
 void CpuProfiler::CopyFrameSamples(std::vector<std::pair<std::string_view, Sample>>& out)
@@ -346,33 +335,12 @@ void CpuProfiler::CopyFrameSamples(std::vector<std::pair<std::string_view, Sampl
     }
 }
 
-void CpuProfiler::FlattenTreeInto(const CallNode& node, int depth, std::vector<TreeRow>& out)
-{
-    std::vector<const CallNode*> sorted;
-    sorted.reserve(node.children.size());
-    for (const auto& c : node.children)
-        sorted.push_back(c.get());
-    std::sort(sorted.begin(), sorted.end(),
-              [](const CallNode* a, const CallNode* b) { return a->totalMs > b->totalMs; });
-
-    for (const auto* child : sorted)
-    {
-        double childrenSum = 0.0;
-        for (const auto& gc : child->children)
-            childrenSum += gc->totalMs;
-        TreeRow row;
-        row.name.assign(child->name.data(), child->name.size());
-        row.totalMs = child->totalMs;
-        row.selfMs = child->totalMs - childrenSum;
-        if (row.selfMs < 0.0)
-            row.selfMs = 0.0;
-        row.callCount = child->callCount;
-        row.depth = depth;
-        out.push_back(std::move(row));
-        FlattenTreeInto(*child, depth + 1, out);
-    }
-}
-
 #endif // GE_ENABLE_CPU_PROFILING
+
+void RunSystemInCpuProfileScope(const char* scopeName, ECS::ISystem& system, ECS::World& world, float deltaTime)
+{
+    const ScopedCpuProfile scope(scopeName, CpuScopeKind::EcsSystem);
+    system.Update(world, deltaTime);
+}
 
 } // namespace GameEngine::Profiling

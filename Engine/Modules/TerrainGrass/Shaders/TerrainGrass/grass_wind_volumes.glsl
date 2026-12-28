@@ -1,4 +1,4 @@
-// CPU snapshot: WindVolumeResolver::ExtractGPU. A center is its offset from the origin of the blade
+// The WindField overlay buffer. A center is its offset from the origin of the blade
 // frame that the terrain extraction passes, so a center and a blade position share one frame.
 // GE_SHARED_GRASS_WIND_VOLUMES_BEGIN
 struct GrassWindVolume
@@ -15,10 +15,7 @@ struct GrassWindVolume
 struct GrassResolvedWind
 {
     vec3 velocity;
-    float turbulence;
-    float frequency;
-    float scale;
-    float weight;
+    vec3 instant;
 };
 
 float grassVolumeWeight(GrassWindVolume v, vec3 position)
@@ -65,60 +62,43 @@ float grassVolumeWeight(GrassWindVolume v, vec3 position)
     return v.VelocityWeight.w * t * t * (3.0f - 2.0f * t);
 }
 
-GrassResolvedWind grassBlendVolume(GrassResolvedWind wind, GrassWindVolume v, vec3 position)
+// A zero-speed additive volume shelters the point just like an override.
+float grassVolumeKeep(GrassWindVolume v, float w)
 {
-    float w = grassVolumeWeight(v, position);
-    if (w <= 0.0f) return wind;
+    bool calm = v.VelocityWeight.x == 0.0f && v.VelocityWeight.y == 0.0f && v.VelocityWeight.z == 0.0f;
+    return v.Mode.x == 1.0f || calm ? 1.0f - w : 1.0f;
+}
+
+GrassResolvedWind grassBlendVolume(GrassResolvedWind wind, GrassWindVolume v, float w, float pulse, float response)
+{
     vec3 target = vec3(v.VelocityWeight.x, v.VelocityWeight.y, v.VelocityWeight.z);
-    if (v.Mode.x == 1.0f)
-    {
-        wind.velocity = wind.velocity + (target - wind.velocity) * w;
-        wind.turbulence += (v.Gust.x - wind.turbulence) * w;
-    }
-    else if (target.x == 0.0f && target.y == 0.0f && target.z == 0.0f)
-    {
-        wind.velocity = wind.velocity * (1.0f - w);
-        wind.turbulence *= 1.0f - w;
-    }
-    else
-    {
-        wind.velocity = wind.velocity + target * w;
-        wind.turbulence += v.Gust.x * w;
-    }
-    wind.frequency += (v.Gust.y - wind.frequency) * w;
-    wind.scale += (v.Gust.z - wind.scale) * w;
-    wind.weight = max(wind.weight, w);
+    float keep = grassVolumeKeep(v, w);
+    target = target * response;
+    wind.velocity = wind.velocity * keep + target * w;
+    wind.instant = wind.instant * keep + target * (w * (1.0f + pulse));
     return wind;
 }
 // GE_SHARED_GRASS_WIND_VOLUMES_END
 
-// The includer defines the set and the binding (terrain_grass_wind.comp).
+// The includer defines the set and the bindings (terrain_grass_wind.comp): this frame's volumes, and the volumes
+// of the view's previous rendered frame, which the previous lean reads.
 layout(std430, set = GRASS_WIND_VOLUMES_SET, binding = GRASS_WIND_VOLUMES_BINDING) readonly buffer GrassWindVolumes
 {
     GrassWindVolume grassWindVolumes[];
 };
 
-// GE_SHARED_GRASS_WIND_APPLY_BEGIN
-TerrainParamsEntry grassApplyWindVolumes(TerrainParamsEntry tp, vec3 root)
+layout(std430, set = GRASS_WIND_VOLUMES_SET, binding = GRASS_PREVIOUS_WIND_VOLUMES_BINDING) readonly buffer
+    GrassPreviousWindVolumes
 {
-    GrassResolvedWind wind;
-    wind.velocity = vec3(cos(tp.GrassWindDirection), 0.0, sin(tp.GrassWindDirection))
-        * max(tp.GrassWindStrength, 0.0);
-    wind.turbulence = max(tp.GrassWindFlutterAmount, 0.0);
-    wind.frequency = max(tp.GrassWindGustSpeed, 0.0);
-    // Volumes author wavelength in world units; the grass noise takes its reciprocal.
-    wind.scale = 1.0f / max(tp.GrassWindGustScale, 0.0001f);
-    wind.weight = 0.0;
-    for (int i = 0; i < grassWindVolumes.length(); ++i)
-        wind = grassBlendVolume(wind, grassWindVolumes[i], root);
-    if (wind.weight <= 0.0) return tp; // Preserve authored settings outside volumes.
-    float speed = length(vec2(wind.velocity.x, wind.velocity.z));
-    if (speed > 0.00001)
-        tp.GrassWindDirection = atan(wind.velocity.z, wind.velocity.x);
-    tp.GrassWindStrength = speed;
-    tp.GrassWindGustSpeed = max(wind.frequency, 0.0);
-    tp.GrassWindGustScale = 1.0f / max(wind.scale, 0.001f);
-    tp.GrassWindFlutterAmount = max(wind.turbulence, 0.0);
-    return tp;
+    GrassWindVolume grassPreviousWindVolumes[];
+};
+
+// GE_SHARED_GRASS_WIND_APPLY_BEGIN
+// The terrain strength controls how grass bends in global wind. A local draft
+// has its own speed, even in a still field. Packing a global as a profile changes neither.
+const float kVegetationReferenceSpeed = 8.0f;
+float grassWindResponse(float strength, bool globalVolume)
+{
+    return (globalVolume ? max(strength, 0.0f) : 1.0f) / kVegetationReferenceSpeed;
 }
 // GE_SHARED_GRASS_WIND_APPLY_END

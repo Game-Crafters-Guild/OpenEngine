@@ -60,7 +60,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (60, 1, 60)
 
 [entity id="e_m00" parent="e_root"]
-HierarchyOrder.order = 0
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
 MeshRenderer.renderLayers = [0]
@@ -72,7 +71,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m01" parent="e_root"]
-HierarchyOrder.order = 10
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
 MeshRenderer.renderLayers = [0]
@@ -84,7 +82,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m02" parent="e_root"]
-HierarchyOrder.order = 20
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchBlue.material"]
 MeshRenderer.renderLayers = [0]
@@ -96,7 +93,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m03" parent="e_root"]
-HierarchyOrder.order = 30
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
 MeshRenderer.renderLayers = [0]
@@ -108,7 +104,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m04" parent="e_root"]
-HierarchyOrder.order = 40
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
 MeshRenderer.renderLayers = [0]
@@ -120,7 +115,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m05" parent="e_root"]
-HierarchyOrder.order = 50
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchBlue.material"]
 MeshRenderer.renderLayers = [0]
@@ -132,7 +126,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m06" parent="e_root"]
-HierarchyOrder.order = 60
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
 MeshRenderer.renderLayers = [0]
@@ -144,7 +137,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m07" parent="e_root"]
-HierarchyOrder.order = 70
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
 MeshRenderer.renderLayers = [0]
@@ -156,7 +148,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m10" parent="e_root"]
-HierarchyOrder.order = 80
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
 MeshRenderer.renderLayers = [0]
@@ -168,7 +159,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m11" parent="e_root"]
-HierarchyOrder.order = 90
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
 MeshRenderer.renderLayers = [0]
@@ -180,7 +170,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m12" parent="e_root"]
-HierarchyOrder.order = 100
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchBlue.material"]
 MeshRenderer.renderLayers = [0]
@@ -192,7 +181,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m13" parent="e_root"]
-HierarchyOrder.order = 110
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
 MeshRenderer.renderLayers = [0]
@@ -204,7 +192,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m14" parent="e_root"]
-HierarchyOrder.order = 120
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
 MeshRenderer.renderLayers = [0]
@@ -216,7 +203,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m15" parent="e_root"]
-HierarchyOrder.order = 130
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchBlue.material"]
 MeshRenderer.renderLayers = [0]
@@ -228,7 +214,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m16" parent="e_root"]
-HierarchyOrder.order = 140
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
 MeshRenderer.renderLayers = [0]
@@ -240,7 +225,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m17" parent="e_root"]
-HierarchyOrder.order = 150
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
 MeshRenderer.renderLayers = [0]
@@ -252,7 +236,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m20" parent="e_root"]
-HierarchyOrder.order = 160
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
 MeshRenderer.renderLayers = [0]
@@ -264,7 +247,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m21" parent="e_root"]
-HierarchyOrder.order = 170
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
 MeshRenderer.renderLayers = [0]
@@ -276,7 +258,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m22" parent="e_root"]
-HierarchyOrder.order = 180
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchBlue.material"]
 MeshRenderer.renderLayers = [0]
@@ -288,7 +269,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m23" parent="e_root"]
-HierarchyOrder.order = 190
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
 MeshRenderer.renderLayers = [0]
@@ -300,7 +280,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m24" parent="e_root"]
-HierarchyOrder.order = 200
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
 MeshRenderer.renderLayers = [0]
@@ -312,7 +291,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m25" parent="e_root"]
-HierarchyOrder.order = 210
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchBlue.material"]
 MeshRenderer.renderLayers = [0]
@@ -324,7 +302,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m26" parent="e_root"]
-HierarchyOrder.order = 220
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
 MeshRenderer.renderLayers = [0]
@@ -336,7 +313,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m27" parent="e_root"]
-HierarchyOrder.order = 230
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
 MeshRenderer.renderLayers = [0]
@@ -348,7 +324,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m30" parent="e_root"]
-HierarchyOrder.order = 240
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
 MeshRenderer.renderLayers = [0]
@@ -360,7 +335,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m31" parent="e_root"]
-HierarchyOrder.order = 250
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
 MeshRenderer.renderLayers = [0]
@@ -372,7 +346,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m32" parent="e_root"]
-HierarchyOrder.order = 260
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchBlue.material"]
 MeshRenderer.renderLayers = [0]
@@ -384,7 +357,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m33" parent="e_root"]
-HierarchyOrder.order = 270
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
 MeshRenderer.renderLayers = [0]
@@ -396,7 +368,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m34" parent="e_root"]
-HierarchyOrder.order = 280
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
 MeshRenderer.renderLayers = [0]
@@ -408,7 +379,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m35" parent="e_root"]
-HierarchyOrder.order = 290
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchBlue.material"]
 MeshRenderer.renderLayers = [0]
@@ -420,7 +390,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m36" parent="e_root"]
-HierarchyOrder.order = 300
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
 MeshRenderer.renderLayers = [0]
@@ -432,7 +401,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m37" parent="e_root"]
-HierarchyOrder.order = 310
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
 MeshRenderer.renderLayers = [0]
@@ -444,7 +412,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m40" parent="e_root"]
-HierarchyOrder.order = 320
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
 MeshRenderer.renderLayers = [0]
@@ -456,7 +423,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m41" parent="e_root"]
-HierarchyOrder.order = 330
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
 MeshRenderer.renderLayers = [0]
@@ -468,7 +434,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m42" parent="e_root"]
-HierarchyOrder.order = 340
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchBlue.material"]
 MeshRenderer.renderLayers = [0]
@@ -480,7 +445,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m43" parent="e_root"]
-HierarchyOrder.order = 350
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
 MeshRenderer.renderLayers = [0]
@@ -492,7 +456,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m44" parent="e_root"]
-HierarchyOrder.order = 360
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
 MeshRenderer.renderLayers = [0]
@@ -504,7 +467,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m45" parent="e_root"]
-HierarchyOrder.order = 370
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchBlue.material"]
 MeshRenderer.renderLayers = [0]
@@ -516,7 +478,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m46" parent="e_root"]
-HierarchyOrder.order = 380
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
 MeshRenderer.renderLayers = [0]
@@ -528,7 +489,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m47" parent="e_root"]
-HierarchyOrder.order = 390
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
 MeshRenderer.renderLayers = [0]
@@ -540,7 +500,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m50" parent="e_root"]
-HierarchyOrder.order = 400
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
 MeshRenderer.renderLayers = [0]
@@ -552,7 +511,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m51" parent="e_root"]
-HierarchyOrder.order = 410
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
 MeshRenderer.renderLayers = [0]
@@ -564,7 +522,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m52" parent="e_root"]
-HierarchyOrder.order = 420
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchBlue.material"]
 MeshRenderer.renderLayers = [0]
@@ -576,7 +533,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m53" parent="e_root"]
-HierarchyOrder.order = 430
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
 MeshRenderer.renderLayers = [0]
@@ -588,7 +544,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m54" parent="e_root"]
-HierarchyOrder.order = 440
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
 MeshRenderer.renderLayers = [0]
@@ -600,7 +555,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m55" parent="e_root"]
-HierarchyOrder.order = 450
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchBlue.material"]
 MeshRenderer.renderLayers = [0]
@@ -612,7 +566,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m56" parent="e_root"]
-HierarchyOrder.order = 460
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
 MeshRenderer.renderLayers = [0]
@@ -624,7 +577,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m57" parent="e_root"]
-HierarchyOrder.order = 470
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
 MeshRenderer.renderLayers = [0]
@@ -636,7 +588,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m60" parent="e_root"]
-HierarchyOrder.order = 480
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
 MeshRenderer.renderLayers = [0]
@@ -648,7 +599,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m61" parent="e_root"]
-HierarchyOrder.order = 490
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
 MeshRenderer.renderLayers = [0]
@@ -660,7 +610,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m62" parent="e_root"]
-HierarchyOrder.order = 500
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchBlue.material"]
 MeshRenderer.renderLayers = [0]
@@ -672,7 +621,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m63" parent="e_root"]
-HierarchyOrder.order = 510
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
 MeshRenderer.renderLayers = [0]
@@ -684,7 +632,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m64" parent="e_root"]
-HierarchyOrder.order = 520
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
 MeshRenderer.renderLayers = [0]
@@ -696,7 +643,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m65" parent="e_root"]
-HierarchyOrder.order = 530
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchBlue.material"]
 MeshRenderer.renderLayers = [0]
@@ -708,7 +654,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m66" parent="e_root"]
-HierarchyOrder.order = 540
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
 MeshRenderer.renderLayers = [0]
@@ -720,7 +665,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m67" parent="e_root"]
-HierarchyOrder.order = 550
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
 MeshRenderer.renderLayers = [0]
@@ -732,7 +676,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m70" parent="e_root"]
-HierarchyOrder.order = 560
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
 MeshRenderer.renderLayers = [0]
@@ -744,7 +687,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m71" parent="e_root"]
-HierarchyOrder.order = 570
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
 MeshRenderer.renderLayers = [0]
@@ -756,7 +698,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m72" parent="e_root"]
-HierarchyOrder.order = 580
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchBlue.material"]
 MeshRenderer.renderLayers = [0]
@@ -768,7 +709,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m73" parent="e_root"]
-HierarchyOrder.order = 590
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
 MeshRenderer.renderLayers = [0]
@@ -780,7 +720,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m74" parent="e_root"]
-HierarchyOrder.order = 600
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
 MeshRenderer.renderLayers = [0]
@@ -792,7 +731,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m75" parent="e_root"]
-HierarchyOrder.order = 610
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchBlue.material"]
 MeshRenderer.renderLayers = [0]
@@ -804,7 +742,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m76" parent="e_root"]
-HierarchyOrder.order = 620
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadB.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchRed.material"]
 MeshRenderer.renderLayers = [0]
@@ -816,7 +753,6 @@ Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="e_m77" parent="e_root"]
-HierarchyOrder.order = 630
 MeshRenderer.meshAsset = [path="Models/HlodBench/BenchQuadA.gltf"]
 MeshRenderer.material = [path="Materials/HlodBench/BenchGreen.material"]
 MeshRenderer.renderLayers = [0]

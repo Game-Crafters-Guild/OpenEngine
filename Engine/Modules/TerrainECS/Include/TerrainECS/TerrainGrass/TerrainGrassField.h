@@ -1,5 +1,6 @@
 #pragma once
 
+#include "TerrainECS/ChangedTexels.h"
 #include "TerrainECS/TerrainFieldData.h"
 #include "Types/Types.h"
 #include <vector>
@@ -31,6 +32,10 @@ struct TerrainGrassField : TerrainFieldData
     uint64 AppliedHash = 0;
     uint64 NonNeutralTexels = 0;
     uint64 NonNeutralDarkeningTexels = 0;
+    // The texels that changed after version ColorReadVersion, at which the color map last read the field
+    // (TerrainColorMapBaker takes them). A map composed from another version reads the whole field again.
+    ChangedTexels ColorChanges;
+    uint64 ColorReadVersion = 0;
 
     // True when grass placement on its terrain must wait for this field on the GPU: an active
     // field, or one whose first compose has not landed, which would otherwise read as neutral.
@@ -39,9 +44,9 @@ struct TerrainGrassField : TerrainFieldData
 
 struct ResolvedModifier;
 
-// Re-evaluate an inclusive sample rectangle from neutral through the ordered
-// targets. Negative maxima mean the full field. No height/splat data is read.
-// With `jobs`, a rectangle as large as the parallel ground bake's threshold is
+// Re-evaluate the whole field from neutral through the ordered targets. No
+// height/splat data is read (ComposeTerrainGrassPatches composes a part).
+// With `jobs`, a field as large as the parallel ground bake's threshold is
 // composed in row bands across the pool, the ground bake's banding (legal from a
 // pool worker); the bytes are those of the serial walk.
 //
@@ -52,7 +57,6 @@ void ComposeTerrainGrassField(TerrainGrassField& field, uint32 width, uint32 hei
                               float32 sizeX, float32 sizeZ, float32 originX, float32 originZ,
                               std::span<const float64> exactX, std::span<const float64> exactZ,
                               std::span<const ResolvedModifier> modifiers,
-                              int32 minX = 0, int32 minZ = 0, int32 maxX = -1, int32 maxZ = -1,
                               JobSystem::WorkStealingThreadPool* jobs = nullptr);
 
 } // namespace GameEngine::TerrainECS

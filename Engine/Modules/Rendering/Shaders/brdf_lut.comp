@@ -14,6 +14,8 @@
 // the geometry term and the denominator read. G is Schlick-Smith with the
 // image-based constant k = a / 2, where a = roughness^2 is the GGX alpha.
 
+#include "Includes/ibl_sampling.glsl"
+
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 // The storage format has to name the texture's actual format, and the compat
@@ -29,35 +31,6 @@ layout(binding = 0, rg16f) writeonly uniform image2D uBrdfLUT;
 // ----------------------------------------------------------------------------
 // Utility functions
 // ----------------------------------------------------------------------------
-float RadicalInverse_VdC(uint bits) {
-    bits = (bits << 16u) | (bits >> 16u);
-    bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
-    bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
-    bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
-    bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
-    return float(bits) * 2.3283064365386963e-10; // / 0x100000000
-}
-
-vec2 Hammersley(uint i, uint N) {
-    return vec2(float(i) / float(N), RadicalInverse_VdC(i));
-}
-
-vec3 ImportanceSampleGGX(vec2 Xi, float roughness, vec3 N) {
-    float a = roughness * roughness;
-    float phi = 2.0 * 3.141592653589793 * Xi.x;
-    float cosTheta = sqrt((1.0 - Xi.y) / (1.0 + (a * a - 1.0) * Xi.y));
-    float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
-
-    vec3 H = vec3(cos(phi) * sinTheta, sin(phi) * sinTheta, cosTheta);
-
-    // Orthonormal basis (T, B, N)
-    vec3 up = abs(N.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
-    vec3 T = normalize(cross(up, N));
-    vec3 B = cross(N, T);
-
-    // Tangent space to world
-    return normalize(T * H.x + B * H.y + N * H.z);
-}
 
 // Schlick-Smith masking for one direction, image-based constant k = a / 2 with a = roughness^2.
 float GeometrySchlickGGX(float NdotX, float roughness) {
@@ -68,10 +41,8 @@ float GeometrySchlickGGX(float NdotX, float roughness) {
 }
 
 // The view's masking divided by the view's cosine, G1(NdotV) / NdotV = 1 / (NdotV * (1 - k) + k).
-// The quotient form reads 0 / 0 at NdotV = 0; this form is finite there, so the first column
-// of the table holds the grazing limit. The 1e-4 floor is for the corner at roughness 0 and
-// NdotV 0, where k is 0: float rounding leaves VdotH about 3e-4 instead of 0, and a smaller
-// floor multiplies it into a scale + bias far above 1.
+// The quotient reads 0 / 0 at NdotV = 0; this form stays finite for the grazing-limit column.
+// The floor keeps the divisor above 0 at roughness 0 and NdotV 0, where k is 0.
 float ViewMaskingOverCosine(float NdotV, float roughness) {
     float a = roughness * roughness;
     float k = a / 2.0;

@@ -1,6 +1,7 @@
 # Engine library
 set(ENGINE_SOURCES
 	Source/Core/Application.cpp
+    Source/Core/FrameDeadline.cpp
     Source/Core/Time.cpp
     Source/Core/CpuProfiler.cpp
     Source/Core/DebugMetrics.cpp
@@ -8,6 +9,7 @@ set(ENGINE_SOURCES
     Source/Core/DeferredActionQueue.cpp
     Source/Core/Engine.cpp
     Source/Core/EngineLoggerBridge.cpp
+    Source/Core/InputScriptApi.cpp
     Source/Core/WindowInputRouter.cpp
     Source/Core/WindowUiBootstrap.cpp
     Source/Core/ApplicationPaths.cpp
@@ -28,11 +30,15 @@ set(ENGINE_SOURCES
     Source/Assets/TextureParser.cpp
     Source/Assets/PackagedTexturePayload.cpp
     Source/Assets/TextureAlphaDecodeProbe.cpp
+    Source/Assets/TextureAlphaFacts.cpp
+    Source/Assets/MaskDemotion.cpp
     Source/Assets/AlphaCutoffThreshold.cpp
     Source/Assets/TextureCook.cpp
     Source/Assets/TextureCookWorkers.cpp
     Source/Assets/TextureCookActivity.cpp
     Source/Assets/AssetDecodeGate.cpp
+    Source/Assets/Textures/EmbeddedTextureLoad.cpp
+    Source/Assets/Textures/EmbeddedTextureUses.cpp
     Source/Assets/Textures/TextureMimeType.cpp
     Source/Assets/AssetDecodeCancellation.cpp
     Source/Assets/AssetDecodeInputFiles.cpp
@@ -50,8 +56,12 @@ set(ENGINE_SOURCES
     Source/Assets/ModelAssetLoadBlend.cpp
     Source/Assets/AssetSourceScope.cpp
     Source/Assets/SparseMorphTarget.cpp
+    Source/Assets/SkinBindRebase.cpp
     Source/Assets/MeshLODGenerator.cpp
+    Source/Assets/MeshLevelViews.cpp
+    Source/Assets/MeshTriangleTree.cpp
     Source/Assets/MeshLODGeometry.cpp
+    Source/Assets/RecordedMeshBounds.cpp
     Source/Assets/MeshLODCache.cpp
     Source/Assets/FarRepresentationCache.cpp
     Source/Assets/ImportedMaterialCache.cpp
@@ -92,6 +102,7 @@ set(ENGINE_SOURCES
     Source/Scene/SceneValue.cpp
     Source/Scene/RenderLayerMaskText.cpp
     Source/Scene/SceneSchemaRegistry.cpp
+    Source/Scene/SceneComponentNames.cpp
     Source/Scene/DrivenFields.cpp
     Source/Scene/SceneIOContext.cpp
     Source/Scene/FieldSerializerRegistry.cpp
@@ -101,6 +112,12 @@ set(ENGINE_SOURCES
     Source/Components/Rendering/SkySunIlluminance.cpp
     Source/Components/Rendering/SkySunPath.cpp
     Source/Scene/SceneIO.cpp
+    Source/Scene/KeptSceneLines.cpp
+    Source/Scene/SavedAssetPathTexts.cpp
+    Source/Scene/SavedComponentSchemas.cpp
+    Source/Scene/SavedContentMark.cpp
+    Source/Scene/SceneTextDifference.cpp
+    Source/Scene/PreservedSceneText.cpp
     Source/Scene/AssetManagerSceneResolver.cpp
     Source/Scene/PrefabLibrary.cpp
     Source/Scene/SceneRaycast.cpp
@@ -108,13 +125,26 @@ set(ENGINE_SOURCES
     Source/Scene/MeshBvhCache.cpp
     Source/Scene/MeshBvhDiskFormat.cpp
     Source/Scene/TerrainPicking.cpp
+    Source/Scene/HierarchyPlaces.cpp
+    Source/Scene/InstancePlaces.cpp
+    Source/Scene/LostPartParent.cpp
+    Source/Scene/LostPrefab.cpp
     Source/Scene/PrefabPlacement.cpp
     Source/Scene/PrefabSpawn.cpp
     Source/Scene/PrefabAuthoring.cpp
+    Source/Scene/ReplacedPrefabFile.cpp
+    Source/Scene/EntityCopy.cpp
+    Source/Scene/RuntimeState.cpp
     Source/Scene/PrefabOverrideWriter.cpp
     Source/Scene/PrefabOverrideEdits.cpp
     Source/Scene/PrefabOverrideRecords.cpp
+    Source/Scene/SavedSections.cpp
+    Source/Scene/SceneFileIds.cpp
+    Source/Scene/SavedEntityIds.cpp
+    Source/Scene/SavedEntityOrder.cpp
+    Source/Scene/ComponentLayoutMigration.cpp
     Source/Scene/KeptComponentResolver.cpp
+    Source/Scene/WorldSnapshot.cpp
     Source/Scene/SceneEngineEmbedMaterializer.cpp
 
     # Derives the hierarchy half of entity enable state.
@@ -123,18 +153,22 @@ set(ENGINE_SOURCES
     Source/ECS/SceneViewHiddenInHierarchySystem.cpp
     Source/ECS/SceneViewHiddenInHierarchySystem.h
 
-    # Rendering hot-reload bridge (Engine-side wiring)
-    Source/RenderingHotReloadBridge.cpp
-
     # Rendering ECS integration sources (engine-owned, ECS-dependent)
 	Source/Engine/Rendering/PostProcessVolumeExtract.cpp
 	Source/Engine/Rendering/Systems/RenderExtractionSystem.cpp
+	Source/Engine/Rendering/Systems/AnimatedRowSubset.cpp
 	Source/Engine/Rendering/Systems/KeyedWorldSubmissions.cpp
 	Source/Engine/Rendering/Systems/InstanceRowOverrides.cpp
 	Source/Engine/Rendering/Systems/RecentlyChangedCasters.cpp
+	Source/Engine/Rendering/Systems/UndrawnRenderables.cpp
 	Source/Engine/Rendering/Systems/HLODSelectSystem.cpp
     Source/Engine/Rendering/Systems/TransformHierarchySystem.cpp
 	Source/Engine/Rendering/Systems/TransformHierarchyLateSystem.cpp
+	# Draws the entities that a simulation step moves between their last two step poses.
+	Source/Engine/Rendering/Systems/StepPose/StepPoseTable.cpp
+	Source/Engine/Rendering/Systems/StepPose/StepPoseTable.h
+	Source/Engine/Rendering/Systems/StepPose/StepPoseBlendSystem.cpp
+	Source/Engine/Rendering/Systems/StepPose/StepPoseBlendSystem.h
 	Source/Engine/Rendering/Systems/CameraSystem.cpp
 	Source/Engine/Rendering/PlanetCameraFraming.cpp
 	Source/Engine/Rendering/Systems/ReflectionProbeSystem.cpp
@@ -147,22 +181,40 @@ set(ENGINE_SOURCES
 	Source/Engine/Rendering/Systems/CharacterGraphParamSystem.cpp
 	Source/Engine/Rendering/Systems/AnimationEventCollectorSystem.cpp
 	Source/Engine/Rendering/Systems/AnimationGraphSystem.cpp
+	Source/Engine/Rendering/Systems/BoneSocketOperations.cpp
+	Source/Engine/Rendering/Systems/BoneSocketResolveSystem.cpp
+	Source/Engine/Rendering/Systems/BoneSocketResolveSwing.cpp
+	Source/Engine/Rendering/Systems/BoneSocketSystem.cpp
+	Source/Engine/Rendering/Systems/SwingChainSystem.cpp
 	Source/Engine/Rendering/Systems/AnimationGraphCompileFromModel.cpp
 	Source/Engine/Rendering/Systems/AnimationSystem.cpp
+	Source/Engine/Rendering/Systems/InstanceMorphGroups.cpp
 	Source/Engine/Rendering/Systems/ValueCurveSystem.cpp
 	Source/Engine/Rendering/Systems/HumanoidRetargetSystem.cpp
-	Source/Engine/Rendering/Systems/RigidAnimationSystem.cpp
 	Source/Engine/Rendering/Systems/SkinningUploadSystem.cpp
 	Source/Engine/Rendering/Systems/MorphTargetSystem.cpp
 	Source/Engine/Rendering/AnimationSampling.cpp
+	Source/Engine/Rendering/Playback/PlaybackClockTable.cpp
+	Source/Engine/Rendering/Playback/WorldPlayback.cpp
+	Source/Engine/Rendering/Playback/Playback.cpp
 	Source/Engine/Rendering/ClipChannelBonesTable.cpp
+	Source/Engine/Rendering/ClipMorphTargetsTable.cpp
+	Source/Engine/Rendering/ClipMorphWeights.cpp
+	Source/Engine/Rendering/AuthoredRetargetMaps.cpp
+	Source/Engine/Rendering/PairRetargetMaps.cpp
+	Source/Engine/Rendering/RetargetBindings.cpp
+	Source/Engine/Rendering/RetargetSourceResolver.cpp
+	Source/Engine/Rendering/HumanoidRetargetDetail.h
 	Source/Engine/Rendering/AnimationEventDispatch.cpp
 	Source/Engine/Rendering/GPUAnimationDataStore.cpp
+	Source/Engine/Rendering/SkinnedPoseChoice.cpp
 	Source/Engine/Rendering/AnimationComputePass.cpp
 	Source/Engine/Rendering/RetargetGPUDataStore.cpp
 	Source/Engine/Rendering/RetargetFullPass.cpp
 	Source/Engine/Rendering/RetargetSubmission.cpp
 	Source/Engine/Rendering/SkeletonStore.cpp
+	Source/Engine/Rendering/SkinPalette.cpp
+	Source/Engine/Rendering/SkinPaletteAtlas.cpp
 	Source/Engine/Rendering/ClipStore.cpp
 	Source/Assets/AnimationClip.cpp
 	Source/Assets/AnimationClipSchema.cpp
@@ -173,7 +225,10 @@ set(ENGINE_SOURCES
 	Source/Engine/Rendering/MaterialCompiler.cpp
 	Source/Engine/Rendering/PackageShaderDirs.cpp
 	Source/Engine/Rendering/OceanDepthCacheBaker.cpp
-	Source/Engine/Rendering/WindVolumeResolver.cpp
+	Source/Engine/Rendering/WindField.cpp
+	Source/Engine/Rendering/WindFieldPublisher.cpp
+	Source/Engine/Rendering/WindFieldDetails.cpp
+	Source/Engine/Rendering/GlobalAirTravel.cpp
 	Source/Engine/Rendering/ShaderGraphMaterial.cpp
 	Source/Engine/Rendering/MaterialShaderPackageBuilder.cpp
 	Source/Engine/Rendering/ProjectMaterialPrewarmService.cpp
@@ -194,6 +249,7 @@ set(ENGINE_SOURCES
 
     # Video ECS integration (platform-neutral system; player backend is platform-conditional below)
     Source/Engine/Video/AsyncVideoRecorder.cpp
+    Source/Engine/Video/MovieFrameQueue.cpp
     Source/Engine/Video/VideoFrameUploader.cpp
     Source/Engine/Video/VideoTextureSystem.cpp
     Source/Engine/Video/VideoWriterCommon.cpp
@@ -206,6 +262,7 @@ set(ENGINE_SOURCES
     Source/Scripting/ManagedRunnerLink.cpp
     Source/Scripting/ManagedSystemBridge.cpp
     Source/Scripting/NativePostSimulationSystem.cpp
+    Source/Scripting/NativeSimulationSystem.cpp
 
     # Element types defined outside C++: the native proxy and its orphan policy. The
     # C ABI over it lives in GameEngine.Native; the policy lives here so it is testable
@@ -223,6 +280,7 @@ set(ENGINE_SOURCES
 
 set(ENGINE_HEADERS
     Include/Core/Application.h
+    Include/Core/FrameDeadline.h
     Include/Core/ApplicationPaths.h
     Include/Core/DeferredActionQueue.h
     Include/Core/WindowInputRouter.h
@@ -234,6 +292,7 @@ set(ENGINE_HEADERS
     Include/Assets/AssetRegistry.h
     Include/Assets/AssetSourceAlias.h
     Include/Assets/AssetDependencyExtractor.h
+    Include/Assets/ReferencesFoundByPath.h
     Include/Assets/ParserRegistry.h
     Include/Assets/FileWatchingService.h
     Include/Assets/CoreAssetRegistrations.h
@@ -250,6 +309,7 @@ set(ENGINE_HEADERS
     Include/Video/VideoPlayer.h
     Include/Video/VideoTypes.h
     Include/Video/AsyncVideoRecorder.h
+    Include/Video/MovieFrameQueue.h
     Include/Video/VideoWriter.h
     Include/Components/Video/VideoTextureComponent.h
     Include/Engine/Video/VideoFrameUploader.h
@@ -264,7 +324,6 @@ set(ENGINE_HEADERS
     Include/Assets/AssetTasks.h
     Include/Core/CommandLine.h
 
-    Include/Platform/Platform.h
     # Core Job System headers moved to JobSystem library
     Include/Jobs/HotReloadTasks.h
 
@@ -293,18 +352,22 @@ set(ENGINE_HEADERS
     Include/Components/Rendering/PostProcessEffects/VolumetricClouds.h
     Include/Components/Rendering/PostProcessEffects/VolumetricFogEffect.h
     Include/Engine/Rendering/VolumetricFogTypes.h
-    Include/Engine/Rendering/WindVolumeResolver.h
+    Include/Engine/Rendering/WindField.h
+    Include/Engine/Rendering/WindFieldPublisher.h
     Include/Components/Rendering/SkinnedMeshRenderer.h
     Include/Components/Rendering/MorphTargetWeights.h
     Include/Components/Animation/SkeletonRef.h
     Include/Components/Animation/AnimatorRef.h
     Include/Components/Animation/Animator.h
     Include/Components/Animation/ValueCurve.h
-    Include/Components/Animation/AnimatedNodeRef.h
+    Include/Components/Animation/BoneSocket.h
+    Include/Components/Animation/SwingChain.h
+    Include/Components/Animation/SwingShape.h
 
 
 
     Include/ECS/SystemScheduling.h
+    Include/ECS/DisabledInHierarchyStepSystem.h
     Include/ECS/DisabledInHierarchySystem.h
     Include/ECS/HierarchyTagDerivation.h
 
@@ -324,24 +387,34 @@ set(ENGINE_HEADERS
     Include/Scene/SceneValue.h
     Include/Scene/RenderLayerMaskText.h
     Include/Scene/SceneSchemaRegistry.h
+    Include/Scene/KeptSceneLines.h
+    Include/Scene/SavedComponentSchemas.h
     Include/Scene/SceneIO.h
+    Include/Scene/SavedContentMark.h
+    Include/Scene/SceneTextDifference.h
     Include/Scene/SceneRaycast.h
     Include/Scene/SceneRaycastHost.h
     Include/Scene/TerrainPicking.h
+    Include/Scene/ComponentLayoutMigration.h
     Include/Scene/KeptComponentResolver.h
+    Include/Scene/WorldSnapshot.h
 
     # Scene authoring/persistence components
     Include/Components/SceneEntityTag.h
     Include/Components/PrefabInstance.h
+    Include/Components/SceneLostParent.h
+    Include/Components/SceneLostPrefab.h
     Include/Components/SceneSubsceneInstance.h
 
-	# Rendering hot-reload bridge header
-	Include/Engine/RenderingHotReloadBridge.h
 	Include/Engine/Rendering/RenderDeviceContext.h
 	Include/Engine/Rendering/StagingView.h
 	Include/Engine/Rendering/StagingViewPool.h
     Include/Engine/Rendering/AnimationSampling.h
     Include/Engine/Rendering/ClipChannelBonesTable.h
+    Include/Engine/Rendering/AuthoredRetargetMaps.h
+    Include/Engine/Rendering/PairRetargetMaps.h
+    Include/Engine/Rendering/RetargetBindings.h
+    Include/Engine/Rendering/RetargetSourceResolver.h
     Include/Engine/Rendering/ProjectMaterialPrewarmService.h
 
     # Engine-level UI integration helpers
@@ -363,10 +436,12 @@ add_library(RenderServices OBJECT
 	Source/Engine/Rendering/AntiAliasingEnvOverrides.cpp
 	Source/Engine/Rendering/CameraAntiAliasing.cpp
 	Source/Engine/Rendering/AntiAliasingProjectSettings.cpp
+	Source/Engine/Rendering/DirectionalShadowProjectSettings.cpp
 	Source/Engine/Rendering/LodProjectSettings.cpp
 	Source/Engine/Rendering/RenderLayerNames.cpp
 	Source/Engine/Rendering/HlodRuntime.cpp
 	Source/Engine/Rendering/RenderServicesDetail.cpp
+	Source/Engine/Rendering/MeshDrawIssuedTally.cpp
 	Source/Engine/Rendering/PointShadowFaceCull.cpp
 	Source/Engine/Rendering/PointShadowAtlasPlanner.cpp
 	Source/Engine/Rendering/PipelineVariantCache.cpp
@@ -386,6 +461,8 @@ add_library(RenderServices OBJECT
 	Source/Engine/Rendering/LodCrossfadeLiveness.cpp
 	Source/Engine/Rendering/RenderServicesDrawStreams.cpp
 	Source/Engine/Rendering/RenderServicesDepthShadowPasses.cpp
+	Source/Engine/Rendering/ConfirmTokenPool.cpp
+	Source/Engine/Rendering/TlasInstanceUploadRing.cpp
 	Source/Engine/Rendering/SceneAccelerationStructureService.cpp
 	Source/Engine/Rendering/RTShadowMaskService.cpp
 	Source/Engine/Rendering/FarRepresentation/FarCapturePass.cpp
@@ -417,7 +494,15 @@ add_library(RenderServices OBJECT
 	Source/Engine/Rendering/DDGIEligibleView.cpp
 	Source/Engine/Rendering/DDGISolveBudget.cpp
 	Source/Engine/Rendering/DDGISkinnedGeometry.cpp
+	Source/Engine/Rendering/GIStaticSetTracker.cpp
+	Source/Engine/Rendering/GITerrainBlasRings.cpp
+	Source/Engine/Rendering/GITraceSceneService.cpp
+	Source/Engine/Rendering/GIWorldLightGrid.cpp
+	Source/Engine/Rendering/GIWorldRadianceCache.cpp
+	Source/Engine/Rendering/GIReferencePathTracer.cpp
+	Source/Engine/Rendering/DepthDrawPlanCache.cpp
 	Source/Engine/Rendering/DepthDrawRecorder.cpp
+	Source/Engine/Rendering/PrepassTestedHeadSet.cpp
 	Source/Engine/Rendering/RenderServicesWorldPass.cpp
 	Source/Engine/Rendering/StickyGeometryBinder.cpp
 	Source/Engine/Rendering/RenderServicesSortedTransparent.cpp
@@ -426,6 +511,7 @@ add_library(RenderServices OBJECT
 	Source/Engine/Rendering/CpuDrawStreamBuilder.cpp
 	Source/Engine/Rendering/MaterialBinder.cpp
 	Source/Engine/Rendering/MaterialBindingCache.cpp
+	Source/Engine/Rendering/MeshGPUChangeReader.cpp
 	Source/Engine/Rendering/MeshGPURegistry.cpp
 	Source/Engine/Rendering/MeshGPUResidency.cpp
 	Source/Engine/Rendering/MeshPoolGroupPlan.cpp
@@ -438,6 +524,7 @@ add_library(RenderServices OBJECT
 	Source/Engine/Rendering/CompileConcurrencyGate.cpp
 	Source/Engine/Rendering/ViewFinalize.cpp
 	Source/Engine/Rendering/ViewReadbackUtils.cpp
+	Source/Engine/Rendering/RenderGraphRecordWorkers.cpp
 	Source/Engine/Rendering/ExposureReadbackFeature.cpp
 	Source/Engine/Rendering/IncidentLightMeter.cpp
 	Source/Engine/Rendering/IrradianceReadbackFeature.cpp
@@ -447,6 +534,7 @@ add_library(RenderServices OBJECT
 	Source/Engine/Rendering/SunGlareReport.cpp
 	Source/Engine/Rendering/SunGlareReportPass.cpp
 	Source/Engine/Rendering/SunScreenProjection.cpp
+	Source/Engine/Rendering/CascadeCasterOutline.cpp
 	Source/Engine/Rendering/CascadeMotionScheduler.cpp
 	Source/Engine/Rendering/CascadeShadowCache.cpp
 	Source/Engine/Rendering/ShadowCasterChanges.cpp
@@ -463,6 +551,8 @@ add_library(RenderServices OBJECT
 	Source/Engine/Rendering/SceneProbeRecaptureSchedule.cpp
 	Source/Engine/Rendering/RetargetRenderFeature.cpp
 	Source/Engine/Rendering/Pipeline/ReflectionsProvider.cpp
+	Source/Engine/Rendering/Pipeline/UndrawnEffects.cpp
+	Source/Engine/Rendering/Pipeline/TemporalReactiveMask.cpp
 	Source/Engine/Rendering/DeformationMotionParams.cpp
 	Source/Engine/Rendering/Pipeline/ViewMotionVectors.cpp
 	Source/Engine/Rendering/Pipeline/ViewContentStamp.cpp
@@ -494,6 +584,8 @@ add_library(RenderServices OBJECT
 	Source/Engine/Rendering/CpuTextureSource.cpp
 	Source/Engine/Rendering/Pipeline/Nodes/CpuTextureInputNode.cpp
 	Source/Engine/Rendering/Pipeline/Nodes/VolumetricCloudsParamsUploadNode.cpp
+	Source/Engine/Rendering/Pipeline/Nodes/VolumetricCloudsShadowNode.cpp
+	Source/Engine/Rendering/CloudShadowMap.cpp
 	Source/Engine/Rendering/Pipeline/Nodes/ColorGradeParamsUploadNode.cpp
 	Source/Engine/Rendering/FogSunLightingResolver.cpp
 	Source/Engine/Rendering/HeightFogParamsUBO.cpp
@@ -535,8 +627,7 @@ target_include_directories(RenderServices
 	PUBLIC
 		${CMAKE_CURRENT_SOURCE_DIR}/Include
 		${CMAKE_SOURCE_DIR}/Engine/Modules/VolumetricFog/Include
-		# SkeletonStore (runtime-create epoch consumed by the skinning
-		# visibility gate's spawn-frame guard).
+		# GPUAnimationDataStore reads SkeletonStore.
 		${CMAKE_CURRENT_SOURCE_DIR}/ECSModules/Rendering/Include
 	PRIVATE
 		# PostProcessEffectDescriptors.cpp registers HeightFogEffect's
@@ -547,6 +638,12 @@ target_include_directories(RenderServices
 		# from SceneBvh's threaded-BVH types. Same header-only pattern: SceneBvh
 		# links into Engine.dll alongside these objects (GE_ENGINE_MODULES).
 		$<TARGET_PROPERTY:SceneBvh,INTERFACE_INCLUDE_DIRECTORIES>
+		# GIReferencePathTracer pulls Form 1 terrain clipmap and analytic water planes from
+		# GITraceSceneFeature (CBTTerrain/CBTTerrainECS splice into Engine.dll).
+		$<TARGET_PROPERTY:CBTTerrain,INTERFACE_INCLUDE_DIRECTORIES>
+		$<TARGET_PROPERTY:CBTTerrainECS,INTERFACE_INCLUDE_DIRECTORIES>
+		# FarRepresentationPlacement.cpp calls SplineService. Headers only: SplineECS links into Engine.dll.
+		$<TARGET_PROPERTY:SplineECS,INTERFACE_INCLUDE_DIRECTORIES>
 )
 
 target_link_libraries(RenderServices
@@ -568,9 +665,8 @@ target_link_libraries(RenderServices
 # UI objects link once into Engine as elsewhere.
 target_include_directories(RenderServices PRIVATE ${CMAKE_SOURCE_DIR}/Engine/Modules/UI/Include)
 
-# EnvironmentSwitchEnabled (Platform/Environment.h) reads the producer-arm
-# switches: header-only, no link — Platform objects link once into Engine as
-# elsewhere.
+# Platform headers (Platform/Environment.h, Platform/ThermalState.h): include
+# only; Platform objects link once into Engine alongside RenderServices.
 target_include_directories(RenderServices PRIVATE ${CMAKE_SOURCE_DIR}/Engine/Modules/Platform/Include)
 
 # Engine/Source holds the render services' private headers, included by their path under it, as for Engine.
@@ -611,11 +707,6 @@ else()
     add_library(Engine SHARED ${ENGINE_SOURCES} ${ENGINE_HEADERS})
     target_compile_definitions(Engine PRIVATE GAMEENGINE_BUILD_DLL)
     ge_add_production_allocation_hook(Engine)
-    # The engine-ABI digest folds this binary's link stamp (ReadBinaryLinkStamp); an
-    # ELF link writes one only when asked.
-    if(UNIX AND NOT APPLE)
-        target_link_options(Engine PRIVATE -Wl,--build-id=sha1)
-    endif()
 endif()
 # Engine/Source holds the engine's private headers, included by their path under it
 # (ECS/SceneViewHiddenInHierarchySystem.h); no path there repeats one under Include.
@@ -627,12 +718,15 @@ target_include_directories(Engine PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/Source")
 target_sources(Engine PRIVATE
     Source/Engine/Rendering/Systems/LensFlareExtractionSystem.cpp
     Source/Engine/Rendering/ModelEntityFactory.cpp
+    Source/Engine/Rendering/ModelNodeCarriers.cpp
     Source/Engine/Rendering/MeshNameRegistry.cpp
     Source/Engine/Rendering/ModelRenderSetup.cpp
     Source/Engine/Rendering/ModelMaterialState/ModelMaterialStateSetup.cpp
     Source/Engine/Rendering/SceneBuildPump.cpp
     Source/Engine/Rendering/SceneDrawWarm.cpp
+    Source/Engine/Rendering/SceneResolveOrder.cpp
     Source/Engine/Rendering/SceneResolveService.cpp
+    Source/Engine/Rendering/MeshBoundsRecords.cpp
     Source/Engine/Rendering/PrimitiveGenerator.cpp
     Source/Engine/Rendering/MeshReprovisionSource.cpp
 )
@@ -711,11 +805,12 @@ endforeach()
 # The depfile names this build tree's paths: keep it out of generated/, which the SDK stages.
 set(_GE_COMPONENT_GEN_DEPFILE "${CMAKE_CURRENT_BINARY_DIR}/ComponentReflection.gen.d")
 
-# Re-glob the scanned headers (core + module) at build time so adding either
-# re-triggers the scan without re-running configure.
+# Re-glob the scanned headers (core + module) at build time, so an added or a deleted
+# header re-runs the scan.
 file(GLOB_RECURSE _ge_component_headers CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/Include/Components/*.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/Modules/*/Include/Components/*.h")
+ge_track_file_list(_ge_component_headers component-headers)
 
 # Run the scanner over the component headers to (re)generate the reflection TU and,
 # from the same parse, the web library's components.d.ts and components.json.
@@ -759,6 +854,7 @@ file(GLOB_RECURSE _ge_api_scanned_files CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/Modules/*/Include/*"
     "${CMAKE_CURRENT_SOURCE_DIR}/Include/*"
     "${CMAKE_CURRENT_SOURCE_DIR}/ECSModules/*")
+ge_track_file_list(_ge_api_scanned_files engine-api-headers)
 # The same scan writes each script module's native binding (NativeBindingEmitter.h): the thunks
 # and the function table in generated/scripting/<Name>.script.gen.cpp, and the table's type in
 # the matching .h. Each Modules/*/Include/*/<Name>ScriptApi.h is the <Name> script module.
@@ -827,8 +923,7 @@ target_link_libraries(EngineScriptBindings PRIVATE Input Scene)
 # field table at runtime; the SHARED desktop Engine includes every member, which is
 # what kept the defect latent. An OBJECT library's objects reach every consumer's
 # final link unconditionally, on both link shapes. The TU is built alone
-# (UNITY_BUILD OFF) so GE_REFLECT explicit specializations / per-line auto-register
-# statics stay isolated.
+# (UNITY_BUILD OFF) so its GE_REFLECT explicit specializations stay isolated.
 add_library(EngineComponentReflection OBJECT
     "${_GE_COMPONENT_GEN_CPP}")
 set_target_properties(EngineComponentReflection PROPERTIES UNITY_BUILD OFF)
@@ -875,6 +970,7 @@ target_sources(Engine PRIVATE
     Source/Engine/Hosting/RuntimeHost.cpp)
 target_sources(Engine PRIVATE
     Source/Engine/Loading/SceneLoader.cpp
+    Source/Engine/Loading/SceneLoadPauseReport.cpp
     Source/Engine/Loading/SceneLoaderScriptApi.cpp
     Source/Engine/Loading/SceneLoadOperation.cpp)
 
@@ -895,6 +991,8 @@ target_sources(Engine PRIVATE
     Source/Engine/Build/TerrainPageExport.cpp
     Source/Engine/Build/TexturePackageCook.cpp
     Source/Engine/Build/StagedAssetCook.cpp
+    Source/Engine/Build/EditorOnlyComponentNames.cpp
+    Source/Engine/Build/StagedAssetRedirects.cpp
     Source/Engine/Build/SceneExportStrip.cpp
     Source/Engine/Build/ShipRules.cpp
     Source/Engine/Build/BuildPlatforms.cpp
@@ -904,6 +1002,7 @@ target_sources(Engine PRIVATE
     Source/Engine/Build/ExportRequirements.cpp
     Source/Engine/Build/MacBundleAssembler.cpp
     Source/Engine/Build/NativeAotProject.cpp
+    Source/Engine/Build/ShippedSceneRead.cpp
     Source/Engine/Build/ShippedScriptSources.cpp
     Source/Engine/Build/NativeScriptStaging.cpp
     Source/Engine/Build/OutputPromotion.cpp
@@ -914,20 +1013,25 @@ target_sources(Engine PRIVATE
     Source/Engine/Build/CancellableShellProcess.cpp
     Source/Engine/Build/DirectoryCopy.cpp
     Source/Engine/Build/DotnetHost.cpp
+    Source/Engine/Build/EngineFilesReadByName.cpp
     Source/Engine/Rendering/Camera.cpp
     Source/Engine/Rendering/CameraAspectRatio.cpp
     Source/Engine/Rendering/GameCameraScriptApi.cpp
 )
 
-# Video player + writer backends: AVFoundation on macOS, FFmpeg on Windows/Linux.
+# Video player + writer backends: AVFoundation on macOS, FFmpeg on Windows/Linux. Both read a clip in the packed file
+# through PackedClipSource.
+target_sources(Engine PRIVATE Source/Engine/Video/PackedClipSource.cpp)
 if(APPLE)
     target_sources(Engine PRIVATE
+        Source/Engine/Video/PackedClipLoader.mm
         Source/Engine/Video/VideoPlayer.mm
         Source/Engine/Video/VideoWriter.mm
     )
     # ObjC++ cannot share a C++-only precompiled header or be concatenated into
     # a generated C++ unity translation unit.
     set_source_files_properties(
+        Source/Engine/Video/PackedClipLoader.mm
         Source/Engine/Video/VideoPlayer.mm
         Source/Engine/Video/VideoWriter.mm
         PROPERTIES
@@ -939,6 +1043,7 @@ if(APPLE)
         "-framework CoreMedia"
         "-framework Foundation"
         "-framework QuartzCore"
+        "-framework UniformTypeIdentifiers"
         "-framework VideoToolbox"
     )
 else()
@@ -980,7 +1085,7 @@ target_compile_definitions(Engine PUBLIC GE_ENABLE_METRICS=$<BOOL:${ENABLE_METRI
 # NVTX ranges for external profilers (Nsight Systems). A second, independent
 # instrument from ENABLE_CPU_PROFILING above: every GE_CPU_PROFILE_SCOPE also
 # opens an NVTX range, emitted whether or not the in-engine profiler is armed.
-# Runtime gate is the GE_NVTX environment variable (truthy unless "0").
+# Runtime gate is the GE_NVTX environment variable (on when unset; "0", "false", "off" or "no" turn it off).
 #
 # Headers come from the nvtx3-upstream overlay port and are header-only — NVTX
 # resolves its injection library at runtime, so there is nothing to link.
@@ -1156,7 +1261,8 @@ find_package(tinyobjloader CONFIG QUIET)
 find_package(cgltf CONFIG QUIET)
 find_package(stb CONFIG QUIET)
 # meshoptimizer: automatic LOD generation (meshopt_simplify) for imported models.
-find_package(meshoptimizer CONFIG QUIET)
+include(${CMAKE_SOURCE_DIR}/cmake/MeshoptimizerPackage.cmake)
+ge_require_meshoptimizer(GE_MESHOPT_VERSION_STR)
 
 # ECS SIMD support detection with ARM64 compatibility
 if(MSVC)
@@ -1382,27 +1488,16 @@ else()
     message(STATUS "[fbtBlend] zlib not found; pre-3.0 compressed .blend files will be unsupported.")
 endif()
 
-# Optional zstd for fbtBlend (Blender >= 3.0 zstd-compressed .blend files).
-find_package(zstd CONFIG QUIET)
-if(TARGET zstd::libzstd_static OR TARGET zstd::libzstd_shared OR TARGET zstd::libzstd)
-    if(TARGET zstd::libzstd_static)
-        target_link_libraries(Engine PRIVATE zstd::libzstd_static)
-    elseif(TARGET zstd::libzstd_shared)
-        target_link_libraries(Engine PRIVATE zstd::libzstd_shared)
-    else()
-        target_link_libraries(Engine PRIVATE zstd::libzstd)
-    endif()
-    target_compile_definitions(Engine PRIVATE GE_FBTBLEND_HAVE_ZSTD=1)
-    get_source_file_property(_fbt_existing_defs Source/ThirdParty/fbtBlend/fbtBlend.cpp COMPILE_DEFINITIONS)
-    if(_fbt_existing_defs STREQUAL "NOTFOUND")
-        set(_fbt_existing_defs "")
-    endif()
-    list(APPEND _fbt_existing_defs "GE_FBTBLEND_HAVE_ZSTD=1")
-    set_source_files_properties(Source/ThirdParty/fbtBlend/fbtBlend.cpp PROPERTIES
-        COMPILE_DEFINITIONS "${_fbt_existing_defs}")
-else()
-    message(STATUS "[fbtBlend] zstd not found via CONFIG; .blend files saved by Blender >= 3.0 (compressed) will be unsupported.")
+# zstd for fbtBlend (Blender >= 3.0 zstd-compressed .blend files). The root CMakeLists.txt finds it.
+target_link_libraries(Engine PRIVATE zstd::libzstd)
+target_compile_definitions(Engine PRIVATE GE_FBTBLEND_HAVE_ZSTD=1)
+get_source_file_property(_fbt_existing_defs Source/ThirdParty/fbtBlend/fbtBlend.cpp COMPILE_DEFINITIONS)
+if(_fbt_existing_defs STREQUAL "NOTFOUND")
+    set(_fbt_existing_defs "")
 endif()
+list(APPEND _fbt_existing_defs "GE_FBTBLEND_HAVE_ZSTD=1")
+set_source_files_properties(Source/ThirdParty/fbtBlend/fbtBlend.cpp PROPERTIES
+    COMPILE_DEFINITIONS "${_fbt_existing_defs}")
 
 # Optionally link asset importers if present
 if(TARGET tinyobjloader::tinyobjloader)
@@ -1416,39 +1511,13 @@ if(CGLTF_INCLUDE_DIRS)
     target_compile_definitions(Engine PRIVATE GE_HAVE_CGLTF)
     target_sources(Engine PRIVATE Source/ThirdParty/cgltf_impl.cpp)
 endif()
-# meshoptimizer: mesh simplification for automatic LOD generation.
-if(TARGET meshoptimizer::meshoptimizer)
-    target_link_libraries(Engine PRIVATE meshoptimizer::meshoptimizer)
-    target_compile_definitions(Engine PRIVATE GE_HAVE_MESHOPTIMIZER)
-
-    # Fold the pinned meshopt version into the cooked-LOD cache config hash so a
-    # version bump (which changes produced indices for an unchanged config) is a
-    # cache miss instead of a silent stale cook (design v0.2 §3.2, A3/F7). Read
-    # the committed port manifest at configure time; a version string ("1.1.1")
-    # is what the cook + Player key must agree on. Fall back to whatever
-    # find_package reported, then to a sentinel, so the build never hardcodes it.
-    set(GE_MESHOPT_VERSION_STR "${meshoptimizer_VERSION}")
-    set(_ge_meshopt_port "${CMAKE_SOURCE_DIR}/dependencies/vcpkg/ports/meshoptimizer/vcpkg.json")
-    if(EXISTS "${_ge_meshopt_port}")
-        # Re-run configure when the port version bumps, so the baked key follows
-        # the pin (F2). Residual risk: if meshopt is ever resolved from a
-        # different overlay/registry than this port, this file is not the source
-        # of truth and the key can lag — revisit if the meshopt provenance moves.
-        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_ge_meshopt_port}")
-        file(READ "${_ge_meshopt_port}" _ge_meshopt_manifest)
-        string(JSON _ge_meshopt_ver ERROR_VARIABLE _ge_meshopt_err
-               GET "${_ge_meshopt_manifest}" "version")
-        if(NOT _ge_meshopt_err AND _ge_meshopt_ver)
-            set(GE_MESHOPT_VERSION_STR "${_ge_meshopt_ver}")
-        endif()
-    endif()
-    if(NOT GE_MESHOPT_VERSION_STR)
-        set(GE_MESHOPT_VERSION_STR "unpinned")
-    endif()
-    target_compile_definitions(Engine PRIVATE
-        GE_MESHOPT_VERSION="meshopt-${GE_MESHOPT_VERSION_STR}")
-    message(STATUS "Cooked-LOD cache meshopt version key: meshopt-${GE_MESHOPT_VERSION_STR}")
-endif()
+# The library's version is part of the key of the .gelod and .gehlod caches: another version builds other levels
+# from the same settings.
+target_link_libraries(Engine PRIVATE meshoptimizer::meshoptimizer)
+target_compile_definitions(Engine PRIVATE
+    GE_HAVE_MESHOPTIMIZER
+    GE_MESHOPT_VERSION="meshopt-${GE_MESHOPT_VERSION_STR}")
+message(STATUS "Cooked-LOD cache meshopt version key: meshopt-${GE_MESHOPT_VERSION_STR}")
 
 # Fold the stb_image_resize2 version into the texture-cook cache config hash: a
 # version bump changes mip-chain bytes for an unchanged recipe, which must be a
@@ -1573,7 +1642,10 @@ if(ENABLE_SCRIPTING)
       Source/Scripting/TimelineABI.cpp
       Source/Scripting/AiNamesABI.cpp
       Source/Scripting/AnimatorABI.cpp
+      Source/Scripting/BoneSocketABI.cpp
+      Source/Scripting/HierarchyABI.cpp
       Source/Scripting/ModelABI.cpp
+      Source/Scripting/ContentFileABI.cpp
       Source/Scripting/ECSABI.cpp
       Source/Scripting/GameUIABI.cpp
       Source/Scripting/UIElementABI.cpp
@@ -1636,18 +1708,15 @@ if(ENABLE_SCRIPTING)
   )
 endif()
 
-# The first-party libraries the applications stage beside themselves. Each link
-# refreshes every application's staged copy (ge_refresh_application_copies in
-# cmake/OutputLayout.cmake), so the Editor and the Player of one configuration
-# always load the same builds.
-foreach(_ge_application_library Engine GameEngine.Native)
-    if(TARGET ${_ge_application_library})
-        ge_refresh_application_copies(${_ge_application_library})
+# The engine libraries that programs stage beside themselves. Each link refreshes every
+# staged copy (cmake/OutputLayout.cmake), so all programs of one configuration load the
+# same builds. EditorSDK does the same in Apps/Editor/CMakeLists.txt.
+foreach(_ge_staged_library Engine GameEngine.Native)
+    if(TARGET ${_ge_staged_library})
+        ge_refresh_staged_copies(${_ge_staged_library})
     endif()
 endforeach()
 
-
-# Engine tests: Hot-reload bridge smoke test
 
 # Engine owns the hot-reload native stubs. Scripting is an object library that is
 # linked into Engine, so adding the same stub source to Scripting would duplicate
@@ -1673,22 +1742,6 @@ if(BUILD_TESTING AND (GTest_FOUND OR TARGET GTest::gtest))
     ge_stage_runtime_dependencies(EngineSplineLayoutTests)
     add_test(NAME EngineSplineLayoutTests COMMAND $<TARGET_FILE:EngineSplineLayoutTests>)
 endif()
-if(GTest_FOUND OR TARGET GTest::gtest)
-    add_executable(EngineHotReloadBridgeSmokeTests Tests/RenderingHotReloadBridgeSmokeTests.cpp)
-    target_link_libraries(EngineHotReloadBridgeSmokeTests PRIVATE Engine GTest::gtest GTest::gtest_main)
-    if(TARGET GameEngine.Native)
-        target_link_libraries(EngineHotReloadBridgeSmokeTests PRIVATE GameEngine.Native)
-    endif()
-    set_target_properties(EngineHotReloadBridgeSmokeTests PROPERTIES
-        CXX_STANDARD 20
-        CXX_STANDARD_REQUIRED ON
-        FOLDER "Engine/Tests"
-    )
-    ge_set_output_tests(EngineHotReloadBridgeSmokeTests)
-    ge_stage_runtime_dependencies(EngineHotReloadBridgeSmokeTests)
-    add_test(NAME EngineHotReloadBridgeSmokeTests COMMAND $<TARGET_FILE:EngineHotReloadBridgeSmokeTests>)
-endif()
-
 if(GTest_FOUND OR TARGET GTest::gtest)
     add_executable(OceanDepthCacheBakerTests Tests/OceanDepthCacheBakerTests.cpp
         ${CMAKE_SOURCE_DIR}/Tests/EngineShutdownTestEnvironment.cpp)
@@ -1799,26 +1852,6 @@ if(GTest_FOUND OR TARGET GTest::gtest)
     add_test(NAME SkyRendererCameraStateTests COMMAND $<TARGET_FILE:SkyRendererCameraStateTests>)
 endif()
 
-# Engine tests: Hot-reload bridge selective invalidation test
-if(GTest_FOUND OR TARGET GTest::gtest)
-    add_executable(EngineHotReloadBridgeSelectiveInvalidationTests Tests/RenderingHotReloadBridgeSelectiveInvalidationTests.cpp)
-    target_link_libraries(EngineHotReloadBridgeSelectiveInvalidationTests PRIVATE Engine GTest::gtest GTest::gtest_main)
-    target_include_directories(EngineHotReloadBridgeSelectiveInvalidationTests PRIVATE ${CMAKE_SOURCE_DIR}/Engine/Tests)
-    target_compile_definitions(EngineHotReloadBridgeSelectiveInvalidationTests PRIVATE
-        RENDERING_SOURCE_DIR="${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering"
-        RENDERING_SHADER_OUTPUT_DIR="${CMAKE_BINARY_DIR}/Shaders")
-    if(TARGET GameEngine.Native)
-        target_link_libraries(EngineHotReloadBridgeSelectiveInvalidationTests PRIVATE GameEngine.Native)
-    endif()
-    set_target_properties(EngineHotReloadBridgeSelectiveInvalidationTests PROPERTIES
-        CXX_STANDARD 20
-        CXX_STANDARD_REQUIRED ON
-        FOLDER "Engine/Tests"
-    )
-    ge_set_output_tests(EngineHotReloadBridgeSelectiveInvalidationTests)
-    ge_stage_runtime_dependencies(EngineHotReloadBridgeSelectiveInvalidationTests)
-    add_test(NAME EngineHotReloadBridgeSelectiveInvalidationTests COMMAND $<TARGET_FILE:EngineHotReloadBridgeSelectiveInvalidationTests>)
-endif()
 # Engine tests: Application Tick/RunPlatformLoop driver and game-exit contracts
 if(GTest_FOUND OR TARGET GTest::gtest)
     add_executable(EngineApplicationTickTests
@@ -1866,13 +1899,46 @@ endif()
 
 # Engine tests: the Ocean module's device-free tests
 if(GTest_FOUND OR TARGET GTest::gtest)
+    # The ocean's seabed cover test, run by OceanSeabedCoverShaderTests as the shader's own code (GlslShim.h).
+    set(OCEAN_SEABED_COVER_GLSL ${CMAKE_CURRENT_SOURCE_DIR}/Modules/Rendering/Shaders/Ocean/ocean_seabed_cover.glsl)
+    set(OCEAN_SEABED_COVER_HEADER ${CMAKE_CURRENT_BINARY_DIR}/generated/OceanQueryTests/OceanSeabedCoverExtracted.h)
+    add_custom_command(
+        OUTPUT ${OCEAN_SEABED_COVER_HEADER}
+        COMMAND ${CMAKE_COMMAND} -DSRC=${OCEAN_SEABED_COVER_GLSL}
+                                 -DOUT=${OCEAN_SEABED_COVER_HEADER}
+                                 "-DBEGIN_MARKER=// GE_SHARED_OCEAN_SEABED_COVER_BEGIN"
+                                 "-DEND_MARKER=// GE_SHARED_OCEAN_SEABED_COVER_END"
+                                 -P ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
+        DEPENDS ${OCEAN_SEABED_COVER_GLSL}
+                ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
+        COMMENT "Extracting the seabed cover test from ocean_seabed_cover.glsl"
+        VERBATIM)
+    # The looks of tonemap.frag, from which the seabed cut-off's steepest display slope is derived.
+    set(TONEMAP_LOOKS_GLSL ${CMAKE_CURRENT_SOURCE_DIR}/Modules/Rendering/Shaders/tonemap.frag)
+    set(TONEMAP_LOOKS_HEADER ${CMAKE_CURRENT_BINARY_DIR}/generated/OceanQueryTests/TonemapLooksExtracted.h)
+    add_custom_command(
+        OUTPUT ${TONEMAP_LOOKS_HEADER}
+        COMMAND ${CMAKE_COMMAND} -DSRC=${TONEMAP_LOOKS_GLSL}
+                                 -DOUT=${TONEMAP_LOOKS_HEADER}
+                                 "-DBEGIN_MARKER=// GE_SHARED_TONEMAP_LOOKS_BEGIN"
+                                 "-DEND_MARKER=// GE_SHARED_TONEMAP_LOOKS_END"
+                                 -P ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
+        DEPENDS ${TONEMAP_LOOKS_GLSL}
+                ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
+        COMMENT "Extracting the looks from tonemap.frag"
+        VERBATIM)
+
     add_executable(OceanQueryTests
+        ${OCEAN_SEABED_COVER_HEADER}
+        ${TONEMAP_LOOKS_HEADER}
+        Tests/OceanSeabedCoverShaderTests.cpp
         Tests/OceanQueryTests.cpp
         Tests/OceanQueryStorageTests.cpp
         Tests/OceanQueryFarFromOriginTests.cpp
         Tests/OceanAnchorTests.cpp
         Tests/OceanAnchorReadbackTests.cpp
         Tests/OceanViewFrameTests.cpp
+        Tests/OceanUnderwaterColorsTests.cpp
         Tests/OceanBuoyancyTests.cpp
         Tests/OceanPresetOverrideTests.cpp
         Tests/OceanScheduleTests.cpp
@@ -1881,7 +1947,9 @@ if(GTest_FOUND OR TARGET GTest::gtest)
     target_link_libraries(OceanQueryTests PRIVATE Engine GTest::gtest GTest::gtest_main)
     target_include_directories(OceanQueryTests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/Modules/Ocean/Source  # OceanRingMesh.h
-        ${CMAKE_SOURCE_DIR}/Tests)                        # DeathTestChild.h
+        ${CMAKE_SOURCE_DIR}/Tests                         # DeathTestChild.h
+        ${CMAKE_CURRENT_SOURCE_DIR}/Modules/CBTTerrain/Tests  # GlslShim.h
+        ${CMAKE_CURRENT_BINARY_DIR}/generated/OceanQueryTests)  # OceanSeabedCoverExtracted.h, TonemapLooksExtracted.h
     set_target_properties(OceanQueryTests PROPERTIES
         CXX_STANDARD 20
         CXX_STANDARD_REQUIRED ON
@@ -1900,6 +1968,10 @@ if(GTest_FOUND OR TARGET GTest::gtest)
     target_compile_features(PackagedAssetManifestTests PRIVATE cxx_std_20)
     ge_set_output_tests(PackagedAssetManifestTests)
     ge_stage_runtime_dependencies(PackagedAssetManifestTests)
+    # An export copies the moon picture from the install assets beside the running executable.
+    ge_stage_test_asset(PackagedAssetManifestTests
+        "${CMAKE_SOURCE_DIR}/Engine/Assets/Textures/Sky/MoonPhases/moon_full.png"
+        "Assets/Textures/Sky/MoonPhases/moon_full.png")
     add_test(NAME PackagedAssetManifestTests COMMAND PackagedAssetManifestTests)
 endif()
 
@@ -1907,7 +1979,10 @@ endif()
 if(GTest_FOUND OR TARGET GTest::gtest)
     add_executable(MeshLODGeneratorTests
         Tests/MeshLODGeneratorTests.cpp
+        Tests/MeshLODContinuationTests.cpp
         Tests/MeshLODVisibleErrorTests.cpp
+        Tests/MeshMissingPatchTests.cpp
+        Tests/MeshTriangleTreeTests.cpp
         Tests/MeshLODGeometryTests.cpp
         Tests/LodAssetSettingsTests.cpp
         Tests/MeshLODCacheTests.cpp
@@ -1915,15 +1990,16 @@ if(GTest_FOUND OR TARGET GTest::gtest)
         Tests/FarFormPackageTests.cpp
         Tests/FarFormTableTests.cpp
         Tests/PackagedModelLodTests.cpp
+        Tests/PackedExportTests.cpp
         Tests/AuthoredLODColorTests.cpp
         )
-    target_link_libraries(MeshLODGeneratorTests PRIVATE Engine GTest::gtest GTest::gtest_main)
-    target_include_directories(MeshLODGeneratorTests PRIVATE ${CMAKE_SOURCE_DIR}/Tests) # TestTempDir.h
+    target_link_libraries(MeshLODGeneratorTests PRIVATE Engine FileSystemTestSupport GTest::gtest GTest::gtest_main)
+    target_include_directories(MeshLODGeneratorTests PRIVATE ${CMAKE_SOURCE_DIR}/Tests # TestTempDir.h
+        ${CMAKE_SOURCE_DIR}/Engine/Source/Assets # MeshLevelViews.h
+        ${CMAKE_SOURCE_DIR}/Engine/Source/Engine/Build) # StagedAssetPlacements.h
     # meshopt_analyzeVertexCache measures the order the import ships.
-    if(TARGET meshoptimizer::meshoptimizer)
-        target_link_libraries(MeshLODGeneratorTests PRIVATE meshoptimizer::meshoptimizer)
-        target_compile_definitions(MeshLODGeneratorTests PRIVATE GE_HAVE_MESHOPTIMIZER)
-    endif()
+    target_link_libraries(MeshLODGeneratorTests PRIVATE meshoptimizer::meshoptimizer)
+    target_compile_definitions(MeshLODGeneratorTests PRIVATE GE_HAVE_MESHOPTIMIZER)
     set_target_properties(MeshLODGeneratorTests PROPERTIES
         CXX_STANDARD 20
         CXX_STANDARD_REQUIRED ON
@@ -1949,6 +2025,7 @@ if(GTest_FOUND OR TARGET GTest::gtest)
     # test instantiates (World + MeshRenderer/WorldTransform/... e.Set paths); the
     # other HLOD suites are pure and need only Engine.
     target_link_libraries(EngineHlodBakeTests PRIVATE Engine GameEngine.Native GTest::gtest GTest::gtest_main)
+    target_include_directories(EngineHlodBakeTests PRIVATE ${CMAKE_SOURCE_DIR}/Tests) # TestTempDir.h
     set_target_properties(EngineHlodBakeTests PROPERTIES
         CXX_STANDARD 20
         CXX_STANDARD_REQUIRED ON
@@ -1977,9 +2054,12 @@ if(GTest_FOUND OR TARGET GTest::gtest)
 
     add_executable(EngineCompileServerUtilTests
         Tests/CompileServerUtilTests.cpp
-        )
+        Tests/CompileServerGeneratorFailureTests.cpp
+        ${CMAKE_SOURCE_DIR}/Tests/Jobs/CompileServerClientFakeTransportTests.cpp)
     target_link_libraries(EngineCompileServerUtilTests PRIVATE Engine GTest::gtest GTest::gtest_main)
-    target_include_directories(EngineCompileServerUtilTests PRIVATE ${CMAKE_SOURCE_DIR}/Tests) # ScopedCurrentPath.h, TestTempDir.h
+    target_include_directories(EngineCompileServerUtilTests PRIVATE
+        ${CMAKE_SOURCE_DIR}/Tests          # ScopedCurrentPath.h, TestTempDir.h
+        ${CMAKE_CURRENT_SOURCE_DIR}/Tests) # EngineLogCapture.h
     set_target_properties(EngineCompileServerUtilTests PROPERTIES
         CXX_STANDARD 20
         CXX_STANDARD_REQUIRED ON
@@ -2078,10 +2158,11 @@ endif()
 		endif()
 
 # Engine tests: ScriptManager hot reload with async hot reload disabled, on every
-# platform. The suite runs ScriptManager with the CLR disabled, a local pool and
-# the CompileServer transport seam, so it needs neither GameEngine.Native nor
-# the managed test projects. It links Engine only: JobSystem (issue #340) and
-# Scripting (issue #356) are already spliced into Engine.dll.
+# platform. The suite runs ScriptManager with a local pool and the CompileServer
+# transport seam, so it needs neither GameEngine.Native nor the managed test
+# projects. The tests of the open start the CLR; Tests/CMakeLists.txt stages its
+# set. It links Engine only: JobSystem (issue #340) and Scripting (issue #356)
+# are already spliced into Engine.dll.
 if(ENABLE_SCRIPTING AND (GTest_FOUND OR TARGET GTest::gtest))
     add_executable(EngineScriptManagerSyncHotReloadTests Tests/ScriptManagerSyncHotReloadTests.cpp)
     target_link_libraries(EngineScriptManagerSyncHotReloadTests PRIVATE Engine GTest::gtest GTest::gtest_main)
@@ -2138,12 +2219,23 @@ endif()
                 endif()
             endfunction()
 
+            # Stages compiled CBT compute kernels next to a test executable under Assets/Shaders/CBT.
+            # CBTCompileShaders exists only with glslc and is declared later in Engine/Modules/CBTTerrain,
+            # which adds the build dependency edge; the copy command resolves at generate time.
+            function(ge_stage_cbt_test_kernels target_name)
+                add_custom_command(TARGET ${target_name} POST_BUILD
+                    COMMAND "$<IF:$<TARGET_EXISTS:CBTCompileShaders>,${CMAKE_COMMAND};-E;make_directory;$<TARGET_FILE_DIR:${target_name}>/Assets/Shaders/CBT,${CMAKE_COMMAND};-E;true>"
+                    COMMAND "$<IF:$<TARGET_EXISTS:CBTCompileShaders>,${CMAKE_COMMAND};-E;copy_if_different;${CMAKE_BINARY_DIR}/Shaders/cbt_kernels.comp.spv;${CMAKE_BINARY_DIR}/Shaders/cbt_kernels_heap32.comp.spv;$<TARGET_FILE_DIR:${target_name}>/Assets/Shaders/CBT,${CMAKE_COMMAND};-E;true>"
+                    COMMAND_EXPAND_LISTS
+                    COMMENT "Staging the CBT kernels for ${target_name}"
+                    VERBATIM)
+            endfunction()
+
             # Materials: registration, binding, pipeline compilation and its caches,
-            # warm-up, the variant cook, shader-graph surfaces and reflection.
+            # warm-up, the variant cook and shader-graph surfaces.
             ge_add_render_services_test(EngineMaterialTests
                 Tests/GeneratedSurfaceLocationTests.cpp
                 Tests/ShaderGraphNodesRootTests.cpp
-                Tests/ShaderReflectionDiffTests.cpp
                 Tests/ModelMaterialBridgeTests.cpp
                 Tests/MaterialBinderTests.cpp
                 Tests/RenderingRecordCacheThreadedTests.cpp
@@ -2173,13 +2265,17 @@ endif()
                 ${CMAKE_SOURCE_DIR}/Tools/MaterialVariantCook
                 ${CMAKE_SOURCE_DIR}/Tests # TestTempDir.h
                 ${CMAKE_SOURCE_DIR}/Packages/eztree/Native)
+            target_link_libraries(EngineMaterialTests PRIVATE FileSystemTestSupport)
             ge_stage_shader_graph_nodes(EngineMaterialTests)
+            target_link_libraries(EngineMaterialTests PRIVATE SharedHeadlessDeviceTestSupport)
 
             # Textures: the texture service and bindless indexing, alpha probes, the
             # import and package cooks, KTX2 loading, SVG rasterization, video textures.
             ge_add_render_services_test(EngineTextureTests
                 Tests/AwaitedEmissiveTextureTests.cpp
+                Tests/EmbeddedTextureCookTests.cpp
                 Tests/EmbeddedTextureReloadTests.cpp
+                Tests/ParticleSixWayMapTests.cpp
                 Tests/AlphaUVFootprintTests.cpp
                 Tests/TextureAlphaProbeTests.cpp
                 Tests/TextureAlphaDecodeProbeTests.cpp
@@ -2191,19 +2287,27 @@ endif()
                 Tests/TextureGPUCacheTests.cpp
                 Tests/VideoTextureSystemTests.cpp
                 Tests/VideoPlayerTests.cpp
+                Tests/VideoPlayerPackedClipTests.cpp
                 Tests/VideoFrameUploaderTests.cpp
                 Tests/TextureAssetKtx2Tests.cpp
+                Tests/TextureDdsRefusalTests.cpp
                 Tests/TextureCookTests.cpp
                 Tests/BC7BlockDecodeTests.cpp
                 Tests/TextureCookWorkersTests.cpp
                 Tests/TexturePackageCookTests.cpp
                 Tests/TextureAlphaCoverageTests.cpp
                 Tests/SvgRasterizerTests.cpp
-                Tests/RenderServicesBindlessTests.cpp)
-            target_include_directories(EngineTextureTests PRIVATE ${CMAKE_SOURCE_DIR}/Tests) # TestTempDir.h
+                Tests/RenderServicesBindlessTests.cpp
+                ${CMAKE_SOURCE_DIR}/Tests/ProcessThreadCount.cpp)
+            target_include_directories(EngineTextureTests PRIVATE ${CMAKE_SOURCE_DIR}/Tests) # TestTempDir.h, ProcessThreadCount.h
             # Engine/Source: the private header the layout tests reach (Assets/BlockLevelLayout.h).
             target_include_directories(EngineTextureTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/Source")
+            # VulkanDevice/VulkanDevice.h: the descriptor update recording device of the bindless tests.
+            target_include_directories(EngineTextureTests PRIVATE
+                "${CMAKE_CURRENT_SOURCE_DIR}/Modules/Rendering/Source/Vulkan")
             target_link_libraries(EngineTextureTests PRIVATE SharedHeadlessDeviceTestSupport)
+            # ScopedShippedContent.h: the packed clip tests mount a packed file.
+            target_link_libraries(EngineTextureTests PRIVATE FileSystemTestSupport)
             # The BC7 decode tests compare the engine's decode with DirectXTex's. Engine links it PRIVATE,
             # so this target links it itself.
             if(TARGET Microsoft::DirectXTex)
@@ -2246,24 +2350,35 @@ endif()
             ge_add_render_services_test(EngineWorldDrawTests
                 Tests/RenderServicesWorldDrawBuilderTests.cpp
                 Tests/RenderServicesWorldMaterialTests.cpp
-                Tests/MaskVertexAlphaDepthTests.cpp
-                Tests/SkinnedDeformationMotionTests.cpp
-                Tests/ZeroEnvelopeDepthTests.cpp
                 Tests/DisabledInHierarchyTests.cpp
+                Tests/StepPoseBlendTests.cpp
+                Tests/StepPoseAllocationTests.cpp
+                Tests/DrawnPoseReadersTests.cpp
                 Tests/SceneViewHiddenInHierarchyTests.cpp
                 Tests/ExtractionFastPathTests.cpp
+                Tests/ExtractionMeshChangeTests.cpp
+                Tests/ExtractionStateTests.cpp
+                Tests/GraphPoseExtractionTests.cpp
+                Tests/ExtractionPartTimingTests.cpp
+                Tests/TransformHistoryCutTests.cpp
                 Tests/ExtractedLightSortIdTests.cpp
+                Tests/ParticleExtractionCullTests.cpp
+                Tests/ParticleDrawBuildTests.cpp
                 Tests/KeyedWorldSubmissionsTests.cpp
                 Tests/RecentlyChangedCastersTests.cpp
+                Tests/UndrawnRenderablesTests.cpp
                 Tests/HlodEvictionStickTests.cpp
                 Tests/HlodRuntimeReconcileTests.cpp
                 Tests/ExtractionStampAuditTests.cpp
                 Tests/MorphTargetDeepPathTests.cpp
+                Tests/MorphFollowMaterialTests.cpp
+                Tests/MorphMeshIntoTests.cpp
                 Tests/ViewRegistryTests.cpp
                 Tests/MeshGPURegistryTests.cpp
                 Tests/MeshGPUResidencyTests.cpp
                 Tests/MeshGPUResidencyGateTests.cpp
                 Tests/LodCrossfadeLivenessTests.cpp
+                Tests/MeshPoolGrowthTests.cpp
                 Tests/MeshPoolGroupPlanTests.cpp
                 Tests/GPUMeshTableTests.cpp
                 Tests/LodViewBudgetTests.cpp
@@ -2274,6 +2389,7 @@ endif()
                 Tests/GPUSceneBufferCapacityTests.cpp
                 Tests/GPUSceneScanBoundTests.cpp
                 Tests/BatchScatterComputeTests.cpp
+                Tests/DrawStreamRowPassTests.cpp
                 Tests/PropCoverageFloorTests.cpp
                 Tests/HzbBuildComputeTests.cpp
                 Tests/HzbSpdParityTests.cpp
@@ -2289,9 +2405,14 @@ endif()
                 Tests/ModelMaterialSlotFollowTests.cpp
                 Tests/SceneBuildPumpTests.cpp
                 Tests/SceneResolveFrameTests.cpp
+                Tests/RecipeMaterialLoadTests.cpp
                 Tests/SystemAssetRequestTests.cpp
                 Tests/CompileLoadReportTests.cpp
+                Tests/SceneLoadPipelineCacheSaveTests.cpp
+                Tests/SceneResolveOrderTests.cpp
                 Tests/SceneResolveServiceTests.cpp
+                Tests/SceneResolveReturnedAssetTests.cpp
+                Tests/RecordedMeshBoundsTests.cpp
                 Tests/SortedTransparentCullTests.cpp
                 Tests/SortedTransparentRunTests.cpp
                 Tests/GPUSortTests.cpp
@@ -2299,6 +2420,7 @@ endif()
                 Tests/SortedTransparentBuildAllocationTests.cpp
                 Tests/SortedTransparentDrainDepthTests.cpp
                 Tests/SkinPaletteAtlasTests.cpp
+                Tests/SkinPaletteAtlasContentTests.cpp
                 Tests/SkinPaletteRefusalTests.cpp
                 Tests/SkeletonStoreRuntimeTests.cpp
                 Tests/SkeletonStoreConcurrencyTests.cpp
@@ -2306,6 +2428,7 @@ endif()
                 Tests/ModelEntityFactoryHelperNodeTests.cpp
                 Tests/ModelEntityFactoryMaterialTests.cpp
                 Tests/ModelEntityFactoryPlacementTests.cpp
+                Tests/OceanDepthBakeModelPlacementTests.cpp
                 Tests/FarRepresentationPlacementTests.cpp
                 Tests/FarMatchCheckTests.cpp
                 Tests/FarPlacementResultsTests.cpp
@@ -2315,28 +2438,50 @@ endif()
                 Tests/RenderOriginDecodeComputeTests.cpp
                 Tests/CameraEyeRelativeComputeTests.cpp
                 Tests/SectorVertexWorldPositionComputeTests.cpp
+                Tests/TriplanarWorldAnchorComputeTests.cpp
                 Tests/RelativeEyeReaderContractTests.cpp
                 Tests/TemporalHistoryFrameContractTests.cpp
                 Tests/FullWorldViewFieldContractTests.cpp
-                Tests/LodCrossfadeShaderContractTests.cpp
+                Tests/LodCrossfadeShaderContractTests.cpp)
+
+            # Rendered world-pass checks exercise real depth, motion and color pipelines.
+            # An extraction-only audit can skip this setup.
+            ge_add_render_services_test(EngineWorldPassTests
+                Tests/MaskCoverageBesideDepthWritersTests.cpp
+                Tests/MaskVertexAlphaDepthTests.cpp
+                Tests/MeshDrawIssuedTallyTests.cpp
+                Tests/OcclusionRecoverDrawTests.cpp
+                Tests/RenderGraphRecordWorkersTests.cpp
+                Tests/SkinnedDeformationMotionTests.cpp
+                Tests/SkinnedTangentFrameTests.cpp
+                Tests/VertexFrameTests.cpp
+                Tests/ZeroEnvelopeDepthTests.cpp
                 Tests/WorldPassStreamBindTests.cpp)
-            # Engine/Source: the private headers the world-draw tests reach (ECS/SceneViewHiddenInHierarchySystem.h,
-            # Engine/Rendering/MaterialSystemTesting.h).
-            target_include_directories(EngineWorldDrawTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/Source")
-            # Modules/Rendering: the shader source cache's read counter (Source/Materials/Shader/ShaderSourceCache.h) and
-            # the scatter's slice cursor offsets (Source/Core/ScatterStatsReadback.h).
-            target_include_directories(EngineWorldDrawTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/Modules/Rendering")
-            target_include_directories(EngineWorldDrawTests PRIVATE ${CMAKE_SOURCE_DIR}/Tests) # TestTempDir.h
-            target_link_libraries(EngineWorldDrawTests PRIVATE RenderGraphTestSupport) # FramePools.h
+
+            foreach(world_test IN ITEMS EngineWorldDrawTests EngineWorldPassTests)
+                target_include_directories(${world_test} PRIVATE
+                    "${CMAKE_CURRENT_SOURCE_DIR}/Source" # MaterialSystemTesting.h, PreviousSkinPoses.h
+                    "${CMAKE_CURRENT_SOURCE_DIR}/Modules/Rendering" # ShaderSourceCache.h, VulkanDevice.h
+                    "${CMAKE_SOURCE_DIR}/Tests") # TestTempDir.h
+                target_link_libraries(${world_test} PRIVATE RenderGraphTestSupport) # FramePools.h
+            endforeach()
+            # AssetDatabaseSqlite: RecordedMeshBoundsTests and SceneResolveOrderTests use the registry's derived cache.
+            target_link_libraries(EngineWorldDrawTests PRIVATE SharedHeadlessDeviceTestSupport AssetDatabaseSqlite)
+            target_include_directories(EngineWorldDrawTests PRIVATE
+                "${CMAKE_CURRENT_SOURCE_DIR}/Modules/Particles/Source") # Rendering/ParticleRunRegroup.h
 
             # Opt-in render checks no gate runs: the Slang lane's parity gate, which needs an
             # external slangc (GE_SLANGC), and the manual microbenchmarks of the extraction
-            # fast path, the GPU scene's add path and its row writes. Build EngineRenderOptInTests and run a test by name.
+            # fast path, the GPU scene's add path, its row writes and the step pose blend. Build
+            # EngineRenderOptInTests and run a test by name.
             ge_add_render_services_test(EngineRenderOptInTests OPT_IN
                 Tests/HzbSlangParityTests.cpp
                 Tests/ExtractionFastPathMicrobenchmark.cpp
                 Tests/GPUSceneAddPathMicrobenchmark.cpp
-                Tests/GPUSceneRowWriteMicrobenchmark.cpp)
+                Tests/GPUSceneRowWriteMicrobenchmark.cpp
+                Tests/StepPoseMicrobenchmark.cpp)
+            # ExtractionHarness.h: the shared test device.
+            target_link_libraries(EngineRenderOptInTests PRIVATE SharedHeadlessDeviceTestSupport)
 
             # Shadows: point and cascade planning, caster invalidation, the shadow cache,
             # sampling and filtering, and the ray-traced shadow mask.
@@ -2344,8 +2489,10 @@ endif()
                 Tests/PointShadowFaceCullTests.cpp
                 Tests/PointShadowAtlasPlannerTests.cpp
                 Tests/PointShadowLodSelectionTests.cpp
+                Tests/CascadeCasterOutlineTests.cpp
                 Tests/CascadeFitStabilityTests.cpp
                 Tests/CascadeReceiverFitTests.cpp
+                Tests/CascadeTexelGridTests.cpp
                 Tests/CascadeMotionSchedulerTests.cpp
                 Tests/CascadeShadowCacheTests.cpp
                 Tests/SkinnedShadowInvalidationTests.cpp
@@ -2359,8 +2506,10 @@ endif()
                 Tests/RTShadowDenoiseShaderContractTests.cpp
                 Tests/ShadowDitherBasisTests.cpp
                 Tests/ShadowDistanceFitTests.cpp
+                Tests/ShadowMapNodeSunShadowTests.cpp
                 Tests/ShadowReceiverReduceComputeTests.cpp
                 Tests/WorldTexelCascadeTests.cpp)
+            target_link_libraries(EngineShadowTests PRIVATE Noise RenderGraphTestSupport SharedHeadlessDeviceTestSupport) # RGPassQuery.h
             # Rendering's CompileShaders owns compilation of test shader sources.
             # Stage its output beside the executable, independent of the build tree layout.
             add_custom_target(ShadowFilterTestShader
@@ -2395,6 +2544,8 @@ endif()
                 Tests/PostProcessBlendCoverageTests.cpp
                 Tests/VolumetricCloudsNoiseOriginTests.cpp
                 Tests/CloudLayerLatticeComputeTests.cpp
+                Tests/VolumetricCloudsInScatterTests.cpp
+                Tests/CloudShadowMapTests.cpp
                 Tests/CubeLutReloadTests.cpp
                 Tests/HeightFogSkyColorTests.cpp
                 Tests/HeightFogRenderingTests.cpp
@@ -2415,6 +2566,7 @@ endif()
                 Tests/RenderLayerMaskTests.cpp
                 Tests/RenderLayerNamesTests.cpp
                 Tests/AntiAliasingProjectSettingsTests.cpp
+                Tests/DirectionalShadowProjectSettingsTests.cpp
                 Tests/PlayerSettingsTests.cpp
                 Tests/ProjectSettingsFileTests.cpp
                 Tests/UIScaleProjectSettingsTests.cpp
@@ -2427,6 +2579,7 @@ endif()
                 Tests/HalfFloatTests.cpp
                 Tests/RecomputeElisionGateTests.cpp
                 Tests/DDGISceneServiceTests.cpp
+                Tests/DDGISceneServiceModelLoadTests.cpp
                 Tests/DDGIUberMaterialBakeTests.cpp
                 Tests/DDGIGlossyAtlasLayoutTests.cpp
                 Tests/DDGIReflectionParallaxTests.cpp
@@ -2438,12 +2591,25 @@ endif()
                 Tests/DDGIVolumeExtentsTests.cpp
                 Tests/DDGIDepthNormalComputeTests.cpp
                 Tests/DDGIBlendComputeTests.cpp
+                Tests/DDGITraceComputeTests.cpp
                 Tests/DDGIParallaxComputeTests.cpp
                 Tests/DDGIMomentPairComputeTests.cpp
                 Tests/DDGIClassifyComputeTests.cpp
                 Tests/DDGIDistanceBoundComputeTests.cpp
                 Tests/DDGIRelocationComputeTests.cpp
                 Tests/DDGIResolveBlurComputeTests.cpp
+                Tests/DDGIMaterialMapAtlasMipTests.cpp
+                Tests/GIWorldLightGridTests.cpp
+                Tests/GIWorldRadianceCacheTests.cpp
+                Tests/AccelerationStructureCompactionTests.cpp
+                Tests/SceneAccelerationStructurePoolTests.cpp
+                Tests/AccelerationStructureRefitTests.cpp
+                Tests/DDGISkinnedGeometryRefitTests.cpp
+                Tests/GIStaticSetAndTraceSceneTests.cpp
+                Tests/GITerrainBlasRingsTests.cpp
+                Tests/GIReferencePathTracerTests.cpp
+                Tests/GIGate/GIGateMetrics.cpp
+                Tests/GIGateMetricsAndScenesTests.cpp
                 Tests/OceanCascadeLayoutTests.cpp
                 Tests/OceanCascadeAnchorTests.cpp
                 Tests/OceanFFTCascadeEnergyTests.cpp
@@ -2456,6 +2622,11 @@ endif()
                 Tests/OceanShallowClarityShaderTests.cpp
                 Tests/OceanSurfaceComposeTests.cpp
                 Tests/WaterShadingComposeTests.cpp
+                Tests/WaterSheetShaderTests.cpp
+                Tests/WaterLightShaderTests.cpp
+                Tests/WaterCrestSubsurfaceShaderTests.cpp
+                Tests/WaterUndersideGlowShaderTests.cpp
+                Tests/WaterEnvironmentReflectionShaderTests.cpp
                 Tests/OceanTemporalHistoryTests.cpp
                 Tests/OceanWaterInViewTests.cpp
                 Tests/OceanPlanarReflectionBlendTests.cpp
@@ -2463,6 +2634,7 @@ endif()
                 Tests/OceanSplineRasterTests.cpp
                 Tests/LightPhotometryTests.cpp
                 Tests/AmbientLightSystemTests.cpp
+                Tests/OneOfManyTests.cpp
                 Tests/ReflectionProbeSystemTests.cpp
                 Tests/SceneReflectionProbeRecaptureTests.cpp
                 Tests/IblShaderContractTests.cpp
@@ -2489,6 +2661,7 @@ endif()
                 Tests/SkyGroundUnderCameraTests.cpp
                 Tests/ParticleCoverageTests.cpp
                 Tests/ParticleNearFadeTests.cpp
+                Tests/ParticleSubpixelHoldTests.cpp
                 Tests/SunDiscRadianceTests.cpp
                 Tests/SkyNightProbeTests.cpp
                 Tests/SunDiscSizeTests.cpp
@@ -2496,19 +2669,52 @@ endif()
                 Tests/ScreenSpaceDepthShaderTests.cpp
                 Tests/DepthResolveCenterShaderTests.cpp
                 Tests/CoverageThresholdShaderTests.cpp
+                Tests/GlassOcclusionShaderTests.cpp
+                Tests/GlassScreenTapShaderTests.cpp
                 Tests/ExposureCompensationUndoTests.cpp
                 Tests/IblEnvDataRingTests.cpp
                 Tests/IrradianceReadbackTests.cpp
+                Tests/SkyEnvironmentBakeTests.cpp
                 Tests/LightContributionSortTests.cpp
                 Tests/AnimationClockPersistenceTests.cpp
+                Tests/AnimationClockWorldRateTests.cpp
                 Tests/ReadbackSourceSpaceTests.cpp
                 Tests/ShaderAnimationClockContractTests.cpp)
+            # Extracted CPU twin of the Form 1 GI terrain clipmap march (gi_terrain_march.glsl) so
+            # GIReferencePathTracerTests pins step-capped GPU stop distances against the shipped march.
+            set(_ge_gi_terrain_march_glsl
+                "${CMAKE_CURRENT_SOURCE_DIR}/Modules/Rendering/Shaders/Includes/gi_terrain_march.glsl")
+            set(_ge_gi_terrain_march_header
+                "${CMAKE_CURRENT_BINARY_DIR}/generated/GITerrainMarchExtracted.h")
+            add_custom_command(
+                OUTPUT "${_ge_gi_terrain_march_header}"
+                COMMAND ${CMAKE_COMMAND}
+                    -DSRC=${_ge_gi_terrain_march_glsl}
+                    -DOUT=${_ge_gi_terrain_march_header}
+                    "-DBEGIN_MARKER=// GE_SHARED_GI_TERRAIN_MARCH_BEGIN"
+                    "-DEND_MARKER=// GE_SHARED_GI_TERRAIN_MARCH_END"
+                    -P "${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake"
+                DEPENDS "${_ge_gi_terrain_march_glsl}"
+                        "${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake"
+                COMMENT "Extracting the GI terrain march block from gi_terrain_march.glsl"
+                VERBATIM)
+            target_sources(EngineRenderServicesTests PRIVATE "${_ge_gi_terrain_march_header}")
             target_include_directories(EngineRenderServicesTests PRIVATE
                 ${CMAKE_CURRENT_SOURCE_DIR}/Modules/Ocean/Source # OceanRingMesh.h
-                ${CMAKE_CURRENT_SOURCE_DIR}/Modules/Rendering/Source/Vulkan # TextureUsagePolicy.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/Modules/Rendering/Source/Vulkan # TextureUsagePolicy.h, VulkanDevice/VulkanDevice.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/Modules/CBTTerrain/Tests # GlslShim.h
+                ${CMAKE_CURRENT_BINARY_DIR}/generated # GITerrainMarchExtracted.h
                 ${CMAKE_SOURCE_DIR}/Tests) # TestTempDir.h
+            if(APPLE)
+                target_include_directories(EngineRenderServicesTests PRIVATE
+                    ${CMAKE_CURRENT_SOURCE_DIR}/Modules/Rendering/Source/Metal) # MetalDevice.h
+                target_include_directories(EngineRenderServicesTests SYSTEM PRIVATE
+                    ${CMAKE_SOURCE_DIR}/ThirdParty/metal-cpp)
+            endif()
             # CoverageThresholdShaderTests compares the device noise with its CPU twin.
             target_link_libraries(EngineRenderServicesTests PRIVATE Noise)
+            # GIReferenceSessionLifecycleTests exercises live CBT terrain + GITraceSceneFeature.
+            ge_stage_cbt_test_kernels(EngineRenderServicesTests)
             # The screen-space shadow tests compile and dispatch SPIR-V kernels; Emscripten builds compile no SPIR-V.
             if(NOT EMSCRIPTEN)
                 if(NOT GLSLC_EXECUTABLE)
@@ -2565,7 +2771,8 @@ endif()
                     Tests/ScreenSpaceShadowComputeTests.cpp
                     Tests/ScreenSpaceShadowPassesTests.cpp
                     Tests/EngineTestShaderSetup.cpp)
-                target_link_libraries(EngineScreenSpaceShadowTests PRIVATE Engine GTest::gtest GTest::gtest_main)
+                target_link_libraries(EngineScreenSpaceShadowTests PRIVATE Engine RenderGraphTestSupport GTest::gtest
+                                      GTest::gtest_main) # RGPassQuery.h
                 target_compile_definitions(EngineScreenSpaceShadowTests PRIVATE
                     ENGINE_TEST_BUILD_DIR="${CMAKE_BINARY_DIR}")
                 set_target_properties(EngineScreenSpaceShadowTests PROPERTIES
@@ -2590,8 +2797,9 @@ endif()
 			        Modules/Memory/Source/RangeAllocator.cpp
 			        Modules/Rendering/Source/Core/GPUScene.cpp)
 			    target_link_libraries(MeshRetirementTests PRIVATE Engine GTest::gtest GTest::gtest_main)
-			    # RangeAllocator.cpp includes the Memory module's private registry header.
-			    target_include_directories(MeshRetirementTests PRIVATE Modules/Memory/Source)
+			    # MeshPoolGrowth.h for MeshGPURegistry.cpp, and the Memory module's private registry header
+			    # for RangeAllocator.cpp.
+			    target_include_directories(MeshRetirementTests PRIVATE Source Modules/Memory/Source)
 			    if(MSVC)
 			        target_compile_options(MeshRetirementTests PRIVATE /bigobj)
 			    endif()
@@ -2682,7 +2890,10 @@ endif()
 			    # is only observable through Get() here if both sides resolve one
 			    # instance. Linking the Scene OBJECT lib directly would put the probe
 			    # scope in THIS image and the suite would pass either way.
-			    add_executable(CpuProfilerModuleBoundaryTests Tests/CpuProfilerModuleBoundaryTests.cpp)
+			    # SystemCpuProfileScopeTests reads the scheduler's scope for each ECS
+			    # system through the same boundary.
+			    add_executable(CpuProfilerModuleBoundaryTests Tests/CpuProfilerModuleBoundaryTests.cpp
+			        Tests/SystemCpuProfileScopeTests.cpp)
 			    target_link_libraries(CpuProfilerModuleBoundaryTests PRIVATE Engine GTest::gtest GTest::gtest_main)
 			    set_target_properties(CpuProfilerModuleBoundaryTests PROPERTIES
 			        CXX_STANDARD 20
@@ -2897,8 +3108,8 @@ endif()
 			        "${_GE_EZTREE_PKG_NATIVE}/EZTreeECS/Systems/EZTreeWorldHooks.cpp"
 			        "${_GE_EZTREE_PKG_NATIVE}/EZTreeECS/Systems/RegisterEZTreeSystems.cpp"
 			    )
-			    target_include_directories(EZTreeNativeTests PRIVATE "${_GE_EZTREE_PKG_NATIVE}")
-			    target_link_libraries(EZTreeNativeTests PRIVATE nlohmann_json::nlohmann_json)
+			    target_include_directories(EZTreeNativeTests PRIVATE "${_GE_EZTREE_PKG_NATIVE}" ${CMAKE_SOURCE_DIR}/Tests) # TestTempDir.h
+			    target_link_libraries(EZTreeNativeTests PRIVATE nlohmann_json::nlohmann_json SharedHeadlessDeviceTestSupport)
 			    # LoadPreset resolves exe-anchored (Assets/EZTree/Presets next to the
 			    # running binary); stage the vcpkg preset JSONs beside the test exe.
 			    add_custom_command(TARGET EZTreeNativeTests POST_BUILD
@@ -2933,6 +3144,7 @@ endif()
 			    add_executable(RenderPipelineRegistrationTests Tests/RenderPipelineRegistrationTests.cpp
 			        ${CMAKE_SOURCE_DIR}/Tests/EngineShutdownTestEnvironment.cpp)
 			    target_link_libraries(RenderPipelineRegistrationTests PRIVATE Engine GTest::gtest GTest::gtest_main)
+			    target_include_directories(RenderPipelineRegistrationTests PRIVATE ${CMAKE_SOURCE_DIR}/Tests) # HangGuard.h
 			    target_compile_definitions(RenderPipelineRegistrationTests PRIVATE ENGINE_TEST_BUILD_DIR="${CMAKE_BINARY_DIR}")
 			    set_target_properties(RenderPipelineRegistrationTests PROPERTIES
 			        CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON FOLDER "Engine/Tests")
@@ -2966,13 +3178,19 @@ endif()
 			    add_executable(RenderPipelineDeclareTests
 			        Tests/RenderPipelineDeclareTests.cpp
 			        Tests/KeptViewNamesTests.cpp
+			        # A node that adds or releases a view during the declare: the declaring views stay readable.
+			        Tests/PipelineViewListDeclareTests.cpp
 			        Tests/StagingViewPoolTests.cpp
 			        # Which depth the auto-exposure meter reads, and the ocean step's post-ocean resolve.
 			        Tests/MeteringDepthDeclareTests.cpp
 			        # The water surface keeps writing the screen-space reflection slices.
 			        Tests/OceanReflectionSlicesDeclareTests.cpp
+			        # The sea without holes draws the program with no fragment kill, and a hole finds its program built.
+			        Tests/OceanSurfaceProgramDeclareTests.cpp
 			        # The height fog's sky colour: the fog pass reads the backdrop SkyRender publishes.
 			        Tests/HeightFogSkyBackdropDeclareTests.cpp
+			        # The shadow that the volumetric clouds cast on the world: its pass, its map and its ShadowData.
+			        Tests/VolumetricCloudsShadowDeclareTests.cpp
 			        # An orthographic view's light grid: the cluster under a point light lists it.
 			        Tests/OrthographicLightGridDeclareTests.cpp
 			        # Point, spot and area lights and their shadows in the relative frame, far from the origin.
@@ -2985,8 +3203,16 @@ endif()
 			        Tests/FogAndReflectionRelativeFrameTests.cpp
 			        # The view output reaches the Tonemap node: no look skips the blended look.
 			        Tests/TonemapViewOutputDeclareTests.cpp
+			        # AONode and world-pass GTAO activation under DDGI, paused views, letterbox, and AO volume overrides.
+			        Tests/AONodeWithGIDeclareTests.cpp
 			        # The shipped pre-exposure snapshot's pin and the textures it scales.
 			        Tests/PreExposureDeclareTests.cpp
+			        # The submissions of a steady frame of the shipped default pipeline.
+			        Tests/DefaultPipelineSubmissionTests.cpp
+			        # Auto exposure starts at the first frame that the player sees complete.
+			        Tests/AutoExposureRevealDeclareTests.cpp
+			        # Nodes sample through the texture service's shared samplers; a teardown leaves none of theirs.
+			        Tests/PipelineNodeSamplerTeardownTests.cpp
 			        # The sun glare's report: the gate the node returned at, its push constants, its vertex stage's values.
 			        Tests/SunGlareReportDeclareTests.cpp
 			        # AddFullscreenPass's input caps: the underwater overlay's five buffers fit, over-cap is refused.
@@ -3012,10 +3238,17 @@ endif()
 			        Tests/SceneColorGrabTests.cpp
 			        Tests/DynamicResolutionControllerTests.cpp
 			        Tests/RenderServicesDrsModeTests.cpp
+			        Tests/ReflectionsProviderDeclareTests.cpp
+			        # An effect that a scene switches on and the pipeline cannot draw says so once.
+			        Tests/UndrawnEffectsTests.cpp
+			        # A warm view's frame graph build through the shipped ForwardPlus pipeline requests no memory.
+			        Tests/WarmFrameGraphAllocationTests.cpp
 			        # Shader-path resolver for the spine-driven device tests (world/
 			        # shadow pass setup resolves staged .spv against the build dir) —
 			        # same shared setup the world/material test target uses.
 			        Tests/EngineTestShaderSetup.cpp
+			        # The engine console log from the first test, so a filtered run shows a device-loss report.
+			        Tests/EngineTestConsoleLog.cpp
 			        ${CMAKE_SOURCE_DIR}/Tests/EngineShutdownTestEnvironment.cpp
 			        )
 			    target_link_libraries(RenderPipelineDeclareTests PRIVATE Engine RenderGraphTestSupport SharedHeadlessDeviceTestSupport
@@ -3040,19 +3273,21 @@ endif()
 			    )
 			    ge_set_output_tests(RenderPipelineDeclareTests)
 			    ge_stage_runtime_dependencies(RenderPipelineDeclareTests)
-			    # The CBT feature loads its compiled kernels from Assets/Shaders/CBT. StageTestAssets creates that
-			    # folder first; a copy of several files needs it. CBTCompileShaders exists only with glslc and is
-			    # declared later, so the copy is chosen at generate time; Engine/Modules/CBTTerrain adds the build edge.
-			    add_custom_command(TARGET RenderPipelineDeclareTests POST_BUILD
-			        COMMAND "$<IF:$<TARGET_EXISTS:CBTCompileShaders>,${CMAKE_COMMAND};-E;copy_if_different;${CMAKE_BINARY_DIR}/Shaders/cbt_kernels.comp.spv;${CMAKE_BINARY_DIR}/Shaders/cbt_kernels_heap32.comp.spv;$<TARGET_FILE_DIR:RenderPipelineDeclareTests>/Assets/Shaders/CBT,${CMAKE_COMMAND};-E;true>"
-			        COMMAND_EXPAND_LISTS
-			        COMMENT "Staging the CBT kernels for RenderPipelineDeclareTests"
-			        VERBATIM)
+			    ge_stage_cbt_test_kernels(RenderPipelineDeclareTests)
 			    # Several declare tests load "Shaders/<name>.shaderpkg". CompileShaderPkgs
 			    # is an ALL target, so a full build hides a missing edge; building this
 			    # test alone does not. The edge resolves at generate time.
 			    if(GLSLC_EXECUTABLE)
 			        add_dependencies(RenderPipelineDeclareTests CompileShaderPkgs)
+			        # The terrain shadow bake package with uGround renamed, which TerrainShadowBake must refuse at
+			        # load. Engine/Modules/Rendering builds it at this path (TerrainShadowBakeRenamedBindingShader),
+			        # and configures after this file, so it reads the path from this property.
+			        set(_ge_renamed_bake_pkg
+			            "${CMAKE_CURRENT_BINARY_DIR}/Tests/Shaders/TerrainShadowBakeRenamedBinding/terrain_shadow_bake.shaderpkg")
+			        set_property(GLOBAL PROPERTY GE_TERRAIN_SHADOW_BAKE_RENAMED_BINDING_PKG "${_ge_renamed_bake_pkg}")
+			        add_dependencies(RenderPipelineDeclareTests TerrainShadowBakeRenamedBindingShader)
+			        target_compile_definitions(RenderPipelineDeclareTests PRIVATE
+			            GE_TERRAIN_SHADOW_BAKE_RENAMED_BINDING_PKG="${_ge_renamed_bake_pkg}")
 			    endif()
 			    add_test(NAME RenderPipelineDeclareTests COMMAND $<TARGET_FILE:RenderPipelineDeclareTests>)
 
@@ -3154,7 +3389,7 @@ endif()
 			        # C12 module-reload attribution of the node-factory registry.
 			        Tests/RenderPipelineNodeModuleReloadTests.cpp
 			        )
-			    target_link_libraries(RenderPipelineCompilerTests PRIVATE Engine GTest::gtest GTest::gtest_main)
+			    target_link_libraries(RenderPipelineCompilerTests PRIVATE Engine FileSystemTestSupport GTest::gtest GTest::gtest_main)
 			    set_target_properties(RenderPipelineCompilerTests PROPERTIES
 			        CXX_STANDARD 20
 			        CXX_STANDARD_REQUIRED ON
@@ -3218,14 +3453,32 @@ endif()
 			        WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 			endif()
 
-			# Engine tests: the scene loader on a headless engine.
+			# Engine tests: the scene loader on a headless engine. They run the code of docs/scripting/save-files.mdx, which
+			# the configure copies out of the page into SaveFilesPage.gen.h.
 			if(GTest_FOUND OR TARGET GTest::gtest)
+			    set(_save_page "${CMAKE_SOURCE_DIR}/docs/scripting/save-files.mdx")
+			    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_save_page}")
+			    file(READ "${_save_page}" _save_code)
+			    set(_save_title "```cpp title=\"Save the game world, and load it\"")
+			    string(FIND "${_save_code}" "${_save_title}" _save_begin)
+			    if(_save_begin EQUAL -1)
+			        message(FATAL_ERROR "${_save_page} has no code with the line ${_save_title}, which SceneLoaderTests compiles.")
+			    endif()
+			    string(LENGTH "${_save_title}" _save_title_length)
+			    math(EXPR _save_begin "${_save_begin} + ${_save_title_length}")
+			    string(SUBSTRING "${_save_code}" ${_save_begin} -1 _save_code)
+			    string(FIND "${_save_code}" "```" _save_length)
+			    string(SUBSTRING "${_save_code}" 0 ${_save_length} _save_code)
+			    set(_save_header "${CMAKE_CURRENT_BINARY_DIR}/generated/SaveFilesPage/SaveFilesPage.gen.h")
+			    file(CONFIGURE OUTPUT "${_save_header}" CONTENT "#pragma once\n@_save_code@" @ONLY)
 			    add_executable(SceneLoaderTests
 			        Tests/SceneLoaderTests.cpp
+			        "${_save_header}"
 			        ${CMAKE_SOURCE_DIR}/Tests/EngineShutdownTestEnvironment.cpp
 			        )
 			    target_link_libraries(SceneLoaderTests PRIVATE Engine GTest::gtest GTest::gtest_main)
-			    target_include_directories(SceneLoaderTests PRIVATE ${CMAKE_SOURCE_DIR}/Tests) # DeathTestChild.h
+			    target_include_directories(SceneLoaderTests PRIVATE ${CMAKE_SOURCE_DIR}/Tests # DeathTestChild.h, WorldTestAccess.h
+			        "${CMAKE_CURRENT_BINARY_DIR}/generated/SaveFilesPage")
 			    set_target_properties(SceneLoaderTests PROPERTIES
 			        CXX_STANDARD 20
 			        CXX_STANDARD_REQUIRED ON
@@ -3335,6 +3588,28 @@ endif()
 			        WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 			endif()
 
+			# Engine tests: the Audio script API through direct facade calls and its generated table.
+			if(TARGET GameEngine.Native AND (GTest_FOUND OR TARGET GTest::gtest))
+			    add_executable(AudioScriptApiTests
+			        Tests/AudioScriptApiTests.cpp
+			        ${CMAKE_SOURCE_DIR}/Tests/EngineShutdownTestEnvironment.cpp
+			        )
+			    target_include_directories(AudioScriptApiTests PRIVATE
+			        ${CMAKE_SOURCE_DIR}/Tests
+			        ${CMAKE_SOURCE_DIR}/Tests/Audio)
+			    target_link_libraries(AudioScriptApiTests PRIVATE Engine GameEngine.Native GTest::gtest GTest::gtest_main)
+			    set_target_properties(AudioScriptApiTests PROPERTIES
+			        CXX_STANDARD 20
+			        CXX_STANDARD_REQUIRED ON
+			        FOLDER "Engine/Tests"
+			    )
+			    ge_set_output_tests(AudioScriptApiTests)
+			    ge_stage_runtime_dependencies(AudioScriptApiTests)
+			    add_test(NAME AudioScriptApiTests COMMAND $<TARGET_FILE:AudioScriptApiTests>)
+			    set_tests_properties(AudioScriptApiTests PROPERTIES
+			        WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+			endif()
+
 			# Engine tests: slice-3 RenderGraph pass arms (world/prepass/shadow on RGFrame).
 			# Own executable, so its signal stays separate from the render-services
 			# test executables.
@@ -3342,13 +3617,14 @@ endif()
 			    add_executable(RenderServicesRGPassTests
 			        Tests/RenderServicesRGPassTests.cpp
 			        Tests/StaticCasterLayerVerifyTests.cpp
+			        Tests/DepthDrawPlanCacheTests.cpp
 			        Tests/ShadowSliceLodTests.cpp
 			        # Shader-path resolver for the pass-arm device tests (the world/
 			        # shadow arms load the shared depth .spv staged in the build dir) —
 			        # same shared setup the world/material and declare-spine targets use.
 			        Tests/EngineTestShaderSetup.cpp
 			        )
-			    target_link_libraries(RenderServicesRGPassTests PRIVATE Engine GTest::gtest GTest::gtest_main)
+			    target_link_libraries(RenderServicesRGPassTests PRIVATE Engine RenderGraphTestSupport GTest::gtest GTest::gtest_main)
 			    target_include_directories(RenderServicesRGPassTests PRIVATE ${CMAKE_SOURCE_DIR}/Tests) # TestEnvVar.h
 			    target_compile_definitions(RenderServicesRGPassTests PRIVATE
 			        ENGINE_TEST_BUILD_DIR="${CMAKE_BINARY_DIR}")
@@ -3405,6 +3681,9 @@ endif()
 	    target_link_libraries(GPUAnimationComputeTests PRIVATE
 	        Engine GameEngine.Native
 	        GTest::gtest GTest::gtest_main)
+	    # RecordingVulkanDevice.h and BufferWriteCountingDevice.h include VulkanDevice.h. TestEnvVar.h is in Tests.
+	    target_include_directories(GPUAnimationComputeTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/Modules/Rendering"
+	        ${CMAKE_SOURCE_DIR}/Tests)
 	    set_target_properties(GPUAnimationComputeTests PROPERTIES
 	        CXX_STANDARD 20
 	        CXX_STANDARD_REQUIRED ON
@@ -3435,8 +3714,11 @@ endif()
 	    # module's file-scope state in the exe (issue #356, same disease as
 	    # #340). Animation headers propagate via Engine's re-exported INTERFACE.
 	    target_link_libraries(RetargetGPUParityTests PRIVATE
-	        Engine GameEngine.Native
+	        Engine GameEngine.Native SharedHeadlessDeviceTestSupport
 	        GTest::gtest GTest::gtest_main)
+	    # BufferWriteCountingDevice.h includes VulkanDevice.h. TestEnvVar.h is in Tests.
+	    target_include_directories(RetargetGPUParityTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/Modules/Rendering"
+	        ${CMAKE_SOURCE_DIR}/Tests)
 	    target_compile_definitions(RetargetGPUParityTests PRIVATE
 	        GE_BINARY_DIR="${CMAKE_BINARY_DIR}"
 	        RENDERING_SOURCE_DIR="${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering")
@@ -3471,11 +3753,16 @@ endif()
 	    add_executable(HumanoidRetargetSystemTests
 	        Tests/HumanoidRetargetSystemTests.cpp
 	        Tests/HumanoidRetargetSourceTests.cpp
+	        Tests/EngineTestShaderSetup.cpp
+	        Tests/HumanoidRetargetBindingsTests.cpp
 	        ${CMAKE_SOURCE_DIR}/Tests/EngineShutdownTestEnvironment.cpp
 	        )
 	    target_link_libraries(HumanoidRetargetSystemTests PRIVATE
-	        Engine GameEngine.Native
+	        Engine GameEngine.Native RenderGraphTestSupport
 	        GTest::gtest GTest::gtest_main)
+	    # Engine/Rendering/Systems/BoneSocketResolutions.h, the table the two bone socket systems share; Jobs/HeldWorkers.h.
+	    target_include_directories(HumanoidRetargetSystemTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/Source"
+	        ${CMAKE_SOURCE_DIR}/Tests)
 	    set_target_properties(HumanoidRetargetSystemTests PROPERTIES
 	        CXX_STANDARD 20
 	        CXX_STANDARD_REQUIRED ON
@@ -3483,14 +3770,22 @@ endif()
 	    )
 	    ge_set_output_tests(HumanoidRetargetSystemTests)
 	    ge_stage_runtime_dependencies(HumanoidRetargetSystemTests)
-	    # RetargetRenderFeature loads its kernel from <exe dir>/Assets/Shaders.
+	    # RetargetRenderFeature and the compute skinning pass load their kernels from <exe dir>/Assets/Shaders.
 	    add_dependencies(HumanoidRetargetSystemTests CompileShaders)
+	    # The first visible pose test uses the packaged frustum cull through the frame graph.
+	    target_compile_definitions(HumanoidRetargetSystemTests PRIVATE ENGINE_TEST_BUILD_DIR="${CMAKE_BINARY_DIR}")
+	    if(GLSLC_EXECUTABLE)
+	        add_dependencies(HumanoidRetargetSystemTests CompileShaderPkgs)
+	    endif()
 	    add_custom_command(TARGET HumanoidRetargetSystemTests POST_BUILD
 	        COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:HumanoidRetargetSystemTests>/Assets/Shaders
 	        COMMAND ${CMAKE_COMMAND} -E copy_if_different
 	            ${CMAKE_BINARY_DIR}/Shaders/retarget_full.comp.spv
 	            $<TARGET_FILE_DIR:HumanoidRetargetSystemTests>/Assets/Shaders/retarget_full.comp.spv
-	        COMMENT "Staging retarget_full.comp.spv for HumanoidRetargetSystemTests"
+	        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+	            ${CMAKE_BINARY_DIR}/Shaders/animation_skinning.comp.spv
+	            $<TARGET_FILE_DIR:HumanoidRetargetSystemTests>/Assets/Shaders/animation_skinning.comp.spv
+	        COMMENT "Staging retarget_full.comp.spv and animation_skinning.comp.spv for HumanoidRetargetSystemTests"
 	        VERBATIM
 	    )
 	    add_test(NAME HumanoidRetargetSystemTests COMMAND $<TARGET_FILE:HumanoidRetargetSystemTests>)
@@ -3508,11 +3803,18 @@ endif()
 	    target_link_libraries(HumanoidRetargetCrowdBench PRIVATE
 	        Engine GameEngine.Native
 	        GTest::gtest GTest::gtest_main)
-	    # Dev-only: the bench WRITES committed baselines back into the source
-	    # tree (Engine/Tests/Baselines/Retarget). Self-declaring name; the
-	    # bench falls back to <cwd>/Baselines when built without a source tree.
+	    if(WIN32)
+	        target_link_libraries(HumanoidRetargetCrowdBench PRIVATE Advapi32)
+	    endif()
+	    target_include_directories(HumanoidRetargetCrowdBench PRIVATE ${CMAKE_SOURCE_DIR}/Tests) # TestTempDir.h
+	    # Dev-only: baselines live in Engine/Tests/Baselines/Retarget and are written
+	    # only when GE_RETARGET_BASELINE_REFRESH=1 is set. Builds without a source tree
+	    # fall back to <cwd>/Baselines.
 	    target_compile_definitions(HumanoidRetargetCrowdBench PRIVATE
-	        GE_DEV_SOURCE_TREE_DIR="${CMAKE_SOURCE_DIR}")
+	        GE_DEV_SOURCE_TREE_DIR="${CMAKE_SOURCE_DIR}"
+	        GE_BUILD_CONFIG="$<CONFIG>")
+	    # Keep <windows.h> macros and names from reaching RetargetSafetyTests.cpp and AnimationSamplingBench.cpp in a unity batch.
+	    set_source_files_properties(Tests/HumanoidRetargetCrowdBench.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 	    set_target_properties(HumanoidRetargetCrowdBench PROPERTIES
 	        CXX_STANDARD 20
 	        CXX_STANDARD_REQUIRED ON
@@ -3585,16 +3887,8 @@ endif()
 	        target_link_libraries(BlendSmokeParseTests PRIVATE ZLIB::ZLIB)
 	        target_compile_definitions(BlendSmokeParseTests PRIVATE GE_FBTBLEND_HAVE_ZLIB=1)
 	    endif()
-	    if(TARGET zstd::libzstd_static)
-	        target_link_libraries(BlendSmokeParseTests PRIVATE zstd::libzstd_static)
-	        target_compile_definitions(BlendSmokeParseTests PRIVATE GE_FBTBLEND_HAVE_ZSTD=1)
-	    elseif(TARGET zstd::libzstd_shared)
-	        target_link_libraries(BlendSmokeParseTests PRIVATE zstd::libzstd_shared)
-	        target_compile_definitions(BlendSmokeParseTests PRIVATE GE_FBTBLEND_HAVE_ZSTD=1)
-	    elseif(TARGET zstd::libzstd)
-	        target_link_libraries(BlendSmokeParseTests PRIVATE zstd::libzstd)
-	        target_compile_definitions(BlendSmokeParseTests PRIVATE GE_FBTBLEND_HAVE_ZSTD=1)
-	    endif()
+	    target_link_libraries(BlendSmokeParseTests PRIVATE zstd::libzstd)
+	    target_compile_definitions(BlendSmokeParseTests PRIVATE GE_FBTBLEND_HAVE_ZSTD=1)
 	    set_source_files_properties(Source/ThirdParty/fbtBlend/fbtBlend.cpp
 	        TARGET_DIRECTORY BlendSmokeParseTests
 	        PROPERTIES
@@ -3691,6 +3985,7 @@ endif()
 	        Tests/FbxEmissionTests.cpp
 	        Tests/FbxMeshInstanceTests.cpp
 	        Tests/FbxSkinImportTests.cpp
+	        Tests/FbxTextureTransformTests.cpp
 	        )
 	    target_link_libraries(FbxAxisConversionTests PRIVATE
 	        Engine
@@ -3698,7 +3993,8 @@ endif()
 	    target_include_directories(FbxAxisConversionTests PRIVATE
 	        ${CMAKE_SOURCE_DIR}/Engine/Source/Assets
 	        ${CMAKE_SOURCE_DIR}/Engine/Source/ThirdParty/ufbx
-	        ${CMAKE_SOURCE_DIR}/Engine/Tests)
+	        ${CMAKE_SOURCE_DIR}/Engine/Tests
+	        ${CMAKE_SOURCE_DIR}/Tests) # TestTempDir.h
 	    target_compile_definitions(FbxAxisConversionTests PRIVATE GE_HAVE_UFBX)
 	    set_target_properties(FbxAxisConversionTests PROPERTIES
 	        CXX_STANDARD 20
@@ -3713,6 +4009,8 @@ endif()
 	    # animation channel paths the glTF clip path keeps; every document is built in the test.
 	    add_executable(GltfImportTests
 	        Tests/GltfImportTests.cpp
+	        Tests/GltfNamesTests.cpp
+	        Tests/GltfSkinJointsTests.cpp
 	        )
 	    target_link_libraries(GltfImportTests PRIVATE
 	        Engine
@@ -3846,9 +4144,9 @@ endif()
 
 	# Engine tests: terrain grass wind volumes. The sources live with the module that owns the
 	# shader but build here, because the parity test builds an ECS world and calls the engine's
-	# WindVolumeResolver — the closure TerrainGrassStatsTests deliberately does without. Both
+	# WindField — the closure TerrainGrassStatsTests deliberately does without. Both
 	# suites compile blocks lifted verbatim out of the shipped GLSL, so a shader that drifts from
-	# the CPU resolver reds them instead of passing against a copy.
+	# the published field fails the comparison.
 	if(GTest_FOUND OR TARGET GTest::gtest)
 	    set(GRASS_WIND_TEST_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/GrassWindVolumesExtracted.h")
 	    add_custom_command(OUTPUT "${GRASS_WIND_TEST_HEADER}"
@@ -3900,9 +4198,14 @@ endif()
 	    add_executable(ParticleCompatibilityTests
 	        Tests/ParticleCompatibilityTests.cpp
             Tests/ParticleSimulationSystemTests.cpp
+            Tests/ParticleSimulationJobsTests.cpp
+            Tests/ParticleTargetTests.cpp
+            Tests/ParticleUpdateEndTests.cpp
             Tests/ParticleStackAssetTests.cpp
+            Tests/ParticleSheetAssetTests.cpp
 	        )
 	    target_link_libraries(ParticleCompatibilityTests PRIVATE Engine GTest::gtest GTest::gtest_main)
+	    target_include_directories(ParticleCompatibilityTests PRIVATE ${CMAKE_SOURCE_DIR}/Tests) # Jobs/HeldWorkers.h
 	    set_target_properties(ParticleCompatibilityTests PROPERTIES
 	        CXX_STANDARD 20
 	        CXX_STANDARD_REQUIRED ON
@@ -3916,10 +4219,12 @@ endif()
         # source it needs beyond the logger, compiled in. Memory is linked directly: ECS links Memory,
         # so this executable's own copy of the allocation counter compiles empty, and an OBJECT
         # library's objects reach only the targets that link it directly.
-        add_executable(ParticleRuntimeTests Tests/ParticleRuntimeTests.cpp Modules/ECS/Source/ModuleRegistration.cpp)
+        add_executable(ParticleRuntimeTests Tests/ParticleNoiseRowTests.cpp Tests/ParticleRuntimeTests.cpp Tests/ParticleForcesTests.cpp
+            Tests/ParticleDistanceTests.cpp
+            Tests/ParticleRuntimeTestSupport.h Modules/ECS/Source/ModuleRegistration.cpp)
         target_include_directories(ParticleRuntimeTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Include
             ${CMAKE_CURRENT_SOURCE_DIR}/Modules/Particles/Source)
-        target_link_libraries(ParticleRuntimeTests PRIVATE Particles ParticlesAuthoring AssetCore FileSystemObjects Logger Memory GTest::gtest GTest::gtest_main)
+        target_link_libraries(ParticleRuntimeTests PRIVATE Particles ParticlesAuthoring AssetCore FileSystemObjects Logger Memory Noise GTest::gtest GTest::gtest_main)
         ge_set_output_tests(ParticleRuntimeTests)
         ge_stage_runtime_dependencies(ParticleRuntimeTests)
         add_test(NAME ParticleRuntimeTests COMMAND $<TARGET_FILE:ParticleRuntimeTests>)
@@ -3938,19 +4243,33 @@ endif()
 	    add_executable(EngineSceneIOTests
 	        Tests/SceneIOTests.cpp
 	        Tests/SceneParseCopiesTests.cpp
+	        Tests/SceneRefusedLineTests.cpp
 	        Tests/EmbeddedAnimationPersistenceTests.cpp
+	        Tests/CopiedComponentRulesTests.cpp
+	        Tests/EntityCopyTests.cpp
 	        Tests/PrefabLibraryTests.cpp
 	        Tests/PrefabReferenceHoldTests.cpp
+	        Tests/ReferencesFoundByPathTests.cpp
 	        Tests/PrefabSpawnTests.cpp
 	        Tests/PrefabTimingTests.cpp
 	        Tests/SceneIncludeExpansionTests.cpp
 	        Tests/SceneIntegerTests.cpp
 	        Tests/SceneSimulationTickTests.cpp
 	        Tests/SceneEditorCameraTests.cpp
+	        Tests/SceneTextDifferenceTests.cpp
+	        Tests/SavedSceneFilesOpenEnvironment.cpp
+	        Tests/LostPrefabTests.cpp
+	        Tests/SceneEntityIdTests.cpp
+	        Tests/SceneSaveCheckTests.cpp
+	        Tests/SceneSaveWorkTests.cpp
+	        Tests/SceneSaveMemoryTests.cpp
+	        Tests/SubsceneLinkTests.cpp
 	        Tests/SceneStructArrayTests.cpp
+	        Tests/SceneTextValueTests.cpp
 	        Tests/SceneWorldPositionFieldTests.cpp
 	        Tests/SceneArrayFieldTests.cpp
 	        Tests/SceneSchemaOwnershipTests.cpp
+	        Tests/SceneComponentNamesTests.cpp
 	        Tests/BuiltInSceneSchemaNamedValueTests.cpp
 	        Tests/DrivenFieldsTests.cpp
 	        Tests/SceneExportStripTests.cpp
@@ -3959,7 +4278,9 @@ endif()
 	        Tests/ReflectedFieldMetadataTests.cpp
 	        Modules/TerrainGrass/Tests/TerrainGrassClampsTests.cpp
 	        Modules/TerrainGrass/Tests/TerrainGrassPresetsTests.cpp)
-	    target_link_libraries(EngineSceneIOTests PRIVATE Engine GTest::gtest GTest::gtest_main)
+	    # SceneIO.CommittedScenesLoadWithNoSkippedFieldAndNoUnknownComponent reads the component headers of a project
+	    # with the parser of the component scanner, and CopiedComponentRulesTests reads those of the engine.
+	    target_link_libraries(EngineSceneIOTests PRIVATE Engine ComponentScannerCore GTest::gtest GTest::gtest_main)
 	    # PrefabLibraryTests reads the engine's private prefab library header and the shared TestTempDir.h.
 	    target_include_directories(EngineSceneIOTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/Source" ${CMAKE_SOURCE_DIR}/Tests)
 	    # TerrainGrassClamps.SceneSchemaCarriesNoInlineClampCall reads the scene schema and fails on
@@ -4027,6 +4348,8 @@ endif()
 
 	    add_executable(AsyncVideoRecorderTests
 	        Tests/AsyncVideoRecorderTests.cpp
+	        Tests/MovieFrameQueueTests.cpp
+	        ${CMAKE_SOURCE_DIR}/Tests/ProcessThreadCount.cpp
 	    )
 	    target_link_libraries(AsyncVideoRecorderTests PRIVATE Engine GTest::gtest GTest::gtest_main)
 	    set_target_properties(AsyncVideoRecorderTests PROPERTIES
@@ -4037,11 +4360,14 @@ endif()
 	    ge_set_output_tests(AsyncVideoRecorderTests)
 	    ge_stage_runtime_dependencies(AsyncVideoRecorderTests)
 	    add_test(NAME AsyncVideoRecorderTests COMMAND $<TARGET_FILE:AsyncVideoRecorderTests>)
+	    target_include_directories(AsyncVideoRecorderTests PRIVATE ${CMAKE_SOURCE_DIR}/Tests) # TestTempDir.h
 	    if(APPLE)
-	        target_sources(AsyncVideoRecorderTests PRIVATE Tests/VideoWriterReadyWaitTests.cpp)
-	        target_include_directories(AsyncVideoRecorderTests PRIVATE
-	            "${CMAKE_CURRENT_SOURCE_DIR}/Source"
-	            ${CMAKE_SOURCE_DIR}/Tests) # TestTempDir.h
+	        target_sources(AsyncVideoRecorderTests PRIVATE Tests/VideoRecorderFailureTests.cpp
+	            Tests/VideoWriterReadyWaitTests.cpp Tests/VideoWriterColorTests.mm)
+	        target_include_directories(AsyncVideoRecorderTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/Source")
+	        # The color test reads a movie back.
+	        target_link_libraries(AsyncVideoRecorderTests PRIVATE
+	            "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo")
 	    endif()
 
 	    # Closed-loop writer tests inspect the container with ffmpeg directly,
@@ -4051,7 +4377,7 @@ endif()
 	            Tests/VideoWriterFFmpegTests.cpp
 	        )
 	        target_link_libraries(VideoWriterFFmpegTests PRIVATE Engine GTest::gtest GTest::gtest_main ${GE_FFMPEG_LIBRARIES})
-	        target_include_directories(VideoWriterFFmpegTests PRIVATE ${GE_FFMPEG_INCLUDE_DIR})
+	        target_include_directories(VideoWriterFFmpegTests PRIVATE ${GE_FFMPEG_INCLUDE_DIR} "${CMAKE_CURRENT_SOURCE_DIR}/Source")
 	        set_target_properties(VideoWriterFFmpegTests PROPERTIES
 	            CXX_STANDARD 20
 	            CXX_STANDARD_REQUIRED ON
@@ -4068,11 +4394,15 @@ if(BUILD_TESTING AND TARGET GTest::gtest_main)
     # reads the scenes' dependency edges from it.
     add_executable(PackagedTextureExportTests Tests/PackagedTextureExportTests.cpp
         ${CMAKE_SOURCE_DIR}/Tests/Assets/AssetDbCacheFactoryTestEnv.cpp)
-    target_link_libraries(PackagedTextureExportTests PRIVATE Engine AssetDatabaseSqlite GTest::gtest_main)
+    target_link_libraries(PackagedTextureExportTests PRIVATE Engine AssetDatabaseSqlite FileSystemTestSupport GTest::gtest_main)
     target_include_directories(PackagedTextureExportTests PRIVATE ${CMAKE_SOURCE_DIR}/Tests)
     target_compile_features(PackagedTextureExportTests PRIVATE cxx_std_20)
     ge_set_output_tests(PackagedTextureExportTests)
     ge_stage_runtime_dependencies(PackagedTextureExportTests)
+    # An export copies the moon picture from the install assets beside the running executable.
+    ge_stage_test_asset(PackagedTextureExportTests
+        "${CMAKE_SOURCE_DIR}/Engine/Assets/Textures/Sky/MoonPhases/moon_full.png"
+        "Assets/Textures/Sky/MoonPhases/moon_full.png")
     add_test(NAME PackagedTextureExportTests COMMAND PackagedTextureExportTests)
 
     add_executable(ShipRulesExportTests Tests/ShipRulesExportTests.cpp)
@@ -4087,6 +4417,10 @@ if(BUILD_TESTING AND TARGET GTest::gtest_main)
         GE_REPO_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
     ge_set_output_tests(ShipRulesExportTests)
     ge_stage_runtime_dependencies(ShipRulesExportTests)
+    # An export copies the moon picture from the install assets beside the running executable.
+    ge_stage_test_asset(ShipRulesExportTests
+        "${CMAKE_SOURCE_DIR}/Engine/Assets/Textures/Sky/MoonPhases/moon_full.png"
+        "Assets/Textures/Sky/MoonPhases/moon_full.png")
     add_test(NAME ShipRulesExportTests COMMAND ShipRulesExportTests)
 endif()
 
@@ -4099,3 +4433,6 @@ if(BUILD_TESTING AND TARGET GTest::gtest_main)
     ge_stage_runtime_dependencies(EngineShaderHookLifetimeTests)
     add_test(NAME EngineShaderHookLifetimeTests COMMAND EngineShaderHookLifetimeTests)
 endif()
+
+include(${CMAKE_SOURCE_DIR}/cmake/EngineInterface.cmake)
+ge_add_engine_interface_header()

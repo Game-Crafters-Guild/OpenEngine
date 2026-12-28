@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <functional>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace GameEngine {
@@ -74,6 +75,18 @@ public:
 
     /// All type ids with a creator, the types the Add Component menu can list, sorted by type id.
     static std::vector<ComponentTypeId> RegisteredTypes();
+
+    /// Drops each type whose default bytes the load {moduleId, generation} (ECS/ModuleRegistration.h) recorded, and
+    /// each creator and derivation that the load registered, so the Add Component menu does not list a type of a module
+    /// that is not loaded. An engine type stays, also when the module recorded its default bytes again or has a
+    /// derivation for it. Call it while the module is mapped. Returns the number of types.
+    static std::size_t PurgeModuleTypes(std::string_view moduleId, std::uint64_t generation);
+
+    /// Module reload: drops each creator and each derivation that an older load of `moduleId` registered and that the
+    /// load `currentGeneration` did not register again. So the Add Component menu lists only what the new code offers,
+    /// and no function of the older module stays when its code is unmapped. The default bytes stay, because an open
+    /// world can hold a type that the new code does not have.
+    static void RetireSupersededModuleCreators(std::string_view moduleId, std::uint64_t currentGeneration);
 
     /// Test seam: drop the type's creator, default bytes and derivation so later tests start clean.
     static void UnregisterForTests(ComponentTypeId typeId);

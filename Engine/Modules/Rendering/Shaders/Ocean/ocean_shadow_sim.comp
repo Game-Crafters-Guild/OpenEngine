@@ -14,6 +14,8 @@ layout(std140, set = 0, binding = 0) uniform Params
     uvec4 previousMeta;
     vec4 simulation;
     vec4 frame;
+    // The view depth of a point p (world units, +Z forward): dot(viewDepth.xyz, p) + viewDepth.w.
+    vec4 viewDepth;
     ShadowInput inputs[64];
 };
 layout(set = 0, binding = 1) uniform sampler2DArray historyTexture;
@@ -38,7 +40,8 @@ vec2 disk(vec2 p)
 }
 float visibility(vec2 xz)
 {
-    return OceanSunVisibility(vec3(xz.x, simulation.x + max(shadowParams.y, 0.0), xz.y));
+    vec3 world = vec3(xz.x, simulation.x + max(shadowParams.y, 0.0), xz.y);
+    return OceanSunVisibility(world, dot(viewDepth.xyz, world) + viewDepth.w);
 }
 float blendShadow(float value, float inputValue, float weight, int mode)
 {

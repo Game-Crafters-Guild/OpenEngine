@@ -5,6 +5,10 @@
 #include "GitCommandExecutor.h"
 #include "GitIntegration.h"
 #include "LogCapture.h"
+#include "JobSystem/WorkStealingThreadPool.h"
+#include "VCSIntegration/VCSStatusPollHost.h"
+
+#include "../HangGuard.h"
 
 #include <gtest/gtest.h>
 
@@ -15,6 +19,7 @@
 #include <fstream>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -24,7 +29,6 @@ namespace GameEngine
 namespace
 {
 
-constexpr auto kPollWait = std::chrono::seconds(30);
 constexpr std::string_view kSceneHeader = "[scene name=\"Main\" version=1]";
 
 class GitUnbornHeadTests : public ::testing::Test
@@ -50,7 +54,7 @@ protected:
         GitIntegration& git = GitIntegration::GetInstance();
         // Every poll reads the ignored set, so a test does not wait for its cadence.
         git.SetIgnoredRefreshRatio(1);
-        // Set before Initialize: the poll thread reads the callback.
+        // Set before Initialize: the first poll reads the callback.
         git.SetStatusChangedCallback([this]()
         {
             std::lock_guard<std::mutex> lock(m_PollMutex);
@@ -90,7 +94,8 @@ protected:
     bool WaitForPoll(int after, const std::function<bool()>& done)
     {
         std::unique_lock<std::mutex> lock(m_PollMutex);
-        return m_PollDone.wait_for(lock, kPollWait, [this, after, &done]() { return m_Polls > after && done(); });
+        return m_PollDone.wait_for(lock, Tests::kHangGuard,
+                                   [this, after, &done]() { return m_Polls > after && done(); });
     }
 
     std::filesystem::path Scene() const { return m_Root / "Assets" / "Scenes" / "Main.scene"; }
@@ -100,6 +105,10 @@ protected:
     std::mutex m_PollMutex;
     std::condition_variable m_PollDone;
     int m_Polls = 0;
+    // No workers: each poll runs on the test thread, inside Initialize or PollWhenDue.
+    JobSystem::WorkStealingThreadPool m_Pool{0};
+    // After the pool, so it is destroyed first; TearDown stops the poller before either.
+    VCSStatusPollHost m_StatusPolls{m_Pool};
 };
 
 } // namespace
@@ -109,7 +118,7 @@ TEST_F(GitUnbornHeadTests, ABranchWithNoCommitHasNoBaseUntilTheFirstCommit)
     GitIntegration& git = GitIntegration::GetInstance();
     EXPECT_FALSE(git.IsHeadUnborn()) << "nothing is known before the first poll";
 
-    ASSERT_TRUE(git.Initialize(m_Root, m_Git));
+    ASSERT_TRUE(git.Initialize(m_Root, m_StatusPolls, m_Git));
     ASSERT_TRUE(WaitForPoll(0, []() { return true; }));
     EXPECT_TRUE(git.IsHeadUnborn());
     // A git show would fail here and log a warning; no warning means no process.
@@ -118,7 +127,7 @@ TEST_F(GitUnbornHeadTests, ABranchWithNoCommitHasNoBaseUntilTheFirstCommit)
     {
         const TestLog::ScopedLogCapture capture(&warnings, Logger::LogLevel::Warning);
         Logger::Log::Warning("{}", kLiveProbe);
-        EXPECT_TRUE(git.ReadHeadContent(Scene()).empty());
+        EXPECT_FALSE(git.ReadHeadContent(Scene()).has_value());
     }
     ASSERT_NE(std::find(warnings.begin(), warnings.end(), kLiveProbe), warnings.end()) << "the capture saw nothing";
     EXPECT_TRUE(std::none_of(warnings.begin(), warnings.end(),
@@ -128,16 +137,19 @@ TEST_F(GitUnbornHeadTests, ABranchWithNoCommitHasNoBaseUntilTheFirstCommit)
     ASSERT_TRUE(CommitAll());
     const int pollsBeforeCommitSeen = PollCount();
     git.RefreshStatus();
+    // A wake polls at the next tick.
+    m_StatusPolls.PollWhenDue(std::chrono::steady_clock::now());
     EXPECT_TRUE(WaitForPoll(pollsBeforeCommitSeen, [&git]() { return !git.IsHeadUnborn(); }))
         << "the first commit gives HEAD a commit";
-    EXPECT_NE(git.ReadHeadContent(Scene()).find(kSceneHeader), std::string::npos)
-        << "the base is the committed scene";
+    const std::optional<std::string> base = git.ReadHeadContent(Scene());
+    ASSERT_TRUE(base.has_value()) << "HEAD holds the committed scene";
+    EXPECT_NE(base->find(kSceneHeader), std::string::npos) << "the base is the committed scene";
 }
 
 TEST_F(GitUnbornHeadTests, APathUnderAFolderLineTakesTheFolderStatus)
 {
     GitIntegration& git = GitIntegration::GetInstance();
-    ASSERT_TRUE(git.Initialize(m_Root, m_Git));
+    ASSERT_TRUE(git.Initialize(m_Root, m_StatusPolls, m_Git));
     ASSERT_TRUE(WaitForPoll(0, []() { return true; }));
     EXPECT_EQ(git.GetFileStatus(Scene()), VCSFileStatus::Unversioned) << "git writes the folder as \"?? Assets/\"";
     EXPECT_EQ(git.GetFileStatus(m_Root / "Ignored" / "Cache.txt"), VCSFileStatus::Ignored)
@@ -152,6 +164,8 @@ TEST_F(GitUnbornHeadTests, APathUnderAFolderLineTakesTheFolderStatus)
     ASSERT_TRUE(CommitAll());
     const int pollsBeforeCommitSeen = PollCount();
     git.RefreshStatus();
+    // A wake polls at the next tick.
+    m_StatusPolls.PollWhenDue(std::chrono::steady_clock::now());
     EXPECT_TRUE(WaitForPoll(pollsBeforeCommitSeen,
                             [this, &git]() { return git.GetFileStatus(Scene()) == VCSFileStatus::Clean; }))
         << "the first commit moves the scene from Unversioned to Clean";

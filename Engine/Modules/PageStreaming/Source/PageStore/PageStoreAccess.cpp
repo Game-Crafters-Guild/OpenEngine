@@ -5,6 +5,7 @@
 #include "PageStreaming/PageLoader.h"
 #include "PageStreaming/PageStore/PageStoreReader.h"
 #include "Types/ByteBuffer.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <mutex>
@@ -98,7 +99,7 @@ std::string PageStoreAccess::PublishLocked(const std::filesystem::path& file)
     if (std::string error = reader->Open(file, m_Kind); !error.empty())
         return error;
     if (!MatchesShape(reader->Layout()))
-        return "the page store " + file.string() + " is for another lattice";
+        return "the page store " + PathToUtf8(file) + " is for another lattice";
     m_Reader = std::move(reader);
     AddChange(std::nullopt);
     return {};
@@ -108,14 +109,14 @@ std::string PageStoreAccess::Publish(const std::filesystem::path& file)
 {
     std::unique_lock lock(m_Mutex);
     if (m_Writing)
-        return "the page store " + m_File.string() + " is being written: finish it first";
+        return "the page store " + PathToUtf8(m_File) + " is being written: finish it first";
     return PublishLocked(file);
 }
 
 std::string PageStoreAccess::Create(const std::filesystem::path& target, PageStoreLayout layout)
 {
     if (!MatchesShape(layout))
-        return "the page store " + target.string() + " is for another lattice";
+        return "the page store " + PathToUtf8(target) + " is for another lattice";
     std::unique_lock lock(m_Mutex);
     m_Reader.reset();
     m_WriterCodec = MakePageCodec(layout.Header);
@@ -128,7 +129,7 @@ std::string PageStoreAccess::Create(const std::filesystem::path& target, PageSto
 std::string PageStoreAccess::OpenForPatch(const std::filesystem::path& file, PageStoreLayout layout)
 {
     if (!MatchesShape(layout))
-        return "the page store " + file.string() + " is for another lattice";
+        return "the page store " + PathToUtf8(file) + " is for another lattice";
     std::unique_lock lock(m_Mutex);
     // The patch moves the pages of the file that the reader holds open.
     m_Reader.reset();

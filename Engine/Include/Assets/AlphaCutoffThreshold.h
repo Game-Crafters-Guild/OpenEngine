@@ -10,7 +10,7 @@ namespace GameEngine {
  * @brief Shared arithmetic for "can this alpha cutoff provably never discard".
  *
  * Two demotion sites ask the same question — the material registration probe
- * (MaterialSystem::ProbedFileCannotDiscard) and the FBX footprint demotion
+ * (MaterialSystem::ProbedTextureAlpha) and the FBX footprint demotion
  * (DemoteMaskMaterialsWithOpaqueUVFootprint, ModelAssetLoadFbx.cpp) — and had
  * two copies of the formula, which drifted into two copies of the same two
  * defects. It lives here once.

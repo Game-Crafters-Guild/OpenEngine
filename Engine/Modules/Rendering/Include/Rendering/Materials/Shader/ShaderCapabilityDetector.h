@@ -40,7 +40,7 @@ class ShaderCapabilityDetector
     // Scan GLSL source text and return a bitmask of detected capabilities.
     static ShaderCapability Detect(const std::string& source);
 
-    // Convenience: read a file and detect capabilities.
+    // Reads the file at `path`, UTF-8 text, and detects its capabilities.
     static ShaderCapability DetectFromFile(const std::string& path);
 };
 

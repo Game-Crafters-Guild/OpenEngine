@@ -26,6 +26,9 @@ namespace GradientCurl3DDetail
 /// conversion defined at any distance from the origin.
 inline constexpr float kPeriod = 256.0f;
 
+/// The factor of a corner's coordinate along each axis in the lattice hash.
+inline constexpr std::uint32_t kAxisPrimes[3] = {0x9e3779b9u, 0x85ebca6bu, 0xc2b2ae35u};
+
 inline std::uint32_t Hash(std::uint32_t x)
 {
     x ^= x >> 16;
@@ -39,7 +42,6 @@ inline std::uint32_t Hash(std::uint32_t x)
 inline Mathematics::Vector3 PotentialGradient(const Mathematics::Vector3& point, const Mathematics::Vector3Int& latticeOffset,
                                               std::uint32_t seed)
 {
-    constexpr std::uint32_t kAxisPrimes[3] = {0x9e3779b9u, 0x85ebca6bu, 0xc2b2ae35u};
     std::uint32_t cell[3]{};
     Mathematics::Vector3 fraction;
     for (std::uint32_t axis = 0; axis < 3; ++axis)

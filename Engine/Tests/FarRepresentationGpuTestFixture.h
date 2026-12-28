@@ -887,9 +887,12 @@ struct FarFrameSetup
     ColorLinear Background{0.0f, 0.0f, 0.0f, 1.0f};
     Mathematics::Vector3 SunDirection = LitQuadSunDirection();
     bool SunCastsShadows = true;
+    float SunIntensity = 3.0f;
+    // The water that takes a share of the sun's light; none when empty.
+    std::optional<WaterLight> Water;
     // The distance at which the cascades end.
     float MaxShadowDistance = kFarFrameMaxShadowDistance;
-    // The cascades' resolution in texels; 0 keeps the ShadowMap pass's own.
+    // The cascades' resolution in texels; 0 keeps DirectionalShadowProjectSettings::kDefaultResolution.
     uint32 ShadowResolution = 0u;
     // The lit sphere's center; by default on the sun ray through the stored point.
     std::optional<Mathematics::Vector3> CasterCenter;
@@ -948,8 +951,8 @@ struct FarFrames
     float SplitDistances[kMaxShadowCascades]{};
     uint32 NarrowedCascades = 0u;
     // After the last frame, when the run reads the cascades: each cascade's light view-projection and the depths of
-    // every cascade layer, layer after layer.
-    Mathematics::Matrix4x4 CascadeLightVP[kMaxShadowCascades]{};
+    // every cascade layer, layer after layer. The array has no initializer: GCC 16 refuses FarFrames{} with one.
+    Mathematics::Matrix4x4 CascadeLightVP[kMaxShadowCascades];
     Vector<float> LastCascades;
     // For each kept frame: the cascades that the cascade cache evaluated and rendered, and a hash of the light
     // view-projections.

@@ -3,7 +3,6 @@
 // the diversion-vcs Editor-kind package module: the editor core carries no
 // Diversion code.
 
-#include "DiversionCommandExecutor.h"
 #include "DiversionIntegration.h"
 #include "DiversionSettings.h"
 
@@ -27,6 +26,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -720,15 +720,14 @@ void RegisterDiversionVcsProvider()
         return std::filesystem::exists(marker, ec) && std::filesystem::is_directory(marker, ec);
     };
     descriptor.Integration = []() -> IVCSIntegration& { return DiversionIntegration::GetInstance(); };
-    descriptor.Initialize = [](const std::filesystem::path& projectRoot,
+    descriptor.Initialize = [](const std::filesystem::path& projectRoot, VCSStatusPollHost& statusPolls,
                                std::function<void()> statusChanged) {
         auto& diversion = DiversionIntegration::GetInstance();
         DiversionSettings settings;
         (void)settings.Load();
 
         const std::filesystem::path exe = settings.GetDiversionExecutable();
-        const bool ok =
-            exe.empty() ? diversion.Initialize(projectRoot) : diversion.Initialize(projectRoot, exe);
+        const bool ok = diversion.Initialize(projectRoot, statusPolls, exe);
         if (!ok)
             return false;
 
@@ -742,30 +741,8 @@ void RegisterDiversionVcsProvider()
         diversion.SetStatusChangedCallback(std::move(statusChanged));
         return true;
     };
-    descriptor.GetBaseContent = [](const std::filesystem::path& filePath) -> std::string {
-        auto& diversion = DiversionIntegration::GetInstance();
-        if (!diversion.IsRepository())
-            return {};
-
-        std::error_code ec;
-        const std::filesystem::path relPath =
-            std::filesystem::relative(filePath, diversion.GetRepositoryRoot(), ec);
-        if (ec)
-            return {};
-
-        std::string normalizedPath = relPath.generic_string();
-        std::replace(normalizedPath.begin(), normalizedPath.end(), '\\', '/');
-        if (!normalizedPath.empty() && normalizedPath.front() == '/')
-            normalizedPath = normalizedPath.substr(1);
-
-        auto result = DiversionCommandExecutor::Execute(
-            diversion.GetExecutable(), diversion.GetRepositoryRoot(), {"cat", normalizedPath}, true);
-        if (!result.success)
-        {
-            Logger::Log::Warning("Diversion: cat failed for {}", normalizedPath);
-            return {};
-        }
-        return result.output;
+    descriptor.GetBaseContent = [](const std::filesystem::path& filePath) -> std::optional<std::string> {
+        return DiversionIntegration::GetInstance().ReadBaseContent(filePath);
     };
     descriptor.OpenExternalDiff = [](const std::filesystem::path& filePath) {
         auto& diversion = DiversionIntegration::GetInstance();

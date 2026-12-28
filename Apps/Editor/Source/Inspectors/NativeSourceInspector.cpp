@@ -47,7 +47,7 @@ static void BuildNativeSourceInspector(UIElement* root, Asset* asset, const Insp
     const std::filesystem::path path = asset->GetPath();
 
     // Basic info: path + friendly type on separate blocks (the title is rendered by the panel header).
-    AddTextBlock(root, PathToUtf8(path), "inspector-asset-path");
+    InspectorUI::AddAssetPathRow(root, path);
     AddTextBlock(root, std::string("Type: ") + NativeSourceTypeLabel(path), "inspector-asset-type-line");
 
     auto buttonRow = std::make_unique<UIElement>();

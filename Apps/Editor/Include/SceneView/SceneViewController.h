@@ -17,6 +17,7 @@
 #include "SceneView/NavGridBrushTool.h"
 #include "SceneView/ComponentGizmos.h"
 #include "SceneView/Gizmos/DDGIVolumeGizmo.h"
+#include "SceneView/Gizmos/GizmoPipelineIdCache.h"
 #include "SceneView/ReflectionProbeGizmo.h"
 #include "Terrain/TerrainModifier/TerrainModifierGizmo.h"
 #include "SceneView/LightGizmo.h"
@@ -815,6 +816,9 @@ class SceneViewController
     uint32_t m_LastH = 0;
 
     SceneViewGridRenderer m_GridRenderer;
+    Editor::SceneTools::GizmoCollector m_GizmoCollector;
+
+    Editor::SceneTools::GizmoPipelineIdCache m_GizmoPipelines;
 
     // Persistent descriptor-set cache for the skinned selection-mask variant,
     // keyed by the atlas buffer handle that PerFrameWritePool returns. The pool

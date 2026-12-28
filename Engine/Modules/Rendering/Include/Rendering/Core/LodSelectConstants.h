@@ -5,14 +5,18 @@
 #define GE_LOD_SELECT_CONSTANTS_H
 
 // Levels per mesh row, LOD0 included.
-#define GE_LOD_MAX_LEVELS 4u
+#define GE_LOD_MAX_LEVELS 8u
 
-// GPUMesh.lodFlags: bits 0..3 mark slot k's threshold as screen-space-error normalized; bit 4 marks the tight
-// (skinned and character) class, which takes the tighter per-view factor; bit 5 marks the far quad row of a far
-// form, which draws level 0 while the far decision holds and nothing otherwise.
-#define GE_LOD_SSE_SLOT_MASK 0xFu
-#define GE_LOD_TIGHT_CLASS_BIT 16u
-#define GE_LOD_FAR_QUAD_BIT 32u
+// GPUMesh.lodFlags: bits 0..7 mark slot k's threshold as screen-space-error normalized; bit 8 marks the tight
+// (skinned and character) class, which takes the tighter per-view factor; bit 9 marks the far quad row of a far
+// form, which draws level 0 while the far decision holds and nothing otherwise. Bits 13..31 are not used here.
+#define GE_LOD_SSE_SLOT_MASK 0xFFu
+#define GE_LOD_TIGHT_CLASS_BIT 0x100u
+#define GE_LOD_FAR_QUAD_BIT 0x200u
+// GPUMesh.lodFlags bits 10..12: the count of the error-only levels at the end of the chain. The level scan applies the
+// density need only to the levels before them, so an error-only level is reached by its error switch point only.
+#define GE_LOD_ERROR_ONLY_SHIFT 10u
+#define GE_LOD_ERROR_ONLY_MASK 0x7u
 
 // The two selections of a row with far terms that draw nothing: a part of a far model while the
 // model is far, and the far quad row while it is near. Both are above every level and fit the

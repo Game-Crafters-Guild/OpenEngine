@@ -503,7 +503,7 @@ bool Dropdown::HandleOpenMenuKey(int key)
     }
 
     const int count = static_cast<int>(m_Options.size());
-    if (key == Input::kKeyCode_Enter || key == Input::kKeyCode_NumPadEnter || key == Input::kKeyCode_Space)
+    if (Input::IsActivationKey(key))
     {
         if (m_HighlightedIndex >= 0 && m_HighlightedIndex < count)
             ChooseRow(m_HighlightedIndex);
@@ -1088,8 +1088,7 @@ void Dropdown::OnEvent(UIEvent& e)
                 return;
             }
         }
-        else if (e.Key == Input::kKeyCode_Space || e.Key == Input::kKeyCode_Enter ||
-                 e.Key == Input::kKeyCode_NumPadEnter)
+        else if (Input::IsActivationKey(e.Key))
         {
             if (m_Mode == Mode::Native)
                 OpenMenuNative();

@@ -2,6 +2,9 @@
 
 #include "Engine/Rendering/ModelRenderSetup.h"
 
+#include <algorithm>
+#include <vector>
+
 namespace GameEngine
 {
 namespace Engine::Renderer
@@ -9,13 +12,19 @@ namespace Engine::Renderer
 
 namespace
 {
-// Editor scene-open builds in flight. Only SceneBuildPump changes it.
-int s_ActiveSceneBuilds = 0;
+// The services of the editor scene-open builds in flight. Only SceneBuildPump changes it, on the main thread.
+std::vector<const SceneResolveService*> s_ActiveSceneBuilds;
 }
 
 bool IsSceneBuildPumpActive()
 {
-    return s_ActiveSceneBuilds > 0;
+    return !s_ActiveSceneBuilds.empty();
+}
+
+bool IsHeldBySceneBuild(const ECS::World& world, ECS::EntityHandle entity)
+{
+    return std::ranges::any_of(s_ActiveSceneBuilds, [&world, entity](const SceneResolveService* resolves)
+                               { return resolves->IsResolving(world, entity); });
 }
 
 SceneBuildPump::~SceneBuildPump()
@@ -25,8 +34,7 @@ SceneBuildPump::~SceneBuildPump()
 
 void SceneBuildPump::Reset()
 {
-    if (m_CountedAsActive && s_ActiveSceneBuilds > 0)
-        --s_ActiveSceneBuilds;
+    std::erase(s_ActiveSceneBuilds, &m_Resolves);
     m_CountedAsActive = false;
     m_Begun = false;
     m_Batch = SceneResolveBatch::None;
@@ -36,12 +44,12 @@ void SceneBuildPump::Reset()
 void SceneBuildPump::Begin(ECS::World& world, RenderServices& renderServices)
 {
     Reset();
-    m_Batch = m_Resolves.EnqueueWorld(world, renderServices);
+    m_Batch = m_Resolves.EnqueueWorld(world, &renderServices);
     m_Begun = true;
     if (!m_Resolves.IsBatchComplete(m_Batch))
     {
         m_CountedAsActive = true;
-        ++s_ActiveSceneBuilds;
+        s_ActiveSceneBuilds.push_back(&m_Resolves);
     }
 }
 
@@ -50,8 +58,7 @@ void SceneBuildPump::ReleaseActiveCountWhenComplete()
     if (!m_CountedAsActive || !m_Resolves.IsBatchComplete(m_Batch))
         return;
     m_CountedAsActive = false;
-    if (s_ActiveSceneBuilds > 0)
-        --s_ActiveSceneBuilds;
+    std::erase(s_ActiveSceneBuilds, &m_Resolves);
 }
 
 std::size_t SceneBuildPump::StepBudgeted(ECS::World& world, RenderServices& renderServices,
@@ -59,7 +66,7 @@ std::size_t SceneBuildPump::StepBudgeted(ECS::World& world, RenderServices& rend
 {
     if (!IsActive())
         return 0;
-    const std::size_t taken = m_Resolves.Step(world, renderServices, budget);
+    const std::size_t taken = m_Resolves.Step(world, &renderServices, budget);
     ReleaseActiveCountWhenComplete();
     return taken;
 }
@@ -68,7 +75,7 @@ std::size_t SceneBuildPump::DrainNow(ECS::World& world, RenderServices& renderSe
 {
     if (!IsActive())
         return 0;
-    const std::size_t taken = m_Resolves.DrainNow(world, renderServices);
+    const std::size_t taken = m_Resolves.DrainNow(world, &renderServices);
     ReleaseActiveCountWhenComplete();
     return taken;
 }

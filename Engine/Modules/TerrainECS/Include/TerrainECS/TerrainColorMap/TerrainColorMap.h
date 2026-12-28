@@ -1,10 +1,17 @@
 #pragma once
 
+#include "TerrainECS/BakeBandRegion.h"
 #include "TerrainECS/TerrainFieldData.h"
+#include "Types/Color.h"
 #include "Types/Types.h"
 
 #include <span>
 #include <vector>
+
+namespace JobSystem
+{
+class WorkStealingThreadPool;
+}
 
 namespace GameEngine::TerrainECS
 {
@@ -26,8 +33,12 @@ inline constexpr uint32 kTerrainColorMapChannels = 4u;
 // and no GPU texture. The dimensions still record the lattice the map was composed on.
 struct TerrainColorMap : TerrainFieldData
 {
-    // The writers this content was composed from (TerrainColorMapBaker); 0 before the first compose.
+    // The writers this content was composed from (TerrainColorMapBaker); 0 before the first compose. The map of a
+    // tiled terrain keeps the version of its grass field and the stamp of its zones apart, because a change of them
+    // names the texels it reached.
     uint64 InputsStamp = 0;
+    uint64 GrassVersion = 0;
+    uint64 ZonesStamp = 0;
 };
 
 // The grass's ground write: Soil Color at the weight Amount x the region's Darken Ground scale x
@@ -37,7 +48,7 @@ struct TerrainColorGroundWrite
 {
     bool Enabled = false;
     float32 Amount = 0.0f;                            // TerrainGrass::GroundDarkening, [0, 1]
-    float32 SoilLinear[3] = {0.0f, 0.0f, 0.0f};       // TerrainGrass::SoilColor, decoded to linear
+    ColorLinear SoilLinear{0.0f, 0.0f, 0.0f};         // TerrainGrass::SoilColor, decoded to linear; alpha unused
     uint32 GrassLayer = 0;                            // the splat channel the grass grows on
     float32 MaskThreshold = 0.45f;
 
@@ -93,10 +104,12 @@ struct TerrainColorComposeInputs
     std::span<const ResolvedModifier> Zones;
 };
 
-// Recompose the inclusive texel rect [minX, maxX] x [minZ, maxZ] from identity through every
-// writer; a negative max means the whole map. Allocates the map when a writer reaches the lattice
+// Recompose the texels of `rects`, which share none, from identity through every writer; no rects
+// means the whole map. Allocates the map when a writer reaches the lattice
 // and empties it when none does. Bumps Version and grows the dirty rect when a texel changes.
-void ComposeTerrainColorMap(TerrainColorMap& map, const TerrainColorComposeInputs& inputs, int32 minX = 0,
-                            int32 minZ = 0, int32 maxX = -1, int32 maxZ = -1);
+// With a `pool`, large rects compose in row bands on the pool (RunRowBands); legal from a pool worker.
+void ComposeTerrainColorMap(TerrainColorMap& map, const TerrainColorComposeInputs& inputs,
+                            std::span<const BakeBandRegion> rects = {},
+                            JobSystem::WorkStealingThreadPool* pool = nullptr);
 
 } // namespace GameEngine::TerrainECS

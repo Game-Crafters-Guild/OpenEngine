@@ -391,7 +391,7 @@ namespace GameEngine.ManagedInteropTests
             try
             {
                 GameSystemRunner.Initialize(world.Handle);
-                GameSystemRunner.Tick(0.016f);
+                GameSystemRunner.Tick(0.016f, 0.016f);
 
                 int a = log.IndexOf("A");
                 int b = log.IndexOf("B");
@@ -406,7 +406,7 @@ namespace GameEngine.ManagedInteropTests
                 log.Clear();
                 GameSystemRunner.RegisterEntitySystem("Verify.SysB", 1,
                     (w, dt) => log.Add("B2"), () => { });
-                GameSystemRunner.Tick(0.016f);
+                GameSystemRunner.Tick(0.016f, 0.016f);
                 Assert.That(log.FindAll(s => s == "B2").Count, Is.EqualTo(1),
                     "re-registered system must execute exactly once per tick");
                 Assert.That(log.Contains("B"), Is.False, "old registration must be replaced");

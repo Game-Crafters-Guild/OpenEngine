@@ -38,6 +38,47 @@ bool IsPreviewOrThumbnailViewName(const char* debugName)
     return name.find("Thumbnail") != std::string_view::npos ||
            name.find("Preview") != std::string_view::npos;
 }
+
+constexpr uint64_t kBytesPerMiB = 1024ull * 1024ull;
+
+const char* SizeSourceText(Rendering::DirectionalShadowSizeSource source)
+{
+    switch (source)
+    {
+        case Rendering::DirectionalShadowSizeSource::ProjectSetting:
+            return "from the project setting rendering.directionalShadowResolution";
+        case Rendering::DirectionalShadowSizeSource::UnreadableValue:
+            return "the default, because the stored value could not be read";
+        case Rendering::DirectionalShadowSizeSource::Default: break;
+    }
+    return "the default, because the project does not set rendering.directionalShadowResolution";
+}
+
+// The line a pipeline load writes once: the size of the sun's shadow map, the memory that each view allocates for it,
+// where the size comes from, and a "resolution" key of the node, which sizes no map.
+void LogSunShadowMap(const ShadowMapRenderFeature& feature, const std::string& nodeId,
+                     const std::string& unusedResolutionKey)
+{
+    const CascadedShadowConfig& config = feature.GetConfig();
+    const uint64_t mib = feature.SunShadowMapBytesPerView() / kBytesPerMiB;
+    const char* allocated =
+        feature.KeepsStaticCasterLayers() ? "the cascades and a copy of their still casters" : "the cascades";
+    const char* source = SizeSourceText(feature.GetResolutionSource());
+    const char* settingsPath = Rendering::DirectionalShadowProjectSettings::kSettingsPath;
+    if (unusedResolutionKey.empty())
+    {
+        LOG_INFO("Shadows: the sun's shadow map is {} x {} texels for each of {} cascades ({} MiB for each view: {}), "
+                 "{}. Change it in {} > Shadow Resolution.",
+                 config.Resolution, config.Resolution, config.NumCascades, mib, allocated, source, settingsPath);
+        return;
+    }
+    LOG_WARNING("Shadows: the sun's shadow map is {} x {} texels for each of {} cascades ({} MiB for each view: {}), "
+                "{}. The \"resolution\": {} of the ShadowMap node '{}' sizes no shadow map. Set the sun's size in {} > "
+                "Shadow Resolution, and rename the key to \"punctualResolution\" to size the spot, point and area "
+                "light shadow maps.",
+                config.Resolution, config.Resolution, config.NumCascades, mib, allocated, source, unusedResolutionKey,
+                nodeId, settingsPath);
+}
 } // namespace
 
 ShadowMapNode::~ShadowMapNode()
@@ -134,16 +175,6 @@ void ShadowMapNode::EnsureMsmResources(Rendering::IDevice* device)
     if (m_MsmLoadAttempted)
         return;
     m_MsmLoadAttempted = true;
-
-    // Linear-clamp sampler for the cascade-depth-array reads inside
-    // msm_write.frag. Point-sampling there would be more correct (we use
-    // texelFetch in the shader, which ignores the sampler), but a valid
-    // sampler must still be bound to the descriptor.
-    if (!m_MsmDepthSampler.IsValid())
-    {
-        m_MsmDepthSampler = device->CreateSampler(
-            Rendering::SamplerDesc::PointClamp("MsmDepthPointClamp"));
-    }
 
     // Helper: load one shaderpkg + extract VS/FS bytes + meta.
     const ShaderSourceKind sourceKind = device->PreferredShaderSource();
@@ -289,8 +320,8 @@ bool ShadowMapNode::Initialize(std::string nodeId, std::string nodeJson, std::st
 
         if (j.contains("cascades") && j["cascades"].is_number_unsigned())
             m_NumCascades = std::min(j["cascades"].get<uint32_t>(), kMaxShadowCascades);
-        if (j.contains("resolution") && j["resolution"].is_number_unsigned())
-            m_Resolution = j["resolution"].get<uint32_t>();
+        if (const auto it = j.find("resolution"); it != j.end())
+            m_UnusedResolutionKey = it->dump();
         if (j.contains("punctualResolution") && j["punctualResolution"].is_number_unsigned())
             m_PunctualResolution = j["punctualResolution"].get<uint32_t>();
         if (j.contains("pointShadowBudget") && j["pointShadowBudget"].is_number_unsigned())
@@ -340,28 +371,51 @@ void ShadowMapNode::Declare(RenderPipelineInstance& /*instance*/,
     auto& feature = ctx.Services.EnsureFeature<ShadowMapRenderFeature>();
     CascadedShadowConfig config{};
     config.NumCascades = m_NumCascades;
-    // Editor project Rendering Settings can override the pipeline-authored
-    // tier. Standalone runtimes leave the feature override empty and keep the
-    // asset. The override belongs to the feature that owns the cascade maps.
-    config.Resolution = feature.GetProjectResolutionOverride().value_or(m_Resolution);
     config.MomentsResolution = m_MomentsResolution;
     config.SplitLambda = m_SplitLambda;
     config.MaxShadowDistance = m_MaxShadowDistance;
     config.DepthBias = m_DepthBias;
     config.NormalBias = m_NormalBias;
-    // Preserve what the project settings already applied. Initialize replaces
-    // m_Config wholesale, so a field the node does not carry is silently reset
-    // to the struct default — which made rendering.directionalShadowProjection
-    // a no-op: the setting applied, then the first Declare overwrote it.
+    // The project's settings own the cascade-map size and the projection
+    // (DirectionalShadowProjectSettings). Initialize replaces m_Config
+    // wholesale, so the node passes on the values the settings applied.
+    config.Resolution = feature.GetConfig().Resolution;
     config.Projection = feature.GetShadowProjection();
 
     if (!feature.IsInitialized() && !feature.Initialize(device, config))
         LOG_ERROR("ShadowMapNode: failed to initialize ShadowMapRenderFeature");
-    else if (feature.IsInitialized())
-        feature.SetResolution(config.Resolution);
+    else if (!m_LoggedSunShadowMap)
+    {
+        LogSunShadowMap(feature, m_Id, m_UnusedResolutionKey);
+        m_LoggedSunShadowMap = true;
+    }
 
     EnsureMsmResources(device);
+    // msm_write.frag reads the cascade depth with texelFetch, but the descriptor needs a valid sampler.
+    // The texture service owns it: the node never destroys it.
+    if (!m_MsmDepthSampler.IsValid())
+        m_MsmDepthSampler = ctx.Services.Textures().GetSampler(Rendering::SamplerPreset::PointClamp);
     EnsureOverlayResources(device);
+}
+
+void ShadowMapNode::RequestPipelinesAhead(const ViewPipelinesAhead& ahead)
+{
+    // Behind the declare's light gate. The casters of the frame decide whether the cascades draw, and a paused
+    // view has not culled them.
+    auto* device = ahead.Services.GetDevice();
+    auto* feature = ahead.Services.GetFeature<ShadowMapRenderFeature>();
+    const ExtractedLight* sun = SelectPrimaryDirectional(ahead.Services.GetWorldLights(ahead.View.worldId));
+    if (!device || !feature || !feature->IsInitialized() || !sun || sun->castsShadows == 0)
+        return;
+    const PipelineNeed need = ahead.View.worldPaused ? PipelineNeed::NotKnown
+                              : ahead.Services.ViewNeedsShadowCascadePasses(ahead.View.id) ? PipelineNeed::Needed
+                                                                                          : PipelineNeed::NotNeeded;
+    if (need == PipelineNeed::NotNeeded)
+        return;
+    if (ShadowMapRenderFeature::SupportsSdsm(device))
+        ahead.RequestCompute(m_ReceiverReduce.EnsurePipelineId(*device, ahead.DepthSampleCount()), need);
+    if (feature->BuildsPcssPyramid(ahead.Services, ahead.View.id))
+        ahead.RequestCompute(feature->EnsurePcssPyramidPipelineId(*device), need);
 }
 
 void ShadowMapNode::DeclareForView(ViewDeclare& d)
@@ -418,7 +472,7 @@ void ShadowMapNode::DeclareForView(ViewDeclare& d)
         // area/spot/point, matching the pre-fold direct rs->Add* calls exactly.
         rs->EmitProducerDepthCommandsForView(viewId);
         FeatureDeclareContext fctx = rs->MakeFeatureDeclareContext(
-            d.Frame, viewId, m_NumCascades, PunctualResolution(), /*directionalLightDirWS=*/nullptr,
+            d.Frame, viewId, m_NumCascades, m_PunctualResolution, /*directionalLightDirWS=*/nullptr,
             &d);
         feature->Declare(d.Frame, *rs, fctx);
         return; // zeroed ShadowData already published
@@ -476,7 +530,7 @@ void ShadowMapNode::DeclareForView(ViewDeclare& d)
     // keeps the fit cached above, so every cascade renders into the new physical;
     // nothing caches after Declare.
     FeatureDeclareContext fctx = rs->MakeFeatureDeclareContext(
-        d.Frame, viewId, m_NumCascades, PunctualResolution(), shadowLight->directionWS,
+        d.Frame, viewId, m_NumCascades, m_PunctualResolution, shadowLight->directionWS,
         &d);
     feature->Declare(d.Frame, *rs, fctx);
 
@@ -508,8 +562,7 @@ void ShadowMapNode::DeclareForView(ViewDeclare& d)
         if (depthArr.IsValid())
         {
             const auto& cfgLive = feature->GetConfig();
-            const std::string momentsName =
-                "MsmMoments.View" + std::to_string(static_cast<uint32_t>(viewId));
+            const std::string& momentsName = d.ViewName("MsmMoments.View");
             Rendering::TextureDesc momentsDesc = feature->MsmMomentsDesc();
             momentsDesc.debugName = momentsName.c_str();
             const RenderGraph::RGTexture moments = d.Frame.ImportPersistentTexture(momentsName.c_str(), momentsDesc);
@@ -589,14 +642,10 @@ void ShadowMapNode::DeclareForView(ViewDeclare& d)
                                 if (wdesc.Has("uDepth") && m_MsmDepthSampler.IsValid())
                                     wdesc.AddCombinedImageSampler("uDepth", depthPhysical,
                                                                   m_MsmDepthSampler);
-                                wdesc.Flush();
                                 // uMoments binds the one-layer view of layer c, the range
                                 // this pass declares; the shader stores at layer 0 of it.
-                                uint32_t momentsBinding = 0;
-                                Rendering::DescriptorType reflectedType{};
-                                if (Rendering::TryGetSet0BindingByName(*m_MsmCascadeComputeMeta, "uMoments",
-                                                                       momentsBinding, reflectedType))
-                                    device->UpdateStorageImageBinding(set0, momentsBinding, layerView);
+                                wdesc.AddStorageImage("uMoments", layerView);
+                                wdesc.Flush();
                                 cl->BindDescriptorSet(0, set0, pipe);
                             }
 
@@ -622,7 +671,7 @@ void ShadowMapNode::DeclareForView(ViewDeclare& d)
     // queues onto the instance and declares after the node loop, attaching
     // the chain's FINAL output. Deliberate change vs the old arm (which
     // composited onto the pre-post-FX view color): the thumbnails now draw
-    // over the post-tonemap image the UI samples — gate-2 sign-off item.
+    // over the post-tonemap image the UI samples.
     // Old machinery that dies here: m_OverlayPassNames, the mask-transition
     // DisablePass sweep (an inactive view simply doesn't declare), the
     // version-hash dedup, and the ShowThumbnails activation predicate

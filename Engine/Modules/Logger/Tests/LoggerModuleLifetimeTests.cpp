@@ -106,8 +106,7 @@ void ExerciseUnloadedQueue(QueueUse use)
     auto emit = reinterpret_cast<EmitLoggerModuleProbe>(::GetProcAddress(module, "EmitProbe"));
     Check(configure && emit, "missing fixture exports");
     // Deliberately rejected ABI fixture: logging happened before acceptance.
-    Check(::GetProcAddress(module, "GE_UserModule_AbiVersion_v1") == nullptr,
-          "fixture unexpectedly supplies the module acceptance export");
+    Check(::GetProcAddress(module, "GE_UserModule_Mark") == nullptr, "fixture unexpectedly has a module mark");
     LoggerModuleProbeStats stats;
     configure(&stats, use == QueueUse::Detach);
 

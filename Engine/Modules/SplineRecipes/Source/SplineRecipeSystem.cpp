@@ -3,11 +3,15 @@
 #include "ECS/SystemScheduling.h"
 #include "SplineRecipes/RecipeControllers.h"
 
+#include <functional>
+
 namespace GameEngine::SplineRecipes
 {
 
-SplineRecipeSystem::SplineRecipeSystem(Engine::Renderer::RenderServices* renderServices)
-    : m_RenderServices(renderServices), m_Controllers(std::make_unique<RecipeControllers>())
+SplineRecipeSystem::SplineRecipeSystem(Engine::Renderer::RenderServices* renderServices,
+                                       Rendering::MeshGPURegistry& meshRegistry)
+    : m_RenderServices(renderServices),
+      m_Controllers(std::make_unique<RecipeControllers>(meshRegistry))
 {
 }
 
@@ -34,10 +38,12 @@ void SplineRecipeSystem::ReleaseSceneScoped(ECS::World& world)
 }
 
 void AddSplineRecipeSystemsToSchedule(ECS::SystemScheduleBuilder& b,
-                                      Engine::Renderer::RenderServices* renderServices)
+                                      Engine::Renderer::RenderServices* renderServices,
+                                      Rendering::MeshGPURegistry& meshRegistry)
 {
     b.Add<SplineRecipeSystem>("SplineRecipes", ECS::SystemPhase::Extraction, 1,
-                              {"TerrainModifiers", "SplineExtraction"}, renderServices);
+                              {"TerrainModifiers", "SplineExtraction"}, renderServices,
+                              std::ref(meshRegistry));
 }
 
 } // namespace GameEngine::SplineRecipes

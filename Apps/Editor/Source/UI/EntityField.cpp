@@ -1,6 +1,7 @@
 #include "UI/EntityField.h"
 
 #include "Components/Name.h"
+#include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h" // full World definition
 #include "Editor/DragDropPayloads.h"
 #include "Editor/Entities/EntityDisplayName.h"

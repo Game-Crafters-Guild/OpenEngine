@@ -1,7 +1,8 @@
 // The SceneLoader script API through its generated table, the calls a C# script makes
 // (Managed/Scripting.Bindings/Generated/SceneLoader.g.cs), on a headless engine: a load is polled to
-// ready and revealed when the game releases it, and an operation that a newer script load replaced is
-// refused with the fix, while one that a native load replaced stays readable.
+// ready and revealed when the game releases it, a script sees how a load ended, and an operation that a newer
+// script load replaced is refused with the fix, while one that a native load replaced stays readable.
+#include "../Source/Engine/Loading/SceneLoadState.h"
 #include "AssetCore/GUID.h"
 #include "Components/Name.h"
 #include "Components/Rendering/Camera.h"
@@ -31,6 +32,20 @@ using namespace GameEngine;
 namespace fs = std::filesystem;
 using ScriptOperation = Loading::Script::SceneLoadOperation;
 using ScriptRevealPolicy = Loading::Script::SceneRevealPolicy;
+using ScriptLoadState = Loading::Script::SceneLoadState;
+
+namespace GameEngine
+{
+// Test-only seam onto the pause of the current load. Friended by SceneLoader.
+struct SceneLoaderTestAccess
+{
+    // From the resume on, the load holds the world hidden, not paused.
+    static bool PausesWorld(const SceneLoader& loader)
+    {
+        return loader.m_HeldWorld && loader.m_Current->Current < SceneLoadState::Step::WaitingForReadyFramesAfterResume;
+    }
+};
+} // namespace GameEngine
 
 namespace
 {
@@ -71,6 +86,13 @@ bool ScriptIsReadyToShow(ScriptOperation load)
     uint8_t ready = 0;
     EXPECT_EQ(Table().IsReadyToShow(&load, &ready), GE_Result_Ok);
     return ready != 0;
+}
+
+ScriptLoadState ScriptState(ScriptOperation load)
+{
+    auto state = ScriptLoadState::None;
+    EXPECT_EQ(Table().GetState(&load, &state), GE_Result_Ok);
+    return state;
 }
 
 std::string LastScriptError()
@@ -150,13 +172,18 @@ class SceneLoaderScriptApiTest : public ::testing::Test
         return found;
     }
 
-    // The WorldDrawingPaused of the scene's camera, or nullopt while the world has no camera.
+    // True when the view of the scene's camera draws no world: the camera is paused, or a load pauses the world.
+    // nullopt while the world has no camera.
     static std::optional<bool> CameraPaused()
     {
         std::optional<bool> paused;
         if (ECS::World* world = EngineCore::GetInstance().GetPrimaryWorld())
             world->Query<ECS::Read<Components::Camera>>().Each(
-                [&](const Components::Camera& camera) { paused = camera.WorldDrawingPaused; });
+                [&](const Components::Camera& camera)
+                {
+                    paused = camera.WorldDrawingPaused ||
+                             SceneLoaderTestAccess::PausesWorld(EngineCore::GetInstance().GetSceneLoader());
+                });
         return paused;
     }
 
@@ -189,6 +216,52 @@ TEST_F(SceneLoaderScriptApiTest, AScriptPollsALoadToReadyAndRevealsItWhenTheGame
     EXPECT_FALSE(ScriptIsLoading());
     EXPECT_TRUE(Holds("A"));
     EXPECT_TRUE(ScriptIsReadyToShow(load)) << "the operation stays readable after its load ends";
+}
+
+TEST_F(SceneLoaderScriptApiTest, AScriptSeesWhereALoadIsAndHowItEnded)
+{
+    EXPECT_EQ(ScriptState({}), ScriptLoadState::None);
+    const ScriptOperation shown = ScriptLoad("Scenes/A.scene", ScriptRevealPolicy::WhenGameReleases);
+    EXPECT_EQ(ScriptState(shown), ScriptLoadState::Loading);
+    ASSERT_TRUE(TickUntil([&] { return ScriptState(shown) == ScriptLoadState::Ready; }));
+    EXPECT_EQ(Table().Reveal(&shown), GE_Result_Ok);
+    m_Application->Tick();
+    EXPECT_EQ(ScriptState(shown), ScriptLoadState::Revealed);
+
+    const ScriptOperation missing = ScriptLoad("Scenes/Missing.scene", ScriptRevealPolicy::AtReady);
+    ASSERT_TRUE(TickUntil([&] { return ScriptState(missing) == ScriptLoadState::Failed; }))
+        << "a script that waits for this load has to see that it failed";
+
+    const ScriptOperation replaced = ScriptLoad("Scenes/B.scene", ScriptRevealPolicy::WhenGameReleases);
+    ASSERT_TRUE(TickUntil([&] { return ScriptState(replaced) == ScriptLoadState::Ready; }));
+    EngineCore::GetInstance().GetSceneLoader().Load({.Scene = "Scenes/C.scene"});
+    m_Application->Tick();
+    EXPECT_EQ(ScriptState(replaced), ScriptLoadState::Cancelled) << "a native load took its place";
+}
+
+// A script polls the state of its own load, also after another script started a newer one.
+TEST_F(SceneLoaderScriptApiTest, AScriptSeesHowALoadEndedThatANewerScriptLoadReplaced)
+{
+    const ScriptOperation shown = ScriptLoad("Scenes/A.scene", ScriptRevealPolicy::AtReady);
+    ASSERT_TRUE(TickUntil([&] { return ScriptState(shown) == ScriptLoadState::Revealed; }));
+    const ScriptOperation missing = ScriptLoad("Scenes/Missing.scene", ScriptRevealPolicy::AtReady);
+    ASSERT_TRUE(TickUntil([&] { return ScriptState(missing) == ScriptLoadState::Failed; }));
+    const ScriptOperation waiting = ScriptLoad("Scenes/B.scene", ScriptRevealPolicy::WhenGameReleases);
+    ASSERT_TRUE(TickUntil([&] { return ScriptState(waiting) == ScriptLoadState::Ready; }));
+    const ScriptOperation newest = ScriptLoad("Scenes/C.scene", ScriptRevealPolicy::AtReady);
+
+    EXPECT_EQ(ScriptState(shown), ScriptLoadState::Revealed);
+    EXPECT_EQ(ScriptState(missing), ScriptLoadState::Failed);
+    EXPECT_EQ(ScriptState(waiting), ScriptLoadState::Cancelled);
+    EXPECT_EQ(ScriptState(newest), ScriptLoadState::Loading);
+
+    // `shown` has 3 newer loads so far.
+    for (int load = 3; load < 64; ++load)
+        ScriptLoad("Scenes/A.scene", ScriptRevealPolicy::AtReady);
+    EXPECT_EQ(ScriptState(shown), ScriptLoadState::Revealed) << "the ends of the last 64 loads stay";
+    ScriptLoad("Scenes/A.scene", ScriptRevealPolicy::AtReady);
+    EXPECT_EQ(ScriptState(shown), ScriptLoadState::None) << "an older load is no load that the binding knows";
+    EXPECT_EQ(ScriptState(missing), ScriptLoadState::Failed);
 }
 
 TEST_F(SceneLoaderScriptApiTest, AScriptLoadThatPausesWorldDrawingPausesTheCamerasUntilTheWorldDrawsAgain)

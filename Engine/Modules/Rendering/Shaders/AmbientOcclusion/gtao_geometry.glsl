@@ -2,6 +2,7 @@
 #define GE_GTAO_GEOMETRY_GLSL
 
 #include "Includes/view_params.glsl"
+#include "Includes/gtao_encoding.glsl"
 
 // Interleaved gradient noise (Jimenez 2014): a value in [0, 1) per pixel whose
 // neighbors differ by a large, well-spread step.
@@ -39,17 +40,17 @@ vec2 GE_GtaoDepthUV(sampler2D depth, vec2 uv)
     return (clamp(floor(uv * size), vec2(0.0), size - 1.0) + 0.5) / size;
 }
 
-// The guide stores exact raw depth and a 0..3 index within a 2x2 source
-// footprint. Full resolution uses index zero. Retaining the index avoids
-// reconstructing a foreground depth at a different (background) pixel center.
+// The guide stores exact raw depth and (scale << 4) | selected inside a
+// scale x scale footprint. Retaining the index preserves the foreground center.
 vec3 GE_GtaoGuide(sampler2D guide, ivec2 pix, ivec2 fullSize)
 {
     ivec2 size = textureSize(guide, 0);
     pix = clamp(pix, ivec2(0), size - 1);
     vec2 data = texelFetch(guide, pix, 0).rg;
-    int scale = all(equal(size, fullSize)) ? 1 : 2;
-    int offset = int(data.y);
-    ivec2 source = min(pix * scale + ivec2(offset & 1, offset >> 1), fullSize - 1);
+    uint packed = uint(max(data.y, 0.0));
+    uint scale = max(packed >> 4u, 1u);
+    uint offset = packed & 0xFu;
+    ivec2 source = min(pix * int(scale) + ivec2(int(offset % scale), int(offset / scale)), fullSize - 1);
     return vec3((vec2(source) + 0.5) / vec2(fullSize), data.x);
 }
 

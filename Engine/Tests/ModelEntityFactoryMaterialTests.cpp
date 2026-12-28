@@ -24,7 +24,7 @@
 
 #include "EngineLogCapture.h"
 #include "ModelAssetFbxTestAccess.h"
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 #include <algorithm>
 #include <chrono>
@@ -110,7 +110,7 @@ std::vector<GameEngine::uint32> ContentRevisions(RenderServices& rs, const GUID&
 // of their own, still draw it through their model's slot.
 TEST(ModelEntityFactoryMaterials, ASecondSpawnRegistersNoMaterialAgain)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
     RenderServices rs;
@@ -147,7 +147,7 @@ TEST(ModelEntityFactoryMaterials, ASecondSpawnRegistersNoMaterialAgain)
 // again from the reloaded model.
 TEST(ModelEntityFactoryMaterials, ASpawnAfterAReloadRegistersTheMaterialsAgain)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
     RenderServices rs;
@@ -174,7 +174,7 @@ TEST(ModelEntityFactoryMaterials, ASpawnAfterAReloadRegistersTheMaterialsAgain)
 // of many pieces of one model writes one Info line, not one per piece.
 TEST(ModelEntityFactoryMaterials, OnlyTheFirstSpawnWritesTheModelLoadInfoLine)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
     RenderServices rs;
@@ -204,7 +204,7 @@ TEST(ModelEntityFactoryMaterials, OnlyTheFirstSpawnWritesTheModelLoadInfoLine)
 TEST(ModelEntityFactoryMaterials, DISABLED_SpawnTimingOfAResidentModel)
 {
     constexpr size_t kSpawnCount = 1000;
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
     RenderServices rs;

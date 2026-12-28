@@ -18,14 +18,19 @@
 #include "Rendering/Materials/Shader/ShaderCompileService.h"
 #include "Rendering/Materials/MaterialBuildService.h"
 #include "Rendering/Materials/MaterialDocument.h"
+#include "Rendering/Materials/MaterialKeywordDerivation.h"
+#include "Rendering/Materials/MaterialShaderIncludeRoots.h"
+#include "Rendering/Materials/Shader/ShaderComposer.h"
 #include "Rendering/Materials/Shader/ShaderProfileDefines.h"
 #include "Rendering/Materials/Shader/ShaderVariantKey.h"
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
 #include "Rendering/ShaderGraph/SgGraphCompiler.h"
 #include "Rendering/ShaderGraph/SgGraphFileIO.h"
+#include "Rendering/ShaderGraph/SgNodeReflector.h"
 #include "Rendering/ShaderGraph/SgPseudoNodes.h"
 #include "Source/Materials/Shader/ShaderSourceCache.h"
 #include "Source/Materials/Shader/SpirvInstructions.h"
+#include "FragmentDiscardOrder.h"
 #include "StagedTestPaths.h"
 #include "TestUtils.h"
 #include "Types/PathUtils.h"
@@ -95,12 +100,8 @@ MaterialBuildResult BuildStockMaterial(const std::string& lightingModel, Materia
     ctx.AdapterShaderDir = GameEngine::Rendering::Tests::GetAdapterShaderDir();
     ctx.CacheRoot = MakeTempCacheRoot();
 
-    // A height-mapped probe lives beside its cache: from the staged engine Materials folder,
-    // Surfaces/standard_pbr.glsl resolves to that folder's own copy (Assets/Materials/Surfaces), which
-    // declares no heightMap, so the binding would never derive Parallax.
-    const fs::path materialPath = heightMapped ? ctx.CacheRoot / "ForwardAdapterVariantProbe.material"
-                                               : TestPaths::StagedEngineAssetsDir() / "Materials" /
-                                                     "ForwardAdapterVariantProbe.material";
+    const fs::path materialPath =
+        TestPaths::StagedEngineAssetsDir() / "Materials" / "ForwardAdapterVariantProbe.material";
     auto result = BuildMaterialToShaderPackage(doc, materialPath,
                                                "ForwardAdapterVariantProbe", ctx, ShaderSourceKind::SpirV, keywords);
     std::error_code ec;
@@ -184,6 +185,44 @@ FragmentDepthDeclarations FragmentDepth(const MaterialBuildResult& result)
 }
 
 } // namespace
+
+TEST(ForwardAdapterVariantCompile, MaskedReflectionsRejectCutoutsBeforeEnvironmentLighting)
+{
+    constexpr auto kMask = kWorldDrawBase | MaterialKeyword::AlphaTest | MaterialKeyword::IBL;
+    for (const auto pass : {MaterialKeyword::None, MaterialKeyword::HeightFog | MaterialKeyword::SkyLightFlatHeight,
+                            MaterialKeyword::HeightFog | MaterialKeyword::SkyLightSphere, MaterialKeyword::DDGI})
+    {
+        SCOPED_TRACE(static_cast<uint64_t>(pass));
+        const auto result = BuildStockMaterial("StandardPBR", kMask | pass);
+        SKIP_WITHOUT_SHADERC(result);
+        ASSERT_NO_FATAL_FAILURE(ExpectBuildSucceeded(result));
+
+        // The stock surface has no textures. The cutoff must precede the irradiance cube,
+        // prefiltered cube and BRDF table. Height fog and probes can add more reads.
+        const auto order = Tests::ReadDiscardOrder(result.package->stageBytes.at("fs"));
+        EXPECT_TRUE(order.Discards);
+        EXPECT_EQ(order.ExplicitSamplesBeforeFirstDiscard, 0);
+        EXPECT_GE(order.ExplicitSamplesAfterFirstDiscard, 3);
+        EXPECT_EQ(order.DerivativeReadsAfterFirstDiscard, 0);
+    }
+}
+
+TEST(ForwardAdapterVariantCompile, MaskedShadingKeepsQuadReadsBeforeTheCutoff)
+{
+    constexpr auto kMask = kWorldDrawBase | MaterialKeyword::AlphaTest | MaterialKeyword::IBL;
+    for (const auto pass : {MaterialKeyword::ForwardPlus, MaterialKeyword::Shadows, MaterialKeyword::GTAO})
+    {
+        SCOPED_TRACE(static_cast<uint64_t>(pass));
+        const auto result = BuildStockMaterial("StandardPBR", kMask | pass);
+        SKIP_WITHOUT_SHADERC(result);
+        ASSERT_NO_FATAL_FAILURE(ExpectBuildSucceeded(result));
+
+        const auto order = Tests::ReadDiscardOrder(result.package->stageBytes.at("fs"));
+        EXPECT_TRUE(order.Discards);
+        EXPECT_EQ(order.DerivativeReadsAfterFirstDiscard, 0);
+        EXPECT_EQ(order.ExplicitSamplesAfterFirstDiscard, 0);
+    }
+}
 
 TEST(ForwardAdapterVariantCompile, ShippedDebugOverlayWorldPassSetCompiles)
 {
@@ -310,6 +349,175 @@ TEST(ForwardAdapterVariantCompile, SssrExportsActualBaseLobeAcrossLayeredMateria
     }
 }
 
+namespace
+{
+// Returns reflected non-builtin fragment StageIO outputs sorted by Location.
+std::vector<StageIO> SortedNonBuiltinFragmentOutputs(const MaterialBuildResult& result)
+{
+    std::vector<StageIO> outputs;
+    if (result.package == nullptr)
+        return outputs;
+    const auto fragmentStage = result.package->meta.Stages.find("fs");
+    if (fragmentStage == result.package->meta.Stages.end())
+        return outputs;
+    for (const StageIO& stageOutput : fragmentStage->second.Outputs)
+    {
+        if (!stageOutput.Builtin.has_value())
+            outputs.push_back(stageOutput);
+    }
+    std::sort(outputs.begin(), outputs.end(),
+              [](const StageIO& left, const StageIO& right) { return left.Location < right.Location; });
+    return outputs;
+}
+
+void ExpectNormalRoughnessOutputsOnly(const MaterialBuildResult& result)
+{
+    ASSERT_NO_FATAL_FAILURE(ExpectBuildSucceeded(result));
+    ASSERT_NE(result.package, nullptr);
+    const std::vector<StageIO> outputs = SortedNonBuiltinFragmentOutputs(result);
+    ASSERT_EQ(outputs.size(), 2u) << "NormalRoughness must declare only oColor (loc 0) and oNormalRoughness (loc 1)";
+    EXPECT_EQ(outputs[0].Location, 0u);
+    EXPECT_EQ(outputs[0].Name, "oColor");
+    EXPECT_EQ(outputs[1].Location, 1u);
+    EXPECT_EQ(outputs[1].Name, "oNormalRoughness");
+    EXPECT_FALSE(FragmentSpvNames(result, "oSpecularWeight"));
+    EXPECT_FALSE(FragmentSpvNames(result, "oSpecularRadiance"));
+}
+
+void ExpectDropsNormalRoughnessBitIdentically(const MaterialBuildResult& plain,
+                                              const MaterialBuildResult& withNormal)
+{
+    ASSERT_NO_FATAL_FAILURE(ExpectBuildSucceeded(plain));
+    ASSERT_NO_FATAL_FAILURE(ExpectBuildSucceeded(withNormal));
+    ASSERT_NE(plain.package, nullptr);
+    ASSERT_NE(withNormal.package, nullptr);
+    EXPECT_EQ(std::find(withNormal.composedDefines.begin(), withNormal.composedDefines.end(),
+                        "GE_NORMAL_ROUGHNESS"),
+              withNormal.composedDefines.end());
+    EXPECT_EQ(withNormal.package->stageBytes.at("vs"), plain.package->stageBytes.at("vs"));
+    EXPECT_EQ(withNormal.package->stageBytes.at("fs"), plain.package->stageBytes.at("fs"));
+}
+
+MaterialBuildResult BuildMotionProbeMaterial(MaterialKeyword keywords)
+{
+    MaterialDocument document{};
+    document.materialName = "NormalRoughnessMotionProbe";
+    document.lightingModel = "StandardPBR";
+    document.surfaceShader = "Surfaces/standard_pbr.glsl";
+    document.vertexModifier = "VertexModifiers/ez_tree_wind.glsl";
+
+    MaterialBuildContext context{};
+    context.AdapterShaderDir = GameEngine::Rendering::Tests::GetAdapterShaderDir();
+    context.PackageShaderDirs = {fs::path(EZTREE_PACKAGE_SHADERS_DIR)};
+    context.CacheRoot = MakeTempCacheRoot();
+
+    MaterialBuildResult result = BuildMaterialToShaderPackage(
+        document, TestPaths::StagedEngineAssetsDir() / "Materials" / "NormalRoughnessMotionProbe.material",
+        "NormalRoughnessMotionProbe", context, ShaderSourceKind::SpirV, keywords);
+    std::error_code removeError;
+    fs::remove_all(context.CacheRoot, removeError);
+    return result;
+}
+} // namespace
+
+// Shading-normal-only MRT (MaterialKeyword::NormalRoughness) declares oColor
+// and oNormalRoughness without specular slices; non-shading shapes drop it
+// bit-identically.
+TEST(ForwardAdapterVariantCompile, NormalRoughnessEmitsOnlyColorAndNormalRoughnessOutputs)
+{
+    const auto pbrBase = kWorldDrawBase | MaterialKeyword::ForwardPlus | MaterialKeyword::IBL |
+                         MaterialKeyword::DDGI | MaterialKeyword::NormalRoughness;
+    for (const auto extra : {MaterialKeyword::None, MaterialKeyword::GTAO, MaterialKeyword::HeightFog})
+    {
+        SCOPED_TRACE(static_cast<uint64_t>(extra));
+        const auto result = BuildStockMaterial("StandardPBR", pbrBase | extra);
+        SKIP_WITHOUT_SHADERC(result);
+        ExpectNormalRoughnessOutputsOnly(result);
+    }
+
+    {
+        SCOPED_TRACE("Parallax + ParallaxStepsView");
+        const auto parallaxResult = BuildStockMaterial(
+            "StandardPBR", pbrBase | MaterialKeyword::Parallax | MaterialKeyword::ParallaxStepsView,
+            "Surfaces/standard_pbr.glsl", /*heightMapped=*/true);
+        SKIP_WITHOUT_SHADERC(parallaxResult);
+        ExpectNormalRoughnessOutputsOnly(parallaxResult);
+    }
+
+    {
+        SCOPED_TRACE("Transmission + SceneColorGrab");
+        const auto transmissionResult = BuildStockMaterial(
+            "StandardPBR", pbrBase | MaterialKeyword::Transmission | MaterialKeyword::SceneColorGrab,
+            "Surfaces/standard_pbr.glsl");
+        SKIP_WITHOUT_SHADERC(transmissionResult);
+        ExpectNormalRoughnessOutputsOnly(transmissionResult);
+    }
+
+    {
+        SCOPED_TRACE("Unlit");
+        const auto unlitResult = BuildStockMaterial("Unlit", kWorldDrawBase | MaterialKeyword::NormalRoughness);
+        SKIP_WITHOUT_SHADERC(unlitResult);
+        ExpectNormalRoughnessOutputsOnly(unlitResult);
+    }
+
+    {
+        SCOPED_TRACE("DepthOnlyFragment");
+        const auto depthKeywords = kWorldDrawBase | MaterialKeyword::DepthOnlyFragment | MaterialKeyword::AlphaTest;
+        const auto plainDepth = BuildStockMaterial("StandardPBR", depthKeywords);
+        SKIP_WITHOUT_SHADERC(plainDepth);
+        const auto normalDepth = BuildStockMaterial("StandardPBR", depthKeywords | MaterialKeyword::NormalRoughness);
+        ExpectDropsNormalRoughnessBitIdentically(plainDepth, normalDepth);
+    }
+
+    {
+        SCOPED_TRACE("MotionVectors");
+        const auto motionKeywords = kWorldDrawBase | MaterialKeyword::MotionVectors;
+        const auto plainMotion = BuildMotionProbeMaterial(motionKeywords);
+        SKIP_WITHOUT_SHADERC(plainMotion);
+        const auto normalMotion = BuildMotionProbeMaterial(motionKeywords | MaterialKeyword::NormalRoughness);
+        ExpectDropsNormalRoughnessBitIdentically(plainMotion, normalMotion);
+    }
+
+    {
+        SCOPED_TRACE("SurfaceCapture");
+        const auto captureKeywords = MaterialKeyword::ForwardPlus | MaterialKeyword::Shadows | MaterialKeyword::IBL |
+                                     MaterialKeyword::AlphaTest | MaterialKeyword::SurfaceCapture;
+        const auto plainCapture = BuildStockMaterial("StandardPBR", captureKeywords, "Surfaces/standard_pbr.glsl");
+        SKIP_WITHOUT_SHADERC(plainCapture);
+        const auto normalCapture = BuildStockMaterial(
+            "StandardPBR", captureKeywords | MaterialKeyword::NormalRoughness, "Surfaces/standard_pbr.glsl");
+        ExpectDropsNormalRoughnessBitIdentically(plainCapture, normalCapture);
+    }
+}
+
+// The late transparent pass under TAA (MaterialKeyword::ReactiveMask) declares oColor and the reactive mask at
+// location 1, lit and unlit. A key that also carries the normal-roughness slice, which owns location 1, is
+// refused by name.
+TEST(ForwardAdapterVariantCompile, ReactiveMaskEmitsColorAndMaskOutputs)
+{
+    const auto late = kWorldDrawBase | MaterialKeyword::ForwardPlus | MaterialKeyword::IBL |
+                      MaterialKeyword::ReactiveMask;
+    for (const char* model : {"StandardPBR", "Unlit"})
+    {
+        SCOPED_TRACE(model);
+        const auto result = BuildStockMaterial(model, late);
+        SKIP_WITHOUT_SHADERC(result);
+        ASSERT_NO_FATAL_FAILURE(ExpectBuildSucceeded(result));
+        const std::vector<StageIO> outputs = SortedNonBuiltinFragmentOutputs(result);
+        ASSERT_EQ(outputs.size(), 2u) << "ReactiveMask must declare only oColor (loc 0) and oReactive (loc 1)";
+        EXPECT_EQ(outputs[0].Name, "oColor");
+        EXPECT_EQ(outputs[1].Location, 1u);
+        EXPECT_EQ(outputs[1].Name, "oReactive");
+    }
+
+    const auto both = BuildStockMaterial("StandardPBR", late | MaterialKeyword::NormalRoughness);
+    EXPECT_FALSE(both.success) << "a reactive mask variant with the normal-roughness slice composed";
+    bool named = false;
+    for (const auto& e : both.errors)
+        named = named || e.find("GE_REACTIVE_MASK takes location 1") != std::string::npos;
+    EXPECT_TRUE(named) << "the refusal does not name the reactive mask";
+}
+
 // The glass tint variant the light-space cascade draws writes the transmittance
 // attachment, so it declares the colour output; the depth-only coverage shape
 // declares none. A key carrying both is refused by name instead of failing on the
@@ -344,19 +552,231 @@ TEST(ForwardAdapterVariantCompile, SssrUnlitVariantKeepsSpecularOutputsInert)
 
 TEST(ForwardAdapterVariantCompile, ShippedTexturedSurfacesUseAdapterTextureAliases)
 {
-    for (const auto* surface : {"standard_pbr", "textured_pbr", "unlit_textured"})
+    for (const auto extra : {MaterialKeyword::None, MaterialKeyword::SSSRNormalRoughness})
     {
-        SCOPED_TRACE(surface);
-        const std::string model = std::string(surface) == "unlit_textured" ? "Unlit" : "StandardPBR";
-        for (const auto extra : {MaterialKeyword::None, MaterialKeyword::SSSRNormalRoughness})
-        {
-            const auto result = BuildStockMaterial(model,
-                kWorldDrawBase | MaterialKeyword::ForwardPlus | MaterialKeyword::IBL | extra,
-                std::string("Surfaces/") + surface + ".glsl");
-            SKIP_WITHOUT_SHADERC(result);
-            ExpectBuildSucceeded(result);
-        }
+        const auto result = BuildStockMaterial("StandardPBR",
+            kWorldDrawBase | MaterialKeyword::ForwardPlus | MaterialKeyword::IBL | extra, "Surfaces/standard_pbr.glsl");
+        SKIP_WITHOUT_SHADERC(result);
+        ExpectBuildSucceeded(result);
     }
+}
+
+namespace
+{
+// The operand of the #include the composer put in place of the surface marker: the include of
+// `fragment` whose operand names the file name of `surface`. Empty when no include names it.
+std::string SurfaceIncludeOperand(const std::string& fragment, const std::string& surface)
+{
+    const fs::path fileName = fs::path(surface).filename();
+    constexpr std::string_view kDirective = "#include \"";
+    for (size_t at = fragment.find(kDirective); at != std::string::npos; at = fragment.find(kDirective, at + 1))
+    {
+        const size_t open = at + kDirective.size();
+        const size_t close = fragment.find('"', open);
+        if (close == std::string::npos)
+            break;
+        const std::string operand = fragment.substr(open, close - open);
+        if (fs::path(operand).filename() == fileName)
+            return operand;
+    }
+    return {};
+}
+
+// The file the program of `doc` compiles for its surface: the composer's own #include operand,
+// resolved by the compile includer's resolver with the compile's include roots. The composed
+// source's own folder is a generated name under the cache, so it holds no shader file.
+fs::path FileTheProgramCompiles(const MaterialDocument& doc, const fs::path& materialDir,
+                                const MaterialBuildContext& ctx)
+{
+    ShaderVariantKey key{};
+    key.vertexFlags = VertexAttributeFlags::StandardMesh;
+    key.lightingModel = LightingModel::kStandardPBR;
+    std::vector<std::string> errors;
+    const ComposedShaderSource composed = ShaderComposer::Compose(doc, key, materialDir, ctx, &errors);
+    for (const std::string& error : errors)
+        ADD_FAILURE() << "Compose error: " << error;
+    if (!composed.IsValid())
+        return {};
+    const std::string operand = SurfaceIncludeOperand(composed.fragmentSource, doc.surfaceShader);
+    EXPECT_FALSE(operand.empty()) << "no #include names " << doc.surfaceShader;
+    const std::vector<fs::path> roots = BuildMaterialIncludeRoots(
+        ctx, ShaderComposer::ShaderLocalDirectory(doc.surfaceShader, doc.vertexModifier, materialDir));
+    const ShaderSourceCache::ResolutionPtr resolved = ShaderSourceCache::Get().Resolve(
+        fs::path{}, roots, ShaderSourceCache::MakeRootsSignature(roots), operand);
+    return resolved ? resolved->Candidate : fs::path{};
+}
+} // namespace
+
+// The composer reads a material's texture slots from the file its surface reference resolves to, the
+// material's own folder first. The program compiles the file its #include operand resolves to, through
+// the includer's roots. Each material of the engine's own folder must name one file by both roads.
+TEST(ForwardAdapterVariantCompile, EngineMaterialsTakeTheirSlotsFromTheSurfaceTheyCompile)
+{
+    const fs::path materials = TestPaths::StagedEngineAssetsDir() / "Materials";
+    ASSERT_TRUE(fs::is_directory(materials)) << materials;
+    MaterialBuildContext ctx{};
+    ctx.AdapterShaderDir = GameEngine::Rendering::Tests::GetAdapterShaderDir();
+
+    size_t checked = 0;
+    for (const auto& entry : fs::recursive_directory_iterator(materials))
+    {
+        if (!entry.is_regular_file() || entry.path().extension() != ".material")
+            continue;
+        SCOPED_TRACE(PathToUtf8(entry.path()));
+        const nlohmann::json json = nlohmann::json::parse(std::ifstream(entry.path()), nullptr, false);
+        ASSERT_TRUE(json.is_object());
+        // Only the surface and modifier references choose the files; the lighting model does not.
+        MaterialDocument doc{};
+        doc.materialName = entry.path().stem().string();
+        doc.lightingModel = "StandardPBR";
+        doc.surfaceShader = json.value("surfaceShader", std::string{});
+        doc.vertexModifier = json.value("vertexModifier", std::string{});
+        if (doc.surfaceShader.empty())
+            continue;
+        const fs::path materialDir = entry.path().parent_path();
+
+        const fs::path slotsFrom = ShaderComposer::ResolveSurfaceShaderPath(doc.surfaceShader, materialDir, ctx);
+        const fs::path compiled = FileTheProgramCompiles(doc, materialDir, ctx);
+        ASSERT_FALSE(compiled.empty()) << "the includer resolves no file for " << doc.surfaceShader;
+        std::error_code ec;
+        EXPECT_TRUE(fs::equivalent(slotsFrom, compiled, ec))
+            << "slots come from " << PathToUtf8(slotsFrom) << ", the program compiles " << PathToUtf8(compiled);
+
+        const auto declared = ShaderComposer::ResolveTextureSlotsOfFile(slotsFrom);
+        const auto run = ShaderComposer::ResolveTextureSlotsOfFile(compiled);
+        ASSERT_TRUE(declared && run);
+        EXPECT_EQ(declared->DeclaredSlots, run->DeclaredSlots)
+            << "the material does not declare every texture slot of the surface it compiles";
+        ++checked;
+    }
+    // GroundGrid, ShadowOnly and UnlitWhite name an engine surface: a walk that finds none proves nothing.
+    EXPECT_GE(checked, 3u);
+}
+
+// A project material whose own folder holds a surface under an engine spelling runs that file: the
+// composer takes its slots from it, so the #include operand must resolve to it and not to the engine's
+// file that the includer probes first. The operand stays relative, so a cook on another machine and
+// the exported game address the same cached program.
+TEST(ForwardAdapterVariantCompile, AMaterialLocalSurfaceUnderAnEngineSpellingIsTheFileItCompiles)
+{
+    const fs::path adapterDir = GameEngine::Rendering::Tests::GetAdapterShaderDir();
+    const std::string surface = "Surfaces/standard_pbr.glsl";
+    std::ifstream engineFile(adapterDir / surface, std::ios::binary);
+    ASSERT_TRUE(engineFile.is_open()) << PathToUtf8(adapterDir / surface);
+    std::string localText((std::istreambuf_iterator<char>(engineFile)), std::istreambuf_iterator<char>());
+    // The local copy declares one texture slot that the engine's file does not.
+    const std::string lastTag = "// @texture heightMap linear\n";
+    const size_t tagAt = localText.find(lastTag);
+    ASSERT_NE(tagAt, std::string::npos) << "the engine's standard surface no longer declares heightMap";
+    localText.insert(tagAt + lastTag.size(), "// @texture localOnlyMap linear\n");
+
+    const fs::path projectRoot = MakeTempCacheRoot();
+    const fs::path materialDir = projectRoot / "Materials" / "Local";
+    const fs::path localSurface = materialDir / surface;
+    fs::create_directories(localSurface.parent_path());
+    {
+        std::ofstream out(localSurface, std::ios::binary | std::ios::trunc);
+        out << localText;
+    }
+
+    // The roots of a running project: its asset root is an include root, its project root and a mounted source.
+    MaterialBuildContext ctx{};
+    ctx.AdapterShaderDir = adapterDir;
+    ctx.IncludeDirs = {projectRoot};
+    ctx.ProjectRoots = {projectRoot};
+    ctx.AssetSourceRoots = {{"project", projectRoot}};
+    MaterialDocument doc{};
+    doc.materialName = "LocalStandard";
+    doc.lightingModel = "StandardPBR";
+    doc.surfaceShader = surface;
+
+    const fs::path compiled = FileTheProgramCompiles(doc, materialDir, ctx);
+    std::error_code ec;
+    EXPECT_TRUE(fs::equivalent(compiled, localSurface, ec))
+        << "the program compiles " << PathToUtf8(compiled) << ", the slots come from " << PathToUtf8(localSurface);
+
+    ShaderVariantKey key{};
+    key.vertexFlags = VertexAttributeFlags::StandardMesh;
+    key.lightingModel = LightingModel::kStandardPBR;
+    const ComposedShaderSource composed = ShaderComposer::Compose(doc, key, materialDir, ctx);
+    ASSERT_TRUE(composed.IsValid());
+    EXPECT_NE(composed.fragmentSource.find("#define GE_TEXSLOT_localOnlyMap "), std::string::npos)
+        << "the slots are not the local file's own";
+    const std::string operand = SurfaceIncludeOperand(composed.fragmentSource, surface);
+    EXPECT_TRUE(fs::path(operand).is_relative()) << operand << " pins the cached program to this machine";
+
+    // The spelling names the file by a root the includer reaches first, so no file shadows it.
+    fs::path shadowedBy;
+    const std::vector<fs::path> roots =
+        BuildMaterialIncludeRoots(ctx, ShaderComposer::ShaderLocalDirectory(surface, {}, materialDir));
+    EXPECT_EQ(MakeRelocatableIncludeSpelling(localSurface, roots, &shadowedBy), operand);
+    EXPECT_TRUE(shadowedBy.empty()) << "a relative spelling reports " << PathToUtf8(shadowedBy) << " as shadowing it";
+
+    fs::remove_all(projectRoot, ec);
+}
+
+// A package material whose own folder holds a surface under an engine spelling names it by its path under the
+// package's asset root. The cook composes the package in the folder of this machine; the exported game holds the
+// package in another folder and has no compiler, and it finds the cooked program under the same key.
+TEST(ForwardAdapterVariantCompile, APackageMaterialsOwnSurfaceUnderAnEngineSpellingIsServedToTheExportedGame)
+{
+    const fs::path adapterDir = GameEngine::Rendering::Tests::GetAdapterShaderDir();
+    const std::string surface = "Surfaces/standard_pbr.glsl";
+    std::ifstream engineFile(adapterDir / surface, std::ios::binary);
+    ASSERT_TRUE(engineFile.is_open()) << PathToUtf8(adapterDir / surface);
+    std::string localText((std::istreambuf_iterator<char>(engineFile)), std::istreambuf_iterator<char>());
+    localText += "\n// The package's own copy of the surface.\n";
+
+    const fs::path tempRoot = MakeTempCacheRoot();
+    const fs::path cookPackage = tempRoot / "cook" / "PackageCache" / "localpkg" / "Assets";
+    const fs::path gamePackage = tempRoot / "game" / "Content" / "Packages" / "localpkg" / "Assets";
+    const fs::path materialFolder = fs::path("Materials") / "Rock";
+    fs::create_directories(cookPackage / materialFolder / "Surfaces");
+    {
+        std::ofstream out(cookPackage / materialFolder / surface, std::ios::binary | std::ios::trunc);
+        out << localText;
+    }
+    MaterialDocument doc{};
+    doc.materialName = "PackageRock";
+    doc.lightingModel = "StandardPBR";
+    doc.surfaceShader = surface;
+
+    const fs::path cookedCache = tempRoot / "cooked";
+    MaterialBuildContext cook{};
+    cook.AdapterShaderDir = adapterDir;
+    cook.AssetSourceRoots = {{"localpkg", cookPackage}};
+    cook.CacheRoot = cookedCache;
+    const MaterialBuildResult cooked = BuildMaterialToShaderPackage(
+        doc, cookPackage / materialFolder / "rock.material", "PackageRock", cook, ShaderSourceKind::SpirV);
+    SKIP_WITHOUT_SHADERC(cooked);
+    ExpectBuildSucceeded(cooked);
+    EXPECT_EQ(SurfaceIncludeOperand(cooked.composedFragmentSource, surface), PathToUtf8(materialFolder / surface))
+        << "the cooked program names the package's surface by a path of this machine";
+
+    // The export copies the package into the game's folder; the player's machine has no cook folder.
+    std::error_code ec;
+    fs::create_directories(gamePackage, ec);
+    fs::copy(cookPackage, gamePackage, fs::copy_options::recursive, ec);
+    ASSERT_FALSE(ec) << ec.message();
+    fs::remove_all(tempRoot / "cook", ec);
+
+    struct CompilerOff
+    {
+        CompilerOff() { ShaderCompileService::SetCompilerAvailable(false); }
+        ~CompilerOff() { ShaderCompileService::SetCompilerAvailable(true); }
+    } compilerOff;
+    MaterialBuildContext game{};
+    game.AdapterShaderDir = adapterDir;
+    game.AssetSourceRoots = {{"localpkg", gamePackage}};
+    game.ReadOnlyCacheRoots = {cookedCache};
+    game.CacheRoot = tempRoot / "game" / "Cache";
+    const MaterialBuildResult served = BuildMaterialToShaderPackage(
+        doc, gamePackage / materialFolder / "rock.material", "PackageRock", game, ShaderSourceKind::SpirV);
+    for (const std::string& error : served.errors)
+        ADD_FAILURE() << error;
+    EXPECT_TRUE(served.success) << "the exported game finds no cooked program for the package's own surface";
+
+    fs::remove_all(tempRoot, ec);
 }
 
 // The relief's depth is the only thing that gives a fragment stage a depth output: a height-mapped
@@ -409,22 +829,55 @@ TEST(ForwardAdapterVariantCompile, TheReliefDepthDeclaresDepthLessOnlyUnderItsKe
 }
 
 #if defined(RENDERING_HAS_METAL)
+namespace
+{
+// The system Metal device and an autorelease pool for one test.
+struct MetalCompileScope
+{
+    NS::AutoreleasePool* Pool = NS::AutoreleasePool::alloc()->init();
+    MTL::Device* Device = MTL::CreateSystemDefaultDevice();
+    ~MetalCompileScope()
+    {
+        if (Device)
+            Device->release();
+        Pool->release();
+    }
+};
+
+// The program's fragment stage, translated to MSL as the Metal backend translates it, compiles on the device.
+void ExpectFragmentCompilesOnMetal(const MetalCompileScope& metal, const MaterialBuildResult& result)
+{
+    const std::vector<uint8_t>& fsSpv = result.package->stageBytes.at("fs");
+    StageReflectionResult reflected{};
+    std::string reflectError;
+    ASSERT_TRUE(ReflectSpirv(ShaderStageKind::Fragment, reinterpret_cast<const uint32_t*>(fsSpv.data()),
+                             fsSpv.size() / 4u, ReflectionOptions{}, reflected, &reflectError))
+        << reflectError;
+    const std::vector<DescriptorSetLayoutDesc> layouts = MaterialBuilder::BuildSetLayouts(MergeStages({reflected}));
+    std::vector<const DescriptorSetLayoutDesc*> layoutPointers;
+    for (const DescriptorSetLayoutDesc& layout : layouts)
+        layoutPointers.push_back(&layout);
+    const MetalShaderTranslation translation =
+        TranslateSpirvToMsl(fsSpv, MetalShaderStage::Fragment, layoutPointers, nullptr);
+    ASSERT_TRUE(translation.Success) << "translation error: " << translation.Error;
+    MTL::CompileOptions* options = MakeMetalCompileOptions();
+    NS::Error* error = nullptr;
+    MTL::Library* library = metal.Device->newLibrary(
+        NS::String::string(translation.Msl.c_str(), NS::UTF8StringEncoding), options, &error);
+    options->release();
+    EXPECT_NE(library, nullptr) << "Metal refused the fragment: "
+                                << (error ? error->localizedDescription()->utf8String() : "no error");
+    if (library)
+        library->release();
+}
+} // namespace
+
 // The color pass that reads the prepass depth also reads the input sample mask when the prepass is
 // multisampled. SPIR-V alone does not show that Metal accepts the read, so each fragment is translated and
 // compiled as MetalDevice does it.
 TEST(ForwardAdapterVariantCompile, TheReliefDepthReadCompilesOnMetal)
 {
-    struct MetalScope
-    {
-        NS::AutoreleasePool* Pool = NS::AutoreleasePool::alloc()->init();
-        MTL::Device* Device = MTL::CreateSystemDefaultDevice();
-        ~MetalScope()
-        {
-            if (Device)
-                Device->release();
-            Pool->release();
-        }
-    } metal;
+    MetalCompileScope metal;
     if (metal.Device == nullptr)
         GTEST_SKIP() << "No Metal device available";
     constexpr MaterialKeyword kRead = MaterialKeyword::ParallaxDepthFromPrepass;
@@ -438,28 +891,7 @@ TEST(ForwardAdapterVariantCompile, TheReliefDepthReadCompilesOnMetal)
         SKIP_WITHOUT_SHADERC(result);
         ExpectBuildSucceeded(result);
         ASSERT_NE(result.package, nullptr);
-        const std::vector<uint8_t>& fsSpv = result.package->stageBytes.at("fs");
-        StageReflectionResult reflected{};
-        std::string reflectError;
-        ASSERT_TRUE(ReflectSpirv(ShaderStageKind::Fragment, reinterpret_cast<const uint32_t*>(fsSpv.data()),
-                                 fsSpv.size() / 4u, ReflectionOptions{}, reflected, &reflectError))
-            << reflectError;
-        const std::vector<DescriptorSetLayoutDesc> layouts = MaterialBuilder::BuildSetLayouts(MergeStages({reflected}));
-        std::vector<const DescriptorSetLayoutDesc*> layoutPointers;
-        for (const DescriptorSetLayoutDesc& layout : layouts)
-            layoutPointers.push_back(&layout);
-        const MetalShaderTranslation translation =
-            TranslateSpirvToMsl(fsSpv, MetalShaderStage::Fragment, layoutPointers, nullptr);
-        ASSERT_TRUE(translation.Success) << "translation error: " << translation.Error;
-        MTL::CompileOptions* options = MakeMetalCompileOptions();
-        NS::Error* error = nullptr;
-        MTL::Library* library = metal.Device->newLibrary(
-            NS::String::string(translation.Msl.c_str(), NS::UTF8StringEncoding), options, &error);
-        options->release();
-        EXPECT_NE(library, nullptr) << "Metal refused the fragment: "
-                                    << (error ? error->localizedDescription()->utf8String() : "no error");
-        if (library)
-            library->release();
+        ExpectFragmentCompilesOnMetal(metal, result);
     }
 }
 #endif
@@ -485,6 +917,95 @@ TEST(ForwardAdapterVariantCompile, TheReliefDepthKeywordsLeaveAFlatMaterialsProg
         EXPECT_EQ(without.package->stageBytes.at("fs"), with.package->stageBytes.at("fs"));
         EXPECT_EQ(without.package->stageBytes.at("vs"), with.package->stageBytes.at("vs"));
     }
+}
+
+namespace
+{
+// The keyword sets of the subsurface rows: both sun paths, with and without shadows, contact shadows and the
+// ray-traced mask (the compatibility profile has no ray tracing).
+std::vector<MaterialKeyword> SubsurfaceShadowPaths(bool compat)
+{
+    std::vector<MaterialKeyword> paths;
+    for (const MaterialKeyword pass : {kWorldDrawBase, kWorldDrawBase | MaterialKeyword::ForwardPlus})
+    {
+        paths.push_back(pass);
+        paths.push_back(pass | MaterialKeyword::Shadows);
+        paths.push_back(pass | MaterialKeyword::Shadows | MaterialKeyword::ScreenSpaceShadows);
+        if (!compat)
+            paths.push_back(pass | MaterialKeyword::Shadows | MaterialKeyword::RTShadowMask);
+    }
+    return paths;
+}
+} // namespace
+
+// Light through a subsurface material takes the shadow where it enters on every path that shadows the sun, in the
+// native and the compatibility profile. A material without the keyword never reaches that shadow.
+TEST(ForwardAdapterVariantCompile, SubsurfaceLightTakesTheShadowWhereItEntersOnEveryShadowedPath)
+{
+    for (const bool compat : {false, true})
+    {
+        SetCompatShaderProfile(compat);
+        for (const MaterialKeyword path : SubsurfaceShadowPaths(compat))
+        {
+            const bool shadowed = (path & MaterialKeyword::Shadows) == MaterialKeyword::Shadows;
+            SCOPED_TRACE(std::to_string(static_cast<uint64_t>(path)) + (compat ? " compat" : " native"));
+            const auto with = BuildStockMaterial("StandardPBR", path | MaterialKeyword::Subsurface,
+                                                 "Surfaces/standard_pbr.glsl");
+            const auto without = BuildStockMaterial("StandardPBR", path, "Surfaces/standard_pbr.glsl");
+            for (const auto* result : {&with, &without})
+                for (const std::string& error : result->errors)
+                    ADD_FAILURE() << "Build error: " << error;
+            EXPECT_TRUE(with.success && without.success);
+            EXPECT_EQ(FragmentSpvNames(with, "GE_SampleShadowWhereLightEnters"), shadowed);
+            EXPECT_FALSE(FragmentSpvNames(without, "GE_SampleShadowWhereLightEnters"));
+        }
+    }
+    SetCompatShaderProfile(false);
+}
+
+#if defined(RENDERING_HAS_METAL)
+// Metal compiles the subsurface fragment of both sun paths with shadows.
+TEST(ForwardAdapterVariantCompile, SubsurfaceShadowWhereLightEntersCompilesOnMetal)
+{
+    MetalCompileScope metal;
+    if (metal.Device == nullptr)
+        GTEST_SKIP() << "No Metal device available";
+    for (const MaterialKeyword pass : {kWorldDrawBase, kWorldDrawBase | MaterialKeyword::ForwardPlus})
+    {
+        SCOPED_TRACE(static_cast<uint64_t>(pass));
+        const auto result = BuildStockMaterial(
+            "StandardPBR", pass | MaterialKeyword::Shadows | MaterialKeyword::Subsurface, "Surfaces/standard_pbr.glsl");
+        SKIP_WITHOUT_SHADERC(result);
+        ExpectBuildSucceeded(result);
+        ASSERT_NE(result.package, nullptr);
+        ExpectFragmentCompilesOnMetal(metal, result);
+    }
+}
+#endif
+
+// An area light passes light through a subsurface material in the clustered path, with and without shadows, in the
+// native and the compatibility profile. A material without the keyword compiles none of it.
+TEST(ForwardAdapterVariantCompile, AreaLightsPassLightThroughOnlyASubsurfaceMaterial)
+{
+    for (const bool compat : {false, true})
+    {
+        SetCompatShaderProfile(compat);
+        for (const MaterialKeyword path : {kWorldDrawBase | MaterialKeyword::ForwardPlus,
+                                           kWorldDrawBase | MaterialKeyword::ForwardPlus | MaterialKeyword::Shadows})
+        {
+            SCOPED_TRACE(std::to_string(static_cast<uint64_t>(path)) + (compat ? " compat" : " native"));
+            const auto with = BuildStockMaterial("StandardPBR", path | MaterialKeyword::Subsurface,
+                                                 "Surfaces/standard_pbr.glsl");
+            const auto without = BuildStockMaterial("StandardPBR", path, "Surfaces/standard_pbr.glsl");
+            for (const auto* result : {&with, &without})
+                for (const std::string& error : result->errors)
+                    ADD_FAILURE() << "Build error: " << error;
+            EXPECT_TRUE(with.success && without.success);
+            EXPECT_TRUE(FragmentSpvNames(with, "ge_lastAreaLightThrough"));
+            EXPECT_FALSE(FragmentSpvNames(without, "ge_lastAreaLightThrough"));
+        }
+    }
+    SetCompatShaderProfile(false);
 }
 
 namespace
@@ -626,15 +1147,45 @@ TEST(ForwardAdapterVariantCompile, TheCaptureProgramKeyFollowsItsSourcesAndNotTh
     std::filesystem::remove_all(root, ec);
 }
 
+// The material's folder and name hold a Greek and a Hebrew letter, which no single-byte code page holds together.
+// It composes on the engine's built-in surface, so its program has a key.
+TEST(ForwardAdapterVariantCompile, AMaterialInAFolderWithLettersOutsideTheCodePageHasAProgramKey)
+{
+    const std::filesystem::path root = MakeTempCacheRoot();
+    const std::filesystem::path materialPath =
+        root / GameEngine::PathFromUtf8("Proj-\xCE\xA9\xD7\x90") / GameEngine::PathFromUtf8("\xCE\xA9\xD7\x90.material");
+    std::filesystem::create_directories(materialPath.parent_path());
+
+    MaterialDocument doc{};
+    doc.materialName = "CodePageProbe";
+    doc.lightingModel = "StandardPBR";
+    MaterialBuildContext context{};
+    context.AdapterShaderDir = GameEngine::Rendering::Tests::GetAdapterShaderDir();
+    context.CacheRoot = root / "Cache";
+
+    std::string key;
+    std::vector<std::string> errors;
+    EXPECT_TRUE(ComputeMaterialProgramKey(doc, materialPath, context, kWorldDrawBase, VertexAttributeFlags::None, {},
+                                          key, errors))
+        << (errors.empty() ? std::string{} : errors.front());
+    EXPECT_FALSE(key.empty());
+
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+}
+
 namespace
 {
-// The Forward+ lit world package of the surface that `graph` compiles to. The library holds the pseudo nodes only,
-// so the graph wires engine inputs and properties into its sinks.
-MaterialBuildResult BuildLitGraphMaterial(GameEngine::ShaderGraph::SgGraphDocument graph)
+constexpr MaterialKeyword kLitWorld =
+    kWorldDrawBase | MaterialKeyword::ForwardPlus | MaterialKeyword::Shadows | MaterialKeyword::IBL;
+
+// The world package under `keywords` of the surface that `graph` compiles to against `library`. `nodeIncludes`
+// precedes the compiled body, where the graph material puts the includes of its node files.
+MaterialBuildResult BuildGraphMaterial(GameEngine::ShaderGraph::SgGraphDocument graph,
+                                       const GameEngine::ShaderGraph::SgNodeLibraryIndex& library,
+                                       const std::string& nodeIncludes, MaterialKeyword keywords)
 {
     using namespace GameEngine::ShaderGraph;
-    SgNodeLibraryIndex library;
-    RegisterPseudoNodes(library);
     const SgCompileResult compiled = SgGraphCompiler::Compile(graph, library);
     if (!compiled.Success)
     {
@@ -648,7 +1199,7 @@ MaterialBuildResult BuildLitGraphMaterial(GameEngine::ShaderGraph::SgGraphDocume
     fs::create_directories(materialDir);
     {
         std::ofstream out(materialDir / "graph_probe.glsl", std::ios::binary | std::ios::trunc);
-        out << SerializeGraphFileText(graph, compiled.Body);
+        out << SerializeGraphFileText(graph, nodeIncludes + compiled.Body);
     }
     MaterialDocument doc{};
     doc.materialName = graph.GraphName;
@@ -657,15 +1208,44 @@ MaterialBuildResult BuildLitGraphMaterial(GameEngine::ShaderGraph::SgGraphDocume
     MaterialBuildContext context{};
     context.AdapterShaderDir = GameEngine::Rendering::Tests::GetAdapterShaderDir();
     context.CacheRoot = root / "Cache";
-    constexpr MaterialKeyword kLitWorld = kWorldDrawBase | MaterialKeyword::ForwardPlus | MaterialKeyword::Shadows |
-                                          MaterialKeyword::IBL;
     auto result = BuildMaterialToShaderPackage(doc, materialDir / "graph_probe.material", graph.GraphName, context,
-                                               ShaderSourceKind::SpirV, kLitWorld);
+                                               ShaderSourceKind::SpirV, keywords);
     std::error_code ec;
     fs::remove_all(root, ec);
     return result;
 }
+
+// The Forward+ lit world package of the surface that `graph` compiles to. The library holds the pseudo nodes only,
+// so the graph wires engine inputs and properties into its sinks.
+MaterialBuildResult BuildLitGraphMaterial(GameEngine::ShaderGraph::SgGraphDocument graph)
+{
+    GameEngine::ShaderGraph::SgNodeLibraryIndex library;
+    GameEngine::ShaderGraph::RegisterPseudoNodes(library);
+    return BuildGraphMaterial(std::move(graph), library, {}, kLitWorld);
+}
 } // namespace
+
+// A Triplanar Texture node with an unconnected position reads the render origin of its pass. It compiles in the
+// Forward+ lit arm, which reads it from the view parameters, and in the depth-only arm, which reads the camera block.
+TEST(ForwardAdapterVariantCompile, ATriplanarTextureNodeCompilesInBothArms)
+{
+    using namespace GameEngine::ShaderGraph;
+    SgGraphDocument graph;
+    graph.GraphName = "TriplanarNodeProbe";
+    graph.Nodes.push_back({"tri", "TriplanarTexture", 0.f, 0.f, {}});
+    graph.Nodes.push_back({"out", "SurfaceOutput", 200.f, 0.f, {}});
+    graph.Edges.push_back({"tri", "rgb", "out", "BaseColor"});
+    const SgNodeLibraryIndex library =
+        SgNodeReflector::BuildIndex(GameEngine::Rendering::Tests::GetAdapterShaderDir() / "Graph" / "Nodes", {});
+    const std::string nodeIncludes = "#include \"Graph/Nodes/Sampling/Texture.glsl\"\n";
+    for (const MaterialKeyword keywords : {kLitWorld, kWorldDrawBase | MaterialKeyword::DepthOnlyFragment})
+    {
+        const MaterialBuildResult result = BuildGraphMaterial(graph, library, nodeIncludes, keywords);
+        SKIP_WITHOUT_SHADERC(result);
+        ExpectBuildSucceeded(result);
+        EXPECT_TRUE(FragmentSpvNames(result, "SG_TriplanarSampleAnchored"));
+    }
+}
 
 // A shader graph that reads CameraPosition and ViewVector compiles in the Forward+ lit arm, which declares no
 // camera block: the fragment stage reads both pins through the surface input. The vertex stage reads ViewVector.
@@ -807,6 +1387,32 @@ TEST(ForwardAdapterVariantCompile, FoggedVariantDeclaresTheFogsAndTheSkyBackdrop
         EXPECT_EQ(FragmentDeclares(both, "ge_volumetricFogIrradiance", 56), takesVolumetric);
         EXPECT_EQ(FragmentDeclares(both, "ge_volumetricClouds", 57), takesVolumetric);
     }
+}
+
+// Glass is drawn after the clouds are composited. Narrowed as a colour variant's key is (NarrowColorPassKeywords),
+// the keywords of a pass with the clouds leave the glass variant reading them (57) beside the volumetric fog (55),
+// and an opaque variant reading neither.
+TEST(ForwardAdapterVariantCompile, GlassOfAPassWithTheCloudsReadsTheClouds)
+{
+    using GameEngine::Rendering::NarrowColorPassKeywords;
+    constexpr MaterialKeyword kWorld = kWorldDrawBase | MaterialKeyword::ForwardPlus | MaterialKeyword::Shadows |
+                                       MaterialKeyword::IBL;
+    constexpr MaterialKeyword kVolumes = MaterialKeyword::HeightFog | MaterialKeyword::VolumetricFog |
+                                         MaterialKeyword::VolumetricClouds;
+    MaterialDocument surface{};
+    surface.lightingModel = "StandardPBR";
+    const auto glass = BuildDocument(surface, kWorld | MaterialKeyword::Transmission | MaterialKeyword::SceneColorGrab |
+                                                  NarrowColorPassKeywords(MaterialKeyword::Transmission, kVolumes));
+    SKIP_WITHOUT_SHADERC(glass);
+    ExpectBuildSucceeded(glass);
+    EXPECT_TRUE(FragmentDeclares(glass, "ge_volumetricFog", 55));
+    EXPECT_TRUE(FragmentDeclares(glass, "ge_volumetricClouds", 57)) << "glass beyond a cloud would be drawn over it";
+
+    const auto opaque = BuildDocument(surface, kWorld | NarrowColorPassKeywords(MaterialKeyword::None, kVolumes));
+    ExpectBuildSucceeded(opaque);
+    EXPECT_TRUE(FragmentDeclares(opaque, "HeightFogParams", 52)) << "positive control: the narrowed pass keeps its fog";
+    EXPECT_FALSE(FragmentDeclares(opaque, "ge_volumetricFog", 55));
+    EXPECT_FALSE(FragmentDeclares(opaque, "ge_volumetricClouds", 57));
 }
 
 // An IBL colour variant compiles the sky light by height only with a sky light keyword; without one it reads
@@ -1505,6 +2111,100 @@ void main()
     fs::remove_all(cache, ec);
 }
 
+// Runs the particle vertex stage's unlit colour factor on the GPU at exposures 0.5 and 2 for weights 0, 0.5
+// and 1: the tonemap input is light x exposure^weight, and the factor is exactly 1 (alpha 1) at weight 1 only.
+TEST(ParticleUnlitExposureReadback, ExposureWeightSetsHowFarAnUnlitParticleFollowsTheExposure)
+{
+    const std::string vertex = ReadStagedShader("Particles/particle_vertex.glsl");
+    const size_t factorBegin = vertex.find("v.particleColorScale = ");
+    ASSERT_NE(factorBegin, std::string::npos);
+    const size_t factorEnd = vertex.find(';', factorBegin);
+    ASSERT_NE(factorEnd, std::string::npos);
+    const std::string factorStatement = vertex.substr(factorBegin, factorEnd + 1 - factorBegin);
+    const std::string exposure = ReadStagedShader("Includes/view_exposure.glsl");
+    const size_t scaleBegin = exposure.find("float GE_EmissiveExposureScale(");
+    ASSERT_NE(scaleBegin, std::string::npos);
+    const size_t scaleEnd = exposure.find("\n}\n", scaleBegin);
+    ASSERT_NE(scaleEnd, std::string::npos);
+    const std::string scaleFunction = exposure.substr(scaleBegin, scaleEnd + 3 - scaleBegin);
+
+    DeviceDesc desc{};
+    desc.preferredAPI = GraphicsAPI::Vulkan;
+    desc.enableSwapchain = false;
+    desc.enableDynamicRendering = true;
+    desc.enableDebugLayer = true;
+    auto device = DeviceFactory::CreateDevice(desc);
+    if (!device || !device->Initialize(desc))
+        GTEST_SKIP() << "No Vulkan device available";
+    if (!device->GetValidationStats().Enabled)
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "Vulkan validation layer unavailable";
+    }
+    constexpr float kLight = 0.25f;
+    constexpr float kStripeWeights[4] = {0.0f, 0.5f, 1.0f, 1.0f};
+    const fs::path cache = MakeTempCacheRoot();
+    std::vector<uint8_t> exposed[2];
+    for (int view = 0; view < 2; ++view)
+    {
+        const float viewExposure = view == 0 ? 0.5f : 2.0f;
+        SCOPED_TRACE(viewExposure);
+        ShaderProgramCompileRequest request{};
+        request.debugName = "ParticleUnlitExposureProbe";
+        request.cacheRoot = cache;
+        request.baseDirectory = GameEngine::Rendering::Tests::GetAdapterShaderDir() / "Particles";
+        ShaderStageCompileSpec vertexStage{};
+        vertexStage.stage = "vs";
+        vertexStage.sourcePath = "particle-exposure-probe.vert";
+        vertexStage.inlineSource = R"(#version 450
+void main()
+{
+    const vec2 positions[3] = vec2[3](vec2(-1, -1), vec2(3, -1), vec2(-1, 3));
+    gl_Position = vec4(positions[gl_VertexIndex], 0.5, 1);
+}
+)";
+        ShaderStageCompileSpec fragment{};
+        fragment.stage = "fs";
+        fragment.sourcePath = "particle-exposure-probe.frag";
+        fragment.inlineSource =
+            "#version 450\nlayout(location=0) out vec4 color;\n"
+            "float GE_ViewExposureScale() { return " + std::to_string(viewExposure) + "; }\n" + scaleFunction +
+            "struct ProbeProps { float emissiveExposureWeight; };\n"
+            "struct ProbeVertex { float particleColorScale; };\nvoid main() {\n"
+            "const float weights[4] = float[4](" + std::to_string(kStripeWeights[0]) + ", " +
+            std::to_string(kStripeWeights[1]) + ", " + std::to_string(kStripeWeights[2]) + ", " +
+            std::to_string(kStripeWeights[3]) + ");\n"
+            "ProbeProps Props = ProbeProps(weights[uint(gl_FragCoord.x) / 16u]);\n"
+            "ProbeVertex v = ProbeVertex(0.0);\n" + factorStatement + "\n"
+            "color = vec4(vec3(" + std::to_string(kLight) + ") * v.particleColorScale * GE_ViewExposureScale(),\n"
+            "             v.particleColorScale == 1.0 ? 1.0 : 0.0);\n}\n";
+        request.stages = {vertexStage, fragment};
+        ShaderProgramCompileResult program{};
+        std::string error;
+        const bool compiled = ShaderCompileService::CompileProgramToCache(
+            request, ShaderSourceKind::SpirV, program, &error);
+        ASSERT_TRUE(compiled) << error;
+        exposed[view] = DrawAdapterProbe(*device, program, false);
+        ASSERT_EQ(exposed[view].size(), size_t(kProbeWidth) * kProbeHeight * 4);
+    }
+    for (uint32_t stripe = 0; stripe < 4; ++stripe)
+    {
+        SCOPED_TRACE(stripe);
+        const float weight = kStripeWeights[stripe];
+        const size_t at = (size_t(kProbeHeight / 2) * kProbeWidth + stripe * 16 + 8) * 4;
+        // The tonemap's input: light x exposure^weight, in 8-bit levels.
+        EXPECT_NEAR(exposed[0][at], 255.0f * kLight * std::pow(0.5f, weight), 1.0f);
+        EXPECT_NEAR(exposed[1][at], 255.0f * kLight * std::pow(2.0f, weight), 1.0f);
+        const uint8_t exactlyOne = weight == 1.0f ? 255 : 0;
+        EXPECT_EQ(exposed[0][at + 3], exactlyOne) << "the factor is exactly 1 at weight 1 only";
+        EXPECT_EQ(exposed[1][at + 3], exactlyOne) << "the factor is exactly 1 at weight 1 only";
+    }
+    EXPECT_EQ(device->GetValidationStats().ErrorCount, 0u);
+    device->Shutdown();
+    std::error_code ec;
+    fs::remove_all(cache, ec);
+}
+
 // A surface's light visibility (SurfaceOutput.lightVisibility) scales everything the lit model sends
 // back and leaves the emission: the whole direct sum, after the last light is added, and the ambient
 // light and the reflection weight through ambientMultiplier. The lit block calls the whole BRDF and
@@ -1735,6 +2435,159 @@ void main()
     fs::remove_all(cache, ec);
 }
 
+namespace
+{
+
+void BuildGeometricNormalProbe(std::string& outProbe, std::string& outAdapterNormalize)
+{
+    const std::string surfaceIo = ReadStagedShader("Includes/surface_io.glsl");
+    const std::string adapter = ReadStagedShader("Adapters/adapter_forward.glsl");
+    ASSERT_FALSE(surfaceIo.empty());
+    ASSERT_FALSE(adapter.empty());
+
+    const size_t callBegin = adapter.find("    // Call user surface shader.");
+    ASSERT_NE(callBegin, std::string::npos);
+    const std::string callLine = "SurfaceOutput so = EvaluateSurface(si);";
+    const size_t callEnd = adapter.find(callLine, callBegin);
+    ASSERT_NE(callEnd, std::string::npos);
+    const std::string adapterCall = adapter.substr(callBegin, callEnd + callLine.size() - callBegin);
+
+    const size_t shadingBegin = adapter.find("#else // the shading path");
+    ASSERT_NE(shadingBegin, std::string::npos);
+    const size_t flipBegin = adapter.find("    so.normalWS = normalize(so.normalWS);", shadingBegin);
+    ASSERT_NE(flipBegin, std::string::npos);
+    const size_t flipEnd = adapter.find("#endif", flipBegin);
+    ASSERT_NE(flipEnd, std::string::npos);
+    outAdapterNormalize = adapter.substr(flipBegin, flipEnd + 6u - flipBegin);
+
+    outProbe = "#version 450\n" + surfaceIo + R"(
+SurfaceOutput EvaluateSurface(SurfaceInput sIn)
+{
+    SurfaceOutput o = DefaultSurfaceOutput();
+    if (sIn.custom0.x > 0.5)
+        o.normalWS = normalize(vec3(0.0, 0.0, 1.0));
+    else
+        o.normalWS = normalize(sIn.normalWS);
+    return o;
+}
+layout(location = 0) out vec4 color;
+void main()
+{
+    SurfaceInput si = DefaultSurfaceInput();
+    uint stripe = uint(gl_FragCoord.x) / 32u;
+    si.normalWS = vec3(0.0, 1.0, 0.0);
+    si.custom0.x = stripe == 0u ? 1.0 : 0.0;
+)" + adapterCall + "\n" + outAdapterNormalize + R"(
+    float shadingMatches = stripe == 0u
+        ? (dot(so.normalWS, vec3(0.0, 0.0, 1.0)) > 0.99 ? 1.0 : 0.0)
+        : (dot(so.normalWS, so.geometricNormalWS) > 0.99 ? 1.0 : 0.0);
+    color = vec4(so.geometricNormalWS * 0.5 + 0.5, shadingMatches);
+}
+)";
+}
+
+bool CompileGeometricNormalProbe(
+    const fs::path& cache,
+    const std::string& probe,
+    ShaderProgramCompileResult& outProgram,
+    std::string& outError)
+{
+    ShaderProgramCompileRequest request{};
+    request.debugName = "ForwardAdapterGeometricNormalProbe";
+    request.cacheRoot = cache;
+    request.baseDirectory = GameEngine::Rendering::Tests::GetAdapterShaderDir() / "Adapters";
+    ShaderStageCompileSpec vertex{};
+    vertex.stage = "vs";
+    vertex.sourcePath = "geometric-normal-probe.vert";
+    vertex.inlineSource = R"(#version 450
+void main()
+{
+    const vec2 positions[3] = vec2[3](vec2(-1, -1), vec2(3, -1), vec2(-1, 3));
+    gl_Position = vec4(positions[gl_VertexIndex], 0.5, 1);
+}
+)";
+    ShaderStageCompileSpec fragment{};
+    fragment.stage = "fs";
+    fragment.sourcePath = "geometric-normal-probe.frag";
+    fragment.inlineSource = probe;
+    request.stages = {vertex, fragment};
+    return ShaderCompileService::CompileProgramToCache(request, ShaderSourceKind::SpirV, outProgram, &outError);
+}
+
+} // namespace
+
+// Composed forward-adapter probe compiles to SPIR-V and includes the geometric normal zero-length guard and back-face flip.
+TEST(ForwardAdapterVariantCompile, GeometricNormalProbeCompilesAndPreservesBackFaceFlip)
+{
+    std::string probe;
+    std::string adapterNormalize;
+    ASSERT_NO_FATAL_FAILURE(BuildGeometricNormalProbe(probe, adapterNormalize));
+    EXPECT_NE(adapterNormalize.find("dot(so.geometricNormalWS, so.geometricNormalWS) > 1e-12"), std::string::npos);
+    EXPECT_NE(adapterNormalize.find("so.geometricNormalWS = -so.geometricNormalWS;"), std::string::npos);
+
+    const fs::path cache = MakeTempCacheRoot();
+    ShaderProgramCompileResult program{};
+    std::string error;
+    const bool compiled = CompileGeometricNormalProbe(cache, probe, program, error);
+    std::error_code removeError;
+    fs::remove_all(cache, removeError);
+    ASSERT_TRUE(compiled) << error;
+}
+
+// A normal-mapped surface perturbs so.normalWS while leaving so.geometricNormalWS equal to the interpolated normal.
+// Back-face normalization flips both normals together when GE_TWO_SIDED_KEEP_NORMAL is absent.
+TEST(ForwardAdapterNormalReadback, NormalMappedSurfacePreservesGeometricNormalForShadowBias)
+{
+    std::string probe;
+    std::string adapterNormalize;
+    ASSERT_NO_FATAL_FAILURE(BuildGeometricNormalProbe(probe, adapterNormalize));
+
+    DeviceDesc desc{};
+    desc.preferredAPI = GraphicsAPI::Vulkan;
+    desc.enableSwapchain = false;
+    desc.enableDynamicRendering = true;
+    desc.enableDebugLayer = true;
+    auto device = DeviceFactory::CreateDevice(desc);
+    if (!device || !device->Initialize(desc))
+        GTEST_SKIP() << "No Vulkan device available";
+    if (!device->GetValidationStats().Enabled)
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "Vulkan validation layer unavailable";
+    }
+
+    const fs::path cache = MakeTempCacheRoot();
+    ShaderProgramCompileResult program{};
+    std::string error;
+    const bool compiled = CompileGeometricNormalProbe(cache, probe, program, error);
+    if (!compiled)
+    {
+        device->Shutdown();
+        std::error_code removeError;
+        fs::remove_all(cache, removeError);
+        FAIL() << error;
+    }
+
+    const std::vector<uint8_t> pixels = DrawAdapterProbe(*device, program, false);
+    ASSERT_EQ(pixels.size(), static_cast<size_t>(kProbeWidth) * static_cast<size_t>(kProbeHeight) * 4u);
+    constexpr int kTolerance = 2;
+    for (uint32_t stripe = 0u; stripe < 2u; ++stripe)
+    {
+        const size_t offset =
+            (static_cast<size_t>(kProbeHeight / 2) * static_cast<size_t>(kProbeWidth) +
+             static_cast<size_t>(stripe) * 32u + 16u) *
+            4u;
+        EXPECT_NEAR(pixels[offset + 0u], 128, kTolerance) << "stripe " << stripe;
+        EXPECT_NEAR(pixels[offset + 1u], 255, kTolerance) << "stripe " << stripe;
+        EXPECT_NEAR(pixels[offset + 2u], 128, kTolerance) << "stripe " << stripe;
+        EXPECT_EQ(pixels[offset + 3u], 255) << "stripe " << stripe;
+    }
+    EXPECT_EQ(device->GetValidationStats().ErrorCount, 0u);
+    device->Shutdown();
+    std::error_code removeError;
+    fs::remove_all(cache, removeError);
+}
+
 // The far form's surface (Surfaces/impostor.glsl, its own vertex modifier) compiles in the variants that the far form
 // draws: the base program of its material, the bake's capture, the camera view's lit colour pass that writes its depth,
 // and the directional cascade head. Its camera reads are the camera block's fields.
@@ -1765,4 +2618,114 @@ TEST(ForwardAdapterVariantCompile, TheImpostorSurfaceCompilesInEachVariantTheFar
         SKIP_WITHOUT_SHADERC(result);
         ExpectBuildSucceeded(result);
     }
+}
+
+// The far form's light through takes the front's shadow, as a near leaf's diffuse transmission does: its lit colour
+// pass with Subsurface reads no shadow where light enters. A near surface with the same keywords reads it.
+TEST(ForwardAdapterVariantCompile, TheFarFormsLightThroughTakesTheFrontsShadow)
+{
+    MaterialDocument doc{};
+    doc.lightingModel = "StandardPBR";
+    doc.surfaceShader = "Surfaces/impostor.glsl";
+    doc.vertexModifier = "Surfaces/impostor.glsl";
+    doc.alphaMode = MaterialAlphaMode::Mask;
+    for (const MaterialKeyword pass : {kWorldDrawBase, kWorldDrawBase | MaterialKeyword::ForwardPlus})
+    {
+        SCOPED_TRACE(static_cast<uint64_t>(pass));
+        const MaterialKeyword keywords = pass | MaterialKeyword::Shadows | MaterialKeyword::Subsurface;
+        const MaterialBuildResult far = BuildDocument(
+            doc, keywords | MaterialKeyword::ParallaxDepthOffset | MaterialKeyword::SurfaceShadesAlongRay);
+        const MaterialBuildResult near = BuildStockMaterial("StandardPBR", keywords, "Surfaces/standard_pbr.glsl");
+        SKIP_WITHOUT_SHADERC(far);
+        ExpectBuildSucceeded(far);
+        ExpectBuildSucceeded(near);
+        EXPECT_FALSE(FragmentSpvNames(far, "GE_SampleShadowWhereLightEnters"));
+        EXPECT_TRUE(FragmentSpvNames(near, "GE_SampleShadowWhereLightEnters"));
+    }
+}
+
+// A surface shader can opt into GE_SURFACE_DISCARD to defer its fragment discard until after
+// EvaluateSurface, specular AA, lighting and IBL, while opaque materials that do not define it
+// emit no kill instruction and keep early-Z.
+TEST(ForwardAdapterVariantCompile, DeferredSurfaceDiscardRunsOnlyWhenOptedIn)
+{
+    const fs::path cache = MakeTempCacheRoot();
+    std::error_code createError;
+    fs::create_directories(cache, createError);
+    ASSERT_FALSE(createError) << createError.message();
+    const fs::path surfacePath = cache / "deferred_discard_surface.glsl";
+    {
+        std::ofstream output(surfacePath, std::ios::binary);
+        output << "bool testSurfaceClipped = false;\n"
+               << "#define GE_SURFACE_DISCARD testSurfaceClipped\n"
+               << "SurfaceOutput EvaluateSurface(SurfaceInput sIn)\n"
+               << "{\n"
+               << "    testSurfaceClipped = sIn.uv0.x > 0.5;\n"
+               << "    SurfaceOutput o = DefaultSurfaceOutput();\n"
+               << "    o.baseColor = vec3(dFdxFine(sIn.uv0.x), dFdyFine(sIn.uv0.y), 0.5);\n"
+               << "    o.normalWS = normalize(sIn.normalWS);\n"
+               << "    return o;\n"
+               << "}\n";
+        ASSERT_TRUE(output.good());
+    }
+
+    MaterialDocument doc{};
+    doc.materialName = "DeferredDiscardProbe";
+    doc.lightingModel = "StandardPBR";
+    doc.surfaceShader = surfacePath.filename().string();
+    doc.alphaMode = MaterialAlphaMode::Opaque;
+
+    MaterialBuildContext context{};
+    context.AdapterShaderDir = GameEngine::Rendering::Tests::GetAdapterShaderDir();
+    context.CacheRoot = cache / "Shaders";
+
+    const MaterialKeyword colorKeywords = MaterialKeyword::Instanced | MaterialKeyword::ForwardPlus |
+                                          MaterialKeyword::Shadows | MaterialKeyword::IBL |
+                                          MaterialKeyword::HeightFog | MaterialKeyword::SSSRNormalRoughness;
+    const MaterialBuildResult optedIn = BuildMaterialToShaderPackage(
+        doc, cache / "deferred_discard.material", "deferred_discard", context, ShaderSourceKind::SpirV,
+        colorKeywords, VertexAttributeFlags::StandardMesh);
+    SKIP_WITHOUT_SHADERC(optedIn);
+    ExpectBuildSucceeded(optedIn);
+    EXPECT_TRUE(FragmentDepth(optedIn).Discards) << "GE_SURFACE_DISCARD must emit a discard in the shading path";
+
+    const MaterialBuildResult depthOnly = BuildMaterialToShaderPackage(
+        doc, cache / "deferred_discard.material", "deferred_discard_depth", context, ShaderSourceKind::SpirV,
+        MaterialKeyword::Instanced | MaterialKeyword::DepthOnlyFragment | MaterialKeyword::LodCrossfade,
+        VertexAttributeFlags::StandardMesh);
+    ExpectBuildSucceeded(depthOnly);
+    EXPECT_TRUE(FragmentDepth(depthOnly).Discards) << "GE_SURFACE_DISCARD must discard in depth-only passes";
+    EXPECT_TRUE(FragmentSpvNames(depthOnly, "EvaluateSurface("))
+        << "GE_SURFACE_DISCARD must keep EvaluateSurface on the crossfade depth-only path";
+
+    // GE_MOTION_VECTORS requires a vertex modifier (rigid meshes use the per-instance mover pass).
+    const fs::path modifierPath = cache / "deferred_discard_modifier.glsl";
+    {
+        std::ofstream modifierOutput(modifierPath, std::ios::binary);
+        modifierOutput << "vec3 ModifyVertex(vec3 position, InstanceData inst) { return position; }\n";
+        ASSERT_TRUE(modifierOutput.good());
+    }
+    MaterialDocument motionDoc = doc;
+    motionDoc.vertexModifier = modifierPath.filename().string();
+    const MaterialBuildResult motion = BuildMaterialToShaderPackage(
+        motionDoc, cache / "deferred_discard.material", "deferred_discard_motion", context, ShaderSourceKind::SpirV,
+        MaterialKeyword::Instanced | MaterialKeyword::MotionVectors, VertexAttributeFlags::StandardMesh);
+    ExpectBuildSucceeded(motion);
+    EXPECT_TRUE(FragmentDepth(motion).Discards) << "GE_SURFACE_DISCARD must discard in motion-vector passes";
+    EXPECT_TRUE(FragmentSpvNames(motion, "EvaluateSurface("))
+        << "GE_SURFACE_DISCARD must keep EvaluateSurface on the motion-vector path";
+
+    const MaterialBuildResult capture = BuildMaterialToShaderPackage(
+        doc, cache / "deferred_discard.material", "deferred_discard_capture", context, ShaderSourceKind::SpirV,
+        colorKeywords | MaterialKeyword::SurfaceCapture, VertexAttributeFlags::StandardMesh);
+    ExpectBuildSucceeded(capture);
+    EXPECT_TRUE(FragmentDepth(capture).Discards) << "GE_SURFACE_DISCARD must discard in surface-capture passes";
+
+    const MaterialBuildResult stockOpaque = BuildStockMaterial("StandardPBR", colorKeywords);
+    ExpectBuildSucceeded(stockOpaque);
+    EXPECT_FALSE(FragmentDepth(stockOpaque).Discards)
+        << "opaque materials without GE_SURFACE_DISCARD must emit no discard so early-Z stays active";
+
+    std::error_code removeError;
+    fs::remove_all(cache, removeError);
 }

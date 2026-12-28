@@ -14,7 +14,9 @@ GitCommandExecutor::Result GitCommandExecutor::Execute(
     const std::filesystem::path& gitExecutable,
     const std::filesystem::path& workingDir,
     const std::vector<std::string>& args,
-    bool captureOutput)
+    bool captureOutput,
+    std::optional<std::chrono::milliseconds> timeout,
+    const std::atomic<bool>* cancelFlag)
 {
     if (gitExecutable.empty() || !std::filesystem::exists(gitExecutable))
     {
@@ -25,7 +27,12 @@ GitCommandExecutor::Result GitCommandExecutor::Execute(
         return result;
     }
 
-    return VCSCommandExecutor::Execute(gitExecutable, workingDir, args, captureOutput);
+    // Disable interactive credential prompts so git never blocks on a null stdin.
+    const VCSCommandExecutor::Environment environment = {
+        {"GIT_TERMINAL_PROMPT", "0"},
+        {"GCM_INTERACTIVE", "never"},
+    };
+    return VCSCommandExecutor::Execute(gitExecutable, workingDir, args, captureOutput, environment, timeout, cancelFlag);
 }
 
 std::filesystem::path GitCommandExecutor::FindGitExecutable()

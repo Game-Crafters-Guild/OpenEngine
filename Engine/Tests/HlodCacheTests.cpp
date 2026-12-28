@@ -7,6 +7,7 @@
 #include "Platform/Process.h"
 #include "PublishTemporaryNameCapture.h"
 #include "Scene/SceneValue.h"
+#include "TestTempDir.h"
 
 #include <bit>
 #include <chrono>
@@ -112,7 +113,7 @@ protected:
     }
     void TearDown() override {
         std::error_code ec;
-        fs::remove_all(m_Dir, ec);
+        fs::remove_all(FileSystem::ExtendedLengthPath(m_Dir), ec);
     }
     fs::path File() const { return m_Dir / "scene.gehlod"; }
     fs::path m_Dir;
@@ -175,6 +176,19 @@ TEST_F(HlodCacheTest, RoundTripEqualsInMemory) {
         for (size_t s = 0; s < a.Submeshes.size(); ++s)
             EXPECT_TRUE(SubmeshEqual(a.Submeshes[s], b.Submeshes[s]));
     }
+}
+
+// A cache in a folder whose path passes the 260 characters of a plain Windows path is written and reads back.
+TEST_F(HlodCacheTest, ACacheUnderALongPathIsWrittenAndReadsBack) {
+    const HlodBakedScene scene = MakeScene();
+    const fs::path file = m_Dir / TestUtils::LongRelativeFolder(300) / "scene.gehlod";
+    ASSERT_TRUE(WriteHlodCache(file, scene));
+
+    HlodBakedScene loaded;
+    ASSERT_EQ(ReadHlodCache(file, nullptr, loaded), HlodCacheStatus::Hit);
+    ASSERT_EQ(loaded.Clusters.size(), scene.Clusters.size());
+    ASSERT_EQ(loaded.Clusters[0].Submeshes.size(), scene.Clusters[0].Submeshes.size());
+    EXPECT_TRUE(SubmeshEqual(loaded.Clusters[0].Submeshes[0], scene.Clusters[0].Submeshes[0]));
 }
 
 TEST_F(HlodCacheTest, ConfigHashMismatchRejected) {
@@ -514,6 +528,22 @@ TEST(HlodConfigHash, FoldsBakerVersion) {
               current);
 }
 
+// A bake from baker version 2 has no own level of a mesh with UV1 and took no UV1 from an own level: a reader of
+// the current version rejects it, so the far mesh is baked again.
+TEST_F(HlodCacheTest, ABakeFromBakerVersionTwoIsRejected) {
+    GridConfig config;
+    config.CellSize = 64.0f;
+    HlodBakedScene scene = MakeScene();
+    scene.Key.ConfigHash = ComputeHlodConfigHash(config, kFbxImportGeometryVersion, kLodGeneratorVersion, 2u);
+    ASSERT_TRUE(WriteHlodCache(File(), scene));
+
+    const uint64 current = ComputeHlodConfigHash(config);
+    HlodBakedScene loaded;
+    EXPECT_EQ(ReadHlodCache(File(), &current, loaded), HlodCacheStatus::KeyMismatch)
+        << "a bake from baker version 2 was taken";
+    EXPECT_TRUE(loaded.Clusters.empty());
+}
+
 // A failed publish onto a directory reports the temporary sibling name, pinning
 // MakeTemporarySiblingPath and the sweep shape. On Windows, rename onto a
 // directory retries access errors in PublishFile (~1.6 s for two calls).
@@ -535,7 +565,7 @@ TEST_F(HlodCacheTest, StagedTemporaryMatchesOrphanedTemporarySweepShape) {
     EXPECT_NE(stagedNames[0], stagedNames[1]);
 
     const std::string expectedPrefix =
-        "blocked.gehlod." + std::to_string(Platform::GetCurrentProcessId()) + "-";
+        "blocked.gehlod.ge-" + std::to_string(Platform::GetCurrentProcessId()) + "-";
     for (const std::string& stagedName : stagedNames) {
         EXPECT_FALSE(fs::exists(m_Dir / stagedName)) << "failed publish left temporary behind: " << stagedName;
         ASSERT_TRUE(FileSystem::IsTemporarySiblingName(stagedName)) << "staged=" << stagedName;
@@ -546,7 +576,7 @@ TEST_F(HlodCacheTest, StagedTemporaryMatchesOrphanedTemporarySweepShape) {
     // Recreate a live-process temporary and a dead-process temporary using the
     // exact name shape emitted by WriteHlodCache; the sweep removes only the orphan.
     const std::string liveName = stagedNames[0];
-    const std::string deadName = "blocked.gehlod.2147483600-" + liveName.substr(expectedPrefix.size());
+    const std::string deadName = "blocked.gehlod.ge-2147483600-" + liveName.substr(expectedPrefix.size());
     const fs::path liveFile = m_Dir / liveName;
     const fs::path deadFile = m_Dir / deadName;
     { std::ofstream(liveFile, std::ios::binary) << "live"; }

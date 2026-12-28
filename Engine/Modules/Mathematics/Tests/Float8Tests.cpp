@@ -1,5 +1,6 @@
 #include "Mathematics/Float8.h"
 #include "Mathematics/Interpolation.h"
+#include "Mathematics/MulAdd.h"
 #include "Mathematics/ScalarFloat8.h"
 #if defined(__AVX2__)
 #include "Mathematics/Avx2Float8.h"
@@ -103,11 +104,16 @@ std::uint32_t LanesThatDifferFromScalar()
             a[lane] = values[first + lane];
             b[lane] = values[(first + lane * 3u + 1u) % values.size()];
         }
+        // In every second lane the addend cancels the rounded product, so only a fused lane keeps the rounding error.
+        Lanes c{};
+        for (std::size_t lane = 0; lane < kLanes; ++lane)
+            c[lane] = lane % 2u == 0u ? -(a[lane] * b[lane]) : values[(first + lane * 5u + 2u) % values.size()];
         const Lanes8 la = Lanes8::Load(a);
         const Lanes8 lb = Lanes8::Load(b);
         const Lanes sum = Stored(la + lb), difference = Stored(la - lb), product = Stored(la * lb),
                     quotient = Stored(la / lb), flipped = Stored(Lanes8::FlipSignWhereLowBitSet(la, lb)),
-                    loaded = Stored(la), broadcast = Stored(Lanes8::Broadcast(a[0]));
+                    loaded = Stored(la), broadcast = Stored(Lanes8::Broadcast(a[0])),
+                    fused = Stored(Lanes8::MulAdd(la, lb, Lanes8::Load(c))), floored = Stored(Lanes8::Floor(la));
         // Each comparison is seen through Select: lane i is a[i] where it holds, else b[i].
         const Lanes less = Stored(Lanes8::Select(la < lb, la, lb)),
                     lessOrEqual = Stored(Lanes8::Select(la <= lb, la, lb)),
@@ -128,6 +134,8 @@ std::uint32_t LanesThatDifferFromScalar()
             mismatches += SameBits(flipped[lane], FlipSignWhereLowBitSet(a[lane], b[lane])) ? 0u : 1u;
             mismatches += SameBits(loaded[lane], a[lane]) ? 0u : 1u;
             mismatches += SameBits(broadcast[lane], a[0]) ? 0u : 1u;
+            mismatches += SameBits(fused[lane], GameEngine::Math::MulAdd(a[lane], b[lane], c[lane])) ? 0u : 1u;
+            mismatches += SameBits(floored[lane], std::floor(a[lane])) ? 0u : 1u;
             mismatches += SameBits(less[lane], SelectBits(a[lane] < b[lane], a[lane], b[lane])) ? 0u : 1u;
             mismatches += SameBits(lessOrEqual[lane], SelectBits(a[lane] <= b[lane], a[lane], b[lane])) ? 0u : 1u;
             mismatches += SameBits(greater[lane], SelectBits(a[lane] > b[lane], a[lane], b[lane])) ? 0u : 1u;

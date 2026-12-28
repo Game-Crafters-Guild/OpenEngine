@@ -4,11 +4,13 @@
 // for tests of what waits on the editor's module builds (the packaged export).
 //
 // The build is real: RequestRebuild + Tick dispatch it to a worker. Its generated-project
-// directory sits under a regular file, so the worker fails fast without a compiler. The
+// directory sits under a regular file, so the worker fails fast without a compiler, and the
+// toolchain search is a stand-in that ends at once. The
 // build stays in flight until a Tick on the constructing thread applies its completion
 // task; `onCompletion` runs inside that task, where a successful build writes its record.
 // The completion is counted only after `onCompletion` returns.
 
+#include "FakeToolchainSearch.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "NativeScripting/BuildCacheRecord.h"
 #include "NativeScripting/EngineBuildIdentity.h"
@@ -96,6 +98,7 @@ public:
     }
 
 private:
+    FakeToolchainSearch m_Search;
     JobSystem::WorkStealingThreadPool m_Pool;
     NativeScriptManager m_Manager;
     std::function<void()> m_OnCompletion;

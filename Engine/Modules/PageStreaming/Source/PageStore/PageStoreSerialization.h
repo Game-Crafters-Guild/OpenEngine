@@ -9,9 +9,9 @@
 #include <string_view>
 #include <vector>
 
-namespace GameEngine
+namespace GameEngine::FileSystem
 {
-class SharedFileReader;
+class ContentFileReader;
 }
 
 namespace GameEngine::PageStreaming
@@ -58,8 +58,8 @@ std::vector<uint8> SerializePageStoreHead(const PageStoreLayout& layout);
 /// pages end at the store's last byte. A store whose format and filter are not `kind`'s, or of
 /// another format version, is refused with the way to cook it again. Returns an empty string and
 /// fills `out`, else the reason.
-std::string ReadPageStoreHead(SharedFileReader& file, PageFieldKind kind, uint64 baseOffset, uint64 availableBytes,
-                              PageStoreLayout& out);
+std::string ReadPageStoreHead(FileSystem::ContentFileReader& file, PageFieldKind kind, uint64 baseOffset,
+                              uint64 availableBytes, PageStoreLayout& out);
 
 /// The layout of a store with `header` whose present pages are `present` (any order): for a sparse
 /// store too large for a dense presence table, such as an authored planet layer. None when an

@@ -298,10 +298,7 @@ PavingSeams::NearestSeam PavingSeams::NearestSeamOf(uint32 road, const Vector2& 
 
 std::vector<float32> PavingSeams::NearestSeamMeters(const LidPieces& pieces, uint32 road) const
 {
-    std::vector<float32> meters(pieces.Points.size());
-    for (size_t p = 0; p < pieces.Points.size(); ++p)
-        meters[p] = NearestSeamOf(road, Vector2(pieces.Points[p].x, pieces.Points[p].z)).Meters;
-    return meters;
+    return ValuesOfMapping(pieces, road, [this, road](const Vector2& xz) { return NearestSeamOf(road, xz).Meters; });
 }
 
 std::vector<float32> PavingSeams::CapMeters(uint32 road) const
@@ -430,14 +427,12 @@ bool PavingSeams::HasPartner(uint32 road, uint32 partner) const
 
 void PavingSeams::ClipOnSeams(LidPieces& pieces, uint32 road) const
 {
-    std::vector<float32> margin(pieces.Points.size());
     for (uint32 partner = 0; partner <= OwnField(); ++partner)
     {
         if (!HasPartner(road, partner))
             continue;
-        margin.resize(pieces.Points.size());
-        for (size_t p = 0; p < pieces.Points.size(); ++p)
-            margin[p] = -SeamMeters(partner, Vector2(pieces.Points[p].x, pieces.Points[p].z)) - kClipSlackMeters;
+        std::vector<float32> margin = ValuesOfMapping(
+            pieces, road, [this, partner](const Vector2& xz) { return -SeamMeters(partner, xz) - kClipSlackMeters; });
         CutAlongZero(pieces, margin, road, MappingOfField(partner));
     }
 }
@@ -446,13 +441,8 @@ void PavingSeams::SolveProjections(const LidPieces& pieces, uint32 road)
 {
     // The road's lid points on a seam, read once for every partner.
     std::vector<std::pair<Vector2, uint32>> onSeam;
-    std::vector<bool> visited(pieces.Points.size(), false);
-    for (size_t i = 0; i < pieces.Triangles.size(); ++i)
+    for (const uint32 point : PointsOfMapping(pieces, road))
     {
-        const uint32 point = pieces.Triangles[i];
-        if (pieces.TriangleMapping[i / 3u] != road || visited[point])
-            continue;
-        visited[point] = true;
         const Vector2 xz(pieces.Points[point].x, pieces.Points[point].z);
         const NearestSeam nearest = NearestSeamOf(road, xz);
         if (std::abs(nearest.Meters) <= kOnSeamMeters)
@@ -538,12 +528,12 @@ void PavingSeams::CutBand(LidPieces& pieces, uint32 road) const
 
 void PavingSeams::CutCourse(LidPieces& pieces, uint32 road) const
 {
-    std::vector<float32> margin(pieces.Points.size());
-    for (size_t p = 0; p < pieces.Points.size(); ++p)
-    {
-        const NearestSeam nearest = NearestSeamOf(road, Vector2(pieces.Points[p].x, pieces.Points[p].z));
-        margin[p] = CourseMeters(road, nearest.Partner) - nearest.Meters;
-    }
+    std::vector<float32> margin = ValuesOfMapping(pieces, road,
+                                                  [this, road](const Vector2& xz)
+                                                  {
+                                                      const NearestSeam nearest = NearestSeamOf(road, xz);
+                                                      return CourseMeters(road, nearest.Partner) - nearest.Meters;
+                                                  });
     CutAlongZero(pieces, margin, road, CourseMapping(road));
 }
 

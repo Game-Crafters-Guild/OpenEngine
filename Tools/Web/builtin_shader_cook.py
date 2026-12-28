@@ -35,6 +35,7 @@ import re
 import shutil
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 kRepoRoot = Path(__file__).resolve().parents[2]
@@ -42,9 +43,9 @@ sys.path.insert(0, str(kRepoRoot / "Tools" / "ShaderCook"))
 import shadercook  # noqa: E402
 
 # Package -> {pkg stage key: GLSL source}. Mirrors the _ge_add_shaderpkg_*
-# calls in Engine/Modules/Rendering/CMakeLists.txt for the packages a web
-# Player's frame requests. A package outside this set has no WGSL, and the
-# runtime names it as missing rather than drawing without it.
+# calls in Engine/Modules/Rendering/CMakeLists.txt. Every web target (the npm
+# library, a web export and the web editor) ships this one set, because each runs
+# the whole engine: a recipe that is not here has its reason in kPackagesNotForWeb.
 kPackages: dict[str, dict[str, str | tuple[str, list[str]]]] = {
     "encode_srgb": {"vs": "fullscreen_noinput.vert", "fs": "encode_srgb.frag"},
     "tonemap": {"vs": "fullscreen_noinput.vert", "fs": "tonemap.frag"},
@@ -62,6 +63,10 @@ kPackages: dict[str, dict[str, str | tuple[str, list[str]]]] = {
     "cluster_depth_minmax_t8": {"cs": ("cluster_depth_minmax.comp", ["GE_DEPTH_MINMAX_THREADS=8"])},
     "sky_render": {"vs": "fullscreen_noinput.vert", "fs": "sky_render.frag"},
     "sky_stars_billboard": {"vs": "sky_stars_billboard.vert", "fs": "sky_stars_billboard.frag"},
+    # The sky and its stars with the height fog's sky fill, for a view whose height fog is active.
+    "sky_render_fog": {"vs": "fullscreen_noinput.vert", "fs": ("sky_render.frag", ["GE_SKY_HEIGHT_FOG"])},
+    "sky_stars_billboard_fog": {"vs": ("sky_stars_billboard.vert", ["GE_SKY_HEIGHT_FOG"]),
+                                "fs": "sky_stars_billboard.frag"},
     "sky_transmittance_lut": {"cs": "sky_transmittance_lut.comp"},
     "sky_multiscatter_lut": {"cs": "sky_multiscatter_lut.comp"},
     "sky_view_lut": {"cs": "sky_view_lut.comp"},
@@ -134,25 +139,14 @@ kPackages: dict[str, dict[str, str | tuple[str, list[str]]]] = {
     "fxaa": {"cs": "fxaa.comp"},
     "fxaa_quality": {"cs": "fxaa_quality.comp"},
     "fxaa_resolve": {"cs": "fxaa_resolve.comp"},
-}
-
-# Built-in packages only the Editor's own render path binds, on top of
-# kPackages. Determined from what the wasm Editor asks for at runtime (the
-# "failed to load shaderpkg" lines in its first frame), not from filenames.
-kEditorPackages: dict[str, dict[str, str | tuple[str, list[str]]]] = {
-    # The frustum-culling half of the GPU-culling set. hzb_culling and
-    # runtime_visibility_aggregate are NOT here: tint rejects them (the
-    # GPU-driven path's constructs), and the compat profile never dispatches
-    # them anyway — their absence costs a startup warning, not a pass.
+    # The compat profile uses frustum culling. Tint rejects hzb_culling.
     "frustum_culling": {"cs": "frustum_culling.comp"},
-    "visibility_union": {"cs": "visibility_union.comp"},
-    # Requested at runtime by pipeline NODES rather than declared in the graph
-    # JSON (AutoExposure, TAA, SSSR, GTAO, HZB build, lens flare), so the graph
+    # Loaded by pipeline nodes and render features, not named in a graph: the graph
     # compiles without them and the frame then reports them missing.
     "auto_exposure_histogram": {"cs": "auto_exposure_histogram.comp"},
     "auto_exposure_resolve": {"cs": "auto_exposure_resolve.comp"},
-    # Declared in the graph JSON (ForwardPlus and Web: the PreExposureSnapshot pass) but listed
-    # with the exposure pair it shares the ExposureHistory buffer with.
+    # Named in the graph (the PreExposureSnapshot pass), listed with the exposure pair
+    # whose ExposureHistory buffer it reads.
     "pre_exposure_snapshot": {"cs": "pre_exposure_snapshot.comp"},
     # DDGI probe update + resolve, software-trace lane only. The hardware
     # classify/trace/refit-HW use ray queries, which WebGPU has no equivalent
@@ -163,11 +157,17 @@ kEditorPackages: dict[str, dict[str, str | tuple[str, list[str]]]] = {
     "ddgi_bvh_refit": {"cs": "ddgi_bvh_refit.comp"},
     "ddgi_trace_sw": {"cs": "ddgi_trace_sw.comp"},
     "ddgi_blend": {"cs": "ddgi_blend.comp"},
+    # A volume's Fine depth tile, and the measurement of its convergence throttle.
+    "ddgi_depth_blend": {"cs": "ddgi_depth_blend.comp"},
+    "ddgi_depth_upload": {"cs": "ddgi_depth_upload.comp"},
+    "ddgi_variability": {"cs": "ddgi_variability.comp"},
     "ddgi_rough_upload": {"cs": "ddgi_rough_upload.comp"},
     "ddgi_rough_blend": {"cs": "ddgi_rough_blend.comp"},
     "ddgi_glossy_upload": {"cs": "ddgi_glossy_upload.comp"},
     "ddgi_glossy_blend": {"cs": "ddgi_glossy_blend.comp"},
     "ddgi_map_atlas_blit": {"cs": "ddgi_map_atlas_blit.comp"},
+    "ddgi_map_atlas_mip": {"cs": "ddgi_map_atlas_mip.comp"},
+    "gi_light_grid_build": {"cs": "gi_light_grid_build.comp"},
     "ddgi_glossy_resolve": {"cs": "ddgi_glossy_resolve.comp"},
     "ddgi_glossy_resolve_blur": {"cs": "ddgi_glossy_resolve_blur.comp"},
     "ddgi_skin_positions": {"cs": "ddgi_skin_positions.comp"},
@@ -190,11 +190,9 @@ kEditorPackages: dict[str, dict[str, str | tuple[str, list[str]]]] = {
     "volumetric_fog_integrate": {"cs": "volumetric_fog_integrate.comp"},
     "volumetric_fog_temporal": {"cs": "volumetric_fog_temporal.comp"},
     "volumetric_fog_composite": {"vs": "fullscreen_noinput.vert", "fs": "volumetric_fog_composite.frag"},
-    # Ocean. Every one of these was missing, so the module reported six compile
-    # failures at boot and the water never simulated: the FFT cascades, the
-    # sim passes that feed them, and the underwater/caustics fullscreen work.
-    # Sources live in Engine/Modules/Rendering/Shaders/Ocean; the programs are
-    # requested by debugName from Engine/Modules/Ocean.
+    # Ocean: the FFT cascades, the simulations that feed them, and the full-screen
+    # underwater and caustics passes. Sources live in Engine/Modules/Rendering/Shaders/Ocean;
+    # Engine/Modules/Ocean asks for a program by its debugName.
     "ocean_fft_init": {"cs": "ocean_fft_spectrum_init.comp"},
     "ocean_fft_update": {"cs": "ocean_fft_spectrum_update.comp"},
     "ocean_fft_h": {"cs": "ocean_fft_horizontal.comp"},
@@ -232,11 +230,10 @@ kEditorPackages: dict[str, dict[str, str | tuple[str, list[str]]]] = {
     # Render scale != 1.0 resolves through the upscale variant; without it web
     # degrades to the warned bilinear passthrough.
     "taa_resolve_upscale": {"cs": "taa_resolve_upscale.comp"},
-    # The ForwardPlus graph's remaining passes. Generated from the
-    # _ge_add_shaderpkg_* declarations in Engine/Modules/Rendering/CMakeLists.txt,
-    # which is the source of truth for what each package's stages are; a package
-    # missing here is not a pass that degrades, it is a graph that refuses to
-    # compile, and with the engine's own pipeline refused nothing draws.
+    # The render-scale crossing without TAA (RenderScaleUpscaleNode).
+    "spatial_upscale": {"vs": "fullscreen_noinput.vert", "fs": "spatial_upscale.frag"},
+    # The remaining full-screen passes of the ForwardPlus graph. A package that is missing
+    # here refuses the whole graph, and then nothing draws.
     "atmospheric_cloud_layer": {"vs": "fullscreen_noinput.vert", "fs": "atmospheric_cloud_layer.frag"},
     "bloom_combine": {"vs": "fullscreen_noinput.vert", "fs": "bloom_combine.frag"},
     "bloom_downsample": {"vs": "fullscreen_noinput.vert", "fs": "bloom_downsample.frag"},
@@ -246,7 +243,7 @@ kEditorPackages: dict[str, dict[str, str | tuple[str, list[str]]]] = {
     "halation_blur_h": {"vs": "fullscreen_noinput.vert", "fs": "halation_blur_h.frag"},
     "halation_composite": {"vs": "fullscreen_noinput.vert", "fs": "halation_composite.frag"},
     "bloom_octave_gather": {"vs": "fullscreen_noinput.vert", "fs": "bloom_octave_gather.frag"},
-    "bloom_threshold": {"vs": "fullscreen_noinput.vert", "fs": "bloom_threshold.frag"},
+    "bloom_threshold": {"cs": "bloom_threshold.comp"},
     "chromatic_aberration": {"vs": "fullscreen_noinput.vert", "fs": "chromatic_aberration.frag"},
     "cluster_debug_overlay": {"vs": "fullscreen_noinput.vert", "fs": "cluster_debug_overlay.frag"},
     "crt": {"vs": "fullscreen_noinput.vert", "fs": "crt.frag"},
@@ -269,33 +266,68 @@ kEditorPackages: dict[str, dict[str, str | tuple[str, list[str]]]] = {
     "vhs_interference": {"vs": "fullscreen_noinput.vert", "fs": "vhs_interference.frag"},
     "vhs_rf_dropouts": {"vs": "fullscreen_noinput.vert", "fs": "vhs_rf_dropouts.frag"},
     "vhs_signal_glitches": {"vs": "fullscreen_noinput.vert", "fs": "vhs_signal_glitches.frag"},
+}
+
+# The packages of the editor's own overlays, which only the web editor cooks on top of kPackages.
+kEditorPackages: dict[str, dict[str, str | tuple[str, list[str]]]] = {
     "editor_lines": {"vs": "lines.vert", "fs": "lines.frag"},
+    "gizmo_line_shape": {"vs": "gizmo_line_shape.vert", "fs": "lines.frag"},
+    "gizmo_marker": {"vs": "gizmo_marker.vert", "fs": "lines.frag"},
+    "gizmo_thick_line": {"vs": "gizmo_thick_line.vert", "fs": "lines.frag"},
+    # The Game view's integer scale.
+    "pixelperfect_upscale": {"vs": "fullscreen_noinput.vert", "fs": "pixelperfect_upscale.frag"},
 }
 
-# Built-in packages the web library's engine pack (engine_pack.py) cooks on top of
-# kPackages: those the library's own pipeline (Apps/WebLibrary/Assets/RenderPipelines/
-# Web.rendergraph) adds to the web export's graph (auto exposure, sun glare, bloom and TAA), and
-# the DDGI software lane with its screen-space resolve, which the graph's DDGIGen pass and
-# the compat forward pass (GE_DDGI_RESOLVE_ONLY, Includes/ibl.glsl) run once a page adds a
-# DDGIVolume: without them the volume lights nothing.
-kLibraryPackages: dict[str, dict[str, str | tuple[str, list[str]]]] = {
-    name: kEditorPackages[name] for name in (
-        "auto_exposure_histogram", "auto_exposure_resolve", "pre_exposure_snapshot", "sun_glare",
-        "sun_glare_ms", "sun_glare_casters",
-        "bloom_threshold", "bloom_downsample", "bloom_octave_gather", "bloom_lens_dirt_gather",
-        "bloom_combine", "bloom_lens_dirt",
-        "taa_motion_vectors", "taa_motion_vectors_skinned", "taa_motion_vectors_skinned8",
-        "taa_resolve", "taa_resolve_upscale",
-        *(name for name in kEditorPackages if name.startswith("ddgi_")))
-}
-# The render-scale crossing without TAA (RenderScaleUpscaleNode): the graph's RenderScaleUpscale pass
-# resamples a view whose camera sets a render scale and runs no TAA.
-kLibraryPackages["spatial_upscale"] = {"vs": "fullscreen_noinput.vert", "fs": "spatial_upscale.frag"}
+# Reasons that more than one package shares.
+kNoRayQuery = "WebGPU has no ray queries; GI runs its software lane and the sun keeps its shadow cascades"
+kNoBufferAddress = "serves draws that read buffer device addresses, which WebGPU does not have; the compat profile draws "\
+                   "from CPU lists"
+kNoBindless = "its result is read through bindless textures, which WebGPU does not have, so its owner does not run it"
+kNoStorageImageArray = "binds an array of storage images, which WebGPU cannot bind; HZBBuildNode runs the per-mip chain"
+kNotLoaded = "no code loads it"
 
-# Stage shaders with no package: name as the runtime asks for it (minus the
-# .spv), then the GLSL source and any defines beyond kWebDefines. Same runtime
-# set as kEditorPackages above, determined from what the wasm Editor asks for at
-# runtime, not from filenames.
+# A package recipe with this ending needs no row below: only native tests load it, which
+# test_builtin_shader_coverage.py checks.
+kTestProbeSuffix = "_probe"
+
+# Package recipe that no web target cooks -> why the web runs without it. test_builtin_shader_coverage.py
+# fails for a recipe that is neither cooked nor here.
+kPackagesNotForWeb: dict[str, str] = {
+    **dict.fromkeys(("ddgi_classify", "ddgi_trace_hw", "gi_cache_commit", "gi_cache_evict", "gi_cache_recenter",
+                     "gi_cache_requests", "gi_cache_shade", "gi_cache_split", "gi_reference_pathtrace",
+                     "gi_terrain_clipmap_bake", "gi_terrain_clipmap_bake_nobindless",
+                     "gi_terrain_clipmap_bake_paged", "gi_terrain_clipmap_minmax",
+                     "rt_shadow_denoise", "rt_shadow_mask"), kNoRayQuery),
+    **dict.fromkeys(("draw_command_scatter", "draw_command_scatter_compact", "draw_command_scatter_compact_stats",
+                     "draw_command_scatter_stats", "draw_stream_group_compact", "draw_stream_row_sums",
+                     "sorted_transparent_drain"),
+                    kNoBufferAddress),
+    **dict.fromkeys(("shadow_minmax_reduce", "terrain_shadow_bake", "terrain_shadow_bake_paged",
+                     "terrain_shadow_field_lit", "terrain_shadow_scan", "terrain_shadow_scan_paged",
+                     "volumetric_clouds_shadow"), kNoBindless),
+    **dict.fromkeys(("hzb_spd", "hzb_spd_finalize", "hzb_spd_nearest", "hzb_spd_nearest_finalize"),
+                    kNoStorageImageArray),
+    **dict.fromkeys(("bloom_blur_h", "bloom_blur_v", "bloom_upsample", "cas", "color_filter", "letterbox_overlay"),
+                    kNotLoaded),
+    **dict.fromkeys(("selection_mask", "selection_mask_alpha", "selection_mask_alpha_uv1", "selection_outline"),
+                    "the editor loads the bare stages of these (kEditorStageShaders)"),
+    **dict.fromkeys(("markup_glow", "markup_glow_mesh", "markup_glow_mesh_ms", "markup_glow_ms"),
+                    "the glow of the editor's markups is a desktop overlay; the web editor draws none"),
+    **dict.fromkeys(("terrain_sky_visibility_bake", "terrain_sky_visibility_bake_paged"),
+                    "the WebGPU backend has no read-write storage texture arrays, so TerrainSkyVisibilityBake returns "
+                    "before it loads one; terrain keeps the open sky"),
+    **dict.fromkeys(("sun_glare_report", "sun_glare_report_ms"),
+                    "the editor's get_sun_glare debug method loads it on request; the glare draws without it"),
+    "hzb_culling": "tint refuses the GPU-driven constructs; culling stays frustum-only",
+    "hzb_build_from_multisampled_depth": "only a view that culls by occlusion loads it; culling stays frustum-only",
+    "taa_resolve_upscale_tile": "only a device that sets prefersSharedMemoryNeighborhoods (Metal on an Apple GPU) "
+                                "loads it; WebGPU leaves it false and TemporalAANode loads taa_resolve_upscale",
+    "sorted_transparent_sort": "only native tests load it",
+    "volumetric_clouds_noise_normalize": "its ForwardPlus.rendergraph passes declare no WGSL source",
+}
+
+# Stage shaders with no package: name as the runtime asks for it (minus the .spv), then the GLSL
+# source and any defines beyond kWebDefines. Every web target ships this set, like kPackages.
 #
 # The ui_sdf family carries the _compat suffix UIManager::SdfShaderPath appends
 # under the compatibility profile — the only profile a browser device resolves,
@@ -304,7 +336,7 @@ kLibraryPackages["spatial_upscale"] = {"vs": "fullscreen_noinput.vert", "fs": "s
 # subpixel twins are cooked because the set has to be complete, not because a
 # browser can run them: dual-source blending is an optional WebGPU feature and
 # the runtime gate resolves subpixel off without it.
-kEditorStageShaders: dict[str, tuple[str, list[str]]] = {
+kStageShaders: dict[str, tuple[str, list[str]]] = {
     "ui_sdf_compat.vert": ("ui_sdf.vert", []),
     "ui_sdf_compat.frag": ("ui_sdf.frag", []),
     "ui_sdf_subpixel_compat.vert": ("ui_sdf.vert", ["UI_SUBPIXEL_DUAL_SRC"]),
@@ -321,15 +353,6 @@ kEditorStageShaders: dict[str, tuple[str, list[str]]] = {
     "sky_diffuse_convolve.comp": ("sky_diffuse_convolve.comp", []),
     "sky_env_mip_downsample.comp": ("sky_env_mip_downsample.comp", []),
     "sky_specular_prefilter.comp": ("sky_specular_prefilter.comp", []),
-    "copy.frag": ("copy.frag", []),
-    "lines.vert": ("lines.vert", []),
-    "lines.frag": ("lines.frag", []),
-    "selection_mask.vert": ("selection_mask.vert", []),
-    "selection_mask.frag": ("selection_mask.frag", []),
-    "selection_mask_skinned.vert": ("selection_mask_skinned.vert", []),
-    "selection_mask_alpha.vert": ("selection_mask_alpha.vert", []),
-    "selection_mask_alpha.frag": ("selection_mask_alpha.frag", []),
-    "selection_outline.frag": ("selection_outline.frag", []),
     # The grass compute programs (kGrassComputePrograms): a browser ships no compiler, so they are cooked
     # here and loaded by name. WebGPU has no bindless array: the placement reads named set-0 maps (see
     # grassMapTap), and the wind keeps the placed root height.
@@ -337,6 +360,33 @@ kEditorStageShaders: dict[str, tuple[str, list[str]]] = {
     "TerrainGrass/terrain_grass_plan.comp": ("TerrainGrass/terrain_grass_plan.comp", []),
     "TerrainGrass/terrain_grass_place.comp": ("TerrainGrass/terrain_grass_place.comp", []),
     "TerrainGrass/terrain_grass_wind.comp": ("TerrainGrass/terrain_grass_wind.comp", []),
+}
+
+# The stage shaders of the editor's own overlays (SceneViewOverlayShared.cpp, SceneViewGridRenderer.cpp).
+kEditorStageShaders: dict[str, tuple[str, list[str]]] = {
+    "copy.frag": ("copy.frag", []),
+    "infinite_grid.vert": ("infinite_grid.vert", []),
+    "infinite_grid.frag": ("infinite_grid.frag", []),
+    "infinite_grid_2d.frag": ("infinite_grid_2d.frag", []),
+    "lines.vert": ("lines.vert", []),
+    "lines.frag": ("lines.frag", []),
+    "selection_mask.vert": ("selection_mask.vert", []),
+    "selection_mask.frag": ("selection_mask.frag", []),
+    "selection_mask_skinned.vert": ("selection_mask_skinned.vert", []),
+    "selection_mask_alpha.vert": ("selection_mask_alpha.vert", []),
+    "selection_mask_alpha_uv1.vert": ("selection_mask_alpha_uv1.vert", []),
+    "selection_mask_alpha.frag": ("selection_mask_alpha.frag", []),
+    "selection_outline.frag": ("selection_outline.frag", []),
+}
+
+# Stage that native code loads by name -> why the web runs without it, as for kPackagesNotForWeb.
+kStagesNotForWeb: dict[str, str] = {
+    "animation_skinning.comp": "EnsureAnimComputePass opens only the .spv file, so the CPU skins",
+    "retarget_full.comp": "the CPU retargets when the compute stage is absent (RetargetRenderFeature)",
+    "cbt_kernels.comp": "the web loads one program for each kernel (CBT/cbt_kernels_<index>.comp)",
+    "cbt_kernels_heap32.comp": "the web loads one program for each kernel (CBT/cbt_kernels_<index>.comp)",
+    **dict.fromkeys(("shadow_depth_shared.vert", "shadow_depth_shared_skinned.vert",
+                     "shadow_depth_shared_skinned8.vert"), kNoBufferAddress),
 }
 
 # CBT terrain's compute kernels. Two things make these unlike every other entry above.
@@ -364,7 +414,7 @@ def CBTKernelCount() -> int:
     return int(match.group(1))
 
 
-kEditorStageShaders.update({
+kStageShaders.update({
     f"CBT/cbt_kernels_{i}.comp": ("CBT/cbt_kernels.comp", ["GE_CBT_HEAP32", f"KERNEL={i}u"])
     for i in range(CBTKernelCount())
 })
@@ -497,6 +547,16 @@ def ResolveShaderSource(sourceName: str, shaderSourceDir: Path) -> Path:
     return direct
 
 
+# One cook is a chain of short tool processes, so a thread each keeps a core busy.
+kMaxCookWorkers = 12
+
+
+def CookInParallel(cook, items) -> list[tuple[str, str]]:
+    """The failures of `cook` over `items`, in their order; it returns (name, error) or None."""
+    with ThreadPoolExecutor(max_workers=min(kMaxCookWorkers, os.cpu_count() or 1)) as pool:
+        return [failure for failure in pool.map(cook, items) if failure is not None]
+
+
 def CookBuiltinPackages(shaderPkgDir: Path, shaderSourceDir: Path, outDir: Path,
                         validate: bool = True,
                         packages: dict[str, dict[str, str | tuple[str, list[str]]]] | None = None,
@@ -510,13 +570,13 @@ def CookBuiltinPackages(shaderPkgDir: Path, shaderSourceDir: Path, outDir: Path,
     """
     glslc, naga, tint = FindToolchain()
     reflector = FindShaderReflect(shaderPkgDir, shaderReflect)
+    outDir.mkdir(parents=True, exist_ok=True)
 
-    failures: list[tuple[str, str]] = []
-    for packageName, stages in (packages if packages is not None else kPackages).items():
+    def CookPackage(package: tuple[str, dict[str, str | tuple[str, list[str]]]]) -> tuple[str, str] | None:
+        packageName, stages = package
         sourcePkg = shaderPkgDir / f"{packageName}.shaderpkg"
         if not sourcePkg.exists():
-            failures.append((packageName, f"missing desktop package {sourcePkg}"))
-            continue
+            return packageName, f"missing desktop package {sourcePkg}"
         try:
             with tempfile.TemporaryDirectory() as tempDir:
                 scratch = Path(tempDir)
@@ -547,11 +607,12 @@ def CookBuiltinPackages(shaderPkgDir: Path, shaderSourceDir: Path, outDir: Path,
                 if result.returncode != 0:
                     raise CookFailure(f"ShaderReflect failed for {packageName}: {result.stderr or result.stdout}")
                 AppendShaderPkgChunks(reflector, reflectedPkg, wgslChunks)
-                outDir.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(reflectedPkg, outDir / f"{packageName}.shaderpkg")
         except (shadercook.CookError, CookFailure) as error:
-            failures.append((packageName, str(error)))
-    return failures
+            return packageName, str(error)
+        return None
+
+    return CookInParallel(CookPackage, (packages if packages is not None else kPackages).items())
 
 
 def CookStageShaders(shaderSourceDir: Path, outDir: Path, validate: bool = True,
@@ -561,16 +622,14 @@ def CookStageShaders(shaderSourceDir: Path, outDir: Path, validate: bool = True,
     glslc, naga, tint = FindToolchain()
     outDir.mkdir(parents=True, exist_ok=True)
 
-    failures: list[tuple[str, str]] = []
-    for name, (sourceName, extraDefines) in (
-            stages if stages is not None else kEditorStageShaders).items():
+    def CookStage(stageShader: tuple[str, tuple[str, list[str]]]) -> tuple[str, str] | None:
+        name, (sourceName, extraDefines) = stageShader
         # Same resolution the packages use: a module that owns its own shaders (CBT) is
         # not under the engine shader root, and a name alone does not say where it lives.
         source = ResolveShaderSource(sourceName, shaderSourceDir)
         stage = kStageByExtension.get(source.suffix)
         if stage is None:
-            failures.append((name, f"cannot infer a stage from '{source.name}'"))
-            continue
+            return name, f"cannot infer a stage from '{source.name}'"
         try:
             # Cooked in scratch so the sampler-remap sidecar CookFile drops
             # beside its output stays out of the shipped tree.
@@ -591,8 +650,17 @@ def CookStageShaders(shaderSourceDir: Path, outDir: Path, validate: bool = True,
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(cooked.read_bytes())
         except shadercook.CookError as error:
-            failures.append((name, str(error)))
-    return failures
+            return name, str(error)
+        return None
+
+    return CookInParallel(CookStage, (stages if stages is not None else kStageShaders).items())
+
+
+def CookRuntimePrograms(shaderPkgDir: Path, shaderSourceDir: Path, outDir: Path,
+                        shaderReflect: Path | None = None) -> list[tuple[str, str]]:
+    """Cook kPackages and kStageShaders: every built-in program that a web target must ship."""
+    return (CookBuiltinPackages(shaderPkgDir, shaderSourceDir, outDir, shaderReflect=shaderReflect)
+            + CookStageShaders(shaderSourceDir, outDir))
 
 
 def main() -> int:
@@ -608,19 +676,15 @@ def main() -> int:
                         default=kRepoRoot / "Engine" / "Modules" / "Rendering" / "Shaders",
                         help="engine GLSL shader source root")
     parser.add_argument("--editor", action="store_true",
-                        help="also cook the Editor-only packages and stage shaders")
+                        help="also cook the packages and stage shaders of the editor's overlays")
     args = parser.parse_args()
 
-    packages = dict(kPackages)
-    if args.editor:
-        packages.update(kEditorPackages)
-
     try:
-        failures = CookBuiltinPackages(args.shaderpkg_dir, args.engine_shaders,
-                                       args.out, packages=packages,
-                                       shaderReflect=args.shader_reflect)
+        failures = CookRuntimePrograms(args.shaderpkg_dir, args.engine_shaders, args.out, args.shader_reflect)
         if args.editor:
-            failures += CookStageShaders(args.engine_shaders, args.out)
+            failures += CookBuiltinPackages(args.shaderpkg_dir, args.engine_shaders, args.out,
+                                            packages=kEditorPackages, shaderReflect=args.shader_reflect)
+            failures += CookStageShaders(args.engine_shaders, args.out, stages=kEditorStageShaders)
     except RuntimeError as error:
         print(f"builtin_shader_cook: {error}", file=sys.stderr)
         return 2
@@ -631,7 +695,9 @@ def main() -> int:
         print(f"builtin_shader_cook: {len(failures)} shader(s) failed to cook", file=sys.stderr)
         return 1
 
-    cooked = len(packages) + (len(kEditorStageShaders) if args.editor else 0)
+    cooked = len(kPackages) + len(kStageShaders)
+    if args.editor:
+        cooked += len(kEditorPackages) + len(kEditorStageShaders)
     print(f"builtin_shader_cook: {cooked} artifacts -> {args.out}")
     return 0
 

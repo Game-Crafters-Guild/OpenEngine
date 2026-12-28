@@ -14,6 +14,7 @@
 #include "Engine/Rendering/TimelinePlayback.h"
 #include "Logger/Logger.h"
 #include "Mathematics/Interpolation.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <format>
@@ -36,7 +37,8 @@ float32 WrapTimelineTime(float32 time, float32 duration, bool loop)
     return Math::Wrap(time, duration);
 }
 
-void ProcessAnimatorCommands(Animator& animator, TimelinePlaybackState& state)
+// Applies the pending command of `animator` to its timeline state. The caller clears the command.
+void ProcessAnimatorCommands(const Animator& animator, TimelinePlaybackState& state)
 {
     switch (animator.pendingCommand)
     {
@@ -69,7 +71,6 @@ void ProcessAnimatorCommands(Animator& animator, TimelinePlaybackState& state)
     default:
         break;
     }
-    animator.pendingCommand = AnimatorPlaybackCommand::None;
 }
 
 // How a log line names a timeline: its path in the registry, or its GUID when the registry has no path.
@@ -77,7 +78,7 @@ std::string TimelineLogName(const AssetManager& assets, const GUID& guid)
 {
     AssetMetadata metadata{};
     if (assets.GetRegistry().TryGetAssetMetadata(guid, metadata))
-        return metadata.Path.generic_string();
+        return PathToUtf8(metadata.Path);
     return guid.ToString();
 }
 
@@ -100,40 +101,44 @@ TimelinePlaybackSystem::TimelinePlaybackSystem(Audio::AudioSystem* audioSystem)
 void TimelinePlaybackSystem::Update(ECS::World& world, float32 deltaTime)
 {
     AssetManager& assetManager = EngineCore::GetInstance().GetAssetManager();
-    ProcessClipAnimatorCommands(world, assetManager, m_ParentIndex, m_Subtree);
+    ProcessClipAnimatorCommands(world, assetManager, m_ParentIndex, m_ClipCommandScratch);
     ApplyClipAnimatorSpeeds(world, m_ParentIndex, m_ClipSpeedScratch);
 
     Audio::AudioSystem* audio = m_AudioSystem;
     if (!audio)
         audio = EngineCore::GetInstance().GetAudioSystem();
 
-    world.Query<ECS::Write<Animator>>().Each(
-        [this, &world, &assetManager, audio, deltaTime](ECS::EntityHandle rootEntity, Animator& animator)
+    world.Query<ECS::Read<Animator>>().Each(
+        [this, &world, &assetManager, audio, deltaTime](ECS::EntityHandle rootEntity, const Animator& animator)
         { UpdatePlayer(world, assetManager, audio, deltaTime, rootEntity, animator); });
 }
 
 void TimelinePlaybackSystem::UpdatePlayer(ECS::World& world, AssetManager& assetManager, Audio::AudioSystem* audio,
-                                          float32 deltaTime, ECS::EntityHandle rootEntity, Animator& animator)
+                                          float32 deltaTime, ECS::EntityHandle rootEntity, const Animator& animator)
 {
     if (!animator.active || animator.source != AnimatorPlaybackSource::Timeline || animator.timelineGuid.IsNull())
         return;
 
-    auto* state = world.GetComponentForWrite<TimelinePlaybackState>(rootEntity);
-    if (!state)
+    const TimelinePlaybackState* playback = world.GetComponent<TimelinePlaybackState>(rootEntity);
+    if (!playback)
     {
         TimelinePlaybackState initial;
         initial.playing = animator.autoPlayOnEnterPlayMode;
         initial.timeSeconds = std::max(0.0f, animator.seekTimeSeconds);
         initial.previousTimeSeconds = initial.timeSeconds;
         EnsureTimelinePlaybackState(world, rootEntity, initial);
-        state = world.GetComponentForWrite<TimelinePlaybackState>(rootEntity);
-        if (!state)
+        playback = world.GetComponent<TimelinePlaybackState>(rootEntity);
+        if (!playback)
             return;
     }
 
-    ProcessAnimatorCommands(animator, *state);
+    if (animator.pendingCommand != AnimatorPlaybackCommand::None)
+    {
+        ProcessAnimatorCommands(animator, *world.GetComponentForWrite<TimelinePlaybackState>(rootEntity));
+        world.GetComponentForWrite<Animator>(rootEntity)->pendingCommand = AnimatorPlaybackCommand::None;
+    }
 
-    if (!state->playing || state->paused)
+    if (!playback->playing || playback->paused)
         return;
 
     std::shared_ptr<const Animation::CompiledTimeline> compiled;
@@ -141,6 +146,8 @@ void TimelinePlaybackSystem::UpdatePlayer(ECS::World& world, AssetManager& asset
     const TimelineRequest request = RequestCompiledTimeline(assetManager, timelineGuid, compiled);
     if (request == TimelineRequest::Pending)
         return;
+    // Above, only a taken command writes the state. From here each path writes it.
+    TimelinePlaybackState* state = world.GetComponentForWrite<TimelinePlaybackState>(rootEntity);
     if (request == TimelineRequest::Failed)
     {
         state->playing = false;
@@ -164,7 +171,7 @@ void TimelinePlaybackSystem::UpdatePlayer(ECS::World& world, AssetManager& asset
     options.DurationOverride = duration;
     Animation::EvaluateTimeline(timeline, previousTime, currentTime, m_Evaluation, options);
 
-    CollectEntitiesInSubtree(world, rootEntity, m_ParentIndex, m_Subtree);
+    CollectPoseSubtree(world, rootEntity, m_ParentIndex, m_Subtree);
 
     m_ActiveVoices.clear();
     TimelinePlaybackApplyContext context;
@@ -179,7 +186,7 @@ void TimelinePlaybackSystem::UpdatePlayer(ECS::World& world, AssetManager& asset
     context.audioMaxPolyphony = std::max(1u, animator.audioMaxPolyphony);
     context.activeVoices = &m_ActiveVoices;
 
-    ApplyTimelineEvaluation(timeline, m_Evaluation, context);
+    ApplyTimelineEvaluation(timeline, m_Evaluation, context, m_ParentIndex, m_ValueTargets);
 }
 
 } // namespace GameEngine::Engine::Renderer

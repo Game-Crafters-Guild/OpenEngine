@@ -29,6 +29,14 @@
 #          positions. calculateBaseline otherwise reads 0 or stale Top values
 #          inside nested baseline groups and padded wrappers, inflating a
 #          measured baseline row's cross size (#7688).
+#   0006 — resolves a length or percent flex basis on every visit instead of
+#          once per node (or once per pass with WebFlexBasis), so a percent
+#          basis follows a container that changes size between passes or
+#          inside one pass. The patch header names the upstream commit that
+#          later changed the same condition under WebFlexBasis only.
+#   0007 — reuses the storage of a flex line (the items in flow and their
+#          sizes) across lines and layouts, one scratch per nesting level of
+#          a thread, so a warm layout allocates nothing on the heap.
 #
 # The source download (REF/SHA512) is identical to upstream; only PATCHES
 # differs. When upstream vcpkg bumps the yoga version, resync this portfile and
@@ -50,6 +58,8 @@ vcpkg_from_github(
         0003-scope-public-include-root.patch
         0004-key-measure-cache-by-owner-size.patch
         0005-compute-baseline-child-top-during-measure.patch
+        0006-resolve-defined-flex-basis-on-every-visit.patch
+        0007-reuse-flex-line-storage.patch
 )
 
 vcpkg_cmake_configure(

@@ -1,0 +1,104 @@
+---
+title: CPU Profiler
+description: How the CPU Profiler shows the work of each frame, a row for each ECS system on the main thread and on the job workers, and how to add a scope of your own.
+---
+
+The **CPU Profiler** panel shows where the engine spent the last frame. Open it from its button in the top toolbar. The profiler records while the panel is visible, and stops when you hide the panel or press **Pause**. **F2** turns the profiler on without the panel; press it again to [export the recorded frames](#export-the-recorded-frames) (see [Keyboard shortcuts](keyboard-shortcuts.mdx#diagnostics)).
+
+## What the panel shows
+
+- **The chart**: the main thread's time in each recent frame. Click or drag on the chart to pause the panel at that frame. Double-click the chart to go back to live frames.
+- **The scope list**: the frame's call tree. Each row is a scope, with its **Total** time (the scope and its child scopes), its **Self** time (the scope without its child scopes), and its **Calls**. A child row is indented under its parent. Times show in milliseconds with three decimals, so a scope of a few microseconds does not read as zero.
+- **Every row of the frame**: the list scrolls to its last row, also for a game with hundreds of systems.
+- **Open and close**: a parent row has an arrow before its name. Click the arrow to hide or show its child rows. Each row keeps its own state, also when another row has the same name. When you close a row, a selection on one of its child rows moves to the row that you closed.
+- **Keyboard**: click a row to select it. **Up** and **Down** move the selection. **Right** opens a closed row, and on an open row selects its first child. **Left** closes an open row, and on a child row selects its parent.
+- **Sort**: click a column header to sort all rows by that column. The list then shows every row at one level, without parents. Sort by **Total**, largest first, to go back to the call tree.
+- **Pause**: a paused panel shows one frame and does not change until you resume it or pick another frame on the chart.
+- **Slow frames**: a paused panel says how many frames are [slow](#slow-frames), and its chart has a mark on its top edge above each slow frame and above the slowest frame. The mark of the slowest frame is higher than the others. When the slowest frame is older than the chart, the panel says so and gives its time.
+  - Point at a mark to see its time. Click the mark, or near it, to see its frame. The text beside the buttons then says `slow` or `slowest`.
+  - Marks that are too close to show apart are one wide mark. A click on it shows its slowest frame, and each more click shows the next frame of it.
+  - The arrow buttons go to the slow frame before and after the shown one. **Left** and **Right** do the same after a click on the chart or on a mark.
+  - To compare one scope across the slow frames, select its row in the list, then click the marks. **Up**, **Down**, and **Ctrl+C** still act on the list.
+- **Copy**: select a row and press **Ctrl+C** to copy its name and times.
+
+## Export the recorded frames
+
+**Export...** saves the recorded frames to a CSV file, which a spreadsheet or a script can read. The button is off until the profiler has a frame.
+
+:::steps
+
+1. Press **Export...**. You can pause the panel first and look at the frames on the chart.
+2. Select the folder and the name of the file. The dialog offers a name with the date and the time, such as `cpu-profile-2026-12-22-180512.csv`.
+3. A notice shows the path of the saved file, and the log keeps it. When the file cannot be written, the notice gives the reason.
+
+:::
+
+The file holds the frames that the profiler had when you pressed the button. The time that the dialog is open does not change them. A paused panel exports the frames of its chart.
+
+- **The newest 600 frames**: the frames of the chart, oldest first.
+- **The slowest frame**: the slowest frame since the profiler started to record is in the file also when it is older than the chart. It is then the first frame of the file. To let the profiler forget it, pause and resume the panel, or press **Shift+F2**, then **F2**.
+
+Each row of the file is one scope of one frame:
+
+| Column | Value |
+|---|---|
+| `frame` | The number of the frame. |
+| `frame_total_ms` | The time of the frame on the main thread, as the chart shows it. |
+| `slow_frame` | `slowest` for the slowest frame, `slow` for each other [slow frame](#slow-frames), empty for the other frames. |
+| `times_median` | The time of the frame divided by the median frame time, rounded down to two decimals. |
+| `depth` | The level of the scope in the call tree, `0` at the top. The rows after a parent with a larger depth are its child rows. |
+| `scope` | The name of the scope. |
+| `thread` | `main` or `worker`. |
+| `calls` | The calls of the scope in the frame. |
+| `total_ms` | The time of the scope and its child scopes. |
+| `self_ms` | The time of the scope without its child scopes. |
+
+A scope of a job worker that is not an ECS system has no place in the call tree. Its rows come after the call tree of the frame, with an empty `depth` and an empty `self_ms`. All times are in milliseconds, with a point as the decimal separator.
+
+### Slow frames
+
+A frame is slow when it takes at least 1.5 times the median frame time. The median is the middle value of the times of all frames on the chart and in the file, so one long frame does not change it. In a smooth recording no frame is slow. The slowest frame always has its mark in the file, also when it is not slow.
+
+One slow frame can be a chance event. When many frames are slow, filter the file for `slow` and `slowest` and compare their rows: a scope that is long in most of them is the cause to look at first. To use a limit other than 1.5, filter by `times_median`.
+
+## A row for each ECS system
+
+The engine opens a scope around the update of each scheduled ECS system. The scope has the system's own name, such as `TransformHierarchy`, `PhysicsStep`, or `NavigationMovementSystem`, and it runs on the thread that runs the system. The frame's systems are child rows of the `ECS.Systems` row. This row starts closed, because a frame runs dozens of systems.
+
+- **On the main thread**: a system that ran on the main thread is a child row like any other.
+- **On a job worker**: a system that ran on a job worker is also a child row of `ECS.Systems`, with the mark **in parallel** after its name: it ran at the same time as the main thread. Its time is the sum of its runs in the frame. Systems of one wave run at the same time on different threads, and a system can run on the main thread in one frame and on a worker in the next; it then has another row, and a selection stays on the row that you selected. A system name that ran on both kinds of thread in one frame has two rows, one of them with the mark, and each keeps its own state.
+- **The times of `ECS.Systems`**: its **Total** is the main thread's time in the systems' update, from its start to its end. Its **Self** is the main thread's time outside its main-thread system rows: the scheduler, the deferred commands that apply after each simulation step, the step hooks, and the wait for the job workers. The row says **Self: scheduler, commands, waits** after its name; in a narrow panel that note moves into the tooltip of its Self, so the names keep the width. The rows marked **in parallel** ran at the same time as the main thread, so the child rows can add up to more than the Total. Point at the Total or the Self of the row for these lines in the panel.
+- **Simulation systems**: a Simulation system runs once for each simulation step of the frame. It has one row, with one call for each step. A frame that takes no step has no row for it.
+
+### What has no row of its own
+
+- **C# systems**: all C# systems run inside two rows: `ManagedSystemBridge` for the frame and `ManagedSimulation` for the fixed steps.
+
+The `get_cpu_profiler` debug call gives the same call tree, with a `thread` of `main` or `worker` for each row, and also every other scope of the job workers. Each row of its `flat` list gives the scope's time summed over all threads, its calls, and its `thread`: `main`, `off-main`, or `mixed` when the scope ran on the main thread and on a worker in the same frame. To connect to the editor's debug port, see [MCP setup](../getting-started/mcp-setup.mdx).
+
+## A row for each native user system
+
+Each hook of the native user systems has a row: `UserSystems.OnStart`, `UserSystems.OnUpdate`, `UserSystems.OnFixedUpdate`, `UserSystems.OnPostSimulation` and `UserSystems.OnDestroy`. Under it, each user system has a row with the system's name. `UserSystems.OnUpdate` runs before the scheduled systems. `UserSystems.OnFixedUpdate` is a child row of `NativeSimulation`, with one call for each step, and only a user system that ran in a step of the frame has a row under it. `UserSystems.OnPostSimulation` is a child row of `NativePostSimulation`, and only a user system with an `OnPostSimulation` hook has a row under it. Two user systems with the same name have one row, with the sum of their times.
+
+## A scope for your own code
+
+A system's row gives the time of its whole update. To see the parts of the update, put a scope around each part in your native C++ code. A native user module includes `Core/CpuProfiler.h` from the engine SDK, and the scope records into the profiler that the panel reads. A scope ends at the end of the block that holds it.
+
+```cpp title="A scope for each part of a system's update"
+#include <Core/CpuProfiler.h>
+
+void DamageSystem::OnUpdate(ECS::World& world, float dt)
+{
+    {
+        GE_CPU_PROFILE_SCOPE("DamageSystem.ApplyHits");
+        ApplyHits(world);
+    }
+    GE_CPU_PROFILE_SCOPE("DamageSystem.RemoveDead");
+    RemoveDead(world, dt);
+}
+```
+
+- Give the scope a string literal. The profiler keeps the name after the frame ends, so the text must stay valid for the life of the process.
+- Name a scope `Owner.Part`, so that the row tells where the time goes.
+- A scope that runs on the main thread inside a system's update is a child row of the system's row. A scope that runs on a job worker has no row in the panel: read it in an [exported file](#export-the-recorded-frames) or in the `flat` list of `get_cpu_profiler`.
+- A scope costs some nanoseconds while the profiler does not record. A build made with the CMake option `ENABLE_CPU_PROFILING` set to `OFF` removes every scope.

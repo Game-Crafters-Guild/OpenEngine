@@ -6,6 +6,7 @@
 #include "Rendering/Core/Pipeline/PipelineDescTranslator.h"
 #include "Rendering/Core/Pipeline/PipelineTypes.h"
 #include "Rendering/Materials/Shader/ShaderProfileDefines.h"
+#include "../ShapeJoin/ShapeGroupPainter.h"
 #include "../UIOpaqueInteriors.h"
 #include "UI/UIFrameBufferRing.h"
 #include "UI/UIPrimitive.h"
@@ -21,6 +22,7 @@ static constexpr size_t kInitialPrimCapacity      = 4096;
 static constexpr size_t kInitialClipCapacity      = 1024;
 static constexpr size_t kInitialDrawOrderCapacity = 32768;
 static constexpr size_t kInitialTransformCapacity = 256;
+static constexpr size_t kInitialShapePartCapacity = 64;
 static constexpr size_t kInitialOpaqueCapacity    = 256;
 
 namespace
@@ -60,6 +62,9 @@ void UIManager::CreateSdfRingBuffers()
 
     m_SdfTransformRing = std::make_unique<UI::FrameBufferRing<UI::UITransformSlot>>();
     m_SdfTransformRing->Create(m_Device, framesInFlight, kInitialTransformCapacity, "UISdfTransforms");
+
+    m_SdfShapePartRing = std::make_unique<UI::FrameBufferRing<UI::ShapePartRecord>>();
+    m_SdfShapePartRing->Create(m_Device, framesInFlight, kInitialShapePartCapacity, "UISdfShapeParts");
 
     m_SdfOpaqueRing = std::make_unique<UI::FrameBufferRing<UI::UIOpaqueInterior>>();
     m_SdfOpaqueRing->Create(m_Device, framesInFlight, kInitialOpaqueCapacity, "UISdfOpaqueInteriors");
@@ -144,6 +149,7 @@ void UIManager::HealDeviceResourcesIfRebuilt()
         m_SdfClipRing.reset();
         m_SdfDrawOrderRing.reset();
         m_SdfTransformRing.reset();
+        m_SdfShapePartRing.reset();
         m_SdfOpaqueRing.reset();
         CreateSdfRingBuffers();
     }
@@ -274,18 +280,20 @@ void UIManager::EnsureSdfPipelineDesc()
     // stage-visibility fallback that covers the other two cannot cover ClipRects
     // — it is fragment-only.
     constexpr uint32_t kReadOnly = kDescriptorBindingReadOnlyStorage;
-    m_SdfSsboSetLayout = {};
-    m_SdfSsboSetLayout.debugName = "UISdfSSBOSet";
-    m_SdfSsboSetLayout.bindings.push_back(
+    m_SdfSsboSetDesc.layout = {};
+    m_SdfSsboSetDesc.layout.debugName = "UISdfSSBOSet";
+    m_SdfSsboSetDesc.layout.bindings.push_back(
         {0, DescriptorType::StorageBuffer, 1, kShaderStageVertex | kShaderStageFragment,
          "Primitives", kReadOnly});
-    m_SdfSsboSetLayout.bindings.push_back(
+    m_SdfSsboSetDesc.layout.bindings.push_back(
         {1, DescriptorType::StorageBuffer, 1, kShaderStageVertex | kShaderStageFragment, "ClipRects",
          kReadOnly});
-    m_SdfSsboSetLayout.bindings.push_back(
+    m_SdfSsboSetDesc.layout.bindings.push_back(
         {2, DescriptorType::StorageBuffer, 1, kShaderStageVertex, "DrawOrder", kReadOnly});
-    m_SdfSsboSetLayout.bindings.push_back(
+    m_SdfSsboSetDesc.layout.bindings.push_back(
         {3, DescriptorType::StorageBuffer, 1, kShaderStageVertex, "Transforms", kReadOnly});
+    m_SdfSsboSetDesc.layout.bindings.push_back(
+        {4, DescriptorType::StorageBuffer, 1, kShaderStageFragment, "ShapeParts", kReadOnly});
 
     // Descriptor set 1: Texture array (from UITextureRegistry)
     const auto& texLayout = m_SdfTextureRegistry
@@ -302,7 +310,7 @@ void UIManager::EnsureSdfPipelineDesc()
     pd.pushConstantSize = static_cast<uint32_t>(sizeof(SdfPushConstants));
     pd.pushConstantStagesMask = kShaderStageVertex | kShaderStageFragment;
     // No vertex bindings — vertices are generated from gl_VertexIndex in the vertex shader.
-    pd.descriptorSetLayouts.push_back(m_SdfSsboSetLayout);
+    pd.descriptorSetLayouts.push_back(m_SdfSsboSetDesc.layout);
     if (!texLayout.bindings.empty())
         pd.descriptorSetLayouts.push_back(texLayout);
     pd.vertexShader = m_UiSdfVertShader;
@@ -380,9 +388,9 @@ void UIManager::EnsureSdfOpaquePipelineDesc()
         m_UiOpaqueFragShaderEncoded.clear();
     }
 
-    m_SdfOpaqueSetLayout = {};
-    m_SdfOpaqueSetLayout.debugName = "UISdfOpaqueSet";
-    m_SdfOpaqueSetLayout.bindings.push_back({0, DescriptorType::StorageBuffer, 1, kShaderStageVertex,
+    m_SdfOpaqueSetDesc.layout = {};
+    m_SdfOpaqueSetDesc.layout.debugName = "UISdfOpaqueSet";
+    m_SdfOpaqueSetDesc.layout.bindings.push_back({0, DescriptorType::StorageBuffer, 1, kShaderStageVertex,
                                              "OpaqueInteriors", kDescriptorBindingReadOnlyStorage});
 
     // Opaque fills replace the target: no blend. The front-to-back order lets
@@ -398,7 +406,7 @@ void UIManager::EnsureSdfOpaquePipelineDesc()
     pd.depthStencilState.depthCompareOp = CompareOp::Greater;
     pd.pushConstantSize = static_cast<uint32_t>(sizeof(SdfPushConstants));
     pd.pushConstantStagesMask = kShaderStageVertex | kShaderStageFragment;
-    pd.descriptorSetLayouts.push_back(m_SdfOpaqueSetLayout);
+    pd.descriptorSetLayouts.push_back(m_SdfOpaqueSetDesc.layout);
     pd.vertexShader = m_UiOpaqueVertShader;
     pd.pixelShader = m_UiOpaqueFragShader;
     pd.debugName = "UI_Opaque";
@@ -487,6 +495,7 @@ UIManager::SdfFrameData UIManager::PrepareSdfFrameData()
     m_SdfClipRing->BeginFrame(frameIndex);
     m_SdfDrawOrderRing->BeginFrame(frameIndex);
     m_SdfTransformRing->BeginFrame(frameIndex);
+    m_SdfShapePartRing->BeginFrame(frameIndex);
 
     if (!m_SdfPrimRing->UploadIfChanged(frameIndex, m_PersistentPrimitives.data(), fd.TotalSlots,
                                         m_PrimitiveStoreVersion))
@@ -576,6 +585,15 @@ UIManager::SdfFrameData UIManager::PrepareSdfFrameData()
                                              m_TransformStoreVersion))
     {
         Logger::Log::Warning("[UI] SDF transform ring upload failed (count={}).", totalTransformSlots);
+        return fd;
+    }
+
+    // Joined shapes' part records: at least one slot, so the binding is never empty.
+    const size_t totalShapePartSlots = m_ShapeGroupPainter->SlotCount();
+    if (!m_SdfShapePartRing->UploadIfChanged(frameIndex, m_ShapeGroupPainter->Records().data(), totalShapePartSlots,
+                                             m_ShapeGroupPainter->Version()))
+    {
+        Logger::Log::Warning("[UI] SDF shape part ring upload failed (count={}).", totalShapePartSlots);
         return fd;
     }
 

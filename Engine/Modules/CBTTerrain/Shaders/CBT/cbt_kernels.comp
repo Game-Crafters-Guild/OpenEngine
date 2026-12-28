@@ -24,6 +24,8 @@
 // the resolve out of every kernel but VertexEval, and out of VertexEval entirely when
 // a terrain leaves atlasParams1.z == 0 (the dark-ship / non-atlas default).
 #include "cbt_atlas.glsl"
+// The ocean's seabed cover test (OceanSeabedCoverHidesBox), shared with the other GPU consumers of the rule.
+#include "Ocean/ocean_seabed_cover.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -45,21 +47,20 @@ layout(constant_id = 0) const uint KERNEL = 0u;
 #define K_PREPARE_SIMPLIFY 7u
 #define K_SIMPLIFY 8u
 #define K_PROPAGATE_SIMPLIFY 9u
-#define K_REDUCE_PREPASS 10u
-#define K_REDUCE_FIRST 11u
-#define K_REDUCE_SECOND 12u
-#define K_BISECTOR_INDEXATION 13u
-#define K_PREPARE_BISECTOR_INDIRECT 14u
-#define K_VALIDATE 15u
-#define K_VERTEX_EVAL 16u
-#define K_REGION_FREE_CLEAR 17u
-#define K_REGION_FREE_SEED 18u
-#define K_REGION_FREE_LINK 19u
-#define K_NEIGHBOR_COPY 20u
-#define K_VALIDATE_COMPACT_STREAM 21u
-#define K_HEIGHT_RANGE_BUILD 22u
-#define K_HEIGHT_CHAIN_BUILD 23u
-#define K_NORMAL_CHAIN_BUILD 24u
+#define K_REDUCE_FIRST 10u
+#define K_REDUCE_SECOND 11u
+#define K_BISECTOR_INDEXATION 12u
+#define K_PREPARE_BISECTOR_INDIRECT 13u
+#define K_VALIDATE 14u
+#define K_VERTEX_EVAL 15u
+#define K_REGION_FREE_CLEAR 16u
+#define K_REGION_FREE_SEED 17u
+#define K_REGION_FREE_LINK 18u
+#define K_NEIGHBOR_COPY 19u
+#define K_VALIDATE_COMPACT_STREAM 20u
+#define K_HEIGHT_RANGE_BUILD 21u
+#define K_HEIGHT_CHAIN_BUILD 22u
+#define K_NORMAL_CHAIN_BUILD 23u
 
 // A bisector created or changed this frame has no frustum test yet: every cull view draws it.
 const uint CBT_FLAG_VIS_MOD = CBT_FLAG_CULL_VIEWS_ALL | CBT_FLAG_MODIFIED;
@@ -591,9 +592,14 @@ void Kernel_Reset()
                 }
                 else if (fitsAtPressureZero && keepStep > keepFloor && (arriving || (!merged && !split)))
                 {
-                    // A step down waits for a rest that has lasted: the next move would undo it. A step down to the
-                    // step whose probe failed waits for the headroom that probe added, plus a margin.
-                    bool lasted = pc.settle >= CBT_SETTLE_LASTED;
+                    // A step down waits for a lasted rest and a latch that does not search (a bracket with no quiet
+                    // tree, or a tree that left the latch's quiet tree): either would undo it. A step down to the step
+                    // whose probe failed waits for the headroom that probe added, plus a margin.
+                    int latchTree = gQueue.WorkQueue[CBT_WQ_REST_LATCH_TREE];
+                    bool latchSearches =
+                        latchTree == 0 ? gQueue.WorkQueue[CBT_WQ_REST_BRACKET_HIGH] != 0
+                                       : abs(live - latchTree) > int(pc.poolSize / CBT_REST_LATCH_DEADBAND_DIVISOR);
+                    bool lasted = pc.settle >= CBT_SETTLE_LASTED && !latchSearches;
                     int headroom = int(keepCeil * float(pc.poolSize)) - live;
                     int retryHeadroom = gQueue.WorkQueue[CBT_WQ_KEEP_FAILED_ADDED] +
                                         int(pc.poolSize / CBT_KEEP_RETRY_MARGIN_DIVISOR);
@@ -631,12 +637,77 @@ void Kernel_Reset()
         gQueue.WorkQueue[CBT_WQ_OFF_FRUSTUM_KEEP_STEP] = keepStep;
         gQueue.WorkQueue[CBT_WQ_OFF_FRUSTUM_KEEP_FLOOR] = keepFloor;
     }
-    // The live count the planar classify reads its occupancy from at rest (CBT_WQ_REST_LIVE_COUNT).
+    // The rest latch (CBT_WQ_REST_LIVE_COUNT) and its search. After a turn the latch bisects the bracket of its last
+    // two values, so one bracket ends within ceil(log2(width / deadband)) + 2 moves. A restart opens a new bracket,
+    // and no bound counts the restarts.
     {
         int live = int(CBT_LiveCount());
         int latched = gQueue.WorkQueue[CBT_WQ_REST_LIVE_COUNT];
-        if (pc.settle == 0u || abs(live - latched) > int(pc.poolSize / CBT_REST_LATCH_DEADBAND_DIVISOR))
-            gQueue.WorkQueue[CBT_WQ_REST_LIVE_COUNT] = live;
+        int previous = gQueue.WorkQueue[CBT_WQ_REST_LATCH_PREVIOUS];
+        int low = gQueue.WorkQueue[CBT_WQ_REST_BRACKET_LOW];
+        int high = gQueue.WorkQueue[CBT_WQ_REST_BRACKET_HIGH];
+        int latchTree = gQueue.WorkQueue[CBT_WQ_REST_LATCH_TREE];
+        int deadband = int(pc.poolSize / CBT_REST_LATCH_DEADBAND_DIVISOR);
+        bool quiet = gQueue.WorkQueue[CBT_WQ_SIMPLIFY_COUNTER] == 0 && gQueue.WorkQueue[CBT_WQ_ALLOCATE_COUNTER] == 0;
+        bool bracketed = pc.settle != 0u && high > low;
+        // The tree that a latch makes changed when a quiet tree differs from the last quiet tree at the same latch, when
+        // a quiet tree asks the latch past the bracket end it stands on, or when the pressure step changes. Each ends
+        // the search, and the latch follows the tree again. A keep step that leaves the tree as it was ends nothing.
+        bool changed = quiet && latchTree != 0 && abs(live - latchTree) > deadband;
+        bool outward = live > latched + deadband ? latched >= high : live < latched - deadband && latched <= low;
+        bool stepped = gQueue.WorkQueue[CBT_WQ_PRESSURE_STEP] != storedPressureStep;
+        if (changed || (bracketed && (stepped || (quiet && outward))))
+        {
+            bracketed = false;
+            previous = latched;
+        }
+        if (pc.settle == 0u)
+            previous = latched = live;
+        else if (abs(live - latched) > deadband)
+        {
+            bool rises = live > latched;
+            bool turns = previous != latched && (latched > previous) != rises;
+            bool opens = !bracketed && turns;
+            if (opens)
+            {
+                low = min(previous, latched);
+                high = max(previous, latched);
+                bracketed = true;
+            }
+            int next = live;
+            if (bracketed)
+            {
+                // Inside the bracket a move waits for a quiet tree: until then the tree can still be answering the
+                // last move. The turn that opens the bracket moves at once, because a chasing tree is never quiet.
+                bool waits = !opens && !quiet;
+                low = rises && !waits ? latched : low;
+                high = !rises && !waits ? latched : high;
+                // A spent bracket keeps its low end: the finer of the two trees that hold the crossing between them. A
+                // tree there past the high end first tries the high end once, because a turn can open the bracket on a
+                // tree that still grows: a tree that rises there too ends the search (outward).
+                int middle = (low + high) / 2;
+                bool tryHigh = rises && live > high && previous != high;
+                int spent = tryHigh ? high : low;
+                next = waits ? latched : (abs(middle - latched) > deadband ? middle : spent);
+            }
+            if (next != latched)
+            {
+                previous = latched;
+                latched = next;
+            }
+        }
+        if (!bracketed)
+        {
+            low = 0;
+            high = 0;
+        }
+        bool latchMoved = latched != gQueue.WorkQueue[CBT_WQ_REST_LIVE_COUNT];
+        latchTree = pc.settle == 0u || latchMoved ? 0 : (quiet ? live : latchTree);
+        gQueue.WorkQueue[CBT_WQ_REST_LIVE_COUNT] = latched;
+        gQueue.WorkQueue[CBT_WQ_REST_LATCH_PREVIOUS] = previous;
+        gQueue.WorkQueue[CBT_WQ_REST_BRACKET_LOW] = low;
+        gQueue.WorkQueue[CBT_WQ_REST_BRACKET_HIGH] = high;
+        gQueue.WorkQueue[CBT_WQ_REST_LATCH_TREE] = latchTree;
     }
     gQueue.WorkQueue[CBT_WQ_SPLIT_COUNTER] = 0;
     gQueue.WorkQueue[CBT_WQ_SIMPLIFY_CLASS_COUNTER] = 0;
@@ -951,31 +1022,45 @@ vec2 CBT_DrawnReachUV(float lambdaFar, uint top, vec2 cells)
     return vec2(float(2u << reachLevel)) / cells;
 }
 
-// The drawn facet against the frustum, for a facet whose cached corners CBT_TriangleInFrustum culls.
-// The draw moves a far vertex to the chain level its distance asks for (cbt_vertex_modifier.glsl):
-// the vertex keeps its corner's XZ and takes a height the tent and bilinear weights mix from level-0
-// samples within the reach of the coarsest level it reads, 2^(L+1) cells for level L. So every drawn
-// corner's Y lies in the pyramid's range over the facet's UV box dilated by that reach, together with
-// the cached corners. The test is CBT_TriangleInFrustum's, with each corner's Y free in that range.
-// Below lambda 0.75 at the farthest corner the drawn facet is the cached one, so it stays culled; a
-// lattice without a pyramid keeps the facet (conservative). `vp` is the cull view's view-projection
-// relative to fp's render origin; the level of detail is fp's eye in every view, as in the draw.
-bool CBT_DrawnFacetInFrustum(CBTFrameParams fp, mat4 vp, CBTCornersWS c, vec2 uvMin, vec2 uvMax)
+// The chain level the draw gives the facet's farthest corner (CBT_ChainLevel; fp's eye in every view, as in the draw).
+float CBT_DrawnFacetLevel(CBTFrameParams fp, CBTCornersWS c)
 {
     vec3 eye = fp.cameraPos.xyz;
     float farthest = max(distance(c.W0, eye), max(distance(c.W1, eye), distance(c.W2, eye)));
-    float lambdaMax = CBT_ChainLevel(farthest, fp.heightChain.x);
-    if (!(lambdaMax > 0.75))
-        return false;
+    return CBT_ChainLevel(farthest, fp.heightChain.x);
+}
+
+// The world Y range of a far facet as the draw moves it (cbt_vertex_modifier.glsl): the pyramid's range over the
+// facet's UV box dilated by the reach of the coarsest chain level at `lambdaMax` (2^(L+1) cells for level L), with the
+// cached corners. false when the lattice has no pyramid.
+bool CBT_DrawnFarFacetY(CBTFrameParams fp, CBTCornersWS c, vec2 uvMin, vec2 uvMax, float lambdaMax, out vec2 yRange)
+{
+    yRange = vec2(0.0);
     uint frameSlot = pc.frameIndex % CBT_FRAME_RING;
     vec2 cells = vec2(textureSize(CBT_RING(gHeight, frameSlot), 0) - ivec2(1));
     vec2 reach = CBT_DrawnReachUV(lambdaMax, uint(fp.heightChain.y), cells);
     vec2 lowHigh;
     if (!CBT_HeightRangeOverUV(uvMin - reach, uvMax + reach, lowHigh))
+        return false;
+    yRange = vec2(min(lowHigh.x * fp.terrainSize.z + fp.terrainSize.w, min(c.W0.y, min(c.W1.y, c.W2.y))),
+                  max(lowHigh.y * fp.terrainSize.z + fp.terrainSize.w, max(c.W0.y, max(c.W1.y, c.W2.y))));
+    return true;
+}
+
+// The drawn facet against the frustum `vp` (relative to fp's render origin) for a facet whose cached corners
+// CBT_TriangleInFrustum culls: that test, each corner's Y free in CBT_DrawnFarFacetY's range. Below lambda 0.75 the
+// draw is the cached facet (culled); a lattice with no pyramid keeps it. The level is fp's eye in every view.
+bool CBT_DrawnFacetInFrustum(CBTFrameParams fp, mat4 vp, CBTCornersWS c, vec2 uvMin, vec2 uvMax)
+{
+    float lambdaMax = CBT_DrawnFacetLevel(fp, c);
+    if (!(lambdaMax > 0.75))
+        return false;
+    vec2 yRange;
+    if (!CBT_DrawnFarFacetY(fp, c, uvMin, uvMax, lambdaMax, yRange))
         return true;
     float originY = CBT_RenderOriginWorld(fp).y;
-    float yLow = min(lowHigh.x * fp.terrainSize.z + fp.terrainSize.w, min(c.W0.y, min(c.W1.y, c.W2.y))) - originY;
-    float yHigh = max(lowHigh.y * fp.terrainSize.z + fp.terrainSize.w, max(c.W0.y, max(c.W1.y, c.W2.y))) - originY;
+    float yLow = yRange.x - originY;
+    float yHigh = yRange.y - originY;
     vec4 planes[6];
     FrustumPlanesFromViewProjection(vp, planes);
     for (uint i = 0u; i < 6u; ++i)
@@ -1095,6 +1180,26 @@ bool CBT_AreaParentMergeWish(CBTFrameParams fp, CBT_HEAPID_T h, vec3 e0, vec3 e2
     float mergePx = fp.screen.w * pressureScale * waterScale *
                     CBT_NearBiasCoarsen(fp, contention, distance(0.5 * (parent0 + parent2), camRel));
     return parentProjects && areaPx < CBT_LEB_PARENT_AREA_SCALE * 0.25 * mergePx * mergePx;
+}
+
+// Whether the seabed box [lo, hi] (origin at world Y originY) under waterPlane.x less waterShore.x refines coarser
+// for view 0's eye: under opaque water, past waterShore.w, wholly behind the eye's plane, or past the faint path on
+// every ray that a refracted read takes to it (the reach counts: a read measures its path from its own fragment).
+bool CBT_WaterCoarsensBox(CBTFrameParams fp, vec3 eyeRel, vec3 lo, vec3 hi, float originY)
+{
+    uint frameSlot = pc.frameIndex % CBT_FRAME_RING;
+    float floorRel = fp.waterPlane.x - originY;
+    vec4 shore = gParams.Params[frameSlot].waterShore;
+    if (!(hi.y < floorRel - shore.x) || !(eyeRel.y > floorRel))
+        return false;
+    if (hi.y < floorRel - shore.w)
+        return true;
+    vec3 viewAxis = gParams.Params[frameSlot].seabedCover[0].xyz;
+    // No fragment of the view reads a box wholly behind its eye's plane: its farthest corner along the axis.
+    bool behindEye = dot(viewAxis, viewAxis) > 0.0 &&
+                     dot(viewAxis, mix(lo, hi, step(vec3(0.0), viewAxis)) - eyeRel) <= 0.0;
+    return fp.waterPlane.y == 0.0 || behindEye ||
+           OceanSeabedCoverHidesBox(eyeRel, viewAxis, lo, hi, floorRel, fp.waterPlane.y, shore.y, shore.z);
 }
 
 #if !defined(CBT_DECODE_INT32)
@@ -1251,16 +1356,11 @@ bool CBT_PlanarNodeSplits(CBTPlanarCriterion c, CBTFrameParams fp, vec2 uvMin, v
     float depth = CBT_PlanarBoxDepth(c.View, lo, hi, dist, outside);
     precise float edgeM = uvEdge * c.EdgeScale;
     float demand = CBT_PlanarBoxDemand(c.View, lo, hi, depth, outside, CBT_PlanarNodeSize(edgeM, rangeM));
-    // Water plane: a box wholly more than the margin below the calm water surface is hidden by the
-    // water whenever the camera is above that surface (every view ray to it crosses the plane first),
-    // so its threshold is scaled by waterPlane.z. A sub-box sits no higher, so the scale nests.
+    // Water plane: a box that the water shows only faintly to the eye (CBT_WaterCoarsensBox) has its threshold scaled
+    // by waterPlane.z. A sub-box sits no nearer and no higher, so the scale nests.
     float submerged = 1.0;
-    if (fp.waterPlane.z > 1.0)
-    {
-        float surfaceRel = fp.waterPlane.x - c.OriginY;
-        if (c.CamRel.y > surfaceRel && hi.y < surfaceRel - fp.waterPlane.y)
-            submerged = fp.waterPlane.z;
-    }
+    if (fp.waterPlane.z > 1.0 && CBT_WaterCoarsensBox(fp, c.CamRel, lo, hi, c.OriginY))
+        submerged = fp.waterPlane.z;
     precise float limit = thresholdPx * CBT_NearBiasCoarsen(fp, c.Contention, depth) * c.PressureScale * submerged;
     return demand > limit;
 }
@@ -1403,6 +1503,52 @@ bool CBT_LeafBehindHorizon(CBTFrameParams fp, vec3 eye, CBTCornersWS c)
            CBT_CornerOccluded(c.W2 - center, camP, camLen, floorR, cosC, sinC);
 }
 
+// The hidden path of cull views 0 to 3 in ring slot `frameSlot` (CBTLayout.h SeabedCover w); 0 hides nothing.
+vec4 CBT_SeabedHiddenPaths(uint frameSlot)
+{
+    return vec4(gParams.Params[frameSlot].seabedCover[0].w, gParams.Params[frameSlot].seabedCover[1].w,
+                gParams.Params[frameSlot].seabedCover[2].w, gParams.Params[frameSlot].seabedCover[3].w);
+}
+
+// `flags` less the cull views that the ocean hides the planar leaf at `slot` from (CBTLayout.h SeabedCover): the box of
+// every point the draw puts the leaf at passes OceanSeabedCoverHidesBox for the view's eye and cover.
+uint CBT_ClearSeabedHiddenViews(CBTFrameParams fp, CBTCornersWS c, uint slot, uint flags)
+{
+#if !defined(CBT_DECODE_INT32)
+    uint frameSlot = pc.frameIndex % CBT_FRAME_RING;
+    vec4 hiddenPath = CBT_SeabedHiddenPaths(frameSlot);
+    vec4 reach = gParams.Params[frameSlot].seabedRefractionReach;
+    vec4 rayDrop = gParams.Params[frameSlot].seabedRayDrop;
+    float floorY = fp.waterPlane.x;
+    vec2 yRange = vec2(min(c.W0.y, min(c.W1.y, c.W2.y)), max(c.W0.y, max(c.W1.y, c.W2.y)));
+    if (!any(greaterThan(hiddenPath, vec4(0.0))) || !(yRange.y < floorY))
+        return flags;
+    // A far facet moves its vertices to the chain level its distance asks for: its box spans that level's range.
+    float lambdaMax = CBT_DrawnFacetLevel(fp, c);
+    if (fp.heightChain.x > 0.0 && lambdaMax > 0.75)
+    {
+        vec2 uv0 = vec2(gVertex.Vertex[slot].corner0.w, gVertex.Vertex[slot].meta.x);
+        vec2 uv1 = vec2(gVertex.Vertex[slot].corner1.w, gVertex.Vertex[slot].meta.y);
+        vec2 uv2 = vec2(gVertex.Vertex[slot].corner2.w, gVertex.Vertex[slot].meta.z);
+        if (!CBT_DrawnFarFacetY(fp, c, min(uv0, min(uv1, uv2)), max(uv0, max(uv1, uv2)), lambdaMax, yRange))
+            return flags;
+    }
+    vec3 boxLow = vec3(min(c.W0.x, min(c.W1.x, c.W2.x)), yRange.x, min(c.W0.z, min(c.W1.z, c.W2.z)));
+    vec3 boxHigh = vec3(max(c.W0.x, max(c.W1.x, c.W2.x)), yRange.y, max(c.W0.z, max(c.W1.z, c.W2.z)));
+    uint extraViews = CBT_ExtraCullViews();
+    for (uint v = 0u; v <= extraViews; ++v)
+    {
+        uint viewFlag = v == 0u ? CBT_FLAG_VISIBLE : CBT_FLAG_CULL_VIEW1 << (v - 1u);
+        vec3 eye = v == 0u ? fp.cameraPos.xyz : gParams.Params[frameSlot].cullViewEye[v - 1u].xyz;
+        vec3 axis = gParams.Params[frameSlot].seabedCover[v].xyz;
+        if ((flags & viewFlag) != 0u &&
+            OceanSeabedCoverHidesBox(eye, axis, boxLow, boxHigh, floorY, hiddenPath[v], reach[v], rayDrop[v]))
+            flags &= ~viewFlag;
+    }
+#endif
+    return flags;
+}
+
 // Split admission. The admitted splits are a function of the tree and the pose only, never of the order in which the
 // GPU runs the candidates: Classify sums the slot need of each candidate per bin, PrepareIndirect admits the coarsest
 // bins whose summed need fits the free count, and Split runs only the candidates in an admitted bin.
@@ -1534,6 +1680,10 @@ void CBT_ClassifyLeaf()
             if (any(greaterThan(nearest, extent)))
                 flags = 0u;
         }
+        // Seabed that the ocean hides from a view above it leaves that view's stream; the ALL stream keeps it.
+        if (flags != 0u && pc.domainMode == CBT_DOMAIN_PLANAR &&
+            any(greaterThan(CBT_SeabedHiddenPaths(frameSlot), vec4(0.0))))
+            flags = CBT_ClearSeabedHiddenViews(fpv, cwv, slot, flags);
 
         // Horizon (back-hemisphere) cull for the spherical planet (plan §planet-shading), per view about
         // that view's eye. The draw culls back faces only after its vertex stage, so the far hemisphere
@@ -1653,8 +1803,8 @@ void CBT_ClassifyLeaf()
         // race-free datum). THE shared pool-pressure signal: the walking-headroom demand shaping
         // (near-field force-split bound, off-frustum keep-depth, flat-disc edge-rescue) and the S2
         // near-bias contention ramp all read it, so a frame reads CBT_LiveCount() at most once.
-        // While the camera holds still a planar update reads the live count Kernel_Reset latched at the
-        // stop (CBT_WQ_REST_LIVE_COUNT), so the thresholds hold still too; in motion the two are equal.
+        // While the camera holds still a planar update reads the rest latch (CBT_WQ_REST_LIVE_COUNT),
+        // which moves only past its deadband or inside its search; in motion the two are equal.
         uint occupancyLive = (pc.settle != 0u && pc.domainMode != CBT_DOMAIN_SPHERICAL)
                                  ? uint(gQueue.WorkQueue[CBT_WQ_REST_LIVE_COUNT])
                                  : CBT_LiveCount();
@@ -1682,20 +1832,16 @@ void CBT_ClassifyLeaf()
                 : 0.0;
         vec3 camRel = fp.cameraPos.xyz - origin;
 
-        // Water plane (planar, camera above it): a facet with all corners deeper than the margin is hidden, and its
-        // thresholds scale by waterPlane.z. The split reads the facet's corners, the merge the parent's (the split edge,
-        // parentFar and, on the area metric, the twin's apex): a hidden pair under a dry parent holds its level.
-        float submergedCoarsen = 1.0;
-        bool splitEdgeHidden = false;
-        float hiddenBelow = 0.0;
-        if (pc.domainMode != CBT_DOMAIN_SPHERICAL && fp.waterPlane.z > 1.0)
-        {
-            float surfaceRel = fp.waterPlane.x - origin.y;
-            hiddenBelow = surfaceRel - fp.waterPlane.y;
-            splitEdgeHidden = camRel.y > surfaceRel && e0.y < hiddenBelow && e2.y < hiddenBelow;
-            if (splitEdgeHidden && e1.y < hiddenBelow)
-                submergedCoarsen = fp.waterPlane.z;
-        }
+        // Water plane (planar): a facet that the water shows only faintly (CBT_WaterCoarsensBox) scales its thresholds
+        // by waterPlane.z. The split reads the facet's corners, the merge the parent's, so a hidden pair under a dry
+        // parent holds its level. The split edge's box is kept before the eye mirror below moves the corners.
+        bool waterOn = pc.domainMode != CBT_DOMAIN_SPHERICAL && fp.waterPlane.z > 1.0;
+        vec3 splitEdgeLo = min(e0, e2);
+        vec3 splitEdgeHi = max(e0, e2);
+        float submergedCoarsen =
+            waterOn && CBT_WaterCoarsensBox(fp, camRel, min(splitEdgeLo, e1), max(splitEdgeHi, e1), origin.y)
+                ? fp.waterPlane.z
+                : 1.0;
         // Planar pool-pressure scale (Kernel_Reset): the base target the pool can afford. It multiplies
         // the near-bias and water-plane weights — WHERE the affordable budget is spent — so the
         // view-prioritisation survives at any scale. Step 0 selects a literal 1.0 rather than trusting
@@ -1763,7 +1909,10 @@ void CBT_ClassifyLeaf()
         uint sibling = 0u;
         bool siblingIsLeaf = !planarCriterion && depth > pc.baseDepth &&
                              CBT_ParentSplitEdgeFar(slot, h, fp, parentFar, sibling);
-        bool parentHidden = splitEdgeHidden && siblingIsLeaf && parentFar.y < hiddenBelow;
+        vec3 waterParentLo = min(splitEdgeLo, parentFar);
+        vec3 waterParentHi = max(splitEdgeHi, parentFar);
+        bool parentHidden =
+            waterOn && siblingIsLeaf && CBT_WaterCoarsensBox(fp, camRel, waterParentLo, waterParentHi, origin.y);
         float mergePx = fp.screen.w * viewCoarsen * (parentHidden ? fp.waterPlane.z : 1.0);
         // The parent's split edge, for the merge guard of both near-field branches below.
         float parentEdgeM = CBT_NearFieldParentEdgeM(fp, h, e0, e2, parentFar, siblingIsLeaf, eyeMirrored);
@@ -1857,8 +2006,11 @@ void CBT_ClassifyLeaf()
                 if (behindGated && siblingIsLeaf && CBT_BoxRowMax(behindView.RowW, parentLo, parentHi) <= 1.0e-5)
                     behindParentExcess = CBT_PlanarBehindExcess(behindView, camRel, parentLo, parentHi);
 #endif
-                // The diamond merges as one, so it takes the water scale only when the twin's apex is hidden too.
-                bool diamondHidden = parentHidden && (twin != CBT_TWIN_LEAF || twinApex.y < hiddenBelow);
+                // The diamond merges as one, so it takes the water scale only when the box with the twin's apex is too.
+                bool diamondHidden = parentHidden &&
+                                     (twin != CBT_TWIN_LEAF ||
+                                      CBT_WaterCoarsensBox(fp, camRel, min(waterParentLo, twinApex),
+                                                           max(waterParentHi, twinApex), origin.y));
                 if (eyeMirrored)
                 {
                     parentFar = CBT_MirrorThroughEyePlane(fp, parentFar);
@@ -2245,7 +2397,7 @@ void Kernel_Allocate()
     }
 }
 
-// #21 NeighborCopy — per LIVE bisector, indirect over the live-set width (dispatch slot LIVE).
+// #20 NeighborCopy — per LIVE bisector, indirect over the live-set width (dispatch slot LIVE).
 // Carries CURRENT -> NEXT so Bisect only has to write the bisectors it changes and the unchanged
 // ones survive into NEXT (port-notes §8, mesh_updater's pre-Bisect buffer copy). The carry-over
 // is mandatory, not an optimisation: PropagateBisect, PrepareSimplify, Simplify,
@@ -2664,21 +2816,6 @@ void Kernel_PropagateSimplify()
     gBisector.Bisector[currentID].problematicNeighbor = CBT_INVALID_POINTER;
 }
 
-// #11 ReducePrePass — bitfield u32 -> packed popcount bytes (4 leaves per u32
-// output). u32 re-derivation of the reference's u64 prepass (plan §6, CBTLayout.h).
-void Kernel_ReducePrePass()
-{
-    uint w = gl_GlobalInvocationID.x; // packed output word
-    if (w >= CBT_LEAF_PACKED_WORDS)
-        return;
-    uint base = w * 4u;
-    uint c0 = bitCount(gBitfield.Bitfield[base + 0u]);
-    uint c1 = bitCount(gBitfield.Bitfield[base + 1u]);
-    uint c2 = bitCount(gBitfield.Bitfield[base + 2u]);
-    uint c3 = bitCount(gBitfield.Bitfield[base + 3u]);
-    gSumTree.SumTree[w] = c0 | (c1 << 8u) | (c2 << 16u) | (c3 << 24u);
-}
-
 // The sum tree is rebuilt in two dispatches, and neither reads a node another invocation of the
 // same dispatch wrote. Reducing level by level through the buffer in one dispatch does: those
 // reads were measured stale at levels 8 to 10, which inflated the root (#2555).
@@ -2696,43 +2833,38 @@ const uint CBT_SUMTREE_SHARED_NODES = (2u << CBT_SUMTREE_SHARED_DEPTH) - 1u; // 
 shared uint sSumTree[KERNEL == K_REDUCE_SECOND ? CBT_SUMTREE_SHARED_NODES
                                                : (KERNEL == K_REDUCE_FIRST ? CBT_WG_SIZE : 1u)];
 
-// #12 ReduceFirstPass — unpack packed leaves into the heap leaf level, then sum this workgroup's
-// block of leaves up to level CBT_SUMTREE_SHARED_DEPTH + 1. Each level's reads and writes are
-// consecutive across the workgroup. Barriers stay in uniform control flow.
+// #11 ReduceFirstPass — one lane per occupancy word. Keep each subtree's sum
+// at its leftmost leaf. At a given level the pairs are disjoint, so no other
+// lane reads either slot before the next level's barrier.
 void Kernel_ReduceFirstPass()
 {
-    uint i = gl_GlobalInvocationID.x; // leaf node index
+    uint i = gl_GlobalInvocationID.x;
     uint tid = gl_LocalInvocationID.x;
     uint val = 0u;
     if (i < CBT_LEAF_NODE_COUNT)
     {
-        uint packed = gSumTree.SumTree[i >> 2u];
-        val = (packed >> ((i & 3u) * 8u)) & 0xFFu;
-        gSumTree.SumTree[CBT_SUMTREE_HEAP_BASE + CBT_SUMTREE_LEAF_OFFSET + i] = val;
+        val = bitCount(gBitfield.Bitfield[i]);
+        gSumTree.SumTree[CBT_SUMTREE_LEAF_OFFSET + i] = val;
     }
     sSumTree[tid] = val;
-    barrier();
     uint blockFirstLeaf = gl_WorkGroupID.x * CBT_WG_SIZE;
     for (uint level = CBT_SUMTREE_DEPTH - 1u; level > CBT_SUMTREE_SHARED_DEPTH; --level)
     {
-        uint shift = CBT_SUMTREE_DEPTH - level;
-        uint count = CBT_WG_SIZE >> shift;
-        uint sum = 0u;
-        if (tid < count)
-            sum = sSumTree[2u * tid] + sSumTree[2u * tid + 1u];
         barrier();
-        if (tid < count)
+        uint shift = CBT_SUMTREE_DEPTH - level;
+        uint left = tid << shift;
+        if (left < CBT_WG_SIZE)
         {
-            sSumTree[tid] = sum;
+            uint sum = sSumTree[left] + sSumTree[left + (1u << (shift - 1u))];
+            sSumTree[left] = sum;
             uint node = (blockFirstLeaf >> shift) + tid;
             if (node < (1u << level))
-                gSumTree.SumTree[CBT_SUMTREE_HEAP_BASE + (1u << level) - 1u + node] = sum;
+                gSumTree.SumTree[(1u << level) - 1u + node] = sum;
         }
-        barrier();
     }
 }
 
-// #13 ReduceSecondPass — single-workgroup up-sweep from level CBT_SUMTREE_SHARED_DEPTH + 1 (written
+// #12 ReduceSecondPass — single-workgroup up-sweep from level CBT_SUMTREE_SHARED_DEPTH + 1 (written
 // by ReduceFirstPass) to the root. Root (heap node 0) == live-bisector occupancy.
 
 void Kernel_ReduceSecondPass()
@@ -2748,8 +2880,8 @@ void Kernel_ReduceSecondPass()
     {
         const uint childOffset = (2u << CBT_SUMTREE_SHARED_DEPTH) - 1u;
         for (uint n = tid; n < sharedBottomCount; n += CBT_WG_SIZE)
-            sSumTree[sharedBottomOffset + n] = gSumTree.SumTree[CBT_SUMTREE_HEAP_BASE + childOffset + 2u * n] +
-                                               gSumTree.SumTree[CBT_SUMTREE_HEAP_BASE + childOffset + 2u * n + 1u];
+            sSumTree[sharedBottomOffset + n] = gSumTree.SumTree[childOffset + 2u * n] +
+                                               gSumTree.SumTree[childOffset + 2u * n + 1u];
     }
     barrier();
     for (uint level = CBT_SUMTREE_SHARED_DEPTH; level > 0u; --level)
@@ -2767,11 +2899,36 @@ void Kernel_ReduceSecondPass()
     if (isRootWorkgroup)
     {
         for (uint i = tid; i < CBT_SUMTREE_SHARED_NODES; i += CBT_WG_SIZE)
-            gSumTree.SumTree[CBT_SUMTREE_HEAP_BASE + i] = sSumTree[i];
+            gSumTree.SumTree[i] = sSumTree[i];
+
+        // Holes can put a live slot above the live count. Follow the rightmost occupied
+        // subtree to the bottom of the shared tree and include its entire block. The
+        // fixed descent bounds the dispatch by the pool even for a corrupt count.
+        if (tid == 0u)
+        {
+            // A seeded terrain has roots. If the sum is zero, scan the full pool because
+            // heap IDs can still be live when the reduction fails.
+            uint groups = CBT_POOL_SIZE / CBT_WG_SIZE;
+            if (sSumTree[0] != 0u)
+            {
+                uint node = 0u;
+                for (uint level = 0u; level < CBT_SUMTREE_SHARED_DEPTH; ++level)
+                {
+                    uint right = 2u * node + 2u;
+                    node = sSumTree[right] != 0u ? right : right - 1u;
+                }
+                uint blocks = node - sharedBottomOffset + 1u;
+                uint slots = blocks * (CBT_POOL_SIZE / sharedBottomCount);
+                groups = (slots + CBT_WG_SIZE - 1u) / CBT_WG_SIZE;
+            }
+            gDispatch.IndirectDispatch[0] = groups;
+            gDispatch.IndirectDispatch[1] = 1u;
+            gDispatch.IndirectDispatch[2] = 1u;
+        }
     }
 }
 
-// #14 BisectorIndexation — per slot. Bins live bisectors into the index streams
+// #13 BisectorIndexation — per slot. Bins live bisectors into the index streams
 // and drives the indirect draw: atomicAdd 3 to indexCount per bisector
 // (3 indices/triangle), storing the slot at the returned index. HeapID 0 == free
 // slot, skipped (port-notes §2 K14 / §10 Q6). Emits the 5-word
@@ -2815,7 +2972,7 @@ void Kernel_BisectorIndexation()
     }
 }
 
-// #15 PrepareBisectorIndirect — single thread, dispatched once per update directly
+// #14 PrepareBisectorIndirect — single thread, dispatched once per update directly
 // after BisectorIndexation. Clamps every draw record (see below) and promotes
 // the live-bisector draw count into dispatch slot 0, which the VertexEval dispatch
 // that follows reads — the loop-back step that keeps the pipeline GPU-driven
@@ -2858,7 +3015,7 @@ void Kernel_PrepareBisectorIndirect()
     gDispatch.IndirectDispatch[8] = 1u;
 }
 
-// #22 ValidateCompactStream — per compact index, debug, indirect over the LIVE-set width. Runs at
+// #21 ValidateCompactStream — per compact index, debug, indirect over the LIVE-set width. Runs at
 // the HEAD of the update, before any kernel has touched the tree, because that is the only point
 // where the state the frame's indirect-over-live kernels dereference still exists.
 //
@@ -3196,7 +3353,7 @@ void Kernel_ValidateCompactStream()
         atomicAdd(gValidation.Validation[CBT_VALIDATION_COMPACT_COUNTER], 1u);
 }
 
-// #16 Validate — per slot, debug. Four independent invariants: (1) neighbor
+// #15 Validate — per slot, debug. Four independent invariants: (1) neighbor
 // link reciprocity over the final NEXT buffer, (2) the FreeCount budget never
 // negative (thread 0), (3) the zombie invariant bit-set XOR HeapID!=0
 // (port-notes §2 K16 / §8.5, task §1 Validate), (4) the compact stream's
@@ -3307,7 +3464,7 @@ void Kernel_Validate()
     }
 }
 
-// #17 VertexEval — per bisector. LEB-decodes the HeapID into 3 corner barycentric
+// #16 VertexEval — per bisector. LEB-decodes the HeapID into 3 corner barycentric
 // weights, then the domain adapter (cbt_domain.glsl) maps them to world positions.
 // Writes CurrentVertexBuffer (world position + uv; Classify + the vertex modifier read
 // it). pc.domainMode picks planar (unit-square + heightmap) vs spherical (cube-sphere).
@@ -3694,7 +3851,7 @@ bool CBT_RegionFreeSelected(uint rootIndex)
     return rootIndex < 32u && ((pc.regionFreeMask >> rootIndex) & 1u) != 0u;
 }
 
-// #18 RegionFreeClear — per slot (whole pool). Frees every live bisector whose root is in the
+// #17 RegionFreeClear — per slot (whole pool). Frees every live bisector whose root is in the
 // free mask back to nothing: HeapID 0, occupancy bit cleared, flags/state reset. Thread 0 also
 // zeroes the alloc cursor so the SEED kernel's free-slot decode starts fresh. The neighbor buffers
 // are left as-is (stale links into these now-free slots are skipped by every consumer's free-slot
@@ -3749,7 +3906,7 @@ void Kernel_RegionFreeClear()
     gBisector.Bisector[slot].problematicNeighbor = CBT_INVALID_POINTER;
 }
 
-// #19 RegionFreeSeed — per root (rootCount threads). Each selected root decodes ONE free slot
+// #18 RegionFreeSeed — per root (rootCount threads). Each selected root decodes ONE free slot
 // (the reference bit-complement decoder, off the reduce that ran after CLEAR, so distinct cursor
 // offsets map to distinct free slots — the Allocate pattern) and seeds the base bisector there:
 // HeapID = 2^baseDepth + r, occupancy bit set, BisectorData initialized. The slot is recorded in
@@ -3784,7 +3941,7 @@ void Kernel_RegionFreeSeed()
     gQueue.WorkQueue[CBT_WQ_REGION_ROOT_SLOT + r] = int(slot);
 }
 
-// #20 RegionFreeLink — per root (rootCount threads). Wires each reseeded base root's three neighbor
+// #19 RegionFreeLink — per root (rootCount threads). Wires each reseeded base root's three neighbor
 // links into the CURRENT neighbor buffer (the one next frame's Classify reads, then copies to NEXT
 // before Bisect). A neighbor root that was ALSO reseeded gets its decoded slot (reciprocal base
 // twin); a neighbor root NOT in the free set gets INVALID — the boundary that keeps the free
@@ -3856,7 +4013,6 @@ void main()
     case K_PREPARE_SIMPLIFY: Kernel_PrepareSimplify(); break;
     case K_SIMPLIFY: Kernel_Simplify(); break;
     case K_PROPAGATE_SIMPLIFY: Kernel_PropagateSimplify(); break;
-    case K_REDUCE_PREPASS: Kernel_ReducePrePass(); break;
     case K_REDUCE_FIRST: Kernel_ReduceFirstPass(); break;
     case K_REDUCE_SECOND: Kernel_ReduceSecondPass(); break;
     case K_BISECTOR_INDEXATION: Kernel_BisectorIndexation(); break;

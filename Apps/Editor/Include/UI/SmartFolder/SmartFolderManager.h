@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Events/Event.h"
 #include "UI/SmartFolder/SmartFolder.h"
 #include <functional>
 #include <memory>
@@ -60,6 +61,7 @@ private:
     std::vector<SmartFolder> m_SmartFolders;
     std::filesystem::path m_ProjectRoot;
     ChangeCallback m_OnChanged;
+    EventSubscription m_RepairedSubscription;
 };
 
 } // namespace GameEngine

@@ -13,6 +13,12 @@ GE_REFLECT_ENUM_TABLE_BEGIN(Team)
     GE_REFLECT_ENUM_TABLE_VALUE("Red", 0)
     GE_REFLECT_ENUM_TABLE_VALUE("Blue", 1)
 GE_REFLECT_ENUM_TABLE_END()
+#undef Red
+#undef Blue
+GE_REFLECT_ENUM_CHECK_BEGIN(Team)
+    GE_REFLECT_ENUM_CHECK_VALUE(Red)
+    GE_REFLECT_ENUM_CHECK_VALUE(Blue)
+GE_REFLECT_ENUM_CHECK_END()
 
 GE_REGISTER_COMPONENT_BEGIN(Game::Combat::Weapon)
     GE_REGISTER_COMPONENT_FIELD(Game::Combat::Weapon, Damage)
@@ -30,3 +36,19 @@ GE_REFLECT_FIELD_FLAGS(Game::Health, LiveHandle, ::GameEngine::ECS::FieldFlags::
 GE_REFLECT_FIELD_TOOLTIP(Game::Health, Max, "Upper \"bound\".");
 GE_REFLECT_FIELD_RANGE(Game::Health, Current, 0.0f, 100.0f);
 GE_REFLECT_ENUM_FIELD(Game::Health, Side, Team)
+
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4101 4189)
+#endif
+namespace ge_member_count_1 {
+#line 3 "{components}/Combat/Weapon.hpp"
+template <class ge_component> auto ge_write_each_member_as_a_type_and_a_name_without_a_macro_or_an_if(ge_component* ge_value) { [[maybe_unused]] auto& [ge_member_0, ge_member_1] = *ge_value; } using ge_checked = decltype(ge_write_each_member_as_a_type_and_a_name_without_a_macro_or_an_if(static_cast<::Game::Combat::Weapon*>(nullptr)));
+}
+namespace ge_member_count_2 {
+#line 7 "{components}/Health.h"
+template <class ge_component> auto ge_write_each_member_as_a_type_and_a_name_without_a_macro_or_an_if(ge_component* ge_value) { [[maybe_unused]] auto& [ge_member_0, ge_member_1, ge_member_2, ge_member_3, ge_member_4] = *ge_value; } using ge_checked = decltype(ge_write_each_member_as_a_type_and_a_name_without_a_macro_or_an_if(static_cast<::Game::Health*>(nullptr)));
+}
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif

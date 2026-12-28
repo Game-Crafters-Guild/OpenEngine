@@ -3,6 +3,7 @@
 #include "Graph/SgGraphModelBridge.h"
 #include "Rendering/Geometry/VertexAttributeFlags.h"
 #include "Rendering/Materials/Shader/ShaderComposer.h"
+#include "Rendering/Materials/UserKeyword.h"
 #include "Rendering/ShaderGraph/SgGraphCompiler.h"
 #include "Rendering/ShaderGraph/SgGraphFileIO.h"
 #include "Rendering/ShaderGraph/SgPropertyBinding.h"
@@ -10,15 +11,16 @@
 #include "Logger/Logger.h"
 #include "Rendering/ShaderGraph/SgPseudoNodes.h"
 #include "Rendering/ShaderGraph/SgTagParser.h"
+#include "Types/FlatMap.h"
 #include "Types/Fnv1a.h"
 #include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <iomanip>
 #include <sstream>
 #include <system_error>
-#include <unordered_set>
 
 namespace GameEngine::Engine::Renderer
 {
@@ -69,34 +71,73 @@ std::filesystem::path FindProjectNodesRoot(const std::filesystem::path& graphGls
     return {};
 }
 
-void CollectNodeIncludeFiles(const ShaderGraph::SgGraphDocument& doc,
-                             const ShaderGraph::SgNodeLibraryIndex& library,
-                             std::vector<std::string>& outIncludes)
+constexpr uint8_t kIncludeVertexStage = 1u << 0;
+constexpr uint8_t kIncludeFragmentStage = 1u << 1;
+constexpr uint8_t kIncludeBothStages = kIncludeVertexStage | kIncludeFragmentStage;
+
+uint8_t NodeStageMask(const ShaderGraph::SgNodeDefinition& definition)
 {
-    std::unordered_set<std::string> seen;
-    for (const auto& node : doc.Nodes)
+    if (definition.Overloads.empty())
+        return kIncludeBothStages;
+
+    uint8_t stageMask = 0;
+    for (const ShaderGraph::SgNodeOverload& overload : definition.Overloads)
+    {
+        switch (overload.Stage)
+        {
+        case ShaderGraph::SgShaderStage::Vertex:
+            stageMask |= kIncludeVertexStage;
+            break;
+        case ShaderGraph::SgShaderStage::Fragment:
+            stageMask |= kIncludeFragmentStage;
+            break;
+        case ShaderGraph::SgShaderStage::Any:
+            stageMask |= kIncludeBothStages;
+            break;
+        }
+    }
+    return stageMask;
+}
+
+FlatMap<std::string, uint8_t> CollectNodeIncludeFiles(const ShaderGraph::SgGraphDocument& doc,
+                                                      const ShaderGraph::SgNodeLibraryIndex& library)
+{
+    FlatMap<std::string, uint8_t> includesByFile;
+    for (const ShaderGraph::SgGraphNode& node : doc.Nodes)
     {
         const std::string typeId = ShaderGraph::ResolveNodeTypeAlias(node.TypeId);
-        const auto it = library.NodesByType.find(typeId);
-        if (it == library.NodesByType.end())
+        const auto found = library.NodesByType.find(typeId);
+        if (found == library.NodesByType.end())
             continue;
-        const std::string& sourceFile = it->second.SourceFile;
-        if (sourceFile.empty() || !seen.insert(sourceFile).second)
+        const std::string& sourceFile = found->second.SourceFile;
+        if (sourceFile.empty())
             continue;
-        outIncludes.push_back(sourceFile);
+        includesByFile.GetOrInsert(sourceFile) |= NodeStageMask(found->second);
     }
-    std::sort(outIncludes.begin(), outIncludes.end());
+    return includesByFile;
 }
 
 std::string IncludeLineForSourceFile(const std::string& sourceFile)
 {
     const std::filesystem::path nodesRoot = ShaderGraph::GetEngineGraphNodesRoot();
-    const std::filesystem::path sourcePath(sourceFile);
-    std::error_code ec;
-    const std::filesystem::path relativePath = std::filesystem::relative(sourcePath, nodesRoot, ec);
-    if (!ec && !relativePath.empty())
-        return "#include \"" + relativePath.generic_string() + "\"\n";
-    return "#include \"" + sourcePath.generic_string() + "\"\n";
+    const std::filesystem::path sourcePath = PathFromUtf8(sourceFile);
+    std::error_code errorCode;
+    const std::filesystem::path relativePath = std::filesystem::relative(sourcePath, nodesRoot, errorCode);
+    if (!errorCode && !relativePath.empty())
+        return "#include \"" + PathToUtf8(relativePath) + "\"\n";
+    return "#include \"" + PathToUtf8(sourcePath) + "\"\n";
+}
+
+// Wrap a helper file when every referenced node from that file restricts itself to one stage.
+std::string StageGuardedIncludeLine(const std::string& sourceFile, uint8_t stageMask)
+{
+    const std::string includeLine = IncludeLineForSourceFile(sourceFile);
+    const std::string stageDefine(Rendering::kStageVertexDefine);
+    if (stageMask == kIncludeVertexStage)
+        return "#ifdef " + stageDefine + "\n" + includeLine + "#endif // " + stageDefine + "\n";
+    if (stageMask == kIncludeFragmentStage)
+        return "#ifndef " + stageDefine + "\n" + includeLine + "#endif // !" + stageDefine + "\n";
+    return includeLine;
 }
 
 std::string BuildMaterializedBody(const ShaderGraph::SgGraphDocument& doc,
@@ -104,13 +145,12 @@ std::string BuildMaterializedBody(const ShaderGraph::SgGraphDocument& doc,
                                   const std::string& compiledBody,
                                   [[maybe_unused]] std::vector<std::string>& outErrors)
 {
-    std::vector<std::string> includes;
-    CollectNodeIncludeFiles(doc, library, includes);
+    const FlatMap<std::string, uint8_t> includes = CollectNodeIncludeFiles(doc, library);
 
     std::ostringstream body;
-    for (const std::string& includePath : includes)
-        body << IncludeLineForSourceFile(includePath);
-    if (!includes.empty())
+    for (const auto& [includePath, stageMask] : includes)
+        body << StageGuardedIncludeLine(includePath, stageMask);
+    if (!includes.Empty())
         body << '\n';
     body << compiledBody;
     return body.str();
@@ -217,7 +257,7 @@ bool IsGraphLivePreviewMaterialPath(const std::filesystem::path& materialAssetPa
     bool sawGenerated = false;
     for (const auto& part : materialAssetPath)
     {
-        const std::string lower = ToLowerAscii(part.string());
+        const std::string lower = ToLowerAscii(PathToNativeUtf8(part));
         if (lower == "generated")
         {
             sawGenerated = true;
@@ -228,7 +268,7 @@ bool IsGraphLivePreviewMaterialPath(const std::filesystem::path& materialAssetPa
         sawGenerated = false;
     }
 
-    const std::string stem = ToLowerAscii(materialAssetPath.stem().string());
+    const std::string stem = ToLowerAscii(PathToNativeUtf8(materialAssetPath.stem()));
     return stem.rfind("live_preview", 0) == 0;
 }
 
@@ -250,7 +290,7 @@ GameEngine::Rendering::VertexAttributeFlags InferVertexAttributeFlagsFromDocumen
     // The chain searches the material's directory first, so a surface beside the material is the one it
     // resolved. A surface it found under another root is not a graph surface of this material.
     const std::filesystem::path surfacePath =
-        (materialAssetPath.parent_path() / doc.surfaceShader).lexically_normal();
+        (materialAssetPath.parent_path() / PathFromUtf8(doc.surfaceShader)).lexically_normal();
     std::error_code ec;
     if (std::filesystem::absolute(surfacePath, ec).lexically_normal() != resolvedSurfacePath.lexically_normal())
         return VertexAttributeFlags::StandardMesh;
@@ -274,7 +314,7 @@ GameEngine::Rendering::VertexAttributeFlags InferVertexAttributeFlagsFromDocumen
 
 bool IsShaderGraphSurfacePath(const std::filesystem::path& surfaceShaderPath)
 {
-    if (surfaceShaderPath.empty() || !std::filesystem::exists(surfaceShaderPath))
+    if (surfaceShaderPath.empty())
         return false;
     std::string source;
     if (!ReadFileTextShared(surfaceShaderPath, source))
@@ -284,7 +324,7 @@ bool IsShaderGraphSurfacePath(const std::filesystem::path& surfaceShaderPath)
 
 bool IsAlreadyMaterializedGraphSurface(const std::filesystem::path& surfaceShaderPath)
 {
-    if (surfaceShaderPath.empty() || !std::filesystem::exists(surfaceShaderPath))
+    if (surfaceShaderPath.empty())
         return false;
     std::string source;
     if (!ReadFileTextShared(surfaceShaderPath, source))
@@ -307,7 +347,7 @@ bool ResolveSurfaceShaderFromGraph(MaterialDocument& doc,
 
     if (!doc.surfaceGraphGuid.empty() || !doc.surfaceGraph.empty())
     {
-        std::filesystem::path graphPath = doc.surfaceGraph;
+        std::filesystem::path graphPath = PathFromUtf8(doc.surfaceGraph);
         if (graphPath.empty())
         {
             outErrors.push_back("ShaderGraphMaterial: surfaceGraphGuid set but path could not be resolved.");
@@ -318,7 +358,7 @@ bool ResolveSurfaceShaderFromGraph(MaterialDocument& doc,
 
         outGraphPath = graphPath;
 
-        doc.surfaceShader = std::filesystem::relative(graphPath, materialPath.parent_path()).generic_string();
+        doc.surfaceShader = PathToUtf8(std::filesystem::relative(graphPath, materialPath.parent_path()));
         doc.surfaceGraph.clear();
         doc.surfaceGraphGuid.clear();
     }
@@ -326,7 +366,7 @@ bool ResolveSurfaceShaderFromGraph(MaterialDocument& doc,
     if (doc.surfaceShader.empty())
         return true;
 
-    std::filesystem::path surfacePath = doc.surfaceShader;
+    std::filesystem::path surfacePath = PathFromUtf8(doc.surfaceShader);
     if (!surfacePath.is_absolute())
         surfacePath = (materialPath.parent_path() / surfacePath).lexically_normal();
 
@@ -372,7 +412,7 @@ bool PrepareMaterialDocumentForShaderPackage(
             "(expected '<exe dir>/Assets/Shaders/Graph/Nodes') — graph material '{}' will fail to "
             "resolve its node helper includes. The tree is staged next to the runtime by the "
             "build (ge_stage_shader_graph_nodes).",
-            materialPath.string());
+            PathToNativeUtf8(materialPath));
     }
     else
     {
@@ -422,7 +462,7 @@ bool PrepareMaterialDocumentForShaderPackage(
     if (std::find(context.IncludeDirs.begin(), context.IncludeDirs.end(), context.CacheRoot)
         == context.IncludeDirs.end())
         context.IncludeDirs.push_back(context.CacheRoot);
-    doc.surfaceShader = materializedPath.generic_string();
+    doc.surfaceShader = PathToUtf8(materializedPath);
     return true;
 }
 
@@ -493,7 +533,7 @@ bool WriteMaterializedShaderGraphSurfaceFromFile(const std::filesystem::path& gr
     const auto nodesRoot = FindProjectNodesRoot(graphGlslPath);
     const auto& library = ShaderGraph::GetSharedNodeLibraryIndex(nodesRoot);
     const std::string graphName = file.Document.GraphName.empty()
-                                      ? graphGlslPath.stem().string()
+                                      ? PathToNativeUtf8(graphGlslPath.stem())
                                       : file.Document.GraphName;
     return WriteMaterializedShaderGraphSurface(file.Document, graphName, outputGlslPath, library,
                                                outErrors);

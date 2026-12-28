@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <gtest/gtest.h>
+#include <utility>
 #include <vector>
 
 #include "Core/Application.h"
@@ -11,6 +12,7 @@
 
 #include "Components/Rendering/LocalBounds.h"
 #include "Components/Rendering/MeshRenderer.h"
+#include "Components/RuntimeOnlyEntity.h"
 #include "Engine/Rendering/PrimitiveGenerator.h"
 #include "Components/Spline/SplineFence.h"
 #include "Components/Terrain/Terrain.h"
@@ -19,14 +21,18 @@
 #include "ECS/Entity.h"
 #include "ECSModules/Rendering/Systems/RenderExtractionSystem.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/WorldPosition.h"
+#include "PagedTiledTerrain.h"
 #include "SplineLayout/CenterlineSampling.h"
 #include "SplineLayout/FenceLayout.h"
+#include "SettledConformRay.h"
 #include "SplineRecipes/SplineSurfaceConform.h"
 #include "Scene/SceneTlas.h"
 #include "Scripting/ScriptsConfig.h"
 #include "Spline/SplineData.h"
 #include "Spline/SplineEvaluator.h"
 #include "Terrain/TerrainTypes.h"
+#include "TerrainECS/SurfaceHeightQuery.h"
 #include "TerrainECS/TerrainService.h"
 
 using GameEngine::ApplicationConfig;
@@ -43,10 +49,13 @@ using GameEngine::Mathematics::Vector3;
 using GameEngine::SplineLayout::BuildFenceLayout;
 using GameEngine::SplineLayout::CenterlineSampleCount;
 using GameEngine::SplineLayout::CenterSample;
-using GameEngine::SplineRecipes::ConformRayDown;
 using GameEngine::SplineLayout::FenceLayoutParams;
 using GameEngine::SplineLayout::FenceLayoutResult;
 using GameEngine::SplineLayout::FencePieceBounds;
+using GameEngine::SplineRecipes::Test::SettledConformRayDown;
+using GameEngine::TerrainECS::Test::CreatePagedTiledTerrain;
+using GameEngine::TerrainECS::Test::PagedTiledTerrain;
+using GameEngine::TerrainECS::Test::StreamPagesUntilTheCameraPageLands;
 
 namespace
 {
@@ -136,24 +145,32 @@ class FenceConformTargetTests : public ::testing::Test
     // above, so nothing but a down-ray that accepts scenery can land on it. It is the
     // built-in unit cube scaled to the canopy's box: a renderer with a CPU mesh, the
     // only kind of renderer a conform ray lands on.
-    static void CreateCanopyOver(World& world, float centerX, float halfX)
+    static GameEngine::ECS::EntityHandle CreateCanopyOver(World& world, float centerX, float halfX)
+    {
+        const float halfY = 2.0f;
+        return CreateBox(world, GameEngine::Mathematics::WorldPosition{centerX, kCanopyTopY - halfY, 0.0},
+                  Vector3(halfX, halfY, 4.0f));
+    }
+
+    // The built-in cube scaled to a box, registered for the conform ray.
+    static GameEngine::ECS::EntityHandle CreateBox(World& world, const GameEngine::Mathematics::WorldPosition& center,
+                                                   const Vector3& halfExtents)
     {
         Entity canopy = world.Create();
         GameEngine::Components::MeshRenderer renderer{};
         renderer.modelAssetGuid.Set(GameEngine::Engine::Renderer::PrimitiveGenerator::CubeGuid());
         canopy.Set(renderer);
 
-        const float halfY = 2.0f;
         GameEngine::Components::LocalBounds bounds{};
         bounds.Box.center = {0.0f, 0.0f, 0.0f};
         bounds.Box.halfExtents = {0.5f, 0.5f, 0.5f};
         canopy.Set(bounds);
 
         WorldTransform xf{};
-        xf.Basis[0].x = 2.0f * halfX;
-        xf.Basis[1].y = 2.0f * halfY;
-        xf.Basis[2].z = 8.0f;
-        xf.Position = GameEngine::Mathematics::WorldPosition{centerX, kCanopyTopY - halfY, 0.0};
+        xf.Basis[0].x = 2.0f * halfExtents.x;
+        xf.Basis[1].y = 2.0f * halfExtents.y;
+        xf.Basis[2].z = 2.0f * halfExtents.z;
+        xf.Position = center;
         canopy.Set(xf);
         world.ProcessCommands();
 
@@ -164,10 +181,11 @@ class FenceConformTargetTests : public ::testing::Test
         rec.worldTransform.Version = 1u;
         rec.hasBounds = true;
         rec.bounds.Box.center = {0.0f, 0.0f, 0.0f};
-        rec.bounds.Box.halfExtents = {halfX, halfY, 4.0f};
+        rec.bounds.Box.halfExtents = {halfExtents.x, halfExtents.y, halfExtents.z};
 
         std::vector<RenderExtractionSystem::WorldRenderableRecord> records{rec};
         GameEngine::Scene::GetSceneTlas(world).SyncFromRecords(records);
+        return canopy.GetHandle();
     }
 
     // A straight two-point fence line on the ground: one run, no corners, so
@@ -211,8 +229,8 @@ class FenceConformTargetTests : public ::testing::Test
             sample.Normal = worldUp;
             Vector3 hit;
             Vector3 hitNormal;
-            if (GameEngine::SplineRecipes::ConformRayDown(world, GameEngine::Mathematics::WorldPosition{}, sample.Pos, {}, hit, &hitNormal, nullptr,
-                               recipe.ConformTarget))
+            if (SettledConformRayDown(world, GameEngine::Mathematics::WorldPosition{}, sample.Pos, hit, &hitNormal, nullptr,
+                                      recipe.ConformTarget))
                 sample.Pos.y = hit.y;
             else
                 sample.SurfaceValid = false;
@@ -246,7 +264,7 @@ class FenceConformTargetTests : public ::testing::Test
         {
             Vector3 hit;
             Vector3 hitNormal;
-            if (!GameEngine::SplineRecipes::ConformRayDown(world, GameEngine::Mathematics::WorldPosition{}, at, {}, hit, &hitNormal, nullptr, target))
+            if (!SettledConformRayDown(world, GameEngine::Mathematics::WorldPosition{}, at, hit, &hitNormal, nullptr, target))
                 return false;
             outAltitude = hit.y;
             outNormal = hitNormal;
@@ -353,6 +371,106 @@ TEST_F(FenceConformTargetTests, WithNothingOverheadBothTargetsBuildTheSameFence)
         EXPECT_NEAR(a.Layout.Stations[i].Pose.Base.y, b.Layout.Stations[i].Pose.Base.y, 1.0e-4f)
             << "station " << i << " disagrees between the two targets over bare terrain";
     }
+}
+
+// A slab stands on coarse terrain far from the camera, and the finest terrain there is above the slab's top. A ray
+// reads no page: it stops on the slab and counts as coarse, so its recipe builds again when the page lands. Then
+// it stops on the terrain.
+TEST_F(FenceConformTargetTests, ASceneRayOnAMeshOverCoarseTerrainCountsAsCoarseUntilTheFinestPageLands)
+{
+    using namespace GameEngine::TerrainECS;
+    using GameEngine::Mathematics::WorldPosition;
+    World* world = GetWorld();
+    ASSERT_NE(world, nullptr);
+    TerrainService& service = TerrainService::Get();
+    constexpr float kLineZ = 301.5f;
+    const Vector3 camera(500.0f, 50.0f, kLineZ);
+    const auto heightAt = [&service](const PagedTiledTerrain& paged, const WorldTransform& transform, float x)
+    {
+        SurfaceHeightSample sample;
+        EXPECT_TRUE(service.SurfaceQuery(paged.Component, transform)
+                        .SampleHeight(WorldPosition{x, 0.0, kLineZ}, SurfaceHeightPolicy::AcceptCoarse, sample));
+        return sample;
+    };
+    const auto addTerrain = [world](const PagedTiledTerrain& paged)
+    {
+        WorldTransform transform{};
+        transform.Position = WorldPosition{paged.Component.SizeX * 0.5, 0.0, paged.Component.SizeZ * 0.5};
+        Entity entity = world->Create();
+        entity.Set(paged.Component);
+        entity.Set(transform);
+        world->ProcessCommands();
+        return transform;
+    };
+
+    // One terrain gives the finest heights along a line; a second one, the same bytes with its finest pages not
+    // loaded, is the case. Coarse pages land on workers, so two terrains can hold different ones: the case takes its
+    // coarse heights from the terrain that it casts at.
+    PagedTiledTerrain survey = CreatePagedTiledTerrain(service, 2048.0f, 1024.0f, 16.0f);
+    survey.Request.GpuPages = false;
+    ASSERT_TRUE(StreamPagesUntilTheCameraPageLands(service, survey, camera));
+    const WorldTransform surveyTransform = addTerrain(survey);
+    std::vector<std::pair<float, float>> finestHeights;
+    for (float x = 1400.5f; x < 1900.0f; x += 7.0f)
+    {
+        ASSERT_TRUE(FetchFinestSurfaceHeightPage(*world, WorldPosition{x, 0.0, kLineZ}));
+        finestHeights.emplace_back(x, heightAt(survey, surveyTransform, x).Height);
+    }
+    world->Clear();
+
+    PagedTiledTerrain paged = CreatePagedTiledTerrain(service, 2048.0f, 1024.0f, 16.0f);
+    paged.Request.GpuPages = false;
+    ASSERT_TRUE(StreamPagesUntilTheCameraPageLands(service, paged, camera));
+    const WorldTransform transform = addTerrain(paged);
+    float probeX = 0.0f;
+    float coarseY = 0.0f;
+    float finestY = 0.0f;
+    for (const auto& [x, finest] : finestHeights)
+    {
+        const SurfaceHeightSample coarse = heightAt(paged, transform, x);
+        ASSERT_EQ(coarse.Detail, SurfaceHeightDetail::Coarse) << "the finest page at " << x << " is loaded";
+        if (finest - coarse.Height > finestY - coarseY)
+        {
+            probeX = x;
+            coarseY = coarse.Height;
+            finestY = finest;
+        }
+    }
+    ASSERT_GT(finestY - coarseY, 0.4f) << "no surveyed point has its finest height above its coarse one";
+    const float slabTopY = 0.5f * (coarseY + finestY);
+    CreateBox(*world, WorldPosition{probeX, slabTopY - 1.0f, kLineZ}, Vector3(2.0f, 1.0f, 2.0f));
+
+    Vector3 hit;
+    GameEngine::SplineRecipes::ConformMissTally tally;
+    ASSERT_TRUE(SettledConformRayDown(*world, WorldPosition{}, Vector3(probeX, 0.0f, kLineZ), hit, nullptr, &tally,
+                                      SplineConformTarget::Scene));
+    EXPECT_NEAR(hit.y, slabTopY, 0.01f);
+    EXPECT_EQ(tally.CoarseHeights, 1u) << "the recipe does not follow the page under the slab";
+    EXPECT_EQ(heightAt(paged, transform, probeX).Detail, SurfaceHeightDetail::Coarse) << "the ray read a page";
+
+    ASSERT_TRUE(FetchFinestSurfaceHeightPage(*world, WorldPosition{probeX, 0.0, kLineZ}));
+    tally = {};
+    ASSERT_TRUE(SettledConformRayDown(*world, WorldPosition{}, Vector3(probeX, 0.0f, kLineZ), hit, nullptr, &tally,
+                                      SplineConformTarget::Scene));
+    EXPECT_NEAR(hit.y, finestY, 0.05f) << "the ray stopped on the slab at " << slabTopY;
+    EXPECT_EQ(tally.CoarseHeights, 0u);
+}
+
+// A recipe's pieces are never the ground of a recipe: the ray passes through a generated box to the terrain, and stops
+// on the same box when a scene holds it.
+TEST_F(FenceConformTargetTests, AConformRayPassesThroughGeneratedPieces)
+{
+    World* world = GetWorld();
+    CreateFlatTerrain(*world);
+    const GameEngine::ECS::EntityHandle canopy = CreateCanopyOver(*world, 0.0f, 4.0f);
+    const Vector3 sample(1.0f, kGroundY, 1.0f);
+    Vector3 hit;
+    ASSERT_TRUE(SettledConformRayDown(*world, GameEngine::Mathematics::WorldPosition{}, sample, hit));
+    ASSERT_NEAR(hit.y, kCanopyTopY, 1.0e-3f);
+
+    world->AddComponentImmediate(canopy, GameEngine::Components::RuntimeOnlyEntity{});
+    ASSERT_TRUE(SettledConformRayDown(*world, GameEngine::Mathematics::WorldPosition{}, sample, hit));
+    EXPECT_NEAR(hit.y, kGroundY, 1.0e-3f) << "the ray stopped on a generated piece";
 }
 
 // The default is unchanged in every direction: a fence recipe that says nothing

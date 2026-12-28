@@ -1,10 +1,11 @@
 #include "Rendering/ShaderGraph/SgTagParser.h"
 
 #include "Rendering/ShaderGraph/SgGlslSignatureReader.h"
+#include "Types/PathUtils.h"
 
+#include "FileSystem/SharedFileRead.h"
 #include "Types/StringUtils.h"
 
-#include <fstream>
 #include <ranges>
 #include <sstream>
 #include <string_view>
@@ -172,10 +173,13 @@ std::vector<std::pair<std::string, std::string>> ParseTagAttributes(const std::s
     if (!body.starts_with("@"))
         return attrs;
 
-    if (body.starts_with("@sgnode"))
+    constexpr std::string_view kSgNodeTag = "@sgnode";
+    if (body.starts_with(kSgNodeTag) &&
+        (body.size() == kSgNodeTag.size() ||
+         std::isspace(static_cast<unsigned char>(body[kSgNodeTag.size()]))))
     {
         attrs.emplace_back("kind", "sgnode");
-        attrs.emplace_back("arg0", TrimWhitespace(body.substr(7)));
+        attrs.emplace_back("arg0", TrimWhitespace(body.substr(kSgNodeTag.size())));
         return attrs;
     }
 
@@ -225,6 +229,173 @@ std::optional<std::string> FindTagValue(const std::vector<std::pair<std::string,
     return FindTagAttribute(attrs, "arg0");
 }
 
+SgShaderStage ParseHelperNodeStage(std::string_view stageText)
+{
+    if (stageText == "vertex")
+        return SgShaderStage::Vertex;
+    if (stageText == "fragment")
+        return SgShaderStage::Fragment;
+    return SgShaderStage::Any;
+}
+
+// Reads @keywords from either `keywords=...` or space-separated positional tokens (`arg0`, `arg1`, ...).
+std::string FindKeywordsValue(const std::vector<std::pair<std::string, std::string>>& attrs)
+{
+    if (const std::optional<std::string> named = FindTagAttribute(attrs, "keywords"))
+        return Unquote(*named);
+
+    std::vector<std::string> tokens;
+    for (std::size_t index = 0;; ++index)
+    {
+        const std::optional<std::string> token = FindTagAttribute(attrs, "arg" + std::to_string(index));
+        if (!token)
+            break;
+        tokens.push_back(Unquote(*token));
+    }
+    return Join(tokens, " ");
+}
+
+struct ParsedPortTag
+{
+    std::string Name;
+    std::string DisplayName;
+    std::string DefaultRaw;
+    std::string RangeMin;
+    std::string RangeMax;
+    std::string Hint;
+    bool Hidden = false;
+};
+
+bool IsQuotedToken(std::string_view token)
+{
+    return token.size() >= 2 &&
+           ((token.front() == '"' && token.back() == '"') ||
+            (token.front() == '\'' && token.back() == '\''));
+}
+
+// A bare key=value runs to the next key=, so a trailing `hidden` flag word rides along at the end.
+std::string PeelTrailingHiddenFlag(std::string_view rawValue, bool& outHidden)
+{
+    const std::string_view trimmed = TrimWhitespaceView(rawValue);
+    if (IsQuotedToken(trimmed))
+        return Unquote(trimmed);
+
+    std::string_view value = trimmed;
+    for (;;)
+    {
+        const std::size_t space = value.find_last_of(" \t");
+        if (space == std::string_view::npos)
+            break;
+        const std::string_view tail = TrimWhitespaceView(value.substr(space + 1));
+        if (tail != "hidden")
+            break;
+        outHidden = true;
+        value = TrimWhitespaceView(value.substr(0, space));
+    }
+    return std::string(value);
+}
+
+std::optional<ParsedPortTag> ParsePortTag(const std::vector<std::pair<std::string, std::string>>& attrs)
+{
+    const std::optional<std::string> name = FindTagAttribute(attrs, "arg0");
+    if (!name || name->empty())
+        return std::nullopt;
+
+    ParsedPortTag tag;
+    tag.Name = Unquote(*name);
+    if (tag.Name.empty())
+        return std::nullopt;
+
+    for (std::size_t index = 1;; ++index)
+    {
+        const std::optional<std::string> positional = FindTagAttribute(attrs, "arg" + std::to_string(index));
+        if (!positional)
+            break;
+        if (!IsQuotedToken(*positional) && *positional == "hidden")
+            tag.Hidden = true;
+        else if (tag.DisplayName.empty())
+            tag.DisplayName = Unquote(*positional);
+    }
+
+    for (const auto& [key, rawValue] : attrs)
+    {
+        if (key == "kind" || key.starts_with("arg"))
+            continue;
+        const std::string value = PeelTrailingHiddenFlag(rawValue, tag.Hidden);
+        if (key == "default")
+            tag.DefaultRaw = value;
+        else if (key == "hint")
+            tag.Hint = value;
+        else if (key == "range")
+        {
+            const std::size_t comma = value.find(',');
+            if (comma != std::string::npos && value.find(',', comma + 1) == std::string::npos)
+            {
+                const std::string rangeMin = TrimWhitespace(value.substr(0, comma));
+                const std::string rangeMax = TrimWhitespace(value.substr(comma + 1));
+                if (!rangeMin.empty() && !rangeMax.empty())
+                {
+                    tag.RangeMin = rangeMin;
+                    tag.RangeMax = rangeMax;
+                }
+            }
+        }
+        else if (key == "hidden")
+            tag.Hidden = EqualsIgnoreCase(value, "true") || value == "1" || EqualsIgnoreCase(value, "yes");
+    }
+
+    return tag;
+}
+
+const ParsedPortTag* FindLastPortTag(const std::vector<ParsedPortTag>& tags, std::string_view name)
+{
+    for (auto it = tags.rbegin(); it != tags.rend(); ++it)
+    {
+        if (it->Name == name)
+            return &(*it);
+    }
+    return nullptr;
+}
+
+void ApplyPortTagsToOverload(SgNodeOverload& overload, const std::vector<ParsedPortTag>& paramTags,
+                             const std::vector<ParsedPortTag>& outTags)
+{
+    for (SgPortMeta& input : overload.Inputs)
+    {
+        const ParsedPortTag* tag = FindLastPortTag(paramTags, input.Name);
+        if (!tag)
+            continue;
+        if (!tag->DisplayName.empty())
+            input.DisplayName = tag->DisplayName;
+        if (!tag->DefaultRaw.empty())
+            input.DefaultExpression = FormatPortDefaultExpression(tag->DefaultRaw, input.GlslType);
+        if (!tag->RangeMin.empty() && !tag->RangeMax.empty())
+        {
+            input.RangeMin = tag->RangeMin;
+            input.RangeMax = tag->RangeMax;
+        }
+        if (!tag->Hint.empty())
+            input.Hint = tag->Hint;
+        if (tag->Hidden)
+            input.Hidden = true;
+    }
+
+    for (SgPortMeta& output : overload.Outputs)
+    {
+        const ParsedPortTag* tag = FindLastPortTag(outTags, output.Name);
+        if (!tag && overload.Outputs.size() == 1 && output.Name == "result" && outTags.size() == 1)
+            tag = &outTags.front();
+        if (!tag)
+            continue;
+        if (!tag->DisplayName.empty())
+            output.DisplayName = tag->DisplayName;
+        if (!tag->Hint.empty())
+            output.Hint = tag->Hint;
+        if (tag->Hidden)
+            output.Hidden = true;
+    }
+}
+
 } // namespace
 
 bool IsShaderGraphSource(const std::string& source)
@@ -262,6 +433,9 @@ SgParsedFile ParseShaderGraphSource(const std::string& source)
 
     while (std::getline(iss, line))
     {
+        // A CRLF line end becomes LF, as a text-mode read on Windows gives it: every reader sees one form.
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
         const std::string_view trimmed = TrimWhitespaceView(line);
         const bool isComment = trimmed.starts_with("//");
 
@@ -286,12 +460,11 @@ SgParsedFile ParseShaderGraphSource(const std::string& source)
 
 SgParsedFile ParseShaderGraphFile(const std::filesystem::path& path)
 {
-    std::ifstream in(path);
-    if (!in)
+    // Through the shared reader: a node file that only the game's packed file holds is read from it.
+    std::string source;
+    if (!ReadFileTextShared(path, source))
         return {};
-    std::ostringstream oss;
-    oss << in.rdbuf();
-    return ParseShaderGraphSource(oss.str());
+    return ParseShaderGraphSource(source);
 }
 
 SgGraphDocument ParseGraphDocumentFromTags(const std::string& tagBlock)
@@ -542,59 +715,104 @@ SgNodeDefinition ParseHelperNodeFromSource(const std::filesystem::path& path,
 {
     SgNodeDefinition def;
     def.TypeId = typeId;
-    def.SourceFile = path.string();
+    def.SourceFile = PathToNativeUtf8(path);
+
+    bool inFileHeader = true;
+    bool inTargetNodeBlock = false;
+    std::string fileCategory;
+    SgShaderStage nodeStage = SgShaderStage::Any;
+    std::vector<ParsedPortTag> paramTags;
+    std::vector<ParsedPortTag> outTags;
 
     for (const std::string_view line : Split(source, '\n'))
     {
+        const std::string_view trimmed = TrimWhitespaceView(line);
+        if (trimmed.empty())
+        {
+            if (inTargetNodeBlock)
+                break;
+            continue;
+        }
+        if (!trimmed.starts_with("//"))
+        {
+            inFileHeader = false;
+            if (inTargetNodeBlock)
+                break;
+            continue;
+        }
+
         const auto attrs = ParseTagAttributes(std::string(line));
         if (attrs.empty())
             continue;
         const std::string kind = attrs[0].first == "kind" ? attrs[0].second : "";
         if (kind == "sgnode")
+        {
+            inFileHeader = false;
+            const bool matchesTarget = !typeId.empty() && FindTagValue(attrs, "sgnode").value_or("") == typeId;
+            if (inTargetNodeBlock && !matchesTarget)
+                break;
+            inTargetNodeBlock = matchesTarget;
             continue;
-        if (kind == "display")
-            def.DisplayName = Unquote(FindTagAttribute(attrs, "display").value_or(""));
-        else if (kind == "category")
-        {
-            // @category Math/Basic → kind=category, arg0=Math/Basic (no category= key).
-            std::string category = FindTagAttribute(attrs, "category").value_or("");
-            if (category.empty())
-                category = FindTagAttribute(attrs, "arg0").value_or("");
-            def.Category = Unquote(category);
         }
-        else if (kind == "tooltip")
-            def.Tooltip = Unquote(FindTagAttribute(attrs, "tooltip").value_or(""));
-        else if (kind == "keywords")
-            def.Keywords = Unquote(FindTagAttribute(attrs, "keywords").value_or(""));
-        else if (kind == "deprecated")
-            def.DeprecatedReason = Unquote(FindTagAttribute(attrs, "deprecated").value_or(""));
-        else if (kind == "param" || kind == "out")
+        if (inFileHeader && kind == "category")
         {
-            // port metadata collected per overload below
+            if (fileCategory.empty())
+                fileCategory = Unquote(FindTagValue(attrs, "category").value_or(""));
+            continue;
+        }
+        if (!inTargetNodeBlock)
+            continue;
+
+        if (kind == "stage")
+            nodeStage = ParseHelperNodeStage(Unquote(FindTagValue(attrs, "stage").value_or("")));
+        else if (kind == "display")
+            def.DisplayName = Unquote(FindTagValue(attrs, "display").value_or(""));
+        else if (kind == "category")
+            def.Category = Unquote(FindTagValue(attrs, "category").value_or(""));
+        else if (kind == "tooltip")
+            def.Tooltip = Unquote(FindTagValue(attrs, "tooltip").value_or(""));
+        else if (kind == "keywords")
+            def.Keywords = FindKeywordsValue(attrs);
+        else if (kind == "deprecated")
+            def.DeprecatedReason = Unquote(FindTagValue(attrs, "deprecated").value_or(""));
+        else if (kind == "param")
+        {
+            if (std::optional<ParsedPortTag> tag = ParsePortTag(attrs))
+                paramTags.push_back(std::move(*tag));
+        }
+        else if (kind == "out")
+        {
+            if (std::optional<ParsedPortTag> tag = ParsePortTag(attrs))
+                outTags.push_back(std::move(*tag));
         }
     }
 
     if (def.Category.empty())
     {
-        for (const auto& [k, v] : fileTags)
+        for (const auto& [tagKey, tagValue] : fileTags)
         {
-            if (k == "category")
+            if (tagKey == "category")
             {
-                def.Category = Unquote(v);
+                def.Category = Unquote(tagValue);
                 break;
             }
         }
     }
 
+    if (def.Category.empty() && !fileCategory.empty())
+        def.Category = std::move(fileCategory);
+
     if (def.DisplayName.empty() && !def.TypeId.empty())
         def.DisplayName = def.TypeId;
 
-    const auto overloads = ReadTaggedFunctionOverloads(source, "SG_" + def.TypeId);
-    for (auto& o : overloads)
+    std::vector<SgNodeOverload> overloads = ReadTaggedFunctionOverloads(source, "SG_" + def.TypeId);
+    for (SgNodeOverload& overload : overloads)
     {
-        if (o.FunctionName.empty())
+        if (overload.FunctionName.empty())
             continue;
-        def.Overloads.push_back(std::move(o));
+        overload.Stage = nodeStage;
+        ApplyPortTagsToOverload(overload, paramTags, outTags);
+        def.Overloads.push_back(std::move(overload));
     }
     return def;
 }

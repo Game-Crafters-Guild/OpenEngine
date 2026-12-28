@@ -363,7 +363,7 @@ SetupStep ClaudeSessionProvider::CheckLogin(const CancelToken& cancel, SetupSurf
     const auto loggedIn = status.find("loggedIn");
     if (loggedIn == status.end() || !loggedIn->is_boolean() || !loggedIn->get<bool>())
     {
-        step.Found = "Not logged in.";
+        step.Found = std::string(kNotLoggedInFinding);
         step.Fix = TerminalFix("claude auth login", surface);
         return step;
     }
@@ -453,7 +453,7 @@ std::string ClaudeSessionProvider::ProgramToPick() const
 
 std::string ClaudeSessionProvider::InstallSource() const
 {
-    return "install it from claude.com/claude-code";
+    return "install Claude Code from claude.com/claude-code";
 }
 
 std::string ClaudeSessionProvider::InstallProgramText() const

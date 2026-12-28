@@ -45,6 +45,14 @@ class CapturingLogSink final : public Logger::LogSink
             m_Records->push_back(message);
     }
     void Flush() override {}
+    void Clear()
+    {
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        if (m_Lines)
+            m_Lines->clear();
+        else
+            m_Records->clear();
+    }
     bool ShouldLog(Logger::LogLevel) const override { return true; }
     std::string GetName() const override { return "TestCapturingLogSink"; }
 
@@ -80,6 +88,14 @@ class ScopedLogCapture
         Logger::Log::Initialize({RestoreLevel(), false});
     }
 
+    // Drops what was logged up to now. A test that empties the list itself races the thread of the logger, which can
+    // still write a line into it.
+    void Clear() const
+    {
+        Logger::Log::Flush();
+        m_Sink->Clear();
+    }
+
     ScopedLogCapture(const ScopedLogCapture&) = delete;
     ScopedLogCapture& operator=(const ScopedLogCapture&) = delete;
 
@@ -87,6 +103,7 @@ class ScopedLogCapture
     void Install(std::unique_ptr<CapturingLogSink> sink, Logger::LogLevel minLevel)
     {
         m_LevelOnEntry = Logger::Log::GetLogLevel();
+        m_Sink = sink.get();
         Logger::Log::Initialize({minLevel, false});
         Logger::Log::ClearSinks();
         Logger::Log::AddSink(std::move(sink));
@@ -102,6 +119,7 @@ class ScopedLogCapture
         return m_LevelOnEntry == Logger::LogLevel::Off ? Logger::LogLevel::Info : m_LevelOnEntry;
     }
 
+    CapturingLogSink* m_Sink = nullptr; // of the logger, until the destructor
     Logger::LogLevel m_LevelOnEntry = Logger::LogLevel::Off;
 };
 

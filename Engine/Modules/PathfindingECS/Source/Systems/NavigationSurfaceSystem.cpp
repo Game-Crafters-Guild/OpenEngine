@@ -17,14 +17,17 @@
 #include "Assets/AssetManager.h"
 #include "Assets/NavGridAsset.h"
 #include "Assets/NavSurfaceAsset.h"
+#include "Components/Rendering/MeshRenderer.h"
 #include "Components/Transform.h"
 #include "Core/CpuProfiler.h"
 #include "Core/Engine.h"
 #include "ECS/Query.h"
+#include "Engine/Rendering/SceneResolveService.h"
 #include "Logger/Logger.h"
 #include "Mathematics/Interpolation.h"
 #include "Mathematics/Rect.h"
 #include "Mathematics/WorldBounds.h"
+#include "PageStreaming/PageStore/PageStoreFormat.h"
 #include "Pathfinding/DetourNavMap.h"
 #include "Pathfinding/GridMap.h"
 #include "Pathfinding/NavSurfaceFile.h"
@@ -45,6 +48,7 @@
 #include <exception>
 #include <optional>
 #include <string>
+#include <tuple>
 
 namespace GameEngine::PathfindingECS
 {
@@ -149,6 +153,54 @@ bool HoldsMapOfItsMode(const ECS::World& world, const NavigationSurface& surface
                                                        : ResolveNavigationSurfaceMesh(world, surface) != nullptr;
 }
 
+// Gives the surface a map of its Mode. The map keeps its handle across bakes; a mode change needs the other
+// kind of map. False, with an error in the log, when no map can be made.
+bool EnsureMapOfItsMode(const ECS::World& world, ECS::EntityHandle entity, NavigationSurface& surface)
+{
+    if (HoldsMapOfItsMode(world, surface))
+        return true;
+    ResetNavigationSurfaceMap(world, surface);
+    if (CreateNavigationSurfaceMap(world, surface).IsValid())
+        return true;
+    Logger::Log::Error("[PathfindingECS] Could not create a navigation map for entity {}", entity.ToString());
+    return false;
+}
+
+// Marks the surface's map as holding `mesh`'s tiles: from here on agents walk them.
+void PublishMesh(NavigationSurface& surface, const Pathfinding::DetourNavMap& mesh)
+{
+    surface.MapHoldsBake = true;
+    surface.BakedMode = NavigationSurfaceMode::Mesh;
+    surface.BakedWalkable = mesh.GetPolygonCount();
+    surface.BakedBytes = mesh.GetTileDataBytes();
+}
+
+// SurfaceRecord::ServedTiles of saved tiles that do not go into the map.
+constexpr size_t kNoServedTiles = std::numeric_limits<size_t>::max();
+
+// Why the saved tiles of `data` may not serve before the bake: what they were made for that differs from the surface.
+// Null when they may.
+const char* SavedTilesRefusal(const Pathfinding::NavSurfaceData& data, const NavigationSurface& surface,
+                              const Components::WorldTransform* transform, const NavigationTerrainSource& terrain)
+{
+    if (!NavigationBakedDataMatchesSettings(data, surface))
+        return "another cell size or agent";
+    // Without a terrain, fitted bounds are known once the models are in: the bake lays the mesh out again when they
+    // differ from the saved ones.
+    if (surface.FitBounds && !terrain.Query.IsValid())
+        return nullptr;
+    const NavigationBounds bounds = NavigationSurfaceBounds(surface, transform, terrain, NavigationStaticGeometry{});
+    if (bounds.Empty)
+        return "other bounds";
+    const Pathfinding::NavMeshChart& saved = data.Profiles[0].Charts[0].Chart;
+    Pathfinding::NavMeshChart now = ChartOf(bounds, MeshSettingsOf(surface));
+    // The lowest height of a terrain is not final while its tiles and height modifiers load. It is not a part of the
+    // choice: the bake lays the mesh out again when it differs in the end.
+    if (surface.FitBounds)
+        now.Origin.Y = saved.Origin.Y;
+    return now == saved ? nullptr : "other bounds";
+}
+
 // What a bounds fit gives back: the sources it read, for the bake it lays out, and the box of their triangles.
 struct FittedSources
 {
@@ -164,7 +216,7 @@ FittedSources FitBoundsToSources(NavigationGeometrySources sources, JobSystem::W
     FittedSources fitted;
     if (cancelled.load(std::memory_order_relaxed))
         return fitted;
-    CallBakeGeometryHookForTests();
+    CallBakeHookForTests(BakeHookPoint::GeometryBuild);
     fitted.Bounds = FitNavigationBoundsToSources(sources, pool, &cancelled);
     fitted.Sources = std::move(sources);
     return fitted;
@@ -350,26 +402,33 @@ void ReplanAgentsOn(ECS::World& world, Pathfinding::NavMapHandle map)
         });
 }
 
-// Keeps a CPU window of finest pages at `point` for the next update when the terrain pages its
-// height (RequestSurfaceHeightWindow): a bake waiting there asks on every update it waits. False,
-// asking nothing, when the terrain's pages have no source yet (a height store still cooking).
-bool KeepTerrainHeightWindow(const NavigationTerrainSource& terrain, const Mathematics::WorldPosition& point)
+// Asks for the finest pages within half a page of `point` when the terrain pages its height
+// (RequestFinestSurfaceHeights): a bake waiting there asks on every update it waits. False, asking
+// nothing, when the terrain's pages have no source yet (a height store still cooking).
+bool KeepTerrainHeightWindow(ECS::World& world, const NavigationTerrainSource& terrain,
+                             const Mathematics::WorldPosition& point)
 {
     uint32 pageX = 0;
     uint32 pageZ = 0;
     if (!terrain.Query.FinestPageAt(point, pageX, pageZ))
         return false;
-    TerrainECS::RequestSurfaceHeightWindow(point);
+    // The request adds one sample on each side.
+    constexpr float32 kHalfPageSamples = 0.5f * static_cast<float32>(PageStreaming::kPageOwnedSamples) - 1.0f;
+    const float32 halfX = kHalfPageSamples * terrain.Query.LatticeSpacingX();
+    const float32 halfZ = kHalfPageSamples * terrain.Query.LatticeSpacingZ();
+    const Mathematics::Rect around = Mathematics::Rect::FromEdges(-halfX, -halfZ, halfX, halfZ);
+    // The next update samples the heights again, so the bake does not need the answer.
+    std::ignore = TerrainECS::RequestFinestSurfaceHeights(world, point, {&around, 1});
     return true;
 }
 
 // Holds `surface`'s bake on the terrain height at `point`, which is not on the CPU yet: on the
 // level-0 page there, or on the terrain's height data while its pages have no source.
-void WaitForTerrainHeight(NavigationSurface& surface, const NavigationTerrainSource& terrain,
+void WaitForTerrainHeight(ECS::World& world, NavigationSurface& surface, const NavigationTerrainSource& terrain,
                           const Mathematics::WorldPosition& point)
 {
     surface.BakePhase = NavigationBakePhase::Waiting;
-    if (!KeepTerrainHeightWindow(terrain, point))
+    if (!KeepTerrainHeightWindow(world, terrain, point))
     {
         surface.BakeWait = NavigationBakeWait::TerrainData;
         return;
@@ -419,6 +478,8 @@ struct NavigationSurfaceSystem::SurfaceRecord
         Pathfinding::NavMeshChart Chart;
         uint32 TilesX = 0;
         uint32 TilesZ = 0;
+        // The bake loads the tiles of BakedData: one that the mesh holds already stays in place.
+        bool LoadsBakedData = false;
     };
     std::optional<MeshLayout> PendingLayout;
     // The tiles the mesh's last bake laid out from (0, 0): a bake over the same chart and extent
@@ -433,12 +494,19 @@ struct NavigationSurfaceSystem::SurfaceRecord
     };
     // The models the waiting bake reads that it requested, until the bake starts.
     FlatMap<GUID, AssetLoad> ModelLoads;
+    // The models that were not resident at the last scan of the scene, and the first of them that can still load.
+    std::vector<UnloadedNavigationModel> ListedModels;
+    size_t NextListed = 0;
     // The pending bake was asked for (RequestBake): it builds every tile and loads none from
     // BakedData.
     bool ExplicitBake = false;
     // The load of BakedData the waiting bake requested, and the asset it is for.
     GUID BakedDataGuid;
     std::optional<AssetLoad> BakedDataLoad;
+    // The data whose tiles go into the map before the bake starts (ServeBakedData), and how many of them are in it:
+    // kNoServedTiles when none goes in.
+    std::shared_ptr<const Pathfinding::NavSurfaceData> ServedData;
+    size_t ServedTiles = 0;
 
     // What the mesh holds, for turning a world rectangle into its tiles: set by a bake, or read
     // back from a mesh this record did not bake.
@@ -524,7 +592,7 @@ struct NavigationSurfaceSystem::CarveWatch
             Version = version;
             WorldId = world.GetWorldId();
         }
-        bool changed = !Primed || !ECS::ChangeFilter::Enabled() || structure != Structure;
+        bool changed = !Primed || structure != Structure;
         if (!changed)
         {
             auto obstacles = world.Query<ECS::Read<Components::NavigationObstacle>>();
@@ -640,8 +708,7 @@ void NavigationSurfaceSystem::Update(ECS::World& world, float32 /*deltaTime*/)
         std::swap(authoredCellsChanged, m_AsyncState->AuthoredCellsChanged);
     }
 
-    auto& engine = EngineCore::GetInstance();
-    JobSystem::WorkStealingThreadPool* pool = engine.IsInitialized() ? &engine.GetJobSystem() : nullptr;
+    JobSystem::WorkStealingThreadPool* pool = EngineCore::GetInstance().FindJobSystem();
 
     world.Query<ECS::Write<NavigationSurface>, ECS::Optional<Components::Transform>,
                 ECS::Optional<Components::WorldTransform>>()
@@ -694,13 +761,18 @@ void NavigationSurfaceSystem::UpdateSurface(ECS::World& world, ECS::EntityHandle
 
     // A surface with no live map bakes as soon as it is seen: a new surface, a loaded scene, a world
     // restored from bytes whose maps were released.
-    // A grid bake or a bounds fit in flight has no map to bake into, so it is cancelled.
+    // A bake or a bounds fit in flight has no map to bake into, so it is cancelled.
     if (!bound.IsValid())
     {
         ForgetNavigationSurfaceMap(surface);
         record.Pending = true;
         record.GridBake.reset();
         record.BoundsFit.reset();
+        record.MeshBake.reset();
+        record.PendingLayout.reset();
+        // Saved tiles that served went with the map, so they go in again. Refused ones stay refused.
+        if (record.ServedTiles != kNoServedTiles)
+            record.ServedData.reset();
     }
     if (surface.BakeRequested)
     {
@@ -760,6 +832,19 @@ void NavigationSurfaceSystem::StartBake(ECS::World& world, ECS::EntityHandle ent
 {
     GE_CPU_PROFILE_SCOPE("Navigation.StartBake");
     const NavigationTerrainSource terrain = ResolveNavigationTerrainSource(world, transform);
+    // The saved tiles need no terrain, recipe or model: they go in before the bake waits for those.
+    std::shared_ptr<const Pathfinding::NavSurfaceData> bakedData;
+    if (surface.Mode == NavigationSurfaceMode::Mesh && !record.ExplicitBake && !surface.BakedData.IsNull())
+    {
+        bool loading = false;
+        bakedData = ResolveBakedData(entity, surface, record, loading);
+        if (loading || (bakedData && !ServeBakedData(world, entity, surface, transform, terrain, bakedData, record)))
+        {
+            surface.BakePhase = NavigationBakePhase::Waiting;
+            surface.BakeWait = NavigationBakeWait::BakedData;
+            return;
+        }
+    }
     if (terrain.Loading)
     {
         surface.BakePhase = NavigationBakePhase::Waiting;
@@ -781,20 +866,11 @@ void NavigationSurfaceSystem::StartBake(ECS::World& world, ECS::EntityHandle ent
         surface.BlockingModel.Set(model);
         return;
     }
-    std::shared_ptr<const Pathfinding::NavSurfaceData> bakedData;
-    if (surface.Mode == NavigationSurfaceMode::Mesh && !record.ExplicitBake && !surface.BakedData.IsNull())
-    {
-        bool loading = false;
-        bakedData = ResolveBakedData(entity, surface, record, loading);
-        if (loading)
-        {
-            surface.BakePhase = NavigationBakePhase::Waiting;
-            surface.BakeWait = NavigationBakeWait::BakedData;
-            return;
-        }
-    }
     record.ModelLoads.Clear();
+    record.ListedModels.clear();
+    record.NextListed = 0;
     record.BakedDataLoad.reset();
+    record.ServedData.reset();
     record.ExplicitBake = false;
     record.Pending = false;
     record.MeshBake.reset();
@@ -802,16 +878,10 @@ void NavigationSurfaceSystem::StartBake(ECS::World& world, ECS::EntityHandle ent
     record.KnowsSettings = true;
     record.SettingsHash = HashBakeSettings(surface, transform);
 
-    // The map keeps its handle across bakes; a mode change needs the other kind of map.
-    if (!HoldsMapOfItsMode(world, surface))
+    if (!EnsureMapOfItsMode(world, entity, surface))
     {
-        ResetNavigationSurfaceMap(world, surface);
-        if (!CreateNavigationSurfaceMap(world, surface).IsValid())
-        {
-            Logger::Log::Error("[PathfindingECS] Could not create a navigation map for entity {}", entity.ToString());
-            record.Pending = true;
-            return;
-        }
+        record.Pending = true;
+        return;
     }
 
     // Bounds fitted with no planar terrain are the box of the static triangles: a job builds them to fit the
@@ -911,8 +981,10 @@ std::shared_ptr<const Pathfinding::NavSurfaceData> NavigationSurfaceSystem::Reso
     if (const auto asset = assets->GetAsset(guid); asset && asset->IsLoaded() &&
                                                     asset->GetType() == AssetType::NavigationSurfaceData)
         return static_cast<const NavSurfaceAsset&>(*asset).GetData();
+    // Agents wait for this file. A scene's load requests it before the models (RequestSavedTiles): the file queue takes
+    // the files of one priority in the order of their requests.
     if (!record.BakedDataLoad)
-        record.BakedDataLoad = SurfaceRecord::AssetLoad{assets->LoadAssetAsync(guid)};
+        record.BakedDataLoad = SurfaceRecord::AssetLoad{assets->LoadAssetAsync(guid, AssetLoadPriority::Awaited)};
     SurfaceRecord::AssetLoad& load = *record.BakedDataLoad;
     if (load.Load.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
     {
@@ -932,24 +1004,99 @@ std::shared_ptr<const Pathfinding::NavSurfaceData> NavigationSurfaceSystem::Reso
     return nullptr;
 }
 
+bool NavigationSurfaceSystem::ServeBakedData(ECS::World& world, ECS::EntityHandle entity, NavigationSurface& surface,
+                                             const Components::WorldTransform* transform,
+                                             const NavigationTerrainSource& terrain,
+                                             const std::shared_ptr<const Pathfinding::NavSurfaceData>& data,
+                                             SurfaceRecord& record)
+{
+    if (surface.MapHoldsBake)
+        return true;
+    if (record.ServedData != data)
+    {
+        // Decided once for each data, so a surface that waits does not read the terrain's height range again.
+        record.ServedData = data;
+        record.ServedTiles = kNoServedTiles;
+        const char* refusal = SavedTilesRefusal(*data, surface, transform, terrain);
+        if (refusal)
+        {
+            Logger::Log::Info("[PathfindingECS] Navigation surface on entity {}: its saved tiles are not used, because "
+                              "they were made for {}; agents wait for the bake",
+                              entity.ToString(), refusal);
+            return true;
+        }
+        const Pathfinding::NavSurfaceChart& saved = data->Profiles[0].Charts[0];
+        uint32 tilesX = 0, tilesZ = 0;
+        for (const Pathfinding::NavSurfaceTile& tile : saved.Tiles)
+        {
+            tilesX = std::max(tilesX, static_cast<uint32>(tile.X) + 1u);
+            tilesZ = std::max(tilesZ, static_cast<uint32>(tile.Z) + 1u);
+        }
+        if (!EnsureMapOfItsMode(world, entity, surface) ||
+            !StartEmptyMesh(world, surface, MeshSettingsOf(surface), saved.Chart, tilesX, tilesZ, record))
+            return true;
+        record.ServedTiles = 0;
+    }
+    if (record.ServedTiles == kNoServedTiles)
+        return true;
+
+    const Pathfinding::NavSurfaceChart& saved = data->Profiles[0].Charts[0];
+    auto* mesh = ResolveNavigationSurfaceMesh(world, surface);
+    const size_t end = std::min<size_t>(record.ServedTiles + kTileSnapshotsPerUpdate, saved.Tiles.size());
+    for (; record.ServedTiles < end; ++record.ServedTiles)
+    {
+        const Pathfinding::NavSurfaceTile& tile = saved.Tiles[record.ServedTiles];
+        // A tile that the mesh refuses stays out: the bake counts it as stale and builds it.
+        if (mesh->AddTile({{saved.Chart.Id, tile.X, tile.Z}, tile.Data, tile.PolygonCount, tile.ContentHash}))
+            ++surface.BakeVersion;
+    }
+    if (record.ServedTiles < saved.Tiles.size())
+        return false;
+    if (mesh->GetTileCount() > 0)
+    {
+        PublishMesh(surface, *mesh);
+        Logger::Log::Info("[PathfindingECS] Navigation surface on entity {}: its {} saved tiles are in use; the bake "
+                          "checks them once its sources are loaded",
+                          entity.ToString(), saved.Tiles.size());
+    }
+    return true;
+}
+
 GUID NavigationSurfaceSystem::FirstLoadingModel(ECS::World& world, ECS::EntityHandle entity, SurfaceRecord& record)
 {
-    GUID loading;
     AssetManager* assets = EngineCore::GetInstance().TryGetAssetManager();
     if (!assets)
+        return GUID::Null();
+    if (const GUID loading = NextListedModel(world, entity, *assets, record); !loading.IsNull())
         return loading;
-    for (const GUID& model : FindUnloadedNavigationModels(world))
+    // Nothing of the last list is left to wait for. A model that came into the scene since then is in a new one.
+    FindUnloadedNavigationModels(world, record.ListedModels);
+    record.NextListed = 0;
+    for (const auto& [model, shownBy] : record.ListedModels)
+        if (!Engine::Renderer::IsHeldBySceneResolve(world, shownBy) && !record.ModelLoads.Contains(model))
+            record.ModelLoads.InsertOrAssign(model, SurfaceRecord::AssetLoad{assets->LoadAssetAsync(model)});
+    return NextListedModel(world, entity, *assets, record);
+}
+
+GUID NavigationSurfaceSystem::NextListedModel(ECS::World& world, ECS::EntityHandle entity, AssetManager& assets,
+                                              SurfaceRecord& record)
+{
+    for (; record.NextListed < record.ListedModels.size(); ++record.NextListed)
     {
+        const auto& [model, shownBy] = record.ListedModels[record.NextListed];
+        // The entity can be gone or show another model. When a second entity shows this one, the next scan lists it.
+        const auto* renderer = world.GetComponent<Components::MeshRenderer>(shownBy);
+        if (!renderer || renderer->modelAssetGuid.ToGuid() != model || assets.IsAssetLoaded(model))
+            continue;
+        if (Engine::Renderer::IsHeldBySceneResolve(world, shownBy))
+            return model;
+        // The resolve can let go of an entity without its model: then the bake requests it.
         SurfaceRecord::AssetLoad* found = record.ModelLoads.Find(model);
         SurfaceRecord::AssetLoad& load =
             found ? *found
-                  : record.ModelLoads.InsertOrAssign(model, SurfaceRecord::AssetLoad{assets->LoadAssetAsync(model)});
+                  : record.ModelLoads.InsertOrAssign(model, SurfaceRecord::AssetLoad{assets.LoadAssetAsync(model)});
         if (load.Load.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
-        {
-            if (loading.IsNull())
-                loading = model;
-            continue;
-        }
+            return model;
         // A load that landed after the list was made is read by the gather that follows; only a
         // load that ended without the asset is reported.
         if (!load.Reported && !load.Load.get())
@@ -960,7 +1107,7 @@ GUID NavigationSurfaceSystem::FirstLoadingModel(ECS::World& world, ECS::EntityHa
                                  entity.ToString(), model.ToString());
         }
     }
-    return loading;
+    return GUID::Null();
 }
 
 void NavigationSurfaceSystem::StartMeshBake(ECS::World& world, ECS::EntityHandle entity, NavigationSurface& surface,
@@ -1015,14 +1162,14 @@ void NavigationSurfaceSystem::StartMeshBake(ECS::World& world, ECS::EntityHandle
     surface.TilesBaking = 0;
     // The mesh takes the layout once the geometry job gives geometry: until then, and after a bake that
     // fails on its geometry, the old tiles serve.
-    record.PendingLayout = SurfaceRecord::MeshLayout{settings, chart, extent.X, extent.Z};
+    const bool useSavedData = bakedData && NavigationBakedDataMatches(*bakedData, surface, chart);
+    record.PendingLayout = SurfaceRecord::MeshLayout{settings, chart, extent.X, extent.Z, useSavedData};
     record.TerrainStride = TerrainLatticeStride(terrain, settings.CellSize);
     std::vector<Pathfinding::NavTileKey> keys;
     keys.reserve(tiles);
     for (uint32 z = 0; z < extent.Z; ++z)
         for (uint32 x = 0; x < extent.X; ++x)
             keys.push_back({chart.Id, static_cast<int32>(x), static_cast<int32>(z)});
-    const bool useSavedData = bakedData && NavigationBakedDataMatches(*bakedData, surface, chart);
     if (bakedData && !useSavedData)
         Logger::Log::Info("[PathfindingECS] Navigation surface on entity {}: its baked data was made for other "
                           "settings or bounds; the surface bakes",
@@ -1045,6 +1192,19 @@ void NavigationSurfaceSystem::StartMeshBake(ECS::World& world, ECS::EntityHandle
         record.MeshBake->UseBakedTiles(std::move(bakedData));
 }
 
+bool NavigationSurfaceSystem::StartEmptyMesh(ECS::World& world, NavigationSurface& surface,
+                                             const Pathfinding::NavMeshSettings& settings,
+                                             const Pathfinding::NavMeshChart& chart, uint32 tilesX, uint32 tilesZ,
+                                             SurfaceRecord& record)
+{
+    if (auto* crowd = NavigationService::Get().GetCrowd(ResolveNavigationSurfaceMap(world, surface)))
+        crowd->Shutdown();
+    record.MeshTilesX = tilesX;
+    record.MeshTilesZ = tilesZ;
+    surface.MapHoldsBake = false;
+    return ResolveNavigationSurfaceMesh(world, surface)->Initialize(settings, chart);
+}
+
 bool NavigationSurfaceSystem::ApplyMeshLayout(ECS::World& world, NavigationSurface& surface, SurfaceRecord& record)
 {
     const SurfaceRecord::MeshLayout layout = *record.PendingLayout;
@@ -1055,14 +1215,11 @@ bool NavigationSurfaceSystem::ApplyMeshLayout(ECS::World& world, NavigationSurfa
     if (!mesh->IsBuilt() || !SameMesh(mesh->GetSettings(), layout.Settings) || !(mesh->GetChart() == layout.Chart) ||
         record.MeshTilesX != layout.TilesX || record.MeshTilesZ != layout.TilesZ)
     {
-        if (auto* crowd = NavigationService::Get().GetCrowd(ResolveNavigationSurfaceMap(world, surface)))
-            crowd->Shutdown();
-        record.MeshTilesX = layout.TilesX;
-        record.MeshTilesZ = layout.TilesZ;
-        surface.MapHoldsBake = false;
-        if (!mesh->Initialize(layout.Settings, layout.Chart))
+        if (!StartEmptyMesh(world, surface, layout.Settings, layout.Chart, layout.TilesX, layout.TilesZ, record))
             return false;
     }
+    if (layout.LoadsBakedData)
+        record.MeshBake->SkipUnchangedTiles(*mesh);
     record.MeshKnown = true;
     record.MeshSettings = layout.Settings;
     record.MeshChart = layout.Chart;
@@ -1134,7 +1291,7 @@ void NavigationSurfaceSystem::StepMeshBake(ECS::World& world, ECS::EntityHandle 
     surface.BakeTotal = bake.GetTileCount();
     if (!submitted)
     {
-        WaitForTerrainHeight(surface, terrain, waitPoint);
+        WaitForTerrainHeight(world, surface, terrain, waitPoint);
         return;
     }
     surface.BakePhase = NavigationBakePhase::Baking;
@@ -1157,10 +1314,7 @@ void NavigationSurfaceSystem::StepMeshBake(ECS::World& world, ECS::EntityHandle 
     }
     record.MeshBake.reset();
     surface.BakePhase = NavigationBakePhase::Baked;
-    surface.MapHoldsBake = true;
-    surface.BakedMode = NavigationSurfaceMode::Mesh;
-    surface.BakedWalkable = mesh->GetPolygonCount();
-    surface.BakedBytes = mesh->GetTileDataBytes();
+    PublishMesh(surface, *mesh);
     ReplanAgentsOn(world, ResolveNavigationSurfaceMap(world, surface));
     Logger::Log::Info("[PathfindingECS] Navigation surface on entity {}: {}", entity.ToString(),
                       Navigation::FormatBakeStatus(surface));
@@ -1235,13 +1389,14 @@ void NavigationSurfaceSystem::UpdateDirtyTiles(ECS::World& world, ECS::EntityHan
     }
 
     std::vector<Pathfinding::NavTileKey> swapped;
+    const size_t staleBefore = record.Stale.size();
     if (record.Rebake)
     {
         // A tile on terrain height not on the CPU yet waits in the rebake and is submitted again next
         // update, with a CPU window kept there.
         Mathematics::WorldPosition waitPoint;
         if (!record.Rebake->SubmitTiles(terrain, pool, kTileRebakesPerUpdate, waitPoint))
-            KeepTerrainHeightWindow(terrain, waitPoint);
+            KeepTerrainHeightWindow(world, terrain, waitPoint);
         Pathfinding::NavTileKey failed;
         std::string error;
         const uint32 builtBefore = record.Rebake->GetBuiltTileCount();
@@ -1251,7 +1406,12 @@ void NavigationSurfaceSystem::UpdateDirtyTiles(ECS::World& world, ECS::EntityHan
                                  entity.ToString(), failed.X, failed.Z, error);
         surface.TilesBuilt += record.Rebake->GetBuiltTileCount() - builtBefore;
         if (record.Rebake->IsComplete())
+        {
+            // A stale tile whose ground is again what the tile was built from is current.
+            for (const Pathfinding::NavTileKey& key : record.Rebake->GetUnchangedTiles())
+                record.Stale.erase(key);
             record.Rebake.reset();
+        }
     }
 
     if (!swapped.empty())
@@ -1265,7 +1425,7 @@ void NavigationSurfaceSystem::UpdateDirtyTiles(ECS::World& world, ECS::EntityHan
                              swapped);
     }
     surface.StaleTiles = static_cast<uint32>(record.Stale.size());
-    if (!record.Stale.empty() && !swapped.empty())
+    if (!record.Stale.empty() && record.Stale.size() != staleBefore)
     {
         surface.BlockingTileX = record.Stale.begin()->X;
         surface.BlockingTileZ = record.Stale.begin()->Z;
@@ -1316,7 +1476,7 @@ void NavigationSurfaceSystem::StartGridBake(ECS::World& world, ECS::EntityHandle
     Mathematics::WorldPosition waitPoint;
     if (!SampleNavigationGridTerrain(settings, terrain, input.TerrainHeights, waitPoint))
     {
-        WaitForTerrainHeight(surface, terrain, waitPoint);
+        WaitForTerrainHeight(world, surface, terrain, waitPoint);
         record.Pending = true;
         return;
     }

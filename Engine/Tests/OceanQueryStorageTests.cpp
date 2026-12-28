@@ -901,6 +901,74 @@ TEST(OceanQueryStorageTests, ABodyWhoseGPUResultTheGPUReturnsLateReadsGPUResults
     }
 }
 
+// A body in GPU Queries mode reads its last GPU result while a newer one can still return. When the GPU returns each
+// dispatch after the body's next submit, no newer one comes. The seventh such submit ends the old result, which
+// belongs to a place that the body left. The body reads GPU results again when they return in time.
+TEST(OceanQueryStorageTests, ABodyInGPUQueriesModeStopsReadingAResultThatNoNewerOneReplaces)
+{
+    constexpr uint32 kFirstLateFrame = 5u * SteadyBody::kStepFrames;
+    constexpr uint32 kSeventhLateFrame = kFirstLateFrame + 6u * SteadyBody::kStepFrames;
+    constexpr uint32 kFirstTimelyFrame = 15u * SteadyBody::kStepFrames;
+    constexpr uint32 kFrames = 25u * SteadyBody::kStepFrames;
+    OceanRenderFeature feature;
+    MakeWaterWithGPUQuery(feature);
+    auto& provider = static_cast<OceanFeatureCollisionProvider&>(feature.GetCollisionProvider());
+    provider.SetMode(OceanCollisionProviderMode::GPUQueries);
+    GPUQueryRender render(feature.GetGPUQuery());
+    SteadyBody body(provider, 0u, kFirstTimelyFrame + SteadyBody::kStepFrames);
+    OceanSurfaceSample surface[kProbeCount]{};
+    for (uint32 frame = 0u; frame < kFrames; ++frame)
+    {
+        body.Step(frame);
+        provider.Update();
+        // A dispatch of a late frame is ready in the frame of the next step, after the update of that frame.
+        const bool late = frame >= kFirstLateFrame && frame < kFirstTimelyFrame;
+        render.Render(frame, late ? SteadyBody::kStepFrames : kGPUReturnFrames);
+        if (late)
+            EXPECT_EQ(provider.CopyResults(body.Handle(), surface, nullptr, kProbeCount), frame < kSeventhLateFrame)
+                << "frame " << frame;
+    }
+    EXPECT_GT(body.Steps(), 0u);
+    EXPECT_EQ(body.GPUReads(), body.Steps()) << "steps after the GPU results return in time again";
+}
+
+// Buoyancy with 60 Hz steps at 144 frames a second has uneven step intervals. With a GPU round trip of three updates,
+// one of five submits gets a GPU result. In GPU Queries mode, each step after the first result still reads one.
+TEST(OceanQueryStorageTests, ABodyInGPUQueriesModeReadsAGPUResultAtEachStepOfUnevenIntervals)
+{
+    constexpr uint32 kStepIntervals[] = {2u, 2u, 3u, 2u, 3u}; // frames
+    constexpr uint32 kReturnFrames = GPUReturnFramesOfRoundTrip(3u);
+    constexpr uint32 kSteps = 50u;
+    OceanRenderFeature feature;
+    MakeWaterWithGPUQuery(feature);
+    auto& provider = static_cast<OceanFeatureCollisionProvider&>(feature.GetCollisionProvider());
+    provider.SetMode(OceanCollisionProviderMode::GPUQueries);
+    GPUQueryRender render(feature.GetGPUQuery());
+    OceanCollisionQueryHandle handle = 0u;
+    uint32 nextStepFrame = 0u;
+    uint32 step = 0u;
+    uint32 stepsFromFirstResult = 0u;
+    uint32 stepsWithAResult = 0u;
+    for (uint32 frame = 0u; step < kSteps; ++frame)
+    {
+        if (frame == nextStepFrame)
+        {
+            OceanSurfaceSample surface[kProbeCount]{};
+            const bool readsGPU = provider.CopyResults(handle, surface, nullptr, kProbeCount) &&
+                                  surface[0].Source == OceanQuerySource::GPUQuery;
+            stepsWithAResult += readsGPU ? 1u : 0u;
+            stepsFromFirstResult += stepsWithAResult != 0u ? 1u : 0u;
+            handle = SubmitBody(provider, 0u, static_cast<float64>(frame) * kFrameDrift);
+            nextStepFrame += kStepIntervals[step % std::size(kStepIntervals)];
+            ++step;
+        }
+        provider.Update();
+        render.Render(frame, kReturnFrames);
+    }
+    EXPECT_GT(stepsWithAResult, 0u);
+    EXPECT_EQ(stepsWithAResult, stepsFromFirstResult) << "steps from the first GPU result that read one";
+}
+
 // Two other bodies queue their first requests before the first request of a body that steps in every fourth frame,
 // so its first GPU result returns after its second step. From its third step on, the body reads the GPU results of
 // its last probes.

@@ -6,10 +6,8 @@
 
 #include "Core/Engine.h"
 #include "Input/KeyCodes.h"
-#include "Types/PathUtils.h"
 
 #include <algorithm>
-#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <memory>
@@ -56,16 +54,6 @@ namespace GameEngine {
 namespace {
 constexpr const char* kListColumnWidthsKey = "ui.assets.list.columnWidths";
 
-// The selected assets as the history row names them: "Rock.material", or "Rock.material and 2 more".
-std::string SelectedAssetNames(const std::vector<std::filesystem::path>& paths)
-{
-    std::vector<std::string> names;
-    names.reserve(paths.size());
-    for (const std::filesystem::path& path : paths)
-        names.push_back(path.filename().string());
-    return Editor::HistoryValueFormatter::ObjectList(names);
-}
-
 // Per-column visibility preference keys for the Assets list view.
 // Name column is always visible; other columns can be toggled.
 constexpr const char* kListColPref_Type       = "ui.assets.list.showType";
@@ -77,37 +65,6 @@ constexpr const char* kListColPref_Tag        = "ui.assets.list.showTag";
 constexpr const char* kListColPref_Referenced = "ui.assets.list.showReferenced";
 constexpr const char* kListColPref_Custom     = "ui.assets.list.showCustom";
 constexpr const char* kListColPref_Creator    = "ui.assets.list.showCreator";
-bool IsImageExtension(const std::filesystem::path& path)
-{
-    if (!path.has_extension())
-        return false;
-    const std::string ext = LowerCaseExtension(path);
-    return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" || ext == ".tga" ||
-        ext == ".gif" || ext == ".hdr" || ext == ".ktx" || ext == ".ktx2" || ext == ".dds";
-}
-
-/// A–Z / 0–9 only; Finder-style match on first filename character (ASCII).
-int TypeAheadKeyToMatchChar(int key)
-{
-    if (key >= Input::kKeyCode_A && key <= Input::kKeyCode_Z)
-        return std::tolower(key);
-    if (key >= Input::kKeyCode_0 && key <= Input::kKeyCode_9)
-        return key;
-    return -1;
-}
-
-bool LabelFirstCharMatches(const char* label, char matchLowerOrDigit)
-{
-    if (!label || label[0] == '\0')
-        return false;
-    const unsigned char first = static_cast<unsigned char>(label[0]);
-    if (first >= 128u)
-        return false;
-    return static_cast<char>(std::tolower(first)) == matchLowerOrDigit;
-}
-
-/// Same key within this window cycles to the next matching item; after pause, same key starts from the first match again.
-constexpr std::chrono::milliseconds kAssetsTypeAheadRepeatWindow(750);
 
 // Narrows the tree column vs the default 1:3 flex split (space before the splitter).
 constexpr float kAssetsPanelLeftPaneMarginRightPx = 10.0f;
@@ -382,23 +339,6 @@ AssetsPanel::AssetsPanel()
             {
                 if (m_ListView)
                     m_ListView->ActivateSelected();
-                e.Stop();
-                return;
-            }
-
-            const bool shift = (e.Mods & 0x0001) != 0; // Input::kModShift
-            if ((e.Mods == 0 || (shift && (e.Mods & ~0x0001) == 0)) &&
-                (e.Key == Input::kKeyCode_Up || e.Key == Input::kKeyCode_Down))
-            {
-                const int count = m_ListView ? m_ListView->GetItemCount() : 0;
-                if (count <= 0 || !m_ListView)
-                    return;
-                int index = m_ListView->GetSelectedIndex();
-                if (index < 0)
-                    index = 0;
-                index += (e.Key == Input::kKeyCode_Up) ? -1 : 1;
-                index = std::clamp(index, 0, count - 1);
-                m_ListView->SetSelectedIndexKeyboard(index, /*extendRange*/ shift, /*scrollIntoView*/ true);
                 e.Stop();
             }
         });
@@ -929,7 +869,7 @@ void GameEngine::AssetsPanel::SetContext(const EditorContext* ctx) {
 
     // Subscribe this panel to VCS status changes. Coalesce refresh to once per frame.
     // Skip in UI replay mode to keep deterministic fast-path behavior. The listener
-    // fires on the provider's status thread.
+    // fires in a status poll.
     if (m_Context && !m_Context->UIReplayActive && m_Context->VcsService)
     {
         m_VcsRefresh = UI::UiCoalescedPost(GetPostHandle(), [this]() { RefreshViews(); });
@@ -1032,7 +972,13 @@ void AssetsPanel::SetTreeIconSize(float px)
 void AssetsPanel::SetGridIconSize(float px)
 {
     if (m_GridView)
+    {
+        // Settings and the toolbar commit their own edits. Echoing the grid's preview
+        // here would overwrite the field being typed and save each intermediate size.
+        m_ToolbarGridZoomSliderUpdating = true;
         m_GridView->SetIconSize(px);
+        m_ToolbarGridZoomSliderUpdating = false;
+    }
     if (m_IsGridViewActive)
         SetToolbarGridZoomSliderValue(GetGridIconSize());
 }
@@ -1080,6 +1026,8 @@ void AssetsPanel::SetOnGridIconSizeChanged(std::function<void(float)> cb)
     {
         m_GridView->SetOnIconSizeChanged([this](float px)
         {
+            if (m_ToolbarGridZoomSliderUpdating)
+                return;
             if (m_IsGridViewActive)
                 SetToolbarGridZoomSliderValue(px);
             if (m_OnGridIconSizeChanged)
@@ -1121,7 +1069,7 @@ void AssetsPanel::SwitchToGridView()
         m_ExtraListViewButton->RemoveClass("active");
     }
     UpdateSingleViewToggleButtons();
-    ResetAssetsTypeAheadState();
+    m_TypeAhead.Reset();
     SyncAssetsToolbarZoomSlider();
 }
 
@@ -1168,7 +1116,7 @@ void AssetsPanel::SwitchToListView()
         m_Controller->RefreshListView();
     }
 
-    ResetAssetsTypeAheadState();
+    m_TypeAhead.Reset();
     SyncAssetsToolbarZoomSlider();
 }
 
@@ -1351,7 +1299,8 @@ void AssetsPanel::HandleSelectionChanged(const std::vector<std::filesystem::path
         // The selection that the reveal of a created file makes joins the create's step; no other selection does.
         if (before != after)
             Editor::CommitSelectionStep<AssetsPanel, std::vector<std::filesystem::path>>(
-                *m_Undo, "Assets Selection", *this, &ApplySelectionStep, before, after, SelectedAssetNames(after),
+                *m_Undo, "Assets Selection", *this, &ApplySelectionStep, before, after,
+                Editor::HistoryValueFormatter::FileNames(after),
                 m_Controller ? m_Controller->TakeSelectionJoin(after) : 0);
     }
 
@@ -1426,83 +1375,23 @@ void AssetsPanel::UpdateAssetPreview()
     m_OnAssetPreviewChanged(previewPath, enabled);
 }
 
-void AssetsPanel::ResetAssetsTypeAheadState()
-{
-    m_AssetsTypeAheadRepeatKey = -1;
-    m_AssetsTypeAheadLastKeyTime = {};
-}
-
 bool AssetsPanel::TryAssetsViewTypeAhead(UIEvent& e, bool useGrid)
 {
-    if (e.Mods != 0)
-        return false;
-    const int matchCh = TypeAheadKeyToMatchChar(e.Key);
-    if (matchCh < 0 || !m_Controller)
+    if (e.Mods != 0 || !m_Controller)
         return false;
 
     GridView* grid = m_GridView;
     ListView* list = m_ListView;
     const int count =
         useGrid ? (grid ? grid->GetItemCount() : 0) : (list ? list->GetItemCount() : 0);
-    if (count <= 0)
-        return false;
-
-    const auto now = std::chrono::steady_clock::now();
-    const bool keyChanged = (e.Key != m_AssetsTypeAheadRepeatKey);
-    const bool timedOut =
-        (m_AssetsTypeAheadRepeatKey < 0) || (now - m_AssetsTypeAheadLastKeyTime > kAssetsTypeAheadRepeatWindow);
-    const bool sameKeyRepeat = !keyChanged && !timedOut;
-
-    m_AssetsTypeAheadLastKeyTime = now;
-    m_AssetsTypeAheadRepeatKey = e.Key;
-
-    const char matchChar = static_cast<char>(matchCh);
-    const int selectedIndex =
+    const int selected =
         useGrid ? (grid ? grid->GetSelectedIndex() : -1) : (list ? list->GetSelectedIndex() : -1);
-
-    int found = -1;
-    if (!sameKeyRepeat)
-    {
-        for (int i = 0; i < count; ++i)
-        {
-            const char* lab = m_Controller->GetItemDisplayName(i);
-            if (LabelFirstCharMatches(lab, matchChar))
-            {
-                found = i;
-                break;
-            }
-        }
-    }
-    else
-    {
-        int start = selectedIndex + 1;
-        if (start < 0)
-            start = 0;
-        for (int i = start; i < count; ++i)
-        {
-            const char* lab = m_Controller->GetItemDisplayName(i);
-            if (LabelFirstCharMatches(lab, matchChar))
-            {
-                found = i;
-                break;
-            }
-        }
-        if (found < 0)
-        {
-            for (int i = 0; i < start && i < count; ++i)
-            {
-                const char* lab = m_Controller->GetItemDisplayName(i);
-                if (LabelFirstCharMatches(lab, matchChar))
-                {
-                    found = i;
-                    break;
-                }
-            }
-        }
-    }
-
-    if (found < 0)
+    const std::optional<int> match = m_TypeAhead.Find(e.PrintedKey, count, selected,
+                                                      [this](int index) { return m_Controller->GetItemDisplayName(index); },
+                                                      std::chrono::steady_clock::now());
+    if (!match)
         return false;
+    const int found = *match;
 
     if (useGrid && grid)
         grid->SetSelectedIndexKeyboard(found, false, true);

@@ -151,7 +151,7 @@ TEST(RGCull, LongChainFullyTransitive)
     EXPECT_EQ(g.CulledPassCount(), 0u);
 }
 
-// Review minor: pool byte estimates must cover the whole mip chain (base-only
+// Pool byte estimates must cover the whole mip chain (base-only
 // undercounts a full chain by ~33%, skewing budgets/eviction).
 TEST(RGRealize, EstimateBytesSumsMipChain)
 {
@@ -166,7 +166,7 @@ TEST(RGRealize, EstimateBytesSumsMipChain)
     EXPECT_EQ(EstimateBytes(d), 256ull * 256ull * 4ull);
 }
 
-// Review minor: a culled pass whose outputs DO have readers (all themselves
+// A culled pass whose outputs DO have readers (all themselves
 // culled) reports ProducerCulled, not NoConsumer — the MCP "why didn't this
 // run" answer must distinguish the two.
 TEST(RGCull, CullReasonDistinguishesProducerCulledFromNoConsumer)
@@ -290,7 +290,7 @@ TEST(RGCull, OutOfOrderDeclarationKeepsTheLastWrite)
     EXPECT_FALSE(g.IsCulled(second)) << "the last write always runs";
 }
 
-// Review minor: a dependency cycle must never silently truncate the schedule
+// A dependency cycle must never silently truncate the schedule
 // (Release included) — cyclic passes are culled with an explicit reason and the
 // acyclic remainder still schedules.
 TEST(RGCull, DependencyCycleIsCulledWithReasonNotSilentlyTruncated)

@@ -1,4 +1,4 @@
-# The engine as a library a web page imports (design: workbench designs/web/web-api.md 3.1):
+# The engine as a library a web page imports:
 # one static binary over the Engine graph, instantiated by the page through
 # opengine-core-binding.js and driven through the C ABI that ts/src/abi.ts specifies. The
 # configure tree decides the build: a threaded one writes opengine-core.mt.{js,wasm}, a
@@ -44,7 +44,7 @@ set(GE_WEB_LIBRARY_EXPORTS
     _ge_component_add _ge_component_remove _ge_component_has
     _ge_field_get _ge_field_set
     _ge_query_begin _ge_query_next_chunk _ge_query_end
-    _ge_animation_clips _ge_animation_play _ge_animation_pause
+    _ge_animation_clips _ge_animation_play _ge_animation_pause _ge_animation_time
     _ge_reflection_json _ge_last_error)
 list(JOIN GE_WEB_LIBRARY_EXPORTS "," _ge_web_library_exports)
 # What every module over these exports links with: the export list, the two runtime methods the

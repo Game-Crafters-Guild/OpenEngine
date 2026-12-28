@@ -1,0 +1,19 @@
+{
+  "alphaMode": "Opaque",
+  "doubleSided": false,
+  "lightingModel": "StandardPBR",
+  "materialName": "FarGreen",
+  "properties": {
+    "metallic": 0.0,
+    "roughness": 0.8,
+    "baseColor": [
+      0.05,
+      0.8,
+      0.1,
+      1.0
+    ]
+  },
+  "schemaVersion": 3,
+  "surfaceShader": "Surfaces/standard_pbr.glsl",
+  "textures": {}
+}

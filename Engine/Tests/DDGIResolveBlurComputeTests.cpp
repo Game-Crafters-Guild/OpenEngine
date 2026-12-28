@@ -4,7 +4,6 @@
 // so an accepted non-finite sample would stay in the history for good (#2838).
 #include <gtest/gtest.h>
 
-#include "Engine/Rendering/Pipeline/Nodes/PipelineNodeUtils.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/NamedDescriptorWriter.h"
@@ -175,11 +174,10 @@ class DDGIResolveBlurComputeTest : public ::testing::Test
         writer.AddCombinedImageSampler("uIrradianceIn", irradianceIn, m_Sampler);
         writer.AddCombinedImageSampler("uHistoryIrr", historyIn, m_Sampler);
         writer.AddUniformBuffer("ViewParams", viewParams, 0, sizeof(params));
+        writer.AddStorageImage("uRoughOut", lobeOut);
+        writer.AddStorageImage("uGlossyOut", lobeOut);
+        writer.AddStorageImage("uIrradianceOut", irradianceOut);
         writer.Flush();
-        using GameEngine::Engine::Renderer::Pipeline::Nodes::Detail::BindStorageImageByName;
-        BindStorageImageByName(m_Device.get(), ds, m_Meta, "uRoughOut", lobeOut);
-        BindStorageImageByName(m_Device.get(), ds, m_Meta, "uGlossyOut", lobeOut);
-        BindStorageImageByName(m_Device.get(), ds, m_Meta, "uIrradianceOut", irradianceOut);
 
         cl->SetPipeline(m_Pipeline);
         cl->BindDescriptorSet(0, ds, m_Pipeline);

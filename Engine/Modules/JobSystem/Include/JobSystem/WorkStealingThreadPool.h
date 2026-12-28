@@ -77,7 +77,13 @@ template <typename F>
 class BareWorkTask;
 } // namespace Detail
 
+class SplitParallelFor;
 class WorkStealingThreadPool;
+
+namespace Detail
+{
+struct ParallelForBlock;
+}
 
 /**
  * @brief Run `body(unit)` once for every unit in [0, count), claimed one at
@@ -692,8 +698,8 @@ class WorkStealingThreadPool
      * @brief Test hook: override the sleep backstop timeout.
      *
      * The 1 ms default backstop is a liveness rescue that can mask a protocol
-     * bug; the lost-wakeup stress test raises it so a lost wakeup shows as a
-     * spike of hundreds of milliseconds instead of a 1 ms rescue.
+     * bug. A lost-wake test sets it past its hang guard, so a lost wake is a
+     * wait that ends at the guard.
      */
     void SetSleepBackstopForTest(uint32 backstopUs);
 
@@ -775,10 +781,11 @@ class WorkStealingThreadPool
 
     /**
      * @brief Debug-only test hook: where the wake path calls the hook installed
-     * with SetWakeHookForTests. `workerId` is the parked worker.
+     * with SetWakeHookForTests. `workerId` is the spinning or parked worker.
      */
     enum class WakePoint : uint8
     {
+        BeforeSpinPoll,  ///< The worker armed its spin token and polls the lanes next.
         BeforeIdleBit,   ///< The worker found no task and did not set its idle bit yet.
         AfterIdleBit,    ///< The bit is set. The worker did not read the queued count yet.
         BeforeSlotLock,  ///< The queued count is zero. The slot is not locked yet.
@@ -878,11 +885,16 @@ class WorkStealingThreadPool
     {
         // Non-null for a channel job: the channel's static literal.
         const char* Channel = nullptr;
+        // Non-zero for a channel job: the channel's monotonic id (0 for compute jobs).
+        uint64 ChannelId = 0;
         // A compute job's class; Normal for a channel job.
         JobPriority Class = JobPriority::Normal;
     };
-    static JobContext ComputeContext(JobPriority priority) { return {nullptr, priority}; }
-    static JobContext ChannelContext(const char* channel) { return {channel, JobPriority::Normal}; }
+    static JobContext ComputeContext(JobPriority priority) { return {nullptr, 0, priority}; }
+    static JobContext ChannelContext(const char* channel, uint64 channelId)
+    {
+        return {channel, channelId, JobPriority::Normal};
+    }
     // The calling thread's own current context, Normal outside a body: what
     // a job run on the caller's behalf (a participating Wait's tagged job, a
     // Run whose enqueue failed) runs as.
@@ -905,6 +917,14 @@ class WorkStealingThreadPool
         std::atomic<bool> Live{false};
     };
 
+    // Stack-allocated node of the per-thread intrusive chain tracking channels
+    // whose running slots this thread currently holds.
+    struct HeldChannelNode
+    {
+        uint64 ChannelId = 0;
+        const HeldChannelNode* Previous = nullptr;
+    };
+
     // The current-job context of a thread: what its innermost job body runs
     // as, when that body started, how deeply bodies nest (a participating
     // Wait inside a body, an inline publish inside an inline body), and the
@@ -918,6 +938,9 @@ class WorkStealingThreadPool
         JobContext Context;
         uint64 SinceNs = 0;
         uint32 Depth = 0;
+        // Intrusive stack of channels whose running slots this thread holds
+        // (body, completion callbacks, and graph-link release).
+        const HeldChannelNode* HeldChannels = nullptr;
     };
 
     // A pool thread's own record: its occupancy slot and its job state, both
@@ -936,6 +959,9 @@ class WorkStealingThreadPool
     static thread_local ThreadJobState* s_JobState;
     static thread_local ThreadJobState s_OwnJobState;
     static ThreadJobState& CurrentJobState();
+    // True when the calling thread holds a running slot of `channelId`
+    // (including nested synchronous channel executions on this thread).
+    static bool IsHoldingChannel(uint64 channelId);
 
     // Sets the calling thread's current-job context, and its occupancy slot,
     // for one job body; restores the enclosing body's on destruction. Reads
@@ -954,6 +980,23 @@ class WorkStealingThreadPool
         ThreadJobState m_Enclosing;
     };
 
+    // Holds `channelId` on this thread's HeldChannels stack for a channel job's
+    // body, its callbacks and its graph-link release, until the envelope
+    // releases the slot. Compute jobs (channel id 0) write nothing.
+    class HeldChannelScope
+    {
+      public:
+        explicit HeldChannelScope(uint64 channelId);
+        ~HeldChannelScope();
+        void Reset();
+        HeldChannelScope(const HeldChannelScope&) = delete;
+        HeldChannelScope& operator=(const HeldChannelScope&) = delete;
+
+      private:
+        ThreadJobState* m_State = nullptr;
+        HeldChannelNode m_Node{};
+    };
+
     // steady_clock nanoseconds since its epoch: the occupancy start times and
     // the channels' queue waits.
     static uint64 SteadyClockNs();
@@ -963,8 +1006,8 @@ class WorkStealingThreadPool
     std::unique_ptr<GameEngine::FalseSharingPadded<ThreadRecord>[]> m_ThreadRecords;
     size_t m_BlockingRecordCount = 0;
     struct LaneProducerTokens;
-    // Called first on blocking thread `index`: marks it a thread of this pool
-    // that is no compute worker and binds its record (none past the budget).
+    // Called first on blocking thread `index`: marks it a thread of this pool that is no compute worker,
+    // binds its record (none past the budget) and makes its producer in the task-slab freelist.
     // Its publishes go through `laneProducers`, which the thread owns until UnbindBlockingThread.
     void BindBlockingThread(size_t index, LaneProducerTokens& laneProducers);
     // Called last on a blocking thread, before its LaneProducerTokens go: a later publish from it is tokenless.
@@ -982,8 +1025,16 @@ class WorkStealingThreadPool
     template <typename Body>
     friend bool ParallelFor(WorkStealingThreadPool* pool, size_t count, Body&& body,
                             const ParallelForOptions& options);
+    friend class SplitParallelFor;
     static bool RunParallelFor(WorkStealingThreadPool* pool, bool (*invoke)(void* body, size_t unit), void* body,
                                size_t unitCount, const ParallelForOptions& options);
+    // The fork of a run: a block that holds the caller's reference, with at most `mostHelpers` helpers published. Null
+    // when no helper is published and `options` asks for none later: the caller then runs every unit without a block.
+    static Detail::ParallelForBlock* ForkRun(WorkStealingThreadPool& pool, bool (*invoke)(void* body, size_t unit),
+                                             void* body, size_t unitCount, size_t mostHelpers,
+                                             const ParallelForOptions& options);
+    // The caller's claims in the run of `block`. Returns how many units the caller ran.
+    static size_t RunCallerSide(Detail::ParallelForBlock& block, const std::function<bool()>* stop);
     template <typename B>
     static bool InvokeParallelForUnit(void* body, size_t unit)
     {
@@ -1008,7 +1059,7 @@ class WorkStealingThreadPool
         moodycamel::ProducerToken Background;
 
         explicit LaneProducerTokens(WorkStealingThreadPool& pool);
-        // The token of `priority`'s lane: the queue PriorityLane(priority) returns.
+        // Each producer token belongs to the queue selected for this priority.
         moodycamel::ProducerToken& ForLane(JobPriority priority);
     };
 
@@ -1022,25 +1073,17 @@ class WorkStealingThreadPool
         ConcurrentQueue<UniquePtr<TaskBase>> LocalQueue;
         moodycamel::ProducerToken ProducerToken;
         moodycamel::ConsumerToken LocalConsumerToken;
-        // Fair-scan tokens for the global lanes. moodycamel's tokenless
-        // try_dequeue scores only the first three non-empty producer
-        // sub-queues (newest first), dequeues from the biggest, and scans them
-        // all only when that dequeue fails, so while a sustained flood from a
-        // few producers keeps deep sub-queues non-empty, a low-rate producer's
-        // small sub-queue is never tried and its tasks wait until the flood
-        // drains (a Query::Parallel wave behind a streaming flood would
-        // complete only at flood drain). A token consumer instead sticks to one
-        // producer sub-queue, forces a rotation every 256 consumed items, and
-        // on an empty sub-queue walks the entire producer ring, so every
-        // producer's sub-queue is reached within a bounded number of rotations
-        // whatever the flood depth. A failed dequeue still means every
-        // sub-queue appeared empty, so the relap on m_Counters.QueuedTasks is the same
-        // as for the tokenless path.
+        // Tokenless scans can keep choosing a busy producer and starve smaller ones. Each token
+        // rotates at its queue's quota and scans the ring when its producer runs dry. A failed
+        // scan still checks m_Counters.QueuedTasks before the worker stops looking for work.
         moodycamel::ConsumerToken GlobalConsumerToken;
         moodycamel::ConsumerToken AwaitedConsumerToken;
         moodycamel::ConsumerToken BackgroundConsumerToken;
         // The worker's producers in the global lanes, made with the pool.
         LaneProducerTokens LaneProducers;
+        // Set by the worker's thread once it has made its producer in the task-slab freelist; the
+        // pool's constructor waits for it.
+        std::atomic<bool> SlabProducerMade{false};
 
         explicit Worker(WorkStealingThreadPool& pool)
             : ProducerToken(LocalQueue), LocalConsumerToken(LocalQueue),
@@ -1058,6 +1101,20 @@ class WorkStealingThreadPool
     // queue's head (producer list, free list) and its tail (consumer rotation) take writes from different threads.
     struct LaneQueues
     {
+        // A worker that stalls between taking a job and freeing its slot keeps the slot's block in use. A pool thread
+        // that publishes meanwhile takes one block for each 32 of its jobs and keeps it until the pool ends. So a
+        // lane's growth is bounded for each pool thread by that thread's own largest stall or backlog.
+        struct LaneTraits : QueueAllocationTraits
+        {
+            // An empty block of a thread outside the pool goes back to the lane, not to the heap. The growth for these
+            // threads is bounded by their largest backlog: 328 bytes for each 32 jobs, kept until the pool ends.
+            static constexpr bool RECYCLE_ALLOCATED_BLOCKS = true;
+            // The blocks that a thread outside the pool can index in a lane: 8,192 jobs, for 6 KB. A stall with more
+            // jobs from that thread doubles its index.
+            static constexpr std::size_t IMPLICIT_INITIAL_INDEX_SIZE = 256;
+        };
+        using LaneQueue = moodycamel::ConcurrentQueue<UniquePtr<TaskBase>, LaneTraits>;
+
         // The blocks each lane starts with for the threads outside the pool: moodycamel's default stock.
         static constexpr size_t kSharedBlocks = 32;
 
@@ -1072,7 +1129,7 @@ class WorkStealingThreadPool
         // The constructor's capacity in items, which moodycamel rounds up to whole blocks.
         static size_t Capacity(size_t poolThreads)
         {
-            return (kSharedBlocks + poolThreads) * ConcurrentQueue<UniquePtr<TaskBase>>::BLOCK_SIZE;
+            return (kSharedBlocks + poolThreads) * LaneQueue::BLOCK_SIZE;
         }
 
         char PadBeforeGlobal[GameEngine::kFalseSharingSeparation];
@@ -1080,17 +1137,19 @@ class WorkStealingThreadPool
         // and so does a graph task published from a thread that is not a worker of this pool. A publish from a worker
         // or a blocking thread of this pool enqueues through its LaneProducers, every other publish tokenless. Workers
         // dequeue through their GlobalConsumerToken; the drain, which runs on any thread, dequeues tokenless.
-        ConcurrentQueue<UniquePtr<TaskBase>> Global;
+        LaneQueue Global;
         char PadBeforeBackground[GameEngine::kFalseSharingSeparation];
-        // The Background lane: Global's discipline (allocating enqueue; allocation failure aborts). Workers
-        // dequeue through their BackgroundConsumerToken (GlobalConsumerToken tells why). Every scan polls it last, and
-        // only when m_Counters.BackgroundQueued is not zero.
-        ConcurrentQueue<UniquePtr<TaskBase>> Background;
+        // Workers poll Background last when its queued count is nonzero. A consumer taking
+        // eight jobs from one producer advances the rotation for all workers so texture
+        // continuations can run during a long navigation bake.
+        struct BackgroundQueueTraits : LaneTraits
+        {
+            static constexpr std::uint32_t EXPLICIT_CONSUMER_CONSUMPTION_QUOTA_BEFORE_ROTATE = 8;
+        };
+        moodycamel::ConcurrentQueue<UniquePtr<TaskBase>, BackgroundQueueTraits> Background;
         char PadBeforeAwaited[GameEngine::kFalseSharingSeparation];
-        // The Awaited lane: the Background lane's queue type and discipline, with
-        // its own consumer token and occupancy counter (m_Counters.AwaitedQueued). Consumed
-        // first in every scan.
-        ConcurrentQueue<UniquePtr<TaskBase>> Awaited;
+        // Workers poll Awaited first and use the default rotation quota.
+        LaneQueue Awaited;
         char PadAfterAwaited[GameEngine::kFalseSharingSeparation];
     };
     // One row per member: a member without a row is not checked.
@@ -1348,12 +1407,12 @@ class WorkStealingThreadPool
     // at once on this thread in inline mode. An envelope the blocking threads
     // refuse because the shutdown gate is set is disposed of here
     // (DisposeEnvelopeAfterGate).
-    void DispatchToBlockingThreads(UniquePtr<TaskBase> task, const char* channel);
+    void DispatchToBlockingThreads(UniquePtr<TaskBase> task, const char* channel, uint64 channelId);
     // A destroyed channel's queued Enqueue job: on to the blocking threads
     // with no channel slot and no new thread (the threads that run the
     // channel's running jobs take it), or, once the shutdown gate is set, run
     // on this thread.
-    void HandOnToBlockingThreads(UniquePtr<TaskBase> task, const char* channel);
+    void HandOnToBlockingThreads(UniquePtr<TaskBase> task, const char* channel, uint64 channelId);
     // An envelope that will never reach a queue again: a handle or graph task
     // is cancelled (the arbitration CAS keeps it single-fire) and its registry
     // entry released; a bare task executes on this thread as `context`.
@@ -1376,10 +1435,9 @@ class WorkStealingThreadPool
     void DependencyAwareWorkerLoop(size_t workerId);
     void EnqueueTask(UniquePtr<TaskBase> task);
     void PushTask(UniquePtr<TaskBase> task);
-    // The global lane for `priority`: m_Queues.Global, m_Queues.Awaited or m_Queues.Background.
-    // Worker-local queues are not lanes: they carry graph tasks published on
-    // workers, always Normal.
-    ConcurrentQueue<UniquePtr<TaskBase>>& PriorityLane(JobPriority priority);
+    // Apply a single or batch enqueue to the global queue for this priority.
+    template <typename Enqueue>
+    bool EnqueueInLane(JobPriority priority, Enqueue enqueue);
     // The occupancy counter that gates the polls of `priority`'s lane; null
     // for Normal, whose lane is polled ungated.
     std::atomic<uint32>* LaneOccupancy(JobPriority priority);

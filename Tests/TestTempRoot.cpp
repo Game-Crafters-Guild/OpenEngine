@@ -1,11 +1,14 @@
 // Every test executable compiles this file before its own sources. At the start, the program makes a temp folder of
 // its own, its temp root, and sets the temp variables to it, so two runs never share a temp folder. At the exit, the
-// process that made the root removes it, so a test run leaves nothing in the temp folder of the user.
+// process that made the root removes it, so a test run leaves nothing in the temp folder of the user. On Windows it
+// also takes out of the Recycle Bin what the program deleted from its root, and nothing else.
+#include "RecycleBinItems.h"
 #include "TestEnvVar.h"
 #include "TestTempDir.h"
 
 #include "Types/PathUtils.h"
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -125,6 +128,11 @@ class TestTempRoot
         if (m_Root.empty() || GetProcessIdForTests() != m_OwnerProcessId)
             return;
         std::error_code error;
+#if defined(_WIN32)
+        const fs::path root = fs::weakly_canonical(m_Root, error);
+        if (!error)
+            GameEngine::TestUtils::RemoveFromRecycleBin(root, m_Start);
+#endif
         fs::remove_all(m_Root, error);
         if (error)
             std::fprintf(stderr, "Test temp root: cannot remove %s (%s). The next start of a test program removes it.\n",
@@ -137,6 +145,10 @@ class TestTempRoot
   private:
     fs::path m_Root;
     std::uint64_t m_OwnerProcessId = 0;
+#if defined(_WIN32)
+    // The file system keeps coarser times than the clock.
+    const fs::file_time_type m_Start = fs::file_time_type::clock::now() - std::chrono::seconds(2);
+#endif
 };
 
 // It runs before the initializers of the program's own files: the linker puts this file before them, and ELF also

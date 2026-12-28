@@ -1,8 +1,7 @@
 // RenderServices dynamic-resolution mode state machine. The controller's
 // control law is pinned in DynamicResolutionControllerTests; these tests pin
 // the layer ABOVE it — mode transitions, the Off (Native) scale pin, the
-// once-per-app-frame tick dedup, and the warn-once latching — which is where
-// the 2026-07-24 adversarial review found every defect. None of these paths
+// once-per-app-frame tick dedup, and the warn-once latching. None of these paths
 // touch the device, so a bare RenderServices instance suffices.
 
 #include "Engine/Rendering/RenderServices.h"
@@ -60,7 +59,7 @@ uint64_t DriveHeavy(RenderServices& rs, uint64_t epoch, int ticks)
 
 } // namespace
 
-// The review's blocker: at startup the persisted slider value is applied
+// At startup the persisted slider value is applied
 // BEFORE the mode resolves, and the default mode is already Off — so the
 // resolve is a same-mode call. It must still pin the Native scale, or a
 // project that used Fixed once and then chose Native silently keeps upscaling

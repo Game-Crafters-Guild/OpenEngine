@@ -11,6 +11,7 @@
 #include "ECS/Entity.h"
 #include "Editor/Assets/AsyncAssetHelpers.h"
 #include "Inspectors/ModelSettingsReload.h"
+#include "Types/PathUtils.h"
 #include "UI/UIElement.h"
 
 #include <chrono>
@@ -127,6 +128,20 @@ TEST(AsyncAssetHelpersTests, ASettingsReloadOfAModelThatIsNotLoadedRequestsItIns
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (!Editor::PendingAssetLoadLabels().empty() && std::chrono::steady_clock::now() < deadline)
+    {
+        Editor::PollPendingAssetLoads();
+        std::this_thread::yield();
+    }
+    EXPECT_TRUE(Editor::PendingAssetLoadLabels().empty());
+
+    // A file name with letters outside the code page is named as UTF-8 text.
+    Editor::ReloadModelForChangedSettings(engine.GetAssetManager(), GUID::Generate(),
+                                          PathFromUtf8("\xCE\xA9\xD7\x90.glb"));
+    const std::vector<std::string> twoScripts = Editor::PendingAssetLoadLabels();
+    ASSERT_EQ(twoScripts.size(), 1u);
+    EXPECT_EQ(twoScripts.front(), "\xCE\xA9\xD7\x90.glb");
+    const auto twoScriptsDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!Editor::PendingAssetLoadLabels().empty() && std::chrono::steady_clock::now() < twoScriptsDeadline)
     {
         Editor::PollPendingAssetLoads();
         std::this_thread::yield();

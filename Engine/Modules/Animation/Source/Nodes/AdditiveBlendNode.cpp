@@ -54,8 +54,12 @@ void AdditiveBlendNode::Evaluate(EvaluationContext& ctx, AnimationPose& outPose)
     if (!m_Additive || m_Weight <= 0.0f)
         return;
 
-    // The additive layer adds onto the base, which keeps its weight.
+    // The additive layer adds onto the base, which keeps its weight. A bone that the layer does not key must be the
+    // identity in it, which moves nothing, not the rest of the skeleton.
+    const bool startAtRest = ctx.StartAtRest;
+    ctx.StartAtRest = false;
     EvaluateAtWeight(*m_Additive, ctx, m_Weight, m_AdditivePose);
+    ctx.StartAtRest = startAtRest;
 
     const uint32_t count =
         static_cast<uint32_t>(std::min(outPose.Positions.size(), m_AdditivePose.Positions.size()));
@@ -68,6 +72,11 @@ void AdditiveBlendNode::Evaluate(EvaluationContext& ctx, AnimationPose& outPose)
         if (effectiveWeight <= 0.0f)
             continue;
 
+        if (i == ctx.RootBone)
+        {
+            outPose.RootTravel = outPose.RootTravel + m_AdditivePose.RootTravel * effectiveWeight;
+            outPose.RootTurn = outPose.RootTurn + m_AdditivePose.RootTurn * effectiveWeight;
+        }
         outPose.Positions[i] = outPose.Positions[i] + m_AdditivePose.Positions[i] * effectiveWeight;
 
         Quaternion additiveRot =

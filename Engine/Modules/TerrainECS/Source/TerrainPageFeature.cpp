@@ -102,9 +102,13 @@ TerrainPageFeature::~TerrainPageFeature()
     DestroyValidTextures(*m_Device, textures);
 }
 
-void TerrainPageFeature::PublishTable(Table& table, const PackedPageTable* source, uint32 planeMask)
+void TerrainPageFeature::PublishTable(Table& table, const PackedPageTable* source, uint32 planeMask,
+                                      bool hasHeightEdits)
 {
-    if (source == nullptr || (table.Snapshot && table.Snapshot->Version() == source->Version()))
+    if (source == nullptr)
+        return;
+    table.HasHeightEdits = hasHeightEdits;
+    if (table.Snapshot && table.Snapshot->Version() == source->Version())
         return;
     if (!table.Pool)
         table.Pool = std::make_shared<TablePool>();
@@ -164,12 +168,13 @@ void TerrainPageFeature::Publish(TerrainPages& pages)
     ForgetUnpaged(m_PublishedTables.Height, m_HeightPagedTerrains);
     ForgetUnpaged(m_PublishedTables.Surface, m_SurfacePagedTerrains);
     for (uint32 terrain : m_HeightPagedTerrains)
-        PublishTable(m_PublishedTables.Height.GetOrInsert(terrain), pages.PackedTable(terrain), 0u);
+        PublishTable(m_PublishedTables.Height.GetOrInsert(terrain), pages.PackedTable(terrain), 0u,
+                     pages.HasHeightEdits(terrain));
     for (uint32 terrain : m_SurfacePagedTerrains)
     {
         uint32 planeMask = 0;
         const PackedPageTable* table = surface.PackedTable(terrain, planeMask);
-        PublishTable(m_PublishedTables.Surface.GetOrInsert(terrain), table, planeMask);
+        PublishTable(m_PublishedTables.Surface.GetOrInsert(terrain), table, planeMask, false);
     }
 }
 
@@ -588,6 +593,15 @@ bool TerrainPageFeature::LatchedTable(uint32 terrain, std::span<const uint32>& w
     words = table->Words();
     version = table->Version();
     return true;
+}
+
+bool TerrainPageFeature::HasCommittedHeightEdits(uint32 terrain) const
+{
+    const Table* table = m_CommittedTables.Height.Find(terrain);
+    if (table == nullptr || !table->Snapshot || table->Snapshot->Words().empty() ||
+        !m_TableRing.Holds(RingWords(terrain)))
+        return false;
+    return table->HasHeightEdits;
 }
 
 bool TerrainPageFeature::LatchedSurfaceTable(uint32 terrain, std::span<const uint32>& words, uint64& version) const

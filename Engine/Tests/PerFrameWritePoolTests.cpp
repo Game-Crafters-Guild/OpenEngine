@@ -17,7 +17,7 @@ using namespace GameEngine::Rendering;
 using namespace GameEngine::Engine::Renderer;
 
 #include "PerFrameWritePoolRotation.h"
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 // ---- FrameBufferAllocator tests ----
 
@@ -26,7 +26,7 @@ class FrameBufferAllocatorTest : public ::testing::Test
   protected:
     void SetUp() override
     {
-        m_device = CreateVulkanDeviceFast();
+        m_device = MakeHeadlessDevice();
         if (!m_device)
             GTEST_SKIP() << "No Vulkan device available";
     }
@@ -143,7 +143,7 @@ class PerFrameWritePoolTest : public ::testing::Test
   protected:
     void SetUp() override
     {
-        m_device = CreateVulkanDeviceFast();
+        m_device = MakeHeadlessDevice();
         if (!m_device)
             GTEST_SKIP() << "No Vulkan device available";
     }

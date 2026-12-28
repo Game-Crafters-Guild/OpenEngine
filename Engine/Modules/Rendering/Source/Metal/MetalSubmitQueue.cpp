@@ -122,10 +122,11 @@ void MetalSubmitQueue::SkipNextTimelineSignalForTesting()
     m_State->Timeline->SkipNextSignal = true;
 }
 
-void MetalSubmitQueue::Enqueue(Submit&& submit)
+uint64_t MetalSubmitQueue::Enqueue(Submit&& submit)
 {
     assert(m_State != nullptr && "MetalSubmitQueue::Enqueue runs only between Start and Stop");
     EventSignal unmet;
+    uint64_t assignedTimelineValue = 0u;
     {
         std::lock_guard<std::mutex> lock(m_State->Mutex);
         // Values are taken under the lock, so value order is commit order and the GPU signals them in order.
@@ -133,12 +134,13 @@ void MetalSubmitQueue::Enqueue(Submit&& submit)
         {
             submit.TimelineValue = m_LastTimelineValue.load(std::memory_order_relaxed) + 1u;
             m_LastTimelineValue.store(submit.TimelineValue, std::memory_order_release);
+            assignedTimelineValue = submit.TimelineValue;
         }
         // Behind a held submit, or one that a notification block commits, a submit waits its turn in FIFO order.
         if (!m_State->Held.empty() || m_State->Committing)
         {
             m_State->Held.push_back(std::move(submit));
-            return;
+            return assignedTimelineValue;
         }
         // Inline fast path: an idle FIFO and no unmet wait. It commits under the lock, so a concurrent Enqueue
         // cannot reorder.
@@ -146,12 +148,13 @@ void MetalSubmitQueue::Enqueue(Submit&& submit)
         if (wait == nullptr)
         {
             m_State->Commit(submit);
-            return;
+            return assignedTimelineValue;
         }
         unmet = *wait;
         m_State->Held.push_back(std::move(submit));
     }
     State::Arm(m_State, unmet);
+    return assignedTimelineValue;
 }
 
 void MetalSubmitQueue::Flush()

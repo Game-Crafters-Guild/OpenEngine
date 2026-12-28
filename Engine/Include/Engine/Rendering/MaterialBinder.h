@@ -25,9 +25,9 @@
 // global bindless texture set (the `ge_BindlessTextures` array) returns the
 // global descriptor set directly — no per-set allocation.
 //
-// Caches clear on frame boundaries (OnBeginFrame). Threading: render-thread
-// only today; the API shape is compatible with future shared-mutex protection
-// of the caches.
+// Caches clear on frame boundaries (OnBeginFrame). Threading: render graph passes
+// bind from job workers at the same time, each with its own PassBindingContext;
+// the per-pass cache takes a shared mutex, and OnBeginFrame runs while no pass records.
 
 #pragma once
 
@@ -157,8 +157,7 @@ class MaterialBinder
         uint32_t pipelineSetCount = 0,
         std::span<const ::GameEngine::Rendering::DescriptorSetLayoutId> pipelineSetLayouts = {});
 
-    // Symmetric pass terminator. No-op today; reserved for parallel-record
-    // finalization hooks.
+    // Symmetric pass terminator. No-op today.
     void EndPass(PassBindingContext& pass);
 
     // Apply Vulkan's pipeline-layout-compatibility rule on a pipeline change:
@@ -232,15 +231,6 @@ class MaterialBinder
         PerDraw      // at least one binding came from DrawBindings
     };
 
-    // Result of walking a set's reflected bindings. The binder builds this
-    // first, then dispatches to the appropriate cache lookup / build path.
-    struct ResolvedSet
-    {
-        const ::GameEngine::Rendering::DescriptorSetMeta* Meta = nullptr;
-        SetScope Scope = SetScope::PerPass;
-        bool     IsBindless = false;
-    };
-
     ::GameEngine::Rendering::DescriptorSetHandle BuildSetInternal(
         PassBindingContext& pass,
         const Material& material,
@@ -257,19 +247,10 @@ class MaterialBinder
         const ::GameEngine::Rendering::DescriptorSetMeta& setMeta,
         const DrawBindings& draw);
 
-    // Inspect a set's reflected meta and classify which scope it belongs in.
-    ResolvedSet ClassifySet(
+    // The scope of a set that the binder builds from its reflected bindings.
+    static SetScope FindSetScope(
         const ::GameEngine::Rendering::DescriptorSetMeta& setMeta,
-        const DrawBindings& draw) const;
-
-    // True if `setMeta` matches the engine's global bindless texture set
-    // (single CombinedImageSampler array named `ge_BindlessTextures`).
-    static bool IsBindlessTextureSet(const ::GameEngine::Rendering::DescriptorSetMeta& setMeta);
-
-    // True if `setMeta` matches the compatibility profile's per-material
-    // texture set (binding 0 named `ge_MaterialTextures0`). TextureService owns
-    // those sets; the binder never builds one from reflected bindings.
-    static bool IsCompatMaterialTextureSet(const ::GameEngine::Rendering::DescriptorSetMeta& setMeta);
+        const DrawBindings& draw);
 
     // Per-pass cache key: pass scope plus the layout hash, so two passes that share a layout share one set.
     // PassInstanceIndex separates passes that share view, keywords and layout but bind their own per-pass

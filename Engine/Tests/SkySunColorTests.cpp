@@ -20,6 +20,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -53,7 +54,7 @@ constexpr ColorLinear kWhite{1.0f, 1.0f, 1.0f};
 Rendering::AtmosphereParametersGPU DefaultAtmosphere()
 {
     Rendering::AtmosphereParametersGPU atmo{};
-    Rendering::SkyRenderer::FillDefaultAtmosphere(atmo, Rendering::SkyPlanet{});
+    Rendering::SkyRenderer::FillAtmosphere(atmo, Rendering::SkyPlanet{}, Rendering::SkyAerosol::CrispDay());
     return atmo;
 }
 
@@ -246,7 +247,7 @@ TEST(SkySunColor, GroundColorMatchesTheRecordedValues)
     for (const Case& testCase : cases)
     {
         const ColorLinear actual =
-            Rendering::EvaluateGroundLevelSunColor(Rendering::ScatteringAtmosphere(), testCase.Source, testCase.Mu);
+            Rendering::EvaluateGroundLevelSunColor(Rendering::ScatteringAtmosphere(Rendering::SkyAerosol::CrispDay()), testCase.Source, testCase.Mu);
         EXPECT_NEAR(actual.r, testCase.Expected.r, testCase.Expected.r * kRelativeTolerance) << "mu " << testCase.Mu;
         EXPECT_NEAR(actual.g, testCase.Expected.g, testCase.Expected.g * kRelativeTolerance) << "mu " << testCase.Mu;
         EXPECT_NEAR(actual.b, testCase.Expected.b, testCase.Expected.b * kRelativeTolerance) << "mu " << testCase.Mu;
@@ -869,4 +870,86 @@ TEST(SkySunColor, TheFogSunAndTheAmbientTintMatchTheRecordedValues)
     EXPECT_EQ(tint.Sky, ColorLinear(0.9f, 0.8f, 0.7f));
     EXPECT_EQ(tint.Equator, ColorLinear(0.6f, 0.5f, 0.4f));
     EXPECT_EQ(tint.Ground, ColorLinear(0.3f, 0.2f, 0.1f));
+}
+
+// A hazier aerosol increases optical depth along a low sun's slant path: at 17:00 the ground sun
+// color (and the linked light and fog sun that read it) dims and reddens monotonically from
+// Pristine through CrispDay, TypicalDay, and Hazy, while CrispDay matches the default atmosphere.
+TEST(SkySunColor, AHazierAerosolReddensAndDimsLowSunGroundColor)
+{
+    const std::array<Rendering::SkyAerosolPreset, 4> presets = {
+        Rendering::SkyAerosolPreset::Pristine,
+        Rendering::SkyAerosolPreset::CrispDay,
+        Rendering::SkyAerosolPreset::TypicalDay,
+        Rendering::SkyAerosolPreset::Hazy,
+    };
+
+    float previousLum = 1e9f;
+    float previousRedOverBlue = 0.0f;
+    for (const Rendering::SkyAerosolPreset preset : presets)
+    {
+        SkyTintHarness harness;
+        {
+            Components::SkyEnvironment updated =
+                *harness.World.GetComponent<Components::SkyEnvironment>(harness.SkyEntity);
+            updated.AerosolPreset = preset;
+            harness.World.AddComponentImmediate(harness.SkyEntity, updated);
+        }
+        const SunColourFanout out = harness.Run();
+        const float lum =
+            ColorUtils::LinearRec709Luminance(ColorLinear(out.GroundColour[0], out.GroundColour[1], out.GroundColour[2]));
+        ASSERT_GT(out.GroundColour[2], 0.0f);
+        const float redOverBlue = out.GroundColour[0] / out.GroundColour[2];
+
+        for (int c = 0; c < 3; ++c)
+        {
+            EXPECT_NEAR(out.LinkedLightColour[c], out.GroundColour[c], RelTolerance(out.GroundColour[c]));
+            EXPECT_NEAR(out.FogSunColour[c], out.GroundColour[c], RelTolerance(out.GroundColour[c]));
+        }
+        if (preset != Rendering::SkyAerosolPreset::Pristine)
+        {
+            EXPECT_LT(lum, previousLum) << Rendering::SkyAerosolPresetName(preset);
+            EXPECT_GT(redOverBlue, previousRedOverBlue) << Rendering::SkyAerosolPresetName(preset);
+        }
+        previousLum = lum;
+        previousRedOverBlue = redOverBlue;
+    }
+
+    // Even at zenith (overhead), haze dims and warms the direct sun beam relative to CrispDay,
+    // while Pristine transmits slightly more light than CrispDay.
+    float prevZenithLum = 1e9f;
+    float prevZenithRedOverBlue = 0.0f;
+    for (const Rendering::SkyAerosolPreset preset : presets)
+    {
+        const Rendering::AtmosphereParametersGPU atmo =
+            Rendering::ScatteringAtmosphere(Rendering::ResolveSkyAerosol(preset, 0.0f));
+        const ColorLinear overhead = Rendering::EvaluateGroundLevelSunColor(atmo, kWhite, 1.0f);
+        const float lum = ColorUtils::LinearRec709Luminance(overhead);
+        const float redOverBlue = overhead.r / std::max(overhead.b, 1e-6f);
+        if (preset == Rendering::SkyAerosolPreset::CrispDay)
+        {
+            EXPECT_FLOAT_EQ(overhead.r, 1.0f);
+            EXPECT_FLOAT_EQ(overhead.g, 1.0f);
+            EXPECT_FLOAT_EQ(overhead.b, 1.0f);
+        }
+        else if (preset == Rendering::SkyAerosolPreset::Pristine)
+        {
+            EXPECT_GT(lum, 1.045f);
+            EXPECT_LT(lum, 1.07f);
+        }
+        else if (preset == Rendering::SkyAerosolPreset::Hazy)
+        {
+            EXPECT_GT(lum, 0.76f);
+            EXPECT_LT(lum, 0.82f);
+            EXPECT_GT(overhead.r, overhead.g);
+            EXPECT_GT(overhead.g, overhead.b);
+        }
+        if (preset != Rendering::SkyAerosolPreset::Pristine)
+        {
+            EXPECT_LT(lum, prevZenithLum) << Rendering::SkyAerosolPresetName(preset);
+            EXPECT_GT(redOverBlue, prevZenithRedOverBlue) << Rendering::SkyAerosolPresetName(preset);
+        }
+        prevZenithLum = lum;
+        prevZenithRedOverBlue = redOverBlue;
+    }
 }

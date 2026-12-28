@@ -108,6 +108,18 @@ Animator.source = "Timeline"
 Animator.timelineGuid = [path="Timelines/TiledStreamPath.timeline"]
 Animator.loop = false
 
+[entity id="wind"]
+Name.value = "Wind"
+Transform.position = (0, 0, 0)
+Transform.scale = (1, 1, 1)
+WindVolume.isGlobal = true
+WindVolume.direction = (-0.8011436, 0, -0.5984721)
+WindVolume.speed = 8
+WindVolume.turbulence = 0.35932204
+WindVolume.gustFrequency = 1.125
+WindVolume.gustScale = 20
+WindVolume.gustSeed = 3
+
 [entity id="terrain"]
 Name.value = "Tiled Stream Terrain"
 PhysicsBody.enabled = true
@@ -155,14 +167,10 @@ TerrainGrass.bladeSegments = 5
 TerrainGrass.randomScale = 0.35
 TerrainGrass.layerIndex = 0
 TerrainGrass.maskThreshold = 0.45
-TerrainGrass.windDirection = -2.5
-TerrainGrass.windGustSpeed = 0.9
-TerrainGrass.windGustScale = 0.05
 TerrainGrass.windStrength = 1
 TerrainGrass.windRestingLean = 0.12
 TerrainGrass.windFlutterAmount = 0.16
 TerrainGrass.windFlutterSpeed = 2.2
-TerrainGrass.windSeed = 3
 TerrainGrass.brightness = 1
 TerrainGrass.randomBrightness = 0.18
 TerrainGrass.translucency = 0.35

@@ -29,11 +29,14 @@ inline GUID DrawnMaterialGuid(const Components::MeshRenderer& meshRenderer, cons
     return meshRenderer.materialAssetGuid.IsNull() ? followMaterial : meshRenderer.materialAssetGuid.ToGuid();
 }
 
-// Returns the material `meshRenderer` draws from `entry`: its own, else the entry's follow
-// material, else null. Inline because the extraction path reads it per record.
-inline GUID DrawnMaterialGuid(const Components::MeshRenderer& meshRenderer, const Rendering::MeshGPUEntry* entry)
+// Returns the material `meshRenderer` draws from `entry`, an entry of `registry`: its own, else the
+// entry's follow material, else null. Inline because the extraction path reads it per record.
+inline GUID DrawnMaterialGuid(const Rendering::MeshGPURegistry& registry,
+                              const Components::MeshRenderer& meshRenderer, const Rendering::MeshGPUEntry* entry)
 {
-    return DrawnMaterialGuid(meshRenderer, entry ? entry->FollowMaterial : GUID::Null());
+    if (!meshRenderer.materialAssetGuid.IsNull())
+        return meshRenderer.materialAssetGuid.ToGuid();
+    return entry ? registry.FollowMaterialOf(*entry) : GUID::Null();
 }
 
 // Converts the model's file materials, resolves its slot table, and keeps the result on the mesh

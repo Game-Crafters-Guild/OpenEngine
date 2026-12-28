@@ -4,7 +4,7 @@
 #include "Components/Rendering/Camera.h"
 #include "Components/Transform.h"
 #include "Core/Application.h"
-#include "Core/ApplicationPaths.h"
+#include "Core/StandardPaths.h"
 #include "Core/Engine.h"
 #include "ECS/ECSTemplates.h"
 #include "ECSModules/Rendering/RenderingLoop.h"
@@ -20,6 +20,7 @@
 #include "Engine/Rendering/CameraExposureHelpers.h"
 #include "Engine/Rendering/FrameOrchestrator.h"
 #include "Engine/Rendering/RenderDeviceContext.h"
+#include "Engine/Rendering/RenderGraphRecordWorkers.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/ViewFinalize.h"
 #include "Engine/Rendering/ViewReadbackUtils.h"
@@ -28,6 +29,7 @@
 #include "Engine/Settings/PlayerSettingsHost.h"
 #include "Input/InputSystem.h"
 #include "Logger/Logger.h"
+#include "Platform/Display.h"
 #include "Platform/Window.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/DeviceFormatting.h"
@@ -35,9 +37,11 @@
 #include "Rendering/Core/ReverseZ.h"
 #include "Rendering/Passes/SRGBEncodePass.h"
 #include "Rendering/Passes/TemporalDither.h"
+#include "Types/PathUtils.h"
 #include "UI/UIManager.h"
 #include "UI/UITextureSpace.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -113,6 +117,10 @@ bool RuntimeHost::InitWindow()
     desc.Width = static_cast<int>(m_Desc.WindowWidth);
     desc.Height = static_cast<int>(m_Desc.WindowHeight);
     desc.FocusOnShow = m_Desc.FocusOnShow;
+    desc.Decorated = m_Desc.Decorated;
+    desc.HasPosition = m_Desc.HasWindowPosition;
+    desc.X = m_Desc.WindowX;
+    desc.Y = m_Desc.WindowY;
 
     if (!m_Window->Create(desc))
     {
@@ -145,6 +153,17 @@ bool RuntimeHost::InitWindow()
 
     ApplyFullscreenMode(*m_Window, m_Desc.Mode);
     PublishPlaySurface();
+
+    // The client area as created, so a run that places the window can read where it went.
+    int windowX = 0;
+    int windowY = 0;
+    int windowWidth = 0;
+    int windowHeight = 0;
+    m_Window->GetPosition(windowX, windowY);
+    m_Window->GetWindowSize(windowWidth, windowHeight);
+    Logger::Log::Info("Runtime: window {}x{} at {},{} ({}, {})", windowWidth, windowHeight, windowX, windowY,
+                      WindowModeToString(m_Desc.Mode),
+                      m_Desc.HasWindowPosition ? "position requested" : "position chosen by the system");
 
     return true;
 }
@@ -179,7 +198,33 @@ Settings::PlayerSettingsTargets RuntimeHost::CollectPlayerSettingsTargets()
         targets.SetWindowSize = [this](int width, int height)
         { m_Window->SetWindowSize(width, height); };
     }
+    // Both hold from the next Render (ApplyFramePacing).
+    targets.SetVerticalSync = [this](bool enabled) { m_NewVerticalSync = enabled; };
+    targets.SetFrameRateLimit = [this](uint32 framesPerSecond) { m_FrameRateLimit = framesPerSecond; };
     return targets;
+}
+
+void RuntimeHost::ApplyFramePacing(Rendering::IDevice& device)
+{
+    if (m_NewVerticalSync)
+        device.SetVsync(*std::exchange(m_NewVerticalSync, std::nullopt));
+
+    double cap = static_cast<double>(m_FrameRateLimit);
+    if (m_FrameRateLimit > 0 && device.IsPresentDisplayPaced())
+    {
+        // The display holds a limit at its refresh rate already, and a CPU wait of the same length would now
+        // and then end just after a refresh, which the frame then misses. A wait that is shorter than a
+        // refresh never does, and still holds the loop when the window is hidden and nothing paces it.
+        constexpr double kShorterThanARefresh = 1.1;
+        const double refreshRate = Platform::GetMonitorRefreshRate(m_Window->GetActiveMonitorIndex());
+        if (refreshRate > 0.0 && cap >= refreshRate)
+            cap = std::max(cap, refreshRate * kShorterThanARefresh);
+    }
+    if (cap != m_LimitCap)
+    {
+        m_LimitCap = cap;
+        m_Application.SetFrameRateCap(cap);
+    }
 }
 
 WindowInputRouterConfig::PlaySurface RuntimeHost::HudPlaySurface() const
@@ -222,12 +267,17 @@ void RuntimeHost::FollowFramebufferSize(int width, int height)
     RecreateSwapchain(width, height);
 }
 
+std::filesystem::path RuntimeHost::PipelineCacheDirectory(std::string_view gameName)
+{
+    return StandardPaths::UserCacheRoot(gameName) / "PipelineCache";
+}
+
 Rendering::DeviceDesc RuntimeHost::MakeDeviceDesc() const
 {
     Rendering::DeviceDesc desc{};
     desc.preferredAPI = Rendering::GraphicsAPI::Auto;
     desc.enableSwapchain = true;
-    desc.pipelineCacheDirectory = ApplicationPaths::GetUserCacheDirectory() / "GameEngine" / "PipelineCache";
+    desc.pipelineCacheDirectory = PipelineCacheDirectory(m_Desc.Title);
     desc.allowFaultInjectionFromEnvironment = m_Desc.AllowFaultInjectionFromEnvironment;
     desc.applicationName = m_Desc.Title;
     desc.vsync = m_Desc.VSync;
@@ -256,10 +306,9 @@ Engine::Renderer::RenderDeviceContext* RuntimeHost::GetRenderDeviceContext() con
 
 bool RuntimeHost::InitRendering()
 {
-    // Headless: no render device. The engine's schedule still runs every frame, with no
-    // render services, so physics, pathfinding and script systems tick. Terrain height,
-    // ocean buoyancy and the skeleton binding of scene-loaded skinned meshes come from
-    // render-side work and are absent.
+    // Headless: no render device. The engine schedule runs with null render services, driving
+    // CPU terrain pages, deterministic ocean, CPU animation, and CPU spline recipes against
+    // the engine-owned device-free mesh registry.
     if (m_Application.GetConfig().Headless)
     {
         auto& engine = EngineCore::GetInstance();
@@ -269,6 +318,9 @@ bool RuntimeHost::InitRendering()
             return false;
         }
         engine.SetRenderingLoopAutoDrive(true);
+        // No view draws, so the world keeps no step poses and WorldTransform is the simulated pose.
+        if (ECS::World* world = engine.EnsurePrimaryWorld())
+            world->GetSimulationClock().SetDrawBetweenSteps(false);
         Logger::Log::Info("Runtime: headless, no render device");
         return true;
     }
@@ -358,11 +410,16 @@ bool RuntimeHost::InitRendering()
         static_cast<uint32_t>(rs->GetDefaultAntiAliasingMode()), rs->GetDefaultMSAASampleCount(),
         rs->GetDefaultRenderScale());
 
+    // The sun's shadow map size and projection, cooked into game.config the same way. Applied before the pipeline
+    // loads; the ShadowMap node's first declare logs the size in use.
+    m_Desc.DirectionalShadows.ApplyTo(*rs);
+
     // The values just applied, the LOD budget above and the window size are the player
     // settings' shipped values.
     Settings::PlayerDisplaySettings shippedDisplay;
     shippedDisplay.WindowWidth = m_Desc.WindowWidth;
     shippedDisplay.WindowHeight = m_Desc.WindowHeight;
+    shippedDisplay.VerticalSync = m_Desc.VSync;
     const Engine::Renderer::AntiAliasingDeviceCaps caps = rs->GetAntiAliasingDeviceCaps();
     auto& playerSettings = engine.GetPlayerSettings();
     Settings::PlayerSettingsHost::SetShippedValues(
@@ -388,7 +445,7 @@ Engine::Renderer::PipelineResolveFailure RuntimeHost::LoadRenderPipeline()
     // Without the key the host renders with the engine's default pipeline,
     // the one the editor renders with.
     const std::filesystem::path requested = !m_Desc.RenderPipeline.empty()
-                                                ? std::filesystem::path(m_Desc.RenderPipeline)
+                                                ? PathFromUtf8(m_Desc.RenderPipeline)
                                                 : rs->Spine().GetActiveRenderPipelinePath();
     const Engine::Renderer::PipelineResolveResult result = rs->Spine().ResolveActiveRenderPipelineNow(requested);
     if (result.Failure != Engine::Renderer::PipelineResolveFailure::None)
@@ -396,7 +453,7 @@ Engine::Renderer::PipelineResolveFailure RuntimeHost::LoadRenderPipeline()
         Logger::Log::Error("Runtime: cannot start: the {}.", result.Message);
         return result.Failure;
     }
-    Logger::Log::Info("Runtime: render pipeline '{}' applied", requested.generic_string());
+    Logger::Log::Info("Runtime: render pipeline '{}' applied", PathToUtf8(requested));
     return Engine::Renderer::PipelineResolveFailure::None;
 }
 
@@ -415,8 +472,14 @@ void RuntimeHost::EnsureCamera(ECS::World& world)
     Logger::Log::Info("Runtime: Created default camera (no camera found in scene)");
 }
 
-RuntimeFrameResult RuntimeHost::Render(float deltaTime)
+RuntimeFrameResult RuntimeHost::Render(float deltaTime, RuntimeRenderTimestamps* timestamps)
 {
+    if (timestamps)
+    {
+        *timestamps = {};
+        timestamps->Begin = RuntimeRenderTimestamps::Clock::now();
+    }
+
     // A device job that InitRendering has not joined yet is not usable.
     if (!m_Window || !GetRenderDeviceContext())
         return RuntimeFrameResult::NoRenderDevice;
@@ -452,8 +515,11 @@ RuntimeFrameResult RuntimeHost::Render(float deltaTime)
     // Activate the window's swapchain target and begin the frame.
     if (!m_RenderCtx->ActivateWindowTarget())
         return RuntimeFrameResult::WindowTargetNotActive;
+    ApplyFramePacing(*device);
     if (!device->BeginFrame())
         return RuntimeFrameResult::DeviceSkippedFrame;
+    if (timestamps)
+        timestamps->DeviceReady = RuntimeRenderTimestamps::Clock::now();
 
     int fbW = 0, fbH = 0;
     m_Window->GetFramebufferSize(fbW, fbH);
@@ -544,16 +610,19 @@ RuntimeFrameResult RuntimeHost::Render(float deltaTime)
     // one must state its source's space to AddPixelPerfectUpscalePassRG: on the
     // SDR HUD chain below that source holds sRGB-encoded bytes, not linear.
     if (m_ViewId != 0)
-        RenderFrameRG(*rs, *device, w, h, useBlackClear, deltaTime);
+        RenderFrameRG(*rs, *device, w, h, useBlackClear, deltaTime, timestamps);
 
     // Present MUST follow a successful BeginFrame to return the swapchain image.
     device->Present();
+    if (timestamps)
+        timestamps->Presented = RuntimeRenderTimestamps::Clock::now();
     return RuntimeFrameResult::Rendered;
 }
 
 void RuntimeHost::RenderFrameRG(Engine::Renderer::RenderServices& rs,
                                 Rendering::IDevice& device, uint32_t w, uint32_t h,
-                                bool useBlackClear, float deltaTime)
+                                bool useBlackClear, float deltaTime,
+                                RuntimeRenderTimestamps* timestamps)
 {
     using namespace Rendering;
 
@@ -592,8 +661,10 @@ void RuntimeHost::RenderFrameRG(Engine::Renderer::RenderServices& rs,
     depthDesc.sampleCount = msaaSamples;
     depthDesc.format =
         static_cast<uint32_t>(device.GetCapabilities().preferredDepthAndStencilFormat);
+    // TransferSrc: the occlusion pyramid copies this depth (HZBBuildNode).
     depthDesc.usage = static_cast<uint32_t>(TextureUsage::DepthStencil) |
-                      static_cast<uint32_t>(TextureUsage::ShaderResource);
+                      static_cast<uint32_t>(TextureUsage::ShaderResource) |
+                      static_cast<uint32_t>(TextureUsage::TransferSrc);
     depthDesc.debugName = "RuntimeHost.Depth";
     const RenderGraph::RGTexture color = m_RenderGraphStream.Frame->ImportPersistentTexture("RuntimeHost.Color", colorDesc);
     const RenderGraph::RGTexture depth = m_RenderGraphStream.Frame->ImportPersistentTexture("RuntimeHost.Depth", depthDesc);
@@ -672,7 +743,11 @@ void RuntimeHost::RenderFrameRG(Engine::Renderer::RenderServices& rs,
         params.ViewTargets = std::span<const Engine::Renderer::Pipeline::ViewTargetsRG>(&vt, 1);
     params.BuildWorldDrawListsIfReady = false; // the ECS loop builds keys during Update
     params.DeltaTime = deltaTime;
+    if (timestamps)
+        timestamps->BuildBegin = RuntimeRenderTimestamps::Clock::now();
     rs.Spine().BuildFrameGraph(*m_RenderGraphStream.Frame, params);
+    if (timestamps)
+        timestamps->BuildEnd = RuntimeRenderTimestamps::Clock::now();
 
     // Covered: the single-sample view target the menu owns (the resolve when MSAA is
     // on, else the colour target) — the pipeline produced no output for a view it
@@ -851,7 +926,12 @@ void RuntimeHost::RenderFrameRG(Engine::Renderer::RenderServices& rs,
         }
     }
 
+    Rendering::ConnectRecordWorkers(*m_RenderGraphStream.Frame);
+    if (timestamps)
+        timestamps->ExecuteBegin = RuntimeRenderTimestamps::Clock::now();
     m_RenderGraphStream.Frame->Execute();
+    if (timestamps)
+        timestamps->ExecuteEnd = RuntimeRenderTimestamps::Clock::now();
 
     // Stamp the frame's graphics token onto the CPU-readback pendings
     // (GPU-culling visibility + SDSM bounds) queued during declaration.

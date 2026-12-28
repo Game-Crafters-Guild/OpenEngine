@@ -9,6 +9,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <functional>
 #include <unordered_map>
 #include <utility>
 
@@ -113,7 +114,7 @@ SetupStep KeyAcceptedStep(const ApiKeyStore::Key& key, const std::string& models
                            ", so the key is not checked.";
     step.Fix = std::string("Check the network, then ") +
                (surface == SetupSurface::SettingsPage  ? "click Check again."
-                : surface == SetupSurface::PanelNotice ? "click Check."
+                : surface == SetupSurface::PanelNotice ? "click Check setup."
                                                        : "send the prompt again.");
     return step;
 }
@@ -132,6 +133,32 @@ const char* StateWord(SetupStepState state)
         return "not run";
     }
 }
+
+// Passes a turn's events on, and runs `onSuccess` when the turn succeeds.
+class ReadyOnSuccessEvents final : public AgentTurnEvents
+{
+public:
+    ReadyOnSuccessEvents(AgentTurnEvents& events, std::function<void()> onSuccess)
+        : m_Events(events)
+        , m_OnSuccess(std::move(onSuccess))
+    {
+    }
+
+    void OnTextDelta(std::string_view text) override { m_Events.OnTextDelta(text); }
+    void OnToolActivity(const ToolActivity& activity) override { m_Events.OnToolActivity(activity); }
+    void OnToolFailed(const ToolFailure& failure) override { m_Events.OnToolFailed(failure); }
+    void OnSessionId(std::string_view sessionId) override { m_Events.OnSessionId(sessionId); }
+    void OnFinished(const TurnResult& result) override
+    {
+        if (result.Outcome == TurnOutcome::Succeeded)
+            m_OnSuccess();
+        m_Events.OnFinished(result);
+    }
+
+private:
+    AgentTurnEvents& m_Events;
+    std::function<void()> m_OnSuccess;
+};
 
 // One editor log line per step for support, as CliSessionProvider writes; never the key's value.
 void LogStep(const SetupStep& step)
@@ -153,6 +180,8 @@ ProviderCapabilities ClaudeApiProvider::Capabilities() const
 SetupStatus ClaudeApiProvider::CheckSetup(const CancelToken& cancel, SetupSurface surface,
                                           const SetupStepSink& onStep) const
 {
+    // A check answers for the key it reads; the last pass stands until this check ends or the key changes.
+    const uint64_t generation = KeyGeneration();
     SetupStatus status;
     const ApiKeyStore::Key key = m_Keys.Read();
     SetupStep keyStep = ApiKeyStep(key, surface);
@@ -161,15 +190,44 @@ SetupStatus ClaudeApiProvider::CheckSetup(const CancelToken& cancel, SetupSurfac
         onStep(keyStep);
     const bool hasKey = keyStep.State == SetupStepState::Passed;
     status.Steps.push_back(std::move(keyStep));
-    if (!hasKey || cancel.IsCancelled())
-        return status;
-
-    SetupStep accepted = KeyAcceptedStep(key, m_ModelsUrl, surface, cancel);
-    LogStep(accepted);
-    if (onStep)
-        onStep(accepted);
-    status.Steps.push_back(std::move(accepted));
+    if (hasKey && !cancel.IsCancelled())
+    {
+        SetupStep accepted = KeyAcceptedStep(key, m_ModelsUrl, surface, cancel);
+        LogStep(accepted);
+        if (onStep)
+            onStep(accepted);
+        status.Steps.push_back(std::move(accepted));
+    }
+    // A stopped check answers nothing.
+    if (!cancel.IsCancelled())
+        StoreReady(status.Ready(), generation);
     return status;
+}
+
+bool ClaudeApiProvider::SetupChecked() const
+{
+    std::lock_guard lock(m_ReadyMutex);
+    return m_Ready;
+}
+
+void ClaudeApiProvider::ForgetSetupCheck()
+{
+    std::lock_guard lock(m_ReadyMutex);
+    ++m_KeyGeneration;
+    m_Ready = false;
+}
+
+uint64_t ClaudeApiProvider::KeyGeneration() const
+{
+    std::lock_guard lock(m_ReadyMutex);
+    return m_KeyGeneration;
+}
+
+void ClaudeApiProvider::StoreReady(bool ready, uint64_t generation) const
+{
+    std::lock_guard lock(m_ReadyMutex);
+    if (generation == m_KeyGeneration)
+        m_Ready = ready;
 }
 
 std::vector<SetupStep> ClaudeApiProvider::SetupPlan() const
@@ -190,6 +248,8 @@ std::optional<SetupStep> ClaudeApiProvider::FindSetupProblemWithoutRunning(std::
 // A turn logs the key step only when it refuses: a turn that runs adds no line.
 void ClaudeApiProvider::RunTurn(const AgentTurnRequest& request, AgentTurnEvents& events, const CancelToken& cancel)
 {
+    // Taken before the key is read, so a success stands only for that key.
+    const uint64_t generation = KeyGeneration();
     const ApiKeyStore::Key key = m_Keys.Read();
     if (const SetupStep step = ApiKeyStep(key, SetupSurface::Panel); step.State == SetupStepState::Failed)
     {
@@ -217,7 +277,8 @@ void ClaudeApiProvider::RunTurn(const AgentTurnRequest& request, AgentTurnEvents
         events.OnFinished(result);
         return;
     }
-    ClaudeApiStream::Run(std::string(kEndpoint), BuildRequestHeaders(key.Value), body, events, cancel);
+    ReadyOnSuccessEvents reporting(events, [this, generation] { StoreReady(true, generation); });
+    ClaudeApiStream::Run(std::string(kEndpoint), BuildRequestHeaders(key.Value), body, reporting, cancel);
 }
 
 std::unordered_map<std::string, std::string> ClaudeApiProvider::BuildRequestHeaders(std::string_view key)

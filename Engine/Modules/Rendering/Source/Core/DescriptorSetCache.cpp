@@ -103,7 +103,7 @@ void DescriptorSetCache::Age(std::vector<DescriptorSetHandle>& expired)
     std::erase_if(m_Evicted,
                   [&expired, frame](const EvictedSet& evicted)
                   {
-                      if (frame - evicted.LastUsedFrame <= kFramesKeptAfterLastUse)
+                      if (frame - evicted.LastUsedFrame <= kEvictedFramesAfterLastUse)
                           return false;
                       expired.push_back(evicted.Set);
                       return true;

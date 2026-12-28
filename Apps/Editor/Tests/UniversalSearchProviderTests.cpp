@@ -4,7 +4,10 @@
 
 #include "UI/UniversalSearchProvider.h"
 
+#include "AssetCore/Asset.h"
+#include "Assets/AssetRegistry.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "Types/PathUtils.h"
 
 #include <gtest/gtest.h>
 
@@ -317,6 +320,41 @@ TEST(UniversalSearchProvider, AClassNameInTheCodeIndexEndsAtAByteOverAscii)
     const std::vector<std::string> labels = SearchCodeIndex(harness, project.Root, "class:Caf", "Caf");
 
     EXPECT_TRUE(Contains(labels, "Caf"));
+}
+
+// An asset in a folder whose name holds Hebrew letters, with a CJK letter and Hebrew letters in its own name: no
+// single-byte Windows code page holds them together. The search lists it by its UTF-8 name and does not throw.
+TEST(UniversalSearchProvider, AnAssetNamedOutsideTheCodePageIsListedInUtf8)
+{
+    const std::filesystem::path root = MakeTempRoot("asset-outside-code-page");
+    // The folder: four Hebrew letters. The file: "Hud", a CJK letter and four Hebrew letters. The search matches
+    // ASCII letters only, so the query is "hud".
+    const std::string nameStart = "Hud\xE4\xB8\xAD\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D";
+    const std::filesystem::path asset = root / GameEngine::PathFromUtf8("\xD7\x90\xD7\x91\xD7\x92\xD7\x93") /
+                                        GameEngine::PathFromUtf8(nameStart + ".css");
+    JobSystem::WorkStealingThreadPool registryPool{1};
+    GameEngine::AssetRegistry registry;
+    ASSERT_TRUE(registry.Initialize(&registryPool));
+    GameEngine::AssetMetadata metadata;
+    metadata.Guid = GameEngine::GUID::Generate();
+    metadata.Path = asset;
+    ASSERT_TRUE(registry.RegisterAssetMetadata(metadata));
+
+    {
+        ProviderHarness harness;
+        harness.Provider.SetAssetRegistry(&registry);
+        harness.Provider.RefreshRuntimeEntries();
+
+        const std::vector<std::string> labels = RunSearch(harness.Provider, "hud");
+
+        EXPECT_TRUE(std::any_of(labels.begin(), labels.end(), [&nameStart](const std::string& label)
+                                { return label.starts_with(nameStart); }))
+            << "no entry for the asset among " << labels.size() << " results";
+    }
+
+    registry.Shutdown();
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
 }
 
 TEST(UniversalSearchProvider, DestructionWaitsForQueuedSearches)

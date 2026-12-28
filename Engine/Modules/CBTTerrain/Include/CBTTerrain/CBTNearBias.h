@@ -13,7 +13,7 @@
 // full-detail disc shrinks SLOWLY on descent. The prior linear curve (nearR = 1.5 *
 // altitude) shrank the disc in lock-step with altitude, so a feature at a FIXED ground
 // distance fell out of the disc as the camera descended toward it — some terrain became
-// LESS tessellated as you zoomed in (the round-8e / PR #620 zoom-in report). Under sqrt,
+// LESS tessellated as you zoomed in. Under sqrt,
 // sqrt(4x)/sqrt(x) = 2: the disc halves per 4x altitude drop instead of quartering, so a
 // feature ~3000 m out stays inside the disc through a 4000 m -> 1000 m descent
 // (nearR 6325 m -> 3162 m, both > 3000 m) instead of coarsening up to ~2.3x.

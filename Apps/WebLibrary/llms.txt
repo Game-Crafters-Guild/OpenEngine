@@ -2,29 +2,90 @@
 
 > A WebGPU engine on a web page: import it as an ES module, create an engine on a canvas, load glTF models, orbit a camera, light the scene with a physical sun and sky, and read or write any entity's components. Every object is a handle on an engine entity; every property reads and writes the engine directly.
 
-> Early access (alpha): the API changes between releases. Install with `npm install @game-crafters-guild/openengine-web@alpha`.
+> Early access (alpha): the API changes between releases. Install with `npm install @game-crafters-guild/openengine-web@alpha`: a plain `npm install` takes the `latest` tag, which can be an older version.
 
-Write pages as one HTML file with a `<canvas>` and a `<script type="module">`. Use only the calls below; there are no `Mesh`, `Material`, `Object3D` or `WebGLRenderer` classes.
+Write pages as one HTML file with a `<canvas>` and a `<script type="module">`. The library has no class for a mesh, a material, or a renderer: each object is an entity with components.
+
+<!-- engine-systems: Tools/Docs/generate_engine_systems.py writes this part -->
+
+## Which engine system to use
+
+Find what you need in these two tables before you write your own version of it. Write your own only when no row fits, and tell the user.
+
+### Works on a page
+
+| You need | Use | Do not use |
+|---|---|---|
+| A camera or a cart that follows a path | Compute the position in `engine.onFrame` and write it with `entity.transform.position.set(x, y, z)`. | A fixed step for each frame: multiply the speed by the frame time |
+| Sky, sun, and time of day | `scene.sky.timeOfDay`, `scene.sky.latitude`, and `scene.sky.dayOfYear` move the sun. `scene.sun.intensity` is in lux. Stay between 6 and 18 hours: the night is not checked on the web. | A sky sphere, or a sun that you turn by hand |
+| A brighter or a darker picture | `scene.camera.set(Camera, { exposureCompensation: 1 })` makes the picture one stop brighter. | Lamps or a sun with false strengths |
+| A lamp | `scene.create('lamp').set(Light, { type: 'Point', intensity: 800 })`. | A bright material in place of a lamp |
+| Soft light that bounces between surfaces | Preview: `scene.create('GI').set(DDGIVolume, {})`, and scale its transform around the model and its floor. | Extra lamps that fill the dark parts |
+| An object with a shape of its own | `await scene.load(url)` with a `.glb` file. | Vertices that you write in code |
+| Thousands of trees, rocks, or crates | Load the model once. For each copy, `scene.create()` and `entity.set(MeshRenderer, { meshId, materialAssetGuid, modelAssetGuid })` with the values of the loaded mesh, as `examples/instancing` does. | One merged mesh |
+| Clips of a character | `model.animation.play('Run')` loops one clip. A page cannot blend two clips. | Bones that you turn in code |
+| Keys, mouse, gamepad, and touch | The browser's own events. Keep the state in variables and read it one time in `engine.onFrame`. | Listeners that each move the player |
+| Sound in the world, and music | The browser's Web Audio API. The library makes no sound. | A sound with the same strength at each distance |
+| Menus and the display over the game | HTML and CSS over the canvas. | Letters made of meshes |
+
+### In the engine, not on a page yet
+
+The engine has these systems for games that its editor makes. This version of the package gives a page no supported way to use them, also when a declaration file names the component. Tell the user before you build a stand-in.
+
+| You need | The engine's system | On a page today |
+|---|---|---|
+| Ground, hills, and mountains | `Terrain`, `TerrainModifierVolume`, `TerrainNoiseEffect` | Load the ground as a glTF model. |
+| A valley, a plateau, a crater, or a flat building site | `TerrainModifierVolume`, `TerrainFlattenEffect`, `TerrainHeightOffsetEffect`, `TerrainStampEffect` | Model the shape into the glTF ground. |
+| Snow, rock, dirt, and grass ground by height and slope | `TerrainSurfaceRulesEffect`, `TerrainPaintLayerEffect` | Give the glTF ground its materials in the modeling tool. |
+| The height of the ground at a point | `Ground.TryGetHeight` | Use a flat floor, or keep the heights of your ground model in a table of your own. |
+| Grass | `TerrainGrass` | Leave it out, or put it into the glTF model. |
+| Wind | `WindVolume` | Leave it out. Nothing on a page reads the wind. |
+| A road, a path, or a ski run | `SplineComponent`, `SplineExtrude` | Model the road into the glTF ground. |
+| A junction or a town square | `SplineNetworkMember`, `SplinePaving` | Model the junction into the glTF ground. |
+| A fence, a wall, or a barrier | `SplineFence`, `SplineWall`, `SplinePlacement` | Place copies of one glTF piece in a loop. |
+| Open sea, and boats on it | `OceanRenderer`, `OceanSurface`, `OceanWaveSpectrum`, `PhysicsBody`, `OceanBuoyancy` | Leave it out, or load a flat glTF surface if the user accepts it. |
+| A lake or a pond | `SplineComponent`, `SplineExtrude` | Load a flat glTF surface if the user accepts it. |
+| A river or a stream | `OceanRenderer`, `OceanSurface`, `SplineComponent`, `OceanSplineInput`, `TerrainModifierVolume`, `TerrainHeightOffsetEffect` | Load a flat glTF surface if the user accepts it. |
+| Clouds | `VolumetricClouds`, `PostProcessVolume` | Leave them out. The sky is clear. |
+| Haze, mist, and fog | `HeightFogEffect`, `PostProcessVolume`, `VolumetricFogEffect` | Leave it out. |
+| Snowfall, spray, smoke, and sparks | `ParticleEmitter3D`, `ParticleRenderer` | Leave them out. |
+| The look of the picture: contact shade, glow, color, dark corners, and focus | `PostProcessVolume`, `AmbientOcclusionEffect`, `BloomEffect`, `ColorGradeEffect`, `VignetteEffect`, `DepthOfFieldEffect` | Set the exposure and the time of day. Leave the other effects out. |
+| Reflections on wet or polished ground | `ScreenSpaceReflectionsEffect`, `PostProcessVolume` | Leave them out. |
+| Things that fall, collide, and push | `PhysicsBody`, `PhysicsCollider`, `BoxColliderShape`, `SphereColliderShape`, `CapsuleColliderShape` | Move objects in `engine.onFrame`. Nothing collides on a page. |
+| A player that walks | `CharacterController` | Move the model on a flat floor through `entity.transform`, and play its clips. |
+| Characters that find their way | `NavigationSurface`, `NavigationAgent` | Move the model along points that you choose. |
+| A start screen that hides unfinished work | `SceneLoader.IsReadyToShow`, `SplineRecipes.IsSceneSettled` | Show the bytes that `onProgress` reports, and lift the cover when `scene.load` resolves. No call says that each texture and shader is ready. |
+
+<!-- engine-systems: end -->
 
 ## Rules
 
 - `await Engine.create({ canvas })` before anything else; `engine.scene` is the world.
 - The page sizes the canvas (CSS such as `canvas { width: 100vw; height: 100vh; display: block }`, or its `width` and `height` attributes); the engine draws at that size times `devicePixelRatio`, within `maxDrawingBufferPixels` (default 1,000,000 on a phone or tablet, no limit elsewhere; `Infinity` lifts it).
-- `await scene.load(url)` returns the model's root entity; `entity.bounds.center` and `.size` frame it; its meshes are below it (`entity.transform.children`, each with a `MeshRenderer`).
+- Serve the package's files together in one folder, and give the page the import map of the example: without it a browser refuses the library's name, and the page stops at its first import. The library loads the engine from the folder of `opengine.mjs`. When a bundler moves the library's code, pass that folder as `Engine.create({ canvas, coreUrl })`, an absolute URL that ends in `/`.
+- `await scene.load(url)` loads a `.glb`, or a `.gltf` that embeds its buffers and images; the URL must end in the file name with its extension. It returns the model's root entity; `entity.bounds.center` and `.size` frame it; its meshes are below it (`entity.transform.children`, each with a `MeshRenderer`).
 - Units: meters; degrees for `transform.rotation`, `rotateX/Y/Z` (own axes), `rotateWorldY` (world up through the entity's position; exact under parents of uniform scale; nothing under a parent scaled to zero or flattened), a positive turn taking +Y toward +Z, +Z toward +X (clockwise seen from above) and +X toward +Y, `OrbitControls`; lux for `scene.sun.intensity` (100000 = clear noon); hours for `scene.sky.timeOfDay`; seconds for `dt`.
 - Axes: left-handed, +X right, +Y up, +Z forward; cameras and lights look along their entity's +Z.
 - Components: `entity.set(Light, { type: 'Point', intensity: 800 })` adds or updates; `entity.get(Light)` returns a live view or `undefined`; `entity.add`, `entity.remove`, `entity.has`. Field names are camelCase (`intensity`, `fovY`, `timeOfDayHours`); enum fields take the enumerator name as a string; entity fields take an `Entity` or null; asset fields take `{ guid }`. `entity.id` is the text `index:version` (`'5123:1'`), not a number: compare `Entity` objects, or `id` as text.
-- Built-in meshes: `scene.create({ name: 'Floor', mesh: 'plane' })` (also `'cube'`, `'sphere'`, `'capsule'`; 1 m, default material); scale and place it through `entity.transform`.
+- Built-in meshes: `scene.create({ name: 'Floor', mesh: 'plane' })` (also `'cube'`, `'sphere'`, `'capsule'`; 1 m wide, the capsule 2 m tall; default material); scale and place it through `entity.transform`.
 - Global illumination: `scene.create('GI').set(DDGIVolume, {})`, the entity's transform sizing the probe box around the model and its floor (or `fit: 'FollowCamera'`); light bounces off the floor onto the model's underside. A preview on the web: no probe depth yet, so creases and contact shadows can darken.
 - Exposure: `scene.camera.set(Camera, { exposureCompensation: 2 })` brightens the picture by two stops (negative darkens), in every exposure mode. Emission: `scene.load(url, { emissiveStrength: 8 })` multiplies the model's emission (0 or more, default 1); every copy of a URL shows its latest load's strength.
-- Resolution and anti-aliasing: `scene.camera.set(Camera, { antiAliasing: 3, renderScale: 0.5 })` draws with TAA at half width and height, scaled up to the canvas; `{ antiAliasing: 0, renderScale: 0 }` restores the defaults (4x MSAA, scale 1). `antiAliasing` is the mode plus one: 0 default (MSAA), 1 off, 2 MSAA (`msaaSamples` sets the count), 3 TAA; 4 (FXAA), 5 (SMAA) and 6 (two-frame FXAA) have no pass on the web and give no anti-aliasing. `renderScale` applies only to a single-sample camera (TAA, off, or `msaaSamples: 1`); under MSAA it does nothing and the engine logs one warning. On a phone, a lower render scale is the strongest way to make a frame faster.
+- Resolution and anti-aliasing: `scene.camera.set(Camera, { antiAliasing: 3, renderScale: 0.5 })` draws with TAA at half width and height, scaled up to the canvas; `{ antiAliasing: 0, renderScale: 0 }` restores the defaults (4x MSAA, scale 1). `antiAliasing` is the mode plus one: 0 default (MSAA), 1 off, 2 MSAA (`msaaSamples` sets the count), 3 TAA; 4 (FXAA), 5 (SMAA) and 6 (two-frame FXAA) have no pass on the web and give no anti-aliasing. `renderScale` works in every mode: TAA upscales when it runs, else the engine scales the resolved picture up. On a phone, a lower render scale is the strongest way to make a frame faster.
 - Animate in `engine.onFrame(dt => { ... })`, then call `engine.run()`. `OrbitControls` updates itself every frame; `controls.pitch` is its elevation in degrees (negative looks down), `controls.distance` its range in meters.
 - Many entities every frame: make `const q = scene.query([MeshRenderer], { write: [Transform] })` once; in `onFrame`, `q.forEachChunk(chunk => { const p = chunk.doubles(Transform, 'position'); for (let i = 0; i < chunk.count; ++i) p.values[p.offset + i * p.stride] += 1; })` (a Transform is `position`, three doubles read with `chunk.doubles`, and `basis`, nine column-major floats read with `chunk.floats`). `write` components are live engine memory; `read` ones are copies; `chunk.entity(i)` is the entity. Creating, destroying, adding or removing components inside `forEachChunk` throws.
-- A skinned model's clips: `model.animation.clips` (names), `model.animation.play('Run', { speed: 1 })` (loops; the clip already playing keeps its place), `model.animation.pause()`. The model rests in its bind pose until a clip plays. On a model without clips every `model.animation` member throws: `examples/model-viewer` reads `clips` in a `try` and lists none.
+- A skinned model's clips: `model.animation.clips` (names), `model.animation.play('Run', { speed: 1 })` (loops; the clip already playing keeps its place), `model.animation.pause()`, `model.animation.time` (seconds of the clip that plays now; throws until a clip plays). The model rests in its bind pose until a clip plays. On a model without clips every `model.animation` member throws: `examples/model-viewer` reads `clips` in a `try` and lists none.
 - Assets from another origin need CORS headers (Access-Control-Allow-Origin) under either build.
-- Progress: `Engine.create({ canvas, onProgress })` and `scene.load(url, { onProgress })` call `onProgress({ phase, loaded, total })` in bytes (network bytes with Content-Length, else decompressed): show `loaded / total` as a percentage; `total` is 0 while unknown; phases `'wasm'` and `'pack'` (the engine, reported together from the first call: add them up) and `'model'`.
+- Progress: `Engine.create({ canvas, onProgress })` and `scene.load(url, { onProgress })` call `onProgress({ phase, loaded, total })` in bytes (network bytes with Content-Length, else decompressed): show `loaded / total` as a percentage; `total` is 0 while unknown; phases `'wasm'` (the engine module), `'pack'` (the engine pack, only when the folder serves it in parts: add it to `'wasm'`) and `'model'`. The npm package ships the pack whole, so `Engine.create` still downloads it after `'wasm'` is complete.
 
 ## Example
+
+The page needs this import map before its module script. It maps the library's name to `opengine.mjs` in the folder that serves the package:
+
+```html
+<script type="importmap">{ "imports": { "@game-crafters-guild/openengine-web": "./openengine-web/opengine.mjs" } }</script>
+```
+
+The module script:
 
 ```js
 import { Engine, OrbitControls, Light } from '@game-crafters-guild/openengine-web';
@@ -43,5 +104,6 @@ engine.run();
 ## Reference
 
 - [README](README.md): the ten calls, adding components, threads and hosting.
-- [opengine.d.ts](ts/opengine.d.ts): Engine, Scene, Query, Entity, TransformView, AnimationView, OrbitControls, SunView, SkyView, OpenEngineError.
-- [components.d.ts](ts/components.d.ts): the reflected components and their fields, with units (the first seven today; the generated file names every component).
+- [opengine.d.ts](opengine.d.ts): Engine, Scene, Query, Entity, TransformView, AnimationView, OrbitControls, SunView, SkyView, OpenEngineError.
+- [components.d.ts](components.d.ts): the seven components that the library exports, and their fields with units.
+- [types/components.d.ts](types/components.d.ts): every component that the engine reflects, and its fields, for reading; the library does not export the others yet.

@@ -13,6 +13,7 @@
 #include "UI/Controls/Mount.h"
 #include "UI/UIElement.h"
 #include "UI/UIManager.h"
+#include "UI/UiContext.h"
 #include "UI/UiDispatcher.h"
 #include "UI/UiCoalescedPost.h"
 #include "UI/UiPostHandle.h"
@@ -341,6 +342,49 @@ TEST(PostActionThreadingTests, APostHandleFollowsItsElementAcrossATearOff)
     EXPECT_TRUE(postedAfterTearOff) << "the handle did not follow the element to its new manager";
     floating.Manager->DrainDeferredActionsOnce();
     EXPECT_EQ(runs, 2);
+}
+
+// PostAction carries its element's lifetime: an action queued for an element that is destroyed
+// before the drain is skipped. Pinned on both routes, the UI thread's context dispatcher and a
+// worker's owner route, with a kept sibling as the positive control.
+TEST(PostActionThreadingTests, AnActionPostedOnAnElementDestroyedBeforeTheDrainIsSkipped)
+{
+    auto dev = MakeHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "No device";
+
+    UIManager ui(dev.get());
+    auto rootOwned = std::make_unique<UIElement>();
+    UIElement* root = rootOwned.get();
+    ui.SetRoot(std::move(rootOwned));
+    auto keptOwned = std::make_unique<UIElement>();
+    UIElement* kept = keptOwned.get();
+    root->AddChild(std::move(keptOwned));
+    auto closedOwned = std::make_unique<UIElement>();
+    UIElement* closed = closedOwned.get();
+    root->AddChild(std::move(closedOwned));
+
+    int keptRuns = 0;
+    int closedRuns = 0;
+    {
+        UI::UiContextScope scope(ui.GetDispatcher(), nullptr);
+        ASSERT_TRUE(kept->PostAction([&keptRuns]() { ++keptRuns; }));
+        ASSERT_TRUE(closed->PostAction([&closedRuns]() { ++closedRuns; }));
+    }
+    bool keptPostedFromWorker = false;
+    bool closedPostedFromWorker = false;
+    RunOnWorker([&]() {
+        keptPostedFromWorker = kept->PostAction([&keptRuns]() { ++keptRuns; });
+        closedPostedFromWorker = closed->PostAction([&closedRuns]() { ++closedRuns; });
+    });
+    ASSERT_TRUE(keptPostedFromWorker);
+    ASSERT_TRUE(closedPostedFromWorker);
+
+    root->RemoveChild(closed); // destroys it with both of its actions still queued
+
+    ui.DrainDeferredActionsOnce();
+    EXPECT_EQ(keptRuns, 2) << "positive control: the live element's actions run on both routes";
+    EXPECT_EQ(closedRuns, 0) << "an action queued for an element ran after the element was destroyed";
 }
 
 // The case a raw widget pointer cannot handle: the element is destroyed while a worker still

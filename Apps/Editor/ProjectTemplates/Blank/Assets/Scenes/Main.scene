@@ -1,12 +1,10 @@
 [scene name="Main" version=1]
 
 [entity id="physics_settings"]
-HierarchyOrder.order = 0
 Name.value = "Physics Settings"
 PhysicsWorldSettingsComponent.gravity = (0, -9.81, 0)
 
 [entity id="directional_light"]
-HierarchyOrder.order = 10
 Light.enabled = true
 Light.type = 0
 Light.intensity = 1e+05
@@ -17,10 +15,11 @@ Transform.position = (0, 3, 0)
 Transform.scale = (1, 1, 1)
 
 [entity id="sky_environment"]
-HierarchyOrder.order = 20
 Name.value = "Sky Environment"
 SkyEnvironment.Enabled = true
+SkyEnvironment.IblIntensity = 1.3
 SkyEnvironment.SunLight = "directional_light"
+SkyEnvironment.TimeOfDayHours = 16.5
 Transform.position = (0, 0, 0)
 Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
@@ -28,21 +27,43 @@ Transform.scale = (1, 1, 1)
 [entity id="main_camera"]
 Camera.enabled = true
 Camera.farZ = 3000
-HierarchyOrder.order = 30
 Name.value = "Main Camera"
 Transform.position = (0, 3, -10)
 Transform.rotation = (0.08715574274765817, 0, 0, 0.9961946980917455)
 Transform.scale = (1, 1, 1)
 
 [entity id="post_process_volume"]
+AmbientOcclusionEffect.enabled = true
+BloomEffect.enabled = true
+BloomEffect.intensity = 0.22
+BloomEffect.knee = 0.6
+BloomEffect.threshold = 1.25
+ColorGradeEffect.contrast = 1.05
+ColorGradeEffect.enabled = true
+ColorGradeEffect.saturation = 1.1
 HeightFogEffect.enabled = true
-HierarchyOrder.order = 40
 Name.value = "Post Process Volume"
 PostProcessVolume.enabled = true
 PostProcessVolume.isGlobal = true
 Transform.position = (0, 0, 0)
 Transform.rotation = (0, 0, 0, 1)
 Transform.scale = (1, 1, 1)
+VolumetricClouds.altitude = 1600
+VolumetricClouds.baseBrightness = 0.2
+VolumetricClouds.cloudScale = 0.11
+VolumetricClouds.densityMultiplier = 0.35
+VolumetricClouds.densityOffset = -5
+VolumetricClouds.detailNoiseScale = 22
+VolumetricClouds.detailNoiseWeight = 2.5
+VolumetricClouds.enabled = true
+VolumetricClouds.historyWeight = 0.94
+VolumetricClouds.lightAbsorptionThroughCloud = 0.7
+VolumetricClouds.lightAbsorptionTowardSun = 0.7
+VolumetricClouds.numStepsLight = 3
+VolumetricClouds.preset = 7
+VolumetricClouds.radius = 24000
+VolumetricClouds.stepSize = 40
+VolumetricClouds.thickness = 1600
 
 [editor_camera]
 pos_x = 0
@@ -52,3 +73,15 @@ yaw_deg = 90
 pitch_deg = -10
 distance = 6
 is_2d = false
+
+[entity id="wind"]
+Name.value = "Wind"
+Transform.position = (0, 0, 0)
+Transform.scale = (1, 1, 1)
+WindVolume.isGlobal = true
+WindVolume.direction = (-0.8011436, 0, -0.5984721)
+WindVolume.speed = 8
+WindVolume.turbulence = 0.35932204
+WindVolume.gustFrequency = 1.125
+WindVolume.gustScale = 20
+WindVolume.gustSeed = 3

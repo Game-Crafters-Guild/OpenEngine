@@ -1,24 +1,40 @@
 #include <gtest/gtest.h>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "AIECS/Components/AiAgent.h"
+#include "Components/Hierarchy.h"
 #include "Components/Name.h"
+#include "Components/Navigation/NavigationAgent.h"
 #include "Components/Transform.h"
 #include "ECS/Component/ComponentFieldRegistry.h"
 #include "ECS/Component/ComponentRegistry.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h"
+#include "ECS/Query.h"
 #include "ECS/UnresolvedComponentStore.h"
 #include "ECS/World.h"
+#include "Editor/Hierarchy/HierarchyEnableState.h"
+#include "EditorChangeNotifications.h"
 #include "EditorContext.h"
 #include "InspectorLayoutFixture.h"
+#include "InspectorRegistry.h"
+#include "Inspectors/DefaultComponentInspector.h"
+#include "Inspectors/LostSourceNotice.h"
 #include "Inspectors/PreservedFieldNotice.h"
+#include "Scene/SceneIO.h"
+#include "TestTempDir.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/InspectorNotice.h"
 #include "UI/Controls/Label.h"
 #include "UI/UIElement.h"
 #include "UI/UIEvents.h"
+#include "UndoRedo/UndoRedoService.h"
 
 using GameEngine::Button;
 using GameEngine::kEventButtonClick;
@@ -208,19 +224,33 @@ static ComponentTypeId CountProbeType()
     return type;
 }
 
-// Remove line and Discard preserved value each take authored text out of the next save, so each marks
-// the scene as changed. The notice of a kept line names the field nearest to its name.
-TEST(PreservedFieldNotice, RemoveLineAndDiscardMarkTheSceneAsChanged)
+// Remove line and Discard preserved value each take authored text out of the next save, so each is a step that changes
+// the component, and its undo gives the text back. The notice of a kept line names the field nearest to its name.
+TEST(PreservedFieldNotice, RemoveLineAndDiscardAreStepsThatGiveTheTextBack)
 {
     World world;
     Entity post = world.Create();
     world.ProcessCommands();
+    ASSERT_TRUE(world.ApplyComponentBytesImmediate(post.GetHandle(), CountProbeType(),
+                                                   std::vector<std::uint8_t>(sizeof(std::int32_t))));
     PreserveField(world, post.GetHandle(), CountProbeType(), "NoticeCountProbe", "Count", "many");
     KeepAwaitedLine(world, post.GetHandle(), CountProbeType(), "Cuont", "3");
 
-    int sceneChanges = 0;
+    using GameEngine::Editor::EditorChangeNotifications;
+    EditorChangeNotifications notifications;
+    int commits = 0;
+    int rebuilds = 0;
+    const auto changed = notifications.SubscribeComponentChanged(
+        [&commits, &rebuilds](const EditorChangeNotifications::ComponentChangedEvent& event)
+        {
+            EXPECT_EQ(event.componentType, CountProbeType());
+            commits += event.kind == EditorChangeNotifications::ChangeKind::Commit;
+            rebuilds += event.kind == EditorChangeNotifications::ChangeKind::InspectorRebuild;
+        });
+    GameEngine::Editor::UndoRedoService undo;
     GameEngine::EditorContext editorContext;
-    editorContext.OnSceneDirty = [&sceneChanges]() { ++sceneChanges; };
+    editorContext.UndoRedo = &undo;
+    editorContext.ChangeNotifications = &notifications;
     UIElement host;
     AddPreservedComponentFieldsNotice(&host, world, post.GetHandle(), CountProbeType(), &editorContext, {});
 
@@ -236,8 +266,40 @@ TEST(PreservedFieldNotice, RemoveLineAndDiscardMarkTheSceneAsChanged)
         ASSERT_NE(action, nullptr);
         Click(*action);
     }
-    EXPECT_EQ(sceneChanges, 2);
+    EXPECT_EQ(commits, 2);
+    EXPECT_EQ(rebuilds, 2) << "each notice goes away";
     EXPECT_EQ(world.GetUnresolvedComponents().FieldsFor(post.GetHandle()), nullptr);
+    ASSERT_EQ(undo.GetUndoCount(), 2u);
+    undo.Undo();
+    undo.Undo();
+    notifications.Unsubscribe(changed);
+    const std::vector<PreservedField>* lines = world.GetUnresolvedComponents().FieldsFor(post.GetHandle());
+    ASSERT_NE(lines, nullptr);
+    EXPECT_EQ(lines->size(), 2u);
+}
+
+// Discard changes what a reader of the component finds, so each reader that follows its writes sees it. No other
+// component of the object counts as written. The object has its place in the Hierarchy, as each one in the editor has: a
+// step gives it one, and a component that comes to an object counts as a write of each component.
+TEST(PreservedFieldNotice, ADiscardedValueCountsAsAWriteOfItsComponent)
+{
+    World world;
+    Entity fence = world.Create();
+    fence.Set(GameEngine::Components::Name{});
+    fence.Set(GameEngine::Components::Transform{});
+    fence.Set(GameEngine::Components::HierarchyOrder{});
+    world.ProcessCommands();
+    PreserveField(world, fence.GetHandle(), NameType(), "Name", "Value", "Cantilevered");
+    UIElement host;
+    AddPreservedComponentFieldsNotice(&host, world, fence.GetHandle(), NameType(), nullptr, {});
+    const std::vector<Button*> buttons = DiscardButtonsIn(host);
+    ASSERT_EQ(buttons.size(), 1u);
+
+    const auto nameVersion = world.GetEntityColumnVersion(fence.GetHandle(), NameType());
+    const auto transformVersion = world.GetEntityColumnVersion(fence.GetHandle(), TransformType());
+    Click(*buttons[0]);
+    EXPECT_GT(world.GetEntityColumnVersion(fence.GetHandle(), NameType()), nameVersion);
+    EXPECT_EQ(world.GetEntityColumnVersion(fence.GetHandle(), TransformType()), transformVersion);
 }
 
 // The reflection inspector's section notice shows only kept lines of a missing field: a value that
@@ -367,4 +429,155 @@ TEST(PreservedFieldNotice, PerFieldLookupMatchesTheAuthoredSpellingCaseInsensiti
     AddPreservedFieldNotice(&host, world, e.GetHandle(), NameType(), "SpanGrade", nullptr, {});
 
     EXPECT_EQ(NoticeTextsIn(host).size(), 1u);
+}
+
+// An AI Agent shows no field, so its section has one notice for the whole component. The field rows add no second one.
+TEST(PreservedFieldNotice, AComponentThatShowsNoFieldGetsNoNoticeFromItsFieldRows)
+{
+    World world;
+    const EntityHandle agent = world.CreateEntity();
+    world.AddComponentImmediate(agent, GameEngine::Components::AiAgent{});
+    const ComponentTypeId type = GameEngine::ECS::GetComponentTypeId<GameEngine::Components::AiAgent>();
+    ASSERT_FALSE(GameEngine::ECS::ComponentFieldRegistry::Get(type).empty());
+    PreserveField(world, agent, type, "AiAgent", "cadence", "fast");
+    UIElement host;
+    GameEngine::InspectorContext context;
+    context.Parent = &host;
+    context.World = &world;
+    context.Entity = agent;
+    EXPECT_FALSE(GameEngine::RenderDefaultComponentInspector(context, type));
+    EXPECT_TRUE(NoticesIn(host).empty());
+    AddPreservedComponentFieldsNotice(&host, world, agent, type, nullptr, {});
+    EXPECT_EQ(NoticesIn(host).size(), 1u);
+}
+
+// A link whose id names no object of the scene: the notice says that a save keeps it and what to do.
+TEST(PreservedFieldNotice, AKeptLinkThatNamesNoObjectSaysWhatASaveDoes)
+{
+    const GameEngine::TestUtils::ScopedTempDir directory{
+        GameEngine::TestUtils::MakeUniqueTempDirectory("KeptPlainLinkNotice")};
+    const std::filesystem::path file = directory.Path() / "main.scene";
+    std::ofstream(file, std::ios::binary) << "[scene name=\"Main\" version=1]\n"
+                                             "[entity id=\"guard\"]\nNavigationAgent.Surface = \"gone\"\n";
+    World world;
+    const auto read = GameEngine::Scene::ReadSceneInto(world, file, {}, {});
+    ASSERT_TRUE(read);
+    ASSERT_EQ(read.Degradation.skips.size(), 1u);
+    UIElement row;
+    AddPreservedFieldNotice(&row, world, read.Degradation.skips.front().entityHandle,
+                            GameEngine::ECS::GetComponentTypeId<GameEngine::Components::NavigationAgent>(), "Surface",
+                            nullptr, {});
+    EXPECT_EQ(NoticeTextsIn(row),
+              std::vector<std::string>{"No object had the id 'gone' when the scene opened. The link is kept, and a save "
+                                       "writes it back. Set the field, or discard the link. For a project of "
+                                       "an older engine, run convert_project.py on the project."});
+}
+
+// A link to an object that the subscene does not have: the notice says that it is kept and how to use it. The switch of
+// the subscene in the Hierarchy goes into the file, and neither the switch nor its undo changes the link.
+TEST(PreservedFieldNotice, AKeptLinkIntoASubsceneSaysWhyItIsEmptyAndStaysThroughAnUndoneSwitch)
+{
+    const GameEngine::TestUtils::ScopedTempDir directory{
+        GameEngine::TestUtils::MakeUniqueTempDirectory("KeptLinkNotice")};
+    const std::filesystem::path file = directory.Path() / "main.scene";
+    std::ofstream(directory.Path() / "village.scene", std::ios::binary) << "[scene name=\"Village\" version=1]\n";
+    std::ofstream(file, std::ios::binary) << "[scene name=\"Main\" version=1]\n"
+                                             "[resource id=\"v\" path=\"village.scene\"]\n"
+                                             "[entity id=\"guard\"]\nNavigationAgent.Surface = \"village.wall\"\n"
+                                             "[subscene id=\"village\" source=\"v\"]\nenabled = false\n";
+    World world;
+    ASSERT_TRUE(GameEngine::Scene::ReadSceneInto(world, file, {}, {}));
+    const auto save = [&world, &file]
+    {
+        EXPECT_TRUE(GameEngine::Scene::WriteSceneFile(world, file, {}));
+        std::ifstream in(file, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+    const std::string saved = save();
+    EXPECT_NE(saved.find("NavigationAgent.Surface = \"village.wall\""), std::string::npos) << saved;
+
+    EntityHandle guard;
+    world.Query<GameEngine::ECS::Read<GameEngine::Components::NavigationAgent>>().Each(
+        [&guard](EntityHandle entity, const GameEngine::Components::NavigationAgent&) { guard = entity; });
+    const ComponentTypeId agent = GameEngine::ECS::GetComponentTypeId<GameEngine::Components::NavigationAgent>();
+    UIElement row;
+    AddPreservedFieldNotice(&row, world, guard, agent, "Surface", nullptr, {});
+    EXPECT_EQ(NoticeTextsIn(row),
+              std::vector<std::string>{"The subscene 'village' had no object with the id 'village.wall' when the scene "
+                                       "opened. The link is kept. Open the scene again, set the "
+                                       "field, or repair the file of the subscene. For a project of an "
+                                       "older engine, run convert_project.py on the project."});
+
+    EntityHandle village;
+    for (const GameEngine::ECS::PreservedField& line : *world.GetUnresolvedComponents().FieldsFor(guard))
+        village = line.NamedEntities.front().second;
+    GameEngine::Editor::UndoRedoService undo;
+    GameEngine::Editor::CommitEntityEnabledToggle(world, &undo, nullptr, {&village, 1}, true);
+    ASSERT_EQ(undo.GetUndoCount(), 1u);
+    const std::string switchedOn = save();
+    EXPECT_NE(switchedOn.find("NavigationAgent.Surface = \"village.wall\""), std::string::npos) << switchedOn;
+    EXPECT_EQ(switchedOn.find("enabled = false"), std::string::npos) << switchedOn;
+    undo.Undo();
+    EXPECT_EQ(save(), saved);
+}
+
+static std::vector<std::string> LostSourceNoticesOf(World& world, EntityHandle entity)
+{
+    UIElement host;
+    GameEngine::InspectorContext context{};
+    context.Parent = &host;
+    context.World = &world;
+    context.Entity = entity;
+    GameEngine::Editor::AddLostSourceNotice(context);
+    return NoticeTextsIn(host);
+}
+
+// The arrow of a scene is under a wall that the village no longer has. The Inspector says why the arrow is off, until a
+// person switches it on. It says nothing on another object.
+TEST(LostSourceNotice, AnObjectWhoseParentIsGoneSaysWhyItIsOff)
+{
+    const GameEngine::TestUtils::ScopedTempDir directory{
+        GameEngine::TestUtils::MakeUniqueTempDirectory("LostSourceNotice")};
+    const std::filesystem::path file = directory.Path() / "main.scene";
+    std::ofstream(directory.Path() / "village.scene", std::ios::binary)
+        << "[scene name=\"Village\" version=1]\n[entity id=\"gate\"]\n";
+    std::ofstream(file, std::ios::binary) << "[scene name=\"Main\" version=1]\n"
+                                             "[resource id=\"v\" path=\"village.scene\"]\n"
+                                             "[entity id=\"arrow\" parent=\"village.wall\"]\n"
+                                             "[subscene id=\"village\" source=\"v\"]\n";
+    World world;
+    const auto read = GameEngine::Scene::ReadSceneInto(world, file, {}, {});
+    ASSERT_TRUE(read);
+    ASSERT_EQ(read.Degradation.skips.size(), 1u);
+    const EntityHandle arrow = read.Degradation.skips.front().entityHandle;
+    EXPECT_EQ(LostSourceNoticesOf(world, arrow),
+              std::vector<std::string>{"There was no object \"village.wall\" when the scene opened. "
+                                       "This object is switched off, because its place is relative to that parent. "
+                                       "Repair the file of the subscene or the prefab and open the scene again, or "
+                                       "give this object another parent and a place, and switch it on."});
+    EXPECT_TRUE(LostSourceNoticesOf(world, world.GetComponent<GameEngine::Components::Parent>(arrow)->Entity).empty());
+    Entity(&world, arrow).SetEnabled(true);
+    EXPECT_TRUE(LostSourceNoticesOf(world, arrow).empty());
+}
+
+// A scene places a prefab that is gone. The Inspector says at the instance why it has no parts.
+TEST(LostSourceNotice, AnInstanceWithoutItsPrefabSaysWhyItHasNoParts)
+{
+    const GameEngine::TestUtils::ScopedTempDir directory{
+        GameEngine::TestUtils::MakeUniqueTempDirectory("LostSourceNotice")};
+    const std::filesystem::path file = directory.Path() / "main.scene";
+    std::ofstream(file, std::ios::binary) << "[scene name=\"Main\" version=1]\n"
+                                             "[resource id=\"c\" path=\"crate.prefab\"]\n"
+                                             "[prefab id=\"crate\" source=\"c\"]\n";
+    World world;
+    const auto read = GameEngine::Scene::ReadSceneInto(world, file, {.ProjectRoot = directory.Path()}, {});
+    ASSERT_TRUE(read);
+    ASSERT_EQ(read.Degradation.skips.size(), 1u);
+    EXPECT_EQ(LostSourceNoticesOf(world, read.Degradation.skips.front().entityHandle),
+              std::vector<std::string>{"This object is an instance of a prefab that did not load, so its parts are not "
+                                       "here. A save keeps the instance and its changes. Repair the prefab and open "
+                                       "the scene again, or delete this object. The cause: main.scene:3: Prefab file "
+                                       "not found at crate.prefab. The prefab on line 3 uses resource \"c\", which line 2 "
+                                       "declares. Restore the file, change line 2, or remove the prefab on line 3, "
+                                       "then open the scene again."});
 }

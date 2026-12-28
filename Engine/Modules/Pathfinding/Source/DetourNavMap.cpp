@@ -1,16 +1,22 @@
 #include "Pathfinding/DetourNavMap.h"
+#include "GroundDetail/NavGroundTriangles.h"
+#include "GroundDetail/NavTileGroundDetail.h"
 #include "Pathfinding/PathBuffer.h"
 #include "Mathematics/Geometry.h"
 #include "Mathematics/Interpolation.h"
 #include "Mathematics/Vector3.h"
+#include "Memory/ScratchScope.h"
 #include "Types/FlatMap.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <numbers>
+#include <span>
 #include <vector>
 
 #if GE_PATHFINDING_BACKEND_DETOUR
@@ -24,26 +30,31 @@
 namespace GameEngine::Pathfinding
 {
 
+// The tallest cell is 0.2 m: finer tracks steps better, coarser loses a 0.4 m step to rounding.
+static constexpr float32 kMaxCellHeight = 0.2f;
+static constexpr float32 kCellHeightPerCellSize = 0.4f;
+
 #if GE_PATHFINDING_BACKEND_DETOUR
 
 static_assert(sizeof(int) == sizeof(uint32), "Recast API expects int-sized indices");
+static_assert(RC_SPAN_MAX_HEIGHT >= 0 &&
+                  DetourNavMap::kMaxSpanCells == static_cast<uint32>(RC_SPAN_MAX_HEIGHT),
+              "DetourNavMap::kMaxSpanCells must match Recast's RC_SPAN_MAX_HEIGHT");
 
 // Polygons a raycast records on its way.
 static constexpr int32 kMaxRaycastPolys = 256;
+// Square meters. A point of a detail triangle within 1 mm of a polygon's edge is on that edge.
+static constexpr float32 kOnEdgeSquaredMeters = 1.0e-6f;
 static constexpr Mathematics::Vector3 kPolySearchExtent{2.0f, 4.0f, 2.0f};
 // Search nodes a query may visit: enough for a path across a full chart. A path holds at most one
 // polygon for each node, so FindPath's polygon buffer of this size never cuts a path.
 static constexpr int32 kQueryNodePool = 65535;
 
-// The tallest cell is 0.2 m: finer tracks steps better, coarser loses a 0.4 m step to rounding.
-static constexpr float32 kMaxCellHeight = 0.2f;
-static constexpr float32 kCellHeightPerCellSize = 0.4f;
 // Recast's demo values, in metres where they are lengths, scaled to the cell size below.
 static constexpr float32 kMaxEdgeLengthMetres = 12.0f;
 static constexpr float32 kMaxSimplificationError = 1.3f;
 static constexpr int32 kMinRegionCells = 64;
 static constexpr int32 kMergeRegionCells = 400;
-static constexpr float32 kDetailSampleCells = 6.0f;
 static constexpr int32 kMaxVertsPerPoly = 6;
 // Cells beyond the agent radius a tile reads past its edge, so erosion near the edge sees the
 // neighbouring geometry.
@@ -51,11 +62,6 @@ static constexpr int32 kTileBorderPaddingCells = 3;
 
 namespace
 {
-
-float32 CellHeightFor(const NavMeshSettings& settings)
-{
-    return std::min(kMaxCellHeight, kCellHeightPerCellSize * settings.CellSize);
-}
 
 // The climb between neighbouring cells: the step, or a Max Slope slope's rise over one cell.
 float32 CellClimbFor(const NavMeshSettings& settings)
@@ -72,6 +78,19 @@ float32 LedgeClimbFor(const NavMeshSettings& settings)
     return WalkableClimb(settings.StepHeight, settings.MaxSlope, 2.0f * settings.CellSize);
 }
 
+// What the detail mesh takes from the settings. The ground of a cell lies below the top of the cell's span by
+// the cell height that the top is rounded up by, and by the rise of a step or of a Max Slope slope across the
+// cell's diagonal. The surface rises to a step's edge over the agent's radius in whole cells, one at least.
+NavTileGroundDetail::Limits GroundDetailLimitsFor(const NavMeshSettings& settings, const rcConfig& config)
+{
+    NavTileGroundDetail::Limits limits;
+    limits.ReachDown = config.ch + WalkableClimb(settings.StepHeight, settings.MaxSlope,
+                                                 std::numbers::sqrt2_v<float32> * config.cs);
+    limits.MaxRise = WalkableClimb(0.0f, settings.MaxSlope, 1.0f);
+    limits.StepReach = static_cast<float32>(std::max(config.walkableRadius, 1)) * config.cs;
+    return limits;
+}
+
 // The Recast configuration one tile is built with (appendix E of the navigation surface design), and the
 // ledge climb in cells, which rcConfig has no field for. Null, or the refused setting when no int32 holds a
 // cell count of the settings or the cell count of a tile's heightfield: Recast indexes cells with int32.
@@ -81,7 +100,7 @@ const char* MakeRecastConfig(const NavMeshSettings& settings, rcConfig& outConfi
         return "Cell Size is not a positive finite number";
     rcConfig cfg = {};
     cfg.cs = settings.CellSize;
-    cfg.ch = CellHeightFor(settings);
+    cfg.ch = DetourNavMap::GetCellHeight(settings);
     cfg.walkableSlopeAngle = settings.MaxSlope;
     int32 ledgeClimbCells = 0;
     if (!Math::TryCeilToInteger(settings.AgentHeight / cfg.ch, cfg.walkableHeight))
@@ -105,8 +124,6 @@ const char* MakeRecastConfig(const NavMeshSettings& settings, rcConfig& outConfi
     cfg.minRegionArea = kMinRegionCells;
     cfg.mergeRegionArea = kMergeRegionCells;
     cfg.maxVertsPerPoly = kMaxVertsPerPoly;
-    cfg.detailSampleDist = kDetailSampleCells * cfg.cs;
-    cfg.detailSampleMaxError = cfg.ch;
     cfg.tileSize = static_cast<int32>(kNavMeshTileCells);
     cfg.borderSize = cfg.walkableRadius + kTileBorderPaddingCells;
     cfg.width = cfg.tileSize + cfg.borderSize * 2;
@@ -201,7 +218,6 @@ struct TileBuildScratch
     rcCompactHeightfield* Compact = nullptr;
     rcContourSet* Contours = nullptr;
     rcPolyMesh* PolyMesh = nullptr;
-    rcPolyMeshDetail* DetailMesh = nullptr;
 
     ~TileBuildScratch()
     {
@@ -209,7 +225,6 @@ struct TileBuildScratch
         rcFreeCompactHeightfield(Compact);
         rcFreeContourSet(Contours);
         rcFreePolyMesh(PolyMesh);
-        rcFreePolyMeshDetail(DetailMesh);
     }
 };
 
@@ -228,11 +243,13 @@ struct DetourNavMap::Impl
     // Each held tile as it was added, in key order. Detour links a tile in its own copy of the bytes,
     // so these are the bytes a file keeps: the same for the same build whatever the mesh around it.
     FlatMap<NavTileKey, NavMeshTileData, NavTileKeyLess> Tiles;
-    // FindPath's buffers, kept between calls: path polygons, corners in the chart (x, y, z), corners in the world.
+    // FindPath's buffers, kept between calls: path polygons, corners in the chart (x, y, z), the polygon that the
+    // path enters at each corner, corners in the world.
     // One thread at a time queries a map: NavigationPathfindingSystem in its exclusive update, or the editor's find_path
     // handler on the main thread before the frame's systems start (their waves join before the step ends).
     std::vector<dtPolyRef> PathPolys;
     std::vector<float32> StraightPath;
+    std::vector<dtPolyRef> StraightPathPolys;
     std::vector<Mathematics::WorldPosition> PathPoints;
 
     // Rebuilt from the tiles on first access after AddTile or RemoveTile changed them.
@@ -308,44 +325,87 @@ struct DetourNavMap::Impl
         // Extract debug geometry from the navmesh (use const pointer to
         // select the public const overload of getTile).
         const dtNavMesh* navMeshConst = NavMesh;
-        for (int32 i = 0; i < navMeshConst->getMaxTiles(); ++i)
+        for (int32 tileIndex = 0; tileIndex < navMeshConst->getMaxTiles(); ++tileIndex)
         {
-            const dtMeshTile* tile = navMeshConst->getTile(i);
+            const dtMeshTile* tile = navMeshConst->getTile(tileIndex);
             if (!tile || !tile->header)
                 continue;
 
+            // A tile's polygon vertices, then its detail vertices: a detail triangle names both.
             const uint32 baseVertex = static_cast<uint32>(DebugVertices.size() / 3);
+            AppendDebugVertices({tile->verts, static_cast<size_t>(tile->header->vertCount) * 3});
+            AppendDebugVertices({tile->detailVerts, static_cast<size_t>(tile->header->detailVertCount) * 3});
 
-            for (int32 v = 0; v < tile->header->vertCount; ++v)
+            for (int32 polygon = 0; polygon < tile->header->polyCount; ++polygon)
             {
-                // The debug mesh holds 32-bit world values: the marked narrowing of each vertex.
-                const Mathematics::Vector3 world = ToWorld(&tile->verts[v * 3]) - Mathematics::WorldPosition{};
-                DebugVertices.insert(DebugVertices.end(), world.v, world.v + 3);
-            }
-
-            for (int32 p = 0; p < tile->header->polyCount; ++p)
-            {
-                const dtPoly& poly = tile->polys[p];
+                const dtPoly& poly = tile->polys[polygon];
                 if (poly.getType() == DT_POLYTYPE_OFFMESH_CONNECTION)
                     continue;
 
-                // Triangulate the polygon as a fan
-                for (int32 t = 2; t < static_cast<int32>(poly.vertCount); ++t)
+                // The polygon's detail triangles: the surface that an agent stands on.
+                const dtPolyDetail& detail = tile->detailMeshes[polygon];
+                for (uint32 detailTriangle = 0; detailTriangle < detail.triCount; ++detailTriangle)
                 {
-                    DebugIndices.push_back(baseVertex + poly.verts[0]);
-                    DebugIndices.push_back(baseVertex + poly.verts[t - 1]);
-                    DebugIndices.push_back(baseVertex + poly.verts[t]);
-                }
-
-                for (int32 edge = 0; edge < static_cast<int32>(poly.vertCount); ++edge)
-                {
-                    if (!IsBoundaryEdge(*tile, poly, edge))
-                        continue;
-                    DebugBoundaryIndices.push_back(baseVertex + poly.verts[edge]);
-                    DebugBoundaryIndices.push_back(baseVertex + poly.verts[(edge + 1) % poly.vertCount]);
+                    const uint8* triangle = &tile->detailTris[(detail.triBase + detailTriangle) * 4];
+                    std::array<uint32, 3> corners{};
+                    for (uint32 corner = 0; corner < 3; ++corner)
+                    {
+                        corners[corner] = triangle[corner] < poly.vertCount
+                                              ? poly.verts[triangle[corner]]
+                                              : tile->header->vertCount + detail.vertBase + triangle[corner] - poly.vertCount;
+                    }
+                    for (uint32 side = 0; side < 3; ++side)
+                    {
+                        const uint32 from = corners[side];
+                        const uint32 to = corners[(side + 1) % 3];
+                        DebugIndices.push_back(baseVertex + from);
+                        if ((dtGetDetailTriEdgeFlags(triangle[3], static_cast<int32>(side)) & DT_DETAIL_EDGE_BOUNDARY) == 0 ||
+                            !IsOnBoundaryEdge(*tile, poly, TileVertex(*tile, from), TileVertex(*tile, to)))
+                            continue;
+                        DebugBoundaryIndices.push_back(baseVertex + from);
+                        DebugBoundaryIndices.push_back(baseVertex + to);
+                    }
                 }
             }
         }
+    }
+
+    // Appends a tile's vertices, X, Y and Z of each in `coordinates`, to the debug mesh in world meters.
+    void AppendDebugVertices(std::span<const float32> coordinates) const
+    {
+        for (size_t first = 0; first + 3 <= coordinates.size(); first += 3)
+        {
+            // The debug mesh holds 32-bit world values: the marked narrowing of each vertex.
+            const Mathematics::Vector3 world = ToWorld(&coordinates[first]) - Mathematics::WorldPosition{};
+            DebugVertices.insert(DebugVertices.end(), world.v, world.v + 3);
+        }
+    }
+
+    // Vertex `index` of a tile, counted as the debug mesh counts: the polygon vertices, then the detail vertices.
+    static Mathematics::Vector3 TileVertex(const dtMeshTile& tile, uint32 index)
+    {
+        const uint32 polygonVertices = static_cast<uint32>(tile.header->vertCount);
+        const std::span<const float32> coordinates =
+            index < polygonVertices ? std::span<const float32>(&tile.verts[index * 3], 3)
+                                    : std::span<const float32>(&tile.detailVerts[(index - polygonVertices) * 3], 3);
+        return {coordinates[0], coordinates[1], coordinates[2]};
+    }
+
+    // True when the segment from `from` to `to`, a side of a detail triangle on its polygon's outline, lies on
+    // an edge of the polygon that has no polygon across it.
+    static bool IsOnBoundaryEdge(const dtMeshTile& tile, const dtPoly& poly, const Mathematics::Vector3& from,
+                                 const Mathematics::Vector3& to)
+    {
+        for (int32 edge = 0; edge < static_cast<int32>(poly.vertCount); ++edge)
+        {
+            const float32* start = &tile.verts[poly.verts[edge] * 3];
+            const float32* end = &tile.verts[poly.verts[(edge + 1) % poly.vertCount] * 3];
+            float32 along = 0.0f;
+            if (dtDistancePtSegSqr2D(from.v, start, end, along) < kOnEdgeSquaredMeters &&
+                dtDistancePtSegSqr2D(to.v, start, end, along) < kOnEdgeSquaredMeters)
+                return IsBoundaryEdge(tile, poly, edge);
+        }
+        return false;
     }
 };
 
@@ -431,6 +491,11 @@ float32 DetourNavMap::GetTileBorder(const NavMeshSettings& settings)
     return (radiusCells + static_cast<float32>(kTileBorderPaddingCells)) * settings.CellSize;
 }
 
+float32 DetourNavMap::GetCellHeight(const NavMeshSettings& settings)
+{
+    return std::min(kMaxCellHeight, kCellHeightPerCellSize * settings.CellSize);
+}
+
 bool DetourNavMap::BuildTile(const NavMeshSettings& settings, const NavTileKey& key, const InputGeometry& geometry,
                              NavMeshTileData& outTile, std::string& outError)
 {
@@ -497,11 +562,24 @@ bool DetourNavMap::BuildTile(const NavMeshSettings& settings, const NavTileKey& 
     scratch.Heightfield = nullptr;
 
     // Carves are cut before erosion, so the agent keeps its radius from them as from a wall.
-    for (uint32 i = 0; i < geometry.CarveCount; ++i)
+    // Clamp heights to the heightfield's span range so Recast's int cast never overflows.
+    const rcCompactHeightfield& compact = *scratch.Compact;
+    const float32 spanMinY = compact.bmin[1];
+    const float32 spanMaxY = spanMinY + static_cast<float32>(kMaxSpanCells + 1u) * compact.ch;
+    if (geometry.Carves)
     {
-        const CarvePrism& carve = geometry.Carves[i];
-        rcMarkConvexPolyArea(&ctx, carve.Points, static_cast<int32>(carve.PointCount), carve.MinY, carve.MaxY,
-                             RC_NULL_AREA, *scratch.Compact);
+        for (uint32 i = 0; i < geometry.CarveCount; ++i)
+        {
+            const CarvePrism& carve = geometry.Carves[i];
+            if (!carve.Points || carve.PointCount < 3 || !std::isfinite(carve.MinY) || !std::isfinite(carve.MaxY))
+                continue;
+            const float32 clampedMinY = std::max(carve.MinY, spanMinY);
+            const float32 clampedMaxY = std::min(carve.MaxY, spanMaxY);
+            if (clampedMinY > clampedMaxY)
+                continue;
+            rcMarkConvexPolyArea(&ctx, carve.Points, static_cast<int32>(carve.PointCount), clampedMinY, clampedMaxY,
+                                 RC_NULL_AREA, *scratch.Compact);
+        }
     }
 
     if (!rcErodeWalkableArea(&ctx, cfg.walkableRadius, *scratch.Compact) ||
@@ -526,14 +604,6 @@ bool DetourNavMap::BuildTile(const NavMeshSettings& settings, const NavTileKey& 
         outError = "Recast could not build the tile's polygons";
         return false;
     }
-    scratch.DetailMesh = rcAllocPolyMeshDetail();
-    if (!scratch.DetailMesh || !rcBuildPolyMeshDetail(&ctx, *scratch.PolyMesh, *scratch.Compact,
-                                                     cfg.detailSampleDist, cfg.detailSampleMaxError,
-                                                     *scratch.DetailMesh))
-    {
-        outError = "Recast could not build the tile's detail mesh";
-        return false;
-    }
 
     rcPolyMesh& polyMesh = *scratch.PolyMesh;
     if (polyMesh.npolys == 0)
@@ -547,19 +617,22 @@ bool DetourNavMap::BuildTile(const NavMeshSettings& settings, const NavTileKey& 
     for (int32 i = 0; i < polyMesh.npolys; ++i)
         polyMesh.flags[i] = 1;
 
+    // The polygons take their heights from the tile's triangles, not from the voxels: an agent stands at the
+    // height that Detour reads from the detail mesh.
+    Memory::ScratchScope gridStorage;
+    const NavGroundTriangles ground(gridStorage, {geometry.Vertices, static_cast<size_t>(geometry.VertexCount) * 3},
+                                    {geometry.Indices, static_cast<size_t>(geometry.TriangleCount) * 3},
+                                    Mathematics::Vector3(cfg.bmin[0], cfg.bmin[1], cfg.bmin[2]), cfg.cs, cfg.width,
+                                    cfg.height);
+    const NavTileGroundDetail groundDetail(polyMesh, *scratch.Compact, ground, GroundDetailLimitsFor(settings, cfg));
+
     dtNavMeshCreateParams params = {};
-    params.verts = polyMesh.verts;
     params.vertCount = polyMesh.nverts;
     params.polys = polyMesh.polys;
     params.polyAreas = polyMesh.areas;
     params.polyFlags = polyMesh.flags;
     params.polyCount = polyMesh.npolys;
     params.nvp = polyMesh.nvp;
-    params.detailMeshes = scratch.DetailMesh->meshes;
-    params.detailVerts = scratch.DetailMesh->verts;
-    params.detailVertsCount = scratch.DetailMesh->nverts;
-    params.detailTris = scratch.DetailMesh->tris;
-    params.detailTriCount = scratch.DetailMesh->ntris;
     params.walkableHeight = settings.AgentHeight;
     params.walkableRadius = settings.AgentRadius;
     params.walkableClimb = CellClimbFor(settings);
@@ -569,7 +642,7 @@ bool DetourNavMap::BuildTile(const NavMeshSettings& settings, const NavTileKey& 
     rcVcopy(params.bmin, polyMesh.bmin);
     rcVcopy(params.bmax, polyMesh.bmax);
     params.cs = cfg.cs;
-    params.ch = cfg.ch;
+    groundDetail.DescribeHeights(params);
     params.buildBvTree = true;
 
     uint8* navData = nullptr;
@@ -738,18 +811,32 @@ PathStatus DetourNavMap::FindPath(const PathRequest& request, PathBuffer& pathBu
     // start and its end. The buffer holds one point more than that.
     const int32 maxStraightPathPoints = pathPolyCount + 2;
     std::vector<float32>& straightPath = m_Impl->StraightPath;
+    std::vector<dtPolyRef>& straightPathPolys = m_Impl->StraightPathPolys;
     straightPath.resize(static_cast<std::size_t>(maxStraightPathPoints) * 3);
+    straightPathPolys.resize(static_cast<std::size_t>(maxStraightPathPoints));
     int32 straightPathCount = 0;
     const dtStatus straightStatus = m_Impl->NavQuery->findStraightPath(
-        nearestStartPos.v, nearestEndPos.v, pathPolys.data(), pathPolyCount, straightPath.data(), nullptr, nullptr,
-        &straightPathCount, maxStraightPathPoints);
+        nearestStartPos.v, nearestEndPos.v, pathPolys.data(), pathPolyCount, straightPath.data(), nullptr,
+        straightPathPolys.data(), &straightPathCount, maxStraightPathPoints);
     if (dtStatusFailed(straightStatus) || straightPathCount == 0)
         return PathStatus::Failed;
 
+    // Detour gives a corner on a polygon's side the height of the line between the side's two vertices. Each
+    // corner takes the height of the detail mesh instead, in the polygon that the path enters there; Detour
+    // names no polygon for the end, which lies in the path's last one.
     std::vector<Mathematics::WorldPosition>& points = m_Impl->PathPoints;
     points.resize(static_cast<std::size_t>(straightPathCount));
-    for (int32 i = 0; i < straightPathCount; ++i)
-        points[i] = m_Impl->ToWorld(&straightPath[i * 3]);
+    for (int32 corner = 0; corner < straightPathCount; ++corner)
+    {
+        const std::size_t first = static_cast<std::size_t>(corner) * 3;
+        Mathematics::Vector3 onPath(straightPath[first], straightPath[first + 1], straightPath[first + 2]);
+        const dtPolyRef polygon =
+            straightPathPolys[corner] != 0 ? straightPathPolys[corner] : pathPolys[pathPolyCount - 1];
+        Mathematics::Vector3 onSurface;
+        if (dtStatusSucceed(m_Impl->NavQuery->closestPointOnPoly(polygon, onPath.v, onSurface.v, nullptr)))
+            onPath.y = onSurface.y;
+        points[corner] = m_Impl->ToWorld(onPath.v);
+    }
 
     outPath = pathBuffer.AllocatePath(points.data(), static_cast<uint32>(points.size()));
 
@@ -957,6 +1044,11 @@ void DetourNavMap::GetTileBounds(const NavMeshSettings& settings, int32 tileX, i
 float32 DetourNavMap::GetTileBorder(const NavMeshSettings& /*settings*/)
 {
     return 0.0f;
+}
+
+float32 DetourNavMap::GetCellHeight(const NavMeshSettings& settings)
+{
+    return std::min(kMaxCellHeight, kCellHeightPerCellSize * settings.CellSize);
 }
 
 // No setting is at fault without the backend: refuse none, and let the bake fail where Initialize fails.

@@ -153,6 +153,39 @@ const float kGrassClosedFieldOpticalDepth = 3.912f;
 // view axis). With it, the budget fit can bound the floor over a ring.
 const float kGrassFloorMinDepthShare = 0.5f;
 
+// How many authored widths fill the screen-space floor at one endpoint.
+// A width pointing straight into the view takes the full expansion.
+float GrassFloorScale(float pixelsPerMeter, float bladeWidth)
+{
+    if (bladeWidth <= 0.0f)
+        return 0.0f;
+    if (pixelsPerMeter <= 0.0f)
+        return kGrassMaxWidthExpansion;
+    return (kGrassMinPixelWidth / pixelsPerMeter) / bladeWidth;
+}
+
+vec3 GrassWidthCenter(vec3 rootWS, float height, vec3 originWS)
+{
+    // Round the center in world space before rebasing it at either endpoint.
+    return (rootWS + vec3(0.0f, 0.5f * height, 0.0f)) - originWS;
+}
+
+// Placement uses the vertical projection scale on both axes, even if the
+// viewport and camera aspects differ. In a perspective projection the W row
+// is the forward axis. The length of the Y row off that axis is P[1][1].
+float GrassPreviousWidthScale(vec3 fromEye, vec3 dir, vec3 forward, vec3 up, float viewportHeight, float bladeWidth)
+{
+    if (dot(forward, forward) == 0.0f)
+        return 0.0f; // Orthographic. Placement disables the floor for this view.
+    up = up - forward * dot(up, forward);
+    float z = max(dot(forward, fromEye), 1e-3f);
+    // Only the two components across the view contribute to the projected
+    // length. Drop the axial component even when the depth guard clamps z.
+    vec3 span = cross(forward, dir * z - fromEye * dot(forward, dir));
+    float projected = sqrt(dot(span, span) * dot(up, up)) / (z * z);
+    return GrassFloorScale(projected * (0.5f * viewportHeight), bladeWidth);
+}
+
 // The floor's leaf width in meters at a view depth. pixelsPerMeterAtUnitDistance is H * P11 / 2.
 float GrassFloorWidth(float viewDepth, float eyeDistance, float pixelsPerMeterAtUnitDistance)
 {

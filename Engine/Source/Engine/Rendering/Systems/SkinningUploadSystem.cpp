@@ -27,42 +27,53 @@ void SkinningUploadSystem::Update(ECS::World& world, float32 /*deltaTime*/) {
     if (!device) return;
 
     auto& store = SkeletonStore::Instance();
+    const SkeletonStore::SystemTickScope systemTick(store);
 
-    // Collect unique runtime IDs referenced by entities in this world.
-    // Each runtimeId maps to a per-entity pose buffer allocated by ModelEntityFactory.
-    m_UniqueRuntimeIds.clear();
+    const auto& gpuStore = rs->GetGPUAnimationDataStore();
+    const auto& retargetStore = rs->GetRetargetRenderFeature().GetDataStore();
+
+    // Collect each runtime once, compute runtimes too, so a CPU fallback reuses the same storage.
+    const size_t slots = store.GetRuntimeHighWaterMark();
+    m_SeenRuntimes.Clear();
+    m_Uploads.clear();
     world.Query<ECS::Read<GameEngine::Components::SkeletonRef>>()
         .Each([&](ECS::EntityHandle, const GameEngine::Components::SkeletonRef& sref) {
-            if (sref.runtimeId != 0)
-                m_UniqueRuntimeIds.push_back(sref.runtimeId);
+            const uint32 id = sref.runtimeId;
+            if (id == 0 || id > slots || m_SeenRuntimes.Contains(id))
+                return;
+            m_SeenRuntimes.Insert(id);
+            m_Uploads.push_back(id);
         });
-    std::sort(m_UniqueRuntimeIds.begin(), m_UniqueRuntimeIds.end());
-    m_UniqueRuntimeIds.erase(std::unique(m_UniqueRuntimeIds.begin(), m_UniqueRuntimeIds.end()), m_UniqueRuntimeIds.end());
 
-    auto& gpuStore = rs->GetGPUAnimationDataStore();
-    auto& retargetStore = rs->GetRetargetRenderFeature().GetDataStore();
-
-    for (uint32 rtId : m_UniqueRuntimeIds) {
-        // Skip runtimes that will be written by the GPU compute skinning pass.
-        if (gpuStore.IsGPUHandled(rtId)) continue;
-        // Skip runtimes whose atlas slot was reserved by HumanoidRetargetSystem
-        // for the GPU retarget dispatch (otherwise CPU and GPU race on the
-        // same atlas slot — flicker / stale frames).
-        if (retargetStore.IsRetargetGPUHandled(rtId)) continue;
-
+    // Compute and retargeting own their atlas slots. Pose-only runtimes have no palette.
+    std::erase_if(m_Uploads, [&](uint32 id) {
+        return gpuStore.IsGPUHandled(id) || retargetStore.IsRetargetGPUHandled(id)
+            || store.GetRuntimeKind(id) != SkeletonRuntimeKind::Skin;
+    });
+    // Preserve slot order, including which runtimes get space when the atlas fills.
+    std::sort(m_Uploads.begin(), m_Uploads.end());
+    for (uint32 rtId : m_Uploads) {
         auto* runtime = store.GetRuntime(rtId);
         if (!runtime) continue;
-
         const uint32 skelId = store.GetRuntimeSkeletonId(rtId);
         const SkeletonData* sk = store.Get(skelId);
         if (!sk) continue;
 
-        const size_t jointCount = (sk->SkinJointCount > 0) ? (size_t)sk->SkinJointCount : (size_t)sk->BoneCount;
-        if (jointCount == 0 || runtime->CompactSkinMatrices.empty()) continue;
+        constexpr size_t kFloatsPerMatrix = 16u;
+        const size_t jointCount =
+            (sk->SkinJointCount > 0) ? static_cast<size_t>(sk->SkinJointCount) : static_cast<size_t>(sk->BoneCount);
+        if (jointCount == 0u) continue;
+
+        if (runtime->CompactSkinMatrices.size() / kFloatsPerMatrix < jointCount)
+        {
+            // Never read past CompactSkinMatrices; retire to the identity block so the mesh renders bind pose.
+            runtime->SetAtlasPaletteOffset(SkinPaletteAtlas::kIdentityPaletteOffsetBones);
+            continue;
+        }
 
         // Upload into the shared palette atlas SSBO.
         auto& atlas = rs->GetSkinPaletteAtlas();
-        auto alloc = atlas.Upload(runtime->CompactSkinMatrices.data(), static_cast<uint32>(jointCount));
+        auto alloc = atlas.Upload(rtId, runtime->CompactSkinMatrices, static_cast<uint32>(jointCount));
         if (alloc.valid)
         {
             runtime->SetAtlasPaletteOffset(alloc.OffsetInBones());

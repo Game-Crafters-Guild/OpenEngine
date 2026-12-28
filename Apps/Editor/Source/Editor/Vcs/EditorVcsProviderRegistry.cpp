@@ -152,6 +152,16 @@ void EditorVcsProviderRegistry::SetBadgeSettingsChangedHandler(std::function<voi
     m_BadgeSettingsChangedHandler = std::move(handler);
 }
 
+void EditorVcsProviderRegistry::SetRemoteOperationRunner(VcsRemoteOperationRunner* runner)
+{
+    m_RemoteOperationRunner.store(runner, std::memory_order_release);
+}
+
+VcsRemoteOperationRunner* EditorVcsProviderRegistry::RemoteOperationRunner() const
+{
+    return m_RemoteOperationRunner.load(std::memory_order_acquire);
+}
+
 std::size_t EditorVcsProviderRegistry::PurgeModuleRegistrations(std::string_view moduleId, std::uint64_t generation)
 {
     if (moduleId.empty())

@@ -3,7 +3,8 @@
 // renders the project with, else ForwardPlus) and the collector ships it and no other: the
 // engine pipelines the build tree stages and the project pipelines nothing assigns stay out.
 // The editor's own pipeline setting is normalized against the asset roots before it is used
-// (NormalizeConfiguredRenderPipelinePath).
+// (NormalizeConfiguredRenderPipelinePath). The Build Settings page offers the pipelines of the asset roots
+// (CollectBuildRenderPipelineOptions) and selects the entry whose value the build settings resolve.
 //
 // Its own process: the resolver reads the build settings of EngineCore's workspace root, so
 // each test points that process-wide root at a temporary project.
@@ -16,6 +17,7 @@
 #include "Editor/Settings/SettingsStore.h"
 #include "Engine/Build/AssetCollector.h"
 #include "TestTempDir.h"
+#include "Types/PathUtils.h"
 
 #include <gtest/gtest.h>
 
@@ -165,6 +167,17 @@ TEST_F(BuildRenderPipelineExport, AnAbsoluteEditorPipelineSettingOutsideEveryAss
                     .empty());
 }
 
+// No single-byte Windows code page holds these letters together (Greek, Hebrew and an accent as a sign of its own).
+TEST_F(BuildRenderPipelineExport, AnAbsoluteEditorPipelineSettingKeepsEachLetterOfItsName)
+{
+    const std::string relative = "RenderPipelines/\xCE\xA9\xD7\x90/Cafe\xCC\x81.rendergraph";
+    bool migrated = false;
+    const fs::path inside = Editor::NormalizeConfiguredRenderPipelinePath(m_ProjectAssets / PathFromUtf8(relative),
+                                                                          m_AssetManager, migrated);
+    EXPECT_EQ(PathToUtf8(inside), relative);
+    EXPECT_TRUE(migrated);
+}
+
 TEST_F(BuildRenderPipelineExport, AnAbsoluteEditorPipelineSettingThatIsAnAssetRootItselfIsRefused)
 {
     bool migrated = false;
@@ -181,4 +194,62 @@ TEST_F(BuildRenderPipelineExport, TheActivePipelineSettingIsWrittenAsTheGivenPat
     Editor::SettingsStore reread = Editor::OpenProjectSettings(m_ProjectRoot);
     ASSERT_TRUE(reread.Load());
     EXPECT_EQ(reread.Json()["rendering"]["activeRenderPipeline"], "RenderPipelines/Custom.rendergraph");
+}
+
+// A build takes the Editor's pipeline in a folder named "Café" as UTF-8 text, which the export and the Player read.
+// The code page spells this name. This test is red only on a machine whose code page is not UTF-8.
+TEST_F(BuildRenderPipelineExport, ABuildTakesAnEditorPipelineInAFolderTheCodePageSpellsAsUtf8)
+{
+    // The Editor's pipeline setting reads through the engine's AssetManager, which no other test here starts.
+    EngineCore& engine = EngineCore::GetInstance();
+    ApplicationConfig config{};
+    config.AssetDirectory = m_ProjectAssets;
+    config.WorkspaceDirectory = m_ProjectRoot;
+    ASSERT_TRUE(engine.Initialize(config));
+    engine.SetWorkspaceRoot(m_ProjectRoot);
+
+    const std::string relative = "Caf\xC3\xA9/Custom.rendergraph";
+    WriteTextFile(m_ProjectAssets / PathFromUtf8(relative), kEmptyPipeline);
+    Editor::SettingsStore store = Editor::OpenProjectSettings(m_ProjectRoot);
+    (void)store.Load();
+    ASSERT_TRUE(Editor::PersistActiveRenderPipelinePathToProjectSettings(store, PathFromUtf8(relative), "test"));
+
+    const std::string resolved = ResolveBuildGlobalRenderPipeline();
+    engine.Shutdown();
+    EXPECT_EQ(resolved, relative);
+}
+
+// The Build Settings page selects the Editor's pipeline "Forward Café" in a folder named "Café": its entry has the
+// value that the build settings resolve and the file's name as its label (both UTF-8 text), and no "(missing)" entry
+// is added. This test is red only on a machine whose code page is not UTF-8.
+TEST_F(BuildRenderPipelineExport, TheBuildSettingsPageSelectsAnEditorPipelineInAFolderTheCodePageSpells)
+{
+    const std::string relative = "Caf\xC3\xA9/Forward Caf\xC3\xA9.rendergraph";
+    WriteTextFile(m_ProjectAssets / PathFromUtf8(relative), kEmptyPipeline);
+
+    // The page lists the pipelines of the engine's AssetManager, which scans the project at start.
+    EngineCore& engine = EngineCore::GetInstance();
+    ApplicationConfig config{};
+    config.AssetDirectory = m_ProjectAssets;
+    config.WorkspaceDirectory = m_ProjectRoot;
+    ASSERT_TRUE(engine.Initialize(config));
+    engine.SetWorkspaceRoot(m_ProjectRoot);
+    engine.GetAssetManager().WaitForStartupScan();
+
+    Editor::SettingsStore store = Editor::OpenProjectSettings(m_ProjectRoot);
+    (void)store.Load();
+    ASSERT_TRUE(Editor::PersistActiveRenderPipelinePathToProjectSettings(store, PathFromUtf8(relative), "test"));
+
+    const std::string selected = ResolveBuildGlobalRenderPipeline();
+    const auto options = CollectBuildRenderPipelineOptions(engine.GetAssetManager(), selected);
+    engine.Shutdown();
+
+    EXPECT_EQ(selected, relative);
+    std::vector<std::string> labelsOfSelected;
+    for (const Editor::SettingsFieldDescriptor::DropdownField::Option& option : options)
+    {
+        if (option.Value == selected)
+            labelsOfSelected.push_back(option.Label);
+    }
+    EXPECT_EQ(labelsOfSelected, std::vector<std::string>{"Forward Caf\xC3\xA9"});
 }

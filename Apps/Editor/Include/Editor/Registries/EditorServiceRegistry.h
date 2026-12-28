@@ -10,6 +10,7 @@ namespace GameEngine::Engine::Renderer { class RenderServices; }
 namespace GameEngine::Editor
 {
 
+class EditorChangeNotifications;
 class IEditorService;
 class RenderGraphTickRegistry;
 class UndoRedoService;
@@ -23,6 +24,8 @@ struct EditorServiceContext
     Engine::Renderer::RenderServices* Render = nullptr;
     /// The per-frame render graph participants (RenderGraphTickRegistry::Register).
     RenderGraphTickRegistry* Ticks = nullptr;
+    /// The editor's change notifications, which also say when Play begins and ends; null in a host with none.
+    EditorChangeNotifications* Notifications = nullptr;
 };
 
 /// The editor services: each is made when the system schedule starts, released at each scene

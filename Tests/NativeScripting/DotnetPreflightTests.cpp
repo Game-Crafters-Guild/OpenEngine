@@ -8,6 +8,8 @@
 #include "Engine/Build/BuildPipeline.h"
 #include "NativeScripting/SdkManifest.h"
 
+#include "FakeModule.h"
+#include "TestEnvVar.h"
 #include "TestTempDir.h"
 #include "Types/PathUtils.h"
 
@@ -86,10 +88,9 @@ TEST(DotnetPreflight, SdkManifestRecordedPathWinsEvenWithEmptyPath)
               "config=Debug\n"
               "includedir=include\n"
               "importlib=lib/Debug/Engine.lib\n"
-              "enginebinary=../Engine.dll\n"
+              "interface=generated-include/EngineInterface.h\n"
               "dotnet=" + GameEngine::PathToUtf8(fakeDotnet) + "\n");
-    // LoadSdkManifest requires the include dir's parent fields only (strings);
-    // the resolver does not stat includedir/importlib/enginebinary.
+    WriteFile(sdkRoot / "generated-include" / "EngineInterface.h", GameEngine::NativeScripting::Testing::EngineInterfaceText());
 
     ScopedEnvOverride emptyPath("PATH", "");
     std::string error;
@@ -115,6 +116,31 @@ TEST(DotnetSearch, ARecordedPathWithLettersOutsideTheCodePageComesBackAsGiven)
     EXPECT_EQ(GameEngine::PathToUtf8(
                   GameEngine::NativeScripting::ResolveDotnetExecutable(GameEngine::PathToUtf8(recorded))),
               GameEngine::PathToUtf8(recorded));
+}
+
+// DOTNET_ROOT is read wide on Windows (Platform::EnvironmentPath), so a folder whose name holds
+// a Greek and a Hebrew letter (no ANSI code page holds both) still resolves its dotnet executable.
+TEST(DotnetSearch, DotnetRootWithLettersOutsideTheCodePageResolves)
+{
+    GameEngine::TestUtils::ScopedTempDir root(GameEngine::TestUtils::MakeUniqueTempDirectory("DotnetSearchRoot"));
+    const fs::path folder = root.Path() / GameEngine::PathFromUtf8("\xCE\xA9\xD7\x90");
+    fs::create_directories(folder);
+#if defined(_WIN32)
+    const fs::path expected = folder / "dotnet.exe";
+#else
+    const fs::path expected = folder / "dotnet";
+#endif
+    WriteFile(expected, "not a real program");
+#if !defined(_WIN32)
+    fs::permissions(expected, fs::perms::owner_exec, fs::perm_options::add);
+#endif
+
+    const GameEngine::Testing::ScopedEnvVar dotnetRoot("DOTNET_ROOT", GameEngine::PathToNativeUtf8(folder));
+    const GameEngine::Testing::ScopedEnvVar emptyPath("PATH", "");
+
+    // UTF-8 text on both sides: gtest prints a path through the code page, which throws for these letters.
+    EXPECT_EQ(GameEngine::PathToUtf8(GameEngine::NativeScripting::ResolveDotnetExecutable({})),
+              GameEngine::PathToUtf8(expected));
 }
 
 TEST(DotnetPreflight, WithDotnetOffPathResolutionIsAbsoluteOrFailsWithActionableError)

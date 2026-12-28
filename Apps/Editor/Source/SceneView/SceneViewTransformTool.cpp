@@ -39,6 +39,7 @@
 #include "Mathematics/WorldPosition.h"
 #include "PhysicsECS/Components/PhysicsBody.h"
 #include "Picking/ScenePick.h"
+#include "Platform/Environment.h"
 #include "Types/Color.h"
 #include "Types/ColorUtils.h"
 #include "UndoRedo/History/HistoryComponentTargets.h"
@@ -46,7 +47,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <vector>
@@ -66,17 +66,7 @@ namespace
 {
 inline bool IsFrameTraceEnabled()
 {
-    static bool s_Enabled = []()
-    {
-        const char* env = std::getenv("GE_FRAME_TRACE");
-        if (!env || !*env)
-        {
-            return false;
-        }
-
-        // Treat "0" as explicit off; anything else enables tracing.
-        return !(env[0] == '0' && env[1] == '\0');
-    }();
+    static const bool s_Enabled = GameEngine::Platform::EnvironmentSwitchEnabled("GE_FRAME_TRACE", false);
     return s_Enabled;
 }
 
@@ -414,6 +404,7 @@ void TransformTranslateGizmo::SetHover(const GizmoHit& hit)
 
 void TransformTranslateGizmo::Render(GizmoRenderContext& context)
 {
+    GE_CPU_PROFILE_SCOPE("Gizmo.TranslateHandles");
     // Handles are a control surface, not a place in the world: occluding them
     // against the geometry they move only makes them harder to grab. Covers
     // every draw below, plane quads included — those are drag targets too.
@@ -783,11 +774,6 @@ bool TransformTranslateGizmo::HandlePointerEvent(const ScenePointerEvent& event,
         return false;
     }
 
-    if (!m_Owner->HasTransformTarget())
-    {
-        return false;
-    }
-
     if (event.button != PointerButton::Left)
     {
         return false;
@@ -795,6 +781,12 @@ bool TransformTranslateGizmo::HandlePointerEvent(const ScenePointerEvent& event,
 
     if (event.phase == PointerPhase::Down)
     {
+        // Only a press needs a target: the release ends a drag that lost its target, as a delete during the drag does.
+        if (!m_Owner->HasTransformTarget())
+        {
+            return false;
+        }
+
         // Start a new drag based on what was hit (axis or plane).
         if (hit.kind == GizmoHitKind::Axis)
         {
@@ -993,6 +985,7 @@ void TransformRotateGizmo::SetHover(const GizmoHit& hit)
 
 void TransformRotateGizmo::Render(GizmoRenderContext& context)
 {
+    GE_CPU_PROFILE_SCOPE("Gizmo.RotateHandles");
     // Manipulation, not description — the rings are grab targets, and the drag
     // feedback (angle arc, start/end lines, snap guides) is only readable at
     // full strength.
@@ -1522,11 +1515,6 @@ bool TransformRotateGizmo::HandlePointerEvent(const ScenePointerEvent& event,
         return false;
     }
 
-    if (!m_Owner->GetTargetEntity().IsValid())
-    {
-        return false;
-    }
-
     if (event.button != PointerButton::Left)
     {
         return false;
@@ -1534,6 +1522,12 @@ bool TransformRotateGizmo::HandlePointerEvent(const ScenePointerEvent& event,
 
     if (event.phase == PointerPhase::Down)
     {
+        // As in the move gizmo, the release needs no target.
+        if (!m_Owner->GetTargetEntity().IsValid())
+        {
+            return false;
+        }
+
         if (hit.kind != GizmoHitKind::Axis)
         {
             return false;
@@ -1810,6 +1804,7 @@ void TransformScaleGizmo::SetHover(const GizmoHit& hit)
 
 void TransformScaleGizmo::Render(GizmoRenderContext& context)
 {
+    GE_CPU_PROFILE_SCOPE("Gizmo.ScaleHandles");
     // Manipulation, not description — the axis boxes and the centre cube are
     // grab targets.
     GizmoDepthModeScope depthScope(context, GizmoDepthMode::Handle);
@@ -2023,11 +2018,6 @@ bool TransformScaleGizmo::HandlePointerEvent(const ScenePointerEvent& event,
         return false;
     }
 
-    if (!m_Owner->GetTargetEntity().IsValid())
-    {
-        return false;
-    }
-
     if (event.button != PointerButton::Left)
     {
         return false;
@@ -2035,6 +2025,12 @@ bool TransformScaleGizmo::HandlePointerEvent(const ScenePointerEvent& event,
 
     if (event.phase == PointerPhase::Down)
     {
+        // As in the move gizmo, the release needs no target.
+        if (!m_Owner->GetTargetEntity().IsValid())
+        {
+            return false;
+        }
+
         if (hit.kind != GizmoHitKind::Axis && hit.kind != GizmoHitKind::Volume)
         {
             return false;
@@ -2695,9 +2691,10 @@ bool TransformTool::RefreshPivotFromExternalPointTarget()
 
 void TransformTool::BeginTransformEdit(const char* name)
 {
+    // The release of the last drag did not come when the active tool changed during that drag.
     if (m_ActiveEdit || m_TransformDragActive)
     {
-        return; // already in an interactive edit (shouldn't happen, but safe)
+        CommitTransformEdit();
     }
 
     // New drag: invalidate any cached per-drag state.
@@ -2854,7 +2851,7 @@ void TransformTool::ApplyTranslationDelta(const Vector3& deltaWorld)
     }
 
     GameEngine::ECS::World* world = &GetWorld();
-    if (!world->IsValid(m_TargetEntity))
+    if (!world->IsValid(m_TargetEntity) || m_ActiveEdit.HasEndedEarly())
     {
         return;
     }
@@ -3023,7 +3020,7 @@ void TransformTool::ApplyRotationDeltaWorldAxis(const Vector3& worldAxis, float 
     const Vector3 axis = worldAxis * (1.0f / std::sqrt(axisLenSq));
 
     GameEngine::ECS::World* world = &GetWorld();
-    if (!world->IsValid(m_TargetEntity))
+    if (!world->IsValid(m_TargetEntity) || m_ActiveEdit.HasEndedEarly())
     {
         return;
     }
@@ -3109,7 +3106,7 @@ void TransformTool::ApplyScaleDelta(const Vector3& deltaScale)
     }
 
     GameEngine::ECS::World* world = &GetWorld();
-    if (!world->IsValid(m_TargetEntity))
+    if (!world->IsValid(m_TargetEntity) || m_ActiveEdit.HasEndedEarly())
     {
         return;
     }

@@ -146,9 +146,7 @@ ECS::EntityHandle CreateMarkup(ECS::World& world, const char* title)
     Components::Name name{};
     std::strncpy(name.value, title, sizeof(name.value) - 1);
     world.AddComponentImmediate(entity, name);
-    Components::SceneEntityTag sceneTag{};
-    std::strncpy(sceneTag.value, ("scene-" + std::to_string(entity.Bits())).c_str(), sizeof(sceneTag.value) - 1);
-    world.AddComponentImmediate(entity, sceneTag);
+    world.AddComponentImmediate(entity, Components::MakeSceneEntityTag("scene-" + std::to_string(entity.Bits())));
     EXPECT_TRUE(MarkupECS::MarkupService::Get().BeginMarkup(world, entity, Components::MarkupAuthor::User, 0));
     return entity;
 }

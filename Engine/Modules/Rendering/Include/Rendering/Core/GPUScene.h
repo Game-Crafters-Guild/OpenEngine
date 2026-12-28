@@ -12,8 +12,11 @@
 #include "Rendering/Core/BatchRegistry.h"
 #include "Rendering/Core/CullDeformationMargins.h"
 #include "Rendering/Core/Device.h"
+#include "Rendering/Core/DeviceFrameCounter.h"
+#include "Rendering/Core/InstanceBoundsBlocks.h"
 #include "Rendering/Core/LodSelectConstants.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
+#include "Rendering/Core/RetiredBufferQueue.h"
 #include "Mathematics/Geometry.h"
 #include "Mathematics/Vector3Int.h"
 #include "Mathematics/WorldPosition.h"
@@ -114,13 +117,15 @@ struct GPUInstance
     Matrix4x4 prevTransform; // Previous frame transform (for motion vectors)
     // Precomputed normal matrix = transpose(inverse(mat3(transform))), stored as
     // three 16-byte columns (xyz = column). The first column's spare word
-    // carries the render-layer mask without changing the instance stride.
+    // carries the render-layer mask without changing the instance stride, and
+    // the second's the skinned pose reach. normalMatrixCol2.w is the last spare
+    // word: no reader or writer, and SameCasterRow does not compare it.
     // Computed CPU-side at
     // extraction time so the GE_INSTANCED vertex shader can dereference it
     // directly instead of paying 9 muls + 9 adds + divide per vertex.
     Vector3 normalMatrixCol0; // 12 B
     uint32_t renderLayerMask = 0xFFFFFFFFu;
-    Vector4 normalMatrixCol1; // 16 B
+    Vector4 normalMatrixCol1; // 16 B; w: the skinned pose reach in local metres (PoseReach), 0 for a rigid row
     Vector4 normalMatrixCol2; // 16 B
     uint32_t meshIndex;      // Index into mesh buffer
     uint32_t materialIndex;  // Index into MaterialSystem's per-material tables
@@ -132,9 +137,7 @@ struct GPUInstance
     uint32_t skinPaletteOffset; // Offset (in bone-slot units; 1 slot = 3 vec4 rows in the
                                 // mat3x4 layout — see Includes/bone_palette.glsl) into
                                 // BonePaletteAtlas SSBO. 0 = unskinned, identity slot.
-    uint32_t runtimeId;         // Phase 6: SkeletonStore runtime id, used by the
-                                // per-runtime visibility-aggregation pass to gate
-                                // skinning compute work. 0 for unskinned entities.
+    uint32_t runtimeId;         // SkeletonStore runtime id shared by the parts of a rig. Zero for unskinned entities.
     uint32_t sectorPacked[2];   // The sector of transform and boundingCenter, 21 bits per axis (PackSector).
                                 // Zero is sector (0,0,0), where both are world space. Build with `GPUInstance{}`.
     Vector4 custom0 = Vector4(1.0f, 1.0f, 1.0f, 1.0f); // Per-instance shader payload.
@@ -213,11 +216,11 @@ static_assert(offsetof(GPUFarSphere, radius) == 12 && offsetof(GPUFarSphere, lod
  *
  * Contains information about mesh geometry and clusters.
  */
-// Maximum LOD levels stored per mesh (LOD0 + 3 simplified), shared with the scatter
-// through LodSelectConstants.h. Must match MeshLODConfig::kMaxLODs.
+// Maximum LOD levels stored per mesh (LOD0 + 7 simplified), shared with the scatter
+// through LodSelectConstants.h. Must match MeshLODConfig::kMaxChainLODs.
 static constexpr uint32_t kMaxMeshLODs = GE_LOD_MAX_LEVELS;
 
-// std430 layout: 128 bytes, stride matches GLSL `struct GPUMesh` in
+// std430 layout: 192 bytes, stride matches GLSL `struct GPUMesh` in
 // draw_command_scatter.comp exactly. Field order matters -- boundingCenter (vec3)
 // MUST sit at a 16-byte-aligned offset (std430 vec3 alignment), so it's
 // placed first. Adding fields requires keeping the trailing _pad slots so the
@@ -246,25 +249,26 @@ struct GPUMesh
     uint32_t bucketKey;     // 44     (VertexAttributeFlags as uint32; 0 = unbucketed)
     uint32_t indexType;     // 48     (0 = uint16, 1 = uint32; matches Rendering::IndexType)
     uint32_t vertexFlags;   // 52     (source mesh's VertexAttributeFlags)
-    uint32_t lodIndexOffset[kMaxMeshLODs]; // 56..72  (per-LOD firstIndex; [0]==indexOffset)
-    uint32_t lodIndexCount[kMaxMeshLODs];  // 72..88  (per-LOD index count; [0]==indexCount)
-    float    lodThreshold[kMaxMeshLODs];   // 88..104 (descending screen-coverage switch points)
+    uint32_t lodIndexOffset[kMaxMeshLODs]; // 56..88   (per-LOD firstIndex; [0]==indexOffset)
+    uint32_t lodIndexCount[kMaxMeshLODs];  // 88..120  (per-LOD index count; [0]==indexCount)
+    float    lodThreshold[kMaxMeshLODs];   // 120..152 (descending screen-coverage switch points)
     // Per-LOD vertex offset RELATIVE to vertexOffset (in vertices; [0]==0).
     // Non-zero only for an authored LOD whose own vertices were concatenated
     // after LOD0's. The scatter emits vertexOffset + lodVertexOffset[lod].
     // Adjacent to lodIndexOffset but a DIFFERENT space: lodIndexOffset is
     // ABSOLUTE within the IB, lodVertexOffset is RELATIVE to vertexOffset.
-    uint32_t lodVertexOffset[kMaxMeshLODs]; // 104..120 (was part of _pad)
+    uint32_t lodVertexOffset[kMaxMeshLODs]; // 152..184
     // LOD selection flags (SSE-budget selection; see MeshLODThresholds.h).
-    // Bits 0..3: lodThreshold[k] is SSE-normalized — the scatter multiplies it
+    // Bits 0..7: lodThreshold[k] is SSE-normalized — the scatter multiplies it
     // by the per-view sseThresholdToCoverage to get that slot's coverage-space
     // switch point. Bit clear = already coverage space (authored / default /
-    // sloppy slots, compared exactly as before). Bit 4: tight class
+    // sloppy slots, compared exactly as before). Bit 8: tight class
     // (skinned/character chain) — SSE slots take the tighter per-view factor.
-    // Bit 5: the far quad row of a far form (GE_LOD_FAR_QUAD_BIT).
-    // 0 for every authored row, so those stay byte-identical to the pre-SSE
-    // layout.
-    uint32_t lodFlags;                      // 120..124
+    // Bit 9: the far quad row of a far form (GE_LOD_FAR_QUAD_BIT). Bits 10..12:
+    // the count of the levels at the end of the chain that only their error
+    // switch points reach (GE_LOD_ERROR_ONLY_SHIFT).
+    // 0 for every authored row.
+    uint32_t lodFlags;                      // 184..188
     // Ceiling on the per-view sseThresholdToCoverage factor for the SSE slots
     // flagged above, in that factor's units (MeshLODThresholds.h::
     // LodSseScaleCeil = kLodCoverageErrorScale * referenceMaxExtent / referenceRadius).
@@ -273,21 +277,21 @@ struct GPUMesh
     // instead of coarsening past it. 0 = no ceiling; set only on rows carrying
     // at least one SSE slot, so authored / coverage-space / selection-off rows
     // keep a zero tail word.
-    float lodSseScaleCeil;                  // 124..128
+    float lodSseScaleCeil;                  // 188..192
 };
 // GPUMesh.lodFlags bit assignments, shared with the scatter through LodSelectConstants.h.
-inline constexpr uint32_t kGPUMeshLodSseSlotMask   = GE_LOD_SSE_SLOT_MASK;   // bits 0..3
-inline constexpr uint32_t kGPUMeshLodTightClassBit = GE_LOD_TIGHT_CLASS_BIT; // bit 4
-inline constexpr uint32_t kGPUMeshLodFarQuadBit    = GE_LOD_FAR_QUAD_BIT;    // bit 5
-static_assert(sizeof(GPUMesh) == 128,
-              "GPUMesh must be 128 bytes to match draw_command_scatter.comp std430 layout");
+inline constexpr uint32_t kGPUMeshLodSseSlotMask   = GE_LOD_SSE_SLOT_MASK;   // bits 0..7
+inline constexpr uint32_t kGPUMeshLodTightClassBit = GE_LOD_TIGHT_CLASS_BIT; // bit 8
+inline constexpr uint32_t kGPUMeshLodFarQuadBit    = GE_LOD_FAR_QUAD_BIT;    // bit 9
+static_assert(sizeof(GPUMesh) == 192,
+              "GPUMesh must be 192 bytes to match draw_command_scatter.comp std430 layout");
 static_assert(offsetof(GPUMesh, lodCoverageScale) == 16, "GPUMesh.lodCoverageScale offset drift");
 static_assert(offsetof(GPUMesh, farTerms) == 20, "GPUMesh.farTerms offset drift");
 static_assert(offsetof(GPUMesh, lodIndexOffset) == 56, "GPUMesh.lodIndexOffset offset drift");
-static_assert(offsetof(GPUMesh, lodThreshold) == 88, "GPUMesh.lodThreshold offset drift");
-static_assert(offsetof(GPUMesh, lodVertexOffset) == 104, "GPUMesh.lodVertexOffset offset drift");
-static_assert(offsetof(GPUMesh, lodFlags) == 120, "GPUMesh.lodFlags offset drift");
-static_assert(offsetof(GPUMesh, lodSseScaleCeil) == 124, "GPUMesh.lodSseScaleCeil offset drift");
+static_assert(offsetof(GPUMesh, lodThreshold) == 120, "GPUMesh.lodThreshold offset drift");
+static_assert(offsetof(GPUMesh, lodVertexOffset) == 152, "GPUMesh.lodVertexOffset offset drift");
+static_assert(offsetof(GPUMesh, lodFlags) == 184, "GPUMesh.lodFlags offset drift");
+static_assert(offsetof(GPUMesh, lodSseScaleCeil) == 188, "GPUMesh.lodSseScaleCeil offset drift");
 
 /**
  * @brief GPU culling data
@@ -372,6 +376,13 @@ static_assert(offsetof(GPUCullingData, renderLayerMask) == 652, "GPUCullingData.
 inline constexpr float kCullMarginConservative = 1.5f;
 inline constexpr float kCullMarginTightCascade = 1.05f;
 
+/// How far, in local metres, a skinned row's pose can take its mesh outside its bind sphere (MeshGPUEntry::poseReach).
+/// Cull and shadow-change radii add it (DeformedCullRadius); LOD and size readers do not. Zero for a rigid row.
+inline float PoseReach(const GPUInstance& instance)
+{
+    return instance.normalMatrixCol1.w > 0.0f ? instance.normalMatrixCol1.w : 0.0f;
+}
+
 /**
  * @brief Per-frame GPUScene resources
  *
@@ -385,7 +396,6 @@ struct GPUSceneFrameResources
     BufferHandle scatterHotBuffer; // 40 B/instance coalesced mirror (scatter fetch)
     BufferHandle farSphereBuffer;  // 20 B/instance far spheres; only once a row holds one
     BufferHandle meshBuffer;
-    BufferHandle indirectArgsBuffer;
     uint32_t instanceCapacity = 0; // rows that the instance-sized buffers hold
 };
 
@@ -406,17 +416,9 @@ struct VisibilityEntry
  * Manages all GPU-resident scene data for modern GPU-driven rendering.
  * Supports large-scale scenes with 1M+ objects and GPU-driven culling.
  *
- * Lifetime and frames-in-flight assumptions:
- * - GPUScene currently owns a single set of GPU buffers that are updated from
- *   CPU memory via UpdateGPUBuffers() at the start of each frame.
- * - It assumes a single logical writer (the render thread) and that the
- *   underlying device enforces per-frame fences so the CPU does not write
- *   into these buffers while the GPU is still consuming data from a
- *   previous frame.
- * - If you introduce more frames in flight that may concurrently read from
- *   GPUScene buffers, refactor this class to use explicit per-frame
- *   resources (e.g., Rendering::RingBuffer<T> or one BufferHandle per
- *   device frame index) before widening usage.
+ * Frames in flight: each device frame slot has its own instance and mesh
+ * buffers (m_Frames). BeginFrame selects the slot of the device frame and
+ * UpdateGPUBuffers writes only that slot.
  */
 class GPUScene
 {
@@ -445,6 +447,8 @@ class GPUScene
     static constexpr uint32_t kMaxInstanceRows = 1u << 24;
     /// The index AddInstance returns for a row it refuses.
     static constexpr uint32_t kInvalidInstanceIndex = 0xFFFFFFFFu;
+    /// GPUInstance::meshIndex value written into tombstoned (removed) instance rows.
+    static constexpr uint32_t kTombstoneMeshIndex = 0xFFFFFFFFu;
 
     GPUScene(IDevice* device);
     ~GPUScene();
@@ -520,19 +524,20 @@ class GPUScene
     uint64_t GetReleasedSlotCount() const { return m_ReleaseLogStart + m_ReleaseLog.size(); }
     bool ReadReleasedSlotsSince(uint64_t cursor, std::vector<uint32_t>& out) const;
 
-    /// A released row's flags and bounds, as RemoveInstances read them before the tombstone.
-    struct ReleasedInstance
-    {
-        uint32_t Flags = 0;
-        float BoundingRadius = 0.0f;
-        Vector3 BoundingCenter{};
-        uint32_t SectorPacked[2] = {0u, 0u};
-    };
-    /// Calls `visit` with every row released since `cursor`, oldest first, so a consumer can
-    /// say where a released instance was. Returns false and visits none when a release since
-    /// `cursor` is past the retention.
-    bool ForEachReleasedInstanceSince(uint64_t cursor,
-                                      FunctionRef<void(const ReleasedInstance&)> visit) const;
+    /// Calls `visit` with every row released since `cursor`, oldest first, as RemoveInstances read it
+    /// before the tombstone, so a consumer can say where and what a released instance was. Returns
+    /// false and visits none when a release since `cursor` is past the retention.
+    bool ForEachReleasedInstanceSince(uint64_t cursor, FunctionRef<void(const GPUInstance&)> visit) const;
+
+    // Monotonic log of CPU-side instance slot mutations (Add/Update/Remove/Continuity) for
+    // O(changed) incremental consumers. Allocated lazily on EnableChangedSlotLog() (zero storage
+    // and no writes until enabled); a cursor older than kChangedSlotLogRetention reads false.
+    static constexpr uint64_t kChangedSlotLogRetention = 1u << 14;
+    static_assert((kChangedSlotLogRetention & (kChangedSlotLogRetention - 1u)) == 0u);
+    void EnableChangedSlotLog();
+    bool IsChangedSlotLogEnabled() const { return m_ChangedSlotLogEnabled; }
+    uint64_t GetChangedInstanceSlotCount() const { return m_ChangedSlotLogCount; }
+    bool ReadChangedInstanceSlotsSince(uint64_t cursor, std::vector<uint32_t>& outSlots) const;
 
     // Per-slot continuity stamp: a per-frame consumer that carries state
     // derived from an instance across frames (a previous-frame endpoint) may
@@ -742,16 +747,7 @@ class GPUScene
     // True when the compact scatter-hot mirror is maintained + uploaded this
     // session (GE_SCATTER_COMPACT != 0, the default). Fixed for the process.
     bool IsScatterHotEnabled() const { return m_ScatterHotEnabled; }
-    BufferHandle GetMeshBuffer() const
-    {
-        const BufferHandle& handle = m_Frames[m_FrameSlot].meshBuffer;
-        return handle.IsValid() ? handle : m_MeshBuffer;
-    }
-    BufferHandle GetIndirectArgsBuffer() const
-    {
-        const BufferHandle& handle = m_Frames[m_FrameSlot].indirectArgsBuffer;
-        return handle.IsValid() ? handle : m_IndirectArgsBuffer;
-    }
+    BufferHandle GetMeshBuffer() const { return m_Frames[m_FrameSlot].meshBuffer; }
 
     // Optional explicit per-frame queries (primarily for tests /
     // advanced callers). frameIndex is interpreted as a logical frame
@@ -767,12 +763,6 @@ class GPUScene
     BufferHandle GetFarSphereBufferForFrame(uint32_t frameIndex) const
     {
         return m_Frames[frameIndex % m_FramesInFlight].farSphereBuffer;
-    }
-    BufferHandle GetIndirectArgsBufferForFrame(uint32_t frameIndex) const
-    {
-        uint32_t slot = frameIndex % m_FramesInFlight;
-        const BufferHandle& handle = m_Frames[slot].indirectArgsBuffer;
-        return handle.IsValid() ? handle : m_IndirectArgsBuffer;
     }
 
     /// Number of instance slots that GPU passes scan: one past the highest live row. A freed slot
@@ -790,12 +780,9 @@ class GPUScene
         return m_InstanceUploadBytesTotal.load(std::memory_order_relaxed);
     }
 
-    // Number of times GetInstancesWorldBounds() rebuilt its box from every row since creation.
-    // Monotonic; the debug server reports it beside the upload bytes.
-    uint64_t GetInstanceBoundsRescanCount() const
-    {
-        return m_InstanceBoundsRescanCount.load(std::memory_order_relaxed);
-    }
+    // The work that keeping the world box took since creation: block rebuilds, rows read and
+    // rebuilds of the union. Monotonic; the debug server reports it beside the upload bytes.
+    InstanceBoundsBlocks::Work GetInstanceBoundsWork() const { return m_WorldBounds.GetWork(); }
 
     // Live-instance count per (materialIndex, meshIndex) batch, maintained by
     // the three instance mutators. Snapshot at schedule time only — mutators
@@ -816,9 +803,14 @@ class GPUScene
     // Debug / test accessor: the far spheres by row; empty while no row holds one.
     const std::vector<GPUFarSphere>& GetFarSpheres() const { return m_FarSpheres; }
 
+    /// The rows that read a range of the skin palette atlas (a skinPaletteOffset above the identity block 0), in no
+    /// order. The instance mutators keep the list, so read it between them. A warm scene keeps it with no memory
+    /// request: it grows only with the row capacity.
+    std::span<const uint32_t> GetSkinnedRows() const { return m_SkinnedRows; }
+
     // Exact world-space AABB of all live instances; false when no live instance has bounds.
-    // An added or rewritten row widens the cached box; the box is rebuilt from every row only after
-    // a row whose old box touched a face of it moved or was removed. Shadows fit and cull with it.
+    // A read refits the box when a row left one of its faces since the last read (see
+    // InstanceBoundsBlocks). The shadow cascades fit to it.
     bool GetInstancesWorldBounds(Vector3& outMin, Vector3& outMax) const;
 
     // Re-upload any pending CPU-side instance / mesh additions to
@@ -847,10 +839,6 @@ class GPUScene
     // Rows of each slot's instance buffers before the scene grows them.
     static constexpr uint32_t kInitialInstanceCapacity = 16384u;
 
-    // GPU buffers
-    BufferHandle m_MeshBuffer;         // All mesh metadata
-    BufferHandle m_IndirectArgsBuffer; // Legacy single-buffer (demo paths only)
-
     // CPU-side data (for updates)
     std::vector<GPUInstance> m_Instances;
     // Coalesced scatter-hot mirror, maintained in exact lockstep with
@@ -860,6 +848,15 @@ class GPUScene
     // The far spheres, index i for instance row i. Empty until the first SetInstanceFarSphere; from then on the
     // flush keeps it at least as long as m_Instances and uploads it on the instance runs.
     std::vector<GPUFarSphere> m_FarSpheres;
+    // The rows that read the skin palette, and the place of row i in that list (kNotSkinnedRow when it reads none).
+    // Both hold the row capacity, so a new row needs no memory request.
+    static constexpr uint32_t kNotSkinnedRow = 0xFFFFFFFFu;
+    // True when the row reads a range of the skin palette atlas: a skinPaletteOffset above the identity block 0.
+    static constexpr bool ReadsSkinPalette(const GPUInstance& row) { return row.skinPaletteOffset != 0u; }
+    std::vector<uint32_t> m_SkinnedRows;
+    std::vector<uint32_t> m_SkinnedRowPlaces;
+    // Adds or removes `row` in m_SkinnedRows when its skin palette reading changes.
+    void NoteSkinnedRow(uint32_t row, bool wasSkinned, bool isSkinned);
     std::vector<GPUMesh> m_Meshes;
     BatchRegistry m_BatchRegistry;
     // Bit i is set while instance slot i is free. Size-locked to m_Instances (a push on an append, the
@@ -890,26 +887,27 @@ class GPUScene
     uint64_t m_ReleaseLogStart = 0;       // log number of m_ReleaseLog[0]
     /// The most recent releases keep their rows: a consumer whose cursor is older reads false.
     static constexpr uint64_t kReleasedInstanceRetention = 1024u;
-    // The row of release n is at n % kReleasedInstanceRetention.
-    std::array<ReleasedInstance, kReleasedInstanceRetention> m_ReleasedInstances{};
+    // The row of release n is at n % kReleasedInstanceRetention. Sized once, at construction.
+    std::vector<GPUInstance> m_ReleasedInstances = std::vector<GPUInstance>(kReleasedInstanceRetention);
+    friend struct GPUSceneTestAccess;
+    bool m_ChangedSlotLogEnabled = false;
+    std::vector<uint32_t> m_ChangedSlotLog;  // fixed-size ring allocated lazily on EnableChangedSlotLog()
+    uint64_t m_ChangedSlotLogStart = 0;      // oldest retained entry index
+    uint64_t m_ChangedSlotLogCount = 0;      // monotonic count of recorded slot mutations
+    void RecordChangedInstanceSlot(uint32_t instanceIndex);
+    void AppendRowBatchChangedSlots(const uint32_t* slots, uint32_t count);
     uint32_t m_InstanceSlotHighWater = 0;
 
-    // Exact world-space box over all live instances. The row mutators widen it, or set
-    // m_InstancesAABBDirty so that the const GetInstancesWorldBounds() rebuilds it from every row.
-    mutable Mathematics::AABB m_InstancesAABB = Mathematics::AABB::Empty();
-    mutable bool m_InstancesAABBDirty = true;
-    mutable std::atomic<uint64_t> m_InstanceBoundsRescanCount{0};
-    // How rewritten rows change the cached box: the union of their new boxes, or a rebuild when
-    // an old box that touched a face of the cached box changed.
-    struct InstanceBoundsChange
-    {
-        Mathematics::AABB Added = Mathematics::AABB::Empty();
-        bool NeedsRescan = false;
-    };
-    // Reads the cached box and writes only `change`, so the row phase's ranges call it concurrently.
-    void CollectInstanceBoundsChange(InstanceBoundsChange& change, uint32_t instanceIndex, const GPUInstance& oldRow,
-                                     const GPUInstance& newRow) const;
-    void ApplyInstanceBoundsChange(const InstanceBoundsChange& change);
+    // The world box by blocks of rows; each mutator notes and applies its rows. The frame-graph build reads it on
+    // its thread after the mutators return, and the const getter refits it. m_RowBatchMutex guards the noted
+    // faces while the ranges of UpdateInstances run; other mutators note them on the caller's thread.
+    mutable InstanceBoundsBlocks m_WorldBounds;
+    // The change of a row's box to its block; false for a free slot or an unchanged sphere. Reads only
+    // the boxes that Apply and the getter write, so the row phase's ranges call it concurrently.
+    bool ClassifyRowBounds(uint32_t instanceIndex, const GPUInstance& oldRow, const GPUInstance& newRow,
+                           InstanceBoundsBlocks::BlockChange& change) const;
+    void NoteRowBounds(uint32_t instanceIndex, const GPUInstance& oldRow, const GPUInstance& newRow);
+    void ApplyWorldBounds();
 
 	    	    // Scene state
 	    	    uint32_t m_MaxInstances;
@@ -944,6 +942,8 @@ class GPUScene
     std::vector<BufferUpdateRange> m_FarSphereUploadRanges;
     // Per slot: the last try to create the far sphere buffer failed and was logged. A success clears it.
     bool m_FarSphereBufferFailureReported[kMaxFramesInFlight]{};
+    // A growth of the instance buffers failed and was logged. The next successful growth clears it.
+    bool m_InstanceGrowthFailureReported = false;
     // Full-upload override per slot (set for all slots in Initialize so the
     // first upload of each slot is a full one, and by anything that
     // invalidates the whole array wholesale).
@@ -961,6 +961,8 @@ class GPUScene
         uint32_t NewMeshIndex = 0;
         bool OldMirrored = false;
         bool NewMirrored = false;
+        bool OldSkinned = false;
+        bool NewSkinned = false;
     };
     std::vector<RowWriteOutcome> m_RowWriteOutcomes;
     void CopyInstanceRows(std::span<const InstanceWrite> writes, size_t begin, size_t end);
@@ -971,14 +973,17 @@ class GPUScene
     std::atomic<bool> m_RowBatchInFlight{false};
     // UpdateInstances' merge point for its concurrent ranges: each range
     // appends the dirty words it listed (staged kRowBatchWordStage at a time),
-    // the writes it could not finish (an index past the scene, or a changed
-    // batch key for the registry), whether any row changed, and its change of the world box.
+    // the writes it could not finish (an index past the scene, or a changed batch key or
+    // skin palette reading), whether any row changed, and its change of the world box.
     static constexpr uint32_t kRowBatchWordStage = 256u;
     void AppendRowBatchWords(uint32_t slot, const uint32_t* words, uint32_t count);
+    // A range stages up to this many block changes of the world box, one per run of rows in a block.
+    static constexpr uint32_t kRowBatchBoundsStage = 64u;
+    void StageRowBatchBounds(InstanceBoundsBlocks::BlockChange* stage, uint32_t& count,
+                             const InstanceBoundsBlocks::BlockChange& change);
     std::mutex m_RowBatchMutex;
     std::vector<size_t> m_RowBatchExceptions;
     bool m_RowBatchAnyChanged = false;
-    InstanceBoundsChange m_RowBatchBoundsChange;
     // Debug builds' once-per-row check in UpdateInstances: the batch number
     // that last wrote each instance row (O(writes), no allocation once grown).
     // Present in every configuration so the class layout never depends on NDEBUG.
@@ -1008,6 +1013,11 @@ class GPUScene
     // coalesced that session (correct, just not the fast path).
     bool m_ScatterHotEnabled;
     GPUSceneFrameResources m_Frames[kMaxFramesInFlight];
+    // Slot buffers that a growth replaced. The passes that the frame declared before the growth and the frames in
+    // flight still read them. The queue ticks at most once per device frame, when the device frame slot changes.
+    RetiredBufferQueue m_RetiredSlotBuffers;
+    DeviceFrameCounter m_DeviceFrames;
+    uint64_t m_RetiredSlotBuffersFrame = 0;
 
     // Pipeline handles
     PipelineHandle m_CullingPipeline;
@@ -1040,7 +1050,9 @@ class GPUScene
     void CreateFarSphereBuffer(uint32_t slot);
     // Replaces the current slot's instance buffers with ones that hold rowCount rows
     // (the next power of two, at most m_MaxInstances) and marks the slot for a full upload.
-    void GrowInstanceBuffers(uint32_t rowCount);
+    // The old buffers go to m_RetiredSlotBuffers. False when the device cannot allocate the new
+    // buffers: the slot then has no buffers and keeps its old capacity, and the next upload tries again.
+    bool GrowInstanceBuffers(uint32_t rowCount);
     void UpdateGPUBuffers();
     bool EnsureCullingShaderBytes();
     // Invalid until the shader bytes load.

@@ -11,7 +11,7 @@ class BuildPipeline;
 
 
 /// Build the Web target (BuildPlatform::Web): run Tools/Web/export_web_player.py over the open
-/// project and leave a browser-servable dist in `settings.outputDirectory`.
+/// project into the staging folder, then replace `settings.outputDirectory` with that browser-servable dist.
 ///
 /// The Web platform does not go through BuildPipeline's native compile phases —
 /// nothing is compiled here. The wasm Player is an export template built ahead
@@ -43,5 +43,21 @@ bool RunWebExport(const BuildSettings& settings,
                   const WebExportInputs& inputs,
                   const std::function<void(const std::string& line)>& onLine,
                   std::string& outError);
+
+/// The folder that the export script writes into: the staging folder beside `outputDirectory`
+/// (ExportStagingFolder), as the desktop export. It deletes what a failed or cancelled export left there, so the
+/// script gets an empty folder. `outputDirectory` stays as it is.
+///
+/// Returns an empty path with `outError` set when the folder cannot be cleared.
+std::filesystem::path PrepareWebExportStaging(const std::filesystem::path& outputDirectory, std::string& outError);
+
+/// The steps after the script ends well: PromoteFinishedExport from the staging folder into `outputDirectory`
+/// (the second check, the record, the replace). `onLine` receives each warning.
+///
+/// Returns false with `outError` set; the output folder is then as it was.
+bool FinishWebExport(const std::filesystem::path& outputDirectory,
+                     const std::function<bool()>& shouldCancel,
+                     const std::function<void(const std::string& line)>& onLine,
+                     std::string& outError);
 
 } // namespace GameEngine

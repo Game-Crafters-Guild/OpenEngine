@@ -25,17 +25,22 @@
 #include <nlohmann/json.hpp>
 
 #include "EditorChangeNotifications.h"
+#include "EditorContext.h"
 #include "EditorContextMenu/InterceptableContextMenu.h"
 #include "Input/InputSystem.h"
 #include "Input/KeyCodes.h"
+#include "Memory/AllocationCountScope.h"
 #include "InspectorRegistry.h"
 #include "Editor/Entities/ComponentEnabledToggle.h"
 #include "Editor/Entities/EntityDisplayName.h"
 #include "Editor/Entities/EditorComponentTraits.h"
 #include "Inspectors/AnimatorInspector.h"
+#include "Inspectors/InspectorUIHelpers.h"
 #include "Inspectors/InspectorComponent/InspectorComponentRowHelpers.h"
 #include "Inspectors/TransformInspector.h"
 #include "Panels/ConfirmActionModal.h"
+#include "PlayMode/PlayModeManager.h"
+#include "Panels/UndoHistory/HistoryRow.h"
 #include "Panels/UndoHistory/UndoHistoryPanel.h"
 #include "RowContextMenuGesture.h"
 #include "Editor/Hierarchy/EntityNameEdit.h"
@@ -48,6 +53,8 @@
 #include "UndoRedo/History/HistoryComponentTargets.h"
 #include "UndoRedo/EntityComponentsEdit.h"
 #include "UndoRedo/History/HistoryValueFormatter.h"
+#include "UndoStepAt.h"
+#include "Types/PathUtils.h"
 #include "Scene/SceneDocumentManager.h"
 #include "Inspectors/InspectorComponent/InspectorComponentColorRow.h"
 
@@ -75,8 +82,8 @@
 #include "UI/Controls/DoubleField.h"
 #include "UI/Controls/FloatField.h"
 #include "UI/Controls/Label.h"
+#include "UI/Controls/ListView.h"
 #include "UI/Controls/Mount.h"
-#include "UI/Controls/ScrollView.h"
 #include "UI/Parsers/CSSParser.h"
 #include "UI/UIStyle.h"
 #include "SharedHeadlessDevice.h"
@@ -403,7 +410,7 @@ TEST_F(UndoRedoServiceTests, ComponentEnabledToggleSwitchesTheWholeSelectionInOn
                                                      "Audio Emitter", false);
     EXPECT_EQ(announced, std::vector<ChangeKind>(3, ChangeKind::Commit));
     ASSERT_EQ(svc.GetUndoCount(), 1u) << "one click is one undo step for the whole selection";
-    EXPECT_STREQ(svc.GetUndoNameAt(svc.GetUndoCount() - 1), "Switch Audio Emitter off (3 entities)")
+    EXPECT_STREQ(NewestUndoStep(svc).GetName(), "Switch Audio Emitter off (3 entities)")
         << "the step names the component, the direction and how many entities it switched";
     for (EntityHandle entity : selection)
         EXPECT_FALSE(world->IsComponentEnabled(entity, typeId)) << "every selected emitter switches off";
@@ -522,7 +529,7 @@ TEST_F(UndoRedoServiceTests, TheAnimatorDotSwitchesTheAnimatorAndLeavesAutoPlay)
     EXPECT_FALSE(world->IsComponentEnabled(entity, typeId)) << "the dot switches the Animator itself";
     EXPECT_TRUE(world->GetComponent<Components::Animator>(entity)->autoPlayOnEnterPlayMode)
         << "auto-play is its own row, untouched by the dot";
-    EXPECT_STREQ(svc.GetUndoNameAt(svc.GetUndoCount() - 1), "Switch Animator off");
+    EXPECT_STREQ(NewestUndoStep(svc).GetName(), "Switch Animator off");
     GameEngine::RegisterAnimatorInspector();
     EXPECT_EQ(GameEngine::Editor::ComponentEnabledToggleTooltip(world, entity, {}, typeId),
               "Switch this component on or off. Off keeps its animation from playing; auto-play is the row below.")
@@ -549,7 +556,7 @@ TEST_F(UndoRedoServiceTests, ATerrainEffectDotEditsItsEnabledFieldInOneUndoStep)
     UndoRedoService svc;
     GameEngine::Editor::CommitComponentEnabledToggle(*world, &svc, nullptr, entity, {}, typeId, "Flatten", false);
     ASSERT_EQ(svc.GetUndoCount(), 1u);
-    EXPECT_STREQ(svc.GetUndoNameAt(svc.GetUndoCount() - 1), "Switch Flatten off");
+    EXPECT_STREQ(NewestUndoStep(svc).GetName(), "Switch Flatten off");
     EXPECT_FALSE(world->GetComponent<TerrainFlattenEffect>(entity)->Enabled);
     EXPECT_TRUE(world->IsComponentEnabled(entity, typeId)) << "no tag: the bake reads the field";
 
@@ -709,7 +716,7 @@ TEST_F(UndoRedoServiceTests, TransformInspectorEditPreviewsLiveAndCommitsOnce)
 
     EXPECT_EQ(undo.GetUndoCount(), 1u);
     EXPECT_EQ(undo.GetRedoCount(), 0u);
-    EXPECT_STREQ(undo.GetUndoNameAt(undo.GetUndoCount() - 1), "Transform Position");
+    EXPECT_STREQ(NewestUndoStep(undo).GetName(), "Transform Position");
 
     undo.Undo();
     {
@@ -784,7 +791,7 @@ TEST_F(UndoRedoServiceTests, TransformInspectorResetRowRestoresDefaultsAcrossSel
     SendMouse(*scaleLabel, GameEngine::kEventMouseDown, 0);
 
     EXPECT_EQ(undo.GetUndoCount(), 1u);
-    EXPECT_STREQ(undo.GetUndoNameAt(undo.GetUndoCount() - 1), "Reset Local Scale");
+    EXPECT_STREQ(NewestUndoStep(undo).GetName(), "Reset Local Scale");
 
     {
         const Vector3 p = world->GetComponent<Transform>(primaryHandle)->GetScale();
@@ -902,7 +909,7 @@ TEST_F(UndoRedoServiceTests, TransformInspectorRowMenuOffersResetAndItsCommandRe
     EXPECT_NEAR(scale.z, 1.0f, 1.0e-5f);
 
     ASSERT_EQ(undo.GetUndoCount(), 1u);
-    EXPECT_STREQ(undo.GetUndoNameAt(undo.GetUndoCount() - 1), "Reset Local Scale");
+    EXPECT_STREQ(NewestUndoStep(undo).GetName(), "Reset Local Scale");
     undo.Undo();
     EXPECT_NEAR(world->GetComponent<Transform>(handle)->GetScale().x, 2.0f, 1.0e-5f);
 }
@@ -1078,7 +1085,7 @@ TEST_F(UndoRedoServiceTests, AnimatorSlidersPreviewLiveAndRemainUndoable)
 
         slider->NotifyValueChanged();
         EXPECT_EQ(undo.GetUndoCount(), 1u);
-        EXPECT_STREQ(undo.GetUndoNameAt(undo.GetUndoCount() - 1), undoName);
+        EXPECT_STREQ(NewestUndoStep(undo).GetName(), undoName);
 
         undo.Undo();
         auto* undone = world->GetComponent<GameEngine::Components::Animator>(handle);
@@ -1213,6 +1220,121 @@ TEST_F(UndoRedoServiceTests, AnimatorInspectorHidesUnevaluatedPlaybackRows)
     EXPECT_NE(controllerTooltip.find("not evaluated"), std::string::npos);
 }
 
+namespace
+{
+
+// The inspector row of the first label under `node` whose text is `text`, or null.
+UIElement* RowOfLabel(UIElement* node, const std::string& text)
+{
+    if (!node)
+        return nullptr;
+    if (auto* label = dynamic_cast<GameEngine::Label*>(node); label && label->GetText() == text)
+        return GameEngine::InspectorUI::RowOfControl(label);
+    for (const auto& child : node->GetChildren())
+        if (UIElement* row = RowOfLabel(child.get(), text))
+            return row;
+    return nullptr;
+}
+
+// The Animator inspector of `entity` under `root`, built with `editor` as the editor's context. `refreshes`, when
+// given, gets the inspector's refresh callbacks.
+void BuildAnimatorInspector(World* world, EntityHandle entity, UIElement& root, const GameEngine::EditorContext* editor,
+                            std::vector<std::function<void()>>* refreshes = nullptr)
+{
+    InspectorFn* inspector = InspectorRegistry::Get().TryGetComponentInspector<GameEngine::Components::Animator>();
+    ASSERT_NE(inspector, nullptr);
+    InspectorContext context{};
+    context.Parent = &root;
+    context.World = world;
+    context.Entity = entity;
+    context.EditorCtx = editor;
+    context.SimulationRefreshCallbacks = refreshes;
+    (*inspector)(context);
+}
+
+} // namespace
+
+// The game poses a character in play mode, and the start of play stops every preview: the Animator's Preview row is
+// inactive there, with the reason. In edit mode the row takes input.
+TEST_F(UndoRedoServiceTests, TheAnimatorPreviewRowIsInactiveInPlayMode)
+{
+    World* world = GetWorld();
+    ASSERT_NE(world, nullptr);
+    GameEngine::RegisterAnimatorInspector();
+    Entity entity = world->Create();
+    entity.Set(GameEngine::Components::Animator{});
+    world->ProcessCommands();
+
+    UIElement editRoot("EditRoot");
+    BuildAnimatorInspector(world, entity.GetHandle(), editRoot, nullptr);
+    UIElement* editRow = RowOfLabel(&editRoot, "Preview");
+    ASSERT_NE(editRow, nullptr);
+    EXPECT_TRUE(editRow->IsEnabled()) << "the Preview row takes no input in edit mode";
+
+    GameEngine::Editor::PlayModeManager playMode;
+    playMode.SetWorld(world);
+    playMode.EnterPlayMode();
+    ASSERT_TRUE(playMode.IsPlayingOrPaused());
+    GameEngine::EditorContext editor;
+    editor.PlayMode = &playMode;
+    UIElement playRoot("PlayRoot");
+    BuildAnimatorInspector(world, entity.GetHandle(), playRoot, &editor);
+    UIElement* playRow = RowOfLabel(&playRoot, "Preview");
+    ASSERT_NE(playRow, nullptr);
+    EXPECT_FALSE(playRow->IsEnabled()) << "a preview can start or stop while the game poses the character";
+
+    // A paused game still poses the character.
+    playMode.TogglePause();
+    ASSERT_TRUE(playMode.IsPaused());
+    UIElement pauseRoot("PauseRoot");
+    BuildAnimatorInspector(world, entity.GetHandle(), pauseRoot, &editor);
+    UIElement* pauseRow = RowOfLabel(&pauseRoot, "Preview");
+    ASSERT_NE(pauseRow, nullptr);
+    EXPECT_FALSE(pauseRow->IsEnabled()) << "a preview can start or stop while the game is paused";
+    playMode.ExitPlayMode();
+}
+
+// The start of play can leave the inspector as it was built in edit mode: its refresh makes the Preview row inactive
+// while the game plays or is paused, and active again in edit mode.
+TEST_F(UndoRedoServiceTests, TheAnimatorPreviewRowFollowsTheStartAndTheEndOfPlay)
+{
+    World* world = GetWorld();
+    ASSERT_NE(world, nullptr);
+    GameEngine::RegisterAnimatorInspector();
+    Entity entity = world->Create();
+    entity.Set(GameEngine::Components::Animator{});
+    world->ProcessCommands();
+    GameEngine::Editor::PlayModeManager playMode;
+    playMode.SetWorld(world);
+    GameEngine::EditorContext editor;
+    editor.PlayMode = &playMode;
+    UIElement root("Root");
+    std::vector<std::function<void()>> refreshes;
+    BuildAnimatorInspector(world, entity.GetHandle(), root, &editor, &refreshes);
+    UIElement* row = RowOfLabel(&root, "Preview");
+    ASSERT_NE(row, nullptr);
+    ASSERT_TRUE(row->IsEnabled()) << "premise: the row takes input in edit mode";
+    ASSERT_FALSE(refreshes.empty());
+
+    playMode.EnterPlayMode();
+    ASSERT_TRUE(playMode.IsPlayingOrPaused());
+    for (const std::function<void()>& refresh : refreshes)
+        refresh();
+    EXPECT_FALSE(row->IsEnabled()) << "the row takes input after play starts";
+
+    // A paused game still poses the character.
+    playMode.TogglePause();
+    ASSERT_TRUE(playMode.IsPaused());
+    for (const std::function<void()>& refresh : refreshes)
+        refresh();
+    EXPECT_FALSE(row->IsEnabled()) << "the row takes input while the game is paused";
+
+    playMode.ExitPlayMode();
+    for (const std::function<void()>& refresh : refreshes)
+        refresh();
+    EXPECT_TRUE(row->IsEnabled()) << "the row stays inactive after play ends";
+}
+
 TEST_F(UndoRedoServiceTests, BoundedComponentSliderCommitsOneUndoableDrag)
 {
     World* world = GetWorld();
@@ -1252,7 +1374,7 @@ TEST_F(UndoRedoServiceTests, BoundedComponentSliderCommitsOneUndoableDrag)
 
     slider->NotifyValueChanged();
     EXPECT_EQ(undo.GetUndoCount(), 1u);
-    EXPECT_STREQ(undo.GetUndoNameAt(undo.GetUndoCount() - 1), "Change Animator Speed Scale");
+    EXPECT_STREQ(NewestUndoStep(undo).GetName(), "Change Animator Speed Scale");
 
     undo.Undo();
     EXPECT_FLOAT_EQ(world->GetComponent<GameEngine::Components::Animator>(handle)->speedScale, 1.0f);
@@ -1673,6 +1795,55 @@ public:
     void Undo() override {}
 };
 
+namespace
+{
+// A command whose first undo gets no memory.
+class ShortOfMemoryCommand final : public GameEngine::Editor::IEditorCommand
+{
+public:
+    const char* GetName() const override { return "Short Of Memory"; }
+    void Do() override {}
+    void Undo() override
+    {
+        if (!std::exchange(m_WasTried, true))
+            throw std::bad_alloc();
+    }
+
+private:
+    bool m_WasTried = false;
+};
+} // namespace
+
+// An undo that throws keeps its step, and the history takes the next undo and the next edit.
+TEST_F(UndoRedoServiceTests, AnUndoThatThrowsKeepsItsStepAndTheHistoryGoesOn)
+{
+    UndoRedoService undo;
+    undo.Execute(std::make_unique<ShortOfMemoryCommand>());
+    EXPECT_THROW(undo.Undo(), std::bad_alloc);
+    EXPECT_FALSE(undo.GetAnnouncedEditEntryId().has_value());
+    EXPECT_EQ(undo.GetUndoCount(), 1u);
+    undo.Undo();
+    EXPECT_EQ(undo.GetUndoCount(), 0u);
+    undo.Execute(std::make_unique<NoOpCommand>());
+    EXPECT_EQ(undo.GetUndoCount(), 1u);
+}
+
+// A jump whose second step throws stays at that step, so the next jump does not undo the first step again.
+TEST_F(UndoRedoServiceTests, AJumpThatThrowsStaysAtTheStepThatThrew)
+{
+    UndoRedoService undo;
+    undo.Execute(std::make_unique<NoOpCommand>());
+    undo.Execute(std::make_unique<ShortOfMemoryCommand>());
+    const UndoRedoService::NodeId threw = undo.GetCurrentNodeId();
+    undo.Execute(std::make_unique<NoOpCommand>());
+    EXPECT_THROW((void)undo.Checkout(undo.GetRootNodeId()), std::bad_alloc);
+    EXPECT_EQ(undo.GetCurrentNodeId(), threw);
+    EXPECT_EQ(undo.GetRedoCount(), 1u);
+    EXPECT_TRUE(undo.Checkout(undo.GetRootNodeId()));
+    EXPECT_EQ(undo.GetUndoCount(), 0u);
+    EXPECT_EQ(undo.GetRedoCount(), 3u);
+}
+
 // Play mode detaches the edit history on enter and re-attaches it on exit; the
 // History panel and get_undo_stack read the timestamps after that round trip.
 TEST_F(UndoRedoServiceTests, DetachAttachHistoryPreservesUndoTimestamps)
@@ -1682,8 +1853,8 @@ TEST_F(UndoRedoServiceTests, DetachAttachHistoryPreservesUndoTimestamps)
     svc.Execute(std::make_unique<NoOpCommand>());
     ASSERT_EQ(svc.GetUndoCount(), 2u);
 
-    const auto first = svc.GetUndoTimestampAt(0);
-    const auto second = svc.GetUndoTimestampAt(1);
+    const auto first = UndoStepAt(svc, 0).Timestamp;
+    const auto second = UndoStepAt(svc, 1).Timestamp;
     ASSERT_NE(first, std::chrono::system_clock::time_point{});
     ASSERT_NE(second, std::chrono::system_clock::time_point{});
 
@@ -1692,8 +1863,8 @@ TEST_F(UndoRedoServiceTests, DetachAttachHistoryPreservesUndoTimestamps)
     svc.AttachHistory(std::move(history));
 
     ASSERT_EQ(svc.GetUndoCount(), 2u);
-    EXPECT_EQ(svc.GetUndoTimestampAt(0), first);
-    EXPECT_EQ(svc.GetUndoTimestampAt(1), second);
+    EXPECT_EQ(UndoStepAt(svc, 0).Timestamp, first);
+    EXPECT_EQ(UndoStepAt(svc, 1).Timestamp, second);
 }
 
 // A step's id travels with it: undone, redone, and through play mode's detach, on either
@@ -1703,27 +1874,27 @@ TEST_F(UndoRedoServiceTests, AnEntryKeepsItsIdThroughUndoRedoAndDetach)
     UndoRedoService svc;
     svc.Execute(std::make_unique<NoOpCommand>());
     svc.Execute(std::make_unique<NoOpCommand>());
-    const std::uint64_t first = svc.GetUndoEntryIdAt(0);
-    const std::uint64_t second = svc.GetUndoEntryIdAt(1);
+    const std::uint64_t first = svc.GetUndoPath().at(0);
+    const std::uint64_t second = svc.GetUndoPath().at(1);
     ASSERT_NE(first, 0u);
     ASSERT_NE(second, 0u);
     ASSERT_NE(first, second);
 
     svc.Undo();
-    EXPECT_EQ(svc.GetRedoEntryIdAt(0), second);
+    EXPECT_EQ(svc.GetRedoPath().at(0), second);
     svc.Redo();
-    EXPECT_EQ(svc.GetUndoEntryIdAt(1), second);
+    EXPECT_EQ(svc.GetUndoPath().at(1), second);
 
     svc.Undo();
     svc.AttachHistory(svc.DetachHistory());
-    EXPECT_EQ(svc.GetUndoEntryIdAt(0), first);
-    EXPECT_EQ(svc.GetRedoEntryIdAt(0), second);
+    EXPECT_EQ(svc.GetUndoPath().at(0), first);
+    EXPECT_EQ(svc.GetRedoPath().at(0), second);
     svc.Redo();
-    EXPECT_EQ(svc.GetUndoEntryIdAt(1), second);
+    EXPECT_EQ(svc.GetUndoPath().at(1), second);
 
     svc.Undo();
     svc.Execute(std::make_unique<NoOpCommand>());
-    EXPECT_NE(svc.GetUndoEntryIdAt(1), second) << "an id is never reused";
+    EXPECT_NE(svc.GetUndoPath().at(1), second) << "an id is never reused";
 }
 
 TEST_F(UndoRedoServiceTests, TrimmingTheHistoryDropsTheOldestIds)
@@ -1731,12 +1902,56 @@ TEST_F(UndoRedoServiceTests, TrimmingTheHistoryDropsTheOldestIds)
     UndoRedoService svc(UndoRedoService::Config{2});
     svc.Execute(std::make_unique<NoOpCommand>());
     svc.Execute(std::make_unique<NoOpCommand>());
-    const std::uint64_t second = svc.GetUndoEntryIdAt(1);
+    const std::uint64_t second = svc.GetUndoPath().at(1);
     svc.Execute(std::make_unique<NoOpCommand>());
 
     ASSERT_EQ(svc.GetUndoCount(), 2u);
-    EXPECT_EQ(svc.GetUndoEntryIdAt(0), second);
-    EXPECT_GT(svc.GetUndoEntryIdAt(1), second);
+    EXPECT_EQ(svc.GetUndoPath().at(0), second);
+    EXPECT_GT(svc.GetUndoPath().at(1), second);
+}
+
+namespace
+{
+// The allocations of one more edit in a history that is full at `limit` steps.
+std::uint64_t AllocationsOfAnEditAtTheLimit(std::size_t limit)
+{
+    UndoRedoService svc(UndoRedoService::Config{limit});
+    for (std::size_t step = 0; step < limit + 2; ++step)
+        svc.Execute(std::make_unique<NoOpCommand>());
+    auto command = std::make_unique<NoOpCommand>();
+    const GameEngine::Memory::AllocationCountScope scope(GameEngine::Memory::CountWindow::ThisThread);
+    svc.Execute(std::move(command));
+    return scope.Count();
+}
+} // namespace
+
+// An edit in a full history removes the oldest step and does no work for each step that stays.
+TEST_F(UndoRedoServiceTests, AnEditInAFullHistoryAllocatesTheSameAtEachLimit)
+{
+    AllocationsOfAnEditAtTheLimit(4); // the first call allocates what a process allocates once
+    EXPECT_EQ(AllocationsOfAnEditAtTheLimit(1024), AllocationsOfAnEditAtTheLimit(4));
+}
+
+// The editor asks these for each change of a component and for each change of the history.
+TEST_F(UndoRedoServiceTests, TheNewestStepAndTheNextRedoAreKnownWithoutAWalk)
+{
+    UndoRedoService svc;
+    EXPECT_EQ(svc.GetNewestStepId(), 0u) << "an empty history has no step";
+    for (int step = 0; step < 64; ++step)
+        svc.Execute(std::make_unique<NoOpCommand>());
+    const std::uint64_t newest = svc.GetCurrentNodeId();
+    EXPECT_EQ(svc.GetNewestStepId(), newest);
+    ASSERT_TRUE(svc.Checkout(svc.GetHistoryNodes().front().Id));
+    {
+        const GameEngine::Memory::AllocationCountScope scope(GameEngine::Memory::CountWindow::ThisThread);
+        EXPECT_EQ(svc.GetNewestStepId(), svc.GetHistoryNodes().front().Id);
+        EXPECT_TRUE(svc.CanRedo());
+        EXPECT_FALSE(svc.CanJoinTop()) << "a later step was made on this one";
+        EXPECT_EQ(scope.Count(), 0u);
+    }
+    svc.Undo();
+    EXPECT_EQ(svc.GetNewestStepId(), 0u) << "nothing to undo at the starting state";
+    EXPECT_TRUE(svc.CanRedo());
 }
 
 // A step outlives the UI that recorded it, so a target takes plain functions of a state it copies:
@@ -1904,53 +2119,68 @@ TEST_F(UndoRedoServiceTests, ColorPickerEditsTheFixedSelectionAsOneUndoStep)
     EXPECT_EQ(history.GetHistoryNodes().size(), 1u);
 }
 
-TEST_F(UndoRedoServiceTests, HistoryPanelKeepsRevisionsInsideItsScrollViewport)
+namespace
 {
-    using namespace GameEngine;
-    Editor::UndoRedoService undo;
-    UndoHistoryPanel panel;
-    panel.SetUndoRedoService(&undo);
-    UIElement* list = panel.FindById(HashStringId("HistoryList"));
-    ASSERT_NE(list, nullptr);
-    ASSERT_NE(list->GetParent(), nullptr);
-    EXPECT_TRUE(list->GetParent()->HasClass("scroll-content"));
-    UIElement* start = list->FindById(HashStringId("HistoryNode0"));
-    ASSERT_NE(start, nullptr);
-    auto* startTitle = dynamic_cast<Label*>(start->FindById(HashStringId("HistoryTitle")));
-    ASSERT_NE(startTitle, nullptr);
-    EXPECT_EQ(startTitle->GetText(), "Starting state");
-    EXPECT_NE(list->FindById(HashStringId("HistoryEmpty")), nullptr) << "an empty history says what appears here";
-    undo.Execute(std::make_unique<NoOpCommand>());
-    EXPECT_EQ(list->FindById(HashStringId("HistoryEmpty")), nullptr);
+// Shows `panel` as a Mount does. The panel then plans its rows when the history changed since the last plan.
+void ShowRows(GameEngine::UndoHistoryPanel& panel)
+{
+    panel.OnMountVisibilityChanged(true);
 }
 
-TEST_F(UndoRedoServiceTests, DetachedHistoryPanelDoesNotAccumulateRowsDuringEvents)
+std::string HistoryRowId(std::uint64_t id)
 {
-    using namespace GameEngine;
-    UndoHistoryPanel panel;
-    UIElement* list = panel.FindById(HashStringId("HistoryList"));
-    ASSERT_NE(list, nullptr);
-    ASSERT_EQ(list->GetChildren().size(), 0u);
-    Editor::UndoRedoService undo;
-    panel.SetUndoRedoService(&undo);
-    // The starting state and the empty history's hint.
-    ASSERT_EQ(list->GetChildren().size(), 2u);
-    UIElement source;
-    source.RegisterEventHandler(kEventButtonClick, [&panel](UIEvent&)
-    {
-        panel.Rebuild();
-        panel.Rebuild();
-    });
-    UIElement::SetInEventDispatch(true);
-    SendMouse(source, kEventButtonClick);
-    UIElement::SetInEventDispatch(false);
-    EXPECT_EQ(list->GetChildren().size(), 2u);
+    return "HistoryNode" + std::to_string(id);
 }
+
+// The number of rows the panel's list has, in view or not; -1 when the panel has no list.
+int HistoryRowCount(GameEngine::UndoHistoryPanel& panel)
+{
+    auto* list = dynamic_cast<GameEngine::ListView*>(panel.FindById(GameEngine::HashStringId("HistoryList")));
+    return list ? list->GetItemCount() : -1;
+}
+
+// Every row of `undo`'s history, bound as the panel's list binds the rows in view, without a layout. Each row shows
+// another step first, as a row does after a scroll, so a part that stays from that step fails the test that reads it.
+class HistoryRows final : public GameEngine::UIElement
+{
+public:
+    explicit HistoryRows(UndoRedoService& undo) : m_Undo(undo) { Show(); }
+
+    void Show()
+    {
+        using GameEngine::Editor::HistoryRow;
+        const std::vector<GameEngine::Editor::HistoryRowPlan> plans = GameEngine::Editor::PlanHistoryRows(m_Undo);
+        while (GetChildren().size() > plans.size())
+            RemoveChild(GetChildren().back().get());
+        while (GetChildren().size() < plans.size())
+            AddChild(std::make_unique<HistoryRow>([this](std::uint64_t id) { m_Undo.Checkout(id); }));
+        for (std::size_t row = 0; row < plans.size(); ++row)
+        {
+            auto& element = static_cast<HistoryRow&>(*GetChildren()[row]);
+            element.Show(plans[plans.size() - 1 - row], m_Undo);
+            element.Show(plans[row], m_Undo);
+        }
+    }
+
+    // The button that shows the step of row `row`.
+    GameEngine::UIElement& Step(std::size_t row) const { return *GetChildren()[row]->GetChildren().front(); }
+
+    std::vector<std::string> StepIds() const
+    {
+        std::vector<std::string> ids;
+        for (std::size_t row = 0; row < GetChildren().size(); ++row)
+            ids.push_back(Step(row).GetId());
+        return ids;
+    }
+
+private:
+    UndoRedoService& m_Undo;
+};
+} // namespace
 
 namespace
 {
-// Clicks a history row inside event dispatch, as the editor's pointer does. The panel does not rebuild
-// inside the row's own click handler, so the row stays alive; the test then rebuilds the panel.
+// Clicks a history row inside event dispatch, as the editor's pointer does.
 void ClickRowInDispatch(GameEngine::Button& row)
 {
     GameEngine::UIElement::SetInEventDispatch(true);
@@ -1975,7 +2205,7 @@ GameEngine::UIElement* FindHistoryMark(GameEngine::UIElement& row)
         return nullptr;
     for (const auto& lane : gutter->GetChildren())
         for (const auto& part : lane->GetChildren())
-            if (part->HasClass("history-node-mark"))
+            if (part->HasClass("history-node-mark") && !part->HasClass("hidden"))
                 return part.get();
     return nullptr;
 }
@@ -1989,9 +2219,38 @@ int MarkColumn(GameEngine::UIElement& row)
     const auto& lanes = gutter->GetChildren();
     for (std::size_t lane = 0; lane < lanes.size(); ++lane)
         for (const auto& part : lanes[lane]->GetChildren())
-            if (part->HasClass("history-node-mark"))
+            if (part->HasClass("history-node-mark") && !part->HasClass("hidden"))
                 return static_cast<int>(lane);
     return -1;
+}
+
+// The classes of each shown line and mark of a row's gutter, one column after the other.
+std::string ShownGutter(GameEngine::UIElement& row)
+{
+    std::string shown;
+    for (const auto& lane : FindHistoryBranches(row)->GetChildren())
+    {
+        shown += "|";
+        for (const auto& part : lane->GetChildren())
+        {
+            if (part->HasClass("hidden"))
+                continue;
+            std::vector<std::string> classes = part->GetClasses();
+            std::sort(classes.begin(), classes.end());
+            for (const std::string& name : classes)
+                shown += " " + name;
+        }
+    }
+    return shown;
+}
+
+// The lines and the mark that a column of the gutter shows.
+std::size_t ShownPartCount(const GameEngine::UIElement& lane)
+{
+    std::size_t shown = 0;
+    for (const auto& part : lane.GetChildren())
+        shown += !part->HasClass("hidden");
+    return shown;
 }
 }
 
@@ -2002,14 +2261,12 @@ TEST_F(UndoRedoServiceTests, HistoryPanelKeepsLongLinearChainsInOneLane)
     constexpr int kChainLength = 128;
     for (int action = 0; action < kChainLength; ++action)
         undo.Execute(std::make_unique<NoOpCommand>());
-    UndoHistoryPanel panel;
-    panel.SetUndoRedoService(&undo);
-    UIElement* list = panel.FindById(HashStringId("HistoryList"));
-    ASSERT_NE(list, nullptr);
-    ASSERT_EQ(list->GetChildren().size(), kChainLength + 1u);
-    for (const auto& row : list->GetChildren())
+    HistoryRows rows(undo);
+    ASSERT_EQ(rows.GetChildren().size(), kChainLength + 1u);
+    for (std::size_t index = 0; index < rows.GetChildren().size(); ++index)
     {
-        auto* button = dynamic_cast<Button*>(row.get());
+        UIElement* row = &rows.Step(index);
+        auto* button = dynamic_cast<Button*>(row);
         ASSERT_NE(button, nullptr);
         EXPECT_TRUE(button->GetText().empty());
         auto* title = dynamic_cast<Label*>(row->FindById(HashStringId("HistoryTitle")));
@@ -2019,6 +2276,23 @@ TEST_F(UndoRedoServiceTests, HistoryPanelKeepsLongLinearChainsInOneLane)
         ASSERT_NE(gutter, nullptr);
         EXPECT_EQ(gutter->GetChildren().size(), 1u);
     }
+}
+
+// A document resolves a reference by the revision that a step reached, not by the end of the Checkout.
+TEST_F(UndoRedoServiceTests, EachReplayedStepNamesTheRevisionThatItReached)
+{
+    using namespace GameEngine;
+    UndoRedoService undo;
+    for (int step = 0; step < 3; ++step)
+        undo.Execute(std::make_unique<NoOpCommand>()); // 1, 2, 3
+    EXPECT_EQ(undo.GetNewestNodeId(), 3u);
+    std::vector<UndoRedoService::NodeId> reached;
+    const EventSubscription replayed =
+        undo.StepReplayed().Subscribe([&] { reached.push_back(undo.GetCurrentNodeId()); });
+    ASSERT_TRUE(undo.Checkout(1));
+    EXPECT_EQ(undo.GetNewestNodeId(), 3u);
+    ASSERT_TRUE(undo.Checkout(3));
+    EXPECT_EQ(reached, (std::vector<UndoRedoService::NodeId>{2, 1, 2, 3}));
 }
 
 TEST_F(UndoRedoServiceTests, HistoryPanelCarriesAncestorGuidesThroughNestedBranches)
@@ -2033,35 +2307,31 @@ TEST_F(UndoRedoServiceTests, HistoryPanelCarriesAncestorGuidesThroughNestedBranc
     undo.Execute(std::make_unique<NoOpCommand>()); // 5: sibling continuation
     ASSERT_TRUE(undo.Checkout(1));
     undo.Execute(std::make_unique<NoOpCommand>()); // 6: final outer branch
-    UndoHistoryPanel panel;
-    panel.SetUndoRedoService(&undo);
-    UIElement* list = panel.FindById(HashStringId("HistoryList"));
-    ASSERT_NE(list, nullptr);
-    const std::uint64_t expectedOrder[] = {0, 1, 2, 3, 4, 5, 6};
-    ASSERT_EQ(list->GetChildren().size(), std::size(expectedOrder));
-    for (std::size_t index = 0; index < std::size(expectedOrder); ++index)
-        EXPECT_EQ(list->GetChildren()[index]->GetId(), "HistoryNode" + std::to_string(expectedOrder[index]));
+    HistoryRows rows(undo);
+    const std::vector<std::string> expectedOrder = {"HistoryNode0", "HistoryNode1", "HistoryNode2", "HistoryNode3",
+                                                    "HistoryNode4", "HistoryNode5", "HistoryNode6"};
+    EXPECT_EQ(rows.StepIds(), expectedOrder);
 
     // Step 1 forks to 2 and 6, step 2 forks to 3 and 4: a first child continues its parent's column,
     // and each later branch takes the next free column, so 6 is in column 1 and 4 in column 2.
     const std::pair<std::uint64_t, int> expectedColumns[] = {{1, 0}, {2, 0}, {3, 0}, {4, 2}, {5, 2}, {6, 1}};
     for (const auto& [id, column] : expectedColumns)
     {
-        UIElement* row = panel.FindById(HashStringId("HistoryNode" + std::to_string(id)));
+        UIElement* row = rows.FindById(HashStringId("HistoryNode" + std::to_string(id)));
         ASSERT_NE(row, nullptr);
         EXPECT_EQ(MarkColumn(*row), column) << "step id " << id;
     }
     // Row 3 carries the lines of both pending branches down columns 1 and 2.
-    UIElement* nested = panel.FindById(HashStringId("HistoryNode3"));
+    UIElement* nested = rows.FindById(HashStringId("HistoryNode3"));
     ASSERT_NE(nested, nullptr);
     auto* nestedBranches = FindHistoryBranches(*nested);
     ASSERT_NE(nestedBranches, nullptr);
     ASSERT_EQ(nestedBranches->GetChildren().size(), 3u);
-    EXPECT_EQ(nestedBranches->GetChildren()[1]->GetChildren().size(), 2u);
-    EXPECT_EQ(nestedBranches->GetChildren()[2]->GetChildren().size(), 2u);
+    EXPECT_EQ(ShownPartCount(*nestedBranches->GetChildren()[1]), 2u);
+    EXPECT_EQ(ShownPartCount(*nestedBranches->GetChildren()[2]), 2u);
     // Row 2's connector to step 4 crosses step 6's line in column 1: the line has a gap there, and the
     // connector stays solid, because a dashed line means a pending step.
-    UIElement* fork = panel.FindById(HashStringId("HistoryNode2"));
+    UIElement* fork = rows.FindById(HashStringId("HistoryNode2"));
     ASSERT_NE(fork, nullptr);
     UIElement* crossed = FindHistoryBranches(*fork)->GetChildren()[1].get();
     int lineGaps = 0;
@@ -2082,21 +2352,20 @@ TEST_F(UndoRedoServiceTests, HistoryPanelMarksTheCurrentRevisionAfterSwitchingBr
     undo.Execute(std::make_unique<NoOpCommand>());
     undo.Undo();
     undo.Execute(std::make_unique<NoOpCommand>());
-    UndoHistoryPanel panel;
-    panel.SetUndoRedoService(&undo);
-    auto* first = dynamic_cast<Button*>(panel.FindById(HashStringId("HistoryNode1")));
+    HistoryRows rows(undo);
+    auto* first = dynamic_cast<Button*>(rows.FindById(HashStringId("HistoryNode1")));
     ASSERT_NE(first, nullptr);
     ClickRowInDispatch(*first);
-    panel.Rebuild();
+    rows.Show();
     EXPECT_EQ(undo.GetCurrentNodeId(), 1u);
-    UIElement* current = panel.FindById(HashStringId("HistoryNode1"));
+    UIElement* current = rows.FindById(HashStringId("HistoryNode1"));
     ASSERT_NE(current, nullptr);
     EXPECT_TRUE(current->HasClass("history-current"));
-    auto* badge = dynamic_cast<Label*>(panel.FindById(HashStringId("HistoryCurrent")));
+    auto* badge = dynamic_cast<Label*>(rows.FindById(HashStringId("HistoryCurrent")));
     ASSERT_NE(badge, nullptr);
     EXPECT_EQ(badge->GetText(), "Current");
     EXPECT_EQ(badge->GetParent(), current);
-    UIElement* other = panel.FindById(HashStringId("HistoryNode2"));
+    UIElement* other = rows.FindById(HashStringId("HistoryNode2"));
     ASSERT_NE(other, nullptr);
     EXPECT_FALSE(other->HasClass("history-current"));
 }
@@ -2119,10 +2388,9 @@ TEST_F(UndoRedoServiceTests, HistoryRowsShowOriginalTransformValuesAcrossBranche
     branch.Preview([world, entity] { world->GetComponentForWrite<Transform>(entity)->Translate(8.0f, 0.0f, 0.0f); });
     branch.Commit();
     undo.CommitPendingEdit();
-    UndoHistoryPanel panel;
-    panel.SetUndoRedoService(&undo);
-    auto* first = panel.FindById(HashStringId("HistoryNode1"));
-    auto* second = panel.FindById(HashStringId("HistoryNode2"));
+    HistoryRows rows(undo);
+    auto* first = rows.FindById(HashStringId("HistoryNode1"));
+    auto* second = rows.FindById(HashStringId("HistoryNode2"));
     ASSERT_NE(first, nullptr);
     ASSERT_NE(second, nullptr);
     auto* firstDetails = dynamic_cast<Label*>(first->FindById(HashStringId("HistoryDetails")));
@@ -2211,6 +2479,22 @@ TEST_F(UndoRedoServiceTests, HistoryFormatsMaterialPropertiesAndIgnoresUnchanged
     EXPECT_TRUE(HistoryValueFormatter::DescribeMaterial(bytes(invalid), bytes(after), "Paint.material").empty());
 }
 
+// A selection of files whose names hold Hebrew letters and a CJK letter, which no single-byte Windows code page
+// holds together: the history row names them in UTF-8. Without UTF-8 as the active code page, a conversion through
+// the code page throws, and the click that made the selection ends the Editor.
+TEST_F(UndoRedoServiceTests, HistoryNamesSelectedFilesOutsideTheCodePageInUtf8)
+{
+    using GameEngine::PathFromUtf8;
+    using GameEngine::Editor::HistoryValueFormatter;
+    // The folder: four Hebrew letters. The file: a CJK letter and four Hebrew letters.
+    const std::filesystem::path folder = std::filesystem::path("Assets") / PathFromUtf8("\xD7\x90\xD7\x91\xD7\x92\xD7\x93");
+    const std::filesystem::path file = folder / PathFromUtf8("\xE4\xB8\xAD\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D.css");
+    const std::vector<std::filesystem::path> one{folder};
+    const std::vector<std::filesystem::path> two{file, folder};
+    EXPECT_EQ(HistoryValueFormatter::FileNames(one), "\xD7\x90\xD7\x91\xD7\x92\xD7\x93");
+    EXPECT_EQ(HistoryValueFormatter::FileNames(two), "\xE4\xB8\xAD\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D.css and 1 more");
+}
+
 TEST_F(UndoRedoServiceTests, HistoryShowsAHeldDragAsPendingAndItsValuesOnceReleased)
 {
     using namespace GameEngine;
@@ -2220,11 +2504,11 @@ TEST_F(UndoRedoServiceTests, HistoryShowsAHeldDragAsPendingAndItsValuesOnceRelea
     UndoRedoService undo;
     auto target = Editor::MultiEntityUndo::MakeComponentSnapshotTarget(
         world, {entity}, ECS::GetComponentTypeId<Transform>(), nullptr);
-    UndoHistoryPanel panel;
-    panel.SetUndoRedoService(&undo);
+    HistoryRows rows(undo);
     auto edit = undo.BeginInteractiveEdit("Move", target);
     edit.Preview([world, entity] { world->GetComponentForWrite<Transform>(entity)->Translate(2, 0, 0); });
-    UIElement* pending = panel.FindById(HashStringId("HistoryPending"));
+    rows.Show();
+    UIElement* pending = rows.FindById(HashStringId("HistoryPending"));
     ASSERT_NE(pending, nullptr);
     auto* pendingTitle = dynamic_cast<Label*>(pending->FindById(HashStringId("HistoryTitle")));
     auto* pendingNumber = dynamic_cast<Label*>(pending->FindById(HashStringId("HistoryIndex")));
@@ -2235,8 +2519,9 @@ TEST_F(UndoRedoServiceTests, HistoryShowsAHeldDragAsPendingAndItsValuesOnceRelea
     const std::string pendingNumberText = pendingNumber->GetText();
     EXPECT_TRUE(undo.GetHistoryNodes().empty());
     edit.Commit();
-    EXPECT_EQ(panel.FindById(HashStringId("HistoryPending")), nullptr);
-    auto* revision = panel.FindById(HashStringId("HistoryNode1"));
+    rows.Show();
+    EXPECT_EQ(rows.FindById(HashStringId("HistoryPending")), nullptr);
+    auto* revision = rows.FindById(HashStringId("HistoryNode1"));
     ASSERT_NE(revision, nullptr);
     auto* details = dynamic_cast<Label*>(revision->FindById(HashStringId("HistoryDetails")));
     ASSERT_NE(details, nullptr);
@@ -2248,8 +2533,10 @@ TEST_F(UndoRedoServiceTests, HistoryShowsAHeldDragAsPendingAndItsValuesOnceRelea
     EXPECT_EQ(pendingText, title->GetText() + " (pending)") << "the pending row names what the step will";
     EXPECT_EQ(pendingNumberText, number->GetText());
 
-    // In the editor a held drag previews inside pointer dispatch: the panel queues its rebuild and
-    // shows the pending row directly after the current step once the queue drains.
+    // In the editor a held drag previews inside pointer dispatch: the panel queues its row build and
+    // has the pending row directly after the current step once the queue drains.
+    UndoHistoryPanel panel;
+    panel.SetUndoRedoService(&undo);
     UIManager ui{nullptr};
     auto root = std::make_unique<Mount>();
     Mount* mount = root.get();
@@ -2260,12 +2547,9 @@ TEST_F(UndoRedoServiceTests, HistoryShowsAHeldDragAsPendingAndItsValuesOnceRelea
     held.Preview([world, entity] { world->GetComponentForWrite<Transform>(entity)->Translate(3, 0, 0); });
     UIElement::SetInEventDispatch(false);
     ui.DrainDeferredActionsOnce();
-    UIElement* list = panel.FindById(HashStringId("HistoryList"));
-    ASSERT_NE(list, nullptr);
-    std::vector<std::string> order;
-    for (const auto& row : list->GetChildren())
-        order.push_back(row->GetId());
-    EXPECT_EQ(order, (std::vector<std::string>{"HistoryNode0", "HistoryNode1", "HistoryPending"}));
+    EXPECT_EQ(HistoryRowCount(panel), 3);
+    rows.Show();
+    EXPECT_EQ(rows.StepIds(), (std::vector<std::string>{"HistoryNode0", "HistoryNode1", "HistoryPending"}));
     held.Cancel();
     mount->SetTarget(nullptr);
 }
@@ -2384,8 +2668,7 @@ TEST_F(UndoRedoServiceTests, HistoryFormatsStructArrayEditsByChangedSubFieldAndB
     world->AddComponentImmediate(entity, Components::SplineFence{});
 
     UndoRedoService undo;
-    UndoHistoryPanel panel;
-    panel.SetUndoRedoService(&undo);
+    HistoryRows rows(undo);
 
     // Changing one sub-field of one struct-array element names only that slot and sub-field.
     ASSERT_TRUE(Editor::CommitEntityComponentsEdit(*world, entity, &undo, nullptr, "Edit Fence", [world, entity]
@@ -2397,7 +2680,8 @@ TEST_F(UndoRedoServiceTests, HistoryFormatsStructArrayEditsByChangedSubFieldAndB
     ASSERT_EQ(undo.GetHistoryNodes().size(), 1u);
     EXPECT_EQ(undo.GetHistoryNodes().back().GetDescription(), "Parts 2 Kind: None -> Post");
     EXPECT_EQ(undo.GetHistoryNodes().back().GetTitle(), "Fence: Parts 2 Kind");
-    auto* firstRow = panel.FindById(HashStringId("HistoryNode" + std::to_string(undo.GetCurrentNodeId())));
+    rows.Show();
+    auto* firstRow = rows.FindById(HashStringId("HistoryNode" + std::to_string(undo.GetCurrentNodeId())));
     ASSERT_NE(firstRow, nullptr);
     auto* firstTitle = dynamic_cast<Label*>(firstRow->FindById(HashStringId("HistoryTitle")));
     auto* firstDetails = dynamic_cast<Label*>(firstRow->FindById(HashStringId("HistoryDetails")));
@@ -2420,7 +2704,8 @@ TEST_F(UndoRedoServiceTests, HistoryFormatsStructArrayEditsByChangedSubFieldAndB
     ASSERT_EQ(undo.GetHistoryNodes().size(), 2u);
     EXPECT_EQ(undo.GetHistoryNodes().back().GetDescription(),
               "Parts 0 Mesh: (none) -> \"Fence Post\"\nParts 0 Kind: Span -> Post");
-    auto* secondRow = panel.FindById(HashStringId("HistoryNode" + std::to_string(undo.GetCurrentNodeId())));
+    rows.Show();
+    auto* secondRow = rows.FindById(HashStringId("HistoryNode" + std::to_string(undo.GetCurrentNodeId())));
     ASSERT_NE(secondRow, nullptr);
     auto* secondDetails = dynamic_cast<Label*>(secondRow->FindById(HashStringId("HistoryDetails")));
     ASSERT_NE(secondDetails, nullptr);
@@ -2510,17 +2795,13 @@ TEST_F(UndoRedoServiceTests, HistoryPanelRefreshesHiddenInspectorEditsWhenItsTab
     edit.Commit();
     UIElement::SetInEventDispatch(false);
     ui.DrainDeferredActionsOnce();
-    EXPECT_EQ(panel.FindById(HashStringId("HistoryNode1")), nullptr);
+    EXPECT_EQ(HistoryRowCount(panel), 1) << "the starting state";
     UIElement::SetInEventDispatch(true);
     mount->SwapTargetForActivation(&panel);
     UIElement::SetInEventDispatch(false);
     ui.DrainDeferredActionsOnce();
     EXPECT_EQ(panel.GetOwnerManager(), &ui);
-    auto* revision = panel.FindById(HashStringId("HistoryNode1"));
-    ASSERT_NE(revision, nullptr);
-    auto* details = dynamic_cast<Label*>(revision->FindById(HashStringId("HistoryDetails")));
-    ASSERT_NE(details, nullptr);
-    EXPECT_EQ(details->GetText(), "Position: (0, 0, 0) -> (2, 0, 0)");
+    EXPECT_EQ(HistoryRowCount(panel), 2) << "the starting state and the edit";
     auto* back = dynamic_cast<Button*>(panel.FindById(HashStringId("HistoryUndo")));
     ASSERT_NE(back, nullptr);
     EXPECT_TRUE(back->IsEnabled());
@@ -2549,7 +2830,7 @@ TEST_F(UndoRedoServiceTests, HistoryPanelAcceptsLaterUpdatesAfterDiscardingAHidd
     undo.Execute(std::make_unique<NoOpCommand>());
     UIElement::SetInEventDispatch(false);
     ui.DrainDeferredActionsOnce();
-    EXPECT_NE(panel.FindById(HashStringId("HistoryNode2")), nullptr);
+    EXPECT_EQ(HistoryRowCount(panel), 3);
     auto* count = dynamic_cast<Label*>(panel.FindById(HashStringId("HistoryCount")));
     ASSERT_NE(count, nullptr);
     EXPECT_EQ(count->GetText(), "2 steps");
@@ -2561,7 +2842,7 @@ TEST_F(UndoRedoServiceTests, HistoryPanelAcceptsLaterUpdatesAfterDiscardingAHidd
     mount->SwapTargetForActivation(&panel);
     ui.DrainDeferredActionsOnce();
     EXPECT_EQ(count->GetText(), "0 steps");
-    EXPECT_EQ(panel.FindById(HashStringId("HistoryNode2")), nullptr);
+    EXPECT_EQ(HistoryRowCount(panel), 1);
 }
 
 TEST_F(UndoRedoServiceTests, HistoryPanelKeepsAChangeMadeInAnEventThatAlsoHidesIt)
@@ -2584,7 +2865,11 @@ TEST_F(UndoRedoServiceTests, HistoryPanelKeepsAChangeMadeInAnEventThatAlsoHidesI
     ui.DrainDeferredActionsOnce();
     mount->SwapTargetForActivation(&panel);
     ui.DrainDeferredActionsOnce();
-    EXPECT_NE(panel.FindById(HashStringId("HistoryNode1")), nullptr) << "the panel shows rows from before the edit";
+    EXPECT_EQ(HistoryRowCount(panel), 2) << "the panel has the rows from before the edit";
+    // The build that the panel queued before it was hidden never ran, and a later change still gets one.
+    undo.Execute(std::make_unique<NoOpCommand>());
+    ui.DrainDeferredActionsOnce();
+    EXPECT_EQ(HistoryRowCount(panel), 3);
 }
 
 namespace
@@ -2722,6 +3007,169 @@ TEST(UndoRedoSelectionSteps, ASelectionStepOfADestroyedPanelDoesNothing)
 
 namespace
 {
+std::unique_ptr<GameEngine::Editor::IEditorCommand> MakeIntSnapshotCommand(int& target, int before, int after)
+{
+    UndoRedoService::SnapshotTarget::Snapshot beforeBytes;
+    UndoRedoService::SnapshotTarget::Snapshot afterBytes;
+    CaptureSelectionTestInteger(&before, beforeBytes);
+    CaptureSelectionTestInteger(&after, afterBytes);
+    return std::make_unique<GameEngine::Editor::HistorySnapshotCommand>(
+        "Int Write", SelectionTestIntegerTarget(target), std::move(beforeBytes), std::move(afterBytes));
+}
+} // namespace
+
+// Selection-only steps, compounds, and replays crossing only selection steps do not invoke BeforeMutation.
+TEST(UndoRedoSelectionSteps, PureSelectionStepsAndReplaysDoNotInvokeBeforeMutation)
+{
+    UndoRedoService history;
+    int beforeMutationCalls = 0;
+    history.SetBeforeMutation([&beforeMutationCalls]() { ++beforeMutationCalls; });
+
+    SelectionPanel panel;
+    SelectInPanel(history, panel, {1});
+    EXPECT_EQ(beforeMutationCalls, 0);
+
+    SelectInPanel(history, panel, {2});
+    const UndoRedoService::NodeId joinedNode = history.GetCurrentNodeId();
+    EXPECT_EQ(beforeMutationCalls, 0);
+
+    // Join a second selection step onto the top selection revision (CommitJoiningTop).
+    panel.Selection = {3};
+    GameEngine::Editor::CommitSelectionStep<SelectionPanel, std::vector<int>>(
+        history, "Hierarchy Selection", panel, &ApplyPanelSelection, {2}, {3}, "1 items", joinedNode);
+    EXPECT_EQ(history.GetCurrentNodeId(), joinedNode);
+    EXPECT_TRUE(GameEngine::Editor::IsSelectionStepTypeName(history.FindHistoryNode(joinedNode)->GetTypeName()));
+    EXPECT_EQ(beforeMutationCalls, 0);
+
+    // Explicit compound containing only selection steps reports the selection type name.
+    history.BeginCompound("Selection Group");
+    SelectInPanel(history, panel, {5});
+    SelectInPanel(history, panel, {6});
+    history.EndCompound();
+    const UndoRedoService::NodeId compoundSelectionNode = history.GetCurrentNodeId();
+    EXPECT_TRUE(
+        GameEngine::Editor::IsSelectionStepTypeName(history.FindHistoryNode(compoundSelectionNode)->GetTypeName()));
+    EXPECT_EQ(beforeMutationCalls, 0);
+
+    // Execute a SelectionStepCommand directly.
+    history.Execute(std::make_unique<GameEngine::Editor::SelectionStepCommand<SelectionPanel, std::vector<int>>>(
+        "Hierarchy Selection", UIElement::MakeWeakRef(&panel), &ApplyPanelSelection, std::vector<int>{6},
+        std::vector<int>{4}, "1 items"));
+    const UndoRedoService::NodeId executedNode = history.GetCurrentNodeId();
+    EXPECT_EQ(beforeMutationCalls, 0);
+
+    // No-op and unknown Checkout destinations do not invoke BeforeMutation.
+    EXPECT_TRUE(history.Checkout(executedNode));
+    EXPECT_FALSE(history.Checkout(executedNode + 999u));
+    EXPECT_EQ(beforeMutationCalls, 0);
+
+    // Undo and redo across pure selection steps, including joined and explicit selection-only compounds.
+    history.Undo();
+    EXPECT_EQ(panel.Selection, (std::vector<int>{6}));
+    EXPECT_EQ(beforeMutationCalls, 0);
+
+    history.Undo();
+    EXPECT_EQ(panel.Selection, (std::vector<int>{3}));
+    EXPECT_EQ(beforeMutationCalls, 0);
+
+    history.Undo();
+    EXPECT_EQ(panel.Selection, (std::vector<int>{1}));
+    EXPECT_EQ(beforeMutationCalls, 0);
+
+    history.Redo();
+    EXPECT_EQ(panel.Selection, (std::vector<int>{3}));
+    EXPECT_EQ(beforeMutationCalls, 0);
+
+    // Branch with another selection step and Checkout across pure selection nodes.
+    history.Undo();
+    SelectInPanel(history, panel, {9});
+    EXPECT_EQ(beforeMutationCalls, 0);
+
+    ASSERT_TRUE(history.Checkout(executedNode));
+    EXPECT_EQ(panel.Selection, (std::vector<int>{4}));
+    EXPECT_EQ(beforeMutationCalls, 0);
+
+    ASSERT_TRUE(history.Checkout(history.GetRootNodeId()));
+    EXPECT_TRUE(panel.Selection.empty());
+    EXPECT_EQ(beforeMutationCalls, 0);
+}
+
+// Document mutations and replays crossing any non-selection step (including mixed compounds) invoke BeforeMutation.
+TEST(UndoRedoSelectionSteps, MutatingStepsAndReplaysCrossingAnyMutationInvokeBeforeMutation)
+{
+    UndoRedoService history;
+    int beforeMutationCalls = 0;
+    history.SetBeforeMutation([&beforeMutationCalls]() { ++beforeMutationCalls; });
+
+    SelectionPanel panel;
+    int value = 0;
+
+    {
+        auto edit = history.BeginInteractiveEdit("Edit Value", SelectionTestIntegerTarget(value));
+        ASSERT_TRUE(static_cast<bool>(edit));
+        EXPECT_EQ(beforeMutationCalls, 1);
+        edit.Preview([&value]() { value = 10; });
+        edit.Commit();
+    }
+    const UndoRedoService::NodeId editNode = history.GetCurrentNodeId();
+    EXPECT_EQ(beforeMutationCalls, 1);
+
+    // Joining a selection step onto a mutating step does not invoke BeforeMutation on join,
+    // and the resulting mixed compound still reports "Compound" and invokes BeforeMutation on Undo and Redo.
+    panel.Selection = {5};
+    GameEngine::Editor::CommitSelectionStep<SelectionPanel, std::vector<int>>(
+        history, "Hierarchy Selection", panel, &ApplyPanelSelection, {}, {5}, "1 items", editNode);
+    EXPECT_EQ(history.GetCurrentNodeId(), editNode);
+    EXPECT_STREQ(history.FindHistoryNode(editNode)->GetTypeName(), "Compound");
+    EXPECT_EQ(beforeMutationCalls, 1);
+
+    history.Undo();
+    EXPECT_EQ(value, 0);
+    EXPECT_TRUE(panel.Selection.empty());
+    EXPECT_EQ(beforeMutationCalls, 2);
+
+    history.Redo();
+    EXPECT_EQ(value, 10);
+    EXPECT_EQ(panel.Selection, (std::vector<int>{5}));
+    EXPECT_EQ(beforeMutationCalls, 3);
+
+    history.Execute(MakeIntSnapshotCommand(value, 10, 20));
+    EXPECT_EQ(value, 20);
+    EXPECT_EQ(beforeMutationCalls, 4);
+
+    value = 30;
+    history.CommitAlreadyApplied(MakeIntSnapshotCommand(value, 20, 30));
+    EXPECT_EQ(beforeMutationCalls, 5);
+
+    // A checkout that crosses a mutating step invokes BeforeMutation.
+    SelectInPanel(history, panel, {8});
+    const UndoRedoService::NodeId afterSelectionNode = history.GetCurrentNodeId();
+    EXPECT_EQ(beforeMutationCalls, 5);
+
+    ASSERT_TRUE(history.Checkout(editNode));
+    EXPECT_EQ(value, 10);
+    EXPECT_EQ(panel.Selection, (std::vector<int>{5}));
+    EXPECT_EQ(beforeMutationCalls, 6);
+
+    ASSERT_TRUE(history.Checkout(afterSelectionNode));
+    EXPECT_EQ(value, 30);
+    EXPECT_EQ(panel.Selection, (std::vector<int>{8}));
+    EXPECT_EQ(beforeMutationCalls, 7);
+
+    // Joining a non-selection step onto a selection step invokes BeforeMutation and turns the node into "Compound".
+    value = 40;
+    history.CommitJoiningTop(MakeIntSnapshotCommand(value, 30, 40));
+    EXPECT_STREQ(history.FindHistoryNode(afterSelectionNode)->GetTypeName(), "Compound");
+    EXPECT_EQ(beforeMutationCalls, 8);
+
+    history.Undo();
+    EXPECT_EQ(value, 30);
+    EXPECT_EQ(panel.Selection, (std::vector<int>{5}));
+    EXPECT_EQ(beforeMutationCalls, 9);
+}
+
+namespace
+{
 struct RefusableInteger
 {
     int* Value = nullptr;
@@ -2750,17 +3198,6 @@ void RecordIntegerStep(UndoRedoService& history, int& value, bool& refuse, int n
     edit.Preview([&value, next] { value = next; });
     edit.Commit();
 }
-
-// True when the scroll view shows the whole row; the row's place is read in the list's own space.
-bool IsRowInView(const GameEngine::ScrollView& scroll, const GameEngine::UIElement& list,
-                 const GameEngine::UIElement& row)
-{
-    constexpr float kTolerance = 0.5f;
-    const float rowTop = row.GetLayoutY() - list.GetLayoutY();
-    const float rowBottom = rowTop + row.GetLayoutHeight();
-    return rowTop >= scroll.GetScrollY() - kTolerance &&
-           rowBottom <= scroll.GetScrollY() + scroll.GetViewportHeight() + kTolerance;
-}
 } // namespace
 
 TEST_F(UndoRedoServiceTests, HistoryPanelMarksAStepWhoseObjectIsGone)
@@ -2776,12 +3213,12 @@ TEST_F(UndoRedoServiceTests, HistoryPanelMarksAStepWhoseObjectIsGone)
     edit.Preview([world, entity] { world->GetComponentForWrite<Transform>(entity)->Translate(2.0f, 0.0f, 0.0f); });
     edit.Commit();
     world->DestroyEntityImmediate(entity);
-    UndoHistoryPanel panel;
-    panel.SetUndoRedoService(&undo);
+    HistoryRows rows(undo);
     undo.Undo();
+    rows.Show();
     EXPECT_TRUE(undo.GetLastError().empty()) << undo.GetLastError();
     EXPECT_EQ(undo.GetCurrentNodeId(), undo.GetRootNodeId());
-    UIElement* row = panel.FindById(HashStringId("HistoryNode1"));
+    UIElement* row = rows.FindById(HashStringId("HistoryNode1"));
     ASSERT_NE(row, nullptr);
     EXPECT_TRUE(row->HasClass("history-passed-over"));
     EXPECT_NE(row->GetTooltip().find("Undo and Redo move past this step without changing anything."), std::string::npos)
@@ -2789,9 +3226,41 @@ TEST_F(UndoRedoServiceTests, HistoryPanelMarksAStepWhoseObjectIsGone)
     auto* tag = dynamic_cast<Label*>(row->FindById(HashStringId("HistorySkipped")));
     ASSERT_NE(tag, nullptr) << "the row's title carries a mark the engine draws";
     EXPECT_EQ(tag->GetText(), "Skipped");
-    UIElement* other = panel.FindById(HashStringId("HistoryNode0"));
+    UIElement* other = rows.FindById(HashStringId("HistoryNode0"));
     ASSERT_NE(other, nullptr);
     EXPECT_EQ(other->FindById(HashStringId("HistorySkipped")), nullptr);
+}
+
+namespace
+{
+// A step of a file that was deleted, and whose name another file has now.
+class DeletedFileCommand final : public GameEngine::Editor::IEditorCommand
+{
+public:
+    const char* GetName() const override { return "Roughness"; }
+    void Do() override {}
+    void Undo() override {}
+    void Redo() override {}
+    GameEngine::Editor::ReplayResult TryUndo() override { return GameEngine::Editor::ReplayResult::PassedOver; }
+    std::string GetSkipReason() const override { return "in Wall.material: another file has its name now"; }
+};
+} // namespace
+
+TEST_F(UndoRedoServiceTests, HistoryPanelSaysWhyAStepOfADeletedFileIsSkipped)
+{
+    using namespace GameEngine;
+    UndoRedoService undo;
+    undo.CommitAlreadyApplied(std::make_unique<DeletedFileCommand>());
+    HistoryRows rows(undo);
+    undo.Undo();
+    rows.Show();
+    const UIElement* row = rows.FindById(HashStringId("HistoryNode1"));
+    ASSERT_NE(row, nullptr);
+    EXPECT_TRUE(row->HasClass("history-passed-over"));
+    EXPECT_NE(row->GetTooltip().find("Skipped in Wall.material: another file has its name now. Undo and Redo move past "
+                                     "this step."),
+              std::string::npos)
+        << row->GetTooltip();
 }
 
 TEST_F(UndoRedoServiceTests, HistoryPanelDoesNotRebuildWhileHiddenAndRebuildsWhenShown)
@@ -2807,17 +3276,53 @@ TEST_F(UndoRedoServiceTests, HistoryPanelDoesNotRebuildWhileHiddenAndRebuildsWhe
     panel.SetUndoRedoService(&undo);
     mount->SetTarget(&panel);
     mount->SwapTargetForActivation(&inspector);
-    UIElement* list = panel.FindById(HashStringId("HistoryList"));
-    ASSERT_NE(list, nullptr);
-    // The starting state and the empty history's hint.
-    ASSERT_EQ(list->GetChildren().size(), 2u);
-    const UIElement* startRow = list->GetChildren().front().get();
+    ASSERT_EQ(HistoryRowCount(panel), 1) << "the starting state";
     undo.Execute(std::make_unique<NoOpCommand>());
     undo.Execute(std::make_unique<NoOpCommand>());
-    EXPECT_EQ(list->GetChildren().size(), 2u);
-    EXPECT_EQ(list->GetChildren().front().get(), startRow);
+    EXPECT_EQ(HistoryRowCount(panel), 1);
     mount->SwapTargetForActivation(&panel);
-    EXPECT_NE(panel.FindById(HashStringId("HistoryNode2")), nullptr);
+    EXPECT_EQ(HistoryRowCount(panel), 3);
+}
+
+// The editor makes the panel at start and docks it only on request, so most sessions never show it.
+TEST_F(UndoRedoServiceTests, AHistoryPanelThatWasNeverShownBuildsNoRow)
+{
+    using namespace GameEngine;
+    UndoRedoService undo;
+    UndoHistoryPanel panel;
+    panel.SetUndoRedoService(&undo);
+    for (int step = 0; step < 3; ++step)
+        undo.Execute(std::make_unique<NoOpCommand>());
+    EXPECT_EQ(HistoryRowCount(panel), 0);
+    ShowRows(panel);
+    EXPECT_EQ(HistoryRowCount(panel), 4) << "the starting state and three steps";
+}
+
+TEST_F(UndoRedoServiceTests, AShownHistoryPanelBuildsItsRowsOnceForAllTheChangesBeforeAnUpdate)
+{
+    using namespace GameEngine;
+    UndoRedoService undo;
+    UndoHistoryPanel panel;
+    UIManager ui{nullptr};
+    auto root = std::make_unique<Mount>();
+    Mount* mount = root.get();
+    ui.SetRoot(std::move(root));
+    panel.SetUndoRedoService(&undo);
+    mount->SetTarget(&panel);
+    ui.DrainDeferredActionsOnce();
+    ASSERT_EQ(HistoryRowCount(panel), 1) << "the starting state";
+    const std::size_t postedBefore = ui.GetDispatcher()->PendingCount();
+    for (int step = 0; step < 3; ++step)
+    {
+        undo.BeginCompound("Edit");
+        undo.CommitAlreadyApplied(std::make_unique<NoOpCommand>());
+        undo.EndCompound();
+    }
+    EXPECT_EQ(HistoryRowCount(panel), 1) << "an edit builds no row by itself";
+    EXPECT_EQ(ui.GetDispatcher()->PendingCount(), postedBefore + 1) << "one build waits for the update";
+    ui.DrainDeferredActionsOnce();
+    EXPECT_EQ(HistoryRowCount(panel), 4) << "the starting state and three steps";
+    mount->SetTarget(nullptr);
 }
 
 TEST_F(UndoRedoServiceTests, HistoryPanelShowsThePendingRowDirectlyAfterTheCurrentStep)
@@ -2832,18 +3337,13 @@ TEST_F(UndoRedoServiceTests, HistoryPanelShowsThePendingRowDirectlyAfterTheCurre
     int value = 0;
     bool refuse = false;
     auto edit = undo.BeginInteractiveEdit("Value", RefusableIntegerTarget(value, refuse));
-    UndoHistoryPanel panel;
-    panel.SetUndoRedoService(&undo);
+    HistoryRows rows(undo);
     edit.Preview([&value] { value = 4; });
-    UIElement* list = panel.FindById(HashStringId("HistoryList"));
-    ASSERT_NE(list, nullptr);
-    std::vector<std::string> order;
-    for (const auto& row : list->GetChildren())
-        order.push_back(row->GetId());
+    rows.Show();
     const std::vector<std::string> expected = {"HistoryNode0", "HistoryNode1", "HistoryNode2", "HistoryPending",
                                                "HistoryNode3"};
-    EXPECT_EQ(order, expected);
-    UIElement* pending = panel.FindById(HashStringId("HistoryPending"));
+    EXPECT_EQ(rows.StepIds(), expected);
+    UIElement* pending = rows.FindById(HashStringId("HistoryPending"));
     ASSERT_NE(pending, nullptr);
     UIElement* content = pending->FindById(HashStringId("HistoryContent"));
     UIElement* title = pending->FindById(HashStringId("HistoryTitle"));
@@ -2870,18 +3370,15 @@ TEST_F(UndoRedoServiceTests, HistoryPanelNumbersStepsInTheOrderMadeWithNoGaps)
     }
     RecordIntegerStep(undo, value, refuse, 2);
     RecordIntegerStep(undo, value, refuse, 3);
-    UndoHistoryPanel panel;
-    panel.SetUndoRedoService(&undo);
-    UIElement* list = panel.FindById(HashStringId("HistoryList"));
-    ASSERT_NE(list, nullptr);
-    ASSERT_EQ(list->GetChildren().size(), 4u);
+    HistoryRows rows(undo);
+    ASSERT_EQ(rows.GetChildren().size(), 4u);
     std::vector<std::string> numbers;
-    for (std::size_t index = 1; index < list->GetChildren().size(); ++index)
+    for (std::size_t index = 1; index < rows.GetChildren().size(); ++index)
     {
-        auto* number = dynamic_cast<Label*>(list->GetChildren()[index]->FindById(HashStringId("HistoryIndex")));
+        auto* number = dynamic_cast<Label*>(rows.Step(index).FindById(HashStringId("HistoryIndex")));
         ASSERT_NE(number, nullptr);
         numbers.push_back(number->GetText());
-        auto* title = dynamic_cast<Label*>(list->GetChildren()[index]->FindById(HashStringId("HistoryTitle")));
+        auto* title = dynamic_cast<Label*>(rows.Step(index).FindById(HashStringId("HistoryTitle")));
         ASSERT_NE(title, nullptr);
         EXPECT_EQ(title->GetText().find('#'), std::string::npos) << title->GetText();
     }
@@ -2897,12 +3394,11 @@ TEST_F(UndoRedoServiceTests, HistoryPanelMarksTheForkAndIndentsTheLaterBranch)
     undo.Execute(std::make_unique<NoOpCommand>()); // 3: continues the first branch
     ASSERT_TRUE(undo.Checkout(1));
     undo.Execute(std::make_unique<NoOpCommand>()); // 4: the second branch
-    UndoHistoryPanel panel;
-    panel.SetUndoRedoService(&undo);
-    UIElement* fork = panel.FindById(HashStringId("HistoryNode1"));
-    UIElement* first = panel.FindById(HashStringId("HistoryNode2"));
-    UIElement* continued = panel.FindById(HashStringId("HistoryNode3"));
-    UIElement* second = panel.FindById(HashStringId("HistoryNode4"));
+    HistoryRows rows(undo);
+    UIElement* fork = rows.FindById(HashStringId("HistoryNode1"));
+    UIElement* first = rows.FindById(HashStringId("HistoryNode2"));
+    UIElement* continued = rows.FindById(HashStringId("HistoryNode3"));
+    UIElement* second = rows.FindById(HashStringId("HistoryNode4"));
     ASSERT_NE(fork, nullptr);
     ASSERT_NE(first, nullptr);
     ASSERT_NE(continued, nullptr);
@@ -2918,7 +3414,7 @@ TEST_F(UndoRedoServiceTests, HistoryPanelMarksTheForkAndIndentsTheLaterBranch)
     EXPECT_EQ(MarkColumn(*continued), 0);
     EXPECT_EQ(MarkColumn(*second), 1);
     // Every row has the same gutter, so the numbers and titles line up in one column.
-    UIElement* start = panel.FindById(HashStringId("HistoryNode0"));
+    UIElement* start = rows.FindById(HashStringId("HistoryNode0"));
     ASSERT_NE(start, nullptr);
     for (UIElement* row : {start, fork, first, continued, second})
         EXPECT_EQ(FindHistoryBranches(*row)->GetChildren().size(), 2u) << row->GetId();
@@ -2934,32 +3430,13 @@ TEST_F(UndoRedoServiceTests, HistoryPanelDrawsASelectionRowQuieterThanAnEditRow)
     SelectionPanel selection;
     SelectInPanel(undo, selection, {1});
     undo.Execute(std::make_unique<NoOpCommand>());
-    UndoHistoryPanel panel;
-    panel.SetUndoRedoService(&undo);
-    UIElement* selectionRow = panel.FindById(HashStringId("HistoryNode1"));
-    UIElement* editRow = panel.FindById(HashStringId("HistoryNode2"));
+    HistoryRows rows(undo);
+    UIElement* selectionRow = rows.FindById(HashStringId("HistoryNode1"));
+    UIElement* editRow = rows.FindById(HashStringId("HistoryNode2"));
     ASSERT_NE(selectionRow, nullptr);
     ASSERT_NE(editRow, nullptr);
     EXPECT_TRUE(selectionRow->HasClass("history-selection"));
     EXPECT_FALSE(editRow->HasClass("history-selection"));
-}
-
-TEST_F(UndoRedoServiceTests, HistoryPanelShowsAFailedUndoAsAnErrorNotice)
-{
-    using namespace GameEngine;
-    UndoRedoService undo;
-    int value = 0;
-    bool refuse = false;
-    RecordIntegerStep(undo, value, refuse, 5);
-    UndoHistoryPanel panel;
-    panel.SetUndoRedoService(&undo);
-    refuse = true;
-    undo.Undo();
-    ASSERT_FALSE(undo.GetLastError().empty());
-    UIElement* notice = panel.FindById(HashStringId("HistoryError"));
-    ASSERT_NE(notice, nullptr);
-    EXPECT_TRUE(notice->HasClass("inspector-notice-error"));
-    EXPECT_EQ(value, 5);
 }
 
 TEST_F(UndoRedoServiceTests, HistoryPanelClearAsksBeforeItRemovesMoreThanOneStep)
@@ -2970,6 +3447,7 @@ TEST_F(UndoRedoServiceTests, HistoryPanelClearAsksBeforeItRemovesMoreThanOneStep
     undo.Execute(std::make_unique<NoOpCommand>());
     UndoHistoryPanel panel;
     panel.SetUndoRedoService(&undo);
+    ShowRows(panel);
     auto* clear = dynamic_cast<Button*>(panel.FindById(HashStringId("HistoryClear")));
     ASSERT_NE(clear, nullptr);
     EXPECT_NE(clear->GetTooltip().find("cannot be undone"), std::string::npos) << clear->GetTooltip();
@@ -2979,6 +3457,51 @@ TEST_F(UndoRedoServiceTests, HistoryPanelClearAsksBeforeItRemovesMoreThanOneStep
     ASSERT_NE(confirm, nullptr);
     EXPECT_TRUE(confirm->IsVisible());
     confirm->ChooseConfirm();
+    EXPECT_TRUE(undo.GetHistoryNodes().empty());
+}
+
+TEST_F(UndoRedoServiceTests, HistoryPanelClearConfirmationIgnoresEnterAndNumPadEnter)
+{
+    using namespace GameEngine;
+    UndoRedoService undo;
+    undo.Execute(std::make_unique<NoOpCommand>());
+    undo.Execute(std::make_unique<NoOpCommand>());
+
+    UIManager ui{nullptr};
+    auto owned = std::make_unique<UndoHistoryPanel>();
+    UndoHistoryPanel* panel = owned.get();
+    ui.SetRoot(std::move(owned));
+    panel->SetUndoRedoService(&undo);
+    ShowRows(*panel);
+
+    auto* clear = dynamic_cast<Button*>(panel->FindById(HashStringId("HistoryClear")));
+    ASSERT_NE(clear, nullptr);
+    clear->TriggerClick();
+
+    auto* confirm = dynamic_cast<ConfirmActionModal*>(panel->FindById(HashStringId("HistoryClearConfirm")));
+    ASSERT_NE(confirm, nullptr);
+    ASSERT_TRUE(confirm->IsVisible());
+    ui.DrainDeferredActionsOnce();
+
+    EXPECT_TRUE(ui.OnKey(Input::kKeyCode_Enter, Input::kKeyActionPress, 0));
+    EXPECT_TRUE(confirm->IsVisible());
+    EXPECT_EQ(undo.GetHistoryNodes().size(), 2u);
+
+    EXPECT_TRUE(ui.OnKey(Input::kKeyCode_NumPadEnter, Input::kKeyActionPress, 0));
+    EXPECT_TRUE(confirm->IsVisible());
+    EXPECT_EQ(undo.GetHistoryNodes().size(), 2u);
+
+    EXPECT_TRUE(ui.OnKey(Input::kKeyCode_Escape, Input::kKeyActionPress, 0));
+    EXPECT_FALSE(confirm->IsVisible());
+    EXPECT_EQ(undo.GetHistoryNodes().size(), 2u);
+
+    clear->TriggerClick();
+    ASSERT_TRUE(confirm->IsVisible());
+    ui.DrainDeferredActionsOnce();
+    auto* confirmBtn = dynamic_cast<Button*>(confirm->FindById(HashStringId("confirm-action-confirm")));
+    ASSERT_NE(confirmBtn, nullptr);
+    confirmBtn->TriggerClick();
+    EXPECT_FALSE(confirm->IsVisible());
     EXPECT_TRUE(undo.GetHistoryNodes().empty());
 }
 
@@ -3005,15 +3528,99 @@ void AddHistoryPanelSheets(GameEngine::UIManager& ui)
         ui.AddStylesheet(std::make_shared<const GameEngine::Stylesheet>(std::move(sheet)));
     }
 }
+
+// The panel with the editor's sheets in a small view, laid out on the shared device, so its list has the rows in view.
+class LaidOutHistoryPanel
+{
+public:
+    LaidOutHistoryPanel(GameEngine::Rendering::IDevice* device, UndoRedoService& undo) : m_Ui(device)
+    {
+        using namespace GameEngine;
+        constexpr std::uint32_t kWidth = 400;
+        constexpr std::uint32_t kHeight = 300;
+        m_Ui.SetLayoutSizeOverride(kWidth, kHeight);
+        AddHistoryPanelSheets(m_Ui);
+        auto mount = std::make_unique<Mount>();
+        m_Mount = mount.get();
+        for (UIElement* element : {static_cast<UIElement*>(m_Mount), static_cast<UIElement*>(&m_Panel)})
+            element->Style().Set(Style::Width, StyleLength::Px(kWidth)).Set(Style::Height, StyleLength::Px(kHeight));
+        m_Ui.SetRoot(std::move(mount));
+        m_Panel.SetUndoRedoService(&undo);
+        m_Mount->SetTarget(&m_Panel);
+        Settle();
+    }
+    ~LaidOutHistoryPanel() { m_Mount->SetTarget(nullptr); }
+
+    void Settle()
+    {
+        constexpr int kFrames = 6;
+        constexpr float kFrameSeconds = 1.0f / 60.0f;
+        for (int frame = 0; frame < kFrames; ++frame)
+            m_Ui.Update(kFrameSeconds, /*interactive=*/true);
+    }
+
+    GameEngine::UIManager& Ui() { return m_Ui; }
+    GameEngine::Mount& Host() { return *m_Mount; }
+    GameEngine::UndoHistoryPanel& Panel() { return m_Panel; }
+    GameEngine::ListView& List()
+    {
+        return *dynamic_cast<GameEngine::ListView*>(m_Panel.FindById(GameEngine::HashStringId("HistoryList")));
+    }
+    // The place that the list gives row `index`; null when the row is out of view.
+    GameEngine::UIElement* Cell(int index) { return List().GetCellForIndex(index); }
+    // The button that shows the step of row `index`; null when the row is out of view.
+    GameEngine::Button* Step(int index)
+    {
+        GameEngine::UIElement* cell = Cell(index);
+        return cell ? dynamic_cast<GameEngine::Button*>(cell->GetChildren().front()->GetChildren().front().get())
+                    : nullptr;
+    }
+    // True when the list shows the whole row. The row's place is read in the space of the list's content.
+    bool IsRowInView(int index)
+    {
+        constexpr float kTolerance = 0.5f;
+        const GameEngine::UIElement* cell = Cell(index);
+        if (!cell)
+            return false;
+        const float rowTop = cell->GetLayoutY() - cell->GetParent()->GetLayoutY();
+        const float viewTop = List().GetScrollOffset();
+        return rowTop >= viewTop - kTolerance &&
+               rowTop + cell->GetLayoutHeight() <= viewTop + List().GetViewportHeight() + kTolerance;
+    }
+
+private:
+    GameEngine::UIManager m_Ui;
+    GameEngine::Mount* m_Mount = nullptr;
+    GameEngine::UndoHistoryPanel m_Panel;
+};
+
+std::size_t CountWithClass(const GameEngine::UIElement& root, const char* className)
+{
+    std::size_t count = root.HasClass(className);
+    for (const auto& child : root.GetChildren())
+        count += CountWithClass(*child, className);
+    return count;
+}
+
+// A step whose detail has two lines, as a step that changes two fields has.
+class TwoFieldCommand final : public GameEngine::Editor::IEditorCommand
+{
+public:
+    const char* GetName() const override { return "Move"; }
+    std::string GetDescription() const override
+    {
+        return "Position: (0, 0, 0) -> (1, 0, 0)\nScale: (1, 1, 1) -> (2, 2, 2)";
+    }
+    void Do() override {}
+    void Undo() override {}
+};
+
+constexpr const char* kNoDevice = "no Vulkan device: the panel cannot lay out its list";
 } // namespace
 
 TEST_F(UndoRedoServiceTests, HistoryPanelScrollsTheCurrentStepIntoView)
 {
     using namespace GameEngine;
-    constexpr std::uint32_t kViewportWidth = 400;
-    constexpr std::uint32_t kViewportHeight = 300;
-    constexpr int kSettleFrames = 3;
-    constexpr float kFrameSeconds = 1.0f / 60.0f;
     UndoRedoService undo;
     constexpr int kSteps = 40;
     for (int step = 0; step < kSteps; ++step)
@@ -3021,51 +3628,327 @@ TEST_F(UndoRedoServiceTests, HistoryPanelScrollsTheCurrentStepIntoView)
     const SharedDeviceReleaseRetirement retireReleases;
     Rendering::IDevice* device = SharedHeadlessDevice();
     if (!device)
-        GTEST_SKIP() << "no Vulkan device: the panel cannot lay out its text";
-    UIManager ui{device};
-    ui.SetLayoutSizeOverride(kViewportWidth, kViewportHeight);
-    ASSERT_NO_FATAL_FAILURE(AddHistoryPanelSheets(ui));
-    auto owned = std::make_unique<UndoHistoryPanel>();
-    UndoHistoryPanel* panel = owned.get();
-    ui.SetRoot(std::move(owned));
-    panel->SetUndoRedoService(&undo);
-    for (int frame = 0; frame < kSettleFrames; ++frame)
-        ui.Update(kFrameSeconds, /*interactive=*/true);
-    auto* scroll = dynamic_cast<ScrollView*>(panel->FindById(HashStringId("HistoryScroll")));
-    UIElement* list = panel->FindById(HashStringId("HistoryList"));
-    ASSERT_NE(scroll, nullptr);
-    ASSERT_NE(list, nullptr);
-    ASSERT_GT(scroll->GetContentHeight(), scroll->GetViewportHeight() * 2.0f) << "the list must overflow its view";
-    UIElement* last = panel->FindById(HashStringId("HistoryNode" + std::to_string(kSteps)));
-    ASSERT_NE(last, nullptr);
-    EXPECT_TRUE(IsRowInView(*scroll, *list, *last)) << "scroll " << scroll->GetScrollY();
+        GTEST_SKIP() << kNoDevice;
+    LaidOutHistoryPanel shown(device, undo);
+    ASSERT_GT(shown.List().GetTotalContentHeight(), shown.List().GetViewportHeight() * 2.0f)
+        << "the list must overflow its view";
+    EXPECT_TRUE(shown.IsRowInView(kSteps)) << "scroll " << shown.List().GetScrollOffset();
 
     ASSERT_TRUE(undo.Checkout(1));
-    for (int frame = 0; frame < kSettleFrames; ++frame)
-        ui.Update(kFrameSeconds, /*interactive=*/true);
-    UIElement* first = panel->FindById(HashStringId("HistoryNode1"));
-    ASSERT_NE(first, nullptr);
-    EXPECT_TRUE(IsRowInView(*scroll, *list, *first)) << "scroll " << scroll->GetScrollY();
+    shown.Settle();
+    EXPECT_TRUE(shown.IsRowInView(1)) << "scroll " << shown.List().GetScrollOffset();
+
+    // The panel scrolls to the current step once for a change of the history, and then leaves the scroll to the user.
+    shown.List().SetScrollOffset(shown.List().GetViewportHeight());
+    shown.Settle();
+    EXPECT_FALSE(shown.IsRowInView(1));
+}
+
+// The second Undo changes no row in view and nothing in the header, so nothing but the scroll asks for a layout.
+TEST_F(UndoRedoServiceTests, HistoryPanelScrollsToTheCurrentStepWhenNoRowInViewChanges)
+{
+    using namespace GameEngine;
+    UndoRedoService undo;
+    constexpr int kSteps = 100;
+    for (int step = 0; step < kSteps; ++step)
+        undo.Execute(std::make_unique<NoOpCommand>());
+    const SharedDeviceReleaseRetirement retireReleases;
+    Rendering::IDevice* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << kNoDevice;
+    LaidOutHistoryPanel shown(device, undo);
+    undo.Undo();
+    shown.Settle();
+    shown.List().SetScrollOffset(0.0f);
+    shown.Settle();
+    ASSERT_FALSE(shown.IsRowInView(kSteps - 2));
+    undo.Undo();
+    shown.Settle();
+    EXPECT_TRUE(shown.IsRowInView(kSteps - 2)) << "scroll " << shown.List().GetScrollOffset();
+}
+
+TEST_F(UndoRedoServiceTests, HistoryPanelPagesFromTheCurrentStep)
+{
+    using namespace GameEngine;
+    UndoRedoService undo;
+    constexpr int kSteps = 100;
+    for (int step = 0; step < kSteps; ++step)
+        undo.Execute(std::make_unique<NoOpCommand>());
+    const SharedDeviceReleaseRetirement retireReleases;
+    Rendering::IDevice* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << kNoDevice;
+    LaidOutHistoryPanel shown(device, undo);
+    const float before = shown.List().GetScrollOffset();
+    ASSERT_GT(before, shown.List().GetViewportHeight() * 2.0f);
+    shown.Ui().SetFocusById(HistoryRowId(kSteps));
+    shown.Settle();
+    shown.Ui().OnKey(Input::kKeyCode_PageUp, Input::kKeyActionPress, 0);
+    shown.Settle();
+    EXPECT_LT(shown.List().GetScrollOffset(), before) << "Page Up moves the list";
+    EXPECT_GT(shown.List().GetScrollOffset(), before - shown.List().GetViewportHeight());
+    EXPECT_EQ(undo.GetCurrentNodeId(), static_cast<std::uint64_t>(kSteps));
+}
+
+TEST_F(UndoRedoServiceTests, HistoryPanelDropsAPressWhoseRowGetsAnotherStep)
+{
+    using namespace GameEngine;
+    UndoRedoService undo;
+    for (int step = 0; step < 3; ++step)
+        undo.Execute(std::make_unique<NoOpCommand>());
+    ASSERT_TRUE(undo.Checkout(1));
+    const SharedDeviceReleaseRetirement retireReleases;
+    Rendering::IDevice* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << kNoDevice;
+    LaidOutHistoryPanel shown(device, undo);
+    Button* pressed = shown.Step(3);
+    ASSERT_NE(pressed, nullptr);
+    UIEvent pointer{};
+    pointer.X = pressed->GetLayoutX() + pressed->GetLayoutWidth() * 0.5f;
+    pointer.Y = pressed->GetLayoutY() + pressed->GetLayoutHeight() * 0.5f;
+    pointer.Target = pressed;
+    pointer.CurrentTarget = pressed;
+    pointer.Id = kEventMouseDown;
+    pressed->DispatchEvent(pointer);
+    ASSERT_TRUE(pressed->HasClass("pressed"));
+
+    // An edit from elsewhere puts the pending row before step 2, so each later row shows the step before its own.
+    int value = 0;
+    bool refuse = false;
+    auto edit = undo.BeginInteractiveEdit("Value", RefusableIntegerTarget(value, refuse));
+    edit.Preview([&value] { value = 4; });
+    shown.Settle();
+    ASSERT_EQ(shown.Step(3), pressed);
+    ASSERT_EQ(pressed->GetId(), HistoryRowId(2));
+    pointer.Id = kEventMouseUp;
+    pressed->DispatchEvent(pointer);
+    EXPECT_EQ(undo.GetCurrentNodeId(), 1u) << "the release went to a step that was not pressed";
+    edit.Cancel();
+}
+
+TEST_F(UndoRedoServiceTests, HistoryPanelKeepsTheLinesOfABranchAfterAScroll)
+{
+    using namespace GameEngine;
+    UndoRedoService undo;
+    constexpr int kFirstLine = 40;
+    constexpr int kSecondLine = 40;
+    for (int step = 0; step < kFirstLine; ++step)
+        undo.Execute(std::make_unique<NoOpCommand>());
+    ASSERT_TRUE(undo.Checkout(2));
+    for (int step = 0; step < kSecondLine; ++step)
+        undo.Execute(std::make_unique<NoOpCommand>());
+    const SharedDeviceReleaseRetirement retireReleases;
+    Rendering::IDevice* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << kNoDevice;
+    LaidOutHistoryPanel shown(device, undo);
+    const HistoryRows expected(undo);
+    for (const float part : {0.0f, 0.3f, 0.5f, 0.0f})
+    {
+        shown.List().SetScrollOffset(shown.List().GetTotalContentHeight() * part);
+        shown.Settle();
+        int rows = 0;
+        for (int index = 0; index < shown.List().GetItemCount(); ++index)
+        {
+            Button* step = shown.Step(index);
+            if (!step)
+                continue;
+            ++rows;
+            EXPECT_EQ(ShownGutter(*step), ShownGutter(expected.Step(static_cast<std::size_t>(index))))
+                << "row " << index << " at " << part;
+        }
+        EXPECT_GT(rows, 0) << part;
+    }
+}
+
+TEST_F(UndoRedoServiceTests, HistoryPanelMakesElementsOnlyForTheRowsInView)
+{
+    using namespace GameEngine;
+    UndoRedoService undo;
+    constexpr int kSteps = 300;
+    for (int step = 0; step < kSteps; ++step)
+        undo.Execute(std::make_unique<NoOpCommand>());
+    const SharedDeviceReleaseRetirement retireReleases;
+    Rendering::IDevice* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << kNoDevice;
+    LaidOutHistoryPanel shown(device, undo);
+    constexpr std::size_t kMostRows = 40; // The view holds 12 rows; the list keeps some more for a scroll.
+    const std::size_t rows = CountWithClass(shown.Panel(), "history-revision");
+    EXPECT_GT(rows, 0u);
+    EXPECT_LE(rows, kMostRows);
+    undo.Execute(std::make_unique<NoOpCommand>());
+    shown.Settle();
+    EXPECT_EQ(CountWithClass(shown.Panel(), "history-revision"), rows) << "an edit made a row element";
+    ASSERT_NE(shown.Step(kSteps + 1), nullptr);
+    EXPECT_TRUE(shown.Step(kSteps + 1)->HasClass("history-current"));
+}
+
+TEST_F(UndoRedoServiceTests, HistoryPanelShowsTheStepsAtTheScrolledPlaceAndGoesToAClickedOne)
+{
+    using namespace GameEngine;
+    UndoRedoService undo;
+    constexpr int kSteps = 100;
+    for (int step = 0; step < kSteps; ++step)
+        undo.Execute(std::make_unique<NoOpCommand>());
+    const SharedDeviceReleaseRetirement retireReleases;
+    Rendering::IDevice* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << kNoDevice;
+    LaidOutHistoryPanel shown(device, undo);
+    ListView& list = shown.List();
+    constexpr int kClicked = 50;
+    constexpr float kRowHeight = 28.0f;
+    list.SetScrollOffset(list.GetTotalContentHeight() * 0.5f - list.GetViewportHeight() * 0.5f);
+    shown.Settle();
+    int rows = 0;
+    for (int index = 0; index <= kSteps; ++index)
+    {
+        const Button* step = shown.Step(index);
+        if (!step)
+            continue;
+        ++rows;
+        EXPECT_EQ(step->GetId(), "HistoryNode" + std::to_string(index));
+    }
+    EXPECT_GE(rows, static_cast<int>(list.GetViewportHeight() / kRowHeight));
+    Button* clicked = shown.Step(kClicked);
+    ASSERT_NE(clicked, nullptr);
+    ClickRowInDispatch(*clicked);
+    EXPECT_EQ(undo.GetCurrentNodeId(), static_cast<std::uint64_t>(kClicked));
+    shown.Settle();
+    ASSERT_NE(shown.Step(kClicked), nullptr);
+    EXPECT_TRUE(shown.Step(kClicked)->HasClass("history-current"));
+    ASSERT_NE(shown.Step(kClicked + 1), nullptr);
+    EXPECT_NE(shown.Step(kClicked + 1)->FindById(HashStringId("HistoryRedoNext")), nullptr);
+}
+
+TEST_F(UndoRedoServiceTests, HistoryPanelHintsAtTheFirstStepWhileTheHistoryIsEmpty)
+{
+    using namespace GameEngine;
+    UndoRedoService undo;
+    const SharedDeviceReleaseRetirement retireReleases;
+    Rendering::IDevice* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << kNoDevice;
+    LaidOutHistoryPanel shown(device, undo);
+    ASSERT_NE(shown.Step(0), nullptr);
+    auto* title = dynamic_cast<Label*>(shown.Step(0)->FindById(HashStringId("HistoryTitle")));
+    ASSERT_NE(title, nullptr);
+    EXPECT_EQ(title->GetText(), "Starting state");
+    UIElement* hint = shown.Panel().FindById(HashStringId("HistoryEmpty"));
+    ASSERT_NE(hint, nullptr) << "an empty history says what appears here";
+    EXPECT_GE(shown.Cell(0)->GetLayoutHeight(), shown.Step(0)->GetLayoutHeight() + hint->GetLayoutHeight());
+    undo.Execute(std::make_unique<NoOpCommand>());
+    shown.Settle();
+    EXPECT_EQ(shown.Panel().FindById(HashStringId("HistoryEmpty")), nullptr);
+    EXPECT_TRUE(hint->HasClass("hidden"));
+    EXPECT_EQ(shown.Cell(0)->GetLayoutHeight(), shown.Step(0)->GetLayoutHeight());
+}
+
+TEST_F(UndoRedoServiceTests, HistoryPanelShowsAFailedUndoAsANoticeBetweenTheCurrentStepAndTheNext)
+{
+    using namespace GameEngine;
+    UndoRedoService undo;
+    int value = 0;
+    bool refuse = false;
+    RecordIntegerStep(undo, value, refuse, 5);
+    RecordIntegerStep(undo, value, refuse, 6);
+    undo.Undo();
+    const SharedDeviceReleaseRetirement retireReleases;
+    Rendering::IDevice* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << kNoDevice;
+    LaidOutHistoryPanel shown(device, undo);
+    refuse = true;
+    undo.Undo();
+    ASSERT_FALSE(undo.GetLastError().empty());
+    ASSERT_EQ(value, 5);
+    shown.Settle();
+    UIElement* notice = shown.Panel().FindById(HashStringId("HistoryError"));
+    ASSERT_NE(notice, nullptr);
+    EXPECT_TRUE(notice->HasClass("inspector-notice-error"));
+    ASSERT_NE(shown.Step(1), nullptr);
+    ASSERT_NE(shown.Step(2), nullptr);
+    EXPECT_GE(notice->GetLayoutY(), shown.Step(1)->GetLayoutY() + shown.Step(1)->GetLayoutHeight());
+    EXPECT_GT(notice->GetLayoutHeight(), 0.0f);
+    EXPECT_GE(shown.Step(2)->GetLayoutY(), notice->GetLayoutY() + notice->GetLayoutHeight());
+
+    refuse = false;
+    undo.Undo();
+    shown.Settle();
+    EXPECT_EQ(shown.Panel().FindById(HashStringId("HistoryError")), nullptr);
+    EXPECT_TRUE(notice->HasClass("hidden"));
+    EXPECT_EQ(shown.Step(2)->GetLayoutY(), shown.Step(1)->GetLayoutY() + shown.Step(1)->GetLayoutHeight());
+}
+
+// The heights that the panel starts with are those of the default font. Another font gives rows of other heights.
+TEST_F(UndoRedoServiceTests, HistoryPanelGivesEachRowThePlaceThatItsTextNeeds)
+{
+    using namespace GameEngine;
+    UndoRedoService undo;
+    SelectionPanel selection;
+    SelectInPanel(undo, selection, {1});               // 1
+    undo.Execute(std::make_unique<NoOpCommand>());     // 2
+    undo.Execute(std::make_unique<TwoFieldCommand>()); // 3
+    constexpr int kSteps = 3;
+    const SharedDeviceReleaseRetirement retireReleases;
+    Rendering::IDevice* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << kNoDevice;
+    LaidOutHistoryPanel shown(device, undo);
+    for (const char* css : {"", ".history-revision-label { font-size: 24px; } .history-change-details { font-size: 24px; }"})
+    {
+        Stylesheet sheet{};
+        ASSERT_TRUE(UIParsing::CSSParser::ParseStylesFromString(css, sheet));
+        sheet.SourceName = "larger-text";
+        shown.Ui().AddStylesheet(std::make_shared<const Stylesheet>(std::move(sheet)));
+        shown.Settle();
+        for (int index = 0; index <= kSteps; ++index)
+        {
+            ASSERT_NE(shown.Step(index), nullptr) << index;
+            EXPECT_EQ(shown.Cell(index)->GetLayoutHeight(), std::floor(shown.Step(index)->GetLayoutHeight()))
+                << "row " << index << " with the sheet \"" << css << '"';
+        }
+    }
+    EXPECT_GT(shown.Step(3)->GetLayoutHeight(), shown.Step(2)->GetLayoutHeight()) << "a line of detail";
+}
+
+TEST_F(UndoRedoServiceTests, HistoryPanelShowsAChangeThatItsListGotJustBeforeTheTabWasHidden)
+{
+    using namespace GameEngine;
+    UndoRedoService undo;
+    undo.Execute(std::make_unique<NoOpCommand>());
+    const SharedDeviceReleaseRetirement retireReleases;
+    Rendering::IDevice* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << kNoDevice;
+    LaidOutHistoryPanel shown(device, undo);
+    ASSERT_EQ(shown.Step(2), nullptr);
+    undo.Execute(std::make_unique<NoOpCommand>());
+    shown.Ui().DrainDeferredActionsOnce();
+    UIElement inspector;
+    shown.Host().SwapTargetForActivation(&inspector);
+    shown.Settle();
+    shown.Host().SwapTargetForActivation(&shown.Panel());
+    shown.Settle();
+    ASSERT_NE(shown.Step(2), nullptr) << "the list shows the rows from before the change";
+    EXPECT_TRUE(shown.Step(2)->HasClass("history-current"));
 }
 
 namespace
 {
 // The id of the row that carries the Redo tag; empty when no row carries it.
-std::string RowMarkedForRedo(GameEngine::UndoHistoryPanel& panel)
+std::string RowMarkedForRedo(HistoryRows& rows)
 {
-    GameEngine::UIElement* tag = panel.FindById(GameEngine::HashStringId("HistoryRedoNext"));
+    GameEngine::UIElement* tag = rows.FindById(GameEngine::HashStringId("HistoryRedoNext"));
     return tag && tag->GetParent() ? std::string(tag->GetParent()->GetId()) : std::string{};
 }
 
-std::string HistoryRowId(std::uint64_t id)
+// The number the row of step `id` shows; "missing" when there is no such row.
+std::string RowNumber(HistoryRows& rows, std::uint64_t id)
 {
-    return "HistoryNode" + std::to_string(id);
-}
-
-// The number the row of step `id` shows; "missing" when the panel has no such row.
-std::string RowNumber(GameEngine::UndoHistoryPanel& panel, std::uint64_t id)
-{
-    GameEngine::UIElement* row = panel.FindById(GameEngine::HashStringId(HistoryRowId(id)));
+    GameEngine::UIElement* row = rows.FindById(GameEngine::HashStringId(HistoryRowId(id)));
     auto* number = row ? dynamic_cast<GameEngine::Label*>(row->FindById(GameEngine::HashStringId("HistoryIndex"))) : nullptr;
     return number ? std::string(number->GetText()) : std::string("missing");
 }
@@ -3080,16 +3963,18 @@ TEST_F(UndoRedoServiceTests, HistoryPanelMarksTheStepRedoTakesAtAForkWhosePrefer
     undo.Undo();
     undo.Execute(std::make_unique<NoOpCommand>()); // 3: the second branch, visited last
     ASSERT_TRUE(undo.Checkout(1));
-    ASSERT_EQ(undo.GetRedoEntryIdAt(0), 3u);
-    UndoHistoryPanel panel;
-    panel.SetUndoRedoService(&undo);
-    EXPECT_EQ(RowMarkedForRedo(panel), HistoryRowId(undo.GetRedoEntryIdAt(0)));
-    UIElement* redoRow = panel.FindById(HashStringId(HistoryRowId(3)));
-    UIElement* straightRow = panel.FindById(HashStringId(HistoryRowId(2)));
+    ASSERT_EQ(undo.GetRedoPath().at(0), 3u);
+    HistoryRows rows(undo);
+    EXPECT_EQ(RowMarkedForRedo(rows), HistoryRowId(undo.GetRedoPath().at(0)));
+    UIElement* redoRow = rows.FindById(HashStringId(HistoryRowId(3)));
+    UIElement* straightRow = rows.FindById(HashStringId(HistoryRowId(2)));
     ASSERT_NE(redoRow, nullptr);
     ASSERT_NE(straightRow, nullptr);
     EXPECT_TRUE(redoRow->HasClass("history-next"));
     EXPECT_FALSE(straightRow->HasClass("history-next"));
+    UndoHistoryPanel panel;
+    panel.SetUndoRedoService(&undo);
+    ShowRows(panel);
     auto* redo = dynamic_cast<Button*>(panel.FindById(HashStringId("HistoryRedo")));
     ASSERT_NE(redo, nullptr);
     EXPECT_EQ(redo->GetTooltip().rfind("Redo step 3 (", 0), 0u) << redo->GetTooltip();
@@ -3110,8 +3995,7 @@ TEST_F(UndoRedoServiceTests, HistoryPanelTellsAppliedNextAndOtherStepsApart)
     undo.Undo();
     undo.Undo();
     ASSERT_EQ(undo.GetCurrentNodeId(), 1u);
-    UndoHistoryPanel panel;
-    panel.SetUndoRedoService(&undo);
+    HistoryRows rows(undo);
     const std::pair<std::uint64_t, const char*> expected[] = {
         {0, "history-applied"}, {1, "history-applied"}, {2, "history-other"},
         {3, "history-other"},   {4, "history-next"},    {5, "history-next"},
@@ -3119,15 +4003,15 @@ TEST_F(UndoRedoServiceTests, HistoryPanelTellsAppliedNextAndOtherStepsApart)
     constexpr const char* kStates[] = {"history-applied", "history-next", "history-other"};
     for (const auto& [id, state] : expected)
     {
-        UIElement* row = panel.FindById(HashStringId(HistoryRowId(id)));
+        UIElement* row = rows.FindById(HashStringId(HistoryRowId(id)));
         ASSERT_NE(row, nullptr) << id;
         for (const char* candidate : kStates)
             EXPECT_EQ(row->HasClass(candidate), std::strcmp(candidate, state) == 0) << "step " << id << " " << candidate;
     }
     // An applied selection row keeps its quiet title and is not drawn as one that is undone.
-    UIElement* selectionRow = panel.FindById(HashStringId(HistoryRowId(1)));
+    UIElement* selectionRow = rows.FindById(HashStringId(HistoryRowId(1)));
     EXPECT_TRUE(selectionRow->HasClass("history-selection"));
-    EXPECT_EQ(RowMarkedForRedo(panel), HistoryRowId(4));
+    EXPECT_EQ(RowMarkedForRedo(rows), HistoryRowId(4));
     // Rows of another branch have the quietest title. A row that Redo applies after the next one has a
     // title quieter than an applied row and than the row Redo applies next. Numbers and details keep
     // their gray, so they keep 4.5:1 on the panel.
@@ -3137,7 +4021,7 @@ TEST_F(UndoRedoServiceTests, HistoryPanelTellsAppliedNextAndOtherStepsApart)
     constexpr const char* kFades[] = {"history-faded", "history-faded-redo"};
     for (const auto& [id, fade] : fades)
     {
-        UIElement* row = panel.FindById(HashStringId(HistoryRowId(id)));
+        UIElement* row = rows.FindById(HashStringId(HistoryRowId(id)));
         ASSERT_NE(row, nullptr) << id;
         for (const char* part : {"HistoryTitle", "HistoryContent", "HistoryIndex"})
         {
@@ -3165,9 +4049,9 @@ public:
 };
 
 // True when the row's title has neither fade class.
-bool RowTitleIsNotFaded(GameEngine::UIElement& panel, std::uint64_t id)
+bool RowTitleIsNotFaded(HistoryRows& rows, std::uint64_t id)
 {
-    GameEngine::UIElement* row = panel.FindById(GameEngine::HashStringId(HistoryRowId(id)));
+    GameEngine::UIElement* row = rows.FindById(GameEngine::HashStringId(HistoryRowId(id)));
     GameEngine::UIElement* title = row ? row->FindById(GameEngine::HashStringId("HistoryTitle")) : nullptr;
     return title && !title->HasClass("history-faded") && !title->HasClass("history-faded-redo");
 }
@@ -3182,23 +4066,23 @@ TEST_F(UndoRedoServiceTests, HistoryPanelDoesNotFadeTheTitleOfASkippedStep)
     undo.Execute(std::make_unique<GoneObjectCommand>()); // 2: Redo applies it next
     undo.Execute(std::make_unique<GoneObjectCommand>()); // 3: Redo applies it after step 2
     ASSERT_TRUE(undo.Checkout(1));
-    UndoHistoryPanel panel;
-    panel.SetUndoRedoService(&undo);
+    HistoryRows rows(undo);
     for (const std::uint64_t id : {2u, 3u})
     {
-        UIElement* row = panel.FindById(HashStringId(HistoryRowId(id)));
+        UIElement* row = rows.FindById(HashStringId(HistoryRowId(id)));
         ASSERT_NE(row, nullptr) << id;
         ASSERT_TRUE(row->HasClass("history-passed-over")) << id;
         ASSERT_TRUE(row->HasClass("history-next")) << id;
-        EXPECT_TRUE(RowTitleIsNotFaded(panel, id)) << "step " << id << " on the redo chain";
+        EXPECT_TRUE(RowTitleIsNotFaded(rows, id)) << "step " << id << " on the redo chain";
     }
 
     undo.Execute(std::make_unique<NoOpCommand>()); // 4: steps 2 and 3 are now another branch
     undo.Undo();
+    rows.Show();
     for (const std::uint64_t id : {2u, 3u})
     {
-        ASSERT_TRUE(panel.FindById(HashStringId(HistoryRowId(id)))->HasClass("history-other")) << id;
-        EXPECT_TRUE(RowTitleIsNotFaded(panel, id)) << "step " << id << " on another branch";
+        ASSERT_TRUE(rows.FindById(HashStringId(HistoryRowId(id)))->HasClass("history-other")) << id;
+        EXPECT_TRUE(RowTitleIsNotFaded(rows, id)) << "step " << id << " on another branch";
     }
 }
 
@@ -3208,22 +4092,24 @@ TEST_F(UndoRedoServiceTests, HistoryPanelMovesTheRedoMarkWithUndoRedoAndARowClic
     UndoRedoService undo;
     for (int step = 0; step < 3; ++step)
         undo.Execute(std::make_unique<NoOpCommand>());
-    UndoHistoryPanel panel;
-    panel.SetUndoRedoService(&undo);
-    EXPECT_EQ(RowMarkedForRedo(panel), "") << "nothing to redo at the newest step";
+    HistoryRows rows(undo);
+    EXPECT_EQ(RowMarkedForRedo(rows), "") << "nothing to redo at the newest step";
     undo.Undo();
-    EXPECT_EQ(RowMarkedForRedo(panel), HistoryRowId(3));
+    rows.Show();
+    EXPECT_EQ(RowMarkedForRedo(rows), HistoryRowId(3));
     undo.Undo();
-    EXPECT_EQ(RowMarkedForRedo(panel), HistoryRowId(2));
+    rows.Show();
+    EXPECT_EQ(RowMarkedForRedo(rows), HistoryRowId(2));
     undo.Redo();
-    EXPECT_EQ(RowMarkedForRedo(panel), HistoryRowId(3));
-    auto* first = dynamic_cast<Button*>(panel.FindById(HashStringId(HistoryRowId(1))));
+    rows.Show();
+    EXPECT_EQ(RowMarkedForRedo(rows), HistoryRowId(3));
+    auto* first = dynamic_cast<Button*>(rows.FindById(HashStringId(HistoryRowId(1))));
     ASSERT_NE(first, nullptr);
     ClickRowInDispatch(*first);
-    panel.Rebuild();
+    rows.Show();
     ASSERT_EQ(undo.GetCurrentNodeId(), 1u);
-    EXPECT_EQ(RowMarkedForRedo(panel), HistoryRowId(undo.GetRedoEntryIdAt(0)));
-    EXPECT_EQ(RowMarkedForRedo(panel), HistoryRowId(2));
+    EXPECT_EQ(RowMarkedForRedo(rows), HistoryRowId(undo.GetRedoPath().at(0)));
+    EXPECT_EQ(RowMarkedForRedo(rows), HistoryRowId(2));
 }
 
 TEST_F(UndoRedoServiceTests, HistoryPanelKeepsAStepsNumberWhenAnEarlierBranchGrows)
@@ -3234,30 +4120,17 @@ TEST_F(UndoRedoServiceTests, HistoryPanelKeepsAStepsNumberWhenAnEarlierBranchGro
     undo.Execute(std::make_unique<NoOpCommand>()); // 2: the first branch
     undo.Undo();
     undo.Execute(std::make_unique<NoOpCommand>()); // 3: the second branch, shown below the first
-    UndoHistoryPanel panel;
-    panel.SetUndoRedoService(&undo);
-    const std::string before = RowNumber(panel, 3);
+    HistoryRows rows(undo);
+    const std::string before = RowNumber(rows, 3);
     ASSERT_TRUE(undo.Checkout(2));
     undo.Execute(std::make_unique<NoOpCommand>()); // 4: grows the first branch, above step 3's row
-    EXPECT_EQ(RowNumber(panel, 3), before);
-    EXPECT_EQ(RowNumber(panel, 4), "4");
+    rows.Show();
+    EXPECT_EQ(RowNumber(rows, 3), before);
+    EXPECT_EQ(RowNumber(rows, 4), "4");
 }
 
 namespace
 {
-// A step whose detail has two lines, as a step that changes two fields has.
-class TwoFieldCommand final : public GameEngine::Editor::IEditorCommand
-{
-public:
-    const char* GetName() const override { return "Move"; }
-    std::string GetDescription() const override
-    {
-        return "Position: (0, 0, 0) -> (1, 0, 0)\nScale: (1, 1, 1) -> (2, 2, 2)";
-    }
-    void Do() override {}
-    void Undo() override {}
-};
-
 // Records a drag of `entity`'s Transform to `x` as one step named "Move".
 void RecordMove(UndoRedoService& undo, World& world, EntityHandle entity, float x)
 {
@@ -3291,7 +4164,7 @@ void RecordHierarchyMove(UndoRedoService& undo, SelectionPanel& selection, World
     GameEngine::Editor::HierarchyMoveStates states =
         GameEngine::Editor::MoveEntitiesKeepingWorldPose(world, moved, destParent, index);
     undo.CommitAlreadyApplied(std::make_unique<GameEngine::Editor::ReparentReorderEntitiesCommand>(
-        "Reparent Entities", &world, nullptr, moved, std::move(states.Before), std::move(states.After)));
+        "Reparent Entities", &world, nullptr, moved, std::move(states)));
     SelectInPanel(undo, selection, {1});
     undo.EndCompound();
 }
@@ -3333,9 +4206,8 @@ TEST_F(UndoRedoServiceTests, HistoryPanelShowsAStepsDetailOnOneLine)
     using namespace GameEngine;
     UndoRedoService undo;
     undo.Execute(std::make_unique<TwoFieldCommand>());
-    UndoHistoryPanel panel;
-    panel.SetUndoRedoService(&undo);
-    UIElement* row = panel.FindById(HashStringId("HistoryNode1"));
+    HistoryRows rows(undo);
+    UIElement* row = rows.FindById(HashStringId("HistoryNode1"));
     ASSERT_NE(row, nullptr);
     auto* details = dynamic_cast<Label*>(row->FindById(HashStringId("HistoryDetails")));
     ASSERT_NE(details, nullptr);
@@ -3370,16 +4242,8 @@ void MeasureCrossingGaps(GameEngine::Rendering::IDevice* device, bool detail, Cr
     undo.Execute(std::make_unique<NoOpCommand>()); // 5: sibling continuation
     ASSERT_TRUE(undo.Checkout(1));
     undo.Execute(std::make_unique<NoOpCommand>()); // 6: outer branch
-    UIManager ui{device};
-    ui.SetLayoutSizeOverride(400, 300);
-    ASSERT_NO_FATAL_FAILURE(AddHistoryPanelSheets(ui));
-    auto owned = std::make_unique<UndoHistoryPanel>();
-    UndoHistoryPanel* panel = owned.get();
-    ui.SetRoot(std::move(owned));
-    panel->SetUndoRedoService(&undo);
-    for (int frame = 0; frame < 3; ++frame)
-        ui.Update(1.0f / 60.0f, /*interactive=*/true);
-    UIElement* fork = panel->FindById(HashStringId(HistoryRowId(2)));
+    LaidOutHistoryPanel shown(device, undo);
+    UIElement* fork = shown.Step(2);
     ASSERT_NE(fork, nullptr);
     const UIElement* up = nullptr;
     const UIElement* down = nullptr;
@@ -3390,7 +4254,8 @@ void MeasureCrossingGaps(GameEngine::Rendering::IDevice* device, bool detail, Cr
             up = part.get();
         else if (part->HasClass("history-line-down-crossed"))
             down = part.get();
-        else if (part->HasClass("history-line-left") || part->HasClass("history-line-right"))
+        else if (!part->HasClass("hidden") &&
+                 (part->HasClass("history-line-left") || part->HasClass("history-line-right")))
             connector = part.get();
     }
     ASSERT_NE(up, nullptr);
@@ -3409,7 +4274,7 @@ TEST_F(UndoRedoServiceTests, HistoryPanelLeavesTheSameGapAtACrossingInRowsOfEith
     const SharedDeviceReleaseRetirement retireReleases;
     Rendering::IDevice* device = SharedHeadlessDevice();
     if (!device)
-        GTEST_SKIP() << "no Vulkan device: the panel cannot lay out its text";
+        GTEST_SKIP() << kNoDevice;
     CrossingGaps plain;
     CrossingGaps tall;
     ASSERT_NO_FATAL_FAILURE(MeasureCrossingGaps(device, false, plain));
@@ -3428,11 +4293,13 @@ TEST_F(UndoRedoServiceTests, HistoryPanelDisablesClearWhenTheHistoryHasNoStep)
     UndoRedoService undo;
     UndoHistoryPanel panel;
     panel.SetUndoRedoService(&undo);
+    ShowRows(panel);
     auto* clear = dynamic_cast<Button*>(panel.FindById(HashStringId("HistoryClear")));
     ASSERT_NE(clear, nullptr);
     EXPECT_FALSE(clear->IsEnabled());
     EXPECT_EQ(clear->GetTooltip(), "Nothing to clear.");
     undo.Execute(std::make_unique<NoOpCommand>());
+    ShowRows(panel);
     EXPECT_TRUE(clear->IsEnabled());
     EXPECT_NE(clear->GetTooltip().find("cannot be undone"), std::string::npos) << clear->GetTooltip();
 }

@@ -1,0 +1,90 @@
+---
+# Tools/Docs/generate_engine_systems.py writes this page from Tools/Docs/engine_systems.json.
+title: Engine systems
+description: Which engine system to use for ground, roads, water, weather, light, characters, and screens, and what not to build by hand.
+sidebar:
+  order: 4
+---
+
+Find what you need in these tables before you write code for it or model it by hand. Use the engine's system. Write your own only when no row fits, and tell the person you work for.
+
+The systems read each other. A road grades the terrain, grass grows on the graded ground, and one wind moves the grass, the trees, and the water. A part that you build by hand is outside all of this.
+
+## Before you add a system
+
+- **Components**: a name such as `Terrain` is a component. Add it with **Add Component** in the inspector, from a script, or with the tool `set_component`.
+- **New scenes**: a new scene already has a global `WindVolume`, a `SkyEnvironment` with its sun, and a global `PostProcessVolume` with `HeightFogEffect`, `VolumetricClouds`, `AmbientOcclusionEffect`, `BloomEffect`, and `ColorGradeEffect`. Change these before you add a second one.
+- **No C# type**: a script cannot add these components, because C# has no type for them: `TerrainNoiseEffect`, `TerrainFlattenEffect`, `TerrainHeightOffsetEffect`, `TerrainStampEffect`, `TerrainSurfaceRulesEffect`, `TerrainPaintLayerEffect`, `PhysicsBody`, `PhysicsCollider`, `BoxColliderShape`, `SphereColliderShape`, `CapsuleColliderShape`, `CharacterController`. Add them in the inspector, with `set_component`, or from C++.
+- **Terrain effects**: they go on the entity of a `TerrainModifierVolume`. In the inspector, use **Add Effect** on the volume. `set_component` takes the keys of the scene file, and each enum as a number and not as a name. For `TerrainNoiseEffect`, `Mode` 1 is `Generated`, and `Preset` 0, 1, and 2 are `Rolling`, `Smooth`, and `Rugged`.
+- **Splines**: draw the curve of a `SplineComponent` in the Scene View, or write its points with `set_component`: `pointCount`, and `pointN.position` for each point, with N from 0. A position is in meters, in the space of the spline's entity. No C# call writes the points.
+- **Presets**: for `VolumetricClouds`, `HeightFogEffect`, and `TerrainGrass`, pick the preset in the inspector, which writes all its values. A script or a tool that sets only the `Preset` field changes the name and not the look.
+- **After each system**: look at the result with `take_screenshot`, and read `get_log`.
+
+The column **Web page** says what a page can use with release 2026.11.0-alpha.2 of the npm package `@game-crafters-guild/openengine-web`: **Works**, **Preview**, **In page code**, or **Not yet**. **In page code** means that the browser or your own code does it, without the engine's system. The package's `llms.txt` has the calls.
+
+## Ground
+
+| You need | Use | Do not use | Web page | Guides |
+|---|---|---|---|---|
+| Ground, hills, and mountains | `Terrain`. Make one with **Create > Terrain** in the Hierarchy, or with `execute_command` and the command `create_terrain`. For relief, **Add Relief** in its inspector adds a `TerrainModifierVolume` (`Shape` `Global`) with a `TerrainNoiseEffect` (`Mode` `Generated`, `Preset` `Rolling`, `Smooth`, or `Rugged`). | A plane, or a mesh that your own code bends with noise | Not yet | [Noise presets](../terrain/noise-presets.mdx), [Height functions](../terrain/height-functions.mdx), [Large heightmaps](../terrain/large-heightmaps.mdx) |
+| A valley, a plateau, a crater, or a flat building site | A second `TerrainModifierVolume` (`Shape` `Circle`, `Rectangle`, `SplinePath`, or `SplineArea`) with `TerrainFlattenEffect`, `TerrainHeightOffsetEffect`, or `TerrainStampEffect`. | Ground vertices that you edit | Not yet | [The Terrain panel](../terrain/terrain-panel.mdx), [Terrain brush](../terrain/terrain-brush.mdx) |
+| Snow, rock, dirt, and grass ground by height and slope | `TerrainSurfaceRulesEffect` on a volume. For one place, use `TerrainPaintLayerEffect`. | One texture for the whole ground | Not yet | [Surface rules](../terrain/surface-rules.mdx), [Terrain detail](../terrain/terrain-detail.mdx) |
+| The height of the ground at a point | In C++, `TerrainECS::ResolveSurfaceHeightQuery`. In a script, `Ground.TryGetHeight`. From a tool, `sample_ground_height`. | A second copy of the noise in your code | Not yet | [Ground height from scripts](../scripting/ground-height-from-scripts.mdx), [Ground height](../terrain/ground-height.mdx) |
+| Grass | `TerrainGrass` on the terrain's entity. Pick `Meadow`, `Lawn`, `Steppe`, or `Stylized` in the inspector. | Blades or cards as entities | Not yet | [Terrain grass](../terrain/terrain-grass.mdx), [Terrain grass in a modifier volume](../terrain/terrain-grass-regions.mdx) |
+| Wind | `WindVolume` with `IsGlobal` on. Grass, trees, the sea, and lakes read it. A script reads it with `Wind.SampleNow`. | A sine wave in a shader of your own | Not yet | [Scene wind](../scripting/scene-wind.mdx) |
+
+## Roads, paths, and borders
+
+| You need | Use | Do not use | Web page | Guides |
+|---|---|---|---|---|
+| A road, a path, or a ski run | `SplineComponent` with `SplineExtrude` (`Profile` `Crown` for a road, `Bevel` for a path). It grades the terrain under it when `GroundAuthority` is `Auto`. | Boxes in a line, or a texture that you paint by hand | Not yet | [Spline Paving](../editor/spline-paving.mdx), [Spline recipes](../scripting/spline-recipes.mdx) |
+| A junction or a town square | `SplineNetworkMember` on each road (`Kind` `Road`) and on the square (`Kind` `Area`), and `SplinePaving` on the square or on one of the roads. | Road meshes that overlap | Not yet | [Spline Paving](../editor/spline-paving.mdx) |
+| A fence, a wall, or a barrier | `SplineFence` for posts and rails from your own meshes. `SplineWall` for a plain wall. `SplinePlacement` for one kind of piece in a row (`StraightPool`). | Pieces that you place one at a time | Not yet | [Spline walls](../editor/spline-walls.mdx), [Runtime spline layout](../scripting/runtime-spline-layout.mdx) |
+| A camera or a cart that follows a path | No component follows a path. In C++, read the curve of a `SplineComponent` with `Spline::EvaluateAtDistance` and write the `Transform` each frame. | A fixed step for each frame: multiply the speed by the frame time | In page code | [Timeline API manual](../editor/timeline-api-manual.mdx) |
+
+## Water
+
+| You need | Use | Do not use | Web page | Guides |
+|---|---|---|---|---|
+| Open sea, and boats on it | `OceanRenderer`, `OceanSurface`, and `OceanWaveSpectrum`. A boat has `PhysicsBody` and `OceanBuoyancy`. | A plane with a moving normal map | Not yet | [Ocean surface detail, rivers and spray](../rendering/ocean-surface-detail.mdx), [Floating bodies](../physics/floating-bodies.mdx) |
+| A lake or a pond | `SplineComponent` across the basin with `SplineExtrude` (`WidthMode` `FitToBanks`) and the material `Materials/Water/Lake.material`. | A blue plane | Not yet | [A lake in a basin](../rendering/water-lake-in-a-basin.mdx) |
+| A river or a stream | `OceanRenderer` and `OceanSurface` in the scene, and one `SplineComponent` with `OceanSplineInput` for the river. With `ConfineSurface` on, the water is only in the river. On the same entity, `TerrainModifierVolume` (`Shape` `SplinePath`) with `TerrainHeightOffsetEffect` cuts the bed. | Quads with a texture that scrolls | Not yet | [Ocean surface detail, rivers and spray](../rendering/ocean-surface-detail.mdx) |
+
+## Sky and weather
+
+| You need | Use | Do not use | Web page | Guides |
+|---|---|---|---|---|
+| Sky, sun, and time of day | `SkyEnvironment` (`TimeOfDayHours`, `Latitude`, `DayOfYear`) with one directional `Light` as its `SunLight`. | A sky sphere, or a sun that you turn by hand | Works | [Exposure](../rendering/exposure.mdx), [The night sky](../rendering/night-sky.mdx) |
+| Clouds | `VolumetricClouds` on the entity of a `PostProcessVolume`. Pick the kind of sky in the inspector. | Billboards, or a cloud texture on a sphere | Not yet | [Volumetric clouds](../rendering/volumetric-clouds.mdx) |
+| Haze, mist, and fog | `HeightFogEffect` on the entity of a `PostProcessVolume` for haze and mist. `VolumetricFogEffect` for light shafts. | A color that each material blends in by distance | Not yet | [Height fog](../rendering/height-fog.mdx) |
+| Snowfall, spray, smoke, and sparks | `ParticleEmitter3D` with a processor stack in `Stack`, and `ParticleRenderer` for the look. | An entity for each particle | Not yet | [Particles](../rendering/particles.mdx), [Particle processor stacks](../rendering/particle-processor-stack.mdx) |
+
+## Light and picture
+
+| You need | Use | Do not use | Web page | Guides |
+|---|---|---|---|---|
+| A brighter or a darker picture | `ExposureCompensation` of the `Camera`, in stops. With `ExposureControl` on `Auto`, the camera measures the light itself. | Lamps or a sun with false strengths | Works | [Exposure](../rendering/exposure.mdx) |
+| A lamp | `Light` with `Type` `Point` or `Spot`. | A bright material in place of a lamp | Works | [Shadow casting](../rendering/shadow-casting.mdx), [Material properties and emission](../rendering/material-properties-and-emission.mdx) |
+| The look of the picture: contact shade, glow, color, dark corners, and focus | `PostProcessVolume` with `IsGlobal` on, and on the same entity `AmbientOcclusionEffect`, `BloomEffect`, `ColorGradeEffect`, `VignetteEffect`, or `DepthOfFieldEffect`. `Look` sets the film response. | An image or a CSS filter over the picture | Not yet | [HDR post-processing](../rendering/hdr-post-processing.mdx), [Bloom, scattering and cinematic halation](../rendering/bloom.mdx), [GTAO](../rendering/gtao.mdx) |
+| Soft light that bounces between surfaces | `DDGIVolume` around the place. `ReflectionProbe` for polished objects in a room. | Extra lamps that fill the dark parts | Preview | None yet |
+| Reflections on wet or polished ground | `ScreenSpaceReflectionsEffect` on the entity of a `PostProcessVolume`. | A second scene upside down | Not yet | [Screen-space reflections](../rendering/screen-space-reflections.mdx) |
+
+## Objects and characters
+
+| You need | Use | Do not use | Web page | Guides |
+|---|---|---|---|---|
+| An object with a shape of its own | Copy the glTF or FBX file into the project's `Assets` folder and place it. Save a set that repeats as a prefab. | Vertices that you write in code | Works | [Prefabs](../assets/prefabs.mdx), [Model materials](../assets/model-materials.mdx) |
+| Thousands of trees, rocks, or crates | One model and one entity for each copy. The engine draws the copies together and makes simpler meshes for the far ones. | One merged mesh | Works | [Mesh LODs](../rendering/mesh-lod-usage-guide.mdx) |
+| Clips of a character | `Animator` with a clip, or with an animation graph that blends clips. | Bones that you turn in code | Works | [Animation graphs](../animation/animation-graphs.mdx), [Bone sockets](../animation/bone-sockets.mdx) |
+| Things that fall, collide, and push | `PhysicsBody` and `PhysicsCollider` with a shape: `BoxColliderShape`, `SphereColliderShape`, or `CapsuleColliderShape`. Read `Physics.RayCast`, `Physics.ContactBegin`, and `Physics.TriggerEnter`. | Collision tests of your own | Not yet | [How a body moves](../physics/body-motion.mdx), [Physics collision and trigger events](../physics/physics-events.mdx), [Physics from scripts](../scripting/physics-from-scripts.mdx) |
+| A player that walks | `CharacterController`, and `Physics.SetDesiredVelocity` from a script. | A capsule that you push through walls | Not yet | [Physics from scripts](../scripting/physics-from-scripts.mdx) |
+| Characters that find their way | `NavigationSurface` on the level and `NavigationAgent` on the character. Send it with `Navigation.SetDestination`. | Straight lines to the target | Not yet | [Navigation surface](../navigation/navigation-surface.mdx), [Navigation agent](../navigation/navigation-agent.mdx) |
+
+## Input, sound, and screens
+
+| You need | Use | Do not use | Web page | Guides |
+|---|---|---|---|---|
+| Keys, mouse, gamepad, and touch | `Input.GetActionState` for a named action. `Input.IsKeyDown` for one key. | Listeners that each move the player | In page code | [The input system](../input/input-system.mdx), [C# scripting with Play Mode, input and ECS](../scripting/play-mode-input-ecs.mdx) |
+| Sound in the world, and music | `AudioEmitter` on the thing that sounds and `AudioListener` on the camera. `Audio.Play3D` for one sound at a point. | A sound with the same strength at each distance | In page code | [Playing audio](../audio/audio-playback.mdx) |
+| Menus and the display over the game | `UIDocument` with a `.uxml` layout and a `.css` style. | Letters made of meshes | In page code | [UI API guide](../ui/ui-api-guide.mdx), [Game UI scaling](../ui/game-ui-scaling.mdx) |
+| A start screen that hides unfinished work | `SceneLoader.IsReadyToShow` for the models, the shaders, and the textures. `SplineRecipes.IsSceneSettled` for roads, walls, and fences. | A fixed delay | Not yet | [Scene loader](../scripting/scene-loader.mdx), [Scene ready to show](../scripting/scene-ready-to-show.mdx), [Spline recipes](../scripting/spline-recipes.mdx) |

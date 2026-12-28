@@ -9,12 +9,17 @@
    ToggleBase keeps the :checked pseudo state authoritative, so state rules
    use the pseudo form only. */
 
+/* The switch's width; Inspector rows add it to a value column's minimum (theme/inspector.css). */
+:root {
+	--toggle-width: 29px;
+}
+
 .toggle {
 	display: flex;
 	flex-direction: row;
 	align-items: center;
 	justify-content: flex-start;
-	width: 29px;
+	width: var(--toggle-width);
 	/* 17, not 16: the 13px knob leaves an even 4px of free space (2px above and
 	   below once the 1px border is counted), so the knob lands centred on the
 	   pixel grid. A 16px track leaves 3px, which cannot split evenly. */

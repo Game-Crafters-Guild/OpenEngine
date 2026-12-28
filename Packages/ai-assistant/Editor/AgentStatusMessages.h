@@ -20,10 +20,14 @@ inline constexpr const char* kReadyLimitedStatus = "Ready, limited";
 /// After a failed step: a check that failed, the panel's look that found the program or the key
 /// missing, or a refused turn (ConversationMessage::NotReady).
 inline constexpr const char* kNotReadyStatus = "Not ready";
-/// The panel's status line before a check has run, and its tooltip: when the check runs.
-inline constexpr const char* kConnectionNotCheckedStatus = "Connection not checked";
-inline constexpr const char* kConnectionNotCheckedTooltip =
-    "The connection is checked at the first prompt, or by Check again in Settings > AI Assistant.";
+/// The setup actions of the panel's notice and its provider menu: one name for one action.
+inline constexpr const char* kCheckSetupLabel = "Check setup";
+inline constexpr const char* kCheckSetupTooltip =
+    "Runs the setup checks now: the program, its login and the editor's tools, or the API key.";
+inline constexpr const char* kOpenSettingsLabel = "Open settings";
+inline constexpr const char* kOpenSettingsTooltip = "Opens Settings > AI Assistant, where the provider is set up.";
+/// The tooltip of the panel's status line before a check has run: when the check runs.
+inline constexpr const char* kNotCheckedTooltip = "Checked at the first prompt, or by Check setup in the provider menu.";
 
 /// What the panel's status line says after a turn's session could not be continued
 /// (AgentConversationController::SessionWasLost).

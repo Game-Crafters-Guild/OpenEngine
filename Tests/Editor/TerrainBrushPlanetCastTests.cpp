@@ -21,8 +21,8 @@
 // through RaycastPlanet, leaving the combined cast reachable only once the planet case is
 // ruled out.
 //
-// The tool reads the world through its SceneViewController, which no test builds, so this test
-// reads the order of the calls in the source, as PanelDefaultTabIconTests does for tab icons.
+// A cast on one test world proves one branch, not the order of the branches, so this test reads
+// the order of the calls in the source, as PanelDefaultTabIconTests does for tab icons.
 TEST(TerrainPickingRay, SphereBrushCursorCastsThroughTheBrushsOwnPlanetRaycast)
 {
     const std::filesystem::path brushSource = std::filesystem::path(GE_EDITOR_SOURCE_DIR) /

@@ -1,9 +1,10 @@
 #include "VCSIntegration/VCSStatusPoller.h"
 
-#include "Logger/Logger.h"
-#include "Platform/Thread.h"
+#include "ScopedActivePollStopFlag.h"
+#include "VCSIntegration/VCSStatusPollHost.h"
 
-#include <chrono>
+#include "Logger/Logger.h"
+
 #include <exception>
 #include <utility>
 
@@ -13,48 +14,57 @@ namespace
 {
 // Cooldown after a wake-driven poll. Wakes that arrive during it are absorbed
 // into one poll right after it instead of each running its own VCS status.
-// Leading edge: the first wake in a burst still polls immediately.
+// Leading edge: the first wake in a burst still polls at the next tick.
 constexpr std::chrono::milliseconds kWakeCooldown{500};
+
+thread_local const std::atomic<bool>* s_ActivePollStopFlag = nullptr;
 } // namespace
+
+ScopedActivePollStopFlag::ScopedActivePollStopFlag(const std::atomic<bool>& stopFlag) noexcept
+    : m_Previous(std::exchange(s_ActivePollStopFlag, &stopFlag))
+{
+}
+
+ScopedActivePollStopFlag::~ScopedActivePollStopFlag() noexcept
+{
+    s_ActivePollStopFlag = m_Previous;
+}
+
+const std::atomic<bool>* ScopedActivePollStopFlag::Current() noexcept
+{
+    return s_ActivePollStopFlag;
+}
 
 VCSStatusPoller::~VCSStatusPoller()
 {
     Stop();
 }
 
-void VCSStatusPoller::Start(std::string threadName, PollFunction poll)
+void VCSStatusPoller::Start(VCSStatusPollHost& host, std::string name, PollFunction poll)
 {
     Stop();
-    m_ThreadName = std::move(threadName);
+    m_Name = std::move(name);
     m_Poll = std::move(poll);
+    m_WakeRequested = false;
+    m_LastPollEnd = TimePoint{};
+    m_LastWakePollEnd = TimePoint{};
     m_Stopping = false;
-    m_Thread = std::thread(&VCSStatusPoller::Run, this);
+    m_Host = &host;
+    host.AddAndPoll(*this);
 }
 
 void VCSStatusPoller::Stop()
 {
-    {
-        // Set under the lock so the poll thread cannot miss the notify between
-        // testing its wait predicate and blocking.
-        std::lock_guard<std::mutex> lock(m_Mutex);
-        m_Stopping = true;
-    }
-    m_WakeCondition.notify_all();
-    if (m_Thread.joinable())
-        m_Thread.join();
+    m_Stopping = true;
+    m_WakeRequested = false;
+    if (VCSStatusPollHost* host = std::exchange(m_Host, nullptr))
+        host->Remove(*this);
 }
 
 void VCSStatusPoller::Wake()
 {
-    {
-        // Tested under the lock so a Stop racing this call cannot leave the
-        // request set for the next Start to act on.
-        std::lock_guard<std::mutex> lock(m_Mutex);
-        if (m_Stopping)
-            return;
+    if (!m_Stopping)
         m_WakeRequested = true;
-    }
-    m_WakeCondition.notify_one();
 }
 
 void VCSStatusPoller::SetIntervalSeconds(int seconds)
@@ -62,56 +72,40 @@ void VCSStatusPoller::SetIntervalSeconds(int seconds)
     m_IntervalSeconds = seconds > 0 ? seconds : kDefaultIntervalSeconds;
 }
 
-void VCSStatusPoller::Run()
+VCSStatusPoller::DuePoll VCSStatusPoller::TakeDuePoll(TimePoint now)
 {
-    Platform::SetCurrentThreadName(m_ThreadName.c_str());
+    // The exchange keeps a Wake that lands after it for the next poll.
+    if (now >= m_LastWakePollEnd.load() + kWakeCooldown && m_WakeRequested.exchange(false))
+        return DuePoll::Wake;
+    if (now >= m_LastPollEnd.load() + std::chrono::seconds(m_IntervalSeconds.load()))
+        return DuePoll::Interval;
+    return DuePoll::None;
+}
 
-    if (!m_Stopping)
-        PollOnce();
-    while (!m_Stopping)
-    {
-        const bool woken = WaitForNextPoll();
-        if (m_Stopping)
-            break;
-
-        PollOnce();
-        if (woken)
-            WaitForCooldown();
-    }
+void VCSStatusPoller::RunPoll(DuePoll due)
+{
+    PollOnce();
+    const TimePoint end = std::chrono::steady_clock::now();
+    m_LastPollEnd = end;
+    if (due == DuePoll::Wake)
+        m_LastWakePollEnd = end;
 }
 
 void VCSStatusPoller::PollOnce()
 {
+    const ScopedActivePollStopFlag activeStopFlag(m_Stopping);
     try
     {
         m_Poll();
     }
     catch (const std::exception& e)
     {
-        Logger::Log::Warning("{}: status poll failed: {}", m_ThreadName, e.what());
+        Logger::Log::Warning("{}: status poll failed: {}", m_Name, e.what());
     }
     catch (...)
     {
-        Logger::Log::Warning("{}: status poll failed with an unknown error", m_ThreadName);
+        Logger::Log::Warning("{}: status poll failed with an unknown error", m_Name);
     }
-}
-
-bool VCSStatusPoller::WaitForNextPoll()
-{
-    std::unique_lock<std::mutex> lock(m_Mutex);
-    m_WakeCondition.wait_for(lock, std::chrono::seconds(m_IntervalSeconds.load()),
-                             [this] { return m_Stopping.load() || m_WakeRequested; });
-    const bool woken = m_WakeRequested;
-    m_WakeRequested = false;
-    return woken;
-}
-
-void VCSStatusPoller::WaitForCooldown()
-{
-    // Leaves m_WakeRequested alone: a wake during the cooldown makes the next
-    // WaitForNextPoll return at once.
-    std::unique_lock<std::mutex> lock(m_Mutex);
-    m_WakeCondition.wait_for(lock, kWakeCooldown, [this] { return m_Stopping.load(); });
 }
 
 } // namespace GameEngine

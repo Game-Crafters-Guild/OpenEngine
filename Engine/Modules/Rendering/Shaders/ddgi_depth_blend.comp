@@ -39,7 +39,7 @@ layout(std140, set = 0, binding = 0) uniform DDGIBlendParams
 
 layout(std430, set = 0, binding = 1) readonly buffer DDGIRayBufferRO
 {
-    vec4 ge_ddgiRays[];  // xyz=radiance (unused here), w=hitT (<0 = miss)
+    vec4 ge_ddgiRays[];  // xyz=radiance (unused here), w=hitT (>=0 front/double-sided hit, -1 sky miss, <=-2 single-sided back-face hit)
 };
 
 // One GE_DDGI_DEPTH_TILE_FINE^2 vec4 block per probe, row-major within the
@@ -93,7 +93,7 @@ void main()
     float weightSum = 0.0;
     for (uint r = 0u; r < raysPerProbe; ++r)
     {
-        vec4 ray = GE_DDGIFiniteRay(ge_ddgiRays[rayBase + r]);
+        vec4 ray = GE_DDGIValidRay(ge_ddgiRays[rayBase + r]);
         vec3 rayDir = GE_DDGIRayDirection(r, raysPerProbe, basis);
         float w = pow(max(dot(texelDir, rayDir), 0.0), depthSharpness);
         // Match the shared-resolution blend's local bound for hits and misses.

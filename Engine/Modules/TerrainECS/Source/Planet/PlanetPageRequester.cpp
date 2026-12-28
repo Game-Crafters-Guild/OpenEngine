@@ -230,6 +230,7 @@ void PlanetPageRequester::Configure(const PlanetPageRequestTerrain& planet, Page
     const float64 level0Arc = 0.5 * std::numbers::pi / static_cast<float64>(std::max(planet.FaceSamples, 2u) - 1u);
     m_FirstPinned = FirstPinnedPageLevel(m_Levels, PageStreaming::kPageStoreMaxFaces,
                                          static_cast<float32>(level0Arc * planet.ReferenceRadius), planet.CacheSlots);
+    m_Built = false;
 }
 
 PlanetPageRequester::Camera PlanetPageRequester::PrepareCamera(const PageRequestCamera& view) const
@@ -290,8 +291,8 @@ bool PlanetPageRequester::NearestReach(const PageStreaming::PageAddress& address
     return nearest != std::numeric_limits<float64>::max();
 }
 
-void PlanetPageRequester::Build(std::span<const PageRequestCamera> cameras, const PageLevelView& view,
-                                std::vector<PageStreaming::PageWant>& out)
+void PlanetPageRequester::Walk(std::span<const PageRequestCamera> cameras, const PageLevelView& view,
+                               std::vector<PageStreaming::PageWant>& out)
 {
     out.clear();
     if (m_Levels.empty() || cameras.empty())
@@ -344,6 +345,7 @@ void PlanetPageRequester::Build(std::span<const PageRequestCamera> cameras, cons
             }
     }
 
+    m_PagesWalked += m_Shapes->Visited;
     if (m_Shapes->Pages.size() > kShapeCacheWorkingSets * m_Shapes->Visited)
     {
         const uint64 frame = m_Shapes->Frame;
@@ -351,19 +353,34 @@ void PlanetPageRequester::Build(std::span<const PageRequestCamera> cameras, cons
     }
 }
 
-PageSlotFit PlanetPageRequester::BuildWithinSlots(std::span<const PageRequestCamera> cameras,
-                                                  const PageLevelView& view, uint32 slots,
-                                                  std::vector<PageStreaming::PageWant>& out)
+bool PlanetPageRequester::Build(std::span<const PageRequestCamera> cameras, const PageLevelView& view,
+                                std::vector<PageStreaming::PageWant>& out)
 {
-    Build(cameras, view, out);
-    PageSlotFit fit{0u, static_cast<uint32>(out.size())};
+    PageSlotFit fit;
+    return BuildWithinSlots(cameras, view, kNoSlotLimit, out, fit);
+}
+
+bool PlanetPageRequester::BuildWithinSlots(std::span<const PageRequestCamera> cameras, const PageLevelView& view,
+                                           uint32 slots, std::vector<PageStreaming::PageWant>& out, PageSlotFit& fit)
+{
+    // A parked camera asks for the same set: the walks depend only on these and Configure, never on
+    // which pages are resident.
+    if (m_Built && view == m_BuiltView && slots == m_BuiltSlots &&
+        std::ranges::equal(cameras, m_BuiltCameras, SamePageCamera))
+        return false;
+    m_Built = true;
+    m_BuiltView = view;
+    m_BuiltSlots = slots;
+    m_BuiltCameras.assign(cameras.begin(), cameras.end());
+    Walk(cameras, view, out);
+    fit = PageSlotFit{0u, static_cast<uint32>(out.size())};
     PageLevelView coarser = view;
     for (; out.size() > slots && fit.Passes < m_Levels.size(); ++fit.Passes)
     {
         coarser.TargetPixels *= 2.0f;
-        Build(cameras, coarser, out);
+        Walk(cameras, coarser, out);
     }
-    return fit;
+    return true;
 }
 
 } // namespace GameEngine::TerrainECS

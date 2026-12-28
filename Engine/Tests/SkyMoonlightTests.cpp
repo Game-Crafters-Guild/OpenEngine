@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <string>
@@ -69,7 +70,7 @@ struct NightRig
         }
         state.primaryMoonBlend = Rendering::PrimaryMoonBlend(config, state.sunDirWS[1]);
         return Rendering::MixLinkedLightGroundColor(
-            Rendering::EvaluateBodyGroundColors(Rendering::ScatteringAtmosphere(), config, state, ColorLinear(1.0f, 1.0f, 1.0f)),
+            Rendering::EvaluateBodyGroundColors(Rendering::ScatteringAtmosphere(Rendering::SkyAerosol::CrispDay()), config, state, ColorLinear(1.0f, 1.0f, 1.0f)),
             moonScale);
     }
 };
@@ -93,7 +94,7 @@ TEST(SkyMoonlight, TheDefaultIsARealFullMoon)
 
     const float clearSun =
         Components::LightIntensityToUnitless(Components::kClearNoonSunIlluminanceLux, Components::LightUnit::Lux) *
-        Rendering::SkySourceIlluminanceScale(Rendering::ScatteringAtmosphere());
+        Rendering::SkySourceIlluminanceScale();
     EXPECT_NEAR(rig.Settings().moonIntensity, clearSun * config.moonLightIlluminanceScale,
                 clearSun * config.moonLightIlluminanceScale * 1e-4f);
 }
@@ -158,6 +159,7 @@ TEST(SkyMoonlight, ZeroIsADarkNightNotAnError)
     EXPECT_EQ(Components::SkySunIlluminance::DeliveredLux(rig.Light()), 0.0f);
     EXPECT_TRUE(std::isfinite(rig.Settings().primarySunIntensity));
     EXPECT_TRUE(std::isfinite(rig.Settings().moonIntensity));
+    Logger::Log::Flush();
     EXPECT_TRUE(logLines.empty()) << logLines.front();
 }
 
@@ -205,4 +207,48 @@ TEST(SkyMoonlight, AQuarterMoonGivesTheFractionOfFullThePhaseLawSays)
     EXPECT_NEAR(Components::SkySunDrive::MoonlightLux(quarterSky, 1.0f) /
                     Components::SkySunDrive::MoonlightLux(fullSky, 1.0f),
                 0.0910f, 0.0005f);
+}
+
+// Under clear-day-anchored lux, top-of-atmosphere night sky moonlight stays constant at CrispDay's
+// lift while heavier aerosol attenuates moonlight delivered to the ground at every elevation.
+TEST(SkyMoonlight, MoonlightGroundAttenuationFollowsAerosolWhileNightSkySourceStaysConstant)
+{
+    const std::array<Rendering::SkyAerosolPreset, 4> presets = {
+        Rendering::SkyAerosolPreset::Pristine,
+        Rendering::SkyAerosolPreset::CrispDay,
+        Rendering::SkyAerosolPreset::TypicalDay,
+        Rendering::SkyAerosolPreset::Hazy,
+    };
+
+    const float expectedMoonSource =
+        Components::LightIntensityToUnitless(Components::kDefaultMoonlightIlluminanceLux, Components::LightUnit::Lux) *
+        Rendering::SkySourceIlluminanceScale();
+
+    float prevZenithLux = 1e9f;
+    float prevSlantLux = 1e9f;
+    float prevDelivered = 1e9f;
+    for (const Rendering::SkyAerosolPreset preset : presets)
+    {
+        NightRig rig(100000.0f, Components::LightUnit::Lux, Components::kDefaultMoonlightIlluminanceLux);
+        Components::SkyEnvironment sky = rig.Rig.Sky();
+        sky.AerosolPreset = preset;
+        rig.Rig.SetSky(sky);
+        rig.RunAt(kMidnightHours);
+
+        const float moonSource = rig.Settings().moonIntensity;
+        const float zenithLux = Components::SkySunDrive::MoonlightLux(sky, 1.0f);
+        const float slantLux = Components::SkySunDrive::MoonlightLux(sky, 0.5f);
+        const float delivered = Components::SkySunIlluminance::DeliveredLux(rig.Light());
+        EXPECT_NEAR(moonSource, expectedMoonSource, expectedMoonSource * 1e-5f)
+            << Rendering::SkyAerosolPresetName(preset);
+        if (preset != Rendering::SkyAerosolPreset::Pristine)
+        {
+            EXPECT_LT(zenithLux, prevZenithLux) << Rendering::SkyAerosolPresetName(preset);
+            EXPECT_LT(slantLux, prevSlantLux) << Rendering::SkyAerosolPresetName(preset);
+            EXPECT_LT(delivered, prevDelivered) << Rendering::SkyAerosolPresetName(preset);
+        }
+        prevZenithLux = zenithLux;
+        prevSlantLux = slantLux;
+        prevDelivered = delivered;
+    }
 }

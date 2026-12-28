@@ -9,7 +9,9 @@
 #include "ECS/Component/ComponentFactory.h"
 #include "ECS/Component/ComponentFieldRegistry.h"
 #include "ECS/Component/ComponentLayoutReloadMigrator.h"
+#include "ECS/Component/ComponentMigration.h"
 #include "ECS/Component/ComponentRegistry.h"
+#include "ECS/Component/OwnedFieldTable.h"
 #include "ECS/ECS.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h"
@@ -21,7 +23,11 @@
 
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
+#include <span>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace GameEngine::ECS;
@@ -343,4 +349,306 @@ TEST(ComponentLayoutReloadMigratorTest, UnchangedLayoutUntouched)
     ASSERT_EQ(f.size(), 2u);
     EXPECT_FLOAT_EQ(f[0], 4.0f);
     EXPECT_FLOAT_EQ(f[1], 8.0f);
+}
+
+namespace
+{
+constexpr std::string_view kRefusedModule = "RefusedLayoutPack";
+constexpr std::string_view kOtherModule = "OtherLayoutPack";
+// The default of every field that RegisterFloats registers: no test places it.
+constexpr float kFieldDefault = -1.0f;
+
+// Registers the component `name` with the 32-bit float fields `fields`, as the registrars of load `generation` of
+// `moduleId` do: a load that is newer than the component's owner takes the component over with the new layout.
+ComponentTypeId RegisterFloats(std::string_view moduleId, std::uint64_t generation, const std::string& name,
+                               std::initializer_list<std::string_view> fields)
+{
+    const StampScope stamp(moduleId, generation);
+    const std::size_t size = fields.size() * sizeof(float);
+    const ComponentRegistry::ComponentInfo* existing = ComponentRegistry::GetComponentInfo(name);
+    const ComponentTypeId id = ComponentRegistry::RegisterBlobComponent(name, existing ? existing->Size : size);
+    const std::vector<float> defaults(fields.size(), kFieldDefault);
+    ComponentRegistry::UpdateComponentLayout(id, {reinterpret_cast<const std::uint8_t*>(defaults.data()), size});
+
+    std::vector<FieldInfo> table;
+    for (const std::string_view field : fields)
+        table.push_back(FloatField(field, static_cast<std::uint32_t>(table.size() * sizeof(float))));
+    ComponentFieldRegistry::RegisterOwned(id, table, name);
+    ComponentFactory::RegisterDefaultBytes(id, defaults.data(), size, /*addable=*/false);
+    return id;
+}
+
+// Drops what load `generation` of `moduleId` registered, as the engine does when it refuses the load.
+void PurgeLoad(std::string_view moduleId, std::uint64_t generation)
+{
+    ComponentRegistry::PurgeModuleComponents(moduleId, generation);
+    ComponentFieldRegistry::PurgeModuleFieldTables(moduleId, generation);
+}
+
+// A load of `kRefusedModule` that is refused after its registrars gave `name` the fields `fields`. The editor's
+// before-load hook runs, and its after-load hook does not.
+void RefuseLoad(ComponentLayoutReloadMigrator& migrator, std::uint64_t generation, const std::string& name,
+                std::initializer_list<std::string_view> fields)
+{
+    migrator.SnapshotLayouts();
+    RegisterFloats(kRefusedModule, generation, name, fields);
+    PurgeLoad(kRefusedModule, generation);
+    ASSERT_EQ(ComponentRegistry::GetComponentInfo(name), nullptr);
+}
+
+// Gives `entity` the component `id` with `values` in its fields, in the order of its field table.
+void SetFloats(World& world, EntityHandle entity, ComponentTypeId id, std::initializer_list<float> values)
+{
+    EXPECT_TRUE(world.SetComponentBytesImmediate(entity, id, values.begin(), values.size() * sizeof(float)));
+}
+
+// A new entity with the component `id` that holds `values`.
+EntityHandle PlaceFloats(World& world, ComponentTypeId id, std::initializer_list<float> values)
+{
+    const EntityHandle entity = world.CreateEntity();
+    SetFloats(world, entity, id, values);
+    return entity;
+}
+
+// The field `name` of the component `id` of `entity`, read through the registered field table.
+float FieldOf(const World& world, EntityHandle entity, ComponentTypeId id, std::string_view name)
+{
+    const FieldInfo* field = ComponentFieldRegistry::FindField(id, name);
+    EXPECT_NE(field, nullptr) << name;
+    if (!field)
+        return 0.0f;
+    const std::vector<float> values = Floats(world, entity, id, field->Offset / sizeof(float) + 1);
+    EXPECT_FALSE(values.empty()) << name << " is outside the component";
+    return values.empty() ? 0.0f : values.back();
+}
+} // namespace
+
+// The load after a refused one migrates placed components from the layout they had before the refused load.
+TEST(ComponentLayoutReloadMigratorTest, ALoadAfterARefusedLoadCarriesThePlacedValues)
+{
+    World world(nullptr);
+    const std::string name = "MigratorTest::RefusedOnce";
+    const ComponentTypeId id = RegisterFloats(kRefusedModule, 1, name, {"A", "B"});
+    const EntityHandle first = PlaceFloats(world, id, {1.0f, 2.0f});
+    const EntityHandle second = PlaceFloats(world, id, {3.0f, 4.0f});
+    ComponentLayoutReloadMigrator migrator;
+
+    RefuseLoad(migrator, 2, name, {"B", "X", "A"});
+    migrator.SnapshotLayouts();
+    ASSERT_EQ(RegisterFloats(kRefusedModule, 3, name, {"C", "B", "A"}), id);
+
+    EXPECT_EQ(migrator.MigrateChangedLayouts(world), std::vector<ComponentTypeId>{id});
+    EXPECT_FLOAT_EQ(FieldOf(world, first, id, "A"), 1.0f);
+    EXPECT_FLOAT_EQ(FieldOf(world, first, id, "B"), 2.0f);
+    EXPECT_FLOAT_EQ(FieldOf(world, first, id, "C"), kFieldDefault);
+    EXPECT_FLOAT_EQ(FieldOf(world, second, id, "A"), 3.0f);
+    EXPECT_FLOAT_EQ(FieldOf(world, second, id, "B"), 4.0f);
+}
+
+// Two refused loads give the component two other layouts. The good load migrates from the layout before both.
+TEST(ComponentLayoutReloadMigratorTest, ALoadAfterTwoRefusedLoadsMigratesFromTheLayoutBeforeBoth)
+{
+    World world(nullptr);
+    const std::string name = "MigratorTest::RefusedTwice";
+    const ComponentTypeId id = RegisterFloats(kRefusedModule, 1, name, {"A", "B"});
+    const EntityHandle entity = PlaceFloats(world, id, {1.0f, 2.0f});
+    ComponentLayoutReloadMigrator migrator;
+
+    RefuseLoad(migrator, 2, name, {"B", "X", "A"});
+    RefuseLoad(migrator, 3, name, {"X", "Y", "B", "A"});
+    migrator.SnapshotLayouts();
+    ASSERT_EQ(RegisterFloats(kRefusedModule, 4, name, {"B", "A"}), id);
+
+    EXPECT_EQ(migrator.MigrateChangedLayouts(world), std::vector<ComponentTypeId>{id});
+    EXPECT_FLOAT_EQ(FieldOf(world, entity, id, "A"), 1.0f);
+    EXPECT_FLOAT_EQ(FieldOf(world, entity, id, "B"), 2.0f);
+}
+
+// A load that gives the component back the layout it had before the refused load migrates nothing. The bracket is
+// then closed: the next changed load migrates from that layout.
+TEST(ComponentLayoutReloadMigratorTest, ALoadOfTheSameLayoutAfterARefusedLoadMigratesNothing)
+{
+    World world(nullptr);
+    const std::string name = "MigratorTest::RefusedSame";
+    const ComponentTypeId id = RegisterFloats(kRefusedModule, 1, name, {"A", "B"});
+    const EntityHandle entity = PlaceFloats(world, id, {1.0f, 2.0f});
+    ComponentLayoutReloadMigrator migrator;
+
+    RefuseLoad(migrator, 2, name, {"B", "X", "A"});
+    migrator.SnapshotLayouts();
+    ASSERT_EQ(RegisterFloats(kRefusedModule, 3, name, {"A", "B"}), id);
+    EXPECT_TRUE(migrator.MigrateChangedLayouts(world).empty());
+    EXPECT_FLOAT_EQ(FieldOf(world, entity, id, "A"), 1.0f);
+    EXPECT_FLOAT_EQ(FieldOf(world, entity, id, "B"), 2.0f);
+
+    migrator.SnapshotLayouts();
+    RegisterFloats(kRefusedModule, 4, name, {"B", "A"});
+    EXPECT_EQ(migrator.MigrateChangedLayouts(world), std::vector<ComponentTypeId>{id});
+    EXPECT_FLOAT_EQ(FieldOf(world, entity, id, "A"), 1.0f);
+    EXPECT_FLOAT_EQ(FieldOf(world, entity, id, "B"), 2.0f);
+}
+
+// While one module is refused, the loads of another module migrate only that module's components: default bytes of
+// the refused build that are still in ComponentFactory are no layout to migrate to.
+TEST(ComponentLayoutReloadMigratorTest, TheLoadsOfAnotherModuleLeaveTheComponentsOfARefusedModuleAlone)
+{
+    World world(nullptr);
+    const std::string name = "MigratorTest::RefusedNeighbor";
+    const std::string otherName = "MigratorTest::LoadedNeighbor";
+    const ComponentTypeId id = RegisterFloats(kRefusedModule, 1, name, {"A", "B"});
+    const ComponentTypeId other = RegisterFloats(kOtherModule, 1, otherName, {"P", "Q"});
+    const EntityHandle entity = PlaceFloats(world, id, {1.0f, 2.0f});
+    SetFloats(world, entity, other, {5.0f, 6.0f});
+    ComponentLayoutReloadMigrator migrator;
+
+    RefuseLoad(migrator, 2, name, {"B", "X", "A"});
+    // A cached load of the other module runs only the after-load hook.
+    EXPECT_TRUE(migrator.MigrateChangedLayouts(world).empty());
+    migrator.SnapshotLayouts();
+    RegisterFloats(kOtherModule, 2, otherName, {"Q", "P"});
+    EXPECT_EQ(migrator.MigrateChangedLayouts(world), std::vector<ComponentTypeId>{other});
+
+    migrator.SnapshotLayouts();
+    ASSERT_EQ(RegisterFloats(kRefusedModule, 3, name, {"C", "B", "A"}), id);
+    EXPECT_EQ(migrator.MigrateChangedLayouts(world), std::vector<ComponentTypeId>{id});
+    EXPECT_FLOAT_EQ(FieldOf(world, entity, id, "A"), 1.0f);
+    EXPECT_FLOAT_EQ(FieldOf(world, entity, id, "B"), 2.0f);
+    EXPECT_FLOAT_EQ(FieldOf(world, entity, other, "P"), 5.0f);
+    EXPECT_FLOAT_EQ(FieldOf(world, entity, other, "Q"), 6.0f);
+}
+
+// The first good build after a refused one no longer has the component, and a later build has it again: its placed
+// values wait for that build.
+TEST(ComponentLayoutReloadMigratorTest, AComponentThatComesBackInALaterLoadCarriesThePlacedValues)
+{
+    World world(nullptr);
+    const std::string name = "MigratorTest::RefusedAndGone";
+    const std::string keptName = "MigratorTest::KeptByEachBuild";
+    const ComponentTypeId id = RegisterFloats(kRefusedModule, 1, name, {"A", "B"});
+    RegisterFloats(kRefusedModule, 1, keptName, {"K"});
+    const EntityHandle entity = PlaceFloats(world, id, {1.0f, 2.0f});
+    ComponentLayoutReloadMigrator migrator;
+
+    RefuseLoad(migrator, 2, name, {"B", "X", "A"});
+    migrator.SnapshotLayouts();
+    RegisterFloats(kRefusedModule, 3, keptName, {"K"});
+    EXPECT_TRUE(migrator.MigrateChangedLayouts(world).empty());
+
+    migrator.SnapshotLayouts();
+    ASSERT_EQ(RegisterFloats(kRefusedModule, 4, name, {"C", "B", "A"}), id);
+    EXPECT_EQ(migrator.MigrateChangedLayouts(world), std::vector<ComponentTypeId>{id});
+    EXPECT_FLOAT_EQ(FieldOf(world, entity, id, "A"), 1.0f);
+    EXPECT_FLOAT_EQ(FieldOf(world, entity, id, "B"), 2.0f);
+}
+
+namespace
+{
+// A script reload that gives the C# component `name` the float fields `fields`. The C# registration migrates the
+// placed components itself.
+void ReloadManagedFloats(World& world, std::uint64_t generation, const std::string& name,
+                         std::initializer_list<std::string_view> fields)
+{
+    const ComponentTypeId id = ComponentRegistry::GetComponentTypeId(name);
+    std::vector<std::string> oldNames;
+    const std::span<const FieldInfo> registered = ComponentFieldRegistry::Get(id);
+    std::vector<FieldInfo> oldFields(registered.begin(), registered.end());
+    oldNames.reserve(oldFields.size());
+    for (FieldInfo& field : oldFields)
+        field.Name = oldNames.emplace_back(field.Name);
+    const std::size_t oldSize = ComponentRegistry::GetHandler(id)->GetComponentSize();
+
+    RegisterFloats(kManagedModuleId, generation, name, fields);
+    const std::span<const FieldInfo> current = ComponentFieldRegistry::Get(id);
+    std::vector<std::uint8_t> defaults;
+    ASSERT_TRUE(ComponentFactory::GetDefaultBytes(id, defaults));
+    World::MigrateComponentLayoutAcrossWorlds(
+        world, ComponentLayoutChange{id, std::move(oldFields), oldSize,
+                                     std::vector<FieldInfo>(current.begin(), current.end()), defaults.size(), defaults});
+}
+} // namespace
+
+// A script reload between a refused load and the good one: the C# component migrates once, by its own registration,
+// and the native component migrates at the good load.
+TEST(ComponentLayoutReloadMigratorTest, AScriptReloadBesideARefusedLoadMigratesItsComponentOnce)
+{
+    World world(nullptr);
+    const std::string name = "MigratorTest::RefusedBesideManaged";
+    const std::string managedName = "MigratorTest::Managed";
+    const ComponentTypeId id = RegisterFloats(kRefusedModule, 1, name, {"A", "B"});
+    const ComponentTypeId managed = RegisterFloats(kManagedModuleId, 1, managedName, {"P", "Q"});
+    const EntityHandle entity = PlaceFloats(world, id, {1.0f, 2.0f});
+    SetFloats(world, entity, managed, {5.0f, 6.0f});
+    ComponentLayoutReloadMigrator migrator;
+
+    RefuseLoad(migrator, 2, name, {"B", "X", "A"});
+    ReloadManagedFloats(world, 2, managedName, {"Q", "R", "P"});
+    migrator.SnapshotLayouts();
+    ASSERT_EQ(RegisterFloats(kRefusedModule, 3, name, {"C", "B", "A"}), id);
+    EXPECT_EQ(migrator.MigrateChangedLayouts(world), std::vector<ComponentTypeId>{id});
+    EXPECT_FLOAT_EQ(FieldOf(world, entity, id, "A"), 1.0f);
+    EXPECT_FLOAT_EQ(FieldOf(world, entity, id, "B"), 2.0f);
+    EXPECT_FLOAT_EQ(FieldOf(world, entity, managed, "P"), 5.0f);
+    EXPECT_FLOAT_EQ(FieldOf(world, entity, managed, "Q"), 6.0f);
+}
+
+// An after-load hook that runs again with no before-load hook. A layout that the last load did not change is no longer
+// in the snapshot, so a C# component that a script reload changed since does not migrate again.
+TEST(ComponentLayoutReloadMigratorTest, ARepeatedAfterHookDoesNotMigrateAReloadedScriptComponentAgain)
+{
+    World world(nullptr);
+    const std::string managedName = "MigratorTest::ManagedAfterLoad";
+    const ComponentTypeId managed = RegisterFloats(kManagedModuleId, 1, managedName, {"P", "Q"});
+    const EntityHandle entity = PlaceFloats(world, managed, {5.0f, 6.0f});
+    ComponentLayoutReloadMigrator migrator;
+    migrator.SnapshotLayouts();
+    ASSERT_TRUE(migrator.MigrateChangedLayouts(world).empty());
+
+    ReloadManagedFloats(world, 2, managedName, {"Q", "P"});
+    EXPECT_TRUE(migrator.MigrateChangedLayouts(world).empty());
+    EXPECT_FLOAT_EQ(FieldOf(world, entity, managed, "P"), 5.0f);
+    EXPECT_FLOAT_EQ(FieldOf(world, entity, managed, "Q"), 6.0f);
+}
+
+// The text of an enumerator and the table of a struct go with the module that registered them. The copy of a field
+// table keeps its own, also after it moves.
+TEST(ComponentLayoutReloadMigratorTest, AnOwnedFieldTableOutlivesTheModuleThatRegisteredIt)
+{
+    const std::string structName = "MigratorTest::OwnedSlot";
+    const ComponentTypeId slot = ComponentRegistry::RegisterBlobComponent(structName, 8);
+    // The size of an element is the size of the default bytes of its struct.
+    const std::vector<std::uint8_t> slotDefaults(8);
+    ComponentFactory::RegisterDefaultBytes(slot, slotDefaults.data(), slotDefaults.size(), false);
+    ComponentFieldRegistry::RegisterOwned(slot, std::vector<FieldInfo>{FloatField("Ammo", 0), FloatField("Kind", 4)},
+                                          structName);
+    // Storage that the test overwrites below, as an unload does with the constants of a module.
+    std::string calm = "Calm";
+    std::vector<EnumNameValue> moods{{calm, 3}};
+    FieldInfo mood{"Mood", 0, 4u, FieldTypeId::Int32};
+    mood.EnumNames = moods;
+    FieldInfo slots{"Slots", 4, 16u, FieldTypeId::Unknown};
+    slots.ElementStruct = slot;
+    const std::string name = "MigratorTest::OwnedHolder";
+    const ComponentTypeId id = ComponentRegistry::RegisterBlobComponent(name, 20);
+    ComponentFieldRegistry::RegisterOwned(id, std::vector<FieldInfo>{mood, slots}, name);
+
+    std::vector<OwnedFieldTable> tables;
+    tables.emplace_back(id);
+    calm = "????";
+    moods.front() = {"", 0};
+    ComponentFieldRegistry::UnregisterForTests(id);
+    ComponentFieldRegistry::UnregisterForTests(slot);
+    const OwnedFieldTable table = std::move(tables.front());
+    tables.clear();
+
+    ASSERT_EQ(table.Fields.size(), 2u);
+    EXPECT_EQ(table.Fields[0].Name, "Mood");
+    ASSERT_EQ(table.Fields[0].EnumNames.size(), 1u);
+    EXPECT_EQ(table.Fields[0].EnumNames[0].Name, "Calm");
+    EXPECT_EQ(table.Fields[0].EnumNames[0].Value, 3);
+    ASSERT_EQ(table.Structs.size(), 1u);
+    EXPECT_EQ(table.Structs[0].Struct, slot);
+    EXPECT_EQ(table.Structs[0].Stride, 8u);
+    ASSERT_EQ(table.Structs[0].Fields.size(), 2u);
+    EXPECT_EQ(table.Structs[0].Fields[0].Name, "Ammo");
+    EXPECT_EQ(table.Structs[0].Fields[1].Name, "Kind");
 }

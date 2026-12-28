@@ -1,6 +1,6 @@
 #pragma once
 
-// Test-only seam onto the kept world pass names and the per-view frame graph values of RenderServices. Friended by RenderServices.
+// Test-only seam onto the kept world pass names, the per-view frame graph values and the staged sorted transparent records of RenderServices. Friended by RenderServices.
 
 #include "Engine/Rendering/RenderServices.h"
 #include "KeptViewNamesTestAccess.h"
@@ -43,6 +43,19 @@ struct RenderServicesTestAccess
                                   Rendering::ViewId viewId)
     {
         return renderServices.FindViewFrameRGFor(frame, viewId) != nullptr;
+    }
+    // The GPUScene instance of each record that the last sorted transparent build of `viewId` staged,
+    // in the order of the staged records.
+    static std::vector<uint32_t> SortedTransparentInstancesOf(const RenderServices& renderServices,
+                                                              Rendering::ViewId viewId)
+    {
+        std::vector<uint32_t> instances;
+        if (const RenderServices::SortedTransparentView* view = renderServices.m_SortedTransparentByView.Find(viewId))
+        {
+            for (const SortedTransparentRecord& record : view->Records)
+                instances.push_back(record.InstanceIndex);
+        }
+        return instances;
     }
 };
 } // namespace GameEngine::Engine::Renderer

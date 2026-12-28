@@ -12,6 +12,7 @@
 #include "PathfindingECS/Systems/NavigationMovementSystem.h"
 #include "PathfindingECS/Systems/NavigationPathfindingSystem.h"
 #include "PathfindingECS/Systems/NavigationWorldHooks.h"
+#include "Systems/Navigation/NavigationAgentReservations.h"
 
 #include <cmath>
 #include <gtest/gtest.h>
@@ -25,8 +26,6 @@ using namespace GameEngine::PathfindingECS;
 namespace
 {
 constexpr float32 kDt = 1.0f / 60.0f;
-constexpr uint32 kRequesterId = 101;
-constexpr uint32 kPeerId = 202;
 constexpr uint32 kWidth = 16;
 constexpr uint32 kDepth = 12;
 enum class PeerKind
@@ -73,11 +72,10 @@ class InitialOccupancy : public ::testing::Test
         NavigationService::Shutdown();
     }
 
-    ECS::Entity Actor(uint32 id, float32 x, float32 z, bool request, float32 goalX = 12.5f,
-                      float32 goalZ = 5.5f, float32 radius = 0.25f)
+    ECS::Entity Actor(float32 x, float32 z, bool request, float32 goalX = 12.5f, float32 goalZ = 5.5f,
+                      float32 radius = 0.25f)
     {
         Components::NavigationAgent agent{};
-        agent.AgentId = id; // Explicit unique IDs isolate this native issue.
         agent.ReplanInterval = 0.0f;
         agent.SmoothPaths = false; // Observe A* cells, not string-pull policy.
         agent.Radius = radius;
@@ -100,7 +98,7 @@ class InitialOccupancy : public ::testing::Test
 
     ECS::Entity Peer(PeerKind kind)
     {
-        auto peer = Actor(kPeerId, 7.5f, 5.5f, kind == PeerKind::Requesting, 7.5f, 9.5f);
+        auto peer = Actor(7.5f, 5.5f, kind == PeerKind::Requesting, 7.5f, 9.5f);
         if (kind == PeerKind::Direct)
         {
             auto* state = peer.GetForWrite<Components::NavigationAgentState>();
@@ -111,14 +109,20 @@ class InitialOccupancy : public ::testing::Test
         return peer;
     }
 
+    // The id that navigation gives the actor: its cells' stamps name it by this id.
+    static uint32 IdOf(const ECS::Entity& actor)
+    {
+        return NavigationAgentId(actor.GetHandle());
+    }
+
     std::vector<uint32> QueryOrder()
     {
         std::vector<uint32> ids;
         world
             ->Query<ECS::Read<Components::NavigationAgent>, ECS::Write<Components::NavigationAgentState>,
                     ECS::Read<Components::WorldTransform>>()
-            .Each([&](ECS::EntityHandle, const Components::NavigationAgent& agent, Components::NavigationAgentState&,
-                      const Components::WorldTransform&) { ids.push_back(agent.AgentId); });
+            .Each([&](ECS::EntityHandle entity, const Components::NavigationAgent&, Components::NavigationAgentState&,
+                      const Components::WorldTransform&) { ids.push_back(NavigationAgentId(entity)); });
         return ids;
     }
 
@@ -170,7 +174,7 @@ class InitialOccupancy : public ::testing::Test
         const auto* agent = actor.Get<Components::NavigationAgent>();
         const auto* xf = actor.Get<Components::WorldTransform>();
         auto* state = actor.GetForWrite<Components::NavigationAgentState>();
-        StampNavigationAgentOccupancy(*agent, *state, xf->GetPosition(), 0.0f);
+        StampNavigationAgentOccupancy(actor.GetHandle(), *agent, *state, xf->GetPosition(), 0.0f);
     }
 
     std::unique_ptr<ECS::World> world;
@@ -187,22 +191,20 @@ class PeerPermutation : public InitialOccupancy, public ::testing::WithParamInte
 TEST_P(PeerPermutation, FirstSolveSeesPeerBodyAndUsesCheapDetour)
 {
     const auto [kind, peerFirst] = GetParam();
-    auto requester = [&] {
-        if (peerFirst)
-            Peer(kind);
-        auto actor = Actor(kRequesterId, 2.5f, 5.5f, true);
-        if (!peerFirst)
-            Peer(kind);
-        return actor;
-    }();
-    const std::vector<uint32> expected =
-        peerFirst ? std::vector<uint32>{kPeerId, kRequesterId} : std::vector<uint32>{kRequesterId, kPeerId};
+    ECS::Entity peer{world.get(), ECS::EntityHandle{}};
+    if (peerFirst)
+        peer = Peer(kind);
+    auto requester = Actor(2.5f, 5.5f, true);
+    if (!peerFirst)
+        peer = Peer(kind);
+    const std::vector<uint32> expected = peerFirst ? std::vector<uint32>{IdOf(peer), IdOf(requester)}
+                                                   : std::vector<uint32>{IdOf(requester), IdOf(peer)};
     ASSERT_EQ(QueryOrder(), expected) << "Fixture must actually permute the native query";
     ASSERT_EQ(map->GetReservedAgentCount(), 0u);
     pathfinding.Update(*world, kDt);
     // Deliberately before NMS: a later body stamp cannot repair the first solve.
-    ExpectBody(2, 5, kRequesterId);
-    ExpectBody(7, 5, kPeerId);
+    ExpectBody(2, 5, IdOf(requester));
+    ExpectBody(7, 5, IdOf(peer));
     EXPECT_FALSE(Crosses(requester, 7, 5));
 }
 
@@ -212,19 +214,19 @@ INSTANTIATE_TEST_SUITE_P(QueryOrders, PeerPermutation,
 
 TEST_F(InitialOccupancy, RealPrestampedPeerMakesTheOpenDetourCheaper)
 {
-    auto requester = Actor(kRequesterId, 2.5f, 5.5f, true);
+    auto requester = Actor(2.5f, 5.5f, true);
     auto peer = Peer(PeerKind::Idle);
     PreStamp(peer);
     pathfinding.Update(*world, kDt);
-    ExpectBody(7, 5, kPeerId);
+    ExpectBody(7, 5, IdOf(peer));
     EXPECT_FALSE(Crosses(requester, 7, 5));
 }
 
 TEST_F(InitialOccupancy, EmptyRouteUsesTheStraightCells)
 {
-    auto requester = Actor(kRequesterId, 2.5f, 5.5f, true);
+    auto requester = Actor(2.5f, 5.5f, true);
     pathfinding.Update(*world, kDt);
-    ExpectBody(2, 5, kRequesterId);
+    ExpectBody(2, 5, IdOf(requester));
     EXPECT_TRUE(Crosses(requester, 7, 5));
 }
 
@@ -233,9 +235,9 @@ TEST_F(InitialOccupancy, NearbyStaticObstacleStillConstrainsTheRequester)
     // Direct next cell blocked; room on both sides. Body must be present but
     // excluded from its owner's request. Occupancy must not relax base blocks.
     map->SetCellBlocked(3, 5, true);
-    auto requester = Actor(kRequesterId, 2.5f, 5.5f, true);
+    auto requester = Actor(2.5f, 5.5f, true);
     pathfinding.Update(*world, kDt);
-    ExpectBody(2, 5, kRequesterId);
+    ExpectBody(2, 5, IdOf(requester));
     EXPECT_FALSE(Crosses(requester, 3, 5));
     for (const auto& point : Points(requester))
     {
@@ -248,24 +250,24 @@ TEST_F(InitialOccupancy, NearbyStaticObstacleStillConstrainsTheRequester)
 
 TEST_F(InitialOccupancy, RequesterRetainsTheExistingLargeBodyFootprint)
 {
-    auto requester = Actor(kRequesterId, 2.5f, 5.5f, true, 12.5f, 5.5f, 0.75f);
+    auto requester = Actor(2.5f, 5.5f, true, 12.5f, 5.5f, 0.75f);
     pathfinding.Update(*world, kDt);
     for (uint32 z = 4; z <= 6; ++z)
         for (uint32 x = 1; x <= 3; ++x)
-            ExpectBody(x, z, kRequesterId);
+            ExpectBody(x, z, IdOf(requester));
     EXPECT_TRUE(Crosses(requester, 7, 5));
 }
 
 TEST_F(InitialOccupancy, StaleTrueFlagDoesNotReplaceAMissingIdleBody)
 {
-    auto requester = Actor(kRequesterId, 2.5f, 5.5f, true);
+    auto requester = Actor(2.5f, 5.5f, true);
     auto peer = Peer(PeerKind::Idle);
     PreStamp(peer);
     map->ClearExpiredReservations(2.0f);
     ASSERT_TRUE(peer.Get<Components::NavigationAgentState>()->CellReservationOwner != 0u);
     ASSERT_EQ(map->GetCellReservation(7, 5).AgentId, 0u);
     pathfinding.Update(*world, 2.0f);
-    ExpectBody(7, 5, kPeerId, 2.0f);
+    ExpectBody(7, 5, IdOf(peer), 2.0f);
     EXPECT_FALSE(Crosses(requester, 7, 5));
 }
 
@@ -274,12 +276,12 @@ TEST_F(InitialOccupancy, NativeMovementProducesIdleBodyAfterTheRequestBoundary)
     auto peer = Peer(PeerKind::Idle);
     ASSERT_FALSE(peer.Get<Components::NavigationAgentState>()->CellReservationOwner != 0u);
     movement.Update(*world, kDt);
-    ExpectBody(7, 5, kPeerId);
+    ExpectBody(7, 5, IdOf(peer));
 }
 
 TEST_F(InitialOccupancy, NativeMovingCorridorSurvivesAnotherActorsFirstRequest)
 {
-    auto peer = Actor(kPeerId, 2.5f, 2.5f, true, 12.5f, 2.5f);
+    auto peer = Actor(2.5f, 2.5f, true, 12.5f, 2.5f);
     pathfinding.Update(*world, kDt);
     movement.Update(*world, kDt);
     ASSERT_GT(Testing::SimulatedPosition(peer).X, 2.5f);
@@ -295,36 +297,26 @@ TEST_F(InitialOccupancy, NativeMovingCorridorSurvivesAnotherActorsFirstRequest)
         for (uint32 x = 0; x < kWidth; ++x)
         {
             const auto reservation = map->GetCellReservation(x, z);
-            if (reservation.AgentId == kPeerId && reservation.Occupancy == 0 && reservation.IsActive(2.0f * kDt))
+            if (reservation.AgentId == IdOf(peer) && reservation.Occupancy == 0 &&
+                reservation.IsActive(2.0f * kDt))
                 corridor.push_back({x, z, reservation});
         }
     ASSERT_GE(corridor.size(), 2u) << "Must observe real NMS lookahead, not a hand-written fake";
-    auto requester = Actor(kRequesterId, 2.5f, 8.5f, true, 12.5f, 8.5f);
+    auto requester = Actor(2.5f, 8.5f, true, 12.5f, 8.5f);
     pathfinding.Update(*world, kDt);
     EXPECT_TRUE(Crosses(requester, 7, 8));
     for (const auto& cell : corridor)
     {
         const auto after = map->GetCellReservation(cell.x, cell.z);
-        EXPECT_EQ(after.AgentId, kPeerId);
+        EXPECT_EQ(after.AgentId, IdOf(peer));
         EXPECT_EQ(after.Occupancy, cell.value.Occupancy);
         EXPECT_FLOAT_EQ(after.ExpirationTime, cell.value.ExpirationTime);
     }
 }
-TEST_F(InitialOccupancy, StaticZeroIdDoesNotBecomeAReservedBody)
-{
-    auto requester = Actor(kRequesterId, 2.5f, 5.5f, true);
-    auto peer = Actor(0, 7.5f, 5.5f, false);
-    peer.GetForWrite<Components::NavigationAgent>()->Speed = 0.0f;
-    pathfinding.Update(*world, kDt);
-    EXPECT_FALSE(peer.Get<Components::NavigationAgentState>()->CellReservationOwner != 0u);
-    EXPECT_EQ(map->GetCellReservation(7, 5).AgentId, 0u);
-    EXPECT_EQ(map->GetCellReservation(7, 5).Occupancy, 0u);
-    EXPECT_TRUE(Crosses(requester, 7, 5));
-}
 
 TEST_F(InitialOccupancy, InvalidRequesterMapDoesNotPrepareUnrelatedBodies)
 {
-    auto requester = Actor(kRequesterId, 2.5f, 5.5f, true);
+    auto requester = Actor(2.5f, 5.5f, true);
     auto peer = Peer(PeerKind::Idle);
     requester.GetForWrite<Components::NavigationAgent>()->Surface = world->Create().GetHandle();
     world->ProcessCommands();
@@ -340,7 +332,7 @@ TEST_F(InitialOccupancy, RemovedRequesterMapDoesNotPrepareUnrelatedBodies)
     auto removed = NavigationService::TryGet()->AddGridMap(settings);
     const auto removedSurface = Testing::AdoptGridMap(*world, removed);
     NavigationService::TryGet()->RemoveMap(removed);
-    auto requester = Actor(kRequesterId, 2.5f, 5.5f, true);
+    auto requester = Actor(2.5f, 5.5f, true);
     Peer(PeerKind::Idle);
     requester.GetForWrite<Components::NavigationAgent>()->Surface = removedSurface.GetHandle();
     pathfinding.Update(*world, kDt);
@@ -352,7 +344,7 @@ TEST_F(InitialOccupancy, RemovedRequesterMapDoesNotPrepareUnrelatedBodies)
 
 TEST_F(InitialOccupancy, InvalidPeerMapDoesNotStampAnotherMap)
 {
-    auto requester = Actor(kRequesterId, 2.5f, 5.5f, true);
+    auto requester = Actor(2.5f, 5.5f, true);
     auto peer = Peer(PeerKind::Idle);
     peer.GetForWrite<Components::NavigationAgent>()->Surface = world->Create().GetHandle();
     world->ProcessCommands();
@@ -364,7 +356,7 @@ TEST_F(InitialOccupancy, InvalidPeerMapDoesNotStampAnotherMap)
 
 TEST_F(InitialOccupancy, OutsideRequesterDoesNotInventABodyCell)
 {
-    auto requester = Actor(kRequesterId, -1.5f, 5.5f, true);
+    auto requester = Actor(-1.5f, 5.5f, true);
     pathfinding.Update(*world, kDt);
     EXPECT_EQ(map->GetReservedAgentCount(), 0u);
     EXPECT_FALSE(requester.Get<Components::NavigationAgentState>()->CellReservationOwner != 0u);
@@ -374,8 +366,8 @@ TEST_F(InitialOccupancy, OutsideRequesterDoesNotInventABodyCell)
 
 TEST_F(InitialOccupancy, OutsidePeerDoesNotOccupyAnEdgeCell)
 {
-    auto requester = Actor(kRequesterId, 2.5f, 5.5f, true);
-    auto peer = Actor(kPeerId, -1.5f, 5.5f, false);
+    auto requester = Actor(2.5f, 5.5f, true);
+    auto peer = Actor(-1.5f, 5.5f, false);
     pathfinding.Update(*world, kDt);
     EXPECT_EQ(map->GetCellReservation(0, 5).AgentId, 0u);
     EXPECT_FALSE(peer.Get<Components::NavigationAgentState>()->CellReservationOwner != 0u);
@@ -396,7 +388,7 @@ TEST_F(InitialOccupancy, WarmBodyWithoutARequestKeepsItsReservationBytes)
 
 TEST_F(InitialOccupancy, WarmBodyKeepsItsStampDuringAnotherRequest)
 {
-    auto requester = Actor(kRequesterId, 2.5f, 5.5f, true);
+    auto requester = Actor(2.5f, 5.5f, true);
     auto peer = Peer(PeerKind::Direct);
     PreStamp(peer);
     const auto before = map->GetCellReservation(7, 5);
@@ -410,42 +402,42 @@ TEST_F(InitialOccupancy, WarmBodyKeepsItsStampDuringAnotherRequest)
 
 TEST_F(InitialOccupancy, DirectPeerChangingCellsReplacesItsFormerBody)
 {
-    auto requester = Actor(kRequesterId, 2.5f, 5.5f, true);
+    auto requester = Actor(2.5f, 5.5f, true);
     auto peer = Peer(PeerKind::Direct);
     PreStamp(peer);
     peer.GetForWrite<Components::WorldTransform>()->Position.X = 9.5;
     peer.GetForWrite<Components::Transform>()->Position.X = 9.5;
     pathfinding.Update(*world, kDt);
     EXPECT_EQ(map->GetCellReservation(7, 5).AgentId, 0u);
-    ExpectBody(9, 5, kPeerId);
+    ExpectBody(9, 5, IdOf(peer));
     EXPECT_FALSE(Crosses(requester, 9, 5));
 }
 
 TEST_F(InitialOccupancy, MissingLargeFootprintCornerIsRepairedDespiteItsWarmCentre)
 {
-    Actor(kRequesterId, 2.5f, 5.5f, true);
-    auto peer = Actor(kPeerId, 7.5f, 5.5f, false, 0.0f, 0.0f, 0.75f);
+    Actor(2.5f, 5.5f, true);
+    auto peer = Actor(7.5f, 5.5f, false, 0.0f, 0.0f, 0.75f);
     PreStamp(peer);
     map->ClearCellReservation(8, 6);
     ASSERT_TRUE(peer.Get<Components::NavigationAgentState>()->CellReservationOwner != 0u);
-    ExpectBody(7, 5, kPeerId);
+    ExpectBody(7, 5, IdOf(peer));
     pathfinding.Update(*world, kDt);
     for (uint32 z = 4; z <= 6; ++z)
         for (uint32 x = 6; x <= 8; ++x)
-            ExpectBody(x, z, kPeerId);
+            ExpectBody(x, z, IdOf(peer));
 }
 
 TEST_F(InitialOccupancy, WarmLargeBodyClippedAtMapEdgeIsNotRebuilt)
 {
-    auto requester = Actor(kRequesterId, 2.5f, 5.5f, true);
-    auto peer = Actor(kPeerId, 0.5f, 0.5f, false, 0.0f, 0.0f, 0.75f);
+    auto requester = Actor(2.5f, 5.5f, true);
+    auto peer = Actor(0.5f, 0.5f, false, 0.0f, 0.0f, 0.75f);
     PreStamp(peer);
     const auto before = map->GetCellReservation(0, 0);
     pathfinding.Update(*world, kDt);
     for (uint32 z = 0; z <= 1; ++z)
         for (uint32 x = 0; x <= 1; ++x)
         {
-            ExpectBody(x, z, kPeerId);
+            ExpectBody(x, z, IdOf(peer));
             EXPECT_FLOAT_EQ(map->GetCellReservation(x, z).ExpirationTime, before.ExpirationTime);
         }
     EXPECT_TRUE(Crosses(requester, 7, 5));
@@ -453,23 +445,23 @@ TEST_F(InitialOccupancy, WarmLargeBodyClippedAtMapEdgeIsNotRebuilt)
 
 TEST_F(InitialOccupancy, DirtyReplannerDropsOnlyItsOwnNativeCorridor)
 {
-    auto dirty = Actor(kPeerId, 2.5f, 2.5f, true, 12.5f, 2.5f);
-    auto steady = Actor(303, 2.5f, 8.5f, true, 12.5f, 8.5f);
+    auto dirty = Actor(2.5f, 2.5f, true, 12.5f, 2.5f);
+    auto steady = Actor(2.5f, 8.5f, true, 12.5f, 8.5f);
     pathfinding.Update(*world, kDt);
     movement.Update(*world, kDt);
     ASSERT_GT(Testing::SimulatedPosition(dirty).X, 2.5f);
     ASSERT_GT(Testing::SimulatedPosition(steady).X, 2.5f);
-    ASSERT_EQ(map->GetCellReservation(4, 2).AgentId, kPeerId);
+    ASSERT_EQ(map->GetCellReservation(4, 2).AgentId, IdOf(dirty));
     ASSERT_EQ(map->GetCellReservation(4, 2).Occupancy, 0u);
     const auto other = map->GetCellReservation(4, 8);
-    ASSERT_EQ(other.AgentId, 303u);
+    ASSERT_EQ(other.AgentId, IdOf(steady));
     ASSERT_EQ(other.Occupancy, 0u);
     auto* state = dirty.GetForWrite<Components::NavigationAgentState>();
     state->Destination.Z = 5.5f;
     state->PathDirty = true;
     pathfinding.Update(*world, kDt);
     EXPECT_EQ(map->GetCellReservation(4, 2).AgentId, 0u);
-    ExpectBody(2, 2, kPeerId, 2 * kDt);
+    ExpectBody(2, 2, IdOf(dirty), 2 * kDt);
     const auto after = map->GetCellReservation(4, 8);
     EXPECT_EQ(after.AgentId, other.AgentId);
     EXPECT_EQ(after.Occupancy, other.Occupancy);

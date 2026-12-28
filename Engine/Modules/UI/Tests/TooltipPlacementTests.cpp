@@ -1,19 +1,31 @@
 // The hover tooltip stays inside the window, flips a side with no room, and sits against its
 // anchor panel inside the panel's span. A pinned tooltip shows until the pin ends, and hides
-// while its source is hidden or swapped out of its dock tab. A destroyed source ends the pin.
+// while its source is hidden or swapped out of its dock tab. A destroyed source ends the pin. The
+// bubble's arrow is attached from its first shown frame, and the engine's own bubble writes no shape line.
+// A new root gets a bubble of its own.
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <iterator>
 #include <memory>
 #include <string>
+#include <vector>
 
+#include "ElementOverwrittenWhenFreed.h"
 #include "IsolatedUIFixture.h"
+#include "LogCapture.h"
 
+#include "Logger/Logger.h"
+#include "Mathematics/Rect.h"
+
+#include "UI/Controls/Label.h"
 #include "UI/Controls/Mount.h"
 #include "UI/Layout/ElementOverrideHelpers.h"
 #include "UI/StyleProperties.h"
 #include "UI/UIElement.h"
 #include "UI/UIManager.h"
+#include "UI/UIPrimitive.h"
 
 using namespace GameEngine;
 
@@ -42,6 +54,16 @@ struct Placed
     float H = 0.0f;
 };
 
+// Moves the pointer onto `source` with `text` as its tooltip and runs past the 0.5 s hover delay, then frames
+// for the bubble to measure and place.
+void HoverPastTheDelay(UITesting::IsolatedUIFixture& fixture, UIElement& source, const char* text)
+{
+    source.SetTooltip(text);
+    fixture.Manager().OnMouseMove(source.GetLayoutX() + 5.0f, source.GetLayoutY() + 5.0f);
+    for (int frame = 0; frame < 4; ++frame)
+        fixture.PumpSeconds(0.3f);
+}
+
 // Hovers the source past the hover delay. False when the fixture cannot run
 // (`skipped`, the caller skips) or no bubble was placed.
 bool HoverSource(UIElement::TooltipPlacement placement, const char* text, Placed& placed, bool& skipped)
@@ -53,12 +75,8 @@ bool HoverSource(UIElement::TooltipPlacement placement, const char* text, Placed
         return false;
 
     UIElement* source = fixture.Element("source");
-    source->SetTooltip(text);
     source->SetTooltipPlacement(placement);
-    fixture.Manager().OnMouseMove(source->GetLayoutX() + 5.0f, source->GetLayoutY() + 5.0f);
-    // Past the 0.5 s hover delay, then frames for the bubble to measure and place.
-    for (int frame = 0; frame < 4; ++frame)
-        fixture.PumpSeconds(0.3f);
+    HoverPastTheDelay(fixture, *source, text);
     const UIElement* bubble = fixture.Element("ui-tooltip-wrapper");
     if (!bubble || bubble->GetLayoutWidth() <= 0.0f)
         return false;
@@ -72,6 +90,17 @@ bool BubbleShown(const UITesting::IsolatedUIFixture& fixture)
 {
     const UIElement* bubble = fixture.Element("ui-tooltip-wrapper");
     return bubble && bubble->GetLayoutX() >= 0.0f && bubble->GetLayoutY() >= 0.0f;
+}
+
+// True when the tooltip bubble paints an arrow with its box: its Rect is a joined shape.
+bool BubbleHasArrow(const UITesting::IsolatedUIFixture& fixture)
+{
+    for (const UI::UIPrimitive& box : fixture.Primitives("ui-tooltip", UI::PrimitiveMode::Rect))
+    {
+        if ((box.ModeAndFlags & UI::kPrimShapePartsBit) != 0u)
+            return true;
+    }
+    return false;
 }
 
 // Frames for a pinned bubble to measure and place, shorter than the hover delay.
@@ -121,6 +150,22 @@ MountedTabs MountTabs(UITesting::IsolatedUIFixture& fixture)
     tabs.First->AddChild(std::move(source));
     tabs.Host->SetTarget(tabs.First.get());
     return tabs;
+}
+
+// Gives the tree a bubble whose memory a stale pointer cannot take for a live one. The overlay adopts a bubble
+// that it finds in the tree.
+void AddBubbleOverwrittenWhenFreed(UIElement& root)
+{
+    using Element = UITesting::OverwrittenWhenFreed<UIElement>;
+    auto wrapper = std::make_unique<Element>();
+    wrapper->SetId("ui-tooltip-wrapper");
+    auto bubble = std::make_unique<Element>();
+    bubble->SetId("ui-tooltip");
+    auto text = std::make_unique<UITesting::OverwrittenWhenFreed<Label>>();
+    text->SetId("ui-tooltip-text");
+    bubble->AddChild(std::move(text));
+    wrapper->AddChild(std::move(bubble));
+    root.AddChild(std::move(wrapper));
 }
 
 void ExpectInsideTheWindow(const Placed& bubble)
@@ -229,7 +274,7 @@ TEST(TooltipPlacementTests, ATooltipAnchoredToItsPanelKeepsItsArrow)
     for (int frame = 0; frame < 4; ++frame)
         fixture.PumpSeconds(0.3f);
     ASSERT_TRUE(BubbleShown(fixture)) << "no tooltip shown";
-    EXPECT_NE(fixture.Manager().PeekTooltipArrowForTesting(0), nullptr) << "an unanchored tooltip has no arrow";
+    EXPECT_TRUE(BubbleHasArrow(fixture)) << "an unanchored tooltip has no arrow";
 
     tile->SetTooltipAnchor(panel);
     PumpPlaceFrames(fixture);
@@ -237,7 +282,7 @@ TEST(TooltipPlacementTests, ATooltipAnchoredToItsPanelKeepsItsArrow)
     ASSERT_TRUE(BubbleShown(fixture)) << "the anchor hid the tooltip";
     ASSERT_LE(bubble->GetLayoutY() + bubble->GetLayoutHeight(), panel->GetWindowRect().Y)
         << "the anchor did not move the bubble above the panel";
-    EXPECT_NE(fixture.Manager().PeekTooltipArrowForTesting(0), nullptr) << "the anchored tooltip lost its arrow";
+    EXPECT_TRUE(BubbleHasArrow(fixture)) << "the anchored tooltip lost its arrow";
 }
 
 // A hidden anchor places the bubble where the tile places it without an anchor, with its arrow.
@@ -271,7 +316,7 @@ TEST(TooltipPlacementTests, ATooltipWithAHiddenAnchorSitsAgainstItsTile)
     ASSERT_TRUE(BubbleShown(fixture)) << "the hidden anchor hid the tooltip";
     EXPECT_EQ(bubble->GetLayoutX(), unanchoredX) << "the bubble did not return to the tile";
     EXPECT_EQ(bubble->GetLayoutY(), unanchoredY) << "the bubble did not return to the tile";
-    EXPECT_NE(fixture.Manager().PeekTooltipArrowForTesting(0), nullptr) << "the tile's bubble lost its arrow";
+    EXPECT_TRUE(BubbleHasArrow(fixture)) << "the tile's bubble lost its arrow";
 }
 
 // The anchor stays through a change of the tooltip's text and ends when the anchor is destroyed.
@@ -390,14 +435,113 @@ TEST(TooltipPlacementTests, APinnedTooltipEndsWhenItsSourceIsDestroyed)
     PumpPinFrames(fixture);
     EXPECT_FALSE(BubbleShown(fixture)) << "the bubble outlived its source";
 
-    UIElement* hovered = fixture.Element("source");
-    hovered->SetTooltip(kWideText);
-    fixture.Manager().OnMouseMove(hovered->GetLayoutX() + 5.0f, hovered->GetLayoutY() + 5.0f);
-    // Past the 0.5 s hover delay, then frames for the bubble to measure and place.
-    for (int frame = 0; frame < 4; ++frame)
-        fixture.PumpSeconds(0.3f);
+    HoverPastTheDelay(fixture, *fixture.Element("source"), kWideText);
     EXPECT_TRUE(BubbleShown(fixture)) << "the ended pin still holds the tooltip: a hover shows no bubble";
     const UIElement* text = fixture.Element("ui-tooltip-text");
     ASSERT_NE(text, nullptr);
     EXPECT_EQ(text->GetTextContent(), kWideText);
+}
+
+// A new root destroys the old tree with the bubble in it. The next tooltip shows in a bubble of the new tree,
+// so the overlay holds no element of the old one.
+TEST(TooltipPlacementTests, ATooltipShowsInTheNewTreeAfterTheRootIsReplacedWhileOneShows)
+{
+    UITesting::IsolatedUIFixture fixture;
+    const bool built = fixture.Build(1.0f, kXml, kCss);
+    if (!fixture.DeviceAvailable())
+        GTEST_SKIP() << "No Vulkan device available";
+    ASSERT_TRUE(built);
+
+    AddBubbleOverwrittenWhenFreed(*fixture.Manager().GetRootElement());
+    HoverPastTheDelay(fixture, *fixture.Element("source"), kShortText);
+    ASSERT_TRUE(BubbleShown(fixture)) << "no bubble shows before the change; the test is vacuous";
+    ASSERT_EQ(fixture.Element("ui-tooltip-text")->GetTextContent(), kShortText)
+        << "the overlay did not adopt the test's bubble; the test is vacuous";
+    const UIElement::WeakRef<> oldBubble = UIElement::MakeWeakRef(fixture.Element("ui-tooltip-wrapper"));
+
+    std::unique_ptr<UIElement> next;
+    ASSERT_TRUE(UIParsing::XMLParser::ParseLayoutFromString(kXml, next, "next-tree"));
+    fixture.Manager().SetRoot(std::move(next));
+    ASSERT_EQ(oldBubble.Get(), nullptr) << "the old bubble outlived its tree; the test is vacuous";
+    fixture.Settle();
+
+    HoverPastTheDelay(fixture, *fixture.Element("source"), kWideText);
+    EXPECT_TRUE(BubbleShown(fixture)) << "a hover shows no bubble in the new tree";
+    const UIElement* text = fixture.Element("ui-tooltip-text");
+    ASSERT_NE(text, nullptr) << "the new tree has no bubble";
+    EXPECT_EQ(text->GetTextContent(), kWideText);
+}
+
+namespace
+{
+
+// True when the hover bubble's arrow box touches the bubble's box on one edge, within 1 px.
+bool ArrowTouchesBubble(const UITesting::IsolatedUIFixture& fixture)
+{
+    const UIElement* bubble = fixture.Element("ui-tooltip");
+    const UIElement* arrow = fixture.Element("ui-tooltip-arrow");
+    if (!bubble || !arrow)
+        return false;
+    constexpr float kTouchPx = 1.0f;
+    const Mathematics::Rect b{bubble->GetLayoutX(), bubble->GetLayoutY(), bubble->GetLayoutWidth(),
+                              bubble->GetLayoutHeight()};
+    const Mathematics::Rect a{arrow->GetLayoutX(), arrow->GetLayoutY(), arrow->GetLayoutWidth(),
+                              arrow->GetLayoutHeight()};
+    const float dx = std::max({0.0f, a.X - b.Right(), b.X - a.Right()});
+    const float dy = std::max({0.0f, a.Y - b.Bottom(), b.Y - a.Bottom()});
+    return dx <= kTouchPx && dy <= kTouchPx;
+}
+
+// The lines in `lines` that a joined shape writes about its parts.
+int ShapeWarnings(const std::vector<std::string>& lines)
+{
+    Logger::Log::Flush();
+    return static_cast<int>(std::count_if(lines.begin(), lines.end(), [](const std::string& line) {
+        return line.find("[UI] Shape part") != std::string::npos || line.find("[UI] Shape group") != std::string::npos;
+    }));
+}
+
+} // namespace
+
+// The hover bubble's arrow is attached on the first three frames it shows, on a first show, on a move to
+// a source with a shorter text and on a show that the window's edge clamps; the engine writes no shape line.
+TEST(TooltipPlacementTests, AHoverBubblesArrowIsAttachedFromItsFirstFrameAndWritesNoShapeLine)
+{
+    constexpr char kTwoSourcesXml[] =
+        R"(<uielement id="root"><uielement id="wide"/><uielement id="source"/></uielement>)";
+    const std::string css = std::string(kCss) + "#wide { position: absolute; left: 20px; top: 20px; width: 50px; "
+                                                "height: 30px; }\n";
+    std::vector<std::string> lines;
+    TestLog::ScopedLogCapture capture(&lines, Logger::LogLevel::Warning);
+    UITesting::IsolatedUIFixture fixture;
+    const bool built = fixture.Build(1.0f, kTwoSourcesXml, css);
+    if (!fixture.DeviceAvailable())
+        GTEST_SKIP() << "No Vulkan device available";
+    ASSERT_TRUE(built);
+    fixture.Element("wide")->SetTooltip(kWideText);
+    fixture.Element("wide")->SetTooltipPlacement(UIElement::TooltipPlacement::Below);
+    fixture.Element("source")->SetTooltip(kShortText);
+    fixture.Element("source")->SetTooltipPlacement(UIElement::TooltipPlacement::Right);
+
+    const char* const kHovers[] = {"wide", "source", "wide"};
+    for (size_t hover = 0; hover < std::size(kHovers); ++hover)
+    {
+        const char* id = kHovers[hover];
+        SCOPED_TRACE(std::string(id) + ", hover " + std::to_string(hover + 1));
+        const UIElement* hovered = fixture.Element(id);
+        fixture.Manager().OnMouseMove(hovered->GetLayoutX() + 5.0f, hovered->GetLayoutY() + 5.0f);
+        int shownFrames = 0;
+        for (int frame = 0; frame < 40 && shownFrames < 3; ++frame)
+        {
+            fixture.PumpSeconds(0.05f);
+            // A bubble before its first content has no size and paints nothing.
+            if (!BubbleShown(fixture) || fixture.Element("ui-tooltip")->GetLayoutWidth() <= 0.0f)
+                continue;
+            ++shownFrames;
+            EXPECT_TRUE(BubbleHasArrow(fixture)) << "shown frame " << shownFrames << " has no arrow";
+            EXPECT_TRUE(ArrowTouchesBubble(fixture)) << "shown frame " << shownFrames << " has a detached arrow";
+        }
+        EXPECT_EQ(shownFrames, 3) << "the bubble did not show";
+    }
+    EXPECT_EQ(ShapeWarnings(lines), 0) << "the engine's own bubble wrote a shape line";
 }

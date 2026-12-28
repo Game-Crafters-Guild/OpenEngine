@@ -64,6 +64,7 @@ struct MacManagedExportFixture
 
         Scratch = root / "Scratch";
         WriteFixture(Scratch / "Managed/GameEngine.Scripts.dll", "user-scripts");
+        WriteFixture(Scratch / "Managed/GameEngine.Scripts.PDB", "symbols");
 
         Bundle = root / "Out/Game.app";
         Settings.projectRoot = root / "Project"; // no native C++ user scripts
@@ -217,6 +218,8 @@ TEST(MacBundleAssembler, CoreClrExportStagesEveryManagedAssemblyThePlayerLoads)
         EXPECT_TRUE(fs::exists(playerManaged / name)) << name << " is not where the packaged Player loads it";
     for (const char* name : {"GameEngine.Editor.Scripting.ABI.dll", "GameEngine.Editor.Managed.dll"})
         EXPECT_FALSE(fs::exists(playerManaged / name)) << "editor-only assembly shipped: " << name;
+    EXPECT_FALSE(fs::exists(playerManaged / "GameEngine.Scripts.PDB"))
+        << "a symbol file in any letter case stays out of the signed bundle";
     EXPECT_EQ(ReadFixture(playerManaged / "GameEngine.CoreBridge.dll"), "editor-copy")
         << "the engine assemblies must be the set the scripts compiled against, not the template's";
 }
@@ -254,4 +257,45 @@ TEST(MacBundleAssembler, ExportWithoutManagedScriptsShipsNoManagedAssemblies)
         ADD_FAILURE() << error;
     EXPECT_FALSE(fs::exists(fixture.Bundle / "Contents/Resources/Managed"));
     EXPECT_TRUE(fs::exists(fixture.Bundle / "Contents/Frameworks/libEngine.dylib"));
+}
+
+// A macOS export starts from the SDK's Player.app template, a copy of the Player's development bundle. The engine files
+// that bundle stages and that an export stages itself or that no shipped game reads (the engine's pictures and the
+// moon's notes, its materials, its UI faces, the runtime humanoid profile) leave the export; the shaders, the material
+// surface sources and the font notice stay.
+TEST(MacBundleAssembler, AnExportLeavesOutTheEngineFilesItStagesItselfOrNobodyReads)
+{
+    namespace fs = std::filesystem;
+    GameEngine::TestUtils::ScopedTempDir temp(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_mac_bundle_engine"));
+    const fs::path source = temp.Path() / "Player.app";
+    const fs::path destination = temp.Path() / "Game.app";
+    const fs::path assets = "Contents/Resources/Assets";
+    const std::vector<std::string> leaving = {"Textures/Sky/MoonPhases/moon_full.png",
+                                              "Textures/Sky/MoonPhases/README.md",
+                                              "Textures/Bloom/lensDirt1.png",
+                                              "Textures/GroundGrid.png",
+                                              "Materials/GroundGrid.material",
+                                              "Materials/Graph/GraphSamplePBR.material",
+                                              "Materials/Water/Lake.material",
+                                              "Fonts/Roboto-Regular.ttf",
+                                              "Fonts/RobotoMono-BoldItalic.ttf",
+                                              "SkeletonProfiles/HumanoidStandard.profile.json"};
+    const std::vector<std::string> staying = {"Shaders/Surfaces/standard_pbr.glsl", "Shaders/bloom_combine.shaderpkg",
+                                              "Materials/Surfaces/standard_pbr.glsl",
+                                              "Materials/Graph/GraphSampleRed.glsl", "Fonts/LICENSE.txt"};
+    WriteFixture(source / "Contents/MacOS/Player");
+    for (const std::string& file : leaving)
+        WriteFixture(source / assets / file);
+    for (const std::string& file : staying)
+        WriteFixture(source / assets / file);
+
+    std::vector<std::string> errors;
+    ASSERT_TRUE(GameEngine::MacBundleAssembler::PrepareBundle(source, destination, errors));
+    EXPECT_TRUE(errors.empty());
+    for (const std::string& file : leaving)
+        EXPECT_FALSE(fs::exists(destination / assets / file)) << file << " is in the export";
+    for (const std::string& file : staying)
+        EXPECT_TRUE(fs::exists(destination / assets / file)) << file << " is not in the export";
+    EXPECT_FALSE(fs::exists(destination / assets / "Textures")) << "the pictures' folder is left";
+    EXPECT_TRUE(fs::exists(source / assets / leaving.front())) << "the template was modified";
 }

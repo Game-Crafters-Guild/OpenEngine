@@ -1,6 +1,7 @@
 #include "TerrainGrassRootsReadback.h"
 
 #include "GrassBladeInstanceGPU.h"
+#include "TerrainGrass/TerrainGrassPlacementStats.h"
 #include "Engine/Rendering/ViewReadbackUtils.h"
 #include "Logger/Logger.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
@@ -11,56 +12,61 @@ namespace GameEngine::TerrainGrass
 {
 
 void TerrainGrassRootsReadback::Tick(Rendering::RenderGraph::RGFrame& frame, Rendering::IDevice* device,
-                                     Rendering::RenderGraph::RGBuffer instances, Rendering::ViewId viewId,
-                                     uint32 placed)
+                                     Rendering::RenderGraph::RGBuffer instances, Rendering::RenderGraph::RGBuffer args,
+                                     Rendering::ViewId viewId)
 {
-    // The roots of the first three blades show whether they sit on the terrain. A placement of 0 blades does
-    // not rewrite the buffer, so only a known placed count > 0 prints roots; 0 prints its own line on a
-    // change, and an unresolved count prints nothing.
-    constexpr uint32 kRootsReadbackBytes = kGrassBladeInstanceBytes * 3u;
-    if (m_Ticket)
+    constexpr uint32 kRootsBytes = kGrassBladeInstanceBytes * kSampleCount;
+    if (m_Roots)
     {
-        Rendering::BufferReadbackResult res{};
-        if (m_Ticket->TryGet(res) && res.bytes.size() >= kRootsReadbackBytes)
+        Rendering::BufferReadbackResult roots;
+        Rendering::BufferReadbackResult count;
+        if (!m_Roots->TryGet(roots))
         {
-            if (placed == 0)
-            {
-                if (!m_Idle)
-                {
-                    m_Idle = true;
-                    m_LastRootY = -1e9f; // re-arm so live roots reprint when placement resumes
-                    Logger::Log::Info(
-                        "TerrainGrass.Roots view={} placed=0 (instance buffer not rewritten; "
-                        "roots readback idle)",
-                        static_cast<uint32>(viewId));
-                }
-            }
-            else if (placed != 0xFFFFFFFFu)
-            {
-                m_Idle = false;
-                GrassBladeInstanceGPU blades[3];
-                std::memcpy(blades, res.bytes.data(), sizeof(blades));
-                if (blades[0].RootY != m_LastRootY)
-                {
-                    m_LastRootY = blades[0].RootY;
-                    Logger::Log::Info(
-                        "TerrainGrass.Roots view={} i0=({},{},{}) i1=({},{},{}) i2=({},{},{})",
-                        static_cast<uint32>(viewId), blades[0].WorldX, blades[0].WorldZ, blades[0].RootY,
-                        blades[1].WorldX, blades[1].WorldZ, blades[1].RootY, blades[2].WorldX, blades[2].WorldZ,
-                        blades[2].RootY);
-                }
-            }
-            m_Ticket.reset();
-        }
-        else if (m_Ticket->IsConsumed())
-        {
-            // A device rebuild consumed the ticket: start over, so that the first read on the new device prints.
+            if (!m_Roots->IsConsumed())
+                return;
+            // The device discarded both buffers. Print the first valid sample after the rebuild.
             *this = {};
         }
+        else if (m_NearCount && m_NearCount->TryGet(count) && count.bytes.size() == sizeof(uint32)
+                 && roots.bytes.size() == kRootsBytes)
+        {
+            uint32 nearCount = 0;
+            std::memcpy(&nearCount, count.bytes.data(), sizeof(nearCount));
+            if (nearCount == 0 && !m_Idle)
+                Logger::Log::Info("TerrainGrass.Roots view={} near=0 (roots readback idle)", m_View);
+            m_Idle = nearCount == 0;
+            for (uint32 i = 0; i < kSampleCount; ++i)
+            {
+                GrassBladeInstanceGPU blade{};
+                if (i < nearCount)
+                    std::memcpy(&blade, roots.bytes.data() + i * kGrassBladeInstanceBytes, sizeof(blade));
+                // Only the dimensions are defined for a rejected slot.
+                if (blade.BladeHeight <= 0.0f && blade.BladeWidth <= 0.0f)
+                {
+                    m_LastRootY[i].reset();
+                    continue;
+                }
+                if (m_LastRootY[i] == blade.RootY)
+                    continue;
+                m_LastRootY[i] = blade.RootY;
+                Logger::Log::Info("TerrainGrass.Roots view={} i{}=({},{},{})", m_View, i,
+                                  blade.WorldX, blade.WorldZ, blade.RootY);
+            }
+        }
     }
-    if (!m_Ticket)
-        m_Ticket = Rendering::RequestBufferReadbackRG(device, frame, instances, 0u, kRootsReadbackBytes,
-                                                      "TerrainGrass.Roots");
+
+    if (viewId != m_View)
+    {
+        m_View = viewId;
+        m_LastRootY = {};
+        m_Idle = false;
+    }
+    // Both copies share a submission token. Drop an incomplete pair instead of borrowing another frame's count.
+    m_Roots = Rendering::RequestBufferReadbackRG(device, frame, instances, 0u, kRootsBytes, "TerrainGrass.Roots");
+    m_NearCount = m_Roots ? Rendering::RequestBufferReadbackRG(
+                                device, frame, args, offsetof(GrassIndirectDrawGPU, InstanceCount), sizeof(uint32),
+                                "TerrainGrass.NearCount")
+                          : nullptr;
 }
 
 } // namespace GameEngine::TerrainGrass

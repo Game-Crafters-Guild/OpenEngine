@@ -4,6 +4,7 @@
  */
 
 #include "VulkanDevice.h"
+#include "Core/GpuAddressBindingRecord.h"
 #include "Core/TextureCreateGates.h"
 #include "Rendering/Common/Utils.h"
 #include "Rendering/Core/RendererProfile.h"
@@ -22,6 +23,7 @@
 #include "VulkanMappings.h"
 #include "../VulkanPipelineCache/VulkanPipelineCache.h"
 #include "../VulkanQueue/VulkanQueueFamilySelection.h"
+#include "VulkanDriverModulePin.h"
 #include "VulkanSharedInstance.h"
 #include "VulkanToolingInfo.h"
 #include "VulkanValidationLayerSettings.h"
@@ -33,16 +35,17 @@
 #include "Rendering/Materials/Shader/ShaderReflection.h"
 #endif
 #include "Rendering/Materials/MaterialBuilder.h"
-#include "Rendering/Materials/ReflectionCache.h"
 
 #include "Core/EngineVersion.h"
 #include "Logger/Logger.h"
 #include "Memory/ScratchScope.h"
 #include "Platform/Environment.h"
+#include "ThreadStartWait.h"
 #include "Types/FlatSet.h"
 #include "Types/Fnv1a.h"
 #include "Types/FormatNumber.h"
 #include "Types/InlineVector.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 #include "Types/Types.h"
 #include "../VulkanPipelineCache/VulkanPipelineCacheAdapter.h"
@@ -52,6 +55,7 @@
 #include <cassert>
 #include <chrono>
 #include <format>
+#include <fstream>
 #include <iterator>
 #include <optional>
 #include <string_view>
@@ -657,7 +661,8 @@ void LogStartupReportLine(bool atInfo, std::format_string<Args...> format, Args&
 
 bool VulkanDevice::Initialize(const DeviceDesc& desc)
 {
-
+    // Before CreateInstance: the loader and the driver start threads from the instance on.
+    m_LifetimeThreadMark = GameEngine::Platform::ThreadCreationClockNow();
     m_Health.Reset();
     m_RecoveryEnabled = DeviceRecoveryEnabledFromEnv();
     m_FaultInjection = FaultInjectionFromEnv(desc);
@@ -665,6 +670,7 @@ bool VulkanDevice::Initialize(const DeviceDesc& desc)
     m_FaultSubmitCounter = 0;
     m_FaultAcquireCounter = 0;
     m_FaultAcquireCallCounter = 0;
+    m_FaultSurfaceSizeReadCounter = 0;
     m_FaultAcquireForcedSuboptimal = false;
     m_InitDesc = desc; // stashed for RebuildDevice (Q6 slice 2)
     if (m_FaultInjection.Active())
@@ -790,6 +796,8 @@ void VulkanDevice::ResolveDebugUtilsEntryPoints()
                                       : "with a vkGetInstanceProcAddr fallback for at least one entry point");
 }
 
+static uint32_t SupportedBindlessTextureCount(VkDevice device, uint32_t requested, bool descriptorBuffer);
+
 // Everything from logical-device creation through the disk pipeline cache. Shared
 // by Initialize (after instance + physical-device acquisition) and RebuildDevice
 // (which re-runs this on the surviving instance/physical device — design F8).
@@ -878,6 +886,9 @@ bool VulkanDevice::CreateDeviceAndResources(const DeviceDesc& desc)
     // without touching the m_TimelineSemaphores map.
     BindQueueSubmitContexts();
 
+    // Enable dynamic rendering only if requested and supported before QueryDeviceCapabilities reads it.
+    m_EnableDynamicRendering = desc.enableDynamicRendering && m_SupportsDynamicRendering;
+
     QueryDeviceCapabilities();
 
     // Descriptor-buffer allocator: eager init when the feature is available AND the
@@ -898,6 +909,29 @@ bool VulkanDevice::CreateDeviceAndResources(const DeviceDesc& desc)
             m_Capabilities.supportsDescriptorBuffer = false;
             m_DescriptorBufferEnabledAtInit = false;
         }
+    }
+
+    // Probe the final layout only after descriptor-buffer startup can no longer fall back to pools.
+    if (!m_ForceDisableBindlessResources && m_Capabilities.supportsBindlessResources &&
+        m_DeviceProperties.apiVersion >= VK_API_VERSION_1_1)
+    {
+        const bool descriptorBuffer = IsDescriptorBufferEnabled();
+        const uint32_t requested = m_Capabilities.maxBindlessTextures;
+        const uint32_t supported = SupportedBindlessTextureCount(m_Device, requested, descriptorBuffer);
+        m_Capabilities.maxBindlessTextures = supported;
+        if (supported < requested)
+        {
+            Logger::Log::Warning("Vulkan {} layout supports {} of {} requested bindless texture slots. {}",
+                                 descriptorBuffer ? "descriptor buffer" : "descriptor pool", supported, requested,
+                                 supported == 0 ? "Using classic material bindings."
+                                                : "Materials use slot defaults for textures beyond this limit.");
+        }
+    }
+    if (m_ForceDisableBindlessResources || m_Capabilities.maxBindlessTextures == 0)
+    {
+        m_Capabilities.supportsBindlessResources = false;
+        m_Capabilities.maxBindlessTextures = 0;
+        m_Capabilities.maxBindlessBuffers = 0;
     }
 
     // Create synchronization objects
@@ -921,9 +955,6 @@ bool VulkanDevice::CreateDeviceAndResources(const DeviceDesc& desc)
     queryConfig.EnableValidation = true;
     queryConfig.SupportsHostQueryReset = m_HostQueryResetEnabledAtInit;
 
-    // Enable dynamic rendering only if requested and supported.
-    m_EnableDynamicRendering = desc.enableDynamicRendering && m_SupportsDynamicRendering;
-
     m_QueryPool = std::make_unique<VulkanQueryPool>(m_Device, m_PhysicalDevice, m_TimestampSupport, queryConfig);
     if (!m_QueryPool->Initialize())
     {
@@ -945,6 +976,7 @@ bool VulkanDevice::CreateDeviceAndResources(const DeviceDesc& desc)
     VulkanPipelineCache::Config cacheConfig;
     cacheConfig.CacheDirectory = desc.pipelineCacheDirectory;
     cacheConfig.PersistToDisk = !desc.pipelineCacheDirectory.empty();
+    cacheConfig.DeviceProperties = m_DeviceProperties;
 
     m_VkDiskPipelineCache = std::make_unique<VulkanPipelineCache>(m_Device, cacheConfig);
     if (!m_VkDiskPipelineCache->Initialize())
@@ -1333,6 +1365,7 @@ bool VulkanDevice::RebuildDevice()
         // the instance refcount is not re-incremented). CreateDeviceAndResources
         // reconstructs the disk pipeline cache, whose Initialize() reloads the on-disk
         // bytes — warm recompiles, no frame-2 compile storm (design M2).
+        m_LifetimeThreadMark = GameEngine::Platform::ThreadCreationClockNow();
         if (!CreateDeviceAndResources(m_InitDesc))
         {
             Logger::Log::Error("VulkanDevice: device rebuild FAILED during bringup");
@@ -1502,8 +1535,7 @@ void VulkanDevice::TeardownDeviceScopedForRebuild(std::vector<RetainedWindowTarg
     // Drop the dead disk-pipeline-cache object WITHOUT re-persisting it: bringup
     // reconstructs a fresh cache that reloads the same on-disk bytes, so saving
     // here is redundant and (per the slice-2 smoke) dominates recovery wall-time.
-    // The last-good on-disk cache from startup / the previous clean shutdown is
-    // preserved, and the physical-device UUID is unchanged post-TDR so the reload
+    // The file of the last save is preserved, and the physical-device UUID is unchanged post-TDR so the reload
     // is warm (design M2). The normal Shutdown() path still saves (default arg).
     if (m_VkDiskPipelineCache)
     {
@@ -2270,6 +2302,7 @@ bool VulkanDevice::CreateInstance(const DeviceDesc& desc)
         Logger::Log::Error("Failed to create Vulkan instance: {}", (int)result);
         return false;
     }
+    PinVulkanDriverModules();
 
     // State whether the instrument is live: a run that reports no sync hazards
     // means nothing unless the log says sync-val was actually validating. Once per
@@ -2580,6 +2613,8 @@ bool VulkanDevice::CreateLogicalDevice()
     // (VUID-vkCmdDrawIndexedIndirectCount-None-04445). Promoted into v1.2 core from
     // VK_KHR_draw_indirect_count; some MoltenVK builds expose it only with local patches.
     enabled12.drawIndirectCount = supported12.drawIndirectCount;
+    // Layered rendering: vertex shaders writing gl_Layer require Vulkan 1.2 shaderOutputLayer.
+    enabled12.shaderOutputLayer = supported12.shaderOutputLayer;
     m_SupportsDrawIndirectCount = (enabled12.drawIndirectCount == VK_TRUE);
     m_SupportsMultiDrawIndirect = (deviceFeatures.multiDrawIndirect == VK_TRUE);
     LogStartupReportLine(m_StatesStartupReportAtInfo,
@@ -2646,6 +2681,8 @@ bool VulkanDevice::CreateLogicalDevice()
         }
     }
     m_SupportsDynamicRendering = (enabled13.dynamicRendering == VK_TRUE) || hasDynRenderingKHR;
+    m_ShaderOutputLayerEnabledAtInit =
+        (enabled12.shaderOutputLayer == VK_TRUE) && m_SupportsDynamicRendering;
 
     // Build pNext chain: vulkan12 -> vulkan13
     // Add sync2 extension if needed for Vulkan 1.2 devices
@@ -2849,6 +2886,30 @@ bool VulkanDevice::CreateLogicalDevice()
             m_DeviceFaultEnabledAtInit = true;
         }
     }
+    // VK_EXT_device_address_binding_report: the driver reports each GPU address range that an
+    // object takes or gives back, which names a fault address. Asked for only with
+    // GE_VK_GPU_CHECKPOINTS, so a normal run asks the driver for nothing more.
+    const bool addressBindingRequested = ParseGpuCheckpointsEnabled(std::getenv("GE_VK_GPU_CHECKPOINTS"));
+    VkPhysicalDeviceAddressBindingReportFeaturesEXT addressBindingFeatures{};
+    addressBindingFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ADDRESS_BINDING_REPORT_FEATURES_EXT;
+    m_AddressBindingReportEnabledAtInit = false;
+    if (addressBindingRequested && m_DebugUtilsExtEnabled &&
+        CheckExtensionSupport(VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME))
+    {
+        VkPhysicalDeviceAddressBindingReportFeaturesEXT supportedAddressBinding{};
+        supportedAddressBinding.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ADDRESS_BINDING_REPORT_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 addressBindingQuery{};
+        addressBindingQuery.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        addressBindingQuery.pNext = &supportedAddressBinding;
+        vkGetPhysicalDeviceFeatures2(m_PhysicalDevice, &addressBindingQuery);
+        if (supportedAddressBinding.reportAddressBinding == VK_TRUE)
+        {
+            addressBindingFeatures.reportAddressBinding = VK_TRUE;
+            addressBindingFeatures.pNext = enabled13.pNext;
+            enabled13.pNext = &addressBindingFeatures;
+            m_AddressBindingReportEnabledAtInit = true;
+        }
+    }
 
     // VK_KHR_shader_maximal_reconvergence: a fragment entry that a pixel quad shares the soft shadow search in carries
     // MaximallyReconvergesKHR, so the quad's lanes run together again after the search loop.
@@ -2968,6 +3029,11 @@ bool VulkanDevice::CreateLogicalDevice()
     if (m_DeviceFaultEnabledAtInit)
     {
         deviceExtensions.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+    }
+    // Paired with the reportAddressBinding feature chained above.
+    if (m_AddressBindingReportEnabledAtInit)
+    {
+        deviceExtensions.push_back(VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME);
     }
     // Paired with the shaderMaximalReconvergence feature chained above.
     if (m_MaximalReconvergenceEnabledAtInit)
@@ -3126,6 +3192,7 @@ bool VulkanDevice::CreateLogicalDevice()
         m_DescriptorBufferExtensionEnabledOnDevice = false;
         m_RayQueryEnabledAtInit = false;
         m_MaximalReconvergenceEnabledAtInit = false;
+        m_ShaderOutputLayerEnabledAtInit = false;
         m_SwapchainColorSpaceExtEnabled = false;
         m_HdrMetadataExtEnabled = false;
         // The fallback ext list carries presentation only, so neither the
@@ -3135,6 +3202,7 @@ bool VulkanDevice::CreateLogicalDevice()
         // instrument as armed right up until the loss it cannot service.
         m_DeviceDiagnosticCheckpointsEnabledAtInit = false;
         m_DeviceFaultEnabledAtInit = false;
+        m_AddressBindingReportEnabledAtInit = false;
         // m_DebugUtilsExtEnabled is deliberately NOT cleared with them:
         // VK_EXT_debug_utils is enabled on the INSTANCE, which this fallback does
         // not rebuild, so it survives intact. What the fallback does invalidate is
@@ -3191,6 +3259,10 @@ bool VulkanDevice::CreateLogicalDevice()
     {
         m_FpCmdBeginRendering = nullptr;
         m_FpCmdEndRendering = nullptr;
+    }
+    if (m_FpCmdBeginRendering == nullptr || m_FpCmdEndRendering == nullptr)
+    {
+        m_ShaderOutputLayerEnabledAtInit = false;
     }
 
     m_FpCmdSetDepthWriteEnable = nullptr;
@@ -3335,6 +3407,8 @@ bool VulkanDevice::CreateLogicalDevice()
                              "VulkanDevice: GPU device-loss checkpoints available; emission {} (GE_VK_GPU_CHECKPOINTS)",
                              m_GpuCheckpointsEnabled ? "ENABLED" : "off by default — set to 1 to localize a device loss");
     }
+
+    ArmAddressBindingRecord();
 
     // An in-place rebuild keeps the backend (TeardownDeviceScopedForRebuild
     // emptied it against the old device) and rebinds it to this one.
@@ -3528,6 +3602,80 @@ bool VulkanDevice::SupportsFragmentQuadOperations(uint32_t apiVersion, const VkP
            (subgroup.supportedOperations & quadSearchOperations) == quadSearchOperations;
 }
 
+// Probe and creation must agree. Descriptor buffers forbid update-after-bind (VUID-08003)
+// but retain partially bound arrays.
+static constexpr VkDescriptorBindingFlags VulkanBindingFlags(uint32_t requested, bool descriptorBuffer)
+{
+    VkDescriptorBindingFlags flags = 0;
+    if (!descriptorBuffer && (requested & kDescriptorBindingUpdateAfterBind))
+        flags |= VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+    if (requested & kDescriptorBindingPartiallyBound)
+        flags |= VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+    return flags;
+}
+
+static constexpr VkDescriptorSetLayoutCreateFlags VulkanLayoutFlags(bool descriptorBuffer,
+                                                                   VkDescriptorBindingFlags combinedFlags)
+{
+    if (descriptorBuffer)
+        return VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+    if (combinedFlags & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT)
+        return VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+    return 0;
+}
+
+// Match TextureService::GetBindlessTextureSetLayout, including the sampler binding.
+// The per-stage image limits alone do not guarantee support for the complete set.
+static bool SupportsBindlessTextureLayout(VkDevice device, uint32_t textureCount, bool descriptorBuffer)
+{
+    constexpr VkShaderStageFlags kStages = kShaderStageVertex | kShaderStageFragment | kShaderStageCompute;
+    constexpr uint32_t kSamplerCount = static_cast<uint32_t>(SamplerPreset::kCount);
+    const VkDescriptorSetLayoutBinding bindings[] = {
+        {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, textureCount, kStages, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_SAMPLER, kSamplerCount, kStages, nullptr}};
+    const VkDescriptorBindingFlags flags[] = {
+        VulkanBindingFlags(kDescriptorBindingUpdateAfterBind | kDescriptorBindingPartiallyBound, descriptorBuffer), 0};
+
+    VkDescriptorSetLayoutBindingFlagsCreateInfo bindingFlags{};
+    bindingFlags.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
+    bindingFlags.bindingCount = static_cast<uint32_t>(std::size(flags));
+    bindingFlags.pBindingFlags = flags;
+
+    VkDescriptorSetLayoutCreateInfo layout{};
+    layout.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    layout.pNext = &bindingFlags;
+    layout.flags = VulkanLayoutFlags(descriptorBuffer, flags[0]);
+    layout.bindingCount = static_cast<uint32_t>(std::size(bindings));
+    layout.pBindings = bindings;
+
+    VkDescriptorSetLayoutSupport support{};
+    support.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT;
+    vkGetDescriptorSetLayoutSupport(device, &layout, &support);
+    return support.supported == VK_TRUE;
+}
+
+static uint32_t SupportedBindlessTextureCount(VkDevice device, uint32_t requested, bool descriptorBuffer)
+{
+    // TextureService reserves index zero and publishes white, black and flat normal.
+    constexpr uint32_t kMinimumCount = 4;
+    if (requested < kMinimumCount)
+        return 0;
+    if (SupportsBindlessTextureLayout(device, requested, descriptorBuffer))
+        return requested;
+
+    uint32_t low = kMinimumCount - 1;
+    uint32_t high = requested;
+    while (high - low > 1)
+    {
+        const uint32_t count = low + (high - low) / 2;
+        if (SupportsBindlessTextureLayout(device, count, descriptorBuffer))
+            low = count;
+        else
+            high = count;
+    }
+    return low >= kMinimumCount ? low : 0;
+}
+
 void VulkanDevice::QueryDeviceCapabilities()
 {
     m_Capabilities = {};
@@ -3543,6 +3691,9 @@ void VulkanDevice::QueryDeviceCapabilities()
     // list emulates DrawIndexedIndirectCount by iterating maxDrawCount records
     // and producers must zero-fill unused trailing draw records.
     m_Capabilities.supportsDrawIndirectCountNative = m_SupportsDrawIndirectCount;
+    m_Capabilities.supportsShaderOutputLayer =
+        m_ShaderOutputLayerEnabledAtInit && m_EnableDynamicRendering &&
+        m_FpCmdBeginRendering != nullptr && m_FpCmdEndRendering != nullptr;
     m_Capabilities.supportsTextureLayerCopy = true;
 
     // shaderInt64 is enabled by CreateLogicalDevice whenever the device supports
@@ -3584,6 +3735,9 @@ void VulkanDevice::QueryDeviceCapabilities()
     // structures + ray query were actually enabled on the logical device
     // (see CreateLogicalDevice; false on the fallback creation paths).
     m_Capabilities.supportsRayQuery = m_RayQueryEnabledAtInit;
+    // Each thread records into buffers of its own command pool, and dynamic rendering keeps a
+    // worker's BeginRenderPass off the render pass and framebuffer caches, which have no lock.
+    m_Capabilities.supportsPassRecordingOnWorkers = m_EnableDynamicRendering;
 
     // Subgroup quad and ballot operations in fragment shaders (a pixel quad shares the soft shadow search). The
     // subgroup properties are core Vulkan 1.1 and need no enable; maximal reconvergence is enabled in CreateLogicalDevice.
@@ -3623,6 +3777,9 @@ void VulkanDevice::QueryDeviceCapabilities()
     m_Capabilities.maxComputeSharedMemorySize = m_DeviceProperties.limits.maxComputeSharedMemorySize;
     m_Capabilities.maxTextureDimension2D = m_DeviceProperties.limits.maxImageDimension2D;
     m_Capabilities.maxTextureArrayLayers = m_DeviceProperties.limits.maxImageArrayLayers;
+    m_Capabilities.maxRenderTargetArrayLayers = std::min(
+        m_DeviceProperties.limits.maxImageArrayLayers,
+        m_DeviceProperties.limits.maxFramebufferLayers);
     m_Capabilities.maxTextureDimension3D = m_DeviceProperties.limits.maxImageDimension3D;
     {
         m_Capabilities.vendorId = m_DeviceProperties.vendorID;
@@ -3683,13 +3840,7 @@ void VulkanDevice::QueryDeviceCapabilities()
                                                    hasExt &&
                                                    idx.runtimeDescriptorArray && idx.descriptorBindingPartiallyBound;
     }
-    // Query the actual device limit for bindless texture (SAMPLED_IMAGE)
-    // descriptors. The bindless set's large array (binding 0) is a SAMPLED_IMAGE
-    // array (the companion SAMPLER array, binding 1, holds only
-    // SamplerPreset::kCount entries and is trivially within any sampler limit, so
-    // it no longer constrains the texture-array size). The array is visible to
-    // vertex and fragment shaders (terrain samples height in VS, material textures
-    // in FS), so the cross-stage total is divided across those two stages.
+    // Budget the sampled image array before checking the complete layout.
     {
         VkPhysicalDeviceVulkan12Properties props12{};
         props12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES;
@@ -3706,42 +3857,23 @@ void VulkanDevice::QueryDeviceCapabilities()
             totalImageLimit = m_DeviceProperties.limits.maxDescriptorSetSampledImages;
         // Reserve headroom for non-bindless sampled-image bindings in other sets.
         constexpr uint32_t kReservedImageSlots = 8;
-        constexpr uint32_t kBindlessVisibleStages = 2;
+        // Leave half the per-set budget for other sampled images in the pipeline layout.
+        constexpr uint32_t kTotalBudgetDivisor = 2;
         const uint32_t perStageBudget = (perStageImageLimit > kReservedImageSlots)
                                             ? (perStageImageLimit - kReservedImageSlots)
                                             : perStageImageLimit;
         const uint32_t totalBudget = (totalImageLimit > kReservedImageSlots)
                                          ? (totalImageLimit - kReservedImageSlots)
                                          : totalImageLimit;
-        const uint32_t bindlessLimit = std::min(perStageBudget, totalBudget / kBindlessVisibleStages);
+        const uint32_t bindlessLimit = std::min(perStageBudget, totalBudget / kTotalBudgetDivisor);
         m_Capabilities.maxBindlessTextures = std::min(bindlessLimit, 1000000u);
 
-        // Without descriptor buffers, the bindless texture set is a single persistent
-        // UPDATE_AFTER_BIND set from the descriptor pool; with them, it is in the
-        // descriptor buffer and its layout has no UAB. A descriptor pool must reserve
-        // at least as many descriptors as any set layout it allocates declares,
-        // so the bindless SAMPLED_IMAGE array cannot exceed what that pool reserves
-        // (DescriptorSetAllocator::Config::UpdateAfterBindSampledImages).
-        //
-        // Historically the array was sized from the device limit (~1M on desktop,
-        // large on MoltenVK) while the pool reserved only 16384. Lenient desktop
-        // drivers over-allocate past the declared pool size and hid the violation;
-        // MoltenVK enforces it and returns VK_ERROR_OUT_OF_POOL_MEMORY — the
-        // bindless set never allocates, descriptor set 1 is left unbound, and the
-        // GPU-driven world draw faults. Clamp to the pool's reserved budget on ALL
-        // platforms so layout and pool always agree (single source of truth = the
-        // pool Config). Raising both in lockstep, or a VARIABLE_DESCRIPTOR_COUNT
-        // growable heap, is the path to a larger capacity.
+        // Pool sets must fit the update-after-bind pool's sampled-image reservation.
+        // Descriptor buffer startup can fall back to pools, so the limit applies to both routes.
         const uint32_t uabPoolSampledImages =
             DescriptorSetAllocator::Config{}.UpdateAfterBindSampledImages;
         m_Capabilities.maxBindlessTextures =
             std::min(m_Capabilities.maxBindlessTextures, uabPoolSampledImages);
-    }
-    if (m_ForceDisableBindlessResources)
-    {
-        m_Capabilities.supportsBindlessResources = false;
-        m_Capabilities.maxBindlessTextures = 0;
-        m_Capabilities.maxBindlessBuffers = 0;
     }
 
     // Phase-0 diagnostics for the planned VK_EXT_descriptor_buffer migration.
@@ -3830,20 +3962,6 @@ void VulkanDevice::QueryDeviceCapabilities()
     m_SupportsNegativeViewportHeight =
         (m_DeviceProperties.apiVersion >= VK_API_VERSION_1_1) ||
         CheckExtensionSupport(VK_KHR_MAINTENANCE1_EXTENSION_NAME);
-
-    // Query depth/stencil resolve properties (VK_KHR_depth_stencil_resolve)
-    {
-        VkPhysicalDeviceDepthStencilResolveProperties dsProps{};
-        dsProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES;
-        VkPhysicalDeviceProperties2 props2{};
-        props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-        props2.pNext = &dsProps;
-        vkGetPhysicalDeviceProperties2(m_PhysicalDevice, &props2);
-        m_Capabilities.supportedDepthResolveModes = VulkanMappings::TranslateVulkanResolveModesToEngine(dsProps.supportedDepthResolveModes);
-        m_Capabilities.supportedStencilResolveModes = VulkanMappings::TranslateVulkanResolveModesToEngine(dsProps.supportedStencilResolveModes);
-        // Consider either independentResolve or independentResolveNone as signal for some level of independence
-        m_Capabilities.supportsIndependentStencilResolve = (dsProps.independentResolve == VK_TRUE) || (dsProps.independentResolveNone == VK_TRUE);
-    }
 
     // Choose a preferred depth (and optional stencil) attachment format based on device support.
     {
@@ -3943,21 +4061,6 @@ void VulkanDevice::QueryDeviceCapabilities()
     ApplyForceCompatOverride(m_Capabilities);
 }
 
-// The names of the resolve modes set in `engineModes` (ResolveModeToBit bits), each after a space.
-static std::string ResolveModeNames(uint32_t engineModes)
-{
-    std::string names;
-    if (engineModes & ResolveModeToBit(RenderPassDesc::ResolveMode::SampleZero))
-        names += " SampleZero";
-    if (engineModes & ResolveModeToBit(RenderPassDesc::ResolveMode::Average))
-        names += " Average";
-    if (engineModes & ResolveModeToBit(RenderPassDesc::ResolveMode::Min))
-        names += " Min";
-    if (engineModes & ResolveModeToBit(RenderPassDesc::ResolveMode::Max))
-        names += " Max";
-    return names;
-}
-
 std::string VulkanDevice::GetHardwareDescription() const
 {
     const double vramMB = static_cast<double>(m_Capabilities.dedicatedVideoMemory) / (1024.0 * 1024.0);
@@ -3979,9 +4082,6 @@ void VulkanDevice::PrintCapabilityReport() const
     Logger::Log::Info("  Vulkan API version: {}.{}.{}", VK_VERSION_MAJOR(m_DeviceProperties.apiVersion),
                       VK_VERSION_MINOR(m_DeviceProperties.apiVersion), VK_VERSION_PATCH(m_DeviceProperties.apiVersion));
     Logger::Log::Info("  Synchronization2: {}", m_SupportsSync2);
-    Logger::Log::Info("  Depth resolve modes:{}", ResolveModeNames(m_Capabilities.supportedDepthResolveModes));
-    Logger::Log::Info("  Stencil resolve modes:{}", ResolveModeNames(m_Capabilities.supportedStencilResolveModes));
-    Logger::Log::Info("  Independent stencil resolve: {}", m_Capabilities.supportsIndependentStencilResolve);
     Logger::Log::Info("  Dynamic rendering enabled: {}", m_EnableDynamicRendering);
     Logger::Log::Info("  Bindless resources: {} (max textures: {})", m_Capabilities.supportsBindlessResources,
                       m_Capabilities.maxBindlessTextures);
@@ -5851,16 +5951,9 @@ void VulkanDevice::DestroyTexture(TextureHandle handle)
 // strictly greater. The retire sweep in BeginFrame frees entries early once a
 // queue has drained, so tagging forward can never strand them.
 //
-// ONE submit ahead is sufficient only because recording and submission are
-// interleaved: RGFrame::RecordAndSubmit walks one submission at a time, ending
-// and submitting each command list before recording the next (RGRecord.cpp).
-// So at any destroy, every command buffer already recorded has already been
-// submitted at a value <= that queue's context counter, and the single open one
-// lands in the +1 submit. A recorder that buffered several submissions and
-// issued them together would break that: the tag would cover the first of them
-// and not the rest. GE_PARALLEL_RECORD is the one path that pre-records ahead
-// (pass interiors into secondaries, before the submission walk); it is
-// off by default and its secondaries are graphics-queue render passes.
+// NEXT covers only the first submit after a destroy, but a destroy during declare comes before every submit of its
+// frame (async compute splits graphics, RGSubmission.cpp; job workers record ahead). So the tags also await
+// the frame's end: the BeginFrame sweep raises them to each queue's last signalled value (QueueTimelineProgress::CloseFrame).
 //
 // Tags are derived here rather than mirrored in members: the next submit on a queue signals
 // that queue's last signalled value + 1, so a cached "next" would only add a second place for
@@ -5880,11 +5973,11 @@ QueueRetireTags VulkanDevice::NextSubmitTagsLocked() const
     // "+1" names a single future submit rather than an ambiguous one. It does NOT reserve that
     // value for this destroy: the read here is unlocked, so any submit on that queue between
     // now and the destroy's own referencing submit takes it, and the tag then names work that
-    // does not reference the resource. The paragraph above is the argument that no such submit
-    // interposes — it holds only for the interleaved record-then-submit walk described there.
+    // does not reference the resource. The tags await the frame's end for that reason: the
+    // retire sweep raises them past every submit of the frame before they can retire.
     return {SubmitContextFor(QueueType::Graphics).LastSignalled() + 1,
             SubmitContextFor(QueueType::Compute).LastSignalled() + 1,
-            SubmitContextFor(QueueType::Transfer).LastSignalled() + 1};
+            SubmitContextFor(QueueType::Transfer).LastSignalled() + 1, /*awaitsFrameEnd=*/true};
 }
 
 void VulkanDevice::QueueDeferredBufferDestroy(BufferHandle handle)
@@ -6863,8 +6956,8 @@ void VulkanDevice::UpdateBuffer(BufferHandle handle, size_t offset, size_t size,
                     ExecuteCommandListsTracked(std::vector<CommandList*>{cmd.get()}).transfer;
                 if (copyToken.value != 0)
                 {
-                    // The next graphics and compute submits wait on this value (PendingUploadWait).
-                    SubmitContextFor(QueueType::Transfer).PublishUpload(copyToken.value);
+                    // The next graphics and compute submits wait on this value (PendingUploadWaits).
+                    SubmitContextFor(QueueType::Transfer).PublishUpload(UploadKind::Buffer, copyToken.value);
                     // Store the timeline the token names — the one the copy actually signalled.
                     // It is the graphics timeline when no dedicated transfer queue exists, and
                     // the compute one when compute and transfer share a family, so recording
@@ -7022,10 +7115,12 @@ const QueueSubmitContext& VulkanDevice::SubmitContextFor(QueueType queue) const
     return *m_SubmitContextByRole[QueueOrdinal(queue)];
 }
 
-VulkanDevice::UploadWait VulkanDevice::PendingUploadWait(const QueueSubmitContext& context) const
+UploadWaits VulkanDevice::PendingUploadWaits(QueueType role) const
 {
-    const QueueSubmitContext& uploadContext = SubmitContextFor(QueueType::Transfer);
-    return {uploadContext.TimelineSemaphore(), context.UploadWaitFor(uploadContext.LatestUpload())};
+    // A transfer submit samples no texture. A wait there would hold a staging copy behind the graphics queue.
+    const QueueSubmitContext* textures =
+        role == QueueType::Compute ? &SubmitContextFor(QueueType::Graphics) : nullptr;
+    return OwedUploadWaits(SubmitContextFor(role), SubmitContextFor(QueueType::Transfer), textures);
 }
 
 void VulkanDevice::RouteSubmittedCommandList(VulkanCommandList* list, SemaphoreHandle timeline,
@@ -7058,11 +7153,22 @@ void VulkanDevice::RouteSubmittedCommandList(VulkanCommandList* list, SemaphoreH
         }
     }
 
+    if (m_AccelerationStructures && timeline.IsValid() && timelineValue != 0)
+    {
+        const GpuSyncToken token{timeline, timelineValue};
+        for (uint64_t batchId : list->GetCompactionRecordBatches())
+            m_AccelerationStructures->OnCompactionSubmitted(batchId, token);
+    }
+
     // Nulls the list's buffer, so the destructor can no longer recycle a buffer the GPU is
     // still executing. Pairing this with the routing above is what makes "submitted" and
     // "tagged for retirement" one step rather than two a mid-frame return can separate.
     list->OnSubmitted();
 }
+
+// The command lists one QueueSubmit holds without a heap allocation. A render graph submission
+// has one list per pass that records on a worker and one between each two of them.
+static constexpr size_t kInlineSubmitLists = 64;
 
 bool VulkanDevice::QueueSubmit(QueueType queue,
                                const std::vector<CommandList*>& cmdLists,
@@ -7081,8 +7187,8 @@ bool VulkanDevice::QueueSubmit(QueueType queue,
     // per-frame submit. This is the editor's real graphics submit path
     // (RGFrame::RecordAndSubmit -> QueueSubmit). ExecuteCommandLists is the other
     // one, and it is not confined to bring-up: TextureService::GetOrUpload reaches
-    // it from ECS extraction workers (and, under GE_PARALLEL_RECORD, render-graph
-    // record workers) via UploadTexturesBatched. Both route through
+    // it from ECS extraction workers and render-graph record workers via
+    // UploadTexturesBatched. Both route through
     // OnDeviceLostObserved. Forced loss targets the graphics queue only (matches
     // the design's "graphics submit").
     auto classifyQueueSubmit = [&](VkResult& res)
@@ -7126,8 +7232,8 @@ bool VulkanDevice::QueueSubmit(QueueType queue,
     // Keep the lists alongside their buffers: only the lists whose buffers actually reach
     // vkQueueSubmit may be routed for retirement, and they must be routed against that submit's
     // value. Collecting them together is what keeps the two sets from drifting apart.
-    InlineVector<VkCommandBuffer, 8> cbs;
-    InlineVector<VulkanCommandList*, 8> submittedLists;
+    InlineVector<VkCommandBuffer, kInlineSubmitLists> cbs;
+    InlineVector<VulkanCommandList*, kInlineSubmitLists> submittedLists;
     cbs.Reserve(cmdLists.size());
     submittedLists.Reserve(cmdLists.size());
     for (auto* cl : cmdLists)
@@ -7213,7 +7319,7 @@ bool VulkanDevice::QueueSubmit(QueueType queue,
             info.stageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
             waitInfos.PushBack(info);
         }
-        InlineVector<VkCommandBufferSubmitInfo, 8> cbInfos;
+        InlineVector<VkCommandBufferSubmitInfo, kInlineSubmitLists> cbInfos;
         cbInfos.Reserve(cbs.Size());
         for (auto cb : cbs)
         {
@@ -7264,8 +7370,8 @@ bool VulkanDevice::QueueSubmit(QueueType queue,
             submit.signalSemaphoreInfoCount =
                 (uint32_t)(signalValue != 0 ? signalInfos.Size() : ownSignalSlot);
 
-            const UploadWait uploadWait = PendingUploadWait(submitContext);
-            if (uploadWait.Value != 0)
+            const UploadWaits uploadWaits = PendingUploadWaits(queue);
+            for (const UploadWait& uploadWait : uploadWaits)
             {
                 VkSemaphoreSubmitInfo info{};
                 info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
@@ -7281,8 +7387,8 @@ bool VulkanDevice::QueueSubmit(QueueType queue,
             // Answer taken before classification, which rewrites submitRes to
             // VK_ERROR_DEVICE_LOST under fault injection.
             const bool submitSucceeded = submitRes == VK_SUCCESS;
-            if (submitSucceeded && uploadWait.Value != 0)
-                submitContext.NoteUploadWaited(uploadWait.Value);
+            if (submitSucceeded)
+                submitContext.NoteUploadsWaited(uploadWaits);
             classifyQueueSubmit(submitRes);
             return submitSucceeded;
         });
@@ -7377,8 +7483,8 @@ bool VulkanDevice::QueueSubmit(QueueType queue,
             tsi.signalSemaphoreValueCount = signalCount;
             submit.signalSemaphoreCount = signalCount;
 
-            const UploadWait uploadWait = PendingUploadWait(submitContext);
-            if (uploadWait.Value != 0)
+            const UploadWaits uploadWaits = PendingUploadWaits(queue);
+            for (const UploadWait& uploadWait : uploadWaits)
             {
                 waitSems.PushBack(uploadWait.Semaphore);
                 waitValues.PushBack(uploadWait.Value);
@@ -7394,8 +7500,8 @@ bool VulkanDevice::QueueSubmit(QueueType queue,
             // Answer taken before classification, which rewrites submitRes to
             // VK_ERROR_DEVICE_LOST under fault injection.
             const bool submitSucceeded = submitRes == VK_SUCCESS;
-            if (submitSucceeded && uploadWait.Value != 0)
-                submitContext.NoteUploadWaited(uploadWait.Value);
+            if (submitSucceeded)
+                submitContext.NoteUploadsWaited(uploadWaits);
             classifyQueueSubmit(submitRes);
             return submitSucceeded;
         });
@@ -7583,40 +7689,6 @@ std::unique_ptr<CommandList> VulkanDevice::CreateCommandList(QueueType queue)
     return cl;
 }
 
-std::unique_ptr<CommandList> VulkanDevice::CreateSecondaryCommandList(QueueType queue)
-{
-    VkCommandBuffer cmd = AcquireThreadSecondaryCmdBuffer(queue);
-    if (cmd == VK_NULL_HANDLE) return nullptr;
-    auto* entry = t_CachedPool.entry;
-    VkCommandPool pool = entry->graphicsPool;
-    if (queue == QueueType::Compute && entry->computePool)
-        pool = entry->computePool;
-    else if (queue == QueueType::Transfer && entry->transferPool)
-        pool = entry->transferPool;
-    auto cl = std::make_unique<VulkanCommandList>(this, queue, cmd, pool);
-    cl->SetThreadPoolOwner(entry);
-    return cl;
-}
-
-void VulkanDevice::RetireSecondaryCommandLists(CommandList* const* lists, uint32_t count)
-{
-    for (uint32_t i = 0; i < count; ++i)
-    {
-        auto* vcl = static_cast<VulkanCommandList*>(lists[i]);
-        if (!vcl) continue;
-        VkCommandBuffer cb = vcl->GetVkCommandBuffer();
-        auto* threadPool = static_cast<ThreadCommandPoolEntry*>(vcl->GetThreadPoolOwner());
-        if (threadPool && cb != VK_NULL_HANDLE)
-        {
-            int ord = QueueOrdinal(vcl->GetQueueType());
-            std::lock_guard<std::mutex> lock(threadPool->recycleMutex);
-            threadPool->usedCmdPerFrame[m_CurrentFrame][ThreadCommandPoolEntry::kLevelSecondary][ord]
-                .push_back(cb);
-        }
-        vcl->OnSubmitted(); // Null out CB so destructor doesn't double-recycle
-    }
-}
-
 // Number of VkCommandBuffers to batch-allocate when the per-frame pool runs dry.
 // Larger values front-load driver overhead and reduce per-frame allocation spikes.
 static constexpr uint32_t kCmdBufferBatchAllocCount = 32;
@@ -7754,11 +7826,11 @@ VkCommandBuffer VulkanDevice::AcquireThreadCmdBuffer(IDevice::QueueType queue)
     // The lock is uncontended in the common case (no cross-thread destroyers).
     {
         std::lock_guard<std::mutex> lock(entry->recycleMutex);
-        auto& primaryFree = entry->freeCmd[ThreadCommandPoolEntry::kLevelPrimary][ord];
-        if (!primaryFree.empty())
+        auto& freeList = entry->freeCmd[ord];
+        if (!freeList.empty())
         {
-            VkCommandBuffer cmd = primaryFree.back();
-            primaryFree.pop_back();
+            VkCommandBuffer cmd = freeList.back();
+            freeList.pop_back();
             return cmd;
         }
     }
@@ -7790,61 +7862,13 @@ VkCommandBuffer VulkanDevice::AcquireThreadCmdBuffer(IDevice::QueueType queue)
 
     {
         std::lock_guard<std::mutex> lock(entry->recycleMutex);
-        auto& primaryFree = entry->freeCmd[ThreadCommandPoolEntry::kLevelPrimary][ord];
-        primaryFree.reserve(primaryFree.size() + kCmdBufferBatchAllocCount - 1);
+        auto& freeList = entry->freeCmd[ord];
+        freeList.reserve(freeList.size() + kCmdBufferBatchAllocCount - 1);
         for (uint32_t i = 1; i < kCmdBufferBatchAllocCount; ++i)
-            primaryFree.push_back(cmds[i]);
+            freeList.push_back(cmds[i]);
     }
 
     return cmds[0];
-}
-
-VkCommandBuffer VulkanDevice::AcquireThreadSecondaryCmdBuffer(IDevice::QueueType queue)
-{
-    auto* entry = AcquireThreadPoolEntry(queue);
-    if (!entry)
-        return VK_NULL_HANDLE;
-    int ord = QueueOrdinal(queue);
-
-    // Reuse a recycled secondary from this thread's pool if one is available.
-    // BeginSecondary resets the buffer before recording, so a returned-but-unreset
-    // CB is fine. The recycleMutex guards a CL destructor pushing from another thread.
-    {
-        std::lock_guard<std::mutex> lock(entry->recycleMutex);
-        auto& secondaryFree = entry->freeCmd[ThreadCommandPoolEntry::kLevelSecondary][ord];
-        if (!secondaryFree.empty())
-        {
-            VkCommandBuffer cmd = secondaryFree.back();
-            secondaryFree.pop_back();
-            return cmd;
-        }
-    }
-
-    // Determine which pool to use.
-    // When transfer and compute share the same queue family, transferPool is NULL and
-    // we must fall back to computePool (not graphicsPool) to avoid a queue-family mismatch.
-    VkCommandPool pool = entry->graphicsPool;
-    if (queue == IDevice::QueueType::Compute && entry->computePool)
-        pool = entry->computePool;
-    else if (queue == IDevice::QueueType::Transfer)
-        pool = entry->transferPool ? entry->transferPool : (entry->computePool ? entry->computePool : entry->graphicsPool);
-
-    // Miss: allocate a fresh secondary. Recycled secondaries re-enter
-    // freeCmd[secondary] via RetireSecondaryCommandLists + RecycleThreadPoolsForFrame,
-    // so after warm-up the freelist above absorbs steady-state demand.
-    VkCommandBufferAllocateInfo ai{};
-    ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    ai.commandPool = pool;
-    ai.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
-    ai.commandBufferCount = 1;
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    VkResult result = vkAllocateCommandBuffers(m_Device, &ai, &cmd);
-    if (result != VK_SUCCESS)
-    {
-        Logger::Log::Error("VulkanDevice: Failed to allocate secondary command buffer");
-        return VK_NULL_HANDLE;
-    }
-    return cmd;
 }
 
 void VulkanDevice::RecycleThreadPoolsForFrame(uint32_t frameSlot)
@@ -7853,18 +7877,15 @@ void VulkanDevice::RecycleThreadPoolsForFrame(uint32_t frameSlot)
     for (auto& entry : m_ThreadPools)
     {
         std::lock_guard<std::mutex> rlock(entry->recycleMutex);
-        for (int lvl = 0; lvl < ThreadCommandPoolEntry::kLevelCount; ++lvl)
+        for (int q = 0; q < 3; ++q)
         {
-            for (int q = 0; q < 3; ++q)
-            {
-                auto& used = entry->usedCmdPerFrame[frameSlot][lvl][q];
-                if (used.empty())
-                    continue;
-                auto& free = entry->freeCmd[lvl][q];
-                free.reserve(free.size() + used.size());
-                free.insert(free.end(), used.begin(), used.end());
-                used.clear();
-            }
+            auto& used = entry->usedCmdPerFrame[frameSlot][q];
+            if (used.empty())
+                continue;
+            auto& free = entry->freeCmd[q];
+            free.reserve(free.size() + used.size());
+            free.insert(free.end(), used.begin(), used.end());
+            used.clear();
         }
     }
 }
@@ -7993,13 +8014,12 @@ VulkanDevice::ExecuteCommandListsTracked(const std::vector<CommandList*>& comman
 
         VkSemaphore signalSem[1] = {context.TimelineSemaphore()};
         uint64_t signalVal[1] = {};
-        VkSemaphore waitSem[1] = {};
-        uint64_t waitVal[1] = {};
-        const VkPipelineStageFlags waitStage[1] = {VK_PIPELINE_STAGE_ALL_COMMANDS_BIT};
+        InlineVector<VkSemaphore, kUploadKindCount> waitSems;
+        InlineVector<uint64_t, kUploadKindCount> waitValues;
+        InlineVector<VkPipelineStageFlags, kUploadKindCount> waitStages;
         VkTimelineSemaphoreSubmitInfo tsInfo{};
         tsInfo.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
         tsInfo.pSignalSemaphoreValues = signalVal;
-        tsInfo.pWaitSemaphoreValues = waitVal;
 
         const QueueSubmitContext::SubmitResult submitted =
             SubmitBatchToQueue(context, lists, [&](uint64_t signalValue)
@@ -8014,20 +8034,25 @@ VulkanDevice::ExecuteCommandListsTracked(const std::vector<CommandList*>& comman
             }
             // The staging copies go through the transfer batch: a wait there would hold each
             // upload behind the one before it.
-            const UploadWait uploadWait = role != QueueType::Transfer ? PendingUploadWait(context) : UploadWait{};
-            if (uploadWait.Value != 0)
+            const UploadWaits uploadWaits = role != QueueType::Transfer ? PendingUploadWaits(role) : UploadWaits{};
+            for (const UploadWait& uploadWait : uploadWaits)
             {
-                waitSem[0] = uploadWait.Semaphore;
-                waitVal[0] = uploadWait.Value;
+                waitSems.PushBack(uploadWait.Semaphore);
+                waitValues.PushBack(uploadWait.Value);
+                waitStages.PushBack(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+            }
+            if (!uploadWaits.Empty())
+            {
                 si.pNext = &tsInfo;
-                tsInfo.waitSemaphoreValueCount = 1;
-                si.waitSemaphoreCount = 1;
-                si.pWaitSemaphores = waitSem;
-                si.pWaitDstStageMask = waitStage;
+                tsInfo.waitSemaphoreValueCount = static_cast<uint32_t>(waitValues.Size());
+                tsInfo.pWaitSemaphoreValues = waitValues.begin();
+                si.waitSemaphoreCount = static_cast<uint32_t>(waitSems.Size());
+                si.pWaitSemaphores = waitSems.begin();
+                si.pWaitDstStageMask = waitStages.begin();
             }
             const bool submitSucceeded = vkQueueSubmit(context.Queue(), 1, &si, VK_NULL_HANDLE) == VK_SUCCESS;
-            if (submitSucceeded && uploadWait.Value != 0)
-                context.NoteUploadWaited(uploadWait.Value);
+            if (submitSucceeded)
+                context.NoteUploadsWaited(uploadWaits);
             return submitSucceeded;
         });
 
@@ -8044,11 +8069,12 @@ VulkanDevice::ExecuteCommandListsTracked(const std::vector<CommandList*>& comman
         submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 
         // Wait arrays: the binary acquire wait first when this submit consumes it, then the
-        // upload wait. A binary entry takes value 0, which the timeline info ignores. They
+        // upload waits. A binary entry takes value 0, which the timeline info ignores. They
         // outlive the vkQueueSubmit call, so they share the scope of submitInfo.
-        VkSemaphore waitSemaphores[2] = {};
-        VkPipelineStageFlags waitStages[2] = {};
-        uint64_t waitValues[2] = {};
+        constexpr size_t kMaxWaits = 1 + kUploadKindCount;
+        VkSemaphore waitSemaphores[kMaxWaits] = {};
+        VkPipelineStageFlags waitStages[kMaxWaits] = {};
+        uint64_t waitValues[kMaxWaits] = {};
         uint32_t waitCount = 0;
 
         if (m_Swapchain != VK_NULL_HANDLE && m_AcquiredThisFrame && !m_WaitedOnImageAvailableThisFrame &&
@@ -8083,6 +8109,11 @@ VulkanDevice::ExecuteCommandListsTracked(const std::vector<CommandList*>& comman
         timelineInfo.pSignalSemaphoreValues = signalValues;
         timelineInfo.pWaitSemaphoreValues = waitValues;
 
+        // A texture upload is made of copies and image barriers, in one submit or in more. The compute submits after
+        // this one wait on its value, so compute reads the whole upload.
+        const bool uploadsTextures = std::any_of(gfxLists.begin(), gfxLists.end(), [](const VulkanCommandList* list)
+                                                 { return list->RecordedTextureLayouts(); });
+
         // Fault injection overrides the result AFTER the chokepoint has published: the real
         // submit succeeded, so the GPU will signal that value, and withholding it would hand
         // the same value to the next submit.
@@ -8099,8 +8130,8 @@ VulkanDevice::ExecuteCommandListsTracked(const std::vector<CommandList*>& comman
                 submitInfo.pSignalSemaphores = signalSemaphores;
             }
             uint32_t submitWaitCount = waitCount;
-            const UploadWait uploadWait = PendingUploadWait(graphicsContext);
-            if (uploadWait.Value != 0)
+            const UploadWaits uploadWaits = PendingUploadWaits(QueueType::Graphics);
+            for (const UploadWait& uploadWait : uploadWaits)
             {
                 waitSemaphores[submitWaitCount] = uploadWait.Semaphore;
                 waitValues[submitWaitCount] = uploadWait.Value;
@@ -8113,9 +8144,13 @@ VulkanDevice::ExecuteCommandListsTracked(const std::vector<CommandList*>& comman
             submitInfo.pWaitSemaphores = submitWaitCount != 0 ? waitSemaphores : nullptr;
             submitInfo.pWaitDstStageMask = submitWaitCount != 0 ? waitStages : nullptr;
             result = vkQueueSubmit(graphicsContext.Queue(), 1, &submitInfo, VK_NULL_HANDLE);
-            if (result == VK_SUCCESS && uploadWait.Value != 0)
-                graphicsContext.NoteUploadWaited(uploadWait.Value);
-            return result == VK_SUCCESS;
+            if (result != VK_SUCCESS)
+                return false;
+            graphicsContext.NoteUploadsWaited(uploadWaits);
+            // Under the queue lock, so a rebuild cannot restart the timeline between the submit and the publish.
+            if (uploadsTextures && signalValue != 0)
+                graphicsContext.PublishUpload(UploadKind::Texture, signalValue);
+            return true;
         });
 
         const uint64_t graphicsTimelineSignalValue = submitted.SignalledValue;
@@ -8299,7 +8334,75 @@ void VulkanDevice::OnDeviceLostObserved(const char* site, VkResult result, bool 
         // execution stopped, these say WHAT the hardware faulted on. Must happen
         // before any rebuild disposes the lost device.
         ReportDeviceFaultOnLoss(deviceActuallyLost);
+        AppendDeviceLossReportFile(site, result, deviceActuallyLost);
     }
+}
+
+void VulkanDevice::AppendDeviceLossReportFile(const char* site, VkResult result, bool deviceActuallyLost) const
+{
+    // The log drains on a thread of its own, so a process that ends right after a loss can drop
+    // the report. The file is written and closed on this edge.
+    const char* path = std::getenv("GE_VK_DEVICE_LOSS_REPORT_FILE");
+    if (path == nullptr || path[0] == '\0')
+        return;
+    std::ofstream file(PathFromUtf8(path), std::ios::app);
+    file << "device lost observed at " << site << " (VkResult=" << static_cast<int>(result)
+         << (deviceActuallyLost ? "" : ", not reported by the driver") << ")\n"
+         << "recent GPU markers (recorded, newest last): " << DumpRecentDiagnosticMarkers() << "\n"
+         << "GPU checkpoints: " << m_LastGpuCheckpointReport << "\n"
+         << "device fault records: " << m_LastDeviceFaultReport << "\n";
+    if (!file)
+        Logger::Log::Error("VulkanDevice: the device-loss report could not be written to '{}'; make sure that its "
+                           "folder exists and that this process can write there, or set "
+                           "GE_VK_DEVICE_LOSS_REPORT_FILE to such a path",
+                           path);
+}
+
+void VulkanDevice::ObserveIdleWaitFailure(VkResult result, bool synthesized)
+{
+    const bool lossReported = result == VK_ERROR_DEVICE_LOST;
+    const bool lossUnreported = !lossReported && SampleQueueTimelines().CompletedIsImpossible();
+    if ((lossReported || lossUnreported) && m_RecoveryEnabled)
+    {
+        OnDeviceLostObserved("global idle wait", result, /*deviceActuallyLost=*/lossReported && !synthesized);
+    }
+}
+
+void VulkanDevice::ArmAddressBindingRecord()
+{
+    if (!ParseGpuCheckpointsEnabled(std::getenv("GE_VK_GPU_CHECKPOINTS")))
+    {
+        m_AddressBindingRecordState = AddressBindingRecordState::Off;
+        return;
+    }
+    if (!m_AddressBindingReportEnabledAtInit)
+    {
+        m_AddressBindingRecordState = AddressBindingRecordState::Unavailable;
+        LogStartupReportLine(m_StatesStartupReportAtInfo,
+                             "VulkanDevice: GPU address record UNAVAILABLE (no VK_EXT_device_address_binding_report "
+                             "on this device) — a device loss will not name its fault addresses");
+        return;
+    }
+    // A rebuild gives the device a new address space: ranges of the lost device name nothing.
+    if (m_AddressBindingRecord)
+        m_AddressBindingRecord->Clear();
+    else
+        m_AddressBindingRecord = std::make_unique<GpuAddressBindingRecord>(kAddressBindingRecordCapacity);
+    if (m_AddressBindingMessenger == VK_NULL_HANDLE)
+        m_AddressBindingMessenger = CreateAddressBindingMessenger(m_Instance, *m_AddressBindingRecord);
+    if (m_AddressBindingMessenger == VK_NULL_HANDLE)
+    {
+        m_AddressBindingRecordState = AddressBindingRecordState::Unavailable;
+        Logger::Log::Warning("VulkanDevice: the address-binding messenger could not be created — a device loss "
+                             "will not name its fault addresses");
+        return;
+    }
+    m_AddressBindingRecordState = AddressBindingRecordState::Armed;
+    LogStartupReportLine(m_StatesStartupReportAtInfo,
+                         "VulkanDevice: GPU address record ARMED (GE_VK_GPU_CHECKPOINTS, "
+                         "VK_EXT_device_address_binding_report, {} events) — a device loss names the objects "
+                         "that hold or held each fault address",
+                         kAddressBindingRecordCapacity);
 }
 
 void VulkanDevice::ReportDeviceFaultOnLoss(bool deviceActuallyLost)
@@ -8325,8 +8428,14 @@ void VulkanDevice::ReportDeviceFaultOnLoss(bool deviceActuallyLost)
                            "no faulting address can be reported for this loss");
         return;
     }
-    m_LastDeviceFaultReport = QueryAndFormatDeviceFault(m_FpGetDeviceFaultInfoEXT, m_Device);
+    std::vector<DeviceFaultAddressRange> faultRanges;
+    m_LastDeviceFaultReport = QueryAndFormatDeviceFault(m_FpGetDeviceFaultInfoEXT, m_Device, &faultRanges);
     Logger::Log::Error("VulkanDevice: device fault records: {}", m_LastDeviceFaultReport);
+    const std::vector<std::string> nameLines =
+        DescribeFaultAddresses(faultRanges, m_AddressBindingRecordState, m_AddressBindingRecord.get());
+    for (const std::string& line : nameLines)
+        Logger::Log::Error("VulkanDevice: fault address names: {}", line);
+    m_LastDeviceFaultReport = std::format("{}; {}", m_LastDeviceFaultReport, Join(nameLines, "; "));
 }
 
 void VulkanDevice::NoteDeviceLostOnWorkerThread()
@@ -8472,9 +8581,16 @@ bool VulkanDevice::BeginFrame()
         }
     }
 
+    // Before the frame uses the swapchain: SetVsync can be called at any time, also inside a frame.
+    FollowVsyncChange();
+
     // Frame serial for validation-stats first/last-occurrence stamps (relaxed atomic).
     if (m_ValidationStats)
         m_ValidationStats->NoteFrameBegin();
+    // The address record stamps later range changes with this BeginFrame ordinal; the
+    // retirement frame counter below advances once per BeginFrame.
+    if (m_AddressBindingRecord)
+        m_AddressBindingRecord->SetFrame(m_WindowTargetRetirementFrameCounter + 1);
 
     // Fault-injection frame ordinal (zero cost when inert).
     if (m_FaultInjection.Active())
@@ -8777,8 +8893,8 @@ bool VulkanDevice::BeginFrame()
     // Retire deferred resources once EVERY queue that could reference them has
     // passed its tag. Producers are concurrent: sample the timelines outside the
     // deferral lock, partition each queue under it, then destroy after releasing
-    // it. Sound only because this runs at BeginFrame, with no frame mid-recording,
-    // so every recorded submit has already been issued.
+    // it. Sound only at BeginFrame, with no frame mid-recording: every recorded submit
+    // is issued, so CloseFrame can raise each entry to its frame's last submit.
     if (HasGraphicsTimelineSemaphore())
     {
         const QueueTimelineProgress progress = SampleQueueTimelines();
@@ -8814,7 +8930,8 @@ bool VulkanDevice::BeginFrame()
                 size_t write = 0;
                 for (size_t read = 0; read < deferred.size(); ++read)
                 {
-                    const auto& entry = deferred[read];
+                    auto& entry = deferred[read];
+                    progress.CloseFrame(entry.tags);
                     if (progress.Retires(entry.tags))
                     {
                         retired.push_back(entry.handle);
@@ -8879,19 +8996,11 @@ bool VulkanDevice::BeginFrame()
 
     // Reset debug ownership-transfer counter per frame
     m_DebugOwnershipTransfers = 0;
-    // Reset debug pipeline bind counters per frame
-    m_DebugPipelineBindGraphics = 0;
-    m_DebugPipelineBindCompute = 0;
-
     // Reset debug pipeline barrier call counter per frame
     m_DebugPipelineBarrier2Calls = 0;
 
-    // Reset descriptor bind counters per frame
-    for (int i = 0; i < 8; ++i)
-    {
-        m_DebugDescBindGraphics[i] = 0;
-        m_DebugDescBindCompute[i] = 0;
-    }
+    // Reset the pipeline and descriptor bind counters per frame
+    DebugResetBindCounters();
 
     m_AcquireSemaphoreThisFrame = VK_NULL_HANDLE;
 
@@ -8963,10 +9072,15 @@ void VulkanDevice::WaitForIdle()
     FlushDeferredResourcesAndCompactLiveTracking();
 }
 
-const VulkanPipelineCache::Statistics& VulkanDevice::GetVkDiskPipelineCacheStatistics() const
+IPipelineCache::Statistics VulkanDevice::GetDiskPipelineCacheStatistics() const
 {
-    static VulkanPipelineCache::Statistics emptyStats{};
-    return m_VkDiskPipelineCache ? m_VkDiskPipelineCache->GetStatistics() : emptyStats;
+    return m_PipelineCacheIface ? m_PipelineCacheIface->GetStatistics() : IPipelineCache::Statistics{};
+}
+
+void VulkanDevice::SaveDiskPipelineCache()
+{
+    if (m_VkDiskPipelineCache)
+        m_VkDiskPipelineCache->SaveCache();
 }
 
 // Centralized present-time transition recording. Uses tracked swapchain image
@@ -9248,12 +9362,8 @@ void VulkanDevice::RouteThreadPoolCmdBufferForRecycle(ThreadCommandPoolEntry* po
         return;
     }
 
-    // Submitted thread-pool CBs are always primary-level — secondaries are executed
-    // via vkCmdExecuteCommands, never queue-submitted — so they recycle to the
-    // primary bucket (both here and in the timeline-deferred path above).
     std::lock_guard<std::mutex> rlock(pool->recycleMutex);
-    pool->usedCmdPerFrame[m_CurrentFrame][ThreadCommandPoolEntry::kLevelPrimary][freeListOrdinal]
-        .push_back(cb);
+    pool->usedCmdPerFrame[m_CurrentFrame][freeListOrdinal].push_back(cb);
 }
 
 void VulkanDevice::RetireDeferredRecycleCommandBuffers()
@@ -9305,8 +9415,7 @@ void VulkanDevice::RetireDeferredRecycleCommandBuffers()
         if (!entry.pool || entry.commandBuffer == VK_NULL_HANDLE)
             continue;
         std::lock_guard<std::mutex> rlock(entry.pool->recycleMutex);
-        entry.pool->freeCmd[ThreadCommandPoolEntry::kLevelPrimary][entry.freeListOrdinal]
-            .push_back(entry.commandBuffer);
+        entry.pool->freeCmd[entry.freeListOrdinal].push_back(entry.commandBuffer);
     }
 }
 
@@ -9417,7 +9526,7 @@ void VulkanDevice::Present()
     // Present only if an image was acquired this frame and the image index is valid
     // for BOTH arrays it indexes: a CreateSwapchain that fails between sizing the
     // images and sizing the semaphores leaves a live swapchain whose image count the
-    // semaphore vector does not match, and SetVsync discards that failure.
+    // semaphore vector does not match, and FollowVsyncChange discards that failure.
     if (!m_AcquiredThisFrame || m_CurrentSwapchainImage >= m_SwapchainImages.size() ||
         m_CurrentSwapchainImage >= m_PresentReadySemaphores.size())
     {
@@ -9441,6 +9550,7 @@ void VulkanDevice::Present()
         {
             VkCommandBufferBeginInfo begin{};
             begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             vkBeginCommandBuffer(cmd, &begin);
             // Transition swapchain image for this frame
             VkImage image = m_SwapchainImages[m_CurrentSwapchainImage];
@@ -9633,6 +9743,8 @@ VulkanDevice::WindowTargetState VulkanDevice::CaptureWindowTargetState() const
     state.swapchainColorSpace = m_SwapchainColorSpace;
     state.swapchainExtent = m_SwapchainExtent;
     state.swapchainSupportsReadback = m_SwapchainSupportsReadback;
+    state.swapchainPresentMode = m_SwapchainPresentMode;
+    state.swapchainVsync = m_SwapchainVsync;
     state.hdrState = m_HdrState;
     state.swapchainRenderPass = m_SwapchainRenderPass;
     state.swapchainFramebuffers = m_SwapchainFramebuffers;
@@ -9657,6 +9769,8 @@ void VulkanDevice::ApplyWindowTargetState(const WindowTargetState& state)
     m_SwapchainColorSpace = state.swapchainColorSpace;
     m_SwapchainExtent = state.swapchainExtent;
     m_SwapchainSupportsReadback = state.swapchainSupportsReadback;
+    m_SwapchainPresentMode = state.swapchainPresentMode;
+    m_SwapchainVsync = state.swapchainVsync;
     m_HdrState = state.hdrState;
     m_SwapchainRenderPass = state.swapchainRenderPass;
     m_SwapchainFramebuffers = state.swapchainFramebuffers;
@@ -9684,6 +9798,8 @@ void VulkanDevice::ResetWindowTargetMembers()
     m_SwapchainImageFormat = VK_FORMAT_UNDEFINED;
     m_SwapchainColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     m_SwapchainSupportsReadback = false;
+    m_SwapchainPresentMode = VK_PRESENT_MODE_FIFO_KHR;
+    m_SwapchainVsync = false;
     m_HdrState.activeMode = HdrOutputMode::Off;
     m_SwapchainExtent = {0, 0};
     m_SwapchainRenderPass = VK_NULL_HANDLE;
@@ -9738,7 +9854,7 @@ bool VulkanDevice::IsPreviousFrameGraphicsComplete() const
     // GetTimelineSemaphoreValue). The graphics context's last signalled value is
     // what the most recent graphics submission signals; when the GPU has reached
     // it, that submission — and any per-frame GPU->CPU copy it carried (e.g. the
-    // scatter cursor readback) — is complete. Nothing submitted yet ⇒ no stale
+    // scatter stats readback) — is complete. Nothing submitted yet ⇒ no stale
     // mirror to guard. Never waits.
     const uint64_t submitted = SubmitContextFor(QueueType::Graphics).LastSignalled();
     if (!HasGraphicsTimelineSemaphore() || submitted == 0)
@@ -10008,29 +10124,39 @@ bool VulkanDevice::EnsureGlobalGpuIdle(uint64_t timeoutNs)
     const uint64_t graphicsSubmitted = SubmitContextFor(QueueType::Graphics).LastSignalled();
     if (HasGraphicsTimelineSemaphore() && graphicsSubmitted > 0)
     {
-        if (!WaitTimelineSemaphoreValue(m_GraphicsTimeline, graphicsSubmitted, timeoutNs))
+        const TimelineWaitOutcome outcome = WaitTimelineSemaphore(m_GraphicsTimeline, graphicsSubmitted, timeoutNs);
+        if (outcome == TimelineWaitOutcome::DeviceLost)
         {
-            if (timeoutNs == 0)
-            {
-                return false;
-            }
+            ObserveIdleWaitFailure(VK_ERROR_DEVICE_LOST, /*synthesized=*/false);
+            return false;
+        }
+        if (outcome != TimelineWaitOutcome::Completed && timeoutNs == 0)
+        {
+            return false;
         }
     }
 
-    if (m_GraphicsQueue && vkQueueWaitIdle(m_GraphicsQueue) != VK_SUCCESS)
+    // The present queue often is the graphics queue; it is waited once.
+    const VkQueue queues[] = {m_GraphicsQueue, m_ComputeQueue, m_TransferQueue,
+                              m_PresentQueue != m_GraphicsQueue ? m_PresentQueue : VK_NULL_HANDLE};
+    for (const VkQueue queue : queues)
     {
-        return false;
+        if (queue == VK_NULL_HANDLE)
+            continue;
+        const VkResult result = vkQueueWaitIdle(queue);
+        if (result != VK_SUCCESS)
+        {
+            ObserveIdleWaitFailure(result, /*synthesized=*/false);
+            return false;
+        }
     }
-    if (m_ComputeQueue && vkQueueWaitIdle(m_ComputeQueue) != VK_SUCCESS)
+    // GE_VK_FORCE_DEVICE_LOST=idle:<N>: the waits above ran; their result reads as a loss.
+    if (m_FaultInjection.Active() && m_FaultInjection.ShouldForceLostAtIdleWait(m_FaultFrameCounter))
     {
-        return false;
-    }
-    if (m_TransferQueue && vkQueueWaitIdle(m_TransferQueue) != VK_SUCCESS)
-    {
-        return false;
-    }
-    if (m_PresentQueue && m_PresentQueue != m_GraphicsQueue && vkQueueWaitIdle(m_PresentQueue) != VK_SUCCESS)
-    {
+        Logger::Log::Warning("VulkanDevice: [fault-injection] forcing DEVICE_LOST at global idle wait (frame {})",
+                             m_FaultFrameCounter);
+        m_FaultInjection.ConsumeLostTarget();
+        ObserveIdleWaitFailure(VK_ERROR_DEVICE_LOST, /*synthesized=*/true);
         return false;
     }
 
@@ -10127,28 +10253,53 @@ void VulkanDevice::FlushTimelineDeferredResourcesAfterIdle()
     for (const auto& db : buffers)
         if (db.handle.IsValid())
             DestroyBufferImmediate(db.handle);
-    std::vector<DeferredRecycleCommandBuffer> pendingRecycleCmdBuffers;
+    size_t pendingRecycleCount = 0;
     {
         std::lock_guard<std::mutex> lock(m_DeferredStagingMutex);
         for (const auto& entry : m_DeferredStagingBuffers)
             if (entry.handle.IsValid())
                 DestroyBufferImmediate(entry.handle);
         m_DeferredStagingBuffers.clear();
-        pendingRecycleCmdBuffers.swap(m_DeferredRecycleCmdBuffers);
+        pendingRecycleCount = m_DeferredRecycleCmdBuffers.size();
     }
+    RecycleDeferredCommandBuffersAfterIdle(pendingRecycleCount);
+}
+
+void VulkanDevice::RecycleDeferredCommandBuffersAfterIdle(size_t count)
+{
     // The caller has fully idled the GPU, so every deferred CB has completed; return them to
     // their pools unconditionally (a timeline check would be redundant, and at teardown the
     // timeline semaphores may already be destroyed). Draining here also clears the dangling
     // pool pointers before DestroyAllThreadPools runs. At teardown the pools are destroyed
     // next — which frees these CBs anyway — so recycling first is harmless; mid-run
     // (WaitForIdle) it returns them for reuse.
-    for (const auto& entry : pendingRecycleCmdBuffers)
+    // The oldest `count` entries leave the list in stack-sized chunks, each from the end of that prefix: the
+    // list keeps its capacity, so the next submit after an idle asks for no memory, and an erase moves only
+    // the entries routed after the idle, which stay queued.
+    constexpr size_t kChunkCapacity = 8;
+    while (count > 0)
     {
-        if (!entry.pool || entry.commandBuffer == VK_NULL_HANDLE)
-            continue;
-        std::lock_guard<std::mutex> rlock(entry.pool->recycleMutex);
-        entry.pool->freeCmd[ThreadCommandPoolEntry::kLevelPrimary][entry.freeListOrdinal]
-            .push_back(entry.commandBuffer);
+        DeferredRecycleCommandBuffer chunk[kChunkCapacity]{};
+        size_t chunkCount = 0;
+        {
+            std::lock_guard<std::mutex> lock(m_DeferredStagingMutex);
+            count = std::min(count, m_DeferredRecycleCmdBuffers.size());
+            chunkCount = std::min(count, kChunkCapacity);
+            const auto first = m_DeferredRecycleCmdBuffers.begin() + static_cast<std::ptrdiff_t>(count - chunkCount);
+            std::copy_n(first, chunkCount, chunk);
+            m_DeferredRecycleCmdBuffers.erase(first, first + static_cast<std::ptrdiff_t>(chunkCount));
+        }
+        if (chunkCount == 0)
+            return;
+        count -= chunkCount;
+        for (size_t i = 0; i < chunkCount; ++i)
+        {
+            const DeferredRecycleCommandBuffer& entry = chunk[i];
+            if (!entry.pool || entry.commandBuffer == VK_NULL_HANDLE)
+                continue;
+            std::lock_guard<std::mutex> rlock(entry.pool->recycleMutex);
+            entry.pool->freeCmd[entry.freeListOrdinal].push_back(entry.commandBuffer);
+        }
     }
 }
 
@@ -10828,14 +10979,45 @@ bool VulkanDevice::RecreateWindowTargetSwapchain(WindowTargetHandle target, uint
 
 void VulkanDevice::SetVsync(bool vsync)
 {
-    if (m_Vsync == vsync)
-        return;
     m_Vsync = vsync;
-    if (m_HasActiveWindowTarget)
+}
+
+bool VulkanDevice::IsPresentDisplayPaced() const
+{
+    return m_Swapchain != VK_NULL_HANDLE && (m_SwapchainPresentMode == VK_PRESENT_MODE_FIFO_KHR ||
+                                             m_SwapchainPresentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR);
+}
+
+VkExtent2D VulkanDevice::ReadSurfaceExtent(uint32_t width, uint32_t height)
+{
+    if (m_SwapchainVsync != m_Vsync && m_FaultInjection.ShouldForceZeroSurfaceSize(m_FaultSurfaceSizeReadCounter + 1))
     {
-        const WindowTargetHandle activeTarget = GetActiveWindowTarget();
-        RecreateWindowTargetSwapchain(activeTarget, m_SwapchainExtent.width, m_SwapchainExtent.height);
+        ++m_FaultSurfaceSizeReadCounter;
+        Logger::Log::Warning("VulkanDevice: [fault-injection] forcing a 0x0 surface at read {}", m_FaultSurfaceSizeReadCounter);
+        return {0, 0};
     }
+    if (m_PhysicalDevice == VK_NULL_HANDLE || m_Surface == VK_NULL_HANDLE)
+        return {width, height};
+    // A read that fails leaves 0x0, so the caller keeps the swapchain it has.
+    VkSurfaceCapabilitiesKHR caps{};
+    vkGetPhysicalDeviceSurfaceCapabilitiesKHR(m_PhysicalDevice, m_Surface, &caps);
+    return caps.currentExtent.width == UINT32_MAX ? VkExtent2D{width, height} : caps.currentExtent;
+}
+
+void VulkanDevice::FollowVsyncChange()
+{
+    // A swapchain that is still being created follows at the frame after its adoption.
+    if (m_PendingSwapchain || m_Swapchain == VK_NULL_HANDLE || m_SwapchainVsync == m_Vsync)
+        return;
+    // A recreation waits for the queues, without a limit on most platforms. A hung GPU must not block the
+    // frame loop, so the change waits until it recovers.
+    if (m_Health.IsHung())
+        return;
+    // A minimized window has no surface to make a swapchain for. The change stays open until a frame finds one.
+    const VkExtent2D extent = ReadSurfaceExtent(m_SwapchainExtent.width, m_SwapchainExtent.height);
+    if (extent.width == 0 || extent.height == 0)
+        return;
+    RecreateWindowTargetSwapchain(GetActiveWindowTarget(), extent.width, extent.height);
 }
 
 bool VulkanDevice::SetHdrOutputMode(HdrOutputMode mode, const HdrStaticMetadata* metadata, HdrSwapchainBitDepth bitDepth)
@@ -10944,17 +11126,7 @@ bool VulkanDevice::RecreateActiveSwapchain(uint32_t width, uint32_t height)
     if (m_TransferQueue)
         vkQueueWaitIdle(m_TransferQueue);
 
-    uint32_t reqW = width, reqH = height;
-    VkSurfaceCapabilitiesKHR caps{};
-    if (m_PhysicalDevice != VK_NULL_HANDLE && m_Surface != VK_NULL_HANDLE)
-    {
-        vkGetPhysicalDeviceSurfaceCapabilitiesKHR(m_PhysicalDevice, m_Surface, &caps);
-        if (caps.currentExtent.width != UINT32_MAX)
-        {
-            reqW = caps.currentExtent.width;
-            reqH = caps.currentExtent.height;
-        }
-    }
+    const auto [reqW, reqH] = ReadSurfaceExtent(width, height);
     if (reqW == 0 || reqH == 0)
     {
         Logger::Log::Warning("VulkanDevice: deferred swapchain recreation because the active surface size is {}x{}", reqW, reqH);
@@ -11757,6 +11929,7 @@ bool VulkanDevice::PrepareSwapchain(uint32_t width, uint32_t height, SwapchainCr
     outPlan.surfaceFormat = surfaceFormat;
     outPlan.surfaceMinImageCount = surfaceCapabilities.minImageCount;
     outPlan.surfaceMaxImageCount = surfaceCapabilities.maxImageCount;
+    outPlan.vsync = m_Vsync;
     return true;
 }
 
@@ -11768,6 +11941,8 @@ void VulkanDevice::ApplySwapchainPlanProperties(const SwapchainCreatePlan& plan)
     m_SwapchainImageFormat = surfaceFormat.format;
     m_SwapchainColorSpace = surfaceFormat.colorSpace;
     m_SwapchainExtent = plan.createInfo.imageExtent;
+    m_SwapchainPresentMode = plan.createInfo.presentMode;
+    m_SwapchainVsync = plan.vsync;
 
     // Debug: log the chosen swapchain format and color space in engine terms
     TextureFormat swapchainFmt = FromVkFormat(m_SwapchainImageFormat);
@@ -12096,7 +12271,7 @@ VkSurfaceFormatKHR VulkanDevice::ChooseSwapSurfaceFormat(const std::vector<VkSur
         if (pick.format != VK_FORMAT_UNDEFINED)
             return pick;
     }
-    // 8-bit UNORM ahead of 8-bit _SRGB (#767 P6a) — OFF by default, so this is
+    // 8-bit UNORM ahead of 8-bit _SRGB — OFF by default, so this is
     // a no-op on every host today. Turning it on makes SwapchainNeedsManualSRGBEncode()
     // true for every SDR frame, which is what gives a host the terminal encode
     // pass: deband, dither, and an always-available capture composite. Windows
@@ -12104,13 +12279,9 @@ VkSurfaceFormatKHR VulkanDevice::ChooseSwapSurfaceFormat(const std::vector<VkSur
     // this matters for is macOS, where m_PreferTenBitSwapchain is false and the
     // _SRGB fallbacks below are what gets picked today.
     //
-    // Defaulting it ON for macOS is the user's call, and it needs a macOS
-    // measurement first — the design's cost gate (#767 §5 measurement 6),
-    // quoted: "Gate: > 0.25 ms GPU or any measurable editor frame-time
-    // regression at the 95th percentile ⇒ P6a does not land as a default;
-    // macOS keeps `_SRGB` swapchains and routes through the P6b Finalize arm
-    // instead." Both routes are supported, so nothing is blocked on that
-    // measurement — only which one macOS takes by default.
+    // Turning it on by default on macOS needs a macOS measurement first: at more than
+    // 0.25 ms GPU, or a measurable regression of the 95th-percentile frame time, macOS
+    // keeps the `_SRGB` swapchain and the Finalize arm. Both routes are supported.
     if (m_PreferUnormSdrSwapchain)
     {
         pick = matches(VK_FORMAT_B8G8R8A8_UNORM, kCS);
@@ -14370,35 +14541,13 @@ VkDescriptorSetLayout VulkanDevice::CreateVulkanDescriptorSetLayout(const Descri
         vkBindings.push_back(vkBinding);
     }
 
-    // Translate per-binding flags. UAB is incompatible with the DB layout bit
-    // (VUID-08003); on a DB-enabled device, UAB requests are silently stripped
-    // here so the bindless texture array can still be authored with UAB intent.
-    // PARTIALLY_BOUND is always kept — it is legal alongside DB.
-    //
-    // KNOWN ISSUE (MoltenVK-with-DB): stripping UAB makes the large bindless
-    // sampler array validate against the small non-bindless sampler limit on
-    // MoltenVK. The proper fix is pipeline-context-aware routing — when ANY
-    // layout in a pipeline has UAB, force all its layouts to pool. Attempted
-    // and reverted in this branch because the bindless descriptor pool isn't
-    // sized for ~500k pool-allocated samplers (triggers OOPM on Windows). Both
-    // a routing change and a pool-capacity bump are needed; tracked as a
-    // follow-up.
-    const bool buildingDbLayout = IsDescriptorBufferEnabled();
-    bool hasBindingFlags = false;
-    bool hasUpdateAfterBind = false;
-    std::vector<VkDescriptorBindingFlags> bindingFlags(vkBindings.size(), 0);
+    const bool descriptorBuffer = IsDescriptorBufferEnabled();
+    VkDescriptorBindingFlags combinedFlags = 0;
+    std::vector<VkDescriptorBindingFlags> bindingFlags(vkBindings.size());
     for (size_t i = 0; i < layoutDesc.bindings.size(); ++i)
     {
-        const auto& src = layoutDesc.bindings[i];
-        if ((src.flags & kDescriptorBindingUpdateAfterBind) && !buildingDbLayout)
-        {
-            bindingFlags[i] |= VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
-            hasUpdateAfterBind = true;
-        }
-        if (src.flags & kDescriptorBindingPartiallyBound)
-            bindingFlags[i] |= VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
-        if (bindingFlags[i] != 0)
-            hasBindingFlags = true;
+        bindingFlags[i] = VulkanBindingFlags(layoutDesc.bindings[i].flags, descriptorBuffer);
+        combinedFlags |= bindingFlags[i];
     }
 
     VkDescriptorSetLayoutBindingFlagsCreateInfo flagsInfo{};
@@ -14410,17 +14559,9 @@ VkDescriptorSetLayout VulkanDevice::CreateVulkanDescriptorSetLayout(const Descri
     createInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
     createInfo.bindingCount = static_cast<uint32_t>(vkBindings.size());
     createInfo.pBindings = vkBindings.empty() ? nullptr : vkBindings.data();
-    if (hasBindingFlags)
+    if (combinedFlags != 0)
         createInfo.pNext = &flagsInfo;
-    if (hasUpdateAfterBind)
-        createInfo.flags |= VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
-    // Descriptor-buffer migration: layouts without UAB are eligible for the DB
-    // path and carry DESCRIPTOR_BUFFER_BIT_EXT so they pair with DB-enabled
-    // pipeline layouts. UAB layouts stay plain — they live on the legacy pool.
-    if (buildingDbLayout)
-    {
-        createInfo.flags |= VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
-    }
+    createInfo.flags = VulkanLayoutFlags(descriptorBuffer, combinedFlags);
 
     VkDescriptorSetLayout layout;
     VkResult result = vkCreateDescriptorSetLayout(m_Device, &createInfo, nullptr, &layout);
@@ -14462,7 +14603,9 @@ DescriptorSetHandle VulkanDevice::CreateDescriptorSet(const DescriptorSetDesc& d
     }
     // Create descriptor set layout from description
     uint64_t layoutKey = 0;
-    VkDescriptorSetLayout layout = GetOrCreateDescriptorSetLayoutCached(desc.layout, layoutKey);
+    // A per-frame set holds no reference: its layout is kept for the device's life (until its teardown or rebuild).
+    const SetLayoutHold layoutHold = desc.transient ? SetLayoutHold::Kept : SetLayoutHold::Counted;
+    VkDescriptorSetLayout layout = GetOrCreateDescriptorSetLayoutCached(desc.layout, layoutKey, layoutHold);
     if (layout == VK_NULL_HANDLE)
     {
         Logger::Log::Error("VulkanDevice: Failed to create descriptor set layout");
@@ -14504,7 +14647,8 @@ DescriptorSetHandle VulkanDevice::CreateDescriptorSet(const DescriptorSetDesc& d
         if (!alloc.IsValid())
         {
             Logger::Log::Error("VulkanDevice: failed to allocate descriptor-buffer storage; falling back");
-            ReleaseDescriptorSetLayoutCached(layout);
+            if (layoutHold == SetLayoutHold::Counted)
+                ReleaseDescriptorSetLayoutCached(layout);
             return INVALID_HANDLE;
         }
         const uint64_t id = kDescriptorBufferHandleTag | m_NextDescriptorBufferSetId.fetch_add(1);
@@ -14535,7 +14679,8 @@ DescriptorSetHandle VulkanDevice::CreateDescriptorSet(const DescriptorSetDesc& d
     if (descriptorSet == VK_NULL_HANDLE)
     {
         Logger::Log::Error("VulkanDevice: Failed to allocate descriptor set (allocator)");
-        ReleaseDescriptorSetLayoutCached(layout);
+        if (layoutHold == SetLayoutHold::Counted)
+            ReleaseDescriptorSetLayoutCached(layout);
         return INVALID_HANDLE;
     }
     SetVkObjectName(VK_OBJECT_TYPE_DESCRIPTOR_SET, reinterpret_cast<uint64_t>(descriptorSet), desc.debugName);
@@ -14590,15 +14735,23 @@ void VulkanDevice::DestroyDescriptorSet(DescriptorSetHandle descriptorSet)
     if (IsDescriptorBufferHandle(descriptorSet))
     {
         PersistentDescriptorBytes released;
+        VkDescriptorSetLayout layout = VK_NULL_HANDLE;
         {
             std::unique_lock lock(m_DescriptorBufferSetsMutex);
             const auto it = m_DescriptorBufferSets.find(descriptorSet.id);
             if (it == m_DescriptorBufferSets.end())
                 return;
             if (it->second.frameSlot == kPersistentFrameSlot)
+            {
                 released = {it->second.alloc, it->second.poolInstance};
+                // Only a persistent set holds a layout reference. A set of a pool that a rebuild replaced names a
+                // layout that the rebuild destroyed.
+                if (m_DescriptorBufferPool && m_DescriptorBufferPool->InstanceId() == it->second.poolInstance)
+                    layout = it->second.layout;
+            }
             m_DescriptorBufferSets.erase(it);
         }
+        ReleaseDescriptorSetLayoutCached(layout);
         // At teardown the pool goes with everything it holds.
         if (released.Alloc.IsValid() && !InTeardown())
             QueueDeferredDescriptorBytesRelease(released);
@@ -16061,6 +16214,9 @@ void VulkanDevice::CleanupVulkan()
         m_TransferCommandPool = VK_NULL_HANDLE;
     }
 
+    // Before the device and the shared instance go: also after a failed creation.
+    WaitForThreadsOfThisLifetimeToStart();
+
     if (m_Device != VK_NULL_HANDLE)
     {
         // Resource cleanup is handled by global resource managers
@@ -16090,6 +16246,11 @@ void VulkanDevice::CleanupVulkan()
     // the refcount (design F8) nor destroy the instance/debug messenger here.
     if (m_Instance != VK_NULL_HANDLE && !m_RebuildInProgress)
     {
+        // This device's own messenger goes before the instance can; the record is its user data.
+        DestroyAddressBindingMessenger(m_Instance, m_AddressBindingMessenger);
+        m_AddressBindingMessenger = VK_NULL_HANDLE;
+        m_AddressBindingRecord.reset();
+        m_AddressBindingRecordState = AddressBindingRecordState::Off;
         if (const auto last = SharedInstanceRegistry::Get().Release(m_Instance))
         {
             if (last->DebugMessenger != VK_NULL_HANDLE)
@@ -16107,6 +16268,46 @@ void VulkanDevice::CleanupVulkan()
         m_ValidationStats.reset();
         m_Instance = VK_NULL_HANDLE;
     }
+}
+
+namespace
+{
+// A new thread waits for its first run up to 7.3 s with the process held on one busy CPU. The wait gives up
+// at this bound, so a starved machine pauses a teardown once and never without end.
+constexpr std::chrono::seconds kDriverThreadStartBound{10};
+} // namespace
+
+void VulkanDevice::WaitForThreadsOfThisLifetimeToStart()
+{
+    if (m_LifetimeThreadMark == 0)
+        return;
+    const GameEngine::Platform::ThreadStartWaitResult result =
+        GameEngine::Platform::WaitForThreadsCreatedSince(m_LifetimeThreadMark, kDriverThreadStartBound);
+    m_LifetimeThreadMark = 0;
+    if (result.NotStarted > 0)
+    {
+        std::string ids;
+        for (const std::uint32_t id : result.NotStartedIds)
+        {
+            if (id != 0)
+                ids += std::format("{}{}", ids.empty() ? "" : ", ", id);
+        }
+        Logger::Log::Warning(
+            "VulkanDevice: {} of the {} threads that were created during this device's lifetime have not run after "
+            "{} s (thread ids {}). The device is destroyed now; when such a thread runs, it can crash in the graphics "
+            "driver. A starved CPU delays new threads: reduce the machine's load.",
+            result.NotStarted, result.CreatedSinceMark, kDriverThreadStartBound.count(), ids);
+        return;
+    }
+    if (result.NotStartedAtFirstLook > 0)
+    {
+        Logger::Log::Info("VulkanDevice: waited {} ms for {} of the {} threads that were created during this device's "
+                          "lifetime to run, before the device is destroyed",
+                          result.Waited.count(), result.NotStartedAtFirstLook, result.CreatedSinceMark);
+        return;
+    }
+    Logger::Log::Debug("VulkanDevice: the {} threads that were created during this device's lifetime have run ({} ms)",
+                       result.CreatedSinceMark, result.Waited.count());
 }
 
 // Error handling utilities
@@ -16194,11 +16395,12 @@ const char* VulkanDevice::VkResultToString(VkResult result) const
 }
 
 // ===== Layout cache helpers (descriptor set and pipeline layout) =====
-VkDescriptorSetLayout VulkanDevice::GetOrCreateDescriptorSetLayoutCached(const DescriptorSetLayoutDesc& layoutDesc, uint64_t& outKey)
+namespace
 {
-    // FNV-1a 64-bit hash of the layout description. UAB and non-UAB variants of
-    // otherwise-identical bindings hash differently because per-binding flags
-    // are mixed in.
+// FNV-1a 64-bit hash of the layout description: the set layout cache's key. UAB and non-UAB
+// variants of otherwise-identical bindings hash differently because per-binding flags are mixed in.
+uint64_t DescriptorSetLayoutCacheKey(const DescriptorSetLayoutDesc& layoutDesc)
+{
     uint64_t key = Hashing::Fnv1a64Value(Hashing::kFnv1a64OffsetBasis, layoutDesc.bindings.size());
     for (const auto& binding : layoutDesc.bindings)
     {
@@ -16208,7 +16410,16 @@ VkDescriptorSetLayout VulkanDevice::GetOrCreateDescriptorSetLayoutCached(const D
         key = Hashing::Fnv1a64Value(key, binding.shaderStages);
         key = Hashing::Fnv1a64Value(key, binding.flags);
     }
+    return key;
+}
+} // namespace
+
+VkDescriptorSetLayout VulkanDevice::GetOrCreateDescriptorSetLayoutCached(const DescriptorSetLayoutDesc& layoutDesc, uint64_t& outKey,
+                                                                         SetLayoutHold hold)
+{
+    const uint64_t key = DescriptorSetLayoutCacheKey(layoutDesc);
     outKey = key;
+    const bool kept = hold == SetLayoutHold::Kept;
 
     // Hold the lock across lookup + create + insert to prevent two threads from
     // concurrently creating the same layout (TOCTOU leak). The Vulkan call is
@@ -16217,7 +16428,10 @@ VkDescriptorSetLayout VulkanDevice::GetOrCreateDescriptorSetLayoutCached(const D
     auto it = m_SetLayoutCache.find(key);
     if (it != m_SetLayoutCache.end())
     {
-        it->second.refCount++;
+        if (kept)
+            it->second.kept = true;
+        else
+            it->second.refCount++;
         return it->second.layout;
     }
 
@@ -16227,7 +16441,8 @@ VkDescriptorSetLayout VulkanDevice::GetOrCreateDescriptorSetLayoutCached(const D
 
     LayoutCacheEntry entry;
     entry.layout = layout;
-    entry.refCount = 1;
+    entry.refCount = kept ? 0 : 1;
+    entry.kept = kept;
     entry.descriptorBufferEligible = IsDescriptorBufferEnabled();
     m_SetLayoutCache[key] = entry;
     m_SetLayoutReverse[layout] = key;
@@ -16366,10 +16581,13 @@ VkPipelineLayout VulkanDevice::GetOrCreatePipelineLayoutCached(const std::vector
     return layout;
 }
 
-VkDescriptorSetLayout VulkanDevice::GetOrCreateSetLayoutHandle(const DescriptorSetLayoutDesc& desc)
+std::optional<uint32_t> VulkanDevice::DebugGetSetLayoutReferenceCount(const DescriptorSetLayoutDesc& desc)
 {
-    uint64_t key = 0;
-    return GetOrCreateDescriptorSetLayoutCached(desc, key);
+    std::lock_guard<std::mutex> lock(m_LayoutCacheMutex);
+    const auto it = m_SetLayoutCache.find(DescriptorSetLayoutCacheKey(desc));
+    if (it == m_SetLayoutCache.end())
+        return std::nullopt;
+    return it->second.refCount;
 }
 
 DescriptorBufferAllocation VulkanDevice::AllocateDescriptorSetBytes(VkDescriptorSetLayout layout, bool persistent)
@@ -16744,7 +16962,8 @@ void VulkanDevice::ReleaseDescriptorSetLayoutCached(VkDescriptorSetLayout layout
             if (itFwd->second.refCount > 0)
             {
                 itFwd->second.refCount--;
-                if (itFwd->second.refCount == 0)
+                // A kept layout stays cached at a count of 0: the device's teardown or rebuild destroys it.
+                if (itFwd->second.refCount == 0 && !itFwd->second.kept)
                 {
                     vkDestroyDescriptorSetLayout(m_Device, layout, nullptr);
                     m_SetLayoutReverse.erase(itRev);
@@ -16789,25 +17008,47 @@ void VulkanDevice::ReleasePipelineLayoutCached(VkPipelineLayout layout)
 
 IDevice::DebugBindCounters VulkanDevice::DebugGetBindCounters() const
 {
-    DebugBindCounters c{};
-    c.pipelineBindsGraphics = m_DebugPipelineBindGraphics;
-    c.pipelineBindsCompute = m_DebugPipelineBindCompute;
-    for (int i = 0; i < 8; ++i)
+    DebugBindCounters counts{};
+    counts.pipelineBindsGraphics = m_DebugBindTotals.PipelineBindsGraphics.load(std::memory_order_relaxed);
+    counts.pipelineBindsCompute = m_DebugBindTotals.PipelineBindsCompute.load(std::memory_order_relaxed);
+    for (size_t set = 0; set < std::size(counts.descriptorBindsGraphics); ++set)
     {
-        c.descriptorBindsGraphics[i] = m_DebugDescBindGraphics[i];
-        c.descriptorBindsCompute[i] = m_DebugDescBindCompute[i];
+        counts.descriptorBindsGraphics[set] =
+            m_DebugBindTotals.DescriptorBindsGraphics[set].load(std::memory_order_relaxed);
+        counts.descriptorBindsCompute[set] =
+            m_DebugBindTotals.DescriptorBindsCompute[set].load(std::memory_order_relaxed);
     }
-    return c;
+    return counts;
 }
 
 void VulkanDevice::DebugResetBindCounters()
 {
-    m_DebugPipelineBindGraphics = 0;
-    m_DebugPipelineBindCompute = 0;
-    for (int i = 0; i < 8; ++i)
+    m_DebugBindTotals.PipelineBindsGraphics.store(0u, std::memory_order_relaxed);
+    m_DebugBindTotals.PipelineBindsCompute.store(0u, std::memory_order_relaxed);
+    for (std::atomic<uint32_t>& total : m_DebugBindTotals.DescriptorBindsGraphics)
+        total.store(0u, std::memory_order_relaxed);
+    for (std::atomic<uint32_t>& total : m_DebugBindTotals.DescriptorBindsCompute)
+        total.store(0u, std::memory_order_relaxed);
+}
+
+namespace
+{
+// Most lists leave most counts at zero. An add of zero would still take the cache line from the other threads.
+void AddBinds(std::atomic<uint32_t>& total, uint32_t binds)
+{
+    if (binds != 0u)
+        total.fetch_add(binds, std::memory_order_relaxed);
+}
+} // namespace
+
+void VulkanDevice::DebugAddBindCounts(const DebugBindCounters& counts)
+{
+    AddBinds(m_DebugBindTotals.PipelineBindsGraphics, counts.pipelineBindsGraphics);
+    AddBinds(m_DebugBindTotals.PipelineBindsCompute, counts.pipelineBindsCompute);
+    for (size_t set = 0; set < std::size(counts.descriptorBindsGraphics); ++set)
     {
-        m_DebugDescBindGraphics[i] = 0;
-        m_DebugDescBindCompute[i] = 0;
+        AddBinds(m_DebugBindTotals.DescriptorBindsGraphics[set], counts.descriptorBindsGraphics[set]);
+        AddBinds(m_DebugBindTotals.DescriptorBindsCompute[set], counts.descriptorBindsCompute[set]);
     }
 }
 
@@ -16844,6 +17085,9 @@ void VulkanDevice::SetVkObjectName(VkObjectType objectType, uint64_t objectHandl
 {
     if (!m_SetVkObjectNameFn || !name || name[0] == '\0' || objectHandle == 0)
         return;
+    // The driver reports a range before the engine names its object.
+    if (m_AddressBindingRecord)
+        m_AddressBindingRecord->NameObject(objectHandle, name);
     VkDebugUtilsObjectNameInfoEXT info{};
     info.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT;
     info.objectType = objectType;
@@ -16864,15 +17108,17 @@ bool VulkanDevice::DebugIsDescriptorCaptureEnabled() const
 
 void VulkanDevice::DebugClearDescriptorCaptures()
 {
-    ClearDescriptorCaptures();
+    std::lock_guard lock(m_DescriptorCapturesMutex);
+    m_DescriptorCaptures.clear();
+    m_DescriptorCaptureDrawIndex.store(0, std::memory_order_relaxed);
 }
 
 std::vector<IDevice::DebugDescriptorCapture> VulkanDevice::DebugGetDescriptorCaptures() const
 {
-    const auto& captures = GetDescriptorCaptures();
+    std::lock_guard lock(m_DescriptorCapturesMutex);
     std::vector<DebugDescriptorCapture> result;
-    result.reserve(captures.size());
-    for (const auto& c : captures)
+    result.reserve(m_DescriptorCaptures.size());
+    for (const auto& c : m_DescriptorCaptures)
     {
         DebugDescriptorCapture dc;
         dc.PassName = c.PassName;

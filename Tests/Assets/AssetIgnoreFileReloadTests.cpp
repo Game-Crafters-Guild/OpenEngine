@@ -9,6 +9,7 @@
 #include "Assets/FileWatchingService.h"
 #include "EngineLogCapture.h"
 #include "FileSystem/FileReadQueue.h"
+#include "HangGuard.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Logger/Logger.h"
 #include "Assets/ParserRegistry.h"
@@ -38,8 +39,8 @@ namespace
 
 using IgnoreFileEdit = AssetRegistry::IgnoreFileEdit;
 
-// Generous against the watcher's own holds (debounce, delete hold, poll interval) under load.
-constexpr std::chrono::milliseconds kWatcherDeadline{8000};
+// Only ends a wait for a result that never comes: the watcher's holds (debounce, delete hold, poll interval) are inside it.
+constexpr std::chrono::milliseconds kWatcherDeadline = GameEngine::Tests::kHangGuard;
 
 void WriteText(const fs::path& path, const std::string& text)
 {

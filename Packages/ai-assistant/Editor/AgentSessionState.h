@@ -60,6 +60,9 @@ public:
     /// The Claude API key store the Claude (API key) connection reads: the system's
     /// credential store unless a test swapped it.
     ApiKeyStore ApiKeys() const;
+    /// The saved key changed: the Claude (API key) provider reads not checked until a check or a turn
+    /// with the new key passes. Any thread.
+    void ForgetApiKeyCheck();
     /// Makes the Claude (API key) connection use `keys` and read `modelsUrl` for its Key
     /// accepted step, and drops its provider so the next Provider() call uses them. For tests:
     /// a fake store and a loopback URL, so a test never reads the real key or the network.

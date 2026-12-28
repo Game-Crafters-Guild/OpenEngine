@@ -1,0 +1,79 @@
+[scene name="CloudsBehindGlassLookdev" version=1]
+; Glass against a cloudy sky: a clear pane, a block of glowing green glass and an opaque
+; post side by side, 14 m from the camera, seen from below so that the volumetric clouds stand
+; behind all three. The clouds are seen through the pane, and none lie over the block's glow or
+; the post. The glowing block is an object of the scene, not the sun or the moon.
+; The fog guide (docs/rendering/height-fog.mdx) explains how glass, the clouds and the fog meet.
+
+[entity id="sun"]
+Name.value = "Sun"
+Light.enabled = true
+Light.type = 0
+Light.intensity = 90000
+Light.intensityUnit = Lux
+Light.castsShadows = true
+Transform.position = (0, 0, 0)
+
+[entity id="sky"]
+Name.value = "Daylight sky"
+SkyEnvironment.Enabled = true
+SkyEnvironment.Mode = 0
+SkyEnvironment.TimeOfDayHours = 10
+SkyEnvironment.AnimateTimeOfDay = false
+SkyEnvironment.AutoSunMoon = true
+SkyEnvironment.TimeOfDayDrivesSunLight = true
+SkyEnvironment.SunLight = "sun"
+SkyEnvironment.IblIntensity = 1
+SkyEnvironment.ShowSun = true
+
+[entity id="camera"]
+Name.value = "Main Camera"
+Camera.enabled = true
+Camera.perspective = true
+Camera.fovY = 55
+Camera.nearZ = 0.05
+Camera.farZ = 60000
+Camera.exposureControl = 1
+Camera.manualExposureEV = 14.6
+Transform.position = (0, 1.6, -14)
+Transform.rotation = (-0.1736, 0, 0, 0.9848)
+
+[entity id="post"]
+PostProcessVolume.enabled = true
+PostProcessVolume.weight = 1
+PostProcessVolume.isGlobal = true
+PostProcessVolume.look = Neutral
+VolumetricClouds.Enabled = true
+VolumetricClouds.Altitude = 1400
+VolumetricClouds.Thickness = 1300
+VolumetricClouds.DensityOffset = -4.6
+VolumetricClouds.DensityMultiplier = 0.5
+
+[entity id="ground"]
+Name.value = "Ground"
+Transform.position = (0, 0, 0)
+Transform.scale = (120, 1, 120)
+MeshRenderer.meshPrimitive = Plane
+MeshRenderer.material = [path="Examples/Materials/Lookdev/studio_ground.material"]
+
+[entity id="pane"]
+Name.value = "Clear pane - the clouds show through it"
+Transform.position = (-6, 6, 0)
+Transform.scale = (5, 7, 0.1)
+MeshRenderer.meshPrimitive = Cube
+MeshRenderer.material = [path="Examples/Materials/Lookdev/glass_pane_thin.material"]
+
+[entity id="glow"]
+Name.value = "Glowing glass - no cloud lies over its light"
+Transform.position = (0, 6, 0)
+Transform.rotation = (0, 0.3827, 0, 0.9239)
+Transform.scale = (3, 7, 3)
+MeshRenderer.meshPrimitive = Cube
+MeshRenderer.material = [path="Examples/Materials/Lookdev/glass_glowing.material"]
+
+[entity id="pillar"]
+Name.value = "Opaque post - reference"
+Transform.position = (6, 6, 0)
+Transform.scale = (2, 12, 2)
+MeshRenderer.meshPrimitive = Cube
+MeshRenderer.material = [path="Examples/Materials/Lookdev/studio_pedestal.material"]

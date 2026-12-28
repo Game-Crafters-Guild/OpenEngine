@@ -26,14 +26,15 @@
 #include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "Rendering/Core/ReverseZ.h"
 #include "Rendering/Core/SpecializationConstants.h"
+#include "Types/StringUtils.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <span>
-#include <string>
 #include <vector>
 
 namespace GameEngine
@@ -47,6 +48,8 @@ namespace
 // Probe-prefixed to stay distinct from SkyEnvironmentSource.cpp's anonymous-namespace
 // twins when a unity build merges both files into one translation unit.
 constexpr uint32_t kProbeConvolveGroup = 8;
+// The longest per-face or per-mip pass or texture name of the probe bake, with its null byte.
+constexpr std::size_t kProbePassNameCapacity = 48;
 constexpr float kHalfPi = 1.57079632679489661923f;
 constexpr float kFallbackDeltaTimeSeconds = 1.0f / 60.0f;
 constexpr float kCaptureNearPlane = 0.005f;
@@ -413,6 +416,9 @@ bool SceneReflectionProbeEnvironmentSource::EnsurePipelines(IDevice& device,
     sd.ComputeShader = std::make_shared<const std::vector<uint8_t>>(std::move(csSpecular));
     sd.DescriptorSetLayouts.push_back(convolveLayout);
     sd.DebugName = "IBL_SceneProbeSpecularPrefilter";
+    // The shader's first face (faceBase); the probe always writes the six faces from face 0.
+    sd.PushConstants.Size = sizeof(uint32_t);
+    sd.PushConstants.StageMask = kShaderStageCompute;
     SpecializationConstants specConstants;
     specConstants.AddConstant<uint32_t>(0u, feature.GetPrefilterSize());
     specConstants.AddConstant<uint32_t>(1u, prefilterMipCount);
@@ -545,6 +551,7 @@ void SceneReflectionProbeEnvironmentSource::RecordSpecularPrefilter(RenderGraph:
     if (!pipe.IsValid())
         return;
     cl->SetPipeline(pipe);
+    cl->SetPushConstants(uint32_t{0});
 
     for (uint32_t mip = 0; mip < feature.GetPrefilterMipCount(); ++mip)
     {
@@ -590,7 +597,9 @@ bool SceneReflectionProbeEnvironmentSource::DeclareCaptureFrame(const Environmen
     m_Services->Views().SetViewRenderLayerMask(m_ViewId, m_Desc.CapturedLayers);
     m_Services->Views().SetViewWorldId(m_ViewId, m_Desc.WorldId);
 
-    m_Services->WriteViewLightBuffer(m_ViewId);
+    // The cube holds light that no water has filtered: a surface that reads it takes the sky's share of its own depth
+    // (ibl.glsl), and a filtered cube would lose that share twice.
+    m_Services->WriteViewLightBuffer(m_ViewId, ViewWaterLight::Unfiltered);
     m_Services->BuildWorldBatchKeysForView(m_ViewId);
     return m_Services->ScheduleBucketerDispatchesForViewSlices(
         *ctx.Frame, m_ViewId, std::span<const uint8_t>(sliceIndices, sliceCount));
@@ -627,8 +636,8 @@ bool SceneReflectionProbeEnvironmentSource::DeclareFaceCapture(
     depthDesc.format = static_cast<uint32_t>(m_Services->GetDepthFormat());
     depthDesc.usage = static_cast<uint32_t>(TextureUsage::DepthStencil | TextureUsage::ShaderResource);
     depthDesc.debugName = "IBL.SceneProbe.Depth";
-    const std::string depthName = "IBL.SceneProbe.Depth.Face" + std::to_string(face);
-    const RenderGraph::RGTexture depth = frame.ImportPersistentTexture(depthName.c_str(), depthDesc);
+    const auto depthName = FormatFixedName<kProbePassNameCapacity>("IBL.SceneProbe.Depth.Face", face);
+    const RenderGraph::RGTexture depth = frame.ImportPersistentTexture(depthName.data(), depthDesc);
     if (!depth.IsValid())
         return false;
 
@@ -667,10 +676,11 @@ void SceneReflectionProbeEnvironmentSource::DeclareFinalizePasses(
 
     for (uint32_t mip = 1; mip < feature.GetEnvCaptureMipCount(); ++mip)
     {
-        const std::string name = "IBLGen.SceneProbeEnvMipDownsample.Mip" + std::to_string(mip);
+        const auto name = FormatFixedName<kProbePassNameCapacity>("IBLGen.SceneProbeEnvMipDownsample.Mip", mip);
         frame.AddComputePass(
-            name.c_str(), PassPhase::kWorldRender + 1,
+            name.data(), PassPhase::kWorldRender + 1,
             [envCube, mip](RenderGraph::RGPassBuilder& p) {
+                p.RequestAsyncCompute();
                 RenderGraph::RGRange srcRange = RenderGraph::RGRange::All();
                 srcRange.BaseMip = mip - 1;
                 srcRange.MipCount = 1;
@@ -689,6 +699,7 @@ void SceneReflectionProbeEnvironmentSource::DeclareFinalizePasses(
     frame.AddComputePass(
         "IBLGen.SceneProbeDiffuseConvolve", PassPhase::kWorldRender + 1,
         [envCube, irrCube](RenderGraph::RGPassBuilder& p) {
+            p.RequestAsyncCompute();
             p.Read(envCube, RenderGraph::RGTextureRead::Sampled);
             p.Write(irrCube, RenderGraph::RGTextureWrite::Storage);
             p.PreventCulling();
@@ -700,11 +711,12 @@ void SceneReflectionProbeEnvironmentSource::DeclareFinalizePasses(
     // is on world axes, and the up-facing surface is the sky bake eye's.
     if (auto* irradianceReadback = m_Services->GetFeature<IrradianceReadbackFeature>())
         irradianceReadback->DeclareCopy(*ctx.Device, frame, irrCube, ImageBasedLightingFeature::kIrradianceSize,
-                                        feature.GetSkyBakeEyeUp(), bakedDigest);
+                                        feature.GetSkyBakeEyeUp(), bakedDigest, /*due=*/true);
 
     frame.AddComputePass(
         "IBLGen.SceneProbeSpecularPrefilter", PassPhase::kWorldRender + 1,
         [envCube, prefCube](RenderGraph::RGPassBuilder& p) {
+            p.RequestAsyncCompute();
             p.Read(envCube, RenderGraph::RGTextureRead::Sampled);
             p.Write(prefCube, RenderGraph::RGTextureWrite::Storage);
             p.PreventCulling();

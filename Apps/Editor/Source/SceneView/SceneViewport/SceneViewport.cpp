@@ -627,7 +627,7 @@ void SceneViewport::OnMouseDown(UIEvent& ev)
     SceneViewportHost* host = m_Binding.Host;
     const bool panHold = host && host->IsPanHoldDown();
     m_CameraGesture.BeginPress(ev.Button, Mathematics::Vector2(ev.X, ev.Y), (ev.Mods & Input::kModAlt) != 0,
-                               Input::IsPrimaryShortcutModifier(ev.Mods), controller->UsesFixedViewPanControls(),
+                               Input::IsPrimaryModifierHeld(ev.Mods), controller->UsesFixedViewPanControls(),
                                panHold);
     if (panHold && ev.Button == kLeftButton)
         host->MarkPanHoldDragged();
@@ -712,7 +712,7 @@ void SceneViewport::OnMouseMove(UIEvent& ev)
 
     m_CameraGesture.TrackPointer(Mathematics::Vector2(ev.X, ev.Y));
     // Alt and the primary modifier can change after the press: the camera mode follows them.
-    m_CameraGesture.UpdateModifiers((ev.Mods & Input::kModAlt) != 0, Input::IsPrimaryShortcutModifier(ev.Mods),
+    m_CameraGesture.UpdateModifiers((ev.Mods & Input::kModAlt) != 0, Input::IsPrimaryModifierHeld(ev.Mods),
                                     controller->UsesFixedViewPanControls(), host && host->IsPanHoldDown());
 
     if (HandleMeasurePointerMove(*controller, ev))
@@ -728,7 +728,12 @@ void SceneViewport::OnMouseMove(UIEvent& ev)
         const ScenePointerEvent hoverEv =
             MakePointerEvent(*this, *controller, local, ev, PointerButton::None, PointerPhase::Move);
         controller->HandleHoverDetection(hoverEv);
-        controller->GetToolContext().HandlePointerEvent(hoverEv);
+        // A control over the pane that passes its moves to the pane (the rotation gizmo, the tool strip) takes the
+        // pointer and its press. The overlay layer stops its moves: OnPointerOntoOverlayLayer ends the hover there.
+        if (ev.Target && ev.Target != this)
+            controller->GetToolContext().HandlePointerLeft();
+        else
+            controller->GetToolContext().HandlePointerEvent(hoverEv);
         return;
     }
     if (m_CameraGesture.DragButton != kLeftButton)
@@ -752,6 +757,25 @@ void SceneViewport::OnMouseLeave(UIEvent&)
         m_Binding.Host->HoverViewport(*this, false);
     if (m_RulerOverlay)
         m_RulerOverlay->SetCursor(0.0f, 0.0f, false);
+    // A held press keeps the tool's pointer past the edge: the captured release ends it.
+    if (m_Binding.Controller && !m_CameraGesture.Dragging)
+        m_Binding.Controller->GetToolContext().HandlePointerLeft();
+}
+
+void SceneViewport::WatchOverlayLayer(UIElement& layer)
+{
+    if (m_WatchedOverlayLayer.Get() == &layer)
+        return;
+    m_WatchedOverlayLayer = MakeWeakRef(&layer);
+    // The layer is a child of this pane, so the pane outlives the handler.
+    layer.RegisterEventHandler(kEventMouseEnter, [this](UIEvent&) { OnPointerOntoOverlayLayer(); });
+}
+
+void SceneViewport::OnPointerOntoOverlayLayer()
+{
+    // A held press captures the pointer in this pane, so the hover stays on the pane until the release.
+    if (m_Binding.Controller && !m_CameraGesture.Dragging)
+        m_Binding.Controller->GetToolContext().HandlePointerLeft();
 }
 
 void SceneViewport::OnScroll(UIEvent& ev)

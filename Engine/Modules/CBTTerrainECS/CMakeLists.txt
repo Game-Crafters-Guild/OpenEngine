@@ -11,8 +11,10 @@ project(CBTTerrainECS LANGUAGES CXX)
 add_library(CBTTerrainECS OBJECT
     Source/CBTPlanetPageParams.cpp
     Source/CBTRenderFeature.cpp
+    Source/CBTWaterPlane.cpp
     Source/CBTTerrainMaterial.cpp
     Source/CBTRenderNode.cpp
+    Source/GITraceSceneFeature.cpp
     Source/TerrainShadowBake.cpp
     Source/TerrainShadowFieldLit.cpp
     Source/CBTTreeSeed.cpp
@@ -20,6 +22,8 @@ add_library(CBTTerrainECS OBJECT
     Source/TerrainProvisioning.cpp
     Source/Systems/CBTUpdateSystem.cpp
     Source/Systems/RegisterCBTSystems.cpp
+    Source/Terrain/TerrainBakeKernel.cpp
+    Source/Terrain/TerrainSkyVisibilityBake.cpp
 )
 
 target_compile_features(CBTTerrainECS PUBLIC cxx_std_20)

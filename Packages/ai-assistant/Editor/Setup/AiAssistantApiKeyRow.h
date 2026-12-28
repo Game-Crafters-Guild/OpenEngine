@@ -39,8 +39,11 @@ public:
     /// Shows whether a key is saved (read on the setup check's thread): Remove is on only then.
     void ShowSaved(bool saved);
 
-    /// Shows the end of the write that Save or Remove started; the buttons are off until then.
+    /// Shows the end of the write that Save or Remove started.
     void ShowWriteResult(Platform::SecretStoreStatus status);
+    /// Once per refresh: turns Save and Remove on or off when the package's unfinished key writes
+    /// (SetupJobs::UnfinishedKeyWrites) start or stop, those of a closed page included.
+    void FollowKeyWrites();
 
 private:
     enum class Writing : uint8_t
@@ -54,9 +57,14 @@ private:
     void Remove();
     void ShowNote(const std::string& text, bool error);
     void SyncButtons();
+    /// No write of this row waits for its result, and no key write of the package is unfinished.
+    bool WritesIdle() const;
 
     std::function<void(KeyWrite)> m_RunWrite;
+    /// The write of this row whose result is not shown yet; it also names that result.
     Writing m_Writing = Writing::None;
+    /// No key write of the package was unfinished when the buttons were last set.
+    bool m_WritesIdle = true;
     TextField* m_Field = nullptr;
     Button* m_Save = nullptr;
     Button* m_Remove = nullptr;

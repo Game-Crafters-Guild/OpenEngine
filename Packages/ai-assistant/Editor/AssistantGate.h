@@ -150,6 +150,9 @@ private:
     std::unique_ptr<UndoStep> m_OpenStep;
     AssistantUndoSnapshot m_UndoHistory;
     uint64_t m_UndoHistoryRevision = 0;
+    /// The history that m_UndoHistory shows, and its change count at that time.
+    const Editor::UndoRedoService* m_ReadHistory = nullptr;
+    uint64_t m_ReadChangeCount = 0;
     /// The turn whose steps the next update undoes.
     struct UndoTurnRequest
     {

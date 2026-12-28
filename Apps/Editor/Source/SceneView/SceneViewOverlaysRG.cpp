@@ -19,13 +19,17 @@
 
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
+#include "Components/Animation/AnimatorRef.h"
 #include "Components/Animation/SkeletonRef.h"
 #include "Components/Rendering/LocalBounds.h"
 #include "Components/Rendering/MeshRenderer.h"
 #include "Components/Transform.h"
 #include "Core/Application.h"
+#include "Core/CpuProfiler.h"
 #include "Core/Engine.h"
+#include "Core/Time.h"
 #include "ECS/Components.h"
+#include "ECS/ECSTemplates.h"
 #include "Engine/GameUI/GameUIHost.h"
 #include "UI/UITextureSpace.h"
 #include "ECSModules/Rendering/SkeletonStore.h"
@@ -45,11 +49,12 @@
 #include "Rendering/Camera/CameraTypes.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
+#include "Rendering/Core/Pipeline/PipelineCache.h"
 #include "Rendering/Core/Pipeline/PipelineDescTranslator.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
-#include "Rendering/Core/ReverseZ.h"
 #include "Rendering/Geometry/VertexAttributeFlags.h"
 #include "Rendering/Geometry/VertexLayoutBuilder.h"
+#include "SceneView/Gizmos/GizmoOverlayPass.h"
 #include "SceneView/SceneViewGizmos.h"
 #include "SceneView/SceneViewOverlayShared.h"
 #include "SceneView/SceneViewTools.h"
@@ -61,7 +66,9 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <glm/glm.hpp>
@@ -75,19 +82,6 @@ namespace
 {
 
 constexpr int32_t kOverlayPhase = static_cast<int32_t>(PassPhase::kOverlay);
-
-// Gizmo vertices ride the upload ring as 16-byte (xyz + pad) entries: the
-// ring's 256-byte alloc alignment is stride-divisible, so the alloc offset
-// folds into firstVertex (CommandList::SetVertexBuffer has no offset param).
-constexpr uint32_t kGizmoVertexStride = 16;
-
-// The GPU boundary: editor_lines' push constants, whose layout pins the raw arrays.
-struct GizmoPC
-{
-    float M[16];
-    float color[4];
-};
-static_assert(sizeof(GizmoPC) == 80, "GizmoPC layout must match editor_lines shaders");
 
 // The GPU boundary: selection_mask's push constants, whose layout pins the raw arrays.
 struct MaskPC
@@ -111,92 +105,6 @@ struct OutlinePush
     float pad[3];
 };
 static_assert(sizeof(OutlinePush) == 48, "OutlinePush layout must match selection_outline.frag");
-
-// One packed gizmo group: an absolute firstVertex into the ring buffer plus
-// the per-group color. Only triangles carry layer/sort keys; depthMode
-// applies to both and selects which depth pass owns the draw.
-struct GizmoGroupDraw
-{
-    uint32_t firstVertex = 0;
-    uint32_t vertexCount = 0;
-    Color color{0.0f, 0.0f, 0.0f, 0.0f};
-    int32_t layer = 0;
-    float depthKey = 0.0f;
-    bool isTransparent = false;
-    Editor::SceneTools::GizmoDepthMode depthMode = Editor::SceneTools::GizmoDepthMode::SceneDepth;
-};
-
-// Pack xyz-triplet group vertices into a 16-byte-stride ring alloc. Returns
-// false when there is nothing to pack (outDraws empty / no alloc made).
-template <class GroupVec>
-bool PackGizmoGroups(RenderGraph::RGFrame& frame, const GroupVec& groups, uint32_t minVerts,
-                     BufferHandle& outBuf, std::vector<GizmoGroupDraw>& outDraws)
-{
-    uint64_t totalVerts = 0;
-    for (const auto& group : groups)
-    {
-        const uint32_t vc = static_cast<uint32_t>(group.vertices.size() / 3);
-        if (vc >= minVerts)
-            totalVerts += vc;
-    }
-    if (totalVerts == 0)
-        return false;
-
-    const RenderGraph::RGUploadRing::Alloc alloc =
-        frame.AllocUpload(totalVerts * kGizmoVertexStride, 256);
-    if (!alloc.Valid())
-        return false;
-    // 256-aligned offsets are 16-divisible by construction; the fold below
-    // depends on it.
-    assert(alloc.Offset % kGizmoVertexStride == 0);
-    const uint32_t baseVertex = static_cast<uint32_t>(alloc.Offset / kGizmoVertexStride);
-
-    float* dst = static_cast<float*>(alloc.Ptr);
-    uint32_t cursor = 0;
-    outDraws.reserve(groups.size());
-    for (const auto& group : groups)
-    {
-        const uint32_t vc = static_cast<uint32_t>(group.vertices.size() / 3);
-        if (vc < minVerts)
-            continue;
-
-        GizmoGroupDraw draw{};
-        draw.firstVertex = baseVertex + cursor;
-        draw.vertexCount = vc;
-        draw.color = group.color;
-        draw.depthMode = group.depthMode;
-        outDraws.push_back(draw);
-
-        const float* src = group.vertices.data();
-        float* row = dst + static_cast<size_t>(cursor) * 4u;
-        for (uint32_t v = 0; v < vc; ++v)
-        {
-            row[0] = src[0];
-            row[1] = src[1];
-            row[2] = src[2];
-            row[3] = 0.0f;
-            row += 4;
-            src += 3;
-        }
-        cursor += vc;
-    }
-
-    outBuf = alloc.Buffer;
-    return !outDraws.empty();
-}
-
-DescriptorSetLayoutDesc GizmoCameraSet0Layout()
-{
-    DescriptorSetLayoutDesc set0{};
-    set0.debugName = "SV_Gizmos_Set0";
-    DescriptorBinding b{};
-    b.binding = 5;
-    b.type = DescriptorType::UniformBuffer;
-    b.count = 1;
-    b.shaderStages = kShaderStageVertex;
-    set0.bindings.push_back(b);
-    return set0;
-}
 
 DescriptorSetLayoutDesc FullscreenSamplerSet0Layout(const char* debugName)
 {
@@ -253,6 +161,7 @@ struct MaskDraw
     bool skinned = false;
     bool alphaTest = false;
     BufferHandle coreVB{};
+    BufferHandle uv1VB{};
     BufferHandle jointsVB{};
     BufferHandle weightsVB{};
     BufferHandle indexBuffer{};
@@ -262,60 +171,6 @@ struct MaskDraw
     uint32_t firstIndex = 0;
     int32_t vertexOffset = 0;
 };
-
-PipelineDesc BuildGizmoLinesPipelineDesc(const std::vector<uint8_t>& vs,
-                                         const std::vector<uint8_t>& fs,
-                                         const DescriptorSetLayoutDesc& set0,
-                                         CompareOp depthCompare,
-                                         const char* debugName)
-{
-    PipelineDesc pd{};
-    pd.type = PipelineType::Graphics;
-    pd.vertexShader = vs;
-    pd.pixelShader = fs;
-    pd.debugName = debugName;
-    pd.topology = PrimitiveTopology::LineList;
-    pd.AddDynamicState(DynamicState::Viewport);
-    pd.AddDynamicState(DynamicState::Scissor);
-    pd.colorAttachmentFormats.push_back(0u); // auto from the pass's format key
-    pd.depthAttachmentFormat = 0;
-    pd.rasterizationSamples = 0;
-    // Two-pass depth split against scene depth for depth perception (reverse-Z:
-    // near→1.0, so GreaterOrEqual passes where the gizmo is in FRONT of scene
-    // geometry, Less where it is behind — same polarity as the grid pipeline).
-    // The occluded pass redraws at reduced alpha; neither pass writes depth
-    // (the overlay pass binds world depth read-only).
-    // Triangle gizmos include camera-facing quads with runtime-generated
-    // winding, so both the line and triangle variants must disable culling.
-    pd.SetCullingMode(CullModeFlagBits::None);
-    pd.EnableDepthTest(true, depthCompare);
-    // EnableDepthTest also turns depth WRITES on; the overlay must not write.
-    pd.depthStencilState.depthWriteEnable = false;
-    // Alpha-over into the transparent gizmo target, kept premultiplied for the composite
-    // (One, OneMinusSrcAlpha): color by SrcAlpha, coverage by One. EnableBlending copies the
-    // color factors onto alpha; SrcAlpha on coverage would store a² and the composite would read
-    // a translucent gizmo as added light.
-    pd.EnableBlending(true);
-    pd.colorBlendState.attachments[0].srcAlphaBlendFactor = BlendFactor::One;
-    VertexInputBinding vb0{};
-    vb0.binding = 0;
-    vb0.stride = kGizmoVertexStride; // xyz + pad (ring-offset fold, see above)
-    vb0.inputRate = 0;
-    pd.vertexBindings.push_back(vb0);
-    VertexInputAttribute a0{};
-    a0.location = 0;
-    a0.binding = 0;
-    a0.format = Format::R32G32B32_FLOAT;
-    a0.offset = 0;
-    pd.vertexAttributes.push_back(a0);
-    pd.descriptorSetLayouts.push_back(set0);
-    PipelineDesc::PushConstantRangeDesc pr{};
-    pr.offset = 0;
-    pr.size = static_cast<uint32_t>(sizeof(GizmoPC));
-    pr.stagesMask = kShaderStageVertex;
-    pd.pushConstantRanges = {pr};
-    return pd;
-}
 
 PipelineDesc BuildFullscreenBlendPipelineDesc(const std::vector<uint8_t>& vs,
                                               const std::vector<uint8_t>& fs,
@@ -344,7 +199,8 @@ PipelineDesc BuildFullscreenBlendPipelineDesc(const std::vector<uint8_t>& vs,
 PipelineDesc BuildSelectionMaskPipelineDesc(const std::vector<uint8_t>& vs,
                                             const std::vector<uint8_t>& fs,
                                             bool skinned,
-                                            bool alphaTest = false)
+                                            bool alphaTest = false,
+                                            bool hasUv1 = false)
 {
     PipelineDesc pd{};
     pd.type = PipelineType::Graphics;
@@ -366,7 +222,7 @@ PipelineDesc BuildSelectionMaskPipelineDesc(const std::vector<uint8_t>& vs,
     pd.EnableDepthTest(false, CompareOp::Always);
     pd.EnableBlending(false);
 
-    // Only position from the standard interleaved core VB (stride 32:
+    // The core buffer stores position and the UV for wind and cutout (stride 32:
     // pos + normal + uv0); joints/weights plug in for the skinned variant —
     // bindings/locations match VertexLayoutBuilder.
     {
@@ -382,7 +238,7 @@ PipelineDesc BuildSelectionMaskPipelineDesc(const std::vector<uint8_t>& vs,
         a0.offset = 0;
         pd.vertexAttributes.push_back(a0);
     }
-    if (alphaTest)
+    if (!skinned)
     {
         VertexInputAttribute aUv{};
         aUv.location = VertexLocation::UV0;
@@ -390,8 +246,14 @@ PipelineDesc BuildSelectionMaskPipelineDesc(const std::vector<uint8_t>& vs,
         aUv.format = Format::R32G32_FLOAT;
         aUv.offset = 24u;
         pd.vertexAttributes.push_back(aUv);
-        pd.descriptorSetLayouts.push_back(AlphaMaskSet0Layout());
     }
+    if (hasUv1)
+    {
+        pd.vertexBindings.push_back({VertexBinding::UV1, 2u * sizeof(float), 0u});
+        pd.vertexAttributes.push_back({VertexLocation::UV1, VertexBinding::UV1, Format::R32G32_FLOAT, 0u});
+    }
+    if (alphaTest)
+        pd.descriptorSetLayouts.push_back(AlphaMaskSet0Layout());
     if (skinned)
     {
         {
@@ -429,6 +291,16 @@ PipelineDesc BuildSelectionMaskPipelineDesc(const std::vector<uint8_t>& vs,
     pr.stagesMask = kShaderStageVertex | kShaderStageFragment;
     pd.pushConstantRanges = {pr};
     return pd;
+}
+
+GraphicsPipelineId SelectionAlphaPipeline(IDevice& device, bool hasUv1)
+{
+    std::vector<uint8_t> vertex;
+    std::vector<uint8_t> fragment;
+    if (!LoadSelectionMaskAlphaShaderBytes(hasUv1, vertex, fragment))
+        return {};
+    return PipelineDescTranslator::InternGraphics(
+        device, BuildSelectionMaskPipelineDesc(vertex, fragment, /*skinned*/ false, /*alphaTest*/ true, hasUv1));
 }
 
 } // namespace
@@ -504,7 +376,8 @@ void SceneViewController::DeclareOverlaysRG(RenderGraph::RGFrame& frame, RenderG
     Editor::SceneTools::ResetGizmoLineGroups(m_ViewId);
     Editor::SceneTools::ResetGizmoTriangleGroups(m_ViewId);
 
-    Editor::SceneTools::GizmoCollector collector;
+    auto& collector = m_GizmoCollector;
+    collector.Clear();
     collector.AddGizmo(&m_MeasureSceneGizmo);
     if (m_ShowGizmos)
     {
@@ -537,17 +410,17 @@ void SceneViewController::DeclareOverlaysRG(RenderGraph::RGFrame& frame, RenderG
         }
         collector.AddGizmo(&m_SplineSceneGizmo);
         if (m_ShowTransformGizmos)
-        {
             SyncMeasureEndpointTransformTarget();
-            m_ToolContext.GatherGizmos(collector);
-        }
+        m_ToolContext.GatherGizmos(collector, m_ShowTransformGizmos);
     }
     else if (hoverUsesWireBox)
     {
         collector.AddGizmo(&m_HoverGizmo);
     }
 
+    Editor::SceneTools::GizmoOverlayGeometry gizmoGeometry;
     {
+        GE_CPU_PROFILE_SCOPE("SceneView.Gizmos");
         const float yawR = m_CamYawDeg * 3.1415926535f / 180.0f;
         const float pitR = m_CamPitchDeg * 3.1415926535f / 180.0f;
         using Mathematics::Vector3;
@@ -571,113 +444,26 @@ void SceneViewController::DeclareOverlaysRG(RenderGraph::RGFrame& frame, RenderG
         {
             m_TransformTool->SetOrthoHeight(0.0f);
         }
+        gizmoCtx.SetViewportHeight(static_cast<float>(h));
         for (auto* gizmo : collector.GetGizmos())
         {
             if (gizmo)
                 gizmo->Render(gizmoCtx);
         }
-    }
-
-    // ── Pack lines/triangles into ring allocs (exact size — the old arm's
-    // capacity/grow/clamp machinery has no reason to exist here). ──
-    BufferHandle lineBuf{};
-    std::vector<GizmoGroupDraw> lineDraws;
-    if (const auto* groups = Editor::SceneTools::GetGizmoLineGroups(m_ViewId))
-        PackGizmoGroups(frame, *groups, 2u, lineBuf, lineDraws);
-
-    BufferHandle triBuf{};
-    std::vector<GizmoGroupDraw> triDraws;
-    if (const auto* triGroups = Editor::SceneTools::GetGizmoTriangleGroups(m_ViewId))
-    {
-        if (PackGizmoGroups(frame, *triGroups, 3u, triBuf, triDraws))
-        {
-            // Per-group layer/transparency + view-space depth for the
-            // transparent back-to-front sort (same metric as the old arm:
-            // average view-space Z, larger = further in LH view space). The
-            // vertices are relative to the render origin, so they go through viewRel.
-            size_t di = 0;
-            for (const auto& group : *triGroups)
-            {
-                const uint32_t vc = static_cast<uint32_t>(group.vertices.size() / 3);
-                if (vc < 3u)
-                    continue;
-                GizmoGroupDraw& draw = triDraws[di++];
-                draw.layer = group.layer;
-                draw.isTransparent = (draw.color.a < 0.999f);
-                if (draw.isTransparent)
-                {
-                    const Mathematics::Matrix4x4& view = cam.viewRel;
-                    double accumZ = 0.0;
-                    for (uint32_t v = 0; v < vc; ++v)
-                    {
-                        const float x = group.vertices[static_cast<size_t>(v) * 3u + 0u];
-                        const float y = group.vertices[static_cast<size_t>(v) * 3u + 1u];
-                        const float z = group.vertices[static_cast<size_t>(v) * 3u + 2u];
-                        accumZ += static_cast<double>(view[0][2] * x + view[1][2] * y +
-                                                      view[2][2] * z + view[3][2]);
-                    }
-                    draw.depthKey = static_cast<float>(accumZ / static_cast<double>(vc));
-                }
-            }
-            std::sort(triDraws.begin(), triDraws.end(),
-                      [](const GizmoGroupDraw& a, const GizmoGroupDraw& b)
-                      {
-                          if (a.layer != b.layer)
-                              return a.layer < b.layer;
-                          if (a.isTransparent != b.isTransparent)
-                              return !a.isTransparent && b.isTransparent;
-                          if (!a.isTransparent && !b.isTransparent)
-                              return false;
-                          return a.depthKey > b.depthKey;
-                      });
-        }
+        gizmoGeometry = Editor::SceneTools::UploadGizmoGeometry(frame, gizmoCtx, cam.viewRel);
     }
 
     // ── Pass 1: gizmo overlay into the transient GizmoColor. Skipped
     // entirely when there is nothing to draw (no grid, no groups) — dead
     // work simply isn't declared. ──
-    const bool anyGizmoContent = m_ShowGrid || !lineDraws.empty() || !triDraws.empty();
+    const bool anyGizmoContent = m_ShowGrid || !gizmoGeometry.IsEmpty();
     RenderGraph::RGTexture gizmoColor{};
+    auto& pipelines = m_GizmoPipelines.For(device->GetPipelineCache().GetCacheEpoch());
     if (anyGizmoContent)
     {
-        std::vector<uint8_t> vs;
-        std::vector<uint8_t> fs;
-        GraphicsPipelineId idLinesVisible{};
-        GraphicsPipelineId idLinesOccluded{};
-        GraphicsPipelineId idTrisVisible{};
-        GraphicsPipelineId idTrisOccluded{};
-        GraphicsPipelineId idLinesAlways{};
-        GraphicsPipelineId idTrisAlways{};
-        if (LoadEditorLinesShaderBytes(device->PreferredShaderSource(), vs, fs))
-        {
-            const DescriptorSetLayoutDesc set0 = GizmoCameraSet0Layout();
-            const auto internPair = [&](CompareOp depthCompare, const char* lineName,
-                                        const char* triName, GraphicsPipelineId& outLines,
-                                        GraphicsPipelineId& outTris)
-            {
-                PipelineDesc pdLines =
-                    BuildGizmoLinesPipelineDesc(vs, fs, set0, depthCompare, lineName);
-                outLines = PipelineDescTranslator::InternGraphics(*device, pdLines);
-                PipelineDesc pdTris = pdLines;
-                pdTris.debugName = triName;
-                pdTris.topology = PrimitiveTopology::TriangleList;
-                outTris = PipelineDescTranslator::InternGraphics(*device, pdTris);
-            };
-            internPair(ReverseZ::kNearerOrEqual, "SV_Gizmos_Lines", "SV_Gizmos_Triangles",
-                       idLinesVisible, idTrisVisible);
-            internPair(ReverseZ::kFarther, "SV_Gizmos_Lines_Occluded", "SV_Gizmos_Triangles_Occluded",
-                       idLinesOccluded, idTrisOccluded);
-            // Opt-in third pair for GizmoDepthMode::AlwaysOnTop and Handle: no depth test,
-            // so the group draws once at full strength wherever it lands.
-            internPair(CompareOp::Always, "SV_Gizmos_Lines_Always",
-                       "SV_Gizmos_Triangles_Always", idLinesAlways, idTrisAlways);
-        }
-
-        const bool gizmoPipelinesValid = idLinesVisible.IsValid() && idLinesOccluded.IsValid() &&
-                                         idTrisVisible.IsValid() && idTrisOccluded.IsValid() &&
-                                         idLinesAlways.IsValid() && idTrisAlways.IsValid();
+        const bool hasPipelines = Editor::SceneTools::EnsureGizmoGeometryPipelines(*device, pipelines);
         auto camAlloc = frame.AllocUpload<CameraData>();
-        if ((gizmoPipelinesValid && camAlloc.Valid()) || m_ShowGrid)
+        if ((hasPipelines && camAlloc.Valid()) || m_ShowGrid)
         {
             if (camAlloc.Valid())
                 *camAlloc.Ptr = cam;
@@ -736,16 +522,12 @@ void SceneViewController::DeclareOverlaysRG(RenderGraph::RGFrame& frame, RenderG
                     depthOps.Load = RenderGraph::RGLoadOp::Load;
                     p.AttachDepth(depth, depthOps, RenderGraph::RGDepthAccess::ReadOnly);
                 },
-                [idLinesVisible, idLinesOccluded, idTrisVisible, idTrisOccluded,
-                 idLinesAlways, idTrisAlways,
-                 set0 = GizmoCameraSet0Layout(), camBuf = camAlloc.Buffer,
-                 camOff = camAlloc.Offset, camValid = camAlloc.Valid(), lineBuf,
-                 lineDraws = std::move(lineDraws), triBuf, triDraws = std::move(triDraws), w, h,
+                [pipelines, hasPipelines, gizmoGeometry,
+                 gizmoCamera = Editor::SceneTools::GizmoCameraBlock{camAlloc.Buffer, camAlloc.Offset}, w, h,
                  cam, grid, gridRenderer = &m_GridRenderer](RenderGraph::RGContext& ctx)
                 {
                     auto* cl = ctx.Cmd;
-                    auto* dev = ctx.GetDevice();
-                    if (!cl || !dev)
+                    if (!cl)
                         return;
 
                     cl->SetViewport(0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h));
@@ -756,97 +538,8 @@ void SceneViewController::DeclareOverlaysRG(RenderGraph::RGFrame& frame, RenderG
                                                 grid.CamDistance, static_cast<float>(h),
                                                 grid.Opacity, grid.Color);
 
-                    if (!camValid || (!lineDraws.size() && !triDraws.size()))
-                        return;
-                    const PipelineHandle pipeLinesVisible = ctx.GetOrCreatePipelineVariant(idLinesVisible);
-                    const PipelineHandle pipeLinesOccluded = ctx.GetOrCreatePipelineVariant(idLinesOccluded);
-                    const PipelineHandle pipeTrisVisible = ctx.GetOrCreatePipelineVariant(idTrisVisible);
-                    const PipelineHandle pipeTrisOccluded = ctx.GetOrCreatePipelineVariant(idTrisOccluded);
-                    const PipelineHandle pipeLinesAlways = ctx.GetOrCreatePipelineVariant(idLinesAlways);
-                    const PipelineHandle pipeTrisAlways = ctx.GetOrCreatePipelineVariant(idTrisAlways);
-                    if (!pipeLinesVisible.IsValid() || !pipeLinesOccluded.IsValid() ||
-                        !pipeTrisVisible.IsValid() || !pipeTrisOccluded.IsValid() ||
-                        !pipeLinesAlways.IsValid() || !pipeTrisAlways.IsValid())
-                        return;
-
-                    DescriptorSetDesc dsDesc{};
-                    dsDesc.layout = set0;
-                    dsDesc.transient = true;
-                    dsDesc.debugName = "SV_Gizmos_DS";
-                    const DescriptorSetHandle ds = dev->CreateDescriptorSet(dsDesc);
-                    if (!ds.IsValid())
-                        return;
-                    dev->UpdateBufferBinding(ds, 5, camBuf, static_cast<uint32_t>(camOff),
-                                             static_cast<uint32_t>(sizeof(CameraData)));
-
-                    GizmoPC pc{};
-                    std::memcpy(pc.M, Mathematics::Matrix4x4::Identity().Data(), sizeof(pc.M));
-
-                    // Draws the subset of `draws` this pass owns. Pipeline and
-                    // vertex buffer bind lazily on the first match, so a pass
-                    // whose subset is empty issues no commands at all — with
-                    // nothing opted in, this records exactly what the two-pass
-                    // version did.
-                    const auto drawSubset = [&](PipelineHandle pipe, BufferHandle buf,
-                                                const std::vector<GizmoGroupDraw>& draws,
-                                                Editor::SceneTools::GizmoDepthMode depthMode,
-                                                float alphaScale)
-                    {
-                        if (draws.empty() || !buf.IsValid())
-                            return;
-                        bool bound = false;
-                        for (const GizmoGroupDraw& draw : draws)
-                        {
-                            if (draw.depthMode != depthMode)
-                                continue;
-                            if (!bound)
-                            {
-                                cl->SetPipeline(pipe);
-                                cl->BindDescriptorSet(0, ds, pipe);
-                                cl->SetVertexBuffer(buf, 0);
-                                bound = true;
-                            }
-                            pc.color[0] = draw.color.r;
-                            pc.color[1] = draw.color.g;
-                            pc.color[2] = draw.color.b;
-                            pc.color[3] = draw.color.a * alphaScale;
-                            cl->SetPushConstants(pc);
-                            cl->Draw(draw.vertexCount, 1u, draw.firstVertex, 0u);
-                        }
-                    };
-
-                    // Always-on-top first, then occluded, then visible, then the
-                    // handles.
-                    //
-                    // Always-on-top leads because its members are backdrops: the
-                    // spline's width band has to sit UNDER the curve and knots
-                    // that stay depth-tested, and this pass blends in submission
-                    // order.
-                    //
-                    // Occluded before visible within the depth split: the depth
-                    // test partitions each primitive's pixels between the two,
-                    // but where two DIFFERENT primitives land on the same pixel
-                    // the full-strength fragment blends on top.
-                    //
-                    // Handles last: the transform handles the user grabs sit on
-                    // top of everything, a transparent world overlay included.
-                    using Editor::SceneTools::GizmoDepthMode;
-                    for (const GizmoDepthMode mode : Editor::SceneTools::kGizmoDepthModeDrawOrder)
-                    {
-                        if (mode == GizmoDepthMode::SceneDepth)
-                        {
-                            drawSubset(pipeLinesOccluded, lineBuf, lineDraws, mode,
-                                       Editor::SceneTools::kGizmoOccludedAlphaScale);
-                            drawSubset(pipeTrisOccluded, triBuf, triDraws, mode,
-                                       Editor::SceneTools::kGizmoOccludedAlphaScale);
-                            drawSubset(pipeLinesVisible, lineBuf, lineDraws, mode, 1.0f);
-                            drawSubset(pipeTrisVisible, triBuf, triDraws, mode, 1.0f);
-                            continue;
-                        }
-                        // AlwaysOnTop and Handle: no depth test, full strength.
-                        drawSubset(pipeLinesAlways, lineBuf, lineDraws, mode, 1.0f);
-                        drawSubset(pipeTrisAlways, triBuf, triDraws, mode, 1.0f);
-                    }
+                    if (hasPipelines)
+                        Editor::SceneTools::RecordGizmoGeometry(ctx, pipelines, gizmoCamera, gizmoGeometry);
                 });
         }
         else
@@ -870,20 +563,25 @@ void SceneViewController::DeclareOverlaysRG(RenderGraph::RGFrame& frame, RenderG
     // order on the shared finalColor chain). ──
     if (gizmoColor.IsValid())
     {
-        std::vector<uint8_t> vs;
-        std::vector<uint8_t> fs;
-        if (!LoadGizmoCompositeShaderBytes(vs, fs))
-            return;
         const SamplerHandle linearClamp = rs->Textures().GetSampler(SamplerPreset::LinearClamp);
         if (!linearClamp.IsValid())
             return;
-        const DescriptorSetLayoutDesc set0 = FullscreenSamplerSet0Layout("SV_Gizmo_Composite_Set0");
-        const GraphicsPipelineId idComposite = PipelineDescTranslator::InternGraphics(
-            *device,
-            BuildFullscreenBlendPipelineDesc(vs, fs, set0, "SV_Gizmo_Composite",
-                                             BlendFactor::One));
-        if (!idComposite.IsValid())
-            return;
+        static const DescriptorSetDesc s_CompositeSet{
+            .layout = FullscreenSamplerSet0Layout("SV_Gizmo_Composite_Set0"),
+            .debugName = "SV_Gizmo_Composite_DS",
+            .transient = true};
+        if (!pipelines.Composite.IsValid())
+        {
+            std::vector<uint8_t> vs;
+            std::vector<uint8_t> fs;
+            if (!LoadGizmoCompositeShaderBytes(vs, fs))
+                return;
+            pipelines.Composite = PipelineDescTranslator::InternGraphics(
+                *device, BuildFullscreenBlendPipelineDesc(vs, fs, s_CompositeSet.layout,
+                                                          "SV_Gizmo_Composite", BlendFactor::One));
+            if (!pipelines.Composite.IsValid())
+                return;
+        }
 
         frame.AddPass(
             "SV.Gizmos_Composite", kOverlayPhase,
@@ -895,7 +593,7 @@ void SceneViewController::DeclareOverlaysRG(RenderGraph::RGFrame& frame, RenderG
                 p.AttachColor(0, finalColor, ops);
                 p.Read(gizmoColor, RenderGraph::RGTextureRead::Sampled);
             },
-            [idComposite, set0, gizmoColor, linearClamp, w, h](RenderGraph::RGContext& ctx)
+            [idComposite = pipelines.Composite, gizmoColor, linearClamp, w, h](RenderGraph::RGContext& ctx)
             {
                 auto* cl = ctx.Cmd;
                 auto* dev = ctx.GetDevice();
@@ -909,11 +607,7 @@ void SceneViewController::DeclareOverlaysRG(RenderGraph::RGFrame& frame, RenderG
                     return;
 
                 cl->SetPipeline(pipe);
-                DescriptorSetDesc dsDesc{};
-                dsDesc.layout = set0;
-                dsDesc.transient = true;
-                dsDesc.debugName = "SV_Gizmo_Composite_DS";
-                const DescriptorSetHandle ds = dev->CreateDescriptorSet(dsDesc);
+                const DescriptorSetHandle ds = dev->CreateDescriptorSet(s_CompositeSet);
                 if (!ds.IsValid())
                     return;
                 dev->UpdateCombinedImageSamplerBinding(ds, 0, gizmoTex, linearClamp);
@@ -1017,7 +711,9 @@ void SceneViewController::DeclareSelectionOutlineRG(RenderGraph::RGFrame& frame,
         d.alphaCutoff = Math::Clamp01(alphaCutoff);
         d.uvScale = Mathematics::Vector2(uvScaleX, uvScaleY);
         d.uvOffset = Mathematics::Vector2(uvOffsetX, uvOffsetY);
-        d.windTime = rs->GetShaderAnimationTimeSeconds();
+        // Match the material's deformation endpoint, including the shared origin at long uptime.
+        if (windStrength && windStrength[3] >= 0.5f)
+            d.windTime = rs->TemporalHistory().ResolveDeformationClock(Time::GetCumulativeSeconds()).TimeSeconds;
         d.windSeed = windSeed;
         if (windStrength)
             std::memcpy(d.windStrength, windStrength, sizeof(d.windStrength));
@@ -1028,14 +724,20 @@ void SceneViewController::DeclareSelectionOutlineRG(RenderGraph::RGFrame& frame,
         if (d.skinned)
         {
             // Palette offset 0 = the identity block SkinPaletteAtlas seeds
-            // each frame, so entities without an active animation render
-            // bind pose, not garbage.
+            // each frame, so a part without a computed pose renders its
+            // bind pose, as the mesh under the outline does.
             const auto* skelRef = world->GetComponent<Components::SkeletonRef>(entity);
-            if (skelRef && skelRef->runtimeId != 0)
+            const auto* animatorRef = world->GetComponent<Components::AnimatorRef>(entity);
+            if (skelRef && skelRef->runtimeId != 0 && animatorRef && animatorRef->HasComputedPose())
             {
                 if (const auto* runtime = skeletonStore.GetRuntime(skelRef->runtimeId))
                     d.paletteOffset = runtime->AtlasPaletteOffsetBones;
             }
+            // A pose that the skinning dispatch left out is outside the planes of every color slice, the Scene
+            // View's too, so the outline has no pixel there; its range of the ring holds no current pose.
+            if (d.paletteOffset != 0u &&
+                rs->GetGPUAnimationDataStore().GetPoseChoice().IsSkippedThisFrame(d.paletteOffset))
+                return false;
         }
 
         const glm::mat4 model =
@@ -1043,6 +745,8 @@ void SceneViewController::DeclareSelectionOutlineRG(RenderGraph::RGFrame& frame,
         d.vpm = Mathematics::Matrix4x4(viewProj * model);
 
         d.coreVB = entryBindings.coreVB;
+        if (d.alphaTest)
+            d.uv1VB = entryBindings.uv1VB;
         d.jointsVB = entryBindings.jointsVB;
         d.weightsVB = entryBindings.weightsVB;
         d.indexBuffer = entryBindings.indexBuffer;
@@ -1112,7 +816,7 @@ void SceneViewController::DeclareSelectionOutlineRG(RenderGraph::RGFrame& frame,
     }
 
     // ── Cheap dirty key: dimensions + camera VP + per-contributor id, world
-    // transform, and (MeshRenderer) mesh identity and on/off state.
+    // transform, and (MeshRenderer) mesh, vertices and on/off state.
     // Skinned/wind silhouettes animate without a transform change, and
     // plugin/procedural contributors (e.g. an EZTree with no MeshRenderer) carry
     // content not folded into the key, so the last resolve records
@@ -1132,13 +836,11 @@ void SceneViewController::DeclareSelectionOutlineRG(RenderGraph::RGFrame& frame,
             key = Hashing::Fnv1a64(xf, Components::kTransformPoseBytes, key);
         else
             key = Hashing::Fnv1a64Value(key, uint64_t{0});
-        uint64_t contentWord = 0;
         if (const auto* mr = world->GetComponent<Components::MeshRenderer>(e))
-            contentWord ^= static_cast<uint64_t>(mr->meshGpuHandleId) |
-                           (world->IsComponentEnabled(e, ECS::GetComponentTypeId<Components::MeshRenderer>())
-                                ? (1ull << 62)
-                                : 0ull);
-        key = Hashing::Fnv1a64Value(key, contentWord);
+            key = Editor::AddOutlinedMeshToKey(
+                key, *mr, world->IsComponentEnabled(e, ECS::GetComponentTypeId<Components::MeshRenderer>()), meshReg);
+        else
+            key = Hashing::Fnv1a64Value(key, uint64_t{0});
     }
 
     // ── Retained (pool-persistent, per-view) silhouette mask. NOT a transient:
@@ -1200,9 +902,13 @@ void SceneViewController::DeclareSelectionOutlineRG(RenderGraph::RGFrame& frame,
 
         bool anySkinned = false;
         bool anyAnimated = false;
+        bool anyCards = false;
+        bool anyLeaves = false;
         for (const MaskDraw& d : draws)
         {
             anySkinned = anySkinned || d.skinned;
+            anyCards = anyCards || (d.alphaTest && !d.uv1VB.IsValid());
+            anyLeaves = anyLeaves || d.uv1VB.IsValid();
             const bool hasWind = d.windStrength[0] != 0.0f || d.windStrength[1] != 0.0f ||
                                  d.windStrength[2] != 0.0f || d.windStrength[3] != 0.0f;
             anyAnimated = anyAnimated || d.skinned || hasWind;
@@ -1225,19 +931,17 @@ void SceneViewController::DeclareSelectionOutlineRG(RenderGraph::RGFrame& frame,
             return;
 
         GraphicsPipelineId idAlpha{};
+        GraphicsPipelineId idLeaves{};
         DescriptorSetLayoutDesc alphaSet0{};
         SamplerHandle alphaSampler{};
+        if (anyCards || anyLeaves)
         {
-            std::vector<uint8_t> vsAlpha;
-            std::vector<uint8_t> fsAlpha;
-            if (LoadSelectionMaskAlphaShaderBytes(vsAlpha, fsAlpha))
-            {
-                alphaSet0 = AlphaMaskSet0Layout();
-                idAlpha = PipelineDescTranslator::InternGraphics(
-                    *device, BuildSelectionMaskPipelineDesc(vsAlpha, fsAlpha, /*skinned*/ false,
-                                                            /*alphaTest*/ true));
-                alphaSampler = rs->Textures().GetSampler(SamplerPreset::LinearRepeat);
-            }
+            alphaSet0 = AlphaMaskSet0Layout();
+            alphaSampler = rs->Textures().GetSampler(SamplerPreset::LinearRepeat);
+            if (anyCards)
+                idAlpha = SelectionAlphaPipeline(*device, false);
+            if (anyLeaves)
+                idLeaves = SelectionAlphaPipeline(*device, true);
         }
 
         GraphicsPipelineId idSkinned{};
@@ -1325,7 +1029,7 @@ void SceneViewController::DeclareSelectionOutlineRG(RenderGraph::RGFrame& frame,
                 if (paletteAtlas.IsValid())
                     p.Read(paletteAtlas, RenderGraph::RGBufferRead::Storage);
             },
-            [draws = std::move(draws), idStatic, idAlpha, alphaSet0, alphaSampler, idSkinned,
+            [draws = std::move(draws), idStatic, idAlpha, idLeaves, alphaSet0, alphaSampler, idSkinned,
              skinnedDS, w, h](RenderGraph::RGContext& ctx)
             {
                 auto* cl = ctx.Cmd;
@@ -1341,6 +1045,9 @@ void SceneViewController::DeclareSelectionOutlineRG(RenderGraph::RGFrame& frame,
                 PipelineHandle pipeAlpha{};
                 if (idAlpha.IsValid())
                     pipeAlpha = ctx.GetOrCreatePipelineVariant(idAlpha);
+                PipelineHandle pipeLeaves{};
+                if (idLeaves.IsValid())
+                    pipeLeaves = ctx.GetOrCreatePipelineVariant(idLeaves);
 
                 cl->SetViewport(0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h));
                 cl->SetScissor(0, 0, static_cast<int>(w), static_cast<int>(h));
@@ -1351,11 +1058,12 @@ void SceneViewController::DeclareSelectionOutlineRG(RenderGraph::RGFrame& frame,
                 MaskPC pcData{};
                 for (const MaskDraw& d : draws)
                 {
-                    const bool drawAlpha = d.alphaTest && pipeAlpha.IsValid() && alphaSampler.IsValid();
+                    const PipelineHandle alphaPipe = d.uv1VB.IsValid() ? pipeLeaves : pipeAlpha;
+                    const bool drawAlpha = d.alphaTest && alphaPipe.IsValid() && alphaSampler.IsValid();
                     const bool drawSkinned =
                         !drawAlpha && d.skinned && pipeSkinned.IsValid() && skinnedDS.IsValid();
                     const PipelineHandle desiredPipe =
-                        drawAlpha ? pipeAlpha : (drawSkinned ? pipeSkinned : pipeStatic);
+                        drawAlpha ? alphaPipe : (drawSkinned ? pipeSkinned : pipeStatic);
                     if (desiredPipe != currentPipe)
                     {
                         cl->SetPipeline(desiredPipe);
@@ -1373,7 +1081,9 @@ void SceneViewController::DeclareSelectionOutlineRG(RenderGraph::RGFrame& frame,
                         if (!ds.IsValid())
                             continue;
                         dev->UpdateCombinedImageSamplerBinding(ds, 0, d.alphaTexture, alphaSampler);
-                        cl->BindDescriptorSet(0, ds, pipeAlpha);
+                        cl->BindDescriptorSet(0, ds, alphaPipe);
+                        if (d.uv1VB.IsValid())
+                            cl->SetVertexBuffer(d.uv1VB, VertexBinding::UV1);
                     }
 
                     std::memcpy(pcData.uVPM, d.vpm.Data(), sizeof(pcData.uVPM));

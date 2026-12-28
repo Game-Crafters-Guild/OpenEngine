@@ -11,8 +11,11 @@
 #include "SplineRecipes/RecipeControllers.h"
 #include "SplineRecipes/SplineExtrudeSanitize.h"
 #include "SplineRecipes/SplineGroundAuthority.h"
+#include "SplineRecipes/Wake/RecipeSignals.h"
+#include "EngineLogCapture.h"
 #include "SplineGroundAuthorityTestWorld.h"
 
+#include "Components/SceneEntityTag.h"
 #include "Components/Spline/SplineComponent.h"
 #include "Components/Spline/SplineExtrude.h"
 #include "Components/Spline/SplineNetworkMember.h"
@@ -25,13 +28,19 @@
 #include "ECS/ECSTemplates.h" // World's component templates: definitions, not just declarations
 #include "ECS/UnresolvedComponentStore.h"
 #include "ECS/World.h"
+#include "Scene/SceneIO.h"
+#include "Scene/SceneSchemaRegistry.h"
 #include "SplineECS/SplineService.h"
+#include "SplineECS/Systems/SplineExtractionSystem.h"
 #include "Terrain/TerrainMaterialRecord.h"
 #include "TerrainECS/TerrainModifierSystem.h"
 #include "TerrainECS/TerrainService.h"
 
+#include <algorithm>
 #include <cstring>
+#include <filesystem>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -557,7 +566,7 @@ TEST(SplineGroundAuthority, AnExistingSceneIsAdoptedRatherThanRewritten)
 
 TEST(SplineGroundAuthority, ASceneSwapAdoptsTheIncomingSceneAfterShutdown)
 {
-    // A scene swap clears the world and restarts entity versions, so a run in the
+    // A scene swap clears the world and can restart entity versions, so a run in the
     // incoming scene can carry the very handle a run in the outgoing scene had.
     // After Shutdown the controller holds no record for that handle and adopts
     // the incoming run instead of rewriting it with the outgoing run's authority.
@@ -734,4 +743,366 @@ TEST(SplineGroundAuthority, APavedAreaMovedToGradesDropsItsGrassAndPaintAndKeeps
     ASSERT_NE(marker, nullptr);
     EXPECT_TRUE(marker->Volume && marker->Flatten);
     EXPECT_FALSE(marker->Claim || marker->Grass || marker->Paint);
+}
+
+// Each case lets the controller come to rest first, so only the named input can say that the recipe changed.
+struct GroundAuthorityAtRest : ::testing::Test
+{
+    void Settle()
+    {
+        for (int32 update = 0; update < 3; ++update)
+            Controller.Update(World, nullptr);
+    }
+    bool Grades(ECS::EntityHandle recipe) const
+    {
+        return World.GetComponent<Components::TerrainFlattenEffect>(recipe) != nullptr;
+    }
+    void RemovePieces(ECS::EntityHandle recipe)
+    {
+        World.RemoveComponentImmediate<Components::TerrainFlattenEffect>(recipe);
+        World.RemoveComponentImmediate<Components::TerrainModifierVolume>(recipe);
+        World.RemoveComponentImmediate<Components::SplineGroundProvisioned>(recipe);
+    }
+    ECS::EntityHandle CreateGradedRun()
+    {
+        const ECS::EntityHandle run = CreateRun(World, SplineECS::SplineService::Get(), 0.0f);
+        World.AddComponentImmediate(run, Components::SplineExtrude{});
+        Settle();
+        return run;
+    }
+    // A road owns its ground, with a Ground Claim.
+    ECS::EntityHandle CreateRoad()
+    {
+        const ECS::EntityHandle road = CreateRun(World, SplineECS::SplineService::Get(), 0.0f);
+        Components::SplineExtrude crown{};
+        crown.Profile = Components::SplineExtrudeProfile::Crown;
+        World.AddComponentImmediate(road, crown);
+        Settle();
+        return road;
+    }
+
+    ScopedTerrainService Terrain;
+    ScopedSplineService Splines;
+    ECS::World World;
+    SplineRecipes::SplineGroundAuthorityController Controller;
+};
+
+TEST_F(GroundAuthorityAtRest, APavingThatIsTurnedOffLeavesItsGround)
+{
+    const ECS::EntityHandle area = CreatePavedArea(World, SplineECS::SplineService::Get(), {});
+    Settle();
+    ASSERT_TRUE(Grades(area));
+    World.GetComponentForWrite<Components::SplinePaving>(area)->GroundAuthority = SplineGroundAuthority::None;
+    Controller.Update(World, nullptr);
+    EXPECT_FALSE(Grades(area));
+}
+
+TEST_F(GroundAuthorityAtRest, AMemberThatBecomesAnAreaGetsItsGround)
+{
+    const ECS::EntityHandle area = CreatePavedArea(World, SplineECS::SplineService::Get(), {});
+    World.GetComponentForWrite<Components::SplineNetworkMember>(area)->Kind = Components::SplineNetworkMemberKind::Road;
+    Settle();
+    ASSERT_FALSE(Grades(area));
+    World.GetComponentForWrite<Components::SplineNetworkMember>(area)->Kind = Components::SplineNetworkMemberKind::Area;
+    Controller.Update(World, nullptr);
+    EXPECT_TRUE(Grades(area));
+}
+
+// A recipe that leaves writes no column that a sweep reads: without a sweep its record stays, and the recipe that comes
+// back gets no ground.
+TEST_F(GroundAuthorityAtRest, ARunThatLeavesAndComesBackGetsItsGround)
+{
+    const ECS::EntityHandle run = CreateGradedRun();
+    ASSERT_TRUE(Grades(run));
+    World.RemoveComponentImmediate<Components::SplineExtrude>(run);
+    RemovePieces(run);
+    Controller.Update(World, nullptr);
+    World.AddComponentImmediate(run, Components::SplineExtrude{});
+    Controller.Update(World, nullptr);
+    EXPECT_TRUE(Grades(run));
+}
+
+TEST_F(GroundAuthorityAtRest, APavingThatLeavesAndComesBackGetsItsGround)
+{
+    const ECS::EntityHandle area = CreatePavedArea(World, SplineECS::SplineService::Get(), {});
+    Settle();
+    ASSERT_TRUE(Grades(area));
+    World.RemoveComponentImmediate<Components::SplinePaving>(area);
+    RemovePieces(area);
+    Controller.Update(World, nullptr);
+    World.AddComponentImmediate(area, Components::SplinePaving{});
+    Controller.Update(World, nullptr);
+    EXPECT_TRUE(Grades(area));
+}
+
+// Shutdown forgets the records. The update after it takes them again from the ground that stands.
+TEST_F(GroundAuthorityAtRest, ARunFollowsItsAuthorityAfterAShutdown)
+{
+    const ECS::EntityHandle run = CreateGradedRun();
+    Controller.Shutdown();
+    Controller.Update(World, nullptr);
+    World.GetComponentForWrite<Components::SplineExtrude>(run)->GroundAuthority = SplineGroundAuthority::None;
+    Controller.Update(World, nullptr);
+    EXPECT_FALSE(Grades(run));
+}
+
+constexpr const char* kRoadPieceAdvice =
+    "Made by the Spline Extrude. Switch it off with the dot in the header instead.";
+
+TEST_F(GroundAuthorityAtRest, OnlyAPieceThatAnUpdateAddsAgainHasARemovalAdvice)
+{
+    constexpr ECS::ComponentTypeId kFlatten = ECS::GetComponentTypeId<Components::TerrainFlattenEffect>();
+    constexpr ECS::ComponentTypeId kClaim = ECS::GetComponentTypeId<Components::TerrainGroundClaimEffect>();
+    const auto adviceOf = [this](ECS::EntityHandle entity, ECS::ComponentTypeId piece)
+    { return SplineRecipes::SplineGroundAuthorityController::RemovalAdvice(World, entity, piece); };
+
+    const ECS::EntityHandle road = CreateRoad();
+    EXPECT_EQ(adviceOf(road, kFlatten), kRoadPieceAdvice);
+    EXPECT_EQ(adviceOf(road, kClaim), kRoadPieceAdvice);
+    EXPECT_EQ(adviceOf(road, ECS::GetComponentTypeId<Components::TerrainGrassEffect>()), "")
+        << "a deleted grass piece stays away";
+
+    // The marker of a road whose author added the claim by hand.
+    World.GetComponentForWrite<Components::SplineGroundProvisioned>(road)->Claim = false;
+    EXPECT_EQ(adviceOf(road, kClaim), "");
+    EXPECT_EQ(adviceOf(road, kFlatten), kRoadPieceAdvice);
+
+    const ECS::EntityHandle area = CreatePavedArea(World, SplineECS::SplineService::Get(), {});
+    Settle();
+    EXPECT_EQ(adviceOf(area, kClaim), "Made by the Spline Paving. Switch it off with the dot in the header instead.");
+    World.GetComponentForWrite<Components::SplinePaving>(area)->GroundAuthority = SplineGroundAuthority::None;
+    EXPECT_EQ(adviceOf(area, kClaim), "") << "None wants no claim";
+
+    World.RemoveComponentImmediate<Components::SplineComponent>(road);
+    EXPECT_EQ(adviceOf(road, kFlatten), "") << "no update visits a recipe without its spline";
+}
+
+TEST_F(GroundAuthorityAtRest, TheRemovalAdviceOfAPieceThatIsOffDoesNotAskToSwitchItOff)
+{
+    constexpr const char* kOffAdvice = "Made by the Spline Extrude. It is off, so it has no effect.";
+    const auto adviceOf = [this](ECS::EntityHandle entity, ECS::ComponentTypeId piece)
+    { return SplineRecipes::SplineGroundAuthorityController::RemovalAdvice(World, entity, piece); };
+    const ECS::EntityHandle road = CreateRoad();
+
+    World.GetComponentForWrite<Components::TerrainFlattenEffect>(road)->Enabled = false;
+    EXPECT_EQ(adviceOf(road, ECS::GetComponentTypeId<Components::TerrainFlattenEffect>()), kOffAdvice);
+    EXPECT_EQ(adviceOf(road, ECS::GetComponentTypeId<Components::TerrainGroundClaimEffect>()), kRoadPieceAdvice)
+        << "the claim is on";
+    World.GetComponentForWrite<Components::TerrainGroundClaimEffect>(road)->Enabled = false;
+    EXPECT_EQ(adviceOf(road, ECS::GetComponentTypeId<Components::TerrainGroundClaimEffect>()), kOffAdvice);
+}
+
+// A Flatten or a Ground Claim that a recipe made and the author deletes.
+enum class DeletedPiece
+{
+    Flatten,
+    GroundClaim
+};
+
+struct DeletedPieceTests : GroundAuthorityAtRest, ::testing::WithParamInterface<DeletedPiece>
+{
+    static constexpr float32 kPathAboveRoad = 4.0f;
+
+    // A road that owns its ground. A path beside it reaches into that ground from above, and stops at the claim.
+    ECS::EntityHandle CreateRoadAndPath()
+    {
+        const ECS::EntityHandle road = CreateRoad();
+        World.AddComponentImmediate(road, Components::MakeSceneEntityTag("road"));
+        World.AddComponentImmediate(road, Components::Transform{});
+        const ECS::EntityHandle path = CreateRun(World, SplineECS::SplineService::Get(), 5.0f);
+        World.GetComponentForWrite<Components::WorldTransform>(path)->Position.Y = kPathAboveRoad;
+        World.AddComponentImmediate(path, Components::SplineExtrude{});
+        World.AddComponentImmediate(path, Components::MakeSceneEntityTag("path"));
+        World.AddComponentImmediate(path, Components::Transform{});
+        Settle();
+        return road;
+    }
+
+    void Delete(ECS::EntityHandle recipe)
+    {
+        if (GetParam() == DeletedPiece::Flatten)
+            World.RemoveComponentImmediate<Components::TerrainFlattenEffect>(recipe);
+        else
+            World.RemoveComponentImmediate<Components::TerrainGroundClaimEffect>(recipe);
+    }
+    bool HasPiece(const ECS::World& world, ECS::EntityHandle recipe) const
+    {
+        return GetParam() == DeletedPiece::Flatten
+                   ? world.GetComponent<Components::TerrainFlattenEffect>(recipe) != nullptr
+                   : world.GetComponent<Components::TerrainGroundClaimEffect>(recipe) != nullptr;
+    }
+    // What the dot in the header of the effect's section writes.
+    void SwitchOff(ECS::EntityHandle recipe)
+    {
+        if (GetParam() == DeletedPiece::Flatten)
+            World.GetComponentForWrite<Components::TerrainFlattenEffect>(recipe)->Enabled = false;
+        else
+            World.GetComponentForWrite<Components::TerrainGroundClaimEffect>(recipe)->Enabled = false;
+    }
+    bool IsThereAndOff(const ECS::World& world, ECS::EntityHandle recipe) const
+    {
+        return HasPiece(world, recipe) &&
+               !(GetParam() == DeletedPiece::Flatten
+                     ? world.GetComponent<Components::TerrainFlattenEffect>(recipe)->Enabled
+                     : world.GetComponent<Components::TerrainGroundClaimEffect>(recipe)->Enabled);
+    }
+
+    // Saves the scene, opens the file in `opened` and updates it there. Returns the road of `opened`.
+    ECS::EntityHandle SaveAndOpen(ECS::World& opened)
+    {
+        Scene::EnsureBuiltInSchemasRegistered();
+        const std::filesystem::path file =
+            std::filesystem::path(::testing::TempDir()) /
+            ("DeletedGroundPiece" + std::to_string(static_cast<int>(GetParam())) + ".scene");
+        EXPECT_TRUE(Scene::WriteSceneFile(World, file));
+        EXPECT_TRUE(Scene::ReadSceneInto(opened, file, {}));
+        std::filesystem::remove(file);
+        SplineECS::SplineExtractionSystem{}.Update(opened, 0.0f);
+        ECS::EntityHandle road;
+        ECS::EntityHandle path;
+        opened.Query<ECS::Read<Components::SceneEntityTag>>().Each(
+            [&road, &path](ECS::EntityHandle entity, const Components::SceneEntityTag& tag)
+            { (tag.View() == "road" ? road : path) = entity; });
+        // No transform system runs here.
+        opened.AddComponentImmediate(road, IdentityAt(0.0f, 0.0f, 0.0f));
+        opened.AddComponentImmediate(path, IdentityAt(0.0f, kPathAboveRoad, 0.0f));
+        SplineRecipes::SplineGroundAuthorityController controller;
+        for (int32 update = 0; update < 3; ++update)
+            controller.Update(opened, nullptr);
+        return road;
+    }
+
+    // The ground that the pieces of `world` bake into a flat terrain.
+    static std::vector<float32> GroundOf(ECS::World& world)
+    {
+        TerrainService& terrains = TerrainService::Get();
+        const TerrainHandle terrain = CreateBakedTerrain(terrains);
+        CreateTerrainEntity(world, terrain);
+        std::vector<float32> ground = BakeWorld(world, terrains, terrain);
+        std::vector<ECS::EntityHandle> entities;
+        world.Query<ECS::Read<Components::Terrain>>().Each(
+            [&entities](ECS::EntityHandle entity, const Components::Terrain&) { entities.push_back(entity); });
+        for (const ECS::EntityHandle entity : entities)
+            world.DestroyEntityImmediate(entity);
+        terrains.DestroyTerrain(terrain);
+        return ground;
+    }
+};
+
+TEST_P(DeletedPieceTests, ComesBackInTheNextUpdateWithItsDefaultFields)
+{
+    const ECS::EntityHandle road = CreateRoadAndPath();
+    const auto marker = *World.GetComponent<Components::SplineGroundProvisioned>(road);
+    ASSERT_TRUE(HasPiece(World, road));
+    World.GetComponentForWrite<Components::TerrainFlattenEffect>(road)->TargetHeight = 3.0f;
+    World.RemoveComponentImmediate<Components::TerrainGrassEffect>(road);
+    Settle();
+    ASSERT_EQ(World.GetComponent<Components::TerrainGrassEffect>(road), nullptr) << "a deleted grass piece came back";
+
+    Delete(road);
+    std::vector<std::string> log;
+    {
+        TestLog::ScopedEngineLogCapture capture(&log);
+        Controller.Update(World, nullptr);
+        Logger::Log::Flush();
+    }
+    ASSERT_TRUE(HasPiece(World, road));
+    EXPECT_EQ(std::ranges::count_if(log, [](const std::string& line)
+                                    { return line.find(kRoadPieceAdvice) != std::string::npos; }),
+              1);
+    const auto* flatten = World.GetComponent<Components::TerrainFlattenEffect>(road);
+    EXPECT_EQ(flatten->TargetHeight, GetParam() == DeletedPiece::Flatten ? 0.0f : 3.0f);
+    EXPECT_EQ(flatten->Blend, Components::TerrainModifierBlend::Average);
+    EXPECT_EQ(Components::EffectPoolName(*flatten), SplineRecipes::kOwnedRunGroupName);
+    EXPECT_FALSE(flatten->RespectClaims);
+    EXPECT_EQ(*World.GetComponent<Components::SplineGroundProvisioned>(road), marker);
+    EXPECT_EQ(World.GetComponent<Components::TerrainGrassEffect>(road), nullptr) << "the author's other delete stands";
+}
+
+TEST_P(DeletedPieceTests, StaysAwayAfterTheAuthorityIsSetToNone)
+{
+    const ECS::EntityHandle road = CreateRoadAndPath();
+    Delete(road);
+    World.GetComponentForWrite<Components::SplineExtrude>(road)->GroundAuthority = SplineGroundAuthority::None;
+    Settle();
+    EXPECT_FALSE(HasPiece(World, road));
+    EXPECT_FALSE(Grades(road));
+}
+
+TEST_P(DeletedPieceTests, TheSavedSceneOpensWithTheGroundOfTheSession)
+{
+    const ECS::EntityHandle road = CreateRoadAndPath();
+    const std::vector<float32> untouched = GroundOf(World);
+    Delete(road);
+    EXPECT_NE(GroundOf(World), untouched) << "the piece shapes no ground: the case is void";
+    Settle();
+    const std::vector<float32> session = GroundOf(World);
+    EXPECT_EQ(session, untouched);
+
+    ECS::World opened;
+    const ECS::EntityHandle openedRoad = SaveAndOpen(opened);
+    EXPECT_TRUE(HasPiece(opened, openedRoad));
+    EXPECT_EQ(GroundOf(opened), session);
+}
+
+// The switch does what a delete did: the ground is the ground without the piece, and it stays so.
+TEST_P(DeletedPieceTests, APieceThatIsSwitchedOffStaysOffInTheSavedScene)
+{
+    const ECS::EntityHandle road = CreateRoadAndPath();
+    const std::vector<float32> untouched = GroundOf(World);
+    SwitchOff(road);
+    Settle();
+    EXPECT_TRUE(IsThereAndOff(World, road));
+    const std::vector<float32> session = GroundOf(World);
+    EXPECT_NE(session, untouched);
+
+    ECS::World opened;
+    const ECS::EntityHandle openedRoad = SaveAndOpen(opened);
+    EXPECT_TRUE(IsThereAndOff(opened, openedRoad));
+    EXPECT_EQ(GroundOf(opened), session);
+
+    Delete(road);
+    EXPECT_EQ(GroundOf(World), session);
+}
+
+INSTANTIATE_TEST_SUITE_P(Pieces, DeletedPieceTests,
+                         ::testing::Values(DeletedPiece::Flatten, DeletedPiece::GroundClaim),
+                         [](const auto& info)
+                         { return info.param == DeletedPiece::Flatten ? "Flatten" : "GroundClaim"; });
+
+// Grades wants no claim. A road that defers to claims would stop its own grade at one.
+TEST_F(GroundAuthorityAtRest, ADeletedClaimStaysAwayFromARoadThatMovesToGrades)
+{
+    const ECS::EntityHandle road = CreateRoad();
+    ASSERT_NE(World.GetComponent<Components::TerrainGroundClaimEffect>(road), nullptr);
+
+    World.RemoveComponentImmediate<Components::TerrainGroundClaimEffect>(road);
+    World.GetComponentForWrite<Components::SplineExtrude>(road)->GroundAuthority = SplineGroundAuthority::Grades;
+    Settle();
+    EXPECT_TRUE(Grades(road));
+    EXPECT_EQ(World.GetComponent<Components::TerrainGroundClaimEffect>(road), nullptr);
+    EXPECT_FALSE(World.GetComponent<Components::SplineGroundProvisioned>(road)->Claim);
+}
+
+// A scene can hold the marker of a claim that was deleted before the road moved to Grades.
+TEST_F(GroundAuthorityAtRest, ARunOnGradesGetsNoClaimFromTheMarkerOfItsScene)
+{
+    const ECS::EntityHandle run = CreateGradedRun();
+    World.GetComponentForWrite<Components::SplineGroundProvisioned>(run)->Claim = true;
+    Controller.Shutdown();
+    Settle();
+    EXPECT_TRUE(Grades(run));
+    EXPECT_EQ(World.GetComponent<Components::TerrainGroundClaimEffect>(run), nullptr);
+}
+
+TEST_F(GroundAuthorityAtRest, AnAuditFindsAPieceThatIsGone)
+{
+    const ECS::EntityHandle run = CreateGradedRun();
+    World.RemoveComponentImmediate<Components::TerrainFlattenEffect>(run);
+    SplineRecipes::RecipeSignals signals;
+    signals.BeginUpdate(World, Controller.RecipeCount());
+    Controller.Audit(World, signals);
+    EXPECT_EQ(signals.Counts().Missed, 1u);
+    Controller.Update(World, nullptr);
+    EXPECT_TRUE(Grades(run));
 }

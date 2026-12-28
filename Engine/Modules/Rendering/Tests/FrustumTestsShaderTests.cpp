@@ -145,7 +145,7 @@ Planes ShaderPlanes(const Matrix4x4& viewProjection)
 
 bool SphereOutside(vec3 center, float radius, Planes planes)
 {
-    return FrustumTestsShader::SphereOutsideFrustum(center, radius, planes.data());
+    return FrustumTestsShader::SphereFrustumVisibility(center, radius, radius, planes.data()) == 0u;
 }
 
 bool BoxOutside(vec3 boxMin, vec3 boxMax, Planes planes)
@@ -188,6 +188,33 @@ VerdictCounts CompareSphereVerdicts(const Planes& planes, int gridMin, int gridM
     return counts;
 }
 
+// Rendering::SphereOutsidePlanes against the shader's verdict on the spheres of CompareSphereVerdicts. Mismatched
+// counts the spheres that the C++ test drops and the shader keeps, and the spheres that the C++ test keeps although
+// the shader drops them with a clear distance to the plane.
+VerdictCounts CompareSphereOutsidePlanes(const Planes& planes, int gridMin, int gridMax, int gridStep,
+                                         std::initializer_list<float> radii)
+{
+    // Meters. Far above the roundoff at the grids' coordinates.
+    constexpr float kClearDistance = 0.05f;
+    const std::array<Vector4, 6> enginePlanes = ToEnginePlanes(planes);
+    VerdictCounts counts;
+    for (int x = gridMin; x <= gridMax; x += gridStep)
+        for (int y = gridMin; y <= gridMax; y += gridStep)
+            for (int z = gridMin; z <= gridMax; z += gridStep)
+                for (const float radius : radii)
+                {
+                    const vec3 center(static_cast<float>(x), static_cast<float>(y), static_cast<float>(z));
+                    const bool dropped = GameEngine::Rendering::SphereOutsidePlanes(Vector3(center.x, center.y, center.z),
+                                                                                    radius, enginePlanes);
+                    (dropped ? counts.Culled : counts.Kept) += 1;
+                    const bool shaderKeeps = !SphereOutside(center, radius, planes);
+                    const bool shaderClearlyDrops = SphereOutside(center, radius + kClearDistance, planes);
+                    if ((dropped && shaderKeeps) || (!dropped && shaderClearlyDrops))
+                        ++counts.Mismatched;
+                }
+    return counts;
+}
+
 // Every box of an integer grid with each half extent, against `planes`.
 VerdictCounts CompareBoxVerdicts(const Planes& planes, int gridMin, int gridMax, int gridStep,
                                  std::initializer_list<vec3> halfExtents)
@@ -216,6 +243,23 @@ TEST(FrustumTestsShader, SphereVerdictsEqualTheCullingKernelsOnEveryFixture)
         CompareSphereVerdicts(OrthographicLightPlanes(), -100, 150, 10, {0.25f, 3.0f, 40.0f});
     // Integer centers and radii put many spheres exactly on the threshold of the cube's planes.
     const VerdictCounts cubeCounts = CompareSphereVerdicts(AxisCubePlanes(), -16, 16, 1, {1.0f, 2.0f, 4.0f});
+
+    for (const VerdictCounts& counts : {perspectiveCounts, orthographicCounts, cubeCounts})
+    {
+        EXPECT_EQ(counts.Mismatched, 0);
+        EXPECT_GT(counts.Kept, 0);
+        EXPECT_GT(counts.Culled, 0);
+    }
+}
+
+// The CPU choice of skinned poses and the cascade caster test drop a sphere only when the kernels drop it.
+TEST(FrustumTestsShader, SphereOutsidePlanesDropsOnlySpheresThatTheShaderDropsOnEveryFixture)
+{
+    const VerdictCounts perspectiveCounts =
+        CompareSphereOutsidePlanes(PerspectiveViewPlanes(), -200, 600, 25, {0.25f, 3.0f, 40.0f});
+    const VerdictCounts orthographicCounts =
+        CompareSphereOutsidePlanes(OrthographicLightPlanes(), -100, 150, 10, {0.25f, 3.0f, 40.0f});
+    const VerdictCounts cubeCounts = CompareSphereOutsidePlanes(AxisCubePlanes(), -16, 16, 1, {1.0f, 2.0f, 4.0f});
 
     for (const VerdictCounts& counts : {perspectiveCounts, orthographicCounts, cubeCounts})
     {

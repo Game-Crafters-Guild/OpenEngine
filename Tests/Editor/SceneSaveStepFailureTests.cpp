@@ -11,12 +11,17 @@
 #include "Scene/SceneDocumentManager.h"
 #include "Scene/SceneEditorController.h"
 
+#include "AssetCore/GUID.h"
+#include "Components/PrefabInstance.h"
 #include "Components/Transform.h"
 #include "Core/Application.h"
 #include "Core/Engine.h"
+#include "ECS/Component/ComponentRegistry.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h"
+#include "ECS/ModuleRegistration.h"
 #include "ECS/World.h"
+#include "FileSystem/FileSystem.h"
 #include "Logger/CallbackSink.h"
 #include "Logger/Logger.h"
 #include "UI/Controls/Label.h"
@@ -29,6 +34,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #if defined(_WIN32)
@@ -188,6 +194,9 @@ TEST_F(SceneSaveStepFailureTests, AThrowingStepStopsTheSaveAndKeepsTheOldFile)
     EXPECT_TRUE(doc.IsDirty()) << "the work is still only in the Editor";
     EXPECT_FALSE(AnyTemporaryFileLeft());
     EXPECT_TRUE(log.AnyContainsBoth("hierarchy", "capture broke")) << "the error names the step and why";
+    EXPECT_NE(doc.GetLastSaveFailure().value_or("").find("capture broke. The scene file is as it was"),
+              std::string::npos)
+        << doc.GetLastSaveFailure().value_or("");
 
     // The failure leaves nothing behind that stops the next save.
     doc.SetHierarchyUiCaptureForSave(nullptr);
@@ -232,7 +241,7 @@ TEST_F(SceneSaveStepFailureTests, AThrowingStepStopsSaveAsAndKeepsTheTargetWhole
         out << "# the target's own bytes\n";
     }
     const std::vector<char> targetBefore = ReadAllBytes(target);
-    doc.SetEditorCameraCaptureForSave([]() -> Scene::SceneEditorCamera { throw std::runtime_error("camera broke"); });
+    doc.SetEditorCameraCapture([]() -> Scene::SceneEditorCamera { throw std::runtime_error("camera broke"); });
     LogLines log;
 
     bool saved = true;
@@ -271,7 +280,81 @@ TEST_F(SceneSaveStepFailureTests, AThrowingStepFailsTheAutosaveBackup)
     EXPECT_EQ(doc.SaveBackupCopy(), Editor::SceneBackupWrite::Written);
 }
 
-// A folder at the temporary file's name makes the write itself fail.
+// A backup that an autosave could not replace is older than the last changes, until an autosave writes it again.
+TEST_F(SceneSaveStepFailureTests, AFailedAutosaveLeavesABackupThatIsMarkedOlder)
+{
+    World world;
+    Editor::SceneDocumentManager doc;
+    std::filesystem::path scene;
+    MakeChangedDocument(world, doc, scene, "older-backup");
+    ASSERT_EQ(doc.SaveBackupCopy(), Editor::SceneBackupWrite::Written);
+    EXPECT_FALSE(Editor::ScanForSceneRecovery(scene).OlderThanLastChanges);
+
+    doc.SetHierarchyUiCaptureForSave([]() -> Scene::SceneHierarchyUi { throw std::runtime_error("capture broke"); });
+    ASSERT_EQ(doc.SaveBackupCopy(), Editor::SceneBackupWrite::Failed);
+    EXPECT_TRUE(Editor::ScanForSceneRecovery(scene).OlderThanLastChanges);
+
+    doc.SetHierarchyUiCaptureForSave(nullptr);
+    ASSERT_EQ(doc.SaveBackupCopy(), Editor::SceneBackupWrite::Written);
+    EXPECT_FALSE(Editor::ScanForSceneRecovery(scene).OlderThanLastChanges);
+}
+
+// A refused load of a game module took the type of a placed component away: the save and the autosave backup stop, and
+// the reason names the module. When the module is loaded again, both write.
+TEST_F(SceneSaveStepFailureTests, AComponentWhoseModuleIsNotLoadedStopsTheSaveAndTheBackup)
+{
+    constexpr std::string_view kModule = "SaveStepGame";
+    const std::string component = "SaveStepArmor";
+    const auto registerComponent = [&]
+    {
+        const ECS::ActiveRegistrationModuleScope stamp(kModule, 1);
+        return ECS::ComponentRegistry::RegisterBlobComponent(component, sizeof(int));
+    };
+    World world;
+    Editor::SceneDocumentManager doc;
+    std::filesystem::path scene;
+    MakeChangedDocument(world, doc, scene, "module-not-loaded");
+    const ECS::ComponentTypeId type = registerComponent();
+    const int armor = 22;
+    ASSERT_TRUE(world.SetComponentBytesImmediate(world.CreateEntity(), type, &armor, sizeof(armor)));
+    const std::vector<char> before = ReadAllBytes(scene);
+    ASSERT_EQ(ECS::ComponentRegistry::PurgeModuleComponents(kModule, 1), 1u);
+    LogLines log;
+
+    EXPECT_EQ(doc.SaveBackupCopy(), Editor::SceneBackupWrite::Failed);
+    EXPECT_TRUE(log.AnyContainsBoth("failed to save", "of the native module 'SaveStepGame'"));
+    EXPECT_FALSE(doc.Save());
+    ASSERT_TRUE(doc.GetLastSaveFailure().has_value());
+    EXPECT_NE(doc.GetLastSaveFailure()->find("of the native module 'SaveStepGame'"), std::string::npos)
+        << *doc.GetLastSaveFailure();
+    EXPECT_EQ(ReadAllBytes(scene), before);
+    EXPECT_TRUE(doc.IsDirty());
+
+    ASSERT_EQ(registerComponent(), type);
+    EXPECT_EQ(doc.SaveBackupCopy(), Editor::SceneBackupWrite::Written);
+    EXPECT_TRUE(doc.Save());
+    ECS::ComponentRegistry::UnregisterComponentForTests(type);
+}
+
+// The message about an unknown prefab ends with a period, and the notice goes on after it.
+TEST_F(SceneSaveStepFailureTests, ACauseThatEndsWithAPeriodGetsNoSecondOne)
+{
+    World world;
+    Editor::SceneDocumentManager doc;
+    std::filesystem::path scene;
+    MakeChangedDocument(world, doc, scene, "unknown-prefab");
+    world.AddComponentImmediate(world.CreateEntity(), Components::PrefabInstance{GUID::Generate()});
+
+    EXPECT_FALSE(doc.Save());
+
+    ASSERT_TRUE(doc.GetLastSaveFailure().has_value());
+    EXPECT_NE(doc.GetLastSaveFailure()->find(". The scene keeps its unsaved changes"), std::string::npos)
+        << *doc.GetLastSaveFailure();
+    EXPECT_EQ(doc.GetLastSaveFailure()->find(".. The scene"), std::string::npos) << *doc.GetLastSaveFailure();
+}
+
+// A read-only target makes the save fail at its rename, and the target keeps its bytes. What the file holds then is said
+// by the write, which knows it, and by nobody else: a browser can lose the file at this step.
 TEST_F(SceneSaveStepFailureTests, AFailedSaveAsWriteKeepsTheTargetWhole)
 {
     World world;
@@ -284,13 +367,19 @@ TEST_F(SceneSaveStepFailureTests, AFailedSaveAsWriteKeepsTheTargetWhole)
         out << "# the target's own bytes\n";
     }
     const std::vector<char> targetBefore = ReadAllBytes(target);
-    std::filesystem::path blockedTemp = target;
-    blockedTemp += ".tmp";
-    ASSERT_TRUE(std::filesystem::create_directory(blockedTemp));
+    constexpr std::filesystem::perms kAllWrite =
+        std::filesystem::perms::owner_write | std::filesystem::perms::group_write | std::filesystem::perms::others_write;
+    std::filesystem::permissions(target, kAllWrite, std::filesystem::perm_options::remove);
 
     EXPECT_FALSE(doc.SaveAs(target));
 
+    std::filesystem::permissions(target, std::filesystem::perms::owner_write, std::filesystem::perm_options::add);
     EXPECT_EQ(ReadAllBytes(target), targetBefore) << "a failed write must leave the target as it was";
+    const std::string failure = doc.GetLastSaveFailure().value_or("");
+    EXPECT_NE(failure.find("the file is read-only; the file is as it was."), std::string::npos) << failure;
+    EXPECT_NE(failure.find("The scene keeps its unsaved changes; fix the cause and save again before you close the editor."),
+              std::string::npos)
+        << failure;
     ASSERT_TRUE(doc.GetScenePath().has_value());
     EXPECT_EQ(*doc.GetScenePath(), source);
     EXPECT_TRUE(doc.IsDirty());

@@ -4,8 +4,10 @@
 #include "Components/Rendering/MeshRenderer.h"
 #include "Components/RuntimeOnlyEntity.h"
 #include "ECS/ECS.h"
+#include "ECS/ECSTemplates.h"
 #include "ECS/Query.h"
 #include "Editor/Entities/EditorComponentTraits.h"
+#include "Engine/Rendering/PrimitiveGenerator.h"
 #include "Scene/SceneRaycast.h"
 
 #include <algorithm>
@@ -119,10 +121,9 @@ ECS::EntityHandle ResolvePickRoot(ECS::World& world, ECS::EntityHandle entity)
     if (!mr)
         return entity;
 
-    // Primitives and unassigned renderers carry no instance identity; a null
-    // GUID would merge unrelated hand-placed primitives, so pick them exactly.
+    // A built-in shape and a renderer with no model are no part of a model instance: each entity is its own root.
     const GUID model = mr->modelAssetGuid.ToGuid();
-    if (model.IsNull())
+    if (model.IsNull() || Engine::Renderer::PrimitiveGenerator::IsPrimitive(model))
         return entity;
 
     // Reused across resolves: clear() keeps the bucket array, so repeat

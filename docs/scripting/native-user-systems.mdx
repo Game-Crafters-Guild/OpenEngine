@@ -5,25 +5,64 @@ sidebar:
   order: 5
 ---
 
-A native user system is a C++ struct deriving `ECS::SystemBase` in a project or package module. The build-time scanner generates its registration. `UserSystemAdapter<T>` forwards the hooks the struct declares to the engine-owned `UserSystemRegistry`. This page states where each hook runs in the frame, what it may touch, and how the late presentation hook `OnPostSimulation` is delivered.
+A native user system is a C++ struct deriving `ECS::SystemBase` in a project or package module. The build-time scanner generates its registration. A line of your own code that registers the same system again in that module is refused with a warning, so the system runs once. The registration describes the system to the engine, and each world that starts to play makes an object of its own from it (see [The life of a system](#the-life-of-a-system)). This page states how long that object lives, where each hook runs in the frame, what it may touch, and how the late presentation hook `OnPostSimulation` is delivered.
 
 ## Authoring
 
-```cpp title="The four hooks a user system may declare"
+```cpp title="The five hooks a user system may declare"
 #include <GameSDK/System.h>
 
 struct VisibilitySystem : ECS::SystemBase
 {
+    static constexpr ECS::SystemRate FixedUpdateRate = ECS::SystemRate::EveryRun(); // optional; the rate of OnFixedUpdate
+
     void OnStart(ECS::World& world);                     // play enters
     void OnUpdate(ECS::World& world, float dt);          // game logic, before the engine simulates
+    void OnFixedUpdate(ECS::World& world, float dt);     // fixed-step logic, before character controller and physics
     void OnPostSimulation(ECS::World& world, float dt);  // presentation, after movement, before extraction
     void OnDestroy(ECS::World& world);                   // play exits
 };
 ```
 
-Every hook is optional. The adapter detects each one with a `requires` expression and forwards only what the struct declares. `EntitySystem<Self>` supplies `OnUpdate` from a `ForEach`. The other hooks may be added to it as usual.
+Every hook is optional. The registration detects each one with a `requires` expression, and the engine calls only what the struct declares. A hook with other parameters, or one that is not public, stops the build (see [adding a system](./native-cpp-scripting.mdx#adding-a-system)). `static constexpr ECS::SystemRate FixedUpdateRate` gives `OnFixedUpdate` a rate, such as `EveryNRuns(3)` or `Hz(10.0)` (see [Rates](time-and-the-simulation-clock.mdx#rates)). `OnUpdate` has no rate.
 
-Both `OnUpdate` and `OnPostSimulation` receive the world's gameplay frame delta: the frame delta, clamped to 0.25 s (`SimulationClock::kMaxFrameDeltaSeconds`), times the world clock's time scale, and 0 while the clock is paused. This matches an engine `Frame` system with `SystemTime::Gameplay` (see [Time and the simulation clock](time-and-the-simulation-clock.mdx#the-simulation-clock)). A system that needs the unscaled real frame delta, such as a pause menu, reads `Time::GetDeltaTime()`, declared in `Core/Time.h`.
+`ECS::EntitySystem<Self>` calls a `ForEach` for each entity that has the components of its parameters. `ForEach` is the `OnUpdate` of the system. With the simulation cadence it is its `OnFixedUpdate`, and `FixedUpdateRate` applies to it. The other hooks may be added as usual.
+
+```cpp title="A per-entity system in the frame, and one in the fixed step"
+struct BlinkSystem : ECS::EntitySystem<BlinkSystem>
+{
+    void ForEach(Demo::Blink& blink, float dt);                             // once per frame
+};
+
+struct WalkSystem : ECS::EntitySystem<WalkSystem>
+{
+    static constexpr ECS::SystemCadence Cadence = ECS::SystemCadence::Simulation;
+    void ForEach(const Demo::Walker& walker, Demo::Place& place, float dt); // once per fixed step
+};
+```
+
+These constants stop the build, with an error that names the file, the line and the form to write: a `FixedUpdateRate` that is not a public `static constexpr ECS::SystemRate`, is without an `OnFixedUpdate`, or has `SystemTime::Real`; a `Cadence` of an `EntitySystem` that is not a public `static constexpr ECS::SystemCadence`; a `static` constant of one of these two types whose name is one slip from `FixedUpdateRate` or `Cadence`, when nothing in the module uses it; an `ECS::SystemRate UpdateRate`, because `OnUpdate` has no rate; and the constants of an engine `ECS::ISystem` on a user system, which are `ECS::SystemRate Rate`, `ECS::SystemTime Time`, and, on a system that is not an `EntitySystem`, `ECS::SystemCadence Cadence`. A member of one of the last four names is the system's own when it is private or has another type, such as `float Rate`. In a `final` system the build does not report a private constant: with a private `Cadence`, `ForEach` runs once per frame, and with a private `FixedUpdateRate`, `OnFixedUpdate` runs in each step.
+
+Both `OnUpdate` and `OnPostSimulation` receive the world's gameplay frame delta: the frame delta, clamped to 0.25 s (`SimulationClock::kMaxFrameDeltaSeconds`), times the world clock's time scale and drift dilation (`SetDriftDilation`), and 0 while the clock is paused. This matches an engine `Frame` system with `SystemTime::Gameplay` (see [Time and the simulation clock](time-and-the-simulation-clock.mdx#the-simulation-clock)). `OnFixedUpdate` receives the fixed simulation step (or `n * fixedStep` with `EveryNRuns(n)`, or `1 / hz` with `Hz(hz)`). The `FixedUpdateRate` counts from the tick of the world, so `EveryNRuns(3)` runs in the steps 3, 6 and 9. In a frame, `OnUpdate` runs before the steps, and a frame can have no step or several: read a key press in `OnUpdate`, keep it in a member, and use it and clear it in `OnFixedUpdate` (see [The order in a frame, and where to read input](time-and-the-simulation-clock.mdx#the-order-in-a-frame-and-where-to-read-input)). A system that needs the unscaled real frame delta, such as a pause menu, reads `Time::GetDeltaTime()`, declared in `Core/Time.h`.
+
+## The life of a system
+
+Each world that starts to play has its own object of each system. The engine makes the objects when Play begins, just before `OnStart`, and destroys them when Play ends, after `OnDestroy`.
+
+| Moment | What happens |
+|---|---|
+| The module loads | The system is registered. No object exists, so no constructor runs. |
+| Play begins | The world makes a new object of each system, then calls `OnStart` on each. |
+| Play ends | `OnDestroy` runs on each object, then its destructor. A system that got `OnStart` always gets `OnDestroy`. |
+| A module loads during play | Its systems start at the next Play. |
+| The module of a running system unloads | The engine calls `OnDestroy` and the destructor of its objects while the old code is still loaded. The systems of the new module start at the next Play. |
+
+- **Members start fresh at each Play.** A counter that ended at 10 starts at its initial value again. To keep a value over a Stop, store it in an asset or a file.
+- **Two worlds share no member.** When two worlds play at the same time, each has its own object, and a hook gets the world that its object belongs to.
+- **A system keeps its data in members, not in statics.** A static belongs to the module: all worlds share it, and it keeps its value from one Play to the next.
+- **Register names at file scope, not in a constructor.** The `GE_REGISTER_AI_…` macros register the names of [AI tasks, inputs, conditions and events](../ai/ai-state-trees.mdx#provide-the-names-a-program-uses) when the module loads. A constructor runs at Play, so a name that it registers is missing in the editor until the first Play after each load, and at the second Play the engine refuses the same name with an error.
+- **Register a sensor at file scope too, in a `.cpp` file.** Write `const GameEngine::uint16 kSight = GameEngine::AIECS::AiRegistry::Get().RegisterSensor(&See);`. A sensor has no name, so a constructor that registers one adds one more at each Play, and a line in a header adds one more for each file that includes it. No message says so. A command without a name does the same.
+- **End in `OnDestroy` what still points to the system.** A callback that captures `this`, such as a button handler or a job, must not run after `OnDestroy`, because the object is then gone. A subscription that is a member ends itself.
 
 ## The order systems run in
 
@@ -46,10 +85,10 @@ struct DamageSystem : ECS::SystemBase
 
 | Rule | Detail |
 |---|---|
-| Every hook | `OnStart`, `OnUpdate`, `OnPostSimulation` and `OnDestroy` all visit the systems in the same order. |
+| Every hook | `OnStart`, `OnUpdate`, `OnFixedUpdate`, `OnPostSimulation` and `OnDestroy` all visit the systems in the same order. |
 | Across modules | The order spans every loaded module: a package's system at order 15 runs between the project's at 10 and 20. Reloading a module puts its systems back in their places. |
 | Read once | The order is read when the module registers its systems; changing it takes a rebuild, as any edit does. |
-| A disabled system | A system disabled by a hard fault keeps its place; the others do not move. |
+| A disabled system | A system disabled by a hard fault does not run again in that world until the next Play; the others do not move. |
 
 ## Where each hook runs
 
@@ -57,8 +96,9 @@ struct DamageSystem : ECS::SystemBase
 |---|---|---|---|
 | `OnStart` | `StartUserSystems` from the play-mode entry (editor) or player start | Once, after the play snapshot. In the Player, before the startup scene's meshes, bounds, `SkeletonRef` and `AnimatorRef` are bound: they arrive on later frames. In editor play mode they are already bound at `OnStart` | Main |
 | `OnUpdate` | `TickUserSystems` from the application update (`PlayModeManager::Tick`, `PlayerApplication::Update`) | Before `EngineCore::Update`: before the deferred-command flush and before every scheduled ECS system, so navigation, physics and the transform hierarchy have not moved anything yet this frame | Main |
+| `OnFixedUpdate` | `NativeSimulationSystem`, an engine-owned `Simulation`-cadence system | Inside the ECS schedule, once per fixed simulation step (or at `FixedUpdateRate`), after AI and the spatial grid and before the character controller and the physics step | Main, exclusive: no other scheduled system runs concurrently |
 | `OnPostSimulation` | `NativePostSimulationSystem`, an engine-owned scheduled system | Inside the ECS schedule, after the transform hierarchy, morph targets, HLOD selection and the movement writers (navigation movement, physics write-back, character-controller write-back, ocean buoyancy when those modules exist); before mesh extraction, the scene TLAS refit and the render-graph build | Main, exclusive: no other scheduled system runs concurrently |
-| `OnDestroy` | `StopUserSystems` on play exit | Before the play snapshot is restored | Main |
+| `OnDestroy` | `StopUserSystems` on play exit. For a world that still runs also the load of a new build of the module, and a project switch in the editor | On play exit, before the play snapshot is restored. At a load, before the old code goes. At a project switch, before the engine plugins of the module shut down. In each case before the destructor of the system | Main |
 
 ```mermaid
 sequenceDiagram
@@ -84,12 +124,12 @@ Game logic belongs before the simulation: `OnUpdate` sets destinations, desired 
 
 | Rule | Detail |
 |---|---|
-| Derive, do not simulate | Read the completed simulation and write presentation inputs: renderer membership (`MeshRenderer::RenderLayers`), CPU texture publications, parameter blocks. Do not advance gameplay state, replace the scene or rewrite camera, terrain or hierarchy inputs already consumed earlier in the schedule. |
-| Direct writes reach extraction | Component writes through `GetComponentForWrite` / `GetForWrite` land before extraction runs. Deferred commands (`Entity::Set`, `AddComponent`) stay deferred and are played back at the next frame's flush; the hook is not a command flush. |
+| Derive, do not simulate | Read the completed simulation and write presentation inputs: renderer membership (`MeshRenderer::RenderLayers`), CPU texture publications, parameter blocks. Do not advance gameplay state, replace the scene or rewrite terrain or hierarchy inputs already consumed earlier in the schedule. Both transform hierarchy passes run before the hook. The editor's Game view and the Player draw the active camera from its `WorldTransform` after the schedule, so a camera write in the hook shows in the same frame when it reaches `WorldTransform`. |
+| Direct writes reach extraction | Component writes through `GetComponentForWrite` / `GetForWrite` land before extraction runs. The audio listener, the audio emitters, the reflection probes and the DDGI volume read them in the same frame too. Deferred commands (`Entity::Set`, `AddComponent`) stay deferred and are played back at the next frame's flush; the hook is not a command flush. |
 | Mesh binding is next frame | A `MeshRenderer` whose asset changes in the hook is bound on the main thread before the next frame's waves, so its new geometry appears one frame later. Membership changes appear in the same frame. |
 | CPU textures | A lease created or published inside the hook drains in the same frame: the bridge observes the world scope and runs the CPU texture drain after the hook, before graph declaration. Sources unchanged since the early drain do not upload again. |
 | Exclusive execution | The bridge system declares `RequiresExclusiveUpdate`: it runs on the thread calling `SystemManager::Update` with every other system of its wave joined before and after it. Arbitrary user world access needs no further locking. |
-| Faults | The same guarded invocation as `OnUpdate`: a thrown exception is logged and the remaining systems still run; a hard fault disables the faulting system for the session. |
+| Faults | The same guarded invocation as `OnUpdate`: a thrown exception is logged and the remaining systems still run; a hard fault disables the faulting system in that world until the next Play, without its `OnDestroy` and its destructor. |
 
 ## Delivery
 
@@ -97,7 +137,7 @@ Game logic belongs before the simulation: `OnUpdate` sets destinations, desired 
 |---|---|
 | One tick, one delivery | `TickUserSystems` records the world id, its lifecycle reset generation, and the gameplay delta. The next `NativePostSimulationSystem` update for that exact world and reset generation delivers the hook once, with that delta, and clears the record before any user code runs. A redraw without a native tick, another view of the world, an unrelated world, or a reentrant call delivers nothing. |
 | Stop | `StopUserSystems` revokes the pending delivery before `OnDestroy`. |
-| Module replacement | Clearing a module's registrations revokes the pending delivery; the replacement module receives the next tick's delivery. Registrations of other modules are untouched. |
+| Module replacement | Clearing a module's registrations revokes the pending delivery and ends the module's systems in every world; the systems of the replacement module start at the next Play. Registrations of other modules are untouched. |
 | World reset | A reset before the tick completes, or inside `OnUpdate`, changes the lifecycle reset generation and revokes the delivery. A fresh tick publishes the current state. |
 | Pause and edit mode | No native tick means no delivery. Existing publications stay valid. |
 
@@ -109,7 +149,7 @@ Mesh extraction declares the movement writers as optional dependencies and the b
 
 Make the camera entity a child of the character: in the Hierarchy panel, drag the camera onto the character (see [Transform hierarchy](transform-hierarchy.mdx)). Do not write the world position of a root camera in `OnUpdate`.
 
-`OnUpdate` runs before the physics steps of the frame (see [where each hook runs](#where-each-hook-runs)), and the character-controller write-back moves the character at those steps without a blend. A root camera that `OnUpdate` places from the character's `Transform` thus shows the character's pose from before the steps, and the character appears to jitter. The transform hierarchy places a child camera after the write-back, from the same pose that the renderer draws the character at.
+`OnUpdate` runs before the physics steps of the frame (see [where each hook runs](#where-each-hook-runs)), and the character-controller write-back sets the character's drawn pose after those steps. A root camera that `OnUpdate` places from the character's `Transform` thus shows the character's pose of the previous frame: the camera trails the character, and the gap changes with the frame time. The transform hierarchy places a child camera after the write-back, from the same pose that the renderer draws the character at.
 
 To change the camera's offset, write the camera's local `Transform` in `OnUpdate`. The local `Transform` is in the character's space: the camera turns with the character, and the character's scale also scales the offset.
 
@@ -145,8 +185,8 @@ The same applies to a camera that follows a navigation agent. The engine blends 
 
 ## ABI
 
-`IUserSystem` carries `OnPostSimulation`, `HasPostSimulation` and `Order`, and `ECS::ISystem` carries `RequiresExclusiveUpdate`, so the native module ABI version is **3**. A module built against an earlier version is refused at load with `ABI version mismatch: module=2 host=3 — rebuild user scripts against this engine`, before any of its registrations replay. Engine, Editor, Player, the SDK and every native module are rebuilt together.
+A module registers a `UserSystemType` for each system: its name, its `Order`, its hooks and rate, and the functions that make and destroy an object. `IUserSystem` carries the five hooks, and `ECS::ISystem` carries `RequiresExclusiveUpdate` and `EndUpdate`. A function `void EndUpdate(ECS::World&)` in a class that derives from `ECS::ISystem` is this hook, also without `override`: the engine calls it after the system's updates, so give a function with another purpose another name. Each native module carries a mark: the engine version that it was built for, as a number of the public headers. The engine reads the mark from the file, and a module of another version does not load: none of its code runs. The Log panel says `the native module '<name>' in '<file>' does not load: it was built for another engine version`, and then what to do. Engine, Editor, Player, the SDK and every native module are rebuilt together.
 
 ## Verification
 
-`NativePostSimulationTests` covers adapter detection, once-per-tick delivery with the native delta, revocation on Stop, module replacement and reset, guarded faults, deferred-command semantics, exclusive execution in mixed and legacy parallel waves, and the assembled rendering, physics and navigation schedule placing the bridge after the writers and before extraction. `CpuTextureSourceTests` drives navigation movement followed by a hook that creates and publishes a lease and reads the pixels back in the same frame. `NativeModuleRejectionTests` loads an ABI-1 probe and checks it is refused before registration. `UserSystemOrderTests` covers the adapter reading `Order`, every hook visiting systems by order and then name, a module reload putting its systems back among another module's at distinct and at equal orders, and a disabled system keeping its place.
+`NativePostSimulationTests` covers adapter detection, once-per-tick delivery with the native delta, revocation on Stop, module replacement and reset, guarded faults, deferred-command semantics, exclusive execution in mixed and legacy parallel waves, and the assembled rendering, physics and navigation schedule placing the bridge after the writers and before extraction. `CpuTextureSourceTests` drives navigation movement followed by a hook that creates and publishes a lease and reads the pixels back in the same frame. `NativeModuleRejectionTests` loads an ABI-1 probe and checks it is refused before registration. `UserSystemSetTests` covers the life of a system: fresh members at each Play, two worlds with their own objects, `OnDestroy` before the destructor, a module that unloads while a world runs, and faults that stay in one world. `UserSystemOrderTests` covers the registration reading `Order`, every hook visiting systems by order and then name, and a module reload putting its systems back among another module's at distinct and at equal orders.

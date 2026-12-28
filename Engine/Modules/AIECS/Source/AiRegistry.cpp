@@ -77,7 +77,7 @@ void FillStateTables(const AiStateTreeSource& source, const AiStateTreeLinker::L
 // The name of a program file in a refusal: the file name of its asset, or its GUID.
 std::string ProgramFileName(const Asset& asset)
 {
-    const std::filesystem::path name = asset.GetPath().filename();
+    const std::filesystem::path name = asset.GetPath().OnDisk().filename();
     return name.empty() ? asset.GetGUID().ToString() : PathToUtf8(name);
 }
 
@@ -132,13 +132,19 @@ bool MayReplace(bool removed, const ECS::ModuleRegistrationStamp& owner, const E
     return removed || module.Supersedes(owner);
 }
 
-// The text of a module for a user: "the C# scripts '<assembly>'" for a load of script code (AiScriptNames gives it the
-// id "<managed>:<assembly>"), else "module '<id>'".
-std::string ModuleText(std::string_view moduleId)
+// The assembly of a load of script code (AiScriptNames gives it the id "<managed>:<assembly>"). Empty for a native
+// module.
+std::string_view ScriptAssembly(std::string_view moduleId)
 {
     const std::string scriptPrefix = std::string(ECS::kManagedModuleId) + ":";
-    if (moduleId.starts_with(scriptPrefix))
-        return "the C# scripts '" + std::string(moduleId.substr(scriptPrefix.size())) + "'";
+    return moduleId.starts_with(scriptPrefix) ? moduleId.substr(scriptPrefix.size()) : std::string_view{};
+}
+
+// The text of a module for a user: "the C# scripts '<assembly>'" for a load of script code, else "module '<id>'".
+std::string ModuleText(std::string_view moduleId)
+{
+    if (const std::string_view assembly = ScriptAssembly(moduleId); !assembly.empty())
+        return "the C# scripts '" + std::string(assembly) + "'";
     return "module '" + std::string(moduleId) + "'";
 }
 
@@ -146,6 +152,18 @@ std::string ModuleText(std::string_view moduleId)
 std::string OwnerText(const ECS::ModuleRegistrationStamp& owner)
 {
     return owner.IsSet() ? " by " + ModuleText(owner.ModuleId) : std::string(" by the engine");
+}
+
+// The fix for a refused name of a `kind`. The load of a native module that has the name already runs the registration
+// twice, as the constructor of a user system does at each Play, and another name would only move the error.
+std::string NameFix(const char* kind, const ECS::ModuleRegistrationStamp& owner,
+                    const ECS::ModuleRegistrationStamp& module)
+{
+    const bool isSecondOfItsLoad = module.IsSet() && module.Matches(owner.ModuleId, owner.Generation);
+    const char* fix = isSecondOfItsLoad && ScriptAssembly(module.ModuleId).empty()
+                          ? "The module registered it before. Register it once, at file scope, or give the second "
+                          : "Give the ";
+    return std::string(fix) + kind + " a name of its own.";
 }
 
 // The text of a refused change of the world by a bound input, condition or task: a C# method reads it in its exception.
@@ -600,9 +618,9 @@ uint16 AiRegistry::AddInput(const char* caller, InputEntry entry, std::string_vi
     {
         if (!MayReplace(!m_Inputs[existing].IsLoaded(), m_InputOwners[existing].Current, module))
         {
-            Logger::Log::Error("{}: the input '{}' is registered{}, so no input is added. Give the input a name of its "
-                               "own.",
-                               caller, name, OwnerText(m_InputOwners[existing].Current));
+            const ECS::ModuleRegistrationStamp& owner = m_InputOwners[existing].Current;
+            Logger::Log::Error("{}: the input '{}' is registered{}, so no input is added. {}", caller, name,
+                               OwnerText(owner), NameFix("input", owner, module));
             return kNoId;
         }
         m_ReplacedInputs[existing] = std::move(m_Inputs[existing]);
@@ -709,9 +727,9 @@ uint16 AiRegistry::AddCondition(const char* caller, ConditionEntry entry, std::s
         const ConditionEntry& current = m_Conditions[existing];
         if (!MayReplace(!current.IsLoaded(), m_ConditionOwners[existing].Current, module))
         {
-            Logger::Log::Error("{}: the condition '{}' is registered{}, so no condition is added. Give the condition "
-                               "a name of its own.",
-                               caller, name, OwnerText(m_ConditionOwners[existing].Current));
+            const ECS::ModuleRegistrationStamp& owner = m_ConditionOwners[existing].Current;
+            Logger::Log::Error("{}: the condition '{}' is registered{}, so no condition is added. {}", caller, name,
+                               OwnerText(owner), NameFix("condition", owner, module));
             return kNoId;
         }
         if (current.IsLoaded() && current.Arguments.Stamp != entry.Arguments.Stamp)
@@ -999,9 +1017,9 @@ uint16 AiRegistry::AddTask(const char* caller, TaskEntry entry, std::string_view
         const TaskEntry& current = m_Tasks[existing];
         if (!MayReplace(!current.IsLoaded(), m_TaskOwners[existing].Current, module))
         {
-            Logger::Log::Error("{}: the task '{}' is registered{}, so no task is added. Give the task a name of its "
-                               "own.",
-                               caller, name, OwnerText(m_TaskOwners[existing].Current));
+            const ECS::ModuleRegistrationStamp& owner = m_TaskOwners[existing].Current;
+            Logger::Log::Error("{}: the task '{}' is registered{}, so no task is added. {}", caller, name,
+                               OwnerText(owner), NameFix("task", owner, module));
             return kNoId;
         }
         if (current.IsLoaded() && current.Arguments.Stamp != entry.Arguments.Stamp)
@@ -1098,9 +1116,9 @@ uint16 AiRegistry::AddCommand(const char* caller, CommandEntry entry, std::strin
     {
         if (!MayReplace(!m_Commands[existing].IsLoaded(), m_CommandOwners[existing].Current, module))
         {
-            Logger::Log::Error("{}: the command '{}' is registered{}, so no command is added. Give the command a name "
-                               "of its own.",
-                               caller, name, OwnerText(m_CommandOwners[existing].Current));
+            const ECS::ModuleRegistrationStamp& owner = m_CommandOwners[existing].Current;
+            Logger::Log::Error("{}: the command '{}' is registered{}, so no command is added. {}", caller, name,
+                               OwnerText(owner), NameFix("command", owner, module));
             return kNoId;
         }
         m_ReplacedCommands[existing] = std::move(m_Commands[existing]);
@@ -1843,9 +1861,9 @@ void AiRegistry::Retire(std::string_view moduleId, uint64 generation, RetireScop
                     RetireTable(m_Commands, m_CommandOwners, &m_ReplacedCommands, moduleId, generation, scope),
                     removed);
     if (!removed.empty())
-        Logger::Log::Warning("AiRegistry: the reload of {} removed the names that its new code does not register: {}. "
-                             "A program that uses a removed name does not run, and a task that gives a removed command "
-                             "gets false, until the code registers the name again.",
+        Logger::Log::Warning("AiRegistry: these names of {} are not registered now: {}. A program that uses one of "
+                             "them does not run, and a task that gives one of these commands gets false, until the "
+                             "code registers the name again.",
                              ModuleText(moduleId), JoinNames(removed));
     ++m_Version;
     RefreshRunnablePrograms();

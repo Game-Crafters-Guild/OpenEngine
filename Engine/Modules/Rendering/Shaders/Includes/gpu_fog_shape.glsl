@@ -16,6 +16,8 @@
 #ifndef GE_GPU_FOG_SHAPE_GLSL
 #define GE_GPU_FOG_SHAPE_GLSL
 
+#include "gpu_fog_silhouette.glsl"
+
 // Scene depth bound by RenderServices as the resolved R32F View.DepthResolved.
 // Always single-sample regardless of MSAA mode, so a plain sampler2D reads it.
 layout(set = 0, binding = 17) uniform sampler2D ge_sceneDepth;
@@ -193,14 +195,7 @@ float GPUFogShapeSilhouette(inout vec2 uv, out vec2 centeredUv, float timeSecond
             (centeredUv + particleStableRandom * 7.0 + timeSeconds * p5.xy * 0.35) * max(p0.x * 0.45, 0.001));
         radial *= mix(1.0, smoothstep(0.05, 0.92, edgeErosion), shapeDistortion * 0.35);
     }
-    radial = pow(radial, max(p1.w, 0.001));
-
-    float edgeSoftness = clamp(p2.w, 0.0, 1.0);
-    if (edgeSoftness > 0.0)
-    {
-        radial = smoothstep(0.0, edgeSoftness, radial);
-    }
-    return radial;
+    return GPUFogSilhouetteFalloff(radial, p1.w, p2.w);
 }
 
 // The noise density, 0 to 1, at the `uv` and `centeredUv` GPUFogShapeSilhouette warped.

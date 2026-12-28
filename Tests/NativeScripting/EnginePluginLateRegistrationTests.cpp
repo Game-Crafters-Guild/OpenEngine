@@ -441,6 +441,53 @@ TEST(EnginePluginModuleAttribution, PurgeByModuleUnregistersExactGeneration)
     registry.UnregisterPlugin(startup);
 }
 
+// The project that opens can have other plugin settings, so a plugin that ran is shut down although it is disabled now.
+TEST(EnginePluginModuleAttribution, ALeavingModuleShutsDownItsInitializedPluginsTheLastOneFirst)
+{
+    class LeavingPlugin final : public FakePlugin
+    {
+    public:
+        LeavingPlugin(const char* id, std::vector<std::string>& shutDown) : FakePlugin(id), m_ShutDown(shutDown) {}
+        void OnRuntimeShutdown() override { m_ShutDown.emplace_back(GetDescriptor().Id); }
+
+    private:
+        std::vector<std::string>& m_ShutDown;
+    };
+    RegistryWiringScope scope;
+    auto& registry = Plugins::EnginePluginRegistry::Get();
+    std::vector<std::string> shutDown;
+    LeavingPlugin first("test.leaving.first", shutDown);
+    LeavingPlugin late("test.leaving.late", shutDown);
+    LeavingPlugin neverInitialized("test.leaving.never", shutDown);
+    LeavingPlugin ofOtherModule("test.leaving.other", shutDown);
+    {
+        const ECS::ActiveRegistrationModuleScope stamp("LeavingPack", 1);
+        registry.RegisterPlugin(first);
+    }
+    {
+        const ECS::ActiveRegistrationModuleScope stamp("StayingPack", 1);
+        registry.RegisterPlugin(ofOtherModule);
+    }
+    Plugins::EnginePluginContext context{};
+    registry.OnRuntimeInitialized(context);
+    {
+        const ECS::ActiveRegistrationModuleScope stamp("LeavingPack", 2);
+        registry.RegisterPlugin(neverInitialized); // no replay handler yet
+        registry.SetLateRegistrationHandler([&context](Plugins::IEnginePlugin& plugin)
+                                            { plugin.OnRuntimeInitialized(context); });
+        registry.RegisterPlugin(late);
+    }
+    registry.SetEnabledResolver([](std::string_view, bool) { return false; });
+
+    registry.ShutDownModulePlugins("LeavingPack");
+    EXPECT_EQ(shutDown, (std::vector<std::string>{"test.leaving.late", "test.leaving.first"}));
+    registry.ShutDownModulePlugins("LeavingPack");
+    EXPECT_EQ(shutDown.size(), 2u) << "a plugin was shut down twice";
+
+    for (LeavingPlugin* plugin : {&first, &late, &neverInitialized, &ofOtherModule})
+        registry.UnregisterPlugin(*plugin);
+}
+
 TEST(EnginePluginModuleAttribution, SupersededLedgerCountsStaleGenerations)
 {
     RegistryWiringScope scope;

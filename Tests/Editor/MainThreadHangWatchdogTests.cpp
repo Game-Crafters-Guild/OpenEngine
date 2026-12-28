@@ -14,6 +14,8 @@
 #include "Platform/Shell.h"
 #include "Types/PathUtils.h"
 
+#include "../HangGuard.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -115,6 +117,19 @@ class WatchdogLogCapture
     mutable std::condition_variable m_Arrived;
     std::vector<std::string> m_Lines;
 };
+
+// Starts a watchdog, crosses its shutdown threshold of 20 ms and stops it. False when this thread was late and the
+// first poll at 200 ms could come before Stop(): the watchdog then rightly reports a stall.
+bool StopBeforeTheFirstPoll()
+{
+    const auto start = std::chrono::steady_clock::now();
+    ScopedWatchdog watchdog;
+    MainThreadHangWatchdog::NotifyAlive();
+    MainThreadHangWatchdog::BeginShutdownWatch();
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    MainThreadHangWatchdog::Stop();
+    return std::chrono::steady_clock::now() - start < std::chrono::milliseconds(200);
+}
 
 std::string ReadEditorMainCpp()
 {
@@ -450,6 +465,59 @@ TEST(MainThreadHangWatchdogTest, HealthyTeardownIsSilentUnderTheDefaultThreshold
 
     const std::vector<std::string> lines = capture.Lines();
     EXPECT_TRUE(lines.empty()) << "healthy teardown reported as a hang: " << lines.front();
+}
+
+// Once Stop() begins, teardown has finished and the main thread is only joining
+// the watchdog. A threshold crossed inside the current poll window must not
+// fire a stall report after Stop() is called.
+TEST(MainThreadHangWatchdogTest, StopDuringOverdueShutdownDoesNotReportAStall)
+{
+    SetEnvVar("GE_HANG_WATCHDOG", "1");
+    SetEnvVar("GE_HANG_WATCHDOG_MS", "100000");
+    SetEnvVar("GE_HANG_WATCHDOG_SHUTDOWN_MS", "20");
+
+    WatchdogLogCapture capture;
+    size_t linesBefore = 0;
+    ASSERT_TRUE(GameEngine::Tests::HoldsBeforeHangGuard(
+        [&capture, &linesBefore]
+        {
+            linesBefore = capture.Lines().size();
+            return StopBeforeTheFirstPoll();
+        }))
+        << "no round ended before the first poll; the watchdog logged " << capture.Lines().size() << " lines";
+
+    const std::vector<std::string> lines = capture.Lines();
+    EXPECT_EQ(lines.size(), linesBefore) << "watchdog reported a stall after Stop(): " << lines[linesBefore];
+}
+
+// Stop() wakes the poll wait at once: the fastest of 8 Start/Stop cycles
+// finishes well inside one 200 ms poll interval, and a second Stop() returns.
+TEST(MainThreadHangWatchdogTest, RepeatedStartStopCyclesWakePromptly)
+{
+    SetEnvVar("GE_HANG_WATCHDOG", "1");
+    SetEnvVar("GE_HANG_WATCHDOG_MS", "100000");
+    SetEnvVar("GE_HANG_WATCHDOG_SHUTDOWN_MS", "100000");
+
+    constexpr int kCycles = 8;
+    std::chrono::milliseconds fastestCycle = std::chrono::milliseconds::max();
+    for (int cycle = 0; cycle < kCycles; ++cycle)
+    {
+        const auto cycleStart = std::chrono::steady_clock::now();
+        ScopedWatchdog watchdog;
+        MainThreadHangWatchdog::NotifyAlive();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        MainThreadHangWatchdog::Stop();
+        const auto cycleElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - cycleStart);
+        fastestCycle = std::min(fastestCycle, cycleElapsed);
+    }
+    MainThreadHangWatchdog::Stop();
+    const int minCycleMs = static_cast<int>(fastestCycle.count());
+    RecordProperty("fastest_cycle_ms", minCycleMs);
+
+    EXPECT_LT(minCycleMs, 150)
+        << "Stop() waited on the poll interval across all " << kCycles
+        << " cycles (fastest " << minCycleMs << " ms)";
 }
 
 // The watchdog only covers teardown if main tears down before stopping it.

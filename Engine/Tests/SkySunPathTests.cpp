@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <iterator>
 
@@ -374,7 +375,7 @@ TEST(SkySunPath, TheSunsShareOfTheDrivenLightEndsAtTheTwilightFloor)
             const auto* feature = harness.Services.GetFeature<Engine::Renderer::SkyRenderFeature>();
             ASSERT_NE(feature, nullptr);
             const ColorLinear moonGround = Rendering::EvaluateGroundLevelSunColor(
-                Rendering::ScatteringAtmosphere(), config.moonColor, feature->GetSettings().moonDirWS[1]);
+                Rendering::ScatteringAtmosphere(Rendering::SkyAerosol::CrispDay()), config.moonColor, feature->GetSettings().moonDirWS[1]);
             const float moonTerm = kSunLux * blend * config.moonLightIlluminanceScale *
                                    ColorUtils::LinearRec709Luminance(moonGround);
             EXPECT_NEAR(sunShare, delivered - moonTerm, delivered * 1e-3f) << "hour " << hour.Hours;
@@ -405,9 +406,9 @@ float DrivenLightLuxAt(Components::SkyEnvironment sky, float hours, float lightL
 }
 } // namespace
 
-// The moon rides the sun's circle, so the most moonlight a night has is what the light delivers with
-// the moon at the circle's top, where the default moon stands at midnight; the air dims it there as
-// it does the sun. A path whose sun never rises has no moonlight: its moon never rises either.
+// A night's most moonlight is what the light delivers with the moon at its highest. That height
+// follows the moon's own declination: a full moon culminates 26.6 degrees up at latitude 40 on 21 June
+// and 38.4 degrees up in the polar night at 75 north on 21 December, where a crescent never rises.
 TEST(SkySunPath, TheNightsMoonlightIsTheMoonsAtItsHighest)
 {
     constexpr float kSunLux = 100000.0f;
@@ -420,18 +421,44 @@ TEST(SkySunPath, TheNightsMoonlightIsTheMoonsAtItsHighest)
     const float londonNight = Components::SkySunPath::FullNightMoonLux(london);
     EXPECT_NEAR(londonNight, delivered, delivered * 1e-3f);
     EXPECT_LT(londonNight, Components::SkySunPath::FullNightMoonLux(Components::SkyEnvironment{}))
-        << "a moon 38.5 degrees up crosses more air than the equator's, overhead";
+        << "a moon 38.5 degrees up crosses more air than the default site's, 50 degrees up";
+
+    Components::SkyEnvironment summer{};
+    summer.DayOfYear = 172;
+    EXPECT_NEAR(Components::SkySunPath::MoonHighestElevationDegrees(summer), 26.56f, 0.05f);
+    const float summerNight = Components::SkySunPath::FullNightMoonLux(summer);
+    EXPECT_NEAR(summerNight, DrivenLightLuxAt(summer, 0.0f, kSunLux), summerNight * 1e-3f);
 
     Components::SkyEnvironment polarNight{};
     polarNight.Latitude = 75.0f;
     polarNight.DayOfYear = 355;
-    EXPECT_LT(Components::SkySunPath::MoonHighestElevationDegrees(polarNight), 0.0f);
-    EXPECT_EQ(Components::SkySunPath::FullNightMoonLux(polarNight), 0.0f);
-    EXPECT_LT(DrivenLightLuxAt(polarNight, 0.0f, kSunLux), 0.005f) << "and the light gives nothing at its midnight";
+    EXPECT_NEAR(Components::SkySunPath::MoonHighestElevationDegrees(polarNight), 38.44f, 0.05f);
+    const float polarNightMoonlight = Components::SkySunPath::FullNightMoonLux(polarNight);
+    EXPECT_GT(polarNightMoonlight, 0.0f);
+    EXPECT_NEAR(polarNightMoonlight, DrivenLightLuxAt(polarNight, 0.0f, kSunLux), polarNightMoonlight * 1e-3f);
+
+    Components::SkyEnvironment polarCrescent = polarNight;
+    polarCrescent.MoonArcPosition = 0.1f;
+    EXPECT_LT(Components::SkySunPath::MoonHighestElevationDegrees(polarCrescent), 0.0f);
+    EXPECT_EQ(Components::SkySunPath::FullNightMoonLux(polarCrescent), 0.0f);
+    EXPECT_LT(DrivenLightLuxAt(polarCrescent, 0.0f, kSunLux), 0.005f) << "and the light gives nothing at its midnight";
 
     Components::SkyEnvironment hidden = london;
     hidden.ShowMoon = false;
     EXPECT_EQ(Components::SkySunPath::FullNightMoonLux(hidden), 0.0f);
+}
+
+// A script can write 1.25 to Moon arc position. The sky clamps it and draws a new moon, so the card's
+// night reads a new moon too, not the first quarter that a wrap would give.
+TEST(SkySunPath, AMoonArcPastOneReadsAsTheNewMoonTheSkyDraws)
+{
+    Components::SkyEnvironment pastOne{};
+    pastOne.MoonArcPosition = 1.25f;
+    Components::SkyEnvironment newMoon{};
+    newMoon.MoonArcPosition = 1.0f;
+    EXPECT_EQ(Components::SkySunPath::MoonHighestElevationDegrees(pastOne),
+              Components::SkySunPath::MoonHighestElevationDegrees(newMoon));
+    EXPECT_EQ(Components::SkySunPath::FullNightMoonLux(pastOne), 0.0f);
 }
 
 namespace
@@ -554,4 +581,45 @@ TEST(SkySunPath, APreviewedAxisAltitudeLeavesTheStoredNoonHeight)
 
     Components::SkySunPath::PreviewCustomAxisAltitude(sky, 70.0f);
     EXPECT_NEAR(Rendering::SolarNoonElevationDegrees(Components::SkySunPath::PathAngles(sky)), -50.0f, 1e-3f);
+}
+
+// PhysicalSunIlluminanceLux and FullNightMoonLux attenuate monotonically with heavier aerosol, and
+// the driven directional light at midnight matches FullNightMoonLux under every preset.
+TEST(SkySunPath, PhysicalSunIlluminanceAndFullNightMoonlightFollowTheAuthoredAerosol)
+{
+    constexpr float kSunLux = 100000.0f;
+    const std::array<Rendering::SkyAerosolPreset, 4> presets = {
+        Rendering::SkyAerosolPreset::Pristine,
+        Rendering::SkyAerosolPreset::CrispDay,
+        Rendering::SkyAerosolPreset::TypicalDay,
+        Rendering::SkyAerosolPreset::Hazy,
+    };
+
+    float prevOverheadSun = 1e9f;
+    float prevLowSun = 1e9f;
+    float prevFullMoon = 1e9f;
+    for (const Rendering::SkyAerosolPreset preset : presets)
+    {
+        Components::SkyEnvironment sky{};
+        sky.AerosolPreset = preset;
+        const float overheadSun = Components::SkySunPath::PhysicalSunIlluminanceLux(sky, 90.0f, kSunLux, 12.0f);
+        const float lowSun = Components::SkySunPath::PhysicalSunIlluminanceLux(sky, 10.0f, kSunLux, 7.0f);
+        const float fullMoon = Components::SkySunPath::FullNightMoonLux(sky);
+        const float deliveredMidnight = DrivenLightLuxAt(sky, 0.0f, kSunLux);
+
+        EXPECT_NEAR(fullMoon, deliveredMidnight, deliveredMidnight * 1e-3f) << Rendering::SkyAerosolPresetName(preset);
+        if (preset == Rendering::SkyAerosolPreset::CrispDay)
+            EXPECT_NEAR(overheadSun, kSunLux, kSunLux * 1e-4f);
+        else if (preset == Rendering::SkyAerosolPreset::Hazy)
+            EXPECT_LT(overheadSun, kSunLux * 0.82f);
+        if (preset != Rendering::SkyAerosolPreset::Pristine)
+        {
+            EXPECT_LT(overheadSun, prevOverheadSun) << Rendering::SkyAerosolPresetName(preset);
+            EXPECT_LT(lowSun, prevLowSun) << Rendering::SkyAerosolPresetName(preset);
+            EXPECT_LT(fullMoon, prevFullMoon) << Rendering::SkyAerosolPresetName(preset);
+        }
+        prevOverheadSun = overheadSun;
+        prevLowSun = lowSun;
+        prevFullMoon = fullMoon;
+    }
 }

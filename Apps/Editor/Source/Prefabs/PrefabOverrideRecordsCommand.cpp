@@ -47,7 +47,7 @@ void PrefabOverrideRecordsCommand::NotifyTargets(std::span<const Scene::PrefabOv
         const Scene::ISceneComponentSchema* schema = Scene::SceneSchemaRegistry::Find(target.Override.Component);
         if (schema && m_World.IsValid(target.Entity))
             m_Notifications->NotifyComponentChanged({&m_World, target.Entity,
-                                                     Scene::SceneSchemaRegistry::ComponentTypeForSchema(*schema),
+                                                     schema->GetOwnedComponentType(),
                                                      EditorChangeNotifications::ChangeKind::UndoRedo});
     }
 }

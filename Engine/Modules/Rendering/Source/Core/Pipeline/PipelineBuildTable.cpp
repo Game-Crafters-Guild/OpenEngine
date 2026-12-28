@@ -5,10 +5,11 @@
 namespace GameEngine::Rendering
 {
 
-PipelineBuildTable::RequestResult PipelineBuildTable::Request(uint64_t key, uint64_t invalidationEpoch)
+PipelineBuildTable::RequestResult PipelineBuildTable::Request(uint64_t key, uint64_t invalidationEpoch,
+                                                              PipelineBuildPriority priority)
 {
     std::lock_guard lock(m_Mutex);
-    return RequestLocked(key, invalidationEpoch);
+    return RequestLocked(key, invalidationEpoch, priority);
 }
 
 PipelineBuildTable::BlockingRequestResult PipelineBuildTable::RequestBlocking(uint64_t key,
@@ -18,22 +19,30 @@ PipelineBuildTable::BlockingRequestResult PipelineBuildTable::RequestBlocking(ui
     auto it = m_Rows.find(key);
     if (it != m_Rows.end() && it->second.RowStatus != Status::Failed)
         return {PipelineBuildState::Pending, it->second.Ticket, it->second.RowStatus == Status::Queued};
-    const RequestResult queued = RequestLocked(key, invalidationEpoch);
+    const RequestResult queued = RequestLocked(key, invalidationEpoch, PipelineBuildPriority::Blocking);
     return {queued.State, queued.Ticket, queued.Ticket != 0};
 }
 
-PipelineBuildTable::RequestResult PipelineBuildTable::RequestLocked(uint64_t key, uint64_t invalidationEpoch)
+PipelineBuildTable::RequestResult PipelineBuildTable::RequestLocked(uint64_t key, uint64_t invalidationEpoch,
+                                                                    PipelineBuildPriority priority)
 {
     auto it = m_Rows.find(key);
     if (it != m_Rows.end())
     {
-        if (it->second.RowStatus != Status::Failed)
+        Row& row = it->second;
+        if (row.RowStatus == Status::Queued && priority > row.Priority)
+        {
+            // The job in the slower queue then finds the ticket claimed and does nothing.
+            row.Priority = priority;
+            return {PipelineBuildState::Pending, row.Ticket};
+        }
+        if (row.RowStatus != Status::Failed)
             return {PipelineBuildState::Pending, 0};
-        if (it->second.FailedAtEpoch == invalidationEpoch)
+        if (row.FailedAtEpoch == invalidationEpoch)
             return {PipelineBuildState::Failed, 0};
     }
     const uint64_t ticket = m_NextTicket++;
-    m_Rows.insert_or_assign(key, Row{Status::Queued, ticket, 0});
+    m_Rows.insert_or_assign(key, Row{Status::Queued, priority, ticket, 0});
     return {PipelineBuildState::Pending, ticket};
 }
 
@@ -85,7 +94,7 @@ std::optional<uint64_t> PipelineBuildTable::ClaimForSynchronousBuild(uint64_t ke
     // Queued one this caller takes over: the queued job then finds a new ticket
     // and does nothing.
     const uint64_t ticket = m_NextTicket++;
-    m_Rows.insert_or_assign(key, Row{Status::Running, ticket, 0});
+    m_Rows.insert_or_assign(key, Row{.RowStatus = Status::Running, .Ticket = ticket});
     return ticket;
 }
 
@@ -99,7 +108,7 @@ void PipelineBuildTable::Finish(uint64_t key, uint64_t ticket, bool succeeded, u
         if (succeeded)
             m_Rows.erase(it);
         else
-            it->second = Row{Status::Failed, ticket, invalidationEpoch};
+            it->second = Row{.RowStatus = Status::Failed, .Ticket = ticket, .FailedAtEpoch = invalidationEpoch};
     }
     // Outside the lock: the table outlives this call even when the Quiesce it
     // wakes lets the device go, because the dispatched job calling it shares it.

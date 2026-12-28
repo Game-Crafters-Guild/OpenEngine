@@ -14,6 +14,7 @@
 #include <unordered_set>
 #include <functional>
 #include <tuple>
+#include <utility>
 
 namespace GameEngine { namespace ECS {
 
@@ -39,7 +40,8 @@ private:
 };
 } // namespace Detail
 
-// High-level phases to group systems and give coarse ordering
+// Groups systems. The phase only sorts the systems inside one wave (SolveWaves);
+// it does not move a system to another wave. Declare a dependency to order two systems.
 enum class SystemPhase : int {
     Early = 0,
     Animation = 10,
@@ -101,7 +103,7 @@ enum class ScheduleCompleteness {
 
 struct SystemRegistration {
     std::string Name;                        // unique system name
-    SystemPhase Phase { SystemPhase::Early }; // coarse ordering
+    SystemPhase Phase { SystemPhase::Early }; // sort key inside one wave
     int Order { 0 };                         // fine ordering within phase (lower runs first)
     std::vector<SystemDependency> Dependencies; // systems that must run before this
     // From the system type's `Cadence` (CadenceOf). Adjacent Simulation systems run as one
@@ -153,7 +155,7 @@ public:
                 {
                     return m.InstallSystem(
                         std::make_unique<Detail::NamedSystem<T>>(scheduledName, a...), replaceIndex,
-                        CadenceOf<T>(), TimeOf<T>(), RunsInOf<T>());
+                        CadenceOf<T>(), TimeOf<T>(), RateOf<T>(), RunsInOf<T>());
                 },
                 args);
         };
@@ -178,17 +180,44 @@ public:
     // a SystemManager after its plan exists (not through this builder) still
     // runs in a trailing wave after it.
     SystemScheduleBuilder& RunAfterAllOthers(const std::string& name) {
-        if (!m_RunsLast.empty() && m_RunsLast != name)
+        if (!m_RunsLast.Name.empty() && m_RunsLast.Name != name)
         {
             Logger::Log::Error("[ECS] Scheduler: '{}' cannot also run after every other system: '{}' "
                                "already does (RunAfterAllOthers holds one system per schedule). Give "
                                "'{}' a dependency on what it reads instead.",
-                               name, m_RunsLast, name);
+                               name, m_RunsLast.Name, name);
             Logger::Log::FlushForCrash(Logger::Log::kCrashFlushTimeout);
             assert(false && "[ECS] RunAfterAllOthers already holds another system — see the preceding error log");
             return *this;
         }
-        m_RunsLast = name;
+        if (m_RunsLast.Name.empty())
+            m_RunsLast = {name, m_ActiveOwner};
+        return *this;
+    }
+
+    // Orders the named Frame system after every Simulation system, at every plan build. A Simulation
+    // dependency on a system after it is dropped with an error. A name that no system has is an error on a
+    // complete schedule.
+    SystemScheduleBuilder& RunAfterAllSimulation(const std::string& name) {
+        Place place{name, m_ActiveOwner};
+        if (std::ranges::find(m_RunsAfterSimulation, place) == m_RunsAfterSimulation.end())
+            m_RunsAfterSimulation.push_back(std::move(place));
+        return *this;
+    }
+
+    // Ends the update of the Frame system `name` after `reader`, the first Frame system that reads its results. The
+    // work that Update starts runs beside `reader` and the systems in `beside`. The manager calls ISystem::EndUpdate
+    // in every frame when the wave of `reader` has run, at any switch and rate of the two systems.
+    //
+    // No other system runs in between: each plan build orders what depends on `name` after `reader`, and the rest
+    // before `name`. An unnamed system on the way from `name` to `reader` is an error, and so are a `reader` that runs
+    // before `name` and, in a complete schedule, an unregistered `name` or `reader`: the update then ends directly
+    // after Update. The last call for `name` counts.
+    SystemScheduleBuilder& EndUpdateAfter(const std::string& name, const std::string& reader,
+                                          std::vector<std::string> beside = {}) {
+        std::erase_if(m_LaterUpdateEnds, [this, &name](const LaterUpdateEnd& later)
+                      { return later.Name == name && later.Owner == m_ActiveOwner; });
+        m_LaterUpdateEnds.push_back({{name, m_ActiveOwner}, reader, std::move(beside)});
         return *this;
     }
 
@@ -203,8 +232,10 @@ public:
     // reconciles the owner's set: same-named re-registrations became
     // replacements in Add (newest code, same slot — resolved at the next wave
     // build), and prior registrations the replay did NOT re-declare are
-    // marked retired (slot destroyed at the next wave build). Not reentrant;
-    // main thread, like the builder itself.
+    // marked retired (slot destroyed at the next wave build). The scope start
+    // drops the owner's earlier RunAfterAllOthers, RunAfterAllSimulation and
+    // EndUpdateAfter calls, so only those that the replay makes again count.
+    // Not reentrant; main thread, like the builder itself.
     // ------------------------------------------------------------------
     void BeginOwnedRegistrations(std::string_view owner) {
         if (!m_ActiveOwner.empty())
@@ -218,6 +249,7 @@ public:
         m_ScopePriorNames.clear();
         if (m_ActiveOwner.empty())
             return;
+        DropPlacesIf([this](const Place& place) { return place.Owner == m_ActiveOwner; });
         for (const SystemRegistration& r : m_Regs)
         {
             if (!r.Retired && r.Owner == m_ActiveOwner)
@@ -289,17 +321,17 @@ public:
         return stale;
     }
 
-    // C12 load-abort purge: drop registrations stamped with exactly
-    // {moduleId, generation}, retiring any instantiated slot. With the
-    // loader's registration hold in place an aborted load normally replays
-    // nothing (so this finds nothing); it exists for the belt-and-braces
-    // paths where schedule registrations were made outside the held replay.
+    // C12 module purge: drop registrations stamped with exactly
+    // {moduleId, generation}, retiring any instantiated slot. A module that
+    // leaves at a project switch has its systems here. With the loader's
+    // registration hold in place an aborted load normally replays nothing (so
+    // this finds nothing for it).
     size_t PurgeModuleRegistrations(ECS::SystemManager& manager, std::string_view moduleId,
                                     std::uint64_t generation) {
         if (moduleId.empty())
             return 0;
         m_ManagerIndices.resize(m_Regs.size(), kNotInstantiated);
-        size_t purged = 0;
+        std::vector<Place> purged;
         size_t kept = 0;
         for (size_t i = 0; i < m_Regs.size(); ++i)
         {
@@ -307,10 +339,10 @@ public:
             {
                 if (m_ManagerIndices[i] != kNotInstantiated)
                     manager.RetireSystem(m_ManagerIndices[i]);
-                Logger::Log::Warning("[ECS] Schedule registration '{}' purged with aborted module '{}' "
-                                     "(generation {})",
-                                     m_Regs[i].Name, moduleId, generation);
-                ++purged;
+                Logger::Log::Info("[ECS] Schedule registration '{}' purged: its module '{}' (generation {}) is "
+                                  "not loaded now",
+                                  m_Regs[i].Name, moduleId, generation);
+                purged.push_back({std::move(m_Regs[i].Name), std::move(m_Regs[i].Owner)});
                 continue;
             }
             if (kept != i)
@@ -320,12 +352,14 @@ public:
             }
             ++kept;
         }
-        if (purged > 0)
+        if (!purged.empty())
         {
             m_Regs.resize(kept);
             m_ManagerIndices.resize(kept);
         }
-        return purged;
+        for (const Place& system : purged)
+            DropPlacesOfUnregistered(system);
+        return purged.size();
     }
 
     // Solve the dependency graph over ALL registrations, instantiate any that
@@ -442,12 +476,12 @@ public:
         {
             for (const SystemDependency& dep : m_Regs[i].Dependencies)
             {
-                if (!m_RunsLast.empty() && dep.Name == m_RunsLast)
+                if (!m_RunsLast.Name.empty() && dep.Name == m_RunsLast.Name)
                 {
                     Logger::Log::Error("[ECS] Scheduler: '{}' depends on '{}', which runs after every "
                                        "other system (RunAfterAllOthers); the dependency is dropped, so "
                                        "'{}' runs before it. Remove the dependency.",
-                                       m_Regs[i].Name, m_RunsLast, m_Regs[i].Name);
+                                       m_Regs[i].Name, m_RunsLast.Name, m_Regs[i].Name);
                     continue;
                 }
                 auto it = nameToIndex.find(dep.Name);
@@ -461,6 +495,8 @@ public:
             }
         }
         AddRunsLastEdges(nameToIndex, adj, indeg, completeness);
+        AddRunsAfterSimulationEdges(nameToIndex, adj, indeg, completeness);
+        const std::vector<UpdateEnd> updateEnds = AddUpdateEndEdges(nameToIndex, adj, indeg, completeness);
 
         std::vector<SystemCadence> waveCadence;
         const std::vector<std::vector<size_t>> waves = SolveCadenceWaves(adj, indeg, waveCadence);
@@ -507,6 +543,14 @@ public:
             }
             if (!w.SystemIndices.empty())
                 plan.Waves.push_back(std::move(w));
+        }
+        for (const UpdateEnd& end : updateEnds)
+        {
+            if (!planned[end.System] || !planned[end.Reader])
+                continue;
+            for (SystemExecutionPlan::Wave& wave : plan.Waves)
+                if (std::ranges::find(wave.SystemIndices, m_ManagerIndices[end.Reader]) != wave.SystemIndices.end())
+                    wave.UpdateEnds.push_back(m_ManagerIndices[end.System]);
         }
 
         if (totalWaved != count)
@@ -703,14 +747,45 @@ private:
         return waves;
     }
 
+    // The place that a RunAfterAllOthers, RunAfterAllSimulation or EndUpdateAfter call gives to the system `Name`.
+    // `Owner` is the plugin that made the call; it is empty for the engine.
+    struct Place
+    {
+        std::string Name;
+        std::string Owner;
+
+        bool operator==(const Place&) const = default;
+    };
+
+    template<typename Predicate>
+    void DropPlacesIf(const Predicate& drops) {
+        if (drops(m_RunsLast))
+            m_RunsLast = {};
+        std::erase_if(m_RunsAfterSimulation, drops);
+        std::erase_if(m_LaterUpdateEnds, drops);
+    }
+
+    // Drops the places of a purged system when no registration has its name, and those that its plugin gave when no
+    // registration has that owner.
+    void DropPlacesOfUnregistered(const Place& purged) {
+        if (std::ranges::find(m_Regs, purged.Name, &SystemRegistration::Name) == m_Regs.end())
+        {
+            DropPlacesIf([&purged](const Place& place) { return place.Name == purged.Name; });
+            std::erase_if(m_LaterUpdateEnds, [&purged](const LaterUpdateEnd& later) { return later.Reader == purged.Name; });
+        }
+        if (!purged.Owner.empty() &&
+            std::ranges::find(m_Regs, purged.Owner, &SystemRegistration::Owner) == m_Regs.end())
+            DropPlacesIf([&purged](const Place& place) { return place.Owner == purged.Owner; });
+    }
+
     // RunAfterAllOthers: an edge from every other registration into the system
     // ordered last.
     void AddRunsLastEdges(const std::unordered_map<std::string, size_t>& nameToIndex,
                           std::vector<std::vector<size_t>>& adj, std::vector<int>& indeg,
                           ScheduleCompleteness completeness) const {
-        if (m_RunsLast.empty())
+        if (m_RunsLast.Name.empty())
             return;
-        const auto last = nameToIndex.find(m_RunsLast);
+        const auto last = nameToIndex.find(m_RunsLast.Name);
         if (last == nameToIndex.end())
         {
             if (completeness == ScheduleCompleteness::Complete)
@@ -718,7 +793,7 @@ private:
                 Logger::Log::Error("[ECS] Scheduler: '{}' is ordered after every other system "
                                    "(RunAfterAllOthers) but no system has that name; register it "
                                    "or remove the ordering",
-                                   m_RunsLast);
+                                   m_RunsLast.Name);
                 Logger::Log::FlushForCrash(Logger::Log::kCrashFlushTimeout);
                 assert(false && "[ECS] RunAfterAllOthers names an unregistered system — see the preceding error log");
             }
@@ -731,6 +806,200 @@ private:
             adj[i].push_back(last->second);
             indeg[last->second]++;
         }
+    }
+
+    // RunAfterAllSimulation: an edge from every Simulation registration into each named system.
+    void AddRunsAfterSimulationEdges(const std::unordered_map<std::string, size_t>& nameToIndex,
+                                     std::vector<std::vector<size_t>>& adj, std::vector<int>& indeg,
+                                     ScheduleCompleteness completeness) const {
+        for (const Place& place : m_RunsAfterSimulation)
+        {
+            const auto after = nameToIndex.find(place.Name);
+            if (after == nameToIndex.end())
+            {
+                if (completeness == ScheduleCompleteness::Complete)
+                {
+                    Logger::Log::Error("[ECS] Scheduler: '{}' is ordered after every Simulation system "
+                                       "(RunAfterAllSimulation) but no system has that name; register it or "
+                                       "remove the ordering",
+                                       place.Name);
+                    Logger::Log::FlushForCrash(Logger::Log::kCrashFlushTimeout);
+                    assert(false && "[ECS] RunAfterAllSimulation names an unregistered system — see the preceding error log");
+                }
+                continue;
+            }
+            DropSimulationDependenciesAfter(after->second, adj, indeg);
+            for (size_t registration = 0; registration < m_Regs.size(); ++registration)
+            {
+                if (registration == after->second || m_Regs[registration].Cadence != SystemCadence::Simulation)
+                    continue;
+                adj[registration].push_back(after->second);
+                indeg[after->second]++;
+            }
+        }
+    }
+
+    // One EndUpdateAfter call.
+    struct LaterUpdateEnd : Place
+    {
+        std::string Reader;
+        std::vector<std::string> Beside;
+
+        bool NamesBeside(const std::string& system) const { return std::ranges::find(Beside, system) != Beside.end(); }
+    };
+
+    // The registrations of a LaterUpdateEnd: the update of System ends after the wave of Reader.
+    struct UpdateEnd
+    {
+        size_t System = 0;
+        size_t Reader = 0;
+    };
+
+    // EndUpdateAfter: an edge from the named system into its reader, from the reader into every system that the named
+    // one then reaches, and from every other system into the named one. The systems beside it get no edge. Returns the
+    // ends that the plan can have.
+    std::vector<UpdateEnd> AddUpdateEndEdges(const std::unordered_map<std::string, size_t>& nameToIndex,
+                                             std::vector<std::vector<size_t>>& adj, std::vector<int>& indeg,
+                                             ScheduleCompleteness completeness) const {
+        std::vector<UpdateEnd> ends;
+        const auto addEdge = [&adj, &indeg](size_t from, size_t to)
+        {
+            adj[from].push_back(to);
+            indeg[to]++;
+        };
+        for (const LaterUpdateEnd& later : m_LaterUpdateEnds)
+        {
+            if (!IsLastCallForItsSystem(later))
+                continue;
+            const auto system = nameToIndex.find(later.Name);
+            const auto reader = nameToIndex.find(later.Reader);
+            if (system == nameToIndex.end() || reader == nameToIndex.end())
+            {
+                if (completeness == ScheduleCompleteness::Complete)
+                    RefuseUpdateEnd(later, "one of the two is not registered; register it or remove the call");
+                continue;
+            }
+            const UpdateEnd end{system->second, reader->second};
+            if (m_Regs[end.System].Cadence != SystemCadence::Frame || m_Regs[end.Reader].Cadence != SystemCadence::Frame)
+            {
+                RefuseUpdateEnd(later, "both must be Frame systems");
+                continue;
+            }
+            if (ReachedFrom(end.Reader, adj)[end.System])
+            {
+                RefuseUpdateEnd(later, "the second runs before the first; name a system that runs after it");
+                continue;
+            }
+            if (const std::string between = FindUnnamedBetween(later, end, adj); !between.empty())
+            {
+                RefuseUpdateEnd(later, "'" + between + "' runs after the first and before the second; name it in "
+                                       "`beside` or remove one of the two dependencies");
+                continue;
+            }
+            addEdge(end.System, end.Reader);
+            const std::vector<bool> reached = ReachedFrom(end.System, adj);
+            for (size_t registration = 0; registration < m_Regs.size(); ++registration)
+            {
+                if (registration == end.System || registration == end.Reader ||
+                    later.NamesBeside(m_Regs[registration].Name))
+                    continue;
+                if (reached[registration])
+                    addEdge(end.Reader, registration);
+                else
+                    addEdge(registration, end.System);
+            }
+            ends.push_back(end);
+        }
+        return ends;
+    }
+
+    // Two owners can name one system: a plugin moves the end of an engine system's update.
+    bool IsLastCallForItsSystem(const LaterUpdateEnd& later) const {
+        const auto last = std::find_if(m_LaterUpdateEnds.rbegin(), m_LaterUpdateEnds.rend(),
+                                       [&later](const LaterUpdateEnd& call) { return call.Name == later.Name; });
+        return &*last == &later;
+    }
+
+    // The name of a system that depends on `end.System`, that `end.Reader` depends on and that `later` does not name
+    // beside them; empty when there is none.
+    std::string FindUnnamedBetween(const LaterUpdateEnd& later, const UpdateEnd& end,
+                                   const std::vector<std::vector<size_t>>& adj) const {
+        const std::vector<bool> reached = ReachedFrom(end.System, adj);
+        for (size_t registration = 0; registration < m_Regs.size(); ++registration)
+            if (reached[registration] && registration != end.System && registration != end.Reader &&
+                !later.NamesBeside(m_Regs[registration].Name) && ReachedFrom(registration, adj)[end.Reader])
+                return m_Regs[registration].Name;
+        return {};
+    }
+
+    static void RefuseUpdateEnd(const LaterUpdateEnd& later, const std::string& reason) {
+        Logger::Log::Error("[ECS] Scheduler: the update of '{}' cannot end after '{}' (EndUpdateAfter): {}. It ends "
+                           "directly after Update.",
+                           later.Name, later.Reader, reason);
+        Logger::Log::FlushForCrash(Logger::Log::kCrashFlushTimeout);
+        assert(false && "[ECS] EndUpdateAfter is refused — see the preceding error log");
+    }
+
+    // A Simulation registration that `after` reaches through dependencies would close a cycle with its edge
+    // into `after`. Its dependencies on the systems that `after` reaches are dropped, one registration at a
+    // time, until `after` reaches no Simulation registration.
+    void DropSimulationDependenciesAfter(size_t after, std::vector<std::vector<size_t>>& adj,
+                                         std::vector<int>& indeg) const {
+        for (;;)
+        {
+            const std::vector<bool> reached = ReachedFrom(after, adj);
+            size_t simulation = m_Regs.size();
+            for (size_t registration = 0; registration < m_Regs.size() && simulation == m_Regs.size(); ++registration)
+                if (registration != after && reached[registration] &&
+                    m_Regs[registration].Cadence == SystemCadence::Simulation)
+                    simulation = registration;
+            if (simulation == m_Regs.size())
+                return;
+            for (size_t from = 0; from < adj.size(); ++from)
+            {
+                if (!reached[from])
+                    continue;
+                const size_t dropped = std::erase(adj[from], simulation);
+                if (dropped == 0)
+                    continue;
+                indeg[simulation] -= static_cast<int>(dropped);
+                LogDroppedSimulationDependency(m_Regs[simulation].Name, m_Regs[from].Name, m_Regs[after].Name);
+            }
+        }
+    }
+
+    // The error for a dropped dependency of the Simulation system `simulation` on `from`, which runs after `after`
+    // (RunAfterAllSimulation) or is `after`.
+    static void LogDroppedSimulationDependency(const std::string& simulation, const std::string& from,
+                                               const std::string& after) {
+        const std::string runsAfter =
+            from == after ? std::string("runs after every Simulation system (RunAfterAllSimulation)")
+                          : "runs after '" + after + "', which runs after every Simulation system (RunAfterAllSimulation)";
+        Logger::Log::Error("[ECS] Scheduler: Simulation system '{}' depends on '{}', which {}; the dependency is "
+                           "dropped, so '{}' runs before it. A Simulation system reads what the steps write: a pose "
+                           "in Transform, or Components::ComputeWorldPose for a child. Remove the dependency, or "
+                           "make '{}' a Frame system.",
+                           simulation, from, runsAfter, simulation, simulation);
+    }
+
+    // The registrations that a path of dependencies leads to from `start`, `start` included.
+    static std::vector<bool> ReachedFrom(size_t start, const std::vector<std::vector<size_t>>& adj) {
+        std::vector<bool> reached(adj.size(), false);
+        std::vector<size_t> open{start};
+        reached[start] = true;
+        while (!open.empty())
+        {
+            const size_t node = open.back();
+            open.pop_back();
+            for (const size_t next : adj[node])
+            {
+                if (reached[next])
+                    continue;
+                reached[next] = true;
+                open.push_back(next);
+            }
+        }
+        return reached;
     }
 
     // Case-insensitive containment, both directions: the failure this catches is
@@ -809,7 +1078,11 @@ private:
     std::vector<SystemRegistration> m_Regs;
     // The system ordered after every other one (RunAfterAllOthers); empty
     // when none is.
-    std::string m_RunsLast;
+    Place m_RunsLast;
+    // The systems ordered after every Simulation system (RunAfterAllSimulation).
+    std::vector<Place> m_RunsAfterSimulation;
+    // The systems whose update ends after a later system (EndUpdateAfter).
+    std::vector<LaterUpdateEnd> m_LaterUpdateEnds;
     // Parallel to m_Regs: index of the instantiated system in the
     // SystemManager's sequential list, or kNotInstantiated. Lets wave
     // re-solves emit plans for already-registered systems without

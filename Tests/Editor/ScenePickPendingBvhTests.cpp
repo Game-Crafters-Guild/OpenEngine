@@ -73,6 +73,33 @@ TEST_F(ScenePickPendingBvhTests, ADropPointOnAPendingMeshIsMarkedSoPlacementRefu
     EXPECT_NEAR(published.Position.Y, SurfaceHeight(3.1f, -2.7f), 0.01f);
 }
 
+// A building that still loads is only a recorded box, which can be of an older file. A model is not placed on it, and
+// a texture or a material is not assigned through it. From inside the box, a drop goes to what is behind it.
+TEST_F(ScenePickPendingBvhTests, ADropOnAModelThatStillLoadsIsMarkedSoItIsRefused)
+{
+    const GameEngine::ECS::EntityHandle building = m_World.CreateEntity();
+    Components::WorldTransform place{};
+    place.Position.X = 100.0;
+    m_World.AddComponentImmediate(building, place);
+    m_World.AddComponentImmediate(building, Components::MeshRenderer{});
+    constexpr float kHalfHeight = 5.0f;
+    const GameEngine::Mathematics::BoundingBox recorded{Vector3{}, Vector3(kHalfHeight, kHalfHeight, kHalfHeight)};
+    GameEngine::Scene::GetSceneTlas(m_World).SetRecordedBounds(m_World, building, recorded);
+
+    const WorldRay fromAbove = WorldRayDownAt(100.0f, 0.0f);
+    const auto point = GameEngine::Editor::ResolveSceneViewDropPoint(fromAbove, m_World);
+    EXPECT_NEAR(point.Position.Y, kHalfHeight, 1e-4f);
+    EXPECT_TRUE(point.OnPendingMesh) << "a model would be placed on the recorded box";
+    const auto mesh = GameEngine::Editor::PickSceneViewDropMesh(fromAbove, m_World);
+    EXPECT_EQ(mesh.Entity, building);
+    EXPECT_TRUE(mesh.Pending) << "a texture or material would be assigned through the recorded box";
+
+    const WorldRay fromInside{WorldPosition{100.0, 2.0, 0.0}, kDown};
+    const auto ground = GameEngine::Editor::ResolveSceneViewDropPoint(fromInside, m_World);
+    EXPECT_FALSE(ground.OnPendingMesh);
+    EXPECT_NEAR(ground.Position.Y, 0.0f, 1e-4f) << "the drop stayed at the camera";
+}
+
 // A region's knot is ground, never refused for a mesh whose picking is still being prepared: the
 // Mark-up tool's Region click over a road's fresh mesh lands on the ground beneath (here no
 // terrain, so the ground plane), where a drop would refuse it.

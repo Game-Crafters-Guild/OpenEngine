@@ -12,11 +12,13 @@
 #include "Mathematics/Vector3.h"
 #include "Memory/AllocationCountScope.h"
 #include "Memory/Testing/EngineAllocationsCounted.h"
+#include "Memory/Testing/SettleThreadScratch.h"
 #include "Types/Color.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <vector>
@@ -116,6 +118,7 @@ void RunLightFrame(RenderServices& rs, const std::vector<ExtractedLight>& lights
 uint64_t CountWarmLightFrameRequests(const std::vector<ExtractedLight>& lights)
 {
     RenderServices rs;
+    GameEngine::Memory::Testing::SettleThreadScratch();
     RunLightFrame(rs, lights);
     RunLightFrame(rs, lights);
     const GameEngine::Memory::AllocationCountScope scope(GameEngine::Memory::CountWindow::ThisThread);
@@ -234,35 +237,47 @@ TEST(LightContributionSort, AFrameWithFewerLightsPublishesOnlyItsOwnLights)
     EXPECT_EQ(ReadFinalizedIds(rs), (std::vector<uint64_t>{5u, 4u}));
 }
 
-// One FinalizeWorldLights call on 2048 point lights takes less than 5 ms, and
-// the list is strongest first after it. The test records the measured time in
-// microseconds as the property SortMicroseconds.
-TEST(LightContributionSort, SortCostIsCheapAt2048Lights)
+namespace
 {
-    constexpr int kCount = 2048;
-    std::vector<ExtractedLight> lights;
-    lights.reserve(kCount);
-    std::mt19937 rng(7);
+// One FinalizeWorldLights call on `count` point lights in random order, in microseconds.
+double FinalizeMicroseconds(int count, std::mt19937& rng)
+{
     std::uniform_real_distribution<float> dist(0.5f, 200.0f);
-    for (int i = 0; i < kCount; ++i)
-        lights.push_back(MakePoint(uint32_t(i), dist(rng), dist(rng)));
-
     RenderServices rs;
-    for (const auto& l : lights)
-        rs.SubmitLight(0u, l);
+    for (int i = 0; i < count; ++i)
+        rs.SubmitLight(0u, MakePoint(uint32_t(i), dist(rng), dist(rng)));
 
     const auto start = std::chrono::steady_clock::now();
     rs.FinalizeWorldLights(0u);
     const auto end = std::chrono::steady_clock::now();
-    const double micros = std::chrono::duration<double, std::micro>(end - start).count();
 
-    // Sanity: strongest-first.
     const auto sorted = rs.GetWorldLights(0u);
     for (size_t i = 1; i < sorted.size(); ++i)
-        EXPECT_GE(Contribution(sorted[i - 1]) + 1e-6, Contribution(sorted[i]));
+        EXPECT_GE(Contribution(sorted[i - 1]) + 1e-6, Contribution(sorted[i])) << "strongest first";
+    return std::chrono::duration<double, std::micro>(end - start).count();
+}
+} // namespace
 
-    RecordProperty("SortMicroseconds", micros);
-    EXPECT_LT(micros, 5000.0) << "sort cost regressed far past expected microseconds";
+// FinalizeWorldLights sorts in O(N log N) time. Sixteen times the lights cost about 24 times the time;
+// a quadratic sort costs about 256 times. The two sizes take turns, so a slower machine slows both,
+// and the shortest call of each is the one that other programs disturbed least.
+TEST(LightContributionSort, SortCostGrowsAsNLogN)
+{
+    constexpr int kSmall = 256;
+    constexpr int kLarge = 4096;
+    constexpr double kMaxGrowth = 64.0; // between the N log N and the quadratic growth
+    std::mt19937 rng(7);
+    double small = std::numeric_limits<double>::max();
+    double large = std::numeric_limits<double>::max();
+    for (int run = 0; run < 7; ++run)
+    {
+        small = std::min(small, FinalizeMicroseconds(kSmall, rng));
+        large = std::min(large, FinalizeMicroseconds(kLarge, rng));
+    }
+
+    RecordProperty("SortMicroseconds256", small);
+    RecordProperty("SortMicroseconds4096", large);
+    EXPECT_LT(large, small * kMaxGrowth) << "the sort of the world's lights grows faster than N log N";
 }
 
 // ---- SelectPrimaryDirectional: the single shading/shadow/fog directional ----

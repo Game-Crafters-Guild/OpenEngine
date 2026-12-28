@@ -584,7 +584,8 @@ TEST(ShaderVariantKeyTest, GenerateDefinesEmitsEveryRowInTableOrder)
         "GE_SURFACE_INPUTS_AT_PIXEL_CENTER", "GE_SURFACE_SHADES_ALONG_RAY", "GE_DIRECTIONAL_CASCADE",
         "GE_TRANSMISSION_ENABLED", "GE_SCENECOLOR_GRAB", "GE_TRANSMISSION_THICK",
         "GE_GLASS_SHADOW_COLOR", "GE_GTAO_ENABLED", "GE_RT_SHADOW_MASK_ENABLED", "GE_SCREEN_SPACE_SHADOWS_ENABLED",
-        "GE_SSSR_NORMAL_ROUGHNESS", "GE_IRIDESCENCE_ENABLED", "GE_FUZZ_ENABLED", "GE_COAT_NORMAL_ENABLED",
+        "GE_SSSR_NORMAL_ROUGHNESS", "GE_NORMAL_ROUGHNESS", "GE_REACTIVE_MASK", "GE_IRIDESCENCE_ENABLED", "GE_FUZZ_ENABLED",
+        "GE_COAT_NORMAL_ENABLED",
         "GE_UV1_CROSSFADE", "CUSTOM_VERTEX_SHADER", "GE_LOD_CROSSFADE", "GE_DDGI_ENABLED", "GE_PARALLAX_ENABLED",
         "GE_PARALLAX_STEPS_VIEW_ENABLED", "GE_PARALLAX_DEPTH_OFFSET", "GE_PARALLAX_DEPTH_FROM_PREPASS",
         "GE_PARALLAX_PREPASS_DEPTH_MULTISAMPLE", "GE_PARALLAX_DEPTH_TOLERANCE", "GE_HEIGHT_FOG",
@@ -628,6 +629,32 @@ TEST(ShaderVariantKeyTest, GenerateDefinesEmitsEveryRowInTableOrder)
         "GE_BLEND_PREMULTIPLIED", "GE_BLEND_ADDITIVE", "GE_BLEND_MULTIPLY", "GE_BLEND_UNFOGGED",
         "LIGHTING_MODEL_STANDARD_PBR", "GE_CLIP_DISTANCE"};
     EXPECT_EQ(GenerateDefines(key, "StandardPBR"), capture);
+}
+
+TEST(ShaderVariantKeyTest, NormalRoughnessDefineScopeIsShadingOnly)
+{
+    auto hasDefine = [](const std::vector<std::string>& defines, std::string_view needle) {
+        return std::find(defines.begin(), defines.end(), needle) != defines.end();
+    };
+
+    ShaderVariantKey key{};
+    key.vertexFlags = VertexAttributeFlags::StandardMesh;
+    key.lightingModel = LightingModel::kStandardPBR;
+    key.materialKeywords = MaterialKeyword::ForwardPlus | MaterialKeyword::NormalRoughness;
+
+    const auto shadingDefines = GenerateDefines(key, "StandardPBR");
+    EXPECT_TRUE(hasDefine(shadingDefines, "GE_NORMAL_ROUGHNESS"));
+    EXPECT_FALSE(hasDefine(shadingDefines, "GE_SSSR_NORMAL_ROUGHNESS"));
+
+    for (const MaterialKeyword nonShading :
+         {MaterialKeyword::DepthOnlyFragment, MaterialKeyword::MotionVectors, MaterialKeyword::SurfaceCapture})
+    {
+        ShaderVariantKey dropped = key;
+        dropped.materialKeywords = key.materialKeywords | nonShading;
+        const auto defines = GenerateDefines(dropped, "StandardPBR");
+        EXPECT_FALSE(hasDefine(defines, "GE_NORMAL_ROUGHNESS"))
+            << "non-shading keyword " << static_cast<uint64_t>(nonShading) << " must drop GE_NORMAL_ROUGHNESS";
+    }
 }
 
 TEST(ShaderComposerTest, Compose_ForwardPlus_InjectsDefine)

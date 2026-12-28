@@ -7,7 +7,7 @@ The `TerrainGrass` component grows procedural grass on the terrain on the same e
 
 ## Presets
 
-**Preset** at the top of the grass settings picks the kind of field. One Undo reverts the pick. A preset sets the whole look of the field: the colors, the density, the blade shape, the clumps, the color variation, the shading, the resting lean and the flutter. A preset does not change where and how far grass grows (**Range**, the density falloff, the layer, **Mask Threshold** and **Placement Seed**), the weather (**Wind Strength**, the gusts, the wind direction and **Wind Seed**), **Splat Root Color**, the ground darkening, **Blade Segments**, the render mode or the textures. Each preset in the list shows a picture of the field, its name and one line:
+**Preset** at the top of the grass settings picks the kind of field. One Undo reverts the pick. A preset sets the whole look of the field: the colors, the density, the blade shape, the clumps, the color variation, the shading, the resting lean and the flutter. A preset does not change where and how far grass grows (**Range**, the density falloff, the layer, **Mask Threshold** and **Placement Seed**), **Wind Strength**, **Splat Root Color**, the ground darkening, **Blade Segments**, the render mode or the textures. Each preset in the list shows a picture of the field, its name and one line:
 
 - **Meadow** (the default): mid-height and leaf green.
 - **Lawn**: short, dense and upright.
@@ -24,9 +24,9 @@ Every setting stays editable after you pick a preset. When you change a setting 
 | **Stylized** | `Stylized` | 128 | 0.5 | 0.032 | 11 degrees | moss green |
 | **Custom** | `Custom` | as set | as set | as set | as set | as set |
 
-Meadow, Lawn and Steppe keep the defaults for every other look setting. Stylized also sets an even color (**Random Brightness** 0.1, **Hue Variation** 0.035), larger clumps (**Clump Size** 1.8 m), a smaller flutter, less light through the blades (**Backlight** 0.35) and less canopy shade (**Canopy Shade** 0.85).
+Meadow, Lawn and Steppe keep the defaults for every other look setting. Stylized also sets an even color (**Random Brightness** 0.1, **Hue Variation** 0.035), larger clumps (**Clump Size** 1.8 m), a smaller flutter, less light through the blades (**Backlight** 0.35) and less canopy shade (**Canopy Shade** 0.85). Its **Light Blend Height** of 1 spreads the lighting transition across the full blade.
 
-The scene stores the preset as `TerrainGrass.preset`. The preset is a label of where the settings came from: a scene loads it as it was saved.
+The scene stores the preset as `TerrainGrass.preset`. The preset records where the settings came from. A scene without a stored **Light Blend Height** loads 0.75 for any preset. Set the height to 1 to soften the lighting while keeping your other settings.
 
 :::caution[Provisional values]
 
@@ -36,11 +36,11 @@ The preset values and the default palette are provisional. The settings, the sto
 
 ## Density and range
 
-**blades / m² (at camera)** is the number of blades on each square meter of ground near the camera. The value does not change with the size of the terrain. The density falls off to zero at **Range**, along **Density Falloff**.
+**Blades / m²** sets the number of blades per square meter near the camera. When **Texture Grass** is on, **Cards / m²** sets the number of texture cards instead. The value does not change with the size of the terrain. The density falls off to zero at **Range**, along **Density Falloff**.
 
 | Inspector | Stored field | Default | Range |
 |---|---|---|---|
-| **blades / m² (at camera)** | `BladesPerSquareMeter` | 21 | 0 to 256 |
+| **Blades / m²** | `BladesPerSquareMeter` | 21 | 0 to 256 |
 | **Range (m)** | `Range` | 500 | 0 or more (the slider goes to 2000) |
 | **Density Falloff** (Advanced) | `DensityFalloff` | 2 | 0 or more |
 | **Far Thinning** (Advanced) | `FarThinning` | 1 | 0 to 1 |
@@ -48,6 +48,14 @@ The preset values and the default palette are provisional. The settings, the sto
 The maximum density is 256 blades per square meter. Placement divides the ground into cells of 8 m by 8 m, and one cell holds at most 16384 blades. A stored value above 256 is clamped to 256 when the scene loads, so the value you see is the value that renders.
 
 **Far Thinning** controls the far blades that are thinner than a pixel. Placement drops a share of them and makes the kept blades wider, so the ground does not show through. At 1, the default, it drops the most blades and saves the most frame time. At 0, it draws every blade. Lower it if the far grass looks thin or washed out. When the scene has more than one grass terrain, the lowest value applies to all of them.
+
+### Test grass density on a device
+
+For diagnosis and device tests, set `GE_TERRAIN_GRASS_DENSITY_SCALE` before starting the Editor or Player. The value scales near density on every terrain for that session. The Inspector shows the override under **Range** and uses it to estimate how far grass reaches. Saved scenes keep their original settings.
+
+At `0.5`, a field with 128 blades per square meter requests 64 near the camera. The instance budget can then fit grass farther away. The total number drawn can even rise in an elevated view. The same rule applies to texture cards.
+
+Every positive scale keeps the full authored canopy shade, even when few blades remain. Use `0` to turn off both grass and shade. The default is `1`. A negative sign, a malformed number, a value above 1 or a value too small to represent logs a warning and falls back to 1.
 
 ### The instance budget pays with range
 
@@ -73,11 +81,25 @@ A blade is a leaf. It leaves the ground at an angle, it bends under its own weig
 | **Blade Bend (deg)** | `BladeBend` | 0.35 rad (20 degrees) | How much the blade curves along its length. The tip bends by 0.6 of this value again. The wind adds more bend. |
 | **Blade Twist (turns)** | `BladeTwist` | 0.25 | How much the leaf turns about its length, from the root to the tip. A value of 0.25 turns the face of the leaf through 90 degrees. A value of 0 gives a flat ribbon. |
 | **Blade Taper Start** | `BladeTaperStart` | 0.6 | The height fraction where the sides stop being parallel and the leaf narrows to its point. |
-| **Tuft Fan (deg per Clump Size)** | `TuftFan` | 0.25 rad (14 degrees) | How much a blade leans away from the center of its tuft, in degrees for each **Clump Size** of distance from the center. The outer blades of a tuft lean the most. A value of 0 gives no fan. This setting has an effect only when **Clump Size** is more than 0. |
+| **Tuft Fan (deg)** | `TuftFan` | 0.25 rad (14 degrees) | How much a blade leans away from the center of its tuft, in degrees for each **Clump Size** of distance from the center. The outer blades of a tuft lean the most. A value of 0 gives no fan. This setting has an effect only when **Clump Size** is more than 0. |
 
 Each blade has its own values near the settings. Its tilt and its bend are each in a range of 40% above and below the setting. Its twist goes in one direction or the other, in a range of 50% above and below the setting. Each blade also leans a small amount toward one of its two faces. These values come from the position of the blade, so a blade keeps its shape from one frame to the next.
 
 The wind does not change these rules. A field with no wind stays still. A gust bends the blades further and turns them toward the wind. Tilt and bend together never take a blade's tip past 80 degrees from vertical, so no tip goes into the ground.
+
+### Let grass follow the scene wind
+
+Select the **Wind** entry or add a [Wind Volume](../scripting/scene-wind.mdx#wind-volume-settings) and turn **Global** on. For steady wind along world X, set the direction to (1, 0, 0) and **Gustiness** to zero. Keep **Weight** at 1 and **Blend Mode** at **Override** for a scene-wide breeze.
+
+Each blade samples the horizontal wind at its root. In a scene with a planet, the planet sets the wind directions even on a separate flat terrain. Grass there responds to the horizontal part of the wind that scripts read. Height layers can change the direction and speed up a hill. For a global volume at 8 meters per second, the terrain's **Wind Strength** gives the reference bend. For local volumes the reference strength is always 1. Halving the speed halves the strength.
+
+Set **Direction X**, **Direction Z**, **Speed (m/s)**, **Gustiness**, **Gust Size (m)**, **Gust Frequency**, and **Gust Seed** on the Wind Volume. Turning the wind changes where a ripple travels next. The ripple keeps its current position.
+
+Use **Wind Strength**, **Resting Lean**, **Flutter Amount** and **Flutter Speed** to adjust how the blades respond. The resting lean follows a global override. Below 0.5 m/s of horizontal wind it eases back toward the still pose. Without a Wind Volume the grass keeps its resting lean and stands still.
+
+Local wind volumes still act on each root. A calm volume at half weight halves the wind. Two such volumes leave a quarter. An additive volume adds its own motion. An override at full weight replaces the wind and can bend the grass even when the scene is still.
+
+A local draft can move the grass even when **Wind Strength** is zero. To shelter a patch from all wind, give it a higher-priority local override with speed zero and weight 1. For existing scenes, see [Move wind settings to a Wind Volume](../scripting/scene-wind.mdx#move-wind-settings-to-a-wind-volume).
 
 ### How a blade is shaded
 
@@ -146,6 +168,7 @@ The ground color is one color for each blade. The renderer finds it at the root 
 | **Root Fade**, low thumb | `RootFadeStart` | 0 | The height fraction where the blade starts to leave the ground color. |
 | **Root Fade**, high thumb | `RootFadeEnd` | 0.275 | The height fraction where the blade has only its own color. It is never above the tip. |
 | **Grounding Strength** (Advanced) | `GroundingStrength` | 1 | How much the blade reads as growing out of its ground: the blend of its base into the ground color, and the light and dark waves that gusts send across the field. It does not change cast shadows. Below 1, with **Root Color** on Auto, the lower blade shows less of the ground's color and more of a darker shade of the leaf; both end at **Ground Tint Height**, and above it the blade is the leaf color at any strength. At 0 a blade takes none of its ground's color; use 0 for a stylized field. |
+| **Light Blend Height** (Advanced) | `LightBlendHeight` | 0.75 | Fraction of the blade's height (0.01 to 1) where ground lighting gives way to blade lighting. Lower values bring out more contrast near the roots. At 0.75 the upper quarter receives full blade lighting. **Stylized** uses 1 for a softer transition all the way to the tip. Distant grass still settles toward ground lighting. **Root Fade** and **Ground Tint Height** control color separately. |
 | **Ground Tint Height** (Advanced) | `GroundTintHeight` | 0.5 | The height along the blade, from 0 at the root to 1 at the tip, up to which the ground's color tints the blade when **Root Color** is Auto and **Splat Root Color** is on. At the default 0.5 the root starts at the ground's color, the ground's color reaches mid-blade, and the upper half keeps the leaf color, on dark soil and on bright sand or snow alike, at any **Grounding Strength**. At 1 the tint reaches the tip: the ground's share is full at the root, half at mid-height and none at the tip, so the ground fills about half of the blade's color and the field looks duller. It does nothing with an authored **Root Color** or with **Splat Root Color** off. The range is 0.01 to 1. |
 | **Splat Root Color** (Advanced) | `UseSplatRootColor` | on | Off uses **Root Color** in place of the ground color at the base of the blade. |
 

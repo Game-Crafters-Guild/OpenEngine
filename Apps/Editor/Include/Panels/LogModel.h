@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -75,7 +76,7 @@ public:
     /// A place in a source file an entry points at.
     struct SourceToOpen
     {
-        std::string File;
+        std::filesystem::path File;
         /// 1-based.
         int Line = 0;
     };
@@ -145,7 +146,7 @@ public:
     static std::string FormatDetails(const Entry& entry);
     /// The C# location the message names (a compiler error names the script), else the entry's own
     /// source file and line, else the first stack frame with a file and line outside the logger;
-    /// nothing when the entry names no line to open.
+    /// nothing when the entry names no line to open. A file name that is not UTF-8 names no file.
     static std::optional<SourceToOpen> FindSourceToOpen(const Entry& entry);
 
 private:

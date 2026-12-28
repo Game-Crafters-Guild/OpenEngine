@@ -182,7 +182,8 @@ struct TwoViews
     {
         return Rendering::ComposeWorldPassViewKeywords(
                    kWorldPass, Engine::Renderer::Pipeline::Nodes::ReadWorldPassViewState(
-                                   Services, *Services.Views().FindViewDesc(view), kWorldPass, false)) &
+                                   Services, *Services.Views().FindViewDesc(view), kWorldPass,
+                                   {.HeightFogParams = false, .Gtao = false})) &
                kSkyLightKeywords;
     }
     MaterialKeyword TransparentPass(ViewId view)
@@ -196,12 +197,12 @@ struct TwoViews
         return Ibl->DecideSkyLightPassKeyword(kTransparentPass, Services.Views(), view, frame,
                                               static_cast<double>(frame) * kFrameSeconds);
     }
-    // A color pass of `view` decided at `timeSeconds` on the animation clock.
+    // A color pass of `view` decided at `timeSeconds` on the real clock.
     MaterialKeyword PassAt(ViewId view, double timeSeconds)
     {
         return Ibl->DecideSkyLightPassKeyword(kTransparentPass, Services.Views(), view, 0u, timeSeconds);
     }
-    // The share `view` draws in a decision at `timeSeconds` on the animation clock.
+    // The share `view` draws in a decision at `timeSeconds` on the real clock.
     float ShareAt(ViewId view, double timeSeconds)
     {
         return Ibl->DecideSkyLightViewShare(Services.Views(), view, 0u, timeSeconds);

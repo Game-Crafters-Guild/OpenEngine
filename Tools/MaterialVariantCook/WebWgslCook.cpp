@@ -45,15 +45,15 @@ bool ReadBytes(const fs::path& path, std::vector<uint8_t>& out, std::string& out
     return true;
 }
 
-// One stage through shadercook.py, started by `interpreter`. The stage is inferred from the
-// extension, so the scratch file must carry .vert / .frag.
-bool CookStage(const WebWgslCookRequest& request, const fs::path& interpreter, const std::string& stageKey,
-               const std::string& source, const char* extension,
-               std::vector<uint8_t>& outWgsl, std::string& outError)
+// shadercook.py infers each stage from its extension. Both stages of a program
+// share their defines and include roots and can use one interpreter invocation.
+bool CookStages(const WebWgslCookRequest& request, const fs::path& interpreter,
+                std::vector<uint8_t>& vertexWgsl, std::vector<uint8_t>& fragmentWgsl, std::string& outError)
 {
-    const std::string stem = request.DebugName + "_" + stageKey;
-    const fs::path sourcePath = request.ScratchDir / (stem + extension);
-    if (!WriteTextFile(sourcePath, source, outError))
+    fs::path vertex = request.ScratchDir / (request.DebugName + "_vs.vert");
+    fs::path fragment = request.ScratchDir / (request.DebugName + "_fs.frag");
+    if (!WriteTextFile(vertex, request.VertexSource, outError) ||
+        !WriteTextFile(fragment, request.FragmentSource, outError))
         return false;
 
     std::vector<std::string> arguments;
@@ -70,7 +70,8 @@ bool CookStage(const WebWgslCookRequest& request, const fs::path& interpreter, c
         arguments.emplace_back("-I");
         arguments.push_back(PathToUtf8(root));
     }
-    arguments.push_back(PathToUtf8(sourcePath));
+    arguments.push_back(PathToUtf8(vertex));
+    arguments.push_back(PathToUtf8(fragment));
 
     // RunProcessCaptured spawns the interpreter directly and merges its stderr
     // into the captured output: no shell parses this line, and the chain's
@@ -79,18 +80,19 @@ bool CookStage(const WebWgslCookRequest& request, const fs::path& interpreter, c
     const ShellProcessResult run = RunProcessCaptured(PathToUtf8(interpreter), arguments);
     if (run.exitCode != 0)
     {
-        // Name the composed source: the chain's diagnostics carry line numbers
-        // into a file that only exists in the scratch dir. Name the interpreter
-        // too: no output can mean that it did not start, and then the message gives the fix.
+        // The chain's output first: an export's warning shows the start of this text. Then both composed
+        // sources, because the output carries line numbers into files that only exist in the scratch dir, and
+        // the interpreter: no output can mean that it did not start, and then the message gives the fix.
         const std::string details =
             run.output.empty() ? std::string("No output. If the interpreter did not start, ") + kPythonFix + "."
                                : run.output;
-        outError = "WGSL cook failed for stage '" + stageKey + "' (" + PathToUtf8(sourcePath)
-                   + "), interpreter '" + PathToUtf8(interpreter) + "' exit "
-                   + std::to_string(run.exitCode) + ":\n" + details;
+        outError = "WGSL cook failed (exit " + std::to_string(run.exitCode) + "):\n" + details + "; vertex '" +
+                   PathToUtf8(vertex) + "', fragment '" + PathToUtf8(fragment) + "', interpreter '" +
+                   PathToUtf8(interpreter) + "'";
         return false;
     }
-    return ReadBytes(request.ScratchDir / (stem + ".wgsl"), outWgsl, outError);
+    return ReadBytes(vertex.replace_extension(".wgsl"), vertexWgsl, outError) &&
+           ReadBytes(fragment.replace_extension(".wgsl"), fragmentWgsl, outError);
 }
 
 } // namespace
@@ -106,16 +108,13 @@ bool CookWebWgslIntoPackage(const WebWgslCookRequest& request, std::string& outE
 
     std::vector<uint8_t> vertexWgsl;
     std::vector<uint8_t> fragmentWgsl;
-    if (!CookStage(request, python.Executable, "vs", request.VertexSource, ".vert", vertexWgsl, outError))
-        return false;
-    if (!CookStage(request, python.Executable, "fs", request.FragmentSource, ".frag", fragmentWgsl, outError))
+    if (!CookStages(request, python.Executable, vertexWgsl, fragmentWgsl, outError))
         return false;
 
     // SPIR-V: the package is rewritten with its own SPIR-V chunks intact and
     // the freshly cooked WGSL added beside them.
     Rendering::ShaderPackage pkg{};
-    if (!Rendering::LoadShaderPkg(request.PackagePath.string(), Rendering::ShaderSourceKind::SpirV,
-                                  pkg, &outError))
+    if (!Rendering::LoadShaderPkgFile(request.PackagePath, Rendering::ShaderSourceKind::SpirV, pkg, &outError))
         return false;
 
     std::unordered_map<std::string, std::vector<uint8_t>> wgslBytes;

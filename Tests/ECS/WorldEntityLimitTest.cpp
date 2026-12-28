@@ -258,7 +258,7 @@ bool CreateFromSignatureHandlePath(World& world, EntityHandle)
 
 bool CloneEntityPath(World& world, EntityHandle first)
 {
-    return world.CloneEntity(first).IsValid();
+    return world.CloneEntityBytes(first).IsValid();
 }
 
 bool CreateBatchHandlePath(World& world, EntityHandle)
@@ -303,7 +303,7 @@ const CreatePath kCreatePaths[] = {
     {"CreateInArchetypeHandle", &CreateInArchetypeHandlePath},
     {"CreateFromBundleHandle", &CreateFromBundleHandlePath},
     {"CreateFromSignatureHandle", &CreateFromSignatureHandlePath},
-    {"CloneEntity", &CloneEntityPath},
+    {"CloneEntityBytes", &CloneEntityPath},
     {"CreateBatchHandle", &CreateBatchHandlePath},
     {"CreateBatchHandleWithComponents", &CreateBatchHandleWithComponentsPath},
     {"CreateBatchWithInit", &CreateBatchWithInitPath},

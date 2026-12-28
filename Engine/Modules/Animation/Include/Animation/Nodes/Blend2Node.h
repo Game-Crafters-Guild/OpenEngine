@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Animation/AnimGraphNode.h"
+#include "Animation/AnimationPose.h"
 
 #include <memory>
 
@@ -28,6 +29,9 @@ private:
     std::unique_ptr<AnimGraphNode> m_InputA;
     std::unique_ptr<AnimGraphNode> m_InputB;
     float m_Weight = 0.0f;
+
+    AnimationPose m_TempPoseA;
+    AnimationPose m_TempPoseB;
 };
 
 } // namespace Animation

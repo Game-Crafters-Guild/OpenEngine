@@ -28,7 +28,14 @@ constexpr const char* kTerminalTitle =
     "The graphics device was reset and could not be recovered";
 constexpr const char* kTerminalMessage =
     "Rendering has stopped. Your open work is still in memory but cannot be "
-    "displayed. Save and restart the editor to continue.";
+    "displayed. Save and restart the editor to continue. If Play runs, the save "
+    "stops it and does not keep the edits made in Play.";
+constexpr const char* kReadBeforeExitTitle = "Read this before the editor exits";
+constexpr const char* kContinueLabel = "Continue without rendering";
+// The answers that need no dialog. The first prompt saves; the prompt with the text of that save must not save again
+// or exit, else no user reads the text.
+constexpr int kSaveAndRestart = 0;
+constexpr int kContinue = 2;
 } // namespace
 
 DeviceLossSurfacer::DeviceLossSurfacer(ChoicePresenter presenter)
@@ -61,20 +68,9 @@ void DeviceLossSurfacer::Poll(DeviceHealth health, Platform::Window* window,
             Logger::Log::Warning("DeviceLossSurfacer: device health=Failed — showing native "
                                  "save-and-restart dialog (main loop keeps running)");
 
-            m_PendingChoice = std::make_shared<PendingChoice>();
-            // Detached by design: a modal returns only when a human answers, which may
-            // be never. Nothing joins this thread, so neither a later Poll() nor this
-            // object's destruction can inherit that wait. The slot is shared, so the
-            // thread stays safe if the surfacer dies first.
-            std::thread([slot = m_PendingChoice, presenter = m_Presenter] {
-                const int choice =
-                    presenter(kTerminalTitle, kTerminalMessage,
-                              {"Save All & Restart", "Save All & Close",
-                               "Continue without rendering"},
-                              /*defaultButton=*/0);
-                slot->Choice.store(choice, std::memory_order_relaxed);
-                slot->Ready.store(true, std::memory_order_release);
-            }).detach();
+            m_ExitAfterSave = Exit::None;
+            Present(kTerminalTitle, kTerminalMessage, {"Save All & Restart", "Save All & Close", kContinueLabel},
+                    kSaveAndRestart);
         }
 
         if (m_PendingChoice && m_PendingChoice->Ready.load(std::memory_order_acquire))
@@ -84,26 +80,7 @@ void DeviceLossSurfacer::Poll(DeviceHealth health, Platform::Window* window,
 
             Logger::Log::Warning("DeviceLossSurfacer: save-and-restart dialog choice = {}",
                                  choice);
-            switch (choice)
-            {
-            case 0:
-                if (actions.SaveAll)
-                    actions.SaveAll();
-                if (actions.RestartAndExit)
-                    actions.RestartAndExit();
-                break;
-            case 1:
-                if (actions.SaveAll)
-                    actions.SaveAll();
-                if (actions.ExitApp)
-                    actions.ExitApp();
-                break;
-            default:
-                Logger::Log::Warning(
-                    "DeviceLossSurfacer: continuing without rendering (IPC / scripting still "
-                    "work; restart to render again)");
-                break;
-            }
+            ApplyChoice(choice, actions);
         }
         return;
     }
@@ -156,6 +133,59 @@ void DeviceLossSurfacer::Poll(DeviceHealth health, Platform::Window* window,
         Logger::Log::Info("DeviceLossSurfacer: recovery toast cleared — device Healthy");
     }
     m_FailedHandled = false;
+}
+
+void DeviceLossSurfacer::Present(std::string title, std::string message, std::vector<std::string> buttons,
+                                 int defaultButton)
+{
+    m_PendingChoice = std::make_shared<PendingChoice>();
+    // Detached by design: a modal returns only when a human answers, which may
+    // be never. Nothing joins this thread, so neither a later Poll() nor this
+    // object's destruction can inherit that wait. The slot is shared, so the
+    // thread stays safe if the surfacer dies first.
+    std::thread([slot = m_PendingChoice, presenter = m_Presenter, title = std::move(title),
+                 message = std::move(message), buttons = std::move(buttons), defaultButton] {
+        const int choice = presenter(title, message, buttons, defaultButton);
+        slot->Choice.store(choice, std::memory_order_relaxed);
+        slot->Ready.store(true, std::memory_order_release);
+    }).detach();
+}
+
+void DeviceLossSurfacer::ApplyChoice(int choice, const Actions& actions)
+{
+    // The first prompt offers a save before each exit; the prompt with the text of the save, the same save again or the
+    // exit without it.
+    const Exit waiting = std::exchange(m_ExitAfterSave, Exit::None);
+    if (choice == 0)
+        SaveAllAndExit(waiting == Exit::None ? Exit::Restart : waiting, actions);
+    else if (choice == 1 && waiting == Exit::None)
+        SaveAllAndExit(Exit::Close, actions);
+    else if (choice == 1)
+        RunExit(waiting, actions);
+    else
+        Logger::Log::Warning("DeviceLossSurfacer: continuing without rendering (IPC / scripting still "
+                             "work; restart to render again)");
+}
+
+void DeviceLossSurfacer::SaveAllAndExit(Exit exit, const Actions& actions)
+{
+    const std::string text = actions.SaveAll ? actions.SaveAll() : std::string{};
+    if (text.empty())
+    {
+        RunExit(exit, actions);
+        return;
+    }
+    Logger::Log::Warning("DeviceLossSurfacer: the editor waits for an answer about the result of the save");
+    m_ExitAfterSave = exit;
+    Present(kReadBeforeExitTitle, text,
+            {"Save Again", exit == Exit::Restart ? "Restart Anyway" : "Close Anyway", kContinueLabel}, kContinue);
+}
+
+void DeviceLossSurfacer::RunExit(Exit exit, const Actions& actions)
+{
+    const std::function<void()>& run = exit == Exit::Restart ? actions.RestartAndExit : actions.ExitApp;
+    if (run)
+        run();
 }
 
 } // namespace Editor

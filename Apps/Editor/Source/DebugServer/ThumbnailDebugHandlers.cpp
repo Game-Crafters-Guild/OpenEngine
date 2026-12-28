@@ -5,6 +5,7 @@
 #include "DebugServer/DebugServerReply.h"
 #include "DebugServer/EditorDebugServer.h"
 #include "Thumbnails/IThumbnailProvider.h"
+#include "Types/PathUtils.h"
 
 #include <nlohmann/json.hpp>
 
@@ -28,16 +29,16 @@ void RegisterThumbnailDebugHandlers(EditorDebugServer& server, const std::unique
         const std::string requestedPath = ctx.params.value("path", std::string{});
         if (requestedPath.empty())
             return Editor::RefuseRequest("Provide path");
-        std::filesystem::path folder(requestedPath);
+        std::filesystem::path folder = PathFromUtf8(requestedPath);
         if (folder.is_relative())
             folder = EngineCore::GetInstance().GetAssetManager().GetAssetRoot() / folder;
         std::error_code ec;
         if (!std::filesystem::is_directory(folder, ec))
-            return Editor::RefuseRequest("Not a folder: " + folder.string());
+            return Editor::RefuseRequest("Not a folder: " + PathToNativeUtf8(folder));
         if (!provider)
             return Editor::RefuseRequest("No thumbnail provider");
         const size_t queued = provider->GenerateFolderThumbnails(folder);
-        return json{{"ok", true}, {"path", folder.string()}, {"queued", queued}}; });
+        return json{{"ok", true}, {"path", PathToNativeUtf8(folder)}, {"queued", queued}}; });
 }
 
 } // namespace GameEngine

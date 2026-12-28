@@ -499,6 +499,7 @@ void ViewRegistry::SetViewWorldPaused(ViewId id, bool paused)
         if (view.id == id)
         {
             view.worldPaused = paused;
+            ApplyWorldHold(view);
             return;
         }
     }
@@ -511,7 +512,7 @@ void ViewRegistry::SetViewWorldPauseFollowsActiveCamera(ViewId id)
         if (view.id == id)
         {
             view.worldPauseFollowsActiveCamera = true;
-            ApplyWorldHidden(view);
+            ApplyWorldHold(view);
             return;
         }
     }
@@ -522,23 +523,30 @@ void ViewRegistry::SetActiveCameraViewsWorldPaused(uint64 worldId, bool paused)
     for (auto& view : m_Views)
     {
         if (view.worldPauseFollowsActiveCamera && view.worldId == worldId)
+        {
             view.worldPaused = paused;
+            ApplyWorldHold(view);
+        }
     }
 }
 
-void ViewRegistry::SetActiveCameraViewsWorldHidden(uint64 worldId, bool hidden)
+void ViewRegistry::HoldActiveCameraViewsWorld(uint64 worldId, WorldDrawingHold hold)
 {
-    std::erase(m_HiddenWorlds, worldId);
-    if (hidden)
-        m_HiddenWorlds.push_back(worldId);
+    std::erase_if(m_HeldWorlds, [worldId](const HeldWorld& held) { return held.WorldId == worldId; });
+    if (hold != WorldDrawingHold::None)
+        m_HeldWorlds.push_back({.WorldId = worldId, .Hold = hold});
     for (auto& view : m_Views)
-        ApplyWorldHidden(view);
+        ApplyWorldHold(view);
 }
 
-void ViewRegistry::ApplyWorldHidden(Rendering::ViewDesc& view) const
+void ViewRegistry::ApplyWorldHold(Rendering::ViewDesc& view) const
 {
-    view.worldHidden = view.worldPauseFollowsActiveCamera &&
-                       std::ranges::find(m_HiddenWorlds, view.worldId) != m_HiddenWorlds.end();
+    const auto held = std::ranges::find(m_HeldWorlds, view.worldId, &HeldWorld::WorldId);
+    const WorldDrawingHold hold =
+        view.worldPauseFollowsActiveCamera && held != m_HeldWorlds.end() ? held->Hold : WorldDrawingHold::None;
+    view.worldHidden = hold == WorldDrawingHold::Hidden;
+    if (hold == WorldDrawingHold::Paused)
+        view.worldPaused = true;
 }
 
 void ViewRegistry::SetViewWorldId(ViewId id, uint64 worldId)
@@ -548,7 +556,7 @@ void ViewRegistry::SetViewWorldId(ViewId id, uint64 worldId)
         if (view.id == id)
         {
             view.worldId = worldId;
-            ApplyWorldHidden(view);
+            ApplyWorldHold(view);
             return;
         }
     }
@@ -753,9 +761,10 @@ void ViewRegistry::ClearViewPostProcessOverride(ViewId viewId)
 }
 
 void ViewRegistry::SetViewVolumetricFogVolumesOverride(ViewId viewId,
-                                                       std::vector<VolumetricFogLocalVolume> volumes)
+                                                       std::span<const VolumetricFogLocalVolume> volumes)
 {
-    m_ViewVolumetricFogVolumesOverrides[viewId] = std::move(volumes);
+    // A view that sets its list in each frame keeps the entry and its storage.
+    m_ViewVolumetricFogVolumesOverrides[viewId].assign(volumes.begin(), volumes.end());
 }
 
 void ViewRegistry::ClearViewVolumetricFogVolumesOverride(ViewId viewId)

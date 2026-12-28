@@ -8,6 +8,7 @@
 #import <VideoToolbox/VideoToolbox.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -68,12 +69,34 @@ static NSString* const kGEVideoWriterReadyKeyPath = @"readyForMoreMediaData";
 }
 @end
 
+// The runtime calls an @autoreleasepool block compiles to, for a pool that spans a whole function.
+extern "C" void* objc_autoreleasePoolPush(void);
+extern "C" void objc_autoreleasePoolPop(void* pool);
+
 namespace GameEngine::Video
 {
 
 namespace
 {
+// Every entry a recording job calls drains what it autoreleases: the job's pool thread lives for the process.
+class ScopedAutoreleasePool
+{
+public:
+    ScopedAutoreleasePool()
+        : m_Pool(objc_autoreleasePoolPush())
+    {
+    }
+    ~ScopedAutoreleasePool() { objc_autoreleasePoolPop(m_Pool); }
+    ScopedAutoreleasePool(const ScopedAutoreleasePool&) = delete;
+    ScopedAutoreleasePool& operator=(const ScopedAutoreleasePool&) = delete;
+
+private:
+    void* m_Pool;
+};
+
 constexpr auto kMaxReadyWait = std::chrono::milliseconds(5000);
+constexpr const char* kVideoReadyTimeoutError = "Video encoder did not become ready for input within 5 seconds";
+constexpr const char* kAudioReadyTimeoutError = "Audio encoder did not become ready for input within 5 seconds";
 // A change the observation misses costs at most one slice, never the whole
 // bound; a slice that ends unsignaled with the input ready is counted, so a
 // test shows whether the observation can be trusted.
@@ -82,14 +105,53 @@ constexpr auto kReadyRecheck = std::chrono::milliseconds(100);
 #if GE_DEBUG_INSTRUMENTATION
 // SetVideoWriterReadyWaitCountsForTest's counts for this thread; null outside a counting test.
 thread_local VideoWriterReadyWaitCounts* t_ReadyWaitCounts = nullptr;
+
+// SetVideoWriterFailureForTest's failure and frame, for every writer of the process (the
+// recorder writes on a pool thread). Taken once, by the first WriteFrame at the frame.
+std::atomic<VideoWriterTestFailure> s_TestFailure{VideoWriterTestFailure::None};
+std::atomic<int64_t> s_TestFailureFrame{0};
+
+VideoWriterTestFailure TakeTestFailureAt(int64_t frameIndex, bool audio)
+{
+    const VideoWriterTestFailure failure = s_TestFailure.load();
+    if (failure == VideoWriterTestFailure::None || failure == VideoWriterTestFailure::CancelAtClose ||
+        (failure == VideoWriterTestFailure::AudioReadyTimeout) != audio || s_TestFailureFrame.load() != frameIndex)
+        return VideoWriterTestFailure::None;
+    return s_TestFailure.exchange(VideoWriterTestFailure::None);
+}
+
+// True once for the next Close of any writer after CancelAtClose was set.
+bool TakeCancelAtClose()
+{
+    VideoWriterTestFailure expected = VideoWriterTestFailure::CancelAtClose;
+    return s_TestFailure.compare_exchange_strong(expected, VideoWriterTestFailure::None);
+}
 #endif
 
-// Blocks the calling thread until the input accepts more media data, or for
-// kMaxReadyWait. Returns false at the bound.
-bool WaitUntilReadyForMoreMediaData(AVAssetWriterInput* input, dispatch_semaphore_t changeSignal)
+enum class ReadyWaitResult
 {
+    Ready,
+    WriterStopped,
+    TimedOut,
+};
+
+// A failed or canceled writer accepts nothing more, whatever its inputs' flags read.
+bool IsWriterStopped(AVAssetWriter* writer)
+{
+    const AVAssetWriterStatus status = writer.status;
+    return status == AVAssetWriterStatusFailed || status == AVAssetWriterStatusCancelled;
+}
+
+// Blocks the calling thread until the input accepts more media data, until the writer
+// stops, or for kMaxReadyWait. A stopping writer need not change the input's flag, so its
+// status is read again at each wakeup: a stop ends the wait within one kReadyRecheck slice.
+ReadyWaitResult WaitUntilReadyForMoreMediaData(AVAssetWriter* writer, AVAssetWriterInput* input,
+                                               dispatch_semaphore_t changeSignal)
+{
+    if (IsWriterStopped(writer))
+        return ReadyWaitResult::WriterStopped;
     if (input.readyForMoreMediaData)
-        return true;
+        return ReadyWaitResult::Ready;
 #if GE_DEBUG_INSTRUMENTATION
     VideoWriterReadyWaitCounts* const counts = t_ReadyWaitCounts;
     if (counts)
@@ -103,11 +165,13 @@ bool WaitUntilReadyForMoreMediaData(AVAssetWriterInput* input, dispatch_semaphor
         while (dispatch_semaphore_wait(changeSignal, DISPATCH_TIME_NOW) == 0)
         {
         }
+        if (IsWriterStopped(writer))
+            return ReadyWaitResult::WriterStopped;
         if (input.readyForMoreMediaData)
-            return true;
+            return ReadyWaitResult::Ready;
         const auto now = std::chrono::steady_clock::now();
         if (now >= deadline)
-            return false;
+            return ReadyWaitResult::TimedOut;
         const auto slice = std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::min<std::chrono::steady_clock::duration>(deadline - now, kReadyRecheck));
         [[maybe_unused]] const bool signaled =
@@ -232,6 +296,28 @@ NSString* HdrTransferFunction(VideoHdrMode mode)
                                      : (NSString*)kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ;
 }
 
+// The color tags of the stream and the container. Without them the encoder still writes an SDR
+// recording in BT.709 YCbCr, and a reader has to guess which matrix to undo.
+NSDictionary* StreamColorProperties(const VideoWriterOptions& options)
+{
+    if (IsHdr(options))
+    {
+        return @{
+            AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_2020,
+            AVVideoTransferFunctionKey: options.hdrMode == VideoHdrMode::HLG
+                                            ? AVVideoTransferFunction_ITU_R_2100_HLG
+                                            : AVVideoTransferFunction_SMPTE_ST_2084_PQ,
+            AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_2020
+        };
+    }
+    // An SDR frame is sRGB (VideoWriterOptions::hdrMode).
+    return @{
+        AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
+        AVVideoTransferFunctionKey: AVVideoTransferFunction_IEC_sRGB,
+        AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2
+    };
+}
+
 // Tag a 10-bit RGB pixel buffer so VideoToolbox converts it to BT.2020 YCbCr
 // with the right transfer characteristic. Without these the encoder assumes
 // Rec.709 and the stream is mislabelled (players show it as washed-out SDR).
@@ -352,6 +438,15 @@ std::string NSExceptionToString(NSException* exception)
     return name ? std::string([name UTF8String]) : std::string("Unknown AVFoundation exception");
 }
 
+// The text of a writer that IsWriterStopped reads as stopped.
+std::string StoppedWriterError(AVAssetWriter* writer)
+{
+    if (writer.status == AVAssetWriterStatusCancelled)
+        return "The video writer was canceled";
+    const std::string error = NSErrorToString(writer.error);
+    return error.empty() ? std::string("The video writer failed") : error;
+}
+
 CMTime VideoFrameTime(int64_t frameIndex, double fps)
 {
     constexpr int32_t kVideoTimeScale = 60000;
@@ -383,6 +478,12 @@ bool HasExplicitTimestamp(double seconds)
 void SetVideoWriterReadyWaitCountsForTest(VideoWriterReadyWaitCounts* counts)
 {
     t_ReadyWaitCounts = counts;
+}
+
+void SetVideoWriterFailureForTest(VideoWriterTestFailure failure, int64_t frameIndex)
+{
+    s_TestFailureFrame.store(frameIndex);
+    s_TestFailure.store(failure);
 }
 #endif
 
@@ -425,9 +526,15 @@ struct VideoWriter::Impl
             CFRelease(audioFormatDescription);
             audioFormatDescription = nullptr;
         }
+#if !__has_feature(objc_arc)
+        [writer release];
+#endif
         writer = nil;
         input = nil;
         audioInput = nil;
+#if !__has_feature(objc_arc)
+        [adaptor release];
+#endif
         adaptor = nil;
         frameIndex = 0;
         audioFrameIndex = 0;
@@ -459,6 +566,7 @@ VideoWriter::~VideoWriter()
 
 bool VideoWriter::Open(const VideoWriterOptions& options)
 {
+    const ScopedAutoreleasePool pool;
     Close();
 
     if (options.path.empty() || options.width == 0 || options.height == 0 || options.fps <= 0.0)
@@ -498,6 +606,10 @@ bool VideoWriter::Open(const VideoWriterOptions& options)
         m_Impl->lastError = NSErrorToString(error);
         return false;
     }
+#if !__has_feature(objc_arc)
+    // Open drains its pool, so a failure return releases the writer.
+    [writer autorelease];
+#endif
     if (options.movieFragmentIntervalSeconds > 0.0)
     {
         const double fragmentSeconds = std::max(0.1, options.movieFragmentIntervalSeconds);
@@ -533,17 +645,7 @@ bool VideoWriter::Open(const VideoWriterOptions& options)
         }
         outputSettings[AVVideoCompressionPropertiesKey] = compression;
     }
-    if (IsHdr(m_Impl->options))
-    {
-        // Declares the stream's container/SEI color tags (the 'colr' atom).
-        outputSettings[AVVideoColorPropertiesKey] = @{
-            AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_2020,
-            AVVideoTransferFunctionKey: (m_Impl->options.hdrMode == VideoHdrMode::HLG
-                                             ? AVVideoTransferFunction_ITU_R_2100_HLG
-                                             : AVVideoTransferFunction_SMPTE_ST_2084_PQ),
-            AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_2020
-        };
-    }
+    outputSettings[AVVideoColorPropertiesKey] = StreamColorProperties(m_Impl->options);
     if (options.requireHardwareAcceleration)
     {
         outputSettings[AVVideoEncoderSpecificationKey] = HardwareEncoderSpecification(true);
@@ -650,6 +752,11 @@ bool VideoWriter::Open(const VideoWriterOptions& options)
     m_Impl->audioInput = audioInput;
     m_Impl->audioFormatDescription = audioFormatDescription;
     m_Impl->adaptor = adaptor;
+#if !__has_feature(objc_arc)
+    // The writer and the adaptor are autoreleased and Open drains its pool: Impl keeps its own references.
+    [m_Impl->writer retain];
+    [m_Impl->adaptor retain];
+#endif
     m_Impl->readyObserver = [[GEVideoWriterReadyObserver alloc] init];
     [input addObserver:m_Impl->readyObserver forKeyPath:kGEVideoWriterReadyKeyPath options:0 context:&s_ReadyObserverContext];
     if (audioInput)
@@ -667,6 +774,7 @@ bool VideoWriter::Open(const VideoWriterOptions& options)
 
 bool VideoWriter::WriteFrame(const VideoFrameView& frame)
 {
+    const ScopedAutoreleasePool pool;
     if (!m_Impl->open || !m_Impl->writer || !m_Impl->input || !m_Impl->adaptor)
         return false;
     if (!frame.Pixels || frame.Width == 0 || frame.Height == 0)
@@ -675,9 +783,30 @@ bool VideoWriter::WriteFrame(const VideoFrameView& frame)
         return false;
     }
 
-    if (!WaitUntilReadyForMoreMediaData(m_Impl->input, [m_Impl->readyObserver changeSignal]))
+#if GE_DEBUG_INSTRUMENTATION
+    switch (TakeTestFailureAt(m_Impl->frameIndex, /*audio=*/false))
     {
-        m_Impl->lastError = "Video encoder did not become ready for input within 5 seconds";
+    case VideoWriterTestFailure::ReadyTimeout:
+        m_Impl->lastError = kVideoReadyTimeoutError;
+        return false;
+    case VideoWriterTestFailure::CancelWriter:
+        [m_Impl->writer cancelWriting];
+        break;
+    case VideoWriterTestFailure::None:
+    case VideoWriterTestFailure::AudioReadyTimeout:
+    case VideoWriterTestFailure::CancelAtClose:
+        break;
+    }
+#endif
+    switch (WaitUntilReadyForMoreMediaData(m_Impl->writer, m_Impl->input, [m_Impl->readyObserver changeSignal]))
+    {
+    case ReadyWaitResult::Ready:
+        break;
+    case ReadyWaitResult::WriterStopped:
+        m_Impl->lastError = StoppedWriterError(m_Impl->writer);
+        return false;
+    case ReadyWaitResult::TimedOut:
+        m_Impl->lastError = kVideoReadyTimeoutError;
         return false;
     }
 
@@ -815,6 +944,7 @@ bool VideoWriter::WriteFrame(const VideoFrameView& frame)
 
 bool VideoWriter::WriteAudio(const AudioFrameView& audio)
 {
+    const ScopedAutoreleasePool pool;
     if (!m_Impl->open || !m_Impl->audioInput || !m_Impl->audioFormatDescription)
         return true;
     if (!audio.Samples || audio.FrameCount == 0)
@@ -825,9 +955,22 @@ bool VideoWriter::WriteAudio(const AudioFrameView& audio)
         return false;
     }
 
-    if (!WaitUntilReadyForMoreMediaData(m_Impl->audioInput, [m_Impl->readyObserver changeSignal]))
+#if GE_DEBUG_INSTRUMENTATION
+    if (TakeTestFailureAt(m_Impl->audioFrameIndex, /*audio=*/true) == VideoWriterTestFailure::AudioReadyTimeout)
     {
-        m_Impl->lastError = "Audio encoder did not become ready for input within 5 seconds";
+        m_Impl->lastError = kAudioReadyTimeoutError;
+        return false;
+    }
+#endif
+    switch (WaitUntilReadyForMoreMediaData(m_Impl->writer, m_Impl->audioInput, [m_Impl->readyObserver changeSignal]))
+    {
+    case ReadyWaitResult::Ready:
+        break;
+    case ReadyWaitResult::WriterStopped:
+        m_Impl->lastError = StoppedWriterError(m_Impl->writer);
+        return false;
+    case ReadyWaitResult::TimedOut:
+        m_Impl->lastError = kAudioReadyTimeoutError;
         return false;
     }
 
@@ -936,6 +1079,7 @@ bool VideoWriter::ExtendToTimestamp(double timestampSeconds)
 
 bool VideoWriter::WriteEndFade(const VideoFrameView& lastFrame)
 {
+    const ScopedAutoreleasePool pool;
     // The fade blend is 8-bit sRGB; skip it for the 10-bit HDR path (the source
     // frame isn't 4-byte sRGB and blending toward 0/255 is meaningless in PQ/HLG).
     if (!m_Impl->open || !m_Impl->options.fadeOutEnabled || IsHdr(m_Impl->options))
@@ -998,41 +1142,70 @@ bool VideoWriter::WriteEndFade(const VideoFrameView& lastFrame)
 
 bool VideoWriter::Close()
 {
+    const ScopedAutoreleasePool pool;
     if (!m_Impl->open)
         return true;
 
-    if (m_Impl->frameIndex > 0 || m_Impl->audioFrameIndex > 0)
+    // A failed or canceled writer takes no session end, no finish mark and no finish call;
+    // its own text is the result.
+    if (IsWriterStopped(m_Impl->writer))
     {
-        CMTime endTime = m_Impl->frameIndex > 0 ? m_Impl->lastVideoEndTime : kCMTimeZero;
-        if (CMTIME_IS_VALID(m_Impl->requestedEndTime) && CMTimeCompare(m_Impl->requestedEndTime, endTime) > 0)
-        {
-            endTime = m_Impl->requestedEndTime;
-        }
-        if (m_Impl->frameIndex == 0 &&
-            m_Impl->audioInput && m_Impl->audioFrameIndex > 0 &&
-            m_Impl->options.audioSampleRate > 0 && m_Impl->options.audioSampleRate <= static_cast<uint32_t>(INT32_MAX))
-        {
-            const CMTime audioEndTime = CMTimeMake(m_Impl->audioFrameIndex, static_cast<int32_t>(m_Impl->options.audioSampleRate));
-            if (CMTimeCompare(audioEndTime, endTime) > 0)
-            {
-                endTime = audioEndTime;
-            }
-        }
-        [m_Impl->writer endSessionAtSourceTime:endTime];
+        m_Impl->lastError = StoppedWriterError(m_Impl->writer);
+        m_Impl->Reset();
+        return false;
     }
 
-    [m_Impl->input markAsFinished];
-    if (m_Impl->audioInput)
-        [m_Impl->audioInput markAsFinished];
-    dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    [m_Impl->writer finishWritingWithCompletionHandler:^{
-        dispatch_semaphore_signal(done);
-    }];
-    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    AVAssetWriter* const writer = m_Impl->writer;
+#if GE_DEBUG_INSTRUMENTATION
+    if (TakeCancelAtClose())
+        [writer cancelWriting];
+#endif
 
-    const bool ok = (m_Impl->writer.status == AVAssetWriterStatusCompleted);
-    if (!ok)
-        m_Impl->lastError = NSErrorToString(m_Impl->writer.error);
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    bool ok = false;
+    // A writer that stops after the status read above raises here. A writer that raises while it still
+    // writes is released unfinished, so its file stays incomplete.
+    @try
+    {
+        if (m_Impl->frameIndex > 0 || m_Impl->audioFrameIndex > 0)
+        {
+            CMTime endTime = m_Impl->frameIndex > 0 ? m_Impl->lastVideoEndTime : kCMTimeZero;
+            if (CMTIME_IS_VALID(m_Impl->requestedEndTime) && CMTimeCompare(m_Impl->requestedEndTime, endTime) > 0)
+            {
+                endTime = m_Impl->requestedEndTime;
+            }
+            if (m_Impl->frameIndex == 0 &&
+                m_Impl->audioInput && m_Impl->audioFrameIndex > 0 &&
+                m_Impl->options.audioSampleRate > 0 && m_Impl->options.audioSampleRate <= static_cast<uint32_t>(INT32_MAX))
+            {
+                const CMTime audioEndTime = CMTimeMake(m_Impl->audioFrameIndex, static_cast<int32_t>(m_Impl->options.audioSampleRate));
+                if (CMTimeCompare(audioEndTime, endTime) > 0)
+                {
+                    endTime = audioEndTime;
+                }
+            }
+            [writer endSessionAtSourceTime:endTime];
+        }
+
+        [m_Impl->input markAsFinished];
+        if (m_Impl->audioInput)
+            [m_Impl->audioInput markAsFinished];
+        [writer finishWritingWithCompletionHandler:^{
+            dispatch_semaphore_signal(done);
+        }];
+        dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+        ok = writer.status == AVAssetWriterStatusCompleted;
+        if (!ok)
+            m_Impl->lastError = StoppedWriterError(writer);
+    }
+    @catch (NSException* exception)
+    {
+        m_Impl->lastError = IsWriterStopped(writer) ? StoppedWriterError(writer) : NSExceptionToString(exception);
+    }
+#if !__has_feature(objc_arc)
+    // The completion block holds its own reference.
+    dispatch_release(done);
+#endif
     m_Impl->Reset();
     return ok;
 }

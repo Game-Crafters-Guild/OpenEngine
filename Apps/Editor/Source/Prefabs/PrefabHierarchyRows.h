@@ -37,7 +37,7 @@ enum class PrefabRowRole
 struct PrefabRowState
 {
     PrefabRowRole Role = PrefabRowRole::None;
-    /// True for an instance root whose prefab file is not in the project.
+    /// True for an instance root whose prefab file is not in the project, or did not load with the scene.
     bool SourceMissing = false;
     /// True when an ancestor carries PrefabInstance: always for a Member, and for the root of a
     /// nested instance.
@@ -54,14 +54,18 @@ ECS::EntityHandle FindOutermostInstanceRoot(ECS::World& world, ECS::EntityHandle
 /// file is not in the project.
 std::string PrefabNameOf(ECS::World& world, ECS::EntityHandle root);
 
-/// The prefab role of `entity` in `world`: InstanceRoot when it carries PrefabInstance, Member when
-/// only an ancestor does. `registry` answers whether a root's prefab file is in the project.
+/// The prefab role of `entity` in `world`: InstanceRoot when it carries PrefabInstance or SceneLostPrefab, Member when
+/// only an ancestor carries PrefabInstance. `registry` answers whether a root's prefab file is in the project.
 PrefabRowState ClassifyPrefabRow(ECS::World& world, ECS::EntityHandle entity, const AssetRegistry& registry);
 
 /// Sets the prefab classes, the override dot or the added plus, and the missing-file tooltip on a
 /// Hierarchy row as it binds (EditorComponentTraits::DecorateHierarchyRow for PrefabInstance).
 /// The rows read the instance descriptions of PrefabInstanceDescriptions.
 void DecoratePrefabRow(ECS::World& world, ECS::EntityHandle entity, HierarchyRowParts& parts);
+
+/// Makes the next row of a missing prefab read the missing prefabs' last paths again. Call it when a prefab file goes
+/// or comes back: neither changes the structure of a world.
+void ForgetMissingPrefabPaths();
 
 /// Shows `text` on `label`; an empty `text` hides the label, so it takes no space.
 void SetShownText(Label& label, const std::string& text);

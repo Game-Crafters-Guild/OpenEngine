@@ -266,8 +266,8 @@ struct CostRow
     uint32_t Bad;
 };
 
-// A GRAZING walk pose: camera 1.7-5 m above the surface looking ALONG it (not top-down), the
-// scenario the user's Facets screenshot exposed. AheadMed / FeetMed are the median facet in a disc
+// A GRAZING walk pose: camera 1.7-5 m above the surface looking ALONG it (not top-down).
+// AheadMed / FeetMed are the median facet in a disc
 // at the screen-centre ground hit and at the nearest visible ground ("at the walker's feet") — the
 // honest walking-detail metric. WholeMed is the whole-pool median for reference; the gap between
 // AheadMed and the top-down probe's near median at the same altitude is the grazing-starvation
@@ -291,8 +291,8 @@ struct GrazingRow
 // Rotation-churn signature at a fixed grazing pose: per-frame split + simplify (merge) DEMAND during
 // a steady camera yaw vs a forward-translation control. The #598 frustum demand gate coarsens
 // off-frustum geometry to base and re-refines it one level/frame, so a yaw (which sweeps bisectors
-// in/out of the ±1.1 NDC margin) churns far more than a translate — the signature of the user's
-// "massive rotational jumps". SimplifyMean is the coarsen half of the churn (facets merging to base
+// in/out of the ±1.1 NDC margin) churns far more than a translate — the signature of
+// jumps in a rotation. SimplifyMean is the coarsen half of the churn (facets merging to base
 // as they leave the frustum); a fix that keeps depth off-frustum drops both.
 struct RotationRow
 {
@@ -311,13 +311,13 @@ struct RotationRow
 
 // Probe configuration (walking-headroom slice). CapSubdiv is the numSubdiv the classifier is capped
 // at: the existing #599 probes leave it at kMaxDecodeSubdiv (the "+40" characterization); the
-// production-cap probes set it to what ResolveTerrainMaxDepth derives ("what she sees"). DemandOn +
+// production-cap probes set it to what ResolveTerrainMaxDepth derives (the editor's cap). DemandOn +
 // the four knobs mirror the editor's CBTFrameParams.DemandTuning (findings 2/3/4); every field left
 // off => byte-identical to the pre-slice metric. Defaults reproduce the #599 probe behavior exactly,
 // so a caller that passes {} measures the shipped baseline.
 struct ProbeConfig
 {
-    uint32_t CapSubdiv = kMaxDecodeSubdiv; // numSubdiv cap (production cap for "what she sees")
+    uint32_t CapSubdiv = kMaxDecodeSubdiv; // numSubdiv cap (the production-cap probes set the editor's)
     bool DemandOn = false;                 // findings 2/3/4 demand shaping
     float NearFieldTargetM = 0.25f;        // finding 2: behind-eye/straddle force-split floor (m)
     float KeepOcc = 0.90f;                 // finding 3: keep off-frustum depth below this occupancy
@@ -1331,9 +1331,9 @@ GrazingRow CBTSphereDomainTest::RunGrazingProbe(float radius, float alt, const c
     EXPECT_TRUE(instance.Initialize(*m_Device, m_KernelSet));
     EXPECT_TRUE(instance.InitializeRoots(kDomainSpherical));
 
-    // Relief amp 0 => a clean sphere (matches the user's flatten-modifier repro and removes relief
-    // displacement from the near-disc placement). Grazing look: forward along the +X tangent, pitched
-    // theta below horizontal so the ground recedes to the horizon — the walker's view, NOT top-down.
+    // Relief amp 0 => a clean sphere: no relief displacement in the near disc. Grazing look: forward
+    // along the +X tangent, pitched theta below horizontal so the ground recedes to the horizon — the
+    // walker's view, NOT top-down.
     const float startAlt = std::max(alt * 6.0f, 60.0f);
     const float farPlane = 3.0f * radius + 2.0f * startAlt;
     const float fovY = 1.2f;
@@ -1477,8 +1477,8 @@ RotationRow CBTSphereDomainTest::RunRotationChurn(float radius, float alt, const
     }
     const int yawDropAfter = instance.ReadWorkQueueCounter(kWQOverflowCounter);
 
-    // Re-settle at the final yaw orientation, then a forward-translation control (the user's
-    // "forward/back is mostly OK"): translate the camera along its tangent, same frame count.
+    // Re-settle at the final yaw orientation, then a forward-translation control: translate the
+    // camera along its tangent, same frame count.
     const float finalYaw = kYawStep * static_cast<float>(kYawFrames);
     for (uint32_t f = 0; f < 40u; ++f)
         RunFrame(instance, classify, p, kApproach + 200u + f);
@@ -1650,15 +1650,15 @@ TEST_F(CBTSphereDomainTest, PoolCostProbeAtSurfacePoseR50k)
 }
 
 // ---------------------------------------------------------------------------
-// Grazing-walk characterization (round-7 finding 2) — the WALKING-eye detail metric measured in a
-// GRAZING view (camera 1.7-5 m looking ALONG the surface), the user's real workflow, vs the top-down
-// probes that hide grazing effects. HONEST NEGATIVE captured here: on a bare SPHERE the near ground
+// Grazing-walk characterization — the WALKING-eye detail metric measured in a GRAZING view (camera
+// 1.7-5 m looking ALONG the surface), the view of a walking camera, vs the top-down probes that hide
+// grazing effects. HONEST NEGATIVE captured here: on a bare SPHERE the near ground
 // under a grazing walker sits at ~80 deg incidence (not the ~90 deg of a FLAT surface), so the
-// projected-AREA metric still refines it fine (feetMed ~0.17-0.31 m <= 0.5 m). The inverted-LOD
-// starvation the user reported ("tessellates more when away than close") needs the near-90-deg
-// incidence of a flatten-modifier disc — it is flat-geometry-specific and reproduced in the editor,
-// not on the procedural sphere. These tests therefore GUARD that the sphere near field stays <= 0.5 m
-// (no regression) and print the near/mid facet profile the report reads.
+// projected-AREA metric still refines it fine (feetMed ~0.17-0.31 m <= 0.5 m). Inverted-LOD
+// starvation (more facets far away than near) needs the near-90-deg
+// incidence of a flatten-modifier disc — it is specific to flat geometry and does not occur
+// on the procedural sphere. These tests therefore GUARD that the sphere near field stays <= 0.5 m
+// (no regression) and print the near/mid facet profile.
 // ---------------------------------------------------------------------------
 
 TEST_F(CBTSphereDomainTest, GrazingWalkR2000)
@@ -1691,13 +1691,12 @@ TEST_F(CBTSphereDomainTest, GrazingWalkR50k)
         << "R=50000 at-feet facet exceeds the 0.5 m product bar in a grazing walk (near-field starvation)";
 }
 
-// Rotation-churn CHARACTERIZATION (round-7 finding 1) — the user's R=20000 rotation-jitter repro. A
-// steady yaw sweeps bisectors through the #598 frustum demand gate's NDC margin; the gate coarsens
+// Rotation-churn CHARACTERIZATION — a planet of R=20000. A
+// steady yaw sweeps bisectors through the frustum demand gate's NDC margin; the gate coarsens
 // off-frustum geometry to base and re-refines it one level/frame, so a yaw shows a large per-frame
-// SIMPLIFY (merge-to-base) demand that a forward translate does not — the mechanism behind the
-// "massive rotational jumps". This probe prints that signature (the report reads it); it asserts only
-// conformity + that the sweep did measurable work, since the demand-gate fix is a separate verified
-// slice (it trades the churn for pool-headroom retention and must not regress the #598 anchor).
+// SIMPLIFY (merge-to-base) demand that a forward translate does not — the mechanism behind jumps
+// during a yaw. This probe prints that signature; it asserts only
+// conformity + that the sweep did measurable work.
 TEST_F(CBTSphereDomainTest, RotationChurnR20k)
 {
     const RotationRow row = RunRotationChurn(20000.0f, 5.0f, "rotchurn-R20k");
@@ -1950,11 +1949,11 @@ TEST_F(CBTSphereDomainTest, ViewPriorityUnsaturatedIsUnchanged)
 }
 
 // ===========================================================================
-// Walking-headroom slice (round-7 follow-up) — production-cap "what she sees" tables + the four-
-// finding gates. The #599 probes above run at the +40 decode cap (kMaxDecodeSubdiv); these run at the
-// PRODUCTION cap ResolveTerrainMaxDepth derives (the shipped editor default) so the numbers are what
-// the user actually sees, and — for the gate tests — with the DemandTuning demand shaping the editor
-// now ships (CBTRenderFeature.cpp). Findings 3 and 4 must hold under ONE demand config (the editor
+// Walking headroom — production-cap facet tables + the demand
+// gates. The probes above run at the +40 decode cap (kMaxDecodeSubdiv); these run at the
+// PRODUCTION cap ResolveTerrainMaxDepth derives (the shipped editor default) so the numbers are those
+// of the shipped editor, and — for the gate tests — with the DemandTuning demand shaping the editor
+// ships (CBTRenderFeature.cpp). Findings 3 and 4 must hold under ONE demand config (the editor
 // default), so every gate test builds from EditorDefaultDemand — proving "both gates simultaneously".
 // ===========================================================================
 
@@ -2343,7 +2342,7 @@ TEST_F(CBTSphereDomainTest, WalkingHeadroomGrazingR2000)
 }
 
 // FINDING 3 (rotation churn CHARACTERIZATION, A/B) — the off-frustum keep-band relocates the frustum-
-// edge coarsen/re-refine (the user's "massive jumps") to ~1.4 NDC, OFF-SCREEN, by keeping a fixed
+// edge coarsen/re-refine (the visible jumps) to ~1.4 NDC, OFF-SCREEN, by keeping a fixed
 // annulus of just-off-frustum geometry at depth. HONEST NEGATIVE captured here: the whole-pool
 // per-frame SIMPLIFY count RISES with the fix on (the kept annulus steadily coarsens at its off-screen
 // outer edge — MORE total merge work), even though the on-screen pop is gone. The total-count metric
@@ -2365,14 +2364,14 @@ TEST_F(CBTSphereDomainTest, RotationChurnGated)
     ProbeConfig off20k; off20k.CapSubdiv = cap20k; off20k.DemandOn = false;
     const RotationRow r20Off = RunRotationChurn(20000.0f, 5.0f, "rotchurn-OFF-R20k", off20k);
     const RotationRow r20On = RunRotationChurn(20000.0f, 5.0f, "rotchurn-ON-R20k", EditorDefaultDemand(cap20k));
-    std::printf("[rotchurn-gate] R=20000 walking(user repro) OFF occ=%.1f%% yawSimplify(mean/max)=%.0f/%.0f | "
+    std::printf("[rotchurn-gate] R=20000 walking OFF occ=%.1f%% yawSimplify(mean/max)=%.0f/%.0f | "
                 "ON occ=%.1f%% yawSimplify(mean/max)=%.0f/%.0f meanDelta=%.0f\n", r20Off.Occ,
                 r20Off.YawSimplifyMean, r20Off.YawSimplifyMax, r20On.Occ, r20On.YawSimplifyMean,
                 r20On.YawSimplifyMax, r20On.YawSimplifyMean - r20Off.YawSimplifyMean);
 
     EXPECT_EQ(r2On.Bad, 0u) << "demand-on rotation broke conformity (R=2000)";
     EXPECT_EQ(r20On.Bad, 0u) << "demand-on rotation broke conformity (R=20000)";
-    // Burst guard at the user's repro: the keep-band must not spike the per-frame merge MAX (the burst
+    // Burst guard at the large planet: the keep-band must not spike the per-frame merge MAX (the burst
     // that reads as a jump) beyond the pre-slice all-at-once coarsen. (The mean rises by design — the
     // churn is relocated off-screen, not created; the visible-pop verdict is the editor micro-rotation.)
     EXPECT_LE(r20On.YawSimplifyMax, r20Off.YawSimplifyMax * 1.1)

@@ -8,6 +8,7 @@
 #include "Logger/Logger.h"
 #include "UI/Parsers/XMLParser.h"
 #include "UI/UIElement.h"
+#include "Types/PathUtils.h"
 
 #include <filesystem>
 #include <memory>
@@ -64,7 +65,7 @@ std::string ControlLayoutLoader::ReadText(const char* layoutAssetPath)
     if (!ReadFileTextShared(path, text))
         Logger::Log::Error("{} did not read, so the control it lays out is empty. Check that it is staged under "
                            "the editor asset mount.",
-                           path.generic_string());
+                           PathToUtf8(path));
     return text;
 }
 
@@ -87,7 +88,7 @@ void ControlLayoutLoader::ListenToLayoutEdits()
             if (event.Type != AssetType::UILayout || !ChangesTheFile(event.EventType))
                 return;
             std::lock_guard<std::mutex> lock(changed->Mutex);
-            changed->Paths.emplace_back(event.AssetPath);
+            changed->Paths.push_back(event.AssetPath);
         });
 }
 

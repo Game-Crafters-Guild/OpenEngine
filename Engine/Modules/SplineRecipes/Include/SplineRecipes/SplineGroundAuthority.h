@@ -1,24 +1,27 @@
 #pragma once
 
 #include "Components/Spline/SplineExtrude.h"
+#include "ECS/ECS.h"
 #include "ECS/Entity.h"
 #include "Types/FlatMap.h"
 #include "Types/FlatSet.h"
 #include "Types/Types.h"
 
+#include <cstddef>
+#include <optional>
+#include <string>
 #include <vector>
 
 namespace GameEngine::ECS { class World; }
 namespace GameEngine::Components
 {
-struct SplinePaving;
-struct SplineNetworkMember;
 enum class TerrainVolumeShape : uint8;
 }
 
 namespace GameEngine::SplineRecipes
 {
 class RecipeEditJournal;
+class RecipeSignals;
 
 // Keeps the terrain effects under a generated run or a paved area in step with
 // the recipe's ground authority (Components::SplineGroundAuthority).
@@ -45,11 +48,11 @@ class RecipeEditJournal;
 // Removal is scoped by the same ledger: an authority that stops grading removes
 // exactly the recipe-created pieces, reports what it removed, and commits the
 // removal to the undo journal, so Ctrl+Z restores the pieces and their marker.
-// DELETING a recipe-created Flatten or Ground Claim by hand still does not
-// stick — the recipe still says the run grades, so it provisions the missing
-// piece again. Setting GroundAuthority to None is the removal that holds. Said
-// on the recipe field's own tooltip as well, which is where an author is
-// standing when they try it.
+// DELETING a recipe-created Flatten or Ground Claim by hand does not stick —
+// the recipe still says the run grades, so the next update adds the missing piece
+// again, with its default fields. The effect's own Enabled switch takes one piece out
+// of the terrain, and the scene saves it. GroundAuthority None removes every piece.
+// The editor grays out the delete and says so (RemovalAdvice).
 //
 // Ticked once per frame by RecipeControllers after the controllers that
 // generate geometry, and deliberately NOT part of SplineExtrudeController: that
@@ -59,7 +62,7 @@ class SplineGroundAuthorityController
 public:
     // Provisions, updates or removes the terrain effects for every
     // (SplineComponent, SplineExtrude) entity and every SplinePaving on an Area
-    // network member whose resolved authority changed.
+    // network member whose resolved authority changed, or whose Flatten or Ground Claim is gone.
     // Idempotent: an unchanged scene writes no component and stamps no column,
     // which matters because a write here would wake the terrain modifier system's
     // change gate and re-bake the region every frame.
@@ -69,8 +72,18 @@ public:
     // still removes only the pieces that the recipe made.
     void Update(ECS::World& world, RecipeEditJournal* journal);
 
+    // In the turn of a recipe that the last sweep recorded, compares its authority with the record and looks for its
+    // Flatten and Ground Claim. A difference is a missed signal, and the next update sweeps. The authority takes
+    // RecipeCount() turns of the audit round.
+    void Audit(const ECS::World& world, RecipeSignals& signals);
+    size_t RecipeCount() const { return m_Provisioned.Size(); }
+
+    // Why the author cannot remove the component `piece` from `entity`, and what to do instead while it is on. An update
+    // adds a Flatten or a Ground Claim that the recipe made and still wants again. Empty when a delete of `piece` holds.
+    static std::string RemovalAdvice(const ECS::World& world, ECS::EntityHandle entity, ECS::ComponentTypeId piece);
+
     // Forgets every per-entity record. The records are scoped to the open scene:
-    // a swap clears the world and restarts entity versions, so a surviving record
+    // a swap clears the world and can restart entity versions, so a surviving record
     // matches whichever incoming entity recycles its handle, and that entity is
     // then rewritten instead of adopted. Run it at the swap.
     void Shutdown();
@@ -96,18 +109,28 @@ private:
         Components::TerrainVolumeShape Shape;
         // An extrude on Auto that is a fixed-width Bevel: it grades like a path.
         bool FixedWidthBevelOnAuto = false;
+        // The authority stands, and only the pieces that the author deleted come back.
+        bool RestoresLostPieces = false;
     };
 
-    // Records the authority of one recipe, and adds `recipe` to `pending` when the authority changed.
-    void SweepRecipe(ECS::World& world, const Pending& recipe, std::vector<Pending>& pending);
-    // Sweeps an extrude's run, and a paving on an Area network member.
-    void SweepExtrude(ECS::World& world, ECS::EntityHandle entity, const Components::SplineExtrude& recipe,
-                      std::vector<Pending>& pending);
-    void SweepPaving(ECS::World& world, ECS::EntityHandle entity, const Components::SplinePaving& paving,
-                     const Components::SplineNetworkMember& member, std::vector<Pending>& pending);
+    // What the recipe on `entity` asks of its ground: an extrude's run, or a paving on an Area network member. Empty
+    // when neither is there, and when the ground stays as it is.
+    static std::optional<Pending> AskOf(const ECS::World& world, ECS::EntityHandle entity);
+    // Records the authority of the recipe on `entity`, and adds the recipe to `pending` when the authority changed or a
+    // piece is lost.
+    void SweepRecipe(ECS::World& world, ECS::EntityHandle entity, std::vector<Pending>& pending);
+
+    // Whether something that a sweep reads was written since the last call: a recipe, its network member, a component
+    // that came to its entity or left it, or a recipe that came or left.
+    bool RecipesChanged(ECS::World& world);
 
     FlatMap<ECS::EntityHandle, Provisioned> m_Provisioned;
     uint64 m_SweepGeneration = 0;
+    ECS::ChangeGate m_Gate;
+    uint64 m_WorldResetGeneration = 0;
+    size_t m_Runs = 0;
+    size_t m_Areas = 0;
+    bool m_Swept = false;
 
     // Entities already told that a fixed-width Bevel grades like a path. The
     // recipe cannot tell a footpath from a fixed-width stream, so this is a

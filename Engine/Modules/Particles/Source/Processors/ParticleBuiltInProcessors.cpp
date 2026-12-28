@@ -13,6 +13,7 @@ std::vector<ParticleProcessorDescriptor> MakeBuiltInParticleProcessors()
         MakeVelocityConeProcessorDescriptor(),
         MakePropertyProcessorDescriptor(),
         MakeAccelerationProcessorDescriptor(),
+        MakeAttractProcessorDescriptor(),
         MakeDragProcessorDescriptor(),
         MakeLimitSpeedProcessorDescriptor(),
         MakeNoiseProcessorDescriptor(),

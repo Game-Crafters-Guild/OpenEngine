@@ -34,6 +34,8 @@ struct MaterialEmission
 struct MaterialDescription
 {
     std::string_view Name;
+    /// An engine surface shader, or the path of a shader graph file relative to the material's folder.
+    std::string_view SurfaceShader = "Surfaces/standard_pbr.glsl";
     MaterialAlphaMode AlphaMode = MaterialAlphaMode::Opaque;
     bool DoubleSided = false;
     /// The grey of the base color, linear, 0 to 1.

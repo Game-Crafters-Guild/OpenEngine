@@ -224,6 +224,12 @@ void DopeSheetView::SetClip(const AnimationClip* clip)
     }
 }
 
+void DopeSheetView::ContinueWithCopy(const AnimationClip* copy)
+{
+    m_Clip = copy;
+    MarkDirty(VisualDirty);
+}
+
 void DopeSheetView::SetActiveChannel(int channel)
 {
     if (m_ActiveChannel != channel)
@@ -336,6 +342,37 @@ static void HitTestKeyframes(const AnimationClip* clip,
     }
 }
 
+void DopeSheetView::TakeSelectionAsDragKeys()
+{
+    m_DragKeys.clear();
+    m_LockedDragKeys.clear();
+    m_DragKeys.reserve(m_SelectedKeys.size());
+    for (const SelectedKey& selectedKey : m_SelectedKeys)
+        if (IsLocked(selectedKey.Channel))
+            m_LockedDragKeys.push_back(selectedKey);
+        else if (const auto key = Editor::FindKeyToDrag(*m_Clip, selectedKey.Channel, selectedKey.KeyTime, m_DragKeys))
+            m_DragKeys.push_back(*key);
+    m_DragStartDuration = m_Clip->GetDuration();
+}
+
+float DopeSheetView::GetLatestDragTime() const
+{
+    return std::max(m_DragStartDuration, m_Clip->GetDuration()) * 1.1f;
+}
+
+void DopeSheetView::MoveDragKeys(const std::function<float(float startTime)>& target)
+{
+    std::vector<Editor::DraggedKey> moved = m_DragKeys;
+    for (Editor::DraggedKey& key : moved)
+        key.Time = target(key.Time);
+    if (moved.empty() || !m_OnKeysDragged(moved))
+        return;
+    m_SelectedKeys.clear();
+    for (const Editor::DraggedKey& key : moved)
+        m_SelectedKeys.push_back({key.Channel, key.Time});
+    m_SelectedKeys.insert(m_SelectedKeys.end(), m_LockedDragKeys.begin(), m_LockedDragKeys.end());
+}
+
 void DopeSheetView::OnEvent(UIEvent& e)
 {
     const float W = GetLayoutWidth();
@@ -376,8 +413,7 @@ void DopeSheetView::OnEvent(UIEvent& e)
         m_DragKeys.clear();
         if (hadDraggingKey)
         {
-            // After dragging, the key array may have been re-sorted by
-            // SetKeyframeTime, so m_SelectedKeyIndex is potentially stale.
+            // The drag can give a key another place in its channel, so m_SelectedKeyIndex is potentially stale.
             // Find the keyframe at the final drag time to keep the selection valid.
             if (m_Clip && m_DragChannel >= 0)
             {
@@ -385,11 +421,12 @@ void DopeSheetView::OnEvent(UIEvent& e)
                 if (static_cast<size_t>(m_DragChannel) < channels.size())
                 {
                     const auto& keys = channels[static_cast<size_t>(m_DragChannel)].keys;
+                    const float keyTime = IsLocked(m_DragChannel) ? m_SelectedKeyTime : m_DragCurrentTime;
                     int bestIdx = -1;
                     float bestDist = std::numeric_limits<float>::max();
                     for (size_t ki = 0; ki < keys.size(); ++ki)
                     {
-                        float dist = std::fabs(keys[ki].time - m_DragCurrentTime);
+                        float dist = std::fabs(keys[ki].time - keyTime);
                         if (dist < bestDist)
                         {
                             bestDist = dist;
@@ -472,74 +509,32 @@ void DopeSheetView::OnEvent(UIEvent& e)
             }
         }
 
-        if (m_DraggingKey && m_Clip && m_OnKeyframeTimeChanged && W > 0.0f)
+        if (m_DraggingKey && m_Clip && m_OnKeysDragged && W > 0.0f)
         {
             float newTime = timeAtMouse - m_DragOffsetTime;
-            newTime = std::max(0.0f, std::min(newTime, m_Clip->GetDuration() * 1.1f));
-            const float deltaTime = newTime - m_DragCurrentTime;
-            if (std::abs(deltaTime) > 0.0f)
+            newTime = std::clamp(newTime, 0.0f, GetLatestDragTime());
+            if (newTime != m_DragCurrentTime && !m_DragKeys.empty())
             {
-                std::vector<size_t> order(m_DragKeys.size());
-                for (size_t index = 0; index < order.size(); ++index)
-                    order[index] = index;
-                std::sort(order.begin(), order.end(),
-                          [this, deltaTime](size_t left, size_t right)
-                          {
-                              return deltaTime >= 0.0f
-                                  ? m_DragKeys[left].CurrentTime > m_DragKeys[right].CurrentTime
-                                  : m_DragKeys[left].CurrentTime < m_DragKeys[right].CurrentTime;
-                          });
-                for (size_t orderIndex : order)
-                {
-                    DragKey& dragKey = m_DragKeys[orderIndex];
-                    const float targetTime = std::max(0.0f, std::min(dragKey.CurrentTime + deltaTime, m_Clip->GetDuration() * 1.1f));
-                    if (!m_OnKeyframeTimeChanged(dragKey.Channel, dragKey.CurrentTime, targetTime))
-                        continue;
-                    dragKey.CurrentTime = targetTime;
-                }
-
-                m_SelectedKeys.clear();
-                m_SelectedKeys.reserve(m_DragKeys.size());
-                for (const DragKey& dragKey : m_DragKeys)
-                    m_SelectedKeys.push_back({dragKey.Channel, dragKey.CurrentTime});
                 m_DragCurrentTime = newTime;
-                m_SelectedKeyTime = newTime;
+                MoveDragKeys([this, maxTime = GetLatestDragTime()](float startTime)
+                             { return std::clamp(startTime + (m_DragCurrentTime - m_DragStartTime), 0.0f, maxTime); });
+                if (!IsLocked(m_DragChannel))
+                    m_SelectedKeyTime = newTime;
             }
             MarkDirty(VisualDirty);
             e.Stop();
         }
-        else if (m_ScalingSelection && m_Clip && m_OnKeyframeTimeChanged && m_ScaleInitialDuration > 0.0f)
+        else if (m_ScalingSelection && m_Clip && m_OnKeysDragged && m_ScaleInitialDuration > 0.0f)
         {
-            const float maxTime = m_Clip->GetDuration() * 1.1f;
+            const float maxTime = GetLatestDragTime();
             const float rawScale = (timeAtMouse - m_ScaleAnchorTime) / m_ScaleInitialDuration;
             const float scale = std::clamp(rawScale, 0.05f, 20.0f);
-            std::vector<size_t> order(m_DragKeys.size());
-            for (size_t index = 0; index < order.size(); ++index)
-                order[index] = index;
-            std::sort(order.begin(), order.end(),
-                      [this, scale](size_t left, size_t right)
-                      {
-                          return scale >= 1.0f
-                              ? m_DragKeys[left].InitialTime > m_DragKeys[right].InitialTime
-                              : m_DragKeys[left].InitialTime < m_DragKeys[right].InitialTime;
-                      });
-            for (size_t orderIndex : order)
+            MoveDragKeys([this, scale, maxTime](float startTime)
+                         { return std::clamp(m_ScaleAnchorTime + (startTime - m_ScaleAnchorTime) * scale, 0.0f, maxTime); });
+            if (!m_SelectedKeys.empty())
             {
-                DragKey& dragKey = m_DragKeys[orderIndex];
-                const float targetTime =
-                    std::clamp(m_ScaleAnchorTime + (dragKey.InitialTime - m_ScaleAnchorTime) * scale, 0.0f, maxTime);
-                if (!m_OnKeyframeTimeChanged(dragKey.Channel, dragKey.CurrentTime, targetTime))
-                    continue;
-                dragKey.CurrentTime = targetTime;
-            }
-            m_SelectedKeys.clear();
-            m_SelectedKeys.reserve(m_DragKeys.size());
-            for (const DragKey& dragKey : m_DragKeys)
-                m_SelectedKeys.push_back({dragKey.Channel, dragKey.CurrentTime});
-            if (!m_DragKeys.empty())
-            {
-                m_SelectedChannel = m_DragKeys.front().Channel;
-                m_SelectedKeyTime = m_DragKeys.front().CurrentTime;
+                m_SelectedChannel = m_SelectedKeys.front().Channel;
+                m_SelectedKeyTime = m_SelectedKeys.front().KeyTime;
                 m_SelectedKeyIndex = -1;
             }
             MarkDirty(VisualDirty);
@@ -597,16 +592,13 @@ void DopeSheetView::OnEvent(UIEvent& e)
     if (selectionBounds.Valid &&
         localX >= selectionBounds.HandleLeft && localX <= selectionBounds.HandleRight &&
         localY >= selectionBounds.HandleTop && localY <= selectionBounds.HandleBottom &&
-        m_OnKeyframeTimeChanged && m_SelectedKeys.size() >= 2u)
+        m_OnKeysDragged && m_SelectedKeys.size() >= 2u)
     {
         m_ScalingSelection = true;
         m_ScaleAnchorTime = selectionBounds.MinTime;
         m_ScaleInitialDuration = std::max(0.001f, selectionBounds.MaxTime - selectionBounds.MinTime);
-        m_DragKeys.clear();
-        m_DragKeys.reserve(m_SelectedKeys.size());
-        for (const SelectedKey& selectedKey : m_SelectedKeys)
-            m_DragKeys.push_back({selectedKey.Channel, selectedKey.KeyTime, selectedKey.KeyTime});
-        if (m_OnEditStarted)
+        TakeSelectionAsDragKeys();
+        if (!m_DragKeys.empty() && m_OnEditStarted)
             m_OnEditStarted();
         e.Capture(this);
         e.Stop();
@@ -618,7 +610,7 @@ void DopeSheetView::OnEvent(UIEvent& e)
         localX >= selectionBounds.HandleLeft && localX <= selectionBounds.HandleRight &&
         localY >= selectionBounds.HandleTop && localY <= selectionBounds.HandleBottom;
 
-    if (hitChannel >= 0 && hitKeyIndex >= 0 && m_OnKeyframeTimeChanged)
+    if (hitChannel >= 0 && hitKeyIndex >= 0 && m_OnKeysDragged)
     {
         const bool wasSelected = ContainsSelection(m_SelectedKeys, hitChannel, hitKeyTime);
         if (!shiftHeld)
@@ -634,17 +626,14 @@ void DopeSheetView::OnEvent(UIEvent& e)
         m_SelectedKeyTime = hitKeyTime;
         m_DraggingKey = true;
         m_DragChannel = hitChannel;
-        m_DragCurrentTime = hitKeyTime;
+        m_DragStartTime = m_DragCurrentTime = hitKeyTime;
         m_DragOffsetTime = timeAtMouse - hitKeyTime;
-        m_DragKeys.clear();
-        m_DragKeys.reserve(m_SelectedKeys.size());
-        for (const SelectedKey& selectedKey : m_SelectedKeys)
-            m_DragKeys.push_back({selectedKey.Channel, selectedKey.KeyTime, selectedKey.KeyTime});
-        if (m_OnEditStarted)
+        TakeSelectionAsDragKeys();
+        if (!m_DragKeys.empty() && m_OnEditStarted)
             m_OnEditStarted();
         e.Capture(this);
     }
-    else if (selectionBounds.Valid && m_Clip && m_OnKeyframeTimeChanged && !m_SelectedKeys.empty() &&
+    else if (selectionBounds.Valid && m_Clip && m_OnKeysDragged && !m_SelectedKeys.empty() &&
              hitChannel < 0 && !inScaleHandleZone &&
              localX >= selectionBounds.Left && localX <= selectionBounds.Right &&
              localY >= selectionBounds.Top && localY <= selectionBounds.Bottom)
@@ -652,13 +641,10 @@ void DopeSheetView::OnEvent(UIEvent& e)
         // Drag from inside the selection box (not on a key block): move the whole selection.
         m_DraggingKey = true;
         m_DragChannel = m_SelectedKeys.front().Channel;
-        m_DragCurrentTime = selectionBounds.MinTime;
+        m_DragStartTime = m_DragCurrentTime = selectionBounds.MinTime;
         m_DragOffsetTime = timeAtMouse - selectionBounds.MinTime;
-        m_DragKeys.clear();
-        m_DragKeys.reserve(m_SelectedKeys.size());
-        for (const SelectedKey& selectedKey : m_SelectedKeys)
-            m_DragKeys.push_back({selectedKey.Channel, selectedKey.KeyTime, selectedKey.KeyTime});
-        if (m_OnEditStarted)
+        TakeSelectionAsDragKeys();
+        if (!m_DragKeys.empty() && m_OnEditStarted)
             m_OnEditStarted();
         e.Capture(this);
     }

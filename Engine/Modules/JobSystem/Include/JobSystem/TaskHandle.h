@@ -175,11 +175,12 @@ public:
     /**
      * @brief Wait for task completion
      * @note This method blocks the calling thread until task completion.
-     *       Debug builds assert when the calling thread is a worker of the
-     *       handle's pool, whether or not the task has finished: a parked
-     *       worker can hold the slot its producer is queued for. A job body
-     *       registers OnComplete or submits its continuation with
-     *       Submit(fn, deps) instead.
+     *       Debug builds assert when the calling thread is a compute worker
+     *       of the handle's pool, or is running a job of the handle's own
+     *       JobChannel, whether or not the task has finished: a parked thread
+     *       can hold the slot its producer is queued behind. Register
+     *       OnComplete or submit the continuation with Submit(fn, deps)
+     *       instead.
      */
     void Wait();
 
@@ -381,6 +382,11 @@ private:
         // graph task as a live non-graph lambda and resurrect a mirror node
         // that nothing ever completes (stranding the dependent forever).
         std::atomic<bool> GraphManaged{false};
+
+        // Non-zero when submitted through a JobChannel: that channel's
+        // monotonic id (0 for compute tasks). Written before publication and
+        // cleared on Recycle; read by TaskHandle::Wait's same-channel assert.
+        std::uint64_t ChannelId{0};
 
         TaskData() = default;
         ~TaskData() = default;

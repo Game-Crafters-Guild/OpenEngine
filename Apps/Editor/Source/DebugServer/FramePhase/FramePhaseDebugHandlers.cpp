@@ -55,7 +55,7 @@ json HandleFramePhases(const EditorDebugServer::RequestContext& ctx, const Edito
     history.CopyNewest(frames, static_cast<std::size_t>(
                                    std::min<std::int64_t>(window, Editor::FramePhaseHistory::kCapacity)));
 
-    std::vector<ECS::SystemWaveTrace::Frame> ecsFrames;
+    ECS::SystemWaveTrace::FrameSet ecsFrames;
     std::vector<std::string> systemNames;
     auto* loop = EngineCore::GetInstance().GetRenderingLoop();
     if (auto* systems = loop ? loop->GetSystemManager() : nullptr)
@@ -73,7 +73,7 @@ json HandleFramePhases(const EditorDebugServer::RequestContext& ctx, const Edito
             }
         }
     }
-    context.EcsFrames = ecsFrames;
+    context.EcsFrames = ecsFrames.Frames;
     context.SystemNames = systemNames;
     return Editor::BuildFramePhaseReport(frames, context);
 }

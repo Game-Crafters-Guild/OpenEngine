@@ -21,12 +21,14 @@
 #include "ECS/Entity.h"
 #include "ECS/World.h"
 #include "Editor/Entities/EditorComponentTraits.h"
+#include "Editor/Hierarchy/HierarchyOrdering.h"
 #include "PhysicsECS/Components/PhysicsCollider.h"
 #include "Terrain/TerrainInspector.h"
 #include "TerrainECS/Systems/TerrainWorldHooks.h"
 #include "TerrainECS/TerrainModifierComponents.h"
 #include "TerrainECS/TerrainService.h"
 #include "UndoRedo/UndoRedoService.h"
+#include "UndoStepAt.h"
 
 #include <cstring>
 #include <string>
@@ -47,6 +49,7 @@ TEST(EditorTerrainProvisioning, TheDefaultSurfaceRulesVolumeLandsBelowEverything
     const auto preset = CBTTerrainECS::MakeTerrainPreset(CBTTerrainECS::TerrainPreset::LargePlanar);
     EXPECT_EQ(Editor::ProvisionTerrainEntity(world, terrain, preset, Components::TerrainPlanetRelief{}), "");
     EXPECT_NE(world.GetComponent<Components::TerrainGrass>(terrain), nullptr);
+    Editor::GivePlacesToNewRows(world); // the editor does it once per frame
 
     int volumes = 0;
     world.Query<ECS::Read<Components::TerrainSurfaceRulesEffect>>().Each(
@@ -123,7 +126,7 @@ TEST_F(EditorTerrainCreation, ATerrainSwitchesTheTemplateGroundOffInOneUndoStepT
     EXPECT_EQ(volumes, 1);
 
     EXPECT_EQ(Undo.GetUndoCount(), 1u);
-    EXPECT_STREQ(Undo.GetUndoNameAt(Undo.GetUndoCount() - 1), "Create Terrain");
+    EXPECT_STREQ(NewestUndoStep(Undo).GetName(), "Create Terrain");
     EXPECT_FALSE(IsOn(ground));
     EXPECT_TRUE(World.IsValid(ground)) << "the placeholder stays in the scene";
     EXPECT_EQ(Editor::TestStubs::LastSceneViewNotice(), "Floor is switched off so it does not cover the terrain.");
@@ -169,7 +172,7 @@ TEST_F(EditorTerrainCreation, TheNoticeTurnsTheGroundBackOnInItsOwnUndoStep)
     EXPECT_TRUE(IsOn(ground));
     EXPECT_TRUE(World.IsValid(terrain));
     EXPECT_EQ(Undo.GetUndoCount(), 2u);
-    EXPECT_STREQ(Undo.GetUndoNameAt(Undo.GetUndoCount() - 1), "Switch Floor on");
+    EXPECT_STREQ(NewestUndoStep(Undo).GetName(), "Switch Floor on");
 
     Undo.Undo();
     EXPECT_FALSE(IsOn(ground));

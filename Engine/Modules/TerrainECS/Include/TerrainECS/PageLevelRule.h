@@ -28,8 +28,8 @@ namespace GameEngine::TerrainECS
 /// size, not a level number; FirstPinnedPageLevel).
 inline constexpr float32 kPinnedPageTexelMeters = 16.0f;
 
-/// A pyramid of at most 1 / this of its height cache's slots is pinned whole (the owner's card 93,
-/// option B: a small terrain keeps everything it has resident and never streams). The cap is a
+/// A pyramid of at most 1 / this of its height cache's slots is pinned whole (a small
+/// terrain keeps everything it has resident and never streams). The cap is a
 /// fraction of the profile's per-field slot budget (design D5), so it follows the profile: what one
 /// small terrain may pin is bounded the same way whether the field's cache is the terrain's own or,
 /// as D5's per-profile budgets allow, shared by several terrains; a quarter keeps three quarters of
@@ -104,6 +104,9 @@ struct PageRequestCamera
     float32 HorizontalHalfFov = 0.0f;  ///< radians, half the horizontal field of view
     bool HasDirection = false;         ///< false: the view looks every way (a bake, a probe)
 };
+
+/// True when `a` and `b` ask a requester for the same pages: every member equal.
+bool SamePageCamera(const PageRequestCamera& a, const PageRequestCamera& b);
 
 /// Where on a terrain a requester refines: the whole disc around each camera (the geometry, which
 /// casts shadows and collides behind the camera), or the view wedge (the shading fields).

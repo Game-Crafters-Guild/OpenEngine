@@ -5,7 +5,10 @@
 
 #include "Core/Application.h"
 #include "Core/Engine.h"
+#include "JobSystem/WorkStealingThreadPool.h"
 #include "Memory/FrameMemory.h"
+#include "Platform/Capabilities.h"
+#include "Platform/Environment.h"
 #include "Scripting/ScriptsConfig.h"
 
 #include "EngineLogCapture.h"
@@ -99,17 +102,18 @@ struct LimiterRunSetup
     double FixedFps = 0.0; // 0: no fixed frame rate
 };
 
-// Ticks `frames` frames of a non-editor application, as the Player runs, and
-// counts the frames the frame-rate limiter held with a CPU wait. The frames do
-// no work, so a limiter at any ordinary rate holds them. Before the first frame,
-// the application gets each of `frameRateCaps` in order through SetFrameRateCap.
-// `deltaTimes`, when given, receives each frame's delta.
-int CountFramesHeldByTheLimiter(const char* name, int frames, std::initializer_list<double> frameRateCaps,
-                                const LimiterRunSetup& setup = {}, std::vector<double>* deltaTimes = nullptr)
+// The started engine has the workers of `use`. GE_JOB_THREADS replaces the count, so nothing is checked with it.
+void ExpectWorkersOf(GameEngine::Platform::WorkerPoolUse use)
 {
-    const fs::path tempRoot = fs::temp_directory_path() / "ge_application_frame_cap_test";
-    fs::create_directories(tempRoot / "Assets");
+    if (!std::getenv("GE_JOB_THREADS"))
+        EXPECT_EQ(GameEngine::EngineCore::GetInstance().GetJobSystem().GetWorkerCount(),
+                  GameEngine::Platform::RecommendedWorkerCount(use));
+}
 
+// The config of an application in `root`. The engine starts without the .NET runtime.
+GameEngine::ApplicationConfig ScriptlessConfig(const char* name, const fs::path& root)
+{
+    fs::create_directories(root / "Assets");
     GameEngine::ScriptsConfig scriptsConfig{};
     scriptsConfig.disableClr = true;
     scriptsConfig.enableHotReload = false;
@@ -119,8 +123,21 @@ int CountFramesHeldByTheLimiter(const char* name, int frames, std::initializer_l
 
     GameEngine::ApplicationConfig cfg{};
     cfg.Name = name;
-    cfg.WorkspaceDirectory = tempRoot.string();
+    cfg.WorkspaceDirectory = root.string();
     cfg.AssetDirectory = "Assets";
+    return cfg;
+}
+
+// Ticks `frames` frames of a non-editor application, as the Player runs, and
+// counts the frames the frame-rate limiter held with a CPU wait. The frames do
+// no work, so a limiter at any ordinary rate holds them. Before the first frame,
+// the application gets each of `frameRateCaps` in order through SetFrameRateCap.
+// `deltaTimes`, when given, receives each frame's delta.
+int CountFramesHeldByTheLimiter(const char* name, int frames, std::initializer_list<double> frameRateCaps,
+                                const LimiterRunSetup& setup = {}, std::vector<double>* deltaTimes = nullptr)
+{
+    const fs::path tempRoot = fs::temp_directory_path() / "ge_application_frame_cap_test";
+    GameEngine::ApplicationConfig cfg = ScriptlessConfig(name, tempRoot);
     cfg.EnableEditor = false;
     cfg.Headless = setup.Headless;
     cfg.HeadlessUnpaced = setup.HeadlessUnpaced;
@@ -129,6 +146,8 @@ int CountFramesHeldByTheLimiter(const char* name, int frames, std::initializer_l
     {
         CountingApp app(cfg);
         EXPECT_TRUE(app.Initialize());
+        ExpectWorkersOf(setup.Headless ? GameEngine::Platform::WorkerPoolUse::Headless
+                                       : GameEngine::Platform::WorkerPoolUse::Runtime);
         for (const double cap : frameRateCaps)
             app.SetFrameRateCap(cap);
         if (setup.FixedFps > 0.0)
@@ -193,6 +212,7 @@ TEST(ApplicationTick, ManualTicksAdvanceOneFrameEachAndStopOnExit)
         app.RequestNestedTick = true;
         ASSERT_TRUE(app.Initialize());
 
+        ExpectWorkersOf(GameEngine::Platform::WorkerPoolUse::Runtime);
         EXPECT_TRUE(app.Tick());
         EXPECT_TRUE(app.NestedTickResult);
         EXPECT_EQ(app.UpdateCalls, 1);
@@ -224,14 +244,30 @@ TEST(ApplicationTick, ManualTicksAdvanceOneFrameEachAndStopOnExit)
     fs::remove_all(tempRoot, ec);
 }
 
+TEST(ApplicationTick, AnEditorStartsTheWorkersOfAnEditor)
+{
+    const fs::path tempRoot = fs::temp_directory_path() / "ge_application_editor_workers_test";
+    GameEngine::ApplicationConfig cfg = ScriptlessConfig("TickContract.EditorWorkers", tempRoot);
+    cfg.EnableEditor = true;
+    cfg.Headless = true; // the editor's count stays, also without a window
+    {
+        CountingApp app(cfg);
+        ASSERT_TRUE(app.Initialize());
+        ExpectWorkersOf(GameEngine::Platform::WorkerPoolUse::Editor);
+        app.Shutdown();
+    }
+
+    std::error_code ec;
+    fs::remove_all(tempRoot, ec);
+}
+
 // The per-frame [FrameStartup] phase timings belong to the GE_FRAME_TRACE
 // instrument, so a run that did not ask for the trace reports none of them.
 // IsFrameTraceEnabled latches its env read on first use, so only the unset arm
 // is testable in-process; the armed arm is a live check.
 TEST(ApplicationTick, StartupFrameTimingsNeedTheFrameTraceSwitch)
 {
-    const char* frameTrace = std::getenv("GE_FRAME_TRACE");
-    if (frameTrace != nullptr && *frameTrace != '\0' && std::string(frameTrace) != "0")
+    if (GameEngine::Platform::EnvironmentSwitchEnabled("GE_FRAME_TRACE", false))
         GTEST_SKIP() << "GE_FRAME_TRACE is armed in this environment; this test asserts the "
                         "unset arm";
 
@@ -309,6 +345,62 @@ TEST(ApplicationTick, AFrameRateCapHoldsTheFrameUntilRemoved)
         << "SetFrameRateCap(30) must hold frames that do no work";
     EXPECT_EQ(CountFramesHeldByTheLimiter("TickContract.FrameRateCapRemoved", 5, {30.0, 0.0}), 0)
         << "SetFrameRateCap(0) must remove the cap";
+}
+
+// The deadlines lie one period apart, whatever the frames spend outside their wait: the window's events
+// are polled before a frame's time begins. So the average rate is the limit.
+TEST(FrameDeadline, TimeSpentOutsideTheWaitDoesNotLowerTheAverageRate)
+{
+    using Clock = GameEngine::FrameDeadline::Clock;
+    constexpr int kFrames = 1000;
+    constexpr Clock::duration kPeriod = std::chrono::milliseconds(10);
+    constexpr Clock::duration kWork = std::chrono::milliseconds(2);
+    constexpr Clock::duration kPollEvents = std::chrono::microseconds(100);
+    const Clock::time_point start{std::chrono::seconds(1)};
+
+    GameEngine::FrameDeadline deadline;
+    Clock::time_point frameBegin = start;
+    Clock::time_point frameEnd = start;
+    for (int frame = 0; frame < kFrames; ++frame)
+    {
+        frameEnd = deadline.Next(frameBegin, frameBegin + kWork, kPeriod);
+        frameBegin = frameEnd + kPollEvents;
+    }
+    EXPECT_EQ(frameEnd - start, kFrames * kPeriod);
+}
+
+// A frame that is late by less than a period takes it off the next wait. After a longer stall the
+// deadlines start again, so no run of frames without a wait makes up for it.
+TEST(FrameDeadline, AShortDelayIsMadeUpForAndAStallIsNot)
+{
+    using Clock = GameEngine::FrameDeadline::Clock;
+    using std::chrono::milliseconds;
+    constexpr Clock::duration kPeriod = milliseconds(10);
+    const Clock::time_point start{std::chrono::seconds(1)};
+
+    GameEngine::FrameDeadline deadline;
+    const Clock::time_point late = start + milliseconds(14);
+    EXPECT_EQ(deadline.Next(start, late, kPeriod), start + kPeriod) << "the late frame does not wait";
+    EXPECT_EQ(deadline.Next(late, late + milliseconds(2), kPeriod), start + 2 * kPeriod);
+
+    const Clock::time_point afterStall = start + std::chrono::seconds(5);
+    EXPECT_EQ(deadline.Next(start + 2 * kPeriod, afterStall, kPeriod), afterStall);
+    EXPECT_EQ(deadline.Next(afterStall, afterStall + milliseconds(2), kPeriod), afterStall + kPeriod);
+}
+
+// The first limited frame, and the first one at another limit, waits one period from its own begin.
+TEST(FrameDeadline, ANewLimitCountsFromTheFrameThatMeetsIt)
+{
+    using Clock = GameEngine::FrameDeadline::Clock;
+    using std::chrono::milliseconds;
+    const Clock::time_point first{std::chrono::seconds(1)};
+    const Clock::time_point second = first + milliseconds(13);
+
+    GameEngine::FrameDeadline deadline;
+    EXPECT_EQ(deadline.Next(first, first, milliseconds(10)), first + milliseconds(10));
+    EXPECT_EQ(deadline.Next(second, second, milliseconds(20)), second + milliseconds(20));
+    deadline.Reset();
+    EXPECT_EQ(deadline.Next(second, second, milliseconds(20)), second + milliseconds(20));
 }
 
 // A headless fixed frame rate holds each frame to real time. HeadlessUnpaced

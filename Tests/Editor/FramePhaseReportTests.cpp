@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <initializer_list>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -190,12 +191,13 @@ TEST(FramePhaseReport, AListedFrameNamesTheSlowestSystemsOfTheEcsFrameThatBeganI
     // must name no ECS frame rather than the oldest one the trace has.
     const std::vector<Sample> frames = FramesWithSpikesAt(20, {3, 10});
     std::vector<SystemWaveTrace::Frame> ecsFrames(2);
+    std::vector<SystemWaveTrace::SystemSample> ecsSystems(2 * ecsFrames.size());
     for (std::size_t f = 0; f < ecsFrames.size(); ++f)
     {
         SystemWaveTrace::Frame& ecs = ecsFrames[f];
         ecs.BeginNs = frames[9 + f].UpdateBeginNs + kNsPerMs / 2;
         ecs.EndNs = ecs.BeginNs + kNsPerMs;
-        ecs.SystemCount = 2;
+        ecs.Systems = std::span<SystemWaveTrace::SystemSample>(ecsSystems).subspan(2 * f, 2);
         ecs.Systems[0].Slot = 0;
         ecs.Systems[0].BeginNs = ecs.BeginNs;
         ecs.Systems[0].EndNs = ecs.BeginNs + kNsPerMs / 4;

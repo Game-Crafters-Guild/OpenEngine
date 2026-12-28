@@ -7,10 +7,12 @@
 
 #include "MetalArgumentBufferLayout.h"
 #include "MetalHdrOutput.h"
+#include "MetalResourcePool.h"
 #include "MetalShaderTranslator.h"
 #include "MetalShippedLibraries.h"
 #include "MetalSubmitQueue.h"
 #include "MetalTransientDescriptorArena.h"
+#include "MetalVertexFunctions.h"
 #include "Types/FlatMap.h"
 #include "Types/InlineVector.h"
 
@@ -155,8 +157,8 @@ struct MetalDescriptorSet
     // which need no residency).
     InlineVector<MTL::Resource*, 8> residentResources;
     InlineVector<MetalResidentFlags, 8> residentFlags; // parallel to residentResources
-    // Compacted residents rebuilt lazily after updates so binding a sparse
-    // bindless array doesn't walk thousands of empty slots.
+    // A bind rebuilds this list under m_ResourceMutex to skip empty slots in sparse arrays.
+    // Only one thread may bind the set because it walks the compact list after releasing the lock.
     InlineVector<MetalCompactResident, 8> compactResidents;
     // Rebuilt with compactResidents: a storage binding holds an indirect-argument buffer, so a render
     // pass that binds the set may rewrite draw records or counts. A read-only binding counts too, so a
@@ -296,6 +298,7 @@ struct MetalPipeline
 
 class MetalDevice : public IDevice
 {
+    friend struct MetalDeviceTestAccess;
     friend class MetalSwapchain;
     friend class MetalCommandList;
 
@@ -315,11 +318,12 @@ class MetalDevice : public IDevice
     }
     std::string GetHardwareDescription() const override;
 
-    // Shader stages taken from the shipped libraries, and stages compiled from MSL here, since start.
+    // Shader stage requests served by shipped libraries, runtime compilation and vertex reuse since start.
     struct StageLibraryCounts
     {
         uint32_t Shipped = 0;
         uint32_t Compiled = 0;
+        uint32_t ReusedVertices = 0;
     };
     StageLibraryCounts GetStageLibraryCounts() const;
 
@@ -404,6 +408,7 @@ class MetalDevice : public IDevice
     uint32_t GetFramesInFlight() const override { return kFramesInFlight; }
     void SetVsync(bool vsync) override;
     bool IsVsyncEnabled() const override { return m_Desc.vsync; }
+    bool IsPresentDisplayPaced() const override;
     HdrOutputState GetHdrOutputState() const override { return m_HdrState; }
     bool SetHdrOutputMode(HdrOutputMode mode, const HdrStaticMetadata* metadata = nullptr,
                           HdrSwapchainBitDepth bitDepth = HdrSwapchainBitDepth::Bit10) override;
@@ -452,7 +457,8 @@ class MetalDevice : public IDevice
     MetalPipeline* GetMetalPipeline(PipelineHandle handle);
     const MetalPipeline* GetMetalPipeline(PipelineHandle handle) const;
     MetalDescriptorSet* GetMetalDescriptorSet(DescriptorSetHandle handle);
-    // The set and its residents stamp, read under the one lock of the lookup. The writers of the stamp hold the same lock.
+    // The set and its residents stamp, read under the one lock of the lookup, after a rebuild of a stale compact list. The
+    // writers of the residents and of the stamp hold the same lock.
     MetalDescriptorSet* GetMetalDescriptorSetAndResidentsVersion(DescriptorSetHandle handle, uint64_t& residentsVersion);
     // Lookups through the seven accessors above since creation. Each one takes m_ResourceMutex.
     uint64_t DebugGetResourceLookupCount() const;
@@ -567,10 +573,9 @@ class MetalDevice : public IDevice
     // Capture the frame-terminal command buffer's GPU end time (called from its
     // completion handler on a background queue) to derive frameGpuPeriodMs.
     void RecordFrameGpuTiming(MTL::CommandBuffer* buffer);
-    // Commits the BDA residency set when its membership changed since the last
-    // commit, so newly-created device-address buffers are resident before the
-    // next command buffer executes. No-op unless the residency-set path is on.
-    void CommitResidencyIfDirty();
+    // The caller holds m_ResourceMutex. Only an unpublished set can change membership.
+    bool PrepareAddressSetChange();
+    void BindAddressSet(MTL::CommandBuffer* buffer);
 
     // Stage costs of one pipeline build, for GE_METAL_DUMP_PIPELINE_TIMING.
     struct StageBuildTiming
@@ -580,13 +585,15 @@ class MetalDevice : public IDevice
         uint32_t ShippedStages = 0;
     };
     // The function of one pipeline stage: from the shipped library for its translation inputs, or
-    // translated and compiled here.
+    // translated here and served by an existing vertex function or a runtime compile.
     MTL::Function* NewStageFunction(const std::vector<uint8_t>& source, MetalShaderStage stage, const char* rawEntry,
                                     const std::vector<const DescriptorSetLayoutDesc*>& setLayouts,
                                     const SpecializationConstants* specialization, const std::string& debugName,
                                     StageBuildTiming& timing, MetalShaderTranslation& outTranslation);
 
     MetalShippedLibraries m_ShippedLibraries;
+    MetalVertexFunctions m_VertexFunctions;
+    std::atomic<uint32_t> m_ReusedVertexCount{0};
     std::atomic<uint32_t> m_ShippedStageCount{0};
     std::atomic<uint32_t> m_CompiledStageCount{0};
 
@@ -638,17 +645,22 @@ class MetalDevice : public IDevice
     std::atomic<bool> m_FrameActive{false};
     NS::AutoreleasePool* m_FramePool = nullptr;
 
-    std::array<std::vector<NS::Object*>, kFramesInFlight> m_DeferredReleases;
+    // A CPU texture upload retires one staging buffer. A larger burst grows a list, and the device keeps that storage.
+    using DeferredReleases = InlineVector<NS::Object*, 4>;
+    std::array<DeferredReleases, kFramesInFlight> m_DeferredReleases;
+    // The objects that a drain releases outside m_ResourceMutex: empty between drains, used by the frame-end thread only.
+    DeferredReleases m_DrainingReleases;
 
     mutable std::recursive_mutex m_ResourceMutex;
-    GenerationalVector<MetalBuffer> m_Buffers;
-    GenerationalVector<MetalTexture> m_Textures;
-    GenerationalVector<MetalTextureView> m_TextureViews;
+    MetalResourcePool<MetalBuffer> m_Buffers{"Metal.Buffers"};
+    MetalResourcePool<MetalTexture> m_Textures{"Metal.Textures"};
+    MetalResourcePool<MetalTextureView> m_TextureViews{"Metal.TextureViews"};
     GenerationalVector<MetalSampler> m_Samplers;
-    GenerationalVector<MetalPipeline> m_Pipelines;
+    MetalResourcePool<MetalPipeline> m_Pipelines{"Metal.Pipelines"};
     GenerationalVector<MetalSemaphore> m_Semaphores;
     // 32-bit generation so transient descriptor sets reuse slots across long sessions.
-    ::GenerationalVector::GenerationalVector<MetalDescriptorSet> m_DescriptorSets;
+    MetalResourcePool<MetalDescriptorSet, ::GenerationalVector::GenerationalVector<MetalDescriptorSet*>>
+        m_DescriptorSets{"Metal.DescriptorSets"};
     // Keyed by HashDescriptorSetLayoutDesc and never erased. Sets point at the layouts, so each
     // one has its own allocation and stays where it is when the map grows.
     FlatMap<uint64_t, std::unique_ptr<const MetalArgumentBufferLayout>> m_ArgumentBufferLayouts;
@@ -693,20 +705,19 @@ class MetalDevice : public IDevice
     std::array<MTL::DepthStencilState*, 8> m_ReadOnlyDepthStates{};
 
     // Borrowed pointers into m_Buffers entries created with
-    // BufferUsage::ShaderDeviceAddress; maintained by Create/DestroyBuffer.
+    // BufferUsage::ShaderDeviceAddress; a destroyed one leaves at its deferred release.
     std::vector<MTL::Buffer*> m_DeviceAddressBuffers;
+    // The destroyed ones among them, by the frame slot that releases them.
+    std::array<std::vector<MTL::Buffer*>, kFramesInFlight> m_RetiredAddressBuffers;
     // Borrowed pointers into m_Buffers entries created with
     // BufferUsage::Indirect; maintained by Create/DestroyBuffer.
     std::vector<MTL::Buffer*> m_IndirectArgumentBuffers;
     std::shared_ptr<MetalIndirectCountResources> m_IndirectCountResources;
 
-    // GE_METAL_RESIDENCY_SET (macOS 15+): replaces the per-encoder blanket
-    // useResources of the whole BDA registry with one queue-attached
-    // MTLResidencySet (residency declared once per frame) plus an MTLFence for
-    // the compute->draw hazard the residency set, being residency-only, no
-    // longer carries. On where the OS has residency sets; GE_METAL_RESIDENCY_SET=0 turns it off.
+    // Each command buffer retains its address set. The first registry change after a submit
+    // starts a new set. Encoders still need a fence because residency does not order accesses.
     bool m_UseResidencySet = false;
-    bool m_ResidencyDirty = false;
+    bool m_AddressSetUnpublished = false;
     MTL::ResidencySet* m_BdaResidencySet = nullptr; // owned (+1)
     MTL::Fence* m_GpuDrivenFence = nullptr;         // owned (+1)
 

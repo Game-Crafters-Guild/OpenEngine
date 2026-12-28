@@ -10,17 +10,24 @@
 #include "Memory/Testing/ScopedAllocationFault.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <initializer_list>
+#include <limits>
 #include <new>
 #include <optional>
 
 using namespace GameEngine::ECS;
+using GameEngine::Components::HierarchyOrder;
 using GameEngine::Components::Parent;
 using GameEngine::Components::ParentRelationIndex;
 using GameEngine::Components::ChildrenOf;
 using GameEngine::Components::DescendantsOf;
 using GameEngine::Components::DestroySubtreeImmediate;
 using GameEngine::Components::IsDescendantOf;
+using GameEngine::Components::PrecedesInHierarchy;
 using GameEngine::ECS::test::Position;
 using GameEngine::ECS::test::Velocity;
 using GameEngine::Memory::AllocationCountScope;
@@ -39,6 +46,29 @@ static EntityHandle MakeNode(World& w, EntityHandle parent = {}) {
 
 static bool Contains(const std::vector<EntityHandle>& v, EntityHandle e) {
     return std::find(v.begin(), v.end(), e) != v.end();
+}
+
+// As DisabledInHierarchySystem names it in a running world.
+static void SetParentRelation(World& w) {
+    AutoComponentRegistrar<Parent>::EnsureRegistered();
+    w.SetParentRelation(GetComponentTypeId<Parent>(), static_cast<std::uint32_t>(offsetof(Parent, Entity)));
+}
+
+// A chain that is deeper than the passes of a stateless walk, with twigs of one and two entities on its links, and
+// single entities between them. The chain changes its archetype on the way.
+static std::vector<EntityHandle> MakeDeepForest(World& w) {
+    constexpr int kChain = static_cast<int>(GameEngine::Components::kMaxWalkPasses) + 20;
+    std::vector<EntityHandle> nodes{MakeNode(w)};
+    for (int depth = 1; depth < kChain; ++depth) {
+        const EntityHandle above = nodes.back();
+        MakeNode(w);
+        if (depth % 3 == 0) MakeNode(w, MakeNode(w, above));
+        if (depth % 5 == 0) MakeNode(w, above);
+        nodes.push_back(MakeNode(w, above));
+    }
+    w.ProcessCommands();
+    for (std::size_t depth = 1; depth < nodes.size(); depth += 4) w.AddComponentImmediate(nodes[depth], Velocity{});
+    return nodes;
 }
 
 std::vector<EntityHandle> removedOrder;
@@ -274,6 +304,61 @@ TEST(HierarchyQueries, DescendantsOf_Indexed_MatchesStateless) {
     EXPECT_EQ(indexed, stateless) << "the same order after a move to another parent";
 }
 
+TEST(HierarchyQueries, DescendantsOf_GivesTheSameWalkInADeepTree) {
+    for (const bool hasRelation : {false, true}) {
+        World w;
+        if (hasRelation) SetParentRelation(w);
+        const std::vector<EntityHandle> chain = MakeDeepForest(w);
+        ParentRelationIndex idx;
+        std::vector<EntityHandle> stateless, indexed;
+        for (const EntityHandle node : chain) {
+            DescendantsOf(w, node, stateless);
+            DescendantsOf(w, node, idx, indexed);
+            ASSERT_EQ(stateless, indexed) << "relation " << hasRelation << ", entity " << node.Index;
+        }
+    }
+}
+
+TEST(HierarchyQueries, DescendantsOf_SeveralAncestors_LeavesOutABranch) {
+    World w;
+    SetParentRelation(w);
+    const EntityHandle a = MakeNode(w);
+    const EntityHandle b = MakeNode(w);
+    const EntityHandle lone = MakeNode(w);
+    const EntityHandle b1 = MakeNode(w, b);
+    const EntityHandle a1 = MakeNode(w, a);
+    const EntityHandle a2 = MakeNode(w, a);
+    const EntityHandle underA1 = MakeNode(w, a1);
+    MakeNode(w, a2);
+    w.ProcessCommands();
+
+    std::vector<EntityHandle> below;
+    DescendantsOf(w, std::vector{a, lone, b}, [a2](EntityHandle child) { return child != a2; }, below);
+
+    EXPECT_EQ(below, (std::vector<EntityHandle>{a1, b1, underA1}));
+}
+
+// The despawn of a bullet and the copy of a crate ask this in a world of any size.
+TEST(HierarchyQueries, DescendantsOf_AnEntityWithoutAChildAsksNoMemory) {
+    World w;
+    SetParentRelation(w);
+    MakeNode(w, MakeNode(w));
+    const EntityHandle bullet = MakeNode(w);
+    w.ProcessCommands();
+    std::vector<EntityHandle> out;
+    DescendantsOf(w, bullet, out); // The first question reads the links.
+
+    std::uint64_t requests = 0;
+    {
+        AllocationCountScope scope(CountWindow::ThisThread);
+        DescendantsOf(w, bullet, out);
+        requests = scope.Count();
+    }
+
+    EXPECT_EQ(requests, 0u);
+    EXPECT_TRUE(out.empty());
+}
+
 TEST(HierarchyQueries, DescendantsOf_Indexed_AsksNoMemoryOnceTheOutputHasGrown) {
     World w;
     auto root = MakeNode(w);
@@ -487,4 +572,201 @@ TEST(HierarchyQueries, ReparentKeepingWorldPose_ToTheRootCopiesTheWorldPoseExact
     ASSERT_NE(local, nullptr);
     EXPECT_EQ(0, std::memcmp(local, &childPose, GameEngine::Components::kTransformPoseBytes));
     EXPECT_EQ(local->Padding, 0u);
+}
+
+TEST(HierarchyQueries, LocalTransformUnder_RotatedScaledFarOffsetRoundTripsInDouble) {
+    using GameEngine::Components::Transform;
+    using GameEngine::Components::WorldTransform;
+    using GameEngine::Mathematics::Quaternion;
+    using GameEngine::Mathematics::Vector3;
+    using GameEngine::Mathematics::WorldPosition;
+
+    const Transform parentLocal = Transform::FromTRS(
+        WorldPosition{10.0, 2.5, -5.0},
+        GameEngine::Components::QuaternionFromEulerXYZDegrees(0.0f, 37.0f, 0.0f),
+        Vector3(2.0f, 1.0f, 0.5f));
+    WorldTransform parentWorld{};
+    parentWorld.Position = parentLocal.Position;
+    parentWorld.Basis = parentLocal.Basis;
+    parentWorld.Version = 1u;
+
+    const Transform placedLocal = Transform::FromTRS(
+        WorldPosition{300123.456789, 10.25, -298876.543211},
+        Quaternion::FromAxisAngle(Vector3(0.0f, 0.0f, 1.0f), 0.5f),
+        Vector3(1.5f, 0.75f, 2.0f));
+    WorldTransform placed{};
+    placed.Position = placedLocal.Position;
+    placed.Basis = placedLocal.Basis;
+    placed.Version = 1u;
+
+    const Transform local = GameEngine::Components::LocalTransformUnder(placed, &parentWorld);
+    EXPECT_EQ(local.Padding, 0u);
+
+    WorldTransform recomposed{};
+    GameEngine::Components::ComposeWorldPose(parentWorld, local, recomposed);
+    EXPECT_NEAR(recomposed.Position.X, placed.Position.X, 1e-8);
+    EXPECT_NEAR(recomposed.Position.Y, placed.Position.Y, 1e-8);
+    EXPECT_NEAR(recomposed.Position.Z, placed.Position.Z, 1e-8);
+    const glm::mat3& actualBasis = recomposed.Basis.GetGLM();
+    const glm::mat3& expectedBasis = placed.Basis.GetGLM();
+    for (int column = 0; column < 3; ++column) {
+        for (int row = 0; row < 3; ++row)
+            EXPECT_NEAR(actualBasis[column][row], expectedBasis[column][row], 1e-5f);
+    }
+}
+
+TEST(HierarchyQueries, LocalTransformAndPositionUnder_SmallUniformParentRoundTrip) {
+    using GameEngine::Components::Transform;
+    using GameEngine::Components::WorldTransform;
+    using GameEngine::Mathematics::Matrix3x3;
+    using GameEngine::Mathematics::WorldPosition;
+
+    // Two nested 0.01 parents yield uniform scale 1e-4 (|det| ~ 1e-12), which is well-conditioned.
+    WorldTransform parentWorld{};
+    parentWorld.Position = WorldPosition{10.0, -5.0, 2.5};
+    parentWorld.Basis = Matrix3x3(glm::mat3(1.0e-4f));
+
+    WorldTransform placed{};
+    placed.Position = WorldPosition{10.0003, -4.9998, 2.4996};
+    placed.Basis = Matrix3x3(glm::mat3(2.0e-4f));
+
+    const WorldPosition localPos = GameEngine::Components::LocalPositionUnder(parentWorld, placed.Position);
+    const Transform local = GameEngine::Components::LocalTransformUnder(placed, &parentWorld);
+    EXPECT_DOUBLE_EQ(local.Position.X, localPos.X);
+    EXPECT_DOUBLE_EQ(local.Position.Y, localPos.Y);
+    EXPECT_DOUBLE_EQ(local.Position.Z, localPos.Z);
+    EXPECT_EQ(local.Padding, 0u);
+
+    WorldTransform recomposed{};
+    GameEngine::Components::ComposeWorldPose(parentWorld, local, recomposed);
+    EXPECT_NEAR(recomposed.Position.X, placed.Position.X, 1e-12);
+    EXPECT_NEAR(recomposed.Position.Y, placed.Position.Y, 1e-12);
+    EXPECT_NEAR(recomposed.Position.Z, placed.Position.Z, 1e-12);
+    EXPECT_NEAR(local.Basis.GetGLM()[0][0], 2.0f, 1e-4f);
+    EXPECT_NEAR(local.Basis.GetGLM()[1][1], 2.0f, 1e-4f);
+    EXPECT_NEAR(local.Basis.GetGLM()[2][2], 2.0f, 1e-4f);
+}
+
+TEST(HierarchyQueries, LocalTransformUnder_NearSingularParentReturnsOffsetWithPlacedBasis) {
+    using GameEngine::Components::Transform;
+    using GameEngine::Components::WorldTransform;
+    using GameEngine::Mathematics::Matrix3x3;
+    using GameEngine::Mathematics::WorldPosition;
+
+    const glm::mat3 shearedSingular(glm::vec3(1.0f, 0.0f, 0.0f),
+                                    glm::vec3(1.0f, 1.0e-7f, 0.0f),
+                                    glm::vec3(0.0f, 0.0f, 1.0f));
+    WorldTransform parentWorld{};
+    parentWorld.Position = WorldPosition{1.0, 2.0, 3.0};
+    parentWorld.Basis = Matrix3x3(shearedSingular);
+
+    WorldTransform placed{};
+    placed.Position = WorldPosition{15.0, 6.0, -4.0};
+    placed.Basis = Matrix3x3::Identity();
+
+    const Transform local = GameEngine::Components::LocalTransformUnder(placed, &parentWorld);
+    EXPECT_DOUBLE_EQ(local.Position.X, 14.0);
+    EXPECT_DOUBLE_EQ(local.Position.Y, 4.0);
+    EXPECT_DOUBLE_EQ(local.Position.Z, -7.0);
+    EXPECT_EQ(local.Padding, 0u);
+    for (int column = 0; column < 3; ++column) {
+        for (int row = 0; row < 3; ++row) {
+            EXPECT_FLOAT_EQ(local.Basis.GetGLM()[column][row], placed.Basis.GetGLM()[column][row]);
+        }
+    }
+
+    // Zero-column basis uses the same fallback rule.
+    parentWorld.Basis = Matrix3x3(glm::mat3(glm::vec3(1.0f, 0.0f, 0.0f),
+                                            glm::vec3(0.0f, 1.0f, 0.0f),
+                                            glm::vec3(0.0f, 0.0f, 0.0f)));
+    const Transform zeroColLocal = GameEngine::Components::LocalTransformUnder(placed, &parentWorld);
+    EXPECT_DOUBLE_EQ(zeroColLocal.Position.X, 14.0);
+    EXPECT_DOUBLE_EQ(zeroColLocal.Position.Y, 4.0);
+    EXPECT_DOUBLE_EQ(zeroColLocal.Position.Z, -7.0);
+}
+
+TEST(HierarchyQueries, LocalPositionUnder_NearSingularParentReturnsOffset) {
+    using GameEngine::Components::WorldTransform;
+    using GameEngine::Mathematics::Matrix3x3;
+    using GameEngine::Mathematics::WorldPosition;
+
+    WorldTransform parentWorld{};
+    parentWorld.Position = WorldPosition{1.0, 2.0, 3.0};
+    parentWorld.Basis = Matrix3x3(glm::mat3(glm::vec3(1.0f, 0.0f, 0.0f),
+                                            glm::vec3(1.0f, 1.0e-7f, 0.0f),
+                                            glm::vec3(0.0f, 0.0f, 1.0f)));
+
+    const WorldPosition worldPos{15.0, 6.0, -4.0};
+    const WorldPosition localPos = GameEngine::Components::LocalPositionUnder(parentWorld, worldPos);
+    EXPECT_DOUBLE_EQ(localPos.X, 14.0);
+    EXPECT_DOUBLE_EQ(localPos.Y, 4.0);
+    EXPECT_DOUBLE_EQ(localPos.Z, -7.0);
+}
+
+// The Hierarchy lists `entities` in this order: each one goes before every later one, and never after it.
+static void ExpectListedInOrder(const World& w, std::initializer_list<EntityHandle> entities) {
+    for (auto a = entities.begin(); a != entities.end(); ++a) {
+        EXPECT_FALSE(PrecedesInHierarchy(w, *a, *a));
+        for (auto b = a + 1; b != entities.end(); ++b) {
+            EXPECT_TRUE(PrecedesInHierarchy(w, *a, *b)) << a - entities.begin() << " before " << b - entities.begin();
+            EXPECT_FALSE(PrecedesInHierarchy(w, *b, *a)) << b - entities.begin() << " after " << a - entities.begin();
+        }
+    }
+}
+
+TEST(HierarchyQueries, PrecedesInHierarchy_OrdersSiblingsThenBranches) {
+    World w;
+    // Made in the reverse of the listed order, so the handles do not give the answer.
+    const EntityHandle lastRoot = MakeNode(w);
+    const EntityHandle firstRoot = MakeNode(w);
+    const EntityHandle secondChild = MakeNode(w, firstRoot);
+    const EntityHandle firstChild = MakeNode(w, firstRoot);
+    const EntityHandle grandchild = MakeNode(w, firstChild);
+    w.ProcessCommands();
+    w.AddComponentImmediate(lastRoot, HierarchyOrder{10});
+    w.AddComponentImmediate(firstRoot, HierarchyOrder{0});
+    w.AddComponentImmediate(secondChild, HierarchyOrder{10});
+    w.AddComponentImmediate(firstChild, HierarchyOrder{0});
+    // The place of a child counts among its siblings only.
+    w.AddComponentImmediate(grandchild, HierarchyOrder{99});
+
+    ExpectListedInOrder(w, {firstRoot, firstChild, grandchild, secondChild, lastRoot});
+}
+
+TEST(HierarchyQueries, PrecedesInHierarchy_AnEntityWithNoOrderGoesAfterItsSiblingsAndTheHandleBreaksATie) {
+    World w;
+    const EntityHandle noOrder = MakeNode(w);
+    const EntityHandle laterNoOrder = MakeNode(w);
+    const EntityHandle last = MakeNode(w);
+    const EntityHandle zero = MakeNode(w);
+    const EntityHandle alsoZero = MakeNode(w);
+    w.AddComponentImmediate(last, HierarchyOrder{std::numeric_limits<std::int32_t>::max()});
+    w.AddComponentImmediate(zero, HierarchyOrder{0});
+    w.AddComponentImmediate(alsoZero, HierarchyOrder{0});
+    ExpectListedInOrder(w, {zero, alsoZero, last, noOrder, laterNoOrder});
+}
+
+TEST(HierarchyQueries, PrecedesInHierarchy_AChildOfADestroyedParentIsARoot) {
+    World w;
+    const EntityHandle parent = MakeNode(w);
+    const EntityHandle orphan = MakeNode(w, parent);
+    const EntityHandle root = MakeNode(w);
+    w.ProcessCommands();
+    w.AddComponentImmediate(parent, HierarchyOrder{20});
+    w.AddComponentImmediate(orphan, HierarchyOrder{0});
+    w.AddComponentImmediate(root, HierarchyOrder{10});
+    ExpectListedInOrder(w, {root, parent, orphan});
+    w.DestroyEntityImmediate(parent);
+    ExpectListedInOrder(w, {orphan, root});
+}
+
+TEST(HierarchyQueries, PrecedesInHierarchy_TerminatesOnCycle) {
+    World w;
+    const EntityHandle a = MakeNode(w);
+    const EntityHandle b = MakeNode(w, a);
+    const EntityHandle root = MakeNode(w);
+    w.ProcessCommands();
+    w.AddComponentImmediate(a, Parent{b});
+    EXPECT_NE(PrecedesInHierarchy(w, a, b), PrecedesInHierarchy(w, b, a));
+    EXPECT_NE(PrecedesInHierarchy(w, a, root), PrecedesInHierarchy(w, root, a));
 }

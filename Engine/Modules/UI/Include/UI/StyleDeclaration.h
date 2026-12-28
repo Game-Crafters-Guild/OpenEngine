@@ -29,6 +29,13 @@ class StyleDeclaration
     template <typename T>
     StyleDeclaration& Set(StyleProp<T> prop, const T& value)
     {
+        // Compare before the entry is built: building it copies the value (an image name, a font list).
+        if (const StyleDeclarationEntry* existing = m_Props.Find(prop.id);
+            existing && existing->Keyword == StyleKeyword::None)
+        {
+            if (const T* current = std::get_if<T>(&existing->Value); current && *current == value)
+                return *this;
+        }
         SetImpl(prop.id, StyleDeclarationEntry{StyleKeyword::None, StyleValue{value}}, prop.Impact());
         return *this;
     }

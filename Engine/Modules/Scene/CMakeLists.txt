@@ -3,11 +3,14 @@ cmake_minimum_required(VERSION 3.20)
 project(Scene LANGUAGES CXX)
 
 add_library(Scene OBJECT
-    Source/SceneTlas.cpp
-    Source/TlasBuilder.cpp
-    Source/TlasRefit.cpp
-    Source/TlasTraverse.cpp
-    Source/SceneTlasRequest.cpp
+    Source/SceneTlas/SceneTlas.cpp
+    Source/SceneTlas/TlasBuilder.cpp
+    Source/SceneTlas/TlasChangeLog.cpp
+    Source/SceneTlas/TlasPatch.cpp
+    Source/SceneTlas/TlasRefit.cpp
+    Source/SceneTlas/TlasTraverse.cpp
+    Source/SceneTlas/SceneTlasReader.cpp
+    Source/SceneTlas/SceneTlasRequest.cpp
 )
 
 target_compile_features(Scene PUBLIC cxx_std_20)
@@ -62,7 +65,7 @@ if(BUILD_TESTING)
     target_include_directories(SceneTests PRIVATE
         ${CMAKE_SOURCE_DIR}/Engine/Include
         ${CMAKE_SOURCE_DIR}/Engine/ECSModules/Rendering/Include
-        ${CMAKE_SOURCE_DIR}/Tests  # DeathTestChild.h
+        ${CMAKE_SOURCE_DIR}/Tests  # DeathTestChild.h, HangGuard.h
     )
     # Engine ONLY — Scene is an OBJECT module already spliced into Engine.dll;
     # linking it here as well would give the exe a second copy of the module's

@@ -1,6 +1,10 @@
 #include "Platform/Window.h"
+#include "GlfwKeyStroke.h"
+#include "KeyTexts.h"
+#include "Events/Event.h"
 #include "Platform/Display.h"
 #include "Platform/FileDragEvent.h"
+#include "Platform/KeyStroke.h"
 #include "Platform/SystemTheme.h"
 #include "Logger/Logger.h"
 
@@ -360,19 +364,28 @@ bool Window::Create(const WindowDesc& desc)
     glfwWindowHint(GLFW_MAXIMIZED, desc.StartMaximized ? GLFW_TRUE : GLFW_FALSE);
     glfwWindowHint(GLFW_FOCUSED, desc.FocusOnShow ? GLFW_TRUE : GLFW_FALSE);
     glfwWindowHint(GLFW_FOCUS_ON_SHOW, desc.FocusOnShow ? GLFW_TRUE : GLFW_FALSE);
-
+    glfwWindowHint(GLFW_DECORATED, desc.Decorated ? GLFW_TRUE : GLFW_FALSE);
 #if defined(__linux__)
     // Wayland gives a window its role only when it is shown, and a buffer that arrives before
     // the first configure event closes the connection. Wayland shows no window before its
     // first buffer, so a window shown at creation does not show an empty frame.
-    const bool startHidden = desc.StartHidden && glfwGetPlatform() != GLFW_PLATFORM_WAYLAND;
+    const bool isWayland = glfwGetPlatform() == GLFW_PLATFORM_WAYLAND;
 #else
-    const bool startHidden = desc.StartHidden;
+    constexpr bool isWayland = false;
+#endif
+    const bool startHidden = desc.StartHidden && !isWayland;
+    // A placed window moves while it is hidden. GLFW's creation position hint goes through
+    // SetWindowPlacement on Windows, which moves an off-screen window onto a monitor.
+    // Wayland and the web canvas have no window position.
+#if defined(__EMSCRIPTEN__)
+    constexpr bool placeHidden = false;
+#else
+    const bool placeHidden = desc.HasPosition && !isWayland;
 #endif
 
     // Create window hidden when StartHidden is requested (so the caller can
-    // render a frame before showing) or on Windows for ToolWindow style fixup.
-    const bool createHidden = startHidden
+    // render a frame before showing), to place it, or on Windows for ToolWindow style fixup.
+    const bool createHidden = startHidden || placeHidden
 #if defined(_WIN32)
         || desc.ToolWindow
 #endif
@@ -681,6 +694,8 @@ bool Window::Create(const WindowDesc& desc)
 #if defined(_WIN32)
     ApplyExecutableIconToWindow(m_Handle);
 #endif
+    if (placeHidden)
+        SetPosition(desc.X, desc.Y);
 
     // Show the window now unless the caller wants to defer visibility
     // (e.g. to render a frame first and avoid a gray flash).
@@ -1773,13 +1788,71 @@ void Window::CharThunk(GLFWwindow* win, unsigned int codepoint)
     }
 }
 
+#if !defined(__EMSCRIPTEN__)
+namespace
+{
+// GLFW reads the names again when the layout changes, so this follows a change while the program runs.
+const char* KeyTextAt(int place)
+{
+    return glfwGetKeyName(place, 0);
+}
+
+// The layout that PrintedText and PrintedKeyText told last.
+KeyTexts& ToldLayout()
+{
+    static KeyTexts texts;
+    return texts;
+}
+} // namespace
+#endif
+
+Event<>& KeyboardLayoutChanged()
+{
+    static Event<> changed;
+    return changed;
+}
+
+KeyStroke ReadKeyStroke(int key)
+{
+#if defined(__EMSCRIPTEN__)
+    // The browser's port reports the printed letter already, and it has no glfwGetKeyName.
+    return key;
+#else
+    if (ToldLayout().Follow(key, KeyTextAt))
+        KeyboardLayoutChanged().Invoke();
+    return {key, PrintedKeyOfLayout(key, KeyTextAt)};
+#endif
+}
+
+std::string PrintedText(int place)
+{
+#if defined(__EMSCRIPTEN__)
+    (void)place;
+    return {};
+#else
+    ToldLayout().Follow(0, KeyTextAt);
+    return PrintedTextOfLayout(place, KeyTextAt);
+#endif
+}
+
+std::string PrintedKeyText(int printed)
+{
+#if defined(__EMSCRIPTEN__)
+    (void)printed;
+    return {};
+#else
+    ToldLayout().Follow(0, KeyTextAt);
+    return PrintedKeyTextOfLayout(printed, KeyTextAt);
+#endif
+}
+
 void Window::KeyThunk(GLFWwindow* win, int key, int scancode, int action, int mods)
 {
     (void)scancode;
     if (auto* self = FromGLFW(win))
     {
         if (self->m_Key)
-            self->m_Key(key, action, mods);
+            self->m_Key(ReadKeyStroke(key), action, mods);
     }
 }
 

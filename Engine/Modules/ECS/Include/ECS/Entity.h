@@ -19,10 +19,13 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <limits>
+#include <memory>
 #include <optional>
 #include <shared_mutex>
 #include <span>
 #include <tuple>
+#include <type_traits>
 #include <vector>
 
 namespace GameEngine {
@@ -32,6 +35,8 @@ namespace ECS {
 class World;
 class ArchetypeMatchCache;      // ECS/Archetype/ArchetypeMatchCache.h
 class ArchetypeMatchList;       // ECS/Archetype/ArchetypeMatchList.h
+class ArchetypeChunk;           // ECS/Archetype/ArchetypeTable.h
+class KnownParents;             // Source/KnownParents.h
 class UnresolvedComponentStore; // ECS/UnresolvedComponentStore.h
 class ClonePlan;                // ECS/ClonePlan.h
 enum class CloneResult : std::uint8_t; // ECS/ClonePlan.h
@@ -39,6 +44,8 @@ class EntityRemap;              // ECS/EntityRemap.h
 struct ScriptWritableRange;     // ECS/Component/ComponentFieldRegistry.h
 struct ComponentLayoutChange;   // ECS/Component/ComponentMigration.h
 struct FieldByteMove;           // ECS/Component/ComponentMigration.h
+struct StoredRestoreLog;         // ECS/Component/StoredComponentBytes.h
+struct StoredComponent;         // ECS/Component/StoredComponentBytes.h
 struct ComponentHookSubscriptionState;
 struct WorldTestAccess;
 
@@ -204,9 +211,6 @@ public:
     // Destroy entity
     void Destroy();
 
-    // Clone entity
-    Entity Clone() const;
-
     // Enable state. Queries skip a disabled entity and a disabled component by
     // construction — the row is never visited — while Get/GetForWrite/Has
     // still see both, which is how scene IO and the inspector read them.
@@ -245,6 +249,11 @@ private:
     // renderer views/cameras and other subsystems with a specific ECS world.
     uint64 m_WorldId = 0;
 
+    // Host mode: when true, writeback/blending systems publish unblended current-step poses
+    // (alpha = 1.0f) so headless dedicated servers never expose 1-tick-stale Transforms.
+    // Preserved across World::Clear() (like m_WorldId and jobSystem).
+    bool m_Headless = false;
+
     SimulationClock m_SimulationClock;
 
     // The slot table, by entity index. A growth adds a block and copies no record, so a record
@@ -260,6 +269,8 @@ private:
     // Created with the World and never null.
     std::unique_ptr<ArchetypeMatchCache> m_ArchetypeMatches;
     FastHashMap<ComponentTypeId, std::size_t> componentSizes;
+    // The layout migrations of this world's components. A ClonePlan records it with its field offsets.
+    uint64 m_LayoutMigrationCount = 0;
 
     // Each thread's command buffer, keyed by the WorldId, never by the address: a WorldId is never reused.
     // A buffer and every thread's entry for it live as long as the World; Clear drains the buffers and
@@ -281,12 +292,21 @@ private:
     QueryPolicy queryPolicy{};
 
     // Singleton component storage: one value per component type, accessed by type.
-    // Type-erased: stores {data, size} per singleton.
+    // Type-erased: stores {data, size} per singleton. After a hot reload Size can differ from sizeof the type until
+    // MigrateSingleton or SetSingleton replaces the block; a read finds no singleton while it differs.
     struct SingletonEntry {
         std::unique_ptr<std::byte[]> Data;
         std::size_t Size = 0;
     };
     FlatMap<ComponentTypeId, SingletonEntry> m_Singletons;
+
+    // The entry of T's singleton, or null when none is set or its block has another size than T.
+    // Caller holds worldMutex.
+    template<Component T>
+    const SingletonEntry* FindSingleton() const {
+        const SingletonEntry* entry = m_Singletons.Find(GetComponentTypeId<T>());
+        return entry && entry->Size == sizeof(T) ? entry : nullptr;
+    }
 
     // Per-component-type lifecycle hooks (type-erased).
     // OnRemove: invoked before component data is destroyed (entity destruction, component removal, world clear).
@@ -297,6 +317,8 @@ private:
     // Callbacks registered via the `void(*)(T&)` API ignore both; the
     // entity-aware `void(*)(EntityHandle, T&)` API uses the entity; the
     // world-aware remove hook uses both.
+    // Capture: invoked on the copy of a component that CaptureComponentBytes, SerializeEntity or
+    // SerializeWorld takes, never on the stored component.
     struct ComponentHook {
         void(*Invoke)(const World&, EntityHandle, void* componentPtr, void* userData);
         void* UserData = nullptr;             // per-registration context (e.g. typed callback pointer)
@@ -306,6 +328,7 @@ private:
     FlatMap<ComponentTypeId, ComponentHook> m_OnRemoveHooks;
     FlatMap<ComponentTypeId, ComponentHook> m_OnAddHooks;
     FlatMap<ComponentTypeId, ComponentHook> m_OnSetHooks;
+    FlatMap<ComponentTypeId, ComponentHook> m_OnCaptureHooks;
     uint64 m_NextComponentHookId = 1; // Never reset by Clear(). Zero retires an exhausted counter.
     std::shared_ptr<ComponentHookSubscriptionState> m_HookSubscriptionState;
 
@@ -313,6 +336,7 @@ private:
     DenseSignature m_RemoveHookSignature;
     DenseSignature m_AddHookSignature;
     DenseSignature m_SetHookSignature;
+    DenseSignature m_CaptureHookSignature;
 
     // Bumped by every structural change. Caches keyed on it (CachedQuery,
     // RelationIndex, extraction and editor caches) rebuild when it moves.
@@ -329,6 +353,28 @@ private:
     // froze movers in the Step-0 prototype (M9/R10 dual-image hazard).
     // Relaxed ordering: consumers order through wave joins, not this counter.
     std::atomic<uint64> m_GlobalSystemVersion{1};
+    // The change version of the last row that entered, left or moved. A row change ends the pointer of every earlier
+    // write grant, so a write whose stamp is not above this version is complete. A row that empties its chunk and a
+    // new layout of a component do not raise it: a reader of the version then reads the writes before it once more.
+    std::atomic<uint64> m_LastRowVersion{0};
+
+    // NextGlobalSystemVersion for a row change. Caller holds worldMutex exclusively.
+    uint64 NextRowVersion()
+    {
+        const uint64 version = NextGlobalSystemVersion();
+        m_LastRowVersion.store(version, std::memory_order_relaxed);
+        return version;
+    }
+
+#if GE_DEBUG_INSTRUMENTATION
+    // IsStampAuditArmed. A World member for the same dual-image reason as m_GlobalSystemVersion.
+    std::atomic<bool> m_StampAuditArmed{false};
+
+    // True while the SystemManager that updates this world records its wave trace: write
+    // grants then record into the stamp audit log of the running system (ECS/StampAudit.h).
+    bool IsStampAuditArmed() const { return m_StampAuditArmed.load(std::memory_order_relaxed); }
+    void SetStampAuditArmed(bool armed) { m_StampAuditArmed.store(armed, std::memory_order_relaxed); }
+#endif
 
     // Per-entity dirty feed (ECS/Component/ComponentDirtyFeed.h): one component type per World, set
     // at bootstrap before systems run. 0 = disabled: no real component's FNV-1a type id is 0. A World
@@ -349,20 +395,31 @@ private:
     // 0 = no relation, by the same no-component-hashes-to-zero convention.
     ComponentTypeId m_ParentRelationType = 0;
     uint32 m_ParentRelationOffset = 0;
+    // The parents that MayHaveChildren answers from. Null while there is no relation.
+    std::unique_ptr<KnownParents> m_KnownParents;
 
-    // Generation counter: incremented only on Clear() or destruction.
-    // Used by CreateHandle's thread_local cache to detect world reset/reuse.
+    // Generation of the archetypes and of their column offsets, the key of CreateHandle's
+    // thread_local cache: incremented when archetypes are destroyed (Clear, prune, destruction)
+    // and when a component's layout changes (MigrateComponentLayout).
     std::size_t m_WorldGeneration = 0;
 
 private:
-    // GetEntityHandleEpoch, and the last epoch Clear handed out: every Clear takes a new one,
-    // so a run of handles once left is never named again by a later Clear.
+    // GetEntityHandleEpoch, and the last epoch Clear handed out: every Clear takes a new one, so
+    // only a restore of a snapshot names a run again that the world has left.
     uint64 m_EntityHandleEpoch = 0;
     uint64 m_LastEntityHandleEpoch = 0;
+    uint64 m_LatestRestoreClearNs = 0; // GetLatestRestoreClearNs
     // Per slot, the highest version issued in this run when it is above the slot's own: a
     // restore brought back an older entity in a slot that had issued newer handles since.
     // Empty unless a restore needed it; Clear empties it.
     std::vector<EntityVersion> m_IssuedVersionFloor;
+    // No slot issues this version or a lower one. A clear of a world that has a snapshot raises it to the highest
+    // version issued, because a restore can go back to the earlier run. It is one value for all slots, so the
+    // handles of the next scene sort in the order of their slots, as in a new world.
+    EntityVersion m_VersionFloor = 0;
+    // The run of the first snapshot, the oldest one that a restore can go back to; kNoSnapshot when there is none.
+    static constexpr uint64 kNoSnapshot = std::numeric_limits<uint64>::max();
+    std::atomic<uint64> m_OldestSnapshotEpoch{kNoSnapshot};
     // The dead slots that issued their last version (ECS.h, kMaxEntityVersion). A create never
     // takes one again; a revive of the slot's last handle takes it back.
     std::size_t m_RetiredSlotCount = 0;
@@ -398,16 +455,45 @@ public:
     ~World();
 
     uint64 GetWorldId() const { return m_WorldId; }
+    /// Marks this world as running on a headless host (no presentation interpolation; writeback
+    /// systems publish exact current-step poses with alpha = 1.0f).
+    void SetHeadless(bool headless) { m_Headless = headless; }
+    bool IsHeadless() const { return m_Headless; }
     /// The world's fixed-step clock (ECS/SimulationClock.h). SystemManager::Update advances it once per frame.
     SimulationClock& GetSimulationClock() { return m_SimulationClock; }
     const SimulationClock& GetSimulationClock() const { return m_SimulationClock; }
+    /// The calls of the step driver (SystemManager::Update) on its thread, with no wave running: BeginRun before
+    /// each run of a frame's steps, BeginStep at each step, EndStep after the step's waves and commands. The world
+    /// keeps Context alive and passes it to each call; a null call is skipped.
+    struct StepHooks
+    {
+        using Hook = void (*)(World& world, void* context);
+        std::shared_ptr<void> Context;
+        Hook BeginRun = nullptr;
+        Hook BeginStep = nullptr;
+        Hook EndStep = nullptr;
+        // The owner's name, for the error that refuses another owner.
+        const char* Owner = nullptr;
+
+        void Call(Hook hook, World& world) const
+        {
+            if (hook)
+                hook(world, Context.get());
+        }
+        bool IsEmpty() const { return !Context && !BeginRun && !BeginStep && !EndStep; }
+    };
+    /// Installs `hooks`, or clears the hooks with an empty set. One owner (its Context) holds a world's hooks: a
+    /// set with no Context, or over another owner's hooks, is refused with an error, and the call returns false.
+    /// Main thread, while no Simulation wave runs.
+    bool SetStepHooks(StepHooks hooks);
+    const StepHooks& GetStepHooks() const { return m_StepHooks; }
     /// The entity handle epoch (GetEntityHandleEpoch) of the world with id `worldId` (GetWorldId),
     /// or nullopt when no such world exists in this process. Main thread: the epoch is read
     /// without the world's lock.
     static std::optional<uint64> FindLiveEntityHandleEpoch(uint64 worldId);
     /// True when the world of `run` exists in this process and still has `run.Epoch`. Stops being
-    /// live after World::Clear, world destruction, or restoring a snapshot from an earlier run; an
-    /// in-place snapshot restore keeps the run. Main thread, matching FindLiveEntityHandleEpoch.
+    /// live after World::Clear and world destruction. A restore of a snapshot of the world makes the
+    /// run of the snapshot live again. Main thread, matching FindLiveEntityHandleEpoch.
     static bool IsEntityHandleRunLive(EntityHandleRun run);
 
     // Side-table of scene components whose type was not registered at load time (e.g. a user
@@ -462,13 +548,21 @@ public:
     // row is retired exactly once. A hook must release or transfer what it
     // owns without throwing; the ECS cannot recover ownership abandoned inside
     // a callback. Hooks run on the destroying thread under the exclusive world
-    // lock: use the supplied live data, not same-world queries or structural
-    // mutation. On that thread, destroying the current entity again (or any
-    // entity while Clear/destruction is running) is a harmless no-op and every
-    // other same-world structural request throws std::logic_error before it
-    // would take the lock; another thread simply waits for the lock. Other
-    // worlds may be mutated freely. Component-only removal keeps its existing
-    // behavior: a throwing hook propagates and the component stays.
+    // lock: use the supplied live data, not same-world queries or an immediate
+    // structural change. On that thread, destroying the current entity again
+    // (or any entity while Clear/destruction is running) is a harmless no-op
+    // and every other immediate same-world request throws std::logic_error
+    // before it would take the lock; another thread simply waits for the lock.
+    // Other worlds may be mutated freely. A deferred change (AddComponent,
+    // RemoveComponent, DestroyEntity) of another entity is queued, and
+    // ProcessCommands applies it after the destruction: a hook of a character
+    // can destroy its health bar. For the entity that is destroyed, a deferred
+    // removal or destroy does nothing and an add throws. Clear and the end of
+    // the World queue nothing. DestroyEntityImmediatePreserveHandle queues
+    // nothing and logs a warning.
+    // When only the component is removed, each deferred request is queued, and
+    // an immediate destroy of the entity throws too. An exception that leaves
+    // the hook goes to the caller and the component stays.
     template<Component T>
     ComponentHookToken RegisterOnRemove(void(*callback)(T&)) {
         return RegisterComponentHook<T>(ComponentHookKind::Remove, callback);
@@ -543,6 +637,10 @@ public:
     // Register a per-component addition callback. Fires after a component is
     // first added to an entity (not on update/set of existing). Only one hook
     // per component type; last registration wins.
+    // An OnAdd or OnSet hook runs under the exclusive world lock: it may write
+    // to the component that it gets. A change of its world at once throws
+    // std::logic_error; a deferred one (AddComponent, RemoveComponent,
+    // DestroyEntity) is applied by ProcessCommands.
     template<Component T>
     ComponentHookToken RegisterOnAdd(void(*callback)(T&)) {
         return RegisterComponentHook<T>(ComponentHookKind::Add, callback);
@@ -566,6 +664,21 @@ public:
         return RegisterComponentHook<T>(ComponentHookKind::Set, callback);
     }
 
+    // World-aware variant: also receives the world that has the component.
+    template<Component T>
+    ComponentHookToken RegisterOnSet(void(*callback)(const World&, EntityHandle, T&)) {
+        return RegisterComponentHook<T>(ComponentHookKind::Set, callback);
+    }
+
+    /// Registers `callback` to change the copy of a T that CaptureComponentBytes, SerializeEntity, SerializeWorld,
+    /// CloneEntityBytes and CreateBatchFromWorld take, so the copy holds state the stored bytes lack. It runs while
+    /// this world is not written and must not lock, query or change it; the last hook of a type wins. It does not run while
+    /// the module of T is not loaded: the copy then holds the stored bytes.
+    template<Component T>
+    ComponentHookToken RegisterOnCapture(void(*callback)(const World&, EntityHandle, T&)) {
+        return RegisterComponentHook<T>(ComponentHookKind::Capture, callback);
+    }
+
     // Check whether any OnRemove hook is registered for a given type.
     bool HasOnRemoveHook(ComponentTypeId typeId) const {
         return m_OnRemoveHooks.Contains(typeId);
@@ -576,24 +689,12 @@ public:
 
     // Invoke lifecycle hooks for a single component instance (type-erased).
     // Caller must ensure ptr points to a valid T instance for the given typeId
-    // and that `entity` is the owner.
-    void InvokeRemoveHook(ComponentTypeId typeId, EntityHandle entity, void* ptr) const {
-        if (const ComponentHook* hook = m_OnRemoveHooks.Find(typeId)) {
-            hook->Invoke(*this, entity, ptr, hook->UserData);
-        }
-    }
-
-    void InvokeAddHook(ComponentTypeId typeId, EntityHandle entity, void* ptr) const {
-        if (const ComponentHook* hook = m_OnAddHooks.Find(typeId)) {
-            hook->Invoke(*this, entity, ptr, hook->UserData);
-        }
-    }
-
-    void InvokeSetHook(ComponentTypeId typeId, EntityHandle entity, void* ptr) const {
-        if (const ComponentHook* hook = m_OnSetHooks.Find(typeId)) {
-            hook->Invoke(*this, entity, ptr, hook->UserData);
-        }
-    }
+    // and that `entity` is the owner, and must hold the world lock exclusively.
+    // While the hook runs, a structural request of this thread on this world
+    // throws. Deferred requests are allowed.
+    void InvokeRemoveHook(ComponentTypeId typeId, EntityHandle entity, void* ptr) const;
+    void InvokeAddHook(ComponentTypeId typeId, EntityHandle entity, void* ptr) const;
+    void InvokeSetHook(ComponentTypeId typeId, EntityHandle entity, void* ptr) const;
 
     // Entity creation (PascalCase)
     EntityHandle CreateEntity();
@@ -686,6 +787,8 @@ public:
 
     // Editor/tooling: destroy without releasing the entity index back to the free list.
     // This allows undo/redo flows to revive the same EntityHandle (index+version) later.
+    // A change of another entity that an OnRemove hook asks for is not made, because the
+    // undo would not take it back; the log gets a warning that names the hook's component.
     void DestroyEntityImmediatePreserveHandle(EntityHandle entity);
     // Editor/tooling: revive a previously preserved entity handle (same index+version), taking
     // its slot off the free list when a restore or a destroy put it there.
@@ -719,6 +822,10 @@ public:
      */
     [[nodiscard]] bool PlanClone(std::span<const EntityHandle> entities, ClonePlan& plan) const;
 
+    /// True when no layout migration (MigrateComponentLayout) changed this world since it planned `plan`, so the
+    /// plan's field offsets are right. The world must not be written during the call.
+    [[nodiscard]] bool PlanMatchesLayouts(const ClonePlan& plan) const;
+
     /**
      * Creates one entity in this world for each entry of `plan`, a copy of
      * its row in `source`, the world the plan was built from: every
@@ -726,7 +833,8 @@ public:
      * Rows are copied a chunk run at a time: one memcpy per column for each
      * run of rows consecutive in a source chunk and in a target chunk. The
      * source's preserved unknown components and fields are copied with the
-     * rows.
+     * rows. The source's capture hooks (RegisterOnCapture) run on the copies,
+     * so a copy holds what a capture of the source holds.
      *
      * One lock of this world, one reserve and one Added batch per archetype, so
      * lifecycle consumers see ordinary adds. Add hooks are not run, as for
@@ -748,6 +856,14 @@ public:
      * writes it. Runs immediately; no other thread may use the world meanwhile.
      */
     void ClearEntityReferences(std::span<const EntityHandle> holders, std::span<const EntityHandle> targets);
+
+    /**
+     * Points the same fields and kept names of `copies` at the copies: an
+     * entity `originals[i]` that one of them names becomes `copies[i]`, and
+     * every other entity stays. The parent relation is not changed. For copies
+     * inside this world; CreateBatchFromWorld does it for copies of another one.
+     */
+    void RedirectEntityReferences(std::span<const EntityHandle> originals, std::span<const EntityHandle> copies);
 
     // Component operations (thread-safe, deferred by default) -
     // implementations in WorldTemplateImplementations.inl
@@ -784,6 +900,13 @@ public:
     template<Component T>
     T* GetComponentForWrite(EntityHandle entity);
 
+    /// Writes `value` into `field` of the entity's T and marks T changed only when the field
+    /// held another value: a read, a compare with ==, then GetComponentForWrite. Returns true
+    /// when it wrote; false when the value was equal or the entity has no T. A NaN field compares
+    /// unequal, so the call writes and marks it each time.
+    template<Component T, typename V>
+    bool WriteAndMarkIfDifferent(EntityHandle entity, V T::* field, const std::type_identity_t<V>& value);
+
     // Batched read-only multi-component resolve (TLAS refit S1b, review A1):
     // for each handle, writes one pointer per requested type into `out`
     // (nullptr where the entity is dead or lacks the component) under a
@@ -805,6 +928,10 @@ public:
     // Runtime (by type id) presence check: signature test only, no serialization.
     // For reflection/editor code that holds a ComponentTypeId rather than a type.
     bool HasComponent(EntityHandle entity, ComponentTypeId typeId) const;
+
+    // The component of `entity` that requires `typeId` directly (ECS/RequiredComponents.h), or 0.
+    // A removal of `typeId` is refused while that component stays.
+    ComponentTypeId FindRequirerOf(EntityHandle entity, ComponentTypeId typeId) const;
 
     // Query creation with auto-registration support (PascalCase canonical)
     template<QualifiedComponent... Ts>
@@ -836,8 +963,8 @@ public:
     // Thread-safe (shares worldMutex).
     // ================================================================
 
-    // Set (or overwrite) a singleton value. Creates it if it doesn't exist.
-    // Thread-safe (takes unique_lock only for map insertion on first set).
+    // Set (or overwrite) a singleton value. Allocates only when none is set or its block has another size than T.
+    // Thread-safe (takes unique_lock).
     template<Component T>
     void SetSingleton(const T& value) {
         AutoComponentRegistrar<T>::EnsureRegistered();
@@ -845,41 +972,36 @@ public:
         CheckRemovalReentry();
         std::unique_lock lock(worldMutex);
 
-        if (SingletonEntry* existing = m_Singletons.Find(typeId)) {
-            std::memcpy(existing->Data.get(), &value, sizeof(T));
-        } else {
-            SingletonEntry entry;
-            entry.Data = std::make_unique<std::byte[]>(sizeof(T));
+        SingletonEntry& entry = m_Singletons.GetOrInsert(typeId);
+        if (entry.Size != sizeof(T)) {
+            entry.Data = std::make_unique_for_overwrite<std::byte[]>(sizeof(T));
             entry.Size = sizeof(T);
-            std::memcpy(entry.Data.get(), &value, sizeof(T));
-            m_Singletons.InsertOrAssign(typeId, std::move(entry));
         }
+        std::memcpy(entry.Data.get(), &value, sizeof(T));
     }
 
-    // Get a singleton value. Returns nullptr if not set. The value lives in its own block, so the
-    // pointer stays valid when the map grows. Uses shared_lock against a concurrent SetSingleton.
+    // Get a singleton value. Returns nullptr if not set, or if its block has another size than T. The pointer
+    // stays valid when the map grows; a hot reload that changes T's layout, or the first SetSingleton after it,
+    // ends the pointer. Uses shared_lock against a concurrent SetSingleton.
     template<Component T>
     T* GetSingleton() {
-        ComponentTypeId typeId = GetComponentTypeId<T>();
         std::shared_lock lock(worldMutex);
-        const SingletonEntry* entry = m_Singletons.Find(typeId);
+        const SingletonEntry* entry = FindSingleton<T>();
         return entry ? reinterpret_cast<T*>(entry->Data.get()) : nullptr;
     }
 
     template<Component T>
     const T* GetSingleton() const {
-        ComponentTypeId typeId = GetComponentTypeId<T>();
         std::shared_lock lock(worldMutex);
-        const SingletonEntry* entry = m_Singletons.Find(typeId);
+        const SingletonEntry* entry = FindSingleton<T>();
         return entry ? reinterpret_cast<const T*>(entry->Data.get()) : nullptr;
     }
 
     // Check if a singleton exists.
     template<Component T>
     bool HasSingleton() const {
-        ComponentTypeId typeId = GetComponentTypeId<T>();
         std::shared_lock lock(worldMutex);
-        return m_Singletons.Contains(typeId);
+        return FindSingleton<T>() != nullptr;
     }
 
     // Remove a singleton.
@@ -946,14 +1068,23 @@ public:
 	    bool IsValid(EntityHandle entity) const;
 	    Archetype* GetEntityArchetype(EntityHandle entity) const;
 	    void CopyComponent(EntityHandle src, EntityHandle dst, ComponentTypeId typeId);
-	    EntityHandle CloneEntity(EntityHandle source);
-	    // In-memory snapshots preserve entity handles, including undo-reserved dead
-	    // slots, and record the run they belong to (GetEntityHandleEpoch); a restore keeps
-	    // the world's run only for a snapshot of that run. Restore still resets
-	    // the World's lifecycle generation via Clear(), and leaves the World untouched
-	    // for any stream that is not a snapshot of the current format.
+	    /// A new entity with the bytes of the components of `source` and its data in the UnresolvedComponentStore. The
+	    /// bytes name what the engine holds for `source` at run time, such as its physics body, so this is only the first
+	    /// step of Scene::CopyEntitySubtrees, which game code calls for a copy that lives beside the original.
+	    EntityHandle CloneEntityBytes(EntityHandle source);
+	    // In-memory snapshots preserve entity handles, including undo-reserved dead slots, and record
+	    // their run (GetEntityHandleEpoch), component layout revision and UnresolvedComponentStore. A
+	    // restore keeps the scene data that only the world has in that store, goes back to the run of
+	    // the snapshot when the snapshot is of this world, maps each component to the layout it has now, resets
+	    // the World's lifecycle generation via Clear(), and leaves the World untouched, with the
+	    // result false, for any stream that is not a snapshot of the current format. `changed` gets each
+	    // stored component whose layout changed since the capture, for Scene::KeepStoredValues; it points
+	    // into `data`.
 	    std::vector<uint8_t> SerializeWorld();
-	    void DeserializeWorld(const std::vector<uint8_t>& data);
+	    bool DeserializeWorld(const std::vector<uint8_t>& data, std::vector<StoredComponent>* changed = nullptr);
+	    /// The nanoseconds that the clear inside this world's latest DeserializeWorld took: 0 when that
+	    /// call refused its data, and before the first call.
+	    uint64 GetLatestRestoreClearNs() const { return m_LatestRestoreClearNs; }
             void Clear();
 
             // ----------------------------------------------------------------
@@ -966,13 +1097,20 @@ public:
             //
             // - CaptureComponentBytes serializes the component instance for the
             //   given entity/type into outBytes. Returns false if the entity is
-            //   invalid, the component is missing, or no handler exists.
+            //   invalid or the component is missing. A type with no handler (its
+            //   module is not loaded) gives the bytes that the world stores.
             // - ApplyComponentBytesImmediate applies the provided bytes using the
             //   registered component handler and executes immediately (not via
-            //   deferred command buffers).
+            //   deferred command buffers). For a type with no handler it writes
+            //   bytes that CaptureComponentBytes gave, when this world stores the
+            //   type with that size.
             bool CaptureComponentBytes(EntityHandle entity,
                                        ComponentTypeId typeId,
                                        std::vector<uint8_t>& outBytes) const;
+            /// The bytes that the world stores for the component, in the size of its column and with no capture hook.
+            /// Between the registration of a new layout and the migration to it, CaptureComponentBytes reads with the
+            /// new size; this reads the old layout. False when the entity does not have the component.
+            bool CaptureStoredBytes(EntityHandle entity, ComponentTypeId typeId, std::vector<uint8_t>& outBytes) const;
             // Allocation-free variant for per-frame readers (scripting ABI): copies
             // min(destCap, componentSize) bytes straight from chunk storage into dest
             // and reports the full component size in outSize. dest may be null with
@@ -1015,10 +1153,11 @@ public:
             bool RemoveComponentByTypeIdImmediate(EntityHandle entity, ComponentTypeId typeId);
 
             // Migrate a component whose byte layout changed across a hot-reload: resize the
-            // recorded size + every archetype column that holds it, re-packing each existing
-            // instance (preserve same-named fields by name+type+size, default new fields).
+            // recorded size + every archetype column and singleton block that holds it, re-packing
+            // each existing instance (preserve same-named fields by name+type+size, default new fields).
             // Safe to call between frames; takes worldMutex exclusively, drops the baked
-            // move-plans and bumps the structural-change version so CachedQuery re-resolves.
+            // move-plans and bumps the structural-change version so CachedQuery re-resolves. A ClonePlan
+            // that this world built before the call is stale after it.
             // Returns true when this world held storage for the component and re-packed it.
             bool MigrateComponentLayout(const ComponentLayoutChange& change);
 
@@ -1026,7 +1165,8 @@ public:
             // process-wide live-world registry) so no world keeps an old stride while the
             // process-global handler reports the new size — plus `target` when it is not
             // visible in this linked copy's registry (the scripting ABI's statically-linked
-            // ECS operating on a host world). Main-thread, like module loads. Returns true
+            // ECS operating on a host world). Records the old layout for stored component bytes
+            // (StoredComponentBytes.h). Main-thread, like module loads. Returns true
             // when any world re-packed instances.
             static bool MigrateComponentLayoutAcrossWorlds(World& target,
                                                            const ComponentLayoutChange& change);
@@ -1095,17 +1235,9 @@ public:
     // GetGlobalSystemVersion() per the ChangeGate contract.
     uint64 GetEntityColumnVersion(EntityHandle entity, ComponentTypeId typeId) const;
 
-    // Records the write grant for a writer whose pointer no grant covers: a read
-    // binding written only on change, or a pointer cached outside a query visit
-    // (the transform hierarchy, render extraction). Without it no Changed<T> sees the write.
-    //
-    // Batched deliberately — one lock and one version for the whole pass:
-    // never slower than per-entity stamping, and entities moved together get
-    // single-event semantics under one version instead of N. Consecutive
-    // entities in the same chunk are stamped once; the saving depends only on
-    // that adjacency, so a span that keeps chunk neighbours together (entity
-    // index order, as extraction's patch lane uses) pays about one stamp per
-    // chunk run.
+    // Mark writes through cached pointers or read bindings for Changed<T>.
+    // One lock and one version cover the batch. Each affected column is stamped
+    // once, even on a return to its chunk. Adjacent rows share the lookup.
     void StampComponentWriteBatch(const EntityHandle* entities, std::size_t count,
                                   ComponentTypeId typeId);
 
@@ -1194,12 +1326,12 @@ public:
     }
 
     // True when lifecycle events are subscribed for typeId. Consumers whose
-    // incremental paths are load-bearing on Removed<T> (e.g. the editor
-    // Hierarchy panel's parent-remove detection) probe this on their bound
-    // world and fall back to full rescans on unsubscribed worlds, where the
-    // event spans are silently empty. Registration is bootstrap-only, so
-    // the unsynchronized read mirrors the recording sites (dirty-feed
-    // IsComponentDirtyFeedEnabledFor precedent).
+    // incremental paths are load-bearing on Removed<T> (e.g. the bone socket
+    // resolve pass) probe this on their bound world and fall back to full
+    // rescans on unsubscribed worlds, where the event spans are silently
+    // empty. Registration is bootstrap-only, so the unsynchronized read
+    // mirrors the recording sites (dirty-feed IsComponentDirtyFeedEnabledFor
+    // precedent).
     bool IsLifecycleEventsEnabledFor(ComponentTypeId typeId) const
     {
         return m_LifecycleEvents.IsRegistered(typeId);
@@ -1299,6 +1431,12 @@ public:
     // DisabledInHierarchy on this world, or a tag kept here is never cleared.
     void SetParentRelation(ComponentTypeId parentType, uint32 handleOffset);
 
+    // False when no entity names `entity` as its parent, so a walk below it can end without a read of
+    // every link. True can be late: the last child can be gone. Always true while the World has no
+    // parent relation. Costs one look at the change version of each chunk that holds the relation, and a
+    // read of the links written since the last question. Not in a component hook: the World's lock is held.
+    bool MayHaveChildren(EntityHandle entity);
+
     // Switch a component off or on by type id — the form the scripting ABI and
     // the editor use; Entity::SetEnabled<T> is the typed one and writes the same
     // tag. Returns true when the state changed; false for an invalid entity or a
@@ -1315,17 +1453,18 @@ public:
     uint64 GetLifecycleResetGeneration() const { return m_LifecycleEvents.ResetGeneration(); }
 
     // Which run of entity handles the world's handles belong to. Within one run no handle is
-    // issued twice. Clear starts a new run (entity versions restart, so a handle kept from an
-    // earlier run may name an unrelated entity). DeserializeWorld brings back a snapshot's
-    // handles: a snapshot of the run the world is in keeps the run, and every slot stays past
-    // the versions it issued, so an entity created after the snapshot never has its handle
-    // issued again; a snapshot from an earlier run starts a new one. Data kept outside the
-    // world by entity handle stays valid while this is unchanged, including through the
-    // in-place restore of a snapshot, which still moves GetLifecycleResetGeneration.
+    // issued twice. Clear starts a new run. In a world that has no snapshot the entity versions
+    // restart, so a handle kept from an earlier run may name an unrelated entity. DeserializeWorld
+    // brings back the handles and the run of a snapshot of this world, also when Clear ended that
+    // run. Every slot stays past the versions issued since the first snapshot, in each run, so an
+    // entity created after a snapshot never has its handle issued again. A Clear after a slot issued
+    // more than half of its versions (kMaxEntityVersion) restarts them. An older snapshot then starts
+    // a new run, as a snapshot of another world does. Data kept outside the world by entity handle
+    // stays valid while this is unchanged, including through the restore of a snapshot, which still
+    // moves GetLifecycleResetGeneration.
     uint64 GetEntityHandleEpoch() const { return m_EntityHandleEpoch; }
-    /// This world's current entity handle run (`WorldId` and handle `Epoch`). Stays live across an
-    /// in-place snapshot restore; stops being live after World::Clear, world destruction, or restoring
-    /// a snapshot from an earlier run. Main thread, matching FindLiveEntityHandleEpoch.
+    /// This world's current entity handle run (`WorldId` and handle `Epoch`); IsEntityHandleRunLive says how
+    /// long it is live. Main thread, matching FindLiveEntityHandleEpoch.
     EntityHandleRun GetEntityHandleRun() const { return {m_WorldId, m_EntityHandleEpoch}; }
 
     // Swap generation — the consumer-cadence guard (F1 pattern). Increments
@@ -1345,9 +1484,11 @@ public:
     // Push a command directly into the thread-local command buffer.
     // Returns true on success, false if the buffer is full.
     // Unlike DestroyEntity, this never falls back to immediate execution.
+    // In an OnRemove hook, a request that the end of the entity or of the world
+    // makes useless is not pushed, and the result is true.
     bool TryPushCommand(Command&& cmd)
     {
-        return GetCommandBuffer().TryPush(std::move(cmd));
+        return !IsQueued(cmd) || GetCommandBuffer().TryPush(std::move(cmd));
     }
 
 
@@ -1370,6 +1511,9 @@ public:
     Archetype* GetOrCreateArchetype(const ComponentSignature& signature);
 
 private:
+    // The calls that SetStepHooks installed; empty while no owner holds them.
+    StepHooks m_StepHooks;
+
     // Component size registry, read by the friend Archetype to build its table.
     const FastHashMap<ComponentTypeId, std::size_t>& GetComponentSizes() const { return componentSizes; }
 
@@ -1409,7 +1553,7 @@ private:
     // World::Clear()/~World stay on the bulk teardown path
     // (InvokeAllRemoveHooks) — a world reset, not a per-entity destroy
     // burst. Creation-family bodies (CreateHandle/CreateBatch*/
-    // CloneEntity/CreateFromSignatureHandle/CreateFromBundleHandle/
+    // CloneEntityBytes/CreateFromSignatureHandle/CreateFromBundleHandle/
     // CreateBatchFromBundle) remain separate per-shape writers by
     // design; they are enumerated as individual rows in the
     // change-signaling stamping matrix rather than funneled.
@@ -1429,6 +1573,9 @@ private:
     void CheckRemovalReentry() const;
     bool IsRemovingOnThisThread() const;
     bool IsDuplicateRemoval(EntityHandle entity) const;
+    // Whether a deferred request of this thread goes to the command buffer. False when it does nothing; throws
+    // std::logic_error when it is refused.
+    bool IsQueued(const Command& command) const;
 
     // Unified add-or-set body behind typed AddComponentImpl<T>, type-erased
     // SetComponentBytesImmediate, and (via the component handlers) deferred
@@ -1446,6 +1593,9 @@ private:
     // attached and logs both component names (remove every requirer first).
     enum class RemoveComponentResult { Removed, ComponentAbsent, InvalidEntity, RequiredByAnother };
     RemoveComponentResult RemoveComponentInternal(EntityHandle entity, ComponentTypeId typeId);
+    // Writes the bytes of a component whose type has no handler. False when this world does not store the type, and,
+    // with an error in the log, when it stores the type with another size.
+    bool RestoreComponentWithoutHandler(EntityHandle entity, ComponentTypeId typeId, std::span<const uint8_t> bytes);
 
     // ----------------------------------------------------------------
     // Lifecycle-event recording (§6.1). Caller holds worldMutex exclusive
@@ -1482,6 +1632,10 @@ private:
 
     // Move entity between archetypes
     void MoveEntity(EntityHandle entity, Archetype* from, Archetype* to);
+
+    // Gives this world's singleton of the changed type, if one is set, a block of the new size and re-packs its
+    // value as a row is re-packed. True when it did. Caller holds worldMutex exclusively.
+    bool MigrateSingleton(const ComponentLayoutChange& change, const std::vector<FieldByteMove>& remap);
 
     // Rebuild one archetype's table at the migrated component's new size and re-pack every
     // instance into it (preserve fields per `remap`, default the rest). Caller holds worldMutex.
@@ -1561,6 +1715,9 @@ private:
     // For a slot whose entity just died: true, and the slot counts as retired, when it issued its
     // last version. The caller then keeps the slot off the free list. Caller holds worldMutex.
     bool RetireSlotIfSpent(EntityIndex index);
+    // Raises m_VersionFloor for the next run, or starts the versions again (GetEntityHandleEpoch).
+    // Caller holds worldMutex.
+    void RaiseVersionFloor();
 
     // Get thread-local command buffer
     CommandBuffer& GetCommandBuffer();
@@ -1625,7 +1782,10 @@ private:
     // Per-entity serialization/JSON plumbing for the public
     // SerializeWorld/DeserializeWorld pair (and the debug JSON dump).
     std::vector<uint8_t> SerializeEntity(EntityHandle entity);
-    EntityHandle DeserializeEntity(std::span<const uint8_t> data, EntityHandle entity);
+    // `layoutRevision`: the layout revision `data` was captured at. `log`: of the whole restore. Both:
+    // StoredComponentBytes.h. `changed`: DeserializeWorld.
+    EntityHandle DeserializeEntity(std::span<const uint8_t> data, EntityHandle entity, uint64 layoutRevision,
+                                   StoredRestoreLog& log, std::vector<StoredComponent>* changed);
     std::string GetEntityAsJson(EntityHandle entity);
     std::string GetWorldAsJson();
 
@@ -1633,6 +1793,17 @@ private:
     // Caller must already hold worldMutex (shared or unique).
     std::vector<uint8_t> SerializeEntityUnsafe(EntityHandle entity) const;
     std::string GetEntityAsJsonUnsafe(EntityHandle entity) const;
+    // Runs the capture hook of `typeId` (RegisterOnCapture) on `copy`, a component's bytes that a
+    // capture took from `entity`. Caller holds worldMutex, or keeps this world unwritten.
+    void InvokeCaptureHook(ComponentTypeId typeId, EntityHandle entity, void* copy) const;
+    // Writes `replacementOf(entity)` in the place of each entity that a reflected EntityHandle field, a kept component
+    // or a kept field of `holders` names. The parent relation is not changed.
+    template <typename Replacement>
+    void RewriteEntityReferences(std::span<const EntityHandle> holders, const Replacement& replacementOf);
+    // The capture of CreateBatchFromWorld and CloneEntityBytes, on this world as the source: runs the capture
+    // hooks on the rows from `firstRow` of `chunk`, the copies of `sources` in `target`.
+    void CaptureCopiedRows(const Archetype& target, ArchetypeChunk& chunk, uint32 firstRow,
+                           std::span<const EntityHandle> sources) const;
 
     ComponentHookToken InstallComponentHook(ComponentHookKind kind, ComponentTypeId typeId, ComponentHook hook);
     ScopedSubscription CreateComponentHookSubscription(ComponentHookToken token);
@@ -1694,7 +1865,9 @@ private:
 
     // Invoke OnRemove hooks for all components in an archetype for a specific entity location.
     // Caller must hold worldMutex. The entity at the given location is about to be destroyed.
-    void InvokeRemoveHooksForEntity(Archetype* archetype, EntityLocation loc, EntityHandle entity);
+    // preserveHandle: as in DestroyEntityInternal.
+    void InvokeRemoveHooksForEntity(Archetype* archetype, EntityLocation loc, EntityHandle entity,
+                                    bool preserveHandle);
 
     // Invoke OnRemove hooks for all entities in all archetypes (used by Clear()).
     // Caller must hold worldMutex.
@@ -1702,7 +1875,10 @@ private:
 
     friend class Entity;
     friend class Archetype;
+    friend class KnownParents;
     template<QualifiedComponent... Ts> friend class Query;
+    // SystemManager arms the stamp audit (SetStampAuditArmed) while its wave trace records.
+    friend class SystemManager;
 };
 
 // Template method implementations - placed after World class definition

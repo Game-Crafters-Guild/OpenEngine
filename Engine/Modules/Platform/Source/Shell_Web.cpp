@@ -17,11 +17,14 @@
 #include <emscripten/emscripten.h>
 
 #include <cstdlib>
+#include <string>
 #include <string_view>
 
-// Show the File System Access directory picker and copy what the user chose
-// into the origin's persistent storage, returning the name it was stored under
-// (null on cancel or when the browser has no such picker).
+// Show the File System Access directory picker, copy what the user chose into a
+// new folder of the origin's persistent storage, and return that folder's name.
+// Null when nothing was imported: `failure` then holds what the user must know
+// and the reason, or null when the user closed the picker. The caller owns both
+// strings (TakeText).
 //
 // A page cannot open a project in place on the user's disk: the handle the
 // picker returns is not a path, and it does not survive a reload. So the folder
@@ -34,15 +37,19 @@
 // At file scope because EM_ASYNC_JS defines a JS-side function keyed by symbol
 // name. Blocking is ASYNCIFY unwinding the caller while the browser runs the
 // picker and the copy, which is why the editor's ASYNCIFY link is not optional.
-EM_ASYNC_JS(char*, GeWebPickDirectoryIntoOpfs, (), {
-    if (typeof globalThis.showDirectoryPicker !== 'function') {
+EM_JS_DEPS(ShellFolderImport, "$stringToNewUTF8");
+EM_ASYNC_JS(char*, GeWebPickDirectoryIntoOpfs, (char** failure), {
+    const fail = (e, advice = "") => {
+        // The allocation can grow the memory, which replaces HEAPU32.
+        const text = stringToNewUTF8(advice + 'Reason: ' + String((e && e.message) || e));
+        HEAPU32[failure >>> 2] = text;
         return 0;
-    }
+    };
     let picked;
     try {
         picked = await globalThis.showDirectoryPicker({ mode: 'read' });
     } catch (e) {
-        return 0; // AbortError is the user cancelling, which is not a failure.
+        return e && e.name === 'AbortError' ? 0 : fail(e);
     }
 
     const copyInto = async (from, to) => {
@@ -50,26 +57,41 @@ EM_ASYNC_JS(char*, GeWebPickDirectoryIntoOpfs, (), {
             if (child.kind === 'directory') {
                 await copyInto(child, await to.getDirectoryHandle(name, { create: true }));
             } else {
+                // Before the writer: the browser removes no file that has an open one.
+                const file = await child.getFile();
                 const target = await to.getFileHandle(name, { create: true });
-                const writable = await target.createWritable();
-                await (await child.getFile()).stream().pipeTo(writable);
+                await file.stream().pipeTo(await target.createWritable());
             }
         }
     };
 
     try {
         const opfsRoot = await navigator.storage.getDirectory();
-        // A second import of the same folder replaces it rather than merging
-        // into a half-updated tree.
+        // The folder that has the picked name can hold a project with edits of
+        // its own, so the import gets the next free name beside it.
+        const taken = new Set();
+        for await (const name of opfsRoot.keys())
+            taken.add(name);
+        let folder = picked.name;
+        for (let number = 1; taken.has(folder); ++number)
+            folder = picked.name + ' (' + number + ')';
+        const target = await opfsRoot.getDirectoryHandle(folder, { create: true });
         try {
-            await opfsRoot.removeEntry(picked.name, { recursive: true });
-        } catch (e) {}
-        await copyInto(picked, await opfsRoot.getDirectoryHandle(picked.name, { create: true }));
+            await copyInto(picked, target);
+        } catch (e) {
+            let advice = "";
+            try {
+                await opfsRoot.removeEntry(folder, { recursive: true });
+            } catch (kept) {
+                advice = "The incomplete project '" + folder + "' stays: load the page again, then delete it in "
+                         + 'the project picker. ';
+            }
+            return fail(e, advice);
+        }
+        return stringToNewUTF8(folder);
     } catch (e) {
-        console.error('GeWebPickDirectoryIntoOpfs: ' + ((e && e.message) || e));
-        return 0;
+        return fail(e);
     }
-    return stringToNewUTF8(picked.name);
 });
 
 // Stage picked files into MEMFS so the caller can stream them into the
@@ -164,6 +186,14 @@ namespace Platform
 
 namespace
 {
+// The text that JavaScript gave to the caller with stringToNewUTF8, whose memory is free after this. Empty for null.
+std::string TakeText(char* text)
+{
+    const std::string taken = text != nullptr ? text : "";
+    std::free(text);
+    return taken;
+}
+
 // Staging roots that a pick or an OS drop copies into. Emscripten's GLFW
 // stages drops under /.glfw_dropped_files; picks go under /.web_picked_files.
 bool IsTransientStagingPath(const std::filesystem::path& path)
@@ -203,13 +233,6 @@ bool ShowInFileManager(const std::filesystem::path& /*path*/)
     return false;
 }
 
-bool MoveToTrash(const std::filesystem::path& /*path*/)
-{
-    // The browser mounts (MEMFS/OPFS) have no trash. False, not a fake success:
-    // callers state they fall back to a permanent remove and say so in the log.
-    return false;
-}
-
 bool LaunchDetached(const std::filesystem::path& /*executable*/,
                     const std::vector<std::string>& /*arguments*/,
                     const std::filesystem::path& /*workingDirectory*/)
@@ -218,17 +241,50 @@ bool LaunchDetached(const std::filesystem::path& /*executable*/,
     return false;
 }
 
-int LaunchDetachedGetPid(const std::filesystem::path& /*executable*/,
-                         const std::vector<std::string>& /*arguments*/,
-                         const std::filesystem::path& /*workingDirectory*/)
-{
-    GE_PLATFORM_WEB_UNAVAILABLE("launching a process");
-    return 0;
-}
-
 bool IsProcessRunning(int /*pid*/)
 {
     return false;
+}
+
+ChildProcess::~ChildProcess() = default;
+
+ChildProcess::ChildProcess(ChildProcess&& other) noexcept
+    : m_Pid(other.m_Pid)
+{
+    other.m_Pid = 0;
+}
+
+ChildProcess& ChildProcess::operator=(ChildProcess&& other) noexcept
+{
+    if (this != &other)
+    {
+        m_Pid = other.m_Pid;
+        other.m_Pid = 0;
+    }
+    return *this;
+}
+
+ChildProcess ChildProcess::Launch(const std::filesystem::path& /*executable*/,
+                                  const std::vector<std::string>& /*arguments*/,
+                                  const std::filesystem::path& /*workingDirectory*/)
+{
+    GE_PLATFORM_WEB_UNAVAILABLE("launching a process");
+    return {};
+}
+
+bool ChildProcess::IsValid() const
+{
+    return false;
+}
+
+std::optional<ProcessExitStatus> ChildProcess::PollExit()
+{
+    return std::nullopt;
+}
+
+void ChildProcess::Reset()
+{
+    m_Pid = 0;
 }
 
 bool OpenScriptWithProject(const std::filesystem::path& /*scriptPath*/,
@@ -245,29 +301,47 @@ bool OpenSourceWithProject(const std::filesystem::path& /*sourcePath*/,
     return false;
 }
 
-bool SupportsFolderPicker()
+bool SupportsFolderPicker(FolderPurpose purpose)
 {
     // Chrome/Edge ship showDirectoryPicker; Firefox and Safari do not, and
     // Brave hides it behind brave://flags/#file-system-access-api.
-    return EM_ASM_INT({ return typeof globalThis.showDirectoryPicker === 'function' ? 1 : 0; }) != 0;
+    return purpose == FolderPurpose::Contents &&
+           EM_ASM_INT({ return typeof globalThis.showDirectoryPicker === 'function' ? 1 : 0; }) != 0;
 }
 
-std::filesystem::path SelectFolder(const std::filesystem::path& /*initialPath*/)
+std::filesystem::path SelectFolder(FolderPurpose purpose, const std::filesystem::path& /*initialPath*/,
+                                   std::string* failure)
 {
+    if (purpose == FolderPurpose::Location)
+    {
+        GE_PLATFORM_WEB_UNAVAILABLE("a picker for a folder to write into (a page gets no path of the user's disk)");
+        return {};
+    }
     // initialPath is meaningless here: the browser chooses where its picker
     // opens, and a page is not allowed to point it at a path.
-    char* name = GeWebPickDirectoryIntoOpfs();
-    if (name == nullptr)
+    if (!SupportsFolderPicker(purpose))
     {
-        // Cancel and "no such API" are indistinguishable at this seam, so the
-        // message has to cover the one the user can act on.
         GE_PLATFORM_WEB_UNAVAILABLE(
             "the folder picker (it needs a Chromium-based browser: Firefox and Safari implement "
             "no showDirectoryPicker, so a project can only be opened from browser storage there)");
         return {};
     }
+    char* givenReason = nullptr;
+    const std::string name = TakeText(GeWebPickDirectoryIntoOpfs(&givenReason));
+    const std::string reason = TakeText(givenReason);
+    if (name.empty())
+    {
+        if (!reason.empty())
+        {
+            const std::string text =
+                "The folder was not imported. No other project in the browser's storage was changed. " + reason;
+            LOG_ERROR("Platform: {}", text);
+            if (failure)
+                *failure = text;
+        }
+        return {};
+    }
     std::filesystem::path imported = std::filesystem::path(Web::kProjectsMount) / name;
-    std::free(name);
     LOG_INFO("Platform: imported the picked folder into persistent storage at '{}'.",
              imported.string());
     return imported;
@@ -287,11 +361,9 @@ std::vector<std::filesystem::path> SelectFiles(const std::filesystem::path& /*in
 {
     // initialPath and the filter are meaningless here: the browser chooses
     // where its picker opens and what it lists.
-    char* root = GeWebPickFilesIntoMemfs();
-    if (root == nullptr)
+    const std::filesystem::path stagingDir = TakeText(GeWebPickFilesIntoMemfs());
+    if (stagingDir.empty())
         return {};
-    const std::filesystem::path stagingDir = root;
-    std::free(root);
 
     std::vector<std::filesystem::path> files;
     std::error_code ec;

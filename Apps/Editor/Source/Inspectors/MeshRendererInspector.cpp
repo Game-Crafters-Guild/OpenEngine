@@ -26,10 +26,10 @@
 #include "Inspectors/MaterialInspector.h"
 #include "Inspectors/MaterialInspectorSections.h"
 #include "Assets/AssetCreation.h"
+#include "Assets/ModelMaterialFiles.h"
 #include "Editor/EditorPaths.h"
 #include "UI/Controls/Button.h"
 #include "UI/InspectorSection.h"
-#include "UI/StyleProperties.h"
 #include "UI/Controls/Foldout.h"
 #include "UI/Controls/Label.h"
 #include "UndoRedo/UndoRedoService.h"
@@ -148,10 +148,8 @@ ResolveActiveMaterialAsset(const Components::MeshRenderer& mr, AssetManager& am)
         return out;
 
     const auto& importedMat = model->GetMaterial(slotIdx);
-    const std::string slotName = importedMat.Name.empty()
-        ? (modelMd.Path.stem().string() + "_material_" + std::to_string(slotIdx))
-        : std::string(importedMat.Name.c_str());
-    const std::filesystem::path matPath = modelMd.Path.parent_path() / "Materials" / (slotName + ".material");
+    const std::filesystem::path matPath =
+        Editor::ModelMaterialFilePath(modelMd.Path, modelGuid, slotIdx, importedMat, am);
 
     std::error_code ec;
     if (!std::filesystem::exists(matPath, ec))
@@ -394,36 +392,9 @@ static void BuildMeshRendererMaterialInspectorUI(const InspectorContext& ctx)
                     AssetLoadPriority::High));
         }
 
-        UIElement* matRow = InspectorUI::AddRow(ctx.Parent);
-        InspectorUI::AddLabel(matRow, "Material");
-
-        if (!displayGuid.IsNull() && ctx.PingAsset)
-        {
-            AssetMetadata matMd{};
-            if (am.GetRegistry().TryGetAssetMetadata(displayGuid, matMd) && !matMd.Path.empty())
-            {
-                auto pingBtn = std::make_unique<Button>();
-                pingBtn->AddClass("icon-button");
-                pingBtn->AddClass("pin-icon");
-                pingBtn->SetTooltip("Reveal Material in Assets");
-                auto pingAsset = ctx.PingAsset;
-                auto matPath = matMd.Path;
-                pingBtn->RegisterEventHandler(kEventButtonClick, [pingAsset, matPath](UIEvent&) { pingAsset(matPath); });
-                matRow->AddChild(std::move(pingBtn));
-            }
-        }
-
-        UIElement* matFieldContainer = InspectorUI::AddFieldContainer(matRow);
-        matFieldContainer->Style().Set(Style::FlexGrow, 1.0f);
-
-        auto matField = std::make_unique<AssetField>();
-        matField->AddClass("dropdown-asset-field");
-        matField->SetAcceptedTypes({AssetType::Material});
-        matField->SetAssetRegistry(&registry);
-        if (ctx.Thumbnails)
-            matField->SetThumbnailProvider(ctx.Thumbnails);
-        matField->SetValue(displayGuid);
-        matField->SetOnValueChanged(
+        // A click on the field reveals the material in Assets; the arrow opens the picker.
+        AssetField* matField = InspectorUI::AddAssetFieldRow(
+            ctx.Parent, "Material", displayGuid, {AssetType::Material}, &registry,
             [getWorld, e, n, undo, extras](const GUID& guid) {
                 auto* w = getWorld ? getWorld() : nullptr;
                 if (!w) return;
@@ -458,8 +429,9 @@ static void BuildMeshRendererMaterialInspectorUI(const InspectorContext& ctx)
 
                 if (edit)
                     edit->Commit();
-            });
-        matFieldContainer->AddChild(std::move(matField));
+            },
+            ctx.Thumbnails);
+        matField->SetOnReveal(ctx.PingAsset);
 
         // Inline material properties — uses the same resolution as the
         // AssetField above. Three states:
@@ -546,36 +518,9 @@ void RegisterMeshRendererInspector()
         // ---- Model asset field ----
         {
             const GUID currentModel = mr->modelAssetGuid.ToGuid();
-            UIElement* modelRow = InspectorUI::AddRow(ctx.Parent);
-            InspectorUI::AddLabel(modelRow, "Model");
-
-            // Ping button before the asset field.
-            if (!currentModel.IsNull() && ctx.PingAsset)
-            {
-                AssetMetadata modelMd{};
-                if (registry.TryGetAssetMetadata(currentModel, modelMd) && !modelMd.Path.empty())
-                {
-                    auto pingBtn = std::make_unique<Button>();
-                    pingBtn->AddClass("icon-button");
-                    pingBtn->AddClass("link-icon");
-                    auto pingAsset = ctx.PingAsset;
-                    auto modelPath = modelMd.Path;
-                    pingBtn->RegisterEventHandler(kEventButtonClick, [pingAsset, modelPath](UIEvent&) { pingAsset(modelPath); });
-                    modelRow->AddChild(std::move(pingBtn));
-                }
-            }
-
-            UIElement* modelFieldContainer = InspectorUI::AddFieldContainer(modelRow);
-            modelFieldContainer->Style().Set(Style::FlexGrow, 1.0f);
-
-            auto modelField = std::make_unique<AssetField>();
-            modelField->AddClass("dropdown-asset-field");
-            modelField->SetAcceptedTypes({AssetType::Model});
-            modelField->SetAssetRegistry(&registry);
-            if (ctx.Thumbnails)
-                modelField->SetThumbnailProvider(ctx.Thumbnails);
-            modelField->SetValue(currentModel);
-            modelField->SetOnValueChanged(
+            // A click on the field reveals the model in Assets; the arrow opens the picker.
+            AssetField* modelField = InspectorUI::AddAssetFieldRow(
+                ctx.Parent, "Model", currentModel, {AssetType::Model}, &registry,
                 [getWorld, e, n, undo, extras](const GUID& guid) {
                     auto* w = getWorld ? getWorld() : nullptr;
                     if (!w) return;
@@ -623,8 +568,9 @@ void RegisterMeshRendererInspector()
 
                     if (edit)
                         edit->Commit();
-                });
-            modelFieldContainer->AddChild(std::move(modelField));
+                },
+                ctx.Thumbnails);
+            modelField->SetOnReveal(ctx.PingAsset);
         }
 
         // ---- Editable fields ----

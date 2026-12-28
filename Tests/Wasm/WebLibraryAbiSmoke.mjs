@@ -1,7 +1,6 @@
 // The WebLibrary module's ABI under node: the exports Apps/WebLibrary/ts/src/abi.ts specifies,
 // called on the real module (WebLibraryAbiSmoke, the page module's own objects with a headless
-// boot in place of ge_create's window and device), and the call contract's cases from the
-// design (workbench designs/web/web-api.md 3.1).
+// boot in place of ge_create's window and device), and the cases of the call contract.
 //
 //   node --test-reporter=spec --test-reporter-destination=stdout \
 //        --test-reporter=junit --test-reporter-destination=C:/path/results.xml \
@@ -491,6 +490,10 @@ test('animation: an entity that is not an animated model is refused with the mes
     assert.match(lastError(), new RegExp(`^ge_animation_play: entity ${entityText(e)} is not an animated model`));
     assert.equal(abi.ge_animation_pause(e), kFailed);
     assert.match(lastError(), new RegExp(`^ge_animation_pause: entity ${entityText(e)} is not an animated model`));
+    const time = abi._malloc(4);
+    assert.equal(abi.ge_animation_time(e, time), kFailed);
+    assert.match(lastError(), new RegExp(`^ge_animation_time: entity ${entityText(e)} is not an animated model`));
+    abi._free(time);
     assert.equal(abi.ge_entity_destroy(e), kOk);
     assert.equal(abi.ge_animation_pause(e), kFailed);
     assert.match(lastError(), new RegExp(`^ge_animation_pause: entity ${entityText(e)} does not exist`));

@@ -11,6 +11,7 @@
 #include "Rendering/Core/RecomputeElision.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "TerrainGrass/GrassDrawMode.h"
+#include "TerrainGrass/GrassMotionHistory.h"
 #include "TerrainGrass/GrassPlacementModel.h"
 #include "TerrainGrass/TerrainGrassPlacementStats.h"
 #include "Types/FlatMap.h"
@@ -25,6 +26,7 @@ namespace GameEngine::Engine::Renderer
 {
 class Material;
 class RenderServices;
+struct ViewTemporalSample;
 } // namespace GameEngine::Engine::Renderer
 
 namespace GameEngine::TerrainECS
@@ -64,11 +66,33 @@ public:
                                   TerrainECS::TerrainRenderFeature& terrainFeature,
                                   Rendering::ViewId viewId,
                                   uint32 frameIndex);
+    // The previous motion endpoint of this view's grass this frame.
+    struct PreviousEndpoint
+    {
+        // The draws export a vector: the view's previous rendered frame had a reader of its motion vectors, stood
+        // on the same terrain, and read a params element that still holds that frame's wind volumes.
+        bool Valid = false;
+        // The params element whose wind volumes the previous lean takes: the previous frame's when Valid, else this
+        // frame's.
+        uint32 ParamsSlot = 0;
+    };
     // Resolves the wind of every drawn blade of this (view, frame slot) at `timeSeconds`, the view's
-    // animation clock, into the slot's wind records. Runs every frame, also when placement is elided.
+    // animation clock, into the slot's wind records. Runs every frame, also when placement is elided. Only for a
+    // valid `previous` endpoint the kernel resolves the previous lean too, at `prevTimeSeconds` (the clock of the
+    // view's previous rendered frame) under the wind volumes of `previous.ParamsSlot`; else the previous lean is
+    // the lean, and a blade costs one wind evaluation.
     void DispatchBladeWindForView(Rendering::RenderGraph::RGContext& ctx, Engine::Renderer::RenderServices& rs,
                                   TerrainECS::TerrainRenderFeature& terrainFeature, Rendering::ViewId viewId,
-                                  uint32 frameIndex, float32 timeSeconds);
+                                  uint32 frameIndex, float32 timeSeconds, float32 prevTimeSeconds,
+                                  const PreviousEndpoint& previous);
+    // Records this frame's params element for `viewId` (`frameIndex` is the device frame slot, `graphFrameIndex`
+    // RGFrame::FrameIndex) and resolves the previous endpoint against the view's previous rendered frame
+    // `previousFrame` (empty when the view has none). Writes the validity into this slot's GrassDraw block: a draw
+    // with no valid previous endpoint exports the motion sentinel. Called at declaration, after
+    // EnsurePlacementBuffersForViewRG and ShouldSkipPlacement.
+    PreviousEndpoint ResolvePreviousEndpoint(const TerrainECS::TerrainRenderFeature& terrainFeature,
+                                             Rendering::ViewId viewId, uint32 frameIndex, uint64 graphFrameIndex,
+                                             const Engine::Renderer::ViewTemporalSample* previousFrame);
     // True while the wind records of this (view, frame slot) hold what their allocation held.
     bool BladeWindNeedsZero(Rendering::ViewId viewId, uint32 frameIndex) const;
     // Fills the wind records of this (view, frame slot) with zero: a blade with a zero record has no wind.
@@ -193,7 +217,9 @@ public:
     struct alignas(16) GrassDrawParamsGPU
     {
         float RangeFitScale = 1.0f; // plan.Params.FarRadius / summary.MaxRange; 1 = fit did nothing
-        float _Pad[3] = {};
+        // 1 when the motion head's previous endpoint is valid (ResolvePreviousEndpoint); 0 exports the sentinel.
+        uint32 PreviousEndpointValid = 0;
+        float Padding[2] = {};
     };
     static_assert(sizeof(GrassDrawParamsGPU) == 16);
 
@@ -215,7 +241,7 @@ private:
     struct PlacementBuffers;
     friend struct TerrainGrassRenderFeatureTestAccess;
 
-    void EnsureBladeSegments(uint32 bladeSegments);
+    void EnsureBladeMesh(const TerrainECS::TerrainRenderFeature& terrainFeature, uint32 paramsSlot);
     void CreateBladeMesh(uint32 bladeSegments);
     bool EnsureComputePipeline(Engine::Renderer::RenderServices& rs);
     // Compiles the three placement programs and interns their pipelines, once.
@@ -308,6 +334,10 @@ private:
     // The wind of each drawn blade, once per frame, from the blades the placement left in the pool.
     Rendering::ComputePipelineId m_WindPipelineId{};
     Rendering::PipelineHandle m_WindPipeline{};
+    // The layouts follow the pipeline IDs across device rebuilds. The sets
+    // themselves are transient and belong to one dispatch.
+    Rendering::DescriptorSetDesc m_PlaceSet{{}, "TerrainGrassPlace_DS", true};
+    Rendering::DescriptorSetDesc m_WindSet{{}, "TerrainGrassWind_DS", true};
     bool m_ComputePipelinesInternAttempted = false;
     bool m_ComputePipelineAttempted = false;
 
@@ -361,6 +391,8 @@ private:
         bool GateLogState = false;
         // The input record of each visit. Evaluate copies it and does not take it, so it keeps its storage.
         Rendering::ElisionInputBlob GateInputs;
+        // The terrain of this visit's gate inputs. ResolvePreviousEndpoint compares it with the previous frame's.
+        GrassTerrainEntry PlacedTerrain{};
         // Hoisted so the per-frame blob build does not allocate.
         std::vector<uint8> TerrainParamsScratch;
         std::vector<uint8> TerrainMaterialScratch;
@@ -397,6 +429,8 @@ private:
     // An insert moves the records of the other views. Only EnsurePlacementBuffers inserts, at the first declare
     // of a view: do not keep a pointer into the map across a call to it.
     FlatMap<Rendering::ViewId, ViewPlacementScratch> m_PlacementScratch;
+    // Each view's params elements of its last frames, for the previous motion endpoint (ResolvePreviousEndpoint).
+    GrassMotionHistory m_MotionHistory;
 
     // The last budget-fit result announced at INFO. The fit runs every frame for every view, so the
     // log needs a memory or it would repeat once a frame; keying on inputs AND output rather than a

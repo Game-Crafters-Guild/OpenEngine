@@ -15,7 +15,8 @@ set(PLAYER_SOURCES
 
 # Platform-specific executable type
 if(WIN32)
-    add_executable(Player WIN32 ${PLAYER_SOURCES})
+    # The manifest makes UTF-8 the code page of the game, as it is in the Editor.
+    add_executable(Player WIN32 ${PLAYER_SOURCES} "@GE_SDK_CMAKE_DIR@/Utf8CodePage.manifest")
 elseif(APPLE)
     add_executable(Player MACOSX_BUNDLE ${PLAYER_SOURCES})
     set_target_properties(Player PROPERTIES

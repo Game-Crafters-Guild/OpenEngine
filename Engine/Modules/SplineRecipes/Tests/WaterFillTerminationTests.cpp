@@ -1,13 +1,11 @@
-// Where the filled water region STOPS, against her own IslandVignette terrain.
+// Where the filled water region STOPS, against the terrain of an authored island.
 //
 // The scene is rebuilt here rather than loaded: the same terrain size, base
-// source and modifier stack the .scene file authors, baked by the same
+// source and modifier stack the island's scene authors, baked by the same
 // TerrainModifierSystem, and the same water spline and recipe. That makes the
 // numbers this file prints the numbers the editor computes, and it makes the
-// oracles below regressions against HER case rather than against a synthetic
-// channel.
-//
-// Reference: an authored island scene, IslandVignette.falsepos-repro.scene, in a content project
+// oracles below regressions against an authored case rather than against a
+// synthetic channel.
 
 #include <gtest/gtest.h>
 
@@ -539,10 +537,10 @@ class WaterFillTermination : public ::testing::Test
 
 } // namespace
 
-// The repro itself. Prints the field where her frame shows the defect and
+// The repro itself. Prints the field where the defect would show and
 // asserts the two defect signatures are ABSENT: water never stands over its own
 // bank, and the region terminates on ground rather than at the corridor.
-TEST_F(WaterFillTermination, HerVignetteHoldsOnlyWaterItsGroundCanHold)
+TEST_F(WaterFillTermination, TheIslandHoldsOnlyWaterItsGroundCanHold)
 {
     BakeIslandTerrain();
     const Repro repro = BuildRepro(WaterRecipe());
@@ -551,7 +549,7 @@ TEST_F(WaterFillTermination, HerVignetteHoldsOnlyWaterItsGroundCanHold)
     ASSERT_GT(repro.Field.Diagnostics.WetCorners, 0u);
 
     // The hand-built grid must be the production grid, or nothing below is
-    // about her scene.
+    // about the authored scene.
     EXPECT_EQ(repro.Field.Diagnostics.WetCorners, repro.Run.Diagnostics.WetCorners);
     EXPECT_EQ(repro.Field.Diagnostics.OverBankCorners, repro.Run.Diagnostics.OverBankCorners);
     EXPECT_EQ(repro.Field.Diagnostics.DrySeeds, repro.Run.Diagnostics.DrySeeds);
@@ -665,7 +663,7 @@ TEST_F(WaterFillTermination, HerVignetteHoldsOnlyWaterItsGroundCanHold)
     // A wet corner 4-adjacent to a corner OUTSIDE the corridor is the region
     // being cut by MaxHalfWidth. That is only honest where the ground out there
     // is at or above the water; otherwise it is a vertical face of water over
-    // open ground, which is what she photographed.
+    // open ground.
     uint32 midAir = 0;
     float32 worstWall = 0.0f;
     for (uint32 cz = 0; cz < repro.Grid.CountZ; ++cz)
@@ -735,9 +733,9 @@ TEST_F(WaterFillTermination, WideningTheCorridorNoLongerGrowsTheWater)
         {
             atTwelve = d.WetCorners;
             ASSERT_GT(atTwelve, 0u);
-            // Her authored reach really is too small for this run: 3,328 samples
-            // are refused for want of a bank inside it, which is what the
-            // UnseenBankCorners warning now tells her.
+            // The authored reach is too small for this run: 3,328 samples are
+            // refused for want of a bank inside it, which is what the
+            // UnseenBankCorners warning says.
             EXPECT_GT(d.UnseenBankCorners, 0u);
             continue;
         }

@@ -1,0 +1,49 @@
+GameEngine overlay patch for yoga 3.2.1.
+
+algorithm: resolve a length or percent flex basis on every visit.
+
+computeFlexBasisForChild (yoga/algorithm/CalculateLayout.cpp) resolves a
+defined flex basis only when the child's computed basis is unset (a node's
+first layout, or after a dirty mark), or, with the WebFlexBasis experimental
+feature, once per layout pass. A percent basis resolves against the
+container's main size, so it is stale whenever the container's size changes
+after the first visit:
+- across passes: a row laid out at 255 px and then at 600 px keeps its
+  flex: 0 0 45% item at 114.75 px (CSS: 270 px), until a dirty mark;
+- inside one pass (also with WebFlexBasis): a flex: 1 0 auto container beside
+  a 100 px item is measured at the row's width and then laid out at its
+  flexed width, and keeps the basis of the measurement: its flex: 0 0 50%
+  child is 127.5 px at 255 px (CSS: 77.5 px).
+Resolving the basis is arithmetic: the same value for a length basis, the
+container's current share for a percent basis. No measure function runs.
+
+Upstream: facebook/yoga abc8ae8aec ("Recompute a flex basis once its
+container has an exact main size", #2139, 2 Dec 2026, after v3.2.1) changes
+this condition under WebFlexBasis only; it keeps the per-pass cache for a
+container that is not yet at an exact main size.
+
+--- a/yoga/algorithm/CalculateLayout.cpp
++++ b/yoga/algorithm/CalculateLayout.cpp
+@@ -96,15 +96,13 @@
+       child->hasDefiniteLength(Dimension::Height, ownerHeight);
+ 
+   if (resolvedFlexBasis.isDefined() && yoga::isDefined(mainAxisSize)) {
+-    if (child->getLayout().computedFlexBasis.isUndefined() ||
+-        (child->getConfig()->isExperimentalFeatureEnabled(
+-             ExperimentalFeature::WebFlexBasis) &&
+-         child->getLayout().computedFlexBasisGeneration != generationCount)) {
+-      const FloatOptional paddingAndBorder = FloatOptional(
+-          paddingAndBorderForAxis(child, mainAxis, direction, ownerWidth));
+-      child->setLayoutComputedFlexBasis(
+-          yoga::maxOrDefined(resolvedFlexBasis, paddingAndBorder));
+-    }
++    // A length or percent flex basis resolves against the container's main
++    // size on every visit: the container can be measured at one size and laid
++    // out at another, in one pass or across passes.
++    const FloatOptional paddingAndBorder = FloatOptional(
++        paddingAndBorderForAxis(child, mainAxis, direction, ownerWidth));
++    child->setLayoutComputedFlexBasis(
++        yoga::maxOrDefined(resolvedFlexBasis, paddingAndBorder));
+   } else if (isMainAxisRow && isRowStyleDimDefined) {
+     // The width is definite, so use that as the flex basis.
+     const FloatOptional paddingAndBorder =

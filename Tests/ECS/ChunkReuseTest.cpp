@@ -1,6 +1,6 @@
 // An archetype table under structural churn reuses the chunks that removals empty: every chunk but
 // the last is full, a frame of steady churn allocates no chunk after warm-up, and a drained table
-// holds no chunk for iteration to walk. The World patterns are the shapes counted in GE-366.
+// holds no chunk for iteration to walk.
 
 #include "ECS/Archetype/ArchetypeTable.h"
 #include "ECS/ECSTemplates.h"
@@ -88,6 +88,23 @@ void ToggleComponent(World& world, EntityHandle handle, uint8_t& mask, int bit)
     mask = static_cast<uint8_t>(mask ^ (1u << bit));
 }
 
+// The rows of all archetypes: one for each entity that has a component.
+std::size_t CountRows(const World& world)
+{
+    std::size_t rows = 0;
+    for (const Archetype* archetype : world.GetAllArchetypes())
+        rows += archetype->GetEntityCount();
+    return rows;
+}
+
+void AddOrRemovePosition(World& world, EntityHandle entity, bool adds)
+{
+    if (adds)
+        world.AddComponentImmediate(entity, ChurnPosition{1.0f, 2.0f});
+    else
+        world.RemoveComponentImmediate<ChurnPosition>(entity);
+}
+
 // Table rows named by entity index, so that a removal can find any entity while rows move.
 void AddRow(ArchetypeTable& table, std::vector<EntityLocation>& locations, uint32_t index)
 {
@@ -168,6 +185,55 @@ TEST(ChunkReuse, AddRemoveComponentAllocatesNoChunkAfterWarmUp)
     ASSERT_NE(withPayload, nullptr);
     EXPECT_EQ(base->GetChunkCount(), ChunksNeeded(*base));
     EXPECT_EQ(withPayload->GetChunkCount(), 0u);
+}
+
+// Denies one allocation of a component add, then of its removal: the first one, then the second, until no allocation is
+// left to deny. An entity whose move is refused keeps its one row and its values. The move works when memory is back.
+TEST(ChunkReuse, AMoveThatGetsNoMemoryLeavesTheEntityInItsOneRow)
+{
+    constexpr uint32_t kMostAllocations = 1000;
+    for (const bool adds : {true, false})
+    {
+        SCOPED_TRACE(adds ? "add" : "remove");
+        uint32_t refusals = 0;
+        bool isDenied = true;
+        for (uint32_t match = 1; isDenied; ++match)
+        {
+            ASSERT_LE(match, kMostAllocations);
+            SCOPED_TRACE(match);
+            // Its own world, because a world keeps the archetypes and the plan of an earlier move.
+            World world(nullptr);
+            world.RegisterComponents<ChurnPosition, ChurnPayload>();
+            const EntityHandle entity = world.CreateHandle(ChurnPayload{7, 0.5f});
+            if (!adds)
+                AddOrRemovePosition(world, entity, true);
+            bool isRefused = false;
+            {
+                const Memory::Testing::ScopedAllocationFault fault(0, match, Memory::Testing::FaultRepeat::Once);
+                try
+                {
+                    AddOrRemovePosition(world, entity, adds);
+                }
+                catch (const std::bad_alloc&)
+                {
+                    isRefused = true;
+                }
+                isDenied = fault.Fired();
+            }
+            ASSERT_EQ(isRefused, isDenied);
+            ASSERT_EQ(CountRows(world), 1u);
+            if (isRefused)
+            {
+                ++refusals;
+                ASSERT_EQ(world.HasComponent<ChurnPosition>(entity), !adds);
+                AddOrRemovePosition(world, entity, adds);
+                ASSERT_EQ(CountRows(world), 1u);
+            }
+            ASSERT_EQ(world.HasComponent<ChurnPosition>(entity), adds);
+            ASSERT_EQ(world.GetComponent<ChurnPayload>(entity)->Value, 7);
+        }
+        EXPECT_GT(refusals, 1u);
+    }
 }
 
 // 10,000 static entities; 100 projectiles spawn a frame and each lives 10 frames.

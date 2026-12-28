@@ -6,7 +6,7 @@ export const tools: ToolDef[] = [
   proxyTool({
     name: "open_asset",
     category: "assets",
-    description: "Open an asset in the appropriate editor panel (.timeline, .glsl shader graph, .graph, animation, etc.). Returns openMs for graph assets.",
+    description: "Open an asset in its editor panel: .scribe (Scribe), .timeline, .clipset and animation files (.anim, .animation, .fbx, .gltf, .glb), graph files (.graph, .animgraph) and shader-graph .glsl. Returns openMs for graph assets.",
     schema: { path: z.string().describe("Absolute or project-relative path to the asset file") },
   }),
 
@@ -33,5 +33,15 @@ export const tools: ToolDef[] = [
     category: "assets",
     description: "Get Asset View preview state: video decode/upload flags, texture resource name, preview path. Use after select_asset.",
     schema: {},
+  }),
+
+  proxyTool({
+    name: "publish_package",
+    category: "assets",
+    description: "Show what a publish of a package changes for the people who use it: assets added, removed, renamed, or with other import settings. With write: true, also write its Assets/.assetmanifest, the file that gives each asset the same GUID everywhere. Call it without write first.",
+    schema: {
+      package: z.string().describe("The name in the package's package.json"),
+      write: z.boolean().optional().describe("If true, write the manifest (default false)"),
+    },
   }),
 ];

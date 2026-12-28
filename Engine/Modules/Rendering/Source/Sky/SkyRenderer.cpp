@@ -1,6 +1,7 @@
 #include "Rendering/Sky/SkyRenderer.h"
 
 #include "StarCatalog.h"
+#include "Types/PathUtils.h"
 
 #include "Rendering/Common/Utils.h"
 #include "Rendering/Core/Device.h"
@@ -11,6 +12,7 @@
 #include "Rendering/Sky/SkyViewLutAltitude.h"
 #include "Rendering/Materials/Shader/ShaderLayoutShape.h"
 
+#include "FileSystem/SharedFileRead.h"
 #include "Image/Decode.h"
 #include "Logger/Logger.h"
 #include "Mathematics/Vector4.h"
@@ -22,7 +24,6 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <vector>
 
 namespace GameEngine
@@ -35,29 +36,32 @@ namespace
 // Must match SkyRenderNode / sky_render.frag: skyboxParams.y < 0 selects procedural sky LUT sampling.
 constexpr float kSkyHdriProceduralSentinel = -1.0f;
 
-// Reads a whole file in one sized read. False when it cannot be opened or read.
-bool ReadWholeFile(const std::filesystem::path& path, std::vector<uint8_t>& outBytes)
+// A computed LUT rests at ShaderResource between frames, also when it is stale. Before the first dispatch it holds no
+// texels, and the graph takes its content as undefined.
+constexpr ResourceState LutStateBetweenFrames(bool computed)
 {
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
-    if (!file)
-        return false;
-    const std::streamoff size = file.tellg();
-    if (size < 0)
-        return false;
-    outBytes.resize(static_cast<size_t>(size));
-    file.seekg(0);
-    return static_cast<bool>(file.read(reinterpret_cast<char*>(outBytes.data()), static_cast<std::streamsize>(size)));
+    return computed ? ResourceState::ShaderResource : ResourceState::Common;
 }
+
+} // namespace
+
+Image::Image8 DecodeSkyPicture(const std::filesystem::path& path)
+{
+    ByteBuffer fileBytes;
+    if (!ReadFileBytesShared(path, fileBytes))
+        return {};
+    return Image::Decode8({fileBytes.Data(), fileBytes.Size()}, PathToNativeUtf8(path), Image::DecodeChannels::Rgba);
+}
+
+namespace
+{
 
 TextureHandle LoadSkyTexture2D(IDevice* device, const std::filesystem::path& path, TextureFormat format, const char* debugName)
 {
     if (!device)
         return {};
 
-    std::vector<uint8_t> fileBytes;
-    if (!ReadWholeFile(path, fileBytes))
-        return {};
-    const Image::Image8 decoded = Image::Decode8(fileBytes, path.string(), Image::DecodeChannels::Rgba);
+    const Image::Image8 decoded = DecodeSkyPicture(path);
     if (!decoded.Valid)
         return {};
 
@@ -258,7 +262,7 @@ TextureHandle SkyRenderer::EnsureMoonFullTexture()
         Logger::Log::Warning("SkyRenderer: moon texture not loaded (resolved '{}', install "
                              "assets root '{}') — the moon will not render. The build stages "
                              "it next to the executable; check the staged Assets tree.",
-                             path.string(), m_Config.installAssetsRoot.string());
+                             PathToUtf8(path), PathToUtf8(m_Config.installAssetsRoot));
         m_MoonFullTexture = CreateSolidSkyTexture2D(m_Device, 0x00000000u, TextureFormat::RGBA8_SRGB, "SkyMoonFallbackTransparent");
     }
     return m_MoonFullTexture;
@@ -329,13 +333,25 @@ TextureHandle SkyRenderer::CreateSkyViewLut(const char* debugName) const
     return m_Device->CreateTexture(d);
 }
 
-RenderGraph::RGTexture SkyRenderer::ImportSurfaceSkyViewLut(RenderGraph::RGFrame& frame) const
+RenderGraph::RGTexture SkyRenderer::ImportSkyViewLut(RenderGraph::RGFrame& frame, SkyViewLut lut) const
 {
-    // A computed LUT rests at ShaderResource after its pass; an uncomputed one holds no texels yet.
+    const bool surface = lut == SkyViewLut::Surface;
+    // The format makes the LUT readable by the render graph's readback (capture_resource).
     return frame.ImportExternalTexture(
-        "Sky_View_LUT_Surface", m_SurfaceSkyViewLutTex,
-        m_SurfaceSkyViewLutState.IsComputed() ? ResourceState::ShaderResource : ResourceState::Common,
-        SkyViewLutFormat(m_Device->PreferredShaderSource()));
+        surface ? "Sky_View_LUT_Surface" : "Sky_View_LUT", surface ? m_SurfaceSkyViewLutTex : m_SkyViewLutTex,
+        LutStateBetweenFrames(SkyViewLutState(lut).IsComputed()), SkyViewLutFormat(m_Device->PreferredShaderSource()));
+}
+
+RenderGraph::RGTexture SkyRenderer::ImportTransmittanceLut(RenderGraph::RGFrame& frame) const
+{
+    return frame.ImportExternalTexture("Sky_Transmittance_LUT", m_TransmittanceLutTex,
+                                       LutStateBetweenFrames(m_TransmittanceComputed));
+}
+
+RenderGraph::RGTexture SkyRenderer::ImportMultiscatterLut(RenderGraph::RGFrame& frame) const
+{
+    return frame.ImportExternalTexture("Sky_Multiscatter_LUT", m_MultiscatterLutTex,
+                                       LutStateBetweenFrames(m_MultiscatterComputedOnce));
 }
 
 RenderGraph::RGBuffer SkyRenderer::ImportSkyHorizonMean(RenderGraph::RGFrame& frame)
@@ -362,16 +378,16 @@ bool SkyRenderer::Initialize(IDevice* device, const Config& config)
     m_TransmittanceComputed = false;
 
     // Every reader filters the sky-view LUT linearly, so an RGBA32F LUT needs a device that filters
-    // 32-bit floats. Vulkan and Metal always report that they do (the capability defaults to true);
-    // only WebGPU reports the optional float32-filterable feature, and a WebGPU device that loads
-    // SPIR-V kernels without it would sample the LUT as black. Refuse that device here, by name.
+    // 32-bit floats. Vulkan reports true by default. Metal and WebGPU report what the device can do,
+    // and a device that loads SPIR-V kernels without it would sample the LUT as black. Refuse that
+    // device here, by name.
     const TextureFormat skyViewFormat = SkyViewLutFormat(m_Device->PreferredShaderSource());
     if (skyViewFormat == TextureFormat::R32G32B32A32_FLOAT && !m_Device->GetCapabilities().supportsFilterableFloat32)
     {
         Logger::Log::Error("SkyRenderer: this device loads SPIR-V kernels but cannot filter 32-bit float textures "
-                           "(WebGPU feature 'float32-filterable' is missing), and the sky-view LUT is RGBA32F. The "
-                           "physical sky is not supported on this device: use an adapter that offers "
-                           "float32-filterable, or a backend that loads WGSL kernels.");
+                           "(RenderingDeviceCapabilities::supportsFilterableFloat32 is false), and the sky-view LUT "
+                           "is RGBA32F. The physical sky is not supported on this device: use a device that filters "
+                           "32-bit float textures, or a backend that loads WGSL kernels.");
         return false;
     }
 
@@ -834,17 +850,13 @@ void SkyRenderer::SetCamera(const CameraState& camera)
     m_Camera = camera;
 }
 
-// Earth's atmosphere on a crisp clear day: Hillaire 2020's Earth ("A Scalable and Production Ready
-// Sky and Atmosphere Rendering Technique", table 1, after Bruneton's reference) with the aerosol of
-// a crisp clear day, optical depth 0.06 at 550 nm, in place of the paper's pristine 0.0053: a deep
-// blue zenith over a light haze at the horizon. The hazier days are the presets an aerosol setting
-// will carry: a generic clear day at 0.10 and the satellite record's typical day at 0.15 (its
-// multiannual global mean is 0.13 to 0.14 over the oceans and 0.19 over land; MODIS, Remer et al.
-// 2008, JGR 113, D14S07). Per-metre coefficients at sea level, scale heights in metres, ozone as a
-// tent between 10 and 40 km.
+// Earth's atmosphere with an authorable aerosol model: Hillaire 2020's Rayleigh and ozone profiles
+// (table 1, after Bruneton's reference) paired with exponential Mie aerosol driven by optical depth
+// at 550 nm, Angstrom wavelength exponent, and single-scattering albedo (SkyAerosol.h). Per-meter
+// coefficients at sea level, scale heights in meters, ozone as a tent between 10 and 40 km.
 // On a planet the heights scale by the atmosphere's height over Earth's and the coefficients by its
 // inverse, so every column's optical depth is Earth's. On the flat planet the scale is exactly 1.
-void SkyRenderer::FillDefaultAtmosphere(AtmosphereParametersGPU& atmo, const SkyPlanet& planet)
+void SkyRenderer::FillAtmosphere(AtmosphereParametersGPU& atmo, const SkyPlanet& planet, const SkyAerosol& aerosol)
 {
     const float scale = planet.AtmosphereScale();
     atmo.planetRadius = planet.Radius;
@@ -853,21 +865,40 @@ void SkyRenderer::FillDefaultAtmosphere(AtmosphereParametersGPU& atmo, const Sky
     atmo.planetCenter = planet.Center - Mathematics::WorldPosition{};
     atmo.planetCenterStd140Pad = 0.0f;
     atmo.rayleighScaleHeight = 8000.0f * scale;
-    atmo.mieScaleHeight = 1200.0f * scale;
+    atmo.mieScaleHeight = SkyAerosol::kMieScaleHeightMeters * scale;
     atmo.betaRayleigh[0] = 5.802e-6f / scale;
     atmo.betaRayleigh[1] = 13.558e-6f / scale;
     atmo.betaRayleigh[2] = 33.100e-6f / scale;
-    // Mie extinction 0.06 / 1200 m = 5e-5 per metre at 550 nm, at the paper's single-scattering
-    // albedo, 0.9 (absorption is the extinction less the scattering), and falling with wavelength as
-    // (lambda / 550 nm)^-1.6, the Angstrom exponent of an aerosol of mostly fine particles, sampled at
-    // the 680, 550 and 440 nm the Rayleigh coefficients are given at. A grey aerosol greys the sky:
-    // this one scatters blue 43 % more than green, red 29 % less.
-    atmo.betaMie[0] = 3.20463e-5f / scale;
-    atmo.betaMie[1] = 4.5e-5f / scale;
-    atmo.betaMie[2] = 6.43085e-5f / scale;
-    atmo.mieAbsorption[0] = 3.56071e-6f / scale;
-    atmo.mieAbsorption[1] = 5.0e-6f / scale;
-    atmo.mieAbsorption[2] = 7.14539e-6f / scale;
+    // Mie extinction ext_550 = AOD / 1200 m scaled across (680, 550, 440) nm by (lambda / 550)^(-alpha),
+    // split into scattering (omega_0) and absorption (1 - omega_0). CrispDay emits the exact shipped
+    // sea-level literals so default scenes match bit-for-bit.
+    if (aerosol == SkyAerosol::CrispDay())
+    {
+        atmo.betaMie[0] = 3.20463e-5f / scale;
+        atmo.betaMie[1] = 4.5e-5f / scale;
+        atmo.betaMie[2] = 6.43085e-5f / scale;
+        atmo.mieAbsorption[0] = 3.56071e-6f / scale;
+        atmo.mieAbsorption[1] = 5.0e-6f / scale;
+        atmo.mieAbsorption[2] = 7.14539e-6f / scale;
+    }
+    else
+    {
+        assert(std::isfinite(aerosol.AngstromExponent));
+        assert(aerosol.SingleScatteringAlbedo == SkyAerosol::kSingleScatteringAlbedo);
+        const double aod = static_cast<double>(SanitisedAerosolOpticalDepth(aerosol.OpticalDepth550));
+        const double alpha = static_cast<double>(aerosol.AngstromExponent);
+        constexpr double omega0 = 0.9;
+        const double ext550 = aod / static_cast<double>(SkyAerosol::kMieScaleHeightMeters);
+        const auto fillChannel = [&](int c, double wavelengthNm)
+        {
+            const double ext = ext550 * std::pow(wavelengthNm / 550.0, -alpha);
+            atmo.betaMie[c] = static_cast<float>(ext * omega0) / scale;
+            atmo.mieAbsorption[c] = static_cast<float>(ext * (1.0 - omega0)) / scale;
+        };
+        fillChannel(0, 680.0);
+        fillChannel(1, 550.0);
+        fillChannel(2, 440.0);
+    }
     // Ozone per linear-sRGB channel. The paper samples the cross section at 680, 550 and 440 nm
     // (0.650, 1.881, 0.085)e-6, but the Chappuis band peaks at 600 nm, between the red and green
     // samples, so that under-weights red and turns the twilight zenith violet. These are the same

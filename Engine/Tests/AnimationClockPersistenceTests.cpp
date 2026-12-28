@@ -14,6 +14,7 @@
 #include <gtest/gtest.h>
 
 #include "Core/Time.h"
+#include "ECS/SimulationClock.h"
 #include "Engine/Rendering/RenderServices.h"
 
 #include <cmath>
@@ -33,10 +34,17 @@ constexpr double kScrollAnimationPeriodSeconds = 1000.0;
 // stay byte-reproducible.
 constexpr float kReplayStep = 1.0f / 60.0f;
 
+// One frame whose world runs at its own pace. AnimationClockWorldRateTests.cpp has the other rates.
+void PumpFrame(float measuredDelta)
+{
+    Time::Detail::SetFrameDeltaTime(measuredDelta);
+    Time::Detail::AdvanceAnimationClock(1.0);
+}
+
 void PumpFrames(int count, float measuredDelta)
 {
     for (int i = 0; i < count; ++i)
-        Time::Detail::SetFrameDeltaTime(measuredDelta);
+        PumpFrame(measuredDelta);
 }
 } // namespace
 
@@ -101,9 +109,9 @@ TEST(AnimationClockPersistence, DeterministicStepOverridesMeasuredDelta)
 
     const double before = Time::GetCumulativeSeconds();
     // Wildly varying measured deltas — all must be ignored while the step is pinned.
-    Time::Detail::SetFrameDeltaTime(5.0f);
-    Time::Detail::SetFrameDeltaTime(0.0f);
-    Time::Detail::SetFrameDeltaTime(0.3f);
+    PumpFrame(5.0f);
+    PumpFrame(0.0f);
+    PumpFrame(0.3f);
     const double after = Time::GetCumulativeSeconds();
 
     EXPECT_NEAR(after - before, 3.0 * static_cast<double>(kReplayStep), 1e-9)
@@ -119,12 +127,12 @@ TEST(AnimationClockPersistence, MeasuredDeltaDrivesClockAndNegativesClampToZero)
     Time::SetDeterministicStep(std::nullopt);
 
     const double before = Time::GetCumulativeSeconds();
-    Time::Detail::SetFrameDeltaTime(0.25f);
-    Time::Detail::SetFrameDeltaTime(0.25f);
+    PumpFrame(0.25f);
+    PumpFrame(0.25f);
     EXPECT_NEAR(Time::GetCumulativeSeconds() - before, 0.5, 1e-6);
 
     const double beforeNeg = Time::GetCumulativeSeconds();
-    Time::Detail::SetFrameDeltaTime(-1.0f);
+    PumpFrame(-1.0f);
     EXPECT_NEAR(Time::GetCumulativeSeconds() - beforeNeg, 0.0, 1e-12)
         << "a negative measured delta must not rewind the cumulative clock";
 }
@@ -135,12 +143,11 @@ TEST(AnimationClockPersistence, MeasuredDeltaDrivesClockAndNegativesClampToZero)
 // real Time delta reported by GetDeltaTime() stays the true measured value.
 TEST(AnimationClockPersistence, LargeFrameHitchIsCappedForAnimationClockOnly)
 {
-    // Mirrors the file-local kMaxAnimationDeltaSeconds in Time.cpp.
-    constexpr double kMaxAnimationDelta = 0.25;
+    constexpr double kMaxAnimationDelta = ECS::SimulationClock::kMaxFrameDeltaSeconds;
     Time::SetDeterministicStep(std::nullopt);
 
     const double before = Time::GetCumulativeSeconds();
-    Time::Detail::SetFrameDeltaTime(5.0f); // a 5-second shader-compile hitch
+    PumpFrame(5.0f); // a 5-second shader-compile hitch
     const double after = Time::GetCumulativeSeconds();
 
     EXPECT_NEAR(after - before, kMaxAnimationDelta, 1e-6)
@@ -159,8 +166,7 @@ TEST(AnimationClockPersistence, ScrollClockWrapsAtPeriod)
     // Drive well past one wrap period using in-range deltas (below the hitch cap,
     // so each is applied in full).
     const int frames = static_cast<int>(kScrollAnimationPeriodSeconds / 0.2) + 100;
-    for (int i = 0; i < frames; ++i)
-        Time::Detail::SetFrameDeltaTime(0.2f);
+    PumpFrames(frames, 0.2f);
 
     const double cumulative = Time::GetCumulativeSeconds();
     ASSERT_GT(cumulative, kScrollAnimationPeriodSeconds);

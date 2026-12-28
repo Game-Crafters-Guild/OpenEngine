@@ -27,7 +27,8 @@ namespace GameEngine::Engine::Renderer::Pipeline::Nodes
 // When sampleCount > 1 runs depth_resolve.comp (sampler2DMS → image2D R32F).
 // When sampleCount == 1 runs depth_copy.comp (sampler2D D32 → image2D R32F).
 //
-// Must appear after DepthPrepass and before any depth-sampling node.
+// Must appear after DepthPrepass, after ScatterB in a pipeline that culls by occlusion (its depth recover
+// completes the depth this node copies), and before any depth-sampling node.
 //
 // The instance that publishes View.DepthResolved also publishes View.OccluderDepthResolved, the
 // depth GTAO and the world pass's contact shadows read. When the view has non-occluding prepass
@@ -36,8 +37,10 @@ namespace GameEngine::Engine::Renderer::Pipeline::Nodes
 //   - View.OccluderDepthResolved: taken before the heads draw, so the blades neither occlude nor
 //     darken GTAO and the contact shadows;
 //   - View.DepthResolved: taken after them, so every other reader (the ocean surface and its
-//     underwater composite, the fogs, SSR, the transparents, the HZB) sees the depth the colour
-//     shows. A reader that decides visibility from this depth would otherwise draw over the blades.
+//     underwater composite, the fogs, SSR, the transparents) sees the depth the colour shows. A
+//     reader that decides visibility from this depth would otherwise draw over the blades.
+// The occlusion pyramid reads neither copy: phase B of the cull needs it before the view depth is complete, so
+// HZBBuildNode draws the heads on a copy of its own.
 // Without heads it copies once and publishes that copy under both names. When a world draw writes its
 // own depth in the colour pass instead (opaque grass, which has no prepass head by default), the
 // pipeline has it copy the depth once more after that pass (RetakeAfterColourPass).
@@ -77,7 +80,7 @@ class DepthResolveNode final : public IRenderPipelineNode
 
     // Copies the view depth again after the opaque colour pass and publishes it as View.DepthResolved, when a
     // world draw of the view wrote its own depth in that pass (opaque grass without a prepass head). The
-    // pipeline calls it after its last colour-pass node, so every later reader sees what the colour pass drew.
+    // pipeline calls it after its last WorldRender node, so every later reader sees what the colour pass drew.
     void RetakeAfterColourPass(ViewDeclare& d);
 
   private:
@@ -115,8 +118,8 @@ class DepthResolveNode final : public IRenderPipelineNode
 };
 
 // Sets `resolve` up as the copy published as View.DepthResolvedPostOcean: the view depth after
-// every world depth writer (the phase-B recover, forward draws that write their own depth, the
-// water). The ocean surface step declares it after the water; the reflections and the fog declare it
+// every world depth writer (forward draws that write their own depth, the water).
+// The ocean surface step declares it after the water; the reflections and the fog declare it
 // through DeclarePostWorldDepth, so a view copies that depth at most once per frame.
 void InitializePostWorldDepthResolve(DepthResolveNode& resolve, std::string nodeId);
 
@@ -124,4 +127,8 @@ void InitializePostWorldDepthResolve(DepthResolveNode& resolve, std::string node
 // the copy `resolve` (set up by InitializePostWorldDepthResolve) declares here. Invalid only when
 // the view has no depth to copy.
 Rendering::RenderGraph::RGTexture DeclarePostWorldDepth(ViewDeclare& d, DepthResolveNode& resolve);
+
+// The scene's depth for a step that reads it after the world: View.DepthResolvedPostOcean where a
+// node published it this frame, else View.DepthResolved. Declares no pass.
+Rendering::RenderGraph::RGTexture ResolveSceneDepth(ViewDeclare& d);
 } // namespace GameEngine::Engine::Renderer::Pipeline::Nodes

@@ -231,3 +231,28 @@ TEST(ReferenceFieldTests, AMissingAssetIsNotRevealable)
     MouseUpOn(field, NameLabel(field));
     EXPECT_EQ(reveals, 0);
 }
+
+// A reference by path alone has no GUID, so the field takes the path to say what is missing and to offer the clear.
+TEST(ReferenceFieldTests, APathThatNamesNoAssetShowsMissingAndCanBeCleared)
+{
+    AssetField field;
+    int changes = 0;
+    field.SetOnValueChanged([&changes](const GUID& value) { changes += value.IsNull() ? 1 : 100; });
+    field.SetValue(GUID::Null());
+    field.SetMissingPath("Textures/lost.png");
+
+    EXPECT_EQ(NameLabel(field).GetText(), "Missing asset");
+    EXPECT_NE(NameLabel(field).GetTooltip().find("Textures/lost.png"), std::string::npos);
+    EXPECT_EQ(changes, 0);
+
+    UIElement* clear = ChildWithClass(field, "asset-field-clear");
+    ASSERT_NE(clear, nullptr);
+    ASSERT_FALSE(clear->HasClass("hidden"));
+    MouseUpOn(*clear, *clear);
+    EXPECT_EQ(changes, 1);
+    EXPECT_EQ(NameLabel(field).GetText(), "None");
+
+    field.SetMissingPath("Textures/lost.png");
+    field.SetValue(GUID::Null());
+    EXPECT_EQ(NameLabel(field).GetText(), "None") << "SetValue ends the missing state";
+}

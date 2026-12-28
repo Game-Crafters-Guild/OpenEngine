@@ -8,7 +8,7 @@ set(_out "${WORK}/out")
 string(ASCII 12 _form_feed)
 foreach(_port IN ITEMS ez-tree-upstream diharaw-volumetric-fog-upstream
         sanielx-height-fog-upstream mirzabeig-gpu-fog-particles-upstream
-        crest-ocean-upstream godot-visual-shader-upstream renderdoc-app-api-upstream)
+        crest-ocean-upstream renderdoc-app-api-upstream)
     file(WRITE "${_share}/${_port}/copyright" "Fixture permission text.${_form_feed}\n")
 endforeach()
 # NUL bytes at the start, in a run and at the end, and a notice of NUL bytes only. A CMake

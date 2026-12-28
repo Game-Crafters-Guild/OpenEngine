@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include "InspectorRegistry.h"
+#include "Inspectors/EditWindows/EntityEditWindows.h"
 #include "Terrain/TerrainRule/TerrainRuleAddPicker.h"
 #include "Terrain/TerrainRule/TerrainRuleEdit.h"
 
@@ -18,12 +19,15 @@
 #include "ECS/Entity.h"
 #include "ECS/World.h"
 #include "EditorChangeNotifications.h"
+#include "Input/InputSystem.h"
+#include "Input/KeyCodes.h"
 #include "Panels/ConfirmActionModal.h"
 #include "TerrainECS/TerrainDefaultSurfaceRules.h"
 #include "TerrainECS/TerrainService.h"
 #include "TerrainECS/TerrainSurface/TerrainSurfaceRulePresets.h"
 #include "UI/Controls/Label.h"
 #include "UI/UIElement.h"
+#include "UI/UIManager.h"
 #include "UndoRedo/UndoRedoService.h"
 
 #include <algorithm>
@@ -269,6 +273,75 @@ TEST_F(TerrainRuleAddPickerTest, StartingFromARuleSetAsksBeforeItReplacesTheRule
 
     undo.Undo();
     EXPECT_TRUE(SameBytes(Rules(entity), authored)) << "one undo did not restore the rules";
+}
+
+TEST_F(TerrainRuleAddPickerTest, ReplaceRulesConfirmationIgnoresEnterAndNumPadEnter)
+{
+    TerrainSurfaceRulesEffect authored = TerrainECS::MakeDefaultPlanetSurfaceRules(-3000.0f, 3000.0f);
+    authored.Rules[0].Strength = 0.5f;
+    const ECS::EntityHandle entity = world.Create(authored).GetHandle();
+    const Choice desert{Choice::Kind::RuleSet, PresetIndex("Desert", TerrainDomain::Spherical)};
+
+    UIManager ui{nullptr};
+    ui.SetRoot(std::make_unique<UIElement>("div"));
+    UIElement* root = ui.GetRootElement();
+    ASSERT_NE(root, nullptr);
+
+    ApplyTerrainRuleAddChoice(MakeEditTarget(ContextFor(entity)), desert, BlockFor(entity), *root);
+    ConfirmActionModal* question = FindModal(*root);
+    ASSERT_NE(question, nullptr);
+    ASSERT_TRUE(question->IsVisible());
+    ui.DrainDeferredActionsOnce();
+
+    EXPECT_TRUE(ui.OnKey(Input::kKeyCode_Enter, Input::kKeyActionPress, 0));
+    EXPECT_TRUE(question->IsVisible());
+    EXPECT_TRUE(SameBytes(Rules(entity), authored));
+    EXPECT_EQ(undo.GetUndoCount(), 0u);
+
+    EXPECT_TRUE(ui.OnKey(Input::kKeyCode_NumPadEnter, Input::kKeyActionPress, 0));
+    EXPECT_TRUE(question->IsVisible());
+    EXPECT_TRUE(SameBytes(Rules(entity), authored));
+    EXPECT_EQ(undo.GetUndoCount(), 0u);
+
+    EXPECT_TRUE(ui.OnKey(Input::kKeyCode_Escape, Input::kKeyActionPress, 0));
+    EXPECT_EQ(FindModal(*root), nullptr);
+    EXPECT_TRUE(SameBytes(Rules(entity), authored));
+    EXPECT_EQ(undo.GetUndoCount(), 0u);
+}
+
+// The question is for one object of one open scene. In another scene the same handle is another object.
+TEST_F(TerrainRuleAddPickerTest, TheQuestionEndsWithItsObject)
+{
+    const TerrainSurfaceRulesEffect authored = TerrainECS::MakeDefaultPlanetSurfaceRules(-3000.0f, 3000.0f);
+    const Choice desert{Choice::Kind::RuleSet, PresetIndex("Desert", TerrainDomain::Spherical)};
+    UIManager ui{nullptr};
+    ui.SetRoot(std::make_unique<UIElement>("div"));
+    UIElement* root = ui.GetRootElement();
+    Editor::EntityEditWindows windows;
+    const auto ask = [&](ECS::EntityHandle entity)
+    {
+        InspectorContext ctx = ContextFor(entity);
+        windows.Serve(ctx);
+        ApplyTerrainRuleAddChoice(MakeEditTarget(ctx), desert, BlockFor(entity), *root);
+        return FindModal(*root);
+    };
+
+    const ECS::EntityHandle entity = world.Create(authored).GetHandle();
+    ConfirmActionModal* question = ask(entity);
+    ASSERT_NE(question, nullptr);
+    world.Clear();
+    ASSERT_EQ(world.Create(authored).GetHandle(), entity) << "control: the other scene gives the handle to its object";
+    question->ChooseConfirm();
+    EXPECT_TRUE(SameBytes(Rules(entity), authored)) << "Replace Rules changed an object of the other scene";
+    windows.Update(/*isInPlay*/ false);
+    ui.DrainDeferredActionsOnce();
+    ASSERT_EQ(FindModal(*root), nullptr);
+
+    ASSERT_NE(ask(entity), nullptr);
+    world.DestroyEntityImmediate(entity);
+    windows.Update(/*isInPlay*/ false);
+    ui.DrainDeferredActionsOnce();
+    EXPECT_EQ(FindModal(*root), nullptr) << "the question stays open without its object";
 }
 
 // A pick and the answer to the question read the scene when they run: after the scene closes, a

@@ -28,7 +28,7 @@ namespace
 class FakeVcsIntegration final : public GameEngine::IVCSIntegration
 {
 public:
-    bool Initialize(const std::filesystem::path&, const std::filesystem::path&) override
+    bool Initialize(const std::filesystem::path&, GameEngine::VCSStatusPollHost&, const std::filesystem::path&) override
     {
         InitializeCount++;
         return InitializeResult;
@@ -44,7 +44,10 @@ public:
     bool Remove(const std::filesystem::path&) override { return true; }
     bool Move(const std::filesystem::path&, const std::filesystem::path&) override { return true; }
     bool Commit(const std::string&) override { return true; }
-    bool Update() override { return true; }
+    GameEngine::VCSOperationResult Update(const std::atomic<bool>&) override
+    {
+        return {GameEngine::VCSOperationOutcome::Succeeded, {}};
+    }
     bool Revert(const std::filesystem::path&) override { return true; }
     bool IsIgnored(const std::filesystem::path&) override { return false; }
     void RefreshStatus(const std::filesystem::path&) override {}
@@ -78,7 +81,7 @@ ed::EditorVcsProviderDescriptor MakeDescriptor(const std::string& typeId, int de
     descriptor.Integration = [&integration]() -> GameEngine::IVCSIntegration& {
         return integration;
     };
-    descriptor.Initialize = [&integration](const std::filesystem::path&, std::function<void()>) {
+    descriptor.Initialize = [&integration](const std::filesystem::path&, GameEngine::VCSStatusPollHost&, std::function<void()>) {
         integration.InitializeCount++;
         return integration.InitializeResult;
     };

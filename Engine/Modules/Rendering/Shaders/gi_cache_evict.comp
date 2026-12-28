@@ -1,0 +1,215 @@
+#version 460
+
+// Non-concurrent eviction and worklist-compaction pass for GIWorldRadianceCache.
+// Frees prior tombstones, tombstones stale/evicted cells, compacts P0..P3 shade worklists
+// and the split queue, and records frame telemetry counters.
+
+#define GE_GI_CACHE_PARAMS_BINDING 0
+#define GE_GI_CACHE_CHECK_BINDING 1
+#define GE_GI_CACHE_PAYLOAD_BINDING 2
+#define GE_GI_CACHE_WORKLIST_BINDING 3
+#define GE_GI_CACHE_REQUESTS_BINDING 4
+#define GE_GI_CACHE_CHANGEBOX_BINDING 5
+#define GE_GI_CACHE_GENCELLS_BINDING 6
+#include "Includes/gi_cache_common.glsl"
+
+#define GE_GI_LIGHT_GRID_PARAMS_BINDING 7
+#define GE_GI_LIGHT_GRID_CELL_META_BINDING 8
+#define GE_GI_LIGHT_GRID_CELL_INDICES_BINDING 9
+#include "Includes/gi_light_grid_common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void GE_GICachePushWorklist(uint bucket, uint slot, uint cBase)
+{
+    if (bucket == 0u)
+    {
+        uint idx = atomicAdd(ge_giCacheWorklists[cBase + GE_GI_CNT_P0], 1u);
+        if (idx < GICacheParams.uWorklistCaps.x)
+        {
+            ge_giCacheWorklists[GICacheParams.uWorklistOffsets.x + idx] = slot;
+            return;
+        }
+        // Spill excess resets into P2, then P3 so large resets still fill the shade budget.
+        bucket = 2u;
+    }
+    if (bucket == 1u)
+    {
+        uint p1Limit = min(GICacheParams.uWorklistCaps.y, max(GICacheParams.uBudgets.y / 4u, 1u));
+        uint idx = atomicAdd(ge_giCacheWorklists[cBase + GE_GI_CNT_P1], 1u);
+        if (idx < p1Limit)
+            ge_giCacheWorklists[GICacheParams.uWorklistOffsets.y + idx] = slot;
+        return;
+    }
+    if (bucket == 2u)
+    {
+        uint idx = atomicAdd(ge_giCacheWorklists[cBase + GE_GI_CNT_P2], 1u);
+        if (idx < GICacheParams.uWorklistCaps.z)
+        {
+            ge_giCacheWorklists[GICacheParams.uWorklistOffsets.z + idx] = slot;
+            return;
+        }
+        bucket = 3u;
+    }
+    uint idx = atomicAdd(ge_giCacheWorklists[cBase + GE_GI_CNT_P3], 1u);
+    if (idx < GICacheParams.uWorklistCaps.w)
+        ge_giCacheWorklists[GICacheParams.uWorklistOffsets.w + idx] = slot;
+}
+
+void main()
+{
+    uint tid = gl_GlobalInvocationID.x;
+    uint capacity = GICacheParams.uConfig.x;
+    uint curSlot = GICacheParams.uStateFlags.w & 1u;
+    uint prevSlot = GICacheParams.uMisc.y & 1u;
+    uint cBase = curSlot * GE_GI_COUNTER_SLOT_STRIDE;
+
+    // Reset the previous frame's request-ring slot for the next frame's writes.
+    // Current-frame worklist counters are zeroed at pre-trace start by GI.CacheClearCounters.
+    if (tid == 0u)
+    {
+        ge_giCacheReqHeader[0][prevSlot] = 0u;
+        ge_giCacheReqHeader[0][2u + prevSlot] = 0u;
+    }
+
+    if (tid >= capacity)
+        return;
+
+    // Rotate traversal cursor so round-robin selection covers the whole table fairly.
+    uint slot = (tid + GICacheParams.uBudgets.w) & (capacity - 1u);
+    uint check = ge_giCacheCheck[slot];
+    if (check == GE_GI_CACHE_EMPTY)
+        return;
+
+    // Frame-(N-1) tombstones are freed here, strictly non-concurrent with readers.
+    if (check == GE_GI_CACHE_TOMBSTONE)
+    {
+        ge_giCachePayload[4u * capacity + slot] = 0u;
+        ge_giCachePayload[6u * capacity + slot] = 0u;
+        ge_giCachePayload[12u * capacity + slot] = 0u;
+        ge_giCacheCheck[slot] = GE_GI_CACHE_EMPTY;
+        atomicAdd(ge_giCacheWorklists[cBase + GE_GI_CNT_TOMBSTONES_FREED], 1u);
+        return;
+    }
+
+    ivec3 secOff;
+    vec3 locInSec;
+    vec3 posRelAnchor;
+    GE_GICacheUnpackPosition(slot, capacity, secOff, locInSec, posRelAnchor);
+
+    uint plane4 = ge_giCachePayload[4u * capacity + slot];
+    uint plane6 = ge_giCachePayload[6u * capacity + slot];
+    uint plane9 = ge_giCachePayload[9u * capacity + slot];
+    uint plane11 = ge_giCachePayload[11u * capacity + slot];
+
+    uint frameStamp16 = GICacheParams.uMisc.x & 0xFFFFu;
+    uint lastReadStamp = (plane11 >> 16u) & 0xFFFFu;
+    uint lastResetStamp = (plane9 >> 16u) & 0xFFFFu;
+    uint unreadAge = (frameStamp16 - lastReadStamp) & 0xFFFFu;
+
+    // Keep lastResetStamp inside the 16-bit half-window so cells alive > 32,768 frames stay valid.
+    if (((frameStamp16 - lastResetStamp) & 0xFFFFu) > 16384u)
+    {
+        lastResetStamp = (frameStamp16 - 1024u) & 0xFFFFu;
+        plane9 = (plane9 & 0xFFFFu) | (lastResetStamp << 16u);
+        ge_giCachePayload[9u * capacity + slot] = plane9;
+    }
+
+    uint storedGen8 = (plane6 >> 16u) & 0xFFu;
+    ivec3 absSector = GICacheParams.uOriginSector.xyz + secOff;
+    uint liveGen8 = GE_GICacheResolveGeneration(absSector, locInSec) & 0xFFu;
+    if ((plane6 & GE_GI_P6_STAMP_LIVE_GEN) != 0u)
+    {
+        storedGen8 = liveGen8;
+        plane6 = (plane6 & ~(0xFFu << 16u) & ~GE_GI_P6_STAMP_LIVE_GEN) | (liveGen8 << 16u);
+        ge_giCachePayload[6u * capacity + slot] = plane6;
+    }
+
+    bool evictUnread = unreadAge >= GICacheParams.uStateFlags.z;
+    bool evictGen = liveGen8 != storedGen8;
+    bool evictBox = GE_GICachePointInsideNewerBox(posRelAnchor, lastResetStamp);
+
+    if (evictUnread || evictGen || evictBox)
+    {
+        ge_giCacheCheck[slot] = GE_GI_CACHE_TOMBSTONE;
+        atomicAdd(ge_giCacheWorklists[cBase + GE_GI_CNT_TOMBSTONES_MARKED], 1u);
+        return;
+    }
+
+    atomicAdd(ge_giCacheWorklists[cBase + GE_GI_CNT_LIVE_CELLS], 1u);
+
+    uint flags4 = (plane4 >> 28u) & 0xFu;
+    if ((flags4 & GE_GI_CELL_FLAG_HAS_SIBLING) != 0u)
+        atomicAdd(ge_giCacheWorklists[cBase + GE_GI_CNT_SIBLING_COUNT], 1u);
+
+    bool splitEnabled = (GICacheParams.uStateFlags.y & GE_GI_STATE_ENABLE_SPLIT_TEST) != 0u;
+    if ((flags4 & GE_GI_CELL_FLAG_UNTESTED_SPLIT) != 0u)
+    {
+        atomicAdd(ge_giCacheWorklists[cBase + GE_GI_CNT_PENDING_SPLITS], 1u);
+        if (splitEnabled)
+        {
+            uint sqIdx = atomicAdd(ge_giCacheWorklists[cBase + GE_GI_CNT_SPLIT_QUEUED], 1u);
+            if (sqIdx < GICacheParams.uBudgets.z)
+                ge_giCacheWorklists[GICacheParams.uQueueMeta.x + sqIdx] = slot;
+        }
+    }
+
+    bool pendingLightReset = (plane6 & GE_GI_P6_PENDING_LIGHT_RESET) != 0u;
+    bool pendingBounceReset = (plane6 & GE_GI_P6_PENDING_BOUNCE_RESET) != 0u;
+    if ((GICacheParams.uStateFlags.y & GE_GI_STATE_SUN_JUMPED) != 0u)
+        pendingBounceReset = true;
+
+    bool seesMovingLight = false;
+    if (GILightGridParams.uGridConfig.w != 0u)
+    {
+        uint lgCascade, lgCellFlat;
+        if (GE_GILightGridLocateCell(posRelAnchor, lgCascade, lgCellFlat))
+        {
+            uint lgMetaX = ge_giCellMeta[lgCellFlat].x;
+            if ((lgMetaX & GE_GI_CELL_FLAG_RESET_THIS_FRAME) != 0u)
+                pendingLightReset = true;
+            if ((lgMetaX & GE_GI_CELL_FLAG_MOVING) != 0u)
+                seesMovingLight = true;
+        }
+    }
+
+    uint newPlane6 = plane6;
+    if (pendingLightReset)
+        newPlane6 |= GE_GI_P6_PENDING_LIGHT_RESET;
+    if (pendingBounceReset)
+        newPlane6 |= GE_GI_P6_PENDING_BOUNCE_RESET;
+    if (newPlane6 != plane6)
+        ge_giCachePayload[6u * capacity + slot] = newPlane6;
+
+    uint newFlags4 = flags4;
+    if (seesMovingLight)
+        newFlags4 |= GE_GI_CELL_FLAG_SEES_MOVER_OR_MOVING_LIGHT;
+    if (newFlags4 != flags4)
+        ge_giCachePayload[4u * capacity + slot] = (plane4 & 0x0FFFFFFFu) | (newFlags4 << 28u);
+
+    if (unreadAge <= GE_GI_CACHE_RECENT_READ_FRAMES)
+        atomicAdd(ge_giCacheWorklists[cBase + GE_GI_CNT_RECENT_READ_CELLS], 1u);
+
+    bool isUnshaded = GE_GICacheIsUnshaded(newPlane6);
+    if (pendingLightReset || pendingBounceReset)
+    {
+        atomicAdd(ge_giCacheWorklists[cBase + GE_GI_CNT_PENDING_RESETS], 1u);
+        GE_GICachePushWorklist(0u, slot, cBase);
+    }
+    else if (isUnshaded && unreadAge <= GE_GI_CACHE_RECENT_READ_FRAMES)
+    {
+        GE_GICachePushWorklist(0u, slot, cBase);
+    }
+    else if ((newFlags4 & GE_GI_CELL_FLAG_SEES_MOVER_OR_MOVING_LIGHT) != 0u)
+    {
+        GE_GICachePushWorklist(1u, slot, cBase);
+    }
+    else if (unreadAge <= GE_GI_CACHE_RECENT_READ_FRAMES)
+    {
+        GE_GICachePushWorklist(2u, slot, cBase);
+    }
+    else
+    {
+        GE_GICachePushWorklist(3u, slot, cBase);
+    }
+}

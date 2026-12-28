@@ -1,24 +1,29 @@
 #include "Core/StandardPaths.h"
 
 #include "Core/ApplicationPaths.h"
+#include "Types/PathUtils.h"
+
+#include <optional>
 
 namespace GameEngine
 {
-static std::string SanitizeName(std::string_view appName)
+// The folder name of `appName`, read as UTF-8 on every platform.
+static std::filesystem::path FolderName(std::string_view appName)
 {
-    return ApplicationPaths::SanitizeForFolderName(appName);
+    if (const std::optional<std::filesystem::path> name =
+            PathFromUtf8IfValid(ApplicationPaths::SanitizeForFolderName(appName)))
+        return *name;
+    return PathFromUtf8(ApplicationPaths::SanitizeForFolderName({}));
 }
 
 std::filesystem::path StandardPaths::UserDataRoot(std::string_view appName)
 {
-    const std::string safe = SanitizeName(appName);
-    return (ApplicationPaths::GetUserDataDirectory() / safe).lexically_normal();
+    return (ApplicationPaths::GetUserDataDirectory() / FolderName(appName)).lexically_normal();
 }
 
 std::filesystem::path StandardPaths::UserCacheRoot(std::string_view appName)
 {
-    const std::string safe = SanitizeName(appName);
-    return (ApplicationPaths::GetUserCacheDirectory() / safe).lexically_normal();
+    return (ApplicationPaths::GetUserCacheDirectory() / FolderName(appName)).lexically_normal();
 }
 
 std::filesystem::path StandardPaths::UserLogsRoot(std::string_view appName)
@@ -28,11 +33,9 @@ std::filesystem::path StandardPaths::UserLogsRoot(std::string_view appName)
 
 std::filesystem::path StandardPaths::GameSavesRoot(std::string_view appName)
 {
-    const std::string safe = SanitizeName(appName);
-
 #if defined(_WIN32)
     // Conventional Windows location for games.
-    return (ApplicationPaths::GetUserDocumentsDirectory() / "My Games" / safe).lexically_normal();
+    return (ApplicationPaths::GetUserDocumentsDirectory() / "My Games" / FolderName(appName)).lexically_normal();
 #elif defined(__APPLE__)
     return (UserDataRoot(appName) / "Saves").lexically_normal();
 #else
@@ -41,4 +44,3 @@ std::filesystem::path StandardPaths::GameSavesRoot(std::string_view appName)
 }
 
 } // namespace GameEngine
-

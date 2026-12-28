@@ -20,15 +20,19 @@
 #include "Assets/Packages/PackageResolver.h"
 #include "Assets/TextureCook.h"
 #include "Core/ApplicationPaths.h"
+#include "FileSystem/FileReadQueue.h"
+#include "NewerAssetTable.h"
 #include "TestTempDir.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <cctype>
 #include <filesystem>
+#include <format>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <sstream>
 #include <string>
@@ -55,16 +59,6 @@ std::string ReadTextFile(const fs::path& p)
     std::stringstream ss;
     ss << in.rdbuf();
     return ss.str();
-}
-
-// Registry-resolved paths come back normalized (lowercased on Windows);
-// compare case-insensitively against test-constructed paths.
-std::string NormalizeForCompare(const fs::path& p)
-{
-    std::string s = p.lexically_normal().generic_string();
-    std::transform(s.begin(), s.end(), s.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return s;
 }
 
 // Project fixture matching the PackageMountE2E shape: AssetManager-init
@@ -146,8 +140,7 @@ TEST(PackagePublish, WritesCurrentGuidsVerbatimAndIsIdempotent)
     ASSERT_TRUE(published.Success) << (published.Errors.empty() ? "" : published.Errors[0]);
     EXPECT_EQ(published.EntryCount, 2u);
     EXPECT_EQ(published.RemappedCount, 0u);
-    EXPECT_EQ(NormalizeForCompare(published.ManifestPath),
-              NormalizeForCompare(pkg.AssetsDir / ".assetmanifest"));
+    EXPECT_EQ(AssetPath(published.ManifestPath), AssetPath(pkg.AssetsDir / ".assetmanifest"));
     ASSERT_TRUE(fs::exists(published.ManifestPath));
 
     // The manifest carries the registry's CURRENT GUIDs verbatim.
@@ -163,6 +156,384 @@ TEST(PackagePublish, WritesCurrentGuidsVerbatimAndIsIdempotent)
     const PackagePublishResult republished = PublishPackageAssetManifest(reg, "pkg-art");
     ASSERT_TRUE(republished.Success);
     EXPECT_EQ(ReadTextFile(published.ManifestPath), firstBytes);
+}
+
+TEST(PackagePublish, APreviewNamesWhatTheUsersOfThePackageGetAndWritesNothing)
+{
+    StoredIdentityProject project("ge_pkg_publish_preview");
+    ASSERT_TRUE(project.Initialize());
+    auto& am = project.Manager;
+    auto& reg = am.GetRegistry();
+    const ResolvedPackage pkg = project.MakePackage("pkg-art");
+    const fs::path manifest = pkg.AssetsDir / ".assetmanifest";
+    for (const char* name : {"textures/wood.txt", "marker.txt", "old.txt", "same.txt"})
+        WriteTextFile(pkg.AssetsDir / name, name);
+    ASSERT_TRUE(project.MountEmbedded(pkg));
+    am.WaitForStartupScan("pkg-art");
+
+    const PackagePublishResult first = PreviewPackagePublish(reg, "pkg-art");
+    EXPECT_TRUE(first.Success);
+    EXPECT_TRUE(first.Changes.IsFirstManifest);
+    EXPECT_EQ(first.Changes.Added,
+              (std::vector<std::string>{"marker.txt", "old.txt", "same.txt", "textures/wood.txt"}));
+    EXPECT_EQ(first.Changes.Describe(),
+              "the first manifest, 4 assets added (marker.txt, old.txt, same.txt and 1 more)");
+    EXPECT_FALSE(fs::exists(manifest));
+
+    ASSERT_TRUE(PublishPackageAssetManifest(reg, "pkg-art").Success);
+    ASSERT_TRUE(am.BeginUnregisterSource("pkg-art"));
+    ASSERT_TRUE(project.MountEmbedded(pkg));
+    am.WaitForStartupScan("pkg-art");
+    EXPECT_TRUE(PreviewPackagePublish(reg, "pkg-art").Changes.IsEmpty());
+
+    const std::string published = ReadTextFile(manifest);
+    fs::rename(pkg.AssetsDir / "textures/wood.txt", pkg.AssetsDir / "textures/oak.txt");
+    ASSERT_TRUE(reg.TryRenameAssetPath(pkg.AssetsDir / "textures/wood.txt", pkg.AssetsDir / "textures/oak.txt"));
+    fs::remove(pkg.AssetsDir / "old.txt");
+    ASSERT_TRUE(reg.TryUnregisterAssetByPath(pkg.AssetsDir / "old.txt"));
+    WriteTextFile(pkg.AssetsDir / "new.txt", "new");
+    ASSERT_TRUE(reg.RegisterAsset(pkg.AssetsDir / "new.txt"));
+    ASSERT_TRUE(reg.SetMetaValue(pkg.AssetsDir / "marker.txt", "scale", "2"));
+    const PackagePublishResult preview = PreviewPackagePublish(reg, "pkg-art");
+    EXPECT_TRUE(preview.Success);
+    EXPECT_FALSE(preview.Changes.IsFirstManifest);
+    EXPECT_EQ(preview.Changes.Added, std::vector<std::string>{"new.txt"});
+    EXPECT_EQ(preview.Changes.Removed, std::vector<std::string>{"old.txt"});
+    ASSERT_EQ(preview.Changes.Renamed.size(), 1u);
+    EXPECT_EQ(preview.Changes.Renamed[0].From, "textures/wood.txt");
+    EXPECT_EQ(preview.Changes.Renamed[0].To, "textures/oak.txt");
+    EXPECT_EQ(preview.Changes.WithOtherSettings, std::vector<std::string>{"marker.txt"});
+    EXPECT_EQ(preview.Changes.Describe(),
+              "1 asset added (new.txt), 1 asset removed (old.txt), 1 asset renamed (textures/wood.txt to "
+              "textures/oak.txt), 1 asset with other import settings (marker.txt)");
+    EXPECT_EQ(ReadTextFile(manifest), published);
+
+    const PackagePublishResult second = PublishPackageAssetManifest(reg, "pkg-art");
+    EXPECT_TRUE(second.Success);
+    EXPECT_EQ(second.Changes.Renamed.size(), 1u);
+    EXPECT_NE(ReadTextFile(manifest), published);
+    EXPECT_TRUE(PreviewPackagePublish(reg, "pkg-art").Changes.IsEmpty());
+    EXPECT_EQ(PreviewPackagePublish(reg, "pkg-art").Changes.Describe(), "no changes");
+}
+
+// The author renames a model before the first publish, with the project open or closed since then. A project that gets
+// the package from git has no table with the redirect.
+TEST(PackagePublish, WhatUsedAFileBeforeItsRenameFindsItInAPublishedPackage)
+{
+    for (const bool isRestarted : {false, true})
+    {
+        SCOPED_TRACE(isRestarted ? "a restart between the rename and the publish" : "a publish after the rename");
+        StoredIdentityProject project("ge_pkg_publish_renamed");
+        ASSERT_TRUE(project.Initialize());
+        auto& am = project.Manager;
+        auto& reg = am.GetRegistry();
+        const ResolvedPackage pkg = project.MakePackage("pkg-rocks");
+        const fs::path rock = pkg.AssetsDir / "Rock.gltf";
+        const fs::path stone = pkg.AssetsDir / "Stone.gltf";
+        WriteTextFile(rock, "{}");
+        ASSERT_TRUE(project.MountEmbedded(pkg));
+        am.WaitForStartupScan("pkg-rocks");
+        ASSERT_TRUE(reg.RegisterSubassetDeriveKeys(rock, {"material:0"}));
+        const GUID first = reg.GetAssetGUID(rock);
+        fs::rename(rock, stone);
+        ASSERT_TRUE(reg.TryRenameAssetPath(rock, stone));
+        const GUID saved = reg.ResolveGuid(first); // what a scene is saved with
+        if (isRestarted)
+        {
+            ASSERT_TRUE(am.BeginUnregisterSource("pkg-rocks"));
+            ASSERT_TRUE(project.MountEmbedded(pkg));
+            am.WaitForStartupScan("pkg-rocks");
+        }
+        const GUID kept = reg.GetAssetGUID(stone);
+        const auto expectAllLeadToTheFile = [&](const AssetRegistry& registry)
+        {
+            for (const GUID& guid : {first, saved})
+            {
+                EXPECT_EQ(registry.ResolveGuid(guid), kept);
+                EXPECT_EQ(registry.ResolveGuid(GUID::Derive(guid, "material:0")), GUID::Derive(kept, "material:0"));
+            }
+        };
+        const PackagePublishResult published = PublishPackageAssetManifest(reg, "pkg-rocks");
+        ASSERT_TRUE(published.Success) << Join(published.Errors, "\n");
+        const std::string text = ReadTextFile(published.ManifestPath);
+        EXPECT_EQ(reg.GetAssetGUID(stone), kept);
+        expectAllLeadToTheFile(reg);
+
+        StoredIdentityProject other("ge_pkg_publish_renamed_user");
+        ASSERT_TRUE(other.Initialize());
+        ResolvedPackage fromGit = other.MakePackage("pkg-rocks");
+        fs::copy(pkg.AssetsDir, fromGit.AssetsDir, fs::copy_options::recursive);
+        ASSERT_TRUE(other.Manager.RegisterSource(MakeGitPackageMount(fromGit, other.Root / "host-cache")));
+        AssetRegistry& user = other.Manager.GetRegistry();
+        EXPECT_NE(first, saved);
+        for (const GUID& guid : {first, saved})
+        {
+            AssetMetadata asset;
+            ASSERT_TRUE(user.TryGetAssetMetadata(guid, asset)) << guid.ToString();
+            EXPECT_EQ(asset.Path, AssetPath(fromGit.AssetsDir / "Stone.gltf"));
+        }
+        expectAllLeadToTheFile(user);
+
+        // The author's next start has the manifest, and the table without its cache, as a new clone has it.
+        ASSERT_TRUE(am.BeginUnregisterSource("pkg-rocks"));
+        fs::remove_all(pkg.RootDir / ".Cache");
+        fs::remove(pkg.RootDir / "AssetDatabase.assetdb");
+        ASSERT_TRUE(project.MountEmbedded(pkg));
+        am.WaitForStartupScan("pkg-rocks");
+        EXPECT_EQ(reg.GetAssetGUID(stone), kept);
+        expectAllLeadToTheFile(reg);
+        EXPECT_TRUE(PublishPackageAssetManifest(reg, "pkg-rocks").Success);
+        EXPECT_EQ(ReadTextFile(published.ManifestPath), text) << "a publish without a change writes another manifest";
+
+        // An older manifest has no redirects.
+        AssetDatabase::AssetStore_TextJsonl older(nullptr);
+        ASSERT_TRUE(older.LoadFromFile(published.ManifestPath, nullptr));
+        for (const AssetDatabase::RedirectRecord& redirect : older.EnumerateRedirects())
+            (void)older.RemoveRedirect(redirect.from, nullptr);
+        ASSERT_TRUE(older.SaveToFile(published.ManifestPath, nullptr));
+        const PackagePublishChanges changes = PreviewPackagePublish(reg, "pkg-rocks").Changes;
+        EXPECT_FALSE(changes.IsEmpty());
+        EXPECT_EQ(changes.Describe(), "other redirects of renamed assets");
+    }
+}
+
+// From its first publish on, an asset keeps its GUID under each name, also before the next start.
+TEST(PackagePublish, AFileThatIsRenamedAfterTheFirstPublishKeepsItsGuid)
+{
+    for (const bool isRenamedBefore : {false, true})
+    {
+        SCOPED_TRACE(isRenamedBefore ? "a rename before and after the publish" : "a rename after the publish");
+        StoredIdentityProject project("ge_pkg_publish_then_rename");
+        ASSERT_TRUE(project.Initialize());
+        auto& am = project.Manager;
+        auto& reg = am.GetRegistry();
+        const ResolvedPackage pkg = project.MakePackage("pkg-rocks");
+        const fs::path rock = pkg.AssetsDir / "Rock.gltf";
+        const fs::path pebble = pkg.AssetsDir / "Pebble.gltf";
+        WriteTextFile(rock, "{}");
+        ASSERT_TRUE(project.MountEmbedded(pkg));
+        am.WaitForStartupScan("pkg-rocks");
+        ASSERT_TRUE(reg.RegisterSubassetDeriveKeys(rock, {"material:0"}));
+        const GUID first = reg.GetAssetGUID(rock);
+        fs::path published = rock;
+        if (isRenamedBefore)
+        {
+            published = pkg.AssetsDir / "Stone.gltf";
+            fs::rename(rock, published);
+            ASSERT_TRUE(reg.TryRenameAssetPath(rock, published));
+        }
+        const GUID saved = reg.ResolveGuid(first);
+        ASSERT_TRUE(PublishPackageAssetManifest(reg, "pkg-rocks").Success);
+        fs::rename(published, pebble);
+        ASSERT_TRUE(reg.TryRenameAssetPath(published, pebble));
+
+        const PackagePublishChanges changes = PreviewPackagePublish(reg, "pkg-rocks").Changes;
+        EXPECT_EQ(changes.Describe(),
+                  std::format("1 asset renamed ({} to Pebble.gltf)", PathToUtf8(published.filename())));
+        for (const bool isRestarted : {false, true})
+        {
+            SCOPED_TRACE(isRestarted ? "after a start" : "in the session of the publish");
+            if (isRestarted)
+            {
+                ASSERT_TRUE(am.BeginUnregisterSource("pkg-rocks"));
+                ASSERT_TRUE(project.MountEmbedded(pkg));
+                am.WaitForStartupScan("pkg-rocks");
+            }
+            EXPECT_EQ(reg.GetAssetGUID(pebble), first);
+            for (const GUID& guid : {first, saved})
+            {
+                EXPECT_EQ(reg.ResolveGuid(guid), first);
+                EXPECT_EQ(reg.ResolveGuid(GUID::Derive(guid, "material:0")), GUID::Derive(first, "material:0"));
+            }
+        }
+        const PackagePublishResult again = PublishPackageAssetManifest(reg, "pkg-rocks");
+        EXPECT_TRUE(again.Success) << Join(again.Errors, "\n");
+        EXPECT_EQ(again.EntryCount, 1u);
+    }
+}
+
+// A manifest in the assets folder of a project makes the next start open the project as an exported game.
+TEST(PackagePublish, TheProjectItselfIsRefused)
+{
+    StoredIdentityProject project("ge_pkg_publish_project");
+    ASSERT_TRUE(project.Initialize());
+    project.Manager.WaitForStartupScan("project");
+    const PackagePublishResult refused = PublishPackageAssetManifest(project.Manager.GetRegistry(), "project");
+    EXPECT_FALSE(refused.Success);
+    EXPECT_EQ(refused.Errors, std::vector<std::string>{"'project' is not a package. Give the name in the package.json "
+                                                       "of a package."});
+    EXPECT_FALSE(fs::exists(project.Root / "Assets" / ".assetmanifest"));
+}
+
+// The project's rules hold for the files of each package too, so no start gives this file a record.
+TEST(PackagePublish, AFileThatTheProjectIgnoresDoesNotStopThePublish)
+{
+    // As in the editor, the scan is a job. A registry without a pool scans a package with the built-in rules.
+    JobSystem::WorkStealingThreadPool pool(1);
+    FileSystem::FileReadQueue readQueue{pool};
+    StoredIdentityProject project("ge_pkg_publish_ignored");
+    WriteTextFile(project.Root / "Assets" / ".assetignore", "*.psd\n");
+    auto& am = project.Manager;
+    ASSERT_TRUE(am.Initialize(project.Root / "Assets", &readQueue, project.Root / "AssetDatabase.assetdb",
+                              project.Root / ".Cache" / "AssetDatabase"));
+    am.WaitForStartupScan();
+    const ResolvedPackage pkg = project.MakePackage("pkg-art");
+    WriteTextFile(pkg.AssetsDir / "rock.txt", "a rock");
+    WriteTextFile(pkg.AssetsDir / "rock.psd", "layers");
+    ASSERT_TRUE(project.MountEmbedded(pkg));
+    am.WaitForStartupScan("pkg-art");
+    const PackagePublishResult published = PublishPackageAssetManifest(am.GetRegistry(), "pkg-art");
+    EXPECT_TRUE(published.Success) << Join(published.Errors, "\n");
+    EXPECT_EQ(published.EntryCount, 1u);
+}
+
+// Another author publishes, and a pull brings the manifest into the open project. Its GUIDs are not in the table yet.
+TEST(PackagePublish, AManifestThatCameAfterTheMountIsNotWrittenOver)
+{
+    for (const bool hasManifest : {false, true})
+    {
+        SCOPED_TRACE(hasManifest ? "a later manifest" : "the first manifest");
+        StoredIdentityProject project("ge_pkg_publish_pulled");
+        ASSERT_TRUE(project.Initialize());
+        auto& am = project.Manager;
+        auto& reg = am.GetRegistry();
+        const ResolvedPackage pkg = project.MakePackage("pkg-shared");
+        WriteTextFile(pkg.AssetsDir / "Stone.txt", "a stone");
+        ASSERT_TRUE(project.MountEmbedded(pkg));
+        am.WaitForStartupScan("pkg-shared");
+        const fs::path manifest = pkg.AssetsDir / ".assetmanifest";
+        if (hasManifest)
+            ASSERT_TRUE(PublishPackageAssetManifest(reg, "pkg-shared").Success);
+        const GUID rock = AssetRegistry::DeriveGuidForSourcePath("pkg-shared", "Rock.txt");
+        AssetDatabase::AssetStore_TextJsonl theirs(nullptr);
+        AssetDatabase::AssetRecord row{};
+        row.guid = rock;
+        row.path = "Stone.txt";
+        ASSERT_TRUE(theirs.UpsertAsset(row, nullptr) && theirs.SaveToFile(manifest, nullptr));
+        const std::string text = ReadTextFile(manifest);
+
+        const PackagePublishResult refused = PublishPackageAssetManifest(reg, "pkg-shared");
+        EXPECT_FALSE(refused.Success);
+        EXPECT_EQ(refused.Errors,
+                  std::vector<std::string>{std::format("'{}' has changed since the project opened, for example by a "
+                                                       "pull. Open the project again, then publish.",
+                                                       PathToUtf8(manifest))});
+        EXPECT_EQ(ReadTextFile(manifest), text);
+
+        ASSERT_TRUE(am.BeginUnregisterSource("pkg-shared"));
+        ASSERT_TRUE(project.MountEmbedded(pkg));
+        am.WaitForStartupScan("pkg-shared");
+        EXPECT_TRUE(PublishPackageAssetManifest(reg, "pkg-shared").Success);
+        EXPECT_EQ(reg.GetAssetGUID(pkg.AssetsDir / "Stone.txt"), rock);
+    }
+}
+
+// Without a record the file has no GUID, and each user of the package would get another one for it.
+TEST(PackagePublish, AFileThatTheEditorHasNotReadStopsThePublish)
+{
+    StoredIdentityProject project("ge_pkg_publish_unread");
+    ASSERT_TRUE(project.Initialize());
+    auto& am = project.Manager;
+    const ResolvedPackage pkg = project.MakePackage("pkg-late");
+    WriteTextFile(pkg.AssetsDir / "read.txt", "read");
+    AssetSourceDesc unwatched = MakeEmbeddedPackageMount(pkg);
+    unwatched.RegisterFileWatcher = false;
+    ASSERT_TRUE(am.RegisterSource(unwatched));
+    am.WaitForStartupScan("pkg-late");
+    WriteTextFile(pkg.AssetsDir / "late.txt", "late");
+
+    const PackagePublishResult refused = PublishPackageAssetManifest(am.GetRegistry(), "pkg-late");
+    EXPECT_FALSE(refused.Success);
+    EXPECT_EQ(refused.Errors,
+              std::vector<std::string>{"package 'pkg-late' has files that the editor has not read, so they have no "
+                                       "GUID yet: late.txt. Open the project again, then publish."});
+    EXPECT_FALSE(fs::exists(pkg.AssetsDir / ".assetmanifest"));
+
+    ASSERT_TRUE(am.BeginUnregisterSource("pkg-late"));
+    ASSERT_TRUE(project.MountEmbedded(pkg));
+    am.WaitForStartupScan("pkg-late");
+    const PackagePublishResult published = PublishPackageAssetManifest(am.GetRegistry(), "pkg-late");
+    EXPECT_TRUE(published.Success);
+    EXPECT_EQ(published.EntryCount, 2u);
+}
+
+TEST(PackagePublish, APublishDuringTheScanOfThePackageIsRefused)
+{
+    StoredIdentityProject project("ge_pkg_publish_scan");
+    fs::create_directories(project.Root / "Assets");
+    const ResolvedPackage pkg = project.MakePackage("pkg-scan");
+    WriteTextFile(pkg.AssetsDir / "a.txt", "a");
+    JobSystem::WorkStealingThreadPool pool(1);
+    FileSystem::FileReadQueue readQueue{pool};
+    auto& am = project.Manager;
+    ASSERT_TRUE(am.Initialize(project.Root / "Assets", &readQueue, project.Root / "AssetDatabase.assetdb",
+                              project.Root / ".Cache" / "AssetDatabase"));
+    am.WaitForStartupScan();
+
+    std::promise<void> release;
+    std::promise<void> held;
+    const JobSystem::TaskHandle holder = pool.Submit(
+        [&held, released = release.get_future().share()]
+        {
+            held.set_value();
+            released.wait();
+        });
+    held.get_future().wait();
+    const bool isMounted = project.MountEmbedded(pkg);
+    const bool isScanRunning = am.GetRegistry().IsStartupScanRunning("pkg-scan");
+    const PackagePublishResult refused = PublishPackageAssetManifest(am.GetRegistry(), "pkg-scan");
+    release.set_value();
+    am.WaitForStartupScan("pkg-scan");
+    ASSERT_TRUE(isMounted && holder.IsValid());
+    ASSERT_TRUE(isScanRunning) << "the held worker did not hold the scan";
+    EXPECT_FALSE(refused.Success);
+    EXPECT_EQ(refused.Errors, std::vector<std::string>{"the editor still reads the files of package 'pkg-scan'. "
+                                                       "Publish it when the scan has ended."});
+    EXPECT_TRUE(PublishPackageAssetManifest(am.GetRegistry(), "pkg-scan").Success);
+}
+
+// A person copies the folder of a package to start a new one.
+TEST(PackagePublish, ACopyOfAPackageIsRefusedUntilItsFilesHaveGuidsOfTheirOwn)
+{
+    StoredIdentityProject project("ge_pkg_publish_copy");
+    ASSERT_TRUE(project.Initialize());
+    auto& am = project.Manager;
+    auto& reg = am.GetRegistry();
+    const ResolvedPackage town = project.MakePackage("pkg-town");
+    WriteTextFile(town.AssetsDir / "a.txt", "a");
+    WriteTextFile(town.AssetsDir / "b.txt", "b");
+    ASSERT_TRUE(project.MountEmbedded(town));
+    am.WaitForStartupScan("pkg-town");
+    ASSERT_TRUE(PublishPackageAssetManifest(reg, "pkg-town").Success);
+    ASSERT_TRUE(am.BeginUnregisterSource("pkg-town"));
+    fs::copy(town.RootDir, project.Root / "Packages" / "pkg-copy", fs::copy_options::recursive);
+    const ResolvedPackage copy = project.MakePackage("pkg-copy");
+    ASSERT_TRUE(project.MountEmbedded(town) && project.MountEmbedded(copy));
+    am.WaitForStartupScan("pkg-town");
+    am.WaitForStartupScan("pkg-copy");
+    const std::string published = ReadTextFile(copy.AssetsDir / ".assetmanifest");
+
+    const PackagePublishResult refused = PublishPackageAssetManifest(reg, "pkg-copy");
+    EXPECT_FALSE(refused.Success);
+    EXPECT_EQ(refused.Errors,
+              std::vector<std::string>{
+                  "files of package 'pkg-copy' have the GUIDs of files in 'pkg-town': a.txt, b.txt. One of the two is "
+                  "a copy. Remove it from the project, or give the files of a copied package GUIDs of their own: close "
+                  "the project, delete 'AssetDatabase.assetdb', '.Cache' and 'Assets/.assetmanifest' in the folder of "
+                  "the copy, and open the project again. The files of the copy then have the default import settings. "
+                  "A scene, prefab or material in the copy still uses the files of the first package, so assign the "
+                  "files of the copy there."});
+    EXPECT_EQ(ReadTextFile(copy.AssetsDir / ".assetmanifest"), published);
+
+    // What the message says.
+    ASSERT_TRUE(am.BeginUnregisterSource("pkg-copy"));
+    fs::remove(copy.RootDir / "AssetDatabase.assetdb");
+    fs::remove_all(copy.RootDir / ".Cache");
+    fs::remove(copy.AssetsDir / ".assetmanifest");
+    ASSERT_TRUE(project.MountEmbedded(copy));
+    am.WaitForStartupScan("pkg-copy");
+    EXPECT_TRUE(PublishPackageAssetManifest(reg, "pkg-copy").Success);
+    EXPECT_NE(reg.GetAssetGUID(copy.AssetsDir / "a.txt"), reg.GetAssetGUID(town.AssetsDir / "a.txt"));
 }
 
 // ---------------------------------------------------------------------------
@@ -235,7 +606,7 @@ TEST(PackageStoredIdentity, ExtractionAcceptance_OriginalProjectGuidResolvesAfte
     const GUID sceneRef{String(ReadTextFile(project.Root / "Assets" / "scene.ref"))};
     AssetMetadata meta;
     ASSERT_TRUE(reg.TryGetAssetMetadata(sceneRef, meta));
-    EXPECT_NE(meta.Path.generic_string().find("textures/leaf.png"), std::string::npos);
+    EXPECT_NE(meta.Path.OnDisk().generic_string().find("textures/leaf.png"), std::string::npos);
 
     // The manifest itself must never register as an asset.
     EXPECT_TRUE(reg.GetAssetGUID(pkg.AssetsDir / ".assetmanifest").IsNull());
@@ -247,7 +618,7 @@ TEST(PackageStoredIdentity, ExtractionAcceptance_OriginalProjectGuidResolvesAfte
     EXPECT_EQ(reg.GetAssetGUID(pkgTexAbs), guidOrig);
     AssetMetadata metaImmutable;
     ASSERT_TRUE(reg.TryGetAssetMetadata(guidOrig, metaImmutable));
-    EXPECT_NE(metaImmutable.Path.generic_string().find("textures/leaf.png"), std::string::npos);
+    EXPECT_NE(metaImmutable.Path.OnDisk().generic_string().find("textures/leaf.png"), std::string::npos);
 }
 
 // ---------------------------------------------------------------------------
@@ -309,7 +680,8 @@ TEST(PackageStoredIdentity, ExplorerAddToMutablePackageRoutesToPackageDb)
 }
 
 // A rename inside a mounted package moves the package store's record to the new path. The record
-// keeps the asset's GUID and takes the type that the registry gives for the asset.
+// keeps the asset's GUID and takes the type that the registry gives for the asset. No redirect comes with it, so the
+// change count tells a reader that the two paths answer differently now.
 TEST(PackageStoredIdentity, RenameInMutablePackageMovesItsPackageDbRecord)
 {
     StoredIdentityProject project("ge_pkg_rename");
@@ -330,7 +702,9 @@ TEST(PackageStoredIdentity, RenameInMutablePackageMovesItsPackageDbRecord)
 
     // The file stays on disk: the test calls the registry only, so no watcher event races the call.
     const fs::path newAbs = pkg.AssetsDir / "textures" / "new.png";
+    const uint64 changes = reg.GetMetaValueChangeCount();
     ASSERT_TRUE(reg.TryRenameAssetPath(oldAbs, newAbs));
+    EXPECT_NE(reg.GetMetaValueChangeCount(), changes);
     EXPECT_EQ(reg.GetAssetGUID(newAbs), guid);
 
     AssetMetadata metadata;
@@ -483,6 +857,40 @@ TEST(PackageStoredIdentity, RepublishFoldsAdditionsAndKeepsOriginalIdentity)
     EXPECT_EQ(reg.GetAssetGUID(addedAbs), fallback);
 }
 
+// A manifest that a newer version of the engine wrote: no publish writes over it, and no mount uses its rows. The same
+// holds for the package's own table.
+TEST(PackageStoredIdentity, AManifestOfANewerVersionIsNeitherUsedNorWritten)
+{
+    StoredIdentityProject project("ge_pkg_newer");
+    ASSERT_TRUE(project.Initialize());
+    AssetManager& am = project.Manager;
+    const ResolvedPackage pkg = project.MakePackage("pkg-newer");
+    WriteTextFile(pkg.AssetsDir / "rock.png", "PNGDATA");
+    ASSERT_TRUE(project.MountEmbedded(pkg));
+    am.WaitForStartupScan("pkg-newer");
+    const fs::path manifest = PublishPackageAssetManifest(am.GetRegistry(), "pkg-newer").ManifestPath;
+    const std::string right = ReadTextFile(manifest);
+    ASSERT_NE(right.find("rock.png"), std::string::npos);
+    const std::string newer = TestUtils::AsNewerAssetTable(right);
+
+    WriteTextFile(manifest, newer);
+    const PackagePublishResult published = PublishPackageAssetManifest(am.GetRegistry(), "pkg-newer");
+    EXPECT_FALSE(published.Success);
+    EXPECT_EQ(published.Errors, std::vector{AssetDatabase::AssetStore_TextJsonl::DescribeNewerVersion(manifest)});
+    EXPECT_EQ(ReadTextFile(manifest), newer);
+
+    ASSERT_TRUE(am.BeginUnregisterSource("pkg-newer"));
+    EXPECT_FALSE(project.MountEmbedded(pkg));
+    EXPECT_FALSE(am.RegisterSource(MakePackageMount("pkg-newer", pkg.AssetsDir)));
+    WriteTextFile(manifest, right);
+    const fs::path table = pkg.RootDir / "AssetDatabase.assetdb";
+    WriteTextFile(table, newer);
+    EXPECT_FALSE(project.MountEmbedded(pkg));
+    EXPECT_EQ(ReadTextFile(table), newer);
+    fs::remove(table);
+    EXPECT_TRUE(project.MountEmbedded(pkg));
+}
+
 // ---------------------------------------------------------------------------
 // Loud failure shapes: GUID collisions abort the publish; immutable and
 // unknown mounts are rejected.
@@ -528,8 +936,11 @@ TEST(PackagePublish, CollisionsAndInvalidMountsFailLoudly)
     ASSERT_TRUE(am.RegisterSource(MakePackageMount("pkg-bad", pkg.AssetsDir)));
     const PackagePublishResult immutable = PublishPackageAssetManifest(reg, "pkg-bad");
     EXPECT_FALSE(immutable.Success);
-    ASSERT_FALSE(immutable.Errors.empty());
-    EXPECT_NE(immutable.Errors[0].find("immutable"), std::string::npos);
+    EXPECT_EQ(immutable.Errors,
+              std::vector<std::string>{
+                  "package 'pkg-bad' is read-only here. The authors of a package from git publish it, in a project "
+                  "that has the folder of the package. A package of the engine is published by an editor that was "
+                  "built from the engine's source on this computer."});
 }
 
 // ---------------------------------------------------------------------------
@@ -623,6 +1034,25 @@ TEST(PackagePublish, VanishedRecordIsNotPublishedIntoTheManifest)
     EXPECT_TRUE(cache.TryGetAsset(goneGuid, cacheRec) && cacheRec.missing)
         << "the derived mount's tombstone is not in the cache either — the ghost is flagged nowhere";
     cache.Close();
+}
+
+// A package asset in a folder named "Café" is published. The code page spells this name, but the
+// record's path is UTF-8 text. This test is red only on a machine whose code page is not UTF-8.
+TEST(PackagePublish, AnAssetInAFolderTheCodePageSpellsIsPublished)
+{
+    StoredIdentityProject project("ge_pkg_publish_cafe");
+    ASSERT_TRUE(project.Initialize());
+    auto& am = project.Manager;
+
+    ResolvedPackage pkg = project.MakePackage("pkg-cafe");
+    WriteTextFile(pkg.AssetsDir / PathFromUtf8("Caf\xC3\xA9") / "wood.png", "PNGDATA");
+    ASSERT_TRUE(project.MountEmbedded(pkg));
+    am.WaitForStartupScan("pkg-cafe");
+
+    const PackagePublishResult published = PublishPackageAssetManifest(am.GetRegistry(), "pkg-cafe");
+    ASSERT_TRUE(published.Success) << (published.Errors.empty() ? "" : published.Errors[0]);
+    EXPECT_EQ(published.VanishedCount, 0u);
+    EXPECT_EQ(published.EntryCount, 1u);
 }
 
 // A package on its first mount has no derived cache at all (§5-A's named
@@ -903,6 +1333,123 @@ TEST(PackageImportMetadata, EnginePackageMountWritesThroughToTheAuthoringTree)
     // The staged copy is build output: the next build refreshes it from the
     // tree above, so nothing writes it here.
     EXPECT_EQ(ReadTextFile(stagedManifest), stagedBefore);
+}
+
+// The editor runs from a copy of the package. A publish reads the folder of the source tree, where a file is new and
+// another one is gone.
+TEST(PackagePublish, APackageOfTheEngineIsPublishedInItsSourceTree)
+{
+    StoredIdentityProject project("ge_pkg_publish_engine");
+    ASSERT_TRUE(project.Initialize());
+    auto& am = project.Manager;
+    auto& reg = am.GetRegistry();
+    GUID bark;
+    const ResolvedPackage source = MakePublishedTexturePackage(project, "engine-pack", "bark.png", bark);
+    const fs::path manifest = source.AssetsDir / ".assetmanifest";
+    const GUID leaf = AssetRegistry::DeriveGuidForSourcePath("engine-pack", "leaf.png");
+    {
+        AssetDatabase::AssetStore_TextJsonl rows(nullptr);
+        ASSERT_TRUE(rows.LoadFromFile(manifest, nullptr));
+        AssetDatabase::AssetRecord row{};
+        row.guid = leaf;
+        row.path = "leaf.png";
+        row.type = AssetType::Texture;
+        ASSERT_TRUE(rows.UpsertAsset(row, nullptr) && rows.SaveToFile(manifest, nullptr));
+    }
+    WriteTextFile(source.AssetsDir / "leaf.png", "PNGLEAF");
+    ResolvedPackage staged = source;
+    staged.RootDir = project.Root / "Staged" / "engine-pack";
+    staged.AssetsDir = staged.RootDir / "Assets";
+    fs::create_directories(staged.RootDir.parent_path());
+    fs::copy(source.RootDir, staged.RootDir, fs::copy_options::recursive);
+    ASSERT_TRUE(am.RegisterSource(MakeEnginePackageMount(staged, project.Root / "host-cache")));
+    EXPECT_TRUE(PreviewPackagePublish(reg, "engine-pack").Changes.IsEmpty());
+
+    ASSERT_TRUE(reg.SetMetaValue(staged.AssetsDir / "bark.png", kTextureUsageMetaKey, "color"));
+    fs::remove(source.AssetsDir / "leaf.png");
+    WriteTextFile(source.AssetsDir / "Moss.png", "PNGMOSS");
+    const PackagePublishResult published = PublishPackageAssetManifest(reg, "engine-pack");
+    EXPECT_TRUE(published.Success) << Join(published.Errors, "\n");
+    EXPECT_EQ(published.ManifestPath, manifest);
+    EXPECT_EQ(published.EntryCount, 2u);
+    EXPECT_EQ(published.Changes.Added, std::vector<std::string>{"Moss.png"});
+    EXPECT_EQ(published.Changes.Removed, std::vector<std::string>{"leaf.png"});
+    EXPECT_TRUE(published.Changes.WithOtherSettings.empty()) << "the editor writes a setting by itself";
+    const std::string text = ReadTextFile(manifest);
+    EXPECT_EQ(text.find(leaf.ToString()), std::string::npos) << "the committed file keeps a line of a deleted file";
+    AssetDatabase::AssetStore_TextJsonl rows(nullptr);
+    ASSERT_TRUE(rows.LoadFromFile(manifest, nullptr));
+    EXPECT_EQ(rows.CountAssets(), 2u);
+    AssetDatabase::AssetRecord row{};
+    ASSERT_TRUE(rows.TryGetAsset(bark, row));
+    EXPECT_EQ(row.kv.at(kTextureUsageMetaKey), "color");
+    ASSERT_TRUE(rows.TryGetAsset(AssetRegistry::DeriveGuidForSourcePath("engine-pack", "Moss.png"), row));
+    EXPECT_EQ(row.path, "Moss.png");
+    EXPECT_EQ(row.type, AssetType::Texture);
+
+    EXPECT_TRUE(PreviewPackagePublish(reg, "engine-pack").Changes.IsEmpty());
+    EXPECT_TRUE(PublishPackageAssetManifest(reg, "engine-pack").Success);
+    EXPECT_EQ(ReadTextFile(manifest), text);
+}
+
+// The committed manifests have their paths in small letters. Some disks tell letters apart.
+TEST(PackagePublish, AFileOfTheEngineWithCapitalLettersStaysInItsManifest)
+{
+    StoredIdentityProject project("ge_pkg_publish_letters");
+    ASSERT_TRUE(project.Initialize());
+    GUID bark;
+    const ResolvedPackage pkg = MakePublishedTexturePackage(project, "engine-pack", "bark.png", bark);
+    fs::rename(pkg.AssetsDir / "bark.png", pkg.AssetsDir / "Bark.png");
+    ASSERT_TRUE(project.Manager.RegisterSource(MakeEnginePackageMount(pkg, project.Root / "host-cache")));
+    const PackagePublishResult shown = PreviewPackagePublish(project.Manager.GetRegistry(), "engine-pack");
+    EXPECT_EQ(shown.EntryCount, 1u) << Join(shown.Warnings, "\n");
+    EXPECT_TRUE(shown.Changes.IsEmpty()) << shown.Changes.Describe();
+}
+
+// A row that was renamed by hand keeps the GUID that its first path derives.
+TEST(PackagePublish, ANewFileOfTheEngineDoesNotTakeTheRowOfARenamedOne)
+{
+    StoredIdentityProject project("ge_pkg_publish_engine_renamed");
+    ASSERT_TRUE(project.Initialize());
+    GUID bark;
+    const ResolvedPackage pkg = MakePublishedTexturePackage(project, "engine-pack", "bark.png", bark);
+    const fs::path manifest = pkg.AssetsDir / ".assetmanifest";
+    fs::rename(pkg.AssetsDir / "bark.png", pkg.AssetsDir / "oak.png");
+    WriteTextFile(manifest, ReplaceAll(ReadTextFile(manifest), "bark.png", "oak.png"));
+    ASSERT_TRUE(project.Manager.RegisterSource(MakeEnginePackageMount(pkg, project.Root / "host-cache")));
+    WriteTextFile(pkg.AssetsDir / "bark.png", "PNGBARK");
+    const PackagePublishResult published =
+        PublishPackageAssetManifest(project.Manager.GetRegistry(), "engine-pack");
+    EXPECT_TRUE(published.Success) << Join(published.Errors, "\n");
+    EXPECT_EQ(published.Changes.Describe(), "1 asset added (bark.png)");
+    AssetDatabase::AssetStore_TextJsonl rows(nullptr);
+    ASSERT_TRUE(rows.LoadFromFile(manifest, nullptr));
+    EXPECT_EQ(rows.LookupGuidByPath("oak.png"), bark);
+    EXPECT_TRUE(rows.LookupGuidByPath("bark.png").has_value());
+}
+
+TEST(PackagePublish, AWriteProtectedManifestIsRefused)
+{
+    StoredIdentityProject project("ge_pkg_publish_protected");
+    ASSERT_TRUE(project.Initialize());
+    auto& am = project.Manager;
+    const ResolvedPackage pkg = project.MakePackage("pkg-locked");
+    WriteTextFile(pkg.AssetsDir / "a.txt", "a");
+    ASSERT_TRUE(project.MountEmbedded(pkg));
+    am.WaitForStartupScan("pkg-locked");
+    const fs::path manifest = pkg.AssetsDir / ".assetmanifest";
+    ASSERT_TRUE(PublishPackageAssetManifest(am.GetRegistry(), "pkg-locked").Success);
+    fs::permissions(manifest, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write,
+                    fs::perm_options::remove);
+
+    const PackagePublishResult refused = PublishPackageAssetManifest(am.GetRegistry(), "pkg-locked");
+    EXPECT_FALSE(refused.Success);
+    EXPECT_EQ(refused.Errors,
+              std::vector<std::string>{std::format("'{}' is write-protected. Check it out in version control, or "
+                                                   "remove the protection, and publish again.",
+                                                   PathToUtf8(manifest))});
+    fs::permissions(manifest, fs::perms::owner_write, fs::perm_options::add);
+    EXPECT_TRUE(PublishPackageAssetManifest(am.GetRegistry(), "pkg-locked").Success);
 }
 
 // A staged tree with no authoring tree behind it — a shipped game, or an engine

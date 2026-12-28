@@ -3,6 +3,7 @@
 #include "Components/Hierarchy.h"
 #include "Components/Transform.h"
 #include "ECS/Entity.h"
+#include "Scene/PrefabAuthoring.h"
 
 #include <cstddef>
 #include <limits>
@@ -36,9 +37,6 @@ struct HierarchyEntityState
     Components::Transform transform{};
 };
 
-// The entity's Parent, HierarchyOrder and Transform as a hierarchy move's undo restores them.
-HierarchyEntityState CaptureReparentState(ECS::World& world, ECS::EntityHandle entity);
-
 // Passed as `insertIndex` to MoveEntitiesKeepingWorldPose to append after the destination's
 // other children.
 inline constexpr std::size_t kInsertAtEnd = std::numeric_limits<std::size_t>::max();
@@ -49,11 +47,13 @@ inline constexpr std::size_t kInsertAtEnd = std::numeric_limits<std::size_t>::ma
 std::size_t InsertIndexBesideSibling(ECS::World& world, ECS::EntityHandle destParent, ECS::EntityHandle target,
                                      bool afterTarget, std::span<const ECS::EntityHandle> moved);
 
-// The states of every entity a hierarchy move changed, before and after it, sorted by entity id.
+// The states of every entity a hierarchy move changed, before and after it, sorted by entity id, and the places that the
+// prefab parts among the entities with a new parent had before it.
 struct HierarchyMoveStates
 {
     std::vector<HierarchyEntityState> Before;
     std::vector<HierarchyEntityState> After;
+    std::vector<Scene::PrefabPartPlace> PartsBefore;
 };
 
 // Moves `moved`, in the given order, under `destParent` ({} = the scene root) and

@@ -1,8 +1,9 @@
 // SettingsStore concurrency/merge contract: a store whose Load failed or went
 // stale must never wipe keys another process wrote (the multi-editor
 // Preferences.json clobber). Save merges per top-level key under an
-// inter-process lock.
+// inter-process lock. A file that does not parse is never written.
 
+#include "Editor/Settings/SettingsFiles.h"
 #include "Editor/Settings/SettingsStore.h"
 
 #include "EngineLogCapture.h"
@@ -37,6 +38,7 @@ class SettingsStoreTests : public ::testing::Test
 
     void TearDown() override
     {
+        GameEngine::Editor::SettingsFiles::ForgetBroken();
         std::error_code ec;
         fs::remove_all(m_Dir, ec);
     }
@@ -95,8 +97,8 @@ TEST_F(SettingsStoreTests, EmptyLoadThenSavePreservesKeysWrittenMeanwhile)
     EXPECT_EQ(onDisk.value("treeViewSize", 0), 240);
 }
 
-// Failed (unparseable) Load followed by Save, with the file valid again by
-// save time: the merge must preserve every key we never loaded.
+// Failed (unparseable) Load followed by Save, with the file valid again by save time. The store never had the values of
+// the file, so what it saves can be a default: the file keeps each value that it has.
 TEST_F(SettingsStoreTests, FailedLoadThenSavePreservesRecoveredDiskKeys)
 {
     WriteFile("{ this is not json");
@@ -108,28 +110,36 @@ TEST_F(SettingsStoreTests, FailedLoadThenSavePreservesRecoveredDiskKeys)
     WriteFile(kFullPrefs);
 
     store.SetString("lastProjectPath", "/projects/new");
+    store.SetInt64("paletteSize", 12);
     ASSERT_TRUE(store.Save());
+    GameEngine::Editor::SettingsFiles::TryAgain();
 
     const nlohmann::json onDisk = ReadFileJson();
-    EXPECT_EQ(onDisk.value("lastProjectPath", ""), "/projects/new");
+    EXPECT_EQ(onDisk.value("lastProjectPath", ""), "/projects/old");
     EXPECT_TRUE(onDisk.value("toolbarVisible", false));
     EXPECT_EQ(onDisk.value("treeViewSize", 0), 240);
+    EXPECT_EQ(onDisk.value("paletteSize", 0), 12);
 }
 
-// A file that is still corrupt at save time is overwritten with our state:
-// recovery beats holding preferences hostage.
-TEST_F(SettingsStoreTests, SaveOverwritesCorruptFileAsRecovery)
+// A person repairs a file with merge markers or with a slip in it. An editor that writes over it, or moves it to
+// another name, takes both sides of the merge out of use.
+TEST_F(SettingsStoreTests, SaveNeverReplacesAFileThatDoesNotParse)
 {
-    WriteFile("{ this is not json");
+    const std::string conflicted = "{\n<<<<<<< HEAD\n  \"treeViewSize\": 240\n=======\n  \"treeViewSize\": 300\n"
+                                   ">>>>>>> theirs\n}\n";
+    for (const std::string& broken : {conflicted, std::string("{ this is not json")})
+    {
+        WriteFile(broken);
+        SettingsStore store(m_File);
+        (void)store.Load();
+        store.SetBool("toolbarVisible", true);
+        (void)store.Save();
 
-    SettingsStore store(m_File);
-    ASSERT_FALSE(store.Load());
-    store.SetBool("toolbarVisible", true);
-    ASSERT_TRUE(store.Save());
-
-    const nlohmann::json onDisk = ReadFileJson();
-    EXPECT_TRUE(onDisk.value("toolbarVisible", false));
-    EXPECT_EQ(onDisk.value("schemaVersion", 0), 1);
+        EXPECT_EQ(ReadFileRaw(), broken);
+        for (const auto& entry : fs::directory_iterator(m_Dir))
+            EXPECT_TRUE(entry.path() == m_File || entry.path().extension() == ".lock") << entry.path();
+        GameEngine::Editor::SettingsFiles::ForgetBroken();
+    }
 }
 
 // Two editors load, each changes a different key, both save: both changes and
@@ -238,8 +248,8 @@ TEST_F(SettingsStoreTests, SaveRemovesOrphanedTemporaryFileFromStoppedProcess)
     WriteFile(kFullPrefs);
 
     // 2147483600 is not a running process id (same sentinel as FileSystemTests).
-    const fs::path orphan = m_Dir / "Preferences.json.2147483600-77-0.tmp";
-    const fs::path otherTargetOrphan = m_Dir / "OtherSettings.json.2147483600-77-0.tmp";
+    const fs::path orphan = m_Dir / "Preferences.json.ge-2147483600-77-0.tmp";
+    const fs::path otherTargetOrphan = m_Dir / "OtherSettings.json.ge-2147483600-77-0.tmp";
     {
         std::ofstream(orphan, std::ios::binary) << "interrupted";
         std::ofstream(otherTargetOrphan, std::ios::binary) << "other";

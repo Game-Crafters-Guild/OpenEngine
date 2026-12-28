@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "Animation/AnimationClip.h"
+#include "Animation/ClipSampling.h"
 #include "Animation/HumanBone.h"
 #include "Animation/Humanoid/HumanoidRig.h"
 #include "Animation/Humanoid/HumanoidRigEdit.h"
@@ -9,6 +10,10 @@
 #include "AssetCore/GUID.h"
 #include "Mathematics/Quaternion.h"
 
+#include <glm/glm.hpp>
+#include <glm/gtc/quaternion.hpp>
+
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <vector>
@@ -200,4 +205,62 @@ TEST(HumanoidRigEditClipBake, HandRowItWritesIsUsedAsWritten)
 
     EXPECT_EQ(BakeRetargetPoseFromClipFrame(rig, clip, skel, 0.0f, 5.0f), 1);
     EXPECT_EQ(rig.BoneMap()[0].HandTurnSource, HandTurn::AsWritten);
+}
+
+namespace
+{
+
+// A spine that turns about X from 30 to 120 degrees between t = 0 and t = 1, with flat tangents.
+AnimChannel SpineTurn(AnimInterp interp)
+{
+    AnimChannel spine = TurnAboutX("src:Spine", 0, 30.0f);
+    spine.interp = interp;
+    AnimKeyframe last = TurnAboutX("src:Spine", 0, 120.0f).keys.front();
+    last.time = 1.0f;
+    spine.keys.push_back(last);
+    return spine;
+}
+
+// Bakes the spine row of a rig from `spine` at `time` and returns the row's rotation.
+glm::quat BakeSpine(const AnimChannel& spine, float time)
+{
+    HumanoidRig rig(GUID(), std::filesystem::path("test://edit.humanoidrig.json"));
+    FillRig(rig);
+    AnimationClip clip(GUID(), std::filesystem::path("test://edit.clip"));
+    clip.SetChannelsAndDurationForTest({spine}, 1.0f);
+    SkeletonData skel;
+    EXPECT_EQ(BakeRetargetPoseFromClipFrame(rig, clip, skel, time, 0.01f), 1);
+    return rig.BoneMap()[1].RetargetPoseRotation.GetGLM();
+}
+
+// The angle in degrees between two rotations; q and -q are one rotation.
+float DegreesBetween(const glm::quat& a, const glm::quat& b)
+{
+    const float d = std::min(1.0f, std::fabs(glm::dot(glm::normalize(a), glm::normalize(b))));
+    return 2.0f * std::acos(d) * 180.0f / kPi;
+}
+
+} // namespace
+
+// Between two stepped keys playback holds the first key; the bake reads the same pose.
+TEST(HumanoidRigEditClipBake, SteppedRotationBetweenKeysBakesThePosePlaybackShows)
+{
+    const AnimChannel spine = SpineTurn(AnimInterp::Step);
+    PoseSampleWorkspace::TRS played;
+    SampleBoneChannel(spine, 0.5f, played);
+
+    EXPECT_LT(DegreesBetween(BakeSpine(spine, 0.5f), played.r), 0.05f);
+    EXPECT_LT(DegreesBetween(played.r, glm::angleAxis(30.0f * kPi / 180.0f, glm::vec3(1, 0, 0))), 0.05f);
+}
+
+// Between two curved keys with flat tangents playback eases out of the first key; the bake reads the same pose.
+TEST(HumanoidRigEditClipBake, CurvedRotationBetweenKeysBakesThePosePlaybackShows)
+{
+    const AnimChannel spine = SpineTurn(AnimInterp::CubicSpline);
+    PoseSampleWorkspace::TRS played;
+    SampleBoneChannel(spine, 0.25f, played);
+
+    EXPECT_LT(DegreesBetween(BakeSpine(spine, 0.25f), played.r), 0.05f);
+    // Eased, not linear: the linear pose at t = 0.25 is 52.5 degrees.
+    EXPECT_GT(DegreesBetween(played.r, glm::angleAxis(52.5f * kPi / 180.0f, glm::vec3(1, 0, 0))), 5.0f);
 }

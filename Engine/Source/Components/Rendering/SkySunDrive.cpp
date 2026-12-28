@@ -2,6 +2,7 @@
 
 #include "Components/Rendering/SkyEnvironment.h"
 #include "Components/Rendering/SkySunPath.h"
+#include "Mathematics/Interpolation.h"
 #include "Rendering/Sky/AtmosphereTransmittance.h"
 #include "Rendering/Sky/SkySystem.h"
 #include "Rendering/Sky/SolarPath.h"
@@ -126,10 +127,9 @@ int WorstSample(const Math::Curve& curve, const std::array<float, kSeedSamplesPe
     return worst;
 }
 
-float LuminanceOfGround(const ColorLinear& source, float upDot)
+float LuminanceOfGround(const Rendering::AtmosphereParametersGPU& atmo, const ColorLinear& source, float upDot)
 {
-    return ColorUtils::LinearRec709Luminance(
-        Rendering::EvaluateGroundLevelSunColor(Rendering::ScatteringAtmosphere(), source, upDot));
+    return ColorUtils::LinearRec709Luminance(Rendering::EvaluateGroundLevelSunColor(atmo, source, upDot));
 }
 
 // The default sky's physical curve for a 100 000 lx sun (PhysicalSeedCurve at the component's
@@ -196,6 +196,14 @@ bool SunOnlyHours(const SkyEnvironment& sky, float& outStart, float& outEnd)
     return Rendering::SolarNoonElevationDegrees(angles) >= threshold;
 }
 
+SkyEnvironment ClearDaySky(const SkyEnvironment& sky)
+{
+    SkyEnvironment clearDay = sky;
+    clearDay.AerosolPreset = Rendering::SkyAerosolPreset::CrispDay;
+    clearDay.AerosolOpticalDepth = Rendering::SkyAerosol::kCrispDayOpticalDepth;
+    return clearDay;
+}
+
 std::vector<Math::CurveKey> PhysicalCurveSamples(const SkyEnvironment& sky, float sunLux)
 {
     const Rendering::SolarFrame frame = Rendering::MakeSolarFrame(SkySunPath::PathAngles(sky));
@@ -211,23 +219,24 @@ std::vector<Math::CurveKey> PhysicalCurveSamples(const SkyEnvironment& sky, floa
 
 Math::Curve PhysicalSeedCurve(const SkyEnvironment& sky, float sunLux)
 {
-    const Rendering::SolarPathAngles angles = SkySunPath::PathAngles(sky);
+    const SkyEnvironment clearDay = ClearDaySky(sky);
+    const Rendering::SolarPathAngles angles = SkySunPath::PathAngles(clearDay);
     const Rendering::SolarFrame frame = Rendering::MakeSolarFrame(angles);
     Math::Curve curve{};
     const float dayLength = Rendering::SolarDayLengthHours(angles);
     if (dayLength <= 0.0f || dayLength >= kDayHours)
     {
         for (int hour = 0; hour < static_cast<int>(kDayHours); ++hour)
-            curve.TryInsert(SeedKey(static_cast<float>(hour), ModelLux(sky, frame, sunLux, static_cast<float>(hour))));
+            curve.TryInsert(SeedKey(static_cast<float>(hour), ModelLux(clearDay, frame, sunLux, static_cast<float>(hour))));
         AssignSeedInterpolation(curve, frame);
         return curve;
     }
 
-    curve.TryInsert(SeedKey(0.0f, ModelLux(sky, frame, sunLux, 0.0f)));
-    curve.TryInsert(SeedKey(12.0f, ModelLux(sky, frame, sunLux, 12.0f)));
-    // A seed elevation whose light is already at the floor carries no shape, and under a hazy sky
-    // several of the twilight ones are: keep only the last dark one before the light, which anchors
-    // where the rise begins, so the curve's key budget goes to the rise itself.
+    curve.TryInsert(SeedKey(0.0f, ModelLux(clearDay, frame, sunLux, 0.0f)));
+    curve.TryInsert(SeedKey(12.0f, ModelLux(clearDay, frame, sunLux, 12.0f)));
+    // A seed elevation whose light is already at the floor carries no shape: keep only the last
+    // dark one before the light, which anchors where the rise begins, so the curve's key budget
+    // goes to the rise itself.
     constexpr size_t kSeedElevationCount = std::size(kSeedElevationsDegrees);
     for (size_t e = 0; e < kSeedElevationCount; ++e)
     {
@@ -235,13 +244,13 @@ Math::Curve PhysicalSeedCurve(const SkyEnvironment& sky, float sunLux)
         float evening = 0.0f;
         if (!HoursAtElevation(angles, kSeedElevationsDegrees[e], morning, evening))
             continue;
-        const float morningLux = ModelLux(sky, frame, sunLux, morning);
-        const float eveningLux = ModelLux(sky, frame, sunLux, evening);
+        const float morningLux = ModelLux(clearDay, frame, sunLux, morning);
+        const float eveningLux = ModelLux(clearDay, frame, sunLux, evening);
         float nextMorning = 0.0f;
         float nextEvening = 0.0f;
         const bool nextIsLit = e + 1 < kSeedElevationCount &&
                                HoursAtElevation(angles, kSeedElevationsDegrees[e + 1], nextMorning, nextEvening) &&
-                               ModelLux(sky, frame, sunLux, nextMorning) > kSeedMinimumModelLux;
+                               ModelLux(clearDay, frame, sunLux, nextMorning) > kSeedMinimumModelLux;
         if (morningLux <= kSeedMinimumModelLux && eveningLux <= kSeedMinimumModelLux && !nextIsLit)
             continue;
         curve.TryInsert(SeedKey(morning, morningLux));
@@ -251,7 +260,7 @@ Math::Curve PhysicalSeedCurve(const SkyEnvironment& sky, float sunLux)
 
     std::array<float, kSeedSamplesPerDay> model{};
     for (int m = 0; m < kSeedSamplesPerDay; ++m)
-        model[m] = ModelLux(sky, frame, sunLux, static_cast<float>(m) / 60.0f);
+        model[m] = ModelLux(clearDay, frame, sunLux, static_cast<float>(m) / 60.0f);
     while (curve.KeyCount < Math::Curve::Capacity)
     {
         const int worst = WorstSample(curve, model);
@@ -308,7 +317,7 @@ float SkySourceLux(const SkyEnvironment& sky, float hours)
         const float fromEnd = wrapped > sunEnd ? wrapped - sunEnd : wrapped + kDayHours - sunEnd;
         sampled = toStart <= fromEnd ? sunStart : sunEnd;
     }
-    const float model = PhysicalIlluminanceLux(sky, kClearNoonSunIlluminanceLux, sampled);
+    const float model = PhysicalIlluminanceLux(ClearDaySky(sky), kClearNoonSunIlluminanceLux, sampled);
     if (model <= 0.0f)
         return NoonReferenceLux(sky);
     return kClearNoonSunIlluminanceLux * CurveIlluminanceLux(sky.SunIlluminanceCurve, sampled) / model;
@@ -320,7 +329,28 @@ float NoonReferenceLux(const SkyEnvironment& sky)
     const Rendering::SkySystemConfig config{};
     const float noonUpDot = std::max(static_cast<float>(std::sin(noonElevation * kDegreesToRadians)),
                                      Rendering::SunOnlyUpDot(config));
-    return CurveIlluminanceLux(sky.SunIlluminanceCurve, 12.0f) / LuminanceOfGround(ColorLinear(1.0f, 1.0f, 1.0f), noonUpDot);
+    const Rendering::AtmosphereParametersGPU crispAtmo =
+        Rendering::ScatteringAtmosphere(Rendering::SkyAerosol::CrispDay());
+    return CurveIlluminanceLux(sky.SunIlluminanceCurve, 12.0f) /
+           LuminanceOfGround(crispAtmo, ColorLinear(1.0f, 1.0f, 1.0f), noonUpDot);
+}
+
+float CurveAerosolAttenuation(const SkyEnvironment& sky, const ColorLinear& sunTint, float sunUpDot)
+{
+    const Rendering::SkyAerosol aerosol =
+        Rendering::ResolveSkyAerosol(sky.AerosolPreset, sky.AerosolOpticalDepth);
+    if (aerosol == Rendering::SkyAerosol::CrispDay())
+        return 1.0f;
+    const float clampedUpDot = Math::Clamp01(sunUpDot);
+    const ColorLinear source =
+        ColorUtils::LinearRec709Luminance(sunTint) > 0.0f ? sunTint : ColorLinear(1.0f, 1.0f, 1.0f);
+    const float crispLuminance = LuminanceOfGround(
+        Rendering::ScatteringAtmosphere(Rendering::SkyAerosol::CrispDay()), source, clampedUpDot);
+    if (!(crispLuminance > 0.0f))
+        return 1.0f;
+    const float sceneLuminance =
+        LuminanceOfGround(Rendering::ScatteringAtmosphere(aerosol), source, clampedUpDot);
+    return std::max(0.0f, sceneLuminance) / crispLuminance;
 }
 
 float MoonlightLux(const SkyEnvironment& sky, float moonUpDot)
@@ -328,9 +358,10 @@ float MoonlightLux(const SkyEnvironment& sky, float moonUpDot)
     if (!sky.ShowMoon)
         return 0.0f;
     const Rendering::SkySystemConfig config{};
-    const ColorLinear moonGround =
-        Rendering::EvaluateGroundLevelSunColor(Rendering::ScatteringAtmosphere(), config.moonColor, moonUpDot);
-    return MoonlightLuxFromGround(sky, Rendering::MoonPhaseIlluminanceFraction(sky.MoonArcPosition), moonGround);
+    const Rendering::AtmosphereParametersGPU atmo = Rendering::ScatteringAtmosphere(
+        Rendering::ResolveSkyAerosol(sky.AerosolPreset, sky.AerosolOpticalDepth));
+    const ColorLinear moonGround = Rendering::EvaluateGroundLevelSunColor(atmo, config.moonColor, moonUpDot);
+    return MoonlightLuxFromGround(sky, Rendering::MoonPhaseIlluminanceFraction(SanitisedMoonArcPosition(sky.MoonArcPosition)), moonGround);
 }
 
 float MoonlightLuxFromGround(const SkyEnvironment& sky, float moonPhaseFraction, const ColorLinear& moonGround)
@@ -351,6 +382,11 @@ float MoonlightRatio(const SkyEnvironment& sky)
 float SanitisedMoonlightLux(float lux)
 {
     return std::isfinite(lux) ? std::clamp(lux, 0.0f, kMoonlightIlluminanceMaxLux) : kDefaultMoonlightIlluminanceLux;
+}
+
+float SanitisedMoonArcPosition(float arcPosition)
+{
+    return Math::Clamp01(arcPosition);
 }
 
 } // namespace GameEngine::Components::SkySunDrive

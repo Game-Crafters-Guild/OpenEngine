@@ -70,6 +70,8 @@ const uint GE_DDGI_SW_TLAS_STRIDE = 12u;
 const uint GE_DDGI_SW_INTERIOR_LEAF = 0xFFFFFFFFu;
 const uint GE_DDGI_SW_TRI_OFFSET_MASK = 0x00FFFFFFu;
 const uint GE_DDGI_SW_TRI_COUNT_SHIFT = 24u;
+// SceneBvh/UberMaterial.h: the Transmission slot of an uber-material record (1 for glass).
+const uint GE_DDGI_SW_MAT_TRANSMISSION = 5u;
 
 // Degenerate-triangle rejection on the Moller-Trumbore determinant. Absolute,
 // not relative: the local-space ray direction is left UNNORMALIZED (see the
@@ -94,8 +96,9 @@ layout(std140, set = 0, binding = 5) uniform DDGIVolumeParams
 
 layout(std430, set = 0, binding = 7) buffer DDGIRayBuffer
 {
-    // xyz = radiance, w = hitT. Negative w encodes a true miss (-1, sky
-    // already resolved into rgb) — identical to ddgi_trace_hw.comp, because
+    // xyz = radiance, w = hitT. Negative w encodes GE_DDGI_RAY_MISS (-1, sky
+    // already resolved into rgb) or a single-sided back-face hit (w <= -2,
+    // rgb = 0, distance = -w - 2) — identical to ddgi_trace_hw.comp, because
     // ddgi_blend.comp decodes both kernels' output with the same rule.
     vec4 ge_ddgiRays[];
 };
@@ -193,9 +196,13 @@ struct GE_DDGISwHit
     uint MaterialSlot;    // index into the packed uber-material table
     bool GIEmitter;       // instance record slot 16: emissive already published
                           // as a sphere-proxy light, exclude it at hit
+    bool Backface;        // world-space geometric normal facing away from incoming ray
+    bool DoubleSided;     // instance record slot 17: material draws both faces (TlasPacker.h)
 };
 
 // Closest-hit (or any-hit, when `anyHit`) traversal of the pooled TLAS/BLAS.
+// With `passTransmissive`, a triangle whose material is transmissive (uber-material
+// slot 5, UberMaterial::Transmission) is not a hit: the emitter-proxy shadow ray.
 //
 // Written as one function with the TLAS walk, the per-leaf instance loop and
 // the BLAS walk inlined, rather than three: GLSL storage blocks are not opaque
@@ -214,7 +221,8 @@ struct GE_DDGISwHit
 // The per-instance guard counters cost one increment per node visit and turn a
 // corrupt link (which would otherwise spin a GPU thread forever and take the
 // device with it) into a dropped ray.
-GE_DDGISwHit GE_DDGISwTrace(vec3 originWS, vec3 dirWS, float tMin, float tMax, bool anyHit)
+GE_DDGISwHit GE_DDGISwTrace(vec3 originWS, vec3 dirWS, float tMin, float tMax, bool anyHit,
+                            bool passTransmissive)
 {
     GE_DDGISwHit best;
     best.Hit = false;
@@ -223,6 +231,8 @@ GE_DDGISwHit GE_DDGISwTrace(vec3 originWS, vec3 dirWS, float tMin, float tMax, b
     best.UV = vec2(0.0);
     best.MaterialSlot = 0u;
     best.GIEmitter = false;
+    best.Backface = false;
+    best.DoubleSided = false;
 
     uint tlasNodeCount = DDGIParams.uSwScene.x;
     if (tlasNodeCount == 0u)
@@ -335,11 +345,14 @@ GE_DDGISwHit GE_DDGISwTrace(vec3 originWS, vec3 dirWS, float tMin, float tMax, b
                     vec3 p1 = GE_DDGISwVertexPosition(vi1);
                     vec3 p2 = GE_DDGISwVertexPosition(vi2);
 
-                    // Moller-Trumbore, two-sided: this trace shades front and
-                    // back faces alike (the hit normal is flipped toward the
-                    // incoming ray afterwards), exactly like the HW kernel's
-                    // GE_TriangleFacingCullDisable instances — so the packed
-                    // record's winding sign is not consulted here.
+                    // Moller-Trumbore, two-sided: traversal hits both front and
+                    // back faces (matching the HW kernel's
+                    // kTlasInstanceFlagTriangleFacingCullDisable instances) so
+                    // single-sided back-face hits still record their real hit
+                    // distance and GE_DDGITraceRay can early-out with zero
+                    // radiance while double-sided back faces shade normally.
+                    // Facing is decided below from the inverse-transpose world
+                    // normal, so the packed winding sign is not consulted here.
                     vec3 edge1 = p1 - p0;
                     vec3 edge2 = p2 - p0;
                     vec3 pvec = cross(dirLS, edge2);
@@ -358,6 +371,12 @@ GE_DDGISwHit GE_DDGISwTrace(vec3 originWS, vec3 dirWS, float tMin, float tMax, b
                     float t = dot(edge2, qvec) * invDet;
                     if (t <= tMin || t >= best.T)
                         continue;
+                    uint materialSlot = instanceMaterial >= 0.0
+                                            ? uint(instanceMaterial)
+                                            : ge_ddgiSwTriangleMaterials[triangle];
+                    if (passTransmissive &&
+                        ge_ddgiSwPacked[materialSlot * GE_DDGI_SW_RECORD_STRIDE + GE_DDGI_SW_MAT_TRANSMISSION] > 0.5)
+                        continue;
 
                     // Local geometric normal to world: the instance record's
                     // rows ARE the inverse matrix's rows, so summing them
@@ -370,6 +389,7 @@ GE_DDGISwHit GE_DDGISwTrace(vec3 originWS, vec3 dirWS, float tMin, float tMax, b
                     best.Hit = true;
                     best.T = t;
                     best.NormalWS = nLen > 1.0e-20 ? nWS / nLen : vec3(0.0, 1.0, 0.0);
+                    best.Backface = dot(nWS, dirWS) > 0.0;
                     // Möller-Trumbore's u/v ARE the barycentric weights of
                     // vertices 1 and 2, so the hit UV costs three loads and no
                     // second intersection solve (the reference re-runs the
@@ -377,12 +397,11 @@ GE_DDGISwHit GE_DDGISwTrace(vec3 originWS, vec3 dirWS, float tMin, float tMax, b
                     // them; here the winning candidate is right there).
                     best.UV = GE_DDGISwVertexUV(vi0) * (1.0 - u - v) +
                               GE_DDGISwVertexUV(vi1) * u + GE_DDGISwVertexUV(vi2) * v;
-                    best.MaterialSlot = instanceMaterial >= 0.0
-                                            ? uint(instanceMaterial)
-                                            : ge_ddgiSwTriangleMaterials[triangle];
-                    // Instance record slot 16 (TlasPacker.h): this instance's
-                    // emissive is already published as a sphere-proxy light.
+                    best.MaterialSlot = materialSlot;
+                    // Instance record slots 16 and 17 (TlasPacker.h): GI-emitter
+                    // proxy exclusion and double-sided material flag.
                     best.GIEmitter = ge_ddgiSwPacked[record + 16u] > 0.5;
+                    best.DoubleSided = ge_ddgiSwPacked[record + 17u] > 0.5;
                     if (anyHit)
                         return best;
                 }
@@ -413,7 +432,7 @@ vec3 GE_DDGISwEvaluateDirectNEE(vec3 hitPosWS, vec3 hitNormalWS, vec3 albedo, ui
         GE_DDGILightPacked lp = ge_ddgiLights[i];
         if (lp.meta.w == 0u)  // castsLight
             continue;
-        uint type = lp.meta.x;  // 0=dir,1=point,2=spot,4=area
+        uint type = lp.meta.x;  // 0=dir,1=point,2=spot,3=emitter proxy,4=area
         vec3 toLight;
         float dist = GE_DDGI_T_MAX;
         if (type == 0u)
@@ -443,8 +462,9 @@ vec3 GE_DDGISwEvaluateDirectNEE(vec3 hitPosWS, vec3 hitNormalWS, vec3 albedo, ui
         // proxy SURFACE or the emitter shadows itself into blackness.
         float shadowTMax = type == 0u ? GE_DDGI_T_MAX : (dist - traceBiasWS * 2.0);
         if (type == 3u)
-            shadowTMax = max(dist - lp.areaParams.z - traceBiasWS * 2.0, GE_DDGI_RAY_EPS);
-        if (GE_DDGISwTrace(origin, toLight, GE_DDGI_RAY_EPS, shadowTMax, true).Hit)
+            shadowTMax = max(dist - lp.areaParams.y - traceBiasWS * 2.0, GE_DDGI_RAY_EPS);
+        // As in the hardware lane, a proxy's light passes transmissive triangles (glass).
+        if (GE_DDGISwTrace(origin, toLight, GE_DDGI_RAY_EPS, shadowTMax, true, type == 3u).Hit)
             continue;  // occluded
 
         float atten = (type == 0u)
@@ -464,12 +484,20 @@ void GE_DDGITraceRay(GE_DDGIGridInfo grid, int probeIdx, vec3 probePosWS, uint r
     vec3 dir = GE_DDGIRayDirection(rayIdx, raysPerProbe, basis);
     int depthOctRes = int(DDGIParams.uGridMinWS.w);
 
-    GE_DDGISwHit hit = GE_DDGISwTrace(probePosWS, dir, GE_DDGI_RAY_EPS, GE_DDGI_T_MAX, false);
+    GE_DDGISwHit hit = GE_DDGISwTrace(probePosWS, dir, GE_DDGI_RAY_EPS, GE_DDGI_T_MAX, false, false);
 
     uint outIdx = uint(probeIdx) * raysPerProbe + rayIdx;
     if (!hit.Hit)
     {
-        ge_ddgiRays[outIdx] = vec4(GE_DDGISampleSkyMiss(dir, DDGIParams.uParams1.z), -1.0);
+        ge_ddgiRays[outIdx] = vec4(GE_DDGISampleSkyMiss(dir, DDGIParams.uParams1.z), GE_DDGI_RAY_MISS);
+        return;
+    }
+
+    if (hit.Backface && !hit.DoubleSided)
+    {
+        // Single-sided back-face hit: contribute zero radiance while preserving
+        // the real hit distance for Chebyshev visibility moments.
+        ge_ddgiRays[outIdx] = vec4(0.0, 0.0, 0.0, GE_DDGIEncodeBackfaceDistance(hit.T));
         return;
     }
 
@@ -483,35 +511,34 @@ void GE_DDGITraceRay(GE_DDGIGridInfo grid, int probeIdx, vec3 probePosWS, uint r
     // [7..9] SCENE-LINEAR emissive — colour x nits / referenceWhite, folded CPU-side
     // by ComputeDDGIEmissive so this lane and the hardware lane emit the same
     // energy the raster surface shows; a bound emissive map multiplies it.
-    // [12] is the albedo atlas layer, [15] the metallic-
-    // roughness one and [16] the emissive one (-1 = none), [18..21] the one
-    // shared uv scale/offset. Normal, roughness and alpha map layers stay -1
-    // (spectral path tracer only).
+    // [12] is the diffuse atlas layer, [15] the encoded diffuse mean,
+    // [16] the emissive layer (-1 = none), and [18..21], [26], [27] the shared uv transform rows.
     uint materialRecord = hit.MaterialSlot * GE_DDGI_SW_RECORD_STRIDE;
     vec3 albedo = vec3(ge_ddgiSwPacked[materialRecord + 0u], ge_ddgiSwPacked[materialRecord + 1u],
                        ge_ddgiSwPacked[materialRecord + 2u]);
     vec3 emissive = vec3(ge_ddgiSwPacked[materialRecord + 7u], ge_ddgiSwPacked[materialRecord + 8u],
                          ge_ddgiSwPacked[materialRecord + 9u]);
 
-    vec2 mapUV = hit.UV * vec2(ge_ddgiSwPacked[materialRecord + 18u],
-                               ge_ddgiSwPacked[materialRecord + 19u]) +
-                 vec2(ge_ddgiSwPacked[materialRecord + 20u],
-                      ge_ddgiSwPacked[materialRecord + 21u]);
-    albedo = GE_DDGIApplyAlbedoMap(albedo, ge_ddgiSwPacked[materialRecord + 12u], mapUV);
-    emissive = GE_DDGIApplyEmissiveMap(emissive, ge_ddgiSwPacked[materialRecord + 16u], mapUV);
-    // Same exclusion the hardware lane applies from GPUInstance flag bit 6 — a
-    // lane that skipped it would render brighter, which reads as success.
+    vec4 uvRow0 = vec4(ge_ddgiSwPacked[materialRecord + 18u], ge_ddgiSwPacked[materialRecord + 26u],
+                       ge_ddgiSwPacked[materialRecord + 20u], 0.0);
+    vec4 uvRow1 = vec4(ge_ddgiSwPacked[materialRecord + 27u], ge_ddgiSwPacked[materialRecord + 19u],
+                       ge_ddgiSwPacked[materialRecord + 21u], 0.0);
+    vec2 mapUV = GE_TransformUV(hit.UV, uvRow0, uvRow1);
+    float hitFootprint = max(hit.T, grid.minCellWS) * (2.0 / sqrt(max(float(raysPerProbe), 1.0)));
+    float mapLod = GE_DDGIMapLod(hitFootprint, uvRow0, uvRow1);
+    albedo = GE_DDGIResolveDiffuseAlbedo(albedo, ge_ddgiSwPacked[materialRecord + 4u],
+                                         ge_ddgiSwPacked[materialRecord + 12u],
+                                         ge_ddgiSwPacked[materialRecord + 15u], mapUV, mapLod);
+    emissive = GE_DDGIApplyEmissiveMapLod(emissive, ge_ddgiSwPacked[materialRecord + 16u], mapUV, mapLod);
+    // Same exclusion the hardware lane applies from GPUInstance flag bit 6.
     if (hit.GIEmitter)
         emissive = vec3(0.0);
-    albedo = GE_DDGIDiffuseAlbedo(albedo,
-                                  GE_DDGIApplyMetallicMap(ge_ddgiSwPacked[materialRecord + 4u],
-                                                          ge_ddgiSwPacked[materialRecord + 15u], mapUV));
 
     float traceBias = grid.minCellWS * GE_DDGI_TRACE_SURFACE_BIAS_CELL;
     vec3 direct = GE_DDGISwEvaluateDirectNEE(hitPosWS, hitNormalWS, albedo,
                                              DDGIParams.uDispatch0.w, traceBias);
     // Recursive bounce, shaped by the ONE shared implementation both lanes
-    // call (Includes/ddgi_hit_shade.glsl's GE_DDGIShapeBounce) — it carries
+    // call (Includes/ddgi_common.glsl's GE_DDGIShapeBounce) — it carries
     // the convergence argument, the hue-preserving gain bound and the
     // firefly ceiling, and it is the only place either kernel may shape this
     // term. BounceIntensity rides in uGridSizeWS.w, the radiance clamp in

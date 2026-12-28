@@ -43,7 +43,7 @@ endfunction()
 
 # Exports the held pair as CC and CXX into this configure's environment, which
 # every vcpkg process it starts inherits: the toolchain's manifest install at
-# project() and a first configure's own install. Call before either can run.
+# project(). Call before project().
 function(ge_vcpkg_hold_host_compilers)
     if(CMAKE_HOST_WIN32)
         return()
@@ -56,21 +56,4 @@ function(ge_vcpkg_hold_host_compilers)
     if(DEFINED CACHE{GE_VCPKG_HOST_CXX_COMPILER})
         set(ENV{CXX} "${GE_VCPKG_HOST_CXX_COMPILER}")
     endif()
-endfunction()
-
-# Sets ${outVar} to the `cmake -E env` arguments that give a vcpkg process the
-# held pair, for a vcpkg run after project(), where a cross toolchain
-# (Emscripten) may have exported its own compiler into this process; on
-# Windows, the arguments that unset CC and CXX.
-function(ge_vcpkg_host_compiler_env outVar)
-    set(arguments --unset=CC --unset=CXX)
-    if(NOT CMAKE_HOST_WIN32)
-        if(DEFINED CACHE{GE_VCPKG_HOST_C_COMPILER})
-            list(APPEND arguments "CC=${GE_VCPKG_HOST_C_COMPILER}")
-        endif()
-        if(DEFINED CACHE{GE_VCPKG_HOST_CXX_COMPILER})
-            list(APPEND arguments "CXX=${GE_VCPKG_HOST_CXX_COMPILER}")
-        endif()
-    endif()
-    set(${outVar} ${arguments} PARENT_SCOPE)
 endfunction()

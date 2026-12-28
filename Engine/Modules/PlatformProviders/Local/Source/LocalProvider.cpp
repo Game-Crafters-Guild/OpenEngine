@@ -6,7 +6,10 @@
 #include "PlatformServices/PlatformServicesTypes.h"
 
 #include "Core/StandardPaths.h"
+#include "FileSystem/FileIdentity.h"
 #include "FileSystem/FileSystem.h"
+#include "FileSystem/FileTime.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
 #include "Types/FlatMap.h"
 #include "Types/ParseNumber.h"
@@ -111,6 +114,12 @@ bool IsValidFile(std::string_view name)
            !GameEngine::FileSystem::IsTemporarySiblingName(name);
 }
 
+// The result of a call for the save file `path`, when ReadFileFacts gives no facts of it.
+GE_PS_Result ResultWithoutFacts(const std::filesystem::path& path)
+{
+    return GameEngine::FileSystem::IsNameTaken(path) ? GE_PS_IOError : GE_PS_NotFound;
+}
+
 // Achievements are mock state for tests/editor play, but they survive
 // restarts so play-mode sessions behave like a real platform. One line per
 // achievement: "<unlocked>|<current>|<target>|<id>" (id last — it may
@@ -125,13 +134,11 @@ std::filesystem::path AchievementsStorePath(const LocalProviderState& state)
 [[nodiscard]] bool LoadAchievements(LocalProviderState& state)
 {
     state.Achievements.Clear();
-    const std::filesystem::path path = AchievementsStorePath(state);
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec) && !ec)
-        return true;
-    std::ifstream stream(path);
-    if (!stream)
-        return false;
+    GameEngine::String text;
+    const GameEngine::OptionalFileRead read = GameEngine::ReadOptionalFileText(AchievementsStorePath(state), text);
+    if (read != GameEngine::OptionalFileRead::Whole)
+        return read == GameEngine::OptionalFileRead::Absent;
+    std::istringstream stream(text);
     std::string line;
     while (std::getline(stream, line))
     {
@@ -158,10 +165,7 @@ std::filesystem::path AchievementsStorePath(const LocalProviderState& state)
         state.Achievements.InsertOrAssign(line.substr(offset),
                                           GE_PS_AchievementStateV1{fields[0] != 0 ? 1 : 0, fields[1], fields[2]});
     }
-    if (!stream.bad())
-        return true;
-    state.Achievements.Clear();
-    return false;
+    return true;
 }
 
 // Reads the store again while it is unreadable. Returns false while it stays unreadable.
@@ -173,23 +177,6 @@ std::filesystem::path AchievementsStorePath(const LocalProviderState& state)
         return false;
     state.AchievementsUnreadable = false;
     return true;
-}
-
-// Writes the data to the temporary file and closes it. The check comes after the close, because
-// a buffered write can fail only at the close. A failed write removes the file.
-bool WriteTemporaryFile(const std::filesystem::path& path, const void* data, size_t size)
-{
-    {
-        std::ofstream stream(path, std::ios::binary | std::ios::trunc);
-        if (stream && size > 0)
-            stream.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
-        stream.close();
-        if (!stream.fail())
-            return true;
-    }
-    std::error_code ec;
-    std::filesystem::remove(path, ec);
-    return false;
 }
 
 // Writes every achievement through a temporary file, so a failed save keeps the earlier store.
@@ -204,10 +191,7 @@ bool WriteTemporaryFile(const std::filesystem::path& path, const void* data, siz
     }
 
     const std::filesystem::path finalPath = AchievementsStorePath(state);
-    const std::filesystem::path tempPath = GameEngine::FileSystem::MakeTemporarySiblingPath(finalPath);
-    const std::string data = content.str();
-    if (WriteTemporaryFile(tempPath, data.data(), data.size()) &&
-        GameEngine::FileSystem::PublishFile(tempPath, finalPath))
+    if (GameEngine::FileSystem::ReplaceFileContents(finalPath, content.view()))
     {
         state.AchievementsUnsaved = false;
         return GE_PS_Ok;
@@ -386,19 +370,12 @@ GE_PS_Result Local_ReadFile(GE_PS_Str slot, GE_PS_Str name, GE_PS_BytesSinkFn si
         return GE_PS_InvalidArgument;
 
     const std::filesystem::path filePath = state.SaveRoot / ToView(slot) / ToView(name);
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(filePath, ec))
-        return GE_PS_NotFound;
+    GameEngine::String bytes;
+    const GameEngine::OptionalFileRead read = GameEngine::ReadOptionalFileText(filePath, bytes);
+    if (read != GameEngine::OptionalFileRead::Whole)
+        return read == GameEngine::OptionalFileRead::Absent ? GE_PS_NotFound : GE_PS_IOError;
 
-    std::ifstream stream(filePath, std::ios::binary);
-    if (!stream)
-        return GE_PS_IOError;
-    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(stream)),
-                               std::istreambuf_iterator<char>());
-    if (stream.bad())
-        return GE_PS_IOError;
-
-    sink(bytes.data(), bytes.size(), userData);
+    sink(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), userData);
     return GE_PS_Ok;
 }
 
@@ -419,16 +396,9 @@ GE_PS_Result Local_WriteFile(GE_PS_Str slot, GE_PS_Str name, const uint8_t* data
     if (ec)
         return GE_PS_IOError;
 
-    // Write through a temporary file of this write only, then rename it.
-    // An interrupted write never leaves a truncated save, and two
-    // processes never write the same temporary file.
-    const std::filesystem::path finalPath = slotPath / ToView(name);
-    const std::filesystem::path tempPath = GameEngine::FileSystem::MakeTemporarySiblingPath(finalPath);
-    if (!WriteTemporaryFile(tempPath, data, size))
-        return GE_PS_IOError;
-    if (!GameEngine::FileSystem::PublishFile(tempPath, finalPath))
-        return GE_PS_IOError;
-    return GE_PS_Ok;
+    // An interrupted write never leaves a truncated save, and two processes never write the same temporary file.
+    const std::string_view bytes(reinterpret_cast<const char*>(data), static_cast<size_t>(size));
+    return GameEngine::FileSystem::ReplaceFileContents(slotPath / ToView(name), bytes) ? GE_PS_Ok : GE_PS_IOError;
 }
 
 GE_PS_Result Local_DeleteFile(GE_PS_Str slot, GE_PS_Str name)
@@ -441,6 +411,9 @@ GE_PS_Result Local_DeleteFile(GE_PS_Str slot, GE_PS_Str name)
         return GE_PS_InvalidArgument;
 
     const std::filesystem::path filePath = state.SaveRoot / ToView(slot) / ToView(name);
+    // The facts come first: on the web they bring a lost file back, and only a file that is there can be removed.
+    if (!GameEngine::FileSystem::ReadFileFacts(filePath))
+        return ResultWithoutFacts(filePath);
     std::error_code ec;
     if (!std::filesystem::remove(filePath, ec) || ec)
         return ec ? GE_PS_IOError : GE_PS_NotFound;
@@ -474,21 +447,13 @@ GE_PS_Result Local_GetFileInfo(GE_PS_Str slot, GE_PS_Str name, GE_PS_FileInfoV1*
         return GE_PS_InvalidArgument;
 
     const std::filesystem::path filePath = state.SaveRoot / ToView(slot) / ToView(name);
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(filePath, ec))
-        return GE_PS_NotFound;
-    const uint64_t size = std::filesystem::file_size(filePath, ec);
-    if (ec)
-        return GE_PS_IOError;
-    const std::filesystem::file_time_type writeTime = std::filesystem::last_write_time(filePath, ec);
-    if (ec)
-        return GE_PS_IOError;
+    const std::optional<GameEngine::FileSystem::FileFacts> facts = GameEngine::FileSystem::ReadFileFacts(filePath);
+    if (!facts)
+        return ResultWithoutFacts(filePath);
 
-    // Converts file_clock to system_clock through the offset between the two clocks now.
-    // Some libc++ versions do not have std::chrono::clock_cast.
-    const auto systemTime = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
-        writeTime - std::filesystem::file_time_type::clock::now() + std::chrono::system_clock::now());
-    outInfo->sizeBytes = size;
+    using FileTime = std::filesystem::file_time_type;
+    const auto systemTime = GameEngine::FileSystem::ToSystemTime(FileTime(FileTime::duration(facts->WriteTime)));
+    outInfo->sizeBytes = static_cast<uint64_t>(facts->Size);
     outInfo->lastWriteUnixMs =
         std::chrono::duration_cast<std::chrono::milliseconds>(systemTime.time_since_epoch()).count();
     return GE_PS_Ok;

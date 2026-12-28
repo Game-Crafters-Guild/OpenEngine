@@ -42,8 +42,9 @@ layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D uResolveGlossy;
 layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D uResolveIrradiance;
 // Previous frame's forward-MRT normal slice at render extent: .rg =
 // octahedral normal in the PREVIOUS frame's view space (the encoding
-// Adapters/adapter_forward.glsl writes under GE_SSSR_NORMAL_ROUGHNESS).
-// Point-sampled: a bilinear mix of two octahedral codes is not a normal.
+// Adapters/adapter_forward.glsl writes under GE_NORMAL_ROUGHNESS or
+// GE_SSSR_NORMAL_ROUGHNESS). Point-sampled: a bilinear mix of two octahedral
+// codes is not a normal.
 layout(set = 0, binding = 4) uniform sampler2D uPrevNormal;
 // Previous frame's resolved irradiance at resolve extent; only its alpha is
 // read here — the raw reverse-Z depth that frame's resolve ran at, which is

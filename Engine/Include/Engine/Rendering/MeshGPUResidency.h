@@ -114,6 +114,10 @@ class MeshGPUResidency
     // Oldest stamp not yet retired. Everything below it is resident.
     [[nodiscard]] uint64_t BaseSeq() const { return m_BaseSeq.load(std::memory_order_acquire); }
 
+    // Moves on each writer call that changes the table, so a cache of IsResident answers can tell
+    // when an answer can be different. A read never moves it.
+    [[nodiscard]] uint64_t Revision() const { return m_Revision.load(std::memory_order_acquire); }
+
   private:
     [[nodiscard]] uint32_t SlotOf(uint64_t seq) const { return static_cast<uint32_t>(seq & m_Mask); }
 
@@ -122,6 +126,9 @@ class MeshGPUResidency
     // which is open but unfinished, whose stamp the below-base rule would then
     // report resident with none of its bytes written.
     void AdvanceBase();
+
+    // Release order: a reader that sees the new revision also sees the change of the table.
+    void MoveRevision() { m_Revision.fetch_add(1u, std::memory_order_release); }
 
     uint32_t m_Window = 0;
     uint64_t m_Mask   = 0;
@@ -133,6 +140,7 @@ class MeshGPUResidency
 
     std::atomic<uint64_t> m_BaseSeq{1};
     std::atomic<uint64_t> m_WindowExhausted{0};
+    std::atomic<uint64_t> m_Revision{0};
 #if GE_DEBUG_INSTRUMENTATION
     SerialUseCheck m_Writing{"MeshGPUResidency writer"};
 #endif

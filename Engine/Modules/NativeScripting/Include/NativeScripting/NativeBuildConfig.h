@@ -11,6 +11,7 @@
 
 #include "Types/Types.h"
 
+#include <cstdint>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -36,6 +37,16 @@ struct NativeModuleDependency
     std::vector<std::filesystem::path> IncludeDirs;
 };
 
+/// The numbers in the SDK's EngineInterface.h.
+struct SdkInterface
+{
+    std::uint64_t Engine = 0u; // GE_ENGINE_INTERFACE
+    std::uint64_t Editor = 0u; // GE_EDITOR_INTERFACE
+    std::uint64_t ComponentScanner = 0u; // GE_COMPONENT_SCANNER
+
+    bool operator==(const SdkInterface&) const = default;
+};
+
 struct NativeBuildConfig
 {
     // Directory holding the user's sources (the generated CMakeLists.txt globs every
@@ -46,6 +57,8 @@ struct NativeBuildConfig
     // top-level Tests folder never compiles into the module, even when SourceDir
     // is the package root (AssetIgnoreRules::IgnorePackageTestsFolder).
     std::filesystem::path PackageRootDir;
+    // Its name, for the messages; empty for a project's own scripts.
+    std::string PackageName;
 
     // The module's own public include folders, on its own include path, so that its code
     // includes its public headers by the path its dependents use.
@@ -82,22 +95,26 @@ struct NativeBuildConfig
     // Engine's INTERFACE_COMPILE_OPTIONS: the options the engine headers need. Generator
     // expressions stay unevaluated; the generated project evaluates them.
     std::vector<std::string>           CompileOptions;
-    // The Engine shared library the import lib above stands for: its link stamp is the
-    // engine identity the ABI digest folds (HashEngineAbiInputs).
-    std::filesystem::path              EngineBinary;
+    // The header with the numbers of the SDK's public headers (cmake/WriteEngineInterface.cmake), and the numbers
+    // in it. The SDK has it only while its headers are complete.
+    std::filesystem::path              EngineInterfaceHeader;
+    SdkInterface                       Interface;
+    // The SDK is not in the folder where an engine build of this machine stages it: an installed or unpacked
+    // engine. The times of its headers then say nothing about the objects of a module.
+    bool                               InstalledSdk = false;
+    // The GE_PACKAGE_... definitions among CompileDefinitions, in order (AppendPackageDefines).
+    std::vector<std::string>           PackageDefinitions;
     // The oldest macOS the engine runs on (its CMAKE_OSX_DEPLOYMENT_TARGET). The module
     // builds for the same version, so it loads wherever the engine loads. Empty leaves
     // the minimum to the compiler's default.
     std::string                        MacOSDeploymentTarget;
 
     // EditorSDK interface (native Editor-kind package modules only): the
-    // EditorSDK import lib, its shared library + the staged editor headers. All
-    // empty for Runtime modules and in Player layouts (the editor stages the
-    // EditorSDK; nothing else does). When set, the generated project links the
-    // lib, the include dirs join the compile, and the binary's link stamp folds
-    // into the ABI digest so an editor-surface relink invalidates cached module DLLs.
+    // EditorSDK import lib + the staged editor headers. Empty for Runtime modules
+    // and in Player layouts (the editor stages the EditorSDK; nothing else does).
+    // When set, the generated project links the lib, the include dirs join the
+    // compile, and the module's mark names the editor's interface too.
     std::filesystem::path              EditorImportLib;
-    std::filesystem::path              EditorBinary;
     std::vector<std::filesystem::path> EditorIncludeDirs;
 
     // Root of the staged engine SDK the interface above lives under. When set, the
@@ -108,7 +125,7 @@ struct NativeBuildConfig
     // layouts, e.g. the integration test's engine-build-tree interface).
     std::filesystem::path SdkRoot;
 
-    // SDK source compiled into every user DLL: provides the four ABI exports so the
+    // SDK source compiled into every user DLL: provides its mark and the two ABI functions, so the
     // user never writes them. Added to the generated target's sources.
     std::filesystem::path SdkEntrySource;
 
@@ -177,20 +194,18 @@ inline constexpr const char* kNativeBuildLockFileName = "NativeBuild.lock";
 inline constexpr const char* kLockHeldEnvironmentVariable = "GE_NATIVE_BUILD_LOCK";
 
 // Appends package-provided compile defines to a user-module build config.
-// Compile definitions are engine-ABI digest inputs (HashEngineAbiInputs), so the
-// editor's live module builds and the package pipeline's digest recomputation
-// must append the same set in the same order — both go through this one helper,
-// or packaging falsely rejects fresh builds as stale (C2 gate).
+// The mark of the module names them (GE_ModuleMark::PackageDefinitions).
 inline void AppendPackageDefines(NativeBuildConfig& config, const std::vector<std::string>& defines)
 {
     config.CompileDefinitions.insert(config.CompileDefinitions.end(), defines.begin(), defines.end());
+    config.PackageDefinitions.insert(config.PackageDefinitions.end(), defines.begin(), defines.end());
 }
 
 struct NativeBuildResult
 {
     bool        Configured = false; // cmake configure succeeded (or cache present)
     bool        Compiled   = false; // cmake --build succeeded
-    bool        Loaded      = false; // DLL loaded + ABI version accepted
+    bool        Loaded      = false; // DLL loaded
     bool        Registered  = false; // Register_v1 returned success
     std::string Output;             // merged build output (for the console)
     std::string Error;              // a one-line failure summary, empty on success

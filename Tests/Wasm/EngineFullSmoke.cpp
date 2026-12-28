@@ -69,7 +69,7 @@ int main()
 {
     using namespace GameEngine;
 
-    const std::uint32_t workerCount = Platform::RecommendedWorkerCount();
+    const std::uint32_t workerCount = Platform::RecommendedWorkerCount(Platform::WorkerPoolUse::Runtime);
     std::printf("EngineFullSmoke: workers=%u\n", workerCount);
 
     // Full logger bring-up, not the uninitialized sync fallback: on threadless

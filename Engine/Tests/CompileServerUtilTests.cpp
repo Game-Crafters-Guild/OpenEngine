@@ -8,18 +8,23 @@
 #include "Core/ApplicationPaths.h"
 #include "Engine/Build/DotnetHost.h"
 #include "EngineLogCapture.h"
+#include "InheritablePipe.h"
 #include "Jobs/CompileServerUtil.h"
 #include "Jobs/CompileServerClient.h"
 #include "Jobs/WorkspaceId.h"
+#include "Platform/Process.h"
 #include "ScopedCurrentPath.h"
+#include "TestEnvVar.h"
 #include "TestTempDir.h"
 #include "Types/PathUtils.h"
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #ifdef _WIN32
 #include "Jobs/PipeTransport.h"
 #include "Jobs/CompileServerVersion.h"
+#include "Platform/WideText.h"
 #include <windows.h>
 #else
 #include <unistd.h>
@@ -260,6 +265,80 @@ TEST(CompileServerUtilTests, StagedHostSearchKeepsANonAsciiFolderName)
     EXPECT_EQ(TestLog::CountLinesContaining(lines, searchedFolder), 1u) << "the error must name the staged folder " << searchedFolder;
 }
 
+// DotnetHostCommand() caches once per process, so it runs in a fresh child process with DOTNET_ROOT
+// pointing at a folder whose name holds Latin-1, Greek and Hebrew letters (no single Windows ANSI code
+// page holds them together). Returns true when the command is the exact UTF-8 path and round-trips.
+static bool DotnetHostCommandPreservesNonAsciiUtf8Path()
+{
+    const TestUtils::ScopedTempDir root(TestUtils::MakeUniqueTempDirectory("GE_DotnetHostUtf8"));
+    const std::filesystem::path folder = root.Path() / PathFromUtf8("dotnet-caf\xC3\xA9-\xCE\xA9\xD7\x90");
+    std::filesystem::create_directories(folder);
+#ifdef _WIN32
+    const std::filesystem::path expected = folder / "dotnet.exe";
+#else
+    const std::filesystem::path expected = folder / "dotnet";
+#endif
+    {
+        std::ofstream ofs(expected, std::ios::binary);
+        ofs << "not a real program\n";
+    }
+#ifndef _WIN32
+    std::filesystem::permissions(expected, std::filesystem::perms::owner_exec, std::filesystem::perm_options::add);
+#endif
+
+    const Testing::ScopedEnvVar dotnetRoot("DOTNET_ROOT", PathToNativeUtf8(folder));
+    const Testing::ScopedEnvVar emptyPath("PATH", "");
+
+    try
+    {
+        const std::string& command = GameEngine::DotnetHostCommand();
+        const std::string expectedNativeUtf8 = PathToNativeUtf8(expected);
+        const std::filesystem::path roundTripped = PathFromUtf8(command);
+        std::error_code ec;
+        const bool ok = command == expectedNativeUtf8 &&
+                        PathToUtf8(roundTripped) == PathToUtf8(expected) &&
+                        roundTripped == expected &&
+                        std::filesystem::exists(roundTripped, ec);
+        if (!ok)
+            std::fprintf(stderr, "DotnetHostCommand mismatch: got '%s', expected '%s'\n",
+                         command.c_str(), expectedNativeUtf8.c_str());
+        return ok;
+    }
+    catch (const std::exception& ex)
+    {
+        std::fprintf(stderr, "DotnetHostCommand threw: %s\n", ex.what());
+        return false;
+    }
+}
+
+static void DotnetHostCommandPreservesNonAsciiUtf8PathAndExit()
+{
+    std::_Exit(DotnetHostCommandPreservesNonAsciiUtf8Path() ? 0 : 1);
+}
+
+TEST(CompileServerUtilTests, DotnetHostCommandPreservesNonAsciiUtf8Path)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(DotnetHostCommandPreservesNonAsciiUtf8PathAndExit(), ::testing::ExitedWithCode(0), "");
+}
+
+#if defined(__APPLE__)
+TEST(CompileServerUtilTests, AStartedHostHoldsNoPipeOfThisProcess)
+{
+    TestUtils::InheritablePipe pipe;
+    ASSERT_TRUE(pipe.IsValid());
+    CompileServerClient client(nullptr, "GE_CompileServer_NoForeignPipe_" + std::to_string(Platform::GetCurrentProcessId()));
+    CompileServerResponse response;
+    ASSERT_TRUE(client.Compile("{\"ProjectRoot\":\".\",\"ChangedFiles\":[],\"AffectedFiles\":[],\"AllFiles\":[],"
+                               "\"PreferredStrategy\":\"Incremental\",\"ForceFull\":false}",
+                               response));
+
+    EXPECT_TRUE(pipe.EndsWithThisProcess()) << "the host holds it, so its reader waits for the end of the host";
+
+    CompileServerClient::StopStartedServers();
+}
+#endif
+
 #ifdef _WIN32
 // A stand-in dotnet.exe under a relative DOTNET_ROOT ("<drive>:RelativeDotnet" when drive-relative) makes the
 // .NET lookup give a relative path. True when the host start is refused and the error names that path.
@@ -299,11 +378,6 @@ TEST(CompileServerUtilTests, HostStartRefusesARelativeDotnetPath)
     EXPECT_EXIT(HostStartRefusesRelativeDotnetRootAndExit(true), ::testing::ExitedWithCode(0), "");
 }
 
-static std::wstring Widen(const std::string& s) {
-    std::wstring w; w.reserve(s.size());
-    for (unsigned char c : s) w.push_back((wchar_t)c);
-    return w;
-}
 
 // Staged beside the exe by StageTestCompileServerHost, in the layout the Editor stages and
 // FindStagedCompileServerHost searches. Resolved from the executable directory only.
@@ -327,10 +401,12 @@ static bool StartServerWithSpoofVersion(const std::string& pipe, const std::stri
 
     // Same engine-wide dotnet discovery the real client uses (DOTNET_ROOT /
     // PATH / standard install locations) — agent shells often lack dotnet on PATH.
+    // The command is UTF-8 text, so it widens through PathFromUtf8, as the client does.
     const std::string& dotnetCmd = GameEngine::DotnetHostCommand();
-    const std::wstring dotnetPathW = Widen(dotnetCmd);
+    const std::wstring dotnetPathW = GameEngine::PathFromUtf8(dotnetCmd).wstring();
     const wchar_t* app = (dotnetCmd != "dotnet") ? dotnetPathW.c_str() : nullptr;
-    std::wstring cmd = L"\"" + dotnetPathW + L"\" \"" + host.wstring() + L"\" " + Widen(pipe) + L" --spoof-version " + Widen(spoof);
+    std::wstring cmd = L"\"" + dotnetPathW + L"\" \"" + host.wstring() + L"\" " + Platform::Utf8ToWide(pipe) +
+                       L" --spoof-version " + Platform::Utf8ToWide(spoof);
     std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end()); cmdBuf.push_back(L'\0');
     STARTUPINFOW si{}; si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
@@ -385,7 +461,7 @@ TEST(CompileServerUtilTests, RecyclesServerOnVersionMismatch)
     ASSERT_TRUE(StartServerWithSpoofVersion(pipe, "bad.ver"));
 
     // Capture original PID
-    PipeTransport t0(Widen(pipe));
+    PipeTransport t0(Platform::Utf8ToWide(pipe));
     ASSERT_TRUE(t0.Connect());
     std::string s0; ASSERT_TRUE(t0.SendRequest("__status__", s0)); t0.Close();
     int pid0 = ExtractPid(s0);
@@ -398,7 +474,7 @@ TEST(CompileServerUtilTests, RecyclesServerOnVersionMismatch)
     (void)client.Compile(req, resp); // may return false if compile fails; still triggers recycle on mismatch
 
     // New PID
-    PipeTransport t1(Widen(pipe));
+    PipeTransport t1(Platform::Utf8ToWide(pipe));
     ASSERT_TRUE(t1.Connect());
     std::string s1; ASSERT_TRUE(t1.SendRequest("__status__", s1)); t1.Close();
     int pid1 = ExtractPid(s1);
@@ -406,14 +482,14 @@ TEST(CompileServerUtilTests, RecyclesServerOnVersionMismatch)
     EXPECT_NE(pid0, pid1);
 
     // Also ensure version now matches expected
-    PipeTransport t2(Widen(pipe));
+    PipeTransport t2(Platform::Utf8ToWide(pipe));
     ASSERT_TRUE(t2.Connect());
     std::string vj; ASSERT_TRUE(t2.SendRequest("__version__", vj)); t2.Close();
     auto ver = ExtractVersion(vj);
     EXPECT_EQ(ver, std::string(kExpectedCompileServerVersion));
 
     // Cleanup
-    PipeTransport t3(Widen(pipe));
+    PipeTransport t3(Platform::Utf8ToWide(pipe));
     if (t3.Connect()) { std::string o; t3.SendRequest("__shutdown__", o); t3.Close(); }
 }
 
@@ -431,7 +507,7 @@ TEST(CompileServerUtilTests, HandlesMultipleConcurrentClients)
 
     for (int i = 0; i < kThreads; ++i) {
         threads.emplace_back([&]() {
-            PipeTransport t(Widen(pipe));
+            PipeTransport t(Platform::Utf8ToWide(pipe));
             if (!t.Connect()) return;
             std::string vj; if (!t.SendRequest("__version__", vj)) { t.Close(); return; }
             t.Close();
@@ -443,7 +519,7 @@ TEST(CompileServerUtilTests, HandlesMultipleConcurrentClients)
     EXPECT_EQ(successes.load(), kThreads);
 
     // Shutdown server
-    PipeTransport t(Widen(pipe));
+    PipeTransport t(Platform::Utf8ToWide(pipe));
     if (t.Connect()) { std::string o; t.SendRequest("__shutdown__", o); t.Close(); }
 }
 
@@ -468,7 +544,7 @@ TEST(CompileServerUtilTests, StatusDoesNotExtendActivity)
     // Ensure server is up with correct version
     ASSERT_TRUE(StartServerWithSpoofVersion(pipe, std::string(kExpectedCompileServerVersion)));
 
-    PipeTransport t0(Widen(pipe));
+    PipeTransport t0(Platform::Utf8ToWide(pipe));
     ASSERT_TRUE(t0.Connect());
     std::string s0; ASSERT_TRUE(t0.SendRequest("__status__", s0)); t0.Close();
     double a0 = ExtractLastActivityAgoSeconds(s0);
@@ -476,7 +552,7 @@ TEST(CompileServerUtilTests, StatusDoesNotExtendActivity)
 
     std::this_thread::sleep_for(std::chrono::milliseconds(1200));
 
-    PipeTransport t1(Widen(pipe));
+    PipeTransport t1(Platform::Utf8ToWide(pipe));
     ASSERT_TRUE(t1.Connect());
     std::string s1; ASSERT_TRUE(t1.SendRequest("__status__", s1)); t1.Close();
     double a1 = ExtractLastActivityAgoSeconds(s1);
@@ -486,7 +562,7 @@ TEST(CompileServerUtilTests, StatusDoesNotExtendActivity)
     EXPECT_GE(a1, a0 + 0.8);
 
     // Cleanup
-    PipeTransport t2(Widen(pipe));
+    PipeTransport t2(Platform::Utf8ToWide(pipe));
     if (t2.Connect()) { std::string o; t2.SendRequest("__shutdown__", o); t2.Close(); }
 }
 
@@ -575,14 +651,15 @@ static bool WaitForFile(const std::filesystem::path& path, std::chrono::seconds 
 
 static bool LaunchHost(ChildProcess& process, const std::filesystem::path& hostDll, const std::string& pipe)
 {
-    const std::wstring dotnet = Widen(GameEngine::DotnetHostCommand());
-    return process.Launch(L"\"" + dotnet + L"\" \"" + hostDll.wstring() + L"\" " + Widen(pipe), hostDll.parent_path());
+    const std::wstring dotnet = GameEngine::PathFromUtf8(GameEngine::DotnetHostCommand()).wstring();
+    return process.Launch(L"\"" + dotnet + L"\" \"" + hostDll.wstring() + L"\" " + Platform::Utf8ToWide(pipe),
+                          hostDll.parent_path());
 }
 
 static void WriteHostPidFile(const std::filesystem::path& path, unsigned long pid, const std::filesystem::path& hostDll)
 {
     std::ofstream ofs(path, std::ios::binary);
-    ofs << pid << "\n" << hostDll.string() << "\n";
+    ofs << pid << "\n" << GameEngine::PathToNativeUtf8(hostDll) << "\n";
 }
 
 // A copy of the staged host in a directory of its own: stands for another tree's
@@ -680,7 +757,7 @@ TEST(CompileServerUtilTests, ShutdownRunningFromStopsOnlyTheHostRunningFromThatP
     // The other host's pid file claims the own path, so the request reaches it too.
     WriteHostPidFile(pidDir / (otherPipe + ".pid"), other.Id(), ownHost);
 
-    const std::wstring dotnet = Widen(GameEngine::DotnetHostCommand());
+    const std::wstring dotnet = GameEngine::PathFromUtf8(GameEngine::DotnetHostCommand()).wstring();
     ChildProcess shutdown;
     ASSERT_TRUE(shutdown.Launch(L"\"" + dotnet + L"\" \"" + ownHost.wstring() + L"\" --shutdown-running-from \"" +
                                     ownHost.wstring() + L"\"",

@@ -87,10 +87,11 @@ MaterialKeyword RenderServices::RecordedSceneKeywords() const
 // recompile, base-shader/variant prewarm, FinalizeFrameBuffers, build context —
 // is called directly on rs.Materials().
 Material* RenderServices::RegisterAndPrewarmMaterial(const GUID& guid, const MaterialDocument& doc,
-                                                     Rendering::MaterialKeyword additionalKeywords)
+                                                     Rendering::MaterialKeyword additionalKeywords,
+                                                     MaterialSystem::ModelPrewarmBatch* modelBatch)
 {
     return m_MaterialSystem.RegisterAndPrewarmMaterial(guid, doc, additionalKeywords,
-                                                       ResolveWorldPassKeywordsForPrewarm());
+                                                       ResolveWorldPassKeywordsForPrewarm(), modelBatch);
 }
 
 } // namespace Engine::Renderer

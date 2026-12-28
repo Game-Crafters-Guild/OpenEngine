@@ -1,7 +1,15 @@
 #include "Inspectors/BuiltInInspectorRegistration.h"
 
+#include "AIECS/Components/AiCells/AiCellsLarge.h"
+#include "AIECS/Components/AiCells/AiCellsMedium.h"
+#include "AIECS/Components/AiCells/AiCellsSmall.h"
+#include "AIECS/Components/AiPathTrace.h"
+#include "AIECS/Components/AiStateTree.h"
+#include "AIECS/Components/AiTrace.h"
 #include "Components/Navigation/NavigationSource.h"
 #include "Components/Rendering/DDGIVolume.h"
+#include "Components/SceneLostParent.h"
+#include "Components/SceneLostPrefab.h"
 #include "Components/SpatialGridMover.h"
 #include "Components/Terrain/GroundStreamingSource.h"
 #include "ECS/ECS.h"
@@ -17,7 +25,8 @@ namespace GameEngine
 namespace
 {
 
-// The editor traits of a component that needs only names and style classes. An empty text keeps the default.
+// The editor traits of a component that needs only names, style classes, or inspector visibility.
+// An empty text keeps the default.
 struct DataOnlyComponentTraits
 {
     ECS::ComponentTypeId TypeId = 0;
@@ -26,6 +35,7 @@ struct DataOnlyComponentTraits
     std::string_view InspectorTooltip;
     std::string_view InspectorIconClass;
     std::string_view HierarchyRowClass;
+    bool HideInInspector = false;
 };
 
 constexpr std::array kDataOnlyComponentTraits = {
@@ -58,6 +68,41 @@ constexpr std::array kDataOnlyComponentTraits = {
         .InspectorIconClass = "inspector-section-icon-ddgi-volume",
         .HierarchyRowClass = "hierarchy-entity-ddgi-volume",
     },
+    // AddLostSourceNotice says above the sections what a person needs of these two.
+    DataOnlyComponentTraits{
+        .TypeId = ECS::GetComponentTypeId<Components::SceneLostParent>(),
+        .HideInInspector = true,
+    },
+    DataOnlyComponentTraits{
+        .TypeId = ECS::GetComponentTypeId<Components::SceneLostPrefab>(),
+        .HideInInspector = true,
+    },
+    // Opaque runtime per-agent AI program cell buffers, not user-authored inspector fields.
+    DataOnlyComponentTraits{
+        .TypeId = ECS::GetComponentTypeId<Components::AiCellsSmall>(),
+        .HideInInspector = true,
+    },
+    DataOnlyComponentTraits{
+        .TypeId = ECS::GetComponentTypeId<Components::AiCellsMedium>(),
+        .HideInInspector = true,
+    },
+    DataOnlyComponentTraits{
+        .TypeId = ECS::GetComponentTypeId<Components::AiCellsLarge>(),
+        .HideInInspector = true,
+    },
+    // Runtime AI state-tree run state and decision trace rings managed by AI systems, not user-edited.
+    DataOnlyComponentTraits{
+        .TypeId = ECS::GetComponentTypeId<Components::AiStateTree>(),
+        .HideInInspector = true,
+    },
+    DataOnlyComponentTraits{
+        .TypeId = ECS::GetComponentTypeId<Components::AiTrace>(),
+        .HideInInspector = true,
+    },
+    DataOnlyComponentTraits{
+        .TypeId = ECS::GetComponentTypeId<Components::AiPathTrace>(),
+        .HideInInspector = true,
+    },
 };
 
 } // namespace
@@ -72,6 +117,7 @@ void RegisterBuiltInComponentTraits()
         traits.InspectorTooltip = entry.InspectorTooltip;
         traits.InspectorIconClass = entry.InspectorIconClass;
         traits.HierarchyRowClass = entry.HierarchyRowClass;
+        traits.HideInInspector = entry.HideInInspector;
         Editor::EditorComponentTraitsRegistry::Get().Register(entry.TypeId, std::move(traits));
     }
 }

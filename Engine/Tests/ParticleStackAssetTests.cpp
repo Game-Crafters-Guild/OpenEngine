@@ -4,6 +4,7 @@
 #include "Assets/AssetRegistry.h"
 #include "Assets/ParserRegistry.h"
 #include "Engine/Build/AssetCollector.h"
+#include "Engine/Build/EditorOnlyComponentNames.h"
 #include "Engine/Build/StagedAssetCook.h"
 #include "Engine/Build/TexturePackageCook.h"
 #include "Particles/Assets/ParticleStackAsset.h"
@@ -180,10 +181,12 @@ TEST(StagedAssetCook, TheBuildsContentCookShipsAStackCooked)
     const auto stack = content.Stage("Assets/Particles/Sparks.particlestack", kStack);
 
     TexturePackageCookStats textureStats;
+    std::vector<std::filesystem::path> replacedTextureSources;
     std::string error;
     ASSERT_TRUE(CookStagedContent(content.Root, content.Manifest, registry, parsers,
+                                  EditorOnlyComponentNames::OfRegisteredComponents(),
                                   /*textureWorkers=*/nullptr, /*manifestParsePool=*/nullptr,
-                                  NeverCancelled, textureStats, error))
+                                  NeverCancelled, textureStats, replacedTextureSources, error))
         << error;
     EXPECT_TRUE(IsParticleStackBinary(ReadBytes(stack)));
     EXPECT_EQ(textureStats.Textures, 0u);

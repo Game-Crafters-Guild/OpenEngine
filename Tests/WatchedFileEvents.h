@@ -4,10 +4,10 @@
 // what it delivered.
 //
 // Watching starts asynchronously in a way a test has to account for.
-// FileWatcher::StartWatching spawns the watch thread and returns
-// (Engine/Modules/FileWatcher/Source/FileWatcher.cpp:148-152); the platform directory handle and the
-// first change request are made on that thread (:422, :463). A file written between the
-// return and that first request is never reported. So a test that arms the watcher and
+// FileWatcher::StartWatching starts the watch thread and returns. That thread then opens the
+// platform's change source (an FSEvents stream on macOS, a directory handle on Windows) and takes
+// the first snapshot. A file written before then can be part of that snapshot, and then it is
+// never reported. So a test that arms the watcher and
 // immediately saves can see no watcher event at all — and a test that only counts change
 // drives then passes because nothing was watching, which is the worst outcome: a green
 // run that proves nothing.
@@ -17,6 +17,7 @@
 // conclusion from what the pipeline did with it.
 
 #include "Assets/FileWatchingService.h"
+#include "HangGuard.h"
 #include "Types/PathUtils.h"
 
 #include <atomic>
@@ -78,7 +79,7 @@ class FileEventWitness
 /// False means the watcher never delivered anything, which no amount of waiting in the
 /// test body will fix.
 inline bool WaitUntilWatchingIsArmed(const std::filesystem::path& directory,
-                                     std::chrono::milliseconds timeout = std::chrono::seconds(30))
+                                     std::chrono::milliseconds timeout = GameEngine::Tests::kHangGuard)
 {
     // Not ".tmp": FileWatcher::ShouldWatchFile drops that extension, so a .tmp sentinel
     // could never come back and this would always report a dead watcher.

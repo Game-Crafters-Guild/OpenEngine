@@ -1,10 +1,13 @@
 #pragma once
 
 #include "Rendering/Core/Handle.h"
+#include "Types/InlineVector.h"
 
 #include <vulkan/vulkan.h>
 
+#include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <utility>
@@ -13,6 +16,24 @@ namespace GameEngine
 {
 namespace Rendering
 {
+
+/// What an upload outside the render graph writes. A staged buffer copy runs in the transfer role, and a texture
+/// upload runs in the graphics role.
+enum class UploadKind : uint8_t
+{
+    Buffer,
+    Texture
+};
+inline constexpr size_t kUploadKindCount = 2;
+
+/// A timeline value that a submit must wait on before its work can read an upload.
+struct UploadWait
+{
+    UploadKind Kind = UploadKind::Buffer;
+    VkSemaphore Semaphore = VK_NULL_HANDLE;
+    uint64_t Value = 0;
+};
+using UploadWaits = InlineVector<UploadWait, kUploadKindCount>;
 
 /// The single point through which every SUBMISSION and PRESENTATION on one PHYSICAL Vulkan
 /// queue passes. Not every operation: the teardown and swapchain-recreation paths still call
@@ -58,8 +79,7 @@ public:
         m_Timeline = timeline;
         m_TimelineSemaphore = timelineSemaphore;
         m_LastSignalled.store(0, std::memory_order_release);
-        m_LatestUpload.store(0, std::memory_order_release);
-        m_UploadWaited = 0;
+        ResetUploads();
     }
 
     /// Drops the queue, the timeline and the counter. A device rebuild invalidates every handle
@@ -71,8 +91,7 @@ public:
         m_Timeline = {};
         m_TimelineSemaphore = VK_NULL_HANDLE;
         m_LastSignalled.store(0, std::memory_order_release);
-        m_LatestUpload.store(0, std::memory_order_release);
-        m_UploadWaited = 0;
+        ResetUploads();
     }
 
     /// The binding these four read is written only by Bind/Unbind, under the submit mutex,
@@ -127,33 +146,40 @@ public:
         return {true, signalValue};
     }
 
-    /// Records that a staged upload's copy signalled `value` on this queue's timeline. Keeps the
+    /// Records that the submit of an upload signalled `value` on this queue's timeline. Keeps the
     /// highest value published, so publishers that race on different threads need no lock.
-    void PublishUpload(uint64_t value)
+    void PublishUpload(UploadKind kind, uint64_t value)
     {
-        uint64_t latest = m_LatestUpload.load(std::memory_order_relaxed);
+        std::atomic<uint64_t>& published = m_LatestUpload[static_cast<size_t>(kind)];
+        uint64_t latest = published.load(std::memory_order_relaxed);
         while (latest < value &&
-               !m_LatestUpload.compare_exchange_weak(latest, value, std::memory_order_release,
-                                                     std::memory_order_relaxed))
+               !published.compare_exchange_weak(latest, value, std::memory_order_release, std::memory_order_relaxed))
         {
         }
     }
 
-    /// The highest staged-upload value published on this queue's timeline; 0 when none.
-    uint64_t LatestUpload() const { return m_LatestUpload.load(std::memory_order_acquire); }
+    /// The highest upload value of `kind` published on this queue's timeline; 0 when none.
+    uint64_t LatestUpload(UploadKind kind) const
+    {
+        return m_LatestUpload[static_cast<size_t>(kind)].load(std::memory_order_acquire);
+    }
 
     /// Call only inside `submitFn`. Returns `latestUpload` when no earlier submit on this queue
     /// waited on it, else 0. One wait covers every later submit on the same queue.
-    uint64_t UploadWaitFor(uint64_t latestUpload) const
+    uint64_t UploadWaitFor(UploadKind kind, uint64_t latestUpload) const
     {
-        return latestUpload > m_UploadWaited ? latestUpload : 0;
+        return latestUpload > m_UploadWaited[static_cast<size_t>(kind)] ? latestUpload : 0;
     }
 
-    /// Call only inside `submitFn`, after the submit that waited on `value` succeeded.
-    void NoteUploadWaited(uint64_t value)
+    /// Call only inside `submitFn`, after the submit that waited on `waits` succeeded.
+    void NoteUploadsWaited(const UploadWaits& waits)
     {
-        if (value > m_UploadWaited)
-            m_UploadWaited = value;
+        for (const UploadWait& wait : waits)
+        {
+            uint64_t& waited = m_UploadWaited[static_cast<size_t>(wait.Kind)];
+            if (wait.Value > waited)
+                waited = wait.Value;
+        }
     }
 
     /// Runs `queueOp()` with this queue's mutex held, for the operations that consume no
@@ -170,19 +196,45 @@ public:
     }
 
 private:
+    // A new timeline starts at 0, so no value of the old one may stay.
+    void ResetUploads()
+    {
+        for (std::atomic<uint64_t>& latest : m_LatestUpload)
+            latest.store(0, std::memory_order_release);
+        m_UploadWaited = {};
+    }
+
     VkQueue m_Queue = VK_NULL_HANDLE;
     SemaphoreHandle m_Timeline;
     VkSemaphore m_TimelineSemaphore = VK_NULL_HANDLE;
     // Written only under m_SubmitMutex, which is what makes allocate-and-publish indivisible.
     // Atomic so LastSignalled() readers never serialise against a submit in flight.
     std::atomic<uint64_t> m_LastSignalled{0};
-    // Highest staged-upload value on this queue's timeline. Written without the submit mutex.
-    std::atomic<uint64_t> m_LatestUpload{0};
-    // Highest upload value, on the upload queue's timeline, that a submit here waited on.
+    // Highest upload value of each kind on this queue's timeline. A buffer upload publishes without the submit mutex.
+    std::array<std::atomic<uint64_t>, kUploadKindCount> m_LatestUpload{};
+    // Highest value of each kind, on the timeline of the queue that uploads it, that a submit here waited on.
     // Read and written only under m_SubmitMutex.
-    uint64_t m_UploadWaited = 0;
+    std::array<uint64_t, kUploadKindCount> m_UploadWaited{};
     std::mutex m_SubmitMutex;
 };
+
+/// The uploads that the next submit on `waiter` must wait on: none when no upload is new to that queue. `buffers` and
+/// `textures` are the queues that run each kind. `textures` is null for a submit that reads no uploaded texture. A
+/// queue is in order with its own texture uploads and does not wait on them. Call only inside `waiter`'s submitFn.
+inline UploadWaits OwedUploadWaits(const QueueSubmitContext& waiter, const QueueSubmitContext& buffers,
+                                   const QueueSubmitContext* textures)
+{
+    UploadWaits waits;
+    if (const uint64_t value = waiter.UploadWaitFor(UploadKind::Buffer, buffers.LatestUpload(UploadKind::Buffer)))
+        waits.PushBack({UploadKind::Buffer, buffers.TimelineSemaphore(), value});
+    if (textures && textures != &waiter)
+    {
+        const uint64_t latest = textures->LatestUpload(UploadKind::Texture);
+        if (const uint64_t value = waiter.UploadWaitFor(UploadKind::Texture, latest))
+            waits.PushBack({UploadKind::Texture, textures->TimelineSemaphore(), value});
+    }
+    return waits;
+}
 
 } // namespace Rendering
 } // namespace GameEngine

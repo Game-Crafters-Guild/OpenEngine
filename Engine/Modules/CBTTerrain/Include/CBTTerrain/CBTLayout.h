@@ -329,11 +329,11 @@ struct CBTFrameParams
     // saturated frame spends its budget where the camera is looking instead of uniformly across
     // the visible hemisphere. Classify shapes only the split/merge DEMAND (the Split kernel's
     // conformity propagation is untouched — forced splits still happen), so the CBT stays a
-    // conforming triangulation. x = enabled (0/1 — the A/B toggle; 0 => byte-identical to the
-    // pre-slice metric, no extra work); y = near radius (m, full detail inside); z = far radius
+    // conforming triangulation. x = enabled (0/1; only tests ask for 0, which leaves
+    // the thresholds unscaled); y = near radius (m, full detail inside); z = far radius
     // (m, max coarsening reached by here); w = max coarsen factor (the far-field threshold
     // multiplier, <= 1 => no coarsening). Gated in-shader by pool occupancy so an UNSATURATED
-    // frame classifies exactly as today regardless of the toggle (the neutrality oracle).
+    // frame classifies as if x were 0 (the neutrality oracle).
     float NearBias[4] = {};
     // Walking-headroom demand shaping (walking-headroom slice — mirror cbt_layout.glsl demandTuning).
     // Consumed by Kernel_Classify only; every field 0 => byte-identical to the pre-slice metric.
@@ -358,7 +358,7 @@ struct CBTFrameParams
     // Kernel_Classify raises a projected-area floor on split demand as live occupancy climbs a wide
     // contention ramp (the same low-gain, no-oscillation shaping the near-bias uses), so an
     // unsaturated pool imposes no floor. Spherical-domain only. x=0 => byte-identical to the metric.
-    //   x = enabled (0/1 — the A/B toggle).
+    //   x = enabled (0/1; only tests ask for 0).
     //   y = contention ramp start occupancy [0,1] (below it the floor is 0 — neutrality).
     //   z = max area floor (px^2) reached at full saturation (bounds how aggressively small facets are
     //       shed; the ramp scales the floor from 0 to this over [y, ~1.0]).
@@ -368,15 +368,9 @@ struct CBTFrameParams
     //       the annulus width AND the rising area floor (deep-off-frustum / small facets still coarsen).
     //       0 = off (the pre-slice frustum gate, coarsen-under-pressure).
     float PriorityParams[4] = {};
-    // Water plane (mirror cbt_layout.glsl waterPlane), planar only. Seen from a camera above the surface, a
-    // bisector whose corners all lie more than the margin under it is hidden: Kernel_Classify scales its split
-    // threshold and its children's merge threshold by z. Every field 0 => byte-identical to the metric.
-    //   x = water surface height (world Y).
-    //   y = submerged margin (m): the seabed within this depth of the surface counts as visible.
-    //   z = coarsen factor applied to submerged bisectors (> 1 enables; 0 = off).
-    //   w = the content-aware split threshold (px), the other planar Classify term riding this
-    //       vector: a facet splits only while its height range projects above it, a pair merges
-    //       once its parent's projects below half (cbt_kernels.comp). 0 = off.
+    // Water plane (mirror cbt_layout.glsl waterPlane), planar: x = the water's lowest surface (world Y); y = the faint
+    // eye-depth path (m) under x, 0 for opaque water; z > 1 = the coarsen factor of seabed past it (CBT_WaterCoarsensBox);
+    // w = the content-aware split threshold (px), 0 = off. Every field 0 => byte-identical to the metric.
     float WaterPlane[4] = {};
     // The paged height resolve (mirror cbt_layout.glsl pageParams): x = the first word of this
     // frame's page-table ring slot (kCBTPageRingBaseLane, wide arm; written by
@@ -402,19 +396,37 @@ struct CBTFrameParams
     // Cull views 1 to CullViewInfo[0] (CBTFrameSlot siblings). Each matrix takes a point relative to this
     // frame's render origin (RenderOriginSector), as ViewProjRel does. Each eye is the view's world eye, fp32,
     // for that view's horizon cull, which subtracts PlanetCenter. The kernels read no entry past CullViewInfo[0].
-    Mathematics::Matrix4x4 CullViewProjRel[kCBTMaxExtraCullViews]{};
-    Mathematics::Vector4 CullViewEye[kCBTMaxExtraCullViews]{};
+    Mathematics::Matrix4x4 CullViewProjRel[kCBTMaxExtraCullViews]; // no {}: GCC 16 crashes on CBTFrameParams{}
+    Mathematics::Vector4 CullViewEye[kCBTMaxExtraCullViews];         // no {}: GCC 16 crashes on CBTFrameParams{}
     uint32_t CullViewInfo[4] = {}; // x = extra cull views (0 to kCBTMaxExtraCullViews); yzw = 0
     // The planet's center in world meters (CBTFrameSlot siblings, set by SetPlanetCenter): PlanetCenter.xyz is the
     // center rounded to fp32, PlanetCenterResidual.xyz the rest, w = 0. The wide arm adds both in df64; the narrow
     // arm and the horizon cull read PlanetCenter.
     Mathematics::Vector4 PlanetCenter;
     Mathematics::Vector4 PlanetCenterResidual;
+    // The ocean's seabed cover of cull view 0 and views 1 to 3 (Ocean::OceanSeabedCover): xyz = the view's unit axis,
+    // w = the hidden eye-depth path (m) under WaterPlane x, 0 hides nothing; and each view's refraction reach. Classify
+    // drops a planar leaf from a view's stream by OceanSeabedCoverHidesBox; the faint coarsen takes view 0's axis.
+    Mathematics::Vector4 SeabedCover[kCBTMaxCullViews]; // no {}: GCC 16 crashes on CBTFrameParams{}
+    Mathematics::Vector4 SeabedRefractionReach;
+    // The water plane's shore, planar Classify only (mirror cbt_layout.glsl waterShore): x = the full-detail depth (m)
+    // under WaterPlane x, y = view 0's refraction reach, z = view 0's steepest ray drop (both m a meter of eye depth),
+    // w = the depth (m) under WaterPlane x past which every ray shows the seabed coarse.
+    Mathematics::Vector4 WaterShore;
+    // The steepest ray drop of each cull view's seabed cover (Ocean::OceanSeabedCover SteepestRayDrop): the most that
+    // a ray of the view drops (m) a meter of eye depth, 0 = no bound (mirror cbt_layout.glsl seabedRayDrop).
+    Mathematics::Vector4 SeabedRayDrop;
 };
+static_assert(kCBTMaxCullViews == 4u, "SeabedRefractionReach holds one reach a cull view in a vec4");
 
 // The near band (mirror CBT_PLANAR_NEAR_BAND): a planar corner inside it keeps the 32-bit world store, within 0.5 mm
 // of the 32-bit corner plus its offset, when its terrain lies inside the band or has a corner residual of zero.
 inline constexpr float kCBTPlanarNearBandMeters = static_cast<float>(Mathematics::kNearOriginFrameMeters);
+
+// The shore depth (WaterShore x) under a seabed cover's floor or an authored sea level: a rise that breaks the surface
+// inside one coarse facet stays sampled. A coarse facet of about 7 m (8 x TPE 8 at 100 m, 1080p) on a seabed that
+// slopes 15 degrees or less varies about 1.9 m.
+inline constexpr float kCBTWaterShoreSlackM = 2.0f;
 
 /// Sets the corner of a planar terrain (lattice sample (0, 0)) in `params`: TerrainOrigin x, y to the 32-bit corner
 /// (cornerX, cornerZ), and TerrainCornerResidual x, y to the exact corner (exactX, exactZ) less it, rounded once.
@@ -506,9 +518,9 @@ inline constexpr uint32_t kPressureStepsPerOctave = 16u;
 // Planar off-frustum keep step (cbt_layout.glsl CBT_WQ_OFF_FRUSTUM_KEEP_STEP): how far Kernel_Reset
 // has collapsed the off-frustum keep band, 0 to kOffFrustumKeepSteps (CBTDemandTuning.h).
 inline constexpr uint32_t kWQOffFrustumKeepStep = 15u;
-// The live count the planar classify reads its occupancy from while the camera holds still
-// (cbt_layout.glsl CBT_WQ_REST_LIVE_COUNT): Kernel_Reset latches it on every update with moving inputs,
-// and at rest follows only a move larger than poolSize / kRestLatchDeadbandDivisor.
+// The live count the planar classify reads its occupancy from at rest (cbt_layout.glsl CBT_WQ_REST_LIVE_COUNT):
+// Kernel_Reset latches it on each update with moving inputs; at rest it follows a move past poolSize /
+// kRestLatchDeadbandDivisor, and after a turn it bisects its bracket (kWQRestBracketLow, kWQRestBracketHigh).
 inline constexpr uint32_t kWQRestLiveCount = 16u;
 inline constexpr uint32_t kRestLatchDeadbandDivisor = 1024u;
 // The page samples of this update whose walk to the top level found no resident page (cbt_layout.glsl
@@ -541,7 +553,14 @@ inline constexpr uint32_t kWQSplitAdmitBins = 23u;
 // The slots the refused split bins needed in the last update (cbt_layout.glsl CBT_WQ_SPLIT_REFUSED_NEED). Above 0 in
 // an update that served no split, the pool cannot hold what the view asks for.
 inline constexpr uint32_t kWQSplitRefusedNeed = 24u;
-inline constexpr uint32_t kWQCounterSlots = 25u;
+// The rest latch's search (cbt_layout.glsl CBT_WQ_REST_LATCH_PREVIOUS and the three after it): the latch before its last
+// move, the bracket where the tree's live count crosses the latch (both 0 for none), and the quiet live count at the
+// current latch (0 for none).
+inline constexpr uint32_t kWQRestLatchPrevious = 25u;
+inline constexpr uint32_t kWQRestBracketLow = 26u;
+inline constexpr uint32_t kWQRestBracketHigh = 27u;
+inline constexpr uint32_t kWQRestLatchTree = 28u;
+inline constexpr uint32_t kWQCounterSlots = 29u;
 
 // Payload lanes — 3 ALIASED physical lanes over the 6 logical queues (slot-diet r2).
 // The six work queues never all hold live data at once: each is written by one kernel
@@ -614,27 +633,15 @@ constexpr uint32_t WQElementCount(uint32_t p) { return WQSplitNeedOffset(p) + kS
 //
 //   bitfield words        W  = P / 32                (reference used P / 64)
 //   leaf sum nodes        L  = W = P / 32            (one popcount per 32-bit word)
-//   leaf packed words     LP = L / 4                 (4 byte-counts packed per u32;
-//                                                     popcount(u32) <= 32 fits a byte)
 //   sum-tree node count   N  = 2*L - 1               (full binary heap over L leaves)
 //   leaf level offset     LO = L - 1                 (binary heap: level d at 2^d - 1)
 //   sum-tree depth        D  = log2(L)
 //
-// The reduction is three kernels (matching the reference's split-for-perf
-// structure):
-//   ReducePrePass   Dispatch(ceil(LP / WG))  bitfield u32 -> packed popcount bytes
-//   ReduceFirstPass Dispatch(ceil(L  / WG))  unpack packed bytes into leaf level, then each
-//                                            workgroup sums its WG leaves up to level 11
-//   ReduceSecondPass Dispatch(1)             single-workgroup up-sweep level 11 -> root in
-//                                            workgroup memory; root == live count
-//
-// vs the reference's u64 numbers: W and L double (P/32 not P/64), so ReducePrePass
-// issues 2x the bitCount() calls over the same bit span — measured-irrelevant next
-// to the memory traffic (plan §6). Leaf-level nodes are stored packed (4/u32); the
-// up-sweep levels above are full u32 because their sums exceed a byte immediately.
+// Each ReduceFirstPass workgroup counts the occupied bits in its block of
+// words and builds the lower levels of the heap. One ReduceSecondPass
+// workgroup finishes the upper levels. The root holds the live count.
 constexpr uint32_t CBTBitfieldWords(uint32_t p) { return p / 32u; }
 constexpr uint32_t CBTLeafNodeCount(uint32_t p) { return p / 32u; }
-constexpr uint32_t CBTLeafPackedWords(uint32_t p) { return (p / 32u) / 4u; }
 constexpr uint32_t CBTSumTreeNodeCount(uint32_t p) { return 2u * (p / 32u) - 1u; }
 constexpr uint32_t CBTLeafLevelOffset(uint32_t p) { return (p / 32u) - 1u; }
 
@@ -648,10 +655,8 @@ constexpr uint32_t CBTLog2(uint32_t v)
 }
 constexpr uint32_t CBTSumTreeDepth(uint32_t p) { return CBTLog2(CBTLeafNodeCount(p)); }
 
-// The sum-tree buffer packs the packed-leaf words first, then the full-u32
-// heap. Kernels index the heap via kSumTreeHeapBase.
-constexpr uint32_t CBTSumTreeHeapBase(uint32_t p) { return CBTLeafPackedWords(p); }
-constexpr uint32_t CBTSumTreeWords(uint32_t p) { return CBTLeafPackedWords(p) + CBTSumTreeNodeCount(p); }
+// One word per node, starting with the root at word zero.
+constexpr uint32_t CBTSumTreeWords(uint32_t p) { return CBTSumTreeNodeCount(p); }
 
 // ---------------------------------------------------------------------------
 // Indirect args / draw streams
@@ -731,7 +736,7 @@ enum class CBTBinding : uint32_t
     NeighborsB = 2,      // uvec4[P]
     BisectorData = 3,    // CBTBisectorData[P]
     Bitfield = 4,        // uint[P/32] occupancy bits
-    SumTree = 5,         // uint[CBTSumTreeWords(P)] packed leaves + heap
+    SumTree = 5,         // uint[CBTSumTreeWords(P)] occupancy heap
     WorkQueue = 6,       // int[WQElementCount(P)] counters + queues
     IndirectDispatch = 7, // uint[9] uvec3 x3 dispatch args
     IndirectDraw = 8,    // uint[15] VkDrawIndexedIndirectCommand x3
@@ -995,9 +1000,9 @@ constexpr uint32_t CBTHeightChainRangeLevels(uint32_t samplesX, uint32_t samples
     return entries <= kCBTHeightChainRangeEntries ? levels : 0u;
 }
 
-// The far-field normal chain: an R16G16_FLOAT texture (world normal x, z; y rebuilt on read, as the
-// unified normal map) whose mip m holds the normal of chain level m + 1, the drawn surface at that
-// level. Mip 0 has (samples - 1) / 2 texels along an axis (level 1's cells), each mip half the last, and
+// The far-field normal chain: an R16G16_FLOAT texture (world normal x, z; y rebuilt on read; the level-0
+// maps store the slope instead, CBT_DecodeTerrainNormal) whose mip m holds the normal of chain level m + 1,
+// the drawn surface at that level. Mip 0 has (samples - 1) / 2 texels along an axis (level 1's cells), each mip half the last, and
 // the chain stops at the top level, the last mip with a texel, or kCBTNormalChainMaxMips. A texel's
 // normal is taken at the texel's own center, so a hardware sample at any coordinate reads the surface
 // there. The surface samples it with an explicit level, one fetch beyond the first level's ring.
@@ -1167,25 +1172,28 @@ static_assert(kCBTSurfaceParamsSlotStride % 256u == 0u && kCBTSurfaceParamsSlotS
                   sizeof(CBTSurfaceParams),
               "surface-params slot stride must be 256-aligned and hold one struct");
 
-// The terrain draw's level rule (cbt_vertex_modifier.glsl, cbt_height_chain.glsl): what the vertex
-// modifier needs to move a far vertex to the chain level its distance asks for. A GRAPHICS-only
-// uniform ring like CBTSurfaceParams, offset-bound per frame slot as gCbtDrawLevel on set 2. Mirror
-// CBTDrawLevelParamsData in cbt_layout.glsl.
+// The terrain draw's level rule: the level of a far vertex (cbt_vertex_modifier.glsl) and of a far fragment's
+// shadow receiver (cbt_surface.glsl CBT_ShadowReceiver) from its distance. A GRAPHICS-only uniform ring, bound
+// per frame slot as gCbtDrawLevel on set 2. Mirror CBTDrawLevelParamsData in cbt_draw_level.glsl.
 struct CBTDrawLevelParams
 {
     // xyz = the CBT camera (world, the one Classify culls with, so every view of the tree draws one
-    // surface), w = the level scale t / (f x s0) (CBTFrameParams::HeightChain.x); 0 = the draw keeps
-    // the cached corners.
+    // surface), w = the level scale t / (f x s0) of the drawn lattice (the height texture's, or the height
+    // pages' when paged), on a paged or chained planar draw; 0 = no level rule (every other draw).
     Mathematics::Vector4 Eye;
     Mathematics::Vector4 Height; // x = height scale, y = origin Y (world = normalized x scale + origin), zw = 0
-    // x = the level-0 samples (x | z << 16): the chain is read only when its header names the same
-    // lattice. y = the normal chain's mips (CBTNormalChainMips), 0 when it is not provisioned: the surface
-    // then shades from the level-0 normal map everywhere. zw = 0.
+    // x = the chain's level-0 samples (x | z << 16), read only when the chain's header names the same lattice;
+    // 0 = no chain, and the draw keeps the cached corners. y = the normal chain's mips (CBTNormalChainMips);
+    // 0 = the surface shades from the level-0 normal map everywhere. zw = 0.
     uint32_t Lattice[4] = {};
     // xy = CBTFrameParams::SurfaceExtent.xy: the vertex modifier clips the draw there (GE_CLIP_DISTANCE).
     Mathematics::Vector4 SurfaceExtent{kCBTSurfaceUnclipped, kCBTSurfaceUnclipped, 0.0f, 0.0f};
+    // A reflection probe face's far terrain draw (0 for every other draw): x = the clip-space z it writes
+    // (vertex_output.glsl clipDepth), so it has no far plane; y = 1 when it clips the ground under the water's
+    // surface at world Y z (a clip distance), else 0. w = 0.
+    Mathematics::Vector4 FarDraw{0.0f, 0.0f, 0.0f, 0.0f};
 };
-static_assert(sizeof(CBTDrawLevelParams) == 64, "CBTDrawLevelParams is four vec4 (std140)");
+static_assert(sizeof(CBTDrawLevelParams) == 80, "CBTDrawLevelParams is five vec4 (std140)");
 inline constexpr uint32_t kCBTDrawLevelParamsSlotStride = 256u;
 static_assert(kCBTDrawLevelParamsSlotStride % 256u == 0u && kCBTDrawLevelParamsSlotStride >= sizeof(CBTDrawLevelParams),
               "draw-level slot stride must be 256-aligned and hold one struct");
@@ -1220,12 +1228,11 @@ struct CBTPushConstants
     // pool (pre-slice behavior; the force pass after init / a param change). 1 = evaluate only
     // bisectors flagged CBT_FLAG_MODIFIED this frame, so a quiescent frame re-evaluates ~0.
     uint32_t GateVertexEval = 0u;
-    // Near-field force-split occupancy gate (round-8e saturation-deadlock fix). 1 = under pool
-    // pressure, stop force-splitting invisible near-plane/behind-eye grazing geometry (the treadmill
-    // that pins the pool at 100% and freezes the topology, so a static-camera edit / TargetPixelError
-    // change can never re-tessellate); 0 = the pre-slice unconditional force-split (the fails-before
-    // behavior). Default on; GE_CBT_NEARFIELD_GATE=0 forces it off for an A/B on the same build. Only
-    // Classify reads it, only on the sphere with the screen-space metric.
+    // Near-field force-split occupancy gate. 1 = under pool pressure, stop force-splitting invisible
+    // near-plane/behind-eye grazing geometry (the treadmill that pins the pool at 100% and freezes the
+    // topology, so a static-camera edit / TargetPixelError change can never re-tessellate); 0 = split it
+    // always. Mirrors CBTClassifyDesc::NearFieldGate. Only Classify reads it, only on the sphere with the
+    // screen-space metric.
     uint32_t NearFieldGate = 1u;
     // Far-field region reseed mask (round-9 far-field-drain). A bitmask of ROOT indices; bit r set =
     // free root r's subtree back to base this dispatch. Read ONLY by the K_RegionFree* kernels (which
@@ -1234,7 +1241,7 @@ struct CBTPushConstants
     // FarFieldReseedDetector). 0 in the normal update.
     uint32_t RegionFreeMask = 0u;
     // Planar pool-pressure scale (Kernel_Reset / Kernel_Classify). 1 = on; 0 holds the scale at 1x —
-    // the A/B arm the pinned-regime oracles use. Mirrors CBTClassifyDesc::PoolPressure.
+    // only the pinned-regime tests ask for it. Mirrors CBTClassifyDesc::PoolPressure.
     uint32_t PoolPressure = 1u;
     // The region the height build kernels write at the level PassIndex names: the first element
     // (x | z << 16) and the extent (width | height << 16), in samples for Kernel_HeightChainBuild, in
@@ -1256,7 +1263,6 @@ struct CBTPushConstants
 // ---------------------------------------------------------------------------
 inline constexpr uint32_t kDefaultBitfieldWords = CBTBitfieldWords(kDefaultBisectorPoolSize);
 inline constexpr uint32_t kDefaultLeafNodeCount = CBTLeafNodeCount(kDefaultBisectorPoolSize);
-inline constexpr uint32_t kDefaultLeafPackedWords = CBTLeafPackedWords(kDefaultBisectorPoolSize);
 inline constexpr uint32_t kDefaultSumTreeNodeCount = CBTSumTreeNodeCount(kDefaultBisectorPoolSize);
 inline constexpr uint32_t kDefaultSumTreeDepth = CBTSumTreeDepth(kDefaultBisectorPoolSize);
 inline constexpr uint32_t kDefaultSumTreeWords = CBTSumTreeWords(kDefaultBisectorPoolSize);
@@ -1278,14 +1284,18 @@ static_assert(sizeof(CBTVertexData) == 96,
 static_assert(offsetof(CBTVertexData, Meta) == 48, "corner/meta offsets must not move");
 static_assert(offsetof(CBTVertexData, Sector0) == 64 && offsetof(CBTVertexData, DeepTag) == 88,
               "sector tail is appended after the legacy 64B block (uvec2-aligned)");
-static_assert(sizeof(CBTFrameParams) == 704,
+static_assert(sizeof(CBTFrameParams) == 816,
               "CBTFrameParams must be mat4 + 12 vec4 + the page uvec4, the height-chain and corner-residual vec4 + "
-              "6 face dirty rects + the surface extent + the cull-view table + the planet center pair (704B "
-              "std140, one CBTFrameSlot)");
+              "6 face dirty rects + the surface extent + the cull-view table + the planet center pair + the seabed "
+              "covers and reaches + the water shore + the ray drops (816B std140, one CBTFrameSlot)");
 static_assert(offsetof(CBTFrameParams, CullViewProjRel) == 416 && offsetof(CBTFrameParams, CullViewInfo) == 656,
               "the cull-view table follows the surface extent (mat4 array stride 64, std140)");
 static_assert(offsetof(CBTFrameParams, PlanetCenter) == 672 && offsetof(CBTFrameParams, PlanetCenterResidual) == 688,
               "the planet center pair follows the cull-view table (vec4-aligned, std140)");
+static_assert(offsetof(CBTFrameParams, SeabedCover) == 704 && offsetof(CBTFrameParams, SeabedRefractionReach) == 768,
+              "the seabed covers and reaches follow the planet center pair (vec4-aligned, std140)");
+static_assert(offsetof(CBTFrameParams, WaterShore) == 784 && offsetof(CBTFrameParams, SeabedRayDrop) == 800,
+              "the water shore and the ray drops follow the seabed reaches");
 static_assert(offsetof(CBTFrameParams, WaterPlane) == 240 && offsetof(CBTFrameParams, PageParams) == 256,
               "the page uvec4 follows the 256B scalar block (vec4-aligned, std140)");
 static_assert(offsetof(CBTFrameParams, HeightChain) == 272,
@@ -1298,8 +1308,8 @@ static_assert(offsetof(CBTFrameParams, SurfaceExtent) == 400, "the surface exten
 
 // One CBTFrameSlot: the frame params, then the height-change cells (CBTFrameSlot.heightCells, std140 uvec4s).
 inline constexpr size_t kCBTFrameSlotBytes = sizeof(CBTFrameParams) + kHeightChangeWords * sizeof(uint32_t);
-static_assert(kCBTFrameSlotBytes == 11632u && kCBTFrameSlotBytes % 16u == 0u,
-              "704B params + 683 uvec4 of cells (CBT_HEIGHT_CELL_VEC4S) = the std140 slot stride");
+static_assert(kCBTFrameSlotBytes == 11744u && kCBTFrameSlotBytes % 16u == 0u,
+              "816B params + 683 uvec4 of cells (CBT_HEIGHT_CELL_VEC4S) = the std140 slot stride");
 static_assert(kCBTFrameParamsRing * kCBTFrameSlotBytes <= 65536u, "the ring fits WebGPU's 64 KiB uniform binding");
 
 static_assert((kDefaultBisectorPoolSize & (kDefaultBisectorPoolSize - 1u)) == 0u,
@@ -1317,7 +1327,6 @@ static_assert(sizeof(CBTPushConstants) == 92,
 // u32 sum-tree derivation sanity for the default 2^20 pool (1M pool bump).
 static_assert(kDefaultBitfieldWords == 32768u, "1M / 32 = 32768 u32 bitfield words");
 static_assert(kDefaultLeafNodeCount == 32768u, "one popcount leaf per 32-bit word");
-static_assert(kDefaultLeafPackedWords == 8192u, "4 packed byte-counts per u32");
 static_assert(kDefaultSumTreeNodeCount == 65535u, "2 * 32768 - 1 full binary heap");
 static_assert(CBTLeafLevelOffset(kDefaultBisectorPoolSize) == 32767u, "leaf level offset = L - 1");
 static_assert(kDefaultSumTreeDepth == 15u, "sum-tree depth = log2(L)");

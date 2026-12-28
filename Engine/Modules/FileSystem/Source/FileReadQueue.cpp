@@ -1,11 +1,14 @@
 #include "FileSystem/FileReadQueue.h"
 
+#include "FileSystem/Content/ContentArchive.h"
+#include "FileSystem/Content/ContentSources.h"
 #include "FileSystem/FileIdentity.h"
 #include "FileSystem/FileSystem.h"
 #include "FileSystem/SharedFileRead.h"
 #include "JobSystem/JobChannel.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Platform/Thread.h"
+#include "SharedFileReadInternal.h"
 #include "Types/Fnv1a.h"
 #include "Types/PathUtils.h"
 
@@ -67,9 +70,7 @@ FileReadResult Fail(std::string error)
 // Absent when no file is at the path, else Failed with `reason`.
 FileReadResult NotRead(const std::filesystem::path& path, std::string reason)
 {
-    std::error_code error;
-    std::filesystem::path extendedPath;
-    if (std::filesystem::status(SystemPathOf(path, extendedPath), error).type() != std::filesystem::file_type::not_found)
+    if (IsNameTaken(path))
         return Fail(std::move(reason));
     FileReadResult result;
     result.Status = FileReadStatus::Absent;
@@ -77,12 +78,25 @@ FileReadResult NotRead(const std::filesystem::path& path, std::string reason)
     return result;
 }
 
+// How the read of a range of an open file ended.
+enum class RangeRead : uint8
+{
+    Whole,
+    EndedEarly, // the file has fewer bytes than its size at the open
+    Refused,    // by the system
+};
+
 // Reads `bytes` bytes from `reader` into `result`: into its Bytes, or folded into its Digest through one heap
 // buffer of at most kFoldBytes. The buffer is not on the stack: a web blocking thread has a small stack.
-// False when the file ends early or a read fails; `result` then holds the reason.
-bool ReadInto(SharedFileReader& reader, const FileRead& read, uint64 bytes, FileReadResult& result)
+// `result` holds the reason for a file that ends early.
+RangeRead ReadInto(SharedFileReader& reader, const FileRead& read, uint64 bytes, FileReadResult& result)
 {
+#ifdef __EMSCRIPTEN__
+    // Each read of a file waits two times for the storage's worker, so the web takes few large ones.
+    constexpr std::size_t kFoldBytes = 1024 * 1024;
+#else
     constexpr std::size_t kFoldBytes = 64 * 1024;
+#endif
     const bool digest = read.Want == ReadWant::Fnv1a64;
     ByteBuffer fold;
     if (digest)
@@ -97,14 +111,11 @@ bool ReadInto(SharedFileReader& reader, const FileRead& read, uint64 bytes, File
         uint8* into = digest ? fold.Data() : result.Bytes.Data() + done;
         const int64 got = reader.Read(into, want);
         if (got < 0)
-        {
-            result = Fail("the file " + PathToUtf8(*read.Path) + " could not be read");
-            return false;
-        }
+            return RangeRead::Refused;
         if (got == 0)
         {
             result = Fail("Short read: " + PathToUtf8(*read.Path) + " ended during the read");
-            return false;
+            return RangeRead::EndedEarly;
         }
         if (digest)
             hash = Hashing::Fnv1a64(fold.Data(), static_cast<std::size_t>(got), hash);
@@ -112,7 +123,7 @@ bool ReadInto(SharedFileReader& reader, const FileRead& read, uint64 bytes, File
     }
     if (digest)
         result.Digest = hash;
-    return true;
+    return RangeRead::Whole;
 }
 
 // Unchanged with the facts it compared when the file's facts equal `facts`, else nullopt.
@@ -127,15 +138,43 @@ std::optional<FileReadResult> UnchangedIfFactsEqual(const std::filesystem::path&
     return result;
 }
 
-// One try: open, read, take the facts of the file it held, close: the handle lives only in this call.
-// `outRangeBytes` is the size of the range the try read.
-FileReadResult ReadRange(const FileRead& read, const ReadHook& afterOpen, uint64& outRangeBytes)
+// The read of `packed`, a file that a packed file of the game's mounted content holds, with the packed file's facts,
+// none for a read whose caller found the file (FileRead::Packed). A digest is folded from the range in memory.
+FileReadResult ReadPacked(const FileRead& read, const ContentSources::PackedFile& packed, uint64& outRangeBytes)
+{
+    ByteBuffer bytes;
+    FileFacts facts;
+    std::string error;
+    // A range of no bytes gives the facts alone.
+    if (read.SkipIfFactsEqual && packed.Archive->ReadRange(packed.Index, 0, 0, bytes, facts, error) &&
+        facts == *read.SkipIfFactsEqual)
+    {
+        FileReadResult result;
+        result.Status = FileReadStatus::Unchanged;
+        result.Facts = std::move(facts);
+        return result;
+    }
+    const bool done = read.Packed != nullptr
+                          ? packed.Archive->ReadRange(packed.Index, read.Offset, read.Bytes, bytes, error)
+                          : packed.Archive->ReadRange(packed.Index, read.Offset, read.Bytes, bytes, facts, error);
+    if (!done)
+        return Fail(std::move(error));
+    FileReadResult result;
+    outRangeBytes = bytes.Size();
+    if (read.Want == ReadWant::Fnv1a64)
+        result.Digest = Hashing::Fnv1a64(bytes.Data(), bytes.Size(), Hashing::kFnv1a64OffsetBasis);
+    else
+        result.Bytes = std::move(bytes);
+    result.Status = FileReadStatus::Complete;
+    result.Facts = std::move(facts);
+    return result;
+}
+
+// One open of the file on the disk: open, read, take the facts of the file it held, close. The handle lives only in
+// this call. `outRangeBytes` is the size of the range the read got. nullopt when the system refused to read the file.
+std::optional<FileReadResult> OpenAndRead(const FileRead& read, const ReadHook& afterOpen, uint64& outRangeBytes)
 {
     const std::filesystem::path& path = *read.Path;
-    outRangeBytes = 0;
-    if (read.SkipIfFactsEqual)
-        if (std::optional<FileReadResult> unchanged = UnchangedIfFactsEqual(path, *read.SkipIfFactsEqual))
-            return std::move(*unchanged);
     SharedFileReader reader;
     if (!reader.Open(path))
         return NotRead(path, "the file " + PathToUtf8(path) + " could not be opened");
@@ -156,20 +195,53 @@ FileReadResult ReadRange(const FileRead& read, const ReadHook& afterOpen, uint64
                               std::to_string(read.Offset + bytes));
     // A file that was just opened is at byte 0.
     if (read.Offset != 0 && !reader.SeekTo(read.Offset))
-        return Fail("the file " + PathToUtf8(path) + " could not be read");
+        return std::nullopt;
     if (afterOpen)
         afterOpen(read);
     FileReadResult result;
-    if (!ReadInto(reader, read, bytes, result))
+    const RangeRead ended = ReadInto(reader, read, bytes, result);
+    if (ended == RangeRead::Refused)
+        return std::nullopt;
+    if (ended == RangeRead::EndedEarly)
         return result;
     outRangeBytes = bytes;
     // After the last byte: a file that grew during the read has a larger size than the bytes.
     std::optional<FileFacts> facts = reader.Facts();
-    if (!facts || (read.Want == ReadWant::Fnv1a64 && factsAtOpen != facts))
-        return Fail(facts ? "the file " + PathToUtf8(path) + " changed during its digest"
-                          : "the file " + PathToUtf8(path) + " could not be read");
+    if (!facts)
+        return std::nullopt;
+    if (read.Want == ReadWant::Fnv1a64 && factsAtOpen != facts)
+        return Fail("the file " + PathToUtf8(path) + " changed during its digest");
     result.Status = FileReadStatus::Complete;
     result.Facts = std::move(*facts);
+    return result;
+}
+
+FileReadResult ReadFromDisk(const FileRead& read, const ReadHook& afterOpen, uint64& outRangeBytes)
+{
+    if (read.SkipIfFactsEqual)
+        if (std::optional<FileReadResult> unchanged = UnchangedIfFactsEqual(*read.Path, *read.SkipIfFactsEqual))
+            return std::move(*unchanged);
+    for (int opens = 0; opens < kOpensOfARead; ++opens)
+        if (std::optional<FileReadResult> result = OpenAndRead(read, afterOpen, outRangeBytes))
+            return std::move(*result);
+    return Fail("the file " + PathToUtf8(*read.Path) + " could not be read");
+}
+
+// One try: a packed file's read, else the disk's. A file under the mounted content that no source has and the disk
+// lacks too ends with the content's own error, which says what to do. `outRangeBytes` is the size of the range read.
+FileReadResult ReadRange(const FileRead& read, const ReadHook& afterOpen, uint64& outRangeBytes)
+{
+    outRangeBytes = 0;
+    if (read.Packed != nullptr)
+        return ReadPacked(read, *read.Packed, outRangeBytes);
+    const ContentSources& content = MountedContent();
+    ContentSources::PackedFile packed;
+    const ContentSources::Found found = content.Find(*read.Path, packed);
+    if (found == ContentSources::Found::Archive)
+        return ReadPacked(read, packed, outRangeBytes);
+    FileReadResult result = ReadFromDisk(read, afterOpen, outRangeBytes);
+    if (found == ContentSources::Found::Nowhere && result.Status == FileReadStatus::Absent)
+        result.Error = content.MessageFor(ContentSources::Read::Missing, *read.Path);
     return result;
 }
 
@@ -292,17 +364,16 @@ struct FileReadQueue::State
             queued.pop_front();
             hooks = Hooks;
         }
-        for (std::size_t index = 0; index < batch.Reads.size(); ++index)
-        {
-            if (Stopped() || (batch.Cancel && batch.Cancel->load(std::memory_order_acquire)))
-            {
-                batch.Results[index] = FileReadResult{};
-                batch.Results[index].Status = FileReadStatus::Cancelled;
-                continue;
-            }
-            batch.Results[index] = ReadCatching(batch.Reads[index], hooks, batch.Cancel.get());
-        }
+        ReadAll(batch.Reads, batch.Results, hooks, batch.Cancel.get());
         Publish(Pool, batch);
+    }
+
+    // Reads each file of `reads` on this thread; a stop or a raised `cancel` ends each read not yet started Cancelled.
+    void ReadAll(std::span<const FileRead> reads, std::span<FileReadResult> results, const ReadHooks& hooks,
+                 const std::atomic<bool>* cancel) const
+    {
+        for (std::size_t index = 0; index < reads.size(); ++index)
+            results[index] = Stopped() || IsRaised(cancel) ? Cancelled() : ReadCatching(reads[index], hooks, cancel);
     }
 };
 
@@ -337,6 +408,18 @@ void FileReadQueue::Submit(std::span<const FileRead> reads, std::span<FileReadRe
     }
     // Outside the mutex: an inline job system, or a Submit after the shutdown gate, runs the job here.
     m_Channel->Enqueue([state = m_State]() { state->ReadOneBatch(); });
+}
+
+void FileReadQueue::ReadOnThisThread(std::span<const FileRead> reads, std::span<FileReadResult> results,
+                                     const std::atomic<bool>* cancel)
+{
+    assert(reads.size() == results.size() && "one result slot per read");
+    ReadHooks hooks;
+    {
+        std::lock_guard lock(m_State->Mutex);
+        hooks = m_State->Hooks;
+    }
+    m_State->ReadAll(reads, results, hooks, cancel);
 }
 
 void FileReadQueue::SetBeforeReadHookForTests(std::function<void(const FileRead&)> hook)

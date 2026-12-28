@@ -15,6 +15,8 @@ add_executable(ECSBenchCompare EXCLUDE_FROM_ALL
     src/BenchGaia.cpp
     third_party/flecs/flecs.c
 )
+# gaia and flecs hold worker pools of their own. They are vendored as their authors ship them and not
+# edited: they are the code compared, not engine code. The compared cases run each one single-threaded.
 
 # Four frameworks' headers in one binary — keep TUs isolated.
 set_target_properties(ECSBenchCompare PROPERTIES UNITY_BUILD OFF)

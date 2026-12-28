@@ -26,6 +26,12 @@ struct MetalBuffer;
 // before the render pass that executes them, so the CPU encodes one command per
 // call instead of one per record, and the GPU runs only the counted records.
 //
+// Command pages. The pages that a translation writes to are made before it is
+// encoded, for as many record slots as the largest pass has had. The records
+// of a pass that has more are drawn by one indirect draw per record slot,
+// whose arguments the translation writes, and the next pass has pages for
+// them.
+//
 // Placement. A translation is encoded before a render pass whenever the open
 // one cannot serve it: none is open yet in the command buffer, a compute
 // encoder or a blit into an indirect-argument buffer ran since (either may
@@ -107,6 +113,9 @@ class MetalIndirectCountEncoder
     // the dispatch arguments.
     void CloseTranslation();
     void ReleaseArena();
+    // Draws `count` records of `draw` from `firstRecord` on by one indirect draw each; false when Metal
+    // refuses the memory of their arguments.
+    bool EncodeRecordDraws(MTL::RenderCommandEncoder* encoder, const Draw& draw, uint32_t firstRecord, uint32_t count);
     // A draw that runs none of its last `recordSlots` records.
     void CountSkippedDraw(uint64_t recordSlots);
 
@@ -119,6 +128,7 @@ class MetalIndirectCountEncoder
     TranslationState m_State = TranslationState::None;
     MetalIndirectCommandArena::UploadRange m_Translation{};
     std::vector<MetalIndirectCountSegment> m_Segments; // the open translation's draw list
+    uint32_t m_TranslationRecordSlots = 0;              // record slots of the pass's draws
     uint32_t m_TranslationWholeDraws = 0;               // draws in m_Segments with no record skipped
     // Draws skipped in whole or in part in this command buffer, and their
     // record slots that run nothing; the device gets them at FinishCommandBuffer.

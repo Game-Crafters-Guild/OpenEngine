@@ -1,5 +1,6 @@
 #include "Editor/Materials/MaterialRows.h"
 
+#include "Particles/Rendering/ParticleMaterials.h"
 #include "Rendering/Materials/MaterialAlphaMode.h"
 #include "Rendering/Materials/MaterialDocument.h"
 #include "Rendering/Materials/MaterialPropertyBinding.h"
@@ -11,17 +12,6 @@
 namespace GameEngine::Editor::MaterialRows
 {
 
-namespace
-{
-
-bool UsesVolumetricSixAxisSurface(const MaterialDocument& doc)
-{
-    const std::string s = ToLowerAscii(doc.surfaceShader);
-    return s.find("volumetric_six_axis") != std::string::npos;
-}
-
-} // namespace
-
 bool IsLightingModelUnlit(const std::string& lightingModel)
 {
     return ToLowerAscii(lightingModel) == "unlit";
@@ -32,6 +22,28 @@ bool IsLightingModelShadowOnly(const std::string& lightingModel)
     return ToLowerAscii(lightingModel) == "shadowonly";
 }
 
+void SetLightingModel(MaterialDocument& doc, const std::string& lightingModel)
+{
+    if (doc.lightingModel == lightingModel)
+        return;
+    doc.lightingModel = lightingModel;
+    if (IsLightingModelShadowOnly(lightingModel))
+    {
+        doc.alphaMode = MaterialAlphaMode::Blend;
+        doc.properties["baseColor"] = std::vector<float>{0.0f, 0.0f, 0.0f, 1.0f};
+    }
+    doc.FillMissingStandardPBRDefaults();
+    if (IsLightingModelUnlit(lightingModel) &&
+        doc.properties["emissiveExposureWeight"] == MaterialValue{kDefaultEmissiveExposureWeight})
+        doc.properties.erase("emissiveExposureWeight");
+}
+
+float DefaultEmissiveExposureWeight(const MaterialDocument& doc)
+{
+    return IsLightingModelUnlit(doc.lightingModel) ? Particles::kDefaultUnlitParticleExposureWeight
+                                                   : kDefaultEmissiveExposureWeight;
+}
+
 const std::vector<std::string>& BuiltInPropertyOrder()
 {
     static const std::vector<std::string> order = {
@@ -40,14 +52,6 @@ const std::vector<std::string>& BuiltInPropertyOrder()
         // Directly under `opacity`: the alpha test compares the two, and the
         // pair only reads as a threshold when they sit together.
         "alphaCutoff",
-        "sixAxisScatter",
-        "sixAxisTeaOcclusionBlend",
-        "sixAxisEmissiveScale",
-        "sixAxisDensityScale",
-        "flipbookColumns",
-        "flipbookRows",
-        "flipbookFps",
-        "flipbookStartFrame",
         "roughness",
         "diffuseRoughness",
         "metallic",
@@ -103,10 +107,6 @@ const std::unordered_set<std::string>& BuiltInPropertyNames()
         "ao",
         "opacity",
         "alphaCutoff",
-        "sixAxisScatter",
-        "sixAxisTeaOcclusionBlend",
-        "sixAxisEmissiveScale",
-        "sixAxisDensityScale",
         "flipbookColumns",
         "flipbookRows",
         "flipbookFps",
@@ -164,7 +164,6 @@ bool IsPropertyVisible(const std::string& key, const MaterialDocument& doc)
 {
     const bool unlit = IsLightingModelUnlit(doc.lightingModel);
     const bool shadowOnly = IsLightingModelShadowOnly(doc.lightingModel);
-    const bool sixAxis = UsesVolumetricSixAxisSurface(doc) && unlit;
 
     // `opacity` is shown for every alpha mode. It is folded into baseColor.a at
     // registration unconditionally (SyncMaterialOpacityFromDocument), and an Opaque
@@ -181,14 +180,8 @@ bool IsPropertyVisible(const std::string& key, const MaterialDocument& doc)
     if (key == "alphaCutoff")
         return doc.alphaMode == MaterialAlphaMode::Mask && !shadowOnly;
 
-    const bool isSixAxisBlockProp =
-        key == "sixAxisScatter" || key == "sixAxisTeaOcclusionBlend" || key == "sixAxisEmissiveScale" ||
-        key == "sixAxisDensityScale" || key == "flipbookColumns" || key == "flipbookRows" ||
-        key == "flipbookFps" || key == "flipbookStartFrame";
-    if (isSixAxisBlockProp)
-        return sixAxis;
-
-    if (sixAxis && (key == "metallic" || key == "roughness" || key == "ao"))
+    // Only shader-graph public properties drive the flipbook lanes; the graph's own rows edit them.
+    if (key == "flipbookColumns" || key == "flipbookRows" || key == "flipbookFps" || key == "flipbookStartFrame")
         return false;
 
     if (key == "roughness" || key == "metallic" || key == "ao")
@@ -293,12 +286,8 @@ bool IsTextureVisible(const std::string& slot, const MaterialDocument& doc,
 {
     const bool unlit = IsLightingModelUnlit(doc.lightingModel);
     const bool shadowOnly = IsLightingModelShadowOnly(doc.lightingModel);
-    const bool sixAxis = UsesVolumetricSixAxisSurface(doc) && unlit;
 
     if (slot == "albedoMap" || slot == "emissiveMap")
-        return true;
-
-    if (sixAxis && (slot == "normalMap" || slot == "metallicRoughnessMap"))
         return true;
 
     if (slot == "metallicRoughnessMap" || slot == "aoMap")
@@ -341,7 +330,7 @@ bool IsSlider01Property(const std::string& name)
     // slider is the whole meaningful range rather than a display convenience.
     return name == "alphaCutoff" ||
            name == "roughness" || name == "metallic" || name == "ao" || name == "opacity" ||
-           name == "sixAxisTeaOcclusionBlend" || name == "hexBlend" || name == "hexRotation" ||
+           name == "hexBlend" || name == "hexRotation" ||
            name == "clearCoat" || name == "clearCoatRoughness" || name == "coatDarkening" ||
            name == "sheenRoughness" || name == "fuzzRoughness" ||
            name == "thickness" || name == "specularWeight" || name == "diffuseRoughness" ||

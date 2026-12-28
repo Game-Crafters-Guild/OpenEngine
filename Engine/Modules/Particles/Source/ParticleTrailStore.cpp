@@ -1,5 +1,6 @@
 #include "Particles/ParticleTrailStore.h"
 
+#include <algorithm>
 #include <cassert>
 
 namespace GameEngine::Particles
@@ -69,6 +70,17 @@ const ParticleTrailPoint& ParticleTrailStore::Point(uint32 slot, uint32 index) c
     return m_Points[static_cast<size_t>(slot) * m_PointsPerTrail + (trail.Head + index) % m_PointsPerTrail];
 }
 
+float ParticleTrailStore::PointLife(uint32 slot, uint32 index, double now) const
+{
+    const auto& trail = m_Trails[slot];
+    const double byAge = 1.0 - (now - Point(slot, index).Time) / std::max(0.001, static_cast<double>(trail.Lifetime));
+    // Each newer point moves this one on by a place, and past the last place it leaves the ring. The newest point counts
+    // by its progress, so the fade is even while the particle travels to the next kept point.
+    const double newerPoints = static_cast<double>(trail.Count - 1 - index) - 1.0 + trail.HeadProgress;
+    const double byRoom = 1.0 - newerPoints / (m_PointsPerTrail - 1);
+    return static_cast<float>(std::clamp(std::min(byAge, byRoom), 0.0, 1.0));
+}
+
 void ParticleTrailStore::Record(uint32 handle, const ParticleTrailPoint& point, float spacing)
 {
     if (handle == kNoTrail)
@@ -78,10 +90,14 @@ void ParticleTrailStore::Record(uint32 handle, const ParticleTrailPoint& point, 
     ParticleTrailPoint next = point;
     if (trail.Count > 1 && PointDistance(At(slot, trail.Count - 2), At(slot, trail.Count - 1)) < spacing)
         --trail.Count; // the moving head has not travelled far enough to become a kept point
+    trail.HeadProgress = 1.0f;
     if (trail.Count > 0)
     {
         const auto& previous = At(slot, trail.Count - 1);
-        next.Distance = previous.Distance + PointDistance(previous, next);
+        const float step = PointDistance(previous, next);
+        next.Distance = previous.Distance + step;
+        if (step < spacing)
+            trail.HeadProgress = step / spacing;
     }
     if (trail.Count == m_PointsPerTrail)
     {

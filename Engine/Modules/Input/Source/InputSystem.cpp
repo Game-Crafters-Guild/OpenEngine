@@ -31,6 +31,8 @@ struct KeyState {
     // This avoids "last event wins" issues when multiple input events happen in the same frame
     // (e.g. Shift+F press, then Shift release before Update()).
     int modsAtPress   = 0;
+    // What the layout printed on this key at that moment (a key code).
+    int printedAtPress = 0;
 };
 
 struct ContextData {
@@ -83,12 +85,46 @@ inline bool MatchesMods(int mods, const ActionBinding& b)
     return true;
 }
 
+// A binding that needs Ctrl without Alt, or Command, is a shortcut and names the key that the layout prints. Every other
+// binding names a key by its place.
+inline bool NamesPrintedKey(const ActionBinding& b)
+{
+    return IsPrimaryShortcutModifier(static_cast<int>(b.requiredMods));
+}
+
+inline bool NamesKey(const ActionBinding& b, const Platform::KeyStroke& key)
+{
+    return b.device == DeviceType::Keyboard && b.code == (NamesPrintedKey(b) ? key.Printed : key.Place);
+}
+
+// What one button binding adds to its action this frame.
+struct ButtonBindingReading
+{
+    bool pressed = false;
+    bool released = false;
+    bool down = false;
+};
+
+// A mouse or gamepad button binding is judged like a key: its edges by the
+// modifiers held at the press, its hold by the current modifier snapshot.
+inline ButtonBindingReading ReadButtonBinding(const KeyState& button, const ActionBinding& binding, int currentMods)
+{
+    const bool pressMatches = MatchesMods(button.modsAtPress, binding);
+    ButtonBindingReading reading;
+    reading.pressed = button.pressedThis && pressMatches;
+    reading.released = button.releasedThis && pressMatches;
+    reading.down = button.down && MatchesMods(currentMods, binding);
+    return reading;
+}
+
 } // namespace
 
 class InputSystem::Impl {
 public:
     // Flat arrays for key state -- cache-friendly, zero-allocation.
     KeyState m_Keys[kMaxKeyCode] = {};
+    // The place where each printed key was last pressed.
+    int m_PlaceOfPrintedKey[kMaxKeyCode] = {};
 
     // Frame snapshot: survives from Update() until the next Update() so
     // WasKeyPressed/WasKeyReleased can read last frame's transitions.
@@ -133,11 +169,13 @@ public:
     bool m_PointerLocked = false;
     Mathematics::Vector2 m_Scroll;
 
+    // Buttons keep the key state form: Update() reads their edges into the
+    // actions and then clears them, so an edge lives for exactly one frame.
     struct GamepadState
     {
         bool connected = false;
         float axes[kGamepadAxisCount] = {};
-        bool buttons[kGamepadButtonCount] = {};
+        KeyState buttons[kGamepadButtonCount] = {};
     };
     GamepadState m_Gamepads[kMaxGamepads] = {};
 
@@ -163,6 +201,14 @@ public:
     std::uint64_t m_GamepadPollClaim[kMaxGamepads][kGamepadButtonCount] = {};
 
     void UpdateActionsFromKeys();
+    // The state of the key that a keyboard binding names, or null when no pressed key prints it.
+    const KeyState* FindBoundKey(const ActionBinding& binding) const
+    {
+        if (!NamesPrintedKey(binding))
+            return &m_Keys[binding.code];
+        const KeyState& key = m_Keys[m_PlaceOfPrintedKey[binding.code]];
+        return key.printedAtPress == binding.code ? &key : nullptr;
+    }
     int  DeriveShortcutModsFromKeys() const;
 
     // Stamped by the polling queries and read by the claim checks, all on the
@@ -179,7 +225,7 @@ public:
 
     // Does this sink claim the event — i.e. is it something the game reads?
     // Bindings answer for action-mapped code, poll stamps for poll-style code.
-    bool ClaimsKey(int key, int mods) const;
+    bool ClaimsKey(const Platform::KeyStroke& key, int mods) const;
     bool ClaimsMouseButton(int button) const;
     bool ClaimsScroll(Mathematics::Vector2 delta) const;
     bool ClaimsGamepadButton(int gamepadIndex, int button) const;
@@ -188,7 +234,7 @@ public:
     // everything; a Gameplay sink takes what it claims, and nothing at all while
     // suspended. A key or button it already holds stays its own, so a hold cannot
     // be split from the repeats and release that end it.
-    bool TakesKeyPress(int key, int mods, bool alreadyHeld) const
+    bool TakesKeyPress(const Platform::KeyStroke& key, int mods, bool alreadyHeld) const
     {
         if (m_Role == SinkRole::Application)
             return true;
@@ -297,6 +343,17 @@ void InputSystem::Update(float /*deltaTime*/) {
     }
     m_Impl->m_DirtyMouseButtons.clear();
 
+    // Gamepad edges feed only the actions above. All pads hold few enough
+    // buttons that one pass over them is cheaper than a dirty list.
+    for (auto& pad : m_Impl->m_Gamepads)
+    {
+        for (KeyState& bs : pad.buttons)
+        {
+            bs.pressedThis = false;
+            bs.releasedThis = false;
+        }
+    }
+
     // Clear per-frame mouse deltas and scroll accumulators after actions have been computed.
     m_Impl->m_FrameMouseDelta = m_Impl->m_MouseDelta;
     m_Impl->m_MouseDelta = {};
@@ -352,12 +409,21 @@ void InputSystem::ResetState()
     m_Impl->m_Scroll     = {};
     m_Impl->m_CurrentMods = 0;
 
-    // A pad carries no per-frame edge snapshot to unwind, so forgetting every
-    // slot outright is the whole release: its buttons read up, the slot reads
-    // empty, and the next poll re-delivers connection and axes. A hold that
+    // A held pad button gets a release edge as a held key does. The slot reads
+    // empty until the next poll delivers connection and axes again. A hold that
     // outlives the reset is adopted as a baseline rather than pressed again.
     for (auto& pad : m_Impl->m_Gamepads)
-        pad = {};
+    {
+        pad.connected = false;
+        std::fill(std::begin(pad.axes), std::end(pad.axes), 0.0f);
+        for (KeyState& bs : pad.buttons)
+        {
+            if (bs.down)
+                bs.releasedThis = true;
+            bs.down = false;
+            bs.pressedThis = false;
+        }
+    }
 }
 
 void InputSystem::ClearRegistrations()
@@ -511,19 +577,30 @@ bool InputSystem::OnGamepadButton(int gamepadIndex, int button, bool down)
     if (button < 0 || button >= kGamepadButtonCount)
         return false;
 
-    auto& pad = m_Impl->m_Gamepads[gamepadIndex];
+    KeyState& bs = m_Impl->m_Gamepads[gamepadIndex].buttons[button];
     if (!down)
     {
         // Releases reach every stage and clear only state this sink holds, so a
         // release for a press it declined is a no-op rather than a phantom edge.
-        pad.buttons[button] = false;
+        if (bs.down)
+        {
+            bs.down = false;
+            bs.releasedThis = true;
+        }
         return false;
     }
 
     if (!m_Impl->TakesGamepadPress(gamepadIndex, button))
         return false;
 
-    pad.buttons[button] = true;
+    if (!bs.down)
+    {
+        bs.down = true;
+        bs.pressedThis = true;
+        // A pad has no modifiers of its own: a chorded pad binding is judged by
+        // the keyboard modifiers held at the press, as a mouse button is.
+        bs.modsAtPress = m_Impl->m_CurrentMods;
+    }
     return true;
 }
 
@@ -566,7 +643,7 @@ bool InputSystem::IsGamepadButtonDown(int gamepadIndex, GamepadButton button) co
     const auto& pad = m_Impl->m_Gamepads[gamepadIndex];
     if (!pad.connected)
         return false;
-    return pad.buttons[idx];
+    return pad.buttons[idx].down;
 }
 
 void InputSystem::RegisterAction(const ContextId &context, const ActionDesc &desc) {
@@ -575,7 +652,8 @@ void InputSystem::RegisterAction(const ContextId &context, const ActionDesc &des
     ctx.states[desc.id]  = ActionState{};
 }
 
-bool InputSystem::MatchesKeyBinding(const ContextId &context, const ActionId &action, KeyCode key, int mods) const {
+bool InputSystem::MatchesKeyBinding(const ContextId &context, const ActionId &action, const Platform::KeyStroke &key,
+                                    int mods) const {
     const auto ctxIt = m_Impl->m_Contexts.find(context);
     if (ctxIt == m_Impl->m_Contexts.end() || !ctxIt->second.enabled)
         return false;
@@ -583,13 +661,13 @@ bool InputSystem::MatchesKeyBinding(const ContextId &context, const ActionId &ac
     if (actionIt == ctxIt->second.actions.end())
         return false;
     for (const auto &binding : actionIt->second.bindings) {
-        if (binding.device == DeviceType::Keyboard && binding.code == key && MatchesMods(mods, binding))
+        if (NamesKey(binding, key) && MatchesMods(mods, binding))
             return true;
     }
     return false;
 }
 
-bool InputSystem::IsHostReservedKey(KeyCode key, int mods) const {
+bool InputSystem::IsHostReservedKey(const Platform::KeyStroke &key, int mods) const {
     for (const auto &[contextId, ctx] : m_Impl->m_Contexts) {
         if (!ctx.enabled)
             continue;
@@ -597,7 +675,7 @@ bool InputSystem::IsHostReservedKey(KeyCode key, int mods) const {
             if (!action.hostReserved)
                 continue;
             for (const auto &binding : action.bindings) {
-                if (binding.device == DeviceType::Keyboard && binding.code == key && MatchesMods(mods, binding))
+                if (NamesKey(binding, key) && MatchesMods(mods, binding))
                     return true;
             }
         }
@@ -726,17 +804,18 @@ bool InputSystem::DeserializeBindingsFromJson(const std::string &/*json*/) {
     return false;
 }
 
-bool InputSystem::OnKey(int key, int action, int mods) {
-    if (!IsValidKeyCode(key))
+bool InputSystem::OnKey(const Platform::KeyStroke& stroke, int action, int mods) {
+    if (!IsValidKeyCode(stroke.Place) || !IsValidKeyCode(stroke.Printed))
         return false;
 
+    const int key = stroke.Place;
     KeyState& st = m_Impl->m_Keys[key];
     const bool isPressEvent = (action != kKeyActionRelease);
 
     // Releases are never consumed: whoever saw the press must see the release or
     // the key stays down forever, and a release for a key this sink does not hold
     // is a no-op below.
-    const bool consumed = isPressEvent && m_Impl->TakesKeyPress(key, mods, st.down);
+    const bool consumed = isPressEvent && m_Impl->TakesKeyPress(stroke, mods, st.down);
     if (isPressEvent && !consumed)
         return false;
 
@@ -748,6 +827,8 @@ bool InputSystem::OnKey(int key, int action, int mods) {
         {
             st.down = true;
             st.pressedThis = true;
+            st.printedAtPress = stroke.Printed;
+            m_Impl->m_PlaceOfPrintedKey[stroke.Printed] = key;
             m_Impl->m_PressedThisFrame.push_back(key);
         }
     }
@@ -890,9 +971,9 @@ int InputSystem::Impl::DeriveShortcutModsFromKeys() const
     return mods;
 }
 
-bool InputSystem::Impl::ClaimsKey(int key, int mods) const
+bool InputSystem::Impl::ClaimsKey(const Platform::KeyStroke& key, int mods) const
 {
-    if (HasPollClaim(m_KeyPollClaim[key]))
+    if (HasPollClaim(m_KeyPollClaim[key.Place]))
         return true;
 
     // Enabled contexts, not the priority stack: these are exactly the contexts
@@ -906,9 +987,7 @@ bool InputSystem::Impl::ClaimsKey(int key, int mods) const
         {
             for (const ActionBinding& b : actPair.second.bindings)
             {
-                if (b.device != DeviceType::Keyboard || b.code != key)
-                    continue;
-                if (MatchesMods(mods, b))
+                if (NamesKey(b, key) && MatchesMods(mods, b))
                     return true;
             }
         }
@@ -1022,7 +1101,10 @@ void InputSystem::Impl::UpdateActionsFromKeys() {
                     if (!IsValidKeyCode(b.code))
                         continue;
 
-                    const KeyState &ks = m_Keys[b.code];
+                    const KeyState* bound = FindBoundKey(b);
+                    if (!bound)
+                        continue;
+                    const KeyState& ks = *bound;
 
                     // For transitions, evaluate modifiers as they were at the moment the key was pressed.
                     // For held state, evaluate against the current modifier snapshot.
@@ -1048,18 +1130,12 @@ void InputSystem::Impl::UpdateActionsFromKeys() {
                     }
                 } else if (b.device == DeviceType::Mouse) {
                     if (!desc.isAxis) {
-                        // Buttons are judged like keys: the edges by the modifiers
-                        // held at the press, the hold by the current snapshot.
                         if (!IsValidMouseButton(b.code))
                             continue;
-                        const KeyState &bs = m_MouseButtons[b.code];
-                        const bool pressMatches = MatchesMods(bs.modsAtPress, b);
-                        if (bs.pressedThis && pressMatches)
-                            anyPress = true;
-                        if (bs.releasedThis && pressMatches)
-                            anyRel = true;
-                        if (bs.down && MatchesMods(m_CurrentMods, b))
-                            anyDown = true;
+                        const ButtonBindingReading reading = ReadButtonBinding(m_MouseButtons[b.code], b, m_CurrentMods);
+                        anyPress |= reading.pressed;
+                        anyRel |= reading.released;
+                        anyDown |= reading.down;
                     } else {
                         if (!MatchesMods(m_CurrentMods, b))
                             continue;
@@ -1077,17 +1153,22 @@ void InputSystem::Impl::UpdateActionsFromKeys() {
                         }
                     }
                 } else if (b.device == DeviceType::Gamepad) {
-                    if (!MatchesMods(m_CurrentMods, b))
-                        continue;
                     const GamepadState& pad = m_Gamepads[0];
-                    if (!pad.connected)
-                        continue;
                     if (desc.isAxis) {
+                        if (!pad.connected || !MatchesMods(m_CurrentMods, b))
+                            continue;
                         const int axisIdx = b.code;
                         if (axisIdx >= 0 && axisIdx < kGamepadAxisCount)
                             value += pad.axes[axisIdx] * b.scale;
-                    } else if (b.code >= 0 && b.code < kGamepadButtonCount && pad.buttons[b.code]) {
-                        anyDown = true;
+                    } else {
+                        if (b.code < 0 || b.code >= kGamepadButtonCount)
+                            continue;
+                        // The edges count without a connection: a pad that leaves
+                        // releases its held buttons before it reports itself gone.
+                        const ButtonBindingReading reading = ReadButtonBinding(pad.buttons[b.code], b, m_CurrentMods);
+                        anyPress |= reading.pressed;
+                        anyRel |= reading.released;
+                        anyDown |= reading.down && pad.connected;
                     }
                 }
             }

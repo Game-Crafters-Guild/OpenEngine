@@ -290,7 +290,7 @@ FarDrawGroups::Refusal FarDrawGroups::BindPlacement(const ECS::World& world, ECS
             rowOverride.FarCenter = Mathematics::Inverse(partMatrix).TransformPoint(farCenter);
             rowOverride.FarRadius = farRadius / partScale;
         }
-        rowOverride.Mesh = GroupedRow(source, draw.FarTerms, DrawnMaterialGuid(*renderer, entry));
+        rowOverride.Mesh = GroupedRow(source, draw.FarTerms, DrawnMaterialGuid(meshes, *renderer, entry));
         if (!rowOverride.Mesh.IsValid())
             return Refusal::Ineligible;
         inputs.Layers = inputs.Layers | renderer->RenderLayers;
@@ -318,13 +318,13 @@ bool FarDrawGroups::WriteFarRow(const ECS::World& world, FarRow& row, const Draw
     row.Flags = ComputeInstanceFlags(casts ? Components::ShadowCasting::On : Components::ShadowCasting::Off, true,
                                      inputs.ReceivesShadows,
                                      m_Services.Materials().GetMaterialDepthClass(materialIndex), false, false, false,
-                                     false, m_WorldId) |
+                                     false, false, false, m_WorldId) |
                 Rendering::kInstanceFlagFarQuad;
     // No object motion: the movers pass draws the raw quad at the root, not the quad the surface turns to the eye, so
     // the far row's pixels reproject from the camera.
     Rendering::GPUInstance instance;
     BuildGpuInstancePayload(instance, matrix, matrix, true, draw.SphereCenter, draw.SphereRadius, quad->gpuMeshIndex,
-                            materialIndex, row.Flags, inputs.LodBias, 0u, 0u, sector.x, sector.y, sector.z,
+                            materialIndex, row.Flags, inputs.LodBias, 0.0f, 0u, 0u, sector.x, sector.y, sector.z,
                             inputs.Layers);
     if (!hasSlot)
     {
@@ -472,7 +472,7 @@ void FarDrawGroups::SubmitFarRows(const FarFormRenderFeature& farForms)
         m_SubmissionsStale = false;
     }
     if (m_Submissions.Size() != 0)
-        m_Services.SubmitWorldSubmissions(m_Submissions.Records(), m_Submissions.Revision());
+        m_Services.SubmitWorldSubmissions(m_Submissions);
 }
 
 } // namespace GameEngine::Engine::Renderer

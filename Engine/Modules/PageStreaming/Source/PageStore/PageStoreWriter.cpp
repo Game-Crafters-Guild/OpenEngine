@@ -223,12 +223,14 @@ std::string PageStoreWriter::Finish()
         Abandon();
         return "the page store could not be written to " + PathToUtf8(m_Target) + " (is the disk full?)";
     }
-    if (!FileSystem::PublishFile(m_Temp, m_Target))
+    std::string reason;
+    const bool isPublished = FileSystem::PublishFile(m_Temp, m_Target, &reason);
+    m_Temp.clear(); // PublishFile removed it, or keeps it because it has the only pages
+    if (!isPublished)
     {
         Abandon();
-        return "the page store could not be put in place at " + PathToUtf8(m_Target);
+        return "the page store could not be put in place at " + PathToUtf8(m_Target) + ": " + reason;
     }
-    m_Temp.clear();
     m_Existing.clear();
     {
         std::lock_guard lock(m_FileMutex);
@@ -250,12 +252,11 @@ void PageStoreWriter::Abandon()
     }
     if (!m_Temp.empty())
     {
-        const bool keptStoreLost = !m_Existing.empty() && !PutBackKeptStore();
-        if (keptStoreLost)
-            Logger::Log::Warning("Page stores: the store {} could not be put back after a failed patch, so it is "
-                                 "removed. The next bake builds it again.",
-                                 PathToUtf8(m_Existing));
-        if (m_Existing.empty() || keptStoreLost)
+        if (!m_Existing.empty())
+        {
+            PutBackKeptStore();
+        }
+        else
         {
             std::error_code ec;
             std::filesystem::path extendedTemp;
@@ -267,7 +268,7 @@ void PageStoreWriter::Abandon()
     m_KeptBytes = 0;
 }
 
-bool PageStoreWriter::PutBackKeptStore()
+void PageStoreWriter::PutBackKeptStore()
 {
     // Only appended bytes follow the old store: they are cut before the old store goes back.
     std::error_code ec;
@@ -276,7 +277,20 @@ bool PageStoreWriter::PutBackKeptStore()
     const std::uintmax_t bytes = std::filesystem::file_size(systemTemp, ec);
     if (!ec && bytes != m_KeptBytes)
         std::filesystem::resize_file(systemTemp, m_KeptBytes, ec);
-    return !ec && FileSystem::PublishFile(m_Temp, m_Existing);
+    std::string reason;
+    if (ec)
+    {
+        reason = FileSystem::SystemReason(ec);
+        std::filesystem::remove(systemTemp, ec);
+    }
+    // PublishFile decides what stays of the file that it gets: after a refusal it can be the only whole store.
+    else if (FileSystem::PublishFile(m_Temp, m_Existing, &reason))
+    {
+        return;
+    }
+    Logger::Log::Warning("Page stores: the store {} could not be put back after a failed patch: {}. The next bake "
+                         "builds it again.",
+                         PathToUtf8(m_Existing), reason);
 }
 
 bool PageStoreWriter::WriteAt(uint64 offset, const void* data, std::size_t bytes)

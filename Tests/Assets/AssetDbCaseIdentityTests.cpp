@@ -29,16 +29,20 @@
 #include "AssetDatabase/AssetDatabasePaths.h"
 #include "AssetDatabase/IAssetStore.h"
 #include "Assets/AssetRegistry.h"
+#include "EngineLogCapture.h"
+#include "FileSystem/FileSystem.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "StagedTestPaths.h"
 #include "TestTempDir.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace GameEngine;
@@ -131,6 +135,15 @@ std::vector<std::string> PathKeysWithMultipleRows(const IAssetStore& store)
             shadowed.push_back(key);
     }
     return shadowed;
+}
+
+// The paths of the rows in the table of one source, sorted.
+std::vector<std::string> RowPaths(const AssetRegistry& reg, std::string_view alias)
+{
+    std::vector<std::string> paths;
+    EXPECT_TRUE(reg.VisitSourceStoreRecords(alias, [&](const AssetRecord& row) { paths.push_back(row.path); }));
+    std::ranges::sort(paths);
+    return paths;
 }
 
 // How many path keys a raw journal spells more than one way. Read straight off
@@ -252,7 +265,173 @@ constexpr const char* kBigglesModelSurvivor = "78fd7c8b-97d3-4f9e-9a7d-b76084b32
 constexpr const char* kBigglesModelRetired = "fd86a9e5-94f4-41f5-9c2f-cf6cb42f8a7a";
 constexpr const char* kBigglesModelRel = "models/planes/aircodh2/scene.gltf";
 
+// The warnings that one derived session on `root` logs about retired identities. The probe line proves the capture live.
+std::vector<std::string> RetiredIdentityWarnings(const std::filesystem::path& root)
+{
+    constexpr std::string_view kProbe = "retired identity capture probe";
+    std::vector<std::string> lines;
+    {
+        TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+        Logger::Log::Warning("{}", kProbe);
+        RunDerivedSession(root, [](AssetRegistry&) {});
+        Logger::Log::Flush();
+    }
+    EXPECT_EQ(std::erase(lines, kProbe), 1u) << "the capture saw no engine log line";
+    std::erase_if(lines, [](const std::string& line) { return line.find("retired") == std::string::npos; });
+    return lines;
+}
+
+// One derived session that renames a file on disk and through the registry, as the file watcher does.
+void RenameInADerivedSession(const std::filesystem::path& from, const std::filesystem::path& to,
+                             const std::filesystem::path& root)
+{
+    RunDerivedSession(root, [&](AssetRegistry& registry) {
+        std::filesystem::rename(from, to);
+        ASSERT_TRUE(registry.TryRenameAssetPath(from, to));
+        ASSERT_TRUE(registry.SaveToFile({}));
+    });
+}
+
 } // namespace
+
+// ---------------------------------------------------------------------------
+// The documented identity rule
+// ---------------------------------------------------------------------------
+
+// The source of the test vector table in docs/assets/asset-identity.mdx: the same rows in the same order. Scenes store
+// these identities, so a red row is a broken contract and not a value to update.
+TEST(AssetDbCaseIdentity, DerivedIdentitiesMatchTheDocumentedVectors)
+{
+    struct IdentityVector
+    {
+        const char* Source;
+        const char* Path;
+        String SubassetKey; // Empty for the file itself.
+        const char* Identity;
+    };
+    const IdentityVector vectors[] = {
+        {"project", "textures/grass.png", "", "6742f2b8-4367-4995-9fc7-a7eee6ebf7bb"},
+        {"project", "Textures/Grass.PNG", "", "6742f2b8-4367-4995-9fc7-a7eee6ebf7bb"},
+        {"project", "Models/Props/Barrel.gltf", "", "f0ec3656-5fc2-480d-bf57-6afa6cf8eafd"},
+        {"project", "Models\\Props\\Barrel.gltf", "", "f0ec3656-5fc2-480d-bf57-6afa6cf8eafd"},
+        {"project", "Textures/Cafe\xCC\x81.png", "", "bba81692-2793-4a84-a86e-3bf8af0f6e2d"},
+        {"project", "Textures/Caf\xC3\xA9.png", "", "bba81692-2793-4a84-a86e-3bf8af0f6e2d"},
+        {"project", "Models/\xC3\x84sir/Stra\xC3\x9F" "e.gltf", "", "2cf9c8f9-1ac3-430e-ba48-1019d504aac3"},
+        {"project", "Models/Props/Barrel.gltf", ModelMaterialDeriveKey(0), "4eaaec2d-2103-4333-800b-e1e3c3f72326"},
+        {"project", "Models/Props/Barrel.gltf", EmbeddedClipDeriveKey(0), "5885c382-05e0-4a53-ad40-086e2fe8d593"},
+        {"my-pack", "Textures/Grass.PNG", "", "7dabbe42-9d5e-402d-b365-4d23f077e59a"},
+    };
+    for (const IdentityVector& vector : vectors)
+    {
+        GUID identity = AssetRegistry::DeriveGuidForSourcePath(vector.Source, vector.Path);
+        if (!vector.SubassetKey.empty())
+            identity = GUID::Derive(identity, vector.SubassetKey);
+        EXPECT_EQ(identity.ToString(), vector.Identity)
+            << vector.Source << " : " << vector.Path << " : " << vector.SubassetKey;
+    }
+
+    EXPECT_EQ(GUID::Derive(GUID::Null(), "asset-source-namespace:project").ToString(),
+              "9400c1f3-1ee2-41d0-8aaf-290456ed973d")
+        << "the namespace of the project source that the page states";
+}
+
+// A tool that writes rows with identities of its own is told once, with the count and the fix.
+TEST(AssetDbCaseIdentity, RowsWithForeignIdentitiesGiveOneWarningWithTheirCount)
+{
+    const TestUtils::ScopedTempDir tempDir(TestUtils::MakeUniqueTempDirectory("ge_identity_foreign"));
+    const std::filesystem::path root = tempDir.Path() / "Assets";
+    for (const char* name : {"A.txt", "B.txt", "C.txt", "D.txt"})
+        WriteFileText(root / "Sub" / name, name);
+    WriteFileText(AuthoritativeFileFor(root),
+                  JournalBuilder()
+                      .Asset(GUID("a1b2c3d4-0000-4000-8000-0000000000a1"), "Sub/A.txt", "Unknown")
+                      .Asset(GUID("a1b2c3d4-0000-4000-8000-0000000000b1"), "Sub/B.txt", "Unknown")
+                      .Asset(GUID("a1b2c3d4-0000-4000-8000-0000000000c1"), "Sub/C.txt", "Unknown")
+                      .Asset(AssetRegistry::DeriveGuidForSourcePath("project", "Sub/D.txt"), "Sub/D.txt", "Unknown")
+                      .Build());
+
+    const std::vector<std::string> warnings = RetiredIdentityWarnings(root);
+    ASSERT_EQ(warnings.size(), 1u);
+    EXPECT_NE(warnings[0].find("in 'project': 3. "), std::string::npos) << warnings[0];
+    EXPECT_NE(warnings[0].find("docs/assets/asset-identity.mdx"), std::string::npos) << warnings[0];
+}
+
+// A rename in the editor keeps the earlier identity in the row until a scan registers the file again. That is the
+// engine's own bookkeeping, so the pass that retires it blames no tool.
+TEST(AssetDbCaseIdentity, AnEditorRenameGivesNoWarning)
+{
+    const TestUtils::ScopedTempDir tempDir(TestUtils::MakeUniqueTempDirectory("ge_identity_rename"));
+    const std::filesystem::path root = tempDir.Path() / "Assets";
+    const std::filesystem::path renamed = root / "Sub" / "Renamed.txt";
+    WriteFileText(root / "Sub" / "A.txt", "content");
+    RenameInADerivedSession(root / "Sub" / "A.txt", renamed, root);
+    WriteFileText(renamed, "content that changed after the session");
+
+    EXPECT_TRUE(RetiredIdentityWarnings(root).empty());
+
+    RunDerivedSession(root, [&](AssetRegistry& registry) {
+        const GUID derived = AssetRegistry::DeriveGuidForSourcePath("project", "Sub/Renamed.txt");
+        EXPECT_EQ(registry.GetAssetGUID(renamed), derived) << "the pass did not retire the earlier identity";
+        EXPECT_EQ(registry.ResolveGuid(AssetRegistry::DeriveGuidForSourcePath("project", "Sub/A.txt")), derived);
+    });
+}
+
+// The warning counts the foreign identities alone when the same pass also retires the identity of a renamed file.
+TEST(AssetDbCaseIdentity, AForeignIdentityBesideAnEditorRenameIsCountedAlone)
+{
+    const TestUtils::ScopedTempDir tempDir(TestUtils::MakeUniqueTempDirectory("ge_identity_mixed"));
+    const std::filesystem::path root = tempDir.Path() / "Assets";
+    WriteFileText(root / "Sub" / "A.txt", "content");
+    RenameInADerivedSession(root / "Sub" / "A.txt", root / "Sub" / "Renamed.txt", root);
+    WriteFileText(root / "Sub" / "Renamed.txt", "content that changed after the session");
+
+    WriteFileText(root / "Sub" / "B.txt", "new file");
+    std::string journal;
+    ASSERT_TRUE(ReadFileText(AuthoritativeFileFor(root), journal));
+    WriteFileText(AuthoritativeFileFor(root),
+                  journal + "{\"guid\":\"a1b2c3d4-0000-4000-8000-0000000000b1\",\"path\":\"Sub/B.txt\","
+                            "\"type\":\"Unknown\"}\n");
+
+    const std::vector<std::string> warnings = RetiredIdentityWarnings(root);
+    ASSERT_EQ(warnings.size(), 1u);
+    EXPECT_NE(warnings[0].find("in 'project': 1. "), std::string::npos) << warnings[0];
+}
+
+// Only a redirect to the derived identity of the row's path marks a rename. A GUID that redirects elsewhere is foreign.
+TEST(AssetDbCaseIdentity, AnIdentityThatRedirectsElsewhereIsForeign)
+{
+    const TestUtils::ScopedTempDir tempDir(TestUtils::MakeUniqueTempDirectory("ge_identity_elsewhere"));
+    const std::filesystem::path root = tempDir.Path() / "Assets";
+    const GUID foreign("a1b2c3d4-0000-4000-8000-0000000000a1");
+    WriteFileText(root / "Sub" / "A.txt", "content");
+    RunDerivedSession(root, [&](AssetRegistry& registry) {
+        ASSERT_TRUE(registry.AddRedirect(foreign, GUID("a1b2c3d4-0000-4000-8000-0000000000ff")));
+        ASSERT_TRUE(registry.SaveToFile({}));
+    });
+
+    WriteFileText(root / "Sub" / "B.txt", "new file");
+    std::string journal;
+    ASSERT_TRUE(ReadFileText(AuthoritativeFileFor(root), journal));
+    WriteFileText(AuthoritativeFileFor(root),
+                  journal + "{\"guid\":\"" + foreign.ToString() + "\",\"path\":\"Sub/B.txt\",\"type\":\"Unknown\"}\n");
+
+    const std::vector<std::string> warnings = RetiredIdentityWarnings(root);
+    ASSERT_EQ(warnings.size(), 1u);
+    EXPECT_NE(warnings[0].find("in 'project': 1. "), std::string::npos) << warnings[0];
+}
+
+TEST(AssetDbCaseIdentity, RowsWithDerivedIdentitiesGiveNoWarning)
+{
+    const TestUtils::ScopedTempDir tempDir(TestUtils::MakeUniqueTempDirectory("ge_identity_derived"));
+    const std::filesystem::path root = tempDir.Path() / "Assets";
+    WriteFileText(root / "Sub" / "A.txt", "content");
+    WriteFileText(AuthoritativeFileFor(root),
+                  JournalBuilder()
+                      .Asset(AssetRegistry::DeriveGuidForSourcePath("project", "Sub/A.txt"), "Sub/A.txt", "Unknown")
+                      .Build());
+
+    EXPECT_TRUE(RetiredIdentityWarnings(root).empty());
+}
 
 // ---------------------------------------------------------------------------
 // Derived identity: the spelling in the journal must not fork the row
@@ -676,4 +855,246 @@ TEST(AssetDbCaseIdentity, FrozenBigglesJournalMigratesWithLanscapeBindingsIntact
     });
 
     fs::remove_all(root, ec);
+}
+
+// ---------------------------------------------------------------------------
+// A row has the letters of its file
+// ---------------------------------------------------------------------------
+
+// People on several platforms share the table. The registry's maps have no letter case on Windows and macOS, and Linux
+// finds a file only with its own letters.
+TEST(AssetDbCaseIdentity, ADeleteKeepsTheLettersOfTheRow)
+{
+    const TestUtils::ScopedTempDir temp(TestUtils::MakeUniqueTempDirectory("ge_case_identity_delete"));
+    const std::filesystem::path root = temp.Path() / "Assets";
+    WriteFileText(root / "Sub" / "House.txt", "house");
+    WriteFileText(root / "Sub" / "Barn.txt", "barn");
+    // Without a table at the start there is no cache of the references, so a delete keeps the row.
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        ASSERT_EQ(RowPaths(reg, "project"), (std::vector<std::string>{"Sub/Barn.txt", "Sub/House.txt"})) << "control";
+
+        std::filesystem::remove(root / "Sub" / "House.txt");
+        ASSERT_TRUE(reg.TryUnregisterAssetByPath(root / "Sub" / "House.txt"));
+        EXPECT_EQ(RowPaths(reg, "project"), (std::vector<std::string>{"Sub/Barn.txt", "Sub/House.txt"}));
+
+        // A caller with other letters does not change the row either.
+        std::filesystem::remove(root / "Sub" / "Barn.txt");
+        ASSERT_TRUE(reg.TryUnregisterAssetByPath(root / "SUB" / "BARN.TXT") || FileSystem::IsCaseSensitive());
+        EXPECT_EQ(RowPaths(reg, "project"), (std::vector<std::string>{"Sub/Barn.txt", "Sub/House.txt"}));
+        ASSERT_TRUE(reg.SaveToFile({}));
+    });
+    std::string table;
+    ASSERT_TRUE(ReadFileText(AuthoritativeFileFor(root), table));
+    EXPECT_NE(table.find("\"Sub/House.txt\""), std::string::npos) << table;
+    EXPECT_EQ(table.find("sub/house.txt"), std::string::npos) << table;
+}
+
+// From the second start on the references are known, so the row of an asset that nothing needs goes with its file.
+TEST(AssetDbCaseIdentity, ADeletedFileIsKnownByItsLettersAlsoWhenItsRowGoes)
+{
+    const TestUtils::ScopedTempDir temp(TestUtils::MakeUniqueTempDirectory("ge_case_identity_no_row"));
+    const std::filesystem::path root = temp.Path() / "Assets";
+    const std::filesystem::path file = root / "Sub" / "House.txt";
+    WriteFileText(file, "house");
+    for (const bool wasOpen : {false, true})
+    {
+        SCOPED_TRACE(wasOpen);
+        RunDerivedSession(root, [&](AssetRegistry& reg) {
+            const GUID house = reg.GetAssetGUID(file);
+            EXPECT_EQ(reg.FindLastKnownPath(house).filename(), "House.txt") << "the row names it";
+            std::filesystem::remove(file);
+            ASSERT_TRUE(reg.TryUnregisterAssetByPath(file));
+            EXPECT_EQ(RowPaths(reg, "project").empty(), wasOpen) << "control";
+            EXPECT_EQ(reg.FindLastKnownPath(house).filename(), "House.txt");
+            EXPECT_TRUE(reg.FindLastKnownPath(GUID::Generate()).empty());
+            WriteFileText(file, "house");
+            ASSERT_TRUE(reg.RegisterAsset(file));
+            ASSERT_TRUE(reg.SaveToFile({}));
+        });
+    }
+}
+
+// The delete of an asset that has no row yet makes one.
+TEST(AssetDbCaseIdentity, ADeleteWithoutARowWritesThePathAsGiven)
+{
+    const TestUtils::ScopedTempDir temp(TestUtils::MakeUniqueTempDirectory("ge_case_identity_no_row"));
+    const std::filesystem::path root = temp.Path() / "Assets";
+    WriteFileText(root / "Sub" / "House.txt", "house");
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        ASSERT_TRUE(reg.ProjectSourcePinned()->Store->RemoveAsset(reg.GetAssetGUID(root / "Sub" / "House.txt"), nullptr));
+        std::filesystem::remove(root / "Sub" / "House.txt");
+        ASSERT_TRUE(reg.TryUnregisterAssetByPath(root / "Sub" / "House.txt"));
+        EXPECT_EQ(RowPaths(reg, "project"), (std::vector<std::string>{"Sub/House.txt"}));
+    });
+}
+
+// A renamed asset keeps its GUID until a new file comes to its old path. The asset then gets a row of its own.
+TEST(AssetDbCaseIdentity, ANewFileAtTheOldPathOfARenamedOneKeepsTheLettersOfBothRows)
+{
+    const TestUtils::ScopedTempDir temp(TestUtils::MakeUniqueTempDirectory("ge_case_identity_old_path"));
+    const std::filesystem::path root = temp.Path() / "Assets";
+    WriteFileText(root / "Sub" / "House.txt", "house");
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        std::filesystem::rename(root / "Sub" / "House.txt", root / "Sub" / "OldHouse.txt");
+        ASSERT_TRUE(reg.TryRenameAssetPath(root / "Sub" / "House.txt", root / "Sub" / "OldHouse.txt"));
+        EXPECT_EQ(RowPaths(reg, "project"), (std::vector<std::string>{"Sub/OldHouse.txt"})) << "control";
+
+        WriteFileText(root / "Sub" / "House.txt", "new house");
+        ASSERT_TRUE(reg.RegisterAsset(root / "Sub" / "House.txt"));
+        EXPECT_EQ(RowPaths(reg, "project"), (std::vector<std::string>{"Sub/House.txt", "Sub/OldHouse.txt"}));
+    });
+}
+
+// A package in the project's folder has a table of its own, which people share too.
+TEST(AssetDbCaseIdentity, TheRowsOfAMountedPackageHaveTheLettersOfTheirFiles)
+{
+    for (const bool isDerived : {true, false})
+    {
+        SCOPED_TRACE(isDerived ? "derived identity" : "stored identity");
+        const TestUtils::ScopedTempDir temp(TestUtils::MakeUniqueTempDirectory("ge_case_identity_mount"));
+        const std::filesystem::path root = temp.Path() / "Assets";
+        const std::filesystem::path package = temp.Path() / "Packages" / "Town";
+        const std::filesystem::path files = package / "Assets";
+        std::filesystem::create_directories(root);
+        WriteFileText(files / "Sub" / "House.txt", "house");
+        RunDerivedSession(root, [&](AssetRegistry& reg) {
+            AssetSourceDesc mount{};
+            mount.Alias = "town";
+            mount.Root = files;
+            mount.DerivedIdentity = isDerived;
+            mount.AuthoritativeDbFile = package / "AssetDatabase.assetdb";
+            mount.CacheRoot = package / ".Cache" / "AssetDatabase";
+            mount.Priority = 25;
+            ASSERT_TRUE(reg.RegisterSource(mount));
+            reg.WaitForStartupScan("town");
+            const auto rows = [&reg] { return RowPaths(reg, "town"); };
+            using Paths = std::vector<std::string>;
+            EXPECT_EQ(rows(), (Paths{"Sub/House.txt"})) << "the scan";
+
+            // A setting is written by a path that can come out of the maps.
+            AssetMetadata house;
+            ASSERT_TRUE(reg.TryGetAssetMetadata(reg.GetAssetGUID(files / "Sub" / "House.txt"), house));
+            ASSERT_TRUE(reg.SetMetaValue(house.Path, "note", "red"));
+            EXPECT_EQ(rows(), (Paths{"Sub/House.txt"})) << "a setting";
+
+            WriteFileText(files / "Sub" / "Mill.txt", "mill");
+            ASSERT_TRUE(reg.RegisterAsset(files / "Sub" / "Mill.txt", "town"));
+            WriteFileText(files / "Sub" / "Well.txt", "well");
+            ASSERT_TRUE(reg.RegisterAsset(files / "Sub" / "Well.txt"));
+            EXPECT_EQ(rows(), (Paths{"Sub/House.txt", "Sub/Mill.txt", "Sub/Well.txt"})) << "a new file";
+
+            if (isDerived) // With stored identity a rename does not reach the row.
+            {
+                std::filesystem::rename(files / "Sub" / "Well.txt", files / "Sub" / "Barn.txt");
+                ASSERT_TRUE(reg.TryRenameAssetPath(files / "Sub" / "Well.txt", files / "Sub" / "Barn.txt"));
+                EXPECT_EQ(rows(), (Paths{"Sub/Barn.txt", "Sub/House.txt", "Sub/Mill.txt"})) << "a rename";
+            }
+
+            const Paths before = rows();
+            std::filesystem::remove(files / "Sub" / "House.txt");
+            ASSERT_TRUE(reg.TryUnregisterAssetByPath(files / "Sub" / "House.txt"));
+            EXPECT_EQ(rows(), before) << "a delete";
+        });
+    }
+}
+
+// Where file names have no letter case, version control does not show such a rename, and other disks keep the old
+// letters. So a rename in a closed project does not reach a row that has letters, and one in the open editor does.
+TEST(AssetDbCaseIdentity, ARenameOfOnlyTheLettersReachesTheRowThroughTheEditor)
+{
+    const TestUtils::ScopedTempDir temp(TestUtils::MakeUniqueTempDirectory("ge_case_identity_renamed"));
+    const std::filesystem::path root = temp.Path() / "Assets";
+    using Paths = std::vector<std::string>;
+    WriteFileText(root / "Sub" / "house.txt", "house");
+    // The first start has no snapshot, and the close of the second one writes it.
+    for (int start = 0; start < 2; ++start)
+        RunDerivedSession(root, [](AssetRegistry& reg) { EXPECT_EQ(reg.GetAssetCount(), 1u); });
+    // The time and the size of the file stay the same.
+    std::filesystem::rename(root / "Sub" / "house.txt", root / "Sub" / "House.txt");
+    RunDerivedSession(root, [&](AssetRegistry& reg) {
+        ASSERT_EQ(reg.CopySnapshotByPathForRoot(root).size(), 1u) << "without a snapshot this test proves nothing";
+        EXPECT_EQ(RowPaths(reg, "project"), (Paths{FileSystem::IsCaseSensitive() ? "Sub/House.txt" : "Sub/house.txt"}));
+        EXPECT_FALSE(reg.GetAssetGUID(root / "Sub" / "House.txt").IsNull());
+    });
+
+    std::filesystem::path folder = "Sub";
+    // The last name is the bare key.
+    for (const char* const newFolder : {"SUB", "sub"})
+    {
+        SCOPED_TRACE(newFolder);
+        const std::filesystem::path newFile =
+            std::filesystem::path(newFolder) / (newFolder[0] == 's' ? "house.txt" : "House.txt");
+        RunDerivedSession(root, [&](AssetRegistry& reg) {
+            std::filesystem::rename(root / folder, root / newFolder);
+            std::filesystem::rename(root / newFolder / "House.txt", root / newFile);
+            ASSERT_TRUE(reg.TryRenameAssetPath(root / folder / "House.txt", root / newFile));
+            EXPECT_EQ(RowPaths(reg, "project"), (Paths{newFile.generic_string()}));
+        });
+        RunDerivedSession(root, [&](AssetRegistry& reg) {
+            EXPECT_EQ(RowPaths(reg, "project"), (Paths{newFile.generic_string()})) << "at the next start";
+        });
+        folder = newFolder;
+    }
+}
+
+// Two people make one folder with other letters, or one of them renames it by hand. Where file names have no letter
+// case, each disk keeps its own letters, and git shows no difference. The table stays the same at every start.
+TEST(AssetDbCaseIdentity, TwoComputersWithOtherLettersOfAFolderLeaveTheTableAsItIs)
+{
+    if (FileSystem::IsCaseSensitive())
+        GTEST_SKIP() << "here two spellings are two folders, which git shows";
+    const TestUtils::ScopedTempDir temp(TestUtils::MakeUniqueTempDirectory("ge_case_identity_two_computers"));
+    const std::filesystem::path ann = temp.Path() / "Ann" / "Assets";
+    const std::filesystem::path ben = temp.Path() / "Ben" / "Assets";
+    for (const char* const name : {"Bell.txt", "Horn.txt", "drum.txt"})
+    {
+        WriteFileText(ann / "Sounds" / name, name);
+        WriteFileText(ben / "sounds" / name, name);
+    }
+    const auto table = [](const std::filesystem::path& root) {
+        std::string text;
+        EXPECT_TRUE(ReadFileText(AuthoritativeFileFor(root), text));
+        return text;
+    };
+    const auto openAndClose = [](const std::filesystem::path& root) {
+        RunDerivedSession(root, [&root](AssetRegistry& reg) {
+            EXPECT_EQ(reg.GetAssetCount(), 3u);
+            EXPECT_FALSE(reg.GetAssetGUID(root / "Sounds" / "Bell.txt").IsNull());
+        });
+    };
+    // Each project was open before, so each start of the test has a snapshot.
+    for (const std::filesystem::path& root : {ann, ben, ann, ben})
+        openAndClose(root);
+
+    std::string shared = table(ann);
+    for (int start = 0; start < 7; ++start)
+    {
+        SCOPED_TRACE(start);
+        const std::filesystem::path& root = start % 2 == 0 ? ann : ben;
+        if (start == 6)
+            std::filesystem::rename(root / "Sounds", root / "SOUNDS");
+        WriteFileText(AuthoritativeFileFor(root), shared); // a pull
+        openAndClose(root);
+        EXPECT_EQ(table(root), shared);
+        shared = table(root);
+    }
+}
+
+// A table that an older engine wrote on Windows can have rows without the letters of their files.
+TEST(AssetDbCaseIdentity, AStartGivesARowTheLettersOfItsFileBack)
+{
+    const TestUtils::ScopedTempDir temp(TestUtils::MakeUniqueTempDirectory("ge_case_identity_heal"));
+    const std::filesystem::path root = temp.Path() / "Assets";
+    WriteFileText(root / "Sub" / "House.txt", "house");
+    const GUID house = AssetRegistry::DeriveGuidForSourcePath("project", "Sub/House.txt");
+    // The second start has the snapshot of the first one, and reads only the files that changed since.
+    for (const bool isWarm : {false, true})
+    {
+        SCOPED_TRACE(isWarm ? "with a snapshot" : "without a snapshot");
+        WriteFileText(AuthoritativeFileFor(root), JournalBuilder().Asset(house, "sub/house.txt", "Unknown").Build());
+        RunDerivedSession(root, [&](AssetRegistry& reg) {
+            EXPECT_EQ(RowPaths(reg, "project"), (std::vector<std::string>{"Sub/House.txt"}));
+            EXPECT_TRUE(reg.SaveToFile({}));
+        });
+    }
 }

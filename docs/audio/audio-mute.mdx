@@ -44,9 +44,15 @@ if (GameEngine::Audio::AudioSystem* audio = GameEngine::EngineCore::GetInstance(
 ::::
 ::::tab[C#]
 
-:::caution[C# binding pending]
-No managed call yet; tracked as [OpenEngine issue #25](https://github.com/Game-Crafters-Guild/OpenEngine/issues/25). The native calls are `AudioSystem::SetMasterMuted` and `AudioSystem::IsMasterMuted`.
-:::
+```csharp title="Mute and unmute the speakers"
+using GameEngine.Scripting;
+
+Audio.SetMasterMuted(true);  // silence the speakers for scripts
+bool muted = Audio.IsMasterMuted();
+Audio.SetMasterMuted(false); // restore them (unless editor Audio Enabled is off)
+```
+
+`Audio.SetMasterMuted` and `Audio.IsMasterMuted` control a script mute state separate from the editor's **Audio Enabled** preference (`audio.enabled`). Calling `Audio.SetMasterMuted` does not change the saved preference or the Play button menu, cannot unmute the speakers while the editor has audio disabled, and resets automatically when leaving play mode.
 
 ::::
 :::::
@@ -55,8 +61,8 @@ No managed call yet; tracked as [OpenEngine issue #25](https://github.com/Game-C
 |---|---|
 | Voices | Keep playing and advancing. A one-shot finishes at its normal time and is released; a looping sound keeps looping. Unmuting resumes at the current position, not from the start. |
 | Bus volumes | Unchanged. `GetBusVolume` returns the same values, and `SetBusVolume` still works; the new volume is heard when the mute is lifted. |
-| Speakers | Receive exact silence. The Master bus meter (`GetBusMeterLevel(0)`) reads zero; the other bus meters are unchanged. |
+| Speakers | Receive exact silence while either the engine/editor mute or the script mute is active. The Master bus meter (`GetBusMeterLevel(0)` in C++, `Audio.GetBusMeterLevel(AudioBus.Master)` in C#) reads zero; the other bus meters are unchanged. |
 | Output capture | The `SetOutputCaptureCallback` callback still receives the full mix at its normal level. |
-| Initialization | `SetMasterMuted` can be called before `Initialize`; the speakers start muted. The state survives `Shutdown` and a later `Initialize`. |
+| Initialization | `SetMasterMuted` can be called before `Initialize`; the speakers start muted. The state survives `Shutdown` and a later `Initialize`. The C# script mute resets when leaving play mode in the editor. |
 
 Call it from the thread that owns the audio system, like the rest of its API.

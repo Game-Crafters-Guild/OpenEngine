@@ -907,8 +907,7 @@ TEST(ContextMenuManipulatorTests, AddAndRemoveRoundTrip)
     EXPECT_TRUE(fx.Factory.Created.back()->FindLeaf("Second"));
 }
 
-// The removal path's half of review's pressed-stuck nit, which was untestable while there was
-// no way to remove a manipulator. An armed gesture holds the pressed class on an element that
+// An armed gesture holds the pressed class on an element that
 // OUTLIVES the manipulator, so removing mid-press has to disarm or the control stays looking
 // held down forever with nothing left alive to clear it.
 TEST(ContextMenuManipulatorTests, RemovingWhileArmedDisarmsInsteadOfLeavingItPressed)

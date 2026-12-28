@@ -89,7 +89,7 @@ protected:
     }
 
     // One frame as the editor runs it: the navigation update, then the terrain's height pages
-    // with one camera at `camera` (the reader windows the update asked for land at this Update).
+    // with one camera at `camera` (the pages the update asked for land at this Update).
     void Frame(NavigationSurfaceSystem& system, const TE::PagedTerrainRequest& request,
                const Mathematics::WorldPosition& camera)
     {

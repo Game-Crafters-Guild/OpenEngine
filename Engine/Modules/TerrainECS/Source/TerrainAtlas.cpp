@@ -406,6 +406,41 @@ void BuildCoarseHeightField(uint32 coarseDim, uint32 tilesX, uint32 tilesZ, floa
     }
 }
 
+namespace
+{
+// True when a coarse texel on one axis of `coarseDim` texels over `tiles` tiles of `tileRes` samples reads a sample of
+// tile `tile` in [minSample, maxSample]. The texel's tile and sample follow BuildCoarseHeightField exactly.
+bool CoarseAxisReadsSamples(uint32 coarseDim, uint32 tiles, uint32 tileRes, int32 tile, int32 minSample,
+                            int32 maxSample)
+{
+    const float32 invCoarse = coarseDim > 1u ? 1.0f / static_cast<float32>(coarseDim - 1u) : 0.0f;
+    const int32 last = static_cast<int32>(tileRes) - 1;
+    for (uint32 texel = 0; texel < coarseDim; ++texel)
+    {
+        const float32 position = static_cast<float32>(texel) * invCoarse * static_cast<float32>(tiles);
+        const int32 texelTile = std::clamp(static_cast<int32>(position), 0, static_cast<int32>(tiles) - 1);
+        if (texelTile != tile)
+            continue;
+        const float32 local = Math::Clamp01(position - static_cast<float32>(texelTile)) * static_cast<float32>(last);
+        // The texel reads `first` and the sample after it. One more sample on each side holds a texel whose
+        // position rounds the other way in the builder's float arithmetic.
+        const int32 first = std::clamp(static_cast<int32>(std::floor(local)), 0, last);
+        if (first + 2 >= minSample && first - 1 <= maxSample)
+            return true;
+    }
+    return false;
+}
+} // namespace
+
+bool CoarseFieldReadsTileRect(uint32 coarseDim, uint32 tilesX, uint32 tilesZ, uint32 tileRes, TileCoord tile,
+                              int32 minX, int32 minZ, int32 maxX, int32 maxZ)
+{
+    if (coarseDim == 0 || tilesX == 0 || tilesZ == 0 || tileRes < 2)
+        return false;
+    return CoarseAxisReadsSamples(coarseDim, tilesX, tileRes, tile.X, minX, maxX)
+        && CoarseAxisReadsSamples(coarseDim, tilesZ, tileRes, tile.Z, minZ, maxZ);
+}
+
 void ReadSlotInteriorEdgeN(const float32* atlas, const AtlasGeometry& geo, uint32 slot,
                            AtlasEdgeSide side, uint32 components, std::vector<float32>& outEdge)
 {

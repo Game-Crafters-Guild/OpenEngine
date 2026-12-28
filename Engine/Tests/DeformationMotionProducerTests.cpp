@@ -142,6 +142,11 @@ TEST(DeformationMotionProducer, ThePreviousViewProjectionMovesIntoTheCurrentSect
     EXPECT_EQ(std::memcmp(params.PrevViewProj, expected.PreviousViewProj.Data(), sizeof(params.PrevViewProj)), 0);
     EXPECT_NE(std::memcmp(params.PrevViewProj, previous.Camera.viewProjRel.Data(), sizeof(params.PrevViewProj)), 0)
         << "the matrix moved by the sector step";
+    // The previous eye in the current sector's frame: 4 mm behind this frame's eye along x.
+    const Mathematics::Vector3 currentEye = CameraEyeRelativeToOrigin(current.Camera);
+    EXPECT_NEAR(params.PrevEyeRel[0], currentEye.x - 0.004f, 1e-3f);
+    EXPECT_NEAR(params.PrevEyeRel[1], currentEye.y, 1e-3f);
+    EXPECT_NEAR(params.PrevEyeRel[2], currentEye.z, 1e-3f);
 }
 
 // The discontinuity policy: no differenceable pair means no draw, so the
@@ -301,6 +306,14 @@ TEST(DeformationMotionProducer, ARefusedViewNamesItsCause)
     EXPECT_EQ(ClassifyDeformationMotionView(nothingDeforms),
               DeformationMotionRefusal::NoDeformingMaterial)
         << "a view with nothing to produce is not refused for its shape";
+
+    DeformationMotionViewState grassOnly = ready;
+    grassOnly.HasDeformingBatchKeys = false;
+    grassOnly.HasContributorMotionHeads = true;
+    grassOnly.HasRenderedHistory = false;
+    EXPECT_EQ(ClassifyDeformationMotionView(grassOnly), DeformationMotionRefusal::None)
+        << "a view whose only deforming draws are a forward producer's motion heads is produced for, and those "
+           "heads read no per-instance history";
 
     for (const DeformationMotionRefusal refusal :
          {DeformationMotionRefusal::CompatibilityProfile, DeformationMotionRefusal::Letterboxed,

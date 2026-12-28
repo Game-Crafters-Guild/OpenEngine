@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Editor/Settings/SettingsStore.h"
+#include "Events/Event.h"
 #include <cstdint>
 
 namespace GameEngine {
@@ -70,6 +71,8 @@ private:
     {
         Load(); // Load on first access
     }
+
+    EventSubscription m_PreferencesRepaired = Editor::SubscribePreferencesRepaired([this] { Load(); });
 };
 
 } // namespace GameEngine

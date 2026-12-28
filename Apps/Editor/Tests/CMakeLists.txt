@@ -44,6 +44,24 @@ ge_stage_runtime_dependencies(EditorChannelJobAfterLoadTests)
 
 add_test(NAME EditorChannelJobAfterLoadTests COMMAND EditorChannelJobAfterLoadTests)
 
+# The Unity import window and its phases on its job channel, compiled from the package tree.
+add_executable(UnityImportJobsTests
+    ${CMAKE_SOURCE_DIR}/Packages/unity-import/Tests/UnityImportJobsTests.cpp
+    ${CMAKE_SOURCE_DIR}/Packages/unity-import/Tests/UnityImportModalTests.cpp
+    ${CMAKE_SOURCE_DIR}/Packages/unity-import/Editor/UnityImportJobs.cpp
+    ${CMAKE_SOURCE_DIR}/Packages/unity-import/Editor/UnityImportModal.cpp
+)
+target_include_directories(UnityImportJobsTests PRIVATE
+    ${CMAKE_SOURCE_DIR}/Packages/unity-import/Editor
+    ${CMAKE_CURRENT_SOURCE_DIR}/../Include
+)
+target_link_libraries(UnityImportJobsTests PRIVATE Engine EditorSDK GTest::gtest GTest::gtest_main)
+target_compile_features(UnityImportJobsTests PRIVATE cxx_std_20)
+ge_set_output_tests(UnityImportJobsTests)
+ge_stage_runtime_dependencies(UnityImportJobsTests)
+
+add_test(NAME UnityImportJobsTests COMMAND UnityImportJobsTests)
+
 add_executable(EditorCaptureOutputDirectoryTests
     CaptureOutputDirectoryTests.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../Source/Editor/CaptureOutputDirectory.cpp
@@ -207,6 +225,7 @@ add_executable(EditorThumbnailRoutingTests
     ThumbnailServiceRoutingTests.cpp
     ThumbnailResultCacheTests.cpp
     ModelThumbnailDrawnMaterialsTests.cpp
+    ThumbnailUiBindingTests.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../Source/Thumbnails/ThumbnailService.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../Source/Inspectors/CubeLut/CubeLutStripBands.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../Source/Inspectors/CubeLut/CubeLutStripRequest.cpp
@@ -233,12 +252,15 @@ target_include_directories(EditorThumbnailRoutingTests
         ${CMAKE_CURRENT_SOURCE_DIR}/../Include
         ${CMAKE_CURRENT_SOURCE_DIR}/../Source
         ${CMAKE_SOURCE_DIR}/Engine/Tests
+        # UIRgTestHarness.h: a headless device for a real UIManager.
+        ${CMAKE_SOURCE_DIR}/Engine/Modules/UI/Tests
 )
 
 target_link_libraries(EditorThumbnailRoutingTests
     PRIVATE
         Engine
         EditorSDK
+        SharedHeadlessDeviceTestSupport
         GTest::gtest
         GTest::gtest_main
 )
@@ -284,8 +306,8 @@ target_include_directories(EditorThumbnailPersistenceTests PRIVATE
     ../Include ${CMAKE_CURRENT_BINARY_DIR}/generated
     ${CMAKE_SOURCE_DIR}/Engine/Modules/AssetCore/Include)
 # Image: the extracted block's resample and encode, and the readback's decode.
-# Mathematics: the extracted block's Clamp01.
-target_link_libraries(EditorThumbnailPersistenceTests PRIVATE Image Logger Mathematics GTest::gtest_main)
+# Mathematics: the extracted block's Clamp01. Types: the extracted block's UTF-8 path text.
+target_link_libraries(EditorThumbnailPersistenceTests PRIVATE Image Logger Mathematics Types GTest::gtest_main)
 target_compile_features(EditorThumbnailPersistenceTests PRIVATE cxx_std_20)
 if(MSVC)
     target_compile_definitions(EditorThumbnailPersistenceTests PRIVATE _CRT_SECURE_NO_WARNINGS)
@@ -297,7 +319,8 @@ add_test(NAME EditorThumbnailPersistenceTests COMMAND EditorThumbnailPersistence
 add_executable(VCSPathKeyTests VCSPathKeyTests.cpp)
 target_include_directories(VCSPathKeyTests PRIVATE
     ${CMAKE_SOURCE_DIR}/Engine/Modules/VCSIntegration/Include)
-target_link_libraries(VCSPathKeyTests PRIVATE GTest::gtest_main)
+# Logger: VCSPathKey.h logs the warning of a refused action.
+target_link_libraries(VCSPathKeyTests PRIVATE Logger Types GTest::gtest_main)
 target_compile_features(VCSPathKeyTests PRIVATE cxx_std_20)
 ge_set_output_tests(VCSPathKeyTests)
 add_test(NAME VCSPathKeyTests COMMAND VCSPathKeyTests)
@@ -400,8 +423,9 @@ add_executable(AiAssistantPanelTests
     ${CMAKE_SOURCE_DIR}/Packages/ai-assistant/Editor/AssistantTools.cpp
     ${CMAKE_SOURCE_DIR}/Packages/ai-assistant/Editor/AgentConversationController.cpp
     ${CMAKE_SOURCE_DIR}/Packages/ai-assistant/Editor/AgentSessionSearchProvider.cpp
-    ${CMAKE_SOURCE_DIR}/Packages/ai-assistant/Editor/AgentConnectionDropdown.cpp
-    ${CMAKE_SOURCE_DIR}/Packages/ai-assistant/Editor/AgentModelPopover.cpp
+    ${CMAKE_SOURCE_DIR}/Packages/ai-assistant/Editor/ProviderButton/ProviderButtonState.cpp
+    ${CMAKE_SOURCE_DIR}/Packages/ai-assistant/Editor/ProviderButton/ProviderButton.cpp
+    ${CMAKE_SOURCE_DIR}/Packages/ai-assistant/Editor/ProviderButton/ProviderMenu.cpp
     ${CMAKE_SOURCE_DIR}/Packages/ai-assistant/Editor/ModeControlFit.cpp
     ${CMAKE_SOURCE_DIR}/Packages/ai-assistant/Editor/AgentConversationRowModel.cpp
     ${CMAKE_SOURCE_DIR}/Packages/ai-assistant/Editor/AgentConversationRow.cpp
@@ -467,6 +491,10 @@ ge_stage_test_asset(AiAssistantPanelTests
 ge_stage_test_asset(AiAssistantPanelTests
     "${CMAKE_SOURCE_DIR}/Apps/Editor/Assets/UI/controls/SetupStepList/SetupStepRow.uxml"
     "Assets/UI/controls/SetupStepList/SetupStepRow.uxml")
+# The provider button's and its menu's state dots.
+ge_stage_test_asset(AiAssistantPanelTests
+    "${CMAKE_SOURCE_DIR}/Apps/Editor/Assets/UI/controls/StatusDot/StatusDot.css"
+    "Assets/UI/controls/StatusDot/StatusDot.css")
 add_dependencies(AiAssistantPanelTests FakeAgentCli)
 add_custom_command(TARGET AiAssistantPanelTests POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:AiAssistantPanelTests>/AiAssistantPanelFixtures
@@ -478,6 +506,7 @@ add_custom_command(TARGET AiAssistantPanelTests POST_BUILD
         $<TARGET_FILE_DIR:AiAssistantPanelTests>/AiAssistantPanelFixtures/ai-assistant/Editor/UI/controls
         $<TARGET_FILE_DIR:AiAssistantPanelTests>/AiAssistantPanelFixtures/ai-assistant/Editor/UI/controls/AiAssistantSetup
         $<TARGET_FILE_DIR:AiAssistantPanelTests>/AiAssistantPanelFixtures/ai-assistant/Editor/UI/controls/PromptFiles
+        $<TARGET_FILE_DIR:AiAssistantPanelTests>/AiAssistantPanelFixtures/ai-assistant/Editor/UI/controls/ProviderButton
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         ${CMAKE_SOURCE_DIR}/Packages/ai-assistant/Assets/.assetmanifest
         $<TARGET_FILE_DIR:AiAssistantPanelTests>/AiAssistantPanelFixtures/ai-assistant/.assetmanifest
@@ -498,8 +527,10 @@ add_custom_command(TARGET AiAssistantPanelTests POST_BUILD
         ${CMAKE_SOURCE_DIR}/Packages/ai-assistant/Assets/Editor/UI/controls/AgentConversationRow.uxml
         $<TARGET_FILE_DIR:AiAssistantPanelTests>/AiAssistantPanelFixtures/ai-assistant/Editor/UI/controls/AgentConversationRow.uxml
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        ${CMAKE_SOURCE_DIR}/Packages/ai-assistant/Assets/Editor/UI/controls/AgentModelPopover.uxml
-        $<TARGET_FILE_DIR:AiAssistantPanelTests>/AiAssistantPanelFixtures/ai-assistant/Editor/UI/controls/AgentModelPopover.uxml
+        ${CMAKE_SOURCE_DIR}/Packages/ai-assistant/Assets/Editor/UI/controls/ProviderButton/ProviderButton.css
+        ${CMAKE_SOURCE_DIR}/Packages/ai-assistant/Assets/Editor/UI/controls/ProviderButton/ProviderMenu.uxml
+        ${CMAKE_SOURCE_DIR}/Packages/ai-assistant/Assets/Editor/UI/controls/ProviderButton/ProviderMenuRow.uxml
+        $<TARGET_FILE_DIR:AiAssistantPanelTests>/AiAssistantPanelFixtures/ai-assistant/Editor/UI/controls/ProviderButton
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         ${CMAKE_SOURCE_DIR}/Packages/ai-assistant/Assets/Editor/UI/controls/PromptFiles/PromptFileItem.uxml
         ${CMAKE_SOURCE_DIR}/Packages/ai-assistant/Assets/Editor/UI/controls/PromptFiles/PromptFileItem.css

@@ -389,7 +389,7 @@ TEST_F(ProjectMaterialPrewarmServiceTest, DeletedModelTakesItsRecordWithIt)
     ProjectMaterialPrewarmService service;
     Update(service, m_ProjectA);
     m_ProjectA.Assets->GetEventDispatcher().DispatchEvent(
-        AssetEvent(AssetEventType::AssetDestroyed, modelGuid, AssetType::Model, modelPath.string()));
+        AssetEvent(AssetEventType::AssetDestroyed, modelGuid, AssetType::Model, modelPath));
     EXPECT_FALSE(fs::exists(*record));
 }
 

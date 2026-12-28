@@ -169,7 +169,7 @@ TEST_F(LoggerAsyncTest, BurstTrailingLinesFlushWithoutExplicitFlush)
     fs::remove(path, ec);
 
     FileSink::Config cfg;
-    cfg.filename = path.string().c_str();
+    cfg.path = path;
     cfg.append = false;
     ASSERT_FALSE(cfg.autoFlush) << "test assumes the buffered default";
     Log::AddSink(std::make_unique<FileSink>(cfg));
@@ -217,7 +217,7 @@ TEST_F(LoggerAsyncTest, ExplicitFlushReachesTheFileImmediately)
     fs::remove(path, ec);
 
     FileSink::Config cfg;
-    cfg.filename = path.string().c_str();
+    cfg.path = path;
     cfg.append = false;
     ASSERT_FALSE(cfg.autoFlush) << "test assumes the buffered default";
     Log::AddSink(std::make_unique<FileSink>(cfg));

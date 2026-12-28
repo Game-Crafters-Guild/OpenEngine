@@ -3,17 +3,22 @@
 
 #include "UndoRedo/EntityComponentsEdit.h"
 
+#include "AssetCore/GUID.h"
 #include "Components/Audio/AudioEmitter.h"
 #include "Components/Name.h"
+#include "Components/Navigation/NavigationSurface.h"
 #include "Components/Rendering/AmbientLight.h"
 #include "Components/Transform.h"
 #include "ECS/Component/ComponentFieldRegistry.h"
 #include "ECS/Component/ComponentRegistry.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h"
+#include "ECS/UnresolvedComponentStore.h"
 #include "ECS/World.h"
 #include "EditorChangeNotifications.h"
+#include "SharedEditorEngineTest.h"
 #include "UndoRedo/UndoRedoService.h"
+#include "UndoStepAt.h"
 
 #include <gtest/gtest.h>
 
@@ -21,6 +26,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace GameEngine;
@@ -34,6 +40,11 @@ Components::Name MakeName(const char* text)
     std::strncpy(name.value, text, sizeof(name.value) - 1);
     return name;
 }
+
+// A restore of kept lines reads the assets of the engine.
+class KeptComponentsEditTest : public EditorTesting::SharedEditorEngineTest
+{
+};
 
 } // namespace
 
@@ -56,7 +67,7 @@ TEST(EntityComponentsEditTest, AChangedAndAnAddedComponentAreOneStep)
     });
     ASSERT_TRUE(applied);
     ASSERT_EQ(undo.GetUndoCount(), 1u);
-    EXPECT_STREQ(undo.GetUndoNameAt(undo.GetUndoCount() - 1), "Set Name");
+    EXPECT_STREQ(NewestUndoStep(undo).GetName(), "Set Name");
 
     undo.Undo();
     EXPECT_EQ(world.GetComponent<Components::Transform>(entity)->GetPosition().X, 1.0);
@@ -88,6 +99,71 @@ TEST(EntityComponentsEditTest, ARefusedEditRestoresItsStartingState)
     EXPECT_EQ(world.GetComponent<Components::Name>(entity)->View(), "Tower");
 }
 
+// A refused write gives back the lines of a component whose module is not loaded, and a write that changes only such
+// lines is a step.
+TEST_F(KeptComponentsEditTest, TheLinesOfAComponentThatIsNotLoadedArePartOfTheStep)
+{
+    constexpr const char* kComponent = "EditProbeNotLoaded";
+    ECS::World world;
+    Editor::UndoRedoService undo;
+    const ECS::EntityHandle entity = world.CreateEntity();
+    ECS::UnresolvedComponentStore& store = world.GetUnresolvedComponents();
+    store.Add(entity, {kComponent, {{"Value", "5"}}, {}});
+    const auto discard = [&](bool isAccepted)
+    {
+        return Editor::CommitEntityComponentsEdit(world, entity, &undo, nullptr, "Revert", [&]()
+                                                  { return store.DiscardComponent(entity, kComponent) && isAccepted; });
+    };
+
+    EXPECT_FALSE(discard(false));
+    EXPECT_TRUE(store.Map().contains(entity));
+    EXPECT_EQ(undo.GetUndoCount(), 0u);
+
+    EXPECT_TRUE(discard(true));
+    EXPECT_FALSE(store.Map().contains(entity));
+    ASSERT_EQ(undo.GetUndoCount(), 1u);
+    undo.Undo();
+    ASSERT_TRUE(store.Map().contains(entity));
+    EXPECT_EQ(store.Map().at(entity).front().Props,
+              (std::vector<std::pair<std::string, std::string>>{{"Value", "5"}}));
+}
+
+// An entity keeps two components of one name when an entity id in them names two entities. An undo and a redo of a step
+// that changes the second one leave the first one as it is.
+TEST_F(KeptComponentsEditTest, AStepOnTheSecondOfTwoKeptComponentsOfOneNameLeavesTheFirst)
+{
+    constexpr const char* kComponent = "EditProbeKeptTwice";
+    ECS::World world;
+    Editor::UndoRedoService undo;
+    const ECS::EntityHandle entity = world.CreateEntity();
+    ECS::UnresolvedComponentStore& store = world.GetUnresolvedComponents();
+    store.Add(entity, {kComponent, {{"Target", "door"}, {"Fuel", "4"}}, {{"door", world.CreateEntity()}}});
+    store.Add(entity, {kComponent, {{"Target", "door"}, {"Value", "5"}}, {{"door", world.CreateEntity()}}});
+    const std::vector<ECS::PreservedComponent> before = store.Map().at(entity);
+    ASSERT_EQ(before.size(), 2u);
+
+    const auto isUndone = [&](const auto& change)
+    {
+        const auto edit = [&]()
+        {
+            change(store.Map().at(entity));
+            return true;
+        };
+        EXPECT_TRUE(Editor::CommitEntityComponentsEdit(world, entity, &undo, nullptr, "Revert", edit));
+        const std::vector<ECS::PreservedComponent> after = store.Map().at(entity);
+        EXPECT_NE(after, before);
+        undo.Undo();
+        EXPECT_EQ(store.Map().at(entity), before);
+        undo.Redo();
+        EXPECT_EQ(store.Map().at(entity), after);
+        undo.Undo();
+        return store.Map().at(entity) == before;
+    };
+    EXPECT_TRUE(isUndone([](auto& kept) { kept.pop_back(); }));
+    EXPECT_TRUE(isUndone([](auto& kept) { kept.back().Props.back().second = "6"; }));
+    EXPECT_TRUE(isUndone([](auto& kept) { kept.back().Props.pop_back(); }));
+}
+
 // A step whose entity is destroyed outside the history is passed over: undo moves past it with no
 // error, and the next undo still reaches the step before it.
 TEST(EntityComponentsEditTest, AStepWhoseEntityIsGoneIsPassedOver)
@@ -114,6 +190,31 @@ TEST(EntityComponentsEditTest, AStepWhoseEntityIsGoneIsPassedOver)
     undo.Undo();
     EXPECT_EQ(undo.GetUndoCount(), 0u);
     EXPECT_EQ(world.GetComponent<Components::Name>(kept)->View(), "Kept");
+}
+
+// A save writes the reference to the baked data into the surface with no undo step. An undo and a redo of an edit from
+// before the save change the edited value only.
+TEST(EntityComponentsEditTest, AnUndoKeepsTheBakedDataThatASaveGaveTheSurface)
+{
+    ECS::World world;
+    Editor::UndoRedoService undo;
+    const ECS::EntityHandle entity = world.CreateEntity();
+    world.AddComponentImmediate(entity, Components::NavigationSurface{});
+    const auto surface = [&world, entity] { return *world.GetComponent<Components::NavigationSurface>(entity); };
+    const float32 radius = surface().AgentRadius;
+    ASSERT_TRUE(Editor::CommitEntityComponentsEdit(world, entity, &undo, nullptr, "Agent Radius", [&]() {
+        world.GetComponentForWrite<Components::NavigationSurface>(entity)->AgentRadius = radius + 1.0f;
+        return true;
+    }));
+    const GUID bakedData = GUID::Generate();
+    world.GetComponentForWrite<Components::NavigationSurface>(entity)->BakedData.Set(bakedData);
+
+    undo.Undo();
+    EXPECT_EQ(surface().AgentRadius, radius);
+    EXPECT_EQ(surface().BakedData.ToGuid(), bakedData);
+    undo.Redo();
+    EXPECT_EQ(surface().AgentRadius, radius + 1.0f);
+    EXPECT_EQ(surface().BakedData.ToGuid(), bakedData);
 }
 
 // The enable state a write switches (the component's ComponentDisabled tag) is part of the step:

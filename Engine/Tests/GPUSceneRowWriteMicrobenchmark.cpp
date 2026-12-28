@@ -95,7 +95,7 @@ class GPUSceneRowWriteMicrobenchmark : public ::testing::Test
     }
 
     // One pose: each frame writes kMovingRows inside rows to new inside places, plus the +x face row when
-    // `moveFaceRow` is set, then reads the world box twice. Only the writes and the reads are timed; the upload of
+    // `moveFaceRow` is set, then reads the world box. Only the writes and the read are timed; the upload of
     // the written rows runs after them, untimed, so the upload ring stays in its steady state.
     nlohmann::json RunPose(bool moveFaceRow)
     {
@@ -120,12 +120,11 @@ class GPUSceneRowWriteMicrobenchmark : public ::testing::Test
             const Clock::time_point writeBegin = Clock::now();
             scene->UpdateInstances(writes, RunRangesOnThisThread);
             const Clock::time_point readBegin = Clock::now();
-            Vector3 cullMin, cullMax, fitMin, fitMax;
-            const bool cullRead = scene->GetInstancesWorldBounds(cullMin, cullMax);
+            Vector3 fitMin, fitMax;
             const bool fitRead = scene->GetInstancesWorldBounds(fitMin, fitMax);
             const Clock::time_point readEnd = Clock::now();
 
-            EXPECT_TRUE(cullRead && fitRead);
+            EXPECT_TRUE(fitRead);
             EXPECT_EQ(fitMax.x, moveFaceRow ? faceRowX + 1.0f : kFace + 1.0f) << "frame " << frame;
             EXPECT_EQ(fitMin.x, -kFace - 1.0f) << "frame " << frame;
             scene->AdvanceFrameSlot();

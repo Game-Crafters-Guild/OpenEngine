@@ -3,6 +3,7 @@
 // a World(nullptr) + in-memory models + a temp output path, then read back
 // through HlodCache to confirm the round trip.
 
+#include "Assets/AssetManager.h"
 #include "Assets/HlodBakeDriver.h"
 #include "Assets/HlodCache.h"
 #include "Assets/ModelAsset.h"
@@ -12,6 +13,7 @@
 #include "Components/Rendering/MeshRenderer.h"
 #include "Components/SceneEntityTag.h"
 #include "Components/Transform.h"
+#include "Types/PathUtils.h"
 
 #include "ECS/Components.h"
 #include "ECS/ECSTemplates.h"
@@ -20,7 +22,6 @@
 
 #include <gtest/gtest.h>
 
-#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -73,10 +74,7 @@ WorldTransform WorldAt(float x, float y, float z) {
 }
 
 SceneEntityTag Tag(const std::string& s) {
-    SceneEntityTag t{};
-    std::memset(t.value, 0, sizeof(t.value));
-    std::strncpy(t.value, s.c_str(), sizeof(t.value) - 1);
-    return t;
+    return MakeSceneEntityTag(s);
 }
 
 LocalBounds BoxBounds(float extent) {
@@ -165,6 +163,22 @@ TEST(HlodBakeDriver, BakesAndWritesGehlodRoundTrip) {
 
     std::error_code ec;
     std::filesystem::remove(out, ec);
+}
+
+// A scene whose name holds a Greek and a Hebrew letter has a bake file of the same name.
+TEST(HlodBakeDriver, ASceneNamedWithLettersOutsideTheCodePageHasABakeFileOfTheSameName) {
+    const std::filesystem::path assets = TempPath("hlod_two_scripts_assets");
+    std::filesystem::create_directories(assets);
+    AssetManager assetManager;
+    ASSERT_TRUE(assetManager.Initialize(assets));
+
+    std::filesystem::path file;
+    ASSERT_NO_THROW(file = ResolveHlodCacheFile(assetManager, assets / PathFromUtf8("\xCE\xA9\xD7\x90.scene")));
+    EXPECT_EQ(PathToUtf8(file.filename()), "\xCE\xA9\xD7\x90.gehlod");
+
+    assetManager.Shutdown();
+    std::error_code ec;
+    std::filesystem::remove_all(assets, ec);
 }
 
 TEST(HlodBakeDriver, DisabledVolumeIsInert) {

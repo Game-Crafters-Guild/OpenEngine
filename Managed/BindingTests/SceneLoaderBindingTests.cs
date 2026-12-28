@@ -12,18 +12,20 @@ namespace GameEngine.ManagedBindingTests
     [NonParallelizable]
     public class SceneLoaderBindingTests
     {
-        /// <summary>A queued load is loading, at 0 and not ready; the operation of no load answers 0 and false.</summary>
+        /// <summary>A queued load is loading, at 0 and not ready; the operation of no load answers None, 0 and false.</summary>
         [Test]
         public void AQueuedLoadIsLoadingAndNotReady()
         {
             SceneLoadOperation load = SceneLoader.Load("Scenes/Grün 森.scene", SceneRevealPolicy.WhenGameReleases);
             Assert.That(load.Id, Is.Not.EqualTo(0UL));
             Assert.That(SceneLoader.IsLoading(), Is.True);
+            Assert.That(SceneLoader.GetState(load), Is.EqualTo(SceneLoadState.Loading));
             Assert.That(SceneLoader.Progress(load), Is.EqualTo(0f));
             Assert.That(SceneLoader.IsReadyToShow(load), Is.False);
             Assert.DoesNotThrow(() => SceneLoader.Reveal(load));
 
             var none = new SceneLoadOperation();
+            Assert.That(SceneLoader.GetState(none), Is.EqualTo(SceneLoadState.None));
             Assert.That(SceneLoader.Progress(none), Is.EqualTo(0f));
             Assert.That(SceneLoader.IsReadyToShow(none), Is.False);
             Assert.DoesNotThrow(() => SceneLoader.Reveal(none));

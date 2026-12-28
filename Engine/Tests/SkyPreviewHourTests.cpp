@@ -6,8 +6,10 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <vector>
 
 #include "Assets/DayCycleProfile.h"
+#include "ChangedRowsSince.h"
 #include "ECS/Systems.h"
 #include "Rendering/Camera/CameraTypes.h"
 #include "Rendering/Sky/SkySunState.h"
@@ -48,6 +50,13 @@ Rendering::SkySunState StateAt(float hours)
 {
     PreviewRig reference(hours);
     return reference.Run();
+}
+
+// The write version of the rig's SkyEnvironment row. It rises each time a write marks the row changed.
+uint64 SkyRowVersion(const PreviewRig& rig)
+{
+    return rig.Rig.World.GetEntityColumnVersion(rig.Rig.SkyEntity,
+                                                ECS::GetComponentTypeId<Components::SkyEnvironment>());
 }
 } // namespace
 
@@ -100,6 +109,33 @@ TEST(SkyPreviewHour, APausedWorldClockHoldsTheAnimatedClock)
     for (int frame = 0; frame < 5; ++frame)
         systems.Update(rig.Rig.World, 0.1f);
     EXPECT_EQ(rig.Rig.Sky().TimeOfDayHours, held) << "a paused clock holds the time of day";
+}
+
+// The sky writes its SkyEnvironment only when the animated clock moves. A clock that does not run, or that holds
+// under a zero step or a preview, keeps the row's write version. A step that moves the clock marks the row, and a
+// Changed<SkyEnvironment> reader sees the row after that update.
+TEST(SkyPreviewHour, OnlyAClockThatMovesMarksTheSkyChanged)
+{
+    PreviewRig still(10.0f);
+    still.Run();
+    const uint64 stillVersion = SkyRowVersion(still);
+    still.Run(5.0f);
+    EXPECT_EQ(SkyRowVersion(still), stillVersion) << "a clock that does not run";
+
+    PreviewRig animated(10.0f, true);
+    animated.Run();
+    const uint64 heldVersion = SkyRowVersion(animated);
+    animated.Run(0.0f);
+    animated.Rig.System.SetPreviewHour(animated.WorldId(), 18.5f);
+    animated.Run(5.0f);
+    animated.Rig.System.ClearPreviewHour(animated.WorldId());
+    EXPECT_EQ(SkyRowVersion(animated), heldVersion) << "a clock held by a zero step, then by a preview";
+
+    const uint64 gate = animated.Rig.World.GetGlobalSystemVersion();
+    animated.Run(5.0f);
+    EXPECT_GT(SkyRowVersion(animated), heldVersion) << "a clock that moves";
+    EXPECT_EQ(TestUtils::RowsChangedSince<Components::SkyEnvironment>(animated.Rig.World, gate),
+              std::vector<ECS::EntityHandle>{animated.Rig.SkyEntity});
 }
 
 TEST(SkyPreviewHour, APreviewBelongsToOneWorld)

@@ -176,6 +176,14 @@ class AiGroupSceneSchema final : public Scene::ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "AiGroup"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::AiGroup>();
+    }
+
+    // The plan and the records come from the knowledge store of the entity.
+    bool LinesFollowComponentBytes() const override { return false; }
+    bool KeepsValuesInStore() const override { return true; }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, const Scene::SceneWriteContext& ctx,
                    std::vector<std::string>& outLines) const override

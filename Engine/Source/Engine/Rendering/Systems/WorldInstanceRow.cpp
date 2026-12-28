@@ -11,10 +11,12 @@ namespace GameEngine::Engine::Renderer
 {
 
 uint32 ComputeInstanceFlags(Components::ShadowCasting shadowCasting, bool boundsCastShadows, bool receiveShadows,
-                            Rendering::MaterialDepthClass depthClass, bool sortedTransparent, bool giEmitter,
-                            bool editorHidden, bool shadowDynamic, uint64 worldId)
+                            Rendering::MaterialDepthClass depthClass, bool doubleSided, bool sortedTransparent,
+                            bool transmissive, bool giEmitter, bool editorHidden, bool shadowDynamic, uint64 worldId)
 {
     uint32 flags = 0u;
+    if (doubleSided)
+        flags |= Rendering::kInstanceFlagDoubleSided;
     if (shadowDynamic)
         flags |= Rendering::kInstanceFlagShadowDynamic;
     if (shadowCasting != Components::ShadowCasting::Off && boundsCastShadows)
@@ -26,6 +28,8 @@ uint32 ComputeInstanceFlags(Components::ShadowCasting shadowCasting, bool bounds
     flags |= Rendering::DepthClassInstanceFlagBits(depthClass);
     if (sortedTransparent)
         flags |= Rendering::kInstanceFlagSortedTransparent;
+    if (transmissive)
+        flags |= Rendering::kInstanceFlagTransmissive;
     // Emission belongs to a drawn surface: a shadows-only proxy publishes no DDGI light.
     if (giEmitter && shadowCasting != Components::ShadowCasting::ShadowsOnly)
         flags |= Rendering::kInstanceFlagGIEmitter;
@@ -41,8 +45,8 @@ uint32 ComputeInstanceFlags(Components::ShadowCasting shadowCasting, bool bounds
 void BuildGpuInstancePayload(Rendering::GPUInstance& instance, const Mathematics::Matrix4x4& matrix,
                              const Mathematics::Matrix4x4& prevMatrix, bool hasBounds,
                              const Mathematics::Vector3& boundsCenter, float localBoundsRadius, uint32 mshIdx,
-                             uint32 matIdx, uint32 flags, float lodBias, uint32 skinPaletteOffset, uint32 runtimeId,
-                             int32 sectorX, int32 sectorY, int32 sectorZ, Rendering::RenderLayerMask renderLayers)
+                             uint32 matIdx, uint32 flags, float lodBias, float poseReach, uint32 skinPaletteOffset,
+                             uint32 runtimeId, int32 sectorX, int32 sectorY, int32 sectorZ, Rendering::RenderLayerMask renderLayers)
 {
     instance = Rendering::GPUInstance{};
     instance.transform = matrix;
@@ -52,6 +56,7 @@ void BuildGpuInstancePayload(Rendering::GPUInstance& instance, const Mathematics
     Rendering::MatrixUtils::ComputeNormalMatrixColumns(matrix.Data(), normalColumn0, instance.normalMatrixCol1,
                                                        instance.normalMatrixCol2, &mirrored);
     instance.normalMatrixCol0 = Mathematics::Vector3(normalColumn0.x, normalColumn0.y, normalColumn0.z);
+    instance.normalMatrixCol1.w = poseReach;
     instance.renderLayerMask = renderLayers.Bits;
     // Camera-relative rendering: the transform column and boundingCenter are local
     // to the instance sector, packed into the reserved words. Each consumer
@@ -65,7 +70,15 @@ void BuildGpuInstancePayload(Rendering::GPUInstance& instance, const Mathematics
         // is that transform's largest singular value — the same number as its
         // largest COLUMN only while the basis is perpendicular, and short of it
         // on a sheared one (MatrixUtils::LargestAxisScale).
-        instance.boundingRadius = localBoundsRadius * Rendering::MatrixUtils::LargestAxisScale(elements);
+        // Keep the full margin for shear and uneven scale. Below unit scale the GPU shrinks
+        // the local envelope, so keep that margin as a precaution against a world-space declaration.
+        // Recheck on transform-only updates without changing the cached material flags.
+        bool uniform = false;
+        const bool motion = (flags & Rendering::kInstanceFlagBoundedMotion) != 0u;
+        const float scale = Rendering::MatrixUtils::LargestAxisScale(elements, motion ? &uniform : nullptr);
+        instance.boundingRadius = localBoundsRadius * scale;
+        if (motion && (!uniform || scale < 1.0f))
+            flags &= ~Rendering::kInstanceFlagBoundedMotion;
     }
     else
     {
@@ -79,7 +92,7 @@ void BuildGpuInstancePayload(Rendering::GPUInstance& instance, const Mathematics
     // build from the det sign above), so it is NOT stored in LastFlags: the
     // transform-version gate already forces a rebuild on any matrix change,
     // including a mirror toggle, and the fast path rebuilds from the WorldTransform.
-    if (mirrored && Rendering::MirroredWindingEnabled())
+    if (mirrored)
         instance.flags |= Rendering::kInstanceFlagMirrored;
     instance.lodBias = lodBias;
     instance.skinPaletteOffset = skinPaletteOffset;

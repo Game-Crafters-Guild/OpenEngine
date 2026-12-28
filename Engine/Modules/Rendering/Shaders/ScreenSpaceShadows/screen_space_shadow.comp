@@ -28,6 +28,7 @@ layout(set = 0, binding = 3, std430) buffer Coverage { uint writes[]; };
 #endif
 shared float rayDepth[128];
 shared float raySurfaceDepth[128];
+shared uint continuous[128];
 
 bool InBounds(ivec2 p)
 {
@@ -37,6 +38,18 @@ float ReadDepth(ivec2 p)
 {
     // Explicit far border: clamping to an edge texel creates offscreen blockers.
     return InBounds(p) ? texelFetch(uDepth, p, 0).r : 0.0;
+}
+bool ContinuousSegment(int index)
+{
+#ifdef GE_SSS_TEST_COVERAGE
+    // The test buffer appends one segment check counter after the pixel counts.
+    atomicAdd(writes[uWave.z * uWave.w], 1u);
+#endif
+    float depthA = raySurfaceDepth[index];
+    float depthB = raySurfaceDepth[index + 1];
+    return depthA > 0.0 && depthB > 0.0 &&
+           abs(depthA - depthB) <= min(depthA, depthB) * uSettings.y &&
+           abs(rayDepth[index]) < 1e9 && abs(rayDepth[index + 1]) < 1e9;
 }
 void main()
 {
@@ -89,6 +102,12 @@ void main()
         pixel += delta * direction;
     }
     barrier();
+
+    // Lane L checks segments L+1 through L+59. Publish all 122 flags before
+    // any offscreen lane exits because its samples can serve an onscreen receiver.
+    for (int index = lane + 1; index <= 63 + 59; index += 64)
+        continuous[index] = ContinuousSegment(index) ? 1u : 0u;
+    barrier();
     if (!InBounds(outputPixel))
         return;
 #ifdef GE_SSS_TEST_COVERAGE
@@ -109,11 +128,7 @@ void main()
             // A sloping blocker can cross the ray between samples without
             // either endpoint entering the thin hit window. Test that segment
             // too, but never bridge a depth discontinuity or the far border.
-            float depthA = raySurfaceDepth[index];
-            float depthB = raySurfaceDepth[index + 1];
-            if (i < 59 && depthA > 0.0 && depthB > 0.0 &&
-                abs(depthA - depthB) <= min(depthA, depthB) * uSettings.y &&
-                abs(rayDepth[index]) < 1e9 && abs(rayDepth[index + 1]) < 1e9)
+            if (i < 59 && continuous[index] != 0u)
             {
                 float deltaB = reference - rayDepth[index + 1] * scale;
                 float segmentDistance = deltaA * deltaB <= 0.0 ? 0.0 : min(abs(deltaA), abs(deltaB));

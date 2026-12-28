@@ -3,6 +3,7 @@
 #include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
 #include "Rendering/Utils/CubeLut/CubeLutFileParser.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <string_view>
@@ -15,7 +16,7 @@ bool CubeLutAsset::Load()
     std::string text;
     if (!ReadFileTextShared(GetPath(), text))
     {
-        Logger::Log::Error("CubeLutAsset: failed to open '{}'", GetPath().string());
+        Logger::Log::Error("CubeLutAsset: failed to open '{}'", PathToNativeUtf8(GetPath()));
         return false;
     }
     return ParseText(text);
@@ -37,7 +38,7 @@ bool CubeLutAsset::ParseText(std::string_view text)
     Rendering::CubeLutParseResult parsed{};
     if (!Rendering::ParseCubeLutFromText(text, parsed) || !parsed.Ok)
     {
-        Logger::Log::Error("CubeLutAsset: '{}' is not a valid .cube file: {}", GetPath().string(), parsed.Error);
+        Logger::Log::Error("CubeLutAsset: '{}' is not a valid .cube file: {}", PathToNativeUtf8(GetPath()), parsed.Error);
         return false;
     }
     m_Header.Title = parsed.Title;

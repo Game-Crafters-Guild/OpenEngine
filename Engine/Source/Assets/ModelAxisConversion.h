@@ -238,6 +238,15 @@ inline Quat ConvertQuat(Quat q, const AxisConversion& c)
     return Matrix3x3ToQuat(converted);
 }
 
+// ConvertQuat as a linear map of the four components, for an orthogonal c: w stays, xyz is det(c) * c * xyz.
+// It keeps the sign and length the caller gives, so it also converts a cubic key's tangents.
+inline Quat ConvertQuatComponents(Quat q, const AxisConversion& c)
+{
+    const float sign = Determinant3x3(c.m) < 0.0f ? -1.0f : 1.0f;
+    const Vec3 v = ConvertVec3({q.x, q.y, q.z}, c, sign);
+    return {v.x, v.y, v.z, q.w};
+}
+
 // 3x3 linear (row-major) plus translation through C R C^T / C t into
 // column-major float[16]. Uniform scale applies only to the translation.
 inline void ConvertAffine(const float src3x3[3][3],

@@ -1,7 +1,9 @@
 #include "Assets/SceneAsset.h"
 
+#include "FileSystem/Content/ContentSources.h"
 #include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
+#include "Types/PathUtils.h"
 
 #include <filesystem>
 
@@ -11,17 +13,13 @@ namespace GameEngine
 bool SceneAsset::Load()
 {
     const std::filesystem::path& p = GetPath();
-    std::error_code ec;
-    if (!std::filesystem::exists(p, ec))
+    String text;
+    const OptionalFileRead read = ReadOptionalFileText(p, text);
+    if (read != OptionalFileRead::Whole)
     {
-        Logger::Log::Error("SceneAsset: file does not exist '{}'", p.string());
-        return false;
-    }
-
-    std::string text;
-    if (!ReadFileTextShared(p, text))
-    {
-        Logger::Log::Error("SceneAsset: failed to open/read '{}'", p.string());
+        Logger::Log::Error("SceneAsset: {} '{}'",
+                           read == OptionalFileRead::Absent ? "file does not exist" : "failed to open/read",
+                           PathToUtf8(p));
         return false;
     }
     m_Text = std::move(text);

@@ -28,7 +28,6 @@
 #include "Sky/SkyPathGizmo.h"
 #include "Sky/SkySun/SkySunPathRows.h"
 #include "Sky/SkySun/SkySunReadoutCard.h"
-#include "Panels/ColorPicker.h"
 #include "UI/EditorIcons.h"
 #include "UndoRedo/UndoRedoService.h"
 #include "UI/Controls/InspectorNotice.h"
@@ -232,7 +231,7 @@ static void AddSkyColorRow(const InspectorContext& ctx, UIElement* parent, const
     binding.OpenPicker = ctx.OpenColorPickerWindow;
     binding.Color = member;
     binding.ChangeLabel = changeLabel;
-    binding.MaxIntensity = kColorPickerMaxIntensity;
+    binding.MaxIntensity = InspectorUI::kNoMaxIntensity;
     InspectorUI::AddComponentColorRow<Components::SkyEnvironment>(parent, label, tooltip, std::move(binding));
 }
 
@@ -308,7 +307,7 @@ static void AddSkyEnvironmentDayKeyGradientRow(
             if (!rgb)
                 continue;
             const ColorLinear stopColor(rgb[0], rgb[1], rgb[2]);
-            barRaw->SetStopColor(i, InspectorUI::HdrColorToPickerState(stopColor, kColorPickerMaxIntensity).Argb);
+            barRaw->SetStopColor(i, InspectorUI::HdrColorToPickerState(stopColor, InspectorUI::kNoMaxIntensity).Argb);
             if (float* keyHour = (*accessTimeCopy)(*comp, i))
                 barRaw->SetStopPosition(i, Math::Clamp01(*keyHour / 24.0f));
         }
@@ -519,7 +518,7 @@ static void AddSkyEnvironmentDayKeyGradientRow(
             return;
 
         const InspectorUI::ColorPickerState current = InspectorUI::HdrColorToPickerState(
-            ColorLinear(primaryRgb[0], primaryRgb[1], primaryRgb[2]), kColorPickerMaxIntensity);
+            ColorLinear(primaryRgb[0], primaryRgb[1], primaryRgb[2]), InspectorUI::kNoMaxIntensity);
 
         using Edit = Editor::UndoRedoService::InteractiveEdit;
         auto edit = std::make_shared<Edit>();
@@ -545,7 +544,7 @@ static void AddSkyEnvironmentDayKeyGradientRow(
         cbs.onValueChanging = [world, notifications, edit, targets, accessColorCopy, selectedStop, syncUi](uint32_t newArgb, float intensity) {
             const size_t stop = *selectedStop;
             const ColorLinear picked =
-                InspectorUI::PickerStateToHdrColor(newArgb, intensity, kColorPickerMaxIntensity);
+                InspectorUI::PickerStateToHdrColor(newArgb, intensity, InspectorUI::kNoMaxIntensity);
             if (*edit)
             {
                 edit->Preview([&] {
@@ -585,7 +584,7 @@ static void AddSkyEnvironmentDayKeyGradientRow(
         cbs.onApply = [world, notifications, edit, targets, accessColorCopy, selectedStop, syncUi](uint32_t newArgb, float intensity) {
             const size_t stop = *selectedStop;
             const ColorLinear picked =
-                InspectorUI::PickerStateToHdrColor(newArgb, intensity, kColorPickerMaxIntensity);
+                InspectorUI::PickerStateToHdrColor(newArgb, intensity, InspectorUI::kNoMaxIntensity);
             if (*edit)
             {
                 edit->Preview([&] {
@@ -884,12 +883,11 @@ void RegisterSkyEnvironmentInspector()
                 todRow,
                 "Time of Day",
                 "Hour of day (0–24). Scrub continuously for in-between hours.");
+            // The animate toggle, then a slider row of the hour slider and the hour box: the slider leaves the
+            // row when the column is too narrow for a usable track (inspector.css, .inspector-slider-row).
             UIElement* todWrap = InspectorUI::AddFieldContainer(todRow);
-            InspectorDrag::ApplySliderWithValueContainerStyle(todWrap);
-            todWrap->Style()
-                .Set(Style::FlexDir, FlexDirection::Row)
-                .Set(Style::AlignItems, AlignItems::Center)
-                .Set(Style::Gap, StyleLength::Px(4.0f));
+            todWrap->AddClass("inspector-slider-with-value");
+            todWrap->AddClass("inspector-toggle-slider-field");
 
             Toggle* animToggle = InspectorUI::AddToggle(todWrap, sky->AnimateTimeOfDay);
             animToggle->SetTooltip("Animate time.");
@@ -950,17 +948,11 @@ void RegisterSkyEnvironmentInspector()
             auto wrapTimeHours = [](float rawHours) -> float
             { return WrapSkyTimeOfDayHours(rawHours); };
 
-            Slider* todSnapSliderRaw = InspectorDrag::AddInspectorSlider(
-                todWrap,
-                wrapTimeHours(sky->TimeOfDayHours),
-                0.0f,
-                24.0f,
-                0.0f,
-                true,
-                InspectorDrag::kInspectorWideSliderMinWidthPx);
+            UIElement* todSliderRow = InspectorDrag::AddNestedSliderRow(todWrap);
+            Slider* todSnapSliderRaw = InspectorDrag::AddSliderRowSlider(
+                todSliderRow, wrapTimeHours(sky->TimeOfDayHours), 0.0f, 24.0f, 0.0f, true);
 
-            FloatField* todField = InspectorUI::AddFloat(todWrap, sky->TimeOfDayHours);
-            InspectorDrag::ApplySliderFloatValueFieldStyle(todField);
+            FloatField* todField = InspectorDrag::AddSliderRowNumber(todSliderRow, sky->TimeOfDayHours);
             todField->SetFormatFunction([](float v) { return FormatSkyInspectorFloat(v, 3); });
             todField->SetValueWithoutNotify(sky->TimeOfDayHours);
 
@@ -1234,10 +1226,7 @@ void RegisterSkyEnvironmentInspector()
                 "Day time stop",
                 "Snap Time of Day to one of the four day-key stops. The continuous slider above is unchanged.");
             UIElement* dayStopWrap = InspectorUI::AddFieldContainer(dayStopRow);
-            dayStopWrap->Style()
-                .Set(Style::FlexDir, FlexDirection::Row)
-                .Set(Style::AlignItems, AlignItems::Center)
-                .Set(Style::Gap, StyleLength::Px(8.0f));
+            dayStopWrap->AddClass("inspector-day-stop-field");
 
             // The stop nearest the hour the sky reads its keys at (the followed light's while it follows one).
             const int initialDayStop = nearestDayStop(
@@ -1254,10 +1243,7 @@ void RegisterSkyEnvironmentInspector()
 
             auto dayStopValueLabel = std::make_unique<Label>();
             dayStopValueLabel->AddClass("inspector-value");
-            dayStopValueLabel->Style()
-                .Set(Style::Width, StyleLength::Px(64.0f))
-                .Set(Style::PaddingLeft, StyleLength::Px(8.0f))
-                .Set(Style::PaddingRight, StyleLength::Px(8.0f));
+            dayStopValueLabel->AddClass("inspector-day-stop-value");
             Label* dayStopValueLabelRaw = dayStopValueLabel.get();
             setDayStopLabel(dayStopValueLabelRaw, initialDayStop);
             dayStopWrap->AddChild(std::move(dayStopValueLabel));
@@ -1357,6 +1343,9 @@ void RegisterSkyEnvironmentInspector()
             "Flat sky-vs-object/ambient trim in stops (+/-2). 0 = physical; the day/night arc is "
             "owned by the atmosphere + camera auto-exposure, not this knob.",
             extras);
+
+        InspectorUI::AddTextBlock(physical, "Atmosphere", "inspector-section-subheader");
+        AddSkyAerosolRows(physical, ctx);
 
         InspectorUI::AddTextBlock(physical, "Ground (below horizon)", "inspector-section-subheader");
 
@@ -1759,7 +1748,7 @@ void RegisterSkyEnvironmentInspector()
             "Change Sky Moon Exposure",
             [](Components::SkyEnvironment& u, float v) { u.MoonExposureEV = std::clamp(v, -8.0f, 8.0f); },
             sky->MoonExposureEV,
-            "Stylistic trim on the visible moon disk, in stops. 0 is the real moon's surface brightness, at any Moon size.",
+            "Darkens or brightens the moon disk against the sky, in stops, by day and at night. At 0 the disk has the real moon's brightness, held at night to about 2 stops over middle gray on average, so that its surface stays readable. Sky Exposure Trim scales the disk with the rest of the sky.",
             extras,
             -8.0f,
             8.0f);

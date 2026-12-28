@@ -6,9 +6,11 @@
 
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
+#include "AssetCore/AssetSave.h"
 #include "EditorContextMenu/InterceptableContextMenu.h"
 #include "InspectorRegistry.h"
 #include "Terrain/TerrainMaterialLibraryInspector.h"
@@ -68,7 +70,7 @@ void FillLibraryWithSlots(TerrainMaterialLibraryAsset& lib,
         entry.Name = "Slot " + std::to_string(static_cast<int>(slotId));
         lib.EditMaterials().push_back(entry);
     }
-    EXPECT_TRUE(lib.Save());
+    EXPECT_EQ(lib.Save(), SaveAnswer::Saved);
 }
 
 InspectorFn* GetLibraryInspector()
@@ -327,7 +329,7 @@ TEST(TerrainMaterialLibraryInspector, PickerTintIsDecodedToLinearAndRoundTripsTo
     authored->AlbedoR = 0.25f;
     authored->AlbedoG = 0.5f;
     authored->AlbedoB = 0.75f;
-    ASSERT_TRUE(lib.Save());
+    ASSERT_EQ(lib.Save(), SaveAnswer::Saved);
 
     // What the picker hands back for sRGB (255, 13, 13). 13 is the load-bearing channel: 255
     // decodes to 1.0 either way, so only a mid-dark channel can tell a decode from a passthrough.
@@ -436,6 +438,34 @@ TEST(TerrainMaterialLibraryInspector, TintSwatchMouseDownOpensThePickerAtTheMate
     EXPECT_FLOAT_EQ(openedIntensity, 1.0f);
 }
 
+// Another asset is selected while the picker is open: the card goes, and the pick still belongs to the library.
+TEST(TerrainMaterialLibraryInspector, ATintPickerThatOutlivesItsCardWritesTheLibrary)
+{
+    TerrainMaterialLibraryAsset lib(GUID::Generate(), MakeLibraryPath("inspector_tint_outlives"));
+    FillLibraryWithSlots(lib, {0, 3});
+    ASSERT_TRUE(lib.Load());
+    std::optional<ColorPickerCallbacks> picker;
+    {
+        UIElement root("div");
+        BuildInto(root, lib,
+                  [&picker](std::uint32_t, float, ColorPickerCallbacks callbacks) { picker = std::move(callbacks); });
+        UIElement* swatch = root.FindById("terrainmatlib-slot-0-tint"_sid);
+        ASSERT_NE(swatch, nullptr);
+        SendMouse(*swatch, kEventMouseDown);
+        ASSERT_TRUE(picker.has_value());
+    }
+    picker->onValueChanging(0xFF336699u, 1.0f);
+    picker->onApply(0xFF336699u, 1.0f);
+    EXPECT_EQ(TerrainMaterialTintToSwatchArgb(*lib.FindBySlotId(0)), 0xFF336699u);
+
+    // An unload empties the library, as a failed reload does. The next pick must not save it empty.
+    lib.Unload();
+    picker->onApply(0xFF996633u, 1.0f);
+    TerrainMaterialLibraryAsset saved(GUID::Generate(), lib.GetPath());
+    ASSERT_TRUE(saved.Load());
+    ASSERT_EQ(saved.GetMaterials().size(), 2u) << "the pick lost the materials of the file";
+    EXPECT_EQ(TerrainMaterialTintToSwatchArgb(*saved.FindBySlotId(0)), 0xFF336699u);
+}
 
 // The card is headlined by the material's NAME; the slot ID it also has to show is secondary text
 // beside it, not part of the title.
@@ -447,7 +477,7 @@ TEST(TerrainMaterialLibraryInspector, TheCardHeadlineIsTheNameAndTheSlotIsSecond
     entry.SlotId = 3;
     entry.Name = "Wet Sand";
     lib.EditMaterials().push_back(entry);
-    ASSERT_TRUE(lib.Save());
+    ASSERT_EQ(lib.Save(), SaveAnswer::Saved);
 
     UIElement root("div");
     BuildInto(root, lib);
@@ -479,7 +509,7 @@ TEST(TerrainMaterialLibraryInspector, ARetiredCardIsDimmedAndBadgedWhileALiveOne
     TerrainMaterialEntry* retired = FindTerrainMaterialBySlotIdMutable(lib.EditMaterials(), 6);
     ASSERT_NE(retired, nullptr);
     retired->Retired = true;
-    ASSERT_TRUE(lib.Save());
+    ASSERT_EQ(lib.Save(), SaveAnswer::Saved);
 
     UIElement root("div");
     BuildInto(root, lib);
@@ -599,7 +629,7 @@ TEST(TerrainMaterialLibraryInspector, RemoveConfirmsFirstAndStatesTheEffectOnBou
     entry.SlotId = 2;
     entry.Name = "Cobble";
     lib.EditMaterials().push_back(entry);
-    ASSERT_TRUE(lib.Save());
+    ASSERT_EQ(lib.Save(), SaveAnswer::Saved);
 
     UIElement root("div");
     BuildInto(root, lib);
@@ -767,7 +797,7 @@ TEST(TerrainMaterialLibraryInspector, LabelDoubleClickResetsEachScalarToItsEntry
                    "would pass";
             seeded->*row.Member = row.Seed;
         }
-        ASSERT_TRUE(lib.Save());
+        ASSERT_EQ(lib.Save(), SaveAnswer::Saved);
     }
 
     UIElement root("div");
@@ -790,6 +820,55 @@ TEST(TerrainMaterialLibraryInspector, LabelDoubleClickResetsEachScalarToItsEntry
             << id << ": the row's double-click reset does not agree with TerrainMaterialEntry's "
                      "own default for this field";
     }
+}
+
+// A merge leaves its conflict markers in the file, and the editor reloads it. Neither the next edit in the inspector
+// nor Undo writes over the merge, and the library keeps its materials in memory.
+TEST(TerrainMaterialLibraryInspector, AnEditAfterAFailedReloadKeepsTheMaterials)
+{
+    TerrainMaterialLibraryAsset lib(GUID::Generate(), MakeLibraryPath("inspector_failed_reload"));
+    FillLibraryWithSlots(lib, {0, 3});
+    ASSERT_TRUE(lib.Load());
+    Editor::UndoRedoService undo;
+    UIElement root("div");
+    InspectorFn* fn = GetLibraryInspector();
+    ASSERT_NE(fn, nullptr);
+    InspectorContext ctx{};
+    ctx.Parent = &root;
+    ctx.Object = &lib;
+    ctx.Window = SentinelWindow();
+    ctx.Undo = &undo;
+    (*fn)(ctx);
+    auto* projection = dynamic_cast<EnumField<TerrainMaterialProjection>*>(
+        root.FindById("terrainmatlib-slot-0-projection"_sid));
+    ASSERT_NE(projection, nullptr);
+    projection->GetDropdown()->SetSelectedIndex(1);
+    ASSERT_EQ(undo.GetUndoCount(), 1u);
+
+    const auto textOfFile = [&lib]()
+    {
+        std::ifstream in(lib.GetPath().OnDisk(), std::ios::binary);
+        return std::string{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    };
+    const std::string merged = "<<<<<<< HEAD\n" + textOfFile();
+    std::ofstream(lib.GetPath().OnDisk(), std::ios::binary) << merged;
+    ASSERT_EQ(lib.Reload(), ReloadOutcome::Failed);
+    EXPECT_EQ(lib.GetMaterials().size(), 2u) << "the failed reload emptied the library";
+
+    projection->GetDropdown()->SetSelectedIndex(0);
+    EXPECT_EQ(textOfFile(), merged) << "the edit saved over the merge";
+    undo.Undo();
+    EXPECT_EQ(textOfFile(), merged) << "Undo wrote over the merge";
+    ASSERT_NE(lib.FindBySlotId(0), nullptr);
+    EXPECT_EQ(lib.FindBySlotId(0)->Projection, TerrainMaterialProjection::Planar)
+        << "memory has an edit that is not saved";
+
+    const std::string pulled = merged.substr(merged.find('\n') + 1) + "\n";
+    std::ofstream(lib.GetPath().OnDisk(), std::ios::binary) << pulled;
+    ASSERT_EQ(lib.Reload(), ReloadOutcome::Reloaded);
+    undo.Redo();
+    undo.Undo();
+    EXPECT_EQ(textOfFile(), pulled) << "Undo wrote over a pull that loads";
 }
 
 // The projection is a dropdown on the card. Choosing Planar writes the file (the renderer shades

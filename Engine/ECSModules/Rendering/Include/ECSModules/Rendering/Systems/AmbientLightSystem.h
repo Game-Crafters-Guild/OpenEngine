@@ -25,8 +25,8 @@ public:
     const char* GetName() const override { return "AmbientLightSystem"; }
     void Update(ECS::World& world, float32 deltaTime) override;
 
-    // Pure extraction: scan the world for the first enabled AmbientLight (first-wins) and resolve
-    // it into the scene-linear GPU floor (Color x Intensity / kReferenceWhiteNits). Returns the
+    // Pure extraction: resolves the world's Ambient Light (of several, the one that the Hierarchy lists
+    // first) into the scene-linear GPU floor (Color x Intensity / kReferenceWhiteNits). Returns the
     // default (Mode 0, zero) when none is present. Split out so it is testable without a device.
     static AmbientFloorData ResolveActiveFloor(ECS::World& world);
 

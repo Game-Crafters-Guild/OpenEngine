@@ -50,11 +50,9 @@ bool SeedCustomPathFromEarth(SkyEnvironment& sky);
 // site, so any path that says where the sun is over the day can be described by it.
 float PhysicalSunIlluminanceLux(const SkyEnvironment& sky, float sunElevationDegrees, float sunLux, float hours);
 
-// The sun's own share of what the light the sky drives delivers now to a surface facing it, in lux,
-// for a sun `sunElevationDegrees` above the horizon at `hours`: what the sun gives (the sky's curve
-// under the curve source, else PhysicalSunIlluminanceLux for a clear, overhead sun of `lightLux`) less
-// the part the sky has handed over to the moon. 0 once the sun is below the twilight floor, where the
-// light is all moon; the rest of what the light delivers is the night share the handover blends in.
+// The sun's share of the driven light's illuminance at `sunElevationDegrees` and `hours`, in lux:
+// the aerosol-attenuated curve (Curve source) or PhysicalSunIlluminanceLux (Light source), minus the
+// moon handover share (0 below the twilight floor, where the light is all moon).
 float DrivenSunShareLux(const SkyEnvironment& sky, float sunElevationDegrees, float lightLux, float hours);
 
 // How far the sky has handed the light it drives over from the sun to the moon, for a sun
@@ -62,9 +60,9 @@ float DrivenSunShareLux(const SkyEnvironment& sky, float sunElevationDegrees, fl
 // Always 0 while the sun is placed by hand (AutoSunMoon off).
 float DrivenMoonBlend(const SkyEnvironment& sky, float sunElevationDegrees);
 
-// The highest the moon stands on the sky's path, in degrees above the horizon. The moon rides the
-// sun's circle, offset along it (SkySystem.h), so its highest is the sun's, the noon elevation: on a
-// path whose sun never rises the moon never rises either.
+// The highest the moon stands on the sky's path at its MoonArcPosition, in degrees above the horizon.
+// The moon keeps to the ecliptic (Rendering::MoonDirection), so its highest follows its own
+// declination: in the polar night a full moon rises, and a moon can stay down on a day the sun rises.
 float MoonHighestElevationDegrees(const SkyEnvironment& sky);
 
 // The most moonlight a night on the sky's path has, in lux: what the light the sky drives delivers at

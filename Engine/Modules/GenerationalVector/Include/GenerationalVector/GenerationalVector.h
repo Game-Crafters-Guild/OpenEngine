@@ -5,6 +5,7 @@
 #include <vector>
 #include <algorithm>
 #include <cassert>
+#include <cstddef>
 #include <new>
 #include <utility>
 #include <type_traits>
@@ -159,8 +160,13 @@ public:
     void ForEach(Func&& func) const;
 
 private:
+    // The raw bytes of one element. T may have an alignment above that of std::max_align_t, such as a SIMD vector.
+    struct alignas(T) Slot {
+        std::byte Bytes[sizeof(T)];
+    };
+
     GenerationalManager m_Manager;
-    std::vector<std::aligned_storage_t<sizeof(T), alignof(T)>> m_Data;
+    std::vector<Slot> m_Data;
 
     void EnsureCapacity(Handle::IndexType index);
 

@@ -1,21 +1,18 @@
 #pragma once
 
 #include <atomic>
-#include <condition_variable>
+#include <chrono>
 #include <functional>
-#include <mutex>
 #include <string>
-#include <thread>
 
 namespace GameEngine
 {
 
-// The background status poll every VCS provider runs: one poll as soon as it
-// starts, then one per interval, and one right after each Wake. A burst of
-// wakes (property-edit saves during a slider drag) collapses into at most two
-// polls: the immediate one, then one more after a short cooldown. The poll
-// function runs on the poll thread only; an exception it throws is logged and
-// the next poll runs as scheduled.
+class VCSStatusPollHost;
+
+// A VCS provider's status poll, as jobs that a VCSStatusPollHost submits: one at Start, then one
+// per interval and one at the next tick after a Wake. Wakes in the cooldown after a woken poll
+// collapse into one poll. A poll that throws is logged, and the next poll runs as scheduled.
 class VCSStatusPoller
 {
 public:
@@ -28,39 +25,48 @@ public:
     VCSStatusPoller(const VCSStatusPoller&) = delete;
     VCSStatusPoller& operator=(const VCSStatusPoller&) = delete;
 
-    // Starts the poll thread, stopping a running one first. threadName names
-    // the thread for debuggers and profilers and prefixes poll-failure logs.
-    void Start(std::string threadName, PollFunction poll);
-    // Stops and joins the poll thread. Safe when it is not running.
+    // Starts polling on host, stopping first when started. name prefixes
+    // poll-failure logs. host must outlive the poller or stop it first.
+    void Start(VCSStatusPollHost& host, std::string name, PollFunction poll);
+    // Stops polling: a queued poll never runs, and a running poll ends before
+    // Stop returns. Safe when it is not started.
     void Stop();
-    // Requests a poll now instead of at the next interval. Safe from any
-    // thread; ignored while stopped.
+    // Requests a poll at the next tick instead of at the next interval. Safe
+    // from any thread; ignored while stopped.
     void Wake();
     // True from Stop until the next Start. A poll in progress reads it to
     // abandon long work early.
     bool IsStopping() const { return m_Stopping.load(); }
 
     // Seconds between polls; a non-positive value restores the default. Takes
-    // effect from the next wait.
+    // effect from the next tick.
     void SetIntervalSeconds(int seconds);
     int GetIntervalSeconds() const { return m_IntervalSeconds.load(); }
 
 private:
-    void Run();
-    void PollOnce();
-    // Blocks until the interval elapses, Wake is called or Stop begins.
-    // Returns true when a Wake ended the wait.
-    bool WaitForNextPoll();
-    void WaitForCooldown();
+    friend class VCSStatusPollHost;
+    using TimePoint = std::chrono::steady_clock::time_point;
+    enum class DuePoll
+    {
+        None,
+        Interval,
+        Wake,
+    };
 
-    std::string m_ThreadName;
+    // Which poll is due at now; consumes the pending wake when it returns Wake.
+    DuePoll TakeDuePoll(TimePoint now);
+    // The job body: runs the poll and records when it ended.
+    void RunPoll(DuePoll due);
+    void PollOnce();
+
+    VCSStatusPollHost* m_Host = nullptr; // set from Start to Stop; no other Start or Stop of this poller runs at the same time
+    std::string m_Name;
     PollFunction m_Poll;
     std::atomic<bool> m_Stopping{false};
+    std::atomic<bool> m_WakeRequested{false};
     std::atomic<int> m_IntervalSeconds{kDefaultIntervalSeconds};
-    std::mutex m_Mutex;
-    std::condition_variable m_WakeCondition;
-    bool m_WakeRequested = false; // guarded by m_Mutex
-    std::thread m_Thread;
+    std::atomic<TimePoint> m_LastPollEnd{};
+    std::atomic<TimePoint> m_LastWakePollEnd{};
 };
 
 } // namespace GameEngine

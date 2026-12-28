@@ -6,13 +6,17 @@
 #include "AssetCore/AssetTypes.h"
 #include "Assets/AssetManager.h"
 #include "Audio/AudioSystem.h"
+#include "Components/Animation/Animator.h"
 #include "Components/Animation/AnimatorRef.h"
+#include "Components/Animation/BoneSocket.h"
 #include "Components/Animation/SkeletonRef.h"
+#include "Engine/Rendering/Playback/Playback.h"
 #include "Components/Animation/TimelinePlaybackState.h"
 #include "Components/Hierarchy.h"
 #include "Components/HierarchyQueries.h"
 #include "Components/Name.h"
 #include "Components/Rendering/Light.h"
+#include "Components/Rendering/MeshRenderer.h"
 #include "Components/Rendering/MorphTargetWeights.h"
 #include "Components/Rendering/PostProcessVolume.h"
 #include "Components/Transform.h"
@@ -68,23 +72,88 @@ bool PathSegmentEquals(std::string_view segment, std::string_view entityName)
     return !segment.empty() && segment == entityName;
 }
 
+// The first child of `parent` whose Name is `segment`, in the World's row order. The index also lists the children
+// that are switched off: a path binds against the authored hierarchy.
 ECS::EntityHandle FindChildByName(ECS::World& world,
                                   ECS::EntityHandle parent,
-                                  std::string_view segment)
+                                  std::string_view segment,
+                                  ParentRelationIndex& parentIndex,
+                                  std::size_t& comparedChildren)
 {
-    ECS::EntityHandle found;
-    // Path binding resolves names against the authored hierarchy, which
-    // includes branches that are currently switched off.
-    world.Query<ECS::Read<Parent>, ECS::Read<Name>>().IncludeDisabled().Each([&](ECS::EntityHandle entity, const Parent& p, const Name& name)
+    const auto* children = parentIndex.GetSources(world, parent);
+    if (!children)
+        return {};
+    for (ECS::EntityHandle child : *children)
     {
-        if (found.IsValid())
-            return;
-        if (p.Entity != parent)
-            return;
-        if (PathSegmentEquals(segment, name.View()))
-            found = entity;
-    });
-    return found;
+        ++comparedChildren;
+        const auto* name = world.GetComponent<Name>(child);
+        if (name && PathSegmentEquals(segment, name->View()))
+            return child;
+    }
+    return {};
+}
+
+// The entity that `targetPath` names from `start`: `start` itself for an empty path, and not valid when a segment
+// names no child.
+ECS::EntityHandle ResolveEntityByTargetPath(ECS::World& world,
+                                            ECS::EntityHandle start,
+                                            std::string_view targetPath,
+                                            ParentRelationIndex& parentIndex,
+                                            std::size_t& comparedChildren)
+{
+    size_t segmentStart = 0;
+    ECS::EntityHandle current = start;
+    while (segmentStart <= targetPath.size())
+    {
+        const size_t slash = targetPath.find('/', segmentStart);
+        const std::string_view segment = (slash == std::string_view::npos)
+                                             ? targetPath.substr(segmentStart)
+                                             : targetPath.substr(segmentStart, slash - segmentStart);
+        if (!segment.empty())
+        {
+            const auto* currentName = world.GetComponent<Name>(current);
+            if (currentName && PathSegmentEquals(segment, currentName->View()))
+            {
+                // Path segment names the current node.
+            }
+            else
+            {
+                current = FindChildByName(world, current, segment, parentIndex, comparedChildren);
+                if (!current.IsValid())
+                    return {};
+            }
+        }
+        if (slash == std::string_view::npos)
+            break;
+        segmentStart = slash + 1;
+    }
+    return current;
+}
+
+// Fills the target of each value sample from the paths of the timeline. It writes nothing to the World.
+void ResolveValueTargets(const Animation::Timeline& timeline,
+                         const Animation::TimelineEvaluationResult& evaluation,
+                         const TimelinePlaybackApplyContext& context,
+                         ParentRelationIndex& parentIndex,
+                         std::vector<ECS::EntityHandle>& outTargets,
+                         std::size_t& outComparedChildren)
+{
+    outTargets.clear();
+    outComparedChildren = 0;
+    if (evaluation.ValueSamples.empty())
+        return;
+
+    ECS::World& world = *context.world;
+    ECS::EntityHandle bindRoot = ResolveEntityByTargetPath(world, context.rootEntity, context.rootNodePath,
+                                                           parentIndex, outComparedChildren);
+    // A root node path that names nothing leaves the tracks on the playing entity.
+    if (!bindRoot.IsValid())
+        bindRoot = context.rootEntity;
+    for (const auto& sample : evaluation.ValueSamples)
+    {
+        outTargets.push_back(ResolveEntityByTargetPath(world, bindRoot, timeline.Tracks[sample.TrackIndex].TargetPath,
+                                                       parentIndex, outComparedChildren));
+    }
 }
 
 void ApplyAnimatorClipToSubtree(ECS::World& world,
@@ -96,14 +165,14 @@ void ApplyAnimatorClipToSubtree(ECS::World& world,
 {
     for (ECS::EntityHandle entity : subtree)
     {
-        auto* anim = world.GetComponent<AnimatorRef>(entity);
+        const auto* anim = world.GetComponent<AnimatorRef>(entity);
         auto* skel = world.GetComponent<SkeletonRef>(entity);
         if (!anim || !skel)
             continue;
 
-        AnimatorRef updated = *anim;
+        AnimatorRef updated = Playback::Snapshot(world, entity);
         updated.ClipIndex = clipIndex;
-        updated.Time = localTimeSeconds;
+        updated.AnchorTime = localTimeSeconds;
         updated.Speed = speedScale;
         // Timeline drives absolute clip time each frame; AnimationSystem must not add deltaTime.
         updated.Flags |= AnimatorRef::kFlag_Paused;
@@ -111,7 +180,7 @@ void ApplyAnimatorClipToSubtree(ECS::World& world,
             updated.Flags |= AnimatorRef::kFlag_Loop;
         else
             updated.Flags &= ~AnimatorRef::kFlag_Loop;
-        world.AddComponentImmediate(entity, updated);
+        Playback::Reanchor(world, entity, updated);
     }
 }
 
@@ -221,7 +290,6 @@ void ApplyValueSample(ECS::World& world,
         if (morph->weightCount > 0)
         {
             morph->weights[0] = sample.Value[0];
-            ++morph->version;
             world.AddComponentImmediate(target, *morph);
         }
         return;
@@ -305,73 +373,71 @@ TimelineRequest RequestCompiledTimeline(AssetManager& assetManager,
     return TimelineRequest::Ready;
 }
 
-void CollectEntitiesInSubtree(ECS::World& world, ECS::EntityHandle root, std::vector<ECS::EntityHandle>& outSubtree)
+void CollectPoseSubtree(ECS::World& world,
+                        ECS::EntityHandle root,
+                        Components::ParentRelationIndex& index,
+                        std::vector<ECS::EntityHandle>& outSubtree)
 {
     outSubtree.clear();
     if (!root.IsValid())
         return;
 
+    // `outSubtree` is the walk's queue, as in the indexed DescendantsOf. The index lists each entity once,
+    // under its one Parent, so a Parent cycle can lead back only to `root`, and the walk skips it.
     outSubtree.push_back(root);
-    std::vector<ECS::EntityHandle> descendants;
-    DescendantsOf(world, root, descendants);
-    outSubtree.insert(outSubtree.end(), descendants.begin(), descendants.end());
-}
-
-void CollectEntitiesInSubtree(ECS::World& world,
-                              ECS::EntityHandle root,
-                              Components::ParentRelationIndex& index,
-                              std::vector<ECS::EntityHandle>& outSubtree)
-{
-    DescendantsOf(world, root, index, outSubtree);
-    if (root.IsValid())
-        outSubtree.insert(outSubtree.begin(), root);
-}
-
-ECS::EntityHandle ResolveEntityByTargetPath(ECS::World& world,
-                                            ECS::EntityHandle rootEntity,
-                                            std::string_view targetPath,
-                                            const std::vector<ECS::EntityHandle>& subtree,
-                                            std::string_view rootNodeOverride)
-{
-    ECS::EntityHandle bindRoot = rootEntity;
-    if (!rootNodeOverride.empty())
+    for (std::size_t next = 0; next < outSubtree.size(); ++next)
     {
-        const ECS::EntityHandle resolved = ResolveEntityByTargetPath(world, rootEntity, rootNodeOverride, subtree, {});
-        if (resolved.IsValid())
-            bindRoot = resolved;
-    }
-
-    if (targetPath.empty())
-        return bindRoot;
-
-    size_t start = 0;
-    ECS::EntityHandle current = bindRoot;
-    while (start <= targetPath.size())
-    {
-        const size_t slash = targetPath.find('/', start);
-        const std::string_view segment = (slash == std::string_view::npos)
-                                             ? targetPath.substr(start)
-                                             : targetPath.substr(start, slash - start);
-        if (!segment.empty())
+        const auto* children = index.GetSources(world, outSubtree[next]);
+        if (!children)
+            continue;
+        for (ECS::EntityHandle child : *children)
         {
-            const auto* currentName = world.GetComponent<Name>(current);
-            if (currentName && PathSegmentEquals(segment, currentName->View()))
-            {
-                // Path segment names the current node.
-            }
-            else
-            {
-                const ECS::EntityHandle child = FindChildByName(world, current, segment);
-                if (!child.IsValid())
-                    return ECS::EntityHandle{};
-                current = child;
-            }
+            if (child != root && !world.GetComponent<BoneSocket>(child))
+                outSubtree.push_back(child);
         }
-        if (slash == std::string_view::npos)
-            break;
-        start = slash + 1;
     }
-    return current;
+}
+
+bool PlaysGraph(const Components::Animator* animator)
+{
+    return animator && animator->active && animator->source == Components::AnimatorPlaybackSource::Graph;
+}
+
+void LeaveOutOtherCharacters(const ECS::World& world,
+                             std::vector<ECS::EntityHandle>& subtree,
+                             FastHashSet<uint64>& others)
+{
+    others.clear();
+    std::size_t kept = 1; // The first entity is the one with the Animator.
+    for (std::size_t i = kept; i < subtree.size(); ++i)
+    {
+        // The walk gives each parent before its children.
+        const ECS::EntityHandle entity = subtree[i];
+        const auto* parent = world.GetComponent<Components::Parent>(entity);
+        const bool isBelowOther = parent && others.contains(parent->Entity.Bits());
+        if (isBelowOther || PlaysGraph(world.GetComponent<Components::Animator>(entity)))
+            others.insert(entity.Bits());
+        else
+            subtree[kept++] = entity;
+    }
+    subtree.resize(kept);
+}
+
+GUID FindInstanceModel(const ECS::World& world, const std::vector<ECS::EntityHandle>& subtree)
+{
+    for (ECS::EntityHandle entity : subtree)
+    {
+        const auto* skeletonRef = world.GetComponent<SkeletonRef>(entity);
+        if (skeletonRef && !skeletonRef->sourceModelGuid.IsNull())
+            return skeletonRef->sourceModelGuid.ToGuid();
+    }
+    for (ECS::EntityHandle entity : subtree)
+    {
+        const auto* meshRenderer = world.GetComponent<MeshRenderer>(entity);
+        if (meshRenderer && !meshRenderer->modelAssetGuid.IsNull())
+            return meshRenderer->modelAssetGuid.ToGuid();
+    }
+    return GUID::Null();
 }
 
 bool PickDominantAnimationClip(const Animation::TimelineEvaluationResult& evaluation,
@@ -403,10 +469,16 @@ bool PickDominantAnimationClip(const Animation::TimelineEvaluationResult& evalua
 
 void ApplyTimelineEvaluation(const Animation::Timeline& timeline,
                              const Animation::TimelineEvaluationResult& evaluation,
-                             const TimelinePlaybackApplyContext& context)
+                             const TimelinePlaybackApplyContext& context,
+                             ParentRelationIndex& parentIndex,
+                             TimelineValueTargets& valueTargets)
 {
     if (!context.world || !context.assetManager || !context.subtree)
         return;
+
+    // Before the first write: a write of any component makes the next read of the index check every Parent chunk.
+    ResolveValueTargets(timeline, evaluation, context, parentIndex, valueTargets.m_Entities,
+                        valueTargets.m_ComparedChildren);
 
     ECS::World& world = *context.world;
     ResolvedTimelineAnimationClip clip;
@@ -420,17 +492,13 @@ void ApplyTimelineEvaluation(const Animation::Timeline& timeline,
                                    context.loop);
     }
 
-    for (const auto& sample : evaluation.ValueSamples)
+    for (std::size_t index = 0; index < evaluation.ValueSamples.size(); ++index)
     {
-        const Animation::TimelineTrack& track = timeline.Tracks[sample.TrackIndex];
-        const ECS::EntityHandle target = ResolveEntityByTargetPath(world,
-                                                                   context.rootEntity,
-                                                                   track.TargetPath,
-                                                                   *context.subtree,
-                                                                   context.rootNodePath);
+        const ECS::EntityHandle target = valueTargets.m_Entities[index];
         if (!target.IsValid())
             continue;
-        ApplyValueSample(world, target, track.PropertyPath, sample);
+        const Animation::TimelineValueSample& sample = evaluation.ValueSamples[index];
+        ApplyValueSample(world, target, timeline.Tracks[sample.TrackIndex].PropertyPath, sample);
     }
 
     if (context.audioSystem && context.activeVoices)
@@ -497,10 +565,7 @@ void DispatchTimelineMethodEvents(ECS::World& world,
 
 void EnsureTimelinePlaybackState(ECS::World& world, ECS::EntityHandle entity, const TimelinePlaybackState& initial)
 {
-    if (world.GetComponent<TimelinePlaybackState>(entity))
-        world.AddComponentImmediate(entity, initial);
-    else
-        world.AddComponentImmediate(entity, initial);
+    world.AddComponentImmediate(entity, initial);
 }
 
 } // namespace GameEngine::Engine::Renderer

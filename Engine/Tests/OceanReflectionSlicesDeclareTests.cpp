@@ -1,7 +1,8 @@
 // The water surface keeps writing the screen-space reflection slices the world pass started, so the
 // reflections replace the water's own reflection: with reflections active its pass attaches the
 // three slices the world pass wrote, at the world pass's locations, loaded and stored, and with
-// reflections off it attaches none, and it draws with the program that writes them. The
+// reflections off it attaches none, and it draws with the program that writes them, built ahead for
+// the attachments of that pass. The
 // reflections trace from the depth with the water in it, and march a pyramid built from that
 // same depth. A water body that is not drawn declares no ocean pass, above and below the sea.
 // Part of RenderPipelineDeclareTests.
@@ -18,6 +19,7 @@
 #include "Engine/Rendering/Pipeline/RenderPipelineNodes.h"
 #include "Engine/Rendering/PostProcessSettings.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "HeldPipelineBuilds.h"
 #include "Mathematics/Matrix4x4.h"
 #include "Ocean/OceanRenderFeature.h"
 #include "Ocean/OceanRenderNode.h"
@@ -31,6 +33,7 @@
 #include "Types/StringUtils.h"
 #include "StagedTestPaths.h"
 #include "TestCameraEye.h"
+#include "TestDeviceHelper.h"
 
 #include <gtest/gtest.h>
 
@@ -96,7 +99,35 @@ struct WaterSliceDecl
     bool SlicesProgramRegistered = false;
     bool ColorOnlyProgramRegistered = false;
     int SlicesProgramHighestLocation = -1; // the highest color location its fragment stage writes
+    // The builds asked for by the end of the declare hold the surface pipeline for the pass's attachments.
+    bool SurfaceBuiltBeforeRecord = false;
 };
+
+// True when `device` holds a built pipeline of the open surface program for the attachments of `surface`.
+bool HoldsSurfacePipelineFor(const IDevice& device, const RenderGraph::RGFrame& frame, RenderGraph::RGPassId surface)
+{
+    std::vector<RenderGraph::RGAttachmentKeyInput> attachments;
+    for (const auto& att : frame.Attachments())
+    {
+        if (att.Pass != surface)
+            continue;
+        const RenderGraph::RGResourceDesc& desc = frame.Graph().ResourceDesc(att.Tex);
+        attachments.push_back({att.Slot, att.IsDepth, static_cast<TextureFormat>(desc.Format), desc.SampleCount});
+    }
+    const PipelineFormatKey formats =
+        RenderGraph::DeriveFormatKey(attachments.data(), static_cast<uint32_t>(attachments.size()), TextureFormat{});
+    const std::string surfaceName =
+        GameEngine::Ocean::BuildOceanSurfaceMaterialDocument(GameEngine::Ocean::OceanSurfaceProgram::Open).materialName;
+    constexpr uint32_t kInternedIdLimit = 4096u;
+    for (uint32_t value = 1u; value <= kInternedIdLimit; ++value)
+    {
+        const GraphicsPipelineId id{value};
+        const GraphicsPipelineDesc* desc = device.LookupGraphicsPipeline(id);
+        if (desc && desc->DebugName == surfaceName && device.TryGetWarmGraphicsPipeline(id, formats).IsValid())
+            return true;
+    }
+    return false;
+}
 
 // The highest color location the fragment stage of `material` writes, or -1 with no color output.
 int HighestFragmentColorLocation(const GameEngine::Engine::Renderer::Material& material)
@@ -273,14 +304,21 @@ class WaterReflectionSlices
             worldKeywords = *kw;
         auto& registry = m_Rs->Materials().Registry();
         const MaterialKeyword colorOnly = worldKeywords & ~MaterialKeyword::SSSRNormalRoughness;
-        const GameEngine::Engine::Renderer::Material* slices =
-            registry.Find(GameEngine::Ocean::OceanSurfaceMaterialGuid(colorOnly | MaterialKeyword::SSSRNormalRoughness));
+        const auto findOpen = [&registry](MaterialKeyword passKeywords)
+        {
+            return registry.Find(GameEngine::Ocean::OceanSurfaceMaterialGuid(
+                passKeywords, GameEngine::Ocean::OceanSurfaceProgram::Open));
+        };
+        const GameEngine::Engine::Renderer::Material* slices = findOpen(colorOnly | MaterialKeyword::SSSRNormalRoughness);
         last.SlicesProgramRegistered = slices != nullptr;
-        last.ColorOnlyProgramRegistered = registry.Find(GameEngine::Ocean::OceanSurfaceMaterialGuid(colorOnly)) != nullptr;
+        last.ColorOnlyProgramRegistered = findOpen(colorOnly) != nullptr;
         if (slices)
             last.SlicesProgramHighestLocation = HighestFragmentColorLocation(*slices);
         return last;
     }
+
+    // The builds that `device` holds for the test: each frame runs them between its declare and its record.
+    void SetHeldBuilds(GameEngine::Testing::HeldPipelineBuilds* builds) { m_HeldBuilds = builds; }
 
     void Down()
     {
@@ -380,6 +418,11 @@ class WaterReflectionSlices
                 out.AtTheWorldLocations &= att.Slot == location;
             }
         }
+        if (m_HeldBuilds)
+        {
+            m_HeldBuilds->RunAll();
+            out.SurfaceBuiltBeforeRecord = out.SurfaceDrawn && HoldsSurfacePipelineFor(*m_Device, frame, surface);
+        }
         frame.MarkOutput(color);
         frame.Execute();
         m_Device->WaitForIdle();
@@ -444,6 +487,7 @@ class WaterReflectionSlices
     }
 
     IDevice* m_Device = nullptr;
+    GameEngine::Testing::HeldPipelineBuilds* m_HeldBuilds = nullptr;
     float m_CameraY = 50.0f;
     std::vector<WaterBodyBox> m_Bodies;
     bool m_BodiesConfineSurface = true;
@@ -507,6 +551,32 @@ TEST(RenderPipelineDeclareTests, WaterSurfaceDrawsTheProgramThatWritesTheSlices)
     ASSERT_TRUE(off.SurfaceDrawn) << "positive control: the water surface must draw without reflections";
     EXPECT_TRUE(off.ColorOnlyProgramRegistered) << "without reflections the surface draws the color-only program";
     EXPECT_FALSE(off.SlicesProgramRegistered) << "without reflections the surface registers no slices program";
+}
+
+// The first frame that draws the surface asks for its pipeline in the declare with the attachments of its own pass, the
+// reflection slices among them, so its record waits for no build. The device is the test's own: no earlier test has
+// built the pipeline on it.
+TEST(RenderPipelineDeclareTests, WaterSurfacePipelineIsAskedForWithTheAttachmentsOfItsPass)
+{
+    for (const bool reflections : {true, false})
+    {
+        SCOPED_TRACE(reflections ? "with reflections" : "without reflections");
+        const std::unique_ptr<IDevice> device = CreateVulkanDeviceFast();
+        if (!device)
+            GTEST_SKIP() << "No Vulkan device available";
+        {
+            GameEngine::Testing::HeldPipelineBuilds builds(*device);
+            WaterReflectionSlices rig;
+            ASSERT_TRUE(rig.Up(device.get(), reflections));
+            rig.SetHeldBuilds(&builds);
+            const WaterSliceDecl decl = rig.Declare();
+            rig.Down();
+            ASSERT_TRUE(decl.SurfaceDrawn) << "positive control: the water surface must draw";
+            ASSERT_EQ(decl.SlicesAttached, reflections ? 3u : 0u) << "positive control: the pass's slices";
+            EXPECT_TRUE(decl.SurfaceBuiltBeforeRecord) << "the record builds the surface pipeline";
+        }
+        device->Shutdown();
+    }
 }
 
 // The water is not in the depth the prepass resolves: a reflection traced from that depth starts at

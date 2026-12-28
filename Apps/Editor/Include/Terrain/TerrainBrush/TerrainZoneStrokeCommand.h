@@ -78,10 +78,14 @@ public:
 
     void Undo() override
     {
+        // A save can have given the data of the stroke another id.
+        const GUID stroked = NamedPayload();
         if (m_Created)
             DestroyZone();
         else
             RestoreZone(m_Before);
+        MarkLeftByUndo(stroked);
+        MarkLeftByUndo(m_Guid);
         Notify();
     }
 
@@ -91,6 +95,27 @@ public:
     std::size_t EstimateMemoryBytes() const override { return m_After.Payload.TexelBytesApartFrom(m_Before.Payload); }
 
 private:
+    // The data that the zone names now; null when the zone is gone.
+    GUID NamedPayload() const
+    {
+        if (!m_World || !m_World->IsValid(m_Entity))
+            return GUID::Null();
+        if (m_After.IsPaint)
+        {
+            const auto* paint = m_World->GetComponent<Components::TerrainPaintZone>(m_Entity);
+            return paint ? paint->PayloadRef.ToGuid() : GUID::Null();
+        }
+        const auto* sculpt = m_World->GetComponent<Components::TerrainSculptZone>(m_Entity);
+        return sculpt ? sculpt->PayloadRef.ToGuid() : GUID::Null();
+    }
+
+    // The data that the zone no longer names holds no stroke after an undo.
+    void MarkLeftByUndo(const GUID& payload)
+    {
+        if (m_Service && payload != NamedPayload())
+            m_Service->MarkZonePayloadLeftByUndo(payload);
+    }
+
     void DestroyZone()
     {
         if (m_World && m_Entity.IsValid() && m_World->IsValid(m_Entity))

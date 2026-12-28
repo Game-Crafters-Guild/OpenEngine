@@ -1,0 +1,66 @@
+---
+title: A lake in a basin
+description: Fill a basin with calm water at its own height, with a Fit To Banks spline extrude and the engine's Lake water material.
+---
+
+A lake at its own height is a spline extrude that fills a basin to the height of its spline, with the engine's water material on the filled surface. The water can stand at any height, above the sea or in a valley with no sea at all, and a scene can hold any number of lakes.
+
+What the lake shows:
+
+- The color deepens with the depth of the water, and you see the bed through shallow water.
+- What is under the surface bends with the ripples.
+- The surface reflects the sky and the scene's reflection probes.
+- Foam forms along the shore, where the water is shallow.
+- Ripples from a few centimeters to a few meters long travel across the surface with the scene's wind, and gusts make calmer and rougher patches drift over it. In still air the water is a mirror. The surface itself is flat and does not move.
+
+The example scene `Examples/Scenes/WaterLakeLookdev.scene` holds a lake in a basin on a plateau above the sea, with a rock at the shore, a rock under the water, a post through the waterline, a figure 1.8 m tall for scale and a 10 m block on the far bank. Its reflection probe over the lake is off. Turn it on, and the water darkens toward the banks.
+
+## Make a lake
+
+1. Make a spline in the basin. Place its points where the water is, at the height that you want the water surface to have. Two points across the basin are enough for a lake.
+2. Add the **Spline Extrude** component to the spline's entity.
+3. In **Shape**, set **Width Mode** to **Fit To Banks**. The extrude now fills the area that the ground holds at the height of the spline. Raise **Search Reach** until it covers the whole basin.
+4. In **Surface**, select the **Material** field and pick **Lake** (`Materials/Water/Lake.material`).
+
+The water level is the height of the spline's points plus **Vertical Offset**. To raise or lower the lake, move the points up or down. If the extrude reports banks that it cannot see, the water reaches the edge of **Search Reach**: increase it, or lower the level.
+
+## Change the look
+
+The Lake material is the engine's, and every lake that uses it shares it. To give a lake a look of its own, copy `Lake.material` into your project's `Assets` folder, assign the copy, and change its settings in the Inspector. A setting that the copy does not change keeps the value below. The Inspector shows the settings in the groups **Water**, **Ripples**, **Foam** and **Depth**.
+
+| Group | Setting | What it does |
+|---|---|---|
+| **Water** | **Color** | The color of deep water. |
+| **Water** | **Color From Above** | Deep water color when you look straight down. It is added to **Color**. The two defaults give dark, weakly blue water, as deep clear water looks from above. |
+| **Water** | **Shallow Color** | The tint of shallow water near the shore. |
+| **Water** | **Clarity** | How far you see into the water, in meters. Water deeper than this fades to the water color. |
+| **Water** | **Refraction** | How much the ripples bend what you see under the water. |
+| **Water** | **Roughness** | How blurred the reflections are. Ripples too small to see on screen also blur them, so the sun's glint widens in the distance. Toward a low sun the far water can then shine white over much of its width. |
+| **Ripples** | **Strength** | How much the ripples tilt the surface in a wind of 6 m/s or more: 0.5 by default, a light wind on a lake. A lighter wind gives calmer water, and still air a mirror. 0 gives a mirror-flat surface in any wind. |
+| **Ripples** | **Size** | The length of the longest ripples, in meters: 2 m by default. Shorter ripples, down to a 25th of this length, move on them. |
+| **Foam** | **Color**, **Amount** | The color of the shore foam, and how much of it forms: 0.5 by default, a thin and broken band. 0 removes the foam. |
+| **Foam** | **Shore Depth** | Foam forms where the water is shallower than this, in meters. Gusts make the band wider in some places and narrower in others. |
+| **Depth** | **From Mesh** | On: the V coordinate of the mesh's first UV set is the depth of the water in meters, as a Fit To Banks fill writes it. Turn it off for any other mesh (see below). |
+
+## Wind
+
+The ripples follow the scene's wind, the one that the [Wind Volumes](../scripting/scene-wind.mdx) set. A lake has no wind setting of its own. The ripples travel downwind and grow with the wind's steady speed, up to the full **Strength** at 6 m/s; gusts of the Wind Volume do not change them. With no Wind Volume in the scene the air is still and every lake is a mirror. Every lake takes the wind at one point: where the Game View's camera stands, or the Scene View's camera when no Game View draws, at the camera's height.
+
+The example scene has a global Wind Volume of 8 m/s. To see a calm lake, select **Wind** and set **Speed** to 0; to turn the ripples, change its **Direction**.
+
+## Water on another mesh
+
+The Lake material works on any mesh, for example a plane for a pond or a pool. A Fit To Banks fill writes the depth of the water into its mesh; another mesh has no such data. Use a copy of the Lake material with **Depth** > **From Mesh** off: the water is then deep everywhere for its color and its foam, so it shows no shore foam. What you see under the surface still fades with the distance that the view travels through the water.
+
+## Limits
+
+- **No geometric waves.** The surface stays flat and the waterline does not move. Ripples move in the shading only.
+- **No flow.** The water of a lake does not flow, and the ripples do not drift downstream.
+- **No view from under the water.** A camera below the surface of a lake does not show an underwater view.
+- **Nothing floats.** Objects do not float on a lake, and scripts cannot ask for the water height at a point.
+- **No screen-space reflection, no planar mirror.** A lake gets no screen-space reflection. It reflects the sky and the reflection probes of the scene. A reflection probe darkens the water toward the banks. It does not show a sharp image of them.
+- **No depth.** The water draws after the rest of the scene and writes no depth, so an effect that reads the scene depth after it, such as depth of field, sees the bed and not the water surface.
+
+## Cost
+
+A lake draws in the pass that draws glass, after the scene's opaque surfaces. Its pieces are instances of one draw, and it needs the copy of the scene color that glass also uses: glass and water in a view share one copy. While a lake is in the scene, that copy is made also when the lake is out of view; the lake itself then draws nothing. The water reads the scene color once and the scene depth up to five times per pixel. It needs no texture and runs no simulation.

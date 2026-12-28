@@ -107,5 +107,3 @@ and does not depend on the optional live `tent.json` report.
 Production qualification additionally needs frame-locked skinned animation,
 alpha-tested foliage, transparency/reactive shading, exposure changes, camera
 cuts, multiple frame rates, and representative hardware.
-
-Measured results and remaining qualification gaps are in [RESULTS.md](RESULTS.md).

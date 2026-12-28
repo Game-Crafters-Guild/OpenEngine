@@ -1186,6 +1186,59 @@ TEST_F(SplineRecipeInspectorTest, EveryRecipeKindShowsItsBuildState)
     EXPECT_EQ(StateText(), kPendingText);
 }
 
+// The recipe rebuilds a moment after an edit of its spline, so its state changes twice. Only the
+// recipe's section shows the state, and the spline's section can hold a row for each point.
+TEST_F(SplineRecipeInspectorTest, AStateThatDiffersFromTheShownOneRebuildsTheRecipesSectionOnly)
+{
+    Build<Components::SplineFence>();
+    parent.RemoveAllChildren();
+    std::vector<std::function<void()>> refreshCallbacks;
+    int sections = 0;
+    int inspectors = 0;
+    InspectorContext context;
+    context.Parent = &parent;
+    context.World = &world;
+    context.Entity = entity;
+    context.SimulationRefreshCallbacks = &refreshCallbacks;
+    context.RequestSectionRefresh = [&sections]() { ++sections; };
+    context.RequestInspectorRefresh = [&inspectors]() { ++inspectors; };
+
+    // With no recipe system running, the state is Pending: it differs from the shown one.
+    BuildSplineFenceInspectorInState(context, SplineRecipes::BuildState::Built, {}, {});
+    ASSERT_FALSE(refreshCallbacks.empty());
+    for (int tick = 0; tick < 2; ++tick)
+        for (const std::function<void()>& callback : refreshCallbacks)
+            callback();
+
+    EXPECT_EQ(sections, 1);
+    EXPECT_EQ(inspectors, 0) << "the change of state rebuilds the sections of the other components";
+}
+
+TEST_F(SplineRecipeInspectorTest, AnExtrudeWithOtherRowsRebuildsItsSectionOnly)
+{
+    Build<Components::SplineExtrude>();
+    parent.RemoveAllChildren();
+    std::vector<std::function<void()>> refreshCallbacks;
+    int sections = 0;
+    int inspectors = 0;
+    InspectorContext context;
+    context.Parent = &parent;
+    context.World = &world;
+    context.Entity = entity;
+    context.SimulationRefreshCallbacks = &refreshCallbacks;
+    context.RequestSectionRefresh = [&sections]() { ++sections; };
+    context.RequestInspectorRefresh = [&inspectors]() { ++inspectors; };
+    (*InspectorRegistry::Get().TryGetComponentInspector<Components::SplineExtrude>())(context);
+
+    world.GetComponentForWrite<Components::SplineExtrude>(entity)->Profile = Components::SplineExtrudeProfile::Crown;
+    for (int tick = 0; tick < 2; ++tick)
+        for (const std::function<void()>& callback : refreshCallbacks)
+            callback();
+
+    EXPECT_EQ(sections, 1);
+    EXPECT_EQ(inspectors, 0);
+}
+
 // A channel shows the rows of its cross-section and of its profile only; the region fill's rows
 // stay out of the way.
 TEST_F(SplineRecipeInspectorTest, AChannelExtrudeShowsOnlyTheRowsItsProfileUses)

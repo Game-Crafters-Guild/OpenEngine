@@ -135,10 +135,9 @@ TEST(DrawStreamLookupKey, CascadeNoneKeepsColorClassRegardlessOfDepthClass)
     EXPECT_EQ(lookup.meshKey, 4u);
 }
 
-// GE_DRAW_CONSOLIDATION=0 with the color merge off: both axes degrade to the
-// raw key fields and the published table is the per-(material, mesh) one, so
-// the resolver is byte-identical to the pre-merge lookup.
-TEST(DrawStreamLookupKey, ConsolidationOffAndMergeOffDegradeToRawAxes)
+// With no group map and no color class map, both axes are the raw key fields
+// and the published table is the per-(material, mesh) one.
+TEST(DrawStreamLookupKey, NoGroupMapAndNoColorMergeKeepTheRawAxes)
 {
     BatchRegistry registry;
     registry.OnInstanceAdded(3u, 5u, /*mirrored=*/false);

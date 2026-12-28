@@ -1,5 +1,6 @@
 #include "Paving/PavingMesh.h"
 
+#include "Paving/PavingLidPieces.h"
 #include "Paving/PavingRoadUV.h"
 #include "Paving/PavingSeam.h"
 #include "Rendering/Materials/MaterialDocument.h"
@@ -11,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace GameEngine::SplineRecipes
 {
@@ -265,7 +267,57 @@ TEST(PavingMeshTests, EachSeamOfARoadTakesTheBandDepthOfTheStripCapNearestIt)
     }
 }
 
+// Three triangles in a row: road 0 has the first two, road 1 the last.
+LidPieces ThreeTriangles()
+{
+    LidPieces pieces;
+    pieces.Points = {Vector3(0.0f, 0.0f, 0.0f), Vector3(0.0f, 0.0f, 1.0f), Vector3(1.0f, 0.0f, 0.0f),
+                     Vector3(1.0f, 0.0f, 1.0f), Vector3(2.0f, 0.0f, 0.0f)};
+    pieces.Triangles = {0, 1, 2, 2, 1, 3, 2, 3, 4};
+    pieces.TriangleMapping = {0, 0, 1};
+    return pieces;
+}
+
 } // namespace
+
+// The nearest seam of a point costs a search over every other road.
+TEST(PavingMeshTests, TheValuesOfAMappingAreAskedForAtItsOwnPointsOnceEach)
+{
+    const LidPieces pieces = ThreeTriangles();
+    std::vector<Vector2> asked;
+    const auto valueAt = [&asked](const Vector2& xz)
+    {
+        asked.push_back(xz);
+        return 10.0f + xz.x + xz.y;
+    };
+
+    // The two triangles of road 0 share two points.
+    EXPECT_EQ(ValuesOfMapping(pieces, 0, valueAt), (std::vector<float32>{10.0f, 11.0f, 11.0f, 12.0f, 0.0f}));
+    EXPECT_EQ(asked, (std::vector<Vector2>{{0.0f, 0.0f}, {0.0f, 1.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}}));
+
+    asked.clear();
+    EXPECT_EQ(ValuesOfMapping(pieces, 1, valueAt), (std::vector<float32>{0.0f, 0.0f, 11.0f, 12.0f, 12.0f}));
+    EXPECT_EQ(asked, (std::vector<Vector2>{{1.0f, 0.0f}, {1.0f, 1.0f}, {2.0f, 0.0f}}));
+}
+
+TEST(PavingMeshTests, ACutReadsTheMarginsOfItsClaimOnly)
+{
+    const std::vector<float32> every = {-0.5f, -0.5f, 0.5f, 0.5f, 1.5f};
+    std::vector<float32> claimed(every.size(), std::numeric_limits<float32>::quiet_NaN());
+    LidPieces expected = ThreeTriangles();
+    LidPieces pieces = ThreeTriangles();
+    for (const uint32 point : PointsOfMapping(pieces, 0))
+        claimed[point] = every[point];
+
+    std::vector<float32> margin = every;
+    CutAlongZero(expected, margin, 0, 2);
+    CutAlongZero(pieces, claimed, 0, 2);
+
+    EXPECT_GT(pieces.Points.size(), every.size());
+    EXPECT_TRUE(std::ranges::equal(pieces.Points, expected.Points, Mathematics::SameVector));
+    EXPECT_EQ(pieces.Triangles, expected.Triangles);
+    EXPECT_EQ(pieces.TriangleMapping, expected.TriangleMapping);
+}
 
 TEST(PavingMeshTests, SeedsPastTheFloatsWholeNumbersKeepTheirOwnPhases)
 {

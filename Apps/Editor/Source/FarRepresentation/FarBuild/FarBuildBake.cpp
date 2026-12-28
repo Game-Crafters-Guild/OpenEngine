@@ -14,9 +14,13 @@
 #include "FarRepresentation/FarBuild/FarBuildSceneRead.h"
 #include "FarRepresentation/FarRepresentationBakeService.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "Logger/Logger.h"
 #include "Rendering/Core/LodProjection.h"
+#include "SplineECS/SplineService.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <format>
 #include <future>
 #include <limits>
@@ -40,6 +44,20 @@ constexpr float kReachUnbounded = std::numeric_limits<float>::max();
 constexpr const char* kNoSwitchFailure =
     "its parts draw no triangle at their last mesh level, so it has no switch size. Give the last mesh level of those "
     "parts triangles";
+
+// One warning for the prefab instances and the subscenes of the scene `path` that have no objects to count.
+void WarnOfLostFiles(const std::filesystem::path& path, const Scene::SceneDegradation& degradation)
+{
+    const auto isLost = [](const Scene::SceneDegradation::Skip& skip)
+    { return skip.kind == Scene::SceneDegradation::SkipKind::LostFile; };
+    const auto first = std::ranges::find_if(degradation.skips, isLost);
+    if (first == degradation.skips.end())
+        return;
+    Logger::Log::Warning("Impostors: '{}' has {} prefab instances or subscenes that did not load; their placements are "
+                         "not counted. Repair the files, then build again. The first is '{}': {}",
+                         PathToUtf8(path), std::ranges::count_if(degradation.skips, isLost), first->entityId,
+                         first->message);
+}
 
 bool IsReady(AssetFuture& future)
 {
@@ -186,8 +204,11 @@ void FarBuildBake::ReadPlacements(const Scene::SceneDocument& document, Vector<G
                                   Vector<GUID>& placedPrefabs)
 {
     ECS::World world;
-    if (!Scene::InstantiateSceneDocument(world, document))
+    SplineECS::SplineService::RegisterWorldHooks(world);
+    const Scene::SceneInstantiateResult placed = Scene::InstantiateSceneDocument(world, document);
+    if (!placed)
         return;
+    WarnOfLostFiles(document.Path, placed.Degradation);
     for (const GUID& model : Engine::Renderer::FarPlacedModels(world))
         if (std::find(models.begin(), models.end(), model) == models.end() &&
             Engine::Renderer::IsImpostorOn(m_Assets.GetRegistry(), model))

@@ -63,8 +63,7 @@ constexpr float kShippedSunLux = 100000.0f;
 
 float ExpectedAnchorForLux(float lux)
 {
-    return (lux / Components::kReferenceWhiteNits) *
-           Rendering::SkySourceIlluminanceScale(Rendering::ScatteringAtmosphere());
+    return (lux / Components::kReferenceWhiteNits) * Rendering::SkySourceIlluminanceScale();
 }
 
 // The sky's brightness, in stops, relative to the scene's sun. 0 = the two agree.
@@ -123,7 +122,7 @@ TEST(SkySunAnchor, AnUnlinkedSkyTakesItsBrightnessFromTheScenesSun)
 TEST(SkySunAnchor, TheSkysSunDeliversTheLightsIlluminanceThroughAnOverheadSky)
 {
     Rendering::AtmosphereParametersGPU atmo{};
-    Rendering::SkyRenderer::FillDefaultAtmosphere(atmo, Rendering::SkyPlanet{});
+    Rendering::SkyRenderer::FillAtmosphere(atmo, Rendering::SkyPlanet{}, Rendering::SkyAerosol::CrispDay());
     double zenithTransmittance[3];
     for (int c = 0; c < 3; ++c)
         zenithTransmittance[c] = std::exp(-ZenithOpticalDepth(atmo, c));
@@ -300,7 +299,7 @@ TEST(SkySunAnchor, ASceneWithNoSunKeepsTheFallbackAndSaysSoOnce)
     ASSERT_EQ(GameEngine::TestLog::CountLinesContaining(logLines, "SkySunAnchor log-capture self test"),
               1u)
         << "the log capture is not receiving engine warnings — the count below would be a false zero";
-    logLines.clear();
+    capture.Clear();
 
     SkySunAnchorHarness harness;
     harness.AddDefaultSky();
@@ -361,7 +360,7 @@ TEST(SkySunAnchor, AGradientSkyWithNoSunSaysNothing)
         GameEngine::TestLog::CountLinesContaining(logLines, "SkySunAnchor gradient log-capture self test"),
         1u)
         << "the log capture is not receiving engine warnings — the count below would be a false zero";
-    logLines.clear();
+    capture.Clear();
 
     SkySunAnchorHarness harness;
     Components::SkyEnvironment sky{};
@@ -868,8 +867,8 @@ TEST(SkyLinkedSun, TheFogSunAtNightIsTheMoon)
 
 // ---- The planet the sky wraps ---------------------------------------------------------------------
 //
-// SkyEnvironmentSystem gives the sky the first spherical terrain's sphere that the main camera is on (with
-// no camera, the first). A planar terrain leaves the flat scene's planet, so a flat scene's sky does not change.
+// SkyEnvironmentSystem gives the sky the sphere of the spherical terrain that the main camera is on, or with no
+// camera the planet that draws. A planar terrain leaves the flat scene's planet, so a flat scene's sky does not change.
 
 namespace
 {
@@ -998,11 +997,13 @@ struct SkyPlanetScene
     }
 
     // A planet of `radius` centered at `center`; a relief amplitude above 0 adds its relief component.
-    void AddPlanet(const Mathematics::WorldPosition& center, float radius, float reliefAmplitude)
+    void AddPlanet(const Mathematics::WorldPosition& center, float radius, float reliefAmplitude,
+                   uint32 drawOrderFrame = 0u)
     {
         Components::Terrain terrain{};
         terrain.Domain = Components::TerrainDomain::Spherical;
         terrain.PlanetRadius = radius;
+        terrain.DrawOrderFrame = drawOrderFrame;
         const ECS::EntityHandle entity = Harness.World.CreateEntity();
         Harness.World.AddComponentImmediate(entity, terrain);
         if (reliefAmplitude > 0.0f)
@@ -1204,6 +1205,20 @@ TEST(SkyPlanetFromTerrain, WithNoTerrainServiceOnlyAPlanetCountsForTheSky)
     EXPECT_EQ(seen.Planet.Center, world.PlanetCenter);
 }
 
+// With no camera, the sky's planet of two is the one that draws: the terrain that extraction visited first.
+TEST(SkyPlanetFromTerrain, WithNoCameraTheSkyTakesThePlanetThatDraws)
+{
+    const Mathematics::WorldPosition drawn{20000.0, 0.0, 0.0};
+    SkyPlanetScene scene;
+    scene.AddPlanet(Mathematics::WorldPosition{}, kSmallPlanetRadiusMeters, 0.0f, 7u);
+    scene.AddPlanet(drawn, kSmallPlanetRadiusMeters, 0.0f, 5u);
+    scene.Harness.RunAndReadAnchor();
+    const Rendering::SkyPlanet& planet =
+        scene.Harness.Services.GetFeature<Engine::Renderer::SkyRenderFeature>()->GetSettings().planet;
+    EXPECT_TRUE(planet.Spherical);
+    EXPECT_EQ(planet.Center, drawn);
+}
+
 // With two planets, an eye 1 m over the second planet's deepest ground gets the second planet: its depth test
 // reads the second planet's own radius and relief, not the first planet's.
 TEST(SkyPlanetFromTerrain, AnEyeOnTheSecondOfTwoPlanetsGetsTheSecond)
@@ -1248,7 +1263,7 @@ TEST(SkyPlanetFromTerrain, AnEyeOnThePlanetOrOverItKeepsThePlanet)
 TEST(SkyPlanetFromTerrain, AScaledAtmosphereKeepsEarthsZenithOpticalDepth)
 {
     Rendering::AtmosphereParametersGPU earth{};
-    Rendering::SkyRenderer::FillDefaultAtmosphere(earth, Rendering::SkyPlanet{});
+    Rendering::SkyRenderer::FillAtmosphere(earth, Rendering::SkyPlanet{}, Rendering::SkyAerosol::CrispDay());
     EXPECT_EQ(earth.atmosphereRadius - earth.planetRadius, Rendering::SkyPlanet::kEarthAtmosphereHeightMeters);
     EXPECT_EQ(earth.rayleighScaleHeight, 8000.0f);
     EXPECT_EQ(earth.betaRayleigh[2], 33.100e-6f);
@@ -1259,10 +1274,88 @@ TEST(SkyPlanetFromTerrain, AScaledAtmosphereKeepsEarthsZenithOpticalDepth)
     small.AtmosphereHeight = small.Radius * Rendering::SkyPlanet::kEarthAtmosphereShare;
     small.Spherical = true;
     Rendering::AtmosphereParametersGPU scaled{};
-    Rendering::SkyRenderer::FillDefaultAtmosphere(scaled, small);
+    Rendering::SkyRenderer::FillAtmosphere(scaled, small, Rendering::SkyAerosol::CrispDay());
     EXPECT_NEAR(scaled.atmosphereRadius - scaled.planetRadius, 31.45f, 0.01f);
     EXPECT_EQ(scaled.planetCenter.LengthSquared(), 0.0f);
     for (int c = 0; c < 3; ++c)
         EXPECT_NEAR(ZenithOpticalDepth(scaled, c), ZenithOpticalDepth(earth, c), ZenithOpticalDepth(earth, c) * 1e-4)
             << "channel " << c;
+}
+
+// Under clear-day-anchored lux, the sun above the atmosphere stays constant at CrispDay's lift
+// across every aerosol preset while heavier aerosol dims direct sunlight on the ground at every
+// elevation (including overhead at noon), and cleaner air (Pristine) transmits more than CrispDay.
+TEST(SkySunAnchor, TopOfAtmosphereSunStaysConstantAcrossAerosolPresetsAndHazeDimsGroundLight)
+{
+    LinkedSunHarness harness(kShippedSunLux);
+    const float expectedAnchor = ExpectedAnchorForLux(kShippedSunLux);
+
+    struct Case
+    {
+        Rendering::SkyAerosolPreset Preset;
+        float CustomAod;
+    };
+    const Case cases[] = {
+        {Rendering::SkyAerosolPreset::Pristine, 0.0f},
+        {Rendering::SkyAerosolPreset::CrispDay, 0.0f},
+        {Rendering::SkyAerosolPreset::TypicalDay, 0.0f},
+        {Rendering::SkyAerosolPreset::Hazy, 0.0f},
+        {Rendering::SkyAerosolPreset::Custom, 0.40f},
+    };
+
+    float previousZenithLux = 1e9f;
+    float previous45DegLux = 1e9f;
+    float crispZenithLux = 0.0f;
+    float crisp45DegLux = 0.0f;
+    float hazyZenithLux = 0.0f;
+    float hazy45DegLux = 0.0f;
+    float pristineZenithLux = 0.0f;
+
+    for (const Case& c : cases)
+    {
+        Components::SkyEnvironment sky = harness.Rig.Sky();
+        sky.AerosolPreset = c.Preset;
+        sky.AerosolOpticalDepth = c.CustomAod;
+        // Equator equinox: 12:00 is overhead (90 deg), 09:00 is 45 deg elevation.
+        sky.TimeOfDayHours = 12.0f;
+        harness.Rig.SetSky(sky);
+
+        const float anchor = harness.Rig.RunAndReadAnchor();
+        const Rendering::SkyAerosol expectedAerosol = Rendering::ResolveSkyAerosol(c.Preset, c.CustomAod);
+        const Rendering::SkySettings& published =
+            harness.Rig.Services.GetFeature<Engine::Renderer::SkyRenderFeature>()->GetSettings();
+        EXPECT_EQ(published.aerosol, expectedAerosol);
+        EXPECT_NEAR(anchor, expectedAnchor, RelTolerance(expectedAnchor)) << Rendering::SkyAerosolPresetName(c.Preset);
+
+        const float zenithLux = Components::SkySunIlluminance::DeliveredLux(harness.Light());
+        EXPECT_LT(zenithLux, previousZenithLux) << Rendering::SkyAerosolPresetName(c.Preset);
+        previousZenithLux = zenithLux;
+
+        harness.SetHours(9.0f);
+        harness.Tick();
+        const float deg45Lux = Components::SkySunIlluminance::DeliveredLux(harness.Light());
+        EXPECT_LT(deg45Lux, previous45DegLux) << Rendering::SkyAerosolPresetName(c.Preset);
+        previous45DegLux = deg45Lux;
+
+        if (c.Preset == Rendering::SkyAerosolPreset::Pristine)
+            pristineZenithLux = zenithLux;
+        else if (c.Preset == Rendering::SkyAerosolPreset::CrispDay)
+        {
+            crispZenithLux = zenithLux;
+            crisp45DegLux = deg45Lux;
+        }
+        else if (c.Preset == Rendering::SkyAerosolPreset::Hazy)
+        {
+            hazyZenithLux = zenithLux;
+            hazy45DegLux = deg45Lux;
+        }
+    }
+
+    EXPECT_NEAR(crispZenithLux, kShippedSunLux, RelTolerance(kShippedSunLux));
+    EXPECT_GT(pristineZenithLux, kShippedSunLux * 1.045f) << "Pristine air transmits ~5.4-5.6% more overhead sun";
+    EXPECT_LT(pristineZenithLux, kShippedSunLux * 1.07f);
+    EXPECT_GT(hazyZenithLux, kShippedSunLux * 0.76f) << "Hazy (0.30) dims overhead sun by ~21%";
+    EXPECT_LT(hazyZenithLux, kShippedSunLux * 0.82f);
+    EXPECT_GT(hazy45DegLux / crisp45DegLux, 0.68f) << "Hazy (0.30) dims a 45 deg sun by ~29% relative to CrispDay";
+    EXPECT_LT(hazy45DegLux / crisp45DegLux, 0.74f);
 }

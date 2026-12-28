@@ -3,6 +3,7 @@
 #include "Assets/AssetCreation.h"
 #include "Assets/Polyhaven/PolyhavenService.h"
 #include "Assets/AssetManager.h"
+#include "Assets/AssetRegistry.h"
 #include "Assets/ModelAsset.h"
 #include "Components/Hierarchy.h"
 #include "Components/Rendering/Skybox.h"
@@ -294,8 +295,8 @@ void PolyhavenDownloadManager::PollAndProcess()
         }
 
         // A world reset while this download was in flight already destroyed the
-        // placeholder and restarted entity versions, so the cached handle now
-        // aliases an unrelated entity of the incoming scene. Forget the
+        // placeholder and can have restarted entity versions, so the cached handle
+        // can alias an unrelated entity of the incoming scene. Forget the
         // placeholder without destroying anything, and keep the finished
         // download: the file is on disk, and parking it here lets a fresh drop
         // of the same asset resolve without downloading it again.
@@ -573,7 +574,7 @@ void PolyhavenDownloadManager::ReplacePlaceholder(const CompletedDownload& dl)
         if (!allTexturesReady)
         {
             Logger::Log::Info("Polyhaven: textures not ready for '{}', retrying next frame", dl.slug);
-            am.UnloadAssetAsync(assetGuid).wait();
+            am.UnloadAsset(assetGuid);
             std::lock_guard<std::mutex> lock(m_Shared->Mutex);
             m_Shared->Completed.push_back(dl);
             return;
@@ -1023,16 +1024,11 @@ void PolyhavenDownloadManager::ProcessHDRISkyboxAssignment(const CompletedDownlo
     if (sky.HDRIIntensity <= 0.0f)
         sky.HDRIIntensity = 1.0f;
 
-    std::filesystem::path storedPath = mainFilePath;
-    if (!m_Context->AssetsRoot.empty())
-    {
-        const std::filesystem::path rel = mainFilePath.lexically_relative(m_Context->AssetsRoot);
-        if (!rel.empty() && rel != "." && rel.generic_string().rfind("..", 0) != 0)
-            storedPath = rel;
-    }
+    std::string pathString = am.GetRegistry().GetPathInSource(mainFilePath);
+    if (pathString.empty())
+        pathString = PathToUtf8(mainFilePath);
 
     const std::string guidString = guid.ToString();
-    const std::string pathString = storedPath.generic_string();
     std::memset(sky.HDRIAssetGuid, 0, sizeof(sky.HDRIAssetGuid));
     std::memset(sky.HDRIPath, 0, sizeof(sky.HDRIPath));
     std::memset(sky.Resolution, 0, sizeof(sky.Resolution));

@@ -125,6 +125,16 @@ struct DescriptorBindingMeta {
     }
 };
 
+// The engine texture set that a reflected set stands for. TextureService owns those sets, so MaterialBinder binds
+// them as they are; it builds a Reflected set from the bindings.
+enum class DescriptorSetClass : uint8_t
+{
+    Unknown,          // FinalizeSetLayout has not seen the set
+    Reflected,        // no texture set of the engine
+    BindlessTextures, // the global set: images at binding 0, samplers at binding 1
+    MaterialTextures, // one material's set under GE_COMPAT_PROFILE: images from binding 0, samplers at 64 to 71
+};
+
 struct DescriptorSetMeta {
     uint32_t Set = 0;
     std::vector<DescriptorBindingMeta> Bindings;
@@ -138,6 +148,12 @@ struct DescriptorSetMeta {
     // on-the-fly compute when it sees zero, so test setups still work
     // without an extra call.
     uint64_t BuiltLayoutHash = 0;
+
+    // ClassifyDescriptorSet of the bindings, populated by FinalizeSetLayout so that a bind compares no name.
+    // Read via ResolvedClass(), which classifies a set that skipped FinalizeSetLayout.
+    DescriptorSetClass Class = DescriptorSetClass::Unknown;
+
+    DescriptorSetClass ResolvedClass() const noexcept;
 };
 
 // FNV-1a over the binding signature (binding index, type, count, stages
@@ -178,10 +194,34 @@ inline uint64_t ComputeDescriptorSetLayoutHash(const DescriptorSetMeta& sm) noex
     return h != 0 ? h : 1ull;
 }
 
+// Finds the class by the name and the type of binding 0 (bindless_textures.glsl). The array count decides nothing:
+// reflection reports an unbounded array as 1. A combined image sampler counts as an image.
+inline DescriptorSetClass ClassifyDescriptorSet(const DescriptorSetMeta& sm) noexcept
+{
+    for (const auto& b : sm.Bindings)
+    {
+        const bool isImage = b.Type == ShaderMetaBindingType::kSampledImage ||
+                             b.Type == ShaderMetaBindingType::kCombinedImageSampler;
+        if (b.Binding != 0 || !isImage)
+            continue;
+        if (b.Name == "ge_BindlessTextures")
+            return DescriptorSetClass::BindlessTextures;
+        if (b.Name == "ge_MaterialTextures0")
+            return DescriptorSetClass::MaterialTextures;
+    }
+    return DescriptorSetClass::Reflected;
+}
+
+inline DescriptorSetClass DescriptorSetMeta::ResolvedClass() const noexcept
+{
+    return Class != DescriptorSetClass::Unknown ? Class : ClassifyDescriptorSet(*this);
+}
+
 // Convenience: finalize the precomputed fields on a single set.
 inline void FinalizeSetLayout(DescriptorSetMeta& sm) noexcept
 {
     sm.BuiltLayoutHash = ComputeDescriptorSetLayoutHash(sm);
+    sm.Class = ClassifyDescriptorSet(sm);
     for (auto& b : sm.Bindings)
         b.NameId = HashStringId(b.Name);
 }
@@ -227,6 +267,9 @@ struct ShaderMeta {
     // the composed GE_Props block reads. Empty for a program that composes no
     // declared surface (compute, post-process, packaged shaders).
     std::vector<ShaderProperty> DeclaredProperties;
+    // The package path or name that the meta was loaded from, for messages. Empty for a meta built
+    // in memory. Not stored in a package.
+    std::string SourceName;
 };
 
 // The index and the reflected type of the set 0 binding that has this name. False when set 0

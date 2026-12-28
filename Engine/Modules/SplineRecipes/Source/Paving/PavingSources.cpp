@@ -52,25 +52,14 @@ std::string_view NameOf(const ECS::World& world, ECS::EntityHandle entity)
     return name ? name->View() : std::string_view("a spline");
 }
 
-struct SplineRead
-{
-    const Spline::SplineData* Data = nullptr;
-    // The spline's placement in the build frame of the group that reads it (PavingGroup::Anchor).
-    Matrix4x4 FrameMatrix;
-    SplineObservedInputs Observed{};
-    // The strip the spline sweeps, if it has one: a road's width is the top of its strip.
-    std::optional<Components::SplineExtrude> Strip;
-};
-
-// The rank keys of spline `entity`, whose sampled curve is `curve`.
-PavingRank RankOf(const ECS::World& world, ECS::EntityHandle entity, const PavingRoadCurve& curve)
+// The rank keys of `road`, whose sampled curve is `curve`.
+PavingRank RankOf(const PavingRoadRead& road, const PavingRoadCurve& curve)
 {
     PavingRank rank;
     rank.LengthMeters = curve.Length;
     rank.FirstPoint = Vector2(curve.Points.front().x, curve.Points.front().z);
-    if (const auto* tag = world.GetComponent<Components::SceneEntityTag>(entity))
-        rank.SceneId = std::string(tag->View());
-    rank.Entity = entity;
+    rank.SceneId = road.SceneId;
+    rank.Entity = road.Road;
     return rank;
 }
 
@@ -85,59 +74,55 @@ public:
 
     const Mathematics::WorldPosition& Anchor() const { return m_Group.Anchor; }
 
-    // Records the rank keys of road `entity` once.
-    void RecordRank(ECS::EntityHandle entity, const PavingRoadCurve& curve)
-    {
-        const bool known = std::any_of(m_Group.RoadRanks.begin(), m_Group.RoadRanks.end(),
-                                       [entity](const PavingRank& rank) { return rank.Entity == entity; });
-        if (!known)
-            m_Group.RoadRanks.push_back(RankOf(m_World, entity, curve));
-    }
+    const PavingRoadRead& Road(uint32 index) const { return m_Group.Roads[index]; }
 
-    std::optional<SplineRead> Read(ECS::EntityHandle entity)
+    // The index of spline `entity` in PavingGroup::Roads; none when it has no curve.
+    std::optional<uint32> Read(ECS::EntityHandle entity)
     {
         const auto found = std::find_if(m_Read.begin(), m_Read.end(),
                                         [entity](const auto& entry) { return entry.first == entity; });
         if (found != m_Read.end())
-            return found->second.Data ? std::optional<SplineRead>(found->second) : std::nullopt;
-        SplineRead read;
+            return found->second;
+        PavingRoadRead read;
+        read.Road = entity;
+        const PavingSplineObservation observation = ObservePavingSpline(m_World, entity);
         auto* service = SplineECS::SplineService::TryGet();
         const auto* spline = m_World.GetComponent<Components::SplineComponent>(entity);
         const auto* transform = m_World.GetComponent<Components::WorldTransform>(entity);
         if (service && spline && transform && m_World.IsValid(entity))
         {
-            // The gate sees the spline in its own frame, so a move under a 32-bit step of the group's frame
-            // still builds again.
-            const Mathematics::WorldPosition own = transform->GetPosition().FrameAnchor();
-            const Matrix4x4 ownMatrix = transform->ToMatrix4x4(transform->GetPosition() - own);
-            read.Observed =
-                ObserveSpline(*service, spline->SplineDataIndex, spline->SplineDataGeneration, own, ownMatrix);
-            read.FrameMatrix = own == m_Group.Anchor ? ownMatrix
-                                                     : transform->ToMatrix4x4(transform->GetPosition() - m_Group.Anchor);
+            const SplineObservedInputs& own = observation.Spline;
+            read.FrameMatrix = own.Anchor == m_Group.Anchor
+                                   ? own.FrameMatrix
+                                   : transform->ToMatrix4x4(transform->GetPosition() - m_Group.Anchor);
             const Spline::SplineData* data =
                 service->GetSplineData(SplineECS::SplineHandle(spline->SplineDataIndex, spline->SplineDataGeneration));
             if (data && data->IsValid() && data->TotalArcLength > 0.0f)
-                read.Data = data;
-            if (const auto* strip = m_World.GetComponent<Components::SplineExtrude>(entity))
-                read.Strip = *strip;
+                read.Live = data;
+            read.Strip = observation.Strip;
         }
-        if (read.Data)
+        std::optional<uint32> index;
+        if (read.Live)
         {
-            for (const Spline::SplineControlPoint& knot : read.Data->Points)
+            for (const Spline::SplineControlPoint& knot : read.Live->Points)
                 m_Group.CeilingY = std::max(m_Group.CeilingY, read.FrameMatrix.TransformPoint(knot.Position).y);
             m_Group.Bounds.Expand(
                 RunFrameBounds(*service, spline->SplineDataIndex, spline->SplineDataGeneration, read.FrameMatrix));
+            if (const auto* tag = m_World.GetComponent<Components::SceneEntityTag>(entity))
+                read.SceneId = std::string(tag->View());
+            index = static_cast<uint32>(m_Group.Roads.size());
+            m_Group.Roads.push_back(std::move(read));
         }
-        m_Splines.push_back({entity, read.Observed, read.Strip});
-        m_Read.emplace_back(entity, read);
-        return read.Data ? std::optional<SplineRead>(read) : std::nullopt;
+        m_Splines.push_back(observation);
+        m_Read.emplace_back(entity, index);
+        return index;
     }
 
 private:
     ECS::World& m_World;
     PavingGroup& m_Group;
     std::vector<PavingSplineObservation>& m_Splines;
-    std::vector<std::pair<ECS::EntityHandle, SplineRead>> m_Read;
+    std::vector<std::pair<ECS::EntityHandle, std::optional<uint32>>> m_Read;
 };
 
 // A road's half-width at a station, in meters before the road's scale: the top of its strip where it has one
@@ -160,11 +145,11 @@ RoadHalfWidth RoadHalfWidthOf(const Components::SplineExtrude* strip)
     return RoadHalfWidth{atZero, SplineExtrudeController::StripTopHalfWidth(*strip, 1.0f) - atZero};
 }
 
-PavingRoadCurve SampleCurve(ECS::EntityHandle entity, const SplineRead& read)
+PavingRoadCurve SampleCurve(const PavingRoadRead& read)
 {
-    const Spline::SplineData& data = *read.Data;
+    const Spline::SplineData& data = read.Data();
     PavingRoadCurve curve;
-    curve.Road = entity;
+    curve.Road = read.Road;
     curve.Closed = data.IsEffectivelyClosed();
     const float32 scale = Spline::ArcLengthScale(read.FrameMatrix);
     const RoadHalfWidth halfWidth = RoadHalfWidthOf(read.Strip ? &*read.Strip : nullptr);
@@ -185,12 +170,12 @@ PavingRoadCurve SampleCurve(ECS::EntityHandle entity, const SplineRead& read)
 
 // A closed spline's ring on the ground, counter-clockwise from above: a linear spline's knots, a
 // curved one's samples.
-SG::AreaRing ClosedRing(const SplineRead& read, const PavingRoadCurve& curve)
+SG::AreaRing ClosedRing(const PavingRoadRead& read, const PavingRoadCurve& curve)
 {
     SG::AreaRing ring;
-    if (read.Data->Type == Spline::SplineType::Linear)
+    if (read.Data().Type == Spline::SplineType::Linear)
     {
-        for (const Spline::SplineControlPoint& knot : read.Data->Points)
+        for (const Spline::SplineControlPoint& knot : read.Data().Points)
         {
             const Vector3 point = read.FrameMatrix.TransformPoint(knot.Position);
             ring.emplace_back(point.x, point.z);
@@ -248,30 +233,23 @@ bool IsPavingArm(const SplineECS::SplineNode& node, uint32 a, ECS::EntityHandle 
     return node.Kind != SplineECS::SplineNodeKind::Entry || node.Arms[a].Member != paving;
 }
 
-// The arms the junction `node` gives a paving on `self`: on an Area, the entering road's;
+// Reads the roads of the arms that the junction `node` gives a paving on `self`: on an Area, the entering road's;
 // on a Road, every arm of the junction. Each arm records `junction`, the junction's index.
-void AddJunctionArms(SplineReader& reader, const SplineECS::SplineNode& node, ECS::EntityHandle self,
-                     uint32 junction, PavingSource& source)
+std::vector<PavingSourceReads::Arm> ReadJunctionArms(SplineReader& reader, const SplineECS::SplineNode& node,
+                                                     ECS::EntityHandle self, uint32 junction)
 {
+    std::vector<PavingSourceReads::Arm> arms;
     const Vector3 nodePosition = node.Position - reader.Anchor();
-    const Vector2 nodeXZ(nodePosition.x, nodePosition.z);
     for (uint32 a = 0; a < node.ArmCount; ++a)
     {
         const SplineECS::SplineNodeArm& arm = node.Arms[a];
         if (!IsPavingArm(node, a, self))
             continue;
-        const std::optional<SplineRead> read = reader.Read(arm.Member);
-        if (!read)
-            continue;
-        const PavingRoadCurve curve = SampleCurve(arm.Member, *read);
-        reader.RecordRank(arm.Member, curve);
-        SG::PavedArm built = BuildPavedArm(curve, MemberArcLength(node, arm.Member), arm.Direction, nodeXZ);
-        if (built.Stations.size() < 2u)
-            continue;
-        source.Arms.push_back(std::move(built));
-        source.ArmRoads.push_back(arm.Member);
-        source.ArmJunctions.push_back(junction);
+        if (const std::optional<uint32> road = reader.Read(arm.Member))
+            arms.push_back({*road, junction, MemberArcLength(node, arm.Member), arm.Direction,
+                            Vector2(nodePosition.x, nodePosition.z)});
     }
+    return arms;
 }
 
 // Whether `recipe` lists `spline` as an Exclude member.
@@ -473,25 +451,15 @@ std::vector<PavingMembers> GroupPavings(const ECS::World& world, const SplineECS
     return merged;
 }
 
-// Reads the roads of the junction `node` for the gate, as AddJunctionArms reads them.
-void ObserveJunctionArms(SplineReader& reader, const SplineECS::SplineNode& node, ECS::EntityHandle self)
-{
-    for (uint32 a = 0; a < node.ArmCount; ++a)
-    {
-        if (IsPavingArm(node, a, self))
-            reader.Read(node.Arms[a].Member);
-    }
-}
-
 // Reads `entity`, a paving of the group that `reader` reads into, into `out`.
-void GatherPaving(ECS::World& world, bool full, const SplineECS::SplineNetwork* network, ECS::EntityHandle entity,
+void GatherPaving(ECS::World& world, const SplineECS::SplineNetwork* network, ECS::EntityHandle entity,
                   SplineReader& reader, PavingWorld& out)
 {
     // A paving finds its junctions through the network: off it, it paves nothing.
     const auto* member = world.GetComponent<Components::SplineNetworkMember>(entity);
     const Components::SplineNetworkMemberKind kind = member ? member->Kind : Components::SplineNetworkMemberKind::Road;
     PavingCandidate candidate;
-    if (!member && full)
+    if (!member)
         candidate.Notices.push_back(std::format(
             "{} is not a network member, so it finds no junction. Add Spline Network Member to it.", NameOf(world, entity)));
     candidate.Entity = entity;
@@ -499,24 +467,20 @@ void GatherPaving(ECS::World& world, bool full, const SplineECS::SplineNetwork* 
     candidate.Recipe = SanitizePavingRecipe(candidate.Authored);
     PavingSource source;
     source.Entity = entity;
-    const std::optional<SplineRead> self = reader.Read(entity);
-    if (!self)
+    PavingSourceReads reads;
+    reads.Own = reader.Read(entity);
+    if (!reads.Own)
     {
         out.Candidates.push_back(std::move(candidate));
         out.Sources.push_back(std::move(source));
+        out.SourceReads.push_back(std::move(reads));
         return;
     }
-    candidate.FrameMatrix = self->FrameMatrix;
+    candidate.FrameMatrix = reader.Road(*reads.Own).FrameMatrix;
     const bool isArea = kind == Components::SplineNetworkMemberKind::Area;
     const bool areaGradesGround =
         isArea && Components::ResolveGroundAuthority(candidate.Recipe) != Components::SplineGroundAuthority::None;
-    if (full)
-    {
-        const PavingRoadCurve selfCurve = SampleCurve(entity, *self);
-        source.Rank = RankOf(world, entity, selfCurve);
-        if (isArea && selfCurve.Closed)
-            source.Outline = ClosedRing(*self, selfCurve);
-    }
+    reads.HasOutline = isArea && reader.Road(*reads.Own).Data().IsEffectivelyClosed();
 
     const Components::SplinePaving& recipe = candidate.Recipe;
     source.BorderWidth = recipe.BorderWidth;
@@ -529,11 +493,8 @@ void GatherPaving(ECS::World& world, bool full, const SplineECS::SplineNetwork* 
             source.UnpavedRoads.push_back(entry.Entity);
             continue;
         }
-        const std::optional<SplineRead> read =
-            world.IsValid(entry.Entity) ? reader.Read(entry.Entity) : std::nullopt;
-        if (!full)
-            continue;
-        if (!read || !read->Data->IsEffectivelyClosed())
+        const std::optional<uint32> read = world.IsValid(entry.Entity) ? reader.Read(entry.Entity) : std::nullopt;
+        if (!read || !reader.Road(*read).Data().IsEffectivelyClosed())
         {
             candidate.Notices.push_back(std::format(
                 "A spline that {} leaves out is not a closed spline in this scene. Switch its row on under "
@@ -541,7 +502,7 @@ void GatherPaving(ECS::World& world, bool full, const SplineECS::SplineNetwork* 
                 NameOf(world, entity)));
             continue;
         }
-        source.Excludes.push_back(ClosedRing(*read, SampleCurve(entry.Entity, *read)));
+        reads.Excludes.push_back(*read);
         source.UnpavedRoads.push_back(entry.Entity);
     }
 
@@ -554,11 +515,6 @@ void GatherPaving(ECS::World& world, bool full, const SplineECS::SplineNetwork* 
             const bool refused = RefusesJoin(*node, areaGradesGround);
             out.Junctions.push_back((uint64{node->Id} << 8) | (uint64{static_cast<uint8>(node->Kind)} << 1) |
                                     (refused ? 1u : 0u));
-            if (!full)
-            {
-                ObserveJunctionArms(reader, *node, entity);
-                continue;
-            }
             const ECS::EntityHandle other = node->Members[0] == entity ? node->Members[1] : node->Members[0];
             PavingJunctionStatus& junction = candidate.Junctions.emplace_back();
             junction.NodeId = node->Id;
@@ -566,28 +522,104 @@ void GatherPaving(ECS::World& world, bool full, const SplineECS::SplineNetwork* 
             junction.Road = other;
             junction.RoadMeters = MemberArcLength(*node, other);
             const uint32 junctionIndex = static_cast<uint32>(candidate.Junctions.size() - 1u);
+            bool pavesArms = true;
             if (refused)
             {
                 junction.State = PavingJunctionState::HeightsDiffer;
                 junction.RoadAboveMeters = RoadAboveMeters(*node, other);
                 candidate.Notices.push_back(SplitLevelNotice(world, *node, other, entity));
                 // The outline is cut under the road, so the road keeps its own height and shares no surface.
-                if (source.Outline.empty())
-                    continue;
-                source.UnpavedRoads.push_back(other);
+                if (reads.HasOutline)
+                    source.UnpavedRoads.push_back(other);
+                pavesArms = reads.HasOutline;
             }
             else if (IsExcluded(recipe, other))
             {
                 junction.State = PavingJunctionState::CutOut;
             }
-            AddJunctionArms(reader, *node, entity, junctionIndex, source);
+            // The roads of a refused junction are read too: the gate then follows the height that the notice states.
+            const std::vector<PavingSourceReads::Arm> arms = ReadJunctionArms(reader, *node, entity, junctionIndex);
+            if (pavesArms)
+                reads.Arms.insert(reads.Arms.end(), arms.begin(), arms.end());
         }
     }
     out.Candidates.push_back(std::move(candidate));
     out.Sources.push_back(std::move(source));
+    out.SourceReads.push_back(std::move(reads));
+}
+
+// The curves of a group's roads, each sampled when it is first asked for.
+class RoadCurves
+{
+public:
+    explicit RoadCurves(const std::vector<PavingRoadRead>& roads) : m_Roads(roads), m_Curves(roads.size()) {}
+
+    const PavingRoadCurve& Of(uint32 road)
+    {
+        if (!m_Curves[road])
+            m_Curves[road] = SampleCurve(m_Roads[road]);
+        return *m_Curves[road];
+    }
+
+    SG::AreaRing RingOf(uint32 road) { return ClosedRing(m_Roads[road], Of(road)); }
+
+private:
+    const std::vector<PavingRoadRead>& m_Roads;
+    std::vector<std::optional<PavingRoadCurve>> m_Curves;
+};
+
+// Fills what `source`, a source of `group`, takes from the curves of its roads.
+void SampleSource(const PavingSourceReads& reads, RoadCurves& curves, PavingGroup& group, PavingSource& source)
+{
+    source.Outline.clear();
+    source.Arms.clear();
+    source.ArmRoads.clear();
+    source.ArmJunctions.clear();
+    source.Excludes.clear();
+    if (!reads.Own)
+        return;
+    source.Rank = RankOf(group.Roads[*reads.Own], curves.Of(*reads.Own));
+    if (reads.HasOutline)
+        source.Outline = curves.RingOf(*reads.Own);
+    for (const uint32 excluded : reads.Excludes)
+        source.Excludes.push_back(curves.RingOf(excluded));
+    for (const PavingSourceReads::Arm& arm : reads.Arms)
+    {
+        const PavingRoadRead& road = group.Roads[arm.Road];
+        const PavingRoadCurve& curve = curves.Of(arm.Road);
+        const bool ranked = std::any_of(group.RoadRanks.begin(), group.RoadRanks.end(),
+                                        [&road](const PavingRank& rank) { return rank.Entity == road.Road; });
+        if (!ranked)
+            group.RoadRanks.push_back(RankOf(road, curve));
+        SG::PavedArm built = BuildPavedArm(curve, arm.ArcLengthMeters, arm.Direction, arm.Node);
+        if (built.Stations.size() < 2u)
+            continue;
+        source.Arms.push_back(std::move(built));
+        source.ArmRoads.push_back(road.Road);
+        source.ArmJunctions.push_back(arm.Junction);
+    }
 }
 
 } // namespace
+
+PavingSplineObservation ObservePavingSpline(const ECS::World& world, ECS::EntityHandle entity)
+{
+    PavingSplineObservation observation;
+    observation.Entity = entity;
+    const auto* service = SplineECS::SplineService::TryGet();
+    if (!service || !world.IsValid(entity))
+        return observation;
+    const auto* spline = world.GetComponent<Components::SplineComponent>(entity);
+    const auto* transform = world.GetComponent<Components::WorldTransform>(entity);
+    if (!spline || !transform)
+        return observation;
+    const Mathematics::WorldPosition own = transform->GetPosition().FrameAnchor();
+    observation.Spline = ObserveSpline(*service, spline->SplineDataIndex, spline->SplineDataGeneration, own,
+                                       transform->ToMatrix4x4(transform->GetPosition() - own));
+    if (const auto* strip = world.GetComponent<Components::SplineExtrude>(entity))
+        observation.Strip = *strip;
+    return observation;
+}
 
 bool JunctionHeightsDiffer(const SplineECS::SplineNode& node, const PavingJunctionStatus* junction)
 {
@@ -599,9 +631,32 @@ std::string NothingToPaveNotice(std::string_view name)
     return std::format("Nothing to pave: {} meets no other road. Draw a road across or into it.", name);
 }
 
-PavingWorld GatherPavings(ECS::World& world, PavingGatherDepth depth)
+void CopyRoads(PavingWorld& pavings)
 {
-    const bool full = depth == PavingGatherDepth::Full;
+    for (PavingGroup& group : pavings.Groups)
+    {
+        for (PavingRoadRead& road : group.Roads)
+        {
+            if (!road.Copy)
+                road.Copy = *road.Live;
+            road.Live = nullptr;
+        }
+    }
+}
+
+void SamplePavingRoads(PavingWorld& pavings)
+{
+    for (PavingGroup& group : pavings.Groups)
+    {
+        group.RoadRanks.clear();
+        RoadCurves curves(group.Roads);
+        for (uint32 i = group.First; i < group.First + group.Count; ++i)
+            SampleSource(pavings.SourceReads[i], curves, group, pavings.Sources[i]);
+    }
+}
+
+PavingWorld GatherPavings(ECS::World& world)
+{
     PavingWorld out;
     auto* network = SplineECS::SplineNetwork::TryGet();
     std::vector<ECS::EntityHandle> pavings;
@@ -618,7 +673,7 @@ PavingWorld GatherPavings(ECS::World& world, PavingGatherDepth depth)
         group.CeilingY = -std::numeric_limits<float32>::max();
         SplineReader reader(world, group, out.Splines);
         for (const uint32 paving : members.Pavings)
-            GatherPaving(world, full, network, pavings[paving], reader, out);
+            GatherPaving(world, network, pavings[paving], reader, out);
         group.Count = static_cast<uint32>(out.Candidates.size()) - group.First;
     }
     // Each group observes a road it reads, in the road's own frame: two groups give the same observation.

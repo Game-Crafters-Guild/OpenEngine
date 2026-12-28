@@ -37,7 +37,7 @@ MeshLODGeometry ResolveMeshLODGeometry(const Mesh& mesh) {
     }
     result.Bounds = result.ReferenceBounds;
     result.LevelCount = 1;
-    const uint32 declared = std::min(mesh.LODCount(), MeshLODConfig::kMaxLODs);
+    const uint32 declared = std::min(mesh.LODCount(), MeshLODConfig::kMaxChainLODs);
     // Resolve the drawable prefix before examining blocks; unused blocks must
     // not expand bounds or reject an otherwise valid chain.
     while (result.LevelCount < declared && !mesh.LODIndices(result.LevelCount).empty())
@@ -48,10 +48,9 @@ MeshLODGeometry ResolveMeshLODGeometry(const Mesh& mesh) {
     bool own = false;
     for (uint32 level = 1; level < result.LevelCount; ++level)
         own |= level <= mesh.ExtraLODVertices.size() && !mesh.ExtraLODVertices[level - 1].empty();
-    // Own-vertex levels carry the Vertex-interleaved attributes plus an aligned
-    // per-level RGBA block. The remaining parallel streams address only LOD0's
-    // vertex block; per-level support for one of them must land here and in
-    // upload together, which is why both ask the same predicate.
+    // Own-vertex levels carry the Vertex-interleaved attributes plus aligned
+    // per-level RGBA, joint, weight and UV1..UV7 blocks. Shapes address only
+    // LOD0's vertex block. The upload asks the same predicate.
     if (own && !mesh.OwnVertexLODStreamsSupported()) {
         result.LevelCount = 1;
         result.Issue = MeshLODGeometryIssue::UnsupportedStreams;

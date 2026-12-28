@@ -189,7 +189,7 @@ Reusable building blocks (math, sampling, lighting helpers) live in `.glsl` file
 | Root | Purpose |
 |---|---|
 | `Engine/Modules/Rendering/Shaders/Graph/Nodes/**/*.glsl` | Engine-provided nodes. Ships with the engine. |
-| `<project>/Assets/Shaders/GraphNodes/**/*.glsl` | Project-provided nodes: not scanned yet, so a project's node files do not reach the graph. Tracked by issue #3928. |
+| `<project>/Assets/Shaders/GraphNodes/**/*.glsl` | Project-provided nodes: not scanned yet, so a project's node files do not reach the graph. |
 
 A helper file contains one or more tagged GLSL functions. There is no per-file opt-in tag: files in the engine root that contain at least one `@sgnode` are picked up by the reflector. Files without any tagged function are ignored.
 
@@ -235,6 +235,8 @@ Every function with an `@sgnode` tag **must** be named `SG_<Identifier>`. The re
 
 ### 4.3 Helper-file annotation reference
 
+Helper files use `//` line comments only (not `/* */` block comments), and file-level tags sit in the first comment block before any code or `@sgnode` tag.
+
 #### File-level (optional, applies to all nodes in the file unless overridden)
 
 | Tag | Value | Purpose |
@@ -255,7 +257,7 @@ Every function with an `@sgnode` tag **must** be named `SG_<Identifier>`. The re
 | `@keywords` | space-separated tokens | optional | Extra search terms. |
 | `@deprecated` | quoted reason | optional | Node still loads but is hidden from the palette and shows a warning. |
 | `@pure` | *flag* | optional | Documents the helper author’s intent. The current graph compiler does not use this annotation for CSE or constant folding (§8.2). |
-| `@stage` | `fragment` · `vertex` · `any` | optional | Default `any`. Records the stage the node is written for; the current graph compiler does not read it (see §7.3). A node wired into both stacks emits its body in **both** SPIR-V modules; there is no cross-stage sharing. |
+| `@stage` | `fragment` · `vertex` · `any` | optional | Default `any`. Records the stage the node is written for. Materialization wraps a helper file `#include` in `#ifdef GE_STAGE_VERTEX` or `#ifndef GE_STAGE_VERTEX` when every referenced node from that file shares one stage (see §7.3). A node wired into both stacks emits its body in **both** SPIR-V modules, with no cross-stage sharing. |
 
 :::caution[A node wired into both stages]
 
@@ -342,7 +344,7 @@ A graph almost always needs world position, UV, normal, tangent, time, etc. The 
 
 For a distance or a direction to the camera, use **ViewVector**.
 
-**ViewVector** goes from the surface point to the camera, in meters, and is not normalized: its length is the distance to the camera, and `normalize(ViewVector)` is **ViewDirection**. It is exact at any distance from the world origin. **WorldPosition** and **CameraPosition** are in world meters as 32-bit values, so they lose precision far from the world origin: 300 km out they are on a grid of about 3 cm, and `CameraPosition - WorldPosition` is that coarse. In the fragment stage, CameraPosition is WorldPosition plus ViewVector, so it has the rounding of WorldPosition: far from the world origin, its value can change by a few centimeters from one pixel to the next. Use **WorldPosition** for a pattern fixed to the world (noise, a triplanar projection).
+**ViewVector** goes from the surface point to the camera, in meters, and is not normalized: its length is the distance to the camera, and `normalize(ViewVector)` is **ViewDirection**. It is exact at any distance from the world origin. **WorldPosition** and **CameraPosition** are in world meters as 32-bit values, so they lose precision far from the world origin: 300 km out they are on a grid of about 3 cm, and `CameraPosition - WorldPosition` is that coarse. In the fragment stage, CameraPosition is WorldPosition plus ViewVector, so it has the rounding of WorldPosition: far from the world origin, its value can change by a few centimeters from one pixel to the next. Use **WorldPosition** for a pattern fixed to the world (noise, a triplanar projection). For a Triplanar Texture node, leave Position unconnected: the node then keeps its world pattern at any distance. A connected WorldPosition loses precision far from the world origin.
 
 ViewVector and CameraPosition are also available in the vertex stage, with the same meaning. There, ViewVector starts at the vertex before the graph's position offset, and CameraPosition is the camera's position in world space, built as the eye relative to the render origin plus the render origin. Far from the world origin, the vertex-stage CameraPosition has the precision of a 32-bit world position.
 
@@ -432,7 +434,7 @@ Each helper node's `@stage` tag records which sink it is written for:
 - `@stage fragment`: anything that uses `texture()` with auto-LOD, `dFdx`/`dFdy`, `gl_FragCoord`, screen-space data.
 - `@stage vertex`: rare; most vertex work is plain math. Use when a node reads a vertex-stage-only resource.
 
-The current graph compiler does not read the tag and does not check a node's stage when the graph is validated: a fragment-only node wired into the vertex sink is not rejected by the graph, and whatever the vertex shader's compile makes of it is the result. For vertex-side displacement maps, use `SG_SampleTexture2DLOD`, which takes an explicit `lod` parameter and emits `textureLod()`. `SG_SampleTexture2D` uses `texture()`, which needs implicit derivatives.
+Node reflection reads `@stage` onto each reflected overload, and surface materialization wraps a helper file `#include` in `#ifdef GE_STAGE_VERTEX` (for `vertex`-only files) or `#ifndef GE_STAGE_VERTEX` (for `fragment`-only files) so stage-specific declarations stay out of the other stage. When a graph references nodes from one file across both stages, the file stays unguarded. Graph validation does not check a node's stage when an edge connects to a sink. A fragment-only node wired into the vertex sink fails during shader compilation instead. For vertex-side displacement maps, use `SG_SampleTexture2DLOD`, which takes an explicit `lod` parameter and emits `textureLod()`. `SG_SampleTexture2D` uses `texture()`, which needs implicit derivatives.
 
 ## 8. Compilation pipeline
 
@@ -539,7 +541,7 @@ The editor reflects the helper files when it first needs the node library and ke
 ## 10. Worked example: triplanar ground + wind sway
 
 :::caution[Project node folders are not scanned yet]
-The two helper files below are shown at project paths, where a project's own nodes will live. The engine reads node files only from `Engine/Modules/Rendering/Shaders/Graph/Nodes/` today. Scanning a project's `Assets/Shaders/GraphNodes/` is tracked by issue #3928.
+The two helper files below are shown at project paths, where a project's own nodes will live. The engine reads node files only from `Engine/Modules/Rendering/Shaders/Graph/Nodes/` today. It does not scan a project's `Assets/Shaders/GraphNodes/` yet.
 :::
 
 ### 10.1 Helper file: `Assets/Shaders/GraphNodes/mapping/triplanar.glsl`

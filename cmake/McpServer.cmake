@@ -25,6 +25,7 @@ function(ge_add_mcp_server_target)
 
     file(GLOB_RECURSE mcp_sources CONFIGURE_DEPENDS LIST_DIRECTORIES false
         "${mcp_directory}/src/*")
+    ge_track_file_list(mcp_sources mcp-server-sources)
     set(server_entry "${mcp_directory}/dist/index.js")
     add_custom_command(
         OUTPUT "${server_entry}"

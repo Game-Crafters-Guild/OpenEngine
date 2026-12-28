@@ -155,9 +155,9 @@ struct NavigationSurface
     // @ge-hidden
     // [DoNotSerialize]
     bool SettingsChanged = false;
-    // The map holds the tiles or cells of a completed bake. They serve agents while a rebake runs,
-    // waits or fails; a bake into an empty map (the first, or a new layout or Mode) clears it until
-    // the bake completes.
+    // The map holds a completed bake, or the tiles of Baked Data. They serve agents while a bake runs, waits
+    // or fails; a bake into an empty map, or one with a new layout or Mode, clears it until the bake
+    // completes.
     // @ge-hidden
     // [DoNotSerialize]
     bool MapHoldsBake = false;

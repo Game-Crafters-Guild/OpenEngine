@@ -51,8 +51,9 @@ struct ErosionParams
     // This is what makes gullies branch rather than repeat.
     float32 GullyWeight;
 
-    // 0 = triangle-wave gullies, constant slope from ridge to crease, which
-    // branch at sharp angles. 1 = pure sine, rounded ridges and gentle creases.
+    // How the finer gullies branch. 0 = they run straight and meet the coarser
+    // ones at sharp angles. 1 = they bend and curl where they branch off,
+    // and fewer of them reach the coarser ridges.
     float32 EdgeRounding;
 
     // How completely gullies fade out at peaks and valleys, where the flow

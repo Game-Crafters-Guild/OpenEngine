@@ -4,6 +4,7 @@
 #include "JobChannelState.h"
 #include "JobSystem/TaskDependencyGraph.h"
 #include "JobSystem/TaskSlabPool.h"
+#include "TaskSlabProvisioning.h"
 #include "Memory/ScratchScope.h"
 #include "Platform/Thread.h"
 #include <algorithm>
@@ -66,6 +67,7 @@ namespace
         // The class given at publish (or the channel), which the deferred
         // execution runs the body as.
         const char* Channel;
+        uint64 ChannelId;
         JobPriority Class;
     };
 
@@ -186,6 +188,7 @@ WorkStealingThreadPool::JobBodyScope::JobBodyScope(JobContext context)
     // outermost body of that context has run, as the hang watchdog reads it.
     const bool timed = context.Channel != nullptr || context.Class == JobPriority::Background;
     const bool sameContext = m_Enclosing.Depth > 0 && m_Enclosing.Context.Channel == context.Channel &&
+                             m_Enclosing.Context.ChannelId == context.ChannelId &&
                              m_Enclosing.Context.Class == context.Class;
     m_State.Context = context;
     m_State.SinceNs = !timed ? 0 : sameContext ? m_Enclosing.SinceNs : SteadyClockNs();
@@ -214,6 +217,26 @@ WorkStealingThreadPool::JobBodyScope::~JobBodyScope() {
     }
 }
 
+WorkStealingThreadPool::HeldChannelScope::HeldChannelScope(uint64 channelId) {
+    if (channelId != 0) {
+        m_State = &CurrentJobState();
+        m_Node.ChannelId = channelId;
+        m_Node.Previous = m_State->HeldChannels;
+        m_State->HeldChannels = &m_Node;
+    }
+}
+
+WorkStealingThreadPool::HeldChannelScope::~HeldChannelScope() {
+    Reset();
+}
+
+void WorkStealingThreadPool::HeldChannelScope::Reset() {
+    if (m_State != nullptr) {
+        m_State->HeldChannels = m_Node.Previous;
+        m_State = nullptr;
+    }
+}
+
 WorkStealingThreadPool::JobContext WorkStealingThreadPool::CallerContext() {
     const ThreadJobState& state = CurrentJobState();
     return state.Depth > 0 ? state.Context : ComputeContext(JobPriority::Normal);
@@ -235,6 +258,19 @@ const char* WorkStealingThreadPool::GetCurrentJobForTests() {
 WorkStealingThreadPool::ThreadJobState& WorkStealingThreadPool::CurrentJobState() {
     ThreadJobState* state = s_JobState;
     return state != nullptr ? *state : s_OwnJobState;
+}
+
+bool WorkStealingThreadPool::IsHoldingChannel(uint64 channelId) {
+    if (channelId == 0) {
+        return false;
+    }
+    for (const HeldChannelNode* node = CurrentJobState().HeldChannels;
+         node != nullptr; node = node->Previous) {
+        if (node->ChannelId == channelId) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // CleanupTaskData() pushes here without a lock; the same thread drains at its next GetOrCreateTaskData()
@@ -346,6 +382,12 @@ WorkStealingThreadPool::WorkStealingThreadPool(size_t numThreads, size_t blockin
     // Start worker threads with dependency-aware loop
     for (size_t i = 0; i < numThreads; ++i) {
         workers[i]->Thread = std::thread(&WorkStealingThreadPool::DependencyAwareWorkerLoop, this, i);
+    }
+    // Only a thread can make its own producer in the task-slab freelist. Each worker makes it first,
+    // so no worker allocates on its first slab release after the pool exists. This thread made its
+    // own in ProvisionTaskSlabs above.
+    for (const UniquePtr<Worker>& worker : workers) {
+        worker->SlabProducerMade.wait(false, std::memory_order_acquire);
     }
 
     const AvailableProcessors available = AvailableProcessors::Query();
@@ -615,6 +657,7 @@ void TaskHandle::TaskDataRef::Recycle(TaskData* data) noexcept {
     data->HasCallbacks.store(false, std::memory_order_relaxed);
     data->GraphLinked.store(false, std::memory_order_relaxed);
     data->GraphManaged.store(false, std::memory_order_relaxed);
+    data->ChannelId = 0;
     data->Owners.store(1, std::memory_order_relaxed);
     if (!TaskDataFreelist().try_enqueue(data)) {
         const UniquePtr<TaskData> overflow(data); // The freelist is full: delete the TaskData.
@@ -799,6 +842,7 @@ void WorkStealingThreadPool::BindBlockingThread(size_t index, LaneProducerTokens
         s_JobState = &record.State;
         record.Occupancy.Live.store(true, std::memory_order_relaxed);
     }
+    Detail::MakeTaskSlabProducerForThisThread();
 }
 
 void WorkStealingThreadPool::UnbindBlockingThread() {
@@ -1328,7 +1372,7 @@ void WorkStealingThreadPool::DrainQueuesOnThisThread() {
             for (auto it = deferred.begin(); it != deferred.end();) {
                 if (it->Pool == this) {
                     drained.push_back({std::move(it->Task), /*PoolCounted=*/false,
-                                       JobContext{it->Channel, it->Class}});
+                                       JobContext{it->Channel, it->ChannelId, it->Class}});
                     it = deferred.erase(it);
                 } else {
                     ++it;
@@ -1448,7 +1492,8 @@ void WorkStealingThreadPool::TakeChannelJobs(Vector<DrainedTask>& drained) {
         m_BlockingThreads->TakeQueued(jobs);
     }
     for (Detail::ChannelJob& job : jobs) {
-        drained.push_back({std::move(job.Envelope), /*PoolCounted=*/false, ChannelContext(job.Channel)});
+        drained.push_back({std::move(job.Envelope), /*PoolCounted=*/false,
+                           ChannelContext(job.Channel, job.ChannelId)});
     }
 }
 
@@ -1475,23 +1520,25 @@ void WorkStealingThreadPool::DisposeEnvelopeAfterGate(UniquePtr<TaskBase> task, 
     ExecuteTaskOptimized(std::move(task), context);
 }
 
-void WorkStealingThreadPool::DispatchToBlockingThreads(UniquePtr<TaskBase> task, const char* channel) {
+void WorkStealingThreadPool::DispatchToBlockingThreads(UniquePtr<TaskBase> task, const char* channel,
+                                                       uint64 channelId) {
     if (m_InlineMode) {
-        ExecuteInlineBounded(std::move(task), ChannelContext(channel));
+        ExecuteInlineBounded(std::move(task), ChannelContext(channel, channelId));
         return;
     }
     if (UniquePtr<TaskBase> refused =
-            m_BlockingThreads->Push({std::move(task), channel}, Detail::BlockingThreads::Spawn::IfNeeded)) {
-        DisposeEnvelopeAfterGate(std::move(refused), ChannelContext(channel));
+            m_BlockingThreads->Push({std::move(task), channel, channelId}, Detail::BlockingThreads::Spawn::IfNeeded)) {
+        DisposeEnvelopeAfterGate(std::move(refused), ChannelContext(channel, channelId));
     }
 }
 
-void WorkStealingThreadPool::HandOnToBlockingThreads(UniquePtr<TaskBase> task, const char* channel) {
+void WorkStealingThreadPool::HandOnToBlockingThreads(UniquePtr<TaskBase> task, const char* channel,
+                                                     uint64 channelId) {
     // An inline pool never queues a channel job, so it never hands one on.
     assert(!m_InlineMode && "JobChannel: an inline pool queued a channel job");
     if (UniquePtr<TaskBase> refused =
-            m_BlockingThreads->Push({std::move(task), channel}, Detail::BlockingThreads::Spawn::Never)) {
-        DisposeEnvelopeAfterGate(std::move(refused), ChannelContext(channel));
+            m_BlockingThreads->Push({std::move(task), channel, channelId}, Detail::BlockingThreads::Spawn::Never)) {
+        DisposeEnvelopeAfterGate(std::move(refused), ChannelContext(channel, channelId));
     }
 }
 
@@ -1567,6 +1614,10 @@ void WorkStealingThreadPool::DependencyAwareWorkerLoop(size_t workerId) {
     snprintf(threadName, sizeof(threadName), "Job Worker #%zu", workerId);
     GameEngine::Platform::SetCurrentThreadName(threadName);
 
+    Detail::MakeTaskSlabProducerForThisThread();
+    s_CurrentWorker->SlabProducerMade.store(true, std::memory_order_release);
+    s_CurrentWorker->SlabProducerMade.notify_one();
+
     // After a park that ends with nothing queued, the worker parks again without
     // a spin window, so an idle pool does not spin at each backstop expiry. A
     // worker that does not spin is not in m_Counters.NumSpinning: a waker claims its idle bit.
@@ -1640,7 +1691,7 @@ void WorkStealingThreadPool::DrainInlineTasksOnThisThread() {
         if (pending == trampoline.Deferred.end())
             return;
         auto task = std::move(pending->Task);
-        const JobContext context{pending->Channel, pending->Class};
+        const JobContext context{pending->Channel, pending->ChannelId, pending->Class};
         trampoline.Deferred.erase(pending);
         // A synchronous join must make progress even at the recursion bound.
         // Children published by this task stay in the same bounded queue.
@@ -1658,7 +1709,7 @@ void WorkStealingThreadPool::ExecuteInlineBounded(UniquePtr<TaskBase> task, JobC
     auto& trampoline = GetInlineTrampoline();
 
     if (trampoline.Depth >= kMaxInlineExecutionDepth) {
-        trampoline.Deferred.push_back({this, std::move(task), context.Channel, context.Class});
+        trampoline.Deferred.push_back({this, std::move(task), context.Channel, context.ChannelId, context.Class});
         return;
     }
 
@@ -1672,7 +1723,7 @@ void WorkStealingThreadPool::ExecuteInlineBounded(UniquePtr<TaskBase> task, JobC
             DeferredInlineTask deferred = std::move(trampoline.Deferred.front());
             trampoline.Deferred.pop_front();
             deferred.Pool->ExecuteTaskOptimized(std::move(deferred.Task),
-                                                JobContext{deferred.Channel, deferred.Class});
+                                                JobContext{deferred.Channel, deferred.ChannelId, deferred.Class});
         }
     }
     --trampoline.Depth;
@@ -1934,6 +1985,9 @@ bool WorkStealingThreadPool::TrySpinPoll(size_t workerId, UniquePtr<TaskBase>& t
         }
         ~SpinToken() { Retire(); }
     } token{m_Counters.NumSpinning};
+#if GE_DEBUG_INSTRUMENTATION
+    CallWakeHook(WakePoint::BeforeSpinPoll, workerId);
+#endif
 
     bool found = false;
     const auto deadline =
@@ -2136,6 +2190,7 @@ void WorkStealingThreadPool::ExecuteTaskOptimized(UniquePtr<TaskBase> task, JobC
     // built on them) for zero-bookkeeping dispatch.
     if (!needsTaskData && !requiresDependencyManagement) {
         try {
+            HeldChannelScope heldChannel(context.ChannelId);
             JobBodyScope body(context);
             task->Execute();
         } catch (const std::exception& e) {
@@ -2260,6 +2315,7 @@ void WorkStealingThreadPool::ExecuteTaskOptimized(UniquePtr<TaskBase> task, JobC
         bool success = true;
         String failureMessage;
         std::exception_ptr failureException;
+        HeldChannelScope heldChannel(context.ChannelId);
         try {
             {
                 // The body only: completion callbacks run outside it.
@@ -2309,6 +2365,7 @@ void WorkStealingThreadPool::ExecuteTaskOptimized(UniquePtr<TaskBase> task, JobC
         // Envelope death point, before the releaser queues the registry
         // cleanup at scope exit (F12). The closure is destroyed after the
         // completion events fire.
+        heldChannel.Reset();
         task.reset();
     }
 }
@@ -2508,16 +2565,17 @@ void WorkStealingThreadPool::EnqueueTaskGlobal(UniquePtr<TaskBase> task, JobPrio
     NotifyAfterPublish(); // (P2..P4)
 }
 
-ConcurrentQueue<UniquePtr<TaskBase>>& WorkStealingThreadPool::PriorityLane(JobPriority priority) {
+template <typename Enqueue>
+bool WorkStealingThreadPool::EnqueueInLane(JobPriority priority, Enqueue enqueue) {
     switch (priority) {
         case JobPriority::Awaited:
-            return m_Queues.Awaited;
+            return enqueue(m_Queues.Awaited);
         case JobPriority::Background:
-            return m_Queues.Background;
+            return enqueue(m_Queues.Background);
         case JobPriority::Normal:
             break;
     }
-    return m_Queues.Global;
+    return enqueue(m_Queues.Global);
 }
 
 WorkStealingThreadPool::LaneProducerTokens::LaneProducerTokens(WorkStealingThreadPool& pool)
@@ -2578,10 +2636,10 @@ void WorkStealingThreadPool::PushGlobalQueue(UniquePtr<TaskBase> task, JobPriori
     // A thread of this pool enqueues through its own producer of the lane; any
     // other thread enqueues tokenless, which makes the thread's implicit
     // producer of the lane on its first enqueue.
-    ConcurrentQueue<UniquePtr<TaskBase>>& lane = PriorityLane(priority);
     moodycamel::ProducerToken* const producer = LaneProducerOfThisThread(priority);
-    const bool enqueued =
-        producer != nullptr ? lane.enqueue(*producer, std::move(task)) : lane.enqueue(std::move(task));
+    const bool enqueued = EnqueueInLane(priority, [&](auto& lane) {
+        return producer != nullptr ? lane.enqueue(*producer, std::move(task)) : lane.enqueue(std::move(task));
+    });
     if (!enqueued) {
         // A silently dropped task can be a caller-barrier release (B7) or a
         // graph dependency — dropping is a permanent hang, strictly worse
@@ -2613,10 +2671,11 @@ void WorkStealingThreadPool::EnqueueBulkGlobal(UniquePtr<TaskBase>* tasks, size_
     // ALLOCATING enqueue_bulk (see the declaration comment for why
     // try_enqueue_bulk is not used). The caller already published the
     // counters for the whole run (F5), the background occupancy included.
-    ConcurrentQueue<UniquePtr<TaskBase>>& lane = PriorityLane(priority);
     moodycamel::ProducerToken* const producer = LaneProducerOfThisThread(priority);
-    const bool ok = producer != nullptr ? lane.enqueue_bulk(*producer, std::make_move_iterator(tasks), count)
-                                        : lane.enqueue_bulk(std::make_move_iterator(tasks), count);
+    const bool ok = EnqueueInLane(priority, [&](auto& lane) {
+        return producer != nullptr ? lane.enqueue_bulk(*producer, std::make_move_iterator(tasks), count)
+                                   : lane.enqueue_bulk(std::make_move_iterator(tasks), count);
+    });
     if (!ok) {
         // OOM-only path (audit F3): the counters are already published and
         // barrier chunks may be in this run — dropping it would strand

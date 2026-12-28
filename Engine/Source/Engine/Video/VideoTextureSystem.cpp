@@ -2,6 +2,7 @@
 
 #include "ECS/Components.h"
 #include "ECS/ECSTemplates.h"
+#include "Types/PathUtils.h"
 
 #include "Components/Rendering/MeshRenderer.h"
 #include "Components/Video/VideoTextureComponent.h"
@@ -18,6 +19,8 @@
 #include "Logger/Logger.h"
 
 #include <filesystem>
+#include <optional>
+#include <utility>
 #include <vector>
 
 namespace GameEngine::Video
@@ -96,7 +99,7 @@ void VideoTextureSystem::Update(ECS::World& world, float32 /*deltaTime*/)
         // the entry's source diverges from the component.
         if (entry.loadedPath != comp.VideoPath())
         {
-            LoadPlayer(entry, comp);
+            LoadPlayer(entry, entity, comp);
             comp.playing = false; // let playOnStart re-fire for the new source
         }
 
@@ -216,7 +219,7 @@ VideoPlayerEntry& VideoTextureSystem::EnsureEntry(ECS::EntityHandle entity,
     auto entry = std::make_unique<VideoPlayerEntry>();
     entry->player.SetLoop(comp.loop);
     entry->player.SetPlaybackSpeed(comp.playbackSpeed);
-    LoadPlayer(*entry, comp);
+    LoadPlayer(*entry, entity, comp);
     // A fresh player has never auto-started, whatever the serialised component
     // says. Without this reset an entity that was disabled and re-enabled (its
     // entry released in between) would reopen the source with playing already
@@ -227,7 +230,7 @@ VideoPlayerEntry& VideoTextureSystem::EnsureEntry(ECS::EntityHandle entity,
     return *m_Entries.emplace(entity, std::move(entry)).first->second;
 }
 
-void VideoTextureSystem::LoadPlayer(VideoPlayerEntry& entry,
+void VideoTextureSystem::LoadPlayer(VideoPlayerEntry& entry, ECS::EntityHandle entity,
                                     const Components::VideoTextureComponent& comp)
 {
     entry.loadedPath.assign(comp.VideoPath());
@@ -235,13 +238,21 @@ void VideoTextureSystem::LoadPlayer(VideoPlayerEntry& entry,
     if (comp.videoPath[0] == '\0')
         return;
 
+    std::optional<std::filesystem::path> authored = PathFromUtf8IfValid(comp.VideoPath());
+    if (!authored)
+    {
+        LOG_WARNING("VideoTextureSystem: the video path of entity {} is not UTF-8 text, so the video does not load. "
+                    "Set the path again.",
+                    entity.ToString());
+        return;
+    }
     // Relative paths anchor to the project asset root, never the process
     // cwd — the executable does not run from the project directory.
-    std::filesystem::path path{comp.VideoPath()};
+    std::filesystem::path path = std::move(*authored);
     if (path.is_relative() && EngineCore::GetInstance().IsInitialized())
         path = EngineCore::GetInstance().GetAssetManager().GetAssetRoot() / path;
-    if (!entry.player.Load(path.string()))
-        LOG_WARNING("VideoTextureSystem: failed to load '{}'", path.string());
+    if (!entry.player.Load(PathToNativeUtf8(path)))
+        LOG_WARNING("VideoTextureSystem: failed to load '{}'", PathToNativeUtf8(path));
 }
 
 bool VideoTextureSystem::EnsureFrameTexture(VideoPlayerEntry& entry)

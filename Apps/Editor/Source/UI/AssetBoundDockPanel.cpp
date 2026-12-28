@@ -49,11 +49,12 @@ void AssetBoundDockPanel::OnPostLayout()
     if (!GetOwnerManager())
         return;
 
-    // Defer out of the layout pass; the bind mutates this subtree.
+    // Defer out of the layout pass; the bind mutates this subtree. The post handle skips the
+    // bind when the panel is destroyed before the drain (a close in the frame its layout arrives).
     m_BindPending = true;
     // A dropped action never runs, so it would never release the latch: release it here
     // instead and let the next laid-out frame try again.
-    if (!this->PostAction([this]() { this->BindFromAssets(); }))
+    if (!GetPostHandle().Post([this]() { BindFromAssets(); }))
         m_BindPending = false;
 }
 

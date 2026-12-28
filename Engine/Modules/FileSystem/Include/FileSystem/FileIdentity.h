@@ -10,6 +10,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <system_error>
 
 namespace GameEngine
 {
@@ -41,8 +42,25 @@ FileIdentity ReadFileIdentity(const std::filesystem::path& path);
 namespace GameEngine::FileSystem
 {
 /// Facts of the regular file at `path`, by one call (POSIX stat; on Windows, the file information of one
-/// attributes-only handle); nullopt when no regular file is there. SharedFileReader::Facts gives equal facts.
+/// attributes-only handle); nullopt when no regular file is there. SharedFileReader::Facts gives equal facts. On the
+/// web this puts a file that a save of the page lost back in its place first, as an open does (PublishFile).
 std::optional<FileFacts> ReadFileFacts(const std::filesystem::path& path);
+
+/// True when both paths lead to one file or one folder; a link counts as what it points at. False when one path leads
+/// to nothing.
+bool IsSameItem(const std::filesystem::path& first, const std::filesystem::path& second);
+
+/// True when a rename of `from` to `to` would replace another item. A link and what it points at are two items; a new
+/// letter case of the name of `from` is the same item. True also when an item at `to` cannot be opened, and when the
+/// system cannot tell what is there.
+bool RenameWouldReplace(const std::filesystem::path& from, const std::filesystem::path& to);
+
+#ifndef _WIN32
+/// Write time of the regular file at `path` as std::filesystem::last_write_time gives it, by one stat call that
+/// follows a link, with no allocation. nullopt without `error` when something other than a regular file is there;
+/// nullopt with `error` when stat fails.
+std::optional<std::filesystem::file_time_type> ReadRegularFileWriteTime(const char* path, std::error_code& error);
+#endif
 } // namespace GameEngine::FileSystem
 
 template <>

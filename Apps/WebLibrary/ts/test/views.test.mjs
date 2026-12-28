@@ -217,8 +217,11 @@ test('entity.animation lists the model\'s clips, plays one at a speed, pauses, a
     const fox = await loadModel(engine, host, 'fox.glb');
     abi.animate(fox.engineId, ['Survey', 'Walk', 'Run']);
     assert.deepEqual(fox.animation.clips, ['Survey', 'Walk', 'Run']);
+    assert.throws(() => fox.animation.time, { code: 'Engine', message: /entity.animation.time failed: entity \d+:1 plays no clip yet/ });
     fox.animation.play('Run', { speed: 1.5 });
     assert.deepEqual(abi.animation(fox.engineId), { clips: ['Survey', 'Walk', 'Run'], clip: 'Run', speed: 1.5, paused: false });
+    abi.setAnimationTime(fox.engineId, 0.75);
+    assert.equal(fox.animation.time, 0.75);
     fox.animation.pause();
     assert.equal(abi.animation(fox.engineId).paused, true);
     fox.animation.play('Walk');

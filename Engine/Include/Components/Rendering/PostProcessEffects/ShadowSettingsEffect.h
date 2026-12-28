@@ -6,12 +6,11 @@ namespace GameEngine {
 namespace Components {
 
 // How opaque receivers sample the primary directional light's shadow term.
-// Cascades is the shipping default. RayTraced swaps opaque directional
-// sampling to the per-pixel ray-query mask (hard edges, no peter-panning);
-// cascades still render regardless — transmissive receivers (glass) always
-// sample them, and RayTraced silently keeps Cascades on devices without ray
-// query. Experimental coverage gaps: no skinned or terrain casters, and
-// cutout foliage casts solid.
+// Cascades is the default. RayTraced reads a per-pixel ray-query mask, softened
+// by the light's angular diameter; transmissive receivers keep the cascades,
+// and devices without ray query keep Cascades. Skinned meshes cast no
+// ray-traced shadow, cutout foliage casts solid, and the terrain casts through
+// its own map.
 enum class DirectionalShadowMode : uint32 {
     Cascades = 0,
     RayTraced,
@@ -20,9 +19,9 @@ enum class DirectionalShadowMode : uint32 {
 // Ray budget of the RayTraced mask. Performance traces one cone-jittered ray per
 // pixel and resolves the penumbra with a wide spatial denoise (plus TAA where a
 // view has it). Quality traces four rays per pixel on a per-pixel R2 sequence, so
-// the pixel itself holds a fractional occlusion, and narrows the denoise to half
-// the footprint: thin contact shadows and the physical 0.53 deg sun resolve in
-// place instead of being averaged away.
+// the pixel itself holds a fractional occlusion, and narrows the denoise sigma by
+// 1/sqrt(2) (half the Gaussian area, at least 0.5 texel): thin contact shadows and
+// the physical 0.53 deg sun resolve in place instead of being averaged away.
 enum class RayTracedShadowQuality : uint32 {
     Performance = 0,
     Quality,
@@ -49,9 +48,9 @@ enum class DirectionalShadowFilter : uint32 {
 // receiver anti-acne bias. Absent => the node's blueprint values apply unchanged,
 // so a world with no ShadowSettingsEffect pays nothing.
 //
-// Cascade COUNT and shadow-map RESOLUTION deliberately stay node-side: they size
-// GPU textures (the pooled depth array), so they are a pipeline-authoring decision
-// rather than a per-frame volume tunable.
+// Cascade COUNT and shadow-map SIZE are not volume values: they size the pooled
+// depth array. The count is the ShadowMap node's "cascades" (at most the light's
+// CascadeCount); the size is the project setting rendering.directionalShadowResolution.
 //
 // Defaults mirror the shipped ForwardPlus blueprint values (200 / 0.75 /
 // 0.0001 / 0.5) — the de-facto stock look — NOT the node's hardcoded members.

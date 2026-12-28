@@ -389,12 +389,13 @@ bool OceanLightShafts::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d
     copyDesc.usage =
         static_cast<uint32_t>(TextureUsage::RenderTarget | TextureUsage::ShaderResource);
     copyDesc.debugName = "Ocean.ReflectedCaustics.SceneCopy";
-    const std::string base =
-        "Ocean.ReflectedCaustics.View" + std::to_string(static_cast<uint32_t>(d.View.id));
+    constexpr const char* kPrefix = "Ocean.ReflectedCaustics.View";
+    const std::string& sceneCopyName = d.ViewName(kPrefix, ".SceneCopy");
+    const std::string& compositeName = d.ViewName(kPrefix, ".Composite");
     const RenderGraph::RGTexture sceneCopy =
-        d.Frame.CreateTexture((base + ".SceneCopy").c_str(), copyDesc);
+        d.Frame.CreateTexture(sceneCopyName.c_str(), copyDesc);
     const RenderGraph::RGTexture compositeTarget =
-        msaa ? d.Frame.CreateTexture((base + ".CompositeColor").c_str(), copyDesc) : sceneColor;
+        msaa ? d.Frame.CreateTexture(d.ViewName(kPrefix, ".CompositeColor").c_str(), copyDesc) : sceneColor;
     if (!compositeTarget.IsValid())
         return false;
     // The snapshot and a separate composite target hold scene colour at the frame's pre-exposure.
@@ -404,7 +405,7 @@ bool OceanLightShafts::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d
     // Scene copy: snapshot SceneColor so the composite can read the scene while
     // writing it. The helper picks the sampler2DMS resolve fork off SceneColor's
     // SampleCount — the same selection the msaa decline check above validated.
-    RenderGraph::AddCopyPass(d.Frame, sceneColor, sceneCopy, (base + ".SceneCopy").c_str(),
+    RenderGraph::AddCopyPass(d.Frame, sceneColor, sceneCopy, sceneCopyName.c_str(),
                              Rendering::PassPhase::kPostProcess, m_CopyPipelineId,
                              m_ResolvePipelineId, &m_CopyLayout, &m_ResolveLayout, m_Sampler,
                              renderW, renderH);
@@ -482,7 +483,6 @@ bool OceanLightShafts::DeclareForView(Engine::Renderer::Pipeline::ViewDeclare& d
     paramsInput.Offset = paramsAlloc.Offset;
     paramsInput.Size = sizeof(OceanReflectedCausticsParamsGPU);
 
-    const std::string compositeName = base + ".Composite";
     RenderGraph::RGFullscreenDesc composite{};
     composite.Name = compositeName.c_str();
     composite.Phase = Rendering::PassPhase::kPostProcess;

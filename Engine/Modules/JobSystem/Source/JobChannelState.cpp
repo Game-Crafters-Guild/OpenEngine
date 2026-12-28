@@ -3,6 +3,7 @@
 #include "JobSystem/TaskEnvelopes.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 
+#include <atomic>
 #include <cassert>
 #include <utility>
 
@@ -10,9 +11,15 @@ namespace JobSystem
 {
 namespace Detail
 {
+namespace
+{
+// Process-wide monotonic channel id; 0 is reserved for non-channel tasks.
+std::atomic<uint64> g_NextChannelId{1};
+} // namespace
 
 JobChannelState::JobChannelState(WorkStealingThreadPool& pool, const char* name, uint32 maxRunning)
-    : m_Pool(pool), m_Name(name), m_MaxRunning(maxRunning)
+    : m_Pool(pool), m_Name(name), m_Id(g_NextChannelId.fetch_add(1, std::memory_order_relaxed)),
+      m_MaxRunning(maxRunning)
 {
     assert(name != nullptr && "JobChannel: a channel needs a name");
     assert(maxRunning >= 1 && "JobChannel: MaxRunning must be at least 1");
@@ -57,7 +64,7 @@ void JobChannelState::ReleaseSlot()
         head.Slot->MarkDispatched();
         next = std::move(head.Envelope);
     }
-    m_Pool.DispatchToBlockingThreads(std::move(next), m_Name);
+    m_Pool.DispatchToBlockingThreads(std::move(next), m_Name, m_Id);
 }
 
 void JobChannelState::TakeQueued(Vector<ChannelJob>& out)
@@ -65,7 +72,7 @@ void JobChannelState::TakeQueued(Vector<ChannelJob>& out)
     std::lock_guard<std::mutex> lock(m_Mutex);
     for (QueuedJob& job : m_Queued)
     {
-        out.push_back({std::move(job.Envelope), m_Name});
+        out.push_back({std::move(job.Envelope), m_Name, m_Id});
     }
     m_Queued.clear();
 }

@@ -28,7 +28,7 @@ namespace
 std::string ReadAssetViewPanelSource()
 {
     const std::filesystem::path path =
-        std::filesystem::path(GE_EDITOR_SOURCE_DIR) / "Source" / "Panels" / "AssetViewPanel.cpp";
+        std::filesystem::path(GE_EDITOR_SOURCE_DIR) / "Source" / "Panels" / "AssetView" / "AssetViewPanel.cpp";
     std::ifstream in(path, std::ios::binary);
     if (!in)
         return {};

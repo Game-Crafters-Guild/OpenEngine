@@ -2,6 +2,9 @@
 
 #include "Graph/GraphAsset.h"
 #include "Graph/GraphModel.h"
+#include "Input/InputSystem.h"
+#include "Input/KeyCodes.h"
+#include "Panels/ConfirmActionModal.h"
 #include "TestTempDir.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/Dropdown.h"
@@ -276,6 +279,37 @@ TEST_F(GraphPanelVariableNameTests, ATypeChangeOfAnImpliedNameWithSpacesWarnsWit
     typeDropdown->SetSelectedValue("int");
 
     EXPECT_NE(FindLabelContaining(*Manager.GetRootElement(), "Variable \"Implied\" is already used by 1 node."), nullptr);
+}
+
+TEST_F(GraphPanelVariableNameTests, ATypeChangeWarningIgnoresEnterAndNumPadEnter)
+{
+    Graph::Model model = MakeBoardModel();
+    model.Variables.push_back(MakeVariable("Speed", "float", "0"));
+    AddVariableNode(model, "reader", "Speed");
+    Open(model);
+    Dropdown* typeDropdown = RowControl<Dropdown>(*Panel, "Speed", "node-graph-variable-type");
+    ASSERT_NE(typeDropdown, nullptr);
+
+    typeDropdown->SetSelectedValue("int");
+    ConfirmActionModal* modal = nullptr;
+    for (const auto& child : Manager.GetRootElement()->GetChildren())
+        if (auto* candidate = dynamic_cast<ConfirmActionModal*>(child.get()); candidate && candidate->IsVisible())
+            modal = candidate;
+    ASSERT_NE(modal, nullptr);
+    Manager.DrainDeferredActionsOnce();
+
+    EXPECT_TRUE(Manager.OnKey(Input::kKeyCode_Enter, Input::kKeyActionPress, 0));
+    EXPECT_TRUE(modal->IsVisible());
+    ASSERT_NE(Stored("Speed"), nullptr);
+    EXPECT_EQ(Stored("Speed")->Type, "float");
+
+    EXPECT_TRUE(Manager.OnKey(Input::kKeyCode_NumPadEnter, Input::kKeyActionPress, 0));
+    EXPECT_TRUE(modal->IsVisible());
+    EXPECT_EQ(Stored("Speed")->Type, "float");
+
+    EXPECT_TRUE(Manager.OnKey(Input::kKeyCode_Escape, Input::kKeyActionPress, 0));
+    EXPECT_FALSE(modal->IsVisible());
+    EXPECT_EQ(Stored("Speed")->Type, "float");
 }
 
 TEST_F(GraphPanelVariableNameTests, AnInspectorNameWithSpacesOfAPublicVariableReportsThePublicEdit)

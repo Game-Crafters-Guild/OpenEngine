@@ -30,8 +30,6 @@ namespace NodeColorSettings
     uint32_t GetCanvasColorArgb();
     void SetCanvasColorArgb(uint32_t argb);
     void ResetCanvasColor();
-
-    void Reload();
 }
 
 } // namespace GameEngine

@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace GameEngine;
@@ -34,6 +35,25 @@ public:
 private:
     std::vector<std::string>* m_Log;
     std::string m_Id;
+};
+
+// Records its update as its id and the end of it as "<id>.End".
+class SplitSystem : public RecordingSystem
+{
+public:
+    SplitSystem(std::vector<std::string>* log, const char* id) : RecordingSystem(log, id), m_Log(log) {}
+    void EndUpdate(World&) override { m_Log->push_back(std::string(GetName()) + ".End"); }
+
+private:
+    std::vector<std::string>* m_Log;
+};
+
+class StepSystem : public ISystem
+{
+public:
+    static constexpr SystemCadence Cadence = SystemCadence::Simulation;
+    void Update(World&, float32) override {}
+    const char* GetName() const override { return "Step"; }
 };
 
 class PlayOnlyRecordingSystem : public RecordingSystem
@@ -237,6 +257,102 @@ TEST(ModuleReloadSchedule, UndeclaredSystemRetiresOnReload)
     EXPECT_EQ(Count(log, "PkgKeep/v2"), 1);
     EXPECT_EQ(Count(log, "PkgDrop/v1"), 0) << "retired system must stop ticking";
     EXPECT_EQ(Count(log, "Unrelated"), 0);
+}
+
+// A reload that drops systems and the calls that give them a place in the order leaves no place behind: a complete build
+// has no error, and another system can run last.
+TEST(ModuleReloadSchedule, AReloadDropsThePlacesOfTheSystemsThatRetire)
+{
+    World world(nullptr);
+    SystemManager sm;
+    SystemScheduleBuilder builder;
+    std::vector<std::string> log;
+    builder.Add<RecordingSystem>("Engine", SystemPhase::Extraction, 0, {}, &log, "Engine");
+    builder.BeginOwnedRegistrations("test.pkg");
+    builder.Add<RecordingSystem>("PkgKeep", SystemPhase::Render, 0, {"Engine"}, &log, "PkgKeep/v1");
+    builder.Add<SplitSystem>("PkgSplit", SystemPhase::Early, 0, {}, &log, "PkgSplit");
+    builder.Add<RecordingSystem>("PkgLast", SystemPhase::Early, 1, {}, &log, "PkgLast");
+    builder.RunAfterAllSimulation("PkgSplit");
+    builder.EndUpdateAfter("PkgSplit", "Engine");
+    builder.RunAfterAllOthers("PkgLast");
+    builder.EndOwnedRegistrations();
+    builder.BuildAndRegisterWithWaves(sm);
+    sm.Update(world, 0.016f);
+    ASSERT_EQ(log, (std::vector<std::string>{"PkgSplit", "Engine", "PkgSplit.End", "PkgKeep/v1", "PkgLast"}));
+    log.clear();
+
+    builder.BeginOwnedRegistrations("test.pkg");
+    builder.Add<RecordingSystem>("PkgKeep", SystemPhase::Render, 0, {"Engine"}, &log, "PkgKeep/v2");
+    builder.EndOwnedRegistrations();
+    builder.Add<RecordingSystem>("Last", SystemPhase::Early, 0, {}, &log, "Last");
+    builder.RunAfterAllOthers("Last");
+    builder.BuildAndRegisterWithWaves(sm);
+    sm.Update(world, 0.016f);
+    EXPECT_EQ(log, (std::vector<std::string>{"Engine", "PkgKeep/v2", "Last"}));
+}
+
+// A reload that keeps the systems and drops only the calls gives the systems their declared order again.
+TEST(ModuleReloadSchedule, AReloadDropsThePlacesThatItDoesNotGiveAgain)
+{
+    World world(nullptr);
+    SystemManager sm;
+    SystemScheduleBuilder builder;
+    std::vector<std::string> log;
+    const auto addPluginSystems = [&](bool givePlaces)
+    {
+        builder.BeginOwnedRegistrations("test.pkg");
+        builder.Add<SplitSystem>("PkgSplit", SystemPhase::Early, 0, {}, &log, "PkgSplit");
+        builder.Add<RecordingSystem>("PkgLast", SystemPhase::Early, 1, {}, &log, "PkgLast");
+        if (givePlaces)
+        {
+            builder.RunAfterAllSimulation("PkgSplit");
+            builder.EndUpdateAfter("PkgSplit", "Engine");
+            builder.RunAfterAllOthers("PkgLast");
+        }
+        builder.EndOwnedRegistrations();
+        builder.BuildAndRegisterWithWaves(sm);
+        log.clear();
+        sm.Update(world, 0.016f);
+    };
+    builder.Add<StepSystem>("Step", SystemPhase::Early);
+    builder.Add<RecordingSystem>("Engine", SystemPhase::Extraction, 0, {}, &log, "Engine");
+
+    addPluginSystems(true);
+    EXPECT_EQ(log, (std::vector<std::string>{"PkgSplit", "Engine", "PkgSplit.End", "PkgLast"}));
+    EXPECT_GT(WaveOf(sm, "PkgSplit"), WaveOf(sm, "Step"));
+
+    addPluginSystems(false);
+    EXPECT_EQ(log, (std::vector<std::string>{"PkgSplit", "PkgSplit.End", "PkgLast", "Engine"}));
+    EXPECT_LT(WaveOf(sm, "PkgSplit"), WaveOf(sm, "Step"));
+}
+
+// A plugin can move the end of an engine system's update. The engine's own end applies again when a reload drops the
+// call.
+TEST(ModuleReloadSchedule, AReloadGivesAnEngineSystemItsOwnUpdateEndAgain)
+{
+    World world(nullptr);
+    SystemManager sm;
+    SystemScheduleBuilder builder;
+    std::vector<std::string> log;
+    const auto addPluginSystems = [&](bool moveEnd)
+    {
+        builder.BeginOwnedRegistrations("test.pkg");
+        builder.Add<RecordingSystem>("PkgReader", SystemPhase::Extraction, 2, {"Reader"}, &log, "PkgReader");
+        if (moveEnd)
+            builder.EndUpdateAfter("Split", "PkgReader", {"Reader"});
+        builder.EndOwnedRegistrations();
+        builder.BuildAndRegisterWithWaves(sm);
+        log.clear();
+        sm.Update(world, 0.016f);
+    };
+    builder.Add<SplitSystem>("Split", SystemPhase::Extraction, 0, {}, &log, "Split");
+    builder.Add<RecordingSystem>("Reader", SystemPhase::Extraction, 1, {"Split"}, &log, "Reader");
+    builder.EndUpdateAfter("Split", "Reader");
+
+    addPluginSystems(true);
+    EXPECT_EQ(log, (std::vector<std::string>{"Split", "Reader", "PkgReader", "Split.End"}));
+    addPluginSystems(false);
+    EXPECT_EQ(log, (std::vector<std::string>{"Split", "Reader", "Split.End", "PkgReader"}));
 }
 
 // SetEnabled(false) applied by a user/tool survives the module reload swap —
@@ -443,6 +559,47 @@ TEST(ModuleReloadSchedule, AbortPurgeDropsExactGeneration)
     EXPECT_EQ(builder.CountSupersededModuleRegistrations("TestPack", 1), 0u);
 }
 
+// RunAfterAllOthers, RunAfterAllSimulation and EndUpdateAfter name systems. The place goes with the last registration of
+// that name, so the next complete schedule finds each name that it orders, and another system can take the last place.
+TEST(ModuleReloadSchedule, APurgeDropsThePlacesOfTheSystemsThatItRemoves)
+{
+    World world(nullptr);
+    SystemManager sm;
+    SystemScheduleBuilder builder;
+    std::vector<std::string> log;
+    const auto addPluginSystems = [&](std::uint64_t generation)
+    {
+        StampScope stamp("TestPack", generation);
+        builder.BeginOwnedRegistrations("test.pkg");
+        builder.Add<RecordingSystem>("PkgLast", SystemPhase::Early, 0, {}, &log, "PkgLast");
+        builder.Add<RecordingSystem>("PkgBlend", SystemPhase::Early, 1, {}, &log, "PkgBlend");
+        builder.RunAfterAllOthers("PkgLast");
+        builder.RunAfterAllSimulation("PkgBlend");
+        builder.EndUpdateAfter("PkgBlend", "PkgLast");
+        builder.EndUpdateAfter("Engine", "EngineReader");
+        builder.EndOwnedRegistrations();
+    };
+    builder.Add<SplitSystem>("Engine", SystemPhase::Extraction, 0, {}, &log, "Engine");
+    builder.Add<RecordingSystem>("EngineReader", SystemPhase::Extraction, 1, {"Engine"}, &log, "EngineReader");
+    addPluginSystems(1);
+    builder.BuildAndRegisterWithWaves(sm);
+
+    addPluginSystems(2);
+    ASSERT_EQ(builder.PurgeModuleRegistrations(sm, "TestPack", 2), 2u);
+    builder.BuildAndRegisterWithWaves(sm);
+    sm.Update(world, 0.016f);
+    ASSERT_FALSE(log.empty());
+    EXPECT_EQ(log.back(), "PkgLast") << "the purge of a refused load took the place of the loaded system";
+    log.clear();
+
+    ASSERT_EQ(builder.PurgeModuleRegistrations(sm, "TestPack", 1), 2u);
+    builder.Add<RecordingSystem>("Last", SystemPhase::Early, 0, {}, &log, "Last");
+    builder.RunAfterAllOthers("Last");
+    builder.BuildAndRegisterWithWaves(sm);
+    sm.Update(world, 0.016f);
+    EXPECT_EQ(log, (std::vector<std::string>{"Engine", "Engine.End", "EngineReader", "Last"}));
+}
+
 // Retired slots must be inert everywhere: wave path, flat fallback, name
 // lookups, plan re-installation.
 TEST(ModuleReloadSchedule, RetiredSlotIsInertEverywhere)
@@ -472,4 +629,25 @@ TEST(ModuleReloadSchedule, RetiredSlotIsInertEverywhere)
 
     EXPECT_FALSE(sm.SetSystemEnabledByName("A", true)) << "retired systems are not addressable";
     EXPECT_EQ(sm.GetSequentialSystemName(0), nullptr);
+}
+
+// A module that loads on one thread stamps only that thread's registrations: a registry that another
+// thread builds meanwhile (an export's pipeline check) gets the empty stamp, and its own bracket does not
+// move the loader's stamp.
+TEST(ModuleReloadSchedule, AStampHoldsOnlyForTheThreadThatOpenedIt)
+{
+    const ActiveRegistrationModuleScope loader("Loader", 4);
+    ModuleRegistrationStamp seenOnWorker;
+    ModuleRegistrationStamp seenInWorkerBracket;
+    std::thread worker([&] {
+        seenOnWorker = GetActiveRegistrationModule();
+        const ActiveRegistrationModuleScope check("Check", 9);
+        seenInWorkerBracket = GetActiveRegistrationModule();
+    });
+    worker.join();
+
+    EXPECT_FALSE(seenOnWorker.IsSet()) << "the worker saw '" << seenOnWorker.ModuleId << "' generation "
+                                       << seenOnWorker.Generation;
+    EXPECT_TRUE(seenInWorkerBracket.Matches("Check", 9));
+    EXPECT_TRUE(GetActiveRegistrationModule().Matches("Loader", 4));
 }

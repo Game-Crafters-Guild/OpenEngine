@@ -36,6 +36,8 @@ void Checkbox::EnsureLabel()
 
 void Checkbox::SetText(const std::string& text)
 {
+    if (m_Text == text)
+        return;
     m_Text = text;
     EnsureLabel();
     if (m_LabelChild)

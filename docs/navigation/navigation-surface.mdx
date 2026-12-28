@@ -38,10 +38,16 @@ On a grid, a wall, a fence, or the side of a box blocks every cell it stands in,
 
 :::
 
+:::note[The height an agent stands at]
+
+On a mesh surface an agent stands at the height of the ground the surface was baked from: the terrain, collider, or mesh under it. Below a step, such as a curb or a stair, the agent rises to the step's edge over its Agent Radius, counted in whole cells. On a stair it walks along the step edges: it is never inside a step, and at the back of a tread it is no more than one step above it. Where the ground curves more than one polygon of the mesh can follow (rolling ground with bumps a few meters across at 0.5 m cells), the agent stays within about 15 cm of the ground; lower Cell Size to follow such ground more closely.
+
+:::
+
 ## What the surface bakes
 
 - **Terrain**: the heights of the planar terrain under the surface's origin, after its modifiers. A terrain tile that has not streamed in holds the bake until it arrives. A surface whose bounds reach the planet's relief shell (the band around its radius that its relief and its layers can reach) fails with "Failed: navigation is not supported on a planet. Move this surface onto a flat terrain, or remove it." A surface outside that shell, such as one over a station or a ship, bakes the colliders and meshes inside it.
-- **Collider shapes**: box, sphere, capsule, and plane colliders on **Static** physics bodies. Triggers are not baked.
+- **Collider shapes**: box, sphere, capsule, and plane colliders on **Static** physics bodies. Triggers are not baked. Box, sphere, and capsule colliders are solid: ground inside them is not walkable. A mesh is only a surface: ground inside a closed mesh, such as a room, stays walkable.
 - **Mesh renderers**: each renderer's own mesh, models, primitives and the meshes spline recipes generate (roads, walls, paved areas) alike, as its [Navigation Source](#leave-out-or-bring-in-a-mesh) policy admits it. A generated mesh takes the policy of the spline entity that makes it. A model that is still loading holds the bake until it arrives. One that cannot be loaded is left out, with a warning in the log.
 
 By default, dynamic and kinematic bodies and navigation agents are not part of the surface, nor are the meshes under them: they move.
@@ -68,7 +74,9 @@ To see what a bake reads, ask the editor's debug port: `node mcp/ge.mjs get_navi
 
 ## Saved tiles
 
-Saving the scene writes each baked mesh surface's tiles to a `.navsurface` file beside the scene and points the surface's **Baked Data** at it. When the scene opens again, in the editor or in a game, the surface loads its tiles from the file instead of baking them, as long as the file was made for the surface's Cell Size, agent, and bounds. A file made for other settings or bounds is not used: the surface bakes, and the next save writes the file again. Saving a scene whose surface has not changed leaves its file as it is.
+Saving the scene writes each baked mesh surface's tiles to a `.navsurface` file beside the scene and points the surface's **Baked Data** at it. A surface that came with a subscene is not written: open the scene of the subscene and save that. When the scene opens again, in the editor or in a game, the surface loads its tiles from the file instead of baking them, as long as the file was made for the surface's Cell Size, agent, and bounds. A file made for other settings or bounds is not used: the log says which of them differs, the surface bakes, and the next save writes the file again. A file that an earlier engine version saved in another form is not read either: the log names it, the surface bakes, and the next save writes the file again. Saving a scene whose surface has not changed leaves its file as it is.
+
+Agents walk the saved tiles as soon as the file has loaded. The surface does not wait for the terrain, the spline recipes, or the models first: it checks the tiles against them later, once they are all in, while the agents walk. The scene asks for this file before its models, so characters move early in a long load. Until that check, the saved tiles do not follow changes: agents walk through a carving obstacle or a wall that was added since the save. An order to ground that the saved tiles do not hold waits until that ground is built; it is refused when no stale tile is left to rebuild and the ground is still not there. An agent whose way has a gap, such as a bridge that was added since the save, walks to the nearest point it can reach, waits there, and goes on when the tile with the bridge is in. A grid has no saved tiles, and neither has a mesh surface that was never saved: their agents wait until the bake finishes.
 
 Each tile in the file carries a hash of what it was built from: the terrain heights under it and the shapes of the colliders, meshes, and carving obstacles that overlap it. Counters, entity handles, and load order never feed the hash, so an unchanged scene reopens with every tile current. A tile whose ground changed since the save (a mesh moved, a terrain edited) loads all the same and is **stale**: agents use it until the surface rebakes it, which it does on its own. The notice counts the stale tiles and names one.
 
@@ -79,7 +87,7 @@ The file holds one format version. A `.navsurface` of another version does not l
 Once a mesh surface is baked, it rebakes only the tiles that change, a few each frame:
 
 - **A terrain edit**: a sculpt, a modifier, or a script that changes the heightfield rebakes the tiles over the changed samples.
-- **A carving obstacle**: a `NavigationObstacle` component with `Carve` set, from code or in the scene file (`NavigationObstacle.carve = true`), cuts a vertical cylinder of its Radius out of the surface, covering the ground within its Height above and below its position. Adding, moving, removing, or disabling it rebakes the tiles under it. Agents keep their radius from the cut, as from a wall. Without Carve, a mesh surface ignores the obstacle.
+- **A carving obstacle**: a `NavigationObstacle` component with `Carve` set, from code or in the scene file (`NavigationObstacle.carve = true`), cuts a vertical cylinder of its Radius out of the surface, covering the ground within its Height above and below its position. Adding, moving, removing, or disabling it rebakes the tiles under it. Agents keep their radius from the cut, as from a wall. Without Carve, nothing rebakes: the agents steer round the obstacle as round a body that moves, such as the player ([Bodies that agents walk round](navigation-agent.mdx#bodies-that-agents-walk-round)).
 - **MarkDirty**: geometry a game places or moves that the surface does not watch, such as a built wall made of meshes, is rebaked when the game calls `MarkDirty` over its box (see [From C++ and C#](#from-c-and-c)).
 - **Stale tiles** loaded from Baked Data.
 
@@ -95,10 +103,10 @@ A dirty tile is rebuilt only when its content changed: its hash (see [Saved tile
 | `Baked: 1,024 tiles, 1,948 polygons, 0.5 MiB, version 1036` | Done. On a mesh, the version counts the tiles put into the surface by bakes, loads, and rebakes, so it changes whenever a tile does. On a grid it counts bakes. |
 | `Baked: … version 1036. Rebaking: 12 tiles` | Tiles a terrain edit, a carving obstacle, or MarkDirty touched are waiting or being rebuilt. The old tiles are in use until then. |
 | `Baked: … version 1036. Stale: 3 tiles, (2, 5) among them, whose ground changed since the bake: rebaking` | Tiles loaded from Baked Data were built from other ground. They are in use and rebake on their own. |
-| `Waiting for: the baked data (.navsurface) to load` | The saved tiles are loading. The surface uses them once they have. |
+| `Waiting for: the baked data (.navsurface) to load` | The saved tiles are loading. Agents walk them once they have. |
 | `Out of date: the settings changed since the last bake (1,024 tiles). Bake to apply.` | A setting changed after the last bake. The surface still holds that bake until Bake is pressed. After a Mode change the text names the mode of the bake it holds. |
 | `Waiting for: terrain tile (3, 7) is not resident` | Part of the bounds lies on a terrain tile that has not streamed in. The bake continues once it has. |
-| `Waiting for: model Rock is still loading` | A mesh renderer shows a model that has not loaded yet. The bake starts once it has. |
+| `Waiting for: model Rock is still loading` | A mesh renderer shows a model that has not loaded yet. The bake starts once it has. Tiles loaded from Baked Data are in use meanwhile, as in every other wait. |
 | `Waiting for: the scene's spline recipes to build` | A road, wall, fence or placement recipe has not built yet. The bake starts once every recipe has built or failed. |
 | `Failed: no geometry inside the bounds; …` | Nothing the surface bakes from is inside its bounds. Move the bounds, or add a terrain, a static collider, or a mesh. |
 | `Failed: the bounds need 4,761 tiles and a mesh surface spans at most 64 x 64 tiles (2,048 m on a side at this Cell Size): …` | A mesh surface wider than 64 tiles on a side is refused. Shrink the bounds to 2,048 m or less, or raise Cell Size. |

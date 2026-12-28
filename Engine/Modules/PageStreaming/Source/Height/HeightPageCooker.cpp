@@ -151,7 +151,8 @@ std::string ResolveHeightCookSource(const std::filesystem::path& file, uint32 sa
         return ResolvePngSource(file, out);
     if (ext == ".tif" || ext == ".tiff")
         return "GeoTIFF heightmaps are not read: export the DEM as .r32 (32-bit float heights in meters, rows "
-               "from the smallest Z, nodata filled) and set its Samples X and Samples Z";
+               "from the smallest Z, nodata filled), set its Samples X and Samples Z, and set the terrain's "
+               "Height Scale to 1";
     return "'" + ext + "' is not a heightmap format: use .r32, .r16 or a 16-bit PNG";
 }
 
@@ -185,7 +186,7 @@ std::string ScanHeightSource(const HeightCookSource& source, FileSystem::FileRea
         if (offset < size)
             reader.Request(offset, std::min<uint64>(kScanChunkBytes, size - offset));
         if (Cancelled(cancel))
-            return "the cook was cancelled";
+            return kCookCancelledError;
         identity.ContentHash = Hashing::Fnv1a64(chunk.Data(), chunk.Size(), identity.ContentHash);
         if (progress)
             progress->RowsDone.store(offset * source.SamplesZ / size);
@@ -222,7 +223,7 @@ HeightCookResult CookHeightPageStore(const HeightCookRequest& request)
     if (bands == CookBandResult::Cancelled)
     {
         writer.Abandon();
-        result.Error = "the cook was cancelled";
+        result.Error = kCookCancelledError;
         return result;
     }
     const bool readOk = bands == CookBandResult::Done;

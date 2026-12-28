@@ -2,6 +2,7 @@
 
 #include "Assets/AssetManager.h"
 #include "Logger/Logger.h"
+#include "Types/PathUtils.h"
 
 #include <cassert>
 #include <filesystem>
@@ -26,9 +27,10 @@ AssetSourceDesc MakeEmbeddedPackageMount(const ResolvedPackage& package)
     // <AssetsDir>/.assetmanifest — the extraction flow's output — mounts with
     // STORED identity while staying fully mutable (watched, scanned, its own
     // working DB + cache as above). The manifest's {guid, path} records are
-    // merged into the working DB at mount and win identity conflicts, so a
-    // scene that referenced an asset by its pre-extraction GUID keeps
-    // resolving after the file physically moved into the package. Files added
+    // merged into the working DB at mount, so a scene that referenced an asset
+    // by its pre-extraction GUID keeps resolving after the file physically
+    // moved into the package. A file that is renamed in the package keeps its
+    // GUID and the new path in the working DB. Files added
     // later (Explorer copy, editor import) get deterministic DERIVED fallback
     // GUIDs until the manifest is republished — see the identity decision
     // table in PackageMounts.h.
@@ -38,6 +40,7 @@ AssetSourceDesc MakeEmbeddedPackageMount(const ResolvedPackage& package)
     {
         desc.DerivedIdentity = false;
         desc.IdentityManifestFile = manifestFile;
+        desc.IdentityManifestVersion = package.Manifest.Version.ToString();
     }
     return desc;
 }
@@ -195,7 +198,7 @@ std::vector<std::string> MountResolvedPackages(AssetManager& assetManager,
         if (!std::filesystem::is_directory(package.AssetsDir, ec))
         {
             Logger::Log::Warning("Packages: '{}' has no assets dir at '{}'; nothing to mount",
-                                 package.Manifest.Name, package.AssetsDir.string());
+                                 package.Manifest.Name, PathToUtf8(package.AssetsDir));
             continue;
         }
 
@@ -214,12 +217,12 @@ std::vector<std::string> MountResolvedPackages(AssetManager& assetManager,
         {
             Logger::Log::Error("Packages: failed to mount '{}' (alias '{}', root '{}') — see preceding "
                                "registry error; package assets unavailable",
-                               package.Manifest.Name, desc.Alias, desc.Root.string());
+                               package.Manifest.Name, desc.Alias, PathToUtf8(desc.Root));
             continue;
         }
         Logger::Log::Info("Packages: mounted '{}' {} as '{}' (priority {}) from '{}'",
                           package.Manifest.Name, package.Manifest.Version.ToString(), desc.Alias,
-                          desc.Priority, desc.Root.string());
+                          desc.Priority, PathToUtf8(desc.Root));
         mounted.push_back(desc.Alias);
     }
 

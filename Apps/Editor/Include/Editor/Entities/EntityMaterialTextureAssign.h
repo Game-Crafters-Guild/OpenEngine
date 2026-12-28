@@ -1,10 +1,12 @@
 #pragma once
 
 #include "AssetCore/GUID.h"
+#include "Assets/SourceFileChange.h"
 #include "ECS/Entity.h"
+#include "UndoRedo/IEditorCommand.h"
 
 #include <cstdint>
-#include <filesystem>
+#include <memory>
 #include <string>
 #include <string_view>
 
@@ -43,33 +45,17 @@ struct TextureOnMeshAssignState
     // string if the slot was unset or the material was synthesized fresh).
     std::string prevSlotValue;
 
-    // True if the drop created a new .material file because the entity had no
-    // resolvable material. Undo deletes the file + unregisters it; Redo
-    // recreates it at the same path (the AssetDatabase project store preserves
-    // the original GUID for that path, so references round-trip safely).
-    bool createdNewMaterial = false;
-
-    // Populated when createdNewMaterial is true: path of the newly-created
-    // .material file and its serialized JSON contents (captured after the
-    // texture slot was written), so Redo can recreate the exact file.
-    std::filesystem::path newMaterialPath;
-    std::string newMaterialJson;
+    // The create of the .material file that the assignment made because the
+    // entity had no resolvable material; null when it made none. Its undo
+    // deletes the file, and its redo brings it back under the same GUID.
+    std::unique_ptr<IEditorCommand> createdMaterial;
 
     // MeshRenderer material fields after the assignment.
     GUID newMaterialGuid;
+
+    // What the assignment did to the file of a material that was there.
+    SourceFileChange fileChange;
 };
-
-// Deletes the material file on disk and unregisters it from the asset
-// registry. No-op when matGuid is null. Used by TextureDropOnMeshCommand::Undo
-// for the createdNewMaterial case.
-void RemoveCreatedMaterialFile(const GUID& matGuid, const std::filesystem::path& path);
-
-// Recreates a material file on disk from serialized JSON, re-registers it
-// with the asset manager (the project store preserves its original GUID for
-// the path), and re-registers the runtime Material with RenderServices so
-// GPU state is ready for subsequent texture-slot writes.
-bool RecreateMaterialFile(const std::filesystem::path& path,
-                          const std::string& serializedJson);
 
 // Assigns a texture asset to a named slot on the material referenced by an
 // entity's MeshRenderer. Resolves the material via MeshRenderer::materialAssetGuid,
@@ -104,17 +90,13 @@ void SetEntityMaterialPointer(ECS::World& world,
                               ECS::EntityHandle entity,
                               const GUID& matGuid);
 
-// Writes a texture slot value into a material document on disk, reloads the
-// asset, clears the shader compile cache, and pushes the new binding to the
-// runtime Material on the GPU. A no-op when matGuid is null. slotValue is the
-// raw string stored in the material document (empty string clears the slot).
-bool RewriteMaterialTextureSlot(const GUID& matGuid,
-                                std::string_view slotKey,
-                                std::string_view slotValue);
+// Takes the assignment back from the file of the material that the entity had: the whole file while it holds what the
+// assignment left, else only the slot. Then reloads the asset and pushes the binding to the GPU. A no-op when the
+// entity had no material.
+bool RestoreMaterialTextureSlot(const TextureOnMeshAssignState& state);
 
-// Replays an assignment from its captured state: recreates the material file when the
-// assignment made it, points the entity's MeshRenderer at the material and writes the slot.
-// False when the material file cannot be recreated; the entity and the slot stay unchanged then.
-bool ReplayTextureOnMeshAssign(ECS::World& world, const TextureOnMeshAssignState& state);
+// Makes the assignment to the material that the entity had again, and records in the state what that did to the file.
+// Then reloads the asset and pushes the binding to the GPU. A no-op when the entity had no material.
+bool ReplayMaterialTextureSlot(TextureOnMeshAssignState& state);
 
 } // namespace GameEngine::Editor

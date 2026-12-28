@@ -1,10 +1,14 @@
 #include "Platform/Process.h"
 
+#include "Platform/WideText.h"
+#include "Platform/WindowsNameOrder.h"
+#include "Types/ParseNumber.h"
 #include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <algorithm>
 #include <cstdlib>
+#include <fstream>
 #include <string_view>
 #include <system_error>
 
@@ -13,10 +17,15 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#elif defined(__APPLE__)
+#else
+#include <signal.h>
+#include <unistd.h>
+#if defined(__APPLE__)
 #include <crt_externs.h>
+#include <libproc.h>
 #else
 extern char** environ;
+#endif
 #endif
 
 namespace GameEngine::Platform
@@ -38,16 +47,6 @@ bool AllNamesValid(std::span<const EnvironmentEdit> edits)
 #if defined(_WIN32)
 namespace
 {
-std::wstring Utf8ToWide(const std::string& text)
-{
-    if (text.empty())
-        return {};
-    const int length = ::MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
-    std::wstring wide(static_cast<size_t>(length), L'\0');
-    ::MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), wide.data(), length);
-    return wide;
-}
-
 // The name part of an entry. A drive-directory entry ("=C:=C:\dir") starts with
 // '=', so its name ends at the second one.
 std::wstring_view EntryName(std::wstring_view entry)
@@ -58,16 +57,12 @@ std::wstring_view EntryName(std::wstring_view entry)
 bool IsEntryFor(std::wstring_view entry, std::wstring_view name)
 {
     return entry.size() > name.size() && entry[name.size()] == L'=' &&
-           ::CompareStringOrdinal(entry.data(), static_cast<int>(name.size()), name.data(),
-                                  static_cast<int>(name.size()), TRUE) == CSTR_EQUAL;
+           IsSameWindowsName(entry.substr(0, name.size()), name);
 }
 
 bool NameLess(const std::wstring& a, const std::wstring& b)
 {
-    const std::wstring_view nameA = EntryName(a);
-    const std::wstring_view nameB = EntryName(b);
-    return ::CompareStringOrdinal(nameA.data(), static_cast<int>(nameA.size()), nameB.data(),
-                                  static_cast<int>(nameB.size()), TRUE) == CSTR_LESS_THAN;
+    return CompareWindowsNames(EntryName(a), EntryName(b)) < 0;
 }
 } // namespace
 
@@ -163,6 +158,75 @@ std::optional<std::vector<std::string>> BuildChildEnvironment(std::span<const En
             entries.push_back(edit.Name + "=" + *edit.Value);
     }
     return entries;
+}
+
+void SignalProcessGroup(pid_t leader, int signal) noexcept
+{
+    if (leader <= 0)
+        return;
+    ::kill(-leader, signal);
+    ::kill(leader, signal);
+}
+
+namespace
+{
+#if defined(__APPLE__)
+std::vector<pid_t> ListProcessIds()
+{
+    std::vector<pid_t> ids(1024);
+    for (;;)
+    {
+        const int count = ::proc_listallpids(ids.data(), static_cast<int>(ids.size() * sizeof(pid_t)));
+        if (count < static_cast<int>(ids.size())) // a full list can lack some
+        {
+            ids.resize(static_cast<std::size_t>(std::max(count, 0)));
+            return ids;
+        }
+        ids.resize(ids.size() * 2);
+    }
+}
+
+// getsid() already fails for an ended process that nobody has waited for.
+bool HasEnded(pid_t)
+{
+    return false;
+}
+#else
+std::vector<pid_t> ListProcessIds()
+{
+    std::vector<pid_t> ids;
+    std::error_code error;
+    for (std::filesystem::directory_iterator it("/proc", error), end; !error && it != end; it.increment(error))
+        if (const std::optional<std::uint64_t> id = ParseUnsigned(it->path().filename().native()))
+            ids.push_back(static_cast<pid_t>(*id));
+    return ids;
+}
+
+// True for an ended process that nobody has waited for. Its state follows the program name in parentheses.
+bool HasEnded(pid_t pid)
+{
+    std::ifstream file("/proc/" + std::to_string(pid) + "/stat");
+    std::string stat;
+    std::getline(file, stat);
+    const std::size_t nameEnd = stat.rfind(')');
+    return nameEnd == std::string::npos || nameEnd + 2 >= stat.size() || stat[nameEnd + 2] == 'Z';
+}
+#endif
+} // namespace
+
+std::size_t SignalSession(pid_t leader, int signal)
+{
+    if (leader <= 0)
+        return 0;
+    std::size_t running = 0;
+    for (const pid_t pid : ListProcessIds())
+    {
+        if (pid <= 0 || ::getsid(pid) != leader || HasEnded(pid))
+            continue;
+        ++running;
+        ::kill(pid, signal);
+    }
+    return running;
 }
 #endif
 

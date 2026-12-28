@@ -1,8 +1,7 @@
 #pragma once
 
-// Host side of the GE_ToolchainFingerprint handshake (NativeScriptingABI.h): the
-// engine's own fingerprint plus the field-by-field comparison LoadModule runs
-// against a user DLL's exported fingerprint before Register_v1.
+// Host side of GE_ToolchainFingerprint (NativeScriptingABI.h): the engine's own
+// fingerprint, and the field-by-field comparison with the one in a module's mark.
 
 #include "NativeScripting/NativeScriptingABI.h"
 
@@ -13,7 +12,7 @@ namespace GameEngine
 namespace NativeScripting
 {
 
-// The engine host's fingerprint — GE_FillToolchainFingerprint captured with the
+// The engine host's fingerprint — GE_ThisToolchainFingerprint compiled with the
 // ENGINE's compiler / CRT / STL macros (this module is part of the engine build).
 GE_ToolchainFingerprint HostToolchainFingerprint();
 

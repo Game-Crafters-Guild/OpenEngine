@@ -29,14 +29,13 @@ public:
 
     /// True when the band [minY, maxY], unbounded in X and Z, reaches into the
     /// frustum: exact, since the frustum spans the heights of its eight corners.
-    /// Always true for a frustum without a finite far plane.
+    /// A corner at infinity (no far plane) leaves the height unbounded on the side its ray points to.
     bool IntersectsHorizontalBand(float minY, float maxY) const;
 
 private:
     std::array<Mathematics::Vector4, 6> m_Planes{};
     float m_MinY = 0.0f;
     float m_MaxY = 0.0f;
-    bool m_VerticallyBounded = false;
 };
 
 } // namespace GameEngine::Ocean

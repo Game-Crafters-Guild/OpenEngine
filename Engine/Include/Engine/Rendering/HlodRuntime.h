@@ -10,8 +10,8 @@
 // HLODSelectSystem toggles each frame. On unload/reconcile it retires: unregisters
 // the proxy meshes (C7, no refcount -> explicit) and destroys the proxy entities.
 //
-// One HlodRuntime is owned by RenderServices and bound to one World at a time
-// (v1: the editor primary world / the packaged Player world).
+// One HlodRuntime is owned by RenderServices and bound to one World at a time.
+// Only the editor binds it (SceneDocumentManager); the Player loads no .gehlod.
 
 #include "Assets/HlodMemberGather.h"           // ModelResolver
 #include "Engine/Rendering/MeshGPURegistry.h"  // MeshGPUKey

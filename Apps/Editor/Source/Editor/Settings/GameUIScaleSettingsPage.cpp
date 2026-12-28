@@ -23,7 +23,7 @@ const std::filesystem::path& WorkspaceRoot()
 
 UI::UIScaleSettings LoadSettings()
 {
-    return UIScaleProjectSettings::Load(WorkspaceRoot());
+    return LoadUIScaleProjectSettings(WorkspaceRoot());
 }
 
 void Commit(const UI::UIScaleSettings& settings, const char* what)

@@ -1,9 +1,8 @@
 #pragma once
 
 // SkinPaletteAtlas: shared GPU buffer (SSBO) holding bone palettes for all
-// skinned entity instances. Each entity's palette occupies a contiguous
-// range of "bone slots". The vertex shader fetches bones using an
-// instance-specific bone-slot offset into this atlas.
+// skinned entity instances. The vertex shader fetches a contiguous range
+// of bone slots at the offset of the instance. Equal poses can read the same range.
 //
 // Storage layout: each bone slot is 3 vec4 rows (mat3x4 — top 3 rows of
 // a column-major mat4 with the implied (0,0,0,1) bottom row dropped).
@@ -12,29 +11,29 @@
 // and Engine/Modules/Rendering/Shaders/Includes/bone_palette.glsl for
 // the canonical layout definition shared between CPU and GPU.
 //
-// This enables instanced drawing of skinned meshes: all instances share
-// the same draw call, each using a different palette offset from
-// InstanceData.
-//
-// Responsibilities:
-//   - Manage per-frame atlas buffer via PerFrameWritePool (BonePalette usage class)
-//   - Accept palette uploads (mat4 array + bone count) and return a bone-slot offset
-//   - Provide the atlas buffer handle for shader binding
+// Ranges: each runtime that publishes (Upload or Reserve) owns one range and keeps it while it publishes in
+// every frame, so no other runtime's offset moves. A runtime that publishes nothing frees its range at the next
+// BeginFrame, which packs the ranges from 0 when their span passes 2 x the bones in use + kCompactionSlackBones.
 //
 // Ownership:
 //   - Owned by RenderServices.
-//   - Per-frame data is transient (reset each frame via PerFrameWritePool).
+//   - The frame's buffer comes from PerFrameWritePool (BonePalette usage class). It holds the identity block and every
+//     range that an instance reads. Upload writes a range only when that buffer does not hold the palette's version.
+//     A group of equal poses keeps one range per runtime for splits.
 //
 // Thread safety:
-//   - Upload/Allocate from a single thread per frame (render thread).
+//   - All publications and reads of the slot table run on one thread in the update phase.
 
 #include "Engine/Rendering/BonePaletteLayout.h"
 #include "Engine/Rendering/PerFrameWritePool.h"
+#include "Engine/Rendering/SkinPalette.h"
 #include "Logger/Logger.h"
+#include "Memory/RangeAllocator.h"
 #include "Rendering/Core/Handle.h"
 #include "Types/Types.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -52,169 +51,53 @@ struct PaletteAllocation
 
     // Offset in bone-slot units (for shader indexing into the rows[]
     // array via the bone_palette.glsl helpers). One bone slot = 3 vec4
-    // rows = 12 floats. Historically this was named OffsetInMat4s when
-    // each bone occupied a full mat4 (16 floats); the unit semantics
-    // (one slot per bone) are preserved across the mat3x4 layout change
-    // so callers and per-instance push-constant payloads need no
-    // numerical adjustment.
+    // rows = 12 floats.
     uint32_t OffsetInBones() const { return offsetInFloats / BonePaletteLayout::kFloatsPerBone; }
 };
 
 class SkinPaletteAtlas
 {
   public:
-    SkinPaletteAtlas() = default;
+    SkinPaletteAtlas();
 
-    // Begin a new frame; palettes are re-uploaded each frame. The ring grows to hold
-    // `frameBoneCount` bones (the live runtimes' palettes) and the identity block before
-    // the first upload, where growth copies nothing; later palettes grow it in the frame.
-    void BeginFrame(PerFrameWritePool& pool, size_t frameBoneCount)
-    {
-        // Finalize an unclosed frame so its overflow episode state is still reported.
-        if (m_FrameActive)
-            EndFrame();
-
-        m_Pool = &pool;
-        m_FrameActive = true;
-        m_CurrentFrameDroppedCount = 0;
-        m_CurrentFrameDroppedBones = 0;
-        m_CurrentFrameOverflowLimitBytes = 0;
-        m_CurrentFrameOverflowSlotBytes = 0;
-
-        const size_t frameBytes = (frameBoneCount + kIdentityBoneCount) * kBytesPerBone;
-        pool.Reserve(FrameWriteUsage::BonePalette,
-                     std::min(frameBytes, pool.GetMaxCapacity(FrameWriteUsage::BonePalette)));
-
-        // Reserve atlas slot 0 with identity matrices. 256 covers the largest
-        // bone-count bucket used by SkinningUploadSystem.
-        UploadIdentityPalette(kIdentityBoneCount);
-
-        // Reset diagnostic counters *after* the identity upload so that stats
-        // reflect only the caller-visible allocations, not the internal
-        // identity block.
-        m_CurrentFrameAllocCount = 0;
-        m_CurrentFrameTotalBones = 0;
-    }
+    // Frees the ranges that published nothing in the last frame, packs sparse ranges and provides the identity block.
+    // First grows the ring to hold the identity block, every range and the bones of `frameBoneCount` that have no
+    // range, so that growth copies nothing.
+    void BeginFrame(PerFrameWritePool& pool, size_t frameBoneCount);
 
     /// Finalize this frame's overflow telemetry and log once per overflow episode.
-    /// Call once per frame on the render thread after all palette producers finish.
-    void EndFrame()
-    {
-        if (!m_FrameActive)
-            return;
-        m_FrameActive = false;
-
-        if (m_CurrentFrameDroppedCount == 0)
-        {
-            m_OverflowWarnedInEpisode = false;
-            return;
-        }
-
-        if (m_OverflowWarnedInEpisode)
-            return;
-        m_OverflowWarnedInEpisode = true;
-
-        const size_t limitBones = BoneCapacityFromBytes(m_CurrentFrameOverflowLimitBytes);
-        const size_t requestedBones =
-            static_cast<size_t>(m_CurrentFrameTotalBones) + static_cast<size_t>(m_CurrentFrameDroppedBones);
-        const size_t requiredBytes = (requestedBones + kIdentityBoneCount) * kBytesPerBone;
-
-        if (m_CurrentFrameOverflowSlotBytes < m_CurrentFrameOverflowLimitBytes &&
-            requiredBytes <= m_CurrentFrameOverflowLimitBytes)
-        {
-            Logger::Log::Warning(
-                "SkinPaletteAtlas: dropped {} palette allocation(s) ({} bone(s); {} requested, {} allocated) "
-                "because the GPU ran out of memory while growing the skin palette buffer past {} bytes "
-                "(limit {} bone(s), {} bytes). Overflowed meshes render in bind pose. "
-                "Draw fewer skinned characters at once, or use skeletons with fewer bones.",
-                m_CurrentFrameDroppedCount, m_CurrentFrameDroppedBones, requestedBones, m_CurrentFrameTotalBones,
-                m_CurrentFrameOverflowSlotBytes, limitBones, m_CurrentFrameOverflowLimitBytes);
-            return;
-        }
-
-        Logger::Log::Warning(
-            "SkinPaletteAtlas: dropped {} palette allocation(s) ({} bone(s); {} requested, {} allocated) "
-            "past the skin palette buffer limit of {} bone(s) ({} bytes). "
-            "Overflowed meshes render in bind pose. "
-            "Draw fewer skinned characters at once, or use skeletons with fewer bones.",
-            m_CurrentFrameDroppedCount, m_CurrentFrameDroppedBones, requestedBones, m_CurrentFrameTotalBones,
-            limitBones, m_CurrentFrameOverflowLimitBytes);
-    }
+    /// Call once per frame in the update phase, after all palette producers finish.
+    void EndFrame();
 
     static constexpr uint32_t kIdentityBoneCount = 256;
 
     // Atlas bytes per bone slot (3 vec4 rows).
     static constexpr size_t kBytesPerBone = BonePaletteLayout::kFloatsPerBone * sizeof(float);
 
-    // Bone-slot offset of the identity block BeginFrame reserves above.
+    // Bone-slot offset of the identity block that every frame's buffer holds.
     // A producer whose Upload/Reserve is REFUSED publishes this offset rather
     // than leaving the runtime's current-frame offset naming last frame's
     // slot: the refusing frame renders bind pose, instead of skinning the
     // entity with whichever runtime now owns that slot.
     static constexpr uint32_t kIdentityPaletteOffsetBones = 0;
 
-    // Upload a bone palette (array of boneCount mat4 values, column-major,
-    // 16 floats each) into the atlas. Internally packs each mat4 down to
-    // 3 vec4 rows (BonePaletteLayout::kFloatsPerBone == 12) so the GPU
-    // storage and the read helper see the same layout. Returns the
-    // allocation info (offset) for shader binding.
-    //
-    // `paletteData` must point to boneCount * 16 floats.
-    PaletteAllocation Upload(const float* paletteData, uint32_t boneCount)
-    {
-        PaletteAllocation result{};
-        if (!m_Pool || !paletteData || boneCount == 0)
-            return result;
+    // Bones of span past twice the bones in use that BeginFrame accepts before it packs the ranges
+    // (768 KiB of ring at 48 bytes a bone).
+    static constexpr uint64_t kCompactionSlackBones = 16384;
 
-        auto alloc = AllocatePalette(boneCount);
-        if (!alloc.IsValid())
-        {
-            RecordOverflow(boneCount);
-            return result;
-        }
+    // Publish the first `boneCount` matrices of `palette` for `runtimeId`. Packs each matrix into 3 vec4 rows
+    // (BonePaletteLayout) of the runtime's range, unless the range holds this version of the palette in this frame's
+    // buffer. Returns the offset for shader binding; invalid for runtime 0, no bones, a palette that holds fewer
+    // matrices, or no room.
+    PaletteAllocation Upload(uint32_t runtimeId, const SkinPalette& palette, uint32_t boneCount);
 
-        // Pack each input mat4 (16 floats) into 3 vec4 rows (12 floats).
-        // The bottom row is implicitly (0,0,0,1) and is not stored.
-        float* dst = static_cast<float*>(alloc.ptr);
-        for (uint32_t i = 0; i < boneCount; ++i)
-        {
-            BonePaletteLayout::PackMat4ToRows(
-                paletteData + i * 16u,
-                dst + i * BonePaletteLayout::kFloatsPerBone);
-        }
+    // The range of `runtimeId` without writing data: the GPU skinning and retarget passes write it.
+    // Returns the offset in bone-slot units, or UINT32_MAX on failure.
+    uint32_t Reserve(uint32_t runtimeId, uint32_t boneCount);
 
-        result.offsetInFloats = static_cast<uint32_t>(alloc.offset / sizeof(float));
-        result.boneCount = boneCount;
-        result.valid = true;
-
-        m_CurrentFrameAllocCount++;
-        m_CurrentFrameTotalBones += boneCount;
-
-        return result;
-    }
-
-    // Reserve atlas space for a bone palette without writing data.
-    // Used by the GPU compute skinning path: the compute shader writes
-    // directly to the reserved region via ge_StoreBonePalette. Returns
-    // the offset in bone-slot units, or UINT32_MAX on failure.
-    uint32_t Reserve(uint32_t boneCount)
-    {
-        if (!m_Pool || boneCount == 0)
-            return UINT32_MAX;
-
-        auto alloc = AllocatePalette(boneCount);
-        if (!alloc.IsValid())
-        {
-            RecordOverflow(boneCount);
-            return UINT32_MAX;
-        }
-
-        m_CurrentFrameAllocCount++;
-        m_CurrentFrameTotalBones += boneCount;
-
-        return static_cast<uint32_t>(alloc.offset / sizeof(float))
-             / BonePaletteLayout::kFloatsPerBone;
-    }
+    /// Let a first-time reader use the owner's pose and lend its reserved range to the group.
+    /// Returns the shared offset in bones, or UINT32_MAX if the two reservations cannot share.
+    uint32_t ShareReservation(uint32_t ownerId, uint32_t readerId);
 
     // Get the atlas buffer handle for the current frame (for shader binding).
     Rendering::BufferHandle GetBuffer() const
@@ -258,9 +141,12 @@ class SkinPaletteAtlas
         return m_Pool ? m_Pool->GetCapacity(FrameWriteUsage::BonePalette) : 0;
     }
 
-    /// Current-frame allocation and overflow counters and caller bone capacity.
+    /// Current-frame publish and overflow counters and caller bone capacity.
     uint32_t GetCurrentFrameAllocCount() const { return m_CurrentFrameAllocCount; }
     uint32_t GetCurrentFrameTotalBones() const { return m_CurrentFrameTotalBones; }
+    /// Bones that the CPU wrote into this frame's buffer, the identity block included. 0 when each ring slot already
+    /// holds every published pose.
+    uint32_t GetCurrentFrameWrittenBones() const { return m_CurrentFrameWrittenBones; }
     uint32_t GetCurrentFrameDroppedCount() const { return m_CurrentFrameDroppedCount; }
     uint32_t GetCurrentFrameDroppedBones() const { return m_CurrentFrameDroppedBones; }
     size_t GetMaxBoneCapacity() const { return BoneCapacityFromBytes(MaxCapacityBytes()); }
@@ -268,69 +154,111 @@ class SkinPaletteAtlas
   private:
     static constexpr size_t kPaletteAlignment = 16;
 
+    // What a range holds in one ring slot: the palette that the CPU wrote last and the ring buffer that got it. A
+    // device gives no buffer handle twice, so a replaced ring matches no content. Default: unknown bytes.
+    struct RangeContent
+    {
+        Rendering::BufferHandle Ring{};
+        uint64_t PaletteVersion = 0;
+        bool operator==(const RangeContent&) const = default;
+    };
+    using RangeContents = std::array<RangeContent, Rendering::FrameBufferAllocator::kMaxRingSlots>; // by ring slot
+
+    // The range of one runtime and the frame it last published in.
+    struct Slot
+    {
+        Memory::RangeAllocator::Allocation Range{};
+        RangeContents Contents{};  // of Range, also when another runtime of the group wrote it
+        uint32_t LivePosition = 0; // index in m_LiveRuntimes while Range is valid
+        uint32_t FrameSlot = 0;   // pose owner until a split, then the range this runtime writes
+        uint32_t NextSpare = 0;   // the owner heads the list of idle ranges in its group
+        uint8_t PublishedFrame = 0;
+        bool Republished = false;
+
+        // An unpublished range lives only until the next BeginFrame, so the low byte suffices.
+        bool PublishedIn(uint64_t frame) const
+        {
+            return Range.IsValid() && PublishedFrame == static_cast<uint8_t>(frame);
+        }
+    };
+
+    // One part of this frame's ring that the atlas holds, in bone slots from the start of the ring. A ring that
+    // grows in the frame starts a new part; the parts before it stay mapped until the next BeginFrame.
+    struct FrameBlock
+    {
+        uint64_t FirstBone = 0;
+        uint64_t EndBone = 0;
+        Rendering::BufferHandle Ring{};
+        float* Rows = nullptr;
+
+        float* RowsAt(uint64_t bone) const { return Rows + (bone - FirstBone) * BonePaletteLayout::kFloatsPerBone; }
+    };
+
+    // Where a publish put a palette.
+    struct Publication
+    {
+        uint32_t OffsetBones = UINT32_MAX; // UINT32_MAX: refused
+        RangeContents* Contents = nullptr; // null for a range that lives for this frame only
+    };
+
     static constexpr size_t BoneCapacityFromBytes(size_t capacityBytes)
     {
         const size_t totalSlots = capacityBytes / kBytesPerBone;
         return totalSlots > kIdentityBoneCount ? totalSlots - kIdentityBoneCount : 0;
     }
 
-    size_t MaxCapacityBytes() const
-    {
-        if (!m_Pool || !m_Pool->IsInitialized())
-            return 0;
-        return (std::max)(m_Pool->GetCapacity(FrameWriteUsage::BonePalette),
-                          m_Pool->GetMaxCapacity(FrameWriteUsage::BonePalette));
-    }
+    size_t MaxCapacityBytes() const;
+    void RecordOverflow(uint32_t boneCount);
+    // The range of `runtimeId`, with a range of `boneCount` made when it has none; refused when the ring has no room
+    // for it. Contents stays valid until the next publish.
+    Publication PublishSlot(uint32_t runtimeId, uint32_t boneCount);
+    void FreeSlot(uint32_t runtimeId);
+    void FreeUnpublishedSlots();
+    void PackSlots();
+    // Holds this frame's ring up to `endBone`; false when the ring cannot grow.
+    bool HoldFrameThrough(uint64_t endBone);
+    // The part of this frame's ring that holds the whole range; null when the range crosses two parts.
+    const FrameBlock* BlockHolding(uint64_t firstBone, uint32_t boneCount) const;
+    // Writes `palette` at `firstBone` unless `contents` says that this frame's buffer holds it there.
+    void WriteChangedPalette(RangeContents* contents, uint64_t firstBone, const SkinPalette& palette,
+                             uint32_t boneCount);
+    void WritePalette(uint64_t firstBone, const std::vector<float>& matrices, uint32_t boneCount);
+    // Debug check of a skipped write: reads the rows of one runtime of each frame back, in turn. True when they are
+    // `matrices`, and for every other runtime.
+    bool SampledRowsMatch(const FrameBlock& block, uint64_t firstBone, const std::vector<float>& matrices,
+                          uint32_t boneCount) const;
 
-    void RecordOverflow(uint32_t boneCount)
-    {
-        ++m_CurrentFrameDroppedCount;
-        m_CurrentFrameDroppedBones += boneCount;
-        m_CurrentFrameOverflowLimitBytes = MaxCapacityBytes();
-        m_CurrentFrameOverflowSlotBytes = GetCapacityBytes();
-    }
-
-    // Runtimes created after BeginFrame (a scene that finishes loading) are past its
-    // reserve, so the ring grows in the frame. Safe because every reader binds the
-    // buffer at render time and producers keep only offsets.
-    PerFrameWritePool::Allocation AllocatePalette(uint32_t boneCount)
-    {
-        const size_t bytesNeeded = static_cast<size_t>(boneCount) * kBytesPerBone;
-        if (!m_Pool->MakeRoomInFrame(FrameWriteUsage::BonePalette, bytesNeeded, kPaletteAlignment))
-            return {};
-        return m_Pool->Allocate(FrameWriteUsage::BonePalette, bytesNeeded, kPaletteAlignment);
-    }
-
-    void UploadIdentityPalette(uint32_t boneCount)
-    {
-        if (!m_Pool || boneCount == 0)
-            return;
-        // Build column-major identity mat4 source data so we hit the same
-        // PackMat4ToRows path as live uploads — keeps the identity
-        // exactly equivalent to "play a clip whose pose is identity".
-        const size_t floatCount = static_cast<size_t>(boneCount) * 16;
-        m_IdentityBuf.assign(floatCount, 0.0f);
-        for (uint32_t i = 0; i < boneCount; ++i)
-        {
-            const size_t base = static_cast<size_t>(i) * 16;
-            m_IdentityBuf[base + 0]  = 1.0f;
-            m_IdentityBuf[base + 5]  = 1.0f;
-            m_IdentityBuf[base + 10] = 1.0f;
-            m_IdentityBuf[base + 15] = 1.0f;
-        }
-        Upload(m_IdentityBuf.data(), boneCount);
-    }
+    // Room that the constructor reserves: a warm frame asks the heap for nothing, and the containers below grow only
+    // when a count passes this and its highest value so far.
+    static constexpr uint32_t kReservedRuntimes = 256;
 
     PerFrameWritePool* m_Pool = nullptr;
+    // Range records grow only at a new peak. Bound: 2 x the most simultaneous ranges + 1,
+    // including writes with different joint counts for the same runtime in a frame.
+    Memory::RangeAllocator m_Ranges;
+    std::vector<Slot> m_Slots; // by runtime id
+    // Runtime ids that hold a range. Grows at a first publish past the highest live count so far.
+    std::vector<uint32_t> m_LiveRuntimes;
+    // Grows when a frame makes more new ranges past the span than any frame before. Bound: 2 + the most new ranges
+    // past the span in one frame (the identity block, the span, one block for each such range).
+    std::vector<FrameBlock> m_FrameBlocks;
+    SkinPalette m_IdentityPalette;      // the identity matrices of the identity block
+    RangeContents m_IdentityContents{}; // of the identity block
+    uint32_t m_RingSlot = 0;            // the pool's ring slot of this frame
+    uint64_t m_Frame = 0;               // BeginFrame count
+    uint32_t m_PublishedInFrame = 0;    // runtimes with a range that published in m_Frame
+    uint64_t m_UsedBones = 0;    // bones in the ranges of live runtimes
+    uint64_t m_SpanBones = 0;    // end of the highest range made since the last pack
+    uint64_t m_FrameEndBone = 0; // bone slots this frame's ring holds
     uint32_t m_CurrentFrameAllocCount = 0;
     uint32_t m_CurrentFrameTotalBones = 0;
+    uint32_t m_CurrentFrameWrittenBones = 0;
     uint32_t m_CurrentFrameDroppedCount = 0;
     uint32_t m_CurrentFrameDroppedBones = 0;
     size_t m_CurrentFrameOverflowLimitBytes = 0;
     size_t m_CurrentFrameOverflowSlotBytes = 0;
     bool m_FrameActive = false;
     bool m_OverflowWarnedInEpisode = false;
-    std::vector<float> m_IdentityBuf; // reused across frames to avoid allocation
 };
 
 } // namespace Engine::Renderer

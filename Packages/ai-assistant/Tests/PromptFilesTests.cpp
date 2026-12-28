@@ -269,10 +269,10 @@ TEST(PromptFilesJoinTests, APromptWithAFolderIsSentOnlyOverAConnectionThatReadsT
     EXPECT_TRUE(PromptFiles::FoldersSendRefusal(0, sessionReads).empty()) << "a prompt without folders";
     EXPECT_TRUE(PromptFiles::FoldersSendRefusal(2, codexReads).empty());
     EXPECT_EQ(PromptFiles::FoldersSendRefusal(1, sessionReads),
-              "This connection cannot read project files, so the assistant cannot open a folder. Remove the folder "
+              "This provider cannot read project files, so the assistant cannot open a folder. Remove the folder "
               "from the prompt, or choose Codex (Subscription).");
     EXPECT_EQ(PromptFiles::FoldersSendRefusal(2, sessionReads),
-              "This connection cannot read project files, so the assistant cannot open a folder. Remove the "
+              "This provider cannot read project files, so the assistant cannot open a folder. Remove the "
               "folders from the prompt, or choose Codex (Subscription).");
 }
 
@@ -504,7 +504,7 @@ TEST(PromptFilesJoinTests, AConnectionThatCannotSendImagesRefusesAPromptWithAnIm
     EXPECT_TRUE(PromptFiles::SendRefusal(std::vector<PromptFile>{TextFile("a.txt", 1)}, codex).empty())
         << "a prompt without images";
     EXPECT_EQ(PromptFiles::SendRefusal(withImage, codex),
-              "This connection cannot send images. Remove the images from the prompt, or choose a Claude connection.");
+              "This provider cannot send images. Remove the images from the prompt, or choose a Claude provider.");
 }
 
 // An image that goes as bytes is held to the Claude API's limits, each at its edge; an image of the

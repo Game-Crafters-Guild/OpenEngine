@@ -2,11 +2,14 @@
 #include "Assets/MaterialXImport.h"
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
+#include "Assets/ModelAsset.h"
+#include "Assets/Parsers/ParserExtractionHelpers.h"
 #include "Mathematics/Interpolation.h"
 #include "Rendering/Materials/Shader/ShaderVariantKey.h"
 #include "Rendering/Materials/UserKeyword.h"
 #include "Types/FlatSet.h"
 #include "Types/ParseNumber.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include "Components/Rendering/LightPhotometry.h"
@@ -18,7 +21,6 @@
 #include <filesystem>
 #include <format>
 #include <initializer_list>
-#include <limits>
 #include <optional>
 #include <regex>
 #include <sstream>
@@ -48,41 +50,6 @@ static FlatSet<std::string_view> BuildFloatScalarKeys()
     return keys;
 }
 
-// The forms a property's number takes, as a refusal names them: a float, or a whole number in int32.
-const std::string kFloatRangeForm = std::format("a number from {:.1e} to {:.1e}", std::numeric_limits<float>::lowest(),
-                                                std::numeric_limits<float>::max());
-const std::string kWholeRangeForm = std::format("a whole number from {} to {}", std::numeric_limits<int32_t>::min(),
-                                                std::numeric_limits<int32_t>::max());
-
-// The number `value` as a float. A number past the float range is refused: its float form is
-// infinite, and the writer saves an infinite number as null.
-static std::optional<float> ReadPropertyFloat(const nlohmann::json& value, const std::string& name,
-                                              Serialization::JsonFieldReader& reader)
-{
-    const double number = value.get<double>();
-    if (RoundsToFiniteFloat(number))
-        return static_cast<float>(number);
-    reader.RefuseValue(value, name, kFloatRangeForm);
-    return std::nullopt;
-}
-
-// The whole number `value` as an int32. A number outside the int32 range is refused, never wrapped.
-static std::optional<int32_t> ReadPropertyWholeNumber(const nlohmann::json& value, const std::string& name,
-                                                      Serialization::JsonFieldReader& reader)
-{
-    if (value.is_number_unsigned())
-    {
-        if (const uint64_t number = value.get<uint64_t>(); std::in_range<int32_t>(number))
-            return static_cast<int32_t>(number);
-    }
-    else if (const int64_t number = value.get<int64_t>(); std::in_range<int32_t>(number))
-    {
-        return static_cast<int32_t>(number);
-    }
-    reader.RefuseValue(value, name, kWholeRangeForm);
-    return std::nullopt;
-}
-
 // The property `key` as an array of floats. An element that is not a number or is past the float
 // range is refused, so a save never writes the array without it.
 static std::vector<float> ReadPropertyArray(const nlohmann::json& values, const std::string& key,
@@ -92,12 +59,10 @@ static std::vector<float> ReadPropertyArray(const nlohmann::json& values, const 
     numbers.reserve(values.size());
     for (size_t index = 0; index < values.size(); ++index)
     {
-        const nlohmann::json& element = values[index];
-        const std::string name = std::format("{}[{}]", key, index);
-        if (!element.is_number())
-            reader.RefuseValue(element, name, "a number");
-        else if (const std::optional<float> number = ReadPropertyFloat(element, name, reader))
-            numbers.push_back(*number);
+        float number = 0.0f;
+        reader.ReadValue(values[index], std::format("{}[{}]", key, index), number);
+        if (!reader.Refused())
+            numbers.push_back(number);
     }
     return numbers;
 }
@@ -121,13 +86,17 @@ static void ParseProperties(const nlohmann::json& document, MaterialDocument& ou
         }
         else if (value.is_number_float() || (value.is_number() && kFloatScalarKeys.Contains(key)))
         {
-            if (const std::optional<float> number = ReadPropertyFloat(value, key, reader))
-                outDoc.properties[key] = *number;
+            float number = 0.0f;
+            reader.ReadValue(value, key, number);
+            if (!reader.Refused())
+                outDoc.properties[key] = number;
         }
         else if (value.is_number_integer())
         {
-            if (const std::optional<int32_t> number = ReadPropertyWholeNumber(value, key, reader))
-                outDoc.properties[key] = *number;
+            int32_t number = 0;
+            reader.ReadValue(value, key, number);
+            if (!reader.Refused())
+                outDoc.properties[key] = number;
         }
         else if (value.is_array())
         {
@@ -178,13 +147,14 @@ static void ParseTextures(const nlohmann::json& j, MaterialDocument& outDoc,
             reader.SetContext("textures." + k + ".");
             std::string guid;
             reader.Read(obj, "guid", guid);
-            outDoc.textures[k] = guid;
             // Source-relative path companion (path-hash self-heal). Optional —
             // a guid-only object form simply omits it.
             std::string texPath;
             reader.Read(obj, "path", texPath);
-            if (!texPath.empty())
+            if (!guid.empty() && !texPath.empty())
                 outDoc.texturePaths[k] = texPath;
+            // Without a GUID the path is the reference (FindTexturesOfPaths).
+            outDoc.textures[k] = guid.empty() ? std::move(texPath) : std::move(guid);
             std::array<float, 8> st = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
             if (obj.contains("uvMatrix") && obj["uvMatrix"].is_array() && obj["uvMatrix"].size() >= 6)
                 ReadTextureTransformArray(obj, "uvMatrix", {0, 1, 2, 4, 5, 6}, st, reader);
@@ -196,6 +166,42 @@ static void ParseTextures(const nlohmann::json& j, MaterialDocument& outDoc,
                 st[4] != 0.0f || st[5] != 1.0f || st[6] != 0.0f)
                 outDoc.textureTransforms[k] = st;
         }
+    }
+}
+
+// The texture at `authoredPath`, looked for first in the asset source of `materialPath`. Null when no texture is
+// there. A file outside the asset sources has no lasting GUID, so it is no answer.
+static GUID FindTextureAtPath(AssetManager& assets, const std::string& authoredPath,
+                              const std::filesystem::path& materialPath)
+{
+    const std::optional<std::filesystem::path> path =
+        PathFromUtf8IfValid(ParserExtraction::NormalizeAuthoredPath(authoredPath));
+    const std::filesystem::path file =
+        path ? assets.ResolveAssetPathFromReference(*path, materialPath) : std::filesystem::path{};
+    const AssetRegistry& registry = assets.GetRegistry();
+    // The availability check comes first: the registration of an absent file writes an error to the log.
+    if (file.empty() || assets.GetSourceAliasForPath(file).empty() || !registry.IsAssetPathAvailable(file))
+        return GUID::Null();
+    const GUID guid = assets.ResolveAssetGuid(file);
+    AssetMetadata metadata;
+    const bool isTexture = registry.TryGetAssetMetadata(guid, metadata) && metadata.Type == AssetType::Texture;
+    return isTexture ? guid : GUID::Null();
+}
+
+// Gives each texture that the file names by its path only the GUID of the texture there, with the path as its
+// companion. A path without a texture stays the value.
+static void FindTexturesOfPaths(MaterialDocument& document, AssetManager& assets,
+                                const std::filesystem::path& materialPath)
+{
+    for (auto& [slot, value] : document.textures)
+    {
+        if (!IsTexturePath(value))
+            continue;
+        const GUID texture = FindTextureAtPath(assets, value, materialPath);
+        if (texture.IsNull())
+            continue;
+        document.texturePaths[slot] = std::move(value);
+        value = texture.ToString();
     }
 }
 
@@ -531,7 +537,7 @@ static bool ParseUnityMaterial(const std::string& text,
         return false;
     }
 
-    MaterialDocument doc = MaterialDocument::CreateDefaultPBR(sourcePath.stem().string());
+    MaterialDocument doc = MaterialDocument::CreateDefaultPBR(PathToNativeUtf8(sourcePath.stem()));
     doc.schemaVersion = 3;
     doc.surfaceShader = "Surfaces/standard_pbr.glsl";
 
@@ -635,52 +641,10 @@ bool MaterialAsset::Load()
 
 bool MaterialAsset::LoadFromData(std::span<const uint8> data)
 {
-    try
-    {
-        const std::string_view text(reinterpret_cast<const char*>(data.data()), data.size());
-
-        m_Doc = MaterialDocument{};
-        m_Errors.clear();
-
-        if (!ParseFromText(text, GetPath()))
-        {
-            SetState(AssetState::Failed);
-            return false;
-        }
-
-        // Default name if missing
-        if (m_Doc.materialName.empty())
-        {
-            m_Doc.materialName = GetName();
-        }
-
-        // V2 materials require a surface shader path. V3 materials use GUIDs
-        // and can omit a surface shader (the adapter's default surface is used).
-        if (m_Doc.schemaVersion <= 2 && m_Doc.surfaceShader.empty())
-        {
-            if (std::find(m_Errors.begin(), m_Errors.end(),
-                          "MaterialAsset: missing required field 'surfaceShader'.") == m_Errors.end())
-            {
-                m_Errors.push_back("MaterialAsset: missing required field 'surfaceShader'.");
-            }
-            SetState(AssetState::Failed);
-            return false;
-        }
-
-        // NOTE: no Mask demotion here — the parsed document must stay exactly
-        // as authored. Editor save paths serialize m_Doc, so a load-time
-        // demotion would bake Opaque into the asset the moment it is re-saved
-        // (with no self-heal when its texture later gains alpha). The runtime
-        // demotion chokepoint is MaterialSystem::RegisterMaterialFromDocument.
-        SetState(AssetState::Loaded);
-        return true;
-    }
-    catch (...)
-    {
-        m_Errors = {"Exception while parsing material"};
-        SetState(AssetState::Failed);
-        return false;
-    }
+    m_Doc = MaterialDocument{};
+    const bool loaded = ParseDocument(data, m_Doc, m_Errors);
+    SetState(loaded ? AssetState::Loaded : AssetState::Failed);
+    return loaded;
 }
 
 void MaterialAsset::Unload()
@@ -690,27 +654,94 @@ void MaterialAsset::Unload()
     SetState(AssetState::Unloaded);
 }
 
-bool MaterialAsset::ParseFromText(std::string_view text, const std::filesystem::path& sourcePathForRelativeErrors)
+bool MaterialAsset::ReloadFromData(std::span<const uint8> data)
+{
+    MaterialDocument parsed;
+    const bool loaded = ParseDocument(data, parsed, m_Errors);
+    if (loaded)
+        m_Doc = std::move(parsed);
+    SetState(loaded ? AssetState::Loaded : AssetState::Failed);
+    return loaded;
+}
+
+bool MaterialAsset::ParseDocument(std::span<const uint8> data, MaterialDocument& outDocument,
+                                  std::vector<std::string>& outErrors) const
+{
+    outErrors.clear();
+    try
+    {
+        const std::string_view text(reinterpret_cast<const char*>(data.data()), data.size());
+        if (!ParseFromText(text, GetPath(), outDocument, outErrors))
+            return false;
+
+        // Default name if missing
+        if (outDocument.materialName.empty())
+            outDocument.materialName = GetName();
+
+        // V2 materials require a surface shader path. V3 materials use GUIDs
+        // and can omit a surface shader (the adapter's default surface is used).
+        if (outDocument.schemaVersion <= 2 && outDocument.surfaceShader.empty())
+        {
+            if (std::find(outErrors.begin(), outErrors.end(),
+                          "MaterialAsset: missing required field 'surfaceShader'.") == outErrors.end())
+            {
+                outErrors.push_back("MaterialAsset: missing required field 'surfaceShader'.");
+            }
+            return false;
+        }
+
+        // NOTE: no Mask demotion here — the parsed document must stay exactly
+        // as authored. Editor save paths serialize the document, so a load-time
+        // demotion would bake Opaque into the asset the moment it is re-saved
+        // (with no self-heal when its texture later gains alpha). The runtime
+        // demotion chokepoint is MaterialSystem::RegisterMaterialFromDocument.
+        return true;
+    }
+    catch (...)
+    {
+        outErrors = {"Exception while parsing material"};
+        return false;
+    }
+}
+
+bool MaterialAsset::ParseFromText(std::string_view text, const std::filesystem::path& sourcePathForRelativeErrors,
+                                  MaterialDocument& outDocument, std::vector<std::string>& outErrors) const
 {
     const std::string_view trimmed = TrimWhitespaceView(text);
     if (trimmed.empty())
     {
-        m_Errors.push_back("MaterialAsset: expected JSON object.");
+        outErrors.push_back("MaterialAsset: expected JSON object.");
         return false;
     }
     if (trimmed.front() == '<')
     {
         // MaterialX (.mtlx) OpenPBR surface -> StandardPBR. The registry resolves texture file
         // paths (relative to the .mtlx) to asset GUIDs; it is reachable via the loading thread's
-        // AssetManager (null in raw test harnesses, where paths are stored verbatim).
+        // AssetManager (null in raw test harnesses, where paths are stored verbatim). The root of the document's
+        // asset source comes from that registry, else from SetSourceRoot; with neither, the document's folder bounds
+        // a path that it names.
         AssetRegistry* registry = nullptr;
         if (AssetManager* am = AssetManager::GetThreadCurrent())
             registry = &am->GetRegistry();
-        return ParseMaterialX(std::string(text), sourcePathForRelativeErrors, registry, m_Doc, m_Errors);
+        const std::filesystem::path sourceRoot =
+            registry ? registry->GetSourceRootOf(sourcePathForRelativeErrors) : m_SourceRoot;
+        return ParseMaterialX(std::string(text), sourcePathForRelativeErrors, sourceRoot, registry, outDocument,
+                              outErrors);
     }
     if (trimmed.front() != '{')
-        return ParseUnityMaterial(std::string(text), sourcePathForRelativeErrors, m_Doc, m_Errors);
-    return ParseJsonMaterial(text, m_Doc, m_Errors);
+        return ParseUnityMaterial(std::string(text), sourcePathForRelativeErrors, outDocument, outErrors);
+    if (!ParseJsonMaterial(text, outDocument, outErrors))
+        return false;
+    if (AssetManager* assets = AssetManager::GetThreadCurrent())
+        FindTexturesOfPaths(outDocument, *assets, sourcePathForRelativeErrors);
+    return true;
+}
+
+bool IsTexturePath(std::string_view textureValue)
+{
+    // The GUID parse also takes the form without dashes. The first test is for the null GUID, which it cannot tell.
+    return !textureValue.empty() && !IsEmbeddedTextureRef(textureValue) &&
+           !ParserExtraction::LooksLikeGuid(textureValue) && GUID(std::string(textureValue)).IsNull();
 }
 
 nlohmann::json SerializeMaterialDocument(const MaterialDocument& doc)
@@ -807,15 +838,16 @@ nlohmann::json SerializeMaterialDocument(const MaterialDocument& doc)
                  stIt->second[2] != 0.0f || stIt->second[4] != 0.0f ||
                  stIt->second[5] != 1.0f || stIt->second[6] != 0.0f);
 
+            const bool isPath = IsTexturePath(kv.second);
             // A path companion is only meaningful alongside a real GUID; never emit
             // {guid:"", path:...} for a cleared slot — keep its bare null form.
             auto pIt = doc.texturePaths.find(kv.first);
             const bool hasPath = pIt != doc.texturePaths.end() && !pIt->second.empty() &&
-                                 !kv.second.empty();
+                                 !kv.second.empty() && !isPath;
 
-            if (!hasTransform && !hasPath)
+            if (!hasTransform && !hasPath && !isPath)
             {
-                // Bare form: guid-only (or path-only legacy) slot with no companions.
+                // Bare form: guid-only slot with no companions.
                 if (kv.second.empty())
                     tex[kv.first] = nullptr;
                 else
@@ -824,9 +856,10 @@ nlohmann::json SerializeMaterialDocument(const MaterialDocument& doc)
             else
             {
                 // Object form carries the guid plus optional path companion (for
-                // self-heal across the identity flip) and/or UV transform.
+                // self-heal across the identity flip) and/or UV transform. A path
+                // that is the reference itself has no guid.
                 nlohmann::json obj = nlohmann::json::object();
-                obj["guid"] = kv.second;
+                obj[isPath ? "path" : "guid"] = kv.second;
                 if (hasPath)
                     obj["path"] = pIt->second;
                 if (hasTransform)

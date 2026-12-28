@@ -16,36 +16,30 @@ namespace Rendering
 {
 
 // The scatter's per-slice statistics from GPU to CPU: one readback slot per app frame, applied in
-// frame order to CPU copies, and the newest completed frame reduced into the reading. Render thread only.
+// frame order to a CPU copy, and the newest completed frame reduced into the reading. Render thread only.
 class ScatterStatsReadback
 {
   public:
-    using SliceStat = GPUDrawStreamBuilder::ShadowArcSliceStat;
-    using Tripwire  = GPUDrawStreamBuilder::ScatterStats;
+    using SliceStat  = GPUDrawStreamBuilder::ShadowArcSliceStat;
+    using LevelStats = GPUDrawStreamBuilder::ScatterSliceLevelStats;
+    using Tripwire   = GPUDrawStreamBuilder::ScatterStats;
 
-    // One slice of a scatter call: which stats row it wrote and which cursor entries hold its
-    // passed-caster counts.
+    // One slice of a scatter call and the stats row it wrote.
     struct SliceBinding
     {
         uint32_t viewId       = 0;
         uint8_t  cascadeIndex = GPUDrawStreamBuilder::kCascadeIndexNone;
         uint8_t  phase        = 0;
+        bool     deferred     = false;
         uint32_t statsIndex   = 0; // row in the per-slice stats array
-        uint32_t cursorBase   = 0; // element offset into cursors[] for this slice
-        uint32_t batchCount   = 0; // cursor entries to sum for passed-casters
-        // Element offset of this slice's TAIL row cursors; 0 = no tail region.
-        // Summed alongside the head so passed-casters keeps counting every
-        // record the slice emitted, fading pairs included.
-        uint32_t tailCursorBase = 0;
+        bool     splitsCasterClasses = false; // its row counts the static-class records
     };
 
-    // The stats rows and cursors one executed scatter call copies into its frame's slot.
+    // The stats rows one executed scatter call copies into its frame's slot.
     struct CopyRange
     {
-        uint32_t statsBase   = 0; // first row
-        uint32_t statsRows   = 0;
-        uint32_t cursorBase  = 0; // first cursor element
-        uint32_t cursorCount = 0;
+        uint32_t statsBase = 0; // first row
+        uint32_t statsRows = 0;
     };
 
     // A slice whose row recorded a table miss or an overflow, for the tripwire log.
@@ -60,15 +54,10 @@ class ScatterStatsReadback
 
     explicit ScatterStatsReadback(IDevice* device);
 
-    // Creates the slots for rows of `rowBytes` and `cursorCapacity` cursors, and sizes the CPU
-    // copies. A no-op while the slots exist. False when the slots cannot be created.
-    bool Ensure(uint32_t rowBytes, uint32_t cursorCapacity);
+    // Creates the slots for rows of `rowBytes` and sizes the CPU copy. A no-op while the slots exist.
+    // False when the slots cannot be created.
+    bool Ensure(uint32_t rowBytes);
     bool IsReady() const { return m_Ring.IsInitialized(); }
-    // Hands the slots to the retired list for `framesLeft` frames (an in-flight copy may still
-    // target them) and drops every frame that waits for one of them.
-    void Retire(uint32_t framesLeft);
-    // Counts the retired slots down and destroys those whose copies have retired.
-    void TickRetired();
     // Destroys every slot buffer, then forgets all state.
     void Destroy();
     // Forgets all state without a destroy: the buffers are destroyed already or died with the device.
@@ -78,8 +67,11 @@ class ScatterStatsReadback
     // Invalid when no slot was free.
     BufferHandle OpenFrame(const RenderGraph::RGFrame& frame, uint64_t frameNumber);
     void AddBinding(const SliceBinding& binding) { m_FrameBindings.push_back(binding); }
-    // A tail-capable slice whose stats row fell past the capacity: its tail cursors are
-    // unreadable, so a reduce of this frame reports the crossfade census invalid.
+    void DeferSlice(uint32_t statsIndex);
+    // The slice's dispatch writes no class records after all: its static count reads as unknown.
+    void DropStaticCount(uint32_t statsIndex);
+    // A tail-capable slice whose stats row fell past the capacity: its tail records are
+    // not counted, so a reduce of this frame reports the crossfade census invalid.
     void AddUnobservableTailSlice() { ++m_FrameUnobservableTailSlices; }
     // A copy that `frame` records into this app frame's slot. The frame joins the slot's write, so
     // the slot is read only after the submissions of every frame that copied into it have completed.
@@ -106,6 +98,8 @@ class ScatterStatsReadback
     // Tail-capable slices of the reading's frame that have no stats row.
     uint32_t ReadingUnobservableTailSlices() const { return m_ReadingUnobservableTailSlices; }
     const std::vector<SliceStat>& Reading() const { return m_Reading; }
+    // The stats-variant counts of each slice of Reading, at the same index; empty when the rows have none.
+    std::span<const LevelStats> ReadingLevels() const { return m_ReadingLevels; }
     // Tripwire counters summed over the reading's real slices.
     const Tripwire& ReadingTripwire() const { return m_ReadingTripwire; }
     const std::vector<TripwireSliceHit>& ReadingTripwireSlices() const { return m_ReadingTripwireSlices; }
@@ -122,26 +116,17 @@ class ScatterStatsReadback
         std::vector<CopyRange>    copies;
     };
 
-    // A ring outgrown by the cursor arena, destroyed once its copies retired.
-    struct RetiredRing
-    {
-        RenderGraph::RGReadbackRing<uint64_t> ring;
-        uint32_t framesLeft = 0;
-    };
-
     size_t RowsRegionBytes() const { return static_cast<size_t>(GPUDrawStreamBuilder::kStatsSliceCapacity) * m_RowBytes; }
     // Moves the oldest record into the spare list, keeping its storage.
     void RecycleOldestRecord();
-    // Copies one completed slot's ranges into the CPU copies.
+    // Copies one completed slot's ranges into the CPU copy.
     void ApplyCopies(const void* slot, const std::vector<CopyRange>& copies);
-    // Reduces one frame's bindings over the CPU copies into the reading.
+    // Reduces one frame's bindings over the CPU copy into the reading.
     void Reduce(const FrameRecord& record);
 
     IDevice* m_Device = nullptr;
-    // Payload = the frame's BeginArenaFrame count. A slot holds the stats rows at
-    // [0, kStatsSliceCapacity * m_RowBytes) and the cursors after them.
+    // Payload = the frame's BeginArenaFrame count. A slot holds kStatsSliceCapacity stats rows.
     RenderGraph::RGReadbackRing<uint64_t> m_Ring;
-    std::vector<RetiredRing> m_RetiredRings;
     uint32_t m_RowBytes = 0;
 
     // This frame, filled while scheduling.
@@ -156,13 +141,13 @@ class ScatterStatsReadback
     std::vector<FrameRecord> m_SpareRecords;
     FrameRecord              m_NewestCompleted;
 
-    // CPU copies of the stats rows and cursors. An elided call copies nothing, so its rows keep the
+    // CPU copy of the stats rows. An elided call copies nothing, so its rows keep the
     // copy of the last frame that ran it, which the elision gate guarantees is still this layout,
-    // as long as no record of that frame was lost (cursor growth, a dropped slot).
-    std::vector<uint8_t>  m_RowsCopy;
-    std::vector<uint32_t> m_CursorsCopy;
+    // as long as no record of that frame was lost (a dropped slot).
+    std::vector<uint8_t> m_RowsCopy;
 
     std::vector<SliceStat>        m_Reading;
+    std::vector<LevelStats>       m_ReadingLevels;
     uint64_t                      m_ReadingFrame = 0;
     uint64_t                      m_ReadingRecomputeCount = 0;
     bool                          m_HasReading = false;

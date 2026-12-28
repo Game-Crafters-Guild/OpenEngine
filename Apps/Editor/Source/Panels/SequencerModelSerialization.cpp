@@ -1,15 +1,22 @@
-// JSON (de)serializers for the .timeline and .clipset asset formats.
-//
-// Schema is intentionally flat and human-readable so the files diff cleanly
-// in version control. Animation clips are referenced by GUID string — the
-// timeline / clipset assets do not embed clip data.
+// The words and the track types of the timeline editor, and the reader and writer of the .clipset asset format. A clip
+// is named by its GUID: the file holds no clip data. TimeCompositeTimelineBridge.cpp has the .timeline format.
 
-#include "Panels/TimeComposite/TimeCompositeModel.h"
+#include "AssetCore/GuidJson.h"
 #include "Panels/LaneClipModel.h"
+#include "Panels/TimeComposite/TimeCompositeModel.h"
+#include "Serialization/JsonRead.h"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
+#include <cstddef>
+#include <format>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace GameEngine
 {
@@ -17,70 +24,30 @@ namespace GameEngine
 namespace
 {
 
-nlohmann::json MarkersToJson(const std::vector<TimelineMarker>& markers)
-{
-    nlohmann::json arr = nlohmann::json::array();
-    for (const auto& m : markers)
-        arr.push_back({{"time", m.time}, {"name", m.name}});
-    return arr;
-}
+constexpr int kClipSetSchemaVersion = 1;
+constexpr const char* kClipSetAssetType = "ClipSet";
 
-void MarkersFromJson(const nlohmann::json& arr, std::vector<TimelineMarker>& out)
+void WriteKeptFields(nlohmann::json& object, const std::string& keptFields)
 {
-    if (!arr.is_array()) return;
-    for (const auto& m : arr)
-    {
-        if (!m.is_object()) continue;
-        TimelineMarker tm;
-        tm.time = m.value("time", 0.0f);
-        tm.name = m.value("name", std::string{});
-        out.push_back(std::move(tm));
-    }
+    if (!keptFields.empty())
+        object.update(nlohmann::json::parse(keptFields));
 }
 
 nlohmann::json LaneMarkersToJson(const std::vector<LaneMarker>& markers)
 {
     nlohmann::json arr = nlohmann::json::array();
     for (const auto& m : markers)
-        arr.push_back({{"time", m.time}, {"name", m.name}});
-    return arr;
-}
-
-void LaneMarkersFromJson(const nlohmann::json& arr, std::vector<LaneMarker>& out)
-{
-    if (!arr.is_array()) return;
-    for (const auto& m : arr)
     {
-        if (!m.is_object()) continue;
-        LaneMarker tm;
-        tm.time = m.value("time", 0.0f);
-        tm.name = m.value("name", std::string{});
-        out.push_back(std::move(tm));
+        nlohmann::json marker{{"time", m.time}, {"name", m.name}};
+        WriteKeptFields(marker, m.keptFields);
+        arr.push_back(std::move(marker));
     }
+    return arr;
 }
 
 } // namespace
 
 // -------- Timeline (.timeline) ----------------------------------------------
-
-const char* CompositeTrackTypeToString(CompositeTrackType type)
-{
-    switch (type)
-    {
-    case CompositeTrackType::Animation:  return "animation";
-    case CompositeTrackType::Audio:      return "audio";
-    case CompositeTrackType::Video:      return "video";
-    case CompositeTrackType::Property:   return "property";
-    case CompositeTrackType::Position3D: return "position3d";
-    case CompositeTrackType::Rotation3D: return "rotation3d";
-    case CompositeTrackType::Scale3D:    return "scale3d";
-    case CompositeTrackType::BlendShape: return "blendShape";
-    case CompositeTrackType::Method:     return "method";
-    case CompositeTrackType::Event:      return "event";
-    case CompositeTrackType::Bezier:     return "bezier";
-    }
-    return "animation";
-}
 
 const char* CompositeTrackTypeDisplayName(CompositeTrackType type)
 {
@@ -99,21 +66,6 @@ const char* CompositeTrackTypeDisplayName(CompositeTrackType type)
     case CompositeTrackType::Bezier:     return "Bezier Curve";
     }
     return "Animation Playback";
-}
-
-CompositeTrackType CompositeTrackTypeFromString(const std::string& type)
-{
-    if (type == "audio") return CompositeTrackType::Audio;
-    if (type == "video") return CompositeTrackType::Video;
-    if (type == "property") return CompositeTrackType::Property;
-    if (type == "position3d" || type == "position_3d") return CompositeTrackType::Position3D;
-    if (type == "rotation3d" || type == "rotation_3d") return CompositeTrackType::Rotation3D;
-    if (type == "scale3d" || type == "scale_3d") return CompositeTrackType::Scale3D;
-    if (type == "blendShape" || type == "blend_shape") return CompositeTrackType::BlendShape;
-    if (type == "method" || type == "callMethod") return CompositeTrackType::Method;
-    if (type == "event" || type == "animationEvent") return CompositeTrackType::Event;
-    if (type == "bezier") return CompositeTrackType::Bezier;
-    return CompositeTrackType::Animation;
 }
 
 bool CompositeTrackTypeUsesClips(CompositeTrackType type)
@@ -240,260 +192,13 @@ CompositeMediaSyncMode CompositeMediaSyncModeFromString(const std::string& value
     return CompositeMediaSyncMode::Lock;
 }
 
-nlohmann::json SerializeTimeCompositeModel(const TimeCompositeModel& model)
-{
-    nlohmann::json j;
-    j["schemaVersion"] = 1;
-    j["assetType"] = "Timeline";
-    nlohmann::json tracks = nlohmann::json::array();
-    for (const auto& track : model.tracks)
-    {
-        nlohmann::json t;
-        t["type"] = CompositeTrackTypeToString(track.type);
-        t["name"] = track.name;
-        if (!track.targetPath.empty()) t["targetPath"] = track.targetPath;
-        if (!track.propertyPath.empty()) t["propertyPath"] = track.propertyPath;
-        if (track.color != kDefaultSequencerRowColorArgb) t["color"] = track.color;
-        t["enabled"] = track.enabled;
-        t["imported"] = track.imported;
-        t["updateMode"] = CompositeTrackUpdateModeToString(track.updateMode);
-        t["interpolation"] = CompositeTrackInterpolationToString(track.interpolation);
-        t["loopWrap"] = track.loopWrap;
-        if (track.type == CompositeTrackType::Audio)
-        {
-            t["useBlend"] = track.useBlend;
-            t["syncLinkedVideo"] = track.syncLinkedVideo;
-            t["syncMode"] = CompositeMediaSyncModeToString(track.mediaSyncMode);
-        }
-        t["markers"] = MarkersToJson(track.markers);
-        nlohmann::json clips = nlohmann::json::array();
-        for (const auto& clip : track.clips)
-        {
-            nlohmann::json c;
-            c["clipGuid"] = clip.clipGuid.ToString();
-            c["name"] = clip.name;
-            c["sourcePath"] = clip.sourcePath.string();
-            c["linkedMediaGroupGuid"] = clip.linkedMediaGroupGuid.ToString();
-            c["linkedMediaOffsetSeconds"] = clip.linkedMediaOffsetSeconds;
-            c["offsetOnTimeline"] = clip.offsetOnTimeline;
-            c["inTime"] = clip.inTime;
-            c["outTime"] = clip.outTime;
-            c["muted"] = clip.muted;
-            c["fadeInDuration"] = clip.fadeInDuration;
-            c["fadeOutDuration"] = clip.fadeOutDuration;
-            c["markers"] = MarkersToJson(clip.markers);
-            clips.push_back(std::move(c));
-        }
-        t["clips"] = std::move(clips);
-        nlohmann::json valueKeys = nlohmann::json::array();
-        for (const CompositeValueKey& key : track.valueKeys)
-        {
-            nlohmann::json k;
-            k["time"] = key.time;
-            k["componentCount"] = key.componentCount;
-            k["value"] = nlohmann::json::array();
-            for (uint8_t i = 0; i < key.componentCount && i < 4u; ++i)
-                k["value"].push_back(key.value[i]);
-            if (!key.label.empty())
-                k["label"] = key.label;
-            k["inHandle"] = {key.inHandle[0], key.inHandle[1]};
-            k["outHandle"] = {key.outHandle[0], key.outHandle[1]};
-            k["handleMode"] = CompositeBezierHandleModeToString(key.handleMode);
-            valueKeys.push_back(std::move(k));
-        }
-        t["valueKeys"] = std::move(valueKeys);
-        nlohmann::json methodKeys = nlohmann::json::array();
-        for (const CompositeMethodKey& key : track.methodKeys)
-        {
-            nlohmann::json k;
-            k["time"] = key.time;
-            k["methodName"] = key.methodName;
-            if (!key.arguments.empty())
-                k["arguments"] = key.arguments;
-            if (!key.typedArguments.empty())
-            {
-                nlohmann::json args = nlohmann::json::array();
-                for (const CompositeMethodArgument& arg : key.typedArguments)
-                    args.push_back({{"type", arg.type}, {"value", arg.value}});
-                k["typedArguments"] = std::move(args);
-            }
-            methodKeys.push_back(std::move(k));
-        }
-        t["methodKeys"] = std::move(methodKeys);
-        nlohmann::json audioKeys = nlohmann::json::array();
-        for (const CompositeAudioKey& key : track.audioKeys)
-        {
-            nlohmann::json k;
-            k["time"] = key.time;
-            k["audioGuid"] = key.audioGuid.ToString();
-            k["sourcePath"] = key.sourcePath.string();
-            k["name"] = key.name;
-            k["startOffset"] = key.startOffset;
-            k["endOffset"] = key.endOffset;
-            k["volumeDb"] = key.volumeDb;
-            k["pitchScale"] = key.pitchScale;
-            audioKeys.push_back(std::move(k));
-        }
-        t["audioKeys"] = std::move(audioKeys);
-        nlohmann::json animationKeys = nlohmann::json::array();
-        for (const CompositeAnimationKey& key : track.animationKeys)
-        {
-            nlohmann::json k;
-            k["time"] = key.time;
-            k["animationName"] = key.animationName;
-            k["animationGuid"] = key.animationGuid.ToString();
-            k["sourcePath"] = key.sourcePath.string();
-            k["speedScale"] = key.speedScale;
-            animationKeys.push_back(std::move(k));
-        }
-        t["animationKeys"] = std::move(animationKeys);
-        tracks.push_back(std::move(t));
-    }
-    j["tracks"] = std::move(tracks);
-    return j;
-}
-
-bool DeserializeTimeCompositeModel(const nlohmann::json& doc, TimeCompositeModel& outModel)
-{
-    outModel.tracks.clear();
-    if (!doc.is_object()) return false;
-    auto tracksIt = doc.find("tracks");
-    if (tracksIt == doc.end() || !tracksIt->is_array()) return true; // empty timeline is valid
-    for (const auto& t : *tracksIt)
-    {
-        if (!t.is_object()) continue;
-        CompositeTrack track;
-        track.type = CompositeTrackTypeFromString(t.value("type", std::string{"animation"}));
-        track.name = t.value("name", std::string{});
-        track.targetPath = t.value("targetPath", std::string{});
-        track.propertyPath = t.value("propertyPath", std::string{});
-        track.color = t.value("color", kDefaultSequencerRowColorArgb);
-        track.enabled = t.value("enabled", true);
-        track.imported = t.value("imported", false);
-        track.updateMode = CompositeTrackUpdateModeFromString(t.value("updateMode", std::string{"continuous"}));
-        track.interpolation = CompositeTrackInterpolationFromString(t.value("interpolation", std::string{"linear"}));
-        track.loopWrap = t.value("loopWrap", true);
-        track.useBlend = t.value("useBlend", true);
-        track.syncLinkedVideo = t.value("syncLinkedVideo", true);
-        track.mediaSyncMode = CompositeMediaSyncModeFromString(t.value("syncMode", std::string{"lock"}));
-        if (auto m = t.find("markers"); m != t.end()) MarkersFromJson(*m, track.markers);
-        if (auto cs = t.find("clips"); cs != t.end() && cs->is_array())
-        {
-            for (const auto& c : *cs)
-            {
-                if (!c.is_object()) continue;
-                CompositeClip clip;
-                clip.clipGuid = GUID(c.value("clipGuid", std::string{}));
-                clip.name = c.value("name", std::string{});
-                clip.sourcePath = c.value("sourcePath", std::string{});
-                clip.linkedMediaGroupGuid = GUID(c.value("linkedMediaGroupGuid", std::string{}));
-                clip.linkedMediaOffsetSeconds = c.value("linkedMediaOffsetSeconds", 0.0f);
-                clip.offsetOnTimeline = c.value("offsetOnTimeline", 0.0f);
-                clip.inTime  = c.value("inTime", 0.0f);
-                clip.outTime = c.value("outTime", 10.0f);
-                clip.muted = c.value("muted", false);
-                clip.fadeInDuration  = c.value("fadeInDuration", 0.0f);
-                clip.fadeOutDuration = c.value("fadeOutDuration", 0.0f);
-                if (auto cm = c.find("markers"); cm != c.end()) MarkersFromJson(*cm, clip.markers);
-                track.clips.push_back(std::move(clip));
-            }
-        }
-        if (auto ks = t.find("valueKeys"); ks != t.end() && ks->is_array())
-        {
-            for (const auto& k : *ks)
-            {
-                if (!k.is_object()) continue;
-                CompositeValueKey key;
-                key.time = k.value("time", 0.0f);
-                key.componentCount = static_cast<uint8_t>(
-                    std::clamp(k.value("componentCount", static_cast<int>(CompositeTrackTypeComponentCount(track.type))), 1, 4));
-                if (auto values = k.find("value"); values != k.end() && values->is_array())
-                {
-                    const size_t n = std::min<size_t>(values->size(), 4u);
-                    for (size_t i = 0; i < n; ++i)
-                        key.value[i] = (*values)[i].get<float>();
-                }
-                key.label = k.value("label", std::string{});
-                if (auto handle = k.find("inHandle"); handle != k.end() && handle->is_array() && handle->size() >= 2)
-                {
-                    key.inHandle[0] = (*handle)[0].get<float>();
-                    key.inHandle[1] = (*handle)[1].get<float>();
-                }
-                if (auto handle = k.find("outHandle"); handle != k.end() && handle->is_array() && handle->size() >= 2)
-                {
-                    key.outHandle[0] = (*handle)[0].get<float>();
-                    key.outHandle[1] = (*handle)[1].get<float>();
-                }
-                key.handleMode = CompositeBezierHandleModeFromString(k.value("handleMode", std::string{"balanced"}));
-                track.valueKeys.push_back(std::move(key));
-            }
-        }
-        if (auto ks = t.find("methodKeys"); ks != t.end() && ks->is_array())
-        {
-            for (const auto& k : *ks)
-            {
-                if (!k.is_object()) continue;
-                CompositeMethodKey key;
-                key.time = k.value("time", 0.0f);
-                key.methodName = k.value("methodName", std::string{});
-                key.arguments = k.value("arguments", std::string{});
-                if (auto args = k.find("typedArguments"); args != k.end() && args->is_array())
-                {
-                    for (const auto& argJson : *args)
-                    {
-                        if (!argJson.is_object()) continue;
-                        key.typedArguments.push_back({
-                            argJson.value("type", std::string{"string"}),
-                            argJson.value("value", std::string{})
-                        });
-                    }
-                }
-                track.methodKeys.push_back(std::move(key));
-            }
-        }
-        if (auto ks = t.find("audioKeys"); ks != t.end() && ks->is_array())
-        {
-            for (const auto& k : *ks)
-            {
-                if (!k.is_object()) continue;
-                CompositeAudioKey key;
-                key.time = k.value("time", 0.0f);
-                key.audioGuid = GUID(k.value("audioGuid", std::string{}));
-                key.sourcePath = k.value("sourcePath", std::string{});
-                key.name = k.value("name", std::string{});
-                key.startOffset = k.value("startOffset", 0.0f);
-                key.endOffset = k.value("endOffset", 0.0f);
-                key.volumeDb = k.value("volumeDb", 0.0f);
-                key.pitchScale = k.value("pitchScale", 1.0f);
-                track.audioKeys.push_back(std::move(key));
-            }
-        }
-        if (auto ks = t.find("animationKeys"); ks != t.end() && ks->is_array())
-        {
-            for (const auto& k : *ks)
-            {
-                if (!k.is_object()) continue;
-                CompositeAnimationKey key;
-                key.time = k.value("time", 0.0f);
-                key.animationName = k.value("animationName", std::string{});
-                key.animationGuid = GUID(k.value("animationGuid", std::string{}));
-                key.sourcePath = k.value("sourcePath", std::string{});
-                key.speedScale = k.value("speedScale", 1.0f);
-                track.animationKeys.push_back(std::move(key));
-            }
-        }
-        outModel.tracks.push_back(std::move(track));
-    }
-    return true;
-}
-
 // -------- ClipSet (.clipset) ------------------------------------------------
 
 nlohmann::json SerializeLaneClipModel(const LaneClipModel& model)
 {
     nlohmann::json j;
-    j["schemaVersion"] = 1;
-    j["assetType"] = "ClipSet";
+    j["schemaVersion"] = kClipSetSchemaVersion;
+    j["assetType"] = kClipSetAssetType;
     nlohmann::json lanes = nlohmann::json::array();
     for (const auto& lane : model.lanes)
     {
@@ -515,49 +220,141 @@ nlohmann::json SerializeLaneClipModel(const LaneClipModel& model)
             c["fadeInDuration"] = clip.fadeInDuration;
             c["fadeOutDuration"] = clip.fadeOutDuration;
             c["markers"] = LaneMarkersToJson(clip.markers);
+            WriteKeptFields(c, clip.keptFields);
             clips.push_back(std::move(c));
         }
         l["clips"] = std::move(clips);
+        WriteKeptFields(l, lane.keptFields);
         lanes.push_back(std::move(l));
     }
     j["lanes"] = std::move(lanes);
+    WriteKeptFields(j, model.keptFields);
     return j;
 }
 
-bool DeserializeLaneClipModel(const nlohmann::json& doc, LaneClipModel& outModel)
+namespace
 {
-    outModel.lanes.clear();
-    if (!doc.is_object()) return false;
-    auto lanesIt = doc.find("lanes");
-    if (lanesIt == doc.end() || !lanesIt->is_array()) return true;
-    for (const auto& l : *lanesIt)
+using Serialization::JsonFieldReader;
+
+struct ClipSetReader : JsonFieldReader
+{
+    std::vector<std::string> UnknownFields; // their places in the file
+};
+
+constexpr std::array<std::string_view, 3> kClipSetFields = {"schemaVersion", "assetType", "lanes"};
+constexpr std::array<std::string_view, 4> kLaneFields = {"name", "color", "markers", "clips"};
+constexpr std::array<std::string_view, 10> kLaneClipFields = {
+    "clipGuid", "name", "startTimeOnLane", "scale", "sourceDuration", "loopCount", "muted", "fadeInDuration",
+    "fadeOutDuration", "markers"};
+constexpr std::array<std::string_view, 2> kLaneMarkerFields = {"time", "name"};
+
+// The fields of `object` that `known` does not have, for `keptFields`. An `object` that is no JSON object is refused.
+std::string KeepUnknownFields(ClipSetReader& reader, const nlohmann::json& object, std::span<const std::string_view> known,
+                              std::string_view kind, const std::string& context)
+{
+    if (!object.is_object())
     {
-        if (!l.is_object()) continue;
-        LaneClipLane lane;
-        lane.name = l.value("name", std::string{});
-        lane.color = l.value("color", kDefaultLaneRowColorArgb);
-        if (auto m = l.find("markers"); m != l.end()) LaneMarkersFromJson(*m, lane.markers);
-        if (auto cs = l.find("clips"); cs != l.end() && cs->is_array())
-        {
-            for (const auto& c : *cs)
-            {
-                if (!c.is_object()) continue;
-                LaneClipInstance clip;
-                clip.clipGuid = GUID(c.value("clipGuid", std::string{}));
-                clip.name = c.value("name", std::string{});
-                clip.startTimeOnLane = c.value("startTimeOnLane", 0.0f);
-                clip.scale = c.value("scale", 1.0f);
-                clip.sourceDuration = c.value("sourceDuration", 1.0f);
-                clip.loopCount = c.value("loopCount", 1);
-                clip.muted = c.value("muted", false);
-                clip.fadeInDuration  = c.value("fadeInDuration", 0.0f);
-                clip.fadeOutDuration = c.value("fadeOutDuration", 0.0f);
-                if (auto cm = c.find("markers"); cm != c.end()) LaneMarkersFromJson(*cm, clip.markers);
-                lane.clips.push_back(std::move(clip));
-            }
-        }
-        outModel.lanes.push_back(std::move(lane));
+        reader.RefuseUnknownFields(object, known, kind);
+        return {};
     }
+    nlohmann::json kept;
+    for (const auto& field : object.items())
+    {
+        if (std::ranges::find(known, field.key()) != known.end())
+            continue;
+        kept[field.key()] = field.value();
+        reader.UnknownFields.push_back(context + field.key());
+    }
+    return kept.empty() ? std::string() : kept.dump();
+}
+
+// Reads each element of the array `key` of `object` through `read`. `context` is the name of `object` in the file, and `read`
+// gets the one of its element ("lanes[0].clips[2].").
+template <typename Element>
+std::vector<Element> ReadElements(ClipSetReader& reader, const nlohmann::json& object, const std::string& context,
+                                  std::string_view key,
+                                  Element (*read)(ClipSetReader&, const nlohmann::json&, const std::string&))
+{
+    std::vector<Element> elements;
+    const auto field = object.find(key);
+    if (field == object.end())
+        return elements;
+    if (!field->is_array())
+    {
+        reader.SetContext(context);
+        reader.RefuseValue(*field, key, "[...]");
+        return elements;
+    }
+    for (std::size_t index = 0; index < field->size() && !reader.Refused(); ++index)
+    {
+        const std::string name = std::format("{}{}[{}].", context, key, index);
+        reader.SetContext(name);
+        elements.push_back(read(reader, (*field)[index], name));
+    }
+    return elements;
+}
+
+LaneMarker ReadLaneMarker(ClipSetReader& reader, const nlohmann::json& object, const std::string& context)
+{
+    LaneMarker marker;
+    marker.keptFields = KeepUnknownFields(reader, object, kLaneMarkerFields, "a marker", context);
+    reader.Read(object, "time", marker.time);
+    reader.Read(object, "name", marker.name);
+    return marker;
+}
+
+LaneClipInstance ReadLaneClip(ClipSetReader& reader, const nlohmann::json& object, const std::string& context)
+{
+    LaneClipInstance clip;
+    clip.keptFields = KeepUnknownFields(reader, object, kLaneClipFields, "a clip of a lane", context);
+    clip.clipGuid = ReadGuid(reader, object, "clipGuid");
+    reader.Read(object, "name", clip.name);
+    reader.Read(object, "startTimeOnLane", clip.startTimeOnLane);
+    reader.Read(object, "scale", clip.scale);
+    reader.Read(object, "sourceDuration", clip.sourceDuration);
+    reader.Read(object, "loopCount", clip.loopCount);
+    reader.Read(object, "muted", clip.muted);
+    reader.Read(object, "fadeInDuration", clip.fadeInDuration);
+    reader.Read(object, "fadeOutDuration", clip.fadeOutDuration);
+    clip.markers = ReadElements(reader, object, context, "markers", ReadLaneMarker);
+    return clip;
+}
+
+LaneClipLane ReadLane(ClipSetReader& reader, const nlohmann::json& object, const std::string& context)
+{
+    LaneClipLane lane;
+    lane.keptFields = KeepUnknownFields(reader, object, kLaneFields, "a lane", context);
+    reader.Read(object, "name", lane.name);
+    reader.Read(object, "color", lane.color);
+    lane.markers = ReadElements(reader, object, context, "markers", ReadLaneMarker);
+    lane.clips = ReadElements(reader, object, context, "clips", ReadLaneClip);
+    return lane;
+}
+} // namespace
+
+bool DeserializeLaneClipModel(const nlohmann::json& doc, LaneClipModel& outModel, std::string& outError)
+{
+    ClipSetReader reader;
+    int version = kClipSetSchemaVersion;
+    reader.Read(doc, "schemaVersion", version);
+    if (version != kClipSetSchemaVersion)
+    {
+        outError = std::format("'schemaVersion' is {}; write it as {}", version, kClipSetSchemaVersion);
+        return false;
+    }
+    std::string keptFields = KeepUnknownFields(reader, doc, kClipSetFields, "a clip set", std::string());
+    std::string assetType = kClipSetAssetType;
+    reader.Read(doc, "assetType", assetType);
+    if (assetType != kClipSetAssetType)
+        reader.RefuseText(assetType, "assetType", std::format("\"{}\"", kClipSetAssetType));
+
+    std::vector<LaneClipLane> lanes = ReadElements(reader, doc, std::string(), "lanes", ReadLane);
+    if (reader.Refused())
+    {
+        outError = reader.Refusal();
+        return false;
+    }
+    outModel = {std::move(lanes), std::move(keptFields), std::move(reader.UnknownFields)};
     return true;
 }
 

@@ -382,7 +382,25 @@ void AddDensityNotice(UIElement* content, const InspectorContext& ctx, const Ter
     content->AddChild(std::move(notice));
 }
 
-// What the bound heightmap gives the terrain: nothing (no asset picked, or the decode's own reason,
+// Builds the inspector again once when the decode of `heightmap` ends, so its notices read the decoded grid.
+// The refresh is posted: it rebuilds the inspector, which clears the callbacks being run.
+void RefreshWhenDecoded(UIElement* content, const InspectorContext& ctx, const GUID& heightmap)
+{
+    if (!ctx.FrameRefreshCallbacks || !ctx.RequestInspectorRefresh)
+        return;
+    auto requested = std::make_shared<bool>(false);
+    ctx.FrameRefreshCallbacks->push_back(
+        [content, heightmap, requested, refresh = ctx.RequestInspectorRefresh]()
+        {
+            auto* service = TerrainECS::TerrainService::TryGet();
+            if (*requested || !service || !service->RequestHeightmapAsset(heightmap))
+                return;
+            *requested = true;
+            content->PostAction(refresh);
+        });
+}
+
+// What the bound heightmap gives the terrain: nothing (no asset picked, a decode that runs, or the decode's own reason,
 // with the way to the fix), or a grid whose shape or density does not suit the terrain.
 void AddHeightmapNotices(UIElement* content, const InspectorContext& ctx, const GUID& heightmap,
                          const Components::Terrain& terrain)
@@ -392,11 +410,19 @@ void AddHeightmapNotices(UIElement* content, const InspectorContext& ctx, const 
         content->AddChild(std::make_unique<EditorUI::InspectorNotice>("No heightmap is picked, so the base is flat."));
         return;
     }
-    // Resolving here decodes the heightmap now rather than on the terrain's next frame, so the panel
-    // can say at once why a heightmap does not decode. The decode is cached either way.
+    // Asking here starts the decode now rather than on the terrain's next frame. A raw heightmap decodes
+    // off this thread: the section says so and is built again when the decode ends.
     auto* service = TerrainECS::TerrainService::TryGet();
     if (!service)
         return;
+    if (!service->RequestHeightmapAsset(heightmap))
+    {
+        content->AddChild(std::make_unique<EditorUI::InspectorNotice>(
+            "The heightmap is loading. The terrain uses it when it has loaded.",
+            EditorUI::InspectorNotice::Kind::Information));
+        RefreshWhenDecoded(content, ctx, heightmap);
+        return;
+    }
     if (const std::shared_ptr<const Terrain::HeightfieldData> decoded = service->ResolveHeightmapAsset(heightmap))
     {
         AddShapeNotice(content, ctx, heightmap, *decoded, terrain);

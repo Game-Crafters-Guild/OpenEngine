@@ -1,6 +1,7 @@
 #include "Markups/MarkupGizmo.h"
 
 #include "Core/Application.h"
+#include "Core/CpuProfiler.h"
 #include "Core/Engine.h"
 #include "ECS/World.h"
 #include "Markups/MarkupEditorBridge.h"
@@ -233,6 +234,7 @@ Color MarkupGizmo::OutlineColor(const MarkupDrawItem& item)
 
 void MarkupGizmo::Render(GizmoRenderContext& context)
 {
+    GE_CPU_PROFILE_SCOPE("Gizmo.Markups");
     const MarkupEditorBridge* bridge = MarkupEditorBridge::TryGet();
     ECS::World* world = EngineCore::GetInstance().GetPrimaryWorld();
     if (!bridge || !world)

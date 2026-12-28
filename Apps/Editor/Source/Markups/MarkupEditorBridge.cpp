@@ -16,6 +16,7 @@
 #include "Markups/MarkupPresentation.h"
 #include "Spline/SplineData.h"
 #include "SplineECS/SplineService.h"
+#include "Types/PathUtils.h"
 
 #include <nlohmann/json.hpp>
 
@@ -257,7 +258,7 @@ void WarnUnreadableBlock(const SettingsStore& store, const char* key)
     Logger::Log::Warning("Mark-ups: '{}' in {} is not in the form this editor writes, so it is ignored and the "
                          "defaults hold. Correct the entry or delete it; the editor writes it again at its next "
                          "change.",
-                         key, store.GetFilePath().string());
+                         key, PathToUtf8(store.GetFilePath()));
 }
 
 } // namespace
@@ -326,9 +327,9 @@ std::string MarkupEditorBridge::SceneKey() const
     {
         const std::filesystem::path relative = normal.lexically_relative(m_WorkspaceRoot.lexically_normal());
         if (!relative.empty() && *relative.begin() != "..")
-            return relative.generic_string();
+            return PathToUtf8(relative);
     }
-    return normal.generic_string();
+    return PathToUtf8(normal);
 }
 
 MarkupEditorBridge::EditBaseline MarkupEditorBridge::ReadBaseline(const ECS::World& world, ECS::EntityHandle entity)

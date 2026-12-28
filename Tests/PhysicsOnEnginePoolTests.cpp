@@ -1,3 +1,4 @@
+#include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
 #include "JobSystem/TaskSlabPool.h"
 #include "JobSystem/WorkStealingThreadPool.h"

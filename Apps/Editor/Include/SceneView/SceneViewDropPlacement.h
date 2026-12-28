@@ -39,8 +39,8 @@ struct SceneViewDropPoint
 {
     // The exact point: the hit of the exact ray, or the point on the y = 0 plane or along the ray.
     Mathematics::WorldPosition Position{};
-    // Position is on the bounds of a mesh whose picking BVH is still being built: a preview may
-    // show it there, but a drop that would place something refuses it.
+    // Position is on the bounds of a mesh whose picking BVH is still being built, or of a model that still loads:
+    // a preview may show it there, but a drop that would place something refuses it.
     bool OnPendingMesh = false;
 };
 
@@ -56,12 +56,15 @@ SceneViewDropPoint ResolveSceneViewDropPoint(const Mathematics::WorldRay& camera
 // Puts a dropped root's Transform at the exact drop point.
 void PlaceDroppedRoot(ECS::World& world, ECS::EntityHandle root, const Mathematics::WorldPosition& position);
 
+// Destroys a dropped model's root and every entity under it: its parts, its node carriers and its helpers.
+void DestroyDroppedModel(ECS::World& world, ECS::EntityHandle root);
+
 // The mesh a drop along the scene camera ray would assign to.
 struct SceneViewDropMesh
 {
     ECS::EntityHandle Entity{}; // invalid: no enabled mesh under the point
-    // Entity's picking BVH is still being built and the ray only met its bounds: a preview may
-    // highlight it, but a drop that would assign to it refuses it.
+    // Entity's picking BVH is still being built or its model still loads, and the ray only met its bounds: a preview
+    // may highlight it, but a drop that would assign to it refuses it.
     bool Pending = false;
 };
 

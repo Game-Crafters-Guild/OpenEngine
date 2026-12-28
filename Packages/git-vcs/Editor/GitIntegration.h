@@ -6,16 +6,17 @@
 #endif
 
 #include "VCSIntegration/IVCSIntegration.h"
+#include "VCSIntegration/VCSCommandExecutor.h"
 #include "VCSIntegration/VCSStatusPoller.h"
 #include "VCSIntegration/VCSFileStatus.h"
 #include <filesystem>
 #include <string>
 #include <vector>
 #include <memory>
+#include <optional>
 #include <functional>
 #include <algorithm>
 #include <string_view>
-#include <thread>
 #include <chrono>
 #include <atomic>
 #include <mutex>
@@ -33,7 +34,7 @@ public:
     static GitIntegration& GetInstance();
 
     // IVCSIntegration interface implementation
-    bool Initialize(const std::filesystem::path& projectRoot, 
+    bool Initialize(const std::filesystem::path& projectRoot, VCSStatusPollHost& statusPolls,
                     const std::filesystem::path& executable = {}) override;
     void Shutdown() override;
     bool IsAvailable() const override { return m_IsAvailable; }
@@ -43,7 +44,7 @@ public:
     bool Remove(const std::filesystem::path& filePath) override;
     bool Move(const std::filesystem::path& oldPath, const std::filesystem::path& newPath) override;
     bool Commit(const std::string& message) override;
-    bool Update() override;  // Maps to Pull() for Git
+    VCSOperationResult Update(const std::atomic<bool>& cancelFlag) override;  // Maps to Pull() for Git
     bool Revert(const std::filesystem::path& filePath) override;
     bool IsIgnored(const std::filesystem::path& filePath) override;
     void RefreshStatus(const std::filesystem::path& path = {}) override;
@@ -53,8 +54,8 @@ public:
     void SetStatusChangedCallback(StatusChangedCallback callback) override;
 
     // Git-specific operations (not in IVCSIntegration)
-    bool Push();
-    bool Pull();  // Git-specific, Update() calls this
+    VCSOperationResult Push(const std::atomic<bool>& cancelFlag);
+    VCSOperationResult Pull(const std::atomic<bool>& cancelFlag);  // Git-specific, Update() calls this
     bool Fetch();
 
     // Git-specific operations (not in IVCSIntegration)
@@ -81,9 +82,11 @@ public:
     // commit yet, so HEAD names no revision. False before the first poll.
     bool IsHeadUnborn() const { return m_HeadIsUnborn.load(std::memory_order_acquire); }
 
-    // The file's content at HEAD, read with `git show`. Empty when the file is
-    // not at HEAD; on a branch with no commit it starts no process.
-    std::string ReadHeadContent(const std::filesystem::path& filePath) const;
+    // The file's content at HEAD, read with `git show`; an empty file gives an empty string. Else
+    // std::nullopt: no log line when the caller cancelled the read, HEAD does not hold the file or has no
+    // commit, or the HEAD commit or a tree is missing (the status poll warns); one warning with git's first
+    // error line otherwise.
+    std::optional<std::string> ReadHeadContent(const std::filesystem::path& filePath) const;
 
     // Check if file is locked by Git LFS
     bool IsLocked(const std::filesystem::path& filePath);
@@ -117,11 +120,11 @@ private:
     void RefreshIgnoredSet();
 
     bool m_IsAvailable = false;
-    // Written by Initialize/Shutdown on one thread, read by the poll thread
+    // Written by Initialize/Shutdown on one thread, read by a status poll
     // and by any thread that calls the public API (GetFileStatus,
     // RefreshStatus, etc.). Atomic to keep reads/writes defined under the memory model.
     std::atomic<bool> m_IsRepository{false};
-    // Written by the poll thread, read by the provider on the UI thread.
+    // Written by a status poll, read by the provider on the UI thread.
     std::atomic<bool> m_HeadIsUnborn{false};
     bool m_AutoFetchEnabled = false;
     int m_FetchIntervalSeconds = 300;
@@ -149,16 +152,14 @@ private:
     }
 
 #if defined(__APPLE__)
-    // macOS/libc++: std::atomic<std::shared_ptr<...>> not reliably supported (C++20 P0718).
-    // Lock-free double buffer: writer updates inactive slot then flips index.
-    static constexpr size_t kStatusCacheSlots = 2;
-    std::shared_ptr<const StatusCache> m_StatusCacheSlots[kStatusCacheSlots];
-    std::atomic<size_t> m_StatusCacheSlotIndex{0};
+    // libc++ lacks std::atomic<std::shared_ptr>; a one-byte spinlock guards snapshot swaps and copies.
+    mutable std::atomic_flag m_StatusCacheLock = ATOMIC_FLAG_INIT;
+    std::shared_ptr<const StatusCache> m_StatusCacheSnapshot;
 #else
     std::atomic<std::shared_ptr<const StatusCache>> m_StatusCacheSnapshot;
 #endif
     // Scratch vector reused across UpdateStatusCache() calls. Only accessed
-    // from the background status thread. We track a write index so that
+    // from a status poll (one runs at a time). We track a write index so that
     // existing elements' string storage is reused via assignment.
     StatusCache m_StatusCacheScratch;
     size_t m_ScratchCount = 0; // number of valid entries in scratch this cycle
@@ -174,16 +175,22 @@ private:
     // GetFileStatus returns Ignored for these paths.
     // Stored as a sorted vector of paths (same key format as StatusCache).
     std::vector<std::string> m_IgnoredScratch;
-    std::chrono::steady_clock::time_point m_LastStatusUpdate;
+    // Last logged status/ignored failure message so repeated poll failures warn
+    // once until a succeeding poll clears it.
+    std::string m_LastStatusError;
+    std::string m_LastIgnoredError;
+    std::atomic<std::chrono::steady_clock::time_point> m_LastStatusUpdate{};
     std::chrono::steady_clock::time_point m_LastFetch;
 
     StatusCache* AcquireSnapshotVec();
     std::shared_ptr<const StatusCache> WrapSnapshotVec(StatusCache* vec);
+    std::shared_ptr<const StatusCache> LoadStatusCacheSnapshot() const noexcept;
+    void StoreStatusCacheSnapshot(std::shared_ptr<const StatusCache> snapshot) noexcept;
 
     StatusChangedCallback m_StatusChangedCallback;
 
-    // Declared last: destroyed first, so the poll thread is joined while the
-    // state it reads is still alive.
+    // Declared last: destroyed first, so a running poll ends while the state
+    // it reads is still alive.
     VCSStatusPoller m_StatusPoller;
 };
 

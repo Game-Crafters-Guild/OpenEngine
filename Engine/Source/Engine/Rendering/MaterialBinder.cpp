@@ -1,5 +1,6 @@
 #include "Engine/Rendering/MaterialBinder.h"
 
+#include "Engine/Rendering/FrameSlotKeywords.h"
 #include "Engine/Rendering/Material.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Logger/Logger.h"
@@ -28,23 +29,45 @@ namespace
 // tracked in a set instead (ClaimFirstUnresolvedReport), so every binding warns once on each thread.
 constexpr uint32_t kWarnMaskBits = 64;
 
-// True the first time this thread reports `binding` of the owner's set unresolved. The owner is a
-// material, or a set meta on the materialless path. Bindings below kWarnMaskBits use the caller's
-// mask; higher bindings use a set, so no skipped draw is quiet.
-bool ClaimFirstUnresolvedReport(uint64_t& warnedMask, const void* owner, uint32_t set, uint32_t binding)
+// The bindings of one (owner, set) that this thread reported unresolved, one mask for each case. A quiet
+// Expected report does not take the Failed bit, so a later failed provider of the same slot still warns.
+struct UnresolvedReports
+{
+    uint64_t Failed = 0;
+    uint64_t Expected = 0;
+};
+
+// True the first time this thread reports `binding` of the owner's set unresolved in case `slotCase`. The
+// owner is a material, or a set meta on the materialless path. Bindings below kWarnMaskBits use the
+// caller's masks; higher bindings use a set, so no skipped draw is quiet.
+bool ClaimFirstUnresolvedReport(UnresolvedReports& reports, const void* owner, uint32_t set, uint32_t binding,
+                                UnresolvedSlotCase slotCase)
 {
     if (binding < kWarnMaskBits)
     {
+        uint64_t& mask = slotCase == UnresolvedSlotCase::Expected ? reports.Expected : reports.Failed;
         const uint64_t bit = 1ull << binding;
-        const bool first = (warnedMask & bit) == 0;
-        warnedMask |= bit;
+        const bool first = (mask & bit) == 0;
+        mask |= bit;
         return first;
     }
     // Reached only on an unresolved binding: thread_local because record workers report at the same time.
-    // The key is the hash of (owner, set, binding); two keys that collide share one report.
+    // The key is the hash of (owner, set, binding, case); two keys that collide share one report.
     thread_local FastHashSet<uint64_t> warnedHighBindings;
     const uint64_t ownerSet = Hashing::HashCombine(reinterpret_cast<uintptr_t>(owner), set);
-    return warnedHighBindings.insert(Hashing::HashCombine(ownerSet, binding)).second;
+    const uint64_t ownerSetBinding = Hashing::HashCombine(ownerSet, binding);
+    return warnedHighBindings.insert(Hashing::HashCombine(ownerSetBinding, static_cast<uint64_t>(slotCase))).second;
+}
+
+// The quiet report of an Expected slot: the pass has no keyword for it, so `boundDefault` stands in.
+void LogSlotLeftOutByPass(const Material& material, const ::GameEngine::Rendering::DescriptorBindingMeta& binding,
+                          ::GameEngine::Rendering::MaterialKeyword passKeywords, std::string_view boundDefault)
+{
+    const FrameSlotKeyword* slot = FindFrameSlotKeyword(binding.ResolvedNameId());
+    Logger::Log::Debug("MaterialBinder: material '{}' set=0 binding={} ('{}') is not used by this pass (keywords "
+                       "{:#x}, no {}); bound the {}. Expected; nothing to fix.",
+                       material.GetName(), binding.Binding, binding.Name, static_cast<uint64_t>(passKeywords),
+                       slot ? slot->KeywordName : std::string_view{}, boundDefault);
 }
 
 // Fibonacci-hash a cache-key hash to a power-of-two L1 slot index (256 slots).
@@ -57,6 +80,7 @@ inline size_t PerPassL1Index(size_t keyHash) noexcept
 
 using ::GameEngine::Rendering::DescriptorBinding;
 using ::GameEngine::Rendering::DescriptorBindingMeta;
+using ::GameEngine::Rendering::DescriptorSetClass;
 using ::GameEngine::Rendering::DescriptorSetDesc;
 using ::GameEngine::Rendering::DescriptorSetHandle;
 using ::GameEngine::Rendering::DescriptorSetLayoutDesc;
@@ -244,53 +268,10 @@ void MaterialBinder::InvalidateStickyBindsForPipeline(
     }
 }
 
-bool MaterialBinder::IsBindlessTextureSet(const DescriptorSetMeta& setMeta)
-{
-    // The engine's bindless texture set is identified by binding 0 named
-    // `ge_BindlessTextures`. Post image/sampler split it is a SAMPLED_IMAGE array
-    // (binding 0) plus a SAMPLER array (binding 1, "ge_BindlessSamplers"); the
-    // sampler binding rides along in the same global set, so binding the set once
-    // covers both. Match on binding 0 by name (SPIR-V reflection collapses the
-    // unbounded array to Count=1, so the count isn't reliable). Accept both the
-    // split (Texture) and legacy (CombinedImageSampler) types so the classifier is
-    // robust to either shader ABI.
-    for (const auto& b : setMeta.Bindings)
-    {
-        if (b.Binding != 0 || b.Name != "ge_BindlessTextures")
-            continue;
-        const DescriptorType t = MapShaderMetaBindingType(b.Type);
-        return t == DescriptorType::Texture || t == DescriptorType::CombinedImageSampler;
-    }
-    return false;
-}
-
-bool MaterialBinder::IsCompatMaterialTextureSet(const DescriptorSetMeta& setMeta)
-{
-    // The compatibility profile's per-material set, identified by binding 0
-    // named `ge_MaterialTextures0` (bindless_textures.glsl under
-    // GE_COMPAT_PROFILE). Its samplers ride bindings 64..71 of the same set, so
-    // binding the set once covers both.
-    for (const auto& b : setMeta.Bindings)
-    {
-        if (b.Binding != 0 || b.Name != "ge_MaterialTextures0")
-            continue;
-        const DescriptorType t = MapShaderMetaBindingType(b.Type);
-        return t == DescriptorType::Texture || t == DescriptorType::CombinedImageSampler;
-    }
-    return false;
-}
-
-MaterialBinder::ResolvedSet MaterialBinder::ClassifySet(
+MaterialBinder::SetScope MaterialBinder::FindSetScope(
     const DescriptorSetMeta& setMeta,
-    const DrawBindings& draw) const
+    const DrawBindings& draw)
 {
-    ResolvedSet out{};
-    out.Meta       = &setMeta;
-    out.IsBindless = IsBindlessTextureSet(setMeta);
-    out.Scope      = SetScope::PerPass;
-    if (out.IsBindless)
-        return out;
-
     // A set is per-draw if any binding resolves from DrawBindings; otherwise it
     // draws only from PassResources (Cam/Light/MaterialParams SSBO/shadow maps)
     // and is per-pass. Material params + textures are not a per-set source —
@@ -304,21 +285,19 @@ MaterialBinder::ResolvedSet MaterialBinder::ClassifySet(
         {
             if (FindDrawBuffer(draw, nameId) != nullptr)
             {
-                out.Scope = SetScope::PerDraw;
-                return out;
+                return SetScope::PerDraw;
             }
         }
         else if (type == DescriptorType::CombinedImageSampler || type == DescriptorType::Texture)
         {
             if (FindDrawTexture(draw, nameId) != nullptr)
             {
-                out.Scope = SetScope::PerDraw;
-                return out;
+                return SetScope::PerDraw;
             }
         }
     }
 
-    return out;
+    return SetScope::PerPass;
 }
 
 DescriptorSetHandle MaterialBinder::BuildSetForBinding(
@@ -346,9 +325,11 @@ DescriptorSetHandle MaterialBinder::BuildSetForBindingFromMeta(
     if (setMeta.Bindings.empty())
         return {};
 
+    const DescriptorSetClass setClass = setMeta.ResolvedClass();
+
     // Bindless short-circuit: return the engine's global bindless set without
     // any per-material allocation.
-    if (IsBindlessTextureSet(setMeta))
+    if (setClass == DescriptorSetClass::BindlessTextures)
     {
         if (m_Services.Textures().IsBindlessEnabled())
             return m_Services.Textures().BindlessTextureSet();
@@ -359,19 +340,17 @@ DescriptorSetHandle MaterialBinder::BuildSetForBindingFromMeta(
 
     // Compat analogue: TextureService caches one set per material, keyed by
     // GUID and rebuilt whenever a slot rebinds.
-    if (IsCompatMaterialTextureSet(setMeta))
+    if (setClass == DescriptorSetClass::MaterialTextures)
     {
         if (auto set = m_Services.Textures().MaterialTextureSet(material); set.IsValid())
             return set;
     }
 
-    const ResolvedSet rs = ClassifySet(setMeta, draw);
-
     // Per-pass: shared across every draw in the (view, keywords, layout,
     // instanceIndex) tuple. Cheapest path — built once and bound sticky.
     // PassInstanceIndex separates shadow cascades whose per-pass resources
     // (Cam UBO) differ per-cascade while the layout is identical.
-    if (rs.Scope == SetScope::PerPass)
+    if (FindSetScope(setMeta, draw) == SetScope::PerPass)
     {
         // P1: the layout hash is precomputed on the reflected meta
         // (FinalizeSetLayout, called from MergeStages + from_json). Falls
@@ -470,8 +449,8 @@ DescriptorSetHandle MaterialBinder::BuildSetInternal(
     // Warn-once mask per worker thread (A2.4-D6): operator[] inserts, so a shared map races under concurrent record.
     // Only the first bind of a key on a thread inserts; a later bind finds the key and requests no memory.
     // warnedMask points into the map's storage and stays valid: this call does no other insert.
-    thread_local FastHashMap<WarnKey, uint64_t, WarnKeyHash> warnedBindings;
-    uint64_t& warnedMask = warnedBindings[WarnKey{&material, setMeta.Set}];
+    thread_local FastHashMap<WarnKey, UnresolvedReports, WarnKeyHash> warnedBindings;
+    UnresolvedReports& warnedMask = warnedBindings[WarnKey{&material, setMeta.Set}];
 
     // One write per resolved binding, in the meta's binding order: the device keys a per-pass set
     // on this list. thread_local because parallel command recording calls this concurrently.
@@ -514,13 +493,13 @@ DescriptorSetHandle MaterialBinder::BuildSetInternal(
                 // drops it) and log an error once per (material, set, binding) on each recording thread.
                 if (outUnresolvable)
                     *outUnresolvable = true;
-                if (ClaimFirstUnresolvedReport(warnedMask, &material, setMeta.Set, b.Binding))
+                if (ClaimFirstUnresolvedReport(warnedMask, &material, setMeta.Set, b.Binding, UnresolvedSlotCase::Failed))
                 {
                     Logger::Log::Error(
-                        "MaterialBinder: set={} binding={} ('{}') buffer resolves from neither "
+                        "MaterialBinder: material '{}' set={} binding={} ('{}') buffer resolves from neither "
                         "DrawBindings nor PassResources — SKIPPING the draw (an unbound descriptor "
                         "is a garbage device address). Fix the binding's provider.",
-                        setMeta.Set, b.Binding, b.Name);
+                        material.GetName(), setMeta.Set, b.Binding, b.Name);
                 }
                 break;
             }
@@ -575,19 +554,27 @@ DescriptorSetHandle MaterialBinder::BuildSetInternal(
                 {
                     *outUnresolvable = true;
                 }
-                if (ClaimFirstUnresolvedReport(warnedMask, &material, setMeta.Set, b.Binding))
+                // Quiet only with a written default: a skipped draw always reports.
+                const UnresolvedSlotCase slotCase =
+                    fallback.Texture.IsValid() ? ClassifyUnresolvedFrameSlot(setMeta.Set, nameId, pass.PassKeywords)
+                                               : UnresolvedSlotCase::Failed;
+                if (ClaimFirstUnresolvedReport(warnedMask, &material, setMeta.Set, b.Binding, slotCase))
                 {
-                    if (fallback.Texture.IsValid())
+                    if (slotCase == UnresolvedSlotCase::Expected)
+                        LogSlotLeftOutByPass(material, b, pass.PassKeywords, "slot default");
+                    else if (fallback.Texture.IsValid())
                         Logger::Log::Warning(
-                            "MaterialBinder: set={} binding={} ('{}') texture not resolvable — bound the "
-                            "slot default",
-                            setMeta.Set, b.Binding, b.Name);
+                            "MaterialBinder: material '{}' set={} binding={} ('{}') has no texture from the draw "
+                            "or the pass (keywords {:#x}); bound the slot default, so the draw shades without it. "
+                            "Fix the provider of '{}' for this pass.",
+                            material.GetName(), setMeta.Set, b.Binding, b.Name,
+                            static_cast<uint64_t>(pass.PassKeywords), b.Name);
                     else
                         Logger::Log::Error(
-                            "MaterialBinder: set={} binding={} ('{}') texture not resolvable and its shape "
-                            "has no slot default — SKIPPING the draw. Provide the binding from DrawBindings "
+                            "MaterialBinder: material '{}' set={} binding={} ('{}') texture not resolvable and its "
+                            "shape has no slot default — SKIPPING the draw. Provide the binding from DrawBindings "
                             "or the pass resources.",
-                            setMeta.Set, b.Binding, b.Name);
+                            material.GetName(), setMeta.Set, b.Binding, b.Name);
                 }
                 break;
             }
@@ -616,16 +603,25 @@ DescriptorSetHandle MaterialBinder::BuildSetInternal(
                 // Same completeness rule as the texture case above: an unwritten
                 // entry sinks the whole bind group, so fall back to the material's
                 // own sampler. The throttle only gates the log.
-                if (const auto sampler = getMaterialSampler(); sampler.IsValid())
+                const SamplerHandle materialSampler = getMaterialSampler();
+                if (materialSampler.IsValid())
                 {
-                    writes.push_back({.Binding = b.Binding, .Type = type, .Sampler = sampler});
+                    writes.push_back({.Binding = b.Binding, .Type = type, .Sampler = materialSampler});
                 }
-                if (ClaimFirstUnresolvedReport(warnedMask, &material, setMeta.Set, b.Binding))
+                const UnresolvedSlotCase slotCase =
+                    materialSampler.IsValid() ? ClassifyUnresolvedFrameSlot(setMeta.Set, nameId, pass.PassKeywords)
+                                              : UnresolvedSlotCase::Failed;
+                if (ClaimFirstUnresolvedReport(warnedMask, &material, setMeta.Set, b.Binding, slotCase))
                 {
-                    Logger::Log::Warning(
-                        "MaterialBinder: set={} binding={} ('{}') sampler not resolvable — bound the "
-                        "material sampler",
-                        setMeta.Set, b.Binding, b.Name);
+                    if (slotCase == UnresolvedSlotCase::Expected)
+                        LogSlotLeftOutByPass(material, b, pass.PassKeywords, "material sampler");
+                    else
+                        Logger::Log::Warning(
+                            "MaterialBinder: material '{}' set={} binding={} ('{}') has no sampler from the draw "
+                            "or the pass (keywords {:#x}); bound the material sampler. Fix the provider of '{}' "
+                            "for this pass.",
+                            material.GetName(), setMeta.Set, b.Binding, b.Name,
+                            static_cast<uint64_t>(pass.PassKeywords), b.Name);
                 }
                 break;
             }
@@ -639,13 +635,13 @@ DescriptorSetHandle MaterialBinder::BuildSetInternal(
                 // draw rather than issue it, same rule as an unbound buffer.
                 if (outUnresolvable)
                     *outUnresolvable = true;
-                if (ClaimFirstUnresolvedReport(warnedMask, &material, setMeta.Set, b.Binding))
+                if (ClaimFirstUnresolvedReport(warnedMask, &material, setMeta.Set, b.Binding, UnresolvedSlotCase::Failed))
                 {
                     Logger::Log::Error(
-                        "MaterialBinder: set={} binding={} ('{}') is an acceleration structure, which "
-                        "this path has no provider for — SKIPPING the draw. Bind it from the owning "
+                        "MaterialBinder: material '{}' set={} binding={} ('{}') is an acceleration structure, "
+                        "which this path has no provider for — SKIPPING the draw. Bind it from the owning "
                         "feature's own descriptor set instead.",
-                        setMeta.Set, b.Binding, b.Name);
+                        material.GetName(), setMeta.Set, b.Binding, b.Name);
                 }
                 break;
             }
@@ -838,12 +834,13 @@ MaterialBinder::SlotDefault MaterialBinder::ResolveSlotDefault(const DescriptorB
         // compat profile, where there is no material to key a set by, so the
         // all-defaults set stands in.
         DescriptorSetHandle setHandle{};
-        if (IsBindlessTextureSet(setMeta))
+        const DescriptorSetClass setClass = setMeta.ResolvedClass();
+        if (setClass == DescriptorSetClass::BindlessTextures)
         {
             if (m_Services.Textures().IsBindlessEnabled())
                 setHandle = m_Services.Textures().BindlessTextureSet();
         }
-        else if (IsCompatMaterialTextureSet(setMeta))
+        else if (setClass == DescriptorSetClass::MaterialTextures)
         {
             setHandle = m_Services.Textures().DefaultMaterialTextureSet();
         }
@@ -910,13 +907,14 @@ MaterialBinder::SlotDefault MaterialBinder::ResolveSlotDefault(const DescriptorB
     // binding would otherwise produce a GPU-side garbage read with zero
     // CPU diagnostic. Per-worker thread_local (A2.4-D6), as in BuildSetInternal: only a key's
     // first use on a thread inserts, and warnedMask stays valid because this call does no other insert.
-    thread_local FastHashMap<const ::GameEngine::Rendering::DescriptorSetMeta*, uint64_t>
+    // This path writes no default for an unresolved binding, so every report is a Failed one.
+    thread_local FastHashMap<const ::GameEngine::Rendering::DescriptorSetMeta*, UnresolvedReports>
         warnedPipelineBindings;
-    uint64_t& warnedMask = warnedPipelineBindings[&setMeta];
+    UnresolvedReports& warnedMask = warnedPipelineBindings[&setMeta];
     auto warnUnresolved = [&](const ::GameEngine::Rendering::DescriptorBindingMeta& b,
                               const char* kind)
     {
-        if (ClaimFirstUnresolvedReport(warnedMask, &setMeta, setMeta.Set, b.Binding))
+        if (ClaimFirstUnresolvedReport(warnedMask, &setMeta, setMeta.Set, b.Binding, UnresolvedSlotCase::Failed))
         {
             Logger::Log::Warning(
                 "MaterialBinder.PipelineSet: set={} binding={} ('{}') {} not resolvable",

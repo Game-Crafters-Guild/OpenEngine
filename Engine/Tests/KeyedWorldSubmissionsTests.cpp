@@ -87,32 +87,130 @@ TEST(KeyedWorldSubmissions, ClearForgetsEveryInstance)
 
 // The revision names the records as they are: it holds while nothing edits the set,
 // moves on every edit that changes a record, and no two sets share one.
-TEST(KeyedWorldSubmissions, RevisionMovesOnEveryEditAndOnlyThen)
+TEST(KeyedWorldSubmissions, PublishMovesTheRevisionOnEveryEditAndOnlyThen)
 {
     KeyedWorldSubmissions set;
     set.Append(MakeRecord(3, 0));
-    const uint64 first = set.Revision();
+    const uint64 first = set.Publish();
     EXPECT_NE(first, 0u);
-    EXPECT_EQ(set.Revision(), first) << "no edit, same revision";
+    EXPECT_EQ(set.Publish(), first) << "no edit, same revision";
 
     const uint32 absent[] = {42u};
     set.Erase(absent);
-    EXPECT_EQ(set.Revision(), first) << "an erase that removes nothing is not an edit";
+    EXPECT_EQ(set.Publish(), first) << "an erase that removes nothing is not an edit";
 
     set.Append(MakeRecord(5, 0));
-    const uint64 afterAppend = set.Revision();
+    const uint64 afterAppend = set.Publish();
     EXPECT_NE(afterAppend, first);
 
     const uint32 five[] = {5u};
     set.Erase(five);
-    const uint64 afterErase = set.Revision();
+    const uint64 afterErase = set.Publish();
     EXPECT_NE(afterErase, afterAppend);
     EXPECT_NE(afterErase, first) << "the same records after two edits still get a new revision";
 
     set.Clear();
-    EXPECT_NE(set.Revision(), afterErase);
+    EXPECT_NE(set.Publish(), afterErase);
 
     KeyedWorldSubmissions other;
     other.Append(MakeRecord(3, 0));
-    EXPECT_NE(other.Revision(), set.Revision()) << "two sets never share a revision";
+    EXPECT_NE(other.Publish(), set.Publish()) << "two sets never share a revision";
+}
+
+namespace
+{
+// `previous` with each erased record taken out (the first equal one) and the appended records added.
+std::vector<Key> ApplyDelta(std::vector<Key> previous, const KeyedWorldSubmissions::Delta& delta)
+{
+    for (const Key& erased : InOrder(delta.Erased))
+    {
+        const auto it = std::find(previous.begin(), previous.end(), erased);
+        if (it == previous.end())
+            return {};
+        previous.erase(it);
+    }
+    for (const Key& appended : InOrder(delta.Appended))
+        previous.push_back(appended);
+    return previous;
+}
+} // namespace
+
+// Each publish names the edits since the one before: the records of the base revision,
+// less the erased records and with the appended records after them, are the records
+// of the new revision, in order, for random rounds of erases followed by appends.
+TEST(KeyedWorldSubmissions, PublishedDeltaRebuildsTheSetFromItsBase)
+{
+    KeyedWorldSubmissions set;
+    std::mt19937 rng(77u);
+    std::uniform_int_distribution<uint32> instanceOf(0u, 63u);
+    std::uniform_int_distribution<uint32> countOf(0u, 4u);
+
+    for (uint32 instance = 0; instance < 48u; ++instance)
+        set.Append(MakeRecord(instance, instance % 3u));
+    uint64 revision = set.Publish();
+    EXPECT_EQ(set.Published().BaseRevision, 0u) << "the first publish names no base";
+    std::vector<Key> held = InOrder(set.Records());
+
+    for (int round = 0; round < 500; ++round)
+    {
+        std::vector<uint32> erased;
+        for (uint32 i = countOf(rng); i > 0; --i)
+            erased.push_back(instanceOf(rng));
+        set.Erase(erased);
+        for (uint32 i = countOf(rng); i > 0; --i)
+        {
+            const uint32 instance = instanceOf(rng);
+            set.Append(MakeRecord(instance, instance % 3u));
+        }
+
+        const uint64 next = set.Publish();
+        const KeyedWorldSubmissions::Delta delta = set.Published();
+        EXPECT_EQ(delta.Revision, next);
+        if (next == revision)
+        {
+            EXPECT_EQ(delta.BaseRevision, revision) << "a round with no edit is an empty delta, round " << round;
+            EXPECT_TRUE(delta.Erased.empty());
+            EXPECT_TRUE(delta.Appended.empty());
+        }
+        else
+        {
+            ASSERT_EQ(delta.BaseRevision, revision) << "round " << round;
+            ASSERT_EQ(ApplyDelta(held, delta), InOrder(set.Records())) << "round " << round;
+        }
+        revision = next;
+        held = InOrder(set.Records());
+    }
+}
+
+// A Clear, and an erase that follows an append in one round, leave no journal: the
+// next publish names no base, and the one after it names a base again.
+TEST(KeyedWorldSubmissions, AClearOrAnEraseAfterAnAppendPublishesNoBase)
+{
+    KeyedWorldSubmissions set;
+    set.Append(MakeRecord(1, 0));
+    set.Append(MakeRecord(2, 0));
+    set.Publish();
+
+    set.Clear();
+    set.Append(MakeRecord(3, 0));
+    set.Publish();
+    EXPECT_EQ(set.Published().BaseRevision, 0u) << "a Clear";
+    EXPECT_TRUE(set.Published().Erased.empty());
+    EXPECT_TRUE(set.Published().Appended.empty());
+
+    set.Append(MakeRecord(4, 0));
+    const uint32 three[] = {3u};
+    set.Erase(three);
+    set.Publish();
+    EXPECT_EQ(set.Published().BaseRevision, 0u) << "an erase after an append";
+
+    const uint64 base = set.Publish();
+    set.Erase(std::span<const uint32>(three));
+    const uint32 four[] = {4u};
+    set.Erase(four);
+    set.Append(MakeRecord(5, 1));
+    set.Publish();
+    EXPECT_EQ(set.Published().BaseRevision, base) << "erases then appends keep the journal";
+    EXPECT_EQ(set.Published().Erased.size(), 1u);
+    EXPECT_EQ(set.Published().Appended.size(), 1u);
 }

@@ -22,9 +22,9 @@ Layout:
     Assets/Shaders/EZTree/** !
     Assets/Shaders/VertexModifiers/** !
     Assets/Shaders/*.shaderpkg !               the built-in shader packages, each with its WGSL
-    Assets/Shaders/*.wgsl !                    chunks, and the bare-stage WGSL files the
-    Assets/Shaders/**/*.wgsl                   pipeline's sky lighting (IBL) loads by name
-                                               (builtin_shader_cook.py)
+    Assets/Shaders/*.wgsl !                    chunks, and the bare-stage WGSL files that the
+    Assets/Shaders/CBT/*.comp.wgsl !           sky lighting, the UI, the terrain and the grass
+    Assets/Shaders/TerrainGrass/*.comp.wgsl !  load by name (builtin_shader_cook.py)
     Assets/Shaders/**/*.shaderpkg
     Assets/Fonts/Roboto-Regular.ttf !          the UI fallback font: a page has no system fonts
     Assets/SkeletonProfiles/*.profile.json !   the engine's skeleton profiles (Engine/Assets/SkeletonProfiles):
@@ -44,8 +44,7 @@ export's compatibility-profile graph (the seed project's Web.rendergraph) with t
 and the sky's image-based lighting added, because a page's default world has a sky and no
 other light on the model's shaded side, and with the desktop default pipeline's
 (ForwardPlus.rendergraph) sun glare, bloom, auto exposure, TAA and render-scale crossing
-(TemporalAA, RenderScaleUpscale), whose packages (builtin_shader_cook.kLibraryPackages) the pack
-cooks on top of the web export's.
+(TemporalAA, RenderScaleUpscale).
 
     python3 Tools/Web/engine_pack.py --out opengine-core.gepak --build-tree build/vs2026-x64-local
 """
@@ -67,12 +66,6 @@ kRepoRoot = Path(__file__).resolve().parents[2]
 kSeedProject = kRepoRoot / "Tools" / "Web" / "smoke-project"
 kPipeline = Path("Assets") / "RenderPipelines" / "Web.rendergraph"
 kPipelineSource = kRepoRoot / "Apps" / "WebLibrary" / kPipeline
-# The stage shaders the IBLGen pass loads by bare name: the BRDF LUT and the sky capture chain,
-# whose cube faces draw with the full-screen vertex stage.
-kIblStageShaders = ("brdf_lut.comp", "fullscreen_noinput.vert", "sky_capture_cube.frag",
-                    "sky_diffuse_convolve.comp", "sky_env_mip_downsample.comp", "sky_specular_prefilter.comp")
-# The built-in shader packages the pack cooks.
-kPackPackages = builtin_shader_cook.kPackages | builtin_shader_cook.kLibraryPackages
 kEngineShaders = kRepoRoot / "Engine" / "Modules" / "Rendering" / "Shaders"
 kShaderCook = kRepoRoot / "Tools" / "ShaderCook" / "shadercook.py"
 kFont = kRepoRoot / export_web_player.kFallbackFont
@@ -125,17 +118,13 @@ def build_engine_pack(out_path: Path, build_tree: Path, seed_project: Path = kSe
         (staging / kMoonTexture).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(kEngineContent / kMoonTexture, staging / kMoonTexture)
 
-        failures = builtin_shader_cook.CookBuiltinPackages(
-            shaderpkgDir, kEngineShaders, staging / export_web_player.kShaderAssetDir,
-            packages=kPackPackages)
-        for packageName, error in failures:
-            print(f"engine_pack: FAILED {packageName}: {error.splitlines()[0] if error else ''}", file=sys.stderr)
-        failures += builtin_shader_cook.CookStageShaders(
-            kEngineShaders, staging / export_web_player.kShaderAssetDir,
-            stages={name: builtin_shader_cook.kEditorStageShaders[name] for name in kIblStageShaders})
+        failures = builtin_shader_cook.CookRuntimePrograms(
+            shaderpkgDir, kEngineShaders, staging / export_web_player.kShaderAssetDir)
+        for name, error in failures:
+            print(f"engine_pack: FAILED {name}: {error.splitlines()[0] if error else ''}", file=sys.stderr)
         if failures:
             failed = sorted({name for name, _ in failures})
-            raise EnginePackError(f"built-in shader package(s) failed to cook: {', '.join(failed)}")
+            raise EnginePackError(f"built-in shader program(s) failed to cook: {', '.join(failed)}")
 
         export_web_player.CookMaterialVariants(materialCook, seed_project, kEngineShaders, kShaderCook, staging)
         reflector = builtin_shader_cook.FindShaderReflect(shaderpkgDir)

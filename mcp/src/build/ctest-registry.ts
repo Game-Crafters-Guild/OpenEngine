@@ -125,6 +125,18 @@ export function resolveSuiteRun(showOnly: { tests?: Registration[] }, suite: str
 }
 
 /**
+ * Why ctest gave no listing of `buildDir`, and the repair. ctest starts each new test program to list its cases, and one
+ * that fails stops the whole listing: `stderr`, the text of ctest, then names it.
+ */
+export function explainFailedListing(buildDir: string, reason: string, stderr: string): string {
+  const program = /^\s*Path: '(.+)'\s*$/m.exec(stderr)?.[1];
+  if (!program) return `ctest could not list the tests in ${buildDir} (${reason}). Configure the build with BUILD_TESTING=ON.`;
+  const result = /^\s*Result: (.+?)\s*$/m.exec(stderr)?.[1] ?? "no result";
+  return `ctest could not list the tests in ${buildDir}, because ${program} did not list its cases (${result}). ` +
+    `No suite of this build runs until that program does. Run it with --gtest_list_tests to see why, repair it, and build it with build_engine target=${stem(program)}.`;
+}
+
+/**
  * The arguments `run_tests` passes for `run`: a gtest suite's registered arguments
  * with the XML report and the caller's filter after them; another registration's
  * arguments unchanged. A filter on a registration that is not a gtest suite is refused.

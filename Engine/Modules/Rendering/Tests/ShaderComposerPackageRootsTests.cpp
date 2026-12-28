@@ -12,7 +12,6 @@
 
 #include "Memory/AllocationCountScope.h"
 #include "Rendering/Core/Device.h"
-#include "Rendering/Core/HotReloadIntegration.h"
 #include "Rendering/Materials/MaterialDocument.h"
 #include "Rendering/Materials/MaterialBuildService.h"
 #include "Rendering/Materials/MaterialShaderIncludeRoots.h"
@@ -477,6 +476,18 @@ TEST(ShaderComposerProjectRoots, EmptyMaterialDirMissNamesEngineCandidate)
     // is the engine-tree path (never a fabricated material dir).
     EXPECT_EQ(Norm(ShaderComposer::ResolveShaderReference("missing.glsl", fs::path{}, ctx)),
               Norm(ctx.AdapterShaderDir / "missing.glsl"));
+}
+
+// Code page 1252 makes a path from these bytes, so only a program with the UTF-8 code page can throw here.
+TEST(ShaderComposerProjectRoots, AReferenceThatIsNotUtf8NamesNoFile)
+{
+    TempTree tree("ge_reference_not_utf8");
+    const fs::path materialDir = tree.Root / "Materials";
+    MaterialBuildContext ctx{};
+    ctx.AdapterShaderDir = tree.Root / "Engine" / "Shaders";
+
+    EXPECT_EQ(Norm(ShaderComposer::ResolveShaderReference("caf\xE9.glsl", materialDir, ctx)),
+              Norm(materialDir / fs::path{}));
 }
 
 TEST(ShaderComposerProjectRoots, Compose_EmptyMaterialDirResolvesAuthoredSurfaceFromProjectRoot)

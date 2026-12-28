@@ -36,8 +36,7 @@ package_graphics sky_render fullscreen_noinput.vert sky_render.frag
 package_compute frustum_culling frustum_culling.comp
 package_compute clustered_light_cull clustered_light_cull.comp
 package_compute cluster_depth_minmax cluster_depth_minmax.comp
-package_compute visibility_union visibility_union.comp
-package_graphics bloom_threshold fullscreen_noinput.vert bloom_threshold.frag
+package_compute bloom_threshold bloom_threshold.comp
 package_graphics bloom_combine fullscreen_noinput.vert bloom_combine.frag
 package_graphics hdr_color_fx fullscreen_noinput.vert hdr_color_fx.frag
 package_graphics post_fx_ldr_stack fullscreen_noinput.vert post_fx_ldr_stack.frag

@@ -148,8 +148,8 @@ TEST(SkySunIlluminance, TheDeliveredLuxIsTheIntensityTimesTheColoursLuminance)
     EXPECT_EQ(SunIlluminance::DeliveredLux(light), 0.0f);
 }
 
-// The light inspector names the sky that drives its light. Only the sky the renderer uses (the
-// first enabled one) drives anything, and only while its time of day drives the light.
+// The light inspector names the sky that drives its light. Only the sky the renderer uses
+// (RenderedSky) drives anything, and only while its time of day drives the light.
 TEST(SkySunIlluminance, FindsTheSkyThatDrivesALight)
 {
     ECS::World world;

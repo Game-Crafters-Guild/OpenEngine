@@ -13,7 +13,7 @@ namespace GameEngine::Engine::Renderer
 inline std::array<float, 6> DDGIMaterialBindings(const SceneBvh::UberMaterial& material)
 {
     return {material.AlbedoMapLayer, material.NormalMapLayer, material.RoughnessMapLayer,
-            material.MetalnessMapLayer, material.EmissiveMapLayer, material.AlphaMapLayer};
+            material.EncodedDiffuseMean, material.EmissiveMapLayer, material.AlphaMapLayer};
 }
 
 struct DDGIMaterialUpdateRange

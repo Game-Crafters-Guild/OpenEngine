@@ -95,7 +95,6 @@ public:
 
 private:
     bool StartServerIfNeeded();
-    static std::wstring WidenAscii(const std::string& s);
     bool ParseResponse(const std::string& json, CompileServerResponse& outResponse);
 
     static void NotifyCompileStarted(const std::string& assemblyName);

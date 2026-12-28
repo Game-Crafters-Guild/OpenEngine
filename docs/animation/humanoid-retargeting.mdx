@@ -15,7 +15,7 @@ Three JSON asset types describe a retarget. All are GUID-keyed and hot-reload-wa
 |---|---|---|---|
 | `SkeletonProfile` | `*.profile.json` | Default: `Engine/Assets/SkeletonProfiles/HumanoidStandard.profile.json`, staged beside Editor/Player, or included in a packaged project manifest with its original GUID | The canonical humanoid bone set and reference T-pose that rigs map onto |
 | `HumanoidRig` | `*.humanoidrig.json` | Only for an edited rig: the file that **Edit rig** saves beside the model, named by the model's key `assets.model.humanoidRig`. A model's automatic rig has no file. | Per-model bone map, retarget pose, chains, attachments, and translation bones |
-| `RetargetMap` | `*.retargetmap.json` | Next to the target model: `<source>_to_<target>.retargetmap.json` | Source-to-target pairing: the two models (`sourceModelRef`, `targetModelRef`), per-chain settings, and an op stack |
+| `RetargetMap` | `*.retargetmap.json` | Any folder of the project, under any name: a character finds the map by the two models that the map names | Source-to-target pairing: the two models (`sourceModelRef`, `targetModelRef`), per-chain settings, and an op stack |
 
 ## Import
 
@@ -27,18 +27,27 @@ A finger or thumb takes the side of the mapped hand it hangs under. A finger or 
 
 To correct a rig, click **Edit rig** on the model's Rig tab. It saves the model's rig to `<model>.humanoidrig.json` beside the model, sets the model's key `assets.model.humanoidRig` to that file, and opens the file in the Inspector. The model then uses the file's rig, and an edit of the file reaches every loaded model that names it on the next frame, also a model that no character uses yet. **Use automatic rig** clears the key; the file stays in the project. Undo (Ctrl+Z) reverses each button: the undo of **Edit rig** clears the key and keeps the file. An export ships the file with its model. When the key names a file that is not in the project, the model has no rig and its load gives one error that names the model and the file, and an export stops with one error that names the scene, the model and the file. A model whose `rigKind` import setting is `none` gets no rig.
 
-A retarget map file is refused when it does not load or does not name its two models (`sourceModelRef`, `targetModelRef`). A refused file is not used: the character is retargeted with the map that the engine builds in memory, as if the file were not there, and one error names the file and both fixes. To use the file, set `sourceModelRef` and `targetModelRef` in the file to the GUIDs that the error names, or delete the file, and the engine builds the map itself. For a file that does not load, correct the file first: its load error gives the reason. After the file reloads, a character that starts later uses it.
+A retarget map names its two models by their GUIDs (`sourceModelRef`, `targetModelRef`), so it stays in use when you rename or move a model or the map. To set them, select the map and choose its **Source model** and **Target model** in the Inspector. Undo (Ctrl+Z) reverses each choice. After the map changes, a character that starts later uses it.
+
+- **No map**: a pair of models that no map names uses a map that the engine builds in memory.
+- **A map that does not load or does not name two models** is not used. One error names the file and the fix. The load error gives the reason why a file does not load.
+- **Two maps for one pair**: a map of the project comes before a map of a package, and then the first path is used, on each computer and in an exported game. One warning names both files. Keep the second map only for a character that has it as its own map, in the `Map` field of its `HumanoidRetargeterComponent`. Else delete it.
+- **An export** ships the map of each pair whose two models ship. It gives a warning for a second map of a pair that no shipped scene names, for a map that no character can use, and for a map whose source model does not ship.
 
 ## Auto-bootstrap
 
-Assigning a clip to an entity whose skeleton the clip was not authored on sets up retargeting without a dialog. When the clip's source model differs from the entity's model and the clip's bone indices do not match the entity's skeleton, the animation system:
+Assigning a clip to an entity whose skeleton the clip was not authored on sets up retargeting without a dialog. When the clip's source model differs from the entity's model, and the clip's bone indices do not match the entity's skeleton or the source model rests the clip's bones at other places, the animation system:
 
 1. takes the target model's `HumanoidRig`, and loads the model if it is not loaded;
 2. takes the source model's `HumanoidRig` in the same way;
-3. uses `<source>_to_<target>.retargetmap.json` next to the target model when that file exists and is not refused; otherwise it builds the map in memory and writes no file;
+3. uses the retarget map that names the two models; when no map names them, it builds the map in memory and writes no file;
 4. adds a `HumanoidRetargeterComponent` to the entity.
 
-Each skeleton-and-clip pair is tried once until its assets or the world change. A clip authored on the entity's own skeleton plays through the normal animation path, with no component.
+The places are compared as for every later clip of a character with the component (see below): the hips and the bones above them are left out, and turns are not compared. So a clip of a taller person plays at the height and the bone lengths of the entity, and two exports of one body play directly, with cloth and other bones outside the rig moving. On an entity without the component, a clip whose model is missing, has no skeleton, or where either model has no humanoid rig plays directly, so a missing file never stops an entity that plays only clips of its own body. An entity with the component holds its last pose on a clip whose model is missing (see below), because it plays clips of other bodies, and a missing model cannot show whether the clip is one of them. While the clip's model loads, the clip plays directly, and the entity changes to its own size once when the model is there.
+
+Each skeleton-and-clip pair is decided once until its assets or the world change. A later entity of the same pair gets its component with no new lookup. A clip authored on the entity's own skeleton plays through the normal animation path, with no component.
+
+A character keeps its component when its Animator changes to another clip. Each clip is retargeted through the rig of its own source model: a clip whose source model is the one that the component's `Map` names uses that map; a clip of another source model uses the map of that model and the target, found or built as in step 3. So a character can play clips of several animation packs, in any order.
 
 ## `HumanoidRetargeterComponent`
 
@@ -47,9 +56,9 @@ Each skeleton-and-clip pair is tried once until its assets or the world change. 
 | `Map` | The `RetargetMap` asset. A null map skips the entity. |
 | `SourceClipIndex` | Runtime clip handle, rebuilt from the clip GUID at load (not serialized). |
 | `SourceSkeletonId` | The skeleton the clip is authored against. For a clip that names a source model, re-resolved from that model every update. |
-| `ClipTimeSeconds`, `Speed`, `Loop`, `Paused` | Playback state. When the entity also has an `AnimatorRef`, these follow it. |
+| `Speed`, `Loop`, `Paused` | Playback state. When the entity also has an `AnimatorRef`, these follow it, and `AnimatorApi.GetTime` reads its clip time. |
 | `IKEnabled`, `IKBlendAlpha` | Stored; retargeting runs no IK (see [Authored but not evaluated](#authored-but-not-evaluated)). |
-| `LODOverride`, `LODOverrideEnabled` | Force a level (`Full`, `NoOps`, `FKOnly`, `PoseHold`). `PoseHold` skips retargeting for the character. |
+| `LODOverride`, `LODOverrideEnabled` | Force a level (`Full`, `NoOps`, `FKOnly`, `PoseHold`). `PoseHold` evaluates no new pose; the character keeps its last pose. On the GPU path the last pose is retargeted again each frame, so the level saves CPU work only. |
 
 `HumanoidRetargetSystem` animates an entity with this component instead of the normal animation system.
 
@@ -57,12 +66,14 @@ Each skeleton-and-clip pair is tried once until its assets or the world change. 
 
 For each retargeted character:
 
-1. The source clip is sampled onto the source skeleton. During an `AnimatorRef` crossfade, the clip it blends from is sampled too, and the two source poses are blended by the crossfade weight (rotations slerped, the hip translation interpolated) before retargeting.
+1. The source clip is sampled onto the skeleton of its source model. During an `AnimatorRef` crossfade, the clip it blends from is sampled too, onto the skeleton of its own source model. When the two clips share a source skeleton, the two source poses are blended by the crossfade weight (rotations slerped, the hip translation interpolated) before retargeting. When they have two source skeletons, each clip is retargeted through its own rig, and the two target poses are blended by the crossfade weight.
 2. **Rotations:** every target bone mapped to a profile bone that the source also maps takes the source bone's world rotation, carried from the source bind onto the target bind. Other target bones keep their rest rotation.
-3. **Translation:** the hips take the source hip translation scaled by the ratio of target to source hip height. Every other bone keeps its rest position.
+3. **Translation:** the hips take the source hip translation scaled by the ratio of target to source hip height, in model space. The bones above the hips apply on each rig: on the source as the clip turns them, with their rest scale, and on the target at rest. So a root that rests turned (as in many Blender exports) or scaled (as in centimeter files), or that the clip turns, keeps the hips at their height. Every other bone keeps its rest position.
 4. The resulting pose becomes the character's skin palette in `SkinPaletteAtlas`, which the instanced skinned draw path reads.
 
-By default this runs on the GPU: one compute kernel, `retarget_full.comp`, processes every character in a single dispatch and writes the palettes into the atlas directly. A character whose rig pair or clip cannot be uploaded, or which gets no atlas slot, is evaluated on the CPU by `RetargetNode` with the same rotation and hip-translation math. Setting the environment variable `GE_RETARGET_CPU=1` before the process starts turns the GPU dispatch off.
+By default this runs on the GPU: one compute kernel, `retarget_full.comp`, processes every character in a single dispatch and writes the palettes into the atlas directly. A character whose rig pair or clip cannot be uploaded, or which gets no atlas slot, is evaluated on the CPU by `RetargetNode` with the same rotation and hip-translation math. So is a character in a crossfade between clips of two source skeletons, for the frames of the fade: the CPU retargets both clips, so such a character costs two CPU retargets a frame while it fades. A character keeps its component after it played a clip of another model. A clip that plays on the character's skeleton as it is then plays with no retarget, as it does on a character with no component: a clip of its own model, or one whose animated bones all have their names at the same indices on the character and whose model rests those bones at the same places, such as a clip file exported beside the model. The hips and the bones above them are not compared, because they carry the travel. A clip of another person on the same bone layout rests its bones elsewhere, so it is retargeted and takes this character's size. A clip that names no model is compared with the source that the character holds, and plays directly when the character holds none. A clip whose model has no skeleton needs only the names and indices. While its model loads, or while it is missing, the character holds its last pose: a missing model gives no rest places to compare. The CPU samples it as the normal animation path does, so every bone moves, also a bone that no rig maps. Such a clip costs one CPU sample a frame. The GPU and CPU paths bind a clip channel to the source bone that has its name. Setting the environment variable `GE_RETARGET_CPU=1` before the process starts turns the GPU dispatch off.
+
+A retargeted character with a [bone socket](bone-sockets.mdx) is evaluated on the CPU, so the socket and the item it holds follow the pose the body is drawn with. To hold an item on a bone, use a bone socket.
 
 `RetargetNode` runs only inside `HumanoidRetargetSystem`. Animation graph assets cannot contain it.
 
@@ -75,14 +86,15 @@ A `RetargetMap` stores more than the runtime reads today:
 - **Per-chain FK modes** (`OneToOne`, `Transport`, `SlerpAlongArc`), rotation alpha, and translation modes are saved and edited, but every mapped bone is retargeted as described above.
 - **Per-chain IK settings** are saved and edited. No IK runs.
 - **The op stack** accepts the three registered ops, `FootLockOp`, `AttachmentPassthroughOp`, and `LookAtOp`, but neither the GPU kernel nor `RetargetNode` evaluates it.
+- **The attachment bones** of a `HumanoidRig` are saved and edited in `HumanoidRigInspector`, but nothing evaluates them.
 
 :::
 
 ## Editor inspectors
 
 - **`SkeletonProfileInspector`**: read-only view of a profile.
-- **`HumanoidRigInspector`**: edits a rig and saves on each change: one row per profile bone with a status pill, the mapped source bone as text, and a clear button; retarget-pose buttons ("Force bind = retarget pose" resets every retarget-pose rotation to identity, so the bind pose is the anchor); an attachments list.
-- **`RetargetMapInspector`**: edits a map: per-chain FK and IK settings and the op stack (reorder, remove, add, parameters as JSON).
+- **`HumanoidRigInspector`**: edits a rig and saves on each change: one row per profile bone with a status pill, the mapped source bone as text, and a clear button; retarget-pose buttons ("Force bind = retarget pose" resets every retarget-pose rotation to identity, so the bind pose is the anchor); an attachments list, which is stored and not run (see [Authored but not evaluated](#authored-but-not-evaluated)).
+- **`RetargetMapInspector`**: edits a map and saves on each change: the two models, per-chain FK and IK settings and the op stack (reorder, remove, add, parameters as JSON).
 
 Hand-editing the JSON works as well. Hot reload picks up the change.
 

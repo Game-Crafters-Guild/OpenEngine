@@ -4,14 +4,18 @@
 #include "AssetCore/GUID.h"
 #include "Assets/FbxLoaderOptions.h"
 #include "Assets/ModelExtras.h"
+#include "Mathematics/Vector3.h"
 #include "Types/ByteBuffer.h"
 #include "Types/Types.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -95,7 +99,23 @@ struct MeshPlacement {
 };
 
 /**
+ * @brief The optional streams of one lighter level that owns its vertices, laid out as Mesh's own streams for
+ * that level's vertex block. A stream that LOD0 does not carry is empty.
+ */
+struct MeshLevelStreams {
+    Vector<uint16> Joints0;                // 4 per level vertex
+    Vector<float>  Weights0;               // 4 per level vertex
+    Vector<uint16> Joints1;                // 4 per level vertex; weight 0 where the level has four influences
+    Vector<float>  Weights1;               // 4 per level vertex
+    Vector<float>  TexCoords1;             // 2 per level vertex
+    Vector<Vector<float>> ExtraTexCoords;  // UV2..UV7 as Mesh::ExtraTexCoords, 2 per level vertex each
+};
+
+/**
  * @brief Mesh data structure
+ *
+ * CopyMeshWithoutMorphTargets (ModelAsset.cpp) copies each field but MorphTargets: a new field goes there too.
+ * MorphMeshIntoTests binds every field by name, so a new field stops that test from compiling.
  */
 struct Mesh {
     String Name;
@@ -106,7 +126,7 @@ struct Mesh {
     // existing vertex indices, so every LOD shares Vertices with no attribute
     // remapping. Empty when LODs were not generated.
     Vector<Vector<uint32>> ExtraLODs;
-    // Achieved raw meshopt relative error per simplified level, parallel to
+    // Achieved relative error per simplified level (MeshLODs::LodErrors), parallel to
     // ExtraLODs (same size). ExtraLODErrors[j] is the error of ExtraLODs[j] =
     // LOD(j+1); LOD0's error (0) is implicit and not stored. Portable and
     // config-independent (relative to mesh extent, not the coverage threshold).
@@ -117,6 +137,12 @@ struct Mesh {
     // quality-simplified errors, so these levels are excluded from the error
     // mapping and fall back to the default coverage thresholds.
     Vector<uint8> ExtraLODSloppy;
+    // Count of the generated continuation levels at the end of ExtraLODs: they
+    // continue the chain below the configured levels. 0 for an authored chain.
+    uint8 ContinuationLODCount = 0;
+    // Count of the generated levels at the end of ExtraLODs that only their error switch points reach
+    // (GPUMesh.lodFlags bits 10..12): at least the continuation levels. 0 for an authored chain.
+    uint8 ErrorOnlyLODCount = 0;
     // Per-LOD vertex blocks, parallel to ExtraLODs (ExtraLODVertices[k] backs
     // ExtraLODs[k] = LOD(k+1)). Empty[k] => LOD(k+1) is an index-only level that
     // SHARES this mesh's Vertices, and ExtraLODs[k] indexes Vertices directly
@@ -125,15 +151,19 @@ struct Mesh {
     // The GPU upload concatenates own-vertex blocks after LOD0's block and
     // records a per-level relative vertex offset so the draw resolves the
     // correct block. Two producers: artist-authored chains (AuthoredLodImport,
-    // AuthoredLODs == true) and generated attribute-honest sloppy far shells
-    // (MeshLODGenerator, AuthoredLODs == false) — provenance lives in the flag,
-    // never inferred from these blocks.
+    // AuthoredLODs == true) and generated far levels (MeshLODGenerator,
+    // AuthoredLODs == false: attribute-honest sloppy shells, and continuation
+    // levels that scale their parts) — provenance lives in the flag, never
+    // inferred from these blocks.
     Vector<Vector<Vertex>> ExtraLODVertices;
-    // Optional RGBA blocks parallel to ExtraLODs for authored own-vertex levels.
+    // Optional RGBA blocks parallel to ExtraLODs for own-vertex levels, authored or generated.
     // Coloured chains require exactly four finite values per vertex at every
     // own-vertex level. An index-only level has an empty block and shares Color0.
     // Entirely colourless chains keep this array empty, like legacy assets.
     Vector<Vector<float>> ExtraLODColor0;
+    // Joints, weights and UV1..UV7 of each own-vertex level, parallel to ExtraLODs. Empty when LOD0 carries none of
+    // these streams (CarriesLevelStreams). An index-only level has an empty entry and shares LOD0's streams.
+    Vector<MeshLevelStreams> ExtraLODStreams;
     // True when the LOD chain is artist-authored (assembled by AuthoredLodImport
     // from _LOD suffix families, MSFT_lod, FBX LOD groups, or explicit slots).
     // Drives the authored-wins generation rule, the .gelod cook placeholder, and
@@ -153,6 +183,8 @@ struct Mesh {
     MeshPrimitiveTopology PrimitiveTopology = MeshPrimitiveTopology::Triangles;
     int32 SourceNodeIndex = -1;
     int32 SourceNodeParentIndex = -1;
+    // The name of the node at SourceNodeIndex. Empty when that node has no name or SourceNodeIndex is -1.
+    String SourceNodeName;
     float SourceNodeTransform[16] = {
         1.0f, 0.0f, 0.0f, 0.0f,
         0.0f, 1.0f, 0.0f, 0.0f,
@@ -166,6 +198,9 @@ struct Mesh {
     // The nodes past the first (SourceNode* above) that draw this mesh; each instantiates as its
     // own entity sharing the geometry. A skinned mesh has none: its bones place it.
     Vector<MeshPlacement> ExtraPlacements;
+    // For a copy that the glTF import makes for nodes that draw one file mesh with other default morph weights: the
+    // SourceNodeIndex of the mesh it copies. -1 for every other mesh.
+    int32 CopyOfNodeIndex = -1;
 
     // Optional skinning data (present only when this is a skinned mesh)
     bool Skinned = false;                  // true if JOINTS_0/WEIGHTS_0 are populated
@@ -220,17 +255,50 @@ struct Mesh {
         return true;
     }
 
-    // Own-vertex LOD blocks carry the Vertex-interleaved attributes plus an
-    // aligned per-level RGBA block. The remaining parallel streams address
-    // LOD0's block only, so a chain carrying them cannot hold the single
-    // vertexOffset every stream shares and must draw LOD0-only.
+    // True when LOD0 carries a stream that an own-vertex level must carry in ExtraLODStreams.
+    bool CarriesLevelStreams() const { return IsSkinned() || HasTexCoords1() || !ExtraTexCoords.empty(); }
+
+    // True when each own-vertex level carries every stream that LOD0 carries, sized for its own vertex block.
+    bool HasValidLODStreams() const {
+        if (!CarriesLevelStreams()) return ExtraLODStreams.empty();
+        if (ExtraLODStreams.empty()) return !HasOwnVertexLODs();
+        if (ExtraLODStreams.size() != ExtraLODs.size()) return false;
+        for (size_t k = 0; k < ExtraLODs.size(); ++k) {
+            const size_t count = k < ExtraLODVertices.size() ? ExtraLODVertices[k].size() : 0u;
+            if (count != 0u && !LevelStreamsFit(ExtraLODStreams[k], count)) return false;
+        }
+        return true;
+    }
+
+    // True when `level` holds each stream that LOD0 carries for `count` vertices.
+    bool LevelStreamsFit(const MeshLevelStreams& level, size_t count) const {
+        if (IsSkinned() && (level.Joints0.size() != count * 4u || level.Weights0.size() != count * 4u))
+            return false;
+        if (HasSkinning1() && (level.Joints1.size() != count * 4u || level.Weights1.size() != count * 4u))
+            return false;
+        if (HasTexCoords1() && level.TexCoords1.size() != count * 2u)
+            return false;
+        if (level.ExtraTexCoords.size() != ExtraTexCoords.size())
+            return false;
+        for (size_t i = 0; i < ExtraTexCoords.size(); ++i)
+            if (ExtraTexCoords[i].size() == Vertices.size() * 2u && level.ExtraTexCoords[i].size() != count * 2u)
+                return false;
+        return true;
+    }
+
+    // Own-vertex LOD blocks carry the Vertex-interleaved attributes, an aligned
+    // RGBA block and an aligned block of the other optional streams. Shapes
+    // address LOD0's block only, so a chain with shapes draws LOD0-only.
     bool OwnVertexLODStreamsSupported() const {
-        return HasValidLODColor0() && !HasTexCoords1() && !IsSkinned() &&
-               !HasMorphTargets() && ExtraTexCoords.empty();
+        return HasValidLODColor0() && HasValidLODStreams() && !HasMorphTargets();
     }
 
     // Total LOD count (LOD0 + simplified levels).
     uint32 LODCount() const { return 1u + static_cast<uint32>(ExtraLODs.size()); }
+    // LOD0 and the configured levels: the levels before the continuation levels at the end of the chain.
+    uint32 ConfiguredLODCount() const {
+        return LODCount() - std::min<uint32>(ContinuationLODCount, LODCount() - 1u);
+    }
     // Index buffer for a given LOD (0 = full-res Indices). Out-of-range falls
     // back to LOD0.
     const Vector<uint32>& LODIndices(uint32 lod) const {
@@ -239,9 +307,24 @@ struct Mesh {
 };
 
 Mesh CreateMorphedMesh(const Mesh& sourceMesh, const float* weights, size_t weightCount);
+
+// The output mesh, the tangent sums and the per-vertex marks that MorphMeshInto keeps between calls. When they
+// already hold the streams of a mesh of the same sizes, a call allocates nothing.
+struct MorphedMeshBuffers {
+    Mesh Output;
+    Vector<glm::vec3> TangentSums;
+    Vector<glm::vec3> BitangentSums;
+    // One byte per vertex: whether its position or normal moved, and whether its tangent frame is made again.
+    Vector<uint8> VertexMarks;
+};
+
+// Writes into `buffers.Output` the mesh that CreateMorphedMesh returns, with the same bits. It copies the fields of
+// `sourceMesh` without its morph targets and visits only the targets with a weight. Returns the count of targets applied.
+size_t MorphMeshInto(const Mesh& sourceMesh, const float* weights, size_t weightCount, MorphedMeshBuffers& buffers);
 void GenerateMeshTangents(Mesh& mesh, bool forceRegenerate = false);
-// FNV-1a over every stream a GPU upload of `mesh` reads, its LODs included. MeshGPURegistry compares it to
-// find a submesh whose content changed under the same key. A hash collision keeps the old upload.
+// FNV-1a over every stream a GPU upload of `mesh` reads, its LODs included, and over the arrays that move its vertices
+// (MorphTargets). MeshGPURegistry compares it to find a submesh whose content changed under the same key. A hash
+// collision keeps the old upload.
 uint64 ComputeMeshContentHash(const Mesh& mesh);
 
 /**
@@ -283,6 +366,42 @@ inline bool IsEmbeddedTextureRef(std::string_view ref)
 {
     return ref.size() > kEmbeddedTexturePrefixLen && ref.starts_with(kEmbeddedTexturePrefix);
 }
+
+// glTF material extensions (KHR_materials_*) in the specification's units, with its defaults.
+// Roughness values are perceptual (alpha is their square).
+struct ImportedClearCoat {
+    float Factor = 0.0f;
+    float Roughness = 0.0f;
+};
+
+struct ImportedSheen {
+    Mathematics::Vector3 Color{0.0f, 0.0f, 0.0f};
+    float Roughness = 0.0f;
+};
+
+// KHR_materials_volume: a thickness of 0 is a thin wall; an infinite distance absorbs nothing.
+struct ImportedVolume {
+    float Thickness = 0.0f; // mesh units
+    Mathematics::Vector3 AttenuationColor{1.0f, 1.0f, 1.0f};
+    float AttenuationDistance = std::numeric_limits<float>::infinity();
+};
+
+struct ImportedSpecular {
+    float Factor = 1.0f;
+    Mathematics::Vector3 Color{1.0f, 1.0f, 1.0f};
+};
+
+struct ImportedAnisotropy {
+    float Strength = 0.0f;
+    float Rotation = 0.0f; // radians, from the tangent toward the bitangent
+};
+
+// Without a thickness texture the film is ThicknessMax thick.
+struct ImportedIridescence {
+    float Factor = 0.0f;
+    float Ior = 1.3f;
+    float ThicknessMax = 400.0f; // nanometers
+};
 
 /**
  * @brief Import-time material data from model files (glTF, OBJ, FBX).
@@ -326,6 +445,17 @@ struct ImportedMaterialData {
     // for custom shaders, and multiplying it in paints baked masks (black,
     // zero-alpha) over the model. glTF materials multiply COLOR_0 by spec.
     bool IgnoresVertexColor = false;
+    // glTF material extensions; each is empty when the source material does not use it.
+    std::optional<ImportedClearCoat> ClearCoat;
+    String CoatNormalTexture;
+    std::array<float, 8> CoatNormalTextureTransform{1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+    std::optional<ImportedSheen> Sheen;
+    std::optional<float> Transmission;
+    std::optional<ImportedVolume> Volume;
+    std::optional<float> Ior;
+    std::optional<ImportedSpecular> Specular;
+    std::optional<ImportedAnisotropy> Anisotropy;
+    std::optional<ImportedIridescence> Iridescence;
 };
 
 struct ImportedCameraData {
@@ -442,6 +572,10 @@ public:
      */
     void Unload() override;
 
+    /// The bytes of the allocated mesh arrays and of the embedded images. The skeleton (SkeletonStore) and the
+    /// clips that the model published (ClipStore) are not in it.
+    size_t GetMemoryUsage() const override;
+
     /**
      * @brief Run model-specific post-load processing.
      *
@@ -501,6 +635,8 @@ public:
      * not hash. Empty when the meshes changed after the load (GenerateLODs) or did not come from a load.
      */
     std::span<const uint64> GetMeshContentHashes() const { return m_MeshContentHashes; }
+    /// A value that changes each time the meshes are replaced: at a load, a reload and an unload.
+    uint64 GetMeshesStamp() const { return m_MeshesStamp.load(std::memory_order_acquire); }
 
     /**
      * @brief Test hook: install synthesized meshes without a file load and
@@ -512,6 +648,7 @@ public:
     {
         m_Meshes = std::move(meshes);
         m_MeshContentHashes.clear();
+        MeshesReplaced();
         SetState(AssetState::Loaded);
     }
 
@@ -541,12 +678,18 @@ public:
     }
 
     /**
+     * @brief Test hook: install imported cameras without a file load. Lets a
+     * fixture drive where ModelEntityFactory puts a camera of a node. Pairs
+     * with SetSceneNodesForTest.
+     */
+    void SetImportedCamerasForTest(Vector<ImportedCameraData> cameras) { m_Cameras = std::move(cameras); }
+
+    /**
      * @brief Generate simplified LODs for the model's meshes (fills
      *        Mesh::ExtraLODs).
      *
-     * Uses MeshLODGenerator. Safe to call repeatedly (regenerates). Skinned
-     * meshes are skipped unless generateSkinned is set (position-only simplify
-     * ignores joint-assignment seams). Callers that have already uploaded GPU
+     * Uses MeshLODGenerator. Safe to call repeatedly (regenerates). A mesh
+     * with authored levels keeps them. Callers that have already uploaded GPU
      * meshes must re-register them afterwards for the new LODs to take effect.
      * Returns the max LOD count produced.
      *
@@ -556,14 +699,15 @@ public:
      * possibly none at all, returning 1. The result is short, not wrong, and
      * must not be persisted; LoadOrGenerateLODs is what enforces that.
      */
-    uint32 GenerateLODs(const struct MeshLODConfig& config, bool generateSkinned);
+    uint32 GenerateLODs(const struct MeshLODConfig& config);
 
     /**
-     * @brief Cooks this loaded model's LODs into `outFile` with the GenerateLODs and key of the run-time path, so a
-     * shipped run reads them without a source fingerprint. A model with no LOD gets a file with no levels.
-     * Returns the bytes written, or 0 when the write failed. The model must be Loaded.
+     * @brief Cooks this loaded model's LODs into `outFile` with the explicit LOD slots, the GenerateLODs and the key
+     * of the run-time path, so a shipped run reads them without a source fingerprint. `assetManager` names the slots
+     * and finds their models; null leaves the slots out. A model with no LOD gets a file with no levels.
+     * Returns the bytes written, or 0 when the write failed. The model must be Loaded, without its PostLoad.
      */
-    uint64 CookLODCache(const struct MeshLODConfig& config, bool generateSkinned,
+    uint64 CookLODCache(AssetManager* assetManager, const struct MeshLODConfig& config,
                         const std::filesystem::path& outFile);
 
     /**
@@ -765,6 +909,10 @@ private:
      */
     void CalculateCounts();
 
+    // Appends the levels of the explicit LOD slots (assets.lod.slot1..3) and keeps their folded identity
+    // in m_AuthoredSlotSourceHash. Once per load, before the levels are generated or read from a cache.
+    void AppendExplicitLodSlots(AssetManager* assetManager);
+
     /**
      * @brief Resolve this model's LODs cache-first (design v0.2 §3.3).
      *
@@ -782,8 +930,7 @@ private:
      * would take that as a cache hit — a permanent, silent LOD loss. Do not
      * remove that guard to make the write unconditional again.
      */
-    void LoadOrGenerateLODs(AssetManager* assetManager,
-                            const struct MeshLODConfig& config, bool generateSkinned);
+    void LoadOrGenerateLODs(AssetManager* assetManager, const struct MeshLODConfig& config);
 
     /**
      * @brief Demote FBX merge-inferred Mask materials whose diffuse-UV
@@ -803,6 +950,9 @@ private:
     ModelFormat m_Format;
     Vector<Mesh> m_Meshes;
     Vector<uint64> m_MeshContentHashes; // one per mesh, or empty
+    std::atomic<uint64> m_MeshesStamp{0}; // see GetMeshesStamp
+    // Gives m_MeshesStamp a value that no model had before.
+    void MeshesReplaced();
     Vector<ImportedMaterialData> m_Materials;
     Vector<EmbeddedImage> m_EmbeddedImages;
     Vector<ImportedCameraData> m_Cameras;
@@ -821,7 +971,7 @@ private:
     // geometry (FBX / glTF / Blend; 0 for formats with none). Folded into
     // the cooked-LOD cache key so a parse-option change invalidates stale LODs (F1).
     uint64 m_ParseOptionsHash = 0;
-    // Folded identity of explicit LOD-slot sources resolved in PostLoad (0 when no
+    // Folded identity of explicit LOD-slot sources (0 when no
     // slots). Authored geometry sourced from OTHER model assets lives outside this
     // model's source bytes, so it must extend the cooked-LOD cache key or a slot
     // edit / removal would leave a stale cook (C1 sibling-file carry-forward).

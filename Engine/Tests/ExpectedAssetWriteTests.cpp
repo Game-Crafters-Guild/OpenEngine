@@ -145,7 +145,7 @@ class DriveCounter
         m_Handle = m_Assets.GetEventDispatcher().AddCallback(
             [this](const AssetEvent& event)
             {
-                if (std::filesystem::path(event.AssetPath) == m_Path)
+                if (event.AssetPath == m_Path)
                 {
                     m_Types.push_back(event.EventType);
                     m_Count.fetch_add(1, std::memory_order_release);

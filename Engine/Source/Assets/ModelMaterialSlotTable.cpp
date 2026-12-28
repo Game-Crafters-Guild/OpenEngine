@@ -5,6 +5,7 @@
 #include "Assets/RuntimeAssetMetadata.h"
 #include "Logger/Logger.h"
 #include "Scene/SceneValue.h"
+#include "Types/PathUtils.h"
 
 #include <limits>
 
@@ -115,7 +116,7 @@ std::vector<ModelMaterialSlotAssignment> LoadModelMaterialSlots(const AssetRegis
     std::string value;
     if (modelPath.empty() || !registry.TryGetMetaValue(modelPath, kModelMaterialSlotsMetaKey, value))
         return assignments;
-    const std::string modelName = modelPath.filename().string();
+    const std::string modelName = PathToNativeUtf8(modelPath.filename());
     if (!DecodeModelMaterialSlots(value, assignments))
     {
         Logger::Log::Warning("Model '{}': the value of {} cannot be read, so every slot uses the file's material. "

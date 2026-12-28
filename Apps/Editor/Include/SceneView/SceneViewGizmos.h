@@ -10,10 +10,13 @@
 
 #include "Mathematics/Matrix4x4.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/Vector4.h"
 #include "Mathematics/WorldPosition.h"
 #include "Rendering/Camera/CameraTypes.h"
 #include "SceneView/GizmoFrame.h"
 #include "SceneView/GizmoPoint.h"
+#include "SceneView/Gizmos/GizmoInstances.h"
+#include "SceneView/Gizmos/GizmoLineShape.h"
 #include "SceneViewEvents.h"
 #include "Types/Color.h"
 
@@ -22,6 +25,8 @@ namespace GameEngine::ECS { class World; struct EntityHandle; }
 namespace GameEngine {
 namespace Editor {
 namespace SceneTools {
+
+struct GizmoShapeGroup;
 
 enum class GizmoHitKind : std::uint8_t
 {
@@ -145,6 +150,17 @@ public:
     void SetEditor2DMode(bool is2D) { m_Editor2DMode = is2D; }
     bool IsEditor2DMode() const { return m_Editor2DMode; }
 
+    /// The height of the view's render target in pixels. Without it `IsNarrowerThan` is false for every width.
+    void SetViewportHeight(float pixels) { m_ViewportHeight = pixels; }
+
+    /// False when no part of the sphere can be in the view. A context whose camera has no matrices sees everything.
+    bool IsInView(const GizmoPoint& center, float radius) const;
+    /// False when no part of `box`, in meters from `base`, can be in the view. An empty box is not in the view.
+    bool IsInView(const GizmoPoint& base, const Mathematics::AABB& box) const;
+    /// True when `width` meters at the distance of `center` cover fewer than `pixels` at the middle of the view. The
+    /// answer does not change when the camera only turns. Toward the view's edge the same width covers more pixels.
+    bool IsNarrowerThan(const GizmoPoint& center, float width, float pixels) const;
+
     // Configure which logical triangle layer subsequent DrawTriangles / solid
     // primitive calls should use. Layers are consumed by the Scene View
     // overlay pass to order opaque vs transparent gizmo meshes without
@@ -179,8 +195,16 @@ public:
     void DrawTriangles(const GizmoPoint& base, const Mathematics::Vector3* offsets, std::size_t vertexCount,
                        const Color& color);
 
-    /// Solid axis-aligned box.
-    void DrawSolidBox(const GizmoPoint& center, const Mathematics::Vector3& halfExtents, const Color& color);
+    /// Draws each line of `lines` in `color` as a quad that faces the camera, with the triangles: in the triangle layer
+    /// and in the order of the first draw of that color. The context must have a camera position.
+    void DrawThickLines(std::span<const GizmoThickLine> lines, const Color& color);
+    /// Draws a solid cube or sphere for each marker in `color`, with the triangles, as `DrawThickLines` does.
+    void DrawMarkers(GizmoMarkerShape shape, std::span<const GizmoMarker> markers, const Color& color);
+    /// Draws the lines of `shape` around `center`. `axisX`, `axisY` and `axisZ` are the shape's unit axes in meters. A
+    /// shape outside the view draws nothing. `shape` must have static lifetime.
+    void DrawLineShape(const GizmoLineShape& shape, const GizmoPoint& center, const Mathematics::Vector3& axisX,
+                       const Mathematics::Vector3& axisY, const Mathematics::Vector3& axisZ, const Color& color);
+
     /// Solid oriented box: axes[i] is the box's local axis i in world space.
     void DrawSolidOrientedBox(const GizmoPoint& center,
                               const Mathematics::Vector3& halfExtents,
@@ -252,6 +276,11 @@ private:
     float                      m_OrthoHeight{0.0f};
     bool                       m_HasOrthoHeight{false};
     bool                       m_Editor2DMode{false};
+    // The view's six planes in the drawn frame (Rendering::ExtractFrustumPlanes).
+    std::array<Mathematics::Vector4, 6> m_ViewPlanes{};
+    // The view's line shapes, looked up on the first drawn shape: a pass draws thousands.
+    std::vector<GizmoShapeGroup>* m_ShapeGroups{nullptr};
+    float                      m_ViewportHeight{0.0f};
     std::int32_t               m_TriangleLayer{0};
     GizmoDepthMode             m_DepthMode{GizmoDepthMode::SceneDepth};
 };
@@ -435,7 +464,8 @@ void BuildPlaneBasis(const Mathematics::Vector3& unitNormal,
 
 // --- Thick lines ------------------------------------------------------------
 // Wide lines are not available on every backend (MoltenVK has none), so a gizmo
-// line thicker than kThinLineThickness is drawn as a camera-facing quad.
+// line thicker than kThinLineThickness is drawn as a camera-facing quad, which
+// gizmo_thick_line.vert makes.
 //
 // Thickness: with constantScreenSpaceWidth, thickness tracks an approximate
 // pixel width (the world width scales with camera distance, or with the
@@ -443,28 +473,23 @@ void BuildPlaneBasis(const Mathematics::Vector3& unitNormal,
 // of a unit (2.0 -> 0.02). smartDistanceScaling scales with
 // sqrt(distance * kGizmoSmartDistanceReference) instead of distance.
 
-// At or below this thickness DrawThickLine stays on the line pipeline instead of
-// emitting a quad.
+// At or below this thickness DrawThickLine stays on the line pipeline.
 inline constexpr float kThinLineThickness = 1.05f;
 
 // Smart distance scaling equals linear distance scaling at this camera distance
 // (world units): gizmos drawn nearer are larger than linear, farther smaller.
 inline constexpr float kGizmoSmartDistanceReference = 6.0f;
 
-// Camera-facing quad covering a -> b at `thickness`: two triangles as a
-// six-vertex triangle list. Empty when the context has no camera position or
-// the segment is degenerate or seen end-on.
-std::optional<std::array<GizmoPoint, 6>> BuildThickLineQuad(const GizmoRenderContext& context,
-                                                            const GizmoPoint& a,
-                                                            const GizmoPoint& b,
-                                                            float thickness,
-                                                            bool constantScreenSpaceWidth,
-                                                            bool smartDistanceScaling);
+// Half of the width in meters that a line of `thickness` has at `point` in the view of `context`.
+float ThickLineHalfWidth(const GizmoRenderContext& context,
+                         const GizmoPoint& point,
+                         float thickness,
+                         bool constantScreenSpaceWidth,
+                         bool smartDistanceScaling);
 
-// Line a -> b at `thickness`: a quad from BuildThickLineQuad above
-// kThinLineThickness, otherwise a plain line. Above kThinLineThickness a
-// degenerate segment draws nothing, and a segment with no quad (no camera
-// position, seen end-on) falls back to a plain line.
+// Line a -> b at `thickness`: a thick line above kThinLineThickness, otherwise a
+// plain line. Above kThinLineThickness a degenerate segment draws nothing, and a
+// context with no camera position draws a plain line.
 void DrawThickLine(GizmoRenderContext& context,
                    const GizmoPoint& a,
                    const GizmoPoint& b,
@@ -473,16 +498,23 @@ void DrawThickLine(GizmoRenderContext& context,
                    bool constantScreenSpaceWidth = true,
                    bool smartDistanceScaling = false);
 
-// Append the BuildThickLineQuad triangles for a -> b to outVertices, for callers
-// that submit many thick lines of one colour in one DrawTriangles call. Appends
-// nothing at or below kThinLineThickness or when no quad can be built.
-void AppendThickLineTriangles(const GizmoRenderContext& context,
-                              const GizmoPoint& a,
-                              const GizmoPoint& b,
-                              float thickness,
-                              bool constantScreenSpaceWidth,
-                              bool smartDistanceScaling,
-                              std::vector<GizmoPoint>& outVertices);
+// Append the thick line a -> b to outLines, for callers that submit many thick
+// lines of one colour in one DrawThickLines call. Appends nothing at or below
+// kThinLineThickness or for a degenerate segment.
+void AppendThickLine(const GizmoPoint& a,
+                     const GizmoPoint& b,
+                     float thickness,
+                     bool constantScreenSpaceWidth,
+                     bool smartDistanceScaling,
+                     std::vector<GizmoThickLine>& outLines);
+
+// Append the lines between the points of the polyline base + offsets[i], as AppendThickLine does for each.
+void AppendThickPolyline(const GizmoPoint& base,
+                         std::span<const Mathematics::Vector3> offsets,
+                         float thickness,
+                         bool constantScreenSpaceWidth,
+                         bool smartDistanceScaling,
+                         std::vector<GizmoThickLine>& outLines);
 
 // Wire circle of `segments` DrawThickLine segments in the plane of `normal`.
 // Draws nothing for a non-positive radius, fewer than 3 segments or a
@@ -497,16 +529,15 @@ void DrawThickWireCircle(GizmoRenderContext& context,
                          bool smartDistanceScaling = false,
                          int segments = 32);
 
-// The DrawThickWireCircle segments as AppendThickLineTriangles triangles.
-void AppendThickWireCircleTriangles(const GizmoRenderContext& context,
-                                    const GizmoPoint& center,
-                                    const Mathematics::Vector3& normal,
-                                    float radius,
-                                    float thickness,
-                                    bool constantScreenSpaceLineWidth,
-                                    bool smartDistanceScaling,
-                                    std::vector<GizmoPoint>& outVertices,
-                                    int segments = 32);
+// The DrawThickWireCircle segments as AppendThickLine lines.
+void AppendThickWireCircle(const GizmoPoint& center,
+                           const Mathematics::Vector3& normal,
+                           float radius,
+                           float thickness,
+                           bool constantScreenSpaceLineWidth,
+                           bool smartDistanceScaling,
+                           std::vector<GizmoThickLine>& outLines,
+                           int segments = 32);
 
 		// Internal representation of a batch of gizmo lines that share the same
 		// color and thickness. Vertices are stored as tightly packed xyz triplets,
@@ -521,24 +552,38 @@ void AppendThickWireCircleTriangles(const GizmoRenderContext& context,
 		
 		// Internal representation of a batch of gizmo triangles that share the same
 		// color. Vertices are stored as tightly packed xyz triplets forming a
-		// triangle list, in meters from the view's render origin.
+		// triangle list, in meters from the view's render origin. The vertex stage makes the
+		// triangles of the thick lines and of the solid markers.
 		struct GizmoTriangleGroup
 		{
 			    Color       color    {1.0f, 1.0f, 1.0f, 1.0f};
 			    std::int32_t layer    {0};
 			    GizmoDepthMode depthMode {GizmoDepthMode::SceneDepth};
 		    std::vector<float> vertices; // xyz triplets, 3 vertices per triangle
+		    std::vector<GizmoThickLine> ThickLines;
+		    std::vector<GizmoMarker> Cubes;
+		    std::vector<GizmoMarker> Spheres;
+		};
+
+		// The instances of one line shape that share a depth mode; each has its own color.
+		struct GizmoShapeGroup
+		{
+		    const GizmoLineShape* Shape {nullptr};
+		    GizmoDepthMode DepthMode {GizmoDepthMode::SceneDepth};
+		    std::vector<GizmoShapeInstance> Instances;
 		};
 		
 			// Per-view line/triangle groups accumulated by GizmoRenderContext. The Scene
 			// View gizmo overlay pass consumes these groups to build vertex buffers and
 			// issue draws. Call the Reset* helpers once per frame per view before
-			// rendering gizmos for that view.
+			// rendering gizmos for that view. ResetGizmoLineGroups also clears the line shapes.
 			void ResetGizmoLineGroups(Rendering::ViewId viewId);
 			const std::vector<GizmoLineGroup>* GetGizmoLineGroups(Rendering::ViewId viewId);
+			// The line shapes the view has drawn, or null. A group with no instance is a shape of an earlier frame.
+			const std::vector<GizmoShapeGroup>* GetGizmoShapeGroups(Rendering::ViewId viewId);
 			void ResetGizmoTriangleGroups(Rendering::ViewId viewId);
 			const std::vector<GizmoTriangleGroup>* GetGizmoTriangleGroups(Rendering::ViewId viewId);
-			// Frees the line and triangle groups of a closed view and the vertex streams they keep.
+			// Frees the line, line shape and triangle groups of a closed view and the vertex streams they keep.
 			// The groups are per thread: call it on the thread that records the view's gizmos.
 			void ReleaseGizmoGroups(Rendering::ViewId viewId);
 

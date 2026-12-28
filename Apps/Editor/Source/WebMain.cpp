@@ -17,10 +17,12 @@
 #include "Core/Application.h"
 #include "Core/Engine.h"
 #include "Engine/Build/GameConfig.h"
-#include "FileSystem/FileSystem.h"
+#include "FileSystem/AsyncFileLock.h"
+#include "FileSystem/MarkedCopy.h"
 #include "Logger/Logger.h"
 #include "Platform/WebEnvironment.h"
 #include "Platform/WebPersistentStorage.h"
+#include "Projects/ProjectStartupScene.h"
 #include "Scripting/ScriptsConfig.h"
 
 #include <emscripten/emscripten.h>
@@ -28,6 +30,7 @@
 #include <emscripten/stack.h>
 #include <malloc.h>
 
+#include <chrono>
 #include <cstdio>
 #include <sys/stat.h>
 #include <cstdlib>
@@ -70,26 +73,51 @@ std::string QueryParameter(const char* name)
     return out;
 }
 
-/// Copy the preloaded seed project into persistent storage.
-///
-/// Absent seed is normal, not an error: this build shipped without one.
-/// A destination that already exists is the user's project and is left
-/// alone unless `?replant=1` / `GE_REPLANT=1` explicitly requests a wipe.
-/// A seed revision is not permission to discard an edited project. Other
-/// `/project/*` trees that were not in `/SeedProject` are never touched.
-void PlantSeedProject()
+// The longest wait for another tab that copies its seed project.
+constexpr std::chrono::seconds kLongestSeedLockWait{10};
+
+/// Runs the event loop until the browser answers about `lock`. False when it does not get the lock in time.
+bool WaitForSeedLock(const GameEngine::FileSystem::AsyncFileLock& lock)
+{
+    const auto end = std::chrono::steady_clock::now() + kLongestSeedLockWait;
+    while (!lock.IsAnswered() && std::chrono::steady_clock::now() < end)
+        emscripten_sleep(10);
+    return lock.IsLocked();
+}
+
+/// A seed project that the start did not copy, and the notice for the user. Both are empty when each seed is there.
+struct MissingSeed
+{
+    std::filesystem::path Project;
+    std::string Notice;
+};
+
+/// Copies the preloaded seed project into persistent storage. A build without one is normal, not an error.
+/// A project that is there belongs to the user and stays, also when this build has a newer seed: only `?replant=1` or
+/// `GE_REPLANT=1` replaces it.
+MissingSeed PlantSeedProject()
 {
     std::error_code probe;
     if (!std::filesystem::is_directory(kSeedProjectSource, probe))
     {
         std::printf("WEBEDITOR: no seed project preloaded at %s\n", kSeedProjectSource);
-        return;
+        return {};
     }
+
+    const GameEngine::FileSystem::AsyncFileLock lock(std::filesystem::path(kProjectsMount) / ".seed-project.lock");
+    const bool isLocked = WaitForSeedLock(lock);
+    std::string causeAndFix =
+        "Load this page again. If that does not help, make sure that the browser has free storage.";
+    if (!isLocked)
+        causeAndFix = lock.IsAnswered() ? "The editor could not lock it (" + lock.FailureReason() +
+                                              "). Open this page in another browser."
+                                        : "Another tab copies it now. Wait for that tab, then load this page again.";
 
     const char* replantEnv = std::getenv("GE_REPLANT");
     const bool forceReplant =
         QueryParameter("replant") == "1" || (replantEnv != nullptr && std::string(replantEnv) == "1");
 
+    MissingSeed missing;
     std::error_code walk;
     for (const auto& seed : std::filesystem::directory_iterator(kSeedProjectSource, walk))
     {
@@ -99,41 +127,31 @@ void PlantSeedProject()
         }
         const std::filesystem::path destination =
             std::filesystem::path(kProjectsMount) / seed.path().filename();
-        std::error_code step;
-        const bool destinationExists = std::filesystem::exists(destination, step);
-
-        if (destinationExists)
+        if (!isLocked && !forceReplant && std::filesystem::is_directory(destination, probe) &&
+            !GameEngine::FileSystem::IsFreeForCopy(destination))
         {
-            if (!forceReplant)
-            {
-                std::printf("WEBEDITOR: project '%s' already present; seed not replanted\n",
-                            destination.string().c_str());
-                continue;
-            }
-            std::error_code clear;
-            std::filesystem::remove_all(destination, clear);
-            if (clear)
-            {
-                std::printf("WEBEDITOR: could not clear '%s' for replant: %s\n",
-                            destination.string().c_str(), clear.message().c_str());
-                continue;
-            }
+            continue; // a project; the open of one whose marker cannot be read says why it does not open
         }
-
-        if (!GameEngine::FileSystem::CopyTree(seed.path(), destination))
+        const GameEngine::FileSystem::SeedProjectCopy copy =
+            isLocked ? GameEngine::FileSystem::CopySeedProject(seed.path(), destination, forceReplant)
+                     : GameEngine::FileSystem::SeedProjectCopy::Failed;
+        switch (copy)
         {
-            std::printf("WEBEDITOR: could not plant seed project '%s'\n",
-                        destination.string().c_str());
-            continue;
-        }
-        if (destinationExists)
-        {
-            std::printf("WEBEDITOR: replanted seed project at '%s' (explicit request)\n",
-                        destination.string().c_str());
-        }
-        else
-        {
-            std::printf("WEBEDITOR: planted seed project at '%s'\n", destination.string().c_str());
+        case GameEngine::FileSystem::SeedProjectCopy::Kept:
+            std::printf("WEBEDITOR: project '%s' already present; seed not replanted\n", destination.string().c_str());
+            break;
+        case GameEngine::FileSystem::SeedProjectCopy::Copied:
+            std::printf("WEBEDITOR: planted seed project at '%s'%s\n", destination.string().c_str(),
+                        forceReplant ? " (explicit request)" : "");
+            break;
+        case GameEngine::FileSystem::SeedProjectCopy::Failed:
+            missing.Project = destination;
+            missing.Notice = "The sample project \"" + destination.string() + "\" was not copied. " + causeAndFix;
+            if (isLocked && GameEngine::FileSystem::ReadCopyMarker(destination) ==
+                                GameEngine::FileSystem::CopyMarker::Unreadable)
+                missing.Notice = GameEngine::Editor::DescribeUnopenableProject(destination);
+            std::printf("WEBEDITOR: %s\n", missing.Notice.c_str());
+            break;
         }
     }
     if (walk)
@@ -141,10 +159,12 @@ void PlantSeedProject()
         std::printf("WEBEDITOR: could not read the seed project directory: %s\n",
                     walk.message().c_str());
     }
+    return missing;
 }
 
-/// Resolve the project to open, or empty to land on the picker.
-std::filesystem::path ResolveRequestedProject()
+/// The project that `?project=` names, or empty to land on the picker. `refusal` says why a named one does not open,
+/// and what is wrong with the seed project `missing`.
+std::filesystem::path ResolveRequestedProject(const MissingSeed& missing, std::string& refusal)
 {
     const std::string requested = QueryParameter("project");
     if (requested.empty())
@@ -152,15 +172,31 @@ std::filesystem::path ResolveRequestedProject()
         return {};
     }
     std::error_code ec;
-    if (!std::filesystem::is_directory(requested, ec))
+    const bool isThere = std::filesystem::is_directory(requested, ec);
+    const bool namesMissingSeed =
+        !missing.Notice.empty() && std::filesystem::path(requested).lexically_relative(missing.Project) == ".";
+    if (namesMissingSeed && (!isThere || GameEngine::FileSystem::IsFreeForCopy(requested)))
     {
-        std::printf("WEBEDITOR: ?project=%s is not a directory on this origin's storage; opening "
-                    "the project picker instead. Projects live under %s.\n",
-                    requested.c_str(), kProjectsMount);
+        // An open of the empty folder would make it a project, and then no start would copy the seed into it.
+        refusal = missing.Notice;
         return {};
     }
-    std::printf("WEBEDITOR: opening project %s\n", requested.c_str());
-    return std::filesystem::path(requested);
+    // The path of the seed and not the one of the link, which can end in a slash: the notice of the seed can be this
+    // text already, and then the user sees it one time.
+    if (isThere)
+        refusal = GameEngine::Editor::DescribeUnopenableProject(namesMissingSeed ? missing.Project
+                                                                                 : std::filesystem::path(requested));
+    else
+        refusal = "\"" + requested + "\" is not in the storage of this browser. A project is only in the browser that "
+                  "made it or imported it. Open that browser, or import the project here.";
+    if (refusal.empty())
+    {
+        std::printf("WEBEDITOR: opening project %s\n", requested.c_str());
+        return std::filesystem::path(requested);
+    }
+    if (!missing.Notice.empty() && missing.Notice != refusal)
+        refusal += " " + missing.Notice;
+    return {};
 }
 
 GameEngine::EditorApplication* g_App = nullptr;
@@ -302,7 +338,7 @@ int main()
     // EACCES otherwise.
     MakePreloadedTreeWritable("/Assets");
     MakePreloadedTreeWritable("/.Cache");
-    PlantSeedProject();
+    const MissingSeed missingSeed = PlantSeedProject();
     std::printf("WEBEDITOR: storage ready\n");
 
     GameEngine::ApplicationConfig config;
@@ -320,7 +356,8 @@ int main()
 
     // No ?project= means the fallback root, which is what makes the editor show
     // the project picker (EditorApplication gates it on exactly that).
-    const std::filesystem::path requestedProject = ResolveRequestedProject();
+    std::string refusal;
+    const std::filesystem::path requestedProject = ResolveRequestedProject(missingSeed, refusal);
     config.WorkspaceDirectory =
         requestedProject.empty() ? std::filesystem::path(kWorkspaceRoot) : requestedProject;
     config.WorkspaceDirectoryIsFallback = requestedProject.empty();
@@ -358,6 +395,10 @@ int main()
 
     static GameEngine::EditorApplication app(config);
     g_App = &app;
+    if (!refusal.empty())
+        app.SetStartupNotice(GameEngine::Editor::kProjectNotOpenedTitle, refusal);
+    else if (requestedProject.empty() && !missingSeed.Notice.empty())
+        app.SetStartupNotice("Sample project not copied", missingSeed.Notice);
 
     if (!app.Initialize())
     {

@@ -45,7 +45,7 @@ constexpr uint32_t kViewportH = 2400;
 // Layout lands on whole or half pixels; anything past this is a different gap, not rounding.
 constexpr float kTolerancePx = 0.5f;
 
-// InspectorPanel pads its asset content by this much on each side (kInspectorAssetContentHorizontalInsetPx).
+// InspectorPanel pads its asset content by this much on each side (kAssetContentHorizontalInsetPx).
 constexpr float kAssetContentInsetPx = 16.0f;
 
 float Bottom(const UIElement* e)
@@ -678,7 +678,8 @@ float TextRoom(const UIElement* e)
 }
 
 // At the inspector's default width, each row's value takes the value column to its end, as the field above does,
-// and its whole text and its label's whole text fit on one line there.
+// its label's whole text fits on one line, and its whole text shows: on one line, or wrapped onto more lines
+// when the value column is narrower than the text (AddReadoutRow never cuts a value).
 void ExpectRowsReadAtDefaultWidth(const Engine::Renderer::Material& material, MaterialHost host)
 {
     auto panel = MakePanel();
@@ -700,9 +701,15 @@ void ExpectRowsReadAtDefaultWidth(const Engine::Renderer::Material& material, Ma
             << " px before the end of the value column that the field above fills";
         const float textWidth = fixture.Ui->MeasureTextWidth(*texts.Value, texts.Value->GetText());
         ASSERT_GT(textWidth, 0.0f) << "the value measured to nothing; the fixture has no font";
-        EXPECT_GE(TextRoom(texts.Value) + kTolerancePx, textWidth)
-            << "the value is cut: " << TextRoom(texts.Value) << " px of room for " << textWidth << " px of text";
         ASSERT_NE(texts.Caption, nullptr) << "the row has no label";
+        // The value wraps where it does not fit: its box holds every line that the text breaks into at its room,
+        // each at least as tall as the text's font size. A value cut on one line fails this.
+        const float room = TextRoom(texts.Value);
+        const int lines = fixture.Ui->MeasureTextLineCount(*texts.Value, texts.Value->GetText(), room);
+        const float fontSize = texts.Value->GetResolvedStyle().Visual.FontSize;
+        EXPECT_GE(texts.Value->GetLayoutHeight() + kTolerancePx, static_cast<float>(lines) * fontSize)
+            << "the value is cut: " << room << " px of room for " << textWidth << " px of text in " << lines
+            << " lines, box " << texts.Value->GetLayoutHeight() << " px";
         const float captionWidth = fixture.Ui->MeasureTextWidth(*texts.Caption, texts.Caption->GetText());
         EXPECT_GE(TextRoom(texts.Caption) + kTolerancePx, captionWidth)
             << "the label \"" << texts.Caption->GetText() << "\" is cut: " << TextRoom(texts.Caption)

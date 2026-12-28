@@ -4,6 +4,7 @@
 
 #include "FileSystem/ScopedFileLock.h"
 #include "NativeScripting/NativeBuildConfig.h"
+#include "Platform/Environment.h"
 #include "Types/PathUtils.h"
 
 #include <cerrno>
@@ -23,6 +24,7 @@
 #endif
 #include <windows.h>
 #else
+#include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
 extern char** environ;
@@ -33,25 +35,10 @@ namespace
 namespace fs = std::filesystem;
 namespace ns = GameEngine::NativeScripting;
 using GameEngine::FileSystem::ScopedFileLock;
+using GameEngine::Platform::EnvironmentPath;
 
 // The exit code of a build that did not start: the tool found no Ninja, no build tree or no lock.
 constexpr int kNotStarted = 1;
-
-std::optional<fs::path> EnvironmentPath(const char* name)
-{
-#if defined(_WIN32)
-    const std::wstring wideName(name, name + std::char_traits<char>::length(name));
-    const wchar_t* value = ::_wgetenv(wideName.c_str());
-    if (value == nullptr || *value == L'\0')
-        return std::nullopt;
-    return fs::path(value);
-#else
-    const char* value = std::getenv(name);
-    if (value == nullptr || *value == '\0')
-        return std::nullopt;
-    return fs::path(value);
-#endif
-}
 
 // The value of `name` in a CMakeCache.txt, whose lines read "NAME:TYPE=value"; nullopt when absent.
 std::optional<std::string> CacheValue(const fs::path& cacheFile, std::string_view name)
@@ -181,6 +168,10 @@ int RunNinja(const fs::path& ninja, const fs::path& lockFile, int argc, char** a
     for (int index = 1; index < argc; ++index)
         arguments.push_back(argv[index]);
     arguments.push_back(nullptr);
+    // A stop reaches this process and Ninja, and Ninja still ends its compilers and removes their unfinished files. The
+    // empty handler keeps this process, and with it the lock, until then. Ninja would inherit SIG_IGN, but no handler.
+    for (const int stop : {SIGINT, SIGTERM, SIGHUP})
+        ::signal(stop, [](int) {});
     pid_t child = 0;
     if (::posix_spawn(&child, program.c_str(), nullptr, nullptr, arguments.data(), environ) != 0)
     {

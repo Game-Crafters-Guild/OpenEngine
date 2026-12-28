@@ -36,7 +36,6 @@
 #include <array>
 #include <atomic>
 #include <cmath>
-#include <cstring>
 #include <limits>
 #include <filesystem>
 #include <future>
@@ -151,9 +150,7 @@ protected:
     ECS::EntityHandle TaggedGroundRegion(float32 height, const char* sceneId)
     {
         const auto entity = GroundRegion(height, 0);
-        Components::SceneEntityTag tag{};
-        std::strncpy(tag.value, sceneId, sizeof(tag.value));
-        World.AddComponentImmediate<Components::SceneEntityTag>(entity, tag);
+        World.AddComponentImmediate<Components::SceneEntityTag>(entity, Components::MakeSceneEntityTag(sceneId));
         return entity;
     }
 
@@ -1417,8 +1414,7 @@ TEST(TerrainGrassField, ComposeEqualsTheExhaustiveWalkOfEveryRegion)
 
     JobSystem::WorkStealingThreadPool pool(4);
     TerrainGrassField banded;
-    ComposeTerrainGrassField(banded, kDim, kDim, kSize, kSize, kOrigin, kOrigin, {}, {}, modifiers, 0, 0, -1, -1,
-                             &pool);
+    ComposeTerrainGrassField(banded, kDim, kDim, kSize, kSize, kOrigin, kOrigin, {}, {}, modifiers, &pool);
     EXPECT_EQ(banded.Pixels, field.Pixels) << "row bands across the pool changed a byte";
     EXPECT_EQ(banded.NonNeutralTexels, field.NonNeutralTexels);
 }

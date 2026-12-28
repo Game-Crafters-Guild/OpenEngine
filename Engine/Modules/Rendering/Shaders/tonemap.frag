@@ -45,6 +45,8 @@ const float kHdrPaperWhiteFloorNits = 80.0;
 
 // --- The looks ---
 
+// The host tests compile the two looks below as C++ (GlslShim.h; OceanQueryTests).
+// GE_SHARED_TONEMAP_LOOKS_BEGIN
 // AgX display transform (Troy Sobotka's AgX, github.com/sobotka/AgX).
 // sRGB linear → AgX working space, log2 encoding, polynomial sigmoid.
 // Pipeline structure, EV range, and the sigmoid fit follow Benjamin Wrensch's "Minimal AgX
@@ -107,6 +109,7 @@ vec3 TonemapNeutral(vec3 v)
     float g = 1.0 - 1.0 / (desaturation * (peak - newPeak) + 1.0);
     return mix(v, newPeak * vec3(1.0), g);
 }
+// GE_SHARED_TONEMAP_LOOKS_END
 
 // The no-look arm keeps values above 1.0 for the output-range stage. Neutral compresses them toward white.
 vec3 NoLook(vec3 v)

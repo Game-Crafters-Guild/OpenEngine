@@ -7,6 +7,7 @@
 #include "Logger/LogChannel.h"
 #include "Logger/LogSink.h"
 #include "Panels/LogModel.h"
+#include "Types/PathUtils.h"
 
 #include <deque>
 #include <memory>
@@ -15,6 +16,7 @@
 #include <vector>
 
 using GameEngine::LogModel;
+using GameEngine::PathToUtf8;
 using Logger::BacktraceFrame;
 using Logger::LogLevel;
 
@@ -106,7 +108,7 @@ TEST(LogModel, TheSourceToOpenIsTheFileAndLineTheEntryCarries)
     entry.SourceLine = 88;
     const std::optional<LogModel::SourceToOpen> source = LogModel::FindSourceToOpen(entry);
     ASSERT_TRUE(source.has_value());
-    EXPECT_EQ(source->File, "Engine/Source/Assets/Importer.cpp");
+    EXPECT_EQ(PathToUtf8(source->File), "Engine/Source/Assets/Importer.cpp");
     EXPECT_EQ(source->Line, 88);
 }
 
@@ -117,7 +119,7 @@ TEST(LogModel, TheSourceToOpenIsTheScriptAMessageNamesBeforeTheEntrySource)
     entry.SourceLine = 301;
     const std::optional<LogModel::SourceToOpen> source = LogModel::FindSourceToOpen(entry);
     ASSERT_TRUE(source.has_value());
-    EXPECT_EQ(source->File, "Assets/Scripts/Player.cs");
+    EXPECT_EQ(PathToUtf8(source->File), "Assets/Scripts/Player.cs");
     EXPECT_EQ(source->Line, 42);
 }
 
@@ -132,8 +134,45 @@ TEST(LogModel, TheSourceToOpenIsTheFirstFrameOutsideTheLoggerWhenTheEntryNamesNo
     entry.Backtrace = frames;
     const std::optional<LogModel::SourceToOpen> source = LogModel::FindSourceToOpen(entry);
     ASSERT_TRUE(source.has_value());
-    EXPECT_EQ(source->File, "ScriptManager.cpp");
+    EXPECT_EQ(PathToUtf8(source->File), "ScriptManager.cpp");
     EXPECT_EQ(source->Line, 1139);
+}
+
+// The file of a frame is UTF-8, which is not the code page of Windows.
+TEST(LogModel, TheSourceToOpenKeepsTheLettersOfAFrame)
+{
+    const std::string file = "C:/Users/J\xC3\xBCrgen/Game/Shield.cpp";
+    LogModel::Entry entry = MakeEntry(LogLevel::Error, "The shield is gone");
+    entry.Backtrace =
+        std::make_shared<std::vector<BacktraceFrame>>(1, BacktraceFrame{0, "UserScripts.dll", "Shield::Break", file, 12});
+    const std::optional<LogModel::SourceToOpen> source = LogModel::FindSourceToOpen(entry);
+    ASSERT_TRUE(source.has_value());
+    EXPECT_EQ(PathToUtf8(source->File), file);
+}
+
+// A module that is built without /utf-8 gives the name of its source in the code page.
+TEST(LogModel, AnEntryWhoseFileNameIsNotUtf8OpensItsFirstFrame)
+{
+    LogModel::Entry entry = MakeEntry(LogLevel::Error, "The shield is gone");
+    entry.SourceFile = "C:/Users/J\xFCrgen/Game/Shield.cpp";
+    entry.SourceLine = 12;
+    EXPECT_FALSE(LogModel::FindSourceToOpen(entry).has_value());
+
+    const std::string file = "C:/Users/J\xC3\xBCrgen/Game/Shield.cpp";
+    entry.Backtrace =
+        std::make_shared<std::vector<BacktraceFrame>>(1, BacktraceFrame{0, "UserScripts.dll", "Shield::Break", file, 12});
+    const std::optional<LogModel::SourceToOpen> source = LogModel::FindSourceToOpen(entry);
+    ASSERT_TRUE(source.has_value());
+    EXPECT_EQ(PathToUtf8(source->File), file);
+    EXPECT_EQ(source->Line, 12);
+}
+
+TEST(LogModel, AFrameWhoseFileNameIsNotUtf8IsNoSourceToOpen)
+{
+    LogModel::Entry entry = MakeEntry(LogLevel::Error, "The shield is gone");
+    entry.Backtrace = std::make_shared<std::vector<BacktraceFrame>>(
+        1, BacktraceFrame{0, "UserScripts.dll", "Shield::Break", "C:/Users/J\xFCrgen/Game/Shield.cpp", 12});
+    EXPECT_FALSE(LogModel::FindSourceToOpen(entry).has_value());
 }
 
 TEST(LogModel, AnEntryThatNamesNoLineHasNoSourceToOpen)

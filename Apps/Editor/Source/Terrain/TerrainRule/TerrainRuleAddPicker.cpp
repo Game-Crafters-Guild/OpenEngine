@@ -3,9 +3,9 @@
 #include "Components/Terrain/TerrainModifierEffects.h"
 #include "ECS/World.h"
 #include "InspectorRegistry.h"
+#include "Inspectors/EditWindows/EditQuestion.h"
 #include "Inspectors/InspectorComponent/InspectorComponentSection.h"
 #include "Inspectors/InspectorUIHelpers.h"
-#include "Panels/ConfirmActionModal.h"
 #include "Terrain/TerrainRule/TerrainRuleEdit.h"
 #include "TerrainECS/TerrainSurface/TerrainSurfaceRulePresets.h"
 #include "Types/StringUtils.h"
@@ -59,13 +59,6 @@ void ReplaceWithRuleSet(const RuleEditTarget& target, size_t presetIndex,
     RequestRebuild(target);
 }
 
-// Takes the answered question off `host` on the next UI drain, after its button handler returns.
-void RemoveQuestionLater(UIElement& host, ConfirmActionModal* question)
-{
-    UIElement* hostPtr = &host;
-    host.PostSafeAction([hostPtr, question] { hostPtr->RemoveChild(question); });
-}
-
 // What the rule set replaces, and that Undo puts it back. `onlyRuleName` names a block's one rule.
 std::string ReplaceQuestionText(uint32 ruleCount, const std::string& onlyRuleName,
                                 const TerrainECS::TerrainSurfaceRulePreset& preset,
@@ -80,7 +73,7 @@ std::string ReplaceQuestionText(uint32 ruleCount, const std::string& onlyRuleNam
     return yourRule + replacedBy + "Undo puts it back.";
 }
 
-// The question before a rule set replaces rules the author has. Either answer removes it from `host`.
+// The question before a rule set replaces rules the author has.
 void AskBeforeReplacing(const RuleEditTarget& target, size_t presetIndex, uint32 ruleCount,
                         const TerrainRuleAddBlock& block, UIElement& host)
 {
@@ -88,18 +81,14 @@ void AskBeforeReplacing(const RuleEditTarget& target, size_t presetIndex, uint32
     if (presetIndex >= presets.size())
         return;
     const TerrainECS::TerrainSurfaceRulePreset& preset = presets[presetIndex];
-    ConfirmActionModal* question = InspectorUI::AddControl(&host, std::make_unique<ConfirmActionModal>());
-    UIElement* hostPtr = &host;
-    const TerrainECS::TerrainHeightRangeMeters range = block.HeightRangeMeters;
-    question->SetOnConfirm([target, presetIndex, range, hostPtr, question] {
-        ReplaceWithRuleSet(target, presetIndex, range);
-        RemoveQuestionLater(*hostPtr, question);
-    });
-    question->SetOnCancel([hostPtr, question] { RemoveQuestionLater(*hostPtr, question); });
-
     const std::string onlyRuleName = block.RuleCount == 1 ? block.OnlyRuleName : std::string();
-    question->Show("Replace rules with " + std::string(preset.Name) + "?",
-                   ReplaceQuestionText(ruleCount, onlyRuleName, preset, range), "Replace Rules");
+    Editor::EditWindowScope* scope = target.EditWindows && *target.EditWindows ? (*target.EditWindows)() : nullptr;
+    Editor::AskBeforeEdit(host, scope,
+                          {"Replace rules with " + std::string(preset.Name) + "?",
+                           ReplaceQuestionText(ruleCount, onlyRuleName, preset, block.HeightRangeMeters),
+                           "Replace Rules"},
+                          [target, presetIndex, range = block.HeightRangeMeters]
+                          { ReplaceWithRuleSet(target, presetIndex, range); });
 }
 
 SearchDialogFilterOption GroupFilter(std::string_view group)
@@ -181,6 +170,7 @@ void AddTerrainRuleAddButton(const InspectorContext& ctx, const TerrainRuleAddBl
     if (!button)
         return;
     button->SetPopupWidth(kAddRulePickerPopupWidthPx);
+    button->SetEditWindows(ctx.EditWindows);
     button->SetFilterOptions(AddRuleFilterOptions());
 }
 

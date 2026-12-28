@@ -7,19 +7,21 @@
 #include "ECS/ECS.h"
 #include "Mathematics/Vector2.h"
 #include "SplineRecipes/ConformGroundWatch.h"
+#include "SplineRecipes/Paving/PavedRoads.h"
 #include "SplineRecipes/Paving/PavingApproach.h"
 #include "SplineRecipes/Paving/PavingRoadTrim.h"
 #include "SplineRecipes/Paving/PavingSources.h"
 #include "SplineRecipes/Paving/PavingStatus.h"
 #include "SplineRecipes/RecipeBuildStates.h"
 #include "SplineRecipes/SplineChunkCommit.h"
-#include "SplineRecipes/SplinePieceMaterial.h"
+#include "SplineRecipes/Recipe/RecipeMaterials.h"
 #include "SplineRecipes/SplineRebuildGate.h"
 #include "SplineRecipes/SplineSurfaceConform.h"
 #include "Types/FlatMap.h"
 #include "Types/Types.h"
 
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -45,6 +47,8 @@ namespace GameEngine::SplineRecipes
 struct BuiltPaving;
 struct PavingJobPayload;
 struct PavingOwnerMeshes;
+class PavingInputSignals;
+class RecipeSignals;
 
 // Builds every SplinePaving of a world: one lid and one border chunk per region, on the ground under
 // the owner's target, as runtime-only chunk entities under the owner. Each group of pavings that can meet
@@ -58,26 +62,26 @@ public:
     SplinePavingController(const SplinePavingController&) = delete;
     SplinePavingController& operator=(const SplinePavingController&) = delete;
 
-    void Update(ECS::World& world, Engine::Renderer::RenderServices& renderServices, float32 deltaSeconds,
-                RecipeBuildStates& states);
-    void Shutdown(ECS::World& world, Engine::Renderer::RenderServices* renderServices);
+    void Update(ECS::World& world, Engine::Renderer::RenderServices* renderServices,
+                Rendering::MeshGPURegistry& meshRegistry, float32 deltaSeconds,
+                RecipeBuildStates& states, RecipeSignals& signals);
 
-    // Per road, the arc length its regions took over at the last rebuild and the Open edges there:
-    // what the road's own strip skips and caps at.
-    const PavingRoadTrims& RoadTrims() const { return m_RoadTrims; }
+    // The units of the last update that an audit can take: every paving is one, because they build as one.
+    size_t RecipeCount() const { return m_Gate.LastSeen().Recipes.empty() ? 0u : 1u; }
+    // The next update observes the pavings.
+    void WakeAll();
+    void Shutdown(ECS::World& world, Rendering::MeshGPURegistry* meshRegistry);
+
+    // What the strips of the roads follow, until the next Update.
+    PavedRoads Roads() const;
+    // Whether the strips have their pieces for PavedRoads::Offered (SplineExtrudeController::OfferedStripsReady). The
+    // regions that wait for them land in the next Update.
+    void SetOfferedStripsReady(bool ready) { m_Offer.StripsReady = ready; }
 
     // The approaches of every region an Area's paving owns, at the last rebuild.
     std::span<const PavingApproach> Approaches() const { return m_Approaches; }
     // Rises each time Approaches() is set.
     uint64 ApproachesVersion() const { return m_ApproachesVersion; }
-
-    // Roads whose strips wait while a region waits for picking data: every road the last trims or
-    // the held rebuild's trims cut. Sorted by handle; empty when no region holds for picking data.
-    std::span<const ECS::EntityHandle> HeldRoads() const { return m_HeldRoads; }
-
-    // Roads whose strips wait in Pending while an async paving rebuild is in flight, so no strip
-    // rebuilds on stale trims before the paving commits. Sorted by handle.
-    std::span<const ECS::EntityHandle> PendingRoads() const { return m_PendingRoads; }
 
     // What `entity`'s paving did at the last rebuild, or null before its first.
     const PavingStatus* StatusOf(ECS::EntityHandle entity) const;
@@ -118,6 +122,9 @@ private:
         Components::MaterialRef BorderMaterial;
         bool CastShadows = true;
         bool ReceiveShadows = true;
+        // The sum of RecipeMaterials::Revision over the owner's materials, its courses' included. A move rebinds the
+        // chunks: a missing material gives way to the built-in one, and the band copies the document that landed.
+        uint64 MaterialRevisions = 0;
 
         bool operator==(const OwnerLook&) const = default;
     };
@@ -141,48 +148,79 @@ private:
         bool Built = false;
     };
 
+    // The trims of finished regions that wait for the strips of their roads (PavedRoads::Offered).
+    struct StripOffer
+    {
+        std::optional<PavingRoadTrims> Trims;
+        uint64 Version = 0;
+        bool StripsReady = false;
+    };
+
     struct AsyncBuildState;
 
-    bool RebuildSynchronous(ECS::World& world, Engine::Renderer::RenderServices& renderServices,
+    // Observes the pavings and builds them when they are due. Returns true when they are at rest: only a signal can
+    // change what the next observation finds.
+    bool UpdatePavings(ECS::World& world, Engine::Renderer::RenderServices* renderServices,
+                       Rendering::MeshGPURegistry& meshRegistry, float32 deltaSeconds,
+                       RecipeBuildStates& states, RecipeSignals& signals);
+    void SetRoadTrims(PavingRoadTrims trims);
+    bool OutputsAlive(const ECS::World& world) const;
+    // Whether the recipes, splines and materials of the last observation read the same now. The audit's reading.
+    bool LastObservationStands(ECS::World& world) const;
+
+    bool RebuildSynchronous(ECS::World& world, Engine::Renderer::RenderServices* renderServices,
+                            Rendering::MeshGPURegistry& meshRegistry,
                             const PavingWorld& observed, const ObservedState& current, PavingWorld paved,
-                            RecipeBuildStates& states);
-    void AdvanceAsyncBuild(ECS::World& world, Engine::Renderer::RenderServices& renderServices,
+                            RecipeBuildStates& states, RecipeSignals& signals);
+    void AdvanceAsyncBuild(ECS::World& world, Engine::Renderer::RenderServices* renderServices,
+                           Rendering::MeshGPURegistry& meshRegistry,
                            const PavingWorld& observed, const ObservedState& current,
-                           const TerrainECS::TerrainModifierSystem* modifierSystem,
-                           const Mathematics::AABB& groundReach, RecipeBuildStates& states);
-    void DispatchOrFinishMeshing(ECS::World& world, Engine::Renderer::RenderServices& renderServices,
+                           RecipeBuildStates& states, RecipeSignals& signals);
+    void DispatchOrFinishMeshing(ECS::World& world, Engine::Renderer::RenderServices* renderServices,
+                                 Rendering::MeshGPURegistry& meshRegistry,
                                  const PavingWorld& observed, const ObservedState& current, ObservedState builtFor,
                                  const std::shared_ptr<PavingJobPayload>& payload, RecipeBuildStates& states);
-    bool CommitBuiltPaving(ECS::World& world, Engine::Renderer::RenderServices& renderServices,
+    bool CommitBuiltPaving(ECS::World& world, Engine::Renderer::RenderServices* renderServices,
+                           Rendering::MeshGPURegistry& meshRegistry,
                            const PavingWorld& observed, const ObservedState& current, const ObservedState& builtFor,
                            BuiltPaving& built, RecipeBuildStates& states);
+    // Whether the finished regions keep their old pieces for one more update: they offer the trims `next` to the strips
+    // of the roads that they cut or did cut, and land with those strips.
+    bool HoldForStrips(ECS::World& world, const PavingRoadTrims& next);
+    void WithdrawOffer();
     void CancelPendingBuild();
     void JoinRetiredBuilds();
     void PruneRetiredTasks();
-    bool CommitOwner(ECS::World& world, Engine::Renderer::RenderServices& renderServices,
+    bool CommitOwner(ECS::World& world, Engine::Renderer::RenderServices* renderServices,
+                     Rendering::MeshGPURegistry& meshRegistry,
                      const PavingCandidate& owner, OwnerState& state, PavingOwnerMeshes& meshes);
-    void Rebind(ECS::World& world, Engine::Renderer::RenderServices& renderServices, const PavingWorld& paved);
-    Components::MeshRenderer RendererFor(Engine::Renderer::RenderServices& renderServices,
+    void Rebind(ECS::World& world, Engine::Renderer::RenderServices* renderServices, const PavingWorld& paved);
+    // The look of `recipe` with the loads of its own materials counted; the caller adds those of the courses.
+    OwnerLook LookOf(Engine::Renderer::RenderServices* renderServices, const Components::SplinePaving& recipe);
+    Components::MeshRenderer RendererFor(Engine::Renderer::RenderServices* renderServices,
                                          const Components::MaterialRef& material, const OwnerLook& look);
     // The renderer of a seam band: `material` with the UV1 crossfade on, registered under a GUID derived
     // from the material it binds.
-    Components::MeshRenderer BandRendererFor(Engine::Renderer::RenderServices& renderServices,
+    Components::MeshRenderer BandRendererFor(Engine::Renderer::RenderServices* renderServices,
                                              const Components::MaterialRef& material, const OwnerLook& look);
     static bool RetireOwner(ECS::World& world, OwnerState& owner, Rendering::MeshGPURegistry* registry);
     bool RetireAll(ECS::World& world, Rendering::MeshGPURegistry* registry);
 
     SplineRebuildGate<ObservedState> m_Gate;
     ConformHold m_Hold;
+    ConformHold m_MeshWait; // of a finished plan whose rays land on the scene's meshes
     // The ground under all pavings' runs and the reach they read.
     ConformGroundWatch m_Ground;
     uint32 m_LoggedConformMisses = 0;
     // Key: the owning paving.
     FlatMap<ECS::EntityHandle, OwnerState> m_Owners;
     PavingRoadTrims m_RoadTrims;
+    uint64 m_RoadTrimsVersion = 0;
     std::vector<PavingApproach> m_Approaches;
     uint64 m_ApproachesVersion = 0;
-    std::vector<ECS::EntityHandle> m_HeldRoads;
-    std::vector<ECS::EntityHandle> m_PendingRoads;
+    std::vector<ECS::EntityHandle> m_HeldRoads;    // PavedRoads::Held
+    std::vector<ECS::EntityHandle> m_PendingRoads; // PavedRoads::Pending
+    StripOffer m_Offer;
     // Key: the paving.
     FlatMap<ECS::EntityHandle, PavingStatus> m_Statuses;
     // Key: the paving; the notices last reported for it.
@@ -191,8 +229,12 @@ private:
     FlatMap<ECS::EntityHandle, std::pair<BuildState, std::string_view>> m_LastStates;
     uint64 m_LastWorldResetGeneration = 0;
     bool m_DefaultMaterialRegistered = false;
-    OverrideMaterialCache m_OverrideMaterials;
+    RecipeMaterials m_Materials;
     std::unique_ptr<AsyncBuildState> m_Async;
+    std::unique_ptr<PavingInputSignals> m_Inputs;
+    uint64 m_GroundPosition = 0;
+    // The last observation left nothing to wait for.
+    bool m_AtRest = false;
 };
 
 } // namespace GameEngine::SplineRecipes

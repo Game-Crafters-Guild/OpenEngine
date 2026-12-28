@@ -182,7 +182,7 @@ bool BakeSurfaceNormalPage(const TiledTerrainConfig& config, float32 heightScale
         config.TileWorldSize / (static_cast<float32>(tileH - 1u) * normalHeightScale) * levelScale;
 
     // A stride sample outside the terrain takes the nearest sample inside it, as the store's
-    // clamped edges do. At the terrain's edge the difference clamps, as a tile with no neighbor does.
+    // clamped edges do. At the terrain's edge the difference is one-sided, as a tile with no neighbor takes it.
     const uint32 stride = PageStreaming::PageStrideTexels(kFormat);
     outTexels.assign(static_cast<std::size_t>(stride) * stride * PageStreaming::PageTexelBytes(kFormat), 0u);
     for (uint32 j = 0; j < stride; ++j)

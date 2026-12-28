@@ -188,6 +188,7 @@ float CBT_PageCacheBilinear(float texelX, float texelZ)
     return top + (bottom - top) * fz;
 }
 
+#include "PageTableEntryExtracted.h"
 #include "PageResolveExtracted.h"
 #include "PlanetPageExtracted.h"
 #undef precise

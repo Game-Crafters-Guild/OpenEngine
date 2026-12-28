@@ -1,10 +1,17 @@
 // Tests for SkeletonStore per-entity runtime allocation and lifecycle.
 // Validates that each entity gets independent skinning state
 // (CompactSkinMatrices, atlas offsets) and that ReleaseRuntime reclaims slots.
+// Also: a model that is read again keeps its skeleton.
 
 #include <gtest/gtest.h>
 
+#include "Assets/ModelAsset.h"
 #include "ECSModules/Rendering/SkeletonStore.h"
+#include "GltfTestFiles.h"
+
+#include <filesystem>
+#include <memory>
+#include <set>
 
 using namespace GameEngine::Engine::Renderer;
 
@@ -77,7 +84,7 @@ TEST_F(SkeletonStoreRuntimeTest, MultipleRuntimes_AreIndependent)
     // Write different data.
     runtimeA->AtlasPaletteOffsetBones = 100;
     runtimeB->AtlasPaletteOffsetBones = 200;
-    runtimeA->CompactSkinMatrices[0] = 99.0f;
+    runtimeA->CompactSkinMatrices.Write()[0] = 99.0f;
 
     // Verify isolation.
     EXPECT_EQ(store.GetRuntime(rtA)->AtlasPaletteOffsetBones, 100u);
@@ -145,7 +152,7 @@ TEST_F(SkeletonStoreRuntimeTest, ReleaseRuntime_DefersPaletteFreeAndSlotReuse)
     auto* stateA = store.GetRuntime(runtimeA);
     ASSERT_NE(stateA, nullptr);
     ASSERT_EQ(stateA->CompactSkinMatrices.size(), 4u * 16u);
-    stateA->CompactSkinMatrices[0] = 42.0f;
+    stateA->CompactSkinMatrices.Write()[0] = 42.0f;
 
     EXPECT_TRUE(store.ReleaseRuntime(runtimeA));
     EXPECT_EQ(store.GetRuntime(runtimeA), nullptr);
@@ -543,4 +550,353 @@ TEST(SkeletonRuntimePaletteHistory, ReleaseRuntime_ClearsPaletteHistory)
 
     store.ReleaseRuntime(reusedId);
     store.ReclaimRetiredRuntimes();
+}
+
+namespace
+{
+void ExpectIdentityPalette(const SkeletonRuntimeState& runtime, uint32_t expectedJoints)
+{
+    constexpr size_t kFloatsPerMatrix = 16u;
+    ASSERT_EQ(runtime.CompactSkinMatrices.size(), static_cast<size_t>(expectedJoints) * kFloatsPerMatrix);
+    for (uint32_t joint = 0u; joint < expectedJoints; ++joint)
+    {
+        const size_t base = static_cast<size_t>(joint) * kFloatsPerMatrix;
+        for (size_t elementIndex = 0u; elementIndex < kFloatsPerMatrix; ++elementIndex)
+        {
+            const float expected = (elementIndex % 5u == 0u) ? 1.0f : 0.0f;
+            EXPECT_FLOAT_EQ(runtime.CompactSkinMatrices[base + elementIndex], expected)
+                << "joint " << joint << " element " << elementIndex;
+        }
+    }
+}
+} // namespace
+
+TEST_F(SkeletonStoreRuntimeTest, SkeletonWritten_ResizesLiveRuntimesClearsHistoryAndZeroesEmptySkeleton)
+{
+    auto& store = SkeletonStore::Instance();
+    store.ReclaimRetiredRuntimes();
+
+    const uint32_t runtimeId = store.CreateRuntime(m_SkelId);
+    ASSERT_NE(runtimeId, 0u);
+    auto* state = store.GetRuntime(runtimeId);
+    ASSERT_NE(state, nullptr);
+    state->Source.WorldId = 42u;
+    state->CompactSkinMatrices.Write()[0] = 5.0f;
+    state->SetAtlasPaletteOffset(48u);
+    store.RollPaletteOffsets();
+    state->SetAtlasPaletteOffset(64u);
+
+    const size_t liveBonesBefore = store.GetLivePaletteBoneCount();
+    const uint64_t stampBefore = store.GetSkeletonWriteStamp(m_SkelId);
+
+    store.EnsureSizes(m_SkelId, 9u);
+    store.Get(m_SkelId)->SkinJointCount = 9u;
+    store.SkeletonWritten(m_SkelId);
+
+    ExpectIdentityPalette(*state, 9u);
+    EXPECT_EQ(state->Source.WorldId, 42u);
+    EXPECT_EQ(state->AtlasPaletteOffsetBones, 0u);
+    EXPECT_EQ(state->PrevAtlasPaletteOffsetBones, 0u);
+    EXPECT_FALSE(state->PrevAtlasPaletteValid);
+    EXPECT_FALSE(state->AtlasPaletteWrittenThisFrame);
+    EXPECT_EQ(store.GetLivePaletteBoneCount(), liveBonesBefore + 5u);
+    EXPECT_GT(store.GetSkeletonWriteStamp(m_SkelId), stampBefore);
+
+    const uint64_t stampAfterGrow = store.GetSkeletonWriteStamp(m_SkelId);
+    store.EnsureSizes(m_SkelId, 0u);
+    store.Get(m_SkelId)->SkinJointCount = 0u;
+    store.SkeletonWritten(m_SkelId);
+
+    EXPECT_TRUE(state->CompactSkinMatrices.empty());
+    EXPECT_EQ(state->AtlasPaletteOffsetBones, 0u);
+    EXPECT_FALSE(state->PrevAtlasPaletteValid);
+    EXPECT_FALSE(state->AtlasPaletteWrittenThisFrame);
+    EXPECT_EQ(store.GetLivePaletteBoneCount(), liveBonesBefore - 4u);
+    EXPECT_GT(store.GetSkeletonWriteStamp(m_SkelId), stampAfterGrow);
+
+    store.ReleaseRuntime(runtimeId);
+    store.ReclaimRetiredRuntimes();
+}
+
+TEST_F(SkeletonStoreRuntimeTest, ReplaceSkeleton_ResizesLiveRuntimesClearsHistoryAndAdvancesWriteStamp)
+{
+    auto& store = SkeletonStore::Instance();
+    store.ReclaimRetiredRuntimes();
+
+    const uint32_t otherSkeletonId = store.CreateSkeleton(5u);
+    store.Get(otherSkeletonId)->SkinJointCount = 5u;
+
+    const uint32_t runtimeA = store.CreateRuntime(m_SkelId);
+    const uint32_t runtimeB = store.CreateRuntime(m_SkelId);
+    const uint32_t otherRuntime = store.CreateRuntime(otherSkeletonId);
+    ASSERT_NE(runtimeA, 0u);
+    ASSERT_NE(runtimeB, 0u);
+    ASSERT_NE(otherRuntime, 0u);
+
+    auto* stateA = store.GetRuntime(runtimeA);
+    auto* stateB = store.GetRuntime(runtimeB);
+    auto* otherState = store.GetRuntime(otherRuntime);
+    ASSERT_NE(stateA, nullptr);
+    ASSERT_NE(stateB, nullptr);
+    ASSERT_NE(otherState, nullptr);
+
+    stateA->Source.WorldId = 77u;
+    stateA->CompactSkinMatrices.Write()[0] = 9.0f;
+    stateB->CompactSkinMatrices.Write()[0] = 8.0f;
+    otherState->CompactSkinMatrices.Write()[0] = 7.0f;
+
+    stateA->SetAtlasPaletteOffset(64u);
+    stateB->SetAtlasPaletteOffset(80u);
+    otherState->SetAtlasPaletteOffset(96u);
+    store.RollPaletteOffsets();
+    stateA->SetAtlasPaletteOffset(112u);
+    stateB->SetAtlasPaletteOffset(128u);
+    otherState->SetAtlasPaletteOffset(144u);
+    ASSERT_TRUE(stateA->PrevAtlasPaletteValid);
+    ASSERT_TRUE(stateA->AtlasPaletteWrittenThisFrame);
+
+    const size_t liveBonesBefore = store.GetLivePaletteBoneCount();
+    const uint64_t stampBefore = store.GetSkeletonWriteStamp(m_SkelId);
+    const uint64_t otherStampBefore = store.GetSkeletonWriteStamp(otherSkeletonId);
+
+    const uint32_t twelveJointSource = store.CreateSkeleton(12u);
+    store.Get(twelveJointSource)->SkinJointCount = 12u;
+    EXPECT_FALSE(store.ReplaceSkeleton(0u, twelveJointSource));
+    EXPECT_FALSE(store.ReplaceSkeleton(m_SkelId, 0u));
+    EXPECT_FALSE(store.ReplaceSkeleton(m_SkelId, m_SkelId));
+    EXPECT_FALSE(store.ReplaceSkeleton(999999u, twelveJointSource));
+    ASSERT_TRUE(store.ReplaceSkeleton(m_SkelId, twelveJointSource));
+
+    ExpectIdentityPalette(*stateA, 12u);
+    ExpectIdentityPalette(*stateB, 12u);
+    EXPECT_EQ(stateA->Source.WorldId, 77u);
+    EXPECT_EQ(stateA->AtlasPaletteOffsetBones, 0u);
+    EXPECT_EQ(stateA->PrevAtlasPaletteOffsetBones, 0u);
+    EXPECT_FALSE(stateA->PrevAtlasPaletteValid);
+    EXPECT_FALSE(stateA->AtlasPaletteWrittenThisFrame);
+    EXPECT_FALSE(stateB->PrevAtlasPaletteValid);
+    EXPECT_FALSE(stateB->AtlasPaletteWrittenThisFrame);
+    EXPECT_EQ(store.GetLivePaletteBoneCount(), liveBonesBefore + 16u);
+    EXPECT_EQ(store.GetSkeletonWriteStamp(m_SkelId), stampBefore + 1u);
+
+    // Unrelated skeleton and its runtime remain untouched.
+    EXPECT_EQ(otherState->CompactSkinMatrices.size(), 5u * 16u);
+    EXPECT_FLOAT_EQ(otherState->CompactSkinMatrices[0], 7.0f);
+    EXPECT_TRUE(otherState->PrevAtlasPaletteValid);
+    EXPECT_TRUE(otherState->AtlasPaletteWrittenThisFrame);
+    EXPECT_EQ(store.GetSkeletonWriteStamp(otherSkeletonId), otherStampBefore);
+
+    const uint32_t threeJointSource = store.CreateSkeleton(3u);
+    store.Get(threeJointSource)->SkinJointCount = 3u;
+    ASSERT_TRUE(store.ReplaceSkeleton(m_SkelId, threeJointSource));
+
+    ExpectIdentityPalette(*stateA, 3u);
+    ExpectIdentityPalette(*stateB, 3u);
+    EXPECT_EQ(store.GetLivePaletteBoneCount(), liveBonesBefore - 2u);
+    EXPECT_EQ(store.GetSkeletonWriteStamp(m_SkelId), stampBefore + 2u);
+
+    store.ReleaseRuntime(runtimeA);
+    store.ReleaseRuntime(runtimeB);
+    store.ReleaseRuntime(otherRuntime);
+    store.ReclaimRetiredRuntimes();
+}
+
+#if GTEST_HAS_DEATH_TEST && !defined(NDEBUG)
+TEST(SkeletonStoreDeathTest, RewritingLiveSkeletonDuringSystemTickAsserts)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(
+        {
+            auto& store = SkeletonStore::Instance();
+            const uint32_t destinationId = store.CreateSkeleton(4u);
+            const uint32_t sourceId = store.CreateSkeleton(8u);
+            const SkeletonStore::SystemTickScope systemTick(store);
+            (void)store.ReplaceSkeleton(destinationId, sourceId);
+        },
+        "must not change while a system tick is in progress");
+
+    EXPECT_DEATH(
+        {
+            auto& store = SkeletonStore::Instance();
+            const uint32_t skeletonId = store.CreateSkeleton(4u);
+            const SkeletonStore::SystemTickScope systemTick(store);
+            store.SkeletonWritten(skeletonId);
+        },
+        "must not change while a system tick is in progress");
+
+    EXPECT_DEATH(
+        {
+            auto& store = SkeletonStore::Instance();
+            const uint32_t skeletonId = store.CreateSkeleton(4u);
+            const SkeletonStore::SystemTickScope systemTick(store);
+            store.EnsureSizes(skeletonId, 8u);
+        },
+        "must not change while a system tick is in progress");
+}
+#endif
+
+// --- The skeleton of a model that is read again ---
+
+namespace
+{
+const std::filesystem::path kSkinnedModelPath("synthetic://read_again_skin.gltf");
+
+// Reads a new object of the model and gives its skeleton id; the object ends at the return.
+uint32_t ReadModelOnce(const GameEngine::GUID& model, uint32_t jointCount)
+{
+    GameEngine::ModelAsset asset(model, kSkinnedModelPath);
+    EXPECT_TRUE(asset.LoadFromData(GameEngine::TestFiles::FlatSkinnedGltfBytes(jointCount)));
+    return asset.GetSkeletonId();
+}
+} // namespace
+
+TEST(ModelSkeletonTest, TenReadsOfOneModelMakeOneSkeleton)
+{
+    auto& store = SkeletonStore::Instance();
+    const GameEngine::GUID model = GameEngine::GUID::Generate();
+    const uint32_t skeletonId = ReadModelOnce(model, 4u);
+    ASSERT_NE(skeletonId, 0u);
+    const uint32_t countAfterFirstRead = store.GetCount();
+    const uint32_t runtimeId = store.CreateRuntime(skeletonId);
+    const uint64_t stamp = store.GetSkeletonWriteStamp(skeletonId);
+
+    for (int read = 0; read < 9; ++read)
+        EXPECT_EQ(ReadModelOnce(model, 4u), skeletonId) << "read " << read + 2;
+
+    // The parse of each read uses one id that went back; the kept skeleton is never written again.
+    EXPECT_LE(store.GetCount(), countAfterFirstRead + 1u);
+    EXPECT_EQ(store.GetSkeletonWriteStamp(skeletonId), stamp);
+    EXPECT_EQ(store.GetRuntimeSkeletonId(runtimeId), skeletonId);
+    ASSERT_NE(store.GetRuntime(runtimeId), nullptr);
+    EXPECT_EQ(store.GetRuntime(runtimeId)->CompactSkinMatrices.size(), 4u * 16u);
+    store.ReleaseRuntime(runtimeId);
+}
+
+TEST(ModelSkeletonTest, TenReloadsThroughAStagedCopyAddAtMostOneSkeleton)
+{
+    auto& store = SkeletonStore::Instance();
+    const GameEngine::GUID model = GameEngine::GUID::Generate();
+    GameEngine::ModelAsset live(model, kSkinnedModelPath);
+    ASSERT_TRUE(live.LoadFromData(GameEngine::TestFiles::FlatSkinnedGltfBytes(4u)));
+    const uint32_t liveSkeletonId = live.GetSkeletonId();
+    const uint32_t countBeforeReloads = store.GetCount();
+
+    for (uint32_t reload = 0; reload < 10u; ++reload)
+    {
+        const uint32_t jointCount = 4u + reload % 2u;
+        GameEngine::ModelAsset staged(model, kSkinnedModelPath);
+        ASSERT_TRUE(staged.LoadFromData(GameEngine::TestFiles::FlatSkinnedGltfBytes(jointCount)));
+        ASSERT_TRUE(live.AdoptReload(staged));
+        EXPECT_EQ(staged.GetSkeletonId(), 0u);
+        EXPECT_EQ(live.GetSkeletonId(), liveSkeletonId);
+        EXPECT_EQ(store.Get(liveSkeletonId)->SkinJointCount, jointCount);
+    }
+    EXPECT_LE(store.GetCount(), countBeforeReloads + 1u);
+}
+
+TEST(ModelSkeletonTest, AStagedCopyBesideALiveModelLeavesItsSkeletonAlone)
+{
+    auto& store = SkeletonStore::Instance();
+    const GameEngine::GUID model = GameEngine::GUID::Generate();
+    const uint32_t keptSkeletonId = ReadModelOnce(model, 4u);
+    GameEngine::ModelAsset live(model, kSkinnedModelPath);
+    ASSERT_TRUE(live.LoadFromData(GameEngine::TestFiles::FlatSkinnedGltfBytes(4u)));
+    const uint32_t liveSkeletonId = live.GetSkeletonId();
+    ASSERT_EQ(liveSkeletonId, keptSkeletonId);
+    const uint64_t stamp = store.GetSkeletonWriteStamp(liveSkeletonId);
+
+    for (const uint32_t jointCount : {4u, 6u})
+    {
+        GameEngine::ModelAsset staged(model, kSkinnedModelPath);
+        ASSERT_TRUE(staged.LoadFromData(GameEngine::TestFiles::FlatSkinnedGltfBytes(jointCount)));
+        EXPECT_NE(staged.GetSkeletonId(), liveSkeletonId) << jointCount << " joints";
+        EXPECT_EQ(store.Get(liveSkeletonId)->SkinJointCount, 4u);
+        EXPECT_EQ(store.GetSkeletonWriteStamp(liveSkeletonId), stamp);
+    }
+}
+
+TEST(ModelSkeletonTest, AModelWhoseBonesChangeGetsOneSkeletonForEachSetOfBones)
+{
+    auto& store = SkeletonStore::Instance();
+    const GameEngine::GUID model = GameEngine::GUID::Generate();
+    const uint32_t firstSkeletonId = ReadModelOnce(model, 4u);
+    const uint64_t stamp = store.GetSkeletonWriteStamp(firstSkeletonId);
+
+    const uint32_t changedSkeletonId = ReadModelOnce(model, 6u);
+    EXPECT_NE(changedSkeletonId, firstSkeletonId);
+    EXPECT_EQ(store.Get(changedSkeletonId)->SkinJointCount, 6u);
+    EXPECT_EQ(store.Get(firstSkeletonId)->SkinJointCount, 4u);
+    EXPECT_EQ(store.GetSkeletonWriteStamp(firstSkeletonId), stamp);
+    EXPECT_EQ(ReadModelOnce(model, 6u), changedSkeletonId);
+    EXPECT_EQ(ReadModelOnce(model, 4u), firstSkeletonId);
+}
+
+TEST(ModelSkeletonTest, ReadsWhileTheObjectBeforeIsHeldUseTwoSkeletons)
+{
+    const GameEngine::GUID model = GameEngine::GUID::Generate();
+    auto held = std::make_unique<GameEngine::ModelAsset>(model, kSkinnedModelPath);
+    ASSERT_TRUE(held->LoadFromData(GameEngine::TestFiles::FlatSkinnedGltfBytes(4u)));
+    std::set<uint32_t> skeletonIds{held->GetSkeletonId()};
+
+    for (int read = 0; read < 6; ++read)
+    {
+        auto next = std::make_unique<GameEngine::ModelAsset>(model, kSkinnedModelPath);
+        ASSERT_TRUE(next->LoadFromData(GameEngine::TestFiles::FlatSkinnedGltfBytes(4u)));
+        skeletonIds.insert(next->GetSkeletonId());
+        held = std::move(next); // The object before ends only after the next one is read.
+    }
+    EXPECT_EQ(skeletonIds.size(), 2u);
+}
+
+TEST(ModelSkeletonTest, AnAdoptionGivesBackTheStagedIdUnderTheStagedModel)
+{
+    auto& store = SkeletonStore::Instance();
+    const GameEngine::GUID liveModel = GameEngine::GUID::Generate();
+    const GameEngine::GUID stagedModel = GameEngine::GUID::Generate();
+    const uint32_t keptSkeletonId = ReadModelOnce(stagedModel, 4u);
+    GameEngine::ModelAsset live(liveModel, kSkinnedModelPath);
+    ASSERT_TRUE(live.LoadFromData(GameEngine::TestFiles::FlatSkinnedGltfBytes(4u)));
+
+    GameEngine::ModelAsset staged(stagedModel, kSkinnedModelPath);
+    ASSERT_TRUE(staged.LoadFromData(GameEngine::TestFiles::FlatSkinnedGltfBytes(4u)));
+    ASSERT_EQ(staged.GetSkeletonId(), keptSkeletonId);
+    ASSERT_TRUE(live.AdoptReload(staged));
+    for (int create = 0; create < 8; ++create)
+        EXPECT_NE(store.CreateSkeleton(1u), keptSkeletonId);
+}
+
+TEST(ModelSkeletonTest, TwoModelsWithTheSameBonesNeverShareASkeleton)
+{
+    const GameEngine::GUID first = GameEngine::GUID::Generate();
+    const GameEngine::GUID second = GameEngine::GUID::Generate();
+    const uint32_t firstSkeletonId = ReadModelOnce(first, 4u);
+    EXPECT_NE(ReadModelOnce(second, 4u), firstSkeletonId);
+    EXPECT_EQ(ReadModelOnce(first, 4u), firstSkeletonId);
+}
+
+TEST(ModelSkeletonTest, AReloadNeverGivesBackTheSkeletonThatTheStoreKeeps)
+{
+    auto& store = SkeletonStore::Instance();
+    const GameEngine::GUID model = GameEngine::GUID::Generate();
+    auto heldElsewhere = std::make_unique<GameEngine::ModelAsset>(model, kSkinnedModelPath);
+    ASSERT_TRUE(heldElsewhere->LoadFromData(GameEngine::TestFiles::FlatSkinnedGltfBytes(4u)));
+    const uint32_t keptSkeletonId = heldElsewhere->GetSkeletonId();
+
+    // A new object loads while the first one is held, so it parses into its own id. The store keeps the first id
+    // when its object ends.
+    GameEngine::ModelAsset live(model, kSkinnedModelPath);
+    ASSERT_TRUE(live.LoadFromData(GameEngine::TestFiles::FlatSkinnedGltfBytes(4u)));
+    ASSERT_NE(live.GetSkeletonId(), keptSkeletonId);
+    heldElsewhere.reset();
+
+    // The staged copy of a reload takes the kept skeleton; the adoption must not give it back.
+    GameEngine::ModelAsset staged(model, kSkinnedModelPath);
+    ASSERT_TRUE(staged.LoadFromData(GameEngine::TestFiles::FlatSkinnedGltfBytes(4u)));
+    ASSERT_EQ(staged.GetSkeletonId(), keptSkeletonId);
+    const uint64_t stamp = store.GetSkeletonWriteStamp(keptSkeletonId);
+    ASSERT_TRUE(live.AdoptReload(staged));
+    EXPECT_EQ(staged.GetSkeletonId(), keptSkeletonId);
+    for (int create = 0; create < 8; ++create)
+        EXPECT_NE(store.CreateSkeleton(1u), keptSkeletonId);
+    EXPECT_EQ(store.GetSkeletonWriteStamp(keptSkeletonId), stamp);
 }

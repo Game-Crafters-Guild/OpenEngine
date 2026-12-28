@@ -1,15 +1,17 @@
 #include "Panels/Script/ScriptEditorPanel.h"
 #include "Panels/Script/ScriptTextEditCommand.h"
+#include "Assets/SourceAssetSaveFailure.h"
+#include "FileSystem/FileSystem.h"
 #include "FileSystem/SharedFileRead.h"
 
 #include "Editor/Settings/ScriptEditorSettings.h"
 #include "Editor/Shortcuts/EditorShortcuts.h"
-#include "Panels/SaveSceneChangesModal.h"
 #include "Panels/Script/ScriptSyntax.h"
 #include "Input/KeyCodes.h"
 #include "Panels/CompletionPopup.h"
 #include "Assets/AssetPathKey.h"
 #include "Panels/Script/ScriptTextArea.h"
+#include "SceneView/SceneViewNoticeOverlay.h"
 #include "UndoRedo/UndoRedoService.h"
 #include "UndoRedo/IEditorCommand.h"
 #include "UI/Controls/TextArea.h"
@@ -22,22 +24,25 @@
 #include "UI/UIElement.h"
 #include "UI/UIEvents.h"
 #include "UI/EditorSearchBars.h"
-#include "UI/Interaction/FocusQueries.h"
+#include "UI/Interaction/InputQueries.h"
 #include "UI/Utf8Helpers.h"
+#include "Types/PathUtils.h"
 #include "Types/StringId.h"
 #include "Types/StringUtils.h"
 #include "Core/Engine.h"
+#include "UnsavedDocuments/ChangedFileQuestion.h"
 #include "Logger/Logger.h"
-#include <fstream>
 #include <sstream>
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <format>
 #include <functional>
 #include <limits>
 #include <set>
 #include <string_view>
 #include <system_error>
+#include <utility>
 
 namespace GameEngine {
 
@@ -50,17 +55,9 @@ namespace
 {
 constexpr float kScriptEditorBaseFontSizePx = 14.0f;
 
-bool IsSameScriptPath(const std::filesystem::path& currentPath, const std::filesystem::path& openedPath)
+bool IsCSharpScriptPath(const std::filesystem::path& path)
 {
-    if (currentPath.empty() || openedPath.empty())
-        return false;
-    if (currentPath == openedPath)
-        return true;
-    std::error_code error;
-    const bool equivalent = std::filesystem::equivalent(currentPath, openedPath, error);
-    if (!error)
-        return equivalent;
-    return currentPath.lexically_normal() == openedPath.lexically_normal();
+    return LowerCaseExtension(path) == ".cs";
 }
 
 size_t FindHistoryReplayCaretByte(std::string_view oldText, std::string_view newText)
@@ -157,21 +154,8 @@ ScriptEditorPanel::ScriptEditorPanel()
 ScriptEditorPanel::~ScriptEditorPanel()
 {
     m_HistoryDocumentSubscription.Reset();
-    if (auto* modal = m_DiskConflictModal.Get())
-    {
-        modal->Hide();
-        modal->SetOnSave({});
-        modal->SetOnDontSave({});
-        modal->SetOnCancel({});
-        if (auto* manager = modal->GetOwnerManager())
-        {
-            manager->PostToUI([weakModal = m_DiskConflictModal]
-            {
-                if (auto* pending = weakModal.Get(); pending && pending->GetParent())
-                    pending->GetParent()->RemoveChild(pending);
-            });
-        }
-    }
+    if (m_CancelQuestion)
+        m_CancelQuestion();
     if (m_SearchField && m_SearchField->GetParent())
         EditorSearchBars::UnregisterFocusTarget(m_SearchField->GetParent());
 }
@@ -424,8 +408,8 @@ void ScriptEditorPanel::SetupUI()
         // Defer callback to avoid reentrancy issues
         PostAction([this]() {
             // If we have a script open, refresh the Inspector to show its variables
-            if (!m_CurrentScriptPath.empty() && !m_ScriptVariables.empty() && m_OnCSharpScriptOpened) {
-                m_OnCSharpScriptOpened(m_CurrentScriptPath, m_ScriptVariables);
+            if (!m_ScriptVariables.empty() && m_OnCSharpScriptOpened) {
+                m_OnCSharpScriptOpened(GetCurrentScriptPath(), m_ScriptVariables);
             }
         });
     });
@@ -437,6 +421,8 @@ void ScriptEditorPanel::SetupUI()
     textArea->SetValue("");
     textArea->SetShowLineNumbers(true);
     textArea->SetFocusable(true);
+    // Text without a script has no file, so no save could keep it.
+    textArea->SetReadOnly(true);
 
     // Track text changes
     textArea->SetOnValueChanged([this](const std::string&) {
@@ -513,8 +499,8 @@ void ScriptEditorPanel::SetupUI()
         // Defer callback to avoid reentrancy issues
         PostAction([this]() {
             // If we have a script open, refresh the Inspector to show its variables
-            if (!m_CurrentScriptPath.empty() && !m_ScriptVariables.empty() && m_OnCSharpScriptOpened) {
-                m_OnCSharpScriptOpened(m_CurrentScriptPath, m_ScriptVariables);
+            if (!m_ScriptVariables.empty() && m_OnCSharpScriptOpened) {
+                m_OnCSharpScriptOpened(GetCurrentScriptPath(), m_ScriptVariables);
             }
         });
     });
@@ -549,7 +535,7 @@ void ScriptEditorPanel::SetupUI()
     });
 
     scrollView->RegisterEventHandler(kEventScroll, [this](UIEvent& e) {
-        if (!Input::IsPrimaryShortcutModifier(e.Mods) || e.ScrollY == 0.0f)
+        if (!Input::IsPrimaryModifierHeld(e.Mods) || e.ScrollY == 0.0f)
             return;
         AdjustTextScaleFromScroll(e.ScrollY);
         e.Stop();
@@ -577,31 +563,51 @@ bool ScriptEditorPanel::OpenScript(const std::filesystem::path& scriptPath)
 {
     if (m_UndoRedo)
         m_UndoRedo->CommitPendingEdit();
-    if (scriptPath.empty() || !std::filesystem::exists(scriptPath))
+    if (m_HistoryDocument)
+        m_HistoryDocument->SetText(TextOf(*m_HistoryDocument));
+    if (scriptPath.empty())
     {
-        Logger::Log::Error("ScriptEditorPanel: Cannot open script - path is empty or file does not exist: {}", 
-                          scriptPath.string());
+        Logger::Log::Error("ScriptEditorPanel: Cannot open script - path is empty");
         return false;
     }
 
-    HideCompletions();
-    m_IsLoading = true;
-    if (!LoadScriptFromFile(scriptPath))
+    String content;
+    if (!ReadFileTextShared(scriptPath, content))
     {
-        m_IsLoading = false;
+        Logger::Log::Error("ScriptEditorPanel: Failed to open file for reading: {}", PathToUtf8(scriptPath));
         return false;
     }
-    m_CurrentScriptPath = scriptPath;
-    m_IsCSharpScript = (scriptPath.extension() == ".cs");
+    ShowDocument(Editor::ScriptHistoryDocument::Open(scriptPath, content));
+    return true;
+}
+
+void ScriptEditorPanel::ShowDocument(const std::shared_ptr<Editor::ScriptHistoryDocument>& document)
+{
+    HideCompletions();
+    m_IsLoading = true;
+    m_HistoryDocumentSubscription.Reset();
+    const bool isSameScript = std::exchange(m_HistoryDocument, document) == document;
+    if (std::ranges::find(m_OpenedDocuments, m_HistoryDocument) == m_OpenedDocuments.end())
+        m_OpenedDocuments.push_back(m_HistoryDocument);
+    m_HistoryDocumentSubscription = m_HistoryDocument->Changed().Subscribe([this] { RefreshFromHistoryDocument(); });
+    const std::filesystem::path path = m_HistoryDocument->GetPath();
+    m_IsCSharpScript = IsCSharpScriptPath(path);
     if (m_TextArea)
-        m_TextArea->SetLanguage(Editor::ScriptLanguageForPath(scriptPath));
-    m_HasUnsavedChanges = m_HistoryDocument && m_HistoryDocument->IsDirty();
-    m_IsLoading = false;
-    
-    // Initialize undo tracking state
-    if (m_TextArea) {
+    {
+        m_TextArea->SetValue(m_HistoryDocument->GetText());
+        if (!isSameScript)
+            m_TextArea->SetSelection(0, 0);
+        m_TextArea->SetLanguage(Editor::ScriptLanguageForPath(path));
+        m_TextArea->SetReadOnly(false);
+        m_LastSavedContent = m_HistoryDocument->GetSavedText();
         m_LastUndoContent = m_TextArea->GetValue();
     }
+    if (!isSameScript && m_ScrollView)
+    {
+        m_ScrollView->SetScrollX(0.0f);
+        m_ScrollView->SetScrollY(0.0f);
+    }
+    m_IsLoading = false;
 
     // Parse script variables for Inspector integration (C# only).
     m_ScriptVariables.clear();
@@ -615,163 +621,245 @@ bool ScriptEditorPanel::OpenScript(const std::filesystem::path& scriptPath)
     // script view onto a .glsl.
     if (m_IsCSharpScript && m_OnCSharpScriptOpened)
     {
-        m_OnCSharpScriptOpened(m_CurrentScriptPath, m_ScriptVariables);
+        m_OnCSharpScriptOpened(path, m_ScriptVariables);
     }
 
     UpdateTitle();
-    return true;
 }
 
-void ScriptEditorPanel::PromptSaveBeforeQuit(std::function<void()> onProceed)
+std::filesystem::path ScriptEditorPanel::GetCurrentScriptPath() const
 {
-    if (!m_HasUnsavedChanges)
+    return m_HistoryDocument ? m_HistoryDocument->GetPath() : std::filesystem::path();
+}
+
+const std::string& ScriptEditorPanel::TextOf(const Editor::ScriptHistoryDocument& document) const
+{
+    return m_TextArea && &document == m_HistoryDocument.get() ? m_TextArea->GetValue() : document.GetText();
+}
+
+bool ScriptEditorPanel::HasUnsavedText(const Editor::ScriptHistoryDocument& document) const
+{
+    return TextOf(document) != document.GetSavedText();
+}
+
+std::vector<std::string> ScriptEditorPanel::UnsavedDocumentNames() const
+{
+    std::vector<std::string> names;
+    for (const auto& document : m_OpenedDocuments)
     {
-        onProceed();
-        return;
+        if (HasUnsavedText(*document))
+            names.push_back(OnDiskFileName(document->GetPath()));
     }
+    return names;
+}
 
-    if (!m_QuitModal)
-        m_QuitModal = CreateSavePrompt();
+void ScriptEditorPanel::SaveUnsavedDocuments(UIElement* questionRoot, Editor::DocumentsSaved onDone)
+{
+    if (m_UndoRedo)
+        m_UndoRedo->CommitPendingEdit();
+    m_QuestionRoot = UIElement::MakeWeakRef(questionRoot);
+    SaveUnsavedScripts(0, questionRoot != nullptr, {}, std::move(onDone));
+}
 
-    m_QuitModal->SetOnSave([this, onProceed]()
+void ScriptEditorPanel::SaveUnsavedScripts(size_t next, bool asks, std::vector<std::string> notInTheirFiles,
+                                           Editor::DocumentsSaved onDone)
+{
+    for (; next < m_OpenedDocuments.size(); ++next)
     {
-        SaveScriptAndThen(onProceed);
-    });
-    m_QuitModal->SetOnDontSave([onProceed]() { onProceed(); });
-    m_QuitModal->SetOnCancel([]() {});
+        const std::shared_ptr<Editor::ScriptHistoryDocument> document = m_OpenedDocuments[next];
+        if (!HasUnsavedText(*document))
+            continue;
+        const std::filesystem::path path = document->GetPath();
+        std::string reason;
+        const Editor::DocumentSave save = SaveDocument(document, reason);
+        if (save == Editor::DocumentSave::Saved)
+            continue;
+        if (save == Editor::DocumentSave::ChangedOnDisk && !asks)
+        {
+            notInTheirFiles.push_back(MoveTextToANewFile(*document));
+            continue;
+        }
+        if (save == Editor::DocumentSave::ChangedOnDisk)
+        {
+            // The question is about the script that the panel shows. After a rename two scripts can have one path, so
+            // the document says which one it is.
+            if (document != m_HistoryDocument)
+            {
+                m_HistoryDocument->SetText(TextOf(*m_HistoryDocument));
+                ShowDocument(document);
+            }
+            const auto goOn = [this, next, asks, path, notInTheirFiles = std::move(notInTheirFiles),
+                               onDone = std::move(onDone)](bool isAnswered)
+            {
+                std::vector<std::string> texts = notInTheirFiles;
+                if (!isAnswered)
+                    texts.push_back(std::format("Script: '{}' was not saved: its file cannot be read now.",
+                                                PathToUtf8(path)));
+                SaveUnsavedScripts(isAnswered ? next : next + 1, asks, std::move(texts), onDone);
+            };
+            AskAboutDiskChange([goOn] { goOn(true); }, goOn);
+            return;
+        }
+        notInTheirFiles.push_back(
+            Editor::DescribeSourceAssetNotSaved("Script", path, Editor::SourceAssetSave::SaveCommand, reason));
+    }
+    onDone(std::move(notInTheirFiles));
+}
 
-    const std::string filename = m_CurrentScriptPath.empty()
-        ? "Untitled Script"
-        : m_CurrentScriptPath.filename().string();
-    m_QuitModal->Show(
-        "Unsaved Script Changes",
-        "\"" + filename + "\" has unsaved changes.\nSave before closing?");
+std::string ScriptEditorPanel::MoveTextToANewFile(Editor::ScriptHistoryDocument& document)
+{
+    const std::filesystem::path script = document.GetPath();
+    // A text file: the script build takes no second file with the same class.
+    std::filesystem::path text = script;
+    text += ".txt";
+    const std::filesystem::path recovered = FreeRecoveredPath(text);
+    std::string reason;
+    const bool isWritten = FileSystem::ReplaceFileContents(recovered, document.GetText(), &reason);
+    if (isWritten)
+    {
+        document.SetText(document.GetSavedText());
+        document.Changed().Invoke();
+    }
+    return Editor::DescribeEditsBesideChangedFile("Script", script, recovered, isWritten, reason);
+}
+
+void ScriptEditorPanel::DiscardUnsavedDocuments()
+{
+    for (const auto& document : m_OpenedDocuments)
+    {
+        if (!HasUnsavedText(*document))
+            continue;
+        document->SetText(document->GetSavedText());
+        document->Changed().Invoke();
+    }
 }
 
 bool ScriptEditorPanel::SaveScript()
 {
-    return SaveScriptAndThen({});
-}
-
-bool ScriptEditorPanel::SaveScriptAndThen(std::function<void()> onSaved)
-{
     if (m_UndoRedo)
         m_UndoRedo->CommitPendingEdit();
-    if (m_CurrentScriptPath.empty() || !m_TextArea || !m_HistoryDocument)
+    if (!m_HistoryDocument)
     {
         Logger::Log::Warning("ScriptEditorPanel: Cannot save - no file is open");
         return false;
     }
-
-    String diskText;
-    if (!ReadFileTextShared(m_CurrentScriptPath, diskText))
+    const std::filesystem::path path = m_HistoryDocument->GetPath();
+    std::string reason;
+    switch (SaveDocument(m_HistoryDocument, reason))
     {
-        Logger::Log::Error("ScriptEditorPanel: Cannot save because the current disk contents could not be read: {}",
-                           m_CurrentScriptPath.string());
+    case Editor::DocumentSave::ChangedOnDisk:
+        AskAboutDiskChange([this] { SaveScript(); },
+                           [path](bool isReloaded)
+                           {
+                               if (!isReloaded)
+                                   Editor::ShowSceneViewNoticeOrDialog(
+                                       "Script not reloaded",
+                                       std::format("'{}' cannot be read now, so the panel keeps your text. Close the "
+                                                   "program that has the file open, or save again.",
+                                                   OnDiskFileName(path)));
+                           });
+        return false;
+    case Editor::DocumentSave::Failed:
+        Editor::ReportSourceAssetNotSaved("Script", path, Editor::SourceAssetSave::SaveCommand, reason);
+        return false;
+    case Editor::DocumentSave::Saved:
+        break;
+    }
+    // Not in SaveDocument: a save before the project closes starts no script build. When the project stays open after
+    // all, the watch of the script folder starts it.
+    if (IsCSharpScriptPath(path) && m_OnCSharpScriptSaved)
+        m_OnCSharpScriptSaved(path);
+    return true;
+}
+
+Editor::DocumentSave
+ScriptEditorPanel::SaveDocument(const std::shared_ptr<Editor::ScriptHistoryDocument>& document, std::string& reason)
+{
+    document->SetText(TextOf(*document));
+    const std::filesystem::path path = document->GetPath();
+    String diskText;
+    const OptionalFileRead read = ReadOptionalFileText(path, diskText);
+    if (read == OptionalFileRead::Unreadable)
+    {
+        reason = "the text that it holds now could not be read, so the save cannot compare it; the file is as it was";
+        return Editor::DocumentSave::Failed;
+    }
+    // A file that is gone holds no text that the save could replace.
+    if (read == OptionalFileRead::Whole)
+    {
+        document->ReconcileDiskText(diskText);
+        if (document->HasDiskConflict())
+            return Editor::DocumentSave::ChangedOnDisk;
+    }
+
+    std::error_code error;
+    if (path.has_parent_path())
+        std::filesystem::create_directories(path.parent_path(), error);
+    if (error)
+        reason = std::format("its folder could not be made: {}; no file was written", FileSystem::SystemReason(error));
+    // A new file takes the place of the old one, so a write that fails keeps the old script whole.
+    if (error || !FileSystem::ReplaceFileContents(path, document->GetText(), &reason))
+        return Editor::DocumentSave::Failed;
+    Editor::NoteSourceAssetSaved(path);
+    document->MarkSaved();
+    // The shown text did not change, so RefreshFromHistoryDocument has only the title to do.
+    if (document == m_HistoryDocument)
+        m_LastSavedContent = document->GetSavedText();
+    document->Changed().Invoke();
+    Logger::Log::Info("ScriptEditorPanel: Saved script: {}", PathToUtf8(path));
+    return Editor::DocumentSave::Saved;
+}
+
+UIElement& ScriptEditorPanel::QuestionAnchor()
+{
+    UIElement* questionRoot = m_QuestionRoot.Get();
+    return !GetOwnerManager() && questionRoot ? *questionRoot : *this;
+}
+
+void ScriptEditorPanel::AskAboutDiskChange(std::function<void()> onReplace,
+                                           std::function<void(bool isReloaded)> onReload)
+{
+    const std::shared_ptr<Editor::ScriptHistoryDocument> document = m_HistoryDocument;
+    // The answer is about the script that the panel shows, so it does nothing after another one opened.
+    const auto isStillShown = [panelRef = UIElement::MakeWeakRef(this), asked = std::weak_ptr(document)]
+    {
+        const ScriptEditorPanel* panel = panelRef.Get();
+        return panel && !asked.expired() && panel->m_HistoryDocument == asked.lock();
+    };
+    m_CancelQuestion = Editor::AskAboutChangedFile(
+        QuestionAnchor(), "Script", document->GetPath(),
+        {.Replace =
+             [this, isStillShown, diskText = document->GetSavedText(), onReplace, onReload]
+         {
+             if (!isStillShown())
+                 return;
+             if (m_HistoryDocument->AcceptDiskChanges(diskText))
+                 onReplace();
+             else
+                 AskAboutDiskChange(onReplace, onReload);
+         },
+         .Reload =
+             [this, isStillShown, onReload]
+         {
+             if (isStillShown())
+                 onReload(ReloadShownScript());
+         },
+         .Cancel = {}});
+}
+
+bool ScriptEditorPanel::ReloadShownScript()
+{
+    String diskText;
+    if (!ReadFileTextShared(m_HistoryDocument->GetPath(), diskText))
+    {
+        Logger::Log::Error("ScriptEditorPanel: Failed to open file for reading: {}",
+                           PathToUtf8(m_HistoryDocument->GetPath()));
         return false;
     }
     m_HistoryDocument->ReconcileDiskText(diskText);
-    if (m_HistoryDocument->HasDiskConflict())
-    {
-        PromptDiskConflict(std::move(onSaved));
-        return false;
-    }
-
-    const std::string content = m_TextArea->GetValue();
-    if (WriteScriptToFile(m_CurrentScriptPath, content))
-    {
-        m_LastSavedContent = content;
-        if (m_HistoryDocument)
-        {
-            m_HistoryDocument->MarkSaved();
-            m_HistoryDocument->Changed().Invoke();
-        }
-        m_HasUnsavedChanges = false;
-        UpdateTitle();
-
-        if (m_IsCSharpScript && m_OnCSharpScriptSaved)
-        {
-            m_OnCSharpScriptSaved(m_CurrentScriptPath);
-        }
-
-        Logger::Log::Info("ScriptEditorPanel: Saved script: {}", m_CurrentScriptPath.string());
-        if (onSaved)
-            onSaved();
-        return true;
-    }
-
-    return false;
-}
-
-SaveSceneChangesModal* ScriptEditorPanel::CreateSavePrompt()
-{
-    auto modal = std::make_unique<SaveSceneChangesModal>("script-editor");
-    auto* result = modal.get();
-    UIManager* manager = GetOwnerManager();
-    UIElement* root = manager ? manager->GetRootElement() : nullptr;
-    if (root)
-        root->AddChild(std::move(modal));
-    else
-        AddChild(std::move(modal));
-    return result;
-}
-
-void ScriptEditorPanel::PromptDiskConflict(std::function<void()> onSaved)
-{
-    m_ConflictingDocument = m_HistoryDocument;
-    m_ConflictDiskText = m_HistoryDocument->GetSavedText();
-    m_AfterConflictSave = std::move(onSaved);
-    auto* modal = m_DiskConflictModal.Get();
-    if (!modal)
-    {
-        modal = CreateSavePrompt();
-        m_DiskConflictModal = UIElement::MakeWeakRef(modal);
-        modal->SetId("ScriptDiskConflictModal");
-        modal->SetOnSave([this] { ConfirmDiskOverwrite(); });
-        modal->SetOnDontSave([this] { ReloadConflictingScript(); });
-        modal->SetOnCancel([this]
-        {
-            m_ConflictingDocument.reset();
-            m_AfterConflictSave = {};
-        });
-    }
-    modal->Show("Script Changed on Disk",
-        "\"" + OnDiskFileName(m_CurrentScriptPath) + "\" changed on disk and has unsaved edits.\n"
-        "Replace the disk version with your edits, reload and discard your edits, or cancel.",
-        {"Replace Disk Version", "Reload from Disk", "Cancel"});
-}
-
-void ScriptEditorPanel::ConfirmDiskOverwrite()
-{
-    const auto document = m_ConflictingDocument.lock();
-    auto onSaved = std::move(m_AfterConflictSave);
-    m_ConflictingDocument.reset();
-    if (!document || document != m_HistoryDocument)
-        return;
-    if (!document->AcceptDiskChanges(m_ConflictDiskText))
-    {
-        PromptDiskConflict(std::move(onSaved));
-        return;
-    }
-    SaveScriptAndThen(std::move(onSaved));
-}
-
-void ScriptEditorPanel::ReloadConflictingScript()
-{
-    const auto document = m_ConflictingDocument.lock();
-    auto onSaved = std::move(m_AfterConflictSave);
-    m_ConflictingDocument.reset();
-    if (!document || document != m_HistoryDocument)
-        return;
-    m_IsLoading = true;
-    const bool loaded = LoadScriptFromFile(m_CurrentScriptPath);
-    m_IsLoading = false;
-    if (!loaded)
-        return;
-    document->SetText(document->GetSavedText());
-    document->Changed().Invoke();
-    if (onSaved)
-        onSaved();
+    m_HistoryDocument->SetText(m_HistoryDocument->GetSavedText());
+    m_HistoryDocument->Changed().Invoke();
+    return true;
 }
 
 void ScriptEditorPanel::OnTextChanged()
@@ -782,7 +870,6 @@ void ScriptEditorPanel::OnTextChanged()
     std::string currentContent = m_TextArea->GetValue();
     if (m_HistoryDocument)
         m_HistoryDocument->SetText(currentContent);
-    m_HasUnsavedChanges = m_HistoryDocument ? m_HistoryDocument->IsDirty() : currentContent != m_LastSavedContent;
     UpdateTitle();
 
     if (m_IsCSharpScript)
@@ -829,7 +916,7 @@ void ScriptEditorPanel::OnEvent(UIEvent& e)
 {
     // Chord first: it rejects almost every key with two int compares, while the
     // focus test walks the tree.
-    if (e.Id == kEventKeyDown && !m_CurrentScriptPath.empty() &&
+    if (e.Id == kEventKeyDown && m_HistoryDocument &&
         Editor::MatchesCatalogShortcut("Script Editor", "Save", e.Key, e.Mods) &&
         UI::FocusIsInside(*this))
     {
@@ -847,22 +934,32 @@ void ScriptEditorPanel::OnSaveButtonClicked()
     SaveScript();
 }
 
+void ScriptEditorPanel::OnOwnerManagerChanged(UIManager* owner)
+{
+    DockPanel::OnOwnerManagerChanged(owner);
+    m_TitleRefresh.Attach(owner,
+                          [this]
+                          {
+                              if (m_TitlePath != GetCurrentScriptPath())
+                                  UpdateTitle();
+                          });
+}
+
 void ScriptEditorPanel::UpdateTitle()
 {
     std::string title = "Script Editor";
-    
-    if (!m_CurrentScriptPath.empty())
-    {
-        // The real on-disk name, not the caller's: registry-resolved paths arrive case-folded
-        // on case-insensitive filesystems, so the same file would otherwise title its tab
-        // differently depending on which entry point opened it.
-        title = OnDiskFileName(m_CurrentScriptPath);
+    m_TitlePath = GetCurrentScriptPath();
 
-        if (m_HasUnsavedChanges)
+    if (m_HistoryDocument)
+    {
+        // The name on disk: a caller can give the path in other letters.
+        title = OnDiskFileName(m_TitlePath);
+
+        if (IsShownScriptUnsaved())
         {
             title += " *";
         }
-        if (m_HistoryDocument && m_HistoryDocument->HasDiskConflict())
+        if (m_HistoryDocument->HasDiskConflict())
             title += " (disk changed)";
     }
 
@@ -871,7 +968,7 @@ void ScriptEditorPanel::UpdateTitle()
     // Update unsaved changes indicator (asterisk)
     if (m_UnsavedIndicator)
     {
-        if (m_HasUnsavedChanges && !m_CurrentScriptPath.empty())
+        if (IsShownScriptUnsaved())
         {
             m_UnsavedIndicator->RemoveClass("hidden");
         }
@@ -888,47 +985,17 @@ void ScriptEditorPanel::UpdateTitle()
     }
 }
 
-bool ScriptEditorPanel::LoadScriptFromFile(const std::filesystem::path& path)
+bool ScriptEditorPanel::IsShownScriptUnsaved() const
 {
-    try
-    {
-        GameEngine::String content;
-        if (!GameEngine::ReadFileTextShared(path, content))
-        {
-            Logger::Log::Error("ScriptEditorPanel: Failed to open file for reading: {}", path.string());
-            return false;
-        }
-
-        const bool isSameScript = IsSameScriptPath(m_CurrentScriptPath, path);
-        m_HistoryDocumentSubscription.Reset();
-        m_HistoryDocument = Editor::ScriptHistoryDocument::Open(path, content);
-        m_HistoryDocumentSubscription = m_HistoryDocument->Changed().Subscribe([this] { RefreshFromHistoryDocument(); });
-        if (m_TextArea)
-        {
-            m_TextArea->SetValue(m_HistoryDocument->GetText());
-            if (!isSameScript)
-                m_TextArea->SetSelection(0, 0);
-            m_LastSavedContent = m_HistoryDocument->GetSavedText();
-        }
-        if (!isSameScript && m_ScrollView)
-        {
-            m_ScrollView->SetScrollX(0.0f);
-            m_ScrollView->SetScrollY(0.0f);
-        }
-        return true;
-    }
-    catch (const std::exception& exception)
-    {
-        Logger::Log::Error("ScriptEditorPanel: Exception while loading script: {}", exception.what());
-        return false;
-    }
+    return m_HistoryDocument && HasUnsavedText(*m_HistoryDocument);
 }
 
 void ScriptEditorPanel::RefreshFromHistoryDocument()
 {
     if (!m_HistoryDocument || !m_TextArea)
         return;
-    if (m_LastUndoContent == m_HistoryDocument->GetText() && m_LastSavedContent == m_HistoryDocument->GetSavedText())
+    if (m_TextArea->GetValue() == m_HistoryDocument->GetText() && m_LastUndoContent == m_HistoryDocument->GetText() &&
+        m_LastSavedContent == m_HistoryDocument->GetSavedText())
     {
         UpdateTitle();
         return;
@@ -946,43 +1013,12 @@ void ScriptEditorPanel::RefreshFromHistoryDocument()
     m_IsUndoRedoOperation = false;
     m_LastUndoContent = m_HistoryDocument->GetText();
     m_LastSavedContent = m_HistoryDocument->GetSavedText();
-    m_HasUnsavedChanges = m_HistoryDocument->IsDirty();
     UpdateTitle();
     if (m_IsCSharpScript)
     {
         ParseScriptVariables();
         if (m_OnScriptVariablesChanged)
             m_OnScriptVariablesChanged(m_ScriptVariables);
-    }
-}
-
-bool ScriptEditorPanel::WriteScriptToFile(const std::filesystem::path& path, const std::string& content)
-{
-    try
-    {
-        // Create parent directories if they don't exist
-        std::filesystem::path parentDir = path.parent_path();
-        if (!parentDir.empty() && !std::filesystem::exists(parentDir))
-        {
-            std::filesystem::create_directories(parentDir);
-        }
-
-        std::ofstream file(path, std::ios::binary | std::ios::trunc);
-        if (!file.is_open())
-        {
-            Logger::Log::Error("ScriptEditorPanel: Failed to open file for writing: {}", path.string());
-            return false;
-        }
-
-        file.write(content.c_str(), content.size());
-        file.close();
-
-        return true;
-    }
-    catch (const std::exception& e)
-    {
-        Logger::Log::Error("ScriptEditorPanel: Exception while saving script: {}", e.what());
-        return false;
     }
 }
 
@@ -1403,8 +1439,8 @@ bool ScriptEditorPanel::UpdateVariableValue(const std::string& varName, const st
         // Re-highlight the value (in case it's currently highlighted)
         HighlightVariable(varName);
         
-        // Mark as changed
-        m_HasUnsavedChanges = true;
+        if (m_HistoryDocument)
+            m_HistoryDocument->SetText(newSource);
         UpdateTitle();
         
         return true;
@@ -1794,9 +1830,11 @@ void ScriptEditorPanel::AcceptCompletion(const std::string& text)
     const std::string newSource =
         source.substr(0, m_CompletionWordStart) + text + source.substr(ci);
 
-    m_TextArea->SetValue(newSource); // goes through normal undo pipeline
+    m_TextArea->SetValue(newSource);
     const int newCaret = static_cast<int>(m_CompletionWordStart + text.size());
     m_TextArea->SetSelection(newCaret, newCaret);
+    // SetValue tells nobody. This call gives the text its undo step and its unsaved mark, as a typed letter does.
+    m_TextArea->NotifyValueChanged();
 }
 
 void ScriptEditorPanel::ScrollToLine(size_t lineNumber, const std::string& highlightName, size_t diagnosticColumn)

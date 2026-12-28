@@ -1,5 +1,6 @@
 #include "AssetDatabase/AssetDatabasePaths.h"
 #include "Assets/Packages/PackageResolver.h"
+#include "Core/ApplicationPaths.h"
 #include "Engine/Build/MacBundleAssembler.h"
 #include "Engine/Build/BuildPipeline.h"
 #include "Engine/Build/RuntimeDependencyStaging.h"
@@ -9,6 +10,7 @@
 #include "NativeScripting/BuildCacheRecord.h"
 #include "Scripting/NativeAotScriptsLibrary.h"
 #include "Scripting/PathResolver.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <array>
@@ -187,10 +189,17 @@ bool MoveNativeModuleIntoFrameworks(const fs::path& contents, const fs::path& mo
         return true;
 
     std::error_code ec;
-    const fs::path staged = (moduleRoot / record->DllPath).lexically_normal();
-    if (fs::path(record->DllPath).is_absolute() || !fs::is_regular_file(staged, ec))
+    const std::optional<fs::path> recordedDll = PathFromUtf8IfValid(record->DllPath);
+    if (!recordedDll)
     {
-        errors.push_back("Native module recorded in '" + recordDir.generic_string() + "' is not staged in the bundle ('" +
+        errors.push_back("Native module recorded in '" + PathToUtf8(recordDir) +
+                         "' has an invalid UTF-8 path; the game would run without it");
+        return false;
+    }
+    const fs::path staged = (moduleRoot / *recordedDll).lexically_normal();
+    if (recordedDll->is_absolute() || !fs::is_regular_file(staged, ec))
+    {
+        errors.push_back("Native module recorded in '" + PathToUtf8(recordDir) + "' is not staged in the bundle ('" +
                          record->DllPath + "'); the game would run without it");
         return false;
     }
@@ -200,8 +209,8 @@ bool MoveNativeModuleIntoFrameworks(const fs::path& contents, const fs::path& mo
     const fs::path destination = frameworksDir / staged.filename();
     if (fs::exists(destination, ec))
     {
-        errors.push_back("Native module '" + staged.filename().string() + "' would replace '" +
-                         destination.lexically_relative(contents).generic_string() +
+        errors.push_back("Native module '" + PathToNativeUtf8(staged.filename()) + "' would replace '" +
+                         PathToUtf8(destination.lexically_relative(contents)) +
                          "', which is already in the bundle; rename the module");
         return false;
     }
@@ -209,7 +218,7 @@ bool MoveNativeModuleIntoFrameworks(const fs::path& contents, const fs::path& mo
     fs::rename(staged, destination, ec);
     if (ec)
     {
-        errors.push_back("Failed to move native module '" + staged.filename().string() +
+        errors.push_back("Failed to move native module '" + PathToNativeUtf8(staged.filename()) +
                          "' into Contents/Frameworks: " + ec.message());
         return false;
     }
@@ -220,22 +229,62 @@ bool MoveNativeModuleIntoFrameworks(const fs::path& contents, const fs::path& mo
     std::string rpathError;
     if (!ConfineRpathsToBundle(destination, rpathError))
     {
-        errors.push_back("Failed to point native module '" + staged.filename().string() +
+        errors.push_back("Failed to point native module '" + PathToNativeUtf8(staged.filename()) +
                          "' at the bundle's Frameworks (the game would run without it): " + rpathError);
         return false;
     }
 
     ns::BuildCacheRecord moved = *record;
-    moved.DllPath = destination.lexically_relative(moduleRoot).generic_string();
+    moved.DllPath = PathToUtf8(destination.lexically_relative(moduleRoot));
     if (!ns::WriteBuildCacheRecord(recordDir, moved))
     {
-        errors.push_back("Failed to rewrite the native module record in '" + recordDir.generic_string() +
+        errors.push_back("Failed to rewrite the native module record in '" + PathToUtf8(recordDir) +
                          "'; the game would load no module from it");
         return false;
     }
-    Logger::Log::Info("MacBundle: moved native module '{}' into {}", staged.filename().string(),
-                      frameworksDir.lexically_relative(contents).generic_string());
+    Logger::Log::Info("MacBundle: moved native module '{}' into {}", PathToNativeUtf8(staged.filename()),
+                      PathToUtf8(frameworksDir.lexically_relative(contents)));
     return true;
+}
+
+// Engine files that the Player's development bundle stages under Contents/Resources/Assets and that an export stages
+// itself or that no shipped game reads: a folder and the extension of its files that leave, every file when empty.
+// The template scrub in Apps/Player/CMakeLists.txt drops the same list.
+struct EngineFilesLeftOut
+{
+    const char* Folder;
+    const char* Extension;
+};
+
+// Textures: the moon picture is staged by name, the bloom dirt and the grid are manifest entries, the moon's notes are
+// read by nobody. Materials and the default face and humanoid profile are manifest entries; no shipped game opens the
+// other faces. The material surface sources and the font notice stay.
+constexpr std::array<EngineFilesLeftOut, 4> kEngineFilesAnExportLeavesOut = {{
+    {"Textures", ""},
+    {"Materials", ".material"},
+    {"Fonts", ".ttf"},
+    {"SkeletonProfiles", ""},
+}};
+
+// Removes from `assets` each entry of kEngineFilesAnExportLeavesOut.
+void RemoveEngineFilesAnExportLeavesOut(const fs::path& assets)
+{
+    std::error_code ec;
+    for (const EngineFilesLeftOut& leftOut : kEngineFilesAnExportLeavesOut)
+    {
+        const fs::path folder = assets / leftOut.Folder;
+        if (std::string_view(leftOut.Extension).empty())
+        {
+            fs::remove_all(folder, ec);
+            continue;
+        }
+        std::vector<fs::path> files;
+        for (fs::recursive_directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec))
+            if (it->path().extension() == leftOut.Extension)
+                files.push_back(it->path());
+        for (const fs::path& file : files)
+            fs::remove(file, ec);
+    }
 }
 
 } // namespace
@@ -247,7 +296,7 @@ bool MacBundleAssembler::PrepareBundle(const fs::path& sdkTemplateApp,
     std::error_code ec;
     if (!fs::exists(sdkTemplateApp, ec))
     {
-        errors.push_back("Prebuilt Player.app template not found in SDK: " + sdkTemplateApp.string() +
+        errors.push_back("Prebuilt Player.app template not found in SDK: " + PathToNativeUtf8(sdkTemplateApp) +
                          " (build the Editor so it stages templates/Player.app)");
         return false;
     }
@@ -267,8 +316,8 @@ bool MacBundleAssembler::PrepareBundle(const fs::path& sdkTemplateApp,
 
     // Scrub what running the template from inside its bundle can leave beside the
     // executable, so the bundle starts generic. The pipeline populates
-    // Contents/Resources (Assets/, game.config); the engine assets and Frameworks
-    // already there are kept (they ship with the template). The template's managed
+    // Contents/Resources (Assets/, game.config); the engine shaders, the material surface
+    // sources, the font notice and Frameworks already there are kept. The template's managed
     // assemblies (Contents/Resources/Managed, staged for running the Player in place)
     // are dropped: InjectRuntime stages a game's managed set whole, and a game
     // without C# ships none.
@@ -277,6 +326,7 @@ bool MacBundleAssembler::PrepareBundle(const fs::path& sdkTemplateApp,
         fs::remove_all(macOSDir / stale, ec);
     fs::remove(macOSDir / "AssetDatabase.assetdb", ec);
     fs::remove_all(bundlePath / "Contents" / "Resources" / "Managed", ec);
+    RemoveEngineFilesAnExportLeavesOut(ApplicationPaths::InstallAssetsRootFor(macOSDir));
     // The Player.app the template is made from stages every engine package beside its executable
     // for development runs: package sources, editor-only modules and the marker naming the build
     // machine's checkout. A game ships only the packages the pipeline stages under its content root,
@@ -284,7 +334,7 @@ bool MacBundleAssembler::PrepareBundle(const fs::path& sdkTemplateApp,
     fs::remove_all(macOSDir / kStagedEnginePackagesDirName, ec);
     fs::create_directories(macOSDir, ec);
 
-    Logger::Log::Info("MacBundle: prepared bundle from template at '{}'", bundlePath.string());
+    Logger::Log::Info("MacBundle: prepared bundle from template at '{}'", PathToNativeUtf8(bundlePath));
     return true;
 }
 
@@ -323,7 +373,7 @@ bool MacBundleAssembler::InjectRuntime(const BuildSettings& settings,
         {
             if (!entry.is_regular_file())
                 continue;
-            if (entry.path().extension() == ".pdb")
+            if (LowerCaseExtension(entry.path()) == ".pdb")
                 continue;
             const fs::path rel = fs::relative(entry.path(), managedSrc, ec);
             const fs::path dst = managedDst / rel;
@@ -422,7 +472,7 @@ bool MacBundleAssembler::Codesign(const fs::path& bundlePath,
     }
 
     Logger::Log::Info("MacBundle: re-signed bundle ({}) at '{}'",
-                      identity.empty() ? "ad-hoc" : identity, bundlePath.string());
+                      identity.empty() ? "ad-hoc" : identity, PathToNativeUtf8(bundlePath));
     return true;
 }
 

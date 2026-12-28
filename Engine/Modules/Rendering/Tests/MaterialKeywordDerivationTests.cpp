@@ -480,9 +480,9 @@ TEST(MaterialKeywordDerivation, EveryBlendTakesTheFogWeightOfItsComposite)
     EXPECT_EQ(unauthored.materialKeywords & kBlendKeywords, MaterialKeyword::None);
 }
 
-// The volumetric fog by a surface's own distance reaches the blended and the transmissive materials;
-// every other surface takes it from the composite. The clouds in front of a far surface reach the
-// blended materials. The height fog reaches every colour variant.
+// The volumetric fog by a surface's own distance and the clouds in front of a far surface reach the
+// blended and the transmissive materials, in the passes drawn after both composites; every other
+// surface takes them from the composites. The height fog reaches every colour variant.
 TEST(MaterialKeywordDerivation, TheVolumetricPassKeywordsReachTheSurfacesDrawnAfterTheirComposites)
 {
     using GameEngine::Rendering::NarrowColorPassKeywords;
@@ -490,8 +490,8 @@ TEST(MaterialKeywordDerivation, TheVolumetricPassKeywordsReachTheSurfacesDrawnAf
                                  MaterialKeyword::VolumetricFog | MaterialKeyword::VolumetricClouds;
     const MaterialKeyword opaquePass = MaterialKeyword::ForwardPlus | MaterialKeyword::HeightFog;
     EXPECT_EQ(NarrowColorPassKeywords(MaterialKeyword::AlphaBlend, pass), pass);
-    EXPECT_EQ(NarrowColorPassKeywords(MaterialKeyword::Transmission, pass), opaquePass | MaterialKeyword::VolumetricFog)
-        << "the clouds in front reach blended surfaces only";
+    EXPECT_EQ(NarrowColorPassKeywords(MaterialKeyword::Transmission, pass), pass)
+        << "glass beyond a cloud takes the cloud in front of it";
     EXPECT_EQ(NarrowColorPassKeywords(MaterialKeyword::None, pass), opaquePass);
     EXPECT_EQ(NarrowColorPassKeywords(MaterialKeyword::AlphaTest, pass), opaquePass);
 }

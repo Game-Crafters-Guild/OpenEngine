@@ -43,6 +43,9 @@ namespace GameEngine.Scripting
         [DllImport(kLib, CallingConvention = CallingConvention.Cdecl)]
         private static extern int GE_GameUI_FindPointerTargetAt(float x, float y, out ulong outInstanceId);
 
+        [DllImport(kLib, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int GE_GameUI_TakesPointerPressAt(float x, float y, out ulong outInstanceId);
+
         // Element layer — instance id and nothing else.
         [DllImport(kLib, CallingConvention = CallingConvention.Cdecl)]
         private static extern int GE_UIElement_SetWidthPercent(ulong instanceId, float percent);
@@ -282,8 +285,9 @@ namespace GameEngine.Scripting
 
         /// <summary>
         /// The element of the game UI that takes the pointer at <paramref name="position"/>: the topmost
-        /// element there whose <c>pointer-events</c> is not <c>none</c>, by the same rule as the hover and
-        /// the clicks. Null over open screen, outside every UI document, and when nothing there takes the pointer.
+        /// element there whose <c>pointer-events</c> is not <c>none</c>, by the rule of the hover. Null over open
+        /// screen, outside every UI document, and when nothing there takes the pointer. Where a press at a point
+        /// goes is <see cref="TakesPointerPressAt"/>'s answer.
         /// </summary>
         /// <remarks>
         /// <paramref name="position"/> is in UI pixels from the top-left corner of the game UI, the space of
@@ -298,6 +302,24 @@ namespace GameEngine.Scripting
             if (GE_GameUI_FindPointerTargetAt(position.X, position.Y, out ulong instanceId) != 0)
                 return null;
             return ElementRegistry.Resolve(instanceId);
+        }
+
+        /// <summary>
+        /// True when a press of the primary button at <paramref name="position"/> goes to the game UI, not to the game.
+        /// </summary>
+        /// <remarks>
+        /// <paramref name="position"/> is in the units of <c>Input.GetMousePosition()</c>. The answer follows the rule of a real
+        /// press: pointer capture, an open popup and a disabled control count as they do for a press (see the UI API guide).
+        /// <paramref name="receiver"/> is the receiving element, or null when a popup takes the press or the answer is false.
+        /// </remarks>
+        public static bool TakesPointerPressAt(Vector2 position, out Element? receiver)
+        {
+            receiver = null;
+            if (GE_GameUI_TakesPointerPressAt(position.X, position.Y, out ulong instanceId) != 0)
+                return false;
+            if (instanceId != 0)
+                receiver = ElementRegistry.Resolve(instanceId);
+            return true;
         }
 
         /// <summary>

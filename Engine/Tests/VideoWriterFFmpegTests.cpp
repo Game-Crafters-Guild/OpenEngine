@@ -14,6 +14,7 @@
 
 #include <gtest/gtest.h>
 
+#include "Engine/Video/VideoWriterOpenFailure.h"
 #include "Video/VideoPlayer.h"
 #include "Video/VideoWriter.h"
 
@@ -926,6 +927,25 @@ TEST_F(VideoWriterFFmpegTest, RefusalsStateTheProblem)
     EXPECT_FALSE(writer.WriteAudio(wrongRate));
     EXPECT_NE(writer.GetLastError().find("does not match"), std::string::npos) << writer.GetLastError();
     EXPECT_TRUE(writer.Close()) << writer.GetLastError();
+}
+
+// Media Foundation reports a machine with no hardware encoder as ENOSYS. Any other
+// failure of a hardware open is an encoder that exists and refused the recording:
+// an integrated GPU's transform refuses frames from system memory at the open.
+TEST_F(VideoWriterFFmpegTest, AHardwareEncoderThatRefusesTheRecordingIsNotReportedAsMissing)
+{
+    const std::string missing =
+        DescribeVideoEncoderOpenFailure("h264_mf", VideoCodec::H264, AVERROR(ENOSYS), true);
+    EXPECT_NE(missing.find("No hardware h264 encoder is available on this machine"), std::string::npos) << missing;
+    EXPECT_NE(missing.find("requireHardwareAcceleration=false"), std::string::npos) << missing;
+
+    const std::string refused =
+        DescribeVideoEncoderOpenFailure("h264_mf", VideoCodec::H264, AVERROR_EXTERNAL, true);
+    EXPECT_EQ(refused.find("No hardware"), std::string::npos) << refused;
+    EXPECT_NE(refused.find("hardware h264 encoder on this machine refused this recording"), std::string::npos)
+        << refused;
+    EXPECT_NE(refused.find("h264_mf"), std::string::npos) << refused;
+    EXPECT_NE(refused.find("requireHardwareAcceleration=false"), std::string::npos) << refused;
 }
 
 // HDR needs a 10-bit-capable HEVC encoder, which is a property of the BUILD's

@@ -42,7 +42,7 @@ public:
     // the age, is what makes a census trustworthy.
     void ReduceUnavailable() {}
     // A structural invalidation: no slice reduced, or a tail-capable slice fell
-    // past the stats array so its tail cursors cannot be read at all.
+    // past the stats array, so the reduce cannot read its tail record count.
     void ReduceStructurallyInvalid() { m_Observation = LodCrossfadeTailObservation{}; }
 
     bool Step(float duration = kDuration)

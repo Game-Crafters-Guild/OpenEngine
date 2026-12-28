@@ -1,6 +1,6 @@
 // The `surface` part of the ground-query replies (sample_ground_height, get_placement_ground_gap):
 // the height bake path it reports is the path of the terrain under the point, from the bake report
-// that get_terrain_stats reads, not the process-wide GPU bake switch.
+// that get_terrain_stats reads.
 
 #include <gtest/gtest.h>
 
@@ -26,8 +26,8 @@ using GameEngine::Mathematics::WorldPosition;
 // The side of each test terrain in meters.
 constexpr float32 kTerrainSize = 1024.0f;
 
-// Two tiled terrain entities side by side on X, with the GPU bake switch on. The second terrain starts
-// one terrain size past the end of the first. The test writes each bake report as TerrainModifierSystem does.
+// Two tiled terrain entities side by side on X. The second terrain starts one terrain size past the end of
+// the first. The test writes each bake report as TerrainModifierSystem does.
 class GroundSurfaceReport : public ::testing::Test
 {
 protected:
@@ -36,7 +36,6 @@ protected:
         m_OwnsService = !TerrainECS::TerrainService::IsInitialized();
         if (m_OwnsService)
             TerrainECS::TerrainService::Initialize();
-        TerrainECS::SetGpuHeightBakeEnabledForTests(1);
         m_FirstHandle = CreateTerrain(0.0f);
         m_SecondHandle = CreateTerrain(kTerrainSize * 2.0f);
         m_World.ProcessCommands();
@@ -46,7 +45,6 @@ protected:
     {
         TerrainECS::TerrainService::Get().DestroyTiledTerrain(m_SecondHandle);
         TerrainECS::TerrainService::Get().DestroyTiledTerrain(m_FirstHandle);
-        TerrainECS::SetGpuHeightBakeEnabledForTests(-1);
         if (m_OwnsService)
             TerrainECS::TerrainService::Shutdown();
     }
@@ -97,9 +95,9 @@ protected:
     bool m_OwnsService = false;
 };
 
-// The bake refused the first terrain for its texture layout while the switch is on, and baked the second
-// on the GPU: the reply gives the path of the terrain under the point, as the stats do.
-TEST_F(GroundSurfaceReport, HeightBakePathIsTheTerrainsPathNotTheSwitch)
+// The bake refused the first terrain for its texture layout and baked the second on the GPU: the reply gives
+// the path of the terrain under the point, as the stats do.
+TEST_F(GroundSurfaceReport, HeightBakePathIsThePathOfTheTerrainUnderThePoint)
 {
     TerrainECS::TerrainHeightBakeReport& refused = Tiled(m_FirstHandle).HeightBakeReport;
     refused.Path = TerrainECS::TerrainHeightBakePath::Cpu;

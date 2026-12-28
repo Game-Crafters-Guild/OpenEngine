@@ -3,6 +3,7 @@
 #include "Components/Rendering/Ocean.h"
 #include "Components/Transform.h"
 #include "ECS/ECS.h"
+#include "ECS/ECSTemplates.h"
 #include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/ViewRegistry.h"
@@ -16,6 +17,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 using namespace GameEngine;
@@ -82,9 +84,9 @@ OceanInputDrawPacket ExtractHeightInput(const Mathematics::WorldPosition& eye, f
         return {};
     outAnchor = feature->GetAnchor();
     outSeaLevel = feature->GetParams().SeaLevel;
-    const std::vector<OceanInputDrawPacket> packets = feature->GetTypedInputPackets();
-    EXPECT_EQ(packets.size(), 1u);
-    return packets.empty() ? OceanInputDrawPacket{} : packets.front();
+    const std::shared_ptr<const std::vector<OceanInputDrawPacket>> packets = feature->GetTypedInputPackets();
+    EXPECT_EQ(packets->size(), 1u);
+    return packets->empty() ? OceanInputDrawPacket{} : packets->front();
 }
 
 } // namespace

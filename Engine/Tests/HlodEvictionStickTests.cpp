@@ -43,7 +43,7 @@ using namespace GameEngine::Engine::Renderer;
 using namespace GameEngine::ECS;
 using namespace GameEngine::Components;
 
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 namespace {
 
@@ -67,7 +67,7 @@ CameraData MakeIdentityCamera() {
     return data;
 }
 
-// One extraction environment with the dirty-feed fast path enabled — the lane
+// One extraction environment whose world has the transform feed — the fast lane is the one
 // eviction must survive.
 struct EvictionHarness {
     RenderServices rs;
@@ -114,7 +114,7 @@ struct EvictionHarness {
         rs.Views().SetViewWorldId(viewId, worldId);
         rs.Views().SetViewRenderLayerMask(viewId, GameEngine::Rendering::RenderLayerMask::Default());
 
-        extraction = std::make_unique<RenderExtractionSystem>(&rs, /*feedFastPathEnabled=*/true);
+        extraction = std::make_unique<RenderExtractionSystem>(&rs);
         return true;
     }
 
@@ -153,7 +153,7 @@ struct EvictionHarness {
 } // namespace
 
 TEST(HlodEvictionStick, EvictedMemberIsNotReAddedAndSurvivesBothLanes) {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 

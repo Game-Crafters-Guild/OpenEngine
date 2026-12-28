@@ -10,12 +10,15 @@ using namespace GameEngine::Engine::Renderer;
 // here at all.
 TEST(GtaoQuality, PresetsBuyResolutionThenDirections)
 {
+    const auto low = GetGtaoQualitySettings(GtaoQuality::Low);
     const auto medium = GetGtaoQualitySettings(GtaoQuality::Medium);
     const auto high = GetGtaoQualitySettings(GtaoQuality::High);
     const auto ultra = GetGtaoQualitySettings(GtaoQuality::Ultra);
+    EXPECT_EQ(low.ResolutionDivisor, 4u);
     EXPECT_EQ(medium.ResolutionDivisor, 2u);
     EXPECT_EQ(high.ResolutionDivisor, 1u);
     EXPECT_EQ(ultra.ResolutionDivisor, 1u);
+    EXPECT_EQ(low.Directions, medium.Directions);
     EXPECT_EQ(medium.Directions, high.Directions);
     EXPECT_LT(high.Directions, ultra.Directions);
     EXPECT_GT(kGtaoSweepSteps, 0u);
@@ -24,7 +27,31 @@ TEST(GtaoQuality, PresetsBuyResolutionThenDirections)
     EXPECT_EQ(quality, GtaoQuality::Ultra);
     EXPECT_FALSE(ParseGtaoQuality("unknown", quality));
     EXPECT_EQ(quality, GtaoQuality::Ultra);
-    EXPECT_FALSE(ParseGtaoQuality("low", quality));
+}
+
+TEST(GtaoQuality, ParseAcceptsLowPresetWithDivisorFour)
+{
+    GtaoQuality quality = GtaoQuality::Medium;
+    ASSERT_TRUE(ParseGtaoQuality("low", quality));
+    EXPECT_EQ(quality, GtaoQuality::Low);
+    const GtaoQualitySettings low = GetGtaoQualitySettings(quality);
+    EXPECT_EQ(low.ResolutionDivisor, 4u);
+    EXPECT_EQ(low.Directions, GetGtaoQualitySettings(GtaoQuality::Medium).Directions);
+    EXPECT_EQ(low.MaxDepthMip, 5u);
+}
+
+// The player's limit lowers the graph's quality and never raises it. High is no limit, so Ultra stays.
+TEST(GtaoQuality, TheLimitLowersAQualityAndNeverRaisesIt)
+{
+    using Limit = AmbientOcclusionLimit;
+    for (const GtaoQuality authored : {GtaoQuality::Low, GtaoQuality::Medium, GtaoQuality::High, GtaoQuality::Ultra})
+    {
+        SCOPED_TRACE(::testing::Message() << "authored " << static_cast<int>(authored));
+        EXPECT_EQ(LimitGtaoQuality(authored, Limit::High), authored);
+        EXPECT_EQ(LimitGtaoQuality(authored, Limit::Medium),
+                  authored == GtaoQuality::Low ? GtaoQuality::Low : GtaoQuality::Medium);
+        EXPECT_EQ(LimitGtaoQuality(authored, Limit::Low), GtaoQuality::Low);
+    }
 }
 
 TEST(GtaoHistory, RequiresSuccessfulAdjacentFrameAndResidentMatchingResources)

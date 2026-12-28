@@ -9,6 +9,7 @@
 #include "Engine/Rendering/MaterialSystem.h"
 #include "Engine/Rendering/Pipeline/Nodes/AutoExposureNode.h"
 #include "Engine/Rendering/Pipeline/Nodes/DepthResolveNode.h"
+#include "Engine/Rendering/Pipeline/Nodes/VolumetricCloudsParamsUploadNode.h"
 #include "Engine/Rendering/Pipeline/Nodes/VolumetricFogNode.h"
 #include "Engine/Rendering/Pipeline/Nodes/WorldRenderNode.h"
 #include "Engine/Rendering/Pipeline/RenderPipeline.h"
@@ -16,6 +17,8 @@
 #include "Engine/Rendering/PostProcessSettings.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Mathematics/Matrix4x4.h"
+#include "Memory/AllocationCountScope.h"
+#include "Memory/Testing/EngineAllocationsCounted.h"
 #include "Ocean/OceanRenderFeature.h"
 #include "Ocean/OceanRenderNode.h"
 #include "Ocean/OceanSurfaceMaterial.h"
@@ -253,6 +256,7 @@ struct MeteringDepthFixture
 
 struct MeteringDepthFrame
 {
+    uint64_t DeclareRequests = 0;
     std::vector<std::string> MeterDepthReads; // depth-like textures the histogram pass samples
     std::vector<std::string> FogDepthReads;   // depth-like textures the fog passes sample
     uint32_t PostOceanResolves = 0;           // passes that write the post-ocean depth
@@ -272,11 +276,10 @@ struct MeteringDepthFrame
     std::set<std::string> ResourceNames;      // the names of the resources the frame's passes access
 };
 
-MeteringDepthFrame DeclareOneFrame(MeteringDepthFixture& f, RenderPipelineInstance& instance, uint32_t index)
+MeteringDepthFrame DeclareOneFrame(MeteringDepthFixture& f, RenderPipelineInstance& instance, uint32_t index,
+                                    RenderGraph::RGFrame& frame)
 {
     MeteringDepthFrame out;
-    FramePools pools(f.Device);
-    RenderGraph::RGFrame frame(f.Device, &pools.Persistent, &pools.Transient, &pools.Ring);
     frame.BeginFrame(index);
     RenderGraph::RGTexture color = frame.ImportPersistentTexture("MD.Color", ColorTargetDesc());
     RenderGraph::RGTexture depth = frame.ImportPersistentTexture("MD.Depth", DepthTargetDesc());
@@ -286,7 +289,11 @@ MeteringDepthFrame DeclareOneFrame(MeteringDepthFixture& f, RenderPipelineInstan
         f.Rs->EmitForwardCommand(f.View, DrawCommand{}, ForwardDrawDepth::ColourPass);
     const std::vector<ViewTargetsRG> targets = {ViewTargetsRG{f.View, color, depth, {}}};
     const std::vector<Rendering::ViewDesc> views(f.Rs->Views().GetViews().begin(), f.Rs->Views().GetViews().end());
-    instance.Declare(frame, targets, views);
+    {
+        const Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        instance.Declare(frame, targets, views);
+        out.DeclareRequests = scope.Count();
+    }
 
     const RenderGraph::RGGraph& g = frame.Graph();
     std::set<RenderGraph::RGPassId> resolveWriters;
@@ -358,6 +365,13 @@ MeteringDepthFrame DeclareOneFrame(MeteringDepthFixture& f, RenderPipelineInstan
     frame.Execute();
     f.Device->WaitForIdle();
     return out;
+}
+
+MeteringDepthFrame DeclareOneFrame(MeteringDepthFixture& f, RenderPipelineInstance& instance, uint32_t index)
+{
+    FramePools pools(f.Device);
+    RenderGraph::RGFrame frame(f.Device, &pools.Persistent, &pools.Transient, &pools.Ring);
+    return DeclareOneFrame(f, instance, index, frame);
 }
 
 // The first frame registers the ocean's surface contributor and its material may compile over a few
@@ -543,6 +557,79 @@ TEST(RenderPipelineDeclareTests, WaterOutOfViewDeclaresNoPostOceanResolve)
 
 namespace
 {
+// Stands where the cloud passes stand in the rendergraph and keeps the name of the depth they get.
+struct CloudDepthReaderNode final : IRenderPipelineNode
+{
+    explicit CloudDepthReaderNode(std::string& read) : m_Read(read) {}
+    const char* GetTypeName() const override { return "CloudDepthReader"; }
+    bool Initialize(std::string, std::string, std::string*) override { return true; }
+    void DeclareForView(ViewDeclare& d) override
+    {
+        const RenderGraph::RGTexture depth = d.ResolveTexture("CloudSceneDepth");
+        const char* name = depth.IsValid() ? d.Frame.Graph().ResourceName(depth.Id) : nullptr;
+        m_Read = name ? name : "";
+    }
+
+  private:
+    std::string& m_Read;
+};
+
+// The depth the cloud passes get in a view with clouds, over the water or beside it.
+std::string CloudSceneDepth(MeteringDepthFixture& f, bool expectSurface)
+{
+    std::string read;
+    EXPECT_TRUE(f.Registry.Register("VolumetricCloudsParamsUpload",
+                                    [] { return std::make_unique<Nodes::VolumetricCloudsParamsUploadNode>(); }, true));
+    EXPECT_TRUE(f.Registry.Register("CloudDepthReader",
+                                    [&read] { return std::make_unique<CloudDepthReaderNode>(read); }, true));
+    PostProcessSettings pp{};
+    pp.CloudsRadius = 1000.0f;
+    pp.CloudsThickness = 100.0f;
+    pp.CloudsDensityMultiplier = 1.0f;
+    EXPECT_TRUE(pp.IsVolumetricCloudsActive());
+    f.Rs->Views().SetViewPostProcessOverride(f.View, pp);
+
+    RenderPipelineBlueprint blueprint = f.Blueprint(/*withOcean=*/true, /*withFog=*/false);
+    blueprint.passes.push_back(MeteringDepthFixture::Step(
+        "Clouds", "VolumetricCloudsParamsUpload",
+        R"({"id":"Clouds","type":"VolumetricCloudsParamsUpload","sceneDepth":"CloudSceneDepth"})"));
+    blueprint.passes.push_back(
+        MeteringDepthFixture::Step("Reader", "CloudDepthReader", R"({"id":"Reader","type":"CloudDepthReader"})"));
+    RenderPipelineInstance instance(*f.Rs, f.Registry);
+    instance.SetBlueprint(blueprint);
+    constexpr uint32_t kMaxFrames = 30;
+    bool surface = false;
+    for (uint32_t i = 0; i < kMaxFrames && !surface; ++i)
+        surface = DeclareOneFrame(f, instance, i).SurfaceDrawn;
+    EXPECT_EQ(surface, expectSurface);
+    return read;
+}
+} // namespace
+
+// Where the water draws in the view, the cloud passes take the depth with the water's surface in it.
+TEST(RenderPipelineDeclareTests, TheCloudsStandBehindTheWatersSurface)
+{
+    MeteringDepthFixture f;
+    if (!f.Up(/*waterCenterZ=*/150.0f, /*fog=*/false))
+        GTEST_SKIP() << "No Vulkan device available";
+    const std::string depth = CloudSceneDepth(f, /*expectSurface=*/true);
+    EXPECT_NE(depth.find("DepthResolvedPostOcean"), std::string::npos) << depth;
+    f.Down();
+}
+
+TEST(RenderPipelineDeclareTests, TheCloudsTakeTheViewDepthWhereNoWaterDraws)
+{
+    MeteringDepthFixture f;
+    if (!f.Up(/*waterCenterZ=*/-150.0f, /*fog=*/false))
+        GTEST_SKIP() << "No Vulkan device available";
+    const std::string depth = CloudSceneDepth(f, /*expectSurface=*/false);
+    EXPECT_NE(depth.find("DepthResolved"), std::string::npos) << depth;
+    EXPECT_EQ(depth.find("DepthResolvedPostOcean"), std::string::npos) << depth;
+    f.Down();
+}
+
+namespace
+{
 // The pipeline builds of a view paused from boot that sees the ocean: in its two paused frames and in its
 // first live frame, and whether the foam pipeline is warm when the pause ends.
 struct PausedOceanBuilds
@@ -553,6 +640,8 @@ struct PausedOceanBuilds
     // In the frame that registers the surface material: its base compile runs on a worker.
     bool SurfaceRegistered = false;
     bool SurfaceCompileOnWorker = false;
+    // In the same frame: the program that a sea without holes does not need compiles on a worker.
+    bool ClippedCompileOnWorker = false;
     // After the pause: the view's recorded submersion turns the underwater look on.
     bool UnderwaterAfterPause = false;
     // With the engine up, after the first frame: ready to show once the compile tasks return and before
@@ -593,6 +682,8 @@ std::string JoinedNames(const std::set<std::string>& names)
 // worker, and the material system reports its compiles to a load tracker. `UnderwaterLook` is the
 // authored underwater toggle. With `LiveFromBoot` the view draws its world from the first frame.
 // Without `DepthResolveStep` the pipeline has no depth resolve node before the ocean nodes.
+// `PortalOnScreen` puts an underwater volume 30 m ahead of the camera. With `HoldOptionalBuilds` only the builds
+// that hold a load run while the view is paused; a frame that needs another one waits for it and builds it.
 struct PausedOceanSetup
 {
     uint32_t Samples = 1;
@@ -604,22 +695,25 @@ struct PausedOceanSetup
     bool UnderwaterLook = false;
     bool LiveFromBoot = false;
     bool DepthResolveStep = true;
+    bool PortalOnScreen = false;
+    bool HoldOptionalBuilds = false;
 };
 
-// The GUID of the surface material of the view's world pass keywords.
-GUID SurfaceMaterialGuid(MeteringDepthFixture& f)
+// The GUID of the surface material of `program` for the view's world pass keywords. The view's sea has no hole, so
+// it draws the open program.
+GUID SurfaceMaterialGuid(MeteringDepthFixture& f, GameEngine::Ocean::OceanSurfaceProgram program =
+                                                      GameEngine::Ocean::OceanSurfaceProgram::Open)
 {
     const Rendering::MaterialKeyword passKeywords =
         f.Rs->Views().GetViewDeclaredWorldPassKeywords(f.View).value_or(Rendering::MaterialKeyword::None) &
         ~Rendering::MaterialKeyword::SSSRNormalRoughness;
-    return GameEngine::Ocean::OceanSurfaceMaterialGuid(passKeywords);
+    return GameEngine::Ocean::OceanSurfaceMaterialGuid(passKeywords, program);
 }
 
-// True when the surface material is registered and its base compile runs on a worker, so its
+// True when the surface material `guid` is registered and its base compile runs on a worker, so its
 // registering frame built no pipeline on the main thread.
-bool IsSurfaceCompileOnWorker(MeteringDepthFixture& f)
+bool IsSurfaceCompileOnWorker(MeteringDepthFixture& f, const GUID& guid)
 {
-    const GUID guid = SurfaceMaterialGuid(f);
     const Engine::Renderer::Material* material = f.Rs->Materials().Registry().Find(guid);
     return material && f.Rs->Materials().IsBaseCompileInFlight(guid) && !material->GetGraphicsPipelineId().IsValid();
 }
@@ -701,6 +795,9 @@ std::optional<PausedOceanBuilds> RunPausedOceanView(const PausedOceanSetup& setu
         params.Underwater = 1u;
         ocean.SetParams(params);
     }
+    if (setup.PortalOnScreen)
+        ocean.SetUnderwaterVolumes(
+            {{Mathematics::Vector3(0.0f, setup.CameraY, 30.0f), Mathematics::Vector3(4.0f, 4.0f, 4.0f)}});
     if (setup.FoamStepPending)
     {
         constexpr float kTick = 1.0f / 30.0f;
@@ -730,6 +827,9 @@ std::optional<PausedOceanBuilds> RunPausedOceanView(const PausedOceanSetup& setu
     std::optional<HeldPipelineBuilds> dispatcher;
     if (setup.LiveFromBoot && !setup.EngineUp)
         dispatcher.emplace(*f.Device, HeldPipelineBuilds::BlockingBuilds::RunAndCount);
+    std::optional<HeldPipelineBuilds> optionalBuilds;
+    if (setup.HoldOptionalBuilds)
+        optionalBuilds.emplace(*f.Device, HeldPipelineBuilds::BlockingBuilds::RunWithLoadBuilds);
 
     FramePools pools(f.Device);
     RenderGraph::RGFrame frame(f.Device, &pools.Persistent, &pools.Transient, &pools.Ring);
@@ -774,7 +874,9 @@ std::optional<PausedOceanBuilds> RunPausedOceanView(const PausedOceanSetup& setu
         if (!builds.SurfaceRegistered && f.Rs->Materials().Registry().Find(SurfaceMaterialGuid(f)))
         {
             builds.SurfaceRegistered = true;
-            builds.SurfaceCompileOnWorker = IsSurfaceCompileOnWorker(f);
+            builds.SurfaceCompileOnWorker = IsSurfaceCompileOnWorker(f, SurfaceMaterialGuid(f));
+            builds.ClippedCompileOnWorker = IsSurfaceCompileOnWorker(
+                f, SurfaceMaterialGuid(f, GameEngine::Ocean::OceanSurfaceProgram::Clipped));
         }
         const bool probeReadiness = setup.EngineUp && frameIndex == 0;
         if (probeReadiness)
@@ -801,6 +903,7 @@ std::optional<PausedOceanBuilds> RunPausedOceanView(const PausedOceanSetup& setu
     f.Rs->Views().SetViewWorldPaused(f.View, false);
     builds.FirstLiveFrame = declareFrame(2) - afterPause;
     dispatcher.reset();
+    optionalBuilds.reset();
     builds.Validation = f.Device->GetValidationStats();
     f.Down();
     return builds;
@@ -862,6 +965,7 @@ TEST(RenderPipelineDeclareTests, APausedViewCompilesTheOceanSurfaceMaterialOffTh
     if (!builds)
         GTEST_SKIP() << "No Vulkan device available";
     EXPECT_TRUE(builds->SurfaceCompileOnWorker) << "the paused frame compiled the surface material on the main thread";
+    EXPECT_TRUE(builds->ClippedCompileOnWorker) << "the pause does not build the program for a hole ahead";
     EXPECT_GE(builds->Paused, 2u) << "the paused frames build the view simulation and the surface";
     EXPECT_EQ(builds->FirstLiveFrame, 0u) << "the first live frame builds no ocean pipeline";
 }
@@ -879,7 +983,8 @@ TEST(RenderPipelineDeclareTests, APausedViewIsNotReadyToShowUntilItsOceanSurface
 }
 
 // The live draw registers the surface material with its base compile inline: the frame that
-// registers it has its pipeline, so a live view never draws a frame without water.
+// registers it has its pipeline, so a live view never draws a frame without water. The program for a
+// sea with holes, which this sea does not need, compiles on a worker from that frame on.
 TEST(RenderPipelineDeclareTests, ALiveViewCompilesTheOceanSurfaceMaterialInTheFrameThatRegistersIt)
 {
     const std::optional<PausedOceanBuilds> builds = RunPausedOceanView({.EngineUp = true, .LiveFromBoot = true});
@@ -887,6 +992,7 @@ TEST(RenderPipelineDeclareTests, ALiveViewCompilesTheOceanSurfaceMaterialInTheFr
         GTEST_SKIP() << "No Vulkan device available";
     ASSERT_TRUE(builds->SurfaceRegistered) << "the live frames drew no surface";
     EXPECT_FALSE(builds->SurfaceCompileOnWorker) << "the live draw left the surface material to a worker";
+    EXPECT_TRUE(builds->ClippedCompileOnWorker) << "the program for a hole is not built ahead, or on the main thread";
 }
 
 // A view that draws its world from boot over the ocean: the depth resolve and the ocean nodes ask for
@@ -928,10 +1034,24 @@ TEST(RenderPipelineDeclareTests, ALiveViewWithoutADepthResolveAsksForItsDepthCop
 TEST(RenderPipelineDeclareTests, APausedSubmergedViewWithTheUnderwaterLookRecordsItsSubmersion)
 {
     const std::optional<PausedOceanBuilds> builds =
-        RunPausedOceanView({.WaterCenterZ = -150.0f, .CameraY = -5.0f, .UnderwaterLook = true});
+        RunPausedOceanView({.WaterCenterZ = -150.0f, .CameraY = -5.0f, .UnderwaterLook = true,
+                            .HoldOptionalBuilds = true});
     if (!builds)
         GTEST_SKIP() << "No Vulkan device available";
     EXPECT_TRUE(builds->UnderwaterAfterPause) << "the paused frames recorded no submersion for the view";
+    EXPECT_EQ(builds->FirstLiveFrame, 0u) << "the first live frame builds no ocean pipeline";
+}
+
+// A dry view with an underwater portal on screen draws the underwater look in its first live frame, so the load
+// waits for the look's pipelines.
+TEST(RenderPipelineDeclareTests, APausedDryViewWithAPortalOnScreenHoldsTheLoadForTheUnderwaterLook)
+{
+    const std::optional<PausedOceanBuilds> builds = RunPausedOceanView(
+        {.WaterCenterZ = -150.0f, .UnderwaterLook = true, .PortalOnScreen = true, .HoldOptionalBuilds = true});
+    if (!builds)
+        GTEST_SKIP() << "No Vulkan device available";
+    EXPECT_FALSE(builds->UnderwaterAfterPause) << "control: the camera is dry";
+    EXPECT_EQ(builds->FirstLiveFrame, 0u) << "the first live frame builds a pipeline that held no load";
 }
 
 // Gameplay queries of the waves keep the wave simulation running with no water in view, so the pause
@@ -977,13 +1097,36 @@ MeteringDepthFrame DeclareWaterReaderFrame(MeteringDepthFixture& f, bool underwa
     RenderPipelineInstance instance(*f.Rs, f.Registry);
     instance.SetBlueprint(f.Blueprint(/*withOcean=*/true, /*withFog=*/false, /*withWorld=*/true));
     constexpr uint32_t kMaxFrames = 30;
+    FramePools pools(f.Device);
+    RenderGraph::RGFrame frame(f.Device, &pools.Persistent, &pools.Transient, &pools.Ring);
     MeteringDepthFrame last;
     for (uint32_t i = 0; i < kMaxFrames; ++i)
     {
-        last = DeclareOneFrame(f, instance, i);
+        last = DeclareOneFrame(f, instance, i, frame);
         if (last.SurfaceDrawn && (last.CompositeDeclared || !underwater) && (last.SprayDrawDeclared || !sprayEmits) &&
             (last.CausticsDeclared || !caustics))
+        {
+            if (underwater || caustics)
+            {
+                // Keep the first live frame for the depth checks. Reuse the graph as in the Player and let
+                // the first repeat grow its storage before checking the next two declarations.
+                DeclareOneFrame(f, instance, i + 1, frame);
+                const std::string prefix = underwater ? "Ocean.Underwater.View" : "Ocean.ReflectedCaustics.View";
+                const std::string viewId = std::to_string(static_cast<uint32_t>(f.View));
+                const std::string copy = prefix + viewId + ".SceneCopy";
+                for (uint32_t repeat = 2; repeat <= 3; ++repeat)
+                {
+                    const MeteringDepthFrame warm = DeclareOneFrame(f, instance, i + repeat, frame);
+                    EXPECT_TRUE(warm.SurfaceDrawn);
+                    EXPECT_TRUE(underwater ? warm.CompositeDeclared : warm.CausticsDeclared);
+                    EXPECT_TRUE(warm.ResourceNames.contains(copy)) << copy;
+                    EXPECT_TRUE(warm.ResourceNames.contains("Pipeline.AutoExposure.History.View" + viewId));
+                    if (Memory::Testing::kEngineAllocationsCounted)
+                        EXPECT_EQ(warm.DeclareRequests, 0u) << prefix << " repeat " << repeat;
+                }
+            }
             break;
+        }
     }
     return last;
 }

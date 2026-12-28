@@ -12,9 +12,11 @@
 //                      endless-line one line with no end
 //   `auth status`      Claude's login JSON (with an email and organization the row must not
 //                      show); authMethod "api_key" when ANTHROPIC_API_KEY is set; in mode
-//                      logged-out {"loggedIn":false}, exit 1
+//                      logged-out {"loggedIn":false}, exit 1; in mode no-login-status a line that is
+//                      not JSON, exit 1
 //   `login status`     on stderr, as Codex does: "Logged in using an API key - sk-proj-***FIXTURE";
-//                      in mode logged-out "Not logged in", exit 1
+//                      in mode logged-out "Not logged in", exit 1; in mode no-login-status another
+//                      line, exit 1
 //   `-p process.versions.node`
 //                      stands in for Node.js: "22.11.0", or "18.20.0" in mode old-node
 //   `sandbox ...`      stands in for Codex's sandbox probe: "CONNECTED" in mode sandbox-open
@@ -259,6 +261,11 @@ int main(int argc, char** argv)
     }
     if (first == "auth" && second == "status")
     {
+        if (Mode() == "no-login-status")
+        {
+            PrintLine("fixture: no login status");
+            return 1;
+        }
         if (loggedOut)
         {
             PrintLine(R"({"loggedIn":false,"authMethod":"none"})");
@@ -277,6 +284,11 @@ int main(int argc, char** argv)
     }
     if (first == "login" && second == "status")
     {
+        if (Mode() == "no-login-status")
+        {
+            std::fputs("fixture: no login status\n", stderr);
+            return 1;
+        }
         std::fputs(loggedOut ? "Not logged in\n" : "Logged in using an API key - sk-proj-***FIXTURE\n", stderr);
         return loggedOut ? 1 : 0;
     }

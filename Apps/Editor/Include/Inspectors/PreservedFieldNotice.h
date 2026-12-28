@@ -31,8 +31,8 @@ namespace GameEngine::Editor
 // It also carries the only way to resolve the disagreement in favour of the live value. A save
 // keeps the authored text while the field still holds exactly what it fell back to, and re-typing
 // that same value is by construction invisible — so "I want the fallback" cannot be expressed by
-// editing. Discarding is how it is expressed. The action marks the scene as changed through
-// `editorContext` (null: nothing to mark), then calls `onDiscarded`.
+// editing. Discarding is how it is expressed. The action is a step of the history of `editorContext`
+// (null: no history), then it calls `onDiscarded`.
 void AddPreservedFieldNotice(UIElement* parent, ECS::World& world, ECS::EntityHandle entity,
                              ECS::ComponentTypeId typeId, std::string_view fieldName,
                              const EditorContext* editorContext, std::function<void()> onDiscarded);

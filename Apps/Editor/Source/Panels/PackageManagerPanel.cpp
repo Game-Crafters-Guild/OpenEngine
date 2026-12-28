@@ -22,8 +22,7 @@ namespace
 {
 
 // Master (list) vs detail (controls) split. Detail is wider so its action
-// cluster has room — the "buttons don't fit" complaint came from cramming the
-// controls into the row width.
+// cluster has room: the buttons do not fit in the row width.
 constexpr float kListPaneWeight = 0.42f;
 constexpr float kDetailPaneWeight = 0.58f;
 constexpr size_t kGitCommitShortLen = 12;

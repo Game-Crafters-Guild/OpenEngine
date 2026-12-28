@@ -12,6 +12,7 @@
 #include "Platform/Process.h"
 #include "TestEnvVar.h"
 #include "TestTempDir.h"
+#include "Types/PathUtils.h"
 
 #include <gtest/gtest.h>
 
@@ -98,6 +99,25 @@ TEST(PlayerLog, OpeningTheLogLeavesAnotherProcessesLogIntact)
     for (const fs::path& other : otherLogs)
         EXPECT_EQ(ReadWholeFile(other), "another running copy\n") << other;
     EXPECT_NE(ReadWholeFile(ThisProcessLogFile(logsDirectory)).find("Player: log file"), std::string::npos);
+}
+
+// A game's name or the user's folder can hold letters that no single code page holds (Greek and Hebrew here). The
+// log file opens in that folder, as the path names it.
+TEST(PlayerLog, TheLogFileOpensInAFolderWithLettersOutsideTheCodePage)
+{
+    GameEngine::TestUtils::ScopedTempDir temp(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_player_log_letters"));
+    const fs::path logsDirectory = temp.Path() / GameEngine::PathFromUtf8("\xCE\xA9\xD7\x90") / "Logs";
+
+    std::vector<std::string> captured;
+    {
+        GameEngine::TestLog::ScopedEngineLogCapture capture(&captured);
+        Logger::DeferredSink& heldRecords = GameEngine::StartPlayerLog();
+        GameEngine::OpenPlayerLogFile(heldRecords, logsDirectory);
+        Logger::Log::Flush();
+    }
+
+    EXPECT_NE(ReadWholeFile(ThisProcessLogFile(logsDirectory)).find("Player: log file"), std::string::npos);
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(captured, "Player: cannot open the log file"), 0u);
 }
 
 // A read-only profile leaves the logs directory uncreatable. The Player must say

@@ -1,0 +1,31 @@
+/* StatusDot: an 8 px round mark. The state colors are the setup step marks' colors
+   (SetupStepList.css), so one state reads the same in every panel. */
+
+.status-dot {
+	width: 8px;
+	height: 8px;
+	min-width: 8px;
+	min-height: 8px;
+	flex-shrink: 0;
+	border-radius: 4px;
+}
+
+.status-dot.status-dot-idle {
+	background-color: var(--ui_color_text_dim);
+}
+
+.status-dot.status-dot-running {
+	background-color: var(--ui_color_accent_blue);
+}
+
+.status-dot.status-dot-ready {
+	background-color: var(--ui_color_accent_green);
+}
+
+.status-dot.status-dot-warning {
+	background-color: var(--ui_color_warning_text);
+}
+
+.status-dot.status-dot-failed {
+	background-color: var(--ui_color_error_text);
+}

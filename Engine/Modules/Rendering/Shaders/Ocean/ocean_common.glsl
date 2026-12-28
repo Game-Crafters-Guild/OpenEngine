@@ -10,6 +10,7 @@
 
 #include "Ocean/ocean_cascade_common.glsl"
 #include "Water/water_optics.glsl"
+#include "Includes/reverse_z.glsl"
 
 const float GE_OCEAN_GRAVITY = 9.81;
 const int   GE_OCEAN_MAX_GERSTNER = 16;
@@ -46,7 +47,7 @@ layout(std430, set = 2, binding = 1) readonly buffer OceanParamsBuffer
     float uChoppyScale;
     float uFresnelPower;
     uint  uWaveMode;          // legacy serialized mode; runtime shape uses FFT cascades
-    uint  uFFTCascadeCount;   // active FFT cascades (0 until the FFT runs)
+    uint  uFFTCascadeCount;   // physical layer count for the wavelength filter (0 selects Gerstner)
     vec4  _uDeadSkyColor;      // dead: superseded by uSkyBase/uSkyTowardsSun/uSkyAwayFromSun (kept for layout)
     vec4  uFoamColor;         // whitecap color
     float uReflectionStrength; // sky/planar reflection amount (scales the Fresnel blend)
@@ -89,7 +90,7 @@ layout(std430, set = 2, binding = 1) readonly buffer OceanParamsBuffer
     uint  uPlanarReflections;
     float uSkyDirectionality;
     float uPlanarReflectionStrength;
-    float uSurfacePad0;
+    uint  uFFTLayersToSum;
     float uSurfacePad1;
     // Refraction / depth-fog (Phase 4). Lane A: xyz = per-channel depth-fog
     // extinction; w = screen-space refraction distortion strength. Lane B:
@@ -456,9 +457,9 @@ vec2 OceanDepthGatherUV(vec2 screenUV, vec2 depthSize)
     return (floor(screenUV * depthSize - 0.5) + 1.0) / depthSize;
 }
 
-// 1 when the main view sees water at all four screen pixels nearest `screenUV`, else 0. `gatheredRawDepth` holds
-// their raw depths in textureGather order (x0 y1, x1 y1, x1 y0, x0 y0), y down the screen. Each pixel uses its own
-// ray: the linear eye depth of its opaque surface against that of the water plane at `waterHeightOverEye` over the eye.
+// 1 when the main view sees water at all four screen pixels nearest `screenUV`, else 0. `gatheredRawDepth` holds their
+// raw depths in textureGather order (x0 y1, x1 y1, x1 y0, x0 y0), y down the screen. A pixel sees water when its ray
+// meets the water plane in front of its opaque surface; a background pixel, when its ray meets the plane at all.
 float OceanScreenPixelsOverWater(vec2 screenUV, vec2 depthSize, vec4 gatheredRawDepth, OceanRayTerms terms,
                                  float waterHeightOverEye)
 {
@@ -474,13 +475,15 @@ float OceanScreenPixelsOverWater(vec2 screenUV, vec2 depthSize, vec4 gatheredRaw
     // On one ray the eye depth is proportional to the height over the eye, so the plane's eye depth is a ratio.
     vec4 waterEye = opaqueEye * waterHeightOverEye * w / up;
     vec4 overWater = OceanMirrorTexelsOverWater(opaqueEye, waterEye);
+    vec4 background = vec4(lessThanEqual(gatheredRawDepth, vec4(kReverseZClearFar)));
+    overWater = mix(overWater, vec4(greaterThan(waterEye, vec4(0.0))), background);
     return min(min(overWater.x, overWater.y), min(overWater.z, overWater.w));
 }
 
 // The water's ambient light: the procedural sky dome desaturated toward its
 // luminance (a real sky's diffuse fill is far less saturated than a flat blue
 // dome, and the blue x blue water product would otherwise crush red and green),
-// replaced by the environment irradiance as the IBL intensity rises. Shared by
+// replaced by the environment irradiance where a source has content. Shared by
 // the surface body and the spray droplets.
 vec3 OceanSkyAmbient()
 {
@@ -836,13 +839,28 @@ float OceanFFTMaxWavelength(uint cascade, uint cascadeCount)
     return (cascade + 1u == cascadeCount) ? worldSize : worldSize * 0.25;
 }
 
+// The longest wave in ordinary band c is 0.125 * 2^c m. A band at or below both cutoffs
+// has zero weight. Only the last physical band has a longer tail. Its weight still needs the full test.
+uint OceanFirstDisplacementBand(float minHorizontalWorldSize, float minVerticalWorldSize, uint count)
+{
+    float cutoff = min(minHorizontalWorldSize, minVerticalWorldSize);
+    uint eighthMeters = uint(clamp(cutoff / 0.125, 0.0, float(1u << GE_OCEAN_FFT_CASCADES)));
+    // Keep the addition unsigned for WGSL. For zero, the all-ones result wraps to zero.
+    uint first = uint(findMSB(eighthMeters)) + 1u;
+    return min(first, max(count, 1u) - 1u);
+}
+
 // Sum the FFT displacement cascades at `pointXZ`, relative to the view's sector (OceanFFTPatternUV). The render
-// passes a minimum wave size so sub-pixel bands do not shimmer as the camera moves; 0 keeps every cascade.
+// passes a minimum wave size so sub-pixel bands do not shimmer as the camera moves. Zero keeps every active band.
 vec3 OceanSampleDisplacementFilteredAniso(vec2 pointXZ, float minHorizontalWorldSize, float minVerticalWorldSize)
 {
     vec3 disp = vec3(0.0);
+    // Only the last physical layer includes the long waves. Empty layers can disappear
+    // from the global sum without changing that band or the independent local spectra.
     uint count = min(uFFTCascadeCount, uint(GE_OCEAN_FFT_CASCADES));
-    for (uint c = 0u; c < count; ++c)
+    uint layersToSum = min(count, uFFTLayersToSum);
+    uint first = OceanFirstDisplacementBand(minHorizontalWorldSize, minVerticalWorldSize, count);
+    for (uint c = first; c < layersToSum; ++c)
     {
         float worldSize = 0.5 * float(1u << c);
         float maxWavelength = OceanFFTMaxWavelength(c, count);
@@ -955,7 +973,8 @@ vec3 OceanSampleLocalFFTDisplacementFilteredAniso(vec2 pointXZ,
 #else
     vec3 disp = vec3(0.0);
     uint count = min(uFFTCascadeCount, uint(GE_OCEAN_FFT_CASCADES));
-    for (uint c = 0u; c < count; ++c)
+    uint first = OceanFirstDisplacementBand(minHorizontalWorldSize, minVerticalWorldSize, count);
+    for (uint c = first; c < count; ++c)
     {
         float worldSize = 0.5 * float(1u << c);
         float maxWavelength = OceanFFTMaxWavelength(c, count);

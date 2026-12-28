@@ -45,11 +45,13 @@ public:
         Composition, // entities, components or parents were added, removed or moved
         EnableState, // entities were only switched on or off: no entity, component or asset reference changed
         PlayBegan,   // Play began: the game's start hooks can have made entities; the scene's own entities are unchanged
-        PlayEnded    // Play ended: the scene is restored as it was before Play, and the entities that Play made are gone
+        PlayEnded,   // Play ended: the scene is as it was before Play, and the entities that Play made are gone
+        PrefabFile   // the file of a prefab went or came back: only what the views show of its instances changed
     };
 
     // A structural change of a world: entities created, destroyed, reparented or switched on or off.
-    // `change` tells a switch and the two ends of Play from the others. The event is not tied to a single component type.
+    // `change` tells a switch, the two ends of Play and a prefab file from the others. The event is not tied to a single
+    // component type.
     struct WorldStructureChangedEvent
     {
         ECS::World* world = nullptr;

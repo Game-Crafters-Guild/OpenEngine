@@ -164,7 +164,6 @@ TEST(SubtreeDirtyTests, FastPathFiresOnSteadyState)
 
     UIManager ui(dev);
     ui.SetRoot(std::move(root));
-    ui.SetSubtreeSkipEnabled(true);
     ui.SetUpdateProfilingEnabled(true);
 
     // Frame 0+1: warm up (first frame is all-fresh slow path, second frame
@@ -184,45 +183,6 @@ TEST(SubtreeDirtyTests, FastPathFiresOnSteadyState)
 
     EXPECT_GT(ui.GetLastSubtreeFastPathHits(), 0u)
         << "Fast path should have fired on the clean 'a' subtree while 'b' was dirty";
-}
-
-// With the Slice-2 fast path DISABLED at runtime, the counter must stay
-// at zero. Guards against an eligibility condition regressing and
-// accidentally re-enabling the fast path under an "off" setting.
-TEST(SubtreeDirtyTests, FastPathRespectsDisabledFlag)
-{
-    auto* dev = SharedHeadlessDevice();
-    if (!dev) GTEST_SKIP() << "Device init failed";
-    UIRegistration::RegisterBuiltInControls();
-
-    const std::string xml = R"(<uielement id='root'>
-        <uielement id='a' />
-    </uielement>)";
-    std::unique_ptr<UIElement> root;
-    ASSERT_TRUE(XMLParser::ParseLayoutFromString(xml, root));
-
-    UIManager ui(dev);
-    ui.SetRoot(std::move(root));
-    ui.SetSubtreeSkipEnabled(false);
-    ui.SetUpdateProfilingEnabled(true);
-
-    ui.Update(0.0f, /*interactive=*/true);
-    ui.Update(0.0f, /*interactive=*/true);
-
-    // A fully-clean tree is idle-gated (no BuildYogaRecursive at all), so
-    // force a heavy frame with a real dirty mark and observe that it still
-    // slow-paths under the disabled flag.
-    UIElement* r = ui.GetRootElement();
-    ASSERT_NE(r, nullptr);
-    UIElement* a = r->FindById("a"_sid);
-    ASSERT_NE(a, nullptr);
-    a->MarkDirty(UIElement::StyleDirty);
-    ui.Update(0.0f, /*interactive=*/true);
-
-    EXPECT_EQ(ui.GetLastSubtreeFastPathHits(), 0u)
-        << "Fast path must not fire when SubtreeSkipEnabled=false";
-    EXPECT_GT(ui.GetLastSubtreeSlowPathWalks(), 0u)
-        << "Slow path should have walked every BuildYogaRecursive call";
 }
 
 // Cross-portal propagation: dirt inside an externally-owned Mount target
@@ -306,7 +266,6 @@ TEST(SubtreeDirtyTests, MountHostFastPathsWhenTargetClean)
     UIManager ui(dev);
     ui.SetRoot(std::move(root));
     mount->SetTarget(targetOwner.get());
-    ui.SetSubtreeSkipEnabled(true);
     ui.SetUpdateProfilingEnabled(true);
 
     ui.Update(0.0f, /*interactive=*/true);
@@ -522,15 +481,11 @@ TEST(SubtreeDirtyTests, DisplayNoneDescendantClearsAncestorSubtreeDirty)
     EXPECT_FALSE(r->IsDirty(UIElement::SubtreeDirty));
 }
 
-// Regression: flipping an element's displayMode between None and visible
-// changes ctx.nodes size (descendants appear/disappear via the display:none
-// early-return) without ChildrenDirty firing on any element. The
-// IndicesAndClips-rebuild skip gate previously missed this case and reused
-// a stale nodeIndexByElement map. The fix tracks PrevDisplayModeNone on
-// RetainedYogaNode and bumps the structure-change counter on flip, which
-// forces the skip gate to rebuild. This test exercises a display-visibility
-// cycle and verifies hit-test stays correct for elements adjacent to the
-// display-flipping subtree.
+// Flipping an element's displayMode between None and visible changes ctx.nodes
+// size (descendants appear/disappear via the display:none early-return) without
+// ChildrenDirty firing on any element. PrevDisplayModeNone on RetainedYogaNode
+// bumps the structure-change counter on the flip instead. The elements beside
+// and inside the flipped subtree must stay reachable through a full cycle.
 TEST(SubtreeDirtyTests, DisplayNoneFlipRebuildsIndicesForAdjacentSiblings)
 {
     auto* dev = SharedHeadlessDevice();
@@ -553,7 +508,7 @@ TEST(SubtreeDirtyTests, DisplayNoneFlipRebuildsIndicesForAdjacentSiblings)
     UIManager ui(dev);
     ui.SetRoot(std::move(root));
 
-    // Warm up to a steady state so the IndicesAndClips skip gate is primed.
+    // Warm up to a steady state so the skip gates are primed.
     ui.Update(0.0f, true);
     ui.Update(0.0f, true);
     ui.Update(0.0f, true);
@@ -569,10 +524,7 @@ TEST(SubtreeDirtyTests, DisplayNoneFlipRebuildsIndicesForAdjacentSiblings)
     a->Style().Set(Style::Display, DisplayMode::None);
     ui.Update(0.0f, true);
 
-    // b must still be known to the manager — if the IndicesAndClips skip
-    // gate had wrongly fired, nodeIndexByElement might still have entries
-    // pointing at indices that no longer match ctx.nodes (because a1/a2/a3
-    // are gone but nodeIndexByElement wasn't rebuilt).
+    // The flip of 'a' must not touch 'b'.
     EXPECT_EQ(r->FindById("b"_sid), b);
     EXPECT_TRUE(b->IsEnabled());
 
@@ -583,8 +535,7 @@ TEST(SubtreeDirtyTests, DisplayNoneFlipRebuildsIndicesForAdjacentSiblings)
     EXPECT_EQ(r->FindById("a1"_sid), a->GetChildren()[0].get());
     EXPECT_EQ(r->FindById("a3"_sid), a->GetChildren()[2].get());
 
-    // One more steady-state frame to confirm the skip gate now reuses
-    // correctly-populated maps.
+    // One more steady-state frame, which the skip gates serve.
     ui.Update(0.0f, true);
     EXPECT_EQ(r->FindById("a2"_sid), a->GetChildren()[1].get());
     EXPECT_EQ(r->FindById("b"_sid), b);

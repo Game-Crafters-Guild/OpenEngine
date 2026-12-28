@@ -6,6 +6,7 @@
 #include "ECS/Entity.h" // ECS::EntityHandle
 #include "Mathematics/Curve.h" // Math::Curve, Math::CurveKey
 #include "Mathematics/Interpolation.h"
+#include "Rendering/Sky/SkyAerosol.h" // Rendering::SkyAerosol, Rendering::SkyAerosolPreset
 #include "Rendering/Sky/SkySettings.h" // Rendering::SkyBelowHorizonMode
 #include "Rendering/Sky/SkySystemConfig.h" // Rendering::SkySystemConfig
 #include "Rendering/Sky/SolarPath.h" // Rendering::kMarchEquinoxDay
@@ -140,8 +141,8 @@ enum class SkySunPathKind : uint8
 };
 
 /// Where the illuminance of the sun light the sky drives comes from. Light: the light's own Intensity,
-/// the author's clear-noon value, which the sky dims through the light's colour. Curve: the sky's
-/// SunIlluminanceCurve in lux over the day, which the sky writes into the light's Intensity.
+/// the Crisp-day overhead value dimmed through the light's color. Curve: the sky's SunIlluminanceCurve,
+/// the Crisp-day lux over the day; the sky dims it for haze and writes it into the light's Intensity.
 enum class SkySunIlluminanceSource : uint8
 {
     Light = 0,
@@ -247,6 +248,14 @@ struct SkyEnvironment {
     /// (sunset dims/reddens from the optical-depth integral, not from a baked multiplier). Leave at 0
     /// for the physical look; nudge +/- a couple of stops as a deliberate per-scene art override.
     float32 SkyExposureTrim = 0.0f;
+    /// Selects the atmosphere's aerosol preset (Pristine, CrispDay, TypicalDay, Hazy, or Custom).
+    /// CrispDay is the default clear sky. Custom reads AerosolOpticalDepth with continuous Angstrom
+    /// interpolation across the four presets.
+    Rendering::SkyAerosolPreset AerosolPreset = Rendering::SkyAerosolPreset::CrispDay;
+    /// Vertical aerosol optical depth at 550 nm (dimensionless, clamped to [0.005, 1.0]). Read
+    /// when AerosolPreset is Custom; kept in sync with the chosen preset's optical depth in the
+    /// editor.
+    float32 AerosolOpticalDepth = Rendering::SkyAerosol::kCrispDayOpticalDepth;
     /// Linear multiplier on the image-based-lighting (sky) ambient + reflections.
     /// 1 = physical; lower it to tame an over-bright/over-blue sky fill.
     float32 IblIntensity   = 1.0f;
@@ -273,12 +282,8 @@ struct SkyEnvironment {
     /// baked. A spherical planet always reads the sky of each point's own height and sun angle.
     bool IblHeightCorrection = false;
 
-    /// Three-color ambient gradient TINT (scene-linear RGB) multiplied into the diffuse
-    /// IBL irradiance ONLY (specular reflections stay physical). Blended by world-normal.y
-    /// as a three-way ramp: up -> Sky, horizontal -> Equator, down -> Ground. This
-    /// is the faithful bridge for Synty ER-style authored washes (purple/magenta/cyan) — a
-    /// non-destructive art tint over the physically baked irradiance, applied at IBL sampling
-    /// time (not baked, so editing it needs no re-bake). Default white = identity (no change).
+    /// Tints the light of the sky on a surface that looks up, linear; white changes nothing. Reflections keep their color.
+    // The three tints blend by the height of the normal, at the sample and not in the cube.
     ColorLinear AmbientTintSky{1.0f, 1.0f, 1.0f};
     ColorLinear AmbientTintEquator{1.0f, 1.0f, 1.0f};
     ColorLinear AmbientTintGround{1.0f, 1.0f, 1.0f};
@@ -422,9 +427,9 @@ struct SkyEnvironment {
     bool    DriveSunColor = true;
     /// Where the driven light's illuminance comes from (SkySunIlluminanceSource).
     SkySunIlluminanceSource SunIlluminanceSource = SkySunIlluminanceSource::Light;
-    /// The sun's illuminance on a surface facing it, in lux, over the day: keys in hours [0, 24),
-    /// interpolated in the log domain (SkySunDrive::CurveIlluminanceLux). Read while
-    /// SunIlluminanceSource is Curve and kept while it is not.
+    /// The sun's Crisp-day illuminance on a surface facing it, in lux, over the day: keys in hours [0, 24),
+    /// interpolated in the log domain (SkySunDrive::CurveIlluminanceLux). Read while SunIlluminanceSource
+    /// is Curve, dimmed for haze before writing into the light's Intensity, and kept while it is not.
     Math::Curve SunIlluminanceCurve = SkySunDrive::DefaultSunIlluminanceCurve();
     /// The moon's illuminance on a surface facing it, in lux, with a full moon high in the sky, in
     /// [0, kMoonlightIlluminanceMaxLux]. Absolute: dimming the sun leaves the night where it is. It
@@ -445,10 +450,9 @@ struct SkyEnvironment {
     float32 SunSize2D      = 1.0f;
     float32 SkyPan2D       = 0.0f;
 
-    /// Where the moon sits on the sun's daily circle (the sun's declination), as a fraction of a turn
-    /// of hour angle from the sun: 0=new moon, 0.25=first quarter, 0.5=full moon, 0.75=last quarter.
-    /// It is also the moon's phase: the disc's lit shape and its light (Krisciunas and Schaefer's
-    /// phase law, a quarter moon at 0.091 of full) both follow it.
+    /// Where the moon is on the ecliptic, as a fraction of a turn east of the sun: 0=new, 0.25=first
+    /// quarter, 0.5=full, 0.75=last quarter. With the date it sets the moon's height. It is also the
+    /// phase: the disc's lit shape and its light (Krisciunas and Schaefer's phase law) follow it.
     float32 MoonArcPosition = 0.5f;
     /// When true and `AnimateTimeOfDay`, advances MoonArcPosition over MoonCycleDays.
     bool AutoMoonArc = true;
@@ -458,9 +462,9 @@ struct SkyEnvironment {
     /// brightened or dimmed: its surface keeps the real moon's brightness at any size.
     float32 MoonSize = 2.39f;
     float32 MoonSize2D = 0.334f;
-    /// Stylistic trim on the moon disc's brightness, in EV (stops). 0 = the real moon's surface
-    /// brightness for the phase, at any drawn size; independent of SkyExposureTrim and of the camera
-    /// auto-exposure (the disc is too small to move the meter).
+    /// Stylistic trim on the moon disc against the sky, in EV (stops): 0 = the real moon's surface brightness
+    /// for the phase. On screen a ceiling holds the mean of its lit surface at about 2 stops over middle gray
+    /// (moon_disc.glsl). This trim and SkyExposureTrim act after the ceiling, in both directions.
     float32 MoonExposureEV = 0.0f;
     /// Falling stars (meteors) at night: stars of the star model that streak across the sky, each
     /// with its own path, speed and brightness (magnitude +1 to -3, the brightest brighter than any star).

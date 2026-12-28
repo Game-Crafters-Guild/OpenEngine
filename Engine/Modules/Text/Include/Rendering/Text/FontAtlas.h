@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include <array>
 #include <memory>
 #include <optional>
 #include <string>
@@ -25,6 +24,8 @@ struct TextMetrics
     float ascender = 0;
     float descender = 0;
     float baseline = 0; // equals ascender for typical top-origin layout
+    /// True when the resolved UAX #9 paragraph base direction is right-to-left.
+    bool isRightToLeft = false;
 };
 // A CSS `normal` line box. The face's line gap is included in height and split
 // as half-leading, so ascender is the baseline position within the box and
@@ -64,6 +65,11 @@ struct AtlasPixels
 // Forward declarations — defined in FontAtlas_Internal.h.
 struct ShapingOutput;
 struct ShapedWidthCache;
+namespace Detail
+{
+enum class ParagraphDirection : uint8_t;
+struct FontAtlasTestAccess;
+}
 
 // Out-of-line deleter so the unique_ptr<ShapedWidthCache> member never requires
 // the internal ShapedWidthCache definition in including TUs (MSVC instantiates
@@ -214,7 +220,9 @@ class FontAtlas
 
     // Shape text into glyph placements for the SDF UI renderer.
     // Output parameter pattern: caller provides ShapeResult& for vector reuse (zero alloc after warmup).
-    // Coordinates are Y-down with (originX, originY) at top-left of the line box.
+    // Coordinates are Y-down with (0, 0) at the top-left of the line box; every run
+    // (LTR, RTL, or mixed) emits glyphs in visual left-to-right order inside [0, metrics.width],
+    // and metrics.isRightToLeft reports the resolved UAX #9 paragraph direction.
     // The atlasPageIndex in each GlyphPlacement refers to field or color atlas pages
     // (check isColor to distinguish). Caller is responsible for mapping page indices
     // to GPU texture handles via UITextureRegistry.
@@ -275,6 +283,15 @@ class FontAtlas
                                float& outWinAscent, float& outWinDescent);
 
   private:
+    friend class TextLayout;
+    friend struct Detail::FontAtlasTestAccess;
+
+    // Shapes a single line using an explicit paragraph base direction so soft-wrapped
+    // lines keep their paragraph's BiDi context.
+    void ShapeTextWithParagraphDirection(std::string_view utf8, float pixelSize, ShapeResult& out,
+                                         uint32_t color, float letterSpacingPx,
+                                         Detail::ParagraphDirection paragraphDirection);
+
     struct AtlasPage
     {
         std::vector<uint8_t> pixels;
@@ -314,29 +331,15 @@ class FontAtlas
 
     bool EnsureSlugGlyphData(const std::vector<uint32_t>& glyphIds);
 
-    // Shared shaping helper: runs HarfBuzz (or ASCII fast path / FT fallback) to produce
-    // glyph IDs and per-glyph positioning. Output is in atlas-size pixels.
-    // letterSpacingPx (render px, see MeasureUtf8) is folded into the advance
-    // of each cluster's last glyph, the run's final cluster included, so every
-    // consumer of the advances sees tracked pen positions and their sum is the
-    // measured width.
-    // Returns the computed geometry scale factor (pixelSize / atlasPixelSize).
-    // No default for the spacing: the bug this argument exists to fix was a
-    // call site that silently measured without it.
-    float ShapeGlyphs(std::string_view utf8, float pixelSize, bool preferFastAscii,
-                      ShapingOutput& out, float letterSpacingPx);
+    // Shapes utf8 with HarfBuzz, or with one glyph for each code point when the face has no HarfBuzz font.
+    // Output is in atlas-size pixels. letterSpacingPx (render px) goes into each cluster's last advance,
+    // so the advances sum to the measured width. Returns pixelSize / atlasPixelSize.
+    float ShapeGlyphs(std::string_view utf8, float pixelSize, ShapingOutput& out, float letterSpacingPx,
+                      Detail::ParagraphDirection paragraphDirection);
 
   private:
     unsigned m_BasePixelSize = 0;
     bool m_IsFixedWidth = false;
-    // Fast ASCII caches (used for digit-heavy overlays).
-    // Values are at atlas generation size (m_AtlasPixelSize); geometryScale is applied later.
-    bool m_AsciiCacheValid = false;
-    bool m_AsciiKerningValid = false;
-    unsigned m_AsciiCachePixelSize = 0;
-    std::array<uint32_t, 128> m_AsciiGid{};        // ASCII codepoint -> glyph id (0 if missing)
-    std::array<float, 128> m_AsciiAdvancePx{};     // ASCII codepoint -> x advance (pixels, atlas size)
-    std::array<float, 128 * 128> m_AsciiKernPx{};  // pair kerning (pixels, atlas size), indexed [a*128+b]
 
 #if defined(GE_HAVE_FREETYPE)
     FreeTypeLib m_FtLib;

@@ -1,10 +1,12 @@
 // A color-grade band's hex field shows the band's tint as "#RRGGBB" in upper case, and a tint
 // pasted with spaces and lower-case digits sets the band offset of that tint.
 
+#include "ClipboardPlatform.h"
 #include "InspectorRegistry.h"
 #include "Inspectors/PostProcessEffects/ColorGradeEffectInspector.h"
 
 #include "Components/Rendering/PostProcessEffects/ColorGradeEffect.h"
+#include "Components/Transform.h"
 #include "Core/Engine.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
@@ -13,13 +15,11 @@
 #include "Scripting/ScriptsConfig.h"
 #include "UI/Controls/TextField.h"
 #include "UI/UIElement.h"
-#include "UI/UIPlatform.h"
 #include "UndoRedo/UndoRedoService.h"
 
 #include <cstring>
 #include <string>
 #include <string_view>
-#include <utility>
 
 #include <gtest/gtest.h>
 
@@ -45,22 +45,10 @@ TextField* FindFirstHexField(UIElement& element)
     return nullptr;
 }
 
-// A clipboard that holds one text, for a paste.
-class ClipboardPlatform final : public UI::IPlatformApi
-{
-public:
-    explicit ClipboardPlatform(std::string text) : m_Text(std::move(text)) {}
-    std::string GetClipboardText() const override { return m_Text; }
-    void SetClipboardText(const char* utf8) override { m_Text = utf8 ? utf8 : ""; }
-
-private:
-    std::string m_Text;
-};
-
 // Select all, then paste: the field gets the whole text in one edit, as a user types it in.
 void PasteOver(TextField& field, const std::string& text)
 {
-    ClipboardPlatform platform(text);
+    EditorTesting::ClipboardPlatform platform(text);
     field.OnKey(Input::kKeyCode_A, Input::kModControl, &platform);
     field.OnKey(Input::kKeyCode_V, Input::kModControl, &platform);
 }
@@ -91,14 +79,13 @@ protected:
         RegisterColorGradeEffectInspector();
         Grade grade{};
         std::memcpy(grade.ShadowsColor, kRedOffset, sizeof(kRedOffset));
-        Entity = World.Create(grade).GetHandle();
+        Entity = World.Create(Components::Transform{}, grade).GetHandle();
         InspectorContext context{};
         context.Parent = &Root;
         context.World = &World;
         context.Entity = Entity;
         context.Undo = &Undo;
-        const auto typeId = World.GetEntityArchetype(Entity)->GetSignature().GetComponents()[0];
-        InspectorFn* inspector = InspectorRegistry::Get().TryGetComponentInspector(typeId);
+        InspectorFn* inspector = InspectorRegistry::Get().TryGetComponentInspector<Grade>();
         ASSERT_NE(inspector, nullptr);
         (*inspector)(context);
     }

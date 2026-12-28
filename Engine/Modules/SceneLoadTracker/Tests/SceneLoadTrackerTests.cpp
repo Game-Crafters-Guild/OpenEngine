@@ -1,4 +1,5 @@
 #include "SceneLoadTracker/SceneLoadTracker.h"
+#include "SceneLoadTracker/SceneLoadProgress.h"
 
 #include "LogCapture.h"
 #include "Memory/AllocationCountScope.h"
@@ -10,6 +11,7 @@
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -368,6 +370,14 @@ Clock::time_point At(Clock::time_point start, double seconds)
 {
     return start + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(seconds));
 }
+
+// The report of a gate that gives its units: the number of its items says nothing of the time.
+SceneLoadTracker::GateReport WaitingForUnits(double units)
+{
+    SceneLoadTracker::GateReport report = WaitingFor(units > 0.0 ? 100'000 : 0);
+    report.Units = units;
+    return report;
+}
 } // namespace
 
 TEST(SceneLoadTracker, TheEstimateIsTheSlowestCategoryAndUnreportedWorkStopsAtNinetyPercent)
@@ -403,6 +413,277 @@ TEST(SceneLoadTracker, TheEstimateIsTheSlowestCategoryAndUnreportedWorkStopsAtNi
     modelsPending = 3;
     SceneLoadTrackerTestAccess::Tick(tracker, At(start, 12.0));
     EXPECT_DOUBLE_EQ(FindRow(tracker, "test.models")->SecondsRemaining, 1.0) << "a new wait starts its estimate again";
+}
+
+TEST(SceneLoadTracker, AGateIsReckonedAtTheRateAtWhichItsPendingFell)
+{
+    SceneLoadTracker tracker;
+    SceneLoadTracker::Category binds = tracker.RegisterCategory({.Id = "test.binds", .Label = "Loading textures"});
+    std::size_t pending = 200;
+    SceneLoadTracker::Gate gate = binds.RegisterGate([&pending] { return WaitingFor(pending); });
+    const Clock::time_point start = Clock::now();
+    SceneLoadTrackerTestAccess::Tick(tracker, start);
+    EXPECT_DOUBLE_EQ(tracker.GetStatus().SecondsRemaining, 1.0) << "nothing has gone yet";
+
+    // One item goes in every fifth frame of 0.05 s: 0.25 s an item, not 0.05 s.
+    for (int frame = 1; frame <= 100; ++frame)
+    {
+        pending -= frame % 5 == 0 ? 1 : 0;
+        SceneLoadTrackerTestAccess::Tick(tracker, At(start, 0.05 * frame));
+    }
+    EXPECT_NEAR(tracker.GetStatus().SecondsRemaining, 45.0, 1e-6) << "180 items at 0.25 s";
+
+    // The disk gives nothing for 30 s. The pause counts for one second: 21 items in 6 s.
+    SceneLoadTrackerTestAccess::Tick(tracker, At(start, 35.0));
+    EXPECT_NEAR(tracker.GetStatus().SecondsRemaining, 45.0, 1e-6) << "a pause alone changes no rate";
+    pending -= 1;
+    SceneLoadTrackerTestAccess::Tick(tracker, At(start, 35.05));
+    EXPECT_NEAR(tracker.GetStatus().SecondsRemaining, 179.0 * 6.0 / 21.0, 1e-6);
+}
+
+TEST(SceneLoadTracker, AGateThatGivesItsUnitsStartsAtTheSeedAndFollowsTheMeasuredRate)
+{
+    SceneLoadTracker tracker;
+    SceneLoadTracker::Category resolve = tracker.RegisterCategory(
+        {.Id = "test.resolve", .Label = "Preparing the scene", .DefaultSecondsPerUnit = 0.01});
+    double units = 1000.0;
+    SceneLoadTracker::Gate gate = resolve.RegisterGate([&units] { return WaitingForUnits(units); });
+    const Clock::time_point start = Clock::now();
+    SceneLoadTrackerTestAccess::Tick(tracker, start);
+    EXPECT_NEAR(tracker.GetStatus().SecondsRemaining, 10.0, 1e-9) << "1,000 units at the seed";
+
+    // This machine takes 0.02 s a unit. The seed fades as more is measured.
+    for (int step = 1; step <= 160; ++step)
+    {
+        units -= 5.0;
+        SceneLoadTrackerTestAccess::Tick(tracker, At(start, 0.1 * step));
+    }
+    EXPECT_GT(tracker.GetStatus().SecondsRemaining, 3.5);
+    EXPECT_LE(tracker.GetStatus().SecondsRemaining, 4.0) << "200 units at 0.02 s";
+}
+
+TEST(SceneLoadTracker, AGateWhoseUnitsAreNotFiniteIsReckonedByItsPending)
+{
+    for (const double given : {std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()})
+    {
+        SCOPED_TRACE(given);
+        SceneLoadTracker tracker;
+        SceneLoadTracker::Category resolve = tracker.RegisterCategory(
+            {.Id = "test.resolve", .Label = "Preparing the scene", .DefaultSecondsPerUnit = 0.01});
+        SceneLoadTracker::GateReport report = WaitingFor(3);
+        report.Units = given;
+        SceneLoadTracker::Gate gate = resolve.RegisterGate([&report] { return report; });
+        const Clock::time_point start = Clock::now();
+        SceneLoadTrackerTestAccess::Tick(tracker, start);
+        EXPECT_DOUBLE_EQ(tracker.GetStatus().SecondsRemaining, 1.0) << "a gate that gives no units";
+
+        report.Units = 1000.0;
+        SceneLoadTrackerTestAccess::Tick(tracker, At(start, 0.1));
+        EXPECT_NEAR(tracker.GetStatus().SecondsRemaining, 10.0, 1e-9) << "1,000 units at the seed";
+    }
+}
+
+TEST(SceneLoadTracker, AGateThatIsRegisteredAgainDoesNotCountTheDroppedWorkAsDone)
+{
+    SceneLoadTracker tracker;
+    SceneLoadTracker::Category resolve = tracker.RegisterCategory(
+        {.Id = "test.resolve", .Label = "Preparing the scene", .DefaultSecondsPerUnit = 0.01});
+    double units = 1000.0;
+    const auto evaluate = [&units] { return WaitingForUnits(units); };
+    SceneLoadTracker::Gate gate = resolve.RegisterGate(evaluate);
+    const Clock::time_point start = Clock::now();
+    SceneLoadTrackerTestAccess::Tick(tracker, start);
+    ASSERT_NEAR(tracker.GetStatus().SecondsRemaining, 10.0, 1e-9);
+
+    units = 100.0;
+    gate = resolve.RegisterGate(evaluate);
+    SceneLoadTrackerTestAccess::Tick(tracker, At(start, 0.1));
+    EXPECT_NEAR(tracker.GetStatus().SecondsRemaining, 1.0, 1e-9) << "the 100 units that are left, at the seed";
+    EXPECT_EQ(FindRow(tracker, "test.resolve")->WaitingGates, 1u) << "the first gate is released";
+}
+
+TEST(SceneLoadTracker, TheBarOfALongResolveFollowsItsWorkAlsoAfterALongRead)
+{
+    using Stage = SceneLoadProgress::Stage;
+    SceneLoadTracker tracker;
+    SceneLoadTracker::Category reads = tracker.RegisterCategory({.Id = "test.read", .Label = "Reading the scene"});
+    SceneLoadTracker::Category resolve = tracker.RegisterCategory(
+        {.Id = "test.resolve", .Label = "Preparing the scene", .DefaultSecondsPerUnit = 0.01});
+    double units = 0.0;
+    SceneLoadTracker::Gate gate = resolve.RegisterGate([&units] { return WaitingForUnits(units); });
+    SceneLoadTracker::WorkTicket read = reads.BeginWork(tracker.Intern("Scenes/A.scene"), 1.0);
+    read.Start();
+    const Clock::time_point start = Clock::now();
+    SceneLoadProgress bar(start);
+    const auto frame = [&](double seconds, Stage stage)
+    {
+        SceneLoadTrackerTestAccess::Tick(tracker, At(start, seconds));
+        bar.Update(At(start, seconds), tracker.GetStatus().SecondsRemaining, stage);
+    };
+    for (int step = 1; step <= 30; ++step)
+        frame(0.1 * step, Stage::Reading);
+    EXPECT_LE(bar.Progress(), SceneLoadProgress::kMostWhileReading) << "3 s of the read, and nothing of the work after it";
+
+    read.Complete();
+    units = 3000.0;
+    for (int step = 0; step < 300; ++step)
+    {
+        frame(3.1 + 0.1 * step, Stage::Resolving);
+        if (step % 60 == 0)
+            EXPECT_NEAR(bar.Progress(), 0.1 + 0.9 * step / 300.0, 0.05) << "after " << step / 10 << " of the 30 s";
+        units -= 9.99;
+    }
+}
+
+TEST(SceneLoadTracker, AnItemThatTakesLongIsNotReckonedAsAlmostDone)
+{
+    SceneLoadTracker tracker;
+    SceneLoadTracker::Category resolve = tracker.RegisterCategory(
+        {.Id = "test.resolve", .Label = "Preparing the scene", .DefaultSecondsPerUnit = 0.01});
+    SceneLoadTracker::Gate gate = resolve.RegisterGate([] { return WaitingForUnits(1.0); });
+    const Clock::time_point start = Clock::now();
+    SceneLoadProgress bar(start);
+    for (int step = 0; step <= 100; ++step)
+    {
+        SceneLoadTrackerTestAccess::Tick(tracker, At(start, 0.1 * step));
+        bar.Update(At(start, 0.1 * step), tracker.GetStatus().SecondsRemaining, SceneLoadProgress::Stage::Resolving);
+        if (step == 0)
+            EXPECT_NEAR(tracker.GetStatus().SecondsRemaining, 0.01, 1e-9) << "one unit at the seed";
+    }
+    EXPECT_NEAR(tracker.GetStatus().SecondsRemaining, 10.0, 1e-6) << "as long again as the 10 s that it took so far";
+    EXPECT_LT(bar.Progress(), 0.6);
+}
+
+TEST(SceneLoadTracker, ACachedLoadAfterASlowOneIsReckonedAtItsOwnRate)
+{
+    SceneLoadTracker tracker;
+    SceneLoadTracker::Category resolve = tracker.RegisterCategory(
+        {.Id = "test.resolve", .Label = "Preparing the scene", .DefaultSecondsPerUnit = 0.01});
+    double units = 2000.0;
+    SceneLoadTracker::Gate gate = resolve.RegisterGate([&units] { return WaitingForUnits(units); });
+    const Clock::time_point start = Clock::now();
+    for (int step = 0; step <= 400; ++step, units -= 5.0)
+        SceneLoadTrackerTestAccess::Tick(tracker, At(start, 0.1 * step));
+    ASSERT_TRUE(tracker.IsReadyToShow()) << "the slow load took 40 s";
+
+    // The same units again, all in the cache: 27 of them in each frame of 0.016 s, so 1.2 s in all.
+    units = 2000.0;
+    const Clock::time_point second = At(start, 60.0);
+    SceneLoadProgress bar(second);
+    for (int step = 0; units > 0.0; ++step, units -= 27.0)
+    {
+        SceneLoadTrackerTestAccess::Tick(tracker, At(second, 0.016 * step));
+        bar.Update(At(second, 0.016 * step), tracker.GetStatus().SecondsRemaining, SceneLoadProgress::Stage::Resolving);
+    }
+    EXPECT_FALSE(bar.IsProgressShown()) << "a load of 1.2 s shows no bar";
+}
+
+TEST(SceneLoadTracker, CacheHitsDoNotStandForTheCompilesAfterThem)
+{
+    SceneLoadTracker tracker;
+    SceneLoadTracker::Category compiles =
+        tracker.RegisterCategory({.Id = "test.compile", .Label = "Compiling shaders", .DefaultSecondsPerUnit = 0.1});
+    const StringId name = tracker.Intern("Rock.material");
+    const Clock::time_point start = Clock::now();
+    double seconds = 0.0;
+    SceneLoadTrackerTestAccess::Tick(tracker, start);
+    const auto complete = [&](int count, double secondsEach)
+    {
+        for (int ticket = 0; ticket < count; ++ticket)
+        {
+            SceneLoadTracker::WorkTicket work = compiles.BeginWork(name, 1.0);
+            work.Start();
+            work.Complete();
+            seconds += secondsEach;
+            SceneLoadTrackerTestAccess::Tick(tracker, At(start, seconds));
+        }
+    };
+    complete(2000, 0.001);
+    complete(128, 0.5);
+    SceneLoadTracker::WorkTicket next = compiles.BeginWork(name, 1.0);
+    SceneLoadTrackerTestAccess::Tick(tracker, At(start, seconds));
+    EXPECT_GT(tracker.GetStatus().SecondsRemaining, 0.4) << "2,000 hits of 1 ms, then 128 compiles of 0.5 s";
+    EXPECT_LE(tracker.GetStatus().SecondsRemaining, 0.5);
+}
+
+// A category that counts megabytes: 64 tickets of 0.01 units and 2 ms are 0.64 units and 0.13 s.
+TEST(SceneLoadTracker, TheRateOfManySmallTicketsReplacesTheSeed)
+{
+    SceneLoadTracker tracker;
+    SceneLoadTracker::Category copies =
+        tracker.RegisterCategory({.Id = "test.copy", .Label = "Copying", .DefaultSecondsPerUnit = 1.0});
+    const StringId name = tracker.Intern("Textures/Grass.png");
+    const Clock::time_point start = Clock::now();
+    SceneLoadTracker::WorkTicket next = copies.BeginWork(name, 10.0);
+    SceneLoadTrackerTestAccess::Tick(tracker, start);
+    const auto complete = [&](int ticket)
+    {
+        SceneLoadTracker::WorkTicket work = copies.BeginWork(name, 0.01);
+        work.Start();
+        work.Complete();
+        SceneLoadTrackerTestAccess::Tick(tracker, At(start, 0.002 * ticket));
+    };
+    for (int ticket = 1; ticket < 64; ++ticket)
+        complete(ticket);
+    EXPECT_NEAR(tracker.GetStatus().SecondsRemaining, 10.0, 1e-9) << "10 units at the seed";
+    complete(64);
+    EXPECT_NEAR(tracker.GetStatus().SecondsRemaining, 2.0, 1e-6) << "10 units at 0.2 s";
+}
+
+TEST(SceneLoadTracker, ATicketWhoseUnitsAreNotFiniteHoldsAndLeavesTheEstimateOfTheOthers)
+{
+    for (const double given : {std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()})
+    {
+        SCOPED_TRACE(given);
+        SceneLoadTracker tracker;
+        SceneLoadTracker::Category reads =
+            tracker.RegisterCategory({.Id = "test.read", .Label = "Reading", .DefaultSecondsPerUnit = 0.5});
+        const StringId name = tracker.Intern("Scenes/A.scene");
+        SceneLoadTracker::WorkTicket work = reads.BeginWork(name, given);
+        const Clock::time_point start = Clock::now();
+        SceneLoadTrackerTestAccess::Tick(tracker, start);
+        EXPECT_FALSE(tracker.IsReadyToShow());
+        EXPECT_EQ(tracker.GetStatus().SecondsRemaining, 0.0);
+
+        work.Complete();
+        SceneLoadTracker::WorkTicket next = reads.BeginWork(name, 4.0);
+        SceneLoadTrackerTestAccess::Tick(tracker, At(start, 0.1));
+        EXPECT_DOUBLE_EQ(FindRow(tracker, "test.read")->RemainingUnits, 4.0);
+        EXPECT_DOUBLE_EQ(tracker.GetStatus().SecondsRemaining, 2.0) << "4 units at the seed";
+    }
+}
+
+TEST(SceneLoadTracker, ACategoryWhoseDefaultIsNotFiniteTakesTheTrackersOwn)
+{
+    SceneLoadTracker tracker;
+    SceneLoadTracker::Category reads = tracker.RegisterCategory(
+        {.Id = "test.read", .Label = "Reading", .DefaultSecondsPerUnit = std::numeric_limits<double>::infinity()});
+    SceneLoadTracker::WorkTicket work = reads.BeginWork(tracker.Intern("Scenes/A.scene"), 4.0);
+    SceneLoadTrackerTestAccess::Tick(tracker, Clock::now());
+    EXPECT_DOUBLE_EQ(tracker.GetStatus().SecondsRemaining, 0.4) << "4 units at 0.1 s";
+}
+
+TEST(SceneLoadTracker, ATicketWithNoUnitsAddsNoTimeToTheMeasuredRate)
+{
+    SceneLoadTracker tracker;
+    SceneLoadTracker::Category reads =
+        tracker.RegisterCategory({.Id = "test.read", .Label = "Reading", .DefaultSecondsPerUnit = 0.2});
+    const StringId name = tracker.Intern("Scenes/A.scene");
+    const Clock::time_point start = Clock::now();
+    SceneLoadTracker::WorkTicket empty = reads.BeginWork(name, 0.0);
+    empty.Start();
+    SceneLoadTrackerTestAccess::Tick(tracker, start);
+    SceneLoadTrackerTestAccess::Tick(tracker, At(start, 10.0));
+    empty.Complete();
+
+    SceneLoadTracker::WorkTicket read = reads.BeginWork(name, 1.0);
+    read.Start();
+    SceneLoadTrackerTestAccess::Tick(tracker, At(start, 10.3));
+    SceneLoadTrackerTestAccess::Tick(tracker, At(start, 10.6));
+    read.Complete();
+    SceneLoadTracker::WorkTicket next = reads.BeginWork(name, 1.0);
+    SceneLoadTrackerTestAccess::Tick(tracker, At(start, 10.9));
+    EXPECT_NEAR(tracker.GetStatus().SecondsRemaining, 0.6, 1e-6) << "the 0.6 s that the read ran, without the 10 s";
 }
 
 TEST(SceneLoadTracker, AWarmLoadAfterAColdOneCountsOnlyItsOwnWork)
@@ -525,4 +806,48 @@ TEST(SceneLoadTracker, TicketsThatRunTogetherCountTheirTimeOnce)
     SceneLoadTrackerTestAccess::Tick(tracker, At(start, 2.5));
     EXPECT_NEAR(tracker.GetStatus().SecondsRemaining, 1.0, 1e-6)
         << "1 s per unit: the 2 s of frames over the 2 units, not 2 s for each ticket";
+}
+
+// WorkMoves counts the Ticks at which held work moved: a settled Frame ticket and a fall of the gates'
+// pending work add one each. A Background ticket adds none, and so do a rise of pending work and a gate that
+// clears for one Tick and then waits again. PipelinesToBuild counts only the open Frame tickets of a Pipelines
+// category.
+TEST(SceneLoadTracker, WorkMovesCountHeldWorkThatMovedAndNoGateThatWaitsAgain)
+{
+    SceneLoadTracker tracker;
+    SceneLoadTracker::Category builds =
+        tracker.RegisterCategory({.Id = "gpu.pipeline", .Unit = SceneLoadTracker::CostUnit::Pipelines});
+    std::size_t pending = 2;
+    SceneLoadTracker::Gate gate = builds.RegisterGate([&pending] { return WaitingFor(pending); });
+    SceneLoadTracker::WorkTicket frame = builds.BeginWork(tracker.Intern("frame build"), 1.0);
+    SceneLoadTracker::WorkTicket background =
+        builds.BeginWork(tracker.Intern("background build"), 1.0, SceneLoadTracker::Need::Background);
+    const Clock::time_point start = Clock::now();
+    int second = 0;
+    const auto tick = [&]
+    {
+        SceneLoadTrackerTestAccess::Tick(tracker, start + std::chrono::seconds(second++));
+        return tracker.GetStatus().WorkMoves;
+    };
+
+    const uint64_t first = tick();
+    EXPECT_EQ(tracker.GetStatus().PipelinesToBuild, 1u) << "a Background ticket is no pipeline to build";
+    background.Complete();
+    EXPECT_EQ(tick(), first) << "a Background ticket holds no work";
+    pending = 3;
+    EXPECT_EQ(tick(), first) << "a rise of pending work is no move";
+    pending = 1;
+    EXPECT_EQ(tick(), first + 1) << "the gate's pending work fell";
+    frame.Complete();
+    EXPECT_EQ(tick(), first + 2) << "a Frame ticket completed";
+    EXPECT_EQ(tracker.GetStatus().PipelinesToBuild, 0u);
+    for (int again = 0; again < 3; ++again)
+    {
+        pending = 0;
+        tick();
+        ASSERT_TRUE(tracker.IsReadyToShow());
+        pending = 1;
+        tick();
+    }
+    EXPECT_EQ(tracker.GetStatus().WorkMoves, first + 2) << "a gate that waits again moved no work";
 }

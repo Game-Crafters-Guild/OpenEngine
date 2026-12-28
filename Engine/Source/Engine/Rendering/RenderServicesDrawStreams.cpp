@@ -291,8 +291,9 @@ void RenderServices::EmitProducerForwardCommandsForView(Rendering::ViewId viewId
     pv.ForwardSampledBufferRG.clear();
     pv.ForwardSampledFor = {};
     pv.ForwardDrawsWritingDepth = 0;
-    // The prepass heads ride with the forward draws they belong to.
+    // The prepass and motion heads ride with the forward draws they belong to.
     pv.DepthCommands[static_cast<size_t>(DepthPassType::Prepass)].clear();
+    pv.DepthCommands[static_cast<size_t>(DepthPassType::DeformationMotion)].clear();
     pv.NonOccludingPrepassHeads.clear();
     pv.NonOccludingPrepassDeclared = false;
 

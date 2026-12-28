@@ -23,6 +23,7 @@ add_executable(LoggerAsyncTests
     FileSinkFormatTests.cpp
     FileSinkRotationTests.cpp
     FileSinkOpenFailureTests.cpp
+    ConsoleSinkFormatAndColorTests.cpp
     LoggerCrashFlushTests.cpp
     RingBufferSinkQueryTests.cpp
     StdLibraryHardeningTests.cpp
@@ -91,6 +92,14 @@ if(WIN32)
     add_dependencies(LoggerAsyncTests DbgHelpSearchPathProbe)
     # The walk from a fault's context and the crash dump writer.
     target_sources(LoggerAsyncTests PRIVATE CrashReportTests.cpp)
+
+    # Child fixture for ConsoleSinkTests: logs through a ConsoleSink in a pseudo console or into a pipe.
+    add_executable(ConsoleSinkProbe ConsoleSinkProbe.cpp)
+    target_link_libraries(ConsoleSinkProbe PRIVATE Logger)
+    target_compile_features(ConsoleSinkProbe PRIVATE cxx_std_20)
+    ge_set_output_tests(ConsoleSinkProbe)
+    target_sources(LoggerAsyncTests PRIVATE ConsoleSinkTests.cpp)
+    add_dependencies(LoggerAsyncTests ConsoleSinkProbe)
 endif()
 
 add_executable(LoggerChannelBenchmark LogChannelBenchmark.cpp)

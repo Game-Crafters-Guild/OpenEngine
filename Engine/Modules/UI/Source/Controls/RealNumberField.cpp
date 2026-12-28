@@ -29,7 +29,7 @@ float32 DragToChangeDelta(UIElement* element, float32 deltaX)
 
 bool DragToChangeSnapsToWholeNumbers(UIElement* element)
 {
-    return Input::IsPrimaryShortcutModifier(DragModifierKeys(element));
+    return Input::IsPrimaryModifierHeld(DragModifierKeys(element));
 }
 
 } // namespace GameEngine::RealNumberFieldDetail

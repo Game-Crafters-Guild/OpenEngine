@@ -26,11 +26,11 @@ namespace GameEngine
     ENTRY(kLodGenerateMetaKey, Model, "assets.lod.generate") \
     ENTRY(kLodImpostorMetaKey, Model, "assets.lod.impostor") \
     ENTRY(kLodRatiosMetaKey, Model, "assets.lod.ratios") \
-    ENTRY(kLodSkinnedMetaKey, Model, "assets.lod.skinned") \
     ENTRY(kLodSlot1MetaKey, Model, "assets.lod.slot1") \
     ENTRY(kLodSlot2MetaKey, Model, "assets.lod.slot2") \
     ENTRY(kLodSlot3MetaKey, Model, "assets.lod.slot3") \
     ENTRY(kLodUseGlobalMetaKey, Model, "assets.lod.useGlobal") \
+    ENTRY(kModelEmbeddedTextureUsesMetaKey, Model, "assets.model.embeddedTextureUses") \
     ENTRY(kModelMaterialSlotsMetaKey, Model, "assets.model.materialSlots") \
     ENTRY(kModelRigKindMetaKey, Model, "assets.model.rigKind") \
     ENTRY(kModelHumanoidRigMetaKey, Model, "assets.model.humanoidRig") \

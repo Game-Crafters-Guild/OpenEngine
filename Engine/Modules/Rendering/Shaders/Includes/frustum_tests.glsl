@@ -1,22 +1,28 @@
 // Frustum tests over the six planes of Rendering::ExtractFrustumPlanes (left, right, bottom, top, near, far).
 // A plane is (unit inward normal, d); p is inside when dot(n, p) + d >= 0. Reverse-Z: near = row3 - row2, far = row2.
-// A test returns true only when the bound is wholly outside one plane.
+// A sphere or box is culled only when wholly outside a plane.
 #ifndef GE_FRUSTUM_TESTS_GLSL
 #define GE_FRUSTUM_TESTS_GLSL
 
 // The host tests compile this block as C++ (GlslShim.h): literals take `f` and no swizzles.
 // GE_SHARED_FRUSTUM_TESTS_BEGIN
-// The negation of Rendering::TestSphereFrustum (Rendering/Common/Frustum.h) without its 1.5x
-// radius inflation: a kernel scales the radius by its own margin before the call.
-bool SphereOutsideFrustum(vec3 center, float radius, vec4 planes[6])
+// Nonzero results participate in visibility history. The outer band keeps LOD
+// selection and fades current without issuing a draw for an offscreen mesh.
+const uint kVisibilityLodOnly = 2u;
+
+uint SphereFrustumVisibility(vec3 center, float radius, float drawRadius, vec4 planes[6])
 {
+    uint visibility = 1u;
     for (int i = 0; i < 6; ++i)
     {
         vec4 plane = planes[i];
-        if (dot(center, vec3(plane.x, plane.y, plane.z)) + plane.w < -radius)
-            return true;
+        float distanceToPlane = dot(center, vec3(plane.x, plane.y, plane.z)) + plane.w;
+        if (distanceToPlane < -radius)
+            return 0u;
+        if (distanceToPlane < -drawRadius)
+            visibility = kVisibilityLodOnly;
     }
-    return false;
+    return visibility;
 }
 
 // The negation of Rendering::TestAabbFrustum. The box corner farthest along each normal decides:
@@ -37,7 +43,7 @@ bool AabbOutsideFrustum(vec3 boxMin, vec3 boxMax, vec4 planes[6])
 
 // The six planes of Rendering::ExtractFrustumPlanes, in its order, from a column-major view-projection.
 // They are not normalized, unlike the unit planes that the tests above take: a sign test reads them
-// as they are, and SphereOutsideFrustum needs unit planes.
+// as they are, and SphereFrustumVisibility needs unit planes.
 void FrustumPlanesFromViewProjection(mat4 viewProjection, out vec4 planes[6])
 {
     vec4 column0 = viewProjection[0];

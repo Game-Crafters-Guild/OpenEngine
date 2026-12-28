@@ -6,7 +6,9 @@
 #include "UI/Controls/TreeView.h"
 
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace GameEngine {
@@ -44,11 +46,25 @@ public:
      *  empty where the category declares none. Each refresh fills it before a registry id reaches the tree. */
     const std::vector<std::string>& GetRegistryRowClasses() const { return m_RegistryRowClasses; }
 
+    /** Resolves a Settings page id (registered in EditorSettingsRegistry, built
+     *  into the Settings tree, or a registered VCS provider tab) to its
+     *  SettingsCategory, or std::nullopt when no page has that id. */
+    static std::optional<SettingsCategory> ResolvePageId(std::string_view pageId);
+
+    /** Every valid Settings page id accepted by ResolvePageId, sorted and deduplicated. */
+    static std::vector<std::string> ListPageIds();
+
 private:
     struct TreeNode {
         std::string Label;
         std::vector<TreeId> Children;
         bool Expandable = false;
+    };
+
+    struct RegistryParentLink {
+        std::string CategoryId;
+        std::string ParentCategoryId;
+        uint32_t Group = 0;
     };
 
     // Orders tree ids by label.
@@ -62,6 +78,10 @@ private:
     void AppendCategoriesMatchingSubtree(TreeId id, const std::string& lowerQuery,
                                          std::vector<SettingsCategory>& outCategories,
                                          FlatSet<SettingsCategory>& seen) const;
+
+    // Collects every ancestor of `nodeIds` from the current `m_Nodes`/`m_Roots` graph,
+    // breaking any parent cycle and logging one warning per cycle per provider.
+    FlatSet<TreeId> CollectAncestorIdsToExpand(const FlatSet<TreeId>& nodeIds) const;
 
     // Rebuilds the dynamic per-provider VCS tab nodes from the
     // EditorVcsProviderRegistry so tabs registered after construction (package
@@ -78,6 +98,10 @@ private:
     // Hand-built children per root, captured at construction; registered
     // categories merge into these on every refresh.
     mutable FlatMap<TreeId, std::vector<TreeId>> m_LegacyRootChildren;
+    // Last observed registered category parent links; changes reset m_ReportedCycleKeys.
+    mutable std::vector<RegistryParentLink> m_LastRegistryLinks;
+    // Canonical cycle keys (minimum TreeId in each cycle) already warned by this provider.
+    mutable FlatSet<TreeId> m_ReportedCycleKeys;
 };
 
 } // namespace GameEngine

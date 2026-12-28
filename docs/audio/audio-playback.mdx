@@ -24,7 +24,7 @@ AAC (`.aac`) and M4A (`.m4a`) do not decode, and the engine does not import them
 
 ## Playing a sound
 
-A game plays a clip through the engine's `Audio::AudioSystem`. `Play2D` plays it without a position (music, interface sounds). `Play3D` plays it at a point in the world, panned and attenuated by its distance from the listener. Both return an `AudioEmitterHandle` that names the playing voice. When the call cannot start a voice (for example, when audio did not start), it returns a default `AudioEmitterHandle{}`, whose `IsValid()` is false. A clip still loading when it is played starts as soon as it is ready.
+A game plays a clip through the engine's `Audio::AudioSystem`. `Play2D` plays it without a position (music, interface sounds). `Play3D` plays it at a point in the world, panned and attenuated by its distance from the listener. Both return an `AudioEmitterHandle` that names the playing voice. When the call cannot start a voice (for example, when audio did not start), it returns a default `AudioEmitterHandle{}`, whose `IsValid()` is false, and logs a warning that says why. A clip still loading when it is played starts as soon as it is ready.
 
 :::::tabs
 ::::tab[C++]
@@ -46,9 +46,18 @@ audio->Play3D(explosionClipGuid, /*world*/ 0, explosionTransform.GetPosition(), 
 ::::
 ::::tab[C#]
 
-:::caution[C# binding pending]
-No managed call plays a clip and returns its voice yet; tracked as [OpenEngine issue #25](https://github.com/Game-Crafters-Guild/OpenEngine/issues/25). The native calls are `Audio::AudioSystem::Play2D` and `Play3D`. A script plays a clip through an `AudioEmitter` component instead: the clip starts when the component has a `ClipGuid` and `Loop` or `PlayOnStart` is set, and it stops when the script removes the component or clears `ClipGuid`.
-:::
+```csharp title="Play a looping track and a one-shot in the world"
+using System.Numerics;
+using GameEngine.Scripting;
+
+var music = new AudioPlayOptions { Loop = true, Bus = AudioBus.Music };
+AudioVoiceHandle track = Audio.Play2D(musicClip, music);
+
+// Pass the WorldPosition directly without rounding it to a Vector3.
+Audio.Play3D(explosionClip, explosionPosition, Vector3.Zero);
+```
+
+You can also play a clip through an `AudioEmitter` component without calling `Audio` directly. The clip starts when the component has a `ClipGuid` and `Loop` or `PlayOnStart` is set, and it stops when the script removes the component or clears `ClipGuid`. A looping emitter whose clip cannot play (the clip failed to load, or it has no frames) logs one warning and waits: it tries again when the clip is reloaded or loads later, when `ClipGuid` changes, or when the component or its entity is turned off and on again. A clip that is still loading starts when it is ready.
 
 ```csharp title="Play a looping track on an entity"
 var music = new AudioEmitter { ClipGuid = musicClip, Loop = true };
@@ -64,11 +73,21 @@ ComponentType<AudioEmitter>.Set(in world, entity, in music);
 
 `Play3D`, `SetEmitter3D`, and `ListenerState::Position` take a `Mathematics::WorldPosition` (meters in doubles). Pass the position as it is. Do not round it to a `Vector3` first. A sound 300 km from the world origin is heard at the same distance and from the same direction as the same sound beside the origin. The mixer gets each voice as its offset from listener 0, rounded once to 32 bits: the error stays within 1 cm on each axis while the voice is within about 131 km of listener 0.
 
-A sound is heard from listener 0. An entity with an `AudioListener` component and a world transform sets that listener each frame. A game without that component calls `SetListener(/*world*/ 0, /*listenerIndex*/ 0, state)` with a `ListenerState`. The state holds the listener's `Position`, its `Forward` and `Up` directions (the engine is left-handed, +Z is forward, and +Y is up), and its `Velocity`. The audio system keeps the position of each voice. A voice that started before the listener moved stays at its place in the world, however far the listener goes.
+A sound is heard from listener 0. Listeners 1 to 3 can be set, but no sound is heard from them. An entity with an `AudioListener` component and a world transform sets that listener each frame. When several have the same index, the one on the camera that draws is heard, else the one that stands first in the scene. A game without that component calls `SetListener(/*world*/ 0, /*listenerIndex*/ 0, state)` with a `ListenerState`. The state holds the listener's `Position`, its `Forward` and `Up` directions (the engine is left-handed, +Z is forward, and +Y is up), and its `Velocity`. The audio system keeps the position of each voice. A voice that started before the listener moved stays at its place in the world, however far the listener goes.
+
+### The listener of a third-person camera
+
+Put the listener's `Position` at the character's head, and take its `Forward` and `Up` from the camera. Then:
+
+- The distance and the falloff are measured from the character. A sound beside the character plays at the level of that short distance, however far behind it the camera is.
+- Left and right follow the camera's yaw, so a sound on the right of the screen is heard on the right.
+- In stereo, the camera's position and pitch do not change the distance or the pan.
+
+In stereo, a sound in front of the listener and a sound behind it at the same angle sound the same.
 
 ## Controlling a playing voice
 
-A voice's volume, pitch, and pan can change while it plays, and a voice can pause and resume where it stopped. Every call takes the handle `Play2D` or `Play3D` returned, runs on the game thread like the play calls, and does nothing for a handle whose voice has ended. A value set while the clip is still loading applies when the voice starts. A NaN or infinite value is ignored with a warning naming the voice, since it would silence or corrupt the whole mix.
+A voice's volume, pitch, and pan can change while it plays, and a voice can pause and resume where it stopped. Every call takes the handle `Play2D` or `Play3D` returned, runs on the game thread like the play calls, and does nothing for a handle whose voice has ended. A value set while the clip is still loading applies when the voice starts. A NaN or infinite value is ignored with a warning naming the voice, since it would silence or corrupt the whole mix. A volume change on a playing voice ramps over 8 ms, so a fade with one `SetVolume` call each frame has no audible steps. The volume that a voice starts with is not ramped.
 
 :::::tabs
 ::::tab[C++]
@@ -99,11 +118,35 @@ audio->Resume(track); // continues from where it paused
 ::::
 ::::tab[C#]
 
-:::caution[C# binding pending]
-No managed call sets the pan, pauses or resumes a voice, or reads a voice's state yet; tracked as [OpenEngine issue #25](https://github.com/Game-Crafters-Guild/OpenEngine/issues/25). The native calls are the `Audio::AudioSystem` members above. The `Volume` and `Pitch` of an `AudioEmitter` component reach its playing voice, so a script changes them on the component.
-:::
+```csharp title="GameEngine.Scripting.Audio"
+public static void SetVolume(AudioVoiceHandle voice, float linearVolume); // negative values clamp to 0
+public static void SetPitch(AudioVoiceHandle voice, float pitch);         // rate multiplier; non-positive values are ignored
+public static void SetPan(AudioVoiceHandle voice, float pan);             // -1 left .. 1 right; 2D voices only
+public static float GetVolume(AudioVoiceHandle voice);                    // 0 for a handle whose voice has ended
+public static float GetPitch(AudioVoiceHandle voice);
+public static float GetPan(AudioVoiceHandle voice);
 
-```csharp title="An engine drone that follows the throttle"
+public static void Pause(AudioVoiceHandle voice);
+public static void Resume(AudioVoiceHandle voice);
+public static bool IsPaused(AudioVoiceHandle voice);
+public static bool IsAlive(AudioVoiceHandle voice);
+public static bool IsPlaying(AudioVoiceHandle voice);
+public static void Stop(AudioVoiceHandle voice);
+```
+
+```csharp title="Control a voice handle and pause music during a boost"
+// Each frame on the main thread:
+Audio.SetPitch(drone, 0.8f + 0.8f * throttle);
+Audio.SetVolume(drone, 0.4f + 0.6f * throttle);
+
+// When the boost starts and ends:
+Audio.Pause(track);
+Audio.Resume(track); // continues from where it paused
+```
+
+For entity-owned voices, edits to `Volume` and `Pitch` on an `AudioEmitter` component also reach its playing voice.
+
+```csharp title="An engine drone that follows the throttle on a component"
 // Throttle is a component of the game's own.
 public partial struct DroneSystem : IEntitySystem
 {
@@ -119,6 +162,47 @@ public partial struct DroneSystem : IEntitySystem
 :::::
 
 A paused voice stays alive (`IsAlive` is true, `IsPlaying` is false) and is never reclaimed as finished. A one-shot paused at its very end is reclaimed when it resumes instead of playing again. A paused voice still holds one of the voices, so when every voice is in use and a new sound starts, a paused voice can be the oldest one taken for it: music paused through a long cutscene full of sounds may not be there to resume. A spatialized voice is panned by its position relative to the listener, so `SetPan` leaves it alone. `PlayOptions::pan` sets the pan of a 2D voice from its start. An `AudioEmitter` component's volume and pitch follow the component while its voice plays, so an edit in the inspector is heard at once.
+
+## Reading the gain a voice is heard at
+
+`GetVolume` returns the volume that the game set. `GetVoiceChannelGains` returns the gain at which the mixer plays the voice on each output channel: its volume times its distance gain times its pan. A test can use it to check a fade or a falloff without listening.
+
+- It writes one gain for each output channel and returns the number of output channels. On a stereo output, channel 0 is left and channel 1 is right. A buffer that is too short gets the first channels, and the count is still the full count.
+- The bus volumes, the Master bus volume and the master mute are not in the value. Multiply by `GetBusVolume` of the voice's bus and of the Master bus to get the level at the speakers.
+- A mono clip reaches each channel at full level before the gain.
+- A voice that is pending (its clip is still loading), paused, or not yet mixed reads 0 on each channel. An invalid or stale handle (a voice that stopped, ended, or was stopped for a new sound) returns 0 channels.
+- A playing voice reads the volume and pan set now and the channel gains of the last mixed block: each value is at most one block old (about 11 ms at 48 kHz). The mix ramps a new volume over 8 ms, and a new distance or pan gain of a 3D voice over the same time. A new pan of a 2D voice applies in the next block. Read it on the main thread.
+
+:::::tabs
+::::tab[C++]
+
+```cpp title="Check a fade on a stereo output"
+std::array<float, 2> gains{};
+const std::uint32_t channels = audio->GetVoiceChannelGains(drone, gains);
+// channels == 2: gains[0] is the left channel, gains[1] the right one.
+```
+
+::::
+::::tab[C#]
+
+```csharp title="Check a fade on a stereo output"
+Span<AudioChannelGain> gains = stackalloc AudioChannelGain[2];
+int channels = Audio.GetVoiceChannelGains(drone, gains);
+// channels == 2: gains[0].Gain is the left channel, gains[1].Gain the right one.
+```
+
+::::
+:::::
+
+## The voice limit
+
+At most 256 voices exist at once. Paused voices and voices whose clip is still loading count. When every voice is in use, a new sound stops the oldest voice that does not loop. A looping voice is stopped only when every voice loops. Each stop logs one warning that names the clip of the stopped voice:
+
+```text
+Audio: the voice limit (256) is reached; stopped the oldest voice (clip 'footstep') to start a new one. Stop voices that are not heard to keep the others.
+```
+
+A game cannot change the limit. A game that sees this warning stops the voices that are not heard, for example the looping sounds of emitters far from the listener.
 
 ## Distance falloff
 
@@ -151,11 +235,32 @@ audio->Play3D(engineClipGuid, /*world*/ 0, engineTransform.GetPosition(), /*velo
 ::::
 ::::tab[C#]
 
-:::caution[C# binding pending]
-No managed call sets the falloff of a voice yet; tracked as [OpenEngine issue #25](https://github.com/Game-Crafters-Guild/OpenEngine/issues/25). The native types and calls are above. The `Attenuation`, `MinDistance`, `MaxDistance`, and `Rolloff` of an `AudioEmitter` component reach its playing voice, so a script changes them on the component.
-:::
+```csharp title="GameEngine.Scripting.Audio"
+public enum AudioAttenuationModel : byte { None, Inverse, Linear, Exponential }
 
-```csharp title="Full volume within 50 units of the emitter"
+public struct AudioFalloff
+{
+    public AudioAttenuationModel Model = AudioAttenuationModel.Inverse;
+    public float MinDistance = 1f;     // full volume inside this distance
+    public float MaxDistance = 10000f; // the gain stops changing past it
+    public float Rolloff = 1f;         // how steeply the gain falls
+}
+
+public static void SetFalloff(AudioVoiceHandle voice, AudioFalloff falloff);
+public static AudioFalloff GetFalloff(AudioVoiceHandle voice); // sanitized values used by the voice
+```
+
+```csharp title="Full volume within 50 units, then falling as 50 over the distance"
+var options = new AudioPlayOptions
+{
+    Falloff = new AudioFalloff { MinDistance = 50f },
+};
+AudioVoiceHandle engineVoice = Audio.Play3D(engineClip, enginePosition, Vector3.Zero, options);
+```
+
+For an entity-owned voice, edits to `Attenuation`, `MinDistance`, `MaxDistance`, and `Rolloff` on its `AudioEmitter` component update the voice directly.
+
+```csharp title="Full volume within 50 units on an AudioEmitter component"
 AudioEmitter emitter = ComponentType<AudioEmitter>.Get(in world, entity);
 emitter.MinDistance = 50.0f;
 ComponentType<AudioEmitter>.Set(in world, entity, in emitter);
@@ -173,6 +278,19 @@ With `d` the distance clamped between `minDistance` and `maxDistance`:
 | `Exponential` | `(d / minDistance)^-rolloff` |
 | `None` | 1 |
 
-The defaults give a gain of 1/distance from one unit out to 10000 units, where it holds at 1/10000 (-80 dB). An infinite `maxDistance` removes the limit. `Inverse` never reaches silence. A sound that should go quiet at a distance uses `Linear` with `maxDistance` there. `minDistance` must be above 0: full volume holds inside it, and close to 0 the sound is inaudible from the first unit out, so `SetFalloff` ignores a falloff whose minimum distance is 0, negative, infinite, or NaN, and a voice started with one takes the default, each with a warning naming the voice (the inspector's Min Distance starts at 0.01). Other values out of range are corrected when the voice takes them: a NaN `maxDistance` or a non-finite `rolloff` takes its default, `maxDistance` is at least `minDistance` (equal values turn attenuation off), and `rolloff` is at least 0.
+Every model, `None` included, keeps the voice's volume and its pan by direction: `None` only removes the distance gain. A voice that must not pan plays with `Play2D`.
+
+The pan uses only the direction of the sound from the listener, not its distance. Each ear's gain is `(dot(direction, ear) + 1) / 2`, and never below 0.2: a sound straight ahead has 0.5 in each ear, and a sound is never fully on one side.
+
+The defaults give a gain of 1/distance from one unit out to 10000 units, where it holds at 1/10000 (-80 dB). An infinite `maxDistance` removes the limit. Past `maxDistance` the gain holds at its floor:
+
+| Model | Gain at and past `maxDistance` |
+|---|---|
+| `Inverse` | `minDistance / (minDistance + rolloff * (maxDistance - minDistance))` |
+| `Linear` | `1 - rolloff`, never below 0 |
+| `Exponential` | `(maxDistance / minDistance)^-rolloff` |
+| `None` | 1 |
+
+`Linear` with a `rolloff` of 1 or more reaches silence at `maxDistance`. `Inverse` and `Exponential` keep a floor above 0 at usual settings. A sound that fades to silence at a distance uses `Linear`, `rolloff` 1, and `maxDistance` at that distance. `minDistance` must be above 0: full volume holds inside it, and close to 0 the sound is inaudible from the first unit out, so `SetFalloff` ignores a falloff whose minimum distance is 0, negative, infinite, or NaN, and a voice started with one takes the default, each with a warning naming the voice (the inspector's Min Distance starts at 0.01). Other values out of range are corrected when the voice takes them: a NaN `maxDistance` or a non-finite `rolloff` takes its default, `maxDistance` is at least `minDistance` (equal values turn attenuation off), and `rolloff` is at least 0.
 
 An `AudioEmitter` component carries the same four settings (Attenuation, Min Distance, Max Distance, and Rolloff in the inspector), and an edit reaches the playing voice at once.

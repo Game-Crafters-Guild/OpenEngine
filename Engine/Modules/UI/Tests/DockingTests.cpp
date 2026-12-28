@@ -192,14 +192,10 @@ TEST(Mount, SetTargetFiresLifecycleCallbacks) {
 
 // SwapTargetForActivation must set ChildrenDirty on the Mount so that
 // BuildYogaRecursive's InsertChildrenSortedByOrder actually re-attaches
-// the new target's Yoga node under the Mount. The original version of
-// this test asserted the opposite (ChildrenDirty NOT set) from a time
-// before commit 1d96bdd3 added the "skip InsertChildrenSortedByOrder
-// when nothing structural changed" optimization — once that skip landed,
-// the prior behaviour left the Mount's Yoga child list pointing at the
-// OLD target after a tab switch, so the new panel had no Yoga parent
-// (zero layout rect, invisible to hit-test). Users saw "can't interact
-// with anything except the currently-activated tab's scroll view."
+// the new target's Yoga node under the Mount. InsertChildrenSortedByOrder
+// is skipped when nothing structural changed, so without the flag the
+// Mount's Yoga child list points at the OLD target after a tab switch, and
+// the new panel has no Yoga parent (zero layout rect, invisible to hit-test).
 //
 // The optimization the "AvoidsChildrenDirty" name referred to — avoiding
 // a full dockspace rebuild via UIManagerNotifyTreeStructureChanged — is

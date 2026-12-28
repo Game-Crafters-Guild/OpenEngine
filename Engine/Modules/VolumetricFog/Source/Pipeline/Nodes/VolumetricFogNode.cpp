@@ -69,15 +69,19 @@ void VolumetricFogNode::DeclareForView(ViewDeclare& d)
         return;
 
     const auto& pp = d.Services.GetEffectivePostProcessSettings(d.View.id, d.View.worldId);
-    VolumetricFogSettings settings = ToVolumetricFogSettings(pp);
-    const auto localVolumes = d.Services.GetEffectiveVolumetricFogVolumes(d.View.id, d.View.worldId);
-    settings.localVolumes.assign(localVolumes.begin(), localVolumes.end());
+    // The local volume list moves out and back, so it keeps its storage across views and frames.
+    std::vector<VolumetricFogLocalVolume> localVolumes = std::move(m_Settings.localVolumes);
+    m_Settings = ToVolumetricFogSettings(pp);
+    const auto effectiveVolumes = d.Services.GetEffectiveVolumetricFogVolumes(d.View.id, d.View.worldId);
+    localVolumes.assign(effectiveVolumes.begin(), effectiveVolumes.end());
+    m_Settings.localVolumes = std::move(localVolumes);
+    VolumetricFogSettings& settings = m_Settings;
     if (!settings.localVolumes.empty() && !settings.isGlobal)
     {
         settings.density = 0.0f;
         settings.isGlobal = true;
     }
-    settings.enabled = settings.enabled || !settings.localVolumes.empty();
+    settings.enabled = DrawsVolumetricFog(pp, !settings.localVolumes.empty());
     feature->SetSettings(d.View.id, settings);
     if (!settings.enabled)
     {

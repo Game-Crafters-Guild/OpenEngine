@@ -614,6 +614,42 @@ struct TransformOriginValue
     bool operator==(const TransformOriginValue&) const = default;
 };
 
+struct BasicShape; // UI/BasicShape.h
+
+// `shape-join`: how an element's silhouette joins the shape of its group (ShapeJoin/ShapeParts.h).
+enum class ShapeJoinOperation : uint8_t
+{
+    None,
+    Add,
+    Subtract,
+    Intersect,
+};
+
+// `shape-join: <operation> [round <length>]`. RoundPx is the width of the blend at the join, CSS px.
+struct ShapeJoinValue
+{
+    ShapeJoinOperation Operation = ShapeJoinOperation::None;
+    float RoundPx = 0.0f;
+    bool operator==(const ShapeJoinValue&) const = default;
+};
+
+// `shape-part`: the silhouette of a part within its border box. Null is `auto`: the border box
+// with its border-radius. Shared, so a style copy copies a pointer.
+struct ShapePartValue
+{
+    std::shared_ptr<const BasicShape> Shape;
+    bool operator==(const ShapePartValue& other) const;
+};
+
+// `shape-group`: the element paints the joined shape of its parts. Box: its own border box joins
+// too. Parts: only its parts.
+enum class ShapeGroupMode : uint8_t
+{
+    None,
+    Box,
+    Parts,
+};
+
 enum class StylePropertyId : uint16_t
 {
     Unknown,
@@ -719,6 +755,9 @@ enum class StylePropertyId : uint16_t
     SelectionColor,
     Transform,
     TransformOrigin,
+    ShapeJoin,
+    ShapePart,
+    ShapeGroup,
     // Raw declaration captured when the value contains var(). This is expanded
     // and parsed at compute time after variable substitution so that var()
     // can appear anywhere, including inside shorthands.
@@ -833,6 +872,14 @@ constexpr StylePropertyImpact GetStylePropertyImpact(StylePropertyId id)
     case StylePropertyId::Color:
     case StylePropertyId::TextAlign:
     case StylePropertyId::SelectionColor:
+        return {false, true, true};
+
+    // Paint only, and reaching the group: a joined shape is painted by an
+    // ancestor (ShapeJoin/ShapeParts.h), which decides which parts join. A change
+    // asks for a full regen so the group and all its parts repaint together.
+    case StylePropertyId::ShapeJoin:
+    case StylePropertyId::ShapePart:
+    case StylePropertyId::ShapeGroup:
         return {false, true, true};
 
     // Paint only. A transform reaches descendants too, but not through their
@@ -990,6 +1037,9 @@ using StyleValue = std::variant<std::monostate,
                                 BackgroundPositionValue,
                                 TransformValue,
                                 TransformOriginValue,
+                                ShapeJoinValue,
+                                ShapePartValue,
+                                ShapeGroupMode,
                                 StyleLength,
                                 StyleBox,
                                 std::vector<std::string>,

@@ -26,6 +26,8 @@
 // samples via the Whiteout blend, so these materials get correct relief even on Synty FBX
 // meshes that carry no tangent stream (this sidesteps the HAS_TANGENT gate entirely).
 
+#include "Includes/world_pattern.glsl"
+
 // Axis-blend exponent range mapped from uParams22.w (0..1, from Unity _Triplanar_Fade).
 // Higher -> sharper axis transitions (crisper top cap on near-flat ground); lower -> softer
 // interpenetration (natural rocky blend). Artistic value stays in the material param; the
@@ -81,12 +83,21 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
     float tilingSide = Mat.uParams22.y;
     float tilingY    = topFacing ? Mat.uParams22.x : Mat.uParams22.z;
 
-    // World-space projected UVs. positionWS is FULL world (adapter_vertex.glsl sets
-    // vPosWS = fullWorldPos), so the projection is stable as the camera moves.
-    vec3 p = sIn.positionWS;
+    // Projected UVs of the position relative to the pass's render origin, which is exact at any distance. The
+    // pattern coordinate of the origin's sector keeps them on the world pattern in every pass and sector. In sector
+    // (0,0,0) it is zero, and the UVs keep the bits of the world position times the tiling.
+    vec3 p = sIn.positionRelWS;
     vec2 uvX = p.zy * tilingSide; // X-facing plane -> side
     vec2 uvY = p.xz * tilingY;    // Y-facing plane -> top / bottom
     vec2 uvZ = p.xy * tilingSide; // Z-facing plane -> side
+    ivec3 originSector = GE_SurfaceOriginSector();
+    if (any(notEqual(originSector, ivec3(0))))
+    {
+        vec3 sidePhase = GE_SectorOriginPatternCoordinate3(originSector, tilingSide);
+        uvX += sidePhase.zy;
+        uvY += GE_SectorOriginPatternCoordinate3(originSector, tilingY).xz;
+        uvZ += sidePhase.xy;
+    }
 
     // --- Albedo ---
     vec4 aX = GE_SampleTriplanarSlot(albedoSideSlot, uvX);

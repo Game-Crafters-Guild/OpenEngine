@@ -1,8 +1,8 @@
 #pragma once
 
+#include "Animation/ClipSampling.h"
 #include "Animation/PoseToSkinMatrices.h"
 #include "Assets/AnimationClip.h"
-#include "Components/Animation/AnimatorRef.h"
 #include "ECSModules/Rendering/SkeletonStore.h"
 
 #include <glm/glm.hpp>
@@ -10,11 +10,6 @@
 
 #include <span>
 #include <vector>
-
-namespace GameEngine::Animation
-{
-class AnimationEventCollector;
-}
 
 namespace GameEngine
 {
@@ -24,9 +19,17 @@ namespace Engine::Renderer
 // Retained scratch buffers for SampleAnimationPose; the struct lives in the Animation module.
 using PoseSampleWorkspace = ::GameEngine::Animation::PoseSampleWorkspace;
 
-/// Samples the clip onto the skeleton and writes the node world matrices and the skin palette when asked. The clip
-/// is for this rig (cross-rig retargeting is HumanoidRetargetSystem). channelBones[i] is the bone of the clip's
-/// channel i (Animation::BindClipChannels, or ClipChannelBonesTable for a system); no bone is looked up by name.
+/// Sample local transforms and change flags for blending or retargeting. Leaves matrix scratch untouched.
+/// channelBones[i] maps channel i to a bone of this skeleton.
+void SampleLocalAnimationPose(const SkeletonData& skeleton,
+                              const AnimationClip* clip,
+                              std::span<const uint32> channelBones,
+                              float time,
+                              PoseSampleWorkspace& workspace);
+
+/// Sample this rig's clip and write node world matrices and the skin palette when requested.
+/// channelBones[i] maps channel i to a bone of this skeleton.
+/// Watched bones read workspace.World even when both optional outputs are null.
 void SampleAnimationPose(const SkeletonData& skeleton,
                          const AnimationClip* clip,
                          std::span<const uint32> channelBones,
@@ -40,16 +43,9 @@ void SampleAnimationPose(const SkeletonData& skeleton,
 /// The double input preserves the fraction when a finite step crosses many laps.
 double WrapClipTime(double time, float32 lapStart, float32 lapEnd);
 
-class ClipStore;
-
-// Advance Time / PrevTime / BlendTime. Blend duration is wall-clock seconds
-// (not scaled by Speed) so SetAnimation(..., 0.2f) lasts 0.2 s. Clip times
-// still scale with Speed. Retained-buffer; no heap. With `events`, adds the
-// clip events the advance crossed (Animation::CollectCrossedEvents): the
-// outgoing clip's while a crossfade runs, then the incoming clip's. A paused
-// ref, a speed of 0 and a time set before the call (a seek) cross nothing.
-void TickAnimatorRef(Components::AnimatorRef& anim, ClipStore& clips, float32 deltaTime,
-                     Animation::AnimationEventCollector* events);
+// The clip samplers live in the Animation module, which every reader of a clip can reach (ClipSampling.h).
+using ::GameEngine::Animation::SampleMorphWeight;
+using ::GameEngine::Animation::SampleBoneChannel;
 
 // Lerp locals in `current` toward `previous` at alpha 0 (previous) .. 1 (current).
 // Marks every bone dirty so the skin walk rebuilds. Capacities unchanged.

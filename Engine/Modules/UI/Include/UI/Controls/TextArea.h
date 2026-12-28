@@ -24,6 +24,8 @@ public:
 
     bool OnChar(unsigned int codepoint) override;
     bool OnKey(int key, int mods, UI::IPlatformApi* platform) override;
+    // Not with SetOnSubmit: a held Enter sends one message.
+    bool TakesHeldActivationKey() const override { return !m_OnSubmit; }
     void OnPointerDown(float mouseX, float mouseY,
                        float x, float y, float W, float H,
                        const ResolvedStyle& style, Rendering::Text::FontAtlas* font) override;
@@ -59,6 +61,10 @@ public:
     /// break, and Shift+Enter inserts the line break. Empty, the default, leaves Enter
     /// inserting one. `submit` may destroy the area. A read-only area ignores it.
     void SetOnSubmit(std::function<void()> submit) { m_OnSubmit = std::move(submit); }
+
+    /// True while the area holds typed text that its owner did not take yet: a message until it is submitted, other
+    /// text until the focus leaves the area.
+    bool HasUncommittedText() const { return m_HasTypedText && (!m_OnSubmit || !GetValue().empty()); }
 
     // Read-only mode: allows selection and copy but prevents all editing
     void SetReadOnly(bool v) { m_ReadOnly = v; }
@@ -174,6 +180,9 @@ protected:
     /// If inside a ScrollView, nudge the scroll so the primary caret's line is visible.
     void EnsureCaretVisibleInScroll();
 
+    /// The owner takes the typed text now. An area that hands its text over at a time of its own calls this first.
+    void MarkTextCommitted() { m_HasTypedText = false; }
+
     /// Called when the text changes through a host write or a keyboard edit.
     virtual void OnTextValueChanged() {}
 
@@ -191,6 +200,7 @@ private:
 
     UI::CaretForceVisibleDeadline m_CaretForceVisible;
     std::function<void()> m_OnSubmit;
+    bool m_HasTypedText = false;
 
     int HitTestCaret(float mouseX, float mouseY, float x, float y, float w,
                      const ResolvedStyle& style, Rendering::Text::FontAtlas* font) const;

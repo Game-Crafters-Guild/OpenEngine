@@ -64,6 +64,14 @@ bool AppendTestEndRetirement()
 
 } // namespace
 
+std::unique_ptr<GameEngine::Rendering::IDevice> CreateTestDevice(const GameEngine::Rendering::DeviceDesc& desc)
+{
+    auto device = GameEngine::Rendering::DeviceFactory::CreateDevice(desc);
+    if (!device || !device->Initialize(desc))
+        return nullptr;
+    return device;
+}
+
 std::unique_ptr<GameEngine::Rendering::IDevice> MakeHeadlessDevice()
 {
     GameEngine::Rendering::DeviceDesc desc{};
@@ -71,10 +79,7 @@ std::unique_ptr<GameEngine::Rendering::IDevice> MakeHeadlessDevice()
     desc.enableDynamicRendering = true;
     desc.enableSwapchain = false;
     desc.enableDebugLayer = false;
-    auto device = GameEngine::Rendering::DeviceFactory::CreateDevice(desc);
-    if (!device || !device->Initialize(desc))
-        return nullptr;
-    return device;
+    return CreateTestDevice(desc);
 }
 
 GameEngine::Rendering::IDevice* SharedHeadlessDevice()

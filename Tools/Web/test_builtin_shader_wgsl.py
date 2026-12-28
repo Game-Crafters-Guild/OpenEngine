@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """Cook every built-in shader stage a web build ships to WGSL.
 
-The stages are the union of the lists builtin_shader_cook.py cooks: the Player
-packages, the editor packages, the library packages engine_pack.py adds and the
-package-less stage shaders. A stage that naga or tint refuses fails here, at the
-gate, instead of at the release package cook. Exit 125 (CTest SKIPPED) when the
-toolchain is not provisioned.
+The stages are the union of the lists builtin_shader_cook.py cooks: the packages
+and the package-less stage shaders of the runtime and of the editor's overlays. A
+stage that naga or tint refuses fails here, at the
+gate, instead of at the release package cook. Missing tools fail with exit 1 on
+any host supported by Tools/ShaderCook/toolchain/manifest.json (and whenever
+only glslc is missing). Exit 125 (CTest SKIPPED) only when the host is marked
+unavailable or absent in manifest.json and naga or tint is missing.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -22,8 +25,7 @@ import shadercook  # noqa: E402  (on the path through builtin_shader_cook)
 
 kCannotRun = 125
 kShaderSourceDir = cook.kRepoRoot / "Engine" / "Modules" / "Rendering" / "Shaders"
-# Each cook is four short tool processes; a lane's build share bounds the parallelism.
-kMaxWorkers = 12
+kToolchainManifest = cook.kRepoRoot / "Tools" / "ShaderCook" / "toolchain" / "manifest.json"
 
 
 def PackageStages() -> set[tuple[str, tuple[str, ...], bool]]:
@@ -32,12 +34,12 @@ def PackageStages() -> set[tuple[str, tuple[str, ...], bool]]:
     A package stage cooks without the shared roots, a stage shader with them, as in builtin_shader_cook.py.
     """
     stages: set[tuple[str, tuple[str, ...], bool]] = set()
-    for packages in (cook.kPackages, cook.kEditorPackages, cook.kLibraryPackages):
+    for packages in (cook.kPackages, cook.kEditorPackages):
         for package in packages.values():
             for stageSource in package.values():
                 sourceName, defines = (stageSource, []) if isinstance(stageSource, str) else stageSource
                 stages.add((sourceName, tuple(defines), False))
-    for sourceName, defines in cook.kEditorStageShaders.values():
+    for sourceName, defines in [*cook.kStageShaders.values(), *cook.kEditorStageShaders.values()]:
         stages.add((sourceName, tuple(defines), True))
     return stages
 
@@ -62,19 +64,63 @@ def CookStage(stage: tuple[str, tuple[str, ...], bool], toolchain, scratchRoot: 
     return None
 
 
-def main() -> int:
+def UnavailableHostReason(host: str | None = None,
+                          manifestPath: Path | None = None) -> str | None:
+    """Return the unavailability reason when manifest.json does not host translators for host."""
+    targetHost = shadercook.HostToolchainDir().name if host is None else host
+    manifestFile = kToolchainManifest if manifestPath is None else Path(manifestPath)
+    manifest = json.loads(manifestFile.read_text(encoding="utf-8"))
+    hosts = manifest.get("hosts", {})
+    entry = hosts.get(targetHost) if isinstance(hosts, dict) else None
+    if not isinstance(entry, dict):
+        return f"host '{targetHost}' is not listed in {manifestFile.name}"
+    if "unavailable" in entry:
+        return str(entry["unavailable"]) or f"no hosted toolchain for host '{targetHost}'"
+    return None
+
+
+def ResolveToolchain(findToolchain=None, unavailableReason=None, findTool=None):
+    """Resolve (glslc, naga, tint) or return (None, exitCode, message).
+
+    Returns exit 125 (CTest SKIPPED) only when manifest.json marks the host
+    unavailable (or omits it) and naga or tint is missing. Any missing tool on a
+    supported host, or a missing glslc when naga and tint are present, fails with
+    exit 1.
+    """
+    findToolchain = cook.FindToolchain if findToolchain is None else findToolchain
+    unavailableReason = UnavailableHostReason if unavailableReason is None else unavailableReason
+    findTool = shadercook.FindTool if findTool is None else findTool
+
     try:
-        toolchain = cook.FindToolchain()
+        toolchain = findToolchain()
     except RuntimeError as error:
-        print(f"SKIP: {error}")
-        return kCannotRun
+        reason = unavailableReason()
+        if reason is not None:
+            missingTranslators = [name for name in ("naga", "tint") if findTool(name, None) is None]
+            if missingTranslators:
+                names = " and ".join(missingTranslators)
+                return None, kCannotRun, f"SKIP: {names} not found ({reason})"
+        detail = str(error).replace("\u2014", "-")
+        return None, 1, f"FAIL: {detail}"
+
     if toolchain[2] is None:
-        print("SKIP: tint not found - run Tools/ShaderCook/toolchain/setup.py to fetch it")
-        return kCannotRun
+        reason = unavailableReason()
+        if reason is not None:
+            return None, kCannotRun, f"SKIP: tint not found ({reason})"
+        return None, 1, "FAIL: tint not found - run Tools/ShaderCook/toolchain/setup.py to fetch it"
+
+    return toolchain, 0, None
+
+
+def main() -> int:
+    toolchain, exitCode, message = ResolveToolchain()
+    if toolchain is None:
+        print(message)
+        return exitCode
 
     stages = sorted(PackageStages())
     with tempfile.TemporaryDirectory() as tempDir:
-        workers = min(kMaxWorkers, os.cpu_count() or 1)
+        workers = min(cook.kMaxCookWorkers, os.cpu_count() or 1)
         with ThreadPoolExecutor(max_workers=workers) as pool:
             results = list(pool.map(lambda stage: CookStage(stage, toolchain, Path(tempDir)), stages))
     failures = [result for result in results if result is not None]

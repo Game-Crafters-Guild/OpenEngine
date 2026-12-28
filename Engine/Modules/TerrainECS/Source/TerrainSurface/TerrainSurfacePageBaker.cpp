@@ -3,6 +3,7 @@
 #include "TerrainECS/TerrainModifierSystem.h"
 #include "TerrainECS/TerrainSurface/TerrainSurfaceBakeInputs.h"
 #include "TerrainECS/TerrainSurface/TerrainSurfaceStore.h"
+#include "Types/PathUtils.h"
 
 #include "PageStreaming/PageStore/PageStoreAccess.h"
 #include "PageStreaming/PageStore/PageStorePatcher.h"
@@ -416,7 +417,7 @@ bool TerrainSurfacePageBaker::BakePageTexels(const PageAddress& address, const P
 std::string TerrainSurfacePageBaker::CreateStore(const std::filesystem::path& file, uint64 key, uint32 firstCoarseLevel)
 {
     if (m_Open)
-        return "the baker holds the store at " + m_Open->File.string() + " open: finish it first";
+        return "the baker holds the store at " + PathToNativeUtf8(m_Open->File) + " open: finish it first";
     m_Key = key;
     const PageStreaming::PageStoreHeader header = MakeSurfaceStoreHeader(m_Inputs->Config, m_Plane, key);
     const uint32 levels = static_cast<uint32>(m_Levels.size());
@@ -460,7 +461,7 @@ std::string TerrainSurfacePageBaker::CreateStore(const std::filesystem::path& fi
             if (!patcher->WritePage(page.Address, page.Texels))
             {
                 AbandonStores(*m_Store, writers, file);
-                return "the surface store could not be written at " + file.string();
+                return "the surface store could not be written at " + PathToNativeUtf8(file);
             }
         }
     }
@@ -472,7 +473,7 @@ std::string TerrainSurfacePageBaker::CreateStore(const std::filesystem::path& fi
 std::string TerrainSurfacePageBaker::OpenForBake(const std::filesystem::path& file)
 {
     if (m_Open && m_Open->File != file)
-        return "the baker holds the store at " + m_Open->File.string() + " open: finish it first";
+        return "the baker holds the store at " + PathToNativeUtf8(m_Open->File) + " open: finish it first";
     if (m_Open && m_Open->Key == m_Key)
         return {};
     // The inputs changed during the patch: the store is published and opens again under the new key.
@@ -491,17 +492,17 @@ std::string TerrainSurfacePageBaker::OpenForBake(const std::filesystem::path& fi
         {
             if (std::string error = reader.Open(samplesFile, PageStreaming::PageFieldKind::NormalSamples);
                 !error.empty())
-                return "the samples cache at " + samplesFile.string() + " is not readable: bake the store again (" +
+                return "the samples cache at " + PathToNativeUtf8(samplesFile) + " is not readable: bake the store again (" +
                        error + ")";
             samplesLayout = reader.Layout();
         }
     }
     if (layout.Levels.size() != m_Levels.size() || layout.Header.SamplesX != m_Levels.front().SamplesX ||
         layout.Header.SamplesZ != m_Levels.front().SamplesZ)
-        return "the surface store at " + file.string() + " is for another terrain lattice: bake it again";
+        return "the surface store at " + PathToNativeUtf8(file) + " is for another terrain lattice: bake it again";
     if (hasSamples &&
         (samplesLayout.Entries.size() != layout.Entries.size() || samplesLayout.Header.Key != layout.Header.Key))
-        return "the samples cache at " + samplesFile.string() + " does not match its store: bake the store again";
+        return "the samples cache at " + PathToNativeUtf8(samplesFile) + " does not match its store: bake the store again";
     // The patch bakes from the inputs of m_Key, so the store holds that key from now on.
     layout.Header.Key = m_Key;
     samplesLayout.Header.Key = m_Key;
@@ -584,7 +585,7 @@ std::string TerrainSurfacePageBaker::BakePages(const std::filesystem::path& file
                 patcher.reset();
                 AbandonStores(*m_Store, writers, file);
                 m_Open.reset();
-                return "the surface store could not be written at " + file.string();
+                return "the surface store could not be written at " + PathToNativeUtf8(file);
             }
             anyWritten = true;
             if (level == 0u)
@@ -596,7 +597,7 @@ std::string TerrainSurfacePageBaker::BakePages(const std::filesystem::path& file
         patcher.reset();
         AbandonStores(*m_Store, writers, file);
         m_Open.reset();
-        return "the surface store's coarser pages could not be written at " + file.string();
+        return "the surface store's coarser pages could not be written at " + PathToNativeUtf8(file);
     }
     m_PagesWritten += patcher->PagesWritten();
     if (notBaked)

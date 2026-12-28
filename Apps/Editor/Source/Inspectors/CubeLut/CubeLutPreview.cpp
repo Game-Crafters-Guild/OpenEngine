@@ -169,7 +169,7 @@ void RegisterClick(UIElement* root, const std::shared_ptr<CubeLutPreview>& previ
     root->RegisterEventHandler(kEventKeyDown,
                                [preview, onClick](UIEvent& e)
                                {
-                                   if (e.Mods != 0 || (e.Key != Input::kKeyCode_Enter && e.Key != Input::kKeyCode_Space))
+                                   if (e.Mods != 0 || !Input::IsActivationKey(e.Key))
                                        return;
                                    e.Stop();
                                    onClick(*preview);

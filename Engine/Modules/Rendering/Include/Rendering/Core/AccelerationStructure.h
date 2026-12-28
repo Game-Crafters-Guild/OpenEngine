@@ -11,14 +11,11 @@ namespace GameEngine
 namespace Rendering
 {
 
-// Opaque backend-owned acceleration structure. 0 = invalid. Slots are
-// monotonic within a build generation — the RT shadow-mask prototype destroys
-// BLASes only in drop-all sweeps (mesh hot-reload, the inactivity purge) and
-// at shutdown, so generational recycling would be dead machinery today.
-// ReleaseAllStructures starts a new generation: every outstanding handle is
-// invalidated and ids restart, so it is legal only while no consumer holds a
-// handle or a TLAS slot (SceneAccelerationStructureService::BeginFrame).
-// Encoding: raw id = slot index + 1, 0 = invalid (StrongHandle's own invalid).
+// Opaque backend-owned acceleration structure; 0 = invalid. Do not decode the value.
+// After DestroyBlas or ReleaseAllStructures, do not use the handle or its
+// GetBlasDeviceAddress value again: a backend can give the slot to a new BLAS.
+// ReleaseAllStructures is legal only while no consumer holds a handle or a TLAS
+// slot (SceneAccelerationStructureService::BeginFrame).
 struct AccelerationStructureTag{};
 using AccelerationStructureHandle = StrongHandle<AccelerationStructureTag>;
 
@@ -42,6 +39,62 @@ struct BlasTriangleGeometry
     uint32_t FirstIndex        = 0;
     uint32_t IndexCount        = 0;
     IndexType IndexKind        = IndexType::Uint16;
+};
+
+// Build-time properties of a BLAS, set at creation and kept for every build or
+// refit of that handle.
+enum class BlasBuildFlags : uint32_t
+{
+    None            = 0u,
+    AllowUpdate     = 1u << 0,
+    AllowCompaction = 1u << 1,
+    PreferFastBuild = 1u << 2,
+};
+
+inline constexpr BlasBuildFlags operator|(BlasBuildFlags a, BlasBuildFlags b) noexcept
+{
+    return static_cast<BlasBuildFlags>(static_cast<uint32_t>(a) | static_cast<uint32_t>(b));
+}
+
+inline constexpr BlasBuildFlags operator&(BlasBuildFlags a, BlasBuildFlags b) noexcept
+{
+    return static_cast<BlasBuildFlags>(static_cast<uint32_t>(a) & static_cast<uint32_t>(b));
+}
+
+inline constexpr bool HasBlasBuildFlag(BlasBuildFlags flags, BlasBuildFlags flag) noexcept
+{
+    return (flags & flag) != BlasBuildFlags::None;
+}
+
+// Per-frame BLAS operation selected in ReserveBlasScratch and consumed by
+// RecordBlasBuild. Refit updates vertex positions in place and requires
+// BlasBuildFlags::AllowUpdate plus an earlier recorded Build.
+enum class BlasBuildMode : uint8_t
+{
+    Build,
+    Refit,
+};
+
+// Non-blocking compaction progression reported by TryCompactBlas.
+enum class BlasCompactionStatus : uint8_t
+{
+    Unavailable,
+    Pending,
+    Ready,
+};
+
+// Result of TryCompactBlas. Handle is valid only when Status is Ready.
+struct BlasCompactionResult
+{
+    BlasCompactionStatus        Status = BlasCompactionStatus::Unavailable;
+    AccelerationStructureHandle Handle{};
+};
+
+struct BlasDesc
+{
+    BlasTriangleGeometry Geometry{};
+    BlasBuildFlags       Flags     = BlasBuildFlags::None;
+    const char*          DebugName = nullptr;
 };
 
 // CPU-written TLAS instance record, 64 bytes, laid out so a backend can hand it
@@ -68,18 +121,13 @@ static_assert(sizeof(TlasInstanceData) == 64,
 // rays — a caster occludes regardless of winding.
 constexpr uint32_t kTlasInstanceFlagTriangleFacingCullDisable = 0x1;
 
-// Minimal acceleration-structure backend shared by every ray-query consumer
-// (the DirectionalShadowMode::RayTraced shadow-mask lane, GI probe tracing).
-// One shared BLAS pool; each consumer acquires its own TlasSlotHandle for its
-// own filtered instance set. Deliberately narrow beyond that: triangle-only
-// BLAS, no compaction yet (queued follow-up), no host builds. Obtain via
-// IDevice::GetAccelerationStructureBackend() — null when
-// RenderingDeviceCapabilities::supportsRayQuery is false.
+// Minimal acceleration-structure backend shared by ray-query consumers.
+// One shared BLAS pool serves independent TLAS slots per consumer.
+// Obtain via IDevice::GetAccelerationStructureBackend() when supportsRayQuery holds.
 //
-// Threading: host-side calls (CreateBlas/PrepareTlas/Destroy*/CollectGarbage)
-// are render-thread-only, made during RG pass DECLARATION. Record* calls run
-// inside RG pass exec lambdas and only record commands — they mutate no
-// backend state, so they are safe under parallel pass recording.
+// Threading: host calls (CreateBlas/ReserveBlasScratch/TryCompactBlas/
+// HasPendingCompactionWork/PrepareTlas/Destroy*/CollectGarbage) are render-thread-only.
+// Record* calls mutate no host-side structural state (per-slot atomics only).
 class IAccelerationStructureBackend
 {
   public:
@@ -87,15 +135,13 @@ class IAccelerationStructureBackend
 
     // Host side: compute sizes, allocate storage and create the BLAS object.
     // Does NOT reserve scratch — call ReserveBlasScratch each frame the build
-    // will be recorded (builds may be re-recorded across frames until the
-    // caller confirms an exec actually ran; see RTShadowMaskService).
-    // Returns invalid on allocation failure (caller warns and skips the mesh).
-    virtual AccelerationStructureHandle CreateBlas(const BlasTriangleGeometry& geometry) = 0;
+    // or refit will be recorded. Returns invalid on allocation failure.
+    virtual AccelerationStructureHandle CreateBlas(const BlasDesc& desc) = 0;
 
-    // Host side, once per frame per to-be-recorded build: assign this BLAS a
-    // disjoint region of the frame's scratch batch (grows the scratch buffer
-    // as needed). Regions reset each CollectGarbage tick.
-    virtual bool ReserveBlasScratch(AccelerationStructureHandle blas) = 0;
+    // Host side, at most once per live BLAS per CollectGarbage tick: reserve a
+    // scratch region for `mode`. Full Build into a compacted BLAS is forbidden;
+    // Refit is legal on a compacted BLAS built with BlasBuildFlags::AllowUpdate.
+    virtual bool ReserveBlasScratch(AccelerationStructureHandle blas, BlasBuildMode mode) = 0;
 
     // Emit the frame's build-ordering barrier: orders this frame's builds
     // (and their scratch reuse) after any prior in-flight build on the same
@@ -104,12 +150,24 @@ class IAccelerationStructureBackend
     // AS hazards are out of scope for the prototype by construction.
     virtual void RecordPreBuildBarrier(CommandList& cmd) = 0;
 
-    // Record the build into the command list. `geometry` must be the same
-    // data CreateBlas saw this frame. Scratch regions are disjoint per BLAS,
-    // so batched builds need no barriers between them.
+    // Record the Build or in-place Refit reserved for `blas` this frame.
+    // `geometry` must match the topology CreateBlas saw. Scratch regions are
+    // disjoint per BLAS, so batched operations need no barriers between them.
     virtual void RecordBlasBuild(CommandList& cmd,
                                  AccelerationStructureHandle blas,
                                  const BlasTriangleGeometry& geometry) = 0;
+
+    // Host side, non-blocking: advance compaction for a built AllowCompaction BLAS.
+    // Returns Pending while GPU size query or copy runs, Ready with the compacted
+    // handle when done, or Unavailable if unsupported, unbuilt, or not smaller.
+    virtual BlasCompactionResult TryCompactBlas(AccelerationStructureHandle blas) = 0;
+
+    // Host side: true when queued size queries or compaction copies await recording.
+    virtual bool HasPendingCompactionWork() const = 0;
+
+    // Record queued compacted-size queries and compaction copies with barriers.
+    // Mutates no host-side structural state (per-entry atomic recorded flags only).
+    virtual void RecordBlasCompactionWork(CommandList& cmd) = 0;
 
     virtual uint64_t GetBlasDeviceAddress(AccelerationStructureHandle blas) const = 0;
 
@@ -125,12 +183,11 @@ class IAccelerationStructureBackend
     // through CollectGarbage, which the owner calls every frame.
     virtual uint64_t ReleaseAllStructures() = 0;
 
-    // Host side: reserve an independent TLAS slot — its own storage, scratch
-    // region and address, over the SAME shared BLAS pool. One slot per
-    // consumer with a distinct filtered instance set (e.g. the shadow-mask
-    // lane's cast-shadow-only TLAS vs. a GI lane's unfiltered TLAS); slots
-    // are cheap and never recycled (a handful ever exist for the process
-    // lifetime), matching the BLAS handle's no-recycling contract.
+    // Host side: reserve an independent TLAS slot (its own storage, scratch
+    // region and address) over the SAME shared BLAS pool. One slot per consumer
+    // with a distinct filtered instance set (for example the ray-traced shadow
+    // mask's cast-shadow-only TLAS and the GI trace's unfiltered TLAS). After
+    // ReleaseTlasSlot, do not use the handle again: a backend can reuse the slot.
     virtual TlasSlotHandle AcquireTlasSlot(const char* debugName) = 0;
 
     // Deferred release of one slot's storage/scratch through the same
@@ -182,6 +239,8 @@ class IAccelerationStructureBackend
     // Diagnostics (log-once summaries, tests).
     virtual uint64_t GetTotalBlasMemoryBytes() const = 0;
     virtual uint32_t GetLiveBlasCount() const = 0;
+    virtual uint64_t GetTotalTlasMemoryBytes() const { return 0; }
+    virtual uint64_t GetBuildScratchMemoryBytes() const { return 0; }
 };
 
 }  // namespace Rendering

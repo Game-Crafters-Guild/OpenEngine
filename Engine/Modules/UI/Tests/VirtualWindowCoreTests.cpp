@@ -1,6 +1,4 @@
-// P5 commit 1: unit tests for the shared virtualization engine, written
-// BEFORE any view migrates onto it. These pin exactly the behaviors the
-// review found untested across the three hand-rolled implementations:
+// Unit tests for the shared virtualization engine. These pin:
 // window shifts, ring slot identity, rebind counts, guard early-outs,
 // subset application, safety-net repair, and shrink hysteresis.
 

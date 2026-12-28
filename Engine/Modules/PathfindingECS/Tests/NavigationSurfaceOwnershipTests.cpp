@@ -210,7 +210,7 @@ TEST_F(NavigationSurfaceOwnershipTest, ForgottenCopyInTheSameWorldRebindsWithout
     // Static blocking: the update legitimately rewrites the original's dynamic-blocked cells while
     // it stays resolvable.
     NavigationService::Get().GetGridMap(original)->SetCellBlocked(2, 3, true);
-    const auto copy = world->CloneEntity(first);
+    const auto copy = world->CloneEntityBytes(first);
     auto* copied = world->GetComponentForWrite<Surface>(copy);
     ASSERT_NE(copied, nullptr);
     EXPECT_EQ(ResolveNavigationSurfaceGrid(*world, *copied), NavigationService::Get().GetGridMap(original));

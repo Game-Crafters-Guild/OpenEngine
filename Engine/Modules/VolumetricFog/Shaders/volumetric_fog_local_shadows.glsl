@@ -77,20 +77,22 @@ float FogLocalShadow(FogLocalLightPacked light, uint lightIndex, vec3 positionRe
         int slot = light.shadowSlots.x;
         if (slot < 0 || slot >= fog_pointShadowSlots.length())
             return 1.0;
-        FogPointShadowSlot shadow = fog_pointShadowSlots[slot];
-        if (shadow.params.x < 0.5 || distanceToLight > shadow.params2.z)
+        vec4 params = fog_pointShadowSlots[slot].params;
+        vec4 params2 = fog_pointShadowSlots[slot].params2;
+        if (params.x < 0.5 || distanceToLight > params2.z)
             return 1.0;
         int face = FogPointShadowFace(biasedPos - lightPos);
         vec3 uvDepth;
-        if (!FogProjectLocalShadow(shadow.faceVP[face], biasedPos, shadow.params.z, uvDepth))
+        // Read in place: with a run-time index into a local copy, the driver keeps all six matrices in registers.
+        if (!FogProjectLocalShadow(fog_pointShadowSlots[slot].faceVP[face], biasedPos, params.z, uvDepth))
             return 1.0;
         // Each atlas layer may hold a smaller tile at its origin. Clamp every
         // comparison footprint inside that tile, including reduced quality tiers.
-        float tileScale = shadow.params2.w;
+        float tileScale = params2.w;
         vec2 texel = 1.0 / vec2(textureSize(uFogPointShadow, 0).xy);
         vec2 lo = texel * 0.5;
         vec2 hi = max(vec2(tileScale) - lo, lo);
-        float layer = shadow.params.y + float(face);
+        float layer = params.y + float(face);
         float visibility = 0.0;
         for (int i = 0; i < 5; ++i)
         {

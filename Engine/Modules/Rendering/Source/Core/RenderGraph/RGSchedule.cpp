@@ -462,6 +462,16 @@ void RGGraph::Schedule()
             last = &attSet[p];
         }
     }
+
+    // ── Successor lists, flat, for PassSuccessors and the kept plan ──
+    m_SuccessorOffsets.resize(passCount + 1);
+    m_Successors.clear();
+    for (RGPassId p = 0; p < passCount; ++p)
+    {
+        m_SuccessorOffsets[p] = static_cast<uint32_t>(m_Successors.size());
+        m_Successors.insert(m_Successors.end(), succ[p].begin(), succ[p].end());
+    }
+    m_SuccessorOffsets[passCount] = static_cast<uint32_t>(m_Successors.size());
 }
 
 void RGGraph::LinkReach(RGPassId source, RGPassId target)
@@ -568,40 +578,45 @@ void RGGraph::PlaceQueues(const uint8_t physicalOfLogical[kQueueCount])
             continue;
         }
         const uint32_t first = i;
-        while (i < n && m_Passes[m_ScheduledOrder[i]].Desc.Queue == RGQueue::Compute)
-            ++i;
-        uint32_t lastFeeder = kInvalidId;
-        for (uint32_t j = runEnd; lastFeeder == kInvalidId && j-- > runFirst;)
-            for (uint32_t member = first; member < i; ++member)
-                if (Feeds(m_ScheduledOrder[j], m_ScheduledOrder[member]))
+        bool asked = false;
+        for (; i < n && m_Passes[m_ScheduledOrder[i]].Desc.Queue == RGQueue::Compute; ++i)
+            asked = asked || m_Passes[m_ScheduledOrder[i]].RequestsAsyncCompute;
+        // A run that no pass asks for gains less from overlap than the split costs: it moves without a scan.
+        if (asked)
+        {
+            uint32_t lastFeeder = kInvalidId;
+            for (uint32_t j = runEnd; lastFeeder == kInvalidId && j-- > runFirst;)
+                for (uint32_t member = first; member < i; ++member)
+                    if (Feeds(m_ScheduledOrder[j], m_ScheduledOrder[member]))
+                    {
+                        lastFeeder = j;
+                        break;
+                    }
+            const RGPassId next = nextGraphics[i - 1];
+            bool besideNext = next != kInvalidId;
+            for (uint32_t member = first; besideNext && member < i; ++member)
+                besideNext = !Feeds(m_ScheduledOrder[member], next);
+            const bool besidePrevious = runEnd > runFirst && lastFeeder != runEnd - 1;
+            if (besidePrevious || besideNext)
+            {
+                // The graphics run signals right after the last pass the compute run reads; the rest overlaps it.
+                if (besidePrevious && lastFeeder != kInvalidId)
+                    m_Passes[m_ScheduledOrder[lastFeeder]].EndsSubmission = true;
+                // The next graphics run signals right before the first pass that reads the compute run,
+                // so the passes before that consumer do not wait on the compute run.
+                for (uint32_t j = i; j < n && m_Passes[m_ScheduledOrder[j]].Desc.Queue == RGQueue::Graphics; ++j)
                 {
-                    lastFeeder = j;
+                    bool consumes = false;
+                    for (uint32_t member = first; !consumes && member < i; ++member)
+                        consumes = Feeds(m_ScheduledOrder[member], m_ScheduledOrder[j]);
+                    if (!consumes)
+                        continue;
+                    if (j > i)
+                        m_Passes[m_ScheduledOrder[j - 1]].EndsSubmission = true;
                     break;
                 }
-        const RGPassId next = nextGraphics[i - 1];
-        bool besideNext = next != kInvalidId;
-        for (uint32_t member = first; besideNext && member < i; ++member)
-            besideNext = !Feeds(m_ScheduledOrder[member], next);
-        const bool besidePrevious = runEnd > runFirst && lastFeeder != runEnd - 1;
-        if (besidePrevious || besideNext)
-        {
-            // The graphics run signals right after the last pass the compute run reads; the rest overlaps it.
-            if (besidePrevious && lastFeeder != kInvalidId)
-                m_Passes[m_ScheduledOrder[lastFeeder]].EndsSubmission = true;
-            // The next graphics run signals right before the first pass that reads the compute run,
-            // so the passes before that consumer do not wait on the compute run.
-            for (uint32_t j = i; j < n && m_Passes[m_ScheduledOrder[j]].Desc.Queue == RGQueue::Graphics; ++j)
-            {
-                bool consumes = false;
-                for (uint32_t member = first; !consumes && member < i; ++member)
-                    consumes = Feeds(m_ScheduledOrder[member], m_ScheduledOrder[j]);
-                if (!consumes)
-                    continue;
-                if (j > i)
-                    m_Passes[m_ScheduledOrder[j - 1]].EndsSubmission = true;
-                break;
+                continue;
             }
-            continue;
         }
         for (uint32_t member = first; member < i; ++member)
             m_Passes[m_ScheduledOrder[member]].ExecutionQueue = RGQueue::Graphics;

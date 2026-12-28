@@ -23,6 +23,16 @@ namespace GameEngine::Engine::Renderer::Pipeline::Nodes
 {
 using namespace ::GameEngine::Rendering;
 
+namespace
+{
+// ge_mipBiasParams[2]: the farthest a sample lies from the pixel's centre along x or y, pixels, in the
+// standard sample positions; 0 for a single-sampled depth. Read by Includes/parallax_depth.glsl.
+constexpr float SampleReach(uint32_t sampleCount)
+{
+    return sampleCount <= 1u ? 0.0f : sampleCount == 2u ? 0.25f : sampleCount == 4u ? 0.375f : 0.5f;
+}
+} // namespace
+
 float ViewParamsUploadNode::ComputeTaauMipBias(uint32_t renderWidth, uint32_t outputWidth)
 {
     if (renderWidth == 0 || outputWidth == 0 || renderWidth >= outputWidth)
@@ -72,6 +82,8 @@ void ViewParamsUploadNode::DeclareForView(ViewDeclare& d)
     if (!Build(d.Frame, d.Services, d.View.id, d.RenderWidth, d.RenderHeight, d.OutputWidth, post, ubo))
         return;
     ubo.ge_skyLight[0] = DecideViewSkyLightShare(d.Services, d.View.id);
+    if (d.ViewDepth.IsValid())
+        ubo.ge_mipBiasParams[2] = SampleReach(d.Frame.Graph().ResourceDesc(d.ViewDepth.Id).SampleCount);
     auto alloc = d.Frame.AllocUpload<ViewParamsUBO>();
     if (!alloc.Valid())
         return;

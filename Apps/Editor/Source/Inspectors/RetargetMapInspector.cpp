@@ -8,9 +8,11 @@
 #include "Animation/RetargetMap.h"
 #include "AssetCore/Asset.h"
 #include "Assets/AssetManager.h"
+#include "Assets/AssetPathKey.h"
 #include "Assets/AssetRegistry.h"
+#include "Assets/FollowedAsset.h"
+#include "Assets/SourceAssetSaveFailure.h"
 #include "Core/Engine.h"
-#include "Types/PathUtils.h"
 
 #include "UI/Controls/Button.h"
 #include "UI/Controls/Dropdown.h"
@@ -19,13 +21,22 @@
 #include "UI/Controls/TextArea.h"
 #include "UI/Controls/Toggle.h"
 #include "UI/UIElement.h"
+#include "UndoRedo/History/HistoryFileStep.h"
+#include "UndoRedo/History/HistoryReplayScope.h"
+#include "UndoRedo/UndoRedoService.h"
 
 #include <algorithm>
+#include <array>
+#include <cstring>
+#include <filesystem>
 #include <format>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace GameEngine
@@ -41,19 +52,18 @@ std::string FormatGuid(const ::GameEngine::GUID& g)
     return g.IsNull() ? std::string("not set") : g.ToString();
 }
 
-// The model's asset name from the registry; nothing when the registry has no record of the model.
-std::optional<std::string> ModelName(const ::GameEngine::GUID& model)
+// Null before the engine has an asset manager.
+AssetRegistry* Registry()
 {
-    AssetMetadata record;
     AssetManager* assets = EngineCore::GetInstance().TryGetAssetManager();
-    if (!model.IsNull() && assets && assets->GetRegistry().TryGetAssetMetadata(model, record))
-        return std::string(record.Name);
-    return std::nullopt;
+    return assets ? &assets->GetRegistry() : nullptr;
 }
 
-void SaveMap(Animation::RetargetMap& map)
+bool IsInProject(const ::GameEngine::GUID& model)
 {
-    map.SaveToPath(map.GetPath());
+    AssetMetadata record;
+    const AssetRegistry* registry = Registry();
+    return registry && registry->TryGetAssetMetadata(model, record);
 }
 
 void ClearChildren(UIElement* root)
@@ -75,6 +85,23 @@ void RequestRebuild(UIElement* root, Animation::RetargetMap* map)
         BuildRetargetMapInspector(root, map);
     };
     root->PostAction(std::move(action));
+}
+
+// Changes the map with `change` and saves it to its file. False when the edit is not on disk: the user is told
+// (TellSourceAssetSave), the map holds what its file holds, and the inspector under `root` shows it. The question comes
+// before the change, because a file that does not read now cannot give the values of before back.
+bool EditMap(Animation::RetargetMap& map, UIElement* root, const std::function<void(Animation::RetargetMap&)>& change)
+{
+    constexpr std::string_view kKind = "Retarget Map";
+    if (Editor::MayEditSourceAsset(kKind, map))
+    {
+        change(map);
+        if (Editor::TellSourceAssetSave(kKind, map.GetPath(), map.Save(), Editor::SourceAssetSave::Edit))
+            return true;
+    }
+    (void)map.Reload();
+    RequestRebuild(root, &map);
+    return false;
 }
 
 void BuildChainEditorSection(UIElement* root, Animation::RetargetMap* map)
@@ -107,16 +134,15 @@ void BuildChainEditorSection(UIElement* root, Animation::RetargetMap* map)
         int rotIdx = static_cast<int>(cp.FK.RotationMode);
         rotMode->SetOptionsFromLabels(modeLabels, rotIdx);
         rotMode->SetOnValueChanged(
-            [map, i](const std::string& sel)
+            [map, root, i](const std::string& sel)
             {
                 if (!map || i >= map->ChainMap().size())
                     return;
-                auto& m = map->ChainMapMutable()[i];
-                auto parsed = Animation::FKRotationModeFromString(sel);
-                if (m.FK.RotationMode == parsed)
+                const auto parsed = Animation::FKRotationModeFromString(sel);
+                if (map->ChainMap()[i].FK.RotationMode == parsed)
                     return;
-                m.FK.RotationMode = parsed;
-                SaveMap(*map);
+                EditMap(*map, root, [i, parsed](Animation::RetargetMap& edited)
+                        { edited.ChainMapMutable()[i].FK.RotationMode = parsed; });
             });
         row->AddChild(std::move(rotMode));
 
@@ -125,16 +151,15 @@ void BuildChainEditorSection(UIElement* root, Animation::RetargetMap* map)
         rotAlpha->AddClass("retarget-map-chain-fk-rot-alpha");
         rotAlpha->SetValue(cp.FK.RotationAlpha);
         rotAlpha->SetOnValueChanged(
-            [map, i](const float& v)
+            [map, root, i](const float& v)
             {
                 if (!map || i >= map->ChainMap().size())
                     return;
-                auto& m = map->ChainMapMutable()[i];
                 const float clamped = std::max(0.0f, std::min(1.0f, v));
-                if (m.FK.RotationAlpha == clamped)
+                if (map->ChainMap()[i].FK.RotationAlpha == clamped)
                     return;
-                m.FK.RotationAlpha = clamped;
-                SaveMap(*map);
+                EditMap(*map, root, [i, clamped](Animation::RetargetMap& edited)
+                        { edited.ChainMapMutable()[i].FK.RotationAlpha = clamped; });
             });
         row->AddChild(std::move(rotAlpha));
 
@@ -145,16 +170,15 @@ void BuildChainEditorSection(UIElement* root, Animation::RetargetMap* map)
         int trIdx = static_cast<int>(cp.FK.TranslationMode);
         trMode->SetOptionsFromLabels(trLabels, trIdx);
         trMode->SetOnValueChanged(
-            [map, i](const std::string& sel)
+            [map, root, i](const std::string& sel)
             {
                 if (!map || i >= map->ChainMap().size())
                     return;
-                auto& m = map->ChainMapMutable()[i];
-                auto parsed = Animation::FKTranslationModeFromString(sel);
-                if (m.FK.TranslationMode == parsed)
+                const auto parsed = Animation::FKTranslationModeFromString(sel);
+                if (map->ChainMap()[i].FK.TranslationMode == parsed)
                     return;
-                m.FK.TranslationMode = parsed;
-                SaveMap(*map);
+                EditMap(*map, root, [i, parsed](Animation::RetargetMap& edited)
+                        { edited.ChainMapMutable()[i].FK.TranslationMode = parsed; });
             });
         row->AddChild(std::move(trMode));
 
@@ -163,15 +187,14 @@ void BuildChainEditorSection(UIElement* root, Animation::RetargetMap* map)
         ikToggle->AddClass("retarget-map-chain-ik-enabled");
         ikToggle->SetValue(cp.IK.Enabled);
         ikToggle->SetOnValueChanged(
-            [map, i](const bool& v)
+            [map, root, i](const bool& v)
             {
                 if (!map || i >= map->ChainMap().size())
                     return;
-                auto& m = map->ChainMapMutable()[i];
-                if (m.IK.Enabled == v)
+                if (map->ChainMap()[i].IK.Enabled == v)
                     return;
-                m.IK.Enabled = v;
-                SaveMap(*map);
+                EditMap(*map, root, [i, v](Animation::RetargetMap& edited)
+                        { edited.ChainMapMutable()[i].IK.Enabled = v; });
             });
         row->AddChild(std::move(ikToggle));
 
@@ -180,16 +203,15 @@ void BuildChainEditorSection(UIElement* root, Animation::RetargetMap* map)
         ikBlend->AddClass("retarget-map-chain-ik-blend");
         ikBlend->SetValue(cp.IK.BlendToSource);
         ikBlend->SetOnValueChanged(
-            [map, i](const float& v)
+            [map, root, i](const float& v)
             {
                 if (!map || i >= map->ChainMap().size())
                     return;
-                auto& m = map->ChainMapMutable()[i];
                 const float clamped = std::max(0.0f, std::min(1.0f, v));
-                if (m.IK.BlendToSource == clamped)
+                if (map->ChainMap()[i].IK.BlendToSource == clamped)
                     return;
-                m.IK.BlendToSource = clamped;
-                SaveMap(*map);
+                EditMap(*map, root, [i, clamped](Animation::RetargetMap& edited)
+                        { edited.ChainMapMutable()[i].IK.BlendToSource = clamped; });
             });
         row->AddChild(std::move(ikBlend));
 
@@ -255,11 +277,10 @@ void BuildOpStackEditorSection(UIElement* root, Animation::RetargetMap* map)
                 {
                     if (!map)
                         return;
-                    auto& mut = map->OpStackMutable();
-                    if (i == 0 || i >= mut.size())
+                    if (i == 0 || i >= map->OpStack().size())
                         return;
-                    std::swap(mut[i - 1], mut[i]);
-                    SaveMap(*map);
+                    EditMap(*map, root, [i](Animation::RetargetMap& edited)
+                            { std::swap(edited.OpStackMutable()[i - 1], edited.OpStackMutable()[i]); });
                     RequestRebuild(root, map);
                 });
             row->AddChild(std::move(upBtn));
@@ -274,11 +295,10 @@ void BuildOpStackEditorSection(UIElement* root, Animation::RetargetMap* map)
                 {
                     if (!map)
                         return;
-                    auto& mut = map->OpStackMutable();
-                    if (i + 1 >= mut.size())
+                    if (i + 1 >= map->OpStack().size())
                         return;
-                    std::swap(mut[i], mut[i + 1]);
-                    SaveMap(*map);
+                    EditMap(*map, root, [i](Animation::RetargetMap& edited)
+                            { std::swap(edited.OpStackMutable()[i], edited.OpStackMutable()[i + 1]); });
                     RequestRebuild(root, map);
                 });
             row->AddChild(std::move(dnBtn));
@@ -290,12 +310,13 @@ void BuildOpStackEditorSection(UIElement* root, Animation::RetargetMap* map)
         removeBtn->SetText("Remove");
         removeBtn->RegisterEventHandler(kEventButtonClick, [map, i, root](UIEvent&)
             {
-                if (!map)
+                if (!map || i >= map->OpStack().size())
                     return;
-                auto& mut = map->OpStackMutable();
-                if (i < mut.size())
+                EditMap(*map, root, [i](Animation::RetargetMap& edited)
+                {
+                    auto& mut = edited.OpStackMutable();
                     mut.erase(mut.begin() + static_cast<std::ptrdiff_t>(i));
-                SaveMap(*map);
+                });
                 RequestRebuild(root, map);
             });
         row->AddChild(std::move(removeBtn));
@@ -311,18 +332,17 @@ void BuildOpStackEditorSection(UIElement* root, Animation::RetargetMap* map)
         paramsArea->SetReadOnly(false);
         paramsArea->SetValue(ops[i].Params.dump(2));
         paramsArea->SetOnValueChanged(
-            [map, i](const std::string& v)
+            [map, root, i](const std::string& v)
             {
                 if (!map || i >= map->OpStack().size())
                     return;
-                auto& mut = map->OpStackMutable();
                 try
                 {
                     nlohmann::json parsed = nlohmann::json::parse(v);
-                    if (mut[i].Params == parsed)
+                    if (map->OpStack()[i].Params == parsed)
                         return;
-                    mut[i].Params = std::move(parsed);
-                    SaveMap(*map);
+                    EditMap(*map, root, [i, &parsed](Animation::RetargetMap& edited)
+                            { edited.OpStackMutable()[i].Params = std::move(parsed); });
                 }
                 catch (...)
                 {
@@ -369,11 +389,13 @@ void BuildOpStackEditorSection(UIElement* root, Animation::RetargetMap* map)
             const std::string opName = ddRaw->GetSelectedValue();
             if (opName.empty())
                 return;
-            Animation::OpStackEntry entry;
-            entry.OpName = opName;
-            entry.Params = nlohmann::json::object();
-            map->OpStackMutable().push_back(std::move(entry));
-            SaveMap(*map);
+            EditMap(*map, root, [&opName](Animation::RetargetMap& edited)
+            {
+                Animation::OpStackEntry entry;
+                entry.OpName = opName;
+                entry.Params = nlohmann::json::object();
+                edited.OpStackMutable().push_back(std::move(entry));
+            });
             RequestRebuild(root, map);
         });
     addRow->AddChild(std::move(addBtn));
@@ -383,27 +405,151 @@ void BuildOpStackEditorSection(UIElement* root, Animation::RetargetMap* map)
     root->AddChild(std::move(host));
 }
 
+using ModelSnapshot = Editor::UndoRedoService::SnapshotTarget::Snapshot;
+// The source and the target model of a map: all that an undo step of a model field restores.
+using ModelPair = std::array<::GameEngine::GUID, 2>;
+static_assert(std::is_trivially_copyable_v<ModelPair>);
+
+Editor::UndoRedoService* s_Undo = nullptr;
+// The inspector root and the map it shows. An undo step rebuilds the root only while it shows the step's map.
+UIElement::WeakRef<> s_ShownRoot;
+::GameEngine::GUID s_ShownMap;
+
+// The map that is loaded from the file of the step now, or a new one with what the file has. Null when the file is gone
+// or does not load.
+std::shared_ptr<Animation::RetargetMap> MapOf(const Editor::FollowedAsset& edited)
+{
+    if (auto loaded = std::dynamic_pointer_cast<Animation::RetargetMap>(edited.Loaded()))
+        return loaded;
+    auto stored = std::make_shared<Animation::RetargetMap>(::GameEngine::GUID::Generate(), edited.File().Get());
+    return stored->Load() ? stored : nullptr;
+}
+
+ModelSnapshot ModelsOf(const Animation::RetargetMap& map)
+{
+    const ModelPair models{map.SourceModelRef(), map.TargetModelRef()};
+    ModelSnapshot bytes(sizeof(models));
+    std::memcpy(bytes.data(), models.data(), sizeof(models));
+    return bytes;
+}
+
+bool CaptureModels(const Editor::FollowedAsset& edited, ModelSnapshot& out)
+{
+    const auto map = MapOf(edited);
+    if (map)
+        out = ModelsOf(*map);
+    return map != nullptr;
+}
+
+std::string_view BytesOf(const ModelSnapshot& models)
+{
+    return {reinterpret_cast<const char*>(models.data()), models.size()};
+}
+
+// Undo and redo set only the two models, in the map that the file has now, so another change of the map stays. Models
+// that changed since the step, and a file that is gone, stop them (HistoryReplayScope::Ask). The cancel of an edit does
+// nothing: the edit saved nothing, and EditMap read the file again.
+Editor::ReplayResult ReplaceModels(const Editor::FollowedAsset& edited, const void* step, ModelSnapshot& left,
+                                   const ModelSnapshot& entered, std::string& skipReason)
+{
+    ModelPair models;
+    if (!step || entered.size() != sizeof(models) || Editor::IsFileOutOfReach(edited.File(), skipReason))
+        return Editor::ReplayResult::PassedOver;
+    const std::filesystem::path file = edited.File().Get();
+    const std::string name = OnDiskFileName(file);
+    const bool isGone = ReadAssetFileContent(file) == kMissingAssetFile;
+    const auto map = MapOf(edited);
+    if (!map && isGone)
+    {
+        skipReason = std::format("in {}: the file is gone, and the step has only the two models of it", name);
+        return Editor::ReplayResult::PassedOver;
+    }
+    if (!map)
+    {
+        Editor::HistoryReplayScope::ExplainRefusal(
+            std::format("'{}' does not load now. Repair the file, then try again.", name));
+        return Editor::ReplayResult::Refused;
+    }
+    ModelSnapshot now = ModelsOf(*map);
+    const Editor::TextReplayAnswer answer =
+        Editor::HistoryReplayScope::Ask({.Step = step,
+                                         .File = file,
+                                         .Current = isGone ? std::nullopt : std::optional(BytesOf(now)),
+                                         .Expected = BytesOf(left),
+                                         .Shown = BytesOf(entered)});
+    if (answer != Editor::TextReplayAnswer::Write)
+        return answer == Editor::TextReplayAnswer::Nothing ? Editor::ReplayResult::Written
+                                                           : Editor::ReplayResult::Refused;
+    std::memcpy(models.data(), entered.data(), sizeof(models));
+    const ModelPair held{map->SourceModelRef(), map->TargetModelRef()};
+    map->SetSourceModelRef(models[0]);
+    map->SetTargetModelRef(models[1]);
+    if (!Editor::TellStepSave(edited.File(), map->Save()))
+    {
+        map->SetSourceModelRef(held[0]);
+        map->SetTargetModelRef(held[1]);
+        return Editor::ReplayResult::Refused;
+    }
+    left = std::move(now);
+    return Editor::ReplayResult::Written;
+}
+
+void ShowReplayedModels(const Editor::FollowedAsset& edited, Editor::EditChangeKind kind)
+{
+    const auto map = std::dynamic_pointer_cast<Animation::RetargetMap>(edited.Loaded());
+    if (map && kind == Editor::EditChangeKind::UndoRedo && map->GetGUID() == s_ShownMap)
+        RequestRebuild(s_ShownRoot.Get(), map.get());
+}
+
+// A field that sets one of the two models of the map and saves the map as one undo step.
+void AddModelField(UIElement* root, Animation::RetargetMap* map, const char* label, const ::GameEngine::GUID& model,
+                   void (Animation::RetargetMap::*setModel)(const ::GameEngine::GUID&), const char* tooltip)
+{
+    InspectorUI::AddAssetFieldRow(
+        root, label, model, {AssetType::Model}, Registry(),
+        [root, map, label, setModel](const ::GameEngine::GUID& picked)
+        {
+            Editor::UndoRedoService::InteractiveEdit edit;
+            if (s_Undo)
+                edit = s_Undo->BeginInteractiveEdit(
+                    std::string("Retarget Map ") + label,
+                    Editor::UndoRedoService::SnapshotTarget(
+                        Editor::FollowedAsset(*map, EngineCore::GetInstance().TryGetAssetManager()), &CaptureModels,
+                        &ReplaceModels, &ShowReplayedModels));
+            (void)edit.CommitSave([root, map, setModel, &picked]
+            {
+                return EditMap(*map, root, [setModel, &picked](Animation::RetargetMap& edited)
+                               { (edited.*setModel)(picked); });
+            });
+            RequestRebuild(root, map);
+        },
+        nullptr, tooltip);
+}
+
 void BuildRetargetMapInspector(UIElement* root, Animation::RetargetMap* map)
 {
     if (!root || !map)
         return;
 
     root->AddClass("retarget-map-inspector");
-    AddTextBlock(root, PathToUtf8(map->GetPath()), "inspector-asset-path");
+    InspectorUI::AddAssetPathRow(root, map->GetPath());
     AddTextBlock(root, "Type: RetargetMap", "inspector-asset-type-line");
 
     if (map->IsBroken())
         InspectorUI::AddNotice(root, "A source or target model is not set, so no character uses this map.",
                                EditorUI::InspectorNotice::Kind::Error);
+    else if (map->SourceModelRef() == map->TargetModelRef())
+        InspectorUI::AddNotice(root, "The source and the target are one model, so no character uses this map.",
+                               EditorUI::InspectorNotice::Kind::Error);
     for (const auto& [role, model] : {std::pair{"source", map->SourceModelRef()}, std::pair{"target", map->TargetModelRef()}})
-        if (!model.IsNull() && !ModelName(model))
+        if (!model.IsNull() && !IsInProject(model))
             InspectorUI::AddNotice(root, std::format("The {} model {} is not in the project, so no character uses this map.",
                                                      role, FormatGuid(model)), EditorUI::InspectorNotice::Kind::Error);
 
-    AddTextBlock(root, std::format("Source model: {}", ModelName(map->SourceModelRef()).value_or(FormatGuid(map->SourceModelRef()))))
-        ->SetTooltip(FormatGuid(map->SourceModelRef()));
-    AddTextBlock(root, std::format("Target model: {}", ModelName(map->TargetModelRef()).value_or(FormatGuid(map->TargetModelRef()))))
-        ->SetTooltip(FormatGuid(map->TargetModelRef()));
+    AddModelField(root, map, "Source model", map->SourceModelRef(), &Animation::RetargetMap::SetSourceModelRef,
+                  "The model that the clips were made on. A clip of this model on the target model uses this map.");
+    AddModelField(root, map, "Target model", map->TargetModelRef(), &Animation::RetargetMap::SetTargetModelRef,
+                  "The model that plays the clips.");
     AddTextBlock(root, std::format("Schema version: {}", map->Version()));
 
     BuildChainEditorSection(root, map);
@@ -426,6 +572,9 @@ void RegisterRetargetMapInspector()
             if (!map)
                 return;
 
+            s_Undo = ctx.Undo;
+            s_ShownRoot = UIElement::MakeWeakRef(ctx.Parent);
+            s_ShownMap = map->GetGUID();
             BuildRetargetMapInspector(ctx.Parent, map);
         });
 }

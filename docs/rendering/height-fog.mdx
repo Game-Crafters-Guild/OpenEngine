@@ -17,9 +17,10 @@ Each surface takes the fog where it is drawn, by its own distance from the camer
 - An object in the ocean's planar reflection takes the height fog between the water and the object, and the water surface adds the fog between the camera and the water. **Min Distance**, **Max Opacity** and **Max Distance** apply to each of the two parts, so a far reflection can take more or less fog than the object seen directly. The volumetric fog, the clouds and the sky's aerial perspective do not show in the planar reflection.
 - Every other reflection takes the fog of the surface that shows it, not the fog along the reflected path, so the rim of a glossy or glass object in a dense fog can read darker than the fogged scene behind it.
 - Clouds take the fog that lies in front of what they cover, as the sky does. A pixel where nothing is drawn in front of the sky takes the clouds' sky fog.
-- The volumetric clouds publish one mean distance per pixel. A particle nearer than that mean draws over the clouds and one farther is covered, so a particle on a thin cloud edge can draw over cloud that lies in front of it. The atmospheric cloud layer has no distance, so it never covers a particle.
-- Particles are drawn after the screen-space reflections, so they do not show in a reflection.
-- With the **Volumetric Fog Effect** also on, particles take the volumetric fog by their own distance too. Other surfaces, glass and transparent materials included, take it from the volumetric fog's pass, by the distance of the opaque surface behind them.
+- The volumetric clouds publish one mean distance per pixel. A particle or a piece of glass nearer than that mean draws over the clouds and one farther is covered, so a particle on a thin cloud edge can draw over cloud that lies in front of it. The atmospheric cloud layer has no distance, so it never covers a particle or glass.
+- Glass is drawn after the clouds and the volumetric fog, so what you see through it carries both, and neither is laid over the glass itself: a window, or a shape that glows through a see-through surface, stands in front of the clouds behind it. `Examples/Scenes/CloudsBehindGlassLookdev.scene` shows a clear pane, a block of glowing glass and an opaque post against the clouds.
+- Particles and glass are drawn after the screen-space reflections, so they do not show in a reflection. A surface seen through glass keeps its own reflections.
+- With the **Volumetric Fog Effect** also on, particles and glass take the volumetric fog by their own distance too. Other surfaces, transparent materials included, take it from the volumetric fog's pass, by the distance of the opaque surface behind them.
 - The fog glow (the **Fog Glow** rows) blooms the fog's own light.
 
 A view with no active Height Fog Effect draws every surface exactly as it would without the effect, at no cost.
@@ -32,6 +33,12 @@ A view with no active Height Fog Effect draws every surface exactly as it would 
 |---|---|---|
 | **Sky Horizon** (default) | The sky's own color at the horizon, in the direction the camera looks, at the sky's brightness. | The scene has a **Sky Environment** and its time of day can change: the haze stays the color of the sky behind it at noon, at dusk, and at night, with nothing to retune. |
 | **Fixed Color** | **Emissive**, optionally blended by a **Gradient Mode**, plus sunlight scattered by the fog (the **Directional Light** rows). | The look is authored for one sky: a stylized color, a colored mist, a scene whose time of day never changes. |
+
+### Fixed Color in detail
+
+- **Emissive**, **Gradient Low** and **Gradient High** are amounts of light and not only hues: 1.0 is 203 nits, and the row shows the luminance of the color beside its numbers. The camera's exposure applies to the fog as to everything else in the scene. So a fog that looks right at noon needs thousands of nits, and the same fog glows at night.
+- The color picker's **HDR** number sets the brightness: type 25 for a haze of about 5,000 nits. The slider under it ends at 8, or at the brightest number that you gave it. A new hue keeps the brightness that is there.
+- When the sky's time of day runs, the inspector shows a notice with the button **Use Sky Horizon**, because a fixed color does not follow the sun. With **Time Of Day** on, the fog blends between its looks for night, dawn, day and sunset, and no notice shows.
 
 ### Sky Horizon in detail
 
@@ -54,13 +61,15 @@ The fog reads its parameters from the `HeightFogParams` buffer that the `HeightF
 | Setting | What it does |
 |---|---|
 | **Intensity**, **Density**, **Max Opacity** | How strongly the fog applies. **Max Opacity** caps it so dense fog cannot wash the frame out. |
-| **Distance Fog**: **Min Distance**, **Smooth Length**, **Max Distance** | Where the fog starts, how softly it fades in, and the distance over which **Density** reaches full strength. |
+| **Distance Fog**: **Min Distance**, **Smooth Length**, **Max Distance** | Where the fog starts, how softly it fades in (0 starts the fog at full strength at Min Distance), and the distance over which **Density** reaches full strength. |
 | **Height Fog**: **Base Height**, **Transition Length** | Below the base the fog is uniform. Above it, it thins over the transition length. |
 | **Sky**: **Sky Fill Start**, **Sky Fill End**, **Sky Power** | How far up the sky the haze reaches above the horizon. |
 
+With **Distance Fog** on and **Height Fog** off, the sky just above the horizon takes as much fog as a surface at or past **Max Distance** gets. So a far surface takes the same fog as the sky above it. With **Height Fog** on, the fog on a far surface also depends on the camera's height, and the sky at the horizon takes the fog of a view through the whole fog layer (1 - e^(-4 x Density²)).
+
 ## Defaults
 
-A new **Height Fog Effect** is a horizon haze in **Sky Horizon** mode. The near scene stays clear: the fog starts 150 m from the camera and fades in over the next 150 m. **Density** reaches full strength at 3000 m, about where a landscape dissolves into the horizon haze on a clear day. With the camera's **Far Clip** at 3000 m, as the editor's **New Scene** and the **Basic 3D** and **Blank** templates set it, ground that reaches the far clip is fogged to 97.5 percent there, and by day its end does not show. At the camera's default **Far Clip** of 1000 m the ground is fogged to 64 percent where it ends, so the end of the ground shows; set **Far Clip** to 3000 m for a long view. **Height Fog** is off, so the haze is the same at every height. **Sky Fill End** is 0.05, so on the sky the haze covers only a band about 3 degrees high above the horizon. **Intensity**, **Density** and **Max Opacity** are 1.
+A new **Height Fog Effect** is a horizon haze in **Sky Horizon** mode. The near scene stays clear: the fog starts 150 m from the camera and fades in over the next 150 m. **Density** reaches full strength at 3000 m, about where a landscape dissolves into the horizon haze on a clear day. With the camera's **Far Clip** at 3000 m, as the editor's **New Scene** and the **Basic 3D** and **Blank** templates set it, ground that reaches the far clip is fogged to 97.5 percent there, as is the sky just above the horizon, and by day its end does not show. At the camera's default **Far Clip** of 1000 m the ground is fogged to 64 percent where it ends, so the end of the ground shows; set **Far Clip** to 3000 m for a long view. **Height Fog** is off, so the haze is the same at every height. **Sky Fill End** is 0.05, so on the sky the haze covers only a band about 3 degrees high above the horizon. **Intensity**, **Density** and **Max Opacity** are 1.
 
 The editor's **New Scene** and both project templates put this fog on their global **Post Process Volume**. A scene without a Height Fog Effect has no height fog.
 

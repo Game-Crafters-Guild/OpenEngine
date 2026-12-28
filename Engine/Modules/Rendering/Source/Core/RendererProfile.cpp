@@ -82,6 +82,10 @@ bool ApplyForceCompatOverride(RenderingDeviceCapabilities& caps)
     caps.supportsInterpolationFunctions = false;
     // Clip distances are an optional WebGPU feature.
     caps.supportsShaderClipDistance = false;
+    // WGSL has no vertex layer-output builtin.
+    caps.supportsShaderOutputLayer = false;
+    // A WebGPU render attachment view covers a single layer.
+    caps.maxRenderTargetArrayLayers = 1u;
     // WGSL subgroups are an optional WebGPU feature that the WebGPU device does not request.
     caps.supportsFragmentQuadOperations = false;
     caps.supportsMeshShaders = false;

@@ -299,7 +299,7 @@ TEST(TerrainLargePlaneBake, AGatherCopiesOnlyTheModifiersThatItMovesIntoAFrameOf
 namespace
 {
 
-constexpr float32 kAreaHalfSide = 100.0f;
+constexpr float32 kAreaHalfSide = 50.0f;
 constexpr float32 kRoadTarget = 30.0f;
 constexpr float32 kSplineRadius = 6.0f;
 
@@ -335,10 +335,25 @@ ECS::EntityHandle AddSplineVolume(LargePlane& plane, const Mathematics::WorldPos
     return e;
 }
 
-// The ground at (offsetX, offsetZ) from the center of a square area at `center`, whose rim is at Y 0, with a road from
-// west to east across it whose entity stands 1,200 m east of the area: in another 1,024 m sector. The area's surface
-// takes the road's target where the road crosses the rim, so the point stands above 0.
-float64 AreaGroundNearItsOpenings(const Mathematics::WorldPosition& center, float64 offsetX = 0.0, float64 offsetZ = 60.0)
+// The ground at the lattice sample at or below the point `offsetX`, `offsetZ` from `center`, in meters.
+float64 GroundNear(LargePlane& plane, const Mathematics::WorldPosition& center, float64 offsetX, float64 offsetZ)
+{
+    const std::vector<float32> ground =
+        plane.ComposeBlock(LatticeSampleAt(center.X + offsetX), LatticeSampleAt(center.Z + offsetZ), 1u, 1u);
+    return static_cast<float64>(ground[0]) * kHeightScale;
+}
+
+// The ground of an area at two points, in meters.
+struct AreaGround
+{
+    float64 Inside = 0.0;     // 30 m north of the center
+    float64 InRoadFade = 0.0; // in the road's fade at the west opening
+};
+
+// The ground of a square area at `center`, whose rim is at Y 0, with a road from west to east across it whose entity
+// stands 1,200 m east of the area: in another 1,024 m sector. The area's surface takes the road's target where the road
+// crosses the rim, so the points stand above 0.
+AreaGround AreaGroundNearItsOpenings(const Mathematics::WorldPosition& center)
 {
     struct SplineServices
     {
@@ -358,9 +373,8 @@ float64 AreaGroundNearItsOpenings(const Mathematics::WorldPosition& center, floa
     AddSplineVolume(plane, roadAt, {{-1500.0f, 0.0f, 0.0f}, {-900.0f, 0.0f, 0.0f}}, false,
                     Components::TerrainVolumeShape::SplinePath, 1.0f);
     plane.Update();
-    const std::vector<float32> ground =
-        plane.ComposeBlock(LatticeSampleAt(center.X + offsetX), LatticeSampleAt(center.Z + offsetZ), 1u, 1u);
-    return static_cast<float64>(ground[0]) * kHeightScale;
+    return AreaGround{.Inside = GroundNear(plane, center, 0.0, 30.0),
+                      .InRoadFade = GroundNear(plane, center, 2.0 - kAreaHalfSide, 9.0)};
 }
 
 } // namespace
@@ -369,16 +383,14 @@ TEST(TerrainLargePlaneBake, AnAreaPastTheNearBandReadsTheRoadAtItsOpeningInItsOw
 {
     // Near the origin the area, the road and the ground share the world frame. Both centers sit 0.3 m below a lattice
     // sample on each axis, so the two points stand at the same place in their areas.
-    const float64 nearGround = AreaGroundNearItsOpenings(Mathematics::WorldPosition{1000.3, 0.0, 7.3});
-    ASSERT_GT(nearGround, 0.01) << "the road at the area's openings does not lift its surface";
+    const AreaGround nearGround = AreaGroundNearItsOpenings(Mathematics::WorldPosition{1000.3, 0.0, 7.3});
+    ASSERT_GT(nearGround.Inside, 0.01) << "the road at the area's openings does not lift its surface";
     // Near the far edge the area and the road each bake in the frame of their own sector.
-    const float64 farGround = AreaGroundNearItsOpenings(Mathematics::WorldPosition{520000.3, 0.0, -510000.7});
-    EXPECT_NEAR(farGround, nearGround, 1.0e-3);
+    const AreaGround farGround = AreaGroundNearItsOpenings(Mathematics::WorldPosition{520000.3, 0.0, -510000.7});
+    EXPECT_NEAR(farGround.Inside, nearGround.Inside, 1.0e-3);
     // In the road's fade at the west opening the surface follows where the road crosses the rim, so it sees a road
     // read at its 32-bit world position.
-    const float64 nearFade = AreaGroundNearItsOpenings(Mathematics::WorldPosition{1000.3, 0.0, 7.3}, -98.0, 9.0);
-    const float64 farFade = AreaGroundNearItsOpenings(Mathematics::WorldPosition{520000.3, 0.0, -510000.7}, -98.0, 9.0);
-    EXPECT_NEAR(farFade, nearFade, 1.0e-3);
+    EXPECT_NEAR(farGround.InRoadFade, nearGround.InRoadFade, 1.0e-3);
 }
 
 TEST(TerrainLargePlaneBake, TheGroundInsideTheNearBandOfALargePlaneKeepsItsBytes)

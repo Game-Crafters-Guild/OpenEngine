@@ -39,10 +39,9 @@ Physics::PhysicsWorldSettings Load(const std::filesystem::path& workspaceRoot);
 // affordance for unsetting one, and its reset-to-default writes the default
 // value rather than removing the key.
 //
-// Returns false without writing anything if the stored file cannot be read (a
-// truncated or merge-conflicted document): there is nothing to merge into, and
-// writing would replace the whole file. A file that does not exist yet is not
-// that case -- it reads as empty and is created.
+// Into a truncated or merge-conflicted file nothing is written: the change waits
+// for its repair (SettingsFiles). Returns false when the file cannot be read or
+// written.
 bool SaveSimulationSettings(const std::filesystem::path& workspaceRoot,
                             const Physics::PhysicsWorldSettings& settings);
 

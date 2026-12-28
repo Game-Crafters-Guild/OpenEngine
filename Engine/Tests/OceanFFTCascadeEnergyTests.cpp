@@ -1,10 +1,13 @@
 #include <gtest/gtest.h>
 
+#include "Engine/Rendering/RenderOrigin.h"
 #include "EngineLogCapture.h"
 #include "Logger/Logger.h"
+#include "Mathematics/HalfFloat.h"
 #include "Ocean/OceanFFT.h"
 #include "Ocean/OceanRenderFeature.h"
 #include "Ocean/OceanTypes.h"
+#include "Rendering/Camera/CameraTypes.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
 #include "TestDeviceHelper.h"
@@ -36,6 +39,8 @@ struct OceanFFTTestAccess
     static ComputePipelineId GetInitPipeline(const OceanFFT& fft) { return fft.m_InitPipe; }
     // An invalid id stands in for an init pipeline whose build failed: the device gives no pipeline for it.
     static void SetInitPipeline(OceanFFT& fft, ComputePipelineId pipeline) { fft.m_InitPipe = pipeline; }
+    static ComputePipelineId GetVerticalPipeline(const OceanFFT& fft) { return fft.m_FFTVPipe; }
+    static void SetVerticalPipeline(OceanFFT& fft, ComputePipelineId pipeline) { fft.m_FFTVPipe = pipeline; }
     // The readback copies each cascade texture to a buffer, so the textures declare that use.
     static void AllowReadback(OceanFFT& fft) { fft.m_ExtraTextureUsage = TextureUsage::TransferSrc; }
     // The init then finds no staged FFT shader and fails. No staged file changes.
@@ -48,7 +53,6 @@ namespace
 
 constexpr uint32 kTexelCount = kOceanFFTResolution * kOceanFFTResolution;
 constexpr size_t kLayerBytesFloat = size_t(kTexelCount) * 16u; // rgba32f
-constexpr size_t kLayerBytesHalf = size_t(kTexelCount) * 8u;   // rgba16f (the displacement)
 constexpr uint32 kDisplacementIndex = 7u;                       // last of OceanFFTTestAccess::GetWrittenTextures
 
 OceanFFTParamsGPU MakeParams(float windSpeed, uint32 frame)
@@ -81,8 +85,9 @@ void SetLargeGravityScales(OceanFFTParamsGPU& params)
 // True when any texel of one layer of an rgba32f readback is not zero.
 bool LayerHasEnergy(const std::vector<uint8_t>& layers, uint32 layer)
 {
-    const float* texels = reinterpret_cast<const float*>(layers.data() + layer * kLayerBytesFloat);
-    return std::any_of(texels, texels + size_t(kTexelCount) * 4u, [](float v) { return v != 0.0f; });
+    const size_t layerBytes = layers.size() / kOceanFFTCascades;
+    const float* texels = reinterpret_cast<const float*>(layers.data() + layer * layerBytes);
+    return std::any_of(texels, texels + layerBytes / sizeof(float), [](float v) { return v != 0.0f; });
 }
 
 class OceanFFTCascadeEnergyTest : public ::testing::Test
@@ -119,7 +124,7 @@ class OceanFFTCascadeEnergyTest : public ::testing::Test
     {
         fft.SetParams(params, spectrumDirty);
         OceanFFTParamsGPU upload{};
-        fft.FillParams(upload);
+        m_LayersToSum = fft.FillParams(upload);
         BufferDesc desc{};
         desc.size = sizeof(upload);
         desc.usage = static_cast<uint32_t>(BufferUsage::Uniform);
@@ -148,15 +153,17 @@ class OceanFFTCascadeEnergyTest : public ::testing::Test
     {
         const TextureHandle texture = OceanFFTTestAccess::GetWrittenTextures(fft)[textureIndex];
         const bool half = textureIndex == kDisplacementIndex;
-        const size_t layerBytes = half ? kLayerBytesHalf : kLayerBytesFloat;
+        uint32 width = 0;
+        uint32 height = 0;
+        m_Device->GetTextureSize(texture, width, height);
+        const size_t layerBytes = size_t(width) * height * (half ? 8u : 16u);
         const ResourceState rest = half ? ResourceState::ShaderResource : ResourceState::UnorderedAccess;
         auto cl = m_Device->CreateCommandList(IDevice::QueueType::Graphics);
         cl->Begin();
         cl->Barrier(ResourceBarrier::CreateTextureBarrier(texture, rest, ResourceState::CopySource, 0, 1, 0,
                                                           kOceanFFTCascades));
         for (uint32 layer = 0; layer < kOceanFFTCascades; ++layer)
-            cl->CopyTextureSubresourceToBuffer(texture, 0, layer, m_Readback, kOceanFFTResolution,
-                                               kOceanFFTResolution, 0, 0, layer * layerBytes);
+            cl->CopyTextureSubresourceToBuffer(texture, 0, layer, m_Readback, width, height, 0, 0, layer * layerBytes);
         cl->Barrier(ResourceBarrier::CreateTextureBarrier(texture, ResourceState::CopySource, rest, 0, 1, 0,
                                                           kOceanFFTCascades));
         cl->End();
@@ -182,18 +189,24 @@ class OceanFFTCascadeEnergyTest : public ::testing::Test
             const size_t layerBytes = a.size() / kOceanFFTCascades;
             size_t mismatches = 0;
             size_t first = 0;
-            for (size_t offset = 0; offset < a.size(); offset += wordBytes)
+            // Most layers match byte for byte. Only a differing layer needs the signed-zero rule.
+            for (size_t base = 0; base < a.size(); base += layerBytes)
             {
-                uint32 wa = 0;
-                uint32 wb = 0;
-                std::memcpy(&wa, a.data() + offset, wordBytes);
-                std::memcpy(&wb, b.data() + offset, wordBytes);
-                if (wa == signBit)
-                    wa = 0;
-                if (wb == signBit)
-                    wb = 0;
-                if (wa != wb && mismatches++ == 0)
-                    first = offset;
+                if (std::memcmp(a.data() + base, b.data() + base, layerBytes) == 0)
+                    continue;
+                for (size_t offset = base; offset < base + layerBytes; offset += wordBytes)
+                {
+                    uint32 wa = 0;
+                    uint32 wb = 0;
+                    std::memcpy(&wa, a.data() + offset, wordBytes);
+                    std::memcpy(&wb, b.data() + offset, wordBytes);
+                    if (wa == signBit)
+                        wa = 0;
+                    if (wb == signBit)
+                        wb = 0;
+                    if (wa != wb && mismatches++ == 0)
+                        first = offset;
+                }
             }
             EXPECT_EQ(mismatches, 0u) << when << ": texture " << textureIndex << ", first difference in layer "
                                       << first / layerBytes << " (dispatched " << OceanFFTTestAccess::GetDispatchedCascadeCount(trimmed)
@@ -219,7 +232,9 @@ class OceanFFTCascadeEnergyTest : public ::testing::Test
                 if (shape)
                     shape(params);
                 RunFrame(trimmed, params, step == 0u);
+                EXPECT_EQ(m_LayersToSum, step == 0u ? kOceanFFTCascades : OceanFFTTestAccess::CascadesWithEnergy(params));
                 RunFrame(full, params, true);
+                EXPECT_EQ(m_LayersToSum, kOceanFFTCascades);
                 if (step == 0u)
                     continue;
                 const std::string when = "wind " + std::to_string(wind) + ", frame " + std::to_string(frame);
@@ -230,9 +245,48 @@ class OceanFFTCascadeEnergyTest : public ::testing::Test
 
     std::unique_ptr<IDevice> m_Device;
     BufferHandle m_Readback{};
+    uint32 m_LayersToSum = 0;
 };
 
 } // namespace
+
+// Only the displacement leaves the transform. The row pass expands X, the column pass expands Y.
+TEST_F(OceanFFTCascadeEnergyTest, OnlyDisplacementNeedsTheFullGrid)
+{
+    OceanFFT fft;
+    ASSERT_TRUE(InitializeForReadback(fft));
+    const auto textures = OceanFFTTestAccess::GetWrittenTextures(fft);
+    for (uint32 i = 0; i <= kDisplacementIndex; ++i)
+    {
+        uint32 width = 0;
+        uint32 height = 0;
+        m_Device->GetTextureSize(textures[i], width, height);
+        EXPECT_EQ(width, i < 4u ? 16u : kOceanFFTResolution) << "texture " << i;
+        EXPECT_EQ(height, i < kDisplacementIndex ? 16u : kOceanFFTResolution) << "texture " << i;
+    }
+}
+
+// Full-grid reference at two asymmetric points on the 16 m patch. A different seed or a
+// shift on either axis changes these displacements. Allow for device math and half rounding.
+TEST_F(OceanFFTCascadeEnergyTest, PreservesTheFullGridWavePattern)
+{
+    OceanFFT fft;
+    ASSERT_TRUE(InitializeForReadback(fft));
+    const auto check = [&](uint32 frame, uint32 x, uint32 y, float dx, float height, float dz) {
+        RunFrame(fft, MakeParams(8.0f, frame), frame == 0);
+        const auto displacement = ReadLayers(fft, kDisplacementIndex);
+        constexpr uint32 layer = 5;
+        uint16_t texel[4];
+        const size_t offset = (layer * kTexelCount + y * kOceanFFTResolution + x) * sizeof(texel);
+        ASSERT_GE(displacement.size(), offset + sizeof(texel));
+        std::memcpy(texel, displacement.data() + offset, sizeof(texel));
+        EXPECT_NEAR(Mathematics::HalfToFloat(texel[0]), dx, 0.00025f);
+        EXPECT_NEAR(Mathematics::HalfToFloat(texel[1]), height, 0.00025f);
+        EXPECT_NEAR(Mathematics::HalfToFloat(texel[2]), dz, 0.00025f);
+    };
+    check(0, 7, 19, 0.01660f, -0.05917f, 0.01814f);
+    check(1, 224, 135, 0.00673f, -0.02658f, 0.00356f);
+}
 
 // A low wind leaves the largest cascades without energy. The outputs stay bit-equal to a
 // full dispatch while the wind drops, stops and rises.
@@ -266,6 +320,39 @@ TEST_F(OceanFFTCascadeEnergyTest, HighWindDispatchesEveryCascade)
     EXPECT_EQ(OceanFFTTestAccess::CascadesWithEnergy(MakeParams(16.0f, 0)), kOceanFFTCascades);
 }
 
+// The surface needs the physical count for the last wavelength band and to keep calm FFT water
+// on the FFT path. Only its global sampling loop can stop at the last layer with energy.
+TEST_F(OceanFFTCascadeEnergyTest, SurfaceKeepsTheWavelengthBandsWhenItSkipsEmptyLayers)
+{
+    OceanRenderFeature feature;
+    OceanFFT& fft = feature.GetFFT();
+    ASSERT_TRUE(InitializeForReadback(fft));
+    OceanParamsGPU params{};
+    params.FFTCascadeCount = kOceanFFTCascades;
+    feature.SetParams(params);
+    CameraData camera{};
+    Engine::Renderer::SetCameraEye(camera, {});
+    auto expectSurface = [&](uint32 layersToSum)
+    {
+        OceanParamsGPU view{};
+        feature.FillViewParams(view, camera, OceanAnchor{}, 1u, 0u, false, false, false, false,
+                               false, false, false, false, false, false, false);
+        EXPECT_EQ(view.FFTCascadeCount, kOceanFFTCascades);
+        EXPECT_EQ(view.FFTLayersToSum, layersToSum);
+    };
+
+    expectSurface(kOceanFFTCascades);
+    const auto breeze = MakeParams(3.0f, 0);
+    RunFrame(fft, breeze, true);
+    expectSurface(OceanFFTTestAccess::CascadesWithEnergy(breeze));
+
+    const auto calm = MakeParams(0.0f, 1);
+    fft.SetParams(calm, true);
+    expectSurface(kOceanFFTCascades);
+    RunFrame(fft, calm, false);
+    expectSurface(0u);
+}
+
 // At a low wind fewer than 16 cascades are dispatched, as many as the rule answers, and
 // the GPU agrees with the rule: the first skipped cascade's initial spectrum is all zero
 // and the last dispatched one's is not.
@@ -282,11 +369,40 @@ TEST_F(OceanFFTCascadeEnergyTest, LowWindDispatchesOnlyTheCascadesWithEnergy)
     EXPECT_EQ(OceanFFTTestAccess::GetDispatchedCascadeCount(fft), kOceanFFTCascades) << "a spectrum change runs every cascade";
     RunFrame(fft, MakeParams(3.0f, 1), false);
     EXPECT_EQ(OceanFFTTestAccess::GetDispatchedCascadeCount(fft), withEnergy);
+    EXPECT_EQ(m_LayersToSum, withEnergy);
 
     const std::vector<uint8_t> h0 = ReadLayers(fft, 0u);
     EXPECT_TRUE(LayerHasEnergy(h0, withEnergy - 1u));
     for (uint32 layer = withEnergy; layer < kOceanFFTCascades; ++layer)
         EXPECT_FALSE(LayerHasEnergy(h0, layer)) << "layer " << layer;
+}
+
+// Only the vertical pass replaces the displacement. After the wind drops, an unavailable
+// pipeline leaves the previous waves in the texture until a complete transform clears them.
+TEST_F(OceanFFTCascadeEnergyTest, ADeferredDisplacementWriteKeepsEveryLayerUntilTheRefreshCompletes)
+{
+    OceanFFT fft;
+    ASSERT_TRUE(InitializeForReadback(fft));
+    RunFrame(fft, MakeParams(16.0f, 0), true);
+    const auto windy = ReadLayers(fft, kDisplacementIndex);
+
+    const ComputePipelineId vertical = OceanFFTTestAccess::GetVerticalPipeline(fft);
+    OceanFFTTestAccess::SetVerticalPipeline(fft, ComputePipelineId{});
+    RunFrame(fft, MakeParams(0.0f, 1), true);
+    EXPECT_EQ(m_LayersToSum, kOceanFFTCascades);
+    EXPECT_EQ(ReadLayers(fft, kDisplacementIndex), windy);
+
+    OceanFFTTestAccess::SetVerticalPipeline(fft, vertical);
+    RunFrame(fft, MakeParams(0.0f, 2), false);
+    EXPECT_EQ(m_LayersToSum, kOceanFFTCascades);
+    EXPECT_EQ(OceanFFTTestAccess::GetDispatchedCascadeCount(fft), kOceanFFTCascades);
+    OceanFFT calm;
+    ASSERT_TRUE(InitializeForReadback(calm));
+    RunFrame(calm, MakeParams(0.0f, 2), true);
+    EXPECT_EQ(ReadLayers(fft, kDisplacementIndex), ReadLayers(calm, kDisplacementIndex));
+
+    RunFrame(fft, MakeParams(0.0f, 3), false);
+    EXPECT_EQ(m_LayersToSum, 0u);
 }
 
 // A spectrum change whose init pipeline is not available stays pending. The first frame

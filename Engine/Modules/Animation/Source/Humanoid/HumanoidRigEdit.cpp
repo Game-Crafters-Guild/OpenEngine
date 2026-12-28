@@ -1,6 +1,7 @@
 #include "Animation/Humanoid/HumanoidRigEdit.h"
 
 #include "Animation/AnimationClip.h"
+#include "Animation/ClipSampling.h"
 #include "Animation/Skeleton/SkeletonData.h"
 #include "Mathematics/Interpolation.h"
 #include "Types/FlatMap.h"
@@ -29,61 +30,6 @@ bool IsWithinIdentity(const glm::quat& q, float epsilonDeg)
     const float w = Math::Clamp01(std::fabs(q.w));
     const float angleRad = 2.0f * std::acos(w);
     return angleRad * kRigEditRadToDeg < epsilonDeg;
-}
-
-// Linear interpolation between two quaternion samples (short-arc). Sufficient
-// for the editor's bake-from-frame feature; precision matches the runtime
-// SampleAnimationPose Linear path closely enough for retarget-pose authoring.
-glm::quat ShortLerpQuat(const glm::quat& a, const glm::quat& b, float t)
-{
-    glm::quat bb = b;
-    if (glm::dot(a, b) < 0.0f)
-        bb = -b;
-    glm::quat r = glm::normalize(glm::quat(
-        a.w + (bb.w - a.w) * t,
-        a.x + (bb.x - a.x) * t,
-        a.y + (bb.y - a.y) * t,
-        a.z + (bb.z - a.z) * t));
-    return r;
-}
-
-// Linear sample of a rotation channel at `time`. Steps and cubic spline
-// interp fall back to nearest-key lookup since the editor authoring path
-// only needs frame-accurate fidelity, not the runtime's spline support.
-glm::quat SampleRotationChannel(const AnimChannel& ch, float time)
-{
-    if (ch.keys.empty())
-        return glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
-    if (ch.keys.size() == 1)
-    {
-        const auto& k = ch.keys.front();
-        return glm::quat(k.rotation[3], k.rotation[0], k.rotation[1], k.rotation[2]);
-    }
-
-    if (time <= ch.keys.front().time)
-    {
-        const auto& k = ch.keys.front();
-        return glm::quat(k.rotation[3], k.rotation[0], k.rotation[1], k.rotation[2]);
-    }
-    if (time >= ch.keys.back().time)
-    {
-        const auto& k = ch.keys.back();
-        return glm::quat(k.rotation[3], k.rotation[0], k.rotation[1], k.rotation[2]);
-    }
-
-    // Lower bound search; channels are time-sorted by contract.
-    const auto it = std::upper_bound(
-        ch.keys.begin(), ch.keys.end(), time,
-        [](float t, const AnimKeyframe& k) { return t < k.time; });
-    const AnimKeyframe& hi = *it;
-    const AnimKeyframe& lo = *(it - 1);
-
-    const float dt = std::max(1e-6f, hi.time - lo.time);
-    const float a = Math::Clamp01((time - lo.time) / dt);
-
-    const glm::quat qLo(lo.rotation[3], lo.rotation[0], lo.rotation[1], lo.rotation[2]);
-    const glm::quat qHi(hi.rotation[3], hi.rotation[0], hi.rotation[1], hi.rotation[2]);
-    return ShortLerpQuat(qLo, qHi, a);
 }
 
 } // namespace
@@ -181,7 +127,9 @@ int BakeRetargetPoseFromClipFrame(HumanoidRig& rig,
             if (candidate->boneIndex == bone)
                 channel = candidate;
 
-        const glm::quat sampled = SampleRotationChannel(*channel, timeSeconds);
+        PoseSampleWorkspace::TRS local;
+        SampleBoneChannel(*channel, timeSeconds, local);
+        const glm::quat& sampled = local.r;
         if (IsWithinIdentity(sampled, epsilonDeg))
             m.RetargetPoseRotation = Mathematics::Quaternion::Identity();
         else

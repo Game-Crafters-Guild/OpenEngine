@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Runtime.InteropServices;
 using GameEngine.ECS;
 using GameEngine.ECS.Internal;
 using GameEngine.Scripting;
@@ -14,7 +15,12 @@ namespace GameEngine.ManagedBindingTests
     [NonParallelizable]
     public class WorldApiEntityTests
     {
-        private struct WorldApiProbe
+        private const string kScene = "BindingTestScene";
+
+        [DllImport(kScene, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int GE_TestScene_DeriveHierarchyState();
+
+        internal struct WorldApiProbe : IComponent
         {
             public int Value;
         }
@@ -107,6 +113,70 @@ namespace GameEngine.ManagedBindingTests
             Assert.That(inChunk, Is.True);
         }
 
+        /// <summary>
+        /// IsEnabled is the entity's own switch. IsEnabledInHierarchy is false below a parent that is off too. Both
+        /// answer for an entity that nothing switched off yet.
+        /// </summary>
+        [Test]
+        public void TheSwitchOfAnEntityAndOfItsParentsIsRead()
+        {
+            WorldHandle world = Ecs.PrimaryWorld;
+            Entity zone = world.CreateEmptyEntity("WorldApiEntityTests.Zone");
+            Entity crate = world.CreateEmptyEntity("WorldApiEntityTests.Crate", zone);
+            try
+            {
+                Assert.That(States(), Is.EqualTo("zone on on, crate on on"));
+
+                Switch(crate, false);
+                Assert.That(States(), Is.EqualTo("zone on on, crate off off"));
+
+                Switch(crate, true);
+                Switch(zone, false);
+                Assert.That(GE_TestScene_DeriveHierarchyState(), Is.EqualTo(0));
+                Assert.That(States(), Is.EqualTo("zone off off, crate on off"));
+            }
+            finally
+            {
+                world.DestroyEntity(crate);
+                world.DestroyEntity(zone);
+                ChunkQueryNative.FlushDeferredCommands(world.Handle);
+            }
+
+            void Switch(Entity entity, bool enabled)
+            {
+                ChunkQueryNative.SetEntityEnabled(world.Handle, entity, enabled);
+                ChunkQueryNative.FlushDeferredCommands(world.Handle);
+            }
+
+            string States() => $"zone {StateOf(zone)}, crate {StateOf(crate)}";
+
+            string StateOf(Entity entity) =>
+                (world.IsEnabled(entity) ? "on" : "off") + (world.IsEnabledInHierarchy(entity) ? " on" : " off");
+        }
+
+        /// <summary>Each call on the switch of an entity that is not alive is refused, and names the fix.</summary>
+        [Test]
+        public void TheSwitchOfAnEntityThatIsNotAliveIsRefusedWithTheFix()
+        {
+            WorldHandle world = Ecs.PrimaryWorld;
+            Entity gone = world.CreateEmptyEntity("WorldApiEntityTests.Gone");
+            world.DestroyEntity(gone);
+            ChunkQueryNative.FlushDeferredCommands(world.Handle);
+
+            foreach (Action<Entity> call in new Action<Entity>[]
+                     {
+                         entity => world.IsEnabled(entity),
+                         entity => world.IsEnabledInHierarchy(entity),
+                         entity => ChunkQueryNative.SetEntityEnabled(world.Handle, entity, true),
+                     })
+            {
+                Assert.That(() => call(Entity.None), Throws.InvalidOperationException.With.Message.EqualTo(
+                    "The entity is Entity.None. Pick an entity in the field, or set it in code."));
+                Assert.That(() => call(gone), Throws.InvalidOperationException.With.Message.EqualTo(
+                    $"Entity {gone} was destroyed. Ask IsEntityValid before the call."));
+            }
+        }
+
         /// <summary>An entity that SetEntityEnabled switches off leaves the queries.</summary>
         [Test]
         public void AnEntitySwitchedOffLeavesTheQueries()
@@ -129,13 +199,82 @@ namespace GameEngine.ManagedBindingTests
             }
         }
 
-        // True when a chunk of a query on WorldApiProbe holds the entity.
-        private static bool IsInAProbeChunk(WorldHandle world, Entity entity)
+        /// <summary>
+        /// A query with IncludeDisabled, which an [IncludeDisabled] system has, visits an entity that is off, one under a
+        /// parent that is off, and one whose component is off, and reads an optional component that is off. The same
+        /// query without the call visits none of them.
+        /// </summary>
+        [Test]
+        public void AQueryWithDisabledVisitsWhatIsOff()
         {
-            ulong query = ChunkQueryNative.CreateCachedQuery(world.Handle,
-                new[] { ComponentType<WorldApiProbe>.CachedId }, ReadOnlySpan<ulong>.Empty);
+            WorldHandle world = Ecs.PrimaryWorld;
+            Entity zone = world.CreateEmptyEntity("WorldApiEntityTests.Zone");
+            Entity inZone = CreateProbe("WorldApiEntityTests.InZone", zone);
+            Entity off = CreateProbe("WorldApiEntityTests.Off", Entity.None);
+            Entity componentOff = CreateProbe("WorldApiEntityTests.ComponentOff", Entity.None);
+            var hidden = new[] { inZone, off, componentOff };
             try
             {
+                new EntityCommands(world.Handle).SetEnabled<WorldApiProbe>(componentOff, false);
+                ChunkQueryNative.SetEntityEnabled(world.Handle, zone, false);
+                ChunkQueryNative.SetEntityEnabled(world.Handle, off, false);
+                ChunkQueryNative.FlushDeferredCommands(world.Handle);
+                Assert.That(GE_TestScene_DeriveHierarchyState(), Is.EqualTo(0));
+
+                Assert.That(hidden.Where(entity => IsInAProbeChunk(world, entity)), Is.Empty);
+                Assert.That(hidden.Where(entity => IsInAProbeChunk(world, entity, includeDisabled: true)), Is.EqualTo(hidden));
+                Assert.That(ReadsTheProbeAsOptional(world, componentOff, includeDisabled: false), Is.False);
+                Assert.That(ReadsTheProbeAsOptional(world, componentOff, includeDisabled: true), Is.True);
+            }
+            finally
+            {
+                foreach (Entity entity in hidden.Append(zone))
+                    world.DestroyEntity(entity);
+                ChunkQueryNative.FlushDeferredCommands(world.Handle);
+            }
+
+            Entity CreateProbe(string name, Entity parent)
+            {
+                Entity entity = world.CreateEmptyEntity(name, parent);
+                ComponentType<WorldApiProbe>.Set(in world, entity, new WorldApiProbe { Value = 3 });
+                return entity;
+            }
+        }
+
+        /// <summary>
+        /// The engine's table of the ECS functions has the size of the C# mirror. A table of the same size with another
+        /// version has another function in the same place, so it is refused with the fix. A larger one is newer and fits.
+        /// </summary>
+        [Test]
+        public void ATableOfTheSameSizeWithAnotherVersionIsRefused()
+        {
+            GE_ECS_Interface_v4 table = EcsInterfaceTable.Acquire();
+            Assert.That(table.sizeBytes, Is.EqualTo((uint)Marshal.SizeOf<GE_ECS_Interface_v4>()));
+            Assert.That(table.CachedQueryIncludeDisabled, Is.Not.EqualTo((nint)0));
+
+            const uint kOther = (4u << 16) | 1u;
+            Assert.That(() => EcsInterfaceTable.RequireThisTable(table.sizeBytes, kOther),
+                Throws.InvalidOperationException.With.Message.Contains("ECS interface 4.1").And.Message.Contains("same source tree"));
+            Assert.That(() => EcsInterfaceTable.RequireThisTable(table.sizeBytes + 8, kOther), Throws.Nothing);
+        }
+
+        // Whether an optional WorldApiProbe of `entity` is there for a query on its Name.
+        private static bool ReadsTheProbeAsOptional(WorldHandle world, Entity entity, bool includeDisabled) =>
+            IsInAChunk(world, entity, Ecs.GetComponentTypeIdByName("GameEngine::Components::Name"), includeDisabled,
+                ComponentType<WorldApiProbe>.CachedId);
+
+        // True when a chunk of a query on WorldApiProbe holds the entity.
+        private static bool IsInAProbeChunk(WorldHandle world, Entity entity, bool includeDisabled = false) =>
+            IsInAChunk(world, entity, ComponentType<WorldApiProbe>.CachedId, includeDisabled, optional: 0);
+
+        // True when a chunk of a query on `required` holds the entity, and its archetype has `optional` unless that is 0.
+        private static bool IsInAChunk(WorldHandle world, Entity entity, ulong required, bool includeDisabled, ulong optional)
+        {
+            ulong query = ChunkQueryNative.CreateCachedQuery(world.Handle, new[] { required }, ReadOnlySpan<ulong>.Empty);
+            try
+            {
+                if (includeDisabled)
+                    ChunkQueryNative.IncludeDisabled(query);
                 ChunkQueryNative.ResetQuery(query, out int archetypeCount);
                 for (int archetype = 0; archetype < archetypeCount; archetype++)
                 {
@@ -143,7 +282,7 @@ namespace GameEngine.ManagedBindingTests
                     for (int chunk = 0; chunk < chunkCount; chunk++)
                     {
                         if (ChunkQueryNative.GetChunkEntities(query, archetype, chunk).Contains(entity))
-                            return true;
+                            return optional == 0 || ChunkQueryNative.ArchetypeHasComponent(query, archetype, optional);
                     }
                 }
                 return false;

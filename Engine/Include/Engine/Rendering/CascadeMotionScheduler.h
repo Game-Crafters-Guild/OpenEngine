@@ -33,7 +33,13 @@
 //
 // Under CascadeMotionSource::CasterDeformation (vegetation sway at a still
 // camera) a forced render goes on top of the budget, because a held near
-// cascade shows as a hitch: the cycle is {0,1}, {0,1}, {0,1,2,3}.
+// cascade shows as a hitch. Deferred cascades that would all be forced in the
+// next frame go apart: the nearest one renders a frame before the bound. With 4
+// cascades, cap 2 and maxAge 2, the cycle is {0,1}, {0,1,2}, {0,1,3}.
+//
+// A turning light ranks the cascades by need (PlanFrame's LightTurn): the shadow shift since each was drawn, in its
+// texels. A still camera's cascade waits under kLightTurnNeedTexels for up to kLightTurnHoldMaxFrames, a moved one
+// for up to maxAge. Cascade 0 goes first, the other slots to the highest need, inside the cap.
 //
 // Correctness classes (caster content, contributor, under-draw, physical,
 // config, first render, cull-settle) NEVER defer and NEVER consume budget:
@@ -104,6 +110,20 @@ class CascadeMotionScheduler
     static constexpr uint32_t kMaxCascades = 4;
     // Staleness for a slot with no committed content — never deferrable.
     static constexpr uint64_t kStalenessUnknown = ~0ull;
+    // The part of its own texel by which a turning light may move a cascade's shadows before it is drawn again.
+    static constexpr float kLightTurnNeedTexels = 0.25f;
+    // The most frames a still camera's cascade waits under a light turn: the bound for a fit change that the hold
+    // test cannot see, such as a box that follows moving receivers. Such a cascade takes a slot before cascade 0.
+    static constexpr uint64_t kLightTurnHoldMaxFrames = 30;
+
+    // How far the light turned since each cascade's retained content was drawn: the largest shadow displacement in
+    // the cascade's texels (the turn times the fit's depth span over the texel), and the cascades whose cache-key
+    // camera equals the content's. All needs 0: no light turn, and the plan is the camera-motion plan.
+    struct LightTurn
+    {
+        std::array<float, kMaxCascades> NeedTexels{};
+        uint32_t CameraStillMask = 0;
+    };
 
     struct FramePlan
     {
@@ -120,11 +140,15 @@ class CascadeMotionScheduler
     // slot defers this frame. Deferral requires staleness <= maxAge;
     // `motionCap` == 0 disables deferral entirely. `source` selects whether a
     // forced render takes budget (Camera) or goes on top of it
-    // (CasterDeformation).
+    // (CasterDeformation), where one of the slots that the bound would force
+    // together in the next frame renders a frame early.
     FramePlan PlanFrame(uint32_t viewId, uint32_t numCascades,
                         const std::array<CascadeUpdateClass, kMaxCascades>& classes,
-                        const std::array<uint64_t, kMaxCascades>& staleness,
+                        const std::array<uint64_t, kMaxCascades>& staleness, const LightTurn& turn,
                         uint32_t motionCap, uint32_t maxAge, CascadeMotionSource source);
+
+    /// Takes back one deferral of the view's last plan that the caller cancelled: that slot renders in the frame.
+    void CancelDeferral(uint32_t viewId);
 
     /// Erases a released view's stats.
     void ReleaseView(uint32_t viewId);
@@ -134,12 +158,18 @@ class CascadeMotionScheduler
     {
         uint64_t Deferred = 0;        // slot-frames deferred
         uint64_t ForcedByAge = 0;     // renders forced by the staleness bound
-        uint64_t ForcedBeyondCap = 0; // staleness-forced renders past the budget
+        uint64_t ForcedBeyondCap = 0; // renders past the budget: forced by the bound, or drawn a frame before it
     };
     // Per-view aggregate. Returns a zero Stats for an unknown view.
     const Stats& GetStats(uint32_t viewId) const;
 
   private:
+    // The plan of a turning light: forced slots first (no content, or a moved camera past maxAge), then still slots
+    // past kLightTurnHoldMaxFrames, then cascade 0, then the highest need; other still slots under the need defer.
+    static uint32_t PlanLightTurn(const uint32_t* motionSlots, uint32_t motionCount,
+                                  const std::array<uint64_t, kMaxCascades>& staleness, const LightTurn& turn,
+                                  uint32_t motionCap, uint32_t maxAge, Stats& stats);
+
     std::unordered_map<uint32_t, Stats> m_Views;
 };
 

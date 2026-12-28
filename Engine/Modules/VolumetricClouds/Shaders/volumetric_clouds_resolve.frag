@@ -2,13 +2,9 @@
 
 #include "Includes/compat_profile.glsl"
 
-// Temporal resolve for the cloud march (TAA-grade, mirroring the structure of
-// volumetric_fog_temporal.comp / taa_resolve.comp): reprojects this pass's own
-// previous output through the previous view-proj at the march's per-pixel mean
-// cloud distance, clamps it against the 3x3 neighborhood of the CURRENT march
-// (variance rejection — the piece an inline single-sample blend cannot have),
-// and blends. Packed layout in and out: R=light energy, G=transmittance,
-// B=mean cloud distance.
+// Completes the quarter-rate cloud march to the whole view and blends it with this pass's previous output, found at
+// the nearer of the pixel's surface and its mean cloud distance (volumetric_clouds_resolve.glsl). Packed layout in
+// and out: R = light energy, G = transmittance, B = mean cloud distance, A = light energy of the sky.
 
 layout(location = 0) in vec2 vUV;
 layout(location = 0) out vec4 oResolved;
@@ -69,7 +65,25 @@ layout(set = 0, binding = 3, std140) uniform CloudResolveParamsBlock
     float sunColorB;
     float sunIntensity;
     float historyWeight;
+    float shapeOriginX;
+    float shapeOriginY;
+    float shapeOriginZ;
+    float detailOriginX;
+    float detailOriginY;
+    float detailOriginZ;
+    float multipleScattering;
+    float skyLighting;
+    float marchPhase;
 } CloudParams;
+layout(set = 0, binding = 4) uniform sampler2D uDepth;
+
+#include "../../Rendering/Shaders/Includes/reverse_z.glsl"
+#include "../../Rendering/Shaders/Includes/view_origin.glsl"
+#include "volumetric_clouds_volume.glsl"
+
+#define GE_CLOUD_DEPTH(pixel) texelFetch(uDepth, (pixel), 0).r
+#define GE_CLOUD_MARCH(texel) texelFetch(uMarch, (texel), 0)
+#include "volumetric_clouds_resolve.glsl"
 
 layout(push_constant) uniform CloudsResolvePC
 {
@@ -113,9 +127,36 @@ vec2 ViewportUvToNdc(vec2 uv)
     return vec2(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0);
 }
 
+// The distance from the eye to the pixel's surface, as the march measures it; kCloudSkyDistance for the sky.
+float SurfaceDistance(vec2 ndc, float depth)
+{
+    if (IsBackgroundDepth(depth))
+        return kCloudSkyDistance;
+    vec4 pV = ViewParams.ge_invProj * vec4(ndc, depth, 1.0);
+    return length(pV.xyz / max(pV.w, 1e-6));
+}
+
 void main()
 {
-    vec4 current = GE_TAP_LOD0(uMarch, vUV);
+    ivec2 pixel = ivec2(gl_FragCoord.xy);
+    GE_CloudsAround around = GE_GatherClouds(pixel, textureSize(uDepth, 0), textureSize(uMarch, 0),
+                                             int(CloudParams.marchPhase));
+    vec4 current = around.clouds;
+
+    // This pixel's world-space ray.
+    vec2 ndc = ViewportUvToNdc(vUV);
+    vec4 pV = ViewParams.ge_invProj * vec4(ndc, 0.5, 1.0);
+    pV.xyz /= max(pV.w, 1e-6);
+    vec3 rayDir = normalize(mat3(ViewParams.ge_invViewRel) * normalize(pV.xyz));
+
+    // A surface nearer than every march sample on its ray takes no history.
+    float surfaceDistance = SurfaceDistance(ndc, around.depth);
+    float firstSample = GE_CloudFirstSampleDistance(rayDir, pixel);
+    if (!GE_CloudsInFrontOfSurface(around, surfaceDistance, firstSample))
+    {
+        oResolved = GE_CloudsBeforeTheMarch(around, surfaceDistance, firstSample);
+        return;
+    }
 
     if (pc.cloudsHistoryValid < 0.5)
     {
@@ -123,14 +164,9 @@ void main()
         return;
     }
 
-    // Reconstruct this pixel's world-space ray and reproject the march's mean
-    // cloud point through the previous frame's view-proj. The point is relative
+    // Reproject the point at the history distance through the previous frame's view-proj. The point is relative
     // to the render origin, so the reprojection is precise at any distance.
-    vec2 ndc = ViewportUvToNdc(vUV);
-    vec4 pV = ViewParams.ge_invProj * vec4(ndc, 0.5, 1.0);
-    pV.xyz /= max(pV.w, 1e-6);
-    vec3 rayDir = normalize(mat3(ViewParams.ge_invViewRel) * normalize(pV.xyz));
-    vec3 repPoint = ViewParams.ge_cameraPosRel.xyz + rayDir * max(current.b, 1.0);
+    vec3 repPoint = ViewParams.ge_cameraPosRel.xyz + rayDir * GE_CloudHistoryDistance(around, surfaceDistance);
 
     vec4 prevClip = ViewParams.ge_prevViewProjRel * vec4(repPoint, 1.0);
     if (prevClip.w <= 1e-4)
@@ -153,30 +189,15 @@ void main()
     vec4 history = SampleCatmullRom(uHistory, prevUV,
                                     vec4(ViewParams.ge_screenSize.xy,
                                          ViewParams.ge_screenSize.zw));
-
-    // Neighborhood variance clamp over the CURRENT march's 3x3 (the
-    // volumetric_fog_temporal.comp recipe): stale history is bounded by what
-    // the scene can currently produce here, so trails die in a frame or two
-    // while a converged still image is untouched by the clamp.
-    vec2 texel = ViewParams.ge_screenSize.zw;
-    vec2 minLumT = current.rg;
-    vec2 maxLumT = current.rg;
-    for (int y = -1; y <= 1; ++y)
-    for (int x = -1; x <= 1; ++x)
+    if (!GE_CloudHistoryHoldsClouds(history.b, firstSample))
     {
-        vec2 n = GE_TAP_LOD0(uMarch, vUV + vec2(x, y) * texel).rg;
-        minLumT = min(minLumT, n);
-        maxLumT = max(maxLumT, n);
+        oResolved = current;
+        return;
     }
-    vec2 range = maxLumT - minLumT;
-    vec2 padLumT = max(range * 0.35, vec2(0.015, 0.01));
-    history.rg = clamp(history.rg, minLumT - padLumT, maxLumT + padLumT);
-    history.g = clamp(history.g, 0.0, 1.0);
 
-    float w = clamp(CloudParams.historyWeight, 0.0, 0.98);
-    vec2 blended = mix(current.rg, history.rg, w);
+    vec3 resolved = GE_ResolveClouds(around, history.rga, CloudParams.historyWeight);
 
     // Depth is not blended — the current march's mean distance is the truth
     // the NEXT frame should reproject with.
-    oResolved = vec4(blended.x, blended.y, current.b, 0.0);
+    oResolved = vec4(resolved.x, resolved.y, current.b, resolved.z);
 }

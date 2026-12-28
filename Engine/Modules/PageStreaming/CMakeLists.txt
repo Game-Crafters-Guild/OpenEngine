@@ -50,6 +50,8 @@ target_include_directories(PageStreaming
         ${CMAKE_CURRENT_SOURCE_DIR}/Include
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/Source
+        # Platform/Thread.h for Platform::SleepPrecise between lock retries.
+        ${CMAKE_SOURCE_DIR}/Engine/Include
 )
 
 target_link_libraries(PageStreaming

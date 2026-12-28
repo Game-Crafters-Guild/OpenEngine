@@ -11,16 +11,19 @@
 #include "Animation/AnimationEventCollectorStore.h"
 #include "Animation/EvaluationContext.h"
 #include "Animation/RootMotionExtractor.h"
+#include "Animation/Skeleton/SkeletonData.h"
 #include "Animation/AnimParam.h"
 #include "Animation/AnimationGraph/AnimationGraphPlayer.h"
 #include "Animation/AnimationGraph/AnimationGraphSerializer.h"
 #include "Animation/AnimationGraph/AnimationGraphStore.h"
 #include "Animation/Nodes/ClipPlayerNode.h"
 #include "AssetCore/GUID.h"
+#include "Mathematics/MatrixOps.h"
 #include "Types/StringId.h"
 
 #include <cmath>
 #include <memory>
+#include <numbers>
 #include <nlohmann/json.hpp>
 #include <unordered_map>
 #include <unordered_set>
@@ -326,6 +329,57 @@ TEST(StateMachineNode, NoTransitionConditionMet_StaysInState)
     EXPECT_NEAR(result.Positions[0].x, 3.0f, kEpsilon);
 }
 
+namespace
+{
+// A one-bone child that writes its translation in its first evaluation only, as a clip that keys a channel and
+// then a clip that does not would.
+class TranslatesOnceNode : public AnimGraphNode
+{
+public:
+    void Evaluate(EvaluationContext& /*ctx*/, AnimationPose& outPose) override
+    {
+        outPose.Resize(1);
+        if (m_Translated)
+            return;
+        outPose.Positions[0] = Vector3(3.0f, 3.0f, 3.0f);
+        m_Translated = true;
+    }
+
+private:
+    bool m_Translated = false;
+};
+} // namespace
+
+// A Blend and a transition give a channel that no child writes its rest value in every frame, bit for bit as a new
+// pose for each child gives.
+TEST(StateMachineNode, ATransitionOutOfABlendGivesTheRestValueOfAChannelNoChildWrites)
+{
+    auto blend = std::make_unique<Blend2Node>();
+    blend->SetInputA(std::make_unique<TranslatesOnceNode>());
+    blend->SetInputB(MakeOwnedPose(1, 10.0f, 1.0f));
+    blend->SetWeight(0.5f);
+    StateMachineNode sm;
+    sm.AddState("Blend", std::move(blend));
+    sm.AddState("Once", std::make_unique<TranslatesOnceNode>());
+    sm.AddTransition(0, 1, 1.0f, {});
+
+    AnimationPose result;
+    sm.Evaluate(MakeCtx(0.25f), result);
+    sm.Evaluate(MakeCtx(0.25f), result);
+
+    AnimationPose rest;
+    rest.Resize(1);
+    AnimationPose blended;
+    AnimationPose::Blend(rest, MakeTestPose(1, 10.0f, 1.0f), 0.5f, blended);
+    AnimationPose expected;
+    AnimationPose::Blend(blended, rest, 0.5f, expected);
+    ASSERT_TRUE(sm.IsTransitioning());
+    ASSERT_EQ(result.BoneCount, 1u);
+    EXPECT_TRUE(SameBits(result.Positions[0], expected.Positions[0]));
+    EXPECT_TRUE(SameBits(result.Rotations[0], expected.Rotations[0]));
+    EXPECT_TRUE(SameBits(result.Scales[0], expected.Scales[0]));
+}
+
 // ---------------------------------------------------------------------------
 // BlendSpace1DNode tests
 // ---------------------------------------------------------------------------
@@ -508,15 +562,55 @@ TEST(AnimationEventTrack, AddEvent_KeepsTimeOrderAndTheOrderAddedAtOneTime)
 TEST(AnimationEventCollector, AddAndRetrieve)
 {
     AnimationEventCollector collector;
-    AnimationEvent stepEvent{0.2f, "Step", {}};
-    AnimationEvent jumpEvent{0.7f, "Jump", {}};
+    AnimationEvent stepEvent{0.2f, "Step", 3};
+    AnimationEvent jumpEvent{0.7f, "Jump", std::string("High")};
     collector.Add(stepEvent);
     collector.Add(jumpEvent);
 
     const auto& events = collector.GetEvents();
     ASSERT_EQ(events.size(), 2u);
-    EXPECT_EQ(events[0].Event.Name, "Step");
-    EXPECT_EQ(events[1].Event.Name, "Jump");
+    EXPECT_EQ(events[0].GetName(), "Step");
+    EXPECT_EQ(events[0].NameId, HashStringId("Step"));
+    EXPECT_EQ(events[0].Time, 0.2f);
+    EXPECT_EQ(events[0].Data, FiredEvent::Payload(std::in_place_type<int32_t>, 3));
+    EXPECT_EQ(events[1].GetName(), "Jump");
+    EXPECT_EQ(events[1].Data, FiredEvent::Payload(HashStringId("High"))) << "a text payload is held by its id";
+}
+
+// A name past the record's capacity is cut to it; its id and length are of the whole name.
+TEST(AnimationEventCollector, ALongNameIsCutAndKeepsTheIdOfTheWholeName)
+{
+    const std::string name(FiredEvent::kNameCapacity + 6, 'n');
+    AnimationEventCollector collector;
+    collector.Add({0.1f, name, {}});
+
+    const FiredEvent& fired = collector.GetEvents()[0];
+    EXPECT_EQ(fired.GetName(), std::string_view(name).substr(0, FiredEvent::kNameCapacity));
+    EXPECT_EQ(fired.NameLength, name.size());
+    EXPECT_EQ(fired.NameId, HashStringId(name));
+}
+
+TEST(AnimationEventCollector, ReplacingAClipClaimPreservesGraphEventsAndRespectsClipChanges)
+{
+    AnimationEventCollector collector;
+    EXPECT_FALSE(collector.TryClaimClipPlayback(1, 5, 0.0f));
+    ASSERT_TRUE(collector.TryClaimClipPlayback(2, 5, 1.0f));
+    collector.Clear();
+    collector.Add({0.1f, "Graph", 3});
+    ASSERT_TRUE(collector.TryClaimClipPlayback(1, 5, 1.0f));
+    collector.Add({0.2f, "Repeated", 4});
+    ASSERT_TRUE(collector.TryClaimClipPlayback(2, 5, 1.0f));
+    EXPECT_FALSE(collector.TryClaimClipPlayback(2, 5, 1.0f));
+    collector.Add({0.3f, "Next", 5});
+    const auto events = collector.GetUnpolledEvents();
+    ASSERT_EQ(events.size(), 2u);
+    EXPECT_EQ(events[0].GetName(), "Graph");
+    EXPECT_EQ(events[1].GetName(), "Next");
+
+    collector.Clear();
+    ASSERT_TRUE(collector.TryClaimClipPlayback(1, 6, 1.0f));
+    EXPECT_FALSE(collector.TryClaimClipPlayback(2, 5, 1.0f));
+    EXPECT_FALSE(collector.TryClaimClipPlayback(2, 6, 1.0f));
 }
 
 TEST(AnimationEventCollector, Clear_EmptiesEvents)
@@ -541,24 +635,24 @@ TEST(RootMotionExtractor, Extract_FirstFrame_NoDelta)
     AnimationPose pose = MakeTestPose(3, 5.0f, 1.0f);
 
     RootMotionExtractor extractor;
-    auto delta = extractor.Extract(pose);
+    auto delta = extractor.Extract(pose, nullptr, nullptr);
 
     EXPECT_NEAR(delta.Translation.x, 0.0f, kEpsilon);
     EXPECT_NEAR(delta.Translation.y, 0.0f, kEpsilon);
     EXPECT_NEAR(delta.Translation.z, 0.0f, kEpsilon);
 }
 
-TEST(RootMotionExtractor, Extract_SecondFrame_ComputesDelta)
+TEST(RootMotionExtractor, Extract_SecondFrame_GivesTheTravelOfThePose)
 {
     RootMotionExtractor extractor;
 
     AnimationPose frame1 = MakeTestPose(3, 0.0f, 1.0f);
-    extractor.Extract(frame1);
+    extractor.Extract(frame1, nullptr, nullptr);
 
     AnimationPose frame2 = MakeTestPose(3, 0.0f, 1.0f);
-    frame2.Positions[0] = Vector3(3.0f, 1.0f, 2.0f);
+    frame2.RootTravel = Vector3(3.0f, 1.0f, 2.0f);
 
-    auto delta = extractor.Extract(frame2);
+    auto delta = extractor.Extract(frame2, nullptr, nullptr);
 
     EXPECT_NEAR(delta.Translation.x, 3.0f, kEpsilon);
     EXPECT_NEAR(delta.Translation.y, 1.0f, kEpsilon);
@@ -570,7 +664,7 @@ TEST(RootMotionExtractor, Extract_ZerosBoneZero)
     RootMotionExtractor extractor;
 
     AnimationPose pose = MakeTestPose(3, 5.0f, 1.0f);
-    extractor.Extract(pose);
+    extractor.Extract(pose, nullptr, nullptr);
 
     EXPECT_NEAR(pose.Positions[0].x, 0.0f, kEpsilon);
     EXPECT_NEAR(pose.Positions[0].y, 0.0f, kEpsilon);
@@ -578,6 +672,124 @@ TEST(RootMotionExtractor, Extract_ZerosBoneZero)
 
     // Other bones should be unaffected
     EXPECT_NEAR(pose.Positions[1].x, 5.0f, kEpsilon);
+}
+
+// A skeleton of one bone at the origin that rests with the turn `rest`.
+static SkeletonData RootAtRest(const Quaternion& rest)
+{
+    SkeletonData skeleton;
+    skeleton.BoneCount = 1;
+    skeleton.Parent = {-1};
+    skeleton.RestTranslation = {0.0f, 0.0f, 0.0f};
+    skeleton.RestRotation = {rest.GetGLM().x, rest.GetGLM().y, rest.GetGLM().z, rest.GetGLM().w};
+    skeleton.RestScale = {1.0f, 1.0f, 1.0f};
+    return skeleton;
+}
+
+// A root that rests a quarter turn over X, as a root bone that points up in a Blender file does, turns 90 degrees on
+// the spot about the model's up. The entity takes the turn about up, and the root keeps its rest place and turn, so
+// the hips above it stay up, and the scale of the pose.
+TEST(RootMotionExtractor, ATurnedRootTurnsTheEntityAboutUpAndStands)
+{
+    const Quaternion rest = Quaternion::FromAxisAngle(Vector3(1.0f, 0.0f, 0.0f), -0.5f * std::numbers::pi_v<float>);
+    SkeletonData skeleton = RootAtRest(rest);
+    skeleton.RestTranslation = {0.0f, 0.05f, 0.0f};
+    skeleton.RestScale = {0.01f, 0.01f, 0.01f};
+    const Vector3 up(0.0f, 1.0f, 0.0f);
+    RootMotionExtractor extractor;
+    Quaternion entityTurn = Quaternion::Identity();
+    for (int step = 0; step <= 3; ++step)
+    {
+        AnimationPose pose = MakeTestPose(1, 0.0f, 0.5f);
+        const float angle = static_cast<float>(step) * std::numbers::pi_v<float> / 6.0f;
+        pose.Rotations[0] = Quaternion::FromAxisAngle(up, angle) * rest;
+        pose.RootTurn = std::numbers::pi_v<float> / 6.0f;
+        entityTurn = entityTurn * extractor.Extract(pose, &skeleton, nullptr).Rotation;
+
+        const Vector3 hips = pose.Rotations[0].Rotate(Vector3(0.0f, 0.0f, 0.92f));
+        EXPECT_NEAR(hips.y, 0.92f, 1e-5f) << "step " << step;
+        EXPECT_EQ(pose.Positions[0].y, 0.05f) << "step " << step;
+        EXPECT_EQ(pose.Scales[0].x, 0.5f) << "step " << step;
+    }
+
+    const Vector3 forward = entityTurn.Rotate(Vector3(0.0f, 0.0f, 1.0f));
+    const Vector3 entityUp = entityTurn.Rotate(up);
+    EXPECT_NEAR(forward.x, 1.0f, 1e-5f);
+    EXPECT_NEAR(forward.z, 0.0f, 1e-5f);
+    EXPECT_NEAR(entityUp.y, 1.0f, 1e-5f);
+}
+
+// An upright root hands on the travel and the turn that the pose gives, stands at the origin, and keeps its lean: only
+// its turn about up leaves the pose.
+TEST(RootMotionExtractor, AnUprightRootKeepsItsLeanAndGivesTheTurnOfThePose)
+{
+    const SkeletonData skeleton = RootAtRest(Quaternion::Identity());
+    const Vector3 up(0.0f, 1.0f, 0.0f);
+    const Quaternion first = Quaternion::FromAxisAngle(Vector3(1.0f, 2.0f, 3.0f).Normalize(), 0.4f);
+    const Quaternion second = Quaternion::FromAxisAngle(Vector3(-2.0f, 1.0f, 0.5f).Normalize(), 1.1f) * first;
+    RootMotionExtractor extractor;
+    AnimationPose firstPose = MakeTestPose(1, 0.3f, 1.0f);
+    firstPose.Rotations[0] = first;
+    extractor.Extract(firstPose, &skeleton, nullptr);
+
+    AnimationPose secondPose = MakeTestPose(1, 0.7f, 1.0f);
+    secondPose.Rotations[0] = second;
+    secondPose.RootTravel = Vector3(0.3f, -0.2f, 1.7f);
+    secondPose.RootTurn = 0.4f;
+    const RootMotionDelta delta = extractor.Extract(secondPose, &skeleton, nullptr);
+
+    EXPECT_EQ(delta.Rotation.GetGLM(), TurnAboutUp(0.4f).GetGLM());
+    EXPECT_EQ(glm::vec3(delta.Translation), glm::vec3(0.3f, -0.2f, 1.7f));
+    EXPECT_EQ(glm::vec3(secondPose.Positions[0]), glm::vec3(0.0f));
+    EXPECT_NEAR(TurnAboutUpOverRest(secondPose.Rotations[0], Quaternion::Identity()), 0.0f, 1e-6f);
+    EXPECT_NEAR(secondPose.Rotations[0].Rotate(up).y, second.Rotate(up).y, 1e-6f) << "the lean of the root is lost";
+    EXPECT_EQ(glm::vec3(secondPose.Scales[0]), glm::vec3(1.0f));
+}
+
+// Bone 0 under a parent that rests a quarter turn over X and scaled, as a glTF root under its armature: the extractor
+// takes out the turn about the model's up, not about the parent's up, and keeps the lean in the model.
+TEST(RootMotionExtractor, ARootUnderATurnedParentLosesOnlyItsTurnAboutTheModelsUp)
+{
+    const Vector3 right(1.0f, 0.0f, 0.0f);
+    const Vector3 up(0.0f, 1.0f, 0.0f);
+    const Vector3 forward(0.0f, 0.0f, 1.0f);
+    const Quaternion parentRest = Quaternion::FromAxisAngle(right, -0.5f * std::numbers::pi_v<float>);
+    const Quaternion rootRest = parentRest.Conjugated();
+    SkeletonData skeleton;
+    skeleton.BoneCount = 2;
+    skeleton.Parent = {1, -1};
+    skeleton.RestTranslation = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    skeleton.RestRotation = {rootRest.GetGLM().x,   rootRest.GetGLM().y,   rootRest.GetGLM().z,   rootRest.GetGLM().w,
+                             parentRest.GetGLM().x, parentRest.GetGLM().y, parentRest.GetGLM().z, parentRest.GetGLM().w};
+    skeleton.RestScale = {1.0f, 1.0f, 1.0f, 0.01f, 0.01f, 0.01f};
+    const std::optional<ParentRest> above = RestAboveBone(skeleton, 0);
+    ASSERT_TRUE(above.has_value());
+
+    // In the model the root rests upright, leans 0.2 rad over X and faces 0.5 rad about up.
+    const Quaternion lean = Quaternion::FromAxisAngle(right, 0.2f);
+    AnimationPose pose = MakeTestPose(2, 0.0f, 1.0f);
+    pose.Rotations[0] = parentRest.Conjugated() * (Quaternion::FromAxisAngle(up, 0.5f) * lean);
+    RootMotionExtractor extractor;
+    extractor.Extract(pose, &skeleton, &*above);
+
+    const Quaternion inModel = above->Turn * pose.Rotations[0];
+    const Vector3 faces = inModel.Rotate(forward);
+    const Vector3 leans = lean.Rotate(forward);
+    EXPECT_NEAR(faces.x, leans.x, 1e-5f) << "a turn about up is left in the root";
+    EXPECT_NEAR(faces.y, leans.y, 1e-5f) << "the lean of the root is lost";
+    EXPECT_NEAR(faces.z, leans.z, 1e-5f);
+}
+
+// A key and its negation are one turn, so a key of the other sign than its rest faces as its twin and a key at its
+// rest within float noise gives no turn whatever its sign.
+TEST(RootMotionTurn, AKeyOfTheOtherSignFacesAsItsTwin)
+{
+    const Vector3 up(0.0f, 1.0f, 0.0f);
+    const Quaternion rest = Quaternion::FromAxisAngle(Vector3(1.0f, 0.0f, 0.0f), -0.5f * std::numbers::pi_v<float>);
+    const Quaternion turned = Quaternion::FromAxisAngle(up, 0.3f) * rest;
+    EXPECT_NEAR(TurnAboutUpOverRest(Quaternion(-turned.GetGLM()), rest), 0.3f, 1e-5f);
+    const Quaternion nearRest = Quaternion::FromAxisAngle(up, 1.0e-6f) * rest;
+    EXPECT_EQ(TurnAboutUpOverRest(Quaternion(-nearRest.GetGLM()), rest), 0.0f);
 }
 
 TEST(AnimationGraphPlayer, TryGetFloat_DoesNotInventZero)

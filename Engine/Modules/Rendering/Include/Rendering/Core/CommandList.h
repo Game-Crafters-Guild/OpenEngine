@@ -10,7 +10,8 @@ namespace GameEngine
 namespace Rendering
 {
 
-// Enhanced render pass description with comprehensive clear control
+// Enhanced render pass description with comprehensive clear control.
+// A pass covers every layer of its attachments' views, and every attachment must cover the same number of layers.
 struct RenderPassDesc
 {
     TextureHandle colorTargets[8] = {INVALID_TEXTURE_HANDLE};
@@ -19,10 +20,6 @@ struct RenderPassDesc
 
     // Optional per-color resolve targets (for MSAA resolves)
     TextureHandle resolveColorTargets[8] = {INVALID_TEXTURE_HANDLE};
-    // Optional depth resolve target (for MSAA depth resolves)
-    TextureHandle resolveDepthTarget = INVALID_TEXTURE_HANDLE;
-    // Optional stencil resolve target (for MSAA stencil resolves)
-    TextureHandle resolveStencilTarget = INVALID_TEXTURE_HANDLE;
 
     // Depth read-only hint (selects READ_ONLY layout in dynamic rendering)
     bool depthReadOnly = false;
@@ -92,68 +89,16 @@ struct RenderPassDesc
     // Optional explicit views for resolve attachments
     bool useColorResolveView[8] = {false, false, false, false, false, false, false, false};
 
-    // Optional explicit views and modes for stencil resolve
-    bool useStencilResolveView = false;
-    TextureViewDesc stencilResolveViewDesc = {};
-
     // Optional resolve mode overrides
     bool useColorResolveMode[8] = {false, false, false, false, false, false, false, false};
     ResolveMode colorResolveMode[8] = {};
-    bool useDepthResolveMode = false;
-    ResolveMode depthResolveMode = ResolveMode::SampleZero;
-    bool useStencilResolveMode = false;
-    ResolveMode stencilResolveMode = ResolveMode::SampleZero;
 
     TextureViewDesc colorResolveViewDesc[8] = {};
-    bool useDepthResolveView = false;
-    TextureViewDesc depthResolveViewDesc = {};
-
-    // When true, the render pass declares that its contents come from secondary
-    // command buffers: the primary CB cannot record draws directly, it may only
-    // execute the secondaries. Use this when secondary command buffers will be
-    // recorded in parallel and executed here.
-    bool useSecondaryCommandBuffers = false;
 
     // False: the pass records no DrawIndexedIndirectCount. The render graph sets it from the pass's indirect reads;
     // Metal then skips the indirect-count translation and asserts in debug builds on such a draw.
     bool mayDrawIndirectCount = true;
 };
-
-// Lightweight capability helpers for resolve modes.
-// Bit positions are defined by the engine; backends map these bits to their native resolve flags.
-inline uint32_t ResolveModeToBit(RenderPassDesc::ResolveMode m)
-{
-    switch (m)
-    {
-    case RenderPassDesc::ResolveMode::SampleZero:
-        return 0x1u;
-    case RenderPassDesc::ResolveMode::Average:
-        return 0x2u;
-    case RenderPassDesc::ResolveMode::Min:
-        return 0x4u;
-    case RenderPassDesc::ResolveMode::Max:
-        return 0x8u;
-    }
-    return 0u;
-}
-inline bool SupportsDepthResolveMode(const IDevice& device, RenderPassDesc::ResolveMode mode)
-{
-    const auto& caps = device.GetCapabilities();
-    return (caps.supportedDepthResolveModes & ResolveModeToBit(mode)) != 0;
-}
-inline bool SupportsStencilResolveMode(const IDevice& device, RenderPassDesc::ResolveMode mode)
-{
-    const auto& caps = device.GetCapabilities();
-    return (caps.supportedStencilResolveModes & ResolveModeToBit(mode)) != 0;
-}
-inline bool SupportsDepthResolveMode(const RenderingDeviceCapabilities& caps, RenderPassDesc::ResolveMode mode)
-{
-    return (caps.supportedDepthResolveModes & ResolveModeToBit(mode)) != 0;
-}
-inline bool SupportsStencilResolveMode(const RenderingDeviceCapabilities& caps, RenderPassDesc::ResolveMode mode)
-{
-    return (caps.supportedStencilResolveModes & ResolveModeToBit(mode)) != 0;
-}
 
 // Forward declare ResourceState from RenderGraph.h
 enum class ResourceState : uint32_t;
@@ -502,34 +447,6 @@ class CommandList
     virtual void BeginRenderPass(const RenderPassDesc& desc) = 0;
     virtual void EndRenderPass() = 0;
 
-    // Secondary command buffer support (Phase 4: parallel recording).
-    // The render pass state a secondary CB inherits from the primary.
-    struct SecondaryBeginInfo
-    {
-        uint32_t colorAttachmentCount = 0;
-        uint32_t colorFormats[8] = {};       // TextureFormat cast to uint32_t
-        uint32_t depthFormat = 0;            // 0 = no depth
-        uint32_t sampleCount = 1;
-        // Mirrors RenderPassDesc::depthReadOnly for the render pass this
-        // secondary is executed in. It MUST be conveyed, not defaulted: a pass
-        // filled by secondaries can record no state on the primary, so the
-        // secondary is the only place depth-write-enable is ever set. Left
-        // false in a read-only pass, an opaque pipeline's compiled
-        // depthWriteEnable=true is applied and the pass writes an attachment
-        // declared read-only — which also makes StoreOp::None undefined.
-        bool depthReadOnly = false;
-    };
-
-    // Begin recording as a secondary command buffer inheriting the given
-    // render pass state. Only valid on command lists created via
-    // IDevice::CreateSecondaryCommandList(). Must be paired with End().
-    virtual void BeginSecondary(const SecondaryBeginInfo& info) { (void)info; }
-
-    // Execute previously recorded secondary command lists from within
-    // a render pass that was begun with useSecondaryCommandBuffers=true.
-    // Only valid on primary command lists, inside BeginRenderPass/EndRenderPass.
-    virtual void ExecuteSecondary(CommandList* const* secondaries, uint32_t count) { (void)secondaries; (void)count; }
-
     // Viewport and scissor
     virtual void SetViewport(float x, float y, float width, float height) = 0;
     virtual void SetScissor(uint32_t x, uint32_t y, uint32_t width, uint32_t height) = 0;
@@ -543,13 +460,20 @@ class CommandList
     // Batch multiple barriers in one call (default implementations should emit a single backend barrier call)
     virtual void BarrierBatch(const std::vector<ResourceBarrier>& barriers) = 0;
 
-    // Notes, without recording any GPU work, that `barriers` run on another command list
-    // whose submission this list's submission waits on: each texture subresource they cover
-    // is in its stateAfter when this list's following commands run. The layout record then
-    // holds that state for the copies that read it (CopyTextureSubresourceToBuffer). The
-    // render graph calls this on the consuming pass's list for a transition it places on
-    // another queue's submission. Backends without image layouts keep no record.
+    // Notes, without recording any GPU work, that `barriers` run on another command list that
+    // runs before this one: each texture subresource they cover is in its stateAfter when this
+    // list's following commands run. The layout record then holds that state for the copies
+    // that read it (CopyTextureSubresourceToBuffer) and for the attachments that
+    // BeginRenderPass checks. The render graph calls this on the consuming pass's list for a
+    // transition it places on another queue's submission, and on a pass's own list when the
+    // pass records on a worker. Backends without image layouts keep no record.
     virtual void RecordStateAfterBarriers(const std::vector<ResourceBarrier>& barriers) { (void)barriers; }
+
+    // Replaces this list's layout record with the record of `previous`, a list of this queue
+    // that runs just before this one. Call it after Begin. The render graph calls it when it
+    // continues a submission's inline work in a new list after a pass recorded on a worker.
+    // Backends without image layouts keep no record.
+    virtual void InheritLayoutRecord(const CommandList& previous) { (void)previous; }
 
     // Debug and profiling. The render graph calls BeginEvent and EndEvent once around each pass.
     // A backend can end its open encoders in these calls: do not call them between a bind and

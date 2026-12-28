@@ -19,8 +19,8 @@ enum class ParticleNoiseAlgorithm : uint8
     /// A closed-form trigonometric curl sampled at a seeded offset and scrolled by the emitter's clock:
     /// cheap, and its pattern repeats every 2 pi wavelengths along each axis.
     Analytic,
-    /// Curl of seeded 3D gradient noise (Noise::GradientCurl3D): no repeating pattern, at several
-    /// times the analytic field's cost per particle.
+    /// Curl of seeded 3D gradient noise (Noise::GradientCurl3D): no repeating pattern, at a higher
+    /// cost per particle than the analytic field.
     Gradient
 };
 

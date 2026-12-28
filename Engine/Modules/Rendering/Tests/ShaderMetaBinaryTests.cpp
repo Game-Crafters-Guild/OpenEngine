@@ -270,13 +270,14 @@ TEST(ShaderMetaBinaryTest, RoundTripPreservesEveryField)
 
 TEST(ShaderMetaBinaryTest, DerivedBindingFieldsAreRecomputedNotStored)
 {
-    // NameId and BuiltLayoutHash are functions of the bindings. Storing them
+    // NameId, BuiltLayoutHash and Class are functions of the bindings. Storing them
     // would let a package assert a hash that disagrees with its own data;
     // recomputing on read is what makes that impossible.
     ShaderMeta original = MakePopulatedMeta();
     for (auto& b : original.Sets[0].Bindings)
         b.NameId = 0;
     original.Sets[0].BuiltLayoutHash = 0;
+    original.Sets[0].Class = DescriptorSetClass::Unknown;
 
     const std::vector<uint8_t> encoded = Encode(original);
     ShaderMeta decoded;
@@ -285,6 +286,7 @@ TEST(ShaderMetaBinaryTest, DerivedBindingFieldsAreRecomputedNotStored)
     const DescriptorSetMeta& set = decoded.Sets[0];
     EXPECT_NE(set.BuiltLayoutHash, 0u) << "the set layout hash was not rebuilt";
     EXPECT_EQ(set.BuiltLayoutHash, ComputeDescriptorSetLayoutHash(set));
+    EXPECT_EQ(set.Class, DescriptorSetClass::Reflected) << "the set class was not rebuilt";
     for (const auto& b : set.Bindings)
     {
         EXPECT_NE(b.NameId, 0u) << "binding name id was not rebuilt";

@@ -28,7 +28,7 @@ struct EditorContext;
 
 namespace Platform { class Window; }
 namespace ECS { class World; struct EntityHandle; }
-namespace Editor { class UndoRedoService; class EditorChangeNotifications; class ColorPickerScope; class EditorModuleRegistries; }
+namespace Editor { class UndoRedoService; class EditorChangeNotifications; class EditWindowScope; class EditorModuleRegistries; }
 
 // Callbacks for an inspector-initiated color picker.
 // argb is the clamped 0-255 color; intensity is the HDR multiplier from the picker (>= 1).
@@ -39,7 +39,10 @@ struct ColorPickerCallbacks
     std::function<void(uint32_t argb, float intensity)> onValueChanging;
     // Optional: the picker closes, calling none of the above, when this scope
     // closes. Read when the picker opens.
-    Editor::ColorPickerScope* scope = nullptr;
+    Editor::EditWindowScope* scope = nullptr;
+    // True for a row that edits an asset file and not the inspected entity: the picker then stays open when the
+    // entity goes.
+    bool editsAsset = false;
 };
 
 // Opens a standalone native color picker window. initialArgb is 0xAARRGGBB; initialIntensity is the HDR multiplier.
@@ -65,6 +68,9 @@ struct InspectorContext {
 
     // Optional: open a native color picker window (same as the one in Settings).
     OpenColorPickerWindowFn OpenColorPickerWindow;
+    // Optional: the scope for a window that a row opens for Entity and that outlives the rows; null when
+    // Entity is gone. Ask it when the window opens.
+    std::function<Editor::EditWindowScope*()> EditWindows;
 
     // Optional: inspectors that need throttled live refresh push a callback here.
     // Owned by InspectorPanel; cleared on each ShowEntity rebuild.
@@ -104,6 +110,14 @@ struct InspectorContext {
     // destroys the callbacks it runs from.
     std::function<void()> RequestInspectorRefresh;
 
+    // Optional: the same for the rows of this component's section only. The other sections keep
+    // their widgets, so a change that only this section shows costs only its rows.
+    std::function<void()> RequestSectionRefresh;
+
+    // Optional: an inspector that adds or deletes rows in place calls it after the change. The panel's active
+    // search and the version-control markers, with the column that holds them, then reach the new rows.
+    std::function<void()> OnRowsChanged;
+
     // Optional: an asset inspector that can re-present a reloaded payload
     // without being rebuilt pushes a callback here. When the shown asset
     // reloads the panel runs them first and rebuilds only if one returns false
@@ -121,15 +135,6 @@ struct InspectorContext {
     Platform::Window* Window = nullptr;
     const EditorContext* EditorCtx = nullptr;
 
-    // Mesh Renderer material inspector: persisted display order for multi-slot models
-    // (permutation of 0..matCount-1). Null when not used.
-    std::function<std::vector<uint32_t>*(uint32_t matCount)> GetMaterialSlotDisplayOrder;
-
-    // Register each per-slot InspectorSection for header drag-reorder (matCount > 1 only).
-    // Wired by InspectorPanel to reuse the same section-drag pipeline as component headers.
-    std::function<void(InspectorSection* slotSection, UIElement* slotsContainer, uint32_t modelSlotIndex)>
-        RegisterMaterialSlotSectionForDrag;
-
     // The InspectorSection that owns this inspector's content root.
     // Inspectors may use this to update the section header (e.g. icon tint).
     InspectorSection* Section = nullptr;
@@ -138,6 +143,10 @@ struct InspectorContext {
     // omit nonessential explanatory/info cards and keep only editable controls.
     bool ShowInfoCards = true;
 };
+
+/// True while the editor plays or pauses the game of `context`'s editor: the game, not the inspector, then poses
+/// and moves what the inspector shows. False with no editor context (a test, a panel outside the editor).
+bool IsInPlayMode(const InspectorContext& context);
 
 using InspectorFn = std::function<void(const InspectorContext&)>;
 

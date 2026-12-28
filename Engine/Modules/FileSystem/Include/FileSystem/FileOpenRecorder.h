@@ -16,7 +16,7 @@ struct RecordedFileOpen
     std::string Path;
     /// The number of successful opens of the path.
     uint64 Opens = 0;
-    /// The bytes that SharedFileReader::Read returned for the path.
+    /// The bytes that SharedFileReader::Read and SharedFileReader::ReadAt returned for the path.
     uint64 BytesRead = 0;
 };
 

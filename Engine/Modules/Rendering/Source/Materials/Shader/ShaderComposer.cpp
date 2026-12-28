@@ -12,8 +12,10 @@
 #include "AdapterMaterialReads.h"
 #include "ShaderSourceCache.h"
 
+#include "FileSystem/Content/ContentSources.h"
 #include "Logger/Logger.h"
 #include "Types/FlatMap.h"
+#include "Types/FlatSet.h"
 #include "Types/NearestName.h"
 #include "Types/PathUtils.h"
 
@@ -66,6 +68,8 @@ constexpr std::array<WellKnownSlot, 14> kWellKnownSlots = {{
 // The addressable slot count (MaterialData TextureIndices[8]); user names pack
 // into [0, kTextureSlotWindow). Kept in sync with Material.h kTextureSlotArraySize.
 constexpr uint8_t kTextureSlotWindow = 8;
+static_assert(kTextureSlotWindow <= sizeof(TextureSlotResolution::LinearDataSlots) * 8,
+              "TextureSlotResolution::LinearDataSlots must hold one bit per slot of the window");
 
 // Returns the canonical ordinal for a well-known name, or kTextureSlotWindow if
 // the name is user-defined (not on the ladder).
@@ -281,9 +285,12 @@ std::vector<std::string> DiagnoseUnreadDeclaredProperties(const ShaderPropertyTa
 }
 
 // The body of GE_SeedDeclaredSurfaceOutput (Includes/surface_io.glsl): one copy from Props per
-// seed key with a lane. Empty when no seed key has a lane; the program then has no seed.
+// seed key with a lane. Empty when the surface declares nothing or when no seed key has a slot;
+// the program then has no seed.
 std::string GenerateSurfaceOutputSeed(const ShaderPropertyTable& table)
 {
+    if (!table.HasSurfaceDeclarations)
+        return {};
     std::string copies;
     for (const AdapterMaterialRead& read : kAdapterMaterialReads)
     {
@@ -310,16 +317,21 @@ std::string GenerateSurfaceOutputSeed(const ShaderPropertyTable& table)
 // "no cooked program" for a row that is sitting in the cache.
 static std::string MakeIncludeLiteral(const std::filesystem::path& resolved,
                                       const std::vector<std::filesystem::path>& includeRoots,
-                                      std::string_view authoredRelative = {})
+                                      const MaterialBuildContext& context,
+                                      std::string_view authoredRelative,
+                                      std::vector<std::filesystem::path>& wholePathFolders)
 {
     if (!authoredRelative.empty())
     {
-        const std::filesystem::path authored{std::string(authoredRelative)};
+        const std::filesystem::path authored = PathFromUtf8IfValid(authoredRelative).value_or(std::filesystem::path{});
         if (!authored.empty() && !authored.is_absolute())
         {
-            // Only emit the intern-stable spelling when an include root actually
-            // serves that file as `resolved`. Otherwise shaderc cannot find it
-            // and compiles an empty EvaluateSurface.
+            // Emit the intern-stable spelling only when the includer's probe for
+            // it lands on `resolved`: the includer takes the FIRST root that holds
+            // the spelling. A material-local file under an engine spelling is the
+            // composer's answer (the material's folder first) and the includer's
+            // last root, so it takes the relocatable spelling below; else its
+            // slots would come from it and its code from the engine's file.
             std::error_code ec;
             const std::filesystem::path target =
                 std::filesystem::absolute(resolved, ec).lexically_normal();
@@ -327,8 +339,11 @@ static std::string MakeIncludeLiteral(const std::filesystem::path& resolved,
             {
                 const std::filesystem::path cand =
                     (std::filesystem::absolute(root, ec) / authored).lexically_normal();
-                if (std::filesystem::exists(cand, ec) && cand == target)
-                    return "\"" + authored.generic_string() + "\"";
+                if (!FileSystem::ContentOrDiskHasFile(cand))
+                    continue;
+                if (cand == target)
+                    return "\"" + PathToUtf8(authored) + "\"";
+                break;
             }
         }
     }
@@ -336,14 +351,41 @@ static std::string MakeIncludeLiteral(const std::filesystem::path& resolved,
     std::filesystem::path shadowedBy;
     const std::string spelling =
         MakeRelocatableIncludeSpelling(resolved, includeRoots, &shadowedBy);
+    // No include root names the file. A file in a mounted asset source (a package material's own surface under an
+    // engine spelling) is named by its path under the root of that source, and that root is the last root of this
+    // compile. Every host that mounts the source names the file the same, so the program key is the same.
+    const MaterialBuildContext::AssetSourceRoot* source =
+        PathFromUtf8(spelling).is_absolute() ? FindDeepestAssetSource(resolved, context) : nullptr;
+    if (source)
+    {
+        // The spelling is lexical: a root that differs from the file's path only in case names nothing, so the file
+        // keeps its whole path.
+        const std::filesystem::path sourceRoot = std::filesystem::absolute(source->Root).lexically_normal();
+        std::vector<std::filesystem::path> compileRoots = includeRoots;
+        compileRoots.insert(compileRoots.end(), wholePathFolders.begin(), wholePathFolders.end());
+        compileRoots.push_back(sourceRoot);
+        std::filesystem::path sourceShadowedBy;
+        const std::string underSource = MakeRelocatableIncludeSpelling(resolved, compileRoots, &sourceShadowedBy);
+        if (!PathFromUtf8(underSource).is_absolute())
+        {
+            if (std::find(wholePathFolders.begin(), wholePathFolders.end(), sourceRoot) == wholePathFolders.end())
+                wholePathFolders.push_back(sourceRoot);
+            return "\"" + underSource + "\"";
+        }
+    }
     if (!shadowedBy.empty())
     {
         Logger::Log::Warning(
             "ShaderComposer: '{}' cannot be named relative to any include root — '{}' shadows it "
             "under the same spelling. Falling back to an absolute #include: this variant's cache "
             "entry is valid only on this machine. Rename one of the two files.",
-            resolved.generic_string(), shadowedBy.generic_string());
+            PathToUtf8(resolved), PathToUtf8(shadowedBy));
     }
+    // No root can name the file, so the compile takes the folder of its whole path as a root to read it.
+    const std::filesystem::path spelled = PathFromUtf8(spelling);
+    if (spelled.is_absolute() &&
+        std::find(wholePathFolders.begin(), wholePathFolders.end(), spelled.parent_path()) == wholePathFolders.end())
+        wholePathFolders.push_back(spelled.parent_path());
     return "\"" + spelling + "\"";
 }
 
@@ -376,8 +418,7 @@ static bool ResolvesInMaterialDirectory(const std::filesystem::path& reference,
 {
     if (materialDir.empty() || reference.is_absolute())
         return false;
-    std::error_code ec;
-    return std::filesystem::exists((materialDir / reference).lexically_normal(), ec);
+    return FileSystem::ContentOrDiskHasFile((materialDir / reference).lexically_normal());
 }
 
 // True where the native text of a path is narrow (macOS, Linux). There a path is absolute
@@ -389,8 +430,8 @@ static bool IsAbsoluteReference(const std::string& reference)
 {
     if constexpr (kNarrowPathText)
         return reference.starts_with('/');
-    else
-        return std::filesystem::path(reference).is_absolute();
+    const std::optional<std::filesystem::path> path = PathFromUtf8IfValid(reference);
+    return path && path->is_absolute();
 }
 
 // The roots ResolveShaderReference probes after materialDir, in probe order, and their
@@ -444,14 +485,14 @@ static std::string DescribeSearchedShaderRoots(const std::filesystem::path& mate
     std::ostringstream oss;
     oss << "material dir "
         << (materialDir.empty() ? std::string("<unavailable>")
-                                : "'" + materialDir.generic_string() + "'");
+                                : "'" + PathToUtf8(materialDir) + "'");
     oss << ", project root(s) [";
     for (size_t i = 0; i < context.ProjectRoots.size(); ++i)
-        oss << (i ? ", " : "") << "'" << context.ProjectRoots[i].generic_string() << "'";
+        oss << (i ? ", " : "") << "'" << PathToUtf8(context.ProjectRoots[i]) << "'";
     oss << "], package shader dir(s) [";
     for (size_t i = 0; i < context.PackageShaderDirs.size(); ++i)
-        oss << (i ? ", " : "") << "'" << context.PackageShaderDirs[i].generic_string() << "'";
-    oss << "], engine shader dir '" << context.AdapterShaderDir.generic_string() << "'";
+        oss << (i ? ", " : "") << "'" << PathToUtf8(context.PackageShaderDirs[i]) << "'";
+    oss << "], engine shader dir '" << PathToUtf8(context.AdapterShaderDir) << "'";
     return oss.str();
 }
 
@@ -623,6 +664,14 @@ bool ShaderComposer::HoldsTextureSlotsOfFile(const std::filesystem::path& surfac
     return ShaderSourceCache::Get().HoldsTextureSlots(ShaderSourceCache::NormalizedKey(surfacePath));
 }
 
+bool TextureSlotResolution::DeclaresLinearData(std::string_view name) const
+{
+    for (const auto& [declared, ordinal] : DeclaredSlots)
+        if (declared == name)
+            return ((LinearDataSlots >> ordinal) & 1u) != 0;
+    return false;
+}
+
 std::optional<TextureSlotResolution> ShaderComposer::ResolveTextureSlotsOfSurface(
     const std::string& surfaceShader, const std::filesystem::path& materialDir, const MaterialBuildContext& context)
 {
@@ -643,40 +692,46 @@ TextureSlotResolution ShaderComposer::ResolveTextureSlots(const std::string& sur
     TextureSlotResolution result{};
 
     // 1. Scan `// @texture <name> [srgb|linear]` comment tags for declared names.
+    constexpr std::string_view kTextureTag = "@texture";
+    constexpr std::string_view kLinearToken = "linear";
     std::vector<std::string> declared; // declaration order, deduped
+    FlatSet<std::string> linearData;   // names whose first declaration ends in `linear`
     {
-        std::istringstream iss(surfaceSource);
+        std::istringstream stream(surfaceSource);
         std::string line;
-        while (std::getline(iss, line))
+        while (std::getline(stream, line))
         {
-            const size_t s = line.find_first_not_of(" \t");
-            if (s == std::string::npos || line.compare(s, 2, "//") != 0)
+            const size_t commentStart = line.find_first_not_of(" \t");
+            if (commentStart == std::string::npos || line.compare(commentStart, 2, "//") != 0)
                 continue; // the tag lives in a line comment
-            // The tag must be the FIRST token after "//" — a mid-prose mention
-            // (e.g. a doc comment quoting `// @texture flowMask linear` as an
-            // example) must not mint a phantom user name. That false positive
-            // hard-rejected every ER water compose once the K validation landed.
-            size_t at = s + 2;
-            while (at < line.size() && (line[at] == ' ' || line[at] == '\t'))
-                ++at;
-            if (line.compare(at, 8, "@texture") != 0)
+            // The tag must be the FIRST token after "//". A mid-prose mention (a doc comment
+            // that quotes `// @texture flowMask linear`) must not make a user name.
+            size_t cursor = commentStart + 2;
+            while (cursor < line.size() && (line[cursor] == ' ' || line[cursor] == '\t'))
+                ++cursor;
+            if (line.compare(cursor, kTextureTag.size(), kTextureTag) != 0)
                 continue;
-            size_t i = at + 8; // past "@texture"
-            if (i < line.size() && line[i] != ' ' && line[i] != '\t')
+            cursor += kTextureTag.size();
+            if (cursor < line.size() && line[cursor] != ' ' && line[cursor] != '\t')
                 continue; // "@textureX" is not the tag
-            while (i < line.size() && (line[i] == ' ' || line[i] == '\t'))
-                ++i;
-            if (i >= line.size() || !IsIdentStart(line[i]))
+            while (cursor < line.size() && (line[cursor] == ' ' || line[cursor] == '\t'))
+                ++cursor;
+            if (cursor >= line.size() || !IsIdentStart(line[cursor]))
                 continue;
-            const size_t nameStart = i;
-            while (i < line.size() && IsIdentChar(line[i]))
-                ++i;
-            std::string name = line.substr(nameStart, i - nameStart);
-            // The optional trailing srgb|linear color-space token is part of the
-            // declared grammar but consumed by a later slice (per-texture
-            // colorSpace override); the slot map ignores it here.
-            if (std::find(declared.begin(), declared.end(), name) == declared.end())
-                declared.push_back(std::move(name));
+            const size_t nameStart = cursor;
+            while (cursor < line.size() && IsIdentChar(line[cursor]))
+                ++cursor;
+            std::string name = line.substr(nameStart, cursor - nameStart);
+            if (std::find(declared.begin(), declared.end(), name) != declared.end())
+                continue; // the first declaration of a name decides its slot and its color space
+            while (cursor < line.size() && (line[cursor] == ' ' || line[cursor] == '\t'))
+                ++cursor;
+            // The optional color-space token: `linear` marks a data slot; `srgb` keeps the asset's own.
+            const size_t tokenEnd = cursor + kLinearToken.size();
+            if (line.compare(cursor, kLinearToken.size(), kLinearToken) == 0 &&
+                (tokenEnd == line.size() || !IsIdentChar(line[tokenEnd])))
+                linearData.Insert(name);
+            declared.push_back(std::move(name));
         }
     }
 
@@ -741,6 +796,8 @@ TextureSlotResolution ShaderComposer::ResolveTextureSlots(const std::string& sur
         const uint8_t wk = WellKnownSlotOrdinal(name);
         const uint8_t ord = (wk < kTextureSlotWindow) ? wk : userToOrdinal.GetOrInsert(name);
         result.DeclaredSlots.emplace_back(name, ord);
+        if (linearData.Contains(name))
+            result.LinearDataSlots |= static_cast<uint8_t>(1u << ord);
     }
     return result;
 }
@@ -755,7 +812,7 @@ std::filesystem::path ShaderComposer::ResolveShaderReference(const std::string& 
         if constexpr (kNarrowPathText)
             return fs::path(relativePath);
         else
-            return fs::absolute(fs::path(relativePath));
+            return fs::absolute(PathFromUtf8(relativePath));
     }
 
     // Search order: materialDir, ProjectRoots, PackageShaderDirs, AdapterShaderDir. An empty
@@ -779,7 +836,7 @@ std::filesystem::path ShaderComposer::ResolveShaderReference(const std::string& 
     // the materialDir one when a material dir exists, the engine-tree one
     // otherwise.
     const fs::path missBase = materialDir.empty() ? context.AdapterShaderDir : materialDir;
-    return fs::absolute((missBase / relativePath).lexically_normal());
+    return fs::absolute((missBase / PathFromUtf8IfValid(relativePath).value_or(fs::path{})).lexically_normal());
 }
 
 std::filesystem::path ShaderComposer::ResolveSurfaceShaderPath(const std::string& surfaceShader,
@@ -798,10 +855,11 @@ std::filesystem::path ShaderComposer::ShaderLocalDirectory(const std::string& su
         return {};
     if (IsGraphLivePreviewMaterialDirectory(materialDir))
         return materialDir;
-    const std::filesystem::path surface = surfaceShader.empty() ? kDefaultSurfaceShader : surfaceShader;
+    const std::filesystem::path surface =
+        surfaceShader.empty() ? std::filesystem::path(kDefaultSurfaceShader) : PathFromUtf8(surfaceShader);
     if (ResolvesInMaterialDirectory(surface, materialDir))
         return materialDir;
-    if (!vertexModifier.empty() && ResolvesInMaterialDirectory(vertexModifier, materialDir))
+    if (!vertexModifier.empty() && ResolvesInMaterialDirectory(PathFromUtf8(vertexModifier), materialDir))
         return materialDir;
     return {};
 }
@@ -817,16 +875,16 @@ std::string ShaderComposer::ShaderRootRelative(const std::filesystem::path& path
         return !rel.empty();
     };
     if (under(materialDir))
-        return rel.generic_string();
+        return PathToUtf8(rel);
     for (const std::filesystem::path& projectRoot : context.ProjectRoots)
         if (under(projectRoot))
-            return rel.generic_string();
+            return PathToUtf8(rel);
     for (const std::filesystem::path& packageDir : context.PackageShaderDirs)
         if (under(packageDir))
-            return rel.generic_string();
+            return PathToUtf8(rel);
     if (under(context.AdapterShaderDir))
-        return rel.generic_string();
-    return path.lexically_normal().filename().generic_string();
+        return PathToUtf8(rel);
+    return PathToUtf8(path.lexically_normal().filename());
 }
 
 ComposedShaderSource ShaderComposer::Compose(const MaterialDocument& doc,
@@ -876,7 +934,7 @@ ComposedShaderSource ShaderComposer::Compose(const MaterialDocument& doc,
     if (surfaceAuthored)
     {
         Logger::Log::Debug("ShaderComposer: surface '{}' -> '{}'", doc.surfaceShader,
-                           resolvedSurfacePath.generic_string());
+                           PathToUtf8(resolvedSurfacePath));
     }
     if (haveSurface)
         MergeSurfaceShaderVariantDefines(result.defines, doc, surfaceSource, materialDir);
@@ -941,7 +999,7 @@ ComposedShaderSource ShaderComposer::Compose(const MaterialDocument& doc,
     std::string vsSrc;
     if (!ShaderSourceCache::Get().ReadText(vsPath, vsSrc))
     {
-        addError("ShaderComposer: could not read vertex adapter: " + vsPath.string());
+        addError("ShaderComposer: could not read vertex adapter: " + PathToNativeUtf8(vsPath));
         return result;
     }
 
@@ -949,7 +1007,7 @@ ComposedShaderSource ShaderComposer::Compose(const MaterialDocument& doc,
     std::string fsSrc;
     if (!ShaderSourceCache::Get().ReadText(fsPath, fsSrc))
     {
-        addError("ShaderComposer: could not read fragment adapter: " + fsPath.string());
+        addError("ShaderComposer: could not read fragment adapter: " + PathToNativeUtf8(fsPath));
         return result;
     }
 
@@ -965,7 +1023,7 @@ ComposedShaderSource ShaderComposer::Compose(const MaterialDocument& doc,
                                   vertexModifierPath});
     std::vector<ShaderPropertyDiagnostic> declarationErrors = declared->Errors;
     if (declarationErrors.empty() && haveSurface && declared->HasSurfaceDeclarations)
-        DiagnoseMatReadsOfDeclaredNames(surfaceSource, resolvedSurfacePath.generic_string(), *declared,
+        DiagnoseMatReadsOfDeclaredNames(surfaceSource, PathToUtf8(resolvedSurfacePath), *declared,
                                         declarationErrors);
     if (!declarationErrors.empty())
     {
@@ -979,7 +1037,7 @@ ComposedShaderSource ShaderComposer::Compose(const MaterialDocument& doc,
     }
     for (const ShaderPropertyDiagnostic& w : declared->Warnings)
         Logger::Log::Warning("ShaderComposer: {}", w.Format("warning"));
-    if (haveSurface && declared->HasSurfaceDeclarations)
+    if (haveSurface && (declared->HasSurfaceDeclarations || declared->LanesUsed > 0))
     {
         std::string modifierSource;
         if (!vertexModifierPath.empty())
@@ -1005,7 +1063,7 @@ ComposedShaderSource ShaderComposer::Compose(const MaterialDocument& doc,
         if (at == std::string::npos)
         {
             if (required)
-                addError("ShaderComposer: adapter '" + adapterPath.generic_string() +
+                addError("ShaderComposer: adapter '" + PathToUtf8(adapterPath) +
                          "' has no '// GE_DECLARED_PROPERTIES' marker; declared properties were NOT emitted.");
             return !required;
         }
@@ -1016,7 +1074,7 @@ ComposedShaderSource ShaderComposer::Compose(const MaterialDocument& doc,
         // and a compiler-less runtime have to agree byte for byte.
         src.replace(at, kMarker.size(),
                     block + "#line " + std::to_string(markerLine + 1) + " \"" +
-                        adapterPath.filename().generic_string() + "\"");
+                        PathToUtf8(adapterPath.filename()) + "\"");
         return true;
     };
     // Only the fragment adapter includes surface_io.glsl, so only it takes the seed function.
@@ -1079,7 +1137,8 @@ ComposedShaderSource ShaderComposer::Compose(const MaterialDocument& doc,
         {
             fsSrc.replace(at, marker.size(),
                           "#include " + MakeIncludeLiteral(resolvedSurfacePath, includeRoots,
-                                                           doc.surfaceShader));
+                                                           context, doc.surfaceShader,
+                                                           result.wholePathIncludeFolders));
         }
         else if (surfaceAuthored)
         {
@@ -1108,8 +1167,9 @@ ComposedShaderSource ShaderComposer::Compose(const MaterialDocument& doc,
         if (!modifierIncludePath.empty() && at != std::string::npos)
         {
             const std::string includeDirective =
-                "#include " + MakeIncludeLiteral(modifierIncludePath, includeRoots,
-                                                 graphVertexModifier ? doc.surfaceShader : doc.vertexModifier);
+                "#include " + MakeIncludeLiteral(modifierIncludePath, includeRoots, context,
+                                                 graphVertexModifier ? doc.surfaceShader : doc.vertexModifier,
+                                                 result.wholePathIncludeFolders);
             while (at != std::string::npos)
             {
                 vsSrc.replace(at, marker.size(), includeDirective);

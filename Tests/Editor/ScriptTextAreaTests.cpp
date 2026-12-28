@@ -1,5 +1,7 @@
 #include "Panels/Script/ScriptTextArea.h"
 
+#include "Input/InputSystem.h"
+#include "Input/KeyCodes.h"
 #include "Rendering/Text/FontAtlas.h"
 #include "RobotoTestFont.h"
 #include "UI/Internal/LayoutAccess.h"
@@ -69,6 +71,7 @@ public:
         return m_Font != nullptr;
     }
 
+    UIManager& Manager() { return *m_Manager; }
     ScriptTextArea& Area() { return *m_Area; }
     const ScriptTextArea& Area() const { return *m_Area; }
 
@@ -283,6 +286,27 @@ TEST(ScriptTextAreaTests, DragSelectionSnapsAnchorAndActiveEndToNearestCarets)
     EXPECT_EQ(backward.SelectionStart(), 6);
     EXPECT_EQ(backward.SelectionEnd(), 1);
     EXPECT_EQ(backward.CaretIndex(), 1);
+}
+
+// The person holds Space and then Enter. Each repeat writes one more, as the system sends them.
+TEST(ScriptTextAreaTests, AHeldSpaceAndAHeldEnterWriteOneForEachRepeat)
+{
+    ScriptTextAreaHarness harness;
+    ASSERT_TRUE(harness.Init(""));
+    UIManager& ui = harness.Manager();
+    ui.FocusElement(&harness.Area());
+    for (const int action : {Input::kKeyActionPress, Input::kKeyActionRepeat, Input::kKeyActionRepeat})
+    {
+        EXPECT_TRUE(ui.OnKey(Input::kKeyCode_Space, action, 0));
+        ui.OnChar(' ');
+    }
+    ui.OnKey(Input::kKeyCode_Space, Input::kKeyActionRelease, 0);
+    EXPECT_EQ(harness.Area().GetValue(), "   ");
+
+    harness.Area().SetValue("");
+    for (const int action : {Input::kKeyActionPress, Input::kKeyActionRepeat, Input::kKeyActionRepeat})
+        EXPECT_TRUE(ui.OnKey(Input::kKeyCode_Enter, action, 0));
+    EXPECT_EQ(harness.Area().GetValue(), "\n\n\n");
 }
 
 TEST(ScriptTextAreaTests, VisualLineAndLocalRectMapLineBreaksAndEmptyLinesToOwnLine)

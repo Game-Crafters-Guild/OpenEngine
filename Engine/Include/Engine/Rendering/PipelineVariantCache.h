@@ -15,6 +15,7 @@
 #include "Engine/Rendering/ShaderCompilationCache.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/Pipeline/PipelineIdentifiers.h"
+#include "Rendering/Geometry/VertexAttributeFlags.h"
 #include "Rendering/Materials/Shader/ShaderMeta.h"
 #include "Types/FlatMap.h"
 #include "Types/Fnv1a.h"
@@ -23,6 +24,7 @@
 #include <array>
 #include <functional>
 #include <atomic>
+#include <chrono>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
@@ -65,6 +67,27 @@ namespace RenderGraph = ::GameEngine::Rendering::RenderGraph;
 
 class Material;
 class MaterialSystem;
+enum class DepthPassType : uint8_t;
+
+// The forms of the shared depth-only vertex stage, one precompiled program each.
+enum class SharedDepthForm : uint8_t
+{
+    Static,   // shadow_depth_shared.vert.spv
+    Skinned,  // shadow_depth_shared_skinned.vert.spv: four influences
+    Skinned8, // shadow_depth_shared_skinned8.vert.spv: both influence sets
+    Count
+};
+
+// The form that blends a depth layout as its colour pass does. Eight influences need both the second joint and
+// the second weight set, as the colour pass's SKINNED_8 define does (ShaderVariantKey.h); a layout with only one
+// of them blends its first four, in both passes.
+inline constexpr SharedDepthForm SharedDepthFormOf(VertexAttributeFlags vertexFlags)
+{
+    if (!::GameEngine::Rendering::HasFlag(vertexFlags, VertexAttributeFlags::Skinned))
+        return SharedDepthForm::Static;
+    return ::GameEngine::Rendering::HasFlag(vertexFlags, VertexAttributeFlags::Skinned8) ? SharedDepthForm::Skinned8
+                                                                                          : SharedDepthForm::Skinned;
+}
 
 class PipelineVariantCache
 {
@@ -186,6 +209,8 @@ class PipelineVariantCache
     // pass keywords against the active pass formats. The returned unit is the
     // one the handle was resolved from (current, or previous during a rebuild
     // window), so its meta/set layouts always match the bound pipeline.
+    // While the key's own pipeline cannot draw, serves a variant from before the
+    // view's shading terms switched (ServeAcrossSwitchedShadingTerms).
     // {invalid, nullptr} on failure.
     std::pair<PipelineHandle, const VariantServeUnit*> GetOrCompileColorVariant(
         const Material& material,
@@ -256,8 +281,8 @@ class PipelineVariantCache
     // Scene warm (SceneDrawWarm): the colour variant a world-pass draw of `material` with these
     // inputs asks for (GetOrCompileColorVariant's key, the sample count taken from `fk`) is
     // compiled on the compile workers if it is not cached, and once it is published the device
-    // builds its pipeline for `fk` on a worker. Nothing builds on the calling thread and no draw
-    // waits on it. Serial frame-begin thread.
+    // builds its pipeline for `fk` on a worker, with its twins (WarmTwinsOfColorKey). Nothing builds
+    // on the calling thread and no draw waits on it. Serial frame-begin thread.
     void WarmColorVariant(const Material& material,
                           VertexAttributeFlags vertexFlags,
                           PrimitiveTopology topology,
@@ -265,6 +290,12 @@ class PipelineVariantCache
                           FrontFace frontFace,
                           ColorDepthTest depthTest,
                           const Rendering::PipelineFormatKey& fk);
+
+    // Scene warm (SceneDrawWarm): the shared pure-depth pipeline that `passType`, the camera prepass or a sun
+    // cascade, binds for a mesh with `depthVertexFlags` (GetSharedDepthPipelineId) builds for `formatKey` on a
+    // worker. Serial frame-begin thread.
+    void WarmSharedDepth(DepthPassType passType, VertexAttributeFlags depthVertexFlags, PrimitiveTopology topology,
+                         bool doubleSided, FrontFace frontFace, const Rendering::PipelineFormatKey& formatKey);
 
     // Scene warm (SceneDrawWarm): the camera-prepass variant of `material` (FindOrRequestPrepassVariant's
     // key) compiles on the compile workers if uncached, then builds its concrete pipeline for `formatKey`
@@ -328,10 +359,15 @@ class PipelineVariantCache
 
     // Reflected meta + cached set-layout ids for the shared depth shader —
     // drives MaterialBinder's descriptor walk like a per-material variant's.
-    const ShaderMeta* GetSharedDepthShaderMeta(bool isSkinned) const;
-    std::span<const DescriptorSetLayoutId> GetSharedDepthSetLayouts(bool isSkinned) const;
+    const ShaderMeta* GetSharedDepthShaderMeta(SharedDepthForm form) const;
+    std::span<const DescriptorSetLayoutId> GetSharedDepthSetLayouts(SharedDepthForm form) const;
 
-    // Force both shared-depth variants (non-skinned + skinned) fully warm —
+    // Moves when an eviction erases served variants or a publish replaces one (also with an equal pipeline id), and
+    // never comes back to an earlier value. A pipeline, meta or set-layout span kept from a GetOrCompile call stays
+    // valid while it is equal.
+    uint64_t GetCacheEpoch() const { return m_CacheEpoch.load(std::memory_order_acquire); }
+
+    // Force every shared-depth form (static, skinned, eight influences) fully warm —
     // shader load (file I/O + reflection) AND the interned set-layout ids — so
     // no worker triggers a lazy load or mutates m_SharedDepthVariants mid-record
     // once parallel recording (A2.4) opens its window. A2.4-D6 prerequisite:
@@ -346,9 +382,9 @@ class PipelineVariantCache
     size_t PendingEvictionCount() const;
     void DrainPendingEvictions();
 
-    // Submits every variant miss that record workers queued to the compile gate, which bounds how
-    // many run (inline when the job system is down). MaterialSystem::BeginFrame calls it on the main
-    // thread before any record window opens. FlushAsyncMaterialCompiles waits for the work and applies it.
+    // Queues a matching published color variant for serial apply, or submits the miss to the compile
+    // gate (inline without a job system). MaterialSystem::BeginFrame calls this on the main thread
+    // before recording. FlushAsyncMaterialCompiles waits for the work and applies it.
     void SubmitPendingVariantCompiles();
     size_t PendingVariantCompileCount() const;
 
@@ -360,6 +396,10 @@ class PipelineVariantCache
     // consumer of the material that renders inside this window caches a frame
     // without those draws.
     bool HasPipelineBuildsInFlight(const Material& material) const;
+
+    /// Keep only registered materials whose variants or backend pipelines are still building.
+    /// The scene polls once on the main thread before draw recording. Retries dropped builds.
+    void RetainMaterialsWithBuildsInFlight(FastHashSet<GUID>& awaiting);
 
     // True while any material's pipeline is being built: a variant queued,
     // compiling or awaiting its publish, or a backend build a draw waits on.
@@ -375,14 +415,9 @@ class PipelineVariantCache
     // before it cancels the queued compiles, so the tracker does not count them as failed.
     void StopReportingLoadingWork();
 
-    // Apply the variant units the compile workers (or the inline headless path)
-    // queued since the last drain: insert/republish the cache nodes, clear the
-    // in-flight markers, fire VariantPublished. Serial-frame-begin-thread only
-    // (MaterialSystem::BeginFrame, after SubmitPendingVariantCompiles) — this is
-    // the ONLY writer of live cache nodes, which is what makes the record path's
-    // unlocked entry-field reads and stale-serve pointers safe: every node write
-    // is phase-separated from the record window, exactly like the eviction
-    // drain and ApplyPendingPipelinePublishes for base pipelines.
+    /// Apply reused and compiled units before recording starts. Only this serial step updates
+    /// existing nodes. It inserts the unit before it clears the in-flight marker and sends
+    /// VariantPublished, so a draw cannot see a miss without a pending request.
     void ApplyPendingVariantPublishes();
 
     // Drop the backend-build waits that are over: the build settled (Warm or
@@ -401,8 +436,9 @@ class PipelineVariantCache
     // snapshot and its guard's marker erase becomes a no-op.
     void PurgePendingVariantCompiles(const Material* mat);
 
-    // Test seam: enqueue a color variant compile exactly as the record-worker
-    // miss path would, and return the key it built so a test can assert warmth
+    // Test seam: miss a color variant exactly as the record-worker miss path
+    // would (adopt a published variant with equal inputs, else enqueue a compile),
+    // and return the key it built so a test can assert warmth
     // via HasColorVariantForTesting after SubmitPendingVariantCompiles. Test-only
     // (the production entry is the private miss path, which needs a live RGContext).
     InstancedVariantKey EnqueueColorVariantCompileForTesting(
@@ -464,8 +500,10 @@ class PipelineVariantCache
     size_t DepthInstancedCount() const { return m_DepthInstancedVariantCache.size(); }
     size_t SharedDepthCount() const
     {
-        return (m_SharedDepthVariants[0].Variant ? 1u : 0u)
-             + (m_SharedDepthVariants[1].Variant ? 1u : 0u);
+        size_t count = 0;
+        for (const SharedDepthVariantEntry& entry : m_SharedDepthVariants)
+            count += entry.Variant ? 1u : 0u;
+        return count;
     }
     // Total variant compiles the async publish-gate path has run — the compiles
     // that no longer block the record thread. Surfaced for cold-load diagnostics.
@@ -473,15 +511,28 @@ class PipelineVariantCache
     {
         return m_AsyncVariantCompilesTotal.load(std::memory_order_relaxed);
     }
+    // The draws of the last finished frame that showed their view's shading as it was before a live switch of a view
+    // shading term (the ray-traced shadow mask, screen-space shadows, fog, clouds, ambient occlusion), because the
+    // variant with the new terms still compiled. 0 when every draw shows its view's current terms.
+    uint32_t DrawsOnEarlierShadingVariant() const { return m_DrawsOnEarlierShadingVariantLastFrame; }
+    // Counts the GetOrCompileColorVariant calls that served no pipeline: the caller skips that colour draw,
+    // or tries another depth test. The variant compile or the device build that it waits for is still
+    // running, or failed. It only grows. Thread-safe.
+    uint64_t GetUnservedColorServeCount() const
+    {
+        return m_UnservedColorServes.load(std::memory_order_relaxed);
+    }
 
     // Served-generation table. Every unit ResolveWarmPipeline hands to a draw
     // records the generation it was compiled against under (material index,
     // pass class) for the current frame, so a later pass can ask whether the
     // colour and depth draws of a material this frame rendered the generation
     // it is about to serve — during a recompile window the stale-serve path
-    // makes them disagree. BeginServeFrame runs once per frame on the serial
-    // frame-begin thread (MaterialSystem::BeginFrame), sized to the material
-    // index domain; the recording itself is wait-free from the record workers.
+    // makes them disagree. A depth draw from a kept plan (DepthDrawPlanCache)
+    // resolves no unit, so it records no serve. BeginServeFrame runs once per
+    // frame on the serial frame-begin thread (MaterialSystem::BeginFrame), sized
+    // to the material index domain; the recording itself is wait-free from the
+    // record workers.
     void BeginServeFrame(uint32_t materialIndexCount) { m_ServedGenerations.BeginFrame(materialIndexCount); }
     std::optional<uint32_t> ServedGeneration(uint32_t materialIndex, ServedPassClass passClass) const
     {
@@ -514,11 +565,7 @@ class PipelineVariantCache
     template <class Ctx>
     std::pair<PipelineHandle, const VariantServeUnit*> GetOrCompileColorVariantImpl(
         const Material& material,
-        VertexAttributeFlags vertexFlags,
-        PrimitiveTopology topology,
-        MaterialKeyword passKeywords,
-        FrontFace frontFace,
-        ColorDepthTest depthTest,
+        const InstancedVariantKey& key,
         const Ctx& ctx,
         VariantCacheMap& cache);
     template <class Ctx>
@@ -533,7 +580,7 @@ class PipelineVariantCache
         FrontFace frontFace,
         const Ctx& ctx);
 
-    bool EnsureSharedDepthShaderLoaded(bool isSkinned);
+    bool EnsureSharedDepthShaderLoaded(SharedDepthForm form);
 
     // Resolve the concrete pipeline for an entry WITHOUT building it here. A
     // record worker must never run a backend pipeline build: on Metal that is
@@ -550,7 +597,13 @@ class PipelineVariantCache
         const Material& material, const InstancedVariantKey& key, const InstancedVariantEntry& entry,
         uint32_t materialIndex, ServedPassClass passClass, const Ctx& ctx);
 
-    // WarmColorVariant for one cache key, without its twin. Records that `key` is built for `fk`. Serial
+    // A colour variant of `key` built for the pass formats `fk` that differs only in the view's shading terms: without
+    // terms the key has, or with the terms whose off-state inputs make them add nothing. Requests no build.
+    // {invalid, nullptr} when none.
+    std::pair<PipelineHandle, const VariantServeUnit*> ServeAcrossSwitchedShadingTerms(
+        const Material& material, const InstancedVariantKey& key, const Rendering::PipelineFormatKey& fk);
+
+    // WarmColorVariant for one cache key, without its twins. Records that `key` is built for `fk`. Serial
     // frame-begin thread.
     void WarmColorVariantKey(const InstancedVariantKey& key, const Rendering::PipelineFormatKey& fk);
     // The pipeline of `key` in `cache` published for its material's current version; invalid when absent.
@@ -558,6 +611,10 @@ class PipelineVariantCache
     // The twin of colour key `key` under the applied twin rule, narrowed as the draw paths narrow it; nullopt when
     // there is none.
     std::optional<InstancedVariantKey> MakeTwinKey(const InstancedVariantKey& key) const;
+    // Warms the twin of `key` under the applied rule and `key` without the terms whose variant cannot draw when the
+    // view has them off: each term, and each pair that one action turns off (at most k + 2 variants for k terms), for
+    // `fk`. Serial frame-begin thread.
+    void WarmTwinsOfColorKey(const InstancedVariantKey& key, const Rendering::PipelineFormatKey& fk);
     // Warms the twin of every live colour variant, for each pass format the variant was built for, and compiles
     // the twins of variants no draw has built yet. Serial frame-begin thread, when the twin rule changes.
     void WarmTwinsOfLiveVariants();
@@ -569,7 +626,7 @@ class PipelineVariantCache
     // requested from the device (IDevice::RequestGraphicsPipeline), which builds
     // each pair once and does not retry a failed one. `material` is recorded as
     // waiting on the build (HasPipelineBuildsInFlight). A draw passes its colour key,
-    // which the prune hands to the twin rule (m_ColorBuildsAsked).
+    // which the prune hands to WarmTwinsOfColorKey (m_ColorBuildsAsked).
     void RequestConcreteWarm(const Material& material, GraphicsPipelineId id,
                              const Rendering::PipelineFormatKey& fk, const InstancedVariantKey* colorKey);
 
@@ -628,9 +685,32 @@ class PipelineVariantCache
     // stays without a queued compile. Serial drain thread.
     void RequeueRemainder(const std::vector<PendingVariantCompile>& pending, size_t first);
 
-    // A compiled variant unit handed back by a worker (or the inline headless
-    // path), waiting for the serial apply. The apply drops it unless its GUID is
-    // still bound under RegistrationGeneration. Key.material is never dereferenced.
+    // All inputs RunColorVariantCompile builds a colour variant from: the compile cache key, the base
+    // pipeline it copies, and the colour key with no material. Equal inputs build the same interned
+    // pipeline, so a material can use the variant that another material published.
+    struct ColorVariantInputs
+    {
+        ShaderCacheKey CacheKey;
+        GraphicsPipelineId BaseGraphicsPipelineId{};
+        InstancedVariantKey PassKey{};
+        bool operator==(const ColorVariantInputs&) const = default;
+    };
+    struct ColorVariantInputsHash
+    {
+        size_t operator()(const ColorVariantInputs& inputs) const noexcept;
+    };
+    // A published colour variant. CompileEpoch is the compile cache's invalidation epoch before
+    // its compile started. A different epoch means that the unit can contain SPIR-V from before an edit.
+    struct PublishedColorVariant
+    {
+        VariantServeUnit Unit;
+        uint64_t CompileEpoch = 0;
+    };
+    ColorVariantInputs MakeColorVariantInputs(const ShaderCacheKey& cacheKey, GraphicsPipelineId basePipelineId,
+                                              const InstancedVariantKey& key) const;
+
+    // Serial apply checks the GUID and registration generation before it uses Key.material.
+    // Other materials can reuse a color unit with a valid base pipeline and a current epoch.
     struct PendingVariantPublish
     {
         InstancedVariantKey Key;
@@ -641,8 +721,19 @@ class PipelineVariantCache
         GUID MaterialGuid;
         uint64_t RegistrationGeneration = 0;
         bool IsDepth = false;
+        ColorVariantInputs Inputs{};
+        uint64_t CompileEpoch = 0;
     };
+    PendingVariantPublish MakeColorPublish(const VariantCompileRequest& req, const SharedShaderVariant& variant,
+                                           uint64_t compileEpoch) const;
+    bool TryQueuePublishedColorVariant(PendingVariantPublish& publish);
     void QueueVariantPublish(PendingVariantPublish&& publish);
+
+    // A colour miss with no entry and no compile in flight. Uses the published variant whose
+    // inputs are equal and whose compile epoch is current, in this call. Otherwise it queues a
+    // compile and returns null. Record workers; the new node does not move other nodes.
+    const InstancedVariantEntry* AdoptOrEnqueueColorVariant(const Material& material,
+                                                            const InstancedVariantKey& key);
 
     // Double-checked insert/republish used by the serial apply: another publish
     // (or a since-bumped material version) may have landed first, so keep one
@@ -700,21 +791,18 @@ class PipelineVariantCache
     // Depth-only twin: same key/value types, stores depth-only pipelines (no
     // fragment shader) compiled with passKeywords (GE_INSTANCED).
     VariantCacheMap m_DepthInstancedVariantCache;
+    // The published color variants by their inputs, guarded by m_CacheMutex. The serial apply writes a row for
+    // each color publish whose compile epoch is current, and erases the rows of an earlier epoch when it applies
+    // a publish.
+    FastHashMap<ColorVariantInputs, PublishedColorVariant, ColorVariantInputsHash> m_PublishedColorVariants;
 
     // Cross-thread eviction handoff (see EnqueueEviction).
     mutable std::mutex m_PendingVariantCacheEvictionsMutex;
     std::vector<const Material*> m_PendingVariantCacheEvictions;
 
-    // Publish-gate handoff. m_PendingVariantCompiles is the this-frame submit
-    // queue (record workers append on a cold miss, the serial drain swaps it out
-    // and submits); m_PendingVariantPublishes is the return leg (compile workers
-    // append the finished unit, the serial apply swaps it out and inserts). The
-    // two in-flight sets dedupe across frames: a key stays in its set from
-    // enqueue until the serial apply publishes its entry (cache insert THEN
-    // erase), so a still-compiling variant is requested exactly once. Only
-    // touched on a cold miss / at the serial drain / at compile completion —
-    // never on the steady-state hit path. Guarded by one mutex; contention is
-    // cold-only.
+    // Record threads queue cold misses. The serial drain and compile workers queue completed units.
+    // A key stays in flight until serial apply inserts its entry or the request fails.
+    // m_PendingVariantMutex guards both queues and both in-flight sets.
     mutable std::mutex m_PendingVariantMutex;
     std::vector<PendingVariantCompile> m_PendingVariantCompiles;
     std::vector<PendingVariantPublish> m_PendingVariantPublishes;
@@ -747,6 +835,17 @@ class PipelineVariantCache
     // worker/inline compile path; read for diagnostics like the cache-size getters.
     std::atomic<uint64_t> m_AsyncVariantCompilesTotal{0};
 
+    // Draws served across a switched view shading term (ServeAcrossSwitchedShadingTerms), counted by the record
+    // threads of the frame in flight; SubmitPendingVariantCompiles closes the frame into the last-frame count.
+    std::atomic<uint32_t> m_DrawsOnEarlierShadingVariant{0};
+    uint32_t m_DrawsOnEarlierShadingVariantLastFrame = 0;
+    // GetUnservedColorServeCount.
+    std::atomic<uint64_t> m_UnservedColorServes{0};
+    // When the current run of frames with such draws began; the line at its end reports the run's length.
+    std::chrono::steady_clock::time_point m_EarlierShadingVariantSince{};
+    // Closes the frame's count and logs the start and the end of a run of frames with such draws.
+    void CloseEarlierShadingVariantFrame();
+
     // Occurrence count for the dual-cold serve line (neither the current nor
     // the previous pipeline warm for the active pass). The line is
     // rate-limited to powers of two of this count.
@@ -776,19 +875,29 @@ class PipelineVariantCache
     // by m_ConcreteWarmMutex; the prune hands them to m_ColorKeyFormats and to the twin rule.
     std::vector<std::pair<InstancedVariantKey, Rendering::PipelineFormatKey>> m_ColorBuildsAsked;
 
+    // Scratch for the serial scene poll. Only GUIDs in the caller's wait set survive the call.
+    struct SceneBuildCheck
+    {
+        const Material* Owner;
+        GraphicsPipelineId Id;
+        Rendering::PipelineFormatKey Formats;
+    };
+    FastHashMap<const Material*, GUID> m_SceneCandidates;
+    std::vector<SceneBuildCheck> m_SceneBuildChecks;
+
     // The shader.variant category and gate; null until ReportLoadingWork and after StopReportingLoadingWork.
     struct LoadReport;
     std::shared_ptr<LoadReport> m_LoadReport;
 
-    // Lazy-loaded SPV + reflected variant for the shared depth-only shader.
-    // [0] = non-skinned, [1] = skinned.
+    // Lazy-loaded SPV + reflected variant for the shared depth-only shader,
+    // one per SharedDepthForm.
     struct SharedDepthVariantEntry
     {
         std::shared_ptr<SharedShaderVariant> Variant;
         std::vector<DescriptorSetLayoutId> InternedSetLayoutIds;
         bool LoadAttempted = false;
     };
-    SharedDepthVariantEntry m_SharedDepthVariants[2];
+    SharedDepthVariantEntry m_SharedDepthVariants[static_cast<size_t>(SharedDepthForm::Count)];
 
     // Cardinality at steady state ~= buckets x sidedness x {prepass-noBias, shadow-bias}.
     struct SharedDepthPipelineKey

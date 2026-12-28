@@ -1,7 +1,8 @@
 """The content archive (.gepak) for the web scripts, through the engine's ContentArchiveTool.
 
-The archive's one writer and one reader are C++ (Engine/Modules/FileSystem, ContentArchive.h and
+The archive's one writer and its whole reader are C++ (Engine/Modules/FileSystem, ContentArchive.h and
 ContentArchiveWriter.h); the web Player and the web library unpack an archive through the same reader.
+Tools/Scripts/publish_game.py reads the index alone, to check a release without an engine build.
 These functions run the tool a desktop build writes to bin/<config>/Tools; a refusal raises
 ContentArchiveError with the tool's message, which names the file and the fix.
 """

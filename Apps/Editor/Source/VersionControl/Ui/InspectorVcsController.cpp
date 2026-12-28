@@ -1,12 +1,8 @@
 #include "VersionControl/Ui/InspectorVcsController.h"
 
 #include "Components/SceneEntityTag.h"
-#include "ECS/Component/ComponentFieldRegistry.h"
-#include "ECS/Component/ComponentRegistry.h"
 #include "ECS/World.h"
-#include "Editor/Vcs/EditorVcsProviderRegistry.h"
 #include "Editor/Vcs/VcsStatusUi.h"
-#include "EditorChangeNotifications.h"
 #include "EditorContext.h"
 #include "EditorContextMenu/UIContextMenu.h"
 #include "Logger/Logger.h"
@@ -14,7 +10,6 @@
 #include "Platform/Clipboard.h"
 #include "Platform/ContextMenu.h"
 #include "Scene/SceneSchemaRegistry.h"
-#include "Scene/WorldSnapshotCommand.h"
 #include "Types/StringUtils.h"
 #include "UI/Controls/Label.h"
 #include "UI/EditorIcons.h"
@@ -22,13 +17,14 @@
 #include "UI/StyleProperties.h"
 #include "UI/UIElement.h"
 #include "UI/UIEvents.h"
-#include "UndoRedo/UndoRedoService.h"
 #include "VersionControl/EditorVersionControlService.h"
+#include "VersionControl/SceneDiff/SceneBaselineRevert.h"
 #include "VersionControl/SceneDiff/SceneDiffLiveOverlay.h"
 
 #include <functional>
 #include <algorithm>
 #include <cctype>
+#include <iterator>
 #include <sstream>
 #include <string_view>
 
@@ -47,14 +43,20 @@ std::string NormalizeName(std::string_view text)
     return result;
 }
 
-std::string NormalizeComponentName(std::string_view text)
+// The parts of a scene property key, "Light.intensity" or "Combat::Health.value".
+struct PropertyKey
 {
-    // Reflected canonical names are fully qualified
-    // (for example, "GameEngine::Components::Light"), while scene property
-    // keys use the serialized component name ("Light.intensity"). Compare the
-    // unqualified type name so Inspector sections can resolve their scene
-    // properties across compilers and registration paths.
-    return NormalizeName(UnqualifiedName(text));
+    ECS::ComponentTypeId Component = 0; // 0 when the key names no component
+    std::string_view Field;
+};
+
+PropertyKey ReadPropertyKey(std::string_view key)
+{
+    const size_t dot = key.find('.');
+    if (dot == std::string_view::npos)
+        return {};
+    const Scene::ISceneComponentSchema* schema = Scene::SceneSchemaRegistry::Find(key.substr(0, dot));
+    return {schema ? schema->GetOwnedComponentType() : 0, key.substr(dot + 1)};
 }
 
 Label* FindRowLabel(UIElement* element)
@@ -241,43 +243,21 @@ InspectorVcsController::~InspectorVcsController()
 
 void InspectorVcsController::DetachService()
 {
-    // Unsubscribing does not join a callback already running on the status
-    // thread (Broadcast copies the list and invokes outside the lock). A running
-    // callback only touches its own copy of the coalesced post, and Cancel keeps
-    // any refresh it queued from running.
-    m_StatusRefresh.Cancel();
-    m_VcsSubscription.Reset();
+    // Cancel keeps a refresh that is already queued from running.
+    m_AnswersRefresh.Cancel();
+    m_AnswersSubscription.Reset();
 }
 
 void InspectorVcsController::SetContext(const EditorContext* context)
 {
     DetachService();
-    if (!context || context->UIReplayActive || !context->VcsService)
+    SceneVersionControl* scene = EditorVersionControlService::SceneOf(context);
+    if (!scene)
         return;
-    // Broadcast arrives on the provider's status thread and fires once per poll
-    // whether or not anything changed, so the callback must stay cheap and must
-    // not outlive this controller. It marshals to the UI thread and refreshes
-    // only the markers — a full ShowEntity rebuild here would destroy focus and
-    // in-progress edits on every poll.
-    // The listener runs on the provider's status thread and does nothing but request: the
-    // provider registry is main-thread-only (unlocked; package module reloads mutate it), so
-    // even the has-anything-changed check waits for the UI thread. An idle poll then costs one
-    // posted no-op.
-    m_StatusRefresh = UI::UiCoalescedPost(m_Panel.GetPostHandle(), [this]()
-    {
-        // The broadcast fires once per poll whether or not anything changed; only a real
-        // status transition invalidates and refreshes.
-        if (!InvalidateVersionControlledSceneDiffsWhoseStatusChanged())
-            return;
-        ApplyDecorations();
-    });
-    m_VcsSubscription = context->VcsService->AddListener([refresh = m_StatusRefresh]() { refresh.Request(); });
-}
-
-void InspectorVcsController::SetSceneDiffProvider(
-    std::function<std::vector<SceneObjectDiff>()> provider)
-{
-    m_SceneDiffProvider = std::move(provider);
+    // Only the markers refresh: a full ShowEntity rebuild here would destroy focus and
+    // in-progress edits on every new answer.
+    m_AnswersRefresh = UI::UiCoalescedPost(m_Panel.GetPostHandle(), [this]() { ApplyDecorations(); });
+    m_AnswersSubscription = scene->AddListener([refresh = m_AnswersRefresh]() { refresh.Request(); });
 }
 
 void InspectorVcsController::ApplyDecorations()
@@ -290,28 +270,23 @@ void InspectorVcsController::ApplyDecorations()
     if (!AreVcsSceneDiffIndicatorsVisible())
         return;
 
-    if (!m_SceneDiffProvider || !m_Panel.m_World ||
+    SceneVersionControl* scene = EditorVersionControlService::SceneOf(m_Panel.m_Context);
+    if (!scene || !m_Panel.m_World ||
         !m_Panel.m_Entity.IsValid() ||
         !m_Panel.m_World->IsValid(m_Panel.m_Entity))
         return;
     const auto* tag =
         m_Panel.m_World->GetComponent<Components::SceneEntityTag>(
             m_Panel.m_Entity);
-    if (!tag || tag->value[0] == '\0')
+    if (!tag || tag->View().empty())
         return;
 
-    const std::string stableKey = std::string("entity:") + std::string(tag->View());
-    const std::vector<SceneObjectDiff> sceneDiff = m_SceneDiffProvider();
-    const auto objectIt = std::find_if(
-        sceneDiff.begin(), sceneDiff.end(),
-        [&stableKey](const SceneObjectDiff& object)
-        {
-            return object.StableKey == stableKey;
-        });
-    if (objectIt == sceneDiff.end())
+    // Null also while a job reads the entity; the markers come with its answer.
+    const SceneObjectDiff* saved = scene->FindEntity(tag->View()).Diff;
+    if (!saved)
         return;
     const SceneObjectDiff object = OverlaySceneDiffWithLiveValues(
-        *objectIt, *m_Panel.m_World, m_Panel.m_Entity);
+        *saved, *m_Panel.m_World, m_Panel.m_Entity);
     if (object.State == SceneDiffState::Unchanged)
         return;
 
@@ -337,41 +312,26 @@ void InspectorVcsController::ApplyDecorations()
                 if (const char* cssClass = DiffClass(nameIt->State))
                     child->AddClass(cssClass);
 
-    std::string providerName;
-    EditorVcsProviderDescriptor provider;
-    if (EditorVcsProviderRegistry::Get().TryGetActiveProvider(provider))
-        providerName = provider.DisplayName;
+    struct ChangedField
+    {
+        ECS::ComponentTypeId Component = 0;
+        std::string Name;
+        ScenePropertyDiff Property;
+    };
+    std::vector<ChangedField> allChangedFields;
+    for (const ScenePropertyDiff& property : object.Properties)
+    {
+        if (property.State == SceneDiffState::Unchanged)
+            continue;
+        if (const PropertyKey key = ReadPropertyKey(property.Key); key.Component != 0)
+            allChangedFields.push_back({key.Component, NormalizeName(key.Field), property});
+    }
 
     for (const auto& [section, typeId] : m_Panel.m_SectionTypeIds)
     {
-        std::vector<std::string> componentNames;
-        if (const auto* info = ECS::ComponentRegistry::GetComponentInfo(typeId))
-            componentNames.push_back(NormalizeComponentName(info->Name));
-        if (const std::string_view canonical =
-                ECS::ComponentFieldRegistry::GetCanonicalName(typeId);
-            !canonical.empty())
-            componentNames.push_back(NormalizeComponentName(canonical));
-        struct ChangedField
-        {
-            std::string Name;
-            ScenePropertyDiff Property;
-        };
         std::vector<ChangedField> changedFields;
-        for (const ScenePropertyDiff& property : object.Properties)
-        {
-            if (property.State == SceneDiffState::Unchanged)
-                continue;
-            const size_t dot = property.Key.find('.');
-            if (dot == std::string::npos)
-                continue;
-            const std::string component =
-                NormalizeName(property.Key.substr(0, dot));
-            if (std::find(componentNames.begin(), componentNames.end(),
-                          component) == componentNames.end())
-                continue;
-            changedFields.push_back(
-                {NormalizeName(property.Key.substr(dot + 1)), property});
-        }
+        std::ranges::copy_if(allChangedFields, std::back_inserter(changedFields),
+                             [typeId](const ChangedField& field) { return field.Component == typeId; });
         if (changedFields.empty())
             continue;
 
@@ -395,7 +355,7 @@ void InspectorVcsController::ApplyDecorations()
                 continue;
             RemoveDiffDotFromRow(row);
             InsertDiffDot(
-                row, label, fieldIt->Property, providerName,
+                row, label, fieldIt->Property, scene->ProviderName(),
                 [this, property = fieldIt->Property](float x, float y)
                 {
                     ShowPropertyContextMenu(property, x, y);
@@ -452,60 +412,19 @@ void InspectorVcsController::ShowPropertyContextMenu(
 
 void InspectorVcsController::RevertProperty(const ScenePropertyDiff& property)
 {
-    if (m_Panel.m_Undo)
-        m_Panel.m_Undo->CommitPendingEdit();
-
     if (!m_Panel.m_World || !m_Panel.m_Entity.IsValid() ||
         !m_Panel.m_World->IsValid(m_Panel.m_Entity) ||
         property.OriginalValue.empty())
         return;
-    const size_t dot = property.Key.find('.');
-    if (dot == std::string::npos)
-        return;
-    const std::string component = property.Key.substr(0, dot);
-    const std::string field =
-        SceneSchemaFieldName(std::string_view(property.Key).substr(dot + 1));
-    const Scene::ISceneComponentSchema* schema =
-        Scene::SceneSchemaRegistry::Find(component);
-    if (!schema)
-        return;
-
-    const std::vector<uint8_t> before = m_Panel.m_World->SerializeWorld();
-    // A baseline line naming a field the component does not have reverts nothing, as a scene load
-    // applies nothing for it.
-    std::vector<std::string> unknownFields;
-    Scene::SceneReadContext loadContext{};
-    loadContext.TargetWorld = m_Panel.m_World;
-    loadContext.UnknownFields = &unknownFields;
     std::string error;
-    if (!schema->ApplyProperty(
-            *m_Panel.m_World, m_Panel.m_Entity, loadContext, field,
-            property.OriginalValue, &error))
+    if (!RevertPropertyToBaseline(*m_Panel.m_World, m_Panel.m_Entity, property, m_Panel.m_Undo,
+                                  m_Panel.m_ChangeNotifications, error))
     {
         Logger::Log::Warning(
             "Inspector scene diff: failed to revert '{}': {}",
             property.Key, error);
         return;
     }
-    if (!unknownFields.empty())
-    {
-        Logger::Log::Warning("Inspector scene diff: the revert skips a line of the committed version: {}",
-                             Scene::UnknownFieldMessage(component, field));
-        return;
-    }
-    m_Panel.m_World->ProcessCommands();
-    const std::vector<uint8_t> after = m_Panel.m_World->SerializeWorld();
-    if (before == after)
-        return;
-    if (m_Panel.m_Undo)
-        m_Panel.m_Undo->CommitAlreadyApplied(
-            std::make_unique<WorldSnapshotCommand>(
-                std::string("Revert ") + property.Key + " to VCS baseline",
-                m_Panel.m_World, m_Panel.m_ChangeNotifications,
-                before, after),
-            Editor::WorldStructureNotifier(m_Panel.m_ChangeNotifications, m_Panel.m_World));
-    else
-        NotifyWorldStructure(m_Panel.m_ChangeNotifications, m_Panel.m_World);
     m_Panel.ShowEntity(
         m_Panel.m_World, m_Panel.m_Entity, false, false);
 }

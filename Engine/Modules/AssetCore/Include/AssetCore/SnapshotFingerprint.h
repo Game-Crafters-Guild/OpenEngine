@@ -27,10 +27,8 @@ struct SnapshotFingerprint
         uint64_t Bytes = 0;
     };
 
-    /// The registry's scan: a file of at most this size takes the prefix form, a larger file the five samples.
+    /// A file of at most this size takes the prefix form, a larger file the five samples.
     static constexpr int64_t kScanPrefixFormMaxFileBytes = 256 * 1024;
-    /// The store reconciler's limit between the same two forms.
-    static constexpr int64_t kReconcilePrefixFormMaxFileBytes = 16 * 1024 * 1024;
 
     /**
      * @brief The ranges of a file of `size` bytes that Hash reads: the first min(size, 64 KiB) bytes when size is at
@@ -45,16 +43,21 @@ struct SnapshotFingerprint
     static std::string FoldHash(int64_t size, int64_t prefixFormMaxFileBytes,
                                 std::span<const std::span<const uint8_t>> samples);
 
-    /// Hash of the file at path with `size` bytes, read at HashSamples; empty when the file does not open.
+    /// Hash of the file at path with `size` bytes, read at HashSamples; empty when the file does not open or refuses a
+    /// read.
     static std::string ReadHash(const std::filesystem::path& path, int64_t size, int64_t prefixFormMaxFileBytes);
 
     int64_t Mtime = 0;
     int64_t Size = 0;
     std::string FileId;
     std::string Hash; // Cached content hash; reuse if stat-confirm passes.
-    // True when the asset store held a row for this path when the snapshot loaded.
-    // The warm-start scan skips a file with this mtime and size only when it is true.
-    bool StoreHadRowAtLoad = false;
+    // The path of the row that the asset store held for this file when the snapshot loaded; empty without a row.
+    // The warm-start scan skips a file with this mtime and size only when that row keeps its path
+    // (AssetPaths::RowKeepsItsPath).
+    std::string RowPathAtLoad;
+    // True when the last session could not read the file, so its record has no hash. The write time and the size of a
+    // file do not change when it can be read again, so each scan tries to read it.
+    bool WasNotRead = false;
     // FNV-1a-64 of every byte of the file at this Mtime, Size and FileId (AssetRegistry::TryGetWholeFileHash).
     // Empty when no load asked for it.
     std::optional<uint64_t> WholeFileHash;

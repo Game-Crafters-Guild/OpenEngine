@@ -1,13 +1,14 @@
 #include "Animation/RetargetMap.h"
 
 #include "Animation/Humanoid/HumanoidImport.h"
+#include "AssetCore/AssetSave.h"
 #include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
 #include "Serialization/JsonRead.h"
 #include "Types/PathUtils.h"
 
+#include <atomic>
 #include <format>
-#include <fstream>
 #include <iterator>
 #include <string>
 #include <string_view>
@@ -79,7 +80,7 @@ bool RetargetMap::Load()
     String text;
     if (!ReadFileTextShared(GetPath(), text))
     {
-        Logger::Log::Error("RetargetMap: cannot open '{}'", GetPath().string());
+        Logger::Log::Error("RetargetMap: cannot open '{}'", PathToNativeUtf8(GetPath()));
         SetState(AssetState::Failed);
         return false;
     }
@@ -112,15 +113,12 @@ bool RetargetMap::SaveToData(Vector<uint8>& outData) const
 
 bool RetargetMap::SaveToPath(const std::filesystem::path& path) const
 {
-    std::ofstream file(path, std::ios::binary | std::ios::trunc);
-    if (!file.is_open())
-    {
-        Logger::Log::Error("RetargetMap: cannot open '{}' for write", path.string());
-        return false;
-    }
-    const std::string serialized = SerializeJson();
-    file.write(serialized.data(), static_cast<std::streamsize>(serialized.size()));
-    return file.good();
+    return LogFailedSave("RetargetMap", path, ReplaceAssetFile(*this, path, SerializeJson()));
+}
+
+SaveResult RetargetMap::Save() const
+{
+    return ReplaceAssetFile(*this, GetPath(), SerializeJson());
 }
 
 std::shared_ptr<RetargetMap> RetargetMap::BuildDefault(const ::GameEngine::GUID& guid,
@@ -234,13 +232,21 @@ bool RetargetMap::ParseJson(const std::string& text)
     if (reader.Refused())
         return Refuse(reader.Refusal());
 
+    m_BuildStamp = NextBuildStamp();
+    KeepSourceContent(text);
     SetState(AssetState::Loaded);
     return true;
 }
 
+uint64 RetargetMap::NextBuildStamp()
+{
+    static std::atomic<uint64> s_Next{1};
+    return s_Next.fetch_add(1, std::memory_order_relaxed);
+}
+
 bool RetargetMap::Refuse(std::string_view reason)
 {
-    Logger::Log::Error("RetargetMap: '{}' is not loaded: {}", GetPath().generic_string(), reason);
+    Logger::Log::Error("RetargetMap: '{}' is not loaded: {}", PathToUtf8(GetPath()), reason);
     Unload();
     SetState(AssetState::Failed);
     return false;

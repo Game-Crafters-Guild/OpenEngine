@@ -71,7 +71,7 @@ const std::string kCodexToPick = "the codex program";
 
 // The panel's fix for a wrong or missing Claude Code: the place of the field first.
 const std::string kClaudePanelFix = "The Claude Code executable field is in Settings > AI Assistant: pick " +
-                                    kClaudeToPick + " there, or install it from claude.com/claude-code.";
+                                    kClaudeToPick + " there, or install Claude Code from claude.com/claude-code.";
 } // namespace
 
 TEST(CliSessionProviderTests, ClaudeTurnArgumentsAreTheDesignCommandLine)
@@ -473,9 +473,24 @@ TEST(CliSessionProviderTests, LoginStepsShowTheMethodAndNeverTheAccountOrAKey)
         const SetupStatus codex = CodexSessionProvider(FakeCli(), {}).CheckSetup(cancel, SetupSurface::SettingsPage, {});
         ASSERT_EQ(codex.Steps.size(), 2u);
         EXPECT_EQ(codex.Steps[1].State, SetupStepState::Failed);
-        EXPECT_EQ(codex.Steps[1].Found, "Not logged in.");
+        EXPECT_EQ(codex.Steps[1].Found, "Signed out.");
         EXPECT_EQ(codex.Steps[1].Fix, "Run \"codex login\" in a terminal, then click Check again.");
     }
+}
+
+// Codex's login status reads as a missing login only when the program says "Not logged in"; another
+// failed status is not a missing login, and its fix is to run the command in a terminal.
+TEST(CliSessionProviderTests, CodexReadsNotLoggedInOnlyWhenTheProgramSaysSo)
+{
+    ScopedEnvironmentVariable mode("FAKE_AGENT_CLI_MODE", "no-login-status");
+    const CancelToken cancel;
+
+    const SetupStatus codex = CodexSessionProvider(FakeCli(), {}).CheckSetup(cancel, SetupSurface::SettingsPage, {});
+
+    ASSERT_EQ(codex.Steps.size(), 2u);
+    EXPECT_EQ(codex.Steps[1].State, SetupStepState::Failed);
+    EXPECT_EQ(codex.Steps[1].Found, "\"codex login status\" printed no login status (exit code 1).");
+    EXPECT_EQ(codex.Steps[1].Fix, "Run \"codex login status\" in a terminal to see the error.");
 }
 
 TEST(CliSessionProviderTests, TheLoginCheckRunsWithoutTheKeySoItReportsTheLogin)
@@ -581,7 +596,7 @@ TEST(CliSessionProviderTests, CheckSetupFailsALoggedOutClaudeWithTheLoginCommand
     EXPECT_EQ(status.Steps[0].State, SetupStepState::Passed);
     EXPECT_EQ(status.Steps[1].Name, "Logged in");
     EXPECT_EQ(status.Steps[1].State, SetupStepState::Failed);
-    EXPECT_EQ(status.Steps[1].Found, "Not logged in.");
+    EXPECT_EQ(status.Steps[1].Found, "Signed out.");
     EXPECT_EQ(status.Steps[1].Fix, "Run \"claude auth login\" in a terminal, then click Check again.");
     EXPECT_EQ(status.FirstProblem(), &status.Steps[1]);
 }
@@ -598,12 +613,12 @@ TEST(CliSessionProviderTests, TheLoginFixNamesTheCheckOfThePlaceItShowsIn)
 
     ASSERT_EQ(notice.Steps.size(), 2u);
     ASSERT_EQ(reply.Steps.size(), 2u);
-    EXPECT_EQ(notice.Steps[1].Fix, "Run \"claude auth login\" in a terminal, then click Check.");
+    EXPECT_EQ(notice.Steps[1].Fix, "Run \"claude auth login\" in a terminal, then click Check setup.");
     EXPECT_EQ(reply.Steps[1].Fix, "Run \"claude auth login\" in a terminal, then send the prompt again.");
 }
 
-// The panel's notice offers Set up... and Check: its fix for a missing program names both.
-TEST(CliSessionProviderTests, TheNoticesFixForAMissingProgramNamesSetUpAndCheck)
+// The panel's notice offers Open settings and Check setup: its fix for a missing program names both.
+TEST(CliSessionProviderTests, TheNoticesFixForAMissingProgramNamesOpenSettingsAndCheckSetup)
 {
     const std::string missing = (TestDirectory() / "NoSuchAgentCli.exe").string();
     const CancelToken cancel;
@@ -613,7 +628,7 @@ TEST(CliSessionProviderTests, TheNoticesFixForAMissingProgramNamesSetUpAndCheck)
     ASSERT_FALSE(status.Steps.empty());
     EXPECT_EQ(status.Steps[0].Found, "Claude Code is not at " + missing + ".");
     EXPECT_EQ(status.Steps[0].Fix,
-              "Click Set up to find it, or install it from claude.com/claude-code, then click Check.");
+              "Click Open settings to find it, or install Claude Code from claude.com/claude-code, then click Check setup.");
 }
 
 TEST(CliSessionProviderTests, CheckSetupNamesTheInstallForAMissingExecutableAndNotThePageItIsOn)
@@ -628,7 +643,7 @@ TEST(CliSessionProviderTests, CheckSetupNamesTheInstallForAMissingExecutableAndN
     EXPECT_EQ(program.State, SetupStepState::Failed);
     EXPECT_EQ(program.Found, "Claude Code is not at " + missing + ".");
     EXPECT_EQ(program.Fix,
-              "Click Find it or Browse to pick " + kClaudeToPick + ", or install it from claude.com/claude-code.");
+              "Click Find it or Browse to pick " + kClaudeToPick + ", or install Claude Code from claude.com/claude-code.");
     EXPECT_EQ(program.Found.find("Settings"), std::string::npos);
     EXPECT_EQ(status.Steps[1].State, SetupStepState::Waiting);
 }
@@ -666,7 +681,7 @@ TEST(CliSessionProviderTests, AMissingProgramUnderTheDesktopAppFolderGetsTheDesk
     EXPECT_EQ(program.State, SetupStepState::Failed);
     EXPECT_EQ(program.Found, "Claude Code is not at " + missing + ".");
     EXPECT_EQ(program.Fix, "Click Find it or Browse to pick " + kClaudeToPick +
-                               ", or install it from claude.com/claude-code. The Claude desktop app is a different "
+                               ", or install Claude Code from claude.com/claude-code. The Claude desktop app is a different "
                                "program: it cannot run the editor's AI Assistant.");
 }
 
@@ -698,7 +713,7 @@ TEST(CliSessionProviderTests, ALoggedOutSessionRefusesTheTurnWithTheFix)
 
     EXPECT_EQ(events.Result.Outcome, TurnOutcome::Failed);
     EXPECT_TRUE(events.Result.NotReady);
-    EXPECT_EQ(events.Result.Error, "Not logged in. Run \"codex login\" in a terminal, then send the prompt again.");
+    EXPECT_EQ(events.Result.Error, "Signed out. Run \"codex login\" in a terminal, then send the prompt again.");
 }
 
 // A reply whose text comes in two blocks around a tool call (issue #3435): the second block

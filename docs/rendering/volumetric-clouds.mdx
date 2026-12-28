@@ -1,0 +1,81 @@
+---
+title: Volumetric clouds
+description: The Volumetric Clouds effect, clouds with volume that the sun and the sky light, how to set their light, and the shadows that they cast on the world.
+---
+
+The **Volumetric Clouds** effect draws clouds with volume: they cover each other, the sun lights them from its side, and the camera can fly among them. Add it to an entity that carries a **Post Process Volume**. Pick a **Preset** for a kind of sky, then change single fields. For a flat layer that costs less, use the **Atmospheric Cloud Layer**.
+
+## Presets
+
+Each preset is a whole sky. A pick sets every field of the effect except the ones that name no sky: whether the effect is on, the shadows on the world, the scroll offsets, and **Time Scale**.
+
+| Preset | The sky |
+|---|---|
+| Fair Weather Cumulus | Scattered puffs with flat undersides. A new **Volumetric Clouds** effect starts with it. |
+| Altocumulus (Mackerel) | A high sheet of many small cells. |
+| Stratus Overcast | Broad gray banks from horizon to horizon. |
+| Thunderhead | A few huge, deep clouds with dark bases. |
+| Cirrus Veil | Thin streaks of ice high up. |
+| Broken Ceiling | A low, dark ceiling with gaps. |
+| Cumulus Field | Many small, ragged clouds that reach far toward the horizon, with a long step. A new scene starts with it. |
+
+## The clouds of a new scene
+
+A scene from **File > New Scene** and the project templates **Blank** and **Basic 3D** open at 16:30 with the **Cumulus Field** preset on their global **Post Process Volume**. The clouds cast no shadows on the world, so the light on an object does not change while they pass.
+
+Each value of this light is in the scene, where you can change it:
+
+- For a bare sky, click the dot on the section header of **Volumetric Clouds** in the volume's Inspector, or remove the component.
+- For another hour, change **Time of Day** on the **Sky Environment**. **IBL intensity** is 1.3 there, for brighter shade.
+- The volume also has a light **Color Grade** (**Contrast** 1.05 and **Saturation** 1.1) and a faint [bloom](bloom.mdx). Turn them off in the same way as the clouds. The grade is one more full-screen pass in each view. The pass does not run when the grade is off or all its values are neutral, unless a color filter or a LUT at **Grade** uses the same pass.
+
+## What the clouds cost
+
+The clouds cost the graphics card time in each view that shows them, and the time grows with the number of pixels in the sky. Three fields set most of it:
+
+- **Step Size** is the distance between two samples along a view ray. A longer step costs less and loses fine shapes.
+- **Light Steps** is the number of samples from each point toward the sun. The samples lie closer together near the point, and the last one lies within one **Thickness** of it, so a low sun gets as fine a shade as a high one. They leave out the detail noise, which shapes the edges that you see and the shadows on the world. Fewer samples cost less and give a coarser shade inside a cloud.
+- **Thickness** and **Radius** set how long a ray is in the layer. A ray takes at most 256 steps: when its way is longer, the step grows.
+
+On an Apple M5 Pro at 1920 x 1080 with 4 samples, the clouds of a new scene add about 3.7 ms to a frame, and a new **Volumetric Clouds** effect adds about 2.7 ms. A weaker graphics card is not measured. For more gray shade on the dark sides of the clouds of a new scene, set **Step Size** to 26 and **Light Steps** to 4. This adds about 1 ms.
+
+## How the clouds are lit
+
+A cloud has two lights.
+
+- **The sun** is the scene's main directional light, with its color and its intensity. **Base Brightness** scales it. Light that enters a cloud scatters many times before it comes out, so a cloud is bright well below its sunlit side. **Multiple Scattering** sets how much of that light is counted: at 1 a thick cloud goes softly from bright to dark, and the thin rim away from the sun is a little darker than the body. At 0 only light that scattered once counts, and **Darkness Threshold** is the least light that a point in the shade receives. At 1 that floor has no part.
+- **The sky and the ground** light a cloud from above and from below. The colors come from the view's image-based light, which the **Sky Environment** bakes, so they follow the time of day. A point with much cloud overhead takes less of it. **Sky Lighting** sets the strength; 0 turns it off. A scene with no image-based light has none.
+
+## Set the light
+
+| You see | Change |
+|---|---|
+| The clouds are flat white | Lower **Base Brightness**. A sunlit cloud is about as bright as white paper in the same sun at 0.3; well above it the sunlit side reaches white and shows no shape. |
+| The undersides are too dark | Raise **Sky Lighting**, or lower **Sun Absorption**. |
+| The clouds have no dark side | Raise **Sun Absorption**, or lower **Sky Lighting**. |
+| The scene needs light that scattered once, from the sun alone | Set **Multiple Scattering** and **Sky Lighting** to 0. |
+
+## Shadows on the world
+
+Turn on **Cast Shadows** and the clouds shade what lies under them: the ground, the water, plants and characters. The shadows have the shape of the clouds in the sky and travel with the same wind. They are off at first.
+
+- **Shadow Strength** is how much of the light that the clouds hold back the world loses. At 1 the ground under a thick cloud gets no direct sun, only the light of the sky.
+- **Shadow Distance** is how far from the viewer the shadows reach, 4000 m at first. One map of 512 by 512 texels covers it, so a shorter distance gives finer shadows. They fade out over the last fifth.
+
+The shadows come from the scene's main directional light, and only while that light has **Casts Shadows** on. Near the horizon its rays cross the clouds far outside the map, so the shadows fade out between 12 and 3 degrees of height, and a lower sun casts none. A shadow also ends where the sun's rays leave the clouds' **Radius**: at a low sun the rays that reach the viewer cross the layer outside the clouds, so with the default Radius of 9000 m the shadows near the viewer end at about 7 degrees. A mountain top inside the layer takes the shadow of the part above it, and what stands above the clouds takes none.
+
+| They shade | They do not shade |
+|---|---|
+| Lit surfaces, the terrain and its grass, lit particles, the ocean, light that shines through thin objects, the sunlight in the volumetric fog, the shadow catcher | Other directional lights, the sunlight that global illumination bounces (DDGI and the world radiance cache), the height fog, the volumetric fog beyond its froxel range, the light shafts and the caustics under water, the ocean's spray, the ocean's planar mirror, the glare of the sun |
+
+Global illumination traces the sun by itself: a surface under a cloud bounces the full sun, so shaded ground lights its surroundings a little more than it should. The shadow debug views show the clouds' share with the scene's shadow, except the view that isolates the contact shadow.
+
+The map is drawn again each frame, for every view that shows the clouds. With **Cast Shadows** off there is no map and no pass. The web renderer has no cloud shadows, and neither has a device without bindless textures.
+
+:::caution[Custom render pipelines]
+The march draws one pixel of each 2x2 block of the view, the next one each frame, and `VolumetricCloudsResolve` puts the view together from them by depth: the `CloudMarch` resource has the extent 0.5 by 0.5, and the resolve reads `uDepth`. Copy both with their resources.
+
+`VolumetricCloudsParamsUpload` publishes the environment's irradiance cube under the name in its `skyIrradiance` field, and `VolumetricCloudsComposite` reads it as `uSkyIrradiance`. Under the name in its `sceneDepth` field it publishes the depth that the clouds stand behind: the view's depth with the water's surface in it, so a camera under water sees no clouds in front of the surface. The three cloud passes read it as `uDepth`. Copy all four passes from `Engine/Assets/RenderPipelines/ForwardPlus.rendergraph` into a pipeline of your own, with `VolumetricCloudsParamsUpload` after the ocean's `OceanUnderwater` step: before it, the clouds get the depth without the water.
+
+The shadows on the world need the pass `VolumetricCloudsShadow`. It reads the clouds' noise, so the four passes `CloudShapeNoiseBake` to `CloudDetailNoiseNormalize` stand before it, and it stands before the passes that shade. Without the pass the clouds cast no shadow.
+:::

@@ -29,6 +29,7 @@ bool SyncLayerContentsScale(void* glfwWindow, CA::MetalLayer* layer);
 
 // Properties metal-cpp's CAMetalLayer header does not expose.
 void SetLayerDisplaySyncEnabled(CA::MetalLayer* layer, bool enabled);
+bool IsLayerDisplaySyncEnabled(CA::MetalLayer* layer);
 void SetLayerMaximumDrawableCount(CA::MetalLayer* layer, unsigned long count);
 
 // EDR output config: extended-dynamic-range compositing plus an extended

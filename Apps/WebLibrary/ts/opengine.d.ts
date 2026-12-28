@@ -31,7 +31,7 @@ export type AddableComponentType<T extends object = object> = ComponentType<T> &
 /**
  * A live view of one component on one entity. Every property read calls into the engine and
  * every assignment writes through to it; nothing is cached, so a change made by the engine
- * (physics, animation, the sky) is what the next read returns. Tuple and object fields read
+ * (an animation, the sky) is what the next read returns. Tuple and object fields read
  * as fresh values: assign the whole value to change them.
  */
 export type ComponentView<T extends object> = T;
@@ -153,6 +153,11 @@ export interface AnimationView {
     play(clipName: string, options?: { speed?: number }): void;
     /** Holds the model at its current pose; `play` resumes. */
     pause(): void;
+    /**
+     * The time in seconds of the clip that plays now, read from the engine at each read. Throws
+     * until a clip plays.
+     */
+    readonly time: number;
 }
 
 /** A handle on one engine entity. */

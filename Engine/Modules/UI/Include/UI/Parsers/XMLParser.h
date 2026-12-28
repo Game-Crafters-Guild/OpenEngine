@@ -1,5 +1,6 @@
 #pragma once
 
+#include <filesystem>
 #include <memory>
 #include <string>
 #include "UI/UIElement.h"
@@ -20,8 +21,9 @@ public:
                                       std::unique_ptr<UIElement>& outRoot,
                                       const std::string& sourceName);
 
-    // Parse a file on disk into a UIElement tree. Returns false on IO or parse error.
-    static bool ParseLayoutFromFile(const std::string& path,
+    // Parse a layout file into a UIElement tree: a packed file from the mounted content, any other path from the disk.
+    // Returns false on a read or parse error.
+    static bool ParseLayoutFromFile(const std::filesystem::path& path,
                                     std::unique_ptr<UIElement>& outRoot);
 
     // Parse an XML string into a lightweight UITemplateNode tree. Template trees
@@ -36,7 +38,7 @@ public:
                                               std::unique_ptr<UITemplateNode>& outRoot,
                                               const std::string& sourceName);
 
-    static bool ParseLayoutTemplateFromFile(const std::string& path,
+    static bool ParseLayoutTemplateFromFile(const std::filesystem::path& path,
                                             std::unique_ptr<UITemplateNode>& outRoot);
 };
 

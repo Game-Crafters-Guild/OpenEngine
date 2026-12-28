@@ -53,7 +53,7 @@ struct SkyLightViewState
     std::optional<float> RuleShare;
     /// The share the view drew at the last decision: the rule's, reached at a limited rate (StepSkyLightViewShare).
     float DrawnShare = 0.0f;
-    /// The camera's eye and the animation clock's time at the last decision, for the rate and the cut test.
+    /// The camera's eye and the real clock's time at the last decision, for the rate and the cut test.
     Mathematics::WorldPosition Eye{};
     double TimeSeconds = 0.0;
     /// The view's world and the planet's center and radius (meters) at the last decision: another is a cut.
@@ -102,6 +102,9 @@ class ImageBasedLightingFeature final : public IRenderFeature
     // Forwards to the active environment source: a scene-capturing source
     // submits its capture-view culling here.
     void OnScheduleCulling(const FeatureCullingContext& ctx) override;
+    /// Publishes the active source's finished bake (IEnvironmentSource::PublishFinishedBake). Call before the
+    /// frame's draws are emitted: they bind the cubes by handle.
+    void PublishFinishedBake();
 
     // Resources bound into the world pass by RenderServices::ResolvePassResources
     // (gated on MaterialKeyword::IBL), keyed by the GLSL names ge_irradianceCube /
@@ -212,6 +215,23 @@ class ImageBasedLightingFeature final : public IRenderFeature
     {
         return mip < m_PrefilterMipCount ? m_PrefilterStoreViews[mip] : GameEngine::Rendering::TextureViewHandle{};
     }
+    /// The back prefilter and irradiance cubes. A spread bake writes them over several frames while every reader
+    /// samples GetPrefilterCube and GetIrradianceCube; SwapCubes then makes both the front cubes in one step.
+    /// Creates them on first use: one more cube of each size. False on failure.
+    bool EnsureBackCubes();
+    /// The back prefilter cube, invalid before EnsureBackCubes.
+    GameEngine::Rendering::TextureHandle GetPrefilterBackCube() const { return m_PrefilterBackTex; }
+    /// The back irradiance cube and its storage view, invalid before EnsureBackCubes.
+    GameEngine::Rendering::TextureHandle GetIrradianceBackCube() const { return m_IrradianceBackTex; }
+    GameEngine::Rendering::TextureViewHandle GetIrradianceBackStoreView() const { return m_IrradianceBackStoreView; }
+    /// The storage view of mip `mip` of the back prefilter cube, all six faces; invalid past the mip count.
+    GameEngine::Rendering::TextureViewHandle GetPrefilterBackStoreView(uint32_t mip) const
+    {
+        return mip < m_PrefilterMipCount ? m_PrefilterBackStoreViews[mip] : GameEngine::Rendering::TextureViewHandle{};
+    }
+    /// Makes the back cubes the front cubes, and the front cubes the back cubes. Call before the frame's first
+    /// reader binds a cube by handle, and after the frame that finished the back cubes executed.
+    void SwapCubes();
 
     static constexpr uint32_t kNumCaptureFaces = 6;
     // Digest of the source inputs the irradiance/prefilter cubes were last baked
@@ -220,12 +240,8 @@ class ImageBasedLightingFeature final : public IRenderFeature
     uint64_t GetLastBakedDigest() const { return m_LastBakedDigest; }
     void SetLastBakedDigest(uint64_t d) { m_LastBakedDigest = d; }
 
-    // Frames since the last actual rebake. The IBL gen node ticks this every frame
-    // and throttles the 20-pass rebake during an animated day/night cycle so the
-    // low-frequency ambient is not recomputed every frame; a static sky's edit is
-    // not throttled (this counter is already saturated). Reset to 0 on each bake.
-    // kIblRebakeIntervalFrames is the shared cadence floor both environment
-    // sources (sky + scene probe) gate their input-driven rebakes on.
+    // Frames since the last bake. A whole bake waits until this reaches kIblRebakeIntervalFrames; a spread sky
+    // bake takes kSpreadBakeFrames frames, which paces the next one.
     static constexpr uint32_t kIblRebakeIntervalFrames = 8;
     uint32_t GetFramesSinceBake() const { return m_FramesSinceBake; }
     void TickFramesSinceBake() { if (m_FramesSinceBake < 0xFFFFFFFFu) ++m_FramesSinceBake; }
@@ -237,9 +253,9 @@ class ImageBasedLightingFeature final : public IRenderFeature
     }
     // Bakes since the feature was created (any source): a capture is settled once it stops rising.
     uint64_t GetBakeCount() const { return m_BakeCount; }
-    // The eye whose sky the cubes hold: its height in meters over the planet's surface and its unit up,
-    // +Y on a flat planet. The cubes are on world axes; their readers take this up for the zenith. The
-    // sky source sets both where it declares a bake, so the frame that bakes the cubes writes their eye.
+    // The eye whose sky the cubes hold: its height in meters over the planet's surface and its unit up, +Y on a flat
+    // planet. The cubes are on world axes; their readers take this up for the zenith. A whole bake sets both where it
+    // is declared, and a spread bake where it is published, so they always describe the cubes that readers bind.
     float GetSkyBakeEyeAltitude() const { return m_SkyBakeEyeAltitude; }
     const GameEngine::Mathematics::Vector3& GetSkyBakeEyeUp() const { return m_SkyBakeEyeUp; }
     void SetSkyBakeEye(const GameEngine::Mathematics::Vector3& up, float altitudeMeters)
@@ -254,7 +270,7 @@ class ImageBasedLightingFeature final : public IRenderFeature
         GameEngine::Rendering::MaterialKeyword passKeywords, ViewRegistry& views, GameEngine::Rendering::ViewId viewId,
         uint64_t frame, double timeSeconds);
     /// The planet light's share in view `viewId`, 0 to 1: SkyLightViewPlanetShare reached by StepSkyLightViewShare (at
-    /// once after a cut), or the forced light's; once per `frame` (0: each call), `timeSeconds` on the animation clock.
+    /// once after a cut), or the forced light's; once per `frame` (0: each call), `timeSeconds` on the real clock.
     /// 0 without a sphere's sky light or a written ground. Main thread.
     float DecideSkyLightViewShare(ViewRegistry& views, GameEngine::Rendering::ViewId viewId, uint64_t frame,
                                   double timeSeconds);
@@ -287,6 +303,21 @@ class ImageBasedLightingFeature final : public IRenderFeature
   private:
     bool CreateCaptureResources(uint32_t resolution);
     void DestroyCaptureResources();
+    // Creates one prefilter cube of `size` and `mipCount` mips: the texture, its sampled cube view and its
+    // per-mip storage views. False on failure.
+    bool CreatePrefilterCube(uint32_t size, uint32_t mipCount, GameEngine::Rendering::TextureHandle& texture,
+                             GameEngine::Rendering::TextureViewHandle& cubeView,
+                             GameEngine::Rendering::TextureViewHandle (&storeViews)[kMaxPrefilterMipCount]);
+    // Creates one irradiance cube: the texture, its sampled cube view and its storage view. False on failure.
+    bool CreateIrradianceCube(GameEngine::Rendering::TextureHandle& texture,
+                              GameEngine::Rendering::TextureViewHandle& cubeView,
+                              GameEngine::Rendering::TextureViewHandle& storeView);
+    void DestroyIrradianceCube(GameEngine::Rendering::TextureHandle& texture,
+                               GameEngine::Rendering::TextureViewHandle& cubeView,
+                               GameEngine::Rendering::TextureViewHandle& storeView);
+    void DestroyPrefilterCube(GameEngine::Rendering::TextureHandle& texture,
+                              GameEngine::Rendering::TextureViewHandle& cubeView,
+                              GameEngine::Rendering::TextureViewHandle (&storeViews)[kMaxPrefilterMipCount]);
 
     // The state of `viewId`, inserted on first use. The reference is valid until the next insert or erase.
     SkyLightViewState& FindOrAddSkyLightView(GameEngine::Rendering::ViewId viewId);
@@ -320,7 +351,15 @@ class ImageBasedLightingFeature final : public IRenderFeature
     // Per-mip ViewCube sampled views the box-downsample reads (mip 0..N-2).
     GameEngine::Rendering::TextureViewHandle m_EnvCaptureMipSampleViews[kMaxEnvCaptureMipCount]{};
     GameEngine::Rendering::TextureViewHandle m_IrradianceStoreView{};  // View2DArray, diffuse convolve writes
+    // The back irradiance cube (EnsureBackCubes): its sampled cube view and its storage view.
+    GameEngine::Rendering::TextureHandle m_IrradianceBackTex{};
+    GameEngine::Rendering::TextureViewHandle m_IrradianceBackView{};
+    GameEngine::Rendering::TextureViewHandle m_IrradianceBackStoreView{};
     GameEngine::Rendering::TextureViewHandle m_PrefilterStoreViews[kMaxPrefilterMipCount]{}; // per-mip View2DArray
+    // The back prefilter cube (EnsureBackCubes): its sampled cube view and its per-mip storage views.
+    GameEngine::Rendering::TextureHandle m_PrefilterBackTex{};
+    GameEngine::Rendering::TextureViewHandle m_PrefilterBackView{};
+    GameEngine::Rendering::TextureViewHandle m_PrefilterBackStoreViews[kMaxPrefilterMipCount]{};
     uint32_t m_EnvCaptureSize = kDefaultEnvCaptureSize;
     uint32_t m_EnvCaptureMipCount = 9;
     uint32_t m_PrefilterSize = kDefaultEnvCaptureSize;

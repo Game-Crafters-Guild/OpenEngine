@@ -1,8 +1,8 @@
 {
   "name": "miniaudio",
   "version": "0.11.25",
-  "port-version": 1,
-  "description": "Audio playback and capture library written in C, in a single source file, with the libvorbis decoding backend from its extras",
+  "port-version": 2,
+  "description": "Audio playback and capture library written in C, in a single source file, with the libvorbis decoding backend from its extras and the gainer fixes of 0.11.26",
   "homepage": "https://github.com/mackron/miniaudio",
   "license": "Unlicense OR MIT-0"
 }

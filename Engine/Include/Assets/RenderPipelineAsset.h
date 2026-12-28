@@ -55,6 +55,8 @@ public:
     uint64_t GetSourceHash() const { return m_SourceHash; }
 
 private:
+    // Parses `text`, the content of the file, and sets the state.
+    bool AdoptText(const std::string& text);
     bool ParseFromText(const std::string& text, const std::filesystem::path& sourcePathForRelativeErrors);
 
     RenderPipelineDocument m_Doc{};

@@ -10,6 +10,7 @@
 
 #include <gtest/gtest.h>
 
+#include "Engine/Rendering/Playback/Playback.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "ECSModules/Rendering/Systems/AnimationSystem.h"
 #include "ECSModules/Rendering/Systems/MorphTargetSystem.h"
@@ -174,16 +175,14 @@ TEST(ExtractionStampAuditTests, IdleAnimatedSceneDoesNotStampProbedColumns)
         morphSystem.Update(world, kDt);
     }
 
-    // Liveness: the systems really visited their chunks. AnimatorRef and
-    // MorphTargetWeights are genuine per-frame write columns, so their
-    // stamps prove the dispatches ran (and playback advanced).
-    EXPECT_GT(VisitedSince<Components::AnimatorRef>(world, gate), 0u)
-        << "AnimationSystem did not visit the skinned entity - the audit is vacuous";
+    // Liveness: the systems really visited their chunks. MorphTargetWeights is a genuine per-frame write column, so
+    // its stamp proves the dispatch ran; the clip time read from the playback clock proves playback advanced.
     EXPECT_GT(VisitedSince<Components::MorphTargetWeights>(world, gate), 0u)
         << "MorphTargetSystem did not visit the morph entity - the audit is vacuous";
-    const auto* animAfter = world.GetComponent<Components::AnimatorRef>(skinned.GetHandle());
-    ASSERT_NE(animAfter, nullptr);
-    EXPECT_GT(animAfter->Time, 0.0f) << "clip is not actually playing";
+    EXPECT_GT(Engine::Renderer::Playback::ClipTimeOf(world, skinned.GetHandle()), 0.0f)
+        << "clip is not actually playing";
+    EXPECT_EQ(VisitedSince<Components::AnimatorRef>(world, gate), 0u)
+        << "an idle frame write-granted AnimatorRef - the clip time is the clock's, not a field of the part";
 
     // The lock: all three probe columns stayed quiet across the idle frames.
     EXPECT_EQ(VisitedSince<Components::MeshRenderer>(world, gate), 0u)

@@ -1,4 +1,5 @@
 #include "GameView/GameViewController.h"
+#include "VideoEncodeTestChannel.h"
 
 #include <gtest/gtest.h>
 
@@ -21,7 +22,8 @@ GameViewController::RecordWindowState MakeInputs(bool panelVisible)
 // never recorded, before or after the window shows.
 TEST(GameViewRecordRouteTests, AHiddenPanelIsNotRecorded)
 {
-    const GameViewController controller{nullptr, nullptr};
+    Video::Tests::TestEncodeChannel encode;
+    const GameViewController controller{nullptr, encode.Channel, nullptr};
     EXPECT_EQ(controller.ChooseRecordRoute(MakeInputs(false)), Route::Quiet);
 }
 
@@ -29,12 +31,14 @@ TEST(GameViewRecordRouteTests, AHiddenPanelIsNotRecorded)
 // records the view on its first visible frame.
 TEST(GameViewRecordRouteTests, AVisiblePanelIsRecordedOnItsFirstFrame)
 {
-    const GameViewController controller{nullptr, nullptr};
+    Video::Tests::TestEncodeChannel encode;
+    const GameViewController controller{nullptr, encode.Channel, nullptr};
     EXPECT_EQ(controller.ChooseRecordRoute(MakeInputs(true)), Route::Visible);
 }
 
 TEST(GameViewRecordRouteTests, NoPanelRecordsNothing)
 {
-    const GameViewController controller{nullptr, nullptr};
+    Video::Tests::TestEncodeChannel encode;
+    const GameViewController controller{nullptr, encode.Channel, nullptr};
     EXPECT_EQ(controller.ChooseRecordRoute(GameViewController::RecordWindowState{}), Route::None);
 }

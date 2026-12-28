@@ -26,7 +26,7 @@
 
 #include "UI/Controls/TextField.h"
 #include "UI/Controls/TextArea.h"
-#include "UI/Interaction/FocusQueries.h"
+#include "UI/Interaction/InputQueries.h"
 #include "UI/Controls/FloatField.h"
 #include "UI/Controls/ScrollView.h"
 #include "UI/Controls/Dropdown.h"
@@ -1964,6 +1964,105 @@ TEST(UIManagerFocusTests, DisabledAndHiddenSkippedInTabOrder)
     EXPECT_EQ(ui.GetFocusedElementId(), std::string("tf4"));
 }
 
+static std::unique_ptr<Button> MakeTabStop(const std::string& id)
+{
+    auto button = std::make_unique<Button>();
+    button->SetId(id);
+    return button;
+}
+
+// A dialog #<id> that can have the focus itself, with the buttons #<id>-cancel and #<id>-confirm.
+static std::unique_ptr<UIElement> MakeDialogOfTwoButtons(const std::string& id)
+{
+    auto dialog = std::make_unique<UIElement>();
+    dialog->SetId(id);
+    dialog->SetFocusable(true);
+    dialog->SetOverlayLayer(OverlayLayer::BlockingDialog);
+    dialog->AddChild(MakeTabStop(id + "-cancel"));
+    dialog->AddChild(MakeTabStop(id + "-confirm"));
+    return dialog;
+}
+
+static std::string FocusAfterTab(UIManager& ui, int mods = 0)
+{
+    ui.OnKey(Input::kKeyCode_Tab, Input::kKeyActionPress, mods);
+    return ui.GetFocusedElementId();
+}
+
+TEST(UIManagerFocusTests, TabGoesRoundTheStopsOfADialog)
+{
+    auto* dev = SharedHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "Device init failed";
+    for (const bool isInPanel : {false, true})
+    {
+        SCOPED_TRACE(isInPanel ? "the dialog of a docked panel" : "the dialog of the window");
+        auto root = std::make_unique<UIElement>();
+        if (isInPanel)
+            root->AddClass("panel");
+        root->AddChild(MakeTabStop("behind"));
+        root->AddChild(MakeDialogOfTwoButtons("ask"));
+        UIManager ui(dev);
+        ui.SetRoot(std::move(root));
+        ui.SetFocusById("ask");
+
+        EXPECT_EQ(FocusAfterTab(ui), "ask-cancel");
+        EXPECT_EQ(FocusAfterTab(ui), "ask-confirm");
+        EXPECT_EQ(FocusAfterTab(ui), "ask-cancel");
+        EXPECT_EQ(FocusAfterTab(ui, Input::kModShift), "ask-confirm");
+        EXPECT_EQ(FocusAfterTab(ui, Input::kModShift), "ask-cancel");
+    }
+}
+
+// A press on the text of a dialog leaves no element with the focus, and so does a dialog that closes over another one.
+TEST(UIManagerFocusTests, TabWithoutAFocusStartsInTheOpenDialogOnTop)
+{
+    auto* dev = SharedHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "Device init failed";
+    auto root = std::make_unique<UIElement>();
+    root->AddChild(MakeDialogOfTwoButtons("lower"));
+    root->AddChild(MakeDialogOfTwoButtons("upper"));
+    root->AddChild(MakeTabStop("behind"));
+    UIElement& window = *root;
+    UIManager ui(dev);
+    ui.SetRoot(std::move(root));
+
+    ui.ClearFocus();
+    EXPECT_EQ(FocusAfterTab(ui), "upper-cancel");
+    ui.ClearFocus();
+    EXPECT_EQ(FocusAfterTab(ui, Input::kModShift), "upper-confirm");
+
+    window.FindById("upper"_sid)->SetEnabled(false);
+    ui.ClearFocus();
+    EXPECT_EQ(FocusAfterTab(ui), "lower-cancel");
+
+    window.FindById("lower"_sid)->SetEnabled(false);
+    ui.ClearFocus();
+    EXPECT_EQ(FocusAfterTab(ui), "behind") << "no dialog is open";
+}
+
+TEST(UIManagerFocusTests, TabStaysInADialogWithoutAStop)
+{
+    auto* dev = SharedHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "Device init failed";
+    auto root = std::make_unique<UIElement>();
+    root->AddChild(MakeTabStop("behind"));
+    auto dialog = std::make_unique<UIElement>();
+    dialog->SetId("dialog");
+    dialog->SetFocusable(true);
+    dialog->SetOverlayLayer(OverlayLayer::BlockingDialog);
+    root->AddChild(std::move(dialog));
+    UIManager ui(dev);
+    ui.SetRoot(std::move(root));
+    ui.SetFocusById("dialog");
+
+    EXPECT_TRUE(ui.OnKey(Input::kKeyCode_Tab, Input::kKeyActionPress, 0));
+
+    EXPECT_EQ(ui.GetFocusedElementId(), "dialog");
+}
+
 TEST(UIManagerFocusTests, TabIndexAndFocusableFromXml)
 {
     auto* dev = SharedHeadlessDevice();
@@ -2964,8 +3063,8 @@ TEST(UIManagerOrderTests, DropdownPopupClickDoesNotMoveUnderlyingSlider)
 		    // Open the UI-mode popup.
 		    dd->OpenMenuUi();
 		
-		    // Run another update so Yoga + post-layout convergence and auto-size pass run
-		    // with the "open" classes applied.
+		    // Run another update so Yoga and post-layout convergence run with the
+		    // "open" classes applied.
 		    ui.Update(0.0f, /*interactive=*/true);
 		    DriveUiRender(ui, rg);
 		
@@ -3000,8 +3099,7 @@ TEST(UIManagerOrderTests, DropdownPopupClickDoesNotMoveUnderlyingSlider)
 		
 		    // The popup must have non-zero size, but it should not stretch to the
 		    // full height of the root container. This catches regressions where Yoga
-		    // gives an over-large height and the absolute auto-size pass fails to
-		    // shrink it to the bounding box of its items.
+		    // gives the absolute auto-sized popup more height than its items need.
 		    EXPECT_GT(items->GetLayoutHeight(), 0.0f);
 		    EXPECT_GT(items->GetLayoutWidth(), 0.0f);
 		    EXPECT_LT(items->GetLayoutHeight(), r->GetLayoutHeight());

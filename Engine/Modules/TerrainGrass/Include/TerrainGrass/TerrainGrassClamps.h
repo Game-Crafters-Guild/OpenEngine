@@ -27,9 +27,6 @@
 namespace GameEngine::TerrainGrass
 {
 
-// A gust scale of zero divides in the wind noise lookup; this is the smallest scale the
-// shader can evaluate, not a taste bound.
-inline constexpr float32 kMinWindGustScale = 0.0001f;
 // Atlas grid bounds. One tile is the degenerate "whole texture is one card" case; the
 // ceiling is the widest grid the card-atlas UV packing addresses.
 inline constexpr uint32 kMinGrassAtlasDimension = 1u;
@@ -70,8 +67,6 @@ inline void ClampFields(Components::TerrainGrass& grass)
     grass.RandomScale = std::max(0.0f, grass.RandomScale);
     grass.LayerIndex = std::min(grass.LayerIndex, Terrain::kMaxTerrainMaterialLayers - 1u);
     grass.MaskThreshold = Math::Clamp01(grass.MaskThreshold);
-    grass.WindGustSpeed = std::max(0.0f, grass.WindGustSpeed);
-    grass.WindGustScale = std::max(kMinWindGustScale, grass.WindGustScale);
     grass.WindStrength = std::max(0.0f, grass.WindStrength);
     grass.WindFlutterAmount = std::max(0.0f, grass.WindFlutterAmount);
     grass.WindFlutterSpeed = std::max(0.0f, grass.WindFlutterSpeed);
@@ -84,6 +79,7 @@ inline void ClampFields(Components::TerrainGrass& grass)
                                    grass.RootFadeStart + Components::kMinTerrainGrassRootFadeSpan, 1.0f);
     grass.GroundingStrength = Math::Clamp01(grass.GroundingStrength);
     grass.GroundTintHeight = std::clamp(grass.GroundTintHeight, Components::kMinTerrainGrassGroundTintHeight, 1.0f);
+    grass.LightBlendHeight = Components::ClampTerrainGrassLightBlendHeight(grass.LightBlendHeight);
     grass.CanopyShade = std::clamp(grass.CanopyShade, 0.0f, kMaxGrassCanopyShade);
     grass.GroundDarkening = std::isfinite(grass.GroundDarkening) ? Math::Clamp01(grass.GroundDarkening) : 0.0f;
     grass.Translucency = std::clamp(grass.Translucency, 0.0f, Components::kMaxTerrainGrassTranslucency);

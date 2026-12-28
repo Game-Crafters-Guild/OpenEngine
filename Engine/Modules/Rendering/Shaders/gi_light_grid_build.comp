@@ -1,0 +1,174 @@
+#version 450
+
+// Builds nested 16x16x16 toroidal light-grid cascades with sphere-AABB and spot cone culling,
+// top-K strongest light retention, moving-light flag propagation, and 30-frame reset cooldown.
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+#define GE_GI_LIGHT_GRID_PARAMS_BINDING 0
+#define GE_GI_LIGHT_GRID_CELL_META_BINDING 1
+#define GE_GI_LIGHT_GRID_CELL_INDICES_BINDING 2
+#define GE_GI_LIGHT_GRID_WRITE_BUFFERS 1
+#include "Includes/gi_light_grid_common.glsl"
+
+layout(std430, set = 0, binding = 3) readonly buffer GILightCullRecords
+{
+    GE_GILightCullRecord ge_giLightCullRecords[];
+};
+
+shared float sCellScores[32 * 64];
+
+bool SpotConeOverlapsSphere(vec3 lightPos, vec3 lightDir, float cosOuter, vec3 sphereCenter, float sphereRadius)
+{
+    vec3 toCenter = sphereCenter - lightPos;
+    float distSq = dot(toCenter, toCenter);
+    if (distSq <= sphereRadius * sphereRadius)
+        return true;
+
+    float proj = dot(toCenter, lightDir);
+    if (cosOuter >= 0.0 && proj < -sphereRadius)
+        return false;
+    if (cosOuter > 0.0)
+    {
+        float sinOuter = sqrt(max(1.0 - cosOuter * cosOuter, 0.0));
+        float perp = sqrt(max(distSq - proj * proj, 0.0));
+        if (perp * cosOuter - proj * sinOuter > sphereRadius)
+            return false;
+    }
+    return true;
+}
+
+void main()
+{
+    uint globalCell = gl_GlobalInvocationID.x;
+    uint cascadeCount = min(GILightGridParams.uGridConfig.x, GE_GI_LIGHT_GRID_MAX_CASCADES);
+    uint totalCells = cascadeCount * GE_GI_LIGHT_GRID_CELLS_PER_CASCADE;
+    if (globalCell >= totalCells)
+        return;
+
+    uint cascade = globalCell / GE_GI_LIGHT_GRID_CELLS_PER_CASCADE;
+    uint localLinear = globalCell - cascade * GE_GI_LIGHT_GRID_CELLS_PER_CASCADE;
+    ivec3 localCoord = ivec3(
+        int(localLinear & 15u),
+        int((localLinear >> 4u) & 15u),
+        int((localLinear >> 8u) & 15u));
+
+    ivec3 originCell = GILightGridParams.uCascadeOrigin[cascade].xyz;
+    ivec3 worldCell = originCell + localCoord;
+    uvec3 wrapped = uvec3(worldCell & ivec3(15));
+    uint cellFlat = cascade * GE_GI_LIGHT_GRID_CELLS_PER_CASCADE +
+                    (wrapped.z * 256u + wrapped.y * 16u + wrapped.x);
+
+    uvec2 prevMeta = ge_giCellMeta[cellFlat];
+    ivec4 prevOrigin = GILightGridParams.uPrevCascadeOrigin[cascade];
+    bool wasValid = (prevOrigin.w != 0) &&
+                    all(greaterThanEqual(worldCell, prevOrigin.xyz)) &&
+                    all(lessThan(worldCell, prevOrigin.xyz + ivec3(16)));
+    uint lastResetFrame = wasValid ? prevMeta.y : 0u;
+    uint resetCount = wasValid ? (prevMeta.x >> 16u) : 0u;
+
+    float cellSize = GILightGridParams.uBaseParams.x * float(1u << cascade);
+    vec3 cellMin = vec3(worldCell) * cellSize;
+    vec3 cellMax = cellMin + vec3(cellSize);
+    vec3 cellCenter = cellMin + vec3(cellSize * 0.5);
+    float cellSphereRadius = cellSize * 0.8660254037844386;
+
+    uint maxLightsPerCell = min(GILightGridParams.uGridConfig.y, 64u);
+    uint cellBase = cellFlat * maxLightsPerCell;
+    uint scoreBase = gl_LocalInvocationID.x * 64u;
+    uint cullCount = GILightGridParams.uLightCounts.x;
+
+    uint count = 0u;
+    float minScore = 0.0;
+    uint minSlot = 0u;
+    bool hasMoving = false;
+    bool anyStepped = false;
+    bool overflowed = false;
+
+    for (uint i = 0u; i < cullCount; ++i)
+    {
+        GE_GILightCullRecord rec = ge_giLightCullRecords[i];
+        float range = rec.PosRange.w;
+        if (range <= 0.0)
+            continue;
+
+        vec3 lightPos = rec.PosRange.xyz;
+        vec3 closest = clamp(lightPos, cellMin, cellMax);
+        vec3 delta = lightPos - closest;
+        float distSq = dot(delta, delta);
+        if (distSq > range * range)
+            continue;
+
+        if (rec.LightType == 2u &&
+            !SpotConeOverlapsSphere(lightPos, rec.DirSpotCosOuter.xyz, rec.DirSpotCosOuter.w,
+                                    cellCenter, cellSphereRadius))
+        {
+            continue;
+        }
+
+        if ((rec.Flags & GE_GI_LIGHT_FLAG_STEPPED) != 0u)
+            anyStepped = true;
+        if ((rec.Flags & GE_GI_LIGHT_FLAG_TOMBSTONE) != 0u)
+            continue;
+        if ((rec.Flags & GE_GI_LIGHT_FLAG_MOVING) != 0u)
+            hasMoving = true;
+
+        float luma = dot(max(rec.ColorMean.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+        float power = max(rec.ColorMean.w, 0.0) * max(luma, 1.0e-4);
+        float dist = sqrt(distSq);
+        float distNorm = dist / max(range, 0.001);
+        float rangeAtten = max(1.0 - distNorm * distNorm, 0.0);
+        rangeAtten *= rangeAtten;
+        float safeDist = max(dist, 1.0);
+        float score = power * rangeAtten / (safeDist * safeDist);
+
+        if (count < maxLightsPerCell)
+        {
+            ge_giCellIndices[cellBase + count] = rec.LightIndex;
+            sCellScores[scoreBase + count] = score;
+            if (count == 0u || score < minScore)
+            {
+                minScore = score;
+                minSlot = count;
+            }
+            ++count;
+        }
+        else if (maxLightsPerCell > 0u)
+        {
+            overflowed = true;
+            if (score > minScore)
+            {
+                ge_giCellIndices[cellBase + minSlot] = rec.LightIndex;
+                sCellScores[scoreBase + minSlot] = score;
+                minScore = sCellScores[scoreBase];
+                minSlot = 0u;
+                for (uint s = 1u; s < maxLightsPerCell; ++s)
+                {
+                    float candidate = sCellScores[scoreBase + s];
+                    if (candidate < minScore)
+                    {
+                        minScore = candidate;
+                        minSlot = s;
+                    }
+                }
+            }
+        }
+    }
+
+    uint frameIndex = GILightGridParams.uGridConfig.z;
+    uint cooldownFrames = GILightGridParams.uLightCounts.z;
+    bool canReset = (lastResetFrame == 0u) || ((frameIndex - lastResetFrame) >= cooldownFrames);
+    bool resetTriggered = anyStepped && canReset;
+    if (resetTriggered)
+    {
+        lastResetFrame = frameIndex;
+        resetCount = min(resetCount + 1u, 65535u);
+    }
+
+    uint metaX = (count & GE_GI_CELL_COUNT_MASK) |
+                 (hasMoving ? GE_GI_CELL_FLAG_MOVING : 0u) |
+                 (resetTriggered ? GE_GI_CELL_FLAG_RESET_THIS_FRAME : 0u) |
+                 (overflowed ? GE_GI_CELL_FLAG_OVERFLOWED : 0u) |
+                 (resetCount << 16u);
+    ge_giCellMeta[cellFlat] = uvec2(metaX, lastResetFrame);
+}

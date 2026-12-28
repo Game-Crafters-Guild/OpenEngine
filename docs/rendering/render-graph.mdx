@@ -15,7 +15,6 @@ frame is simply not declared.
 | Public API (declare/import/execute) | `Include/Rendering/Core/RenderGraph/RGFrame.h` |
 | Core IR (cull, schedule, barriers) | `Include/Rendering/Core/RenderGraph/RGGraph.h` |
 | Pools and upload ring | `RGResourcePool.h`, `RGTransientPool.h`, `RGUploadRing.h` |
-| Design rationale + field comparison | "Render Graph Redesign — Immediate-Mode, Arena-Backed, Queue-Aware", in the support repository |
 | Living usage examples | `Engine/Source/Engine/Rendering/Pipeline/Nodes/`, `Engine/Modules/Rendering/Tests/RenderGraph/` |
 | Architecture overview | [Rendering architecture](rendering-architecture.mdx) ([The render graph](rendering-architecture.mdx#the-render-graph), [Writing a render pass](rendering-architecture.mdx#writing-a-render-pass-recipes)) |
 
@@ -37,6 +36,10 @@ frame is simply not declared.
   transitively feeding a sink (`MarkOutput` / present / export).
 - **Frame-local ids die with their `RGFrame`.** Never cache `RGTexture`/`RGBuffer` across frames
   without a frame-identity guard.
-- **Queues**: the production default collapses all logical queues onto one graphics submission
-  (`kSingleQueueMap`). Async compute is an explicit opt-in map, not a per-pass accident.
+- **Queues**: a new `RGFrame` collapses all logical queues onto one graphics submission
+  (`kSingleQueueMap`); the editor's and the Player's frame streams map compute to its own queue when
+  the GPU has a separate compute family. A compute pass runs on that queue only when it asks for it
+  (`RequestAsyncCompute()` in its setup) and graphics work runs beside it. Ask only when the pass's
+  work scales with resolution or scene size or takes 0.2 ms or more: each split costs a submission on
+  each side and a semaphore wait.
 - **Execute lambdas capture by value**. They run after declaration returns.

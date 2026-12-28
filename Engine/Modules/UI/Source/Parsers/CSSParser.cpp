@@ -180,6 +180,7 @@ static void ApplyProperty(ResolvedStyle& rs,
     case StylePropertyId::TextAlign:
         rs.Visual.TextAlign = GetValue<TextAlign>(p);
         rs.Visual.HasTextAlign = true;
+        rs.Visual.TextAlignSpecified = true;
         break;
     case StylePropertyId::WordBreak:
         rs.Visual.WordBreak = GetValue<WordBreak>(p);
@@ -284,6 +285,15 @@ static void ApplyProperty(ResolvedStyle& rs,
         break;
     case StylePropertyId::TransformOrigin:
         rs.Visual.TransformOrigin = GetValue<TransformOriginValue>(p);
+        break;
+    case StylePropertyId::ShapeJoin:
+        SetShapeJoin(rs.Visual, GetValue<ShapeJoinValue>(p));
+        break;
+    case StylePropertyId::ShapePart:
+        SetShapePart(rs.Visual, GetValue<ShapePartValue>(p));
+        break;
+    case StylePropertyId::ShapeGroup:
+        SetShapeGroup(rs.Visual, GetValue<ShapeGroupMode>(p));
         break;
     case StylePropertyId::BackgroundTint:
         rs.Visual.BackgroundImage.Tint = GetValue<uint32_t>(p);
@@ -667,6 +677,7 @@ static void CopyPropertyFromStyle(ResolvedStyle& dst,
         break;
     case StylePropertyId::TextAlign:
         dst.Visual.TextAlign = src.Visual.TextAlign;
+        dst.Visual.TextAlignSpecified = src.Visual.TextAlignSpecified;
         if (markSpecified)
             dst.Visual.HasTextAlign = true;
         break;
@@ -772,6 +783,18 @@ static void CopyPropertyFromStyle(ResolvedStyle& dst,
         break;
     case StylePropertyId::TransformOrigin:
         dst.Visual.TransformOrigin = src.Visual.TransformOrigin;
+        break;
+    case StylePropertyId::ShapeJoin:
+    {
+        const ShapeStyle& from = GetShapeStyle(src.Visual.ShapeStyleIndex);
+        SetShapeJoin(dst.Visual, {from.Join, from.RoundPx});
+        break;
+    }
+    case StylePropertyId::ShapePart:
+        SetShapePart(dst.Visual, {GetShapeStyle(src.Visual.ShapeStyleIndex).Part});
+        break;
+    case StylePropertyId::ShapeGroup:
+        SetShapeGroup(dst.Visual, GetShapeStyle(src.Visual.ShapeStyleIndex).Group);
         break;
     case StylePropertyId::BackgroundTint:
         dst.Visual.BackgroundImage.Tint = src.Visual.BackgroundImage.Tint;
@@ -1623,11 +1646,6 @@ struct MatchRec
     uint32_t SheetIndex;
 };
 
-MatchRec MakeMatch(const CSSRule& rule, const Stylesheet& sheet, uint32_t sheetIndex)
-{
-    return MatchRec{&rule, sheet.Origin, rule.Selector.Spec, sheetIndex};
-}
-
 // Cascade order, lowest first: user-agent under everything else, then specificity, then a
 // control's own sheet under an author sheet, then sheet order, then source order within a sheet.
 bool CascadeOrderLess(const MatchRec& a, const MatchRec& b)
@@ -1646,9 +1664,13 @@ bool CascadeOrderLess(const MatchRec& a, const MatchRec& b)
 }
 
 #if GE_DEBUG_INSTRUMENTATION
+MatchRec MakeMatch(const CSSRule& rule, const Stylesheet& sheet, uint32_t sheetIndex)
+{
+    return MatchRec{&rule, sheet.Origin, rule.Selector.Spec, sheetIndex};
+}
+
 // Walks every stylesheet's candidate rules with the *live* matcher
-// (dynamic pseudos resolved against ElementState), mirroring the
-// fallback path in ComputeStyleInto when the rule cache is disabled.
+// (dynamic pseudos resolved against ElementState).
 // Used only by ValidateRuleCacheAgainstLive.
 void CollectLiveMatchesForValidator(const UIElement& el,
                                     std::span<const Stylesheet* const> sheets,
@@ -2099,142 +2121,61 @@ void CSSParser::ComputeStyleInto(ResolvedStyle& out,
     }
     matches.reserve(totalRuleCount);
 
-    // With the rule cache on, the element's cached structural matches replace the walk of every sheet: a rule with
-    // no dynamic pseudo-class applies at once, and one with a dynamic pseudo-class runs the live matcher. Structural
-    // changes invalidate the cache; a miss walks the sheets and builds it.
-    if (CSSParser::IsRuleCacheEnabled())
+    // The element's cached structural matches replace a walk of every sheet: a rule with no dynamic pseudo-class
+    // applies at once, and one with a dynamic pseudo-class runs the live matcher. Structural changes invalidate
+    // the cache; a miss walks the sheets and builds it.
+    if (!el.IsRuleCacheValid())
+        BuildRuleCache(el, sheets, sheetIndices);
+
+    // The pseudo-state bits come from every cached rule, matched now or not: an element with no HoverRules bit
+    // has no rule that hover can change, so the dirty mark for hover can be skipped. The apply loop below adds
+    // the same bits again for the matched rules only.
+    const bool wantPredicate = (outMatchedPseudoStates != nullptr);
+
+    for (const UIElement::CachedMatchedRule& cm : el.GetCachedMatchedRules())
     {
-        if (!el.IsRuleCacheValid())
-            BuildRuleCache(el, sheets, sheetIndices);
-
-        // The pseudo-state bits come from every cached rule, matched now or not: an element with no HoverRules bit
-        // has no rule that hover can change, so the dirty mark for hover can be skipped. The apply loop below adds
-        // the same bits again for the matched rules only.
-        const bool wantPredicate = (outMatchedPseudoStates != nullptr);
-
-        for (const UIElement::CachedMatchedRule& cm : el.GetCachedMatchedRules())
+        if (!cm.rule)
+            continue;
+        if (wantPredicate && cm.hasDynamicPseudo)
         {
-            if (!cm.rule)
-                continue;
-            if (wantPredicate && cm.hasDynamicPseudo)
+            for (const SelectorTerm& term : cm.rule->Selector.Terms)
             {
-                for (const SelectorTerm& term : cm.rule->Selector.Terms)
+                for (const PseudoClass& pseudo : term.Selector.Pseudos)
                 {
-                    for (const PseudoClass& pseudo : term.Selector.Pseudos)
+                    switch (pseudo.PseudoKind)
                     {
-                        switch (pseudo.PseudoKind)
-                        {
-                            case PseudoClass::Kind::Hover:        matchedPseudoBits |= UIElement::HoverRules;        break;
-                            case PseudoClass::Kind::Active:       matchedPseudoBits |= UIElement::ActiveRules;       break;
-                            case PseudoClass::Kind::Focus:        matchedPseudoBits |= UIElement::FocusRules;        break;
-                            case PseudoClass::Kind::FocusVisible: matchedPseudoBits |= UIElement::FocusVisibleRules; break;
-                            case PseudoClass::Kind::FocusWithin:  matchedPseudoBits |= UIElement::FocusWithinRules;  break;
-                            case PseudoClass::Kind::Disabled:     matchedPseudoBits |= UIElement::DisabledRules;     break;
-                            case PseudoClass::Kind::Enabled:      matchedPseudoBits |= UIElement::EnabledRules;      break;
-                            case PseudoClass::Kind::Checked:      matchedPseudoBits |= UIElement::CheckedRules;      break;
-                            case PseudoClass::Kind::Custom:       matchedPseudoBits |= UIElement::CustomStateRules;  break;
-                            default: break;
-                        }
+                        case PseudoClass::Kind::Hover:        matchedPseudoBits |= UIElement::HoverRules;        break;
+                        case PseudoClass::Kind::Active:       matchedPseudoBits |= UIElement::ActiveRules;       break;
+                        case PseudoClass::Kind::Focus:        matchedPseudoBits |= UIElement::FocusRules;        break;
+                        case PseudoClass::Kind::FocusVisible: matchedPseudoBits |= UIElement::FocusVisibleRules; break;
+                        case PseudoClass::Kind::FocusWithin:  matchedPseudoBits |= UIElement::FocusWithinRules;  break;
+                        case PseudoClass::Kind::Disabled:     matchedPseudoBits |= UIElement::DisabledRules;     break;
+                        case PseudoClass::Kind::Enabled:      matchedPseudoBits |= UIElement::EnabledRules;      break;
+                        case PseudoClass::Kind::Checked:      matchedPseudoBits |= UIElement::CheckedRules;      break;
+                        case PseudoClass::Kind::Custom:       matchedPseudoBits |= UIElement::CustomStateRules;  break;
+                        default: break;
                     }
                 }
             }
-            if (cm.hasDynamicPseudo)
-            {
-                if (!MatchesSelectorChain(el, cm.rule->Selector, state, &el, hoverTarget))
-                    continue;
-            }
-            matches.push_back(MatchRec{cm.rule, cm.origin, cm.rule->Selector.Spec, cm.sheetIndex});
         }
+        if (cm.hasDynamicPseudo)
+        {
+            if (!MatchesSelectorChain(el, cm.rule->Selector, state, &el, hoverTarget))
+                continue;
+        }
+        matches.push_back(MatchRec{cm.rule, cm.origin, cm.rule->Selector.Spec, cm.sheetIndex});
+    }
 
 #if GE_DEBUG_INSTRUMENTATION
-        // The cache validator (debug builds, GE_UI_RULE_CACHE_VALIDATE) also runs the live matcher and logs each
-        // rule on which the two disagree. It is slow and off by default.
-        if (CSSParser::IsRuleCacheValidationEnabled())
-        {
-            ValidateRuleCacheAgainstLive(
-                el, sheets, sheetIndices, state, hoverTarget,
-                std::span<const MatchRec>(matches.data(), matches.size()));
-        }
-#endif
-    }
-    else
-    for (uint32_t si = 0; si < sheets.size(); ++si)
+    // The cache validator (debug builds, GE_UI_RULE_CACHE_VALIDATE) also runs the live matcher and logs each
+    // rule on which the two disagree. It is slow and off by default.
+    if (CSSParser::IsRuleCacheValidationEnabled())
     {
-        const Stylesheet* s = sheets[si];
-        if (!s)
-            continue;
-
-        const StylesheetRuleIndex* idx = nullptr;
-        if (!sheetIndices.empty() && si < sheetIndices.size())
-        {
-            idx = sheetIndices[si];
-        }
-
-        if (idx)
-        {
-            static thread_local std::vector<uint32_t> tl_candidates;
-            tl_candidates.clear();
-            auto& candidates = tl_candidates;
-            candidates.reserve(idx->Universal.size() + 8);
-
-            const StringId idHash = el.GetIdHash();
-            if (idHash != 0)
-            {
-                auto it = idx->ById.find(idHash);
-                if (it != idx->ById.end())
-                {
-                    candidates.insert(candidates.end(), it->second.begin(), it->second.end());
-                }
-            }
-
-            for (StringId clsId : el.GetClassIds())
-            {
-                auto it = idx->ByClass.find(clsId);
-                if (it != idx->ByClass.end())
-                {
-                    candidates.insert(candidates.end(), it->second.begin(), it->second.end());
-                }
-            }
-
-            {
-                StringId elTagId = UIRegistration::ElementFactoryRegistry::Instance().GetElementTagId(el);
-                if (elTagId)
-                {
-                    auto it = idx->ByTag.find(elTagId);
-                    if (it != idx->ByTag.end())
-                    {
-                        candidates.insert(candidates.end(), it->second.begin(), it->second.end());
-                    }
-                }
-            }
-
-            candidates.insert(candidates.end(), idx->Universal.begin(), idx->Universal.end());
-
-            std::sort(candidates.begin(), candidates.end());
-            candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
-
-            for (uint32_t ri : candidates)
-            {
-                if (ri >= s->Rules.size())
-                    continue;
-                const auto& rule = s->Rules[ri];
-                if (MatchesSelectorChain(el, rule.Selector, state, &el, hoverTarget))
-                {
-                    matches.push_back(MakeMatch(rule, *s, si));
-                }
-            }
-        }
-        else
-        {
-            for (const auto& rule : s->Rules)
-            {
-                if (MatchesSelectorChain(el, rule.Selector, state, &el, hoverTarget))
-                {
-                    matches.push_back(MakeMatch(rule, *s, si));
-                }
-            }
-        }
+        ValidateRuleCacheAgainstLive(
+            el, sheets, sheetIndices, state, hoverTarget,
+            std::span<const MatchRec>(matches.data(), matches.size()));
     }
+#endif
 
     std::stable_sort(matches.begin(), matches.end(), CascadeOrderLess);
 
@@ -2353,22 +2294,6 @@ ResolvedStyle CSSParser::ComputeStyleFor(const UIElement& el,
     return rs;
 }
 
-bool CSSParser::IsRuleCacheEnabled()
-{
-    // On by default; GE_UI_RULE_CACHE=0, "false" or "off" turns it off. Read once per process: the cascade, the
-    // pseudo-state narrowing and the cache-validity invariant must all see one value for the life of the process.
-    static const bool s_Enabled = []() {
-        if (const char* e = std::getenv("GE_UI_RULE_CACHE"))
-        {
-            const std::string v = ToLowerAscii(e);
-            if (v == "0" || v == "false" || v == "off")
-                return false;
-        }
-        return true;
-    }();
-    return s_Enabled;
-}
-
 #if GE_DEBUG_INSTRUMENTATION
 bool CSSParser::IsRuleCacheValidationEnabled()
 {
@@ -2435,10 +2360,8 @@ void CSSParser::BuildRuleCache(const UIElement& el,
     if (!sheetIndices.empty() && sheetIndices.size() != sheets.size())
         sheetIndices = {};
 
-    // Mirror the candidate-collection logic in ComputeStyleInto: when a
-    // rule index is available, narrow by id/class/tag/universal first,
-    // then dedup. Otherwise iterate every rule. Then run the structural
-    // matcher (no live ElementState — dynamic pseudos resolve to true).
+    // With a rule index, take the candidates by id, class, tag and universal, then remove duplicates.
+    // Without one, take every rule. The structural matcher treats each dynamic pseudo-class as true.
     for (uint32_t si = 0; si < sheets.size(); ++si)
     {
         const Stylesheet* s = sheets[si];

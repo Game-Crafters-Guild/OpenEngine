@@ -35,6 +35,7 @@ set(JOB_SYSTEM_TEST_SOURCES
     FrameJoinedCarrierTests.cpp
     ForkSchedulingClassTests.cpp
     ParallelForTests.cpp
+    SplitParallelForTests.cpp
     TaskSlabPoolTests.cpp
     TaskQueueAllocationTests.cpp
     TopologyCensusBench.cpp
@@ -77,10 +78,10 @@ set_target_properties(JobSystemTests PROPERTIES
 )
 
 add_test(NAME JobSystemUnitTests COMMAND $<TARGET_FILE:JobSystemTests>)
-# The wake-protocol stress + bench suites (WakeProtocolAndSpinTests.cpp) add
-# ~90s of deliberate wall time.
+# A whole run can take 12 minutes on a full machine, and each test that finds a
+# lost wake adds up to 120 s (Tests/HangGuard.h).
 set_tests_properties(JobSystemUnitTests PROPERTIES
-    TIMEOUT 600  # 10 minutes timeout
+    TIMEOUT 1800  # 30 minutes
     WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
 )
 
@@ -105,15 +106,14 @@ set(HOTRELOAD_PIPELINE_TEST_SOURCES
     HotReloadPipelineTestHooksTests.cpp
     HotReloadPipelineMultiInstanceIsolationTests.cpp
     ../HotReloadPerformanceRegressionTests.cpp
-    CompileServerClientFakeTransportTests.cpp
     CompileServerEndToEndTests.cpp
     CompileServerHostLifetimeTests.cpp
     CompileServerTestHost.cpp
     ScriptManagerCompileServerIntegrationTest.cpp
     ScriptsProjectGenerationTests.cpp
-    ScriptsProjectFileTests.cpp
     ScriptingAbiHandshakeTests.cpp
     PackageScriptCompileTests.cpp
+    ScriptBuildInputsTests.cpp
 )
 
 add_executable(HotReloadPipelineTests ${HOTRELOAD_PIPELINE_TEST_SOURCES})
@@ -471,6 +471,7 @@ add_custom_command(TARGET HotReloadPipelineTests POST_BUILD
         $<TARGET_FILE:GameEngine.NativeShim>
         $<TARGET_FILE_DIR:HotReloadPipelineTests>/GameEngine.Native.dll
     COMMENT "Copying GameEngine.Native shim to HotReloadPipelineTests output")
+ge_keep_own_copy(HotReloadPipelineTests GameEngine.Native)
 message(STATUS "  Integration Tests: AsyncHotReloadTests")
 message(STATUS "  Performance Benchmarks: HotReloadBenchmark")
 message(STATUS "  Run all tests: make run_async_hotreload_tests")

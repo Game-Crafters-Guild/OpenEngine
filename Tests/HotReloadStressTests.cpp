@@ -115,7 +115,7 @@ TEST_F(HotReloadStressTest, RapidFileChanges) {
                     modifyTestAssembly();
 
                     // Start hot-reload operation
-                    auto future = pipeline->ExecuteAsync(testAssemblyPath.string());
+                    auto future = pipeline->ExecuteAsync(testAssemblyPath);
 
                     // Random delay to simulate real-world timing
                     std::this_thread::sleep_for(std::chrono::milliseconds(delay(gen)));
@@ -179,7 +179,7 @@ TEST_F(HotReloadStressTest, ConcurrentPipelineExecutions) {
     // Launch multiple concurrent operations
     for (int i = 0; i < numOperations; ++i) {
         try {
-            auto future = pipeline->ExecuteAsync(testAssemblyPath.string());
+            auto future = pipeline->ExecuteAsync(testAssemblyPath);
             futures.push_back(std::move(future));
         } catch (const std::exception& e) {
             Logger::Log::Warning("Failed to start operation {}: {}", i, e.what());
@@ -231,7 +231,7 @@ TEST_F(HotReloadStressTest, MemoryPressureTest) {
             }
 
             // Trigger hot-reload under memory pressure
-            auto future = pipeline->ExecuteAsync(testAssemblyPath.string());
+            auto future = pipeline->ExecuteAsync(testAssemblyPath);
 
             // Wait for completion with bounded polling
             bool ready = false;
@@ -430,7 +430,7 @@ TEST_F(HotReloadStressTest, CancellationStressTest) {
     for (int i = 0; i < numOperations; ++i) {
         threads.emplace_back([this, &cancelledOperations, &completedOperations, &errors, i]() {
             try {
-                auto future = pipeline->ExecuteAsync(testAssemblyPath.string());
+                auto future = pipeline->ExecuteAsync(testAssemblyPath);
 
                 // Random cancellation timing
                 std::random_device rd;

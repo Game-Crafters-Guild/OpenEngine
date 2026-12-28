@@ -2,7 +2,22 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
+
 using GameEngine::Mathematics::Vector3;
+
+TEST(Vector3Tests, SameVectorComparesEachComponentExactly)
+{
+    using GameEngine::Mathematics::SameVector;
+    const Vector3 v(1.0f, -2.0f, 3.0f);
+    EXPECT_TRUE(SameVector(v, Vector3(1.0f, -2.0f, 3.0f)));
+    EXPECT_FALSE(SameVector(v, Vector3(1.5f, -2.0f, 3.0f)));
+    EXPECT_FALSE(SameVector(v, Vector3(1.0f, -2.5f, 3.0f)));
+    EXPECT_FALSE(SameVector(v, Vector3(1.0f, -2.0f, 3.5f)));
+    EXPECT_TRUE(SameVector(Vector3(0.0f, 0.0f, 0.0f), Vector3(-0.0f, 0.0f, 0.0f))) << "0 equals -0";
+    const Vector3 nan(std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f);
+    EXPECT_FALSE(SameVector(nan, nan)) << "NaN equals nothing";
+}
 
 TEST(Vector3Tests, LengthSquaredIsTheDotWithItself)
 {

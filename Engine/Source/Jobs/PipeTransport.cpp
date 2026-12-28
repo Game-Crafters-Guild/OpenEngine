@@ -1,8 +1,13 @@
 #include "Jobs/PipeTransport.h"
-#include "Jobs/WideStringUtil.h"
+#include "Jobs/HotReloadTestHooks.h"
 #include "Logger/Logger.h"
+#include "Platform/Shell.h"
+#include "Platform/WideText.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <cstdlib>
 
 #if defined(PLATFORM_WINDOWS)
@@ -11,10 +16,10 @@
 #endif
 #include <windows.h>
 #elif defined(PLATFORM_LINUX) || defined(PLATFORM_MACOS)
-#include <chrono>
 #include <cstring>
 #include <errno.h>
 #include <filesystem>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/un.h>
@@ -39,6 +44,22 @@ static int GetEnvInt(const char* k, int defv)
     {
         return defv;
     }
+}
+
+// A cold full compile takes tens of seconds. A host that sends no reply in five minutes is stuck, and its
+// caller (the start thread, a job, or the shutdown that waits for that job) must go on without it.
+static constexpr std::chrono::milliseconds kCompileReplyLimit = std::chrono::minutes(5);
+static std::atomic<int64_t> s_CompileReplyLimitForTestsMs{0};
+
+void SetCompileReplyLimitForTests(std::chrono::milliseconds limit)
+{
+    s_CompileReplyLimitForTestsMs.store(limit.count(), std::memory_order_relaxed);
+}
+
+std::chrono::milliseconds CompileReplyLimit()
+{
+    const int64_t testLimitMs = s_CompileReplyLimitForTestsMs.load(std::memory_order_relaxed);
+    return testLimitMs > 0 ? std::chrono::milliseconds(testLimitMs) : kCompileReplyLimit;
 }
 
 #if defined(PLATFORM_LINUX) || defined(PLATFORM_MACOS)
@@ -82,6 +103,90 @@ static std::string GetPipeBaseDirectory()
     return std::string("/tmp/gameengine-compile-server");
 #endif
 }
+// The process id of the socket's peer, or 0 when the OS does not tell.
+static int PeerProcessId(int socketFd)
+{
+#if defined(PLATFORM_MACOS)
+    pid_t pid = 0;
+    socklen_t size = sizeof(pid);
+    if (::getsockopt(socketFd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) != 0)
+        return 0;
+    return static_cast<int>(pid);
+#else
+    ucred credentials{};
+    socklen_t size = sizeof(credentials);
+    if (::getsockopt(socketFd, SOL_SOCKET, SO_PEERCRED, &credentials, &size) != 0)
+        return 0;
+    return static_cast<int>(credentials.pid);
+#endif
+}
+
+PipeReplyEnd ReadPipeReplyLine(int socketFd, std::string& outResponse, int idleTimeoutMs, int busyPeerPid)
+{
+    char buffer[4096];
+    outResponse.clear();
+    const auto idle = std::chrono::milliseconds(idleTimeoutMs);
+    const auto start = std::chrono::steady_clock::now();
+    const auto limitAt = start + CompileReplyLimit();
+    auto deadline = start + idle;
+    for (;;)
+    {
+        const auto now = std::chrono::steady_clock::now();
+        if (busyPeerPid > 0 && now >= limitAt)
+            return PipeReplyEnd::HostPastLimit;
+        const auto waitUntil = busyPeerPid > 0 ? std::min(deadline, limitAt) : deadline;
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(waitUntil - now);
+        pollfd readable{socketFd, POLLIN, 0};
+        const int ready = ::poll(&readable, 1, static_cast<int>(std::max<int64_t>(0, left.count())));
+        if (ready < 0 && errno == EINTR)
+            continue;
+        if (ready < 0)
+        {
+            Logger::Log::Warning("[PipeTransport] poll(response) failed (errno={})", errno);
+            return PipeReplyEnd::NoLine;
+        }
+        if (ready == 0)
+        {
+            if (busyPeerPid > 0 && Platform::IsProcessRunning(busyPeerPid))
+            {
+                deadline = std::chrono::steady_clock::now() + idle;
+                continue;
+            }
+            Logger::Log::Warning("[PipeTransport] Response timeout after {}ms", idleTimeoutMs);
+            break;
+        }
+        const ssize_t n = ::recv(socketFd, buffer, sizeof(buffer), 0);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0)
+        {
+            Logger::Log::Warning("[PipeTransport] recv(response) failed (errno={})", errno);
+            return PipeReplyEnd::NoLine;
+        }
+        if (n == 0)
+            break;
+
+        outResponse.append(buffer, buffer + n);
+        if (outResponse.find('\n') != std::string::npos)
+            return PipeReplyEnd::Line;
+        if (outResponse.size() > 1'000'000)
+        {
+            Logger::Log::Warning("[PipeTransport] Response exceeded 1MB cap, truncating");
+            break;
+        }
+        deadline = std::chrono::steady_clock::now() + idle;
+    }
+    if (outResponse.empty())
+        Logger::Log::Warning("[PipeTransport] Empty response from server");
+    else
+        Logger::Log::Warning("[PipeTransport] Response ended without a line end ({} bytes)", outResponse.size());
+    return PipeReplyEnd::NoLine;
+}
+
+std::filesystem::path PipeSocketPath(const std::string& pipeNameUtf8)
+{
+    return std::filesystem::path(GetPipeBaseDirectory()) / (pipeNameUtf8 + ".sock");
+}
 #endif // PLATFORM_LINUX || PLATFORM_MACOS
 
 PipeTransport::PipeTransport()
@@ -102,7 +207,7 @@ PipeTransport::PipeTransport(const std::string& pipeNameUtf8)
 {
 #if defined(PLATFORM_WINDOWS)
     m_Handle = INVALID_HANDLE_VALUE;
-    std::wstring pipeName = ToWide(pipeNameUtf8);
+    std::wstring pipeName = Platform::Utf8ToWide(pipeNameUtf8);
     if (pipeName.rfind(L"\\\\.\\pipe\\", 0) == 0)
         m_PipeName = pipeName;
     else
@@ -207,7 +312,7 @@ static bool ConnectUnixImpl(int& outSocketFd,
         Logger::Log::Debug("[PipeTransport] Failed to create socket directory '{}': {}", baseDir, ec.message());
     }
 
-    std::filesystem::path socketPath = basePath / (pipeNameUtf8 + ".sock");
+    std::filesystem::path socketPath = PipeSocketPath(pipeNameUtf8);
     inOutSocketPath = socketPath.string();
 
     if (inOutSocketPath.size() >= sizeof(sockaddr_un{}.sun_path))
@@ -292,6 +397,7 @@ bool PipeTransport::TryConnectOnce(int waitMs)
 
 bool PipeTransport::SendRequest(const std::string& requestJson, std::string& outResponse)
 {
+    m_HostPastReplyLimit = 0;
 #if defined(PLATFORM_WINDOWS)
     if (m_Handle == INVALID_HANDLE_VALUE)
     {
@@ -319,7 +425,14 @@ bool PipeTransport::SendRequest(const std::string& requestJson, std::string& out
     outResponse.clear();
     const int kRespTimeoutMs = GetEnvInt("GE_PIPE_RESPONSE_TIMEOUT_MS", 15000);
     const int kPollMs = GetEnvInt("GE_PIPE_RESPONSE_POLL_MS", 10);
-    ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(kRespTimeoutMs);
+    // A control message (__version__, __shutdown__) has the deadline; a compile sends no byte until it ends,
+    // so it waits while the host process lives, for CompileReplyLimit() at most.
+    ULONG busyServerPid = 0;
+    if (!requestJson.starts_with("__") && !GetNamedPipeServerProcessId((HANDLE)m_Handle, &busyServerPid))
+        busyServerPid = 0;
+    const ULONGLONG start = GetTickCount64();
+    const ULONGLONG limitAt = start + static_cast<ULONGLONG>(CompileReplyLimit().count());
+    ULONGLONG deadline = start + static_cast<ULONGLONG>(kRespTimeoutMs);
     for (;;)
     {
         // Avoid indefinite blocking if the server wedges: poll for available bytes with a timeout.
@@ -332,8 +445,19 @@ bool PipeTransport::SendRequest(const std::string& requestJson, std::string& out
         }
         if (avail == 0)
         {
-            if (GetTickCount64() >= deadline)
+            const ULONGLONG now = GetTickCount64();
+            if (busyServerPid != 0 && now >= limitAt)
             {
+                m_HostPastReplyLimit = static_cast<int>(busyServerPid);
+                return false;
+            }
+            if (now >= deadline)
+            {
+                if (busyServerPid != 0 && Platform::IsProcessRunning(static_cast<int>(busyServerPid)))
+                {
+                    deadline += static_cast<ULONGLONG>(kRespTimeoutMs);
+                    continue;
+                }
                 Logger::Log::Warning("[PipeTransport] Response timeout after {}ms", kRespTimeoutMs);
                 break;
             }
@@ -362,11 +486,12 @@ bool PipeTransport::SendRequest(const std::string& requestJson, std::string& out
         // We made progress; extend the deadline.
         deadline = GetTickCount64() + static_cast<ULONGLONG>(kRespTimeoutMs);
     }
+    const bool wholeLine = outResponse.find('\n') != std::string::npos;
     if (outResponse.empty())
-    {
         Logger::Log::Warning("[PipeTransport] Empty response from server");
-    }
-    return !outResponse.empty();
+    else if (!wholeLine)
+        Logger::Log::Warning("[PipeTransport] Response ended without a line end ({} bytes)", outResponse.size());
+    return wholeLine;
 #elif defined(PLATFORM_LINUX) || defined(PLATFORM_MACOS)
     if (m_SocketFd < 0)
     {
@@ -391,33 +516,14 @@ bool PipeTransport::SendRequest(const std::string& requestJson, std::string& out
         remaining -= static_cast<size_t>(n);
     }
 
-    char buffer[4096];
-    outResponse.clear();
-    for (;;)
-    {
-        ssize_t n = ::recv(m_SocketFd, buffer, sizeof(buffer), 0);
-        if (n < 0)
-        {
-            Logger::Log::Warning("[PipeTransport] recv(response) failed (errno={})", errno);
-            return false;
-        }
-        if (n == 0)
-            break;
-
-        outResponse.append(buffer, buffer + n);
-        if (!outResponse.empty() && outResponse.find('\n') != std::string::npos)
-            break;
-        if (outResponse.size() > 1'000'000)
-        {
-            Logger::Log::Warning("[PipeTransport] Response exceeded 1MB cap, truncating");
-            break;
-        }
-    }
-    if (outResponse.empty())
-    {
-        Logger::Log::Warning("[PipeTransport] Empty response from server");
-    }
-    return !outResponse.empty();
+    // The host serves one connection at a time and sends no byte until a compile ends, so a compile, and a
+    // __version__ behind another client's compile, wait while the host process lives, for CompileReplyLimit() at
+    // most. __shutdown__ has the deadline.
+    const int busyPeerPid = requestJson == "__shutdown__" ? 0 : PeerProcessId(m_SocketFd);
+    const PipeReplyEnd end = ReadPipeReplyLine(m_SocketFd, outResponse, GetEnvInt("GE_PIPE_RESPONSE_TIMEOUT_MS", 15000), busyPeerPid);
+    if (end == PipeReplyEnd::HostPastLimit)
+        m_HostPastReplyLimit = busyPeerPid;
+    return end == PipeReplyEnd::Line;
 #else
     (void)requestJson;
     (void)outResponse;

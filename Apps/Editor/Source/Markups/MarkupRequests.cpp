@@ -28,6 +28,7 @@
 #include "SceneView/SceneViewController.h"
 #include "Serialization/JsonMath.h"
 #include "Types/ColorUtils.h"
+#include "Types/StringUtils.h"
 #include "UndoRedo/DuplicateEntitiesCommand.h"
 #include "UndoRedo/EntityComponentsEdit.h"
 #include "UndoRedo/GenericEditUndo.h"
@@ -38,7 +39,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <ctime>
 #include <functional>
 #include <iterator>
@@ -455,15 +455,10 @@ struct NewRegion
 
 ECS::EntityHandle AddMarkupEntity(ECS::World& world, const NewMarkup& added, int64 nowUnix)
 {
-    const ECS::EntityHandle entity = world.CreateEntity();
+    const ECS::EntityHandle entity = MakeSceneEntity(world, added.Title, added.Transform);
     if (!entity.IsValid())
         return entity;
-    Components::Name name{};
-    std::strncpy(name.value, added.Title.c_str(), sizeof(name.value) - 1);
-    world.AddComponentImmediate(entity, added.Transform);
-    world.AddComponentImmediate(entity, name);
     world.AddComponentImmediate(entity, added.Component);
-    world.AddComponentImmediate(entity, NextHierarchyOrderAtBottom(&world));
     MarkupService& service = MarkupService::Get();
     (void)service.BeginMarkup(world, entity, added.Author, nowUnix);
     // The description it is created with is part of the creation, not an edit of it.
@@ -479,7 +474,7 @@ std::string FreeNumberedTitle(ECS::World& world, const std::string& head, std::s
     for (;; ++from)
     {
         const std::string suffix = std::string(tail) + " " + std::to_string(from);
-        const std::string title = head.substr(0, kTitleCapacity - suffix.size()) + suffix;
+        const std::string title = std::string(Utf8Prefix(head, kTitleCapacity - suffix.size())) + suffix;
         bool taken = false;
         world.Query<ECS::Read<Components::Markup>, ECS::Read<Components::Name>>().Each(
             [&taken, &title](ECS::EntityHandle, const Components::Markup&, const Components::Name& name) {
@@ -897,9 +892,7 @@ void ApplyMarkupUpdate(const MarkupRequestContext& context, ECS::EntityHandle en
     MarkupService& service = MarkupService::Get();
     if (update.Title)
     {
-        Components::Name name{};
-        std::strncpy(name.value, update.Title->c_str(), sizeof(name.value) - 1);
-        world.AddComponentImmediate(entity, name);
+        world.AddComponentImmediate(entity, Components::MakeName(*update.Title));
         NotifyChanged<Components::Name>(context, entity);
     }
     if (update.HasColor)

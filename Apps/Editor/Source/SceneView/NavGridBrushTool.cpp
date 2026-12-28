@@ -1,5 +1,6 @@
 #include "SceneView/NavGridBrushTool.h"
 
+#include "Core/CpuProfiler.h"
 #include "SceneView/SceneViewController.h"
 #include "Core/Engine.h"
 #include "ECS/ECS.h"
@@ -93,6 +94,7 @@ private:
 
 void NavGridBrushGizmo::Render(GizmoRenderContext& context)
 {
+    GE_CPU_PROFILE_SCOPE("Gizmo.NavigationBrush");
     if (!Active)
         return;
 

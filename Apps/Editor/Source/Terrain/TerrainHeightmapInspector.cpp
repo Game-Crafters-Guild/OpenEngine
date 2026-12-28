@@ -125,7 +125,7 @@ void BuildTerrainHeightmapInspector(const InspectorContext& ctx)
     const GUID guid = asset->GetGUID();
     const AssetRegistry& registry = EngineCore::GetInstance().GetAssetManager().GetRegistry();
 
-    InspectorUI::AddTextBlock(ctx.Parent, path.string(), "inspector-asset-path");
+    InspectorUI::AddAssetPathRow(ctx.Parent, path);
     InspectorUI::AddTextBlock(ctx.Parent, "Type: Terrain Heightmap", "inspector-asset-type-line");
     InspectorUI::AddTextBlock(ctx.Parent, FileFactsText(path), "inspector-asset-type-line");
     InspectorUI::AddTextBlock(ctx.Parent, "Import Settings", "inspector-section-subheader");

@@ -2,6 +2,7 @@
 
 #include "VulkanQueueSubmitContext.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -79,6 +80,9 @@ struct QueueRetireTags
     uint64_t graphics = 0;
     uint64_t compute = 0;
     uint64_t transfer = 0;
+    /// True while the frame that queued the destroy can still submit work that reads the object. The tags then
+    /// name only the next submit of each queue, and the frame's later submits on that queue are not covered.
+    bool awaitsFrameEnd = false;
 };
 
 /// How far each role's queue has been submitted to, and how far its GPU timeline has reached.
@@ -91,10 +95,26 @@ struct QueueTimelineProgress
     uint64_t computeSubmitted = 0;
     uint64_t transferSubmitted = 0;
 
+    /// Raises tags that await their frame's end to the last submit of each queue in this sample. Call it only
+    /// where the frame that queued the destroy has made all its submits (the BeginFrame retire sweep). A destroy
+    /// during declare then outlives every submit of its frame, and not only the frame's first one.
+    void CloseFrame(QueueRetireTags& tags) const
+    {
+        if (!tags.awaitsFrameEnd)
+            return;
+        tags.graphics = std::max(tags.graphics, graphicsSubmitted);
+        tags.compute = std::max(tags.compute, computeSubmitted);
+        tags.transfer = std::max(tags.transfer, transferSubmitted);
+        tags.awaitsFrameEnd = false;
+    }
+
     /// True once every queue has reached the entry's tag, or has completed every submit this sample
-    /// counts with no uncounted submit before the entry.
+    /// counts with no uncounted submit before the entry. False while the tags await their frame's end.
     bool Retires(const QueueRetireTags& tags) const
     {
+        if (tags.awaitsFrameEnd)
+            return false;
+
         // Per queue: the GPU reached the tag, or the queue completed every submit this sample counts and
         // no uncounted submit came before the entry (tag <= submitted + 1). The second case frees an
         // entry tagged for a submit that never came.

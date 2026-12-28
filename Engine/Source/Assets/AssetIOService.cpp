@@ -5,7 +5,6 @@
 #include "Assets/AssetDecodeInputFiles.h"
 #include "Assets/AssetTasks.h"
 #include "Assets/AssetDecodeGate.h"
-#include "JobSystem/TaskHandle.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Logger/Logger.h"
 #include "Types/PathUtils.h"
@@ -36,9 +35,25 @@ struct ChainStepScope
     ChainStepScope& operator=(const ChainStepScope&) = delete;
 };
 
+// A NextLoadStep runs on this thread now. RunLoadOnThisThread must not run inside one: it waits for the step.
+thread_local bool t_InNextLoadStep = false;
+
+struct NextLoadStepScope
+{
+    NextLoadStepScope() { t_InNextLoadStep = true; }
+    ~NextLoadStepScope() { t_InNextLoadStep = false; }
+    NextLoadStepScope(const NextLoadStepScope&) = delete;
+    NextLoadStepScope& operator=(const NextLoadStepScope&) = delete;
+};
+
 bool IsCancelled(const AssetIOService::ReadRequest& request)
 {
     return request.CancelRequested && request.CancelRequested->load(std::memory_order_acquire);
+}
+
+AssetLoadPriority PriorityNow(const std::shared_ptr<const std::atomic<AssetLoadPriority>>& priority)
+{
+    return priority ? priority->load(std::memory_order_acquire) : AssetLoadPriority::Normal;
 }
 
 // An Awaited load is the one a ready gate or a thread waits for: its steps and its decode run Awaited, the others
@@ -71,10 +86,11 @@ AssetDecodeGate::Work DecodeWork(const AssetIOService::ReadRequest& request)
     return request.Metadata.Type == AssetType::Texture ? AssetDecodeGate::Work::Texture
                                                        : AssetDecodeGate::Work::Other;
 }
+} // namespace
 
 // The gate slot of a claimed request. Its destruction releases the slot, so a decode that runs, is cancelled
 // or is refused at submit gives it back exactly once. Never destroyed under Admission::Mutex: a release admits
-// the next requests under it.
+// the next requests under it. Not in the anonymous namespace: AssetIOService::AssetLoadChain holds one.
 struct SlotToken
 {
     std::shared_ptr<AssetDecodeGate> Gate;
@@ -91,6 +107,9 @@ struct SlotToken
             Gate->Release(Work);
     }
 };
+
+namespace
+{
 
 // Callback invocations are fenced: a throwing completion callback must not
 // escape into a chain step or the job system.
@@ -113,22 +132,22 @@ void InvokeOnFailure(const AssetIOService::ReadRequest& request, const String& e
     }
 }
 
-void InvokeOnSubmitted(const AssetIOService::ReadRequest& request, const JobSystem::TaskHandle& handle)
+void InvokeOnDecoded(const AssetIOService::ReadRequest& request, const SharedPtr<Asset>& asset)
 {
-    if (!request.OnSubmitted)
+    if (!request.OnDecoded)
         return;
     try
     {
-        request.OnSubmitted(handle);
+        request.OnDecoded(asset);
     }
     catch (const std::exception& e)
     {
-        Logger::Log::Error("AssetIOService: OnSubmitted callback threw for {}: {}",
+        Logger::Log::Error("AssetIOService: OnDecoded callback threw for {}: {}",
                            request.AssetGuid.ToString(), e.what());
     }
     catch (...)
     {
-        Logger::Log::Error("AssetIOService: OnSubmitted callback threw for {}", request.AssetGuid.ToString());
+        Logger::Log::Error("AssetIOService: OnDecoded callback threw for {}", request.AssetGuid.ToString());
     }
 }
 
@@ -180,74 +199,62 @@ void ReportRead(const AssetIOService::ReadRequest& request, std::chrono::microse
     }
 }
 
-// Submits the decode of `request` with the bytes and decode inputs read for it; the slot rides the decode job.
-// Empty when submitted (OnSubmitted ran), else why not.
-String SubmitDecode(JobSystem::WorkStealingThreadPool& pool, AssetIOService::ReadRequest& request, ByteBuffer data,
-                    AssetDecodeInputFiles inputs, std::optional<SlotToken> slot, JobSystem::JobPriority priority)
-{
-    // Read-then-submit: sequencing by construction, no dependency-graph edges.
-    // The priority orders the QUEUE only; the gate slot taken at the claim is what bounds
-    // RUNNING occupancy — priority cannot preempt a cook that already holds a worker.
-    JobSystem::TaskHandle handle = pool.Submit(
-        [process = std::move(request.ProcessData), bytes = std::move(data), inputs = std::move(inputs),
-         slot = std::move(slot)]() mutable -> SharedPtr<Asset>
-        {
-            const ScopedAssetDecodeInputFiles published(&inputs);
-            return process(std::move(bytes));
-        },
-        priority);
-
-    // The pool refused the submission at its shutdown gate: no handle exists whose callbacks
-    // could resolve the load.
-    if (!handle.IsValid())
-        return "Asset decode rejected: JobSystem shutting down";
-
-    InvokeOnSubmitted(request, handle);
-    return {};
-}
-
 // The load's next step, under the no-file mark. The mark covers only the step: on an inline pool the batch's
 // reads, their continuation and the decode run nested on this thread, and a decode may read the disk.
 AssetLoadStep NextStepOf(AssetIOService::ReadRequest& request, AssetLoadState& state)
 {
     const FileSystem::NoFileIoScope noFileIo;
+    const NextLoadStepScope inStep;
     return request.NextLoadStep ? request.NextLoadStep(state) : ReadTheAssetThenDecode(state);
 }
 } // namespace
 
 // One claimed request; its jobs run one at a time. Stage is Waiting while a job of it
-// is queued, Running while one runs, and Ended once it ended or Stop took it back. The reads use the chain's
-// paths and result slots, not the request's: Stop can move the request out while a read runs.
+// is queued, Running while one runs, Failing while its last step calls OnFailure, and Ended once it ended or
+// another thread took it back. The reads use the chain's paths and result slots, not the request's: another
+// thread can move the request out while a read runs.
 struct AssetIOService::AssetLoadChain
 {
     enum class Stage : uint8
     {
         Waiting,
         Running,
+        Failing,
         Ended
     };
 
-    explicit AssetLoadChain(ReadRequest request)
+    // Where the chain's jobs run: on the pool and the read queue, or on the thread that called RunLoadOnThisThread.
+    enum class RunsOn : uint8
+    {
+        Pool,
+        Caller
+    };
+
+    AssetLoadChain(ReadRequest request, RunsOn thread)
         : Request(std::move(request))
-        , Guid(Request.AssetGuid)
+        , Thread(thread)
         , CancelRequested(Request.CancelRequested)
         , Path(Request.Metadata.Path)
-        , StepPriority(StepJobPriority(Request.Priority))
-        , ReadPriority(ReadJobPriority(Request.Priority))
+        , Priority(Request.Priority)
     {
     }
 
+    // The levels of the next job and of the next read: the load can be raised while the chain runs.
+    JobSystem::JobPriority StepPriority() const { return StepJobPriority(PriorityNow(Priority)); }
+    JobSystem::JobPriority ReadPriority() const { return ReadJobPriority(PriorityNow(Priority)); }
+
     ReadRequest Request;
-    std::optional<SlotToken> Slot; // empty in inline mode
-    // Copies that CancelRequest reads under Admission::Mutex while a step uses the request.
-    const GUID Guid;
+    const RunsOn Thread;
+    std::optional<SlotToken> Slot; // empty in inline mode and on a caller
+    // A copy that the searches for a load read under Admission::Mutex while a step uses the request.
     const std::shared_ptr<std::atomic<bool>> CancelRequested;
     const std::filesystem::path Path;
-    const JobSystem::JobPriority StepPriority;
-    const JobSystem::JobPriority ReadPriority;
-    // Set by Stop and by CancelRequest: a read not yet ended ends Cancelled.
+    const std::shared_ptr<const std::atomic<AssetLoadPriority>> Priority;
+    // Raised by the thread that takes the chain back and by CancelRequest: a read not yet ended ends Cancelled.
     const std::shared_ptr<std::atomic<bool>> StopRead = std::make_shared<std::atomic<bool>>(false);
     std::atomic<Stage> CurrentStage{Stage::Waiting};
+    // The job the chain waits for is its decode: no read writes into the chain. Under Admission::Mutex.
+    bool DecodeQueued = false;
 
     // The batch in flight: written by the step that submits it, read by the step of its continuation. Stop does
     // not touch it, so a read that ends after Stop took the chain back writes into the chain, not freed memory.
@@ -326,10 +333,7 @@ void AssetIOService::Stop()
         // whose step runs now ends itself, as its step finds the service stopped.
         for (const std::shared_ptr<AssetLoadChain>& chain : admission.Chains)
         {
-            chain->StopRead->store(true, std::memory_order_release);
-            auto waiting = AssetLoadChain::Stage::Waiting;
-            if (!chain->CurrentStage.compare_exchange_strong(waiting, AssetLoadChain::Stage::Ended,
-                                                             std::memory_order_acq_rel))
+            if (!TakeBackFromWaiting(*chain))
                 continue;
             abandoned.push_back(std::move(chain->Request));
             if (chain->Slot)
@@ -380,14 +384,13 @@ void AssetIOService::SubmitRead(ReadRequest request)
         runInline = running && admission.InlineMode;
         if (runInline)
         {
-            inlineChain = std::make_shared<AssetLoadChain>(std::move(request));
+            inlineChain = std::make_shared<AssetLoadChain>(std::move(request), AssetLoadChain::RunsOn::Pool);
             admission.Chains.push_back(inlineChain);
             ++admission.CallsInFlight;
         }
         else if (running)
         {
-            const auto level = static_cast<size_t>(request.Priority);
-            admission.Queues[level < kPriorityLevels ? level : kPriorityLevels - 1].push_back(std::move(request));
+            admission.Queues[QueueLevel(request)].push_back(std::move(request));
         }
     }
 
@@ -403,16 +406,19 @@ void AssetIOService::SubmitRead(ReadRequest request)
         AdmitWaitingRequests(m_Admission);
 }
 
-bool AssetIOService::CancelRequest(const GUID& guid, const std::shared_ptr<std::atomic<bool>>& cancelRequested)
+bool AssetIOService::CancelRequest(const std::shared_ptr<std::atomic<bool>>& cancelRequested)
 {
+    if (!cancelRequested)
+        return false;
     std::vector<ReadRequest> removed;
+    std::vector<SlotToken> slots;
     {
         std::lock_guard<std::mutex> lock(m_Admission->Mutex);
         for (auto& queue : m_Admission->Queues)
         {
             for (auto it = queue.begin(); it != queue.end();)
             {
-                if (it->AssetGuid == guid && it->CancelRequested == cancelRequested)
+                if (it->CancelRequested == cancelRequested)
                 {
                     removed.push_back(std::move(*it));
                     it = queue.erase(it);
@@ -423,12 +429,24 @@ bool AssetIOService::CancelRequest(const GUID& guid, const std::shared_ptr<std::
                 }
             }
         }
-        // A claimed chain of this load stops its read; its next step sees the cancel.
-        for (const std::shared_ptr<AssetLoadChain>& chain : m_Admission->Chains)
-        {
-            if (chain->Guid == guid && chain->CancelRequested == cancelRequested)
-                chain->StopRead->store(true, std::memory_order_release);
-        }
+        // A chain of this load whose decode is queued ends here. Any other stops its read; its next step sees the
+        // cancel.
+        std::erase_if(m_Admission->Chains,
+                      [&](const std::shared_ptr<AssetLoadChain>& chain)
+                      {
+                          if (chain->CancelRequested != cancelRequested)
+                              return false;
+                          chain->StopRead->store(true, std::memory_order_release);
+                          if (!chain->DecodeQueued || !TakeBackFromWaiting(*chain))
+                              return false;
+                          removed.push_back(std::move(chain->Request));
+                          if (chain->Slot)
+                          {
+                              slots.push_back(std::move(*chain->Slot));
+                              chain->Slot.reset();
+                          }
+                          return true;
+                      });
     }
 
     // Resolve outside the queue lock: OnFailure re-enters AssetManager state
@@ -438,6 +456,122 @@ bool AssetIOService::CancelRequest(const GUID& guid, const std::shared_ptr<std::
         InvokeOnFailure(request, kCancelledError);
     }
     return !removed.empty();
+}
+
+size_t AssetIOService::QueueLevel(const ReadRequest& request)
+{
+    return std::min(static_cast<size_t>(PriorityNow(request.Priority)), kPriorityLevels - 1);
+}
+
+void AssetIOService::RequeueRaisedLoad(const std::shared_ptr<std::atomic<bool>>& load)
+{
+    std::lock_guard<std::mutex> lock(m_Admission->Mutex);
+    for (auto& queue : m_Admission->Queues)
+    {
+        const auto it = std::ranges::find(queue, load, &ReadRequest::CancelRequested);
+        if (it == queue.end())
+            continue;
+        auto& raised = m_Admission->Queues[QueueLevel(*it)];
+        if (&raised == &queue)
+            return;
+        raised.push_back(std::move(*it));
+        queue.erase(it);
+        return;
+    }
+}
+
+bool AssetIOService::RunLoadOnThisThread(const std::shared_ptr<std::atomic<bool>>& load)
+{
+    assert(!t_InNextLoadStep &&
+           "AssetIOService::RunLoadOnThisThread runs inside a NextLoadStep, which it can wait for: name the read instead");
+
+    if (!load)
+        return false;
+    // Held for the whole run: the service can be gone once the load has resolved.
+    const std::shared_ptr<Admission> admission = m_Admission;
+    std::shared_ptr<AssetLoadChain> chain;
+    std::optional<SlotToken> slot;
+    {
+        std::unique_lock<std::mutex> lock(admission->Mutex);
+        while (!chain)
+        {
+            admission->Changed.wait(lock, [&] { return !RunsAStep(*admission, load); });
+            if (!admission->Running)
+                return false;
+            if (admission->BeforeTakeForTests)
+                admission->BeforeTakeForTests();
+            chain = TakeForCaller(*admission, load, slot);
+            // A step can claim the chain between the wait and the take, because a claim takes no lock.
+            if (!chain && !RunsAStep(*admission, load))
+                return false;
+        }
+    }
+    // The next queued request gets the slot: this thread is not a pool worker that the gate counts.
+    slot.reset();
+    if (chain->DecodeQueued)
+        RunChainDecode(*admission, *chain);
+    else
+        RunChainStep(admission, chain);
+    return true;
+}
+
+bool AssetIOService::RunsAStep(const Admission& admission, const std::shared_ptr<std::atomic<bool>>& load)
+{
+    return std::ranges::any_of(admission.Chains,
+                               [&load](const std::shared_ptr<AssetLoadChain>& chain)
+                               {
+                                   return chain->CancelRequested == load &&
+                                          chain->Thread == AssetLoadChain::RunsOn::Pool &&
+                                          chain->CurrentStage.load(std::memory_order_acquire) ==
+                                              AssetLoadChain::Stage::Running;
+                               });
+}
+
+std::shared_ptr<AssetIOService::AssetLoadChain>
+AssetIOService::TakeForCaller(Admission& admission, const std::shared_ptr<std::atomic<bool>>& load,
+                              std::optional<SlotToken>& slot)
+{
+    std::shared_ptr<AssetLoadChain> taken;
+    for (auto& queue : admission.Queues)
+    {
+        const auto it = std::ranges::find(queue, load, &ReadRequest::CancelRequested);
+        if (it == queue.end())
+            continue;
+        taken = std::make_shared<AssetLoadChain>(std::move(*it), AssetLoadChain::RunsOn::Caller);
+        queue.erase(it);
+        break;
+    }
+    for (auto it = admission.Chains.begin(); !taken && it != admission.Chains.end(); ++it)
+    {
+        AssetLoadChain& queued = **it;
+        // Two callers that take one load from each other would start it again without end.
+        if (queued.CancelRequested != load || queued.Thread == AssetLoadChain::RunsOn::Caller ||
+            !TakeBackFromWaiting(queued))
+            continue;
+        // A chain of its own: a read in flight still writes into the one it was taken from.
+        taken = std::make_shared<AssetLoadChain>(std::move(queued.Request), AssetLoadChain::RunsOn::Caller);
+        if (queued.DecodeQueued)
+        {
+            taken->State = std::move(queued.State);
+            taken->DecodeQueued = true;
+        }
+        if (queued.Slot)
+        {
+            slot.emplace(std::move(*queued.Slot));
+            queued.Slot.reset();
+        }
+        admission.Chains.erase(it);
+        break;
+    }
+    if (taken)
+        admission.Chains.push_back(taken);
+    return taken;
+}
+
+void AssetIOService::SetBeforeTakeHookForTests(std::function<void()> hook)
+{
+    std::lock_guard<std::mutex> lock(m_Admission->Mutex);
+    m_Admission->BeforeTakeForTests = std::move(hook);
 }
 
 size_t AssetIOService::GetQueuedReadCount() const
@@ -492,7 +626,7 @@ void AssetIOService::AdmitWaitingRequests(const std::shared_ptr<Admission>& admi
         ReadRequest request;
         while (TryClaim(*admission, *gate, request))
         {
-            auto chain = std::make_shared<AssetLoadChain>(std::move(request));
+            auto chain = std::make_shared<AssetLoadChain>(std::move(request), AssetLoadChain::RunsOn::Pool);
             chain->Slot.emplace(gate, DecodeWork(chain->Request));
             admission->Chains.push_back(chain);
             admitted.push_back(std::move(chain));
@@ -522,19 +656,19 @@ void AssetIOService::StartChain(const std::shared_ptr<Admission>& admission,
 {
     try
     {
-        admission->Pool->EnqueueWork([admission, chain] { RunChainStep(admission, chain); }, chain->StepPriority);
+        admission->Pool->EnqueueWork([admission, chain] { RunChainStep(admission, chain); }, chain->StepPriority());
     }
     catch (...)
     {
         if (ClaimFromWaiting(*chain))
-            EndChain(*admission, *chain, kNotQueuedError);
+            FailChain(*admission, *chain, kNotQueuedError);
     }
 }
 
 void AssetIOService::RunChainStep(const std::shared_ptr<Admission>& admission, const std::shared_ptr<AssetLoadChain>& chain)
 {
     if (!ClaimFromWaiting(*chain))
-        return; // Stop took the chain back
+        return; // another thread took the chain back
     const ChainStepScope scope;
 
     String error;
@@ -550,8 +684,11 @@ void AssetIOService::RunChainStep(const std::shared_ptr<Admission>& admission, c
         {
             AssetLoadStep step = NextStepOf(chain->Request, chain->State);
             if (!step.NamesReads())
-                error = SubmitChainDecode(*admission, *chain);
-            else if (chain->BatchesSubmitted == kMaxBatchesPerLoad)
+            {
+                QueueChainDecode(admission, chain);
+                return;
+            }
+            if (chain->BatchesSubmitted == kMaxBatchesPerLoad)
                 error = "Asset load of " + PathToUtf8(chain->Path) + " abandoned: its steps name more than " +
                         std::to_string(kMaxBatchesPerLoad) + " batches of reads";
             else
@@ -569,14 +706,13 @@ void AssetIOService::RunChainStep(const std::shared_ptr<Admission>& admission, c
     {
         error = "An asset load step threw an exception that is not a std::exception";
     }
-    EndChain(*admission, *chain, error);
+    FailChain(*admission, *chain, error);
 }
 
 String AssetIOService::TakeChainBatch(AssetLoadChain& chain)
 {
     ReadRequest& request = chain.Request;
-    // A read that StopRead ended fails its load as cancelled. CancelRequest ends a read this way, and so does
-    // Stop for a chain whose step runs while Stop takes the waiting chains back. The failure runs once.
+    // A read that StopRead ended fails its load as cancelled: CancelRequest raised it. The failure runs once.
     const bool cancelled = std::ranges::any_of(chain.BatchResults, [](const FileSystem::FileReadResult& result)
                                                { return result.Status == FileSystem::FileReadStatus::Cancelled; });
     if (cancelled || IsCancelled(request))
@@ -604,6 +740,21 @@ String AssetIOService::TakeChainBatch(AssetLoadChain& chain)
     return {};
 }
 
+bool AssetIOService::PublishWaiting(Admission& admission, AssetLoadChain& chain, bool decodeQueued)
+{
+    // Waiting is published before the job is queued: on an inline pool, or for a fast read, that job
+    // runs before the call returns. From here on the step uses only the chain's own read fields, never the
+    // request, which another thread can take back now.
+    std::lock_guard<std::mutex> lock(admission.Mutex);
+    if (!admission.Running)
+        return false;
+    chain.DecodeQueued = decodeQueued;
+    chain.CurrentStage.store(AssetLoadChain::Stage::Waiting, std::memory_order_release);
+    ++admission.CallsInFlight;
+    admission.Changed.notify_all();
+    return true;
+}
+
 void AssetIOService::SubmitChainBatch(const std::shared_ptr<Admission>& admission,
                                       const std::shared_ptr<AssetLoadChain>& chain, AssetLoadStep step)
 {
@@ -622,39 +773,35 @@ void AssetIOService::SubmitChainBatch(const std::shared_ptr<Admission>& admissio
     chain->BatchResults.clear();
     chain->BatchResults.resize(chain->Batch.size());
     chain->ReadStart = std::chrono::steady_clock::now();
-    bool running = false;
+    if (!PublishWaiting(*admission, *chain, false))
     {
-        // Waiting is published before the submit: on an inline pool, or for a fast read, the
-        // continuation runs before Submit returns. From here on this step uses only the chain's
-        // own read fields, never the request, which Stop can take back now.
-        std::lock_guard<std::mutex> lock(admission->Mutex);
-        running = admission->Running;
-        if (running)
-        {
-            chain->CurrentStage.store(AssetLoadChain::Stage::Waiting, std::memory_order_release);
-            ++admission->CallsInFlight;
-        }
-    }
-    if (!running)
-    {
-        EndChain(*admission, *chain, kStoppedError);
+        FailChain(*admission, *chain, kStoppedError);
         return;
     }
-    // Not under the mutex: Submit can run the read and its continuation, which takes the mutex, on this thread.
-    const CallsInFlightScope submitting{*admission, 1};
-    try
     {
-        admission->Reads->Submit(std::span<const FileSystem::FileRead>(chain->Batch),
-                                 std::span<FileSystem::FileReadResult>(chain->BatchResults), chain->ReadPriority,
-                                 chain->StopRead, [admission, chain] { RunChainStep(admission, chain); });
+        // Not under the mutex: Submit can run the read and its continuation, which takes the mutex, on this thread.
+        const CallsInFlightScope submitting{*admission, 1};
+        if (chain->Thread == AssetLoadChain::RunsOn::Pool)
+        {
+            try
+            {
+                admission->Reads->Submit(std::span<const FileSystem::FileRead>(chain->Batch),
+                                         std::span<FileSystem::FileReadResult>(chain->BatchResults),
+                                         chain->ReadPriority(), chain->StopRead,
+                                         [admission, chain] { RunChainStep(admission, chain); });
+            }
+            catch (...)
+            {
+                // The step ends the chain only when it takes the chain back from Waiting. Else another thread or
+                // the read's continuation has the chain.
+                if (ClaimFromWaiting(*chain))
+                    throw;
+            }
+            return;
+        }
+        admission->Reads->ReadOnThisThread(chain->Batch, chain->BatchResults, chain->StopRead.get());
     }
-    catch (...)
-    {
-        // The step ends the chain only when it takes the chain back from Waiting. Else Stop or the read's
-        // continuation has the chain.
-        if (ClaimFromWaiting(*chain))
-            throw;
-    }
+    RunChainStep(admission, chain);
 }
 
 bool AssetIOService::ClaimFromWaiting(AssetLoadChain& chain)
@@ -663,34 +810,103 @@ bool AssetIOService::ClaimFromWaiting(AssetLoadChain& chain)
     return chain.CurrentStage.compare_exchange_strong(waiting, AssetLoadChain::Stage::Running, std::memory_order_acq_rel);
 }
 
-String AssetIOService::SubmitChainDecode(Admission& admission, AssetLoadChain& chain)
+bool AssetIOService::TakeBackFromWaiting(AssetLoadChain& chain)
 {
-    bool running = false;
-    {
-        std::lock_guard<std::mutex> lock(admission.Mutex);
-        running = admission.Running;
-    }
-    if (!running)
-        return kStoppedError;
-
-    // The decode takes the files the steps gave it through ReadAssetDecodeInputFile.
-    AssetLoadState& state = chain.State;
-    AssetDecodeInputFiles inputs{.Files = std::move(state.DecodeFiles), .Plan = std::move(state.Plan)};
-    ByteBuffer bytes = state.AssetBytes ? std::move(*state.AssetBytes) : ByteBuffer();
-    return SubmitDecode(*admission.Pool, chain.Request, std::move(bytes), std::move(inputs), std::move(chain.Slot),
-                        chain.StepPriority);
+    auto waiting = AssetLoadChain::Stage::Waiting;
+    if (!chain.CurrentStage.compare_exchange_strong(waiting, AssetLoadChain::Stage::Ended, std::memory_order_acq_rel))
+        return false;
+    // Only the thread that has the chain raises it: the step of a chain that another thread claimed reads with it.
+    chain.StopRead->store(true, std::memory_order_release);
+    return true;
 }
 
-void AssetIOService::EndChain(Admission& admission, AssetLoadChain& chain, const String& error)
+void AssetIOService::QueueChainDecode(const std::shared_ptr<Admission>& admission,
+                                      const std::shared_ptr<AssetLoadChain>& chain)
 {
-    if (!error.empty())
+    if (!PublishWaiting(*admission, *chain, true))
+    {
+        FailChain(*admission, *chain, kStoppedError);
+        return;
+    }
+    {
+        const CallsInFlightScope queueing{*admission, 1};
+        if (chain->Thread == AssetLoadChain::RunsOn::Pool)
+        {
+            // The priority orders the queue only; the gate slot taken at the claim is what bounds
+            // running occupancy: priority cannot preempt a cook that already holds a worker.
+            try
+            {
+                admission->Pool->EnqueueWork([admission, chain] { RunChainDecode(*admission, *chain); },
+                                             chain->StepPriority());
+            }
+            catch (...)
+            {
+                if (ClaimFromWaiting(*chain))
+                    throw;
+            }
+            return;
+        }
+    }
+    RunChainDecode(*admission, *chain);
+}
+
+void AssetIOService::RunChainDecode(Admission& admission, AssetLoadChain& chain)
+{
+    {
+        std::lock_guard<std::mutex> lock(admission.Mutex);
+        if (!ClaimFromWaiting(chain))
+            return; // another thread took the chain back
+        // Out of the list: Stop does not wait for a decode, and no thread takes this load any more.
+        RemoveChain(admission, chain);
+    }
+
+    SharedPtr<Asset> asset;
+    String error;
+    try
+    {
+        // The decode takes the files the steps gave it through ReadAssetDecodeInputFile.
+        AssetDecodeInputFiles inputs{.Files = std::move(chain.State.DecodeFiles), .Plan = std::move(chain.State.Plan)};
+        const ScopedAssetDecodeInputFiles published(&inputs);
+        asset = chain.Request.ProcessData(chain.State.AssetBytes ? std::move(*chain.State.AssetBytes) : ByteBuffer());
+    }
+    catch (const std::exception& e)
+    {
+        error = String("The decode threw: ") + e.what();
+    }
+    catch (...)
+    {
+        error = "The decode threw an exception that is not a std::exception";
+    }
+    // Before the callbacks, which can resolve the load for a thread that then stops the service.
+    chain.Slot.reset();
+    if (error.empty())
+        InvokeOnDecoded(chain.Request, asset);
+    else
         InvokeOnFailure(chain.Request, error);
-    // The slot goes back after OnFailure and outside the mutex: its release admits the next requests.
+    chain.Request = {};
+}
+
+void AssetIOService::FailChain(Admission& admission, AssetLoadChain& chain, const String& error)
+{
+    {
+        // A caller of RunLoadOnThisThread stops its wait before OnFailure runs: the owner's callbacks can wait
+        // for a lock that the caller holds.
+        std::lock_guard<std::mutex> lock(admission.Mutex);
+        chain.CurrentStage.store(AssetLoadChain::Stage::Failing, std::memory_order_release);
+        admission.Changed.notify_all();
+    }
+    InvokeOnFailure(chain.Request, error);
+    // The slot goes back outside the mutex: its release admits the next requests.
     chain.Slot.reset();
     chain.Request = {};
 
     std::lock_guard<std::mutex> lock(admission.Mutex);
     chain.CurrentStage.store(AssetLoadChain::Stage::Ended, std::memory_order_release);
+    RemoveChain(admission, chain);
+}
+
+void AssetIOService::RemoveChain(Admission& admission, const AssetLoadChain& chain)
+{
     std::erase_if(admission.Chains, [&chain](const std::shared_ptr<AssetLoadChain>& live) { return live.get() == &chain; });
     // Only Stop waits for the drain, and only once Running is false.
     if (!admission.Running && admission.IsDrained())

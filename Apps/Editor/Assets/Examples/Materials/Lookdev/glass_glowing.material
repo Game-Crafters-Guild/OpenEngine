@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 3,
+  "materialName": "Lookdev - Glowing Glass",
+  "lightingModel": "StandardPBR",
+  "alphaMode": "Opaque",
+  "doubleSided": true,
+  "surfaceShader": "Surfaces/standard_pbr.glsl",
+  "properties": {
+    "baseColor": [1.0, 1.0, 1.0, 1.0],
+    "metallic": 0.0,
+    "roughness": 0.2,
+    "emissive": [0.1, 0.9, 0.65],
+    "emissionLuminance": 30000.0,
+    "enableTransmission": true,
+    "transmissionColor": [0.8, 1.0, 0.95],
+    "transmissionWeight": 0.35,
+    "specularIor": 1.05
+  },
+  "textures": {}
+}

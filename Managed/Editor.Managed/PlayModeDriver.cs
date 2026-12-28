@@ -77,7 +77,7 @@ namespace GameEngine.Editor.Managed
             catch (Exception ex)
             {
                 Console.Error.WriteLine(
-                    $"[PlayModeDriver] OnEnter: GameSystemRunner.Initialize failed — no C# GameSystem will run this Play session: {ex.GetBaseException()}");
+                    $"[PlayModeDriver] OnEnter: GameSystemRunner.Initialize failed - no C# GameSystem will run this Play session: {ex.GetBaseException()}");
             }
 
             foreach (var fn in s_enters)
@@ -165,9 +165,8 @@ namespace GameEngine.Editor.Managed
                     if (ex.InnerException != null)
                         msg += $"\n  Inner: {ex.InnerException.GetType().Name}: {ex.InnerException.Message}";
                     msg += $"\n  Stack: {ex.StackTrace}";
-                    // Write to both stderr and stdout to maximize visibility
+                    // Log the text once at the Error level. Trace also sends it to an attached debugger.
                     Console.Error.WriteLine(msg);
-                    Console.WriteLine(msg);
                     System.Diagnostics.Trace.WriteLine(msg);
                 }
                 return -1;
@@ -253,85 +252,20 @@ namespace GameEngine.Editor.Managed
 
         private static void BuildHooks()
         {
-            // Last-wins dictionaries: NEWER assemblies (iterated later) overwrite hooks
-            // from OLDER stale assemblies still pending GC after hot-reload.
             var enterMap = new Dictionary<string, Func<int>>(StringComparer.Ordinal);
             var exitMap = new Dictionary<string, Func<int>>(StringComparer.Ordinal);
             var tickMap = new Dictionary<string, Func<float, int>>(StringComparer.Ordinal);
 
-            static bool IsCandidateAssembly(Assembly a)
+            // An active scripts assembly comes from the reload manager, so a preloaded one of the same name is left out.
+            // The others are the editor scripts, the packages and tools.
+            var candidates = new List<Assembly>(TryGetActiveUserAssemblies() ?? Array.Empty<Assembly>());
+            var activeNames = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var active in candidates)
+                activeNames.Add(active.GetName().Name ?? "");
+            foreach (var assembly in ScriptAssemblies.GetLoaded())
             {
-                try
-                {
-                    var name = a.GetName().Name ?? "";
-                    if (name.StartsWith("System.", StringComparison.Ordinal)) return false;
-                    if (name.StartsWith("Microsoft.", StringComparison.Ordinal)) return false;
-                    if (name.StartsWith("netstandard", StringComparison.Ordinal)) return false;
-                    if (name.StartsWith("mscorlib", StringComparison.Ordinal)) return false;
-
-                    // Skip engine/editor infrastructure assemblies.
-                    if (name.StartsWith("GameEngine.CoreBridge", StringComparison.Ordinal)) return false;
-                    if (name.StartsWith("GameEngine.Editor.Managed", StringComparison.Ordinal)) return false;
-                    if (name.StartsWith("GameEngine.HotReload", StringComparison.Ordinal)) return false;
-                    if (name.StartsWith("GameEngine.Scripting.Runtime", StringComparison.Ordinal)) return false;
-                    if (name.EndsWith(".ABI", StringComparison.Ordinal)) return false;
-
-                    return true;
-                }
-                catch { return false; }
-            }
-
-            // Primary path: use HotReloadManager.GetActiveUserAssemblies() which returns
-            // only the currently live assemblies (no stale ALCs pending GC).
-            var activeAsms = TryGetActiveUserAssemblies();
-
-            // Build the candidate list. When active user assemblies are available,
-            // use them (latest versions, no stale ALCs) and also include any other
-            // AppDomain assemblies not in the active set (e.g., Editor hooks, tools).
-            var candidates = new List<Assembly>();
-            if (activeAsms != null && activeAsms.Length > 0)
-            {
-                var activeNames = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var a in activeAsms)
-                {
-                    if (a != null && IsCandidateAssembly(a))
-                    {
-                        candidates.Add(a);
-                        activeNames.Add(a.GetName().Name ?? "");
-                    }
-                }
-                // Include non-overlapping AppDomain assemblies so hooks in
-                // non-script assemblies (Editor, tools) are still discovered.
-                foreach (var a in AppDomain.CurrentDomain.GetAssemblies())
-                {
-                    if (a == null || !IsCandidateAssembly(a)) continue;
-                    var name = a.GetName().Name ?? "";
-                    if (!activeNames.Contains(name))
-                        candidates.Add(a);
-                }
-            }
-            else
-            {
-                // Fallback: sort so Editor comes before Scripts (Scripts overwrites via
-                // last-wins), and within the same name newest (by load order) comes last.
-                var allAsms = AppDomain.CurrentDomain.GetAssemblies();
-                var indexed = new List<(Assembly asm, int order)>();
-                for (int i = 0; i < allAsms.Length; i++)
-                {
-                    var a = allAsms[i];
-                    if (a != null && IsCandidateAssembly(a))
-                        indexed.Add((a, i));
-                }
-                indexed.Sort((a, b) =>
-                {
-                    bool aIsScripts = (a.asm.GetName().Name ?? "") == "GameEngine.Scripts";
-                    bool bIsScripts = (b.asm.GetName().Name ?? "") == "GameEngine.Scripts";
-                    if (aIsScripts != bIsScripts)
-                        return aIsScripts ? 1 : -1;
-                    return a.order.CompareTo(b.order);
-                });
-                foreach (var (a, _) in indexed)
-                    candidates.Add(a);
+                if (!activeNames.Contains(assembly.GetName().Name ?? ""))
+                    candidates.Add(assembly);
             }
 
             foreach (var asm in candidates)

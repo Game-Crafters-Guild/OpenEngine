@@ -3,13 +3,49 @@
 #include "PageCodec.h"
 #include "PageStoreSerialization.h"
 
-#include "FileSystem/SharedFileRead.h"
+#include "FileSystem/Content/ContentFileReader.h"
+#include "FileSystem/FileReadQueue.h"
+#include "Logger/Logger.h"
 #include "Types/ByteBuffer.h"
+#include "Types/PathUtils.h"
 
 #include <utility>
 
 namespace GameEngine::PageStreaming
 {
+
+namespace
+{
+
+// Reads the layout of the store at `baseOffset` of the open `reader` of `file`. Empty, else the reason.
+std::string ReadLayout(FileSystem::ContentFileReader& reader, const std::filesystem::path& file, PageFieldKind kind,
+                       uint64 baseOffset, uint64 storeBytes, PageStoreLayout& out)
+{
+    const int64 fileBytes = reader.Size();
+    if (fileBytes < 0)
+        return "the page store " + PathToUtf8(file) + " could not be opened";
+    if (baseOffset > static_cast<uint64>(fileBytes))
+        return "the page store " + PathToUtf8(file) + " is shorter than its offset";
+    uint64 available = static_cast<uint64>(fileBytes) - baseOffset;
+    if (storeBytes != 0)
+    {
+        if (storeBytes > available)
+            return "the page store in " + PathToUtf8(file) + " is truncated";
+        available = storeBytes;
+    }
+    if (std::string reason = ReadPageStoreHead(reader, kind, baseOffset, available, out); !reason.empty())
+        return reason + " (" + PathToUtf8(file) + ")";
+    return {};
+}
+
+// True when the open file gives no byte. On the web a save replaced it after its open (SharedFileRead.h).
+bool RefusesReads(FileSystem::ContentFileReader& reader, uint64 offset)
+{
+    uint8 first = 0;
+    return reader.Size() >= 0 && reader.ReadAt(offset, &first, sizeof(first)) < 0;
+}
+
+} // namespace
 
 PageStoreReader::PageStoreReader() = default;
 PageStoreReader::~PageStoreReader() = default;
@@ -19,22 +55,19 @@ std::string PageStoreReader::Open(const std::filesystem::path& file, PageFieldKi
 {
     m_IsOpen = false;
     m_Layout = {};
-    auto reader = std::make_unique<SharedFileReader>();
-    if (!reader->Open(file))
-        return "the page store " + file.string() + " could not be opened";
-    const int64 fileBytes = reader->Size();
-    if (fileBytes < 0 || baseOffset > static_cast<uint64>(fileBytes))
-        return "the page store " + file.string() + " is shorter than its offset";
-    uint64 available = static_cast<uint64>(fileBytes) - baseOffset;
-    if (storeBytes != 0)
-    {
-        if (storeBytes > available)
-            return "the page store in " + file.string() + " is truncated";
-        available = storeBytes;
-    }
+    auto reader = std::make_unique<FileSystem::ContentFileReader>(file);
     PageStoreLayout layout;
-    if (std::string reason = ReadPageStoreHead(*reader, kind, baseOffset, available, layout); !reason.empty())
-        return reason + " (" + file.string() + ")";
+    std::string reason = ReadLayout(*reader, file, kind, baseOffset, storeBytes, layout);
+    if (!reason.empty() && RefusesReads(*reader, baseOffset))
+    {
+        reader = std::make_unique<FileSystem::ContentFileReader>(file);
+        reason = ReadLayout(*reader, file, kind, baseOffset, storeBytes, layout);
+        if (reason.empty())
+            Logger::Log::Info("Page stores: {} was opened again, because a save replaced it during its open",
+                              PathToUtf8(file));
+    }
+    if (!reason.empty())
+        return reason;
 
     m_File = file;
     m_BaseOffset = baseOffset;
@@ -45,6 +78,13 @@ std::string PageStoreReader::Open(const std::filesystem::path& file, PageFieldKi
     return {};
 }
 
+FileSystem::FileRead PageStoreReader::PageRead(const PageIndexEntry& entry) const
+{
+    FileSystem::FileRead read{&m_File, m_BaseOffset + entry.Offset, m_Layout.StoredBytes(entry)};
+    read.Packed = m_Reader->Packed();
+    return read;
+}
+
 bool PageStoreReader::ReadPageBytes(const PageAddress& address, ByteBuffer& outBytes) const
 {
     outBytes = {};
@@ -52,12 +92,8 @@ bool PageStoreReader::ReadPageBytes(const PageAddress& address, ByteBuffer& outB
     if (!entry)
         return false;
     ByteBuffer bytes(m_Layout.StoredBytes(*entry));
-    {
-        std::lock_guard lock(m_ReadMutex);
-        if (!m_Reader->SeekTo(m_BaseOffset + entry->Offset) ||
-            m_Reader->Read(bytes.Data(), bytes.Size()) != static_cast<int64>(bytes.Size()))
-            return false;
-    }
+    if (m_Reader->ReadAt(m_BaseOffset + entry->Offset, bytes.Data(), bytes.Size()) != static_cast<int64>(bytes.Size()))
+        return false;
     outBytes = std::move(bytes);
     return true;
 }

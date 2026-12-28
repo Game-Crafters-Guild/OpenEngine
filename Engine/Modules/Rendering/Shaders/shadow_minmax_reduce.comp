@@ -26,18 +26,12 @@
 //   - Reverse-Z: NDC depth in [0,1], near -> 1.0, far -> 0.0. A larger stored
 //     value is closer to the light, so max is the nearest occluder and min
 //     is the farthest — not swapped to match a forward-Z intuition.
-//   - Source is D32_SFLOAT; never mipped directly (depth formats only get
-//     point sampling in Vulkan, and comparison samplers can't read raw
-//     values), which is why this reduction exists as its own pyramid.
-//   - Destination is RG32_SFLOAT: R = min, G = max, one layer per cascade.
-//   - Edge texels are clamped to srcSize - 1 rather than skipped, so a
-//     non-power-of-two shadow resolution duplicates its edge texel into the
-//     last workgroup instead of leaving it out of the reduction. Duplicating
-//     a texel can only widen [lo, hi], never narrow it, so the clamp is
-//     conservative in both directions.
+//   - Level 0 gathers raw D32_SFLOAT with a non-comparison point-clamp
+//     sampler. Higher levels fetch RG32_SFLOAT (R = min, G = max) at
+//     integer coordinates and clamp explicitly to the source extent.
 
-// 8x8 threads per workgroup; one dispatch covers one mip level of every
-// active cascade. Z workgroups address independent array layers.
+// 8x8 threads per workgroup. One dispatch covers one mip level of the
+// layers in layerIndices. Z workgroups address those array layers.
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(set = 0, binding = 0) uniform sampler2DArray uSrcDepth;  // mode 0
@@ -46,7 +40,7 @@ layout(set = 0, binding = 2, rg32f) uniform writeonly image2DArray uDst;
 
 // The block ends on a multiple of its largest member's alignment (ivec2: 8), so
 // it is the same 24 bytes in SPIR-V and in the MSL struct SPIRV-Cross emits,
-// which rounds a struct's size up to that alignment. Without `pad0` the MSL
+// which rounds a struct's size up to that alignment. Without the final word the MSL
 // struct is 24 bytes against a 20-byte push and the Metal API validation
 // layer aborts the dispatch.
 layout(push_constant) uniform Push {
@@ -54,30 +48,35 @@ layout(push_constant) uniform Push {
     int   layerCount;
     int   srcLevel;
     int   mode;      // 0 = depth -> level 0 (4x4), 1 = level N -> N+1 (2x2)
-    int   pad0;
+    uint  layerIndices; // Array layer in each byte, starting at the low byte.
 } pc;
 
 void main()
 {
     const ivec2 dst = ivec2(gl_GlobalInvocationID.xy);
-    const int layer = int(gl_GlobalInvocationID.z);
-    if (dst.x >= pc.dstSize.x || dst.y >= pc.dstSize.y || layer >= pc.layerCount)
+    const uint z = gl_GlobalInvocationID.z;
+    if (dst.x >= pc.dstSize.x || dst.y >= pc.dstSize.y || z >= uint(pc.layerCount))
         return;
+    const int layer = int((pc.layerIndices >> (8u * z)) & 0xffu);
 
     float lo =  1.0e30;
     float hi = -1.0e30;
 
     if (pc.mode == 0)
     {
-        const ivec3 srcSize = textureSize(uSrcDepth, 0);
-        for (int y = 0; y < 4; ++y)
-        for (int x = 0; x < 4; ++x)
-        {
-            const ivec2 c = clamp(dst * 4 + ivec2(x, y), ivec2(0), srcSize.xy - ivec2(1));
-            const float d = texelFetch(uSrcDepth, ivec3(c, layer), 0).r;
-            lo = min(lo, d);
-            hi = max(hi, d);
-        }
+        // A gather at the shared corner of a 2x2 quad returns its four
+        // unfiltered depths. Use all four quads, including cleared texels.
+        const vec2 texel = 1.0 / vec2(textureSize(uSrcDepth, 0).xy);
+        const vec2 first = vec2(dst * 4 + 1) * texel;
+        const vec2 last = vec2(dst * 4 + 3) * texel;
+        const vec4 a = textureGather(uSrcDepth, vec3(first, layer), 0);
+        const vec4 b = textureGather(uSrcDepth, vec3(last.x, first.y, layer), 0);
+        const vec4 c = textureGather(uSrcDepth, vec3(first.x, last.y, layer), 0);
+        const vec4 d = textureGather(uSrcDepth, vec3(last, layer), 0);
+        const vec4 lows = min(min(a, b), min(c, d));
+        const vec4 highs = max(max(a, b), max(c, d));
+        lo = min(min(lows.x, lows.y), min(lows.z, lows.w));
+        hi = max(max(highs.x, highs.y), max(highs.z, highs.w));
     }
     else
     {

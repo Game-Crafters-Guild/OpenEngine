@@ -1,11 +1,16 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <mutex>
+#include <string>
 #include <vector>
 
 #include <vulkan/vulkan.h>
 
+#include "../Core/MovableAtomicBool.h"
 #include "Rendering/Core/AccelerationStructure.h"
+#include "Rendering/Core/Device.h"
 
 namespace GameEngine
 {
@@ -43,12 +48,17 @@ class VulkanAccelerationStructures final : public IAccelerationStructureBackend
     // from VulkanDevice::GetAccelerationStructureBackend (warned once).
     bool IsFunctional() const { return m_Functional; }
 
-    AccelerationStructureHandle CreateBlas(const BlasTriangleGeometry& geometry) override;
-    bool ReserveBlasScratch(AccelerationStructureHandle blas) override;
+    AccelerationStructureHandle CreateBlas(const BlasDesc& desc) override;
+    bool ReserveBlasScratch(AccelerationStructureHandle blas, BlasBuildMode mode) override;
     void RecordPreBuildBarrier(CommandList& cmd) override;
     void RecordBlasBuild(CommandList& cmd,
                          AccelerationStructureHandle blas,
                          const BlasTriangleGeometry& geometry) override;
+    BlasCompactionResult TryCompactBlas(AccelerationStructureHandle blas) override;
+    bool HasPendingCompactionWork() const override;
+    void RecordBlasCompactionWork(CommandList& cmd) override;
+    // Records the exact graphics submission token for a submitted compaction batch.
+    void OnCompactionSubmitted(uint64_t batchId, IDevice::GpuSyncToken token);
     uint64_t GetBlasDeviceAddress(AccelerationStructureHandle blas) const override;
     void DestroyBlas(AccelerationStructureHandle blas) override;
     uint64_t ReleaseAllStructures() override;
@@ -89,8 +99,22 @@ class VulkanAccelerationStructures final : public IAccelerationStructureBackend
 
     uint64_t GetTotalBlasMemoryBytes() const override { return m_TotalBlasBytes; }
     uint32_t GetLiveBlasCount() const override { return m_LiveBlasCount; }
+    uint64_t GetTotalTlasMemoryBytes() const override;
+    uint64_t GetBuildScratchMemoryBytes() const override { return m_ScratchCapacity; }
 
   private:
+    static constexpr uint64_t kNoReservedFrame         = ~uint64_t{0};
+    static constexpr uint32_t kInvalidQueryIndex       = ~uint32_t{0};
+    static constexpr uint32_t kCompactionQueryPoolSize = 256u;
+
+    enum class CompactionPhase : uint8_t
+    {
+        None,
+        QueryPending,
+        CopyPending,
+        Done,
+    };
+
     struct BlasSlot
     {
         VkAccelerationStructureKHR As = VK_NULL_HANDLE;
@@ -100,7 +124,51 @@ class VulkanAccelerationStructures final : public IAccelerationStructureBackend
         // Scratch region assigned by ReserveBlasScratch for this frame.
         uint64_t ScratchOffset        = 0;
         uint64_t BuildSize            = 0;  // buildScratchSize
+        uint64_t UpdateSize           = 0;  // updateScratchSize
+        uint64_t ReservedFrame        = kNoReservedFrame;
+        BlasBuildFlags Flags          = BlasBuildFlags::None;
+        BlasBuildMode ReservedMode    = BlasBuildMode::Build;
+        MovableAtomicBool HasRecordedBuild{};
         bool Live                     = false;
+        bool IsCompacted              = false;
+        CompactionPhase Compaction    = CompactionPhase::None;
+        uint32_t CompactionQueryIndex = kInvalidQueryIndex;
+        IDevice::GpuSyncToken CompactionTargetToken{};
+        VkAccelerationStructureKHR CompactedAs = VK_NULL_HANDLE;
+        BufferHandle CompactedStorage{};
+        uint64_t CompactedBytes                = 0;
+        std::string DebugName;
+    };
+
+    struct PendingSizeQuery
+    {
+        uint64_t SourceBlasId            = 0;
+        VkAccelerationStructureKHR SrcAs = VK_NULL_HANDLE;
+        uint32_t QueryIndex              = 0;
+        MovableAtomicBool Recorded{};
+        uint64_t RecordBatch             = 0;
+    };
+
+    struct PendingCompactionCopy
+    {
+        uint64_t SourceBlasId            = 0;
+        VkAccelerationStructureKHR SrcAs = VK_NULL_HANDLE;
+        VkAccelerationStructureKHR DstAs = VK_NULL_HANDLE;
+        MovableAtomicBool Recorded{};
+        uint64_t RecordBatch             = 0;
+    };
+
+    struct RetiredCompactionQuery
+    {
+        uint32_t QueryIndex  = 0;
+        uint64_t RecordBatch = 0;
+        IDevice::GpuSyncToken TargetToken{};
+    };
+
+    struct SubmittedCompactionBatch
+    {
+        uint64_t BatchId = 0;
+        IDevice::GpuSyncToken Token{};
     };
 
     struct PendingDestroy
@@ -110,26 +178,44 @@ class VulkanAccelerationStructures final : public IAccelerationStructureBackend
         uint64_t FrameStamp = 0;
     };
 
-    // Fill the (geometry, buildInfo, rangeInfo) triple for a BLAS build.
+    // Fill the (geometry, buildInfo, rangeInfo) triple for a BLAS build or update.
     // Shared by size query and build record so both see identical inputs.
     void FillBlasBuildInfo(const BlasTriangleGeometry& geometry,
+                           BlasBuildFlags flags,
                            VkAccelerationStructureGeometryKHR& outGeom,
                            VkAccelerationStructureBuildGeometryInfoKHR& outBuild,
                            VkAccelerationStructureBuildRangeInfoKHR& outRange) const;
 
     bool LoadEntryPoints();
     bool EnsureScratchCapacity(uint64_t bytes);
+    bool EnsureCompactionQueryPool();
+    void LatchSubmittedCompactionTokens();
+    void ReclaimRetiredCompactionQueries();
+    void CancelSlotCompaction(uint64_t sourceBlasId, BlasSlot& slot);
     void DeferDestroy(VkAccelerationStructureKHR as, BufferHandle storage);
 
     VulkanDevice& m_Device;
     bool m_Functional = false;
 
     // Entry points (loaded via vkGetDeviceProcAddr at construction).
-    PFN_vkCreateAccelerationStructureKHR       m_FpCreate      = nullptr;
-    PFN_vkDestroyAccelerationStructureKHR      m_FpDestroy     = nullptr;
-    PFN_vkGetAccelerationStructureBuildSizesKHR m_FpBuildSizes = nullptr;
-    PFN_vkGetAccelerationStructureDeviceAddressKHR m_FpAsAddress = nullptr;
-    PFN_vkCmdBuildAccelerationStructuresKHR    m_FpCmdBuild    = nullptr;
+    PFN_vkCreateAccelerationStructureKHR              m_FpCreate             = nullptr;
+    PFN_vkDestroyAccelerationStructureKHR             m_FpDestroy            = nullptr;
+    PFN_vkGetAccelerationStructureBuildSizesKHR       m_FpBuildSizes         = nullptr;
+    PFN_vkGetAccelerationStructureDeviceAddressKHR    m_FpAsAddress          = nullptr;
+    PFN_vkCmdBuildAccelerationStructuresKHR           m_FpCmdBuild           = nullptr;
+    PFN_vkCmdWriteAccelerationStructuresPropertiesKHR m_FpCmdWriteProperties = nullptr;
+    PFN_vkCmdCopyAccelerationStructureKHR             m_FpCmdCopy            = nullptr;
+
+    VkQueryPool m_CompactionQueryPool = VK_NULL_HANDLE;
+    std::vector<uint32_t> m_FreeCompactionQueries;
+    std::vector<RetiredCompactionQuery> m_RetiredCompactionQueries;
+    std::vector<PendingSizeQuery> m_PendingSizeQueries;
+    std::vector<PendingCompactionCopy> m_PendingCopies;
+    std::atomic<uint64_t> m_NextCompactionBatch{0u};
+    std::atomic<bool> m_HasSubmittedBatches{false};
+    std::mutex m_SubmittedBatchesMutex;
+    std::vector<SubmittedCompactionBatch> m_SubmittedBatches;
+    std::vector<SubmittedCompactionBatch> m_SubmittedBatchesScratch;
 
     // BLAS slots — monotonic within a generation, handle id = index + 1 (see
     // AccelerationStructureHandle doc: no recycling in the prototype;

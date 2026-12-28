@@ -64,7 +64,7 @@
 // baseline's) and the suite re-run, and each matched its row above. M1's row was
 // measured on the eight-operator shader the looks replaced; the crossfade it
 // restores is not reproduced on the looks. Filmic (ACES 2) is excluded from
-// tests 2 and 7(b) by recorded decision (at those tests) and has its own
+// tests 2 and 7(b) for the reasons stated at those tests and has its own
 // contract test (8, outside the table).
 //
 // Numbers in the failure messages are shader units where 1.0 == paper white.
@@ -205,7 +205,7 @@ TEST_F(TonemapHdrHeadroom, SaturatedHighlightKeepsOperatorColourRendering)
     };
     const Rgb sceneChroma = normalize(scene);
 
-    // Filmic (ACES 2) is deliberately absent — RECORDED DECISION (2026-08-04): it
+    // Filmic (ACES 2) is deliberately absent: it
     // is peak-parameterised and bypasses the extension. Its HDR arm runs the
     // Academy output transform matched to the panel's headroom, which performs
     // its own colour rendering at that peak; the SDR arm's chromaticity is a
@@ -385,7 +385,7 @@ TEST_F(TonemapHdrHeadroom, UnchangedPathsStayUnchanged)
 
     // (b) Midtones below the knee are identical on both paths for the EXTENDED
     //     looks — the extension is strictly a highlight operation. Filmic (ACES 2)
-    //     is deliberately absent — RECORDED DECISION (2026-08-04): peak-matched
+    //     is deliberately absent: peak-matched
     //     ACES 2 output transforms lift mid-grey by Academy design, and the
     //     paper-white-relative ladder
     //     gives this fixture's 203-nit-paper-white/1000-nit panel the ~493-nit
@@ -429,7 +429,7 @@ TEST_F(TonemapHdrHeadroom, UnchangedPathsStayUnchanged)
 //
 // Filmic (ACES 2) bypasses the highlight extension: its tier ladder produces
 // display-referred output for the panel's headroom directly, and the routing
-// only clamps it. RECORDED DECISION (2026-08-04): mid-grey moves with peak by
+// only clamps it. Mid-grey moves with peak by
 // Academy design — the paper-white-relative ladder gives this fixture the
 // ~493-nit curve — so
 // the HDR arm is pinned against the OCIO-derived expectation at that effective

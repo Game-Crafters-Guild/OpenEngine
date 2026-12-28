@@ -454,6 +454,69 @@ vec2 CBT_SurfCoarseUV(vec2 uv, uint coarseDim)
     return CBT_LatticeTextureUV(uv, vec2(float(coarseDim)));
 }
 
+// --- The normal of a steep face -------------------------------------------------------------
+// A surface page stores a normal's x and z and rebuilds y, which is ill-conditioned near 90 degrees. On a
+// steep pixel of a page the normal comes again from the heights, in float.
+//
+// The block between the markers is compiled as C++ by CBTTerrainTests (CBTSteepFaceNormalTests.cpp,
+// GlslShim.h): no swizzles, `f`-suffixed literals, no bindings.
+// GE_SHARED_STEEP_FACE_NORMAL_BEGIN
+// The band, as the map normal's y: at cos 60 degrees and above the map shades alone (its y is
+// well-conditioned there, and the heights are not read), at cos 75 degrees and below the heights alone.
+const float kCBTSteepFaceStartUp = 0.5f;
+const float kCBTSteepFaceFullUp = 0.258819f;
+
+// The share of the height normal in the shading normal of a pixel whose map normal has y `mapUp`.
+float CBT_SteepFaceWeight(float mapUp)
+{
+    return 1.0f - smoothstep(kCBTSteepFaceFullUp, kCBTSteepFaceStartUp, mapUp);
+}
+
+// The unit normal normalize(-dh/dx, 1, -dh/dz) from four normalized heights: `plusX` and `minusX` lie `spanX`
+// meters apart along +X, `plusZ` and `minusZ` `spanZ` meters apart along +Z. `heightScale` turns a normalized
+// height into meters.
+vec3 CBT_HeightCrossNormal(float plusX, float minusX, float plusZ, float minusZ, float spanX, float spanZ,
+                           float heightScale)
+{
+    float slopeX = (plusX - minusX) * heightScale / max(spanX, 1e-6f);
+    float slopeZ = (plusZ - minusZ) * heightScale / max(spanZ, 1e-6f);
+    return normalize(vec3(-slopeX, 1.0f, -slopeZ));
+}
+
+// The shading normal from the map normal `mapNormal` and the height normal `heightNormal` at `weight`
+// (CBT_SteepFaceWeight). The caller skips the heights, and keeps the map normal bit for bit, at weight 0.
+vec3 CBT_SteepFaceNormal(vec3 mapNormal, vec3 heightNormal, float weight)
+{
+    return normalize(mix(mapNormal, heightNormal, weight));
+}
+// GE_SHARED_STEEP_FACE_NORMAL_END
+
+#if !defined(GE_COMPAT_PROFILE)
+// The height normal of a paged terrain at terrain UV `uv` (U along +X, V along +Z), for a pixel `footprint`
+// meters across: the central difference over 2^level level-0 samples of the height pages, at the level the
+// surface locate reads for that footprint (CBT_SurfPagesAt), one-sided at the terrain's edge.
+vec3 CBT_SurfPagedHeightNormal(vec2 uv, float footprint, TerrainParamsEntry tp)
+{
+    CBTPageField field = CBT_SurfPageField(0u);
+    float lambda = CBT_SurfPageLevel(footprint, tp.WorldSizeX, tp.WorldSizeZ, field.Level0SamplesX,
+                                     field.Level0SamplesZ);
+    vec2 intervals = vec2(float(max(field.Level0SamplesX, 2u) - 1u), float(max(field.Level0SamplesZ, 2u) - 1u));
+    vec2 reach = exp2(lambda) / intervals;
+    vec2 lo = max(uv - reach, vec2(0.0));
+    vec2 hi = min(uv + reach, vec2(1.0));
+    CBTPageCross points;
+    points.Center = CBT_PagePointAtUV(uv.x, uv.y, field);
+    points.PlusX = CBT_PagePointAtUV(hi.x, uv.y, field);
+    points.MinusX = CBT_PagePointAtUV(lo.x, uv.y, field);
+    points.PlusZ = CBT_PagePointAtUV(uv.x, hi.y, field);
+    points.MinusZ = CBT_PagePointAtUV(uv.x, lo.y, field);
+    CBTPageCrossSample heights = CBT_PageSampleCross(points, lambda, field);
+    return CBT_HeightCrossNormal(heights.PlusX, heights.MinusX, heights.PlusZ, heights.MinusZ,
+                                 (hi.x - lo.x) * tp.WorldSizeX, (hi.y - lo.y) * tp.WorldSizeZ, tp.HeightScale);
+}
+
+#endif
+
 // --- Material normal + ORM ----------------------------------------------------------------
 // The ALBEDO half of the material resolve — the triplanar context, the hex lattice, the
 // untextured value-noise variation, CBT_MaterialUVs and CBT_MaterialAlbedo — lives in
@@ -484,10 +547,10 @@ vec3 CBT_ProjNormalFromSample(vec3 sampled, float normalStrength)
 
 // One projection's tangent-space normal, ready for the blend below.
 vec3 CBT_DecodeProjNormal(uint layerOrd, TerrainMaterialRecordData mat, vec2 uv,
-                          vec2 ddx, vec2 ddy)
+                          vec2 ddx, vec2 ddy, CBTHexTaps taps)
 {
     return CBT_ProjNormalFromSample(
-        CBT_ProjTap(CBT_LAYER_SLOT(layerOrd, 1u), mat.NormalTex, mat.HexRotStrength, uv, ddx, ddy),
+        CBT_ProjTap(CBT_LAYER_SLOT(layerOrd, 1u), mat.NormalTex, mat.HexRotStrength, uv, ddx, ddy, taps),
         mat.NormalStrength);
 }
 
@@ -526,17 +589,17 @@ vec3 CBT_MaterialNormal(uint layerOrd, TerrainMaterialRecordData mat, CBTTriplan
     vec3 acc = vec3(0.0);
     if (w.z > 0.0) // Z-facing: U = world X, V = world Y, axis = world Z
     {
-        vec3 t = CBT_DecodeProjNormal(layerOrd, mat, uv.XY, uv.dXYdx, uv.dXYdy);
+        vec3 t = CBT_DecodeProjNormal(layerOrd, mat, uv.XY, uv.dXYdx, uv.dXYdy, uv.HexXY);
         acc += w.z * vec3(t.xy + n.xy, abs(t.z) * n.z).xyz;
     }
     if (w.y > 0.0) // Y-facing: U = world X, V = world Z, axis = world Y
     {
-        vec3 t = CBT_DecodeProjNormal(layerOrd, mat, uv.XZ, uv.dXZdx, uv.dXZdy);
+        vec3 t = CBT_DecodeProjNormal(layerOrd, mat, uv.XZ, uv.dXZdx, uv.dXZdy, uv.HexXZ);
         acc += w.y * vec3(t.xy + n.xz, abs(t.z) * n.y).xzy;
     }
     if (w.x > 0.0) // X-facing: U = world Y, V = world Z, axis = world X
     {
-        vec3 t = CBT_DecodeProjNormal(layerOrd, mat, uv.YZ, uv.dYZdx, uv.dYZdy);
+        vec3 t = CBT_DecodeProjNormal(layerOrd, mat, uv.YZ, uv.dYZdx, uv.dYZdy, uv.HexYZ);
         acc += w.x * vec3(t.xy + n.yz, abs(t.z) * n.x).zxy;
     }
     return acc;
@@ -554,11 +617,11 @@ vec3 CBT_MaterialOrm(uint layerOrd, TerrainMaterialRecordData mat, CBTTriplanarC
     vec3 w = tc.weights;
     vec3 orm = vec3(0.0);
     if (w.z > 0.0)
-        orm += w.z * CBT_ProjTap(slot, mat.OrmTex, mat.HexRotStrength, uv.XY, uv.dXYdx, uv.dXYdy);
+        orm += w.z * CBT_ProjTap(slot, mat.OrmTex, mat.HexRotStrength, uv.XY, uv.dXYdx, uv.dXYdy, uv.HexXY);
     if (w.y > 0.0)
-        orm += w.y * CBT_ProjTap(slot, mat.OrmTex, mat.HexRotStrength, uv.XZ, uv.dXZdx, uv.dXZdy);
+        orm += w.y * CBT_ProjTap(slot, mat.OrmTex, mat.HexRotStrength, uv.XZ, uv.dXZdx, uv.dXZdy, uv.HexXZ);
     if (w.x > 0.0)
-        orm += w.x * CBT_ProjTap(slot, mat.OrmTex, mat.HexRotStrength, uv.YZ, uv.dYZdx, uv.dYZdy);
+        orm += w.x * CBT_ProjTap(slot, mat.OrmTex, mat.HexRotStrength, uv.YZ, uv.dYZdx, uv.dYZdy, uv.HexYZ);
     return orm;
 }
 
@@ -645,12 +708,73 @@ vec2 CBT_GrassRegionControls(TerrainParamsEntry tp, vec2 uv)
 #endif
 }
 
+#if !defined(GE_COMPAT_PROFILE)
+// The view ray at a terrain fragment at `position` seen from `eye`, both in the frame of positionRelWS:
+// the distance in meters, the angle per pixel in radians and the unit direction toward the eye. The
+// angle is smooth across facets, unlike a derivative of the position. Call it in uniform control flow.
+struct CBTSurfViewRay
+{
+    float Distance;
+    float PixelAngle;
+    vec3 ToEye;
+};
+
+CBTSurfViewRay CBT_SurfViewRay(vec3 position, vec3 eye)
+{
+    CBTSurfViewRay ray;
+    ray.Distance = distance(position, eye);
+    ray.PixelAngle = length(fwidth(normalize(position - eye)));
+    ray.ToEye = normalize(eye - position);
+    return ray;
+}
+
+// GE_SHARED_SHADOW_RECEIVER_BEGIN
+// What the terrain shadow knows of a far terrain fragment (terrain_shadow.glsl GE_TerrainShadowFootprintLit):
+// the head-on footprint in meters, the cosine between the view and the mean surface, the unit direction
+// toward the eye and the continuous draw level.
+struct CBTShadowReceiver
+{
+    float Footprint;
+    float ViewCos;
+    vec3 ToEye;
+    float DrawLevel;
+};
+
+// The receiver of a fragment `eyeDistance` meters from the eye, whose view ray turns `pixelAngle` radians
+// per pixel, seen along the unit direction `toEye` on a mean surface of normal `meanNormal` (any length),
+// at the draw level `drawLevel` (cbt_height_chain.glsl CBT_ChainLevel of the distance).
+CBTShadowReceiver CBT_ShadowReceiver(float eyeDistance, float pixelAngle, vec3 toEye, vec3 meanNormal,
+                                     float drawLevel)
+{
+    CBTShadowReceiver receiver;
+    receiver.Footprint = eyeDistance * pixelAngle;
+    receiver.ViewCos = abs(dot(normalize(meanNormal), toEye));
+    receiver.ToEye = toEye;
+    receiver.DrawLevel = drawLevel;
+    return receiver;
+}
+// GE_SHARED_SHADOW_RECEIVER_END
+
+// The terrain shadow's receiver globals (shadow_sampling.glsl). Both far arms of the planar surface set them
+// here, where the draw level is above 0; nearer, the footprint stays 0 and the shadow reads the map once.
+void CBT_SetShadowReceiver(CBTShadowReceiver receiver)
+{
+#ifdef GE_TERRAIN_SHADOW_RECEIVER_DECLARED
+    ge_ShadowReceiverFootprint = receiver.Footprint;
+    ge_ShadowReceiverViewCos = receiver.ViewCos;
+    ge_ShadowReceiverToEye = receiver.ToEye;
+    ge_ShadowReceiverDrawLevel = receiver.DrawLevel;
+#endif
+}
+#endif
+
 SurfaceOutput EvaluateSurface(SurfaceInput sIn)
 {
     SurfaceOutput o = DefaultSurfaceOutput();
 
 #ifdef GE_TERRAIN_SHADOW_RECEIVER_DECLARED
-    // The terrain receives its own shadow on the field at its XZ, not on its facets.
+    // The terrain receives its own shadow on the field at its XZ, not on its facets, except on a wall that
+    // the shadow map does not hold, where it reads at its own height.
     ge_ShadowReceiverOnTerrain = 1.0;
 #endif
 
@@ -737,9 +861,8 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
     }
     else
     {
-        // Planar terrain: the SAME pre-baked normalmap the CDLOD surface sampled
-        // (R16G16_FLOAT world nx/nz, ny reconstructed) — smooth + crack-free. Flat up
-        // when no normalmap is bound yet (index 0).
+        // Planar terrain: the pre-baked level-0 normal map (R16G16_FLOAT slope, CBT_DecodeTerrainNormal), or the
+        // surface pages' normal. Flat up when no normal map is bound yet (index 0).
 #if defined(GE_COMPAT_PROFILE)
         pixelFootprintWS = planarFootprintWS;
 #else
@@ -749,9 +872,17 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
         uint normalmapIdx = uint(sIn.custom0.w);
         CBTSurfaceParamsData spN = gCbtSurf.Params;
 #if !defined(GE_COMPAT_PROFILE)
+        // The draw's level rule: the CBT eye and the level scale (0: none). The paged arm takes its view ray
+        // here, in the draw's uniform branch, where the derivatives are defined.
+        vec4 levelEye = gCbtDrawLevel.Params.eye;
+        CBTSurfViewRay pagedRay = CBTSurfViewRay(0.0, 0.0, vec3(0.0));
         if (spN.SurfacePagedPlanes != 0u)
+        {
+            if (levelEye.w > 0.0)
+                pagedRay = CBT_SurfViewRay(sIn.positionRelWS, levelEye.xyz - GE_ViewOrigin());
             surfPages = CBT_SurfPagesAt(sIn.uv0, pixelFootprintWS, tp.WorldSizeX, tp.WorldSizeZ,
                                         spN.SurfacePageBase, spN.SurfacePagedPlanes);
+        }
 #endif
         if (surfPages.Resolved)
         {
@@ -759,6 +890,19 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
             vec2 nXZ = surfPages.NormalXZ;
             float ny = sqrt(max(1.0 - dot(nXZ, nXZ), 0.0));
             normalWS = normalize(vec3(nXZ.x, ny, nXZ.y));
+#if !defined(GE_COMPAT_PROFILE)
+            // Far paged ground hands the terrain shadow its receiver at the draw's level, as the chain arm does.
+            // Its mean surface is the page normal: the normal pyramid filtered it to the pixel's footprint.
+            float pagedLambda = levelEye.w > 0.0 ? CBT_ChainLevel(pagedRay.Distance, levelEye.w) : 0.0;
+            if (pagedLambda > 0.0)
+                CBT_SetShadowReceiver(CBT_ShadowReceiver(pagedRay.Distance, pagedRay.PixelAngle, pagedRay.ToEye,
+                                                         normalWS, pagedLambda));
+            // A steep face takes its normal from the height pages at the same level (CBT_SteepFaceWeight).
+            float steepWeight = CBT_SteepFaceWeight(normalWS.y);
+            if (steepWeight > 0.0)
+                normalWS = CBT_SteepFaceNormal(normalWS, CBT_SurfPagedHeightNormal(sIn.uv0, pixelFootprintWS, tp),
+                                               steepWeight);
+#endif
         }
         else if (CBT_HAS_NORMALMAP(tp, normalmapIdx))
         {
@@ -772,21 +916,17 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
             vec3 eyeRel = eye.xyz - GE_ViewOrigin();
             uint normalMips = gCbtDrawLevel.Params.lattice.y;
             float lambda = 0.0;
-            float eyeDistance = 0.0;
-            float pixelAngle = 0.0;
+            CBTSurfViewRay ray = CBTSurfViewRay(0.0, 0.0, vec3(0.0));
             if (eye.w > 0.0 && normalMips > 0u)
             {
-                eyeDistance = distance(sIn.positionRelWS, eyeRel);
-                lambda = CBT_ChainLevel(eyeDistance, eye.w);
-                // The view ray's angle per pixel: smooth across facets, unlike a derivative of the
-                // position, which changes with each facet's tilt.
-                pixelAngle = length(fwidth(normalize(sIn.positionRelWS - eyeRel)));
+                ray = CBT_SurfViewRay(sIn.positionRelWS, eyeRel);
+                lambda = CBT_ChainLevel(ray.Distance, eye.w);
             }
             float chainWeight = eye.w > 0.0 && normalMips > 0u ? CBT_ChainNormalWeight(lambda) : 0.0;
             float chainLod = CBT_SurfaceNormalChainLod(lambda, normalMips);
-            vec2 level0XZ = vec2(0.0);
+            vec2 level0Slope = vec2(0.0);
             if (chainWeight < 1.0)
-                level0XZ = CBT_SAMPLE_NORMALMAP_LOD0(normalmapIdx, sIn.uv0).rg;
+                level0Slope = CBT_SAMPLE_NORMALMAP_LOD0(normalmapIdx, sIn.uv0).rg;
             // At most two chain reads per fragment: the smooth surface at the distance's level, then the
             // normal at the level of the ground the pixel covers, which is that same read when the two
             // levels agree. Both levels are clamped to the chain's top mip, so the farthest ground, where
@@ -812,39 +952,31 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
                 smoothLod = clamp(lambda - 1.0, 0.0, float(max(normalMips, 2u) - 1u));
                 smoothXZ = textureLod(cbt_NormalChain, sIn.uv0, smoothLod).rg;
                 vec3 smoothNormal = vec3(smoothXZ.x, sqrt(max(1.0 - dot(smoothXZ, smoothXZ), 0.0)), smoothXZ.y);
-                vec3 toEye = normalize(eyeRel - sIn.positionRelWS);
-                float cosView = abs(dot(normalize(smoothNormal), toEye));
-                float spread = 1.0 / max(cosView, kCBTMinGrazingCos);
+                CBTShadowReceiver receiver =
+                    CBT_ShadowReceiver(ray.Distance, ray.PixelAngle, ray.ToEye, smoothNormal, lambda);
+                float spread = 1.0 / max(receiver.ViewCos, kCBTMinGrazingCos);
                 float grazingLambda = CBT_GrazingLevel(lambda, spread);
                 readWeight = CBT_ChainNormalWeight(grazingLambda);
                 readLod = CBT_SurfaceNormalChainLod(grazingLambda, normalMips);
-#ifdef GE_TERRAIN_SHADOW_RECEIVER_DECLARED
-                ge_ShadowReceiverFootprint = eyeDistance * pixelAngle;
-                ge_ShadowReceiverViewCos = cosView;
-                ge_ShadowReceiverToEye = toEye;
-                ge_ShadowReceiverDrawLevel = lambda;
-#endif
+                CBT_SetShadowReceiver(receiver);
             }
-            vec2 nXZ = level0XZ;
+            // The level-0 map and the chain mix as slopes: the chain stores a unit normal's x and z.
+            vec2 slope = level0Slope;
             if (readWeight > 0.0)
             {
                 vec2 chainXZ = readLod == smoothLod ? smoothXZ : textureLod(cbt_NormalChain, sIn.uv0, readLod).rg;
-                nXZ = mix(level0XZ, chainXZ, readWeight);
+                slope = mix(level0Slope, CBT_SlopeOfUnitXZ(chainXZ), readWeight);
             }
 #else
-            vec2 nXZ = CBT_SAMPLE_NORMALMAP(normalmapIdx, sIn.uv0).rg;
+            vec2 slope = CBT_SAMPLE_NORMALMAP(normalmapIdx, sIn.uv0).rg;
 #endif
-            float ny = sqrt(max(1.0 - dot(nXZ, nXZ), 0.0));
-            normalWS = normalize(vec3(nXZ.x, ny, nXZ.y));
+            normalWS = CBT_DecodeTerrainNormal(slope);
         }
         else if (spN.AtlasBacked != 0u)
         {
-            // Phase E resident-window atlas: resolve terrain UV -> tile -> slot UV per-pixel and tap the
-            // R16G16F normal atlas (world nx/nz, ny reconstructed) — smooth + apron-seamless, matching
-            // the unified normalmap. Out of the resident window the coarse normal field (derived from the
-            // coarse heights, so it matches the coarse geometry) keeps distant shading continuous. This
-            // DELETES the geometric screen-space-derivative stand-in — the #490 faceting class that had
-            // returned for atlas terrains — with a real per-pixel normal.
+            // The resident-window atlas: resolve terrain UV to a tile's slot UV and read the slot's slope, as the
+            // unified map stores it. Out of the resident window the coarse normal field, derived from the coarse
+            // heights, matches the coarse geometry.
             AtlasResolve r = CBT_SurfResolve(sIn.uv0, spN);
             // Coarse->slot upgrade crossfade (residency pop killer): a newly-resident tile fades its
             // slot normal in from the coarse-field normal it was rendering a frame earlier, instead of
@@ -853,24 +985,23 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
             // both steady states pay a SINGLE tap; only a tile mid-fade takes the second tap + the mix.
             const bool haveSlot = r.Resident && CBT_HAS_ATLAS_MAP(spN.AtlasNormalBindless);
             const bool haveCoarse = CBT_HAS_ATLAS_MAP(spN.AtlasNormalCoarseBindless);
-            vec2 nSlot = haveSlot ? CBT_SAMPLE_ATLAS_NORMAL(spN.AtlasNormalBindless, r.SlotUV).rg
-                                  : vec2(0.0);
-            vec2 nXZ;
+            vec2 slotSlope = haveSlot ? CBT_SAMPLE_ATLAS_NORMAL(spN.AtlasNormalBindless, r.SlotUV).rg
+                                      : vec2(0.0);
+            vec2 slope;
             if (haveSlot && haveCoarse && r.Fade < 1.0)
             {
-                vec2 nCoarse = CBT_SAMPLE_ATLAS_NORMAL_COARSE(spN.AtlasNormalCoarseBindless,
-                                               CBT_SurfCoarseUV(sIn.uv0, spN.AtlasCoarseDim)).rg;
-                nXZ = mix(nCoarse, nSlot, r.Fade);
+                vec2 coarseSlope = CBT_SAMPLE_ATLAS_NORMAL_COARSE(spN.AtlasNormalCoarseBindless,
+                                                   CBT_SurfCoarseUV(sIn.uv0, spN.AtlasCoarseDim)).rg;
+                slope = mix(coarseSlope, slotSlope, r.Fade);
             }
             else if (haveSlot)
-                nXZ = nSlot;
+                slope = slotSlope;
             else if (haveCoarse)
-                nXZ = CBT_SAMPLE_ATLAS_NORMAL_COARSE(spN.AtlasNormalCoarseBindless,
+                slope = CBT_SAMPLE_ATLAS_NORMAL_COARSE(spN.AtlasNormalCoarseBindless,
                                               CBT_SurfCoarseUV(sIn.uv0, spN.AtlasCoarseDim)).rg;
             else
-                nXZ = vec2(0.0); // no atlas normal bound yet -> flat up (first frames only)
-            float ny = sqrt(max(1.0 - dot(nXZ, nXZ), 0.0));
-            normalWS = normalize(vec3(nXZ.x, ny, nXZ.y));
+                slope = vec2(0.0); // no atlas normal bound yet -> flat up (first frames only)
+            normalWS = CBT_DecodeTerrainNormal(slope);
         }
         else
         {
@@ -1038,6 +1169,7 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
     // Renormalize only when a map actually contributed. With none bound the accumulation is just
     // normalWS scaled by the weight sum, so leaving it alone keeps every untextured terrain
     // byte-identical to the pre-Phase-B path rather than routing it through a normalize().
+    o.geometricNormalWS = normalWS;
     o.normalWS = anyNormalMap ? normalize(blendedNormal) : normalWS;
     o.metallic = metallic;
     o.roughness = roughness;

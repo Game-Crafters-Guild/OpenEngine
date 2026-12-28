@@ -1,5 +1,7 @@
 #include "Lexical.h"
 
+#include <algorithm>
+
 namespace GameEngine::ComponentScanner::Lexical
 {
 
@@ -11,19 +13,60 @@ std::string TrimEnd(std::string_view text)
     return std::string(text.substr(0, end));
 }
 
-bool ContainsWord(std::string_view text, std::string_view word)
+std::size_t FindWord(std::string_view text, std::string_view word, std::size_t from)
 {
-    std::size_t pos = text.find(word);
+    std::size_t pos = text.find(word, from);
     while (pos != std::string_view::npos)
     {
         const bool boundaryBefore = pos == 0 || !IsIdentifierChar(text[pos - 1]);
         const std::size_t after = pos + word.size();
         const bool boundaryAfter = after >= text.size() || !IsIdentifierChar(text[after]);
         if (boundaryBefore && boundaryAfter)
-            return true;
+            return pos;
         pos = text.find(word, pos + 1);
     }
-    return false;
+    return std::string_view::npos;
+}
+
+bool ContainsWord(std::string_view text, std::string_view word)
+{
+    return FindWord(text, word) != std::string_view::npos;
+}
+
+int LineCounter::LineAt(std::size_t position)
+{
+    if (position < m_Position)
+    {
+        m_Position = 0;
+        m_Line = 1;
+    }
+    const std::string_view between = m_Text.substr(m_Position, position - m_Position);
+    m_Line += static_cast<int>(std::count(between.begin(), between.end(), '\n'));
+    m_Position += between.size();
+    return m_Line;
+}
+
+std::size_t MatchBrace(std::string_view text, std::size_t openIndex, std::size_t end)
+{
+    int depth = 0;
+    for (std::size_t i = openIndex; i < end; ++i)
+    {
+        const char c = text[i];
+        if (c == '{')
+            ++depth;
+        else if (c == '}')
+        {
+            --depth;
+            if (depth == 0)
+                return i;
+        }
+    }
+    return std::string_view::npos;
+}
+
+int LineNumberAt(std::string_view text, std::size_t index)
+{
+    return LineCounter(text).LineAt(index);
 }
 
 std::vector<std::string> SplitWhitespace(std::string_view text)

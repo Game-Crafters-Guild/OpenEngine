@@ -113,7 +113,7 @@
     },
     {
       "id": "CascadedShadowMap", "type": "ShadowMap", "enabled": true,
-      "cascades": 4, "resolution": 2048, "splitLambda": 0.2,
+      "cascades": 4, "punctualResolution": 2048, "splitLambda": 0.2,
       "maxShadowDistance": 100.0, "depthBias": 0.0001, "normalBias": 0.5,
       "buffer": "ShadowData"
     },

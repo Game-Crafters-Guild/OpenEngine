@@ -8,6 +8,7 @@ set(MEMORY_SOURCES
     Source/FrameJoinedScope.cpp
     Source/FrameMemory.cpp
     Source/ObjectPool.cpp
+    Source/ProcessLifetimeName.cpp
     Source/RangeAllocator.cpp
     Source/ScratchScope.cpp
     Source/StatsRegistry.cpp

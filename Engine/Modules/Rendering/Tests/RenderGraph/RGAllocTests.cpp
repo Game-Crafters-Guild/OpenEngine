@@ -77,8 +77,8 @@ void DeclareFrame(RGFrame& frame, FrameResources resources)
 }
 
 // A representative editor-shaped frame: depth prepass, 4 CSM cascade layers,
-// compute cull, world, a 3-pass post chain, an imported history, and an
-// independent preview chain (second component).
+// compute cull that asks for the compute queue, a compute pass that does not ask, world, a 3-pass post chain,
+// an imported history, and an independent preview chain (second component). Queue placement runs as in a frame.
 void BuildRepresentativeFrame(RGGraph& g)
 {
     g.BeginFrame();
@@ -131,7 +131,12 @@ void BuildRepresentativeFrame(RGGraph& g)
     RGPassId cull = g.AddPass({"ClusterCull", 0, RGQueue::Compute});
     g.Read(cull, depth, RGAccess::Sampled);
     g.Write(cull, lights, RGAccess::StorageWrite);
+    RGResourceId exposure = buf("Exposure");
+    RGPassId snapshot = g.AddPass({"ExposureSnapshot", 0, RGQueue::Compute});
+    g.Write(snapshot, exposure, RGAccess::StorageWrite);
+    g.RequestAsyncCompute(cull);
     RGPassId world = g.AddPass({"World"});
+    g.Read(world, exposure, RGAccess::StorageRead);
     g.Read(world, depth, RGAccess::DepthRead);
     g.Read(world, shadow, RGAccess::Sampled);
     g.Read(world, lights, RGAccess::StorageRead);
@@ -156,6 +161,7 @@ void BuildRepresentativeFrame(RGGraph& g)
 
     g.Compile();
     g.Schedule();
+    g.PlaceQueues(RGGraph::kIdentityQueueMap);
     g.GenerateBarriers(RGGraph::kIdentityQueueMap);
     g.BuildSubmissionPlan();
 }

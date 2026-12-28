@@ -87,7 +87,9 @@ enum class ApplyStep : uint8
     RenderScale,
     PixelDensity,
     Lod,
-    Window,
+    Reflections,
+    AmbientOcclusion,
+    Display,
 };
 
 struct TableRow
@@ -116,10 +118,12 @@ constexpr PlayerSettingRow MakeRow(const char* key, const char* label, const cha
 template <auto Member>
 constexpr TableRow ChoiceRow(const char* key, const char* label, const char* description,
                              std::span<const PlayerSettingChoice> choices, ApplyStep step,
-                             bool (*inEffect)(const PlayerQualitySettings&) = nullptr)
+                             bool (*inEffect)(const PlayerQualitySettings&) = nullptr,
+                             PlayerSettingUnit unit = PlayerSettingUnit::None)
 {
     PlayerSettingRow row = MakeRow<Member, 1>(key, label, description, inEffect);
     row.Kind = PlayerSettingKind::Choice;
+    row.Unit = unit;
     row.Choices = choices;
     return {row, step};
 }
@@ -158,6 +162,12 @@ constexpr bool UsesFxaaQuality(const PlayerQualitySettings& quality)
            quality.AntiAliasing == Engine::Renderer::AntiAliasingMode::TemporalFXAA;
 }
 
+// A view with more than one sample withholds the reflection targets (ReflectionsProvider).
+constexpr bool DrawsReflections(const PlayerQualitySettings& quality)
+{
+    return !UsesMsaaSamples(quality) || quality.MsaaSamples <= 1u;
+}
+
 constexpr bool UsesRenderScale(const PlayerQualitySettings& quality)
 {
     return quality.RenderScaleMode == Engine::Renderer::DynamicResolutionMode::Fixed;
@@ -168,9 +178,11 @@ constexpr bool UsesTargetFps(const PlayerQualitySettings& quality)
     return quality.RenderScaleMode == Engine::Renderer::DynamicResolutionMode::Dynamic;
 }
 
+using Engine::Renderer::AmbientOcclusionLimit;
 using Engine::Renderer::AntiAliasingMode;
 using Engine::Renderer::DynamicResolutionMode;
 using Engine::Renderer::FxaaQuality;
+using Engine::Renderer::ScreenSpaceReflectionsLimit;
 
 constexpr PlayerSettingChoice kAntiAliasingChoices[] = {
     {static_cast<int32>(AntiAliasingMode::Off), "Off"},
@@ -191,7 +203,23 @@ constexpr PlayerSettingChoice kRenderScaleModeChoices[] = {
     {static_cast<int32>(DynamicResolutionMode::Fixed), "Fixed"},
     {static_cast<int32>(DynamicResolutionMode::Dynamic), "Dynamic"},
 };
+constexpr PlayerSettingChoice kReflectionsLimitChoices[] = {
+    {static_cast<int32>(ScreenSpaceReflectionsLimit::Off), "Off"},
+    {static_cast<int32>(ScreenSpaceReflectionsLimit::Low), "Low"},
+    {static_cast<int32>(ScreenSpaceReflectionsLimit::Medium), "Medium"},
+    {static_cast<int32>(ScreenSpaceReflectionsLimit::High), "High"},
+};
+constexpr PlayerSettingChoice kAmbientOcclusionLimitChoices[] = {
+    {static_cast<int32>(AmbientOcclusionLimit::Off), "Off"},
+    {static_cast<int32>(AmbientOcclusionLimit::Low), "Low"},
+    {static_cast<int32>(AmbientOcclusionLimit::Medium), "Medium"},
+    {static_cast<int32>(AmbientOcclusionLimit::High), "High"},
+};
 constexpr PlayerSettingChoice kOffOnChoices[] = {{0, "Off"}, {1, "On"}};
+#if !defined(__EMSCRIPTEN__)
+constexpr PlayerSettingChoice kFrameRateLimitChoices[] = {
+    {0, "None"}, {30, "30"}, {60, "60"}, {90, "90"}, {120, "120"}, {144, "144"}, {165, "165"}, {240, "240"}};
+#endif
 
 // The render scale row shows the scale in percent.
 constexpr int32 kPercentPerUnit = 100;
@@ -247,12 +275,35 @@ constexpr TableRow kTableRows[] = {
         "The pixels a far model can be off before it changes to a simpler model. A higher value "
         "shows less detail and costs less GPU time.",
         kLodErrorBudgetRange, ApplyStep::Lod),
+    ChoiceRow<&PlayerQualitySettings::ReflectionsLimit>(
+        "reflectionsLimit", "Screen-space reflections",
+        "The most rays that polished floors and other shiny surfaces use to reflect what is on the screen. A "
+        "scene that asks for fewer keeps its own number. MSAA with 2 or more samples draws without them.",
+        kReflectionsLimitChoices, ApplyStep::Reflections, &DrawsReflections),
+    ChoiceRow<&PlayerQualitySettings::AmbientOcclusionLimit>(
+        "ambientOcclusionLimit", "Ambient occlusion",
+        "How finely the soft shadows in corners and where things touch are drawn. Off draws none. Lower values "
+        "make them coarser and cost less GPU time. A game that draws them more coarsely keeps its own value.",
+        kAmbientOcclusionLimitChoices, ApplyStep::AmbientOcclusion),
     RangeRow<&PlayerDisplaySettings::WindowWidth>(
         "windowWidth", "Window width", "The width of the game window in windowed mode.",
-        kWindowWidthRange, ApplyStep::Window),
+        kWindowWidthRange, ApplyStep::Display),
     RangeRow<&PlayerDisplaySettings::WindowHeight>(
         "windowHeight", "Window height", "The height of the game window in windowed mode.",
-        kWindowHeightRange, ApplyStep::Window),
+        kWindowHeightRange, ApplyStep::Display),
+    ChoiceRow<&PlayerDisplaySettings::VerticalSync>(
+        "verticalSync", "VSync",
+        "Each frame waits for the display's refresh, so the picture does not tear. Off shows a frame as "
+        "soon as it is ready, which can tear.",
+        kOffOnChoices, ApplyStep::Display),
+#if !defined(__EMSCRIPTEN__)
+    // The limit is a wait on the main thread, which a browser needs for its own work.
+    ChoiceRow<&PlayerDisplaySettings::FrameRateLimit>(
+        "frameRateLimit", "Frame rate limit",
+        "The most frames per second. With VSync on, the game never draws more frames than the display "
+        "shows, so a limit at the display's refresh rate or above it has no effect.",
+        kFrameRateLimitChoices, ApplyStep::Display, nullptr, PlayerSettingUnit::FramesPerSecond),
+#endif
 };
 
 using PublicRows = std::array<PlayerSettingRow, std::size(kTableRows)>;
@@ -269,7 +320,8 @@ constexpr PublicRows MakePublicRows()
 constexpr PublicRows kPlayerSettingRows = MakePublicRows();
 
 // The engine presets. High is the shipped table. Medium and Low take the values of the tier design
-// (designs/rendering/scalable-quality.md) for these rows, and never raise a cost above High.
+// (designs/rendering/scalable-quality.md) for these rows, except the reflections and ambient occlusion
+// limits, and never raise a cost above High.
 constexpr std::size_t kHighPresetIndex = 2;
 constexpr float kMediumRenderScaleCap = 0.85f;
 constexpr float kLowRenderScaleCap = 0.67f;
@@ -298,8 +350,12 @@ PlayerQualitySettings LowerCost(const PlayerQualitySettings& shipped, float rend
 {
     PlayerQualitySettings quality = CapRenderScale(shipped, renderScaleCap);
     quality.DrawWorldAtFullDensity = false;
-    if (quality.AntiAliasing == AntiAliasingMode::MSAA && quality.MsaaSamples > 1u)
+    // The shipped picture has no screen-space reflections with MSAA, so TAA must not turn them on.
+    if (!DrawsReflections(quality))
+    {
         quality.AntiAliasing = AntiAliasingMode::TAA;
+        quality.ReflectionsLimit = ScreenSpaceReflectionsLimit::Off;
+    }
     const float scaledBudget = std::min(shipped.LodErrorBudgetPx * lodErrorBudgetScale,
                                         static_cast<float>(kLodErrorBudgetRange.Max));
     quality.LodErrorBudgetPx = std::max(shipped.LodErrorBudgetPx, scaledBudget);
@@ -347,6 +403,10 @@ void StoreClamped(PlayerSettingRecord record, const PlayerQualitySettings& quali
         if (row.Record != record)
             continue;
         const double value = row.Read(quality, display);
+        // A player can drag the window to a size outside the row's range. A change of another display
+        // setting must not resize it.
+        if (record == PlayerSettingRecord::Display && value == row.Read(outQuality, outDisplay))
+            continue;
         if (const std::optional<double> stored = ClampToRow(row, value))
         {
             row.Write(outQuality, outDisplay, *stored);
@@ -411,7 +471,17 @@ void ResizeWindow(const PlayerDisplaySettings& display, const PlayerSettingsTarg
         targets.SetWindowSize(wantedWidth, wantedHeight);
 }
 
-// Runs a quality step. Apply gives the window its size itself.
+// Gives the host the frame pacing values that differ from `applied`.
+void ApplyFramePacing(const PlayerDisplaySettings& display, const PlayerDisplaySettings& applied,
+                      const PlayerSettingsTargets& targets)
+{
+    if (targets.SetVerticalSync && display.VerticalSync != applied.VerticalSync)
+        targets.SetVerticalSync(display.VerticalSync);
+    if (targets.SetFrameRateLimit && display.FrameRateLimit != applied.FrameRateLimit)
+        targets.SetFrameRateLimit(display.FrameRateLimit);
+}
+
+// Runs a quality step. Apply gives the display values to the host itself.
 void RunApplyStep(ApplyStep step, const PlayerQualitySettings& quality,
                   const PlayerSettingsTargets& targets)
 {
@@ -444,7 +514,13 @@ void RunApplyStep(ApplyStep step, const PlayerQualitySettings& quality,
         case ApplyStep::Lod:
             renderServices->SetLODErrorBudgetPx(quality.LodErrorBudgetPx);
             break;
-        case ApplyStep::Window:
+        case ApplyStep::Reflections:
+            renderServices->SetReflectionsLimit(quality.ReflectionsLimit);
+            break;
+        case ApplyStep::AmbientOcclusion:
+            renderServices->SetAmbientOcclusionLimit(quality.AmbientOcclusionLimit);
+            break;
+        case ApplyStep::Display:
             break;
         }
     }
@@ -496,7 +572,10 @@ PlayerDisplaySettings PlayerSettings::GetDisplay() const
     // A minimized window has no size.
     if (width <= 0 || height <= 0)
         return m_Display;
-    return {static_cast<uint32>(width), static_cast<uint32>(height)};
+    PlayerDisplaySettings display = m_Display;
+    display.WindowWidth = static_cast<uint32>(width);
+    display.WindowHeight = static_cast<uint32>(height);
+    return display;
 }
 
 void PlayerSettings::SetQuality(const PlayerQualitySettings& quality)
@@ -518,7 +597,8 @@ void PlayerSettings::Apply()
 {
     const PlayerSettingsTargets targets = CollectTargets();
     for (const ApplyStep step :
-         {ApplyStep::AntiAliasing, ApplyStep::RenderScale, ApplyStep::PixelDensity, ApplyStep::Lod})
+         {ApplyStep::AntiAliasing, ApplyStep::RenderScale, ApplyStep::PixelDensity, ApplyStep::Lod,
+          ApplyStep::Reflections, ApplyStep::AmbientOcclusion})
     {
         if (StepChanged(step, m_Quality, m_AppliedQuality))
             RunApplyStep(step, m_Quality, targets);
@@ -527,6 +607,7 @@ void PlayerSettings::Apply()
     if (m_WantedDisplay)
     {
         ResizeWindow(*m_WantedDisplay, targets);
+        ApplyFramePacing(*m_WantedDisplay, m_Display, targets);
         m_Display = *std::exchange(m_WantedDisplay, std::nullopt);
     }
 }

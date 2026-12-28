@@ -309,7 +309,7 @@ namespace
 constexpr float kLayoutTolerancePx = 0.5f;
 constexpr float kAssetContentInsetPx = 16.0f;
 constexpr float kDefaultRowGapPx = 4.0f;
-constexpr float kExpectedLabelFraction = 0.37f;
+constexpr float kExpectedLabelFraction = InspectorUI::kDefaultInspectorLabelWidthPercent * 0.01f;
 constexpr float kCustomLabelWidthPercent = 50.0f;
 constexpr float kCustomLabelFraction = kCustomLabelWidthPercent * 0.01f;
 constexpr float kCustomRowIndentPx = 12.0f;
@@ -345,6 +345,38 @@ LaidOutRowCells ReadRowCells(const UIElement* row)
 float VerticalCenter(const UIElement* element)
 {
     return element->GetLayoutY() + element->GetLayoutHeight() * 0.5f;
+}
+
+// Below the Inspector's step a row puts its field on its own line under the label.
+bool IsStacked(const LaidOutRowCells& cells)
+{
+    return cells.Field->GetLayoutY() >=
+           cells.LabelCell->GetLayoutY() + cells.LabelCell->GetLayoutHeight() - kLayoutTolerancePx;
+}
+
+// Checks the form of a row: the field beside a label column of the given fraction, or under a whole-width label.
+void ExpectRowForm(const LaidOutRowCells& cells, bool stacked, float expectedLabelFraction, float expectedIndentPx,
+                   const char* rowName, uint32_t viewportWidth)
+{
+    const float rowLeft = cells.Row->GetLayoutX() + expectedIndentPx;
+    const float rowRight = cells.Row->GetLayoutX() + cells.Row->GetLayoutWidth();
+    ASSERT_EQ(IsStacked(cells), stacked) << rowName << " has the wrong form at width " << viewportWidth;
+    EXPECT_NEAR(cells.LabelCell->GetLayoutX(), rowLeft, kLayoutTolerancePx)
+        << rowName << " label X does not match row indent at width " << viewportWidth;
+    EXPECT_NEAR(cells.Field->GetLayoutX() + cells.Field->GetLayoutWidth(), rowRight, kLayoutTolerancePx)
+        << rowName << " field does not fill the row to its right edge at width " << viewportWidth;
+    if (stacked)
+    {
+        EXPECT_NEAR(cells.LabelCell->GetLayoutWidth(), rowRight - rowLeft, kLayoutTolerancePx)
+            << rowName << " label is not whole above its field at width " << viewportWidth;
+        EXPECT_NEAR(cells.Field->GetLayoutX(), rowLeft, kLayoutTolerancePx)
+            << rowName << " field does not start under the label at width " << viewportWidth;
+        return;
+    }
+    EXPECT_NEAR(cells.LabelCell->GetLayoutWidth(), (rowRight - rowLeft) * expectedLabelFraction, kLayoutTolerancePx)
+        << rowName << " label cell width does not match configured label fraction at width " << viewportWidth;
+    EXPECT_NEAR(VerticalCenter(cells.Field), VerticalCenter(cells.LabelCell), kLayoutTolerancePx)
+        << rowName << " label and field do not share one row line at width " << viewportWidth;
 }
 
 struct ShipRuleLayoutSample
@@ -404,9 +436,9 @@ bool BuildShipRuleLayout(ShipRuleLayoutSample& sample, uint32_t viewportWidth, c
     return true;
 }
 
-void ExpectRowAlignsWithSibling(const UIElement* row, const LaidOutRowCells& sibling, const char* rowName,
-                                uint32_t viewportWidth, float expectedLabelFraction = kExpectedLabelFraction,
-                                float expectedIndentPx = 0.0f)
+void ExpectRowAlignsWithSibling(const UIElement* row, const LaidOutRowCells& sibling, bool stacked,
+                                const char* rowName, uint32_t viewportWidth,
+                                float expectedLabelFraction = kExpectedLabelFraction, float expectedIndentPx = 0.0f)
 {
     ASSERT_NE(row, nullptr) << rowName << " missing at width " << viewportWidth;
     const LaidOutRowCells cells = ReadRowCells(row);
@@ -415,25 +447,13 @@ void ExpectRowAlignsWithSibling(const UIElement* row, const LaidOutRowCells& sib
     ASSERT_GT(cells.Row->GetLayoutWidth(), 0.0f) << rowName << " laid out to zero width";
     ASSERT_GT(cells.Field->GetLayoutHeight(), 0.0f) << rowName << " field laid out to zero height";
 
-    // The row stays single-line: flex-wrap is off, and the field sits beside the label cell.
-    EXPECT_FALSE(cells.Row->GetResolvedStyle().Layout.FlexWrap)
-        << rowName << " kept base flex-wrap: wrap at width " << viewportWidth;
-    EXPECT_GE(cells.Field->GetLayoutX(),
-              cells.LabelCell->GetLayoutX() + cells.LabelCell->GetLayoutWidth() - kLayoutTolerancePx)
-        << rowName << " field wrapped under label at width " << viewportWidth;
-    EXPECT_NEAR(VerticalCenter(cells.Field), VerticalCenter(cells.LabelCell), kLayoutTolerancePx)
-        << rowName << " label and field do not share one row line at width " << viewportWidth;
-
-    // Label and field columns line up with the asset rows below and follow the Inspector's indent and label width.
-    const float expectedLabelWidth = (cells.Row->GetLayoutWidth() - expectedIndentPx) * expectedLabelFraction;
-    EXPECT_NEAR(cells.LabelCell->GetLayoutX(), cells.Row->GetLayoutX() + expectedIndentPx, kLayoutTolerancePx)
-        << rowName << " label X does not match row indent at width " << viewportWidth;
+    // The row takes the form of the asset rows below and follows the Inspector's indent and label width.
+    ASSERT_EQ(IsStacked(sibling), stacked) << "the sibling asset row has the wrong form at width " << viewportWidth;
+    ExpectRowForm(cells, stacked, expectedLabelFraction, expectedIndentPx, rowName, viewportWidth);
     EXPECT_NEAR(cells.LabelCell->GetLayoutX(), sibling.LabelCell->GetLayoutX(), kLayoutTolerancePx)
         << rowName << " label X differs from sibling asset row at width " << viewportWidth;
     EXPECT_NEAR(cells.LabelCell->GetLayoutWidth(), sibling.LabelCell->GetLayoutWidth(), kLayoutTolerancePx)
         << rowName << " label width differs from sibling asset row at width " << viewportWidth;
-    EXPECT_NEAR(cells.LabelCell->GetLayoutWidth(), expectedLabelWidth, kLayoutTolerancePx)
-        << rowName << " label cell width does not match configured label fraction at width " << viewportWidth;
     EXPECT_NEAR(cells.Field->GetLayoutX(), sibling.Field->GetLayoutX(), kLayoutTolerancePx)
         << rowName << " field X differs from sibling asset row at width " << viewportWidth;
     EXPECT_NEAR(cells.Field->GetLayoutWidth(), sibling.Field->GetLayoutWidth(), kLayoutTolerancePx)
@@ -442,9 +462,9 @@ void ExpectRowAlignsWithSibling(const UIElement* row, const LaidOutRowCells& sib
 
 } // namespace
 
-// Every visible row inside ShipRuleRow stays on one line and shares the Inspector's label and field
-// columns with the asset rows below at default and narrow Inspector widths.
-TEST(ShipRuleRowLayout, VisibleRowsStayOnOneLineAndAlignWithSiblingAssetRows)
+// Every visible row inside ShipRuleRow shares the Inspector's label and field columns with the asset rows below:
+// side by side at the default widths, the field under a whole label at a narrow Inspector width.
+TEST(ShipRuleRowLayout, VisibleRowsTakeTheFormOfAndAlignWithSiblingAssetRows)
 {
     ShipRuleSelection::State state{};
     state.SelectedIndex = 1;
@@ -467,15 +487,26 @@ TEST(ShipRuleRowLayout, VisibleRowsStayOnOneLineAndAlignWithSiblingAssetRows)
         ASSERT_NE(body, nullptr) << "ShipRuleRow.uxml did not load";
         ASSERT_EQ(body->GetChildren().size(), 3u);
 
-        ExpectRowAlignsWithSibling(body->GetChildren()[0].get(), sibling, "ship-rule-row", viewportWidth);
-        ExpectRowAlignsWithSibling(body->GetChildren()[1].get(), sibling, "ship-rule-caption-row", viewportWidth);
-        ExpectRowAlignsWithSibling(body->GetChildren()[2].get(), sibling, "ship-rule-clear-row", viewportWidth);
+        const bool stacked = viewportWidth == kNarrowInspectorWidthPx;
+        ExpectRowAlignsWithSibling(body->GetChildren()[0].get(), sibling, stacked, "ship-rule-row", viewportWidth);
+        ExpectRowAlignsWithSibling(body->GetChildren()[1].get(), sibling, stacked, "ship-rule-caption-row",
+                                   viewportWidth);
+        ExpectRowAlignsWithSibling(body->GetChildren()[2].get(), sibling, stacked, "ship-rule-clear-row",
+                                   viewportWidth);
+
+        // The caption and Clear rule rows continue the row above: their empty label cell adds no blank line.
+        for (const size_t index : {size_t{1}, size_t{2}})
+        {
+            const LaidOutRowCells cells = ReadRowCells(body->GetChildren()[index].get());
+            EXPECT_NEAR(cells.Field->GetLayoutY(), cells.Row->GetLayoutY(), kLayoutTolerancePx)
+                << "a blank line above the field of row " << index << " at width " << viewportWidth;
+        }
     }
 }
 
-// An inherited rule with a long folder caption stays on one line and aligns with sibling asset rows
-// even at a narrow Inspector width.
-TEST(ShipRuleRowLayout, InheritedRuleWithLongFolderTextStaysOnOneLineAtNarrowWidth)
+// An inherited rule with a long folder caption stays inside its row and aligns with sibling asset rows
+// at a narrow Inspector width.
+TEST(ShipRuleRowLayout, InheritedRuleWithLongFolderTextStaysInsideItsRowAtNarrowWidth)
 {
     ShipRuleSelection::State state{};
     state.SelectedIndex = -1;
@@ -494,11 +525,12 @@ TEST(ShipRuleRowLayout, InheritedRuleWithLongFolderTextStaysOnOneLineAtNarrowWid
     ASSERT_NE(body, nullptr) << "ShipRuleRow.uxml did not load";
     ASSERT_EQ(body->GetChildren().size(), 1u);
 
-    ExpectRowAlignsWithSibling(body->GetChildren()[0].get(), sibling, "ship-rule-row", kNarrowInspectorWidthPx);
+    ExpectRowAlignsWithSibling(body->GetChildren()[0].get(), sibling, /*stacked=*/true, "ship-rule-row",
+                               kNarrowInspectorWidthPx);
 }
 
 // Non-default Inspector Label Width and Inspector Row Indent custom properties on .inspector-panel keep
-// ShipRuleRow aligned with sibling asset rows at default and narrow widths.
+// ShipRuleRow aligned with sibling asset rows in both row forms.
 TEST(ShipRuleRowLayout, NonDefaultLabelWidthAndIndentAlignWithSiblingAssetRows)
 {
     const std::string customRowStyleCss =
@@ -524,12 +556,13 @@ TEST(ShipRuleRowLayout, NonDefaultLabelWidthAndIndentAlignWithSiblingAssetRows)
         ASSERT_NE(body, nullptr) << "ShipRuleRow.uxml did not load";
         ASSERT_EQ(body->GetChildren().size(), 3u);
 
-        ExpectRowAlignsWithSibling(body->GetChildren()[0].get(), sibling, "ship-rule-row", viewportWidth,
+        const bool stacked = viewportWidth == kNarrowInspectorWidthPx;
+        ExpectRowAlignsWithSibling(body->GetChildren()[0].get(), sibling, stacked, "ship-rule-row", viewportWidth,
                                    kCustomLabelFraction, kCustomRowIndentPx);
-        ExpectRowAlignsWithSibling(body->GetChildren()[1].get(), sibling, "ship-rule-caption-row", viewportWidth,
-                                   kCustomLabelFraction, kCustomRowIndentPx);
-        ExpectRowAlignsWithSibling(body->GetChildren()[2].get(), sibling, "ship-rule-clear-row", viewportWidth,
-                                   kCustomLabelFraction, kCustomRowIndentPx);
+        ExpectRowAlignsWithSibling(body->GetChildren()[1].get(), sibling, stacked, "ship-rule-caption-row",
+                                   viewportWidth, kCustomLabelFraction, kCustomRowIndentPx);
+        ExpectRowAlignsWithSibling(body->GetChildren()[2].get(), sibling, stacked, "ship-rule-clear-row",
+                                   viewportWidth, kCustomLabelFraction, kCustomRowIndentPx);
     }
 }
 
@@ -583,21 +616,7 @@ TEST(ShipRuleRowLayout, AssetFoldoutRowFollowsNonDefaultLabelWidthAndIndent)
         ASSERT_GT(cells.Field->GetLayoutWidth(), 0.0f);
         ASSERT_GT(cells.Field->GetLayoutHeight(), 0.0f);
 
-        EXPECT_FALSE(cells.Row->GetResolvedStyle().Layout.FlexWrap)
-            << "asset foldout row kept flex-wrap: wrap at width " << viewportWidth;
-        EXPECT_GE(cells.Field->GetLayoutX(),
-                  cells.LabelCell->GetLayoutX() + cells.LabelCell->GetLayoutWidth() - kLayoutTolerancePx)
-            << "asset foldout field wrapped under label at width " << viewportWidth;
-        EXPECT_NEAR(VerticalCenter(cells.Field), VerticalCenter(cells.LabelCell), kLayoutTolerancePx)
-            << "asset foldout label and field do not share one row line at width " << viewportWidth;
-
-        const float expectedLabelWidth = (cells.Row->GetLayoutWidth() - kCustomRowIndentPx) * kCustomLabelFraction;
-        EXPECT_NEAR(cells.LabelCell->GetLayoutX(), cells.Row->GetLayoutX() + kCustomRowIndentPx, kLayoutTolerancePx)
-            << "asset foldout row did not apply custom indent at width " << viewportWidth;
-        EXPECT_NEAR(cells.LabelCell->GetLayoutWidth(), expectedLabelWidth, kLayoutTolerancePx)
-            << "asset foldout label cell did not apply custom label width at width " << viewportWidth;
-        EXPECT_NEAR(cells.Field->GetLayoutX() + cells.Field->GetLayoutWidth(),
-                    cells.Row->GetLayoutX() + cells.Row->GetLayoutWidth(), kLayoutTolerancePx)
-            << "asset foldout field does not fill the remaining row width at width " << viewportWidth;
+        ExpectRowForm(cells, viewportWidth == kNarrowInspectorWidthPx, kCustomLabelFraction, kCustomRowIndentPx,
+                      "asset foldout row", viewportWidth);
     }
 }

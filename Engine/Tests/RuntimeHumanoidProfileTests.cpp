@@ -3,6 +3,7 @@
 #include "Animation/RetargetMap.h"
 #include "Animation/Skeleton/SkeletonProfile.h"
 #include "AssetCore/AssetEvents.h"
+#include "AssetCore/AssetReloadInvalidator.h"
 #include "AssetDatabase/AssetStore_TextJsonl.h"
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
@@ -22,50 +23,37 @@
 #include "ECSModules/Rendering/Systems/HumanoidRetargetSystem.h"
 #include "Engine/Build/AssetCollector.h"
 #include "Engine/Build/PackagedGameLayout.h"
+#include "Engine/GameUI/GameUIHost.h"
+#include "Engine/Rendering/PairRetargetMaps.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "EngineLogCapture.h"
+#include "FileSystem/Content/ContentArchive.h"
+#include "FileSystem/Content/ContentArchiveWriter.h"
+#include "FileSystem/Content/ContentSources.h"
 #include "FileSystem/FileReadQueue.h"
+#include "HumanoidRetargetSystemTestAccess.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Scene/AssetManagerSceneResolver.h"
 #include "Types/PathUtils.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <future>
 #include <gtest/gtest.h>
 #include <iterator>
 #include <mutex>
 #include <numeric>
+#include <span>
 #include <sstream>
 #include <thread>
 
 using namespace GameEngine;
 namespace fs = std::filesystem;
 namespace Renderer = GameEngine::Engine::Renderer;
-
-namespace GameEngine::Engine::Renderer
-{
-struct HumanoidRetargetSystemTestAccess
-{
-    // The target rig that the character of a target runtime id uses. Null when not resolved.
-    static const Animation::HumanoidRig* TargetRig(const HumanoidRetargetSystem& system, uint32 runtimeId)
-    {
-        const auto it = system.m_Characters.find(runtimeId);
-        return it == system.m_Characters.end() ? nullptr : it->second.TargetRig;
-    }
-    // Runs the drain of the queued asset events, as the next update does before it touches a character.
-    static void DrainEvents(HumanoidRetargetSystem& system) { system.DrainHotReloadEvents(); }
-    // Queues a rig event, as an asset event callback does on its own thread.
-    static void QueueRig(HumanoidRetargetSystem& system, const GUID& rig) { system.QueueRigReload(rig); }
-    // The rig events that wait for a drain.
-    static size_t QueuedRigs(HumanoidRetargetSystem& system)
-    {
-        std::lock_guard<std::mutex> lock(system.m_PendingReloadMutex);
-        return system.m_PendingRigReloads.size();
-    }
-};
-} // namespace GameEngine::Engine::Renderer
 
 namespace
 {
@@ -262,6 +250,27 @@ class RuntimeHumanoidProfileTest : public testing::Test
         skeleton.runtimeId = Renderer::SkeletonStore::Instance().CreateRuntime(targetId);
         return world.Create(animator, skeleton).GetHandle();
     }
+    // Another character of the pair of `actor`, with a clip of its own, which can name its model.
+    ECS::EntityHandle SecondActor(ECS::World& world, ECS::EntityHandle actor, const AssetReference& clipModel = {})
+    {
+        auto& clips = Renderer::ClipStore::Instance();
+        const auto firstClip = clips.Get(world.GetComponent<Components::AnimatorRef>(actor)->ClipIndex);
+        auto clip = std::make_shared<AnimationClip>(GUID::Generate(), firstClip->GetPath());
+        clip->SetChannelsAndDurationForTest(firstClip->GetChannels(), 1);
+        if (!clipModel.guid.IsNull())
+            clip->SetSource(clipModel, 0);
+        return ActorWithClip(world, actor, clips.RegisterRuntimeClip(clip->GetGUID(), clip));
+    }
+    // Another character with the model of `actor`, which plays the clip at `clipIndex`.
+    ECS::EntityHandle ActorWithClip(ECS::World& world, ECS::EntityHandle actor, int32 clipIndex)
+    {
+        Components::AnimatorRef animator;
+        animator.ClipIndex = clipIndex;
+        Components::SkeletonRef skeleton;
+        skeleton.skeletonId = world.GetComponent<Components::SkeletonRef>(actor)->skeletonId;
+        skeleton.runtimeId = Renderer::SkeletonStore::Instance().CreateRuntime(skeleton.skeletonId);
+        return world.Create(animator, skeleton).GetHandle();
+    }
     // Resolves the actor's retarget map through the asset manager and verifies it is loaded.
     void LoadRetargetMap(ECS::World& world, ECS::EntityHandle actor)
     {
@@ -286,6 +295,195 @@ class RuntimeHumanoidProfileTest : public testing::Test
         ASSERT_TRUE(clip->LoadFromData({reinterpret_cast<const uint8*>(text.data()), text.size()}));
         animator->ClipIndex = clips.RegisterRuntimeClip(clip->GetGUID(), clip);
     }
+    // The skeleton of Skeleton(path) with one more bone, `Cloth` under the hips, that no humanoid role names. Its
+    // places are `scale` times the profile's, and the cloth rests turned by `clothDegrees` about X.
+    uint32 TwinSkeleton(const fs::path& path, float scale, float clothDegrees)
+    {
+        const uint32 id = Skeleton(path);
+        Animation::SkeletonData& data = *Renderer::SkeletonStore::Instance().Get(id);
+        for (float& value : data.RestTranslation)
+            value *= scale;
+        const float half = clothDegrees * kRadiansPerDegree / 2.0f;
+        data.BoneNames.emplace_back("Cloth");
+        data.Parent.push_back(0);
+        data.RestTranslation.insert(data.RestTranslation.end(), {0.0f, -0.2f * scale, 0.1f * scale});
+        data.RestRotation.insert(data.RestRotation.end(), {std::sin(half), 0.0f, 0.0f, std::cos(half)});
+        data.RestScale.insert(data.RestScale.end(), {1.0f, 1.0f, 1.0f});
+        const uint32 cloth = data.BoneCount++;
+        data.SkinJointCount = data.BoneCount;
+        data.JointNodes.push_back(cloth);
+        data.BindPose.resize(data.BoneCount * 16);
+        data.InverseBind.resize(data.BoneCount * 16);
+        for (uint32 k : {0u, 5u, 10u, 15u})
+            data.BindPose[cloth * 16 + k] = data.InverseBind[cloth * 16 + k] = 1;
+        data.BuildBoneNameLookup();
+        return id;
+    }
+    // A channel of `bone` on `skeleton` with one key at the bone's rest place and no turn.
+    static AnimChannel RestKey(const Animation::SkeletonData& skeleton, uint32 bone, AnimPath path)
+    {
+        AnimChannel channel{};
+        channel.boneIndex = bone;
+        channel.targetName = skeleton.BoneNames[bone];
+        channel.targetNameId = HashStringId(skeleton.BoneNames[bone]);
+        channel.path = path;
+        AnimKeyframe key{};
+        key.rotation[3] = 1.0f;
+        for (uint32 k = 0; k < 3; ++k)
+            key.translation[k] = skeleton.RestTranslation[bone * 3 + k];
+        channel.keys.push_back(key);
+        return channel;
+    }
+    // A clip that keys the hips' place, the spine's place and a 20 degree turn about Z, and the cloth 30 degrees
+    // past its rest about X on `skeleton`, whose bones carry the same names at the same numbers as the target's.
+    std::shared_ptr<AnimationClip> TwinClip(const Animation::SkeletonData& skeleton, const AssetReference& source)
+    {
+        auto hips = RestKey(skeleton, 0, AnimPath::Translation);
+        auto spinePlace = RestKey(skeleton, 1, AnimPath::Translation);
+        auto spineTurn = RestKey(skeleton, 1, AnimPath::Rotation);
+        spineTurn.keys[0].rotation[2] = std::sin(10.0f * kRadiansPerDegree);
+        spineTurn.keys[0].rotation[3] = std::cos(10.0f * kRadiansPerDegree);
+        const uint32 cloth = skeleton.BoneCount - 1;
+        auto clothTurn = RestKey(skeleton, cloth, AnimPath::Rotation);
+        const float restHalf = std::asin(skeleton.RestRotation[cloth * 4]);
+        clothTurn.keys[0].rotation[0] = std::sin(restHalf + 15.0f * kRadiansPerDegree);
+        clothTurn.keys[0].rotation[3] = std::cos(restHalf + 15.0f * kRadiansPerDegree);
+        auto clip = std::make_shared<AnimationClip>(GUID::Generate(), PathFromUtf8(source.path));
+        clip->SetChannelsAndDurationForTest({hips, spinePlace, spineTurn, clothTurn}, 1.0f);
+        clip->SetSource(source, 0);
+        return clip;
+    }
+    struct Twin
+    {
+        ECS::EntityHandle Actor;
+        uint32 SourceSkeleton = 0;
+        uint32 TargetSkeleton = 0;
+        std::shared_ptr<ModelAsset> SourceModel;
+        std::shared_ptr<AnimationClip> Clip;
+    };
+    // The skeleton and model of `source.fbx`.
+    struct TwinSource
+    {
+        float Scale = 1.0f;        // its places, times the profile's
+        float ClothDegrees = 0.0f; // its cloth's rest turn about X
+        float HipsRaise = 0.0f;    // added to its hips' rest height, as a file with no skin rests them at a first key
+        bool PublishRig = true;
+        bool Loaded = true; // false: the model is resident and still loads
+        bool Resident = true;  // false: the model is listed and not resident
+        bool TargetRig = true; // false: the character's model is resident with no humanoid rig
+    };
+    // A character on `target.fbx` (TwinSkeleton at 1, cloth at rest) that plays TwinClip of `source.fbx`.
+    Twin TwinActor(ECS::World& world, const TwinSource& twin)
+    {
+        const auto source = root / "project/source.fbx";
+        const auto target = root / "project/target.fbx";
+        std::ofstream(source) << "fixture";
+        std::ofstream(target) << "fixture";
+        const uint32 sourceId = TwinSkeleton(source, twin.Scale, twin.ClothDegrees);
+        Renderer::SkeletonStore::Instance().Get(sourceId)->RestTranslation[1] += twin.HipsRaise;
+        const uint32 targetId = TwinSkeleton(target, 1.0f, 0.0f);
+        const GUID sourceGuid = assets->ResolveAssetGuid(source);
+        auto sourceModel = std::make_shared<ModelAsset>(sourceGuid, source);
+        if (twin.Loaded)
+            sourceModel->SetMeshesForTest({});
+        sourceModel->SetSkeletonIdForTest(sourceId);
+        if (twin.Resident)
+            assets->RegisterLoadedAsset(sourceGuid, sourceModel);
+        if (twin.PublishRig)
+            PublishRig(source, sourceId);
+        if (twin.TargetRig)
+            PublishRig(target, targetId);
+        else
+        {
+            const GUID targetGuid = assets->ResolveAssetGuid(target);
+            auto targetModel = std::make_shared<ModelAsset>(targetGuid, target);
+            targetModel->SetMeshesForTest({});
+            targetModel->SetSkeletonIdForTest(targetId);
+            assets->RegisterLoadedAsset(targetGuid, targetModel);
+        }
+        const auto clip = TwinClip(*Renderer::SkeletonStore::Instance().Get(sourceId),
+                                   AssetReference(sourceGuid, AssetType::Model, PathToUtf8(source)));
+        return {PlayOn(world, targetId, clip), sourceId, targetId, sourceModel, clip};
+    }
+    // One animation update and its staged components.
+    static void Step(Renderer::AnimationSystem& animation, ECS::World& world)
+    {
+        animation.Update(world, .016f);
+        world.ProcessCommands();
+    }
+    // An entity on its own runtime of `skeletonId` that plays `clip`.
+    ECS::EntityHandle PlayOn(ECS::World& world, uint32 skeletonId, const std::shared_ptr<AnimationClip>& clip)
+    {
+        Components::AnimatorRef animator;
+        animator.ClipIndex = Renderer::ClipStore::Instance().RegisterRuntimeClip(clip->GetGUID(), clip);
+        Components::SkeletonRef skeleton;
+        skeleton.skeletonId = skeletonId;
+        skeleton.runtimeId = Renderer::SkeletonStore::Instance().CreateRuntime(skeletonId);
+        return world.Create(animator, skeleton).GetHandle();
+    }
+    // The model-space matrices of the runtime of `actor`, 16 floats per bone (the fixture's inverse binds are 1).
+    std::vector<float> Pose(ECS::World& world, ECS::EntityHandle actor) const
+    {
+        const auto* skeleton = world.GetComponent<Components::SkeletonRef>(actor);
+        const auto* runtime = skeleton ? Renderer::SkeletonStore::Instance().GetRuntime(skeleton->runtimeId) : nullptr;
+        std::vector<float> pose;
+        for (size_t i = 0; runtime && i < runtime->CompactSkinMatrices.size(); ++i)
+            pose.push_back(runtime->CompactSkinMatrices[i]);
+        return pose;
+    }
+    std::filesystem::path RigFile(const std::string& model) const
+    {
+        return root / ("project/" + model + ".humanoidrig.json");
+    }
+    // Writes the published rig of `<model>.fbx` to its rig file, names the file in the model's settings and registers
+    // the model loaded on `skeletonId`. Returns the file's GUID.
+    GUID NameRigFile(const std::string& model, uint32 skeletonId)
+    {
+        const auto path = root / ("project/" + model + ".fbx");
+        const GUID modelGuid = assets->ResolveAssetGuid(path);
+        const auto rig = PublishedRig(modelGuid);
+        if (!rig || !rig->SaveToPath(RigFile(model)))
+            return {};
+        const GUID rigFileGuid = assets->ResolveAssetGuid(RigFile(model));
+        if (!assets->GetRegistry().SetMetaValue(path, kModelHumanoidRigMetaKey,
+                                                R"([path=")" + model + R"(.humanoidrig.json" guid=")" +
+                                                    rigFileGuid.ToString() + R"("])"))
+            return {};
+        auto asset = std::make_shared<ModelAsset>(modelGuid, path);
+        asset->SetMeshesForTest({});
+        asset->SetSkeletonIdForTest(skeletonId);
+        assets->RegisterLoadedAsset(modelGuid, asset);
+        return rigFileGuid;
+    }
+    void SendRigFileEvent(const std::string& model)
+    {
+        assets->GetEventDispatcher().DispatchEvent(AssetEvents::AssetReloaded(
+            assets->ResolveAssetGuid(RigFile(model)), AssetType::HumanoidRig, RigFile(model)));
+    }
+    // Saves the rig file of `<model>.fbx` without its chain `kind` and sends the file's event.
+    bool SaveRigWithout(const std::string& model, Animation::ChainKind kind)
+    {
+        Animation::HumanoidRig edited(GUID::Generate(), RigFile(model));
+        if (!edited.Load() || std::erase_if(edited.ChainsMutable(), [&](const auto& c) { return c.Kind == kind; }) != 1)
+            return false;
+        edited.SetAutoGenerated(false);
+        if (!edited.SaveToPath(RigFile(model)))
+            return false;
+        SendRigFileEvent(model);
+        return true;
+    }
+    // The map that the component of `actor` names, as the asset manager holds it now.
+    std::shared_ptr<Animation::RetargetMap> MapOf(ECS::World& world, ECS::EntityHandle actor) const
+    {
+        const auto* component = world.GetComponent<Components::HumanoidRetargeterComponent>(actor);
+        return component ? std::dynamic_pointer_cast<Animation::RetargetMap>(assets->GetAsset(component->Map.ToGuid()))
+                         : nullptr;
+    }
+    static bool Pairs(const Animation::RetargetMap& map, Animation::ChainKind kind)
+    {
+        return std::ranges::any_of(map.ChainMap(), [&](const auto& pairing) { return pairing.Kind == kind; });
+    }
+    static constexpr float kRadiansPerDegree = 3.14159265f / 180.0f;
 };
 
 TEST_F(RuntimeHumanoidProfileTest, ModelPostLoadUsesProjectProfileWithoutEditorMount)
@@ -648,7 +846,7 @@ TEST_F(RuntimeHumanoidProfileTest, ModelReloadReplacesTheRigInUse)
     ASSERT_TRUE(after);
     ASSERT_NE(after, before);
     assets->GetEventDispatcher().DispatchEvent(
-        AssetEvents::AssetReloaded(targetModel, AssetType::Model, PathToUtf8(target)));
+        AssetEvents::AssetReloaded(targetModel, AssetType::Model, target));
     retarget.Update(world, .016f);
     EXPECT_EQ(Renderer::HumanoidRetargetSystemTestAccess::TargetRig(retarget, skeleton->runtimeId), after.get())
         << "the retarget system still uses the rig the reload replaced";
@@ -739,7 +937,7 @@ TEST_F(RuntimeHumanoidProfileTest, EventOfAnotherModelKeepsTheCharacterOnItsRig)
     ASSERT_TRUE(inUse);
 
     assets->GetEventDispatcher().DispatchEvent(
-        AssetEvents::AssetReloaded(GUID::Generate(), AssetType::Model, PathToUtf8(root / "project/other.fbx")));
+        AssetEvents::AssetReloaded(GUID::Generate(), AssetType::Model, root / "project/other.fbx"));
     Renderer::HumanoidRetargetSystemTestAccess::DrainEvents(retarget);
     EXPECT_EQ(Renderer::HumanoidRetargetSystemTestAccess::TargetRig(retarget, skeleton->runtimeId), inUse)
         << "the event of a model that no character uses dropped the character's rig";
@@ -783,7 +981,7 @@ TEST_F(RuntimeHumanoidProfileTest, EditOfTheEditedRigFileReachesTheCharacter)
     edited.SetAutoGenerated(false);
     ASSERT_TRUE(edited.SaveToPath(rigFile));
     assets->GetEventDispatcher().DispatchEvent(
-        AssetEvents::AssetReloaded(rigFileGuid, AssetType::HumanoidRig, PathToUtf8(rigFile)));
+        AssetEvents::AssetReloaded(rigFileGuid, AssetType::HumanoidRig, rigFile));
     retarget.Update(world, .016f);
     const auto* now = Renderer::HumanoidRetargetSystemTestAccess::TargetRig(retarget, skeleton->runtimeId);
     ASSERT_TRUE(now);
@@ -831,7 +1029,7 @@ TEST_F(RuntimeHumanoidProfileTest, EditOfTheEditedRigFileWithNoCharacterReachesA
     edited.SetAutoGenerated(false);
     ASSERT_TRUE(edited.SaveToPath(rigFile));
     assets->GetEventDispatcher().DispatchEvent(
-        AssetEvents::AssetReloaded(rigFileGuid, AssetType::HumanoidRig, PathToUtf8(rigFile)));
+        AssetEvents::AssetReloaded(rigFileGuid, AssetType::HumanoidRig, rigFile));
     retarget.Update(idle, .016f);
 
     retarget.Update(world, .016f);
@@ -1040,7 +1238,7 @@ TEST_F(RuntimeHumanoidProfileTest, ExportOfAModelWhoseEditedRigIsMissingStopsWit
     std::vector<std::string> warnings;
     std::string error;
     EXPECT_FALSE(collector.CollectGameContent({"Scenes/Field.scene"}, {}, root / "project", manifest, warnings, error));
-    const std::string chain = "Scenes/Field.scene → model.fbx → gone.humanoidrig.json";
+    const std::string chain = "Scenes/Field.scene -> model.fbx -> gone.humanoidrig.json";
     EXPECT_NE(error.find(chain), std::string::npos) << error;
     EXPECT_NE(error.find("Use automatic rig"), std::string::npos) << error;
     EXPECT_EQ(error.find("gone.humanoidrig.json"), error.rfind("gone.humanoidrig.json")) << error;
@@ -1099,6 +1297,214 @@ TEST_F(RuntimeHumanoidProfileTest, ExportWalkReadsNoModelFileForTheRigKey)
     assets->GetParserRegistry().UnregisterParser(parser);
     EXPECT_EQ(parser->Reads.load(), 0) << "the export walk read model files again";
     EXPECT_TRUE(manifest.ContainsGuid(rigGuid));
+}
+
+// Registers a stand-in file at `file` in the project, as an import does.
+static GUID RegisterProjectFile(AssetManager& assets, const fs::path& file, const std::string& text = "fixture")
+{
+    fs::create_directories(file.parent_path());
+    std::ofstream(file) << text;
+    return assets.ResolveAssetGuid(file);
+}
+
+static void RenameProjectFile(AssetManager& assets, const fs::path& from, const fs::path& to)
+{
+    fs::rename(from, to);
+    ASSERT_TRUE(assets.RenameAssetPath(from, to));
+}
+
+constexpr const char* kMapWithoutModels = R"({"version": 1, "chainMap": [], "opStack": []})";
+
+// Writes and registers an authored map at `file` that pairs `source` with `target`.
+static GUID RegisterAuthoredMap(AssetManager& assets, const fs::path& file, const GUID& source, const GUID& target)
+{
+    fs::create_directories(file.parent_path());
+    Animation::RetargetMap authored(GUID::Generate(), file);
+    authored.SetSourceModelRef(source);
+    authored.SetTargetModelRef(target);
+    EXPECT_TRUE(authored.SaveToPath(file));
+    return assets.ResolveAssetGuid(file);
+}
+
+// Exports the game of the scene `Scenes/Field.scene` that names `resources` (path, GUID) through the collection of a
+// game export. The project supplies the default UI font.
+static AssetManifest ExportGameNaming(AssetManager& assets, const fs::path& project,
+                                      const std::vector<std::pair<std::string, GUID>>& resources,
+                                      std::vector<std::string>& warnings)
+{
+    EXPECT_FALSE(RegisterProjectFile(assets, project / GameUIHost::kDefaultFontPath, "TTFDATA").IsNull());
+    fs::create_directories(project / "Scenes");
+    std::ofstream scene(project / "Scenes/Field.scene");
+    scene << "[scene name=\"Field\" version=1]\n";
+    for (size_t index = 0; index < resources.size(); ++index)
+        scene << "[resource id=\"r" << index << "\" path=\"" << resources[index].first << "\" guid=\""
+              << resources[index].second.ToString() << "\"]\n";
+    scene.close();
+    EXPECT_FALSE(assets.ResolveAssetGuid(project / "Scenes/Field.scene").IsNull());
+    AssetCollector collector(assets);
+    AssetManifest manifest;
+    std::string error;
+    EXPECT_TRUE(collector.CollectGameContent({"Scenes/Field.scene"}, {}, project, manifest, warnings, error)) << error;
+    return manifest;
+}
+
+// The warnings that name `text`.
+static std::vector<std::string> WarningsNaming(const std::vector<std::string>& warnings, const std::string& text)
+{
+    std::vector<std::string> naming;
+    for (const std::string& warning : warnings)
+        if (warning.find(text) != std::string::npos)
+            naming.push_back(warning);
+    return naming;
+}
+
+// An export of a character that plays a clip of another model ships the map that its author wrote for the pair. The
+// game finds the map by its two models, so no edge of the scene, a model or the clip names it.
+TEST_F(RuntimeHumanoidProfileTest, ExportShipsTheAuthoredMapOfAPairThatItShips)
+{
+    Stage(root / "project");
+    const GUID sourceGuid = RegisterProjectFile(*assets, root / "project/Source.fbx");
+    const GUID targetGuid = RegisterProjectFile(*assets, root / "project/Target.fbx");
+    ASSERT_FALSE(sourceGuid.IsNull());
+    ASSERT_FALSE(targetGuid.IsNull());
+    AnimationClip clip(GUID::Generate(), root / "project/Walk.anim");
+    clip.SetSource(AssetReference(sourceGuid, AssetType::Model, "Source.fbx"), 0);
+    ASSERT_TRUE(clip.SaveToPath(root / "project/Walk.anim"));
+    const GUID clipGuid = assets->ResolveAssetGuid(root / "project/Walk.anim");
+    ASSERT_FALSE(clipGuid.IsNull());
+    const GUID mapGuid =
+        RegisterAuthoredMap(*assets, root / "project/Source_to_Target.retargetmap.json", sourceGuid, targetGuid);
+    ASSERT_FALSE(mapGuid.IsNull());
+
+    std::vector<std::string> warnings;
+    const AssetManifest manifest = ExportGameNaming(
+        *assets, root / "project", {{"Target.fbx", targetGuid}, {"Walk.anim", clipGuid}, {"Source.fbx", sourceGuid}},
+        warnings);
+    EXPECT_TRUE(manifest.ContainsGuid(targetGuid));
+    EXPECT_TRUE(manifest.ContainsGuid(clipGuid));
+    EXPECT_TRUE(manifest.ContainsGuid(sourceGuid)) << "the export did not ship the model that the clip names";
+    EXPECT_TRUE(manifest.ContainsGuid(mapGuid)) << "the export did not ship the authored map of the pair";
+    EXPECT_TRUE(WarningsNaming(warnings, "Retarget map").empty());
+}
+
+// An export ships a map only when its two models ship. A map whose target ships and whose source does not gets one
+// warning; a map whose target does not ship gets none. The file's name and folder decide nothing.
+TEST_F(RuntimeHumanoidProfileTest, ExportShipsOnlyTheMapsWhoseTwoModelsShip)
+{
+    Stage(root / "project");
+    const fs::path project = root / "project";
+    const GUID knight = RegisterProjectFile(*assets, project / "Characters/Knight.fbx");
+    const GUID wolf = RegisterProjectFile(*assets, project / "Characters/Wolf.fbx");
+    const GUID mage = RegisterProjectFile(*assets, project / "Rigs/Mage.fbx");
+    ASSERT_FALSE(knight.IsNull() || wolf.IsNull() || mage.IsNull());
+    const GUID shipped = RegisterAuthoredMap(*assets, project / "Rigs/Tuned.retargetmap.json", wolf, knight);
+    const GUID noSource =
+        RegisterAuthoredMap(*assets, project / "Characters/Mage_to_Knight.retargetmap.json", mage, knight);
+    const GUID noTarget = RegisterAuthoredMap(*assets, project / "Rigs/Knight_to_Mage.retargetmap.json", knight, mage);
+    ASSERT_FALSE(shipped.IsNull() || noSource.IsNull() || noTarget.IsNull());
+
+    std::vector<std::string> warnings;
+    const AssetManifest manifest = ExportGameNaming(
+        *assets, project, {{"Characters/Knight.fbx", knight}, {"Characters/Wolf.fbx", wolf}}, warnings);
+    EXPECT_TRUE(manifest.ContainsGuid(shipped)) << "the export did not ship the map of two shipped models";
+    EXPECT_FALSE(manifest.ContainsGuid(noSource)) << "the export shipped a map whose source model does not ship";
+    EXPECT_FALSE(manifest.ContainsGuid(noTarget)) << "the export shipped a map whose target model does not ship";
+    EXPECT_FALSE(manifest.ContainsGuid(mage));
+    EXPECT_EQ(WarningsNaming(warnings, "Retarget map"),
+              std::vector<std::string>{
+                  "Retarget map 'Characters/Mage_to_Knight.retargetmap.json' does not ship: its source model "
+                  "'Rigs/Mage.fbx' is not in the export. A character of 'Characters/Knight.fbx' that plays a clip of "
+                  "'Rigs/Mage.fbx' plays it with no retarget. Add the source model to a shipped scene."});
+}
+
+// The map's file and the scene still have the names and the GUIDs from before the renames.
+TEST_F(RuntimeHumanoidProfileTest, ExportShipsTheMapOfRenamedModels)
+{
+    Stage(root / "project");
+    const fs::path project = root / "project";
+    const GUID knight = RegisterProjectFile(*assets, project / "Knight.fbx");
+    const GUID wolf = RegisterProjectFile(*assets, project / "Wolf.fbx");
+    const GUID map = RegisterAuthoredMap(*assets, project / "Walk.retargetmap.json", wolf, knight);
+    ASSERT_NO_FATAL_FAILURE(RenameProjectFile(*assets, project / "Knight.fbx", project / "Hero.fbx"));
+    ASSERT_NO_FATAL_FAILURE(RenameProjectFile(*assets, project / "Wolf.fbx", project / "Beast.fbx"));
+    ASSERT_NE(assets->GetRegistry().ResolveGuid(wolf), wolf) << "premise: a rename gives a new GUID";
+
+    std::vector<std::string> warnings;
+    const AssetManifest manifest =
+        ExportGameNaming(*assets, project, {{"Knight.fbx", knight}, {"Wolf.fbx", wolf}}, warnings);
+    EXPECT_TRUE(manifest.ContainsGuid(map)) << "the packed game has no map for the pair";
+    EXPECT_TRUE(WarningsNaming(warnings, "Retarget map").empty()) << ::testing::PrintToString(warnings);
+}
+
+// An export ships only the map that the game uses when two maps name one pair, and names both in one warning. A map
+// that names no models gets one warning too.
+TEST_F(RuntimeHumanoidProfileTest, ExportShipsOneOfTwoMapsOfAPairWithAWarning)
+{
+    Stage(root / "project");
+    const fs::path project = root / "project";
+    const GUID knight = RegisterProjectFile(*assets, project / "Knight.fbx");
+    const GUID wolf = RegisterProjectFile(*assets, project / "Wolf.fbx");
+    const GUID second = RegisterAuthoredMap(*assets, project / "Maps/Walk 1.retargetmap.json", wolf, knight);
+    const GUID first = RegisterAuthoredMap(*assets, project / "Maps/Walk.retargetmap.json", wolf, knight);
+    const GUID empty = RegisterAuthoredMap(*assets, project / "Maps/Empty.retargetmap.json", GUID(), GUID());
+
+    std::vector<std::string> warnings;
+    const AssetManifest manifest =
+        ExportGameNaming(*assets, project, {{"Knight.fbx", knight}, {"Wolf.fbx", wolf}}, warnings);
+    EXPECT_TRUE(manifest.ContainsGuid(first));
+    EXPECT_FALSE(manifest.ContainsGuid(second));
+    EXPECT_FALSE(manifest.ContainsGuid(empty));
+    EXPECT_EQ(WarningsNaming(warnings, "Retarget map"),
+              (std::vector<std::string>{
+                  "Retarget map 'Maps/Empty.retargetmap.json' does not ship: it does not load or does not name its two "
+                  "models. Correct it, or delete it.",
+                  "Retarget map 'Maps/Walk 1.retargetmap.json' does not ship: 'Maps/Walk.retargetmap.json' names the "
+                  "same two models, and a character with no map of its own uses that one. Delete the first one, or name "
+                  "it in a HumanoidRetargeterComponent of a shipped scene."}));
+}
+
+// A character of the scene has the second map as its own one.
+TEST_F(RuntimeHumanoidProfileTest, ExportShipsTheSecondMapThatASceneNamesWithoutAWarning)
+{
+    Stage(root / "project");
+    const fs::path project = root / "project";
+    const GUID knight = RegisterProjectFile(*assets, project / "Knight.fbx");
+    const GUID wolf = RegisterProjectFile(*assets, project / "Wolf.fbx");
+    const GUID own = RegisterAuthoredMap(*assets, project / "Walk 1.retargetmap.json", wolf, knight);
+    const GUID first = RegisterAuthoredMap(*assets, project / "Walk.retargetmap.json", wolf, knight);
+
+    std::vector<std::string> warnings;
+    const AssetManifest manifest = ExportGameNaming(
+        *assets, project, {{"Knight.fbx", knight}, {"Wolf.fbx", wolf}, {"Walk 1.retargetmap.json", own}}, warnings);
+    EXPECT_TRUE(manifest.ContainsGuid(own));
+    EXPECT_TRUE(manifest.ContainsGuid(first)) << "the characters with no map of their own";
+    EXPECT_TRUE(WarningsNaming(warnings, "Retarget map").empty()) << ::testing::PrintToString(warnings);
+}
+
+// A map whose own rule is Never stays out of the export with one warning: no shipped asset names the map, so the
+// rule is no error.
+TEST_F(RuntimeHumanoidProfileTest, ExportKeepsAMapSetToNeverShipOutWithAWarning)
+{
+    Stage(root / "project");
+    const fs::path project = root / "project";
+    const GUID sourceGuid = RegisterProjectFile(*assets, project / "Source.fbx");
+    const GUID targetGuid = RegisterProjectFile(*assets, project / "Target.fbx");
+    const fs::path mapPath = project / "Source_to_Target.retargetmap.json";
+    const GUID mapGuid = RegisterAuthoredMap(*assets, mapPath, sourceGuid, targetGuid);
+    ASSERT_FALSE(sourceGuid.IsNull() || targetGuid.IsNull() || mapGuid.IsNull());
+    ASSERT_TRUE(assets->GetRegistry().SetMetaValue(mapPath, std::string(ShipRules::kAssetMetaKey), "never"));
+
+    std::vector<std::string> warnings;
+    const AssetManifest manifest =
+        ExportGameNaming(*assets, project, {{"Target.fbx", targetGuid}, {"Source.fbx", sourceGuid}}, warnings);
+    EXPECT_TRUE(manifest.ContainsGuid(sourceGuid));
+    EXPECT_TRUE(manifest.ContainsGuid(targetGuid));
+    EXPECT_FALSE(manifest.ContainsGuid(mapGuid)) << "the export shipped a map set to Never ship";
+    EXPECT_EQ(WarningsNaming(warnings, "Retarget map"),
+              std::vector<std::string>{
+                  "Retarget map 'Source_to_Target.retargetmap.json' does not ship: Source_to_Target.retargetmap.json "
+                  "is set to Never ship (from its own rule). A character of 'Target.fbx' that plays a clip of "
+                  "'Source.fbx' uses a map that the engine builds."});
 }
 
 // A rig key that is not an asset reference gets one warning that names the model and the key. A model
@@ -1304,8 +1710,6 @@ TEST_F(RuntimeHumanoidProfileTest, ExportRejectsProjectProfileCollisionWithoutOv
                      "collection log");
     ASSERT_EQ(manifest.entries.size(), 1u);
     EXPECT_EQ(manifest.entries.front().guid, authoredGuid);
-    // The Always walk gives the path in the registry's key form, which folds letter case on a file system
-    // that ignores case, so the test compares the file and not the spelling.
     EXPECT_TRUE(std::filesystem::equivalent(manifest.entries.front().sourcePath, authoredPath));
 }
 
@@ -1425,6 +1829,20 @@ TEST_F(RuntimeHumanoidProfileTest, CrossModelRetargetPlaysAndWritesNoFile)
     EXPECT_EQ(Files(), filesBefore) << "cross-model retarget wrote a file under the project root";
 }
 
+// Mounts the archive `archiveFile` alone at `contentRoot`, as a shipped run's start does, for the scope.
+class ScopedShippedContent
+{
+public:
+    ScopedShippedContent(const fs::path& archiveFile, const fs::path& contentRoot)
+    {
+        FileSystem::ContentSources sources;
+        std::string error;
+        EXPECT_TRUE(sources.AddArchive(archiveFile, contentRoot, error)) << error;
+        FileSystem::MountContent(std::move(sources));
+    }
+    ~ScopedShippedContent() { FileSystem::MountContent({}); }
+};
+
 // In a shipped game's read-only package, a clip whose rig shares no bone name with the target character
 // retargets in memory, writes no file, adds no registry record, and logs no warning or error.
 TEST_F(RuntimeHumanoidProfileTest, PackagedPairRetargetsAndWritesNothing)
@@ -1460,6 +1878,12 @@ TEST_F(RuntimeHumanoidProfileTest, PackagedPairRetargetsAndWritesNothing)
         ASSERT_TRUE(store.UpsertAsset(row, nullptr));
     }
     ASSERT_TRUE(store.SaveToFile(packageRoot / ".assetmanifest", nullptr));
+    // The game reads its content from a packed file that holds no map, so the pair asks the registry for no file.
+    FileSystem::ContentArchiveWriter writer;
+    std::string error;
+    const std::string modelEntry = "Assets/Characters/Target.fbx";
+    ASSERT_TRUE(writer.AddFilesUnder(exportRoot, std::span(&modelEntry, 1), error)) << error;
+    ASSERT_TRUE(writer.Write(exportRoot / FileSystem::kContentArchiveFileName, error)) << error;
 
     ScriptsConfig scripts;
     scripts.disableClr = true;
@@ -1472,6 +1896,7 @@ TEST_F(RuntimeHumanoidProfileTest, PackagedPairRetargetsAndWritesNothing)
     config.AssetDirectory = "Assets";
     ASSERT_TRUE(engine.Initialize(config));
     assets = &engine.GetAssetManager();
+    const ScopedShippedContent content(exportRoot / FileSystem::kContentArchiveFileName, exportRoot);
 
     const uint32 srcSkelId = Skeleton(sourcePath, true, "mixamorig:");
     const uint32 tgtSkelId = Skeleton(targetPath, true);
@@ -1532,30 +1957,435 @@ TEST_F(RuntimeHumanoidProfileTest, PackagedPairRetargetsAndWritesNothing)
     EXPECT_TRUE(warnings.empty()) << (warnings.empty() ? "" : warnings.front());
 }
 
-// A map file at the pair path is read when present.
-TEST_F(RuntimeHumanoidProfileTest, AuthoredRetargetMapAtPairPathIsRead)
+// Updates `system` until `done` holds, for at most 10 s. The map files load on the job system, and the auto-bootstrap
+// asks for them again on each update until the loads end.
+bool UpdateUntil(Renderer::AnimationSystem& system, ECS::World& world, const std::function<bool()>& done)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    do
+    {
+        system.Update(world, .016f);
+        world.ProcessCommands();
+        if (done())
+            return true;
+        std::this_thread::yield();
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
+}
+
+// The map that `system` gives to `actor`; null when it gives none in 10 s.
+GUID MapGivenBy(Renderer::AnimationSystem& system, ECS::World& world, ECS::EntityHandle actor)
+{
+    if (!UpdateUntil(system, world,
+                     [&] { return world.HasComponent<Components::HumanoidRetargeterComponent>(actor); }))
+        return {};
+    return world.GetComponent<Components::HumanoidRetargeterComponent>(actor)->Map.ToGuid();
+}
+
+// A character uses the map file that names its two models. The file's name and folder decide nothing.
+TEST_F(RuntimeHumanoidProfileTest, AMapIsFoundByItsTwoModels)
 {
     Stage(root / "project");
     ECS::World world(nullptr);
     const auto actor = Actor(world);
-    const auto source = root / "project/source.fbx";
-    const auto target = root / "project/target.fbx";
-    const auto sidecarPath = root / "project/source_to_target.retargetmap.json";
-    Animation::RetargetMap authored(GUID::Generate(), sidecarPath);
-    authored.SetSourceModelRef(assets->ResolveAssetGuid(source));
-    authored.SetTargetModelRef(assets->ResolveAssetGuid(target));
-    ASSERT_TRUE(authored.SaveToPath(sidecarPath));
-    const GUID sidecarGuid = assets->ResolveAssetGuid(sidecarPath);
-    ASSERT_FALSE(sidecarGuid.IsNull());
+    const GUID source = assets->ResolveAssetGuid(root / "project/source.fbx");
+    const GUID target = assets->ResolveAssetGuid(root / "project/target.fbx");
+    const GUID map = RegisterAuthoredMap(*assets, root / "project/Maps/Tuned.retargetmap.json", source, target);
+    Renderer::RenderServices rendering;
+    Renderer::AnimationSystem system(&rendering);
+    EXPECT_EQ(MapGivenBy(system, world, actor), map);
+}
+
+// The table has read the map files before the rename.
+TEST_F(RuntimeHumanoidProfileTest, ASourceModelThatIsRenamedWhileItsMapIsInUseKeepsTheMap)
+{
+    const fs::path project = root / "project";
+    Stage(project);
+    ECS::World world(nullptr);
+    const auto actor = Actor(world);
+    const GUID source = assets->ResolveAssetGuid(project / "source.fbx");
+    const GUID target = assets->ResolveAssetGuid(project / "target.fbx");
+    const GUID map = RegisterAuthoredMap(*assets, project / "Tuned.retargetmap.json", source, target);
+    Renderer::RenderServices rendering;
+    Renderer::AnimationSystem system(&rendering);
+    ASSERT_EQ(MapGivenBy(system, world, actor), map);
+
+    ASSERT_NO_FATAL_FAILURE(RenameProjectFile(*assets, project / "source.fbx", project / "walker.fbx"));
+    ASSERT_NE(assets->GetRegistry().ResolveGuid(source), source) << "premise: a rename gives a new GUID";
+    const AssetReference walker(source, AssetType::Model, "source.fbx"); // as the clip's file has it
+    EXPECT_EQ(MapGivenBy(system, world, SecondActor(world, actor, walker)), map);
+}
+
+// A rename of the source model and of the target model keeps the authored map in use, in the session of the rename and
+// in a later one. The map's file still has the names and the GUIDs from before the renames.
+TEST_F(RuntimeHumanoidProfileTest, AMapStaysInUseAfterItsModelsAreRenamed)
+{
+    const fs::path project = root / "project";
+    Stage(project);
+    const GUID oldSource = RegisterProjectFile(*assets, project / "walk.fbx");
+    const GUID oldTarget = RegisterProjectFile(*assets, project / "hero.fbx");
+    const fs::path mapFile = project / "walk_to_hero.retargetmap.json";
+    const GUID map = RegisterAuthoredMap(*assets, mapFile, oldSource, oldTarget);
+    ASSERT_FALSE(map.IsNull());
+    ASSERT_NO_FATAL_FAILURE(RenameProjectFile(*assets, project / "walk.fbx", project / "source.fbx"));
+    ASSERT_NO_FATAL_FAILURE(RenameProjectFile(*assets, project / "hero.fbx", project / "target.fbx"));
+    ASSERT_NE(assets->GetRegistry().ResolveGuid(oldSource), oldSource) << "premise: a rename gives a new GUID";
+    const auto mapInUse = [&]
+    {
+        ECS::World world(nullptr);
+        const auto actor = Actor(world);
+        Renderer::RenderServices rendering;
+        Renderer::AnimationSystem system(&rendering);
+        return MapGivenBy(system, world, actor);
+    };
+    EXPECT_EQ(mapInUse(), map) << "in the session of the renames";
+
+    ASSERT_TRUE(assets->GetRegistry().SaveToFile({}));
+    EngineCore::GetInstance().Shutdown();
+    assets = nullptr;
+    ASSERT_TRUE(StartEngine());
+    ASSERT_EQ(assets->ResolveAssetGuid(mapFile), map);
+    EXPECT_EQ(mapInUse(), map) << "in a later session";
+}
+
+// Of the maps of one pair, a map of the project comes before a map of a package, and then the first path is used,
+// whatever the order in which the files were registered. One error for each other map names it and the used one.
+TEST_F(RuntimeHumanoidProfileTest, OfTheMapsOfOnePairTheFirstPathIsUsedAndTheOthersAreNamed)
+{
+    const fs::path project = root / "project";
+    Stage(project);
+    Mount("package", root / "package");
+    ECS::World world(nullptr);
+    const auto actor = Actor(world);
+    const GUID source = assets->ResolveAssetGuid(project / "source.fbx");
+    const GUID target = assets->ResolveAssetGuid(project / "target.fbx");
+    ASSERT_FALSE(RegisterAuthoredMap(*assets, root / "package/A.retargetmap.json", source, target).IsNull());
+    ASSERT_FALSE(RegisterAuthoredMap(*assets, project / "Walk 1.retargetmap.json", source, target).IsNull());
+    const GUID first = RegisterAuthoredMap(*assets, project / "walk.retargetmap.json", source, target);
 
     Renderer::RenderServices rendering;
     Renderer::AnimationSystem system(&rendering);
-    system.Update(world, .016f);
-    world.ProcessCommands();
-    ASSERT_TRUE(world.HasComponent<Components::HumanoidRetargeterComponent>(actor));
+    std::vector<std::string> lines;
+    TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+    EXPECT_EQ(MapGivenBy(system, world, actor), first);
+    ASSERT_FALSE(MapGivenBy(system, world, SecondActor(world, actor)).IsNull());
+    Logger::Log::Flush();
+    const auto warningsNaming = [&](std::string_view file)
+    {
+        return std::ranges::count_if(lines, [&](const std::string& line) {
+            return line.find("walk.retargetmap.json'. Keep '") != std::string::npos &&
+                   line.find(std::string(file) + "' only for") != std::string::npos;
+        });
+    };
+    EXPECT_EQ(warningsNaming("Walk 1.retargetmap.json"), 1);
+    EXPECT_EQ(warningsNaming("A.retargetmap.json"), 1);
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "name the same models"), 2u);
+}
+
+// A hot reload keeps the loaded map, so its address says nothing.
+TEST_F(RuntimeHumanoidProfileTest, AMapThatIsEditedAndStaysBrokenIsNamedAgain)
+{
+    const fs::path file = root / "project/Tuned.retargetmap.json";
+    Stage(root / "project");
+    ECS::World world(nullptr);
+    const auto actor = Actor(world);
+    const GUID map = RegisterProjectFile(*assets, file, kMapWithoutModels);
+    Renderer::RenderServices rendering;
+    Renderer::AnimationSystem system(&rendering);
+    std::vector<std::string> lines;
+    TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Error);
+    ASSERT_FALSE(MapGivenBy(system, world, actor).IsNull());
+    const auto countAfterAnEvent = [&]
+    {
+        assets->GetEventDispatcher().DispatchEvent(AssetEvents::AssetReloaded(map, AssetType::RetargetMap, file));
+        EXPECT_FALSE(MapGivenBy(system, world, SecondActor(world, actor)).IsNull());
+        Logger::Log::Flush();
+        return TestLog::CountLinesContaining(lines, "does not name its two models");
+    };
+    EXPECT_EQ(countAfterAnEvent(), 1u) << "the file did not change";
+
+    const auto loaded = assets->GetAsset(map);
+    std::ofstream(file) << kMapWithoutModels << ' ';
+    ASSERT_EQ(assets->ReloadAssetNow(map), ReloadOutcome::Reloaded);
+    ASSERT_EQ(assets->GetAsset(map), loaded) << "premise: the reload keeps the object";
+    EXPECT_EQ(countAfterAnEvent(), 2u) << "the person hears that it is still broken";
+    EXPECT_EQ(countAfterAnEvent(), 2u) << "one edit gives one line";
+}
+
+// The watcher tells of the change on its own thread, and the reload comes in a later frame.
+TEST_F(RuntimeHumanoidProfileTest, AMapThatIsCorrectedIsNotNamedBeforeItsReload)
+{
+    const fs::path project = root / "project";
+    const fs::path file = project / "Tuned.retargetmap.json";
+    Stage(project);
+    ECS::World world(nullptr);
+    const auto actor = Actor(world);
+    const GUID map = RegisterProjectFile(*assets, file, kMapWithoutModels);
+    Renderer::RenderServices rendering;
+    Renderer::AnimationSystem system(&rendering);
+    std::vector<std::string> lines;
+    TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Error);
+    ASSERT_FALSE(MapGivenBy(system, world, actor).IsNull());
+
+    Animation::RetargetMap corrected(map, file);
+    ASSERT_TRUE(corrected.Load());
+    corrected.SetSourceModelRef(assets->ResolveAssetGuid(project / "source.fbx"));
+    corrected.SetTargetModelRef(assets->ResolveAssetGuid(project / "target.fbx"));
+    ASSERT_TRUE(corrected.SaveToPath(file));
+    assets->GetEventDispatcher().DispatchEvent(AssetEvents::AssetModified(map, AssetType::RetargetMap, file));
+    ASSERT_FALSE(MapGivenBy(system, world, SecondActor(world, actor)).IsNull());
+    Logger::Log::Flush();
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "does not name its two models"), 1u);
+}
+
+// The Inspector changes the loaded map itself, so each fault here is one of the same object.
+TEST_F(RuntimeHumanoidProfileTest, EachNewFaultOfAMapIsNamed)
+{
+    const fs::path project = root / "project";
+    Stage(project);
+    ECS::World world(nullptr);
+    const auto actor = Actor(world);
+    const GUID source = assets->ResolveAssetGuid(project / "source.fbx");
+    const GUID target = assets->ResolveAssetGuid(project / "target.fbx");
+    ASSERT_FALSE(RegisterAuthoredMap(*assets, project / "A.retargetmap.json", source, target).IsNull());
+    const fs::path file = project / "B.retargetmap.json";
+    const GUID second = RegisterProjectFile(*assets, file, kMapWithoutModels);
+
+    Renderer::RenderServices rendering;
+    Renderer::AnimationSystem system(&rendering);
+    std::vector<std::string> lines;
+    TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+    ASSERT_FALSE(MapGivenBy(system, world, actor).IsNull());
+    const auto setModels = [&](const GUID& newSource, const GUID& newTarget)
+    {
+        const auto map = std::dynamic_pointer_cast<Animation::RetargetMap>(assets->GetAsset(second));
+        ASSERT_NE(map, nullptr);
+        map->SetSourceModelRef(newSource);
+        map->SetTargetModelRef(newTarget);
+        assets->GetEventDispatcher().DispatchEvent(AssetEvents::AssetReloaded(second, AssetType::RetargetMap, file));
+        ASSERT_FALSE(MapGivenBy(system, world, SecondActor(world, actor)).IsNull());
+        Logger::Log::Flush();
+    };
+    ASSERT_NO_FATAL_FAILURE(setModels(source, target));
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "does not name its two models"), 1u);
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "name the same models"), 1u) << "the second fault of the map";
+    ASSERT_NO_FATAL_FAILURE(setModels(target, source));
+    ASSERT_NO_FATAL_FAILURE(setModels(source, target));
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "name the same models"), 2u) << "it had no fault in between";
+}
+
+// A map with the file name of a pair that names other models is not the map of the pair. One warning names the file,
+// both pairs and the fields that correct it.
+TEST_F(RuntimeHumanoidProfileTest, AMapWithThePairsFileNameAndOtherModelsIsNotUsedAndIsNamedOnce)
+{
+    const fs::path project = root / "project";
+    Stage(project);
+    ECS::World world(nullptr);
+    const auto actor = Actor(world);
+    const GUID target = assets->ResolveAssetGuid(project / "target.fbx");
+    const GUID other = RegisterProjectFile(*assets, project / "other.fbx");
+    const GUID map = RegisterAuthoredMap(*assets, project / "source_to_target.retargetmap.json", other, target);
+    ASSERT_FALSE(map.IsNull());
+
+    Renderer::RenderServices rendering;
+    Renderer::AnimationSystem system(&rendering);
+    std::vector<std::string> lines;
+    TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+    EXPECT_EQ(MapGivenBy(system, world, actor),
+              Renderer::PairRetargetMaps::BuiltMapGuid(assets->ResolveAssetGuid(project / "source.fbx"), target));
+    ASSERT_FALSE(MapGivenBy(system, world, SecondActor(world, actor)).IsNull());
+    Logger::Log::Flush();
+    ASSERT_EQ(TestLog::CountLinesContaining(lines, "source_to_target.retargetmap.json"), 1u);
+    const std::string line = TestLog::FirstLineContaining(lines, "source_to_target.retargetmap.json");
+    EXPECT_NE(line.find("other.fbx"), std::string::npos) << line;
+    EXPECT_NE(line.find("set its Source model and Target model in the Inspector"), std::string::npos) << line;
+}
+
+// A character that starts after a map file is created uses it, and one that starts after the file is deleted does not.
+TEST_F(RuntimeHumanoidProfileTest, ACreatedMapIsUsedAndADeletedOneIsNot)
+{
+    const fs::path project = root / "project";
+    Stage(project);
+    ECS::World world(nullptr);
+    const auto actor = Actor(world);
+    const GUID source = assets->ResolveAssetGuid(project / "source.fbx");
+    const GUID target = assets->ResolveAssetGuid(project / "target.fbx");
+    const GUID built = Renderer::PairRetargetMaps::BuiltMapGuid(source, target);
+    Renderer::RenderServices rendering;
+    Renderer::AnimationSystem system(&rendering);
+    ASSERT_EQ(MapGivenBy(system, world, actor), built);
+
+    const fs::path file = project / "Tuned.retargetmap.json";
+    const GUID map = RegisterAuthoredMap(*assets, file, source, target);
+    assets->GetEventDispatcher().DispatchEvent(AssetEvents::AssetCreated(map, AssetType::RetargetMap, file));
+    EXPECT_EQ(MapGivenBy(system, world, SecondActor(world, actor)), map);
+
+    fs::remove(file);
+    assets->GetEventDispatcher().DispatchEvent(AssetEvents::AssetDestroyed(map, AssetType::RetargetMap, file));
+    EXPECT_EQ(MapGivenBy(system, world, SecondActor(world, actor)), built);
+}
+
+// The two systems of one world share a table. A change of the map files that the retarget system finds first also
+// reaches the animation system, which chose the map of this clip before.
+TEST_F(RuntimeHumanoidProfileTest, AMapChangeThatOneSystemFindsReachesTheOther)
+{
+    const fs::path project = root / "project";
+    Stage(project);
+    ECS::World world(nullptr);
+    const auto actor = Actor(world);
+    const GUID source = assets->ResolveAssetGuid(project / "source.fbx");
+    const GUID target = assets->ResolveAssetGuid(project / "target.fbx");
+    const auto pairMaps = std::make_shared<Renderer::PairRetargetMaps>();
+    Renderer::RenderServices rendering;
+    Renderer::AnimationSystem animation(&rendering, pairMaps);
+    Renderer::HumanoidRetargetSystem retarget(nullptr, pairMaps);
+    ASSERT_EQ(MapGivenBy(animation, world, actor), Renderer::PairRetargetMaps::BuiltMapGuid(source, target));
+
+    const fs::path file = project / "Tuned.retargetmap.json";
+    const GUID map = RegisterAuthoredMap(*assets, file, source, target);
+    assets->GetEventDispatcher().DispatchEvent(AssetEvents::AssetCreated(map, AssetType::RetargetMap, file));
+    retarget.Update(world, .016f);
+    const int32 sameClip = world.GetComponent<Components::AnimatorRef>(actor)->ClipIndex;
+    EXPECT_EQ(MapGivenBy(animation, world, ActorWithClip(world, actor, sameClip)), map);
+}
+
+// A startup scan registers a map file that was added while the project was closed and sends no event. A character that
+// starts after the scan uses the map, also when another character asked for maps while the scan ran.
+TEST_F(RuntimeHumanoidProfileTest, AMapThatAStartupScanFindsIsUsedAfterTheScan)
+{
+    const fs::path project = root / "project";
+    Stage(project);
+    ECS::World world(nullptr);
+    const auto actor = Actor(world);
+    const GUID source = assets->ResolveAssetGuid(project / "source.fbx");
+    const GUID target = assets->ResolveAssetGuid(project / "target.fbx");
+    const fs::path file = root / "package/Tuned.retargetmap.json";
+    fs::create_directories(file.parent_path());
+    Animation::RetargetMap authored(GUID::Generate(), file);
+    authored.SetSourceModelRef(source);
+    authored.SetTargetModelRef(target);
+    ASSERT_TRUE(authored.SaveToPath(file));
+
+    std::promise<void> release;
+    assets->GetRegistry().SetBeforeBatchStoreWritesForTest([held = release.get_future().share()] { held.wait(); });
+    AssetSourceDesc package;
+    package.Alias = "package";
+    package.Root = file.parent_path();
+    package.RegisterFileWatcher = false;
+    ASSERT_TRUE(assets->RegisterSource(package));
+    ASSERT_TRUE(assets->GetRegistry().IsStartupScanRunning("package")) << "premise: the scan runs on the job system";
+
+    Renderer::RenderServices rendering;
+    Renderer::AnimationSystem system(&rendering);
+    const GUID during = MapGivenBy(system, world, actor);
+    release.set_value();
+    assets->WaitForStartupScan("package");
+    assets->GetRegistry().SetBeforeBatchStoreWritesForTest({});
+    EXPECT_EQ(during, Renderer::PairRetargetMaps::BuiltMapGuid(source, target));
+    EXPECT_EQ(MapGivenBy(system, world, SecondActor(world, actor)), assets->ResolveAssetGuid(file));
+}
+
+// A shipped game has its authored map only in the packed file: the character is retargeted with that map, which has
+// another name than its models and another folder.
+TEST_F(RuntimeHumanoidProfileTest, ShippedGameUsesTheAuthoredMapInItsPackedFile)
+{
+    EngineCore::GetInstance().Shutdown();
+    assets = nullptr;
+
+    const auto exportRoot = root / "export";
+    const auto packageRoot = exportRoot / "Assets";
+    const auto sourcePath = packageRoot / "Characters/Source.fbx";
+    const auto targetPath = packageRoot / "Characters/Target.fbx";
+    const auto mapPath = packageRoot / "Maps/Tuned.retargetmap.json";
+    fs::create_directories((packageRoot / relativeProfile).parent_path());
+    fs::create_directories(sourcePath.parent_path());
+    fs::create_directories(mapPath.parent_path());
+    fs::copy_file(reference.GetPath(), packageRoot / relativeProfile);
+    std::ofstream(sourcePath) << "model";
+    std::ofstream(targetPath) << "model";
+
+    const GUID sourceGuid = GUID::Generate();
+    const GUID targetGuid = GUID::Generate();
+    const GUID mapGuid = GUID::Generate();
+    AssetDatabase::AssetStore_TextJsonl store(nullptr);
+    for (const auto& [guid, relativePath, type] : std::vector<std::tuple<GUID, std::string, AssetType>>{
+             {GUID::Generate(), relativeProfile, AssetType::SkeletonProfile},
+             {sourceGuid, "Characters/Source.fbx", AssetType::Model},
+             {targetGuid, "Characters/Target.fbx", AssetType::Model},
+             {mapGuid, "Maps/Tuned.retargetmap.json", AssetType::RetargetMap},
+         })
+    {
+        AssetDatabase::AssetRecord row;
+        row.guid = guid;
+        row.path = relativePath;
+        row.type = type;
+        ASSERT_TRUE(store.UpsertAsset(row, nullptr));
+    }
+    ASSERT_TRUE(store.SaveToFile(packageRoot / ".assetmanifest", nullptr));
+
+    // The map goes into the packed file and leaves no loose copy.
+    Animation::RetargetMap authored(mapGuid, mapPath);
+    authored.SetSourceModelRef(sourceGuid);
+    authored.SetTargetModelRef(targetGuid);
+    ASSERT_TRUE(authored.SaveToPath(mapPath));
+    FileSystem::ContentArchiveWriter writer;
+    std::string error;
+    const std::string mapEntry = "Assets/Maps/Tuned.retargetmap.json";
+    ASSERT_TRUE(writer.AddFilesUnder(exportRoot, std::span(&mapEntry, 1), error)) << error;
+    ASSERT_TRUE(writer.Write(exportRoot / FileSystem::kContentArchiveFileName, error)) << error;
+    fs::remove(mapPath);
+    ASSERT_FALSE(fs::exists(mapPath));
+
+    ScriptsConfig scripts;
+    scripts.disableClr = true;
+    scripts.enableHotReload = false;
+    scripts.enableAutoProjectGeneration = false;
+    auto& engine = EngineCore::GetInstance();
+    engine.SetScriptsConfig(scripts);
+    ApplicationConfig config;
+    config.WorkspaceDirectory = PathToUtf8(exportRoot);
+    config.AssetDirectory = "Assets";
+    ASSERT_TRUE(engine.Initialize(config));
+    assets = &engine.GetAssetManager();
+    const ScopedShippedContent content(exportRoot / FileSystem::kContentArchiveFileName, exportRoot);
+
+    const uint32 srcSkelId = Skeleton(sourcePath, true, "mixamorig:");
+    const uint32 tgtSkelId = Skeleton(targetPath, true);
+    auto srcModel = LoadModel(sourceGuid, sourcePath, srcSkelId);
+    auto tgtModel = LoadModel(targetGuid, targetPath, tgtSkelId);
+    ASSERT_TRUE(srcModel->GetHumanoidRig());
+    ASSERT_TRUE(tgtModel->GetHumanoidRig());
+    assets->RegisterLoadedAsset(sourceGuid, srcModel);
+    assets->RegisterLoadedAsset(targetGuid, tgtModel);
+
+    auto clip = std::make_shared<AnimationClip>(GUID::Generate(), sourcePath);
+    AnimChannel spine{};
+    spine.boneIndex = 1;
+    spine.targetName = "mixamorig:Spine";
+    spine.targetNameId = HashStringId("mixamorig:Spine");
+    spine.path = AnimPath::Rotation;
+    AnimKeyframe key{};
+    key.rotation[2] = 0.70710678f;
+    key.rotation[3] = 0.70710678f;
+    spine.keys.push_back(key);
+    clip->SetChannelsAndDurationForTest({spine}, 1.0f);
+    clip->SetSource(AssetReference(sourceGuid, AssetType::Model, "Characters/Source.fbx"), 0);
+
+    ECS::World world(nullptr);
+    Components::AnimatorRef anim;
+    anim.ClipIndex = Renderer::ClipStore::Instance().RegisterRuntimeClip(clip->GetGUID(), clip);
+    Components::SkeletonRef skel;
+    skel.skeletonId = tgtSkelId;
+    skel.runtimeId = Renderer::SkeletonStore::Instance().CreateRuntime(tgtSkelId);
+    const auto actor = world.Create(anim, skel).GetHandle();
+
+    Renderer::RenderServices rendering;
+    Renderer::AnimationSystem animation(&rendering);
+    ASSERT_TRUE(UpdateUntil(animation, world,
+                            [&] { return world.HasComponent<Components::HumanoidRetargeterComponent>(actor); }));
     const auto* retargeter = world.GetComponent<Components::HumanoidRetargeterComponent>(actor);
     ASSERT_NE(retargeter, nullptr);
-    EXPECT_EQ(retargeter->Map.ToGuid(), sidecarGuid);
+    EXPECT_EQ(retargeter->Map.ToGuid(), mapGuid);
 }
 
 // Two humanoid models that share all humanoid bone names keep direct playback when a clip misses only
@@ -1649,25 +2479,21 @@ TEST_F(RuntimeHumanoidProfileTest, MapWithoutItsModelsIsNotUsedAndNamesTheFix)
     Stage(root / "project");
     ECS::World world(nullptr);
     const auto actor = Actor(world);
-    std::ofstream(root / "project/source_to_target.retargetmap.json")
-        << R"({"version": 1, "chainMap": [], "opStack": []})";
+    const fs::path mapFile = root / "project/source_to_target.retargetmap.json";
+    ASSERT_FALSE(RegisterProjectFile(*assets, mapFile, kMapWithoutModels).IsNull());
     Renderer::RenderServices rendering;
     Renderer::AnimationSystem system(&rendering);
     std::vector<std::string> lines;
     TestLog::ScopedEngineLogCapture capture(&lines);
-    for (int i = 0; i < 8; ++i)
-    {
-        system.Update(world, .016f);
-        world.ProcessCommands();
-    }
+    ASSERT_TRUE(UpdateUntil(system, world,
+                            [&] { return world.HasComponent<Components::HumanoidRetargeterComponent>(actor); }));
     Logger::Log::Flush();
     EXPECT_EQ(std::ranges::count_if(lines, [](const std::string& line) {
                   return line.find("source_to_target.retargetmap.json") != std::string::npos &&
-                         line.find("set sourceModelRef") != std::string::npos &&
+                         line.find("set its Source model and Target model in the Inspector") != std::string::npos &&
                          line.find("delete the file") != std::string::npos;
               }),
               1);
-    ASSERT_TRUE(world.HasComponent<Components::HumanoidRetargeterComponent>(actor));
     const GUID sourceGuid = assets->ResolveAssetGuid(root / "project/source.fbx");
     const GUID targetGuid = assets->ResolveAssetGuid(root / "project/target.fbx");
     EXPECT_EQ(world.GetComponent<Components::HumanoidRetargeterComponent>(actor)->Map.ToGuid(),
@@ -1680,16 +2506,16 @@ TEST_F(RuntimeHumanoidProfileTest, MapThatDoesNotLoadIsNotUsed)
     Stage(root / "project");
     ECS::World world(nullptr);
     const auto actor = Actor(world);
-    std::ofstream(root / "project/source_to_target.retargetmap.json") << "not a map";
+    const fs::path mapFile = root / "project/source_to_target.retargetmap.json";
+    ASSERT_FALSE(RegisterProjectFile(*assets, mapFile, "not a map").IsNull());
     Renderer::RenderServices rendering;
     Renderer::AnimationSystem system(&rendering);
     std::vector<std::string> lines;
     TestLog::ScopedEngineLogCapture capture(&lines);
-    system.Update(world, .016f);
-    world.ProcessCommands();
+    ASSERT_TRUE(UpdateUntil(system, world,
+                            [&] { return world.HasComponent<Components::HumanoidRetargeterComponent>(actor); }));
     Logger::Log::Flush();
     EXPECT_EQ(TestLog::CountLinesContaining(lines, "delete the file"), 1u);
-    ASSERT_TRUE(world.HasComponent<Components::HumanoidRetargeterComponent>(actor));
     const GUID sourceGuid = assets->ResolveAssetGuid(root / "project/source.fbx");
     const GUID targetGuid = assets->ResolveAssetGuid(root / "project/target.fbx");
     EXPECT_EQ(world.GetComponent<Components::HumanoidRetargeterComponent>(actor)->Map.ToGuid(),
@@ -1703,26 +2529,18 @@ TEST_F(RuntimeHumanoidProfileTest, RefusedMapFileIsOneError)
     Stage(root / "project");
     ECS::World world(nullptr);
     const auto actor = Actor(world);
-    const auto* animator = world.GetComponent<Components::AnimatorRef>(actor);
-    const auto* skeleton = world.GetComponent<Components::SkeletonRef>(actor);
-    ASSERT_TRUE(animator && skeleton);
-    auto& clips = Renderer::ClipStore::Instance();
-    const auto firstClip = clips.Get(animator->ClipIndex);
-    auto secondClip = std::make_shared<AnimationClip>(GUID::Generate(), firstClip->GetPath());
-    secondClip->SetChannelsAndDurationForTest(firstClip->GetChannels(), 1);
-    Components::AnimatorRef secondAnimator;
-    secondAnimator.ClipIndex = clips.RegisterRuntimeClip(secondClip->GetGUID(), secondClip);
-    Components::SkeletonRef secondSkeleton;
-    secondSkeleton.skeletonId = skeleton->skeletonId;
-    secondSkeleton.runtimeId = Renderer::SkeletonStore::Instance().CreateRuntime(skeleton->skeletonId);
-    const auto secondActor = world.Create(secondAnimator, secondSkeleton).GetHandle();
-    std::ofstream(root / "project/source_to_target.retargetmap.json")
-        << R"({"version": 1, "chainMap": [], "opStack": []})";
+    const auto secondActor = SecondActor(world, actor);
+    const fs::path mapFile = root / "project/source_to_target.retargetmap.json";
+    ASSERT_FALSE(RegisterProjectFile(*assets, mapFile, kMapWithoutModels).IsNull());
 
     Renderer::RenderServices rendering;
     Renderer::AnimationSystem system(&rendering);
     std::vector<std::string> lines;
     TestLog::ScopedEngineLogCapture capture(&lines);
+    ASSERT_TRUE(UpdateUntil(system, world, [&] {
+        return world.HasComponent<Components::HumanoidRetargeterComponent>(actor) &&
+               world.HasComponent<Components::HumanoidRetargeterComponent>(secondActor);
+    }));
     for (int i = 0; i < 8; ++i)
     {
         system.Update(world, .016f);
@@ -1731,11 +2549,9 @@ TEST_F(RuntimeHumanoidProfileTest, RefusedMapFileIsOneError)
     Logger::Log::Flush();
     EXPECT_EQ(std::ranges::count_if(lines, [](const std::string& line) {
                   return line.find("source_to_target.retargetmap.json") != std::string::npos &&
-                         line.find("sourceModelRef") != std::string::npos;
+                         line.find("does not name its two models") != std::string::npos;
               }),
               1);
-    EXPECT_TRUE(world.HasComponent<Components::HumanoidRetargeterComponent>(actor));
-    EXPECT_TRUE(world.HasComponent<Components::HumanoidRetargeterComponent>(secondActor));
 }
 
 // A refused map file that is corrected to name its two models is used again after its reload: a character that
@@ -1746,44 +2562,31 @@ TEST_F(RuntimeHumanoidProfileTest, CorrectedMapFileIsUsedAfterItsReload)
     ECS::World world(nullptr);
     const auto actor = Actor(world);
     const auto sidecarPath = root / "project/source_to_target.retargetmap.json";
-    std::ofstream(sidecarPath) << R"({"version": 1, "chainMap": [], "opStack": []})";
+    ASSERT_FALSE(RegisterProjectFile(*assets, sidecarPath, kMapWithoutModels).IsNull());
 
     Renderer::RenderServices rendering;
     Renderer::AnimationSystem system(&rendering);
     std::vector<std::string> lines;
     TestLog::ScopedEngineLogCapture capture(&lines);
-    system.Update(world, .016f);
-    world.ProcessCommands();
-    ASSERT_TRUE(world.HasComponent<Components::HumanoidRetargeterComponent>(actor));
+    ASSERT_TRUE(UpdateUntil(system, world,
+                            [&] { return world.HasComponent<Components::HumanoidRetargeterComponent>(actor); }));
 
     const GUID mapGuid = assets->ResolveAssetGuid(sidecarPath);
     ASSERT_FALSE(mapGuid.IsNull());
     Animation::RetargetMap corrected(mapGuid, sidecarPath);
+    ASSERT_TRUE(corrected.Load());
     corrected.SetSourceModelRef(assets->ResolveAssetGuid(root / "project/source.fbx"));
     corrected.SetTargetModelRef(assets->ResolveAssetGuid(root / "project/target.fbx"));
     ASSERT_TRUE(corrected.SaveToPath(sidecarPath));
     ASSERT_EQ(assets->ReloadAssetNow(mapGuid), ReloadOutcome::Reloaded);
     assets->GetEventDispatcher().DispatchEvent(
-        AssetEvents::AssetReloaded(mapGuid, AssetType::RetargetMap, PathToUtf8(sidecarPath)));
+        AssetEvents::AssetReloaded(mapGuid, AssetType::RetargetMap, sidecarPath));
 
-    const auto* skeleton = world.GetComponent<Components::SkeletonRef>(actor);
-    const auto* animator = world.GetComponent<Components::AnimatorRef>(actor);
-    ASSERT_TRUE(skeleton && animator);
-    auto& clips = Renderer::ClipStore::Instance();
-    const auto firstClip = clips.Get(animator->ClipIndex);
-    auto secondClip = std::make_shared<AnimationClip>(GUID::Generate(), firstClip->GetPath());
-    secondClip->SetChannelsAndDurationForTest(firstClip->GetChannels(), 1);
-    Components::AnimatorRef secondAnimator;
-    secondAnimator.ClipIndex = clips.RegisterRuntimeClip(secondClip->GetGUID(), secondClip);
-    Components::SkeletonRef secondSkeleton;
-    secondSkeleton.skeletonId = skeleton->skeletonId;
-    secondSkeleton.runtimeId = Renderer::SkeletonStore::Instance().CreateRuntime(skeleton->skeletonId);
-    const auto secondActor = world.Create(secondAnimator, secondSkeleton).GetHandle();
-    system.Update(world, .016f);
-    world.ProcessCommands();
+    const auto secondActor = SecondActor(world, actor);
+    ASSERT_TRUE(UpdateUntil(system, world,
+                            [&] { return world.HasComponent<Components::HumanoidRetargeterComponent>(secondActor); }));
     Logger::Log::Flush();
 
-    ASSERT_TRUE(world.HasComponent<Components::HumanoidRetargeterComponent>(secondActor));
     EXPECT_EQ(world.GetComponent<Components::HumanoidRetargeterComponent>(secondActor)->Map.ToGuid(), mapGuid);
     EXPECT_EQ(TestLog::CountLinesContaining(lines, "does not name its two models"), 1u);
 }
@@ -1975,8 +2778,7 @@ TEST_F(RuntimeHumanoidProfileTest, ClipModelLookupByPathFindsAModelNamedOutsideA
 }
 
 // A clip of the character's own model, named by GUID as the loaders name it, plays without the cross-rig test: a
-// channel that the rig does not hold gives no warning. The registry folds the case of the path it gives where the
-// file system ignores case, and the skeleton keeps the file's spelling ("Knight.fbx").
+// channel that the rig does not hold gives no warning.
 TEST_F(RuntimeHumanoidProfileTest, ClipOfTheCharactersOwnModelTakesNoCrossRigTest)
 {
     Stage(root / "project");
@@ -2029,5 +2831,595 @@ TEST_F(RuntimeHumanoidProfileTest, ProfileSnapshotIsPrivateAndSurvivesResidentUn
     EXPECT_EQ(second->Bones().size(), boneCount);
     EXPECT_EQ(snapshot->GetGUID(), guid);
     EXPECT_EQ(second->GetGUID(), guid);
+}
+
+// A clip of a taller twin: same bone names at the same numbers, places 1.1 times this character's, so the Spine rests
+// elsewhere. The retarget starts on the first update and keeps this character's hip height and bone lengths.
+TEST_F(RuntimeHumanoidProfileTest, ClipOfATallerTwinPlaysAtThisCharactersSize)
+{
+    Stage(root / "project");
+    ECS::World world(nullptr);
+    const Twin twin = TwinActor(world, {.Scale = 1.1f});
+    Renderer::RenderServices rendering;
+    Renderer::AnimationSystem animation(&rendering);
+    Renderer::HumanoidRetargetSystem retarget(nullptr);
+    Step(animation, world);
+    ASSERT_TRUE(world.HasComponent<Components::HumanoidRetargeterComponent>(twin.Actor))
+        << "the twin's clip played directly";
+    for (int frame = 0; frame < 2; ++frame)
+        retarget.Update(world, .016f);
+
+    const std::vector<float> pose = Pose(world, twin.Actor);
+    ASSERT_GE(pose.size(), 32u);
+    EXPECT_NEAR(pose[13], 1.0f, 1e-3f) << "the hips stand at the twin's height";
+    EXPECT_NEAR(pose[16 + 13] - pose[13], 0.1f, 1e-3f) << "the spine keeps the twin's length";
+}
+
+// Two skeletons whose bodies rest alike (0.04 mm apart at the Spine), whose cloth rests 20 degrees apart, and whose
+// clip file rests the hips 5 cm higher play directly: the hips carry the travel and turns are not compared. The pose
+// equals the pose of the character's own clip bit for bit, and the cloth moves.
+TEST_F(RuntimeHumanoidProfileTest, ClipOfAnEqualBodyPlaysDirectlyAndMovesTheCloth)
+{
+    Stage(root / "project");
+    ECS::World world(nullptr);
+    const Twin twin = TwinActor(world, {.Scale = 1.0004f, .ClothDegrees = 20.0f, .HipsRaise = 0.05f});
+    const auto target = root / "project/target.fbx";
+    const auto own = TwinClip(*Renderer::SkeletonStore::Instance().Get(twin.SourceSkeleton),
+                              AssetReference(assets->ResolveAssetGuid(target), AssetType::Model, PathToUtf8(target)));
+    const auto ownClipActor = PlayOn(world, twin.TargetSkeleton, own);
+    Renderer::RenderServices rendering;
+    Renderer::AnimationSystem animation(&rendering);
+    for (int frame = 0; frame < 4; ++frame)
+    {
+        animation.Update(world, .016f);
+        world.ProcessCommands();
+    }
+
+    EXPECT_FALSE(world.HasComponent<Components::HumanoidRetargeterComponent>(twin.Actor));
+    const std::vector<float> pose = Pose(world, twin.Actor);
+    const uint32 cloth = Renderer::SkeletonStore::Instance().Get(twin.TargetSkeleton)->BoneCount - 1;
+    ASSERT_GE(pose.size(), (cloth + 1) * 16u);
+    EXPECT_EQ(pose, Pose(world, ownClipActor));
+    EXPECT_LT(pose[cloth * 16 + 5], 0.9f) << "the cloth stands at its rest";
+}
+
+// A taller twin with no humanoid rig plays directly at the twin's height, as no retarget can be built, and says
+// nothing.
+TEST_F(RuntimeHumanoidProfileTest, ClipOfATallerTwinWithoutARigPlaysDirectlyAndSaysNothing)
+{
+    Stage(root / "project");
+    ECS::World world(nullptr);
+    const Twin twin = TwinActor(world, {.Scale = 1.1f, .PublishRig = false});
+    std::vector<std::string> warnings;
+    TestLog::ScopedEngineLogCapture capture(&warnings, Logger::LogLevel::Warning);
+    Renderer::RenderServices rendering;
+    Renderer::AnimationSystem animation(&rendering);
+    for (int frame = 0; frame < 4; ++frame)
+    {
+        animation.Update(world, .016f);
+        world.ProcessCommands();
+    }
+    Logger::Log::Flush();
+
+    EXPECT_FALSE(world.HasComponent<Components::HumanoidRetargeterComponent>(twin.Actor));
+    EXPECT_EQ(TestLog::CountLinesContaining(warnings, "[AnimationSystem]"), 0u);
+    EXPECT_EQ(TestLog::CountLinesContaining(warnings, "humanoid rig"), 0u);
+    const std::vector<float> pose = Pose(world, twin.Actor);
+    ASSERT_GE(pose.size(), 16u);
+    EXPECT_NEAR(pose[13], 1.1f, 1e-3f);
+}
+
+// While the twin's model loads, its clip plays directly at the twin's height and the update waits on nothing. The
+// retarget starts on the first update after the model is there.
+TEST_F(RuntimeHumanoidProfileTest, ClipOfATallerTwinWhoseModelLoadsPlaysDirectlyUntilTheModelIsThere)
+{
+    Stage(root / "project");
+    ECS::World world(nullptr);
+    const Twin twin = TwinActor(world, {.Scale = 1.1f, .Loaded = false});
+    Renderer::RenderServices rendering;
+    Renderer::AnimationSystem animation(&rendering);
+    for (int frame = 0; frame < 3; ++frame)
+        Step(animation, world);
+    EXPECT_FALSE(world.HasComponent<Components::HumanoidRetargeterComponent>(twin.Actor));
+    const std::vector<float> pose = Pose(world, twin.Actor);
+    ASSERT_GE(pose.size(), 16u);
+    EXPECT_NEAR(pose[13], 1.1f, 1e-3f) << "the clip did not play while its model loads";
+
+    twin.SourceModel->SetMeshesForTest({});
+    Step(animation, world);
+    EXPECT_TRUE(world.HasComponent<Components::HumanoidRetargeterComponent>(twin.Actor));
+}
+
+// A second character of a decided pair gets its component from the first one's answer: the bootstrap says nothing
+// again, as it reads no rig, profile or model for it.
+TEST_F(RuntimeHumanoidProfileTest, SecondCharacterOfARetargetedPairTakesTheKeptAnswer)
+{
+    Stage(root / "project");
+    ECS::World world(nullptr);
+    const Twin twin = TwinActor(world, {.Scale = 1.1f});
+    std::vector<std::string> lines;
+    TestLog::ScopedEngineLogCapture capture(&lines);
+    Logger::Log::Info("capture control");
+    Renderer::RenderServices rendering;
+    Renderer::AnimationSystem animation(&rendering);
+    Step(animation, world);
+    ASSERT_TRUE(world.HasComponent<Components::HumanoidRetargeterComponent>(twin.Actor));
+
+    const auto second = PlayOn(world, twin.TargetSkeleton, twin.Clip);
+    Step(animation, world);
+    Logger::Log::Flush();
+    ASSERT_EQ(TestLog::CountLinesContaining(lines, "capture control"), 1u);
+    ASSERT_TRUE(world.HasComponent<Components::HumanoidRetargeterComponent>(second));
+    EXPECT_EQ(world.GetComponent<Components::HumanoidRetargeterComponent>(second)->Map.ToGuid(),
+              world.GetComponent<Components::HumanoidRetargeterComponent>(twin.Actor)->Map.ToGuid());
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "cross-rig detected"), 1u) << "the pair was decided again";
+}
+
+// A character with no humanoid rig plays a taller twin's clip directly and asks for no load of the clip's model. A
+// load that started is in flight, kept or refused afterwards, and each of the three is visible here.
+TEST_F(RuntimeHumanoidProfileTest, CharacterWithoutARigPlaysAnotherModelsClipAndLoadsNoModel)
+{
+    Stage(root / "project");
+    ECS::World world(nullptr);
+    const Twin twin = TwinActor(world, {.Scale = 1.1f, .PublishRig = false, .Resident = false, .TargetRig = false});
+    const GUID sourceGuid = twin.Clip->GetSourceModel().guid;
+    ASSERT_EQ(assets->GetInFlightLoadCount(), 0u);
+    Renderer::RenderServices rendering;
+    Renderer::AnimationSystem animation(&rendering);
+    for (int frame = 0; frame < 3; ++frame)
+        Step(animation, world);
+
+    EXPECT_EQ(assets->GetInFlightLoadCount(), 0u) << "the clip's model loads";
+    EXPECT_FALSE(assets->IsAssetLoaded(sourceGuid));
+    EXPECT_FALSE(assets->IsLoadSuppressed(sourceGuid)) << "the clip's model was loaded and failed";
+    EXPECT_FALSE(world.HasComponent<Components::HumanoidRetargeterComponent>(twin.Actor));
+    const std::vector<float> pose = Pose(world, twin.Actor);
+    ASSERT_GE(pose.size(), 16u);
+    EXPECT_NEAR(pose[13], 1.1f, 1e-3f) << "the clip did not play directly";
+    // Control: a request of the clip's model starts a load, so the old order would have started one.
+    EXPECT_EQ(assets->GetAssetOrRequestLoad(sourceGuid, AssetLoadPriority::High).State, AssetRequestState::Loading);
+    (void)assets->LoadAssetAsync(sourceGuid).get();
+}
+
+// A character with no retarget component plays a taller twin's clip whose model the project knows and that cannot
+// load: the clip plays directly, as for a model that does not exist.
+TEST_F(RuntimeHumanoidProfileTest, ClipOfATallerTwinWhoseModelCannotLoadPlaysDirectly)
+{
+    Stage(root / "project");
+    ECS::World world(nullptr);
+    const Twin twin = TwinActor(world, {.Scale = 1.1f, .Resident = false});
+    const GUID sourceGuid = twin.Clip->GetSourceModel().guid;
+    AssetMetadata record;
+    ASSERT_TRUE(assets->GetRegistry().TryGetAssetMetadata(sourceGuid, record));
+    assets->SuppressLoadRetries(sourceGuid, record, "the file is damaged");
+    ASSERT_EQ(assets->GetAssetOrRequestLoad(sourceGuid).State, AssetRequestState::CannotLoad) << "premise";
+    Renderer::RenderServices rendering;
+    Renderer::AnimationSystem animation(&rendering);
+    for (int frame = 0; frame < 3; ++frame)
+        Step(animation, world);
+
+    EXPECT_FALSE(world.HasComponent<Components::HumanoidRetargeterComponent>(twin.Actor));
+    const std::vector<float> pose = Pose(world, twin.Actor);
+    ASSERT_GE(pose.size(), 16u);
+    EXPECT_NEAR(pose[13], 1.1f, 1e-3f) << "the clip did not play directly";
+}
+
+// The rig file that the character's model names is edited while characters play. The update of the edit still
+// answers from the rig as it was; the next update answers from the edited rig. Here the edit leaves the model with
+// no rig, so a character that starts then plays the twin's clip directly.
+TEST_F(RuntimeHumanoidProfileTest, AnEditOfTheRigFileChangesTheAnswerOfTheNextUpdate)
+{
+    Stage(root / "project");
+    ECS::World world(nullptr);
+    const Twin twin = TwinActor(world, {.Scale = 1.1f});
+    const auto target = root / "project/target.fbx";
+    const GUID targetModel = assets->ResolveAssetGuid(target);
+    const auto rigFile = root / "project/target.humanoidrig.json";
+    ASSERT_TRUE(PublishedRig(targetModel));
+    ASSERT_TRUE(PublishedRig(targetModel)->SaveToPath(rigFile));
+    const GUID rigFileGuid = assets->ResolveAssetGuid(rigFile);
+    ASSERT_FALSE(rigFileGuid.IsNull());
+    ASSERT_TRUE(assets->GetRegistry().SetMetaValue(
+        target, kModelHumanoidRigMetaKey,
+        R"([path="target.humanoidrig.json" guid=")" + rigFileGuid.ToString() + R"("])"));
+    auto targetAsset = std::make_shared<ModelAsset>(targetModel, target);
+    targetAsset->SetMeshesForTest({});
+    targetAsset->SetSkeletonIdForTest(twin.TargetSkeleton);
+    assets->RegisterLoadedAsset(targetModel, targetAsset);
+    Renderer::RenderServices rendering;
+    Renderer::AnimationSystem animation(&rendering);
+    Renderer::HumanoidRetargetSystem retarget(nullptr);
+    Step(animation, world);
+    retarget.Update(world, .016f);
+    ASSERT_TRUE(world.HasComponent<Components::HumanoidRetargeterComponent>(twin.Actor)) << "premise: a retarget";
+
+    std::ofstream(rigFile, std::ios::trunc) << "not a rig";
+    assets->GetEventDispatcher().DispatchEvent(
+        AssetEvents::AssetReloaded(rigFileGuid, AssetType::HumanoidRig, rigFile));
+    const auto duringEdit = PlayOn(world, twin.TargetSkeleton, twin.Clip);
+    Step(animation, world);
+    retarget.Update(world, .016f);
+    ASSERT_FALSE(PublishedRig(targetModel)) << "premise: the edit leaves the model with no rig";
+
+    const auto afterEdit = PlayOn(world, twin.TargetSkeleton, twin.Clip);
+    Step(animation, world);
+    EXPECT_TRUE(world.HasComponent<Components::HumanoidRetargeterComponent>(duringEdit))
+        << "premise: the update of the edit answers from the rig as it was";
+    EXPECT_FALSE(world.HasComponent<Components::HumanoidRetargeterComponent>(afterEdit))
+        << "the next update kept the answer made from the rig before the edit";
+}
+
+// The rig file of the character's model is edited from one valid rig to another with one chain less. From the
+// next update, the character that plays and a character that starts use a map built from the edited rig.
+TEST_F(RuntimeHumanoidProfileTest, AnEditOfTheRigFileToAnotherRigBuildsThePairMapAgain)
+{
+    Stage(root / "project");
+    ECS::World world(nullptr);
+    const Twin twin = TwinActor(world, {.Scale = 1.1f});
+    const auto target = root / "project/target.fbx";
+    const GUID targetModel = assets->ResolveAssetGuid(target);
+    const auto rigFile = root / "project/target.humanoidrig.json";
+    ASSERT_TRUE(PublishedRig(targetModel));
+    ASSERT_TRUE(PublishedRig(targetModel)->SaveToPath(rigFile));
+    const GUID rigFileGuid = assets->ResolveAssetGuid(rigFile);
+    ASSERT_FALSE(rigFileGuid.IsNull());
+    ASSERT_TRUE(assets->GetRegistry().SetMetaValue(
+        target, kModelHumanoidRigMetaKey,
+        R"([path="target.humanoidrig.json" guid=")" + rigFileGuid.ToString() + R"("])"));
+    auto targetAsset = std::make_shared<ModelAsset>(targetModel, target);
+    targetAsset->SetMeshesForTest({});
+    targetAsset->SetSkeletonIdForTest(twin.TargetSkeleton);
+    assets->RegisterLoadedAsset(targetModel, targetAsset);
+    Renderer::RenderServices rendering;
+    Renderer::AnimationSystem animation(&rendering);
+    Renderer::HumanoidRetargetSystem retarget(nullptr);
+    Step(animation, world);
+    retarget.Update(world, .016f);
+    const auto mapOf = [&](ECS::EntityHandle actor) -> std::shared_ptr<Animation::RetargetMap>
+    {
+        const auto* component = world.GetComponent<Components::HumanoidRetargeterComponent>(actor);
+        return component ? std::dynamic_pointer_cast<Animation::RetargetMap>(assets->GetAsset(component->Map.ToGuid()))
+                         : nullptr;
+    };
+    const auto pairs = [](const Animation::RetargetMap& map, Animation::ChainKind kind)
+    { return std::ranges::any_of(map.ChainMap(), [&](const auto& pairing) { return pairing.Kind == kind; }); };
+    Animation::ChainKind removed{};
+    {
+        // Not kept: the system alone holds the map, as in a session.
+        const auto before = mapOf(twin.Actor);
+        ASSERT_TRUE(before && !before->ChainMap().empty()) << "premise: a retarget with a built map";
+        removed = before->ChainMap().back().Kind;
+    }
+
+    Animation::HumanoidRig edited(GUID::Generate(), rigFile);
+    ASSERT_TRUE(edited.Load());
+    ASSERT_EQ(std::erase_if(edited.ChainsMutable(), [&](const auto& chain) { return chain.Kind == removed; }), 1u);
+    edited.SetAutoGenerated(false);
+    ASSERT_TRUE(edited.SaveToPath(rigFile));
+    assets->GetEventDispatcher().DispatchEvent(
+        AssetEvents::AssetReloaded(rigFileGuid, AssetType::HumanoidRig, rigFile));
+    Step(animation, world);
+    retarget.Update(world, .016f);
+    ASSERT_TRUE(PublishedRig(targetModel)) << "premise: the edited rig is valid";
+    ASSERT_EQ(PublishedRig(targetModel)->Chains().size(), edited.Chains().size()) << "premise: the edit is published";
+
+    const auto starts = PlayOn(world, twin.TargetSkeleton, twin.Clip);
+    Step(animation, world);
+    retarget.Update(world, .016f);
+    const auto playing = mapOf(twin.Actor);
+    ASSERT_TRUE(playing);
+    EXPECT_FALSE(pairs(*playing, removed)) << "the playing character keeps the map built from the rig before the edit";
+    const auto* runtime = world.GetComponent<Components::SkeletonRef>(twin.Actor);
+    ASSERT_TRUE(runtime);
+    EXPECT_EQ(Renderer::HumanoidRetargetSystemTestAccess::Map(retarget, runtime->runtimeId), playing.get())
+        << "the retarget system still evaluates the playing character with the map from before the edit";
+    const auto started = mapOf(starts);
+    ASSERT_TRUE(started) << "the character that starts after the edit is not retargeted";
+    EXPECT_FALSE(pairs(*started, removed)) << "the starting character gets the map built from the rig before the edit";
+}
+
+// A first load of a model publishes its rig with no rig event, so no holder of answers drops them. An edit of a
+// rig file that a loaded model names sends one rig event for that model.
+TEST_F(RuntimeHumanoidProfileTest, FirstLoadsOfTenModelsSendNoRigEventAndAnEditSendsOne)
+{
+    Stage(root / "project");
+    std::atomic<int> rigEvents{0};
+    const AssetReloadInvalidator counter(
+        assets->GetEventDispatcher(), AssetType::HumanoidRig, [&](const GUID&) { ++rigEvents; },
+        AssetReloadInvalidator::EventSet::ContentEvents);
+    for (int n = 0; n < 10; ++n)
+    {
+        const auto path = root / ("project/model" + std::to_string(n) + ".fbx");
+        std::ofstream(path) << "fixture";
+        const GUID guid = assets->ResolveAssetGuid(path);
+        assets->RegisterLoadedAsset(guid, LoadModel(guid, path, Skeleton(path)));
+        ASSERT_TRUE(PublishedRig(guid)) << "premise: the model has a rig";
+    }
+    EXPECT_EQ(rigEvents.load(), 0) << "a first load sent a rig event";
+
+    const auto model = root / "project/model0.fbx";
+    const GUID modelGuid = assets->ResolveAssetGuid(model);
+    const auto rigFile = root / "project/model0.humanoidrig.json";
+    ASSERT_TRUE(PublishedRig(modelGuid)->SaveToPath(rigFile));
+    const GUID rigFileGuid = assets->ResolveAssetGuid(rigFile);
+    ASSERT_TRUE(assets->GetRegistry().SetMetaValue(
+        model, kModelHumanoidRigMetaKey,
+        R"([path="model0.humanoidrig.json" guid=")" + rigFileGuid.ToString() + R"("])"));
+    ECS::World world(nullptr);
+    Renderer::HumanoidRetargetSystem retarget(nullptr);
+    retarget.Update(world, .016f);
+    assets->GetEventDispatcher().DispatchEvent(
+        AssetEvents::AssetReloaded(rigFileGuid, AssetType::HumanoidRig, rigFile));
+    const int fileEvents = rigEvents.load();
+    retarget.Update(world, .016f);
+    EXPECT_EQ(rigEvents.load() - fileEvents, 1) << "the edit did not send one rig event for the model";
+}
+
+// The editor keeps a second retarget system for model thumbnails. It hears the same rig file edit and keeps the
+// map that the first system built from the rigs of now; so does a second event of the same edit.
+TEST_F(RuntimeHumanoidProfileTest, ASecondSystemAndASecondEventKeepTheMapThatTheFirstSystemUses)
+{
+    Stage(root / "project");
+    ECS::World world(nullptr);
+    ECS::World other(nullptr);
+    const Twin twin = TwinActor(world, {.Scale = 1.1f});
+    ASSERT_FALSE(NameRigFile("target", twin.TargetSkeleton).IsNull());
+    Renderer::RenderServices rendering;
+    Renderer::AnimationSystem animation(&rendering);
+    Renderer::HumanoidRetargetSystem retarget(nullptr);
+    Renderer::HumanoidRetargetSystem second(nullptr);
+    Step(animation, world);
+    retarget.Update(world, .016f);
+    second.Update(other, .016f);
+    Animation::ChainKind removed{};
+    {
+        const auto before = MapOf(world, twin.Actor);
+        ASSERT_TRUE(before && !before->ChainMap().empty()) << "premise: a retarget with a built map";
+        removed = before->ChainMap().back().Kind;
+    }
+    ASSERT_TRUE(SaveRigWithout("target", removed));
+    Step(animation, world);
+    retarget.Update(world, .016f);
+    const auto* runtime = world.GetComponent<Components::SkeletonRef>(twin.Actor);
+    ASSERT_TRUE(runtime);
+    std::weak_ptr<Animation::RetargetMap> bound = MapOf(world, twin.Actor);
+    ASSERT_TRUE(bound.lock() && !Pairs(*bound.lock(), removed)) << "premise: the map is built from the edited rig";
+    ASSERT_EQ(Renderer::HumanoidRetargetSystemTestAccess::Map(retarget, runtime->runtimeId), bound.lock().get())
+        << "premise: the first system evaluates with the map built from the edited rig";
+
+    second.Update(other, .016f);
+    ASSERT_FALSE(bound.expired()) << "the second system freed the map that the first system's character holds";
+    EXPECT_EQ(MapOf(world, twin.Actor), bound.lock()) << "the second system replaced a map built from the rigs of now";
+    SendRigFileEvent("target");
+    Step(animation, world);
+    retarget.Update(world, .016f);
+    second.Update(other, .016f);
+    EXPECT_EQ(MapOf(world, twin.Actor), bound.lock()) << "a second event replaced a map built from the rigs of now";
+    EXPECT_EQ(Renderer::HumanoidRetargetSystemTestAccess::Map(retarget, runtime->runtimeId), bound.lock().get())
+        << "the first system does not evaluate with the map of now";
+}
+
+// A system that drains a rig edit after another system registered the rebuilt map leaves the old map too.
+TEST_F(RuntimeHumanoidProfileTest, ASystemThatDrainsAnEditSecondLeavesTheMapThatAnotherSystemReplaced)
+{
+    Stage(root / "project");
+    ECS::World world(nullptr);
+    ECS::World other(nullptr);
+    const Twin twin = TwinActor(world, {.Scale = 1.1f});
+    ASSERT_FALSE(NameRigFile("target", twin.TargetSkeleton).IsNull());
+    Renderer::RenderServices rendering;
+    Renderer::AnimationSystem animation(&rendering);
+    Renderer::HumanoidRetargetSystem retarget(nullptr);
+    Renderer::HumanoidRetargetSystem second(nullptr);
+    Step(animation, world);
+    retarget.Update(world, .016f);
+    second.Update(other, .016f);
+    const auto* runtime = world.GetComponent<Components::SkeletonRef>(twin.Actor);
+    ASSERT_TRUE(runtime);
+    const auto old = MapOf(world, twin.Actor);
+    ASSERT_TRUE(old && !old->ChainMap().empty()) << "premise: a retarget with a built map";
+    ASSERT_EQ(Renderer::HumanoidRetargetSystemTestAccess::Map(retarget, runtime->runtimeId), old.get())
+        << "premise: the character evaluates with the map";
+
+    ASSERT_TRUE(SaveRigWithout("target", old->ChainMap().back().Kind));
+    second.Update(other, .016f);
+    const auto now = MapOf(world, twin.Actor);
+    ASSERT_TRUE(now && now != old) << "premise: the second system registered the map built from the edited rig";
+    Step(animation, world);
+    retarget.Update(world, .016f);
+    EXPECT_EQ(Renderer::HumanoidRetargetSystemTestAccess::Map(retarget, runtime->runtimeId), now.get())
+        << "the first system evaluates with the map from before the edit";
+}
+
+// A rig edit that keeps the map's content gives the GPU rig pair another key, so the GPU route packs the pair again.
+// Another rig object with the same values, as the drain of a second system publishes, keeps the key.
+TEST_F(RuntimeHumanoidProfileTest, ARigEditThatKeepsTheMapGivesTheGpuRigPairAnotherKey)
+{
+    Stage(root / "project");
+    ECS::World world(nullptr);
+    const Twin twin = TwinActor(world, {.Scale = 1.1f});
+    ASSERT_FALSE(NameRigFile("source", twin.SourceSkeleton).IsNull());
+    const GUID sourceModel = assets->ResolveAssetGuid(root / "project/source.fbx");
+    Renderer::RenderServices rendering;
+    Renderer::AnimationSystem animation(&rendering);
+    Renderer::HumanoidRetargetSystem retarget(nullptr);
+    const auto update = [&]
+    {
+        for (int i = 0; i < 2; ++i)
+        {
+            Step(animation, world);
+            retarget.Update(world, .016f);
+        }
+    };
+    update();
+    const auto* runtime = world.GetComponent<Components::SkeletonRef>(twin.Actor);
+    ASSERT_TRUE(runtime);
+    const uint32 rt = runtime->runtimeId;
+    const auto* map = Renderer::HumanoidRetargetSystemTestAccess::Map(retarget, rt);
+    ASSERT_TRUE(map) << "premise: a bound retarget";
+    const auto before = Renderer::HumanoidRetargetSystemTestAccess::RigPairKey(retarget, rt, runtime->skeletonId);
+    {
+        Animation::HumanoidRig edited(GUID::Generate(), RigFile("source"));
+        ASSERT_TRUE(edited.Load());
+        ASSERT_FALSE(edited.BoneMapMutable().empty());
+        edited.BoneMapMutable().back().RetargetPoseRotation =
+            Mathematics::Quaternion(0.0f, 0.38268343f, 0.0f, 0.92387953f);
+        edited.SetAutoGenerated(false);
+        ASSERT_TRUE(edited.SaveToPath(RigFile("source")));
+    }
+    SendRigFileEvent("source");
+    update();
+    const auto published = ModelAsset::FindPublishedHumanoidRig(*assets, sourceModel);
+    ASSERT_TRUE(published);
+    ASSERT_EQ(Renderer::HumanoidRetargetSystemTestAccess::Map(retarget, rt), map) << "premise: the edit keeps the map";
+    const auto after = Renderer::HumanoidRetargetSystemTestAccess::RigPairKey(retarget, rt, runtime->skeletonId);
+    EXPECT_NE(after.RigsHash, before.RigsHash)
+        << "the GPU rig pair key is the same as before the rig edit: the GPU route keeps the block of the old rig";
+
+    SendRigFileEvent("source");
+    update();
+    ASSERT_NE(ModelAsset::FindPublishedHumanoidRig(*assets, sourceModel), published)
+        << "premise: the event published another rig object";
+    EXPECT_EQ(Renderer::HumanoidRetargetSystemTestAccess::RigPairKey(retarget, rt, runtime->skeletonId).RigsHash,
+              after.RigsHash)
+        << "a rig object with the same values gives another key: two systems pack the shared block in turn";
+}
+
+// A drain that builds maps again for each edited rig file frees no map that a character holds while the drain
+// still reads it: two rig files in one drain, then one file twice. The rig event of each republish comes inside
+// the drain.
+TEST_F(RuntimeHumanoidProfileTest, ADrainThatBuildsMapsAgainFreesNoMapThatACharacterHolds)
+{
+    Stage(root / "project");
+    ECS::World world(nullptr);
+    const Twin twin = TwinActor(world, {.Scale = 1.1f});
+    ASSERT_FALSE(NameRigFile("source", twin.SourceSkeleton).IsNull());
+    ASSERT_FALSE(NameRigFile("target", twin.TargetSkeleton).IsNull());
+    Renderer::RenderServices rendering;
+    Renderer::AnimationSystem animation(&rendering);
+    Renderer::HumanoidRetargetSystem retarget(nullptr);
+    Step(animation, world);
+    retarget.Update(world, .016f);
+    const auto* runtime = world.GetComponent<Components::SkeletonRef>(twin.Actor);
+    ASSERT_TRUE(runtime);
+    std::weak_ptr<Animation::RetargetMap> bound;
+    int events = 0;
+    int freedWhileHeld = 0;
+    const AssetReloadInvalidator watch(
+        assets->GetEventDispatcher(), AssetType::HumanoidRig,
+        [&](const GUID&) {
+            ++events;
+            freedWhileHeld += bound.expired() ? 1 : 0;
+        },
+        AssetReloadInvalidator::EventSet::ContentEvents);
+    const auto drain = [&](const std::vector<std::string>& files, Animation::ChainKind& removed)
+    {
+        const auto held = MapOf(world, twin.Actor);
+        ASSERT_TRUE(held && held->ChainMap().size() > 1) << "premise: a retarget with a built map";
+        ASSERT_EQ(Renderer::HumanoidRetargetSystemTestAccess::Map(retarget, runtime->runtimeId), held.get())
+            << "premise: the character holds the map";
+        removed = held->ChainMap().back().Kind;
+        bound = held;
+        ASSERT_TRUE(SaveRigWithout(files.front(), removed));
+        for (size_t n = 1; n < files.size(); ++n)
+            if (files[n] == files.front())
+                SendRigFileEvent(files[n]);
+            else
+                ASSERT_TRUE(SaveRigWithout(files[n], removed));
+    };
+    Animation::ChainKind removed{};
+    {
+        SCOPED_TRACE("two rig files in one drain");
+        drain({"source", "target"}, removed);
+        const int before = events;
+        retarget.Update(world, .016f);
+        EXPECT_GE(events - before, 2) << "premise: each republish sends its rig event inside the drain";
+        EXPECT_EQ(freedWhileHeld, 0) << "the drain freed the map that the character held before its last read";
+    }
+    Step(animation, world);
+    retarget.Update(world, .016f);
+    {
+        SCOPED_TRACE("one rig file twice");
+        drain({"target", "target"}, removed);
+        const int before = events;
+        retarget.Update(world, .016f);
+        EXPECT_GE(events - before, 2) << "premise: each republish sends its rig event inside the drain";
+        EXPECT_EQ(freedWhileHeld, 0) << "the drain freed the map that the character held before its last read";
+    }
+    Step(animation, world);
+    retarget.Update(world, .016f);
+    const auto now = MapOf(world, twin.Actor);
+    ASSERT_TRUE(now);
+    EXPECT_FALSE(Pairs(*now, removed)) << "the map is not built from the edited rigs";
+    EXPECT_EQ(Renderer::HumanoidRetargetSystemTestAccess::Map(retarget, runtime->runtimeId), now.get());
+}
+
+// An edit of the rig file of the clip's own model builds the pair's map again too.
+TEST_F(RuntimeHumanoidProfileTest, AnEditOfTheSourceModelsRigFileBuildsThePairMapAgain)
+{
+    Stage(root / "project");
+    ECS::World world(nullptr);
+    const Twin twin = TwinActor(world, {.Scale = 1.1f});
+    ASSERT_FALSE(NameRigFile("source", twin.SourceSkeleton).IsNull());
+    Renderer::RenderServices rendering;
+    Renderer::AnimationSystem animation(&rendering);
+    Renderer::HumanoidRetargetSystem retarget(nullptr);
+    Step(animation, world);
+    retarget.Update(world, .016f);
+    Animation::ChainKind removed{};
+    {
+        const auto before = MapOf(world, twin.Actor);
+        ASSERT_TRUE(before && !before->ChainMap().empty()) << "premise: a retarget with a built map";
+        removed = before->ChainMap().back().Kind;
+    }
+    ASSERT_TRUE(SaveRigWithout("source", removed));
+    Step(animation, world);
+    retarget.Update(world, .016f);
+    Step(animation, world);
+    retarget.Update(world, .016f);
+    const auto now = MapOf(world, twin.Actor);
+    ASSERT_TRUE(now);
+    EXPECT_FALSE(Pairs(*now, removed)) << "the character keeps the map built from the source's rig before the edit";
+    const auto* runtime = world.GetComponent<Components::SkeletonRef>(twin.Actor);
+    ASSERT_TRUE(runtime);
+    EXPECT_EQ(Renderer::HumanoidRetargetSystemTestAccess::Map(retarget, runtime->runtimeId), now.get());
+}
+
+// A rig file that is gone holds the characters of its pairs; when it comes back they are retargeted again.
+TEST_F(RuntimeHumanoidProfileTest, ARigFileThatIsGoneAndComesBackRetargetsItsCharactersAgain)
+{
+    Stage(root / "project");
+    ECS::World world(nullptr);
+    const Twin twin = TwinActor(world, {.Scale = 1.1f});
+    ASSERT_FALSE(NameRigFile("target", twin.TargetSkeleton).IsNull());
+    Renderer::RenderServices rendering;
+    Renderer::AnimationSystem animation(&rendering);
+    Renderer::HumanoidRetargetSystem retarget(nullptr);
+    Step(animation, world);
+    retarget.Update(world, .016f);
+    const auto* runtime = world.GetComponent<Components::SkeletonRef>(twin.Actor);
+    ASSERT_TRUE(runtime);
+    ASSERT_TRUE(Renderer::HumanoidRetargetSystemTestAccess::Map(retarget, runtime->runtimeId))
+        << "premise: a retarget with a built map";
+
+    const auto kept = root / "kept.humanoidrig.json";
+    std::filesystem::copy_file(RigFile("target"), kept);
+    std::filesystem::remove(RigFile("target"));
+    SendRigFileEvent("target");
+    Step(animation, world);
+    retarget.Update(world, .016f);
+    ASSERT_FALSE(PublishedRig(assets->ResolveAssetGuid(root / "project/target.fbx"))) << "premise: the rig is gone";
+
+    std::filesystem::copy_file(kept, RigFile("target"));
+    SendRigFileEvent("target");
+    for (int n = 0; n < 2; ++n)
+    {
+        Step(animation, world);
+        retarget.Update(world, .016f);
+    }
+    const auto now = MapOf(world, twin.Actor);
+    ASSERT_TRUE(now) << "the character names a map that is not there";
+    EXPECT_EQ(Renderer::HumanoidRetargetSystemTestAccess::Map(retarget, runtime->runtimeId), now.get())
+        << "the character is not retargeted after its rig came back";
 }
 } // namespace

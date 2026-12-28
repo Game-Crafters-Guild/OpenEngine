@@ -1,6 +1,8 @@
 #include "Engine/Build/TerrainPageExport.h"
 
+#include "Assets/AssetRegistry.h"
 #include "Engine/Build/AssetCollector.h"
+#include "Types/PathUtils.h"
 
 #include "FileSystem/FileSystem.h"
 #include "PageStreaming/Height/HeightStoreCache.h"
@@ -17,13 +19,14 @@ namespace
 constexpr std::string_view kPageStoreExtension = ".gepage";
 
 // Packs the surface stores of each terrain of `scene` into one container a terrain,
-// <contentRoot>/Assets/Cooked/Terrain/<scene guid>-<terrain>.geterrain. A Normal store's samples
+// <contentRoot>/Assets/Cooked/Terrain/<scene guid>-<terrain>.geterrain. The cache names a store by `cachedScene`, the
+// GUID of the scene's record, which a rename in this session keeps. A Normal store's samples
 // cache is a bake cache and stays behind. A terrain with a store that a running bake writes ships no
 // container: the container never holds a plane that a bake is changing.
 void ExportSceneSurfaceStores(const std::filesystem::path& cacheDirectory, const std::filesystem::path& contentRoot,
-                              const GUID& scene, TerrainPageExportResult& result)
+                              const GUID& scene, const GUID& cachedScene, TerrainPageExportResult& result)
 {
-    const std::vector<TerrainECS::SceneSurfaceStore> stores = TerrainECS::SceneSurfaceStores(cacheDirectory, scene);
+    const std::vector<TerrainECS::SceneSurfaceStore> stores = TerrainECS::SceneSurfaceStores(cacheDirectory, cachedScene);
     for (std::size_t first = 0; first < stores.size();)
     {
         std::vector<PageStreaming::TerrainContainerField> fields;
@@ -67,10 +70,10 @@ TerrainPageExportResult ExportTerrainPages(const std::filesystem::path& projectR
         if (cancel && cancel->load())
         {
             result.Warnings.push_back("Terrain pages: the export was cancelled before " +
-                                      entry.sourcePath.filename().string());
+                                      PathToNativeUtf8(entry.sourcePath.filename()));
             continue;
         }
-        const std::string name = entry.sourcePath.filename().string();
+        const std::string name = PathToNativeUtf8(entry.sourcePath.filename());
         // The grid the terrain decodes the file on: the import settings, one of them, or a square file.
         TerrainECS::RawHeightmapLayout declared;
         TerrainECS::RawHeightmapLayout grid;
@@ -104,7 +107,8 @@ TerrainPageExportResult ExportTerrainPages(const std::filesystem::path& projectR
     FileSystem::RemoveOrphanedTemporaryFiles(cacheDirectory, kPageStoreExtension);
     for (const AssetManifestEntry& entry : manifest.entries)
         if (entry.type == AssetType::Scene)
-            ExportSceneSurfaceStores(cacheDirectory, contentRoot, entry.guid, result);
+            ExportSceneSurfaceStores(cacheDirectory, contentRoot, entry.guid, registry.ResolveRecordGuid(entry.guid),
+                                     result);
     return result;
 }
 

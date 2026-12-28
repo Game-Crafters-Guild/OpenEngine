@@ -210,6 +210,9 @@ public:
     /// Nullopt when nothing is found wrong. Reads files or the key store: call it off the UI thread.
     virtual std::optional<SetupStep> FindSetupProblemWithoutRunning(
         std::span<const std::filesystem::path> pathFolders) const = 0;
+    /// A CheckSetup() or a turn passed since this provider was made: the panel reads Ready.
+    /// Any thread.
+    virtual bool SetupChecked() const = 0;
 
     /// Runs one turn and blocks until it ends, reporting through `events`; every
     /// outcome, failure included, ends with one OnFinished(). Polls `cancel` and ends

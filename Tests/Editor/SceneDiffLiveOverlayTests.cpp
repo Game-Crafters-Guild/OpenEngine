@@ -1,5 +1,7 @@
-// The live overlay of the scene diff: a field that another component drives shows no live value as a change.
+// The live overlay of the scene diff: a field that another component drives shows no live value as a change, and a
+// component whose name in the file changed is one component.
 
+#include "Components/Hierarchy.h"
 #include "Components/Name.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/ModuleRegistration.h"
@@ -7,6 +9,7 @@
 #include "ECS/World.h"
 #include "Scene/DrivenFieldListerLedger.h"
 #include "Scene/DrivenFields.h"
+#include "ScopedGameModule.h"
 #include "VersionControl/SceneDiff/SceneDiffLiveOverlay.h"
 
 #include <gtest/gtest.h>
@@ -81,4 +84,57 @@ TEST(SceneDiffLiveOverlayTests, TheLiveValueOfAFieldThatADriverSetsIsNoChange)
     world.DestroyEntityImmediate(driver);
     const Editor::SceneObjectDiff edited = Editor::OverlaySceneDiffWithLiveValues(SavedNameDiff(), world, sun);
     EXPECT_EQ(edited.State, Editor::SceneDiffState::Modified);
+}
+
+// A file has the place of an entity only where the order of its sections does not tell it. An entity that nobody edited
+// has a place in the world and no line, and a revert of that would take the place away.
+TEST(SceneDiffLiveOverlayTests, ThePlaceOfAnEntityAmongItsSiblingsIsNoChangeOfTheEntity)
+{
+    ECS::World world;
+    const ECS::EntityHandle sun = world.CreateEntity();
+    world.AddComponentImmediate(sun, Components::MakeName("Saved"));
+    world.AddComponentImmediate(sun, Components::HierarchyOrder{10});
+
+    const Editor::SceneObjectDiff unedited = Editor::OverlaySceneDiffWithLiveValues(SavedNameDiff(), world, sun);
+    EXPECT_EQ(unedited.State, Editor::SceneDiffState::Unchanged);
+    EXPECT_EQ(unedited.Properties.size(), 1u);
+
+    Editor::SceneObjectDiff moved = SavedNameDiff();
+    moved.State = Editor::SceneDiffState::Modified;
+    moved.Properties.push_back({"HierarchyOrder.order", "", "0", Editor::SceneDiffState::Added});
+    const Editor::SceneObjectDiff withLine = Editor::OverlaySceneDiffWithLiveValues(moved, world, sun);
+    EXPECT_EQ(withLine.State, Editor::SceneDiffState::Unchanged);
+    EXPECT_EQ(withLine.Properties.size(), 1u) << "a revert would remove the place";
+}
+
+// The committed file names the component in full: another component of the game had its short name then.
+TEST(SceneDiffLiveOverlayTests, AComponentWithAnotherNameInTheBaselineIsTheSameComponent)
+{
+    using enum Editor::SceneDiffState;
+    const TestUtils::ScopedGameModule game;
+    const ECS::Test::RelayoutComponent health = game.AddComponent("OverlayCombat::OverlayHealth");
+    ECS::World world;
+    const ECS::EntityHandle orc = world.CreateEntity();
+    ASSERT_TRUE(health.Set(world, orc, {80.0f}));
+
+    Editor::SceneObjectDiff object;
+    object.StableKey = "entity:orc";
+    object.Properties = {{"OverlayCombat::OverlayHealth.Value", "80", "80", Unchanged}};
+    const Editor::SceneObjectDiff unedited = Editor::OverlaySceneDiffWithLiveValues(object, world, orc);
+    EXPECT_EQ(unedited.State, Unchanged);
+    ASSERT_EQ(unedited.Properties.size(), 1u);
+    EXPECT_EQ(unedited.Properties[0].Key, "OverlayHealth.Value");
+
+    // A save since then wrote the short name.
+    object.State = Modified;
+    object.Properties = {{"OverlayCombat::OverlayHealth.Value", "80", "", Removed},
+                         {"OverlayHealth.Value", "", "80", Added}};
+    EXPECT_EQ(Editor::OverlaySceneDiffWithLiveValues(object, world, orc).State, Unchanged);
+
+    ASSERT_TRUE(health.Set(world, orc, {75.0f}));
+    const Editor::SceneObjectDiff edited = Editor::OverlaySceneDiffWithLiveValues(object, world, orc);
+    EXPECT_EQ(edited.State, Modified);
+    ASSERT_EQ(edited.Properties.size(), 1u);
+    EXPECT_EQ(edited.Properties[0].OriginalValue, "80");
+    EXPECT_EQ(edited.Properties[0].CurrentValue, "75");
 }

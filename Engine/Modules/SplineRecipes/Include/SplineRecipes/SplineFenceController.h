@@ -4,13 +4,16 @@
 #include "ECS/ECS.h"
 #include "Engine/Rendering/ModelRenderSetup.h"
 #include "Mathematics/Matrix4x4.h"
+#include "SplineRecipes/ConformGroundWatch.h"
 #include "SplineRecipes/FenceMiterVariants.h"
 #include "SplineRecipes/FencePieceReuse.h"
 #include "SplineRecipes/FenceRecipeLayout.h"
 #include "SplineRecipes/SplineChunkCommit.h"
-#include "SplineRecipes/SplinePieceMaterial.h"
+#include "SplineRecipes/Recipe/RecipeMaterials.h"
+#include "SplineRecipes/SplinePieceModelCache.h"
 #include "SplineRecipes/SplineRebuildGate.h"
 #include "SplineRecipes/SplineSurfaceConform.h"
+#include "SplineRecipes/Wake/RecipeWakeList.h"
 #include "Types/FlatMap.h"
 #include "Types/ScopedSubscription.h"
 #include "Types/Types.h"
@@ -39,6 +42,11 @@ class RecipeBuildStates;
 class SplineFenceController
 {
 public:
+    explicit SplineFenceController(SplinePieceModelCache& modelCache)
+        : m_ModelCache(&modelCache)
+    {
+    }
+
     // The span count of each run of the last layout, by the authored point that opens the run; empty for an
     // entity with no layout. The editor's span override remap reads it. Valid until the next Update.
     std::span<const uint32> RunSpanCounts(ECS::EntityHandle entity) const;
@@ -50,13 +58,20 @@ public:
     // Rebuilds every fence whose spline, transform, recipe or conformed ground changed, once the edit is stable
     // for the settle window. A conforming recipe's first build also waits for its ground (DeferFirstBuild).
     // Retires the pieces of a recipe entity that is gone.
-    void Update(ECS::World& world, Engine::Renderer::RenderServices& renderServices,
-                float32 deltaSeconds, RecipeBuildStates& states);
+    // `renderServices` may be null for headless CPU generation against `meshRegistry`.
+    void Update(ECS::World& world, Engine::Renderer::RenderServices* renderServices,
+                Rendering::MeshGPURegistry& meshRegistry,
+                float32 deltaSeconds, RecipeBuildStates& states, RecipeSignals& signals);
 
-    // Destroys every piece, releases every cut span variant and drops all state. Run it against the outgoing
-    // world before a clear, because World::Clear restarts entity versions. Update guards the clears that no
-    // caller sees (World::DeserializeWorld) with the reset generation.
-    void Shutdown(ECS::World& world, Engine::Renderer::RenderServices* renderServices);
+    // The recipes of the last update.
+    size_t RecipeCount() const { return m_States.Size(); }
+    // The next update observes every recipe.
+    void WakeAll() { m_Wakes.WakeAll(); }
+
+    // Destroys every piece, releases every cut span variant, and drops all state.
+    // Run it against the outgoing world before a clear, because World::Clear can restart entity versions.
+    // Update guards the clears that no caller sees (World::DeserializeWorld) with the reset generation.
+    void Shutdown(ECS::World& world, Rendering::MeshGPURegistry* meshRegistry);
 
 private:
     // Everything a rebuild depends on; a change in any part schedules one.
@@ -80,7 +95,8 @@ private:
     struct FenceState
     {
         SplineRebuildGate<ObservedState> Gate;
-        bool LoadFailureLogged = false;
+        // The last build did not load a model and logged it once. RetryMissedModels starts the next build.
+        bool MissesModel = false;
         bool CenterlineBudgetLogged = false;
         // Conform misses reported for this entity, so a scene that rebuilds every frame
         // warns when the count moves rather than once per frame.
@@ -113,12 +129,13 @@ private:
         Mathematics::AABB RunBounds = Mathematics::AABB::Empty();
         // The meshes under a Scene-conform run, read again only when the scene TLAS or the run changes.
         SceneConformDigest SceneDigest;
+        // The terrain ground in the reach this recipe reads.
+        ConformGroundWatch Ground;
         std::vector<std::string> LoggedValidation;
-        uint64 VisitStamp = 0;
+        RecipeWakeMark Wake;
     };
 
-    // One fence candidate gathered from the ECS query (copied out so the world
-    // can be mutated after iteration).
+    // One recipe's components, copied out: a rebuild moves rows of the world.
     struct Candidate
     {
         ECS::EntityHandle Entity{};
@@ -130,32 +147,43 @@ private:
         Mathematics::Matrix4x4 FrameMatrix;
     };
 
-    // Returns true when pieces were spawned or destroyed (caller flushes the
-    // world's deferred commands once per frame).
-    // The candidate of one recipe entity, copied out of the query.
+    // Observes one recipe and builds it when it is due. Returns true when it is at rest: only a signal or a written
+    // column can change what the next observation finds. Sets `worldDirty` when it spawned or destroyed a piece.
+    bool UpdateRecipe(ECS::World& world, Engine::Renderer::RenderServices* renderServices,
+                      Rendering::MeshGPURegistry& meshRegistry, const SplineECS::SplineService& splineService,
+                      const Candidate& candidate, uint64 meshReloads, float32 deltaSeconds, RecipeBuildStates& states,
+                      RecipeSignals& signals, FenceState& state, bool& worldDirty);
+
+    // The candidate of one recipe entity, copied out of the world.
     static Candidate MakeCandidate(ECS::EntityHandle entity, const Components::SplineComponent& spline,
                                    const Components::SplineFence& fence, const Components::WorldTransform& transform);
 
-    bool Rebuild(ECS::World& world, Engine::Renderer::RenderServices& renderServices,
+    // Returns true when pieces were spawned or destroyed (caller flushes the
+    // world's deferred commands once per frame).
+    bool Rebuild(ECS::World& world, Engine::Renderer::RenderServices* renderServices,
+                 Rendering::MeshGPURegistry& meshRegistry,
                  const Candidate& candidate, FenceState& state);
     // Destroys the recipe's piece entities; its cut variants stay registered
     // for the pieces about to be spawned in their place.
     static bool RetirePieces(ECS::World& world, FenceState& state);
+    static bool PiecesAlive(const ECS::World& world, const FenceState& state);
     // Destroys the pieces and releases the cut variants: the recipe draws
     // nothing any more.
-    static bool RetireAll(ECS::World& world, Engine::Renderer::RenderServices* renderServices,
+    static bool RetireAll(ECS::World& world, Rendering::MeshGPURegistry* meshRegistry,
                           FenceState& state);
 
     FlatMap<ECS::EntityHandle, FenceState> m_States; // key: spline entity
-    Engine::Renderer::ModelResolveCache m_ModelCache;
-    OverrideMaterialCache m_OverrideMaterials;
-    uint64 m_VisitStamp = 0;
+    SplinePieceModelCache* m_ModelCache = nullptr;
+    uint64 m_SeenMissedModelChanges = 0; // SplinePieceModelCache::MissedModelChanges as of the last Update
+    RecipeMaterials m_Materials;
+    RecipeWakeList<Components::SplineFence, FenceState> m_Wakes;
     // World::GetLifecycleResetGeneration() as of the last Update.
     uint64 m_LastWorldResetGeneration = 0;
     // Mesh unregisters and in-place reloads the registry has reported. Bumped
     // from the registry's callback, which runs under its table mutex on
     // whichever thread unregisters, so it is an atomic and nothing more.
     std::atomic<uint64> m_MeshReloads{0};
+    uint64 m_LastObservedMeshReloads = 0;
     const Rendering::MeshGPURegistry* m_SubscribedRegistry = nullptr;
     // Declared after the counter it bumps, so it is released first.
     ScopedSubscription m_MeshReloadSubscription;

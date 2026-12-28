@@ -136,7 +136,7 @@ static const PropertyApplier kAppliers[] = {
         if (auto* p = std::get_if<CursorStyle>(&v)) { rs.Visual.Cursor = *p; rs.Visual.HasCursor = true; }
     },
     /* TextAlign */ [](ResolvedStyle& rs, const StyleValue& v) {
-        if (auto* p = std::get_if<TextAlign>(&v)) { rs.Visual.TextAlign = *p; rs.Visual.HasTextAlign = true; }
+        if (auto* p = std::get_if<TextAlign>(&v)) { rs.Visual.TextAlign = *p; rs.Visual.HasTextAlign = true; rs.Visual.TextAlignSpecified = true; }
     },
     /* WordBreak */ [](ResolvedStyle& rs, const StyleValue& v) {
         if (auto* p = std::get_if<WordBreak>(&v)) { rs.Visual.WordBreak = *p; rs.Visual.HasWordBreak = true; }
@@ -434,6 +434,15 @@ static const PropertyApplier kAppliers[] = {
     },
     /* TransformOrigin */ [](ResolvedStyle& rs, const StyleValue& v) {
         if (auto* p = std::get_if<TransformOriginValue>(&v)) rs.Visual.TransformOrigin = *p;
+    },
+    /* ShapeJoin */ [](ResolvedStyle& rs, const StyleValue& v) {
+        if (auto* p = std::get_if<ShapeJoinValue>(&v)) SetShapeJoin(rs.Visual, *p);
+    },
+    /* ShapePart */ [](ResolvedStyle& rs, const StyleValue& v) {
+        if (auto* p = std::get_if<ShapePartValue>(&v)) SetShapePart(rs.Visual, *p);
+    },
+    /* ShapeGroup */ [](ResolvedStyle& rs, const StyleValue& v) {
+        if (auto* p = std::get_if<ShapeGroupMode>(&v)) SetShapeGroup(rs.Visual, *p);
     },
     /* DeferredDecl */ nullptr,
 };

@@ -289,12 +289,8 @@ TEST(DrivenFields, TheResultOfASaveNamesEachLineThatItLeftOut)
     ECS::World world;
     const ECS::EntityHandle sun = AddTarget(world, "Sun");
     const ECS::EntityHandle driver = AddDriver(world, sun);
-    Components::SceneEntityTag sunTag{};
-    std::string_view("sun").copy(sunTag.value, sizeof(sunTag.value) - 1);
-    world.AddComponentImmediate(sun, sunTag);
-    Components::SceneEntityTag driverTag{};
-    std::string_view("driver").copy(driverTag.value, sizeof(driverTag.value) - 1);
-    world.AddComponentImmediate(driver, driverTag);
+    world.AddComponentImmediate(sun, Components::MakeSceneEntityTag("sun"));
+    world.AddComponentImmediate(driver, Components::MakeSceneEntityTag("driver"));
 
     const Scene::SceneIOResult written = Scene::WriteSceneFile(world, folder.Path() / "Driven.scene");
     ASSERT_TRUE(written) << written.Error->message;

@@ -151,13 +151,15 @@ Each entry is one pipeline node instantiation:
 | `DepthPrepass` | Clears + renders world depth | `DepthPrepassNode.cpp` |
 | `ViewParamsUpload` | Uploads per-view UBO | `ViewParamsUploadNode.cpp` |
 | `LightUpload` | Uploads light SSBO | `LightUploadNode.cpp` |
-| `ShadowMap` (alias: `CascadedShadowMap`, deprecated) | Renders all shadow families (cascades + area/spot/point) + uploads shadow UBO. `"fitShadowDistanceToScene": true` replaces `maxShadowDistance` with a range fitted per view to the bounds of every mesh instance in the scene, in every world and render layer: the fade starts just beyond the far side of those bounds as seen from the camera, and the cascades split only that range. Terrain and water are not mesh instances and do not extend the range; its only limit is the camera's far plane, which clamps the cascade splits. Meant for pipelines whose scenes have no fixed scale, such as a model viewer. | `ShadowMapNode.cpp` |
+| `ShadowMap` (alias: `CascadedShadowMap`, deprecated) | Renders all shadow families (cascades + area/spot/point) + uploads shadow UBO. `"cascades"` sets the sun's cascade count and `"punctualResolution"` the size of the spot, point and area light maps; the size of the sun's cascades is the project setting **Shadow Resolution** ([Sun shadow map settings](shadow-casting.mdx#sun-shadow-map-settings)). `"fitShadowDistanceToScene": true` replaces `maxShadowDistance` with a range fitted per view to the bounds of every mesh instance in the scene, in every world and render layer: the fade starts just beyond the far side of those bounds as seen from the camera, and the cascades split only that range. Terrain and water are not mesh instances and do not extend the range; its only limit is the camera's far plane, which clamps the cascade splits. Meant for pipelines whose scenes have no fixed scale, such as a model viewer. | `ShadowMapNode.cpp` |
 | `SkyRender` | Sky atmosphere | `SkyRenderNode.cpp` |
 | `WorldRender` | Forward+ world geometry with material binding | `WorldRenderNode.cpp` |
 | `ComputeShader` | JSON-driven generic compute dispatch | `ComputeShaderNode.cpp` |
 | `FullscreenShader` | JSON-driven generic fullscreen pass | `FullscreenShaderNode.cpp` |
 
 **Adding new types** = implementing `IRenderPipelineNode` + registering. See [Add a new node type](customizable-render-pipeline.mdx#add-a-new-node-type).
+
+A type that draws or dispatches the program its pass names in `"shaderPkg"` can pass that program's kind (`RenderPipelineProgramKind::VertexAndFragment` or `Compute`) as the last argument of `RegisterPipelineNodeType`, the call for a type that a project's module registers, or of `RenderPipelineNodeRegistry::Register`, as an engine module does when it registers its node types at start-up. The compiler then needs a `"shaderPkg"` in each pass of the type and rejects a program of the other kind, as it does for `FullscreenShader` and `ComputeShader`. A type registered without a kind gets no such check.
 
 ### Resource reference grammar
 
@@ -500,7 +502,7 @@ flowchart TD
     { "id": "LightUpload",        "type": "LightUpload",
       "buffer": "LightBuffer",    "enabled": true },
     { "id": "ShadowMap",          "type": "ShadowMap",
-      "buffer": "ShadowData",     "cascades": 4, "resolution": 2048,
+      "buffer": "ShadowData",     "cascades": 4, "punctualResolution": 2048,
       "splitLambda": 0.75, "depthBias": 0.005, "normalBias": 0.5,
       "maxShadowDistance": 200.0, "enabled": true },
 
@@ -919,6 +921,9 @@ Common issues:
 - Resource referenced by a pass but not declared in `resources`
 - A declared resource that a pass reads but no pass writes: the reader would see memory that nothing wrote, so the compiler rejects the read and names the pass and the resource. Add the pass that writes it, correct the name a pass writes, or remove the read. A buffer that starts empty, such as a history, takes `"zeroOnCreate": true` instead; a texture always needs a writer. The check does not catch every unwritten read: a writer with `"enabled": false` still counts as a writer, so its readers read memory that nothing wrote. A `FullscreenShader` that `skipWhen` skips with several inputs and no `passthroughInput` also writes nothing, and its readers are not rejected. A pass of a node type that a project registers counts as writing every resource name in its entry, also a name it only reads. `WorldRender` counts as writing the reflection and DDGI targets (`View.SSRSpecularWeight`, `View.DDGIResolveGlossy` and their kin), but it fills them only while those features run.
 - A `DepthPrepass` or `WorldRender` declared before `ViewParamsUpload`: passes are declared in blueprint order and bind their buffers when declared, so a pass above the upload would read the fallback view parameters (no projection, no texture-sharpness bias). The compiler rejects the order. Move `ViewParamsUpload` above them.
+- A `ScatterB` listed after `DepthResolve` or `WorldRender`, or with no enabled `DepthPrepass` above it: `ScatterB` adds the depth of the objects that the occlusion cull recovers in the same frame, so a pass above it would read a depth with holes after a camera cut. The compiler rejects the order. List `HZBBuild`, `OcclusionCullP2` and `ScatterB` directly below `DepthPrepass`.
+- A pass that names the other kind of program: a `FullscreenShader` or `TemporalFullscreenShader` pass draws with a vertex and fragment program, and a `ComputeShader` pass dispatches a compute program. A pass whose `shaderPkg` is the other kind would do nothing, so the compiler rejects the pipeline and names the pass, the package, what the program is and what the pass needs. Change the pass's `type` (a `ComputeShader` pass takes a `dispatch`, a `FullscreenShader` pass an `output`), or point its `shaderPkg` at a program of the kind it needs. A `ComputeShader` pass runs a package of its `shaderPkgFallbacks` on a device that cannot run its first package, so each fallback needs the same kind. The compiler rejects a fallback of the other kind and names it.
+- A pass that names a package that cannot be loaded: the compiler rejects the pipeline and names the package and the load error. This holds for a `ComputeShader` pass's `shaderPkgFallbacks` too, since a device that cannot run the first package runs a fallback, and the error names the pass and the fallback. Point the name at a package that exists, or remove the fallback. A relative name is not checked while no shader path resolver is installed, as in a test that compiles a pipeline without the engine.
 - A `TerrainUpload`, `CBTRender`, or `TerrainGrass` listed after `DepthPrepass` (a warning): these passes feed the depth prepass, which draws the terrain's and the grass's depth from the buffers they fill this frame, so the compiler declares them just above the first `DepthPrepass`, in their listed order, and reports each one it moved. List them there to clear the warning.
 
 ### Inspect the live pipeline

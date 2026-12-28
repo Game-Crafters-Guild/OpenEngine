@@ -20,6 +20,8 @@ add_library(Particles OBJECT
     Source/Processors/ParticleBuiltInProcessors.cpp
     Source/Processors/ParticlePropertyProcessor.cpp
     Source/Processors/ParticleAccelerationProcessor.cpp
+    Source/Processors/ParticleAnchorPlace.cpp
+    Source/Processors/ParticleAttractProcessor.cpp
     Source/Processors/ParticleDragProcessor.cpp
     Source/Processors/ParticleLimitSpeedProcessor.cpp
     Source/Processors/ParticleNoiseProcessor.cpp
@@ -64,12 +66,22 @@ add_library(ParticlesAuthoring OBJECT
 target_compile_features(ParticlesAuthoring PUBLIC cxx_std_20)
 target_link_libraries(ParticlesAuthoring PUBLIC Particles Serialization)
 
-# The particle stack asset and its parser. Engine supplies the asset and parser interfaces.
+# The particle stack and Particle Sheet assets and their parsers. Engine supplies the asset and parser
+# interfaces and the generated Core/EngineVersion.h.
 add_library(ParticlesAssets OBJECT
     Source/Assets/ParticleStackAsset.cpp
     Source/Assets/ParticleStackParser.cpp
+    Source/Assets/ParticleSheet/ParticleSheetAsset.cpp
+    Source/Assets/ParticleSheet/ParticleSheetAuthoring.cpp
+    Source/Assets/ParticleSheet/ParticleSheetDetection.cpp
+    Source/Assets/ParticleSheet/ParticleSheetParser.cpp
     Include/Particles/Assets/ParticleStackAsset.h
     Include/Particles/Assets/ParticleStackParser.h
+    Include/Particles/Assets/ParticleSheet/ParticleSheetAsset.h
+    Include/Particles/Assets/ParticleSheet/ParticleSheetAuthoring.h
+    Include/Particles/Assets/ParticleSheet/ParticleSheetDetection.h
+    Include/Particles/Assets/ParticleSheet/ParticleSheetDocument.h
+    Include/Particles/Assets/ParticleSheet/ParticleSheetParser.h
 )
 target_compile_features(ParticlesAssets PUBLIC cxx_std_20)
 target_include_directories(ParticlesAssets
@@ -83,6 +95,9 @@ target_link_libraries(ParticlesAssets PUBLIC ParticlesAuthoring AssetCore)
 # ECS scheduling + physics sweep stay module-owned but separate from the
 # headless runtime/stack library so ParticleRuntimeTests stay Engine-free.
 add_library(ParticlesSystems OBJECT
+    Source/ParticleWorkSplit.h
+    Source/Systems/ParticleEmitterJobs.cpp
+    Source/Systems/ParticleEmitterJobs.h
     Source/Systems/ParticleSimulationSystem.cpp
     Include/Particles/Systems/ParticleSimulationSystem.h
 )
@@ -105,8 +120,19 @@ target_link_libraries(ParticlesSystems
 # Extraction + materials. Like Ocean: PUBLIC Particles, do NOT link Engine
 # (SHARED cycle). Reach Engine headers via INTERFACE include directories.
 add_library(ParticlesRendering OBJECT
+    Source/ParticleWorkSplit.h
+    Source/Rendering/ParticleDraw/ParticleDrawBuild.cpp
+    Source/Rendering/ParticleDraw/ParticleDrawBuild.h
+    Source/Rendering/ParticleDraw/ParticleDrawClasses.cpp
+    Source/Rendering/ParticleDraw/ParticleDrawClasses.h
+    Source/Rendering/ParticleDraw/ParticleDrawSort.cpp
+    Source/Rendering/ParticleDraw/ParticleRecords.cpp
+    Source/Rendering/ParticleDraw/ParticleRecords.h
     Source/Rendering/ParticleExtraction.cpp
     Source/Rendering/ParticleMaterials.cpp
+    Source/Rendering/ParticleRunRegroup.cpp
+    Source/Rendering/ParticleRunRegroup.h
+    Include/Particles/Rendering/ParticleDrawSort.h
     Include/Particles/Rendering/ParticleExtraction.h
     Include/Particles/Rendering/ParticleMaterials.h
     Include/Particles/Rendering/ParticleRenderData.h

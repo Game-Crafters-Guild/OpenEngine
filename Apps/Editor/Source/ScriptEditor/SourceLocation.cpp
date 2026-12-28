@@ -3,7 +3,7 @@
 #include "Types/PathUtils.h"
 
 #include <cctype>
-#include <string>
+#include <utility>
 
 namespace GameEngine::Editor
 {
@@ -72,8 +72,12 @@ std::optional<SourceLocation> FindSourceLocationInLogLine(std::string_view text)
     const size_t pathEnd = extensionPos + kCSharpExtension.size();
     const size_t pathStart = FindPathStart(text, extensionPos);
 
+    std::optional<std::filesystem::path> path = PathFromUtf8IfValid(text.substr(pathStart, pathEnd - pathStart));
+    if (!path)
+        return std::nullopt;
+
     SourceLocation location;
-    location.Path = std::filesystem::path(std::string(text.substr(pathStart, pathEnd - pathStart)));
+    location.Path = std::move(*path);
 
     size_t cursor = pathEnd;
     SkipSpaces(text, cursor);

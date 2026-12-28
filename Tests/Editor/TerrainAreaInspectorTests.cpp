@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include "InspectorRegistry.h"
+#include "Inspectors/EditWindows/EntityEditWindows.h"
 #include "Inspectors/ComponentPresets.h"
 #include "Terrain/TerrainBrush/TerrainBrushTool.h"
 #include "Terrain/TerrainModifier/TerrainModifierInspectors.h"
@@ -147,28 +148,39 @@ class TerrainAreaInspectorTest : public ::testing::Test
         ctx.Entity = entity;
         ctx.ChangeNotifications = &notifications;
         ctx.Undo = &undo;
+        editWindows.Serve(ctx);
         (*inspector)(ctx);
+    }
+
+    // The Add Effect picker of `volume`, opened by its button.
+    SearchDialog* OpenAddEffect(ECS::EntityHandle volume)
+    {
+        Inspect<Components::TerrainModifierVolume>(volume);
+        Button* addEffect = FindButton(*parent, "Add Effect");
+        EXPECT_NE(addEffect, nullptr);
+        if (!addEffect)
+            return nullptr;
+        addEffect->TriggerClick();
+        auto* picker = FindFirst<SearchDialog>(*manager.GetRootElement());
+        EXPECT_NE(picker, nullptr) << "Add Effect opened no picker";
+        manager.GetDispatcher()->Drain(); // The picker's results arrive through the dispatcher.
+        return picker;
+    }
+
+    void Pick(SearchDialog& picker, ECS::ComponentTypeId effect)
+    {
+        for (int step = 0; step < PickerIndexOf(effect); ++step)
+            SendKey(picker, Input::kKeyCode_Down);
+        SendKey(picker, Input::kKeyCode_Enter);
+        manager.GetDispatcher()->Drain();
     }
 
     // A new volume with `effect` added through its Add Effect picker.
     ECS::EntityHandle AddThroughAddEffect(ECS::ComponentTypeId effect)
     {
         const ECS::EntityHandle entity = world.Create(Components::TerrainModifierVolume{}).GetHandle();
-        Inspect<Components::TerrainModifierVolume>(entity);
-        Button* addEffect = FindButton(*parent, "Add Effect");
-        EXPECT_NE(addEffect, nullptr);
-        if (!addEffect)
-            return entity;
-        addEffect->TriggerClick();
-        auto* picker = FindFirst<SearchDialog>(*manager.GetRootElement());
-        EXPECT_NE(picker, nullptr) << "Add Effect opened no picker";
-        if (!picker)
-            return entity;
-        manager.GetDispatcher()->Drain(); // The picker's results arrive through the dispatcher.
-        for (int step = 0; step < PickerIndexOf(effect); ++step)
-            SendKey(*picker, Input::kKeyCode_Down);
-        SendKey(*picker, Input::kKeyCode_Enter);
-        manager.GetDispatcher()->Drain();
+        if (SearchDialog* picker = OpenAddEffect(entity))
+            Pick(*picker, effect);
         return entity;
     }
 
@@ -186,6 +198,7 @@ class TerrainAreaInspectorTest : public ::testing::Test
     ECS::World world{nullptr};
     Editor::EditorChangeNotifications notifications;
     Editor::UndoRedoService undo;
+    Editor::EntityEditWindows editWindows;
     UIManager manager{nullptr};
     UIElement* parent = nullptr;
 };
@@ -224,6 +237,26 @@ TEST_F(TerrainAreaInspectorTest, AddEffectStartsEachEffectWithItsPresetValues)
     ASSERT_NE(grass, nullptr) << "Add Effect added no Grass";
     ASSERT_NE(grassPreset, nullptr);
     EXPECT_FLOAT_EQ(grass->HeightScale, grassPreset->HeightScale);
+}
+
+// The picker stays open while another scene opens, and a person picks in it.
+TEST_F(TerrainAreaInspectorTest, AnOpenAddEffectPickerLeavesTheVolumeOfAnotherScene)
+{
+    const ECS::ComponentTypeId grass = ECS::GetComponentTypeId<Components::TerrainGrassEffect>();
+    const ECS::EntityHandle volume = world.Create(Components::TerrainModifierVolume{}).GetHandle();
+    SearchDialog* picker = OpenAddEffect(volume);
+    ASSERT_NE(picker, nullptr);
+    world.Clear();
+    ASSERT_EQ(world.Create(Components::TerrainModifierVolume{}).GetHandle(), volume)
+        << "control: the other scene gives the handle to its own volume";
+    Pick(*picker, grass);
+    EXPECT_FALSE(world.HasComponent<Components::TerrainGrassEffect>(volume));
+    EXPECT_FALSE(undo.CanUndo());
+
+    ASSERT_NE(OpenAddEffect(volume), nullptr);
+    world.DestroyEntityImmediate(volume);
+    editWindows.Update(/*isInPlay*/ false);
+    EXPECT_EQ(FindFirst<SearchDialog>(*manager.GetRootElement()), nullptr) << "the picker stays without its volume";
 }
 
 // A redo adds the effect as the first add made it, even when the brush changed after the undo.

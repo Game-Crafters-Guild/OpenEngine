@@ -10,15 +10,17 @@
 #include "Platform/Process.h"
 #include "Scripting/ScriptTargetFramework.h"
 #include "Scripting/ScriptsProjectFile.h"
+#include "Types/FlatMap.h"
+#include "Types/FlatSet.h"
 #include "Types/Fnv1a.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <fstream>
-#include <map>
-#include <set>
+#include <optional>
 #include <sstream>
 
 #include <nlohmann/json.hpp>
@@ -65,7 +67,7 @@ std::string ProcessErrors(const std::string& output)
 {
     std::istringstream stream(output);
     std::string line;
-    std::set<std::string> seen;
+    FlatSet<std::string> seen;
     std::string errors;
     while (std::getline(stream, line))
     {
@@ -78,7 +80,7 @@ std::string ProcessErrors(const std::string& output)
         // MSBuild repeats the project path in brackets at the end of the line.
         if (const std::size_t bracket = message.rfind(" ["); bracket != std::string::npos && message.back() == ']')
             message.erase(bracket);
-        if (seen.insert(message).second)
+        if (seen.Insert(message))
             errors += "  " + message + "\n";
     }
     return errors;
@@ -134,11 +136,11 @@ ShellProcessResult RunDotnet(const std::vector<std::string>& arguments, const st
 std::string StoppedMessage(const std::filesystem::path& projectPath, bool timedOut)
 {
     if (timedOut)
-        return "The restore of the script packages of '" + projectPath.string() + "' did not finish within " +
+        return "The restore of the script packages of '" + PathToNativeUtf8(projectPath) + "' did not finish within " +
                std::to_string(kRestoreTimeLimit.count()) +
                " minutes and was stopped. Check the network connection and the package sources and their "
                "credentials in nuget.config, then save to compile again.";
-    return "The restore of the script packages of '" + projectPath.string() + "' was stopped: a newer compile "
+    return "The restore of the script packages of '" + PathToNativeUtf8(projectPath) + "' was stopped: a newer compile "
            "replaced this one.";
 }
 
@@ -149,7 +151,7 @@ std::string RestoreKey(const std::vector<std::filesystem::path>& inputs, const s
     std::uint64_t hash = Hashing::Fnv1a64(engineBinDir);
     for (const std::filesystem::path& input : inputs)
     {
-        hash = Hashing::Fnv1a64(input.generic_string(), hash);
+        hash = Hashing::Fnv1a64(PathToUtf8(input), hash);
         hash = Hashing::Fnv1a64(std::string_view("\n"), hash);
         hash = Hashing::Fnv1a64(ReadText(input), hash);
         hash = Hashing::Fnv1a64(std::string_view("\n"), hash);
@@ -157,7 +159,7 @@ std::string RestoreKey(const std::vector<std::filesystem::path>& inputs, const s
     return std::to_string(hash);
 }
 
-// The record of the last successful restore: false when there is none.
+// The record of the last successful restore: false when there is none, or when a line is not UTF-8.
 bool ReadRestoreRecord(const std::filesystem::path& recordPath, std::string& outKey,
                        std::vector<std::filesystem::path>& outAssemblies)
 {
@@ -167,8 +169,12 @@ bool ReadRestoreRecord(const std::filesystem::path& recordPath, std::string& out
     std::string line;
     while (std::getline(stream, line))
     {
-        if (!line.empty())
-            outAssemblies.emplace_back(line);
+        if (line.empty())
+            continue;
+        std::optional<std::filesystem::path> assembly = PathFromUtf8IfValid(line);
+        if (!assembly)
+            return false;
+        outAssemblies.push_back(std::move(*assembly));
     }
     return true;
 }
@@ -187,15 +193,8 @@ void WriteRestoreRecord(const std::filesystem::path& recordPath, const std::stri
 {
     std::string text = key + "\n";
     for (const std::filesystem::path& assembly : assemblies)
-        text += assembly.string() + "\n";
+        text += PathToNativeUtf8(assembly) + "\n";
     WriteText(recordPath, text);
-}
-
-// The file name as UTF-8: unlike string(), it never throws for a name outside the code page.
-std::string FileNameUtf8(const std::filesystem::path& file)
-{
-    const std::u8string name = file.filename().u8string();
-    return std::string(name.begin(), name.end());
 }
 
 bool IsRestoreInputFileName(std::string_view fileName)
@@ -211,7 +210,7 @@ bool HasDirectoryMsBuildFile(const std::vector<std::filesystem::path>& inputs)
     return std::any_of(inputs.begin(), inputs.end(),
                        [](const std::filesystem::path& input)
                        {
-                           const std::string name = FileNameUtf8(input);
+                           const std::string name = PathToUtf8(input.filename());
                            return IsRestoreInputFileName(name) && !EqualsIgnoreCase(name, "nuget.config");
                        });
 }
@@ -224,22 +223,23 @@ std::string SourceStamp(const std::filesystem::path& source)
     std::error_code ec;
     const std::uintmax_t size = std::filesystem::file_size(source, ec);
     const auto time = static_cast<long long>(std::filesystem::last_write_time(source, ec).time_since_epoch().count());
-    return source.string() + "|" + std::to_string(size) + "|" + std::to_string(time);
+    return PathToNativeUtf8(source) + "|" + std::to_string(size) + "|" + std::to_string(time);
 }
 
 // The staged manifest: file name to SourceStamp, one "name<TAB>stamp" line each.
-std::map<std::string, std::string> ReadStagedManifest(const std::filesystem::path& manifestPath)
+FlatMap<std::string, std::string> ReadStagedManifest(const std::filesystem::path& manifestPath)
 {
-    std::map<std::string, std::string> manifest;
+    FlatMap<std::string, std::string> manifest;
     std::istringstream stream(ReadText(manifestPath));
     std::string line;
     while (std::getline(stream, line))
     {
         if (const std::size_t tab = line.find('\t'); tab != std::string::npos)
-            manifest[line.substr(0, tab)] = line.substr(tab + 1);
+            manifest.InsertOrAssign(line.substr(0, tab), line.substr(tab + 1));
     }
     return manifest;
 }
+} // namespace
 
 // Copies `assemblies` into `dependenciesDir` (only those whose source changed since they were
 // staged) and deletes every other assembly there, so the folder holds exactly the restored set. A
@@ -252,23 +252,23 @@ bool StageAssemblies(const std::vector<std::filesystem::path>& assemblies,
     std::error_code ec;
     std::filesystem::create_directories(dependenciesDir, ec);
     const std::filesystem::path manifestPath = dependenciesDir / kStagedManifestFileName;
-    const std::map<std::string, std::string> previous = ReadStagedManifest(manifestPath);
-    std::map<std::string, std::string> manifest;
+    const FlatMap<std::string, std::string> previous = ReadStagedManifest(manifestPath);
+    FlatMap<std::string, std::string> manifest;
     for (const std::filesystem::path& source : assemblies)
     {
         const std::filesystem::path target = dependenciesDir / source.filename();
-        const std::string name = source.filename().string();
+        const std::string name = PathToUtf8(source.filename());
         const std::string stamp = SourceStamp(source);
-        manifest[name] = stamp;
-        const auto recorded = previous.find(name);
-        const bool current = std::filesystem::exists(target, ec) && recorded != previous.end() && recorded->second == stamp;
+        manifest.InsertOrAssign(name, stamp);
+        const std::string* recorded = previous.Find(name);
+        const bool current = std::filesystem::exists(target, ec) && recorded != nullptr && *recorded == stamp;
         if (!current)
         {
             std::filesystem::copy_file(source, target, std::filesystem::copy_options::overwrite_existing, ec);
             if (ec)
             {
-                error = "Could not copy the package assembly '" + source.string() + "' into '" +
-                        dependenciesDir.string() + "' (" + ec.message() +
+                error = "Could not copy the package assembly '" + PathToNativeUtf8(source) + "' into '" +
+                        PathToNativeUtf8(dependenciesDir) + "' (" + ec.message() +
                         "). Close the program that holds the file (a running game or the IDE), then compile again.";
                 return false;
             }
@@ -276,10 +276,17 @@ bool StageAssemblies(const std::vector<std::filesystem::path>& assemblies,
         }
         staged.push_back(target);
     }
+    // A file with a staged name stays. For another spelling the disk decides: on a file system that ignores case, a
+    // staged Foo.dll can keep the name Foo.DLL of an earlier copy, and it stays.
     for (const auto& entry : std::filesystem::directory_iterator(dependenciesDir, ec))
     {
-        if (entry.is_regular_file() && entry.path().extension() == ".dll" &&
-            manifest.find(entry.path().filename().string()) == manifest.end())
+        if (entry.is_regular_file() && LowerCaseExtension(entry.path()) == ".dll" &&
+            !manifest.Contains(PathToUtf8(entry.path().filename())) &&
+            std::ranges::none_of(staged, [&entry](const std::filesystem::path& kept)
+                                 {
+                                     std::error_code sameError;
+                                     return std::filesystem::equivalent(entry.path(), kept, sameError);
+                                 }))
             std::filesystem::remove(entry.path(), ec);
     }
     std::string manifestText;
@@ -290,6 +297,9 @@ bool StageAssemblies(const std::vector<std::filesystem::path>& assemblies,
               [](const std::filesystem::path& a, const std::filesystem::path& b) { return a.filename() < b.filename(); });
     return true;
 }
+
+namespace
+{
 
 // The first native or platform-specific asset of a package's target entry, or empty when it has
 // none. "_._" marks a folder the package leaves empty on purpose.
@@ -302,19 +312,25 @@ std::string FirstUnstagedAsset(const nlohmann::ordered_json& entry)
             continue;
         for (auto asset = assets->begin(); asset != assets->end(); ++asset)
         {
-            if (std::filesystem::path(asset.key()).filename() != "_._")
+            if (PathFromUtf8(asset.key()).filename() != "_._")
                 return asset.key();
         }
     }
     return {};
 }
 
+// The path in the `field` text of an evaluated item, empty when the item has no such field. The JSON parser
+// refuses text that is not UTF-8, so every string it gives is valid UTF-8.
+std::filesystem::path ItemPath(const nlohmann::json& item, const char* field)
+{
+    return PathFromUtf8(item.value(field, std::string()));
+}
+
 // True for a Reference item the engine props or targets declare: the engine's own assemblies,
 // which every compile references already.
 bool IsEngineItem(const nlohmann::json& item)
 {
-    const std::string definedBy =
-        std::filesystem::path(item.value("DefiningProjectFullPath", std::string())).filename().string();
+    const std::string definedBy = PathToUtf8(ItemPath(item, "DefiningProjectFullPath").filename());
     return EqualsIgnoreCase(definedBy, ScriptsProjectFile::kEnginePropsFileName) ||
            EqualsIgnoreCase(definedBy, ScriptsProjectFile::kEngineTargetsFileName);
 }
@@ -322,8 +338,8 @@ bool IsEngineItem(const nlohmann::json& item)
 
 bool IsScriptRestoreInput(const std::filesystem::path& file, const std::filesystem::path& projectPath)
 {
-    const std::string name = FileNameUtf8(file);
-    return EqualsIgnoreCase(name, FileNameUtf8(projectPath)) || IsRestoreInputFileName(name);
+    const std::string name = PathToUtf8(file.filename());
+    return EqualsIgnoreCase(name, PathToUtf8(projectPath.filename())) || IsRestoreInputFileName(name);
 }
 
 std::vector<std::filesystem::path> ScriptRestoreInputFiles(const std::filesystem::path& projectPath)
@@ -343,7 +359,7 @@ std::vector<std::filesystem::path> ScriptRestoreInputFiles(const std::filesystem
         std::vector<std::filesystem::path> found;
         for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
         {
-            if (IsRestoreInputFileName(FileNameUtf8(it->path())) && it->is_regular_file(ec))
+            if (IsRestoreInputFileName(PathToUtf8(it->path().filename())) && it->is_regular_file(ec))
                 found.push_back(it->path());
         }
         ec.clear();
@@ -380,9 +396,10 @@ bool ReadRestoredRuntimeAssemblies(std::string_view assetsJson, std::string_view
         error = "project.assets.json names no package folder";
         return false;
     }
+    // The parser refuses text that is not UTF-8, so each key and value below is valid UTF-8.
     std::vector<std::filesystem::path> packageFolders;
     for (auto folder = folders.begin(); folder != folders.end(); ++folder)
-        packageFolders.emplace_back(folder.key());
+        packageFolders.push_back(PathFromUtf8(folder.key()));
     const nlohmann::ordered_json& libraries = assets["libraries"];
 
     for (auto it = target->begin(); it != target->end(); ++it)
@@ -404,12 +421,12 @@ bool ReadRestoredRuntimeAssemblies(std::string_view assetsJson, std::string_view
         const auto library = libraries.find(it.key());
         if (library == libraries.end() || !library->contains("path"))
             continue;
-        const std::string libraryPath = (*library)["path"].get<std::string>();
+        const std::filesystem::path libraryPath = PathFromUtf8((*library)["path"].get<std::string>());
         for (auto runtime = entry["runtime"].begin(); runtime != entry["runtime"].end(); ++runtime)
         {
-            const std::filesystem::path relative(runtime.key());
+            const std::filesystem::path relative = PathFromUtf8(runtime.key());
             // "_._" marks a framework the package deliberately leaves empty.
-            if (relative.filename() == "_._" || relative.extension() != ".dll")
+            if (relative.filename() == "_._" || LowerCaseExtension(relative) != ".dll")
                 continue;
             // The first folder that holds the package, as NuGet resolves it; the user's folder
             // when none does yet (the error then names that path).
@@ -449,22 +466,23 @@ bool ReadEvaluatedReferences(std::string_view evaluationJson, std::vector<std::f
             if (!item.is_object() || IsEngineItem(item))
                 continue;
             const std::string identity = item.value("Identity", std::string());
-            std::filesystem::path file(item.value("HintPath", std::string()));
+            std::filesystem::path file = ItemPath(item, "HintPath");
             if (file.empty())
             {
                 // An Include that is itself a path names the file; a bare name is a framework assembly.
                 if (!EndsWithIgnoreCase(identity, ".dll"))
                     continue;
-                file = item.value("FullPath", std::string());
+                file = ItemPath(item, "FullPath");
             }
             if (file.is_relative())
-                file = std::filesystem::path(item.value("DefiningProjectDirectory", std::string())) / file;
+                file = ItemPath(item, "DefiningProjectDirectory") / file;
             file = file.lexically_normal();
             std::error_code ec;
             if (!std::filesystem::is_regular_file(file, ec))
             {
                 error = "the Reference '" + identity + "' of '" + item.value("DefiningProjectFullPath", std::string()) +
-                        "' names '" + file.string() + "', which does not exist. Build that assembly or fix the HintPath";
+                        "' names '" + PathToNativeUtf8(file) +
+                        "', which does not exist. Build that assembly or fix the HintPath";
                 return false;
             }
             outReferences.push_back(file);
@@ -492,7 +510,7 @@ CentralPackageVersions FindCentralPackageVersions(const std::filesystem::path& p
     {
         if (ScriptsProjectFile::SetsCentralPackageVersions(ReadText(input)))
             result.Enabled = true;
-        if (result.File.empty() && EqualsIgnoreCase(FileNameUtf8(input), kCentralVersionsFileName))
+        if (result.File.empty() && EqualsIgnoreCase(PathToUtf8(input.filename()), kCentralVersionsFileName))
             result.File = input;
     }
     return result;
@@ -523,11 +541,12 @@ ScriptPackageRestoreResult RestoreScriptPackages(const std::filesystem::path& pr
         recordedKey != key || !RecordedAssembliesExist(assemblies))
     {
         assemblies.clear();
-        Logger::Log::Info("Restoring the script packages of '{}'", projectPath.string());
+        Logger::Log::Info("Restoring the script packages of '{}'", PathToNativeUtf8(projectPath));
         const std::string engineBinProperty = "-p:EngineBinDir=" + engineBinDir;
         bool timedOut = false;
+        // The launch reads its arguments as UTF-8.
         const ShellProcessResult restore = RunDotnet(
-            {"restore", projectPath.string(), "--verbosity", "minimal", "--interactive", "false", engineBinProperty},
+            {"restore", PathToNativeUtf8(projectPath), "--verbosity", "minimal", "--interactive", "false", engineBinProperty},
             cancelRequested, timedOut);
         if (restore.cancelled)
         {
@@ -540,14 +559,14 @@ ScriptPackageRestoreResult RestoreScriptPackages(const std::filesystem::path& pr
             std::string errors = ProcessErrors(restore.output);
             if (errors.empty())
                 errors = "  dotnet restore exited with code " + std::to_string(restore.exitCode) + "\n";
-            result.Error = "The script packages of '" + projectPath.string() + "' did not restore:\n" + errors +
+            result.Error = "The script packages of '" + PathToNativeUtf8(projectPath) + "' did not restore:\n" + errors +
                            RestoreFix(errors);
             return result;
         }
         if (!ReadRestoredRuntimeAssemblies(ReadText(assetsPath), kScriptTargetFramework, assemblies, result.Warnings,
                                            result.Error))
         {
-            result.Error = "The script packages of '" + projectPath.string() + "' restored, but " + result.Error +
+            result.Error = "The script packages of '" + PathToNativeUtf8(projectPath) + "' restored, but " + result.Error +
                            ". Delete the obj folder beside that file and compile again.";
             return result;
         }
@@ -555,7 +574,7 @@ ScriptPackageRestoreResult RestoreScriptPackages(const std::filesystem::path& pr
         // The Reference and ProjectReference items as MSBuild evaluates them, so a condition or a
         // Directory.Build.props item counts as it does in the IDE.
         const ShellProcessResult evaluation =
-            RunDotnet({"msbuild", projectPath.string(), "-nologo", "-getItem:Reference", "-getItem:ProjectReference",
+            RunDotnet({"msbuild", PathToNativeUtf8(projectPath), "-nologo", "-getItem:Reference", "-getItem:ProjectReference",
                        engineBinProperty},
                       cancelRequested, timedOut);
         if (evaluation.cancelled)
@@ -572,7 +591,7 @@ ScriptPackageRestoreResult RestoreScriptPackages(const std::filesystem::path& pr
         if (!referenceError.empty() ||
             !ReadEvaluatedReferences(evaluation.output, references, result.Warnings, referenceError))
         {
-            result.Error = "The references of '" + projectPath.string() + "' did not resolve: " + referenceError +
+            result.Error = "The references of '" + PathToNativeUtf8(projectPath) + "' did not resolve: " + referenceError +
                            ". Fix that in the file, then save to compile again.";
             return result;
         }

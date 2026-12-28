@@ -133,18 +133,15 @@ void StateMachineNode::Evaluate(EvaluationContext& ctx, AnimationPose& outPose)
 
         float blendWeight = Math::Clamp01(m_TransitionElapsed / m_TransitionDuration);
 
-        AnimationPose poseFrom;
-        AnimationPose poseTo;
+        // Each state gets an empty pose, as a new pose would be, so a channel it does not write reads its rest value.
+        m_TempPoseFrom.Resize(0);
+        m_TempPoseTo.Resize(0);
         if (m_States[m_ActiveState].Node)
-            EvaluateAtWeight(*m_States[m_ActiveState].Node, ctx, 1.0f - blendWeight, poseFrom);
-        else
-            poseFrom.Resize(0);
+            EvaluateAtWeight(*m_States[m_ActiveState].Node, ctx, 1.0f - blendWeight, m_TempPoseFrom);
         if (m_States[m_TransitionTarget].Node)
-            EvaluateAtWeight(*m_States[m_TransitionTarget].Node, ctx, blendWeight, poseTo);
-        else
-            poseTo.Resize(0);
+            EvaluateAtWeight(*m_States[m_TransitionTarget].Node, ctx, blendWeight, m_TempPoseTo);
 
-        AnimationPose::Blend(poseFrom, poseTo, blendWeight, outPose);
+        AnimationPose::Blend(m_TempPoseFrom, m_TempPoseTo, blendWeight, outPose);
 
         // Transition complete
         if (m_TransitionElapsed >= m_TransitionDuration)

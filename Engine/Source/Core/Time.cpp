@@ -1,9 +1,12 @@
 #include "Core/Time.h"
 
+#include "ECS/SimulationClock.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <limits>
+#include <utility>
 
 namespace GameEngine::Time
 {
@@ -18,20 +21,18 @@ std::atomic<float> s_FrameDeltaSeconds{0.0f};
 // measured frame delta. A real value pins the reported cadence.
 std::atomic<float> s_DeterministicStep{std::numeric_limits<float>::quiet_NaN()};
 
-// Monotonic sum of every frame's effective animation delta. Written only by the
-// single per-frame SetFrameDeltaTime call on the main thread; read from any
-// thread. Relaxed suffices for the same reason as the delta scalar above.
-std::atomic<double> s_CumulativeSeconds{0.0};
+// The step of the stamped frame that the animation clock has not taken yet. Main thread only.
+double s_PendingAnimationStep = 0.0;
 
-// Cap on the measured per-frame delta fed into the cumulative animation clock —
-// Unity's maximumDeltaTime analog (Unity defaults to 1/3s). A multi-second frame
-// hitch (e.g. a mid-session shader-compile stall) would otherwise advance an
-// animated UV scroll by a large, non-integer number of tiles in one frame, which
-// reads as the pattern snapping backward. Capping bleeds the stall across the
-// recovery frames instead. Applies to the measured delta only: the real Time
-// delta (GetDeltaTime) is never capped, and a pinned deterministic step is
-// applied exactly so movie-capture / replay stays byte-reproducible.
-constexpr float kMaxAnimationDeltaSeconds = 0.25f;
+// The sums behind GetCumulativeSeconds and GetCumulativeRealSeconds. Written by the main thread alone, so a load and
+// a store add to one without an atomic read-modify-write; read from any thread, relaxed as the delta scalar above.
+std::atomic<double> s_CumulativeSeconds{0.0};
+std::atomic<double> s_CumulativeRealSeconds{0.0};
+
+void Add(std::atomic<double>& sum, double seconds)
+{
+    sum.store(sum.load(std::memory_order_relaxed) + seconds, std::memory_order_relaxed);
+}
 } // namespace
 
 float GetDeltaTime()
@@ -43,6 +44,11 @@ float GetDeltaTime()
 double GetCumulativeSeconds()
 {
     return s_CumulativeSeconds.load(std::memory_order_relaxed);
+}
+
+double GetCumulativeRealSeconds()
+{
+    return s_CumulativeRealSeconds.load(std::memory_order_relaxed);
 }
 
 void SetDeterministicStep(std::optional<float> stepSeconds)
@@ -59,17 +65,21 @@ void SetFrameDeltaTime(float deltaSeconds)
     const float clamped = deltaSeconds < 0.0f ? 0.0f : deltaSeconds;
     s_FrameDeltaSeconds.store(clamped, std::memory_order_relaxed);
 
-    // Advance the cumulative animation clock. When a deterministic step is pinned
-    // it is applied exactly (replay byte-determinism; a fixed movie-capture step
-    // must not be truncated). Otherwise the measured delta drives it, capped at
-    // kMaxAnimationDeltaSeconds so a frame hitch can't jump animation phase. Single
-    // writer (main thread), so a load/store pair suffices without an atomic RMW.
-    const float step = s_DeterministicStep.load(std::memory_order_relaxed);
-    const float animationDelta =
-        std::isnan(step) ? std::min(clamped, kMaxAnimationDeltaSeconds) : step;
-    s_CumulativeSeconds.store(
-        s_CumulativeSeconds.load(std::memory_order_relaxed) + static_cast<double>(animationDelta),
-        std::memory_order_relaxed);
+    // A pinned step is applied exactly, so a replay or a movie capture is the same each time. A measured delta has the
+    // maximum of the world's clock: a hitch of some seconds would move a scrolling texture by many tiles in one frame,
+    // which looks like a snap backward.
+    const float pinned = s_DeterministicStep.load(std::memory_order_relaxed);
+    const double step = std::isnan(pinned) ? std::min<double>(clamped, ECS::SimulationClock::kMaxFrameDeltaSeconds) : pinned;
+    Add(s_CumulativeRealSeconds, step);
+    s_PendingAnimationStep = step;
+}
+
+void AdvanceAnimationClock(double worldRate)
+{
+    const double advance = std::exchange(s_PendingAnimationStep, 0.0) * worldRate;
+    // A time scale near the largest double overflows. SimulationClock drops such a frame, and so does this clock.
+    if (std::isfinite(advance))
+        Add(s_CumulativeSeconds, advance);
 }
 } // namespace Detail
 

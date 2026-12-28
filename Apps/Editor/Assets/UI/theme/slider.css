@@ -72,13 +72,6 @@
     height: 24px;
 }
 
-/* Align the outside of the 8px thumb with the inspector field split. Inspector
-   sliders use a 7px track inset, so the slider only extends by the remaining
-   3px instead of letting the thumb protrude into the label column. */
-.inspector-field > .property-slider:first-child {
-    margin-left: -3px;
-}
-
 /* "Gray sliders" preference: desaturate property/settings slider accents. */
 .gray-sliders .property-slider .slider-thumb,
 .gray-sliders .settings-slider .slider-thumb,

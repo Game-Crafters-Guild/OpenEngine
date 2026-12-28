@@ -13,13 +13,19 @@
     gap: 8px;
     flex-shrink: 0;
 }
-.undo-history-scroll {
+/* The shared ListView: it makes rows only for the steps in view. */
+.undo-history-list {
     flex: 1 1 0%;
     min-height: 0;
 }
-.undo-history-list {
+.undo-history-list .list-virtual-content {
+    background-color: transparent;
+}
+/* The step and the notices under it. It keeps its own height, which the panel gives to the list. */
+.history-row {
     display: flex;
     flex-direction: column;
+    flex-shrink: 0;
     width: 100%;
 }
 .history-revision {
@@ -252,6 +258,7 @@
 /* The left padding puts the hint in the title column of the starting state row: the row's 10px padding,
    one 18px lane and its 6px margin, the 24px number and its 6px margin. */
 .undo-history-empty {
+    order: 1;
     flex-shrink: 0;
     padding: 6px 10px 6px 64px;
     font-size: var(--ui_font_size_list);

@@ -1,7 +1,7 @@
 #pragma once
 
-#include "Mathematics/Vector2.h"
 #include "UI/UIElement.h"
+#include "UI/UIPrimitive.h"
 
 #include <cstdint>
 #include <string>
@@ -10,19 +10,14 @@
 namespace GameEngine
 {
 class Label;
-
-namespace UI
-{
-struct UIPrimitive;
-enum class ArrowDirection : uint8_t;
-}
+class PopoverArrow;
 
 namespace UI::Interaction
 {
 
 // The hover tooltip, owned by UIManager: the bubble (.tooltip) shows the text or the template
-// of the hovered element or its nearest ancestor with a tooltip. The arrow is not an element:
-// it is two triangles painted with the bubble's background and border.
+// of the hovered element or its nearest ancestor with a tooltip. The arrow is a PopoverArrow child
+// of the bubble that this overlay places; the bubble paints both as one joined shape.
 class TooltipOverlay final
 {
 public:
@@ -61,16 +56,9 @@ public:
     void SetHoverDelay(float seconds) { m_HoverDelaySeconds = seconds; }
     void SetHoverResetDelay(float seconds) { m_HoverResetDelaySeconds = seconds; }
 
-    // Appends the arrow's triangles, to draw over the placed bubble. contentScale
-    // converts the arrow's logical px (PlaceArrow) to physical px.
-    void EmitArrowPrimitives(std::vector<UI::UIPrimitive>& prims, float opacity, float contentScale) const;
-
-    // True once after the arrow moved, turned or appeared. A bubble that stays in place asks for
-    // no layout, so the caller asks for the primitive regen that emits the arrow.
-    bool ConsumeArrowChange();
-
 private:
     void EnsureElements(UIElement* root);
+    // Forgets the bubble and its state when its tree destroyed or detached it; EnsureElements then makes a new one.
     void ResetIfDetached();
     void ParkOffscreen();
 
@@ -103,25 +91,28 @@ private:
     void BeginShow(const UIElement* source);
     void AdoptSourceStylesheets(const UIElement* source);
     ContentUpdate UpdateContent(const TooltipContent& content);
-    ContentUpdate MountTemplate(UIElement& source, const UIElement::TooltipTemplate& tooltipTemplate);
+    ContentUpdate MountTemplate(UIElement& tooltip, Label& label, UIElement& source,
+                                const UIElement::TooltipTemplate& tooltipTemplate);
     void UnmountTemplate();
 
     void PlaceTooltip(UIElement* root, UIElement* source, float mouseX, float mouseY);
     // Puts the arrow on the bubble's edge that faces the source, at `anchor` along that
-    // edge, clear of the bubble's rounded corners. The bubble rect is in logical px.
-    void PlaceArrow(UI::ArrowDirection direction, float anchor, float bubbleX, float bubbleY, float bubbleW,
-                    float bubbleH);
+    // edge, clear of the bubble's rounded corners. `style` is the bubble's; its rect is in logical px.
+    void PlaceArrow(const ResolvedStyle& style, UI::ArrowDirection direction, float anchor, float bubbleX,
+                    float bubbleY, float bubbleW, float bubbleH);
 
     // The element whose tooltip is pinned; empty when none is.
     UIElement::WeakRef<> m_Pinned;
     bool m_HasPin = false;
 
-    UIElement* m_Wrapper  = nullptr; // outer container (position/z-index, no clipping)
-    UIElement* m_Tooltip  = nullptr; // visible box (background, border-radius, shadow)
-    Label*     m_Label    = nullptr;
+    // The bubble's elements are children of the root, so a new root destroys them with the old tree.
+    UIElement::WeakRef<> m_Wrapper; // outer container (position/z-index, no clipping)
+    UIElement::WeakRef<> m_Tooltip; // visible box (background, border-radius, shadow)
+    UIElement::WeakRef<Label> m_Label;
+    UIElement::WeakRef<PopoverArrow> m_Arrow; // the bubble's arrow, a joined part (PlaceArrow)
     // While a template shows: its parts, children of m_Tooltip after the hidden label, and the
     // classes that the layout's root and the binder added to m_Tooltip. Empty in text mode.
-    std::vector<UIElement*> m_TemplateParts;
+    std::vector<UIElement::WeakRef<>> m_TemplateParts;
     std::vector<std::string> m_TemplateClasses;
     // The element whose template is mounted, and the one whose template did not mount; 0 when none.
     uint64_t   m_TemplateSourceId = 0;
@@ -146,12 +137,6 @@ private:
     float       m_LastPlacedX = 0.0f;
     float       m_LastPlacedY = 0.0f;
     bool        m_HasLastPlaced = false;
-
-    // The arrow: placed by PlaceArrow (logical px), emitted by EmitArrowPrimitives.
-    bool                 m_HasArrow = false;
-    UI::ArrowDirection   m_ArrowDirection{}; // Up
-    Mathematics::Vector2 m_ArrowTip;
-    bool                 m_ArrowChanged = false; // read by ConsumeArrowChange
 
     // Hover delay tracking
     uint64_t    m_HoveredId                = 0;

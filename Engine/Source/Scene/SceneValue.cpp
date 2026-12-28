@@ -2,6 +2,8 @@
 
 #include "Mathematics/Curve.h"
 #include "Mathematics/WorldPosition.h"
+#include "QuoteScan.h"
+#include "SceneSectionHeader.h"
 #include "Types/FormatNumber.h"
 #include "Types/InlineVector.h"
 #include "Types/ParseNumber.h"
@@ -12,7 +14,9 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <format>
 #include <limits>
+#include <utility>
 #include <vector>
 
 namespace GameEngine::Scene
@@ -46,40 +50,78 @@ static bool IsIdentChar(char c)
     return IsAsciiAlphanumeric(c) || c == '_' || c == '-' || c == '.';
 }
 
-static bool SplitTopLevelList(std::string_view inner, ValueParts& outParts)
+// The place of the first character of `stops` in `text`, from `start` on, that is in no text, parentheses or brackets.
+size_t FindTopLevel(std::string_view text, std::string_view stops, size_t start)
 {
-    outParts.Clear();
-    inner = TrimSceneWhitespace(inner);
-    if (inner.empty())
-        return true;
-
-    bool inString = false;
+    QuoteScan quotes(text);
     int depthParen = 0;
     int depthBracket = 0;
-    size_t start = 0;
-
-    for (size_t i = 0; i < inner.size(); ++i)
+    for (size_t i = start; i < text.size(); ++i)
     {
-        const char c = inner[i];
-        if (c == '"' && (i == 0 || inner[i - 1] != '\\'))
-        {
-            inString = !inString;
+        if (quotes.IsInText(i))
             continue;
-        }
-        if (inString)
-            continue;
+        const char c = text[i];
         if (c == '(') { ++depthParen; continue; }
         if (c == ')') { --depthParen; continue; }
         if (c == '[') { ++depthBracket; continue; }
         if (c == ']') { --depthBracket; continue; }
+        if (depthParen == 0 && depthBracket == 0 && stops.find(c) != std::string_view::npos)
+            return i;
+    }
+    return std::string_view::npos;
+}
 
-        if (c == ',' && depthParen == 0 && depthBracket == 0)
-        {
-            outParts.PushBack(TrimSceneWhitespace(inner.substr(start, i - start)));
-            start = i + 1;
-        }
+void SplitTopLevelList(std::string_view inner, ValueParts& outParts)
+{
+    outParts.Clear();
+    inner = TrimSceneWhitespace(inner);
+    if (inner.empty())
+        return;
+
+    size_t start = 0;
+    size_t comma = FindTopLevel(inner, ",", start);
+    while (comma != std::string_view::npos)
+    {
+        outParts.PushBack(TrimSceneWhitespace(inner.substr(start, comma - start)));
+        start = comma + 1;
+        comma = FindTopLevel(inner, ",", start);
     }
     outParts.PushBack(TrimSceneWhitespace(inner.substr(start)));
+}
+
+bool Refuse(std::string* outError, std::string_view why)
+{
+    if (outError)
+        *outError = why;
+    return false;
+}
+
+// The most lists and tuples that can be in each other: each one more takes a part of the stack of the reader.
+constexpr int kMaxNestedLists = 32;
+
+bool ParseNestedValue(std::string_view s, SceneValue& out, int depth, std::string* outError);
+
+// Reads the items of the list or tuple `inner`, without its brackets, into `out`. An empty item gives none. `depth`
+// lists are around it, and the message of a refusal names the outermost one as `kind`.
+bool ParseItems(std::string_view inner, std::string_view kind, SceneValue& out, int depth, std::string* outError)
+{
+    if (depth >= kMaxNestedLists)
+        return Refuse(outError, std::format("more than {} lists are in each other; write a value with fewer brackets",
+                                            kMaxNestedLists));
+    ValueParts parts;
+    SplitTopLevelList(inner, parts);
+    out.Items.clear();
+    out.Items.reserve(parts.Size());
+    for (const std::string_view part : parts)
+    {
+        if (part.empty())
+            continue;
+        SceneValue item{};
+        std::string error;
+        if (!ParseNestedValue(part, item, depth + 1, &error))
+            return Refuse(outError, depth == 0 ? std::format("Invalid {} element: {}", kind, error) : error);
+        out.Items.push_back(std::move(item));
+    }
     return true;
 }
 } // namespace
@@ -120,12 +162,59 @@ bool TryReadIntValue(const SceneValue& value, long long& out)
     return false;
 }
 
-bool ParseQuotedString(std::string_view s, std::string& out)
+bool ParseQuotedString(std::string_view s, std::string& out, std::string* outError)
 {
     s = TrimSceneWhitespace(s);
+    if (s.starts_with(kEscapedTextStart))
+        return ParseEscaped(s.substr(1), out, outError);
     if (s.size() < 2 || s.front() != '"' || s.back() != '"')
-        return false;
+        return Refuse(outError, "Expected a text in double quotes");
     out.assign(s.substr(1, s.size() - 2));
+    return true;
+}
+
+bool TakeEscaped(std::string_view& text, std::string& out, std::string* outError)
+{
+    const std::string_view quoted = TrimSceneWhitespace(text);
+    if (!quoted.starts_with('"'))
+        return Refuse(outError, "A text must be in double quotes");
+    std::string read;
+    for (size_t i = 1; i < quoted.size(); ++i)
+    {
+        const char c = quoted[i];
+        if (c == '"')
+        {
+            text = quoted.substr(i + 1);
+            out = std::move(read);
+            return true;
+        }
+        if (c != '\\')
+        {
+            read.push_back(c);
+            continue;
+        }
+        if (++i == quoted.size())
+            break;
+        switch (quoted[i])
+        {
+        case '\\': read.push_back('\\'); break;
+        case '"': read.push_back('"'); break;
+        case 'n': read.push_back('\n'); break;
+        case 'r': read.push_back('\r'); break;
+        default: return Refuse(outError, "A text has an unknown escape; only \\\\ \\\" \\n \\r are read");
+        }
+    }
+    return Refuse(outError, "A text has no closing quote; write a quote inside it as \\\"");
+}
+
+bool ParseEscaped(std::string_view text, std::string& out, std::string* outError)
+{
+    std::string read;
+    if (!TakeEscaped(text, read, outError))
+        return false;
+    if (!text.empty())
+        return Refuse(outError, "A text has more after its closing quote; write a quote inside it as \\\"");
+    out = std::move(read);
     return true;
 }
 
@@ -290,6 +379,14 @@ bool ReadWorldPosition(const SceneValue& tuple, Mathematics::WorldPosition& out)
 
 bool ParseValue(std::string_view s, SceneValue& out, std::string* outError)
 {
+    return ParseNestedValue(s, out, 0, outError);
+}
+
+namespace
+{
+// Reads one value that `depth` lists and tuples are around.
+bool ParseNestedValue(std::string_view s, SceneValue& out, int depth, std::string* outError)
+{
     s = TrimSceneWhitespace(s);
     if (s.empty())
     {
@@ -309,6 +406,11 @@ bool ParseValue(std::string_view s, SceneValue& out, std::string* outError)
             return false;
         }
         return true;
+    }
+    if (s.starts_with(kEscapedTextStart))
+    {
+        out.Kind = SceneValueKind::String;
+        return ParseEscaped(s.substr(1), out.StringValue, outError);
     }
 
     // Bool
@@ -393,25 +495,7 @@ bool ParseValue(std::string_view s, SceneValue& out, std::string* outError)
     if (s.size() >= 2 && s.front() == '(' && s.back() == ')')
     {
         out.Kind = SceneValueKind::Tuple;
-        out.Items.clear();
-        ValueParts parts;
-        SplitTopLevelList(s.substr(1, s.size() - 2), parts);
-        out.Items.reserve(parts.Size());
-        for (auto part : parts)
-        {
-            if (TrimSceneWhitespace(part).empty())
-                continue;
-            SceneValue elem{};
-            std::string err;
-            if (!ParseValue(part, elem, &err))
-            {
-                if (outError)
-                    *outError = "Invalid tuple element: " + err;
-                return false;
-            }
-            out.Items.push_back(std::move(elem));
-        }
-        return true;
+        return ParseItems(s.substr(1, s.size() - 2), "tuple", out, depth, outError);
     }
 
     // Bracket form — disambiguate AssetRef from Array.
@@ -421,34 +505,8 @@ bool ParseValue(std::string_view s, SceneValue& out, std::string* outError)
     if (s.size() >= 2 && s.front() == '[' && s.back() == ']')
     {
         const std::string_view inner = TrimSceneWhitespace(s.substr(1, s.size() - 2));
-
-        bool inString = false;
-        bool sawAssign = false;
-        bool sawComma = false;
-        int depthParen = 0;
-        int depthBracket = 0;
-        for (size_t i = 0; i < inner.size(); ++i)
-        {
-            const char c = inner[i];
-            if (c == '"' && (i == 0 || inner[i - 1] != '\\'))
-            {
-                inString = !inString;
-                continue;
-            }
-            if (inString)
-                continue;
-            if (c == '(') { ++depthParen; continue; }
-            if (c == ')') { --depthParen; continue; }
-            if (c == '[') { ++depthBracket; continue; }
-            if (c == ']') { --depthBracket; continue; }
-            if (depthParen == 0 && depthBracket == 0)
-            {
-                if (c == '=') { sawAssign = true; break; }
-                if (c == ',') { sawComma = true; break; }
-            }
-        }
-
-        if (sawAssign && !sawComma)
+        const size_t separator = FindTopLevel(inner, "=,", 0);
+        if (separator != std::string_view::npos && inner[separator] == '=')
         {
             // AssetRef: parse "key=\"value\"" pairs separated by whitespace.
             // Recognized keys: "path", "guid".  Unknown keys are an error.
@@ -530,25 +588,7 @@ bool ParseValue(std::string_view s, SceneValue& out, std::string* outError)
 
         // Array: [a, b, ...]
         out.Kind = SceneValueKind::Array;
-        out.Items.clear();
-        ValueParts parts;
-        SplitTopLevelList(s.substr(1, s.size() - 2), parts);
-        out.Items.reserve(parts.Size());
-        for (auto part : parts)
-        {
-            if (TrimSceneWhitespace(part).empty())
-                continue;
-            SceneValue elem{};
-            std::string err;
-            if (!ParseValue(part, elem, &err))
-            {
-                if (outError)
-                    *outError = "Invalid array element: " + err;
-                return false;
-            }
-            out.Items.push_back(std::move(elem));
-        }
-        return true;
+        return ParseItems(inner, "array", out, depth, outError);
     }
 
     // Number (int/float)
@@ -614,6 +654,7 @@ bool ParseValue(std::string_view s, SceneValue& out, std::string* outError)
         *outError = "Unrecognized value syntax";
     return false;
 }
+} // namespace
 
 bool SplitListItems(std::string_view s, std::vector<std::string_view>& outItems)
 {
@@ -629,11 +670,32 @@ bool SplitListItems(std::string_view s, std::vector<std::string_view>& outItems)
 
 std::string FormatQuoted(std::string_view s)
 {
-    // No escaping in v1.
+    if (s.find_first_of("\r\n") != std::string_view::npos)
+        return "e" + FormatEscaped(s);
     std::string out;
     out.reserve(s.size() + 2);
     out.push_back('"');
     out.append(s);
+    out.push_back('"');
+    return out;
+}
+
+std::string FormatEscaped(std::string_view text)
+{
+    std::string out;
+    out.reserve(text.size() + 2);
+    out.push_back('"');
+    for (const char c : text)
+    {
+        switch (c)
+        {
+        case '\\': out += "\\\\"; break;
+        case '"': out += "\\\""; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        default: out.push_back(c); break;
+        }
+    }
     out.push_back('"');
     return out;
 }
@@ -789,6 +851,8 @@ Math::Curve ParseCurveKeys(std::string_view value)
 
 std::string FormatAssetRef(std::string_view path, std::string_view guid)
 {
+    if (!guid.empty() && !FitsQuotedValue(path))
+        path = {};
     // Brackets + `path=""` + ` ` + `guid=""` = 22 chars; round to 24 for slack.
     constexpr size_t kAssetRefBracketOverhead = 24;
     std::string out;

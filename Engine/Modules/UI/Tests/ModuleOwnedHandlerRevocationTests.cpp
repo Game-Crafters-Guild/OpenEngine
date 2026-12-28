@@ -46,6 +46,10 @@
 #    define WIN32_LEAN_AND_MEAN
 #  endif
 #  include <windows.h>
+#elif defined(__APPLE__)
+// The linker's names for the first byte of this image and for the end of its last data segment.
+extern "C" const char kImageBegin[] __asm("segment$start$__TEXT");
+extern "C" const char kImageEnd[] __asm("segment$end$__DATA");
 #endif
 
 using namespace GameEngine;
@@ -84,6 +88,9 @@ Range ThisBinaryRange()
 {
 #if defined(_WIN32)
     return ImageRangeOf(::GetModuleHandleW(nullptr));
+#elif defined(__APPLE__)
+    const auto base = reinterpret_cast<std::uint64_t>(kImageBegin);
+    return Range{base, reinterpret_cast<std::uint64_t>(kImageEnd) - base};
 #else
     return Range{};
 #endif
@@ -118,8 +125,6 @@ class PretendModuleImage
     PretendModuleImage(const PretendModuleImage&) = delete;
     PretendModuleImage& operator=(const PretendModuleImage&) = delete;
 
-    std::uint64_t Base() const { return m_Range.Base; }
-    std::uint64_t Size() const { return m_Range.Size; }
     std::size_t Revoke() const { return UI::RevokeHandlersOwnedByImage(m_Range.Base, m_Range.Size); }
     std::size_t Pins() const { return UI::CountHandlersOwnedByImage(m_Range.Base, m_Range.Size); }
 
@@ -156,9 +161,8 @@ class ModuleOwnedHandlers : public ::testing::Test
   protected:
     void SetUp() override
     {
-#if !defined(_WIN32)
-        GTEST_SKIP() << "module image-range stamping is the Windows hot-reload "
-                        "mechanism; ImageRangeOf reads PE headers";
+#if !defined(_WIN32) && !defined(__APPLE__)
+        GTEST_SKIP() << "ThisBinaryRange has no range of this binary on this platform";
 #endif
         ASSERT_NE(ThisBinaryRange().Base, 0u) << "cannot read this binary's image range";
         // Nothing may be indexed before a test starts, or its assertions about
@@ -176,8 +180,6 @@ class ModuleOwnedHandlers : public ::testing::Test
 TEST_F(ModuleOwnedHandlers, BuilderHandlersRetainTheirModuleOwnerAndCanBeRevoked)
 {
     PretendModuleImage image;
-    if (image.Size() == 0)
-        GTEST_SKIP() << "This test's module image range is available only on Windows";
 
     int calls = 0;
     auto button = UI::Element<Button>().On(kEventButtonClick,
@@ -707,8 +709,7 @@ TEST_F(ModuleOwnedHandlers, RegisterUnregisterRegisterChurnKeepsTheCountExact)
 
 // ---------------------------------------------------------------------------
 // Two images on one element: revoking one must not touch the other.
-// Windows-only: the second image is looked up as a loaded DLL by name, and only
-// the DLL build has an Engine.dll to name (macOS links Engine into the test).
+// Windows-only: the second image is looked up as a loaded DLL by name.
 // ---------------------------------------------------------------------------
 
 #if defined(_WIN32)

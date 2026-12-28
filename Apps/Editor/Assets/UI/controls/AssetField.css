@@ -2,6 +2,10 @@
  *
  * Inspector reference field (assets and entities): the glyph or thumbnail, the
  * name, the clear button and the picker button that opens the SearchDialog.
+ *
+ * A narrow row: a slot that draws nothing takes no room; the preview shrinks as a square from 40 px to the
+ * glyph's 13 px, in the glyph's place; the name takes the rest. The clear button and the arrow keep their
+ * size (the picker cannot clear the field). The row's height slides with the preview (no container query).
  */
 
 /* ---- Field root (clickable row) ---- */
@@ -76,7 +80,9 @@
 }
 
 /* ---- Type icon ---- */
+/* The slot shows only for a type whose glyph this sheet draws. */
 .asset-field-icon {
+	display: none;
 	width: var(--asset-field-em);
 	height: var(--asset-field-em);
 	min-width: var(--asset-field-em);
@@ -88,28 +94,27 @@
 	background-position: center;
 }
 
-.asset-field-icon.hidden {
-	display: none;
-}
-
 /* SearchDialog.css is scoped to the dialog, so the field draws the glyphs it shows. */
 .asset-field-icon.icon-prefab {
+	display: flex;
 	background-image: url("editor:Icons/PrefabAsset.svg");
 }
 
 .asset-field-icon.icon-audio {
+	display: flex;
 	background-image: url("editor:Icons/music-note-icon@32px.svg");
 	background-image-tint: var(--ui_icon_tint_standard);
 }
 
 /* ---- Model preview (inspector; same engine texture / path as asset search thumbs) ---- */
+/* The preview shrinks as a square, eight times as fast as the name, to the glyph's size. */
 .asset-field-preview {
+	flex-grow: 0;
+	flex-shrink: 8;
 	width: 40px;
-	height: 40px;
-	min-width: 40px;
-	min-height: 40px;
+	min-width: var(--asset-field-em);
+	aspect-ratio: 1;
 	border-radius: 4px;
-	flex-shrink: 0;
 	background-color: rgba(0, 0, 0, 0.16);
 	background-size: contain;
 	background-repeat: no-repeat;
@@ -121,13 +126,17 @@
 }
 
 /* ---- Asset name ---- */
+/* The name starts as wide as the whole preview (about five letters), takes all free room, and ends in
+   an ellipsis when it is longer; the name's tooltip holds the whole file name. */
 .asset-field-name {
-	flex: 1;
+	flex: 1 1 40px;
 	font-size: var(--asset-field-em);
 	color: var(--ui_color_text_bright);
 	min-width: 0;
 	overflow: hidden;
+	text-align: left;
 	white-space: nowrap;
+	text-overflow: ellipsis;
 }
 
 .asset-field.entity-field .asset-field-name {

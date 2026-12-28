@@ -130,6 +130,38 @@ TEST_F(PhysicsRayCastTests, SensorsAreSkippedOnlyWhenAsked)
     EXPECT_EQ(hits[0].body, wall);
 }
 
+// A ray that starts inside the body that asks sees what is behind it.
+TEST_F(PhysicsRayCastTests, TheIgnoredBodyIsPassedThrough)
+{
+    const auto self = Box(0, 5);
+    const auto wall = Box(3, 6);
+
+    RayCastQuery query = Forward();
+    RayCastResult hit;
+    ASSERT_TRUE(world->RayCast(query, hit));
+    EXPECT_EQ(hit.body, self);
+
+    query.filter.ignoredBody = self;
+    ASSERT_TRUE(world->RayCast(query, hit));
+    EXPECT_EQ(hit.body, wall);
+    EXPECT_NEAR(hit.distance, 2.5f, 1e-3f);
+    ASSERT_TRUE(world->RayCastAll(query, hits));
+    ASSERT_EQ(hits.size(), 1u);
+    EXPECT_EQ(hits[0].body, wall);
+
+    world->DestroyBody(self);
+    ASSERT_TRUE(world->RayCast(query, hit)) << "a handle of a destroyed body ignores nothing";
+    EXPECT_EQ(hit.body, wall);
+}
+
+TEST_F(PhysicsRayCastTests, TheBoundsOfABodyAreItsBoxInTheWorld)
+{
+    const WorldBox bounds = world->GetBodyBounds(Box(6, 11));
+    EXPECT_NEAR(bounds.Center.Z, 6.0, 1e-6);
+    EXPECT_NEAR(bounds.HalfExtents.z, 0.5f, 1e-3f);
+    EXPECT_EQ(world->GetBodyBounds({}).HalfExtents.z, 0.0f);
+}
+
 TEST_F(PhysicsRayCastTests, RayCastAllReturnsEveryBodyNearestFirst)
 {
     // Created far to near so the result order cannot come from creation order.

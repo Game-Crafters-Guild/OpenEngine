@@ -17,9 +17,10 @@
 
 #include <algorithm>
 #include <cassert>
-#include <cctype>
 #include <chrono>
 #include <cmath>
+#include <optional>
+#include <utility>
 
 #include "Logger/Logger.h"
 
@@ -62,27 +63,6 @@ void ApplyTreeFoldoutToggleLayout(Label* toggle, float iconSizePx)
         .Set(Style::MinHeight, StyleLength::Px(s));
 }
 
-/// A–Z / 0–9 only; Finder-style match on first label character (ASCII). Same rules as AssetsPanel.
-int TypeAheadKeyToMatchChar(int key)
-{
-    if (key >= Input::kKeyCode_A && key <= Input::kKeyCode_Z)
-        return std::tolower(key);
-    if (key >= Input::kKeyCode_0 && key <= Input::kKeyCode_9)
-        return key;
-    return -1;
-}
-
-bool LabelFirstCharMatches(const char* label, char matchLowerOrDigit)
-{
-    if (!label || label[0] == '\0')
-        return false;
-    const unsigned char first = static_cast<unsigned char>(label[0]);
-    if (first >= 128u)
-        return false;
-    return static_cast<char>(std::tolower(first)) == matchLowerOrDigit;
-}
-
-constexpr std::chrono::milliseconds kTreeTypeAheadRepeatWindow(750);
 // Set on an icon hit target by a click until the pointer leaves it; a style sheet rule on it holds
 // the icon's hover preview off meanwhile.
 constexpr const char* kIconHoverPreviewSuppressedClass = "tree-icon-hover-preview-suppressed";
@@ -330,6 +310,20 @@ float TreeView::MeasureNaturalRowWidth() const
     return widest;
 }
 
+bool TreeView::UpdateNaturalRowWidth()
+{
+    if (!m_HasRowsToMeasure)
+        return false;
+    const float natural = MeasureNaturalRowWidth();
+    // With no row that can be measured, as after a splitter drag, the last width stays: it is not a narrow content.
+    if (natural <= 0.0f && !m_Flat.empty())
+        return false;
+    const float widest = m_MeasureStartsAnew || m_Flat.empty() ? natural : std::max(natural, m_NaturalRowWidth);
+    m_HasRowsToMeasure = false;
+    m_MeasureStartsAnew = false;
+    return std::exchange(m_NaturalRowWidth, widest) != widest;
+}
+
 void TreeView::OnOwnerManagerChanged(UIManager* owner)
 {
     if (UIManager* registered = m_RegisteredVirtualizationManager.Get())
@@ -337,6 +331,8 @@ void TreeView::OnOwnerManagerChanged(UIManager* owner)
     m_RegisteredVirtualizationManager = UIManagerRef(owner);
     if (owner)
         owner->RegisterVirtualizedControl(this);
+    // The drop line is not in this tree's subtree, so it does not leave the window with the tree.
+    HideDropIndicator();
 }
 
 void TreeView::EnqueuePumpWork(UIManager& ui)
@@ -614,78 +610,94 @@ void TreeView::SetSubtreeExpanded(TreeId root, bool expanded)
 
 void TreeView::RebuildFlatList()
 {
+    if (m_FlatDirty)
+        MarkHeldRowsStale();
+    m_FlatDirty = false;
     m_Flat.clear();
-    m_FlatIndexById.clear();
     ++m_FlatGeneration;
     if (!m_Provider)
-    {
-        m_FlatDirty = false;
         return;
-    }
 
-    std::function<void(TreeId, int)> add = [&](TreeId id, int depth)
-    {
-        if (id == 0)
-            return;
-        if (m_VisibilityFilter && !m_VisibilityFilter(id))
-            return;
-        m_FlatIndexById[id] = (int)m_Flat.size();
-        m_Flat.push_back(FlatItem{id, depth});
-        if (!IsExpanded(id))
-            return;
-        const int cc = m_Provider->GetChildCount(id);
-        for (int i = 0; i < cc; ++i)
-        {
-            add(m_Provider->GetChildId(id, i), depth + 1);
-        }
-    };
-
+    // A hidden single root shows its children in its place. Several roots are sections of their own and all show.
     const int rootCount = m_Provider->GetRootCount();
-    if (rootCount <= 0)
+    if (!m_ShowRoot && rootCount == 1)
     {
-        m_FlatDirty = false;
+        const TreeId root = m_Provider->GetRootId(0);
+        const int childCount = m_Provider->GetChildCount(root);
+        for (int i = 0; i < childCount; ++i)
+            AppendFlatRows(m_Provider->GetChildId(root, i), 0);
         return;
     }
+    for (int i = 0; i < rootCount; ++i)
+        AppendFlatRows(m_Provider->GetRootId(i), 0);
+}
 
-    if (m_ShowRoot)
-    {
-        for (int i = 0; i < rootCount; ++i)
-        {
-            add(m_Provider->GetRootId(i), 0);
-        }
-    }
-    else
-    {
-        if (rootCount == 1)
-        {
-            // Legacy behaviour: show the first root's children.
-            TreeId rid = m_Provider->GetRootId(0);
-            const int cc = m_Provider->GetChildCount(rid);
-            for (int i = 0; i < cc; ++i)
-            {
-                add(m_Provider->GetChildId(rid, i), 0);
-            }
-        }
-        else
-        {
-            // Multi-root behaviour: show all roots at depth 0.
-            // This supports providers that expose multiple independent root sections
-            // (e.g. Smart Folders + filesystem root) without forcing callers to show
-            // a synthetic root wrapper.
-            for (int i = 0; i < rootCount; ++i)
-            {
-                add(m_Provider->GetRootId(i), 0);
-            }
-        }
-    }
-
-    m_FlatDirty = false;
+void TreeView::AppendFlatRows(TreeId id, int depth)
+{
+    if (id == 0 || (m_VisibilityFilter && !m_VisibilityFilter(id)))
+        return;
+    m_Flat.push_back(FlatItem{id, depth});
+    if (!IsExpanded(id))
+        return;
+    const int childCount = m_Provider->GetChildCount(id);
+    for (int i = 0; i < childCount; ++i)
+        AppendFlatRows(m_Provider->GetChildId(id, i), depth + 1);
 }
 
 int TreeView::FlatIndexOf(TreeId id) const
 {
-    const auto it = m_FlatIndexById.find(id);
-    return it != m_FlatIndexById.end() ? it->second : -1;
+    const auto item = std::find_if(m_Flat.begin(), m_Flat.end(), [id](const FlatItem& flat) { return flat.id == id; });
+    return item != m_Flat.end() ? static_cast<int>(item - m_Flat.begin()) : -1;
+}
+
+void TreeView::MarkHeldRowsStale()
+{
+    for (RowSlot& slot : m_RowPool)
+        slot.stale = slot.boundId != 0;
+}
+
+void TreeView::MoveHeldRowsToTheirLines(int first, int desired)
+{
+    const int lines = std::min({desired, static_cast<int>(m_RowPool.size()), static_cast<int>(m_Flat.size()) - first});
+    for (int line = 0; line < lines; ++line)
+    {
+        const TreeId id = m_Flat[static_cast<size_t>(first + line)].id;
+        const auto held = std::find_if(m_RowPool.begin(), m_RowPool.end(),
+                                       [id](const RowSlot& slot) { return slot.boundId == id; });
+        if (held != m_RowPool.end())
+            std::swap(m_RowPool[static_cast<size_t>(line)], *held);
+    }
+}
+
+int TreeView::LinesTheViewMoved(float scrollY, float viewportHeight) const
+{
+    // A view at the top stays at the top, so that a new first item shows.
+    if (scrollY <= 0.0f)
+        return 0;
+    const int firstShown = static_cast<int>(scrollY / m_RowHeight);
+    const int shownEnd = static_cast<int>(std::ceil((scrollY + viewportHeight) / m_RowHeight));
+    const int itemCount = static_cast<int>(m_Flat.size());
+    const auto isItemAt = [this, itemCount](TreeId id, int index)
+    { return index >= 0 && index < itemCount && m_Flat[static_cast<size_t>(index)].id == id; };
+
+    // An item that went to another place by itself moved farther than the rest, so the shortest move is the view's.
+    const int farthest = std::max(itemCount, m_WindowCore.LastGuard().ItemCount);
+    bool anyShown = true;
+    for (int lines = 0; anyShown && lines < farthest; ++lines)
+    {
+        anyShown = false;
+        for (const RowSlot& slot : m_RowPool)
+        {
+            if (slot.boundId == 0 || slot.boundIndex < firstShown || slot.boundIndex >= shownEnd)
+                continue;
+            anyShown = true;
+            if (isItemAt(slot.boundId, slot.boundIndex + lines))
+                return lines;
+            if (isItemAt(slot.boundId, slot.boundIndex - lines))
+                return -lines;
+        }
+    }
+    return 0;
 }
 
 void TreeView::EnsureRowPoolSize(int desired)
@@ -696,9 +708,8 @@ void TreeView::EnsureRowPoolSize(int desired)
     desired = std::max(desired, 0);
     while ((int)m_RowPool.size() < desired)
     {
-        const int slotIndex = (int)m_RowPool.size();
-
         auto row = std::make_unique<UIElement>();
+        UIElement* const rowRaw = row.get();
         row->AddClass("tree-item");
         // Virtualized pool elements must keep their geometry even when fully clipped.
         // UIManager scrolls by translating cached geometry; if offscreen items are culled during
@@ -721,16 +732,12 @@ void TreeView::EnsureRowPoolSize(int desired)
                               BackgroundSizeValue{BackgroundSizeMode::Explicit, m_IconSizePx, false, m_IconSizePx, false});
         ApplyTreeFoldoutToggleLayout(toggleRaw, m_IconSizePx);
 
-        const auto beginIconInteraction = [this, slotIndex](UIEvent& e)
+        const auto beginIconInteraction = [this, rowRaw](UIEvent& e)
         {
             if (!m_OnIconClicked || e.Button != 0)
                 return false;
-            if (slotIndex < 0 || slotIndex >= (int)m_RowPool.size())
-                return false;
-
-            RowSlot& slot = m_RowPool[slotIndex];
-            const TreeId id = slot.boundId;
-            if (id == 0 || !slot.row)
+            const TreeId id = BoundIdOf(rowRaw);
+            if (id == 0)
                 return false;
 
             // Once the click commits a new state, keep showing that committed state
@@ -743,7 +750,7 @@ void TreeView::EnsureRowPoolSize(int desired)
             m_IconAppliedInCurrentDrag.Clear();
             m_IconAppliedInCurrentDrag.Insert(id);
 
-            m_OnIconClicked(id, slot.row);
+            m_OnIconClicked(id, rowRaw);
 
             if (m_OnIconStateCheck)
                 m_IconDragTargetState = m_OnIconStateCheck(id);
@@ -754,11 +761,10 @@ void TreeView::EnsureRowPoolSize(int desired)
         };
 
         // Toggle expansion - handle MouseUp for the actual toggle
-        toggleRaw->RegisterEventHandler(kEventMouseUp, [this, slotIndex](UIEvent& e)
+        toggleRaw->RegisterEventHandler(kEventMouseUp, [this, rowRaw](UIEvent& e)
                                         {
             if (!m_Provider) return;
-            if (slotIndex < 0 || slotIndex >= (int)m_RowPool.size()) return;
-            const TreeId id = m_RowPool[slotIndex].boundId;
+            const TreeId id = BoundIdOf(rowRaw);
             if (id == 0) return;
             if (!m_Provider->IsExpandable(id)) return;
             const bool willExpand = !IsExpanded(id);
@@ -771,18 +777,25 @@ void TreeView::EnsureRowPoolSize(int desired)
             e.Stop(); });
         
         // Stop MouseDown on foldout to prevent it from bubbling to the row
-        // (which would trigger selection change and interfere with foldout-only clicks)
-        toggleRaw->RegisterEventHandler(kEventMouseDown, [this, slotIndex](UIEvent& e)
+        // (which would trigger selection change and interfere with foldout-only clicks).
+        // The press focuses the tree as a press on the row does, so the keys go on from the selection.
+        toggleRaw->RegisterEventHandler(kEventMouseDown, [this, rowRaw](UIEvent& e)
                                         {
             if (!m_Provider) return;
-            if (slotIndex < 0 || slotIndex >= (int)m_RowPool.size()) return;
-            const TreeId id = m_RowPool[slotIndex].boundId;
+            const TreeId id = BoundIdOf(rowRaw);
             if (id == 0) return;
             if (!m_Provider->IsExpandable(id)) return;
+            if (e.Button == 0)
+            {
+                PostSafeAction([this]() {
+                    if (UIManager* ui = GetOwnerManager())
+                        ui->FocusElement(this);
+                });
+            }
             e.Stop(); });
 
         // Selection + activation
-        row->RegisterEventHandler(kEventMouseDown, [this, slotIndex, beginIconInteraction](UIEvent& e)
+        row->RegisterEventHandler(kEventMouseDown, [this, rowRaw, toggleRaw, beginIconInteraction](UIEvent& e)
                                   {
 	        m_PendingRenameRequest = false;
 	        // Callers that render an icon as a separate element mark that element as
@@ -794,9 +807,7 @@ void TreeView::EnsureRowPoolSize(int desired)
 	                return;
 	        }
 
-	        if (slotIndex < 0 || slotIndex >= (int)m_RowPool.size()) return;
-            RowSlot& slot = m_RowPool[slotIndex];
-	        const TreeId id = slot.boundId;
+	        const TreeId id = BoundIdOf(rowRaw);
 	        if (id == 0) return;
             const bool isLmb = (e.Button == 0);
             const bool isRmb = (e.Button == 1);
@@ -819,8 +830,10 @@ void TreeView::EnsureRowPoolSize(int desired)
                 else if (isLmb)
                 {
                     const bool shift = (e.Mods & Input::kModShift) != 0;
-                    const bool primaryMod = Input::IsPrimaryShortcutModifier(e.Mods);
+                    const bool primaryMod = Input::IsPrimaryModifierHeld(e.Mods);
 
+                    // Where a range starts when no row is the anchor.
+                    const TreeId cursorBefore = m_KeyboardCursorId;
                     // A mouse click reseats the keyboard cursor on the clicked
                     // row so subsequent Shift+Arrow extensions start from here.
                     m_KeyboardCursorId = id;
@@ -832,13 +845,13 @@ void TreeView::EnsureRowPoolSize(int desired)
                     }
                     else if (shift)
                     {
-                        TreeId anchor = static_cast<TreeId>(m_Selection->GetAnchor());
-                        if (anchor == 0)
-                            anchor = id;
-
-                        const int a = FlatIndexOf(anchor);
                         const int b = FlatIndexOf(id);
-                        if (a >= 0 && b >= 0)
+                        int a = FlatIndexOf(static_cast<TreeId>(m_Selection->GetAnchor()));
+                        if (a < 0)
+                            a = FlatIndexOf(cursorBefore);
+                        if (a < 0)
+                            a = b;
+                        if (b >= 0)
                         {
                             const int lo = std::min(a, b);
                             const int hi = std::max(a, b);
@@ -857,12 +870,12 @@ void TreeView::EnsureRowPoolSize(int desired)
                                 ids.insert(ids.end(), cur.begin(), cur.end());
                             }
 
-                            // Anchor remains the original anchor for continued shift gestures.
-                            m_Selection->SetSelection(ids, anchor);
+                            // The start stays the anchor for more clicks with Shift.
+                            m_Selection->SetSelection(ids, m_Flat[(size_t)a].id);
                         }
                         else
                         {
-                            // Fallback if we can't find indices (stale anchor): behave like single select.
+                            // The pressed row is not in the list any more.
                             m_Selection->SetSingle(id);
                         }
                     }
@@ -936,7 +949,7 @@ void TreeView::EnsureRowPoolSize(int desired)
             // Arm drag gesture for row drags (if enabled).
             // IMPORTANT: don't capture when clicking the expander toggle; capturing steals the mouse-up
             // and prevents the toggle's own handler from running (can't expand).
-            const bool clickedToggle = (e.Target == slot.toggle);
+            const bool clickedToggle = (e.Target == toggleRaw);
             // Capture the mouse on press when a drag may follow OR when selection is deferred to
             // mouse-up (we need the captured mouse-up to commit the deferred selection).
             if (isLmb && (m_DragPayloadBuilder || m_SelectOnMouseUp) && !clickedToggle)
@@ -977,10 +990,9 @@ void TreeView::EnsureRowPoolSize(int desired)
 
 	        beginIconInteraction(e); });
 
-        row->RegisterEventHandler(kEventMouseUp, [this, slotIndex](UIEvent& e)
+        row->RegisterEventHandler(kEventMouseUp, [this, rowRaw](UIEvent& e)
                                   {
-            if (slotIndex < 0 || slotIndex >= (int)m_RowPool.size()) return;
-            const TreeId id = m_RowPool[slotIndex].boundId;
+            const TreeId id = BoundIdOf(rowRaw);
             if (id == 0) return;
 
             // RMB context menu
@@ -1028,38 +1040,32 @@ void TreeView::EnsureRowPoolSize(int desired)
         lock->SetDisableClipCulling(true);
         lockRaw = lock.get();
 
-        lock->RegisterEventHandler(kEventMouseDown, [this, slotIndex](UIEvent& e)
+        lock->RegisterEventHandler(kEventMouseDown, [this, rowRaw, lockRaw](UIEvent& e)
         {
             if (e.Button != 0) return;
             if (!m_OnLockClicked) return;
-            if (slotIndex < 0 || slotIndex >= (int)m_RowPool.size()) return;
-            RowSlot& slot = m_RowPool[slotIndex];
-            const TreeId id = slot.boundId;
+            const TreeId id = BoundIdOf(rowRaw);
             if (id == 0) return;
 
             m_LockDragging = true;
             m_LockAppliedInCurrentDrag.Clear();
             m_LockAppliedInCurrentDrag.Insert(id);
 
-            m_OnLockClicked(id, slot.row);
+            m_OnLockClicked(id, rowRaw);
 
             if (m_OnLockStateCheck)
                 m_LockDragTargetState = m_OnLockStateCheck(id);
 
-            if (slot.lock)
-            {
-                if (m_LockDragTargetState)
-                    slot.lock->AddClass("active");
-                else
-                    slot.lock->RemoveClass("active");
-            }
+            if (m_LockDragTargetState)
+                lockRaw->AddClass("active");
+            else
+                lockRaw->RemoveClass("active");
 
             e.Capture(this);
             e.Stop();
         });
         } // end if (m_LockEnabled)
 
-        UIElement* rowRaw = row.get();
         rowRaw->AddChild(std::move(toggle));
         rowRaw->AddChild(std::move(title));
         if (lock)
@@ -1123,8 +1129,6 @@ bool TreeView::BindRow(int slotIndex, int itemIndex)
     RowSlot& slot = m_RowPool[slotIndex];
     if (!slot.row || !slot.toggle || !slot.title)
         return false;
-    const TreeId prevId = slot.boundId;
-    const int prevIndex = slot.boundIndex;
 
     if (!m_Provider || itemIndex < 0 || itemIndex >= (int)m_Flat.size())
     {
@@ -1132,17 +1136,16 @@ bool TreeView::BindRow(int slotIndex, int itemIndex)
         return false;
     }
 
-    const FlatItem& fi = m_Flat[(size_t)itemIndex];
-    const bool bindingChanged = (prevId != fi.id) || (prevIndex != itemIndex);
-    if (bindingChanged && prevId != 0)
+    const FlatItem& item = m_Flat[(size_t)itemIndex];
+    const bool takesItem = slot.boundId != item.id;
+    const bool moves = takesItem || slot.boundIndex != itemIndex;
+    const bool bindsContent = takesItem || slot.stale;
+    if (takesItem)
     {
-        if (UIManager* ui = GetOwnerManager())
+        if (UIManager* ui = slot.boundId != 0 ? GetOwnerManager() : nullptr)
             ui->ClearHoverForSubtree(slot.row);
-    }
-    // An icon click latches its hover preview off until the pointer leaves the icon. The latch
-    // belongs to the item it was clicked for, so a pooled row taking another item drops it.
-    if (prevId != fi.id)
-    {
+        // An icon click latches its hover preview off until the pointer leaves the icon. The latch
+        // belongs to the item it was clicked for, so a pooled row taking another item drops it.
         for (const auto& child : slot.row->GetChildren())
         {
             if (child && child->HasClass("tree-icon-hit-target"))
@@ -1150,9 +1153,10 @@ bool TreeView::BindRow(int slotIndex, int itemIndex)
         }
     }
 
-    slot.boundId = fi.id;
+    slot.boundId = item.id;
     slot.boundIndex = itemIndex;
-    slot.boundDepth = fi.depth;
+    slot.boundDepth = item.depth;
+    slot.stale = false;
 
     UI::Layout::SetElementInvisible(*slot.row, false);
 
@@ -1171,76 +1175,53 @@ bool TreeView::BindRow(int slotIndex, int itemIndex)
                                         static_cast<float>(std::max(0, heightPx)),
                                     },
                                     /*positionOnlyFastPath=*/true);
-    slot.row->Style().Set(Style::PaddingLeft, StyleLength::Px(RowLeadingPx(fi.depth)));
+    slot.row->Style().Set(Style::PaddingLeft, StyleLength::Px(RowLeadingPx(item.depth)));
 
+    if (bindsContent)
+        BindRowContent(slot);
+    UpdateRowFoldout(slot);
+    UpdateRowState(slot);
+
+    // The labels and icons of the row can take their style from the row's classes, so new content restyles
+    // the subtree. No blanket LayoutDirty: the writes above mark what they change.
+    const bool restyles = takesItem || (bindsContent && m_BindingFromDataRefresh);
+    if (restyles)
+        slot.row->MarkDirtySubtree(StyleDirty | VisualDirty);
+    return moves || restyles;
+}
+
+void TreeView::BindRowContent(RowSlot& slot)
+{
     // Per-row customization hook for callers (e.g., to add state classes and/or
     // inject icon/dot elements into the row). Rows are virtualized and reused.
-    if (m_OnRowBound && slot.row)
-    {
-        m_OnRowBound(fi.id, slot.row);
-    }
+    if (m_OnRowBound)
+        m_OnRowBound(slot.boundId, slot.row);
 
-    if (slot.title)
-    {
-        if (slot.title->HasClass("tree-title-no-icon"))
-            slot.title->Style().Reset(Style::PaddingLeft);
-        else
-            slot.title->Style().Set(Style::PaddingLeft, StyleLength::Px(m_IconSizePx + 8.0f));
-    }
-    if (slot.toggle)
-        ApplyTreeFoldoutToggleLayout(slot.toggle, m_IconSizePx);
+    if (slot.title->HasClass("tree-title-no-icon"))
+        slot.title->Style().Reset(Style::PaddingLeft);
+    else
+        slot.title->Style().Set(Style::PaddingLeft, StyleLength::Px(m_IconSizePx + 8.0f));
+    ApplyTreeFoldoutToggleLayout(slot.toggle, m_IconSizePx);
 
-    const char* text = m_Provider->GetLabel(fi.id);
+    const char* text = m_Provider->GetLabel(slot.boundId);
     slot.title->SetText(text ? std::string(text) : std::string(""));
+}
 
-    const bool expandable = m_Provider->IsExpandable(fi.id);
-    const bool expanded = expandable && IsExpanded(fi.id);
-    if (expanded)
-        slot.toggle->AddClass("expanded");
-    else
-        slot.toggle->RemoveClass("expanded");
+void TreeView::UpdateRowFoldout(const RowSlot& slot)
+{
+    const bool expandable = m_Provider->IsExpandable(slot.boundId);
+    UIUtil::SetClassPresent(*slot.toggle, "expanded", expandable && IsExpanded(slot.boundId));
+    UIUtil::SetClassPresent(*slot.toggle, "no-children", !expandable);
+    // The foldout is a background image of the theme, so its label stays empty.
+    slot.toggle->SetText(std::string(""));
+}
 
-    if (!expandable)
-    {
-        slot.toggle->AddClass("no-children");
-        slot.toggle->SetText(std::string(""));
-    }
-    else
-    {
-        slot.toggle->RemoveClass("no-children");
-        // Foldout uses background-image icons (see editor theme CSS).
-        // Keep label text empty so it doesn't fight icon layout.
-        slot.toggle->SetText(std::string(""));
-    }
-
-    // Selection class
-    if (IsRowVisuallySelected(fi.id))
-        slot.row->AddClass("selected");
-    else
-        slot.row->RemoveClass("selected");
-    UpdateRowDragClasses(*slot.row, fi.id);
-
-    // Update lock icon active state
+void TreeView::UpdateRowState(const RowSlot& slot)
+{
+    UIUtil::SetClassPresent(*slot.row, "selected", IsRowVisuallySelected(slot.boundId));
+    UpdateRowDragClasses(*slot.row, slot.boundId);
     if (slot.lock && m_OnLockStateCheck)
-    {
-        if (m_OnLockStateCheck(fi.id))
-            slot.lock->AddClass("active");
-        else
-            slot.lock->RemoveClass("active");
-    }
-
-    // Re-evaluate the subtree's CSS when the binding changed OR when this
-    // bind is part of a data refresh (same id/index can carry changed
-    // content) — descendant labels/icons may depend on the row's classes via
-    // CSS selectors. No blanket LayoutDirty: the mutations above (SetText,
-    // class flips, override writes) mark their own precise dirt including
-    // LayoutDirty where measurement or position changed, keeping pure
-    // recycling out of the whole-subtree Yoga path. The returned flag lets the
-    // Host report a Rebind impact for exactly the runs that touched the tree.
-    const bool markDirty = (bindingChanged || m_BindingFromDataRefresh);
-    if (markDirty)
-        slot.row->MarkDirtySubtree(StyleDirty | VisualDirty);
-    return markDirty;
+        UIUtil::SetClassPresent(*slot.lock, "active", m_OnLockStateCheck(slot.boundId));
 }
 
 bool TreeView::IsRowVisuallySelected(TreeId id) const
@@ -1249,7 +1230,7 @@ bool TreeView::IsRowVisuallySelected(TreeId id) const
         return false;
     if (m_DragHighlightActive)
         return id == m_DragHighlightId;
-    return m_Selection && m_Selection->IsSelected(id);
+    return m_Selection && m_Selection->IsHighlighted(id);
 }
 
 void TreeView::ClearDragHighlight()
@@ -1514,9 +1495,10 @@ void TreeView::UpdateVirtualization(VirtualizationCoordinator::Reason reason)
 
     // Flat-list rebuild is view policy; RebuildFlatList bumps m_FlatGeneration,
     // which the guard carries as StructureGeneration, so the core breaks its ring
-    // shortcut and fully rebinds against the new mapping — no manual reset needed.
+    // shortcut and visits every line of the new mapping — no manual reset needed.
+    // It runs before the viewport check, so that OnPostLayout of a hidden tree stops asking.
     const bool flatDirtyBefore = m_FlatDirty;
-    m_BindingFromDataRefresh = flatDirtyBefore;
+    const bool rowsMatchTheList = m_FlatGeneration == m_WindowCore.LastGuard().StructureGeneration;
     if (m_FlatDirty)
         RebuildFlatList();
 
@@ -1527,15 +1509,50 @@ void TreeView::UpdateVirtualization(VirtualizationCoordinator::Reason reason)
     if (viewportH <= 0.0f || m_RowHeight <= 0.0f)
         return;
 
+    const float viewportW = m_Scroll->GetViewportWidth();
+    const int viewportWPx = (int)std::lround(viewportW);
+
+    // The changes are read before the window is computed, so one pass serves a structure change whole.
+    TreeChangeSet changes{};
+    if (m_PendingChangeSetValid)
+    {
+        changes = std::move(m_PendingChangeSet);
+        m_PendingChangeSetValid = false;
+    }
+    else if (m_Provider)
+    {
+        m_Provider->ConsumeChanges(m_LastProviderChangeVersion, changes);
+    }
+    m_LastProviderChangeVersion = changes.Version;
+    const bool hasChanges = (changes.Kind != ChangeSetKind::None);
+    const bool everyItemChanged = (changes.Kind == ChangeSetKind::All);
+    // Items were added, removed or reordered, or the expandability of an open item changed.
+    const bool structureChanged = changes.StructureVersion != m_LastProviderStructureVersion;
+    m_LastProviderStructureVersion = changes.StructureVersion;
+
+    m_BindingFromDataRefresh = flatDirtyBefore || everyItemChanged;
+    // A row's content can depend on the width of the view, and a reset window (a new row height or indent) has none.
+    if (everyItemChanged || viewportWPx != m_WindowCore.LastGuard().ViewportWPx)
+        MarkHeldRowsStale();
+    for (const TreeId id : changes.Ids)
+    {
+        for (RowSlot& slot : m_RowPool)
+            slot.stale = slot.stale || (slot.boundId == id && id != 0);
+    }
+
+    if (structureChanged && !flatDirtyBefore)
+        RebuildFlatList();
+    // The rows of the last pass stand at the lines of the list before this change.
+    float scrollY = m_Scroll->GetScrollY();
+    const bool holdsRows = m_HoldsRowsInView && rowsMatchTheList && (flatDirtyBefore || structureChanged);
+    const int linesMoved = holdsRows ? LinesTheViewMoved(scrollY, viewportH) : 0;
+
     // Update content height so ScrollView knows the scroll range.
     // Also ensure the content element covers the viewport so RMB on "empty space" works
     // even when there are few/no rows (without forcing scrollbars).
     const float totalH = std::max(0.0f, (float)m_Flat.size() * m_RowHeight);
     const int forcedHPx = (int)std::lround(std::max(totalH, (float)(int)viewportH));
     UI::Layout::SetForcedHeight(*m_Content, std::max(0, forcedHPx));
-
-    const float viewportW = m_Scroll->GetViewportWidth();
-    const int viewportWPx = (int)std::lround(viewportW);
 
     // Explicitly tell the ScrollView the content size so it can calculate correct scroll range.
     //
@@ -1547,26 +1564,23 @@ void TreeView::UpdateVirtualization(VirtualizationCoordinator::Reason reason)
     float contentW = (viewportW > 0.0f) ? viewportW : 0.0f;
     if (m_HorizontalScrollEnabled)
     {
-        // A pass can land with no row bound and measurable - the settle after a
-        // splitter drag re-binds the pool - and measuring nothing there is not
-        // the same as the content being narrow. Reading it that way collapses the
-        // extent and the bar vanishes on mouse-up with nothing to bring it back.
-        // Keep the last real measurement for those passes; any pass that can see
-        // rows replaces it, so a genuine shrink still shrinks.
-        const float natural = MeasureNaturalRowWidth();
-        if (natural > 0.0f)
-            m_LastNaturalWidth = natural;
-        contentW = std::max(contentW, m_LastNaturalWidth);
+        contentW = std::max(contentW, m_NaturalRowWidth);
+        // The rows of this pass have no layout yet, so OnPostLayout measures them.
+        m_HasRowsToMeasure = true;
+        m_MeasureStartsAnew = m_MeasureStartsAnew || m_BindingFromDataRefresh;
     }
     else
     {
-        m_LastNaturalWidth = 0.0f;
+        m_NaturalRowWidth = 0.0f;
     }
     m_Scroll->SetContentSize(contentW, totalH);
+    if (linesMoved != 0)
+        m_Scroll->SetScrollY(scrollY + static_cast<float>(linesMoved) * m_RowHeight);
+    scrollY = m_Scroll->GetScrollY();
 
     const int contentWPx = (int)std::lround(std::max(0.0f, m_Scroll->GetContentWidth()));
     // A row is as wide as the content, which is never narrower than the viewport. The guard holds
-    // whole pixels, so a change of the exact row width rebinds every row below.
+    // whole pixels, so a change of the exact row width visits every row below.
     const bool rowWidthChanged = contentW != m_RowWidth;
     m_RowWidth = contentW;
 
@@ -1574,68 +1588,31 @@ void TreeView::UpdateVirtualization(VirtualizationCoordinator::Reason reason)
     // uniform helper. Note (preserved): unlike GridView there is NO first-row
     // clamp to totalRows - desired here — near the tail the core simply unbinds
     // the rows whose item index exceeds the flat size.
-    const float scrollY = m_Scroll->GetScrollY();
     const int first = UI::VirtualWindowCore::FirstFromUniform(scrollY, m_RowHeight, (int)m_Flat.size());
 
     const int visible = (int)std::ceil(viewportH / m_RowHeight);
     const int desired = std::max(0, visible + m_Overscan);
 
-    TreeChangeSet changes{};
-    if (m_PendingChangeSetValid)
-    {
-        changes = std::move(m_PendingChangeSet);
-        m_PendingChangeSetValid = false;
-    }
-    else if (m_Provider)
-    {
-        m_Provider->ConsumeChanges(m_LastProviderChangeVersion, changes);
-    }
-    if (changes.Version != m_LastProviderChangeVersion)
-        m_LastProviderChangeVersion = changes.Version;
-    // C-7: a structural provider mutation (MarkStructureChanged) means the flat
-    // row set is stale (items added/removed/reordered, expandability changed).
-    // Setting m_FlatDirty rebuilds it on the next pass; the generation bump below
-    // (gated on m_FlatDirty) breaks the guard so this pass can't ring-scroll a
-    // window whose flat set is about to change.
-    if (changes.StructureVersion != m_LastProviderStructureVersion)
-    {
-        m_LastProviderStructureVersion = changes.StructureVersion;
-        m_FlatDirty = true;
-    }
-    const bool hasChanges = (changes.Kind != ChangeSetKind::None);
+    if (m_FlatGeneration != m_WindowCore.LastGuard().StructureGeneration)
+        MoveHeldRowsToTheirLines(first, desired);
 
-    // Normalize the typed changeset for the core, which never sees id types:
-    // All -> full rebind; Subset -> the flat pool slots currently bound to a
-    // changed id (the old Subset fast-path scan, reused).
+    // The core never sees id types: All visits every line, Subset the slots of the stale rows.
     m_ChangedSlotScratch.clear();
     UI::VirtualWindowCore::ChangeSetView changesView{};
-    if (changes.Kind == ChangeSetKind::All)
+    if (everyItemChanged || rowWidthChanged)
     {
         changesView.ChangeKind = UI::VirtualWindowCore::ChangeSetView::Kind::All;
     }
-    else if (changes.Kind == ChangeSetKind::Subset && !changes.Ids.empty())
+    else if (hasChanges)
     {
         for (int slot = 0; slot < (int)m_RowPool.size(); ++slot)
         {
-            const TreeId bound = m_RowPool[(size_t)slot].boundId;
-            if (bound == 0)
-                continue;
-            if (std::find(changes.Ids.begin(), changes.Ids.end(), bound) != changes.Ids.end())
+            if (m_RowPool[(size_t)slot].stale)
                 m_ChangedSlotScratch.push_back(slot);
         }
         changesView.ChangeKind = UI::VirtualWindowCore::ChangeSetView::Kind::Subset;
         changesView.AffectedSlots = m_ChangedSlotScratch;
     }
-    if (rowWidthChanged)
-        changesView.ChangeKind = UI::VirtualWindowCore::ChangeSetView::Kind::All;
-
-    // A pending m_FlatDirty that was set WITHOUT a rebuild this pass (the C-7 hook
-    // above) must still break the guard so the core doesn't ring-scroll a window
-    // whose flat set is about to change — RebuildFlatList already moved the
-    // generation in the rebuilt case, this covers the "set but not yet rebuilt"
-    // one. Mirrors the old `!m_FlatDirty` guard on the early-out and ring paths.
-    if (m_FlatDirty)
-        ++m_FlatGeneration;
 
     UI::VirtualWindowCore::Guard guard{};
     guard.First = first;
@@ -1651,15 +1628,12 @@ void TreeView::UpdateVirtualization(VirtualizationCoordinator::Reason reason)
         m_WindowCore.Update(guard, reason, /*lanes=*/1, changesView, host,
                             /*allowShrink=*/!UIElement::IsInEventDispatch());
 
-    // Aggregate the impact once (TreeView's per-run model). The core reports
-    // Rebind for any run that rebound rows and Topology on pool grow/shrink; the
-    // view ADDS LayoutRects for data-affecting runs and Topology+LayoutRects for a
-    // flat rebuild. A pure ring-scroll stays Rebind-only — it is a position-only
-    // move serviced by the override-rect patch and must NOT arm the late
-    // whole-tree relayout (whose gate keys on Topology|LayoutRects).
+    // A refresh of every row also reports Topology and LayoutRects, which ask for a late layout of the whole tree. A
+    // ring scroll and a structure change alone stay Rebind-only: the patch of the override rects serves a moved row.
     uint32_t impact = static_cast<uint32_t>(coreImpact);
     const bool dataAffectingThisRun =
-        (reason == VirtualizationCoordinator::Reason::DataChanged) || flatDirtyBefore || hasChanges;
+        flatDirtyBefore || hasChanges ||
+        (reason == VirtualizationCoordinator::Reason::DataChanged && !structureChanged);
     if (dataAffectingThisRun)
         impact |= UIManager::VirtualizationRebindChanged | UIManager::VirtualizationLayoutRectsChanged;
     if (flatDirtyBefore)
@@ -1686,10 +1660,12 @@ void TreeView::OnPostLayout()
         m_LastViewportHPx = viewportHPx;
     }
 
+    const bool rowWidthChanged = UpdateNaturalRowWidth() && std::max(viewportW, m_NaturalRowWidth) != m_RowWidth;
+
     // A pending Subset changeset can be stranded when the enqueued work
     // early-outs on a zero-height viewport (hidden tab); re-enqueue on the
     // next post-layout so it is consumed once the viewport is real again.
-    if (!viewportChanged && !m_FlatDirty && !m_PendingChangeSetValid)
+    if (!viewportChanged && !rowWidthChanged && !m_FlatDirty && !m_PendingChangeSetValid)
         return;
 
     if (UIManager* ui = GetOwnerManager())
@@ -1881,101 +1857,42 @@ void TreeView::OnEvent(UIEvent& e)
         }
 
         // Finder-style type-ahead (A–Z / 0–9): jump to the next visible row whose label starts with that character.
-        if (!primaryMod && e.Mods == 0)
+        if (e.Mods == 0)
         {
-            const int matchCh = TypeAheadKeyToMatchChar(e.Key);
-            if (matchCh >= 0 && !m_Flat.empty())
+            const int selected = FlatIndexOf(static_cast<TreeId>(m_Selection->GetAnchor()));
+            const auto labelAt = [this](int index) { return m_Provider->GetLabel(m_Flat[static_cast<size_t>(index)].id); };
+            if (const std::optional<int> match = m_TypeAhead.Find(e.PrintedKey, static_cast<int>(m_Flat.size()), selected, labelAt,
+                                                                  std::chrono::steady_clock::now()))
             {
-                const auto now = std::chrono::steady_clock::now();
-                const bool keyChanged = (e.Key != m_TypeAheadRepeatKey);
-                const bool timedOut =
-                    (m_TypeAheadRepeatKey < 0) || (now - m_TypeAheadLastKeyTime > kTreeTypeAheadRepeatWindow);
-                const bool sameKeyRepeat = !keyChanged && !timedOut;
-
-                m_TypeAheadLastKeyTime = now;
-                m_TypeAheadRepeatKey = e.Key;
-
-                const char matchChar = static_cast<char>(matchCh);
-
-                UI::Interaction::ItemId anchorId = m_Selection->GetAnchor();
-                const int selectedIndex = FlatIndexOf(static_cast<TreeId>(anchorId));
-
-                const int count = (int)m_Flat.size();
-                int found = -1;
-                if (!sameKeyRepeat)
+                const int found = *match;
+                const TreeId targetId = m_Flat[(size_t)found].id;
+                if (targetId != 0)
                 {
-                    for (int i = 0; i < count; ++i)
+                    m_Selection->SetSingle(targetId);
+                    UpdateSelectionClasses();
+                    if (m_OnSelectionChanged)
+                        m_OnSelectionChanged(targetId);
+
+                    if (m_Scroll)
                     {
-                        const TreeId tid = m_Flat[(size_t)i].id;
-                        const char* lab = m_Provider->GetLabel(tid);
-                        if (LabelFirstCharMatches(lab, matchChar))
-                        {
-                            found = i;
-                            break;
-                        }
+                        const float rowH = m_RowHeight;
+                        const float rowTop = (float)found * rowH;
+                        const float rowBottom = rowTop + rowH;
+                        const float viewportH = m_Scroll->GetViewportHeight();
+                        const float scrollY = m_Scroll->GetScrollY();
+
+                        float newScrollY = scrollY;
+                        if (rowTop < scrollY)
+                            newScrollY = rowTop;
+                        else if (rowBottom > scrollY + viewportH)
+                            newScrollY = std::max(0.0f, rowBottom - viewportH);
+
+                        if (std::fabs(newScrollY - scrollY) > 0.5f)
+                            m_Scroll->SetScrollY(newScrollY);
                     }
-                }
-                else
-                {
-                    int start = selectedIndex + 1;
-                    if (start < 0)
-                        start = 0;
-                    for (int i = start; i < count; ++i)
-                    {
-                        const TreeId tid = m_Flat[(size_t)i].id;
-                        const char* lab = m_Provider->GetLabel(tid);
-                        if (LabelFirstCharMatches(lab, matchChar))
-                        {
-                            found = i;
-                            break;
-                        }
-                    }
-                    if (found < 0)
-                    {
-                        for (int i = 0; i < start && i < count; ++i)
-                        {
-                            const TreeId tid = m_Flat[(size_t)i].id;
-                            const char* lab = m_Provider->GetLabel(tid);
-                            if (LabelFirstCharMatches(lab, matchChar))
-                            {
-                                found = i;
-                                break;
-                            }
-                        }
-                    }
-                }
 
-                if (found >= 0)
-                {
-                    const TreeId targetId = m_Flat[(size_t)found].id;
-                    if (targetId != 0)
-                    {
-                        m_Selection->SetSingle(targetId);
-                        UpdateSelectionClasses();
-                        if (m_OnSelectionChanged)
-                            m_OnSelectionChanged(targetId);
-
-                        if (m_Scroll)
-                        {
-                            const float rowH = m_RowHeight;
-                            const float rowTop = (float)found * rowH;
-                            const float rowBottom = rowTop + rowH;
-                            const float viewportH = m_Scroll->GetViewportHeight();
-                            const float scrollY = m_Scroll->GetScrollY();
-
-                            float newScrollY = scrollY;
-                            if (rowTop < scrollY)
-                                newScrollY = rowTop;
-                            else if (rowBottom > scrollY + viewportH)
-                                newScrollY = std::max(0.0f, rowBottom - viewportH);
-
-                            if (std::fabs(newScrollY - scrollY) > 0.5f)
-                                m_Scroll->SetScrollY(newScrollY);
-                        }
-
-                        e.Stop();
-                        return;
-                    }
+                    e.Stop();
+                    return;
                 }
             }
         }
@@ -2091,15 +2008,14 @@ void TreeView::OnEvent(UIEvent& e)
                 return;
             }
 
-            // Anchor index: fixed starting row for Shift-range extension.
+            // Anchor index: fixed starting row for Shift-range extension. The cursor's row when no row is the anchor.
             // Cursor index: moves with Up/Down. With Shift the range is
             // [anchor, cursor]; without Shift both collapse to the target.
             UI::Interaction::ItemId anchorId = m_Selection->GetAnchor();
             int anchorIndex = FlatIndexOf(static_cast<TreeId>(anchorId));
-            if (anchorIndex < 0)
-                anchorIndex = 0;
-
             int cursorIndex = FlatIndexOf(m_KeyboardCursorId);
+            if (anchorIndex < 0)
+                anchorIndex = std::max(0, cursorIndex);
             if (cursorIndex < 0)
                 cursorIndex = anchorIndex;
 
@@ -2279,7 +2195,7 @@ void TreeView::OnEvent(UIEvent& e)
             if (m_Selection && m_PendingCollapseToSingleId != 0 && e.Button == 0)
             {
                 const bool shift = (e.Mods & Input::kModShift) != 0;
-                const bool primaryMod = Input::IsPrimaryShortcutModifier(e.Mods);
+                const bool primaryMod = Input::IsPrimaryModifierHeld(e.Mods);
                 if (!shift && !primaryMod)
                 {
                     m_Selection->SetSingle(m_PendingCollapseToSingleId);
@@ -2690,19 +2606,6 @@ void TreeView::SetDropPreview(const UI::Interaction::DropPreviewState& state)
     UIElement* root = ui ? ui->GetRootElement() : nullptr;
     if (wantsLine && root)
     {
-        if (!m_DropIndicator)
-        {
-            auto ind = std::make_unique<UIElement>();
-            ind->SetId("tree-drop-indicator");
-            ind->AddClass(kDropIndicatorClass);
-            ind->Style()
-                .Set(Style::Position, PositionType::Absolute)
-                .Set(Style::PointerEvents, false)
-                .Set(Style::Display, DisplayMode::None);
-            m_DropIndicator = ind.get();
-            root->AddChild(std::move(ind));
-        }
-
         DropLine line{GetLayoutX(), 0.0f, GetLayoutX() + GetLayoutWidth()};
         for (const auto& slot : m_RowPool)
         {
@@ -2712,15 +2615,16 @@ void TreeView::SetDropPreview(const UI::Interaction::DropPreviewState& state)
             break;
         }
 
+        UIElement& indicator = DropIndicatorIn(*root);
         if (state.Allowed)
-            m_DropIndicator->RemoveClass(kDropIndicatorRefusedClass);
+            indicator.RemoveClass(kDropIndicatorRefusedClass);
         else
-            m_DropIndicator->AddClass(kDropIndicatorRefusedClass);
+            indicator.AddClass(kDropIndicatorRefusedClass);
         // The line is drawn over the root, so a gap outside the rows in view draws none.
         const UIElement* clip = m_Scroll ? m_Scroll->GetClipViewport() : nullptr;
         const bool inView =
             !clip || (line.Top >= clip->GetLayoutY() && line.Top <= clip->GetLayoutY() + clip->GetLayoutHeight());
-        m_DropIndicator->Style()
+        indicator.Style()
             .Set(Style::Position, PositionType::Absolute)
             .Set(Style::PointerEvents, false)
             .Set(Style::ZIndex, 9000)
@@ -2731,11 +2635,36 @@ void TreeView::SetDropPreview(const UI::Interaction::DropPreviewState& state)
     }
     else
     {
-        if (m_DropIndicator)
-        {
-            m_DropIndicator->Style().Set(Style::Display, DisplayMode::None);
-        }
+        HideDropIndicator();
     }
+}
+
+void TreeView::HideDropIndicator()
+{
+    if (UIElement* indicator = m_DropIndicator.Get())
+        indicator->Style().Set(Style::Display, DisplayMode::None);
+}
+
+UIElement& TreeView::DropIndicatorIn(UIElement& root)
+{
+    UIElement* existing = m_DropIndicator.Get();
+    if (existing && existing->GetParent() == &root)
+        return *existing;
+    // The tree moved to another window since its last drag, so its line there goes.
+    if (existing && existing->GetParent())
+        existing->GetParent()->RemoveChild(existing);
+
+    auto made = std::make_unique<UIElement>();
+    UIElement& indicator = *made;
+    indicator.SetId("tree-drop-indicator");
+    indicator.AddClass(kDropIndicatorClass);
+    indicator.Style()
+        .Set(Style::Position, PositionType::Absolute)
+        .Set(Style::PointerEvents, false)
+        .Set(Style::Display, DisplayMode::None);
+    m_DropIndicator = MakeWeakRef(&indicator);
+    root.AddChild(std::move(made));
+    return indicator;
 }
 
 void TreeView::UpdateDropPreviewClasses()

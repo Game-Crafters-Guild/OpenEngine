@@ -1,22 +1,42 @@
 // Tests for PrimitiveGenerator: mesh generation correctness, well-known GUID
 // stability, and MeshGPURegistry registration.
 
+#include "Components/Name.h"
 #include "Components/Rendering/LocalBounds.h"
+#include "Components/Rendering/MeshRenderer.h"
+#include "Components/Transform.h"
+#include "ECS/ECSTemplates.h"
+#include "ECS/World.h"
+#include "ECSModules/Rendering/RenderingLoop.h"
 #include "Engine/Rendering/MeshReprovisionSource.h"
 #include "Engine/Rendering/PrimitiveGenerator.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "Engine/Rendering/SceneResolveService.h"
+#include "EngineLogCapture.h"
+#include "HeldAssetImportFixture.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/WorldRay.h"
 #include "Memory/AllocationCountScope.h"
 #include "Memory/Testing/EngineAllocationsCounted.h"
 #include "Rendering/Core/Device.h"
+#include "Scene/SceneIO.h"
+#include "Scene/SceneRaycast.h"
+#include "Scripting/ECSABI.h"
+#include "TemporaryWorkspaceEngineFixture.h"
 #include "Types/Fnv1a.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <format>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <span>
+#include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -27,7 +47,7 @@ using namespace GameEngine::Engine::Renderer;
 using namespace GameEngine::Rendering;
 using GameEngine::Mathematics::Vector3;
 
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 // --- GUID stability ---
 
@@ -186,24 +206,50 @@ TEST(PrimitiveGeneratorTest, GuidFromName_AcceptsSerializedPlaneSpriteUv)
     EXPECT_EQ(PrimitiveGenerator::GuidFromName("plane_sprite"), PrimitiveGenerator::PlaneSpriteUvGuid());
 }
 
-// Particle extraction asks for the sprite plane's GUID in every frame, so a call after the first asks
-// for no memory and gives the same GUID.
-TEST(PrimitiveGeneratorTest, PlaneSpriteUvGuid_ACallAfterTheFirstAsksForNoMemory)
+// A scan of a scene asks IsPrimitive for every renderer, and particle extraction asks for the sprite plane in every
+// frame. So a call after the first asks for no memory, and gives the same GUID.
+TEST(PrimitiveGeneratorTest, ABuiltInGuid_ACallAfterTheFirstAsksForNoMemory)
 {
-    const GUID first = PrimitiveGenerator::PlaneSpriteUvGuid();
-    GUID second;
-    uint64_t requests = 0;
+    struct BuiltIn
     {
-        const Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
-        second = PrimitiveGenerator::PlaneSpriteUvGuid();
-        requests = scope.Count();
+        const char* Key;
+        GUID (*Guid)();
+    };
+    const BuiltIn builtIns[] = {
+        {"engine/primitive/cube", &PrimitiveGenerator::CubeGuid},
+        {"engine/primitive/sphere", &PrimitiveGenerator::SphereGuid},
+        {"engine/primitive/capsule", &PrimitiveGenerator::CapsuleGuid},
+        {"engine/primitive/plane", &PrimitiveGenerator::PlaneGuid},
+        {"engine/primitive/plane_sprite_uv", &PrimitiveGenerator::PlaneSpriteUvGuid},
+        {"engine/primitive/ground", &PrimitiveGenerator::GroundGuid},
+        {"engine/material/default_unlit", &PrimitiveGenerator::DefaultMaterialGuid},
+        {"engine/material/reflection_probe_test", &PrimitiveGenerator::ReflectionProbeTestMaterialGuid},
+    };
+    uint64_t requests[std::size(builtIns)] = {};
+    for (size_t index = 0; index < std::size(builtIns); ++index)
+    {
+        SCOPED_TRACE(builtIns[index].Key);
+        const GUID first = builtIns[index].Guid();
+        GUID second;
+        {
+            const Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+            second = builtIns[index].Guid();
+            requests[index] = scope.Count();
+        }
+        EXPECT_EQ(second, first);
+        EXPECT_EQ(first, GUID::Derive(GUID::Null(), builtIns[index].Key));
     }
-    RecordProperty("SecondCallRequests", static_cast<int>(requests));
-    EXPECT_EQ(second, first);
-    EXPECT_EQ(first, GUID::Derive(GUID::Null(), "engine/primitive/plane_sprite_uv"));
+    const GUID model = GUID::Derive(GUID::Null(), "a model of a project");
+    const Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+    const bool isPrimitive = PrimitiveGenerator::IsPrimitive(model);
+    const uint64_t requestsOfIsPrimitive = scope.Count();
+    EXPECT_FALSE(isPrimitive);
+
     if (!Memory::Testing::kEngineAllocationsCounted)
         GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
-    EXPECT_EQ(requests, 0u);
+    for (size_t index = 0; index < std::size(builtIns); ++index)
+        EXPECT_EQ(requests[index], 0u) << builtIns[index].Key;
+    EXPECT_EQ(requestsOfIsPrimitive, 0u);
 }
 
 TEST(PrimitiveGeneratorTest, SerializedPrimitiveNames_RoundTripThroughGuidLookup)
@@ -323,7 +369,7 @@ class PrimitiveRegistrationTest : public ::testing::Test
   protected:
     void SetUp() override
     {
-        m_device = CreateVulkanDeviceFast();
+        m_device = MakeHeadlessDevice();
         if (!m_device)
             GTEST_SKIP() << "No Vulkan device available";
         m_rs = std::make_unique<RenderServices>();
@@ -614,4 +660,221 @@ TEST(PrimitiveGeneratorTest, BuiltInMaterialsAreNotPrimitiveMeshes)
         PrimitiveGenerator::ReflectionProbeTestMaterialGuid()));
     EXPECT_TRUE(PrimitiveGenerator::NameFromGuid(PrimitiveGenerator::DefaultMaterialGuid()).empty());
     EXPECT_TRUE(PrimitiveGenerator::IsPrimitive(PrimitiveGenerator::SphereGuid()));
+}
+
+// ---- The shapes in a running engine ----
+
+namespace
+{
+
+// Runs frames until the resolve holds no entity: by then a shape taken for a model file has missed its load.
+void RunFramesUntilResolved()
+{
+    EngineCore& engine = EngineCore::GetInstance();
+    const SceneResolveService& resolves = engine.GetRenderingLoop()->GetSceneResolveService();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    constexpr int kFewestFrames = 3;
+    for (int frame = 0; frame < kFewestFrames || resolves.Counts().HeldEntities != 0; ++frame)
+    {
+        ASSERT_LT(std::chrono::steady_clock::now(), deadline) << "the resolve still holds an entity";
+        engine.GetAssetManager().Update();
+        engine.StepRenderingLoop(1.0f / 60.0f);
+    }
+}
+
+// The call behind the C# World.CreatePrimitive. Returns the new shape, moved to `center`.
+ECS::EntityHandle CreateFromScript(ECS::World& world, GE_ECS_PrimitiveType type, const Mathematics::WorldPosition& center)
+{
+    GE_ECS_Entity created = 0;
+    const auto handle = static_cast<GE_Handle>(reinterpret_cast<uintptr_t>(&world));
+    EXPECT_EQ(GE_ECSABI_CreatePrimitive(handle, type, nullptr, 0, 0, &created), GE_Result_Ok);
+    const ECS::EntityHandle entity = ECS::EntityHandle::FromBits(created);
+    if (auto* transform = world.GetComponentForWrite<Components::Transform>(entity))
+        transform->Position = center;
+    return entity;
+}
+
+Scene::PickResult CastDown(ECS::World& world, const Mathematics::WorldPosition& from)
+{
+    Scene::PickOptions options{};
+    options.WaitForMeshBvh = true;
+    return Scene::RaycastScene(Mathematics::WorldRay{from, Vector3(0.0f, -1.0f, 0.0f)}, world, options);
+}
+
+struct ScriptShape
+{
+    GE_ECS_PrimitiveType Type;
+    GUID (*Mesh)();
+};
+
+constexpr ScriptShape kScriptShapes[] = {
+    {GE_ECS_Primitive_Cube, &PrimitiveGenerator::CubeGuid},
+    {GE_ECS_Primitive_Sphere, &PrimitiveGenerator::SphereGuid},
+    {GE_ECS_Primitive_Capsule, &PrimitiveGenerator::CapsuleGuid},
+    {GE_ECS_Primitive_Plane, &PrimitiveGenerator::PlaneGuid},
+};
+
+// A host with no render services, as a dedicated server runs.
+class HeadlessPrimitiveTest : public Testing::TemporaryWorkspaceEngineFixture
+{
+  protected:
+    void SetUp() override
+    {
+        TemporaryWorkspaceEngineFixture::SetUp();
+        ASSERT_TRUE(m_Initialized);
+        ASSERT_TRUE(EngineCore::GetInstance().EnableRenderingLoop(nullptr));
+        m_World = EngineCore::GetInstance().GetPrimaryWorld();
+        ASSERT_NE(m_World, nullptr);
+        m_World->SetHeadless(true);
+    }
+
+    void TearDown() override
+    {
+        if (m_Initialized)
+            EngineCore::GetInstance().DisableRenderingLoop();
+        TemporaryWorkspaceEngineFixture::TearDown();
+    }
+
+    // The warnings that name a shape's GUID, one per line.
+    static std::string WarningsAboutShapes(const std::vector<std::string>& warnings)
+    {
+        Logger::Log::Flush();
+        std::string found;
+        for (const std::string& line : warnings)
+            for (const GUID& guid : {PrimitiveGenerator::CubeGuid(), PrimitiveGenerator::SphereGuid(),
+                                     PrimitiveGenerator::CapsuleGuid(), PrimitiveGenerator::PlaneGuid(),
+                                     PrimitiveGenerator::PlaneSpriteUvGuid(), PrimitiveGenerator::GroundGuid()})
+                if (line.find(guid.ToString()) != std::string::npos)
+                    found += line + "\n";
+        return found;
+    }
+
+    ECS::World* m_World = nullptr;
+};
+
+// A host with render services, where the application registers the shapes.
+class RenderedPrimitiveTest : public Testing::HeldAssetImportFixture
+{
+};
+
+} // namespace
+
+TEST_F(HeadlessPrimitiveTest, AScriptCreatesEachShapeWithItsBoundsAndARayFindsIt)
+{
+    std::vector<std::string> warnings;
+    const TestLog::ScopedEngineLogCapture capture(&warnings, Logger::LogLevel::Warning);
+    std::vector<ECS::EntityHandle> shapes;
+    for (const ScriptShape& shape : kScriptShapes)
+        shapes.push_back(CreateFromScript(*m_World, shape.Type, {10.0 * static_cast<double>(shapes.size()), 0.0, 0.0}));
+    ASSERT_NO_FATAL_FAILURE(RunFramesUntilResolved());
+
+    for (std::size_t i = 0; i < std::size(kScriptShapes); ++i)
+    {
+        const GUID mesh = kScriptShapes[i].Mesh();
+        SCOPED_TRACE(PrimitiveGenerator::NameFromGuid(mesh));
+        ASSERT_TRUE(m_World->IsValid(shapes[i]));
+        const auto* name = m_World->GetComponent<Components::Name>(shapes[i]);
+        ASSERT_NE(name, nullptr);
+        EXPECT_EQ(name->View(), PrimitiveGenerator::NameFromGuid(mesh));
+        const auto* renderer = m_World->GetComponent<Components::MeshRenderer>(shapes[i]);
+        ASSERT_NE(renderer, nullptr);
+        EXPECT_EQ(renderer->modelAssetGuid.ToGuid(), mesh);
+
+        const auto* bounds = m_World->GetComponent<Components::LocalBounds>(shapes[i]);
+        ASSERT_NE(bounds, nullptr);
+        Vector3 halfExtents{};
+        for (const Vertex& vertex : PrimitiveGenerator::CachedMeshByGuid(mesh)->Vertices)
+        {
+            halfExtents.x = std::max(halfExtents.x, std::abs(vertex.Position[0]));
+            halfExtents.y = std::max(halfExtents.y, std::abs(vertex.Position[1]));
+            halfExtents.z = std::max(halfExtents.z, std::abs(vertex.Position[2]));
+        }
+        EXPECT_NEAR(bounds->Box.halfExtents.x, halfExtents.x, 1e-6f);
+        EXPECT_NEAR(bounds->Box.halfExtents.y, halfExtents.y, 1e-6f);
+        EXPECT_NEAR(bounds->Box.halfExtents.z, halfExtents.z, 1e-6f);
+
+        // Near the shape's axis, where its round top is at most 2 cm below its highest point.
+        constexpr double kFromHeight = 3.0;
+        const Scene::PickResult pick = CastDown(*m_World, {10.0 * static_cast<double>(i) + 0.1, kFromHeight, 0.1});
+        ASSERT_TRUE(pick.Hit);
+        EXPECT_EQ(pick.Best.Entity, shapes[i]);
+        EXPECT_NEAR(pick.Best.Distance, kFromHeight - halfExtents.y, 0.03);
+    }
+    EXPECT_EQ(WarningsAboutShapes(warnings), "");
+}
+
+TEST_F(HeadlessPrimitiveTest, TheShapesOfASceneAreNotLoadedAsModels)
+{
+    std::vector<std::string> warnings;
+    const TestLog::ScopedEngineLogCapture capture(&warnings, Logger::LogLevel::Warning);
+    const std::filesystem::path path = m_Root / "Assets" / "shapes.scene";
+    {
+        std::ofstream scene(path, std::ios::binary);
+        scene << "[scene version=1]\n";
+        for (const char* shape : {"Cube", "Sphere", "Capsule", "Plane", "PlaneSpriteUv", "Ground"})
+            scene << std::format("[entity id=\"{0}\"]\nMeshRenderer.meshPrimitive = {0}\n", shape);
+    }
+    const Scene::SceneInstantiateResult loaded = Scene::ReadSceneInto(*m_World, path);
+    ASSERT_TRUE(loaded) << loaded.Error->message;
+    SceneResolveService& resolves = EngineCore::GetInstance().GetRenderingLoop()->GetSceneResolveService();
+    const SceneResolveBatch batch = resolves.EnqueueWorld(*m_World, nullptr);
+    EXPECT_TRUE(resolves.IsBatchComplete(batch)) << "the scene waits for a model that no file holds";
+    ASSERT_NO_FATAL_FAILURE(RunFramesUntilResolved());
+
+    EXPECT_EQ(resolves.Counts().MissedEntities, 0u);
+    EXPECT_EQ(WarningsAboutShapes(warnings), "");
+}
+
+// The picking BVH is kept by the mesh that the renderer names, so a shape that names none answers with the
+// triangles of another.
+TEST_F(RenderedPrimitiveTest, ARayHitsEachShapeOfAScriptByItsOwnTriangles)
+{
+    PrimitiveGenerator::RegisterAll(*m_Services);
+    ECS::World* world = EnableRenderingLoop();
+    ASSERT_NE(world, nullptr);
+    const ECS::EntityHandle sphere = CreateFromScript(*world, GE_ECS_Primitive_Sphere, {0.0, 0.0, 0.0});
+    const ECS::EntityHandle capsule = CreateFromScript(*world, GE_ECS_Primitive_Capsule, {10.0, 0.0, 0.0});
+    ASSERT_NO_FATAL_FAILURE(RunFramesUntilResolved());
+
+    const Scene::PickResult onSphere = CastDown(*world, {0.1, 3.0, 0.1});
+    const Scene::PickResult onCapsule = CastDown(*world, {10.1, 3.0, 0.1});
+    ASSERT_TRUE(onSphere.Hit && onCapsule.Hit);
+    EXPECT_EQ(onSphere.Best.Entity, sphere);
+    EXPECT_EQ(onCapsule.Best.Entity, capsule);
+    EXPECT_NEAR(onSphere.Best.Distance, 2.5, 0.03);
+    EXPECT_NEAR(onCapsule.Best.Distance, 2.0, 0.03);
+    EXPECT_NE(world->GetComponent<Components::MeshRenderer>(sphere)->meshGpuHandleId, 0u);
+}
+
+// A scene file names the shape of a renderer. A shape that a script creates and a save writes is the same shape after
+// the load.
+TEST_F(RenderedPrimitiveTest, AShapeOfAScriptIsSavedAndLoaded)
+{
+    PrimitiveGenerator::RegisterAll(*m_Services);
+    ECS::World* world = EnableRenderingLoop();
+    ASSERT_NE(world, nullptr);
+    for (const ScriptShape& shape : kScriptShapes)
+        CreateFromScript(*world, shape.Type, {0.0, 0.0, 0.0});
+    ASSERT_NO_FATAL_FAILURE(RunFramesUntilResolved());
+    const std::filesystem::path path = m_Root / "Assets" / "saved.scene";
+    ASSERT_TRUE(Scene::WriteSceneFile(*world, path));
+
+    const Scene::SceneInstantiateResult loaded = Scene::ReadSceneInto(*world, path);
+    ASSERT_TRUE(loaded) << loaded.Error->message;
+    ASSERT_NO_FATAL_FAILURE(RunFramesUntilResolved());
+    std::vector<std::string> shapes;
+    world->Query<ECS::Read<Components::Name>, ECS::Read<Components::MeshRenderer>, ECS::Read<Components::LocalBounds>>()
+        .Each(
+            [&shapes](ECS::EntityHandle, const Components::Name& name, const Components::MeshRenderer& renderer,
+                      const Components::LocalBounds& bounds)
+            {
+                const GUID mesh = renderer.modelAssetGuid.ToGuid();
+                EXPECT_EQ(PrimitiveGenerator::NameFromGuid(mesh), name.View());
+                EXPECT_NE(renderer.meshGpuHandleId, 0u);
+                const Vector3 expected = PrimitiveGenerator::MakePrimitiveLocalBounds(nullptr, mesh).Box.halfExtents;
+                EXPECT_NEAR(bounds.Box.halfExtents.y, expected.y, 1e-6f);
+                shapes.emplace_back(name.View());
+            });
+    std::sort(shapes.begin(), shapes.end());
+    EXPECT_EQ(shapes, (std::vector<std::string>{"Capsule", "Cube", "Plane", "Sphere"}));
 }

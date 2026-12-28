@@ -8,12 +8,14 @@
 #include "Assets/Packages/PackageMounts.h"
 #include "Core/ApplicationPaths.h"
 #include "EngineLogCapture.h"
+#include "Engine/Build/AssetCollector.h"
 #include "Engine/Build/StagedAssetCook.h"
 #include "FileSystem/Content/ContentArchive.h"
 #include "FileSystem/Content/ContentArchiveWriter.h"
 #include "FileSystem/Content/ContentSources.h"
 #include "FileSystem/FileSystem.h"
 #include "TestTempDir.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <chrono>
@@ -93,6 +95,13 @@ const std::string& FirstLineWith(const std::vector<std::string>& lines, std::str
 class PackagedModelLodTest : public testing::Test
 {
 protected:
+    PackagedModelLodTest() = default;
+    // `installFolder` names the install folder under the test's temporary folder.
+    explicit PackagedModelLodTest(const fs::path& installFolder)
+        : InstallRoot(TemporaryDirectory.Path() / installFolder)
+    {
+    }
+
     void SetUp() override
     {
         PreviousSettings = GetLODImportSettings();
@@ -122,11 +131,11 @@ protected:
     }
 
     // Mounts the packed file as a shipped run, loads the model of `assetRoot` twice and returns the engine's log lines.
-    std::vector<std::string> LoadShippedTwice(const fs::path& assetRoot, bool removeArchiveAfterMount = false)
+    std::vector<std::string> LoadShippedTwice(const fs::path& assetRoot, bool cutArchiveAfterMount = false)
     {
         ScopedShippedContent content(ArchiveFile, InstallRoot);
-        if (removeArchiveAfterMount)
-            fs::remove(ArchiveFile);
+        if (cutArchiveAfterMount)
+            fs::resize_file(ArchiveFile, 0);
         AssetManager assets;
         EXPECT_TRUE(assets.Initialize(assetRoot, nullptr,
                                       TemporaryDirectory.Path() / "UserData/AssetDatabase.assetdb",
@@ -155,6 +164,16 @@ protected:
     const fs::path ModelPath = InstallRoot / "Assets/triangle.obj";
     const GUID ModelGuid{"22a0544a-5a86-43ea-b8dc-7fbe90aa4592"};
     LODImportSettings PreviousSettings;
+};
+
+// An install folder whose name has Cyrillic and Greek letters, which no single Windows code page holds.
+class PackagedModelLodOutsideCodePageTest : public PackagedModelLodTest
+{
+protected:
+    PackagedModelLodOutsideCodePageTest()
+        : PackagedModelLodTest(PathFromUtf8("Install-\xD0\x96\xCE\xA9"))
+    {
+    }
 };
 } // namespace
 
@@ -267,7 +286,7 @@ TEST_F(PackagedModelLodTest, AnEditorLodCacheFileIsNamedForItsModelAndItsKey)
     const std::string source((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
     const ResolvedLodSettings lod = ResolveLodSettings(&assets, ModelPath);
     const uint64 sourceHash = ComputeLodSourceHash(reinterpret_cast<const uint8*>(source.data()), source.size());
-    const uint64 configHash = ComputeLodConfigHash(lod.Config, lod.GenerateSkinned, 0);
+    const uint64 configHash = ComputeLodConfigHash(lod.Config, 0);
     const std::string expected =
         std::format("{}-{:016x}-{:016x}.gelod", modelGuid.ToString(), sourceHash, configHash);
 
@@ -337,7 +356,7 @@ TEST_F(PackagedModelLodTest, AShippedRunReadsTheLodCacheFromTheContentArchive)
     const std::string loose = ReadInstallTree(InstallRoot).at(fs::path(entry)).second;
 
     std::string error;
-    ASSERT_TRUE(PackStagedContent(InstallRoot, {cookedPath}, error)) << error;
+    ASSERT_TRUE(PackStagedContent(InstallRoot, {}, {}, {cookedPath}, error)) << error;
     EXPECT_FALSE(fs::exists(cookedPath));
     const fs::path archiveFile = InstallRoot / FileSystem::kContentArchiveFileName;
     const std::optional<FileSystem::ContentArchive> archive = FileSystem::ContentArchive::Open(archiveFile, error);
@@ -376,13 +395,36 @@ TEST_F(PackagedModelLodTest, TheExportPacksStagedContentUnderAnInstallFolderPast
     std::ofstream(FileSystem::ExtendedLengthPath(lodCache), std::ios::binary) << "levels";
 
     std::string error;
-    ASSERT_TRUE(PackStagedContent(install, {lodCache}, error)) << error;
+    ASSERT_TRUE(PackStagedContent(install, {}, {}, {lodCache}, error)) << error;
     EXPECT_FALSE(fs::exists(FileSystem::ExtendedLengthPath(shaderFolder)));
     EXPECT_FALSE(fs::exists(FileSystem::ExtendedLengthPath(lodCache.parent_path())));
     const auto archive = FileSystem::ContentArchive::Open(install / FileSystem::kContentArchiveFileName, error);
     ASSERT_TRUE(archive.has_value()) << error;
     EXPECT_TRUE(archive->Contains(".Cache/Shaders/program-index.bin"));
     EXPECT_TRUE(archive->Contains("Assets/.lod/a.gelod"));
+    std::error_code ignored;
+    fs::remove_all(FileSystem::ExtendedLengthPath(TemporaryDirectory.Path()), ignored);
+}
+
+// The export packs and removes the cooked textures of the content and of a package under an install folder whose path
+// is past 260 characters.
+TEST_F(PackagedModelLodTest, TheExportPacksCookedTexturesUnderAnInstallFolderPastThePathLimit)
+{
+    const fs::path install = TestUtils::FolderOfLength(TemporaryDirectory.Path(), 300);
+    for (const fs::path& file : {install / "Tex/payload.ktx2", install / "Packages/tools/Tex/payload.ktx2"})
+    {
+        ASSERT_TRUE(fs::create_directories(FileSystem::ExtendedLengthPath(file.parent_path())));
+        std::ofstream(FileSystem::ExtendedLengthPath(file), std::ios::binary) << "payload";
+    }
+
+    std::string error;
+    ASSERT_TRUE(PackStagedContent(install, {}, {}, {}, error)) << error;
+    EXPECT_FALSE(fs::exists(FileSystem::ExtendedLengthPath(install / "Tex")));
+    EXPECT_FALSE(fs::exists(FileSystem::ExtendedLengthPath(install / "Packages")));
+    const auto archive = FileSystem::ContentArchive::Open(install / FileSystem::kContentArchiveFileName, error);
+    ASSERT_TRUE(archive.has_value()) << error;
+    EXPECT_TRUE(archive->Contains("Tex/payload.ktx2"));
+    EXPECT_TRUE(archive->Contains("Packages/tools/Tex/payload.ktx2"));
     std::error_code ignored;
     fs::remove_all(FileSystem::ExtendedLengthPath(TemporaryDirectory.Path()), ignored);
 }
@@ -400,6 +442,16 @@ TEST_F(PackagedModelLodTest, AShippedRunWithoutAModelsLodCacheLogsOneErrorAndGen
     EXPECT_EQ(CountLinesWith(lines, "LOD gen:"), 0u);
 }
 
+// The same error in an install folder whose name is outside the code page names the model in UTF-8.
+TEST_F(PackagedModelLodOutsideCodePageTest, AShippedRunWithoutAModelsLodCacheNamesTheModelInUtf8)
+{
+    WriteArchive({{"Assets/other.bin", {1}}});
+    const std::vector<std::string> lines = LoadShippedTwice(InstallRoot / "Assets");
+    ASSERT_EQ(CountLinesWith(lines, kShippedLodCacheFix), 1u);
+    const std::string& errorLine = FirstLineWith(lines, kShippedLodCacheFix);
+    EXPECT_NE(errorLine.find(PathToUtf8(ModelPath)), std::string::npos) << errorLine;
+}
+
 // A damaged LOD cache entry in a shipped run is one error that names the model, and no LODs are generated.
 TEST_F(PackagedModelLodTest, AShippedRunWithADamagedLodCacheLogsOneErrorAndGeneratesNone)
 {
@@ -411,14 +463,15 @@ TEST_F(PackagedModelLodTest, AShippedRunWithADamagedLodCacheLogsOneErrorAndGener
     EXPECT_EQ(CountLinesWith(lines, "LOD gen:"), 0u);
 }
 
-// A packed file that goes after the mount gives the content's own reason in the one error.
+// A packed file cut after the mount gives the content's own reason in the one error. The mount keeps the file open,
+// so a cut, not a removal, is what makes the read fail.
 TEST_F(PackagedModelLodTest, AShippedRunNamesTheContentsReasonWhenItsLodCacheDoesNotRead)
 {
     WriteArchive({{"Assets/.lod/" + ModelGuid.ToString() + ".gelod", {1, 2, 3}}});
-    const std::vector<std::string> lines = LoadShippedTwice(InstallRoot / "Assets", /*removeArchiveAfterMount=*/true);
+    const std::vector<std::string> lines = LoadShippedTwice(InstallRoot / "Assets", /*cutArchiveAfterMount=*/true);
     ASSERT_EQ(CountLinesWith(lines, kShippedLodCacheFix), 1u);
     const std::string& errorLine = FirstLineWith(lines, kShippedLodCacheFix);
-    EXPECT_NE(errorLine.find("cannot be opened"), std::string::npos) << errorLine;
+    EXPECT_NE(errorLine.find("cannot be read at the file"), std::string::npos) << errorLine;
     EXPECT_EQ(CountLinesWith(lines, "LOD gen:"), 0u);
 }
 
@@ -452,7 +505,7 @@ TEST_F(PackagedModelLodTest, AShippedRunStartedThroughASecondSpellingOfItsFolder
     const fs::path cookedPath = InstallRoot / "Assets/.lod" / (ModelGuid.ToString() + ".gelod");
     ASSERT_TRUE(WriteLodCache(cookedPath, {17, 29}, ComputeGeneratedLodHash(cookedMeshes), cookedMeshes));
     std::string error;
-    ASSERT_TRUE(PackStagedContent(InstallRoot, {cookedPath}, error)) << error;
+    ASSERT_TRUE(PackStagedContent(InstallRoot, {}, {}, {cookedPath}, error)) << error;
 
     std::vector<fs::path> spellings;
     const fs::path otherCase = TemporaryDirectory.Path() / "INSTALL";

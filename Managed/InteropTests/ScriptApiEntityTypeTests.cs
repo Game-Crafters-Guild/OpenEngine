@@ -20,19 +20,17 @@ namespace GameEngine.ManagedInteropTests
 
         // Parameter names that hold an entity in this API.
         private static readonly HashSet<string> s_EntityParameterNames =
-            new() { "entity", "entityId", "parent", "root", "document" };
+            new() { "entity", "entityId", "parent", "newParent", "root", "document",
+                    "target", "character", "item", "socket" };
 
-        // The methods whose result is an entity.
-        private static readonly HashSet<string> s_EntityResultMethods = new() { "CreateEntity", "Spawn" };
-
-        // The entity positions of the API: 25 parameters, the results of CreateEntity and Spawn, the listener.
-        private const int kEntityParameterCount = 25;
-        private const int kEntityResultCount = 2;
-        private const int kEntityDelegateCount = 1;
+        // The methods whose result is an entity. A property getter has the name get_<Property>.
+        private static readonly HashSet<string> s_EntityResultMethods =
+            new() { "CreateEntity", "Spawn", "Agent", "get_Agent" };
 
         /// <summary>
-        /// A parameter named for an entity, the result of CreateEntity or Spawn, and a type in the signature of a delegate
-        /// parameter are never a uint or a ulong. The API has no delegate that carries an integer other than an entity.
+        /// A parameter named for an entity, the result of a method named for an entity, and a type in the signature of
+        /// a delegate parameter are never a uint or a ulong. The API has no delegate that carries an integer other than
+        /// an entity.
         /// </summary>
         [Test]
         public void NoPublicMethodCarriesAnEntityAsARawInteger()
@@ -45,25 +43,38 @@ namespace GameEngine.ManagedInteropTests
         }
 
         /// <summary>
-        /// The scan finds every entity position of the API as <see cref="Entity"/>, so a rename cannot empty it.
+        /// The scan reads every entity position of the API: each parameter of type <see cref="Entity"/> has a name of
+        /// the scan, and each method that returns an <see cref="Entity"/> has a method name of the scan. A new or
+        /// renamed position that the scan cannot read fails here with the name to add.
         /// </summary>
         [Test]
         public void TheScanFindsEveryEntityPositionOfTheApi()
         {
             List<(System.Type type, MethodInfo method)> methods = ScriptApiMethods().ToList();
-            List<ParameterInfo> parameters = methods.SelectMany(entry => entry.method.GetParameters()).ToList();
 
-            int entityParameters = parameters.Count(parameter => parameter.Name != null &&
-                                                                 s_EntityParameterNames.Contains(parameter.Name) &&
-                                                                 parameter.ParameterType == typeof(Entity));
-            int entityResults = methods.Count(entry => s_EntityResultMethods.Contains(entry.method.Name) &&
-                                                       entry.method.ReturnType == typeof(Entity));
-            int entityDelegates = parameters.Count(parameter => DelegateSignatureTypes(parameter.ParameterType)
-                                                       .Contains(typeof(Entity)));
+            List<string> unscannedParameters = methods
+                .SelectMany(entry => entry.method.GetParameters().Select(parameter => (entry, parameter)))
+                .Where(position => position.parameter.ParameterType == typeof(Entity) &&
+                                   (position.parameter.Name == null ||
+                                    !s_EntityParameterNames.Contains(position.parameter.Name)))
+                .Select(position => $"{position.entry.type.FullName}.{position.entry.method.Name}" +
+                                    $"(Entity {position.parameter.Name})")
+                .ToList();
+            List<string> unscannedResults = methods
+                .Where(entry => entry.method.ReturnType == typeof(Entity) &&
+                                !s_EntityResultMethods.Contains(entry.method.Name))
+                .Select(entry => $"{entry.type.FullName}.{entry.method.Name}")
+                .ToList();
+            bool delegateCarriesEntity = methods.SelectMany(entry => entry.method.GetParameters())
+                .Any(parameter => DelegateSignatureTypes(parameter.ParameterType).Contains(typeof(Entity)));
 
-            Assert.That(entityParameters, Is.EqualTo(kEntityParameterCount), "parameters of type Entity");
-            Assert.That(entityResults, Is.EqualTo(kEntityResultCount), "results of type Entity");
-            Assert.That(entityDelegates, Is.EqualTo(kEntityDelegateCount), "delegate parameters that carry an Entity");
+            Assert.That(unscannedParameters, Is.Empty,
+                        "add the names of these Entity parameters to s_EntityParameterNames: " +
+                        string.Join("; ", unscannedParameters));
+            Assert.That(unscannedResults, Is.Empty,
+                        "add the names of these methods that return an Entity to s_EntityResultMethods: " +
+                        string.Join("; ", unscannedResults));
+            Assert.That(delegateCarriesEntity, Is.True, "the scan reads no delegate parameter that carries an Entity");
         }
 
         /// <summary>

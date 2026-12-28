@@ -1,5 +1,6 @@
 #include "Editor/Settings/ScriptPackages/ScriptPackagesList.h"
 
+#include "FileSystem/FileSystem.h"
 #include "FileSystem/SharedFileRead.h"
 #include "Inspectors/InspectorDragHelpers.h"
 #include "Logger/Logger.h"
@@ -241,9 +242,8 @@ bool ScriptPackagesList::EditFile(const std::filesystem::path& file, const std::
     edit(edited);
     if (edited == std::string(text))
         return true;
-    std::ofstream out(file, std::ios::binary | std::ios::trunc);
-    out << edited;
-    if (!out)
+    // A new file takes the place of the old one, so a write that fails keeps the old project file whole.
+    if (!FileSystem::ReplaceFileContents(file, edited))
     {
         Logger::Log::Error("Script Packages: cannot write '{}'", file.string());
         m_Status->SetText("Cannot write " + file.string() +

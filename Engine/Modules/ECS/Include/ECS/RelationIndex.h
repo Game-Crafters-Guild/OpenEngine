@@ -38,9 +38,8 @@ struct RelationIndexTestAccess;
 // - Multiple readers may call GetSources concurrently.
 // - Rebuild acquires an internal unique mutex; only one thread rebuilds at a
 //   time. The caller of GetSources must have a coherent view of `world`
-//   (i.e. no structural mutation and no write to `Component` in parallel, and with
-//   GE_ECS_CHANGE_FILTER=0 no write grant to any component: each can rebuild or move
-//   the lists another reader holds) — same contract as iterating a Query manually.
+//   (i.e. no structural mutation and no write to `Component` in parallel: each can rebuild
+//   or move the lists another reader holds) — same contract as iterating a Query manually.
 // - The index keeps a Query on the World it read last and tells Worlds apart by
 //   GetWorldId(), so one index can read one World after another with no Invalidate().
 //
@@ -134,14 +133,14 @@ class RelationIndex {
 
     // No structural change since the last check: no row came or went, so only a stamp of `Component` shows a write.
     void CheckValueWrites(RowQuery& rows) {
-        if (!ChangeFilter::Enabled() || rows.template ColumnChangedSince<Component>(m_ValueGate)) Rebuild(rows);
+        if (rows.template ColumnChangedSince<Component>(m_ValueGate)) Rebuild(rows);
     }
 
     // A source row is added or moved only into a chunk that is stamped in full, and a removal lowers the row count.
     // The stamps are read from the last check that read the match list under the lock: a check in a hook cannot.
     void CheckRows(RowQuery& rows, std::size_t worldVersion) {
         const std::size_t rowCount = rows.Count();
-        if (m_CachedVersion == kUninitialized || !ChangeFilter::Enabled() || rowCount != m_RowCount ||
+        if (m_CachedVersion == kUninitialized || rowCount != m_RowCount ||
             rows.template ColumnChangedSince<Component>(m_RowGate))
             Rebuild(rows);
         m_CachedVersion = worldVersion;

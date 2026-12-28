@@ -1,9 +1,10 @@
 // GPU parity test for the fused retarget_full.comp pipeline.
 //
 // For each scenario, builds a CPU reference (RetargetNode::Evaluate +
-// BuildPoseToSkinMatrices), then dispatches retarget_full.comp on a real
-// Vulkan device and reads back the SkinPaletteAtlas. Compares the resulting
-// mat4s component-wise within tolerance.
+// BuildPoseToSkinMatrices), then runs RetargetFullPass (retarget_full.comp) on
+// a real Vulkan device and reads back the SkinPaletteAtlas. Compares the
+// resulting mat4s component-wise within tolerance. The upload tests also count
+// what a frame writes to the clip and rig buffers.
 //
 // Tolerance: 1e-4 per matrix element. fp32 normalized quaternion chains
 // over 7-deep humanoid hold this comfortably; failures here indicate a
@@ -28,10 +29,18 @@
 
 #include "AssetCore/GUID.h"
 #include "Engine/Rendering/BonePaletteLayout.h"
+#include "Engine/Rendering/RetargetFullPass.h"
 #include "Engine/Rendering/RetargetGPUDataStore.h"
 #include "Rendering/Common/Utils.h"
-#include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
+#include "Rendering/Core/RenderGraph/RGFrame.h"
+#include "SharedHeadlessDevice.h"
+#include "Types/StringId.h"
+
+#if defined(RENDERING_HAS_VULKAN) && RENDERING_HAS_VULKAN
+#include "BufferWriteCountingDevice.h"
+#include "TestEnvVar.h"
+#endif
 
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
@@ -39,14 +48,17 @@
 #include <glm/gtc/quaternion.hpp>
 
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <vector>
 
 using namespace GameEngine;
 using namespace GameEngine::Rendering;
 using namespace GameEngine::Engine::Renderer;
 namespace AAnim = GameEngine::Animation;
+namespace RG = GameEngine::Rendering::RenderGraph;
 
 // ---------------------------------------------------------------------------
 // Fixture
@@ -62,12 +74,9 @@ protected:
         dd.preferredAPI = GraphicsAPI::Vulkan;
         dd.enableDebugLayer = true;
 
-        m_Device = DeviceFactory::CreateDevice(dd);
-        if (!m_Device || !m_Device->Initialize(dd))
-        {
-            m_Device.reset();
+        m_Device = CreateTestDevice(dd);
+        if (!m_Device)
             return;
-        }
 
         m_ShaderSpirv = LoadShader("retarget_full.comp.spv");
     }
@@ -78,6 +87,10 @@ protected:
         if (m_Device) m_Device->Shutdown();
         m_Device.reset();
     }
+
+    // The skeleton ids that key the fixture's uploads. Its skeletons are not in the SkeletonStore.
+    static constexpr uint32_t kSourceSkeletonId = 1;
+    static constexpr uint32_t kTargetSkeletonId = 2;
 
     bool HasDevice() const { return m_Device != nullptr; }
     bool HasShader() const { return !m_ShaderSpirv.empty(); }
@@ -193,18 +206,19 @@ protected:
         return clip;
     }
 
-    // MakeRotationClip plus a hip (bone 0) translation channel from hip0 to hip1.
+    // MakeRotationClip plus a translation channel of the hips (bone `hipBoneIdx`) from hip0 to hip1.
     static std::unique_ptr<AAnim::AnimationClip> MakeRotationAndHipClip(uint32_t boneIdx,
                                                                         const Mathematics::Quaternion& q0,
                                                                         const Mathematics::Quaternion& q1,
                                                                         const glm::vec3& hip0,
                                                                         const glm::vec3& hip1,
-                                                                        float duration)
+                                                                        float duration,
+                                                                        uint32_t hipBoneIdx = 0)
     {
         auto clip = MakeRotationClip(boneIdx, q0, q1, duration);
         std::vector<AAnim::AnimChannel> channels = clip->GetChannels();
         AAnim::AnimChannel hip{};
-        hip.boneIndex = 0;
+        hip.boneIndex = hipBoneIdx;
         hip.path = AAnim::AnimPath::Translation;
         hip.interp = AAnim::AnimInterp::Linear;
         AAnim::AnimKeyframe k0{};
@@ -260,7 +274,7 @@ protected:
     // -- CPU reference -------------------------------------------------
 
     // An animator crossfade: the clip blended from, its time, and the weight
-    // of the current clip (AnimatorRef::PrevClipIndex, PrevTime, BlendAlpha).
+    // of the current clip (AnimatorRef::PrevClipIndex, the outgoing clip time, Playback::BlendAlpha).
     struct BlendFrom
     {
         const AAnim::AnimationClip* Clip = nullptr;
@@ -307,7 +321,8 @@ protected:
             else
             {
                 size_t hi = 0;
-                while (hi < keys.size() && keys[hi].time < clipTime) ++hi;
+                while (hi < keys.size() && keys[hi].time <= clipTime)
+                    ++hi;
                 size_t lo = hi - 1;
                 const auto& k0 = keys[lo];
                 const auto& k1 = keys[hi];
@@ -336,7 +351,8 @@ protected:
             else
             {
                 size_t hi = 0;
-                while (hi < keys.size() && keys[hi].time < clipTime) ++hi;
+                while (hi < keys.size() && keys[hi].time <= clipTime)
+                    ++hi;
                 const auto& k0 = keys[hi - 1];
                 const auto& k1 = keys[hi];
                 const float a = std::clamp((clipTime - k0.time) / std::max(1e-6f, k1.time - k0.time), 0.0f, 1.0f);
@@ -430,7 +446,8 @@ protected:
         const AAnim::AnimationClip& clip,
         float clipTime,
         uint32_t skinJointCount,
-        const BlendFrom* blend = nullptr)
+        const BlendFrom* blend = nullptr,
+        uint32_t sourceSkeletonId = kSourceSkeletonId)
     {
         m_DataStore.Initialize(m_Device.get());
         m_DataStore.BeginFrame(0);
@@ -450,10 +467,9 @@ protected:
         EXPECT_TRUE(node.Build(srcSkel, tgtSkel));
 
         // Asset-load uploads.
-        const GUID rigGuid = map.GetGUID();
-        const GUID clipGuid = clip.GetGUID();
-        uint32_t rigPairIdx = m_DataStore.EnsureRigPairUploaded(rigGuid, node, srcSkel, tgtSkel, skinJointCount);
-        uint32_t clipIdx    = m_DataStore.EnsureClipUploaded(clipGuid, clip);
+        const RetargetRigPairKey pair{map.GetGUID(), sourceSkeletonId, 1, kTargetSkeletonId, 1};
+        uint32_t rigPairIdx = m_DataStore.EnsureRigPairUploaded(pair, node, tgtSkel, skinJointCount);
+        uint32_t clipIdx    = m_DataStore.EnsureClipUploaded(clip.GetGUID(), clip, sourceSkeletonId, 1, srcSkel);
         EXPECT_NE(rigPairIdx, kRetargetInvalidIndex);
         EXPECT_NE(clipIdx,    kRetargetInvalidIndex);
 
@@ -463,22 +479,38 @@ protected:
         chars[0].clipHeaderIdx = clipIdx;
         chars[0].clipTime = clipTime;
         chars[0].paletteOffset = 0;
+        chars[0].paletteJointCount = skinJointCount;
         if (blend)
         {
-            chars[0].prevClipHeaderIdx = m_DataStore.EnsureClipUploaded(blend->Clip->GetGUID(), *blend->Clip);
+            chars[0].prevClipHeaderIdx =
+                m_DataStore.EnsureClipUploaded(blend->Clip->GetGUID(), *blend->Clip, sourceSkeletonId, 1, srcSkel);
             EXPECT_NE(chars[0].prevClipHeaderIdx, kRetargetInvalidIndex);
             chars[0].prevClipTime = blend->Time;
             chars[0].blendAlpha = blend->Alpha;
         }
+        const std::vector<float> packed = DispatchCharacters(chars, skinJointCount, {});
+        using namespace GameEngine::Engine::Renderer::BonePaletteLayout;
+        std::vector<float> result(skinJointCount * 16);
+        for (uint32_t j = 0; j < skinJointCount; ++j)
+        {
+            UnpackRowsToMat4(packed.data() + j * kFloatsPerBone,
+                             result.data() + j * 16);
+        }
+        return result;
+    }
+
+    // Runs RetargetFullPass for `chars` over an atlas of `atlasBones` bones that starts as
+    // `initialRows` (packed mat3x4 rows; zeros when empty), and returns the atlas rows it reads back.
+    std::vector<float> DispatchCharacters(const std::vector<GPURetargetCharacterParams>& chars, uint32_t atlasBones,
+                                          const std::vector<float>& initialRows)
+    {
         m_DataStore.AppendCharacterParams(chars);
-        m_DataStore.FlushIfDirty();
 
         // Atlas readback buffer. Storage layout is mat3x4 (3 vec4 rows per
         // bone = 48 bytes), see Engine/Include/Engine/Rendering/
         // BonePaletteLayout.h.
-        const size_t atlasBytes = static_cast<size_t>(skinJointCount)
-                                * GameEngine::Engine::Renderer::BonePaletteLayout::kFloatsPerBone
-                                * sizeof(float);
+        using namespace GameEngine::Engine::Renderer::BonePaletteLayout;
+        const size_t atlasBytes = static_cast<size_t>(atlasBones) * kFloatsPerBone * sizeof(float);
         BufferDesc atlasDesc{};
         atlasDesc.size = atlasBytes;
         atlasDesc.usage = static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::TransferSrc | BufferUsage::TransferDst);
@@ -487,84 +519,34 @@ protected:
         atlasDesc.debugName = "RetargetParityAtlas";
         BufferHandle atlasBuf = m_Device->CreateBuffer(atlasDesc);
         EXPECT_TRUE(atlasBuf.IsValid());
-        std::vector<uint8_t> zeros(atlasBytes, 0);
-        m_Device->UpdateBuffer(atlasBuf, 0, atlasBytes, zeros.data());
+        std::vector<float> initial = initialRows;
+        initial.resize(atlasBones * kFloatsPerBone, 0.0f);
+        m_Device->UpdateBuffer(atlasBuf, 0, atlasBytes, initial.data());
 
-        // Pipeline.
-        DescriptorSetLayoutDesc set0{};
-        set0.debugName = "RetargetParity_Set0";
-        for (uint32_t i = 0; i < 4; ++i)
+        RetargetFullPass pass;
+        pass.SetComputeShader(m_ShaderSpirv);
+        pass.SetDataStore(&m_DataStore);
         {
-            DescriptorBinding b{};
-            b.binding = i;
-            b.type = DescriptorType::StorageBuffer;
-            b.count = 1;
-            b.shaderStages = kShaderStageCompute;
-            set0.bindings.push_back(b);
+            constexpr uint32_t kUploadRingFrames = 2;
+            constexpr uint64_t kUploadRingBytes = 64 * 1024;
+            RG::RGResourcePool persistent(m_Device.get());
+            RG::RGTransientPool transient(m_Device.get());
+            RG::RGUploadRing upload(m_Device.get(), kUploadRingFrames, kUploadRingBytes);
+            RG::RGFrame frame(m_Device.get(), &persistent, &transient, &upload);
+            frame.BeginFrame(0);
+            pass.Declare(frame, frame.ImportExternalBuffer("SkinPaletteAtlas", atlasBuf, atlasBytes));
+            EXPECT_EQ(frame.Graph().PassCount(), 1u) << "RetargetFullPass declared no pass";
+            frame.Execute();
+            m_Device->WaitForIdle();
         }
-        PipelineDesc pd{};
-        pd.type = PipelineType::Compute;
-        pd.debugName = "RetargetParityPipeline";
-        pd.computeShader = m_ShaderSpirv;
-        pd.descriptorSetLayouts.push_back(set0);
-        pd.pushConstantSize = sizeof(uint32_t);
-        pd.pushConstantStagesMask = kShaderStageCompute;
 
-        PipelineHandle pipe = m_Device->CreatePipeline(pd);
-        EXPECT_NE(pipe, PipelineHandle{});
-
-        DescriptorSetDesc dsDesc{};
-        dsDesc.layout = set0;
-        dsDesc.debugName = "RetargetParity_DS0";
-        DescriptorSetHandle ds = m_Device->CreateDescriptorSet(dsDesc);
-
-        auto bindSSBO = [&](uint32_t binding, BufferHandle buf, size_t offset, size_t size) {
-            DescriptorSetUpdate upd{};
-            upd.binding = binding;
-            upd.type = DescriptorType::StorageBuffer;
-            upd.buffers = {buf};
-            upd.bufferOffsets = {offset};
-            upd.bufferRanges = {size};
-            m_Device->UpdateDescriptorSet(ds, upd);
-        };
-        bindSSBO(0, m_DataStore.GetClipBuffer(),  0, m_DataStore.GetClipUsedBytes());
-        bindSSBO(1, m_DataStore.GetRigBuffer(),   0, m_DataStore.GetRigUsedBytes());
-        bindSSBO(2, m_DataStore.GetCharsBuffer(), 0, m_DataStore.GetCharsUsedBytes());
-        bindSSBO(3, atlasBuf, 0, atlasBytes);
-
-        auto cl = m_Device->CreateCommandList(IDevice::QueueType::Compute);
-        cl->Begin();
-        cl->SetPipeline(pipe);
-        cl->BindDescriptorSet(0, ds, pipe);
-        uint32_t characterCount = 1;
-        cl->SetPushConstants(characterCount);
-        cl->Dispatch(1, 1, 1);
-        cl->End();
-
-        std::vector<CommandList*> lists{cl.get()};
-        m_Device->ExecuteCommandLists(lists);
-        m_Device->WaitForIdle();
-
-        // Read back the packed mat3x4 form (12 floats/bone) and unpack to
-        // the canonical mat4 layout (16 floats/bone) so the parity
-        // comparison stays expressed in mat4 terms — keeps the existing
-        // CPU reference path unchanged.
-        using namespace GameEngine::Engine::Renderer::BonePaletteLayout;
-        std::vector<float> packed(skinJointCount * kFloatsPerBone);
+        std::vector<float> packed(atlasBones * kFloatsPerBone);
         void* mapped = m_Device->MapBuffer(atlasBuf);
         if (mapped) std::memcpy(packed.data(), mapped, atlasBytes);
         m_Device->UnmapBuffer(atlasBuf);
 
-        std::vector<float> result(skinJointCount * 16);
-        for (uint32_t j = 0; j < skinJointCount; ++j)
-        {
-            UnpackRowsToMat4(packed.data() + j * kFloatsPerBone,
-                             result.data() + j * 16);
-        }
-
         m_Device->DestroyBuffer(atlasBuf);
-        m_Device->DestroyPipeline(pipe);
-        return result;
+        return packed;
     }
 
     // One crossfade dispatch against the CPU reference `expected`. The data store keeps the
@@ -601,6 +583,31 @@ protected:
         return ComputeCPUReference(srcSkel, tgtSkel, *srcRig, *tgtRig, *map, clip, clipTime);
     }
 
+    // Plays `clip` on two four-bone chains of root, hips, spine and head, whose hips rest 1 m above the root, and
+    // expects the CPU atlas on the GPU with the hips at that height.
+    void ExpectHipsAtTheirRestHeight(const AAnim::AnimationClip& clip)
+    {
+        constexpr uint32_t kHipBone = 1;
+        auto srcSkel = MakeChainSkeleton(4);
+        auto tgtSkel = MakeChainSkeleton(4);
+        SetScaledRest(srcSkel, 0, Mathematics::Quaternion::Identity(), Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+        SetScaledRest(tgtSkel, 0, Mathematics::Quaternion::Identity(), Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+        const std::vector<AAnim::HumanBone> canon = {AAnim::HumanBone::None, AAnim::HumanBone::Hips,
+                                                     AAnim::HumanBone::Spine, AAnim::HumanBone::Head};
+        auto rig = MakeRig(canon, std::vector<Mathematics::Quaternion>(4, Mathematics::Quaternion::Identity()));
+        auto map = MakeMap();
+
+        const auto cpu = ComputeCPUReference(srcSkel, tgtSkel, *rig, *rig, *map, clip, 0.5f);
+        const auto gpu = DispatchGPU(srcSkel, tgtSkel, *rig, *rig, *map, clip, 0.5f, 4);
+        ExpectAtlasMatches(cpu, gpu);
+
+        // The skin matrix times the bind pose is the hips' model-space transform.
+        ASSERT_EQ(gpu.size(), 4u * 16u);
+        const glm::mat4 skin = glm::make_mat4(&gpu[kHipBone * 16]);
+        const glm::mat4 bind = glm::make_mat4(&tgtSkel.BindPose[kHipBone * 16]);
+        EXPECT_NEAR(glm::vec3(skin * bind[3]).y, 1.0f, 1e-4f);
+    }
+
     // -- Comparison ----------------------------------------------------
 
     void ExpectAtlasMatches(const std::vector<float>& cpu,
@@ -617,11 +624,6 @@ protected:
         }
     }
 
-    std::unique_ptr<IDevice> m_Device;
-    std::vector<uint8_t> m_ShaderSpirv;
-    RetargetGPUDataStore m_DataStore;
-
-private:
     static std::vector<uint8_t> LoadShader(const char* name)
     {
         namespace fs = std::filesystem;
@@ -643,6 +645,10 @@ private:
         }
         return {};
     }
+
+    std::unique_ptr<IDevice> m_Device;
+    std::vector<uint8_t> m_ShaderSpirv;
+    RetargetGPUDataStore m_DataStore;
 };
 
 // ---------------------------------------------------------------------------
@@ -931,8 +937,8 @@ TEST_F(RetargetGPUParityTest, CrossfadeBlendsTheHipTranslation)
 
 TEST_F(RetargetGPUParityTest, CrossfadeBelowZeroWeightClampsLikeTheCpu)
 {
-    // AnimatorRef::BlendAlpha has no bounds (a BlendTime written directly can be negative);
-    // BlendLocalPoses clamps the weight for rotations and translations alike.
+    // A weight below 0 given straight to both paths: BlendLocalPoses clamps the weight for rotations and
+    // translations alike.
     if (!HasDevice()) GTEST_SKIP() << "No Vulkan device available";
     if (!HasShader()) GTEST_SKIP() << "retarget_full.comp.spv not found";
     auto current = MakeRotationAndHipClip(1, Mathematics::Quaternion::Identity(), AboutX(60.0f),
@@ -944,7 +950,7 @@ TEST_F(RetargetGPUParityTest, CrossfadeBelowZeroWeightClampsLikeTheCpu)
 
 TEST_F(RetargetGPUParityTest, CrossfadeAboveFullWeightClampsLikeTheCpu)
 {
-    // A BlendTime written past the duration gives a weight above 1; it clamps as on the CPU.
+    // A weight above 1 given straight to both paths clamps as on the CPU.
     if (!HasDevice()) GTEST_SKIP() << "No Vulkan device available";
     if (!HasShader()) GTEST_SKIP() << "retarget_full.comp.spv not found";
     auto current = MakeRotationAndHipClip(1, Mathematics::Quaternion::Identity(), AboutX(60.0f),
@@ -994,3 +1000,529 @@ TEST_F(RetargetGPUParityTest, HipsUnderScaledRootKeepTheirRestHeight)
     const glm::vec3 hips(skin * bind[3]);
     EXPECT_NEAR(hips.y, kRootScale, 1e-4f);
 }
+
+// ---------------------------------------------------------------------------
+// Scenario 5c — a clip without a translation channel for the hips.
+// The CPU path plays the clip on the source skeleton, so the hips stand at
+// their rest translation. The GPU must not drop them to the root, both when
+// the clip has no translation channel at all and when another bone has one.
+// ---------------------------------------------------------------------------
+
+TEST_F(RetargetGPUParityTest, AClipWithoutTranslationsLeavesTheHipsAtTheirRestHeight)
+{
+    if (!HasDevice())
+        GTEST_SKIP() << "No Vulkan device available";
+    if (!HasShader())
+        GTEST_SKIP() << "retarget_full.comp.spv not found";
+
+    const auto clip = MakeRotationClip(2, Mathematics::Quaternion::Identity(), AboutX(30.0f), 1.0f);
+    ExpectHipsAtTheirRestHeight(*clip);
+}
+
+TEST_F(RetargetGPUParityTest, AClipThatMovesAnotherBoneLeavesTheHipsAtTheirRestHeight)
+{
+    if (!HasDevice())
+        GTEST_SKIP() << "No Vulkan device available";
+    if (!HasShader())
+        GTEST_SKIP() << "retarget_full.comp.spv not found";
+
+    // The hips have turn keys only; the spine has place keys.
+    const auto clip = MakeRotationAndHipClip(1, Mathematics::Quaternion::Identity(), AboutX(20.0f),
+                                             glm::vec3(0.0f, 1.0f, 0.0f), glm::vec3(0.1f, 1.0f, 0.0f), 1.0f, 2);
+    ExpectHipsAtTheirRestHeight(*clip);
+}
+
+TEST_F(RetargetGPUParityTest, AClipThatDoesNotKeyTheHipsLeavesThemAtTheirRestHeight)
+{
+    if (!HasDevice())
+        GTEST_SKIP() << "No Vulkan device available";
+    if (!HasShader())
+        GTEST_SKIP() << "retarget_full.comp.spv not found";
+
+    // The hips have no channel; the spine has turn and place keys.
+    const auto clip = MakeRotationAndHipClip(2, Mathematics::Quaternion::Identity(), AboutX(20.0f),
+                                             glm::vec3(0.0f, 1.0f, 0.0f), glm::vec3(0.1f, 1.0f, 0.0f), 1.0f, 2);
+    ExpectHipsAtTheirRestHeight(*clip);
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 5d — a bone that the clip moves but does not turn.
+// The spine rests turned 20 degrees and has place keys only. The CPU path
+// keeps its rest turn; the GPU upload must not give it an identity turn.
+// ---------------------------------------------------------------------------
+
+TEST_F(RetargetGPUParityTest, ABoneWithPlaceKeysOnlyKeepsItsRestTurn)
+{
+    if (!HasDevice())
+        GTEST_SKIP() << "No Vulkan device available";
+    if (!HasShader())
+        GTEST_SKIP() << "retarget_full.comp.spv not found";
+
+    auto skeleton = MakeChainSkeleton(3);
+    SetScaledRest(skeleton, 1, AboutX(20.0f), Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+    auto target = skeleton;
+    const std::vector<AAnim::HumanBone> canon = {AAnim::HumanBone::Hips, AAnim::HumanBone::Spine,
+                                                 AAnim::HumanBone::Head};
+    auto rig = MakeRig(canon, std::vector<Mathematics::Quaternion>(3, Mathematics::Quaternion::Identity()));
+    auto map = MakeMap();
+    // The hips turn at their rest; the spine has place keys only.
+    const auto clip = MakeRotationAndHipClip(0, Mathematics::Quaternion::Identity(), Mathematics::Quaternion::Identity(),
+                                             glm::vec3(0.0f, 1.0f, 0.0f), glm::vec3(0.0f, 1.2f, 0.0f), 1.0f, 1);
+
+    const auto cpu = ComputeCPUReference(skeleton, target, *rig, *rig, *map, *clip, 0.5f);
+    const auto gpu = DispatchGPU(skeleton, target, *rig, *rig, *map, *clip, 0.5f, 3);
+    ExpectAtlasMatches(cpu, gpu);
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 5e — a lid outside both maps under the head.
+// The lids have one name and rest on other axes. The clip turns the source
+// lid 30 degrees; the target lid makes that turn in model space on both paths.
+// ---------------------------------------------------------------------------
+
+TEST_F(RetargetGPUParityTest, ALidUnderTheHeadTurnsAsOnTheCpu)
+{
+    if (!HasDevice())
+        GTEST_SKIP() << "No Vulkan device available";
+    if (!HasShader())
+        GTEST_SKIP() << "retarget_full.comp.spv not found";
+
+    constexpr uint32_t kLid = 3;
+    const Mathematics::Quaternion sourceLidRest(glm::angleAxis(glm::radians(90.0f), glm::vec3(0, 1, 0)));
+    const Mathematics::Quaternion targetLidRest(glm::angleAxis(glm::radians(40.0f), glm::vec3(0, 0, 1)));
+    auto srcSkel = MakeChainSkeleton(4);
+    auto tgtSkel = MakeChainSkeleton(4);
+    SetScaledRest(srcSkel, kLid, sourceLidRest, Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+    SetScaledRest(tgtSkel, kLid, targetLidRest, Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+    for (AAnim::SkeletonData* skeleton : {&srcSkel, &tgtSkel})
+    {
+        skeleton->BoneNames = {"Hips", "Spine", "Head", "lid"};
+        skeleton->BuildBoneNameLookup();
+    }
+    auto rig = MakeRig({AAnim::HumanBone::Hips, AAnim::HumanBone::Spine, AAnim::HumanBone::Head, AAnim::HumanBone::None},
+                       std::vector<Mathematics::Quaternion>(4, Mathematics::Quaternion::Identity()));
+    auto map = MakeMap();
+    const glm::quat turn = AboutX(30.0f).GetGLM();
+    auto clip = MakeRotationClip(kLid, sourceLidRest, Mathematics::Quaternion(sourceLidRest.GetGLM() * turn), 1.0f);
+
+    const auto cpu = ComputeCPUReference(srcSkel, tgtSkel, *rig, *rig, *map, *clip, 1.0f);
+    const auto gpu = DispatchGPU(srcSkel, tgtSkel, *rig, *rig, *map, *clip, 1.0f, 4);
+    ExpectAtlasMatches(cpu, gpu);
+
+    // The parents rest unturned, so the source lid turns by rest * turn * inverse(rest) in model space.
+    ASSERT_EQ(gpu.size(), 4u * 16u);
+    const glm::mat4 skin = glm::make_mat4(&gpu[kLid * 16]);
+    const glm::mat4 bind = glm::make_mat4(&tgtSkel.BindPose[kLid * 16]);
+    const glm::quat model = glm::quat_cast(glm::mat3(skin * bind));
+    const glm::quat expected = sourceLidRest.GetGLM() * turn * glm::inverse(sourceLidRest.GetGLM()) * targetLidRest.GetGLM();
+    EXPECT_NEAR(std::abs(glm::dot(glm::normalize(model), expected)), 1.0f, 1e-5f);
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 5b — turned bones above the hips that the clip turns.
+// The source hips sit under two ancestors: a root that rests turned with a
+// non-uniform scale, and a bone that rests turned on another axis, which the
+// clip turns further. The target root rests turned on a third axis. The hips'
+// translation goes up the source ancestors as the clip turns them and down the
+// target root's rest, so the shader must read the exported map in the CPU's order.
+// ---------------------------------------------------------------------------
+
+TEST_F(RetargetGPUParityTest, HipsUnderTurnedBonesThatTheClipTurnsMatchTheCpu)
+{
+    if (!HasDevice())
+        GTEST_SKIP() << "No Vulkan device available";
+    if (!HasShader())
+        GTEST_SKIP() << "retarget_full.comp.spv not found";
+
+    constexpr uint32_t kHipBone = 2;
+    const Mathematics::Quaternion lowerRest(glm::angleAxis(glm::radians(50.0f), glm::vec3(0, 1, 0)));
+    auto srcSkel = MakeChainSkeleton(5);
+    auto tgtSkel = MakeChainSkeleton(5);
+    SetScaledRest(srcSkel, 0, AboutX(-90.0f), Mathematics::Vector3(1.0f, 2.0f, 0.5f));
+    SetScaledRest(srcSkel, 1, lowerRest, Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+    SetScaledRest(tgtSkel, 0, Mathematics::Quaternion(glm::angleAxis(glm::radians(60.0f), glm::vec3(0, 0, 1))),
+                  Mathematics::Vector3(1.0f, 1.0f, 1.0f));
+
+    const std::vector<AAnim::HumanBone> canon = {AAnim::HumanBone::None, AAnim::HumanBone::None, AAnim::HumanBone::Hips,
+                                                 AAnim::HumanBone::Spine, AAnim::HumanBone::Head};
+    const std::vector<Mathematics::Quaternion> Q(5, Mathematics::Quaternion::Identity());
+    auto srcRig = MakeRig(canon, Q);
+    auto tgtRig = MakeRig(canon, Q);
+    auto map = MakeMap();
+
+    // The clip turns the lower source ancestor 40 degrees about X from its rest and moves the hips.
+    auto clip = MakeRotationAndHipClip(1, lowerRest, Mathematics::Quaternion(AboutX(40.0f).GetGLM() * lowerRest.GetGLM()),
+                                       glm::vec3(0.1f, 0.9f, 0.2f), glm::vec3(0.15f, 1.0f, 0.3f), 1.0f, kHipBone);
+
+    auto cpu = ComputeCPUReference(srcSkel, tgtSkel, *srcRig, *tgtRig, *map, *clip, 0.5f);
+    // A plain pair goes first, so the pair under test lies in a later block and its offsets do not start at zero.
+    auto plain = MakeChainSkeleton(5);
+    DispatchGPU(plain, tgtSkel, *srcRig, *tgtRig, *map, *clip, 0.5f, 5, nullptr, kSourceSkeletonId + 10);
+    auto gpu = DispatchGPU(srcSkel, tgtSkel, *srcRig, *tgtRig, *map, *clip, 0.5f, 5);
+    ExpectAtlasMatches(cpu, gpu);
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 6 — one map, two source skeletons.
+// A character plays a clip of source A under a map, then one of source B,
+// whose Spine rests 60 degrees turned and whose rig turns it back. The upload
+// for B is its own rig pair, so the GPU matches the CPU reference of B.
+// ---------------------------------------------------------------------------
+
+TEST_F(RetargetGPUParityTest, OneMapWithTwoSourceSkeletonsUploadsARigPairForEach)
+{
+    if (!HasDevice()) GTEST_SKIP() << "No Vulkan device available";
+    if (!HasShader()) GTEST_SKIP() << "retarget_full.comp.spv not found";
+
+    const std::vector<AAnim::HumanBone> canon = {AAnim::HumanBone::Hips, AAnim::HumanBone::Spine,
+                                                 AAnim::HumanBone::Head};
+    const Mathematics::Quaternion spineRest(glm::angleAxis(glm::radians(60.0f), glm::vec3(0, 0, 1)));
+    auto sourceA = MakeChainSkeleton(3);
+    auto sourceB = MakeChainSkeleton(3);
+    SetRestRotation(sourceB, 1, spineRest);
+    auto target = MakeChainSkeleton(3);
+    auto rigA = MakeRig(canon, std::vector<Mathematics::Quaternion>(3, Mathematics::Quaternion::Identity()));
+    auto rigB = MakeRig(canon, {Mathematics::Quaternion::Identity(), AAnim::Inverse(spineRest),
+                                Mathematics::Quaternion::Identity()});
+    auto targetRig = MakeRig(canon, std::vector<Mathematics::Quaternion>(3, Mathematics::Quaternion::Identity()));
+    auto map = MakeMap();
+    auto clipA = MakeRotationClip(1, Mathematics::Quaternion::Identity(), AboutX(30.0f), 1.0f);
+    auto clipB = MakeRotationClip(1, spineRest, spineRest * AboutX(30.0f), 1.0f);
+
+    DispatchGPU(sourceA, target, *rigA, *targetRig, *map, *clipA, 0.5f, 3, nullptr, kSourceSkeletonId);
+    const auto cpu = ComputeCPUReference(sourceB, target, *rigB, *targetRig, *map, *clipB, 0.5f);
+    const auto gpu = DispatchGPU(sourceB, target, *rigB, *targetRig, *map, *clipB, 0.5f, 3, nullptr,
+                                 kSourceSkeletonId + 10);
+    ExpectAtlasMatches(cpu, gpu);
+}
+
+// The packed atlas rows of `bones` bones, each element `value`.
+std::vector<float> FilledRows(uint32_t bones, float value)
+{
+    return std::vector<float>(bones * GameEngine::Engine::Renderer::BonePaletteLayout::kFloatsPerBone, value);
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 7 — two targets under one map, then a CPU palette.
+// Characters with 60 and 3 skin joints take slots in that order; a palette
+// that the CPU uploads follows them. The dispatch leaves its rows unchanged.
+// ---------------------------------------------------------------------------
+
+TEST_F(RetargetGPUParityTest, TwoTargetsOfOneMapLeaveTheNextPaletteUnchanged)
+{
+    if (!HasDevice()) GTEST_SKIP() << "No Vulkan device available";
+    if (!HasShader()) GTEST_SKIP() << "retarget_full.comp.spv not found";
+
+    using namespace GameEngine::Engine::Renderer::BonePaletteLayout;
+    constexpr uint32_t kWide = 60;
+    constexpr uint32_t kNarrow = 3;
+    constexpr float kUploaded = 7.0f;
+    const std::vector<AAnim::HumanBone> canon = {AAnim::HumanBone::Hips, AAnim::HumanBone::Spine,
+                                                 AAnim::HumanBone::Head};
+    auto source = MakeChainSkeleton(3);
+    auto wide = MakeChainSkeleton(kWide);
+    auto narrow = MakeChainSkeleton(kNarrow);
+    auto rig = MakeRig(canon, std::vector<Mathematics::Quaternion>(3, Mathematics::Quaternion::Identity()));
+    auto map = MakeMap();
+    auto clip = MakeRotationClip(1, Mathematics::Quaternion::Identity(), AboutX(30.0f), 1.0f);
+
+    m_DataStore.Initialize(m_Device.get());
+    m_DataStore.BeginFrame(0);
+    const auto upload = [&](AAnim::SkeletonData& target, uint32_t targetId, uint32_t joints)
+    {
+        AAnim::RetargetNode node;
+        node.Configure(nullptr, rig.get(), rig.get(), map.get());
+        EXPECT_TRUE(node.Build(source, target));
+        return m_DataStore.EnsureRigPairUploaded({map->GetGUID(), kSourceSkeletonId, 1, targetId, 1}, node, target,
+                                                 joints);
+    };
+    const uint32_t clipIdx = m_DataStore.EnsureClipUploaded(clip->GetGUID(), *clip, kSourceSkeletonId, 1, source);
+    std::vector<GPURetargetCharacterParams> chars(2);
+    chars[0].rigPairHeaderIdx = upload(wide, 2, kWide);
+    chars[0].paletteOffset = 0;
+    chars[0].paletteJointCount = kWide;
+    chars[1].rigPairHeaderIdx = upload(narrow, 3, kNarrow);
+    chars[1].paletteOffset = kWide;
+    chars[1].paletteJointCount = kNarrow;
+    for (auto& character : chars)
+    {
+        ASSERT_NE(character.rigPairHeaderIdx, kRetargetInvalidIndex);
+        character.clipHeaderIdx = clipIdx;
+        character.clipTime = 0.5f;
+    }
+
+    std::vector<float> initial = FilledRows(kWide + kNarrow, 0.0f);
+    const std::vector<float> uploaded = FilledRows(kNarrow, kUploaded);
+    initial.insert(initial.end(), uploaded.begin(), uploaded.end());
+    const std::vector<float> rows = DispatchCharacters(chars, kWide + 2 * kNarrow, initial);
+    const std::vector<float> after(rows.begin() + (kWide + kNarrow) * kFloatsPerBone, rows.end());
+    EXPECT_EQ(after, uploaded) << "a dispatch wrote into the palette after the two characters";
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 8 — a rig pair with more joints than the slot.
+// The kernel writes no more rows than the character's slot holds, so the
+// slot after it keeps its rows.
+// ---------------------------------------------------------------------------
+
+TEST_F(RetargetGPUParityTest, ACharacterWritesNoRowPastItsSlot)
+{
+    if (!HasDevice()) GTEST_SKIP() << "No Vulkan device available";
+    if (!HasShader()) GTEST_SKIP() << "retarget_full.comp.spv not found";
+
+    using namespace GameEngine::Engine::Renderer::BonePaletteLayout;
+    constexpr uint32_t kRigJoints = 6;
+    constexpr uint32_t kSlotJoints = 3;
+    constexpr float kNeighbor = 7.0f;
+    const std::vector<AAnim::HumanBone> canon = {AAnim::HumanBone::Hips, AAnim::HumanBone::Spine,
+                                                 AAnim::HumanBone::Head};
+    auto source = MakeChainSkeleton(3);
+    auto target = MakeChainSkeleton(kRigJoints);
+    auto rig = MakeRig(canon, std::vector<Mathematics::Quaternion>(3, Mathematics::Quaternion::Identity()));
+    auto map = MakeMap();
+    auto clip = MakeRotationClip(1, Mathematics::Quaternion::Identity(), AboutX(30.0f), 1.0f);
+
+    m_DataStore.Initialize(m_Device.get());
+    m_DataStore.BeginFrame(0);
+    AAnim::RetargetNode node;
+    node.Configure(nullptr, rig.get(), rig.get(), map.get());
+    ASSERT_TRUE(node.Build(source, target));
+    std::vector<GPURetargetCharacterParams> chars(1);
+    chars[0].rigPairHeaderIdx = m_DataStore.EnsureRigPairUploaded(
+        {map->GetGUID(), kSourceSkeletonId, 1, kTargetSkeletonId, 1}, node, target, kRigJoints);
+    chars[0].clipHeaderIdx = m_DataStore.EnsureClipUploaded(clip->GetGUID(), *clip, kSourceSkeletonId, 1, source);
+    chars[0].clipTime = 0.5f;
+    chars[0].paletteOffset = 0;
+    chars[0].paletteJointCount = kSlotJoints;
+    ASSERT_NE(chars[0].rigPairHeaderIdx, kRetargetInvalidIndex);
+
+    std::vector<float> initial = FilledRows(kSlotJoints, 0.0f);
+    const std::vector<float> neighbor = FilledRows(kRigJoints - kSlotJoints, kNeighbor);
+    initial.insert(initial.end(), neighbor.begin(), neighbor.end());
+    const std::vector<float> rows = DispatchCharacters(chars, kRigJoints, initial);
+    const std::vector<float> after(rows.begin() + kSlotJoints * kFloatsPerBone, rows.end());
+    EXPECT_EQ(after, neighbor) << "the dispatch wrote past the character's slot";
+    EXPECT_NE(std::vector<float>(rows.begin(), rows.begin() + kSlotJoints * kFloatsPerBone),
+              FilledRows(kSlotJoints, 0.0f))
+        << "premise: the dispatch writes the character's own slot";
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 9 — a channel whose stored bone is not the bone of its name.
+// The source skeleton names its bones; the clip's channel is named Spine
+// but stores index 2. The GPU drives the Spine, as the CPU sampler binds
+// the channel by its name, so it matches a clip stored at the Spine.
+// ---------------------------------------------------------------------------
+
+TEST_F(RetargetGPUParityTest, AChannelDrivesTheBoneOfItsNameAsOnTheCpu)
+{
+    if (!HasDevice()) GTEST_SKIP() << "No Vulkan device available";
+    if (!HasShader()) GTEST_SKIP() << "retarget_full.comp.spv not found";
+
+    const std::vector<AAnim::HumanBone> canon = {AAnim::HumanBone::Hips, AAnim::HumanBone::Spine,
+                                                 AAnim::HumanBone::Head};
+    auto source = MakeChainSkeleton(3);
+    source.BoneNames = {"Hips", "Spine", "Head"};
+    source.BuildBoneNameLookup();
+    auto target = MakeChainSkeleton(3);
+    auto rig = MakeRig(canon, std::vector<Mathematics::Quaternion>(3, Mathematics::Quaternion::Identity()));
+    auto map = MakeMap();
+    auto atSpine = MakeRotationClip(1, Mathematics::Quaternion::Identity(), AboutX(30.0f), 1.0f);
+    auto named = MakeRotationClip(2, Mathematics::Quaternion::Identity(), AboutX(30.0f), 1.0f);
+    std::vector<AAnim::AnimChannel> channels = named->GetChannels();
+    channels[0].targetName = "Spine";
+    channels[0].targetNameId = HashStringId("Spine");
+    named->SetChannelsAndDurationForTest(channels, 1.0f);
+
+    const auto cpu = ComputeCPUReference(source, target, *rig, *rig, *map, *atSpine, 0.5f);
+    const auto gpu = DispatchGPU(source, target, *rig, *rig, *map, *named, 0.5f, 3);
+    ExpectAtlasMatches(cpu, gpu);
+}
+
+#if defined(RENDERING_HAS_VULKAN) && RENDERING_HAS_VULKAN
+
+// Frames of retargeted bodies on a device that counts what the CPU writes to each buffer. The validation layer is on.
+// Each body has a map, a target skeleton and a clip of its own, so it adds one rig pair and one clip.
+class RetargetGPUUploadTest : public RetargetGPUParityTest
+{
+protected:
+    static constexpr const char* kClipBuffer = "RetargetClipBuf";
+    static constexpr const char* kRigBuffer = "RetargetRigBuf";
+
+    struct Body
+    {
+        std::unique_ptr<AAnim::RetargetMap> Map;
+        std::unique_ptr<AAnim::AnimationClip> Clip;
+        AAnim::SkeletonData Target;
+        float ClipTime = 0.0f;
+    };
+
+    void SetUp() override
+    {
+        auto device = std::make_unique<GameEngine::Tests::BufferWriteCountingDevice>();
+        DeviceDesc desc{};
+        desc.applicationName = "RetargetGPUUploadTest";
+        desc.preferredAPI = GraphicsAPI::Vulkan;
+        desc.enableDebugLayer = true;
+        desc.enableSwapchain = false;
+        if (!device->Initialize(desc))
+            return;
+        m_Counting = device.get();
+        m_Device = std::move(device);
+        m_Device->ResetValidationStats();
+        m_ShaderSpirv = LoadShader("retarget_full.comp.spv");
+        ASSERT_TRUE(m_DataStore.Initialize(m_Device.get()));
+        const std::vector<AAnim::HumanBone> canon = {AAnim::HumanBone::Hips, AAnim::HumanBone::Spine,
+                                                     AAnim::HumanBone::Head};
+        m_Rig = MakeRig(canon, std::vector<Mathematics::Quaternion>(3, Mathematics::Quaternion::Identity()));
+    }
+
+    void TearDown() override
+    {
+        const ValidationStats validation = m_Device ? m_Device->GetValidationStats() : ValidationStats{};
+        for (const auto& message : validation.Vuids)
+            EXPECT_FALSE(message.IsError) << message.Vuid << ": " << message.FirstMessage;
+        RetargetGPUParityTest::TearDown();
+    }
+
+    // A body whose clip turns the spine by `degrees` and lifts the hip over `seconds`, at the middle of the clip.
+    static Body MakeBody(float degrees, float seconds, uint32_t joints)
+    {
+        const glm::quat turned = glm::angleAxis(glm::radians(degrees), glm::vec3(1, 0, 0));
+        Body body;
+        body.Map = MakeMap();
+        body.Clip = MakeRotationAndHipClip(1, Mathematics::Quaternion::Identity(), Mathematics::Quaternion(turned),
+                                           glm::vec3(0.0f), glm::vec3(0.0f, degrees * 0.1f, 0.0f), seconds);
+        body.Target = MakeChainSkeleton(joints);
+        body.ClipTime = seconds * 0.5f;
+        return body;
+    }
+
+    // One frame of all bodies. Returns how many palettes differ from the CPU reference.
+    uint32_t WrongPalettesOfAFrame(std::vector<Body>& bodies)
+    {
+        using namespace GameEngine::Engine::Renderer::BonePaletteLayout;
+        m_Counting->ClearWrites();
+        m_DataStore.BeginFrame(m_Frame++);
+        std::vector<GPURetargetCharacterParams> chars;
+        uint32_t atlasBones = 0;
+        for (uint32_t index = 0; index < bodies.size(); ++index)
+        {
+            Body& body = bodies[index];
+            AAnim::RetargetNode node;
+            node.Configure(nullptr, m_Rig.get(), m_Rig.get(), body.Map.get());
+            EXPECT_TRUE(node.Build(m_Source, body.Target));
+            const uint32_t joints = body.Target.BoneCount;
+            GPURetargetCharacterParams character{};
+            character.rigPairHeaderIdx = m_DataStore.EnsureRigPairUploaded(
+                {body.Map->GetGUID(), kSourceSkeletonId, 1, kTargetSkeletonId + index, 1}, node, body.Target, joints);
+            character.clipHeaderIdx =
+                m_DataStore.EnsureClipUploaded(body.Clip->GetGUID(), *body.Clip, kSourceSkeletonId, 1, m_Source);
+            character.clipTime = body.ClipTime;
+            character.paletteOffset = atlasBones;
+            character.paletteJointCount = joints;
+            chars.push_back(character);
+            atlasBones += joints;
+        }
+
+        const std::vector<float> rows = DispatchCharacters(chars, atlasBones, {});
+        uint32_t wrong = 0;
+        for (uint32_t index = 0; index < bodies.size(); ++index)
+        {
+            Body& body = bodies[index];
+            const std::vector<float> expected =
+                ComputeCPUReference(m_Source, body.Target, *m_Rig, *m_Rig, *body.Map, *body.Clip, body.ClipTime);
+            bool right = true;
+            for (uint32_t joint = 0; joint < body.Target.BoneCount; ++joint)
+            {
+                float actual[16];
+                UnpackRowsToMat4(rows.data() + (chars[index].paletteOffset + joint) * kFloatsPerBone, actual);
+                for (uint32_t element = 0; element < 16; ++element)
+                    right &= std::fabs(actual[element] - expected[joint * 16 + element]) <= kTolerance;
+            }
+            wrong += right ? 0u : 1u;
+        }
+        return wrong;
+    }
+
+    void ExpectWrites(const char* buffer, uint32_t calls, size_t bytes) const
+    {
+        const auto writes = m_Counting->WritesTo(buffer);
+        std::printf("[frame-count] frame %u: %s %u writes, %zu bytes\n", m_Frame, buffer, writes.Calls, writes.Bytes);
+        EXPECT_EQ(writes.Calls, calls) << buffer;
+        EXPECT_EQ(writes.Bytes, bytes) << buffer;
+    }
+
+    // The chains reach 60 units from the root, where one step of a float is 4e-6 and the kernel composes 60 joints.
+    static constexpr float kTolerance = 5e-4f;
+
+    // The validation layer also checks the barriers of the copy into a grown buffer. It reads the shader accesses only
+    // with ordinary descriptor sets.
+    GameEngine::Testing::ScopedEnvVar m_SyncValidation{"GE_VK_SYNC_VALIDATION", "1"};
+    GameEngine::Testing::ScopedEnvVar m_NoValidationAssert{"GE_VK_VALIDATION_ASSERT", "0"};
+    GameEngine::Testing::ScopedEnvVar m_OrdinarySets{"GE_VK_USE_DESCRIPTOR_BUFFER", "0"};
+    GameEngine::Testing::ScopedEnvVar m_ShaderAccesses{"VK_KHRONOS_VALIDATION_SYNCVAL_SHADER_ACCESSES_HEURISTIC", "1"};
+    GameEngine::Tests::BufferWriteCountingDevice* m_Counting = nullptr;
+    AAnim::SkeletonData m_Source = MakeChainSkeleton(3);
+    std::unique_ptr<AAnim::HumanoidRig> m_Rig;
+    uint32_t m_Frame = 0;
+};
+
+// Ten rig pairs and ten clips that start in one frame are one write to each buffer. One pair and one clip more write
+// their own bytes, and a frame with nothing new writes no byte.
+TEST_F(RetargetGPUUploadTest, AFrameWritesTheClipAndRigBuffersOnceAndOnlyWhatIsNew)
+{
+    if (!HasDevice()) GTEST_SKIP() << "No Vulkan device available";
+    if (!HasShader()) GTEST_SKIP() << "retarget_full.comp.spv not found";
+
+    std::vector<Body> bodies;
+    for (uint32_t index = 0; index < 10; ++index)
+        bodies.push_back(MakeBody(5.0f + static_cast<float>(index), 1.0f, 3));
+    EXPECT_EQ(WrongPalettesOfAFrame(bodies), 0u);
+    ExpectWrites(kClipBuffer, 1, m_DataStore.GetClipUsedBytes());
+    ExpectWrites(kRigBuffer, 1, m_DataStore.GetRigUsedBytes());
+
+    const size_t earlierClips = m_DataStore.GetClipUsedBytes();
+    const size_t earlierRigs = m_DataStore.GetRigUsedBytes();
+    bodies.push_back(MakeBody(-20.0f, 1.0f, 3));
+    EXPECT_EQ(WrongPalettesOfAFrame(bodies), 0u);
+    ExpectWrites(kClipBuffer, 1, m_DataStore.GetClipUsedBytes() - earlierClips);
+    ExpectWrites(kRigBuffer, 1, m_DataStore.GetRigUsedBytes() - earlierRigs);
+
+    EXPECT_EQ(WrongPalettesOfAFrame(bodies), 0u);
+    ExpectWrites(kClipBuffer, 0, 0);
+    ExpectWrites(kRigBuffer, 0, 0);
+}
+
+// Bodies with a long clip join a running scene in each of three frames, so the clip buffer grows in each and the rig
+// buffer grows too. Every pose stays right, and the CPU writes the new clip and the new rig pairs only.
+TEST_F(RetargetGPUUploadTest, EveryRetargetedPoseStaysRightWhileTheBuffersGrow)
+{
+    if (!HasDevice()) GTEST_SKIP() << "No Vulkan device available";
+    if (!HasShader()) GTEST_SKIP() << "retarget_full.comp.spv not found";
+
+    std::vector<Body> bodies;
+    bodies.push_back(MakeBody(30.0f, 1.0f, 3));
+    EXPECT_EQ(WrongPalettesOfAFrame(bodies), 0u);
+    const BufferHandle firstRigs = m_DataStore.GetRigBuffer();
+
+    for (float seconds : {200.0f, 400.0f, 800.0f})
+    {
+        const BufferHandle replaced = m_DataStore.GetClipBuffer();
+        const size_t earlierClips = m_DataStore.GetClipUsedBytes();
+        const size_t earlierRigs = m_DataStore.GetRigUsedBytes();
+        bodies.push_back(MakeBody(seconds * 0.05f, seconds, 60));
+        for (uint32_t index = 0; index < 3; ++index)
+            bodies.push_back(MakeBody(-7.0f * static_cast<float>(index + 1), 1.0f, 60));
+
+        EXPECT_EQ(WrongPalettesOfAFrame(bodies), 0u) << seconds << " s";
+        ASSERT_NE(m_DataStore.GetClipBuffer(), replaced) << "premise: the clip of " << seconds << " s does not fit";
+        ExpectWrites(kClipBuffer, 1, m_DataStore.GetClipUsedBytes() - earlierClips);
+        ExpectWrites(kRigBuffer, 1, m_DataStore.GetRigUsedBytes() - earlierRigs);
+        EXPECT_FALSE(m_Counting->WasDestroyed(replaced)) << "the frame still reads the buffer that it replaced";
+    }
+    EXPECT_NE(m_DataStore.GetRigBuffer(), firstRigs) << "premise: the rig pairs do not fit the first buffer";
+    EXPECT_EQ(WrongPalettesOfAFrame(bodies), 0u);
+}
+
+#endif

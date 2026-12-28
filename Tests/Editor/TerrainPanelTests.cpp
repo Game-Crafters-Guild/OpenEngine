@@ -13,11 +13,14 @@
 #include "Core/Engine.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
+#include "../TerrainModifierSystemTestAccess.h"
 #include "EditorChangeNotifications.h"
 #include "SharedHeadlessDevice.h"
 #include "StagedTestPaths.h"
+#include "TerrainECS/FlattenWall/FlattenWall.h"
 #include "TerrainECS/ModifierStack/TerrainModifierStack.h"
 #include "TerrainECS/TerrainModifierComponents.h"
+#include "TerrainECS/TerrainService.h"
 #include "Terrain/TerrainPanel/TerrainModifierRow.h"
 #include "Terrain/TerrainPanel/TerrainPanel.h"
 #include "TestTempDir.h"
@@ -271,6 +274,7 @@ class TerrainPanelTests : public ::testing::Test
                 Framed = entity;
         };
         services.BakeRevision = [this]() { return BakeRevision; };
+        services.WallRevision = [this]() { return WallRevision; };
         auto owned = std::make_unique<TerrainPanel>(std::move(services));
         TerrainPanel* panel = owned.get();
         panel->Style().Set(Style::Width, StyleLength::Px(width)).Set(Style::Height, StyleLength::Px(400.0f));
@@ -352,6 +356,7 @@ class TerrainPanelTests : public ::testing::Test
     ECS::EntityHandle Selected{};
     ECS::EntityHandle Framed{};
     uint64 BakeRevision = 1;
+    uint64 WallRevision = 1;
     ECS::EntityHandle Island{};
     ECS::EntityHandle Ground{};
     ECS::EntityHandle Green{};
@@ -948,6 +953,181 @@ TEST_F(TerrainPanelTests, SeveralTerrainsGiveAPickerAndThePanelFollowsTheSelecte
     rows = Rows(*panel);
     EXPECT_EQ(picker->GetSelectedLabel(), "Island");
     EXPECT_EQ(rows.size(), 4u) << "the picker shows the picked terrain";
+}
+
+// A volume whose flatten makes a wall too steep for the terrain shows the warning mark after its name, and the mark's
+// tooltip and the row's give the fix. The row does not fade: the volume still applies. With no wall, no mark.
+TEST_F(TerrainPanelTests, AVolumeThatMakesASteepWallShowsTheWarningMark)
+{
+    const bool ownsService = !TerrainECS::TerrainService::IsInitialized();
+    if (ownsService)
+        TerrainECS::TerrainService::Initialize();
+    TerrainECS::TiledTerrainConfig config{};
+    config.WorldSizeX = 1024.0f;
+    config.WorldSizeZ = 1024.0f;
+    const TerrainECS::TiledTerrainHandle handle = TerrainECS::TerrainService::Get().CreateTiledTerrain(config);
+    Components::Terrain terrain{};
+    terrain.TiledTerrainHandle = handle.Index;
+    terrain.TiledTerrainGeneration = handle.Generation;
+    World.AddComponentImmediate<Components::Terrain>(World.CreateEntity(), terrain);
+
+    TerrainECS::TerrainModifierStackEntry entry = VolumeEntry(Components::TerrainVolumeShape::SplinePath);
+    entry.Entity = CreateVolume("Longwater Bed", Components::TerrainVolumeShape::SplinePath, 0.0f, 0.0f);
+    TerrainECS::FlattenWall wall;
+    wall.Volume = entry.Entity;
+    wall.SplineShape = true;
+    wall.DropMeters = 346.0f;
+    wall.RampMeters = 9.0f;
+    wall.SlopeDegrees = 89.0f;
+    wall.FalloffNeededMeters = 140.0f;
+    TerrainECS::TiledTerrainData& tiled = *TerrainECS::TerrainService::Get().GetTiledTerrainData(handle);
+    TerrainECS::TerrainModifierSystemTestAccess::StoreFlattenWalls(tiled, {wall});
+
+    TerrainModifierRow row([](const TerrainModifierRow&, bool) {});
+    TerrainModifierRowText text = TerrainModifierRow::Describe(World, entry);
+    EXPECT_EQ(text.WallWarning, TerrainECS::DescribeFlattenWall(wall));
+    row.Show(text);
+    UIElement* mark = FindByClass(row, "terrain-modifier-row-wall-mark");
+    ASSERT_NE(mark, nullptr);
+    EXPECT_FALSE(mark->HasClass("hidden"));
+    EXPECT_EQ(mark->GetTooltip(), text.WallWarning);
+    EXPECT_EQ(row.GetTooltip(), "Spline Path\n" + text.WallWarning);
+    EXPECT_TRUE(NoPartFades(row));
+
+    TerrainECS::TerrainModifierSystemTestAccess::StoreFlattenWalls(tiled, {});
+    text = TerrainModifierRow::Describe(World, entry);
+    EXPECT_TRUE(text.WallWarning.empty());
+    row.Show(text);
+    EXPECT_TRUE(mark->HasClass("hidden"));
+    EXPECT_EQ(row.GetTooltip(), "Spline Path");
+
+    TerrainECS::TerrainService::Get().DestroyTiledTerrain(handle);
+    if (ownsService)
+        TerrainECS::TerrainService::Shutdown();
+}
+
+namespace
+{
+// A tiled set that holds the walls of the test's volumes, on the terrain service; made, and shut down, by the scope
+// when no other test made the service.
+class ScopedWallSet
+{
+  public:
+    ScopedWallSet()
+        : m_OwnsService(!TerrainECS::TerrainService::IsInitialized())
+    {
+        if (m_OwnsService)
+            TerrainECS::TerrainService::Initialize();
+        TerrainECS::TiledTerrainConfig config{};
+        config.WorldSizeX = 1024.0f;
+        config.WorldSizeZ = 1024.0f;
+        Handle = TerrainECS::TerrainService::Get().CreateTiledTerrain(config);
+    }
+    ~ScopedWallSet()
+    {
+        TerrainECS::TerrainService::Get().DestroyTiledTerrain(Handle);
+        if (m_OwnsService)
+            TerrainECS::TerrainService::Shutdown();
+    }
+    ScopedWallSet(const ScopedWallSet&) = delete;
+    ScopedWallSet& operator=(const ScopedWallSet&) = delete;
+
+    TerrainECS::TiledTerrainHandle Handle{};
+
+  private:
+    bool m_OwnsService = false;
+};
+} // namespace
+
+// A row with the wall mark keeps its columns in line with the rows that have none, at the default width and at narrow
+// ones: its name gives up the mark's width first, and a long name is cut before the mark.
+TEST_F(TerrainPanelTests, ARowWithTheWallMarkKeepsItsColumnsInLineWithTheOtherRows)
+{
+    AuthorIsland();
+    *World.GetComponentForWrite<Components::Name>(Green) =
+        Components::MakeName("Village Green and the Old Mill Pond Embankment");
+    ScopedWallSet set;
+    Components::Terrain* island = World.GetComponentForWrite<Components::Terrain>(Island);
+    island->TiledTerrainHandle = set.Handle.Index;
+    island->TiledTerrainGeneration = set.Handle.Generation;
+    TerrainECS::FlattenWall wall;
+    wall.Volume = Green;
+    wall.DropMeters = 346.0f;
+    wall.RampMeters = 9.0f;
+    wall.SlopeDegrees = 89.0f;
+    wall.FalloffNeededMeters = 140.0f;
+    TerrainECS::TerrainModifierSystemTestAccess::StoreFlattenWalls(*TerrainECS::TerrainService::Get().GetTiledTerrainData(set.Handle), {wall});
+
+    for (const float width : {360.0f, 300.0f, 238.0f})
+    {
+        SCOPED_TRACE("panel " + std::to_string(width) + " px");
+        TerrainPanel* panel = Show(width);
+        if (!panel)
+            GTEST_SKIP() << "no Vulkan device";
+        const std::vector<TerrainModifierRow*> rows = Rows(*panel);
+        ASSERT_EQ(rows.size(), 4u);
+        UIElement* firstColumn = FindByClass(*rows.front(), "terrain-modifier-row-shape-column");
+        UIElement* firstEffects = FindByClass(*rows.front(), "terrain-modifier-row-effects");
+        std::size_t marked = 0;
+        for (TerrainModifierRow* row : rows)
+        {
+            const std::string name = LabelText(*row, "terrain-modifier-row-name");
+            SCOPED_TRACE(name);
+            UIElement* column = FindByClass(*row, "terrain-modifier-row-shape-column");
+            UIElement* effects = FindByClass(*row, "terrain-modifier-row-effects");
+            EXPECT_NEAR(column->GetLayoutX(), firstColumn->GetLayoutX(), 0.5f) << "the shape column is out of line";
+            EXPECT_EQ(effects->HasClass("hidden"), firstEffects->HasClass("hidden"));
+            if (!effects->HasClass("hidden"))
+                EXPECT_NEAR(effects->GetLayoutX(), firstEffects->GetLayoutX(), 0.5f) << "the effects are out of line";
+            UIElement* mark = FindByClass(*row, "terrain-modifier-row-wall-mark");
+            if (mark->HasClass("hidden"))
+                continue;
+            ++marked;
+            UIElement* label = FindByClass(*row, "terrain-modifier-row-name");
+            EXPECT_NEAR(mark->GetLayoutWidth(), 16.0f, 0.5f);
+            EXPECT_LE(label->GetLayoutX() + label->GetLayoutWidth(), mark->GetLayoutX() + 0.5f)
+                << "the name runs under the mark";
+            EXPECT_LE(mark->GetLayoutX() + mark->GetLayoutWidth(), column->GetLayoutX() + 0.5f)
+                << "the mark runs into the shape column";
+            EXPECT_LT(label->GetLayoutWidth(), 240.0f) << "the long name is not cut";
+        }
+        EXPECT_EQ(marked, 1u);
+    }
+}
+
+// A new measure of the walls binds the rows in view again for their marks and does not read the list again: a moved
+// area that no notification and no bake revision reported keeps its row, the selection stays, and the measured
+// volume's row shows the mark.
+TEST_F(TerrainPanelTests, ANewMeasureOfTheWallsBindsTheMarksWithoutReadingTheListAgain)
+{
+    AuthorIsland();
+    ScopedWallSet set;
+    Components::Terrain* island = World.GetComponentForWrite<Components::Terrain>(Island);
+    island->TiledTerrainHandle = set.Handle.Index;
+    island->TiledTerrainGeneration = set.Handle.Generation;
+    Selected = Green;
+    TerrainPanel* panel = Show();
+    if (!panel)
+        GTEST_SKIP() << "no Vulkan device";
+    std::vector<TerrainModifierRow*> rows = Rows(*panel);
+    ASSERT_EQ(rows.size(), 4u);
+    ASSERT_TRUE(FindByClass(*rows[2], "terrain-modifier-row-wall-mark")->HasClass("hidden"));
+
+    World.GetComponentForWrite<Components::WorldTransform>(Hills)->Position.X = 5000.0f;
+    TerrainECS::FlattenWall wall;
+    wall.Volume = Green;
+    wall.DropMeters = 346.0f;
+    wall.RampMeters = 9.0f;
+    wall.SlopeDegrees = 89.0f;
+    wall.FalloffNeededMeters = 140.0f;
+    TerrainECS::TerrainModifierSystemTestAccess::StoreFlattenWalls(*TerrainECS::TerrainService::Get().GetTiledTerrainData(set.Handle), {wall});
+    ++WallRevision;
+    panel->Refresh();
+    rows = Rows(*panel);
+    ASSERT_EQ(rows.size(), 4u) << "the new measure read the list again";
+    EXPECT_EQ(LabelText(*rows[2], "terrain-modifier-row-name"), "Village Green");
+    EXPECT_FALSE(FindByClass(*rows[2], "terrain-modifier-row-wall-mark")->HasClass("hidden"));
+    EXPECT_TRUE(rows[2]->HasClass("selected")) << "the new measure dropped the selection";
 }
 
 } // namespace GameEngine::Editor

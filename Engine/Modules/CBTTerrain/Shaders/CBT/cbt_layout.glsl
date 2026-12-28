@@ -214,6 +214,13 @@ const uint CBT_BEHIND_EYE_ALWAYS_RELEASE = 2u;
 // CBTLayout.h mirrors both.
 const uint CBT_WQ_REST_LIVE_COUNT = 16u;
 const uint CBT_REST_LATCH_DEADBAND_DIVISOR = 1024u;
+// The rest latch's search (CBTLayout.h mirrors the four): PREVIOUS is the latch before its last move; BRACKET_LOW and
+// BRACKET_HIGH hold the crossing of the tree's live count after a turn (both 0 for none); TREE is the quiet live
+// count at the current latch (0 for none). An update whose inputs moved, or a changed quiet tree, ends the search.
+const uint CBT_WQ_REST_LATCH_PREVIOUS = 25u;
+const uint CBT_WQ_REST_BRACKET_LOW = 26u;
+const uint CBT_WQ_REST_BRACKET_HIGH = 27u;
+const uint CBT_WQ_REST_LATCH_TREE = 28u;
 // The page samples of this update that found no resident page (CBTLayout.h kWQUnresolvedPageSamples).
 const uint CBT_WQ_UNRESOLVED_PAGE_SAMPLES = 17u;
 // The rest's keep floor: one past the highest keep step proven not to fit under the keep ceiling, or a phase below 0:
@@ -243,7 +250,7 @@ const uint CBT_WQ_SPLIT_ADMIT_BINS = 23u;
 // that served no split, the pool cannot hold what the view asks for, and Kernel_Reset reads it as a full pool.
 // CBTLayout.h mirrors it.
 const uint CBT_WQ_SPLIT_REFUSED_NEED = 24u;
-const uint CBT_WQ_COUNTER_SLOTS = 25u;
+const uint CBT_WQ_COUNTER_SLOTS = 29u;
 
 // Work-queue payload lanes — 3 ALIASED physical lanes over the 6 logical queues (slot-diet r2;
 // mirror of CBTLayout.h WQ*Offset). The six queues' live spans over the per-frame kernel sequence
@@ -303,11 +310,9 @@ uint CBT_RootNeighbor1(uint r) { return (r & ~3u) + ((r + 3u) & 3u); } // across
 // OCBT bitfield + sum tree (u32 re-derivation — see CBTLayout.h derivation block).
 const uint CBT_BITFIELD_WORDS = CBT_POOL_SIZE / 32u;    // 32768
 const uint CBT_LEAF_NODE_COUNT = CBT_POOL_SIZE / 32u;   // 32768
-const uint CBT_LEAF_PACKED_WORDS = (CBT_POOL_SIZE / 32u) / 4u; // 8192
 const uint CBT_SUMTREE_NODE_COUNT = 2u * (CBT_POOL_SIZE / 32u) - 1u; // 65535
 const uint CBT_SUMTREE_LEAF_OFFSET = (CBT_POOL_SIZE / 32u) - 1u;     // 32767 (heap-relative)
 const uint CBT_SUMTREE_DEPTH = 15u;                                  // log2(32768)
-const uint CBT_SUMTREE_HEAP_BASE = CBT_LEAF_PACKED_WORDS;            // heap starts after packed leaves
 
 // Indirect dispatch slots (uvec3 x3) and draw records (5-word x6: all, visible, modified, cull views 1 to 3).
 const uint CBT_DRAW_STREAM_STRIDE = 5u;
@@ -605,11 +610,9 @@ struct CBTFrameParams
     //       saturation); w = keep-large off-frustum band (NDC) — a large just-off-frustum facet keeps
     //       depth even under saturation within this annulus (a glance away does not demote it).
     vec4 priorityParams;
-    // Water plane (mirror CBTLayout.h WaterPlane), Kernel_Classify only, planar only. Seen from a camera above x, a
-    // bisector whose corners all lie more than y below x is hidden: its split threshold and its children's merge
-    // threshold scale by z. z <= 1 (every field 0) => byte-identical to the metric.
-    //   x = water surface height (world Y); y = submerged margin (m); z = coarsen factor;
-    //   w = content-aware split threshold (px), planar Classify only; 0 = off.
+    // Water plane (mirror CBTLayout.h WaterPlane), planar Classify only: x = the water's lowest surface (world Y); y =
+    // the faint eye-depth path (m) under x, 0 for opaque water; z > 1 = the coarsen factor of seabed past it
+    // (CBT_WaterCoarsensBox); w = the content-aware split threshold (px), 0 = off.
     vec4 waterPlane;
     // The paged height resolve (mirror CBTLayout.h PageParams): x = the first word of this frame's
     // page-table ring slot (CBT_PAGE_RING_BASE_LANE, wide arm); yzw = 0.
@@ -643,6 +646,16 @@ struct CBTFrameSlot
     // planetCenter is the center rounded to fp32, xyz of planetCenterResidual the exact center less it.
     vec4 planetCenter;
     vec4 planetCenterResidual;
+    // The ocean's seabed cover of cull views 0 to 3 (mirror CBTLayout.h SeabedCover, SeabedRefractionReach): xyz = the
+    // view's unit axis, w = the hidden eye-depth path (m) under waterPlane.x, 0 hides nothing; and each view's reach.
+    vec4 seabedCover[CBT_MAX_EXTRA_CULL_VIEWS + 1u];
+    vec4 seabedRefractionReach;
+    // The water plane's shore (mirror CBTLayout.h WaterShore): x = the depth (m) under waterPlane.x within which the
+    // seabed refines at full detail; y = view 0's refraction reach for the faint path; z = view 0's steepest ray drop
+    // for it; w = the depth (m) under waterPlane.x past which the seabed refines coarser on every ray.
+    vec4 waterShore;
+    // Each cull view's steepest ray drop (mirror CBTLayout.h SeabedRayDrop): m a meter of eye depth, 0 = no bound.
+    vec4 seabedRayDrop;
     // The planar height-change cells and their OR pyramid, a bit a cell (mirror CBTTerrain/HeightChangeCells.h).
     // Written only when the planar dirty rect is not empty; Classify reads them only then.
     uvec4 heightCells[CBT_HEIGHT_CELL_VEC4S];
@@ -924,7 +937,7 @@ uint CBT_GetBit(uint slot) { return (gBitfield.Bitfield[CBT_BitWord(slot)] >> (s
 // Live-bisector occupancy = the sum-tree root (popcount of all set bits). Valid
 // once a reduce has run (InitializeRoots seeds it; the per-frame sequence
 // rebuilds it at the tail). Mirrors the reference bit_count_buffer().
-uint CBT_LiveCount() { return gSumTree.SumTree[CBT_SUMTREE_HEAP_BASE]; }
+uint CBT_LiveCount() { return gSumTree.SumTree[0]; }
 
 // ---------------------------------------------------------------------------
 // GPU-write helpers — gated out of the graphics (readonly) include.
@@ -993,7 +1006,7 @@ uint CBT_DecodeFreeSlot(uint k)
     {
         uint leftChild = 2u * node + 1u;
         uint leftSlots = slots >> 1u;
-        uint leftSet = gSumTree.SumTree[CBT_SUMTREE_HEAP_BASE + leftChild];
+        uint leftSet = gSumTree.SumTree[leftChild];
         uint leftFree = leftSlots - leftSet;
         if (k < leftFree)
         {

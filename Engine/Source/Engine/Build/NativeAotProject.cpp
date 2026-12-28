@@ -1,6 +1,8 @@
 #include "Engine/Build/NativeAotProject.h"
 
 #include "Engine/Build/NativeAotPublish.h"
+#include "NativeScripting/MsvcToolchain.h"
+#include "Scripting/ScriptGeneratorFailures.h"
 #include "Scripting/ScriptTargetFramework.h"
 #include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
@@ -46,7 +48,8 @@ std::string GenerateNativeAotCsprojXml(const NativeAotProjectDesc& desc)
     <OptimizationPreference>Speed</OptimizationPreference>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <ImplicitUsings>enable</ImplicitUsings>
-    <Nullable>enable</Nullable>)";
+    <Nullable>enable</Nullable>
+    )" << kGeneratorFailuresAreErrorsProperty;
     if (!packageDefines.empty())
     {
         f << R"(
@@ -140,12 +143,42 @@ std::string GenerateNativeAotCsprojXml(const NativeAotProjectDesc& desc)
     return f.str();
 }
 
+PublishEnvironment WaitForPublishEnvironment(const NativeScripting::MsvcToolchain& toolchain,
+                                             const std::function<bool()>& isCanceled,
+                                             const std::function<void()>& onWait)
+{
+    if (!toolchain.DetectionFinished())
+        onWait();
+    toolchain.WaitForDetection(isCanceled);
+    PublishEnvironment environment;
+    if (toolchain.DetectionFailed())
+        environment.Error = "the C# scripts were not compiled: " + toolchain.DescribeWhatIsMissing();
+    else if (!toolchain.EnvBatch().empty())
+        environment.Edits = toolchain.CompilerEnvironment();
+    return environment;
+}
+
+fs::path NativeAotIntermediateFolder()
+{
+    // The folder that a publish takes when no Platform property is set.
+    return fs::path("obj") / "Release" / kScriptTargetFramework / PathFromUtf8(kNativeAotRuntimeIdentifier);
+}
+
 ProcessLaunch NativeAotPublishLaunch(const fs::path& dotnetExe, const fs::path& csproj, const fs::path& publishDir,
                                      std::optional<std::vector<Platform::EnvironmentEdit>> compilerEnvironment)
 {
+    // A global property: the environment and the project cannot change it, and MSBuild adds no folder to it.
+    // MSBuild needs the separator at its end, which the empty last part gives.
+    const std::string intermediateFolder =
+        "/p:IntermediateOutputPath=" + (NativeAotIntermediateFolder() / "").generic_string();
+    // The architecture of the runtime identifier. A Platform of the environment (x64 in a Visual Studio environment)
+    // sets the target, and another architecture than the identifier's stops the publish (NETSDK1032).
+    const std::string_view rid = kNativeAotRuntimeIdentifier;
+    const std::string platform = "/p:Platform=" + std::string(rid.substr(rid.rfind('-') + 1));
     ProcessLaunch publish{.Executable = PathToUtf8(dotnetExe),
                           .Arguments = {"publish", PathToUtf8(csproj), "-r", std::string(kNativeAotRuntimeIdentifier),
-                                        "-c", "Release", "/p:NativeLib=Shared", "-o", PathToUtf8(publishDir)}};
+                                        "-c", "Release", "/p:NativeLib=Shared", platform, intermediateFolder, "-o",
+                                        PathToUtf8(publishDir)}};
     if (compilerEnvironment)
     {
         publish.Arguments.push_back("/p:IlcUseEnvironmentalTools=true");

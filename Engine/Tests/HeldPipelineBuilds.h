@@ -8,6 +8,7 @@
 #include <functional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -25,8 +26,11 @@ class HeldPipelineBuilds
         // The device builds it on the calling thread and does not dispatch it.
         OnCallingThread,
         // The device dispatches it, and the dispatcher runs it at once and counts it. Only the
-        // requests ahead (Load builds) are held.
+        // requests ahead (Background and Load builds) are held.
         RunAndCount,
+        // As RunAndCount, and a Load build runs at once too. Only the Background builds, which hold no load,
+        // are held.
+        RunWithLoadBuilds,
     };
 
     explicit HeldPipelineBuilds(Rendering::IDevice& device,
@@ -34,17 +38,22 @@ class HeldPipelineBuilds
         : m_Device(device)
     {
         Rendering::IDevice::PipelineBuildDispatcher dispatcher{
-            .Dispatch = [this, blocking](std::function<void()> job, Rendering::PipelineBuildPriority priority)
+            .Dispatch = [this, blocking](std::function<void()> job, Rendering::PipelineBuildPriority priority,
+                                         std::string_view pipelineName)
             {
-                if (blocking == BlockingBuilds::RunAndCount && priority == Rendering::PipelineBuildPriority::Blocking)
+                m_DispatchedNames.emplace_back(pipelineName);
+                const bool isBlocking = priority == Rendering::PipelineBuildPriority::Blocking;
+                const bool isLoad = priority == Rendering::PipelineBuildPriority::Load;
+                if ((isBlocking && blocking != BlockingBuilds::OnCallingThread) ||
+                    (isLoad && blocking == BlockingBuilds::RunWithLoadBuilds))
                 {
-                    ++m_BlockingCount;
+                    m_BlockingCount += isBlocking ? 1u : 0u;
                     job();
                     return;
                 }
                 Jobs.push_back(std::move(job));
             }};
-        if (blocking == BlockingBuilds::RunAndCount)
+        if (blocking != BlockingBuilds::OnCallingThread)
             dispatcher.CallerMayWait = [] { return true; };
         m_Device.SetPipelineBuildDispatcher(std::move(dispatcher));
     }
@@ -62,8 +71,11 @@ class HeldPipelineBuilds
         return jobs.size();
     }
 
-    // The count of Blocking builds run since the last call (BlockingBuilds::RunAndCount).
+    // The count of Blocking builds run since the last call.
     uint32_t TakeBlockingCount() { return std::exchange(m_BlockingCount, 0u); }
+
+    // The pipelines of the builds dispatched since the last call, held and Blocking ones.
+    std::vector<std::string> TakeDispatchedNames() { return std::exchange(m_DispatchedNames, {}); }
 
     // The debug names of the warm compute pipelines among the first interned ids. The names that one
     // call has and an earlier one lacks are the compute builds that ran in between.
@@ -86,5 +98,6 @@ class HeldPipelineBuilds
   private:
     Rendering::IDevice& m_Device;
     uint32_t m_BlockingCount = 0;
+    std::vector<std::string> m_DispatchedNames;
 };
 } // namespace GameEngine::Testing

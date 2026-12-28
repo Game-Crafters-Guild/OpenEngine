@@ -1,9 +1,8 @@
 // In each phase of a warm frame of a small scene, the frame thread's fewest operator new calls over the
-// counted frames equal the sum of the phase's rows in kKnownRequests; more or fewer fails. The count
-// includes the graphics driver's calls on the frame thread and no call of another thread.
+// counted frames equal the phase's known count (0 on macOS Metal); more or fewer fails. The count
+// excludes other threads and, on macOS, excludes external libraries such as the Metal driver.
 
-// Skips when no window or render device can be created, on a platform whose column is not measured,
-// and on a Mac and configuration whose Metal driver requests are not in kMetalDriverRequests.
+// Skips when no window or render device can be created, or on a platform whose warm frame is not measured.
 
 #include "AssetCore/GUID.h"
 #include "Assets/AssetManager.h"
@@ -42,10 +41,6 @@
 #include <system_error>
 
 #include <gtest/gtest.h>
-
-#if defined(__APPLE__)
-#include <sys/sysctl.h>
-#endif
 
 using namespace GameEngine;
 namespace fs = std::filesystem;
@@ -106,167 +101,26 @@ constexpr std::array<std::string_view, kPhaseCount> kPhaseNames = {
 
 using PhaseCounts = std::array<int64_t, kPhaseCount>;
 
-constexpr std::optional<uint32_t> kNotMeasured = std::nullopt;
-constexpr std::string_view kNoPullRequestYet = "no pull request yet";
-
-// Where a row's macOS value comes from.
-enum class MacOSValue : uint8_t
-{
-    // The row's MacOSMetal field.
-    FromTheRow,
-    // The kMetalDriverRequests row of this machine and configuration.
-    FromThisMachinesDriver,
-};
-
-// One known cause of requests in a warm frame: its phase, its requests a frame on each platform, the
-// asking functions (or the phase's functions when no instrument named them) and the change that removes
-// them.
-struct KnownRequest
-{
-    FramePhase Phase;
-    std::optional<uint32_t> MacOSMetal;
-    std::optional<uint32_t> Windows;
-    std::optional<uint32_t> Linux;
-    std::string_view Cause;
-    std::string_view RemovedBy;
-    MacOSValue MacOSSource = MacOSValue::FromTheRow;
-};
-
-// The known requests of a warm frame. A change that removes requests lowers the row of their cause by
-// the number it removes; a row at zero is deleted. A platform's column is filled from a run on that
-// platform, never estimated.
-constexpr KnownRequest kKnownRequests[] = {
-    {FramePhase::EngineUpdate, 2, kNotMeasured, kNotMeasured,
-     "RenderingLoop::Update, the rendering loop's systems on the frame thread, which EngineCore::Update calls; "
-     "cause not named. 2 fewer than 16 since main from fe5f090381 to 760e6419ec; cause not named. 2 fewer than "
-     "14 since TerrainExtractionSystem refills its TerrainRenderedViews in place (TerrainRenderedViews::Collect "
-     "allocated its eye, view id and page camera lists each frame). 2 fewer than 12 since the project material "
-     "prewarm reads its roots without a copy (MaterialSystem::PumpProjectPrewarm copied the workspace root and "
-     "the asset root each frame). 1 fewer than 10 since PrimitiveGenerator::PlaneSpriteUvGuid derives its GUID "
-     "once (ParticleExtraction::Extract asks for it each frame). 1 fewer than 9 since "
-     "PostProcessEffectRegistry::ForEach walks a kept list of the registrations (it copied them into a new "
-     "vector on each call, and RenderExtractionSystem::ExtractPostProcessVolumes calls it each frame). 6 fewer "
-     "than 8 since RenderExtractionSystem::ExtractPostProcessVolumes reads the registry's descriptors in place "
-     "(it grew a local list of the effect hooks each frame)",
-     kNoPullRequestYet},
-    // The renderExecute rows run from RuntimeHostHooks::OnFrameComposited to the end of RuntimeHost::Render:
-    // the terminal encode, RGFrame::Execute's record and submit, and the device's Present.
-    {FramePhase::RenderExecute, 15, kNotMeasured, kNotMeasured,
-     "MetalIndirectCountEncoder, the Metal back end's indirect-count draws: EncodeTranslation 7, EncodeDraw 4, "
-     "EndRenderEncoder 4. 2 fewer than 17 since its completion handler is a block "
-     "(MetalIndirectCountEncoder::FinishCommandBuffer)",
-     kNoPullRequestYet},
-    {FramePhase::RenderExecute, 4, kNotMeasured, kNotMeasured,
-     "MetalCommandList::CopyBuffer 2 (RenderPipelineInstance::DeclareBufferCarry) and MetalCommandList::FillBuffer "
-     "2 (AutoExposureNode::DeclareHistogramPass)",
-     kNoPullRequestYet},
-    {FramePhase::RenderExecute, kNotMeasured, kNotMeasured, kNotMeasured,
-     "the Metal driver's own requests inside the engine's calls to begin a command buffer or an encoder, bind a "
-     "descriptor set, fill a buffer, submit and present (this machine's kMetalDriverRequests row)",
-     "not the engine's: its count follows the driver and the engine's call count", MacOSValue::FromThisMachinesDriver},
-};
-
 #if defined(__APPLE__)
-// The configurations that a kMetalDriverRequests row holds for. The test tells them apart by
-// GE_DEBUG_INSTRUMENTATION: Debug reads the DebugFast rows, RelWithDebInfo and MinSizeRel the Release rows.
-enum class BuildConfiguration : uint8_t
-{
-    DebugFast,
-    Release,
-};
-constexpr size_t kBuildConfigurationCount = static_cast<size_t>(BuildConfiguration::Release) + 1;
-constexpr std::array<std::string_view, kBuildConfigurationCount> kBuildConfigurationNames = {"DebugFast", "Release"};
-constexpr BuildConfiguration kThisBuildConfiguration =
-    GE_DEBUG_INSTRUMENTATION ? BuildConfiguration::DebugFast : BuildConfiguration::Release;
-
-// The Metal driver's requests in a warm frame's renderExecute on one machine in one configuration. The
-// driver's C++ operator new resolves to the test executable's allocation hook, so its requests on the frame
-// thread count. Their number changes with the GPU's driver and the macOS version, with no change to the engine.
-struct MetalDriverRequests
-{
-    std::string_view Chip;
-    std::string_view MacOSMajor;
-    BuildConfiguration Configuration;
-    uint32_t Requests;
-};
-
-constexpr MetalDriverRequests kMetalDriverRequests[] = {
-    // A backtrace of each request of two counted frames, macOS 26.5.2.
-    {"Apple M4 Max", "26", BuildConfiguration::DebugFast, 45},
-    // The renderExecute count of 20 runs less the phase's engine rows, macOS 27.2.1.
-    {"Apple M5 Pro", "27", BuildConfiguration::DebugFast, 41},
-    {"Apple M5 Pro", "27", BuildConfiguration::Release, 41},
-};
-
-// The graphics API, the machines and the configurations that measured the macOS column.
-constexpr std::string_view kThisPlatformsColumnMeasuredOn =
-    "Metal: the engineUpdate row measured on an Apple M5 Pro with macOS 27.2.1 in DebugFast and in Release, the "
-    "renderDeclare row measured at 9 on an Apple M4 Max with macOS 26.5.2 in DebugFast (it read 67 earlier on the "
-    "Apple M5 Pro in DebugFast and in Release), and the "
-    "renderExecute engine rows traced on an Apple M4 Max with macOS 26.5.2 in DebugFast";
-
-// A sysctl string value, or an empty string when the name is missing.
-std::string ReadSystemString(const char* name)
-{
-    std::array<char, 256> value{};
-    size_t size = value.size();
-    if (sysctlbyname(name, value.data(), &size, nullptr, 0) != 0)
-        return {};
-    return std::string(value.data());
-}
-
-// The chip and macOS version of this machine, as kMetalDriverRequests and the failure text name them.
-struct ThisMachine
-{
-    std::string Chip = ReadSystemString("machdep.cpu.brand_string");
-    std::string MacOSVersion = ReadSystemString("kern.osproductversion");
-};
-
-// The Metal driver's requests on this machine in this build's configuration, or no value when no run on
-// this chip, macOS major version and configuration measured them.
-std::optional<uint32_t> GetThisMachinesMetalDriverRequests()
-{
-    static const ThisMachine machine;
-    const std::string_view version = machine.MacOSVersion;
-    const std::string_view major = version.substr(0, version.find('.'));
-    for (const MetalDriverRequests& row : kMetalDriverRequests)
-        if (row.Chip == machine.Chip && row.MacOSMajor == major && row.Configuration == kThisBuildConfiguration)
-            return row.Requests;
-    return std::nullopt;
-}
+constexpr bool kThisPlatformMeasured = true;
+constexpr std::string_view kThisPlatformMeasuredOn =
+    "Metal: every warm-frame phase measured at 0 on macOS arm64 in DebugFast";
 #else
-constexpr std::string_view kThisPlatformsColumnMeasuredOn = "not measured";
+constexpr bool kThisPlatformMeasured = false;
+constexpr std::string_view kThisPlatformMeasuredOn = "not measured";
 #endif
 
-// This platform's column of a row: the known requests of the frame on this platform.
-std::optional<uint32_t> GetThisPlatformsColumn(const KnownRequest& row)
-{
-#if defined(__APPLE__)
-    return row.MacOSSource == MacOSValue::FromThisMachinesDriver ? GetThisMachinesMetalDriverRequests()
-                                                                  : row.MacOSMetal;
-#elif defined(_WIN32)
-    return row.Windows;
-#else
-    return row.Linux;
-#endif
-}
-
-// The sum of this platform's column for each phase, or no value when a row of the column is not measured.
+// The known requests of each phase on this platform, or no value when this platform is not measured.
 std::optional<PhaseCounts> SumKnownRequestsOnThisPlatform()
 {
-    PhaseCounts known{};
-    for (const KnownRequest& row : kKnownRequests)
-    {
-        const std::optional<uint32_t> requests = GetThisPlatformsColumn(row);
-        if (!requests)
-            return std::nullopt;
-        known[static_cast<size_t>(row.Phase)] += *requests;
-    }
-    return known;
+    if constexpr (!kThisPlatformMeasured)
+        return std::nullopt;
+    else
+        return PhaseCounts{};
 }
 
-// For each phase whose measured requests differ from the known list: the difference, the fix and the
-// phase's known rows. Empty when every phase equals its rows.
+// For each phase whose measured requests differ from the known count: the difference and the fix.
+// Empty when every phase matches.
 std::string CompareWithTheKnownRequests(const PhaseCounts& measured, const PhaseCounts& known)
 {
     std::string verdict;
@@ -276,22 +130,12 @@ std::string CompareWithTheKnownRequests(const PhaseCounts& measured, const Phase
         if (difference == 0)
             continue;
         verdict += "The " + std::string(kPhaseNames[phase]) + " phase asks for " + std::to_string(measured[phase]) +
-                   " requests a frame and the known list has " + std::to_string(known[phase]) + ". ";
-        if (difference > 0)
-            verdict += "Remove the requests that the change added (" + std::to_string(difference) +
-                       " a frame): to find them, break on Memory::Detail::OnAllocation in a counted frame.\n";
-        else
-            verdict += "Lower the row of the cause that the change removed by " + std::to_string(-difference) +
-                       " in kKnownRequests, in the same change. When the change removed no request on purpose, the "
-                       "frame does less work than before: find what stopped drawing.\n";
-        verdict += "The known rows of the phase:\n";
-        for (const KnownRequest& row : kKnownRequests)
-            if (static_cast<size_t>(row.Phase) == phase)
-                verdict += "  " + std::to_string(GetThisPlatformsColumn(row).value_or(0)) + ": " +
-                           std::string(row.Cause) + " (removed by: " + std::string(row.RemovedBy) + ")\n";
+                   " requests a frame and the known count is " + std::to_string(known[phase]) + ". ";
+        verdict += "Remove the requests that the change added (" + std::to_string(difference) +
+                   " a frame): to find them, break on Memory::Detail::OnAllocation in a counted frame.\n";
     }
     if (!verdict.empty())
-        verdict += "This platform's column was measured on " + std::string(kThisPlatformsColumnMeasuredOn) +
+        verdict += "The known counts were measured on " + std::string(kThisPlatformMeasuredOn) +
                    ". On another machine or in another configuration, a difference can come from the machine "
                    "and not from the change.\n";
     return verdict;
@@ -436,32 +280,20 @@ protected:
         m_Root.reset();
     }
 
-    // The known list's sums on this platform, or no value with the reason the test skips.
+    // The known requests of each phase on this platform (0 on macOS Metal), or no value with the reason the test skips.
     std::optional<PhaseCounts> GetKnownRequestsForThisDevice(std::string& reason) const
     {
 #if defined(__APPLE__)
         if (m_Host->GetRenderDeviceContext()->GetDevice()->GetAPI() != Rendering::GraphicsAPI::Metal)
         {
-            reason = "the macOS column of the known list is measured on Metal, and GE_GFX_API selects another API";
-            return std::nullopt;
-        }
-        const ThisMachine machine;
-        const std::string configuration(kBuildConfigurationNames[static_cast<size_t>(kThisBuildConfiguration)]);
-        RecordProperty("machine", machine.Chip + ", macOS " + machine.MacOSVersion);
-        RecordProperty("configuration", configuration);
-        if (!GetThisMachinesMetalDriverRequests())
-        {
-            reason = "the Metal driver's requests are not measured on " + machine.Chip + " with macOS " +
-                     machine.MacOSVersion + " in " + configuration + ": run this test there in " + configuration +
-                     " and add a kMetalDriverRequests row with the renderExecute count of its XML record less the "
-                     "phase's engine rows";
+            reason = "the macOS counts are measured on Metal, and GE_GFX_API selects another API";
             return std::nullopt;
         }
 #endif
         std::optional<PhaseCounts> known = SumKnownRequestsOnThisPlatform();
         if (!known)
-            reason = "the known list has no column for this platform yet: run this test, read the counts in its XML "
-                     "record and fill the column";
+            reason = "this platform's warm frame is not measured yet: run this test on it, and set kThisPlatformMeasured "
+                     "when every phase reads 0";
         return known;
     }
 
@@ -567,7 +399,7 @@ TEST_F(SteadyFrame, AWarmFrameAsksOnlyForItsKnownRequests)
     EXPECT_TRUE(verdict.empty()) << verdict;
 }
 
-// The pass case's twin: one request more in each render shows as one request more than the known list.
+// The pass case's twin: one request more in each render shows as one request more than the known count.
 TEST_F(SteadyFrame, ARequestPlantedInEachRenderIsOneMoreThanTheKnownRequests)
 {
     m_Application->PlantARequestInEachRender();

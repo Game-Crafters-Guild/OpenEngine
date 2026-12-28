@@ -1,6 +1,8 @@
 #include "FunctionParser.h"
 
 #include "Lexical.h"
+#include "StructParser.h"
+
 #include "Types/StringUtils.h"
 
 #include <algorithm>
@@ -38,15 +40,6 @@ bool IsWord(std::string_view text, std::size_t pos, std::string_view word)
     return end >= text.size() || !IsIdentifierChar(text[end]);
 }
 
-// The position of `word` as a whole word in `text`, or npos.
-std::size_t FindWord(std::string_view text, std::string_view word)
-{
-    for (std::size_t pos = text.find(word); pos != kNoMatch; pos = text.find(word, pos + 1))
-        if (IsWord(text, pos, word))
-            return pos;
-    return kNoMatch;
-}
-
 // What the text before a '{' opens: "namespace A::B", "struct Name : Base", extern "C" (its
 // string blanked by the stripper), or anything else.
 OpenBlock ClassifyBlockHead(std::string_view head)
@@ -65,15 +58,17 @@ OpenBlock ClassifyBlockHead(std::string_view head)
     }
     if (words.size() == 1 && words[0] == "extern")
         return OpenBlock{OpenBlock::Kind::Transparent, ""};
-    if (t.find('(') == kNoMatch && t.find('=') == kNoMatch && FindWord(t, "enum") == kNoMatch)
+    if (t.find('=') == kNoMatch && FindWord(t, "enum") == kNoMatch)
     {
         for (std::string_view key : {std::string_view("struct"), std::string_view("class"), std::string_view("union")})
         {
             const std::size_t pos = FindWord(t, key);
-            if (pos == kNoMatch)
+            if (pos == kNoMatch || t.substr(0, pos).find('(') != kNoMatch)
                 continue;
-            const std::string name = FirstToken(t.substr(pos + key.size()));
-            if (!name.empty())
+            bool isElaborated = false;
+            const std::string_view fromName = t.substr(StructParser::SkipToTypeName(t, pos + key.size(), isElaborated));
+            const std::string name = FirstToken(fromName);
+            if (!name.empty() && fromName.find('(') == kNoMatch)
                 return OpenBlock{OpenBlock::Kind::Class, name};
         }
     }
@@ -266,7 +261,9 @@ DeclarationScope ScopeAt(std::string_view stripped, std::size_t offset)
         switch (block.BlockKind)
         {
         case OpenBlock::Kind::Namespace:
-            if (!block.Name.empty())
+            if (block.Name.empty())
+                scope.InUnnamedNamespace = true;
+            else
                 scope.Namespace += (scope.Namespace.empty() ? "" : "::") + block.Name;
             break;
         case OpenBlock::Kind::Class:
@@ -486,7 +483,7 @@ std::vector<ParsedConstant> ScanConstants(std::string_view stripped)
         constant.Scope = ScopeAt(stripped, pos);
         if (constant.Scope.InOtherBlock)
             continue;
-        constant.Line = 1 + static_cast<int>(std::count(stripped.begin(), stripped.begin() + static_cast<std::ptrdiff_t>(pos), '\n'));
+        constant.Line = LineNumberAt(stripped, pos);
         constants.push_back(std::move(constant));
     }
     return constants;

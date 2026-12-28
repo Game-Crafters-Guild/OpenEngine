@@ -1,0 +1,156 @@
+[scene name="Main" version=1]
+
+[entity id="physics_settings"]
+Name.value = "Physics Settings"
+PhysicsWorldSettingsComponent.gravity = (0, -9.81, 0)
+
+[entity id="directional_light"]
+Light.enabled = true
+Light.type = 0
+Light.intensity = 1e+05
+Light.intensityUnit = Lux
+Light.castsShadows = true
+Name.value = "Directional Light"
+Transform.position = (0, 3, 0)
+Transform.scale = (1, 1, 1)
+
+[entity id="sky_environment"]
+Name.value = "Sky Environment"
+SkyEnvironment.Enabled = true
+SkyEnvironment.SunLight = "directional_light"
+Transform.position = (0, 0, 0)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="main_camera"]
+Camera.enabled = true
+Camera.farZ = 3000
+Name.value = "Main Camera"
+Transform.position = (0, 3, -10)
+Transform.rotation = (0.08715574274765817, 0, 0, 0.9961946980917455)
+Transform.scale = (1, 1, 1)
+
+[entity id="post_process_volume"]
+; The default height fog: a horizon haze in the sky's own horizon color at every time of day. From the
+; default camera it starts 150 m out and is dense only in the last few degrees above the horizon. The
+; ground reaches 3000 m from the origin, the Main Camera's far clip and the fog's maxDistance, so by
+; day the end of the ground does not show; at night it reads as a faint line where the ground ends.
+; Ambient occlusion and bloom are at their defaults.
+AmbientOcclusionEffect.enabled = true
+BloomEffect.enabled = true
+HeightFogEffect.enabled = true
+Name.value = "Post Process Volume"
+PostProcessVolume.enabled = true
+PostProcessVolume.isGlobal = true
+Transform.position = (0, 0, 0)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+; The ground is the engine's grid ground, Materials/GroundGrid.material in the engine content: a 1 m
+; grid on this 6000 m plane, the same ground a new scene starts with. The Ground mesh splits the
+; plane into 50 m cells, so the grid lines hold still as the camera moves. TemplateGroundPlaceholder
+; marks it: when the user creates a terrain, the editor switches the entity off.
+[entity id="plane"]
+MeshRenderer.meshPrimitive = Ground
+MeshRenderer.material = [guid="f9bf4ef2-0e5e-4632-87e2-dd600f27fde5"]
+Name.value = "Ground"
+PhysicsBody.motionType = 0
+PhysicsBody.gravityScale = 0
+PhysicsCollider.layer = 0
+PlaneColliderShape.normal = (0, 1, 0)
+TemplateGroundPlaceholder
+Transform.position = (0, 0, 0)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (6000, 1, 6000)
+
+[entity id="wind"]
+Name.value = "Wind"
+Transform.position = (0, 0, 0)
+Transform.scale = (1, 1, 1)
+WindVolume.isGlobal = true
+WindVolume.direction = (-0.8011436, 0, -0.5984721)
+WindVolume.speed = 8
+WindVolume.turbulence = 0.35932204
+WindVolume.gustFrequency = 1.125
+WindVolume.gustScale = 20
+WindVolume.gustSeed = 3
+
+[entity id="cube"]
+BoxColliderShape.halfExtents = (0.5, 0.5, 0.5)
+MeshRenderer.meshPrimitive = Cube
+MeshRenderer.material = [path="Materials/Default.material"]
+Name.value = "Cube Left"
+PhysicsBody.motionType = 2
+PhysicsCollider.layer = 1
+Transform.position = (-2, 0.5, 2)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="cube_2"]
+BoxColliderShape.halfExtents = (0.5, 0.5, 0.5)
+MeshRenderer.meshPrimitive = Cube
+MeshRenderer.material = [path="Materials/Default.material"]
+Name.value = "Cube Center"
+PhysicsBody.motionType = 2
+PhysicsCollider.layer = 1
+Transform.position = (0, 0.5, 2)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="cube_3"]
+BoxColliderShape.halfExtents = (0.5, 0.5, 0.5)
+MeshRenderer.meshPrimitive = Cube
+MeshRenderer.material = [path="Materials/Default.material"]
+Name.value = "Cube Right"
+PhysicsBody.motionType = 2
+PhysicsCollider.layer = 1
+Transform.position = (2, 0.5, 2)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="cube_4"]
+BoxColliderShape.halfExtents = (0.5, 0.5, 0.5)
+MeshRenderer.meshPrimitive = Cube
+MeshRenderer.material = [path="Materials/Default.material"]
+Name.value = "Cube Stacked"
+PhysicsBody.motionType = 2
+PhysicsCollider.layer = 1
+Transform.position = (0, 1.5, 2)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="walker"]
+CharacterController.height = 1.8
+CharacterController.radius = 0.4
+Name.value = "Walker"
+Transform.position = (-2, 1, -3)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+Walker.SideSeconds = 2
+Walker.Speed = 2
+
+[entity id="walker_body" parent="walker"]
+MeshRenderer.meshPrimitive = Capsule
+MeshRenderer.material = [path="Materials/Default.material"]
+Name.value = "Body"
+Transform.position = (0, 0.9, 0)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (0.8, 0.9, 0.8)
+
+[entity id="spinner"]
+MeshRenderer.meshPrimitive = Cube
+MeshRenderer.material = [path="Materials/Default.material"]
+Name.value = "Spinner"
+Spinner.DegreesPerSecond = 90
+Transform.position = (3, 1, -3)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[editor_camera]
+pos_x = 0
+pos_y = 3
+pos_z = -10
+yaw_deg = 90
+pitch_deg = -10
+distance = 6
+is_2d = false

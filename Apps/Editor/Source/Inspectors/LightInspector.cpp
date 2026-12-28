@@ -28,7 +28,6 @@
 #include "Rendering/Core/Device.h"
 #include "Rendering/Utils/TextureUploadHelpers.h"
 #include "UI/Controls/Button.h"
-#include "UI/Controls/Checkbox.h"
 #include "UI/Controls/Slider.h"
 #include "UI/Controls/FloatField.h"
 #include "UI/Controls/CollapsibleInfoCard.h"
@@ -337,13 +336,13 @@ static void AddIntensityReferenceGuide(UIElement* parent)
     UIElement* row = InspectorUI::AddRow(parent);
     row->AddClass("inspector-guide-row");
     InspectorUI::AddLabel(row, "Intensity Reference",
-        "Lux uses real-world photometric light values. Arbitrary uses brightness values without real-world units.");
+        "Lux uses real-world photometric light values. Abstract uses brightness values without real-world units.");
     UIElement* fieldContainer = InspectorUI::AddFieldContainer(row);
     fieldContainer->AddClass("inspector-guide-field");
 
     fieldContainer->AddChild(std::make_unique<EditorUI::CollapsibleInfoCard>(
         "Lux: real-world photometric light values.\n"
-        "Arbitrary: arbitrary, brightness values."));
+        "Abstract: brightness values with no real-world unit."));
 }
 
 } // namespace
@@ -368,8 +367,8 @@ static std::string SkyDriverNoticeText(const ECS::World& world, ECS::EntityHandl
     if (fields & kDrivesIntensity)
         return who + ((fields & kDrivesColor) ? " sets this light's direction, color and intensity from the time of day."
                                               : " sets this light's direction and intensity from the time of day.");
-    return who + " sets this light's direction and color from the time of day. Intensity is the sun's "
-                 "illuminance with the sun overhead.";
+    return who + " sets this light's direction and color from the time of day. Intensity is the overhead sun on a "
+                 "crisp day. The sky's Atmosphere preset makes it weaker or stronger.";
 }
 
 // The Intensity row of a light a sky's illuminance curve drives: the illuminance it delivers with the
@@ -519,7 +518,7 @@ void RegisterLightInspector()
             IsUnitValidForType(light->IntensityUnit, type) ? light->IntensityUnit : DefaultUnitForType(type);
         {
             const char* unitTip =
-                "Lux: real-world photometric light values. Arbitrary: arbitrary brightness values. "
+                "Lux: real-world photometric light values. Abstract: brightness values with no real-world unit. "
                 "Switching units preserves visible brightness. Only units valid for this light type are shown.";
             auto* unitField =
                 (type == LightType::Directional)
@@ -728,7 +727,6 @@ void RegisterLightInspector()
 
         // Editable: Color — swatch + RGB values, click opens color picker window
         {
-            UIElement* row = InspectorUI::AddRow(ctx.Parent);
             const std::string drivenColorMeaning = intensityDrivenBySky
                 ? " Under its sun illuminance curve the color is a hue at unit brightness, so a channel can read "
                   "above 1: the brightness is in Intensity."
@@ -741,28 +739,16 @@ void RegisterLightInspector()
                       " Turn off its Sky sets the light's color (under a custom illuminance curve) or its Sky "
                       "drives sun light to author the color here."
                 : std::string("Light color (click to open color picker; double-click to reset to white)");
-            Label* colorLabel = InspectorUI::AddLabel(row, "Color", colorTooltip.c_str());
-            if (colorLabel) colorLabel->AddClass("inspector-label-no-drag");
-            UIElement* fieldContainer = InspectorUI::AddFieldContainer(row);
-            fieldContainer->Style()
-                .Set(Style::FlexDir, FlexDirection::Row)
-                .Set(Style::AlignItems, AlignItems::Center)
-                .Set(Style::Gap, StyleLength::Px(6.0f));
-
-            const uint32_t argb = LightColorToArgb(light->Color);
-
-            auto swatch = std::make_unique<UIElement>();
-            UIElement* swatchRaw = swatch.get();
-            InspectorUI::StyleColorSwatch(swatchRaw, argb);
-            fieldContainer->AddChild(std::move(swatch));
-
-            auto rgbLabel = std::make_unique<Label>();
-            rgbLabel->AddClass("inspector-text");
-            rgbLabel->SetText(InspectorUI::FormatColorRgb(light->Color[0], light->Color[1], light->Color[2]));
-            if (!colorDrivenBySky)
-                rgbLabel->Style().Set(Style::Cursor, CursorStyle::Pointer);
-            Label* rgbLabelRaw = rgbLabel.get();
-            fieldContainer->AddChild(std::move(rgbLabel));
+            const InspectorUI::ColorSwatchRow swatchRow = InspectorUI::AddColorSwatchRow(
+                ctx.Parent, "Color", colorTooltip.c_str(), LightColorToArgb(light->Color),
+                colorDrivenBySky ? std::string("set by the sky")
+                                 : InspectorUI::FormatColorRgb(light->Color[0], light->Color[1], light->Color[2]));
+            Label* colorLabel = swatchRow.Name;
+            UIElement* swatchRaw = swatchRow.Swatch;
+            Label* rgbLabelRaw = swatchRow.Value;
+            // Read-only while a sky drives it: the readout invites no click.
+            if (colorDrivenBySky)
+                rgbLabelRaw->Style().Set(Style::Cursor, CursorStyle::Auto);
 
             // The picker's callbacks outlive an inspector rebuild: resolve the row through
             // weak refs instead of holding the freed widgets.
@@ -775,11 +761,7 @@ void RegisterLightInspector()
             // frame, so the row says who owns it instead of accepting one.
             if (colorDrivenBySky)
             {
-                auto owner = std::make_unique<Label>();
-                owner->AddClass("inspector-text");
-                owner->SetText("set by the sky");
-                owner->SetTooltip(colorTooltip);
-                fieldContainer->AddChild(std::move(owner));
+                rgbLabelRaw->SetTooltip(colorTooltip);
                 InspectorUI::DisableRowOfControl(rgbLabelRaw);
             }
             else
@@ -1043,8 +1025,11 @@ void RegisterLightInspector()
                                               activeQuality == Q::PoissonPCF);
                 // PCSS derives penumbra from angular diameter × blocker distance.
                 // DPCF uses the same tan(half angle) to weight contact hardening.
-                // Grid / Poisson / MSM4 do not read it.
-                const bool showAngularDiameter = (activeQuality == Q::PCSS || activeQuality == Q::DPCF);
+                // The Ray Traced mode softens its mask with it, under any filter.
+                const Rendering::IDevice* device = rs->GetDevice();
+                const bool rayTracedModeAvailable = device && device->GetCapabilities().supportsRayQuery;
+                const bool showAngularDiameter =
+                    activeQuality == Q::PCSS || activeQuality == Q::DPCF || rayTracedModeAvailable;
 
                 if (showAngularDiameter)
                 {
@@ -1057,7 +1042,9 @@ void RegisterLightInspector()
                         "control on penumbra width. An occluder d behind the receiver casts\n"
                         "a penumbra of d x tan(half angle); no divide by distance, the light\n"
                         "is at infinity.\n"
-                        "0 = perfectly collimated (hard shadows); 0.53 = the sun; 20 ~ broad overcast.",
+                        "0 = perfectly collimated (hard shadows); 0.53 = the sun; 20 ~ broad overcast.\n"
+                        "Read by the PCSS and Dilated PCF filters and by the Ray Traced shadow mode\n"
+                        "(Shadow Settings); the other filters ignore it.",
                         extras);
                 }
 
@@ -1208,19 +1195,15 @@ void RegisterLightInspector()
                 // PCSS receiver-plane depth bias (slope-corrected self-shadow fix).
                 if (showPcss)
                 {
-                    UIElement* rpbRow = InspectorUI::AddRow(ctx.Parent);
-                    InspectorUI::AddLabel(rpbRow, "PCSS Receiver Plane Bias",
+                    Toggle* receiverPlaneBias = AddToggleRow(ctx.Parent, "PCSS Receiver Plane Bias",
+                        feature->IsPcssReceiverPlaneBias(),
+                        [](bool v) {
+                            auto* rs2 = EngineCore::GetInstance().GetRenderServices();
+                            if (auto* f = rs2 ? rs2->GetFeature<Engine::Renderer::ShadowMapRenderFeature>() : nullptr)
+                                f->SetPcssReceiverPlaneBias(v);
+                        },
                         "Receiver-plane depth bias: per-pixel slope correction. Fixes acne on grazing surfaces.\nCosts a dFdx/dFdy pair per shadowed fragment.");
-                    UIElement* rpbContainer = InspectorUI::AddFieldContainer(rpbRow);
-                    auto rpbCheck = std::make_unique<Checkbox>();
-                    rpbCheck->SetChecked(feature->IsPcssReceiverPlaneBias());
-                    rpbCheck->SetTooltip("Enable receiver-plane slope bias for PCSS shadows.");
-                    rpbCheck->SetOnValueChanged([](const bool& v) {
-                        auto* rs2 = EngineCore::GetInstance().GetRenderServices();
-                        if (auto* f = rs2 ? rs2->GetFeature<Engine::Renderer::ShadowMapRenderFeature>() : nullptr)
-                            f->SetPcssReceiverPlaneBias(v);
-                    });
-                    rpbContainer->AddChild(std::move(rpbCheck));
+                    receiverPlaneBias->SetTooltip("Enable receiver-plane slope bias for PCSS shadows.");
                 }
 
             }

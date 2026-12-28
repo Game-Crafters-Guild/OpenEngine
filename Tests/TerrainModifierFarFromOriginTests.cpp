@@ -520,7 +520,6 @@ struct GpuBakeRows
 GpuBakeRows RecordGpuBakeRows(const Mathematics::WorldPosition& center)
 {
     Scene scene;
-    SetGpuHeightBakeEnabledForTests(1);
     TiledTerrainData& tiled =
         scene.AddTiledTerrain(center, 256.0f, 256.0f, 1.0f, TerrainTests::GeneratedNoiseBase());
     tiled.AtlasGpuBakeEligible = true;
@@ -528,7 +527,6 @@ GpuBakeRows RecordGpuBakeRows(const Mathematics::WorldPosition& center)
     // The kernel's flatten takes its own target height (the volume's height refuses the GPU path).
     scene.World.GetComponentForWrite<Components::TerrainFlattenEffect>(flatten)->UseVolumeHeight = false;
     scene.Bake();
-    SetGpuHeightBakeEnabledForTests(-1);
     return {tiled.GpuBakeBatch.Modifiers, tiled.GpuBakeBatch.Tiles, tiled.BakeFrame().Anchor(),
             static_cast<uint32>(tiled.HeightBakeReport.TerrainRefusal),
             static_cast<uint32>(tiled.HeightBakeReport.ModifierRefusal.Reason)};

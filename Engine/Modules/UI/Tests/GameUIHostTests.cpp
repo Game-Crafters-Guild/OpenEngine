@@ -835,11 +835,10 @@ TEST(GameUIHostTests, ACancelledGestureSwallowsTheReleaseThatEndsIt)
     EXPECT_EQ(clicks, 1) << "the surface stayed deaf after the cancelled gesture ended";
 }
 
-// REPRO: mirrors the exact GameUIHost subtree path — empty root + a per-entity
+// The exact GameUIHost subtree path — empty root + a per-entity
 // subtree child + an ELEMENT-level stylesheet (the AttachStyleToSubtreeFromAsset
 // mechanism) carrying .slot:hover — and asserts the RESOLVED background flips on
-// hover (not just that events fire). This isolates the reported bug: :hover style
-// not applying to the game HUD.
+// hover (not just that events fire).
 TEST(GameUIHostTests, SubtreeHoverStyleApplies)
 {
     auto dev = MakeHeadlessDevice();
@@ -891,7 +890,7 @@ TEST(GameUIHostTests, SubtreeHoverStyleApplies)
                             << " hovered=0x" << hovered << ")";
 }
 
-// Companion for :active — the user's exact gesture: hover an element, THEN hold the
+// Companion for :active — the exact gesture: hover an element, THEN hold the
 // mouse button. The pressed (already-hovered) element must re-cascade with :active
 // and its resolved background must change. This isolates the press-on-hovered-element
 // path (no hover transition on the press frame), which is where :active was dropped.
@@ -1343,13 +1342,9 @@ TEST(GameUIHostTests, NotReadyFullscreenDoesNotSuppressOverlay)
         << "the HUD must be suppressed once the menu's layout binds";
 }
 
-// An absolutely positioned auto-sized container (the post-layout auto-size
-// pass) must shrink when a child goes display:none and grow back when it
-// returns — on the main axis of either flex direction. Hidden children keep
-// their last committed rect (CommitLayoutRects skips display:none subtrees),
-// so the auto-size union has to skip them — otherwise the container stays
-// stuck at its old size (the Scene View floating tool overlay bug, in both
-// its vertical and bottom-docked horizontal orientations).
+// An auto-sized absolute container shrinks when a child goes display:none and
+// grows back when it returns, on the main axis of either flex direction (the
+// Scene View floating tool overlay, vertical and docked along the bottom).
 namespace
 {
 void RunAbsoluteAutoSizeHiddenChildCase(bool horizontal)
@@ -1621,7 +1616,7 @@ TEST(GameUIHostTests, BindGenerationBumpsOnLayoutHotReload)
         f << "<uielement id='hud'><button id='heal' /></uielement>\n";
     }
     assets.GetEventDispatcher().DispatchEvent(
-        AssetEvent(AssetEventType::AssetModified, guid, AssetType::UILayout, path.string()));
+        AssetEvent(AssetEventType::AssetModified, guid, AssetType::UILayout, path));
 
     // Host Update pumps UIHotReload; no further SyncFromWorld runs.
     GameUIHostTestAccess::Update(host, 0.0f, 200, 200);
@@ -1711,7 +1706,7 @@ TEST(GameUIHostTests, NotifyGameplayStoppedRebuildDropsPlayHandlers)
     world.ProcessCommands();
 
     GameUIHostTestAccess::SyncFromWorld(host, world);
-    auto* btn = dynamic_cast<Button*>(GameUI::FindElementById("take-damage"_sid));
+    auto* btn = GameUI::FindElementById<Button>("take-damage"_sid);
     ASSERT_NE(btn, nullptr);
 
     int clicks = 0;
@@ -1721,7 +1716,7 @@ TEST(GameUIHostTests, NotifyGameplayStoppedRebuildDropsPlayHandlers)
 
     GameUI::NotifyGameplayStopped();
     GameUIHostTestAccess::SyncFromWorld(host, world);
-    auto* rebuilt = dynamic_cast<Button*>(GameUI::FindElementById("take-damage"_sid));
+    auto* rebuilt = GameUI::FindElementById<Button>("take-damage"_sid);
     ASSERT_NE(rebuilt, nullptr);
     rebuilt->TriggerClick();
     EXPECT_EQ(clicks, 1) << "rebuilt HUD must not keep the play-session click subscription";
@@ -1955,7 +1950,7 @@ TEST(GameUIHostTests, SessionEventDoesNotFireWhenThePointerStreamEndsMidPress)
     GameUIHostTestAccess::Update(host, 0.0f, 200, 200);
     DriveUiRender(*host.GetUIManager(), rg);
 
-    auto* btn = dynamic_cast<Button*>(GameUI::FindElementById("take-damage"_sid));
+    auto* btn = GameUI::FindElementById<Button>("take-damage"_sid);
     ASSERT_NE(btn, nullptr);
     ASSERT_GT(btn->GetLayoutWidth(), 0.0f) << "button has no layout — the pointer could never hit it";
 
@@ -2065,7 +2060,7 @@ struct ReplacedUnderPressFixture
             f << "<uielement class='hud-root'><button id='heal' class='btn' /></uielement>\n";
         }
         Assets.GetEventDispatcher().DispatchEvent(
-            AssetEvent(AssetEventType::AssetModified, layoutGuid, AssetType::UILayout, uxml.string()));
+            AssetEvent(AssetEventType::AssetModified, layoutGuid, AssetType::UILayout, uxml));
         Update();
 
         // Instrument checks: the armed button is gone, its replacement sits under the

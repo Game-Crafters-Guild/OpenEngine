@@ -121,17 +121,14 @@ struct TextureViewTag{}; using TextureViewHandle = StrongHandle<TextureViewTag>;
 // address) so unrelated consumers can hold different filtered instance sets
 // over the SAME shared BLAS pool — e.g. the ray-traced shadow-mask lane's
 // cast-shadow-only TLAS and the GI lane's unfiltered TLAS. Acquire once per
-// consumer lifetime; slots are cheap (a few ever exist) so there is no
-// recycling.
+// consumer lifetime. After ReleaseTlasSlot, do not use the handle again.
 //
 // Lives here rather than in AccelerationStructure.h because
 // DescriptorSetUpdate names it: binding a TLAS to a shader is part of the
 // device's descriptor vocabulary, and AccelerationStructure.h sits above
 // Device.h in the include order. BLAS handles stay in AccelerationStructure.h
 // — nothing binds a BLAS directly.
-// Encoding: raw id = slot index + 1, 0 = invalid — the same wire format the
-// other AS handle (AccelerationStructureHandle) uses, now expressed through
-// the shared StrongHandle machinery instead of a hand-rolled struct.
+// The value is opaque; 0 = invalid (StrongHandle's own invalid).
 struct TlasSlotTag{};    using TlasSlotHandle = StrongHandle<TlasSlotTag>;
 
 // Zero‑overhead and triviality guarantees (compile‑time)
@@ -220,7 +217,7 @@ public:
           m_Generations(std::move(other.m_Generations)),
           m_Alive(std::move(other.m_Alive)), m_LiveCount(other.m_LiveCount)
     {
-        other.Reset();
+        other.ResetMovedFrom();
     }
     HandleManager& operator=(HandleManager&& other) noexcept {
         if (this != &other) {
@@ -230,7 +227,7 @@ public:
             m_Generations = std::move(other.m_Generations);
             m_Alive = std::move(other.m_Alive);
             m_LiveCount = other.m_LiveCount;
-            other.Reset();
+            other.ResetMovedFrom();
         }
         return *this;
     }
@@ -310,8 +307,31 @@ public:
      */
     void Destroy(Handle handle) {
         if (!IsAlive(handle)) return;
+        Release(handle.Index());
+    }
 
-        uint64_t index = handle.Index();
+    /**
+     * @brief Release every live handle as Destroy does; the generations stay. No handle from
+     * before the call is alive after it, and no later Create returns one. O(slots ever created).
+     */
+    void Clear() {
+        for (uint64_t index = 0; index < m_Generations.size(); ++index) {
+            if (m_Alive[index]) Release(index);
+        }
+    }
+
+    /**
+     * @brief Get current number of allocated handles
+     */
+    size_t Size() const {
+        return m_LiveCount;
+    }
+
+private:
+    // Marks a live slot dead, then advances its generation and queues the slot
+    // for reuse, or retires it. The ring was sized when the slot was created,
+    // so a release never allocates.
+    void Release(uint64_t index) {
         m_Alive[index] = false;
         --m_LiveCount;
         // Retire exhausted slots instead of wrapping the 8-bit generation:
@@ -327,10 +347,9 @@ public:
         }
     }
 
-    /**
-     * @brief Reset the manager, invalidating all handles
-     */
-    void Reset() {
+    // Only for a manager whose storage was moved out: the new owner answers for
+    // every handle this one handed out, so this one starts over empty.
+    void ResetMovedFrom() {
         m_Generations.clear();
         m_Alive.clear();
         m_LiveCount = 0;
@@ -338,14 +357,6 @@ public:
         m_FreeHead = m_FreeCount = 0;
     }
 
-    /**
-     * @brief Get current number of allocated handles
-     */
-    size_t Size() const {
-        return m_LiveCount;
-    }
-
-private:
     // Ring storage sized before a slot is created: Destroy must never allocate
     // after invalidating a resource. Reuse order stays FIFO.
     std::vector<uint64_t> m_FreeIndices;
@@ -444,9 +455,8 @@ public:
      *
      * Returns an INTERIOR pointer into m_Data. Any subsequent Create() may resize
      * the vector and invalidate it, so the result must be consumed before the next
-     * mutation and must never outlive the lock a caller used to obtain it. Callers
-     * that publish across a lock boundary copy the element out instead — see
-     * TextureManager::GetTexture.
+     * mutation and must never outlive the lock a caller used to obtain it. A lookup
+     * beside a Create on another thread needs ResourceHandleTable instead.
      */
     T* Get(Handle handle) {
         return IsValid(handle) ? &m_Data[handle.Index()] : nullptr;
@@ -471,11 +481,13 @@ public:
     }
 
     /**
-     * @brief Clear all elements
+     * @brief Destroy every element and release every handle. The generations stay
+     * (HandleManager::Clear): no handle from before a Clear resolves after it, and no later
+     * Create returns one.
      */
     void Clear() {
         m_Data.clear();
-        m_Manager.Reset();
+        m_Manager.Clear();
     }
 
     /**

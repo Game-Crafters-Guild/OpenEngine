@@ -143,17 +143,10 @@ bool SameWorldBoxFields(const GPUInstance& a, const GPUInstance& b)
            a.sectorPacked[0] == b.sectorPacked[0] && a.sectorPacked[1] == b.sectorPacked[1];
 }
 
-// True when `box`, inside `bounds`, reaches a face of it: without `box`, the union can shrink.
-bool TouchesFace(const Mathematics::AABB& box, const Mathematics::AABB& bounds)
-{
-    return box.min.x <= bounds.min.x || box.min.y <= bounds.min.y || box.min.z <= bounds.min.z ||
-           box.max.x >= bounds.max.x || box.max.y >= bounds.max.y || box.max.z >= bounds.max.z;
-}
-
 GPUInstance MakeTombstoneInstance()
 {
     GPUInstance instance{};
-    instance.meshIndex = 0xFFFFFFFFu;
+    instance.meshIndex = GPUScene::kTombstoneMeshIndex;
     instance.materialIndex = 0xFFFFFFFFu;
     instance.boundingRadius = 0.0f;
     return instance;
@@ -207,8 +200,6 @@ void GPUScene::SetCullingShaderLoader(CullingShaderLoaderFunc loader)
 GPUScene::GPUScene(IDevice* device)
     : m_Device(device),
       m_DebugName("GPUScene"),
-      m_MeshBuffer(INVALID_BUFFER_HANDLE),
-      m_IndirectArgsBuffer(INVALID_BUFFER_HANDLE),
       m_MaxInstances(0),
       m_MaxMeshes(0),
       m_InstanceCount(0),
@@ -253,6 +244,7 @@ bool GPUScene::Initialize(uint32_t instanceRowLimit, uint32_t maxMeshes, bool cu
     m_MaxMeshes = maxMeshes;
     m_MeshCapacityErrorLogged = false;
     m_InstanceRowLimitReported = false;
+    m_InstanceGrowthFailureReported = false;
     m_InstanceRowRefusedFrame.reset();
     Logger::Log::Info("GPUScene: instance row limit {} (asked {}; set by {}), {} mesh rows", m_MaxInstances,
                       instanceRowLimit, InstanceRowLimitTermName(limit.Term), maxMeshes);
@@ -267,11 +259,17 @@ bool GPUScene::Initialize(uint32_t instanceRowLimit, uint32_t maxMeshes, bool cu
     // The CPU instance arrays start at the GPU buffers' first capacity; AddInstance doubles them.
     const uint32_t initialInstanceRows = std::min(kInitialInstanceCapacity, m_MaxInstances);
     m_Instances.reserve(initialInstanceRows);
-    // m_Instances keeps its capacity across Shutdown: the free set covers that capacity.
+    // m_Instances keeps its capacity across Shutdown: the free set, the world box blocks and the skinned row lists
+    // cover that capacity.
     m_FreeInstanceSlots.Reserve(static_cast<uint32_t>(m_Instances.capacity()));
+    m_WorldBounds.Reserve(m_Instances.capacity());
+    m_SkinnedRows.reserve(m_Instances.capacity());
+    m_SkinnedRowPlaces.reserve(m_Instances.capacity());
     if (m_ScatterHotEnabled)
         m_ScatterHot.reserve(initialInstanceRows);
     m_Meshes.reserve(maxMeshes);
+
+    m_ChangedSlotLogStart = m_ChangedSlotLogCount;
 
     // Create GPU buffers
     CreateBuffers();
@@ -302,14 +300,25 @@ BufferHandle CreateSlotBuffer(IDevice& device, size_t minimumBytes, size_t rowBy
     return device.CreateBuffer(d);
 }
 
-// Frees a frame slot's row set in the order instance, scatter hot, far sphere, and clears each handle. The device
-// defers each free until the GPU has finished every frame that read the buffer.
+// Frees a frame slot's row set in the order instance, scatter hot, far sphere, and clears each handle. Only for
+// buffers that no frame in flight reads: the device does not protect such a read on every backend.
 void FreeSlotBuffers(IDevice& device, GPUSceneFrameResources& frame)
 {
     for (BufferHandle* buffer : {&frame.instanceBuffer, &frame.scatterHotBuffer, &frame.farSphereBuffer})
     {
         if (buffer->IsValid())
             device.DestroyBuffer(*buffer);
+        *buffer = {};
+    }
+}
+
+// Retires a frame slot's row set and clears each handle. The passes that the frame declared before a growth still
+// bind the old buffers.
+void RetireSlotBuffers(RetiredBufferQueue& retired, GPUSceneFrameResources& frame)
+{
+    for (BufferHandle* buffer : {&frame.instanceBuffer, &frame.scatterHotBuffer, &frame.farSphereBuffer})
+    {
+        retired.Retire(*buffer);
         *buffer = {};
     }
 }
@@ -320,26 +329,14 @@ void GPUScene::Shutdown()
     if (m_Device)
     {
         // Destroy buffers
-        if (m_MeshBuffer.IsValid())
-        {
-            m_Device->DestroyBuffer(m_MeshBuffer);
-            m_MeshBuffer = INVALID_BUFFER_HANDLE;
-        }
-        if (m_IndirectArgsBuffer.IsValid())
-        {
-            m_Device->DestroyBuffer(m_IndirectArgsBuffer);
-            m_IndirectArgsBuffer = INVALID_BUFFER_HANDLE;
-        }
-
+        m_RetiredSlotBuffers.DestroyAll(*m_Device);
         for (uint32_t i = 0; i < kMaxFramesInFlight; ++i)
         {
             auto& fr = m_Frames[i];
             FreeSlotBuffers(*m_Device, fr);
             m_FarSphereBufferFailureReported[i] = false;
-            if (fr.meshBuffer.IsValid() && fr.meshBuffer != m_MeshBuffer)
+            if (fr.meshBuffer.IsValid())
                 m_Device->DestroyBuffer(fr.meshBuffer);
-            if (fr.indirectArgsBuffer.IsValid() && fr.indirectArgsBuffer != m_IndirectArgsBuffer)
-                m_Device->DestroyBuffer(fr.indirectArgsBuffer);
             fr = {};
         }
 
@@ -355,6 +352,8 @@ void GPUScene::Shutdown()
     m_Instances.clear();
     m_ScatterHot.clear();
     m_FarSpheres.clear();
+    m_SkinnedRows.clear();
+    m_SkinnedRowPlaces.clear();
     m_FreeInstanceSlots.Clear();
     m_Meshes.clear();
     m_BatchRegistry.Clear();
@@ -365,13 +364,17 @@ void GPUScene::Shutdown()
     // every cursor handed out, so each consumer rebuilds what it keyed by slot.
     m_ReleaseLogStart = GetReleasedSlotCount() + 1u;
     m_ReleaseLog.clear();
+    m_ChangedSlotLogEnabled = false;
+    std::vector<uint32_t>{}.swap(m_ChangedSlotLog);
+    m_ChangedSlotLogCount += 1u;
+    m_ChangedSlotLogStart = m_ChangedSlotLogCount;
     m_InstanceContinuityStamps.clear();
     m_ContinuityResetSlots.clear();
     m_InstanceSlotHighWater = 0;
 
     m_InstanceCount = 0;
     m_MeshCount = 0;
-    m_InstancesAABBDirty = true;
+    m_WorldBounds.Clear();
 }
 
 void GPUScene::ReprovisionAfterDeviceRebuild()
@@ -383,6 +386,8 @@ void GPUScene::ReprovisionAfterDeviceRebuild()
     // assigns fresh handles unconditionally; the old VkBuffers were already freed
     // by the device-rebuild teardown, so there is nothing to destroy here (and
     // DestroyBuffer on a dead handle would double-free a recycled slot).
+    // The retired buffers were freed by the same teardown.
+    m_RetiredSlotBuffers.Forget();
     CreateBuffers();
 
     // The lazily-created culling pipeline handles are dead; drop them ALL so they
@@ -414,7 +419,6 @@ void GPUScene::ReprovisionAfterDeviceRebuild()
         m_InstancesDirtySlots[s] = true;
         m_MeshesDirtySlots[s] = true;
     }
-    m_InstancesAABBDirty = true;
 
     // Upload the current slot now; remaining slots flush as they become current.
     UpdateGPUBuffers();
@@ -448,6 +452,25 @@ void GPUScene::MarkInstanceDirtyAllSlots(uint32_t instanceIndex)
     }
 }
 
+void GPUScene::NoteSkinnedRow(uint32_t row, bool wasSkinned, bool isSkinned)
+{
+    if (wasSkinned == isSkinned)
+        return;
+    uint32_t& place = m_SkinnedRowPlaces[row];
+    if (isSkinned)
+    {
+        place = static_cast<uint32_t>(m_SkinnedRows.size());
+        m_SkinnedRows.push_back(row);
+        return;
+    }
+    assert(place < m_SkinnedRows.size() && m_SkinnedRows[place] == row && "GPUScene: the skinned row list lost a row");
+    const uint32_t moved = m_SkinnedRows.back();
+    m_SkinnedRows[place] = moved;
+    m_SkinnedRowPlaces[moved] = place;
+    m_SkinnedRows.pop_back();
+    place = kNotSkinnedRow;
+}
+
 uint32_t GPUScene::AddInstance(const GPUInstance& instance)
 {
     assert(!m_RowBatchInFlight.load(std::memory_order_relaxed) &&
@@ -467,7 +490,12 @@ uint32_t GPUScene::AddInstance(const GPUInstance& instance)
     const size_t capacityBefore = m_Instances.capacity();
     ReserveGeometric(m_Instances, rows);
     if (m_Instances.capacity() != capacityBefore)
+    {
         m_FreeInstanceSlots.Reserve(static_cast<uint32_t>(m_Instances.capacity()));
+        m_WorldBounds.Reserve(m_Instances.capacity());
+        m_SkinnedRows.reserve(m_Instances.capacity());
+        m_SkinnedRowPlaces.reserve(m_Instances.capacity());
+    }
     if (m_ScatterHotEnabled)
         ReserveGeometric(m_ScatterHot, rows);
     // The release log takes one entry per removed row: room for every live row
@@ -519,11 +547,19 @@ uint32_t GPUScene::AddInstance(const GPUInstance& instance)
     else
         m_InstanceSlotHighWater = index + 1u;
 
+    // A reused slot holds a tombstone, which reads no skin palette.
+    if (m_SkinnedRowPlaces.size() <= index)
+        m_SkinnedRowPlaces.resize(static_cast<size_t>(index) + 1u, kNotSkinnedRow);
+    NoteSkinnedRow(index, false, ReadsSkinPalette(instance));
+
     m_InstanceCount++;
     m_InstancesDirty = true;
-    // A new row has no old box, so it can only widen the cached box.
-    ApplyInstanceBoundsChange({.Added = InstanceWorldBox(instance)});
+    // A new row has no old box, so it can only widen its block's box.
+    m_WorldBounds.NoteChange(index, Mathematics::AABB::Empty(), InstanceWorldBox(instance));
+    ApplyWorldBounds();
     MarkInstanceDirtyAllSlots(index);
+    if (m_ChangedSlotLogEnabled)
+        RecordChangedInstanceSlot(index);
     for (uint32_t s = 0; s < m_FramesInFlight; ++s) m_InstancesDirtySlots[s] = true;
 
     // Reused free slots always hold a tombstone (RemoveInstance wrote it
@@ -558,8 +594,8 @@ void GPUScene::UpdateInstance(uint32_t instanceIndex, const GPUInstance& instanc
         (m_Instances[instanceIndex].flags & kInstanceFlagMirrored) != 0u,
         instance.materialIndex, instance.meshIndex,
         (instance.flags & kInstanceFlagMirrored) != 0u);
-    InstanceBoundsChange boundsChange;
-    CollectInstanceBoundsChange(boundsChange, instanceIndex, m_Instances[instanceIndex], instance);
+    NoteRowBounds(instanceIndex, m_Instances[instanceIndex], instance);
+    NoteSkinnedRow(instanceIndex, ReadsSkinPalette(m_Instances[instanceIndex]), ReadsSkinPalette(instance));
     m_Instances[instanceIndex] = instance;
     // The no-op skip above compared the whole 240 B; a change reaching here can
     // touch scatter-hot fields, so refresh the mirror row unconditionally (it
@@ -567,8 +603,10 @@ void GPUScene::UpdateInstance(uint32_t instanceIndex, const GPUInstance& instanc
     if (m_ScatterHotEnabled && instanceIndex < m_ScatterHot.size())
         m_ScatterHot[instanceIndex] = MakeScatterHot(instance);
     m_InstancesDirty = true;
-    ApplyInstanceBoundsChange(boundsChange);
+    ApplyWorldBounds();
     MarkInstanceDirtyAllSlots(instanceIndex);
+    if (m_ChangedSlotLogEnabled)
+        RecordChangedInstanceSlot(instanceIndex);
     for (uint32_t s = 0; s < m_FramesInFlight; ++s) m_InstancesDirtySlots[s] = true;
 }
 
@@ -635,14 +673,13 @@ void GPUScene::UpdateInstances(std::span<const InstanceWrite> writes, RangeRunne
     m_RowWriteOutcomes.resize(writes.size());
     m_RowBatchExceptions.clear();
     m_RowBatchAnyChanged = false;
-    m_RowBatchBoundsChange = {};
     m_RowBatchInFlight.store(true, std::memory_order_relaxed);
     runRanges(writes.size(), [this, writes](size_t begin, size_t end) { CopyInstanceRows(writes, begin, end); });
     m_RowBatchInFlight.store(false, std::memory_order_relaxed);
 
     // The writes the row phase could not finish, in span order: an index past
-    // the scene is reported, and a changed batch key updates the registry in
-    // the order per-write UpdateInstance calls would. Usually none.
+    // the scene is reported, and a changed batch key or skin palette reading updates
+    // the registry and the skinned rows in the order per-write UpdateInstance calls would. Usually none.
     std::sort(m_RowBatchExceptions.begin(), m_RowBatchExceptions.end());
     for (const size_t i : m_RowBatchExceptions)
     {
@@ -655,11 +692,12 @@ void GPUScene::UpdateInstances(std::span<const InstanceWrite> writes, RangeRunne
         m_BatchRegistry.OnInstanceUpdated(outcome.OldMaterialIndex, outcome.OldMeshIndex,
                                           outcome.OldMirrored, outcome.NewMaterialIndex,
                                           outcome.NewMeshIndex, outcome.NewMirrored);
+        NoteSkinnedRow(outcome.InstanceIndex, outcome.OldSkinned, outcome.NewSkinned);
     }
     if (!m_RowBatchAnyChanged)
         return;
     m_InstancesDirty = true;
-    ApplyInstanceBoundsChange(m_RowBatchBoundsChange);
+    ApplyWorldBounds();
     for (uint32_t s = 0; s < m_FramesInFlight; ++s) m_InstancesDirtySlots[s] = true;
 }
 
@@ -671,11 +709,15 @@ void GPUScene::CopyInstanceRows(std::span<const InstanceWrite> writes, size_t be
     // the range whose OR turned the word nonzero lists it, so each word is
     // listed once per slot. The list's order is free (the flush sorts it).
     const size_t rowCount = m_Instances.size();
+    const bool logChangedSlots = m_ChangedSlotLogEnabled;
     uint32_t newWords[kMaxFramesInFlight][kRowBatchWordStage];
     uint32_t newWordCount[kMaxFramesInFlight]{};
+    uint32_t changedSlots[kRowBatchWordStage];
+    uint32_t changedSlotCount = 0;
     std::vector<size_t> exceptions;
     bool anyChanged = false;
-    InstanceBoundsChange boundsChange;
+    InstanceBoundsBlocks::BlockChange boundsStage[kRowBatchBoundsStage];
+    uint32_t boundsStageCount = 0;
     for (size_t i = begin; i < end; ++i)
     {
         const InstanceWrite& write = writes[i];
@@ -695,14 +737,28 @@ void GPUScene::CopyInstanceRows(std::span<const InstanceWrite> writes, size_t be
         outcome.NewMaterialIndex = write.Instance.materialIndex;
         outcome.NewMeshIndex = write.Instance.meshIndex;
         outcome.NewMirrored = (write.Instance.flags & kInstanceFlagMirrored) != 0u;
+        outcome.OldSkinned = ReadsSkinPalette(row);
+        outcome.NewSkinned = ReadsSkinPalette(write.Instance);
         anyChanged = true;
         if (outcome.OldMaterialIndex != outcome.NewMaterialIndex || outcome.OldMeshIndex != outcome.NewMeshIndex ||
-            outcome.OldMirrored != outcome.NewMirrored)
+            outcome.OldMirrored != outcome.NewMirrored || outcome.OldSkinned != outcome.NewSkinned)
             exceptions.push_back(i);
-        CollectInstanceBoundsChange(boundsChange, write.InstanceIndex, row, write.Instance);
+        InstanceBoundsBlocks::BlockChange boundsChange;
+        if (ClassifyRowBounds(write.InstanceIndex, row, write.Instance, boundsChange))
+            StageRowBatchBounds(boundsStage, boundsStageCount, boundsChange);
         row = write.Instance;
         if (m_ScatterHotEnabled && write.InstanceIndex < m_ScatterHot.size())
             m_ScatterHot[write.InstanceIndex] = MakeScatterHot(write.Instance);
+
+        if (logChangedSlots)
+        {
+            if (changedSlotCount == kRowBatchWordStage)
+            {
+                AppendRowBatchChangedSlots(changedSlots, changedSlotCount);
+                changedSlotCount = 0;
+            }
+            changedSlots[changedSlotCount++] = write.InstanceIndex;
+        }
 
         const uint32_t word = write.InstanceIndex / 64u;
         for (uint32_t s = 0; s < m_FramesInFlight; ++s)
@@ -725,39 +781,89 @@ void GPUScene::CopyInstanceRows(std::span<const InstanceWrite> writes, size_t be
     if (!exceptions.empty() || anyChanged)
     {
         std::lock_guard lock(m_RowBatchMutex);
+        for (uint32_t slotIdx = 0; slotIdx < changedSlotCount; ++slotIdx)
+            RecordChangedInstanceSlot(changedSlots[slotIdx]);
         m_RowBatchExceptions.insert(m_RowBatchExceptions.end(), exceptions.begin(), exceptions.end());
         m_RowBatchAnyChanged = m_RowBatchAnyChanged || anyChanged;
-        m_RowBatchBoundsChange.NeedsRescan = m_RowBatchBoundsChange.NeedsRescan || boundsChange.NeedsRescan;
-        m_RowBatchBoundsChange.Added.Expand(boundsChange.Added);
+        for (uint32_t stageIdx = 0; stageIdx < boundsStageCount; ++stageIdx)
+            m_WorldBounds.Merge(boundsStage[stageIdx]);
     }
 }
 
-void GPUScene::CollectInstanceBoundsChange(InstanceBoundsChange& change, uint32_t instanceIndex,
-                                           const GPUInstance& oldRow, const GPUInstance& newRow) const
+void GPUScene::StageRowBatchBounds(InstanceBoundsBlocks::BlockChange* stage, uint32_t& count,
+                                   const InstanceBoundsBlocks::BlockChange& change)
 {
-    // A pending rescan reads every row anyway. A free slot and an equal sphere leave the box as it is.
-    if (m_InstancesAABBDirty || change.NeedsRescan || m_FreeInstanceSlots.IsSet(instanceIndex) ||
-        SameWorldBoxFields(oldRow, newRow))
+    // Rows of one block often come in a run: they share one entry.
+    if (count != 0u && stage[count - 1u].Block == change.Block)
+    {
+        stage[count - 1u].Combine(change);
         return;
-    const Mathematics::AABB oldBox = InstanceWorldBox(oldRow);
-    if (!oldBox.IsEmpty() && TouchesFace(oldBox, m_InstancesAABB))
-        change.NeedsRescan = true;
-    else
-        change.Added.Expand(InstanceWorldBox(newRow));
+    }
+    if (count == kRowBatchBoundsStage)
+    {
+        std::lock_guard lock(m_RowBatchMutex);
+        for (uint32_t i = 0; i < count; ++i)
+            m_WorldBounds.Merge(stage[i]);
+        count = 0;
+    }
+    stage[count++] = change;
 }
 
-void GPUScene::ApplyInstanceBoundsChange(const InstanceBoundsChange& change)
+bool GPUScene::ClassifyRowBounds(uint32_t instanceIndex, const GPUInstance& oldRow, const GPUInstance& newRow,
+                                 InstanceBoundsBlocks::BlockChange& change) const
 {
-    if (change.NeedsRescan)
-        m_InstancesAABBDirty = true;
-    else if (!m_InstancesAABBDirty)
-        m_InstancesAABB.Expand(change.Added);
+    // A free slot does not count, and an equal sphere leaves the box as it is.
+    if (m_FreeInstanceSlots.IsSet(instanceIndex) || SameWorldBoxFields(oldRow, newRow))
+        return false;
+    return m_WorldBounds.Classify(instanceIndex, InstanceWorldBox(oldRow), InstanceWorldBox(newRow), change);
+}
+
+void GPUScene::NoteRowBounds(uint32_t instanceIndex, const GPUInstance& oldRow, const GPUInstance& newRow)
+{
+    InstanceBoundsBlocks::BlockChange change;
+    if (ClassifyRowBounds(instanceIndex, oldRow, newRow, change))
+        m_WorldBounds.Merge(change);
+}
+
+void GPUScene::ApplyWorldBounds()
+{
+    m_WorldBounds.Apply(static_cast<uint32_t>(m_Instances.size()));
 }
 
 void GPUScene::AppendRowBatchWords(uint32_t slot, const uint32_t* words, uint32_t count)
 {
     std::lock_guard lock(m_RowBatchMutex);
     m_InstanceDirtyWords[slot].insert(m_InstanceDirtyWords[slot].end(), words, words + count);
+}
+
+void GPUScene::EnableChangedSlotLog()
+{
+    assert(!m_RowBatchInFlight.load(std::memory_order_relaxed) &&
+           "GPUScene::EnableChangedSlotLog during UpdateInstances");
+    if (m_ChangedSlotLogEnabled)
+        return;
+    m_ChangedSlotLog.assign(kChangedSlotLogRetention, 0u);
+    m_ChangedSlotLogCount += 1u;
+    m_ChangedSlotLogStart = m_ChangedSlotLogCount;
+    m_ChangedSlotLogEnabled = true;
+}
+
+void GPUScene::RecordChangedInstanceSlot(uint32_t instanceIndex)
+{
+    if (!m_ChangedSlotLogEnabled)
+        return;
+    assert(m_ChangedSlotLog.size() == kChangedSlotLogRetention);
+    m_ChangedSlotLog[m_ChangedSlotLogCount & (kChangedSlotLogRetention - 1u)] = instanceIndex;
+    ++m_ChangedSlotLogCount;
+    if (m_ChangedSlotLogCount - m_ChangedSlotLogStart > kChangedSlotLogRetention)
+        m_ChangedSlotLogStart = m_ChangedSlotLogCount - kChangedSlotLogRetention;
+}
+
+void GPUScene::AppendRowBatchChangedSlots(const uint32_t* slots, uint32_t count)
+{
+    std::lock_guard lock(m_RowBatchMutex);
+    for (uint32_t i = 0; i < count; ++i)
+        RecordChangedInstanceSlot(slots[i]);
 }
 
 void GPUScene::RemoveInstance(uint32_t instanceIndex)
@@ -779,7 +885,6 @@ void GPUScene::RemoveInstances(std::span<const uint32_t> instanceIndices)
     // caller's span without an allocating copy (including single removals).
     // The free set and the final rows do not depend on the order of the span.
     bool anyRemoved = false;
-    InstanceBoundsChange boundsChange;
     const GPUInstance tombstone = MakeTombstoneInstance();
     for (uint32_t index : instanceIndices)
     {
@@ -800,15 +905,16 @@ void GPUScene::RemoveInstances(std::span<const uint32_t> instanceIndices)
                                           (m_Instances[index].flags & kInstanceFlagMirrored) != 0u);
 
         const GPUInstance& outgoing = m_Instances[index];
-        m_ReleasedInstances[GetReleasedSlotCount() % kReleasedInstanceRetention] = {
-            outgoing.flags, outgoing.boundingRadius, outgoing.boundingCenter,
-            {outgoing.sectorPacked[0], outgoing.sectorPacked[1]}};
-        CollectInstanceBoundsChange(boundsChange, index, outgoing, tombstone);
+        m_ReleasedInstances[GetReleasedSlotCount() % kReleasedInstanceRetention] = outgoing;
+        NoteRowBounds(index, outgoing, tombstone);
+        NoteSkinnedRow(index, ReadsSkinPalette(outgoing), false);
         m_Instances[index] = tombstone;
         // Mirror the tombstone (meshIndex=0xFFFFFFFF self-rejects in the scatter).
         if (m_ScatterHotEnabled && index < m_ScatterHot.size())
             m_ScatterHot[index] = MakeScatterHot(m_Instances[index]);
         MarkInstanceDirtyAllSlots(index);
+        if (m_ChangedSlotLogEnabled)
+            RecordChangedInstanceSlot(index);
         m_FreeInstanceSlots.Set(index);
         m_ReleaseLog.push_back(index);
         if (m_InstanceCount > 0)
@@ -838,7 +944,8 @@ void GPUScene::RemoveInstances(std::span<const uint32_t> instanceIndices)
            "GPUScene: the free set and the rows are size-locked");
 
     m_InstancesDirty = true;
-    ApplyInstanceBoundsChange(boundsChange);
+    // After the trim: a block past the last row becomes empty.
+    ApplyWorldBounds();
     for (uint32_t s = 0; s < m_FramesInFlight; ++s) m_InstancesDirtySlots[s] = true;
 }
 
@@ -855,14 +962,30 @@ bool GPUScene::ReadReleasedSlotsSince(uint64_t cursor, std::vector<uint32_t>& ou
     return true;
 }
 
-bool GPUScene::ForEachReleasedInstanceSince(uint64_t cursor,
-                                            FunctionRef<void(const ReleasedInstance&)> visit) const
+bool GPUScene::ForEachReleasedInstanceSince(uint64_t cursor, FunctionRef<void(const GPUInstance&)> visit) const
 {
     const uint64_t end = GetReleasedSlotCount();
     if (cursor < m_ReleaseLogStart || cursor > end || end - cursor > kReleasedInstanceRetention)
         return false;
     for (uint64_t release = cursor; release < end; ++release)
         visit(m_ReleasedInstances[release % kReleasedInstanceRetention]);
+    return true;
+}
+
+bool GPUScene::ReadChangedInstanceSlotsSince(uint64_t cursor, std::vector<uint32_t>& outSlots) const
+{
+    outSlots.clear();
+    if (!m_ChangedSlotLogEnabled)
+        return false;
+    if (cursor < m_ChangedSlotLogStart || cursor > m_ChangedSlotLogCount)
+        return false;
+    const uint64_t count = m_ChangedSlotLogCount - cursor;
+    if (count > kChangedSlotLogRetention || m_ChangedSlotLog.size() < kChangedSlotLogRetention)
+        return false;
+    outSlots.reserve(static_cast<size_t>(count));
+    constexpr uint64_t kMask = kChangedSlotLogRetention - 1u;
+    for (uint64_t i = cursor; i < m_ChangedSlotLogCount; ++i)
+        outSlots.push_back(m_ChangedSlotLog[i & kMask]);
     return true;
 }
 
@@ -883,6 +1006,8 @@ void GPUScene::BumpInstanceContinuityStamp(uint32_t instanceIndex)
         return;
     }
     AdvanceContinuityStamp(instanceIndex);
+    if (m_ChangedSlotLogEnabled)
+        RecordChangedInstanceSlot(instanceIndex);
 }
 
 void GPUScene::AdvanceContinuityStamp(uint32_t instanceIndex)
@@ -966,7 +1091,14 @@ void GPUScene::BeginFrame()
 void GPUScene::AdvanceFrameSlot()
 {
     m_FrameIndex++;
-    m_FrameSlot = m_Device->GetFrameIndex() % m_FramesInFlight;
+    const uint32_t deviceFrameIndex = m_Device->GetFrameIndex();
+    m_FrameSlot = deviceFrameIndex % m_FramesInFlight;
+    const uint64_t deviceFrame = m_DeviceFrames.Tick(deviceFrameIndex);
+    if (deviceFrame != m_RetiredSlotBuffersFrame)
+    {
+        m_RetiredSlotBuffersFrame = deviceFrame;
+        m_RetiredSlotBuffers.Tick(*m_Device);
+    }
 }
 
 void GPUScene::EndFrame()
@@ -1133,29 +1265,6 @@ void GPUScene::CreateBuffers()
     //
     // The instance buffers grow with the rows (GrowInstanceBuffers); AddInstance
     // refuses a row past the instance row limit, so no instance row is clamped.
-    {
-        BufferDesc d{};
-        const size_t kMinMeshBufferSize = 1024;
-        const size_t maxMeshBytes = static_cast<size_t>(m_MaxMeshes) * sizeof(GPUMesh);
-        d.size = std::max(kMinMeshBufferSize, maxMeshBytes);
-        d.usage = static_cast<uint32_t>(BufferUsage::Vertex | BufferUsage::Index | BufferUsage::Storage | BufferUsage::TransferDst);
-        d.memoryUsage = BufferMemoryUsage::Upload;
-        d.flags = BufferCreateFlags::None;
-        d.debugName = "GPUScene_MeshBuffer";
-        m_MeshBuffer = m_Device->CreateBuffer(d);
-    }
-
-    // Indirect args buffer (legacy single-buffer for demo paths)
-    {
-        BufferDesc d{};
-        d.size = 4 * 1024;
-        d.usage = static_cast<uint32_t>(BufferUsage::Indirect | BufferUsage::TransferDst | BufferUsage::TransferSrc);
-        d.memoryUsage = BufferMemoryUsage::DeviceLocal;
-        d.flags = BufferCreateFlags::None;
-        d.debugName = "GPUScene_IndirectArgs";
-        m_IndirectArgsBuffer = m_Device->CreateBuffer(d);
-    }
-
     for (uint32_t i = 0; i < m_FramesInFlight; ++i)
     {
         CreateInstanceBuffers(i);
@@ -1169,15 +1278,6 @@ void GPUScene::CreateBuffers()
             d.flags = BufferCreateFlags::FrameSlotted;
             d.debugName = "GPUScene_MeshBuffer_PerFrame";
             m_Frames[i].meshBuffer = m_Device->CreateBuffer(d);
-        }
-        {
-            BufferDesc d{};
-            d.size = 4 * 1024;
-            d.usage = static_cast<uint32_t>(BufferUsage::Indirect | BufferUsage::TransferDst | BufferUsage::TransferSrc);
-            d.memoryUsage = BufferMemoryUsage::DeviceLocal;
-            d.flags = BufferCreateFlags::None;
-            d.debugName = "GPUScene_IndirectArgs_PerFrame";
-            m_Frames[i].indirectArgsBuffer = m_Device->CreateBuffer(d);
         }
     }
 
@@ -1219,12 +1319,13 @@ void GPUScene::CreateFarSphereBuffer(uint32_t slot)
         static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::TransferDst), "GPUScene_FarSphereBuffer_PerFrame");
 }
 
-void GPUScene::GrowInstanceBuffers(uint32_t rowCount)
+bool GPUScene::GrowInstanceBuffers(uint32_t rowCount)
 {
     GPUSceneFrameResources& frame = m_Frames[m_FrameSlot];
     const uint32_t previousCapacity = frame.instanceCapacity;
-    FreeSlotBuffers(*m_Device, frame);
-    frame.instanceCapacity = std::min(std::bit_ceil(rowCount), m_MaxInstances);
+    RetireSlotBuffers(m_RetiredSlotBuffers, frame);
+    // A slot whose last growth failed comes here with no buffers and can hold fewer rows than its capacity.
+    frame.instanceCapacity = std::clamp(std::bit_ceil(rowCount), previousCapacity, m_MaxInstances);
     CreateInstanceBuffers(m_FrameSlot);
     m_InstanceDirtyAllSlots[m_FrameSlot] = true;
     ++m_ContentEpoch;
@@ -1232,16 +1333,26 @@ void GPUScene::GrowInstanceBuffers(uint32_t rowCount)
     if (!frame.instanceBuffer.IsValid() || (m_ScatterHotEnabled && !frame.scatterHotBuffer.IsValid()) ||
         (farSpheres && !frame.farSphereBuffer.IsValid()))
     {
-        Logger::Log::Error("GPUScene: the device could not allocate frame slot {}'s instance buffers for {} rows "
-                           "({} B); no row reaches the GPU in this slot. Remove renderers from the scene.",
-                           m_FrameSlot, frame.instanceCapacity,
-                           static_cast<uint64_t>(frame.instanceCapacity) *
-                               (sizeof(GPUInstance) + (m_ScatterHotEnabled ? sizeof(GPUInstanceScatterHot) : 0u) +
-                                (farSpheres ? sizeof(GPUFarSphere) : 0u)));
-        return;
+        if (!m_InstanceGrowthFailureReported)
+            Logger::Log::Error(
+                "GPUScene: the device could not allocate frame slot {}'s instance buffers for {} rows ({} B); no row "
+                "reaches the GPU in this slot until an allocation succeeds. The slot tries again at its next upload. "
+                "Free GPU memory, for example by closing other programs that use the GPU, or remove renderers from "
+                "the scene.",
+                m_FrameSlot, frame.instanceCapacity,
+                static_cast<uint64_t>(frame.instanceCapacity) *
+                    (sizeof(GPUInstance) + (m_ScatterHotEnabled ? sizeof(GPUInstanceScatterHot) : 0u) +
+                     (farSpheres ? sizeof(GPUFarSphere) : 0u)));
+        m_InstanceGrowthFailureReported = true;
+        // No pass imported the buffers that this growth made, so they go at once.
+        FreeSlotBuffers(*m_Device, frame);
+        frame.instanceCapacity = previousCapacity;
+        return false;
     }
+    m_InstanceGrowthFailureReported = false;
     Logger::Log::Info("GPUScene: frame slot {} instance capacity {} -> {} for {} rows", m_FrameSlot,
                       previousCapacity, frame.instanceCapacity, rowCount);
+    return true;
 }
 
 void GPUScene::UpdateGPUBuffers()
@@ -1259,8 +1370,13 @@ void GPUScene::UpdateGPUBuffers()
         ++m_ContentEpoch;
 
     // Upload to the current frame slot only; the other slots retain their own
-    // data and converge via their own dirty-instance bits.
-    if (m_InstancesDirtySlots[m_FrameSlot])
+    // data and converge via their own dirty-instance bits. A slot with no instance
+    // buffer lost its last growth to a failed allocation: it tries again here, and
+    // it stays dirty while the growth fails.
+    const uint32_t instanceTotal = static_cast<uint32_t>(m_Instances.size());
+    const GPUSceneFrameResources& uploadFrame = m_Frames[m_FrameSlot];
+    const bool needsGrowth = instanceTotal > uploadFrame.instanceCapacity || !uploadFrame.instanceBuffer.IsValid();
+    if (m_InstancesDirtySlots[m_FrameSlot] && (!needsGrowth || GrowInstanceBuffers(instanceTotal)))
     {
         m_InstanceUploadRanges.clear();
         m_ScatterHotUploadRanges.clear();
@@ -1300,9 +1416,6 @@ void GPUScene::UpdateGPUBuffers()
 
         // AddInstance refuses a row past the limit, so a grown buffer holds every row.
         assert(m_Instances.size() <= m_MaxInstances && "GPUScene holds a row past its instance row limit");
-        const uint32_t instanceTotal = static_cast<uint32_t>(m_Instances.size());
-        if (instanceTotal > m_Frames[m_FrameSlot].instanceCapacity)
-            GrowInstanceBuffers(instanceTotal);
         // The far spheres cover every row that a run uploads. A slot that gets its far sphere buffer now uploads
         // every row once.
         if (!m_FarSpheres.empty())
@@ -1567,24 +1680,15 @@ uint32_t GPUScene::AllocateMeshSlot()
 
 bool GPUScene::GetInstancesWorldBounds(Vector3& outMin, Vector3& outMax) const
 {
-    if (m_InstancesAABBDirty)
-    {
-        m_InstancesAABBDirty = false;
-        m_InstancesAABB = Mathematics::AABB::Empty();
-        if (m_InstanceCount != 0u)
-        {
-            // Skip free slots so the box bounds only live geometry.
-            for (uint32_t i = 0; i < m_Instances.size(); ++i)
-                if (!m_FreeInstanceSlots.IsSet(i))
-                    m_InstancesAABB.Expand(InstanceWorldBox(m_Instances[i]));
-            m_InstanceBoundsRescanCount.fetch_add(1u, std::memory_order_relaxed);
-        }
-    }
-
-    if (m_InstancesAABB.IsEmpty())
+    assert(!m_RowBatchInFlight.load(std::memory_order_relaxed) &&
+           "GPUScene::GetInstancesWorldBounds during UpdateInstances: read the box after the mutators return");
+    const Mathematics::AABB& box = m_WorldBounds.RefitBox(
+        [this](uint32_t row)
+        { return m_FreeInstanceSlots.IsSet(row) ? Mathematics::AABB::Empty() : InstanceWorldBox(m_Instances[row]); });
+    if (box.IsEmpty())
         return false; // no live instance has bounds
-    outMin = m_InstancesAABB.min;
-    outMax = m_InstancesAABB.max;
+    outMin = box.min;
+    outMax = box.max;
     return true;
 }
 

@@ -68,14 +68,12 @@ void ExpectRunsAloneOnTheCallingThread(std::string_view system, int probeOrder,
     manager.GetWaveTrace().SetEnabled(true);
     manager.Update(world, static_cast<float32>(ECS::SimulationClock::kDefaultFixedDeltaSeconds));
 
-    std::vector<ECS::SystemWaveTrace::Frame> frames;
+    ECS::SystemWaveTrace::FrameSet frames;
     manager.GetWaveTrace().CopyFrames(frames, 1);
-    ASSERT_EQ(frames.size(), 1u);
-    const ECS::SystemWaveTrace::Frame& frame = frames.front();
+    ASSERT_EQ(frames.Frames.size(), 1u);
     bool found = false;
-    for (uint16 index = 0; index < frame.SystemCount; ++index)
+    for (const ECS::SystemWaveTrace::SystemSample& sample : frames.Frames.front().Systems)
     {
-        const ECS::SystemWaveTrace::SystemSample& sample = frame.Systems[index];
         if (std::string_view(manager.GetSequentialSystemName(sample.Slot)) != system)
             continue;
         found = true;

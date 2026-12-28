@@ -1,10 +1,18 @@
 #include <gtest/gtest.h>
 
+#include "Core/EngineLoggerBridge.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/BindlessResourceManager.h"
 
+#include "Rendering/Core/RenderGraph/RGFrame.h"
+#include "Rendering/Core/RenderGraph/RGResourcePool.h"
+#include "Rendering/Core/RenderGraph/RGTransientPool.h"
+#include "Rendering/Core/RenderGraph/RGUploadRing.h"
+
+#include "DescriptorUpdateRecordingDevice.h"
 #include "EngineLogCapture.h"
+#include "ScopedPipelineFrame.h"
 #include "ScopedStdStreamCapture.h"
 #include "TestDeviceHelper.h"
 
@@ -20,15 +28,19 @@
 using namespace GameEngine;
 using namespace GameEngine::Rendering;
 using namespace GameEngine::Engine::Renderer;
+using GameEngine::Rendering::Tests::DescriptorUpdateRecordingDevice;
 
 class RenderServicesBindlessTest : public ::testing::Test
 {
   protected:
     void SetUp() override
     {
-        m_device = CreateVulkanDeviceFast();
-        if (!m_device)
+        m_device = std::make_unique<DescriptorUpdateRecordingDevice>();
+        if (!m_device->Initialize(FastVulkanDeviceDesc()))
+        {
+            m_device.reset();
             GTEST_SKIP() << "No Vulkan device available";
+        }
         ASSERT_TRUE(m_rs.Initialize(m_device.get()));
     }
 
@@ -51,8 +63,51 @@ class RenderServicesBindlessTest : public ::testing::Test
         return m_device->CreateTexture(td);
     }
 
-    std::unique_ptr<IDevice> m_device;
+    std::unique_ptr<DescriptorUpdateRecordingDevice> m_device;
     RenderServices m_rs;
+};
+
+// Runs frames in the hosts' order: the update phase (BeginWorldDrawFrame), the device's BeginFrame, then
+// the render phase, which ends with the spine's frame graph, and the end of the device frame.
+class HostOrderFrames
+{
+  public:
+    HostOrderFrames(RenderServices& rs, IDevice& device)
+        : m_Rs(rs), m_Device(device), m_Persistent(&device), m_Transient(&device),
+          m_Ring(&device, 2, kRingBytes), m_Frame(&device, &m_Persistent, &m_Transient, &m_Ring),
+          m_Registration(rs.Spine(), m_Frame)
+    {
+    }
+
+    void Update() { m_Rs.BeginWorldDrawFrame(); }
+
+    bool BeginFrame()
+    {
+        if (!m_Device.BeginFrame())
+            return false;
+        m_Frame.BeginFrame(m_FrameIndex++);
+        return true;
+    }
+
+    void RenderAndEndFrame()
+    {
+        const RenderServices::FrameGraphBuildParamsRG params{};
+        m_Rs.Spine().BuildFrameGraph(m_Frame, params);
+        m_Frame.Execute();
+        m_Device.FinalizeFrame();
+    }
+
+  private:
+    static constexpr size_t kRingBytes = 262144;
+
+    RenderServices& m_Rs;
+    IDevice& m_Device;
+    RenderGraph::RGResourcePool m_Persistent;
+    RenderGraph::RGTransientPool m_Transient;
+    RenderGraph::RGUploadRing m_Ring;
+    RenderGraph::RGFrame m_Frame;
+    Testing::ScopedPipelineFrame m_Registration;
+    uint64_t m_FrameIndex = 0;
 };
 
 // --- GetSampler tests ---
@@ -91,9 +146,7 @@ TEST_F(RenderServicesBindlessTest, BindlessTextureLayoutMatchesDeviceCapacityAnd
     // Compute included since 50f9fb9e7: terrain-grass compute passes sample the
     // bindless array (heightmap/splat lookups) directly from CS.
     EXPECT_EQ(textureArray.shaderStages, kShaderStageVertex | kShaderStageFragment | kShaderStageCompute);
-    // UPDATE_AFTER_BIND is what routes this layout onto the pool path inside
-    // VulkanDevice::CreateVulkanDescriptorSetLayout, regardless of whether the
-    // device is otherwise descriptor-buffer-enabled.
+    // Pool sets require update-after-bind. Vulkan strips it when using descriptor buffers.
     EXPECT_NE(textureArray.flags & kDescriptorBindingUpdateAfterBind, 0u);
     EXPECT_NE(textureArray.flags & kDescriptorBindingPartiallyBound, 0u);
 
@@ -102,6 +155,238 @@ TEST_F(RenderServicesBindlessTest, BindlessTextureLayoutMatchesDeviceCapacityAnd
     EXPECT_EQ(samplerArray.type, DescriptorType::Sampler);
     EXPECT_EQ(samplerArray.count, static_cast<uint32_t>(SamplerPreset::kCount));
     EXPECT_EQ(samplerArray.shaderStages, kShaderStageVertex | kShaderStageFragment | kShaderStageCompute);
+}
+
+TEST(BindlessResourceManagerCapacity, TextureIndicesStayInsideTheImageBinding)
+{
+    BindlessResourceManager manager(nullptr);
+    constexpr uint32_t kImageCount = 4;
+    ASSERT_TRUE(manager.Initialize(kImageCount, 8));
+
+    BindlessTextureDesc texture{};
+    for (uint32_t index = 1; index < kImageCount; ++index)
+    {
+        texture.textureHandle = TextureHandle{index, 1u};
+        const auto handle = manager.CreateBindlessTexture(texture);
+        ASSERT_NE(handle, kInvalidBindlessTexture);
+        EXPECT_EQ(manager.GetTextureDescriptorIndex(handle), index);
+    }
+
+    texture.textureHandle = TextureHandle{kImageCount, 1u};
+    EXPECT_EQ(manager.CreateBindlessTexture(texture), kInvalidBindlessTexture);
+    EXPECT_EQ(manager.GetStats().totalBindlessTextures, kImageCount - 1);
+
+    BindlessBufferDesc buffer{};
+    buffer.bufferHandle = BufferHandle{1u, 1u};
+    EXPECT_NE(manager.CreateBindlessBuffer(buffer), kInvalidBindlessBuffer);
+}
+
+// Drain earlier engine messages before installing a new sink or redirecting the console.
+// The test executable can still have its own logger before the first engine capture.
+static void FlushEngineLog()
+{
+    Logger::Log::RedirectToSharedState(GameEngine::GetEngineLoggerState());
+    Logger::Log::Flush();
+}
+
+TEST(BindlessResourceManagerCapacity, TextureCapacityReportsOneErrorUntilSpaceReturns)
+{
+    BindlessResourceManager manager(nullptr);
+    BindlessTextureDesc texture{};
+    texture.textureHandle = TextureHandle{1u, 1u};
+
+    std::vector<std::string> errors;
+    FlushEngineLog();
+    GameEngine::TestLog::ScopedEngineLogCapture capture(&errors, Logger::LogLevel::Error);
+    for (size_t attempt = 1; attempt <= 2; ++attempt)
+    {
+        ASSERT_TRUE(manager.Initialize(2, 8));
+        ASSERT_NE(manager.CreateBindlessTexture(texture), kInvalidBindlessTexture);
+        EXPECT_EQ(manager.CreateBindlessTexture(texture), kInvalidBindlessTexture);
+        EXPECT_EQ(manager.CreateBindlessTexture(texture), kInvalidBindlessTexture);
+        Logger::Log::Flush();
+        EXPECT_EQ(attempt, GameEngine::TestLog::CountLinesContaining(errors, "no descriptor slot free"));
+        EXPECT_EQ(attempt, GameEngine::TestLog::CountLinesContaining(errors, "2 slots"));
+        manager.Shutdown();
+    }
+}
+
+TEST_F(RenderServicesBindlessTest, ANewTextureShortageReportsAfterSlotRetirement)
+{
+    BindlessResourceManager manager(m_device.get());
+    ASSERT_TRUE(manager.Initialize(2, 8));
+    BindlessTextureDesc texture{};
+    texture.textureHandle = TextureHandle{1u, 1u};
+    const auto first = manager.CreateBindlessTexture(texture);
+    ASSERT_NE(first, kInvalidBindlessTexture);
+
+    std::vector<std::string> errors;
+    FlushEngineLog();
+    GameEngine::TestLog::ScopedEngineLogCapture capture(&errors, Logger::LogLevel::Error);
+    EXPECT_EQ(manager.CreateBindlessTexture(texture), kInvalidBindlessTexture);
+    Logger::Log::Flush();
+    EXPECT_EQ(1u, GameEngine::TestLog::CountLinesContaining(errors, "no descriptor slot free"));
+
+    manager.DestroyBindlessTexture(first);
+    const uint32_t frames = m_device->GetFramesInFlight() + 1;
+    // Allocation observes each frame boundary. The slot stays parked for framesInFlight + 1 of them.
+    for (uint32_t frame = 0; frame < frames; ++frame)
+    {
+        ASSERT_TRUE(m_device->BeginFrame());
+        m_device->FinalizeFrame();
+        if (frame + 1 < frames)
+            EXPECT_EQ(manager.CreateBindlessTexture(texture), kInvalidBindlessTexture);
+    }
+    Logger::Log::Flush();
+    EXPECT_EQ(1u, GameEngine::TestLog::CountLinesContaining(errors, "no descriptor slot free"));
+
+    const auto reused = manager.CreateBindlessTexture(texture);
+    ASSERT_NE(reused, kInvalidBindlessTexture);
+    EXPECT_EQ(manager.GetTextureDescriptorIndex(reused), 1u);
+    EXPECT_EQ(manager.CreateBindlessTexture(texture), kInvalidBindlessTexture);
+    Logger::Log::Flush();
+    EXPECT_EQ(2u, GameEngine::TestLog::CountLinesContaining(errors, "no descriptor slot free"));
+}
+
+// Element 0 of the texture binding gets the vacant texture at once. A destroyed texture's element gets it
+// when its park ends, before the heap issues the element again; no other element gets a write.
+TEST_F(RenderServicesBindlessTest, TheVacantTextureFillsElementZeroAndEachElementWhoseParkEnds)
+{
+    constexpr uint32_t kImageCount = 4;
+    DescriptorSetDesc setDesc{};
+    setDesc.layout = TextureService::GetBindlessTextureSetLayout(kImageCount);
+    setDesc.transient = false;
+    setDesc.poolFlags = DescriptorPoolFlags::UpdateAfterBind;
+    setDesc.debugName = "VacantTextureTest.Set";
+    const DescriptorSetHandle set = m_device->CreateDescriptorSet(setDesc);
+    ASSERT_TRUE(set.IsValid());
+    const TextureHandle vacant = CreateTestTexture("VacantTextureTest.Vacant");
+    const TextureHandle held = CreateTestTexture("VacantTextureTest.Held");
+
+    BindlessResourceManager manager(m_device.get());
+    ASSERT_TRUE(manager.Initialize(kImageCount, 8));
+    manager.SetVacantTexture(set, 0, vacant);
+    EXPECT_EQ(m_device->TextureWriteCount(set, 0, 0, vacant), 1u) << "element 0 of binding 0";
+
+    BindlessTextureDesc texture{};
+    texture.textureHandle = held;
+    const auto handle = manager.CreateBindlessTexture(texture);
+    ASSERT_NE(handle, kInvalidBindlessTexture);
+    const uint32_t element = manager.GetTextureDescriptorIndex(handle);
+    m_device->UpdateImageBinding(set, 0, held, element);
+
+    // As the spine does: each retire runs after the device's BeginFrame. The destroy runs in that
+    // phase too, and the loop runs past the end of the park.
+    ASSERT_TRUE(m_device->BeginFrame());
+    manager.DestroyBindlessTexture(handle);
+    m_device->FinalizeFrame();
+    const uint32_t lastFrame = m_device->GetFramesInFlight() + 1;
+    for (uint32_t frame = 1; frame <= lastFrame; ++frame)
+    {
+        ASSERT_TRUE(m_device->BeginFrame());
+        manager.RetireExpiredFrees();
+        m_device->FinalizeFrame();
+    }
+    EXPECT_EQ(m_device->TextureWriteCount(set, 0, element, vacant), 1u) << "the element whose park ended";
+    EXPECT_EQ(m_device->TextureWriteCount(set, 0, 0, vacant), 1u) << "element 0 is written once";
+    for (uint32_t other = 1; other < kImageCount; ++other)
+        if (other != element)
+            EXPECT_EQ(m_device->TextureWriteCount(set, 0, other, vacant), 0u) << "element " << other;
+    const auto reused = manager.CreateBindlessTexture(texture);
+    ASSERT_NE(reused, kInvalidBindlessTexture);
+    EXPECT_EQ(manager.GetTextureDescriptorIndex(reused), element) << "the heap issues the element after the write";
+
+    manager.Shutdown();
+    m_device->DestroyDescriptorSet(set);
+    m_device->DestroyTexture(held);
+    m_device->DestroyTexture(vacant);
+}
+
+// Frame N reads what its render phase binds, and BeginFrame of frame N + framesInFlight is the first
+// wait for frame N. So an element that a texture leaves in the render phase of frame N keeps that
+// texture through the update phase of frame N + framesInFlight, and gets white after that wait.
+TEST_F(RenderServicesBindlessTest, AnElementLeftInTheRenderPhaseKeepsItsTextureUntilBeginFrameWaitsForItsFrame)
+{
+    if (!m_rs.Textures().IsBindlessEnabled())
+        GTEST_SKIP() << "the device has no bindless texture array";
+    const TextureHandle held = CreateTestTexture("HostOrder.Held");
+    const uint32_t element = m_rs.Textures().GetBindlessIndex(held);
+    ASSERT_NE(element, 0u);
+    const DescriptorSetHandle set = m_rs.Textures().BindlessTextureSet();
+    const TextureHandle white = m_rs.Textures().GetDefaultWhiteTexture();
+    const uint32_t framesInFlight = m_device->GetFramesInFlight();
+    {
+        HostOrderFrames frames(m_rs, *m_device);
+        for (uint32_t frame = 0; frame <= framesInFlight + 1; ++frame)
+        {
+            frames.Update();
+            if (frame <= framesInFlight)
+                EXPECT_EQ(m_device->TextureWriteCount(set, 0, element, white), 0u)
+                    << "the update phase of frame " << frame << ": frame 0 can still read the element";
+            ASSERT_TRUE(frames.BeginFrame());
+            if (frame == 0)
+                m_rs.Textures().InvalidateBindless(held);
+            frames.RenderAndEndFrame();
+        }
+    }
+    EXPECT_EQ(m_device->TextureWriteCount(set, 0, element, white), 1u) << "the element shows white when its park ends";
+    m_device->DestroyTexture(held);
+}
+
+// A registration also ends the parks whose frames are over, and extraction registers textures in the
+// update phase. There, in frame N + framesInFlight, BeginFrame has waited for frame N - 1 only, so an
+// element that a texture left in the render phase of frame N goes to no other texture yet.
+TEST_F(RenderServicesBindlessTest, ARegistrationInTheUpdatePhaseTakesNoElementThatARunningFrameCanRead)
+{
+    if (!m_rs.Textures().IsBindlessEnabled())
+        GTEST_SKIP() << "the device has no bindless texture array";
+    const TextureHandle held = CreateTestTexture("UpdatePhase.Held");
+    const TextureHandle next = CreateTestTexture("UpdatePhase.Next");
+    const uint32_t element = m_rs.Textures().GetBindlessIndex(held);
+    ASSERT_NE(element, 0u);
+    const DescriptorSetHandle set = m_rs.Textures().BindlessTextureSet();
+    const TextureHandle white = m_rs.Textures().GetDefaultWhiteTexture();
+    const uint32_t framesInFlight = m_device->GetFramesInFlight();
+    {
+        HostOrderFrames frames(m_rs, *m_device);
+        for (uint32_t frame = 0; frame <= framesInFlight; ++frame)
+        {
+            frames.Update();
+            if (frame == framesInFlight)
+            {
+                const uint32_t nextElement = m_rs.Textures().GetBindlessIndex(next);
+                EXPECT_NE(nextElement, 0u);
+                EXPECT_NE(nextElement, element) << "frame 0 can still read the element";
+                EXPECT_EQ(m_device->TextureWriteCount(set, 0, element, white), 0u)
+                    << "frame 0 can still read the element";
+            }
+            ASSERT_TRUE(frames.BeginFrame());
+            if (frame == 0)
+                m_rs.Textures().InvalidateBindless(held);
+            frames.RenderAndEndFrame();
+        }
+    }
+    m_device->DestroyTexture(held);
+    m_device->DestroyTexture(next);
+}
+
+TEST(BindlessResourceManagerCapacity, NoTextureFitsWhenOnlyTheReservedSlotRemains)
+{
+    for (const uint32_t imageCount : {0u, 1u})
+    {
+        BindlessResourceManager manager(nullptr);
+        ASSERT_TRUE(manager.Initialize(imageCount, 8));
+        BindlessTextureDesc texture{};
+        texture.textureHandle = TextureHandle{1u, 1u};
+        EXPECT_EQ(manager.CreateBindlessTexture(texture), kInvalidBindlessTexture);
+    }
+}
+
+TEST(BindlessResourceManagerCapacity, CombinedCapacityMustIncludeZeroAndFitTheHeapIndex)
+{
+    BindlessResourceManager manager(nullptr);
+    EXPECT_FALSE(manager.Initialize(UINT32_MAX, 3u));
+    EXPECT_FALSE(manager.Initialize(0, 0));
 }
 
 // --- GetBindlessIndex tests ---
@@ -432,6 +717,7 @@ TEST(BindlessResourceManagerLogging, ReportsCapacityThroughTheLoggerAndRepeatsAt
     std::string consoleOutput;
     std::vector<std::string> debugLines;
     {
+        FlushEngineLog();
         GameEngine::TestLog::ScopedStdStreamCapture streams;
         {
             GameEngine::TestLog::ScopedEngineLogCapture capture(&debugLines, Logger::LogLevel::Debug);

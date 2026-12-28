@@ -103,7 +103,7 @@ private:
     bool m_Ready = false;
 
     ::GameEngine::Rendering::ComputePipelineId m_Pipe{};
-    ::GameEngine::Rendering::DescriptorSetLayoutDesc m_Layout;
+    ::GameEngine::Rendering::DescriptorSetDesc m_SetDesc;
 
     // Tile origin and its anchor stamped when the dispatch writes a slot; the CPU sample
     // window must match the tile the data was QUERIED for, not the current one.

@@ -141,8 +141,9 @@ class CoreCLRHost
 
     /**
      * @brief Get function pointer from managed assembly
+     * @param assembly The assembly's path; an empty path binds in the CoreBridge assembly
      */
-    void* GetManagedFunction(const String& assemblyName,
+    void* GetManagedFunction(const std::filesystem::path& assembly,
                              const String& typeName,
                              const String& methodName);
 
@@ -178,15 +179,14 @@ class CoreCLRHost
                          int32* outResult);
 
     /**
-     * @brief Get runtime information
-     */
-    String GetRuntimeVersion() const;
-
-    /**
      * @brief Preload and atomically swap a script assembly using CoreBridge UCOs (avoids GE_* ABI re-entrancy)
      * Returns true on success.
      */
     bool PreloadAndSwapFromPath(const std::filesystem::path& assemblyPath);
+
+    /// True for a code with which the managed swap ends before it changes anything: no assembly was preloaded (-2), or
+    /// another swap runs (-9).
+    static constexpr bool IsSwapRefused(int32 swapCode) { return swapCode == -2 || swapCode == -9; }
 
     int32 GetLastManagedErrorCode() const
     {

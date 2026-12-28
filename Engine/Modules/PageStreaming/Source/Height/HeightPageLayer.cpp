@@ -204,6 +204,19 @@ struct FaceRect
     PageSampleRect Rect;
 };
 
+// The samples of a level-0 rect that one level-0 page owns.
+struct PagePart
+{
+    uint32 PageZ = 0;
+    uint32 PageX = 0;
+    PageSampleRect Samples;
+};
+
+bool PrecedesInRows(const PagePart& a, const PagePart& b)
+{
+    return a.PageZ != b.PageZ ? a.PageZ < b.PageZ : a.PageX < b.PageX;
+}
+
 void KeepPage(FlatMap<PageAddress, std::vector<float32>>& captured,
               const FlatMap<PageAddress, std::vector<float32>>& pages, const PageAddress& address)
 {
@@ -305,6 +318,35 @@ uint64 HeightPageLayerBytesOver(std::span<const PageStoreLevel> levels, std::spa
         count += static_cast<uint64>(std::unique(pages.begin(), pages.end()) - pages.begin());
     }
     return count * kPageSampleCount * sizeof(float32);
+}
+
+std::vector<PageSampleRect> PageRunRects(std::span<const PageSampleRect> level0Rects)
+{
+    std::vector<PagePart> parts;
+    for (const PageSampleRect& rect : level0Rects)
+        for (uint32 z = rect.MinZ / kPageOwnedSamples; z <= rect.MaxZ / kPageOwnedSamples; ++z)
+            for (uint32 x = rect.MinX / kPageOwnedSamples; x <= rect.MaxX / kPageOwnedSamples; ++x)
+            {
+                const PageSampleRect owned{x * kPageOwnedSamples, z * kPageOwnedSamples,
+                                           x * kPageOwnedSamples + kPageOwnedSamples - 1u,
+                                           z * kPageOwnedSamples + kPageOwnedSamples - 1u};
+                parts.push_back(PagePart{z, x, *Intersection(rect, owned)});
+            }
+    std::sort(parts.begin(), parts.end(), PrecedesInRows);
+    // A run's bounds stay inside its pages, so two runs share no sample.
+    std::vector<PageSampleRect> runs;
+    for (std::size_t first = 0; first < parts.size();)
+    {
+        PageSampleRect run = parts[first].Samples;
+        std::size_t next = first + 1u;
+        for (; next < parts.size() && parts[next].PageZ == parts[first].PageZ &&
+               parts[next].PageX <= parts[next - 1u].PageX + 1u;
+             ++next)
+            run = Union(run, parts[next].Samples);
+        runs.push_back(run);
+        first = next;
+    }
+    return runs;
 }
 
 HeightPageLayer::HeightPageLayer(uint32 faceCount, std::span<const PageStoreLevel> levels)
@@ -553,6 +595,34 @@ void HeightPageLayer::RestorePages(std::span<const HeightPageLayerPage> pages, s
             continue;
         changed.push_back(PageFaceRect{face, *rects[face]});
         IncludePageFaceRect(m_Extents, face, *rects[face]);
+    }
+}
+
+void HeightPageLayer::AddChange(std::span<const HeightPageLayerPage> before, std::span<const HeightPageLayerPage> after,
+                                std::vector<PageFaceRect>& changed)
+{
+    assert(before.size() == after.size() && "each page has its two states");
+    const auto sampleOf = [](const HeightPageLayerPage& page, std::size_t index) {
+        return page.Deltas.empty() ? 0.0f : page.Deltas[index];
+    };
+    std::vector<float32> deltas;
+    for (std::size_t page = 0; page < before.size(); ++page)
+    {
+        const PageAddress& address = before[page].Address;
+        // The writes are the level-0 pages and the Written pages; every other page is the tent of these.
+        if (address.Face >= m_FaceCount || address.Level >= m_Levels.size() ||
+            before[page].Written != (address.Level > 0))
+            continue;
+        const PageSampleRect owned = OwnedRect(address, m_Levels[address.Level]);
+        deltas.clear();
+        for (uint32 z = 0; z < owned.Height(); ++z)
+            for (uint32 x = 0; x < owned.Width(); ++x)
+            {
+                const std::size_t index = StrideIndex(x + kPageApronSamples, z + kPageApronSamples);
+                deltas.push_back(sampleOf(after[page], index) - sampleOf(before[page], index));
+            }
+        if (std::ranges::any_of(deltas, [](float32 delta) { return delta != 0.0f; }))
+            changed.push_back(PageFaceRect{address.Face, AddAtLevel(address.Face, address.Level, owned, deltas)});
     }
 }
 

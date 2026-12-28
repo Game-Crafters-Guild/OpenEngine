@@ -9,6 +9,7 @@
 #include "Assets/SystemFileDrag.h"
 #include "Editor/DragDropPayloads.h"
 #include "Platform/FileDragEvent.h"
+#include "Types/PathUtils.h"
 #include "UI/Interaction/DragDrop/DragDropManager.h"
 #include "UI/Interaction/DropTarget.h"
 #include "UI/StyleProperties.h"
@@ -287,4 +288,21 @@ TEST_F(SystemFileDragTest, AMoveOrALeaveOfTheSystemDragLeavesADragFromTheEditorA
     Route(Step(FileDragPhase::Leave, 0.0f, 0.0f));
     EXPECT_TRUE(DragDrop().IsDragging()) << "a step of the system drag ended a drag that the editor began";
     EXPECT_FALSE(DragDrop().GetContext().DrivenBySystemDrag);
+}
+
+// A file from another program named with a CJK letter and four Hebrew letters, in a folder of four Hebrew letters,
+// which no single-byte Windows code page holds together: the drag begins and the drop delivers the file. Through the
+// code page, the drag's label throws.
+TEST_F(SystemFileDragTest, AFileNamedOutsideTheCodePageIsDropped)
+{
+    const std::filesystem::path file =
+        WriteFile(m_Dir->Path() / GameEngine::PathFromUtf8("\xD7\x90\xD7\x91\xD7\x92\xD7\x93") /
+                  GameEngine::PathFromUtf8("\xE4\xB8\xAD\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D.png"));
+    Route(Step(FileDragPhase::Enter, 50.0f, 50.0f, {file}));
+    Route(Step(FileDragPhase::Over, 55.0f, 52.0f));
+
+    EXPECT_TRUE(Route(Step(FileDragPhase::Drop, 55.0f, 52.0f, {file})));
+    m_Ui->Update(0.0f, /*interactive=*/true);
+    ASSERT_EQ(m_Target->Dropped.size(), 1u);
+    EXPECT_EQ(m_Target->Dropped.front(), std::vector<std::filesystem::path>{file});
 }

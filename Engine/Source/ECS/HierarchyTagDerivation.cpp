@@ -38,20 +38,9 @@ bool HierarchyTagDerivation<TSelf, TDerived>::BindIfNeeded(World& world)
 template <class TSelf, class TDerived>
 bool HierarchyTagDerivation<TSelf, TDerived>::HasParentColumnChange(uint64 entryVersion)
 {
-    bool changed = false;
-    if (ChangeFilter::Enabled())
-    {
-        if (!m_ParentGateValid)
-            m_ParentGate.LastRunVersion = 0; // see everything once
-        changed = m_ParentQuery->ColumnChangedSince<Parent>(m_ParentGate);
-    }
-    else
-    {
-        // Diagnostic filter-off mode has no per-column stamps to read, so the
-        // pass runs whenever anything is tagged at all.
-        changed = true;
-    }
-
+    if (!m_ParentGateValid)
+        m_ParentGate.LastRunVersion = 0; // see everything once
+    const bool changed = m_ParentQuery->ColumnChangedSince<Parent>(m_ParentGate);
     m_ParentGate.LastRunVersion = entryVersion;
     m_ParentGateValid = true;
     return changed;
@@ -179,6 +168,9 @@ void HierarchyTagDerivation<TSelf, TDerived>::Update(World& world)
     const uint64 entryVersion = world.GetGlobalSystemVersion();
     const bool structuralChange =
         !m_StructuralVersionValid || m_StructuralVersion != structuralVersion;
+    // A tag comes only with a structural change, and a reparent moves no answer while there is none.
+    if (!structuralChange && !m_AnyTagged)
+        return;
 
     // A reparent is a data write to an existing Parent column, so it never
     // bumps the structural version; the change filter is what catches it.
@@ -197,7 +189,8 @@ void HierarchyTagDerivation<TSelf, TDerived>::Update(World& world)
 
     // Nothing tagged anywhere: no tag can be owed and none can be stale.
     // Both counts are archetype-level sums over a cached list.
-    if (m_SelfQuery->Count() == 0 && m_TaggedQuery->Count() == 0)
+    m_AnyTagged = m_SelfQuery->Count() != 0 || m_TaggedQuery->Count() != 0;
+    if (!m_AnyTagged)
         return;
 
     if (++m_RunStamp == 0)

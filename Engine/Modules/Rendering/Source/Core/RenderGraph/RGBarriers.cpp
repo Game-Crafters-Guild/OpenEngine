@@ -73,18 +73,8 @@ RGImageLayout MeetReadLayout(RGImageLayout a, RGImageLayout b)
 
 RGImageLayout RGGraph::FinalLayout(RGResourceId r) const
 {
-    assert(r + 1 < m_CellOff.size() && "FinalLayout: GenerateBarriers has not run");
-    const uint32_t first = m_CellOff[r];
-    const uint32_t last = m_CellOff[r + 1];
-    if (first == last)
-        return RGImageLayout::Undefined;
-#ifndef NDEBUG
-    if (m_ResourceImported[r])
-        for (uint32_t c = first + 1; c < last; ++c)
-            assert(m_Cells[c].Layout == m_Cells[first].Layout &&
-                   "FinalLayout: imported resource ends the frame with heterogeneous subresource layouts");
-#endif
-    return m_Cells[first].Layout;
+    assert(r < m_FinalLayouts.size() && "FinalLayout: GenerateBarriers has not run");
+    return m_FinalLayouts[r];
 }
 
 void RGGraph::GenerateBarriers(const uint8_t physicalOfLogical[kQueueCount])
@@ -111,17 +101,9 @@ void RGGraph::GenerateBarriers(const uint8_t physicalOfLogical[kQueueCount])
     m_Cells.resize(totalCells);
     for (RGResourceId r = 0; r < resCount; ++r)
     {
-        // Producer scope starts at BottomOfPipe (an execution dependency on ALL
-        // prior GPU work): created resources may recycle pooled physical memory a
-        // prior in-flight frame still touches, and imported resources carry last
-        // frame's contents. TopOfPipe here would create NO execution dependency.
-        // The barrier orders only against earlier work on the same queue; an imported
-        // resource's earlier-frame accesses on other queues are ordered by the plan's
-        // cross-frame timeline waits (RGCrossFrameAccesses, BuildSubmissionPlan).
-        // PendingImportSync is seeded for CREATED resources too — textures get
-        // the Undefined transition anyway, but a recycled transient BUFFER's
-        // first write would otherwise emit nothing while the pool blanket-frees
-        // at CPU frame end.
+        // BottomOfPipe orders earlier work on this queue. PendingImportSync covers the
+        // first write to a recycled buffer too. The submission plan waits for conflicting
+        // accesses on other queues.
         RGCellState init{};
         init.WriteStage = RGStage::BottomOfPipe;
         init.WriteAccess = RGAccessMask::None;
@@ -640,6 +622,22 @@ void RGGraph::GenerateBarriers(const uint8_t physicalOfLogical[kQueueCount])
             m_BarrierBatches.push_back(RGBarrierBatch{kInvalidId,
                                                       static_cast<uint32_t>(m_ScheduledOrder.size()),
                                                       exportFirst, exportCount, srcUnion, dstUnion});
+    }
+
+    // The layout each resource ends the frame in: the layout of its first cell. The pool keeps one
+    // state per imported texture, so an imported texture's cells must agree.
+    m_FinalLayouts.resize(resCount);
+    for (RGResourceId r = 0; r < resCount; ++r)
+    {
+        const uint32_t first = m_CellOff[r];
+        const uint32_t last = m_CellOff[r + 1];
+        m_FinalLayouts[r] = first == last ? RGImageLayout::Undefined : m_Cells[first].Layout;
+#ifndef NDEBUG
+        if (m_ResourceImported[r])
+            for (uint32_t c = first + 1; c < last; ++c)
+                assert(m_Cells[c].Layout == m_Cells[first].Layout &&
+                       "FinalLayout: imported resource ends the frame with heterogeneous subresource layouts");
+#endif
     }
 }
 

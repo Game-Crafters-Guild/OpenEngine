@@ -18,11 +18,11 @@
 #include <gtest/gtest.h>
 
 #include "Rendering/Core/Device.h"
-#include "Rendering/Core/HotReloadIntegration.h"
 #include "Rendering/Materials/Shader/ShaderCompileService.h"
 #include "Rendering/ShaderGraph/SgGraphFileIO.h"
 #include "Logger/CallbackSink.h"
 #include "Logger/Logger.h"
+#include "Memory/AllocationCountScope.h"
 #include "Types/PathUtils.h"
 
 #include <algorithm>
@@ -261,6 +261,59 @@ TEST(ShaderCompileCacheKey, SameIncludeSpellingDifferentRootContentIsADifferentK
         << "same-named shaders from different origins must never collide in .Cache/Shaders";
 }
 
+// An #include that walks out of the source's folder and every include root fails the compile, and the error names
+// the source, the operand and a root.
+TEST(ShaderCompileCacheKey, AnIncludeOutsideEveryRootFailsTheCompile)
+{
+    TempTree tree("ge_cachekey_outside");
+    const fs::path cache = tree.Root / "Cache";
+    const fs::path shaders = tree.Root / "Shaders";
+    const fs::path src = shaders / "Includes" / "probe.vert";
+    WriteTextFile(tree.Root / "outside.glsl", "// outside every root\n");
+    // The source's folder must exist: the file system walks "../.." only through folders that are there, and an
+    // include that it cannot find compiles as empty text.
+    fs::create_directories(src.parent_path());
+    ASSERT_TRUE(fs::is_regular_file(src.parent_path() / "../../outside.glsl"));
+    ShaderProgramCompileResult first{};
+    COMPILE_OR_SKIP(MakeInlineRequest(cache, src, "probe"), first);
+
+    const char* source = "#version 450\n#include \"../../outside.glsl\"\nvoid main() { }\n";
+    auto req = MakeInlineRequest(cache, src, "probe", source);
+    req.includeDirs = {shaders};
+    ShaderProgramCompileResult result{};
+    std::string err;
+    EXPECT_FALSE(ShaderCompileService::CompileProgramToCache(req, ShaderSourceKind::SpirV, result, &err));
+    EXPECT_NE(err.find("../../outside.glsl"), std::string::npos) << err;
+    EXPECT_NE(err.find(GameEngine::PathToUtf8(src)), std::string::npos) << err;
+    EXPECT_NE(err.find("'" + GameEngine::PathToUtf8(shaders) + "'"), std::string::npos) << err;
+}
+
+// An #include by a whole path is read only when a root of the compile holds the file. The material build makes the
+// folder of a surface outside every root such a root, so the composer's own include of it is read.
+TEST(ShaderCompileCacheKey, AWholePathIncludeIsReadOnlyFromInsideARoot)
+{
+    TempTree tree("ge_cachekey_whole_path");
+    const fs::path cache = tree.Root / "Cache";
+    const fs::path sinkDir = tree.Root / "Sink";
+    const fs::path src = tree.Root / "Generated" / "probe.vert";
+    WriteTextFile(sinkDir / "sink.glsl", "float SinkValue() { return 1.0; }\n");
+    ShaderProgramCompileResult first{};
+    COMPILE_OR_SKIP(MakeInlineRequest(cache, src, "probe"), first);
+
+    const std::string source = "#version 450\n#include \"" + GameEngine::PathToUtf8(sinkDir / "sink.glsl") +
+                               "\"\nvoid main() { gl_Position = vec4(SinkValue()); }\n";
+    ShaderProgramCompileResult refused{};
+    std::string err;
+    EXPECT_FALSE(ShaderCompileService::CompileProgramToCache(MakeInlineRequest(cache, src, "probe", source.c_str()),
+                                                             ShaderSourceKind::SpirV, refused, &err));
+    EXPECT_NE(err.find("outside every include root"), std::string::npos) << err;
+
+    auto req = MakeInlineRequest(cache, src, "probe", source.c_str());
+    req.includeDirs = {sinkDir};
+    ShaderProgramCompileResult read{};
+    EXPECT_TRUE(ShaderCompileService::CompileProgramToCache(req, ShaderSourceKind::SpirV, read, &err)) << err;
+}
+
 TEST(ShaderCompileCacheKey, CookedTreeRelocatesAndStillHitsWithoutACompiler)
 {
     // The ship path end to end: cook a program whose source pulls an #include
@@ -336,6 +389,34 @@ TEST(ShaderCompileCacheKey, CookedEntryServesARuntimeWithNoCompiler)
         << "a cook-only miss must name the cache entry it expected: " << missErr;
     EXPECT_NE(missErr.find("Cook"), std::string::npos)
         << "a cook-only miss must say how to fix it: " << missErr;
+}
+
+TEST(ShaderCompileCacheKey, APrewarmBatchWithoutCompilerWorkAllocatesNothing)
+{
+    int completed = 0;
+    const auto work = [&] { ++completed; };
+    ShaderCompileService::RunCompileBatch(work);
+
+    GameEngine::Memory::AllocationCountScope allocations(GameEngine::Memory::CountWindow::ThisThread);
+    ShaderCompileService::RunCompileBatch(work);
+    EXPECT_EQ(allocations.Count(), 0u);
+    EXPECT_EQ(completed, 2);
+}
+
+TEST(ShaderCompileCacheKey, ProgramStagesKeepSeparateDefines)
+{
+    TempTree tree("ge_cachekey_stage_options");
+    auto request = MakeInlineRequest(tree.Root / "Cache", tree.Root / "probe.vert", "stage options",
+                                     "#version 450\n#ifndef VERTEX_ONLY\n#error missing vertex define\n#endif\nvoid main() {}\n");
+    request.stages[0].defines = {"VERTEX_ONLY"};
+    ShaderStageCompileSpec fragment{};
+    fragment.stage = "fs";
+    fragment.sourcePath = tree.Root / "probe.frag";
+    fragment.inlineSource = "#version 450\n#ifdef VERTEX_ONLY\n#error leaked vertex define\n#endif\nvoid main() {}\n";
+    request.stages.push_back(std::move(fragment));
+
+    ShaderProgramCompileResult result{};
+    COMPILE_OR_SKIP(request, result);
 }
 
 // A cook-only miss lists each stage with its file name and its defines, so that it can be compared with a cook.
@@ -927,11 +1008,53 @@ TEST(ShaderCompileCacheKey, AFailedCompileNamesItsDefines)
 
 namespace
 {
-// The error lines that a log sink receives while it is registered.
-struct CapturedErrors
+// The lines that the log receives from the construction of this object until Stop.
+class ScopedLogLines
 {
-    std::mutex Mutex;
-    std::vector<std::string> Lines;
+  public:
+    ScopedLogLines()
+    {
+        Logger::Log::Initialize({});
+        auto sink = std::make_unique<Logger::CallbackSink>();
+        m_Sink = sink.get();
+        m_CallbackId = m_Sink->RegisterCallback(
+            [captured = m_Captured](const Logger::LogMessage& message)
+            {
+                std::lock_guard lock(captured->Mutex);
+                captured->Lines.emplace_back(message.Message.c_str());
+            });
+        Logger::Log::AddSink(std::move(sink));
+    }
+    ~ScopedLogLines() { Stop(); }
+    ScopedLogLines(const ScopedLogLines&) = delete;
+    ScopedLogLines& operator=(const ScopedLogLines&) = delete;
+
+    // Writes the queued lines and stops the capture.
+    void Stop()
+    {
+        if (!m_Sink)
+            return;
+        Logger::Log::Flush();
+        m_Sink->UnregisterCallback(m_CallbackId);
+        m_Sink = nullptr;
+    }
+
+    bool HasLineHolding(const std::string& text) const
+    {
+        std::lock_guard lock(m_Captured->Mutex);
+        return std::any_of(m_Captured->Lines.begin(), m_Captured->Lines.end(),
+                           [&text](const std::string& line) { return line.find(text) != std::string::npos; });
+    }
+
+  private:
+    struct CapturedLines
+    {
+        std::mutex Mutex;
+        std::vector<std::string> Lines;
+    };
+    std::shared_ptr<CapturedLines> m_Captured = std::make_shared<CapturedLines>();
+    Logger::CallbackSink* m_Sink = nullptr;
+    std::uint64_t m_CallbackId = 0;
 };
 } // namespace
 
@@ -945,32 +1068,35 @@ TEST(ShaderCompileCacheKey, AnUnresolvedIncludeLogsEverySearchedPath)
                                      "#version 450\n#include \"probe_missing.glsl\"\nvoid main() { }\n");
     request.includeDirs = {rootA, rootB};
 
-    Logger::Log::Initialize({});
-    auto sink = std::make_unique<Logger::CallbackSink>();
-    Logger::CallbackSink* sinkPointer = sink.get();
-    auto captured = std::make_shared<CapturedErrors>();
-    const std::uint64_t callbackId = sinkPointer->RegisterCallback(
-        [captured](const Logger::LogMessage& message)
-        {
-            std::lock_guard lock(captured->Mutex);
-            captured->Lines.emplace_back(message.Message.c_str());
-        });
-    Logger::Log::AddSink(std::move(sink));
-
+    ScopedLogLines log;
     ShaderProgramCompileResult result{};
     COMPILE_OR_SKIP(request, result);
-    Logger::Log::Flush();
-    sinkPointer->UnregisterCallback(callbackId);
+    log.Stop();
 
     const std::string operand = "probe_missing.glsl";
     const std::string searched = "Searched: [" + GameEngine::PathToUtf8(tree.Root / operand) + ", " +
                                  GameEngine::PathToUtf8(rootA / operand) + ", " +
                                  GameEngine::PathToUtf8(rootB / operand) + ", " +
                                  GameEngine::PathToUtf8(tree.Root / operand) + "]";
-    std::lock_guard lock(captured->Mutex);
-    const bool logged = std::any_of(captured->Lines.begin(), captured->Lines.end(),
-                                    [&searched](const std::string& line) { return line.find(searched) != std::string::npos; });
-    EXPECT_TRUE(logged) << "no error line holds " << searched;
+    EXPECT_TRUE(log.HasLineHolding(searched)) << "no error line holds " << searched;
+}
+
+// An include operand is UTF-8 text: the searched paths of an operand with letters outside the code page name it.
+TEST(ShaderCompileCacheKey, AnUnresolvedIncludeOutsideTheCodePageLogsTheSearchedPathsInUtf8)
+{
+    TempTree tree("ge_cachekey_unresolved_include_text");
+    // Greek and Hebrew letters: no code page holds both.
+    const std::string operand = "\xCE\xB1\xCE\xB2\xD7\x91\xD7\x92.glsl";
+    const std::string source = "#version 450\n#include \"" + operand + "\"\nvoid main() { }\n";
+    const auto request = MakeInlineRequest(tree.Root / "Cache", tree.Root / "probe.vert", "probe", source.c_str());
+
+    ScopedLogLines log;
+    ShaderProgramCompileResult result{};
+    COMPILE_OR_SKIP(request, result);
+    log.Stop();
+
+    const std::string searched = "Searched: [" + GameEngine::PathToUtf8(tree.Root / GameEngine::PathFromUtf8(operand));
+    EXPECT_TRUE(log.HasLineHolding(searched)) << "no error line holds " << searched;
 }
 
 // --- Shared includes are read once ------------------------------------------
@@ -1081,15 +1207,22 @@ TEST(ShaderCompileCacheKey, ConcurrentBuildsSharingIncludesKeyAndCompileAsSequen
     for (int t = 0; t < kThreads; ++t)
     {
         threads.emplace_back([&, t]() {
-            for (int k = 0; k < kProgramsPerThread; ++k)
-            {
-                const int i = t * kProgramsPerThread + k;
-                ShaderProgramCompileResult result{};
-                const ShaderProgramCompileRequest request =
-                    SharedHeaderRequest(cache, tree.Root, includes, "concurrent_" + std::to_string(i), texts[i]);
-                if (ShaderCompileService::CompileProgramToCache(request, ShaderSourceKind::SpirV, result, &errors[i]))
-                    concurrentDirs[i] = result.outputDir;
-            }
+            const auto build = [&] {
+                for (int k = 0; k < kProgramsPerThread; ++k)
+                {
+                    const int i = t * kProgramsPerThread + k;
+                    ShaderProgramCompileResult result{};
+                    const ShaderProgramCompileRequest request =
+                        SharedHeaderRequest(cache, tree.Root, includes, "concurrent_" + std::to_string(i), texts[i]);
+                    if (ShaderCompileService::CompileProgramToCache(request, ShaderSourceKind::SpirV, result, &errors[i]))
+                        concurrentDirs[i] = result.outputDir;
+                }
+            };
+            // Batched prewarms and individual on-demand programs can overlap.
+            if (t % 2 == 0)
+                ShaderCompileService::RunCompileBatch(build);
+            else
+                build();
         });
     }
     for (std::thread& thread : threads)

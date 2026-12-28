@@ -11,7 +11,11 @@
 namespace GameEngine::Engine::Renderer
 {
 
-FarPlacementSystem::FarPlacementSystem(RenderServices* renderServices) : m_RenderServices(renderServices) {}
+FarPlacementSystem::FarPlacementSystem(RenderServices* renderServices)
+    : m_RenderServices(renderServices),
+      m_ServicesAlive(renderServices != nullptr ? renderServices->LifetimeToken() : std::weak_ptr<std::atomic<bool>>{})
+{
+}
 
 FarPlacementSystem::~FarPlacementSystem()
 {
@@ -20,7 +24,7 @@ FarPlacementSystem::~FarPlacementSystem()
 
 void FarPlacementSystem::ReleaseState()
 {
-    if (m_World != nullptr && m_RenderServices != nullptr)
+    if (m_World != nullptr && m_RenderServices != nullptr && RenderServices::IsAlive(m_ServicesAlive))
         if (FarFormRenderFeature* farForms = m_RenderServices->GetFeature<FarFormRenderFeature>())
             farForms->ForgetWorld(m_WorldId);
     if (m_Groups)

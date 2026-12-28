@@ -33,15 +33,16 @@ struct NavigationBakedDataSaveReport
 uint64_t ComputeNavigationBakeStateDigest(ECS::World& world, std::size_t surfaceCount);
 
 // Markdown prompt body for a save-before-action dialog when one or more mesh navigation surfaces
-// in `world` are still baking; empty when none are baking.
+// that a save of `world` writes are still baking; empty when none are baking.
 std::string FormatBakingNavigationPromptMarkdown(ECS::World& world, std::string_view baseMessage);
 
 // The scene save's navigation step: writes each baked mesh surface's tiles (.navsurface) beside
 // the scene and points the surface's BakedData at the file, so the saved scene loads its tiles
 // instead of baking them. The file is named after the scene and the surface's scene tag. A surface
 // whose BakedData names this scene's file, which no other surface writes, rewrites it, and only when
-// its bytes changed; a copied surface and a scene saved under a new name get their own. Called
-// before the scene file is written, so the reference is saved with it.
+// its bytes changed; a copied surface and a scene saved under a new name get their own. A surface
+// that came with a subscene is left alone: a save of its own scene writes its data. Called before
+// the scene file is written, so the reference is saved with it.
 NavigationBakedDataSaveReport WriteNavigationBakedDataForSave(ECS::World& world,
                                                               const std::filesystem::path& scenePath,
                                                               AssetManager& assets);

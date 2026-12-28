@@ -8,7 +8,7 @@
 namespace GameEngine::Components
 {
 
-// Mesh slots per placement role. Sized from the one real kit shape (the Synty
+// Mesh slots per placement role. Sized from the one real kit shape (a
 // footpath family: 2 straights, 4 corners, 5 stones) as largest-family + 1.
 // Fixed capacity keeps the component trivially copyable; the inspector reports
 // a full pool as a validation message, never a silent drop.
@@ -110,7 +110,7 @@ struct SplinePlacement
     // is below it bury. The default is BoundsMin because that is what placement
     // did before the field existed: a scene with no PlantMode line must bed its
     // tiles exactly where the previous build put them.
-    // @ge-tooltip Which plane of the tile meets the ground. Bounds Min lifts until the mesh's lowest vertex touches, so a slab authored around its own mid-plane stands its full thickness above the ground; Pivot Plane lands the mesh's local y=0 on the surface and lets anything below it bury. Kits disagree about where their ground is and the wrong choice is a visible error either way: the measured Synty footpath slabs are 0.27 m thick with their pivot 0.19 m above their lowest vertex, so Bounds Min stands the whole slab proud where Pivot Plane leaves under 0.10 m.
+    // @ge-tooltip Which plane of the tile meets the ground. Bounds Min lifts until the mesh's lowest vertex touches, so a slab authored around its own mid-plane stands its full thickness above the ground; Pivot Plane lands the mesh's local y=0 on the surface and lets anything below it bury. Kits disagree about where their ground is and the wrong choice is a visible error either way: a footpath slab 0.27 m thick can have its pivot 0.19 m above its lowest vertex, so Bounds Min stands the whole slab proud where Pivot Plane leaves under 0.10 m.
     SplinePlantMode PlantMode = SplinePlantMode::BoundsMin;
     // Metres to the right of travel; negative = left.
     float32 LateralOffset = 0.0f;

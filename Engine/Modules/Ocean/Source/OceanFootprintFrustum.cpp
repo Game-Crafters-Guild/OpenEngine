@@ -15,33 +15,40 @@ OceanFootprintFrustum::OceanFootprintFrustum(const Mathematics::Matrix4x4& viewP
 {
     Rendering::ExtractFrustumPlanes(viewProj, m_Planes.data());
 
-    // The corners are the clip-space cube's, depth 0 to 1, mapped back to world
-    // space. A corner at infinity (w = 0, an infinite far plane) leaves the
-    // frustum's height unbounded.
+    // The corners are the clip-space cube's, depth 0 to 1, mapped back to world space. A corner at infinity
+    // (w = 0, a projection with no far plane) is a direction: the frustum reaches without bound along that
+    // corner's ray, so the height is unbounded only on the side the ray points to.
     const Mathematics::Matrix4x4 inverse = Mathematics::Inverse(viewProj);
     constexpr float kMinCornerW = 1e-6f;
     m_MinY = std::numeric_limits<float>::max();
     m_MaxY = std::numeric_limits<float>::lowest();
-    m_VerticallyBounded = true;
     for (const float x : {-1.0f, 1.0f})
         for (const float y : {-1.0f, 1.0f})
             for (const float depth : {0.0f, 1.0f})
             {
                 const Mathematics::Vector4 corner = inverse.Transform(Mathematics::Vector4(x, y, depth, 1.0f));
-                if (std::abs(corner.w) < kMinCornerW)
+                if (std::abs(corner.w) >= kMinCornerW)
                 {
-                    m_VerticallyBounded = false;
-                    return;
+                    const float worldY = corner.y / corner.w;
+                    m_MinY = std::min(m_MinY, worldY);
+                    m_MaxY = std::max(m_MaxY, worldY);
+                    continue;
                 }
-                const float worldY = corner.y / corner.w;
-                m_MinY = std::min(m_MinY, worldY);
-                m_MaxY = std::max(m_MaxY, worldY);
+                // The ray goes from the corner's point at the other depth through its point at depth 0.5. Both
+                // are finite when only one plane of the projection is at infinity.
+                const Mathematics::Vector4 start = inverse.Transform(Mathematics::Vector4(x, y, 1.0f - depth, 1.0f));
+                const Mathematics::Vector4 middle = inverse.Transform(Mathematics::Vector4(x, y, 0.5f, 1.0f));
+                const float rayY = middle.y / middle.w - start.y / start.w;
+                if (rayY < 0.0f)
+                    m_MinY = std::numeric_limits<float>::lowest();
+                else if (rayY > 0.0f)
+                    m_MaxY = std::numeric_limits<float>::max();
             }
 }
 
 bool OceanFootprintFrustum::IntersectsHorizontalBand(float minY, float maxY) const
 {
-    return !m_VerticallyBounded || (maxY >= m_MinY && minY <= m_MaxY);
+    return maxY >= m_MinY && minY <= m_MaxY;
 }
 
 bool OceanFootprintFrustum::Intersects(float minX, float minY, float minZ, float maxX, float maxY,

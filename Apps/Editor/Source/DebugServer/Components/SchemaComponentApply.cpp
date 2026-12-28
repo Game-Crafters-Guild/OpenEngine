@@ -72,19 +72,6 @@ std::vector<std::string> SavedLines(const ECS::World& world, ECS::EntityHandle e
     return lines;
 }
 
-// A saved line is "<Component>.<key> = <value>". False for a line of another component.
-bool SplitSavedLine(std::string_view line, std::string_view componentName, std::string_view& key,
-                    std::string_view& value)
-{
-    const std::size_t equals = line.find(" = ");
-    if (equals == std::string_view::npos || equals <= componentName.size() + 1 ||
-        !line.starts_with(componentName) || line[componentName.size()] != '.')
-        return false;
-    key = line.substr(componentName.size() + 1, equals - componentName.size() - 1);
-    value = line.substr(equals + 3);
-    return true;
-}
-
 // JSON has no NaN or infinity, so only finite numbers become JSON numbers; non-finite values stay
 // as their saved text so a read written back keeps them.
 bool IsFiniteSceneNumber(const Scene::SceneValue& value)
@@ -164,7 +151,7 @@ void ReplaySavedLines(ECS::World& world, ECS::EntityHandle entity, const Scene::
     std::string_view value;
     for (const std::string& line : lines)
     {
-        if (SplitSavedLine(line, schema.GetComponentName(), key, value))
+        if (Scene::SplitComponentLine(line, schema.GetComponentName(), key, value))
             schema.ApplyProperty(world, entity, Scene::SceneReadContext{}, ToLowerAscii(key), value, nullptr);
     }
 }
@@ -209,7 +196,7 @@ json ReadComponentViaSchema(const ECS::World& world, ECS::EntityHandle entity, c
     std::string_view value;
     for (const std::string& line : SavedLines(world, entity, schema))
     {
-        if (SplitSavedLine(line, schema.GetComponentName(), key, value))
+        if (Scene::SplitComponentLine(line, schema.GetComponentName(), key, value))
             out[std::string(key)] = SavedValueToJson(value);
     }
     return out;
@@ -222,6 +209,10 @@ bool IsSplineComponentName(std::string_view componentName)
 
 ECS::ComponentTypeId ResolveComponentTypeIdByName(const std::string& componentName)
 {
+    if (const Scene::ISceneComponentSchema* schema = Scene::SceneSchemaRegistry::Find(componentName))
+        return schema->GetOwnedComponentType();
+    if (!Scene::SceneSchemaRegistry::DescribeUnclearName(componentName).empty())
+        return 0;
     if (const ECS::ComponentTypeId reflected = ECS::ComponentFieldRegistry::FindByName(componentName);
         reflected != 0)
         return reflected;
@@ -234,8 +225,19 @@ ECS::ComponentTypeId ResolveComponentTypeIdByName(const std::string& componentNa
         if (match)
             return ECS::ComponentRegistry::GetComponentTypeId(regName);
     }
-    const Scene::ISceneComponentSchema* schema = Scene::SceneSchemaRegistry::Find(componentName);
-    return schema ? schema->GetOwnedComponentType() : 0;
+    return 0;
+}
+
+std::string DebugPortComponentName(ECS::ComponentTypeId typeId, std::string_view registeredName)
+{
+    const std::size_t scope = registeredName.rfind("::");
+    std::string shortName(scope == std::string_view::npos ? registeredName : registeredName.substr(scope + 2));
+    const ECS::ComponentTypeId meant = ResolveComponentTypeIdByName(shortName);
+    const bool isUnclear = meant == 0 && !Scene::SceneSchemaRegistry::DescribeUnclearName(shortName).empty();
+    if (meant == typeId || (meant == 0 && !isUnclear))
+        return shortName;
+    std::string fullName = Scene::SceneSchemaRegistry::FullComponentName(typeId);
+    return fullName.empty() ? std::string(registeredName) : fullName;
 }
 
 std::string ApplySplineComponentValues(ECS::World& world, ECS::EntityHandle entity, const json& values)

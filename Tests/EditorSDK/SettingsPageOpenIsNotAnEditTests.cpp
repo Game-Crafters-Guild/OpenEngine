@@ -4,8 +4,9 @@
 #include "Editor/Settings/DynamicResolutionProjectSettings.h"
 #include "Editor/Settings/EditorSettingsRegistry.h"
 #include "Editor/Settings/GameUIScaleSettingsPage.h"
-#include "Editor/Settings/Render/RenderProjectSettings.h"
 #include "Editor/Settings/LodSettingsPage.h"
+#include "Editor/Settings/Render/RenderProjectSettings.h"
+#include "Editor/Settings/SettingsFiles.h"
 #include "Editor/Settings/SettingsStore.h"
 
 #include "../TestTempDir.h"
@@ -15,6 +16,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <string_view>
 #include <variant>
 
 namespace
@@ -297,6 +299,49 @@ TEST_F(SettingsPageOpenIsNotAnEditTest, SeedingAnUnguardedPageStillLeavesTheFile
     EXPECT_EQ(before.Bytes, after.Bytes);
     EXPECT_EQ(before.Mtime, after.Mtime)
         << "an unguarded page's seed write must still not touch the file";
+}
+
+// A file with merge markers: the pages show the settings from before the merge, opening them saves nothing, and an edit
+// waits with the values that the page did not change.
+TEST_F(SettingsPageOpenIsNotAnEditTest, AFileWithMergeMarkersShowsItsValuesAndStaysUntouched)
+{
+    Editor::RegisterLodSettingsCategory();
+    Editor::RegisterGameUIScaleSettingsCategory();
+    std::string conflicted(kSeedWithLodBlock);
+    conflicted.insert(conflicted.find("  \"rendering\""),
+                      "<<<<<<< HEAD\n"
+                      "  \"uiScale\": { \"mode\": \"fit\", \"referenceWidth\": 1600.0, \"referenceHeight\": 800.0 },\n"
+                      "=======\n>>>>>>> theirs\n");
+    WriteSettings(conflicted.c_str());
+
+    Editor::SettingsCategoryDescriptor lod;
+    Editor::SettingsCategoryDescriptor uiScale;
+    ASSERT_TRUE(Editor::EditorSettingsRegistry::Get().TryGet("levelOfDetail", lod));
+    ASSERT_TRUE(Editor::EditorSettingsRegistry::Get().TryGet("gameUiScaling", uiScale));
+    SeedEveryFieldOf(lod);
+    SeedEveryFieldOf(uiScale);
+    ASSERT_EQ(Editor::SettingsFiles::ListBroken().size(), 1u);
+    EXPECT_FALSE(Editor::SettingsFiles::ListBroken()[0].HasChanges) << "a page that opens is no edit";
+
+    const auto slider = [](const Editor::SettingsCategoryDescriptor& page, std::string_view label)
+    {
+        const auto field = std::ranges::find(page.Fields, label, &Editor::SettingsFieldDescriptor::Label);
+        return std::get<Editor::SettingsFieldDescriptor::SliderField>(field->Control);
+    };
+    const auto errorBudget = slider(lod, "LOD Error Budget (px)");
+    const auto referenceWidth = slider(uiScale, "Reference Width");
+    EXPECT_EQ(errorBudget.Get(), 3.5f);
+    EXPECT_EQ(referenceWidth.Get(), 1600.0f);
+    errorBudget.Set(4.0f);
+    referenceWidth.Set(1280.0f);
+    EXPECT_EQ(Snapshot(SettingsFile()).Bytes, conflicted);
+
+    WriteSettings(kSeedWithUIScaleBlock);
+    Editor::SettingsFiles::TryAgain();
+    const nlohmann::json saved = nlohmann::json::parse(Snapshot(SettingsFile()).Bytes);
+    EXPECT_EQ(saved["rendering"], nlohmann::json({{"lodErrorBudgetPx", 4.0}}));
+    EXPECT_EQ(saved["uiScale"],
+              nlohmann::json({{"mode", "fit"}, {"referenceWidth", 1280.0}, {"referenceHeight", 800.0}}));
 }
 
 // The reported defect: the Dynamic Target FPS widget clamped to [30,144] while

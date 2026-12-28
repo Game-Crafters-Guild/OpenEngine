@@ -5,6 +5,7 @@
 
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/RendererProfile.h"
+#include "Source/Core/RenderPassAttachmentLayers.h"
 
 #include <cstdlib>
 #include <string>
@@ -78,6 +79,17 @@ TEST(RendererProfile, ForcedCompatibilityTakesNoShaderFloat64)
     EXPECT_FALSE(caps.supportsShaderFloat64) << "WGSL has no 64-bit float type";
 }
 
+TEST(RendererProfile, ForcedCompatibilityTakesNoShaderOutputLayer)
+{
+    RenderingDeviceCapabilities caps = DesktopCapabilities();
+    caps.supportsShaderOutputLayer = true;
+    caps.maxRenderTargetArrayLayers = 2048u;
+    ScopedForceCompat forced;
+    ASSERT_TRUE(ApplyForceCompatOverride(caps));
+    EXPECT_FALSE(caps.supportsShaderOutputLayer) << "WGSL has no vertex layer-output builtin";
+    EXPECT_EQ(caps.maxRenderTargetArrayLayers, 1u) << "WebGPU render attachment views cover one layer";
+}
+
 TEST(RendererProfile, ClipDistanceFollowsShaderClipDistance)
 {
     RenderingDeviceCapabilities caps = DesktopCapabilities();
@@ -105,4 +117,51 @@ TEST(RendererProfile, FragmentQuadOperationsFollowTheDevice)
     ASSERT_TRUE(ApplyForceCompatOverride(caps));
     EXPECT_FALSE(RendererProfile::FromCapabilities(caps).UseFragmentQuadOperations)
         << "the WebGPU device requests no subgroups";
+}
+
+TEST(RendererProfile, DefaultLayeredRenderCapabilitiesMatchWebGpuFloor)
+{
+    const RenderingDeviceCapabilities defaults{};
+    EXPECT_FALSE(defaults.supportsShaderOutputLayer);
+    EXPECT_EQ(defaults.maxRenderTargetArrayLayers, 1u);
+}
+
+TEST(RenderPassAttachmentLayers, ResolvesRemainingAndClampsPastArrayEnd)
+{
+    TextureViewDesc viewDesc{};
+    bool baseLayerInRange = false;
+    EXPECT_EQ(ResolveAttachmentLayerCount(1u, 8u, false, viewDesc, &baseLayerInRange), 8u);
+    EXPECT_TRUE(baseLayerInRange);
+    EXPECT_EQ(ResolveAttachmentLayerCount(1u, 0u, false, viewDesc), 1u);
+    EXPECT_EQ(ResolveAttachmentLayerCount(4u, 8u, false, viewDesc), 1u);
+
+    viewDesc.baseLayer = 0u;
+    viewDesc.layerCount = 0u;
+    EXPECT_EQ(ResolveAttachmentLayerCount(1u, 8u, true, viewDesc, &baseLayerInRange), 8u);
+    EXPECT_TRUE(baseLayerInRange);
+
+    viewDesc.baseLayer = 3u;
+    viewDesc.layerCount = 0u;
+    EXPECT_EQ(ResolveAttachmentLayerCount(1u, 8u, true, viewDesc, &baseLayerInRange), 5u);
+    EXPECT_TRUE(baseLayerInRange);
+
+    viewDesc.baseLayer = 6u;
+    viewDesc.layerCount = 10u;
+    EXPECT_EQ(ResolveAttachmentLayerCount(1u, 8u, true, viewDesc, &baseLayerInRange), 2u);
+    EXPECT_TRUE(baseLayerInRange);
+
+    viewDesc.baseLayer = 8u;
+    viewDesc.layerCount = 4u;
+    EXPECT_EQ(ResolveAttachmentLayerCount(1u, 8u, true, viewDesc, &baseLayerInRange), 1u);
+    EXPECT_FALSE(baseLayerInRange);
+
+    viewDesc.baseLayer = 0u;
+    viewDesc.layerCount = 4u;
+    EXPECT_EQ(ResolveAttachmentLayerCount(4u, 8u, true, viewDesc, &baseLayerInRange), 1u);
+    EXPECT_TRUE(baseLayerInRange);
+
+    viewDesc.baseLayer = 1u;
+    viewDesc.layerCount = 1u;
+    EXPECT_EQ(ResolveAttachmentLayerCount(4u, 8u, true, viewDesc, &baseLayerInRange), 1u);
+    EXPECT_FALSE(baseLayerInRange);
 }

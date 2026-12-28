@@ -50,6 +50,14 @@ public:
     static std::filesystem::path GetInstallAssetsRoot();
 
     /**
+     * @brief `<install assets root>/Shaders/<folder>` when it holds @p file, in the mounted content or on the disk.
+     * @return The folder; empty when neither holds the file, so the caller can disable its feature with a message
+     *         that names it.
+     */
+    static std::filesystem::path FindInstalledShaderFolder(const std::filesystem::path& folder,
+                                                           const std::filesystem::path& file);
+
+    /**
      * @brief A cooked shader cache the build ships alongside the runtime, or empty
      * where there is none: `.Cache/Shaders` in the content root of a desktop export
      * (InstallContentRootFor: `Contents/Resources/.Cache/Shaders` in a macOS bundle,
@@ -165,6 +173,12 @@ public:
      * IsWindowsSpecialPathPart: a device name gets '_' before its first dot, or at its end ("Aux" gives "Aux_").
      */
     static std::string SanitizeForFolderName(std::string_view name);
+
+    /**
+     * @brief `name` with each character that file systems refuse in a name (<>:"/\|?* and control characters)
+     * replaced by '_', the first step of SanitizeForFolderName. Nothing else changes.
+     */
+    static std::string ReplaceRefusedNameCharacters(std::string_view name);
 };
 
 } // namespace GameEngine

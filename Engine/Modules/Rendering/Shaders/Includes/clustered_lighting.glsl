@@ -32,6 +32,7 @@
 
 #include "surface_io.glsl"   // SurfaceOutput — surface props threaded to the BRDF
 #include "surface_light_response.glsl" // GE_EvaluateSurfaceLight(SurfaceOutput, V, L) + GE_PI
+#include "water_light.glsl"  // ge_waterLight + GE_WaterSunShare
 
 #ifdef HAS_SHADOWS
 #include "shadow_sampling.glsl"
@@ -166,6 +167,12 @@ vec3 GE_SafeAreaRight(vec3 normal, vec3 authoredRight)
     return right;
 }
 
+#ifdef GE_SUBSURFACE_ENABLED
+// The light through a thin surface from the samples of the last GE_EvaluateAreaLightFinite call, before any shadow:
+// the caller takes the shadow where the light enters.
+vec3 ge_lastAreaLightThrough = vec3(0.0);
+#endif
+
 vec3 GE_EvaluateAreaLightSample(
     vec3 samplePosRel,
     vec3 emitterNormalWS,
@@ -196,6 +203,15 @@ vec3 GE_EvaluateAreaLightSample(
     vec3 L = -lightToFragN;
     float attenuation = GE_LocalLightAttenuation(dist, range, max(lp.areaParams.z, 0.0), lp.areaUp.w);
     vec3 brdf = GE_EvaluateSurfaceLight(so, V, L);
+#ifdef GE_SUBSURFACE_ENABLED
+    vec3 through = GE_SubsurfaceTransmission(so, V, L);
+  #if defined(HAS_SHADOWS) && !defined(GE_LIT_ALONG_RAY)
+    // A face toward this sample takes no light through, as for a point or spot light that casts a shadow.
+    if (lp.meta.y != 0u)
+        through *= 1.0 - smoothstep(0.0, 0.25, dot(so.geometricNormalWS, L));
+  #endif
+    ge_lastAreaLightThrough += through * lightColor * attenuation * max(sourceArea, 0.001) * sampleWeight;
+#endif
     return brdf * lightColor * attenuation * max(sourceArea, 0.001) * sampleWeight;
 }
 
@@ -216,6 +232,9 @@ vec3 GE_EvaluateAreaLightFinite(
     float height = max(lp.areaParams.x, 0.001);
     float radius = max(lp.areaParams.y, 0.001);
 
+#ifdef GE_SUBSURFACE_ENABLED
+    ge_lastAreaLightThrough = vec3(0.0);
+#endif
     vec3 total = vec3(0.0);
     if (shape == 0u)
     {
@@ -466,11 +485,12 @@ float GE_SamplePointShadow(GE_LightPacked lp, uint lightIndex, vec3 posRel, vec3
     // view published no atlas this frame): lit. .length() reflects the bound range.
     if (slot < 0 || slot >= int(ge_pointShadowSlots.length()))
         return 1.0;
-    PointShadowSlot ps = ge_pointShadowSlots[slot];
-    if (ps.params.x < 0.5)
+    vec4 params = ge_pointShadowSlots[slot].params;
+    vec4 params2 = ge_pointShadowSlots[slot].params2;
+    if (params.x < 0.5)
         return 1.0; // slot disabled (defensive)
 
-    float farPlane = ps.params2.z;
+    float farPlane = params2.z;
     vec3 lightToFrag = posRel - lp.posRange.xyz;
     float dist = length(lightToFrag);
     if (dist <= 1e-6 || dist > farPlane)
@@ -478,7 +498,7 @@ float GE_SamplePointShadow(GE_LightPacked lp, uint lightIndex, vec3 posRel, vec3
 
     vec3 lightToFragN = lightToFrag / dist;
     vec3 n = normalize(normalWS);
-    float normalBias = ps.params.w * (1.0 - abs(dot(n, lightToFragN)));
+    float normalBias = params.w * (1.0 - abs(dot(n, lightToFragN)));
     vec3 biasedPos = posRel + n * normalBias;
     vec3 biasedLightToFrag = biasedPos - lp.posRange.xyz;
     float biasedDist = length(biasedLightToFrag);
@@ -487,14 +507,15 @@ float GE_SamplePointShadow(GE_LightPacked lp, uint lightIndex, vec3 posRel, vec3
 
     vec3 sampleDir = biasedLightToFrag / biasedDist;
     int face = GE_PointShadowFace(sampleDir);
-    vec4 shadowClip = ps.faceVP[face] * vec4(biasedPos, 1.0);
+    // Read in place: with a run-time index into a local copy, the driver keeps all six matrices in registers.
+    vec4 shadowClip = ge_pointShadowSlots[slot].faceVP[face] * vec4(biasedPos, 1.0);
     if (shadowClip.w <= 1e-6)
         return 1.0;
 
     vec3 shadowNDC = shadowClip.xyz / shadowClip.w;
     vec2 faceUV = shadowNDC.xy * 0.5 + 0.5;
     faceUV.y = 1.0 - faceUV.y; // negative-viewport Y-flip, tile-local (tile at layer origin)
-    float refDepth = shadowNDC.z + ps.params.z;
+    float refDepth = shadowNDC.z + params.z;
 
     if (faceUV.x < 0.0 || faceUV.x > 1.0 ||
         faceUV.y < 0.0 || faceUV.y > 1.0 ||
@@ -503,13 +524,13 @@ float GE_SamplePointShadow(GE_LightPacked lp, uint lightIndex, vec3 posRel, vec3
 
     // The tile occupies the [0, tileScale]^2 sub-rect of its layer at origin; a full
     // (High/Inherit) tile has tileScale 1.0 and this reduces to the full-layer path.
-    float tileRes = max(ps.params2.x, 1.0);
-    float tileScale = ps.params2.w;
+    float tileRes = max(params2.x, 1.0);
+    float tileScale = params2.w;
     float atlasRes = tileRes / max(tileScale, 1e-6); // == kPointAtlasTileResolution
     float halfAtlasTexel = 0.5 / atlasRes;
     vec2 subLo = vec2(halfAtlasTexel);
     vec2 subHi = vec2(tileScale - halfAtlasTexel);
-    float layer = ps.params.y + float(face); // baseLayer + face
+    float layer = params.y + float(face); // baseLayer + face
 
     vec2 sc = GE_PointShadowRotation(faceUV, float(face), tileRes);
     float shadow = 0.0;
@@ -603,16 +624,18 @@ vec3 GE_AccumulateClusteredLighting(
     {
         vec3 dirL = normalize(-Light.uLightDirWorld.xyz);
         float dirI = Light.uLightDirWorld.w;
-        vec3 dirCol = Light.uLightColorWorld.rgb;
+        vec3 dirCol = Light.uLightColorWorld.rgb * GE_WaterSunShare(ge_waterLight, dirL.y);
         float dirAtten = 1.0;
         vec3 dirTint = vec3(1.0); // glass transmittance between the light and this surface
+        float dirCloud = 1.0;     // the light the volumetric clouds let through
 #ifdef HAS_SHADOWS
         if (Light.uLightColorWorld.w > 0.5) // castsShadows packed in .w
         {
             // Directional cascade shadow projects the render-origin-relative
             // position through the rebased ge_shadowVP (Earth-scale precision).
-            dirAtten *= GE_SampleShadow(posRel, so.normalWS, linearDepth, dirL, screenPos);
+            dirAtten *= GE_SampleShadow(posRel, so.geometricNormalWS, linearDepth, dirL, screenPos);
             dirTint = ge_lastShadowTint;
+            dirCloud = ge_lastCloudShadow;
         }
 #endif
 #ifdef GE_PARALLAX_MARCH
@@ -624,11 +647,33 @@ vec3 GE_AccumulateClusteredLighting(
         if (dirI * max(dirCol.r, max(dirCol.g, dirCol.b)) > 0.0)
         {
             vec3 brdf = GE_EvaluateSurfaceLight(so, V, dirL);
-            // The front-lit BRDF is shadowed AND glass-tinted; subsurface transmission is NOT
-            // shadowed (light through a thin object must survive the object's own back-shadow)
-            // — added outside dirAtten/dirTint.
+            // The front-lit BRDF is shadowed AND glass-tinted. Subsurface transmission takes the shadow
+            // where the light enters, so the object's own front does not shadow it. A cloud takes the
+            // light before either side.
+#ifdef GE_SUBSURFACE_ENABLED
+            vec3 dirThrough = GE_SubsurfaceTransmission(so, V, dirL);
+  #ifdef HAS_SHADOWS
+    #ifdef GE_LIT_ALONG_RAY
+            // A far form takes the front's shadow, as a near leaf's diffuse transmission does: the far form's own
+            // caster would shadow the whole crown at the point where light enters.
+            if (Light.uLightColorWorld.w > 0.5)
+                dirThrough *= ge_lastSceneShadowResult;
+    #else
+            if (Light.uLightColorWorld.w > 0.5)
+            {
+                // A face toward the light takes no light through, also when it casts no shadow on its own back.
+                dirThrough *= 1.0 - smoothstep(0.0, 0.25, dot(so.geometricNormalWS, dirL));
+                if (any(greaterThan(dirThrough, vec3(0.0))))
+                    dirThrough *= GE_SampleShadowWhereLightEnters(posRel, so.geometricNormalWS, linearDepth, dirL);
+            }
+    #endif
+  #endif
             totalLight += brdf * dirCol * dirTint * dirI * dirAtten
-                        + GE_SubsurfaceTransmission(so, V, dirL) * dirCol * dirI;
+                        + dirThrough * dirCol * dirI * dirCloud;
+#else
+            totalLight += brdf * dirCol * dirTint * dirI * dirAtten
+                        + GE_SubsurfaceTransmission(so, V, dirL) * dirCol * dirI * dirCloud;
+#endif
 #ifdef HAS_SHADOWS
             // Glass caustics: focused-light dapple where glass concentrates the directional light
             // (see GE_GlassCaustic — gated by presence + NdotL, tinted by the glass, x the shadow
@@ -651,7 +696,7 @@ vec3 GE_AccumulateClusteredLighting(
         for (int i = 0; i < secondaryCount; ++i)
         {
             vec3 secL = normalize(-Light.uSecondaryDirs[i].xyz);
-            vec3 secCol = Light.uSecondaryColors[i].rgb;
+            vec3 secCol = Light.uSecondaryColors[i].rgb * GE_WaterSunShare(ge_waterLight, secL.y);
             totalLight += GE_EvaluateSurfaceLight(so, V, secL) * secCol
                         + GE_SubsurfaceTransmission(so, V, secL) * secCol;
         }
@@ -691,10 +736,33 @@ vec3 GE_AccumulateClusteredLighting(
 
         if (lightType == 4u)
         {
-            // Subsurface transmission is deferred for area lights (would need per-sample eval);
-            // the directional + point/spot paths add it outside the shadow multiply.
+            // An area light shadows the front-lit response at the front, and the transmission (summed over the
+            // same samples) where the light enters, as a point or spot light does.
             float areaShadow = GE_SampleAreaShadow(lp, lightIdx, posRel, so.normalWS);
             totalLight += areaShadow * GE_EvaluateAreaLightFinite(lp, lightColor, so, V, posRel);
+#ifdef GE_SUBSURFACE_ENABLED
+            vec3 areaThrough = ge_lastAreaLightThrough;
+  #ifdef HAS_SHADOWS
+    #ifdef GE_LIT_ALONG_RAY
+            // A far form takes the front's shadow, as it does for the sun.
+            areaThrough *= areaShadow;
+    #else
+            if (lp.meta.y != 0u)
+            {
+                // A light center less than GE_SSS_SLAB_DEPTH behind the surface lies before the point where light
+                // enters: lit.
+                float lightBehind = dot(so.geometricNormalWS, posRel - lp.posRange.xyz);
+                bool lightInsideSlab = lightBehind >= 0.0 && lightBehind < GE_SSS_SLAB_DEPTH;
+                if (!lightInsideSlab && any(greaterThan(areaThrough, vec3(0.0))))
+                {
+                    vec3 enterPos = GE_WhereLightEnters(posRel, so.geometricNormalWS);
+                    areaThrough *= GE_SampleAreaShadow(lp, lightIdx, enterPos, -so.geometricNormalWS);
+                }
+            }
+    #endif
+  #endif
+            totalLight += areaThrough;
+#endif
             continue;
         }
 
@@ -745,10 +813,38 @@ vec3 GE_AccumulateClusteredLighting(
             localShadow = GE_SampleSpotShadow(lp, lightIdx, posRel, so.normalWS);
 #endif
 
-        // Point and spot lights shadow the front-lit response while transmission
-        // remains unshadowed.
+        // Point and spot lights shadow the front-lit response at the front, and the transmission
+        // where the light enters (the back faces the light, so its normal is -N).
         vec3 brdf = GE_EvaluateSurfaceLight(so, V, L);
+#ifdef GE_SUBSURFACE_ENABLED
+        vec3 through = GE_SubsurfaceTransmission(so, V, L);
+  #ifdef HAS_SHADOWS
+    #ifdef GE_LIT_ALONG_RAY
+        // A far form takes the front's shadow, as it does for the sun.
+        through *= localShadow;
+    #else
+        if ((lightType == 1u || lightType == 2u) && lp.meta.y != 0u)
+        {
+            // A face toward the light takes no light through, also when it casts no shadow on its own back.
+            through *= 1.0 - smoothstep(0.0, 0.25, dot(so.geometricNormalWS, L));
+            // A light less than GE_SSS_SLAB_DEPTH behind the surface lies before the point where light enters: lit.
+            float lightBehind = -dot(so.geometricNormalWS, L) * dist;
+            bool lightInsideSlab = lightBehind >= 0.0 && lightBehind < GE_SSS_SLAB_DEPTH;
+            if (!lightInsideSlab && any(greaterThan(through, vec3(0.0))))
+            {
+                vec3 enterPos = GE_WhereLightEnters(posRel, so.geometricNormalWS);
+                if (lightType == 1u)
+                    through *= GE_SamplePointShadow(lp, lightIdx, enterPos, -so.geometricNormalWS);
+                else
+                    through *= GE_SampleSpotShadow(lp, lightIdx, enterPos, -so.geometricNormalWS);
+            }
+        }
+    #endif
+  #endif
+        totalLight += (brdf * localShadow + through) * lightColor * attenuation;
+#else
         totalLight += (brdf * localShadow + GE_SubsurfaceTransmission(so, V, L)) * lightColor * attenuation;
+#endif
     }
 
     return totalLight;

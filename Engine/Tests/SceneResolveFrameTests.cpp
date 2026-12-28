@@ -1,11 +1,12 @@
 // The frame path never waits for an asset load. Each SceneResolveFrameTest drives the
 // engine's own per-frame work (EngineCore::StepRenderingLoop, what the Player runs every
 // frame) or the editor's scene-open build, with model and material imports held
-// at a gate the test releases. A frame that waited for an import lasts until the
-// gate's watchdog releases it, so a frame over kAFrameThatWaited is a wait.
+// at a gate the test releases. A frame that waits for an import returns only after the
+// gate's watchdog opened it, so a gate still closed after a frame shows that it did not wait.
 
 #include "HeldAssetImportFixture.h"
 
+#include "Components/Animation/Animator.h"
 #include "Components/Animation/AnimatorRef.h"
 #include "Components/Animation/SkeletonRef.h"
 #include "Components/Name.h"
@@ -20,6 +21,7 @@
 #include "Components/Spline/SplineExtrude.h"
 #include "Components/Terrain/TerrainModifierVolume.h"
 #include "Components/Transform.h"
+#include "Core/CpuProfiler.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/Systems.h"
 #include "ECS/World.h"
@@ -48,6 +50,7 @@
 #include "TemporaryWorkspaceEngineFixture.h"
 #include "TerrainECS/Scene/TerrainSceneSchemas.h"
 #include "TerrainGrass/Scene/TerrainGrassSceneSchemas.h"
+#include "TestUserSystem.h"
 
 #include <algorithm>
 #include <chrono>
@@ -60,7 +63,6 @@
 
 using namespace GameEngine;
 using namespace GameEngine::Engine::Renderer;
-using GameEngine::Testing::kAFrameThatWaited;
 
 namespace
 {
@@ -79,17 +81,6 @@ class SceneResolveFrameTest : public Testing::HeldAssetImportFixture
     {
         const auto* meshRenderer = world.GetComponent<Components::MeshRenderer>(entity);
         return meshRenderer ? meshRenderer->meshGpuHandleId : 0;
-    }
-
-    // Frames until `done` holds or a deadline; every frame must return without
-    // waiting for a load. Returns whether `done` held.
-    template <typename Done>
-    bool StepFramesUntil(Done done)
-    {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-        while (!done() && std::chrono::steady_clock::now() < deadline)
-            EXPECT_LT(StepFrame(), kAFrameThatWaited) << "a frame waited for a load";
-        return done();
     }
 
     bool MaterialRegistered(const GUID& materialGuid) { return m_Services->Materials().Registry().Find(materialGuid) != nullptr; }
@@ -131,6 +122,23 @@ class RenderServicesWithoutDeviceTest : public Testing::TemporaryWorkspaceEngine
         return composed && composed->Version != 0u;
     }
 
+    // Steps one frame of `deltaSeconds` of the engine's rendering loop with the CPU profiler recording, and gives
+    // the frame's call tree. This thread is the profiler's main thread, as the application loop's thread is.
+    static std::vector<Profiling::CpuProfiler::TreeRow> ProfiledFrameTree(float32 deltaSeconds)
+    {
+        Profiling::CpuProfiler& profiler = Profiling::CpuProfiler::Get();
+        profiler.SetEnabled(true);
+        profiler.BeginFrame();
+        EXPECT_TRUE(profiler.IsMainThread()) << "the profiler's main thread is another thread";
+        EngineCore::GetInstance().StepRenderingLoop(deltaSeconds);
+        profiler.BeginFrame();
+        std::vector<Profiling::CpuProfiler::TreeRow> tree;
+        profiler.CopyFrameTree(tree);
+        profiler.SetEnabled(false);
+        profiler.ClearFrameHistory();
+        return tree;
+    }
+
     RenderServices m_NoDevice;
 };
 
@@ -138,8 +146,6 @@ class RenderServicesWithoutDeviceTest : public Testing::TemporaryWorkspaceEngine
 class PostSimulationCounter final : public NativeScripting::IUserSystem
 {
   public:
-    const char* Name() const override { return "PostSimulationCounter"; }
-    bool HasPostSimulation() const override { return true; }
     void OnStart(ECS::World&) override {}
     void OnUpdate(ECS::World&, float) override {}
     void OnDestroy(ECS::World&) override {}
@@ -163,7 +169,7 @@ TEST_F(SceneResolveFrameTest, ASpawnOfAnUncachedModelDoesNotBlockTheFrame)
     StepFrame(); // the loop's first frame, before anything spawns
     const ECS::EntityHandle entity = Spawn(*world, modelGuid);
 
-    EXPECT_LT(StepFrame(), kAFrameThatWaited) << "the spawn's frame waited for the model to load";
+    EXPECT_TRUE(FrameReturnsWhileImportsAreHeld()) << "the spawn's frame waited for the model to load";
     EXPECT_EQ(MeshHandle(*world, entity), 0u) << "the model cannot have resolved: its import is still held";
     ASSERT_TRUE(m_Gate.WaitForEntered(1)) << "the spawn did not start the model's load";
 
@@ -258,6 +264,32 @@ TEST_F(RenderServicesWithoutDeviceTest, AFrameOfTheRenderingLoopRunsItsSystems)
     EXPECT_EQ(composed->Position, placed.Position);
 }
 
+// Each system of the engine's rendering loop has a CPU profiler row named after it: RenderingLoop::Initialize gives
+// its scheduler the update runner that opens the system's scope.
+TEST_F(RenderServicesWithoutDeviceTest, AFrameOfTheRenderingLoopGivesEachSystemACpuProfilerRow)
+{
+    ASSERT_NE(EnableRenderingLoop(), nullptr);
+    const std::vector<Profiling::CpuProfiler::TreeRow> tree = ProfiledFrameTree(kFrameSeconds);
+
+    EXPECT_TRUE(std::any_of(tree.begin(), tree.end(), [](const auto& row) { return row.name == "TransformHierarchy"; }))
+        << "the transform hierarchy system ran and has no CPU profiler row";
+}
+
+// The rows of the loop's systems are child rows of the loop's ECS.Systems row, on the main thread or a worker.
+TEST_F(RenderServicesWithoutDeviceTest, AFrameOfTheRenderingLoopHoldsItsSystemRowsUnderTheEcsSystemsRow)
+{
+    ASSERT_NE(EnableRenderingLoop(), nullptr);
+    const std::vector<Profiling::CpuProfiler::TreeRow> tree = ProfiledFrameTree(kFrameSeconds);
+
+    const auto systems = std::find_if(tree.begin(), tree.end(),
+                                      [](const auto& row) { return row.name == Profiling::kEcsSystemsScopeName; });
+    ASSERT_NE(systems, tree.end()) << "the frame has no ECS.Systems row";
+    bool holdsTransformHierarchy = false;
+    for (auto row = systems + 1; row != tree.end() && row->depth > systems->depth; ++row)
+        holdsTransformHierarchy |= row->depth == systems->depth + 1 && row->name == "TransformHierarchy";
+    EXPECT_TRUE(holdsTransformHierarchy) << "the transform hierarchy system is not a child row of ECS.Systems";
+}
+
 // The same frame over a copy of the tiled-stream fixture: a tiled terrain with its modifier volumes,
 // a sky that drives its sun light, and a camera on a timeline.
 TEST_F(RenderServicesWithoutDeviceTest, AFrameOverATerrainSceneRunsItsSystems)
@@ -298,12 +330,9 @@ TEST_F(RenderServicesWithoutDeviceTest, AFrameAfterANativeTickRunsThePostSimulat
 {
     ECS::World* world = EnableRenderingLoop();
     ASSERT_NE(world, nullptr);
-    constexpr std::string_view kModule = "RenderServicesWithoutDeviceTest";
     PostSimulationCounter counter;
-    NativeScripting::SetActiveRegistrationModule(kModule);
-    const bool registered = NativeScripting::RegisterUserSystem(&counter);
-    NativeScripting::SetActiveRegistrationModule({});
-    ASSERT_TRUE(registered);
+    const NativeScripting::ScopedUserSystem registration(
+        counter, {.Name = "PostSimulationCounter", .HasPostSimulation = true}, "RenderServicesWithoutDeviceTest");
     NativeScripting::StartUserSystems(*world);
     NativeScripting::TickUserSystems(*world, kFrameSeconds);
 
@@ -311,7 +340,6 @@ TEST_F(RenderServicesWithoutDeviceTest, AFrameAfterANativeTickRunsThePostSimulat
 
     EXPECT_EQ(counter.Calls, 1u) << "the frame did not run the hook after the simulation";
     NativeScripting::StopUserSystems(*world);
-    NativeScripting::ClearUserSystems(kModule);
 }
 
 // The same frame over a sky box with an HDRI.
@@ -390,8 +418,8 @@ TEST_F(RenderServicesWithoutDeviceTest, AFrameOverALensFlareRunsItsSystems)
     EXPECT_TRUE(WasComposed(*world, entity)) << "the frame did not run the transform hierarchy system";
 }
 
-// The same frame over an extrude recipe on a spline of two points: the recipe fails with the reason that
-// a frame with no render services gives it.
+// The same frame over an extrude recipe on a spline of two points: a RenderServices without a GPU
+// device fails the recipe with kNoRenderDeviceReason.
 TEST_F(RenderServicesWithoutDeviceTest, AFrameOverASplineRecipeFailsItForTheMissingDevice)
 {
     ECS::World* world = EnableRenderingLoop();
@@ -433,7 +461,7 @@ TEST_F(SceneResolveFrameTest, AMissingModelIsReportedAndDoesNotHang)
     StepFrame();
     const ECS::EntityHandle entity = Spawn(*world, modelGuid);
 
-    EXPECT_LT(StepFrame(), kAFrameThatWaited) << "the spawn's frame waited for the failing load";
+    EXPECT_TRUE(FrameReturnsWhileImportsAreHeld()) << "the spawn's frame waited for the failing load";
     ASSERT_TRUE(m_Gate.WaitForEntered(1));
     m_Gate.Release();
     const std::string miss = "failed to load asset " + modelGuid.ToString();
@@ -445,7 +473,7 @@ TEST_F(SceneResolveFrameTest, AMissingModelIsReportedAndDoesNotHang)
     EXPECT_NE(TestLog::FirstLineContaining(lines, miss).find("hold_triangle.gltf"), std::string::npos)
         << "the report names the asset's path: " << TestLog::FirstLineContaining(lines, miss);
     for (int frame = 0; frame < 3; ++frame)
-        EXPECT_LT(StepFrame(), kAFrameThatWaited);
+        StepFrame();
     EXPECT_EQ(MeshHandle(*world, entity), 0u);
     EXPECT_EQ(m_Gate.Entered(), 1) << "the failed load was started again";
 }
@@ -465,7 +493,7 @@ TEST_F(SceneResolveFrameTest, ASkinnedSpawnBindsOnceWhenItsModelLands)
     const uint64 runtimesBefore = SkeletonStore::Instance().GetRuntimeCreateEpoch();
 
     for (int frame = 0; frame < 3; ++frame)
-        EXPECT_LT(StepFrame(), kAFrameThatWaited) << "a frame waited for the skinned model";
+        EXPECT_TRUE(FrameReturnsWhileImportsAreHeld()) << "a frame waited for the skinned model";
     EXPECT_EQ(world->GetComponent<Components::SkeletonRef>(entity), nullptr)
         << "the binder bound the entity before its model resolved";
     ASSERT_TRUE(m_Gate.WaitForEntered(1));
@@ -491,7 +519,10 @@ TEST_F(SceneResolveFrameTest, TheSkeletonBinderNeverWaitsForAModel)
     ECS::World* world = EnableRenderingLoop();
     ASSERT_NE(world, nullptr);
     StepFrame();
-    const ECS::EntityHandle owner = world->Create<Components::Transform>(Components::Transform{}).GetHandle();
+    // The owner's Animator drives the model, so the helper of a model that draws no skinned mesh needs a runtime.
+    const ECS::EntityHandle owner =
+        world->Create<Components::Transform, Components::Animator>(Components::Transform{}, Components::Animator{})
+            .GetHandle();
     Components::SkeletonRef helperRef{};
     helperRef.sourceModelGuid.Set(modelGuid);
     helperRef.ownerMode = Components::SkeletonInstanceOwner::Entity;
@@ -499,7 +530,7 @@ TEST_F(SceneResolveFrameTest, TheSkeletonBinderNeverWaitsForAModel)
     const ECS::EntityHandle helper = world->Create<Components::SkeletonRef>(helperRef).GetHandle();
 
     for (int frame = 0; frame < 3; ++frame)
-        EXPECT_LT(StepFrame(), kAFrameThatWaited) << "the skeleton binder waited for the helper's model";
+        EXPECT_TRUE(FrameReturnsWhileImportsAreHeld()) << "the skeleton binder waited for the helper's model";
     EXPECT_EQ(world->GetComponent<Components::SkeletonRef>(helper)->runtimeId, 0u);
 
     m_Gate.Release();
@@ -520,7 +551,7 @@ TEST_F(SceneResolveFrameTest, ASkinnedSpawnWhoseModelMissesIsHandedBackToTheBind
     const ECS::EntityHandle entity = Spawn(*world, modelGuid);
     world->AddComponentImmediate(entity, Components::SkinnedMeshRenderer{});
     for (int frame = 0; frame < 2; ++frame)
-        EXPECT_LT(StepFrame(), kAFrameThatWaited);
+        EXPECT_TRUE(FrameReturnsWhileImportsAreHeld());
     EXPECT_EQ(world->GetComponent<Components::SkeletonRef>(entity), nullptr);
 
     m_Gate.Release();
@@ -552,16 +583,14 @@ TEST_F(SceneResolveFrameTest, ASpawnResolvesWhetherOrNotAnEditorSceneBuildIsRunn
     const ECS::EntityHandle spawnedDuringBuild =
         world->Create<Components::MeshRenderer, Components::Name>(spawnedMesh, Components::Name{"spawned"}).GetHandle();
     for (int frame = 0; frame < 3; ++frame)
-        EXPECT_LT(StepFrame(), kAFrameThatWaited);
+        EXPECT_TRUE(FrameReturnsWhileImportsAreHeld());
 
     m_Gate.Release();
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-    while (build.IsActive() && std::chrono::steady_clock::now() < deadline)
-    {
+    EXPECT_TRUE(StepFramesUntil([&] {
         EngineCore::GetInstance().GetAssetManager().Update();
         build.StepBudgeted(*world, *m_Services, std::chrono::milliseconds(5));
-        StepFrame();
-    }
+        return !build.IsActive();
+    }));
     ASSERT_FALSE(IsSceneBuildPumpActive());
     EXPECT_NE(MeshHandle(*world, opened), 0u);
     EXPECT_TRUE(StepFramesUntil([&] { return MeshHandle(*world, spawnedDuringBuild) != 0; }))
@@ -590,9 +619,8 @@ TEST_F(SceneResolveFrameTest, OnlyDrainNowWaitsForStandaloneMaterials)
 
     SceneBuildPump build;
     build.Begin(world, *m_Services);
-    const auto start = std::chrono::steady_clock::now();
     build.StepBudgeted(world, *m_Services, std::chrono::milliseconds(0));
-    EXPECT_LT(std::chrono::steady_clock::now() - start, kAFrameThatWaited) << "the step waited for a material";
+    EXPECT_FALSE(m_Gate.IsReleased()) << "the step waited for a material";
     EXPECT_TRUE(build.IsActive());
     EXPECT_TRUE(m_Gate.WaitForEntered(3)) << "the materials were not all requested at once: "
                                           << m_Gate.Entered() << " of 3 loads started";
@@ -603,11 +631,10 @@ TEST_F(SceneResolveFrameTest, OnlyDrainNowWaitsForStandaloneMaterials)
         std::this_thread::sleep_for(kHeldFor);
         m_Gate.Release();
     });
-    const auto drainStart = std::chrono::steady_clock::now();
     build.DrainNow(world, *m_Services);
-    const auto drained = std::chrono::steady_clock::now() - drainStart;
+    const bool released = m_Gate.IsReleased();
     releaser.join();
-    EXPECT_GE(drained, kHeldFor / 2) << "DrainNow returned before the held loads landed";
+    EXPECT_TRUE(released) << "DrainNow returned while the loads were held";
     EXPECT_TRUE(build.IsComplete());
     EXPECT_TRUE(MaterialRegistered(first) && MaterialRegistered(second) && MaterialRegistered(third))
         << "DrainNow returned with a material unregistered";
@@ -633,7 +660,7 @@ TEST_F(SceneResolveFrameTest, AResidentSpawnBindsInItsSpawnFrameUnderABurst)
     burst.reserve(kBurst);
     for (std::size_t i = 0; i < kBurst; ++i)
         burst.push_back(Spawn(*world, modelGuid));
-    const auto frame = StepFrame();
+    StepFrame();
 
     std::size_t bound = 0;
     for (ECS::EntityHandle entity : burst)
@@ -644,6 +671,4 @@ TEST_F(SceneResolveFrameTest, AResidentSpawnBindsInItsSpawnFrameUnderABurst)
     const GUID materialGuid = meshRenderer->materialAssetGuid.ToGuid();
     EXPECT_TRUE(materialGuid.IsNull() || MaterialRegistered(materialGuid))
         << "the spawn frame bound a mesh whose material is not registered";
-    Logger::Log::Info("[SceneResolveFrame] {} resident spawns bound in their spawn frame of {} ms", kBurst,
-                      std::chrono::duration<double, std::milli>(frame).count());
 }

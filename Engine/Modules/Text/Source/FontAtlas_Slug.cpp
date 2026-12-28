@@ -8,7 +8,9 @@
 #if defined(GE_HAVE_FREETYPE)
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include FT_ADVANCES_H
 #include FT_OUTLINE_H
+#include FT_TRUETYPE_TABLES_H
 #endif
 
 namespace GameEngine::Rendering::Text
@@ -162,13 +164,97 @@ static bool CurveIntersectsBandX(const SlugCurve& c, float bandMin, float bandMa
     return xMax >= (bandMin - kBandEpsilon) && xMin <= (bandMax + kBandEpsilon);
 }
 
-static bool BuildSlugGlyphData(FT_Face face, uint32_t glyphId, SlugGlyphBuildResult& out)
+// --- The missing-glyph box: the engine draws it for every face ---
+
+// The box stands on the baseline and is as tall as the face's cap height. It leaves this
+// space in em free on each side: two neighbor boxes are then 0.15 em apart, 1.65 px at 11 px,
+// wider than the 1.47 px edge ramp of the text filter, so a clear column stays between them.
+constexpr float kMissingGlyphBoxSideInsetEm = 0.075f;
+// The side space is at most this fraction of the advance, so the box keeps at least half of a narrow advance.
+constexpr float kMissingGlyphBoxMaxSideInsetFraction = 0.25f;
+// Stroke width in em: the regular stem of the Editor's face (Roboto 'l', 0.090 em). The limit
+// below makes it thinner in a narrow box (Roboto: 0.073 em), so in Roboto the hole stays about
+// as wide as the space between two boxes.
+constexpr float kMissingGlyphBoxStrokeEm = 0.09f;
+// Box height in em for a face with no cap height.
+constexpr float kMissingGlyphBoxHeightEm = 0.7f;
+// The stroke is at most this fraction of the box's smaller side, so a hole stays inside.
+constexpr float kMissingGlyphBoxMaxStrokeFraction = 0.25f;
+
+float Detail::FaceMissingGlyphAdvanceUnits(FT_Face face)
 {
-    if (FT_Load_Glyph(face, glyphId, FT_LOAD_NO_BITMAP | FT_LOAD_NO_HINTING | FT_LOAD_NO_SCALE) != 0)
+    if (!face)
+        return 0.0f;
+    FT_Fixed rawAdvance = 0;
+    if (FT_Get_Advance(face, 0, FT_LOAD_NO_SCALE, &rawAdvance) == 0 && rawAdvance > 0)
+        return static_cast<float>(rawAdvance);
+    return 0.0f;
+}
+
+float Detail::MissingGlyphAdvanceUnits(FT_Face face)
+{
+    if (!face || face->units_per_EM == 0)
+        return 0.0f;
+    const float advance = FaceMissingGlyphAdvanceUnits(face);
+    if (advance > 0.0f)
+        return advance;
+    return kMissingGlyphFallbackAdvanceEm * static_cast<float>(face->units_per_EM);
+}
+
+bool Detail::BuildMissingGlyphBoxOutline(FT_Face face, MissingGlyphBoxOutline& box)
+{
+    const float advance = MissingGlyphAdvanceUnits(face);
+    if (advance <= 0.0f)
         return false;
 
-    FT_GlyphSlot slot = face->glyph;
-    FT_Outline& outline = slot->outline;
+    const float unitsPerEm = static_cast<float>(face->units_per_EM);
+    float height = kMissingGlyphBoxHeightEm * unitsPerEm;
+    const auto* os2 = static_cast<const TT_OS2*>(FT_Get_Sfnt_Table(face, FT_SFNT_OS2));
+    if (os2 && os2->version != 0xFFFFu && os2->version >= 2 && os2->sCapHeight > 0)
+        height = static_cast<float>(os2->sCapHeight);
+
+    const float left = std::min(kMissingGlyphBoxSideInsetEm * unitsPerEm,
+                                advance * kMissingGlyphBoxMaxSideInsetFraction);
+    const float right = advance - left;
+    const float stroke = std::min(kMissingGlyphBoxStrokeEm * unitsPerEm,
+                                  std::min(right - left, height) * kMissingGlyphBoxMaxStrokeFraction);
+    const auto point = [](float x, float y) { return FT_Vector{std::lround(x), std::lround(y)}; };
+    box.Points = {point(left, 0.0f),
+                  point(left, height),
+                  point(right, height),
+                  point(right, 0.0f),
+                  point(left + stroke, stroke),
+                  point(right - stroke, stroke),
+                  point(right - stroke, height - stroke),
+                  point(left + stroke, height - stroke)};
+    box.Tags.fill(FT_CURVE_TAG_ON);
+    box.Contours = {3, 7};
+    box.Outline.n_contours = static_cast<decltype(box.Outline.n_contours)>(box.Contours.size());
+    box.Outline.n_points = static_cast<decltype(box.Outline.n_points)>(box.Points.size());
+    box.Outline.points = box.Points.data();
+    box.Outline.tags = box.Tags.data();
+    box.Outline.contours = box.Contours.data();
+    box.Outline.flags = FT_OUTLINE_NONE;
+    return true;
+}
+
+static bool BuildSlugGlyphData(FT_Face face, uint32_t glyphId, SlugGlyphBuildResult& out)
+{
+    // Glyph 0 is the missing-glyph box: the engine's box, never the face's own outline.
+    Detail::MissingGlyphBoxOutline missingGlyphBox;
+    FT_Outline* outlinePtr = &missingGlyphBox.Outline;
+    if (glyphId == 0)
+    {
+        if (!Detail::BuildMissingGlyphBoxOutline(face, missingGlyphBox))
+            return false;
+    }
+    else
+    {
+        if (FT_Load_Glyph(face, glyphId, FT_LOAD_NO_BITMAP | FT_LOAD_NO_HINTING | FT_LOAD_NO_SCALE) != 0)
+            return false;
+        outlinePtr = &face->glyph->outline;
+    }
+    FT_Outline& outline = *outlinePtr;
 
     if (outline.n_points == 0 || outline.n_contours == 0)
         return false;
@@ -501,7 +587,7 @@ bool FontAtlas::EnsureSlugGlyphData(const std::vector<uint32_t>& glyphIds)
 
     for (uint32_t gid : glyphIds)
     {
-        if (gid == 0)
+        if (gid == kHiddenGlyphId)
             continue;
 
         // try_emplace avoids the double lookup of count() + emplace().

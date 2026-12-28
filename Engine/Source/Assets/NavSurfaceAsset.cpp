@@ -3,6 +3,7 @@
 #include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
 #include "Pathfinding/NavSurfaceFile.h"
+#include "Types/PathUtils.h"
 
 namespace GameEngine
 {
@@ -24,7 +25,7 @@ bool NavSurfaceAsset::Load()
     ByteBuffer bytes;
     if (!Exists() || !ReadFileBytesShared(GetPath(), bytes))
     {
-        Logger::Log::Error("Navigation surface data '{}' could not be read", GetPath().string());
+        Logger::Log::Error("Navigation surface data '{}' could not be read", PathToNativeUtf8(GetPath()));
         SetState(AssetState::Failed);
         return false;
     }
@@ -40,7 +41,7 @@ bool NavSurfaceAsset::LoadFromData(std::span<const uint8> data)
     std::string error;
     if (!Pathfinding::ReadNavSurface(data, *parsed, error))
     {
-        Logger::Log::Error("Navigation surface data '{}' was not loaded: {}", GetPath().string(), error);
+        Logger::Log::Error("Navigation surface data '{}' was not loaded: {}", PathToNativeUtf8(GetPath()), error);
         SetState(AssetState::Failed);
         return false;
     }

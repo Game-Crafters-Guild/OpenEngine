@@ -2,9 +2,21 @@
 
 #include "Animation/AnimationTimeline.h"
 #include "Animation/TimelineSerializer.h"
+#include "AssetCore/GuidJson.h"
 #include "Panels/TimeComposite/TimeCompositeModel.h"
+#include "Serialization/JsonRead.h"
 
 #include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <format>
+#include <limits>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace GameEngine::Editor
 {
@@ -12,6 +24,9 @@ namespace
 {
 
 using namespace Animation;
+
+// The type of a video track in the file. The run time has no such type.
+constexpr const char* kVideoTrackType = "video";
 
 TimelineTrackType MapCompositeTrackType(CompositeTrackType type)
 {
@@ -128,7 +143,7 @@ CompositeTrackInterpolation MapInterpolation(TimelineTrackInterpolation interpol
 void CopyClipToRuntime(const CompositeClip& src, TimelineClip& dst)
 {
     dst.ClipGuid = src.clipGuid;
-    dst.ClipAssetType = AssetType::Animation;
+    dst.ClipAssetType = src.assetType;
     dst.Name = src.name;
     dst.SourcePath = src.sourcePath;
     dst.OffsetOnTimeline = src.offsetOnTimeline;
@@ -151,6 +166,7 @@ void CopyClipToRuntime(const CompositeClip& src, TimelineClip& dst)
 void CopyClipToComposite(const TimelineClip& src, CompositeClip& dst)
 {
     dst.clipGuid = src.ClipGuid;
+    dst.assetType = src.ClipAssetType;
     dst.name = src.Name;
     dst.sourcePath = src.SourcePath;
     dst.offsetOnTimeline = src.OffsetOnTimeline;
@@ -189,8 +205,6 @@ void CopyTrackToRuntime(const CompositeTrack& src, TimelineTrack& dst)
     {
         TimelineClip runtimeClip;
         CopyClipToRuntime(clip, runtimeClip);
-        if (src.type == CompositeTrackType::Audio)
-            runtimeClip.ClipAssetType = AssetType::Audio;
         dst.Clips.push_back(std::move(runtimeClip));
     }
 
@@ -353,104 +367,241 @@ void CopyTrackToComposite(const TimelineTrack& src, CompositeTrack& dst)
     }
 }
 
-nlohmann::json SerializeEditorOnlyTracks(const TimeCompositeModel& model)
+using Serialization::JsonFieldReader;
+
+// The fields that only the editor reads. The next save would drop another field, so the reader refuses the file.
+constexpr std::array<std::string_view, 1> kEditorOnlyFields = {"videoTracks"};
+constexpr std::array<std::string_view, 2> kEditorOnlyTrackFields = {"syncLinkedVideo", "syncMode"};
+constexpr std::array<std::string_view, 2> kEditorOnlyClipFields = {"linkedMediaGroupGuid", "linkedMediaOffsetSeconds"};
+constexpr std::array<std::string_view, 18> kVideoTrackFields = {
+    "type", "row", "name", "targetPath", "propertyPath", "color", "enabled", "imported", "updateMode", "interpolation",
+    "loopWrap", "useBlend", "markers", "clips", "valueKeys", "methodKeys", "audioKeys", "animationKeys"};
+constexpr std::array<std::string_view, 12> kVideoClipFields = {
+    "clipGuid", "name", "sourcePath", "linkedMediaGroupGuid", "linkedMediaOffsetSeconds", "offsetOnTimeline", "inTime",
+    "outTime", "muted", "fadeInDuration", "fadeOutDuration", "markers"};
+
+void WriteMediaLink(const CompositeClip& clip, nlohmann::json& object)
 {
-    nlohmann::json editorOnly = nlohmann::json::object();
-    nlohmann::json videoTracks = nlohmann::json::array();
-    for (const auto& track : model.tracks)
-    {
-        if (track.type != CompositeTrackType::Video)
-            continue;
-        TimeCompositeModel partial;
-        partial.tracks.push_back(track);
-        nlohmann::json t = SerializeTimeCompositeModel(partial);
-        if (t.contains("tracks") && t["tracks"].is_array() && !t["tracks"].empty())
-            videoTracks.push_back(t["tracks"][0]);
-    }
-    if (!videoTracks.empty())
-        editorOnly["videoTracks"] = std::move(videoTracks);
-    return editorOnly;
+    object["linkedMediaGroupGuid"] = clip.linkedMediaGroupGuid.ToString();
+    object["linkedMediaOffsetSeconds"] = clip.linkedMediaOffsetSeconds;
 }
 
-void MergeEditorOnlyTracks(const nlohmann::json& editorOnly, TimeCompositeModel& model)
+void ReadMediaLink(JsonFieldReader& reader, const nlohmann::json& object, CompositeClip& clip)
 {
-    auto videoIt = editorOnly.find("videoTracks");
-    if (videoIt == editorOnly.end() || !videoIt->is_array())
-        return;
+    clip.linkedMediaGroupGuid = ReadGuid(reader, object, "linkedMediaGroupGuid");
+    reader.Read(object, "linkedMediaOffsetSeconds", clip.linkedMediaOffsetSeconds);
+}
 
-    for (const auto& trackJson : *videoIt)
+// Adds to `out`, the object of `track` in the file, how its clips follow the video that they are linked to.
+void WriteEditorOnlyParts(const CompositeTrack& track, nlohmann::json& out)
+{
+    if (!track.syncLinkedVideo || track.mediaSyncMode != CompositeMediaSyncMode::Lock)
+        out["editorOnly"] = {{"syncLinkedVideo", track.syncLinkedVideo},
+                             {"syncMode", CompositeMediaSyncModeToString(track.mediaSyncMode)}};
+    for (std::size_t index = 0; index < track.clips.size(); ++index)
+        if (!track.clips[index].linkedMediaGroupGuid.IsNull() || track.clips[index].linkedMediaOffsetSeconds != 0.0f)
+            WriteMediaLink(track.clips[index], out["clips"][index]["editorOnly"]);
+}
+
+// Reads what WriteEditorOnlyParts wrote to `object`, the track with the name `context` in the file. `track` holds the
+// same clips already.
+void ReadEditorOnlyParts(JsonFieldReader& reader, const nlohmann::json& object, const std::string& context,
+                         CompositeTrack& track)
+{
+    if (const auto part = object.find("editorOnly"); part != object.end())
     {
-        TimeCompositeModel partial;
-        nlohmann::json wrapper;
-        wrapper["tracks"] = nlohmann::json::array({trackJson});
-        if (!DeserializeTimeCompositeModel(wrapper, partial) || partial.tracks.empty())
+        reader.SetContext(context + ".editorOnly.");
+        reader.RefuseUnknownFields(*part, kEditorOnlyTrackFields, "the editor's part of a track");
+        reader.Read(*part, "syncLinkedVideo", track.syncLinkedVideo);
+        std::string mode = CompositeMediaSyncModeToString(track.mediaSyncMode);
+        reader.Read(*part, "syncMode", mode);
+        track.mediaSyncMode = CompositeMediaSyncModeFromString(mode);
+        if (!reader.Refused() && mode != CompositeMediaSyncModeToString(track.mediaSyncMode))
+            reader.RefuseText(mode, "syncMode", "\"lock\" or \"keepOffset\"");
+    }
+    for (std::size_t index = 0; index < track.clips.size(); ++index)
+    {
+        const nlohmann::json& clip = object["clips"][index];
+        const auto part = clip.find("editorOnly");
+        if (part == clip.end())
             continue;
-        model.tracks.push_back(std::move(partial.tracks.front()));
+        reader.SetContext(std::format("{}.clips[{}].editorOnly.", context, index));
+        reader.RefuseUnknownFields(*part, kEditorOnlyClipFields, "the editor's part of a clip");
+        ReadMediaLink(reader, *part, track.clips[index]);
+    }
+}
+
+bool IsPlayed(const CompositeTrack& track)
+{
+    return track.type != CompositeTrackType::Video;
+}
+
+// A video track has the form of the other tracks but for its type, and its clips hold their link beside the other fields. It
+// has its row in the window when one of them does not stand behind all other tracks.
+nlohmann::json WriteVideoTracks(const TimeCompositeModel& model)
+{
+    Timeline videos;
+    std::vector<const CompositeTrack*> tracks;
+    const bool isBehind = std::ranges::is_partitioned(model.tracks, IsPlayed);
+    for (const CompositeTrack& track : model.tracks)
+    {
+        if (IsPlayed(track))
+            continue;
+        CopyTrackToRuntime(track, videos.Tracks.emplace_back());
+        tracks.push_back(&track);
+    }
+    nlohmann::json out = std::move(SaveTimelineToJson(videos)["tracks"]);
+    for (std::size_t index = 0; index < tracks.size(); ++index)
+    {
+        nlohmann::json& object = out[index];
+        object["type"] = kVideoTrackType;
+        if (!isBehind)
+            object["row"] = tracks[index] - model.tracks.data();
+        // A video track without this field has the default color. Each other track has 0 then, which is no tint.
+        if (tracks[index]->color == kDefaultSequencerRowColorArgb)
+            object.erase("color");
+        else
+            object["color"] = tracks[index]->color;
+        for (std::size_t clip = 0; clip < tracks[index]->clips.size(); ++clip)
+        {
+            object["clips"][clip].erase("assetType");
+            WriteMediaLink(tracks[index]->clips[clip], object["clips"][clip]);
+        }
+    }
+    return out;
+}
+
+// Adds the video tracks in `list` to `model`. This function checks the names of the fields and reads the links. The reader of
+// the other tracks checks the other values.
+void ReadVideoTracks(JsonFieldReader& reader, const nlohmann::json& list, TimeCompositeModel& model, std::string& outError)
+{
+    // A track without a row stands behind all others.
+    struct VideoRow
+    {
+        uint32 Row = std::numeric_limits<uint32>::max();
+        CompositeTrack Track;
+    };
+    nlohmann::json tracks = list;
+    std::vector<VideoRow> rows;
+    for (std::size_t index = 0; index < tracks.size() && !reader.Refused(); ++index)
+    {
+        nlohmann::json& object = tracks[index];
+        VideoRow& row = rows.emplace_back();
+        std::vector<CompositeClip>& links = row.Track.clips;
+        const std::string context = std::format("editorOnly.videoTracks[{}]", index);
+        reader.SetContext(context + ".");
+        reader.RefuseUnknownFields(object, kVideoTrackFields, "a video track");
+        std::string type = kVideoTrackType;
+        reader.Read(object, "type", type);
+        if (reader.Refused())
+            return;
+        if (type != kVideoTrackType)
+            reader.RefuseText(type, "type", "\"video\"");
+        reader.Read(object, "row", row.Row);
+        object.erase("type");
+        object.erase("row");
+        const auto clips = object.find("clips");
+        if (clips == object.end() || !clips->is_array())
+            continue;
+        for (nlohmann::json& clip : *clips)
+        {
+            reader.SetContext(std::format("{}.clips[{}].", context, links.size()));
+            reader.RefuseUnknownFields(clip, kVideoClipFields, "a clip of a video track");
+            ReadMediaLink(reader, clip, links.emplace_back());
+            if (reader.Refused())
+                return;
+            for (const std::string_view field : kEditorOnlyClipFields)
+                clip.erase(std::string(field));
+        }
+    }
+    Timeline videos;
+    if (reader.Refused())
+        return;
+    if (!LoadTimelineFromJson({{"tracks", tracks}}, videos, &outError))
+    {
+        outError = "editorOnly.videoTracks: " + outError;
+        return;
+    }
+    for (std::size_t index = 0; index < videos.Tracks.size(); ++index)
+    {
+        CompositeTrack track;
+        CopyTrackToComposite(videos.Tracks[index], track);
+        track.type = CompositeTrackType::Video;
+        if (!tracks[index].contains("color"))
+            track.color = kDefaultSequencerRowColorArgb;
+        for (std::size_t clip = 0; clip < track.clips.size(); ++clip)
+        {
+            const CompositeClip& link = rows[index].Track.clips[clip];
+            track.clips[clip].linkedMediaGroupGuid = link.linkedMediaGroupGuid;
+            track.clips[clip].linkedMediaOffsetSeconds = link.linkedMediaOffsetSeconds;
+        }
+        rows[index].Track = std::move(track);
+    }
+    // From the first row down: the tracks above a row are there when it gets its place.
+    std::ranges::stable_sort(rows, {}, &VideoRow::Row);
+    for (VideoRow& row : rows)
+    {
+        const std::size_t place = std::min<std::size_t>(row.Row, model.tracks.size());
+        model.tracks.insert(model.tracks.begin() + static_cast<std::ptrdiff_t>(place), std::move(row.Track));
     }
 }
 
 } // namespace
 
-void BuildRuntimeTimelineFromCompositeModel(const TimeCompositeModel& model, Timeline& outTimeline)
-{
-    outTimeline.Tracks.clear();
-    outTimeline.SchemaVersion = 1;
-    for (const auto& track : model.tracks)
-    {
-        if (track.type == CompositeTrackType::Video)
-            continue;
-        TimelineTrack runtimeTrack;
-        CopyTrackToRuntime(track, runtimeTrack);
-        outTimeline.Tracks.push_back(std::move(runtimeTrack));
-    }
-}
-
-void ApplyCompositeModelFromRuntimeTimeline(const Timeline& timeline, TimeCompositeModel& outModel)
-{
-    outModel.tracks.clear();
-    for (const auto& track : timeline.Tracks)
-    {
-        CompositeTrack compositeTrack;
-        CopyTrackToComposite(track, compositeTrack);
-        outModel.tracks.push_back(std::move(compositeTrack));
-    }
-}
-
 nlohmann::json SaveTimelineDocumentFromCompositeModel(const TimeCompositeModel& model)
 {
-    Timeline runtime;
-    BuildRuntimeTimelineFromCompositeModel(model, runtime);
-    nlohmann::json doc = SaveTimelineToJson(runtime);
-    nlohmann::json editorOnly = SerializeEditorOnlyTracks(model);
-    if (!editorOnly.empty())
-        doc["editorOnly"] = std::move(editorOnly);
+    Timeline played;
+    std::vector<const CompositeTrack*> tracks;
+    for (const CompositeTrack& track : model.tracks)
+    {
+        if (!IsPlayed(track))
+            continue;
+        CopyTrackToRuntime(track, played.Tracks.emplace_back());
+        tracks.push_back(&track);
+    }
+    nlohmann::json doc = SaveTimelineToJson(played);
+    for (std::size_t index = 0; index < tracks.size(); ++index)
+        WriteEditorOnlyParts(*tracks[index], doc["tracks"][index]);
+    if (nlohmann::json videoTracks = WriteVideoTracks(model); !videoTracks.empty())
+        doc["editorOnly"]["videoTracks"] = std::move(videoTracks);
     return doc;
 }
 
-bool LoadCompositeModelFromTimelineDocument(const nlohmann::json& doc,
-                                            TimeCompositeModel& outModel,
-                                            std::string* outError)
+bool LoadCompositeModelFromTimelineDocument(const nlohmann::json& doc, TimeCompositeModel& outModel, std::string* outError)
 {
-    if (!doc.is_object())
+    std::string error;
+    Timeline played;
+    TimeCompositeModel model;
+    JsonFieldReader reader;
+    if (LoadTimelineFromJson(doc, played, &error))
+    {
+        for (std::size_t index = 0; index < played.Tracks.size(); ++index)
+        {
+            CopyTrackToComposite(played.Tracks[index], model.tracks.emplace_back());
+            ReadEditorOnlyParts(reader, doc["tracks"][index], std::format("tracks[{}]", index), model.tracks.back());
+        }
+        if (const auto editorOnly = doc.find("editorOnly"); editorOnly != doc.end())
+        {
+            reader.SetContext("editorOnly.");
+            reader.RefuseUnknownFields(*editorOnly, kEditorOnlyFields, "the editor's part of a timeline");
+            const auto videoTracks = editorOnly->find("videoTracks");
+            if (!reader.Refused() && videoTracks != editorOnly->end())
+            {
+                if (videoTracks->is_array())
+                    ReadVideoTracks(reader, *videoTracks, model, error);
+                else
+                    reader.RefuseValue(*videoTracks, "videoTracks", "[...]");
+            }
+        }
+    }
+    if (reader.Refused())
+        error = reader.Refusal();
+    if (!error.empty())
     {
         if (outError)
-            *outError = "Timeline document must be a JSON object";
+            *outError = std::move(error);
         return false;
     }
-
-    Timeline runtime;
-    if (!LoadTimelineFromJson(doc, runtime, outError))
-        return false;
-
-    TimeCompositeModel model;
-    ApplyCompositeModelFromRuntimeTimeline(runtime, model);
-
-    if (auto editorOnly = doc.find("editorOnly"); editorOnly != doc.end())
-        MergeEditorOnlyTracks(*editorOnly, model);
-
-    if (model.tracks.empty() && doc.contains("tracks") && !DeserializeTimeCompositeModel(doc, model))
-        return false;
-
     outModel = std::move(model);
     return true;
 }

@@ -1,8 +1,12 @@
 #include <gtest/gtest.h>
 
+#include "Assets/AssetManager.h"
+#include "Assets/AssetRegistry.h"
+#include "Core/Engine.h"
 #include "Editor/DragDropPayloads.h"
 #include "Graph/GraphModel.h"
 #include "Graph/GraphPort/GraphPortDropSlot.h"
+#include "Types/PathUtils.h"
 #include "UI/Interaction/DropTarget.h"
 #include "UI/Interaction/Payload.h"
 
@@ -109,4 +113,32 @@ TEST_F(GraphPortDropSlotSamplerNameTests, ADroppedTextureNamesTheSamplerFromTheF
 
         EXPECT_EQ(model.Nodes.front().Parameters.GetString("texture", ""), samplerName) << fileName;
     }
+}
+
+// A dropped texture's path is stored as UTF-8 text: a file in a folder whose name holds a Greek and a Hebrew letter,
+// which no single-byte code page holds together, is stored by that text, and the drop does not throw.
+TEST_F(GraphPortDropSlotSamplerNameTests, ADroppedTextureInAFolderWithLettersOfTwoScriptsStoresItsPathAsUtf8)
+{
+    const TestUtils::ScopedTempDir folder(TestUtils::MakeUniqueTempDirectory("drop_slot_utf8_path"));
+    const std::filesystem::path file = folder.Path() / PathFromUtf8("\xCE\xA9\xD7\x90") / "Brick01.png";
+    std::filesystem::create_directories(file.parent_path());
+    ASSERT_TRUE(std::ofstream(file).good());
+
+    Graph::Model model;
+    Graph::Node node;
+    node.Id = "sample";
+    node.TypeId = "SampleTexture2D";
+    model.Nodes.push_back(node);
+    GraphPortDropSlot slot;
+    slot.Bind(node.Id, &model, {}, {});
+    UI::Interaction::DropRequest request{};
+    request.payload = UI::Interaction::DragPayload::Create(Editor::AssetPathsDragPayload{{file}, {}, false});
+
+    EXPECT_NO_THROW(slot.PerformDrop(request));
+    std::string expected;
+    if (!AssetRegistry::TryComputeCanonicalRelativePath(EngineCore::GetInstance().GetAssetManager().GetAssetRoot(), file,
+                                                        expected))
+        expected = PathToUtf8(file);
+    EXPECT_EQ(model.Nodes.front().Parameters.GetString("texturePath", ""), expected);
+    EXPECT_EQ(model.Nodes.front().Parameters.GetString("texture", ""), "Brick01");
 }

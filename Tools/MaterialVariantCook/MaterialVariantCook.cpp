@@ -13,7 +13,8 @@
 //                         [--web --shadercook <shadercook.py>]
 //                         [--particle-row <variant>] [--jobs <count>]
 //                         [--reuse-cache <dir>] [--world-pass-reach <file>]
-//                         [--mesh-layouts <file>]
+//                         [--mesh-layouts <file>] [--imported-materials <folder>]
+//                         [--textures <file>]
 //
 // The cache root defaults to <project>/.Cache/Shaders — the location the
 // runtime probes — so the cooked tree ships by copying the project.
@@ -68,13 +69,16 @@
 
 #include "AssetCore/PathNormalization.h"
 #include "Assets/AssetRegistry.h"
+#include "Assets/TextureAlphaFacts.h"
 #include "Assets/AssetSourceAlias.h"
 #include "Assets/MaterialAsset.h"
+#include "Assets/MaskDemotion.h"
 #include "Assets/Packages/PackageManifest.h"
 #include "Assets/Packages/PackageResolver.h"
 #include "Engine/Build/MaterialVariantCookTool.h"
 #include "Engine/Rendering/MaterialPrewarmVariants.h"
 #include "Engine/Rendering/MaterialRegistry.h"
+#include "Engine/Rendering/TextureService.h"
 #include "Engine/Rendering/MaterialShaderPackageBuilder.h"
 #include "Particles/Rendering/ParticleMaterials.h"
 #include "Logger/Logger.h"
@@ -90,6 +94,7 @@
 #include "Rendering/Materials/Shader/ShaderVariantKey.h"
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
 #include "Rendering/ShaderCache/ShaderProgramIndex.h"
+#include "CBTTerrainECS/CBTRenderFeature.h"
 #include "CBTTerrainECS/CBTTerrainMaterial.h"
 #include "EZTreeECS/EZTreeRuntimeMaterials.h"
 #include "TerrainGrass/GrassComputePrograms.h"
@@ -108,12 +113,15 @@
 #include "VariantRequests.h"
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <cstdio>
 #include <filesystem>
 #include <iostream>
 #include <iterator>
+#include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -175,6 +183,11 @@ struct Options
     std::vector<MeshLayoutPair> MeshLayoutPairs;
     // The file MeshLayoutPairs was read from; the cook record names it.
     fs::path MeshLayoutsFile;
+    // The folder of the shipped imported materials' sets (--imported-materials); the cook record names it.
+    fs::path ImportedMaterials;
+    // The staged textures with their GUIDs (--textures): a Mask material's albedo resolves in them.
+    std::vector<MaterialCookTexture> Textures;
+    bool HasTextures = false;
     // A shader cache whose programs the cook takes instead of compiling them again.
     std::optional<fs::path> ReuseCache;
 };
@@ -328,11 +341,11 @@ void AddPrewarmVariants(std::vector<VariantRequest>& rows, const CookTarget& tar
 }
 
 // The material name the export's mesh layout pairs give `target` (MeshLayoutPair::Material): a project material's
-// identity key, or ImportedMeshMaterialName for the stand-in of an alpha mode. Empty for any other target.
+// identity key, or ImportedMeshMaterialName for an imported material's target. Empty for any other target.
 std::string MeshLayoutMaterialName(const CookTarget& target, const MaterialBuildContext& context)
 {
     if (target.ImportedMeshMaterial)
-        return ImportedMeshMaterialName(target.Builder.GetDocument().alphaMode);
+        return target.Name;
     if (target.Prewarmed)
         return MaterialSourceIdentityKey(target.MaterialPath, context);
     return {};
@@ -364,9 +377,17 @@ std::vector<VariantRequest> VariantsFor(const CookTarget& target, const Material
     const MaterialDocument& document = target.Builder.GetDocument();
     auto rows = GameEngine::Tools::MaterialCook::SelectVariantRequests(
         kMeshVariants, target.Variants, kDepthMaskRows, document.alphaMode);
-    // A target with its own rows draws only those; a mesh material draws in every world pass the project reaches.
-    if (target.Variants.empty())
+    // A target with its own rows draws only those. With a reach, a mesh material keeps of the table its rows outside the
+    // colour pass and the two world passes the Player's prewarm asks for before a graph is applied
+    // (PrewarmedWorldPasses), and draws in every world pass state the project reaches. Without a reach the table stays.
+    if (target.Variants.empty() && !worldPassReach.empty())
+    {
+        std::erase_if(rows, [](const VariantRequest& row) {
+            return HasKeyword(row.PassKeywords, MaterialKeyword::ForwardPlus) && row.PassKeywords != kForwardColor &&
+                   row.PassKeywords != kForwardColorIbl;
+        });
         GameEngine::Tools::MaterialCook::AddReachedWorldPassVariants(rows, worldPassReach);
+    }
     if (target.ExpandsOptionalPasses)
         GameEngine::Tools::MaterialCook::ExpandOptionalPassVariants(rows);
     GameEngine::Tools::MaterialCook::ExpandSkyLightVariants(rows);
@@ -430,49 +451,6 @@ bool ResolveScanAlias(ScanRoot& scan, std::string& error)
         error = "--scan " + PathToUtf8(scan.Path) + ": the alias '" + alias +
                 "' is not a valid source alias; an alias is lower-cased and must be non-empty "
                 "and use only letters, digits, '-' and '_'";
-        return false;
-    }
-    return true;
-}
-
-// True when the material build can take `path`. The build hands source and package paths on as path::string()
-// text, which on Windows is in the system code page and throws for a name that the code page cannot spell.
-bool MaterialBuildCanCarry(const fs::path& path)
-{
-    try
-    {
-        static_cast<void>(path.string());
-        return true;
-    }
-    catch (const std::system_error&)
-    {
-        return false;
-    }
-}
-
-// False, with `error` set, for the first option whose path the material build cannot take. The reach file and
-// the mesh layouts file are not among them: the tool reads them itself.
-bool CheckMaterialBuildCanCarry(const Options& options, std::string& error)
-{
-    std::vector<std::pair<std::string_view, const fs::path*>> paths{
-        {"--project", &options.Project}, {"--engine-shaders", &options.EngineShaders}, {"--cache", &options.Cache}};
-    for (const fs::path& directory : options.PackageShaders)
-        paths.emplace_back("--package-shaders", &directory);
-    for (const ScanRoot& scan : options.ScanRoots)
-        paths.emplace_back("--scan", &scan.Path);
-    if (options.ReuseCache)
-        paths.emplace_back("--reuse-cache", &*options.ReuseCache);
-    for (const auto& [option, path] : paths)
-    {
-        // A relative path is checked, and named, as the absolute path that the material build is given.
-        std::error_code ec;
-        const fs::path absolute = fs::absolute(*path, ec);
-        const fs::path& checked = ec ? *path : absolute;
-        if (MaterialBuildCanCarry(checked))
-            continue;
-        error = std::string(option) + " " + PathToUtf8(checked) +
-                ": the material build cannot read a path with a name that the system code page cannot spell; "
-                "move it to a folder whose names use only characters of the code page";
         return false;
     }
     return true;
@@ -603,6 +581,28 @@ bool ParseOptions(const std::vector<std::string>& args, Options& out, std::strin
             if (!error.empty())
             {
                 error = "--mesh-layouts: " + error;
+                return false;
+            }
+        }
+        else if (arg == "--textures")
+        {
+            fs::path file;
+            if (!value(file)) return false;
+            out.Textures = ReadMaterialCookTexturesFile(file, error);
+            out.HasTextures = true;
+            if (!error.empty())
+            {
+                error = "--textures: " + error;
+                return false;
+            }
+        }
+        else if (arg == "--imported-materials")
+        {
+            if (!value(out.ImportedMaterials)) return false;
+            std::error_code ec;
+            if (!fs::is_directory(out.ImportedMaterials, ec))
+            {
+                error = "--imported-materials " + PathToUtf8(out.ImportedMaterials) + ": not a folder";
                 return false;
             }
         }
@@ -741,6 +741,67 @@ std::string OceanForwardVariantLabel(MaterialKeyword passKeywords)
     return label;
 }
 
+// The registry of the staged textures by GUID, as the Player's registry holds them.
+std::unique_ptr<AssetRegistry> StagedTextureRegistry(const std::vector<MaterialCookTexture>& textures)
+{
+    auto registry = std::make_unique<AssetRegistry>();
+    if (!registry->Initialize())
+        return nullptr;
+    for (const MaterialCookTexture& texture : textures)
+    {
+        AssetMetadata metadata;
+        metadata.Guid = GUID(texture.Guid);
+        metadata.Type = AssetType::Texture;
+        metadata.Path = texture.Path;
+        metadata.Name = PathToUtf8(texture.Path.stem());
+        registry->RegisterAssetMetadata(metadata);
+    }
+    return registry;
+}
+
+// The alpha facts a Player of the export reads for the albedo of `document`: the slot resolved as the binder resolves
+// it (MaterialSystem::ResolvedAlbedoAlpha), then the facts of the staged file (ExportedTextureAlphaFacts).
+std::optional<TextureAlphaFacts> StagedAlbedoAlpha(AssetRegistry& textures, const MaterialDocument& document)
+{
+    const auto texIt = document.textures.find("albedoMap");
+    const auto pathIt = document.texturePaths.find("albedoMap");
+    if (texIt == document.textures.end())
+        return std::nullopt;
+    const GUID guid = Engine::Renderer::TextureService::ResolveTextureRefGuid(
+        textures, texIt->second, pathIt != document.texturePaths.end() ? pathIt->second : std::string());
+    AssetMetadata metadata;
+    if (guid.IsNull() || !textures.TryGetAssetMetadata(guid, metadata) || metadata.Path.empty())
+        return std::nullopt;
+    return ExportedTextureAlphaFacts(metadata.Path);
+}
+
+// The sources of the project material `document`, in the alpha modes the Player can ask for (MaskDemotionOf). A Mask
+// that the record or the header proves opaque cooks as Opaque only: the Player decides without a decode. A demotion
+// that rests on a decode cooks both sets, as a full decode cap keeps Mask (ProbedTextureAlpha). Without `textures`
+// a Mask that may demote cooks both sets too, and so does one whose albedo the staged textures do not resolve: the
+// Player's registry may still resolve it by its authored path and read a record that demotes it.
+void AddProjectMaterialSources(std::vector<CookSource>& targets, const fs::path& materialPath,
+                               MaterialDocument document, AssetRegistry* textures)
+{
+    bool albedoHasFacts = false;
+    const MaskDemotion demotion = MaskDemotionOf(document, [&]() -> std::optional<TextureAlphaFacts> {
+        std::optional<TextureAlphaFacts> facts = textures ? StagedAlbedoAlpha(*textures, document) : std::nullopt;
+        albedoHasFacts = facts.has_value();
+        return facts;
+    });
+    const bool cookBoth = demotion == MaskDemotion::LowestAlpha ||
+                          (demotion == MaskDemotion::Kept && !albedoHasFacts && MaskDocumentMayDemote(document));
+    if (demotion != MaskDemotion::Kept && !cookBoth)
+        document.alphaMode = MaterialAlphaMode::Opaque;
+    if (cookBoth)
+    {
+        MaterialDocument opaque = document;
+        opaque.alphaMode = MaterialAlphaMode::Opaque;
+        targets.push_back({PathToUtf8(materialPath.stem()), materialPath, std::move(opaque), {}, false, true, true});
+    }
+    targets.push_back({PathToUtf8(materialPath.stem()), materialPath, std::move(document), {}, false, true, true});
+}
+
 // Every material the project can draw with: `materialPaths`, plus the engine's
 // built-in default PBR document, whose stand-in path is anchored under the
 // cache root exactly as the runtime anchors it — a directory holding no
@@ -748,7 +809,9 @@ std::string OceanForwardVariantLabel(MaterialKeyword passKeywords)
 // Preparation materializes graph surfaces and extends the shared include roots.
 // A material that does not load or prepare is one failure in `outFailures` and is not compiled.
 std::vector<CookTarget> CollectTargets(const std::vector<fs::path>& materialPaths,
-                                       MaterialBuildContext& context, bool web,
+                                       const std::vector<fs::path>& importedMaterials,
+                                       AssetRegistry* textures, MaterialBuildContext& context, bool web,
+                                       std::span<const WorldPassViewReach> worldPassReach,
                                        const std::optional<VariantRequest>& particleRow,
                                        std::vector<MaterialCookFailure>& outFailures)
 {
@@ -764,7 +827,7 @@ std::vector<CookTarget> CollectTargets(const std::vector<fs::path>& materialPath
                                    errors.empty() ? std::string("the file could not be read") : Join(errors, "; ")});
             continue;
         }
-        targets.push_back({PathToUtf8(materialPath.stem()), materialPath, asset.GetDocument(), {}, false, true, true});
+        AddProjectMaterialSources(targets, materialPath, asset.GetDocument(), textures);
     }
     // The standard-PBR stand-ins for imported mesh materials, one per alpha mode
     // (kImportedMeshMaterialTargets); VariantsFor appends the depth-mask rows to
@@ -777,6 +840,25 @@ std::vector<CookTarget> CollectTargets(const std::vector<fs::path>& materialPath
                            std::move(document),
                            std::vector<VariantRequest>(imported.Rows.begin(), imported.Rows.end()), true, true,
                            true});
+    }
+    // The sets of the shipped imported materials that compose other programs than the stand-ins (a lobe turns on a
+    // material keyword): the export writes one document for each. Each cooks the rows of the stand-in of the alpha
+    // mode it draws in (DeriveRenderedAlphaMode): blended glass draws opaque.
+    for (const fs::path& materialPath : importedMaterials)
+    {
+        MaterialAsset asset(GUID::Generate(), materialPath);
+        if (!asset.Load())
+        {
+            outFailures.push_back({PathToUtf8(materialPath), {}, Join(asset.GetErrors(), "; ")});
+            continue;
+        }
+        MaterialDocument document = asset.GetDocument();
+        const ImportedMeshMaterialTarget& standIn = *std::ranges::find(
+            kImportedMeshMaterialTargets, Engine::Renderer::DeriveRenderedAlphaMode(document),
+            &ImportedMeshMaterialTarget::AlphaMode);
+        targets.push_back({ImportedMeshMaterialName(document), cacheRoot / "Synthetic" / materialPath.filename(),
+                           std::move(document), std::vector<VariantRequest>(standIn.Rows.begin(), standIn.Rows.end()),
+                           true, true, true});
     }
 
     // Unlit textured placeholder (Polyhaven thumbnail billboards and any other
@@ -808,17 +890,20 @@ std::vector<CookTarget> CollectTargets(const std::vector<fs::path>& materialPath
         }
     }
 
-    // The ocean surface registers at runtime from a synthetic document (no
-    // .material asset), once per subset of the pass keywords it compiles in
-    // (Ocean::kOceanSurfacePassKeywords, the runtime counterpart being
-    // Ocean::OceanSurfaceMaterialGuid), so it cooks one row per subset: the
-    // registration pipelines are the only variants the renderer requests.
-    // The document, the keywords and the subsets come from the Ocean module so
-    // the cook and the runtime cannot drift. The compatibility profile draws the
-    // surface without any of them.
+    // The ocean surface registers at runtime from two synthetic documents (no
+    // .material asset), the open program and the clipped one, each once per subset
+    // of the pass keywords it compiles in (Ocean::kOceanSurfacePassKeywords, the
+    // runtime counterpart being Ocean::OceanSurfaceMaterialGuid), so each cooks one
+    // row per subset: the registration pipelines are the only variants the renderer
+    // requests. The documents, the keywords and the subsets come from the Ocean
+    // module so the cook and the runtime cannot drift. The compatibility profile
+    // draws the surface without any of them.
+    for (const Ocean::OceanSurfaceProgram program : {Ocean::OceanSurfaceProgram::Open, Ocean::OceanSurfaceProgram::Clipped})
     {
-        CookSource ocean{"ocean-surface", cacheRoot / "Synthetic" / "ocean_surface.material",
-                         Ocean::BuildOceanSurfaceMaterialDocument(), {}};
+        const bool clipped = program == Ocean::OceanSurfaceProgram::Clipped;
+        CookSource ocean{clipped ? "ocean-surface-clipped" : "ocean-surface",
+                         cacheRoot / "Synthetic" / (clipped ? "ocean_surface_clipped.material" : "ocean_surface.material"),
+                         Ocean::BuildOceanSurfaceMaterialDocument(program), {}};
         const MaterialKeyword base = Ocean::OceanSurfaceMaterialKeywords(web);
         const std::size_t setCount = web ? 1u : Ocean::kOceanSurfacePassKeywordSetCount;
         for (std::size_t index = 0u; index < setCount; ++index)
@@ -837,7 +922,8 @@ std::vector<CookTarget> CollectTargets(const std::vector<fs::path>& materialPath
     // CBT terrain, same shape as the ocean: a synthetic document registered at runtime,
     // taken from the module so the cook and the feature cannot drift. It cannot use the
     // default variant table — customVertexShader forces vertexFlags = None, so every row
-    // is one variant rather than four vertex buckets, and the material is not Instanced.
+    // is one variant rather than four vertex buckets. The colour rows are not Instanced;
+    // the camera prepass head is when the world pass is.
     // The pass re-keys apply here exactly as they do to world geometry: an AO or SSR
     // volume flips the whole colour pass to a keyword set, and a terrain with no cooked
     // row for it disappears rather than degrades.
@@ -866,12 +952,20 @@ std::vector<CookTarget> CollectTargets(const std::vector<fs::path>& materialPath
         // table had not been extended to yet.
         terrain.Variants.push_back({"cbt-forward-ddgi", base | MaterialKeyword::DDGI,
                                     VertexAttributeFlags::None});
+        terrain.Variants.push_back({"cbt-forward-ddgi-normal",
+                                    base | MaterialKeyword::DDGI |
+                                        MaterialKeyword::NormalRoughness,
+                                    VertexAttributeFlags::None});
         terrain.Variants.push_back({"cbt-forward-ddgi-sssr",
                                     base | MaterialKeyword::DDGI |
                                         MaterialKeyword::SSSRNormalRoughness,
                                     VertexAttributeFlags::None});
         terrain.Variants.push_back({"cbt-forward-ddgi-gtao",
                                     base | MaterialKeyword::DDGI | MaterialKeyword::GTAO,
+                                    VertexAttributeFlags::None});
+        terrain.Variants.push_back({"cbt-forward-ddgi-gtao-normal",
+                                    base | MaterialKeyword::DDGI | MaterialKeyword::GTAO |
+                                        MaterialKeyword::NormalRoughness,
                                     VertexAttributeFlags::None});
         terrain.Variants.push_back({"cbt-forward-ddgi-gtao-sssr",
                                     base | MaterialKeyword::DDGI | MaterialKeyword::GTAO |
@@ -885,6 +979,37 @@ std::vector<CookTarget> CollectTargets(const std::vector<fs::path>& materialPath
             {"cbt-forward-gtao-fog",
              Rendering::ComposeWorldPassViewKeywords(base, GameEngine::Tools::MaterialCook::kAmbientOcclusionAndHeightFogView),
              VertexAttributeFlags::None});
+        // Each view state the export reaches adds the colour key that the feature asks for in it, when a row above
+        // does not hold it: the height fog with reflections or with DDGI, for example.
+        for (const WorldPassViewReach& reach : worldPassReach)
+            for (const WorldPassViewState& state : ReachedWorldPassViewStates(reach))
+            {
+                const MaterialKeyword color =
+                    base | NarrowColorPassKeywords(base, CBTTerrainECS::CBTRenderFeature::ComposeColorKeywords(
+                                                             ComposeWorldPassViewKeywords(reach.PassKeywords, state),
+                                                             MaterialKeyword::None, std::nullopt));
+                const bool held = std::any_of(terrain.Variants.begin(), terrain.Variants.end(),
+                                              [color](const VariantRequest& row) { return row.PassKeywords == color; });
+                if (!held)
+                    terrain.Variants.push_back({"cbt-forward-" + std::to_string(static_cast<uint64_t>(color)), color,
+                                                VertexAttributeFlags::None});
+            }
+        // A reflection probe face draws with the probe face material: the same document, and its own keywords
+        // alone, because the face's world pass adds none that reach a contributor.
+        terrain.Variants.push_back({"cbt-probe-face", CBTTerrainECS::CBTTerrainProbeFaceMaterialKeywords(),
+                                    VertexAttributeFlags::None});
+        // The camera prepass draws the terrain's head with the keywords the feature chooses, in a view with an
+        // instanced world pass or with none recorded. A head that a row above holds already gets no row. A head row
+        // takes no contact shadow or sky light twin: the depth pass adds neither.
+        for (const std::optional<MaterialKeyword> worldPass :
+             {std::optional<MaterialKeyword>{kForwardColorIbl}, std::optional<MaterialKeyword>{}})
+        {
+            const MaterialKeyword head = base | CBTTerrainECS::CBTTerrainPrepassHeadKeywords(worldPass);
+            const bool held = std::any_of(terrain.Variants.begin(), terrain.Variants.end(),
+                                          [head](const VariantRequest& row) { return row.PassKeywords == head; });
+            if (!held)
+                terrain.Variants.push_back({"cbt-prepass-head", head, VertexAttributeFlags::None, /*ColorPass=*/false});
+        }
         targets.push_back(std::move(terrain));
     }
 
@@ -976,12 +1101,20 @@ std::vector<CookTarget> CollectTargets(const std::vector<fs::path>& materialPath
             // and reflections so a compiler-less runtime can resolve them.
             grass.Variants.push_back(
                 {"grass-forward-ddgi", base | MaterialKeyword::DDGI, bladeFlags});
+            grass.Variants.push_back({"grass-forward-ddgi-normal",
+                                      base | MaterialKeyword::DDGI |
+                                          MaterialKeyword::NormalRoughness,
+                                      bladeFlags});
             grass.Variants.push_back({"grass-forward-ddgi-sssr",
                                       base | MaterialKeyword::DDGI |
                                           MaterialKeyword::SSSRNormalRoughness,
                                       bladeFlags});
             grass.Variants.push_back({"grass-forward-ddgi-gtao",
                                       base | MaterialKeyword::DDGI | MaterialKeyword::GTAO,
+                                      bladeFlags});
+            grass.Variants.push_back({"grass-forward-ddgi-gtao-normal",
+                                      base | MaterialKeyword::DDGI | MaterialKeyword::GTAO |
+                                          MaterialKeyword::NormalRoughness,
                                       bladeFlags});
             grass.Variants.push_back({"grass-forward-ddgi-gtao-sssr",
                                       base | MaterialKeyword::DDGI | MaterialKeyword::GTAO |
@@ -1058,8 +1191,7 @@ std::vector<ComputeProgramRow> ComputeProgramRows(const fs::path& engineShaders,
 
 // Resolves `row` into the cache roots `context` names: compiled into its cache root, or served from a
 // read-only root. Returns the package path, or empty with `error` set.
-std::string BuildComputeProgram(const ComputeProgramRow& row, const MaterialBuildContext& context,
-                                std::string& error)
+fs::path BuildComputeProgram(const ComputeProgramRow& row, const MaterialBuildContext& context, std::string& error)
 {
     ShaderProgramCompileRequest request = row.Request;
     request.readOnlyCacheRoots = context.ReadOnlyCacheRoots;
@@ -1067,16 +1199,23 @@ std::string BuildComputeProgram(const ComputeProgramRow& row, const MaterialBuil
     ShaderProgramCompileResult result{};
     if (!ShaderCompileService::CompileProgramToCache(request, ShaderSourceKind::SpirV, result, &error))
         return {};
-    return result.shaderPkgPath.string();
+    return std::move(result.shaderPkgPath);
 }
 
 constexpr size_t kNoWgslRequest = static_cast<size_t>(-1);
+
+// The material of a failed variant in the record: the path of a project material, so the export's warning
+// names the file to fix. A material the cook makes itself lies under `cacheRoot` and keeps its name.
+std::string FailedMaterialName(const CookTarget& target, const fs::path& cacheRoot)
+{
+    return IsUnderRoot(target.MaterialPath, cacheRoot) ? target.Name : PathToUtf8(target.MaterialPath);
+}
 
 // One variant's result, reported after every WGSL translation has run.
 struct VariantOutcome
 {
     std::string Label;
-    std::string PackagePath;
+    fs::path PackagePath;
     std::vector<std::string> BuildErrors;
     bool Built = false;
     // The translation this variant's package needs, or kNoWgslRequest.
@@ -1110,13 +1249,13 @@ struct RowBuild
 {
     bool Success = false;
     std::vector<std::string> Errors;
-    std::string PackagePath;
+    fs::path PackagePath;
     // The key the program index addresses this row's program by (MaterialBuildResult::programIndexKey).
     uint64_t ProgramIndexKey = 0;
     // The device shader inputs this row's program reads (MaterialBuildResult::programIndexDeviceInputs).
     DeviceShaderInputMask ProgramIndexDeviceInputs = 0;
     // The files the build read (MaterialBuildResult::includeClosurePaths): the index records them.
-    std::vector<std::string> SourcePaths;
+    std::vector<fs::path> SourcePaths;
     std::string VertexSource;
     std::string FragmentSource;
     std::vector<std::string> Defines;
@@ -1204,8 +1343,15 @@ RowBuild BuildRow(const CookRow& row, bool web)
 std::vector<RowBuild> BuildRows(const std::vector<CookRow>& rows, size_t jobs, bool web)
 {
     std::vector<RowBuild> builds(rows.size());
-    Tools::RunOnCookWorkers(rows.size(), jobs,
-                            [&](size_t index) { builds[index] = BuildRow(rows[index], web); });
+    const auto build = [&] {
+        Tools::RunOnCookWorkers(rows.size(), jobs,
+                                [&](size_t index) { builds[index] = BuildRow(rows[index], web); });
+    };
+    // A serial cook has no overlapping compiles to keep the tables alive.
+    if (jobs == 1 && rows.size() > 1)
+        ShaderCompileService::RunCompileBatch(build);
+    else
+        build();
     return builds;
 }
 
@@ -1220,8 +1366,7 @@ std::string SystemMessageToUtf8(const std::error_code& ec)
 // Copies the program at `packagePath`, which lies under `fromCache`, to the same key directory
 // under `toCache`, and names the copy in `packagePath`. Returns false with `error` naming the
 // program when it cannot be copied.
-bool CopyIntoCache(std::string& packagePath, const fs::path& fromCache, const fs::path& toCache,
-                   std::string& error)
+bool CopyIntoCache(fs::path& packagePath, const fs::path& fromCache, const fs::path& toCache, std::string& error)
 {
     const fs::path relative = AssetPaths::NormalizeMountRoot(packagePath)
                                   .lexically_relative(AssetPaths::NormalizeMountRoot(fromCache));
@@ -1232,24 +1377,77 @@ bool CopyIntoCache(std::string& packagePath, const fs::path& fromCache, const fs
         fs::copy_file(packagePath, destination, fs::copy_options::overwrite_existing, ec);
     if (ec)
     {
-        error = "could not copy the reused program " + PathToUtf8(fs::path(packagePath)) + " to " +
-                PathToUtf8(destination) + ": " + SystemMessageToUtf8(ec);
+        error = "could not copy the reused program " + PathToUtf8(packagePath) + " to " + PathToUtf8(destination) +
+                ": " + SystemMessageToUtf8(ec);
         return false;
     }
-    packagePath = destination.string();
+    packagePath = destination;
     return true;
 }
 
 // The program index entry of a built row: its input key and its package's path under `cache`.
 // Empty when the package does not lie under the cache (it was not copied in).
-std::optional<ShaderProgramIndex::Entry> ProgramIndexEntry(const RowBuild& build, const std::string& packagePath,
+std::optional<ShaderProgramIndex::Entry> ProgramIndexEntry(const RowBuild& build, const fs::path& packagePath,
                                                            const fs::path& cache)
 {
     if (build.ProgramIndexKey == 0 || !IsUnderRoot(packagePath, cache))
         return std::nullopt;
     const fs::path relative =
         AssetPaths::NormalizeMountRoot(packagePath).lexically_relative(AssetPaths::NormalizeMountRoot(cache));
-    return ShaderProgramIndex::Entry{build.ProgramIndexKey, relative.generic_string(), build.ProgramIndexDeviceInputs};
+    return ShaderProgramIndex::Entry{build.ProgramIndexKey, PathToUtf8(relative), build.ProgramIndexDeviceInputs};
+}
+
+// Whether the package at `packagePath` holds the WGSL chunks of both stages.
+bool HoldsWgslStages(const fs::path& packagePath)
+{
+    ShaderPackage package{};
+    return LoadShaderPkgFile(packagePath, ShaderSourceKind::SpirV, package) && package.wgslStages.count("vs") != 0 &&
+           package.wgslStages.count("fs") != 0;
+}
+
+// Only a failure needs to survive the worker. The web runtime reads WGSL from the package,
+// so check both chunks on disk even when the SPIR-V resolution succeeded.
+std::string VerifyMaterialRow(const CookRow& row, bool web)
+{
+    const RowBuild result = BuildRow(row, false);
+    if (result.Success && (!web || HoldsWgslStages(result.PackagePath)))
+        return {};
+    return ResultLines("  UNSERVED " + row.Target->Name + " [" + row.Variant.Name + "]" +
+                           (result.Success ? " (no WGSL chunks in the package)" : ""),
+                       result.Errors);
+}
+
+void ReportVerificationProgress(size_t checked, size_t total)
+{
+    std::cout << ResultLines("verify: material variants " + std::to_string(checked) + "/" + std::to_string(total), {})
+              << std::flush;
+}
+
+size_t VerifyMaterialRows(std::span<const CookRow> rows, size_t jobs, bool web)
+{
+    constexpr size_t kProgressInterval = 2048;
+    ReportVerificationProgress(0, rows.size());
+    std::vector<std::string> errors(rows.size());
+    std::atomic<size_t> completed{0};
+    Tools::RunOnCookWorkers(rows.size(), jobs, [rows, web, &errors, &completed](size_t index) {
+        errors[index] = VerifyMaterialRow(rows[index], web);
+        const size_t checked = completed.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (checked % kProgressInterval == 0 && checked < rows.size())
+            ReportVerificationProgress(checked, rows.size());
+    });
+    if (!rows.empty())
+        ReportVerificationProgress(rows.size(), rows.size());
+
+    // Report failures in cook order, independent of the order in which the workers finished.
+    size_t unserved = 0;
+    for (const std::string& error : errors)
+    {
+        if (error.empty())
+            continue;
+        std::cerr << error;
+        ++unserved;
+    }
+    return unserved;
 }
 
 // The summary of the devices the program index serves: those that compile for its compile inputs and have the device
@@ -1292,7 +1490,7 @@ std::vector<std::string> UnservedByProgramIndex(const fs::path& indexPath,
     std::vector<std::string> unserved;
     for (const ShaderProgramIndex::Entry& entry : entries)
         if (AssetPaths::NormalizeMountRoot(index->Find(entry.InputKey)) !=
-            AssetPaths::NormalizeMountRoot(index->CacheRoot() / entry.PackagePath))
+            AssetPaths::NormalizeMountRoot(index->CacheRoot() / PathFromUtf8(entry.PackagePath)))
             unserved.push_back(entry.PackagePath);
     return unserved;
 }
@@ -1305,11 +1503,13 @@ void PrintUsage(std::ostream& out)
            "                           [--verify] [--web --shadercook <path>]\n"
            "                           [--particle-row <variant>] [--jobs <count>]\n"
            "                           [--reuse-cache <dir>] [--world-pass-reach <file>]\n"
-           "                           [--mesh-layouts <file>]\n"
+           "                           [--mesh-layouts <file>] [--imported-materials <folder>]\n"
            "--world-pass-reach names the export's list of the world passes the\n"
            "project reaches; each mesh material also cooks the rows of those passes.\n"
            "--mesh-layouts names the export's list of (material, vertex layout) pairs\n"
            "the shipped meshes draw; a desktop cook warms each material on its layouts.\n"
+           "--imported-materials names the export's folder of imported material sets;\n"
+           "each document in it cooks as the stand-in of the alpha mode it draws in does.\n"
            "--jobs bounds how many variants compile, and under --web how many WGSL\n"
            "translations run, at once (default: one per hardware thread).\n"
            "--scan-alias names the --scan root before it in generated graph surface\n"
@@ -1338,13 +1538,6 @@ int RunCook(const std::vector<std::string>& args)
         Logger::Log::Shutdown();
         std::cerr << "MaterialVariantCook: " << error << "\n";
         PrintUsage(std::cerr);
-        return 2;
-    }
-    // The arguments are well formed, so the refusal is the last line, with no usage text after it.
-    if (!CheckMaterialBuildCanCarry(options, error))
-    {
-        Logger::Log::Shutdown();
-        std::cerr << "MaterialVariantCook: " << error << "\n";
         return 2;
     }
     if (!ShaderCompileService::IsCompilerAvailable())
@@ -1392,8 +1585,13 @@ int RunCook(const std::vector<std::string>& args)
     MaterialCookRecord record;
     record.WorldPassReach = options.WorldPassReachFile;
     record.MeshLayouts = options.MeshLayoutsFile;
+    record.ImportedMaterials = options.ImportedMaterials;
+    const std::unique_ptr<AssetRegistry> textures =
+        options.HasTextures ? StagedTextureRegistry(options.Textures) : nullptr;
     const std::vector<CookTarget> targets =
-        CollectTargets(MaterialsToCook(options), context, options.Web,
+        CollectTargets(MaterialsToCook(options),
+                       options.ImportedMaterials.empty() ? std::vector<fs::path>() : FindMaterials(options.ImportedMaterials),
+                       textures.get(), context, options.Web, options.WorldPassReach,
                        options.ParticleRow, record.Failures);
     for (const MaterialCookFailure& failure : record.Failures)
     {
@@ -1423,11 +1621,11 @@ int RunCook(const std::vector<std::string>& args)
     size_t pairVariants = 0;
     const std::vector<CookRow> rows =
         CookRows(targets, context, options.Web, options.WorldPassReach, options.MeshLayoutPairs, pairVariants);
-    const std::vector<RowBuild> builds = BuildRows(rows, jobs, options.Web);
+    std::vector<RowBuild> builds = BuildRows(rows, jobs, options.Web);
     size_t reused = 0;
     std::vector<VariantOutcome> outcomes;
     std::vector<Tools::WebWgslCookRequest> wgslRequests;
-    FlatMap<std::string, size_t> wgslRequestByPackage;
+    FlatMap<fs::path, size_t> wgslRequestByPackage;
     for (size_t index = 0; index < rows.size(); ++index)
     {
         const CookTarget& target = *rows[index].Target;
@@ -1440,7 +1638,7 @@ int RunCook(const std::vector<std::string>& args)
             outcome.BuildErrors = result.Errors;
             continue;
         }
-        std::string packagePath = result.PackagePath;
+        fs::path packagePath = result.PackagePath;
         if (options.ReuseCache && IsUnderRoot(packagePath, *options.ReuseCache))
         {
             std::string copyError;
@@ -1488,23 +1686,25 @@ int RunCook(const std::vector<std::string>& args)
     size_t cooked = 0;
     size_t webTranslationsReused = 0;
     std::vector<ShaderProgramIndex::Entry> programIndexEntries;
-    FlatSet<std::string> programIndexSourceSet;
+    FlatSet<fs::path> programIndexSourceSet;
     for (size_t index = 0; index < outcomes.size(); ++index)
     {
         const VariantOutcome& outcome = outcomes[index];
-        const std::string& material = rows[index].Target->Name;
+        const CookTarget& target = *rows[index].Target;
         const std::string& variant = rows[index].Variant.Name;
         if (!outcome.Built)
         {
             std::cerr << ResultLines("  FAIL " + outcome.Label, outcome.BuildErrors);
-            record.Failures.push_back({material, variant, Join(outcome.BuildErrors, "; ")});
+            record.Failures.push_back(
+                {FailedMaterialName(target, context.CacheRoot), variant, Join(outcome.BuildErrors, "; ")});
             ++failed;
             continue;
         }
         if (outcome.WgslRequest != kNoWgslRequest && !wgslErrors[outcome.WgslRequest].empty())
         {
             std::cerr << ResultLines("  FAIL " + outcome.Label + " WGSL", {wgslErrors[outcome.WgslRequest]});
-            record.Failures.push_back({material, variant, "WGSL: " + wgslErrors[outcome.WgslRequest]});
+            record.Failures.push_back(
+                {FailedMaterialName(target, context.CacheRoot), variant, "WGSL: " + wgslErrors[outcome.WgslRequest]});
             ++failed;
             continue;
         }
@@ -1515,12 +1715,18 @@ int RunCook(const std::vector<std::string>& args)
                 ProgramIndexEntry(builds[index], outcome.PackagePath, context.CacheRoot))
         {
             programIndexEntries.push_back(std::move(*entry));
-            for (const std::string& source : builds[index].SourcePaths)
+            for (const fs::path& source : builds[index].SourcePaths)
                 programIndexSourceSet.Insert(source);
         }
         record.Packages.emplace_back(outcome.PackagePath);
-        std::cout << ResultLines("  ok   " + outcome.Label + " -> " + outcome.PackagePath, {});
+        std::cout << ResultLines("  ok   " + outcome.Label + " -> " + PathToNativeUtf8(outcome.PackagePath), {});
     }
+    // The index owns its source set. Release the per-variant include lists and web sources
+    // before writing the index and resolving the same rows without a compiler.
+    std::vector<RowBuild>().swap(builds);
+    std::vector<VariantOutcome>().swap(outcomes);
+    std::vector<Tools::WebWgslCookRequest>().swap(wgslRequests);
+
     std::string programIndexError;
     const std::vector<fs::path> programIndexSources(programIndexSourceSet.begin(), programIndexSourceSet.end());
     if (!ShaderProgramIndex::Write(programIndexPath, programIndexEntries, programIndexSources, context,
@@ -1535,7 +1741,7 @@ int RunCook(const std::vector<std::string>& args)
     for (const ComputeProgramRow& row : computeRows)
     {
         std::string programError;
-        std::string packagePath = BuildComputeProgram(row, context, programError);
+        fs::path packagePath = BuildComputeProgram(row, context, programError);
         if (!packagePath.empty() && options.ReuseCache && IsUnderRoot(packagePath, *options.ReuseCache))
         {
             if (CopyIntoCache(packagePath, *options.ReuseCache, context.CacheRoot, programError))
@@ -1552,7 +1758,8 @@ int RunCook(const std::vector<std::string>& args)
         }
         ++cooked;
         record.Packages.emplace_back(packagePath);
-        std::cout << ResultLines("  ok   " + row.Target + " [" + row.Variant + "] -> " + packagePath, {});
+        std::cout << ResultLines("  ok   " + row.Target + " [" + row.Variant + "] -> " + PathToNativeUtf8(packagePath),
+                                 {});
     }
     // The export ships the packages of this record and warns of its failures; the "ok" and "FAIL"
     // rows are progress for a person.
@@ -1574,32 +1781,8 @@ int RunCook(const std::vector<std::string>& args)
         ShaderCompileService::SetCompilerAvailable(false);
         // The cook's own cache is what ships, so it alone must serve every variant.
         context.ReadOnlyCacheRoots.clear();
-        const std::vector<RowBuild> resolved = BuildRows(rows, jobs, false);
-        for (size_t index = 0; index < rows.size(); ++index)
-        {
-            const CookTarget& target = *rows[index].Target;
-            const VariantRequest& variant = rows[index].Variant;
-            const RowBuild& result = resolved[index];
-            // The WGSL lives in the package on disk, not in the build
-            // result: the compile service's SPIR-V-shaped result carries no
-            // WGSL, and a browser build substitutes the chunks at parse
-            // time. Checking the shipped artifact is the honest check.
-            bool servable = result.Success;
-            if (servable && options.Web)
-            {
-                ShaderPackage pkg{};
-                std::string loadError;
-                servable = LoadShaderPkg(result.PackagePath, ShaderSourceKind::SpirV, pkg, &loadError)
-                           && pkg.wgslStages.count("vs") != 0
-                           && pkg.wgslStages.count("fs") != 0;
-            }
-            if (servable)
-                continue;
-            std::cerr << ResultLines("  UNSERVED " + target.Name + " [" + variant.Name + "]" +
-                                         (result.Success ? " (no WGSL chunks in the package)" : ""),
-                                     result.Errors);
-            ++unserved;
-        }
+        unserved += VerifyMaterialRows(rows, jobs, options.Web);
+        std::cout << ResultLines("verify: compute programs " + std::to_string(computeRows.size()), {}) << std::flush;
         for (const ComputeProgramRow& row : computeRows)
         {
             std::string programError;
@@ -1609,6 +1792,8 @@ int RunCook(const std::vector<std::string>& args)
             ++unserved;
         }
         // The runtime finds a cooked variant through the index before it composes anything.
+        std::cout << ResultLines("verify: program index " + std::to_string(programIndexEntries.size()), {})
+                  << std::flush;
         for (const std::string& missing : UnservedByProgramIndex(programIndexPath, programIndexEntries, context))
         {
             std::cerr << ResultLines("  UNSERVED program index", {missing});
@@ -1634,10 +1819,10 @@ int RunCook(const std::vector<std::string>& args)
         std::cout << "MaterialVariantCook: " << pairVariants << " variant(s) added by "
                   << options.MeshLayoutPairs.size() << " mesh layout pair(s)\n";
     std::cout << "MaterialVariantCook: " << cooked << " variant(s) cooked from " << targets.size()
-              << " material(s) into " << context.CacheRoot << "\n";
+              << " material(s) into " << PathToNativeUtf8(context.CacheRoot) << "\n";
     if (options.ReuseCache)
         std::cout << "MaterialVariantCook: " << reused << " variant(s) reused from "
-                  << *options.ReuseCache << " instead of compiled\n";
+                  << PathToNativeUtf8(*options.ReuseCache) << " instead of compiled\n";
     if (options.Web)
         std::cout << "MaterialVariantCook: reused " << webTranslationsReused
                   << " shared WGSL translation(s) within this run\n";
@@ -1651,12 +1836,26 @@ int RunCook(const std::vector<std::string>& args)
 
 } // namespace
 
-// RunCook takes the arguments as UTF-8. Windows hands a narrow main its arguments in the ANSI code
-// page, which cannot spell every path, so the wide arguments are converted instead.
+// RunCook takes the arguments as UTF-8. The narrow arguments of a main are UTF-8 only from Windows 10 version 1903
+// on (cmake/Utf8CodePage.cmake), so the wide arguments are converted instead.
 #if defined(_WIN32)
 int wmain(int argc, wchar_t** argv)
 {
-    return RunCook(GameEngine::Utf8Arguments(argc, argv));
+    try
+    {
+        return RunCook(GameEngine::Utf8Arguments(argc, argv));
+    }
+    // Before Windows 10 version 1903 a path has no narrow text when the system's code page lacks one of its letters.
+    catch (const std::system_error& error)
+    {
+        Logger::Log::Shutdown();
+        std::cerr << "MaterialVariantCook: " << error.what();
+        constexpr int kNoUnicodeTranslation = 1113; // ERROR_NO_UNICODE_TRANSLATION, without <windows.h>
+        if (error.code().value() == kNoUnicodeTranslation)
+            std::cerr << ". Move the project to a folder with ASCII letters, or use Windows 10 version 1903 or later";
+        std::cerr << "\n";
+        return 2;
+    }
 }
 #else
 int main(int argc, char** argv)

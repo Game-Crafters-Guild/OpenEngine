@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Engine/Rendering/Pipeline/Nodes/PipelineNodeUtils.h"
 #include "Engine/Rendering/Pipeline/PipelineEnumTables.h"
 #include "Engine/Rendering/Pipeline/PipelineResourceNames.h"
 #include "Engine/Rendering/Pipeline/RenderPipelineNodes.h"
@@ -156,6 +157,10 @@ class FullscreenShaderNode : public IRenderPipelineNode
     std::string m_PipelineDebugName;
     // Cached metadata for binding name->slot mapping.
     std::unique_ptr<GameEngine::Rendering::ShaderMeta> m_ShaderMeta;
+    // The named set-0 bindings of m_ShaderMeta, and the sampler of each input that names a preset in m_Samplers. The
+    // pipeline build fills both; a key views a string of m_ShaderMeta or m_Samplers.
+    Detail::Set0Slots m_Set0Slots;
+    FlatMap<std::string_view, GameEngine::Rendering::SamplerHandle> m_InputSamplers;
 
     // Push constant defaults parsed from JSON "pushConstants" object.
     struct PushConstantEntry

@@ -1965,7 +1965,7 @@ TEST_F(CBTScreenSpaceTest, AtlasCoarseFieldEditRefreshesOnlyWithDirtyRect)
     m_Device->DestroyTexture(coarseTex);
 }
 
-// M2 (adversarial-review fix): a SUSTAINED edit must not oscillate. Marking a
+// A SUSTAINED edit must not oscillate. Marking a
 // CONVERGED region dirty every frame flags it MODIFIED but must NOT churn its
 // density — the merge threshold stays at the lower hysteresis bound (screen.w) for
 // dirty bisectors, so converged bisectors in the dead-band [screen.w, screen.z]
@@ -2029,7 +2029,7 @@ TEST_F(CBTScreenSpaceTest, SustainedDirtyRegionDoesNotOscillate)
     }
 }
 
-// C6 draw-input oracle (device-lost regression, coordinator's ORACLE-FIRST ask): the
+// Draw-input oracle: the
 // camera forward draw issues DrawIndexedIndirectCount over the VISIBLE record at byte
 // offset 20, with the identity index buffer and a one-element count buffer. That is only
 // safe if the VISIBLE record is a well-formed VkDrawIndexedIndirectCommand every frame —
@@ -2840,6 +2840,7 @@ constexpr float kSeabedHeightScaleM = 40.0f;
 constexpr float kSeabedOriginYM = -20.0f; // texel 0 -> -20 m (seabed), texel 1 -> +20 m (land)
 constexpr float kSeabedWaterYM = 0.0f;
 constexpr float kSeabedMarginM = 2.0f;
+constexpr float kSeabedNoOpaqueDepthM = 1.0e6f; // deeper than any seabed of these tests
 // A root hypotenuse is 1024*sqrt(2) px and each LEB level divides the edge by sqrt(2): 14 px lands the land on
 // 11.3 px (level 14) and the coarse half on 90.5 px (level 8), neither near a threshold.
 constexpr float kSeabedSplitPx = 14.0f;
@@ -2848,6 +2849,10 @@ constexpr uint32_t kSeabedFrames = 48u; // 14 split levels + settle
 // Conformity grades the deep half from the shore's 8 m legs to the coarse 64 m legs over about 135 m, so the
 // seabed is judged past that: every corner farther than this from the shore (Z = 0).
 constexpr float kSeabedInteriorZM = -160.0f;
+// The bands of SeabedThatTheWaterShowsFaintlyAlongTheRayStaysCoarse, in eye depth along -Z: short of kSeabedNearM the
+// seabed lies short of the faint path; past kSeabedFarM it lies past the path and the conformity rings.
+constexpr float kSeabedNearM = 180.0f;
+constexpr float kSeabedFarM = 400.0f;
 
 // The height source of the seabed plane: a height texture (the planar criterion) or the atlas (the area metric).
 enum class SeabedHeightSource : uint8_t
@@ -2863,6 +2868,10 @@ struct SeabedEdgeScan
     uint32_t Submerged = 0, Interior = 0, Straddling = 0, Land = 0;
     float SubmergedMax = 0.0f, InteriorMin = 1e9f, InteriorMax = 0.0f;
     float StraddlingMax = 0.0f, LandMax = 0.0f;
+    // Submerged leaves by their corners' eye depth along -Z from the eye at Z = 0: all short of kSeabedNearM, or all
+    // past kSeabedFarM and the interior line (clear of the shore's conformity rings).
+    uint32_t Near = 0, Far = 0;
+    float NearMax = 0.0f, FarMin = 1e9f;
 };
 
 SeabedEdgeScan ScanSeabedEdges(CBTInstance& instance)
@@ -2900,6 +2909,18 @@ SeabedEdgeScan ScanSeabedEdges(CBTInstance& instance)
                 es.InteriorMin = std::min(es.InteriorMin, edgePx);
                 es.InteriorMax = std::max(es.InteriorMax, edgePx);
             }
+            const float nearest = -std::max(z[0], std::max(z[1], z[2]));
+            const float farthest = -std::min(z[0], std::min(z[1], z[2]));
+            if (farthest < kSeabedNearM)
+            {
+                ++es.Near;
+                es.NearMax = std::max(es.NearMax, edgePx);
+            }
+            if (nearest > kSeabedFarM && std::max(z[0], std::max(z[1], z[2])) < kSeabedInteriorZM)
+            {
+                ++es.Far;
+                es.FarMin = std::min(es.FarMin, edgePx);
+            }
         }
         else if (anyBelow)
         {
@@ -2915,11 +2936,14 @@ SeabedEdgeScan ScanSeabedEdges(CBTInstance& instance)
     return es;
 }
 
-// One instance converged through one camera height per phase, kSeabedFrames each, scanned at the end: a second
-// phase exercises the merge direction from a tree the first phase refined.
+// One instance converged through one camera height per phase, kSeabedFrames each, scanned at the end; a second phase
+// tests the merge from the tree that the first refined. The eye looks level along `axisZ`. WaterPlane y = `waterPathM`
+// (0 = opaque); WaterShore x, y, z, w = `shoreDepthM`, `coarsenReach`, `coarsenRayDrop`, `opaqueDepthM`.
 SeabedEdgeScan ConvergeSeabed(IDevice& device, CBTKernelSet& kernelSet, float coarsen,
                               std::initializer_list<float> cameraYs, uint32_t texels, uint32_t depthCap,
-                              SeabedHeightSource source)
+                              SeabedHeightSource source, float waterPathM = 0.0f, float axisZ = -1.0f,
+                              float shoreDepthM = kSeabedMarginM, float coarsenReach = 0.0f,
+                              float coarsenRayDrop = 0.0f, float opaqueDepthM = kSeabedNoOpaqueDepthM)
 {
     CBTInstance instance;
     EXPECT_TRUE(instance.Initialize(device, kernelSet));
@@ -2949,8 +2973,12 @@ SeabedEdgeScan ConvergeSeabed(IDevice& device, CBTKernelSet& kernelSet, float co
                                   kSeabedSplitPx, kSeabedMergePx);
     p.CameraPos[3] = 1.0f;
     p.WaterPlane[0] = kSeabedWaterYM;
-    p.WaterPlane[1] = kSeabedMarginM;
+    p.WaterPlane[1] = waterPathM;
     p.WaterPlane[2] = coarsen;
+    p.WaterShore = GameEngine::Mathematics::Vector4(shoreDepthM, coarsenReach, coarsenRayDrop, opaqueDepthM);
+    p.SeabedCover[0] = GameEngine::Mathematics::Vector4(0.0f, 0.0f, axisZ, 0.0f);
+    // The cull's refraction reach, which no seabed ray clears: the coarsen takes its own (WaterShore y).
+    p.SeabedRefractionReach[0] = 0.1f;
     if (atlas)
         atlas->Apply(p);
 
@@ -3025,6 +3053,11 @@ TEST_F(CBTScreenSpaceTest, SubmergedSeabedStaysCoarseWhileShorelineRefines)
     EXPECT_LE(under.SubmergedMax, kSeabedSplitPx);
     // Term disabled (zero coarsen, the default every other test runs with): uniform refinement.
     EXPECT_LE(off.SubmergedMax, kSeabedSplitPx);
+    // An ocean with no cover of the camera keeps the seabed its visible depth under the sea level at full detail: a
+    // shore depth past the 20 m seabed refines it to the base target.
+    const SeabedEdgeScan visible = ConvergeSeabed(*m_Device, m_KernelSet, kCoarsen, {50.0f}, kSeabedTexels, kDepthCap,
+                                                  SeabedHeightSource::Texture, 0.0f, -1.0f, 25.0f);
+    EXPECT_LE(visible.SubmergedMax, kSeabedSplitPx);
     // Resurfacing coarsens the hidden interior back above the target — the mutation that leaves the
     // merge threshold uncoarsened keeps it at the target — without overshooting the coarse one, and
     // leaves the land alone.
@@ -3053,4 +3086,315 @@ TEST_F(CBTScreenSpaceTest, SubmergedSeabedStaysCoarseWhileShorelineRefines)
     EXPECT_GT(fineCap.StraddlingMax, 2.5f) << "the shore refines to the cap where the cap is finer than the data";
     EXPECT_LE(fineCap.StraddlingMax, kSeabedSplitPx);
     EXPECT_LE(fineCap.LandMax, kSeabedSplitPx);
+}
+
+// The water plane follows the view (Ocean::OceanSeabedCover): the eye 50 m over the water looks level along -Z at a
+// seabed 20 m under it. A ray to it is 20 / 70 under the water, so past 245 m of eye depth it lies past the faint path
+// of 70 m: short of kSeabedNearM it refines to the target, past kSeabedFarM it stays coarser, from either direction,
+// with no refraction reach.
+TEST_F(CBTScreenSpaceTest, SeabedThatTheWaterShowsFaintlyAlongTheRayStaysCoarse)
+{
+    constexpr float kCoarsen = 8.0f;
+    constexpr uint32_t kDepthCap = 17u;
+    constexpr float kFaintPathM = 70.0f;
+    const SeabedEdgeScan criterion = ConvergeSeabed(*m_Device, m_KernelSet, kCoarsen, {50.0f}, kSeabedTexels,
+                                                    kDepthCap, SeabedHeightSource::Texture, kFaintPathM);
+    const SeabedEdgeScan area =
+        ConvergeSeabed(*m_Device, m_KernelSet, kCoarsen, {kSeabedWaterYM - 10.0f, 50.0f}, kSeabedTexels, kDepthCap,
+                       SeabedHeightSource::Atlas, kFaintPathM);
+    for (const SeabedEdgeScan* scan : {&criterion, &area})
+    {
+        SCOPED_TRACE(scan == &criterion ? "planar criterion" : "area metric, resurfaced");
+        std::printf("[water-ray] near=%u (max %.1f px) far=%u (min %.1f px) submerged max %.1f px land max %.1f px\n",
+                    scan->Near, scan->NearMax, scan->Far, scan->FarMin, scan->SubmergedMax, scan->LandMax);
+        ASSERT_GT(scan->Near, 16u) << "too few leaves short of the bound to judge";
+        ASSERT_GT(scan->Far, 8u) << "too few leaves past the bound to judge";
+        EXPECT_LE(scan->NearMax, kSeabedSplitPx);
+        EXPECT_GT(scan->FarMin, kSeabedSplitPx);
+        EXPECT_LE(scan->SubmergedMax, kCoarsen * kSeabedSplitPx);
+        EXPECT_LE(scan->LandMax, kSeabedSplitPx);
+    }
+}
+
+// A refracted read measures its path from the surface of its own fragment, so the faint path counts the refraction
+// reach (WaterShore y): with a reach of 0.1, a read reaches the seabed 20 m under the water over less than 17 m of eye
+// depth from every fragment, short of the faint path of 70 m, and the whole seabed refines to the target.
+TEST_F(CBTScreenSpaceTest, SeabedThatARefractionReadCanReachRefinesAtFullDetail)
+{
+    constexpr float kCoarsen = 8.0f;
+    constexpr uint32_t kDepthCap = 17u;
+    constexpr float kFaintPathM = 70.0f;
+    constexpr float kReach = 0.1f;
+    const SeabedEdgeScan reached = ConvergeSeabed(*m_Device, m_KernelSet, kCoarsen, {50.0f}, kSeabedTexels, kDepthCap,
+                                                  SeabedHeightSource::Texture, kFaintPathM, -1.0f, kSeabedMarginM,
+                                                  kReach);
+    std::printf("[water-reach] far=%u (min %.1f px) submerged max %.1f px land max %.1f px\n", reached.Far,
+                reached.FarMin, reached.SubmergedMax, reached.LandMax);
+    ASSERT_GT(reached.Far, 8u) << "too few leaves past the bound without the reach to judge";
+    EXPECT_LE(reached.SubmergedMax, kSeabedSplitPx);
+    EXPECT_LE(reached.LandMax, kSeabedSplitPx);
+}
+
+// A read lands on a ray of the view (WaterShore z): when the steepest ray drops 0.01 m a meter of eye depth, no ray
+// meets the seabed 20 m under the water short of 2 km, past the whole plane, and the seabed that the reach kept at
+// full detail stays coarse.
+TEST_F(CBTScreenSpaceTest, SeabedThatNoRayOfTheViewReachesStaysCoarse)
+{
+    constexpr float kCoarsen = 8.0f;
+    constexpr uint32_t kDepthCap = 17u;
+    constexpr float kFaintPathM = 70.0f;
+    constexpr float kReach = 0.1f;
+    constexpr float kRayDrop = 0.01f;
+    const SeabedEdgeScan unreached =
+        ConvergeSeabed(*m_Device, m_KernelSet, kCoarsen, {50.0f}, kSeabedTexels, kDepthCap,
+                       SeabedHeightSource::Texture, kFaintPathM, -1.0f, kSeabedMarginM, kReach, kRayDrop);
+    std::printf("[water-raydrop] interior=%u (min %.1f px) submerged max %.1f px land max %.1f px\n",
+                unreached.Interior, unreached.InteriorMin, unreached.SubmergedMax, unreached.LandMax);
+    ASSERT_GT(unreached.Interior, 8u) << "too few interior leaves to judge";
+    EXPECT_GT(unreached.InteriorMin, kSeabedSplitPx);
+    EXPECT_LE(unreached.SubmergedMax, kCoarsen * kSeabedSplitPx);
+    EXPECT_LE(unreached.LandMax, kSeabedSplitPx);
+}
+
+// No ray shows the seabed past the ocean's visible depth (WaterShore w): with an opaque depth of 10 m, the seabed 20 m
+// under the water stays coarse, though every read can reach it short of the faint path.
+TEST_F(CBTScreenSpaceTest, SeabedPastTheOpaqueDepthStaysCoarseOnEveryRay)
+{
+    constexpr float kCoarsen = 8.0f;
+    constexpr uint32_t kDepthCap = 17u;
+    constexpr float kFaintPathM = 70.0f;
+    constexpr float kReach = 0.1f;
+    constexpr float kOpaqueDepthM = 10.0f;
+    const SeabedEdgeScan opaque =
+        ConvergeSeabed(*m_Device, m_KernelSet, kCoarsen, {50.0f}, kSeabedTexels, kDepthCap,
+                       SeabedHeightSource::Texture, kFaintPathM, -1.0f, kSeabedMarginM, kReach, 0.0f, kOpaqueDepthM);
+    std::printf("[water-opaque] interior=%u (min %.1f px) submerged max %.1f px land max %.1f px\n", opaque.Interior,
+                opaque.InteriorMin, opaque.SubmergedMax, opaque.LandMax);
+    ASSERT_GT(opaque.Interior, 8u) << "too few interior leaves to judge";
+    EXPECT_GT(opaque.InteriorMin, kSeabedSplitPx);
+    EXPECT_LE(opaque.SubmergedMax, kCoarsen * kSeabedSplitPx);
+    EXPECT_LE(opaque.LandMax, kSeabedSplitPx);
+}
+
+// No fragment of the view reads seabed wholly behind its eye's plane, so it stays coarse wherever it lies: the eye
+// 50 m over the water looks level along +Z, away from the seabed half of the plane, whose interior refines coarser.
+TEST_F(CBTScreenSpaceTest, SeabedBehindTheEyesPlaneStaysCoarse)
+{
+    constexpr float kCoarsen = 8.0f;
+    constexpr uint32_t kDepthCap = 17u;
+    constexpr float kFaintPathM = 70.0f;
+    const SeabedEdgeScan behind = ConvergeSeabed(*m_Device, m_KernelSet, kCoarsen, {50.0f}, kSeabedTexels, kDepthCap,
+                                                 SeabedHeightSource::Texture, kFaintPathM, 1.0f);
+    std::printf("[water-behind] interior=%u (min %.1f px) submerged max %.1f px land max %.1f px\n", behind.Interior,
+                behind.InteriorMin, behind.SubmergedMax, behind.LandMax);
+    ASSERT_GT(behind.Interior, 8u) << "too few interior leaves to judge";
+    EXPECT_GT(behind.InteriorMin, kSeabedSplitPx);
+    EXPECT_LE(behind.SubmergedMax, kCoarsen * kSeabedSplitPx);
+    EXPECT_LE(behind.LandMax, kSeabedSplitPx);
+}
+
+namespace
+{
+// One cull view of the covered seabed: its eye, the unit axis it looks along, its hidden path (m of eye depth under
+// kSeabedWaterYM) and its refraction reach (CBTFrameParams SeabedCover and SeabedRefractionReach).
+struct SeabedCoverView
+{
+    GameEngine::Mathematics::Vector3 Eye;
+    GameEngine::Mathematics::Vector3 Axis{0.0f, 0.0f, -1.0f};
+    float HiddenPathM = 0.0f;
+    float Reach = 0.0f;
+};
+
+// The tree of the seabed plane flat at kSeabedOriginYM (20 m under the water at kSeabedWaterYM), converged under the
+// top-down camera for the claiming view views[0] and, when given, an extra cull view views[1] with the same frustum,
+// each with its own ocean cover under the water's lowest surface at kSeabedWaterYM.
+CBTTreeSnapshot ConvergeCoveredSeabed(IDevice& device, CBTKernelSet& kernelSet,
+                                      std::initializer_list<SeabedCoverView> views)
+{
+    constexpr uint32_t kDepthCap = 13u; // 11 m legs: enough leaves on each side of the bound
+    CBTInstance instance;
+    EXPECT_TRUE(instance.Initialize(device, kernelSet));
+    EXPECT_TRUE(instance.InitializeRoots(kDomainPlanar));
+    EXPECT_TRUE(instance.GetResources().ProvisionCullViewStreams(static_cast<uint32_t>(views.size())));
+    const TextureHandle height = MakeHeightTextureN(device, kSeabedTexels, 0.0f);
+    GameEngine::Mathematics::Matrix4x4 viewProj;
+    MakeOrthoTopDown(2.0f / kSeabedTerrainM, viewProj.Data());
+    CBTFrameParams p = MakeParams(viewProj.Data(), kSeabedTerrainM, kSeabedTerrainM, kSeabedOriginM, kSeabedOriginM,
+                                  kSeabedHeightScaleM, kSeabedOriginYM, kSeabedTerrainM, kSeabedTerrainM,
+                                  kSeabedSplitPx, kSeabedMergePx);
+    p.WaterPlane[0] = kSeabedWaterYM;
+    uint32_t view = 0;
+    for (const SeabedCoverView& cover : views)
+    {
+        const GameEngine::Mathematics::Vector4 eye(cover.Eye.x, cover.Eye.y, cover.Eye.z, 1.0f);
+        if (view == 0u)
+            std::memcpy(p.CameraPos, &eye, sizeof(p.CameraPos));
+        else
+        {
+            p.CullViewProjRel[view - 1u] = viewProj;
+            p.CullViewEye[view - 1u] = eye;
+        }
+        p.SeabedCover[view] = GameEngine::Mathematics::Vector4(cover.Axis.x, cover.Axis.y, cover.Axis.z,
+                                                               cover.HiddenPathM);
+        p.SeabedRefractionReach[view] = cover.Reach;
+        ++view;
+    }
+    p.CullViewInfo[0] = view - 1u;
+    CBTClassifyDesc classify{};
+    classify.Mode = kClassifyScreenSpace;
+    classify.TargetDepth = kDepthCap;
+    for (uint32_t frame = 0; frame < kSeabedFrames; ++frame)
+    {
+        instance.SetHeightSource(frame, height);
+        RunClassify(device, instance, p, classify, frame);
+    }
+    EXPECT_EQ(instance.ReadValidationErrorCount(), 0u);
+    CBTTreeSnapshot snapshot = ReadTreeSnapshot(instance, true);
+    device.DestroyTexture(height);
+    return snapshot;
+}
+
+// OceanSeabedCoverHidesBox on the CPU for the box of the leaf at `slot`: the least eye-depth path under the floor
+// kSeabedWaterYM from a surface fragment that can read it, at the box's top and its least and most eye depth; -1 where
+// a fragment's ray does not drop.
+double ReadPathUnderFloor(const CBTTreeSnapshot& snapshot, uint32_t slot, const SeabedCoverView& view)
+{
+    double low[3] = {1e30, 1e30, 1e30};
+    double high[3] = {-1e30, -1e30, -1e30};
+    for (uint32_t corner = 0; corner < 3u; ++corner)
+    {
+        const GameEngine::Mathematics::WorldPosition w = CornerWorldPosition(snapshot.Vertices[slot], corner);
+        const double c[3] = {w.X, w.Y, w.Z};
+        for (uint32_t axis = 0; axis < 3u; ++axis)
+        {
+            low[axis] = std::min(low[axis], c[axis]);
+            high[axis] = std::max(high[axis], c[axis]);
+        }
+    }
+    const double floorY = kSeabedWaterYM;
+    if (!(high[1] < floorY) || !(view.Eye.y > floorY))
+        return -1.0;
+    double leastDepth = 1e30;
+    double mostDepth = -1e30;
+    for (uint32_t corner = 0; corner < 8u; ++corner)
+    {
+        const double x = (corner & 1u) != 0u ? high[0] : low[0];
+        const double y = (corner & 2u) != 0u ? high[1] : low[1];
+        const double z = (corner & 4u) != 0u ? high[2] : low[2];
+        const double depth = view.Axis.x * (x - view.Eye.x) + view.Axis.y * (y - view.Eye.y) +
+                             view.Axis.z * (z - view.Eye.z);
+        leastDepth = std::min(leastDepth, depth);
+        mostDepth = std::max(mostDepth, depth);
+    }
+    if (!(leastDepth > 0.0))
+        return -1.0;
+    const double drop = view.Eye.y - high[1];
+    double least = 1e30;
+    for (const double depth : {leastDepth, mostDepth})
+    {
+        const double rise = drop - view.Reach * depth;
+        if (!(rise > 0.0))
+            return -1.0;
+        least = std::min(least, depth - (view.Eye.y - floorY) * depth / rise);
+    }
+    return least;
+}
+
+// The leaves of the stream `drawn` judged by the cover of `view`: a leaf past the hidden path by 0.1% is not in it, and
+// a leaf short of it by 0.1% is. Counts both kinds.
+struct CoverJudgement
+{
+    uint32_t Hidden = 0;
+    uint32_t Shown = 0;
+};
+CoverJudgement JudgeStreamByCover(const CBTTreeSnapshot& snapshot, const std::vector<uint32_t>& drawn,
+                                  const SeabedCoverView& view)
+{
+    const std::set<uint32_t> inStream(drawn.begin(), drawn.end());
+    CoverJudgement judged;
+    for (const uint32_t slot : snapshot.IndicesAll)
+    {
+        const double path = ReadPathUnderFloor(snapshot, slot, view);
+        if (path >= view.HiddenPathM * 1.001)
+        {
+            ++judged.Hidden;
+            EXPECT_EQ(inStream.count(slot), 0u) << "slot " << slot << ": " << path << " m of water hides it";
+        }
+        else if (path <= view.HiddenPathM * 0.999)
+        {
+            ++judged.Shown;
+            EXPECT_EQ(inStream.count(slot), 1u) << "slot " << slot << ": " << path << " m of water shows it";
+        }
+    }
+    return judged;
+}
+
+// The view of the covered-seabed tests: the eye 80 m over the water at the plane's center looks level along -Z at the
+// seabed 20 m under the water, with a hidden path of 40 m. A ray to the seabed is 20 / 100 under the water, so the
+// seabed past 200 m of eye depth hides.
+constexpr float kCoverEyeY = 80.0f;
+constexpr float kCoverHiddenPathM = 40.0f;
+} // namespace
+
+// The ocean hides the seabed from a view above it (CBTLayout.h SeabedCover): a leaf that lies the hidden path past
+// where every ray to it meets the water leaves the view's stream, and a leaf short of it stays. A camera under the
+// water, or a view the ocean covers nothing of, draws every leaf.
+TEST_F(CBTScreenSpaceTest, SeabedThatTheOceanHidesLeavesTheViewStream)
+{
+    const SeabedCoverView view{{0.0f, kCoverEyeY, 0.0f}, {0.0f, 0.0f, -1.0f}, kCoverHiddenPathM, 0.0f};
+    const CBTTreeSnapshot covered = ConvergeCoveredSeabed(*m_Device, m_KernelSet, {view});
+    const CoverJudgement judged = JudgeStreamByCover(covered, covered.IndicesVisible, view);
+    std::printf("[seabed-cover] leaves %u, visible %u, hidden past the bound %u, shown short of it %u\n",
+                covered.AllCount, covered.VisibleCount, judged.Hidden, judged.Shown);
+    ASSERT_GT(judged.Hidden, 16u) << "too few leaves past the bound to judge";
+    ASSERT_GT(judged.Shown, 16u) << "too few leaves short of the bound to judge";
+
+    SeabedCoverView underwater = view;
+    underwater.Eye.y = kSeabedWaterYM - 5.0f;
+    const CBTTreeSnapshot under = ConvergeCoveredSeabed(*m_Device, m_KernelSet, {underwater});
+    EXPECT_EQ(under.VisibleCount, under.AllCount) << "a camera under the water sees the whole seabed";
+    SeabedCoverView uncovered = view;
+    uncovered.HiddenPathM = 0.0f;
+    const CBTTreeSnapshot none = ConvergeCoveredSeabed(*m_Device, m_KernelSet, {uncovered});
+    EXPECT_EQ(none.VisibleCount, none.AllCount) << "a view the ocean covers nothing of draws every leaf";
+}
+
+// The surface's refraction read turns a fragment's ray by up to the view's reach (CBTLayout.h SeabedRefractionReach):
+// a leaf that a ray turned that far reads short of the hidden path stays in the stream, though its own rays hide it.
+// With a reach of 0.01, the seabed hides from about 220 m of eye depth, not 200 m.
+TEST_F(CBTScreenSpaceTest, SeabedThatARefractionReadCanReachStaysInTheViewStream)
+{
+    const SeabedCoverView view{{0.0f, kCoverEyeY, 0.0f}, {0.0f, 0.0f, -1.0f}, kCoverHiddenPathM, 0.01f};
+    const CBTTreeSnapshot covered = ConvergeCoveredSeabed(*m_Device, m_KernelSet, {view});
+    const CoverJudgement judged = JudgeStreamByCover(covered, covered.IndicesVisible, view);
+    SeabedCoverView noReach = view;
+    noReach.Reach = 0.0f;
+    uint32_t keptByTheReach = 0;
+    for (const uint32_t slot : covered.IndicesVisible)
+        keptByTheReach += ReadPathUnderFloor(covered, slot, noReach) >= kCoverHiddenPathM * 1.001 ? 1u : 0u;
+    std::printf("[seabed-cover] reach 0.01: hidden %u, shown %u, kept by the reach alone %u\n", judged.Hidden,
+                judged.Shown, keptByTheReach);
+    ASSERT_GT(judged.Hidden, 16u) << "too few leaves past the bound to judge";
+    EXPECT_GT(keptByTheReach, 16u) << "the reach keeps no leaf that the view's own rays hide";
+}
+
+// Each cull view tests the seabed from its own eye (CBTLayout.h CullViewEye): an extra view 300 m along +Z of the
+// claiming view, looking the same way, hides the seabed from 100 m in front of the claiming eye, which shows it.
+TEST_F(CBTScreenSpaceTest, AnExtraCullViewCullsTheSeabedByItsOwnEye)
+{
+    const SeabedCoverView claiming{{0.0f, kCoverEyeY, 0.0f}, {0.0f, 0.0f, -1.0f}, kCoverHiddenPathM, 0.0f};
+    const SeabedCoverView extra{{0.0f, kCoverEyeY, 300.0f}, {0.0f, 0.0f, -1.0f}, kCoverHiddenPathM, 0.0f};
+    const CBTTreeSnapshot covered = ConvergeCoveredSeabed(*m_Device, m_KernelSet, {claiming, extra});
+    const CoverJudgement first = JudgeStreamByCover(covered, covered.IndicesVisible, claiming);
+    const CoverJudgement second = JudgeStreamByCover(covered, covered.IndicesCullViews[0], extra);
+    uint32_t hiddenFromTheExtraEyeOnly = 0;
+    for (const uint32_t slot : covered.IndicesAll)
+        hiddenFromTheExtraEyeOnly += ReadPathUnderFloor(covered, slot, extra) >= kCoverHiddenPathM * 1.001 &&
+                                             ReadPathUnderFloor(covered, slot, claiming) <= kCoverHiddenPathM * 0.999
+                                         ? 1u
+                                         : 0u;
+    std::printf("[seabed-cover] claiming hidden %u shown %u, extra hidden %u shown %u, hidden from the extra eye only "
+                "%u\n",
+                first.Hidden, first.Shown, second.Hidden, second.Shown, hiddenFromTheExtraEyeOnly);
+    EXPECT_GT(hiddenFromTheExtraEyeOnly, 16u) << "the two eyes judge too few leaves apart to tell them apart";
 }

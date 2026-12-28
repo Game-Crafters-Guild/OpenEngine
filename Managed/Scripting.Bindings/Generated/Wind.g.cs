@@ -23,8 +23,14 @@ namespace GameEngine.Scripting
         {
         }
 
+        /// <summary>
+        /// The steady wind, without the gust, in meters per second in world axes.
+        /// </summary>
         [FieldOffset(0)]
         public Vector3 Velocity;
+        /// <summary>
+        /// From 0 to 1: the share of the speed that rises and falls there.
+        /// </summary>
         [FieldOffset(12)]
         public float Gustiness;
     }

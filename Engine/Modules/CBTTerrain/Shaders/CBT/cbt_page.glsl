@@ -30,6 +30,8 @@
 #ifndef CBT_PAGE_GLSL
 #define CBT_PAGE_GLSL
 
+#include "Includes/page_table_entry.glsl"
+
 // GE_SHARED_PAGE_TYPES_BEGIN
 // One level of the pyramid (mirror PageStreaming::PageStoreLevel's page counts). std430, 16 B.
 struct CBTPageLevel
@@ -122,9 +124,10 @@ vec2 CBT_PageCacheUV(float texelX, float texelZ, vec2 cacheDim)
 }
 
 // GE_SHARED_PAGE_RESOLVE_BEGIN
-// Mirror PageStreaming::kNoPage, kPageSlotMask, kPageOwnedSamples, kPageApronSamples, kPageStrideSamples.
-const uint CBT_PAGE_NO_PAGE = 0xFFFFFFFFu;
-const uint CBT_PAGE_SLOT_MASK = 0x00FFFFFFu;
+// Mirror PageStreaming::kNoPage, kPageSlotMask (via Includes/page_table_entry.glsl),
+// kPageOwnedSamples, kPageApronSamples, kPageStrideSamples.
+const uint CBT_PAGE_NO_PAGE = GE_PAGE_NO_PAGE;
+const uint CBT_PAGE_SLOT_MASK = GE_PAGE_SLOT_MASK;
 const uint CBT_PAGE_OWNED = 128u;
 const uint CBT_PAGE_OWNED_SHIFT = 7u; // log2(CBT_PAGE_OWNED)
 const uint CBT_PAGE_APRON = 1u;
@@ -256,9 +259,9 @@ CBTPageLevelSample CBT_PageSampleLevel(CBTPagePoint point, uint level, CBTPageFi
     for (uint walk = level; walk < field.LevelCount; ++walk)
     {
         uint entry = CBT_PageEntryAt(point, walk, field);
-        if (entry == CBT_PAGE_NO_PAGE)
+        if (!GE_PageEntryIsResident(entry))
             continue; // the fallback walk: the first resident ancestor answers
-        uint slot = entry & CBT_PAGE_SLOT_MASK;
+        uint slot = GE_PageEntrySlot(entry);
         float own = CBT_PageSampleSlot(point, walk, slot, field);
         float fade = CBT_PageSlotFade(slot);
         if (result.Level == field.LevelCount)
@@ -339,9 +342,9 @@ CBTPageCrossSample CBT_PageSampleLevelCross(CBTPageCross points, bool sharesPlus
     for (uint walk = level; walk < field.LevelCount; ++walk)
     {
         uint entry = CBT_PageEntryAt(points.Center, walk, field);
-        if (entry == CBT_PAGE_NO_PAGE)
+        if (!GE_PageEntryIsResident(entry))
             continue;
-        uint slot = entry & CBT_PAGE_SLOT_MASK;
+        uint slot = GE_PageEntrySlot(entry);
         float fade = CBT_PageSlotFade(slot);
         bool settles = fade >= 1.0f || walk + 1u >= field.LevelCount;
         float weight = settles ? remaining : remaining * fade;
@@ -478,9 +481,9 @@ CBTPageLocation CBT_PageLocateLevel(CBTPagePoint point, uint level, float scale,
     for (uint walk = level; walk < field.LevelCount; ++walk)
     {
         uint entry = CBT_PageEntryAt(point, walk, field);
-        if (entry == CBT_PAGE_NO_PAGE)
+        if (!GE_PageEntryIsResident(entry))
             continue; // the fallback walk: the first resident ancestor answers
-        uint slot = entry & CBT_PAGE_SLOT_MASK;
+        uint slot = GE_PageEntrySlot(entry);
         float fade = CBT_PageSlotFade(slot);
         if (fading || fade >= 1.0f || walk + 1u >= field.LevelCount)
             return CBT_PageLocationAdd(location, walk, slot, remaining);

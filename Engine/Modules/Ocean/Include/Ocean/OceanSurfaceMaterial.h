@@ -35,13 +35,25 @@ inline constexpr std::size_t kOceanSurfacePassKeywordSetCount =
 /// of `index` stands for the i-th lowest keyword of kOceanSurfacePassKeywords.
 Rendering::MaterialKeyword OceanSurfacePassKeywordSet(std::size_t index);
 
-/// Stable derived GUID for the surface registered with `passKeywords & kOceanSurfacePassKeywords`
-/// (not a real asset GUID).
-const GUID& OceanSurfaceMaterialGuid(Rendering::MaterialKeyword passKeywords);
+/// The programs of the surface. A fragment kill costs every fragment its early depth test, also where the kill is
+/// never taken, so only the program of a sea with holes holds one.
+enum class OceanSurfaceProgram : std::uint8_t
+{
+    Open,    ///< No fragment kill: the sea has no hole.
+    Clipped, ///< Kills the fragments in the holes that the clip state cuts.
+};
+inline constexpr std::size_t kOceanSurfaceProgramCount = 2u;
+/// The count of surface registrations: one per subset of kOceanSurfacePassKeywords and program.
+inline constexpr std::size_t kOceanSurfaceRegistrationCount =
+    kOceanSurfacePassKeywordSetCount * kOceanSurfaceProgramCount;
 
-/// The material document the surface registers: StandardPBR lighting with the
+/// Stable derived GUID for `program` of the surface registered with `passKeywords & kOceanSurfacePassKeywords`
+/// (not a real asset GUID).
+const GUID& OceanSurfaceMaterialGuid(Rendering::MaterialKeyword passKeywords, OceanSurfaceProgram program);
+
+/// The material document that `program` of the surface registers: StandardPBR lighting with the
 /// ocean surface shader and clipmap vertex modifier.
-MaterialDocument BuildOceanSurfaceMaterialDocument();
+MaterialDocument BuildOceanSurfaceMaterialDocument(OceanSurfaceProgram program);
 
 /// The pass keywords the surface registers with. IBL is included only when the
 /// process is NOT on the compat shader profile — the compat fragment stage has

@@ -11,6 +11,13 @@ TEST(AssetTypes, DefaultExtensionSetsContainExpectedEntries)
     // This test exists to prevent drift between the core extension→type map and
     // call sites that use GetDefaultExtensionsForAssetType() for registrations/UI.
 
+    const auto textureExts = GetDefaultExtensionsForAssetType(AssetType::Texture);
+    for (const char* supported : {".png", ".svg", ".jpg", ".jpeg", ".bmp", ".tga", ".hdr", ".exr", ".ktx", ".ktx2"})
+        EXPECT_NE(std::find(textureExts.begin(), textureExts.end(), supported), textureExts.end()) << supported;
+    EXPECT_EQ(std::find(textureExts.begin(), textureExts.end(), ".dds"), textureExts.end());
+    EXPECT_EQ(GetAssetTypeFromExtension(".dds"), AssetType::Unknown);
+    EXPECT_EQ(GetAssetTypeFromExtension(".DDS"), AssetType::Unknown);
+
     const auto modelExts = GetDefaultExtensionsForAssetType(AssetType::Model);
     EXPECT_NE(std::find(modelExts.begin(), modelExts.end(), ".gltf"), modelExts.end());
     EXPECT_NE(std::find(modelExts.begin(), modelExts.end(), ".glb"), modelExts.end());

@@ -1,9 +1,36 @@
 {
   "format": 1,
   "name": "PlayerSettings",
-  "hash": "0xeb149b6e5b468e8c",
+  "hash": "0x0e078e3c7d5fe2ed",
   "constants": [],
   "enums": [
+    {
+      "id": "PlayerSettings.AmbientOcclusionLimit",
+      "name": "AmbientOcclusionLimit",
+      "cpp": "GameEngine::Settings::Script::AmbientOcclusionLimit",
+      "header": "Rendering/PlayerSettingsScriptApi.h",
+      "line": 57,
+      "doc": "The most a scene may spend on ambient occlusion. A render graph that asks for less keeps its own quality. High is no limit, Off draws none.",
+      "underlying": "UInt8",
+      "values": [
+        {
+          "name": "Off",
+          "value": 0
+        },
+        {
+          "name": "Low",
+          "value": 1
+        },
+        {
+          "name": "Medium",
+          "value": 2
+        },
+        {
+          "name": "High",
+          "value": 3
+        }
+      ]
+    },
     {
       "id": "PlayerSettings.AntiAliasingMode",
       "name": "AntiAliasingMode",
@@ -86,7 +113,7 @@
       "name": "PlayerSettingKind",
       "cpp": "GameEngine::Settings::Script::PlayerSettingKind",
       "header": "Rendering/PlayerSettingsScriptApi.h",
-      "line": 54,
+      "line": 75,
       "doc": "How a settings screen presents a player setting: named choices or a numeric range.",
       "underlying": "UInt8",
       "values": [
@@ -105,7 +132,7 @@
       "name": "PlayerSettingRecord",
       "cpp": "GameEngine::Settings::Script::PlayerSettingRecord",
       "header": "Rendering/PlayerSettingsScriptApi.h",
-      "line": 46,
+      "line": 67,
       "doc": "The record that holds a player setting.",
       "underlying": "UInt8",
       "values": [
@@ -124,7 +151,7 @@
       "name": "PlayerSettingUnit",
       "cpp": "GameEngine::Settings::Script::PlayerSettingUnit",
       "header": "Rendering/PlayerSettingsScriptApi.h",
-      "line": 62,
+      "line": 83,
       "doc": "The unit of a Range setting's value, for display beside its control.",
       "underlying": "UInt8",
       "values": [
@@ -149,6 +176,33 @@
           "value": 4
         }
       ]
+    },
+    {
+      "id": "PlayerSettings.ScreenSpaceReflectionsLimit",
+      "name": "ScreenSpaceReflectionsLimit",
+      "cpp": "GameEngine::Settings::Script::ScreenSpaceReflectionsLimit",
+      "header": "Rendering/PlayerSettingsScriptApi.h",
+      "line": 46,
+      "doc": "The most a scene may spend on screen-space reflections. A scene that asks for less keeps its own value.",
+      "underlying": "UInt8",
+      "values": [
+        {
+          "name": "Off",
+          "value": 0
+        },
+        {
+          "name": "Low",
+          "value": 1
+        },
+        {
+          "name": "Medium",
+          "value": 2
+        },
+        {
+          "name": "High",
+          "value": 3
+        }
+      ]
     }
   ],
   "events": [],
@@ -158,8 +212,8 @@
       "name": "Apply",
       "cpp": "GameEngine::Settings::Script::Apply",
       "header": "Rendering/PlayerSettingsScriptApi.h",
-      "line": 149,
-      "doc": "Sends stored quality and display changes to the engine. Only steps whose values differ from the last apply run, and the window resizes only when SetDisplay or ResetToDefaults staged a size.",
+      "line": 182,
+      "doc": "Sends stored quality and display changes to the engine. Only steps whose values differ from the last apply run, and the window changes only when SetDisplay or ResetToDefaults staged values.",
       "thread": "main",
       "returns": {
         "kind": "Void"
@@ -171,7 +225,7 @@
       "name": "ChoosePreset",
       "cpp": "GameEngine::Settings::Script::ChoosePreset",
       "header": "Rendering/PlayerSettingsScriptApi.h",
-      "line": 171,
+      "line": 204,
       "doc": "Sets quality values to preset `index`'s table and records it as the chosen preset. Display values do not change. Returns false and changes nothing when `index` is out of range.",
       "thread": "main",
       "returns": {
@@ -189,7 +243,7 @@
       "name": "GetChosenPresetIndex",
       "cpp": "GameEngine::Settings::Script::GetChosenPresetIndex",
       "header": "Rendering/PlayerSettingsScriptApi.h",
-      "line": 175,
+      "line": 208,
       "doc": "The index of the preset last chosen. ResetToDefaults selects the default preset.",
       "thread": "main",
       "returns": {
@@ -202,7 +256,7 @@
       "name": "GetDefaultPresetIndex",
       "cpp": "GameEngine::Settings::Script::GetDefaultPresetIndex",
       "header": "Rendering/PlayerSettingsScriptApi.h",
-      "line": 179,
+      "line": 212,
       "doc": "The index of the default quality preset.",
       "thread": "main",
       "returns": {
@@ -215,8 +269,8 @@
       "name": "GetDisplay",
       "cpp": "GameEngine::Settings::Script::GetDisplay",
       "header": "Rendering/PlayerSettingsScriptApi.h",
-      "line": 133,
-      "doc": "A display size set and not yet applied, else the game window's current size, else the last applied size.",
+      "line": 166,
+      "doc": "The display values set and not yet applied, else the last applied values with the game window's current size.",
       "thread": "main",
       "returns": {
         "kind": "Record",
@@ -229,7 +283,7 @@
       "name": "GetPresetCount",
       "cpp": "GameEngine::Settings::Script::GetPresetCount",
       "header": "Rendering/PlayerSettingsScriptApi.h",
-      "line": 158,
+      "line": 191,
       "doc": "The number of quality presets.",
       "thread": "main",
       "returns": {
@@ -242,7 +296,7 @@
       "name": "GetPresetName",
       "cpp": "GameEngine::Settings::Script::GetPresetName",
       "header": "Rendering/PlayerSettingsScriptApi.h",
-      "line": 162,
+      "line": 195,
       "doc": "The display name of preset `index`, or empty text when `index` is out of range.",
       "thread": "main",
       "returns": {
@@ -260,7 +314,7 @@
       "name": "GetQuality",
       "cpp": "GameEngine::Settings::Script::GetQuality",
       "header": "Rendering/PlayerSettingsScriptApi.h",
-      "line": 128,
+      "line": 161,
       "doc": "The quality values as last stored (not necessarily applied yet).",
       "thread": "main",
       "returns": {
@@ -274,7 +328,7 @@
       "name": "GetRowChoiceLabel",
       "cpp": "GameEngine::Settings::Script::GetRowChoiceLabel",
       "header": "Rendering/PlayerSettingsScriptApi.h",
-      "line": 206,
+      "line": 239,
       "doc": "The display label of choice `choiceIndex` on row `rowIndex`, or empty text when either index is out of range.",
       "thread": "main",
       "returns": {
@@ -296,7 +350,7 @@
       "name": "GetRowChoiceValue",
       "cpp": "GameEngine::Settings::Script::GetRowChoiceValue",
       "header": "Rendering/PlayerSettingsScriptApi.h",
-      "line": 201,
+      "line": 234,
       "doc": "The numeric value of choice `choiceIndex` on row `rowIndex`, or 0 when either index is out of range.",
       "thread": "main",
       "returns": {
@@ -318,7 +372,7 @@
       "name": "GetRowDescription",
       "cpp": "GameEngine::Settings::Script::GetRowDescription",
       "header": "Rendering/PlayerSettingsScriptApi.h",
-      "line": 196,
+      "line": 229,
       "doc": "The user-facing description of row `rowIndex`, or empty text when `rowIndex` is out of range.",
       "thread": "main",
       "returns": {
@@ -336,7 +390,7 @@
       "name": "GetRowKey",
       "cpp": "GameEngine::Settings::Script::GetRowKey",
       "header": "Rendering/PlayerSettingsScriptApi.h",
-      "line": 188,
+      "line": 221,
       "doc": "The stable key of row `rowIndex`, or empty text when `rowIndex` is out of range.",
       "thread": "main",
       "returns": {
@@ -354,7 +408,7 @@
       "name": "GetRowLabel",
       "cpp": "GameEngine::Settings::Script::GetRowLabel",
       "header": "Rendering/PlayerSettingsScriptApi.h",
-      "line": 192,
+      "line": 225,
       "doc": "The user-facing label of row `rowIndex`, or empty text when `rowIndex` is out of range.",
       "thread": "main",
       "returns": {
@@ -372,7 +426,7 @@
       "name": "GetRows",
       "cpp": "GameEngine::Settings::Script::GetRows",
       "header": "Rendering/PlayerSettingsScriptApi.h",
-      "line": 184,
+      "line": 217,
       "doc": "Writes metadata for every player setting row into `rows` and returns the total row count. A buffer of length 0 returns the row count without writing entries.",
       "thread": "main",
       "returns": {
@@ -395,7 +449,7 @@
       "name": "IsRowInEffect",
       "cpp": "GameEngine::Settings::Script::IsRowInEffect",
       "header": "Rendering/PlayerSettingsScriptApi.h",
-      "line": 216,
+      "line": 249,
       "doc": "True when row `rowIndex` takes effect under `quality`, or false when another setting makes it inactive or when `rowIndex` is out of range.",
       "thread": "main",
       "returns": {
@@ -418,7 +472,7 @@
       "name": "IsRowOverridden",
       "cpp": "GameEngine::Settings::Script::IsRowOverridden",
       "header": "Rendering/PlayerSettingsScriptApi.h",
-      "line": 211,
+      "line": 244,
       "doc": "True when row `rowIndex` is in effect and its stored value differs from the chosen preset's table. Returns false when `rowIndex` is out of range.",
       "thread": "main",
       "returns": {
@@ -436,7 +490,7 @@
       "name": "ReadRowValue",
       "cpp": "GameEngine::Settings::Script::ReadRowValue",
       "header": "Rendering/PlayerSettingsScriptApi.h",
-      "line": 221,
+      "line": 254,
       "doc": "Reads row `rowIndex`'s value from `quality` and `display` in the row's unit, or 0 when `rowIndex` is out of range.",
       "thread": "main",
       "returns": {
@@ -464,8 +518,8 @@
       "name": "ResetToDefaults",
       "cpp": "GameEngine::Settings::Script::ResetToDefaults",
       "header": "Rendering/PlayerSettingsScriptApi.h",
-      "line": 154,
-      "doc": "Sets quality values to the default preset's table and stages the shipped window size. Call Apply to send them to the engine.",
+      "line": 187,
+      "doc": "Sets quality values to the default preset's table and stages the shipped display values. Call Apply to send them to the engine.",
       "thread": "main",
       "returns": {
         "kind": "Void"
@@ -477,8 +531,8 @@
       "name": "SetDisplay",
       "cpp": "GameEngine::Settings::Script::SetDisplay",
       "header": "Rendering/PlayerSettingsScriptApi.h",
-      "line": 144,
-      "doc": "Stores display values, clamped and snapped by each setting's row. Call Apply to resize the window.",
+      "line": 177,
+      "doc": "Stores display values, clamped and snapped by each setting's row. Call Apply to send changes to the window.",
       "thread": "main",
       "returns": {
         "kind": "Void"
@@ -496,7 +550,7 @@
       "name": "SetQuality",
       "cpp": "GameEngine::Settings::Script::SetQuality",
       "header": "Rendering/PlayerSettingsScriptApi.h",
-      "line": 139,
+      "line": 172,
       "doc": "Stores quality values, clamped and snapped by each setting's row, with MSAA samples capped to the device. An unknown choice keeps the current value and logs a warning. Call Apply to send changes to the engine.",
       "thread": "main",
       "returns": {
@@ -515,7 +569,7 @@
       "name": "TryGetPresetQuality",
       "cpp": "GameEngine::Settings::Script::TryGetPresetQuality",
       "header": "Rendering/PlayerSettingsScriptApi.h",
-      "line": 166,
+      "line": 199,
       "doc": "Reads the quality values of preset `index`. Returns false when `index` is out of range.",
       "thread": "main",
       "try": true,
@@ -540,7 +594,7 @@
       "name": "WriteDisplayRow",
       "cpp": "GameEngine::Settings::Script::WriteDisplayRow",
       "header": "Rendering/PlayerSettingsScriptApi.h",
-      "line": 231,
+      "line": 264,
       "doc": "Returns a copy of `display` with display row `rowIndex` set to `value` in the row's unit. Returns `display` unchanged when `rowIndex` is out of range or is a Quality row.",
       "thread": "main",
       "returns": {
@@ -568,7 +622,7 @@
       "name": "WriteQualityRow",
       "cpp": "GameEngine::Settings::Script::WriteQualityRow",
       "header": "Rendering/PlayerSettingsScriptApi.h",
-      "line": 226,
+      "line": 259,
       "doc": "Returns a copy of `quality` with quality row `rowIndex` set to `value` in the row's unit. Returns `quality` unchanged when `rowIndex` is out of range or is a Display row.",
       "thread": "main",
       "returns": {
@@ -599,22 +653,38 @@
       "name": "PlayerDisplaySettings",
       "cpp": "GameEngine::Settings::Script::PlayerDisplaySettings",
       "header": "Rendering/PlayerSettingsScriptApi.h",
-      "line": 96,
+      "line": 123,
       "doc": "The display values a player can change. Presets do not change display values.",
-      "size": 8,
+      "size": 16,
       "align": 4,
       "fields": [
         {
           "name": "WindowWidth",
+          "doc": "Window width in screen coordinates. Applied only in windowed mode.",
           "kind": "UInt32",
           "offset": 0,
           "default": "1920"
         },
         {
           "name": "WindowHeight",
+          "doc": "Window height in screen coordinates. Applied only in windowed mode.",
           "kind": "UInt32",
           "offset": 4,
           "default": "1080"
+        },
+        {
+          "name": "VerticalSync",
+          "doc": "Each frame waits for a refresh of the display. Off, a frame can show sooner and can tear.",
+          "kind": "Bool",
+          "offset": 8,
+          "default": "true"
+        },
+        {
+          "name": "FrameRateLimit",
+          "doc": "The most frames per second the game draws; 0 is no limit. With VerticalSync on, the lower of this and the display's refresh rate holds. SetDisplay takes only a value that the frameRateLimit row lists, and keeps the current limit for another. The web has no such row and no limit.",
+          "kind": "UInt32",
+          "offset": 12,
+          "default": "0"
         }
       ]
     },
@@ -623,13 +693,14 @@
       "name": "PlayerQualitySettings",
       "cpp": "GameEngine::Settings::Script::PlayerQualitySettings",
       "header": "Rendering/PlayerSettingsScriptApi.h",
-      "line": 74,
-      "doc": "The quality values a player can change. Each field has a matching row in GetRows that gives its label, unit, and choices or range.",
-      "size": 28,
+      "line": 96,
+      "doc": "The quality values a player can change. Each field has a matching row in GetRows that gives its label, unit, and choices or range. In C#, start from GetQuality, never from default(PlayerQualitySettings): that is all zeros, so reflections and ambient occlusion are Off.",
+      "size": 32,
       "align": 4,
       "fields": [
         {
           "name": "AntiAliasing",
+          "doc": "Anti-aliasing mode.",
           "kind": "Enum",
           "type": "PlayerSettings.AntiAliasingMode",
           "offset": 0,
@@ -637,12 +708,14 @@
         },
         {
           "name": "MsaaSamples",
+          "doc": "MSAA sample count (1, 2, 4, or 8). Used only when AntiAliasing is MSAA.",
           "kind": "UInt32",
           "offset": 4,
           "default": "4"
         },
         {
           "name": "FxaaQuality",
+          "doc": "Spatial-pass quality. Used only when AntiAliasing is FXAA or TemporalFXAA.",
           "kind": "Enum",
           "type": "PlayerSettings.FxaaQuality",
           "offset": 8,
@@ -650,6 +723,7 @@
         },
         {
           "name": "RenderScaleMode",
+          "doc": "Render resolution mode: Off (native), Fixed, or Dynamic.",
           "kind": "Enum",
           "type": "PlayerSettings.DynamicResolutionMode",
           "offset": 9,
@@ -657,27 +731,47 @@
         },
         {
           "name": "RenderScale",
+          "doc": "Fraction of window resolution to render at. Used only when RenderScaleMode is Fixed.",
           "kind": "Float",
           "offset": 12,
           "default": "1"
         },
         {
           "name": "DynamicResolutionTargetFps",
+          "doc": "Target frame rate in frames per second. Used only when RenderScaleMode is Dynamic.",
           "kind": "Float",
           "offset": 16,
           "default": "60"
         },
         {
           "name": "DrawWorldAtFullDensity",
+          "doc": "On a high-density screen, draw the world at full pixel density instead of scaling up.",
           "kind": "Bool",
           "offset": 20,
           "default": "false"
         },
         {
           "name": "LodErrorBudgetPx",
+          "doc": "Screen-space error budget in pixels before a mesh switches to a coarser level of detail.",
           "kind": "Float",
           "offset": 24,
           "default": "10"
+        },
+        {
+          "name": "ReflectionsLimit",
+          "doc": "The most a scene may spend on screen-space reflections. Not used with 2 or more MSAA samples, which draw without them.",
+          "kind": "Enum",
+          "type": "PlayerSettings.ScreenSpaceReflectionsLimit",
+          "offset": 28,
+          "default": "High"
+        },
+        {
+          "name": "AmbientOcclusionLimit",
+          "doc": "The most a scene may spend on ambient occlusion.",
+          "kind": "Enum",
+          "type": "PlayerSettings.AmbientOcclusionLimit",
+          "offset": 29,
+          "default": "High"
         }
       ]
     },
@@ -686,19 +780,21 @@
       "name": "PlayerSettingRowInfo",
       "cpp": "GameEngine::Settings::Script::PlayerSettingRowInfo",
       "header": "Rendering/PlayerSettingsScriptApi.h",
-      "line": 106,
+      "line": 139,
       "doc": "Numeric metadata for one player setting row returned by GetRows.",
       "size": 40,
       "align": 8,
       "fields": [
         {
           "name": "Index",
+          "doc": "Zero-based row index passed to row text, choice, read, write, and override queries.",
           "kind": "Int32",
           "offset": 0,
           "default": "0"
         },
         {
           "name": "Record",
+          "doc": "The record that holds this setting.",
           "kind": "Enum",
           "type": "PlayerSettings.PlayerSettingRecord",
           "offset": 4,
@@ -706,6 +802,7 @@
         },
         {
           "name": "Kind",
+          "doc": "Whether this setting is a list of named choices or a numeric range.",
           "kind": "Enum",
           "type": "PlayerSettings.PlayerSettingKind",
           "offset": 5,
@@ -713,6 +810,7 @@
         },
         {
           "name": "Unit",
+          "doc": "The unit of a Range setting's value.",
           "kind": "Enum",
           "type": "PlayerSettings.PlayerSettingUnit",
           "offset": 6,
@@ -720,24 +818,28 @@
         },
         {
           "name": "ChoiceCount",
+          "doc": "Number of choices for a Choice setting, or 0 for a Range setting.",
           "kind": "Int32",
           "offset": 8,
           "default": "0"
         },
         {
           "name": "Min",
+          "doc": "Minimum value for a Range setting, in Unit.",
           "kind": "Double",
           "offset": 16,
           "default": "0"
         },
         {
           "name": "Max",
+          "doc": "Maximum value for a Range setting, in Unit.",
           "kind": "Double",
           "offset": 24,
           "default": "0"
         },
         {
           "name": "Step",
+          "doc": "Step size for a Range setting, in Unit.",
           "kind": "Double",
           "offset": 32,
           "default": "0"

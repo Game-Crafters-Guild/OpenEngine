@@ -1,0 +1,52 @@
+#version 450
+
+// Test-only device coverage for the receiver of the clouds' shadow map (cloud_shadow.glsl). Per input two outputs: the
+// texel that the point reads with its sunlight, and the texel of the filter's four taps with (z) the filter's value
+// over a map that is bilinear in its texel coordinates. w = 1 marks a write.
+#extension GL_GOOGLE_include_directive : require
+#include "Includes/storage_access.glsl"
+#include "Includes/cloud_shadow.glsl"
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+struct CloudShadowInput
+{
+    vec4 point; // xyz = the point, w = the map's transmittance there
+    vec4 plane;
+    vec4 map;
+    vec4 size;  // xy = the map's size in texels
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer CloudShadowInputs
+{
+    CloudShadowInput inputs[];
+};
+
+layout(std430, set = 0, binding = 1) GE_STORAGE_WRITEONLY buffer CloudShadowOutputs
+{
+    vec4 results[];
+};
+
+void main()
+{
+    uint index = gl_GlobalInvocationID.x;
+    CloudShadowInput i = inputs[index / 2u];
+    vec2 uv = GE_CloudShadowUV(i.point.xyz, i.plane, i.map);
+    if ((index & 1u) == 0u)
+    {
+        float weight = GE_CloudShadowWeight(uv, i.map);
+        results[index] = vec4(uv * i.size.xy - 0.5, GE_CloudShadowFactor(i.point.w, i.point.y, weight, i.plane), 1.0);
+        return;
+    }
+    vec2 last;
+    vec4 taps = GE_CloudShadowSplineTaps(uv, i.size.xy, last);
+    // z: the filter over a map that holds x + 3 y + x y / 4 of its own texel coordinates. A bilinear tap reads such a
+    // map exactly, and the filter gives the same of the point's place only with its reads in their order.
+    vec4 read;
+    for (int tap = 0; tap < 4; ++tap)
+    {
+        vec2 texel = GE_CloudShadowTap(taps, tap) * i.size.xy - 0.5;
+        read[tap] = texel.x + 3.0 * texel.y + 0.25 * texel.x * texel.y;
+    }
+    results[index] = vec4(mix(taps.xy, taps.zw, last) * i.size.xy - 0.5, GE_CloudShadowBlend(read, last), 1.0);
+}

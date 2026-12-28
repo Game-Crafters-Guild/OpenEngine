@@ -1,6 +1,7 @@
 #include "Assets/Packages/PackageGitFetcher.h"
 
 #include "FileSystem/SharedFileRead.h"
+#include "Types/PathUtils.h"
 
 #include "Assets/Packages/PackageManifest.h"
 #include "Assets/Packages/PackagesLockFile.h"
@@ -74,7 +75,7 @@ void RemoveTreeForce(const fs::path& root)
     }
     fs::remove_all(root, ec);
     if (ec)
-        Logger::Log::Warning("Packages: could not clean temp dir '{}': {}", root.string(),
+        Logger::Log::Warning("Packages: could not clean temp dir '{}': {}", PathToNativeUtf8(root),
                              ec.message());
 }
 
@@ -94,7 +95,7 @@ fs::path MakeTempWorkDir(const fs::path& cacheRoot, std::string& outError)
     fs::create_directories(dir, ec);
     if (ec)
     {
-        outError = "cannot create temp dir '" + dir.generic_string() + "': " + ec.message();
+        outError = "cannot create temp dir '" + PathToUtf8(dir) + "': " + ec.message();
         return {};
     }
     return dir;
@@ -106,7 +107,7 @@ bool CopyPackagePayload(const fs::path& sourceDir, const fs::path& destDir, std:
     fs::create_directories(destDir, ec);
     if (ec)
     {
-        outError = "cannot create '" + destDir.generic_string() + "': " + ec.message();
+        outError = "cannot create '" + PathToUtf8(destDir) + "': " + ec.message();
         return false;
     }
     for (fs::directory_iterator it(sourceDir, ec), end; !ec && it != end; it.increment(ec))
@@ -118,13 +119,13 @@ bool CopyPackagePayload(const fs::path& sourceDir, const fs::path& destDir, std:
                  fs::copy_options::recursive | fs::copy_options::copy_symlinks, copyEc);
         if (copyEc)
         {
-            outError = "cannot copy '" + it->path().generic_string() + "': " + copyEc.message();
+            outError = "cannot copy '" + PathToUtf8(it->path()) + "': " + copyEc.message();
             return false;
         }
     }
     if (ec)
     {
-        outError = "cannot enumerate '" + sourceDir.generic_string() + "': " + ec.message();
+        outError = "cannot enumerate '" + PathToUtf8(sourceDir) + "': " + ec.message();
         return false;
     }
     return true;
@@ -184,7 +185,7 @@ bool AcquireGitPackage(const std::string& gitExe,
     // root copies the whole checkout, so staging inside it would copy into itself.
     const fs::path checkoutDir = workDir / "checkout";
     const fs::path stagingDir = workDir / "entry";
-    const std::string checkoutDirText = checkoutDir.generic_string();
+    const std::string checkoutDirText = PathToUtf8(checkoutDir);
     std::string output;
 
     // init + fetch <ref> handles tags, branches, AND commit shas uniformly —
@@ -193,7 +194,7 @@ bool AcquireGitPackage(const std::string& gitExe,
         return false;
     if (!RunGit(gitExe, {"-C", checkoutDirText, "remote", "add", "origin", spec.Url}, output, outError))
         return false;
-    if (!RunGit(gitExe, {"-C", checkoutDirText, "fetch", "-q", "--depth", "1", "origin", spec.Ref},
+    if (!RunGit(gitExe, {"-C", checkoutDirText, "fetch", "-q", "--depth", "1", "--", "origin", spec.Ref},
                 output, outError))
     {
         outError = "package '" + packageName + "': cannot fetch ref '" + spec.Ref + "' from '" +
@@ -259,7 +260,7 @@ bool AcquireGitPackage(const std::string& gitExe,
             if (!fs::exists(entryDir, existsEc))
             {
                 outError = "package '" + packageName + "': cannot move cache entry into '" +
-                           entryDir.generic_string() + "': " + ec.message();
+                           PathToUtf8(entryDir) + "': " + ec.message();
                 return false;
             }
         }

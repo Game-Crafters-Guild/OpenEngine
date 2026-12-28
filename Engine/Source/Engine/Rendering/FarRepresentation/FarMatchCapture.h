@@ -81,7 +81,12 @@ void RecordFarMatchTiles(RenderServices& services, Rendering::ViewId viewId, Ren
                          uint32 tile, std::atomic<bool>& failed);
 
 /// Folds the score of `direction` into the worst values of `size`. A direction where both images cover fewer
-/// than kFarMatchScoredTexels texels counts as unscored, moves no worst value and returns false.
+/// than kFarMatchScoredTexels texels counts as unscored, moves no worst value and returns false. Of two directions
+/// with the same worst value, the lower one stays, so the folds give the same record in any order.
 bool FoldFarMatchScore(FarMatchSizeRecord& size, const FarMatchScore& score, uint32 direction);
+
+/// Folds M4 at the anchor, `response` of `direction`, into `record`: the response of the largest magnitude stays.
+/// Of two directions with the same magnitude, the lower one stays, so the folds give the same record in any order.
+void FoldFarMatchNormalResponse(FarMatchRecord& record, float response, uint32 direction);
 
 } // namespace GameEngine::Engine::Renderer

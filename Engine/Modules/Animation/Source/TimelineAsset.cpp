@@ -5,6 +5,7 @@
 #include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
 #include "Serialization/JsonRead.h"
+#include "Types/PathUtils.h"
 
 #include <format>
 #include <nlohmann/json.hpp>
@@ -52,7 +53,7 @@ bool TimelineAsset::Load()
     String text;
     if (!ReadFileTextShared(GetPath(), text))
     {
-        Logger::Log::Error("Timeline: '{}' is not loaded: the file cannot be read", GetPath().generic_string());
+        Logger::Log::Error("Timeline: '{}' is not loaded: the file cannot be read", PathToUtf8(GetPath()));
         return Adopt(nullptr);
     }
     return LoadFromData(std::span<const uint8>(reinterpret_cast<const uint8*>(text.data()), text.size()));
@@ -64,7 +65,7 @@ bool TimelineAsset::LoadFromData(std::span<const uint8> data)
     std::string error;
     std::shared_ptr<const CompiledTimeline> compiled = Compile(TextOf(data), error);
     if (!compiled)
-        Logger::Log::Error("Timeline: '{}' is not loaded: {}", GetPath().generic_string(), error);
+        Logger::Log::Error("Timeline: '{}' is not loaded: {}", PathToUtf8(GetPath()), error);
     return Adopt(std::move(compiled));
 }
 
@@ -81,7 +82,7 @@ bool TimelineAsset::ReloadFromData(std::span<const uint8> data)
     if (!compiled)
     {
         Logger::Log::Error("Timeline: '{}' is not reloaded: {}; the timeline that loaded before stays",
-                           GetPath().generic_string(), error);
+                           PathToUtf8(GetPath()), error);
         return false;
     }
     return Adopt(std::move(compiled));

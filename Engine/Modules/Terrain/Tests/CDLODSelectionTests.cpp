@@ -717,43 +717,65 @@ TEST(CDLODQuadtreePatchable, PatchRegionUpdatesBoundarySharedNodes)
     }
 
     float32 rmin, rmax;
-    ASSERT_TRUE(qtPatched.TryGetGlobalHeightRange(hf.GetWidth(), hf.GetHeight(), rmin, rmax));
+    ASSERT_TRUE(qtPatched.TryGetGlobalHeightRange(rmin, rmax));
     EXPECT_FLOAT_EQ(rmax, 9.0f) << "the coarse propagation did not carry the spike to the root";
 }
 
-// The root node's min/max equals a full-heightfield scan when the finest level
-// tiles the field exactly, before AND after a region edit; and the coverage
-// guard returns false for a resolution the finest level can't tile (so the
-// caller falls back to a full scan rather than trust an edge-omitting root).
-TEST(CDLODQuadtreePatchable, TryGetGlobalHeightRangeMatchesScanAndGuardsCoverage)
+// The range equals a read of every sample, after a build and after an edit of a region, for each field size: one that
+// the finest nodes divide (129), some that they do not (101, 1024: rows and columns past the last node), one that is
+// not square, and one with fewer quads than nodes (5). The lowest and highest samples stand in turn on the rim and
+// inside.
+TEST(CDLODQuadtreePatchable, TheHeightRangeIsTheRangeOfEverySample)
 {
-    HeightfieldData hf(129, 129, 0.0f);
-    hf.FillWithNoise(4.0f, 1.0f, 4, 3);
-
-    CDLODQuadtree qt;
-    qt.Build(hf, 4);
-
-    auto fullScan = [&](float32& mn, float32& mx) {
-        hf.GetMinMax(0, 0, static_cast<int32>(hf.GetWidth()), static_cast<int32>(hf.GetHeight()), mn, mx);
+    struct FieldSize
+    {
+        uint32 Width;
+        uint32 Height;
     };
-
-    float32 scanMin, scanMax, rMin, rMax;
-    fullScan(scanMin, scanMax);
-    ASSERT_TRUE(qt.TryGetGlobalHeightRange(hf.GetWidth(), hf.GetHeight(), rMin, rMax));
-    EXPECT_FLOAT_EQ(rMin, scanMin);
-    EXPECT_FLOAT_EQ(rMax, scanMax);
-
-    // Region edit that pushes the global min below the noise band.
-    for (int32 z = 20; z <= 30; ++z)
-        for (int32 x = 20; x <= 30; ++x)
-            hf.SetSample(static_cast<uint32>(x), static_cast<uint32>(z), -2.0f);
-    qt.PatchRegion(hf, 20, 20, 30, 30);
-    fullScan(scanMin, scanMax);
-    ASSERT_TRUE(qt.TryGetGlobalHeightRange(hf.GetWidth(), hf.GetHeight(), rMin, rMax));
-    EXPECT_FLOAT_EQ(rMin, scanMin);
-    EXPECT_FLOAT_EQ(rMax, scanMax);
-    EXPECT_FLOAT_EQ(rMin, -2.0f);
-
-    // Coverage guard: finest=8, (101-1)/8=12, 8*12=96 != 100 -> incomplete tiling.
-    EXPECT_FALSE(qt.TryGetGlobalHeightRange(101, 101, rMin, rMax));
+    for (const FieldSize size : {FieldSize{129u, 129u}, FieldSize{101u, 101u}, FieldSize{1024u, 1024u},
+                                 FieldSize{101u, 129u}, FieldSize{129u, 101u}, FieldSize{5u, 5u}})
+    {
+        SCOPED_TRACE(testing::Message() << "field of " << size.Width << " x " << size.Height);
+        HeightfieldData field(size.Width, size.Height, 0.0f);
+        field.FillWithNoise(4.0f, 1.0f, 4, 3);
+        const auto expectRangeOfEverySample = [&field](const CDLODQuadtree& quadtree, const char* when)
+        {
+            float32 low = 0.0f;
+            float32 high = 0.0f;
+            field.GetMinMax(0, 0, static_cast<int32>(field.GetWidth()), static_cast<int32>(field.GetHeight()), low,
+                            high);
+            float32 treeLow = 0.0f;
+            float32 treeHigh = 0.0f;
+            ASSERT_TRUE(quadtree.TryGetGlobalHeightRange(treeLow, treeHigh));
+            EXPECT_EQ(treeLow, low) << when;
+            EXPECT_EQ(treeHigh, high) << when;
+        };
+        const auto lastX = static_cast<int32>(size.Width) - 1;
+        const auto lastZ = static_cast<int32>(size.Height) - 1;
+        const auto edit = [&field](CDLODQuadtree& quadtree, int32 x, int32 z, float32 height)
+        {
+            field.SetSample(static_cast<uint32>(x), static_cast<uint32>(z), height);
+            quadtree.PatchRegion(field, x, z, x, z);
+        };
+        // The noise keeps one sign on the smallest field, so a node that reads no sample, and gives 0, shows here.
+        CDLODQuadtree quadtree;
+        quadtree.Build(field, 4);
+        expectRangeOfEverySample(quadtree, "built");
+        field.SetSample(static_cast<uint32>(lastX), 1u, 9.0f);
+        field.SetSample(1u, static_cast<uint32>(lastZ), -9.0f);
+        quadtree.Build(field, 4);
+        expectRangeOfEverySample(quadtree, "built with a peak in the last column and a pit in the last row");
+        edit(quadtree, lastX, 1, 0.0f);
+        edit(quadtree, 1, lastZ, 0.0f);
+        expectRangeOfEverySample(quadtree, "both leveled");
+        edit(quadtree, lastX, 1, 9.0f);
+        expectRangeOfEverySample(quadtree, "a peak in the last column");
+        edit(quadtree, 1, lastZ, -9.0f);
+        expectRangeOfEverySample(quadtree, "a pit in the last row");
+        edit(quadtree, 2, 2, 11.0f);
+        expectRangeOfEverySample(quadtree, "a peak inside");
+    }
+    float32 low = 0.0f;
+    float32 high = 0.0f;
+    EXPECT_FALSE(CDLODQuadtree{}.TryGetGlobalHeightRange(low, high)) << "a tree that is not built has no range";
 }

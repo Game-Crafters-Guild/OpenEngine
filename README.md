@@ -85,7 +85,7 @@ Join us on Discord: https://discord.gg/ptyXSNz7NW
 
 ## A note on AI
 
-AI tools were used in the development of Open Engine. The engine is not "vibe coded": every change draws on its developers' experience and passes human review before it lands, and the same review stands at the door for contributions. Pull requests are judged on design, correctness and evidence, whoever or whatever wrote them; generated code that is not understood, tested and explained by its author is not accepted.
+AI tools were used in the development of Open Engine. The engine is not "vibe coded": every change draws on its developers' experience and is reviewed before it lands, and the same review stands at the door for contributions. Pull requests are judged on design, correctness and evidence, whoever or whatever wrote them; generated code that is not understood, tested and explained by its author is not accepted.
 
 The team welcomes the responsible use of AI. The engine ships with built-in MCP tools and integrations to enable agentic workflows driven by human creativity and design.
 
@@ -95,4 +95,4 @@ MIT, see [LICENSE](LICENSE). The people behind the engine are named in [AUTHORS.
 
 ## Tests
 
-Tests are Google Test executables, one per module; [BUILD.md](BUILD.md) lists how to build and run them. Two package-manager tests clone a live git repository and are skipped unless `GE_GIT_E2E=1` is set: `PackageGitResolution.LiveEndToEndAgainstGameEnginePackagesRepo` and `PackageManagementLive.AddRepinCheckAgainstGameEnginePackagesRepo`.
+Tests are Google Test executables, one per module; [BUILD.md](BUILD.md) lists how to build and run them. Two package-manager tests clone a live git repository and are skipped unless `GE_GIT_E2E_REPOSITORY` holds its https address: `PackageGitResolution.LiveEndToEndAgainstAGitRepository` and `PackageManagementLive.AddRepinCheckAgainstAGitRepository`. The skip message lists the packages and the tags that the repository needs.

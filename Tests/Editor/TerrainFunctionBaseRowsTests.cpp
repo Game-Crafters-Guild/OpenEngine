@@ -346,7 +346,7 @@ TEST_F(TerrainFunctionBaseRowsTest, TheBaseHeaderShowsTheGeneratingBadgeWhileThe
     EXPECT_EQ(badge->GetTooltip(), std::string("'") + kSlow + "' for seed 3...");
     EXPECT_TRUE(std::ranges::any_of(base->GetHeader()->GetChildren(), [](const auto& child) {
         return child->HasClass("inspector-component-section-title") && child->HasClass("foldout-title-badged");
-    })) << "the badged title does not wear the class of the inspector's 37 % rule";
+    })) << "the badged title does not wear the class of the inspector's label-share rule";
     const auto rowsWhileGenerating = RowsShown(*base);
 
     g_ReleaseSlow = true;

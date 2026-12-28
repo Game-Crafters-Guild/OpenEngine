@@ -1,11 +1,12 @@
 #include "Video/AsyncVideoRecorder.h"
 
+#include "JobSystem/JobChannel.h"
 #include "Logger/Logger.h"
 
 #include <condition_variable>
 #include <deque>
 #include <algorithm>
-#include <thread>
+#include <mutex>
 #include <utility>
 
 namespace GameEngine::Video
@@ -45,24 +46,40 @@ std::string FormatAudioSpec(uint32_t channels, uint32_t sampleRate)
 {
     return std::to_string(channels) + "ch " + std::to_string(sampleRate) + "Hz";
 }
+
+// The recording whose producer is inside its encode channel's Enqueue on this thread, else null. An inline pool, or a
+// pool whose shutdown has started, runs the recording's encode job there, on the producer's thread.
+thread_local const void* t_RecordingInsideEnqueue = nullptr;
+
+// Marks a recording as the one whose producer is inside Enqueue on this thread, and restores the outer mark at the end.
+struct RecordingInsideEnqueueScope
+{
+    explicit RecordingInsideEnqueueScope(const void* recording) : outer(t_RecordingInsideEnqueue)
+    {
+        t_RecordingInsideEnqueue = recording;
+    }
+    ~RecordingInsideEnqueueScope() { t_RecordingInsideEnqueue = outer; }
+    RecordingInsideEnqueueScope(const RecordingInsideEnqueueScope&) = delete;
+    RecordingInsideEnqueueScope& operator=(const RecordingInsideEnqueueScope&) = delete;
+
+    const void* const outer;
+};
 } // namespace
 
-struct AsyncVideoRecorder::Impl
+// The encode job holds a shared_ptr to this state, so a job that is still queued or running when the recorder goes
+// keeps it alive. `encoding` is set while the recording's encode job is queued or running.
+struct AsyncVideoRecorder::Impl : std::enable_shared_from_this<AsyncVideoRecorder::Impl>
 {
-    explicit Impl(size_t maxQueuedItems)
-        : maxQueuedItems(std::max<size_t>(1, maxQueuedItems))
+    Impl(JobSystem::JobChannel& channel, size_t maxQueuedItems)
+        : encodeChannel(channel)
+        , maxQueuedItems(std::max<size_t>(1, maxQueuedItems))
     {
-    }
-
-    ~Impl()
-    {
-        CancelAndWait();
     }
 
     bool Start(VideoWriterOptions startOptions, const AsyncVideoRecorderOptions& recorderOptions, std::string* outError)
     {
         std::lock_guard<std::mutex> lock(mutex);
-        if (running && !finalized)
+        if ((running && !finalized) || encoding)
         {
             if (outError)
             {
@@ -92,8 +109,7 @@ struct AsyncVideoRecorder::Impl
         writerOpened = false;
         expectedAudioChannels = options.audioChannels;
         expectedAudioSampleRate = options.audioSampleRate;
-
-        worker = std::thread([this]() { WorkerMain(); });
+        movieWriter = std::make_unique<VideoWriter>();
         return true;
     }
 
@@ -104,14 +120,13 @@ struct AsyncVideoRecorder::Impl
             return SubmitResult::Rejected;
         }
 
-        std::lock_guard<std::mutex> lock(mutex);
+        std::unique_lock<std::mutex> lock(mutex);
         // A failed writer is terminal — nothing submitted after it can reach a
         // file — so acceptance stops here. Rejected (never QueueFull) is what
         // tells the host to end the capture instead of retrying forever; a host
         // that kept submitting would pay full capture cost for discarded frames.
         // `running` deliberately stays set: Finish() early-returns on !running
-        // and would never enqueue its item, leaving the worker unjoined and the
-        // failure text unreported.
+        // and would never queue its item, so the failure text would go unreported.
         if (!running || failed || finishing || finalized || cancelRequested)
         {
             return SubmitResult::Rejected;
@@ -127,11 +142,9 @@ struct AsyncVideoRecorder::Impl
         RecorderItem item{};
         item.type = RecorderItemType::Video;
         item.video = std::move(frame);
-        queue.push_back(std::move(item));
         ++queuedVideoFrames;
         ++submittedVideoFrames;
-        maxObservedQueuedItems = std::max(maxObservedQueuedItems, queue.size());
-        cv.notify_one();
+        PushAndStartEncoding(std::move(item), lock);
         return SubmitResult::Accepted;
     }
 
@@ -142,7 +155,7 @@ struct AsyncVideoRecorder::Impl
             return SubmitResult::Rejected;
         }
 
-        std::lock_guard<std::mutex> lock(mutex);
+        std::unique_lock<std::mutex> lock(mutex);
         if (!running || failed || finishing || finalized || cancelRequested)
         {
             return SubmitResult::Rejected;
@@ -171,10 +184,8 @@ struct AsyncVideoRecorder::Impl
         RecorderItem item{};
         item.type = RecorderItemType::Audio;
         item.audio = std::move(audio);
-        queue.push_back(std::move(item));
         ++submittedAudioChunks;
-        maxObservedQueuedItems = std::max(maxObservedQueuedItems, queue.size());
-        cv.notify_one();
+        PushAndStartEncoding(std::move(item), lock);
         return SubmitResult::Accepted;
     }
 
@@ -188,9 +199,8 @@ struct AsyncVideoRecorder::Impl
     void Finish(OwnedVideoFrame endFadeFrame, std::string successMessage, FinishCallback callback, bool wait,
                 bool trimPendingFrames)
     {
-        std::thread joinThread;
         {
-            std::lock_guard<std::mutex> lock(mutex);
+            std::unique_lock<std::mutex> lock(mutex);
             if (!running || finalized)
             {
                 if (callback)
@@ -218,45 +228,41 @@ struct AsyncVideoRecorder::Impl
                 item.endFadeFrame = std::move(endFadeFrame);
                 item.message = std::move(successMessage);
                 item.callback = std::move(callback);
-                queue.push_back(std::move(item));
-                maxObservedQueuedItems = std::max(maxObservedQueuedItems, queue.size());
-                cv.notify_one();
+                PushAndStartEncoding(std::move(item), lock);
             }
         }
 
         if (wait)
         {
-            JoinWorker();
+            WaitUntilEncodingEnds();
         }
     }
 
     void CancelAndWait()
     {
         {
-            std::lock_guard<std::mutex> lock(mutex);
+            std::unique_lock<std::mutex> lock(mutex);
             if (!running && finalized)
             {
-                // Nothing to do; the worker has already gone away.
+                // Nothing to do; the last encode job has already handled the recording's end.
             }
             else
             {
                 cancelRequested = true;
                 finishing = true;
                 queue.clear();
-                pendingAudio.clear();
                 queuedVideoFrames = 0;
                 RecorderItem item{};
                 item.type = RecorderItemType::Cancel;
-                queue.push_back(std::move(item));
-                cv.notify_one();
+                PushAndStartEncoding(std::move(item), lock);
             }
         }
-        JoinWorker();
+        WaitUntilEncodingEnds();
     }
 
     void WaitForFinalization()
     {
-        JoinWorker();
+        WaitUntilEncodingEnds();
     }
 
     bool IsFinalized() const
@@ -286,25 +292,54 @@ struct AsyncVideoRecorder::Impl
         return stats;
     }
 
-    void JoinWorker()
+    // `lock` holds `mutex` and is released here. The first item of a recording queues its encode job; the job takes
+    // each later item. The job is queued with no lock held, because an inline pool, or a pool that shuts down, runs it
+    // inside Enqueue.
+    void PushAndStartEncoding(RecorderItem item, std::unique_lock<std::mutex>& lock)
     {
-        if (worker.joinable())
+        queue.push_back(std::move(item));
+        maxObservedQueuedItems = std::max(maxObservedQueuedItems, queue.size());
+        const bool startEncoding = !encoding;
+        encoding = true;
+        lock.unlock();
+        itemQueuedOrEncodingEnded.notify_all();
+        if (startEncoding)
         {
-            worker.join();
+            EnqueueEncodeJob();
         }
     }
 
-    void WorkerMain()
+    // Enqueue, not Submit: a queued job runs also when the pool shuts down, so a quit still closes the movie file.
+    void EnqueueEncodeJob()
     {
-        VideoWriter writer;
-        bool shouldExit = false;
+        const RecordingInsideEnqueueScope insideEnqueue(this);
+        encodeChannel.Enqueue([state = shared_from_this()] { state->EncodeRecording(); });
+    }
 
-        while (!shouldExit)
+    void WaitUntilEncodingEnds()
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        itemQueuedOrEncodingEnded.wait(lock, [this]() { return !encoding; });
+    }
+
+    // The recording's encode job: writes the items in submission order, from the writer's open to its close, on one
+    // thread (the Windows Media Foundation encoder needs its open and its close on one thread), and waits for the
+    // next item between them. A job that runs inside its own producer's Enqueue (an inline pool, or a pool that shuts
+    // down) cannot wait for that producer: it writes the queued items and ends, and the next item queues a new job.
+    void EncodeRecording()
+    {
+        const bool runsInsideItsEnqueue = t_RecordingInsideEnqueue == this;
+        for (;;)
         {
             RecorderItem item{};
             {
                 std::unique_lock<std::mutex> lock(mutex);
-                cv.wait(lock, [this]() { return !queue.empty(); });
+                if (runsInsideItsEnqueue && queue.empty())
+                {
+                    encoding = false;
+                    break;
+                }
+                itemQueuedOrEncodingEnded.wait(lock, [this]() { return !queue.empty(); });
                 item = std::move(queue.front());
                 queue.pop_front();
                 if (item.type == RecorderItemType::Video && queuedVideoFrames > 0)
@@ -313,38 +348,66 @@ struct AsyncVideoRecorder::Impl
                 }
             }
 
-            switch (item.type)
+            if (WriteItem(std::move(item)))
             {
-            case RecorderItemType::Video:
-                HandleVideo(writer, std::move(item.video));
-                break;
-            case RecorderItemType::Audio:
-                HandleAudio(writer, std::move(item.audio));
-                break;
-            case RecorderItemType::Finish:
-                HandleFinish(writer, std::move(item.endFadeFrame), std::move(item.message), std::move(item.callback));
-                shouldExit = true;
-                break;
-            case RecorderItemType::Cancel:
-                if (writer.IsOpen())
-                {
-                    writer.Close();
-                }
-                MarkFinalized(false, "Recording canceled.");
-                shouldExit = true;
+                // The recording is over: a cancel queued behind its finish has nothing left to do.
+                std::lock_guard<std::mutex> lock(mutex);
+                queue.clear();
+                queuedVideoFrames = 0;
+                encoding = false;
                 break;
             }
         }
+        itemQueuedOrEncodingEnded.notify_all();
+    }
+
+    // Returns true when the item ends the recording.
+    bool WriteItem(RecorderItem item)
+    {
+        switch (item.type)
+        {
+        case RecorderItemType::Video:
+            HandleVideo(*movieWriter, std::move(item.video));
+            return false;
+        case RecorderItemType::Audio:
+            HandleAudio(*movieWriter, std::move(item.audio));
+            return false;
+        case RecorderItemType::Finish:
+            HandleFinish(*movieWriter, std::move(item.endFadeFrame), std::move(item.message), std::move(item.callback));
+            movieWriter.reset();
+            return true;
+        case RecorderItemType::Cancel:
+            if (movieWriter->IsOpen())
+            {
+                movieWriter->Close();
+            }
+            movieWriter.reset();
+            MarkFinalized(false, "Recording canceled.");
+            return true;
+        }
+        return false;
     }
 
     void HandleVideo(VideoWriter& writer, OwnedVideoFrame frame)
     {
+        // After a failure the writer takes nothing more: a later frame would take the failed
+        // frame's place on the timeline, and a stalled encoder would hold each one for the
+        // whole ready wait.
+        if (DropVideoFrameIfFailed())
+        {
+            return;
+        }
         if (!EnsureWriterOpen(writer, frame.Width, frame.Height))
         {
             return;
         }
 
         DrainPendingAudio(writer);
+        // An audio write of the drain can fail too: the frame is then discarded as above.
+        if (DropVideoFrameIfFailed())
+        {
+            return;
+        }
 
         if (!WriteVideoFrame(writer, frame))
             return;
@@ -352,6 +415,12 @@ struct AsyncVideoRecorder::Impl
 
     void HandleAudio(VideoWriter& writer, OwnedAudioSamples audio)
     {
+        // Audio after a failure is discarded too, uncounted: DroppedAudioChunks counts format
+        // mismatches only.
+        if (HasFailed())
+        {
+            return;
+        }
         if (!writerOpened)
         {
             constexpr size_t kMaxPendingAudioBytes = 10 * 1024 * 1024;
@@ -445,7 +514,7 @@ struct AsyncVideoRecorder::Impl
 
         if (!writer.Open(openOptions))
         {
-            MarkFailed("Movie capture failed: " + writer.GetLastError());
+            MarkFailed("Movie capture failed: " + writer.GetLastError(), /*lostVideoFrame=*/true);
             return false;
         }
 
@@ -468,7 +537,7 @@ struct AsyncVideoRecorder::Impl
         view.TimestampSeconds = frame.TimestampSeconds;
         if (!writer.WriteFrame(view))
         {
-            MarkFailed("Movie capture failed: " + writer.GetLastError());
+            MarkFailed("Movie capture failed: " + writer.GetLastError(), /*lostVideoFrame=*/true);
             return false;
         }
 
@@ -483,6 +552,10 @@ struct AsyncVideoRecorder::Impl
         {
             OwnedAudioSamples audio = std::move(pendingAudio.front());
             pendingAudio.pop_front();
+            if (HasFailed())
+            {
+                continue;
+            }
             WriteAudio(writer, audio);
         }
     }
@@ -509,11 +582,34 @@ struct AsyncVideoRecorder::Impl
         ++encodedAudioChunks;
     }
 
-    void MarkFailed(std::string error)
+    // `lostVideoFrame`: the failure lost the frame being opened or written; it counts as dropped.
+    void MarkFailed(std::string error, bool lostVideoFrame = false)
     {
         std::lock_guard<std::mutex> lock(mutex);
         failed = true;
         lastError = std::move(error);
+        if (lostVideoFrame)
+        {
+            ++droppedVideoFrames;
+        }
+    }
+
+    bool HasFailed() const
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return failed;
+    }
+
+    // True after a failure: the frame is discarded unwritten and counted as dropped.
+    bool DropVideoFrameIfFailed()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!failed)
+        {
+            return false;
+        }
+        ++droppedVideoFrames;
+        return true;
     }
 
     void MarkFinalized(bool ok, const std::string& message)
@@ -532,9 +628,13 @@ struct AsyncVideoRecorder::Impl
         queuedVideoFrames = 0;
     }
 
+    JobSystem::JobChannel& encodeChannel;
     mutable std::mutex mutex;
-    std::condition_variable cv;
-    std::thread worker;
+    // Notified to all waiters at each push and at the end of each encode job. The encode job waits on it for an item,
+    // and the waits of Finish, Cancel and WaitForFinalization wait on it for the job's end.
+    std::condition_variable itemQueuedOrEncodingEnded;
+    // Made by Start; read and written only by the recording's encode job.
+    std::unique_ptr<VideoWriter> movieWriter;
     std::deque<RecorderItem> queue;
     std::deque<OwnedAudioSamples> pendingAudio;
     VideoWriterOptions options{};
@@ -556,15 +656,19 @@ struct AsyncVideoRecorder::Impl
     bool failed = false;
     bool cancelRequested = false;
     bool writerOpened = false;
+    bool encoding = false;
     std::string lastError;
 };
 
-AsyncVideoRecorder::AsyncVideoRecorder(size_t maxQueuedItems)
-    : m_Impl(std::make_unique<Impl>(maxQueuedItems))
+AsyncVideoRecorder::AsyncVideoRecorder(JobSystem::JobChannel& encodeChannel, size_t maxQueuedItems)
+    : m_Impl(std::make_shared<Impl>(encodeChannel, maxQueuedItems))
 {
 }
 
-AsyncVideoRecorder::~AsyncVideoRecorder() = default;
+AsyncVideoRecorder::~AsyncVideoRecorder()
+{
+    m_Impl->CancelAndWait();
+}
 
 bool AsyncVideoRecorder::Start(VideoWriterOptions options, const AsyncVideoRecorderOptions& recorderOptions, std::string* outError)
 {

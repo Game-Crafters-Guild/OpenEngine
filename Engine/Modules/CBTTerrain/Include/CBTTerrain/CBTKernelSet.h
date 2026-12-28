@@ -44,22 +44,21 @@ enum class CBTKernel : uint32_t
     PrepareSimplify = 7,
     Simplify = 8,
     PropagateSimplify = 9,
-    ReducePrePass = 10,
-    ReduceFirstPass = 11,
-    ReduceSecondPass = 12,
-    BisectorIndexation = 13,
-    PrepareBisectorIndirect = 14,
-    Validate = 15,
-    VertexEval = 16,
-    RegionFreeClear = 17, // far-field drain: free selected root subtrees back to base
-    RegionFreeSeed = 18,  // far-field drain: reseed each freed root's base bisector
-    RegionFreeLink = 19,  // far-field drain: wire reseeded roots' base neighbor links
-    NeighborCopy = 20,    // scatter CURRENT -> NEXT neighbors over the live set, before Bisect
-    ValidateCompactStream = 21, // debug: IndicesAll is exactly the live set, at the update head
-    HeightRangeBuild = 22, // content-aware split: one level of the height-range pyramid
-    HeightChainBuild = 23, // the draw's prefiltered height chain: one level over a region
-    NormalChainBuild = 24, // the far-field normal chain: one mip over a region
-    Count = 25
+    ReduceFirstPass = 10,
+    ReduceSecondPass = 11,
+    BisectorIndexation = 12,
+    PrepareBisectorIndirect = 13,
+    Validate = 14,
+    VertexEval = 15,
+    RegionFreeClear = 16, // far-field drain: free selected root subtrees back to base
+    RegionFreeSeed = 17,  // far-field drain: reseed each freed root's base bisector
+    RegionFreeLink = 18,  // far-field drain: wire reseeded roots' base neighbor links
+    NeighborCopy = 19,    // scatter CURRENT -> NEXT neighbors over the live set, before Bisect
+    ValidateCompactStream = 20, // debug: IndicesAll is exactly the live set, at the update head
+    HeightRangeBuild = 21, // content-aware split: one level of the height-range pyramid
+    HeightChainBuild = 22, // the draw's prefiltered height chain: one level over a region
+    NormalChainBuild = 23, // the far-field normal chain: one mip over a region
+    Count = 24
 };
 inline constexpr uint32_t kCBTKernelCount = static_cast<uint32_t>(CBTKernel::Count);
 

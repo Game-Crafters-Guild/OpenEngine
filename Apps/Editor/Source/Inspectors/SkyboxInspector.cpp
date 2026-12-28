@@ -9,12 +9,12 @@
 #include "Assets/Polyhaven/PolyhavenDownloadManager.h"
 #include "Assets/Polyhaven/PolyhavenService.h"
 #include "EditorChangeNotifications.h"
-#include "Editor/Assets/AssetRelativePath.h"
 #include "EditorContext.h"
 #include "Inspectors/InspectorComponent/InspectorComponentRowHelpers.h"
 #include "Inspectors/InspectorDragHelpers.h"
 #include "Inspectors/InspectorUIHelpers.h"
 #include "Mathematics/Interpolation.h"
+#include "Types/PathUtils.h"
 #include "UI/Controls/Dropdown.h"
 #include "UndoRedo/UndoRedoService.h"
 
@@ -49,7 +49,8 @@ std::string SkyboxSourceSlug(const Components::Skybox& skybox)
 
     if (skybox.HDRIPath[0] == '\0')
         return {};
-    const std::filesystem::path p{skybox.GetHDRIPath()};
+    // The text is cut at the size of its field, which can be inside a letter.
+    const std::filesystem::path p = PathFromUtf8IfValid(skybox.GetHDRIPath()).value_or(std::filesystem::path{});
     auto it = p.begin();
     for (; it != p.end(); ++it)
     {
@@ -57,7 +58,7 @@ std::string SkyboxSourceSlug(const Components::Skybox& skybox)
         {
             ++it;
             if (it != p.end())
-                return it->string();
+                return PathToUtf8(*it);
             break;
         }
     }
@@ -107,7 +108,9 @@ void ApplySkyboxHDRIGuid(ECS::World* world,
         std::memset(updated.SourceSlug, 0, sizeof(updated.SourceSlug));
         if (am.GetRegistry().TryGetAssetMetadata(guid, meta) && !meta.Path.empty())
         {
-            const std::string pathString = meta.Path.generic_string();
+            std::string pathString = am.GetRegistry().GetPathInSource(meta.Path);
+            if (pathString.empty())
+                pathString = PathToUtf8(meta.Path);
             std::strncpy(updated.HDRIPath, pathString.c_str(), sizeof(updated.HDRIPath) - 1);
             const std::string inferred = SkyboxSourceSlug(updated);
             if (!inferred.empty())
@@ -144,12 +147,9 @@ void ApplySkyboxHDRIPath(ECS::World* world,
         updated.HDRIIntensity = 1.0f;
 
     // HDRIPath is persisted into the scene, so it must be project-relative.
-    // The path can arrive as a registry path (folded on case-insensitive
-    // platforms) while the root carries its own spelling, and a lexical
-    // subtraction compares case — it would store an absolute path.
-    std::string pathString = Editor::TryMakeAssetRelativePathString(*assets, hdriPath);
+    std::string pathString = assets->GetRegistry().GetPathInSource(hdriPath);
     if (pathString.empty())
-        pathString = hdriPath.generic_string();
+        pathString = PathToUtf8(hdriPath);
 
     const std::string guidString = guid.ToString();
     std::memset(updated.HDRIAssetGuid, 0, sizeof(updated.HDRIAssetGuid));

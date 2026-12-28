@@ -1,6 +1,7 @@
 #include "Sky/SkyStarSeenByRow.h"
 
 #include "Components/Rendering/SkyEnvironment.h"
+#include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
 #include "Inspectors/InspectorUIHelpers.h"
 #include "Sky/StarLookPresets.h"

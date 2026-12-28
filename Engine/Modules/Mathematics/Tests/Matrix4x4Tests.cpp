@@ -108,3 +108,16 @@ TEST(Matrix4x4Tests, HasAffineBottomRowReadsOnlyTheBottomRow)
     projective[3][3] = 1.0f + 1e-4f;
     EXPECT_FALSE(HasAffineBottomRow(projective));
 }
+
+// The same bits, not the same values: -0 differs from 0, and a NaN equals a copy of itself.
+TEST(Matrix4x4Tests, SameBitsComparesBitsAndNotValues)
+{
+    using GameEngine::Mathematics::SameBits;
+    Matrix4x4 signedZero = Matrix4x4::Identity();
+    signedZero[3][0] = -0.0f;
+    EXPECT_FALSE(SameBits(signedZero, Matrix4x4::Identity()));
+    Matrix4x4 notANumber = Matrix4x4::Identity();
+    notANumber[1][2] = std::numeric_limits<float>::quiet_NaN();
+    const Matrix4x4 copy = notANumber;
+    EXPECT_TRUE(SameBits(notANumber, copy));
+}

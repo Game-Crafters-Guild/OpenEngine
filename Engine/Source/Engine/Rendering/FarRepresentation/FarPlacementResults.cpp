@@ -67,9 +67,7 @@ std::atomic<uint64> s_LastVersion{0};
 } // namespace
 
 FarPlacementResults::FarPlacementResults(Rendering::MeshGPURegistry& meshes, AssetManager& assets)
-    : m_Meshes(meshes), m_Assets(assets), m_MeshesChanged(std::make_shared<std::atomic<bool>>(false)),
-      m_MeshSubscription(meshes.SubscribeReload([flag = m_MeshesChanged](const GUID&)
-                                                { flag->store(true, std::memory_order_relaxed); }))
+    : m_Meshes(meshes), m_Assets(assets)
 {
 }
 
@@ -150,11 +148,7 @@ bool FarPlacementResults::HasChanged(ECS::World& world, bool& reset)
     const bool rootsWritten = RootsWritten(world, version);
     const bool partsWritten = PartsWritten(world, version);
     const bool parentsWritten = ParentsWritten(world, version);
-    if (m_MeshesChanged->exchange(false, std::memory_order_relaxed))
-    {
-        m_NodesByModel.Clear();
-        changed = true;
-    }
+    changed = MeshesChanged() || changed;
     // A model's switch is a kv value; it changes only when the registry's meta-value change count moves.
     const uint64 metaValueChanges = m_Assets.GetRegistry().GetMetaValueChangeCount();
     if (metaValueChanges != m_MetaValueChanges)
@@ -312,6 +306,25 @@ bool FarPlacementResults::ImpostorOn(const GUID& model)
     if (const bool* on = m_Impostor.Find(model))
         return *on;
     return m_Impostor.InsertOrAssign(model, IsImpostorOn(m_Assets.GetRegistry(), model));
+}
+
+bool FarPlacementResults::MeshesChanged()
+{
+    const Rendering::MeshGPUChangeReader::Result read = m_MeshChanges.Read(m_Meshes);
+    if (read == Rendering::MeshGPUChangeReader::Result::Lost)
+    {
+        m_NodesByModel.Clear();
+        return true;
+    }
+    // Every part belongs to a placement of its own model or is counted under that model, so m_Models names each model
+    // that a result was formed from.
+    bool changed = false;
+    for (const Rendering::MeshGPUChange& change : m_MeshChanges.Changes())
+    {
+        m_NodesByModel.Erase(change.AssetGuid);
+        changed = changed || m_Models.Find(change.AssetGuid) != nullptr;
+    }
+    return changed;
 }
 
 bool FarPlacementResults::SwitchesChanged()

@@ -18,12 +18,9 @@
 #define GE_REGISTER_AI_INPUT(Function, Threading, Name, Caption, Unit)                                    \
     static_assert(sizeof(Name) > 1, "GE_REGISTER_AI_INPUT: the name is empty. Give the name that a "       \
                                     "program file uses in a consideration's \"input\".");                  \
-    namespace                                                                                              \
-    {                                                                                                      \
-    [[maybe_unused]] const ::GameEngine::uint16 GE_PP_CONCAT(ge_ai_input_, __LINE__) =                     \
+    GE_PP_RUN_AT_LOAD(::GameEngine::uint16, ge_ai_input_,                                                  \
         ::GameEngine::AIECS::AiRegistry::Get().RegisterInput(                                              \
-            Function, ::GameEngine::AIECS::AiCallThreading::Threading, Name, Caption, Unit);               \
-    }
+            Function, ::GameEngine::AIECS::AiCallThreading::Threading, Name, Caption, Unit))
 
 /// Registers a task under `Name` when its module loads. `Enter` and `Exit` can be nullptr; `Tick` cannot
 /// (AIECS::AiTaskDefinition). An optional last parameter names an array of AIECS::AiArgument: the arguments that a
@@ -31,12 +28,9 @@
 #define GE_REGISTER_AI_TASK(Enter, Tick, Exit, Name, ...)                                                  \
     static_assert(sizeof(Name) > 1, "GE_REGISTER_AI_TASK: the name is empty. Give the name that a "        \
                                     "program file uses in a \"tasks\" list.");                             \
-    namespace                                                                                              \
-    {                                                                                                      \
-    [[maybe_unused]] const ::GameEngine::uint16 GE_PP_CONCAT(ge_ai_task_, __LINE__) =                      \
+    GE_PP_RUN_AT_LOAD(::GameEngine::uint16, ge_ai_task_,                                                   \
         ::GameEngine::AIECS::AiRegistry::Get().RegisterTask(                                               \
-            {Enter, Tick, Exit, Name, std::span<const ::GameEngine::AIECS::AiArgument>{__VA_ARGS__}});     \
-    }
+            {Enter, Tick, Exit, Name, std::span<const ::GameEngine::AIECS::AiArgument>{__VA_ARGS__}}))
 
 /// Registers a task like GE_REGISTER_AI_TASK that keeps `MemoryCells` cells of memory: each use of the task in a
 /// state-tree program reads and writes its own cells through AIECS::AiTaskContext::GetMemory. A count of 0 or of
@@ -49,25 +43,19 @@
     static_assert((MemoryCells) <= ::GameEngine::Components::AiCellsLarge::kCount,                         \
                   "GE_REGISTER_AI_TASK_WITH_MEMORY: the task keeps more memory cells than the largest cell "  \
                   "class (AiCellsLarge) holds. Give the task 64 memory cells or fewer.");                  \
-    namespace                                                                                              \
-    {                                                                                                      \
-    [[maybe_unused]] const ::GameEngine::uint16 GE_PP_CONCAT(ge_ai_task_, __LINE__) =                      \
+    GE_PP_RUN_AT_LOAD(::GameEngine::uint16, ge_ai_task_,                                                   \
         ::GameEngine::AIECS::AiRegistry::Get().RegisterTask(                                               \
             {Enter, Tick, Exit, Name, std::span<const ::GameEngine::AIECS::AiArgument>{__VA_ARGS__},       \
-             static_cast<::GameEngine::uint16>(MemoryCells)});                                             \
-    }
+             static_cast<::GameEngine::uint16>(MemoryCells)}))
 
 /// Registers the condition `Function` (AIECS::AiConditionFunction) under `Name` when its module loads. An optional
 /// last parameter names an array of AIECS::AiArgument: the arguments that a program file can give the condition.
 #define GE_REGISTER_AI_CONDITION(Function, Name, ...)                                                      \
     static_assert(sizeof(Name) > 1, "GE_REGISTER_AI_CONDITION: the name is empty. Give the name that a "   \
                                     "program file uses in a \"condition\" field.");                        \
-    namespace                                                                                              \
-    {                                                                                                      \
-    [[maybe_unused]] const ::GameEngine::uint16 GE_PP_CONCAT(ge_ai_condition_, __LINE__) =                 \
+    GE_PP_RUN_AT_LOAD(::GameEngine::uint16, ge_ai_condition_,                                              \
         ::GameEngine::AIECS::AiRegistry::Get().RegisterCondition(                                          \
-            Function, Name, std::span<const ::GameEngine::AIECS::AiArgument>{__VA_ARGS__});                \
-    }
+            Function, Name, std::span<const ::GameEngine::AIECS::AiArgument>{__VA_ARGS__}))
 
 /// Registers the event type `Name` when its module loads, and defines `Id`: a const uint16 in the enclosing
 /// namespace that holds the id for AIECS::AiEvent::Type. A program names the event in an "event" field. Another

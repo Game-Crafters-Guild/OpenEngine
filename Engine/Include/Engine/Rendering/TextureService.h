@@ -1,6 +1,6 @@
 // GPU texture residency and binding service, owned by RenderServices and
 // reached via RenderServices::Textures(). Owns the GUID-keyed GPU texture
-// cache, the async load/upload pump, embedded-image decode + upload, the
+// cache, the async load/upload pump, the cook and upload of embedded images, the
 // bindless SAMPLED_IMAGE array (manager, descriptor set, index cache), the
 // standard sampler cache, the default fallback textures, the .cube LUT GPU
 // cache, and the material<->texture reference tracking that drives hot-reload
@@ -10,6 +10,7 @@
 
 #include "AssetCore/Asset.h"         // SharedPtr<Asset> in PendingGpuUpload
 #include "Assets/AssetManager.h"     // AssetLoadHandle in m_TextureLoadHandles
+#include "Assets/Textures/EmbeddedTextureUses.h"
 #include "Engine/Rendering/CpuTextureSource.h"
 #include "Engine/Rendering/MaterialBindingCache.h"
 #include "Engine/Rendering/TextureGPUCache.h"
@@ -21,9 +22,11 @@
 #include "Types/Fnv1a.h"
 #include "Types/Types.h"
 
+#include <array>
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <memory_resource>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -38,12 +41,14 @@ namespace GameEngine
 {
 class SceneLoadTracker;
 struct EmbeddedImage;
+struct EmbeddedTextureLoad;
 struct MaterialDocument;
 // Forward-declared, not included: Assets/TextureAsset.h drags in GameEngine::TextureFormat, which
 // collides with GameEngine::Rendering::TextureFormat in every TU that reaches RenderServices.h.
 // Definitions live in Assets/TextureAsset.h and Assets/TextureCook.h.
 enum class TextureColorSpace : uint8;
 enum class TextureCookUsage : uint8;
+struct TextureCookSettings;
 class TextureAsset;
 
 namespace Rendering
@@ -226,6 +231,10 @@ class TextureService
     // environment adds no light).
     TextureHandle GetDefaultWhiteArrayTexture() const { return m_DefaultWhiteArrayTexture; }
     TextureHandle GetDefaultBlackCubeTexture() const { return m_DefaultBlackCubeTexture; }
+    // The black stand-ins of the other view dimensions, for an unwired set-0 image of a pipeline node
+    // (Pipeline::Nodes::Detail::Set0BlackImages): a 1x1 one-layer 2D-array view and a 1x1x1 3D image.
+    TextureHandle GetDefaultBlackArrayTexture() const { return m_DefaultBlackArrayTexture; }
+    TextureHandle GetDefaultBlackVolumeTexture() const { return m_DefaultBlackVolumeTexture; }
     // Bindless indices of the default textures (0 when bindless is disabled).
     uint32_t DefaultWhiteBindlessIndex() const { return m_DefaultWhiteBindlessIndex; }
     uint32_t DefaultBlackBindlessIndex() const { return m_DefaultBlackBindlessIndex; }
@@ -249,12 +258,9 @@ class TextureService
     void DeclareTextureClassification(const GUID& textureGuid, TextureColorSpace colorSpace,
                                       TextureCookUsage usage);
 
-    // The GPU texture of a texture asset (cached by GUID); an invalid handle while it is not
-    // uploaded, and after a failure. A source the import cook reads (PNG, JPG, TGA, HDR, ...)
-    // never loads on the calling thread: a miss starts its AssetManager load, which adopts the
-    // cooked artifact or cooks it on a worker, and FlushPendingUploads uploads it; the caller
-    // samples its default meanwhile and asks again next frame. DDS, KTX2 and SVG, and every
-    // texture when no engine runs, upload synchronously on the calling thread.
+    // Cached GPU texture handle for `textureGuid`, or invalid until uploaded or after failure.
+    // Import-cook sources load asynchronously via AssetManager and upload in FlushPendingUploads.
+    // KTX2, SVG, and any texture when no engine runs upload synchronously on the calling thread.
     TextureHandle GetOrUpload(const GUID& textureGuid);
 
     // After GetOrUpload gave an invalid handle: true while the upload is scheduled, false when
@@ -279,13 +285,25 @@ class TextureService
     // Resolve a material texture reference (authored GUID string + optional
     // source-relative path companion) to the canonical asset GUID, mirroring the
     // scene loader's guid-then-path ladder. Non-GUID sentinels ("__embedded:N")
-    // yield Null and route to embedded handling.
-    GUID ResolveTextureRefGuid(const std::string& guidStr, const std::string& pathStr) const;
+    // yield Null and route to embedded handling. A texture that is found by its path is
+    // noted for `material` (ReferencesFoundByPath), once. A null `material` notes nothing.
+    GUID ResolveTextureRefGuid(const GUID& material, const std::string& guidStr, const std::string& pathStr) const;
+    // The same resolution against `registry`: the engine's registry for a Player, the staged textures for the
+    // export's variant cook, so that both resolve a material's texture to one GUID.
+    static GUID ResolveTextureRefGuid(AssetRegistry& registry, const std::string& guidStr, const std::string& pathStr);
 
     // Drop a single texture from the GPU + bindless caches so the next
     // GetOrUpload reloads (skybox HDRI swaps, hot-reload paths). Repairs
     // material bindings to defaults first and re-queues them for rebind.
     void Evict(const GUID& textureGuid);
+    // An asset event on `textureGuid`. While its asset stays loaded the texture is uploaded again
+    // and everything that samples it keeps the old one until then (RequestReupload). Once the
+    // asset left memory, or its file is gone, the texture is evicted. Render thread.
+    void OnAssetChanged(const GUID& textureGuid);
+    // The file of `textureGuid` was created or written. A shown texture that the AssetManager does not hold
+    // is evicted, so its slots load the file again; one it holds waits for its AssetReloaded. A failed load,
+    // or one that has not landed and can have read the file before the write, loads again. Render thread.
+    void OnFileWritten(const GUID& textureGuid);
     // Thread-safe, non-blocking request to re-upload a texture (e.g. after an
     // import-setting change). The swap runs on the render thread at the next
     // FlushPendingUploads — materials keep sampling the old texture until the
@@ -294,7 +312,7 @@ class TextureService
     // Re-run the asset decode + import cook for a loaded texture (async, via
     // AssetManager::StartAsyncReload) so a cook-setting change (compression /
     // usage / mips meta) rebuilds the cached artifact; the reload's
-    // AssetReloaded event then evicts + re-uploads. No-op while the asset
+    // AssetReloaded event then uploads it again (OnAssetChanged). No-op while the asset
     // isn't resident — the next load cooks with fresh meta anyway. `priority`: High for a
     // person's setting edit, Low for a usage re-key a material bind starts.
     void RequestRecook(const GUID& textureGuid, AssetLoadPriority priority);
@@ -309,6 +327,10 @@ class TextureService
     // slot. Called by the Model hot-reload subscriber.
     // Render thread only.
     void ReloadEmbeddedForModel(const GUID& modelGuid, std::span<const EmbeddedImage> images);
+
+    // Ends each bindless park whose frames are over; its element then shows the default white texture.
+    // Render thread only: once per frame, after the device's BeginFrame (the spine's per-frame stage).
+    void RetireBindlessParks();
 
     // GPU-upload all completed async loads and bind them to waiting materials.
     // Render thread only — called once per frame from BeginWorldDrawFrame.
@@ -336,8 +358,22 @@ class TextureService
 
     // Queue a (material, slot, texture) bind and kick off an async load if one
     // isn't already in flight. The upload + bind happen on the render thread in
-    // FlushPendingUploads.
-    void ScheduleMaterialTextureLoad(const GUID& texGuid, const GUID& matGuid, StringId slotName);
+    // FlushPendingUploads. `replaces`: the texture takes the place of the one the cache holds, as a
+    // hot swap does; a load that fails then leaves the old one.
+    void ScheduleMaterialTextureLoad(const GUID& texGuid, const GUID& matGuid, StringId slotName,
+                                     bool replaces = false);
+
+    // One texture of a material document, whose reference resolved to an asset.
+    struct MaterialTextureRef
+    {
+        StringId SlotName;
+        GUID TexGuid;
+    };
+    // BindMaterialTextureRef for all textures of one document. Every slot tags its texture before the first load
+    // starts: a texture in two slots (occlusion with metallic-roughness) then loads once, under the settings that
+    // serve both.
+    void BindMaterialTextureRefs(Material* mat, const GUID& matGuid, std::span<const MaterialTextureRef> refs,
+                                 std::optional<float> maskCutoff);
 
     // Tag the texture's import settings and bind it to the slot: at once when resident, else when
     // its load lands; records the edge for hot reload. `maskCutoff` is the material's
@@ -345,7 +381,8 @@ class TextureService
     void BindMaterialTextureRef(Material* mat, const GUID& matGuid, StringId slotName,
                                 const GUID& texGuid, std::optional<float> maskCutoff);
 
-    // Drop the tracked edge for one material slot (the slot was cleared).
+    // One material slot names no image file: drop its tracked edge, the bind that waits for it, and the claim of
+    // an embedded image.
     void UntrackMaterialTextureRef(const GUID& matGuid, StringId slotName);
 
     // Resolve embedded texture references ("__embedded:N") on a material using
@@ -420,7 +457,9 @@ class TextureService
   private:
     friend struct TextureCoverageUploadTestAccess;
     friend struct TextureUploadBatchTestAccess;
+    friend struct EmbeddedLoadTestAccess;
     friend struct FarRepresentationTestAccess;
+    friend struct TextureFileComesBackTestAccess;
     // Widen the texture's cook usage to serve `usage` for the slot (materialGuid, slotName), or for
     // a declaration when materialGuid is null, in `target`. Returns true when it recorded a new tag.
     bool EnsureTextureCookUsageTagged(const GUID& texGuid, TextureCookUsage usage, const GUID& materialGuid,
@@ -430,6 +469,27 @@ class TextureService
     // when it recorded a new value.
     bool EnsureMaskedTextureCoverageTagged(const GUID& texGuid, StringId slotName, std::optional<float> maskCutoff,
                                            const GUID& materialGuid);
+    // What a texture reads as before a surface's `linear` declaration makes it data.
+    enum class ColorRead : uint8_t
+    {
+        Data,      // Nothing marks it as color.
+        SrgbRow,   // Its color space is set to sRGB.
+        ColorSlot, // A color slot binds it (its cook usage is Color).
+    };
+    static ColorRead FindColorRead(const GUID& texGuid);
+    // Warns once per texture that the bind of `reader` made it data where it was color (`before`) for this session.
+    void ReportColorTurnedIntoData(const GUID& texGuid, std::string_view reader, ColorRead before);
+    // Records what one slot reads of the texture: color space, cook usage, then the Mask coverage policy,
+    // whose check reads the usage. Each flag is true when that tag is new.
+    struct NewTextureTags
+    {
+        bool Color = false;
+        bool Cook = false; // usage or coverage, both folded into the cook key
+    };
+    NewTextureTags TagTextureForSlot(const GUID& texGuid, Material* mat, const GUID& matGuid, StringId slotName,
+                                     std::optional<float> maskCutoff);
+    // TagTextureForSlot for every slot that binds the texture, with the cutoff the slot kept. False when none does.
+    bool TagTextureForBoundSlots(const GUID& texGuid);
 
     // Creates (or re-creates, after a device-lost rebuild) every device-scoped
     // resource: the active indexing mode's material plumbing plus the sampler
@@ -462,10 +522,14 @@ class TextureService
     // then destroy the old texture (no default-texture gap, unlike Evict).
     // Render-thread only; called from FlushPendingUploads.
     void HotSwapTexture(const GUID& textureGuid);
-    // The new cache entry a hot swap binds: a cook source's resident AssetManager instance
-    // re-uploaded (empty when none is resident), anything else through GetOrUploadEntry.
-    // Render-thread only.
-    TextureGPUCache::Entry UploadForHotSwap(const GUID& textureGuid);
+    // The new cache entry a hot swap binds: the AssetManager's `resident` instance, whose payload is
+    // the one of the last reload, re-uploaded under the current color space; with none, a texture that
+    // no cook reads, through GetOrUploadEntry. Render-thread only.
+    TextureGPUCache::Entry UploadForHotSwap(const GUID& textureGuid, SharedPtr<TextureAsset> resident);
+    // Repoint every material slot bound to `textureGuid` from `oldEntry` to `newEntry`, which the
+    // cache now holds, then free `oldEntry`. Render-thread only.
+    void SwapBoundTexture(const GUID& textureGuid, const TextureGPUCache::Entry& oldEntry,
+                          const TextureGPUCache::Entry& newEntry);
 
     // Park a GPU texture this thread uploaded but lost the race to publish, for
     // the render thread to destroy in FlushPendingUploads. Callable from any
@@ -514,30 +578,66 @@ class TextureService
     // Record modelGuid -> derivedGuid (dedup within the parent) and bump the
     // shared-content refcount on first reference. See m_EmbeddedContentRefs.
     void TrackEmbeddedDerived(const GUID& modelGuid, const GUID& derivedGuid);
+    // Tags `textureGuid` for its slots (with the Mask cutoff each kept at its bind) and evicts it, so they load it
+    // again. No effect on a texture with no slot.
+    void TagSlotsAndLoadAgain(const GUID& textureGuid);
 
-    // Record that `matGuid`'s slot takes image `imageIndex` of `modelGuid`'s
-    // embedded images (see m_EmbeddedSlotsByMaterial).
-    void TrackEmbeddedSlot(const GUID& matGuid, const GUID& modelGuid, StringId slotName, uint32_t imageIndex);
+    // One bind owns a slot, the last one. ClaimSlotForImage and ReleaseSlotLocked are the two changes of its
+    // owner: each drops the bind that waits for the slot. The caller changes what the slot shows before it returns.
 
-    // True when `mat`'s slot awaits a texture and no asset texture bind owns it
-    // (m_MaterialTextureRefs), so an embedded image a reload supplies may take it.
-    bool AwaitsEmbeddedImage(const Material& mat, const GUID& matGuid, StringId slotName) const;
+    // Image `imageIndex` of `modelGuid`'s embedded images takes `matGuid`'s slot, read by a material with
+    // `maskCutoff` (MaterialDocument::MaskCutoff). A file's tracked edge stays (m_MaterialTextureRefs).
+    void ClaimSlotForImage(const GUID& matGuid, const GUID& modelGuid, StringId slotName, uint32_t imageIndex,
+                           std::optional<float> maskCutoff);
+    // An image file, or no texture, takes `matGuid`'s slot: an embedded image that owned it does not own it now.
+    void ReleaseSlotLocked(const GUID& matGuid, StringId slotName);
+    // Drop the bind that waits for `matGuid`'s slot, so its texture does not land there.
+    void DropWaitingBindLocked(const GUID& matGuid, StringId slotName);
+
+    // The document of `mat` names the embedded image `reference` ("__embedded:N") for the slot: the image takes
+    // the slot. The model is the one whose image a slot of `mat` took before (ResolveEmbeddedTextures). Without
+    // one, the slot shows its default.
+    void RebindEmbeddedImage(Material* mat, StringId slotName, std::string_view reference,
+                             std::optional<float> maskCutoff);
+    // RebindEmbeddedImage for a model that left memory: binds the texture that the service holds or loads for the
+    // image. False when it has none; the slot is then unchanged.
+    bool BindHeldEmbeddedImage(Material* mat, StringId slotName, const GUID& modelGuid, uint32_t imageIndex);
+
+    // For a slot that an embedded image owns: true when it shows one of `imageTextures` or awaits a texture, so
+    // the image that replaces those textures takes it. False when it shows a runtime texture (a video) or none.
+    static bool ShowsEmbeddedImage(const Material& mat, StringId slotName,
+                                   std::span<const TextureHandle> imageTextures);
 
     // Bind `mat`'s slot to `images[imageIndex]`, or to the slot's awaited
     // default when that image is missing or has no bytes. Returns whether the
-    // image bound.
-    bool BindEmbeddedImage(Material* mat, StringId slotName, const GUID& modelGuid,
-                           uint32_t imageIndex, std::span<const EmbeddedImage> images);
+    // image bound. The slot is claimed for the image (ClaimSlotForImage), with this `maskCutoff`.
+    bool BindEmbeddedImage(Material* mat, StringId slotName, const GUID& modelGuid, uint32_t imageIndex,
+                           std::span<const EmbeddedImage> images, std::optional<float> maskCutoff);
+
+    struct EmbeddedImageUse;
+    // The use of the model's image that serves `mat`'s slot, widened for it (AddEmbeddedTextureUse). When
+    // its key changes, the model's other slots that take the image as the same class move to the new key.
+    const EmbeddedImageUse& WidenEmbeddedImageUse(const Material* mat, StringId slotName, const GUID& modelGuid,
+                                                  uint32_t imageIndex, const EmbeddedImage& image,
+                                                  std::optional<float> maskCutoff);
+    // Bind every slot that shows the model's image `imageIndex` as `textureClass` (ShowsEmbeddedImage) to `key`:
+    // at once when it is resident, else at the drain, with the slot's default until then. Then the model releases
+    // `previousKey`.
+    void MoveEmbeddedImageSlots(const GUID& modelGuid, uint32_t imageIndex, EmbeddedTextureClass textureClass,
+                                const GUID& previousKey, const GUID& key);
 
     struct PendingTextureBind
     {
         GUID MaterialGuid;
         StringId SlotName{};
         GUID TextureGuid;
-        // An embedded image's bind: its derived GUID is no asset, so it is not tracked for asset
+        // An embedded image's bind: its key is no asset, so it is not tracked for asset
         // eviction, and an Evict of that GUID drops it.
         bool Embedded = false;
     };
+    struct ResolvedBind;
+    bool TakeResolvedBindLocked(const PendingTextureBind& bind, std::pmr::vector<ResolvedBind>& resolved);
+
     // The CPU half of a texture upload (TextureService.cpp): an adopted cooked container, or a
     // raw decode with its mip chain built. Built off the render thread for the async paths.
     struct PreparedTextureUpload;
@@ -551,6 +651,8 @@ class TextureService
         std::shared_ptr<const PreparedTextureUpload> Prepared;
         // Log the upload's timing (an assign's upload); an AssetManager load's stays quiet.
         bool LogTiming = false;
+        // A hot swap started the load: the upload takes the place of the texture that the cache holds.
+        bool Replaces = false;
     };
 
     // How a slot bind loads a texture that is not resident on the GPU.
@@ -563,8 +665,14 @@ class TextureService
         // decodes it and builds its mips on a worker.
         UploadJob,
     };
-    void BindMaterialTextureSlot(Material* mat, const GUID& matGuid, StringId slotName, const GUID& texGuid,
-                                 std::optional<float> maskCutoff, TextureLoadRoute route);
+    void BindMaterialTextureSlots(Material* mat, const GUID& matGuid, std::span<const MaterialTextureRef> refs,
+                                  std::optional<float> maskCutoff, TextureLoadRoute route);
+    // Records what the slot needs of the texture's import settings, before an upload or a load reads them.
+    void TagMaterialTexture(Material* mat, const GUID& matGuid, const MaterialTextureRef& ref,
+                            std::optional<float> maskCutoff);
+    // Binds the texture to the slot under the import settings that it has now.
+    void BindMaterialTextureSlot(Material* mat, const GUID& matGuid, const MaterialTextureRef& ref,
+                                 TextureLoadRoute route);
     // Queues the (material, slot, texture) bind and runs the CPU half of the upload on a job on a
     // texture instance of its own; FlushPendingUploads submits it. A cook source is handed to
     // ScheduleMaterialTextureLoad instead. A texture the AssetManager
@@ -572,18 +680,24 @@ class TextureService
     // instance is shared, and a reload swaps the payload in place. Thread-safe.
     void ScheduleTextureUploadJob(const GUID& texGuid, const GUID& matGuid, StringId slotName);
     void RunTextureUploadJob(const GUID& texGuid, uint32_t epoch, const std::shared_ptr<std::atomic<bool>>& cancel);
-    // Queues the embedded bind and, once per content key, a job that decodes `bytes` and builds
-    // their mips; FlushPendingUploads submits the upload and binds. Render thread.
-    void ScheduleEmbeddedUploadJob(const GUID& derivedGuid, const GUID& matGuid, StringId slotName,
-                                   std::span<const uint8> bytes, bool linear);
-    void RunEmbeddedUploadJob(const GUID& derivedGuid, uint32_t epoch, const std::shared_ptr<std::atomic<bool>>& cancel,
-                              const Vector<uint8>& bytes, bool linear);
-    // The CPU half of an embedded image's upload: decode, then the cook's mip chain.
-    static void PrepareEmbeddedUpload(const Vector<uint8>& bytes, bool linear, const GUID& derivedGuid,
-                                      PreparedTextureUpload& prepared);
+    // Queues the embedded bind and, once per key, a load of the image through the import cook
+    // (AssetManager::LoadEmbeddedTexture). FlushPendingUploads starts the load, then uploads and binds. Render thread.
+    void ScheduleEmbeddedLoad(const GUID& key, const GUID& matGuid, StringId slotName, const GUID& modelGuid,
+                              uint32_t imageIndex, const EmbeddedImage& image, const EmbeddedTextureUses& uses);
+    // Starts the loads that wait in m_DeferredEmbeddedLoads. Render thread.
+    void StartDeferredEmbeddedLoads();
+    // Ends an embedded load: prepares the upload of `texture` (null: the load failed or was cancelled) from
+    // `prepared`, which holds its path and color space, and queues it. Any thread.
+    void FinishEmbeddedLoad(const GUID& key, uint32_t epoch, const std::shared_ptr<std::atomic<bool>>& cancel,
+                            const TextureCookSettings& settings, std::shared_ptr<PreparedTextureUpload> prepared,
+                            SharedPtr<TextureAsset> texture);
     // A job's result, queued for the drain, which uploads it or publishes its failure. Takes the lock.
     void CompleteUploadJob(const GUID& texGuid, uint32_t epoch, const std::shared_ptr<std::atomic<bool>>& cancel,
                            std::shared_ptr<const PreparedTextureUpload> prepared);
+    // Gives up an upload job that ended without CompleteUploadJob, because it threw: the next bind of the texture
+    // loads it again, and no bind waits for it. No effect on a job that completed or was cancelled.
+    void AbandonUploadJob(const GUID& texGuid, const std::shared_ptr<std::atomic<bool>>& cancel);
+    struct UploadJobEnd;
     // Cancels every upload job and waits for the running ones to finish (Shutdown, destructor).
     void DrainUploadJobs();
     // The CPU half: adopt `resident` (or load the texture, adopting a cooked artifact when one
@@ -595,6 +709,13 @@ class TextureService
                                                                       SharedPtr<TextureAsset> resident,
                                                                       const std::atomic<bool>* cancel,
                                                                       bool logTiming);
+    // PrepareUpload's half after the load: `texAsset`'s container as it is, or its raw pixels
+    // expanded, swizzled by the settings of `prepared->Path` and mipped under `cookSettings`.
+    // `prepared` holds the path, the color space and the load time. Null when cancelled.
+    static std::shared_ptr<const PreparedTextureUpload> PrepareLoadedUpload(SharedPtr<TextureAsset> texAsset,
+                                                                            std::shared_ptr<PreparedTextureUpload> prepared,
+                                                                            const TextureCookSettings& cookSettings,
+                                                                            const std::atomic<bool>* cancel);
     // The upload half: create, upload and publish (or publish the failure), in a submission of its
     // own. GetOrUpload's path (an extraction worker) and the hot swap; FlushPendingUploads batches.
     TextureGPUCache::Entry SubmitPreparedUpload(const GUID& textureGuid, const PreparedTextureUpload& prepared);
@@ -605,8 +726,9 @@ class TextureService
                                                std::vector<Rendering::StagedTextureUpload>& batch,
                                                const char*& refusal);
     // A texture that does not upload (the device refuses it, or its prepare fails) fails as a failed
-    // load does: one error line with `reason`, and the texture cached as no texture until an Evict or a
-    // reupload, so its binds take the slot default and leave the pending set, and GetOrUpload does not try again.
+    // load does: one error line with `reason` (none for an empty one: the load logged its error), and
+    // the texture cached as no texture until an Evict or a reupload, so its binds take the slot
+    // default and leave the pending set, and GetOrUpload does not try again.
     TextureGPUCache::Entry PublishFailedUpload(const GUID& textureGuid, const std::filesystem::path& path,
                                                const char* reason);
     // Logs the load and mip times of an upload that asked for timing, and `stepMs` under the name
@@ -639,12 +761,19 @@ class TextureService
     void TrackMaterialTextureRefLocked(const GUID& matGuid, StringId slotName, const GUID& texGuid);
     void UntrackMaterialTextureRefLocked(const GUID& matGuid, StringId slotName);
     void UntrackAllMaterialTextureRefsLocked(const GUID& matGuid);
-    void UntrackTextureFromAllMaterialsLocked(const GUID& texGuid);
+    // The Mask cutoff an opacity slot kept at its bind (m_MaskCutoffsByMaterial). Caller holds m_PendingTexturesMutex.
+    void KeepMaskCutoffLocked(const GUID& matGuid, StringId slotName, std::optional<float> maskCutoff);
+    std::optional<float> KeptMaskCutoffLocked(const GUID& matGuid, StringId slotName) const;
 
+    // The cancel flags of upload jobs and embedded loads, by texture.
+    using UploadCancels = FastHashMap<GUID, std::shared_ptr<std::atomic<bool>>>;
     // Withdraw every in-flight texture load so no completion callback runs after
     // the queues it writes into are cleared.
-    // Caller must hold m_PendingTexturesMutex.
-    void WithdrawTextureLoadsLocked();
+    // Caller must hold m_PendingTexturesMutex, and give the result to WithdrawEmbeddedLoads.
+    [[nodiscard]] UploadCancels WithdrawTextureLoadsLocked();
+    // Ends the cancelled embedded loads that wait for the asset decode gate. Caller must not hold
+    // m_PendingTexturesMutex: a load that ends here takes it.
+    static void WithdrawEmbeddedLoads(const UploadCancels& cancelled);
 
     IDevice* m_Device = nullptr;
     std::unique_ptr<CpuTextureSources> m_CpuTextureSources;
@@ -708,6 +837,8 @@ class TextureService
     TextureHandle m_DefaultLensFlareTexture{};
     TextureHandle m_DefaultWhiteArrayTexture{};
     TextureHandle m_DefaultBlackCubeTexture{};
+    TextureHandle m_DefaultBlackArrayTexture{};
+    TextureHandle m_DefaultBlackVolumeTexture{};
     TextureHandle m_IdentityLut3D{};
     TextureHandle m_IdentityLut1DStrip{};
     // Bindless indices for default textures (valid when m_BindlessEnabled).
@@ -722,22 +853,24 @@ class TextureService
     mutable FastHashMap<CubeLutGpuCacheKey, CubeLutGpuBindingState, CubeLutGpuCacheKeyHash> m_CubeLutGpuCache;
     mutable FastHashSet<GUID> m_CubeLutWarnedFailureGuids;
 
-    // Parent ModelAsset GUID -> derived content GUIDs of embedded images it
-    // references; ReloadEmbeddedForModel takes the entry of the model it reloads
-    // (the parent GUID itself never keys m_TextureGPUCache).
+    // Parent ModelAsset GUID -> keys of the embedded images it references (EmbeddedTextureKey);
+    // ReloadEmbeddedForModel takes the entry of the model it reloads (the parent GUID itself
+    // never keys m_TextureGPUCache).
     FastHashMap<GUID, std::vector<GUID>> m_DerivedTextureGuidsByParent;
-    // Distinct-parent refcount per derived content GUID: content-keyed entries
-    // are shared across models, so eviction only destroys with the last parent.
+    // Distinct-parent refcount per key: keys are shared across models whose images have the same
+    // content and uses, so eviction only destroys with the last parent.
     FastHashMap<GUID, uint32_t> m_EmbeddedContentRefs;
-    // Material GUID -> the model whose embedded images ResolveEmbeddedTextures
-    // bound on it, and which image each slot took: what a model reload rebinds
-    // before it releases the old textures. Used on the render thread; kept
-    // under m_PendingTexturesMutex beside the material-texture refs that
-    // OnMaterialUnregistered already updates under that lock.
+    // Material GUID -> the model whose embedded images its slots take, and the image of each slot: what a model
+    // reload rebinds before it releases the old textures. Under m_PendingTexturesMutex, as m_MaterialTextureRefs,
+    // whose edges do not tell whether the file or the image came last: OwnsSlot does.
     struct EmbeddedSlot
     {
         StringId SlotName{};
         uint32_t ImageIndex = 0;
+        std::optional<float> MaskCutoff;
+        // False after a file, or no texture, took the slot (ReleaseSlotLocked). The entry stays, so the image
+        // takes the slot back when the document names it again (RebindEmbeddedImage).
+        bool OwnsSlot = true;
     };
     struct EmbeddedMaterialSlots
     {
@@ -745,6 +878,23 @@ class TextureService
         std::vector<EmbeddedSlot> Slots;
     };
     FastHashMap<GUID, EmbeddedMaterialSlots> m_EmbeddedSlotsByMaterial;
+    // One embedded image of one model as one class: what the model's slots that read it so need of its
+    // cook, and the key that gives. A bind of other bytes at the same index (a caller that hands the
+    // model new images without a reload) starts the uses again.
+    struct EmbeddedImageUse
+    {
+        uint64_t ContentHash = 0;
+        EmbeddedTextureUses Uses;
+        GUID Key;
+        // The uses that a package's export recorded (kModelEmbeddedTextureUsesMetaKey): they stay as recorded.
+        bool Recorded = false;
+    };
+    using EmbeddedImageUsesByClass = std::array<EmbeddedImageUse, kEmbeddedTextureClassCount>;
+    // Model GUID -> its images' uses, by image index. A model reload starts them again. Render thread.
+    FastHashMap<GUID, std::vector<EmbeddedImageUsesByClass>> m_EmbeddedImageUsesByModel;
+    // The uses that the export of a package recorded for each image of the model, as the package
+    // mount holds them; empty for a model whose source cooks (an editor's project or package).
+    std::vector<EmbeddedImageUsesByClass> RecordedEmbeddedImageUses(const GUID& modelGuid) const;
 
     // Textures whose conflicting cook-usage bindings were already reported. A conflict repeats
     // for as long as the content does (every material load binds again, and the ocean declares
@@ -752,6 +902,10 @@ class TextureService
     // the main thread and from ECS extraction workers (DeclareTextureClassification).
     FastHashSet<GUID> m_ReportedUsageConflicts;
     std::mutex m_ReportedUsageConflictsMutex;
+    // Textures that a `linear` declaration made data where they were color, already reported
+    // (ReportColorTurnedIntoData). Each texture warns once per service lifetime.
+    FastHashSet<GUID> m_ReportedColorReads;
+    std::mutex m_ReportedColorReadsMutex;
 
     // Async texture loading pipeline:
     //  1. ScheduleMaterialTextureLoad records the (material, slot, texture)
@@ -777,19 +931,32 @@ class TextureService
     // calls when many materials reference the same texture).
     FastHashSet<GUID> m_TextureLoadsKicked;
     // Live AssetLoadHandle per in-flight load — kept so teardown and eviction can
-    // withdraw the request before its completion callback runs.
+    // withdraw a request whose completion callback has not started.
     FastHashMap<GUID, AssetLoadHandle> m_TextureLoadHandles;
-    // Per-GUID load epoch. Evict bumps this on hot-reload; the upload drain
+    // What a texture load callback reaches this service through: Shutdown and the destructor
+    // clear it (DetachLoadCallbacks), so a callback past its withdrawal check finds no service
+    // instead of a freed one. Its mutex is taken before m_PendingTexturesMutex, never inside it.
+    struct LoadCallbackTarget;
+    std::shared_ptr<LoadCallbackTarget> m_LoadCallbackTarget;
+    void DetachLoadCallbacks();
+    // The load callback's work, run while the callback holds the target's mutex. Any thread.
+    void FinishTextureLoad(const GUID& texGuid, uint32_t capturedEpoch, bool replaces,
+                           Result<SharedPtr<Asset>, AssetError> r);
+    // Per-GUID load epoch. Evict and OnAssetChanged bump this on hot-reload; the upload drain
     // discards results whose captured epoch no longer matches.
     FastHashMap<GUID, uint32_t> m_TextureEpochByGuid;
-    // Cancel flag of each upload job in flight (ScheduleTextureUploadJob), set by Evict,
-    // CancelPendingLoads and Shutdown; the job checks it between its stages. A job holds its own
-    // copy of the pointer, never an element of this map.
-    FastHashMap<GUID, std::shared_ptr<std::atomic<bool>>> m_UploadJobCancels;
-    // Upload jobs still running: DrainUploadJobs waits on it so no job outlives the service.
+    // Cancel flag of each upload job in flight (ScheduleTextureUploadJob) and each embedded load
+    // (ScheduleEmbeddedLoad), set by Evict, CancelPendingLoads and Shutdown; the job checks it between
+    // its stages. A job holds its own copy of the pointer, never an element of this map.
+    UploadCancels m_UploadJobCancels;
+    // Upload jobs and embedded loads still running: DrainUploadJobs waits on it so none outlives the service.
     JobSystem::JobCounter m_UploadJobCounter;
     bool m_UploadJobsEverSubmitted = false; // the pool is touched only once a job ran
     bool m_UploadJobsStopped = false;       // set by DrainUploadJobs; no new job starts
+    // Embedded loads start at the next flush, after every material of a model has bound its images:
+    // the image's key then holds all of its uses, and no cook runs for a key that a later slot replaces.
+    // Render thread.
+    std::vector<EmbeddedTextureLoad> m_DeferredEmbeddedLoads;
 
     // The cutoff-independent alpha fact behind AlphaIsUniformlyOpaque, one decode per texture per
     // load epoch. Stamped with the epoch it was probed at rather than invalidated by Evict, so a
@@ -807,14 +974,19 @@ class TextureService
     // Material<->texture reference tracking for hot-reload propagation:
     //   m_MaterialTextureRefs[matGuid][slotName] = texGuid
     //   m_TextureToMaterialBindings[texGuid] = [(matGuid, slotName), ...]
-    // The reverse map lets Evict find every (material, slot) using a reloaded
-    // texture in O(refs); each bind is cleared to the bindless default and
-    // re-queued so FlushPendingUploads rebinds once the new texture lands.
+    // An embedded image that takes the slot leaves the edge: the document still names the file, so an
+    // edit of the file (OnAssetChanged) or of its import settings (HotSwapTexture) gives it the slot again.
+    // The reverse map finds every (material, slot) that uses a texture in O(refs). A hot swap
+    // repoints each of them. Evict clears each to the bindless default and re-queues its bind, so
+    // FlushPendingUploads rebinds once the new texture lands.
     // The inner map holds one entry per texture slot of one material. It must move without a
     // throw, or each growth of the outer map copies every inner map.
     static_assert(std::is_nothrow_move_constructible_v<FlatMap<StringId, GUID>>);
     FastHashMap<GUID, FlatMap<StringId, GUID>> m_MaterialTextureRefs;
     FastHashMap<GUID, std::vector<std::pair<GUID, StringId>>> m_TextureToMaterialBindings;
+    // Material GUID -> the Mask cutoff of each opacity slot that names a file, kept at its bind as an EmbeddedSlot
+    // keeps its own: a bind without the file's record cannot tag it, so the load after the file comes back does.
+    FastHashMap<GUID, FlatMap<StringId, float>> m_MaskCutoffsByMaterial;
 };
 
 } // namespace Engine::Renderer

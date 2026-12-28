@@ -1,0 +1,750 @@
+{
+  "format": 1,
+  "name": "Audio",
+  "hash": "0x9f19cdb3246e5836",
+  "constants": [],
+  "enums": [
+    {
+      "id": "Audio.AudioAttenuationModel",
+      "name": "AudioAttenuationModel",
+      "cpp": "GameEngine::Audio::Script::AudioAttenuationModel",
+      "header": "Audio/AudioScriptApi.h",
+      "line": 36,
+      "doc": "Distance attenuation curve of a spatialized voice.",
+      "underlying": "UInt8",
+      "values": [
+        {
+          "name": "None",
+          "value": 0
+        },
+        {
+          "name": "Inverse",
+          "value": 1
+        },
+        {
+          "name": "Linear",
+          "value": 2
+        },
+        {
+          "name": "Exponential",
+          "value": 3
+        }
+      ]
+    },
+    {
+      "id": "Audio.AudioBus",
+      "name": "AudioBus",
+      "cpp": "GameEngine::Audio::Script::AudioBus",
+      "header": "Audio/AudioScriptApi.h",
+      "line": 24,
+      "doc": "Mixer bus that a voice routes to and whose volume and meter level can be read.",
+      "underlying": "UInt16",
+      "values": [
+        {
+          "name": "Master",
+          "value": 0
+        },
+        {
+          "name": "Music",
+          "value": 1
+        },
+        {
+          "name": "SFX",
+          "value": 2
+        },
+        {
+          "name": "UI",
+          "value": 3
+        },
+        {
+          "name": "VO",
+          "value": 4
+        },
+        {
+          "name": "Aux",
+          "value": 5
+        }
+      ]
+    }
+  ],
+  "events": [],
+  "functions": [
+    {
+      "id": "Audio.GetAliveVoiceCount",
+      "name": "GetAliveVoiceCount",
+      "cpp": "GameEngine::Audio::Script::GetAliveVoiceCount",
+      "header": "Audio/AudioScriptApi.h",
+      "line": 185,
+      "doc": "Returns the number of currently alive voices (pending, playing, or paused).",
+      "thread": "main",
+      "context": "AudioSystem",
+      "returns": {
+        "kind": "UInt32"
+      },
+      "params": []
+    },
+    {
+      "id": "Audio.GetBusMeterLevel",
+      "name": "GetBusMeterLevel",
+      "cpp": "GameEngine::Audio::Script::GetBusMeterLevel",
+      "header": "Audio/AudioScriptApi.h",
+      "line": 199,
+      "doc": "Returns a mixer bus's meter peak level in [0, 1], or 0 for an unrecognized bus value. The Master meter reads 0 while speaker output is muted.",
+      "thread": "main",
+      "context": "AudioSystem",
+      "returns": {
+        "kind": "Float"
+      },
+      "params": [
+        {
+          "name": "bus",
+          "kind": "Enum",
+          "type": "Audio.AudioBus"
+        }
+      ]
+    },
+    {
+      "id": "Audio.GetBusVolume",
+      "name": "GetBusVolume",
+      "cpp": "GameEngine::Audio::Script::GetBusVolume",
+      "header": "Audio/AudioScriptApi.h",
+      "line": 194,
+      "doc": "Returns a mixer bus's linear volume in [0, 1], or 0 for an unrecognized bus value.",
+      "thread": "main",
+      "context": "AudioSystem",
+      "returns": {
+        "kind": "Float"
+      },
+      "params": [
+        {
+          "name": "bus",
+          "kind": "Enum",
+          "type": "Audio.AudioBus"
+        }
+      ]
+    },
+    {
+      "id": "Audio.GetFalloff",
+      "name": "GetFalloff",
+      "cpp": "GameEngine::Audio::Script::GetFalloff",
+      "header": "Audio/AudioScriptApi.h",
+      "line": 181,
+      "doc": "Returns the sanitized distance falloff of a spatialized voice, or default falloff settings for a 2D voice or an invalid or stale handle.",
+      "thread": "main",
+      "context": "AudioSystem",
+      "returns": {
+        "kind": "Record",
+        "type": "Audio.AudioFalloff"
+      },
+      "params": [
+        {
+          "name": "voice",
+          "kind": "Record",
+          "type": "Audio.AudioVoiceHandle"
+        }
+      ]
+    },
+    {
+      "id": "Audio.GetPan",
+      "name": "GetPan",
+      "cpp": "GameEngine::Audio::Script::GetPan",
+      "header": "Audio/AudioScriptApi.h",
+      "line": 143,
+      "doc": "Returns a voice's current stereo pan in [-1, 1], or 0 for an invalid or stale handle.",
+      "thread": "main",
+      "context": "AudioSystem",
+      "returns": {
+        "kind": "Float"
+      },
+      "params": [
+        {
+          "name": "voice",
+          "kind": "Record",
+          "type": "Audio.AudioVoiceHandle"
+        }
+      ]
+    },
+    {
+      "id": "Audio.GetPitch",
+      "name": "GetPitch",
+      "cpp": "GameEngine::Audio::Script::GetPitch",
+      "header": "Audio/AudioScriptApi.h",
+      "line": 139,
+      "doc": "Returns a voice's current playback rate multiplier, or 0 for an invalid or stale handle.",
+      "thread": "main",
+      "context": "AudioSystem",
+      "returns": {
+        "kind": "Float"
+      },
+      "params": [
+        {
+          "name": "voice",
+          "kind": "Record",
+          "type": "Audio.AudioVoiceHandle"
+        }
+      ]
+    },
+    {
+      "id": "Audio.GetVoiceChannelGains",
+      "name": "GetVoiceChannelGains",
+      "cpp": "GameEngine::Audio::Script::GetVoiceChannelGains",
+      "header": "Audio/AudioScriptApi.h",
+      "line": 157,
+      "doc": "Writes the gain of voice on each output channel (volume x distance gain x pan; no bus volume or mute) and returns the channel count (stereo: 0 left, 1 right), or 0 for a stale handle. A pending, paused or not yet mixed voice reads 0. A playing voice reads the volume and pan set now and the channel gains of the last mixed block: each value is at most one block old (about 11 ms at 48 kHz).",
+      "thread": "main",
+      "context": "AudioSystem",
+      "returns": {
+        "kind": "Int32"
+      },
+      "params": [
+        {
+          "name": "voice",
+          "kind": "Record",
+          "type": "Audio.AudioVoiceHandle"
+        },
+        {
+          "name": "gains",
+          "kind": "Span",
+          "element": {
+            "kind": "Record",
+            "type": "Audio.AudioChannelGain"
+          },
+          "out": true
+        }
+      ]
+    },
+    {
+      "id": "Audio.GetVolume",
+      "name": "GetVolume",
+      "cpp": "GameEngine::Audio::Script::GetVolume",
+      "header": "Audio/AudioScriptApi.h",
+      "line": 135,
+      "doc": "Returns a voice's current linear volume, or 0 for an invalid or stale handle.",
+      "thread": "main",
+      "context": "AudioSystem",
+      "returns": {
+        "kind": "Float"
+      },
+      "params": [
+        {
+          "name": "voice",
+          "kind": "Record",
+          "type": "Audio.AudioVoiceHandle"
+        }
+      ]
+    },
+    {
+      "id": "Audio.IsAlive",
+      "name": "IsAlive",
+      "cpp": "GameEngine::Audio::Script::IsAlive",
+      "header": "Audio/AudioScriptApi.h",
+      "line": 113,
+      "doc": "True while voice refers to a live pending, playing, or paused voice.",
+      "thread": "main",
+      "context": "AudioSystem",
+      "returns": {
+        "kind": "Bool"
+      },
+      "params": [
+        {
+          "name": "voice",
+          "kind": "Record",
+          "type": "Audio.AudioVoiceHandle"
+        }
+      ]
+    },
+    {
+      "id": "Audio.IsMasterMuted",
+      "name": "IsMasterMuted",
+      "cpp": "GameEngine::Audio::Script::IsMasterMuted",
+      "header": "Audio/AudioScriptApi.h",
+      "line": 209,
+      "doc": "True while script master output mute is active (independent of the editor's Audio Enabled toggle).",
+      "thread": "main",
+      "context": "AudioSystem",
+      "returns": {
+        "kind": "Bool"
+      },
+      "params": []
+    },
+    {
+      "id": "Audio.IsPaused",
+      "name": "IsPaused",
+      "cpp": "GameEngine::Audio::Script::IsPaused",
+      "header": "Audio/AudioScriptApi.h",
+      "line": 171,
+      "doc": "True when voice names a live voice that is currently paused.",
+      "thread": "main",
+      "context": "AudioSystem",
+      "returns": {
+        "kind": "Bool"
+      },
+      "params": [
+        {
+          "name": "voice",
+          "kind": "Record",
+          "type": "Audio.AudioVoiceHandle"
+        }
+      ]
+    },
+    {
+      "id": "Audio.IsPlaying",
+      "name": "IsPlaying",
+      "cpp": "GameEngine::Audio::Script::IsPlaying",
+      "header": "Audio/AudioScriptApi.h",
+      "line": 117,
+      "doc": "True while voice is actively playing audio; false while pending, paused, or ended.",
+      "thread": "main",
+      "context": "AudioSystem",
+      "returns": {
+        "kind": "Bool"
+      },
+      "params": [
+        {
+          "name": "voice",
+          "kind": "Record",
+          "type": "Audio.AudioVoiceHandle"
+        }
+      ]
+    },
+    {
+      "id": "Audio.Pause",
+      "name": "Pause",
+      "cpp": "GameEngine::Audio::Script::Pause",
+      "header": "Audio/AudioScriptApi.h",
+      "line": 162,
+      "doc": "Pauses a voice while keeping its playback position and slot alive. A pending voice paused before its clip loads waits until resumed.",
+      "thread": "main",
+      "context": "AudioSystem",
+      "returns": {
+        "kind": "Void"
+      },
+      "params": [
+        {
+          "name": "voice",
+          "kind": "Record",
+          "type": "Audio.AudioVoiceHandle"
+        }
+      ]
+    },
+    {
+      "id": "Audio.Play2D",
+      "name": "Play2D",
+      "cpp": "GameEngine::Audio::Script::Play2D",
+      "header": "Audio/AudioScriptApi.h",
+      "line": 93,
+      "doc": "Starts a clip without a world position (for music or interface audio) and returns its voice handle. Returns an invalid handle (Version 0) when clip is empty or audio cannot start a voice.",
+      "thread": "main",
+      "context": "AudioSystem",
+      "returns": {
+        "kind": "Record",
+        "type": "Audio.AudioVoiceHandle"
+      },
+      "params": [
+        {
+          "name": "clip",
+          "kind": "AssetGuid"
+        },
+        {
+          "name": "options",
+          "kind": "Record",
+          "type": "Audio.AudioPlayOptions",
+          "default": "{}"
+        }
+      ]
+    },
+    {
+      "id": "Audio.Play3D",
+      "name": "Play3D",
+      "cpp": "GameEngine::Audio::Script::Play3D",
+      "header": "Audio/AudioScriptApi.h",
+      "line": 98,
+      "doc": "Starts a spatialized clip at position (world meters) moving at velocity (meters per second). Returns an invalid handle (Version 0) when clip is empty or audio cannot start a voice.",
+      "thread": "main",
+      "context": "AudioSystem",
+      "returns": {
+        "kind": "Record",
+        "type": "Audio.AudioVoiceHandle"
+      },
+      "params": [
+        {
+          "name": "clip",
+          "kind": "AssetGuid"
+        },
+        {
+          "name": "position",
+          "kind": "WorldPosition"
+        },
+        {
+          "name": "velocity",
+          "kind": "Vec3"
+        },
+        {
+          "name": "options",
+          "kind": "Record",
+          "type": "Audio.AudioPlayOptions",
+          "default": "{}"
+        }
+      ]
+    },
+    {
+      "id": "Audio.Resume",
+      "name": "Resume",
+      "cpp": "GameEngine::Audio::Script::Resume",
+      "header": "Audio/AudioScriptApi.h",
+      "line": 167,
+      "doc": "Resumes a paused voice from its paused position. A one-shot that reached its end before pausing is reclaimed instead of restarting.",
+      "thread": "main",
+      "context": "AudioSystem",
+      "returns": {
+        "kind": "Void"
+      },
+      "params": [
+        {
+          "name": "voice",
+          "kind": "Record",
+          "type": "Audio.AudioVoiceHandle"
+        }
+      ]
+    },
+    {
+      "id": "Audio.SetBusVolume",
+      "name": "SetBusVolume",
+      "cpp": "GameEngine::Audio::Script::SetBusVolume",
+      "header": "Audio/AudioScriptApi.h",
+      "line": 190,
+      "doc": "Sets a mixer bus's linear volume in [0, 1], clamped. Ignores unrecognized bus values and non-finite volumes.",
+      "thread": "main",
+      "context": "AudioSystem",
+      "returns": {
+        "kind": "Void"
+      },
+      "params": [
+        {
+          "name": "bus",
+          "kind": "Enum",
+          "type": "Audio.AudioBus"
+        },
+        {
+          "name": "linearVolume",
+          "kind": "Float"
+        }
+      ]
+    },
+    {
+      "id": "Audio.SetEmitter3D",
+      "name": "SetEmitter3D",
+      "cpp": "GameEngine::Audio::Script::SetEmitter3D",
+      "header": "Audio/AudioScriptApi.h",
+      "line": 104,
+      "doc": "Moves a live or pending voice to position (world meters) with velocity (meters per second). Does nothing for an invalid or stale handle.",
+      "thread": "main",
+      "context": "AudioSystem",
+      "returns": {
+        "kind": "Void"
+      },
+      "params": [
+        {
+          "name": "voice",
+          "kind": "Record",
+          "type": "Audio.AudioVoiceHandle"
+        },
+        {
+          "name": "position",
+          "kind": "WorldPosition"
+        },
+        {
+          "name": "velocity",
+          "kind": "Vec3"
+        }
+      ]
+    },
+    {
+      "id": "Audio.SetFalloff",
+      "name": "SetFalloff",
+      "cpp": "GameEngine::Audio::Script::SetFalloff",
+      "header": "Audio/AudioScriptApi.h",
+      "line": 176,
+      "doc": "Sets the distance falloff of a spatialized voice after sanitizing out-of-range values. Ignores 2D voices, stale handles, and falloffs whose MinDistance is not finite and above 0.",
+      "thread": "main",
+      "context": "AudioSystem",
+      "returns": {
+        "kind": "Void"
+      },
+      "params": [
+        {
+          "name": "voice",
+          "kind": "Record",
+          "type": "Audio.AudioVoiceHandle"
+        },
+        {
+          "name": "falloff",
+          "kind": "Record",
+          "type": "Audio.AudioFalloff"
+        }
+      ]
+    },
+    {
+      "id": "Audio.SetMasterMuted",
+      "name": "SetMasterMuted",
+      "cpp": "GameEngine::Audio::Script::SetMasterMuted",
+      "header": "Audio/AudioScriptApi.h",
+      "line": 205,
+      "doc": "Silences all speaker output without stopping voices, changing bus volumes, or muting output capture. In the editor, this mute is separate from the Audio Enabled toggle: it cannot unmute speakers that the toggle muted, and it clears when play mode ends.",
+      "thread": "main",
+      "context": "AudioSystem",
+      "returns": {
+        "kind": "Void"
+      },
+      "params": [
+        {
+          "name": "muted",
+          "kind": "Bool"
+        }
+      ]
+    },
+    {
+      "id": "Audio.SetPan",
+      "name": "SetPan",
+      "cpp": "GameEngine::Audio::Script::SetPan",
+      "header": "Audio/AudioScriptApi.h",
+      "line": 131,
+      "doc": "Sets stereo pan from -1 (left) to 1 (right), clamped, for non-spatialized voices. Spatialized voices, non-finite values, and stale handles are ignored.",
+      "thread": "main",
+      "context": "AudioSystem",
+      "returns": {
+        "kind": "Void"
+      },
+      "params": [
+        {
+          "name": "voice",
+          "kind": "Record",
+          "type": "Audio.AudioVoiceHandle"
+        },
+        {
+          "name": "pan",
+          "kind": "Float"
+        }
+      ]
+    },
+    {
+      "id": "Audio.SetPitch",
+      "name": "SetPitch",
+      "cpp": "GameEngine::Audio::Script::SetPitch",
+      "header": "Audio/AudioScriptApi.h",
+      "line": 126,
+      "doc": "Sets a voice's playback rate multiplier where 1 is the original rate. Non-positive values, non-finite values, and stale handles are ignored.",
+      "thread": "main",
+      "context": "AudioSystem",
+      "returns": {
+        "kind": "Void"
+      },
+      "params": [
+        {
+          "name": "voice",
+          "kind": "Record",
+          "type": "Audio.AudioVoiceHandle"
+        },
+        {
+          "name": "pitch",
+          "kind": "Float"
+        }
+      ]
+    },
+    {
+      "id": "Audio.SetVolume",
+      "name": "SetVolume",
+      "cpp": "GameEngine::Audio::Script::SetVolume",
+      "header": "Audio/AudioScriptApi.h",
+      "line": 121,
+      "doc": "Sets a voice's linear gain; a change ramps over 8 ms, and the start volume does not ramp. Negative values clamp to 0; non-finite values and stale handles are ignored.",
+      "thread": "main",
+      "context": "AudioSystem",
+      "returns": {
+        "kind": "Void"
+      },
+      "params": [
+        {
+          "name": "voice",
+          "kind": "Record",
+          "type": "Audio.AudioVoiceHandle"
+        },
+        {
+          "name": "linearVolume",
+          "kind": "Float"
+        }
+      ]
+    },
+    {
+      "id": "Audio.Stop",
+      "name": "Stop",
+      "cpp": "GameEngine::Audio::Script::Stop",
+      "header": "Audio/AudioScriptApi.h",
+      "line": 109,
+      "doc": "Stops a voice and frees its slot. Does nothing for an invalid or stale handle.",
+      "thread": "main",
+      "context": "AudioSystem",
+      "returns": {
+        "kind": "Void"
+      },
+      "params": [
+        {
+          "name": "voice",
+          "kind": "Record",
+          "type": "Audio.AudioVoiceHandle"
+        }
+      ]
+    }
+  ],
+  "handles": [],
+  "records": [
+    {
+      "id": "Audio.AudioChannelGain",
+      "name": "AudioChannelGain",
+      "cpp": "GameEngine::Audio::Script::AudioChannelGain",
+      "header": "Audio/AudioScriptApi.h",
+      "line": 147,
+      "doc": "The gain of one output channel, as GetVoiceChannelGains writes it.",
+      "size": 4,
+      "align": 4,
+      "fields": [
+        {
+          "name": "Gain",
+          "doc": "Linear gain: 1 plays the clip at its recorded level on this channel, and 0 is silence.",
+          "kind": "Float",
+          "offset": 0,
+          "default": "0"
+        }
+      ]
+    },
+    {
+      "id": "Audio.AudioFalloff",
+      "name": "AudioFalloff",
+      "cpp": "GameEngine::Audio::Script::AudioFalloff",
+      "header": "Audio/AudioScriptApi.h",
+      "line": 58,
+      "doc": "Distance attenuation settings of a spatialized voice; 2D voices ignore them. Distances are in world units from the listener.",
+      "size": 16,
+      "align": 4,
+      "fields": [
+        {
+          "name": "Model",
+          "doc": "Attenuation curve applied between MinDistance and MaxDistance.",
+          "kind": "Enum",
+          "type": "Audio.AudioAttenuationModel",
+          "offset": 0,
+          "default": "Inverse"
+        },
+        {
+          "name": "MinDistance",
+          "doc": "Distance inside which the voice plays at full volume; must be finite and greater than 0.",
+          "kind": "Float",
+          "offset": 4,
+          "default": "1"
+        },
+        {
+          "name": "MaxDistance",
+          "doc": "Distance past which attenuation holds constant; raised to at least MinDistance.",
+          "kind": "Float",
+          "offset": 8,
+          "default": "10000"
+        },
+        {
+          "name": "Rolloff",
+          "doc": "Steepness multiplier for the attenuation curve; clamped to at least 0.",
+          "kind": "Float",
+          "offset": 12,
+          "default": "1"
+        }
+      ]
+    },
+    {
+      "id": "Audio.AudioPlayOptions",
+      "name": "AudioPlayOptions",
+      "cpp": "GameEngine::Audio::Script::AudioPlayOptions",
+      "header": "Audio/AudioScriptApi.h",
+      "line": 72,
+      "doc": "Options that configure a voice when Play2D or Play3D starts it.",
+      "size": 32,
+      "align": 4,
+      "fields": [
+        {
+          "name": "Volume",
+          "doc": "Linear gain multiplier, at least 0; non-finite values use 1.",
+          "kind": "Float",
+          "offset": 0,
+          "default": "1"
+        },
+        {
+          "name": "Pitch",
+          "doc": "Playback rate multiplier where 1 is the recording's own rate; non-positive and non-finite values use 1.",
+          "kind": "Float",
+          "offset": 4,
+          "default": "1"
+        },
+        {
+          "name": "Pan",
+          "doc": "Stereo pan from -1 (left) to 1 (right), clamped; non-finite values use 0; non-spatialized voices only.",
+          "kind": "Float",
+          "offset": 8,
+          "default": "0"
+        },
+        {
+          "name": "Loop",
+          "doc": "True to repeat the clip until stopped.",
+          "kind": "Bool",
+          "offset": 12,
+          "default": "false"
+        },
+        {
+          "name": "Spatialized",
+          "doc": "True to spatialize a voice started through Play2D.",
+          "kind": "Bool",
+          "offset": 13,
+          "default": "false"
+        },
+        {
+          "name": "Bus",
+          "doc": "Mixer bus that receives the voice; unrecognized values route to Master.",
+          "kind": "Enum",
+          "type": "Audio.AudioBus",
+          "offset": 14,
+          "default": "Master"
+        },
+        {
+          "name": "Falloff",
+          "doc": "Distance attenuation curve and distances; applies to spatialized voices only.",
+          "kind": "Record",
+          "type": "Audio.AudioFalloff",
+          "offset": 16
+        }
+      ]
+    },
+    {
+      "id": "Audio.AudioVoiceHandle",
+      "name": "AudioVoiceHandle",
+      "cpp": "GameEngine::Audio::Script::AudioVoiceHandle",
+      "header": "Audio/AudioScriptApi.h",
+      "line": 47,
+      "doc": "Identifies a playing or pending audio voice. A default handle has Version 0 and names no voice. Reusing a freed slot advances Version so a handle from an ended voice stays stale.",
+      "size": 8,
+      "align": 4,
+      "fields": [
+        {
+          "name": "Index",
+          "doc": "Zero-based slot index in the voice pool.",
+          "kind": "UInt32",
+          "offset": 0,
+          "default": "0"
+        },
+        {
+          "name": "Version",
+          "doc": "Slot generation when the voice was created; 0 means no voice.",
+          "kind": "UInt32",
+          "offset": 4,
+          "default": "0"
+        }
+      ]
+    }
+  ]
+}

@@ -6,7 +6,7 @@ namespace GameEngine
 {
 namespace
 {
-// The target stays below 1 until ready: 1 means ready to show.
+// The bar stays below 1 until ready: 1 means ready to show.
 constexpr double kTargetBeforeReady = 0.99;
 // An estimate that grows by more than this share from one frame to the next moves the target's
 // line to start at the displayed value.
@@ -23,14 +23,14 @@ SceneLoadProgress::SceneLoadProgress(Clock::time_point start) : m_Start(start), 
     m_Window.push_back({.Time = start, .Progress = 0.0});
 }
 
-void SceneLoadProgress::Update(Clock::time_point now, double secondsRemaining, bool ready)
+void SceneLoadProgress::Update(Clock::time_point now, double secondsRemaining, Stage stage)
 {
     if (m_Ready)
         return;
     if (!m_ProgressShown && now - m_Start >= kBarDelay &&
         Seconds(now - m_Start) + secondsRemaining >= Seconds(kBarMinTotal))
         m_ProgressShown = true;
-    if (ready)
+    if (stage == Stage::Ready)
     {
         // The speed limit applies only before ready, so the bar is 1 in the frame the load is ready.
         m_Ready = true;
@@ -47,7 +47,8 @@ void SceneLoadProgress::Update(Clock::time_point now, double secondsRemaining, b
     // The window's front holds the value the bar had kSpeedWindow ago.
     while (m_Window.size() > 1 && m_Window[1].Time <= now - kSpeedWindow)
         m_Window.pop_front();
-    const double limit = m_Window.front().Progress + kSpeedLimit;
+    const double limit = std::min(m_Window.front().Progress + kSpeedLimit,
+                                  stage == Stage::Reading ? kMostWhileReading : kTargetBeforeReady);
     m_Progress = std::max(m_Progress, std::min(Target(now, secondsRemaining), limit));
     m_Window.push_back({.Time = now, .Progress = m_Progress});
 }
@@ -58,6 +59,6 @@ double SceneLoadProgress::Target(Clock::time_point now, double secondsRemaining)
     const double total = elapsed + secondsRemaining;
     if (total <= 0.0)
         return m_BaseProgress;
-    return std::min(kTargetBeforeReady, m_BaseProgress + (1.0 - m_BaseProgress) * elapsed / total);
+    return m_BaseProgress + (1.0 - m_BaseProgress) * elapsed / total;
 }
 } // namespace GameEngine

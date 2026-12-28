@@ -1,0 +1,159 @@
+/* The provider button (ProviderButton.cpp) and its menu (ProviderMenu.uxml). The panel's sheet
+   gives the button its place on the prompt bar (#PromptProviderButton in PromptPanel.css). */
+
+/* The state dot before the button's text. */
+.provider-button-dot {
+	margin-right: 6px;
+}
+
+/* The caret after the text (the theme's .dropdown-chevron draws it). */
+.provider-button-caret {
+	margin-left: 6px;
+}
+
+/* The caret while the menu is open, in the place of the theme's .dropdown-chevron: the same glyph,
+   size and opacity, turned half a turn. The glyph's ink sits below the middle of its box, so the
+   turn also moves it 1px down: the open ink then lies on the closed ink's rows. */
+.provider-button-caret-open {
+	width: 8px;
+	height: 8px;
+	min-width: 8px;
+	min-height: 8px;
+	flex-shrink: 0;
+	background-image: url("editor:Icons/dropdownsmall.svg");
+	background-size: contain;
+	background-repeat: no-repeat;
+	background-position: center;
+	opacity: 0.55;
+	transform: translateY(1px) rotate(180deg);
+}
+
+/* The button's text stays on one line; past the last of its shorter texts it is cut at its end. */
+.provider-button-label {
+	flex-shrink: 1;
+	min-width: 0;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+/* A zero-size anchor at the panel's origin that gives the menu a coordinate space (a full-size
+   box would count every press in the panel as inside it). */
+.provider-menu {
+	position: absolute;
+	left: 0;
+	top: 0;
+	width: 0;
+	height: 0;
+	pointer-events: none;
+}
+
+/* The menu's width; ProviderMenu.cpp places the panel by it before its first layout. */
+.provider-menu-panel {
+	position: absolute;
+	width: 320px;
+	pointer-events: auto;
+}
+
+.provider-menu-header {
+	margin-top: 0;
+}
+
+.provider-menu-list {
+	display: flex;
+	flex-direction: column;
+	border-radius: var(--ui_radius_sm);
+}
+
+.provider-menu-row {
+	display: flex;
+	flex-direction: row;
+	align-items: center;
+	gap: 6px;
+	height: 26px;
+	padding: 0 6px;
+	border-radius: var(--ui_radius_sm);
+	cursor: pointer;
+}
+
+.provider-menu-row:hover {
+	background-color: var(--ui_color_bg_hover);
+}
+
+/* The row Up and Down moved to; Enter picks it. */
+.provider-menu-row-highlighted {
+	background-color: var(--ui_color_bg_selected);
+}
+
+/* The chosen provider's check mark; the other rows keep its room empty. */
+.provider-menu-row-mark {
+	width: 12px;
+	height: 12px;
+	flex-shrink: 0;
+	background-size: contain;
+	background-repeat: no-repeat;
+	background-position: center;
+}
+
+.provider-menu-row-chosen-mark {
+	background-image: url("editor:Icons/checked.svg");
+	background-image-tint: var(--ui_color_text);
+}
+
+.provider-menu-row-label {
+	flex-grow: 1;
+	white-space: nowrap;
+}
+
+.provider-menu-row-word {
+	font-size: var(--ui_font_size_small);
+	color: var(--ui_color_text_dim);
+	white-space: nowrap;
+}
+
+.provider-menu-separator {
+	height: 1px;
+	flex-shrink: 0;
+	background-color: var(--ui_color_border_subtle);
+}
+
+/* The model and effort rows: the theme's popover rows with a label column narrow enough for
+   "Model" and "Effort", the model control and the slider taking the rest, and the effort's
+   label in a column as wide as "Extra high". */
+.provider-menu-row-name {
+	width: 48px;
+}
+
+.provider-menu-model {
+	flex-grow: 1;
+	min-width: 0;
+}
+
+.provider-menu-effort-value {
+	width: 64px;
+	font-size: var(--ui_font_size_small);
+}
+
+/* The effort slider's two ends named under its track. */
+.provider-menu-effort-ends {
+	flex-direction: row;
+	justify-content: space-between;
+}
+
+.provider-menu-caption {
+	font-size: var(--ui_font_size_small);
+	color: var(--ui_color_text_dim);
+}
+
+/* The chosen provider's state sentence, wrapped, beside its dot and Check setup. */
+.provider-menu-state {
+	flex-grow: 1;
+	flex-shrink: 1;
+	min-width: 0;
+	white-space: normal;
+	font-size: var(--ui_font_size_small);
+}
+
+.provider-menu-action {
+	flex-shrink: 0;
+}

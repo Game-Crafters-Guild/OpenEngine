@@ -19,6 +19,7 @@
 #include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h"
 #include "ECS/World.h"
+#include "Scene/PrefabAuthoring.h"
 
 namespace GameEngine::Editor
 {
@@ -36,22 +37,22 @@ class ReparentReorderEntitiesCommand final : public IEditorCommand
     // The per-entity state a move changes; captured by the hierarchy helpers that perform the move.
     using EntityState = HierarchyEntityState;
 
-    /// `moved` holds the entities the user moved; `before` and `after` also hold the siblings the move renumbered.
+    /// `moved` holds the entities the user moved; `states` also holds the siblings the move renumbered.
     ReparentReorderEntitiesCommand(std::string name,
                                   ECS::World* world,
                                   EditorChangeNotifications* notifications,
                                   std::span<const ECS::EntityHandle> moved,
-                                  std::vector<EntityState> before,
-                                  std::vector<EntityState> after)
+                                  HierarchyMoveStates states)
         : m_Name(std::move(name))
         , m_World(world)
         , m_Notifications(notifications)
-        , m_Before(std::move(before))
-        , m_After(std::move(after))
+        , m_States(std::move(states))
     {
         if (!m_World)
             return;
-        m_Reparented = HistoryValueFormatter::ObjectList(EntityRootDisplayNames(*m_World, ReparentedEntities()));
+        const std::vector<ECS::EntityHandle> reparented = ReparentedEntities();
+        m_Reparented = HistoryValueFormatter::ObjectList(EntityRootDisplayNames(*m_World, reparented));
+        Scene::HoldPrefabsOf(*m_World, m_States.PartsBefore);
         m_Reordered = HistoryValueFormatter::ObjectList(EntityRootDisplayNames(*m_World, moved));
     }
 
@@ -66,22 +67,35 @@ class ReparentReorderEntitiesCommand final : public IEditorCommand
     }
     void Do() override { Redo(); }
 
-    // Some Windows headers define `Undo` macros that also interfere with qualified enum values.
-    // The change notification kind is best-effort; use Commit for both directions for now.
-    void Undo() override { ApplyStates(m_Before, /*kind=*/EditorChangeNotifications::ChangeKind::Commit); }
-    void Redo() override { ApplyStates(m_After, /*kind=*/EditorChangeNotifications::ChangeKind::Commit); }
+    void Undo() override
+    {
+        if (!m_World)
+            return;
+        ApplyStates(m_States.Before);
+        Scene::RestorePartPlaces(*m_World, m_States.PartsBefore);
+        NotifyWorldStructure(m_Notifications, m_World);
+    }
+    void Redo() override
+    {
+        if (!m_World)
+            return;
+        ApplyStates(m_States.After);
+        NotifyWorldStructure(m_Notifications, m_World);
+    }
 
   private:
     // The entities whose parent differs between the states before and after the move.
     std::vector<ECS::EntityHandle> ReparentedEntities() const
     {
         std::vector<ECS::EntityHandle> entities;
-        for (const EntityState& after : m_After)
+        for (const EntityState& after : m_States.After)
         {
-            const auto before = std::find_if(m_Before.begin(), m_Before.end(), [&after](const EntityState& state)
-                                             { return state.entity == after.entity; });
-            const ECS::EntityHandle oldParent = before != m_Before.end() && before->hadParent ? before->parent.Entity
-                                                                                              : ECS::EntityHandle{};
+            const auto before =
+                std::find_if(m_States.Before.begin(), m_States.Before.end(),
+                             [&after](const EntityState& state) { return state.entity == after.entity; });
+            const ECS::EntityHandle oldParent = before != m_States.Before.end() && before->hadParent
+                                                    ? before->parent.Entity
+                                                    : ECS::EntityHandle{};
             const ECS::EntityHandle newParent = after.hadParent ? after.parent.Entity : ECS::EntityHandle{};
             if (oldParent != newParent)
                 entities.push_back(after.entity);
@@ -89,11 +103,8 @@ class ReparentReorderEntitiesCommand final : public IEditorCommand
         return entities;
     }
 
-    void ApplyStates(const std::vector<EntityState>& states, EditorChangeNotifications::ChangeKind kind)
+    void ApplyStates(const std::vector<EntityState>& states)
     {
-        if (!m_World)
-            return;
-
         for (const auto& s : states)
         {
             if (!s.entity.IsValid() || !m_World->IsValid(s.entity))
@@ -120,14 +131,6 @@ class ReparentReorderEntitiesCommand final : public IEditorCommand
             if (s.hadTransform)
                 m_World->AddComponentImmediate(s.entity, s.transform);
         }
-
-        if (m_Notifications)
-        {
-            EditorChangeNotifications::WorldStructureChangedEvent e{};
-            e.world = m_World;
-            e.kind = kind;
-            m_Notifications->NotifyWorldStructureChanged(e);
-        }
     }
 
   private:
@@ -136,8 +139,7 @@ class ReparentReorderEntitiesCommand final : public IEditorCommand
     std::string m_Reordered;
     ECS::World* m_World = nullptr;                       // not owned
     EditorChangeNotifications* m_Notifications = nullptr; // not owned
-    std::vector<EntityState> m_Before;
-    std::vector<EntityState> m_After;
+    HierarchyMoveStates m_States;
 };
 
 } // namespace GameEngine::Editor

@@ -105,6 +105,18 @@ TEST_F(PhysicsBoxOverlapTests, LowPadBelowRemotePeakOnSameHeightfieldIsClear)
     EXPECT_TRUE(hits.empty());
 }
 
+TEST_F(PhysicsBoxOverlapTests, TheIgnoredBodyIsPassedThrough)
+{
+    const auto self = Box({0, 0, 0}, {.5f, .5f, .5f}, 1);
+    const auto other = Box({.6f, 0, 0}, {.5f, .5f, .5f}, 2);
+    BoxOverlapQuery query = Query();
+    ASSERT_TRUE(world->BoxOverlap(query, hits));
+    EXPECT_EQ(hits.size(), 2u);
+    query.filter.ignoredBody = self;
+    ASSERT_TRUE(world->BoxOverlap(query, hits));
+    Only(other, 2);
+}
+
 TEST_F(PhysicsBoxOverlapTests, ActualTerrainPenetrationStillHits)
 {
     const auto terrain = Terrain(4);

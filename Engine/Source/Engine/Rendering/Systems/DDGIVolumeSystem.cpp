@@ -1,5 +1,6 @@
 #include "ECSModules/Rendering/Systems/DDGIVolumeSystem.h"
 
+#include "Components/OneOfMany.h"
 #include "Components/Rendering/DDGIVolume.h"
 #include "Components/Transform.h"
 #include "ECS/Components.h"
@@ -33,34 +34,30 @@ DDGIVolumeDesc DDGIVolumeSystem::ResolveActiveVolume(ECS::World& world)
 {
     Components::DDGIVolume comp{};
     Components::WorldTransform xform{};
-    bool found = false;
-    int count = 0;
+    Components::OneOfMany active(world);
 
     world.Query<ECS::Read<Components::DDGIVolume>, ECS::Read<Components::WorldTransform>>()
-        .Each([&](ECS::EntityHandle /*e*/, const Components::DDGIVolume& v,
+        .Each([&](ECS::EntityHandle entity, const Components::DDGIVolume& v,
                  const Components::WorldTransform& wt)
         {
-            ++count;
-            if (found)
+            if (!active.Offer(entity))
                 return;
             comp = v;
             xform = wt;
-            found = true;
         });
 
-    if (count > 1)
+    if (active.Count() > 1)
     {
         static bool warnedMultiple = false;
         if (!warnedMultiple)
         {
-            LOG_WARNING("Multiple enabled DDGIVolume components found ({}). Only the first will be used.",
-                       count);
+            LOG_WARNING("{}", Components::OneOfManyWarning(world, active, "DDGI Volume components are on"));
             warnedMultiple = true;
         }
     }
 
     DDGIVolumeDesc desc{};  // default: Enabled=false -> DDGIProbeFeature declares nothing
-    if (!found)
+    if (!active.Entity().IsValid())
         return desc;
 
     // The center is the WorldTransform's translation column. Size comes from

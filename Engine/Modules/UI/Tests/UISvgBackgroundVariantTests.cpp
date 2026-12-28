@@ -1,4 +1,5 @@
 #include "FixedScalePlatform.h"
+#include "LogCapture.h"
 #include "SvgBackgroundRaster.h"
 #include "UIPixelReadback.h"
 #include "UIRgTestHarness.h"
@@ -8,6 +9,7 @@
 #include "Assets/TextureAsset.h"
 #include "FileSystem/FileReadQueue.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "Logger/Logger.h"
 #include "Rendering/Core/CommandList.h"
 #include "UI/Parsers/CSSParser.h"
 #include "UI/Parsers/XMLParser.h"
@@ -24,6 +26,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <string>
 #include <thread>
@@ -33,6 +36,28 @@ using namespace GameEngine;
 
 namespace
 {
+
+// The most paints that a wait for a worker job runs before it fails.
+constexpr int kMaxWaitPaints = 2000;
+// The longest wait for one worker job before a test fails.
+constexpr std::chrono::seconds kMaxJobWait{30};
+// Paints that must start no load once a failed image is settled.
+constexpr int kSettledPaints = 120;
+constexpr const char* kFailedLoadSubject = "UI: background image";
+constexpr const char* kFailedLoadResult = "it stays blank";
+
+bool IsFailedLoadReport(const std::string& line)
+{
+    return line.find(kFailedLoadSubject) != std::string::npos && line.find(kFailedLoadResult) != std::string::npos;
+}
+
+// The captured lines that report a background image as blank. A worker logs
+// while its load runs, so read them only when no load is in flight.
+int CountFailedLoadReports(const std::vector<std::string>& lines)
+{
+    Logger::Log::Flush();
+    return static_cast<int>(std::count_if(lines.begin(), lines.end(), IsFailedLoadReport));
+}
 
 // A 16 x 16 icon: the common editor icon size, drawn at several sizes below.
 constexpr const char* kWhiteSvg =
@@ -153,11 +178,17 @@ struct SvgIconFixture
 
     std::vector<UI::SvgRasterSize> Sizes() const { return Ui->BackgroundImages().SvgSizesForTesting(Guid); }
 
+    // The asset load failed and its completion ran: nothing is in flight.
+    bool LoadHasFailed() const
+    {
+        return Assets.IsLoadSuppressed(Guid) && Ui->BackgroundImages().PendingCount() == 0;
+    }
+
     // Paints until the size is baked and bound, or gives up: the bake is a
     // worker job that lands through the dispatcher on a later Update.
     bool WaitForVariant(UI::SvgRasterSize size)
     {
-        for (int frame = 0; frame < 2000; ++frame)
+        for (int frame = 0; frame < kMaxWaitPaints; ++frame)
         {
             Frame();
             for (const UI::SvgRasterSize baked : Sizes())
@@ -376,7 +407,7 @@ TEST(UISvgBackgroundVariants, OnlyTheSizeAResizeRestsOnBakes)
     EXPECT_EQ(fx.Ui->BackgroundImages().PendingCount(), 0u) << "nothing bakes while the size moves";
 
     // Rest on 17 px, painting only what the manager itself asks for.
-    for (int frame = 0; frame < 2000 && fx.Sizes().size() < 2; ++frame)
+    for (int frame = 0; frame < kMaxWaitPaints && fx.Sizes().size() < 2; ++frame)
     {
         fx.Ui->Update(1.0f / 60.0f, /*interactive=*/false);
         DriveUiRender(*fx.Ui, *fx.Rg);
@@ -424,7 +455,7 @@ TEST(UISvgBackgroundVariants, TwoNewSizesOfOneSvgBothBake)
     fx.SetSizeClass("s20");
     fx.Twin->RemoveClass("t16");
     fx.Twin->AddClass("t24");
-    for (int frame = 0; frame < 2000 && fx.Sizes().size() < 3; ++frame)
+    for (int frame = 0; frame < kMaxWaitPaints && fx.Sizes().size() < 3; ++frame)
     {
         fx.Ui->Update(1.0f / 60.0f, /*interactive=*/false);
         DriveUiRender(*fx.Ui, *fx.Rg);
@@ -479,7 +510,7 @@ TEST(UISvgBackgroundVariants, ReloadEvictsEveryRungAndRebakesTheNewSource)
     fx.Texture->Unload();
     ASSERT_TRUE(fx.Texture->Load());
     fx.Assets.GetEventDispatcher().DispatchEvent(
-        AssetEvent(AssetEventType::AssetReloaded, fx.Guid, AssetType::Texture, fx.SvgPath.string()));
+        AssetEvent(AssetEventType::AssetReloaded, fx.Guid, AssetType::Texture, fx.SvgPath));
     fx.Ui->Update(0.0f, /*interactive=*/false);
     EXPECT_TRUE(fx.Sizes().empty()) << "the reload drops every size";
 
@@ -522,7 +553,7 @@ TEST(UISvgBackgroundVariants, ABakeOfTheSourceBeforeAReloadIsDropped)
     fx.Texture->Unload();
     ASSERT_TRUE(fx.Texture->Load());
     fx.Assets.GetEventDispatcher().DispatchEvent(
-        AssetEvent(AssetEventType::AssetReloaded, fx.Guid, AssetType::Texture, fx.SvgPath.string()));
+        AssetEvent(AssetEventType::AssetReloaded, fx.Guid, AssetType::Texture, fx.SvgPath));
     fx.Ui->Update(0.0f, /*interactive=*/false);
 
     // The white bake runs now and its completion is drained without a paint.
@@ -558,31 +589,65 @@ TEST(UISvgBackgroundVariants, AutoSizeIsTheIntrinsicSizeAtTheContentScale)
 }
 
 // An SVG that never yields a source (a malformed file here; a build without
-// ThorVG in general) must not be asked for again every paint: the request
-// settles with nothing in flight and no raster, and the tree stops churning.
+// ThorVG in general) is reported once and not asked for again: after the
+// report no paint starts a load, and no raster is left.
 TEST(UISvgBackgroundVariants, UnloadableSvgSettlesWithoutRetrying)
 {
     Rendering::IDevice* device = SharedHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No device";
+    std::vector<std::string> logLines;
+    TestLog::ScopedLogCapture logCapture(&logLines);
     SvgIconFixture fx(1.0f);
     ASSERT_TRUE(fx.Build(device, "ui_svg_variants_unloadable", 1.0f, "<svg this is not an svg", /*preload=*/false));
 
+    // The first paint starts the SVG source load on a pool worker. The test joins
+    // that load, so a slow worker cannot fail the wait, and no paint runs into
+    // BeginUpload's 5 s re-issue window.
     fx.SetSizeClass("s16");
-    for (int i = 0; i < 120; ++i)
+    fx.Frame();
+    ASSERT_EQ(fx.Ui->BackgroundImages().PendingCount(), 1u);
+
+    auto loadDone = std::make_shared<std::promise<void>>();
+    std::future<void> loadFuture = loadDone->get_future();
+    const AssetLoadHandle loadHandle =
+        fx.Assets.LoadAsset(fx.Guid, [loadDone](Result<SharedPtr<Asset>, AssetError>) { loadDone->set_value(); });
+    ASSERT_TRUE(loadHandle.Future.has_value());
+    ASSERT_EQ(loadHandle.Future->wait_for(kMaxJobWait), std::future_status::ready)
+        << "the SVG source load did not finish";
+    ASSERT_EQ(loadFuture.wait_for(kMaxJobWait), std::future_status::ready)
+        << "the load callback did not run";
+    ASSERT_TRUE(fx.Assets.IsLoadSuppressed(fx.Guid));
+
+    // The source-load callback posts its result to the UI dispatcher. That post can
+    // land after the join when the load finished first: drain it without a paint.
+    fx.Ui->Update(0.0f, /*interactive=*/false);
+    const auto drainDeadline = std::chrono::steady_clock::now() + kMaxJobWait;
+    while (fx.Ui->BackgroundImages().PendingCount() > 0 && std::chrono::steady_clock::now() < drainDeadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        fx.Ui->Update(0.0f, /*interactive=*/false);
+    }
+    ASSERT_TRUE(fx.LoadHasFailed()) << "the source-load completion did not drain";
+
+    // One paint asks for the suppressed raster. The next update drains it, marks the
+    // entry failed and logs the one report.
+    fx.Frame();
+    fx.Frame();
+    ASSERT_TRUE(fx.LoadHasFailed());
+    ASSERT_EQ(CountFailedLoadReports(logLines), 1);
+
+    int paintsThatLoad = 0;
+    for (int frame = 0; frame < kSettledPaints; ++frame)
     {
         fx.Frame();
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (fx.Ui->BackgroundImages().PendingCount() > 0)
+            ++paintsThatLoad;
     }
-    // A paint may have just re-asked the raster path; its completion lands on
-    // the next drain, so drain without painting before reading the count.
-    for (int i = 0; i < 10; ++i)
-    {
-        fx.Ui->Update(1.0f / 60.0f, /*interactive=*/false);
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    }
+    EXPECT_EQ(paintsThatLoad, 0);
+    EXPECT_EQ(CountFailedLoadReports(logLines), 1);
     EXPECT_TRUE(fx.Sizes().empty());
-    EXPECT_EQ(fx.Ui->BackgroundImages().PendingCount(), 0u);
 }
 
 // The cache's byte budget counts every size, not one texture per asset. A

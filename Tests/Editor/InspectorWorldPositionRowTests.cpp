@@ -31,16 +31,8 @@ namespace
 // A position 300 km out that a 32-bit float cannot hold: the float spacing there is 31 mm.
 constexpr Mathematics::WorldPosition kFarPosition{300000.1234, -2.5, 299999.875};
 
+using EditorTesting::CollectAll;
 using EditorTesting::FindFirst;
-
-template <class T>
-void CollectAll(UIElement& element, std::vector<T*>& out)
-{
-    if (auto* found = dynamic_cast<T*>(&element))
-        out.push_back(found);
-    for (const auto& child : element.GetChildren())
-        CollectAll(*child, out);
-}
 
 class InspectorWorldPositionRowTest : public ::testing::Test
 {

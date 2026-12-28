@@ -4,6 +4,8 @@
 
 #include "Logger/Logger.h"
 
+#include <utility>
+
 namespace GameEngine
 {
 namespace Rendering
@@ -18,7 +20,9 @@ namespace
 // in the segment's indirect command buffer, and writes the execution range the
 // render encoder runs. Pipeline state and buffer bindings are inherited from
 // the render encoder, so a command carries only its draw arguments and the
-// index buffer address.
+// index buffer address. A segment with an arguments address has no commands:
+// its records become the arguments of as many indirect draws, and a record that
+// is not drawn becomes a draw of nothing.
 constexpr const char* kTranslateSource = R"(
 #include <metal_stdlib>
 using namespace metal;
@@ -45,6 +49,7 @@ struct Segment
     device const uint* count;
     device const uint* indices;
     device ExecutionRange* range;
+    device DrawRecord* arguments;
     uint firstCommand;
     uint maxDrawCount;
     uint firstRecord;
@@ -87,6 +92,16 @@ kernel void ge_translate_indirect_count(device const Translation& translation [[
     device const Segment& segment = translation.segments[segmentIndex];
     const uint callDrawCount = min(*segment.count, segment.maxDrawCount);
     const uint drawCount = min(max(callDrawCount, segment.firstRecord) - segment.firstRecord, segment.commandCount);
+    if (segment.arguments != nullptr)
+    {
+        for (uint i = lane; i < segment.commandCount; i += laneCount)
+        {
+            segment.arguments[i] =
+                i < drawCount ? *reinterpret_cast<device const DrawRecord*>(segment.records + i * segment.recordStride)
+                              : DrawRecord{0u, 0u, 0u, 0, 0u};
+        }
+        return;
+    }
     if (lane == 0u)
     {
         *segment.range = ExecutionRange{segment.firstCommand, drawCount};
@@ -126,11 +141,6 @@ MetalIndirectCountResources::MetalIndirectCountResources(MTL::Device* device) : 
 
 MetalIndirectCountResources::~MetalIndirectCountResources()
 {
-    Shutdown();
-    // Arena destructors release their pages; the pool outlives every command
-    // buffer that used them (the device waits for idle before destroying it).
-    m_FreeArenas.clear();
-    m_Arenas.clear();
     if (m_TranslatePipeline != nullptr)
     {
         m_TranslatePipeline->release();
@@ -141,32 +151,16 @@ MetalIndirectCountResources::~MetalIndirectCountResources()
         m_CommandPageDesc->release();
         m_CommandPageDesc = nullptr;
     }
-    if (m_ResidencySet != nullptr)
-    {
-        m_ResidencySet->release();
-        m_ResidencySet = nullptr;
-    }
 }
 
-bool MetalIndirectCountResources::Initialize(const std::vector<MTL::CommandQueue*>& queues)
+bool MetalIndirectCountResources::Initialize()
 {
-    MTL::ResidencySetDescriptor* setDesc = MTL::ResidencySetDescriptor::alloc()->init();
-    setDesc->setLabel(NS::String::string("GE Indirect Count Commands", NS::UTF8StringEncoding));
-    NS::Error* error = nullptr;
-    m_ResidencySet = m_Device->newResidencySet(setDesc, &error);
-    setDesc->release();
-    if (m_ResidencySet == nullptr)
+    MetalIndirectCommandArena* first = AcquireArena();
+    if (first == nullptr)
     {
-        Logger::Log::Error("MetalIndirectCountResources: residency set creation failed ({}); "
-                           "DrawIndexedIndirectCount needs macOS 15 or later",
-                           error != nullptr ? error->localizedDescription()->utf8String() : "unknown error");
         return false;
     }
-    for (MTL::CommandQueue* queue : queues)
-    {
-        queue->addResidencySet(m_ResidencySet);
-    }
-    m_Queues = queues;
+    ReleaseArena(first);
 
     // Commands inherit the render encoder's pipeline state and every buffer
     // binding (argument buffers, vertex buffers, push constants), so they bind
@@ -178,19 +172,6 @@ bool MetalIndirectCountResources::Initialize(const std::vector<MTL::CommandQueue
     m_CommandPageDesc->setMaxVertexBufferBindCount(0);
     m_CommandPageDesc->setMaxFragmentBufferBindCount(0);
     return true;
-}
-
-void MetalIndirectCountResources::Shutdown()
-{
-    if (m_ResidencySet == nullptr)
-    {
-        return;
-    }
-    for (MTL::CommandQueue* queue : m_Queues)
-    {
-        queue->removeResidencySet(m_ResidencySet);
-    }
-    m_Queues.clear();
 }
 
 MTL::ComputePipelineState* MetalIndirectCountResources::GetTranslatePipeline()
@@ -236,7 +217,18 @@ MetalIndirectCommandArena* MetalIndirectCountResources::AcquireArena()
         m_FreeArenas.pop_back();
         return arena;
     }
-    m_Arenas.push_back(std::make_unique<MetalIndirectCommandArena>(*this));
+    MTL::ResidencySetDescriptor* desc = MTL::ResidencySetDescriptor::alloc()->init();
+    desc->setLabel(NS::String::string("GE Indirect Count Commands", NS::UTF8StringEncoding));
+    NS::Error* error = nullptr;
+    auto set = NS::TransferPtr(m_Device->newResidencySet(desc, &error));
+    desc->release();
+    if (!set)
+    {
+        Logger::Log::Error("MetalIndirectCountResources: residency set creation failed: {}",
+                           error != nullptr ? error->localizedDescription()->utf8String() : "unknown error");
+        return nullptr;
+    }
+    m_Arenas.push_back(std::make_unique<MetalIndirectCommandArena>(*this, std::move(set)));
     return m_Arenas.back().get();
 }
 
@@ -249,6 +241,14 @@ void MetalIndirectCountResources::ReleaseArena(MetalIndirectCommandArena* arena)
     arena->Reset();
     std::lock_guard<std::mutex> lock(m_Mutex);
     m_FreeArenas.push_back(arena);
+}
+
+void MetalIndirectCountResources::NotePassRecordSlots(uint32_t slots)
+{
+    uint32_t most = m_MostPassRecordSlots.load(std::memory_order_relaxed);
+    while (most < slots && !m_MostPassRecordSlots.compare_exchange_weak(most, slots, std::memory_order_relaxed))
+    {
+    }
 }
 
 MTL::IndirectCommandBuffer* MetalIndirectCountResources::CreateCommandPage(uint32_t commandCapacity)
@@ -271,7 +271,6 @@ MTL::IndirectCommandBuffer* MetalIndirectCountResources::CreateCommandPage(uint3
     }
     m_CommandPagesMade.fetch_add(1, std::memory_order_relaxed);
     page->setLabel(NS::String::string("GE Indirect Count Commands", NS::UTF8StringEncoding));
-    MakeResident(page);
     return page;
 }
 
@@ -289,7 +288,6 @@ MTL::Buffer* MetalIndirectCountResources::CreateUploadPage(size_t bytes)
     }
     m_UploadPagesMade.fetch_add(1, std::memory_order_relaxed);
     page->setLabel(NS::String::string("GE Indirect Count Tables", NS::UTF8StringEncoding));
-    MakeResident(page);
     return page;
 }
 
@@ -297,15 +295,6 @@ void MetalIndirectCountResources::SetPageLimitsForTests(const PageLimits& limits
 {
     m_CommandPageLimit.store(limits.CommandPages, std::memory_order_relaxed);
     m_UploadPageLimit.store(limits.UploadPages, std::memory_order_relaxed);
-}
-
-void MetalIndirectCountResources::MakeResident(const MTL::Allocation* allocation)
-{
-    // Committed at once: the command buffer that triggered the allocation is
-    // still recording, so the commit lands before that command buffer's.
-    std::lock_guard<std::mutex> lock(m_Mutex);
-    m_ResidencySet->addAllocation(allocation);
-    m_ResidencySet->commit();
 }
 
 } // namespace Rendering

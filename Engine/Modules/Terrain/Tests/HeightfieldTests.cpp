@@ -4,10 +4,13 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
+#include <bit>
 #include <cmath>
-#include <filesystem>
-#include <fstream>
+#include <cstring>
 #include <set>
+#include <span>
+#include <vector>
 
 using namespace GameEngine;
 using namespace GameEngine::Terrain;
@@ -82,13 +85,12 @@ TEST(HeightfieldTests, SampleBilinearTexel_TexelOutsideTheFieldReadsTheEdgeSampl
 
 namespace
 {
-std::filesystem::path WriteTempRawU16(const char* name, const uint16* samples, std::size_t count)
+// The bytes of a raw .r16 file that holds `samples`.
+std::vector<uint8> RawU16Bytes(std::span<const uint16> samples)
 {
-    const auto path = std::filesystem::temp_directory_path() / name;
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    out.write(reinterpret_cast<const char*>(samples),
-              static_cast<std::streamsize>(count * sizeof(uint16)));
-    return path;
+    std::vector<uint8> bytes(samples.size_bytes());
+    std::memcpy(bytes.data(), samples.data(), bytes.size());
+    return bytes;
 }
 } // namespace
 
@@ -96,38 +98,24 @@ TEST(HeightfieldTests, LoadFromRawUInt16_NormalizesSamples)
 {
     // Row-major (z * width + x): (0,0)=0, (1,0)=65535, (0,1)=32768, (1,1)=16384.
     const uint16 samples[4] = {0, 65535, 32768, 16384};
-    const auto path = WriteTempRawU16("ge_heightfield_rawu16_load.r16", samples, 4);
 
     HeightfieldData hf;
-    ASSERT_TRUE(hf.LoadFromRawUInt16(path, 2, 2));
+    ASSERT_TRUE(hf.LoadFromRawUInt16(RawU16Bytes(samples), 2, 2));
     EXPECT_EQ(hf.GetWidth(), 2u);
     EXPECT_EQ(hf.GetHeight(), 2u);
     EXPECT_FLOAT_EQ(hf.GetSample(0, 0), 0.0f);
     EXPECT_FLOAT_EQ(hf.GetSample(1, 0), 1.0f);
     EXPECT_FLOAT_EQ(hf.GetSample(0, 1), 32768.0f / 65535.0f);
     EXPECT_FLOAT_EQ(hf.GetSample(1, 1), 16384.0f / 65535.0f);
-
-    std::filesystem::remove(path);
 }
 
 TEST(HeightfieldTests, LoadFromRawUInt16_ShortFileFails)
 {
     const uint16 samples[2] = {1, 2};
-    const auto path = WriteTempRawU16("ge_heightfield_rawu16_short.r16", samples, 2);
 
     HeightfieldData hf;
-    EXPECT_FALSE(hf.LoadFromRawUInt16(path, 2, 2)); // needs 4 samples, file has 2
+    EXPECT_FALSE(hf.LoadFromRawUInt16(RawU16Bytes(samples), 2, 2)); // needs 4 samples, file has 2
     EXPECT_TRUE(hf.IsEmpty());
-
-    std::filesystem::remove(path);
-}
-
-TEST(HeightfieldTests, LoadFromRawUInt16_MissingFileFails)
-{
-    HeightfieldData hf;
-    const auto path = std::filesystem::temp_directory_path() / "ge_heightfield_rawu16_missing.r16";
-    std::filesystem::remove(path);
-    EXPECT_FALSE(hf.LoadFromRawUInt16(path, 2, 2));
 }
 
 TEST(HeightfieldTests, ComputeNormal_FlatTerrain)
@@ -241,6 +229,28 @@ TEST(HeightfieldTests, WorldSpaceNoiseFarFromTheOriginKeepsItsMillimeterDetail)
         EXPECT_GE(DistinctNoiseValuesOverOneMeter(anchor), kMinDistinct) << "anchor " << anchor << " m";
 }
 
+// The row crosses cell boundaries in both directions and repeats a clamped page edge.
+TEST(HeightfieldTests, AWorldNoiseRowMatchesIndividualSamplesAcrossCellsAndOctaves)
+{
+    const TerrainNoiseStack stack = TerrainNoiseStack::ForTerrainSize(16384.0f, TerrainNoiseStack::kRuggedGain);
+    const TerrainNoiseFrame frame(stack, {6371328.0f, -6371328.0f});
+    constexpr std::array kPositions{-500.25f, -500.25f, -498.0f, -1.0f, 0.0f, 0.125f, 31.25f, 510.0f, -2.0f};
+    std::array<float32, kPositions.size()> row{};
+    for (const float32 band : {0.0f, 15.625f, 31.5f, 4096.0f})
+    {
+        constexpr float32 kWorldZ = -133.75f;
+        ASSERT_TRUE(SampleWorldSpaceNoiseRow(frame, kPositions, kWorldZ, band, row));
+        for (std::size_t i = 0; i < row.size(); ++i)
+        {
+            const float32 expected = SampleWorldSpaceNoise(frame, {kPositions[i], kWorldZ}, band);
+            EXPECT_EQ(std::bit_cast<uint32>(row[i]), std::bit_cast<uint32>(expected)) << i << " at band " << band;
+        }
+    }
+    const auto before = row;
+    EXPECT_FALSE(SampleWorldSpaceNoiseRow(frame, {}, 0.0f, 0.0f, row));
+    EXPECT_EQ(row, before);
+}
+
 // A default frame is the world frame of the default stack: it holds an anchor for each of the stack's octaves.
 TEST(HeightfieldTests, ADefaultNoiseFrameSamplesAsTheWorldFrameOfTheDefaultStack)
 {
@@ -261,4 +271,20 @@ TEST(HeightfieldTests, FillRegionWithNoise_ClampsOutOfRangeRegion)
     for (uint32 z = 0; z < 17; ++z)
         for (uint32 x = 0; x < 17; ++x)
             EXPECT_EQ(region.GetSample(x, z), full.GetSample(x, z));
+}
+
+TEST(HeightfieldTests, NoiseRegionsEntirelyBeforeEitherAxisLeaveTheFieldUntouched)
+{
+    HeightfieldData field(3, 3, -1.0f);
+    for (const bool beforeX : {true, false})
+    {
+        const int32 maxX = beforeX ? -2 : 1;
+        const int32 maxZ = beforeX ? 1 : -2;
+        field.FillRegionWithNoise(4.0f, 1.0f, -3, -3, maxX, maxZ);
+        field.FillRegionWithNoiseWorldSpace(TerrainNoiseStack{}, 0.0f, 0.0f, 0.0f, 0.0f, 2.0f, 2.0f,
+                                            -3, -3, maxX, maxZ, 0.0f);
+    }
+    for (uint32 z = 0; z < field.GetHeight(); ++z)
+        for (uint32 x = 0; x < field.GetWidth(); ++x)
+            EXPECT_EQ(field.GetSample(x, z), -1.0f);
 }

@@ -37,9 +37,28 @@ namespace GameEngine.Scripting
     }
 
     /// <summary>
+    /// One target slot of a ParticleEmitter3D.
+    /// </summary>
+    [StructLayout(LayoutKind.Explicit, Size = 8)]
+    [BuiltInComponent("GameEngine::Components::ParticleTarget")]
+    public partial struct ParticleTarget
+    {
+        /// <summary>
+        /// Creates the value with the engine's defaults.
+        /// </summary>
+        public ParticleTarget()
+        {
+            this = global::GameEngine.ECS.ComponentType<ParticleTarget>.Default;
+        }
+
+        [FieldOffset(0)]
+        public Entity Entity;
+    }
+
+    /// <summary>
     /// A particle emitter: when and how fast its simulation runs. What the particles do is the processor stack asset it references; how they draw is the entity's ParticleRenderer.
     /// </summary>
-    [StructLayout(LayoutKind.Explicit, Size = 84)]
+    [StructLayout(LayoutKind.Explicit, Size = 116)]
     [BuiltInComponent("GameEngine::Components::ParticleEmitter3D")]
     public partial struct ParticleEmitter3D : IComponent
     {
@@ -96,6 +115,15 @@ namespace GameEngine.Scripting
 
         [FieldOffset(52)]
         public SubEmittersArray SubEmitters;
+
+        [InlineArray(4)]
+        public struct TargetsArray
+        {
+            private ParticleTarget m_Element;
+        }
+
+        [FieldOffset(84)]
+        public TargetsArray Targets;
     }
 
     /// <summary>

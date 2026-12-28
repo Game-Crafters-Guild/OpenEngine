@@ -1,6 +1,7 @@
 #include "PhysicsECS/PhysicsWorldSettingsHelpers.h"
 
 #include "Components/Name.h"
+#include "Components/OneOfMany.h"
 #include "ECS/ECSTemplates.h"
 #include "Logger/Logger.h"
 
@@ -15,27 +16,18 @@ PhysicsWorldSettingsUpsertResult UpsertPhysicsWorldSettingsComponent(
 {
     PhysicsWorldSettingsUpsertResult r{};
 
-    ECS::EntityHandle first{};
-
-    world.Query<ECS::Read<GameEngine::Components::PhysicsWorldSettingsComponent>>().Each(
-        [&](ECS::EntityHandle e, const GameEngine::Components::PhysicsWorldSettingsComponent& /*c*/)
-        {
-            ++r.foundCount;
-            if (!first.IsValid())
-                first = e;
-        });
-
+    const Components::OneOfMany found = Components::FindOneOfMany<Components::PhysicsWorldSettingsComponent>(world);
+    r.foundCount = static_cast<int>(found.Count());
     if (r.foundCount > 1)
     {
-        Logger::Log::Warning(
-            "[PhysicsECS] Multiple PhysicsWorldSettingsComponent found ({}); updating/using the first one encountered",
-            r.foundCount);
+        Logger::Log::Warning("[PhysicsECS] {}",
+                             Components::OneOfManyWarning(world, found, "Physics World Settings components are on"));
     }
 
-    if (first.IsValid())
+    if (found.Entity().IsValid())
     {
-        r.entity = first;
-        if (auto* c = world.GetComponentForWrite<GameEngine::Components::PhysicsWorldSettingsComponent>(first))
+        r.entity = found.Entity();
+        if (auto* c = world.GetComponentForWrite<GameEngine::Components::PhysicsWorldSettingsComponent>(r.entity))
         {
             // Always update; this is called during initialization paths where caller intends
             // these settings to become authoritative defaults (unless overridden elsewhere).

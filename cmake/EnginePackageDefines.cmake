@@ -1,8 +1,8 @@
 # The compile defines an engine package's native module is built with, derived
 # from the package manifests exactly as the runtime derives them — the shipped
-# prebuilt's engine_abi marker is a hash over this list, and the editor compiles
+# prebuilt's mark holds a hash over this list, and the editor compiles
 # the same module with the list it derives itself, so the two must agree
-# character for character AND in order (HashEngineAbiInputs chains them).
+# character for character AND in order (HashPackageDefinitions).
 #
 # The two rules mirrored here, both in Engine/:
 #   - PackageDefine (Assets/Packages/PackageResolver.cpp): "GE_PACKAGE_" + the

@@ -61,6 +61,9 @@ public:
     // Clears outBodies first.
     virtual void GetDynamicBodiesInAABB(const WorldBox& worldBox, std::vector<BodyBounds>& outBodies) const = 0;
 
+    // See PhysicsWorld::GetMovingBodyPoses. SetBodyTransform records each body it moves for it.
+    virtual uint32 GetMovingBodyPoses(std::vector<BodyPose>& outBodies, MovedBodyRecord record) = 0;
+
     // The distance in meters at which two bodies start a contact. A body placed this far
     // above a surface comes to rest on it.
     virtual float32 GetContactDistance() const = 0;
@@ -71,6 +74,7 @@ public:
     virtual bool IsBodyValid(BodyHandle body) const = 0;
 
     virtual Transform GetBodyTransform(BodyHandle body) const = 0;
+    virtual WorldBox GetBodyBounds(BodyHandle body) const = 0;
     virtual void SetBodyTransform(BodyHandle body, const Transform& transform, ActivationMode activation) = 0;
     virtual void MoveKinematic(BodyHandle body, const Transform& target, float32 deltaTime) = 0;
 
@@ -100,12 +104,15 @@ public:
 
     virtual Transform GetCharacterTransform(CharacterHandle character) const = 0;
     virtual void SetCharacterPosition(CharacterHandle character, const WorldPosition& position) = 0;
+    virtual void SetCharacterRotation(CharacterHandle character, const Quaternion& rotation) = 0;
 
     virtual Vector3 GetCharacterLinearVelocity(CharacterHandle character) const = 0;
     virtual void SetCharacterLinearVelocity(CharacterHandle character, const Vector3& velocity) = 0;
 
     virtual bool IsCharacterGrounded(CharacterHandle character) const = 0;
     virtual Vector3 GetCharacterGroundNormal(CharacterHandle character) const = 0;
+    virtual Vector3 GetCharacterGroundVelocity(CharacterHandle character) const = 0;
+    virtual uint64 GetCharacterGroundUserData(CharacterHandle character) const = 0;
 
     // Queries
     virtual bool RayCast(const RayCastQuery& query, RayCastResult& outResult) const = 0;

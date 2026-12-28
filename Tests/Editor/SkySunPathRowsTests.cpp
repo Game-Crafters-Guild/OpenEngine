@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include "Components/Rendering/Light.h"
 #include "Components/Rendering/SkyEnvironment.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
@@ -14,6 +15,7 @@
 #include "Sky/SkySun/SkySunPathCaptions.h"
 #include "Sky/SkySun/SkySunPathRows.h"
 #include "UI/Controls/CollapsibleInfoCard.h"
+#include "UI/Controls/CurveField.h"
 #include "UI/Controls/FloatField.h"
 #include "UI/Controls/IntField.h"
 #include "UI/Controls/Label.h"
@@ -474,4 +476,28 @@ TEST_F(SkySunPathRowsTests, TheCustomHintSaysAStillSunDoesNotMove)
     TypeAndCommit(*noon, "60");
     EXPECT_EQ(hint->GetFullText(),
               "The sun circles the axis once a day, and at 12:00 it stands where Height at noon puts it.");
+}
+
+// Changing the atmosphere aerosol preset invalidates the Over the day preview cache and rebuilds
+// the curve with the hazier slant-path attenuation.
+TEST_F(SkySunPathRowsTests, ChangingAerosolPresetRebuildsTheOverTheDayCurvePreview)
+{
+    const ECS::EntityHandle sun = World.CreateEntity();
+    Components::Light light{};
+    light.Type = Components::LightType::Directional;
+    light.Intensity = 100000.0f;
+    light.IntensityUnit = Components::LightUnit::Lux;
+    World.AddComponentImmediate(sun, light);
+
+    Build(Components::SkyEnvironment{});
+    auto* graph = FieldUnder<CurveField>(Root);
+    ASSERT_NE(graph, nullptr);
+    ASSERT_EQ(graph->GetKeys().size(), 97u);
+    const float crispMorning = graph->GetKeys()[8u * 4u].Value;
+
+    World.GetComponentForWrite<Components::SkyEnvironment>(Sky)->AerosolPreset = Rendering::SkyAerosolPreset::Hazy;
+    Poll();
+    ASSERT_EQ(graph->GetKeys().size(), 97u);
+    const float hazyMorning = graph->GetKeys()[8u * 4u].Value;
+    EXPECT_LT(hazyMorning, crispMorning);
 }

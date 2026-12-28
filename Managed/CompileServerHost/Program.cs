@@ -120,10 +120,12 @@ internal class Program
 
 	/// <summary>
 	/// Discovers and loads IIncrementalGenerator instances from the SourceGenerators
-	/// subdirectory next to the engine binaries or this process.
+	/// subdirectory next to the engine binaries or this process. A DLL that does not load gives no
+	/// generators and the error that fails the compile; the next compile reads the folder again.
 	/// </summary>
-	private static IIncrementalGenerator[] TryLoadGenerators(string? engineBinDir)
+	private static IIncrementalGenerator[] LoadGenerators(string? engineBinDir, out Diagnostic? failure)
 	{
+		failure = null;
 		string cacheKey = engineBinDir ?? "<none>";
 		if (s_GeneratorsByBinDir.TryGetValue(cacheKey, out var cached))
 			return cached;
@@ -160,9 +162,14 @@ internal class Program
 						}
 					}
 				}
-				catch
+				catch (Exception exception)
 				{
-					// Skip assemblies that fail to load.
+					// The exception of a constructor arrives inside a TargetInvocationException.
+					Exception cause = exception is TargetInvocationException { InnerException: { } inner } ? inner : exception;
+					failure = new Diagnostic("Error", "GE0053", dll, 0, 0,
+						$"The source generator '{Path.GetFileName(dll)}' did not load ({cause.GetType().Name}: {cause.Message}). " +
+						"The assembly would have no systems and no component schemas. Build or install the engine again.");
+					return Array.Empty<IIncrementalGenerator>();
 				}
 			}
 
@@ -179,6 +186,15 @@ internal class Program
 			s_GeneratorsByBinDir[cacheKey] = loaded;
 		return loaded;
 	}
+
+	// Roslyn reports a source generator that threw, in its start (CS8784) or in a run (CS8785), as a warning only, and
+	// the assembly then has nothing of what that generator makes. The generated C# projects raise the same codes
+	// (Engine/Include/Scripting/ScriptGeneratorFailures.h).
+	private static readonly ImmutableDictionary<string, ReportDiagnostic> s_GeneratorFailuresAreErrors =
+		ImmutableDictionary<string, ReportDiagnostic>.Empty
+			.Add("CS8784", ReportDiagnostic.Error)
+			.Add("CS8785", ReportDiagnostic.Error);
+
 	private static readonly Dictionary<string, WorkspaceState> s_Workspaces = new(StringComparer.OrdinalIgnoreCase);
 
 	private static string s_ServerVersion = GameEngine.CompileServerHost.CompileServerBuildInfo.Version;
@@ -1123,12 +1139,14 @@ internal class Program
 					references: refs,
 					options: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, optimizationLevel: OptimizationLevel.Debug, concurrentBuild: true, warningLevel: 4,
 						allowUnsafe: request.AllowUnsafe,
+						specificDiagnosticOptions: s_GeneratorFailuresAreErrors,
 						nullableContextOptions: request.Nullable ? NullableContextOptions.Enable : NullableContextOptions.Disable)
 				);
 
 				// Run source generators (EntitySystemGenerator, etc.)
 				// Resolve engineBinDir for generator discovery (may already be computed above).
 				ImmutableArray<Microsoft.CodeAnalysis.Diagnostic> generatorDiagnostics = ImmutableArray<Microsoft.CodeAnalysis.Diagnostic>.Empty;
+				Diagnostic? loadFailure = null;
 				{
 					string? genBinDir = request.EngineBinDir;
 					if (string.IsNullOrEmpty(genBinDir))
@@ -1144,7 +1162,7 @@ internal class Program
 
 					if (ws.Driver is null)
 					{
-						var generators = TryLoadGenerators(genBinDir);
+						var generators = LoadGenerators(genBinDir, out loadFailure);
 						if (generators.Length > 0)
 							ws.Driver = CSharpGeneratorDriver.Create(
 								generators.Select(g => g.AsSourceGenerator()).ToArray(),
@@ -1155,6 +1173,11 @@ internal class Program
 						ws.Driver = ws.Driver.RunGeneratorsAndUpdateCompilation(
 							compilation, out var updatedCompilation, out generatorDiagnostics);
 						compilation = (CSharpCompilation)updatedCompilation;
+
+						// A driver keeps the state that made its generator throw, and it reports a generator that
+						// failed to start one time only. The next compile starts with a new driver.
+						if (generatorDiagnostics.Any(d => s_GeneratorFailuresAreErrors.ContainsKey(d.Id)))
+							ws.Driver = null;
 					}
 				}
 
@@ -1173,6 +1196,8 @@ internal class Program
 				var errs = diags.Where(d => d.Severity == DiagnosticSeverity.Error)
 					.Select(d => new Diagnostic("Error", d.Id, d.Location.SourceTree?.FilePath ?? request.ProjectRoot ?? string.Empty, d.Location.GetLineSpan().StartLinePosition.Line + 1, d.Location.GetLineSpan().StartLinePosition.Character + 1, d.GetMessage()))
 					.ToArray();
+				if (loadFailure is not null)
+					errs = errs.Prepend(loadFailure).ToArray();
 
 				// When duplicate-attribute errors occur (CS0579), log the full set of input
 				// files for diagnostics so the native side can see exactly what was compiled.
@@ -1196,7 +1221,8 @@ internal class Program
 				// whose generator errored — just missing whatever that generator would have
 				// contributed. Gating only on emitResult.Success would ship a "successful" build
 				// with the [ModuleInitializer] registrations absent, so a generator error fails
-				// the compile exactly like a compiler error does. Warnings stay warnings.
+				// the compile exactly like a compiler error does, and so does a generator that threw
+				// (s_GeneratorFailuresAreErrors) or did not load (LoadGenerators). Warnings stay warnings.
 				bool success = emitResult.Success && errs.Length == 0;
 
 				byte[]? peBytes = null, pdbBytes = null;

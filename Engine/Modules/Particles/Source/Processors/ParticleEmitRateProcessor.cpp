@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 
 GE_REFLECT(GameEngine::Particles::ParticleEmitRateParameters, Driver, InputMinimum, InputMaximum, Rate);
 
@@ -52,6 +53,15 @@ double Emit(const ParticleEmissionContext& context)
                                              ParticleRandom(context.Seed, 0, context.ProcessorId, kRateStream));
     return std::max(0.0f, rate) * context.Duration;
 }
+
+// A rate that no curve drives and no range can take above 0 never spawns; any other rate can spawn at once.
+double NextEmission(const ParticleEmissionContext& context)
+{
+    const ParticleValue& rate = static_cast<const Parameters*>(context.Parameters)->Rate;
+    if (!rate.UsesCurve() && rate.Minimum <= 0.0f && rate.Maximum <= 0.0f)
+        return std::numeric_limits<double>::infinity();
+    return context.Begin;
+}
 } // namespace
 
 ParticleProcessorDescriptor MakeEmitRateProcessorDescriptor()
@@ -67,6 +77,7 @@ ParticleProcessorDescriptor MakeEmitRateProcessorDescriptor()
     descriptor.DefaultStage = ParticleStage::Emission;
     descriptor.Validate = Validate;
     descriptor.Emit = Emit;
+    descriptor.NextEmission = NextEmission;
     BindParticleParameters<Parameters>(descriptor, kFields);
     return descriptor;
 }

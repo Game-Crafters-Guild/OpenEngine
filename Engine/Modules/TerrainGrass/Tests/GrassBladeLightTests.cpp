@@ -4,11 +4,6 @@
 // blade base takes (Includes/terrain_grass_canopy.glsl). The blocks are extracted verbatim at build
 // time (ExtractShaderBlock.cmake) and compiled here through GlslShim.h, so an edit to a shader is an
 // edit to what these tests measure.
-//
-// Three properties are under test. A sunlit face reflects the authored colour, whatever the
-// translucency. A blade lit from behind never sends more light toward the viewer than the same blade
-// lit from the front. And a fixture blade seen against a low sun reads brighter at its tip than at
-// its root, where an opaque blade reads darker at its tip.
 
 #include <gtest/gtest.h>
 
@@ -32,6 +27,7 @@ using GameEngine::GlslShim::max;
 using GameEngine::GlslShim::min;
 using GameEngine::GlslShim::pow;
 using GameEngine::GlslShim::smoothstep;
+using std::sqrt;
 // The lighting model's own constant, declared beside the block in standard_pbr.glsl.
 const float GE_PI = 3.14159265359f;
 #include "GrassDiffuseTransmissionExtracted.h"
@@ -74,12 +70,207 @@ vec3 NearFace(const vec3& albedo, float transmission, float NdotL)
 // face's light from a light behind it.
 namespace
 {
-float LeafLuma(const Shader::GrassLeafLight& leaf, float NdotL)
+float LeafLuma(const Shader::GrassLeafLight& leaf, float NdotL, float meanLength = 1.0f)
 {
-    return Luma(NearFace(leaf.Albedo, leaf.FarFaceShare, NdotL)
-                + Shader::GE_DiffuseTransmissionFarFace(leaf.FarFaceAlbedo, leaf.FarFaceShare, NdotL));
+    const vec3 up(0.0f, 1.0f, 0.0f);
+    const vec3 light(std::sqrt(std::max(0.0f, 1.0f - NdotL * NdotL)), NdotL, 0.0f);
+    const auto projected = Shader::GE_ThinLayerCosines(up, up, 1.0f, meanLength, light);
+    return Luma(NearFace(leaf.Albedo, leaf.FarFaceShare, projected.x)
+                + Shader::GE_ProjectedTransmission(leaf.FarFaceAlbedo, leaf.FarFaceShare, projected.y));
 }
 } // namespace
+
+TEST(GrassBladeLight, BlendHeightControlsNearLightAndRespectsTheDistanceFade)
+{
+    constexpr float meadow = 1.0f / 0.75f;
+    EXPECT_FLOAT_EQ(Shader::GrassBladeLightWeight(0.0f, meadow, 0.0f), 0.0f);
+    EXPECT_FLOAT_EQ(Shader::GrassBladeLightWeight(0.5f, meadow, 0.0f), 20.0f / 27.0f);
+    EXPECT_FLOAT_EQ(Shader::GrassBladeLightWeight(0.75f, meadow, 0.0f), 1.0f);
+    EXPECT_FLOAT_EQ(Shader::GrassBladeLightWeight(0.5f, 1.0f, 0.0f), 0.5f);
+    EXPECT_FLOAT_EQ(Shader::GrassBladeLightWeight(0.75f, 1.0f, 0.0f), 0.84375f);
+    EXPECT_FLOAT_EQ(Shader::GrassBladeLightWeight(1.0f, 1.0f, 0.0f), 1.0f);
+    EXPECT_FLOAT_EQ(Shader::GrassBladeLightWeight(1.0f, meadow, 0.8f), 0.2f);
+    EXPECT_FLOAT_EQ(Shader::GrassBladeLightWeight(1.0f, 1.0f, 1.0f), 0.0f);
+}
+
+// Meadow, close up. The ground sees the sun and the whole leaf sees it from behind.
+// Averaging these directions first invents a third surface edge-on to the sun.
+TEST(GrassBladeLight, TheGroundAndTheLeafKeepTheirOwnLightAcrossTheHandover)
+{
+    const vec3 ground(0.0f, 1.0f, 0.0f);
+    const vec3 blade = Shader::normalize(vec3(0.0f, -0.15f, 1.0f));
+    const vec3 sun = Shader::normalize(vec3(-0.107f, 0.586f, -0.803f));
+    constexpr float length = 0.96f;
+    for (const float weight : {0.0f, 0.1f, 0.4f, 0.5f, 0.75f, 1.0f})
+    {
+        const auto projected = Shader::GE_ThinLayerCosines(ground, blade, weight, length, sun);
+        const float front = Shader::GE_ThinFaceCosine(Shader::dot(blade, sun), length);
+        const float back = Shader::GE_ThinFaceCosine(-Shader::dot(blade, sun), length);
+        EXPECT_NEAR(projected.x, (1.0f - weight) * sun.y + weight * front, 1e-6f);
+        EXPECT_NEAR(projected.y, weight * back, 1e-6f);
+        EXPECT_GT(projected.x + 0.3f * projected.y, 0.25f);
+        const auto reversed = Shader::GE_ThinLayerCosines(ground, blade, weight, length, sun * -1.0f);
+        EXPECT_NEAR(reversed.x, weight * back, 1e-6f);
+        EXPECT_NEAR(reversed.y, weight * front, 1e-6f);
+    }
+}
+
+// Across one blade the sun moves from the near face to the far face. A pair of clamped
+// cosines pinches both lobes to zero at grazing and changes the slope in a single pixel.
+TEST(GrassBladeLight, ALeafScattersContinuouslyAcrossTheSunTerminator)
+{
+    for (const float translucency : {0.0f, 0.35f, 0.7f, 1.0f})
+    {
+        const auto leaf = Shader::GrassBladeLeafLight(kTip, kBacklight, translucency, 0.5f);
+        const float length = Shader::GrassBladeMeanNormalLength(0.5f);
+        const float full = LeafLuma(leaf, 1.0f, length);
+        const float center = LeafLuma(leaf, 0.0f, length);
+        const float step = 0.005f;
+        const float left = center - LeafLuma(leaf, -step, length);
+        const float right = LeafLuma(leaf, step, length) - center;
+        EXPECT_GT(center, 0.04f * full);
+        EXPECT_LT(center, 0.25f * full);
+        EXPECT_NEAR(left, right, 0.05f * step * full);
+    }
+}
+
+TEST(GrassBladeLight, TheNormalSpreadKeepsTheGroundAndPreservesTheProjectedAreaDifference)
+{
+    EXPECT_EQ(Shader::GrassBladeMeanNormalLength(0.0f), 1.0f);
+    for (const float weight : {0.0f, 0.25f, 0.5f, 1.0f})
+    {
+        const float length = Shader::GrassBladeMeanNormalLength(weight);
+        for (int i = -100; i <= 100; ++i)
+        {
+            const float cosine = static_cast<float>(i) / 100.0f;
+            const float front = Shader::GE_ThinFaceCosine(cosine, length);
+            const float back = Shader::GE_ThinFaceCosine(-cosine, length);
+            EXPECT_NEAR(front - back, cosine * length, 1e-6f);
+            EXPECT_GE(front, 0.0f);
+            EXPECT_LE(front + back, 1.0f);
+            if (weight == 0.0f)
+                EXPECT_EQ(front, std::max(cosine, 0.0f));
+        }
+    }
+}
+
+// A texture's U follows the width, including the atlas mirror. V grows toward the root.
+// Looking through the card reverses its normal, while its printed pattern stays in place.
+TEST(GrassBladeLight, AMappedBladeFollowsTheAtlasOnBothFaces)
+{
+    const vec3 spine(0.0f, 1.0f, 0.0f);
+    for (bool front : {false, true})
+    {
+        const vec3 n(0.0f, 0.0f, front ? 1.0f : -1.0f);
+        for (float uSign : {-1.0f, 1.0f})
+        {
+            const vec3 texel(0.48f, 0.36f, 0.8f);
+            const vec3 mapped = Shader::GrassMappedBladeNormal(n, spine, front, uSign, texel, 1.0f);
+            EXPECT_NEAR(mapped.x, 0.48f * uSign, 1e-6f);
+            EXPECT_NEAR(mapped.y, -0.36f, 1e-6f);
+            EXPECT_NEAR(mapped.z, 0.8f * n.z, 1e-6f);
+        }
+    }
+}
+
+// A card bending about X keeps its width along X, even near horizontal.
+TEST(GrassBladeLight, AMappedBladeKeepsItsTextureFrameThroughABend)
+{
+    const vec3 texel(0.6f, 0.0f, 0.8f);
+    for (float y : {0.9499f, 0.9501f})
+    {
+        const float z = std::sqrt(1.0f - y * y);
+        const vec3 n(0.0f, y, z);
+        const vec3 spine(0.0f, z, -y);
+        const vec3 mapped = Shader::GrassMappedBladeNormal(n, spine, true, 1.0f, texel, 1.0f);
+        EXPECT_NEAR(mapped.x, 0.6f, 1e-6f);
+        EXPECT_NEAR(dot(mapped, n), 0.8f, 1e-6f);
+        EXPECT_NEAR(dot(mapped, spine), 0.0f, 1e-6f);
+    }
+}
+
+// A steep V tilt can point the mapped normal away from the eye even though
+// the card faces it. The specular lobe needs the visible side of the leaf.
+TEST(GrassBladeLight, ATextureTiltKeepsTheReflectionOnTheVisibleSide)
+{
+    const vec3 up(0.0f, 1.0f, 0.0f);
+    const vec3 view(0.0f, 0.8f, 0.6f);
+    const vec3 mapped = Shader::GrassMappedBladeNormal(vec3(0.0f, 0.0f, 1.0f), up, true, 1.0f,
+                                                        vec3(0.0f, 0.8f, 0.6f), 1.0f);
+    ASSERT_LT(dot(mapped, view), -0.25f);
+    const vec3 mirror = Shader::GrassMappedReflectionNormal(up, mapped, 1.0f, view);
+    EXPECT_NEAR(dot(mirror, view), -dot(mapped, view), 1e-6f);
+    const vec3 across(0.0f, -0.6f, 0.8f);
+    EXPECT_NEAR(dot(mirror, across), dot(mapped, across), 1e-6f);
+    for (float weight : {0.0f, 0.5f, 0.9f, 1.0f})
+    {
+        const vec3 reflected = Shader::GrassMappedReflectionNormal(up, mapped, weight, view);
+        EXPECT_GE(dot(reflected, view), 0.0f);
+        EXPECT_NEAR(dot(reflected, reflected), 1.0f, 1e-6f);
+        EXPECT_NEAR(dot(reflected, Shader::GrassResolvedNormal(up, mirror, weight)), 1.0f, 1e-6f);
+    }
+}
+
+// On a backslope a blade can be visible above a ground plane that faces
+// away from the eye. A flat texture must not change the ground or the fade.
+TEST(GrassBladeLight, AFlatNormalMapKeepsTheGroundBehindTheBlade)
+{
+    const vec3 terrain(0.0f, 1.0f, 0.0f);
+    const vec3 view(0.0f, -0.6f, 0.8f);
+    const vec3 leaf(0.0f, 0.0f, 1.0f);
+    const vec3 mapped = Shader::GrassMappedBladeNormal(leaf, terrain, true, 1.0f, leaf, 1.0f);
+    for (float weight : {0.0f, 0.25f, 0.75f, 1.0f})
+    {
+        const vec3 expected = Shader::GrassResolvedNormal(terrain, leaf, weight);
+        const vec3 actual = Shader::GrassMappedReflectionNormal(terrain, mapped, weight, view);
+        EXPECT_NEAR(dot(actual, expected), 1.0f, 1e-6f) << "weight " << weight;
+    }
+}
+
+TEST(GrassBladeLight, ACollapsedTextureFrameKeepsTheVisibleNormal)
+{
+    const vec3 n(0.0f, 1.0f, 0.0f);
+    const vec3 mapped = Shader::GrassMappedBladeNormal(n, n, true, 1.0f, vec3(1.0f, 0.0f, 0.0f), 2.0f);
+    EXPECT_NEAR(dot(mapped, n), 1.0f, 1e-6f);
+}
+
+// At strength 2 a valid normal map can turn the leaf opposite the ground.
+// A fragment halfway through the fade still needs a direction for sky light.
+TEST(GrassBladeLight, AnOpposingMappedNormalKeepsTheSkyDirectionFinite)
+{
+    const vec3 up(0.0f, 1.0f, 0.0f);
+    for (float tilt : {1e-7f, -1e-7f, 0.0f})
+    {
+        const vec3 down = normalize(vec3(tilt, -1.0f, 0.0f));
+        const vec3 resolved = Shader::GrassResolvedNormal(up, down, 0.5f);
+        ASSERT_NEAR(dot(resolved, up), 1.0f, 1e-6f);
+        EXPECT_NEAR(length(resolved), 1.0f, 1e-6f);
+        EXPECT_NEAR(dot(Shader::GrassResolvedNormal(up, down, 1.0f), down), 1.0f, 1e-6f);
+    }
+}
+
+// The eye sees one triangle almost edge-on. Its interpolated normal passes through grazing
+// between the samples, with the sun fixed on the +Z side of the leaf.
+TEST(GrassBladeLight, ABladeKeepsItsLitSideAcrossTheFold)
+{
+    const auto leaf = Shader::GrassBladeLeafLight(kTip, kBacklight, 0.35f, 1.0f);
+    const vec3 left = normalize(vec3(-0.101f, 0.0f, 1.0f));
+    const vec3 right = normalize(vec3(-0.099f, 0.0f, 1.0f));
+    for (bool front : {false, true})
+    {
+        const vec3 view = normalize(vec3(1.0f, 0.0f, 0.1f)) * (front ? 1.0f : -1.0f);
+        const vec3 a = Shader::GrassBladeFacingNormal(left, view, front);
+        const vec3 b = Shader::GrassBladeFacingNormal(right, view, front);
+        EXPECT_GT(dot(a, b), 0.999f);
+        EXPECT_NEAR(LeafLuma(leaf, a.z), LeafLuma(leaf, b.z), 1e-4f);
+        for (const vec3 n : {a, b})
+        {
+            EXPECT_NEAR(length(n), 1.0f, 1e-6f);
+            EXPECT_GE(dot(n, view), 0.0f);
+            EXPECT_GT(front ? n.z : -n.z, 0.99f);
+        }
+    }
+}
 
 // A sunlit face reflects the authored colour exactly, whatever the translucency: the light through a
 // blade is light it scatters instead of absorbing, not light taken from the colour the author picked.

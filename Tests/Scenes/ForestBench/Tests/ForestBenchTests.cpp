@@ -1,6 +1,6 @@
 // The ForestBench content: the same bytes on every platform, the tree's triangle counts, the leaf
-// textures' alpha coverage, a forest scene that loads every tree at its place, the prop and building
-// scenes, and the camera poses.
+// textures' alpha coverage, a forest scene that loads every tree at its place, the swaying forest, the
+// prop and building scenes, and the camera poses.
 
 #include "BenchMesh.h"
 #include "ForestBenchContent.h"
@@ -39,6 +39,7 @@
 #include "TestTempDir.h"
 #include "TextureAlphaCoverageOracle.h"
 #include "Types/Fnv1a.h"
+#include "Types/StringUtils.h"
 
 #include <algorithm>
 #include <array>
@@ -107,6 +108,10 @@ const std::vector<std::pair<std::string, std::uint64_t>> kPinnedHashes = {
     {"Assets/Materials/Building.material", 0x3c04717cf84fed1aull},
     {"Assets/Scenes/props_size_cull.scene", 0x782fbd3ebd672a34ull},
     {"Assets/Scenes/building_cascades.scene", 0x6b06f3a4abf9b710ull},
+    {"Assets/Materials/LeavesSwaying.glsl", 0x619f91f37f1fd98cull},
+    {"Assets/Materials/LeavesSwaying.material", 0x1ba0072127eb236cull},
+    {"Assets/Prefabs/tree_v0_swaying.prefab", 0x18bc37950f7e01c2ull},
+    {"Assets/Scenes/forest_swaying_10000.scene", 0xcde00702a0a32760ull},
 };
 
 // The pairs (path, FNV-1a 64) of `files`, and the same as source lines for a failure message.
@@ -137,6 +142,31 @@ TEST(ForestBenchContent, TheLargestSceneKeepsItsPinnedHash)
     ASSERT_EQ(files.size(), 1u);
     EXPECT_EQ(Hashing::Fnv1a64(files[0].Bytes.data(), files[0].Bytes.size()), kLargestSceneHash)
         << std::format("generated 0x{:016x}", Hashing::Fnv1a64(files[0].Bytes.data(), files[0].Bytes.size()));
+}
+
+// The text of the generated file at `path`, or an empty string when `files` has no such file.
+std::string GeneratedText(const std::vector<GeneratedFile>& files, std::string_view path)
+{
+    const auto file = std::find_if(files.begin(), files.end(), [path](const GeneratedFile& entry) { return entry.Path == path; });
+    return file == files.end() ? std::string() : std::string(file->Bytes.begin(), file->Bytes.end());
+}
+
+// The swaying scene holds the trees of forest_one_10000 at the same places. It differs only in its name, in the
+// prefab of its trees, and in one global Wind Volume at 8 m/s before the first tree.
+TEST(ForestBenchContent, TheSwayingSceneHoldsTheTenThousandTreesUnderOneGlobalWind)
+{
+    const std::vector<GeneratedFile> files = GenerateForestBench(SceneSet::Default);
+    const std::string swaying = GeneratedText(files, "Assets/Scenes/forest_swaying_10000.scene");
+    ASSERT_FALSE(swaying.empty()) << "no forest_swaying_10000.scene";
+    // Each replaced text occurs once in forest_one_10000.
+    std::string expected = GeneratedText(files, "Assets/Scenes/forest_one_10000.scene");
+    expected = ReplaceAll(std::move(expected), "name=\"forest_one_10000\"", "name=\"forest_swaying_10000\"");
+    expected = ReplaceAll(std::move(expected), "\"Prefabs/tree_v0.prefab\"", "\"Prefabs/tree_v0_swaying.prefab\"");
+    expected = ReplaceAll(std::move(expected), "\n[prefab id=\"t0\"",
+                          "\n[entity id=\"wind\"]\nName.value = \"Wind\"\nTransform.position = (0, 0, 0)\n"
+                          "WindVolume.isGlobal = true\nWindVolume.speed = 8\n\n[prefab id=\"t0\"");
+    EXPECT_TRUE(swaying == expected) << "the swaying scene differs from forest_one_10000 in more than its name, its "
+                                        "prefab and its wind";
 }
 
 // The seeds of the seven tree models.
@@ -783,7 +813,7 @@ TEST_F(ForestBenchSceneTests, EveryMaterialNamesItsTextureByTheGuidTheMountedPro
         ASSERT_TRUE(texture.IsOk()) << file.Path;
         EXPECT_EQ(albedo["guid"].get<std::string>(), texture.Value().ToString()) << file.Path;
     }
-    EXPECT_EQ(textured, 3u);
+    EXPECT_EQ(textured, 4u);
     EXPECT_EQ(untextured, 3u);
 }
 

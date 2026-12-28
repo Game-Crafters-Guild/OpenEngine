@@ -8,11 +8,7 @@
 namespace GameEngine::Engine::Renderer::Pipeline::Nodes
 {
 // Per-view node that drains the sorted transparent (order-dependent Blend) draw
-// set, relocated out of WorldRenderNode so it renders AFTER HZBBuild /
-// OcclusionCullP2 / ScatterB (transparency-scale design S1). Culling transparents
-// against the current-frame opaque HZB requires the pass to run after the HZB is
-// built; keeping the drain inside WorldRenderNode drew it before HZBBuild, which
-// could not observe the HZB. WorldRenderNode still BUILDS the sorted set (so the
+// set after the world pass (transparency-scale design S1). WorldRenderNode still BUILDS the sorted set (so the
 // opaque batch peel sees the active flag); this node declares the drain.
 //
 // S2: the drain is GPU-driven — a fused gather+key+sort+scatter dispatch
@@ -21,7 +17,7 @@ namespace GameEngine::Engine::Renderer::Pipeline::Nodes
 // into the same HDR SceneColor + depth the world pass wrote. See
 // RenderServices::AddSortedTransparentDrainForView.
 //
-// JSON shape (place AFTER the ScatterB / Transmissive entries):
+// JSON shape (place AFTER the WorldRender entry):
 // {
 //   "id": "SortedTransparent",
 //   "type": "SortedTransparent",
@@ -39,8 +35,15 @@ class SortedTransparentNode final : public IRenderPipelineNode
 
     bool Initialize(std::string nodeId, std::string nodeJson, std::string* outError) override;
     void DeclareForView(ViewDeclare& d) override;
+    // A paused view records the key that its live frames draw the order-dependent blends with (SortedPassKey),
+    // for the scene warm.
+    void RequestPipelinesAhead(const ViewPipelinesAhead& ahead) override;
 
   private:
+    // The keywords the drain draws with. `heightFog` is the height fog keyword of what the graph publishes.
+    Rendering::MaterialKeyword DrainKeywords(RenderServices& services, const Rendering::ViewDesc& view,
+                                             Rendering::MaterialKeyword heightFog) const;
+
     std::string m_Id;
     std::string m_Json;
     Rendering::MaterialKeyword m_PassKeywords = Rendering::MaterialKeyword::None;

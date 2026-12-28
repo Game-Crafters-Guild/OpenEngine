@@ -1,0 +1,245 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Static-only thin-wall split test for untested radiance-cache cells.
+// Traces 4 rays 2 cm above the surface against static and terrain masks only,
+// stores the nearest non-coplanar blocker plane in Plane 12, and resets both means on late split.
+
+#define GE_GI_CACHE_PARAMS_BINDING 0
+#define GE_GI_CACHE_CHECK_BINDING 1
+#define GE_GI_CACHE_CHECK_READONLY
+#define GE_GI_CACHE_PAYLOAD_BINDING 2
+#define GE_GI_CACHE_WORKLIST_BINDING 3
+#include "Includes/gi_cache_common.glsl"
+
+const uint GE_GI_TRACE_MASK_STATIC = 0x01u;
+const uint GE_GI_TRACE_MASK_TERRAIN = 0x20u;
+const uint GE_GI_SPLIT_RAY_MASK = GE_GI_TRACE_MASK_STATIC | GE_GI_TRACE_MASK_TERRAIN;
+const float GE_GI_SPLIT_LIFT_METERS = 0.02;
+
+layout(set = 0, binding = 4) uniform accelerationStructureEXT uTlas;
+
+struct GE_GICacheInstance
+{
+#include "Includes/gpu_instance_fields.glsl"
+};
+
+layout(std430, set = 0, binding = 5) readonly buffer DDGIInstanceBuffer
+{
+    GE_GICacheInstance ge_ddgiInstances[];
+};
+
+struct GE_GICacheMeshGeomDesc
+{
+    uint64_t VertexAddress;
+    uint64_t IndexAddress;
+    uint VertexStrideBytes;
+    uint FirstVertex;
+    uint FirstIndex;
+    uint IndexKind;
+    uint UV0OffsetBytes;
+    uint Pad;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer GE_GIPosF32
+{
+    float values[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer GE_GIIdx16Packed
+{
+    uint values[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer GE_GIIdx32
+{
+    uint values[];
+};
+
+layout(std430, set = 0, binding = 6) readonly buffer DDGIMeshGeometryBuffer
+{
+    GE_GICacheMeshGeomDesc ge_ddgiMeshGeometry[];
+};
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+uint GE_GISplitFetchIndex(GE_GICacheMeshGeomDesc mesh, uint idxInTri)
+{
+    uint idx = mesh.FirstIndex + idxInTri;
+    if (mesh.IndexKind == 0u)
+    {
+        GE_GIIdx16Packed ib = GE_GIIdx16Packed(mesh.IndexAddress);
+        uint packed = ib.values[idx >> 1u];
+        return (idx & 1u) == 0u ? (packed & 0xFFFFu) : (packed >> 16u);
+    }
+    GE_GIIdx32 ib = GE_GIIdx32(mesh.IndexAddress);
+    return ib.values[idx];
+}
+
+vec3 GE_GISplitFetchPos(GE_GICacheMeshGeomDesc mesh, uint poolVert)
+{
+    GE_GIPosF32 vb = GE_GIPosF32(mesh.VertexAddress);
+    uint stride = max(mesh.VertexStrideBytes / 4u, 3u);
+    uint base = poolVert * stride;
+    return vec3(vb.values[base + 0u], vb.values[base + 1u], vb.values[base + 2u]);
+}
+
+vec3 GE_GISplitHitNormal(int instIdx, uint primIdx, vec3 fallbackDir)
+{
+    if (instIdx < 0 || uint(instIdx) >= GICacheParams.uMisc.w)
+        return fallbackDir;
+    GE_GICacheInstance inst = ge_ddgiInstances[instIdx];
+    if (inst.meshIndex >= uint(ge_ddgiMeshGeometry.length()))
+        return fallbackDir;
+    GE_GICacheMeshGeomDesc mesh = ge_ddgiMeshGeometry[inst.meshIndex];
+    if (mesh.VertexAddress == uint64_t(0) || mesh.IndexAddress == uint64_t(0))
+        return fallbackDir;
+
+    uint i0 = GE_GISplitFetchIndex(mesh, primIdx * 3u + 0u);
+    uint i1 = GE_GISplitFetchIndex(mesh, primIdx * 3u + 1u);
+    uint i2 = GE_GISplitFetchIndex(mesh, primIdx * 3u + 2u);
+    vec3 p0 = GE_GISplitFetchPos(mesh, mesh.FirstVertex + i0);
+    vec3 p1 = GE_GISplitFetchPos(mesh, mesh.FirstVertex + i1);
+    vec3 p2 = GE_GISplitFetchPos(mesh, mesh.FirstVertex + i2);
+    vec3 nOS = cross(p1 - p0, p2 - p0);
+    float len = length(nOS);
+    if (len < 1.0e-12)
+        return fallbackDir;
+    mat3 normalMat = mat3(inst.normalMatrixCol0.xyz, inst.normalMatrixCol1.xyz, inst.normalMatrixCol2.xyz);
+    vec3 nWS = normalMat * (nOS / len);
+    float nLen = length(nWS);
+    return nLen > 1.0e-8 ? (nWS / nLen) : fallbackDir;
+}
+
+void main()
+{
+    uint workIdx = gl_GlobalInvocationID.x;
+    uint cBase = (GICacheParams.uStateFlags.w & 1u) * GE_GI_COUNTER_SLOT_STRIDE;
+    uint splitCount = min(ge_giCacheWorklists[cBase + GE_GI_CNT_SPLIT_QUEUED], GICacheParams.uBudgets.z);
+    if (workIdx >= splitCount)
+        return;
+
+    uint capacity = GICacheParams.uConfig.x;
+    uint slot = ge_giCacheWorklists[GICacheParams.uQueueMeta.x + workIdx];
+    if (slot >= capacity)
+        return;
+
+    uint check = ge_giCacheCheck[slot];
+    if (check == GE_GI_CACHE_EMPTY || check == GE_GI_CACHE_TOMBSTONE)
+        return;
+
+    atomicAdd(ge_giCacheWorklists[cBase + GE_GI_CNT_SPLITS_TESTED], 1u);
+
+    ivec3 secOff;
+    vec3 locInSec;
+    vec3 surfacePos;
+    GE_GICacheUnpackPosition(slot, capacity, secOff, locInSec, surfacePos);
+
+    vec3 entryNormal;
+    uint bodyId;
+    GE_GICacheUnpackNormalBody(ge_giCachePayload[3u * capacity + slot], entryNormal, bodyId);
+
+    uint plane4 = ge_giCachePayload[4u * capacity + slot];
+    vec3 diffuse;
+    uint level, flags4;
+    GE_GICacheUnpackDiffuseLevelFlags(plane4, diffuse, level, flags4);
+    float cellSize = GE_GICacheCellSize(level);
+
+    // Cell center in anchor-relative space (matching GE_GICacheComputeKey's 1 mm normal offset).
+    ivec3 keySecOff;
+    vec3 keyLocInSec;
+    GE_GICacheSplitPosition(surfacePos + entryNormal * 0.001, keySecOff, keyLocInSec);
+    uint maxCell = (4096u >> min(level, GE_GI_CACHE_MAX_LEVEL)) - 1u;
+    uvec3 locCell = uvec3(clamp(ivec3(floor(keyLocInSec / cellSize)), ivec3(0), ivec3(int(maxCell))));
+    ivec3 secRelAnchor = (GICacheParams.uOriginSector.xyz - GICacheParams.uAnchorSector.xyz) + keySecOff;
+    vec3 cellCenterInSec = (vec3(locCell) + vec3(0.5)) * cellSize;
+    vec3 cellCenter = vec3(secRelAnchor) * GE_GI_CACHE_SECTOR_SIZE + cellCenterInSec;
+
+    // Tangent square aligned with the two non-dominant world axes of the surface's normal bin.
+    uint bin = GE_GICacheNormalBin(entryNormal);
+    vec3 rawT = (bin <= 1u) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 T = normalize(rawT - entryNormal * dot(rawT, entryNormal));
+    vec3 B = normalize(cross(entryNormal, T));
+
+    vec3 squareCenter = cellCenter - entryNormal * dot(cellCenter - surfacePos, entryNormal);
+    vec3 rayOrigin = surfacePos + entryNormal * GE_GI_SPLIT_LIFT_METERS;
+
+    vec2 cornerOffsets[4] = vec2[4](vec2(-0.5, -0.5), vec2(0.5, -0.5), vec2(-0.5, 0.5), vec2(0.5, 0.5));
+
+    bool foundBlocker = false;
+    float bestT = 1.0e30;
+    vec3 bestNormal = vec3(0.0);
+    vec3 bestHitPos = vec3(0.0);
+
+    const float kSplitTMin = 0.001;
+    for (uint c = 0u; c < 4u; ++c)
+    {
+        vec3 corner = squareCenter + (cornerOffsets[c].x * T + cornerOffsets[c].y * B) * cellSize +
+                      entryNormal * GE_GI_SPLIT_LIFT_METERS;
+        vec3 delta = corner - rayOrigin;
+        float dist = length(delta);
+        if (dist <= kSplitTMin + 1.0e-4)
+            continue;
+        vec3 rayDir = delta / dist;
+
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(rq, uTlas, gl_RayFlagsOpaqueEXT, GE_GI_SPLIT_RAY_MASK,
+                              rayOrigin, kSplitTMin, rayDir, dist - 1.0e-4);
+        while (rayQueryProceedEXT(rq)) { }
+
+        if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+            continue;
+
+        float hitT = rayQueryGetIntersectionTEXT(rq, true);
+        if (hitT >= bestT)
+            continue;
+
+        int instIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+        uint primIdx = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+        vec3 blockerN = GE_GISplitHitNormal(instIdx, primIdx, -rayDir);
+        // Reject coplanar surface hits: only walls/partitions angled out of the surface plane split the cell.
+        if (abs(dot(blockerN, entryNormal)) >= 0.85)
+            continue;
+
+        // Orient split normal toward the primary entry's side so dot(splitN, X - hitPos) >= 0 on primary side.
+        if (dot(blockerN, rayDir) > 0.0)
+            blockerN = -blockerN;
+
+        foundBlocker = true;
+        bestT = hitT;
+        bestNormal = blockerN;
+        bestHitPos = rayOrigin + rayDir * hitT;
+    }
+
+    if (foundBlocker)
+    {
+        float signedDist = dot(bestNormal, bestHitPos - cellCenter);
+        uint packedSplit = GE_GICachePackSplitPlane(bestNormal, signedDist, cellSize);
+        ge_giCachePayload[12u * capacity + slot] = packedSplit;
+        atomicAdd(ge_giCacheWorklists[cBase + GE_GI_CNT_SPLITS_FOUND], 1u);
+
+        // Late split: if the cell was already shaded before its split test, reset both means.
+        uint plane6 = ge_giCachePayload[6u * capacity + slot];
+        float sunVis;
+        uint bounceN, gen8, lightN, ctrlFlags;
+        GE_GICacheUnpackPlane6(plane6, sunVis, bounceN, gen8, lightN, ctrlFlags);
+        if (bounceN > 0u || lightN > 0u)
+        {
+            uint frameStamp16 = GICacheParams.uMisc.x & 0xFFFFu;
+            ge_giCachePayload[6u * capacity + slot] =
+                GE_GICachePackPlane6(sunVis, 0u, gen8, 0u, ctrlFlags);
+            ge_giCachePayload[7u * capacity + slot] = 0u;
+            uint p8, p9;
+            GE_GICachePackBounceResidual(vec3(0.0), frameStamp16, p8, p9);
+            ge_giCachePayload[8u * capacity + slot] = p8;
+            ge_giCachePayload[9u * capacity + slot] = p9;
+            uint p11 = ge_giCachePayload[11u * capacity + slot];
+            ge_giCachePayload[11u * capacity + slot] = (p11 & 0xFFFF0000u) | frameStamp16;
+            atomicAdd(ge_giCacheWorklists[cBase + GE_GI_CNT_LATE_SPLIT_RESETS], 1u);
+        }
+    }
+
+    // Clear UNTESTED_SPLIT flag regardless of whether a blocker was found.
+    uint clearedFlags = flags4 & ~GE_GI_CELL_FLAG_UNTESTED_SPLIT;
+    ge_giCachePayload[4u * capacity + slot] = (plane4 & 0x0FFFFFFFu) | (clearedFlags << 28u);
+}

@@ -46,6 +46,11 @@ template<> inline std::string Parser<std::string>::Parse(std::string_view s) {
     return std::string(s);
 }
 
+// The setter is called at once, while the attribute text is alive.
+template<> inline std::string_view Parser<std::string_view>::Parse(std::string_view s) {
+    return s;
+}
+
 // Colors as uint32_t ARGB
 // Accepts: named (subset), #RGB/#RRGGBB/#RRGGBBAA, 0xAARRGGBB, decimal ARGB, rgb()/rgba(), hsl()/hsla()
 template<> inline uint32_t Parser<uint32_t>::Parse(std::string_view s) {
@@ -523,6 +528,22 @@ public:
             if (!p)
                 return false;
             (p->*setter)(std::string(s));
+            return true;
+        };
+        h->Owner = m_Owner;
+        ElementFactoryRegistry::Instance().RegisterAttrHandler(h);
+        return AttrChain<T>(*this, std::move(h));
+    }
+
+    // Bind inner text content to a setter that takes a view: void (T::*)(std::string_view)
+    AttrChain<T> Text(void (T::*setter)(std::string_view)) {
+        auto h = std::make_shared<AttrHandler>();
+        h->IsText = true;
+        h->Apply = [setter](UIElement& el, std::string_view s){
+            auto* p = dynamic_cast<T*>(&el);
+            if (!p)
+                return false;
+            (p->*setter)(s);
             return true;
         };
         h->Owner = m_Owner;

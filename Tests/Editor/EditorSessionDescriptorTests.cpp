@@ -145,7 +145,7 @@ TEST_F(EditorSessionDescriptorTest, PrimaryCloneYieldsWorktreeAndBranch)
     EXPECT_FALSE(d.SessionLabel.has_value());
 }
 
-// --- Derivation from a linked worktree (`.git` is a FILE, which is how this repo works) ---
+// --- Derivation from a linked worktree (`.git` is a FILE) ---
 
 TEST_F(EditorSessionDescriptorTest, LinkedWorktreeResolvesGitdirFileAndKeepsSlashesInBranch)
 {
@@ -184,7 +184,7 @@ TEST_F(EditorSessionDescriptorTest, LinkedWorktreeAcceptsRelativeGitdir)
 
 // --- What the descriptor must refuse to claim ---
 
-// A detached HEAD has no branch. Many worktrees in this repo are detached, and naming the
+// A detached HEAD has no branch. Naming the
 // commit as though it were a branch would be a lie in the one field that is already the
 // most fragile.
 TEST_F(EditorSessionDescriptorTest, DetachedHeadReportsNoBranchButKeepsWorktree)
@@ -237,16 +237,16 @@ TEST_F(EditorSessionDescriptorTest, NearestGitRootWins)
 {
     const fs::path outer = Root / "GameEngine";
     WriteFile(outer / ".git" / "HEAD", "ref: refs/heads/main\n");
-    const fs::path inner = outer / ".claude" / "worktrees" / "agent-a6214cee";
-    WriteFile(inner / ".git" / "HEAD", "ref: refs/heads/agent-topic\n");
+    const fs::path inner = outer / "worktrees" / "nested";
+    WriteFile(inner / ".git" / "HEAD", "ref: refs/heads/nested-topic\n");
     std::error_code ec;
     fs::create_directories(inner / "build" / "bin", ec);
 
     const auto d = DeriveEditorSessionDescriptor(inner / "build" / "bin", std::nullopt);
     ASSERT_TRUE(d.WorktreeName.has_value());
-    EXPECT_EQ(*d.WorktreeName, "agent-a6214cee");
+    EXPECT_EQ(*d.WorktreeName, "nested");
     ASSERT_TRUE(d.BranchAtLaunch.has_value());
-    EXPECT_EQ(*d.BranchAtLaunch, "agent-topic");
+    EXPECT_EQ(*d.BranchAtLaunch, "nested-topic");
 }
 
 // --- The label is independent of git ---

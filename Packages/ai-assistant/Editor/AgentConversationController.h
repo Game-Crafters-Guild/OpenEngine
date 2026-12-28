@@ -6,23 +6,27 @@
 #include "Conversation.h"
 #include "TurnMailbox.h"
 
-#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
-#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <vector>
+
+namespace JobSystem
+{
+class JobChannel;
+class WorkStealingThreadPool;
+} // namespace JobSystem
 
 namespace GameEngine
 {
 class CancelToken;
+class CliSessionProvider;
 class IAgentProvider;
 
 /// What a view of the conversation's calls last showed: the ledger's revision and the
@@ -35,19 +39,9 @@ struct AgentActionsRevision
     bool operator==(const AgentActionsRevision&) const = default;
 };
 
-/// Runs one panel's conversation: turns wait in a serial queue and run one at a time
-/// on the controller's own thread (created with the first turn), never on a JobSystem
-/// worker, because a provider's RunTurn blocks for
-/// as long as the reply takes. Each turn has its own CancelToken; Stop() ends the
-/// running turn and clears the queue. The turn thread reports through a coalescing
-/// TurnMailbox that Update() drains on the UI thread. A local connection's session
-/// list is read on a second thread and arrives through the same mailbox. A connection
-/// that can act with tools gets the editor's MCP server attached to each turn, with an
-/// AssistantGate session deciding its requests in the conversation's mode. Every member
-/// is called from the UI thread. The destructor never waits for a thread: a package
-/// reload destroys the panel inside the new module's DllMain, where no thread can exit
-/// (the loader lock), so it cancels its threads' work and lets them end on their own;
-/// what they touch afterwards lives in state they share (the old module stays mapped).
+/// Runs one panel's conversation: queued turns run one at a time, each as a job of the package's turn
+/// channel, and report through a TurnMailbox that Update() drains. The tools check and the session read
+/// are jobs of its setup channel. UI thread only.
 class AgentConversationController
 {
 public:
@@ -55,18 +49,18 @@ public:
     /// unknown id.
     using ProviderLookup = std::function<std::shared_ptr<IAgentProvider>(std::string_view providerId)>;
 
-    explicit AgentConversationController(ProviderLookup lookup);
-    /// Stops the running turn and every check or read in flight, and returns without
-    /// waiting for their threads.
+    /// `jobs` runs the tools check on the package's setup channel.
+    AgentConversationController(ProviderLookup lookup, JobSystem::WorkStealingThreadPool& jobs);
+    /// Cancels the running turn and every check or read, and never waits for their jobs: a package
+    /// reload runs it inside DllMain, where no thread can exit (the loader lock).
     ~AgentConversationController();
 
     AgentConversationController(const AgentConversationController&) = delete;
     AgentConversationController& operator=(const AgentConversationController&) = delete;
 
-    /// The connection the conversation talks to. A different id while the
-    /// conversation holds messages starts a new conversation (NewConversation()):
-    /// a reply never lands under another provider's turns. Each local session keeps
-    /// its session id, so switching back continues it.
+    /// The provider the conversation talks to. Another id while the conversation holds messages starts
+    /// a new conversation (NewConversation()). Starts no program: the last tools answer is dropped,
+    /// and ActingRefusal() reads only AssistantAttachment::Unavailable().
     void SetProvider(std::string providerId);
     /// Queues the user's message with its `markups` and `files` for the current connection; it runs once the
     /// turns before it end, with `model` and `effort` (empty: the provider's default). False, and nothing
@@ -99,19 +93,22 @@ public:
     /// when the next turn starts.
     bool SessionWasLost() const { return m_SessionLost; }
 
-    /// Reads the current connection's sessions on a thread of the controller's own;
-    /// Update() takes the list from the mailbox into SessionList(). A connection that
-    /// keeps no sessions gets an empty list at once. A request while a read runs
-    /// reads again once it ends.
+    /// Reads the current provider's sessions as a job of the package's setup channel; Update() takes
+    /// the list from the mailbox into SessionList(). A provider without sessions gets an empty list at
+    /// once, and a request while a read runs reads again once it ends.
     void RequestSessionList();
     /// The current connection's sessions as last read; nullopt from a request until
     /// its read ends.
     const std::optional<CliSessionList>& SessionList() const { return m_SessionList; }
 
-    /// Once per frame: applies what the turn thread reported since the last call,
-    /// takes a session list that arrived, and starts the next queued turn when none
-    /// runs. Returns true when the conversation changed.
+    /// Once per frame: applies the turn's reports and a session list that arrived, and starts the
+    /// next queued turn. A turn of a provider that can act waits, Queued, for the tools answer of the
+    /// current setup. True when the conversation changed.
     bool Update();
+    /// Runs the current provider's tools check (Node.js, the CLI's own condition) now, in place
+    /// of any check that runs; ActingCheckRunning() until it answers. Answers at once, with no
+    /// job, for a provider that cannot act or tools that are not available.
+    void CheckActing();
 
     /// What the assistant may do in the editor, from the conversation's next request
     /// (a running turn's included). Stores it as the last-used mode, which a new
@@ -135,13 +132,13 @@ public:
     /// undo history's when the turn made undo steps (0 otherwise).
     AgentActionsRevision TurnRevision(Conversation::TurnId turn) const;
 
-    /// Empty when the current connection's turns can act in the editor; otherwise why
-    /// not, with the fix. A connection that cannot call tools at all answers empty:
-    /// ask its capabilities first.
+    /// Empty when the current provider's turns can act in the editor, or no check has
+    /// answered yet; otherwise why not, with the fix. A provider that cannot call tools at
+    /// all answers empty: ask its capabilities first.
     const std::string& ActingRefusal() const { return m_ActingRefusal; }
-    /// The current connection's check of its tools (Node.js, a CLI's own condition)
-    /// is still running; ActingRefusal() has no answer from it yet.
-    bool ActingCheckRunning() const { return m_ActingCheck.valid(); }
+    /// The current provider's check of its tools is still running; ActingRefusal() has no
+    /// answer from it yet.
+    bool ActingCheckRunning() const { return m_ActingCheck != nullptr; }
 
     const Conversation& GetConversation() const { return m_Conversation; }
     /// A turn is running or queued.
@@ -149,30 +146,40 @@ public:
 
 private:
     struct TurnInFlight;
-    struct ThreadShared;
+    struct ActingCheck;
 
-    /// The turn thread's loop: runs each turn handed over until the controller shuts down.
-    static void RunTurnThread(std::shared_ptr<ThreadShared> shared);
+    /// One turn's job: runs `turn` and reports into `mailbox`.
+    static void RunTurnJob(TurnInFlight& turn, TurnMailbox& mailbox);
+    /// Cancels the job of a turn that waits for a slot, and ends that turn Stopped.
+    void EndWaitingTurn();
     void StartNextTurn();
     void TakeSessionList();
     void StartSessionRead();
     void ForgetLostSession(const IAgentProvider& provider);
     void FollowActing();
+    static void RunActingCheck(ActingCheck& check, CliSessionProvider& provider, const std::string& node,
+                               uint16_t port);
     void TakeActingCheck();
+    /// The next turn waits for the tools answer: the provider can act, the tools are
+    /// available, and no check answered for the current setup.
+    bool WaitsForActing() const;
     void CloseActing();
     void AttachTools(TurnInFlight& turn);
     AssistantMode ModeOfSession(std::string_view sessionId) const;
 
     ProviderLookup m_Lookup;
+    JobSystem::WorkStealingThreadPool& m_JobSystem;
+    /// The package's setup channel (SetupJobs), held from the first tools check or session read.
+    std::shared_ptr<JobSystem::JobChannel> m_Jobs;
+    /// The package's turn channel (SetupJobs::TurnChannel), held from the first turn.
+    std::shared_ptr<JobSystem::JobChannel> m_TurnJobs;
     std::string m_ProviderId;
     Conversation m_Conversation;
     std::deque<Conversation::TurnId> m_Queue;
-    /// The turn handed to the thread, until Update() applies its result.
+    /// The turn handed to its job, until Update() applies its result.
     std::shared_ptr<TurnInFlight> m_InFlight;
-    /// What the turn thread and the session read share with the controller, alive as long
-    /// as any of them is.
-    std::shared_ptr<ThreadShared> m_Shared;
-    std::thread m_Thread;
+    /// Shared with the turn's job and the session read, alive as long as any of them is.
+    std::shared_ptr<TurnMailbox> m_Mailbox = std::make_shared<TurnMailbox>();
 
     std::optional<CliSessionSummary> m_ContinuedSession;
     bool m_SessionLost = false;
@@ -182,17 +189,16 @@ private:
     /// first one and after the conversation ends.
     uint64_t m_GateSession = 0;
     std::string m_ActingRefusal;
-    /// AiAssistantSettings::SetupGeneration() that m_ActingRefusal answers; Update() checks again when it moves.
+    /// AiAssistantSettings::SetupGeneration() that m_ActingRefusal answers; Update() drops the
+    /// answer when it moves.
     uint64_t m_ActingGeneration = 0;
-    /// The current connection's tools check, run on a detached thread; the future comes
-    /// from a promise, so dropping it never waits for the check.
-    std::future<std::string> m_ActingCheck;
-    std::shared_ptr<CancelToken> m_ActingCheckCancel;
+    /// A tools check answered for m_ActingGeneration.
+    bool m_ActingAnswered = false;
+    /// The running tools check, shared with its job; dropping it never waits for the job.
+    std::shared_ptr<ActingCheck> m_ActingCheck;
 
     std::optional<CliSessionList> m_SessionList;
-    /// Reads one connection's sessions at a time; joined when its list is taken and
-    /// by the destructor, which cancels it first.
-    std::thread m_SessionReadThread;
+    /// The running session read's token; the destructor cancels it and never waits for the job.
     std::shared_ptr<CancelToken> m_SessionReadCancel;
     bool m_SessionReadRunning = false;
     bool m_SessionReadAgain = false;

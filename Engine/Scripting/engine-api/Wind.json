@@ -60,6 +60,7 @@
       "fields": [
         {
           "name": "Velocity",
+          "doc": "The steady wind, without the gust, in meters per second in world axes.",
           "kind": "Vec3",
           "offset": 0,
           "default": [
@@ -70,6 +71,7 @@
         },
         {
           "name": "Gustiness",
+          "doc": "From 0 to 1: the share of the speed that rises and falls there.",
           "kind": "Float",
           "offset": 12,
           "default": "0"

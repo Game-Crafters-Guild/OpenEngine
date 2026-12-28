@@ -28,6 +28,8 @@ layout(set = 0, binding = 2) uniform sampler2D uSceneColor;
 layout(set = 0, binding = 3) uniform sampler2D uDepth;
 layout(set = 0, binding = 4) uniform sampler2D uMV;
 layout(set = 0, binding = 5) uniform sampler2D uHistory;
+// The light late transparents added this frame, on the raster grid (reactive_mask.glsl); 0 where none drew.
+layout(set = 0, binding = 8) uniform sampler2D uReactive;
 
 // The view's exposure state (ExposureHistory). The scene color is stored at this frame's
 // pre-exposure P and the history at the previous frame's: every history color read is rescaled
@@ -36,6 +38,7 @@ layout(set = 0, binding = 5) uniform sampler2D uHistory;
 #define GE_EXPOSURE_HISTORY_BINDING 7
 #include "Includes/exposure_history.glsl"
 #include "Includes/karis_weight.glsl"
+#include "Includes/reactive_mask.glsl"
 
 layout(std140, set = 0, binding = 6) uniform TaaResolveParams
 {
@@ -231,7 +234,9 @@ void main()
     // nonnegative bilinear kernel there, and suppress current-sample unsharp.
     float depthRange = (closestDepth - farthestDepth) / max(closestDepth, 1e-5);
     float interior = 1.0 - smoothstep(0.002, 0.02, depthRange);
-    vec3 current = texture(uSceneColor, uv + Taa.uParams2.xy).rgb;
+    // The bilinear tap: the clip box seeds from it, and it divides the reactive mask, read with the same footprint.
+    vec3 bilinearCurrent = texture(uSceneColor, uv + Taa.uParams2.xy).rgb;
+    vec3 current = bilinearCurrent;
     if (interior > 0.0)
         current = mix(current, SampleCatmullRom(uSceneColor, uv + Taa.uParams2.xy).rgb, interior);
     float expectedPrevDepth;
@@ -245,7 +250,7 @@ void main()
     // and history. Raster-phase bounds otherwise clip a stable history toward
     // each phase of edge coverage, producing flicker even at rest.
     vec3 currYCoCg = RGBToYCoCg(current);
-    vec3 minCurrent = texture(uSceneColor, uv + Taa.uParams2.xy).rgb;
+    vec3 minCurrent = bilinearCurrent;
     vec3 maxCurrent = minCurrent;
     vec3 m1 = currYCoCg;
     vec3 m2 = currYCoCg * currYCoCg;
@@ -372,6 +377,9 @@ void main()
     // Velocity falloff: fast motion trusts history less (fresh samples win
     // over reprojection error accumulation).
     weight *= exp(-mvPixels * Taa.uParams0.w);
+    // Late transparents draw no motion: the history under their light is the surface behind them. The
+    // pixel takes the share of its light that they add over that history from this frame.
+    weight *= 1.0 - GE_ReactiveShare(texture(uReactive, uv + Taa.uParams2.xy).r, bilinearCurrent, history);
 
     // Reprojected/clipped samples retain Karis weighting for HDR fireflies.
     // Validated stationary history integrates coverage in linear light. Karis

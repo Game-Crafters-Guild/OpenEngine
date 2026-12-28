@@ -1,7 +1,11 @@
 #include "PathfindingECS/NavigationSurfaceRuntime.h"
 #include "Components/Navigation/NavigationSurface.h"
 #include "PathfindingECS/NavigationService.h"
+#include "Assets/AssetManager.h"
+#include "Core/Engine.h"
 #include "ECS/Entity.h"
+#include "ECS/Query.h"
+#include "ECS/World.h"
 #include "Pathfinding/NavigationWorld.h"
 
 namespace GameEngine::PathfindingECS
@@ -81,5 +85,17 @@ void ResetNavigationSurfaceMap(const ECS::World& world, Components::NavigationSu
     if (const auto handle = ResolveNavigationSurfaceMap(world, surface); handle.IsValid())
         ReleaseNavigationMap(handle);
     ForgetNavigationSurfaceMap(surface);
+}
+
+void RequestSavedTiles(ECS::World& world)
+{
+    AssetManager* assets = EngineCore::GetInstance().TryGetAssetManager();
+    if (!assets)
+        return;
+    world.Query<ECS::Read<Components::NavigationSurface>>().Each(
+        [assets](const Components::NavigationSurface& surface) {
+            if (surface.Mode == Components::NavigationSurfaceMode::Mesh && !surface.BakedData.IsNull())
+                (void)assets->LoadAssetAsync(surface.BakedData.ToGuid(), AssetLoadPriority::Awaited);
+        });
 }
 } // namespace GameEngine::PathfindingECS

@@ -4,15 +4,15 @@
 Every file in the pack must match a pattern of the docstring's layout, and every pattern
 marked `!` must match at least one file: a pack that drops the render pipeline, an engine
 shader directory, the cooked packages, the font or the variant cache fails here instead of as
-an empty canvas in a browser. Every built-in package the pack's tables name
-(builtin_shader_cook.kPackages and kLibraryPackages) must be in it, so a pass the library's
-pipeline runs never finds its program missing at runtime.
+an empty canvas in a browser. Every built-in program that a web target ships
+(builtin_shader_cook.kPackages and kStageShaders) must be in it, so a pass that a page turns
+on never finds its program missing at runtime.
 No cooked fragment stage copies its material's texture transform rows into a private array,
 which a mobile GPU keeps in memory for every pixel, and the pipeline has the pass a camera's
 render scale crosses back to the display through.
 Every shader source the pack's program index names that a third-party port covers
 (test_build_web_package.kShaderPortNotices) has its notice in the list a game and the web
-editor ship, and the port table's shipped marks agree with the index.
+editor ship.
 
     python3 Tools/Web/engine_pack.py --out C:/scratch/opengine-core.gepak --build-tree build/vs2026-x64-local
     python3 Tools/Web/test_engine_pack.py --pack C:/scratch/opengine-core.gepak --build-tree build/vs2026-x64-local
@@ -74,12 +74,12 @@ def CheckPack(paths: list[str], layout: list[tuple[str, bool]]) -> list[str]:
     return problems
 
 
-def MissingPackages(paths: list[str]) -> list[str]:
-    """The built-in packages the pack's tables name that the pack does not hold, one message each."""
-    present = set(paths)
-    names = {**builtin_shader_cook.kPackages, **builtin_shader_cook.kLibraryPackages}
-    return [f"the table names {name} but the pack has no Assets/Shaders/{name}.shaderpkg"
-            for name in sorted(names) if f"Assets/Shaders/{name}.shaderpkg" not in present]
+def MissingPrograms(paths: list[str]) -> list[str]:
+    """The built-in programs a web target ships that the pack does not hold, one message each."""
+    programs = ([f"Assets/Shaders/{name}.shaderpkg" for name in builtin_shader_cook.kPackages]
+                + [f"Assets/Shaders/{name}.wgsl" for name in builtin_shader_cook.kStageShaders])
+    return [f"the pack has no {program}, which builtin_shader_cook.py cooks for every web target"
+            for program in sorted(set(programs) - set(paths))]
 
 
 def ShaderPkgChunk(package: bytes, name: str) -> bytes | None:
@@ -189,16 +189,6 @@ def UnlistedPortNotices(named: dict[str, list[str]]) -> list[str]:
             for notice, sources in named.items() if sources and notice not in listed]
 
 
-def MarksDisagreeingWithIndex(named: dict[str, list[str]]) -> list[str]:
-    """The port rows whose shipped mark in test_build_web_package the index contradicts."""
-    problems = [f"{notice} is marked shipped (kShippedPorts), and the program index names none of its sources"
-                for notice in sorted(ports.kShippedPorts) if not named[notice]]
-    problems += [f"{notice} is marked not shipped (kUnshippedPorts), and the program index names "
-                 f"{', '.join(named[notice])}"
-                 for notice in sorted(ports.kUnshippedPorts) if named[notice]]
-    return problems
-
-
 def SourceRoot(value: str) -> tuple[str, Path]:
     """An --source-root value, `<alias>=<dir>`, as the alias and the folder."""
     label, separator, directory = value.partition("=")
@@ -214,6 +204,25 @@ def ProgramIndexFixture(identities: list[str], version: int = kProgramIndexVersi
     sources = b"".join(String(identity) + struct.pack("<Q", 0) for identity in identities)
     return (b"GEPRGIDX" + struct.pack("<I", version) + String("inputs") + b"\x00" + struct.pack("<Q", len(identities))
             + sources + struct.pack("<Q", 0))
+
+
+class LayoutTests(unittest.TestCase):
+    """The layout asks for the cooked programs, not for the GLSL that the pack holds beside them."""
+
+    def test_a_pack_without_the_terrain_programs_does_not_match(self):
+        glslOnly = ["Assets/Shaders/CBT/cbt_kernels.comp", "Assets/Shaders/TerrainGrass/terrain_grass_place.comp"]
+        problems = CheckPack(glslOnly, engine_pack.Layout())
+        for folder in ("CBT", "TerrainGrass"):
+            self.assertIn(f"no file matches the required pattern Assets/Shaders/{folder}/*.comp.wgsl", problems)
+
+    def test_a_program_that_the_pack_does_not_hold_is_named(self):
+        held = [f"Assets/Shaders/{name}.shaderpkg" for name in builtin_shader_cook.kPackages]
+        held += [f"Assets/Shaders/{name}.wgsl" for name in builtin_shader_cook.kStageShaders]
+        self.assertEqual(MissingPrograms(held), [])
+        for program in ("Assets/Shaders/CBT/cbt_kernels_0.comp.wgsl", "Assets/Shaders/gtao.shaderpkg"):
+            problems = MissingPrograms([path for path in held if path != program])
+            self.assertEqual(len(problems), 1, problems)
+            self.assertIn(program, problems[0])
 
 
 class ProgramIndexTests(unittest.TestCase):
@@ -254,13 +263,6 @@ class ProgramIndexTests(unittest.TestCase):
         self.assertIn("'eztree'", problems[0])
         roots = {**self.kRoots, "eztree": engine_pack.kRepoRoot / "Packages" / "eztree" / "Assets"}
         self.assertEqual(PortSources(ProgramIndexSources(index), roots)[1], [])
-
-    def test_the_shipped_marks_agree_with_the_index(self):
-        self.assertEqual(MarksDisagreeingWithIndex(self.Named([self.kOcean])), [])
-        problems = MarksDisagreeingWithIndex(self.Named(["engine/vhs.frag"]))
-        self.assertEqual(len(problems), 2)
-        self.assertIn("Engine/Modules/Ocean/NOTICE is marked shipped", problems[0])
-        self.assertIn("ThirdParty/PunikontaVhs/LICENSE.md is marked not shipped", problems[1])
 
     def test_another_index_version_is_refused(self):
         with self.assertRaises(ValueError):
@@ -308,14 +310,14 @@ def main() -> int:
         print(f"FAIL: {error}")
         return 1
     paths = sorted(entry.Path for entry in entries)
-    problems = (CheckPack(paths, layout) + MissingPackages(paths) + PrivateTextureTransformCopies(entries)
+    problems = (CheckPack(paths, layout) + MissingPrograms(paths) + PrivateTextureTransformCopies(entries)
                 + MissingRenderScaleCrossing(entries))
     index = next((entry.Data for entry in entries if entry.Path == kProgramIndexPath), None)
     if index is None:
         problems.append(f"the pack has no {kProgramIndexPath}")
     else:
         named, indexProblems = PortSources(ProgramIndexSources(index), roots)
-        problems += indexProblems + UnlistedPortNotices(named) + MarksDisagreeingWithIndex(named)
+        problems += indexProblems + UnlistedPortNotices(named)
     for problem in problems:
         print(f"FAIL: {problem}")
     print(f"test_engine_pack: {len(paths)} files against {len(layout)} patterns, {len(problems)} problems")

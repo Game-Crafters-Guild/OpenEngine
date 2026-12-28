@@ -1,4 +1,6 @@
 #include "EditorApplication/EditorApplication.h"
+#include "Diagnostics/EditorDumpPath.h"
+#include "Diagnostics/HandlerFaultReporter.h"
 #include "Diagnostics/MainThreadHangWatchdog.h"
 #include "Logger/Logger.h"
 #include "Logger/FileSink.h"
@@ -19,21 +21,24 @@
 #include "Core/CommandLine.h"
 #include "Startup/EditorCommandLine.h"
 #include "Startup/EditorStartup.h"
+#include "Editor/EditorPaths.h"
 #include "Platform/DiscreteGpuPreference.h"
 #include "Platform/Process.h"
 #include "Platform/Thread.h"
+#include "Types/PathUtils.h"
+#include "Types/Utf8CommandLine.h"
 #include <chrono>
 #include <atomic>
 #include <exception>
 #include <csignal>
-#include <sstream>
-#include <iomanip>
+#include <format>
 #include <string>
 #include <string_view>
 #include <filesystem>
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
+#include <vector>
 #if defined(__APPLE__)
 #include <system_error>
 #include <execinfo.h>
@@ -49,52 +54,23 @@ namespace {
     // to fall back on: this dump, and the log trail the handlers flush before
     // dying, are the whole record. Without them a crash is indistinguishable
     // from an external kill.
-    static std::atomic_bool gCrashDumpWritten{false};
-
-    std::filesystem::path GetCrashDumpDirectory()
-    {
-        return (GameEngine::ApplicationPaths::GetUserCacheDirectory() / "GameEngine" / "CrashDumps").lexically_normal();
-    }
-
-    std::filesystem::path BuildCrashDumpPath(std::string_view reason)
-    {
-        SYSTEMTIME now{};
-        GetLocalTime(&now);
-
-        std::ostringstream name;
-        name << "Editor-"
-             << std::setfill('0')
-             << std::setw(4) << now.wYear
-             << std::setw(2) << now.wMonth
-             << std::setw(2) << now.wDay
-             << "-"
-             << std::setw(2) << now.wHour
-             << std::setw(2) << now.wMinute
-             << std::setw(2) << now.wSecond
-             << "-"
-             << GetCurrentProcessId()
-             << "-"
-             << reason
-             << ".dmp";
-
-        return GetCrashDumpDirectory() / name.str();
-    }
+    static std::atomic_bool s_CrashDumpWritten{false};
 
     void WriteEditorCrashDump(std::string_view reason, EXCEPTION_POINTERS* exceptionPointers)
     {
         bool expected = false;
-        if (!gCrashDumpWritten.compare_exchange_strong(expected, true))
+        if (!s_CrashDumpWritten.compare_exchange_strong(expected, true))
             return;
 
         namespace fs = std::filesystem;
-        const fs::path dumpPath = BuildCrashDumpPath(reason);
+        const fs::path dumpPath = GameEngine::Editor::EditorDumpPath(reason);
 
         std::error_code ec;
         fs::create_directories(dumpPath.parent_path(), ec);
         if (ec)
         {
-            Logger::Log::Error("Crash dump: failed to create directory '{}': {}", dumpPath.parent_path().string(), ec.message());
-            std::fprintf(stderr, "[CRASH] dump directory creation failed: %s\n", dumpPath.parent_path().string().c_str());
+            Logger::Log::Error("Crash dump: failed to create directory '{}': {}", GameEngine::PathToUtf8(dumpPath.parent_path()), ec.message());
+            std::fprintf(stderr, "[CRASH] dump directory creation failed: %s\n", GameEngine::PathToUtf8(dumpPath.parent_path()).c_str());
             return;
         }
 
@@ -103,20 +79,20 @@ namespace {
         switch (result.Outcome)
         {
         case Logger::CrashDumpOutcome::FileNotCreated:
-            Logger::Log::Error("Crash dump: failed to create '{}': GetLastError={}", dumpPath.string(), result.SystemError);
-            std::fprintf(stderr, "[CRASH] dump file creation failed: %s\n", dumpPath.string().c_str());
+            Logger::Log::Error("Crash dump: failed to create '{}': GetLastError={}", GameEngine::PathToUtf8(dumpPath), result.SystemError);
+            std::fprintf(stderr, "[CRASH] dump file creation failed: %s\n", GameEngine::PathToUtf8(dumpPath).c_str());
             return;
         case Logger::CrashDumpOutcome::DumpNotWritten:
-            Logger::Log::Error("Crash dump: MiniDumpWriteDump failed for '{}': GetLastError={}", dumpPath.string(), result.SystemError);
-            std::fprintf(stderr, "[CRASH] MiniDumpWriteDump failed for %s: GetLastError=%lu\n", dumpPath.string().c_str(),
+            Logger::Log::Error("Crash dump: MiniDumpWriteDump failed for '{}': GetLastError={}", GameEngine::PathToUtf8(dumpPath), result.SystemError);
+            std::fprintf(stderr, "[CRASH] MiniDumpWriteDump failed for %s: GetLastError=%lu\n", GameEngine::PathToUtf8(dumpPath).c_str(),
                          static_cast<unsigned long>(result.SystemError));
             return;
         case Logger::CrashDumpOutcome::Written:
             break;
         }
 
-        Logger::Log::Error("Crash dump written: {}", dumpPath.string());
-        std::fprintf(stderr, "[CRASH] dump written: %s\n", dumpPath.string().c_str());
+        Logger::Log::Error("Crash dump written: {}", GameEngine::PathToUtf8(dumpPath));
+        std::fprintf(stderr, "[CRASH] dump written: %s\n", GameEngine::PathToUtf8(dumpPath).c_str());
         std::wstring debugMessage = L"GameEngine crash dump written: ";
         debugMessage += dumpPath.wstring();
         debugMessage += L"\n";
@@ -128,12 +104,12 @@ namespace {
     // Exactly one file sink per run — -logfile picks the path, otherwise a
     // per-process default one — so the sink's configuration and the line that
     // announces it live here rather than at either call site.
-    void AttachEditorFileSink(const std::string& path, bool append)
+    void AttachEditorFileSink(const std::filesystem::path& path, bool append)
     {
         const Logger::FileLogLevel fileLevel = Logger::ResolveFileLogLevel();
 
         Logger::FileSink::Config fileCfg;
-        fileCfg.filename = path;
+        fileCfg.path = path;
         fileCfg.append = append;
         fileCfg.minLevel = fileLevel.level;
         fileCfg.includeTimestamp = true;
@@ -143,9 +119,20 @@ namespace {
         Logger::Log::AddSink(std::make_unique<Logger::FileSink>(fileCfg));
         // Reported after the attach so both lines reach the file the run will be
         // read from, not only the console the run may not have.
-        Logger::AnnounceFileSink("Editor logfile:", fileCfg.filename, fileLevel);
+        Logger::AnnounceFileSink("Editor logfile:", fileCfg.path, fileLevel);
     }
 #endif
+
+    // Names the log file in GE_LOGFILE, where the native script library's logger finds it. On Windows the wide
+    // call keeps every letter of the name; the narrow copy of the variable holds it in the code page.
+    void ExportLogFileVariable(const std::filesystem::path& logFile)
+    {
+#ifdef _WIN32
+        _wputenv_s(L"GE_LOGFILE", logFile.c_str());
+#else
+        setenv("GE_LOGFILE", logFile.c_str(), 1);
+#endif
+    }
 
     // A crash handler must not block. Log::Flush waits for the drain thread, which cannot answer
     // while a thread that faulted inside a sink holds the sink mutex. So the wait is bounded, and
@@ -200,11 +187,9 @@ namespace {
     LONG WINAPI UnhandledSEHFilter(EXCEPTION_POINTERS* info) {
         const unsigned code = info && info->ExceptionRecord ? info->ExceptionRecord->ExceptionCode : 0;
         const void* faultAddr = info && info->ExceptionRecord ? info->ExceptionRecord->ExceptionAddress : nullptr;
-        std::ostringstream oss; oss << "Unhandled SEH exception: 0x" << std::uppercase
-            << std::setfill('0') << std::setw(8) << std::hex << code
-            << " at 0x" << reinterpret_cast<std::uintptr_t>(faultAddr);
-        Logger::Log::Error("{}", oss.str());
-        std::fprintf(stderr, "[CRASH] %s\n", oss.str().c_str());
+        const std::string message = std::format("Unhandled SEH exception: 0x{:08X} at 0x{:X}", code, reinterpret_cast<std::uintptr_t>(faultAddr));
+        Logger::Log::Error("{}", message);
+        std::fprintf(stderr, "[CRASH] %s\n", message.c_str());
         // Symbolized stack of the faulting thread (the filter runs on it). The
         // dump carries the exact context; this makes the log self-sufficient.
         for (const auto& f : Logger::CaptureBacktrace(48, 1))
@@ -380,6 +365,9 @@ static int EditorMainImpl(int argc, char** argv) {
         [] { return std::make_unique<GameEngine::AssetDatabase::AssetDbCache_Sqlite>(); });
 
     // Install basic crash handlers for diagnostics
+#ifdef _WIN32
+    GameEngine::Editor::SetEditorDumpFolder(GameEngine::Editor::GetEditorGlobalPaths().crashDumpsRoot);
+#endif
     std::set_terminate(TerminateHandler);
 #ifdef _WIN32
     SetUnhandledExceptionFilter(UnhandledSEHFilter);
@@ -392,6 +380,9 @@ static int EditorMainImpl(int argc, char** argv) {
     // A failed libc++ check in DebugFast traps (SIGTRAP on arm64).
     std::signal(SIGTRAP, SignalHandler);
 #endif
+    // An exception that leaves a UI handler is caught at the UI's boundaries; this reporter writes its
+    // dump and tells the user, for as long as this function runs.
+    GameEngine::Editor::HandlerFaultReporter handlerFaultReporter;
 
     // Parse Editor-specific command-line arguments (project selection, logging).
     const GameEngine::Editor::Startup::EditorCommandLineArgs editorArgs =
@@ -443,22 +434,9 @@ static int EditorMainImpl(int argc, char** argv) {
     // Parse engine command line arguments (assets, CLR flags, etc.)
     GameEngine::EngineArgs engineArgs = GameEngine::ParseEngineArgs(argc, argv);
 
-    // With no explicit -logfile, still write a per-user default one. The console is
-    // not a reliable record of a session: a Finder/Dock or Explorer launch has no
-    // console at all, and a redirected one captures a single stream, silently
-    // dropping whichever severities the console sink routes to the other. The file
-    // sink takes one ordered path with no severity split, so a readable artifact
-    // always exists; Logger::ResolveFileLogLevel decides how much of the session
-    // lands in it. Its location is logged below and exported as GE_LOGFILE.
-    //
-    // The path carries the process id because several editors routinely run at once
-    // on one machine. Sharing one path would interleave their lines, and worse, wedge
-    // rotation: the rename cannot take a file another process holds open. The id also
-    // bounds the file set — the OS reuses process ids, so these names are revisited
-    // rather than accumulating the way a timestamped name would, and each run opens
-    // its own fresh file.
-    //
-    // This is intentionally best-effort; failures should not prevent startup.
+    // With no -logfile, the editor writes Editor-<pid>.log in EditorGlobalPaths::userLogsRoot and
+    // exports its path as GE_LOGFILE: a launch from Finder, the Dock or Explorer has no console.
+    // The process id gives each running editor its own file. A failure here does not stop start-up.
 #if LOGGER_ENABLE_FILE_LOGGING
     if (!editorArgs.logFile.has_value())
     {
@@ -467,7 +445,7 @@ static int EditorMainImpl(int argc, char** argv) {
             namespace fs = std::filesystem;
             std::error_code ec;
 
-            const fs::path logDir = (GameEngine::ApplicationPaths::GetUserCacheDirectory() / "GameEngine" / "Logs").lexically_normal();
+            const fs::path logDir = GameEngine::Editor::GetEditorGlobalPaths().userLogsRoot;
             if (!logDir.empty())
             {
                 fs::create_directories(logDir, ec);
@@ -475,17 +453,11 @@ static int EditorMainImpl(int argc, char** argv) {
 
                 const std::string processId = std::to_string(GameEngine::Platform::GetCurrentProcessId());
                 const fs::path logPath = (logDir / ("Editor-" + processId + ".log")).lexically_normal();
-                const std::string finalPath = logPath.string();
 
                 // This process owns this file, so start it clean: a reused process id
                 // must not concatenate an unrelated earlier session onto this one.
-                AttachEditorFileSink(finalPath, /*append=*/false);
-
-#ifdef _WIN32
-                _putenv_s("GE_LOGFILE", finalPath.c_str());
-#else
-                setenv("GE_LOGFILE", finalPath.c_str(), 1);
-#endif
+                AttachEditorFileSink(logPath, /*append=*/false);
+                ExportLogFileVariable(logPath);
             }
         }
         catch (...)
@@ -503,7 +475,7 @@ static int EditorMainImpl(int argc, char** argv) {
 
     if (editorArgs.logFile.has_value())
     {
-        const std::string finalPath = editorArgs.logFile->string();
+        const std::filesystem::path& logFile = *editorArgs.logFile;
 
 	// An explicit -logfile replaces the per-user default above rather than adding
 	// to it: the two branches are mutually exclusive, so exactly one file sink
@@ -515,33 +487,28 @@ static int EditorMainImpl(int argc, char** argv) {
 	// not-yet-created Logs/ folder, and the run logs nothing to disk.
 	{
 	    namespace fs = std::filesystem;
-	    const fs::path logPath(finalPath);
-	    if (fs::is_directory(logPath))
+	    if (fs::is_directory(logFile))
 	    {
-		Logger::Log::Error("-logfile '{}' is a directory; pass a file path", finalPath);
+		Logger::Log::Error("-logfile '{}' is a directory; pass a file path", GameEngine::PathToNativeUtf8(logFile));
 	    }
 	    else
 	    {
-		const fs::path parentDir = logPath.parent_path();
+		const fs::path parentDir = logFile.parent_path();
 		if (!parentDir.empty() && !fs::exists(parentDir))
 		{
 		    std::error_code ec;
 		    fs::create_directories(parentDir, ec);
 		    if (ec)
 			Logger::Log::Error("-logfile: failed to create directory '{}': {}",
-					   parentDir.string(), ec.message());
+					   GameEngine::PathToNativeUtf8(parentDir), ec.message());
 		}
 	    }
 	}
 
-	AttachEditorFileSink(finalPath, /*append=*/true);
+	AttachEditorFileSink(logFile, /*append=*/true);
     #endif
 
-    #ifdef _WIN32
-	_putenv_s("GE_LOGFILE", finalPath.c_str());
-    #else
-	setenv("GE_LOGFILE", finalPath.c_str(), 1);
-    #endif
+	ExportLogFileVariable(logFile);
     }
 
     // Refused arguments stop the run here, after the file sink is up, so the
@@ -561,12 +528,13 @@ static int EditorMainImpl(int argc, char** argv) {
 
     if (editorArgs.projectRoot.has_value())
     {
-        Logger::Log::Info("Editor: ProjectRoot set via --project: {}", config.WorkspaceDirectory);
+        Logger::Log::Info("Editor: ProjectRoot set via --project: {}",
+                          GameEngine::PathToUtf8(config.WorkspaceDirectory));
     }
     else
     {
         Logger::Log::Info("Editor: No --project specified; using default user project: {}",
-                          config.WorkspaceDirectory);
+                          GameEngine::PathToUtf8(config.WorkspaceDirectory));
     }
 
     GameEngine::ScriptsConfig scriptsConfig;
@@ -664,20 +632,16 @@ static int EditorMainImpl(int argc, char** argv) {
 }
 
 #ifdef _WIN32
-int WINAPI WinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, _In_ LPSTR lpCmdLine, _In_ int nCmdShow)
+// Hands EditorMainImpl the arguments as UTF-8. The narrow arguments of the C runtime are UTF-8 only from Windows 10
+// version 1903 on (cmake/Utf8CodePage.cmake).
+int wmain(int argc, wchar_t** argv)
 {
-	(void)hInstance;
-	(void)hPrevInstance;
-	(void)lpCmdLine;
-	(void)nCmdShow;
-
-	// Use the CRT-provided argv so command-line handling stays consistent when
-	// running as a Windows subsystem (no console) application.
-	return EditorMainImpl(__argc, __argv);
+    GameEngine::Utf8CommandLine commandLine(argc, argv);
+    return EditorMainImpl(commandLine.Count(), commandLine.Values());
 }
-#endif
-
+#else
 int main(int argc, char** argv)
 {
     return EditorMainImpl(argc, argv);
 }
+#endif

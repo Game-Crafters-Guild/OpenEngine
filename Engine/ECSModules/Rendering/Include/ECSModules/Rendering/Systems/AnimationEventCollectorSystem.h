@@ -5,9 +5,8 @@
 
 namespace GameEngine { namespace Engine::Renderer {
 
-// Opens the animation wave's event dispatch: gives every Animator its event collector (a new one, or a new one in
-// place of a stale id) and empties it, so what the wave's playback fires is that frame's events alone. Runs before
-// AnimationGraph, the first system in the wave that fires events.
+// Clears existing collectors and supplies missing ones to active Animators before AnimationGraph runs.
+// Inactive Animators retain their storage without accepting events from playing parts.
 class AnimationEventCollectorSystem : public ECS::ISystem
 {
 public:

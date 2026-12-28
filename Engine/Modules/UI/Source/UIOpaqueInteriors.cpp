@@ -19,7 +19,8 @@ constexpr float kAntiAliasInsetPx = 1.0f;
 // A clip chain longer than this is malformed; its primitive is not listed.
 constexpr size_t kMaxClipChainWalk = 256;
 
-constexpr uint32_t kOpaqueRejectFlags = kPrimGradientMask | kPrimInsetShadowBit | kPrimCaretBit;
+// A joined shape (kPrimShapePartsBit) is not listed: its parts may cut its box.
+constexpr uint32_t kOpaqueRejectFlags = kPrimGradientMask | kPrimInsetShadowBit | kPrimCaretBit | kPrimShapePartsBit;
 
 // The largest corner semi-axes, each clamped to half the extent as the shader does.
 float LargestRadius(const float (&radii)[4], float extent)
@@ -50,19 +51,19 @@ Mathematics::Rect InsetByBorders(const Mathematics::Rect& rect, const float (&bo
                                         rect.Bottom() - std::max(0.0f, borders[3]));
 }
 
-// The element rect the shader shades: a primitive with effects carries the
-// effect reach as padding in UvRect around it (ExpandForEffects).
+// The element rect the shader shades: a primitive with effects or a joined shape
+// carries their reach as padding in UvRect around it (ExpandForEffects).
 Mathematics::Rect ElementRect(const UIPrimitive& prim)
 {
     const bool hasEffects = prim.ShadowSoftness > 0.0f || prim.GlowRadius > 0.0f ||
                             prim.ShadowOffsetX != 0.0f || prim.ShadowOffsetY != 0.0f;
-    if (!hasEffects)
+    if (!hasEffects && (prim.ModeAndFlags & kPrimShapePartsBit) == 0u)
         return {prim.X, prim.Y, prim.W, prim.H};
     return {prim.X + prim.UvRect[0], prim.Y + prim.UvRect[1],
             prim.W - prim.UvRect[0] - prim.UvRect[2], prim.H - prim.UvRect[1] - prim.UvRect[3]};
 }
 
-// Listed: rect mode, fill alpha 255, opacity 1, no gradient, caret, inset shadow or transform.
+// Listed: rect mode, fill alpha 255, opacity 1, no gradient, caret, inset shadow, joined shape or transform.
 // The interior is inset by the borders, the largest corner radius and 1 px of anti-aliasing,
 // then cut by every clip of the chain, each inset the same way.
 std::optional<Mathematics::Rect> OpaqueInterior(const UIPrimitive& prim,

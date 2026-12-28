@@ -147,7 +147,9 @@ namespace Rendering {
         // The result never falls BELOW max(|col_i|): a singular value bounds
         // every column norm from above, so this can only grow a sphere a
         // previous build published, never shrink one.
-        [[nodiscard]] inline float LargestAxisScale(const float m[16]) noexcept
+        // When requested, report whether the basis is orthogonal with equal nonzero
+        // axis lengths, using the same relative tolerance as the shear test.
+        [[nodiscard]] inline float LargestAxisScale(const float m[16], bool* outUniform = nullptr) noexcept
         {
             const float sq0 = m[0] * m[0] + m[1] * m[1] + m[2] * m[2];
             const float sq1 = m[4] * m[4] + m[5] * m[5] + m[6] * m[6];
@@ -175,7 +177,14 @@ namespace Rendering {
             constexpr float kShearRelativeTolerance = 1.0e-3f;
             constexpr float kOrthogonalP1Tolerance =
                 kShearRelativeTolerance * kShearRelativeTolerance;
-            if (p1 <= kOrthogonalP1Tolerance * largestSq * largestSq)
+            const bool orthogonal = p1 <= kOrthogonalP1Tolerance * largestSq * largestSq;
+            if (outUniform)
+            {
+                const float spread = largestSq - std::min({sq0, sq1, sq2});
+                *outUniform = orthogonal && largestSq > 0.0f && std::isfinite(largestSq) && std::isfinite(p1) &&
+                              spread <= kShearRelativeTolerance * largestSq;
+            }
+            if (orthogonal)
                 return std::sqrt(largestSq); // == max(|col_i|); sqrt is monotonic
 
             // Sheared. The singular values of M are the square roots of the

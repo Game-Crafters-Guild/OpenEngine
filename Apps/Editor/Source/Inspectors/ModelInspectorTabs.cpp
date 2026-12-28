@@ -1,11 +1,13 @@
 #include "Inspectors/ModelInspectorTabs.h"
 
+#include "Types/PathUtils.h"
+
 namespace GameEngine::Editor
 {
 
 ModelInspectorTab& ModelInspectorTabs::Of(const std::filesystem::path& model)
 {
-    return Tabs().GetOrInsert(model.generic_string());
+    return Tabs().GetOrInsert(PathToUtf8(model));
 }
 
 FlatMap<std::string, ModelInspectorTab>& ModelInspectorTabs::Tabs()

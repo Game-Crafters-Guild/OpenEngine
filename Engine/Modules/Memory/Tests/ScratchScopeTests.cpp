@@ -6,6 +6,7 @@
 #include "Memory/AllocationCountScope.h"
 #include "Memory/ScratchScope.h"
 #include "Memory/StatsSnapshot.h"
+#include "Memory/Testing/SettleThreadScratch.h"
 
 #include "JobSystem/JobCounter.h"
 #include "JobSystem/WorkStealingThreadPool.h"
@@ -416,6 +417,34 @@ TEST(ScratchScopeTests, ASpikeIsReleasedAfterTheTrimWindow)
     EXPECT_EQ(released->Shrinks, 1u);
     EXPECT_EQ(released->ReservedBytes, GameEngine::Memory::kArenaFirstBlockBytes);
     EXPECT_GE(released->HighWaterBytes, 8u * 1024 * 1024);
+}
+
+// After a spike at the first close of a window, the longest wait for the release, a settled thread has released the
+// spike's block, and its next scopes allocate nothing.
+TEST(ScratchScopeTests, ASettledThreadAllocatesNothingAfterASpike)
+{
+    std::uint64_t allocations = 0;
+    std::optional<StatsEntry> settled;
+    std::thread thread([&allocations, &settled] {
+        {
+            ScratchScope spike;
+            spike.Allocate(8 * 1024 * 1024);
+        }
+        GameEngine::Memory::Testing::SettleThreadScratch();
+        settled = FindThisThreadsScratch();
+        AllocationCountScope count(CountWindow::ThisThread);
+        for (int close = 0; close < 3 * 1024; ++close)
+        {
+            ScratchScope outermost;
+            outermost.Allocate(1024);
+        }
+        allocations = count.Count();
+    });
+    thread.join();
+    ASSERT_TRUE(settled.has_value());
+    EXPECT_EQ(settled->Shrinks, 1u);
+    EXPECT_EQ(settled->ReservedBytes, GameEngine::Memory::kArenaFirstBlockBytes);
+    EXPECT_EQ(allocations, 0u);
 }
 
 // A peak held only by a nested scope survives that scope's close: the thread's high water and

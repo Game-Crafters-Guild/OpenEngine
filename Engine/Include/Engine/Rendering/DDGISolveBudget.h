@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Platform/ThermalState.h"
 #include "Types/Types.h"
 
 #include <algorithm>
@@ -22,8 +23,8 @@ class DDGISolveBudget
 {
   public:
     // Advance one accepted solve tick. frameDtMs is the frame delta in the
-    // caller's clock (the same one the blend's hysteresis normalization uses).
-    void Tick(float frameDtMs);
+    // caller's clock; thermalState applies a non-destructive ceiling with hysteresis.
+    void Tick(float frameDtMs, Platform::ThermalState thermalState);
 
     // Strict-idle resume: a field held during interaction must not come back
     // at its stale pre-interaction maximum and compete with the same first
@@ -38,15 +39,19 @@ class DDGISolveBudget
     // so releasing the throttle returns to whatever it had settled on.
     void SetConvergedThrottle(bool throttled) { m_ConvergedThrottle = throttled; }
     bool IsConvergedThrottled() const { return m_ConvergedThrottle; }
-    // True while engaging the throttle would change nothing: the cadence
-    // controller already sits at or below the patrol budget. The caller skips
-    // the reduction dispatch and readback in that state — measured on a frame
-    // with no cadence headroom, they were pure cost.
-    bool ThrottleWouldReduce() const { return m_RaysPerTick > kRaysPerTickConverged; }
+    // True when the converged throttle would lower RaysPerTick below the
+    // cadence and thermal ceiling. Callers skip convergence readback when false.
+    bool ThrottleWouldReduce() const
+    {
+        return std::min(m_RaysPerTick, ThermalCeiling()) > kRaysPerTickConverged;
+    }
 
     uint32 RaysPerTick() const
     {
-        return m_ConvergedThrottle ? std::min(m_RaysPerTick, kRaysPerTickConverged) : m_RaysPerTick;
+        uint32 ceiling = std::min(m_RaysPerTick, ThermalCeiling());
+        if (m_ConvergedThrottle)
+            ceiling = std::min(ceiling, kRaysPerTickConverged);
+        return ceiling;
     }
 
   private:
@@ -57,6 +62,11 @@ class DDGISolveBudget
     // so a 12^3 grid is re-swept in about a second at 60 Hz — the bound on
     // how late a lighting change can be noticed.
     static constexpr uint32 kRaysPerTickConverged = 2048;
+    // Proactive thermal ceilings applied alongside the cadence controller.
+    static constexpr uint32 kRaysPerTickThermalFair = 49152;
+    static constexpr uint32 kRaysPerTickThermalSerious = 24576;
+    static constexpr uint32 kRaysPerTickThermalCritical = kRaysPerTickMin;
+    static constexpr float kThermalRecoveryHoldMs = 30000.0f; // hold per step-up tier
     static constexpr uint32 kGrowStepRays = 1024;
     static constexpr float kShrinkFactor = 0.5f;
     static constexpr float kEmaAlpha = 0.2f;
@@ -69,9 +79,28 @@ class DDGISolveBudget
     static constexpr uint32 kRestResumeCooldownTicks = 30;
 
     void Shrink();
+    void UpdateThermalState(float frameDtMs, Platform::ThermalState thermalState);
+    uint32 ThermalCeiling() const
+    {
+        switch (m_ActiveThermalState)
+        {
+            case Platform::ThermalState::Fair:
+                return kRaysPerTickThermalFair;
+            case Platform::ThermalState::Serious:
+                return kRaysPerTickThermalSerious;
+            case Platform::ThermalState::Critical:
+                return kRaysPerTickThermalCritical;
+            case Platform::ThermalState::Unknown:
+            case Platform::ThermalState::Nominal:
+            default:
+                return kRaysPerTickMax;
+        }
+    }
 
     uint32 m_RaysPerTick = kRaysPerTickMax;
     bool m_ConvergedThrottle = false;
+    Platform::ThermalState m_ActiveThermalState = Platform::ThermalState::Nominal;
+    float m_ThermalRecoveryMs = 0.0f;
     float m_DtEmaMs = 0.0f;
     uint32 m_Cooldown = 0;
     uint32 m_OverloadStreak = 0;

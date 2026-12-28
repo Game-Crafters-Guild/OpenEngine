@@ -16,6 +16,9 @@ layout(location = 0) in vec4 aGridData;
 
 const float GE_OCEAN_GEOMETRY_MIN_VERTICAL_WAVE_SIZE = 2.0;
 const float GE_OCEAN_GEOMETRY_MIN_HORIZONTAL_WAVE_SIZE = 8.0;
+// The sea draws past the far plane of a perspective view. A vertex past the far plane gets NDC depth 1e-7 / w: in
+// distance order, like an infinite projection. A triangle across the far plane reads nearer by up to one ring cell.
+const float GE_OCEAN_HORIZON_CLIP_DEPTH = 1.0e-7;
 
 void ModifyVertex(inout VertexOutput v, InstanceData inst)
 {
@@ -72,6 +75,7 @@ void ModifyVertex(inout VertexOutput v, InstanceData inst)
     }
 
     OceanWriteVertexSectorPath(v, pos);
+    v.minClipDepth = GE_OCEAN_HORIZON_CLIP_DEPTH;
     v.normal   = nrm;
     v.uv0      = pointXZ;                       // XZ relative to the view's sector, for every pattern read
     v.custom0  = vec4(1.0);                     // reserved (flat-interpolated)

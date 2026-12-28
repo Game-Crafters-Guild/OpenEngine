@@ -143,7 +143,7 @@ TEST(HotReloadPipelineJoin, CancelReturnsWhileCompilingAndDestructionWaitsForThe
     auto pipeline = MakeGatedPipeline(pool, compiles, gate);
     GateReleaser releaser{gate};
 
-    auto run = pipeline->ExecuteAsync(assemblyPath.string());
+    auto run = pipeline->ExecuteAsync(assemblyPath);
     ASSERT_TRUE(WaitUntilStarted(*gate)) << "the compile stage never started";
 
     pipeline->Cancel();
@@ -165,13 +165,13 @@ TEST(HotReloadPipelineJoin, DestructionWaitsForASupersededRunsCompile)
     auto pipeline = MakeGatedPipeline(pool, compiles, gate);
     GateReleaser releaser{gate};
 
-    auto superseded = pipeline->ExecuteAsync(assemblyPath.string());
+    auto superseded = pipeline->ExecuteAsync(assemblyPath);
     ASSERT_TRUE(WaitUntilStarted(*gate)) << "the first compile stage never started";
 
     // The superseded run resolves at once. The newer run's compile waits in the
     // "Script compiles" channel behind the compile that is still held open:
     // the channel runs one compile at a time.
-    auto newest = pipeline->ExecuteAsync(assemblyPath.string());
+    auto newest = pipeline->ExecuteAsync(assemblyPath);
     ASSERT_EQ(superseded.wait_for(kDeadline), std::future_status::ready);
     EXPECT_EQ(superseded.get().result, HotReloadResult::CancelledByNewOperation);
     EXPECT_EQ(newest.wait_for(kBlockedWindow), std::future_status::timeout)

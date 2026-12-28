@@ -51,39 +51,9 @@ public:
         std::lock_guard<std::mutex> lock(m_Mutex);
         m_Closed = true;
     }
-    void Drain() override {
-        // Capture the owner thread on the first Drain and enforce it thereafter.
-#if GE_DEBUG_INSTRUMENTATION
-        if (!m_OwnerCaptured) {
-            m_OwnerThread = std::this_thread::get_id();
-            m_OwnerCaptured = true;
-        } else {
-            assert(std::this_thread::get_id() == m_OwnerThread && "UiDispatcher::Drain must be called from the same thread that first drained (UI thread)");
-        }
-#endif
-
-        // Enforce the documented no-reentry contract. Drain is UI-thread-only, so a simple
-        // bool guard suffices. A nested Drain (e.g. a posted lambda re-enters UIManager
-        // which calls Drain again) becomes a no-op; any work posted during this pass is
-        // picked up by the next Drain, which is exactly what the UIManager::Update
-        // convergence loop expects.
-        if (m_Draining)
-            return;
-        m_Draining = true;
-
-        // Swap the queue into a persistent drain buffer so both m_Queue and m_DrainBuf
-        // retain their capacity across calls (avoids per-drain heap allocation).
-        {
-            std::lock_guard<std::mutex> lock(m_Mutex);
-            m_DrainBuf.swap(m_Queue);
-        }
-        for (auto& fn : m_DrainBuf) {
-            if (fn) fn();
-        }
-        m_DrainBuf.clear();
-
-        m_Draining = false;
-    }
+    // Runs each action under the UI fault guard: an action that throws is reported and the
+    // actions after it still run.
+    void Drain() override;
     size_t PendingCount() const override {
         std::lock_guard<std::mutex> lock(m_Mutex);
         return m_Queue.size();

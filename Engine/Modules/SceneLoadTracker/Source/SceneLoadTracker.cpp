@@ -5,6 +5,7 @@
 #include "Types/StringUtils.h"
 
 #include <algorithm>
+#include <cmath>
 #include <format>
 #include <limits>
 #include <mutex>
@@ -17,11 +18,19 @@ namespace
 constexpr uint32_t kNoSlot = std::numeric_limits<uint32_t>::max();
 // The seed of a category that declares none.
 constexpr double kDefaultSecondsPerUnit = 0.1;
-// The estimate of a waiting gate. A gate reports no cost of its own.
+// The estimate of a waiting gate that gives no Units, until enough of its Pending has gone to measure a rate.
 constexpr double kDefaultGateSeconds = 1.0;
-// The measured rate replaces the seed once a category was active this long or completed this many units.
+// The seed of a gate that gives Units counts as this many seconds of measured work.
+constexpr double kGateSeedSeconds = 1.0;
+// A pause in which none of a gate's work goes, such as a wait for the disk, adds at most this to its rate.
+constexpr double kGateLongestPause = 1.0;
+// The measured rate replaces the seed once a category was active this long or completed this many units, or once it
+// has kMeasuredRateReports reports.
 constexpr double kMeasuredRateSeconds = 0.5;
 constexpr double kMeasuredRateUnits = 16.0;
+// A measured rate follows about this many of its last reports, the tickets that completed or the falls of a
+// gate: a run of cache hits says nothing of the compiles after it.
+constexpr double kMeasuredRateReports = 64.0;
 // Started work with no report and a waiting gate advance by elapsed / estimate up to this share.
 constexpr double kUnreportedShare = 0.9;
 
@@ -35,6 +44,33 @@ double UnreportedRemaining(double estimate, double elapsed)
 {
     return estimate - std::min(kUnreportedShare * estimate, elapsed);
 }
+
+// What a value that a game gives counts as. One that is not finite would stay in a sum or a rate for good.
+double FiniteOrZero(double value)
+{
+    return std::isfinite(value) ? value : 0.0;
+}
+
+// The seconds and the units of the work that was done. The older reports fade.
+struct MeasuredRate
+{
+    double Seconds = 0.0;
+    double Units = 0.0;
+    double Reports = 0.0;
+
+    void Add(double seconds, double units, double reports)
+    {
+        Seconds += seconds;
+        Units += units;
+        Reports += reports;
+        if (Reports <= kMeasuredRateReports)
+            return;
+        const double kept = kMeasuredRateReports / Reports;
+        Seconds *= kept;
+        Units *= kept;
+        Reports = kMeasuredRateReports;
+    }
+};
 } // namespace
 
 struct SceneLoadTracker::TrackerState
@@ -46,6 +82,40 @@ struct SceneLoadTracker::TrackerState
         std::function<GateReport()> Evaluate;
         bool Waiting = false;
         std::chrono::steady_clock::time_point WaitingSince{}; // the first Tick of this wait
+        double UnitsAtLastTick = 0.0;
+        double SecondsSinceFall = 0.0; // the wait since the gate's units last fell
+        MeasuredRate Rate;
+
+        static double UnitsOf(const GateReport& report)
+        {
+            if (report.State != GateState::Waiting)
+                return 0.0;
+            return report.Units > 0.0 ? report.Units : static_cast<double>(report.Pending);
+        }
+
+        // `seed` is the category's seconds per unit: a gate that gives Units starts at it.
+        void Measure(const GateReport& report, double seed, double interval)
+        {
+            if (report.Units > 0.0 && Rate.Units == 0.0)
+                Rate = {.Seconds = kGateSeedSeconds, .Units = kGateSeedSeconds / seed};
+            const double units = UnitsOf(report);
+            SecondsSinceFall = UnitsAtLastTick > 0.0 ? SecondsSinceFall + interval : 0.0;
+            if (units < UnitsAtLastTick)
+            {
+                Rate.Add(std::min(SecondsSinceFall, kGateLongestPause), UnitsAtLastTick - units, 1.0);
+                SecondsSinceFall = 0.0;
+            }
+            UnitsAtLastTick = units;
+        }
+
+        // The seconds that the waiting gate still needs. An item that takes longer than the rate says is taken to
+        // need as long again as it took so far.
+        double SecondsRemaining(const GateReport& report, std::chrono::steady_clock::time_point now) const
+        {
+            if (report.Units > 0.0 || (report.Pending > 0 && Rate.Units >= kMeasuredRateUnits))
+                return std::max(UnitsOf(report) * Rate.Seconds / Rate.Units, SecondsSinceFall);
+            return UnreportedRemaining(kDefaultGateSeconds, SecondsBetween(WaitingSince, now));
+        }
     };
 
     std::string NameOf(StringId id)
@@ -127,18 +197,18 @@ struct SceneLoadTracker::CategoryState
     }
 
     // A completed ticket gives its units and its shares to the measured rate at the next Tick.
-    // A dropped ticket gives none.
+    // A dropped ticket gives none, and one of 0 units says nothing of what a unit takes.
     void Close(uint32_t index, bool completed)
     {
         const Slot& slot = Slots[index];
-        if (completed)
+        if (completed && slot.Units > 0.0)
         {
             UnitsSinceTick += slot.Units;
             SecondsSinceTick += slot.ActiveSeconds;
             ++CompletedSinceTick;
-            if (!slot.SeenRunning)
-                ++CompletedUnseenSinceTick;
         }
+        if (completed && !slot.SeenRunning)
+            ++CompletedUnseenSinceTick;
         (slot.Running ? Running : Queued) -= 1;
         RemainingUnits -= slot.Units;
         if (slot.Prev != kNoSlot)
@@ -155,9 +225,10 @@ struct SceneLoadTracker::CategoryState
     // The wall seconds per unit: the measured rate once there is enough of it, else the seed.
     double SecondsPerUnit() const
     {
-        const bool measured = ActiveUnits > 0.0 &&
-                              (ActiveSeconds >= kMeasuredRateSeconds || ActiveUnits >= kMeasuredRateUnits);
-        return measured ? ActiveSeconds / ActiveUnits : SecondsPerUnitSeed;
+        const bool measured = Rate.Units > 0.0 && (Rate.Seconds >= kMeasuredRateSeconds ||
+                                                   Rate.Units >= kMeasuredRateUnits ||
+                                                   Rate.Reports >= kMeasuredRateReports);
+        return measured ? Rate.Seconds / Rate.Units : SecondsPerUnitSeed;
     }
 
     // Main thread, in Tick. Moves the tickets that completed since the last Tick into the measured rate
@@ -169,8 +240,7 @@ struct SceneLoadTracker::CategoryState
         // the interval. Time in the queue is not work.
         const uint32_t sharing = RunningAtLastTick + CompletedUnseenSinceTick;
         const double share = sharing > 0 ? interval / sharing : 0.0;
-        ActiveSeconds += SecondsSinceTick + share * CompletedSinceTick;
-        ActiveUnits += UnitsSinceTick;
+        Rate.Add(SecondsSinceTick + share * CompletedSinceTick, UnitsSinceTick, CompletedSinceTick);
         UnitsSinceTick = 0.0;
         SecondsSinceTick = 0.0;
         CompletedSinceTick = 0;
@@ -209,17 +279,18 @@ struct SceneLoadTracker::CategoryState
     uint32_t Background = 0;
     uint64_t Done = 0;
     uint64_t Failed = 0;
+    // The Frame tickets of Done and Failed.
+    uint64_t FrameSettled = 0;
     double RemainingUnits = 0.0;
     double SecondsPerUnitSeed = kDefaultSecondsPerUnit;
-    // The measured rate: the shares of the Tick intervals that completed Frame tickets ran in, and
-    // their units. A dropped ticket adds neither.
-    double ActiveSeconds = 0.0;
-    double ActiveUnits = 0.0;
-    // The tickets that completed since the last Tick: their units, their shares and their number.
+    // The shares of the Tick intervals that completed Frame tickets ran in, and their units. A dropped
+    // ticket adds none.
+    MeasuredRate Rate;
+    // The tickets with units that completed since the last Tick: their units, their shares and their number.
     double UnitsSinceTick = 0.0;
     double SecondsSinceTick = 0.0;
     uint32_t CompletedSinceTick = 0;
-    uint32_t CompletedUnseenSinceTick = 0; // no Tick saw them running
+    uint32_t CompletedUnseenSinceTick = 0; // of all that completed, those that no Tick saw running
     uint32_t RunningAtLastTick = 0;
     // Set by Category::Revoke. A ticket that ends after it is not counted or logged.
     bool Revoked = false;
@@ -289,6 +360,8 @@ void SceneLoadTracker::WorkTicket::Finish(bool completed)
         if (category->Revoked)
             return;
         (completed ? category->Done : category->Failed) += 1;
+        if (m_Need == Need::Frame)
+            ++category->FrameSettled;
     }
     if (completed)
         return;
@@ -371,7 +444,7 @@ SceneLoadTracker::WorkTicket SceneLoadTracker::Category::BeginWork(StringId name
         ++m_State->Background;
         return WorkTicket(m_State, kNoSlot, name, need);
     }
-    return WorkTicket(m_State, m_State->Open(name, units), name, need);
+    return WorkTicket(m_State, m_State->Open(name, FiniteOrZero(units)), name, need);
 }
 
 std::function<void()> SceneLoadTracker::Category::Track(std::string_view name, Need need, std::function<void()> work)
@@ -443,7 +516,7 @@ SceneLoadTracker::Category SceneLoadTracker::RegisterCategory(const CategoryDesc
     state->Id.assign(desc.Id);
     state->Label.assign(desc.Label);
     state->Unit = desc.Unit;
-    if (desc.DefaultSecondsPerUnit > 0.0)
+    if (FiniteOrZero(desc.DefaultSecondsPerUnit) > 0.0)
         state->SecondsPerUnitSeed = desc.DefaultSecondsPerUnit;
     state->Tracker = m_State;
     std::lock_guard lock(m_State->Mutex);
@@ -505,6 +578,8 @@ void SceneLoadTracker::Tick(std::chrono::steady_clock::time_point now)
     std::vector<CategoryStatus>& rows = m_Status.Categories;
     const double interval = m_HasTicked ? SecondsBetween(m_LastTick, now) : 0.0;
     m_LastTick = now;
+    uint64_t frameSettled = 0;
+    m_Status.PipelinesToBuild = 0;
     {
         std::lock_guard lock(m_State->Mutex);
         UpdateRows();
@@ -519,6 +594,9 @@ void SceneLoadTracker::Tick(std::chrono::steady_clock::time_point now)
             row.Done += category->Done;
             row.Failed += category->Failed;
             row.RemainingUnits += category->RemainingUnits;
+            frameSettled += category->FrameSettled;
+            if (category->Unit == CostUnit::Pipelines)
+                m_Status.PipelinesToBuild += category->Queued + category->Running;
             if (category->Head == kNoSlot)
                 continue;
             const CategoryState::Slot& oldest = category->Slots[category->Head];
@@ -532,7 +610,9 @@ void SceneLoadTracker::Tick(std::chrono::steady_clock::time_point now)
         m_GateRunning = 0;
         for (TrackerState::GateEntry& gate : m_State->Gates)
         {
-            const GateReport report = gate.Evaluate();
+            GateReport report = gate.Evaluate();
+            report.Units = FiniteOrZero(report.Units);
+            gate.Measure(report, gate.Category->SecondsPerUnitSeed, interval);
             if (report.State != GateState::Waiting)
             {
                 gate.Waiting = false;
@@ -548,8 +628,7 @@ void SceneLoadTracker::Tick(std::chrono::steady_clock::time_point now)
                 row.Reason = report.Reason;
             row.GatePending += report.Pending;
             m_GateRunning += report.Running;
-            row.SecondsRemaining = std::max(
-                row.SecondsRemaining, UnreportedRemaining(kDefaultGateSeconds, SecondsBetween(gate.WaitingSince, now)));
+            row.SecondsRemaining = std::max(row.SecondsRemaining, gate.SecondsRemaining(report, now));
         }
     }
 
@@ -559,8 +638,26 @@ void SceneLoadTracker::Tick(std::chrono::steady_clock::time_point now)
     for (const CategoryStatus& row : rows)
         m_Status.SecondsRemaining = std::max(m_Status.SecondsRemaining, row.SecondsRemaining);
     UpdateProgress(now);
+    CountWorkMoves(frameSettled);
     if (m_Status.ReadyToShow && !wasReady)
         Ready.Invoke();
+}
+
+void SceneLoadTracker::CountWorkMoves(uint64_t frameSettled)
+{
+    std::size_t gatePending = 0;
+    for (const CategoryStatus& row : m_Status.Categories)
+        gatePending += row.GatePending;
+    // A fall of the gates' pending work counts only between Ticks that are not ready: a gate that clears
+    // for a frame and then waits again moved nothing.
+    const bool gatesFell = !m_Status.ReadyToShow && m_HasNotReadyTick && gatePending < m_LastNotReadyGatePending;
+    if (frameSettled != m_LastFrameSettled || gatesFell)
+        ++m_Status.WorkMoves;
+    m_LastFrameSettled = frameSettled;
+    if (m_Status.ReadyToShow)
+        return;
+    m_LastNotReadyGatePending = gatePending;
+    m_HasNotReadyTick = true;
 }
 
 void SceneLoadTracker::UpdateProgress(std::chrono::steady_clock::time_point now)

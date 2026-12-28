@@ -147,6 +147,29 @@ TEST(MenuCaptureZeroIdTests, ZeroIdStampsAreRefusedAndReachNoRow)
     EXPECT_FALSE(label->Checked);
 }
 
+// The builder gives a row without a command an id of its own, so the icon of "Missing: Rock.fbx" reaches that row only.
+TEST(MenuCaptureZeroIdTests, ABuiltRowWithoutACommandIsDisabledAndHasItsOwnIcon)
+{
+    InterceptableContextMenu menu(std::make_unique<RecordingBackendMenu>());
+    ContextMenuBuilder builder;
+    builder.AddItem("Missing: Rock.fbx", 0, MenuItemFlag_Disabled, -1, "editor:Icons/info.svg")
+        .AddItem("---", 0)
+        .AddItem("Copy GUID", 7);
+    builder.Build(&menu);
+
+    const InterceptableContextMenu::Capture capture = CaptureOf(menu);
+    ASSERT_EQ(capture.Items.size(), 3u);
+    const auto* missing = FindByPath(capture, "Missing: Rock.fbx");
+    ASSERT_NE(missing, nullptr);
+    EXPECT_FALSE(missing->IsSubMenu);
+    EXPECT_FALSE(missing->Enabled);
+    EXPECT_EQ(missing->Icon, "editor:Icons/info.svg");
+    const auto* command = FindByPath(capture, "Copy GUID");
+    ASSERT_NE(command, nullptr);
+    EXPECT_TRUE(command->Enabled);
+    EXPECT_TRUE(command->Icon.empty());
+}
+
 TEST(MenuCaptureZeroIdTests, RealIdsStillStampTheirOwnRow)
 {
     auto backend = std::make_unique<RecordingBackendMenu>();

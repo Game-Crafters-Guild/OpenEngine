@@ -71,4 +71,23 @@ bool AssetManagerSceneResolver::TryGetGuidAndType(const std::filesystem::path& a
     return true;
 }
 
+GUID AssetManagerSceneResolver::GuidOfUser(const std::filesystem::path& userFile) const
+{
+    return userFile.empty() ? GUID::Null() : m_Registry.GetOrCreateAssetGUID(userFile);
+}
+
+void AssetManagerSceneResolver::NoteReferenceFoundByPath(ReferenceFoundByPath reference) const
+{
+    if (reference.User.IsNull())
+        reference.User = GuidOfUser(reference.UserFile);
+    m_AssetManager.GetReferencesFoundByPath().Add(std::move(reference));
+}
+
+void AssetManagerSceneResolver::ForgetReferencesFoundByPath(const std::filesystem::path& userFile) const
+{
+    ReferencesFoundByPath& references = m_AssetManager.GetReferencesFoundByPath();
+    if (!references.IsEmpty())
+        references.Forget(GuidOfUser(userFile));
+}
+
 } // namespace GameEngine::Scene

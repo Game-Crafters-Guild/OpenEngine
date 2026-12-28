@@ -7,7 +7,7 @@ DeformationMotionRefusal ClassifyDeformationMotionView(const DeformationMotionVi
 {
     // Nothing to produce comes first: it is the ordinary state of most views,
     // and a view with nothing deforming must not warn about its shape.
-    if (!view.HasDeformingBatchKeys)
+    if (!view.HasDeformingBatchKeys && !view.HasContributorMotionHeads)
         return DeformationMotionRefusal::NoDeformingMaterial;
     if (view.CompatibilityProfile)
         return DeformationMotionRefusal::CompatibilityProfile;
@@ -15,7 +15,9 @@ DeformationMotionRefusal ClassifyDeformationMotionView(const DeformationMotionVi
         return DeformationMotionRefusal::Letterboxed;
     if (view.DepthSampleCount != 1u)
         return DeformationMotionRefusal::Multisampled;
-    if (!view.HasRenderedHistory)
+    // Only the entity motion variant reads the per-instance history; a motion head of procedural
+    // output (grass) has no scene instance.
+    if (view.HasDeformingBatchKeys && !view.HasRenderedHistory)
         return DeformationMotionRefusal::NoRenderedHistory;
     return DeformationMotionRefusal::None;
 }
@@ -35,8 +37,8 @@ const char* DeformationMotionRefusalReason(DeformationMotionRefusal refusal)
                "multisample resolve. Use TAA instead of MSAA on this view to get it";
     case DeformationMotionRefusal::NoDeformingMaterial:
         return "no material in this view moves its vertices in a form the motion pass can follow "
-               "(a plain ModifyVertex that returns a position). Terrain, ocean and grass are not "
-               "covered";
+               "(a plain ModifyVertex that returns a position, or terrain grass). Terrain and ocean are "
+               "not covered";
     case DeformationMotionRefusal::NoRenderedHistory:
         return "the view's per-object history is not ready on its first frame";
     case DeformationMotionRefusal::None:

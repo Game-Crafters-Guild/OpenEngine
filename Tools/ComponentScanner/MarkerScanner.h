@@ -7,6 +7,7 @@
 
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace GameEngine::ComponentScanner
@@ -43,6 +44,9 @@ struct MarkerLines
     // registered; a struct with no fields and no marker is not a component.
     FlatSet<int> Tag;
 
+    // The first "@ge-" marker of each marker line, as a view of the scanner's constant word table.
+    FlatMap<int, std::string_view> FirstWord;
+
     // The text after "@ge-readonly" or "@ge-engine-internal" on its line: on a struct, the system
     // that writes the component, which a refused script write names.
     FlatMap<int, std::string> Writers;
@@ -74,7 +78,8 @@ namespace MarkerScanner
 {
 // Scan raw source lines for marker comments, keyed by 1-based line. Only a "//" comment that starts with a marker
 // carries markers, each on its own ("// [DoNotSerialize] @ge-readonly Writer"); prose and documentation carry none.
-// A malformed @ge-range and a marker in a documentation comment ("///", "//!") are appended to `outWarnings`.
+// A malformed @ge-range, an unknown "@ge-" word and a marker in a documentation comment ("///", "//!") are appended to
+// `outWarnings`. The words of the script API (ApiMarkerLines.h) are known, and mark nothing here.
 MarkerLines Scan(const std::vector<std::string>& lines, std::vector<SourceWarning>& outWarnings);
 }
 

@@ -19,6 +19,8 @@ import fnmatch
 import io
 import json
 import os
+import random
+import re
 import shutil
 import subprocess
 import sys
@@ -35,6 +37,7 @@ import content_archive  # noqa: E402
 
 kSourceVersion = package.SourceVersion(package.kRepoRoot / "VERSION")
 kHasBundler = (package.kFacadeDir / "node_modules" / "esbuild" / "bin" / "esbuild").is_file()
+kImportMap = re.compile(r'<script type="importmap">(.*?)</script>', re.S)
 
 
 def ArchiveTool() -> Path:
@@ -79,7 +82,7 @@ kShaderPortNotices = {
     "ThirdParty/KinoBloom/LICENSE.md": ("Engine/Modules/Rendering/Shaders/bloom_octave_gather.frag",
                                         "Engine/Modules/Rendering/Shaders/fog_glow_*.frag"),
     "ThirdParty/MinimalAgX/LICENSE.txt": ("Engine/Modules/Rendering/Shaders/tonemap.frag",),
-    "ThirdParty/OCASMDepthVeil/LICENSE": ("Engine/Modules/Rendering/Shaders/bloom_threshold.frag",),
+    "ThirdParty/OCASMDepthVeil/LICENSE": ("Engine/Modules/Rendering/Shaders/bloom_threshold.comp",),
     "ThirdParty/OpenColorIO/LICENSE.txt": ("Engine/Modules/Rendering/Shaders/Includes/tonemap_aces2*.glsl",),
     "ThirdParty/PunikontaVhs/LICENSE.md": ("Engine/Modules/Rendering/Shaders/vhs.frag",),
     "ThirdParty/SENaturalBloomDirtyLens/LICENSE.txt": (
@@ -92,33 +95,40 @@ kShaderPortNotices = {
     "Packages/film-simulation/LICENSE.txt": ("Packages/film-simulation/Assets/Shaders/film_simulation_grain.frag",),
 }
 
-# Rows that ship although the source model below holds none of their files: MaterialVariantCook
-# composes the ocean surface programs into the engine pack and into every game's cook.
-kShippedPorts = {"Engine/Modules/Ocean/NOTICE"}
 
-# Rows that no web package or game ships, with the reason. The test fails when the source model
-# carries one. Every row is carried by the model or marked here or in kShippedPorts.
-kUnshippedPorts = {
-    "ThirdParty/Slug/LICENSE-MIT": "ui_sdf is an editor stage shader; the pack cooks only the IBL ones, a game none",
-    "Packages/film-simulation/LICENSE.txt": "film_simulation_grain is an editor package, not a library package",
-    "ThirdParty/GTAO/LICENSE.txt": "the gtao packages are editor packages, not library packages",
-    "ThirdParty/PunikontaVhs/LICENSE.md": "the vhs packages are editor packages, not library packages",
-}
+kInclude = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.MULTILINE)
+
+
+def WithIncludes(paths: list[Path]) -> set[Path]:
+    """`paths` and every file that they include, directly or not."""
+    found: set[Path] = set()
+    pending = [path.resolve() for path in paths if path.is_file()]
+    while pending:
+        path = pending.pop()
+        if path in found:
+            continue
+        found.add(path)
+        roots = (path.parent, engine_pack.kEngineShaders, *builtin_shader_cook.kSharedShaderRoots)
+        for name in kInclude.findall(path.read_text(encoding="utf-8", errors="replace")):
+            included = next((root / name for root in roots if (root / name).is_file()), None)
+            if included is not None:
+                pending.append(included.resolve())
+    return found
 
 
 def EnginePackShaderSources() -> set[str]:
-    """Every shader source the engine pack cooks or carries, relative to the repository root."""
+    """Every shader source the engine pack cooks, includes or carries, relative to the repository root."""
     sources = []
-    for stages in engine_pack.kPackPackages.values():
+    for stages in builtin_shader_cook.kPackages.values():
         for stage in stages.values():
             sources.append(stage if isinstance(stage, str) else stage[0])
-    sources += [builtin_shader_cook.kEditorStageShaders[name][0] for name in engine_pack.kIblStageShaders]
+    sources += [source for source, _ in builtin_shader_cook.kStageShaders.values()]
     paths = [builtin_shader_cook.ResolveShaderSource(name, engine_pack.kEngineShaders) for name in sources]
     for directory in export_web_player.kEngineShaderDirs:
         paths += (engine_pack.kEngineShaders / directory).rglob("*")
     for root, _ in export_web_player.kPackageShaderMounts:
         paths += root.rglob("*")
-    return {path.relative_to(package.kRepoRoot).as_posix() for path in paths if path.is_file()}
+    return {path.relative_to(package.kRepoRoot).as_posix() for path in WithIncludes(paths)}
 
 
 class StubTree:
@@ -197,7 +207,6 @@ class PackageTests(unittest.TestCase):
 
     @unittest.skipUnless(kHasBundler, "the facade's bundler is not installed: npm ci in Apps/WebLibrary/ts")
     def test_check_reports_each_build_download(self):
-        WritePack(self.tree.pack, {"Assets/zeros.bin": bytes(100_000)})
         package.Build(self.tree.Args(), self.out)
         report = io.StringIO()
         with contextlib.redirect_stdout(report):
@@ -206,7 +215,9 @@ class PackageTests(unittest.TestCase):
                 for line in report.getvalue().splitlines()[1:-1]}
         pack = rows["opengine-core.gepak"]
         self.assertEqual(pack[0], (self.out / "opengine-core.gepak").stat().st_size)
-        self.assertLess(pack[2], pack[1])  # brotli beats gzip on a run of zeros
+        raw, gzipped, brotli = rows["opengine.mjs"]
+        self.assertLess(brotli, gzipped)  # brotli beats gzip on script text
+        self.assertLess(gzipped, raw)
         for build in package.kBuilds:
             shared = [rows[name] for name in ("opengine.mjs", package.kBindingName,
                                               "opengine-core.gepak", *package.ModuleFiles(build))]
@@ -215,7 +226,9 @@ class PackageTests(unittest.TestCase):
 
     @unittest.skipUnless(kHasBundler, "the facade's bundler is not installed: npm ci in Apps/WebLibrary/ts")
     def test_a_split_pack_joins_back_and_checks(self):
-        WritePack(self.tree.pack, {f"Assets/{n}.bin": bytes(range(256)) * 40 for n in range(10)})
+        # Random bytes: the archive stores a file that does not compress as it is, so the pack spans many parts.
+        noise = random.Random(0)
+        WritePack(self.tree.pack, {f"Assets/{n}.bin": noise.randbytes(10240) for n in range(10)})
         package.Build(self.tree.Args(), self.out)
         whole = (self.out / package.kEnginePackName).read_bytes()
         parts = package.SplitPack(self.out, partBytes=4096)
@@ -287,20 +300,14 @@ class PackageTests(unittest.TestCase):
     def test_every_shader_port_the_engine_pack_carries_has_its_notice_in_every_game(self):
         sources = EnginePackShaderSources()
         listed = {notice.Path for notice in package.kRepoNotices if not notice.PackageOnly}
-        self.assertLessEqual(kShippedPorts | kUnshippedPorts.keys(), kShaderPortNotices.keys())
-        self.assertEqual(kShippedPorts & kUnshippedPorts.keys(), set())
         for notice, patterns in kShaderPortNotices.items():
             for pattern in patterns:
                 self.assertTrue(any(package.kRepoRoot.glob(pattern)), f"{pattern} matches no file")
             carried = sorted(source for source in sources
                              if any(fnmatch.fnmatchcase(source, pattern) for pattern in patterns))
             with self.subTest(notice=notice):
-                if notice in kUnshippedPorts:
-                    self.assertEqual(carried, [], f"marked not shipped ({kUnshippedPorts[notice]})")
-                elif carried or notice in kShippedPorts:
-                    self.assertIn(notice, listed, f"the engine pack carries {carried or patterns}")
-                else:
-                    self.fail("the source model holds none of its files: mark the row shipped or not shipped")
+                self.assertNotEqual(carried, [], "the engine pack carries none of its files: remove the row")
+                self.assertIn(notice, listed, f"the engine pack carries {carried}")
 
     def test_the_game_and_editor_notices_are_the_list_without_the_package_only_entries(self):
         for carrier in ("game", "editor"):
@@ -370,6 +377,51 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(manifest["publishConfig"], {"tag": "alpha"})
         package.WritePackageJson(self.out, "2026.10.0")
         self.assertNotIn("publishConfig", json.loads((self.out / "package.json").read_text(encoding="utf-8")))
+
+    def test_the_manifest_leads_to_the_site_the_source_and_the_issues(self):
+        self.out.mkdir()
+        package.WritePackageJson(self.out, "2026.10.0-alpha.1")
+        manifest = json.loads((self.out / "package.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest.get("homepage"), "https://openengine.dev/")
+        self.assertEqual(manifest.get("repository"),
+                         {"type": "git", "url": "git+https://github.com/Game-Crafters-Guild/OpenEngine.git",
+                          "directory": package.kLibraryDir.relative_to(package.kRepoRoot).as_posix()})
+        self.assertEqual(manifest.get("bugs"), "https://github.com/Game-Crafters-Guild/OpenEngine/issues")
+        self.assertIn("webgpu", manifest.get("keywords", []))
+
+
+class DocumentLinkTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.out = Path(temp.name)
+        for name in package.PackageFiles():
+            (self.out / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.out / name).touch()
+        for name in package.kDocuments:
+            shutil.copy2(package.kLibraryDir / name, self.out / name)
+        package.CopyExamples(self.out)
+
+    def test_each_link_in_the_package_documents_opens_a_file_of_the_package(self):
+        self.assertEqual(package.DocumentLinkProblems(self.out), [])
+
+    def test_the_check_reports_a_link_to_a_file_outside_the_package_with_its_document(self):
+        (self.out / "llms.txt").write_text("[guide](README.md)\n", encoding="utf-8")
+        (self.out / "README.md").write_text(
+            "[types](opengine.d.ts) [section](llms.txt#rules) [here](#rules) [site](https://openengine.dev/docs/) "
+            "[examples](examples/) [source](ts/opengine.d.ts) [parent](../LICENSE)\n", encoding="utf-8")
+        self.assertEqual(package.Check(self.out, Path(), allowStub=True, reportSizes=False),
+                         ["README.md links ts/opengine.d.ts, which is not in the package",
+                          "README.md links ../LICENSE, which is not in the package"])
+
+    def test_each_package_document_maps_the_library_name_to_a_file_of_the_package(self):
+        # A browser refuses the bare name that the examples import when the page has no import map for it.
+        for name in package.kDocuments:
+            with self.subTest(document=name):
+                importMap = kImportMap.search((self.out / name).read_text(encoding="utf-8"))
+                self.assertIsNotNone(importMap, f"{name} has no import map")
+                target = json.loads(importMap[1])["imports"][package.kPackageName]
+                self.assertTrue((self.out / target.rpartition("/")[2]).is_file(), target)
 
 
 class PackPathTests(unittest.TestCase):

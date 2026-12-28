@@ -81,6 +81,9 @@
   "passes": [
     { "id": "ViewParamsUpload", "type": "ViewParamsUpload", "enabled": true, "buffer": "ViewParams" },
     { "id": "DepthPrepass", "type": "DepthPrepass", "enabled": true },
+    { "id": "HZBBuild", "type": "HZBBuild", "enabled": true },
+    { "id": "OcclusionCullP2", "type": "OcclusionCullP2", "enabled": true },
+    { "id": "ScatterB", "type": "ScatterB", "enabled": true },
     { "id": "DepthResolve", "type": "DepthResolve", "enabled": true },
     { "id": "LightUpload", "type": "LightUpload", "enabled": true, "buffer": "LightBuffer" },
     {
@@ -126,9 +129,6 @@
       "targetBuffer": "LightIndexBuffer"
     },
     { "id": "World", "type": "WorldRender", "enabled": true, "keywords": ["ForwardPlus"] },
-    { "id": "HZBBuild", "type": "HZBBuild", "enabled": true },
-    { "id": "OcclusionCullP2", "type": "OcclusionCullP2", "enabled": true },
-    { "id": "ScatterB", "type": "ScatterB", "enabled": true },
     { "id": "SortedTransparent", "type": "SortedTransparent", "enabled": true, "keywords": ["ForwardPlus"] },
     {
       "id": "ClusterDebugOverlay",

@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -14,6 +15,7 @@ namespace GameEngine {
 
 namespace Platform {
 struct EnvironmentEdit;
+class ProcessTree;
 }
 
 // Result of running a shell command through CancellableShellProcess.
@@ -29,7 +31,8 @@ struct ShellProcessResult
     std::size_t overlongStdoutLines = 0;  // argv Run only: lines of the line stream dropped for
                                           // exceeding kMaxProcessStdoutLineBytes
     std::string startError;     // argv Run only: why the program did not start and the fix, when PATH holds its
-                                // name only as a command script or a given path is refused; else empty
+                                // name only as a command script, a given path is refused or Windows does not let
+                                // the created process run; else empty
 };
 
 /// The longest stdout line the argv Run() hands to its line callback: 1 MiB. A longer
@@ -60,12 +63,25 @@ struct ProcessLaunch
     /// When true, the child's stderr is its stdout pipe: `onLine` gets the lines of both streams in the order the
     /// child wrote them, and ShellProcessResult::stderrTail stays empty. When false, `onLine` gets stdout only.
     bool StderrJoinsStdout = false;
+    /// When true, a canceled Run() ends all that the child started and waits at most 2 s for it; on Windows the end of
+    /// this process ends it too. Off Windows the child has its own session: no terminal input and no Ctrl+C. Leave it
+    /// false for a program that can start a server of other builds: dotnet, and cmake on Windows (kCancelEndsCMakeTree).
+    bool CancelEndsProcessTree = false;
 };
+
+/// ProcessLaunch::CancelEndsProcessTree of a cmake launch. False on Windows because of BuildPipeline::CompilePlayer: its
+/// first compiler can start mspdbsrv.exe, the one server that then writes the debug files of all builds of the user. The
+/// build of a C++ module is no reason: NativeBuildLock ends all that the build started, with or without a cancel.
+#if defined(_WIN32)
+inline constexpr bool kCancelEndsCMakeTree = false;
+#else
+inline constexpr bool kCancelEndsCMakeTree = true;
+#endif
 
 // Runs an executable directly (no shell), captures merged stdout/stderr, and waits for it to exit. A name without
 // a folder is searched as ProcessLaunch::Executable states, in this process's PATH. On POSIX a file that the
-// system cannot run (text without a "#!" line, an empty file) does not start: the child exits 127 with no output, and
-// no shell runs it.
+// system cannot run (text without a "#!" line, an empty file) does not start: `exitCode` is 127, the output is empty,
+// and no shell runs it.
 //
 // Arguments are passed to the child verbatim (no shell parsing), so paths and
 // other values containing spaces or shell metacharacters need no quoting and
@@ -103,7 +119,7 @@ std::string PathWithPackageManagerFolders();
 class CancellableShellProcess
 {
 public:
-    CancellableShellProcess() = default;
+    CancellableShellProcess();
     ~CancellableShellProcess();
 
     CancellableShellProcess(const CancellableShellProcess&) = delete;
@@ -111,7 +127,9 @@ public:
 
     // Runs `command` through the platform shell (cmd /C on Windows, /bin/sh -c on POSIX) in `workingDirectory`, which
     // cmd.exe searches first for a bare name (empty inherits this process's), and merges its output. `onLine` gets each
-    // line without its ending; `shouldCancel` is polled, and true or Kill() ends the child with the output so far.
+    // line without its ending; `shouldCancel` is polled, and true or Kill() ends the child with the output so far. Off
+    // Windows it is a launch of the shell through the Run() below: the end of input is immediate, and a cancel ends all
+    // that the command started (ProcessLaunch::CancelEndsProcessTree).
     ShellProcessResult Run(const std::string& command,
                            const std::filesystem::path& workingDirectory,
                            std::function<bool()> shouldCancel,
@@ -140,8 +158,12 @@ private:
 
 #if defined(_WIN32)
     void* m_ProcessHandle = nullptr;        // HANDLE; nullptr when idle
+    std::unique_ptr<Platform::ProcessTree> m_ProcessTree;  // holds the live child when a cancel ends its process tree
 #else
+    int ReapChildLocked();                  // waits for the child, returns its exit code; call with m_HandleMutex held
+
     int   m_Pid = -1;                       // child pid; -1 when idle
+    bool  m_CancelEndsProcessTree = false;  // ProcessLaunch::CancelEndsProcessTree of the live child
 #endif
 };
 

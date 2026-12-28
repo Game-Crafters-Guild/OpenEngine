@@ -34,6 +34,7 @@ namespace GameEngine.Scripting
         StartOffSurface = 4,
         NoRoute = 5,
         DynamicBody = 6,
+        BlockedByAgent = 7,
     }
 
     /// <summary>
@@ -49,12 +50,24 @@ namespace GameEngine.Scripting
         {
         }
 
+        /// <summary>
+        /// Where the order stands.
+        /// </summary>
         [FieldOffset(0)]
         public AgentState State;
+        /// <summary>
+        /// Why the order waits or failed; None otherwise.
+        /// </summary>
         [FieldOffset(1)]
         public StatusReason Reason;
+        /// <summary>
+        /// The path ends at the reachable point nearest the destination, not at the destination.
+        /// </summary>
         [FieldOffset(2)]
         public bool PartialPath;
+        /// <summary>
+        /// The surface tiles left to bake while the order waits with SurfaceNotBaked; 0 otherwise, and 0 while the bake does not know its tile count yet (it waits for data, or measures fitted bounds).
+        /// </summary>
         [FieldOffset(4)]
         public uint PendingTiles;
     }
@@ -64,7 +77,7 @@ namespace GameEngine.Scripting
     /// </summary>
     public static unsafe partial class Navigation
     {
-        private static readonly BindingTable s_Table = BindingTable.Acquire("Navigation", 0x0EA1CDCABBC21084UL, 5);
+        private static readonly BindingTable s_Table = BindingTable.Acquire("Navigation", 0x986AA86D40C50A8EUL, 5);
         private static readonly delegate* unmanaged[Cdecl]<ulong, int> s_ClearDestination = (delegate* unmanaged[Cdecl]<ulong, int>)s_Table[0];
         private static readonly delegate* unmanaged[Cdecl]<ulong, AgentStatus*, int> s_GetStatus = (delegate* unmanaged[Cdecl]<ulong, AgentStatus*, int>)s_Table[1];
         private static readonly delegate* unmanaged[Cdecl]<ulong, WorldPosition*, WorldPosition*, byte*, int> s_MarkDirty = (delegate* unmanaged[Cdecl]<ulong, WorldPosition*, WorldPosition*, byte*, int>)s_Table[2];

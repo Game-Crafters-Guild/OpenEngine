@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include "AssetCore/AssetEvents.h"
 #include "AssetCore/AssetIgnoreRules.h"
 #include "AssetCore/PathNormalization.h"
 #include "AssetDatabase/AssetDbCache_Sqlite.h"
@@ -16,6 +17,7 @@
 #include "Memory/Testing/EngineAllocationsCounted.h"
 #include "Scripting/ScriptManager.h"
 #include "TestTempDir.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <algorithm>
@@ -38,7 +40,7 @@ static void WriteTextFile(const std::filesystem::path& p, const std::string& tex
     std::error_code ec;
     std::filesystem::create_directories(p.parent_path(), ec);
     std::ofstream out(p, std::ios::binary | std::ios::trunc);
-    ASSERT_TRUE(out.is_open()) << p.string();
+    ASSERT_TRUE(out.is_open()) << PathToUtf8(p);
     out << text;
 }
 
@@ -228,8 +230,8 @@ TEST(AssetRootSeparation, EditorMountIsNonPersistentWhenRootsDiffer_NoProjectDbP
 
         AssetDatabase::AssetRecord rec{};
         ASSERT_TRUE(store.TryGetAsset(editorGuid, rec));
-        EXPECT_EQ(rec.path, "ui/theme.css");
-        EXPECT_EQ(store.LookupGuidByPath("ui/theme.css").value_or(GUID::Null()), editorGuid);
+        EXPECT_EQ(rec.path, "UI/theme.css");
+        EXPECT_EQ(store.LookupGuidByPath("UI/theme.css").value_or(GUID::Null()), editorGuid);
         auto it = rec.kv.find("testKey");
         ASSERT_TRUE(it != rec.kv.end());
         EXPECT_EQ(it->second, "testValue");
@@ -245,6 +247,50 @@ TEST(AssetRootSeparation, EditorMountIsNonPersistentWhenRootsDiffer_NoProjectDbP
 
     fs::remove_all(projectRoot, ec);
     fs::remove_all(editorRoot, ec);
+}
+
+TEST(AssetRootSeparation, AssetRegistry_TheReferencesOfTheProjectsScenesBringNoRowOfAPackage)
+{
+    const TestUtils::ScopedTempDir project(TestUtils::MakeUniqueTempDirectory("ge_project_assets"));
+    const TestUtils::ScopedTempDir package(TestUtils::MakeUniqueTempDirectory("ge_package_assets"));
+    const std::filesystem::path house = project.Path() / "Assets" / "House.scene";
+    const std::filesystem::path example = package.Path() / "Assets" / "Example.scene";
+    const GUID ground = GUID::Generate();
+    for (const std::filesystem::path& scene : {house, example})
+        WriteTextFile(scene, "[scene name=\"Ground\" version=1]\n[entity id=\"hill\"]\nTerrainSculptZone.payload = \"" +
+                                 ground.ToString() + "\"\n");
+
+    GUID houseGuid;
+    GUID exampleGuid;
+    {
+        AssetRegistry registry;
+        ASSERT_TRUE(registry.Initialize(project.Path() / "Assets", nullptr, project.Path() / "AssetDatabase.assetdb",
+                                        project.Path() / ".Cache"));
+        AssetSourceDesc source{};
+        source.Alias = "example-package";
+        source.Root = package.Path() / "Assets";
+        source.AuthoritativeDbFile = package.Path() / "Package.assetdb";
+        source.CacheRoot = package.Path() / ".Cache";
+        ASSERT_TRUE(registry.RegisterSource(source));
+        ASSERT_TRUE(registry.RegisterAsset(house));
+        ASSERT_TRUE(registry.RegisterAsset(example));
+        houseGuid = registry.GetAssetGUID(house);
+        exampleGuid = registry.GetAssetGUID(example);
+
+        EXPECT_EQ(registry.GetAssetsByType(AssetType::Scene).size(), 2u) << "control";
+        const Vector<GUID> scenes = registry.GetProjectAssetsByType(AssetType::Scene);
+        ASSERT_EQ(scenes.size(), 1u);
+        EXPECT_EQ(scenes.front(), houseGuid);
+        for (const GUID& scene : scenes)
+            EXPECT_EQ(registry.GetDependencies(scene).size(), 1u);
+        registry.Shutdown();
+    }
+    AssetDatabase::AssetDbCache_Sqlite cache;
+    std::string error;
+    ASSERT_TRUE(cache.Open(project.Path() / ".Cache" / "AssetDbCache.sqlite", &error)) << error;
+    EXPECT_EQ(cache.GetDependencies(houseGuid).size(), 1u) << "control: the cache has the references of the project";
+    EXPECT_TRUE(cache.GetDependencies(exampleGuid).empty());
+    cache.Close();
 }
 
 TEST(AssetRootSeparation, WhenRootsAreSame_EditorMountRegistrationDoesNotCreateEditorScopedKeysInProjectDb)
@@ -373,7 +419,7 @@ TEST(AssetRootSeparation, AssetRegistry_PathThroughLinkToProjectRootIsAProjectAs
 
         AssetMetadata md{};
         ASSERT_TRUE(reg.TryGetAssetMetadata(linkedAsset, md));
-        EXPECT_EQ(ToLowerAscii(md.Path.generic_string()), ToLowerAscii(resolvedAsset.generic_string()))
+        EXPECT_EQ(ToLowerAscii(md.Path.OnDisk().generic_string()), ToLowerAscii(resolvedAsset.generic_string()))
             << "the registry keys the asset by its resolved spelling";
 
         const AssetImportSettingsOrigin origin = reg.GetImportSettingsOrigin(linkedAsset);
@@ -539,6 +585,29 @@ TEST(AssetRootSeparation, AssetManager_SourceAwareResolution_ImplicitExplicitAnd
               NormalizePathForCompare(editorPath));
     EXPECT_TRUE(am.ResolveAssetPath(rel, "unknown").empty());
 
+    // A ':' after the first part, or a second ':', is refused on every platform: on Windows `C:x` there is a drive.
+    for (const char* refused : {"Assets/C:x", "UI/C:theme.css", "Assets/UI/C:..", "editor:Assets/C:x", "editor:/C:x",
+                                "editor:C:x", "C:D:x", "editor:C:D:x"})
+    {
+        EXPECT_TRUE(am.ResolveAssetPath(refused).empty()) << refused;
+        EXPECT_TRUE(am.ResolveAssetPath(refused, "editor").empty()) << refused;
+        EXPECT_TRUE(am.ResolveAssetPathPreferringSource(refused, "editor", AssetPathKind::AnyEntry).empty()) << refused;
+    }
+#if defined(_WIN32)
+    // Only Windows reads these as a drive part: '\' separates parts, and "/C:x" is not absolute.
+    EXPECT_TRUE(am.ResolveAssetPath("Assets\\C:x").empty());
+    EXPECT_TRUE(am.ResolveAssetPath("/C:x").empty());
+#endif
+    // One ':' in the first part is an alias or a drive, and stays under the root.
+    EXPECT_FALSE(am.ResolveAssetPath("editor:UI/theme.css").empty());
+    EXPECT_FALSE(am.ResolveAssetPath("C:x").empty());
+
+    // A bare "Assets" names the root, as "Assets/x" names root/x.
+    EXPECT_EQ(NormalizePathForCompare(am.ResolveAssetPath(".") / rel), NormalizePathForCompare(projectPath));
+    EXPECT_EQ(am.ResolveAssetPath("Assets"), am.ResolveAssetPath("."));
+    EXPECT_EQ(am.ResolveAssetPath("Assets/"), am.ResolveAssetPath("."));
+    EXPECT_EQ(am.ResolveAssetPath("editor:Assets"), am.ResolveAssetPath("editor:."));
+
     const auto sources = am.GetRegisteredSources();
     // Now includes project + editor (unified model).
     ASSERT_GE(sources.size(), 2u);
@@ -593,10 +662,8 @@ TEST(AssetRootSeparation, AssetManager_ResolveAssetGuid_RegistersANewFileAndFind
     fs::remove_all(root, ec);
 }
 
-// A game resolves a registered asset by a constant relative path each frame. The registry lookup asks for no memory;
-// the requests left are the caller's path, the source prefix check's UTF-8 text, the resolve memo's UTF-8 key and the
-// memo's returned path: 4 on macOS and on Windows.
-TEST(AssetRootSeparation, AssetManager_ResolveAssetGuid_OfARegisteredRelativePathCountsItsRequests)
+// A game can hold the path between frames. Count the lookup separately from constructing the caller's path.
+TEST(AssetRootSeparation, AssetManager_ResolvingAWarmRegisteredRelativePathAsksForNoMemory)
 {
     if (!Memory::Testing::kEngineAllocationsCounted)
         GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
@@ -610,28 +677,33 @@ TEST(AssetRootSeparation, AssetManager_ResolveAssetGuid_OfARegisteredRelativePat
 
     AssetManager am;
     ASSERT_TRUE(am.Initialize(root / "ProjectAssets", nullptr, root / "AssetDatabase.assetdb", root / ".Cache" / "AssetDatabase"));
-    const GUID expected = am.ResolveAssetGuid("Materials/Red_Brick_Outline.material");
+    const fs::path relative = "Materials/Red_Brick_Outline.material";
+    const GUID expected = am.ResolveAssetGuid(relative);
     ASSERT_FALSE(expected.IsNull());
 
     GUID found;
     size_t requests = 0;
     {
         Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
-        found = am.ResolveAssetGuid("Materials/Red_Brick_Outline.material");
+        found = am.ResolveAssetGuid(relative);
         requests = scope.Count();
     }
     EXPECT_EQ(found, expected);
-#if defined(__APPLE__) || defined(_WIN32)
-    EXPECT_EQ(requests, 4u) << "one resolve of a registered relative path";
-#endif
+    EXPECT_EQ(requests, 0u);
+
+    // Dropping just the registration leaves the resolved path warm. It must not return a stale GUID.
+    const fs::path absolute = root / "ProjectAssets" / relative;
+    ASSERT_TRUE(fs::remove(absolute, ec));
+    ASSERT_TRUE(am.GetRegistry().TryUnregisterAssetByPath(absolute));
+    EXPECT_TRUE(am.ResolveAssetGuid(relative).IsNull());
 
     am.Shutdown();
     fs::remove_all(root, ec);
 }
 
 // A post-process effect asks in each frame whether the source of its package is mounted. The read of a mounted
-// source's root asks for no memory, also for a long alias, and gives the root of the source for each spelling of
-// the alias.
+// source's root and the question whether it is mounted ask for no memory, also for a long alias, and take each
+// spelling of the alias.
 TEST(AssetRootSeparation, AssetManager_GetSourceRoot_OfAMountedSourceAsksForNoMemory)
 {
     namespace fs = std::filesystem;
@@ -657,18 +729,20 @@ TEST(AssetRootSeparation, AssetManager_GetSourceRoot_OfAMountedSourceAsksForNoMe
     {
         Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
         const fs::path& sourceRoot = am.GetSourceRoot(kLongAlias);
-        mounted = !sourceRoot.empty();
+        mounted = !sourceRoot.empty() && am.IsSourceMounted(kLongAlias);
         requests = scope.Count();
     }
     EXPECT_TRUE(mounted);
     EXPECT_EQ(NormalizePathForCompare(am.GetSourceRoot(" Post-Process-CHROMATIC-Aberration ")),
               NormalizePathForCompare(root / "PackageAssets"));
+    EXPECT_TRUE(am.IsSourceMounted(" Post-Process-CHROMATIC-Aberration "));
+    EXPECT_FALSE(am.IsSourceMounted("post-process"));
 
     am.Shutdown();
     fs::remove_all(root, ec);
     if (!Memory::Testing::kEngineAllocationsCounted)
         GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
-    EXPECT_EQ(requests, 0u) << "one read of a mounted source's root";
+    EXPECT_EQ(requests, 0u) << "one read of a mounted source's root and one question whether it is mounted";
 }
 
 // The common Windows code pages do not hold "洞" (U+6D1E). A resolve of a path with this name, plain, under a
@@ -694,6 +768,60 @@ TEST(AssetRootSeparation, AssetManager_ResolveAssetGuid_OfASourcePrefixedPathWit
 
     am.Shutdown();
     fs::remove_all(root, ec);
+}
+
+// The project folder holds a Greek and a Hebrew letter, which no single-byte code page holds together.
+// The mount logs its root; the project source mounts and resolves a file under it.
+TEST(AssetRootSeparation, AssetManager_MountsAProjectFolderWithLettersOutsideTheCodePage)
+{
+    namespace fs = std::filesystem;
+
+    const TestUtils::ScopedTempDir scratch(TestUtils::MakeUniqueTempDirectory("ge_asset_manager_mount_code_page"));
+    const fs::path project = scratch.Path() / PathFromUtf8("\xCE\xA9\xD7\x90");
+    WriteTextFile(project / "Assets" / "Glow.material", "material");
+
+    AssetManager assetManager;
+    ASSERT_TRUE(assetManager.Initialize(project / "Assets", nullptr, project / "AssetDatabase.assetdb",
+                                        project / ".Cache" / "AssetDatabase"));
+    // UTF-8 text on both sides: gtest prints a path through the code page, which throws for these letters.
+    EXPECT_EQ(PathToUtf8(assetManager.GetAssetRoot()), PathToUtf8(AssetPaths::NormalizeMountRoot(project / "Assets")));
+    EXPECT_FALSE(assetManager.ResolveAssetGuid(fs::path("Glow.material")).IsNull());
+
+    assetManager.Shutdown();
+}
+
+// The load of a file under such a folder ends with one event, loaded or failed, that names the file.
+TEST(AssetRootSeparation, AssetManager_LoadEventOfAFileInAFolderWithLettersOutsideTheCodePageNamesTheFile)
+{
+    namespace fs = std::filesystem;
+
+    const TestUtils::ScopedTempDir scratch(TestUtils::MakeUniqueTempDirectory("ge_asset_manager_event_code_page"));
+    const fs::path project = scratch.Path() / PathFromUtf8("\xCE\xA9\xD7\x90");
+    WriteTextFile(project / "Assets" / "Glow.material", "material");
+
+    AssetManager assetManager;
+    ASSERT_TRUE(assetManager.Initialize(project / "Assets", nullptr, project / "AssetDatabase.assetdb",
+                                        project / ".Cache" / "AssetDatabase"));
+    const GUID guid = assetManager.ResolveAssetGuid(fs::path("Glow.material"));
+    ASSERT_FALSE(guid.IsNull());
+    AssetMetadata metadata{};
+    ASSERT_TRUE(assetManager.GetRegistry().TryGetAssetMetadata(guid, metadata));
+
+    // No job system: the load and its event run on this thread.
+    std::vector<fs::path> eventPaths;
+    const uint32 handle = assetManager.GetEventDispatcher().AddCallback(
+        [&eventPaths](const AssetEvent& event)
+        {
+            if (event.EventType == AssetEventType::AssetLoaded || event.EventType == AssetEventType::AssetLoadFailed)
+                eventPaths.push_back(event.AssetPath);
+        });
+    (void)assetManager.LoadAssetAsync(guid);
+    assetManager.GetEventDispatcher().RemoveCallback(handle);
+
+    ASSERT_EQ(eventPaths.size(), 1u);
+    EXPECT_EQ(PathToUtf8(eventPaths.front()), PathToUtf8(metadata.Path));
+
+    assetManager.Shutdown();
 }
 
 TEST(AssetRootSeparation, AssetManager_NormalizesAliasAndRejectsInvalidAliasCharacters)
@@ -1130,6 +1258,37 @@ TEST(AssetRootSeparation, AssetManager_ResolveAssetPathFromReference_PrefersRefe
 
     EXPECT_EQ(NormalizePathForCompare(resolvedFromRef), NormalizePathForCompare(expectedEditor));
     EXPECT_EQ(NormalizePathForCompare(resolvedImplicit), NormalizePathForCompare(expectedProject));
+
+    am.Shutdown();
+    fs::remove_all(root, ec);
+}
+
+// A reference with a source prefix stays inside that source: "editor:../../x" names no file, also when a file is
+// there, and the project file of the same name is not read for it.
+TEST(AssetRootSeparation, AssetManager_ResolveAssetPathFromReference_RefusesAPrefixThatWalksOutOfItsSource)
+{
+    namespace fs = std::filesystem;
+
+    const fs::path root = TestUtils::MakeUniqueTempDirectory("ge_reference_prefix_walks_out");
+    std::error_code ec;
+    fs::create_directories(root / "ProjectAssets" / "UI", ec);
+    fs::create_directories(root / "Editor" / "EditorAssets", ec);
+    WriteTextFile(root / "outside.css", "outside\n");
+    WriteTextFile(root / "ProjectAssets" / "outside.css", "project\n");
+    WriteTextFile(root / "Editor" / "EditorAssets" / "inside.css", "inside\n");
+
+    AssetManager am;
+    ASSERT_TRUE(am.Initialize(root / "ProjectAssets", nullptr, root / "AssetDatabase.assetdb", root / ".Cache" / "AssetDatabase"));
+    AssetSourceDesc editorSource{};
+    editorSource.Alias = "editor";
+    editorSource.Root = root / "Editor" / "EditorAssets";
+    ASSERT_TRUE(am.RegisterSource(editorSource));
+
+    const fs::path importer = root / "ProjectAssets" / "UI" / "a.css";
+    EXPECT_TRUE(am.ResolveAssetPathFromReference("editor:../../outside.css", importer).empty());
+    EXPECT_TRUE(am.ResolveAssetPathFromReference("editor:../outside.css", importer).empty());
+    EXPECT_EQ(NormalizePathForCompare(am.ResolveAssetPathFromReference("editor:inside.css", importer)),
+              NormalizePathForCompare(root / "Editor" / "EditorAssets" / "inside.css"));
 
     am.Shutdown();
     fs::remove_all(root, ec);
@@ -1633,6 +1792,80 @@ TEST(AssetRootSeparation, AssetRegistry_ProjectSceneNamingAnEditorMaterialByPath
     fs::remove_all(root, ec);
 }
 
+// The registry refreshes dependencies with no AssetManager on the thread. A MaterialX document in a folder of its
+// asset source depends on the image "../Textures/bark.png" names; the same spelling from the root of the source
+// names a file outside it and is no dependency.
+TEST(AssetRootSeparation, AssetRegistry_MaterialXImageEdgeWalksUpOnlyInsideTheAssetSource)
+{
+    namespace fs = std::filesystem;
+
+    const fs::path root = TestUtils::MakeUniqueTempDirectory("ge_mtlx_source_root_edge");
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    const std::string mtlx = R"MTLX(<?xml version="1.0"?>
+<materialx version="1.39">
+  <image name="base_tex" type="color3">
+    <input name="file" type="filename" value="../Textures/bark.png" colorspace="srgb_texture"/>
+  </image>
+  <open_pbr_surface name="M" type="surfaceshader">
+    <input name="base_color" type="color3" nodename="base_tex"/>
+  </open_pbr_surface>
+</materialx>)MTLX";
+    WriteTextFile(root / "ProjectAssets" / "Materials" / "Bark.mtlx", mtlx);
+    WriteTextFile(root / "ProjectAssets" / "Bark.mtlx", mtlx);
+    WriteTextFile(root / "ProjectAssets" / "Textures" / "bark.png", "a picture");
+    WriteTextFile(root / "Textures" / "bark.png", "a picture outside the project");
+
+    AssetManager am;
+    MountProjectAndEditor(am, root);
+    AssetRegistry& reg = am.GetRegistry();
+    const GUID inFolder = reg.GetAssetGUID(root / "ProjectAssets" / "Materials" / "Bark.mtlx");
+    const GUID atRoot = reg.GetAssetGUID(root / "ProjectAssets" / "Bark.mtlx");
+    const GUID image = reg.GetAssetGUID(root / "ProjectAssets" / "Textures" / "bark.png");
+    ASSERT_FALSE(inFolder.IsNull());
+    ASSERT_FALSE(atRoot.IsNull());
+    ASSERT_FALSE(image.IsNull());
+    ASSERT_EQ(AssetManager::GetThreadCurrent(), nullptr);
+
+    EXPECT_EQ(reg.RefreshDependencies(inFolder), Vector<GUID>{image});
+    EXPECT_TRUE(reg.RefreshDependencies(atRoot).empty());
+
+    am.Shutdown();
+    fs::remove_all(root, ec);
+}
+
+// The same for the @import of a stylesheet: "../Shared/x.css" from a sheet in a folder of its asset source is a
+// dependency, and from a sheet at the root of the source it names a file outside it and is none.
+TEST(AssetRootSeparation, AssetRegistry_StylesheetImportEdgeWalksUpOnlyInsideTheAssetSource)
+{
+    namespace fs = std::filesystem;
+
+    const fs::path root = TestUtils::MakeUniqueTempDirectory("ge_css_source_root_edge");
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    WriteTextFile(root / "ProjectAssets" / "UI" / "Menu.css", "@import \"../Shared/x.css\";\n");
+    WriteTextFile(root / "ProjectAssets" / "Root.css", "@import \"../Shared/x.css\";\n");
+    WriteTextFile(root / "ProjectAssets" / "Shared" / "x.css", ".x { width: 1px; }\n");
+    WriteTextFile(root / "Shared" / "x.css", ".outside { width: 1px; }\n");
+
+    AssetManager am;
+    MountProjectAndEditor(am, root);
+    AssetRegistry& reg = am.GetRegistry();
+    const GUID inFolder = reg.GetAssetGUID(root / "ProjectAssets" / "UI" / "Menu.css");
+    const GUID atRoot = reg.GetAssetGUID(root / "ProjectAssets" / "Root.css");
+    const GUID imported = reg.GetAssetGUID(root / "ProjectAssets" / "Shared" / "x.css");
+    ASSERT_FALSE(inFolder.IsNull());
+    ASSERT_FALSE(atRoot.IsNull());
+    ASSERT_FALSE(imported.IsNull());
+    ASSERT_EQ(AssetManager::GetThreadCurrent(), nullptr);
+
+    EXPECT_EQ(reg.RefreshDependencies(inFolder), Vector<GUID>{imported});
+    EXPECT_TRUE(reg.RefreshDependencies(atRoot).empty());
+
+    am.Shutdown();
+    fs::remove_all(root, ec);
+}
+
 TEST(AssetRootSeparation, AssetManager_ProjectRebind_PreservesEditorHotReloadContinuity)
 {
     namespace fs = std::filesystem;
@@ -2037,7 +2270,7 @@ TEST(AssetRootSeparation, RegisterAssetMetadata_RoutesNonProjectPathToOwningSour
         ASSERT_TRUE(store.LoadFromFile(editorDb, &err)) << err;
         AssetDatabase::AssetRecord rec{};
         ASSERT_TRUE(store.TryGetAsset(md.Guid, rec));
-        EXPECT_EQ(rec.path, "ui/panel.css");
+        EXPECT_EQ(rec.path, "UI/panel.css");
     }
 
     // The project store contains neither record — and no absolute-path
@@ -2098,7 +2331,7 @@ TEST(AssetRootSeparation, StoreLoadQuarantinesLeakedAbsolutePathRecords)
         out << R"({"format":"assetdb","version":2})" << "\n";
         out << R"({"guid":"11111111-1111-1111-1111-111111111111","path":"UI/real.css","type":"UIStyle"})" << "\n";
         out << R"({"guid":"22222222-2222-2222-2222-222222222222","path":"c:/dev/other-machine/build/tex.png","type":"Texture"})" << "\n";
-        out << R"({"guid":"33333333-3333-3333-3333-333333333333","path":"/users/macstudio/library/leak.glsl","type":"Shader"})" << "\n";
+        out << R"({"guid":"33333333-3333-3333-3333-333333333333","path":"/users/example/library/leak.glsl","type":"Shader"})" << "\n";
         out << R"({"guid":"44444444-4444-4444-4444-444444444444","path":")" << underRootAbs
             << R"(","type":"UIStyle","kv":{"userKey":"userValue"}})" << "\n";
     }
@@ -2239,8 +2472,8 @@ TEST(AssetRootSeparation, PollutedProjectJournalStaysByteIdenticalAcrossNoChange
         ASSERT_TRUE(out.is_open());
         out << R"({"format":"assetdb","version":2})" << "\n";
         out << R"({"guid":"11111111-1111-1111-1111-111111111111","path":"UI/real.css","type":"UIStyle"})" << "\n";
-        out << R"({"guid":"22222222-2222-2222-2222-222222222222","path":"/users/macstudio/library/application support/gameengine/editor/editorassets/icons/copy.png","type":"Texture"})" << "\n";
-        out << R"({"guid":"33333333-3333-3333-3333-333333333333","path":"/users/macstudio/library/application support/gameengine/editor/editorassets/shaders/brdf_lut.comp.spv","type":"Unknown"})" << "\n";
+        out << R"({"guid":"22222222-2222-2222-2222-222222222222","path":"/users/example/library/application support/gameengine/editor/editorassets/icons/copy.png","type":"Texture"})" << "\n";
+        out << R"({"guid":"33333333-3333-3333-3333-333333333333","path":"/users/example/library/application support/gameengine/editor/editorassets/shaders/brdf_lut.comp.spv","type":"Unknown"})" << "\n";
         out << R"({"guid":"44444444-4444-4444-4444-444444444444","path":"c:/dev/other-machine/build/bin/debugfast/apps/editor/assets/ui/theme.css","type":"UIStyle"})" << "\n";
     }
 
@@ -2294,7 +2527,7 @@ TEST(AssetRootSeparation, JsonlStoreRejectsAbsolutePathUpserts)
 
     AssetDatabase::AssetRecord posixAbs{};
     posixAbs.guid = GUID("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
-    posixAbs.path = "/users/macstudio/library/leak.glsl";
+    posixAbs.path = "/users/example/library/leak.glsl";
     posixAbs.type = AssetType::Shader;
     EXPECT_FALSE(store.UpsertAsset(posixAbs, nullptr));
 
@@ -2312,7 +2545,7 @@ TEST(AssetRootSeparation, JsonlStoreRejectsAbsolutePathUpserts)
     EXPECT_NE(fileText.find("Textures/ok.png"), std::string::npos);
     EXPECT_EQ(fileText.find("other-machine"), std::string::npos)
         << "absolute-path record reached the journal";
-    EXPECT_EQ(fileText.find("macstudio"), std::string::npos)
+    EXPECT_EQ(fileText.find("users/example"), std::string::npos)
         << "absolute-path record reached the journal";
 
     fs::remove_all(root, ec);
@@ -2497,9 +2730,8 @@ TEST(AssetRootSeparation, RegisterAsset_ToolOutputNamesSkipOnlyTheRootFolderAndW
 // real one and every reader followed the phantom.
 // ----------------------------------------------------------------------------
 
-// A store row keeps the spelling it was written with, and that differs by
-// platform (NormalizePathForMap folds on Windows/macOS, preserves case on
-// Linux), so journal assertions fold the text and look for the identity key.
+// A store row keeps the spelling it was written with, so journal assertions
+// fold the text and look for the identity key.
 static std::string FoldedJournalText(const std::filesystem::path& journalFile)
 {
     return AssetPaths::FoldStorePathKey(ReadFileBytes(journalFile));
@@ -2573,10 +2805,9 @@ TEST(AssetRootSeparation, RegisterSource_RootWhoseFoldChangesLengthMountsOnDiskA
     EXPECT_EQ(DirectoryEntryNames(root), onlyTheRealRoot);
 
     // Registration still routes to the project store. This is the regression
-    // that an unfolded root would otherwise cause: every canonical-relative
-    // computation pairs the root with a FOLDED asset path, fs::path compares
-    // case-sensitively, and a lexical pairing would answer "outside the root"
-    // for every asset — silently dropping the project store's rows.
+    // that a root in other letters than its files would otherwise cause: fs::path
+    // compares case-sensitively, and a lexical pairing would answer "outside the
+    // root" for every asset — silently dropping the project store's rows.
     const fs::path scene = assetsRoot / "Scenes" / "Level.scene";
     AssetMetadata sceneMd{};
     sceneMd.Path = scene;
@@ -2618,6 +2849,14 @@ TEST(AssetRootSeparation, RegisterSource_CaseOnlyVariantRootResolvesToOneSource)
     ASSERT_TRUE(reg.RegisterAsset(onDiskAsset));
     const GUID viaOnDisk = reg.GetAssetGUID(onDiskAsset);
     ASSERT_FALSE(viaOnDisk.IsNull());
+    if (kDefaultVolumeLetterCase == PathLetterCase::Kept)
+    {
+        EXPECT_TRUE(reg.GetAssetGUID(variantAsset).IsNull()) << "a case-sensitive volume has no folder 'ASSETS'";
+        EXPECT_FALSE(reg.RegisterAsset(variantAsset));
+        reg.Shutdown();
+        fs::remove_all(root, ec);
+        return;
+    }
     EXPECT_EQ(reg.GetAssetGUID(variantAsset), viaOnDisk)
         << "a case-only spelling of the same file must resolve to one asset";
 
@@ -2693,10 +2932,8 @@ TEST(AssetRootSeparation, CanonicalRelativePathContainmentIsSpellingBlindButTheT
 }
 
 // The output is what store rows and md.Path joins are built from, so it must
-// stay byte-for-byte what a plain lexically_relative produces. Folding it would
-// be invisible on Windows (every hot-path caller already passes folded paths)
-// and would rewrite every row on a case-sensitive filesystem, where
-// NormalizePathForMap preserves case and the rows are joined back onto a root
+// stay byte-for-byte what a plain lexically_relative produces. A fold here
+// would change the name of each row, and the rows are joined back onto a root
 // to open files.
 TEST(AssetRootSeparation, CanonicalRelativePathMatchesLexicallyRelativeForSameSpellingInputs)
 {
@@ -2717,8 +2954,8 @@ TEST(AssetRootSeparation, CanonicalRelativePathMatchesLexicallyRelativeForSameSp
     }
 }
 
-// The two halves together: a root whose fold changes length, paired with the
-// folded asset path the registry actually hands around.
+// The two halves together: a root whose fold changes length, paired with an
+// asset path in the letters of the key.
 TEST(AssetRootSeparation, CanonicalRelativePathSurvivesALengthChangingFoldInTheRoot)
 {
     namespace fs = std::filesystem;
@@ -2746,7 +2983,7 @@ TEST(AssetRootSeparation, CanonicalRelativePathSurvivesALengthChangingFoldInTheR
 //
 // This bites on every platform, not only case-sensitive ones: the reconcile's
 // new-files loop derives its canonical relative from a DISK enumeration, so the
-// tail carries the on-disk spelling even where registry paths are folded.
+// tail has the letters of the disk.
 // Verified by removing the fold at AssetStoreReconciler.cpp's lookup, which
 // turns this test red on Windows.
 TEST(AssetRootSeparation, WarmStartReusesTheSnapshotHashForAMixedCasePath)
@@ -2834,5 +3071,155 @@ TEST(AssetRootSeparation, WarmStartReusesTheSnapshotHashForAMixedCasePath)
         reg.Shutdown();
     }
 
+    fs::remove_all(root, ec);
+}
+
+// ==========================================================================
+// Source list read from other threads
+// ==========================================================================
+
+// Two threads resolve an alias path, ask the alias of a path and list the sources while the owner
+// thread adds and removes that source. Each answer is the mounted one or the unmounted one. Under
+// the thread sanitizer, a read of the source list without its lock is reported.
+TEST(AssetRootSeparation, AssetManager_SourceAddAndRemoveWhileTwoThreadsResolve)
+{
+    namespace fs = std::filesystem;
+    constexpr int kCycles = 100;
+
+    const fs::path root = TestUtils::MakeUniqueTempDirectory("ge_asset_sources_add_remove_threads");
+    std::error_code ec;
+    fs::create_directories(root / "Assets", ec);
+    fs::create_directories(root / "Package", ec);
+    WriteTextFile(root / "Package" / "a.txt", "a");
+
+    AssetManager am;
+    ASSERT_TRUE(am.Initialize(root / "Assets", nullptr, root / "AssetDatabase.assetdb", root / ".Cache" / "AssetDatabase"));
+
+    AssetSourceDesc package{};
+    package.Alias = "pkg";
+    package.Root = root / "Package";
+    package.RegisterFileWatcher = false;
+    ASSERT_TRUE(am.RegisterSource(package));
+    am.WaitForStartupScan("pkg");
+    const fs::path mounted = am.ResolveAssetPath(fs::path("a.txt"), "pkg");
+    ASSERT_FALSE(mounted.empty());
+    ASSERT_TRUE(am.BeginUnregisterSource("pkg"));
+    ASSERT_TRUE(am.ResolveAssetPath(fs::path("a.txt"), "pkg").empty());
+    const size_t unmountedCount = am.GetRegisteredSources().size();
+
+    std::atomic<bool> stop{false};
+    std::atomic<int> wrongAnswers{0};
+    const auto resolveUntilStopped = [&]
+    {
+        while (!stop.load(std::memory_order_acquire))
+        {
+            const fs::path resolved = am.ResolveAssetPath(fs::path("a.txt"), "pkg");
+            const std::string alias = am.GetSourceAliasForPath(mounted);
+            const std::vector<AssetSourceDesc> sources = am.GetRegisteredSources();
+            if ((!resolved.empty() && resolved != mounted) || (!alias.empty() && alias != "pkg") ||
+                (sources.size() != unmountedCount && sources.size() != unmountedCount + 1))
+                wrongAnswers.fetch_add(1, std::memory_order_relaxed);
+        }
+    };
+    std::thread first(resolveUntilStopped);
+    std::thread second(resolveUntilStopped);
+
+    int completedCycles = 0;
+    for (int cycle = 0; cycle < kCycles; ++cycle)
+    {
+        if (!am.RegisterSource(package))
+            break;
+        am.WaitForStartupScan("pkg");
+        bool removed = false;
+        if (!am.BeginUnregisterSource("pkg", [&removed](bool ok) { removed = ok; }) || !removed)
+            break;
+        ++completedCycles;
+    }
+    stop.store(true, std::memory_order_release);
+    first.join();
+    second.join();
+
+    EXPECT_EQ(completedCycles, kCycles);
+    EXPECT_EQ(wrongAnswers.load(), 0);
+
+    am.Shutdown();
+    fs::remove_all(root, ec);
+}
+
+// A resolve that runs while the owner thread rebinds the source gives the path under the old root
+// or under the new root, never a mix. The two roots have names of the same length, so a root copied
+// while it is overwritten would show as a path that is neither.
+TEST(AssetRootSeparation, AssetManager_ResolveDuringRebindGivesTheOldOrTheNewRoot)
+{
+    namespace fs = std::filesystem;
+    constexpr int kRebinds = 40;
+
+    const fs::path root = TestUtils::MakeUniqueTempDirectory("ge_asset_sources_rebind_threads");
+    std::error_code ec;
+    fs::create_directories(root / "Assets", ec);
+    const fs::path rootA = root / "PackageAAAAAAAAAAAAAAAAAAAAAAAA";
+    const fs::path rootB = root / "PackageBBBBBBBBBBBBBBBBBBBBBBBB";
+    for (const fs::path& packageRoot : {rootA, rootB})
+    {
+        fs::create_directories(packageRoot, ec);
+        WriteTextFile(packageRoot / "a.txt", "a");
+    }
+
+    AssetManager am;
+    ASSERT_TRUE(am.Initialize(root / "Assets", nullptr, root / "AssetDatabase.assetdb", root / ".Cache" / "AssetDatabase"));
+
+    AssetSourceDesc package{};
+    package.Alias = "pkg";
+    package.Root = rootA;
+    package.RegisterFileWatcher = false;
+    ASSERT_TRUE(am.RegisterSource(package));
+    const auto subscriptionsWhenMounted = FileWatchingService::GetInstance().GetStats().TotalSubscriptions;
+
+    const auto rebindTo = [&am](const fs::path& newRoot)
+    {
+        AssetManager::SourceRebindDesc desc;
+        desc.NewRoot = newRoot;
+        bool rebound = false;
+        return am.BeginRebindSource("pkg", desc, [&rebound](bool ok) { rebound = ok; }) && rebound;
+    };
+    ASSERT_TRUE(rebindTo(rootB));
+    // The source has RegisterFileWatcher=false, so the rebind subscribes no watcher for the new root.
+    EXPECT_EQ(FileWatchingService::GetInstance().GetStats().TotalSubscriptions, subscriptionsWhenMounted);
+    const fs::path underB = am.ResolveAssetPath(fs::path("a.txt"), "pkg");
+    ASSERT_TRUE(rebindTo(rootA));
+    const fs::path underA = am.ResolveAssetPath(fs::path("a.txt"), "pkg");
+    ASSERT_FALSE(underA.empty());
+    ASSERT_FALSE(underB.empty());
+    ASSERT_NE(underA, underB);
+
+    std::atomic<bool> stop{false};
+    std::atomic<int> mixedAnswers{0};
+    const auto resolveUntilStopped = [&]
+    {
+        while (!stop.load(std::memory_order_acquire))
+        {
+            const fs::path resolved = am.ResolveAssetPath(fs::path("a.txt"), "pkg");
+            if (resolved != underA && resolved != underB)
+                mixedAnswers.fetch_add(1, std::memory_order_relaxed);
+        }
+    };
+    std::thread first(resolveUntilStopped);
+    std::thread second(resolveUntilStopped);
+
+    int completedRebinds = 0;
+    for (int rebind = 0; rebind < kRebinds; ++rebind)
+    {
+        if (!rebindTo(rebind % 2 == 0 ? rootB : rootA))
+            break;
+        ++completedRebinds;
+    }
+    stop.store(true, std::memory_order_release);
+    first.join();
+    second.join();
+
+    EXPECT_EQ(completedRebinds, kRebinds);
+    EXPECT_EQ(mixedAnswers.load(), 0);
+
+    am.Shutdown();
     fs::remove_all(root, ec);
 }

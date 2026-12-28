@@ -237,6 +237,9 @@ void AddChoiceRow(const InspectorContext& context, std::string_view fieldName,
     const std::string label = FieldLabel(field, fieldName);
     auto picker = std::make_unique<EditorUI::PictureChoiceField>(std::move(tiles), ChoiceIndex(choices, shown.*member));
     const std::string undoName = kUndoPrefix + label;
+    // A pick rebuilds the inspector while the button is down. The release finds the new field by this ID and gives it
+    // the focus.
+    picker->SetId("spline-paving-" + std::string(fieldName));
     picker->SetOnSelected([context, choices, member, undoName](size_t index)
                           { CommitChoice(context, choices, member, undoName, index); });
     auto* added = InspectorUI::AddPictureChoiceRow(context.Parent, label, std::move(picker),

@@ -50,6 +50,7 @@ set_tests_properties(SystemWaveTraceAllocationTests PROPERTIES TIMEOUT 30)
 set(ECS_CORE_TEST_SOURCES
     StandaloneECSTest.cpp
     ECSCoreTest.cpp
+    EntityWithoutComponentsTest.cpp
     OversizedChunkAllocationTest.cpp
     ChunkAllocationCounterTest.cpp
     ChunkReuseTest.cpp
@@ -75,14 +76,17 @@ set(ECS_CORE_TEST_SOURCES
     ParallelBatchEachTest.cpp
     BackpressureRetuneBench.cpp
     HierarchyQueriesTest.cpp
+    MayHaveChildrenTest.cpp
     RelationIndexTest.cpp
     QueryBenchmarks.cpp
     ComponentTypeNameTest.cpp
     ComponentReflectionTests.cpp
     ComponentFieldRegistryNameTests.cpp
+    SceneKeysTests.cpp
     FieldAccessTests.cpp
     ComponentMigrationTest.cpp
     ComponentLayoutReloadMigratorTests.cpp
+    StoredComponentBytesTests.cpp
     ComponentFactoryCreateTests.cpp
     WorldClearStateTest.cpp
     WorldCreateRefusalTest.cpp
@@ -97,6 +101,7 @@ set(ECS_CORE_TEST_SOURCES
     SystemPerformanceMaximaTest.cpp
     SystemWaveThreadPinningTest.cpp
     SystemWaveTraceTest.cpp
+    StampAuditTest.cpp
     SystemSchedulePhaseInsertionTest.cpp
     OrderedHandleSetTest.cpp
     EntityHandleTest.cpp
@@ -112,6 +117,7 @@ set(ECS_ADVANCED_TEST_SOURCES
     ComponentSystemTest.cpp
     NewFeaturesTest.cpp
     RemovalHookLifetimeTests.cpp
+    ComponentHookWriteTests.cpp
     ComponentHookSubscriptionTests.cpp
     LiteComponentRegistrationTests.cpp
     ComparisonBenchmark.cpp
@@ -138,8 +144,7 @@ target_compile_features(ECSCoreTests PUBLIC cxx_std_20)
 target_include_directories(ECSCoreTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_SOURCE_DIR}/Engine/Include
-    # LogCapture.h (ScopedLogCapture; Logger only): WorldEntityLimitTest and WorldCreateRefusalTest read
-    # the refusal's log line.
+    # LogCapture.h (ScopedLogCapture; Logger only), for the tests that read a log line.
     ${CMAKE_SOURCE_DIR}/Engine/Tests
     # Rendering/RenderLayerMask.h (header-only, Types only): the component headers and the
     # render layer field trait include it.
@@ -178,6 +183,7 @@ target_compile_features(ECSAdvancedTests PUBLIC cxx_std_20)
 target_include_directories(ECSAdvancedTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_SOURCE_DIR}/Engine/Include
+    ${CMAKE_SOURCE_DIR}/Engine/Tests # LogCapture.h
     # Rendering/RenderLayerMask.h (header-only, Types only), through the render layer field trait.
     ${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering/Include
 )
@@ -291,10 +297,9 @@ set_tests_properties(ECSCompileFail.PositiveControl PROPERTIES
 # TEST DISCOVERY FOR CTEST
 # ============================================================================
 
-include(GoogleTest)
-gtest_discover_tests(ECSCoreTests)
-gtest_discover_tests(ECSAdvancedTests)
-gtest_discover_tests(ECSIntegrationTests)
+ge_discover_tests(ECSCoreTests)
+ge_discover_tests(ECSAdvancedTests)
+ge_discover_tests(ECSIntegrationTests)
 
 # ============================================================================
 # CONSOLIDATION SUMMARY

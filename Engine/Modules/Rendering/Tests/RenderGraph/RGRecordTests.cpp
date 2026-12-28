@@ -4,16 +4,34 @@
 // in-process arm of the VUID gate (the strict log assertion runs in the editor
 // during Stage-3 validation).
 
+#include "AllocationCountSkip.h"
+#include "JobSystem/WorkStealingThreadPool.h"
+#include "Memory/AllocationCountScope.h"
+#include "RGFrameTestAccess.h"
+#include "RGRecordStubDevice.h"
+#include "RecordingVulkanDevice.h"
 #include "Rendering/Core/BarrierMapping.h"
+#include "Rendering/Core/Pipeline/FramePipelineWork.h"
+#include "Rendering/Core/QueryPool.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "Source/Vulkan/VulkanCommandList.h"
 #include "Tests/RenderGraph/RGTestDevice.h"
+#include "Types/FunctionRef.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstdlib>
+#include <iterator>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
 
 using namespace GameEngine::Rendering;
 using namespace GameEngine::Rendering::RenderGraph;
@@ -97,7 +115,7 @@ struct FramePools
 // A small editor-shaped frame: depth prepass -> compute cull beside a shadow pass ->
 // world (color+depth attach, reads cull buffer) -> post (reads color and shadow). Returns
 // the number of lambdas that observed a live command list.
-uint32_t BuildAndExecuteFrame(RGFrame& frame, uint64_t frameIndex)
+uint32_t BuildAndExecuteFrame(RGFrame& frame, uint64_t frameIndex, int32_t depthPhase = 0)
 {
     frame.BeginFrame(frameIndex);
     uint32_t sawCmd = 0;
@@ -117,13 +135,14 @@ uint32_t BuildAndExecuteFrame(RGFrame& frame, uint64_t frameIndex)
             ++sawCmd;
     };
 
-    frame.AddPass("DepthPrepass", 0,
+    frame.AddPass("DepthPrepass", depthPhase,
                   [&](RGPassBuilder& p)
                   { p.AttachDepth(depth, {.Load = RGLoadOp::Clear, .Clear = {.Depth = 0.0f}}); },
                   [&see](RGContext& ctx) { see(ctx); });
     frame.AddComputePass("ClusterCull", 0,
                          [&](RGPassBuilder& p)
                          {
+                             p.RequestAsyncCompute();
                              p.Read(depth); // sampled on the compute queue
                              p.Write(cull);
                          },
@@ -169,7 +188,7 @@ void ExecuteHistoryFrame(RGFrame& frame, uint64_t frameIndex)
         "CrossFrame.Beside", 0, [&](RGPassBuilder& p) { p.AttachColor(0, beside, {.Load = RGLoadOp::Clear}); },
         [](RGContext&) {});
     frame.AddComputePass(
-        "CrossFrame.Write", 0, [&](RGPassBuilder& p) { p.Write(history); }, [](RGContext&) {});
+        "CrossFrame.Write", 0, [&](RGPassBuilder& p) { p.RequestAsyncCompute(); p.Write(history); }, [](RGContext&) {});
     frame.AddPass(
         "CrossFrame.Read", 0,
         [&](RGPassBuilder& p)
@@ -183,7 +202,7 @@ void ExecuteHistoryFrame(RGFrame& frame, uint64_t frameIndex)
     frame.Execute();
 }
 
-bool ComputeWaitsOnGraphics(const RGFrame& frame)
+uint64_t ComputeGraphicsWaitValue(const RGFrame& frame)
 {
     for (const RGSubmission& s : frame.Graph().Submissions())
     {
@@ -191,9 +210,9 @@ bool ComputeWaitsOnGraphics(const RGFrame& frame)
             continue;
         for (uint32_t i = 0; i < s.WaitCount; ++i)
             if (s.Waits[i].Queue == static_cast<uint32_t>(RGQueue::Graphics))
-                return true;
+                return s.Waits[i].Value;
     }
-    return false;
+    return 0;
 }
 } // namespace
 
@@ -204,7 +223,9 @@ TEST(RGRecord, RecordsSubmitsAndSignalsAcrossQueues)
         GTEST_SKIP() << "no headless device available";
     FramePools pools(dev.get());
     RGFrame frame(dev.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+    EXPECT_FALSE(frame.AsyncComputeEnabled());
     frame.SetPhysicalQueueMap(RGFrame::kIdentityQueueMap); // true-async pin
+    EXPECT_TRUE(frame.AsyncComputeEnabled());
 
     const uint32_t sawCmd = BuildAndExecuteFrame(frame, 0);
     dev->WaitForIdle();
@@ -287,6 +308,7 @@ TEST(RGRecord, ComputePassWithNoGraphicsBesideItRunsOnTheGraphicsQueue)
     frame.AddComputePass("Serial.DepthResolve", 0,
                          [&](RGPassBuilder& p)
                          {
+                             p.RequestAsyncCompute();
                              p.Read(depth);
                              p.Write(resolved);
                          },
@@ -423,6 +445,7 @@ TEST(RGRecord, CrossQueueLayoutTransitionRecordsAtTheProducerTailAndValidatesCle
     frame.AddComputePass("Xq.Downsample", 0,
                          [&](RGPassBuilder& p)
                          {
+                             p.RequestAsyncCompute();
                              p.Read(cap, RGTextureRead::Sampled);
                              p.Write(mip, RGTextureWrite::Storage);
                          },
@@ -494,7 +517,12 @@ TEST(RGRecord, CrossQueueTransitionLeavesItsLayoutOnTheConsumerList)
     desc.usage = static_cast<uint32_t>(TextureUsage::ShaderResource | TextureUsage::TransferSrc |
                                        TextureUsage::TransferDst);
     RGTexture tex = frame.CreateTexture("Xq.Cleared", desc);
-    frame.AddComputePass("Xq.Clear", 0, [&](RGPassBuilder& p) { p.Write(tex, RGTextureWrite::CopyDst); },
+    frame.AddComputePass("Xq.Clear", 0,
+                         [&](RGPassBuilder& p)
+                         {
+                             p.RequestAsyncCompute();
+                             p.Write(tex, RGTextureWrite::CopyDst);
+                         },
                          [tex](RGContext& ctx)
                          {
                              const GameEngine::ColorLinear white(1.0f, 1.0f, 1.0f, 1.0f);
@@ -580,7 +608,7 @@ TEST(RGRecord, ComputeWrittenExportRecordsAtItsQueueTailAndValidatesClean)
                   { p.AttachColor(0, color, {.Load = RGLoadOp::Clear}); },
                   [](RGContext&) {});
     frame.AddComputePass("Exp.Bake", 0,
-                         [&](RGPassBuilder& p) { p.Write(baked, RGTextureWrite::Storage); },
+                         [&](RGPassBuilder& p) { p.RequestAsyncCompute(); p.Write(baked, RGTextureWrite::Storage); },
                          [](RGContext&) {});
     frame.MarkOutput(color);
     frame.MarkOutput(baked, RGImageLayout::ShaderReadOnly);
@@ -684,6 +712,75 @@ TEST(RGRecord, SubmissionTokenTracksPerQueueCompletion)
     dev->WaitForIdle();
 }
 
+// The pool can lend the same physical to the next frame before graphics finishes reading it.
+// The stub leaves the timelines incomplete. Only reuse of that physical should wait.
+TEST(RGRecord, TransientRewriteWaitsForThePreviousGraphicsReader)
+{
+    for (bool texture : {false, true})
+    {
+        SCOPED_TRACE(texture ? "texture" : "buffer");
+        RenderGraph::Test::RecordStubDevice device;
+        FramePools pools(&device);
+        RGFrame frame(&device, &pools.Persistent, &pools.Transient, &pools.Ring);
+        frame.SetPhysicalQueueMap(RGFrame::kIdentityQueueMap);
+
+        uint64_t previousReader = 0;
+        for (uint64_t i = 0; i < 5; ++i)
+        {
+            SCOPED_TRACE(i);
+            frame.BeginFrame(i);
+            const uint32_t size = i == 2 ? 128u : 64u;
+            TextureDesc image = ColorDesc(size, size);
+            image.usage = static_cast<uint32_t>(TextureUsage::ShaderResource | TextureUsage::UnorderedAccess);
+            BufferDesc args{};
+            args.size = size;
+            args.usage = static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::Indirect);
+            const RGTexture t = texture ? frame.CreateTexture("Image", image) : RGTexture{};
+            const RGBuffer b = texture ? RGBuffer{} : frame.CreateBuffer("Args", args);
+
+            frame.AddPass("Beside", 0, [](RGPassBuilder& p) { p.PreventCulling(); }, [](RGContext&) {});
+            frame.AddComputePass("Write", 0,
+                                 [&](RGPassBuilder& p)
+                                 {
+                                     p.RequestAsyncCompute();
+                                     if (texture)
+                                         p.Write(t);
+                                     else
+                                         p.Write(b);
+                                 },
+                                 [](RGContext&) {});
+            frame.AddPass("Read", 0,
+                          [&](RGPassBuilder& p)
+                          {
+                              if (texture)
+                                  p.Read(t);
+                              else
+                                  p.Read(b, RGBufferRead::Indirect);
+                              p.PreventCulling();
+                          },
+                          [](RGContext&) {});
+            uint64_t allocations = 0;
+            {
+                const GameEngine::Memory::AllocationCountScope window(GameEngine::Memory::CountWindow::ThisThread);
+                frame.Execute();
+                allocations = window.Count();
+            }
+            if (i == 4)
+            {
+                EXPECT_EQ(frame.Stats().PlanReuses, 1u);
+                EXPECT_EQ(allocations, 0u);
+            }
+
+            const bool recycled = i == 1 || i >= 3;
+            ASSERT_EQ(pools.Transient.Allocs(), i < 2 ? 1u : 2u);
+            ASSERT_EQ(frame.Graph().Submissions().size(), 3u);
+            EXPECT_EQ(ComputeGraphicsWaitValue(frame), recycled ? previousReader : 0u);
+            if (i != 2) // The larger allocation belongs to a different pool entry.
+                previousReader = frame.Graph().Submissions()[2].SignalValue;
+        }
+    }
+}
+
 // A frame's cross-frame waits come from the timeline values the device has completed, read when
 // the frame is planned: once the previous frame's work has finished, its accesses order nothing, so
 // the compute work does not wait for the previous frame's graphics work.
@@ -700,7 +797,7 @@ TEST(RGRecord, CrossFrameWaitOnCompletedWorkIsDropped)
     dev->WaitForIdle();
     ExecuteHistoryFrame(frame, 1);
     ASSERT_EQ(frame.Graph().Submissions().size(), 3u) << "the rewrite runs on the compute queue";
-    EXPECT_FALSE(ComputeWaitsOnGraphics(frame))
+    EXPECT_EQ(ComputeGraphicsWaitValue(frame), 0u)
         << "the rewrite waits for a graphics read the device has already completed";
     dev->WaitForIdle();
 }
@@ -741,13 +838,148 @@ TEST(RGRecord, CrossFrameWaitOnUnfinishedWorkIsKept)
         // The graphics queue now waits for the release below: nothing may return before it.
         ExecuteHistoryFrame(frame, 0);
         ExecuteHistoryFrame(frame, 1);
-        EXPECT_TRUE(ComputeWaitsOnGraphics(frame))
+        EXPECT_GT(ComputeGraphicsWaitValue(frame), 0u)
             << "the rewrite does not wait for a graphics read the device has not finished";
         EXPECT_TRUE(dev->QueueSubmit(IDevice::QueueType::Transfer, {releaseList.get()}, {}, {{hold, 1}}));
         dev->WaitForIdle();
     }
     dev->DestroyBuffer(fillTarget);
     dev->DestroySemaphore(hold);
+}
+
+namespace
+{
+// Another graph over the history of ExecuteHistoryFrame: one graphics pass reads it.
+void ExecuteHistoryReadFrame(RGFrame& frame, uint64_t frameIndex)
+{
+    frame.BeginFrame(frameIndex);
+    BufferDesc historyDesc;
+    historyDesc.size = 16;
+    historyDesc.usage = static_cast<uint32_t>(BufferUsage::Storage);
+    RGBuffer history = frame.ImportPersistentBuffer("CrossFrame.History", historyDesc);
+    RGTexture color = frame.CreateTexture("CrossFrame.Color", ColorDesc());
+    frame.AddPass(
+        "CrossFrame.ReadOnly", 0,
+        [&](RGPassBuilder& p)
+        {
+            p.Read(history);
+            p.AttachColor(0, color, {.Load = RGLoadOp::Clear});
+        },
+        [](RGContext&) {});
+    frame.MarkOutput(color);
+    frame.Execute();
+}
+} // namespace
+
+// Frames A, B, A: the second A reuses the first A's plan and binds this frame's wait values. While the
+// graphics queue is held, it waits for the unfinished reads of the first A and of B; after the
+// release, the next A reuses the plan and waits for nothing.
+TEST(RGRecord, AReusedPlanWaitsForUnfinishedWorkOfTheFramesBetween)
+{
+    auto dev = MakeDevice(false);
+    if (!dev)
+        GTEST_SKIP() << "no headless device available";
+    const uint32_t transferFamily = dev->GetTransferQueueFamilyIndex();
+    if (transferFamily == dev->GetGraphicsQueueFamilyIndex() || transferFamily == dev->GetComputeQueueFamilyIndex())
+        GTEST_SKIP() << "the release needs a transfer queue apart from the graphics and compute queues";
+    const SemaphoreHandle hold = dev->CreateTimelineSemaphore(0);
+    ASSERT_TRUE(hold.IsValid());
+    BufferDesc fillDesc;
+    fillDesc.size = 16;
+    fillDesc.usage = static_cast<uint32_t>(BufferUsage::TransferDst);
+    const BufferHandle fillTarget = dev->CreateBuffer(fillDesc);
+    ASSERT_TRUE(fillTarget.IsValid());
+    auto holdList = dev->CreateCommandList(IDevice::QueueType::Graphics);
+    auto releaseList = dev->CreateCommandList(IDevice::QueueType::Transfer);
+    ASSERT_TRUE(holdList && releaseList);
+    holdList->Begin();
+    holdList->FillBuffer(fillTarget, 0, fillDesc.size, 0);
+    holdList->End();
+    releaseList->Begin();
+    releaseList->End();
+    {
+        FramePools pools(dev.get());
+        RGFrame frame(dev.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+        frame.SetPhysicalQueueMap(RGFrame::kIdentityQueueMap);
+
+        // No ASSERT until the release below: returning early leaves the graphics queue held.
+        ASSERT_TRUE(dev->QueueSubmit(IDevice::QueueType::Graphics, {holdList.get()}, {{hold, 1}}, {}));
+        ExecuteHistoryFrame(frame, 0);
+        EXPECT_EQ(frame.Stats().CompiledPlans, 1u);
+        ExecuteHistoryReadFrame(frame, 1);
+        EXPECT_EQ(frame.Stats().CompiledPlans, 1u);
+        ExecuteHistoryFrame(frame, 2);
+        EXPECT_EQ(frame.Stats().PlanReuses, 1u) << "the second A does not reuse the plan of the first";
+        EXPECT_GT(ComputeGraphicsWaitValue(frame), 0u)
+            << "the reused plan does not wait for the graphics reads the device has not finished";
+        EXPECT_TRUE(dev->QueueSubmit(IDevice::QueueType::Transfer, {releaseList.get()}, {}, {{hold, 1}}));
+        dev->WaitForIdle();
+
+        ExecuteHistoryFrame(frame, 3);
+        EXPECT_EQ(frame.Stats().PlanReuses, 1u);
+        EXPECT_EQ(ComputeGraphicsWaitValue(frame), 0u) << "the reused plan waits for graphics work that is complete";
+        dev->WaitForIdle();
+    }
+    dev->DestroyBuffer(fillTarget);
+    dev->DestroySemaphore(hold);
+}
+
+namespace
+{
+// The parts of a submission that the plan decides; the timeline values are the frame's.
+void ExpectSameSubmissionStructure(const RGGraph& reused, const RGGraph& fresh)
+{
+    ASSERT_EQ(reused.Submissions().size(), fresh.Submissions().size());
+    for (size_t s = 0; s < fresh.Submissions().size(); ++s)
+    {
+        const RGSubmission& a = reused.Submissions()[s];
+        const RGSubmission& b = fresh.Submissions()[s];
+        EXPECT_EQ(a.Queue, b.Queue) << "submission " << s;
+        EXPECT_EQ(a.PhysicalQueue, b.PhysicalQueue) << "submission " << s;
+        EXPECT_EQ(a.ScheduledFirst, b.ScheduledFirst) << "submission " << s;
+        EXPECT_EQ(a.ScheduledCount, b.ScheduledCount) << "submission " << s;
+        EXPECT_EQ(a.AsyncComputeRequester, b.AsyncComputeRequester) << "submission " << s;
+        ASSERT_EQ(a.WaitCount, b.WaitCount) << "submission " << s;
+        for (uint32_t w = 0; w < a.WaitCount; ++w)
+            EXPECT_EQ(a.Waits[w].Queue, b.Waits[w].Queue) << "submission " << s << " wait " << w;
+    }
+}
+
+void ExpectSamePlan(const RGFrame& reused, const RGFrame& fresh)
+{
+    EXPECT_EQ(reused.Stats().PlanReuses, 1u);
+    EXPECT_EQ(fresh.Stats().CompiledPlans, 1u);
+    EXPECT_EQ(reused.Graph().ScheduledOrder(), fresh.Graph().ScheduledOrder());
+    EXPECT_EQ(reused.Graph().Barriers(), fresh.Graph().Barriers());
+    EXPECT_EQ(reused.Graph().BarrierBatches(), fresh.Graph().BarrierBatches());
+    EXPECT_EQ(reused.Graph().BarrierSubmissions(), fresh.Graph().BarrierSubmissions());
+    ExpectSameSubmissionStructure(reused.Graph(), fresh.Graph());
+    EXPECT_EQ(reused.Stats().SubmissionsMade, fresh.Stats().SubmissionsMade);
+    EXPECT_EQ(reused.Stats().BarrierBatchesEmitted, fresh.Stats().BarrierBatchesEmitted);
+    EXPECT_EQ(reused.Stats().BarriersEmitted, fresh.Stats().BarriersEmitted);
+}
+} // namespace
+
+// An async-compute frame that reuses its plan has the barriers and submissions of a fresh compile
+// of the same declaration (on a device with no driver).
+TEST(RGRecord, AReusedAsyncComputePlanEqualsAFreshCompile)
+{
+    RenderGraph::Test::RecordStubDevice device;
+    FramePools reusedPools(&device);
+    FramePools freshPools(&device);
+    RGFrame reused(&device, &reusedPools.Persistent, &reusedPools.Transient, &reusedPools.Ring);
+    RGFrame fresh(&device, &freshPools.Persistent, &freshPools.Transient, &freshPools.Ring);
+    reused.SetPhysicalQueueMap(RGFrame::kIdentityQueueMap);
+    fresh.SetPhysicalQueueMap(RGFrame::kIdentityQueueMap);
+
+    BuildAndExecuteFrame(reused, 0);
+    BuildAndExecuteFrame(reused, 1);
+    // Give both pools the same unfinished work. A different first phase forces a new plan
+    // for the second frame without changing the physical resources or their queue history.
+    BuildAndExecuteFrame(fresh, 0, /*depthPhase=*/-1);
+    BuildAndExecuteFrame(fresh, 1);
+    ASSERT_GT(fresh.Graph().Submissions().size(), 2u) << "the cull pass does not run on the compute queue";
+    ExpectSamePlan(reused, fresh);
 }
 
 // Class pin (instance 1 of "absence of a sync token reads as completion"): a queue
@@ -782,7 +1014,7 @@ TEST(RGRecord, AbsentQueueSubmissionTokenIsUnknownNotComplete)
     EXPECT_EQ(dev->QueryGpuSyncToken(gfx), IDevice::GpuSyncStatus::Complete);
 }
 
-// Residual review pin: a cross-queue consumer barrier must NOT replay the
+// A cross-queue consumer barrier must NOT replay the
 // producer's stage mask (invalid on the consuming queue — the timeline wait
 // provides ordering); the recorded source scope is a minimal mask valid on
 // the consumer. This is the rule the record loop applies to every barrier
@@ -1041,84 +1273,852 @@ TEST(RGRecord, DefaultClearColorsAreBlueThenTransparentBlack)
         EXPECT_EQ(desc.clearColorValue[target], GameEngine::ColorLinear(0.0f, 0.0f, 0.0f, 0.0f)) << "RT" << target;
 }
 
-// A pass can BOTH fork its interior into a worker secondary and attach depth
-// read-only — the world pass and the transmittance shadow pass do exactly that.
-// It matters because the two facts interact: a render pass filled by secondaries
-// records no state on the primary, so the secondary is the only place
-// vkCmdSetDepthWriteEnable(VK_FALSE) is issued, and without it an opaque
-// pipeline's compiled depthWriteEnable=true writes an attachment whose
-// STORE_OP_NONE only preserves contents while nothing writes it. RGFrame's fork
-// phase reads depthReadOnly off this same RenderPassDesc, so this pins the value
-// it conveys. The fork itself needs a job pool and the GE_PARALLEL_RECORD kill
-// switch, neither of which a headless graph test can turn on.
-TEST(RGRecord, ForkedPassCanAttachDepthReadOnly)
+namespace
+{
+// A pool of job workers and the fork that RGFrame::SetRecordParallel takes, as the engine's
+// ConnectRecordWorkers sets it: each body runs as a job, and the calling thread joins in.
+struct RecordWorkers
+{
+    JobSystem::WorkStealingThreadPool Pool{3};
+    std::atomic<uint32_t> Forks{0};
+
+    RGFrame::RecordParallelFn Fork()
+    {
+        return [this](uint32_t count, GameEngine::FunctionRef<void(uint32_t)> body)
+        {
+            Forks.fetch_add(1, std::memory_order_relaxed);
+            JobSystem::ParallelFor(&Pool, count, [body](size_t i) { body(static_cast<uint32_t>(i)); });
+        };
+    }
+};
+
+// The passes of DeclareWorkerFrame in scheduled order. Odd passes may record on a worker.
+constexpr uint32_t kWorkerFramePasses = 4;
+
+// What the passes of DeclareWorkerFrame saw while they recorded.
+struct WorkerFrameSeen
+{
+    const CommandList* Lists[kWorkerFramePasses] = {};
+    // The textures that passes 1 and 3 sample, as written by the inline pass before each.
+    TextureHandle SampledByWorkerPass[2];
+};
+
+// One graphics submission: Inline0 -> Worker1 -> Inline2 -> Worker3. Each worker pass samples the
+// color of the inline pass before it, so each has a barrier of its own. Worker1 loads Color1, which
+// Inline0 writes. Worker1 writes depth and Worker3 attaches it read-only, which records a depth
+// barrier for Worker3 as well. Color1 has a format of its own, so it keeps its texture each frame.
+// Returns Worker1's output so a compute pass can read it alongside the remaining graphics passes.
+// The pass at `idlePass` in scheduled order is idle (RGPassBuilder::Idle); kWorkerFramePasses: none.
+RGTexture DeclareWorkerFrame(RGFrame& frame, uint64_t frameIndex, WorkerFrameSeen& seen,
+                             uint32_t idlePass = kWorkerFramePasses)
+{
+    auto idleIf = [idlePass](RGPassBuilder& p, uint32_t pass)
+    {
+        if (pass == idlePass)
+            p.Idle();
+    };
+    frame.BeginFrame(frameIndex);
+    TextureDesc loadedDesc = ColorDesc();
+    loadedDesc.format = static_cast<uint32_t>(TextureFormat::R16G16B16A16_FLOAT);
+    const RGTexture color0 = frame.CreateTexture("Workers.Color0", ColorDesc());
+    const RGTexture color1 = frame.CreateTexture("Workers.Color1", loadedDesc);
+    const RGTexture color2 = frame.CreateTexture("Workers.Color2", ColorDesc());
+    const RGTexture color3 = frame.CreateTexture("Workers.Color3", ColorDesc());
+    const RGTexture depth = frame.CreateTexture("Workers.Depth", DepthDesc());
+
+    frame.AddPass("Workers.Inline0", 0,
+                  [&](RGPassBuilder& p)
+                  {
+                      idleIf(p, 0);
+                      p.AttachColor(0, color0, {.Load = RGLoadOp::Clear});
+                      p.AttachColor(1, color1, {.Load = RGLoadOp::Clear});
+                  },
+                  [&seen, color0](RGContext& ctx)
+                  {
+                      seen.Lists[0] = ctx.Cmd;
+                      seen.SampledByWorkerPass[0] = ctx.GetTexture(color0);
+                  });
+    frame.AddPass("Workers.Worker1", 0,
+                  [&](RGPassBuilder& p)
+                  {
+                      idleIf(p, 1);
+                      p.AllowRecordOnWorker(RGFrame::kMinWorkerPassDraws);
+                      p.Read(color0);
+                      p.AttachColor(0, color1, {.Load = RGLoadOp::Load});
+                      p.AttachDepth(depth, {.Load = RGLoadOp::Clear, .Clear = {.Depth = 0.0f}});
+                  },
+                  [&seen](RGContext& ctx) { seen.Lists[1] = ctx.Cmd; });
+    frame.AddPass("Workers.Inline2", 0,
+                  [&](RGPassBuilder& p)
+                  {
+                      idleIf(p, 2);
+                      p.Read(color1);
+                      p.AttachColor(0, color2, {.Load = RGLoadOp::Clear});
+                  },
+                  [&seen, color2](RGContext& ctx)
+                  {
+                      seen.Lists[2] = ctx.Cmd;
+                      seen.SampledByWorkerPass[1] = ctx.GetTexture(color2);
+                  });
+    frame.AddPass("Workers.Worker3", 0,
+                  [&](RGPassBuilder& p)
+                  {
+                      idleIf(p, 3);
+                      p.AllowRecordOnWorker(RGFrame::kMinWorkerPassDraws);
+                      p.Read(color2);
+                      p.AttachColor(0, color3, {.Load = RGLoadOp::Clear});
+                      p.AttachDepth(depth, {.Load = RGLoadOp::Load}, RGDepthAccess::ReadOnly);
+                  },
+                  [&seen](RGContext& ctx) { seen.Lists[3] = ctx.Cmd; });
+    frame.MarkOutput(color3);
+    return color1;
+}
+
+std::unique_ptr<GameEngine::Tests::RecordingVulkanDevice> MakeRecordingDevice(bool debugLayer)
+{
+    DeviceDesc desc{};
+    desc.preferredAPI = GraphicsAPI::Vulkan;
+    desc.enableDynamicRendering = true;
+    desc.enableSwapchain = false;
+    desc.enableDebugLayer = debugLayer;
+    auto device = std::make_unique<GameEngine::Tests::RecordingVulkanDevice>();
+    if (!device->Initialize(desc))
+        return nullptr;
+    return device;
+}
+
+// The barrier batches of `log` that hold a barrier on `texture`.
+std::vector<const GameEngine::Tests::RecordedBarrierBatch*> BatchesOn(const GameEngine::Tests::FrameRecordLog& log,
+                                                                       TextureHandle texture)
+{
+    std::vector<const GameEngine::Tests::RecordedBarrierBatch*> batches;
+    for (const GameEngine::Tests::RecordedBarrierBatch& batch : log.BarrierBatches)
+        for (const ResourceBarrier& barrier : batch.Barriers)
+            if (barrier.type == ResourceBarrier::Texture && barrier.textureHandle == texture)
+            {
+                batches.push_back(&batch);
+                break;
+            }
+    return batches;
+}
+} // namespace
+
+// A pass fills a buffer that a draw reads as a uniform block. The barrier between them must name the uniform read: a
+// shader read makes the write visible to storage and sampled reads only.
+TEST(RGRecord, AUniformReadIsRecordedAsAUniformRead)
+{
+    auto device = MakeRecordingDevice(/*debugLayer=*/false);
+    if (!device)
+        GTEST_SKIP() << "no headless device available";
+    FramePools pools(device.get());
+    RGFrame frame(device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+    frame.BeginFrame(0);
+    BufferDesc desc{};
+    desc.size = 256;
+    desc.usage = static_cast<uint32_t>(BufferUsage::Uniform | BufferUsage::Storage | BufferUsage::TransferDst);
+    const RGBuffer constants = frame.CreateBuffer("Constants", desc);
+    const auto recordNothing = [](RGContext&) {};
+    frame.AddPass("Fill", PassPhase::kEarlySetup, [&](RGPassBuilder& p)
+                  { p.Write(constants, RGBufferWrite::CopyDst); }, recordNothing);
+    BufferHandle physical;
+    frame.AddPass(
+        "Read", PassPhase::kEarlySetup,
+        [&](RGPassBuilder& p)
+        {
+            p.Read(constants, RGBufferRead::Uniform);
+            p.PreventCulling();
+        },
+        [&](RGContext& c)
+        { physical = c.GetBuffer(constants); });
+    frame.Execute();
+    device->WaitForIdle();
+
+    uint64_t readAccess = 0;
+    for (const GameEngine::Tests::RecordedBarrierBatch& batch : device->Log.BarrierBatches)
+        for (const ResourceBarrier& barrier : batch.Barriers)
+            if (barrier.type == ResourceBarrier::Buffer && barrier.bufferHandle == physical &&
+                barrier.srcAccessMask == static_cast<uint64_t>(ResourceAccessMask::TransferWrite))
+                readAccess |= barrier.dstAccessMask;
+    EXPECT_EQ(readAccess, static_cast<uint64_t>(ResourceAccessMask::UniformRead));
+}
+
+// A frame whose passes record on workers and that reuses its plan has the barriers, submissions and
+// worker lists of a fresh compile of the same declaration (on a device with no driver).
+TEST(RGRecord, AReusedPlanWithWorkerPassesEqualsAFreshCompile)
+{
+    RenderGraph::Test::RecordStubDevice device;
+    FramePools reusedPools(&device);
+    FramePools freshPools(&device);
+    RecordWorkers workers;
+    RGFrame reused(&device, &reusedPools.Persistent, &reusedPools.Transient, &reusedPools.Ring);
+    RGFrame fresh(&device, &freshPools.Persistent, &freshPools.Transient, &freshPools.Ring);
+    reused.SetRecordParallel(workers.Fork());
+    fresh.SetRecordParallel(workers.Fork());
+
+    WorkerFrameSeen seen;
+    DeclareWorkerFrame(reused, 0, seen);
+    reused.Execute();
+    DeclareWorkerFrame(reused, 1, seen);
+    const uint32_t forksBefore = workers.Forks.load();
+    reused.Execute();
+    const uint32_t reusedForks = workers.Forks.load() - forksBefore;
+    DeclareWorkerFrame(fresh, 1, seen);
+    fresh.Execute();
+    EXPECT_EQ(reusedForks, 1u) << "the reused frame did not record its worker passes on workers";
+    EXPECT_EQ(workers.Forks.load() - forksBefore - reusedForks, 1u);
+    ExpectSamePlan(reused, fresh);
+}
+
+// A build that a pass asks for in its record is counted under that pass, on the frame thread and on a record worker.
+TEST(RGRecord, ABuildDuringARecordIsCountedUnderItsPass)
+{
+    auto device = MakeRecordingDevice(/*debugLayer=*/false);
+    if (!device)
+        GTEST_SKIP() << "no headless device available";
+    if (!device->GetCapabilities().supportsPassRecordingOnWorkers)
+        GTEST_SKIP() << "the device cannot record passes on workers (no dynamic rendering)";
+    FramePools pools(device.get());
+    RecordWorkers workers;
+    RGFrame frame(device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+    frame.SetRecordParallel(workers.Fork());
+    frame.BeginFrame(0);
+    const uint64_t before = FramePipelineWork::Read().Builds;
+
+    const std::vector<std::string> names = {"Count.Inline", "Count.Worker0", "Count.Worker1"};
+    for (const std::string& name : names)
+    {
+        const RGTexture color = frame.CreateTexture(name.c_str(), ColorDesc());
+        const bool onWorker = name != names[0];
+        frame.AddPass(
+            name.c_str(), 0,
+            [&](RGPassBuilder& p)
+            {
+                if (onWorker)
+                    p.AllowRecordOnWorker(RGFrame::kMinWorkerPassDraws);
+                p.AttachColor(0, color, {.Load = RGLoadOp::Clear});
+            },
+            [](RGContext&) { FramePipelineWork::CountBuild("Probe", 1.0, FramePipelineWork::BuildKind::Waited); });
+        frame.MarkOutput(color);
+    }
+    frame.Execute();
+    device->WaitForIdle();
+
+    const FramePipelineWork::Counts counts = FramePipelineWork::Read();
+    ASSERT_EQ(counts.Builds, before + names.size());
+    std::vector<std::string> counted;
+    for (size_t build = counts.RecentBuilds.size() - names.size(); build < counts.RecentBuilds.size(); ++build)
+        counted.push_back(counts.RecentBuilds[build].Pass);
+    std::ranges::sort(counted);
+    EXPECT_EQ(counted, names);
+    EXPECT_EQ(workers.Forks.load(), 1u) << "positive control: two passes recorded on workers";
+}
+
+// With record workers set, each pass that may record on a worker records into its own command
+// list, and one QueueSubmit takes the lists in scheduled order: the inline list of Inline0, the
+// list of Worker1, a new inline list for Inline2, the list of Worker3. Two frames record with no
+// validation error. In the second frame the device's whole-image layout of Color1 is the sampled
+// layout of the first frame, so Worker1's list must take the attachment layouts from the graph.
+TEST(RGRecord, WorkerPassesSubmitTheirOwnListsInScheduledOrder)
+{
+    DisarmValidationAssert();
+    auto device = MakeRecordingDevice(/*debugLayer=*/true);
+    if (!device)
+        GTEST_SKIP() << "no headless device available";
+    if (!device->GetCapabilities().supportsPassRecordingOnWorkers)
+        GTEST_SKIP() << "the device cannot record passes on workers (no dynamic rendering)";
+    const bool validationActive = device->GetValidationStats().Enabled;
+    device->ResetValidationStats();
+    FramePools pools(device.get());
+    RecordWorkers workers;
+    RGFrame frame(device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+    frame.SetRecordParallel(workers.Fork());
+
+    constexpr uint32_t kFrames = 2;
+    for (uint32_t frameIndex = 0; frameIndex < kFrames; ++frameIndex)
+    {
+        WorkerFrameSeen seen;
+        DeclareWorkerFrame(frame, frameIndex, seen);
+        frame.Execute();
+        device->WaitForIdle();
+
+        ASSERT_EQ(device->Log.Submissions.size(), frameIndex + 1u) << "one submission per frame";
+        for (uint32_t pass = 0; pass < kWorkerFramePasses; ++pass)
+            EXPECT_NE(seen.Lists[pass], nullptr) << "frame " << frameIndex << ": pass " << pass << " did not record";
+        const std::vector<const CommandList*> expected(std::begin(seen.Lists), std::end(seen.Lists));
+        EXPECT_EQ(device->Log.Submissions[frameIndex], expected)
+            << "frame " << frameIndex << ": inline, worker, inline, worker in scheduled order";
+        for (uint32_t a = 0; a < kWorkerFramePasses; ++a)
+            for (uint32_t b = a + 1; b < kWorkerFramePasses; ++b)
+                EXPECT_NE(seen.Lists[a], seen.Lists[b])
+                    << "frame " << frameIndex << ": passes " << a << " and " << b << " share a list";
+    }
+    EXPECT_EQ(workers.Forks.load(), kFrames) << "one fork for the one submission of each frame";
+    if (!validationActive)
+        GTEST_SKIP() << "validation layer not present: the lists are asserted, the layout verdict is unavailable";
+    const ValidationStats stats = device->GetValidationStats();
+    EXPECT_EQ(stats.ErrorCount, 0u) << VuidSummary(stats);
+}
+
+// The barriers of a pass that records on a worker are on the inline list before its own list,
+// so they run before the pass. Its own list holds none of them.
+TEST(RGRecord, WorkerPassBarriersRecordOnThePrecedingInlineList)
+{
+    auto device = MakeRecordingDevice(/*debugLayer=*/false);
+    if (!device)
+        GTEST_SKIP() << "no headless device available";
+    if (!device->GetCapabilities().supportsPassRecordingOnWorkers)
+        GTEST_SKIP() << "the device cannot record passes on workers (no dynamic rendering)";
+    FramePools pools(device.get());
+    RecordWorkers workers;
+    RGFrame frame(device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+    frame.SetRecordParallel(workers.Fork());
+
+    WorkerFrameSeen seen;
+    DeclareWorkerFrame(frame, 0, seen);
+    frame.Execute();
+    device->WaitForIdle();
+
+    for (uint32_t worker = 0; worker < 2; ++worker)
+    {
+        const CommandList* inlineBefore = seen.Lists[worker * 2];
+        const auto batches = BatchesOn(device->Log, seen.SampledByWorkerPass[worker]);
+        ASSERT_FALSE(batches.empty()) << "no barrier on the texture that worker pass " << worker * 2 + 1 << " samples";
+        EXPECT_EQ(batches.back()->List, inlineBefore)
+            << "the sampling barrier of worker pass " << worker * 2 + 1 << " is not on the inline list before it";
+    }
+    for (const GameEngine::Tests::RecordedBarrierBatch& batch : device->Log.BarrierBatches)
+    {
+        EXPECT_NE(batch.List, seen.Lists[1]) << "a worker list recorded a barrier";
+        EXPECT_NE(batch.List, seen.Lists[3]) << "a worker list recorded a barrier";
+    }
+}
+
+namespace
+{
+// What the passes of DeclareLayerAfterWorkerFrame saw while they recorded.
+struct LayerFrameSeen
+{
+    const CommandList* BeforeWorker = nullptr;
+    const CommandList* AfterWorker = nullptr;
+    TextureHandle Layered;
+};
+
+// Inline0 -> Worker1 -> Inline2 -> Inline3. Inline0 clears layer 0 of a two-layer target and
+// Inline2 clears layer 1. The first touch of each layer records on the list of Inline0 (the
+// submission's first-touch batch), so the list of Inline2 has no barrier into its attachment.
+// Inline3 samples both layers: one barrier on the whole target sets the device's image layout.
+void DeclareLayerAfterWorkerFrame(RGFrame& frame, uint64_t frameIndex, LayerFrameSeen& seen)
+{
+    frame.BeginFrame(frameIndex);
+    TextureDesc layeredDesc = ColorDesc();
+    layeredDesc.arrayLayers = 2;
+    const RGTexture layered = frame.CreateTexture("Layers.Target", layeredDesc);
+    const RGTexture beforeWorker = frame.CreateTexture("Layers.BeforeWorker", ColorDesc());
+    const RGTexture ofWorker = frame.CreateTexture("Layers.OfWorker", ColorDesc());
+    const RGTexture output = frame.CreateTexture("Layers.Output", ColorDesc());
+
+    frame.AddPass("Layers.Inline0", 0,
+                  [&](RGPassBuilder& p)
+                  {
+                      p.AttachColor(0, layered, {.Load = RGLoadOp::Clear}, RGRange{.BaseLayer = 0, .LayerCount = 1});
+                      p.AttachColor(1, beforeWorker, {.Load = RGLoadOp::Clear});
+                  },
+                  [&seen, layered](RGContext& ctx)
+                  {
+                      seen.BeforeWorker = ctx.Cmd;
+                      seen.Layered = ctx.GetTexture(layered);
+                  });
+    frame.AddPass("Layers.Worker1", 0,
+                  [&](RGPassBuilder& p)
+                  {
+                      p.AllowRecordOnWorker(RGFrame::kMinWorkerPassDraws);
+                      p.Read(beforeWorker);
+                      p.AttachColor(0, ofWorker, {.Load = RGLoadOp::Clear});
+                  },
+                  [](RGContext&) {});
+    frame.AddPass("Layers.Inline2", 0,
+                  [&](RGPassBuilder& p)
+                  {
+                      p.Read(ofWorker);
+                      p.AttachColor(0, layered, {.Load = RGLoadOp::Clear}, RGRange{.BaseLayer = 1, .LayerCount = 1});
+                  },
+                  [&seen](RGContext& ctx) { seen.AfterWorker = ctx.Cmd; });
+    frame.AddPass("Layers.Inline3", 0,
+                  [&](RGPassBuilder& p)
+                  {
+                      p.Read(layered);
+                      p.AttachColor(0, output, {.Load = RGLoadOp::Clear});
+                  },
+                  [](RGContext&) {});
+    frame.MarkOutput(output);
+}
+} // namespace
+
+// The inline list after a worker list continues the layout record of the inline list before it.
+// Inline2 attaches layer 1, whose layout only the list of Inline0 records. Without that record,
+// BeginRenderPass reads the device's whole-image layout, which in the second frame is the sampled
+// layout of the first frame, and records a transition from it. Two frames validate clean.
+TEST(RGRecord, AnInlineListAfterAWorkerListKeepsTheLayerLayoutsOfTheListBefore)
+{
+    DisarmValidationAssert();
+    auto device = MakeRecordingDevice(/*debugLayer=*/true);
+    if (!device)
+        GTEST_SKIP() << "no headless device available";
+    if (!device->GetCapabilities().supportsPassRecordingOnWorkers)
+        GTEST_SKIP() << "the device cannot record passes on workers (no dynamic rendering)";
+    const bool validationActive = device->GetValidationStats().Enabled;
+    device->ResetValidationStats();
+    FramePools pools(device.get());
+    RecordWorkers workers;
+    RGFrame frame(device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+    frame.SetRecordParallel(workers.Fork());
+    RGFrameTestAccess::RecordEveryAllowedPassOnWorkers(frame); // Worker1 is the one worker pass of the frame
+
+    constexpr uint32_t kFrames = 2;
+    for (uint32_t frameIndex = 0; frameIndex < kFrames; ++frameIndex)
+    {
+        device->Log.Clear();
+        LayerFrameSeen seen;
+        DeclareLayerAfterWorkerFrame(frame, frameIndex, seen);
+        frame.Execute();
+        device->WaitForIdle();
+
+        ASSERT_NE(seen.AfterWorker, nullptr) << "frame " << frameIndex << ": Inline2 did not record";
+        ASSERT_NE(seen.AfterWorker, seen.BeforeWorker)
+            << "frame " << frameIndex << ": Inline2 did not record on a new inline list after the worker list";
+        for (const GameEngine::Tests::RecordedBarrierBatch& batch : device->Log.BarrierBatches)
+            for (const ResourceBarrier& barrier : batch.Barriers)
+                EXPECT_FALSE(batch.List == seen.AfterWorker && barrier.type == ResourceBarrier::Texture &&
+                             barrier.textureHandle == seen.Layered &&
+                             barrier.stateAfter == ResourceState::RenderTarget)
+                    << "frame " << frameIndex << ": the list of Inline2 has a barrier into its attachment";
+    }
+    EXPECT_EQ(workers.Forks.load(), kFrames) << "Worker1 did not record on a worker in each frame";
+    if (!validationActive)
+        GTEST_SKIP() << "validation layer not present: the lists are asserted, the layout verdict is unavailable";
+    const ValidationStats stats = device->GetValidationStats();
+    EXPECT_EQ(stats.ErrorCount, 0u) << VuidSummary(stats);
+}
+
+namespace
+{
+// Every pass of a DeclareWorkerFrame frame recorded into one list.
+bool AllPassesInOneList(const WorkerFrameSeen& seen)
+{
+    for (const CommandList* list : seen.Lists)
+        if (list == nullptr || list != seen.Lists[0])
+            return false;
+    return true;
+}
+
+// A Vulkan device that reports no recording of passes on workers, as Metal and WebGPU do.
+class DeviceWithoutWorkerRecording final : public VulkanDevice
+{
+  public:
+    const RenderingDeviceCapabilities& GetCapabilities() const override
+    {
+        m_Reported = VulkanDevice::GetCapabilities();
+        m_Reported.supportsPassRecordingOnWorkers = false;
+        return m_Reported;
+    }
+
+  private:
+    mutable RenderingDeviceCapabilities m_Reported;
+};
+
+// Runs `frames` DeclareWorkerFrame frames from `first` and returns the heap allocations of their
+// Execute calls, on every thread.
+uint64_t CountExecuteAllocations(IDevice& dev, RGFrame& frame, uint64_t first, uint64_t frames)
+{
+    WorkerFrameSeen seen;
+    uint64_t allocations = 0;
+    for (uint64_t frameIndex = first; frameIndex < first + frames; ++frameIndex)
+    {
+        DeclareWorkerFrame(frame, frameIndex, seen);
+        const GameEngine::Memory::AllocationCountScope window(GameEngine::Memory::CountWindow::Process);
+        frame.Execute();
+        allocations += window.Count();
+        dev.WaitForIdle();
+    }
+    return allocations;
+}
+
+// A fork that runs body i on thread i % kThreads of its own and joins them. A thread allocates
+// its command pool and buffers the first time it records a pass. A job pool gives a pass to any
+// of its threads, so that first time can come at any frame; here it comes in the first frame.
+class PinnedRecordThreads
+{
+  public:
+    static constexpr uint32_t kThreads = 2;
+    std::atomic<uint32_t> Forks{0};
+
+    PinnedRecordThreads()
+    {
+        for (uint32_t thread = 0; thread < kThreads; ++thread)
+            m_Threads[thread] = std::thread(&PinnedRecordThreads::Run, this, thread);
+    }
+
+    ~PinnedRecordThreads()
+    {
+        {
+            const std::lock_guard<std::mutex> lock(m_Mutex);
+            m_Stop = true;
+        }
+        m_Wake.notify_all();
+        for (std::thread& thread : m_Threads)
+            thread.join();
+    }
+
+    RGFrame::RecordParallelFn Fork()
+    {
+        return [this](uint32_t count, GameEngine::FunctionRef<void(uint32_t)> body) { Dispatch(count, body); };
+    }
+
+  private:
+    // `body` lives until Dispatch returns, after every thread has finished with it.
+    void Dispatch(uint32_t count, GameEngine::FunctionRef<void(uint32_t)> body)
+    {
+        Forks.fetch_add(1, std::memory_order_relaxed);
+        std::unique_lock<std::mutex> lock(m_Mutex);
+        m_Body = &body;
+        m_Count = count;
+        m_Done = 0;
+        ++m_Generation;
+        m_Wake.notify_all();
+        m_Finished.wait(lock, [this]() { return m_Done == kThreads; });
+        m_Body = nullptr;
+    }
+
+    void Run(uint32_t thread)
+    {
+        uint64_t generation = 0;
+        std::unique_lock<std::mutex> lock(m_Mutex);
+        for (;;)
+        {
+            m_Wake.wait(lock, [&]() { return m_Stop || m_Generation != generation; });
+            if (m_Stop)
+                return;
+            generation = m_Generation;
+            const GameEngine::FunctionRef<void(uint32_t)>* body = m_Body;
+            const uint32_t count = m_Count;
+            lock.unlock();
+            for (uint32_t index = thread; index < count; index += kThreads)
+                (*body)(index);
+            lock.lock();
+            if (++m_Done == kThreads)
+                m_Finished.notify_one();
+        }
+    }
+
+    std::mutex m_Mutex;
+    std::condition_variable m_Wake;
+    std::condition_variable m_Finished;
+    const GameEngine::FunctionRef<void(uint32_t)>* m_Body = nullptr;
+    uint32_t m_Count = 0;
+    uint32_t m_Done = 0;
+    uint64_t m_Generation = 0;
+    bool m_Stop = false;
+    std::thread m_Threads[kThreads];
+};
+
+// Two passes of `first` and `second` draws that may record on a worker, in one graphics submission. Returns the lists
+// that they recorded into.
+std::array<const CommandList*, 2> RecordTwoPasses(RGFrame& frame, uint32_t first, uint32_t second)
+{
+    std::array<const CommandList*, 2> lists{};
+    const uint32_t draws[2] = {first, second};
+    const RGTexture colors[2] = {frame.CreateTexture("Rule.Color0", ColorDesc()),
+                                 frame.CreateTexture("Rule.Color1", ColorDesc())};
+    for (size_t pass = 0; pass < lists.size(); ++pass)
+    {
+        frame.AddPass(pass == 0 ? "Rule.Pass0" : "Rule.Pass1", 0,
+                      [&](RGPassBuilder& p)
+                      {
+                          p.AllowRecordOnWorker(draws[pass]);
+                          p.AttachColor(0, colors[pass], {.Load = RGLoadOp::Clear});
+                      },
+                      [&list = lists[pass]](RGContext& ctx) { list = ctx.Cmd; });
+        frame.MarkOutput(colors[pass]);
+    }
+    frame.Execute();
+    return lists;
+}
+} // namespace
+
+// The rule by draw count: a pass records on a worker from kMinWorkerPassDraws draws on. A smaller pass records inline,
+// and so does the pass beside it when it is then the only one left: a worker gains nothing on a lone pass.
+TEST(RGRecord, OnlyTwoOrMorePassesOfEnoughDrawsRecordOnWorkers)
+{
+    constexpr uint32_t kEnough = RGFrame::kMinWorkerPassDraws;
+    RenderGraph::Test::RecordStubDevice device;
+    FramePools pools(&device);
+    RecordWorkers workers;
+    RGFrame frame(&device, &pools.Persistent, &pools.Transient, &pools.Ring);
+    frame.SetRecordParallel(workers.Fork());
+
+    frame.BeginFrame(0);
+    const auto enough = RecordTwoPasses(frame, kEnough, kEnough);
+    EXPECT_EQ(frame.Stats().WorkerPasses, 2u);
+    EXPECT_NE(enough[0], enough[1]) << "each pass on a worker has a list of its own";
+
+    frame.BeginFrame(1);
+    const auto oneSmall = RecordTwoPasses(frame, kEnough, kEnough - 1u);
+    EXPECT_EQ(frame.Stats().WorkerPasses, 0u) << "the small pass and the lone pass beside it";
+    EXPECT_EQ(oneSmall[0], oneSmall[1]) << "both passes record into the submission's inline list";
+    EXPECT_EQ(workers.Forks.load(), 1u) << "a submission with no worker pass forks nothing";
+}
+
+// A frame with pipeline statistics on records every pass inline: the pass and scope queries
+// share one record state on the frame thread.
+TEST(RGRecord, AStatisticsFrameRecordsEveryPassInline)
 {
     auto dev = MakeDevice(false);
     if (!dev)
         GTEST_SKIP() << "no headless device available";
     FramePools pools(dev.get());
+    RecordWorkers workers;
     RGFrame frame(dev.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
-    frame.BeginFrame(0);
+    frame.SetRecordParallel(workers.Fork());
+    frame.SetProfilingEnabled(true);
+    frame.SetPipelineStatisticsEnabled(true);
 
-    RGTexture depth = frame.CreateTexture("Fork.Depth", DepthDesc());
-    RGTexture color = frame.CreateTexture("Fork.Color", ColorDesc());
-
-    const RenderGraph::RGPass prepass =
-        frame.AddPass("Prepass", 0,
-                      [&](RGPassBuilder& p)
-                      {
-                          p.RecordInSecondary();
-                          p.AttachDepth(depth, {.Load = RGLoadOp::Clear, .Clear = {.Depth = 0.0f}});
-                      },
-                      [](RGContext&) {});
-    const RenderGraph::RGPass world =
-        frame.AddPass("World", 0,
-                      [&](RGPassBuilder& p)
-                      {
-                          p.RecordInSecondary();
-                          p.AttachColor(0, color, {.Load = RGLoadOp::Clear});
-                          p.AttachDepth(depth, {.Load = RGLoadOp::Load}, RGDepthAccess::ReadOnly);
-                      },
-                      [](RGContext&) {});
-    frame.MarkOutput(color);
+    WorkerFrameSeen seen;
+    DeclareWorkerFrame(frame, 0, seen);
     frame.Execute();
     dev->WaitForIdle();
 
-    auto descFor = [&](RGPassId pass, RenderPassDesc& out)
-    {
-        const auto& atts = frame.Attachments();
-        uint32_t first = 0, count = 0;
-        for (uint32_t i = 0; i < atts.size(); ++i)
-        {
-            if (atts[i].Pass != pass)
-                continue;
-            if (count == 0)
-                first = i;
-            ++count;
-        }
-        ASSERT_GT(count, 0u);
-        frame.BuildRenderPassDesc(first, count, out);
-    };
-
-    RenderPassDesc worldDesc{};
-    descFor(world.Id, worldDesc);
-    EXPECT_TRUE(worldDesc.depthReadOnly)
-        << "a forked pass reaching a read-only depth attach is the case the "
-           "secondary's depth-write-enable state exists for";
-    EXPECT_EQ(worldDesc.depthStoreOp, RenderPassDesc::StoreOp::None);
-
-    RenderPassDesc prepassDesc{};
-    descFor(prepass.Id, prepassDesc);
-    EXPECT_FALSE(prepassDesc.depthReadOnly)
-        << "a forked DEPTH-WRITING pass must still take the pipeline's own "
-           "depthWriteEnable";
+    EXPECT_EQ(workers.Forks.load(), 0u);
+    EXPECT_EQ(frame.Stats().WorkerPasses, 0u);
+    EXPECT_TRUE(AllPassesInOneList(seen));
 }
 
-// The backend half of the same story: the recorder hands the command list
-// StoreOp::None, and VK_ATTACHMENT_STORE_OP_NONE preserves an attachment's
+// A device without RenderingDeviceCapabilities::supportsPassRecordingOnWorkers records every
+// pass inline, also with record workers set.
+TEST(RGRecord, ADeviceWithoutWorkerRecordingRecordsEveryPassInline)
+{
+    DeviceDesc desc{};
+    desc.preferredAPI = GraphicsAPI::Vulkan;
+    desc.enableDynamicRendering = true;
+    desc.enableSwapchain = false;
+    auto dev = std::make_unique<DeviceWithoutWorkerRecording>();
+    if (!dev->Initialize(desc))
+        GTEST_SKIP() << "no headless device available";
+    FramePools pools(dev.get());
+    RecordWorkers workers;
+    RGFrame frame(dev.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+    frame.SetRecordParallel(workers.Fork());
+
+    WorkerFrameSeen seen;
+    DeclareWorkerFrame(frame, 0, seen);
+    frame.Execute();
+    dev->WaitForIdle();
+
+    EXPECT_EQ(workers.Forks.load(), 0u);
+    EXPECT_EQ(frame.Stats().WorkerPasses, 0u);
+    EXPECT_TRUE(AllPassesInOneList(seen));
+}
+
+// A warm frame whose passes record on workers asks for no memory in Execute, on any thread: the
+// worker lists, the inline lists after them, their layout records and the submitted list array
+// are kept and reused. Counted over 100 frames, on record threads that have each recorded before
+// (PinnedRecordThreads). The same frames recorded inline are the control: when they count requests,
+// the driver shares the hooked operator new (MoltenVK does), the process-wide count cannot isolate
+// the engine, and WarmFramesWithWorkerPassesAllocateNothingWithoutADriver holds the engine's zero.
+TEST(RGRecord, WarmFramesWithWorkerPassesAllocateNothingInExecute)
+{
+    auto dev = MakeDevice(false);
+    if (!dev)
+        GTEST_SKIP() << "no headless device available";
+    if (!dev->GetCapabilities().supportsPassRecordingOnWorkers)
+        GTEST_SKIP() << "the device cannot record passes on workers (no dynamic rendering)";
+    FramePools inlinePools(dev.get());
+    FramePools workerPools(dev.get());
+    PinnedRecordThreads workers;
+    RGFrame inlineFrame(dev.get(), &inlinePools.Persistent, &inlinePools.Transient, &inlinePools.Ring);
+    RGFrame workerFrame(dev.get(), &workerPools.Persistent, &workerPools.Transient, &workerPools.Ring);
+    workerFrame.SetRecordParallel(workers.Fork());
+
+    constexpr uint64_t kWarmFrames = 8;
+    constexpr uint64_t kCountedFrames = 100;
+    CountExecuteAllocations(*dev, inlineFrame, 0, kWarmFrames);
+    CountExecuteAllocations(*dev, workerFrame, 0, kWarmFrames);
+    const uint64_t inlineAllocations = CountExecuteAllocations(*dev, inlineFrame, kWarmFrames, kCountedFrames);
+    const uint64_t forksBefore = workers.Forks.load();
+    const uint64_t workerAllocations = CountExecuteAllocations(*dev, workerFrame, kWarmFrames, kCountedFrames);
+    RecordProperty("inlineExecuteAllocs", static_cast<int>(inlineAllocations));
+    RecordProperty("workerExecuteAllocs", static_cast<int>(workerAllocations));
+
+    ASSERT_EQ(workers.Forks.load() - forksBefore, kCountedFrames) << "the counted frames did not record on workers";
+    if (const std::string_view why = GameEngine::Rendering::Testing::ValidationLayerCountSkipReason(*dev); !why.empty())
+        GTEST_SKIP() << why;
+    if (inlineAllocations > 0)
+        GTEST_SKIP() << "the driver asks for memory through the hooked operator new: the same frames inline "
+                     << "counted " << inlineAllocations << " requests (with worker passes: " << workerAllocations
+                     << "); WarmFramesWithWorkerPassesAllocateNothingWithoutADriver holds the engine's count";
+    EXPECT_EQ(workerAllocations, 0u) << "Execute with worker passes over " << kCountedFrames
+                                     << " warm frames; the same frames inline: 0";
+}
+
+// A warm frame whose passes record on workers asks for no memory in Execute, on any thread, in a
+// process with no driver (RecordStubDevice): every request counted is the engine's. Each submission
+// with worker passes calls the record hook once, so an owning callable made for that call shows here.
+TEST(RGRecord, WarmFramesWithWorkerPassesAllocateNothingWithoutADriver)
+{
+    RenderGraph::Test::RecordStubDevice device;
+    FramePools pools(&device);
+    PinnedRecordThreads workers;
+    RGFrame frame(&device, &pools.Persistent, &pools.Transient, &pools.Ring);
+    frame.SetRecordParallel(workers.Fork());
+
+    constexpr uint64_t kWarmFrames = 8;
+    constexpr uint64_t kCountedFrames = 100;
+    CountExecuteAllocations(device, frame, 0, kWarmFrames);
+    const uint64_t forksBefore = workers.Forks.load();
+    const uint64_t allocations = CountExecuteAllocations(device, frame, kWarmFrames, kCountedFrames);
+    RecordProperty("executeAllocs", static_cast<int>(allocations));
+
+    ASSERT_EQ(workers.Forks.load() - forksBefore, kCountedFrames) << "the counted frames did not record on workers";
+    EXPECT_EQ(allocations, 0u) << "Execute with worker passes over " << kCountedFrames << " warm frames";
+    const auto& stats = frame.Stats();
+    EXPECT_EQ(stats.WorkerPasses, 2u); // Worker1 and Worker3 on the last frame only
+    EXPECT_GT(stats.RecordAndSubmitMs, 0.0);
+    EXPECT_GE(stats.RecordAndSubmitMs, stats.QueueSubmitMs + stats.BarrierEmitMs);
+}
+
+// Reading Worker1's output on a separate queue splits the graphics work after Worker1 and before Worker3.
+TEST(RGRecord, WorkerPassCountIncludesBothGraphicsSubmissions)
+{
+    RenderGraph::Test::RecordStubDevice device;
+    FramePools pools(&device);
+    PinnedRecordThreads workers;
+    RGFrame frame(&device, &pools.Persistent, &pools.Transient, &pools.Ring);
+    frame.SetPhysicalQueueMap(RGFrame::kIdentityQueueMap);
+    frame.SetRecordParallel(workers.Fork());
+    RGFrameTestAccess::RecordEveryAllowedPassOnWorkers(frame); // each submission has one worker pass
+    WorkerFrameSeen seen;
+    const RGTexture first = DeclareWorkerFrame(frame, 0, seen);
+    frame.AddComputePass("ReadWorker1", 0,
+                         [&](RGPassBuilder& p)
+                         {
+                             p.RequestAsyncCompute();
+                             p.Read(first);
+                             p.PreventCulling();
+                         },
+                         [](RGContext&) {});
+    frame.Execute();
+
+    ASSERT_EQ(workers.Forks.load(), 2u);
+    EXPECT_EQ(frame.Stats().WorkerPasses, 2u);
+}
+
+namespace
+{
+// Runs one DeclareWorkerFrame frame, then the pool's slot collection, and returns the timing rows
+// of the frame before it (headless, every frame uses query slot 0).
+std::vector<RGFrame::RGPassTiming> RunProfiledWorkerFrame(IDevice& dev, RGFrame& frame, uint64_t frameIndex,
+                                                          uint32_t idlePass = kWorkerFramePasses)
+{
+    WorkerFrameSeen seen;
+    DeclareWorkerFrame(frame, frameIndex, seen, idlePass);
+    frame.Execute();
+    dev.WaitForIdle();
+    dev.GetQueryPool()->BeginFrame(dev.GetFrameIndex());
+    return frame.LastFrameProfiling().Passes;
+}
+} // namespace
+
+// The timing rows of passes that record on workers equal the rows of the same frame recorded
+// inline: the same names and order, the same timestamp query indices, and resolved GPU spans. The
+// frame thread takes the query indices in recording order before the workers write them.
+TEST(RGRecord, WorkerPassTimingsUseTheQueryIndicesOfInlineRecording)
+{
+    auto dev = MakeDevice(false);
+    if (!dev)
+        GTEST_SKIP() << "no headless device available";
+    if (!dev->GetCapabilities().supportsPassRecordingOnWorkers)
+        GTEST_SKIP() << "the device cannot record passes on workers (no dynamic rendering)";
+    IQueryPool* queries = dev->GetQueryPool();
+    if (!queries || !queries->IsValid() || queries->GetTimestampPeriod() <= 0.0)
+        GTEST_SKIP() << "no timestamp support on this device";
+    queries->BeginFrame(dev->GetFrameIndex());
+    FramePools pools(dev.get());
+    RecordWorkers workers;
+    RGFrame frame(dev.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+    frame.SetProfilingEnabled(true);
+
+    RunProfiledWorkerFrame(*dev, frame, 0); // inline
+    frame.SetRecordParallel(workers.Fork());
+    const std::vector<RGFrame::RGPassTiming> inlineRows = RunProfiledWorkerFrame(*dev, frame, 1);
+    frame.SetRecordParallel({});
+    const std::vector<RGFrame::RGPassTiming> workerRows = RunProfiledWorkerFrame(*dev, frame, 2);
+
+    EXPECT_EQ(workers.Forks.load(), 1u) << "frame 1 recorded on workers";
+    ASSERT_EQ(inlineRows.size(), kWorkerFramePasses);
+    ASSERT_EQ(workerRows.size(), kWorkerFramePasses);
+    EXPECT_EQ(frame.LastResolveStats().ReadFailures, 0u);
+    EXPECT_EQ(frame.LastResolveStats().InvalidQueryIndices, 0u);
+    for (uint32_t row = 0; row < kWorkerFramePasses; ++row)
+    {
+        EXPECT_STREQ(workerRows[row].Name, inlineRows[row].Name) << "row " << row;
+        EXPECT_EQ(workerRows[row].PassId, inlineRows[row].PassId) << "row " << row;
+        EXPECT_EQ(workerRows[row].BeginQuery, inlineRows[row].BeginQuery) << "row " << row;
+        EXPECT_EQ(workerRows[row].EndQuery, inlineRows[row].EndQuery) << "row " << row;
+        EXPECT_NE(workerRows[row].BeginQuery, ~0u) << "row " << row;
+        EXPECT_GE(workerRows[row].GpuSpanMs, 0.0) << "row " << row;
+        EXPECT_GT(workerRows[row].CpuMs, 0.0) << "row " << row;
+    }
+}
+
+// An idle pass has no timing row. With Worker1 idle, Worker3 still records on a worker, and the rows of the
+// three other passes equal the rows of the same frame recorded inline: names, order and query indices.
+TEST(RGRecord, AnIdlePassBesideWorkerPassesHasNoTimingRowAndKeepsTheOtherRows)
+{
+    auto dev = MakeDevice(false);
+    if (!dev)
+        GTEST_SKIP() << "no headless device available";
+    if (!dev->GetCapabilities().supportsPassRecordingOnWorkers)
+        GTEST_SKIP() << "the device cannot record passes on workers (no dynamic rendering)";
+    IQueryPool* queries = dev->GetQueryPool();
+    if (!queries || !queries->IsValid() || queries->GetTimestampPeriod() <= 0.0)
+        GTEST_SKIP() << "no timestamp support on this device";
+    queries->BeginFrame(dev->GetFrameIndex());
+    FramePools pools(dev.get());
+    RecordWorkers workers;
+    RGFrame frame(dev.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+    frame.SetProfilingEnabled(true);
+    RGFrameTestAccess::RecordEveryAllowedPassOnWorkers(frame); // Worker3 is the one worker pass that is not idle
+    constexpr uint32_t kIdleWorker = 1;
+
+    RunProfiledWorkerFrame(*dev, frame, 0, kIdleWorker); // inline
+    frame.SetRecordParallel(workers.Fork());
+    const std::vector<RGFrame::RGPassTiming> inlineRows = RunProfiledWorkerFrame(*dev, frame, 1, kIdleWorker);
+    EXPECT_EQ(frame.Stats().IdlePasses, 1u);
+    EXPECT_EQ(frame.Stats().WorkerPasses, 1u) << "Worker3 alone records on a worker";
+    frame.SetRecordParallel({});
+    const std::vector<RGFrame::RGPassTiming> workerRows = RunProfiledWorkerFrame(*dev, frame, 2, kIdleWorker);
+
+    EXPECT_EQ(workers.Forks.load(), 1u) << "frame 1 recorded Worker3 on a worker";
+    ASSERT_EQ(inlineRows.size(), kWorkerFramePasses - 1u) << "the idle pass has a row";
+    ASSERT_EQ(workerRows.size(), kWorkerFramePasses - 1u) << "the idle pass has a row";
+    EXPECT_STREQ(workerRows[0].Name, "Workers.Inline0");
+    EXPECT_STREQ(workerRows[1].Name, "Workers.Inline2");
+    EXPECT_STREQ(workerRows[2].Name, "Workers.Worker3");
+    EXPECT_EQ(frame.LastResolveStats().ReadFailures, 0u);
+    EXPECT_EQ(frame.LastResolveStats().InvalidQueryIndices, 0u);
+    for (uint32_t row = 0; row < kWorkerFramePasses - 1u; ++row)
+    {
+        EXPECT_STREQ(workerRows[row].Name, inlineRows[row].Name) << "row " << row;
+        EXPECT_EQ(workerRows[row].BeginQuery, inlineRows[row].BeginQuery) << "row " << row;
+        EXPECT_EQ(workerRows[row].EndQuery, inlineRows[row].EndQuery) << "row " << row;
+        EXPECT_NE(workerRows[row].BeginQuery, ~0u) << "row " << row;
+    }
+}
+
+// The recorder hands the command list StoreOp::None for a read-only depth attach,
+// and VK_ATTACHMENT_STORE_OP_NONE preserves an attachment's
 // contents only for as long as nothing writes it during the render pass. What
 // suppresses the writes is vkCmdSetDepthWriteEnable(VK_FALSE), which SetPipeline
-// issues only inside a dynamic render pass or a secondary inheriting one. A
+// issues only inside a dynamic render pass. A
 // LEGACY render pass leaves every pipeline's compiled depthWriteEnable in force,
 // so NONE there would leave the depth contents undefined — and the device
 // version alone does not rule that combination out: the minimal-fallback path in

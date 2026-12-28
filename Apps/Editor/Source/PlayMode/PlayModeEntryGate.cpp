@@ -4,6 +4,7 @@
 #include "Logger/Logger.h"
 #include "NativeScripting/NativeScriptManager.h"
 #include "Scripting/ScriptManager.h"
+#include "Types/StringUtils.h"
 
 #include <string_view>
 #include <utility>
@@ -23,11 +24,6 @@ std::string WithoutDirectory(const std::string& line)
     const std::size_t lastSeparator =
         line.find_last_of("/\\", locationEnd == std::string::npos ? std::string::npos : locationEnd);
     return lastSeparator == std::string::npos ? line : line.substr(lastSeparator + 1);
-}
-
-std::string FirstLine(const std::string& text)
-{
-    return text.substr(0, text.find('\n'));
 }
 
 // "Eztree: compiling (3 of 9 built)", or "UserScripts: compiling" for a batch of one.
@@ -75,7 +71,7 @@ ScriptBuildSnapshot ReadScriptBuildSnapshot()
     {
         snapshot.FailedModules.push_back(kManagedScriptsName);
         if (snapshot.FirstError.empty())
-            snapshot.FirstError = FirstLine(managedError);
+            snapshot.FirstError = std::string(FirstLine(managedError));
     }
     return snapshot;
 }

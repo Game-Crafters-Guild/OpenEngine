@@ -1,6 +1,7 @@
 // A shader node makes and writes its set 0, and keeps its idle elision record, with no memory request of its own.
-// Each test counts a steady Execute or Declare of the node against a twin: a test node that does the same work and
-// builds nothing, or the same node without idle elision. Part of RenderPipelineDeclareTests.
+// Each memory test counts a steady Execute or Declare of the node against a twin: a test node that does the same work
+// and builds nothing, or the same node without idle elision. The set tests count, on a device that counts them, the sets
+// that a node makes and the descriptors that it writes. Part of RenderPipelineDeclareTests.
 #include "AllocationCountSkip.h"
 #include "Engine/Rendering/Pipeline/Nodes/EngineNodeTypes.h"
 #include "Engine/Rendering/Pipeline/PipelineResourceNames.h"
@@ -26,8 +27,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
+#include <functional>
 #include <initializer_list>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -35,6 +39,10 @@
 #include <vector>
 
 #include <gtest/gtest.h>
+
+#if defined(RENDERING_HAS_VULKAN) && RENDERING_HAS_VULKAN
+#include "Source/Vulkan/VulkanDevice/VulkanDevice.h"
+#endif
 
 using namespace GameEngine;
 using namespace GameEngine::Rendering;
@@ -263,7 +271,7 @@ void PushTheBlockAsZeros(const ShaderMeta& meta, CommandList* cl)
 
 using TwinWrites = InlineVector<DescriptorWrite, 8>;
 
-// The ComputeShader node's dispatch: every binding of the recipe written in one batch, then one group.
+// The ComputeShader node's dispatch: every binding of the recipe in a set that the device keeps, then one group.
 class ComputeDispatchTwin final : public IRenderPipelineNode
 {
   public:
@@ -382,8 +390,8 @@ class ComputeDispatchTwin final : public IRenderPipelineNode
         CommandList* cl = ctx.Cmd;
         const PipelineHandle pipe = ctx.GetOrCreatePipelineVariant(m_Shader.Compute);
         cl->SetPipeline(pipe);
-        const DescriptorSetHandle set = device->CreateDescriptorSet(m_Shader.Set0);
-        device->WriteDescriptorSet(set, writes);
+        const DescriptorSetHandle set =
+            device->GetOrCreateDescriptorSet(m_Shader.Set0.layout, writes, m_Shader.Set0.debugName);
         cl->BindDescriptorSet(0, set, pipe);
         cl->Dispatch(1, 1, 1);
     }
@@ -393,8 +401,8 @@ class ComputeDispatchTwin final : public IRenderPipelineNode
 };
 ComputeDispatchTwin::Recipe ComputeDispatchTwin::s_Recipe{};
 
-// The FullscreenShader node's draw: the inputs sampled with a linear clamp sampler, each buffer written alone, one
-// draw into the output.
+// The FullscreenShader node's draw: the inputs sampled with a linear clamp sampler and the buffers, in a set that the
+// device keeps, one draw into the output.
 class FullscreenDrawTwin final : public IRenderPipelineNode
 {
   public:
@@ -486,16 +494,8 @@ class FullscreenDrawTwin final : public IRenderPipelineNode
         PushTheBlockAsZeros(m_Shader.Meta, cl);
         cl->SetViewport(0.0f, 0.0f, static_cast<float>(kTargetExtent), static_cast<float>(kTargetExtent));
         cl->SetScissor(0, 0, kTargetExtent, kTargetExtent);
-        const DescriptorSetHandle set = device->CreateDescriptorSet(m_Shader.Set0);
-        for (const DescriptorWrite& write : writes)
-        {
-            if (write.Type == DescriptorType::CombinedImageSampler)
-                device->UpdateCombinedImageSamplerBinding(set, write.Binding, write.Texture, write.Sampler);
-            else if (write.Type == DescriptorType::UniformBuffer)
-                device->UpdateBufferBinding(set, write.Binding, write.Buffer, write.Offset, write.Range);
-            else
-                device->UpdateStorageBufferBinding(set, write.Binding, write.Buffer, write.Offset, write.Range);
-        }
+        const DescriptorSetHandle set =
+            device->GetOrCreateDescriptorSet(m_Shader.Set0.layout, writes, m_Shader.Set0.debugName);
         cl->BindDescriptorSet(0, set, pipe);
         cl->Draw(3, 1);
     }
@@ -570,31 +570,33 @@ void AmbientOcclusionTwin::DeclareForView(ViewDeclare& d)
         return;
     const uint32_t width = d.Frame.Graph().ResourceDesc(depth.Id).Width;
     const uint32_t height = d.Frame.Graph().ResourceDesc(depth.Id).Height;
+    const uint32_t mipWidth = std::max(1u, width >> 1);
+    const uint32_t mipHeight = std::max(1u, height >> 1);
     constexpr uint32_t kMaxDepthMip = 5;
     uint32_t levels = 1;
-    for (uint32_t extent = std::max(width, height); extent > 1 && levels <= kMaxDepthMip; extent >>= 1)
+    for (uint32_t extent = std::max(mipWidth, mipHeight); extent > 1 && levels < kMaxDepthMip; extent >>= 1)
         ++levels;
-    TextureDesc mipDesc = StorageTexture(width, height, TextureFormat::R32_FLOAT);
+    TextureDesc mipDesc = StorageTexture(mipWidth, mipHeight, TextureFormat::R32_FLOAT);
     mipDesc.mipLevels = levels;
     const RenderGraph::RGTexture depthMips = d.Frame.ImportPersistentTexture("AmbientOcclusionTwin.DepthMips", mipDesc);
     const RenderGraph::RGTexture guide =
         d.Frame.CreateTexture("GTAO.Guide", StorageTexture(width, height, TextureFormat::R32G32_FLOAT));
     const RenderGraph::RGTexture rawAO =
-        d.Frame.CreateTexture("GTAO.Raw", StorageTexture(width, height, TextureFormat::R16G16B16A16_FLOAT));
+        d.Frame.CreateTexture("GTAO.Raw", StorageTexture(width, height, TextureFormat::RGBA8_UNORM));
     const RenderGraph::RGTexture output = d.Frame.ImportPersistentTexture(
-        "AmbientOcclusionTwin.Output", StorageTexture(width, height, TextureFormat::R16G16B16A16_FLOAT));
+        "AmbientOcclusionTwin.Output", StorageTexture(width, height, TextureFormat::RGBA8_UNORM));
 
     AddDispatch(d, Stage::Prepare, "GTAOPrepare",
                 {{"uDepth", depth, Access::Sampled}, {"uGuide", guide, Access::StorageWrite},
                  {"uDepthOut", depthMips, Access::StorageWrite, 0}},
-                width, height, viewParams);
+                mipWidth, mipHeight, viewParams);
     static constexpr const char* kMipPassNames[] = {"GTAODepthMip1", "GTAODepthMip2", "GTAODepthMip3",
-                                                    "GTAODepthMip4", "GTAODepthMip5"};
+                                                    "GTAODepthMip4"};
     for (uint32_t mip = 1; mip < levels; ++mip)
         AddDispatch(d, Stage::DepthMip, kMipPassNames[mip - 1],
                     {{"uDepthIn", depthMips, Access::StorageRead, mip - 1},
                      {"uDepthOut", depthMips, Access::StorageWrite, mip}},
-                    std::max(1u, width >> mip), std::max(1u, height >> mip), viewParams);
+                    std::max(1u, mipWidth >> mip), std::max(1u, mipHeight >> mip), viewParams);
     AddDispatch(d, Stage::Sweep, "GTAO",
                 {{"uDepth", depth, Access::Sampled}, {"uGuide", guide, Access::Sampled},
                  {"uDepthMips", depthMips, Access::Sampled}, {"uAO", rawAO, Access::StorageWrite}},
@@ -689,13 +691,24 @@ RenderPipelineBlueprint::Pass MakeStage(const char* id, const char* type, std::s
     return pass;
 }
 
-// Declares and executes kWarmFrames + kCountedFrames frames of a pipeline that runs the source node, then `stage`.
-// With `ambientOcclusion`, the view's settings turn ambient occlusion on, a ViewParamsUpload node runs first, and the
-// pipeline's output "AO" is the stage's View.GTAO. With `bufferIsOutput`, the source's storage buffer is an output
-// too, so a stage that writes only that buffer is not culled.
-SteadyFrames RunSteadyFrames(IDevice& device, const RenderPipelineBlueprint::Pass& stage, bool ambientOcclusion,
-                             bool bufferIsOutput = false)
+// What runs before the source node, and what the view's settings turn on.
+enum class ViewSetup
 {
+    // The source node only.
+    Plain,
+    // A ViewParamsUpload node first: it publishes ViewParams as a range of the frame's upload ring.
+    ViewParams,
+    // The ViewParamsUpload node, and ambient occlusion on: the pipeline's output "AO" is the stage's View.GTAO.
+    AmbientOcclusion
+};
+
+// Declares and executes kWarmFrames + kCountedFrames frames of a pipeline that runs `setup`, the source node, then
+// `stage`. With `bufferIsOutput`, the source's storage buffer is an output too, so a stage that writes only that buffer
+// is not culled. `afterFrame` runs after each frame's GPU work is done.
+SteadyFrames RunSteadyFrames(IDevice& device, const RenderPipelineBlueprint::Pass& stage, ViewSetup setup,
+                             bool bufferIsOutput = false, const std::function<void()>& afterFrame = {})
+{
+    const bool ambientOcclusion = setup == ViewSetup::AmbientOcclusion;
     SteadyFrames result;
     RenderServices rs;
     EXPECT_TRUE(rs.Initialize(&device));
@@ -718,7 +731,7 @@ SteadyFrames RunSteadyFrames(IDevice& device, const RenderPipelineBlueprint::Pas
 
     RenderPipelineBlueprint bp;
     bp.pipelineName = "NodeDispatchSet";
-    if (ambientOcclusion)
+    if (setup != ViewSetup::Plain)
         bp.passes.push_back(MakeStage("Params", "ViewParamsUpload", R"({"buffer":"ViewParams"})"));
     bp.passes.push_back(MakeStage("Source", "DispatchSource", "{}"));
     bp.passes.push_back(stage);
@@ -774,6 +787,8 @@ SteadyFrames RunSteadyFrames(IDevice& device, const RenderPipelineBlueprint::Pas
             requests = execute.Count();
         }
         device.WaitForIdle();
+        if (afterFrame)
+            afterFrame();
         if (frameIndex < kWarmFrames)
             continue;
         result.Requests.push_back(requests);
@@ -808,8 +823,9 @@ void ExpectTheNodeAsksWhatItsTwinAsks(const RenderPipelineBlueprint::Pass& node,
 {
     IDevice* device = SharedHeadlessDevice();
     ASSERT_NE(device, nullptr);
-    const SteadyFrames nodeFrames = RunSteadyFrames(*device, node, ambientOcclusion);
-    const SteadyFrames twinFrames = RunSteadyFrames(*device, twin, ambientOcclusion);
+    const ViewSetup setup = ambientOcclusion ? ViewSetup::AmbientOcclusion : ViewSetup::Plain;
+    const SteadyFrames nodeFrames = RunSteadyFrames(*device, node, setup);
+    const SteadyFrames twinFrames = RunSteadyFrames(*device, twin, setup);
     ASSERT_EQ(nodeFrames.Requests.size(), kCountedFrames);
     ASSERT_EQ(twinFrames.Requests.size(), kCountedFrames);
     ASSERT_FALSE(nodeFrames.PassNames.empty());
@@ -905,8 +921,8 @@ TEST(NodeDispatchSet, AnIdleElisionComputeDeclareAsksNoMemoryForItsInputRecord)
     IDevice* device = SharedHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
-    const SteadyFrames eliding = RunSteadyFrames(*device, ShadowResolveStage(true), false);
-    const SteadyFrames plain = RunSteadyFrames(*device, ShadowResolveStage(false), false);
+    const SteadyFrames eliding = RunSteadyFrames(*device, ShadowResolveStage(true), ViewSetup::Plain);
+    const SteadyFrames plain = RunSteadyFrames(*device, ShadowResolveStage(false), ViewSetup::Plain);
     ASSERT_EQ(eliding.DeclareRequests.size(), kCountedFrames);
     ASSERT_EQ(plain.DeclareRequests.size(), kCountedFrames);
     ASSERT_FALSE(plain.PassNames.empty());
@@ -957,10 +973,11 @@ TEST(NodeDispatchSet, AComputeDeclareAsksNoMemoryForItsBindingLists)
     {
         const TestLog::ScopedEngineLogCapture capture(&warnings, Logger::LogLevel::Warning);
         Logger::Log::Warning("NodeDispatchSet: the capture sees this warning");
-        nodeFrames = RunSteadyFrames(*device, node, false);
+        nodeFrames = RunSteadyFrames(*device, node, ViewSetup::Plain);
         Logger::Log::Flush();
     }
-    const SteadyFrames twinFrames = RunSteadyFrames(*device, MakeStage("Shadows", "ComputeDispatchTwin", "{}"), false);
+    const SteadyFrames twinFrames =
+        RunSteadyFrames(*device, MakeStage("Shadows", "ComputeDispatchTwin", "{}"), ViewSetup::Plain);
     ASSERT_EQ(nodeFrames.DeclareRequests.size(), kCountedFrames);
     ASSERT_EQ(twinFrames.DeclareRequests.size(), kCountedFrames);
     ASSERT_FALSE(nodeFrames.PassNames.empty());
@@ -1032,7 +1049,7 @@ TEST(NodeDispatchSet, ANodeWithNoPushDefaultsStillPushesItsShadersBlock)
                       R"("},"inputUsages":{"uDepth":"Sampled"},"buffers":{"ViewParams":")" + kUniformBuffer +
                       R"("},"bufferUsages":{"ViewParams":"ConstantBuffer"},"output":"View.Color",)"
                       R"("shaderPkg":"Shaders/heat_distortion.shaderpkg"})"),
-        false);
+        ViewSetup::Plain);
     const SteadyFrames dispatch = RunSteadyFrames(
         *device,
         MakeStage("Snapshot", "ComputeShader",
@@ -1040,7 +1057,7 @@ TEST(NodeDispatchSet, ANodeWithNoPushDefaultsStillPushesItsShadersBlock)
                               R"("shaderPkg":"Shaders/pre_exposure_snapshot.shaderpkg","buffers":{"state":")") +
                       kStorageBuffer +
                       R"("},"bufferUsages":{"state":"StorageReadWrite"},"dispatch":{"x":1,"y":1,"z":1}})"),
-        false, true);
+        ViewSetup::Plain, true);
     EXPECT_EQ(draw.LivePasses, 1u) << "control: the draw is not culled";
     EXPECT_EQ(dispatch.LivePasses, 1u) << "control: the dispatch is not culled";
     device->WaitForIdle();
@@ -1056,3 +1073,295 @@ TEST(NodeDispatchSet, ANodeWithNoPushDefaultsStillPushesItsShadersBlock)
             << v.Vuid << " x" << v.Count << ": " << v.FirstMessage;
     }
 }
+
+#if defined(RENDERING_HAS_VULKAN) && RENDERING_HAS_VULKAN
+namespace
+{
+// The work of one frame on the sets that the device made under a shader node's set name.
+struct NodeSetWork
+{
+    uint32_t Creates = 0;
+    // Of Creates, the sets made from the frame's transient pool, for one frame.
+    uint32_t TransientCreates = 0;
+    // Descriptors written into such a set: one for each update.
+    uint32_t Writes = 0;
+    std::vector<TextureHandle> WrittenTextures;
+};
+
+// True while this thread is inside a batch update, whose updates the device counts once.
+thread_local bool t_InDescriptorBatch = false;
+
+// A Vulkan device that counts the sets it makes under a shader node's set name and the descriptors written into them.
+class NodeSetCountingDevice final : public VulkanDevice
+{
+  public:
+    DescriptorSetHandle CreateDescriptorSet(const DescriptorSetDesc& desc) override
+    {
+        const DescriptorSetHandle set = VulkanDevice::CreateDescriptorSet(desc);
+        const bool nodeSet = desc.debugName && (std::strcmp(desc.debugName, kFullscreenSetName) == 0 ||
+                                                std::strcmp(desc.debugName, kComputeSetName) == 0);
+        if (nodeSet && set.IsValid())
+        {
+            const std::lock_guard lock(m_Mutex);
+            ++m_Frame.Creates;
+            m_Frame.TransientCreates += desc.transient ? 1u : 0u;
+            m_NodeSets.push_back(set);
+        }
+        return set;
+    }
+
+    void UpdateDescriptorSet(DescriptorSetHandle set, const DescriptorSetUpdate& update) override
+    {
+        if (!t_InDescriptorBatch)
+            Count(set, std::span(&update, 1));
+        VulkanDevice::UpdateDescriptorSet(set, update);
+    }
+
+    void UpdateDescriptorSetBatch(DescriptorSetHandle set, std::span<const DescriptorSetUpdate> updates) override
+    {
+        Count(set, updates);
+        t_InDescriptorBatch = true;
+        VulkanDevice::UpdateDescriptorSetBatch(set, updates);
+        t_InDescriptorBatch = false;
+    }
+
+    // The work since the last call.
+    NodeSetWork TakeFrame()
+    {
+        const std::lock_guard lock(m_Mutex);
+        return std::exchange(m_Frame, NodeSetWork{});
+    }
+
+  private:
+    void Count(DescriptorSetHandle set, std::span<const DescriptorSetUpdate> updates)
+    {
+        const std::lock_guard lock(m_Mutex);
+        if (std::ranges::find(m_NodeSets, set) == m_NodeSets.end())
+            return;
+        m_Frame.Writes += static_cast<uint32_t>(updates.size());
+        for (const DescriptorSetUpdate& update : updates)
+            m_Frame.WrittenTextures.insert(m_Frame.WrittenTextures.end(), update.textures.begin(),
+                                           update.textures.end());
+    }
+
+    std::mutex m_Mutex;
+    std::vector<DescriptorSetHandle> m_NodeSets;
+    NodeSetWork m_Frame;
+};
+
+std::unique_ptr<NodeSetCountingDevice> MakeNodeSetCountingDevice()
+{
+    DeviceDesc desc{};
+    desc.preferredAPI = GraphicsAPI::Vulkan;
+    desc.enableSwapchain = false;
+    desc.enableDebugLayer = false;
+    desc.enableDynamicRendering = true;
+    auto device = std::make_unique<NodeSetCountingDevice>();
+    if (!device->Initialize(desc))
+        return nullptr;
+    return device;
+}
+
+// The texture that the copy stage samples: a pass clears it to s_Color, then the node publishes it.
+struct ClearedSourceNode final : IRenderPipelineNode
+{
+    static RenderGraph::RGTexture s_Texture;
+    static ColorLinear s_Color;
+
+    const char* GetTypeName() const override { return "ClearedSource"; }
+    bool Initialize(std::string, std::string, std::string*) override { return true; }
+    void DeclareForView(ViewDeclare& d) override
+    {
+        d.Frame.AddPass(
+            d.PassName().c_str(), PassPhase::kDefault,
+            [](RenderGraph::RGPassBuilder& p)
+            {
+                RenderGraph::RGAttachmentOps ops{};
+                ops.Load = RenderGraph::RGLoadOp::Clear;
+                ops.Clear.Color = s_Color;
+                p.AttachColor(0, s_Texture, ops);
+            },
+            [](RenderGraph::RGContext&) {});
+        d.PublishTexture(kSampledColor, s_Texture);
+    }
+};
+RenderGraph::RGTexture ClearedSourceNode::s_Texture{};
+ColorLinear ClearedSourceNode::s_Color{};
+
+// The RGBA8 texel at the center of a kTargetExtent square texture that the last frame left in the shader-read layout.
+std::array<uint8_t, 4> ReadCenterTexel(IDevice& device, TextureHandle texture)
+{
+    std::array<uint8_t, 4> texel{};
+    const size_t bytes = static_cast<size_t>(kTargetExtent) * kTargetExtent * 4u;
+    const BufferHandle readback = device.CreateReadbackBuffer(bytes);
+    if (!readback.IsValid())
+        return texel;
+    auto commandList = device.CreateCommandList(IDevice::QueueType::Graphics);
+    commandList->Begin();
+    commandList->Barrier(
+        ResourceBarrier::CreateTextureBarrier(texture, ResourceState::ShaderResource, ResourceState::CopySource));
+    commandList->CopyTextureToBuffer(texture, readback, kTargetExtent, kTargetExtent);
+    commandList->Barrier(
+        ResourceBarrier::CreateTextureBarrier(texture, ResourceState::CopySource, ResourceState::ShaderResource));
+    commandList->End();
+    device.ExecuteCommandLists({commandList.get()});
+    device.WaitForIdle();
+    if (const auto* pixels = static_cast<const uint8_t*>(device.MapBuffer(readback)))
+    {
+        const size_t center = (static_cast<size_t>(kTargetExtent / 2) * kTargetExtent + kTargetExtent / 2) * 4u;
+        std::memcpy(texel.data(), pixels + center, texel.size());
+        device.UnmapBuffer(readback);
+    }
+    device.DestroyBuffer(readback);
+    return texel;
+}
+} // namespace
+
+// A fullscreen node and a compute node whose inputs stay the same bind the set of their first frame: a still frame
+// makes no set and writes no descriptor for them.
+TEST(NodeDispatchSet, AStillFrameMakesAndWritesNoSetOfAShaderNode)
+{
+    const std::unique_ptr<NodeSetCountingDevice> device = MakeNodeSetCountingDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    const RenderPipelineBlueprint::Pass fullscreen = MakeStage(
+        "Heat", "FullscreenShader",
+        std::string(R"({"id":"Heat","type":"FullscreenShader","inputs":{"uDepth":")") + kSampledDepth +
+            R"(","uSceneColor":")" + kSampledColor +
+            R"("},"inputUsages":{"uDepth":"Sampled"},"buffers":{"ViewParams":")" + kUniformBuffer +
+            R"("},"bufferUsages":{"ViewParams":"ConstantBuffer"},"output":"View.Color",)"
+            R"("shaderPkg":"Shaders/heat_distortion.shaderpkg"})");
+    for (const RenderPipelineBlueprint::Pass& stage : {fullscreen, ShadowResolveStage(false)})
+    {
+        std::vector<NodeSetWork> work;
+        const SteadyFrames frames =
+            RunSteadyFrames(*device, stage, ViewSetup::Plain, false, [&] { work.push_back(device->TakeFrame()); });
+        ASSERT_EQ(work.size(), kWarmFrames + kCountedFrames) << stage.id;
+        EXPECT_EQ(frames.LivePasses, 1u) << stage.id << ": control: the node's pass is not culled";
+        EXPECT_GE(work.front().Creates, 1u) << stage.id << ": control: the first frame makes the node's set";
+        for (size_t frame = kWarmFrames; frame < work.size(); ++frame)
+        {
+            EXPECT_EQ(work[frame].Creates, 0u) << stage.id << " frame " << frame << ": sets made";
+            EXPECT_EQ(work[frame].Writes, 0u) << stage.id << " frame " << frame << ": descriptors written";
+        }
+    }
+    device->Shutdown();
+}
+
+// A fullscreen node and a compute node that bind ViewParams, a range of the frame's upload ring, make their set for
+// one frame in each frame: the range moves, so the device keeps no set of theirs.
+TEST(NodeDispatchSet, ANodeThatBindsAnUploadRingRangeMakesOneTransientSetEachFrame)
+{
+    const std::unique_ptr<NodeSetCountingDevice> device = MakeNodeSetCountingDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    const std::string viewParams = Names::Res::ViewParams;
+    const RenderPipelineBlueprint::Pass fullscreen = MakeStage(
+        "Heat", "FullscreenShader",
+        std::string(R"({"id":"Heat","type":"FullscreenShader","inputs":{"uDepth":")") + kSampledDepth +
+            R"(","uSceneColor":")" + kSampledColor +
+            R"("},"inputUsages":{"uDepth":"Sampled"},"buffers":{"ViewParams":")" + viewParams +
+            R"("},"bufferUsages":{"ViewParams":"ConstantBuffer"},"output":"View.Color",)"
+            R"("shaderPkg":"Shaders/heat_distortion.shaderpkg"})");
+    // The cull writes its two lists into the source's buffers. Its other bindings read the zeroed placeholder buffer,
+    // so it reads no light.
+    const RenderPipelineBlueprint::Pass compute = MakeStage(
+        "Cull", "ComputeShader",
+        std::string(R"({"id":"Cull","type":"ComputeShader","shaderPkg":"Shaders/clustered_light_cull.shaderpkg",)"
+                    R"("buffers":{"LightIndexBuffer":")") +
+            kStorageBuffer + R"(","ClusterBuffer":")" + kSecondStorageBuffer + R"(","ViewParams":")" + viewParams +
+            R"("},"bufferUsages":{"LightIndexBuffer":"StorageWrite","ClusterBuffer":"StorageWrite",)"
+            R"("ViewParams":"ConstantBuffer"},"dispatch":{"x":1,"y":1,"z":1}})");
+    for (const RenderPipelineBlueprint::Pass& stage : {fullscreen, compute})
+    {
+        std::vector<NodeSetWork> work;
+        const SteadyFrames frames = RunSteadyFrames(*device, stage, ViewSetup::ViewParams, true,
+                                                    [&] { work.push_back(device->TakeFrame()); });
+        ASSERT_EQ(work.size(), kWarmFrames + kCountedFrames) << stage.id;
+        EXPECT_EQ(frames.LivePasses, 1u) << stage.id << ": control: the node's pass is not culled";
+        for (size_t frame = kWarmFrames; frame < work.size(); ++frame)
+        {
+            EXPECT_EQ(work[frame].TransientCreates, 1u)
+                << stage.id << " frame " << frame << ": sets made for one frame";
+            EXPECT_EQ(work[frame].Creates - work[frame].TransientCreates, 0u)
+                << stage.id << " frame " << frame << ": sets that the device keeps";
+        }
+    }
+    device->Shutdown();
+}
+
+// A resized input is a new texture: the fullscreen node makes a set that names it, and the picture shows the new
+// input, not the texture of the set that the node bound before.
+TEST(NodeDispatchSet, AResizedInputGetsASetThatNamesTheNewTexture)
+{
+    const std::unique_ptr<NodeSetCountingDevice> device = MakeNodeSetCountingDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    RenderServices rs;
+    ASSERT_TRUE(rs.Initialize(device.get()));
+    const ViewId viewId = rs.Views().AllocateView("NodeDispatchSetResizeView", rs.Views().AllocateCamera("ResizeCam"));
+    rs.Views().SetViewRenderLayerMask(viewId, RenderLayerMask::Default());
+    RenderPipelineNodeRegistry registry;
+    Nodes::RegisterEngineNodeTypes(registry);
+    ASSERT_TRUE(registry.Register("ClearedSource", [] { return std::make_unique<ClearedSourceNode>(); }, true));
+    RenderPipelineBlueprint bp;
+    bp.pipelineName = "NodeDispatchSetResize";
+    bp.passes.push_back(MakeStage("Source", "ClearedSource", "{}"));
+    bp.passes.push_back(MakeStage("Copy", "FullscreenShader",
+                                  std::string(R"({"id":"Copy","type":"FullscreenShader","inputs":{"uTex":")") +
+                                      kSampledColor + R"("},"output":"View.Color","shaderPkg":"Shaders/copy.shaderpkg"})"));
+    RenderPipelineInstance instance(rs, registry);
+    instance.SetBlueprint(bp);
+
+    constexpr uint64_t kFramesBeforeResize = 3;
+    constexpr uint64_t kFrames = kFramesBeforeResize + 2;
+    constexpr ColorLinear kRed{1.0f, 0.0f, 0.0f, 1.0f};
+    constexpr ColorLinear kGreen{0.0f, 1.0f, 0.0f, 1.0f};
+    const TextureUsage sourceUsage = TextureUsage::RenderTarget | TextureUsage::ShaderResource;
+    RenderGraph::Test::FramePools pools(device.get(), kUploadRingSlots, kUploadRingSlotBytes);
+    RenderGraph::RGFrame frame(device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+    std::vector<NodeSetWork> work;
+    std::vector<TextureHandle> sources;
+    TextureHandle output{};
+    for (uint64_t frameIndex = 0; frameIndex < kFrames; ++frameIndex)
+    {
+        const bool resized = frameIndex >= kFramesBeforeResize;
+        frame.BeginFrame(frameIndex);
+        const RenderGraph::RGTexture color = frame.ImportPersistentTexture(
+            "NodeDispatchSetResize.Color",
+            Texture2D(TextureFormat::RGBA8_UNORM,
+                      TextureUsage::RenderTarget | TextureUsage::ShaderResource | TextureUsage::TransferSrc));
+        const RenderGraph::RGTexture depth = frame.ImportPersistentTexture(
+            "NodeDispatchSetResize.Depth",
+            Texture2D(TextureFormat::D32_FLOAT, TextureUsage::DepthStencil | TextureUsage::ShaderResource));
+        TextureDesc sourceDesc = Texture2D(TextureFormat::RGBA8_UNORM, sourceUsage);
+        if (resized)
+            sourceDesc.width = sourceDesc.height = kTargetExtent / 2;
+        ClearedSourceNode::s_Texture = frame.ImportPersistentTexture("NodeDispatchSetResize.Source", sourceDesc);
+        ClearedSourceNode::s_Color = resized ? kGreen : kRed;
+        rs.BeginWorldDrawFrame();
+        const std::vector<ViewTargetsRG> targets = {ViewTargetsRG{viewId, color, depth, {}}};
+        const std::vector<ViewDesc> views(rs.Views().GetViews().begin(), rs.Views().GetViews().end());
+        instance.Declare(frame, targets, views);
+        frame.MarkOutput(color, RenderGraph::RGImageLayout::ShaderReadOnly);
+        sources.push_back(frame.PhysicalTexture(ClearedSourceNode::s_Texture));
+        output = frame.PhysicalTexture(color);
+        frame.Execute();
+        device->WaitForIdle();
+        work.push_back(device->TakeFrame());
+    }
+    const std::array<uint8_t, 4> texel = ReadCenterTexel(*device, output);
+    rs.Shutdown();
+    device->Shutdown();
+
+    ASSERT_EQ(work.size(), kFrames);
+    ASSERT_NE(sources[kFramesBeforeResize], sources[kFramesBeforeResize - 1]) << "control: the resize made a new texture";
+    EXPECT_EQ(work[kFramesBeforeResize - 1].Creates, 0u) << "control: the node keeps its set before the resize";
+    EXPECT_EQ(work[kFramesBeforeResize].Creates, 1u) << "the frame of the resize makes a set";
+    EXPECT_NE(std::ranges::find(work[kFramesBeforeResize].WrittenTextures, sources[kFramesBeforeResize]),
+              work[kFramesBeforeResize].WrittenTextures.end())
+        << "the new set names the resized texture";
+    EXPECT_EQ(work[kFramesBeforeResize + 1].Creates, 0u) << "the node keeps the new set";
+    EXPECT_EQ(texel, (std::array<uint8_t, 4>{0, 255, 0, 255})) << "the picture shows the resized input";
+}
+#endif

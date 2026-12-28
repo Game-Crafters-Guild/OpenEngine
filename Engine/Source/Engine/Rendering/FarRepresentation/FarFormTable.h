@@ -45,9 +45,14 @@ float FarDensityTermPx(float switchSizePx);
 /// `shownSizePx` is 0.
 uint32 FarFormUploadFrameSize(uint32 bakedFrameSize, float shownSizePx);
 
-/// The bytes of the maps of `layout` on the GPU, every level: maps 0 to 2 (BC7, BC7, BC5) at one byte per texel, and
-/// with `transmission` map 3 (BC4) at half a byte.
-uint64 FarFormMapBytes(const FarFormLayout& layout, bool transmission);
+/// The frame side of map 0 (base color and coverage) in an upload whose other maps have frames of `frameSize`
+/// texels: one level finer, at most `bakedFrameSize`. A drawn far pixel reads map 0 two levels finer than its
+/// footprint (impostor.glsl), so a part about one pixel wide keeps its peak coverage.
+uint32 FarFormMap0FrameSize(uint32 bakedFrameSize, uint32 frameSize);
+
+/// The bytes of every level of every map of `maps` on the GPU: the maps are block-compressed, so the GPU holds the
+/// levels' bytes as they are.
+uint64 FarFormMapBytes(const FarFormMaps& maps);
 
 /// The memory statistics record (Memory::SnapshotStats) of the GPU bytes of the resident far forms' maps.
 inline constexpr std::string_view kFarFormMapsStatsName = "Impostors.Maps";
@@ -57,7 +62,8 @@ struct FarFormUpload
 {
     uint64 Identity = 0;
     GUID Model;
-    /// The layout of the uploaded levels: FrameSize and MipCount are those of the upload, not of the bake.
+    /// The layout of the uploaded levels: FrameSize and MipCount are those of maps 1 to 3 of the upload, not of the
+    /// bake. Map 0 holds the levels from FarFormMap0FrameSize down, so it can hold one level more above them.
     FarFormLayout Layout;
     FarFormMaps Maps;
 };

@@ -246,12 +246,32 @@ class ShaderCompilationCache
         return m_Cache.size();
     }
 
+    // The invalidation epoch. Each invalidation and each Clear increment it. A result
+    // compiled under an earlier epoch can contain SPIR-V from before an edit.
+    uint64_t InvalidationEpoch() const
+    {
+        std::lock_guard lock(m_Mutex);
+        return m_InvalidationEpoch;
+    }
+
     // Drop the compiled entries and the in-flight election (shutdown, project
     // switch). Entries are keyed by path, so a retained entry can serve the old
     // project's SPIR-V. The closure rows stay (see m_SurfaceClosures).
     void Clear();
 
   private:
+    friend class PipelineVariantCache;
+
+    // Look up a completed shader and its epoch together. A scene warm on the serial thread
+    // must neither start a compile nor wait for one already in flight.
+    std::shared_ptr<const SharedShaderVariant> FindCompiled(const ShaderCacheKey& key, uint64_t& epoch) const
+    {
+        std::lock_guard lock(m_Mutex);
+        epoch = m_InvalidationEpoch;
+        const auto entry = m_Cache.find(key);
+        return entry == m_Cache.end() ? nullptr : entry->second;
+    }
+
     // Global dedup cache: ShaderCacheKey -> compiled variant.
     std::unordered_map<ShaderCacheKey, std::shared_ptr<SharedShaderVariant>> m_Cache;
 
@@ -322,7 +342,7 @@ class ShaderCompilationCache
     // Reduce a build's dependency record to lowercased filenames. Runs OUTSIDE
     // m_Mutex: path parsing and case folding are the expensive half, and the
     // mutex covers only the cache check and insert.
-    static std::vector<std::string> ToLowercaseFilenames(const std::vector<std::string>& paths);
+    static std::vector<std::string> ToLowercaseFilenames(const std::vector<std::filesystem::path>& paths);
 
     // Union already-reduced filenames into the closure row for `key`'s source
     // identity. Caller must hold m_Mutex.

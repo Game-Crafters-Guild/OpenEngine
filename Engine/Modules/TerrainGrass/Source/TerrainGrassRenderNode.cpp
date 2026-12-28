@@ -6,14 +6,16 @@
 #include "TerrainGrass/TerrainGrassPlacementStats.h"
 #include "TerrainGrass/TerrainGrassRenderFeature.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "Engine/Rendering/ViewTemporalHistory.h"
 #include "Rendering/Core/BarrierMapping.h"
 #include "Rendering/Core/CommandList.h"
-#include "Core/Time.h"
 #include "Logger/Logger.h"
 
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <optional>
 
 namespace GameEngine::TerrainGrass
 {
@@ -164,14 +166,15 @@ void TerrainGrassRenderNode::DeclareForView(Engine::Renderer::Pipeline::ViewDecl
     // clears only the counts the compute accumulates, seeds the CPU-owned draw
     // fields once per buffer slot, and carries its own internal barriers (the
     // MoltenVK indirect-count contract).
-    const std::string instancesName = "TerrainGrass.Instances.View" + std::to_string(static_cast<uint32>(viewId));
-    const std::string argsName = "TerrainGrass.IndirectArgs.View" + std::to_string(static_cast<uint32>(viewId));
-    const std::string countName = "TerrainGrass.IndirectCount.View" + std::to_string(static_cast<uint32>(viewId));
-    const RenderGraph::RGBuffer instancesRG = d.Frame.ImportExternalBuffer(instancesName.c_str(), instancesBuf);
-    const RenderGraph::RGBuffer argsRG = d.Frame.ImportExternalBuffer(argsName.c_str(), argsBuf);
-    const RenderGraph::RGBuffer countRG = d.Frame.ImportExternalBuffer(countName.c_str(), countBuf);
-    const std::string bladeWindName = "TerrainGrass.BladeWind.View" + std::to_string(static_cast<uint32>(viewId));
-    const RenderGraph::RGBuffer bladeWindRG = d.Frame.ImportExternalBuffer(bladeWindName.c_str(), bladeWindBuf);
+    const auto importBuffer = [&](const char* resource, Rendering::BufferHandle buffer) {
+        char name[64];
+        std::snprintf(name, sizeof(name), "TerrainGrass.%s.View%u", resource, static_cast<unsigned>(viewId));
+        return d.Frame.ImportExternalBuffer(name, buffer);
+    };
+    const RenderGraph::RGBuffer instancesRG = importBuffer("Instances", instancesBuf);
+    const RenderGraph::RGBuffer argsRG = importBuffer("IndirectArgs", argsBuf);
+    const RenderGraph::RGBuffer countRG = importBuffer("IndirectCount", countBuf);
+    const RenderGraph::RGBuffer bladeWindRG = importBuffer("BladeWind", bladeWindBuf);
 
     // Placement and the wind sample the terrain heightmap bindlessly, so the graph cannot see the
     // dependency on this frame's upload flush from the declared accesses. Each pass orders after it
@@ -217,9 +220,17 @@ void TerrainGrassRenderNode::DeclareForView(Engine::Renderer::Pipeline::ViewDecl
 
     // The wind follows the animation clock, so it is resolved every frame, also when placement is elided.
     // It reads the blades and the draw ranges placement left in this slot. The clock is the view's
-    // deformation clock, the same value every caller of this application frame gets.
-    const float32 windTimeSeconds =
-        rs.TemporalHistory().ResolveDeformationClock(Time::GetCumulativeSeconds()).TimeSeconds;
+    // deformation clock, the same value every caller of this application frame gets. The previous lean
+    // takes the clock and the wind volumes of the view's previous rendered frame, the motion pass's previous
+    // endpoint, and only a view whose draws export that endpoint resolves it.
+    const Engine::Renderer::ViewTemporalEndpoints endpoints =
+        Engine::Renderer::AdvanceViewTemporalEndpoints(rs, viewId, d.Frame);
+    const float32 windTimeSeconds = endpoints.Current.DeformationTimeSeconds;
+    const float32 prevWindTimeSeconds =
+        endpoints.PreviousValid ? endpoints.Previous->DeformationTimeSeconds : windTimeSeconds;
+    const TerrainGrassRenderFeature::PreviousEndpoint previousEndpoint = grass.ResolvePreviousEndpoint(
+        *terrainFeature, viewId, frameIndex, d.Frame.FrameIndex(),
+        endpoints.PreviousValid ? endpoints.Previous : nullptr);
     const RenderGraph::RGPass windPass = d.Frame.AddPass(
         d.PassName("Wind").c_str(), Rendering::PassPhase::kEarlySetup,
         [&](RenderGraph::RGPassBuilder& p)
@@ -229,10 +240,11 @@ void TerrainGrassRenderNode::DeclareForView(Engine::Renderer::Pipeline::ViewDecl
             p.Read(argsRG, RenderGraph::RGBufferRead::Indirect); // the dispatch command the plan kernel wrote
             p.Write(bladeWindRG, RenderGraph::RGBufferWrite::Storage);
         },
-        [grassPtr = &grass, rsPtr = &rs, terrainFeature, viewId, frameIndex,
-         windTimeSeconds](RenderGraph::RGContext& ctx)
+        [grassPtr = &grass, rsPtr = &rs, terrainFeature, viewId, frameIndex, windTimeSeconds, prevWindTimeSeconds,
+         previousEndpoint](RenderGraph::RGContext& ctx)
         {
-            grassPtr->DispatchBladeWindForView(ctx, *rsPtr, *terrainFeature, viewId, frameIndex, windTimeSeconds);
+            grassPtr->DispatchBladeWindForView(ctx, *rsPtr, *terrainFeature, viewId, frameIndex, windTimeSeconds,
+                                               prevWindTimeSeconds, previousEndpoint);
         });
     if (uploadPass != RenderGraph::kInvalidId)
         d.Frame.AddOrderingEdge(RenderGraph::RGPass{uploadPass}, windPass);
@@ -342,8 +354,7 @@ void TerrainGrassRenderNode::DeclareForView(Engine::Renderer::Pipeline::ViewDecl
             }
         }
 
-        // The first three instance roots (the TerrainGrass.Roots line), gated on the latched placed count.
-        grass.RootsReadback().Tick(d.Frame, device, instancesRG, viewId, s_LastPlaced);
+        grass.RootsReadback().Tick(d.Frame, device, instancesRG, argsRG, viewId);
     }
 }
 

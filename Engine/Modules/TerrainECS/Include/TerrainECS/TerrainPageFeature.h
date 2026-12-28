@@ -61,6 +61,9 @@ public:
     /// The committed words of paged terrain `terrain` and their version; false when it is not paged, or
     /// when the page-table ring does not hold its tables (the terrain draws its height texture).
     bool LatchedTable(uint32 terrain, std::span<const uint32>& words, uint64& version) const;
+    /// True when committed height pages for `terrain` carry layer edits (sculpt overlay or modifiers) on top
+    /// of their base source; false when `terrain` is not paged or its ring slot is not held. Zero allocations.
+    bool HasCommittedHeightEdits(uint32 terrain) const;
     /// The committed surface words of terrain `terrain` and their version; false when its surface is
     /// not paged, or when the page-table ring does not hold its tables.
     bool LatchedSurfaceTable(uint32 terrain, std::span<const uint32>& words, uint64& version) const;
@@ -103,6 +106,9 @@ public:
     /// terrain `terrain` that meets terrain-UV rect `uv` (X along U, Y along V), to one cell of
     /// kChangeGridCells a side; 0 before the first. The table versions change for every page instead.
     uint64 ChangeSerialOver(uint32 terrain, const Mathematics::Rect& uv) const;
+    /// Render thread: the serial of the last committed page change of any paged terrain (a sculpt, a page
+    /// that streams in or fades), the content version a Once reflection probe re-arms on.
+    uint64_t ContentVersion() const override { return m_ChangeSerial; }
     /// Bumped when the device was rebuilt: the main side restarts its cache (every page re-uploads).
     uint64 DeviceEpoch() const { return m_DeviceEpoch.load(std::memory_order_acquire); }
 
@@ -124,6 +130,7 @@ private:
     {
         std::shared_ptr<const PackedPageTable> Snapshot;
         uint32 PlaneMask = 0;            // a surface table's planes (TerrainSurfacePageSource::PlaneMask)
+        bool HasHeightEdits = false;     // a height table's pages carry sculpt overlay or modifier edits
         std::shared_ptr<TablePool> Pool; // Publish's: where this table's released snapshots return
     };
     using TableMap = FlatMap<uint32, Table>;
@@ -170,7 +177,7 @@ private:
         std::vector<PublishedTable> Tables;
     };
 
-    static void PublishTable(Table& table, const PackedPageTable* source, uint32 planeMask);
+    static void PublishTable(Table& table, const PackedPageTable* source, uint32 planeMask, bool hasHeightEdits);
     // A snapshot's deleter: returns it to `pool`, or frees it when the pool is full.
     static void ReturnSnapshot(const std::shared_ptr<TablePool>& pool, const PackedPageTable* snapshot);
     static void ForgetUnpaged(TableMap& tables, std::span<const uint32> paged);

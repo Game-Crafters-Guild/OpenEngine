@@ -1,9 +1,15 @@
 #pragma once
 
+#include <memory>
+
 namespace GameEngine
 {
 class AssetManager;
 class GUID;
+namespace Particles
+{
+struct CompiledParticleStack;
+}
 } // namespace GameEngine
 
 namespace GameEngine::ParticleInspectors
@@ -26,5 +32,8 @@ enum class ParticleStackReference
 
 /// Resolves `stack` against `assets`.
 ParticleStackReference ResolveParticleStackReference(const AssetManager& assets, const GUID& stack);
+
+/// The compiled stack that an emitter naming `stack` runs; null when it names none or its stack is not loaded.
+std::shared_ptr<const Particles::CompiledParticleStack> FindRunningStack(const AssetManager& assets, const GUID& stack);
 
 } // namespace GameEngine::ParticleInspectors

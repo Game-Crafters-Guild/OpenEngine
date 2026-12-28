@@ -175,7 +175,7 @@ void ShipRules::ReportNeverEntries(const AssetManifest& manifest, const std::fil
 
 std::string ShipRules::SpelledRelativePath(const std::filesystem::path& assetRoot, const std::filesystem::path& file)
 {
-    // The registry folds paths on case-insensitive file systems. fs::relative reads the spelling on disk.
+    // A caller can have other letters than the disk. fs::relative reads the names of the disk.
     std::error_code ec;
     const std::filesystem::path relative = std::filesystem::relative(file, assetRoot, ec);
     if (!ec && !relative.empty() && *relative.begin() != "..")

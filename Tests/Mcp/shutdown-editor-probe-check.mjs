@@ -19,7 +19,7 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 const geEntry = path.join(repoRoot, 'mcp', 'ge.mjs');
 const dist = path.join(repoRoot, 'mcp', 'dist');
 
-const prebuild = spawnSync(process.execPath, [geEntry, '--help'],
+const prebuild = spawnSync(process.execPath, [geEntry, 'list'],
                            { cwd: repoRoot, stdio: ['ignore', 'ignore', 'inherit'] });
 if (prebuild.status !== 0 || !fs.existsSync(path.join(dist, 'build', 'debug-port.js'))) {
     console.error(`could not build ${dist} (ge.mjs exit ${prebuild.status})`);

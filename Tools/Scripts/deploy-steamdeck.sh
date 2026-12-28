@@ -135,6 +135,23 @@ if [[ ! -f "$source_dir/launch.sh" && ! -f "$source_dir/Player" ]]; then
   exit 1
 fi
 
+# The package's desktop entry names the package's launcher on its Exec= line. The menu entry and the Steam shortcut
+# run that file, so a game name never makes a file on the Deck.
+launcher_name=""
+if [[ -f "$source_dir/gameengine-player.desktop" ]]; then
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" == 'Exec="__INSTALL_DIR__/'*'"' ]]; then
+      launcher_name=${line#'Exec="__INSTALL_DIR__/'}
+      launcher_name=${launcher_name%'"'}
+      break
+    fi
+  done < "$source_dir/gameengine-player.desktop"
+fi
+if [[ -z "$launcher_name" || "$launcher_name" == */* || ! -f "$source_dir/$launcher_name" ]]; then
+  echo "ERROR: The package names no launcher file of its own: $source_dir. Export the game again." >&2
+  exit 1
+fi
+
 expand_home() {
   local value="$1"
   if [[ "$value" == "~/"* ]]; then
@@ -206,14 +223,15 @@ remote_quote() {
   printf "'%s'" "$quoted$rest"
 }
 
-# Every remote command starts with these assignments and reads the words only as "$remote_dir"
-# and "$app_name", so no word is parsed as shell text on the Deck.
+# Every remote command starts with these assignments and reads the words only as "$remote_dir",
+# "$app_name" and "$launcher_name", so no word is parsed as shell text on the Deck.
 remote_dir_word="$(remote_quote "$remote_dir")"
 if [[ "$remote_dir" == "~/"* ]]; then
   remote_dir_word="~/$(remote_quote "${remote_dir#\~/}")"
 fi
 remote_words="remote_dir=$remote_dir_word
 app_name=$(remote_quote "$app_name")
+launcher_name=$(remote_quote "$launcher_name")
 "
 
 ssh "${ssh_args[@]}" "$ssh_target" "$remote_words"'mkdir -p "$remote_dir"'
@@ -221,17 +239,9 @@ rsync -az --delete --chmod=Du=rwx,Dgo=rx,Fu=rw,Fgo=r --exclude='.DS_Store' \
   -e "$ssh_wrapper_dir/ssh-for-rsync" \
   "$source_dir"/ "$rsync_host:$remote_dir"/
 
-IFS= read -r -d '' make_launcher_cmd <<'REMOTE' || true
-chmod +x "$remote_dir/Player" "$remote_dir/launch.sh" 2>/dev/null || true
-launcher="$remote_dir/$app_name"
-if [[ ! -x "$launcher" ]]; then
-  printf '%s\n' '#!/usr/bin/env bash' 'exec "$(dirname "$0")/launch.sh" "$@"' > "$launcher" && chmod +x "$launcher"
-fi
-REMOTE
-ssh "${ssh_args[@]}" "$ssh_target" "$remote_words$make_launcher_cmd"
+ssh "${ssh_args[@]}" "$ssh_target" \
+  "$remote_words"'chmod +x "$remote_dir/Player" "$remote_dir/launch.sh" "$remote_dir/$launcher_name" 2>/dev/null || true'
 
-# In the desktop entries below, Version= is the Desktop Entry Specification version the file
-# follows, not the game's or the engine's version.
 IFS= read -r -d '' install_desktop_cmd <<'REMOTE' || true
 set -euo pipefail
 # The Desktop Entry Specification writes a backslash, a newline, a tab and a carriage return in a
@@ -275,8 +285,8 @@ fill_placeholders() {
   while [[ "$rest" == *__* ]]; do
     out+=${rest%%__*}
     rest=__${rest#*__}
-    if [[ "$1" == Exec=* && "$rest" == "__INSTALL_DIR__/__APP_NAME__"* ]]; then
-      out+=$exec_value; rest=${rest#"__INSTALL_DIR__/__APP_NAME__"}
+    if [[ "$1" == Exec=* && "$rest" == "__INSTALL_DIR__/$launcher_name"* ]]; then
+      out+=$exec_value; rest=${rest#"__INSTALL_DIR__/$launcher_name"}
     elif [[ "$rest" == "__INSTALL_DIR__"* ]]; then
       out+=$dir_value; rest=${rest#"__INSTALL_DIR__"}
     elif [[ "$rest" == "__APP_NAME__"* ]]; then
@@ -289,23 +299,13 @@ fill_placeholders() {
 }
 desktop_string "$remote_dir"; dir_value="$escaped"
 desktop_string "$app_name"; name_value="$escaped"
-desktop_exec_argument "$remote_dir/$app_name"; exec_value="$escaped"
-desktop_src="$remote_dir/gameengine-player.desktop"
+desktop_exec_argument "$remote_dir/$launcher_name"; exec_value="$escaped"
 desktop_dst="$HOME/.local/share/applications/gameengine-player.desktop"
 mkdir -p "$HOME/.local/share/applications"
-if [[ -f "$desktop_src" ]]; then
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    fill_placeholders "$line"
-    printf '%s\n' "$filled"
-  done < "$desktop_src" > "$desktop_dst"
-elif [[ -f "$remote_dir/icon.png" ]]; then
-  printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Version=1.0' "Name=$name_value" \
-    'Comment=Open Engine Player' "Exec=\"$exec_value\"" "Path=$dir_value" "Icon=$dir_value/icon.png" \
-    'Terminal=false' 'Categories=Game;' 'StartupWMClass=Player' > "$desktop_dst"
-else
-  echo 'No icon.png in package; skipping .desktop install.'
-  exit 0
-fi
+while IFS= read -r line || [[ -n "$line" ]]; do
+  fill_placeholders "$line"
+  printf '%s\n' "$filled"
+done < "$remote_dir/gameengine-player.desktop" > "$desktop_dst"
 chmod 644 "$desktop_dst"
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "$HOME/.local/share/applications" || true
@@ -316,13 +316,13 @@ ssh "${ssh_args[@]}" "$ssh_target" "$remote_words$install_desktop_cmd"
 
 if [[ "$register_shortcut" -eq 1 ]]; then
   IFS= read -r -d '' shortcut_cmd <<'REMOTE' || true
-launcher="$remote_dir/$app_name"
+launcher="$remote_dir/$launcher_name"
 if command -v steam-client-create-shortcut >/dev/null 2>&1; then
   create_shortcut=steam-client-create-shortcut
 elif [[ -x "$HOME/devkit-utils/steam-client-create-shortcut" ]]; then
   create_shortcut="$HOME/devkit-utils/steam-client-create-shortcut"
 else
-  echo "Steam shortcut tool not found. In Steam: remove the launch.sh entry, then Add Non-Steam Game and pick \"$app_name\" (not launch.sh)."
+  echo "Steam shortcut tool not found. In Steam: remove the launch.sh entry, then Add Non-Steam Game and pick \"$launcher_name\" (not launch.sh)."
   exit 0
 fi
 "$create_shortcut" --name "$app_name" --directory "$remote_dir" --command "$launcher" --icon "$remote_dir/icon.png" 2>/dev/null ||

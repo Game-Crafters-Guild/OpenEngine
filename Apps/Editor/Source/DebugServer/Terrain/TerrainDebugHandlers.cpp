@@ -29,6 +29,7 @@
 #include "Terrain/TerrainBrush/TerrainBrushTool.h"
 #include "Terrain/TerrainBrush/TerrainBrushToolStripEntry.h"
 #include "SceneView/SceneViewController.h"
+#include "TerrainECS/FlattenWall/FlattenWall.h"
 #include "TerrainECS/SurfaceHeightQuery.h"
 #include "TerrainECS/TerrainPageFeature.h"
 #include "TerrainECS/TerrainPages.h"
@@ -145,6 +146,26 @@ json NormalRemakeFields(ECS::World& /*world*/, const TerrainECS::TiledTerrainDat
             {"normalsApplied", counts.NormalsApplied},
             {"tilesWaiting", counts.TilesWaiting},
             {"tilesScanned", counts.TilesScanned}};
+}
+
+// The flatten walls too steep for the terrain, worst first (the widest Falloff first): the limit, then for each the
+// volume, the numbers and the text that the Inspector shows.
+json FlattenWallFields(ECS::World& world, const TerrainECS::TiledTerrainData& tiled)
+{
+    json walls = json::array();
+    for (const TerrainECS::FlattenWall& wall : tiled.FlattenWalls)
+        walls.push_back({{"volume", Editor::EntityJson(wall.Volume)},
+                         {"volumeName", EntityNameFromWorld(&world, wall.Volume)},
+                         {"cut", wall.Cut},
+                         {"dropMeters", wall.DropMeters},
+                         {"dropMakesWall", wall.DropMakesWall},
+                         {"rampMeters", wall.RampMeters},
+                         {"slopeDegrees", wall.SlopeDegrees},
+                         {"groundMeters", wall.GroundMeters},
+                         {"falloffNeededMeters", wall.FalloffNeededMeters},
+                         {"falloffClears", wall.FalloffClears},
+                         {"text", TerrainECS::DescribeFlattenWall(wall)}});
+    return {{"slopeLimitDegrees", TerrainECS::kFlattenWallSlopeLimitDegrees}, {"walls", std::move(walls)}};
 }
 
 json HeightStats(const Terrain::HeightfieldData& hf)
@@ -595,14 +616,10 @@ void RegisterTerrainDebugHandlers(EditorDebugServer& server, EditorApplication& 
                     {"randomScale", grass->RandomScale},
                     {"layerIndex", grass->LayerIndex},
                     {"maskThreshold", grass->MaskThreshold},
-                    {"windDirection", grass->WindDirection},
-                    {"windGustSpeed", grass->WindGustSpeed},
-                    {"windGustScale", grass->WindGustScale},
                     {"windStrength", grass->WindStrength},
                     {"windRestingLean", grass->WindRestingLean},
                     {"windFlutterAmount", grass->WindFlutterAmount},
                     {"windFlutterSpeed", grass->WindFlutterSpeed},
-                    {"windSeed", grass->WindSeed},
                     {"brightness", grass->Brightness},
                     {"randomBrightness", grass->RandomBrightness},
                     {"hueVariation", grass->HueVariation},
@@ -969,7 +986,8 @@ void RegisterTerrainDebugHandlers(EditorDebugServer& server, EditorApplication& 
                         {"note", "no CBTRenderFeature — no active CBT terrain in this scene"},
                         {"heightBake", TiledTerrainReports(HeightBakeFields)},
                         {"atlasPatch", TiledTerrainReports(AtlasPatchFields)},
-                        {"normalRemakes", TiledTerrainReports(NormalRemakeFields)}};
+                        {"normalRemakes", TiledTerrainReports(NormalRemakeFields)},
+                        {"flattenWalls", TiledTerrainReports(FlattenWallFields)}};
 
         const auto& domain = cbt->GetDomainConfig();
         const bool spherical = domain.DomainMode == CBTTerrain::kDomainSpherical;
@@ -995,6 +1013,7 @@ void RegisterTerrainDebugHandlers(EditorDebugServer& server, EditorApplication& 
         out["heightBake"] = TiledTerrainReports(HeightBakeFields);
         out["atlasPatch"] = TiledTerrainReports(AtlasPatchFields);
         out["normalRemakes"] = TiledTerrainReports(NormalRemakeFields);
+        out["flattenWalls"] = TiledTerrainReports(FlattenWallFields);
         if (terrainFeature)
         {
             const TerrainECS::TerrainRenderFeature::GpuSplatBakeCounts splat = terrainFeature->GetGpuSplatBakeCounts();
@@ -1020,7 +1039,6 @@ void RegisterTerrainDebugHandlers(EditorDebugServer& server, EditorApplication& 
         out["subdivCeiling"] = CBTTerrainECS::SubdivCapFor(
             spherical ? Components::TerrainDomain::Spherical : Components::TerrainDomain::Planar,
             cbt->UsesNarrowHeap());
-        out["nearFieldGate"] = cbt->GetClassify().NearFieldGate != 0u; // the round-8e fix state
         out["updateRecordCount"] = static_cast<uint64_t>(cbt->GetUpdateRecordCount());
         // Page samples no resident page answered: the newest read update, and the updates with any.
         out["unresolvedPageSamples"] = cbt->GetUnresolvedPageSamples();
@@ -1054,6 +1072,7 @@ void RegisterTerrainDebugHandlers(EditorDebugServer& server, EditorApplication& 
                               {"fitPasses", stream.FitPasses},
                               {"fullDetailPages", stream.FullDetailPages},
                               {"pagesProduced", stream.PagesProduced},
+                              {"pagesWalked", stream.PagesWalked},
                               {"levels", std::move(levels)}};
                 if (stream.Planet)
                     entry["table"] = Editor::DescribePlanetPageTable(stream);
@@ -1306,9 +1325,12 @@ void RegisterTerrainDebugHandlers(EditorDebugServer& server, EditorApplication& 
                     // armed capture into the next one.
                     brush->ApplyStrokePhase(Phase::End, hit, 0.0f);
                     return Editor::RefuseRequest(spherical
-                                           ? "The planet has no positive radius — nothing to sculpt"
-                                           : "No terrain surface under the requested position — the XZ "
-                                             "column is outside the active terrain's footprint",
+                                           ? "No planet surface at the requested position: the planet has no "
+                                             "positive radius, or it is locked in the Hierarchy (unlock it to "
+                                             "paint it)"
+                                           : "No terrain surface under the requested position: no terrain covers "
+                                             "this XZ column, or the terrain there is locked in the Hierarchy "
+                                             "(unlock it to paint it)",
                                                  json{{"target", {target.X, target.Y, target.Z}},
                                                       {"dabIndex", i},
                                                       {"dabsApplied", applied}});
@@ -1319,7 +1341,10 @@ void RegisterTerrainDebugHandlers(EditorDebugServer& server, EditorApplication& 
                 {
                     brush->ApplyStrokePhase(Phase::End, hit, 0.0f);
                     return Editor::RefuseRequest("Brush stroke did not start — the terrain service could "
-                                                 "not provide a zone payload for this position",
+                                                 "not provide a zone payload for this position, the data "
+                                                 "file of the modifier there does not read (the log names "
+                                                 "it), or a new modifier was picked on the terrain of a "
+                                                 "subscene, which a save of the open scene does not keep",
                                                  json{{"target", {hit.X, hit.Y, hit.Z}},
                                                       {"dabIndex", i},
                                                       {"dabsApplied", applied}});

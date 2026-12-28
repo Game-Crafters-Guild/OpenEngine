@@ -16,7 +16,7 @@
     // mat3 assembly.
     vec3 normalMatrixCol0;
     uint renderLayerMask;
-    vec4 normalMatrixCol1;
+    vec4 normalMatrixCol1;  // w: the skinned pose reach in local metres (cull_deformation_margin.glsl)
     vec4 normalMatrixCol2;
     uint meshIndex;
     uint materialIndex;
@@ -28,7 +28,7 @@
     vec3 boundingCenter;    // local to the sector in sectorPacked; ge_SectorRelativePoint composes it
     float boundingRadius;
     uint skinPaletteOffset;
-    uint runtimeId;         // SkeletonStore runtime id (per-runtime visibility OR)
+    uint runtimeId;         // SkeletonStore runtime id, zero for unskinned entities
     // The sector of the transform column and boundingCenter, 21 bits per axis (PackSector in GPUScene.h).
     // Zero is sector (0,0,0), where both are world space. Decode with ge_UnpackInstanceSector.
     uint sectorPacked0;

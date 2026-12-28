@@ -285,6 +285,8 @@ void GE_HeightFogSurface(vec3 eyeRel, vec3 viewDirWS, float segmentLength, vec2 
 
     segmentLength = min(segmentLength, max(HeightFogParams.maxDistance, 0.01));
 
+    // HeightFogSkyHorizonOpticalDepth (HeightFogParamsUBO.cpp) repeats the no-fog exit above and this distance
+    // term at maxDistance for the sky fill. A change here must go there.
     float distanceOpticalDepth = 0.0;
     if ((HeightFogParams.flags & GE_HEIGHT_FOG_FLAG_DISTANCE) != 0)
     {
@@ -333,8 +335,9 @@ void GE_HeightFogSurface(vec3 eyeRel, vec3 viewDirWS, float segmentLength, vec2 
     transmittance = mix(1.0, transmittance, strength);
 }
 
-/// The sky fill: how much of the fog color the sky takes in a direction, dense at the horizon and
-/// clear above skyFillEnd, scaled by the strength; 0 when the sky fill or the fog is off.
+/// The sky fill: how much of the fog color the sky takes in a direction, dense at the horizon and clear above
+/// skyFillEnd. At the horizon it reaches the opacity of skyHorizonOpticalDepth, times the strength; 0 when the
+/// sky fill or the fog is off.
 /// @param viewDirWS the unit view direction, world space.
 /// @return the fill amount in [0, maxOpacity].
 float GE_HeightFogSkyAmount(vec3 viewDirWS)
@@ -350,7 +353,7 @@ float GE_HeightFogSkyAmount(vec3 viewDirWS)
     float bottom = pow(GE_HeightFogSaturate(-axisDot), max(HeightFogParams.skyPower, 0.001)) *
                    clamp(HeightFogParams.skyBottomStrength, 0.0, 1.0);
     s = max(s, bottom);
-    float skyAmount = s * (1.0 - exp(-GE_HeightFogMaxOpticalDepth(HeightFogParams.density)));
+    float skyAmount = s * (1.0 - exp(-HeightFogParams.skyHorizonOpticalDepth));
     return strength * min(skyAmount, clamp(HeightFogParams.maxOpacity, 0.0, 1.0));
 }
 

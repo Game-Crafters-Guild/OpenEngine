@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -47,6 +48,10 @@ std::atomic<bool> g_Running{false};
 // Read by the loop every poll so BeginShutdownWatch can widen it in flight.
 std::atomic<int> g_ThresholdMs{kDefaultThresholdMs};
 std::atomic<int> g_ShutdownThresholdMs{kDefaultShutdownThresholdMs};
+// Guards g_Running transitions and wakes WatchdogLoop on Stop(). Never held
+// while logging, capturing a stack, or holding g_JobSystemMutex.
+std::mutex g_StopMutex;
+std::condition_variable g_StopCv;
 std::thread g_Thread;
 
 const char* const kShutdownPhase = "shutdown";
@@ -329,9 +334,14 @@ void WatchdogLoop()
     long long lastReportNs = 0;
     const char* stallPhase = nullptr;
 
-    while (g_Running.load(std::memory_order_relaxed))
+    while (g_Running.load(std::memory_order_acquire))
     {
-        std::this_thread::sleep_for(std::chrono::milliseconds(kPollIntervalMs));
+        {
+            std::unique_lock<std::mutex> lock(g_StopMutex);
+            if (g_StopCv.wait_for(lock, std::chrono::milliseconds(kPollIntervalMs),
+                                  [] { return !g_Running.load(std::memory_order_acquire); }))
+                break;
+        }
 
         const long long beat = g_LastBeatNs.load(std::memory_order_relaxed);
         if (beat == 0)
@@ -370,9 +380,13 @@ void WatchdogLoop()
 
         const char* phase = g_Phase.load(std::memory_order_relaxed);
         const double stalledS = static_cast<double>(silentMs) / 1000.0;
+        if (!g_Running.load(std::memory_order_acquire))
+            break;
 #ifdef _WIN32
         CONTEXT context{};
         const bool haveSnapshot = SnapshotMainThread(context);
+        if (!g_Running.load(std::memory_order_acquire))
+            break;
 #endif
         // The stall line goes out before DbgHelp runs. DbgHelp can wait on the loader or on its mutex
         // while the main thread holds them, and the log must have the stall by then.
@@ -396,7 +410,7 @@ void WatchdogLoop()
 
 void MainThreadHangWatchdog::Start(const JobSystem::WorkStealingThreadPool* jobSystem)
 {
-    if (g_Running.load(std::memory_order_relaxed))
+    if (g_Running.load(std::memory_order_acquire))
         return;
 
     if (const char* env = std::getenv("GE_HANG_WATCHDOG");
@@ -432,13 +446,18 @@ void MainThreadHangWatchdog::Start(const JobSystem::WorkStealingThreadPool* jobS
     g_LastBeatNs.store(0, std::memory_order_relaxed);
     g_Phase.store(nullptr, std::memory_order_relaxed);
     g_ThresholdMs.store(thresholdMs, std::memory_order_relaxed);
-    g_Running.store(true, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(g_StopMutex);
+        g_Running.store(true, std::memory_order_release);
+    }
+    // A thread of its own, not a job: the watchdog reports what the job system's threads run, so it
+    // must not depend on that pool. As a job, it could not run while the pool stalls.
     g_Thread = std::thread(WatchdogLoop);
 }
 
 void MainThreadHangWatchdog::BeginShutdownWatch()
 {
-    if (!g_Running.load(std::memory_order_relaxed))
+    if (!g_Running.load(std::memory_order_acquire))
         return;
 
     // Teardown destroys the job system; detach before it can.
@@ -454,8 +473,12 @@ void MainThreadHangWatchdog::BeginShutdownWatch()
 
 void MainThreadHangWatchdog::Stop()
 {
-    if (!g_Running.exchange(false, std::memory_order_relaxed))
-        return;
+    {
+        std::lock_guard<std::mutex> lock(g_StopMutex);
+        if (!g_Running.exchange(false, std::memory_order_acq_rel))
+            return;
+    }
+    g_StopCv.notify_all();
     if (g_Thread.joinable())
         g_Thread.join();
     DetachJobSystem();

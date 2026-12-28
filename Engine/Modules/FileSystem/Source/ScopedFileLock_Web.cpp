@@ -3,7 +3,7 @@
 namespace GameEngine::FileSystem
 {
 
-// The origin is the only agent that can reach the file; see the class note.
+// The filesystem's lock does not keep out another tab; see the class note.
 ScopedFileLock::ScopedFileLock(const std::filesystem::path& /*lockFile*/, Mode /*mode*/, bool /*wait*/)
     : m_FailureReason("this platform takes no file locks")
 {

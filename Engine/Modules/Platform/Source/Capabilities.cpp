@@ -1,6 +1,7 @@
 #include "Platform/Capabilities.h"
 
 #include "JobSystem/AvailableProcessors.h"
+#include "JobSystem/ProcessorCores.h"
 #include "JobSystem/Types.h"
 
 #include <algorithm>
@@ -33,7 +34,21 @@ bool SupportsMultipleWindows()
 #endif
 }
 
-std::uint32_t RecommendedWorkerCount()
+std::uint32_t WorkerCountFor(WorkerPoolUse use, std::uint32_t processors, std::uint32_t fastCores)
+{
+    // Measured on 16 fast cores with 32 processors: 16 workers reveal a large scene with an empty pipeline
+    // cache after 51 s and 8 workers after 77 to 80 s, and the frames after it are equal. The second processor
+    // of a core and the slow cores of a hybrid processor add no worker: no measurement shows a gain from them.
+    constexpr std::uint32_t kWorkerPerProcessorLimit = 8;
+    constexpr std::uint32_t kProcessorsOfOtherThreads = 4;
+    if (use == WorkerPoolUse::Editor || processors <= kWorkerPerProcessorLimit)
+        return processors;
+    if (use == WorkerPoolUse::Headless)
+        return kWorkerPerProcessorLimit;
+    return std::max(kWorkerPerProcessorLimit, std::min(fastCores, processors - kProcessorsOfOtherThreads));
+}
+
+std::uint32_t RecommendedWorkerCount([[maybe_unused]] WorkerPoolUse use)
 {
 #if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
     // The single-threaded ABI has no threads to give: the JobSystem runs
@@ -45,7 +60,7 @@ std::uint32_t RecommendedWorkerCount()
     const std::uint32_t cores = std::thread::hardware_concurrency();
     return cores > 2 ? std::min(cores - 2, 4u) : 1u;
 #else
-    return JobSystem::AvailableProcessors::Query().Count;
+    return WorkerCountFor(use, JobSystem::AvailableProcessors::Query().Count, JobSystem::ProcessorCores::Query().Fast);
 #endif
 }
 
@@ -57,15 +72,6 @@ std::uint32_t BlockingThreadBudget()
     return 2;
 #else
     return static_cast<std::uint32_t>(JobSystem::kMaxBlockingThreadBudget);
-#endif
-}
-
-bool SupportsAuxiliaryThreadPools()
-{
-#if defined(__EMSCRIPTEN__)
-    return false;
-#else
-    return true;
 #endif
 }
 

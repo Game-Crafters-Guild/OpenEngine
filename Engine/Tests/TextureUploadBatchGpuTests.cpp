@@ -3,21 +3,28 @@
 
 #include <gtest/gtest.h>
 #if defined(RENDERING_HAS_VULKAN) && RENDERING_HAS_VULKAN
+#include "Assets/ModelAsset.h"
 #include "Assets/TextureAsset.h"
+#include "Assets/TextureCook.h"
+#include "Assets/Textures/EmbeddedTextureLoad.h"
 #include "Assets/XmlAsset.h"
 #include "Core/Application.h"
 #include "Core/Engine.h"
 #include "EngineLogCapture.h"
 #include "Engine/Rendering/MaterialRegistry.h"
 #include "Engine/Rendering/TextureService.h"
+#include "Memory/Testing/EngineAllocationsCounted.h"
+#include "Memory/Testing/ScopedAllocationFault.h"
 #include "Rendering/Core/CommandList.h"
 #include "Source/Vulkan/VulkanDevice/VulkanDevice.h"
+#include "Types/Fnv1a.h"
 
 #include <algorithm>
 #include <array>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -26,15 +33,31 @@ using namespace GameEngine::Rendering;
 
 namespace GameEngine::Engine::Renderer
 {
-// Lets the embedded-image upload jobs finish before the drain, so one flush takes all of them.
+// Lets the embedded-image loads finish before the drain, so one flush takes all of them.
 struct TextureUploadBatchTestAccess
 {
+    // Image 0 of the model `texture`, which has no source and so no derived cache: it uploads as it decodes.
     static void ScheduleEmbeddedUpload(TextureService& service, const GUID& texture, const Vector<uint8>& png)
     {
-        service.ScheduleEmbeddedUploadJob(texture, GUID::Generate(), StringId{}, png, /*linear=*/true);
+        EmbeddedImage image;
+        image.MimeType = "image/png";
+        image.Data = ByteBuffer::CopyOf(png);
+        image.ContentHash = Hashing::Fnv1a64(png.data(), png.size());
+        service.ScheduleEmbeddedLoad(texture, GUID::Generate(), StringId{}, texture, 0, image,
+                                     {.Usage = TextureCookUsage::Packed, .Linear = true});
+    }
+    // Ends the scheduled load with `texture` on the calling thread, as the decode job does, with no memory left.
+    static void FinishEmbeddedLoadWithoutMemory(TextureService& service, SharedPtr<TextureAsset> texture)
+    {
+        const EmbeddedTextureLoad load = std::move(service.m_DeferredEmbeddedLoads.front());
+        service.m_DeferredEmbeddedLoads.clear();
+        service.m_UploadJobCounter.Add(1);
+        const Memory::Testing::ScopedAllocationFault fault{0, 1, Memory::Testing::FaultRepeat::Every};
+        load.OnLoaded(std::move(texture));
     }
     static void WaitForUploadJobs(TextureService& service)
     {
+        service.StartDeferredEmbeddedLoads();
         EngineCore::GetInstance().GetJobSystem().Wait(service.m_UploadJobCounter);
     }
     // A material's bind of `texture` through an upload job, as BindMaterialTextureSlot schedules it.
@@ -446,9 +469,38 @@ TEST_F(TextureUploadBatch, AnUploadJobWithoutPixelsFailsAtTheFlush)
         Logger::Log::Flush();
     }
     EXPECT_TRUE(Access::CachedAsFailed(m_Textures, texture));
-    EXPECT_EQ(TestLog::CountLinesContaining(warnings, texture.ToString()), 1u);
-    EXPECT_EQ(TestLog::CountLinesContaining(warnings, "its embedded image does not decode"), 1u);
+    EXPECT_EQ(warnings.size(), 1u);
+    EXPECT_EQ(TestLog::CountLinesContaining(warnings, texture.ToString() + " image 0.png"), 1u);
     EXPECT_EQ(m_Textures.PendingMaterialTextureBindCount(), 0u);
+}
+
+// A load that throws at its end, with a texture or without one, gives its image up: no bind waits for it, and the
+// next bind loads the image again.
+TEST_F(TextureUploadBatch, AnEmbeddedLoadThatThrowsAtItsEndLoadsAgain)
+{
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    const Vector<uint8> png(std::begin(kOrangePng), std::end(kOrangePng));
+    for (const bool decoded : {true, false})
+    {
+        SCOPED_TRACE(decoded ? "a decoded image" : "an image that failed");
+        const GUID texture = GUID::Generate();
+        SharedPtr<TextureAsset> asset;
+        if (decoded)
+        {
+            asset = MakeShared<TextureAsset>(texture, "image.png");
+            ASSERT_TRUE(asset->LoadEmbeddedSource(png));
+        }
+        Access::ScheduleEmbeddedUpload(m_Textures, texture, png);
+        EXPECT_THROW(Access::FinishEmbeddedLoadWithoutMemory(m_Textures, asset), std::bad_alloc);
+        EXPECT_EQ(m_Textures.PendingMaterialTextureBindCount(), 0u);
+
+        Access::ScheduleEmbeddedUpload(m_Textures, texture, png);
+        Access::WaitForUploadJobs(m_Textures);
+        m_Textures.FlushPendingUploads();
+        const TextureHandle uploaded = Access::Cached(m_Textures, texture);
+        EXPECT_TRUE(uploaded.IsValid() && ReadTexel(uploaded) == kOrange);
+    }
 }
 
 // A material texture whose GUID has no asset record fails at the flush as a queued load does:

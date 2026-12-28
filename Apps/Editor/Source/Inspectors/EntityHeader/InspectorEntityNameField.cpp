@@ -15,13 +15,13 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace GameEngine
 {
 namespace
 {
-constexpr std::size_t kMaxEntityNameBytes = sizeof(Components::Name::value) - 1;
 constexpr const char* kRenameEntityLabel = "Rename Entity";
 
 // What a rename step keeps: the world by its id and handle epoch, so a step never writes into a
@@ -138,18 +138,15 @@ void InspectorEntityNameField::ShowCurrentName()
 
 void InspectorEntityNameField::PreviewName(const std::string& text)
 {
-    std::string name = text;
+    std::string_view name = text;
     if (!m_SelectionSuffix.empty() && name.ends_with(m_SelectionSuffix))
-        name.resize(name.size() - m_SelectionSuffix.size());
-    if (name.size() > kMaxEntityNameBytes)
-        name.resize(kMaxEntityNameBytes);
+        name.remove_suffix(m_SelectionSuffix.size());
+    const Components::Name value = Components::MakeName(name);
     Editor::HistorySnapshotTarget::Snapshot desired;
-    if (name == m_InitialText)
+    if (value.View() == m_InitialText)
         desired = m_InitialName;
     else
     {
-        Components::Name value{};
-        std::memcpy(value.value, name.data(), name.size());
         desired.resize(sizeof(value));
         std::memcpy(desired.data(), &value, sizeof(value));
     }

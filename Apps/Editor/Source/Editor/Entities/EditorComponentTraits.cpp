@@ -23,15 +23,14 @@ std::string ComponentDisplayName(ECS::ComponentTypeId typeId)
 // A registered component type that `hosts` claims and that another component's
 // traits (not `hostTypeId`'s own, which a re-registration replaces) already
 // host, with that other host; false when the claims are disjoint.
-bool FindSectionClaimedByAnotherHost(const EditorComponentTraitsRegistry& registry,
+bool FindSectionClaimedByAnotherHost(const EditorComponentTraitsRegistry::Entries& registered,
                                      ECS::ComponentTypeId hostTypeId,
                                      const std::function<bool(ECS::ComponentTypeId)>& hosts,
                                      ECS::ComponentTypeId& outHostedTypeId,
                                      ECS::ComponentTypeId& outOtherHostTypeId)
 {
     std::vector<std::pair<ECS::ComponentTypeId, EditorComponentTraits>> otherHosts;
-    const auto registered = registry.Snapshot();
-    for (const auto& [typeId, traits] : *registered)
+    for (const auto& [typeId, traits] : registered)
     {
         if (typeId != hostTypeId && traits.HostsInspectorSection)
             otherHosts.emplace_back(typeId, traits);
@@ -65,24 +64,32 @@ EditorComponentTraitsRegistry& EditorComponentTraitsRegistry::Get()
 
 void EditorComponentTraitsRegistry::Register(ECS::ComponentTypeId typeId, EditorComponentTraits traits)
 {
-    std::lock_guard<std::mutex> registration(m_RegistrationMutex);
-    ECS::ComponentTypeId hostedTypeId{};
-    ECS::ComponentTypeId otherHostTypeId{};
-    if (traits.HostsInspectorSection &&
-        FindSectionClaimedByAnotherHost(*this, typeId, traits.HostsInspectorSection, hostedTypeId,
-                                        otherHostTypeId))
+    // The claims are code of a module, so they run without a lock. The insert needs the entries that they were checked
+    // against: when another registration came between, the check runs again.
+    for (;;)
     {
-        Logger::Log::Error("EditorComponentTraits: '{}' and '{}' both host the inspector section of '{}'. "
-                           "A section has one host, so the traits of '{}' are not registered; make the "
-                           "two HostsInspectorSection claims disjoint.",
-                           ComponentDisplayName(otherHostTypeId), ComponentDisplayName(typeId),
-                           ComponentDisplayName(hostedTypeId), ComponentDisplayName(typeId));
+        const std::shared_ptr<const Entries> checked = Snapshot();
+        ECS::ComponentTypeId hostedTypeId{};
+        ECS::ComponentTypeId otherHostTypeId{};
+        if (traits.HostsInspectorSection &&
+            FindSectionClaimedByAnotherHost(*checked, typeId, traits.HostsInspectorSection, hostedTypeId,
+                                            otherHostTypeId))
+        {
+            Logger::Log::Error("EditorComponentTraits: '{}' and '{}' both host the inspector section of '{}'. "
+                               "A section has one host, so the traits of '{}' are not registered; make the "
+                               "two HostsInspectorSection claims disjoint.",
+                               ComponentDisplayName(otherHostTypeId), ComponentDisplayName(typeId),
+                               ComponentDisplayName(hostedTypeId), ComponentDisplayName(typeId));
+            return;
+        }
+
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        if (m_Snapshot != checked)
+            continue;
+        m_Traits.InsertOrAssign(typeId, Entry{std::move(traits), ECS::GetActiveRegistrationModule()});
+        RebuildSnapshotLocked();
         return;
     }
-
-    std::lock_guard<std::mutex> lock(m_Mutex);
-    m_Traits.InsertOrAssign(typeId, Entry{std::move(traits), ECS::GetActiveRegistrationModule()});
-    RebuildSnapshotLocked();
 }
 
 void EditorComponentTraitsRegistry::RebuildSnapshotLocked()
@@ -114,6 +121,13 @@ std::string EditorComponentTraitsRegistry::UntitledNameOf(const std::vector<ECS:
             return entry->Traits.UntitledName;
     }
     return {};
+}
+
+bool EditorComponentTraitsRegistry::HidesInInspector(ECS::ComponentTypeId typeId) const
+{
+    std::lock_guard<std::mutex> lock(m_Mutex);
+    const Entry* entry = m_Traits.Find(typeId);
+    return entry && entry->Traits.HideInInspector;
 }
 
 bool EditorComponentTraitsRegistry::TryGetSectionHost(ECS::ComponentTypeId hostedTypeId,
@@ -154,7 +168,6 @@ std::size_t EditorComponentTraitsRegistry::PurgeModuleRegistrations(std::string_
 {
     if (moduleId.empty())
         return 0;
-    std::lock_guard<std::mutex> registration(m_RegistrationMutex);
     std::lock_guard<std::mutex> lock(m_Mutex);
     const std::size_t purged = m_Traits.EraseIf([moduleId, generation](ECS::ComponentTypeId, const Entry& entry)
                                                 { return entry.Module.Matches(moduleId, generation); });

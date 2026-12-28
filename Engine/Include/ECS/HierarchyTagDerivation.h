@@ -19,9 +19,11 @@ class World;
 // TSelf and the Parent chain. DisabledInHierarchySystem derives DisabledInHierarchy from Disabled with
 // it; SceneViewHiddenInHierarchySystem derives the Scene View eye's inherited state the same way.
 //
-// It runs only when a structural change or a Parent edit could have moved the answer, and with no
-// TSelf or TDerived in the world it exits on two archetype-level counts. It reads every row, disabled
-// ones included: they are what it classifies. It mutates archetypes, so its owner runs exclusively.
+// It derives only when a structural change or a Parent edit could have moved the answer. With no TSelf
+// or TDerived in the world, an update costs one compare, and two archetype-level counts after a
+// structural change; with one, it also reads the Parent version of each chunk. A derivation reads
+// every row, disabled ones included: they are what it classifies. It mutates archetypes, so its owner
+// runs exclusively.
 template <class TSelf, class TDerived>
 class HierarchyTagDerivation
 {
@@ -79,6 +81,8 @@ class HierarchyTagDerivation
 
     std::size_t m_StructuralVersion = 0;
     bool m_StructuralVersionValid = false;
+    // An entity carried TSelf or TDerived at m_StructuralVersion.
+    bool m_AnyTagged = false;
     ChangeGate m_ParentGate;
     bool m_ParentGateValid = false;
 

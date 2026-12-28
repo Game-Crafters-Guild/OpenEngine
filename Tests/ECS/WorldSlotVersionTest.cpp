@@ -118,6 +118,67 @@ TEST(WorldSlotVersion, TheRetiredCountFollowsDeathReviveAndClear)
     EXPECT_EQ(world.GetRetiredSlotCount(), 0u);
 }
 
+// The versions cannot go on after a spent slot, so the clear starts them again. The handles from before can then come a
+// second time, so a restore does not go back to their run.
+TEST(WorldSlotVersion, AClearGivesASpentSlotBackAndEndsTheRunsBeforeIt)
+{
+    World world(nullptr);
+    AgeTheFirstSlot(world);
+    const auto handles = ChurnEntities(world, kVersionsLeft);
+    world.DestroyEntityImmediate(handles.back());
+    const auto snapshot = world.SerializeWorld();
+    const auto epoch = world.GetEntityHandleEpoch();
+
+    world.Clear();
+    EXPECT_EQ(world.GetRetiredSlotCount(), 0u);
+    EXPECT_EQ(world.CreateEntity(), (EntityHandle{handles.back().Index, 1u}));
+
+    ASSERT_TRUE(world.DeserializeWorld(snapshot));
+    EXPECT_NE(world.GetEntityHandleEpoch(), epoch);
+    EXPECT_EQ(world.GetRetiredSlotCount(), 1u);
+    EXPECT_NE(world.CreateEntity().Index, handles.back().Index);
+
+    const auto next = world.SerializeWorld();
+    const auto nextEpoch = world.GetEntityHandleEpoch();
+    ASSERT_TRUE(world.DeserializeWorld(next));
+    EXPECT_EQ(world.GetEntityHandleEpoch(), nextEpoch) << "a new snapshot has a run to go back to";
+}
+
+// Each clear takes one version of the world for a scene that uses each slot once.
+TEST(WorldSlotVersion, ClearsUseTheVersionsOfTheWorldSlowly)
+{
+    World world(nullptr);
+    world.CreateEntity();
+    const auto snapshot = world.SerializeWorld();
+    const auto epoch = world.GetEntityHandleEpoch();
+    constexpr EntityVersion kClears = 1000;
+    for (EntityVersion i = 0; i < kClears; ++i)
+    {
+        world.Clear();
+        for (int entity = 0; entity < 3; ++entity)
+            EXPECT_EQ(world.CreateEntity().Version, i + 2u);
+    }
+    ASSERT_TRUE(world.DeserializeWorld(snapshot));
+    EXPECT_EQ(world.GetEntityHandleEpoch(), epoch);
+}
+
+// The next scene always has half of the versions.
+TEST(WorldSlotVersion, TheVersionsStartAgainAtTheFirstClearPastHalfOfThem)
+{
+    World world(nullptr);
+    world.DestroyEntityImmediate(world.CreateEntity());
+    const auto snapshot = world.SerializeWorld();
+    const auto epoch = world.GetEntityHandleEpoch();
+    WorldTestAccess::SetDeadSlotVersion(world, 0, kMaxEntityVersion / 2u);
+    world.Clear();
+    EXPECT_EQ(world.CreateEntity().Version, kMaxEntityVersion / 2u + 1u);
+
+    world.Clear();
+    EXPECT_EQ(world.CreateEntity().Version, 1u);
+    ASSERT_TRUE(world.DeserializeWorld(snapshot));
+    EXPECT_NE(world.GetEntityHandleEpoch(), epoch);
+}
+
 TEST(WorldSlotVersion, ARestoreRetiresASlotSpentSinceTheSnapshot)
 {
     World world(nullptr);

@@ -23,6 +23,7 @@
 #include "Engine/Rendering/KeptViewNames.h"
 #include "Engine/Rendering/SceneColorGrab.h"
 #include "Rendering/Camera/CameraTypes.h"
+#include "Engine/Rendering/AmbientOcclusion/GtaoQuality.h"
 #include "Engine/Rendering/AntiAliasing.h"
 #include "Engine/Rendering/CameraAspectRatio.h"
 #include "Engine/Rendering/DeformationMotionParams.h"
@@ -67,8 +68,10 @@
 #include "Engine/Rendering/SkinPaletteAtlas.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "JobSystem/TaskHandle.h"
+#include "Mathematics/Vector2.h"
 #include "Mathematics/Vector3.h"
 #include "Mathematics/Vector3Int.h"
+#include "Mathematics/Vector4.h"
 #include "Types/Types.h"
 #include <filesystem>
 
@@ -160,6 +163,7 @@ class RTShadowMaskService;
 class ScreenSpaceShadowPasses;
 struct DepthDrawServices;
 class DepthUnderDrawTracker;
+class DepthDrawPlanCache;
 namespace Pipeline
 {
 class IRenderPipelineNode;
@@ -231,7 +235,7 @@ struct ExtractedLight
 // pick their own directional from the ECS components instead, because they all
 // run before this finalized list exists in the frame: the sky — its explicit
 // SunLight link when one is set, else the scene's brightest emitting
-// directional; the ocean — first in ECS order; and a lens flare — a directional
+// directional; the ocean — the one that delivers the most; and a lens flare — a directional
 // on its own entity or its parent. Unifying them is tracked.)
 const ExtractedLight* SelectPrimaryDirectional(std::span<const ExtractedLight> sortedLights);
 
@@ -256,6 +260,32 @@ inline constexpr uint32 kMaxSecondaryDirectionals = kMaxDirectionalLights - 1;
 // Strongest lights pack first after FinalizeWorldLights; lights past this limit are dropped.
 inline constexpr uint32 kMaxClusteredLights = 1024;
 
+// The dry boxes that a world's water light reads (water_light.glsl GE_WATER_LIGHT_DRY_BOXES).
+inline constexpr uint32 kMaxWaterLightDryBoxes = 4;
+
+// Whether the light buffer of a view holds the water of its world (WaterLight).
+enum class ViewWaterLight : uint8
+{
+    Filtered,   // the view shows the scene: the water takes its share
+    Unfiltered, // the view captures light that a surface reads later, and the surface takes the share of its own depth
+};
+
+// The water of a world that takes a share of the sun's and the sky's light on its way down to what stands in it.
+struct WaterLight
+{
+    struct DryBox
+    {
+        Mathematics::Vector3 Min;
+        Mathematics::Vector3 Max;
+    };
+    // The attenuation of the light per meter of its way through the water, linear RGB. Zero takes nothing.
+    Mathematics::Vector3 AttenuationPerMeter;
+    // The world Y of the water's surface at rest.
+    float SurfaceY = 0.0f;
+    // World-space boxes of air in the water; one that is not used has equal corners.
+    std::array<DryBox, kMaxWaterLightDryBoxes> DryBoxes{};
+};
+
 // GPU layout matching the composed adapters' LightUBO (set 0, binding 6 — see
 // adapter_forward.glsl / adapter_vertex.glsl). std140: every field is a vec4
 // or mat4, so the C++ mirror needs no hand padding; the static_asserts below
@@ -277,8 +307,12 @@ struct alignas(16) ForwardLightUBO
     float uSecondaryCount[4];  // x=valid secondary directional count (as float)
     float uSecondaryDirs[kMaxSecondaryDirectionals][4];   // xyz=light->surface direction
     float uSecondaryColors[kMaxSecondaryDirectionals][4]; // rgb=color*intensity (premultiplied)
+    Mathematics::Vector4 uWind; // xy=the world's steady scene wind (SetWorldWind), m/s along world X and Z; zw=0
+    Mathematics::Vector4 uWaterLight; // xyz=WaterLight::AttenuationPerMeter, w=WaterLight::SurfaceY (SetWorldWaterLight)
+    Mathematics::Vector4 uWaterDryMin[kMaxWaterLightDryBoxes]; // xyz=WaterLight::DryBox::Min
+    Mathematics::Vector4 uWaterDryMax[kMaxWaterLightDryBoxes]; // xyz=WaterLight::DryBox::Max
 };
-static_assert(sizeof(ForwardLightUBO) == 240, "LightUBO layout drifted from the GLSL block");
+static_assert(sizeof(ForwardLightUBO) == 400, "LightUBO layout drifted from the GLSL block");
 static_assert(offsetof(ForwardLightUBO, uLightDirWorld) == 64);
 static_assert(offsetof(ForwardLightUBO, uLightColorWorld) == 80);
 static_assert(offsetof(ForwardLightUBO, uAmbient) == 96);
@@ -286,6 +320,10 @@ static_assert(offsetof(ForwardLightUBO, uTimeParams) == 112);
 static_assert(offsetof(ForwardLightUBO, uSecondaryCount) == 128);
 static_assert(offsetof(ForwardLightUBO, uSecondaryDirs) == 144);
 static_assert(offsetof(ForwardLightUBO, uSecondaryColors) == 192);
+static_assert(offsetof(ForwardLightUBO, uWind) == 240);
+static_assert(offsetof(ForwardLightUBO, uWaterLight) == 256);
+static_assert(offsetof(ForwardLightUBO, uWaterDryMin) == 272);
+static_assert(offsetof(ForwardLightUBO, uWaterDryMax) == 336);
 
 // The directionals the forward pass shades, from a finalized (strongest-first) world light list:
 // the primary (SelectPrimaryDirectional) in out[0], then up to kMaxSecondaryDirectionals
@@ -373,6 +411,12 @@ class RenderServices
     // AFTER RenderDeviceContext tears this object down — so a destructor that
     // calls back in (device access at teardown) must check this first.
     std::weak_ptr<std::atomic<bool>> LifetimeToken() const { return m_Alive; }
+
+    static bool IsAlive(const std::weak_ptr<std::atomic<bool>>& token)
+    {
+        const std::shared_ptr<std::atomic<bool>> alive = token.lock();
+        return alive && alive->load(std::memory_order_acquire);
+    }
 
     Rendering::GPUScene* GetGPUScene() const
     {
@@ -494,6 +538,11 @@ class RenderServices
     {
         m_ShadowCasterChanges.AttributeSkinPoseChange(worldId, posedCasterSpheres);
     }
+    /// True when this frame's skin pose change still waits for AttributeSkinPoseChange.
+    bool HasUnnamedSkinPoseChange(uint64 worldId) const { return m_ShadowCasterChanges.HasUnnamedSkinPoseChange(worldId); }
+    /// The CasterChangeOverflow bits of the change store since the last call. A stage joins after the extraction, so
+    /// an overflow at its join shows in the next frame.
+    uint32_t TakeShadowCasterSphereOverflow(uint64 worldId) { return m_ShadowCasterChanges.TakeSphereOverflow(worldId); }
     /// A stage for a system that posts beside others; the batch-key build joins every stage in
     /// creation order. Create it outside the wave. When the producer drops the returned handle,
     /// the stage leaves at the next join and a change still staged in it is dropped.
@@ -528,6 +577,9 @@ class RenderServices
         const uint64_t* const version = m_RenderContentVersions.Find(worldId);
         return version ? *version : 0u;
     }
+    // The sum of IRenderFeature::ContentVersion over the live features: it moves when content that a
+    // feature draws outside the instance path changes. Global, not per world.
+    uint64_t FeatureContentVersion() const;
     // Idle-recompute-elision skeletal-animation signal: called by
     // AnimationSystem (exact-input palette set delta) and
     // HumanoidRetargetSystem (conservative character presence) on frames
@@ -616,6 +668,14 @@ class RenderServices
     // off is rendering.lodMode = "off", which zeroes every row's switch points.
     void SetLODErrorBudgetPx(float budgetPx) { m_LODErrorBudgetPx = budgetPx; }
     float GetLODErrorBudgetPx() const { return m_LODErrorBudgetPx; }
+    /// The most the scenes' volumes may spend on screen-space reflections. The next extraction applies it to
+    /// the settings of every world and camera view.
+    void SetReflectionsLimit(ScreenSpaceReflectionsLimit limit) { m_ReflectionsLimit = limit; }
+    ScreenSpaceReflectionsLimit GetReflectionsLimit() const { return m_ReflectionsLimit; }
+    /// The most a view may spend on ambient occlusion, from a volume or from an enabled DDGI volume. The render
+    /// graph's AmbientOcclusion node reads it in every frame.
+    void SetAmbientOcclusionLimit(AmbientOcclusionLimit limit) { m_AmbientOcclusionLimit = limit; }
+    AmbientOcclusionLimit GetAmbientOcclusionLimit() const { return m_AmbientOcclusionLimit; }
     void SetLODSkinnedBudgetScale(float scale) { m_LODSkinnedBudgetScale = scale; }
     float GetLODSkinnedBudgetScale() const { return m_LODSkinnedBudgetScale; }
     // Per-view-class override of the budget above, keyed by the view's
@@ -666,8 +726,9 @@ class RenderServices
     // scheduled — the caller must defer the render and retry (finalizing it
     // would bake a blank slot); returns true when scheduled OR when the view
     // has no batch keys (a clear-only render is legitimate).
+    // An optional unit normal through the eye trims draws to the side a secondary view samples.
     bool ScheduleBucketerDispatchesForView(Rendering::RenderGraph::RGFrame& frame,
-                                           Rendering::ViewId viewId);
+                                           Rendering::ViewId viewId, Mathematics::Vector3 drawPlaneNormal = {});
     // Same declaration, but one Color-table slice per cascade index instead of
     // the single cascade-None slice: a view fanned out into several cull slices
     // (reflection probe faces at ProbeFaceCullingIndex(face)) scatters all of
@@ -676,14 +737,15 @@ class RenderServices
     // visibility range (disableVisibilityCheck when none was scheduled).
     bool ScheduleBucketerDispatchesForViewSlices(Rendering::RenderGraph::RGFrame& frame,
                                                  Rendering::ViewId viewId,
-                                                 std::span<const uint8_t> cascadeIndices);
+                                                 std::span<const uint8_t> cascadeIndices,
+                                                 Mathematics::Vector3 drawPlaneNormal = {});
 
     // ── RenderGraph arms.
     // Frame-local RGBuffer VALUES thread through m_FrameRG — THE replacement
     // for the GPUCullingDone tag + sentinel name-dedup: downstream passes
     // declare Reads on these exact values, forming real RAW edges.
     // Fixed declaration order per frame: skinning → culling → bucketer →
-    // (pipeline/world passes, slices 3-4) → union → aggregate. The bucketer
+    // (pipeline/world passes, slices 3-4). The bucketer
     // MUST precede every pass that Reads DrawStreamOrdering: recording order
     // gives the edge its direction, and a Read recorded before the Write
     // derives WAR — the draws would consume frame N−1's slot buffers.
@@ -697,6 +759,10 @@ class RenderServices
     // the declare-scope cursor the stage-G schedulers and pass arms write.
     const GpuDrivenFrameRG& FrameRG() const { return m_FrameRG; }
     void ScheduleGpuSkinningAndRetarget(Rendering::RenderGraph::RGFrame& frame);
+    /// Call before declaring a read of every skinned pose of this frame and the next one (a ray-traced scene,
+    /// a view drawn with no cull slice). When this frame's skinning dispatch already ran without some poses,
+    /// declares one dispatch of those poses into `frame`, ahead of the caller's reads.
+    void RequireEveryPose(Rendering::RenderGraph::RGFrame& frame);
     void ScheduleViewCullingDispatches(Rendering::RenderGraph::RGFrame& frame, float deltaTime);
     void ScheduleWorldBucketerDispatches(Rendering::RenderGraph::RGFrame& frame);
     // RT shadow-mask lane (DirectionalShadowMode::RayTraced, default
@@ -720,8 +786,7 @@ class RenderServices
     // ScheduleUnifiedScatter of the app frame for the main view. Registers a
     // phase-B slice bound to the view's reserved phase-B visibility slice
     // (the ViewVisibilityRange with slicePhase==1 that EndFrameRG published)
-    // and appends a scatter into the shared arena at a LATE pass phase so it
-    // is never pulled ahead of the phase-A raster its HZB input derives from.
+    // and appends a scatter into the shared arena.
     // Mirrors ScheduleBucketerDispatchesForView's per-view registration.
     // Returns false when there is no phase-B reservation for the view (the
     // view opted out of HZB) or the frame state is not ready.
@@ -750,8 +815,8 @@ class RenderServices
         // 1-sample R32F the contact shadows march (Names::View::OccluderDepthResolved: no non-occluding
         // heads); invalid = they march DepthResolved.
         Rendering::RenderGraph::RGTexture OccluderDepthResolved{};
-        // Screen-space GTAO (rgba16f: rgb world bent normal, a visibility) bound as
-        // ge_gtao; invalid = falls back to the (0,0,0,1) no-occlusion default.
+        // Screen-space GTAO (rgba8: rgb encoded world bent normal, a visibility) bound
+        // as ge_gtao; invalid = falls back to the (0,0,0,1) no-occlusion default.
         Rendering::RenderGraph::RGTexture GTAO{};
         // Scene-colour grab (SceneColorGrab::GetGrabTextureRG) bound as ge_sceneColor
         // on SceneColorGrab-keyword passes; the pass declares the Read(Sampled) that
@@ -768,14 +833,15 @@ class RenderServices
         // VolumetricClouds-keyword passes, which their node sets only when the clouds composited this
         // frame.
         Rendering::RenderGraph::RGTexture VolumetricClouds{};
-        // DDGI scaled glossy-reflection resolve outputs
-        // (DDGIProbeFeature::DeclareGlossyResolveForView), bound as
-        // ge_ddgiResolveRough/ge_ddgiResolveGlossy on DDGI-keyword passes.
-        // Invalid = black fallback; the shader then only samples them when
-        // the C0 volume UBO's uParams2.w flag is set.
+        // The view's DDGI resolve outputs, bound on DDGI-keyword passes only when HasDDGIResolve(). Without the
+        // complete set the pass binds black, which the shader reads while the volume block says the resolve is on.
         Rendering::RenderGraph::RGTexture DDGIResolveRough{};
         Rendering::RenderGraph::RGTexture DDGIResolveGlossy{};
         Rendering::RenderGraph::RGTexture DDGIResolveIrradiance{};
+        bool HasDDGIResolve() const
+        {
+            return DDGIResolveRough.IsValid() && DDGIResolveGlossy.IsValid() && DDGIResolveIrradiance.IsValid();
+        }
         // Feature-owned MRT slices (the SSR G-buffer today). The world pass
         // attaches them verbatim and carries no knowledge of what a slice
         // stores — formats, clears and locations belong to the contributing
@@ -828,7 +894,8 @@ class RenderServices
 
     // `sliceCascadeIndex` selects which of the view's Color-table scatter
     // slices this pass draws: kCascadeIndexNone is the view's own camera slice
-    // (every ordinary view); a fan-out consumer (reflection probe face) passes
+    // (every ordinary view), and also the slice that phase B of the occlusion
+    // cull recovered this frame; a fan-out consumer (reflection probe face) passes
     // the index it registered through ScheduleBucketerDispatchesForViewSlices.
     // The class axis stays the color class either way — the depth-class remap
     // only applies to Shadow-table lookups.
@@ -839,21 +906,6 @@ class RenderServices
                                     WorldPassDrawScope scope = WorldPassDrawScope::All,
                                     uint8_t sliceCascadeIndex =
                                         Rendering::GPUDrawStreamBuilder::kCascadeIndexNone);
-    // Phase-B "recover" world colour pass (two-phase HZB, design §5-A4/§1): the
-    // colour twin of AddWorldDepthRecoverPassForView. Purely additive geometry
-    // into the SAME targets the phase-A world pass used — LOADS colour+depth (no
-    // clears), consumes SlicePhase::B scatter ranges, and does NOT set
-    // WorldDeclared or publish "View.EffectiveColor" (the phase-A pass owns the
-    // blackboard + post-chain). Declared by ScatterBNode AFTER the phase-A raster
-    // and the phase-B depth recover; no-op when the view drew nothing.
-    // `targets.ExtraColor` must be empty: the pass attaches the extra color
-    // targets that the phase-A pass of this frame attached, so each shader
-    // output of `passKeywords` has its target and keeps what phase A wrote.
-    WorldPassRG AddWorldColorRecoverPassForView(Rendering::RenderGraph::RGFrame& frame,
-                                                Rendering::ViewId viewId,
-                                                const WorldPassTargetsRG& targets,
-                                                Rendering::MaterialKeyword passKeywords,
-                                                WorldPassDrawScope scope);
     // A compute-written buffer a forward command reads (indirect args, index or
     // vertex-stage SSBO). Declaring it on the forward pass is what orders the draw
     // after its producer — the sampledTextures span covers only textures, so
@@ -864,6 +916,11 @@ class RenderServices
         Rendering::RenderGraph::RGBuffer Buffer{};
         Rendering::RenderGraph::RGBufferRead Access = Rendering::RenderGraph::RGBufferRead::Storage;
     };
+    // The pipeline format key that the pass of AddForwardCommandPassForView draws `targets` with, for a producer
+    // that asks for its pipeline's build before the pass records. Empty when a target is a formatless import.
+    static std::optional<Rendering::PipelineFormatKey> ForwardCommandPassFormatKey(
+        const Rendering::RenderGraph::RGFrame& frame, const WorldPassTargetsRG& targets);
+
     // `depthAccess` binds targets.Depth: ReadWrite for contributors that own depth
     // (the ocean surface), ReadOnly for those that only test against it. ReadOnly is
     // a pass-level guarantee, not a hint — where the device exposes
@@ -882,9 +939,9 @@ class RenderServices
         Rendering::RenderGraph::RGDepthAccess depthAccess =
             Rendering::RenderGraph::RGDepthAccess::ReadWrite);
 
-    // True when any of the view's entity batches uses a Transmission-keyword material.
+    // True when the view has a key of the Transmissive span (a Transmission-keyword material).
     // Drives whether the scene-colour grab + the dedicated transmissive pass declare.
-    bool HasTransmissionInView(Rendering::ViewId viewId);
+    bool HasTransmissionInView(Rendering::ViewId viewId) const;
 
     // True when the view has transmissive geometry that also CASTS shadows — the
     // only geometry the glass-tint shadow cascade can ever draw. Distinct from
@@ -917,6 +974,8 @@ class RenderServices
     // True when this frame's sorted transparent pass owns the view's Blend draws,
     // so the opaque batch path must peel them. Read by recordEntityBatch.
     bool IsSortedTransparentActive(Rendering::ViewId viewId) const;
+    // Asks the device for the compute pipeline of the drain, which builds off this thread.
+    void RequestSortedTransparentDrainPipeline();
     // Declare this frame's drain for the view: the fused GPU
     // gather+key+sort+scatter dispatch (or its CPU-sorted twin) plus one
     // indirect draw per run into the same HDR colour + depth the world pass
@@ -950,9 +1009,9 @@ class RenderServices
     // AddWorldDepthPrepassForView. Loads the phase-A depth instead of clearing
     // (GreaterOrEqual is the pipeline default, so newly-revealed fragments
     // depth-test against the existing surface) and consumes phase-B scatter
-    // ranges. Declared AFTER the phase-A world raster — its HZB input derives
-    // from that depth — so the world-already-declared tripwire that guards the
-    // phase-A prepass does NOT apply here.
+    // ranges. Declared after the phase-B cull and before DepthResolve and the
+    // world pass (the same tripwire as the phase-A prepass): the view depth is
+    // complete before its first reader.
     Rendering::RenderGraph::RGPass AddWorldDepthRecoverPassForView(
         Rendering::RenderGraph::RGFrame& frame, Rendering::ViewId viewId,
         Rendering::RenderGraph::RGTexture depth);
@@ -966,6 +1025,11 @@ class RenderServices
     Rendering::RenderGraph::RGPass AddWorldNonOccludingDepthPrepassForView(
         Rendering::RenderGraph::RGFrame& frame, Rendering::ViewId viewId,
         Rendering::RenderGraph::RGTexture depth);
+    // Draws the same heads on `depthCopy`, HZBBuildNode's copy of the camera prepass's depth, so the occlusion
+    // pyramid holds them. The view depth does not change. Call it before the world pass.
+    Rendering::RenderGraph::RGPass AddNonOccludingHeadsToPyramidDepthForView(
+        Rendering::RenderGraph::RGFrame& frame, Rendering::ViewId viewId,
+        Rendering::RenderGraph::RGTexture depthCopy);
     // The deforming-motion producer's pass: the deforming subset
     // of the view's batch keys re-rasterized into the shared motion target
     // under READ-ONLY camera depth, so a closer surface simply wins the test
@@ -1006,6 +1070,10 @@ class RenderServices
     // MakeDepthDrawServices, so lazy creation would race; the tracker's own
     // mutex covers concurrent Marks within one exec.
     DepthUnderDrawTracker& DepthUnderDraw();
+
+    // The kept draw plans of the shadow passes and the camera prepass (DepthDrawPlanCache.h). Created eagerly in
+    // the constructor for the same reason as DepthUnderDraw.
+    DepthDrawPlanCache& DepthDrawPlans();
 
     // Builds the per-(feature, view) declaration snapshot for IRenderFeature::Declare: the one place a feature reads
     // RenderServices spine state. The snapshot's PassName forwards `viewDeclare`'s PassName. Tests that give a literal
@@ -1316,38 +1384,25 @@ class RenderServices
     // TakeModelsReloadedInPlace.
     std::vector<GUID> TakeModelsInvalidated();
 
-    // Instances that moved THIS frame in a way the motion-vector pass must
-    // rasterize: a nonzero object motion vector (prevTransform != transform),
-    // an active skin palette (the pose deforms even when the root is still),
-    // or both. Extraction appends during its serial apply/patch phases
-    // (mutex-guarded for multi-world safety); the TAA movers motion-vector
-    // pass drains the list at declare time. Cleared in BeginWorldDrawFrame.
-    //
-    // Palette offsets are captured here rather than re-read at declare time
-    // because the producing sites already hold the SkeletonStore runtime, and
-    // the previous offset is only meaningful paired with the frame that
-    // published it. SkinPaletteOffset == 0 means "not skinned this frame"
-    // (atlas slot 0 is the identity block) and selects the rigid PSO.
-    //
-    // PrevSkinPaletteOffset == kNoPreviousSkinPalette means this instance had
-    // no pose last frame (spawn, animation start, no previous atlas ring). It
-    // needs its own value because steady-state offsets are frame-STABLE, so
-    // Previous == Current is the normal case and cannot also carry "no
-    // history" — a consumer that conflated the two would sample last frame's
-    // atlas at an offset another runtime owned that frame.
+    // The material assets that left memory since the last call; the drain unregistered each.
+    // Draining accessor with the timing and thread of TakeModelsInvalidated.
+    std::vector<GUID> TakeMaterialsUnregistered();
+
+    // A new pose has no previous atlas slot. Equal offsets are valid when a runtime keeps its slot.
+    // A consumer that assumes the current slot also held the previous pose can sample a different runtime.
     static constexpr uint32_t kNoPreviousSkinPalette = ~0u;
 
+    // The motion pass draws instances whose transforms differ or whose active skin palettes deform them.
+    // Extraction collects each world's movers in order and appends them together during serial apply.
+    // BeginWorldDrawFrame clears the list.
     struct FrameMoverRecord
     {
         uint32_t InstanceIndex;
         Rendering::MeshGPUHandle MeshHandle;
-        uint32_t SkinPaletteOffset;
-        uint32_t PrevSkinPaletteOffset;
+        uint32_t SkinPaletteOffset; // Slot zero is the identity block for rigid instances.
+        uint32_t PrevSkinPaletteOffset; // Captured with the current offset, or kNoPreviousSkinPalette.
     };
-    void AddFrameMover(uint32_t instanceIndex, Rendering::MeshGPUHandle meshHandle,
-                       uint32_t skinPaletteOffset, uint32_t prevSkinPaletteOffset);
-    // Appends a bulk-motion batch under one lock, in span order: the same list
-    // AddFrameMover per record would build.
+    /// Append in span order under one lock. Worlds can publish concurrently.
     void AddFrameMovers(std::span<const FrameMoverRecord> movers);
     // Declare-time only (after extraction completed for the frame).
     std::span<const FrameMoverRecord> GetFrameMovers() const { return m_FrameMovers; }
@@ -1373,6 +1428,9 @@ class RenderServices
     float GetShaderAnimationTimeSeconds() const;
     float GetScrollAnimationTimeSeconds() const;
     void BuildWorldBatchKeys();
+    /// True from the build of the app frame's world draw lists to the next BeginWorldDrawFrame. The lists hold
+    /// resources by handle: do not replace a resource that a draw binds while this is true.
+    bool AreWorldDrawListsBuilt() const;
     void EmitProducerForwardCommandsForView(
         Rendering::ViewId viewId,
         ForwardEmitPurpose purpose = ForwardEmitPurpose::World);
@@ -1390,14 +1448,15 @@ class RenderServices
     void EmitProducerDepthCommandsForView(Rendering::ViewId viewId);
     // Build batch keys for a single view only (no global material/pipeline switching).
     void BuildWorldBatchKeysForView(Rendering::ViewId viewId);
-    /// Adds this frame's world records. `setRevision` names an unchanged record set
-    /// (KeyedWorldSubmissions::Revision); WorldDrawBuilder::kNoRecordSet names none, and the frame derives
-    /// every view's batch keys again.
-    void SubmitWorldSubmissions(std::span<const WorldSubmissionRecord> records,
-                                uint64_t setRevision = WorldDrawBuilder::kNoRecordSet);
+    /// Adds this frame's world records that belong to no record set; the frame derives every view's
+    /// batch keys again.
+    void SubmitWorldSubmissions(std::span<const WorldSubmissionRecord> records);
+    /// Adds the records of `set` and publishes its edits: a frame whose sets follow the last build
+    /// patches the batch keys by the edits alone (WorldDrawBuilder::Submit).
+    void SubmitWorldSubmissions(KeyedWorldSubmissions& set);
 
     // A2 STEP-0: render-thread CPU-timeline brackets owned by RenderServices —
-    // the per-view batch-key/sort work (BuildWorldBatchKeys → DeriveBatchKeysForView)
+    // the per-view batch-key work (BuildWorldBatchKeys: a patch or WorldDrawBuilder::DeriveView)
     // and the bucketer-dispatch scheduling (ScheduleWorldBucketerDispatches). The
     // RenderGraph phases (compile/schedule/barrier/submit) live in RGFrame::FrameStats;
     // get_render_stats stitches both plus RenderExtractionStats into one blob.
@@ -1424,9 +1483,9 @@ class RenderServices
 
     // gpu mesh index -> pool group, the mesh axis those batch keys' draw
     // ranges were published under. Record-time read for the draw consumers (no
-    // refresh); empty when draw consolidation is off, in which case the mesh
-    // axis stays the meshIndex. Feed it to ResolveDrawStreamLookupKey rather
-    // than indexing it directly.
+    // refresh); empty on the compatibility draw path and while no mesh is live,
+    // in which case the mesh axis stays the meshIndex. Feed it to
+    // ResolveDrawStreamLookupKey rather than indexing it directly.
     std::span<const uint32_t> MeshPoolGroupSpanForDraws() const;
 
     struct MeshDrawDiagnostic
@@ -1473,6 +1532,14 @@ class RenderServices
     // blueprint values).
     const ResolvedShadowSettings& GetWorldShadowSettings(uint64 worldId) const;
 
+    // Submit a world's steady scene wind this frame, m/s along world X and Z (called by the extraction system).
+    // WriteViewLightBuffer writes it into uWind of each view of the world. A world with none is calm.
+    void SetWorldWind(uint64 worldId, Mathematics::Vector2 windXZ);
+
+    // Submit the water that takes a share of a world's sun and sky light this frame (called by the ocean's extraction).
+    // WriteViewLightBuffer writes it into the light buffer of each view of the world. A world with none loses no light.
+    void SetWorldWaterLight(uint64 worldId, const WaterLight& water);
+
     // Digest of a world's renderable MEMBERSHIP (mesh, material, flags per
     // extracted instance — not transforms), published by RenderExtractionSystem
     // each frame. Reflection probes fold it into their bake digest so a "Once"
@@ -1486,7 +1553,9 @@ class RenderServices
     // RenderServices because both halves are reachable only here.
     const PostProcessSettings& GetEffectivePostProcessSettings(Rendering::ViewId viewId, uint64 worldId) const;
 
-    void SetWorldVolumetricFogVolumes(uint64 worldId, std::vector<VolumetricFogLocalVolume> volumes);
+    /// Copies `volumes` into the world's local fog list. The frame start empties the list.
+    /// `volumes` must not point into this list.
+    void SetWorldVolumetricFogVolumes(uint64 worldId, std::span<const VolumetricFogLocalVolume> volumes);
     std::span<const VolumetricFogLocalVolume> GetWorldVolumetricFogVolumes(uint64 worldId) const;
     std::span<const VolumetricFogLocalVolume> GetEffectiveVolumetricFogVolumes(Rendering::ViewId viewId, uint64 worldId) const;
 
@@ -1502,7 +1571,7 @@ class RenderServices
     // waited the fence proving the frame that last used this slot is done. A
     // view that renders calls this on every frame it renders, from its declare
     // path; a second writer outside that window races a frame in flight.
-    void WriteViewLightBuffer(Rendering::ViewId viewId);
+    void WriteViewLightBuffer(Rendering::ViewId viewId, ViewWaterLight waterLight = ViewWaterLight::Filtered);
 
     Rendering::SamplerHandle GetAreaShadowSampler();
     Rendering::SamplerHandle GetAreaShadowRawSampler();
@@ -1551,7 +1620,8 @@ class RenderServices
     Material* RegisterAndPrewarmMaterial(const GUID& guid,
                                          const MaterialDocument& doc,
                                          Rendering::MaterialKeyword additionalKeywords =
-                                             Rendering::MaterialKeyword::None);
+                                             Rendering::MaterialKeyword::None,
+                                         MaterialSystem::ModelPrewarmBatch* modelBatch = nullptr);
 
     // Typed render feature registry. Features are created on demand and owned
     // by RenderServices until Shutdown(). GPU resource lifetime is guaranteed
@@ -1755,22 +1825,13 @@ class RenderServices
 
     std::function<bool(std::string_view)> m_PackageAvailabilityQuery;
     // Shared body for the phase-A clear prepass and the phase-B recover pass
-    // (design §5-A4). Phase A attaches the depth with a clear; phase B loads it
-    // and skips the world-already-declared tripwire (it declares after the
-    // phase-A world by construction). Consumers select their scatter generation
+    // (design §5-A4). Phase A attaches the depth with a clear; phase B loads it.
+    // Consumers select their scatter generation
     // via DepthOnlyPassParamsRG::Phase at the FindBatchDrawRange lookup.
     Rendering::RenderGraph::RGPass AddWorldDepthPrepassImpl(
         Rendering::RenderGraph::RGFrame& frame, Rendering::ViewId viewId,
         Rendering::RenderGraph::RGTexture depth, float clearDepthValue,
         Rendering::GPUDrawStreamBuilder::SlicePhase phase, PrepassHeads heads);
-    // Shared body for AddWorldPassForView (phase A) and
-    // AddWorldColorRecoverPassForView (phase B). Phase B loads colour+depth,
-    // skips WorldDeclared, and looks up SlicePhase::B draw ranges.
-    WorldPassRG AddWorldPassImpl(Rendering::RenderGraph::RGFrame& frame, Rendering::ViewId viewId,
-                                 const WorldPassTargetsRG& targets,
-                                 Rendering::MaterialKeyword passKeywords, WorldPassDrawScope scope,
-                                 Rendering::GPUDrawStreamBuilder::SlicePhase phase,
-                                 uint8_t sliceCascadeIndex);
     // Selects which of a view's world passes WorldPassName names.
     enum class WorldPassNameKind : uint8_t
     {
@@ -1786,6 +1847,7 @@ class RenderServices
         WorldPassNameKind Kind = WorldPassNameKind::World;
         bool IsRecover = false;
         bool IsNonOccluding = false;
+        bool IsPyramidDepth = false;
         bool IsTransmissiveOnly = false;
         uint8_t SliceCascadeIndex = Rendering::GPUDrawStreamBuilder::kCascadeIndexNone;
     };
@@ -1892,6 +1954,8 @@ class RenderServices
 
     // Exec→declare under-draw feedback sink (see DepthUnderDraw()).
     std::unique_ptr<DepthUnderDrawTracker> m_DepthUnderDraw;
+    // The kept depth draw plans (see DepthDrawPlans()).
+    std::unique_ptr<DepthDrawPlanCache> m_DepthDrawPlans;
 
     ViewLodPolicy m_ViewLodPolicy;
     uint32_t m_LODForceLevel = 0xFFFFFFFFu; // 0xFFFFFFFF = auto-select
@@ -1916,8 +1980,7 @@ class RenderServices
     Rendering::MeshPoolGroupPlan m_MeshPoolGroups;
     // The paired spans ScheduleUnifiedScatter consumes: the per-mesh ORDERED
     // axis (group members contiguous — what the mesh-major compaction keys
-    // on) and its rank->group inverse. Both empty when the kill-switch
-    // (GE_DRAW_CONSOLIDATION=0) selects the per-bucket path.
+    // on) and its rank->group inverse.
     struct ScatterGroupMaps
     {
         std::span<const uint32_t> MeshOrdered;
@@ -1971,10 +2034,12 @@ class RenderServices
 
     // Reload subscribers — RAII handles that auto-unsubscribe on Shutdown().
     // Reset before m_TextureGPUCache / registries are torn down so callbacks
-    // never fire into freed members. Texture-type events evict single entries;
+    // never fire into freed members. Texture-type events refresh or evict single entries;
     // Model-type events drop GPU mesh buffers, runtime models, and any
-    // embedded-image textures derived from the parent model GUID.
-    // Texture/Model/CubeLut invalidations arrive on ANY thread: only
+    // embedded-image textures derived from the parent model GUID; a model that
+    // left memory also takes the materials converted from it. A material asset
+    // that left memory is unregistered (m_MaterialUnloadInvalidator).
+    // Texture/Model/CubeLut/Material invalidations arrive on ANY thread: only
     // AssetReloaded dispatches from the main thread (AssetManager::Update ->
     // CheckForReloads); Unloaded/Destroyed fire synchronously on the raising
     // thread — file deletes/renames/branch switches come in on the
@@ -1986,10 +2051,16 @@ class RenderServices
     {
         AssetType Type;
         GUID Guid;
+        // True for a file that was created or written (AssetCreated, AssetModified): only a failed load reloads.
+        bool FileWritten = false;
     };
     std::mutex m_PendingAssetInvalidationsMutex;
     std::vector<PendingAssetInvalidation> m_PendingAssetInvalidations;
     void DrainPendingAssetInvalidations();
+    // Unregisters the materials that leave with `pending` before its textures and models go: a material asset that
+    // left memory, and the materials made from a model that left. A texture that a registered material binds loads
+    // again when it is evicted, and a model that leaves takes its images from the slots of registered materials.
+    void UnregisterLeavingMaterials(const std::vector<PendingAssetInvalidation>& pending);
 
     // Filled by the drain above for each model it refreshed in place, taken by
     // TakeModelsReloadedInPlace. Needs no mutex: unlike the pending list, which
@@ -2001,18 +2072,18 @@ class RenderServices
     std::vector<GUID> m_ModelsInvalidated;
 
     AssetReloadInvalidator m_TextureReloadInvalidator;
+    AssetReloadInvalidator m_TextureWrittenInvalidator;
     AssetReloadInvalidator m_ModelReloadInvalidator;
     AssetReloadInvalidator m_CubeLutReloadInvalidator;
+    AssetReloadInvalidator m_AnimationReloadInvalidator;
+    // Filled by the drain for each material asset that left memory; taken by TakeMaterialsUnregistered.
+    std::vector<GUID> m_MaterialsUnregistered;
+    // Hears AssetUnloaded of material assets only: a reload registers again in place, a deleted file keeps the asset.
+    AssetReloadInvalidator m_MaterialUnloadInvalidator;
 
     // A2 STEP-0 render-thread CPU-timeline brackets (see the public accessor).
     // Written by BuildWorldBatchKeys and the FrameOrchestrator spine (friend).
     RenderTimelineStats m_RenderTimelineStats{};
-
-    // SkeletonStore::GetRuntimeCreateEpoch() as of the last skinning-gate
-    // arm. A mismatch means a runtime spawned this frame — the gate is
-    // forced off for the frame (see ScheduleGpuSkinningAndRetarget).
-    // Initialized to a sentinel so the first frame always counts as a spawn.
-    uint64_t m_LastRuntimeCreateEpoch = ~0ull;
 
     // Rasterizer state the material facade reads synchronously at PSO build via
     // the friend edge (§0a-A3). The front face follows the device API at init.
@@ -2034,6 +2105,8 @@ class RenderServices
     // mode write that value, and ResolveViewRenderScale folds this one in.
     float m_PixelDensity = 1.0f;
     bool m_DrawWorldAtFullDensity = false;
+    ScreenSpaceReflectionsLimit m_ReflectionsLimit = ScreenSpaceReflectionsLimit::High;
+    AmbientOcclusionLimit m_AmbientOcclusionLimit = AmbientOcclusionLimit::High;
     // The factor ResolveViewRenderScale divides the quality scale by: the density, or 1 when every pixel is drawn.
     float WorldDensityDivisor() const;
 
@@ -2067,11 +2140,17 @@ class RenderServices
     // republished by each world's extraction pass before probes read them).
     FlatMap<uint64, uint64> m_WorldRenderContentDigests;
     // Per-world resolved post-process settings (cleared at start of each frame).
-    std::unordered_map<uint64, PostProcessSettings> m_WorldPostProcess;
+    FlatMap<uint64, PostProcessSettings> m_WorldPostProcess;
+    // Per-world local fog lists (emptied at the start of each frame). A list keeps its storage while its world
+    // publishes local fog volumes.
     FlatMap<uint64, std::vector<VolumetricFogLocalVolume>> m_WorldVolumetricFogVolumes;
     static const PostProcessSettings kDefaultPostProcess;
     // Per-world resolved directional-shadow overrides (cleared at start of each frame).
-    std::unordered_map<uint64, ResolvedShadowSettings> m_WorldShadowSettings;
+    FlatMap<uint64, ResolvedShadowSettings> m_WorldShadowSettings;
+    // Per-world steady scene wind along X and Z, m/s (cleared at start of each frame).
+    FlatMap<uint64, Mathematics::Vector2> m_WorldWinds;
+    // Per-world water that takes a share of the light (cleared at start of each frame).
+    FlatMap<uint64, WaterLight> m_WorldWaterLights;
     static const ResolvedShadowSettings kDefaultShadowSettings;
 
     // This frame's mover instances (see FrameMoverRecord above). The mutex
@@ -2125,15 +2204,10 @@ class RenderServices
         Rendering::RenderGraph::RGTexture IblPrefilter{};
         Rendering::RenderGraph::RGTexture IblBrdfLut{};
         // RT shadow-mask (DirectionalShadowMode::RayTraced): the per-view ray-query mask
-        // declared by the phase-A world arm, bound as ge_rtShadowMask on
-        // RTShadowMask-keyword passes; phase B (recover) reuses it.
+        // declared by the world arm, bound as ge_rtShadowMask on
+        // RTShadowMask-keyword passes.
         Rendering::RenderGraph::RGTexture RTShadowMask{};
         Rendering::RenderGraph::RGTexture ScreenSpaceShadowMask{};
-        // The extra color targets of the view's phase-A world pass, as it attached them;
-        // phase B (recover) attaches the same targets.
-        std::array<WorldPassTargetsRG::ExtraColorAttachment, WorldPassTargetsRG::kMaxExtraColorAttachments>
-            WorldExtraColor{};
-        uint32_t WorldExtraColorCount = 0;
         // The SAME upload alloc the world pass's resolved table reads —
         // written at the area arm's declaration, bound by name "AreaShadowData".
         Rendering::RenderGraph::RGFrame::TypedUpload<AreaShadowDataGPU> AreaShadowData{};
@@ -2207,7 +2281,7 @@ class RenderServices
     // Shared slice-registration body (CPU staging): guards + one
     // RegisterSlice per (view, cascade) pair. Returns the instance count
     // (0 = nothing). The caller appends the ScheduleUnifiedScatter tail.
-    uint32_t ScheduleWorldBucketerCommon();
+    uint32_t ScheduleWorldBucketerCommon(Rendering::RenderGraph::RGFrame& frame);
     // Per-view world tag the bucketer/scatter filter GPUInstance.flags[16:32]
     // against — folds the 64-bit worldId to 16 bits the same way
     // RenderExtractionSystem packs it. 0 = untagged (match any) or unknown view.
@@ -2472,7 +2546,8 @@ class RenderServices
     // lazily on the first drain declare. The set layout is the six-binding
     // records/instances/args/counts/indirection/runCounts block.
     Rendering::ComputePipelineId m_SortedTransparentDrainPipeline{};
-    Rendering::DescriptorSetLayoutDesc m_SortedTransparentDrainLayout{};
+    Rendering::DescriptorSetDesc m_SortedTransparentDrainSetDesc{
+        .debugName = "SortedTransparentDrain.Set0", .transient = true};
     // Latched only on DEFINITIVE failure (SPIR-V rejected at intern).
     bool m_SortedTransparentDrainAttempted = false;
     // Transient package-load failures (hot-reload mid-write) retry on a frame

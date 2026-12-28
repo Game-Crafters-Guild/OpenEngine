@@ -1,16 +1,20 @@
 #include "DebugServer/Capture/FrameSequence/FrameSequenceRecorder.h"
 
 #include "Core/Engine.h"
+#include "Core/Time.h"
 #include "DebugServer/Capture/ScreenshotUtils.h"
 #include "DebugServer/DebugServerReply.h"
 #include "DebugServer/EditorDebugServer.h"
+#include "Diagnostics/MainThreadHangWatchdog.h"
 #include "Editor/CaptureOutputDirectory.h"
 #include "EditorApplication/EditorApplication.h"
 #include "Engine/Rendering/RenderDeviceContext.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/ViewReadbackUtils.h"
+#include "GameView/GameViewController.h"
 #include "Image/Encode.h"
 #include "Logger/Logger.h"
+#include "Platform/Thread.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "Rendering/Passes/SRGBEncodePass.h"
@@ -20,11 +24,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -44,6 +50,9 @@ constexpr double kMaxFrameRate = 240.0;
 // Polls a stop request waits for the frames in flight to finish writing.
 constexpr int kStopPollBudget = 30000;
 constexpr const char* kListingFileName = "frames.csv";
+// Pause between two looks at the encode jobs. TaskHandle::Wait has no time limit, and a write to
+// a lost drive may never end.
+constexpr std::chrono::milliseconds kBacklogPollInterval{1};
 
 // The format the encode pass writes and the readback returns: the bytes of a frame file.
 constexpr Rendering::TextureFormat kRecordedFormat = Rendering::TextureFormat::RGBA8_UNORM;
@@ -115,13 +124,21 @@ struct FrameSequenceRecorder::RecordedTexture
     UI::UITextureSpace Space = UI::UITextureSpace::DisplayLinearSdr();
 };
 
-void FrameSequenceRecorder::RegisterHandlers(EditorDebugServer& server, EditorApplication& app)
+void FrameSequenceRecorder::RegisterHandlers(EditorDebugServer& server, EditorApplication& app, bool uiReplay)
 {
     auto recorder = std::make_shared<FrameSequenceRecorder>(server, app);
+    recorder->m_UiReplay = uiReplay;
+    // Hold the animation clock from launch so shader compilation and scene loading cannot shift the first gust.
+    const char* hold = std::getenv("GE_HOLD_CAPTURE_CLOCK");
+    recorder->m_HoldAnimation = !uiReplay && hold && std::string_view(hold) == "1";
+    if (recorder->m_HoldAnimation)
+        Time::SetDeterministicStep(0.0f);
     server.RegisterHandler("start_frame_recording", [recorder](const EditorDebugServer::RequestContext& request)
                            { return recorder->Start(request.params); });
     server.RegisterHandler("stop_frame_recording", [recorder](const EditorDebugServer::RequestContext& request)
                            { return recorder->Stop(request.id); });
+    server.SetPrimaryFrameCallbacks([recorder] { return recorder->WantsFrame(); },
+                                    [recorder](bool rendered) { recorder->OnFrame(rendered); });
 }
 
 // Runs on a job worker: writes one encoded RGBA8 readback as PNG or raw bytes.
@@ -169,6 +186,14 @@ json FrameSequenceRecorder::Start(const json& params)
         frameRate = it->get<double>();
     }
 
+    if (params.contains("fixedStep") && !params.at("fixedStep").is_boolean())
+        return Editor::RefuseRequest("fixedStep must be true or false.");
+    const bool fixedStep = params.value("fixedStep", false);
+    if (fixedStep && frameRate < 1.0)
+        return Editor::RefuseRequest("For fixedStep, set frameRate between 1 and 240.");
+    if (fixedStep && (m_UiReplay || m_App.IsFixedFrameRateEnabled() || MovieCapturing()))
+        return Editor::RefuseRequest("A replay or movie controls the clock. Stop it before a fixed-step recording.");
+
     std::filesystem::path directory =
         Editor::CaptureOutputDirectory() / ("frames_" + std::to_string(++m_RecordingSequence));
     std::error_code error;
@@ -182,71 +207,119 @@ json FrameSequenceRecorder::Start(const json& params)
     m_Format = format == "raw" ? Editor::FrameFileFormat::Raw : Editor::FrameFileFormat::Png;
     m_FrameWidth = 0;
     m_FrameHeight = 0;
-    m_Recording.emplace(maxFrames, m_Format, frameRate);
+    m_Recording.emplace(maxFrames, m_Format, frameRate, fixedStep);
+    if (fixedStep)
+    {
+        // The current frame already has its delta. Start reading on the next application tick.
+        m_StepOrigin = m_App.GetFrameCount();
+        m_App.SetFixedFrameRate(frameRate);
+    }
     m_App.SetFrameRateCap(m_Recording->PresentCapFps());
     m_StartTime = std::chrono::steady_clock::now();
-    m_FinishedReply.reset();
-    QueueRenderPhase();
+    m_Reply = std::make_shared<json>(nullptr);
+    m_StopRequested = false;
     LOG_INFO("Frame recording: started, target={}, format={}, maxFrames={}, frameRate={}, folder={}", target, format,
              maxFrames, frameRate, m_Directory.string());
     return json{{"directory", m_Directory.string()},
                 {"target", target},
                 {"format", format},
                 {"maxFrames", maxFrames},
-                {"frameRate", frameRate}};
+                {"frameRate", frameRate},
+                {"fixedStep", fixedStep}};
 }
 
 json FrameSequenceRecorder::Stop(const std::string& requestId)
 {
-    if (!m_Recording && !m_FinishedReply)
-        return Editor::RefuseRequest("No frame recording is running. Call start_frame_recording first.");
-    if (m_Recording)
+    if (!m_Reply || m_StopRequested)
+        return Editor::RefuseRequest("No frame recording is waiting for a stop request. Call start_frame_recording first.");
+    m_StopRequested = true;
+    if (!m_Recording)
+        return std::move(*m_Reply);
+
+    // Update has already advanced this tick. A fixed take includes it, if a slot is free, before releasing the clock.
+    if (!m_StepOrigin || SimulationStep() == 0)
     {
         m_Recording->Stop();
-        m_App.SetFrameRateCap(m_Recording->PresentCapFps());
+        ReleaseFixedStep();
+        m_App.SetFrameRateCap(0.0);
     }
     m_Server.EnqueueDeferredResponse(
-        requestId, [self = shared_from_this()](json& outResult) { return self->PollStop(outResult); },
+        requestId, [reply = m_Reply](json& outResult) {
+            if (reply->is_null())
+                return false;
+            outResult = std::move(*reply);
+            return true;
+        },
         kStopPollBudget);
     return EditorDebugServer::DeferredMarker();
 }
 
-void FrameSequenceRecorder::QueueRenderPhase()
+bool FrameSequenceRecorder::MovieCapturing() const
 {
-    if (m_RenderPhaseQueued)
-        return;
-    m_RenderPhaseQueued = true;
-    m_Server.EnqueueRenderCallback([self = shared_from_this()] { self->OnRenderPhase(); });
+    return std::ranges::any_of(m_App.m_Windows, [](const auto& window) {
+        return window && window->gameView && window->gameView->GetMovieCapture().IsCapturing();
+    });
 }
 
-// Runs once per rendered frame while a recording is on. The server runs a callback queued
-// from inside a callback on the next frame, so the re-queue below records every frame.
-void FrameSequenceRecorder::OnRenderPhase()
+void FrameSequenceRecorder::ReleaseFixedStep()
 {
-    m_RenderPhaseQueued = false;
+    if (!m_StepOrigin)
+        return;
+    m_StepOrigin.reset();
+    if (!MovieCapturing())
+        m_App.ClearFixedFrameRate();
+    m_App.SetFrameRateCap(0.0);
+    Time::SetDeterministicStep(m_HoldAnimation ? std::optional<float>(0.0f) : std::nullopt);
+}
+
+uint64_t FrameSequenceRecorder::SimulationStep() const
+{
+    return m_StepOrigin ? m_App.GetFrameCount() - *m_StepOrigin : 0;
+}
+
+bool FrameSequenceRecorder::WantsFrame() const
+{
+    return m_Recording && m_Recording->WantsFrame(SimulationStep());
+}
+
+void FrameSequenceRecorder::OnFrame(bool primaryRendered)
+{
     if (!m_Recording)
         return;
 
-    PollReadbacks();
-    PollEncodes();
-    if (m_Recording->IsCapturing())
-        CaptureThisFrame();
-    if (m_Recording->TakeDropNoticeDue(MsSinceStart()))
-        LOG_WARNING("Frame recording: {} frames dropped so far; the readback or the encode did not keep up",
-                    m_Recording->GetSummary().Dropped);
-
-    if (m_Recording->IsCapturing() || !m_Recording->IsDrained())
+    auto collect = [this] {
+        PollReadbacks();
+        PollEncodes();
+    };
+    auto capture = [this] { CaptureThisFrame(); };
+    const auto deadline = std::chrono::steady_clock::now() + Editor::kFrameRecordingBacklogTimeout;
+    auto waitForBacklog = [this, deadline] {
+        if (!m_StopRequested)
+            return WaitForBacklog(deadline);
+        // Another wait would delay the reply of the stop, so the recording ends at the step before.
+        m_Recording->Stop();
+        return true;
+    };
+    m_Recording->Tick(SimulationStep(), primaryRendered, collect, capture, waitForBacklog);
+    if (m_StepOrigin)
     {
-        QueueRenderPhase();
-        return;
+        if (m_StopRequested || MovieCapturing())
+            m_Recording->Stop();
+        if (!m_Recording->IsCapturing())
+            ReleaseFixedStep();
+        else if (SimulationStep() == 0)
+            Time::SetDeterministicStep(static_cast<float>(1.0 / m_App.GetFixedFrameRate()));
     }
-    Finish();
+    if (m_Recording->TakeDropNoticeDue(MsSinceStart()))
+        LOG_WARNING("Frame recording: {} frames dropped so far (missing view, readback or encode backlog)",
+                    m_Recording->GetSummary().Dropped);
+    // Work that outlasted the wait may never finish, so the stop reply does not wait for it.
+    if (!m_Recording->IsCapturing() && (m_Recording->IsDrained() || !m_Recording->GetError().empty()))
+        Finish();
 }
 
 void FrameSequenceRecorder::CaptureThisFrame()
 {
-    if (m_App.m_Windows.empty() || !m_App.m_Windows[0] || !m_App.m_Windows[0]->renderCtx)
-        return;
     auto& window = *m_App.m_Windows[0];
     auto* device = window.renderCtx->GetDevice();
     auto* frame = window.rg2Capture.frame;
@@ -256,7 +329,8 @@ void FrameSequenceRecorder::CaptureThisFrame()
     if (!recorded)
         return;
 
-    const auto index = m_Recording->OnFramePresented(window.rg2Capture.frameIndex, MsSinceStart());
+    const auto index = m_Recording->OnFramePresented(window.rg2Capture.frameIndex, MsSinceStart(), SimulationStep(),
+                                                     Time::GetCumulativeSeconds());
     if (!index)
         return;
     const auto presentedFormat = device->GetWindowTargetSwapchainFormat(window.renderCtx->GetWindowTarget());
@@ -338,6 +412,23 @@ void FrameSequenceRecorder::PollEncodes()
     }
 }
 
+// Blocks until the oldest readback of a full ring is ready, or for one poll interval. False after the deadline.
+bool FrameSequenceRecorder::WaitForBacklog(std::chrono::steady_clock::time_point deadline)
+{
+    const auto remaining = deadline - std::chrono::steady_clock::now();
+    if (remaining <= std::chrono::steady_clock::duration::zero())
+        return false;
+    Editor::HangWatchdogPhase watchdogPhase("FrameRecording.WaitForBacklog");
+    // The frame of each readback in flight is already submitted, so the wait needs no later frame.
+    const auto timeoutNs = static_cast<uint64_t>(std::chrono::nanoseconds(remaining).count());
+    // The last poll read each finished readback. A finished one that is left cannot be mapped, so the wait sleeps.
+    const bool readbackPending = m_Readbacks.size() >= Editor::kFrameRecordingMaxReadbacks &&
+                                 !m_Readbacks.front().Ticket->WaitUntilReady(0);
+    if (!readbackPending || !m_Readbacks.front().Ticket->WaitUntilReady(timeoutNs))
+        Platform::SleepPrecise(kBacklogPollInterval);
+    return true;
+}
+
 void FrameSequenceRecorder::SubmitEncode(const PendingReadback& pending, Rendering::ViewReadbackResult&& readback)
 {
     m_FrameWidth = readback.width;
@@ -350,37 +441,26 @@ void FrameSequenceRecorder::SubmitEncode(const PendingReadback& pending, Renderi
     m_Encodes.push_back(PendingEncode{pending.Index, std::move(job), std::move(outcome)});
 }
 
-bool FrameSequenceRecorder::PollStop(json& outResult)
-{
-    if (m_Recording)
-    {
-        PollReadbacks();
-        PollEncodes();
-        if (!m_Recording->IsDrained())
-            return false;
-        Finish();
-    }
-    outResult = m_FinishedReply.value_or(Editor::RefuseRequest("Another stop_frame_recording call took this recording's reply."));
-    m_FinishedReply.reset();
-    return true;
-}
-
 void FrameSequenceRecorder::Finish()
 {
     const auto summary = m_Recording->GetSummary();
     const std::filesystem::path listingPath = m_Directory / kListingFileName;
-    std::ofstream listing(listingPath, std::ios::binary);
-    listing << m_Recording->BuildListing();
-    listing.close();
+    const bool listingWritten = m_Recording->WriteListing([&](const std::string& listing) {
+        std::ofstream file(listingPath, std::ios::binary);
+        file << listing;
+        file.close();
+        return static_cast<bool>(file);
+    });
 
     const double seconds = summary.DurationMs / 1000.0;
     json reply{{"directory", m_Directory.string()},
                {"listing", listingPath.string()},
-               {"listingWritten", static_cast<bool>(listing)},
+               {"listingWritten", listingWritten},
                {"target", m_Target == RecordingTarget::Window ? "window" : "viewport"},
                {"format", m_Format == Editor::FrameFileFormat::Raw ? "raw" : "png"},
                {"width", m_FrameWidth},
                {"height", m_FrameHeight},
+               {"fixedStep", m_Recording->IsFixedStep()},
                {"presented", summary.Presented},
                {"written", summary.Written},
                {"skipped", summary.Skipped},
@@ -391,13 +471,22 @@ void FrameSequenceRecorder::Finish()
                {"writtenFps", seconds > 0.0 ? summary.Written / seconds : 0.0},
                {"encodeMsMean", summary.EncodeMsMean},
                {"encodeMsMax", summary.EncodeMsMax}};
+    if (m_Recording->IsFixedStep())
+        reply["simulationSteps"] = m_Recording->TicksTaken();
+    // A recording that ended early refuses its stop request, so no caller takes it for a whole one.
+    if (const std::string& error = m_Recording->GetError(); !error.empty())
+    {
+        LOG_ERROR("Frame recording: {}", error);
+        reply.erase("listing");
+        reply = Editor::RefuseRequest(error, std::move(reply));
+    }
     LOG_INFO("Frame recording: stopped, {} presented, {} written, {} dropped, {} failed, folder={}",
              summary.Presented, summary.Written, summary.Dropped, summary.Failed, m_Directory.string());
     m_App.SetFrameRateCap(m_Recording->PresentCapFps());
     m_Readbacks.clear();
     m_Encodes.clear();
     m_Recording.reset();
-    m_FinishedReply = std::move(reply);
+    *m_Reply = std::move(reply);
 }
 
 double FrameSequenceRecorder::MsSinceStart() const

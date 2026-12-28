@@ -150,6 +150,17 @@ A statement on a tinted plate, with up to two actions that resolve it and an opt
 
 The panel finds the notice by its id after the layout loads and binds the buttons with `SetAction`, `SetSecondAction` and `SetDismiss`. Do not copy the notice's look into a panel's own stylesheet.
 
+### Status dots
+
+A small round mark for the state of a setup or a check: idle (gray), running (blue), ready (green), warning (amber) or failed (red), in the colors of the setup step marks. Tag: `StatusDot`. Always say the state in words too, beside the dot or in a tooltip: a color alone does not tell every user the state.
+
+```xml title="A status dot beside its words"
+<StatusDot id="SetupDot" />
+<Label id="SetupState" text="Ready" />
+```
+
+The panel finds the dot by its id and sets its state with `SetState`.
+
 ### Boolean controls
 
 Checkboxes for explicit choices, toggles for switch-like state. Classes: `checkbox`, `toggle`, `inspector-toggle`.
@@ -250,6 +261,8 @@ Escape during a drag cancels the drag, and so does a disable of the slider befor
 
 Collapsible sections and grouped disclosure. Controls and classes: `Foldout`, `Accordion`, `inspector-section`.
 
+`Foldout::SetHeaderBadge(text, tooltip, kind)` shows a status pill after the title, in the `Neutral`, `Info`, `Success` or `Warning` tone; `SetTitleTooltip` puts a tooltip on the title, for a title that the header cuts.
+
 ```xml title="An accordion with one section open at a time"
 <Accordion id="SettingsGroups" mode="exclusive" />
 ```
@@ -334,7 +347,7 @@ Shared color selection, popups, swatches, and live preview/apply flows. Names: `
 ctx.OpenColorPickerWindow(initialColor, intensity, callbacks);
 ```
 
-Use preview/commit semantics: live while dragging, commit on apply/final change.
+Use preview/commit semantics: live while dragging, commit on apply/final change. In a component inspector, the window closes by itself when its entity is gone, another scene opens, or Play begins or ends. A row that edits an asset file sets `ColorPickerCallbacks::editsAsset`, and its window stays open.
 
 ### Scene View widgets
 

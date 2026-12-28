@@ -153,8 +153,8 @@ void QueueStoreRead(const PageFetchHolder& holder, FileSystem::FileReadQueue& re
         holder.End({}, true);
         return;
     }
-    // The fetch holds the store, so the store's path stays in place until the continuation runs.
-    fetch.Read = FileSystem::FileRead{&store.File(), store.BaseOffset() + entry->Offset, store.Layout().StoredBytes(*entry)};
+    // The fetch holds the store, so the store's path and packed entry stay in place until the continuation runs.
+    fetch.Read = store.PageRead(*entry);
     reads.Submit({&fetch.Read, 1}, {&fetch.ReadResult, 1}, JobSystem::JobPriority::Background, fetch.Cancel,
                  [holder]() { DecodeStoreRead(holder); });
 }

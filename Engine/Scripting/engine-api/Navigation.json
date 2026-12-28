@@ -1,7 +1,7 @@
 {
   "format": 1,
   "name": "Navigation",
-  "hash": "0x0ea1cdcabbc21084",
+  "hash": "0x986aa86d40c50a8e",
   "constants": [],
   "enums": [
     {
@@ -9,7 +9,7 @@
       "name": "AgentState",
       "cpp": "GameEngine::Navigation::AgentState",
       "header": "PathfindingECS/NavigationScriptApi.h",
-      "line": 22,
+      "line": 23,
       "doc": "Where an agent's order stands.",
       "underlying": "UInt8",
       "values": [
@@ -40,7 +40,7 @@
       "name": "StatusReason",
       "cpp": "GameEngine::Navigation::StatusReason",
       "header": "PathfindingECS/NavigationScriptApi.h",
-      "line": 42,
+      "line": 46,
       "doc": "Why an agent waits or failed. None while it walks, has arrived or has no order, and while its order waits only for its path.",
       "underlying": "UInt8",
       "values": [
@@ -71,6 +71,10 @@
         {
           "name": "DynamicBody",
           "value": 6
+        },
+        {
+          "name": "BlockedByAgent",
+          "value": 7
         }
       ]
     }
@@ -82,7 +86,7 @@
       "name": "ClearDestination",
       "cpp": "GameEngine::Navigation::ClearDestination",
       "header": "PathfindingECS/NavigationScriptApi.h",
-      "line": 92,
+      "line": 99,
       "doc": "Stops the entity's NavigationAgent where it stands and drops its order: the agent is Idle.",
       "thread": "main",
       "context": "ECS::World",
@@ -101,7 +105,7 @@
       "name": "GetStatus",
       "cpp": "GameEngine::Navigation::GetStatus",
       "header": "PathfindingECS/NavigationScriptApi.h",
-      "line": 98,
+      "line": 105,
       "doc": "The order of the entity's NavigationAgent. Idle, with Reason None, when it has no order or the entity has no agent. Read it each frame: an order is solved on a later frame than the one that gave it.",
       "thread": "main",
       "context": "ECS::World",
@@ -121,7 +125,7 @@
       "name": "MarkDirty",
       "cpp": "GameEngine::Navigation::MarkDirty",
       "header": "PathfindingECS/NavigationScriptApi.h",
-      "line": 111,
+      "line": 118,
       "doc": "Rebakes the tiles under the box from `min` to `max` (exact world positions, any corner order; X and Z only) for geometry that a game placed or moved. Terrain and carving obstacles need no call. A few tiles rebake each frame; the old tiles serve until then. Returns false unless the entity has a Mesh-mode NavigationSurface.",
       "thread": "main",
       "context": "ECS::World",
@@ -148,7 +152,7 @@
       "name": "RequestBake",
       "cpp": "GameEngine::Navigation::RequestBake",
       "header": "PathfindingECS/NavigationScriptApi.h",
-      "line": 105,
+      "line": 112,
       "doc": "Asks the entity's NavigationSurface to bake again from the current terrain, static collider shapes and mesh renderers. The bake starts on the next frame; a mesh keeps its current tiles until each new one is built. Returns false when the entity has no NavigationSurface.",
       "thread": "main",
       "context": "ECS::World",
@@ -167,7 +171,7 @@
       "name": "SetDestination",
       "cpp": "GameEngine::Navigation::SetDestination",
       "header": "PathfindingECS/NavigationScriptApi.h",
-      "line": 88,
+      "line": 95,
       "doc": "Orders the entity's NavigationAgent to walk to `worldPoint` (an exact world position), in place of any order it has. The agent walks on the surface its Surface names, or on the only surface in the scene when Surface is empty. The order is always stored: GetStatus says, on this frame and later ones, whether it waits, walks, arrived or failed, and why. The destination moves onto the walkable ground under or beside it; when there is none within 5 m above or below and twice the agent's Radius across, the order fails with DestinationOffSurface. Returns false only when the entity has no NavigationAgent.",
       "thread": "main",
       "context": "ECS::World",
@@ -193,13 +197,14 @@
       "name": "AgentStatus",
       "cpp": "GameEngine::Navigation::AgentStatus",
       "header": "PathfindingECS/NavigationScriptApi.h",
-      "line": 67,
+      "line": 74,
       "doc": "An agent's order: where it stands, why it waits or failed, whether its path ends short of the destination, and how many surface tiles it waits for.",
       "size": 8,
       "align": 4,
       "fields": [
         {
           "name": "State",
+          "doc": "Where the order stands.",
           "kind": "Enum",
           "type": "Navigation.AgentState",
           "offset": 0,
@@ -207,6 +212,7 @@
         },
         {
           "name": "Reason",
+          "doc": "Why the order waits or failed; None otherwise.",
           "kind": "Enum",
           "type": "Navigation.StatusReason",
           "offset": 1,
@@ -214,12 +220,14 @@
         },
         {
           "name": "PartialPath",
+          "doc": "The path ends at the reachable point nearest the destination, not at the destination.",
           "kind": "Bool",
           "offset": 2,
           "default": "false"
         },
         {
           "name": "PendingTiles",
+          "doc": "The surface tiles left to bake while the order waits with SurfaceNotBaked; 0 otherwise, and 0 while the bake does not know its tile count yet (it waits for data, or measures fitted bounds).",
           "kind": "UInt32",
           "offset": 4,
           "default": "0"

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Events/Event.h"
 #include "Types/FlatMap.h"
 #include "Types/StringId.h"
 #include "UI/Controls/Button.h"
@@ -44,7 +45,7 @@ class ToolbarDragDrop
     void Setup(UIElement* ghostRoot, const std::vector<ContainerConfig>& containers,
                UIElement* searchRoot = nullptr);
 
-    // Restore saved button order from SettingsStore.
+    // Restore saved button order from SettingsStore, and again after a repair of the preferences.
     // searchRoot must reach the containers (same rule as Setup).
     void LoadButtonOrder(UIElement* searchRoot, const std::vector<ContainerConfig>& containers);
 
@@ -85,6 +86,11 @@ class ToolbarDragDrop
         std::vector<std::string> Ids;
     };
     FlatMap<std::string, DefaultOrder> m_DefaultOrders;
+
+    // The arguments of the last LoadButtonOrder.
+    UIElement::WeakRef<> m_OrderRoot;
+    std::vector<ContainerConfig> m_OrderContainers;
+    EventSubscription m_PreferencesRepaired;
 
     // Drag state. The containers are weak for the same reason as ResolvedContainer: a
     // hot reload in the middle of a drag, or before the posted drop action runs, can

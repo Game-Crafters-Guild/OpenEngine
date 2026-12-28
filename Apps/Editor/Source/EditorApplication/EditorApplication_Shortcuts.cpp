@@ -4,7 +4,7 @@
 #include "EditorPanelManager.h"
 #include "EditorWindowBootstrap.h"
 #include "Input/InputSystem.h"
-#include "UI/Interaction/FocusQueries.h"
+#include "UI/Interaction/InputQueries.h"
 #include "UI/UIManager.h"
 
 namespace GameEngine

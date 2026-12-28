@@ -97,9 +97,8 @@ BufferResidencyPolicy PolicyBeforeThisBranch(uint32_t bufferUsage, bool isIntegr
     return policy;
 }
 
-// Every usage mask a mesh pool is created with (MeshGPURegistry.cpp,
-// CreateBucketStreamPool): vertex or index, plus the device-address /
-// AS-build-input pair added when ray query is available.
+// The mesh-pool usage masks without Storage (MeshGPURegistry.cpp, CreateBucketStreamPool): vertex or index, plus the
+// device-address / AS-build-input pair added when ray query is available.
 const std::vector<uint32_t> kMeshPoolUsages = {kVertex,
                                                kIndex,
                                                kVertex | kDeviceAddress | kAsBuildInput,
@@ -378,13 +377,13 @@ TEST(BufferResidency, FullyHostWritableDeviceLocalPredicate)
 // keeps every other device byte-identical.
 TEST(BufferResidency, DeviceLocalPreferredUploadIsGrantedOnlyWhenTheWindowIsTheHeap)
 {
-    // The mesh-pool usage masks CreateBucketStreamPool actually sets — vertex or
-    // index, plus the device-address / AS-build-input pair a pool carries when
-    // ray query is available — and one transfer-dst variant that no pool sets
-    // today, so the arm stays pinned if a pool ever gains that bit.
+    // Every usage mask that CreateBucketStreamPool sets: vertex or index, Storage on the pools that compute skinning reads,
+    // and the device-address / AS-build-input pair under ray query. kVertex | kTransferDst pins a bit that no pool sets.
     const std::vector<uint32_t> poolUsages = {kVertex,
+                                              kVertex | kStorage,
                                               kIndex,
                                               kVertex | kDeviceAddress | kAsBuildInput,
+                                              kVertex | kStorage | kDeviceAddress | kAsBuildInput,
                                               kIndex | kDeviceAddress | kAsBuildInput,
                                               kVertex | kTransferDst};
 

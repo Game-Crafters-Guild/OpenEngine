@@ -12,7 +12,7 @@ One rule for the sources a desktop export compiles: the engine owns the default 
 | Tree | Owner | What export does with it |
 |---|---|---|
 | `<project>/.Build/Player/Source` | Engine | Written and refreshed on every export from the SDK template set. Changed files are rewritten, newly listed companions are added, unchanged files are left alone. |
-| `<project>/Assets/Source` | Project | Read only. A `main.cpp` or `PlayerApplication.cpp` here selects the application and suppresses the generated default entirely. Other files there join the source list as helpers. |
+| `<project>/Assets/Source` | Project | Read only. A `main.cpp` or `PlayerApplication.cpp` here selects the application and suppresses the generated default entirely. Other files there join the source list as helpers. A Source folder or an entry in it that cannot be read refuses the build, and the refusal names the path. |
 | `<project>/Assets` (everything else) | Project | Compiled into the native user module and shipped through native module staging. Never linked into the Player a second time. |
 
 ## One manifest, two consumers

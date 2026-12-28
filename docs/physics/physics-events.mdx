@@ -16,7 +16,7 @@ If you want “tell me when **this sword** hits something” (or “when **this 
 - `PhysicsECS/PhysicsEntityEventCallbacks.h`
 - `GameEngine::PhysicsECS::PhysicsEntityEventCallbacks`
 
-This avoids iterating/buffering every collision each frame, and **only enables backend event generation when something is subscribed**.
+This avoids iterating/buffering every collision each frame. Your callback runs only for the events of its entity.
 
 ### Example: sword hit detection (solid contact Begin/End)
 
@@ -84,6 +84,17 @@ PhysicsEntityEventCallbacks::SubscribeTriggerExit(
 - `PhysicsECS` reserves backend `BodySettings.userData` for the body's **entity handle**, stored as `EntityHandle::Bits()`.
 - The Physics backend emits events containing `userDataA/userDataB`, which PhysicsECS converts back with `ECS::EntityHandle::FromBits`.
 
+## The order of events
+
+The events of a step arrive before the events of the next step. Inside one step, the order is not fixed. The physics step runs on several threads, so the same scene can give the events of a step in a different order in each run. This is true for the callbacks and for the buffers below.
+
+Some games need the same result in each run, for example a multiplayer game in which each computer runs the same simulation. In such a game, the result must not depend on the order inside a step. There are two ways:
+
+- Add up the damage of the step in whole numbers. A sum of `float32` values can change with their order.
+- Copy the events of the step and sort them by a value that is the same in each run, such as an id that your game gives to each entity. The buffers below hold up to 256 events of a step and 256 of a frame, and drop the others. So sort the events of a buffer only when a step has fewer.
+
+Two entities can touch in more than one place, for example when one is a mesh or has several shapes. Inside one step, the end of one contact can come before or after the begin of another contact between the same two entities. To know whether two entities touch, count up at each begin and down at each end. Do not keep only a yes or no.
+
 ## Buffered events (optional, “listen to everything”)
 
 If you want to consume **all** contacts/triggers in a world (for analytics/debugging/global gameplay), you can opt into ECS buffers:
@@ -93,11 +104,16 @@ If you want to consume **all** contacts/triggers in a world (for analytics/debug
 
 `PhysicsEventsSystem` routes physics callbacks into these buffers **only if both components exist on the same entity in the world**.
 
+Each buffer exposes two arrays matched to the reader's cadence:
+
+- **Frame-cadence readers** (`events[0..count)`): accumulate all contacts/triggers produced across every simulation step in the current render frame. Cleared once per frame in `PhysicsInitSystem`, so a 0-step frame sees 0 events and a multi-step frame sees every step's events once.
+- **Simulation-cadence readers** (`stepEvents[0..stepCount)`): hold only the contacts/triggers produced by the previous simulation step. Cleared in `PhysicsEventsSystem` right before each `PhysicsStep` (after simulation scripts run), and preserved across 0-step frames, so a simulation system that runs in every step reads each step's events exactly once. A reader of `stepEvents` must run in every step: at `EveryNRuns(3)` it misses the events of two steps in three, and a rate above the step rate reads the same events twice.
+
 ### Reading buffered events in ECS systems
 
 ### Find the singleton buffers
 
-In a gameplay system you typically do:
+In a frame-cadence gameplay system, read `events[0..count)` (or `stepEvents[0..stepCount)` inside a simulation-cadence system):
 
 ```cpp title="Find the event buffers"
 auto q = world.Query<
@@ -183,9 +199,9 @@ PhysicsEntityEventCallbacks::SubscribeContactBegin(
 
 ## “Listen to every collision in the world”
 
-This is supported and cheap **only when enabled**:
-- If no listeners/buffers are active, the backend does not record events.
-- If enabled, cost is proportional to the number of contacts/triggers that occur.
+This is supported. The cost is proportional to the number of contacts/triggers that occur:
+- The backend records the contacts of each step in every case, also when no listener or buffer is active.
+- A listener or a buffer adds its own work for each event.
 
 In ECS, “listen to every collision” just means iterating the buffers without filtering.
 

@@ -21,6 +21,7 @@
 #include "PhysicsECS/Systems/PhysicsWritebackSystem.h"
 #include "PlayMode/PlayModeManager.h"
 #include "Scripting/ManagedSystemBridge.h"
+#include "TestUserSystem.h"
 #include "UndoRedo/UndoRedoService.h"
 
 using GameEngine::ApplicationConfig;
@@ -93,7 +94,6 @@ class PlayModeDeltaProbe final : public GameEngine::NativeScripting::IUserSystem
         LastDelta = dt;
     }
     void OnDestroy(GameEngine::ECS::World&) override {}
-    const char* Name() const override { return "PlayModeDeltaProbe"; }
 
     int UpdateCount = 0;
     float LastDelta = -1.0f;
@@ -238,20 +238,31 @@ TEST_F(PlayModePauseTests, PlayEnablesTheBridgeAndPauseAndStopTurnItOff)
     playMode.EnterPlayMode();
     ASSERT_EQ(playMode.GetState(), PlayModeState::Play);
     const GameEngine::ECS::ISystem* bridge = systems->GetSystem<GameEngine::ManagedSystemBridge>();
+    const GameEngine::ECS::ISystem* simBridge = systems->GetSystem<GameEngine::ManagedSimulationBridge>();
     ASSERT_NE(bridge, nullptr) << "Play runs the C# systems in the frame's system pass, as the Player does";
+    ASSERT_NE(simBridge, nullptr) << "Play binds ManagedSimulationBridge for fixed-step C# systems";
     EXPECT_TRUE(bridge->IsEnabled());
+    EXPECT_TRUE(simBridge->IsEnabled());
+    ASSERT_TRUE(world->GetSimulationClock().SetDriftDilation(1.25));
     playMode.TogglePause();
     EXPECT_FALSE(bridge->IsEnabled()) << "a C# system would write over an edit made while paused";
+    EXPECT_FALSE(simBridge->IsEnabled()) << "fixed-step C# systems also pause with Play";
     playMode.TogglePause();
     EXPECT_TRUE(bridge->IsEnabled()) << "resume restarts the C# systems";
+    EXPECT_TRUE(simBridge->IsEnabled()) << "resume restarts fixed-step C# systems";
     const auto systemCount = systems->GetSequentialSystemCount();
     playMode.ExitPlayMode();
     EXPECT_FALSE(RunsNow(*bridge)) << "the C# systems do not run in edit mode";
+    EXPECT_FALSE(RunsNow(*simBridge)) << "fixed-step C# systems do not run in edit mode";
+    EXPECT_DOUBLE_EQ(world->GetSimulationClock().GetDriftDilation(), 1.0)
+        << "ExitPlayMode restores simulation clock drift dilation";
 
     playMode.EnterPlayMode();
     EXPECT_EQ(systems->GetSystem<GameEngine::ManagedSystemBridge>(), bridge) << "the next Play uses the same bridge";
+    EXPECT_EQ(systems->GetSystem<GameEngine::ManagedSimulationBridge>(), simBridge);
     EXPECT_EQ(systems->GetSequentialSystemCount(), systemCount) << "a second bridge ticks the C# systems twice a frame";
     EXPECT_TRUE(bridge->IsEnabled());
+    EXPECT_TRUE(simBridge->IsEnabled());
     playMode.ExitPlayMode();
 }
 
@@ -275,7 +286,7 @@ TEST_F(PlayModePauseTests, PlayModeTickPassesWorldGameplayDeltaToNativeUserSyste
 
     GameEngine::NativeScripting::ClearUserSystems();
     PlayModeDeltaProbe probe;
-    ASSERT_TRUE(GameEngine::NativeScripting::RegisterUserSystem(&probe));
+    const GameEngine::NativeScripting::ScopedUserSystem registration(probe, {.Name = "PlayModeDeltaProbe"});
 
     playMode.EnterPlayMode();
     ASSERT_EQ(playMode.GetState(), PlayModeState::Play);

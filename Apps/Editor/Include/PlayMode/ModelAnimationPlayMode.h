@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Components/HierarchyQueries.h"
+
 namespace GameEngine::ECS
 {
 class World;
@@ -17,6 +19,9 @@ namespace GameEngine::Editor
 // forces rest state (clip index 0, paused). An explicit clip source still
 // loading leaves a deferred initial command; permanent failures remain at rest.
 void ApplyAnimatorOnEnterPlayMode(ECS::World& world);
-void ApplyAnimatorOnEnterPlayMode(ECS::World& world, AssetManager& assetManager);
+// The same with the caller's parent index. It reads every pose subtree before the first start, and shows the first
+// frame of the timelines after the last one, so the index builds at most twice, however many animators start.
+void ApplyAnimatorOnEnterPlayMode(ECS::World& world, AssetManager& assetManager,
+                                  Components::ParentRelationIndex& parentIndex);
 
 } // namespace GameEngine::Editor

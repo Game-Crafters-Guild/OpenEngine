@@ -1,8 +1,8 @@
 // Covers the inheritance-based component detection (--detect-base ComponentBase), used to
 // auto-register user components declared as `struct X : ECS::ComponentBase { ... }` with no
 // macro. Detection = the struct's base-clause has a base whose simple name matches.
-#include "ComponentScanner.h"
 #include "StructParser.h"
+#include "TypeHierarchy.h"
 
 #include <gtest/gtest.h>
 
@@ -48,19 +48,4 @@ TEST(BaseDetection, PlainStructHasNoBases)
     const std::vector<ParsedStruct> structs = StructParser::Parse("struct Plain { float X; };", warnings);
     ASSERT_EQ(1u, structs.size());
     EXPECT_EQ("", structs[0].Bases);
-}
-
-// InheritingStructNames backs the .cpp diagnostic: a macro-free component authored in a .cpp
-// (not a header) can't be reflected, so the scanner names it for a build warning.
-TEST(BaseDetection, InheritingStructNamesFindsInheritorsForWarning)
-{
-    const char* src = "namespace game { struct Speed : ECS::ComponentBase { float V; }; }\n"
-                      "struct Plain { int X; };\n"
-                      "struct Mana : public ECS::ComponentBase { float M; };";
-    EXPECT_EQ((std::vector<std::string>{"Speed", "Mana"}), InheritingStructNames(src, "ComponentBase"));
-}
-
-TEST(BaseDetection, InheritingStructNamesEmptyWhenNoneInherit)
-{
-    EXPECT_TRUE(InheritingStructNames("struct A { int X; }; struct B : public Other { int Y; };", "ComponentBase").empty());
 }

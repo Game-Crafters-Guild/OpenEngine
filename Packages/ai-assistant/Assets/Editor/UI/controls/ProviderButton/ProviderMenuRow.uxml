@@ -1,0 +1,8 @@
+<!-- One provider of the provider menu: the chosen mark, the state dot, the name and the state word.
+     The classes are the contract with ProviderMenu.cpp; ProviderButton.css styles them. -->
+<UIElement class="provider-menu-row">
+  <UIElement class="provider-menu-row-mark" />
+  <StatusDot class="provider-menu-row-dot" />
+  <Label class="provider-menu-row-label" />
+  <Label class="provider-menu-row-word" />
+</UIElement>

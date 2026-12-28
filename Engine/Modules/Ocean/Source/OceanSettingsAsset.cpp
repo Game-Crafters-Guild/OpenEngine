@@ -1,8 +1,9 @@
 #include "Ocean/OceanSettingsAsset.h"
 
+#include "FileSystem/FileSystem.h"
+
 #include <algorithm>
 #include <cmath>
-#include <fstream>
 #include <nlohmann/json.hpp>
 
 namespace GameEngine::Ocean
@@ -104,14 +105,14 @@ bool OceanSettingsAsset::SaveJson(const std::filesystem::path& path, std::string
                        {"SoftChannelScale", Shadows.SoftChannelScale},
                        {"CascadeCount", Shadows.CascadeCount},
                        {"Resolution", Shadows.Resolution}};
-    std::ofstream stream(path, std::ios::trunc);
-    if (!stream)
+    // The whole text is made first, and a new file takes the place of the old one, so a write that fails keeps the old
+    // file whole.
+    if (!FileSystem::ReplaceFileContents(path, data.dump(2) + "\n"))
     {
-        SetOceanSettingsError(error, "failed to open ocean settings asset for writing");
+        SetOceanSettingsError(error, "failed to write ocean settings asset");
         return false;
     }
-    stream << data.dump(2) << '\n';
-    return static_cast<bool>(stream);
+    return true;
 }
 
 bool OceanSettingsAsset::ParseJson(std::string_view text, std::string* error)

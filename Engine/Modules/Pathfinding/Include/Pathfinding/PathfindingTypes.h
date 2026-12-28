@@ -15,6 +15,10 @@
 namespace GameEngine::Pathfinding
 {
 
+// Seconds an agent with an order waits for another agent with an order that stands on its destination. Then it arrives
+// short of the destination: on a grid surface in the cell before it, on a mesh surface beside that agent.
+inline constexpr float32 kDestinationHolderWaitSeconds = 3.0f;
+
 enum class PathStatus : uint8
 {
     Invalid,

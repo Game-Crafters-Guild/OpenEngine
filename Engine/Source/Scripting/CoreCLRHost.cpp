@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <unordered_set>
 #include <vector>
@@ -17,7 +18,10 @@
 #include <cstring> // strlen for UCO name lengths
 
 #include "Core/ApplicationPaths.h"
+#include "ECS/ModuleRegistration.h"
+#include "Platform/WideText.h"
 #include "Scripting/PathResolver.h"
+#include "Types/PathUtils.h"
 
 #include "Scripting/ScriptingABI.h"
 
@@ -32,26 +36,13 @@
 #endif
 #endif
 
-#if defined(PLATFORM_WINDOWS) && defined(NETHOST_AVAILABLE)
-static std::string Utf8FromWide(const std::wstring& w)
-{
-    if (w.empty())
-        return std::string();
-    int size = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
-    if (size <= 0)
-        return std::string();
-    std::string s((size_t)size, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), s.data(), size, nullptr, nullptr);
-    return s;
-}
-#endif
-
 #ifdef PLATFORM_WINDOWS
 static void Host_DebugWrite(const char* msg)
 {
     try
     {
-        const std::filesystem::path tracePath = GameEngine::ApplicationPaths::GetExecutableDirectory() / "coreclrhost-debug.txt";
+        const std::filesystem::path tracePath =
+            GameEngine::ApplicationPaths::GetExecutableDirectory() / GameEngine::ScriptingPaths::kHostTraceFileName;
         std::ofstream traceFile(tracePath, std::ios::app | std::ios::out);
         traceFile << msg << "\n";
     }
@@ -109,7 +100,7 @@ static std::vector<std::string> GetCoreBridgeAssemblyNameCandidates(const std::f
     std::vector<std::string> names;
     names.emplace_back("GameEngine.CoreBridge");
 
-    const std::string stem = bridgeAssemblyPath.stem().string();
+    const std::string stem = GameEngine::PathToUtf8(bridgeAssemblyPath.stem());
     if (!stem.empty() && stem != names.front())
         names.emplace_back(stem);
 
@@ -161,7 +152,7 @@ bool CoreCLRHost::Initialize(const std::filesystem::path& runtimeConfigPath)
     }
 
     Logger::Log::Info("Initializing CoreCLR Host");
-    Logger::Log::Info("Runtime config: {}", runtimeConfigPath.string());
+    Logger::Log::Info("Runtime config: {}", PathToNativeUtf8(runtimeConfigPath));
 
     // Avoid calling std::filesystem::absolute on an empty runtimeConfigPath
     // (it throws filesystem_error). This happens in stub builds where no
@@ -171,7 +162,7 @@ bool CoreCLRHost::Initialize(const std::filesystem::path& runtimeConfigPath)
 #ifdef PLATFORM_WINDOWS
     if (!runtimeConfigPath.empty())
     {
-        Host_DebugWrite((std::string("Initialize: runtimeconfig=") + std::filesystem::absolute(runtimeConfigPath).string()).c_str());
+        Host_DebugWrite((std::string("Initialize: runtimeconfig=") + PathToNativeUtf8(std::filesystem::absolute(runtimeConfigPath))).c_str());
     }
 #endif
 
@@ -561,7 +552,7 @@ bool CoreCLRHost::InitializeCoreBridge(const std::filesystem::path& coreBridgeAs
             if (!hrmPath.empty() && std::filesystem::exists(hrmPath))
             {
                 std::filesystem::path hrmDir = std::filesystem::absolute(hrmPath).parent_path();
-                std::string hrmDirUtf8 = hrmDir.string();
+                std::string hrmDirUtf8 = PathToNativeUtf8(hrmDir);
                 Host_DebugWrite("InitializeCoreBridge: calling SetHotReloadDirectory");
                 (void)setDir((void*)hrmDirUtf8.c_str(), (uint32)hrmDirUtf8.size());
             }
@@ -602,7 +593,7 @@ bool CoreCLRHost::InitializeCoreBridge(const std::filesystem::path& coreBridgeAs
                     // own candidates.
                     nativePathFs = SP::ResolveNativeLibraryDirectory();
                 }
-                nativePathUtf8 = std::filesystem::absolute(nativePathFs).string();
+                nativePathUtf8 = PathToNativeUtf8(std::filesystem::absolute(nativePathFs));
             }
 
             Host_DebugWrite("CoreCLRHost: registering engine instance synchronously");
@@ -777,7 +768,7 @@ bool CoreCLRHost::PreloadAndSwapFromPath(const std::filesystem::path& assemblyPa
     swapFn = reinterpret_cast<SwapFn>(tmp);
 
     // Call Preload with UTF-8 path to the compiled scripts assembly.
-    std::string pathUtf8 = assemblyPath.string();
+    std::string pathUtf8 = PathToNativeUtf8(assemblyPath);
     int32 preRc = -1;
     try
     {
@@ -799,7 +790,7 @@ bool CoreCLRHost::PreloadAndSwapFromPath(const std::filesystem::path& assemblyPa
     }
     if (preRc != 0)
     {
-        Logger::Log::Error("PreloadAssemblyContext failed: {} (path={})", preRc, assemblyPath.string());
+        Logger::Log::Error("PreloadAssemblyContext failed: {} (path={})", preRc, pathUtf8);
         m_LastManagedErrorCode = preRc;
         return false;
     }
@@ -807,6 +798,7 @@ bool CoreCLRHost::PreloadAndSwapFromPath(const std::filesystem::path& assemblyPa
     int32 swapRc = -1;
     try
     {
+        ECS::BeginManagedLoad();
         swapRc = swapFn();
     }
     catch (const std::exception& ex)
@@ -823,6 +815,8 @@ bool CoreCLRHost::PreloadAndSwapFromPath(const std::filesystem::path& assemblyPa
     }
     if (swapRc != 0)
     {
+        if (IsSwapRefused(swapRc))
+            ECS::CancelManagedLoad();
         Logger::Log::Error("SwapPreloadedContext failed: {}", swapRc);
         m_LastManagedErrorCode = swapRc;
         return false;
@@ -864,7 +858,7 @@ int32 CoreCLRHost::ResolveManagedUco(const std::filesystem::path& assemblyPath,
         // then bind the export there. Managed dependencies resolve into Default via
         // CoreBridge's Default-ALC Resolving handler, so generated [ModuleInitializer]
         // registrations and the code that consumes them share one set of statics.
-        const std::string pathKey = absPath.string();
+        const std::string pathKey = PathToNativeUtf8(absPath);
         bool needsLoad = false;
         {
             std::lock_guard<std::mutex> lock(g_defaultLoadedMutex);
@@ -1277,12 +1271,12 @@ uint32 CoreCLRHost::GetCurrentScriptTypeCount()
 #endif
 }
 
-void* CoreCLRHost::GetManagedFunction(const String& assemblyName,
+void* CoreCLRHost::GetManagedFunction(const std::filesystem::path& assembly,
                                       const String& typeName,
                                       const String& methodName)
 {
 #if !defined(NETHOST_AVAILABLE)
-    (void)assemblyName;
+    (void)assembly;
     (void)typeName;
     (void)methodName;
     return nullptr;
@@ -1292,20 +1286,16 @@ void* CoreCLRHost::GetManagedFunction(const String& assemblyName,
 
     // Resolve CoreBridge path; allow explicit assembly path override if provided
     std::filesystem::path bridgePath = ResolveCoreBridgePath(m_CoreBridgeAssemblyPath);
-    if (!assemblyName.empty())
-    {
-        std::filesystem::path cand = assemblyName;
-        if (std::filesystem::exists(cand))
-            bridgePath = cand;
-    }
+    if (!assembly.empty() && std::filesystem::exists(assembly))
+        bridgePath = assembly;
     if (!std::filesystem::exists(bridgePath))
         return nullptr;
 
 #ifdef PLATFORM_WINDOWS
     std::wstring typeW = typeName.empty()
                              ? std::wstring(L"GameEngine.CoreBridge.CoreBridge, GameEngine.CoreBridge")
-                             : std::wstring(typeName.begin(), typeName.end());
-    std::wstring methodW = std::wstring(methodName.begin(), methodName.end());
+                             : Platform::Utf8ToWide(typeName);
+    std::wstring methodW = Platform::Utf8ToWide(methodName);
     const char_t* typeNamePtr = typeW.c_str();
     const char_t* methodNamePtr = methodW.c_str();
 #else
@@ -1323,12 +1313,6 @@ void* CoreCLRHost::GetManagedFunction(const String& assemblyName,
         return nullptr;
     return fn;
 #endif
-}
-
-String CoreCLRHost::GetRuntimeVersion() const
-{
-    // TODO: Implement runtime version retrieval
-    return "Unknown";
 }
 
 bool CoreCLRHost::LoadHostfxr()
@@ -1394,7 +1378,7 @@ bool CoreCLRHost::LoadHostfxr()
         m_SetErrorWriter([](const char_t* msg)
                          {
 #ifdef PLATFORM_WINDOWS
-                             Logger::Log::Error("[hostfxr] {}", Utf8FromWide(std::wstring(msg)));
+                             Logger::Log::Error("[hostfxr] {}", Platform::WideToUtf8(msg));
 #else
                              Logger::Log::Error("[hostfxr] {}", msg);
 #endif
@@ -1438,7 +1422,7 @@ bool CoreCLRHost::InitializeHostfxr([[maybe_unused]] const std::filesystem::path
     if (!std::filesystem::exists(actualConfigPath))
     {
         Host_DebugWrite("InitializeHostfxr: runtimeconfig not found");
-        Logger::Log::Error("InitializeHostfxr: runtimeconfig not found: {}", actualConfigPath.string());
+        Logger::Log::Error("InitializeHostfxr: runtimeconfig not found: {}", PathToNativeUtf8(actualConfigPath));
         return false;
     }
     const auto configPath = actualConfigPath;
@@ -1461,7 +1445,7 @@ bool CoreCLRHost::InitializeHostfxr([[maybe_unused]] const std::filesystem::path
     if (result < 0)
     {
         Host_DebugWrite("InitializeHostfxr: hostfxr_initialize_for_runtime_config failed");
-        Logger::Log::Error("InitializeHostfxr: hostfxr_initialize_for_runtime_config failed: hr={} ctxNull={} cfg={}", result, (m_HostfxrContext == nullptr), std::filesystem::absolute(actualConfigPath).string());
+        Logger::Log::Error("InitializeHostfxr: hostfxr_initialize_for_runtime_config failed: hr={} ctxNull={} cfg={}", result, (m_HostfxrContext == nullptr), PathToNativeUtf8(std::filesystem::absolute(actualConfigPath)));
         // hostfxr's FrameworkMissingFailure: no installed runtime satisfies the config.
         constexpr int32 kFrameworkMissingFailure = static_cast<int32>(0x80008096);
         if (result == kFrameworkMissingFailure)

@@ -38,7 +38,7 @@ uint64_t ExtractPointLightSortId(ExtractionHarness& harness, ECS::EntityHandle& 
 TEST_F(ExtractionFastPathTest, ALightInASlotThatTheWorldUsesAgainHasAnotherSortId)
 {
     ExtractionHarness harness;
-    ASSERT_TRUE(harness.Initialize(m_Device.get(), false));
+    ASSERT_TRUE(harness.Initialize(m_Device, false));
 
     ECS::EntityHandle first;
     const uint64_t firstSortId = ExtractPointLightSortId(harness, first);

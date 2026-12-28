@@ -243,7 +243,8 @@ void TerrainSurfacePages::RequestPlanet(const PlanetSurfacePagedRequest& request
     else if (surface.LayerVersion != heights.LayerVersion || surface.RulesIdentity != request.RulesIdentity)
         ChangePlanetInputs(surface, request, heights, surface.RulesIdentity != request.RulesIdentity);
     surface.Requested = true;
-    surface.Fit = surface.PlanetRequester.BuildWithinSlots(cameras, view, m_Slots, m_Wants);
+    if (!surface.PlanetRequester.BuildWithinSlots(cameras, view, m_Slots, m_Wants, surface.Fit))
+        return; // a parked camera: the last request stands
     m_Residency.Request(surface.Stream, m_Wants);
     surface.WantedPages = m_Wants;
 }
@@ -437,6 +438,7 @@ void TerrainSurfacePages::StreamCounts(std::vector<PageStreamCounts>& out) const
         counts.FitPasses = surface.Planet ? surface.Fit.Passes : 0u;
         counts.FullDetailPages = surface.Planet ? surface.Fit.FullDetailPages : 0u;
         counts.PagesProduced = m_Residency.PagesProduced(surface.Stream);
+        counts.PagesWalked = surface.Planet ? surface.PlanetRequester.PagesWalked() : 0u;
         CountWantedPages(*cache, surface.Stream, surface.WantedPages,
                          static_cast<uint32>(surface.Table.Levels().size()), counts);
     }

@@ -16,8 +16,11 @@
 #    export stages the packages a game uses under its content root,
 #    Contents/Resources/Packages with packages.index, so the copy left in the template
 #    would ship in every exported game.
-#  - Both bundles stage the bundled UI faces in Contents/Resources/Assets/Fonts
-#    (VerifyFontStaging.cmake). The scrub keeps them, so every macOS export ships them.
+#  - Player.app stages the bundled UI faces in Contents/Resources/Assets/Fonts
+#    (VerifyFontStaging.cmake), and the engine pictures, materials and humanoid profile.
+#    The template scrub removes the faces, the pictures, the .material files and the
+#    profile: an export stages the default face, the profile and the materials and
+#    pictures a game uses itself, and no shipped game reads the others.
 foreach(var IN ITEMS PLAYER_APP PLAYER_TEMPLATE_APP)
     if(NOT DEFINED ${var})
         message(FATAL_ERROR "${var} must name a bundle")
@@ -46,10 +49,17 @@ endif()
 if(NOT IS_DIRECTORY "${PLAYER_TEMPLATE_APP}/Contents")
     message(FATAL_ERROR "No SDK Player.app template at ${PLAYER_TEMPLATE_APP}")
 endif()
-foreach(bundle IN ITEMS "${PLAYER_APP}" "${PLAYER_TEMPLATE_APP}")
-    set(PLAYER_CONTENT_DIR "${bundle}/Contents/Resources")
-    include("${CMAKE_CURRENT_LIST_DIR}/VerifyFontStaging.cmake")
-endforeach()
+set(template_assets "${PLAYER_TEMPLATE_APP}/Contents/Resources/Assets")
+file(GLOB_RECURSE template_engine_files RELATIVE "${template_assets}"
+     "${template_assets}/Textures/*" "${template_assets}/SkeletonProfiles/*" "${template_assets}/Fonts/*.ttf"
+     "${template_assets}/Materials/*.material")
+if(template_engine_files)
+    list(JOIN template_engine_files ", " template_engine_files)
+    message(FATAL_ERROR "The SDK Player.app template still carries engine files that an export stages itself or "
+                        "that no shipped game reads: ${template_engine_files}")
+endif()
+set(PLAYER_CONTENT_DIR "${PLAYER_APP}/Contents/Resources")
+include("${CMAKE_CURRENT_LIST_DIR}/VerifyFontStaging.cmake")
 file(GLOB_RECURSE template_entries LIST_DIRECTORIES true RELATIVE "${PLAYER_TEMPLATE_APP}" "${PLAYER_TEMPLATE_APP}/*")
 set(leftovers "")
 foreach(entry IN LISTS template_entries)
@@ -65,6 +75,12 @@ endif()
 
 set(development_files "")
 foreach(entry IN LISTS template_entries)
+    # The MPL-2.0 notice ships these two sources by design (cmake/StageThirdPartyNotices.cmake).
+    # StageThirdPartyNoticesTest checks their content.
+    if(entry STREQUAL "Contents/Resources/ThirdPartyNotices/Runevision-Erosion-Filter/ErosionFilter.cpp" OR
+       entry STREQUAL "Contents/Resources/ThirdPartyNotices/Runevision-Erosion-Filter/ErosionFilter.h")
+        continue()
+    endif()
     get_filename_component(name "${entry}" NAME)
     if(entry STREQUAL "Contents/MacOS/Packages" OR name STREQUAL "EnginePackageAuthoringRoot.txt" OR
        name MATCHES "\\.Editor\\.(so|dylib)$" OR name MATCHES "\\.(c|cc|cpp|cxx|mm|h|hpp|inl)$")

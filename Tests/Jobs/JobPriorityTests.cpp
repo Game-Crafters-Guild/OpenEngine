@@ -41,7 +41,9 @@
 #include <thread>
 #include <vector>
 
+#include "HeldWorkers.h"
 #include "LatencyBudget.h"
+#include "LostWakeGuard.h"
 
 using namespace JobSystem;
 
@@ -54,18 +56,6 @@ using SteadyClock = std::chrono::steady_clock;
 double ElapsedUs(SteadyClock::time_point t0, SteadyClock::time_point t1)
 {
     return std::chrono::duration<double, std::micro>(t1 - t0).count();
-}
-
-bool WaitUntil(const std::function<bool()>& pred, std::chrono::milliseconds timeout)
-{
-    const auto deadline = SteadyClock::now() + timeout;
-    while (!pred()) {
-        if (SteadyClock::now() >= deadline) {
-            return false;
-        }
-        std::this_thread::yield();
-    }
-    return true;
 }
 
 void BusyWaitUs(int us)
@@ -416,48 +406,39 @@ TEST(JobPriorityTest, BackpressureSignalsIgnoreBackgroundBacklog)
 }
 
 /**
- * @brief Class-lane lost-wakeup stress (Background and Awaited) with the 1ms backstop rescue
- * DISABLED (raised to 500ms, the slice-1 pattern): if any wake decision or
- * spinner-retire path failed to cover a publish to that lane alone, the task
- * would sit until the raised backstop — an unmissable 100ms+ sample. Pins the
- * A1/A2 audit surfaces (the shared protocol covers background on every arm)
- * empirically, in both spin configs, with 0-200us gaps straddling spin expiry.
+ * @brief Class-lane lost-wakeup stress (Background and Awaited) with no backstop
+ * rescue: if a wake decision or a spinner-retire path does not cover a publish to
+ * that lane alone, the task stays queued and its round ends at the hang guard.
+ * Pins the A1/A2 audit surfaces (the shared protocol covers background on every
+ * arm) empirically, in both spin configs, with 0-200us gaps straddling spin expiry.
  */
 TEST(JobPriorityTest, ClassLaneLostWakeupStressRescueDisabled)
 {
     for (const JobPriority lane : {JobPriority::Background, JobPriority::Awaited})
     for (const bool spinOn : {true, false}) {
         SCOPED_TRACE(lane == JobPriority::Awaited ? "Awaited lane" : "Background lane");
+        // Declared before the pool: a task that a lost wake left queued runs in the pool's shutdown.
+        std::atomic<int> ran{0};
         WorkStealingThreadPool pool(4);
         pool.SetSpinConfigForTest(spinOn ? 100 : 0, spinOn ? 2 : 0);
-        pool.SetSleepBackstopForTest(kStressBackstopUs);
+        pool.SetSleepBackstopForTest(kBackstopPastHangGuardUs);
         const LatencyBudget budget = ReadLatencyBudget();
 
         constexpr int kRounds = 2000;
         std::mt19937 rng(spinOn ? 0xA11CEu : 0xB0Bu);
         std::uniform_int_distribution<int> gapUs(0, 200);
 
-        int over100ms = 0;
         double worstUs = 0.0;
         for (int i = 0; i < kRounds; ++i) {
-            std::atomic<bool> done{false};
             const auto t0 = SteadyClock::now();
-            pool.EnqueueWork([&done] { done.store(true, std::memory_order_release); }, lane);
-            while (!done.load(std::memory_order_acquire)) {
-                std::this_thread::yield();
-            }
-            const double us = ElapsedUs(t0, SteadyClock::now());
-            worstUs = std::max(worstUs, us);
-            if (us > 100000.0) {
-                ++over100ms;
-            }
+            pool.EnqueueWork([&ran] { ran.fetch_add(1, std::memory_order_release); }, lane);
+            ASSERT_TRUE(HoldsBeforeHangGuard([&ran, i] { return ran.load(std::memory_order_acquire) == i + 1; }))
+                << "the wake protocol did not cover the publish of round " << i << " (spin=" << spinOn << ")";
+            worstUs = std::max(worstUs, ElapsedUs(t0, SteadyClock::now()));
             BusyWaitUs(gapUs(rng));
         }
-        std::printf("[ClassLaneLostWakeup] lane=%d spin=%d rounds=%d worst=%.1fus over100ms=%d\n",
-                    static_cast<int>(lane), spinOn ? 1 : 0, kRounds, worstUs, over100ms);
-        EXPECT_LT(worstUs, kLostWakeupLineUs)
-            << "a publish to the lane alone was not covered by the wake protocol (spin=" << spinOn
-            << ")";
+        std::printf("[ClassLaneLostWakeup] lane=%d spin=%d rounds=%d worst=%.1fus\n", static_cast<int>(lane),
+                    spinOn ? 1 : 0, kRounds, worstUs);
         ExpectWithinBudget(worstUs, kStressLatencyLineUs, budget, "ClassLaneLostWakeup worst round");
         pool.Shutdown();
     }
@@ -572,33 +553,59 @@ TEST(JobPriorityTest, AwaitedJobStartsBeforeTheWorkersLocalQueue)
     pool.Shutdown();
 }
 
-/**
- * @brief A spinning worker polls the Awaited lane before the Normal lane: the
- * sole worker spins, an Awaited job and then a Normal job are queued, and the
- * Awaited job starts first.
- */
-TEST(JobPriorityTest, SpinningWorkerStartsTheAwaitedJobFirst)
+#if GE_DEBUG_INSTRUMENTATION
+namespace
 {
+
+std::atomic<bool> g_HoldNextSpinner{false};
+std::atomic<bool> g_SpinnerHeld{false};
+std::atomic<bool> g_SpinnerReleased{false};
+
+// Once g_HoldNextSpinner is set, holds the next worker that arms its spin token until ReleaseSpinner, before its
+// first poll.
+void HoldSpinner(WorkStealingThreadPool::WakePoint point, size_t)
+{
+    if (point != WorkStealingThreadPool::WakePoint::BeforeSpinPoll || !g_HoldNextSpinner.exchange(false))
+        return;
+    g_SpinnerHeld.store(true);
+    while (!g_SpinnerReleased.load())
+        std::this_thread::yield();
+}
+
+void ReleaseSpinner()
+{
+    g_SpinnerReleased.store(true);
+}
+
+} // namespace
+
+/**
+ * @brief A spinning worker polls the Awaited lane before the Global queue: a
+ * Normal job and then an Awaited job are queued before the first poll of the
+ * sole worker, and the Awaited job starts first.
+ */
+TEST(JobPriorityTest, ASpinningWorkerPollsTheAwaitedLaneFirst)
+{
+    g_SpinnerHeld.store(false);
+    g_SpinnerReleased.store(false);
     std::atomic<int> started{0};
     std::atomic<int> awaitedStartIndex{-1};
-    std::atomic<bool> warmUpRan{false};
     WorkStealingThreadPool pool(1);
-    // A spin window far longer than the test keeps the worker in the spin poll.
-    pool.SetSpinConfigForTest(2'000'000, 1);
-    pool.EnqueueWork([&warmUpRan] { warmUpRan.store(true); });
-    ASSERT_TRUE(WaitUntil([&] { return warmUpRan.load() && pool.GetSpinningCountForTests() == 1; },
-                          std::chrono::seconds(10)));
+    ScopedWakeHook hook(&HoldSpinner, &ReleaseSpinner);
+    pool.SetSpinConfigForTest(kBackstopPastHangGuardUs, 1);
+    // The worker spins after this job, because no other job is queued.
+    pool.EnqueueWork([] { g_HoldNextSpinner.store(true); });
+    ASSERT_TRUE(HoldsBeforeHangGuard([] { return g_SpinnerHeld.load(); })) << "the worker never spun";
 
+    pool.EnqueueWork([&started] { started.fetch_add(1); });
     pool.EnqueueWork([&started, &awaitedStartIndex] { awaitedStartIndex.store(started.fetch_add(1)); },
                      JobPriority::Awaited);
-    // The gap lets the spinner reach the Awaited job before the Normal job exists.
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    pool.EnqueueWork([&started] { started.fetch_add(1); });
-
-    ASSERT_TRUE(WaitUntil([&] { return started.load() == 2; }, std::chrono::seconds(10)));
+    ReleaseSpinner();
+    EXPECT_TRUE(HoldsBeforeHangGuard([&started] { return started.load() == 2; }));
     EXPECT_EQ(awaitedStartIndex.load(), 0) << "the spinning worker started the Normal job first";
     pool.Shutdown();
 }
+#endif
 
 /**
  * @brief A fork inside an Awaited body stays on the Awaited lane: the

@@ -42,6 +42,11 @@ struct AlsoNeedsLeaf
 {
     int Value = 5;
 };
+// Only its test registers it, in a module that the test unloads.
+struct ModuleNeedsLeaf
+{
+    int Value = 6;
+};
 } // namespace
 
 namespace GameEngine::ECS::Detail
@@ -58,6 +63,11 @@ struct RequiredComponents<::NeedsChain>
 };
 template <>
 struct RequiredComponents<::AlsoNeedsLeaf>
+{
+    using type = TypeList<::PlacementLeaf>;
+};
+template <>
+struct RequiredComponents<::ModuleNeedsLeaf>
 {
     using type = TypeList<::PlacementLeaf>;
 };
@@ -199,6 +209,56 @@ TEST(RequiredComponentPlacement, RemovingARequirementWhileItsRequirerStaysIsRefu
     world.RemoveComponentImmediate<PlacementLeaf>(entity);
     EXPECT_EQ(world.GetComponent<PlacementMiddle>(entity), nullptr);
     EXPECT_EQ(world.GetComponent<PlacementLeaf>(entity), nullptr);
+}
+
+// FindRequirerOf names the component that blocks a removal: the direct requirer only, and 0 once it leaves,
+// for a type nothing requires and for an entity that is not valid.
+TEST(RequiredComponentPlacement, FindRequirerOfNamesTheDirectRequirerWhileItStays)
+{
+    World world;
+    const EntityHandle entity = world.CreateEntity();
+    world.AddComponentImmediate(entity, NeedsChain{});
+
+    EXPECT_EQ(world.FindRequirerOf(entity, GetComponentTypeId<PlacementMiddle>()), GetComponentTypeId<NeedsChain>());
+    EXPECT_EQ(world.FindRequirerOf(entity, GetComponentTypeId<PlacementLeaf>()), GetComponentTypeId<PlacementMiddle>());
+    EXPECT_EQ(world.FindRequirerOf(entity, GetComponentTypeId<NeedsChain>()), 0u);
+
+    world.RemoveComponentImmediate<NeedsChain>(entity);
+    EXPECT_EQ(world.FindRequirerOf(entity, GetComponentTypeId<PlacementMiddle>()), 0u);
+
+    world.DestroyEntityImmediate(entity);
+    EXPECT_EQ(world.FindRequirerOf(entity, GetComponentTypeId<PlacementLeaf>()), 0u);
+}
+
+// A requirement holds also while the module of the requirer is not loaded: its value is still in the world.
+TEST(RequiredComponentPlacement, AComponentWhoseModuleIsNotLoadedKeepsWhatItRequires)
+{
+    constexpr const char* module = "RequirerModule";
+    const std::string requirerName = "ModuleNeedsLeaf";
+    const ComponentTypeId requirer = GetComponentTypeId<ModuleNeedsLeaf>();
+    // This program registered the type at its start, with no module.
+    ComponentRegistry::UnregisterComponentForTests(requirer);
+    SetActiveRegistrationModule(module, 1);
+    ComponentRegistry::RegisterComponent<ModuleNeedsLeaf>(requirerName);
+    ClearActiveRegistrationModule();
+    World world;
+    const EntityHandle entity = world.CreateEntity();
+    world.AddComponentImmediate(entity, ModuleNeedsLeaf{});
+    const ComponentTypeId leaf = GetComponentTypeId<PlacementLeaf>();
+    ASSERT_EQ(ComponentRegistry::PurgeModuleComponents(module, 1), 1u);
+
+    EXPECT_EQ(world.FindRequirerOf(entity, leaf), requirer);
+    std::vector<std::string> lines;
+    {
+        TestLog::ScopedLogCapture capture(&lines, Logger::LogLevel::Error);
+        EXPECT_FALSE(world.RemoveComponentByTypeIdImmediate(entity, leaf));
+        Logger::Log::Flush();
+    }
+    EXPECT_TRUE(world.HasComponent(entity, leaf));
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "its " + requirerName + " requires it"), 1u);
+
+    EXPECT_TRUE(world.RemoveComponentByTypeIdImmediate(entity, requirer));
+    EXPECT_TRUE(world.RemoveComponentByTypeIdImmediate(entity, leaf));
 }
 
 // P3 parity: the closure placement leaves the same bytes in every column as

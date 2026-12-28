@@ -2,9 +2,9 @@
 
 #include "FileSystem/FileSystem.h"
 #include "Rendering/Core/Device.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
-#include <fstream>
 #include <optional>
 #include <sstream>
 
@@ -31,20 +31,21 @@ static std::filesystem::path MakeGeneratedAdapterPath(const std::filesystem::pat
                                                       const char* leafName)
 {
     namespace fs = std::filesystem;
-    const std::string key = materialPath.lexically_normal().string() + (leafName ? std::string("|") + leafName : std::string());
+    const std::string key = PathToNativeUtf8(materialPath.lexically_normal()) + (leafName ? std::string("|") + leafName : std::string());
     const size_t h = std::hash<std::string>{}(key);
     std::ostringstream oss;
     oss << std::hex << h;
     const fs::path dir = (cacheRoot / "Generated" / "Materials").lexically_normal();
-    const fs::path file = (std::string(materialPath.stem().string()) + "_" + oss.str() + "_" + (leafName ? leafName : "adapter")).c_str();
+    fs::path file = materialPath.stem();
+    file += "_" + oss.str() + "_" + (leafName ? leafName : "adapter");
     return (dir / file).lexically_normal();
 }
 
 // On a failed compile, materialize the in-memory composed source so the
 // diagnostics reference something a human can open (the compile itself is
 // in-memory only — the "Source:" path in the error never exists on disk).
-// Unique temp file + rename keeps concurrent variant builds of the same
-// material from interleaving writes into one dump path.
+// Concurrent variant builds of the same material write the same dump path: each
+// replaces the whole file.
 static void DumpFailedComposedSource(const std::filesystem::path& cacheRoot,
                                      const ShaderStageCompileSpec& spec,
                                      std::vector<std::string>& errors)
@@ -58,16 +59,9 @@ static void DumpFailedComposedSource(const std::filesystem::path& cacheRoot,
     if (ec)
         return;
     const fs::path target = dir / spec.sourcePath.filename();
-    const fs::path tmp = FileSystem::MakeTemporarySiblingPath(target);
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out.is_open())
-            return;
-        out << spec.inlineSource;
-    }
-    if (!FileSystem::PublishFile(tmp, target))
+    if (!FileSystem::ReplaceFileContents(target, spec.inlineSource))
         return;
-    errors.push_back("Composed " + spec.stage + " source dumped to: " + target.string());
+    errors.push_back("Composed " + spec.stage + " source dumped to: " + PathToNativeUtf8(target));
 }
 
 // A shader reference as the program index keys it: a file generated under the cache root (a graph
@@ -75,14 +69,14 @@ static void DumpFailedComposedSource(const std::filesystem::path& cacheRoot,
 // other reference as authored.
 std::string IndexedShaderReference(const std::string& reference, const MaterialBuildContext& context)
 {
-    const std::filesystem::path path(reference);
-    if (!path.is_absolute() || context.CacheRoot.empty())
+    const std::optional<std::filesystem::path> path = PathFromUtf8IfValid(reference);
+    if (!path || !path->is_absolute() || context.CacheRoot.empty())
         return reference;
     const std::filesystem::path relative =
-        path.lexically_normal().lexically_relative(context.CacheRoot.lexically_normal());
+        path->lexically_normal().lexically_relative(context.CacheRoot.lexically_normal());
     if (relative.empty() || *relative.begin() == "..")
         return reference;
-    return "<cache>/" + relative.generic_string();
+    return "<cache>/" + PathToUtf8(relative);
 }
 
 // The program index key of a build: the material's identity key (MaterialSourceIdentityKey), the
@@ -109,11 +103,26 @@ uint64_t ProgramIndexInputKey(const GameEngine::MaterialDocument& doc, const Sha
     return h;
 }
 
-// Serves the variant from the context's program index when it holds `out.programIndexKey`. A miss
-// is counted by the index and logged at its first occurrence and every power of two after, naming
-// the material whose variant composes and hashes instead.
+// The define names of the pass keywords `keywords`, separated by spaces, for a log line.
+std::string PassKeywordNames(MaterialKeyword keywords)
+{
+    std::string names;
+    for (const MaterialKeywordDefine& entry : kMaterialKeywordDefines)
+    {
+        if (!HasKeyword(keywords, entry.Keyword))
+            continue;
+        if (!names.empty())
+            names += ' ';
+        names += entry.Name;
+    }
+    return names.empty() ? std::string("none") : names;
+}
+
+// Serves the variant from the context's program index when it holds `out.programIndexKey`. The first miss of a key
+// that the index does not hold names the material, the pass keywords and the fix. Every other miss is counted by the
+// index and logged at its first occurrence and every power of two after.
 bool TryServeFromProgramIndex(const ShaderProgramIndex& index, const std::string& debugName, ShaderSourceKind kind,
-                              MaterialBuildResult& out)
+                              MaterialKeyword passKeywords, MaterialBuildResult& out)
 {
     const std::filesystem::path packagePath = index.Find(out.programIndexKey);
     ShaderProgramCompileResult served{};
@@ -121,6 +130,15 @@ bool TryServeFromProgramIndex(const ShaderProgramIndex& index, const std::string
     index.CountLookup(fromIndex);
     if (!fromIndex)
     {
+        if (packagePath.empty() && index.IsFirstMissOf(out.programIndexKey))
+        {
+            Logger::Log::Warning("[ShaderCache] program index miss '{}' (pass keywords {}): the export did not ship "
+                                 "this program, so the game composed and compiled it now. If a script turns on an "
+                                 "effect for it, name the effect's component in a shipped scene, prefab or script, "
+                                 "then export again",
+                                 debugName, PassKeywordNames(passKeywords));
+            return false;
+        }
         static std::atomic<uint64_t> missCount{0};
         const uint64_t n = missCount.fetch_add(1, std::memory_order_relaxed) + 1;
         if ((n & (n - 1)) == 0)
@@ -134,7 +152,7 @@ bool TryServeFromProgramIndex(const ShaderProgramIndex& index, const std::string
     package->stageBytes = std::move(served.stageBytes);
     package->cacheInfoJson = std::move(served.cacheInfoJson);
     out.package = std::move(package);
-    out.generatedShaderPkgPath = served.shaderPkgPath.string();
+    out.generatedShaderPkgPath = std::move(served.shaderPkgPath);
     out.includeClosurePaths = std::move(served.includeClosurePaths);
     out.success = true;
     return true;
@@ -227,6 +245,10 @@ bool ComposeProgramRequest(const GameEngine::MaterialDocument& doc, const std::f
     // literals against (BuildMaterialIncludeRoots is the single authority),
     // so every literal it emitted resolves here.
     creq.includeDirs = BuildMaterialIncludeRoots(context, shaderLocalDir);
+    // A surface or modifier that no root can name is included by its path under its asset source, else by its whole
+    // path. That source root or that folder is a root of this compile, so that the includer reads the file.
+    creq.includeDirs.insert(creq.includeDirs.end(), composed.wholePathIncludeFolders.begin(),
+                            composed.wholePathIncludeFolders.end());
 
     // Compile the composed source in-memory. The path is the logical name only
     // (diagnostics + #include search base); it is intentionally NOT written. Writing
@@ -284,7 +306,7 @@ MaterialBuildResult BuildMaterialToShaderPackage(const GameEngine::MaterialDocum
         const auto& adapterDir = context.AdapterShaderDir;
 
         ShaderProgramCompileRequest creq{};
-        creq.debugName = debugName.empty() ? materialPath.stem().string() : debugName;
+        creq.debugName = debugName.empty() ? PathToNativeUtf8(materialPath.stem()) : debugName;
         creq.baseDirectory = materialPath.parent_path();
         creq.readOnlyCacheRoots = context.ReadOnlyCacheRoots;
         creq.cacheRoot = cacheRoot;
@@ -295,7 +317,7 @@ MaterialBuildResult BuildMaterialToShaderPackage(const GameEngine::MaterialDocum
         out.programIndexKey = ProgramIndexInputKey(doc, variantKey, materialPath, context);
         out.programIndexDeviceInputs = DeviceShaderInputsReadBy(variantKey);
         if (context.ProgramIndex &&
-            TryServeFromProgramIndex(*context.ProgramIndex, creq.debugName, kind, out))
+            TryServeFromProgramIndex(*context.ProgramIndex, creq.debugName, kind, pipelineKeywords, out))
             return out;
 
         ComposedShaderSource composed;
@@ -326,7 +348,7 @@ MaterialBuildResult BuildMaterialToShaderPackage(const GameEngine::MaterialDocum
                     std::filesystem::absolute(adapterDir / adapterFile, closureEc);
                 if (closureEc)
                     abs = adapterDir / adapterFile;
-                out.includeClosurePaths.push_back(abs.lexically_normal().string());
+                out.includeClosurePaths.push_back(abs.lexically_normal());
             }
             out.includeClosurePaths.insert(out.includeClosurePaths.end(),
                                            cres.includeClosurePaths.begin(),
@@ -372,7 +394,7 @@ MaterialBuildResult BuildMaterialToShaderPackage(const GameEngine::MaterialDocum
         }
 
         recordClosure(cres);
-        out.generatedShaderPkgPath = cres.shaderPkgPath.string();
+        out.generatedShaderPkgPath = std::move(cres.shaderPkgPath);
         auto pkg = std::unique_ptr<ShaderPackage, ShaderPackageDeleter>(new ShaderPackage());
         pkg->version = 1;
         pkg->meta = std::move(cres.meta);
@@ -385,7 +407,7 @@ MaterialBuildResult BuildMaterialToShaderPackage(const GameEngine::MaterialDocum
             // its shader root, never by this machine's path to it.
             for (ShaderProperty& p : pkg->meta.DeclaredProperties)
                 p.SourceFile =
-                    ShaderComposer::ShaderRootRelative(p.SourceFile, shaderLocalDir, context);
+                    ShaderComposer::ShaderRootRelative(PathFromUtf8(p.SourceFile), shaderLocalDir, context);
         }
         pkg->stageBytes = std::move(cres.stageBytes);
         pkg->cacheInfoJson = std::move(cres.cacheInfoJson);

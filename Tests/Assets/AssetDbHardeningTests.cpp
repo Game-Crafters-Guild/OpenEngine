@@ -12,6 +12,7 @@
 #include "EngineLogCapture.h"
 #include "FileSystem/FileSystem.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "EarlierProjectSession.h"
 #include "TestTempDir.h"
 #include "Types/FlatMap.h"
 #include "Types/FlatSet.h"
@@ -439,13 +440,8 @@ TEST(AssetDbHardening, SparseHashReconciliationForLargeFiles)
 
     JobSystem::WorkStealingThreadPool pool(2);
 
-    // The fingerprint cache (AssetDbCache.sqlite) is only opened when the
-    // authoritative DB file already exists on disk (see SetupSourceStore).
-    // Pre-create an empty DB file so the first Initialize opens the cache,
-    // which is required for reconciliation to find the moved file later.
-    {
-        std::ofstream preCreate(tmpRoot / "AssetDatabase.assetdb");
-    }
+    // Reconciliation finds the moved file later by the fingerprints of the cache.
+    TestUtils::LeaveDatabaseOfEarlierSession(tmpRoot / "AssetDatabase.assetdb");
 
     GUID originalGuid;
 
@@ -521,19 +517,15 @@ TEST(AssetDbHardening, SparseHashReconciliationForLargeFiles)
 // content hash (the user edited after renaming), so co-location in a (dir,
 // ext) bucket is the only signal left — and it is a guess, not evidence.
 //
-// Her decision, verbatim: "SF-4, demote using purely extension as a self heal
-// matcher." The tier is shared by both identity schemes, so the Stored
-// scheme's consequence — silently rebinding the record's path — is demoted
-// alongside the Derived scheme's redirect: the record stays missing at its old
-// path, the new file keeps its own fresh identity, and the pairing is recorded
-// as an advisory cache suggestion for a human to confirm.
+// The tier is shared by both identity schemes, and neither acts on it: the
+// Stored scheme does not rebind the record's path, and the Derived scheme
+// writes no redirect. The record stays missing at its old path, the new file
+// keeps its own fresh identity, and the pairing is recorded as an advisory
+// cache suggestion for a human to confirm.
 //
 // Setup: register a single .txt file in subdir. Shutdown. Replace the file
 // with one at a different name in the SAME subdir, with DIFFERENT content
 // (so neither file_id nor hash match). Reinit the registry.
-//
-// Supersedes ReconcileBindsRenameAndEditViaDirExtUniqueness, which pinned the
-// auto-rebind this replaces.
 // ----------------------------------------------------------------------------
 TEST(AssetDbHardening, ReconcileSuggestsRenameAndEditViaDirExtUniqueness)
 {
@@ -552,10 +544,7 @@ TEST(AssetDbHardening, ReconcileSuggestsRenameAndEditViaDirExtUniqueness)
 
     JobSystem::WorkStealingThreadPool pool(2);
 
-    // Pre-create the .assetdb so SetupSourceStore opens the SQLite cache.
-    {
-        std::ofstream preCreate(tmpRoot / "AssetDatabase.assetdb");
-    }
+    TestUtils::LeaveDatabaseOfEarlierSession(tmpRoot / "AssetDatabase.assetdb"); // the test reads the cache
 
     GUID originalGuid;
 
@@ -717,12 +706,9 @@ TEST(AssetDbHardening, RegisterAssetMetadataPathCollisionWithDifferentGuidIsSafe
     }
 
     // Post-conditions: A owns B, B has been evicted.
-    // Compare on filename only; stored Path went through Unicode case-fold +
-    // forward-slash normalization, while pathB is in OS-native form.
     AssetMetadata mdA{};
     EXPECT_TRUE(reg.TryGetAssetMetadata(guidA, mdA));
-    EXPECT_EQ(mdA.Path.filename().generic_string(), pathB.filename().generic_string());
-    EXPECT_NE(mdA.Path.string().find("b.txt"), std::string::npos);
+    EXPECT_EQ(mdA.Path.OnDisk(), pathB);
 
     AssetMetadata mdB{};
     EXPECT_FALSE(reg.TryGetAssetMetadata(guidB, mdB))
@@ -756,6 +742,33 @@ TEST(AssetDbHardening, APathReboundToANewGuidMovesTheMetaValueChangeCount)
     md.Guid = GUID("cccccccc-cccc-cccc-cccc-cccccccccccc");
     ASSERT_TRUE(reg.RegisterAssetMetadata(md));
     ASSERT_EQ(reg.GetAssetCount(), assets) << "the rebind must net to zero for this test to hold";
+    EXPECT_NE(reg.GetMetaValueChangeCount(), before);
+
+    reg.Shutdown();
+}
+
+// A registration can give another path to a GUID that the registry has. No record comes or goes, but both paths answer
+// differently.
+TEST(AssetDbHardening, ANewPathOfAKnownGuidMovesTheMetaValueChangeCount)
+{
+    const TestUtils::ScopedTempDir tmp(TestUtils::MakeUniqueTempDirectory("ge_assetdb_new_path_count"));
+    JobSystem::WorkStealingThreadPool pool(2);
+    AssetRegistry reg;
+    ASSERT_TRUE(reg.Initialize(tmp.Path(), &pool));
+    reg.WaitForStartupScan("project"); // a scan moves the count too
+
+    AssetMetadata md{};
+    md.Guid = GUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
+    md.Path = tmp.Path() / "model.txt";
+    ASSERT_TRUE(reg.RegisterAssetMetadata(md));
+    uint64 before = reg.GetMetaValueChangeCount();
+    ASSERT_TRUE(reg.RegisterAssetMetadata(md));
+    EXPECT_EQ(reg.GetMetaValueChangeCount(), before) << "the same registration again changes no answer";
+
+    md.Path = tmp.Path() / "moved.txt";
+    before = reg.GetMetaValueChangeCount();
+    ASSERT_TRUE(reg.RegisterAssetMetadata(md));
+    ASSERT_EQ(reg.GetAssetGUID(md.Path), md.Guid);
     EXPECT_NE(reg.GetMetaValueChangeCount(), before);
 
     reg.Shutdown();
@@ -1505,6 +1518,50 @@ TEST(AssetDbHardening, RegistryProvenanceRedirectMultiProducedNoIteratorInvalida
 // order the regression is about before it asserts anything else.
 // ============================================================================
 
+// A redirect fix-up puts a new file in place of each referrer it rewrites and never writes into the old one, so a write
+// that fails keeps the user's file whole. A hard link to the old file keeps its bytes.
+TEST(AssetDbHardening, FixUpRedirectsReplacesAReferrerFileAndDoesNotWriteIntoIt)
+{
+    namespace fs = std::filesystem;
+    const fs::path tmpRoot = TestUtils::MakeUniqueTempDirectory("ge_assetdb_fixup_replaces");
+    const fs::path outside = TestUtils::MakeUniqueTempDirectory("ge_assetdb_fixup_replaces_link");
+    std::error_code ec;
+    fs::remove_all(tmpRoot, ec);
+    fs::create_directories(tmpRoot, ec);
+    fs::create_directories(outside, ec);
+
+    const fs::path targetPath = tmpRoot / "target.material";
+    WriteTextFile(targetPath, "{\"n\":\"target\"}");
+
+    JobSystem::WorkStealingThreadPool pool(2);
+    AssetRegistry reg;
+    ASSERT_TRUE(reg.Initialize(tmpRoot, &pool));
+    reg.WaitForStartupScan("project");
+    ASSERT_TRUE(reg.RegisterAsset(targetPath));
+    const GUID target = reg.GetAssetGUID(targetPath);
+    ASSERT_FALSE(target.IsNull());
+
+    const GUID renamed("00000000-0000-4000-8000-000000000994");
+    const fs::path referrerPath = tmpRoot / "referrer.material";
+    const std::string old = "{\"tex\":\"" + renamed.ToString() + "\"}";
+    WriteTextFile(referrerPath, old);
+    ASSERT_TRUE(reg.RegisterAsset(referrerPath));
+    const GUID referrer = reg.GetAssetGUID(referrerPath);
+    ASSERT_FALSE(referrer.IsNull());
+    WriteDepEdgeForTest(reg, referrer, renamed);
+    ASSERT_TRUE(reg.AddRedirect(renamed, target));
+    fs::create_hard_link(referrerPath, outside / "referrer.link");
+
+    (void)reg.FixUpRedirects();
+
+    EXPECT_NE(ReadTextFile(referrerPath).find(target.ToString()), std::string::npos) << ReadTextFile(referrerPath);
+    EXPECT_EQ(ReadTextFile(outside / "referrer.link"), old);
+
+    reg.Shutdown();
+    fs::remove_all(tmpRoot, ec);
+    fs::remove_all(outside, ec);
+}
+
 // Removal through the dependents-empty branch: `middle` has no dependents at
 // all, so its hop goes unconditionally, before the sweep ever reaches `head`.
 TEST(AssetDbHardening, FixUpRedirectsRewritesReferrersToChainFinalNotToASweptHop)
@@ -2135,9 +2192,9 @@ TEST(AssetDbHardening, AggressiveCleanupKeepsTombstoneWhenPathDepExists)
     fs::remove_all(tmpRoot, ec);
 }
 
-// Cascade: A -> B -> C dep chain. Delete A first. B and C become orphans
-// once A is gone; the cascade picks them up and cleans them out too.
-TEST(AssetDbHardening, AggressiveCleanupCascadeFromRoot)
+// A -> B -> C dep chain. Only A is deleted. The files of B and C are there, so both keep their row, their
+// registration and their import settings, although nothing references them now.
+TEST(AssetDbHardening, AggressiveCleanupKeepsTheFilesThatADeletedAssetUsed)
 {
     namespace fs = std::filesystem;
     const fs::path tmpRoot = TestUtils::MakeUniqueTempDirectory("ge_assetdb_cleanup_cascade_root");
@@ -2170,20 +2227,24 @@ TEST(AssetDbHardening, AggressiveCleanupCascadeFromRoot)
 
     WriteDepEdgeForTest(reg, a, b);
     WriteDepEdgeForTest(reg, b, c);
+    ASSERT_TRUE(reg.SetMetaValue(cPath, "tags", "stone"));
 
     EXPECT_TRUE(reg.TryUnregisterAssetByPath(aPath));
 
-    // All three gone.
     EXPECT_FALSE(StoreHasRecord(reg, a));
-    EXPECT_FALSE(StoreHasRecord(reg, b));
-    EXPECT_FALSE(StoreHasRecord(reg, c));
+    EXPECT_EQ(reg.GetAssetGUID(bPath), b);
+    EXPECT_EQ(reg.GetAssetGUID(cPath), c);
+    EXPECT_TRUE(StoreHasRecord(reg, b));
+    std::string setting;
+    EXPECT_TRUE(reg.TryGetMetaValue(cPath, "tags", setting));
+    EXPECT_EQ(setting, "stone");
 
     reg.Shutdown();
     fs::remove_all(tmpRoot, ec);
 }
 
-// The user's specific scenario: an entire folder of inter-dependent assets,
-// nothing outside the folder references them. Delete in arbitrary order
+// An entire folder of inter-dependent assets that nothing outside the folder
+// references. Delete in arbitrary order
 // (leaf-first); tombstones accumulate as we go, then the root delete's
 // cascade picks up the orphan tombstones. All three end up cleaned.
 TEST(AssetDbHardening, AggressiveCleanupCascadeFromLeafFirstThenRoot)
@@ -2522,6 +2583,37 @@ TEST(AssetDbHardening, AnUnregisterWhileTheStartupScanRunsStandsWhenTheFileStays
     ExpectUnregisterDuringStartupScanStands(/*derivedIdentity*/ true, /*deleteFile*/ false);
 }
 
+// A file changes while the startup scan holds the size and time that it read before. The update of the change
+// stands: the scan's commit must not put the older size and time back.
+TEST(AssetDbHardening, AFileChangedWhileTheStartupScanRunsKeepsItsNewSizeAndTime)
+{
+    namespace fs = std::filesystem;
+    ScanRaceProject project;
+    ASSERT_NO_FATAL_FAILURE(project.Mount(/*derivedIdentity*/ true, /*holdScan*/ true));
+    AssetRegistry& reg = project.Registry();
+    const fs::path assetPath = project.AssetPath();
+
+    ASSERT_TRUE(reg.RegisterAsset(assetPath));
+    WriteTextFile(assetPath, "{ \"a\": 1 }");
+    // An hour back: a time that goes back must win too, so the rule cannot compare times.
+    const fs::file_time_type stamped = fs::file_time_type::clock::now() - std::chrono::hours(1);
+    fs::last_write_time(assetPath, stamped);
+    // What a Modified event of the file watcher calls: the register writes the derived cache's fingerprint.
+    ASSERT_TRUE(reg.RegisterAsset(assetPath));
+    ASSERT_TRUE(reg.TryUpdateFilesystemMetadata(assetPath));
+
+    project.ReleaseAndWait();
+
+    AssetMetadata metadata;
+    ASSERT_TRUE(reg.TryGetAssetMetadata(reg.GetAssetGUID(assetPath), metadata));
+    EXPECT_EQ(metadata.FileSize, 10u) << "the scan put back the size that it read before the change";
+    EXPECT_EQ(metadata.LastModified, stamped) << "the scan put back the time that it read before the change";
+    // The next start takes a file's size and time from the derived cache's fingerprint.
+    AssetDatabase::IAssetDbCache::FileFingerprint fingerprint{};
+    ASSERT_TRUE(reg.ProjectSourcePinned()->Cache->TryGetFileFingerprint(metadata.Guid, fingerprint));
+    EXPECT_EQ(fingerprint.size, 10) << "the scan wrote the size that it read before the change to the derived cache";
+}
+
 // Commits scanned as a scan commit with a scan read open, and runs hook between the commit's first check and its
 // store writes. Returns the count of records the commit registered.
 static size_t CommitScannedMetadataWithHook(AssetRegistry& reg, AssetMetadata scanned, std::function<void()> hook)
@@ -2530,7 +2622,7 @@ static size_t CommitScannedMetadataWithHook(AssetRegistry& reg, AssetMetadata sc
     reg.SetBeforeBatchStoreWritesForTest(std::move(hook));
     Vector<AssetMetadata> batch;
     batch.push_back(std::move(scanned));
-    const size_t registered = reg.RegisterAssetMetadataBatch(std::move(batch), nullptr, read.Mark());
+    const size_t registered = reg.RegisterAssetMetadataBatch(std::move(batch), read.Mark());
     reg.SetBeforeBatchStoreWritesForTest({});
     return registered;
 }
@@ -2576,8 +2668,8 @@ static void ExpectUnregisterBeforeTheCommitsStoreWritesStands(bool derivedIdenti
 }
 
 // A rename between a scan commit's first path check and its store writes leaves the asset live at its new
-// path in the maps, the store and the cache, also after a new mount. The store and the cache spell the path as
-// the maps hold it.
+// path in the maps, the store and the cache, also after a new mount. The store and the cache have the letters of the
+// file.
 TEST(AssetDbHardening, ARenameBeforeTheScanCommitsStoreWritesKeepsTheLiveRecordInAStoredIdentityDatabase)
 {
     namespace fs = std::filesystem;
@@ -2586,7 +2678,7 @@ TEST(AssetDbHardening, ARenameBeforeTheScanCommitsStoreWritesKeepsTheLiveRecordI
     AssetRegistry& reg = project.Registry();
     const fs::path oldPath = project.AssetPath();
     const fs::path newPath = oldPath.parent_path() / "Renamed.material";
-    const std::string storedNewPath = FileSystem::IsCaseSensitive() ? "Renamed.material" : "renamed.material";
+    const std::string storedNewPath = "Renamed.material";
     const GUID guid = reg.GetAssetGUID(oldPath);
     bool renamed = false;
     EXPECT_EQ(CommitScannedRecordWithHook(reg, guid, [&] {
@@ -2685,7 +2777,7 @@ TEST(AssetDbHardening, AScanThatReadTheNewNameBeforeTheRenameKeepsTheCarriedIden
     EXPECT_EQ(reg.GetAssetGUID(newPath), carried) << "the commit took the new name from the renamed asset";
     AssetMetadata md;
     ASSERT_TRUE(reg.TryGetAssetMetadata(carried, md)) << "a load by the carried GUID finds nothing";
-    EXPECT_EQ(md.Path.filename(), newPath.filename());
+    EXPECT_EQ(md.Path.OnDisk().filename(), newPath.filename());
     EXPECT_FALSE(reg.IsAssetRegistered(oldPath));
 }
 
@@ -2720,7 +2812,7 @@ TEST(AssetDbHardening, AFileCreatedAgainUnderTheOldNameBeforeTheScanCommitsStays
     EXPECT_NE(renamedGuid, carried) << "the commit moved the carried GUID back to the new name";
     AssetMetadata md;
     ASSERT_TRUE(reg.TryGetAssetMetadata(renamedGuid, md)) << "a load of the renamed file finds nothing";
-    EXPECT_EQ(md.Path.filename(), newPath.filename());
+    EXPECT_EQ(md.Path.OnDisk().filename(), newPath.filename());
 }
 
 // A file is renamed while the startup scan holds facts it read at the old path. The commit must not
@@ -2747,7 +2839,7 @@ static void ExpectRenameDuringStartupScanStands(bool derivedIdentity)
     EXPECT_EQ(reg.GetAssetGUID(newPath), renamed);
     AssetMetadata metadata;
     ASSERT_TRUE(reg.TryGetAssetMetadata(renamed, metadata));
-    EXPECT_EQ(metadata.Path.filename(), newPath.filename()) << "the record of the renamed file is not at its new path";
+    EXPECT_EQ(metadata.Path.OnDisk(), newPath) << "the record of the renamed file is not at its new path";
 }
 
 TEST(AssetDbHardening, AFileRenamedWhileTheStartupScanRunsIsRegisteredAtItsNewPathOnly)
@@ -2788,7 +2880,7 @@ static void ExpectRegisterDuringStartupScanKeepsOneRecord(bool derivedIdentity, 
     EXPECT_EQ(reg.GetAssetGUID(assetPath), guid) << "the scan's commit changed the identity of the path";
     AssetMetadata metadata;
     ASSERT_TRUE(reg.TryGetAssetMetadata(guid, metadata));
-    EXPECT_EQ(metadata.Path.filename(), assetPath.filename()) << "the record of the path is not at the path";
+    EXPECT_EQ(metadata.Path.OnDisk().filename(), assetPath.filename()) << "the record of the path is not at the path";
 }
 
 TEST(AssetDbHardening, AFileRegisteredWhileTheStartupScanRunsKeepsOneRecord)
@@ -3047,10 +3139,10 @@ TEST(AssetDbHardening, ParserDrivenDepExtractionOverridesSyntacticFallback)
     AssetMetadata mdAfterRegister{};
     ASSERT_TRUE(reg.TryGetAssetMetadata(matGuid, mdAfterRegister));
     auto found = parsers.FindParser(mdAfterRegister.Path);
-    ASSERT_NE(found, nullptr) << "FindParser returned null for path " << mdAfterRegister.Path.string();
+    ASSERT_NE(found, nullptr) << "FindParser returned null for path " << mdAfterRegister.Path.OnDisk().string();
     EXPECT_EQ(found->GetName(), "FakeFormatAwareParser")
         << "FindParser returned " << (found ? found->GetName() : std::string("null"))
-        << " for path " << mdAfterRegister.Path.string()
+        << " for path " << mdAfterRegister.Path.OnDisk().string()
         << " (registered .fakemat parsers should win over default ones)";
 
     // Trigger lazy dep extraction. With the FakeFormatAwareParser registered,
@@ -3192,6 +3284,29 @@ TEST(AssetDbHardening, PathWithAControlCharacterIsNotADependency)
     const Vector<GUID> deps = DependenciesOfFileWith(root.Path(), "notes.txt", "see " + NulLedPathSpan());
     EXPECT_TRUE(deps.empty()) << "a NUL-led path span resolved to " << deps.size() << " dependencies";
 }
+
+#ifndef _WIN32
+// A path with a ':' after its first part is no dependency, also when a file of that name is on disk: on Windows the
+// ':' starts a drive or a file stream. Only macOS and Linux can hold such a file, so the rows run there.
+TEST(AssetDbHardening, ColonPathIsNotADependency)
+{
+    const TestUtils::ScopedTempDir root{TestUtils::MakeUniqueTempDirectory("ge_assetdb_colon_path")};
+    WriteTextFile(root.Path() / "Textures" / "C:Grass.png", "PNG");
+    WriteTextFile(root.Path() / "C:Grass.png", "PNG");
+
+    // A plain path, a source path (it splits to root/C:Grass.png) and a scene's path field (a parser edge).
+    const std::pair<const char*, std::string> referrers[] = {
+        {"notes.txt", "see @\"Textures/C:Grass.png\""},
+        {"source.txt", "see @\"project:Assets/C:Grass.png\""},
+        {"Field.scene", "[scene name=\"Field\" version=1]\n\n[entity id=\"e_1\"]\n"
+                        "MeshRenderer.material = [path=\"Textures/C:Grass.png\"]\n"}};
+    for (const auto& [fileName, bytes] : referrers)
+    {
+        const Vector<GUID> deps = DependenciesOfFileWith(root.Path(), fileName, bytes);
+        EXPECT_TRUE(deps.empty()) << fileName << " resolved to " << deps.size() << " dependencies";
+    }
+}
+#endif
 
 // ----------------------------------------------------------------------------
 // Phase 5 foundation: AssetSourceSnapshot binary read/write round-trip.
@@ -4057,10 +4172,10 @@ class StoreWithTestSteps final : public AssetDatabase::IAssetStore
     explicit StoreWithTestSteps(UniquePtr<AssetDatabase::IAssetStore> inner) : m_Inner(std::move(inner)) {}
 
     // The point where another writer of the same store can start: inside the save, before its write.
-    mutable std::function<void()> BeforeFirstSave;
+    std::function<void()> BeforeFirstSave;
     // The point where a registration on another thread can land: after the store's write, before the save returns.
-    mutable std::function<void()> AfterFirstSave;
-    mutable bool RefuseFirstSave = false;
+    std::function<void()> AfterFirstSave;
+    bool RefuseFirstSave = false;
     GUID RemovalToHold;
     std::function<void()> BeforeHeldRemoval;
 
@@ -4072,7 +4187,7 @@ class StoreWithTestSteps final : public AssetDatabase::IAssetStore
         return m_Inner->LoadFromFile(path, outError);
     }
     bool SaveToFile(const std::filesystem::path& path, std::string* outError,
-                    AssetDatabase::StoreSaveWait wait) const override
+                    AssetDatabase::StoreSaveWait wait) override
     {
         if (std::exchange(RefuseFirstSave, false))
         {
@@ -4094,6 +4209,21 @@ class StoreWithTestSteps final : public AssetDatabase::IAssetStore
             std::exchange(AfterFirstSave, nullptr)();
         return saved;
     }
+    bool IsFileChanged(const std::filesystem::path& path) override { return m_Inner->IsFileChanged(path); }
+    AssetDatabase::StoreFileLook JoinFileChanges(const std::filesystem::path& path) override
+    {
+        return m_Inner->JoinFileChanges(path);
+    }
+    AssetDatabase::StoreFileChanges TakeFileChanges() override { return m_Inner->TakeFileChanges(); }
+    bool WriteUnsavedChanges(const std::filesystem::path& path, std::string* outError) const override
+    {
+        return m_Inner->WriteUnsavedChanges(path, outError);
+    }
+    bool ReadUnsavedChanges(const std::filesystem::path& path, std::string* outError) override
+    {
+        return m_Inner->ReadUnsavedChanges(path, outError);
+    }
+    uint64 GetUnsavedRevision() const override { return m_Inner->GetUnsavedRevision(); }
     bool UpsertAsset(const AssetDatabase::AssetRecord& record, std::string* outError) override
     {
         return m_Inner->UpsertAsset(record, outError);
@@ -4104,6 +4234,11 @@ class StoreWithTestSteps final : public AssetDatabase::IAssetStore
             std::exchange(BeforeHeldRemoval, nullptr)();
         return m_Inner->RemoveAsset(guid, outError);
     }
+    std::optional<GUID> RestoreRemovedAsset(const std::string& canonicalPath) override
+    {
+        return m_Inner->RestoreRemovedAsset(canonicalPath);
+    }
+    std::optional<AssetDatabase::AssetRecord> TakeAsset(const GUID& guid) override { return m_Inner->TakeAsset(guid); }
     bool MarkMissing(const GUID& guid, bool missing, std::string* outError) override
     {
         return m_Inner->MarkMissing(guid, missing, outError);
@@ -4172,12 +4307,15 @@ class StoreWithTestSteps final : public AssetDatabase::IAssetStore
     }
     std::vector<std::string> GetLoadConflicts() const override { return m_Inner->GetLoadConflicts(); }
     std::vector<AssetDatabase::AssetRecord> TakeDisplacedRecords() override { return m_Inner->TakeDisplacedRecords(); }
+    std::string GetContentVersion() const override { return m_Inner->GetContentVersion(); }
+    bool SetContentVersion(const std::string& version) override { return m_Inner->SetContentVersion(version); }
+    void RewriteFileOnNextSave() override { m_Inner->RewriteFileOnNextSave(); }
 
   private:
     UniquePtr<AssetDatabase::IAssetStore> m_Inner;
-    mutable std::atomic<int> m_WritersInside{0};
-    mutable std::atomic<int> m_MostWritersAtOnce{0};
-    mutable std::atomic<int> m_Saves{0};
+    std::atomic<int> m_WritersInside{0};
+    std::atomic<int> m_MostWritersAtOnce{0};
+    std::atomic<int> m_Saves{0};
 };
 
 // Stored identity, and no scan: only the database can name the files of this project.
@@ -4294,6 +4432,9 @@ TEST(AssetRegistryShutdown, ARowTheOrphanCleanupRemovesDuringASaveIsGoneAfterClo
         };
         project->Store = std::move(steps);
 
+        // The material is deleted first: its row stays, because the scene uses it, and the cleanup removes it.
+        ASSERT_TRUE(reg.TryUnregisterAssetByPath(material));
+        ASSERT_FALSE(saveRan);
         EXPECT_TRUE(reg.TryUnregisterAssetByPath(scene));
         ASSERT_TRUE(saveRan) << "the cleanup did not remove the material, or the save did not write";
         EXPECT_TRUE(project->StoreDirty.load(std::memory_order_relaxed))
@@ -4305,7 +4446,7 @@ TEST(AssetRegistryShutdown, ARowTheOrphanCleanupRemovesDuringASaveIsGoneAfterClo
         AssetRegistry reg;
         ASSERT_TRUE(reg.Initialize());
         ASSERT_TRUE(reg.RegisterSource(desc));
-        EXPECT_TRUE(reg.FindRegisteredGuid(material).IsNull()) << "the row removed during the save came back";
+        EXPECT_FALSE(StoreHasRecord(reg, materialGuid)) << "the row removed during the save came back";
         reg.Shutdown();
     }
 
@@ -4807,13 +4948,17 @@ TEST(AssetDbHardening, ResolvePathTargetReturnsRegisteredGuid)
     ASSERT_FALSE(texGuid.IsNull());
 
     EXPECT_EQ(reg.ResolvePathTarget("textures/grass.png"), texGuid);
-    // Path resolution is Unicode-case-folded across platforms (see
-    // PathNormalization), so mixed case authored in source files still
-    // resolves correctly.
-    EXPECT_EQ(reg.ResolvePathTarget("Textures/Grass.PNG"), texGuid);
-    // Backslashes get normalized to forward slashes by NormalizePathForMap,
-    // so a Windows-authored path also resolves.
-    EXPECT_EQ(reg.ResolvePathTarget("textures\\grass.png"), texGuid);
+    // Where the default volume ignores letter case, the map key folds case and backslashes, so other spellings
+    // resolve too. Elsewhere the parsers give '/' paths (NormalizeAuthoredPath) and a name keeps its case.
+    if (kDefaultVolumeLetterCase == PathLetterCase::Ignored)
+    {
+        EXPECT_EQ(reg.ResolvePathTarget("Textures/Grass.PNG"), texGuid);
+        EXPECT_EQ(reg.ResolvePathTarget("textures\\grass.png"), texGuid);
+    }
+    else
+    {
+        EXPECT_TRUE(reg.ResolvePathTarget("Textures/Grass.PNG").IsNull());
+    }
     EXPECT_TRUE(reg.ResolvePathTarget("textures/does-not-exist.png").IsNull());
     EXPECT_TRUE(reg.ResolvePathTarget("").IsNull());
 
@@ -4968,9 +5113,11 @@ TEST(AssetDbHardening, GetResolvedDependencyEdgesUpgradesPathFormLazily)
 
 namespace
 {
+// The documents these tests scan belong to no asset source.
 class CapturingDepEdgeSink final : public GameEngine::DepEdgeSink
 {
 public:
+    CapturingDepEdgeSink() : DepEdgeSink(std::filesystem::path{}) {}
     void Emit(GameEngine::DepEdge edge) override
     {
         edges.push_back(std::move(edge));
@@ -5170,6 +5317,7 @@ TEST(AssetDbHardening, SceneAssetParserEmitsEntityComponentEdges)
         "[entity id=\"e_200\"]\n"
         "HumanoidRetargeterComponent.Map = \"11111111-2222-3333-4444-555555555555\"\n"
         "HumanoidRetargeterComponent.Speed = 1.5\n"
+        "Name.value = e\"First line\\nNote: the second\"\n"
         "MeshRenderer.fallbackPath = \"meshes/character.fbx\"\n";
     {
         std::ofstream out(scenePath, std::ios::binary | std::ios::trunc);
@@ -5192,6 +5340,7 @@ TEST(AssetDbHardening, SceneAssetParserEmitsEntityComponentEdges)
     //   e_100.Name.value                SKIPPED — string but no path separator
     //   e_200.HumanoidRetargeterComponent.Map       (GUID-form)
     //   e_200.HumanoidRetargeterComponent.Speed     SKIPPED — number
+    //   e_200.Name.value                            SKIPPED — a text with escapes
     //   e_200.MeshRenderer.fallbackPath              (path-form)
     //   metadata-block fields           SKIPPED — outside any [entity ...]
     ASSERT_EQ(sink.edges.size(), 3u);
@@ -5286,6 +5435,292 @@ TEST(AssetDbHardening, SceneAssetParserGivesNoResourceEdgeForABarePathThatIsNotU
     EXPECT_EQ(sink.edges[0].TargetPath, "Textures/Stone.png");
 
     fs::remove_all(tmpRoot, ec);
+}
+
+// A quoted [resource] path that is not UTF-8 text gives no path-target edge, keeps any valid GUID on the
+// same header, keeps neighboring valid UTF-8 headers, and logs one warning naming the file and header
+// without echoing raw invalid UTF-8 bytes or control characters.
+TEST(AssetDbHardening, SceneAssetParserGivesNoResourceEdgeAndWarnsForQuotedPathThatIsNotUtf8)
+{
+    namespace fs = std::filesystem;
+    const TestUtils::ScopedTempDir tempDir(TestUtils::MakeUniqueTempDirectory("ge_assetdb_scene_parser_quoted_utf8"));
+    const fs::path scenePath = tempDir.Path() / "resources.scene";
+    {
+        std::ofstream out(scenePath, std::ios::binary | std::ios::trunc);
+        out << "[scene name=\"Resources\" version=1]\n"
+               "[resource id=\"bad_quoted\" path=\"Textures/\xff\xfe.png\"]\n"
+               "[resource id=\"mixed\" guid=\"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\" path=\"Textures/\xff\xfe.png\"]\n"
+               "[resource id=\"good\" path=\"Textures/Stone.png\"]\n"
+               "[resource id=\"anon\xff\" path=\"Textures/\xff\xfe.png\"]\n"
+               "[resource id=\"ctrl\x07"
+               "_id\" path=\"Textures/\xff\xfe.png\"]\n"
+               "[resource id=\"cafe\" path=\"Textures/caf\xc3\xa9.png\"]\n";
+    }
+
+    AssetMetadata metadata;
+    metadata.Path = scenePath;
+    SceneAssetParser parser(AssetType::Scene, ".scene");
+    CapturingDepEdgeSink sink;
+    std::vector<std::string> warnings;
+    {
+        TestLog::ScopedEngineLogCapture capture(&warnings, Logger::LogLevel::Warning);
+        ASSERT_TRUE(parser.ExtractDependencies(GUID("c0c0c0c0-aaaa-bbbb-cccc-dddddddddddd"), metadata, sink));
+        Logger::Log::Flush();
+    }
+
+    ASSERT_EQ(sink.edges.size(), 3u)
+        << "expected only the GUID edge of mixed and the two valid UTF-8 path edges";
+    EXPECT_EQ(sink.edges[0].FieldLocator, "resources[mixed]");
+    EXPECT_EQ(sink.edges[0].Target, GUID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
+    EXPECT_TRUE(sink.edges[0].TargetPath.empty());
+    EXPECT_EQ(sink.edges[1].FieldLocator, "resources[good]");
+    EXPECT_EQ(sink.edges[1].TargetPath, "Textures/Stone.png");
+    EXPECT_EQ(sink.edges[2].FieldLocator, "resources[cafe]");
+    EXPECT_EQ(sink.edges[2].TargetPath, "Textures/caf\xc3\xa9.png");
+
+    const std::string expectedFile = PathToUtf8(scenePath);
+    ASSERT_EQ(warnings.size(), 4u) << "expected one warning per non-UTF-8 [resource] header";
+    EXPECT_NE(warnings[0].find(expectedFile), std::string::npos) << warnings[0];
+    EXPECT_NE(warnings[0].find("line 2"), std::string::npos) << warnings[0];
+    EXPECT_NE(warnings[0].find("[resource id=\"bad_quoted\"]"), std::string::npos) << warnings[0];
+    EXPECT_NE(warnings[0].find("not UTF-8 text"), std::string::npos) << warnings[0];
+
+    EXPECT_NE(warnings[1].find(expectedFile), std::string::npos) << warnings[1];
+    EXPECT_NE(warnings[1].find("line 3"), std::string::npos) << warnings[1];
+    EXPECT_NE(warnings[1].find("[resource id=\"mixed\"]"), std::string::npos) << warnings[1];
+    EXPECT_NE(warnings[1].find("not UTF-8 text"), std::string::npos) << warnings[1];
+
+    EXPECT_NE(warnings[2].find(expectedFile), std::string::npos) << warnings[2];
+    EXPECT_NE(warnings[2].find("line 5"), std::string::npos) << warnings[2];
+    EXPECT_NE(warnings[2].find("[resource]"), std::string::npos) << warnings[2];
+    EXPECT_NE(warnings[2].find("not UTF-8 text"), std::string::npos) << warnings[2];
+
+    EXPECT_NE(warnings[3].find(expectedFile), std::string::npos) << warnings[3];
+    EXPECT_NE(warnings[3].find("line 6"), std::string::npos) << warnings[3];
+    EXPECT_NE(warnings[3].find("[resource]"), std::string::npos) << warnings[3];
+    EXPECT_EQ(warnings[3].find("ctrl"), std::string::npos) << warnings[3];
+    EXPECT_NE(warnings[3].find("not UTF-8 text"), std::string::npos) << warnings[3];
+    for (const std::string& warning : warnings)
+    {
+        EXPECT_TRUE(IsValidUtf8(warning)) << warning;
+        EXPECT_FALSE(ContainsControlCharacter(warning)) << warning;
+        EXPECT_EQ(warning.find('\xff'), std::string::npos) << warning;
+        EXPECT_NE(warning.find("the scene does not use the file it names and an export does not ship it"),
+                  std::string::npos)
+            << warning;
+        EXPECT_NE(warning.find("Save the file as UTF-8 text."), std::string::npos) << warning;
+    }
+}
+
+// A bare [resource] path that is not UTF-8 text logs one warning naming the file and header.
+TEST(AssetDbHardening, SceneAssetParserWarnsOnceForBareResourcePathThatIsNotUtf8)
+{
+    namespace fs = std::filesystem;
+    const TestUtils::ScopedTempDir tempDir(TestUtils::MakeUniqueTempDirectory("ge_assetdb_scene_parser_bare_warn"));
+    const fs::path scenePath = tempDir.Path() / "bare.scene";
+    {
+        std::ofstream out(scenePath, std::ios::binary | std::ios::trunc);
+        out << "[scene name=\"Bare\" version=1]\n"
+               "[resource id=bad_bare path=Textures/\xff\xfe.png]\n"
+               "[resource id=good path=Textures/Stone.png]\n";
+    }
+
+    AssetMetadata metadata;
+    metadata.Path = scenePath;
+    SceneAssetParser parser(AssetType::Scene, ".scene");
+    CapturingDepEdgeSink sink;
+    std::vector<std::string> warnings;
+    {
+        TestLog::ScopedEngineLogCapture capture(&warnings, Logger::LogLevel::Warning);
+        ASSERT_TRUE(parser.ExtractDependencies(GUID("c0c0c0c0-aaaa-bbbb-cccc-dddddddddddd"), metadata, sink));
+        Logger::Log::Flush();
+    }
+
+    ASSERT_EQ(sink.edges.size(), 1u);
+    EXPECT_EQ(sink.edges[0].FieldLocator, "resources[good]");
+    ASSERT_EQ(warnings.size(), 1u);
+    EXPECT_NE(warnings[0].find(PathToUtf8(scenePath)), std::string::npos) << warnings[0];
+    EXPECT_NE(warnings[0].find("line 2"), std::string::npos) << warnings[0];
+    EXPECT_NE(warnings[0].find("[resource id=\"bad_bare\"]"), std::string::npos) << warnings[0];
+    EXPECT_NE(warnings[0].find("not UTF-8 text"), std::string::npos) << warnings[0];
+    EXPECT_NE(warnings[0].find("the scene does not use the file it names and an export does not ship it"),
+              std::string::npos)
+        << warnings[0];
+}
+
+// A parser edge with a non-UTF-8 TargetPath leaves Target null, logs once per asset and locator across
+// repeated refreshes without echoing control characters or throwing, and does not resolve through
+// GetResolvedDependencyEdges either.
+TEST(AssetDbHardening, RefreshDependencyEdgesSkipsAndWarnsForNonUtf8TargetPath)
+{
+    namespace fs = std::filesystem;
+    const TestUtils::ScopedTempDir tempDir(TestUtils::MakeUniqueTempDirectory("ge_assetdb_refresh_non_utf8_edge"));
+    const fs::path projectRoot = tempDir.Path() / "Assets";
+    const fs::path stonePath = projectRoot / "Textures" / "Stone.png";
+    const fs::path scenePath = projectRoot / "Scenes" / "Main.scene";
+    WriteTextFile(stonePath, "PNGDATA");
+    WriteTextFile(scenePath,
+                  "[scene name=\"Main\" version=1]\n"
+                  "[resource id=\"ok\" path=\"Textures/Stone.png\"]\n"
+                  "[entity id=\"e_1\"]\n"
+                  "MeshRenderer.material = \"Textures/\xff\xfe.mat\"\n"
+                  "MeshRenderer.fallback = \"/outside/\xff\xfe.mat\"\n"
+                  "[entity id=\"e_\x07"
+                  "ctrl\"]\n"
+                  "MeshRenderer.material = \"Textures/\xff\xfe.mat\"\n");
+
+    JobSystem::WorkStealingThreadPool pool(2);
+    ParserRegistry parsers;
+    ASSERT_TRUE(parsers.Initialize());
+    AssetRegistry registry;
+    registry.SetParserRegistry(&parsers);
+    ASSERT_TRUE(registry.Initialize(projectRoot, &pool,
+                                    tempDir.Path() / "AssetDatabase.assetdb",
+                                    tempDir.Path() / "AssetDbCache.sqlite"));
+    {
+        auto scan = registry.ScanDirectoryAsync(projectRoot, true);
+        (void)scan.get();
+    }
+    ASSERT_TRUE(registry.RegisterAsset(stonePath));
+    ASSERT_TRUE(registry.RegisterAsset(scenePath));
+    const GUID stoneGuid = registry.GetAssetGUID(stonePath);
+    const GUID sceneGuid = registry.GetAssetGUID(scenePath);
+    ASSERT_FALSE(stoneGuid.IsNull());
+    ASSERT_FALSE(sceneGuid.IsNull());
+
+    std::vector<DepEdge> edges;
+    std::vector<std::string> warnings;
+    {
+        TestLog::ScopedEngineLogCapture capture(&warnings, Logger::LogLevel::Warning);
+        EXPECT_NO_THROW(edges = registry.RefreshDependencyEdges(sceneGuid));
+        EXPECT_NO_THROW(edges = registry.RefreshDependencyEdges(sceneGuid));
+        Logger::Log::Flush();
+    }
+
+    const auto findByLocator = [](const std::vector<DepEdge>& list, std::string_view locator) -> const DepEdge*
+    {
+        for (const DepEdge& edge : list)
+        {
+            if (edge.FieldLocator == locator)
+                return &edge;
+        }
+        return nullptr;
+    };
+
+    const DepEdge* okEdge = findByLocator(edges, "resources[ok]");
+    ASSERT_NE(okEdge, nullptr);
+    EXPECT_EQ(okEdge->Target, stoneGuid);
+    const DepEdge* relBadEdge = findByLocator(edges, "entities[e_1].MeshRenderer.material");
+    ASSERT_NE(relBadEdge, nullptr);
+    EXPECT_TRUE(relBadEdge->Target.IsNull());
+    const DepEdge* absBadEdge = findByLocator(edges, "entities[e_1].MeshRenderer.fallback");
+    ASSERT_NE(absBadEdge, nullptr);
+    EXPECT_TRUE(absBadEdge->Target.IsNull());
+    const DepEdge* ctrlBadEdge = findByLocator(edges, "entities[e_\x07" "ctrl].MeshRenderer.material");
+    ASSERT_NE(ctrlBadEdge, nullptr);
+    EXPECT_TRUE(ctrlBadEdge->Target.IsNull());
+
+    size_t utf8Warnings = 0;
+    bool sawMaterialLocator = false;
+    bool sawFallbackLocator = false;
+    bool sawUnlabeledWarning = false;
+    bool sawOutsideWarning = false;
+    const std::string expectedFile = PathToUtf8(scenePath);
+    const std::string unlabeledPrefix = "'" + expectedFile + "': a dependency path is not UTF-8 text";
+    for (const std::string& warning : warnings)
+    {
+        if (warning.find("outside the project") != std::string::npos)
+            sawOutsideWarning = true;
+        if (warning.find("not UTF-8 text") != std::string::npos)
+        {
+            ++utf8Warnings;
+            EXPECT_NE(warning.find(expectedFile), std::string::npos) << warning;
+            EXPECT_NE(warning.find("an export does not ship the file it names"), std::string::npos) << warning;
+            EXPECT_NE(warning.find("Save the file as UTF-8 text."), std::string::npos) << warning;
+            EXPECT_TRUE(IsValidUtf8(warning)) << warning;
+            EXPECT_FALSE(ContainsControlCharacter(warning)) << warning;
+            EXPECT_EQ(warning.find("ctrl"), std::string::npos) << warning;
+            if (warning.find("entities[e_1].MeshRenderer.material") != std::string::npos)
+                sawMaterialLocator = true;
+            if (warning.find("entities[e_1].MeshRenderer.fallback") != std::string::npos)
+                sawFallbackLocator = true;
+            if (warning.find(unlabeledPrefix) != std::string::npos)
+                sawUnlabeledWarning = true;
+        }
+    }
+    EXPECT_EQ(utf8Warnings, 3u) << "expected one warning per distinct non-UTF-8 edge across two refreshes";
+    EXPECT_TRUE(sawMaterialLocator);
+    EXPECT_TRUE(sawFallbackLocator);
+    EXPECT_TRUE(sawUnlabeledWarning);
+    EXPECT_FALSE(sawOutsideWarning);
+
+    std::vector<DepEdge> cachedEdges;
+    EXPECT_NO_THROW(cachedEdges = registry.GetResolvedDependencyEdges(sceneGuid));
+    const DepEdge* cachedBad = findByLocator(cachedEdges, "entities[e_1].MeshRenderer.material");
+    ASSERT_NE(cachedBad, nullptr);
+    EXPECT_TRUE(cachedBad->Target.IsNull());
+
+    registry.Shutdown();
+}
+
+// A path lookup and a refused folder rule give no result, no exception and no raw byte in the log for text that is not UTF-8.
+TEST(AssetDbHardening, RegistryPathLookupsAndFolderRuleRefusalRejectNonUtf8Text)
+{
+    namespace fs = std::filesystem;
+    const TestUtils::ScopedTempDir tempDir(TestUtils::MakeUniqueTempDirectory("ge_assetdb_non_utf8_lookups"));
+    const fs::path projectRoot = tempDir.Path() / "project";
+    const fs::path storelessRoot = tempDir.Path() / "pkg";
+    fs::create_directories(projectRoot);
+    fs::create_directories(storelessRoot);
+
+    JobSystem::WorkStealingThreadPool pool(2);
+    ParserRegistry parsers;
+    ASSERT_TRUE(parsers.Initialize());
+    AssetRegistry registry;
+    registry.SetParserRegistry(&parsers);
+    ASSERT_TRUE(registry.Initialize(projectRoot, &pool));
+
+    AssetSourceDesc sourceDesc{};
+    sourceDesc.Alias = "pkg";
+    sourceDesc.Root = storelessRoot;
+    sourceDesc.DerivedIdentity = true;
+    sourceDesc.Priority = 50;
+    ASSERT_TRUE(registry.RegisterSource(sourceDesc));
+
+    const std::string invalidRel = "textures/\xff\xfe.png";
+#if !defined(_WIN32)
+    AssetMetadata rawMetadata{};
+    rawMetadata.Guid = GUID("dddddddd-1111-2222-3333-eeeeeeeeeeee");
+    rawMetadata.Path = storelessRoot / fs::path(invalidRel);
+    rawMetadata.Name = "raw";
+    rawMetadata.Extension = ".png";
+    rawMetadata.Type = AssetType::Texture;
+    ASSERT_TRUE(registry.RegisterAssetMetadata(rawMetadata));
+#endif
+
+    GUID resolvedTarget;
+    GUID resolvedAlias;
+    EXPECT_NO_THROW(resolvedTarget = registry.ResolvePathTarget(invalidRel));
+    EXPECT_NO_THROW(resolvedAlias = registry.ResolveByAlias("pkg:" + invalidRel));
+    EXPECT_TRUE(resolvedTarget.IsNull());
+    EXPECT_TRUE(resolvedAlias.IsNull());
+
+    std::vector<std::string> warnings;
+    bool ruleResult = true;
+    {
+        TestLog::ScopedEngineLogCapture capture(&warnings, Logger::LogLevel::Warning);
+        EXPECT_NO_THROW(ruleResult = registry.SetSourceFolderShipRule("pkg", "Bad\xff\xfe", "always"));
+        Logger::Log::Flush();
+    }
+    EXPECT_FALSE(ruleResult);
+    ASSERT_FALSE(warnings.empty());
+    for (const std::string& warning : warnings)
+    {
+        EXPECT_EQ(warning.find('\xff'), std::string::npos) << warning;
+        EXPECT_TRUE(IsValidUtf8(warning)) << warning;
+    }
+
+    registry.Shutdown();
 }
 
 namespace
@@ -5720,6 +6155,111 @@ TEST(AssetDbHardening, MaterialParserEdgesPersistThroughRegistry)
 
     reg.Shutdown();
     fs::remove_all(tmpRoot, ec);
+}
+
+// A project with one texture and one material, opened with a cache and the asset parsers.
+class ReferenceByPath : public ::testing::Test
+{
+  protected:
+    void Open(const std::string& material)
+    {
+        WriteTextFile(m_Texture, "PNGDATA");
+        WriteTextFile(m_Material, material);
+        ASSERT_TRUE(m_Parsers.Initialize());
+        m_Registry.SetParserRegistry(&m_Parsers);
+        ASSERT_TRUE(m_Registry.Initialize(m_Root.Path(), &m_Pool));
+        m_Registry.WaitForStartupScan("project");
+        ASSERT_TRUE(m_Registry.RegisterAsset(m_Texture));
+        ASSERT_TRUE(m_Registry.RegisterAsset(m_Material));
+        m_TextureGuid = m_Registry.GetAssetGUID(m_Texture);
+        m_MaterialGuid = m_Registry.GetAssetGUID(m_Material);
+        ASSERT_FALSE(m_TextureGuid.IsNull());
+        ASSERT_FALSE(m_MaterialGuid.IsNull());
+    }
+
+    void TearDown() override { m_Registry.Shutdown(); }
+
+    bool MaterialUses(const GUID& guid)
+    {
+        const Vector<GUID> used = m_Registry.GetDependencies(m_MaterialGuid);
+        return std::find(used.begin(), used.end(), guid) != used.end();
+    }
+
+    const TestUtils::ScopedTempDir m_Root{TestUtils::MakeUniqueTempDirectory("ge_assetdb_by_path")};
+    const std::filesystem::path m_Texture = m_Root.Path() / "textures" / "albedo.png";
+    const std::filesystem::path m_Material = m_Root.Path() / "test.material";
+    JobSystem::WorkStealingThreadPool m_Pool{2};
+    ParserRegistry m_Parsers;
+    AssetRegistry m_Registry;
+    GUID m_TextureGuid;
+    GUID m_MaterialGuid;
+};
+
+// The first query reads the file, and each later one reads the cache: both give a reference whose path has a file.
+TEST_F(ReferenceByPath, StaysInTheCacheWhenThePathHasAFile)
+{
+    Open(R"({"textures": {"Albedo": "textures/albedo.png"}})");
+    ASSERT_TRUE(MaterialUses(m_TextureGuid)) << "read from the file";
+    EXPECT_TRUE(MaterialUses(m_TextureGuid)) << "read from the cache";
+    const Vector<GUID> users = m_Registry.GetDependents(m_TextureGuid);
+    ASSERT_EQ(users.size(), 1u);
+    EXPECT_EQ(users[0], m_MaterialGuid);
+}
+
+// The material is deleted and nothing else names the texture. The file of the texture is there, so the texture keeps
+// its record, its import settings and its GUID.
+TEST_F(ReferenceByPath, LeavesTheTextureOfADeletedMaterialItsImportSettings)
+{
+    Open(R"({"textures": {"Albedo": "textures/albedo.png"}})");
+    ASSERT_TRUE(m_Registry.SetMetaValue(m_Texture, "tags", "stone"));
+    ASSERT_TRUE(MaterialUses(m_TextureGuid));
+    std::filesystem::remove(m_Material);
+    ASSERT_TRUE(m_Registry.TryUnregisterAssetByPath(m_Material));
+
+    EXPECT_TRUE(StoreHasRecord(m_Registry, m_TextureGuid));
+    EXPECT_EQ(m_Registry.GetAssetGUID(m_Texture), m_TextureGuid);
+    std::string setting;
+    EXPECT_TRUE(m_Registry.TryGetMetaValue(m_Texture, "tags", setting));
+    EXPECT_EQ(setting, "stone");
+}
+
+// Fix Up Redirects writes a new GUID into the material. The texture that the same material names by path stays known.
+TEST_F(ReferenceByPath, StaysInTheCacheWhenFixUpRedirectsWritesTheFile)
+{
+    const GUID oldGuid("00000000-0000-4000-8000-000000001012");
+    Open(R"({"textures": {"Albedo": "textures/albedo.png", "Normal": ")" + oldGuid.ToString() + R"("}})");
+    const std::filesystem::path normal = m_Root.Path() / "textures" / "normal.png";
+    WriteTextFile(normal, "PNGDATA 2");
+    ASSERT_TRUE(m_Registry.RegisterAsset(normal));
+    const GUID normalGuid = m_Registry.GetAssetGUID(normal);
+    ASSERT_TRUE(m_Registry.AddRedirect(oldGuid, normalGuid));
+
+    EXPECT_EQ(m_Registry.FixUpRedirects(), 1u);
+    EXPECT_TRUE(MaterialUses(normalGuid));
+    EXPECT_TRUE(MaterialUses(m_TextureGuid));
+}
+
+// The file at the path has another GUID now, and a redirect leads to it. The material needs no redirect, because it has
+// no GUID. So Fix Up Redirects removes the redirect, and leaves the file as it is.
+TEST_F(ReferenceByPath, KeepsNoRedirect)
+{
+    const std::string material = R"({"textures": {"Albedo": "textures/albedo.png"}})";
+    Open(material);
+    ASSERT_TRUE(MaterialUses(m_TextureGuid));
+    ASSERT_TRUE(m_Registry.TryUnregisterAssetByPath(m_Texture));
+    AssetMetadata replacement{};
+    replacement.Guid = GUID("00000000-0000-4000-8000-000000001013");
+    replacement.Path = m_Texture;
+    replacement.Type = AssetType::Texture;
+    ASSERT_TRUE(m_Registry.RegisterAssetMetadata(replacement));
+    ASSERT_EQ(m_Registry.GetAssetGUID(m_Texture), replacement.Guid);
+    ASSERT_TRUE(m_Registry.AddRedirect(m_TextureGuid, replacement.Guid));
+    ASSERT_EQ(m_Registry.GetDependents(m_TextureGuid).size(), 1u) << "the cache has the GUID of the last read";
+
+    EXPECT_EQ(m_Registry.FixUpRedirects(), 0u);
+    EXPECT_FALSE(m_Registry.ProjectSourcePinned()->Store->ResolveRedirect(m_TextureGuid).has_value());
+    EXPECT_TRUE(MaterialUses(replacement.Guid));
+    EXPECT_EQ(ReadTextFile(m_Material), material);
 }
 
 TEST(AssetDbHardening, SceneParserEdgesPersistThroughRegistry)
@@ -6553,6 +7093,76 @@ TEST(AssetDbHardening, ModelAssetParserGlbEmitsImageEdges)
     fs::remove_all(tmpRoot, ec);
 }
 
+// A .glb whose JSON names an external buffer file gives an edge to that file, as a .gltf does.
+TEST(AssetDbHardening, ModelAssetParserGlbEmitsAnEdgeToItsExternalBufferFile)
+{
+    namespace fs = std::filesystem;
+    const TestUtils::ScopedTempDir root{TestUtils::MakeUniqueTempDirectory("ge_assetdb_model_glb_buffer")};
+    const fs::path glbPath = root.Path() / "model.glb";
+    WriteGlb(glbPath, R"({"asset": {"version": "2.0"}, "buffers": [{"byteLength": 12, "uri": "model.bin"}]})");
+
+    AssetMetadata md;
+    md.Path = glbPath;
+    CapturingDepEdgeSink sink;
+    ASSERT_TRUE(ModelAssetParser().ExtractDependencies(GUID("99999999-1234-1234-1234-123456789013"), md, sink));
+
+    ASSERT_EQ(sink.edges.size(), 1u) << "the .glb gives no edge to its buffer file";
+    EXPECT_EQ(sink.edges[0].TargetPath, PathToUtf8((root.Path() / "model.bin").lexically_normal()));
+    EXPECT_EQ(sink.edges[0].FieldLocator, "buffers.uri");
+}
+
+// A buffer path that is not UTF-8 names no file: the scan gives no edge for it, warns with the model, the buffer's
+// index and the fix, and still gives the edge of the model's other buffer.
+TEST(AssetDbHardening, ModelAssetParserGivesNoEdgeForABufferPathThatIsNotUtf8AndWarns)
+{
+    namespace fs = std::filesystem;
+    const TestUtils::ScopedTempDir root{TestUtils::MakeUniqueTempDirectory("ge_assetdb_model_buffer_not_utf8")};
+    const fs::path gltfPath = root.Path() / "model.gltf";
+    std::ofstream(gltfPath, std::ios::binary)
+        << R"({"asset": {"version": "2.0"}, "buffers": [{"byteLength": 12, "uri": "model.bin"}, )"
+        << "{\"byteLength\": 12, \"uri\": \"Caf\xE9.bin\"}]}";
+
+    AssetMetadata md;
+    md.Path = gltfPath;
+    CapturingDepEdgeSink sink;
+    std::vector<std::string> warnings;
+    {
+        TestLog::ScopedEngineLogCapture capture(&warnings, Logger::LogLevel::Warning);
+        ASSERT_TRUE(ModelAssetParser().ExtractDependencies(GUID("99999999-1234-1234-1234-123456789014"), md, sink));
+        Logger::Log::Flush();
+    }
+
+    ASSERT_EQ(sink.edges.size(), 1u) << "the scan gives an edge to a file the path does not name";
+    EXPECT_EQ(sink.edges[0].TargetPath, PathToUtf8((root.Path() / "model.bin").lexically_normal()));
+    const std::string warning = TestLog::FirstLineContaining(warnings, "not UTF-8");
+    EXPECT_NE(warning.find("model.gltf' names buffer 1 by a path that is not UTF-8"), std::string::npos) << warning;
+    EXPECT_NE(warning.find("the engine reads no file by that name"), std::string::npos) << warning;
+    EXPECT_NE(warning.find("Rename the file"), std::string::npos) << warning;
+}
+
+// A file that does not parse gives no edges, and the scan's Debug line gives cgltf's reason.
+TEST(AssetDbHardening, ModelAssetParserSaysWhyAGltfFileDoesNotParse)
+{
+    namespace fs = std::filesystem;
+    const TestUtils::ScopedTempDir root{TestUtils::MakeUniqueTempDirectory("ge_assetdb_model_gltf_unparsed")};
+    const fs::path gltfPath = root.Path() / "model.gltf";
+    std::ofstream(gltfPath, std::ios::binary) << R"({"asset": {"version": "2.0"}, "buffers": [)";
+
+    AssetMetadata md;
+    md.Path = gltfPath;
+    CapturingDepEdgeSink sink;
+    std::vector<std::string> lines;
+    {
+        TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Debug);
+        EXPECT_FALSE(ModelAssetParser().ExtractDependencies(GUID("99999999-1234-1234-1234-123456789015"), md, sink));
+        Logger::Log::Flush();
+    }
+
+    EXPECT_TRUE(sink.edges.empty());
+    const std::string line = TestLog::FirstLineContaining(lines, "does not parse as glTF");
+    EXPECT_NE(line.find("(cgltf_parse: "), std::string::npos) << "no reason: '" << line << "'";
+}
+
 // The locator of an FBX edge names the material and the slot that reads the file.
 TEST(AssetDbHardening, ModelAssetParserFbxEmitsOneEdgePerMaterialSlotThatReadsAFile)
 {
@@ -7374,7 +7984,7 @@ TEST(AssetDbHardening, RegistryResolvesMetadataForRedirectTargetWithNoDirectReco
     AssetMetadata viaStable{};
     EXPECT_TRUE(reg.TryGetAssetMetadata(stable, viaStable))
         << "a stable GUID whose only trace is a redirect target must still resolve metadata";
-    EXPECT_EQ(viaStable.Path.filename().string(), "zone.tzone");
+    EXPECT_EQ(viaStable.Path.OnDisk().filename().string(), "zone.tzone");
 
     // The derived GUID still resolves too (its own record is intact).
     AssetMetadata viaDerived{};

@@ -4,6 +4,7 @@
 #include "Engine/Rendering/RenderServices.h"
 #include "Logger/Logger.h"
 #include "Rendering/Camera/CameraTypes.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <fstream>
@@ -87,7 +88,7 @@ std::optional<Engine::Renderer::FarMatchPreset> ReadFarMatch(const nlohmann::jso
     using Engine::Renderer::FarMatchPreset;
     const auto it = rendering.find(LodProjectSettings::kFarMatchKey);
     const bool changed =
-        FarMatchReadChanged(sourceFile.generic_string() + '\n' + (it == rendering.end() ? std::string() : it->dump()));
+        FarMatchReadChanged(PathToUtf8(sourceFile) + '\n' + (it == rendering.end() ? std::string() : it->dump()));
     if (it == rendering.end())
         return std::nullopt;
     FarMatchPreset preset = FarMatchPreset::Default;
@@ -195,7 +196,7 @@ LodProjectSettings LodProjectSettings::Load(const std::filesystem::path& workspa
     if (root.is_discarded() || !root.is_object())
     {
         Logger::Log::Warning("LodProjectSettings: '{}' is not readable JSON — using defaults",
-                             settingsPath.generic_string());
+                             PathToUtf8(settingsPath));
         return settings;
     }
 

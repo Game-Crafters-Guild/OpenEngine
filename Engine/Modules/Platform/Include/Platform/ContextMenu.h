@@ -96,7 +96,8 @@ public:
 
 struct ContextMenuItemDesc {
     std::string Path;      // e.g. "File/New/Scene"
-    uint32_t    CommandId; // 0 => non-clickable node (submenu-only descriptor)
+    // 0 => a row that runs nothing: the submenu that other paths continue, else a disabled row.
+    uint32_t    CommandId;
     uint32_t    Flags    = MenuItemFlag_None;
     int         Priority = 0;
     std::string IconPath;

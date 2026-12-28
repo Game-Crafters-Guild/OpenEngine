@@ -10,6 +10,8 @@
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Memory/AllocationCountScope.h"
 #include "Memory/Testing/EngineAllocationsCounted.h"
+#include "ScopedFileRangeHold.h"
+#include "ScopedShippedContent.h"
 #include "TestTempDir.h"
 #include "Types/Fnv1a.h"
 
@@ -137,6 +139,34 @@ TEST_F(AssetRegistryWholeFileHash, AFileOutsideTheProjectIsHashedOnEveryCall)
     std::filesystem::remove_all(outside, ec);
 }
 
+// A file that only the packed file holds, in the project and outside it, hashes to the hash of its bytes read loose.
+// The bytes span more than one disk chunk.
+TEST_F(AssetRegistryWholeFileHash, AFileThatOnlyThePackedFileHoldsIsHashedFromIt)
+{
+    std::string text;
+    for (int i = 0; i < 150000; ++i)
+        text.push_back(static_cast<char>('a' + i % 23));
+    const std::vector<uint8_t> bytes(text.begin(), text.end());
+    WriteText(m_File, text);
+    AssetRegistry registry;
+    ASSERT_TRUE(registry.Initialize(m_Root, &m_Pool));
+    ASSERT_EQ(registry.TryGetWholeFileHash(m_File), HashOf(text)) << "the loose file";
+    std::filesystem::remove(m_File);
+    const std::filesystem::path pack = TestUtils::MakeUniqueTempDirectory("ge_whole_file_hash_pack");
+    std::filesystem::create_directories(pack);
+    {
+        const FileSystem::ScopedShippedContent content(pack / "Project.gepak", m_Root, {{"leaf.txt", bytes}});
+        EXPECT_EQ(registry.TryGetWholeFileHash(m_File), HashOf(text)) << "a project file";
+    }
+    {
+        const FileSystem::ScopedShippedContent content(pack / "Outside.gepak", pack / "Game", {{"leaf.txt", bytes}});
+        EXPECT_EQ(registry.TryGetWholeFileHash(pack / "Game" / "leaf.txt"), HashOf(text)) << "a file outside the project";
+    }
+    registry.Shutdown();
+    std::error_code ec;
+    std::filesystem::remove_all(pack, ec);
+}
+
 // A file replaced after its hash was taken: the scan records the new fingerprint, so Shutdown drops the old
 // hash and the next session reads the file.
 TEST_F(AssetRegistryWholeFileHash, AFileReplacedAfterItsHashIsReadInTheNextSession)
@@ -218,33 +248,20 @@ TEST_F(AssetRegistryWholeFileHash, TheSavedFingerprintKeepsItsValueAndEqualsTheS
     }
 }
 
-// The store reconciler saves the same hash with its own limit between the two forms. Its known answers come from its
-// two former folds: the prefix form at 100 KiB, 1 MiB and 16 MiB, and the five samples at 16 MiB + 1.
-TEST_F(AssetRegistryWholeFileHash, TheReconcilersSavedHashKeepsItsValue)
+#if defined(_WIN32)
+// Another program denies the reads of the second half. The first of the five samples reads, the last ones do not.
+TEST_F(AssetRegistryWholeFileHash, AFileThatRefusesAReadHasNoFingerprint)
 {
     using AssetCore::SnapshotFingerprint;
-    struct KnownHash
-    {
-        size_t Size;
-        std::string Hash;
-    };
-    const KnownHash known[] = {{size_t{100} * 1024, "D2EF2D069CEC785C"},
-                               {size_t{1024} * 1024, "EC6BFDAC723E3D55"},
-                               {size_t{16} * 1024 * 1024, "CAE9F0EC2EF70F62"},
-                               {size_t{16} * 1024 * 1024 + 1, "4B228412B991A67C"}};
-    for (const KnownHash& file : known)
-    {
-        m_File = m_Root / ("reconciled-" + std::to_string(file.Size) + ".bin");
-        WriteCountingBytes(m_File, file.Size);
-        const int64_t size = static_cast<int64_t>(file.Size);
-        EXPECT_EQ(SnapshotFingerprint::ReadHash(m_File, size, SnapshotFingerprint::kReconcilePrefixFormMaxFileBytes),
-                  file.Hash)
-            << file.Size << " bytes";
-        EXPECT_EQ(StepFingerprint(m_File, SnapshotFingerprint::kReconcilePrefixFormMaxFileBytes), file.Hash)
-            << file.Size << " bytes";
-        std::filesystem::remove(m_File);
-    }
+    constexpr size_t kBytes = size_t{2} * 1024 * 1024;
+    WriteCountingBytes(m_File, kBytes);
+    const TestUtils::ScopedFileRangeHold hold(m_File, kBytes / 2, TestUtils::HeldAccess::ReadAndWrite);
+    ASSERT_TRUE(hold.IsHeld());
+    EXPECT_EQ(SnapshotFingerprint::ReadHash(m_File, static_cast<int64_t>(kBytes),
+                                            SnapshotFingerprint::kScanPrefixFormMaxFileBytes),
+              "");
 }
+#endif
 
 // Two hashes of a file that was replaced twice in one session queue two rows. Shutdown writes them in order, so the
 // next session loads the facts of the file on the disk.

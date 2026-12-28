@@ -3,8 +3,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
+#include <numbers>
+#include <string>
+#include <vector>
 
 #include "Mathematics/Quaternion.h"
 #include "Mathematics/Vector3.h"
@@ -16,7 +20,7 @@ using namespace GameEngine::Rendering;
 
 namespace {
 
-constexpr double kPi = 3.14159265358979323846;
+constexpr double kPi = std::numbers::pi;
 constexpr double kDegreesPerRadian = 180.0 / kPi;
 
 // The Spencer (1971) Fourier series for the declination, in radians: the reference the model is held
@@ -55,6 +59,58 @@ void SunAtHour(const SolarFrame& frame, float hours, float out[3])
     std::memcpy(out, state.sunDirWS.v, sizeof(state.sunDirWS));
 }
 
+GameEngine::Mathematics::Vector3 MoonAtHour(const SolarFrame& frame, float hours, float moonArcPosition)
+{
+    SkySettings settings{};
+    settings.timeOfDayHours = hours;
+    settings.moonArcPosition = moonArcPosition;
+    SkySystemState state{};
+    ComputeSimpleSunMoon(settings, SkySystemConfig{}, frame, state);
+    return state.moonDirWS;
+}
+
+// The standard altitude and azimuth of a body at declination `declinationRadians` and hour angle
+// `hourAngleRadians` (west of the meridian positive), for an observer at `latitudeDegrees`.
+double ReferenceElevationDegrees(double latitudeDegrees, double declinationRadians, double hourAngleRadians)
+{
+    const double latitude = latitudeDegrees / kDegreesPerRadian;
+    return std::asin(std::sin(latitude) * std::sin(declinationRadians) +
+                     std::cos(latitude) * std::cos(declinationRadians) * std::cos(hourAngleRadians)) *
+           kDegreesPerRadian;
+}
+
+// Degrees from north toward east, in [0, 360).
+double ReferenceAzimuthDegrees(double latitudeDegrees, double declinationRadians, double hourAngleRadians)
+{
+    const double latitude = latitudeDegrees / kDegreesPerRadian;
+    const double towardEast = -std::cos(declinationRadians) * std::sin(hourAngleRadians);
+    const double towardNorth = std::sin(declinationRadians) * std::cos(latitude) -
+                               std::cos(declinationRadians) * std::cos(hourAngleRadians) * std::sin(latitude);
+    const double azimuth = std::atan2(towardEast, towardNorth) * kDegreesPerRadian;
+    return azimuth < 0.0 ? azimuth + 360.0 : azimuth;
+}
+
+double AzimuthDifferenceDegrees(double first, double second)
+{
+    const double difference = std::abs(first - second);
+    return std::min(difference, 360.0 - difference);
+}
+
+// The angle between two unit directions, in degrees, from float components summed in double.
+double DegreesBetween(const GameEngine::Mathematics::Vector3& first, const GameEngine::Mathematics::Vector3& second)
+{
+    const double dot = static_cast<double>(first.x) * second.x + static_cast<double>(first.y) * second.y + static_cast<double>(first.z) * second.z;
+    return std::acos(std::clamp(dot, -1.0, 1.0)) * kDegreesPerRadian;
+}
+
+// A measured difference as the test's XML records it, in scientific notation.
+std::string Scientific(double value)
+{
+    char text[32];
+    std::snprintf(text, sizeof(text), "%.3e", value);
+    return text;
+}
+
 uint32_t Bits(float value)
 {
     uint32_t bits = 0;
@@ -62,10 +118,9 @@ uint32_t Bits(float value)
     return bits;
 }
 
-// The sun and moon placement the sky used before it had a latitude or a date: one great circle
-// through the zenith, noon straight up, east = south x up with south = -Z. It is the golden for the
-// default site, so it is kept here now that production no longer has it, with the moon trailing the
-// sun by its cycle as production places it.
+// The golden sun and moon of the default site: one great circle through the zenith, noon straight
+// up, east = south x up with south = -Z, the moon the arc's turn of hour angle behind the sun. On
+// the equinox the full moon of the ecliptic stands on this circle too.
 struct GreatCircle
 {
     float Sun[3];
@@ -74,7 +129,7 @@ struct GreatCircle
 
 GreatCircle PreviousGreatCircle(float timeOfDayHours, float moonArcPosition)
 {
-    constexpr float kTwoPi = 2.0f * 3.14159265f;
+    constexpr float kTwoPi = 2.0f * std::numbers::pi_v<float>;
     const float noon[3] = {0.0f, 1.0f, 0.0f};
     const float south[3] = {0.0f, 0.0f, -1.0f};
     const float up[3] = {0.0f, 1.0f, 0.0f};
@@ -102,10 +157,19 @@ GreatCircle PreviousGreatCircle(float timeOfDayHours, float moonArcPosition)
     return result;
 }
 
+// The moon as the sky placed it before it kept to the ecliptic: on the sun's own daily circle, the
+// arc's turn of hour angle behind the sun.
+GameEngine::Mathematics::Vector3 SunsCircleMoon(const SolarFrame& frame, float hours, float moonArcPosition)
+{
+    constexpr float kTwoPi = 2.0f * std::numbers::pi_v<float>;
+    const float moonTheta = SolarHourAngleRadians(hours) - (moonArcPosition - std::floor(moonArcPosition)) * kTwoPi;
+    return SolarDirection(frame, std::cos(moonTheta), std::sin(moonTheta));
+}
+
 // The previous follow-mode inverse at the default site: the direction's angle on that great circle.
 float PreviousHourFromDirection(const float direction[3])
 {
-    constexpr float kTwoPi = 2.0f * 3.14159265f;
+    constexpr float kTwoPi = 2.0f * std::numbers::pi_v<float>;
     const float east[3] = {1.0f, -0.0f, 0.0f};
     const float noon[3] = {0.0f, 1.0f, 0.0f};
     const float c = direction[0] * east[0] + direction[1] * east[1] + direction[2] * east[2];
@@ -225,51 +289,314 @@ TEST(SolarPath, NoonElevationAndDayLengthAtTwoLatitudesAndTwoDates)
     }
 }
 
-// The guard for the slice: at latitude 0, day 80 and north 0 the sky's sun and moon are the
-// previous great circle's, bit for bit, at every minute of the day, and the follow mode reads the
-// same hour back. A reordered float expression, a renormalised vector or a moon moved off the sun's
-// circle all fail here. 0.96618974 is the moon arc ddgi_sponza.scene stores.
+// At latitude 0, day 80 and north 0 the sky's sun is the previous great circle's, bit for bit, every
+// minute, and the follow mode reads the same hour back. On the equinox the ecliptic crosses the
+// equator at the sun, so the full moon stays on that circle within kFullMoonTolerance.
 TEST(SolarPath, TheDefaultIsTodaysGreatCircle)
 {
+    // Float rounding of the moon's longitude (pi in float) and of the tilt's sine and cosine.
+    constexpr float kFullMoonTolerance = 1e-6f;
+    constexpr float kFullMoon = 0.5f;
     const SolarFrame frame = MakeSolarFrame(EarthPathAngles({}));
     constexpr int kMinutesPerDay = 24 * 60;
     int zeroSignFlips = 0;
     int daylightMinutes = 0;
+    float largestFullMoonDifference = 0.0f;
 
-    for (const float moonArc : {0.5f, 0.96618974f})
+    for (int minute = 0; minute < kMinutesPerDay; ++minute)
     {
-        for (int minute = 0; minute < kMinutesPerDay; ++minute)
+        const float hours = static_cast<float>(minute) / 60.0f;
+        SkySettings settings{};
+        settings.timeOfDayHours = hours;
+        settings.moonArcPosition = kFullMoon;
+        SkySystemState state{};
+        ComputeSimpleSunMoon(settings, SkySystemConfig{}, frame, state);
+        const GreatCircle previous = PreviousGreatCircle(hours, kFullMoon);
+
+        EXPECT_TRUE(SameDirection(previous.Sun, state.sunDirWS.v)) << "sun at minute " << minute;
+        for (int i = 0; i < 3; ++i)
         {
-            const float hours = static_cast<float>(minute) / 60.0f;
-            SkySettings settings{};
-            settings.timeOfDayHours = hours;
-            settings.moonArcPosition = moonArc;
-            SkySystemState state{};
-            ComputeSimpleSunMoon(settings, SkySystemConfig{}, frame, state);
-            const GreatCircle previous = PreviousGreatCircle(hours, moonArc);
-
-            EXPECT_TRUE(SameDirection(previous.Sun, state.sunDirWS.v)) << "sun at minute " << minute;
-            EXPECT_TRUE(SameDirection(previous.Moon, state.moonDirWS.v))
-                << "moon at minute " << minute << ", arc " << moonArc;
-            if (Bits(previous.Sun[2]) != Bits(state.sunDirWS[2]))
-            {
-                ++zeroSignFlips;
-                // 18:00 and 00:00 (= 24:00) themselves are in the window: float pi is slightly over
-                // pi, so sin at 18:00 and cos at 00:00 come out as tiny negatives, not zero.
-                EXPECT_TRUE(hours >= 18.0f || hours == 0.0f)
-                    << "the only allowed difference falls from 18:00 to 24:00, not at " << hours;
-            }
-            if (state.primaryMoonBlend == 0.0f)
-                ++daylightMinutes;
-
-            EXPECT_EQ(Bits(SolarHourFromDirection(frame, state.sunDirWS)), Bits(PreviousHourFromDirection(previous.Sun)))
-                << "follow-mode hour at minute " << minute;
+            const float difference = std::abs(previous.Moon[i] - state.moonDirWS[i]);
+            largestFullMoonDifference = std::max(largestFullMoonDifference, difference);
+            EXPECT_LE(difference, kFullMoonTolerance) << "full moon at minute " << minute << ", component " << i;
         }
+        if (Bits(previous.Sun[2]) != Bits(state.sunDirWS[2]))
+        {
+            ++zeroSignFlips;
+            // 18:00 and 00:00 (= 24:00) themselves are in the window: float pi is slightly over
+            // pi, so sin at 18:00 and cos at 00:00 come out as tiny negatives, not zero.
+            EXPECT_TRUE(hours >= 18.0f || hours == 0.0f)
+                << "the only allowed difference falls from 18:00 to 24:00, not at " << hours;
+        }
+        if (state.primaryMoonBlend == 0.0f)
+            ++daylightMinutes;
+
+        EXPECT_EQ(Bits(SolarHourFromDirection(frame, state.sunDirWS)), Bits(PreviousHourFromDirection(previous.Sun)))
+            << "follow-mode hour at minute " << minute;
     }
 
     EXPECT_GT(zeroSignFlips, 0) << "the -0 case this test allows for was never exercised";
     // Day is w == 0: 06:04:35 to 17:55:25 at the default site, so 06:05 to 17:55 inclusive.
-    EXPECT_EQ(daylightMinutes, 2 * (17 * 60 + 55 - (6 * 60 + 5) + 1));
+    EXPECT_EQ(daylightMinutes, 17 * 60 + 55 - (6 * 60 + 5) + 1);
+    ::testing::Test::RecordProperty("LargestFullMoonComponentDifference", Scientific(largestFullMoonDifference));
+}
+
+// The default scene (latitude 40 on the March equinox, a full moon) keeps its moon: every minute of
+// the day it stands where the sun's-circle placement put it, within kTolerance per component.
+TEST(SolarPath, TheDefaultScenesFullMoonStaysWhereItWas)
+{
+    constexpr float kTolerance = 1e-6f;
+    const SolarSite site{40.0f, kMarchEquinoxDay, 0.0f};
+    const SolarFrame frame = MakeSolarFrame(EarthPathAngles(site));
+    float largestDifference = 0.0f;
+    for (int minute = 0; minute < 24 * 60; ++minute)
+    {
+        const float hours = static_cast<float>(minute) / 60.0f;
+        const GameEngine::Mathematics::Vector3 moon = MoonAtHour(frame, hours, 0.5f);
+        const GameEngine::Mathematics::Vector3 previous = SunsCircleMoon(frame, hours, 0.5f);
+        for (int i = 0; i < 3; ++i)
+        {
+            const float difference = std::abs(moon[i] - previous[i]);
+            largestDifference = std::max(largestDifference, difference);
+            EXPECT_LE(difference, kTolerance) << "minute " << minute << ", component " << i;
+        }
+    }
+    ::testing::Test::RecordProperty("LargestComponentDifference", Scientific(largestDifference));
+}
+
+// A full moon stands opposite the sun on the ecliptic, at minus the sun's declination: at latitude 40
+// it culminates due south 26.6 degrees up on 21 June and as high as the June noon sun on 21 December.
+// The reference is the standard altitude formula with the Spencer declination (gap at most 0.014).
+TEST(SolarPath, AFullMoonStandsOppositeTheSunOnTheEcliptic)
+{
+    constexpr double kElevationToleranceDegrees = 0.05;
+    // At midnight the full moon crosses the meridian; float pi puts the hour a few 1e-7 rad off it.
+    constexpr double kAzimuthToleranceDegrees = 0.01;
+    for (const int32_t day : {int32_t{172}, int32_t{355}})
+    {
+        const SolarFrame frame = MakeSolarFrame(EarthPathAngles({40.0f, day, 0.0f}));
+        const GameEngine::Mathematics::Vector3 moon = MoonAtHour(frame, 0.0f, 0.5f);
+        const double moonDeclination = -SpencerDeclinationRadians(day);
+        const double expected = ReferenceElevationDegrees(40.0, moonDeclination, 0.0);
+        EXPECT_NEAR(DegreesFromUp(moon.v), expected, kElevationToleranceDegrees) << "day " << day;
+        const double bearing = SolarBearingRadians(frame, moon) * kDegreesPerRadian;
+        EXPECT_LT(AzimuthDifferenceDegrees(bearing < 0.0 ? bearing + 360.0 : bearing, 180.0), kAzimuthToleranceDegrees)
+            << "day " << day << ": the full moon culminates due south at midnight";
+    }
+}
+
+// At the March equinox a first quarter stands on the ecliptic 23.44 degrees north of the equator and
+// 6 hours east of the sun. At latitude 40 at 19:00 the standard formula (declination 23.44, hour angle
+// 15 degrees) puts it about 69.2 degrees up, 15 degrees west of the meridian.
+TEST(SolarPath, AnEquinoxFirstQuarterStandsOnTheEcliptic)
+{
+    constexpr double kToleranceDegrees = 0.01;
+    constexpr double kTiltRadians = 23.44 / kDegreesPerRadian;
+    constexpr double kHourAngleRadians = 15.0 / kDegreesPerRadian;
+    const SolarFrame frame = MakeSolarFrame(EarthPathAngles({40.0f, kMarchEquinoxDay, 0.0f}));
+    const GameEngine::Mathematics::Vector3 moon = MoonAtHour(frame, 19.0f, 0.25f);
+
+    const double declination =
+        std::asin(std::clamp(static_cast<double>(GameEngine::Mathematics::Vector3::Dot(moon, frame.Pole)), -1.0, 1.0));
+    EXPECT_NEAR(declination * kDegreesPerRadian, 23.44, kToleranceDegrees) << "the moon's distance from the sun's circle";
+    EXPECT_NEAR(DegreesFromUp(moon.v), ReferenceElevationDegrees(40.0, kTiltRadians, kHourAngleRadians), kToleranceDegrees);
+    const double bearing = SolarBearingRadians(frame, moon) * kDegreesPerRadian;
+    EXPECT_LT(AzimuthDifferenceDegrees(bearing < 0.0 ? bearing + 360.0 : bearing,
+                                       ReferenceAzimuthDegrees(40.0, kTiltRadians, kHourAngleRadians)),
+              kToleranceDegrees);
+}
+
+// South of the equator the seasons swap: at 33.9 south on 21 June the midnight full moon stands high
+// in the north (about 79.5 degrees), on 21 December low (about 32.7 degrees). North turns the moon
+// about +Y as it turns the sun.
+TEST(SolarPath, TheMoonInTheSouthAndWithANorthOffset)
+{
+    constexpr double kElevationToleranceDegrees = 0.05;
+    constexpr double kAzimuthToleranceDegrees = 0.01;
+    for (const int32_t day : {int32_t{172}, int32_t{355}})
+    {
+        const SolarFrame frame = MakeSolarFrame(EarthPathAngles({-33.9f, day, 0.0f}));
+        const GameEngine::Mathematics::Vector3 moon = MoonAtHour(frame, 0.0f, 0.5f);
+        const double expected = ReferenceElevationDegrees(-33.9, -SpencerDeclinationRadians(day), 0.0);
+        EXPECT_NEAR(DegreesFromUp(moon.v), expected, kElevationToleranceDegrees) << "day " << day;
+        const double bearing = SolarBearingRadians(frame, moon) * kDegreesPerRadian;
+        EXPECT_LT(AzimuthDifferenceDegrees(bearing, 0.0), kAzimuthToleranceDegrees)
+            << "day " << day << ": south of the tropic the full moon culminates due north";
+    }
+
+    constexpr float kTolerance = 1e-5f;
+    using GameEngine::Mathematics::Quaternion;
+    using GameEngine::Mathematics::Vector3;
+    for (const float north : {37.0f, -120.0f})
+    {
+        const SolarFrame reference = MakeSolarFrame(EarthPathAngles({-33.9f, 172, 0.0f}));
+        const SolarFrame turned = MakeSolarFrame(EarthPathAngles({-33.9f, 172, north}));
+        const Quaternion yaw = Quaternion::FromAxisAngle(Vector3(0.0f, 1.0f, 0.0f), north * static_cast<float>(kPi / 180.0));
+        for (const float arc : {0.25f, 0.5f, 0.8f})
+        {
+            for (float hours = 0.0f; hours < 24.0f; hours += 1.5f)
+            {
+                const Vector3 expected = yaw.Rotate(MoonAtHour(reference, hours, arc));
+                const Vector3 after = MoonAtHour(turned, hours, arc);
+                EXPECT_NEAR(after.x, expected.x, kTolerance) << "north " << north << " arc " << arc << " hour " << hours;
+                EXPECT_NEAR(after.y, expected.y, kTolerance) << "north " << north << " arc " << arc << " hour " << hours;
+                EXPECT_NEAR(after.z, expected.z, kTolerance) << "north " << north << " arc " << arc << " hour " << hours;
+            }
+        }
+    }
+}
+
+// A Custom path has no date. With the declination of 21 June it stands for that day: its full moon
+// stands where Earth's does, about 26.6 degrees up at midnight at latitude 40.
+TEST(SolarPath, ACustomPathsFullMoonStandsOppositeTheSun)
+{
+    constexpr double kToleranceDegrees = 0.05;
+    const SolarPathAngles earth = EarthPathAngles({40.0f, 172, 0.0f});
+    const float noonHeight = static_cast<float>(90.0 + earth.DeclinationRadians * kDegreesPerRadian - 40.0);
+    const SolarFrame custom = MakeSolarFrame(CustomPathAngles(40.0f, 0.0f, noonHeight));
+    const GameEngine::Mathematics::Vector3 moon = MoonAtHour(custom, 0.0f, 0.5f);
+    EXPECT_NEAR(DegreesFromUp(moon.v), ReferenceElevationDegrees(40.0, -earth.DeclinationRadians, 0.0), kToleranceDegrees);
+    EXPECT_NEAR(DegreesFromUp(moon.v), DegreesFromUp(MoonAtHour(MakeSolarFrame(earth), 0.0f, 0.5f).v), kToleranceDegrees);
+}
+
+// The moon's declination that the day's readouts use (MoonDeclinationRadians) is the declination of
+// the rendered moon, on Earth paths and on Custom paths, every hour.
+TEST(SolarPath, TheMoonsDeclinationIsTheRenderedMoons)
+{
+    constexpr double kToleranceDegrees = 1e-3;
+    const SolarPathAngles paths[] = {EarthPathAngles({40.0f, 172, 0.0f}), EarthPathAngles({-33.9f, 300, 120.0f}),
+                                     CustomPathAngles(35.0f, 120.0f, 70.0f), CustomPathAngles(75.0f, 0.0f, -8.44f),
+                                     CustomPathAngles(90.0f, 0.0f, 30.0f)};
+    for (const SolarPathAngles& angles : paths)
+    {
+        const SolarFrame frame = MakeSolarFrame(angles);
+        for (const float arc : {0.0f, 0.1f, 0.25f, 0.5f, 0.8f})
+        {
+            const double expected = MoonDeclinationRadians(angles, arc) * kDegreesPerRadian;
+            for (float hours = 0.0f; hours < 24.0f; hours += 3.0f)
+            {
+                const GameEngine::Mathematics::Vector3 moon = MoonAtHour(frame, hours, arc);
+                const double declination =
+                    std::asin(std::clamp(static_cast<double>(GameEngine::Mathematics::Vector3::Dot(moon, frame.Pole)), -1.0, 1.0));
+                EXPECT_NEAR(declination * kDegreesPerRadian, expected, kToleranceDegrees) << "arc " << arc << " hour " << hours;
+            }
+        }
+        EXPECT_NEAR(MoonDeclinationRadians(angles, 0.0f), angles.DeclinationRadians, 1e-6) << "a new moon stands with the sun";
+    }
+}
+
+// The disc is lit by the angle between the two directions (moon_disc.glsl: z = -dot(sun, moon), lit
+// share (1 + z) / 2) and the moonlight by the phase law's angle, 2 pi |arc - 0.5|. The two must agree
+// wherever the sky is: the moon keeps to a great circle through the sun, at the arc's angle from it.
+TEST(SolarPath, TheLitSideAgreesWithThePhaseLaw)
+{
+    constexpr double kLitShareTolerance = 1e-5;
+    constexpr double kPhaseAngleToleranceDegrees = 0.05;
+    double largestLitShareDifference = 0.0;
+    double largestPhaseAngleDifference = 0.0;
+    for (const float latitude : {-60.0f, 0.0f, 40.0f, 75.0f})
+    {
+        for (const int32_t day : {int32_t{1}, int32_t{80}, int32_t{130}, int32_t{172}, int32_t{264}, int32_t{355}})
+        {
+            const SolarFrame frame = MakeSolarFrame(EarthPathAngles({latitude, day, 23.0f}));
+            for (int step = 1; step < 20; ++step)
+            {
+                const float arc = static_cast<float>(step) / 20.0f;
+                for (const float hours : {0.0f, 6.0f, 13.5f, 21.0f})
+                {
+                    SkySettings settings{};
+                    settings.timeOfDayHours = hours;
+                    settings.moonArcPosition = arc;
+                    SkySystemState state{};
+                    ComputeSimpleSunMoon(settings, SkySystemConfig{}, frame, state);
+
+                    const double phaseCosine = -(static_cast<double>(state.sunDirWS.x) * state.moonDirWS.x +
+                                                 static_cast<double>(state.sunDirWS.y) * state.moonDirWS.y +
+                                                 static_cast<double>(state.sunDirWS.z) * state.moonDirWS.z);
+                    const double lawPhaseAngle = std::abs(static_cast<double>(arc) - 0.5) * 2.0 * kPi;
+                    const double litShareDifference = std::abs(0.5 * (1.0 + phaseCosine) - 0.5 * (1.0 + std::cos(lawPhaseAngle)));
+                    const double phaseAngleDifference =
+                        std::abs((180.0 - DegreesBetween(state.sunDirWS, state.moonDirWS)) - lawPhaseAngle * kDegreesPerRadian);
+                    largestLitShareDifference = std::max(largestLitShareDifference, litShareDifference);
+                    largestPhaseAngleDifference = std::max(largestPhaseAngleDifference, phaseAngleDifference);
+                    EXPECT_LT(litShareDifference, kLitShareTolerance)
+                        << latitude << " day " << day << " arc " << arc << " hour " << hours;
+                    EXPECT_LT(phaseAngleDifference, kPhaseAngleToleranceDegrees)
+                        << latitude << " day " << day << " arc " << arc << " hour " << hours;
+                }
+            }
+        }
+    }
+    ::testing::Test::RecordProperty("LargestLitShareDifference", Scientific(largestLitShareDifference));
+    ::testing::Test::RecordProperty("LargestPhaseAngleDifferenceDegrees", Scientific(largestPhaseAngleDifference));
+}
+
+// The moon moves without a jump over a day while Auto moon cycle grows its arc, and over a whole
+// cycle through the arc's wrap. The bounds are its largest steps: 15 degrees an hour across the sky
+// (0.25 a minute) and 0.36 degrees along the ecliptic per thousandth of arc.
+TEST(SolarPath, TheMoonMovesWithoutAJump)
+{
+    constexpr double kLargestMinuteStepDegrees = 0.3;
+    constexpr double kLargestArcStepDegrees = 0.4;
+    constexpr float kCycleMinutes = 29.5f * 24.0f * 60.0f;
+    for (const float latitude : {40.0f, -33.9f})
+    {
+        for (const int32_t day : {int32_t{80}, int32_t{172}})
+        {
+            const SolarFrame frame = MakeSolarFrame(EarthPathAngles({latitude, day, 0.0f}));
+            for (const float startArc : {0.2f, 0.9995f})
+            {
+                GameEngine::Mathematics::Vector3 previous = MoonAtHour(frame, 0.0f, startArc);
+                for (int minute = 1; minute <= 24 * 60; ++minute)
+                {
+                    const float arc = startArc + static_cast<float>(minute) / kCycleMinutes;
+                    const GameEngine::Mathematics::Vector3 current =
+                        MoonAtHour(frame, static_cast<float>(minute) / 60.0f, arc - std::floor(arc));
+                    EXPECT_LT(DegreesBetween(previous, current), kLargestMinuteStepDegrees)
+                        << latitude << " day " << day << " minute " << minute;
+                    previous = current;
+                }
+            }
+
+            GameEngine::Mathematics::Vector3 previous = MoonAtHour(frame, 21.0f, 0.0f);
+            for (int step = 1; step <= 1001; ++step)
+            {
+                const float arc = static_cast<float>(step % 1000) / 1000.0f;
+                const GameEngine::Mathematics::Vector3 current = MoonAtHour(frame, 21.0f, step == 1000 ? 1.0f : arc);
+                EXPECT_LT(DegreesBetween(previous, current), kLargestArcStepDegrees)
+                    << latitude << " day " << day << " step " << step;
+                previous = current;
+            }
+        }
+    }
+}
+
+// The moon's direction stays finite and unit length at the poles, on the equator and on Custom
+// paths whose sun sits on the pole (declination 90 or -90), at every arc and hour.
+TEST(SolarPath, TheMoonStaysFiniteAtThePolesAndTheEquator)
+{
+    std::vector<SolarFrame> frames;
+    for (const float latitude : {90.0f, -90.0f, 0.0f})
+        for (const int32_t day : {int32_t{1}, int32_t{80}, int32_t{172}, int32_t{264}, int32_t{355}})
+            frames.push_back(MakeSolarFrame(EarthPathAngles({latitude, day, 0.0f})));
+    frames.push_back(MakeSolarFrame(CustomPathAngles(0.0f, 0.0f, 180.0f)));
+    frames.push_back(MakeSolarFrame(CustomPathAngles(0.0f, 0.0f, 0.0f)));
+    frames.push_back(MakeSolarFrame(CustomPathAngles(90.0f, 0.0f, 90.0f)));
+    frames.push_back(MakeSolarFrame(EarthPathAngles({std::nanf(""), 400, std::numeric_limits<float>::infinity()})));
+
+    for (size_t index = 0; index < frames.size(); ++index)
+    {
+        for (const float arc : {0.0f, 0.25f, 0.5f, 0.75f, 0.999f, 1.0f})
+        {
+            for (float hours = 0.0f; hours < 24.0f; hours += 0.5f)
+            {
+                const GameEngine::Mathematics::Vector3 moon = MoonAtHour(frames[index], hours, arc);
+                const float lengthSquared = moon.x * moon.x + moon.y * moon.y + moon.z * moon.z;
+                ASSERT_TRUE(std::isfinite(lengthSquared)) << "frame " << index << " arc " << arc << " hour " << hours;
+                EXPECT_NEAR(lengthSquared, 1.0f, 1e-5f) << "frame " << index << " arc " << arc << " hour " << hours;
+            }
+        }
+    }
 }
 
 // Inside the polar circles the sunrise equation leaves [-1, 1]; the day length must clamp to 24 h
@@ -295,9 +622,9 @@ TEST(SolarPath, PolarDayAndPolarNightStayFinite)
             {
                 float sun[3];
                 SunAtHour(frame, hours, sun);
-                const float length2 = sun[0] * sun[0] + sun[1] * sun[1] + sun[2] * sun[2];
-                EXPECT_TRUE(std::isfinite(length2)) << latitude << " day " << day << " hour " << hours;
-                EXPECT_NEAR(length2, 1.0f, 1e-5f) << latitude << " day " << day << " hour " << hours;
+                const float lengthSquared = sun[0] * sun[0] + sun[1] * sun[1] + sun[2] * sun[2];
+                EXPECT_TRUE(std::isfinite(lengthSquared)) << latitude << " day " << day << " hour " << hours;
+                EXPECT_NEAR(lengthSquared, 1.0f, 1e-5f) << latitude << " day " << day << " hour " << hours;
             }
         }
     }
@@ -381,6 +708,16 @@ TEST(SolarPath, ACustomFrameAtTheDefaultsIsTheEarthFrame)
     }
     EXPECT_EQ(Bits(custom.CosDeclination), Bits(earth.CosDeclination));
     EXPECT_EQ(Bits(custom.SinDeclination), Bits(earth.SinDeclination));
+    for (const float arc : {0.25f, 0.5f, 0.75f})
+    {
+        for (const float hours : {0.0f, 7.5f, 19.0f})
+        {
+            const GameEngine::Mathematics::Vector3 earthMoon = MoonAtHour(earth, hours, arc);
+            const GameEngine::Mathematics::Vector3 customMoon = MoonAtHour(custom, hours, arc);
+            for (int i = 0; i < 3; ++i)
+                EXPECT_EQ(Bits(customMoon[i]), Bits(earthMoon[i])) << "arc " << arc << " hour " << hours << ", " << i;
+        }
+    }
 }
 
 // Worked by hand from declination = noon height + axis altitude - 90. An axis straight up with a

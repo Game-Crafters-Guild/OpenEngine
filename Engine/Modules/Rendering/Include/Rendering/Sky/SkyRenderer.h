@@ -12,6 +12,7 @@
 #include "Rendering/Sky/SkyViewLutDigestState.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 
@@ -21,6 +22,13 @@ class RGFrame;
 struct RGBuffer;
 struct RGTexture;
 } // namespace GameEngine::Rendering::RenderGraph
+
+namespace GameEngine::Image
+{
+template <typename Sample>
+struct PixelImage;
+using Image8 = PixelImage<uint8_t>;
+} // namespace GameEngine::Image
 
 namespace GameEngine
 {
@@ -114,10 +122,13 @@ struct SkyUBOGPU
     Mathematics::Vector3 moonDirection;  float moonIntensity;
     float moonAngularRadius;
     float skyRotateAroundZenithRadians;
-    float moonUboPad1;
+    // The view's static exposure (PostProcessSettings::Exposure): the exposure the tonemap applies
+    // while Auto exposure does not resolve.
+    float staticExposure;
     float moonUboPad2;
     Mathematics::Vector3 sunColor;       float sunIntensity;
-    float timeOfDayHours;    float starsUndoCompensation; // 1: the star pass undoes the exposure compensation
+    // autoExposureResolves = 1: the view's Auto exposure resolves, so its exposure history is current.
+    float timeOfDayHours;    float autoExposureResolves;
     float viewportAspect;    float tanHalfFovY;
     Mathematics::Vector2 viewportResolution; float nightSkyBlend; float skyTimeSeconds;
     // x = limiting magnitude (V), y = star highlight compression (1 = physical),
@@ -167,6 +178,10 @@ static_assert(sizeof(SkyHorizonMeanParamsGPU) == 16, "SkyHorizonMeanParamsGPU mu
 // asset staging copy the repo's Engine/Assets/Textures tree next to the executable, so this is a
 // staged-tree path and never a repo path.
 inline constexpr const char* kSkyMoonFullTextureRelativePath = "Textures/Sky/MoonPhases/moon_full.png";
+
+// The sky picture at `path` (the moon's art) decoded to 8-bit RGBA, from the game's mounted content, else from the
+// disk; not Valid when it does not read or decode. Needs no device: the sky uploads the result.
+Image::Image8 DecodeSkyPicture(const std::filesystem::path& path);
 
 class SkyRenderer
 {
@@ -290,9 +305,9 @@ class SkyRenderer
 
     void Update(const SkySettings& settings, const SkySystemState& state);
 
-    /// Earth's atmosphere on `planet`: its radius, center and atmosphere height, with the air's
-    /// scale heights and densities scaled to that height (SkyPlanet::AtmosphereHeight).
-    static void FillDefaultAtmosphere(AtmosphereParametersGPU& atmo, const SkyPlanet& planet);
+    /// Earth's atmosphere on `planet` with `aerosol`: its radius, center and atmosphere height,
+    /// with the air's scale heights and densities scaled to that height (SkyPlanet::AtmosphereHeight).
+    static void FillAtmosphere(AtmosphereParametersGPU& atmo, const SkyPlanet& planet, const SkyAerosol& aerosol);
 
     /// The sky-view LUT's texel format for a device that loads kernels of the given kind.
     ///
@@ -346,18 +361,20 @@ class SkyRenderer
     /// the quarter magnitude over which the vertex shader fades the limit out.
     uint32_t GetStarInstanceCount(float limitingMagnitude) const;
     bool IsTransmittanceComputed() const { return m_TransmittanceComputed; }
-    /// The transmittance LUT is parameterized on the planet's radius and atmosphere height: it is
-    /// current only for the planet it was baked for.
-    bool IsTransmittanceCurrentFor(const SkyPlanet& planet) const
+    /// The transmittance LUT is parameterized on the planet's radius, atmosphere height, and aerosol:
+    /// it is current only for the planet and aerosol it was baked for.
+    bool IsTransmittanceCurrentFor(const SkyPlanet& planet, const SkyAerosol& aerosol) const
     {
         return m_TransmittanceComputed && m_TransmittancePlanetRadius == planet.Radius &&
-               m_TransmittanceAtmosphereHeight == planet.AtmosphereHeight;
+               m_TransmittanceAtmosphereHeight == planet.AtmosphereHeight &&
+               m_TransmittanceAerosol == aerosol;
     }
-    void MarkTransmittanceComputed(const SkyPlanet& planet)
+    void MarkTransmittanceComputed(const SkyPlanet& planet, const SkyAerosol& aerosol)
     {
         m_TransmittanceComputed = true;
         m_TransmittancePlanetRadius = planet.Radius;
         m_TransmittanceAtmosphereHeight = planet.AtmosphereHeight;
+        m_TransmittanceAerosol = aerosol;
     }
 
     /// The digest state of one sky-view LUT: SkyRenderNode skips the dispatch while it is current and
@@ -376,9 +393,13 @@ class SkyRenderer
     /// renderer owns it beside its digest state, so every window reads the one texture the state
     /// describes. False when the device cannot create it.
     bool EnsureSurfaceSkyViewLut();
-    /// Imports the surface sky-view LUT that SkyRenderNode writes while the camera's eye is not at the
-    /// lighting's bake height and the image-based lighting samples. Call EnsureSurfaceSkyViewLut first.
-    RenderGraph::RGTexture ImportSurfaceSkyViewLut(RenderGraph::RGFrame& frame) const;
+    /// Imports one sky-view LUT for a reader or a bake. A LUT that no pass has computed holds no texels, so the
+    /// graph takes its content as undefined. Call EnsureSurfaceSkyViewLut before an import of the surface LUT.
+    RenderGraph::RGTexture ImportSkyViewLut(RenderGraph::RGFrame& frame, SkyViewLut lut) const;
+    /// Import the transmittance LUT and the multiscatter LUT by the same rule: a stale LUT keeps its texels until its
+    /// bake writes it, and a LUT that no pass has computed is taken as undefined.
+    RenderGraph::RGTexture ImportTransmittanceLut(RenderGraph::RGFrame& frame) const;
+    RenderGraph::RGTexture ImportMultiscatterLut(RenderGraph::RGFrame& frame) const;
     /// Set by SkyRenderNode on every frame it declares: true while the camera's eye is not at the bake
     /// height of the ground under it, where the image-based lighting needs the sky over the ground.
     void SetLightingNeedsSurfaceSkyViewLut(bool needed) { m_LightingNeedsSurfaceSkyViewLut = needed; }
@@ -401,10 +422,7 @@ class SkyRenderer
     float TrackSurfaceBakeAltitude(const SkySettings& settings, const Mathematics::Vector3& camera, double timeSeconds,
                                    std::optional<float> cubesBakeAltitudeMeters);
 
-    // Multiscatter LUT dirty tracking. Takes the sky-view LUT's settings digest
-    // without the altitude band (the multiscatter LUT is a function of the same
-    // atmosphere + sun-zenith parameterization, over every height). Gated independently so the three-pass chain
-    // (transmittance -> multiscatter -> sky-view) re-runs together on a change.
+    // The multiscatter LUT and the irradiance table use the same scattering parameters.
     bool IsMultiscatterCurrentFor(uint64_t inputDigest) const
     {
         return m_MultiscatterComputedOnce && m_MultiscatterInputDigest == inputDigest;
@@ -535,6 +553,7 @@ class SkyRenderer
     bool m_TransmittanceComputed = false;
     float m_TransmittancePlanetRadius = 0.0f;
     float m_TransmittanceAtmosphereHeight = 0.0f;
+    SkyAerosol m_TransmittanceAerosol{};
     SkyViewLutDigestState m_CameraSkyViewLutState;
     SkyViewLutDigestState m_SurfaceSkyViewLutState;
     float m_SurfaceBakeAltitude = 0.0f;

@@ -15,6 +15,9 @@
 // @property color baseColor default=1,1,1,1
 // @property color emissionColor default=1,1,1,1 group=Emission
 // @property float emissionIntensity "Emission Intensity" default=0 range=0,1000000 group=Emission
+// The default, kDefaultEmissiveExposureWeight (MaterialDocument.h), is a lit particle's. The document of an unlit
+// particle always holds its weight (ParticleMaterials.cpp).
+// @property float emissiveExposureWeight "Emissive Exposure Weight" default=1 range=0,1 group=Emission
 // @property float gpuFogSimpleNoiseScale default=20 hidden
 // @property float gpuFogSimplexNoiseScale default=4 hidden
 // @property float gpuFogVoronoiScale default=5 hidden
@@ -54,13 +57,27 @@
 // The draw's own constant, set by the particle renderer: 1 when the draw blends by straight alpha
 // (source alpha, one minus source alpha), where a fragment of opacity 0 draws nothing.
 // @property float straightAlphaBlend default=0 hidden
+// The draw's own constant, set by the particle renderer (BlendScalesColorByAlpha, ParticleMaterials.cpp): 1 when the
+// draw's blend scales the color by the alpha, so that two frames of a sheet give their color by their alpha.
+// @property float alphaScalesColor default=0 hidden
 // The draw's own constant, set by the particle renderer (NearFadeColorExponent, ParticleMaterials.cpp):
 // the power of the near fade this draw's colour and emission take beyond what its alpha gives them.
 // @property float nearFadeColorExponent default=0 hidden
+// The draw's own constant, set by the particle renderer (SubpixelHold, ParticleMaterials.cpp): how the vertex
+// stage draws a sprite thinner than a pixel. 0 at its true size, 1 a pixel wide at the alpha of its true area,
+// 2 also with the colour of its true area.
+// @property float subpixelHold default=0 hidden
 
 #include "Includes/particle_coverage.glsl"
 #include "Includes/particle_six_way.glsl"
 #include "Includes/reverse_z.glsl"
+
+// A lit particle's emission takes the material's exposure weight in the forward adapter, as a standard
+// surface's emission does (Adapters/adapter_forward.glsl). An unlit particle takes it on its colour and
+// emission in the vertex stage (particle_vertex.glsl).
+#if defined(GE_USER_PARTICLE_LIT)
+#define GE_SURFACE_EMISSIVE_EXPOSURE_WEIGHT Props.emissiveExposureWeight
+#endif
 
 vec2 ParticleSheetDimensions(GE_MaterialTexture map)
 {
@@ -100,18 +117,44 @@ struct ParticleSheetFootprint
     vec2 uvPerPixelY;
 };
 
+// A sheet in the frame that the particle shows and in the one that follows.
+struct ParticleSheetFrames
+{
+    vec4 shown;
+    vec4 next;
+};
+
 // Props.sheetBlend is the draw's own constant, 1 only for a sheet with frames to blend, so a draw that
 // does not blend takes one fetch on every fragment alike. Every fetch takes its level from the
 // footprint, never from the derivatives of its own coordinate (EvaluateSurface states why).
-vec4 ParticleSheetSample(GE_MaterialTexture map, vec2 uv, float frame, float next, float blend,
-                         ParticleSheetFootprint footprint)
+ParticleSheetFrames ParticleSheetSample(GE_MaterialTexture map, vec2 uv, float frame, float next,
+                                        ParticleSheetFootprint footprint)
 {
     vec2 grid = max(vec2(Props.sheetColumns, Props.sheetRows), vec2(1.0));
     vec2 perPixelX = footprint.uvPerPixelX / grid;
     vec2 perPixelY = footprint.uvPerPixelY / grid;
-    vec4 a = textureGrad(map, ParticleSheetUV(uv, frame, map), perPixelX, perPixelY);
-    if (Props.sheetBlend < 0.5) return a;
-    return mix(a, textureGrad(map, ParticleSheetUV(uv, next, map), perPixelX, perPixelY), blend);
+    ParticleSheetFrames frames;
+    frames.shown = textureGrad(map, ParticleSheetUV(uv, frame, map), perPixelX, perPixelY);
+    frames.next = frames.shown;
+    if (Props.sheetBlend > 0.5)
+        frames.next = textureGrad(map, ParticleSheetUV(uv, next, map), perPixelX, perPixelY);
+    return frames;
+}
+
+// The two frames as one: `share` is the next frame's, channel by channel. A draw that does not blend shows its frame.
+vec4 ParticleBlendFrames(ParticleSheetFrames frames, vec4 share)
+{
+    if (Props.sheetBlend < 0.5)
+        return frames.shown;
+    return mix(frames.shown, frames.next, share);
+}
+
+// Import-generated alpha: the source's sRGB intensity, before decoding.
+float ParticleGrayscaleAlpha(vec3 color)
+{
+    vec3 sourceRGB = mix(color * 12.92, 1.055 * pow(max(color, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055,
+                         step(vec3(0.0031308), color));
+    return dot(sourceRGB, vec3(1.0 / 3.0));
 }
 
 #include "Includes/gpu_fog_shape.glsl"
@@ -163,7 +206,17 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
     // noise is most of a smoke fragment's cost, so the silhouette comes first and a fragment outside
     // it stops there (unlit particles only, as above).
     vec2 centeredUv;
-    radial = GPUFogShapeSilhouette(uv, centeredUv, timeSeconds, particleStableRandom, p0, p1, p2, p4, p5, p6);
+    bvec2 heldAxes = ParticleHeldAxes(footprint.uvPerPixelX, footprint.uvPerPixelY);
+    if (any(heldAxes))
+    {
+        // A held axis shows the silhouette's mean across the quad, so the pixel shows the sprite's true light at
+        // every sub-pixel offset. The density reads the quad's centre line on that axis.
+        centeredUv = mix(uv * 2.0 - 1.0, vec2(0.0), vec2(heldAxes));
+        uv = centeredUv * 0.5 + 0.5;
+        radial = GPUFogHeldSilhouette(centeredUv, heldAxes, p1.w, p2.w);
+    }
+    else
+        radial = GPUFogShapeSilhouette(uv, centeredUv, timeSeconds, particleStableRandom, p0, p1, p2, p4, p5, p6);
 #if !defined(GE_USER_PARTICLE_LIT)
     if (discardTransparent && GE_ParticleDrawsNothing(radial))
         discard;
@@ -177,13 +230,13 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
     float next = Props.sheetLoop > 0.5 ? mod(frame + 1.0, frames) : min(frame + 1.0, frames - 1.0);
     float blend = fract(framePosition);
 #ifdef GE_USER_PARTICLE_TEXTURE
-    vec4 albedo = ParticleSheetSample(albedoMap, sIn.uv0, frame, next, blend, footprint);
+    ParticleSheetFrames color = ParticleSheetSample(albedoMap, sIn.uv0, frame, next, footprint);
     // An authored sheet owns its silhouette and density. The procedural noise
     // remains available to emitters without a texture.
 #else
     // Without a texture the material's albedo slot holds the default white, so the procedural
     // shape above is the whole silhouette and nothing is fetched.
-    vec4 albedo = vec4(1.0);
+    ParticleSheetFrames color = ParticleSheetFrames(vec4(1.0), vec4(1.0));
 #endif
     if (Props.wingFlutter > 0.5)
     {
@@ -191,8 +244,31 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
         float leftMask = 1.0 - clamp(distance(sIn.uv0, vec2(0,0)) - 0.5, 0.0, 1.0);
         float rightMask = 1.0 - clamp(distance(sIn.uv0, vec2(1,0)) - 0.5, 0.0, 1.0);
         float tintBlend = (leftMask - 0.3) / 1.2 + (rightMask - 0.3) / 1.2;
-        albedo.rgb *= mix(Props.wingColor1.rgb, Props.wingColor2.rgb, tintBlend);
+        vec3 wingTint = mix(Props.wingColor1.rgb, Props.wingColor2.rgb, tintBlend);
+        color.shown.rgb *= wingTint;
+        color.next.rgb *= wingTint;
     }
+    if (Props.alphaFromGrayscale > 0.5)
+    {
+        color.shown.a = ParticleGrayscaleAlpha(color.shown.rgb);
+        color.next.a = Props.sheetBlend > 0.5 ? ParticleGrayscaleAlpha(color.next.rgb) : color.shown.a;
+    }
+    // The alpha that each frame draws with.
+    vec2 frameAlpha = vec2(color.shown.a, color.next.a);
+#if defined(GE_USER_PARTICLE_LIT) && defined(GE_USER_SIX_WAY)
+    ParticleSheetFrames positiveFrames =
+        ParticleSheetSample(GE_USER_TEXTURE(positiveAxesMap), sIn.uv0, frame, next, footprint);
+    ParticleSheetFrames negativeFrames =
+        ParticleSheetSample(GE_USER_TEXTURE(negativeAxesMap), sIn.uv0, frame, next, footprint);
+#ifdef GE_USER_SIX_WAY_RGBA
+    frameAlpha = vec2(positiveFrames.shown.a, positiveFrames.next.a);
+#endif
+#endif
+    // The color, the light responses and the emission of a frame show by its alpha alike, so they take one share.
+    float colorBlend = blend;
+    if (Props.sheetBlend > 0.5 && Props.alphaScalesColor > 0.5)
+        colorBlend = GE_ParticleNextFrameColorShare(frameAlpha.x, frameAlpha.y, blend);
+    vec4 albedo = ParticleBlendFrames(color, vec4(vec3(colorBlend), blend));
     float surfaceFade = 1.0;
     float particleEyeDepth = abs(sIn.linearDepth);
     float surfaceDepthFade = max(p4.x, 0.0);
@@ -211,14 +287,6 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
     float cameraFade = GPUFogCameraFade(particleEyeDepth, p8);
 
     float opacity = albedo.a;
-    if (Props.alphaFromGrayscale > 0.5)
-    {
-        // Import-generated alpha uses source sRGB intensity, before decoding.
-        vec3 sourceRGB = mix(albedo.rgb * 12.92,
-            1.055 * pow(max(albedo.rgb, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055,
-            step(vec3(0.0031308), albedo.rgb));
-        opacity = dot(sourceRGB, vec3(1.0 / 3.0));
-    }
     // Without an emission texture or a packed emission mask the whole particle emits; Emission
     // Intensity is 0 by default, so nothing glows until an author asks for it.
     vec3 emission = vec3(1.0);
@@ -229,8 +297,9 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
     o.particlePositive = vec3(1.0);
     o.particleNegative = vec3(1.0);
 #ifdef GE_USER_SIX_WAY
-    vec4 positiveSample = ParticleSheetSample(GE_USER_TEXTURE(positiveAxesMap), sIn.uv0, frame, next, blend, footprint);
-    vec4 negativeSample = ParticleSheetSample(GE_USER_TEXTURE(negativeAxesMap), sIn.uv0, frame, next, blend, footprint);
+    // Of the packed pair, the first map's alpha is the opacity, the second's the emission mask.
+    vec4 positiveSample = ParticleBlendFrames(positiveFrames, vec4(vec3(colorBlend), blend));
+    vec4 negativeSample = ParticleBlendFrames(negativeFrames, vec4(colorBlend));
     vec3 positive = max(positiveSample.rgb, vec3(0.0));
     vec3 negative = max(negativeSample.rgb, vec3(0.0));
 #ifdef GE_USER_SIX_WAY_RGBA
@@ -255,15 +324,17 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
     // A separate RGB sheet replaces the monochrome packed mask, preserving
     // authored fire colors without adding or multiplying that mask twice.
 #ifdef GE_USER_PARTICLE_EMISSION_TEXTURE
-    emission = ParticleSheetSample(GE_USER_TEXTURE(emissionMap), sIn.uv0, frame, next, blend, footprint).rgb;
+    ParticleSheetFrames emissionFrames =
+        ParticleSheetSample(GE_USER_TEXTURE(emissionMap), sIn.uv0, frame, next, footprint);
+    emission = ParticleBlendFrames(emissionFrames, vec4(colorBlend)).rgb;
 #endif
     o.emissive = GE_ParticleEmission(emission, Props.emissionColor, Props.emissionIntensity);
-    float nearFade = 1.0;
+    // The near fade and the sub-pixel hold that this blend's colour takes beyond its alpha (particle_vertex.glsl).
+    float colorFade = 1.0;
 #ifdef GE_USER_PARTICLE_BUFFER
-    nearFade = sIn.particleNearFade;
+    colorFade = sIn.particleColorFade;
 #endif
-    float nearFadeColorScale = GE_ParticleNearFadeColorScale(nearFade, Props.nearFadeColorExponent);
-    o.emissive *= nearFadeColorScale;
+    o.emissive *= colorFade;
     opacity = GE_ParticleCoverage(opacity);
     o.opacity = density * radial * surfaceFade * cameraFade * opacity * Props.baseColor.a * sIn.vertexColor.a * lifetimeColor.a;
     if (Props.hybridAlphaBlend > 0.5)
@@ -276,17 +347,16 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
         o.baseColor = albedo.rgb * tint.rgb * tint.a *
             mix(Props.hybridColorMultiplier, 2.0, alphaFactor) * fade;
         o.opacity = opacity * tint.a * alphaFactor * fade;
-        // The hybrid colour already carries the near fade through tint.a, as its alpha does.
+        // The hybrid colour already carries the near fade and the hold through tint.a, as its alpha does.
     }
     else
     {
-        o.baseColor *= nearFadeColorScale;
+        o.baseColor *= colorFade;
     }
 #if defined(GE_USER_PARTICLE_BUFFER) && !defined(GE_USER_PARTICLE_LIT)
-    // Unlit particles are display-referred: colour and emission 1.0 draw as the display's
-    // reference white at the view's exposure, so an unlit sprite reads the same in daylight and
-    // at night. The vertex stage resolves the reciprocal of the view's exposure once per vertex
-    // (particle_vertex.glsl). Lit particles stay scene-linear; the scene's lights set their brightness.
+    // An unlit particle shows its colour and emission as light x exposure^weight (Emissive Exposure Weight):
+    // at 1 they are scene light (1.0 is 203 nits), at 0 1.0 draws as the display's white at every exposure.
+    // The vertex stage resolves the factor once per vertex (particle_vertex.glsl).
     o.baseColor *= sIn.particleColorScale;
     o.emissive *= sIn.particleColorScale;
 #endif

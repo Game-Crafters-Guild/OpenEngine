@@ -50,7 +50,8 @@ class SceneLoadTracker
         std::string_view Id;    // owner-prefixed and stable, for example "shader.variant"
         std::string_view Label; // what a loading screen may show
         CostUnit Unit = CostUnit::Items;
-        // The wall seconds one unit takes until the tracker measures this machine's rate. 0 uses 0.1 s.
+        // The wall seconds one unit takes until the tracker measures this machine's rate. 0, or a value that is not
+        // finite, uses 0.1 s.
         double DefaultSecondsPerUnit = 0.0;
     };
 
@@ -66,10 +67,16 @@ class SceneLoadTracker
         // What the gate waits for, while Waiting. The status keeps the view, so it must be
         // fixed text such as a literal; Describe adds the Pending count.
         std::string_view Reason;
-        std::size_t Pending = 0; // the items the owner still waits for
+        // The items the owner still waits for. The stall check and WorkMoves read only this, so a gate that gives
+        // Units counts its items too.
+        std::size_t Pending = 0;
         // Of Pending, the items whose work runs now. While any work runs, the stall line is a
         // warning, not an error.
         std::size_t Running = 0;
+        // For items that do not cost alike: the cost of the work still ahead. One unit takes the category's
+        // DefaultSecondsPerUnit until the tracker measures the rate. 0, or a value that is not finite: each item
+        // of Pending is one unit, and only the fall of Pending tells what it costs.
+        double Units = 0.0;
     };
 
     struct CategoryState;
@@ -140,14 +147,19 @@ class SceneLoadTracker
         ~Category();
 
         /// Any thread. `name` is an id from Intern; the status names the ticket with it.
+        /// Work that recurs each frame uses Need::Background. `units` that are not finite count as 0: the ticket
+        /// holds, and the estimate has no time for it.
         WorkTicket BeginWork(StringId name, double units, Need need = Need::Frame);
 
         /// Any thread. Begins a ticket of one unit named `name` (interned here) and returns
         /// `work` wrapped: it starts the ticket when it runs and completes it when `work`
-        /// returns. Dropped unrun or thrown out of, the ticket is abandoned.
+        /// returns. Dropped unrun or thrown out of, the ticket is abandoned. Work that recurs
+        /// each frame uses Need::Background.
         std::function<void()> Track(std::string_view name, Need need, std::function<void()> work);
         /// `evaluate` runs on the main thread in Tick, once per frame. It reads state the
-        /// owner keeps and must not register or revoke a gate or a category.
+        /// owner keeps and must not register or revoke a gate or a category. Work that recurs
+        /// each frame is not a gate: it uses a Need::Background ticket. An owner that drops waiting
+        /// work registers its gate again: the estimate takes a fall of the pending work as work done.
         Gate RegisterGate(std::function<GateReport()> evaluate);
 
       private:
@@ -192,6 +204,11 @@ class SceneLoadTracker
         /// The estimate of the wall seconds until ready to show: the largest SecondsRemaining of
         /// the categories, which run at once (docs/scripting/scene-loader.mdx, Show load progress).
         double SecondsRemaining = 0.0;
+        /// The Ticks at which Frame work moved forward: a Frame ticket completed or failed, or the gates'
+        /// pending work fell from the last Tick that was not ready. A gate that waits again adds none.
+        uint64_t WorkMoves = 0;
+        /// The queued and running Frame tickets of the Pipelines categories: the pipelines still to build.
+        uint32_t PipelinesToBuild = 0;
         std::vector<CategoryStatus> Categories;
     };
 
@@ -233,6 +250,7 @@ class SceneLoadTracker
     void Tick(std::chrono::steady_clock::time_point now);
     void UpdateRows();
     void UpdateProgress(std::chrono::steady_clock::time_point now);
+    void CountWorkMoves(uint64_t frameSettled);
 
     std::shared_ptr<TrackerState> m_State;
     LoadStatus m_Status;
@@ -247,5 +265,10 @@ class SceneLoadTracker
     std::chrono::steady_clock::time_point m_LastRunning{};
     bool m_StallWarned = false;
     bool m_HasTicked = false;
+    // CountWorkMoves: the Frame tickets settled at the last Tick, and the gates' pending work at the
+    // last Tick that was not ready.
+    uint64_t m_LastFrameSettled = 0;
+    std::size_t m_LastNotReadyGatePending = 0;
+    bool m_HasNotReadyTick = false;
 };
 } // namespace GameEngine

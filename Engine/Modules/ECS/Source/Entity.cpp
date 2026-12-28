@@ -43,11 +43,6 @@ void Entity::Destroy() {
     m_Handle = EntityHandle(); // Invalidate
 }
 
-Entity Entity::Clone() const {
-    EntityHandle newHandle = m_World->CloneEntity(m_Handle);
-    return Entity(m_World, newHandle);
-}
-
 bool Entity::IsValid() const {
     return m_World->IsValid(m_Handle);
 }

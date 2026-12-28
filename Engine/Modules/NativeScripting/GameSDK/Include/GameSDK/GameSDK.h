@@ -13,7 +13,7 @@
 //   struct Health { float Current = 100.0f; float Max = 100.0f; };
 //   GE_REGISTER_COMPONENT(Health, Current, Max);
 //
-// The four required user-module ABI exports are supplied automatically by the SDK
+// The mark and the required exports of a user module are supplied automatically by the SDK
 // (GameSDK/UserModuleEntry.cpp, which the generated build compiles into your DLL),
 // so you never write them. You link the engine import lib and call the engine's
 // real C++ API directly.

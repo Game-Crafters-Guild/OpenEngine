@@ -806,3 +806,14 @@ TEST_F(TextAreaLineBreakTest, ShapeText_MoveAndReshape_DifferentText)
         EXPECT_GE(gp.height, 0.0f);
     }
 }
+
+// Windows reports AltGr as Ctrl with Alt. On a Polish keyboard AltGr with A types a letter.
+TEST(TextAreaKeyTests, AnAltGrLetterIsTypedAndIsNoShortcut)
+{
+    TextArea area;
+    area.SetValue("abc");
+    area.OnKey(Input::kKeyCode_End, 0, nullptr);
+    area.OnKey(Input::kKeyCode_A, Input::kModControl | Input::kModAlt, nullptr);
+    area.OnChar(0x0105);
+    EXPECT_EQ(area.GetValue(), "abc\u0105");
+}

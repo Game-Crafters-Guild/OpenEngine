@@ -14,6 +14,18 @@ enum class ParticleSpace : uint8
     Local
 };
 
+/// The space a processor's place and axis are given in: the emitter's, the world's, or that of the entity in one of
+/// the emitter's target slots.
+enum class ParticleAnchor : uint8
+{
+    Emitter,
+    World,
+    Target1,
+    Target2,
+    Target3,
+    Target4
+};
+
 /// How a Property processor combines its value with the basis.
 enum class ParticleOperation : uint8
 {

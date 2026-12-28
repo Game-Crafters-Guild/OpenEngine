@@ -142,6 +142,24 @@ TEST(FieldValueWriteTest, AFieldOfOneElementRefusesAValueOfTheWrongForm)
                   "Normal (Vec3, 1 element) takes an array of 1 to its component count of numbers");
 }
 
+TEST(FieldValueWriteTest, ALongTextIsCutBetweenCharacters)
+{
+    const FieldInfo field{"Label", 0, 8, FieldTypeId::String};
+    std::vector<std::byte> bytes(8, std::byte{'x'});
+    std::string error;
+    // The first of the two bytes of the last letter is the seventh byte, the last one that the field can hold.
+    ASSERT_TRUE(Write(json("abcdef\xC3\xA9"), field, bytes, error)) << error;
+    EXPECT_STREQ(reinterpret_cast<const char*>(bytes.data()), "abcdef");
+}
+
+TEST(FieldValueWriteTest, ATextThatStaysForTheProcessTakesNoValue)
+{
+    const FieldInfo field{"Path", 0, sizeof(void*), FieldTypeId::Text};
+    const std::vector<std::byte> stored = BytesOf(std::array{GameEngine::Memory::ProcessLifetimeText("village.guard")});
+    ExpectRefused(json("village.wall"), field, stored, "has no JSON form here");
+    ExpectRefused(json(140736), field, stored, "has no JSON form here");
+}
+
 TEST(FieldValueWriteTest, AnIntegerFieldTakesAWholeNumberThatItsKindHolds)
 {
     struct Row

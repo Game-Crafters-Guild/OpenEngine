@@ -17,10 +17,8 @@ struct ModeControlFit
     float OthersPx = 0.0f;
     /// The line's inner width.
     float AvailablePx = 0.0f;
-    /// The model button's minimum width.
-    float ModelMinimumPx = 0.0f;
-    /// The connection showing the first word of its name.
-    float ConnectionReadablePx = 0.0f;
+    /// The provider button's minimum width.
+    float ProviderMinimumPx = 0.0f;
     /// The controls sit on a line of their own under the field; beside it they never shrink.
     bool Stacked = false;
 };
@@ -34,9 +32,8 @@ struct ModeControlLayout
     bool Compact = false;
 };
 
-/// The mode control's labels and minimum width: its whole label while the line still leaves
-/// the model button its minimum and the connection its first word (always, beside the
-/// field); on a narrower line its compact labels, whole while they fit; on a line too narrow
-/// for those, the compact labels at the stylesheet's minimum so the connection stays readable.
+/// The mode control's labels and minimum width: the whole label while the line leaves the provider
+/// button its minimum (always beside the field), else the compact labels, whole while they fit,
+/// else the compact labels at the stylesheet's minimum.
 ModeControlLayout ModeControlLayoutFor(const ModeControlFit& fit);
 } // namespace GameEngine

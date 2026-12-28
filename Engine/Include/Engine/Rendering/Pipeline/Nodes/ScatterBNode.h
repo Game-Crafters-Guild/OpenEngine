@@ -6,17 +6,20 @@
 
 namespace GameEngine::Engine::Renderer::Pipeline::Nodes
 {
-// Two-phase HZB occlusion, phase-B scatter (R2.1, design §1 SCATTER B). The
+// Two-phase HZB occlusion, phase-B scatter and depth recover (R2.1, design §1 SCATTER B). The
 // second ScheduleUnifiedScatter of the app frame for the main view: registers a
 // phase-B slice bound to the reserved phase-B visibility slice and appends a
-// scatter into the shared arena, publishing phase-B draw ranges the recover
-// consumers look up (AddWorldDepthRecoverPassForView; the color recover pass
-// lands with the P2 arc). Delegates the whole registration to
+// scatter into the shared arena, publishing phase-B draw ranges. The depth
+// recover pass (AddWorldDepthRecoverPassForView) then draws them into the view
+// depth; the world pass and the transmissive pass draw them with phase A's
+// ranges. Delegates the whole registration to
 // RenderServices::ScheduleWorldOcclusionRecoverScatterForView, which no-ops for
 // any view without a phase-B reservation.
 //
 // Declaration order: after OcclusionCullP2 (it consumes the phase-B visibility
-// that pass writes). Wired and enabled in the shipped blueprints
+// that pass writes) and before DepthResolve and WorldRender, so the view depth
+// is complete before its first reader. The blueprint compiler refuses another
+// order. Wired and enabled in the shipped blueprints
 // (Engine/Assets/RenderPipelines/ForwardPlus.rendergraph and
 // ForwardPlus_DebugOverlay.rendergraph); a headless fixture with no
 // AssetManager pins a blueprint of its own that carries only WorldRender, so it

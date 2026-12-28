@@ -643,8 +643,8 @@ void AddConditionRows(const InspectorContext& ctx, UIElement* parent,
         row.ValueField->SetOnValueChanged([commit](const float& v) { commit(v); });
         row.ValueField->SetFixedDecimalPlaces(BandFieldDecimals(condition.Kind));
         ShowConditionUnit(*row.ValueField, condition.Kind, /*noLimit=*/false);
-        // The percent rows' width holds a value and its unit.
-        ApplySliderFloatValueFieldStyle(row.ValueField, kInspectorPercentValueFieldWidthPx);
+        // The value box holds the value and its unit, as the percent rows do.
+        UseSuffixedSliderRowNumber(row);
         featherMirrors->Track = row.Slider;
         featherMirrors->Value = row.ValueField;
     }

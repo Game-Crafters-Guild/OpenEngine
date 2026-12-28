@@ -6,8 +6,8 @@
 #include "AssetCore/Asset.h"
 #include "Components/Animation/AnimatorRef.h"
 #include "Components/Animation/SkeletonRef.h"
-#include "Components/Rendering/MeshRenderer.h"
 #include "ECSModules/Rendering/ClipStore.h"
+#include "Engine/Rendering/Playback/Playback.h"
 #include "Engine/Rendering/TimelinePlayback.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
@@ -17,27 +17,6 @@ using namespace GameEngine::Components;
 
 namespace GameEngine::Editor
 {
-
-void CollectEntitiesInSubtree(ECS::World& world, ECS::EntityHandle root,
-                              std::vector<ECS::EntityHandle>& out)
-{
-    Engine::Renderer::CollectEntitiesInSubtree(world, root, out);
-}
-
-GUID FindFirstModelGuidInSubtree(ECS::World& world,
-                                 const std::vector<ECS::EntityHandle>& subtree)
-{
-    for (ECS::EntityHandle e : subtree)
-    {
-        const auto* mr = world.GetComponent<Components::MeshRenderer>(e);
-        if (!mr)
-            continue;
-        const GUID g = mr->modelAssetGuid.ToGuid();
-        if (!g.IsNull())
-            return g;
-    }
-    return GUID::Null();
-}
 
 void ApplyAnimatorRestState(ECS::World& world,
                             const std::vector<ECS::EntityHandle>& subtree)
@@ -49,14 +28,14 @@ void ApplyAnimatorRestState(ECS::World& world,
         if (!anim || !skel)
             continue;
 
-        Components::AnimatorRef updated = *anim;
-        updated.SetAnimation(0);
+        Components::AnimatorRef updated = Engine::Renderer::Playback::Snapshot(world, e);
+        Engine::Renderer::Playback::SetAnimation(updated, 0);
         updated.Speed = 1.0f;
         updated.SectionStart = 0.0f;
         updated.SectionEnd = 0.0f;
         updated.Flags |= Components::AnimatorRef::kFlag_Paused;
         updated.Flags &= ~Components::AnimatorRef::kFlag_Section;
-        world.AddComponentImmediate(e, updated);
+        Engine::Renderer::Playback::Reanchor(world, e, updated);
     }
 }
 
@@ -84,9 +63,9 @@ void ApplyAnimatorPlayState(ECS::World& world,
         if (!anim || !skel)
             continue;
 
-        Components::AnimatorRef updated = *anim;
-        updated.SetAnimation(clipIndex, blendSeconds);
-        updated.Time = timeSeconds;
+        Components::AnimatorRef updated = Engine::Renderer::Playback::Snapshot(world, e);
+        Engine::Renderer::Playback::SetAnimation(updated, clipIndex, blendSeconds);
+        updated.AnchorTime = timeSeconds;
         updated.Speed = speedScale;
         updated.SectionStart = sectionStartSeconds;
         updated.SectionEnd = sectionEndSeconds;
@@ -97,7 +76,27 @@ void ApplyAnimatorPlayState(ECS::World& world,
             updated.Flags |= Components::AnimatorRef::kFlag_Loop;
         if (section)
             updated.Flags |= Components::AnimatorRef::kFlag_Section;
-        world.AddComponentImmediate(e, updated);
+        Engine::Renderer::Playback::Reanchor(world, e, updated);
+    }
+}
+
+void ApplySpawnedModelClip(ECS::World& world, ECS::EntityHandle root, uint32_t clipIndex, float32 speed, bool loop,
+                           bool paused)
+{
+    std::vector<ECS::EntityHandle> subtree;
+    Components::ParentRelationIndex parentIndex;
+    Engine::Renderer::CollectPoseSubtree(world, root, parentIndex, subtree);
+    for (ECS::EntityHandle e : subtree)
+    {
+        if (!world.GetComponent<Components::AnimatorRef>(e) || !world.GetComponent<Components::SkeletonRef>(e))
+            continue;
+
+        Components::AnimatorRef anim{};
+        anim.ClipIndex = clipIndex;
+        anim.Speed = speed;
+        anim.Flags = (loop ? Components::AnimatorRef::kFlag_Loop : 0u) |
+                     (paused ? Components::AnimatorRef::kFlag_Paused : 0u);
+        Engine::Renderer::Playback::Reanchor(world, e, anim);
     }
 }
 
@@ -122,9 +121,10 @@ DefaultEmbeddedClip ResolveDefaultEmbeddedClip(ECS::World& world, ECS::EntityHan
                                                AssetManager& am)
 {
     std::vector<ECS::EntityHandle> subtree;
-    CollectEntitiesInSubtree(world, rootEntity, subtree);
+    Components::ParentRelationIndex parentIndex;
+    Engine::Renderer::CollectPoseSubtree(world, rootEntity, parentIndex, subtree);
 
-    const GUID modelGuid = FindFirstModelGuidInSubtree(world, subtree);
+    const GUID modelGuid = Engine::Renderer::FindInstanceModel(world, subtree);
     if (modelGuid.IsNull())
         return {};
 
@@ -150,8 +150,9 @@ uint32_t ResolveClipIndexForEntity(ECS::World& world, ECS::EntityHandle rootEnti
         return idx;
 
     std::vector<ECS::EntityHandle> subtree;
-    CollectEntitiesInSubtree(world, rootEntity, subtree);
-    const GUID modelGuid = FindFirstModelGuidInSubtree(world, subtree);
+    Components::ParentRelationIndex parentIndex;
+    Engine::Renderer::CollectPoseSubtree(world, rootEntity, parentIndex, subtree);
+    const GUID modelGuid = Engine::Renderer::FindInstanceModel(world, subtree);
     if (!modelGuid.IsNull())
         (void)TryAcquireModelAsset(am, modelGuid);
 

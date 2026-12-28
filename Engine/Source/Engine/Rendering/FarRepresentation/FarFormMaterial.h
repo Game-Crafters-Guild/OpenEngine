@@ -11,6 +11,7 @@
 #include "Types/Types.h"
 
 #include <array>
+#include <atomic>
 #include <memory>
 #include <string>
 
@@ -58,7 +59,8 @@ class FarFormMaterial
     /// `identity` (ComputeFarIdentityHash).
     static GUID DeriveGuid(const GUID& model, uint64 identity, FarFormMaterialUse use);
 
-    /// Validates `maps` against `layout` (4e), uploads them (two BC7 textures, one BC5, and one BC4 for a form that
+    /// Validates `maps` against `layout` (4e; map 0 may hold one level more above the layout's chain, as an upload of
+    /// FarFormTable keeps it), uploads them (two BC7 textures, one BC5, and one BC4 for a form that
     /// lets light through), registers the far material and binds the maps; a Draw far material also prewarms its
     /// draw variants. Null, with nothing left, when one step fails; `error` states the cause and a fix a user can
     /// make, and the caller names the far form.
@@ -94,6 +96,7 @@ class FarFormMaterial
 
   private:
     RenderServices& m_Services;
+    std::weak_ptr<std::atomic<bool>> m_ServicesAlive;
     GUID m_Guid;
     std::array<Rendering::TextureHandle, kMapCount> m_Maps{};
 };

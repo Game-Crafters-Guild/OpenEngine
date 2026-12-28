@@ -80,6 +80,7 @@ namespace Rendering
 {
 class IDevice;
 struct ShaderMeta;
+struct TextureSlotResolution;
 } // namespace Rendering
 
 namespace Engine::Renderer
@@ -266,21 +267,22 @@ class Material
     // entries so hand-edited content degrades to defaults instead of aborting.
     bool ValidateDocumentTextureKey(std::string_view key);
 
-    // Drops warned-unknown-key entries whose keys are absent from the document
+    // Drops the reported keys and paths that are absent from the document
     // being applied: a key repaired by renaming it away is never visited by
     // ValidateDocumentTextureKey again, so without this a same-session relapse
-    // to the same wrong key would be silent. Keys still present stay deduped.
+    // to the same wrong key would be silent. Those still present stay deduped.
     // Full-document appliers only — a partial apply would prune entries its
     // document simply doesn't mention. No-op while nothing has been reported,
-    // so the per-frame re-registration path pays one empty() check.
+    // so a repeated registration pays one empty() check.
     void PruneTextureKeyWarnings(const std::unordered_map<std::string, std::string>& documentTextures);
 
-    // Install the program's declared-property table (ShaderPropertyTable): the
-    // name->offset map becomes the packed lanes, the param block is zeroed, every
-    // declared default is written, then the document values this material was
-    // last applied with are re-applied BY NAME — so a re-layout after a shader
-    // edit keeps the authored values on their new lanes. nullptr reverts to the
-    // registry's hand-typed table on the next document apply.
+    // Logs one warning per slot and path: the document names the texture of `slot` by `path`, and no
+    // texture is there (IsTexturePath).
+    void WarnTexturePathNotFound(std::string_view slot, std::string_view path);
+
+    // Install the program's declared-property table. Surface declarations replace the map and zero
+    // the block; modifier-only tables keep fixed lanes and bytes and overlay modifier lanes.
+    // nullptr clears the map and zeroes the block.
     void SetDeclaredProperties(std::shared_ptr<const Rendering::ShaderPropertyTable> table);
     const Rendering::ShaderPropertyTable* GetDeclaredProperties() const { return m_DeclaredProperties.get(); }
 
@@ -301,13 +303,15 @@ class Material
     // the declared default). False when no declared property carries the name.
     bool SetDeclaredPropertyValue(std::string_view name, const MaterialValue& value);
 
-    // Install the per-surface name->slot set (ShaderComposer::ResolveTextureSlots'
-    // DeclaredSlots, in declaration order). The StringId routing
-    // (Set/GetBindlessTextureIndex, SetTextureTransform) resolves only these names
-    // on a surface that declares any; an empty set is a legacy surface, routed by
-    // the fixed TextureSlotFromName ladder. Names are kept as authored so
-    // ValidateDocumentTextureKey can list them as candidates.
-    void SetTextureSlotMap(std::vector<std::pair<std::string, uint8_t>> slots);
+    // Install the surface's declared name->slot pairs and its linear-data bits from one resolution.
+    // Name routing then resolves only these names, as authored; an empty set is a legacy surface,
+    // routed by the TextureSlotFromName ladder.
+    void SetTextureSlotMap(const Rendering::TextureSlotResolution& slots);
+
+    // True when this material's surface declares `name` as linear data
+    // (`// @texture <name> linear`): its texture samples UNORM whatever color
+    // space the texture asset has. False for every name of a legacy surface.
+    bool DeclaresLinearData(StringId name) const;
 
     // One name per texture slot this material's surface has: its declared
     // @texture names, or the eight canonical ladder names (albedoMap ..
@@ -342,7 +346,9 @@ class Material
     // a surface's own texture name (heightMap on the standard surface) carries its tiling on
     // the ordinal it binds to. A name that resolves to no slot is a no-op.
     void SetTextureTransform(StringId name, const std::array<float, 8>& matrixRows);
-    void GetTextureTransform(TextureSlot slot, float& scaleX, float& scaleY, float& offsetX, float& offsetY) const;
+    // The UV transform of `slot` as every GPU reader packs it: row 0 is [0..3], row 1 is [4..7], and
+    // GE_TransformUV (surface_io.glsl) applies them. Identity for a slot out of range.
+    std::array<float, 8> GetTextureTransformRows(TextureSlot slot) const;
     const float (&GetTextureTransforms() const)[kTextureSlotArraySize * 8];
 
     // Bake default bindless indices into ALL 8 texture slots. Called once at
@@ -636,8 +642,9 @@ class Material
     Rendering::DeformationEnvelopeDeclaration m_DeformationEnvelope;
     bool m_HasZeroDeformationEnvelope = false;
 
-    void WriteDeclaredComponents(const Rendering::ShaderProperty& property, const float* components,
-                                 uint32_t componentCount);
+    // Wire fixed lane names into m_PropertyLayouts, omitting generic uUser*
+    // entries whose bytes overlap an installed vertex-modifier lane.
+    void InstallLegacyPropertyLayouts();
 
     // Texture bindings: StringId -> texture handle.
     FlatMap<StringId, Rendering::TextureHandle> m_Textures;
@@ -658,15 +665,18 @@ class Material
     // list this surface's slots as valid candidates in its warning.
     std::vector<std::string> m_UserTextureSlotNames;
 
-    // Keys ValidateDocumentTextureKey has already reported for this material
-    // (documents re-apply per frame, the report must not). A key that resolves
+    // One bit per slot ordinal the surface declares `linear` (SetTextureSlotMap).
+    uint8_t m_LinearDataSlots = 0;
+
+    // Keys ValidateDocumentTextureKey and paths WarnTexturePathNotFound have already reported for this material
+    // (a document can apply many times, the report must not). A key that resolves
     // again — e.g. the surface gained its @texture declaration — is removed,
     // so a later relapse reports again.
     FastHashSet<StringId> m_WarnedUnknownTextureKeys;
 
     // The parallax refusal last reported for this material ("" when none).
-    // Registration re-derives it on every call and runtime materials re-register
-    // every frame, so MaterialSystem reports a refusal when it changes, not per call.
+    // Registration re-derives it on every call and a material can register many
+    // times, so MaterialSystem reports a refusal when it changes, not per call.
     std::string m_ParallaxRefusal;
 
     // Bindless texture descriptor indices indexed by TextureSlot ordinal.
@@ -730,6 +740,13 @@ inline bool IsOrderDependentBlendMaterial(const Material& material)
 {
     return material.GetAlphaMode() == MaterialAlphaMode::Blend &&
            ::GameEngine::IsOrderDependentBlendState(material.GetBlendState());
+}
+
+/// Whether the material is transmissive (glass): its variant has the Transmission keyword. The source of
+/// Rendering::kInstanceFlagTransmissive at extraction and of the software DDGI lane's UberMaterial::Transmission.
+inline bool IsTransmissiveMaterial(const Material& material)
+{
+    return Rendering::HasKeyword(material.GetVariantKey().materialKeywords, Rendering::MaterialKeyword::Transmission);
 }
 
 } // namespace Engine::Renderer

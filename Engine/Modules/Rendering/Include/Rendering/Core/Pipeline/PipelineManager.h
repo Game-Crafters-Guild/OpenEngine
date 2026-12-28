@@ -1,7 +1,11 @@
 #pragma once
 
 #include "../Handle.h"
-#include <mutex>
+#include "../ResourceHandleTable.h"
+
+#include <atomic>
+#include <cstdint>
+#include <vector>
 
 namespace GameEngine::Rendering {
 
@@ -36,10 +40,7 @@ public:
      * @param handle Pipeline handle
      * @return The stored backend pointer, or nullptr if the handle is not alive
      *
-     * Returns the stored pointer BY VALUE, loaded under m_Mutex. The manager must
-     * never hand out a pointer into m_Pipelines: GenerationalVector::Get() yields an
-     * interior pointer, and a concurrent CreatePipeline reallocates the backing
-     * vector out from under it.
+     * Takes no lock, so command recording can call it for each draw on any thread.
      */
     void* GetPipeline(PipelineHandle handle) const;
 
@@ -68,32 +69,21 @@ public:
      */
     void Clear();
 
-    /**
-     * @brief Get pipeline statistics
-     */
-    struct PipelineStats {
-        size_t TotalPipelines = 0;
-        size_t GraphicsPipelines = 0;
-        size_t ComputePipelines = 0;
-        size_t RayTracingPipelines = 0;
-    };
-
-    PipelineStats GetStats() const;
-
     // Return a copy of all currently alive pipeline handles (for shutdown sweeping)
     std::vector<PipelineHandle> GetAllHandlesCopy() const;
 
 private:
+    friend struct PipelineManagerTestAccess;
+
     PipelineManager() = default;
     ~PipelineManager() = default;
 
-    // Thread safety for global access
-    mutable std::mutex m_Mutex;
-
-    // Pipeline storage using simplified generational vector of void pointers
-    GenerationalVector<void*> m_Pipelines;
-    // Track alive handles for iteration when needed (e.g., shutdown)
-    std::vector<PipelineHandle> m_Handles;
+    ResourceHandleTable<PipelineHandle> m_Pipelines;
+#if GE_DEBUG_INSTRUMENTATION
+    // Lookups through GetPipeline since the process started, for the tests that count them. Release has no
+    // count: each recording thread would write it for each draw.
+    mutable std::atomic<uint64_t> m_Lookups{0};
+#endif
 };
 
 // === Clean C-style API Functions ===
@@ -133,54 +123,35 @@ inline PipelineManager& PipelineManager::Instance() {
 }
 
 inline PipelineHandle PipelineManager::CreatePipeline(void* pipeline) {
-    std::lock_guard<std::mutex> lock(m_Mutex);
-    PipelineHandle h = m_Pipelines.Create(pipeline);
-    if (h.IsValid()) m_Handles.push_back(h);
-    return h;
+    return m_Pipelines.Create(pipeline);
 }
 
 inline void* PipelineManager::GetPipeline(PipelineHandle handle) const {
-    std::lock_guard<std::mutex> lock(m_Mutex);
-    void* const* slot = m_Pipelines.Get(handle);
-    return slot ? *slot : nullptr;
+#if GE_DEBUG_INSTRUMENTATION
+    m_Lookups.fetch_add(1, std::memory_order_relaxed);
+#endif
+    return m_Pipelines.Get(handle);
 }
 
 inline void PipelineManager::DestroyPipeline(PipelineHandle handle) {
-    std::lock_guard<std::mutex> lock(m_Mutex);
     m_Pipelines.Destroy(handle);
-    auto it = std::remove(m_Handles.begin(), m_Handles.end(), handle);
-    if (it != m_Handles.end()) m_Handles.erase(it, m_Handles.end());
 }
 
 inline bool PipelineManager::IsValidPipeline(PipelineHandle handle) const {
-    std::lock_guard<std::mutex> lock(m_Mutex);
-    return m_Pipelines.IsValid(handle);
+    return m_Pipelines.IsAlive(handle);
 }
 
 
 inline size_t PipelineManager::GetPipelineCount() const {
-    std::lock_guard<std::mutex> lock(m_Mutex);
     return m_Pipelines.Size();
 }
 
 inline void PipelineManager::Clear() {
-    std::lock_guard<std::mutex> lock(m_Mutex);
     m_Pipelines.Clear();
-    m_Handles.clear();
-}
-
-inline PipelineManager::PipelineStats PipelineManager::GetStats() const {
-    std::lock_guard<std::mutex> lock(m_Mutex);
-
-    PipelineStats stats;
-    stats.TotalPipelines = m_Pipelines.Size();
-
-    return stats;
 }
 
 inline std::vector<PipelineHandle> PipelineManager::GetAllHandlesCopy() const {
-    std::lock_guard<std::mutex> lock(m_Mutex);
-    return m_Handles;
+    return m_Pipelines.CopyLiveHandles();
 }
 
 // === C-style API Functions ===

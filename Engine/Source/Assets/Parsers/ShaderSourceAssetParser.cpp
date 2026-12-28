@@ -105,7 +105,7 @@ bool ShaderSourceAssetParser::ExtractDependencies(const GUID& referrer,
         if (!RelativePathUnderRoot(include, roots.AdapterShaderDir).empty())
             continue;
         DepEdge edge;
-        edge.TargetPath = include.generic_string();
+        edge.TargetPath = PathToUtf8(include);
         EmitEdge(sink, referrer, DepEdgeKind::ShaderInclude, "include", ordinal, std::move(edge));
     }
     return true;

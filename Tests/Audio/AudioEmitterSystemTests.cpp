@@ -125,7 +125,7 @@ TEST_F(AudioEmitterSystemTest, ClonedEmitterStartsSecondVoice)
     SwapAndRun();
     ASSERT_EQ(AliveVoices(), 1u);
 
-    (void)m_World->CloneEntity(e); // the Ctrl+D shape
+    (void)m_World->CloneEntityBytes(e); // the Ctrl+D shape
     SwapAndRun();
     EXPECT_EQ(AliveVoices(), 2u);
 }

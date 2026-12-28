@@ -145,7 +145,7 @@ bool DescribesEveryField(const ParticleProcessorDescriptor& descriptor)
     return true;
 }
 
-bool StoreDescriptor(const ParticleProcessorDescriptor& descriptor)
+bool StoreDescriptor(const ParticleProcessorDescriptor& descriptor, const ECS::ModuleRegistrationStamp& module)
 {
     assert(!descriptor.Id.empty() && "A particle processor needs a stable id");
     assert(descriptor.Stages != 0 && (descriptor.Stages & StageBit(descriptor.DefaultStage)) != 0);
@@ -154,11 +154,11 @@ bool StoreDescriptor(const ParticleProcessorDescriptor& descriptor)
            "Describe every reflected parameter field with a matching kind");
     assert((descriptor.Role != ParticleProcessorRole::Particle || descriptor.Execute) &&
            (descriptor.Role != ParticleProcessorRole::Emission || descriptor.Emit));
-    const ECS::ModuleRegistrationStamp& module = ECS::GetActiveRegistrationModule();
     std::lock_guard lock(RegistryMutex());
     for (auto& existing : Registrations())
     {
-        if (existing.Descriptor.Id != descriptor.Id)
+        // The names, the fields and the code of a purged entry can be of an image that is not mapped now.
+        if (existing.Purged || existing.Descriptor.Id != descriptor.Id)
             continue;
         if (!SameParameterLayout(existing.Descriptor, descriptor))
         {
@@ -172,9 +172,6 @@ bool StoreDescriptor(const ParticleProcessorDescriptor& descriptor)
         existing.ReplacedModule = existing.Module;
         existing.Descriptor = descriptor;
         existing.Module = module;
-        if (existing.Purged)
-            RevisionCounter().fetch_add(1, std::memory_order_release);
-        existing.Purged = false;
         return true;
     }
     Registrations().push_back(RegisteredProcessor{descriptor, module});
@@ -183,14 +180,15 @@ bool StoreDescriptor(const ParticleProcessorDescriptor& descriptor)
 }
 
 // Built-ins register on first use (linker-strip proof, no initialisation-order dependency), before
-// any descriptor a game registers, so they keep the first places in the picker.
+// any descriptor a game registers, so they keep the first places in the picker. The engine owns them, also when the
+// load of a module is the first use: they stay when that module leaves.
 void EnsureBuiltInsRegistered()
 {
     static std::once_flag once;
     std::call_once(once, []
                    {
         for (const auto& descriptor : MakeBuiltInParticleProcessors())
-            StoreDescriptor(descriptor); });
+            StoreDescriptor(descriptor, {}); });
 }
 } // namespace
 
@@ -224,7 +222,7 @@ void ParticleValidationContext::Error(std::string message) const
 bool ParticleProcessorRegistry::Register(const ParticleProcessorDescriptor& descriptor)
 {
     EnsureBuiltInsRegistered();
-    return StoreDescriptor(descriptor);
+    return StoreDescriptor(descriptor, ECS::GetActiveRegistrationModule());
 }
 
 const ParticleProcessorDescriptor* ParticleProcessorRegistry::Find(std::string_view id)

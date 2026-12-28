@@ -22,6 +22,7 @@ using GameEngine::Input::PointerLockState;
 // Ids the way a script makes them (StringId from a name).
 constexpr uint64_t kScriptContext = GameEngine::Input::HashInput("Script.Gameplay");
 constexpr uint64_t kMoveForward = GameEngine::Input::HashInput("Script.Gameplay.MoveForward");
+constexpr uint64_t kJump = GameEngine::Input::HashInput("Script.Gameplay.Jump");
 
 // Points the scripts' input at a sink this test owns, and puts the engine back afterwards so no
 // other suite inherits it.
@@ -69,6 +70,34 @@ TEST(ScriptingAbi_Input, BoundActionIsReadableWithoutPushingAContext)
 
     ASSERT_EQ(input.GetActionState(kMoveForward, &state), GE_Result_Ok);
     EXPECT_FALSE(state.pressed);
+    EXPECT_TRUE(state.justReleased);
+}
+
+// A script reads a pad button's press and release through the same action state a key fills.
+TEST(ScriptingAbi_Input, GamepadButtonActionReportsItsPressAndRelease)
+{
+    GameEngine::Input::InputSystem sink{GameEngine::Input::SinkRole::Gameplay};
+    ScopedRuntimeInput scoped(sink);
+    const GE_Input_Table_v1& input = InputTable();
+
+    ASSERT_EQ(input.RegisterAction(kScriptContext, kJump, ActionKind::Button), GE_Result_Ok);
+    ASSERT_EQ(input.BindGamepadButton(kScriptContext, kJump, GamepadButton::A), GE_Result_Ok);
+    const float axes[GameEngine::Input::kGamepadAxisCount] = {};
+    sink.OnGamepadState(0, axes, GameEngine::Input::kGamepadAxisCount, /*connected=*/true);
+
+    EXPECT_TRUE(sink.OnGamepadButton(0, static_cast<int>(GamepadButton::A), /*down=*/true));
+    sink.Update(0.016f);
+    ActionState state{};
+    ASSERT_EQ(input.GetActionState(kJump, &state), GE_Result_Ok);
+    EXPECT_TRUE(state.pressed);
+    EXPECT_TRUE(state.justPressed);
+    EXPECT_FALSE(state.justReleased);
+
+    sink.OnGamepadButton(0, static_cast<int>(GamepadButton::A), /*down=*/false);
+    sink.Update(0.016f);
+    ASSERT_EQ(input.GetActionState(kJump, &state), GE_Result_Ok);
+    EXPECT_FALSE(state.pressed);
+    EXPECT_FALSE(state.justPressed);
     EXPECT_TRUE(state.justReleased);
 }
 

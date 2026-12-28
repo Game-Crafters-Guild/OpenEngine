@@ -112,13 +112,16 @@ export const tools: ToolDef[] = [
   proxyTool({
     name: "set_shadow_pcss",
     category: "rendering",
-    description: "Toggle and tune PCSS contact-hardening shadows. Live only. The response reports `effective`, which is the only field worth asserting on: PCSS needs bindless textures and is skipped on devices that prefer stable shadow filtering, so `enabled` can be true while nothing changes on screen.",
+    description: "Toggle and tune PCSS contact-hardening shadows and cascade projection settings. Live only. The response reports `effective`, which is the only field worth asserting on: PCSS needs bindless textures and is skipped on devices that prefer stable shadow filtering, so `enabled` can be true while nothing changes on screen.",
     schema: {
       enabled: z.boolean().optional().describe("Enable PCSS. Check `effective` in the response, not this value."),
       maxPenumbra: z.coerce.number().optional().describe("World-unit cap on physical penumbra width, applied in the shader"),
       receiverPlaneBias: z.boolean().optional().describe("Enable receiver-plane depth bias"),
-      tapCount: z.coerce.number().int().optional().describe("PCSS filter tap count"),
-      ditherBasis: z.coerce.number().int().optional().describe("Dither basis for the PCSS sample pattern"),
+      tapCount: z.coerce.number().int().optional().describe("PCSS filter tap count; snaps to 8, 16, 32, or 64"),
+      projection: z.coerce.number().int().optional().describe("Cascade projection mode, clamped to 0-2: 0 = Stable, 1 = Close, 2 = WorldTexel"),
+      cascade0TexelSize: z.coerce.number().optional().describe("WorldTexel cascade 0 texel size in world units; 0 (or <= 0) selects automatic texel sizing (AUTO), positive values clamp >= 1e-4"),
+      cascadeTexelRatio: z.coerce.number().optional().describe("WorldTexel per-cascade texel size ratio (clamped >= 1.0)"),
+      ditherBasis: z.coerce.number().int().optional().describe("Dither basis for the PCSS sample pattern: 0 = Screen, 1 = ShadowSpace"),
     },
   }),
 

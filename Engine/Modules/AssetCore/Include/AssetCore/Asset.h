@@ -3,15 +3,21 @@
 #include "AssetCore/GUID.h"
 #include "AssetCore/AssetTypes.h"
 #include "AssetCore/AssetTypeId.h"
+#include "AssetCore/AssetFileContent.h"
+#include "AssetCore/AssetPath.h"
 #include "Types/Types.h"
 #include <atomic>
 #include <filesystem>
+#include <memory>
+#include <optional>
 #include <span>
+#include <string_view>
 #include <utility>
 
 namespace GameEngine {
 
 class AssetManager;
+struct SaveResult;
 
 /**
  * @brief What a Reload() attempt did to the asset.
@@ -42,7 +48,7 @@ public:
      * @param path File path to the asset
      * @param typeId Programmable type id string (optional; defaults to AssetTypeToString(type))
      */
-    Asset(const GUID& guid, AssetType type, const std::filesystem::path& path, String typeId = {});
+    Asset(const GUID& guid, AssetType type, AssetPath path, String typeId = {});
 
     /**
      * @brief Virtual destructor
@@ -73,10 +79,9 @@ public:
 
     /**
      * @brief Get asset file path
-     * @return The file path to this asset, in the registry's normalized form: case-folded on
-     * case-insensitive volumes, so it is a lookup key, not text to show. Show GetName().
+     * @return The file of this asset, with the name that it has on disk
      */
-    const std::filesystem::path& GetPath() const { return m_Path; }
+    const AssetPath& GetPath() const { return m_Path; }
 
     /**
      * @brief Get asset loading state
@@ -85,16 +90,15 @@ public:
     AssetState GetState() const { return m_State.load(std::memory_order_relaxed); }
 
     /**
-     * @brief Get asset name (filename without extension)
-     * @return The file's name as it is spelled on disk (the registry's AssetMetadata::Name) for an
-     * asset the AssetManager created; the stem of GetPath() for one built without it.
+     * @brief Get asset name (the file name without its whole registered extension)
+     * @return The registry's AssetMetadata::Name, as spelled on disk, for an asset the AssetManager
+     * created; GetAssetNameFromPath of GetPath() for one built without it.
      */
     String GetName() const;
 
     /**
      * @brief Get file extension
-     * @return The file extension of the asset, read from GetPath(), so case-folded like it on
-     * case-insensitive volumes (Warm.CUBE gives ".cube")
+     * @return The file extension of the asset in lower case (Warm.CUBE gives ".cube")
      */
     String GetExtension() const;
 
@@ -106,7 +110,8 @@ public:
 
     /**
      * @brief Check if asset file exists
-     * @return true if the asset file exists on disk
+     * @return true if a packed file of the game's mounted content (FileSystem::MountedContent) holds the
+     * asset file, or the file exists on disk
      */
     bool Exists() const;
 
@@ -155,6 +160,14 @@ public:
      * returning true must implement AdoptReloadedPayload().
      */
     virtual bool SupportsAsyncReload() const { return false; }
+
+    /**
+     * @brief Names the stored payload that this asset holds, such as the cooked artifact of a texture.
+     * Equal names hold equal bytes, so an async reload that ends at this name keeps the payload.
+     * Empty when the payload has no such name. Call it where no reload can be adopted: on the main
+     * thread or in an ECS wave.
+     */
+    virtual String GetPayloadName() const { return {}; }
 
     /**
      * @brief Adopt the payload of a freshly decoded instance of this asset
@@ -219,6 +232,19 @@ public:
      */
     bool HasFailed() const { return GetState() == AssetState::Failed; }
 
+    /**
+     * @brief True after a reload that the file's bytes refused, until the file loads: the asset holds its last good
+     * content, and not what the file holds. A type that saves with ReplaceAssetFile and whose ReloadFromData keeps that
+     * content says so here.
+     */
+    virtual bool KeptAfterRefusal() const { return false; }
+
+    /**
+     * @brief Expires when this object is destroyed, so work that outlives it (an editor undo entry) can
+     * tell whether it may still reach it
+     */
+    std::weak_ptr<const void> Liveness() const { return m_Liveness; }
+
 protected:
     /**
      * @brief Replace the loaded payload with the current file bytes, for
@@ -245,10 +271,22 @@ protected:
     virtual bool AdoptReloadedPayload(Asset& staged) { (void)staged; return false; }
 
     /**
-     * @brief Set the loading state of the asset
+     * @brief Set the loading state of the asset. An asset that is not loaded holds nothing of its file, so every
+     * state but Loaded also drops what KeepSourceContent kept.
      * @param state The new state to set
      */
-    void SetState(AssetState state) { m_State.store(state, std::memory_order_relaxed); }
+    void SetState(AssetState state)
+    {
+        if (state != AssetState::Loaded)
+            m_SourceContent.reset();
+        m_State.store(state, std::memory_order_relaxed);
+    }
+
+    /**
+     * @brief Says that the asset holds `bytes`, the content of its file. A type that saves its own file
+     * (ReplaceAssetFile) calls this in each load that worked; without it every save over an existing file is refused.
+     */
+    void KeepSourceContent(std::string_view bytes) { m_SourceContent = AssetFileContentOf(bytes); }
 
     /**
      * @brief Update the last modified time cache
@@ -261,7 +299,9 @@ private:
      * AssetManager::RenameAssetPath, which keeps the registry binding and this path in step.
      */
     friend class AssetManager;
-    void SetPath(std::filesystem::path path) { m_Path = std::move(path); }
+    friend SaveResult CheckAssetSave(const Asset& asset);
+    friend SaveResult ReplaceAssetFile(const Asset& asset, const std::filesystem::path& file, std::string_view bytes);
+    void SetPath(AssetPath path) { m_Path = std::move(path); }
     /** The file's spelling, from the registry. Set where the path is set, by the AssetManager. */
     void SetName(String name) { m_Name = std::move(name); }
 
@@ -269,12 +309,14 @@ private:
     AssetType m_Type;                                              ///< Asset type
     AssetTypeId m_TypeId = 0;                                      ///< Programmable type id hash
     String m_TypeIdString;                                         ///< Programmable type id string
-    std::filesystem::path m_Path;                                  ///< File path
-    String m_Name;                                                 ///< File name as spelled; empty = the path's stem
+    AssetPath m_Path;                                              ///< File path
+    String m_Name;                                                 ///< Name as spelled; empty = GetAssetNameFromPath(path)
     // Relaxed atomic: a script reads IsLoaded from any thread while a loader thread sets it.
     // It orders nothing; what a loaded asset holds is published by its own synchronization.
     std::atomic<AssetState> m_State;                               ///< Loading state
     mutable std::filesystem::file_time_type m_LastModified;       ///< Last modification time of the file
+    mutable std::optional<AssetFileContent> m_SourceContent;      ///< What the file held at the last good load or save
+    std::shared_ptr<const void> m_Liveness = std::make_shared<const bool>(true); ///< See Liveness()
 
     DISALLOW_COPY_AND_ASSIGN(Asset);
 };
@@ -288,7 +330,7 @@ struct AssetMetadata {
     GUID Guid;                          ///< Unique identifier
     AssetType Type;                     ///< Asset type
     String TypeId;                      ///< Programmable type id string (may be custom)
-    std::filesystem::path Path;         ///< File path
+    AssetPath Path;                     ///< File path
     String Name;                        ///< Asset name
     String Extension;                   ///< File extension
     /// @brief Last modification time. ADVISORY: at warm-start, populated
@@ -307,28 +349,14 @@ struct AssetMetadata {
     Vector<String> DependencyPaths;     ///< Dependency paths (for debugging/logging)
     bool DependenciesExtracted = false; ///< Whether dependencies have been extracted
 
+    /// @brief True when AssetRegistry::HasAssetFile said that the asset has a file. False does not say that the file is
+    /// gone. Only the registry writes it.
+    bool HasKnownFile = false;
+
     /**
      * @brief Default constructor
      */
     AssetMetadata() : Type(AssetType::Unknown), FileSize(0) {}
-
-    /**
-     * @brief Constructor with basic information
-     */
-    AssetMetadata(const GUID& guid, AssetType type, const std::filesystem::path& path)
-        : Guid(guid), Type(type), TypeId(AssetTypeToString(type)), Path(path), FileSize(0) {
-        Name = path.stem().string();
-        Extension = path.extension().string();
-
-        try {
-            if (std::filesystem::exists(path)) {
-                LastModified = std::filesystem::last_write_time(path);
-                FileSize = std::filesystem::file_size(path);
-            }
-        } catch (...) {
-            // Ignore filesystem errors
-        }
-    }
 
     /**
      * @brief Check if metadata is valid

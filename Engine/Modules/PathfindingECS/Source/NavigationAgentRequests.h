@@ -1,11 +1,12 @@
 #pragma once
 
 // An agent's request between Navigation::SetDestination and the solve: which surface the agent walks,
-// what holds its request back, and the log line each reason gets once.
+// what holds its request back, the log line each reason gets once, and when a timed replan comes.
 
 #include "ECS/ECS.h"
 #include "Pathfinding/PathfindingTypes.h"
 #include "PathfindingECS/NavigationScriptApi.h"
+#include "Types/Fnv1a.h"
 
 namespace GameEngine::ECS
 {
@@ -44,8 +45,26 @@ bool HoldsRequestBack(Navigation::StatusReason reason);
 Navigation::StatusReason ClassifyFailedSolve(const Pathfinding::INavigationMap& map,
                                               const Pathfinding::PathRequest& request);
 
+// The path request of the agent on `entity` from `start` to `end`: its own cells cost nothing, and the
+// stamps live at `currentTime` (navigation seconds) cost what they cost.
+Pathfinding::PathRequest BuildPathRequest(ECS::EntityHandle entity, const Components::NavigationAgent& agent,
+                                          const Mathematics::WorldPosition& start,
+                                          const Mathematics::WorldPosition& end, float32 currentTime);
+
 // Records `reason` on the request, and logs it when the request has not logged it yet.
 void ReportRequestReason(ECS::EntityHandle agent, Components::NavigationAgentState& state,
                          Navigation::StatusReason reason);
+
+// Gives the agent's path back to the store. No-op if it has none or the nav service is gone.
+void ReleasePath(Components::NavigationAgentState& state);
+
+// The replan offset, 0 to 255, of the entity in slot `entityIndex`: the top 8 bits of the index times the
+// golden-ratio constant. Entities made one after the other get offsets spread evenly over the range.
+// The value is the same on every platform.
+constexpr uint32 NavigationReplanOffset(uint32 entityIndex)
+{
+    constexpr int kDiscardedBits = 56;
+    return static_cast<uint32>((uint64{entityIndex} * Hashing::kGoldenRatio64) >> kDiscardedBits);
+}
 
 } // namespace GameEngine::PathfindingECS

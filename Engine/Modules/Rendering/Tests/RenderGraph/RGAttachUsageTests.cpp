@@ -200,24 +200,3 @@ TEST(RGAttachUsage, ADepthTargetWithoutDepthStencilUsageIsRefused)
                                     {}, RGDepthAccess::ReadOnly);
                   });
 }
-
-// Both images of a depth resolve are depth attachments of the render pass, so each needs DepthStencil usage.
-TEST(RGAttachUsage, ADepthResolveIsRefusedWhenEitherImageLacksDepthStencilUsage)
-{
-    RG_REQUIRE_DEVICE(dev);
-    const TextureFormat depth = TextureFormat::D32_FLOAT;
-    ExpectRefused(*dev, "AU.SampledDepthMsaa", "depth-stencil usage",
-                  [&](RGFrame& frame, RGPassBuilder& p)
-                  {
-                      p.AttachDepthResolve(
-                          frame.CreateTexture("AU.SampledDepthMsaa", TargetDesc(TextureUsage::ShaderResource, depth, 4)),
-                          frame.CreateTexture("AU.DepthResolve", TargetDesc(TextureUsage::DepthStencil, depth)));
-                  });
-    ExpectRefused(*dev, "AU.SampledDepthResolve", "depth-stencil usage",
-                  [&](RGFrame& frame, RGPassBuilder& p)
-                  {
-                      p.AttachDepthResolve(
-                          frame.CreateTexture("AU.DepthMsaa", TargetDesc(TextureUsage::DepthStencil, depth, 4)),
-                          frame.CreateTexture("AU.SampledDepthResolve", TargetDesc(TextureUsage::ShaderResource, depth)));
-                  });
-}

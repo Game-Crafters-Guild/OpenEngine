@@ -24,7 +24,7 @@ void AddTerrainSystemsToSchedule(ECS::SystemScheduleBuilder& b,
     // They still run before terrain extraction so heightfield changes from
     // mouse-driven modifier transforms are uploaded in the same frame.
     //
-    // CBTUpdate runs first: its planet layer reset (ResetPlanetSculpt) after a bake would drop the
+    // CBTUpdate runs first: its layer reset (DropPlanetModifierLayers) after a bake would drop the
     // bake, and the change gate's hash does not move, so the bake would not run again.
     b.Add<TerrainModifierSystem>("TerrainModifiers", ECS::SystemPhase::Extraction, 1,
                                  {"TransformHierarchy", "SplineExtraction", "CBTUpdate"});
@@ -32,9 +32,10 @@ void AddTerrainSystemsToSchedule(ECS::SystemScheduleBuilder& b,
     // camera positions from RenderServices (needs Camera). These were implicit
     // ordering dependencies under sequential execution; wave scheduling requires
     // them to be explicit. Its ground points read the physics world's body velocities,
-    // so it runs after PhysicsWorldBootstrap.
+    // so it runs after PhysicsWorldBootstrap. Grass reads the scene wind snapshot.
     b.Add<TerrainExtractionSystem>("TerrainExtraction", ECS::SystemPhase::Extraction, 1,
-                                   {"TerrainModifiers", "TransformHierarchy", "Camera", "PhysicsWorldBootstrap"},
+                                   {"TerrainModifiers", "TransformHierarchy", "Camera", "PhysicsWorldBootstrap",
+                                    "WindPoses"},
                                    renderServices);
     b.Add<TerrainPhysicsSystem>("TerrainPhysics", ECS::SystemPhase::Extraction, 2,
                                 {"PhysicsWorldBootstrap", "TerrainExtraction", "TerrainModifiers"});

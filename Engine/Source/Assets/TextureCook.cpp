@@ -13,6 +13,7 @@
 #include "Memory/ScratchScope.h"
 #include "Types/Fnv1a.h"
 #include "Types/FunctionRef.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <array>
@@ -26,10 +27,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <filesystem>
+#include <functional>
 #include <limits>
 #include <span>
 #include <string_view>
+#include <system_error>
 #include <utility>
+#include <vector>
 
 #if defined(__APPLE__)
 #include <xlocale.h>
@@ -208,10 +213,24 @@ const char* TextureCookOutputName(TextureCookOutput output)
 
 namespace
 {
+    constexpr size_t kCookHashDigits = 16;
+
+    // The artifacts that one source keeps for each output, because several materials can ask one image for
+    // different alpha cutoffs. A texture with more settings in use than this cooks again when it loads; its
+    // picture is never wrong, because an artifact's name holds its settings.
+    constexpr size_t kMaxArtifactsPerSource = 4;
+
     // The start of every artifact name of `guid` and `output` (TextureCookArtifactName).
     std::string TextureCookArtifactPrefix(const GUID& guid, TextureCookOutput output)
     {
         return guid.ToString() + "-" + TextureCookOutputName(output) + "-";
+    }
+
+    // The hash of the source in `name`; empty when `name` does not start with `texturePrefix`, the texture's GUID.
+    std::string_view SourceHashInName(std::string_view name, std::string_view texturePrefix)
+    {
+        const size_t outputEnd = name.starts_with(texturePrefix) ? name.find('-', texturePrefix.size()) : name.npos;
+        return outputEnd == name.npos ? std::string_view() : name.substr(outputEnd + 1, kCookHashDigits);
     }
 }
 
@@ -235,8 +254,39 @@ std::filesystem::path TextureCookVarianceCompanionPath(const std::filesystem::pa
 void RemoveSupersededTextureCookArtifacts(const std::filesystem::path& kept, const GUID& guid,
                                           TextureCookOutput output)
 {
-    const std::filesystem::path keptFiles[] = {kept, TextureCookVarianceCompanionPath(kept)};
-    FileSystem::RemoveSupersededSiblings(keptFiles, TextureCookArtifactPrefix(guid, output), {}, {});
+    const std::string texturePrefix = guid.ToString() + "-";
+    const std::string outputPrefix = TextureCookArtifactPrefix(guid, output);
+    const std::string keptName = PathToUtf8(kept.filename());
+    const std::string_view source = SourceHashInName(keptName, texturePrefix);
+
+    std::vector<std::filesystem::path> staying = {kept, TextureCookVarianceCompanionPath(kept)};
+    std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> others;
+    std::error_code error; // RemoveSupersededSiblings logs a folder that cannot be listed
+    for (std::filesystem::directory_iterator it(FileSystem::ExtendedLengthPath(kept.parent_path()), error), end;
+         !error && it != end; it.increment(error))
+    {
+        const std::filesystem::path file = it->path().filename();
+        const std::string name = PathToUtf8(file);
+        if (SourceHashInName(name, texturePrefix) != source)
+            continue;
+        if (!name.starts_with(outputPrefix))
+        {
+            staying.push_back(file);
+            continue;
+        }
+        // The artifacts of one GUID and output have names of one length; companions and temporary files are longer.
+        std::error_code timeError;
+        if (name.size() == keptName.size() && name != keptName)
+            others.emplace_back(it->last_write_time(timeError), file);
+    }
+    std::sort(others.begin(), others.end(), std::greater<>());
+    others.resize(std::min(others.size(), kMaxArtifactsPerSource - 1));
+    for (const auto& [written, file] : others)
+    {
+        staying.push_back(file);
+        staying.push_back(TextureCookVarianceCompanionPath(file));
+    }
+    FileSystem::RemoveSupersededSiblings(staying, texturePrefix, {}, {});
 }
 
 namespace
@@ -997,7 +1047,7 @@ TextureCookOutput ResolveTextureCookOutput(const TextureCookSettings& settings,
             default:
                 // Unknown usage: stay uncompressed so CPU readers (UI backgrounds,
                 // terrain masks) keep per-pixel access. A material bind or the export
-                // tags a usage; a texture no material references stays here.
+                // tags a usage; a texture that no material or render graph names stays here.
                 return TextureCookOutput::Uncompressed;
             }
         }

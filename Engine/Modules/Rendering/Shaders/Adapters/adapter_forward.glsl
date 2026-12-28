@@ -10,6 +10,15 @@
 //   - Single directional light fallback (when FORWARD_PLUS is not defined)
 //   - Alpha test / blend support
 
+// In the unshadowed directional pass (including planar reflections), the material and
+// specular AA finish the gradient reads. The two single-mip environment lookups below
+// use level zero so they never need a discarded neighbor.
+#if defined(ALPHA_TEST) && defined(LIGHTING_MODEL_STANDARD_PBR) && !defined(FORWARD_PLUS) \
+    && !defined(HAS_SHADOWS) && !defined(GE_GTAO_ENABLED) && !defined(GE_COMPAT_PROFILE) \
+    && !defined(GE_DEPTH_ONLY_FRAGMENT) && !defined(GE_MOTION_VECTORS) && !defined(GE_SURFACE_CAPTURE)
+#define GE_MASK_BEFORE_LIGHTING
+#endif
+
 // --- Varyings from vertex shader ---
 // Shade at a covered location on MSAA boundary pixels. Pixel-center
 // interpolation can extrapolate UVs/normals outside thin triangles; centroid
@@ -119,7 +128,7 @@ flat layout(location = 11) in vec3 vParticleBasis2;
 flat layout(location = 9) in mat3 vParticleBasis;
 #endif
 flat layout(location = 12) in float vParticleColorScale;
-flat layout(location = 13) in float vParticleNearFade;
+flat layout(location = 13) in float vParticleColorFade;
 #endif
 
 #if defined(HAS_UV2) && !defined(GE_USER_PARTICLE_BUFFER)
@@ -224,14 +233,27 @@ layout(location = 2) out vec4 oCaptureSurface;
 #else
 #ifndef GE_DEPTH_ONLY_FRAGMENT
 layout(location = 0) out vec4 oColor;
-// SSR G-buffer slices, attached by ReflectionsProvider only when SSSR is active
-// for the view. Nested in the same guard as oColor: a depth-only variant
-// attaches no color target at all, so these would be dead interface variables.
-#ifdef GE_SSSR_NORMAL_ROUGHNESS
+// Normal-roughness / SSR G-buffer slices, attached by ReflectionsProvider:
+// GE_NORMAL_ROUGHNESS writes location 1 alone (shading-normal history without
+// SSR); GE_SSSR_NORMAL_ROUGHNESS writes all three slices. Nested in the same
+// guard as oColor: a depth-only variant attaches no color target at all, so
+// these would be dead interface variables.
+#if defined(GE_NORMAL_ROUGHNESS) || defined(GE_SSSR_NORMAL_ROUGHNESS)
 #include "../Includes/octahedral_normal.glsl"
 layout(location = 1) out vec4 oNormalRoughness;
+#endif
+#ifdef GE_SSSR_NORMAL_ROUGHNESS
 layout(location = 2) out vec4 oSpecularWeight;
 layout(location = 3) out vec4 oSpecularRadiance;
+#endif
+// The reactive mask (reactive_mask.glsl), attached by TemporalReactiveMask to the late transparent pass. The
+// pipeline blends it with the colour's blend, so .a is the colour's alpha.
+#ifdef GE_REACTIVE_MASK
+#if defined(GE_NORMAL_ROUGHNESS) || defined(GE_SSSR_NORMAL_ROUGHNESS) || defined(GE_SCENECOLOR_GRAB)
+#error "GE_REACTIVE_MASK takes location 1, which the normal-roughness slices own; only the late transparent pass sets it, and that pass has no slices and no scene grab."
+#endif
+#include "../Includes/reactive_mask.glsl"
+layout(location = 1) out vec4 oReactive;
 #endif
 #endif
 #endif
@@ -325,12 +347,32 @@ layout(set = 0, binding = 6) uniform LightUBO {
     vec4 uSecondaryCount;   // x=valid secondary directional count (as float)
     vec4 uSecondaryDirs[3];   // xyz=light->surface direction
     vec4 uSecondaryColors[3]; // rgb=color*intensity (premultiplied)
+    vec4 uWind;               // xy=the steady scene wind at the world's main camera, m/s along world X and Z
+    vec4 uWaterLight;         // xyz=the water's attenuation of the light that comes down, per meter; w=its surface's world Y
+    vec4 uWaterDryMin[4];     // xyz=the lower corners of the dry boxes in that water, world space
+    vec4 uWaterDryMax[4];     // xyz=their upper corners; an unused box has equal corners
 } Light;
 
 #include "../Includes/view_params.glsl"
 #if !defined(FORWARD_PLUS) \
     || (!defined(LIGHTING_MODEL_STANDARD_PBR) && !defined(LIGHTING_MODEL_SHADOW_ONLY))
 #include "../Includes/view_linear_depth.glsl"
+#endif
+
+// The sector of the render origin that SurfaceInput.positionRelWS is relative to in this pass. A shadow pass draws
+// from its light's sector, so the camera block gives it. The Forward+ lit arm draws with the view's own camera and
+// declares no camera block, so the view parameters give it there.
+#if !defined(FORWARD_PLUS) \
+    || (!defined(LIGHTING_MODEL_STANDARD_PBR) && !defined(LIGHTING_MODEL_SHADOW_ONLY))
+ivec3 GE_SurfaceOriginSector()
+{
+    return Cam.uRenderOriginSector.xyz;
+}
+#else
+ivec3 GE_SurfaceOriginSector()
+{
+    return ivec3(ge_renderOrigin.xyz);
+}
 #endif
 
 // Every shape that shades colour reads the view's exposure state: its output is scene colour,
@@ -358,6 +400,11 @@ float GE_PreExposure()
 }
 #endif
 
+#if defined(LIGHTING_MODEL_STANDARD_PBR)
+#include "../Includes/view_origin.glsl" // GE_ViewOrigin: the water is in world space
+#include "../Includes/water_light.glsl"
+#endif
+
 // Forward+ clustered lighting (when available and a lit model is active).
 // Included AFTER LightUBO so GE_AccumulateClusteredLighting can read
 // Light.uLightDirWorld / uLightColorWorld for the out-of-band directional.
@@ -369,11 +416,12 @@ float GE_PreExposure()
 // so the descriptor set-0 layout stays minimal for all other materials.
 #if defined(GE_IBL_ENABLED) && defined(LIGHTING_MODEL_STANDARD_PBR)
 #include "../Includes/ibl.glsl"
+#include "../Includes/glass_occlusion.glsl"
 #endif
 
 // Screen-space GTAO consumer (declares ge_gtao at set-0 b27 and GE_ApplyGTAO). Only
 // the GTAO variant declares it, so non-AO pipelines reflect no b27 binding and pay no
-// fetch; the RenderServices ge_gtao bind is gated on the same MaterialKeyword::GTAO.
+// fetch. The world pass binds the AO result on MaterialKeyword::GTAO passes, else (0,0,0,1).
 #if defined(LIGHTING_MODEL_STANDARD_PBR) && defined(GE_GTAO_ENABLED)
 #include "../Includes/gtao_consume.glsl"
 #endif
@@ -580,6 +628,13 @@ layout(location = 0) out vec4 oCoverageAlpha;
 #include "../Includes/parallax_depth.glsl"
 #endif
 
+#ifdef GE_PARALLAX_RELIEF_DEPTH
+// The sample floor of this pixel (GE_ParallaxSampleFloor). main sets it before any branch; a directional cascade
+// is single-sampled and keeps the fragment's own depth. Every written depth stays at or under it, so
+// depth_less holds at each sample.
+float ge_parallaxSampleFloor;
+#endif
+
 #ifdef GE_PARALLAX_WRITES_DEPTH
 // The fragment depth a marching variant writes (Includes/parallax_depth.glsl), from this fragment's
 // depth and the view's projection: the hit's depth, in the prepass and in a colour pass that is the
@@ -592,28 +647,30 @@ float GE_ParallaxFragmentDepth(SurfaceOutput so, float eyeDistance)
     // and the length of the depth row of its 3x3 part is the depth change per meter along the light (reverse-Z: farther
     // is smaller).
     float depthPerMeter = length(vec3(Cam.uVPRel[0][2], Cam.uVPRel[1][2], Cam.uVPRel[2][2]));
-    return GE_ParallaxExactDepth(gl_FragCoord.z, -depthPerMeter, false, so.depthOffset, eyeDistance);
+    return GE_ParallaxExactDepth(gl_FragCoord.z, -depthPerMeter, false, so.depthOffset, eyeDistance,
+                                 gl_FragCoord.z);
   #else
     bool perspective = ge_proj[2][3] != 0.0;
     #ifdef GE_PARALLAX_DEPTH_TOLERANCE
     return GE_ParallaxToleratedDepth(gl_FragCoord.z, ge_proj[2][2], perspective, so.depthOffset,
-                                     so.depthOffsetStep, eyeDistance);
+                                     so.depthOffsetStep, eyeDistance, ge_parallaxSampleFloor);
     #else
-    return GE_ParallaxExactDepth(gl_FragCoord.z, ge_proj[2][2], perspective, so.depthOffset, eyeDistance);
+    return GE_ParallaxExactDepth(gl_FragCoord.z, ge_proj[2][2], perspective, so.depthOffset, eyeDistance,
+                                 ge_parallaxSampleFloor);
     #endif
   #endif
 }
 #endif
 
 #ifdef GE_PARALLAX_READS_DEPTH
-// The depth the prepass wrote at this pixel, never nearer than this fragment's own: the relief's hit, unless
+// The depth the prepass wrote at this pixel, never nearer than the sample floor: the relief's hit, unless
 // something nearer covers it. Multisampled, the farthest (reverse-Z: smallest) sample that coveredSamples marks;
 // main reads gl_SampleMaskIn, because Metal does not compile the array parameter SPIRV-Cross makes for a helper.
 float GE_ParallaxPrepassDepth(int coveredSamples)
 {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
   #ifdef GE_PARALLAX_PREPASS_DEPTH_MULTISAMPLE
-    float depth = gl_FragCoord.z;
+    float depth = ge_parallaxSampleFloor;
     int samples = textureSamples(ge_prepassDepth);
     for (int s = 0; s < samples; ++s)
     {
@@ -622,7 +679,7 @@ float GE_ParallaxPrepassDepth(int coveredSamples)
     }
     return depth;
   #else
-    return min(gl_FragCoord.z, texelFetch(ge_prepassDepth, pixel, 0).r);
+    return min(ge_parallaxSampleFloor, texelFetch(ge_prepassDepth, pixel, 0).r);
   #endif
 }
 #endif
@@ -646,6 +703,10 @@ void main()
 #if defined(HAS_SHADOWS) && defined(GE_SCREEN_SPACE_SHADOWS_ENABLED)
     ge_contactReceiverDepthFootprint = fwidth(gl_FragCoord.z);
 #endif
+#ifdef GE_PARALLAX_RELIEF_DEPTH
+    ge_parallaxSampleFloor = GE_ParallaxSampleFloor(gl_FragCoord.z, vec2(dFdx(gl_FragCoord.z), dFdy(gl_FragCoord.z)),
+                                                    ge_mipBiasParams.z);
+#endif
 #ifdef GE_PARALLAX_MARCH
     // The relief march's footprint, taken before any branch: WGSL admits derivatives only in
     // uniform control flow, and the march itself runs in non-uniform flow. uv0 in repeats and the
@@ -658,7 +719,7 @@ void main()
     vec3 parallaxPositionFootprintY = dFdy(parallaxPositionAtCentre);
 #endif
 #if defined(GE_DEPTH_ONLY_FRAGMENT) && defined(GE_LOD_CROSSFADE) && !defined(ALPHA_TEST)     && !defined(GE_PARALLAX_WRITES_DEPTH) \
-    && !defined(GE_SURFACE_ALPHA_TO_COVERAGE)
+    && !defined(GE_SURFACE_ALPHA_TO_COVERAGE) && !defined(GE_SURFACE_DISCARD)
     // Crossfade-only depth fragment (the prepass draw of a fading tail on an
     // opaque material). Coverage is the dither alone, so nothing below this
     // point can change it: no material fetch, no surface eval, no varying use
@@ -671,10 +732,13 @@ void main()
         discard;
     return;
 #endif
-#if defined(GE_MOTION_VECTORS) && !defined(ALPHA_TEST)
+#if defined(GE_MOTION_VECTORS) && !defined(ALPHA_TEST) && !defined(GE_SURFACE_DISCARD) \
+    && !defined(GE_SURFACE_DISCARDS_IN_EVALUATE)
     // Opaque motion draw. Coverage is the crossfade dither alone, so nothing
     // below this point can change it: no material fetch, no surface evaluation,
-    // no varying use beyond the fade code and the previous endpoint.
+    // no varying use beyond the fade code and the previous endpoint. A surface
+    // whose own evaluation discards defines GE_SURFACE_DISCARDS_IN_EVALUATE
+    // and takes the coverage block below instead.
   #ifdef GE_LOD_CROSSFADE
     if (!GE_LodCrossfadeKeep(GE_LodFadeCodeOf(vInstanceFlags), gl_FragCoord.xy))
         discard;
@@ -683,12 +747,14 @@ void main()
     return;
 #endif
 
-#ifdef GE_SSSR_NORMAL_ROUGHNESS
+#if defined(GE_NORMAL_ROUGHNESS) || defined(GE_SSSR_NORMAL_ROUGHNESS)
     // Safe value for every adapter early-out below (glass transmittance, alpha
     // discard, debug); regular opaque shading overwrites it once EvaluateSurface
     // has finalized the normal. .rg = oct(+Z view normal) = (0.5,0.5);
     // .b = roughness 1 (SSR classify skips it); .a = metallic 0.
     oNormalRoughness = vec4(0.5, 0.5, 1.0, 0.0);
+#endif
+#ifdef GE_SSSR_NORMAL_ROUGHNESS
     oSpecularWeight = vec4(0.0);
     oSpecularRadiance = vec4(0.0);
 #endif
@@ -756,7 +822,7 @@ void main()
     si.particleBasis = vParticleBasis;
 #endif
     si.particleColorScale = vParticleColorScale;
-    si.particleNearFade = vParticleNearFade;
+    si.particleColorFade = vParticleColorFade;
 #endif
 
 #ifdef HAS_COLOR
@@ -855,10 +921,17 @@ void main()
     {
         bool perspective = ge_proj[2][3] != 0.0;
         float eyeDistance = length(eyeRel - vPosRel);
-        si.prepassDepthOffset = GE_ParallaxOffsetToDepth(gl_FragCoord.z, ge_proj[2][2], perspective,
-                                                         parallaxPrepassDepth, eyeDistance);
-        si.prepassDepthOffsetError = GE_ParallaxOffsetError(gl_FragCoord.z, ge_proj[2][2], perspective,
-                                                            parallaxPrepassDepth, eyeDistance);
+        if (GE_ParallaxStoresFloor(gl_FragCoord.z, parallaxPrepassDepth, ge_parallaxSampleFloor))
+        {
+            si.prepassDepthOffsetError = -1.0;
+        }
+        else
+        {
+            si.prepassDepthOffset = GE_ParallaxOffsetToDepth(gl_FragCoord.z, ge_proj[2][2], perspective,
+                                                             parallaxPrepassDepth, eyeDistance);
+            si.prepassDepthOffsetError = GE_ParallaxOffsetError(gl_FragCoord.z, ge_proj[2][2], perspective,
+                                                                parallaxPrepassDepth, eyeDistance);
+        }
     }
 #endif
 
@@ -888,6 +961,8 @@ void main()
     // The surface's receiver of the primary light's shadow: a move along the view ray, away from the eye, then a lift.
     ge_shadowReceiverLift = so.shadowReceiverLift;
     ge_shadowReceiverOffset = -si.viewDirWS * so.shadowReceiverAlongRay;
+    // View depth grows with the distance along a ray from the eye.
+    ge_shadowReceiverDepthScale = 1.0 + so.shadowReceiverAlongRay / max(length(eyeRel - vPosRel), 1e-4);
   #endif
   #if defined(HAS_SHADOWS) && defined(GE_SCREEN_SPACE_SHADOWS_ENABLED)
     ge_contactReceiverDepth = gl_FragDepth;
@@ -900,6 +975,13 @@ void main()
   // motion vector is written for exactly the fragments the prepass gave depth.
   #ifdef ALPHA_TEST
     if (so.opacity < clamp(Props.alphaCutoff, 0.0, 1.0))
+        discard;
+  #endif
+  // A surface that discards fragments after screen-space derivatives (ocean clip holes) defines
+  // GE_SURFACE_DISCARD as a boolean expression set by EvaluateSurface; materials without it keep
+  // early-Z. The shading path executes this discard below, after specular AA, lighting and IBL.
+  #ifdef GE_SURFACE_DISCARD
+    if (GE_SURFACE_DISCARD)
         discard;
   #endif
   #ifdef GE_LOD_CROSSFADE
@@ -928,6 +1010,10 @@ void main()
     // at a perspective eye at the capture camera's origin, not along the frame's orthographic view.
   #if defined(ALPHA_TEST) && !defined(GE_SURFACE_CAPTURES_COVERAGE)
     if (so.opacity < clamp(Props.alphaCutoff, 0.0, 1.0))
+        discard;
+  #endif
+  #ifdef GE_SURFACE_DISCARD
+    if (GE_SURFACE_DISCARD)
         discard;
   #endif
     // The shading path's normalization and two-sided flip, so the bake keeps the normal that the colour
@@ -960,9 +1046,15 @@ void main()
 #else // the shading path — the only one that declares oColor
 
     so.normalWS = normalize(so.normalWS);
+    so.geometricNormalWS = dot(so.geometricNormalWS, so.geometricNormalWS) > 1e-12
+        ? normalize(so.geometricNormalWS)
+        : so.normalWS;
 #ifndef GE_TWO_SIDED_KEEP_NORMAL
     if (!gl_FrontFacing)
+    {
         so.normalWS = -so.normalWS;
+        so.geometricNormalWS = -so.geometricNormalWS;
+    }
 #endif
 #ifdef GE_COAT_NORMAL_ENABLED
     // The coat normal rides the same surface: re-normalize and apply the identical two-sided
@@ -989,13 +1081,14 @@ void main()
     GE_ApplyCoatRoughening(so);
 #endif
 
-#ifdef GE_SSSR_NORMAL_ROUGHNESS
-    // Material-derived signal for SSSR, written AFTER the roughness modifiers so
-    // the SSR lobe matches the one the BRDF and IBL actually shade with: the
-    // specular-AA floor and coat roughening both widen so.roughness, and a
-    // narrower SSR lobe would re-introduce the specular aliasing the AA floor
-    // exists to suppress. Normals are stored in VIEW space so the stochastic
-    // intersection and denoise taps avoid a matrix multiply per sample.
+#if defined(GE_NORMAL_ROUGHNESS) || defined(GE_SSSR_NORMAL_ROUGHNESS)
+    // Material-derived signal for SSSR / DDGI shading-normal history, written
+    // AFTER the roughness modifiers so the SSR lobe matches the one the BRDF
+    // and IBL actually shade with: the specular-AA floor and coat roughening
+    // both widen so.roughness, and a narrower SSR lobe would re-introduce the
+    // specular aliasing the AA floor exists to suppress. Normals are stored in
+    // VIEW space so the stochastic intersection and denoise taps avoid a matrix
+    // multiply per sample.
     vec3 sssrNormalVS = normalize(mat3(ge_viewRel) * so.normalWS);
     // .rg = octahedral view normal, .b = roughness, .a = metallic. SSR reads the
     // normal and the roughness; the DDGI glossy resolve reads the normal.
@@ -1013,13 +1106,33 @@ void main()
     ge_ReceiveShadows = ((vInstanceFlags & 2u) != 0u) ? 1.0 : 0.0;
 #endif
 
+#if defined(ALPHA_TEST) && defined(GE_MASK_BEFORE_LIGHTING)
+    if (so.opacity < clamp(Props.alphaCutoff, 0.0, 1.0))
+        discard;
+#endif
+
     // --- Evaluate lighting ---
 
     vec3 finalColor = vec3(0.0);
     vec3 V = normalize(si.viewDirWS);
+#ifdef GE_USER_PARTICLE_LIT
+    // The response maps hold the puff as seen from its +Z. Seen from behind, +Z turns toward the eye, so the
+    // side toward the eye reads the front response. X and Y stay: the texels do not move in the world.
+    // The eye's side decides, not gl_FrontFacing: the quad's winding differs between billboard modes.
+    if (dot(so.particleBasis[2], V) < 0.0)
+        so.particleBasis[2] = -so.particleBasis[2];
+#endif
     float ambientMultiplier = 1.0;
     float emissiveMultiplier = 1.0;
     float outputAlpha = so.opacity;
+
+#if defined(LIGHTING_MODEL_STANDARD_PBR) && !defined(GE_SURFACE_IS_WATER)
+    // The branch is uniform: a world whose water takes no light pays the compare alone.
+    if (any(greaterThan(Light.uWaterLight.xyz, vec3(0.0))))
+        ge_waterLight = GE_WaterLight(Light.uWaterLight.xyz,
+                                      GE_WaterDepthAbove(vPosRel + GE_ViewOrigin(), Light.uWaterLight.w,
+                                                         Light.uWaterDryMin, Light.uWaterDryMax));
+#endif
 
 #ifdef LIGHTING_MODEL_STANDARD_PBR
 
@@ -1038,28 +1151,52 @@ void main()
         max(dot(so.normalWS, V), 0.0), so.roughness);
     float shadowFactor = 1.0;
     vec3 shadowTint = vec3(1.0); // glass transmittance between the light and this surface
+    float cloudShadow = 1.0;     // the light the volumetric clouds let through
+    vec3 sunColor = Light.uLightColorWorld.rgb * GE_WaterSunShare(ge_waterLight, L.y);
     #ifdef HAS_SHADOWS
     // Use view-space Z (not Euclidean distance) so cascade splits match.
     float viewZ = (Cam.uVRel * vec4(vPosRel, 1.0)).z;
-    shadowFactor = GE_SampleShadow(vPosRel, so.normalWS, viewZ, L, gl_FragCoord.xy);
+    shadowFactor = GE_SampleShadow(vPosRel, so.geometricNormalWS, viewZ, L, gl_FragCoord.xy);
     shadowTint = ge_lastShadowTint;
+    cloudShadow = ge_lastCloudShadow;
     #endif
     #ifdef GE_PARALLAX_MARCH
     // The surface's own relief shadows the primary light as its cascade shadow does.
     shadowFactor *= so.primaryLightOcclusion;
     #endif
-    // Subsurface transmission added outside shadowFactor/shadowTint so back-lit thin objects glow through.
+    // Subsurface transmission takes the shadow where the light enters, not shadowFactor/shadowTint,
+    // so a back-lit thin object glows through its own front. A cloud takes the light before either side.
+  #ifdef GE_SUBSURFACE_ENABLED
+    vec3 sunThrough = GE_SubsurfaceTransmission(so, V, L);
+    #ifdef HAS_SHADOWS
+      #ifdef GE_LIT_ALONG_RAY
+    // A far form takes the front's shadow, as a near leaf's diffuse transmission does: the far form's own caster
+    // would shadow the whole crown at the point where light enters.
+    sunThrough *= ge_lastSceneShadowResult;
+      #else
+    // A face toward the light takes no light through, also when it casts no shadow on its own back.
+    sunThrough *= 1.0 - smoothstep(0.0, 0.25, dot(so.geometricNormalWS, L));
+    if (any(greaterThan(sunThrough, vec3(0.0))))
+        sunThrough *= GE_SampleShadowWhereLightEnters(vPosRel, so.geometricNormalWS, viewZ, L);
+      #endif
+    #endif
     finalColor = GE_EvaluateSurfaceLight(so, V, L)
-                 * Light.uLightColorWorld.rgb * Light.uLightDirWorld.w * shadowFactor * shadowTint
+                 * sunColor * Light.uLightDirWorld.w * shadowFactor * shadowTint
+                 + sunThrough
+                 * sunColor * Light.uLightDirWorld.w * cloudShadow;
+  #else
+    finalColor = GE_EvaluateSurfaceLight(so, V, L)
+                 * sunColor * Light.uLightDirWorld.w * shadowFactor * shadowTint
                  + GE_SubsurfaceTransmission(so, V, L)
-                 * Light.uLightColorWorld.rgb * Light.uLightDirWorld.w;
+                 * sunColor * Light.uLightDirWorld.w * cloudShadow;
+  #endif
     #ifdef HAS_SHADOWS
     // Glass caustics: focused-light dapple (see GE_GlassCaustic) — gated by presence + NdotL,
     // tinted by the glass, x the shadow factor so there is no caustic in an opaque shadow, and
     // returned through the receiver's own diffuse albedo.
     finalColor += GE_GlassCaustic(vPosRel, so.normalWS, L, ge_lastGlassPresence,
                                   shadowTint, so.baseColor * (1.0 - so.metallic),
-                                  Light.uLightColorWorld.rgb, Light.uLightDirWorld.w, shadowFactor);
+                                  sunColor, Light.uLightDirWorld.w, shadowFactor);
     #endif
     // Secondary directionals: same BRDF, additive, UNSHADOWED (cascades belong to
     // the primary only). Colors arrive premultiplied (color * intensity).
@@ -1068,7 +1205,7 @@ void main()
         for (int i = 0; i < secondaryCount; ++i)
         {
             vec3 secL = normalize(-Light.uSecondaryDirs[i].xyz);
-            vec3 secCol = Light.uSecondaryColors[i].rgb;
+            vec3 secCol = Light.uSecondaryColors[i].rgb * GE_WaterSunShare(ge_waterLight, secL.y);
             finalColor += GE_EvaluateSurfaceLight(so, V, secL) * secCol
                         + GE_SubsurfaceTransmission(so, V, secL) * secCol;
         }
@@ -1087,10 +1224,10 @@ void main()
     vec3 Lrs = normalize(-Light.uLightDirWorld.xyz);
   #ifdef FORWARD_PLUS
     float linearDepthRs = (ge_viewRel * vec4(vPosRel, 1.0)).z;
-    shadowFactorRs = GE_SampleShadow(vPosRel, so.normalWS, linearDepthRs, Lrs, gl_FragCoord.xy);
+    shadowFactorRs = GE_SampleShadow(vPosRel, so.geometricNormalWS, linearDepthRs, Lrs, gl_FragCoord.xy);
   #else
     float viewZRs = (Cam.uVRel * vec4(vPosRel, 1.0)).z;
-    shadowFactorRs = GE_SampleShadow(vPosRel, so.normalWS, viewZRs, Lrs, gl_FragCoord.xy);
+    shadowFactorRs = GE_SampleShadow(vPosRel, so.geometricNormalWS, viewZRs, Lrs, gl_FragCoord.xy);
   #endif
 #endif
     float shadowOpacity = clamp(1.0 - shadowFactorRs, 0.0, 1.0) * so.opacity;
@@ -1114,6 +1251,9 @@ void main()
         if (GE_GetShadowDebugColor(ge_lastShadowResult, debugColor))
         {
             oColor = vec4(debugColor * GE_PreExposure(), 1.0);
+#ifdef GE_REACTIVE_MASK
+            oReactive = vec4(GE_ReactiveLight(oColor.rgb), 0.0, 0.0, oColor.a);
+#endif
             return;
         }
     }
@@ -1138,13 +1278,18 @@ void main()
     for (int axis = 0; axis < 3; ++axis)
     {
       #ifdef GE_IBL_ENABLED
-        responseAmbient += GE_SampleEnvironmentIrradiance(so.particleBasis[axis], 0.0) * so.particlePositive[axis];
-        responseAmbient += GE_SampleEnvironmentIrradiance(-so.particleBasis[axis], 0.0) * so.particleNegative[axis];
+        // Each signed axis takes the sum that GE_EvaluateIBL takes along a normal: the irradiance times the
+        // ambient gradient tint, plus the Ambient Light floor.
+        vec3 axisDirection = so.particleBasis[axis];
+        responseAmbient += (GE_SampleEnvironmentIrradiance(axisDirection, 0.0) * GE_AmbientGradientTint(axisDirection)
+                            + GE_AmbientFloor(axisDirection)) * so.particlePositive[axis];
+        responseAmbient += (GE_SampleEnvironmentIrradiance(-axisDirection, 0.0) * GE_AmbientGradientTint(-axisDirection)
+                            + GE_AmbientFloor(-axisDirection)) * so.particleNegative[axis];
       #else
         responseAmbient += Light.uAmbient.xyz * Light.uAmbient.w * (so.particlePositive[axis] + so.particleNegative[axis]);
       #endif
     }
-    finalColor += so.baseColor * responseAmbient * (1.0 / 6.0) * ambientMultiplier;
+    finalColor += so.baseColor * responseAmbient * GE_WaterSkyShare(ge_waterLight) * (1.0 / 6.0) * ambientMultiplier;
   #elif defined(GE_IBL_ENABLED)
     finalColor += GE_EvaluateIBL(so, V, si.positionRelWS) * ambientMultiplier;
     #ifdef GE_SSSR_NORMAL_ROUGHNESS
@@ -1156,15 +1301,15 @@ void main()
     // Scene colour units: SSR composites this against the stored scene colour.
     oSpecularRadiance = vec4(ge_sssrIncidentRadiance * GE_PreExposure(), reflectionOct.y);
       #ifdef GE_SCENECOLOR_GRAB
-    // The transmissive pass: the slices hold the opaque surface behind this glass, which is
-    // not in the depth buffer. A zero weight keeps the reflections off the pixel, so they do
-    // not replace that surface's probe lobe where it shows only through the glass. Only this
-    // slice's RGB is written here (ReflectionsProvider::ApplyTransmissivePassWriteMasks).
+    // Glass drawn before the reflections: the slices hold the opaque surface behind it, which is not in the
+    // depth buffer, and a zero weight keeps the reflections from replacing that surface's probe lobe. Only this
+    // slice's RGB is written (ReflectionsProvider::ApplyTransmissivePassWriteMasks).
     oSpecularWeight.rgb = vec3(0.0);
       #endif
     #endif
   #else
-    finalColor += so.baseColor * so.ao * Light.uAmbient.xyz * Light.uAmbient.w * ambientMultiplier;
+    finalColor += so.baseColor * so.ao * Light.uAmbient.xyz * Light.uAmbient.w * GE_WaterSkyShare(ge_waterLight)
+                  * ambientMultiplier;
   #endif
 #endif
 
@@ -1182,8 +1327,10 @@ void main()
     float alpha = outputAlpha;
 
 #ifdef ALPHA_TEST
+  #ifndef GE_MASK_BEFORE_LIGHTING
     if (alpha < clamp(Props.alphaCutoff, 0.0, 1.0))
         discard;
+  #endif
     alpha = 1.0;
 #elif !defined(GE_ALPHA_BLEND) && !defined(GE_SURFACE_ALPHA_TO_COVERAGE)
     // An opaque surface without an explicit coverage contract covers its pixel: texture or vertex
@@ -1199,6 +1346,13 @@ void main()
     // identical test, so this discard never removes a fragment whose depth the
     // prepass wrote.
     if (!GE_LodCrossfadeKeep(GE_LodFadeCodeOf(vInstanceFlags), gl_FragCoord.xy))
+        discard;
+#endif
+
+#ifdef GE_SURFACE_DISCARD
+    // Deferred surface discard: runs after EvaluateSurface, specular AA, lighting and IBL
+    // so surviving quad lanes read valid values for every screen-space derivative above.
+    if (GE_SURFACE_DISCARD)
         discard;
 #endif
 
@@ -1226,17 +1380,16 @@ void main()
     // Glass is peeled from the depth prepass, so ge_sceneDepth at this
     // pixel is the OPAQUE surface; where that opaque is NEARER (reverse-Z: larger raw depth) than the
     // glass fragment, emit the opaque colour — a no-op over the loaded framebuffer (the grab IS that
-    // framebuffer), so the glass vanishes behind the occluder. Only the compare SIGN matters, so we
-    // test raw reverse-Z directly and skip two eye-depth un-projections; the slack absorbs silhouette
-    // reconstruction noise (glass is absent from the depth, so no self-occlusion).
+    // framebuffer), so the glass vanishes behind the occluder. Only the compare SIGN matters, so
+    // GE_OpaqueHidesGlass tests raw reverse-Z directly and skips two eye-depth un-projections (glass is
+    // absent from the depth, so no self-occlusion).
     // NOTE: this no-op is exact for a SINGLE glass layer (dst == grab). Overlapping transmissive is
     // order-dependent — the pass sorts nothing and writes no depth — so a partially-occluded
     // stack reads approximately; accepted until stacked glass is a target.
     // The grab is already stored at P, so it bypasses the multiply below.
     {
-        const float kRawDepthSlack = 1e-4; // reverse-Z raw-depth silhouette guard
         float sceneRaw = texelFetch(ge_sceneDepth, ivec2(gl_FragCoord.xy), 0).r;
-        if (sceneRaw > gl_FragCoord.z + kRawDepthSlack) // opaque is in front of the glass
+        if (GE_OpaqueHidesGlass(sceneRaw, gl_FragCoord.z))
         {
             oColor = vec4(texelFetch(ge_sceneColor, ivec2(gl_FragCoord.xy), 0).rgb, alpha);
             return;
@@ -1265,12 +1418,21 @@ void main()
         oSpecularWeight.rgb *= fog.Transmittance;
   #endif
   #ifdef GE_CLOUDS_IN_FRONT
+    #if defined(GE_IBL_TRACKS_GRAB)
+        // Glass does not blend: beyond the clouds it keeps the pixel as loaded by the share they hide.
+        finalColor = GE_GlassBehindClouds(vPosRel, gl_FragCoord.xy * ge_screenSize.zw, finalColor,
+                                          texelFetch(ge_sceneColor, ivec2(gl_FragCoord.xy), 0).rgb / GE_PreExposure());
+    #else
         GE_ApplyCloudsInFront(vPosRel, gl_FragCoord.xy * ge_screenSize.zw, finalColor, alpha);
+    #endif
   #endif
     }
 #endif
 
     // finalColor is absolute scene-linear radiance; scene colour stores it at P.
     oColor = vec4(finalColor * GE_PreExposure(), alpha);
+#ifdef GE_REACTIVE_MASK
+    oReactive = vec4(GE_ReactiveLight(oColor.rgb), 0.0, 0.0, oColor.a);
+#endif
 #endif // GE_DEPTH_ONLY_FRAGMENT || GE_MOTION_VECTORS, GE_SURFACE_CAPTURE, the shading path
 }

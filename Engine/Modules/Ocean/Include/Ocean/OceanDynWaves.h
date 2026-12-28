@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Ocean/OceanAnchor.h"
 #include "Ocean/OceanCascadeArray.h"
 #include "Ocean/OceanTypes.h"
 
@@ -83,10 +84,11 @@ public:
     void BeginFrame(const OceanSnapEye& eye);
     uint32 BeginSubstep(const OceanSnapEye& eye);
 
-    // Per-frame impulse list + the sim scalars + dt. Replaces the prior frame's
-    // impulse set (impulses are additive each frame they are present).
+    // The impulses of the frame, with centers in the frame of `anchor`, the sim scalars and dt. The last `bodyPushes`
+    // impulses are parts of the pass of a body: in a frame that runs no fixed step they wait and add up. The others
+    // push once in each step: those of a newer frame replace them.
     void SetFrameInputs(const OceanWaveImpulseGPU* impulses, uint32 count, float waveSpeed,
-                        float damping, float deltaTime);
+                        float damping, float deltaTime, uint32 bodyPushes = 0u, const OceanAnchor& anchor = {});
     void ConfigureSimulation(float32 frequency, uint32 maximumSubsteps,
                              float32 damping, float32 courantNumber, float32 gravity,
                              float32 shallowAttenuation, float32 horizontalDisplacement,
@@ -154,12 +156,15 @@ private:
     float32 m_TimeAccumulator = 0.0f;
     float32 m_SubstepDelta = 0.0f;
     uint32 m_PendingSubsteps = 0u;
+    // The impulses in m_Params that wait for a step. The last m_PendingBodyPushes of them are pushes of bodies.
     uint32 m_PendingImpulseCount = 0u;
+    uint32 m_PendingBodyPushes = 0u;
+    OceanAnchor m_ImpulseAnchor;
 
     ::GameEngine::Rendering::SamplerHandle m_Sampler; // linear/clamp for sim + surface read
 
     ::GameEngine::Rendering::ComputePipelineId m_Pipe{};
-    ::GameEngine::Rendering::DescriptorSetLayoutDesc m_Layout;
+    ::GameEngine::Rendering::DescriptorSetDesc m_SetDesc;
 
     OceanDynWavesParamsGPU m_Params;
     ::GameEngine::Rendering::TextureHandle m_SeabedDepth;

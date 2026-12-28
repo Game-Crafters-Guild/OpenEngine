@@ -1,4 +1,7 @@
 #include "ECSModules/Rendering/RenderingLoop.h"
+#include "Assets/AssetManager.h"
+#include "Core/CpuProfiler.h"
+#include "Core/Time.h"
 #include "ECSModules/Rendering/SkeletonStore.h"
 #include "ECSModules/Rendering/Systems/RenderExtractionSystem.h"
 #include "Engine/Rendering/DeviceLostEcsRecovery.h"
@@ -16,6 +19,8 @@ bool RenderingLoop::Initialize(RenderServices* renderServices) {
     if (m_Initialized) return true;
     auto& js = EngineCore::GetInstance().GetJobSystem();
     m_Systems = std::make_unique<ECS::SystemManager>(&js);
+    // Each system update gets a CPU profiler scope with the system's name, on the thread that runs it.
+    m_Systems->SetUpdateRunner(&Profiling::RunSystemInCpuProfileScope);
 
     // Rendering systems can make GPU objects in their update: a feature that initializes on first use, a pipeline
     // compiled on demand. On a device that keeps GPU objects on the thread that made them, such a call from a worker
@@ -36,6 +41,9 @@ bool RenderingLoop::Initialize(RenderServices* renderServices) {
     m_ScheduleBuilt = false;
 
     m_RenderServices = renderServices;
+    if (AssetManager* assets = EngineCore::GetInstance().TryGetAssetManager())
+        m_FilesChanged = assets->FilesChanged.Subscribe(
+            [this](std::span<const GUID> changed) { m_SceneResolves.NoteChangedFiles(changed); });
     m_Initialized = true;
     return true;
 }
@@ -176,20 +184,45 @@ void RenderingLoop::Update(ECS::World& world, float32 deltaTime) {
 
         // A model the drain reloaded or released invalidates the registration
         // the resolve service keeps for its later spawns.
-        m_SceneResolves.EvictModels(*m_RenderServices, m_RenderServices->TakeModelsInvalidated());
+        m_SceneResolves.EvictModels(m_RenderServices, m_RenderServices->TakeModelsInvalidated());
+        // A material that left memory loads again while an entity still draws it.
+        m_SceneResolves.EvictMaterials(world, m_RenderServices, m_RenderServices->TakeMaterialsUnregistered());
+    }
+    else if (!m_RenderServices)
+    {
+        const std::vector<GUID> invalidatedModels = EngineCore::GetInstance().TakeHeadlessModelsInvalidated();
+        if (!invalidatedModels.empty())
+        {
+            if (Rendering::MeshGPURegistry* headlessRegistry = EngineCore::GetInstance().GetMeshRegistry())
+            {
+                for (const GUID& modelGuid : invalidatedModels)
+                    headlessRegistry->UnregisterModel(modelGuid);
+            }
+            m_SkeletonResolveState = {};
+            m_SceneResolves.EvictModels(nullptr, invalidatedModels);
+        }
+    }
 
-        // On the main thread and before any wave, because RegisterAndPrewarmMaterial asserts the owner thread: hand
-        // the changed MeshRenderers to the resolve service, bind what has landed for one frame slice (no frame waits
-        // for a load), then bind the skeletons of the entities that the service completed.
-        BindChangedMeshRenderers(world, *m_RenderServices, m_MeshBindGate, m_SceneResolves);
+    // Main thread before any wave: bind MeshRenderers, step resolves, and bind skeletons.
+    // Null RenderServices runs CPU-only; a RenderServices without a device skips GPU resolve.
+    if (device != nullptr || m_RenderServices == nullptr)
+    {
+        BindChangedMeshRenderers(world, m_RenderServices, m_MeshBindGate, m_SceneResolves);
         const auto resolveStart = std::chrono::steady_clock::now();
-        m_SceneResolves.Step(world, *m_RenderServices, m_ResolveSlice);
+        m_SceneResolves.Step(world, m_RenderServices, m_ResolveSlice);
         m_LastResolveStepTime =
             std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - resolveStart);
         BindChangedSkinnedMeshAnimation(world, m_SkeletonResolveState, m_SceneResolves);
     }
 
-    m_Systems->Update(world, deltaTime);
+    // The world of this loop is the shown world: its rate, and no other world's, sets the pace of the animation clock.
+    // Before the systems run, because the wind reads the clock in this frame.
+    Time::Detail::AdvanceAnimationClock(world.GetSimulationClock().GetRate());
+    {
+        const SkeletonStore::SystemTickScope systemTick(SkeletonStore::Instance());
+        const Profiling::ScopedCpuProfile systemsScope(Profiling::kEcsSystemsScopeName);
+        m_Systems->Update(world, deltaTime);
+    }
     if (device)
         m_RenderServices->GetSkinPaletteAtlas().EndFrame();
     // All system waves have joined, so no lock-free reader holds a retired slot.

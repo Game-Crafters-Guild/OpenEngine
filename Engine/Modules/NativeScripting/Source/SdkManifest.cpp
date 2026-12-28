@@ -1,15 +1,17 @@
 #include "NativeScripting/SdkManifest.h"
 
 #include "Logger/Logger.h"
+#include "Platform/Environment.h" // EnvironmentPath
 #include "Platform/Process.h" // FindNativeProgramOnPath
 #include "Types/FlatMap.h"
+#include "Types/ParseNumber.h"
 #include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <array>
-#include <cstdlib>
 #include <fstream>
 #include <optional>
+#include <sstream>
 #include <string_view>
 #include <vector>
 
@@ -118,12 +120,22 @@ bool LoadSdkManifest(const std::filesystem::path& sdkRoot,
         outConfig.CMakeExe = "cmake";
     const std::string includeDir = get("includedir");
     const std::string importLib = get("importlib");
-    const std::string engineBinary = get("enginebinary");
-    if (includeDir.empty() || importLib.empty() || engineBinary.empty())
+    const std::string interfaceHeader = get("interface");
+    if (includeDir.empty() || importLib.empty() || interfaceHeader.empty())
     {
-        outError = "SDK manifest is missing includedir / importlib / enginebinary";
+        outError = "SDK manifest is missing includedir / importlib / interface";
         return false;
     }
+    const std::optional<std::filesystem::path> stagedAt = PathFromUtf8IfValid(get("sdkfolder"));
+    outConfig.InstalledSdk = !stagedAt || !std::filesystem::equivalent(*stagedAt, sdkRoot, error);
+    outConfig.EngineInterfaceHeader = sdkRoot / interfaceHeader;
+    const std::optional<SdkInterface> numbers = ReadSdkInterface(outConfig.EngineInterfaceHeader);
+    if (!numbers)
+    {
+        outError = DescribeIncompleteSdk(outConfig);
+        return false;
+    }
+    outConfig.Interface = *numbers;
     // The SDK root anchors every engine path below; the generator emits them through
     // the GAMEENGINE_SDK_DIR variable so the persisted user project follows the live
     // SDK instead of pinning this machine's install location.
@@ -140,7 +152,6 @@ bool LoadSdkManifest(const std::filesystem::path& sdkRoot,
     for (const std::string& dir : engineIncludes)
         outConfig.IncludeDirs.emplace_back(sdkRoot / dir);
     outConfig.EngineImportLib = sdkRoot / importLib;
-    outConfig.EngineBinary = sdkRoot / engineBinary;
     outConfig.SdkEntrySource = sdkRoot / get("sdkentry");
     // A failed build names the stamp script and the build lock tool when they are not on disk
     // (NativeScriptManager::BuildOnly).
@@ -151,6 +162,7 @@ bool LoadSdkManifest(const std::filesystem::path& sdkRoot,
 
     // Compile definitions: the engine's public interface defs + the always-on globals.
     outConfig.CompileDefinitions.clear();
+    outConfig.PackageDefinitions.clear();
     AppendSemicolonList(get("defs"), outConfig.CompileDefinitions);
     AppendSemicolonList(get("globaldefs"), outConfig.CompileDefinitions);
     outConfig.CompileOptions.clear();
@@ -167,15 +179,12 @@ bool LoadSdkManifest(const std::filesystem::path& sdkRoot,
     // (the editor wiring skips them loudly). Stored into the config as the
     // canonical values; the per-module editor wiring copies them onto
     // Editor-kind module configs and CLEARS them on Runtime/module-project
-    // configs so runtime ABI digests stay editor-independent.
+    // configs, so their marks name no editor.
     outConfig.EditorImportLib.clear();
-    outConfig.EditorBinary.clear();
     outConfig.EditorIncludeDirs.clear();
     if (const std::string editorImportLib = get("editorimportlib"); !editorImportLib.empty())
     {
         outConfig.EditorImportLib = sdkRoot / editorImportLib;
-        if (const std::string editorBinary = get("editorbinary"); !editorBinary.empty())
-            outConfig.EditorBinary = sdkRoot / editorBinary;
         std::vector<std::string> editorIncludes;
         AppendSemicolonList(get("editorincludes"), editorIncludes);
         for (const std::string& dir : editorIncludes)
@@ -194,6 +203,45 @@ bool LoadSdkManifest(const std::filesystem::path& sdkRoot,
         Logger::Log::Info("[NativeScripting] SDK manifest has no scanner; user DLLs build in macros-only mode");
 
     return true;
+}
+
+std::string DescribeIncompleteSdk(const NativeBuildConfig& config)
+{
+    return "The engine's headers for game code are not complete: there is no " + PathToUtf8(config.EngineInterfaceHeader) +
+           (config.InstalledSdk ? ". Install the engine again." : ". Build the Editor to its end, and start it again.");
+}
+
+std::optional<SdkInterface> ReadSdkInterface(const std::filesystem::path& header)
+{
+    std::ifstream in(header);
+    std::optional<std::uint64_t> engine;
+    std::optional<std::uint64_t> editor;
+    std::optional<std::uint64_t> scanner;
+    for (std::string line; std::getline(in, line);)
+    {
+        // "#define GE_ENGINE_INTERFACE 0x0123456789abcdefull"
+        std::istringstream words(line);
+        std::string define;
+        std::string name;
+        std::string number;
+        words >> define >> name >> number;
+        constexpr std::string_view kPrefix = "0x";
+        constexpr std::string_view kSuffix = "ull";
+        constexpr int kHexBase = 16;
+        if (define != "#define" || !number.starts_with(kPrefix) || !number.ends_with(kSuffix))
+            continue;
+        const std::string_view digits(number.data() + kPrefix.size(), number.size() - kPrefix.size() - kSuffix.size());
+        const std::optional<std::uint64_t> value = ParseUnsigned(digits, kHexBase);
+        if (name == "GE_ENGINE_INTERFACE")
+            engine = value;
+        else if (name == "GE_EDITOR_INTERFACE")
+            editor = value;
+        else if (name == "GE_COMPONENT_SCANNER")
+            scanner = value;
+    }
+    if (!engine || !editor || !scanner)
+        return std::nullopt;
+    return SdkInterface{.Engine = *engine, .Editor = *editor, .ComponentScanner = *scanner};
 }
 
 std::filesystem::path ResolveCMakeExecutable(const std::string& recordedPath)
@@ -221,12 +269,12 @@ std::filesystem::path ResolveDotnetExecutable(const std::string& recordedPath)
     // DOTNET_ROOT is the .NET host's own install-root override. On machines
     // where PATH lacks dotnet (agent/CI shells, Finder/Dock launches) it is
     // the one explicit signal, so it outranks the PATH scan.
-    if (const char* dotnetRoot = std::getenv("DOTNET_ROOT"); dotnetRoot && *dotnetRoot)
+    if (const std::optional<std::filesystem::path> dotnetRoot = Platform::EnvironmentPath("DOTNET_ROOT"))
     {
 #if defined(_WIN32)
-        const std::filesystem::path candidate = std::filesystem::path(dotnetRoot) / "dotnet.exe";
+        const std::filesystem::path candidate = *dotnetRoot / "dotnet.exe";
 #else
-        const std::filesystem::path candidate = std::filesystem::path(dotnetRoot) / "dotnet";
+        const std::filesystem::path candidate = *dotnetRoot / "dotnet";
 #endif
         if (std::filesystem::exists(candidate, error))
             return candidate;
@@ -239,10 +287,9 @@ std::filesystem::path ResolveDotnetExecutable(const std::string& recordedPath)
     // %ProgramFiles% first (handles non-C: system drives), literal fallbacks
     // for stripped-down environments that lack the env vars.
     for (const char* envName : {"ProgramFiles", "ProgramFiles(x86)"})
-        if (const char* programFiles = std::getenv(envName); programFiles && *programFiles)
+        if (const std::optional<std::filesystem::path> programFiles = Platform::EnvironmentPath(envName))
         {
-            const std::filesystem::path candidate =
-                std::filesystem::path(programFiles) / "dotnet" / "dotnet.exe";
+            const std::filesystem::path candidate = *programFiles / "dotnet" / "dotnet.exe";
             if (std::filesystem::exists(candidate, error))
                 return candidate;
         }

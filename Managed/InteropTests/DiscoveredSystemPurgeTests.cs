@@ -65,6 +65,52 @@ namespace GameEngine.ManagedInteropTests
             }
         }
 
+        /// <summary>
+        /// The replaced assembly stays in the process until the GC takes it, but none of its systems runs after the
+        /// reload: not an older version of a system, and not a system that the new assembly no longer has.
+        /// </summary>
+        [TestCase(false)]
+        [TestCase(true)]
+        public void Reload_RunsNoSystemOfTheReplacedAssembly(bool duringPlay)
+        {
+            ScriptCompileHelper.EnsureHrmLoaded();
+            GameSystemRunner.Shutdown();
+            string kept = "KeptProbe_" + Guid.NewGuid().ToString("N");
+            string removed = "RemovedProbe_" + Guid.NewGuid().ToString("N");
+            try
+            {
+                Assembly replaced = SwapInSystems(version: 1, kept, removed);
+                if (duringPlay) GameSystemRunner.Initialize(0);
+                SwapInSystems(version: 2, kept);
+                AppDomain.CurrentDomain.SetData(CreateKey(removed), 0);
+
+                if (duringPlay) GameSystemRunner.ReconcileAfterDomainSwap();
+                else GameSystemRunner.Initialize(0);
+
+                Assert.That(Count(CreateKey(removed)), Is.EqualTo(0), "a system of the replaced assembly runs");
+                Assert.That(Count(CreateKey(kept)), Is.EqualTo(2), "the version that runs");
+                GC.KeepAlive(replaced);
+            }
+            finally
+            {
+                GameSystemRunner.Shutdown();
+            }
+        }
+
+        // Reloads with an assembly whose systems write `version` to their CreateKey in OnCreate.
+        private static Assembly SwapInSystems(int version, params string[] typeNames)
+        {
+            string source = string.Concat(Array.ConvertAll(typeNames, typeName => $@"
+public class {typeName} : GameEngine.Scripting.GameSystem
+{{
+    public override void OnCreate() => System.AppDomain.CurrentDomain.SetData(""{CreateKey(typeName)}"", {version});
+}}"));
+            byte[] assembly = ScriptCompileHelper.CompileCustomSources(source,
+                extraReferencePaths: new[] { typeof(GameEngine.Scripting.GameSystem).Assembly.Location }).asm;
+            Assert.That(HotReloadHelper.SwapFromBytes(assembly), Is.EqualTo(0));
+            return Array.Find(HotReloadManager.GetActiveUserAssemblies(), a => a.GetType(typeNames[0]) != null)!;
+        }
+
         private static string CreateKey(string typeName) => typeName + ".create";
         private static string DestroyKey(string typeName) => typeName + ".destroy";
 

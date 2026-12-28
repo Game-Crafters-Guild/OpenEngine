@@ -8,6 +8,7 @@
 #include "Engine/Rendering/Pipeline/ViewMotionVectors.h"
 #include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "Engine/Rendering/TextureService.h"
 
 #include "Logger/Logger.h"
 #include "Mathematics/MatrixOps.h"
@@ -25,9 +26,11 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
 #include <vector>
 
 namespace GameEngine::Engine::Renderer::Pipeline::Nodes
@@ -328,7 +331,9 @@ bool TemporalAANode::DeclareResolve(ViewDeclare& d)
     vh.OutHeight = outH;
 
     // ── Resources ──────────────────────────────────────────────────────────
-    const std::string base = "TAA.View" + std::to_string(static_cast<uint32_t>(d.View.id));
+    // "TAA.View<id>.<Target>": the view keeps each name after its first use.
+    constexpr std::string_view kNamePrefix = "TAA.View";
+    constexpr std::array<std::string_view, 2> kHistoryPlane = {".History0", ".History1"};
 
     TextureDesc historyDesc{};
     historyDesc.width = outW;
@@ -341,8 +346,8 @@ bool TemporalAANode::DeclareResolve(ViewDeclare& d)
                         static_cast<uint32_t>(TextureUsage::ShaderResource);
     historyDesc.persistent = true;
     historyDesc.debugName = "TAA.History";
-    const std::string writeName = base + ".History" + std::to_string(parity);
-    const std::string readName = base + ".History" + std::to_string(parity ^ 1u);
+    const std::string& writeName = d.ViewName(kNamePrefix, kHistoryPlane[parity]);
+    const std::string& readName = d.ViewName(kNamePrefix, kHistoryPlane[parity ^ 1u]);
     const RenderGraph::RGTexture historyWrite =
         d.Frame.ImportPersistentTexture(writeName.c_str(), historyDesc);
     bool historyReadFresh = false;
@@ -363,7 +368,7 @@ bool TemporalAANode::DeclareResolve(ViewDeclare& d)
     TextureDesc outDesc = historyDesc;
     outDesc.debugName = "TAA.Output";
     const RenderGraph::RGTexture outColor =
-        d.Frame.ImportPersistentTexture((base + ".Output").c_str(), outDesc);
+        d.Frame.ImportPersistentTexture(d.ViewName(kNamePrefix, ".Output").c_str(), outDesc);
     if (!mvTex.IsValid() || !outColor.IsValid())
         return false;
     // The output and the histories hold scene colour stored at the frame's pre-exposure (the
@@ -468,11 +473,18 @@ bool TemporalAANode::DeclareResolve(ViewDeclare& d)
     const PipelineBufferBindingRG exposure = ResolveViewExposureHistory(d);
     if (!exposure.IsValid())
         return false;
+    // The light late transparents added this frame; a frame without them binds black, which leaves every
+    // pixel's history weight as it is.
+    const RenderGraph::RGTexture reactive = d.ResolveTexture(Names::View::ReactiveMask);
+    const TextureHandle noReactive = d.Services.Textures().GetDefaultBlackTexture();
     d.Frame.AddComputePass(
         d.PassName("TAAResolve").c_str(), Rendering::PassPhase::kDefault,
         [&](RenderGraph::RGPassBuilder& p)
         {
+            p.RequestAsyncCompute();
             p.Read(input, RenderGraph::RGTextureRead::Sampled);
+            if (reactive.IsValid())
+                p.Read(reactive, RenderGraph::RGTextureRead::Sampled);
             p.Read(exposure.Graph, RenderGraph::RGBufferRead::Storage);
             p.Read(depthResolved, RenderGraph::RGTextureRead::Sampled);
             p.Read(mvTex, RenderGraph::RGTextureRead::Sampled);
@@ -480,8 +492,8 @@ bool TemporalAANode::DeclareResolve(ViewDeclare& d)
             p.Write(historyWrite, RenderGraph::RGTextureWrite::Storage);
             p.Write(outColor, RenderGraph::RGTextureWrite::Storage);
         },
-        [this, input, depthResolved, mvTex, historyRead, historyWrite, outColor, paramsBuffer,
-         paramsOffset, paramsSize, taau, outW, outH, exposure](RenderGraph::RGContext& ctx)
+        [this, input, depthResolved, mvTex, historyRead, historyWrite, outColor, reactive, noReactive,
+         paramsBuffer, paramsOffset, paramsSize, taau, outW, outH, exposure](RenderGraph::RGContext& ctx)
         {
             auto* dev = ctx.GetDevice();
             auto* cl = ctx.Cmd;
@@ -494,26 +506,24 @@ bool TemporalAANode::DeclareResolve(ViewDeclare& d)
             const auto histR = ctx.GetTexture(historyRead);
             const auto histW = ctx.GetTexture(historyWrite);
             const auto outTex = ctx.GetTexture(outColor);
+            const TextureHandle reactiveTex = reactive.IsValid() ? ctx.GetTexture(reactive) : noReactive;
             if (!inputTex.IsValid() || !depthTex.IsValid() || !mv.IsValid() || !histR.IsValid() ||
-                !histW.IsValid() || !outTex.IsValid() || !m_LinearClampSampler.IsValid())
+                !histW.IsValid() || !outTex.IsValid() || !reactiveTex.IsValid() || !m_LinearClampSampler.IsValid())
                 return;
 
-            DescriptorSetDesc dsDesc{};
-            dsDesc.layout = taau ? m_UpscaleSet0Layout : m_ResolveSet0Layout;
-            dsDesc.transient = true;
-            dsDesc.debugName = "TAAResolve.Set0";
-            auto ds = dev->CreateDescriptorSet(dsDesc);
-            dev->UpdateStorageImageBinding(ds, 0, histW);
-            dev->UpdateStorageImageBinding(ds, 1, outTex);
+            auto ds = dev->CreateDescriptorSet(taau ? m_UpscaleSet0 : m_ResolveSet0);
             {
                 // Reflection names the params UBO by INSTANCE ("Taa"), not the
                 // block name. TryAdd + warn-once (see the MV pass note).
                 NamedDescriptorWriter wd(dev, ds, *meta, 0);
                 bool ok = true;
+                ok &= wd.TryAddStorageImage("uOutHistory", histW);
+                ok &= wd.TryAddStorageImage("uOutColor", outTex);
                 ok &= wd.TryAddCombinedImageSampler("uSceneColor", inputTex, m_LinearClampSampler);
                 ok &= wd.TryAddCombinedImageSampler("uDepth", depthTex, m_LinearClampSampler);
                 ok &= wd.TryAddCombinedImageSampler("uMV", mv, m_LinearClampSampler);
                 ok &= wd.TryAddCombinedImageSampler("uHistory", histR, m_LinearClampSampler);
+                ok &= wd.TryAddCombinedImageSampler("uReactive", reactiveTex, m_LinearClampSampler);
                 ok &= wd.TryAddUniformBuffer("Taa", paramsBuffer, paramsOffset, paramsSize);
                 ok &= wd.TryAddStorageBuffer("uExposure", exposure.Buffer, exposure.Offset, exposure.Size);
                 if (!ok)
@@ -562,7 +572,7 @@ bool TemporalAANode::DeclareResolve(ViewDeclare& d)
         // Reconstitute the caller's display-res DEPTH from the internal raster
         // depth: the editor's overlay/gizmo passes attach it for depth testing
         // at display extent.
-        m_DepthUpsample.Declare(d.Frame, d.ViewDepth, d.ViewOutputDepth, outW, outH,
+        m_DepthUpsample.Declare(d.Services.Textures(), d.Frame, d.ViewDepth, d.ViewOutputDepth, outW, outH,
                                 d.PassName("TAAUDepthUpsample"));
     }
     return true;
@@ -594,7 +604,7 @@ void TemporalAANode::LoadShaders(IDevice* device)
                 cd.ComputeShader =
                     std::make_shared<const std::vector<uint8_t>>(std::move(itCs->second));
                 cd.DebugName = "TAAResolve";
-                m_ResolveSet0Layout = DescriptorSetLayoutDesc{};
+                m_ResolveSet0 = DescriptorSetDesc{.debugName = "TAAResolve.Set0", .transient = true};
                 auto patchLayout = [this](uint32_t setIndex, DescriptorSetLayoutDesc& dsl)
                 {
                     if (setIndex != 0)
@@ -607,11 +617,12 @@ void TemporalAANode::LoadShaders(IDevice* device)
                     // command buffer then dies and the canvas goes black.
                     // Both are rgba16f. uDepth/uMV stay unfilterable:
                     // texelFetch-only, and uDepth is a depth-format view a
-                    // filterable layout would reject outright.
+                    // filterable layout would reject outright. uReactive
+                    // (binding 8, r16f or the black default) is filtered too.
                     for (auto& b : dsl.bindings)
-                        if (b.binding == 2 || b.binding == 5)
+                        if (b.binding == 2 || b.binding == 5 || b.binding == 8)
                             b.imageFilterableFloat = true;
-                    m_ResolveSet0Layout = dsl;
+                    m_ResolveSet0.layout = dsl;
                 };
                 std::string err;
                 MaterialHelper::ApplyShaderMetaToComputeDesc(*device, *m_ResolveMeta, cd,
@@ -663,17 +674,17 @@ void TemporalAANode::LoadTaauShaders(IDevice* device)
                 cd.ComputeShader =
                     std::make_shared<const std::vector<uint8_t>>(std::move(itCs->second));
                 cd.DebugName = "TAAResolveUpscale";
-                m_UpscaleSet0Layout = DescriptorSetLayoutDesc{};
+                m_UpscaleSet0 = DescriptorSetDesc{.debugName = "TAAResolve.Set0", .transient = true};
                 auto patchLayout = [this](uint32_t setIndex, DescriptorSetLayoutDesc& dsl)
                 {
                     if (setIndex != 0)
                         return;
-                    // Same statically-filtered pair as taa_resolve.comp —
+                    // Same statically-filtered bindings as taa_resolve.comp —
                     // see the resolve patchLayout above.
                     for (auto& b : dsl.bindings)
-                        if (b.binding == 2 || b.binding == 5)
+                        if (b.binding == 2 || b.binding == 5 || b.binding == 8)
                             b.imageFilterableFloat = true;
-                    m_UpscaleSet0Layout = dsl;
+                    m_UpscaleSet0.layout = dsl;
                 };
                 std::string err;
                 MaterialHelper::ApplyShaderMetaToComputeDesc(*device, *m_UpscaleMeta, cd,

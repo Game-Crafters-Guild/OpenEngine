@@ -7,11 +7,14 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory_resource>
 #include <new>
 #include <thread>
+#include <vector>
 
 namespace
 {
@@ -27,9 +30,8 @@ void AllocateOnce()
     ::operator delete(::operator new(kProbeBytes));
 }
 
-/// Forks before the measurement so the pool's first-use costs are outside the window: the
-/// forking thread's tagged queue, and the worker's first release of a task slab, which builds
-/// that thread's freelist producer (two allocations).
+/// Forks before the measurement so the pool's first-use costs, such as the forking thread's
+/// tagged queue, are outside the window.
 constexpr int kWarmupForks = 64;
 } // namespace
 
@@ -157,4 +159,36 @@ TEST(AllocationCountScopeTests, EveryOperatorNewFormIsCounted)
     ::operator delete[](::operator new[](kProbeBytes, kOverAligned, std::nothrow), kOverAligned);
 
     EXPECT_EQ(scope.Count(), 8u);
+}
+
+// A request of the default std::pmr resource is counted like any other heap request, in the plain
+// and the over-aligned form, and an over-aligned block has its alignment. Storage on that resource
+// must not hide from a zero-allocation test. Eight plain-form blocks all pass with odds of 8^-8.
+TEST(AllocationCountScopeTests, ARequestOfTheDefaultPmrResourceIsCounted)
+{
+    constexpr std::size_t kOverAlignment = 128;
+    std::pmr::vector<int> values{std::pmr::get_default_resource()};
+    std::uint64_t reserveCount = 0;
+    std::uint64_t overAlignedCount = 0;
+    {
+        const AllocationCountScope scope(CountWindow::ThisThread);
+        values.reserve(kProbeBytes);
+        reserveCount = scope.Count();
+    }
+    std::array<void*, 8> blocks{};
+    {
+        const AllocationCountScope scope(CountWindow::ThisThread);
+        std::pmr::memory_resource& resource = *std::pmr::get_default_resource();
+        for (void*& block : blocks)
+            block = resource.allocate(kProbeBytes, kOverAlignment);
+        overAlignedCount = scope.Count();
+    }
+    for (void* block : blocks)
+    {
+        EXPECT_EQ(reinterpret_cast<std::uintptr_t>(block) % kOverAlignment, 0u) << "an over-aligned request took the plain form";
+        std::pmr::get_default_resource()->deallocate(block, kProbeBytes, kOverAlignment);
+    }
+
+    EXPECT_EQ(reserveCount, 1u) << "a reserve on the default pmr resource was not counted";
+    EXPECT_EQ(overAlignedCount, blocks.size()) << "an over-aligned request of the default pmr resource was not counted";
 }

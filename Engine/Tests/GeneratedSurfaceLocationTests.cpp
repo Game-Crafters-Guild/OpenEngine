@@ -13,6 +13,8 @@
 #include "Engine/Rendering/ShaderGraphMaterial.h"
 #include "Rendering/Materials/MaterialBuildContext.h"
 #include "Rendering/Materials/MaterialDocument.h"
+#include "Rendering/Materials/Shader/ShaderComposer.h"
+#include "Types/PathUtils.h"
 
 #include <chrono>
 #include <filesystem>
@@ -322,20 +324,20 @@ TEST_F(GeneratedSurfaceLocationTest, MissingCacheRootIsAnErrorNotAFallbackBeside
     EXPECT_EQ(CountBuiltGlsl(m_MaterialDir), 0u);
 }
 
-TEST_F(GeneratedSurfaceLocationTest, RegistrySpellingIdentifiesEditorGraphUnderMixedCaseMount)
+TEST_F(GeneratedSurfaceLocationTest, APathInOtherLettersIdentifiesTheGraphUnderAMixedCaseMount)
 {
     auto context = MakeContext();
     const auto physicalRoot = m_Root / "EditorAssets";
-    const auto registryRoot = m_Root / "editorassets";
+    const auto rootInLowerCase = m_Root / "editorassets";
     context.AssetSourceRoots = {{"editor", physicalRoot}};
-    const auto identity = Rendering::MaterialSourceIdentity(registryRoot / "materials/graph/test.material", context);
+    const auto identity = Rendering::MaterialSourceIdentity(rootInLowerCase / "materials/graph/test.material", context);
     EXPECT_EQ(identity.generic_string(), "editor/materials/graph/test.material");
     EXPECT_EQ(Rendering::ResolveShaderSourceIdentity(identity.generic_string(), context),
               physicalRoot / "materials/graph/test.material");
     EXPECT_TRUE(Rendering::MaterialSourceIdentity(m_Root / "editorassets-extra/test.material", context).empty());
 }
 
-// The registry's folded spelling and the on-disk spelling of a material with a non-ASCII name give one key.
+// Two spellings of a material with a non-ASCII name that differ in letter case give one key.
 TEST_F(GeneratedSurfaceLocationTest, EverySpellingOfANonAsciiMaterialPathGivesOneIdentityKey)
 {
     const auto context = MakeContext();
@@ -344,8 +346,30 @@ TEST_F(GeneratedSurfaceLocationTest, EverySpellingOfANonAsciiMaterialPathGivesOn
     EXPECT_EQ(Rendering::MaterialSourceIdentityKey(m_Root / u8"assets/materials/\u00E9corce.material", context), onDisk);
 }
 
-// A cook gives a graph material's on-disk spelling and the Player the registry's folded spelling.
-// Both get one generated surface, so the surface reference in the program index key is the same.
+// The identity of a material in a folder named "Café" names that file again. The code page spells
+// this name, but the identity is UTF-8 text. This test is red only on a machine whose code page is
+// not UTF-8.
+TEST_F(GeneratedSurfaceLocationTest, TheIdentityOfAMaterialInAFolderTheCodePageSpellsNamesItsFile)
+{
+    const auto context = MakeContext();
+    const std::filesystem::path material = m_Root / "assets" / PathFromUtf8("caf\xC3\xA9") / "test.material";
+    const std::string identity = Rendering::ShaderSourceIdentity(material, context);
+    EXPECT_EQ(identity, "project/caf\xC3\xA9/test.material");
+    EXPECT_EQ(Rendering::ResolveShaderSourceIdentity(identity, context), material);
+}
+
+// A surface reference that no root holds names the candidate beside the material, in a folder named
+// "Café". The code page spells this name, but the reference is UTF-8 text. This test is red only on
+// a machine whose code page is not UTF-8.
+TEST_F(GeneratedSurfaceLocationTest, AMissingSurfaceInAFolderTheCodePageSpellsNamesItsCandidate)
+{
+    const std::string reference = "Caf\xC3\xA9/missing.glsl";
+    EXPECT_EQ(Rendering::ShaderComposer::ResolveSurfaceShaderPath(reference, m_MaterialDir, MakeContext()),
+              std::filesystem::absolute(m_MaterialDir / PathFromUtf8(reference)).lexically_normal());
+}
+
+// A scene can name a graph material in other letters than the disk. Each spelling gets the one generated
+// surface, so the surface reference in the program index key is the same.
 TEST_F(GeneratedSurfaceLocationTest, EverySpellingOfAGraphMaterialPathGetsOneGeneratedSurface)
 {
     // On a case-sensitive file system the two spellings are two folders that hold the same graph.
@@ -359,14 +383,14 @@ TEST_F(GeneratedSurfaceLocationTest, EverySpellingOfAGraphMaterialPathGetsOneGen
     std::vector<std::string> errors;
     MaterialDocument onDisk = MakeGraphMaterial();
     ASSERT_TRUE(PrepareMaterialDocumentForShaderPackage(onDisk, m_Root / "assets/Graphs/Test.material", context, errors));
-    MaterialDocument registry = MakeGraphMaterial();
-    ASSERT_TRUE(PrepareMaterialDocumentForShaderPackage(registry, m_Root / "assets/graphs/test.material", context, errors));
-    EXPECT_EQ(registry.surfaceShader, onDisk.surfaceShader);
+    MaterialDocument lowerCase = MakeGraphMaterial();
+    ASSERT_TRUE(
+        PrepareMaterialDocumentForShaderPackage(lowerCase, m_Root / "assets/graphs/test.material", context, errors));
+    EXPECT_EQ(lowerCase.surfaceShader, onDisk.surfaceShader);
 }
 
-// The asset registry returns a path in its key spelling, which is case-folded on a
-// case-insensitive host. A graph material at that path gets a surface name from its
-// mounted source, and the name resolves back to the file on disk.
+// A graph material at the path of its registry row gets a surface name from its mounted
+// source, and the name resolves back to the file on disk.
 TEST_F(GeneratedSurfaceLocationTest, RegistryPathOfAGraphMaterialNamesItsSurfaceByTheMountedSource)
 {
     const std::filesystem::path mountRoot = m_Root / "EditorAssets";
@@ -393,7 +417,7 @@ TEST_F(GeneratedSurfaceLocationTest, RegistryPathOfAGraphMaterialNamesItsSurface
     assets.Shutdown();
 
     const std::filesystem::path identity = Rendering::MaterialSourceIdentity(metadata.Path, context);
-    ASSERT_FALSE(identity.empty()) << metadata.Path.generic_string() << " is outside every source";
+    ASSERT_FALSE(identity.empty()) << metadata.Path.OnDisk().generic_string() << " is outside every source";
     EXPECT_EQ(*identity.begin(), "editor");
     EXPECT_TRUE(std::filesystem::exists(Rendering::ResolveShaderSourceIdentity(identity.generic_string(), context)));
     std::vector<std::string> errors;

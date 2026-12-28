@@ -7,12 +7,26 @@
 
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <thread>
 
 namespace GameEngine::EditorTesting
 {
+
+/// Mounts `root` in the process's engine as the asset source `alias`, with no scan and no file watcher, so that a scene
+/// in it is a scene in the assets of a project. UnmountAssetSource ends it.
+inline void MountAssetSource(std::string_view alias, const std::filesystem::path& root)
+{
+    AssetSourceDesc source;
+    source.Alias = std::string(alias);
+    source.Root = root;
+    source.RequiresScan = false;
+    source.RegisterFileWatcher = false;
+    EXPECT_TRUE(EngineCore::GetInstance().GetAssetManager().RegisterSource(source)) << root;
+}
 
 /// Unmounts the asset source `alias` from the process's engine and waits until it is gone, so that no later update
 /// writes the source's database again. A suite that mounts a source calls it in TearDownTestSuite, before it removes

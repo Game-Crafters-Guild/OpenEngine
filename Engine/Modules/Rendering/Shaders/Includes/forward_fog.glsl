@@ -62,6 +62,17 @@ void GE_ApplyCloudsInFront(vec3 positionRel, vec2 uv, inout vec3 color, inout fl
     alpha *= cloudTransmittance;
   #endif
 }
+
+/// Glass writes its pixel whole and does not blend. Beyond the clouds' mean distance at its pixel it
+/// stands behind the clouds, which were composited before it was drawn: the pixel keeps the color
+/// it was loaded with by the share that the clouds hide. Nearer glass is drawn over the clouds unchanged.
+vec3 GE_GlassBehindClouds(vec3 positionRel, vec2 uv, vec3 color, vec3 loaded)
+{
+    vec4 clouds = textureLod(ge_volumetricClouds, uv, 0.0);
+    if (length(positionRel - ge_cameraPosRel.xyz) <= clouds.b)
+        return color;
+    return mix(loaded, color, clamp(clouds.g, 0.0, 1.0));
+}
 #endif
 
 /// The fog between the camera and a surface: the in-scattered radiance S (absolute scene-linear)

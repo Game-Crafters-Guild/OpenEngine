@@ -150,7 +150,14 @@ inline bool ParseInteger(std::string_view text, T& out, std::string* outError = 
 bool TryReadIntValue(const SceneValue& value, long long& out);
 
 // Parse helpers for the INI-style scene schema.
-bool ParseQuotedString(std::string_view s, std::string& out);
+/// The text of a value that FormatQuoted writes: `"..."` holds it as it is, and in `e"..."` a backslash is an escape
+/// (FormatEscaped). A refusal leaves `out` unchanged, and `outError` says why.
+bool ParseQuotedString(std::string_view s, std::string& out, std::string* outError = nullptr);
+/// Reads one FormatEscaped text from the front of `text` into `out`, and leaves in `text` what comes after its closing
+/// quote. Refuses a missing quote and each other escape: `out` is then unchanged, and `outError` says why.
+bool TakeEscaped(std::string_view& text, std::string& out, std::string* outError = nullptr);
+/// Reads `text`, which is one FormatEscaped text and nothing more, as TakeEscaped does.
+bool ParseEscaped(std::string_view text, std::string& out, std::string* outError = nullptr);
 /// The whole token (spaces around it are trimmed) is a decimal number that rounds to a finite float, read the same
 /// on every platform: no hex, no text after the number. The non-finite words the writer gives also read
 /// (ParseNonFiniteWord, Types/ParseNumber.h). A refusal leaves `out` unchanged and writes a message to `outError`
@@ -186,7 +193,7 @@ bool ReadWorldPosition(const SceneValue& tuple, Mathematics::WorldPosition& out)
 
 /// Parse a generic value of the scene schema: bool, a number, where negative zero and the
 /// non-finite spellings emitted by the writer read as the float kind, string, tuple, array,
-/// asset reference, or bare identifier.
+/// asset reference, or bare identifier. Refuses tuples and arrays in each other deeper than 32.
 bool ParseValue(std::string_view s, SceneValue& out, std::string* outError = nullptr);
 /// The items of a list value "[a, b, ...]" as trimmed views into `s`, split at each comma outside quotes,
 /// parentheses and brackets; "[]" gives no item, and an empty item stays in the list. False when `s` is not in
@@ -196,7 +203,11 @@ bool SplitListItems(std::string_view s, std::vector<std::string_view>& outItems)
 bool IsIdentifier(std::string_view s);
 bool ParseIdentifier(std::string_view s, std::string& out);
 
+/// `s` as a text value that stays on its line: `"..."` holds it as it is, a backslash or a quote included. A text with
+/// a line feed or a carriage return is `e"..."`, the mark and FormatEscaped.
 std::string FormatQuoted(std::string_view s);
+/// `text` in quotes, with \\ for a backslash, \" for a quote, \n for a line feed and \r for a carriage return.
+std::string FormatEscaped(std::string_view text);
 // Shortest round-trip form (std::to_chars): exact on reload, unlike ostream's 6-significant-digit
 // default. The one scalar float serializer the scene schemas share with FormatFloat2/3/4.
 std::string FormatFloat(float value);
@@ -220,7 +231,9 @@ Math::Curve ParseCurveKeys(std::string_view value);
 // Format an asset reference. Either argument may be empty; at least one
 // must be non-empty. Output forms:
 //   [path="<p>" guid="<g>"]  — both present
-//   [guid="<g>"]              — guid only
+//   [guid="<g>"]              — guid only, also for a path with a quotation mark or a
+//                               control character: the quoted form cannot hold it, and a
+//                               load finds the asset by the guid
 //   [path="<p>"]              — path only
 std::string FormatAssetRef(std::string_view path, std::string_view guid);
 

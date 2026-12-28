@@ -7,6 +7,7 @@
 
 namespace GameEngine::Rendering
 {
+struct CameraData;
 struct ViewDesc;
 }
 
@@ -27,6 +28,12 @@ class ViewRegistry;
 // `worldId` 0 on either side means unscoped: a view that accepts any world, or
 // a volume that has not been given one.
 bool IsDDGIEligibleView(const Rendering::ViewDesc& view, uint64 worldId);
+
+// Returns the primary DDGI-eligible camera with a valid render-origin sector
+// (first eligible view, Game view preferred), or nullptr when none exists.
+// When outIsGameView is non-null, writes true if the chosen view has ViewPurpose::Game.
+const Rendering::CameraData* FindDDGIPrimaryCamera(const ViewRegistry& views, uint64 worldId,
+                                                   bool* outIsGameView = nullptr);
 
 // Picks the camera a DDGIVolumeFit::FollowCamera volume should track, with no
 // host-supplied signal: it follows the eligible camera that MOVED most

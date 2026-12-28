@@ -5,6 +5,7 @@
 
 #include "GitSettings.h"
 #include "Editor/Vcs/EditorVcsProviderRegistry.h"
+#include "Editor/Vcs/VcsRemoteOperationRunner.h"
 #include "Editor/Vcs/VcsSettingsUi.h"
 #include "GitIntegration.h"
 #include "Logger/Logger.h"
@@ -19,10 +20,12 @@
 #include "UI/InfoCard.h"
 #include "UI/UIElement.h"
 
+#include <atomic>
 #include <filesystem>
 #include <memory>
 #include <string>
 #include <system_error>
+#include <utility>
 
 namespace GameEngine::Editor
 {
@@ -30,6 +33,25 @@ namespace
 {
 
 constexpr uint32_t kGitMenuPush = 1;
+
+void HandleGitMenuCommand(uint32_t localId, const std::filesystem::path&)
+{
+    if (localId != kGitMenuPush)
+        return;
+    auto& git = GitIntegration::GetInstance();
+    if (!git.IsRepository())
+        return;
+    VcsRemoteOperationRequest request;
+    request.ProviderName = "Git";
+    request.ActionLabel = "Push";
+    request.ProgressLabel = "Pushing";
+    request.SuccessMessage = "Git: Pushed changes";
+    request.FallbackFailureMessage =
+        "Git: Push failed. Check the remote connection and the branch's upstream, "
+        "pull if the remote has newer commits, then push again.";
+    request.Execute = [&git](const std::atomic<bool>& cancelFlag) { return git.Push(cancelFlag); };
+    (void)RunVcsRemoteOperation(std::move(request));
+}
 
 void BuildGitSettingsContent(ScrollView& contentBody)
 {
@@ -635,14 +657,14 @@ void RegisterGitVcsProvider()
                 std::filesystem::is_regular_file(marker, ec));
     };
     descriptor.Integration = []() -> IVCSIntegration& { return GitIntegration::GetInstance(); };
-    descriptor.Initialize = [](const std::filesystem::path& projectRoot,
+    descriptor.Initialize = [](const std::filesystem::path& projectRoot, VCSStatusPollHost& statusPolls,
                                std::function<void()> statusChanged) {
         auto& git = GitIntegration::GetInstance();
         GitSettings settings;
         (void)settings.Load();
 
         const std::filesystem::path exe = settings.GetGitExecutable();
-        const bool ok = exe.empty() ? git.Initialize(projectRoot) : git.Initialize(projectRoot, exe);
+        const bool ok = git.Initialize(projectRoot, statusPolls, exe);
         if (!ok)
             return false;
 
@@ -652,7 +674,7 @@ void RegisterGitVcsProvider()
         git.SetStatusChangedCallback(std::move(statusChanged));
         return true;
     };
-    descriptor.GetBaseContent = [](const std::filesystem::path& filePath) -> std::string {
+    descriptor.GetBaseContent = [](const std::filesystem::path& filePath) -> std::optional<std::string> {
         return GitIntegration::GetInstance().ReadHeadContent(filePath);
     };
     descriptor.OpenExternalDiff = [](const std::filesystem::path& filePath) {
@@ -682,16 +704,7 @@ void RegisterGitVcsProvider()
         if (isDirectory)
             outItems.push_back({"Push", kGitMenuPush});
     };
-    descriptor.HandleMenuCommand = [](uint32_t localId, const std::filesystem::path&) {
-        if (localId != kGitMenuPush)
-            return;
-        auto& git = GitIntegration::GetInstance();
-        if (git.IsRepository())
-        {
-            git.Push();
-            Logger::Log::Info("Git: Pushed changes");
-        }
-    };
+    descriptor.HandleMenuCommand = &HandleGitMenuCommand;
     descriptor.BuildSettingsContent = [](ScrollView& contentBody) {
         BuildGitSettingsContent(contentBody);
     };

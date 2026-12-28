@@ -3,7 +3,7 @@
 #
 # The derivation decides the compile defines a shipped engine-package prebuilt
 # is built and stamped with. The editor derives the same list in C++ and hashes
-# it into the digest it checks the stamped engine_abi marker against, so a
+# it into the value it compares the module's mark with, so a
 # derivation that differs in ONE element or in ORDER makes every shipped
 # prebuilt unusable and the first project open compiles each module from source.
 #

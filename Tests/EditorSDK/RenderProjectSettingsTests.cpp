@@ -19,17 +19,27 @@
 #include "Editor/Settings/Render/RenderProjectSettings.h"
 
 #include "Editor/Settings/DynamicResolutionProjectSettings.h"
+#include "Editor/Settings/SettingsFiles.h"
 #include "Editor/Settings/SettingsStore.h"
+#include "Engine/Build/GameConfig.h"
+#include "Engine/Rendering/DirectionalShadowProjectSettings.h"
 #include "Engine/Rendering/DynamicResolutionController.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/ShadowMapRenderFeature.h"
+#include "Engine/Settings/PlayerSettings.h"
+#include "Engine/Settings/PlayerSettingsHost.h"
+#include "EngineLogCapture.h"
+#include "Types/PathUtils.h"
 
 #include <gtest/gtest.h>
 
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace ed = GameEngine::Editor;
 namespace er = GameEngine::Engine::Renderer;
@@ -45,7 +55,7 @@ namespace
 uint32_t ProjectShadowResolution(RenderServices& renderServices)
 {
     const auto* feature = renderServices.GetFeature<ShadowMapRenderFeature>();
-    return feature ? feature->GetProjectResolutionOverride().value_or(0u) : 0u;
+    return feature ? feature->GetConfig().Resolution : 0u;
 }
 
 void SetEnvVar(const char* name, const char* value)
@@ -104,7 +114,7 @@ class RenderProjectSettingsTest : public ::testing::Test
     ScopedEnvVar m_NoRenderScaleOverride{"GE_TAA_RENDER_SCALE", nullptr};
 
     // A project directory carrying exactly the given "rendering" object.
-    std::filesystem::path MakeProject(const std::string& name,
+    std::filesystem::path MakeProject(const std::filesystem::path& name,
                                       const nlohmann::json& rendering) const
     {
         const std::filesystem::path root = m_Root / name;
@@ -171,6 +181,89 @@ TEST_F(RenderProjectSettingsTest, AppliesEveryKnobTheProjectCarries)
         << "full density: a 2x screen draws the world at every pixel";
 }
 
+// Opening a project repairs an unusable anti-aliasing count in its file. In a file with merge markers that is left to
+// the person who resolves them, and no change waits.
+TEST_F(RenderProjectSettingsTest, AProjectWhoseFileHasMergeMarkersOpensAndKeepsIt)
+{
+    const auto project = MakeProject("conflicted", {{"aaMode", "msaa"}, {"msaa", "auto"}, {"lodErrorBudgetPx", 3.5}});
+    const std::filesystem::path file = ed::OpenProjectSettings(project).GetFilePath();
+    const std::string conflicted = "{\n<<<<<<< HEAD\n\"rendering\": {\"lodErrorBudgetPx\": 5.0}\n=======\n"
+                                   "\"rendering\": {\"aaMode\": \"taa\"}\n>>>>>>> theirs\n}\n";
+    std::ofstream(file, std::ios::binary | std::ios::trunc) << conflicted;
+
+    RenderServices rs;
+    ed::ApplyProjectRenderSettings(rs, project);
+
+    std::ifstream in(file, std::ios::binary);
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(in), {}), conflicted);
+    EXPECT_FLOAT_EQ(rs.GetLODErrorBudgetPx(), 3.5f) << "the settings that the editor read last";
+    ASSERT_EQ(ed::SettingsFiles::ListBroken().size(), 1u);
+    EXPECT_FALSE(ed::SettingsFiles::ListBroken()[0].HasChanges);
+    ed::SettingsFiles::ForgetBroken();
+}
+
+// The editor applies no display value, but a settings screen in Play reads VSync as the exported game starts with it.
+TEST_F(RenderProjectSettingsTest, ThePlayerSettingsReadTheProjectsVSync)
+{
+    for (const bool vsync : {false, true})
+    {
+        const std::filesystem::path root = MakeEmptyProject(vsync ? "vsync-on" : "vsync-off");
+        ed::SettingsStore store = ed::OpenProjectSettings(root);
+        std::string error;
+        (void)store.Load(&error);
+        store.SetBool(GameEngine::kProjectWindowVsyncKey, vsync); // as the build settings page writes it
+        ASSERT_TRUE(store.Save(&error)) << error;
+
+        er::RenderServices renderer;
+        GameEngine::Settings::PlayerSettings settings;
+        ed::ApplyProjectRenderSettingsToWindows(root, {&renderer}, settings, [&renderer] { return std::vector{&renderer}; });
+        EXPECT_EQ(settings.GetDisplay().VerticalSync, vsync);
+        GameEngine::Settings::PlayerSettingsHost::SetTargets(settings, {});
+    }
+}
+
+// A game lowers the reflections and the ambient occlusion in Play, then a project setting changes, then Play stops. The
+// apply makes the shipped values the current ones, so it must bring back the limits too: the restore at the stop sees no
+// difference.
+TEST_F(RenderProjectSettingsTest, AProjectApplyInPlayBringsTheLimitsWithNoKeyBack)
+{
+    using er::AmbientOcclusionLimit;
+    using er::ScreenSpaceReflectionsLimit;
+    const std::filesystem::path root = MakeEmptyProject("quality-limits");
+    RenderServices mainWindow;
+    RenderServices floatingWindow;
+    const std::vector<RenderServices*> windows{&mainWindow, &floatingWindow};
+    GameEngine::Settings::PlayerSettings settings;
+    const auto applyProject = [&]
+    { ed::ApplyProjectRenderSettingsToWindows(root, windows, settings, [windows] { return windows; }); };
+    const auto expectOnEveryWindow = [&](ScreenSpaceReflectionsLimit reflections, AmbientOcclusionLimit occlusion)
+    {
+        EXPECT_EQ(settings.GetQuality().ReflectionsLimit, reflections);
+        EXPECT_EQ(settings.GetQuality().AmbientOcclusionLimit, occlusion);
+        for (const RenderServices* window : windows)
+        {
+            EXPECT_EQ(window->GetReflectionsLimit(), reflections);
+            EXPECT_EQ(window->GetAmbientOcclusionLimit(), occlusion);
+        }
+    };
+    applyProject();
+
+    GameEngine::Settings::PlayerQualitySettings lowered = settings.GetQuality();
+    lowered.ReflectionsLimit = ScreenSpaceReflectionsLimit::Off;
+    lowered.AmbientOcclusionLimit = AmbientOcclusionLimit::Low;
+    settings.SetQuality(lowered);
+    settings.Apply();
+    expectOnEveryWindow(ScreenSpaceReflectionsLimit::Off, AmbientOcclusionLimit::Low);
+
+    applyProject();
+    expectOnEveryWindow(ScreenSpaceReflectionsLimit::High, AmbientOcclusionLimit::High);
+
+    GameEngine::Settings::PlayerSettingsHost::RestoreShippedValues(settings); // Play stops
+    settings.Apply();
+    expectOnEveryWindow(ScreenSpaceReflectionsLimit::High, AmbientOcclusionLimit::High);
+    GameEngine::Settings::PlayerSettingsHost::SetTargets(settings, {});
+}
+
 TEST_F(RenderProjectSettingsTest, AppliesBothFxaaModes)
 {
     {
@@ -206,9 +299,44 @@ TEST_F(RenderProjectSettingsTest,
 
     // Every other knob still must be, which is what lets the function write them
     // all unconditionally without changing launch behaviour.
-    EXPECT_EQ(ProjectShadowResolution(rs), ed::kDefaultDirectionalShadowResolution);
+    EXPECT_EQ(ProjectShadowResolution(rs), GameEngine::Rendering::DirectionalShadowProjectSettings::kDefaultResolution);
     EXPECT_FLOAT_EQ(rs.GetDefaultRenderScale(), 1.0f);
     EXPECT_EQ(rs.GetDynamicResolutionMode(), DynamicResolutionMode::Off);
+}
+
+// The projects' folder name holds a Greek and a Hebrew letter, which no single-byte code page holds together. The
+// apply and each anti-aliasing write log the settings file's path, and the log line must not throw.
+TEST_F(RenderProjectSettingsTest, AProjectInAFolderWithLettersOutsideTheCodePageApplies)
+{
+    const std::filesystem::path folder = GameEngine::PathFromUtf8("Proj-\xCE\xA9\xD7\x90");
+    const auto project = MakeProject(folder / "lod", {{"lodMode", "coverage"}});
+
+    RenderServices rs;
+    ed::ApplyProjectRenderSettings(rs, project);
+    EXPECT_EQ(rs.GetMeshGPURegistry().GetLodSelectionMode(), gr::LodSelectionMode::Coverage);
+
+    // A renderer with no device writes no mode; a device's answer writes one.
+    std::string error;
+    ed::SettingsStore store = ed::OpenProjectSettings(project);
+    ASSERT_TRUE(store.Load(&error)) << error;
+    EXPECT_TRUE(ed::MaterializeDefaultAntiAliasing(store, {8u, false}));
+
+    // The retired mode token, and an unusable count under a chosen mode, are each rewritten.
+    for (const auto& rewritten : {MakeProject(folder / "retiredMode", {{"aaMode", "auto"}}),
+                                  MakeProject(folder / "unusableCount", {{"aaMode", "taa"}, {"msaa", "auto"}})})
+    {
+        ed::SettingsStore rewrittenStore = ed::OpenProjectSettings(rewritten);
+        ASSERT_TRUE(rewrittenStore.Load(&error)) << error;
+        EXPECT_TRUE(ed::MaterializeDefaultAntiAliasing(rewrittenStore, {8u, false}))
+            << GameEngine::PathToUtf8(rewritten);
+    }
+
+    // A settings file that is a folder refuses the write.
+    const std::filesystem::path folderAsFile = m_Root / folder / "unwritable" / "Settings.json";
+    std::filesystem::create_directories(folderAsFile);
+    ed::SettingsStore unwritable(folderAsFile);
+    (void)unwritable.Load(&error);
+    EXPECT_FALSE(ed::MaterializeDefaultAntiAliasing(unwritable, {8u, false}));
 }
 
 TEST_F(RenderProjectSettingsTest, SwitchingToAProjectWithNoKeysDropsThePreviousProjectsValues)
@@ -235,7 +363,7 @@ TEST_F(RenderProjectSettingsTest, SwitchingToAProjectWithNoKeysDropsThePreviousP
     const auto expected = er::ResolveDefaultAntiAliasing({});
     EXPECT_EQ(rs.GetDefaultAntiAliasingMode(), expected.Mode);
     EXPECT_EQ(rs.GetDefaultMSAASampleCount(), expected.SampleCount);
-    EXPECT_EQ(ProjectShadowResolution(rs), ed::kDefaultDirectionalShadowResolution);
+    EXPECT_EQ(ProjectShadowResolution(rs), GameEngine::Rendering::DirectionalShadowProjectSettings::kDefaultResolution);
     EXPECT_FLOAT_EQ(rs.GetDefaultRenderScale(), 1.0f);
     EXPECT_EQ(rs.GetDynamicResolutionMode(), DynamicResolutionMode::Off);
     EXPECT_EQ(rs.GetMeshGPURegistry().GetLodSelectionMode(), gr::LodSelectionMode::Sse);
@@ -259,6 +387,25 @@ TEST_F(RenderProjectSettingsTest, DirectionalShadowResolutionSupportsAllTiersAnd
     const auto invalid = MakeProject("invalidTier", {{"directionalShadowResolution", 5000}});
     ed::ApplyProjectRenderSettings(rs, invalid);
     EXPECT_EQ(ProjectShadowResolution(rs), 4096u);
+}
+
+// The Editor's reader of the project file names an unusable stored size once, with the file and the fix.
+TEST_F(RenderProjectSettingsTest, AnUnusableSunShadowSizeInTheProjectFileIsNamedWithTheFix)
+{
+    std::vector<std::string> lines;
+    GameEngine::TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+    const auto project = MakeProject("unusableSize", {{"directionalShadowResolution", "large"}});
+
+    RenderServices rs;
+    ed::ApplyProjectRenderSettings(rs, project);
+    Logger::Log::Flush();
+
+    EXPECT_EQ(ProjectShadowResolution(rs), gr::DirectionalShadowProjectSettings::kDefaultResolution);
+    constexpr const char* kNamed = "rendering.directionalShadowResolution is \"large\"";
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(lines, kNamed), 1u);
+    const std::string line = GameEngine::TestLog::FirstLineContaining(lines, kNamed);
+    EXPECT_NE(line.find("ProjectSettings.json"), std::string::npos) << line;
+    EXPECT_NE(line.find("Project Settings > Rendering > Directional Shadows"), std::string::npos) << line;
 }
 
 TEST_F(RenderProjectSettingsTest, DirectionalShadowSettingUsesTheLoadedSettingsStore)

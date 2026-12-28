@@ -259,8 +259,8 @@ bool BakeOceanDepthCacheFromSceneMeshes(ECS::World& world,
         source.IndexCount = static_cast<uint32>(mesh.Indices.size());
         source.UseLocalToWorld = true;
         source.Layers = candidate.RenderLayers;
-        source.LocalToWorld =
-            candidate.WorldTransform * Mathematics::Matrix4x4::FromColumnMajor(mesh.SourceNodeTransform);
+        // The mesh bakes where it is drawn: its entity's world transform already holds the mesh's node.
+        source.LocalToWorld = candidate.WorldTransform;
 
         sources.push_back(source);
         heldAssets.push_back(std::move(asset));

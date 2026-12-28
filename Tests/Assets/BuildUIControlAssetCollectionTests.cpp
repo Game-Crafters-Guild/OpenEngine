@@ -94,3 +94,41 @@ TEST_F(BuildUIControlAssetCollection, GameContentShipsEveryControlAssetFromTheEd
     ASSERT_FALSE(icon.IsNull());
     EXPECT_NE(manifest.FindByGuid(icon), nullptr) << "the export does not ship an icon a control sheet references";
 }
+
+namespace
+{
+
+// The mounts above, and a project scene whose sheet names a font family that no face supplies.
+class BuildUIControlAssetCollectionWithAFamilySheet : public BuildUIControlAssetCollection
+{
+  protected:
+    void SetUp() override
+    {
+        WriteTextFile(m_ProjectAssets / "UI" / "Hud.css", ".score { font-family: Missing; }\n");
+        WriteTextFile(m_ProjectAssets / "Scenes" / "Hud.scene",
+                      "[scene name=\"Hud\" version=1]\n"
+                      "[entity id=\"ui\"]\n"
+                      "Name.value = \"UI\"\n"
+                      "UIDocument.Style = [path=\"UI/Hud.css\"]\n");
+        BuildUIControlAssetCollection::SetUp();
+    }
+};
+
+} // namespace
+
+TEST_F(BuildUIControlAssetCollectionWithAFamilySheet, GameContentWarnsOnceOfAFamilyWithNoFace)
+{
+    AssetCollector collector(m_AssetManager);
+    AssetManifest manifest;
+    std::vector<std::string> warnings;
+    std::string error;
+    ASSERT_TRUE(collector.CollectGameContent({"Scenes/Hud.scene"}, {}, m_ProjectAssets, manifest, warnings, error)) << error;
+
+    int familyWarnings = 0;
+    for (const std::string& warning : warnings)
+    {
+        if (warning.find("Font family 'Missing'") != std::string::npos && warning.find("UI/Hud.css") != std::string::npos)
+            ++familyWarnings;
+    }
+    EXPECT_EQ(familyWarnings, 1) << "the export's warning list does not hold the family warning once";
+}

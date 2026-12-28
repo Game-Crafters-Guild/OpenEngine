@@ -606,11 +606,10 @@ PagedTerrainRequest CpuNoiseRequestAt(float64 corner)
     return request;
 }
 
-// The CPU window of `request` after one frame with one camera at `camera`, a reader window at each
-// of `readers` and a dynamic body at each of `bodies`.
+// The CPU window of `request` after one frame with one camera at `camera` and a dynamic body at each of
+// `bodies`.
 std::vector<PageAddress> CpuWindowAfterOneFrame(const PagedTerrainRequest& request,
                                                 const Mathematics::WorldPosition& camera,
-                                                std::span<const Mathematics::WorldPosition> readers,
                                                 std::span<const Mathematics::WorldPosition> bodies)
 {
     TerrainPages pages(nullptr,
@@ -620,8 +619,6 @@ std::vector<PageAddress> CpuWindowAfterOneFrame(const PagedTerrainRequest& reque
     for (const Mathematics::WorldPosition& body : bodies)
         AddDynamicBody(world, body);
     pages.Update(1, 1.0f / 60.0f, false, 2);
-    for (const Mathematics::WorldPosition& reader : readers)
-        pages.RequestReaderWindow(reader);
     SetGroundPointsOf(world, pages);
     pages.Request(request, {&camera, 1}, PageLevelView{});
     pages.Update(2, 1.0f / 60.0f, false, 2);
@@ -643,13 +640,39 @@ Mathematics::WorldPosition AtCornerOffset(float64 corner, float64 offset, float6
     return Mathematics::WorldPosition{corner + offset, height, corner + offset};
 }
 
-// The CPU window of the noise terrain with its corner at (corner, corner), for a camera kCameraInset
-// in and a reader kShortOfPageMiddle in.
-std::vector<PageAddress> ReaderWindowAt(float64 corner)
+// The finest pages that land for a camera kCameraInset in and a reader of half a page on each side of the point
+// kShortOfPageMiddle in, in rows, on the noise terrain with its corner at (corner, corner).
+std::vector<PageAddress> PagesLoadedForAReaderAt(float64 corner)
 {
-    const Mathematics::WorldPosition reader = AtCornerOffset(corner, kShortOfPageMiddle, 0.0);
-    return CpuWindowAfterOneFrame(CpuNoiseRequestAt(corner), AtCornerOffset(corner, kCameraInset, 10.0), {&reader, 1},
-                                  {});
+    TerrainPages pages(nullptr,
+                       HeightPageProfile{64, kDesktopHeightPages.DenseTableWords, 0, kPointWindowCpuBytes, 4u},
+                       DesktopSurfacePageProfile());
+    const PagedTerrainRequest request = CpuNoiseRequestAt(corner);
+    const Mathematics::WorldPosition camera = AtCornerOffset(corner, kCameraInset, 10.0);
+    constexpr float32 kPageMeters = static_cast<float32>(PageStreaming::kPageOwnedSamples);
+    constexpr float32 kHalfPage = 0.5f * kPageMeters - 1.0f; // the request adds one sample on each side
+    const Mathematics::Rect around = Mathematics::Rect::FromEdges(-kHalfPage, -kHalfPage, kHalfPage, kHalfPage);
+    pages.Update(1, 1.0f / 60.0f, false, 2);
+    for (uint64 frame = 2; frame < 8; ++frame)
+    {
+        pages.RequestFinestPages(TerrainHandle{kTerrain, kGeneration},
+                                 AtCornerOffset(corner, kShortOfPageMiddle, 0.0), around);
+        pages.Request(request, {&camera, 1}, PageLevelView{});
+        pages.Update(frame, 1.0f / 60.0f, false, 2);
+    }
+    const SurfaceHeightQuery query = pages.SurfaceQuery(TerrainHandle{kTerrain, kGeneration});
+    constexpr uint32 kPages = 8;
+    std::vector<PageAddress> loaded;
+    for (uint32 z = 0; z < kPages; ++z)
+        for (uint32 x = 0; x < kPages; ++x)
+        {
+            const Mathematics::WorldPosition middle{corner + (x + 0.5) * PageStreaming::kPageOwnedSamples, 0.0,
+                                                    corner + (z + 0.5) * PageStreaming::kPageOwnedSamples};
+            SurfaceHeightSample sample;
+            if (query.SampleHeight(middle, SurfaceHeightPolicy::RequireFinest, sample))
+                loaded.push_back(PageAddress{0, 0, x, z});
+        }
+    return loaded;
 }
 
 // The CPU window of the noise terrain with its corner at (corner, corner), for a camera kCameraInset
@@ -657,8 +680,7 @@ std::vector<PageAddress> ReaderWindowAt(float64 corner)
 std::vector<PageAddress> BodyWindowAt(float64 corner)
 {
     const Mathematics::WorldPosition body = AtCornerOffset(corner, kShortOfPageMiddle, 0.0);
-    return CpuWindowAfterOneFrame(CpuNoiseRequestAt(corner), AtCornerOffset(corner, kCameraInset, 10.0), {},
-                                  {&body, 1});
+    return CpuWindowAfterOneFrame(CpuNoiseRequestAt(corner), AtCornerOffset(corner, kCameraInset, 10.0), {&body, 1});
 }
 
 } // namespace
@@ -888,8 +910,11 @@ TEST(CpuHeightPages, AFailedFetchLeavesACoarserPageAnsweringUntilARetryLands)
     std::error_code error;
     std::filesystem::resize_file(store.Store, 64, error); // the reads fail (a store being rewritten)
     ASSERT_FALSE(error) << error.message();
+    EXPECT_TRUE(cache.Residency.LoadProgress(kStream, window.front()).HoldsReader());
     cache.Want(window);
     cache.Update(2);
+    EXPECT_FALSE(cache.Residency.LoadProgress(kStream, window.front()).HoldsReader())
+        << "a reader waits for a page that could not load";
     SurfaceHeightSample sample;
     ASSERT_TRUE(query.SampleHeight(Mathematics::WorldPosition::FromVector3(point), SurfaceHeightPolicy::AcceptCoarse, sample));
     EXPECT_EQ(sample.Detail, SurfaceHeightDetail::Coarse);
@@ -1289,36 +1314,59 @@ TEST(CpuHeightPages, TheLogSaysWhenGroundPointsLoseTheirWindowsAndWhenTheyGetThe
               1u);
 }
 
-TEST(CpuHeightPages, AReaderWindowBringsTheFinestPagesAwayFromEveryCamera)
+// The pages that one reader asks for load on workers: no Update reads one on the main thread, whatever its deadline has
+// left. The reader waits until the last one landed.
+TEST(CpuHeightPages, TheFinestPagesUnderAnAreaLoadOnWorkersAndTheReaderWaitsForTheLastOne)
 {
     TerrainPages pages(nullptr,
                        HeightPageProfile{64, kDesktopHeightPages.DenseTableWords, 0, kPointWindowCpuBytes, 4u},
                        DesktopSurfacePageProfile());
     PagedTerrainRequest request = PinnedNoiseRequest(NoiseSource(), nullptr, 0);
     request.GpuPages = false; // only the CPU windows want level 0
+    const TerrainHandle terrain{kTerrain, kGeneration};
     const Mathematics::WorldPosition camera{100.0f, 10.0f, 100.0f};
-    const Mathematics::WorldPosition reader{900.0f, 0.0f, 900.0f};
     pages.Update(1, 1.0f / 60.0f, false, 2);
-    for (uint64 frame = 2; frame < 6; ++frame)
+    uint64 frame = 2;
+    const auto updatePages = [&]
     {
         pages.Request(request, {&camera, 1}, PageLevelView{});
-        pages.Update(frame, 1.0f / 60.0f, false, 2);
-    }
-    SurfaceHeightSample sample;
-    ASSERT_TRUE(pages.SurfaceQuery(TerrainHandle{kTerrain, kGeneration})
-                    .SampleHeight(reader, SurfaceHeightPolicy::AcceptCoarse, sample));
-    ASSERT_EQ(sample.Detail, SurfaceHeightDetail::Coarse) << "the reader's point is outside every window";
+        pages.Update(frame++, 1.0f / 60.0f, false, 2);
+    };
+    while (frame < 6)
+        updatePages();
 
-    for (uint64 frame = 6; frame < 10; ++frame)
+    // Two pages on X and two on Z, in a frame whose anchor is not the terrain's corner.
+    const Mathematics::WorldPosition anchor{512.0, 40.0, 512.0};
+    const Mathematics::Rect area = Mathematics::Rect::FromEdges(180.0f, 100.0f, 300.0f, 180.0f);
+    const std::vector<PageAddress> under{PageAddress{0, 0, 5, 4}, PageAddress{0, 0, 6, 4}, PageAddress{0, 0, 5, 5},
+                                         PageAddress{0, 0, 6, 5}};
+    const auto finestUnderArea = [&] { return CountFinestPages(pages.SurfaceQuery(terrain), under); };
+    ASSERT_EQ(finestUnderArea(), 0u) << "a page is loaded: the case is void";
+
+    EXPECT_FALSE(pages.RequestFinestPages(terrain, anchor, area));
+    updatePages();
+    EXPECT_EQ(finestUnderArea(), 0u) << "the frame read a page of a reader that waits";
+    uint32 asked = 0;
+    for (; asked < 10u && !pages.RequestFinestPages(terrain, anchor, area); ++asked)
     {
-        pages.RequestReaderWindow(reader);
-        pages.Request(request, {&camera, 1}, PageLevelView{});
-        pages.Update(frame, 1.0f / 60.0f, false, 2);
+        EXPECT_LT(finestUnderArea(), under.size());
+        updatePages();
     }
-    ASSERT_TRUE(pages.SurfaceQuery(TerrainHandle{kTerrain, kGeneration})
-                    .SampleHeight(reader, SurfaceHeightPolicy::RequireFinest, sample))
-        << "the reader's window is on the CPU";
-    EXPECT_EQ(sample.Level, 0u);
+    EXPECT_LT(asked, 10u) << "the reader waits forever";
+    EXPECT_EQ(finestUnderArea(), under.size());
+    for (const PageAddress& page : pages.CpuWindowPages(terrain))
+        EXPECT_EQ(std::count(under.begin(), under.end(), page), 0)
+            << "a collider stands on a page that a reader asked for";
+
+    EXPECT_TRUE(pages.RequestFinestPages(terrain, anchor, Mathematics::Rect::FromEdges(-900.0f, 0.0f, -700.0f, 10.0f)))
+        << "no page is under an area beside the footprint";
+    const Mathematics::Rect notLoaded = Mathematics::Rect::FromEdges(400.0f, 400.0f, 420.0f, 420.0f);
+    EXPECT_TRUE(pages.RequestFinestPages(TerrainHandle{kTerrain, kGeneration + 1u}, anchor, notLoaded))
+        << "a terrain that is gone has no page to wait for";
+    EXPECT_FALSE(pages.RequestFinestPages(terrain, anchor, notLoaded)) << "the case above is void";
+    const Mathematics::Rect besideNextPage = Mathematics::Rect::FromEdges(300.0f, 100.0f, 383.5f, 110.0f); // 0.5 m
+    EXPECT_FALSE(pages.RequestFinestPages(terrain, anchor, besideNextPage))
+        << "the normal of a hit at the area's edge reads a page that nobody asked for";
 }
 
 // A camera 5 mm short of a page's middle keeps the neighbor on its nearer side 300 km out, as at the
@@ -1328,10 +1376,10 @@ TEST(CpuHeightPages, ACameraWindow300KilometersOutHoldsThePagesItHoldsAtTheOrigi
     const std::vector<PageAddress> nearerSide{PageAddress{0, 0, 3, 3}, PageAddress{0, 0, 2, 3},
                                               PageAddress{0, 0, 3, 2}, PageAddress{0, 0, 2, 2}};
     const std::vector<PageAddress> origin =
-        CpuWindowAfterOneFrame(CpuNoiseRequestAt(0.0), AtCornerOffset(0.0, kShortOfPageMiddle, 10.0), {}, {});
+        CpuWindowAfterOneFrame(CpuNoiseRequestAt(0.0), AtCornerOffset(0.0, kShortOfPageMiddle, 10.0), {});
     ASSERT_EQ(origin, nearerSide);
     EXPECT_EQ(CpuWindowAfterOneFrame(CpuNoiseRequestAt(kFarCorner), AtCornerOffset(kFarCorner, kShortOfPageMiddle, 10.0),
-                                     {}, {}),
+                                     {}),
               origin);
 }
 
@@ -1341,18 +1389,18 @@ TEST(CpuHeightPages, ACameraWindowCountsFromTheExactCornerWhereItIsNotA32BitValu
 {
     constexpr float64 kOffGridCorner = kFarCorner + 0.012;
     EXPECT_EQ(CpuWindowAfterOneFrame(CpuNoiseRequestAt(kOffGridCorner),
-                                     AtCornerOffset(kOffGridCorner, kShortOfPageMiddle, 10.0), {}, {}),
+                                     AtCornerOffset(kOffGridCorner, kShortOfPageMiddle, 10.0), {}),
               (std::vector<PageAddress>{PageAddress{0, 0, 3, 3}, PageAddress{0, 0, 2, 3}, PageAddress{0, 0, 3, 2},
                                         PageAddress{0, 0, 2, 2}}));
 }
 
-// A reader 5 mm short of a page's middle gets the window 300 km out that it gets at the origin.
-TEST(CpuHeightPages, AReaderWindow300KilometersOutHoldsThePagesItHoldsAtTheOrigin)
+// A reader whose area ends 5 mm short of a page gets the pages 300 km out that it gets at the origin.
+TEST(CpuHeightPages, AReadersArea300KilometersOutHoldsThePagesItHoldsAtTheOrigin)
 {
-    const std::vector<PageAddress> origin = ReaderWindowAt(0.0);
-    ASSERT_EQ(origin.size(), 8u) << "the camera's window and the reader's";
-    ASSERT_EQ(origin.back(), (PageAddress{0, 0, 2, 2})) << "the reader's neighbor on the nearer side";
-    EXPECT_EQ(ReaderWindowAt(kFarCorner), origin);
+    const std::vector<PageAddress> origin = PagesLoadedForAReaderAt(0.0);
+    ASSERT_EQ(origin.size(), 8u) << "the camera's window and the reader's area";
+    ASSERT_EQ(std::count(origin.begin(), origin.end(), PageAddress{0, 0, 2, 2}), 1);
+    EXPECT_EQ(PagesLoadedForAReaderAt(kFarCorner), origin);
 }
 
 // A dynamic body 5 mm short of a page's middle gets the window 300 km out that it gets at the origin:
@@ -2180,35 +2228,6 @@ TEST(SurfaceHeightTerrain, WithNoTerrainServiceOnlyAPlanetIsTheNearest)
     EXPECT_EQ(found.Covering.Terrain, nullptr);
 }
 
-// A whole-map planar terrain whose quadtree tiles its field keeps the range the quadtree's root holds, which is the
-// range a read of every sample gives.
-TEST(SurfaceHeightTerrain, AKeptHeightRangeIsTheQuadtreeRootsRangeWhereTheQuadtreeTilesTheField)
-{
-    if (!TerrainService::TryGet())
-        TerrainService::Initialize();
-    ECS::World world;
-    const ECS::EntityHandle island = AddPlanarTerrain(world, 512.0f, 0.0f, 0.0f);
-    const Mathematics::WorldPosition point{0.0, 10.0, 0.0};
-    ASSERT_EQ(FindSurfaceHeightTerrain(world, point).Entity, island);
-    const SurfaceHeightQuery query = ResolveSurfaceHeightQuery(world, point);
-    ASSERT_TRUE(query.IsValid());
-    ASSERT_NE(query.WholeMap(), nullptr);
-    float32 rootMin = 0.0f;
-    float32 rootMax = 0.0f;
-    const Terrain::HeightfieldData& field = query.WholeMap()->Heightfield;
-    ASSERT_TRUE(query.WholeMap()->Quadtree.TryGetGlobalHeightRange(field.GetWidth(), field.GetHeight(), rootMin, rootMax))
-        << "the 33-sample field is tiled by its quadtree";
-    float32 keptLow = 0.0f;
-    float32 keptHigh = 0.0f;
-    query.KeptHeightRange(keptLow, keptHigh);
-    float32 exactLow = 0.0f;
-    float32 exactHigh = 0.0f;
-    query.HeightRange(exactLow, exactHigh);
-    EXPECT_EQ(keptLow, exactLow);
-    EXPECT_EQ(keptHigh, exactHigh);
-    TerrainService::Shutdown();
-}
-
 // A whole-map terrain of 256 m on 33 samples whose height is the distance from its west edge (a ramp
 // of slope 1 along X): at 300 km from the origin the query reads the same heights at the same
 // offsets from the exact corner as at the origin, and its footprint corner is the exact corner.
@@ -3031,6 +3050,54 @@ TEST(SurfaceHeightSphere, APickOnAPlanetLandsOnTheDrawnPageWithItsLayer)
         const float64 expected = SamplePlanetPageTexel(drawn, texel);
         EXPECT_NEAR(position.Length() - domain.PlanetRadius, expected, 2.0e-3);
         EXPECT_NEAR(expected, ArmRelief(direction) + kArmLayerLift, 0.01);
+    }
+    TerrainService::Shutdown();
+}
+
+// A game can ask in the first frames of a scene, before the terrain there has a height.
+TEST(CpuHeightPages, AReaderLearnsWhetherTheHeightsUnderItAreMissingOnTheirWayOrReady)
+{
+    if (!TerrainService::TryGet())
+        TerrainService::Initialize();
+    {
+        TerrainService& service = TerrainService::Get();
+        ECS::World world;
+        constexpr float32 kSizeX = 2048.0f;
+        constexpr float32 kSizeZ = 1024.0f;
+        TerrainECS::Test::PagedTiledTerrain paged =
+            TerrainECS::Test::CreatePagedTiledTerrain(service, kSizeX, kSizeZ, 4.0f);
+        paged.Request.GpuPages = false; // only the CPU windows want level 0
+        AddTerrainEntity(world, paged.Component, 0.5f * kSizeX, 0.0f, 0.5f * kSizeZ);
+        const Mathematics::WorldPosition place{1500.0, 0.0, 300.0};
+        const Mathematics::Rect around = Mathematics::Rect::FromEdges(-20.0f, -20.0f, 20.0f, 20.0f);
+        const auto ask = [&](const Mathematics::WorldPosition& point)
+        { return RequestFinestSurfaceHeights(world, point, {&around, 1}); };
+
+        EXPECT_EQ(ask(place), FinestHeightsState::NoHeights) << "its pages have no source yet";
+        EXPECT_EQ(ask({5000.0 + kSizeX, 0.0, 300.0}), FinestHeightsState::Ready)
+            << "a terrain with no heights 5 km away holds the reader";
+
+        const Mathematics::Vector3 camera(500.0f, 50.0f, 300.0f);
+        ASSERT_TRUE(TerrainECS::Test::StreamPagesUntilTheCameraPageLands(service, paged, camera));
+        EXPECT_EQ(ask(place), FinestHeightsState::Loading);
+        // A second terrain at the same place, whose data is not loaded.
+        const ECS::EntityHandle unloaded = AddTerrainEntity(world, Components::Terrain{}, 1500.0f, 0.0f, 300.0f);
+        FinestHeightsState state = ask(place);
+        EXPECT_EQ(state, FinestHeightsState::Loading) << "a terrain with no heights hides the page on its way";
+        constexpr uint64 kFirstFrame = 10000; // past the frames of StreamPagesUntilTheCameraPageLands
+        constexpr uint64 kMostFrames = 2000;
+        for (uint64 frame = 0; frame < kMostFrames && state == FinestHeightsState::Loading; ++frame)
+        {
+            TerrainECS::Test::StreamOneFrame(service, paged, camera, kFirstFrame + frame);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            state = ask(place);
+        }
+        EXPECT_EQ(state, FinestHeightsState::NoHeights);
+        world.DestroyEntityImmediate(unloaded);
+        EXPECT_EQ(ask(place), FinestHeightsState::Ready);
+        SurfaceHeightSample sample;
+        EXPECT_TRUE(ResolveSurfaceHeightQuery(world, place)
+                        .SampleHeight(place, SurfaceHeightPolicy::RequireFinest, sample));
     }
     TerrainService::Shutdown();
 }

@@ -163,10 +163,11 @@ bool DeclareDeformationMotion(ViewDeclare& view, Rendering::RenderGraph::RGTextu
     state.CompatibilityProfile = view.Services.GetProfile().IsCompat();
     state.Letterboxed = view.Services.Views().GetViewLetterbox(view.View.id).active;
     state.DepthSampleCount = view.Frame.Graph().ResourceDesc(view.ViewDepth.Id).SampleCount;
-    state.HasDeformingBatchKeys = !drawBuilder.GetDeformingBatchKeys(view.View.id).empty();
-    // The motion variant declares the validity binding unconditionally, so a
-    // view whose history is not allocated must record nothing rather than draw
-    // with an unwritten descriptor.
+    state.HasDeformingBatchKeys = !drawBuilder.GetBatchKeys(view.View.id, WorldDrawBuilder::KeySpan::Deforming).empty();
+    state.HasContributorMotionHeads = view.Services.HasDepthCommands(view.View.id, DepthPassType::DeformationMotion);
+    // The entity motion variant declares the validity binding unconditionally, so
+    // a view with deforming entities whose history is not allocated must record
+    // nothing rather than draw with an unwritten descriptor.
     state.HasRenderedHistory =
         streams != nullptr && streams->GetRenderedHistoryForRead(viewId).IsValid();
     const DeformationMotionRefusal refusal = ClassifyDeformationMotionView(state);
@@ -195,7 +196,7 @@ bool DeclareDeformationMotion(ViewDeclare& view, Rendering::RenderGraph::RGTextu
     // the depth both test against is already the frame's final depth. Declared
     // only when the view published phase-B ranges at all; every non-HZB view
     // publishes none.
-    if (streams->HasPublishedRangesForPhase(
+    if (streams != nullptr && streams->HasPublishedRangesForPhase(
             viewId, ::GameEngine::Rendering::GPUDrawStreamBuilder::kCascadeIndexNone, SlicePhase::B))
     {
         view.Services.AddDeformationMotionPassForView(view.Frame, view.View.id, target,

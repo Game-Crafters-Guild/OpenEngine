@@ -1,34 +1,32 @@
 #pragma once
 
 #include "Components/Hierarchy.h"
+#include "Components/Transform.h"
 #include "ECS/ECS.h"
 
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace GameEngine {
 namespace Editor {
 
-// The HierarchyOrder a new root entity needs to appear at the bottom of the
-// hierarchy: one past the largest order currently in the world. Siblings sort
-// by HierarchyOrder and a missing one reads as 0 (the top), so every place that
-// creates a root for the user (create menu, asset drops, download placeholders)
-// assigns this instead of leaving the new entity at the top.
-Components::HierarchyOrder NextHierarchyOrderAtBottom(ECS::World* world);
+// Makes an entity of the open scene, as the last row under `parent` ({} = the scene root). An empty `name` gives no
+// Name. Each tool and menu that makes an object for the user starts here. Invalid when the world has no room.
+ECS::EntityHandle MakeSceneEntity(ECS::World& world, std::string_view name, const Components::Transform& transform,
+                                  ECS::EntityHandle parent = {});
 
-// Append every entity in `roots` that has no HierarchyOrder yet, in the given
-// order, after the current maximum. Entities that already carry an order (an
-// existing entity a drop targeted, a placeholder the factory ordered) keep it.
-// Scans the world once for the whole batch.
-void AppendUnorderedRootsToHierarchyEnd(ECS::World& world, std::span<const ECS::EntityHandle> roots);
+// Gives each entity that has no HierarchyOrder the next one (Components::EntitiesWithNoPlace), so it keeps its row when
+// a row beside it goes and comes back. It writes down what the Hierarchy shows, so it is no edit and no step of the
+// undo history. SceneEditorController calls it once per frame outside Play, and StepCapture before a step copies an
+// object, so who makes one object calls nothing. Who makes more than one together names them in `last`: they come behind
+// all others, in that order. The Hierarchy lists objects with no place by handle, which is not the order of their
+// creation.
+void GivePlacesToNewRows(ECS::World& world, std::span<const ECS::EntityHandle> last = {});
 
-// Sorts `entities` into the order the Hierarchy lists siblings in: by
-// HierarchyOrder (a missing one reads as 0), ties broken by entity id.
+// Sorts `entities` into the order the Hierarchy lists siblings in
+// (Components::PrecedesAmongSiblings).
 void SortByHierarchyOrder(ECS::World& world, std::vector<ECS::EntityHandle>& entities);
-
-// True when `a` is listed above `b` in the Hierarchy tree: it comes first among
-// the siblings where their ancestor chains part, or it is an ancestor of `b`.
-bool PrecedesInHierarchyTree(ECS::World& world, ECS::EntityHandle a, ECS::EntityHandle b);
 
 // The children of `parent` ({} = the scene roots) in Hierarchy sibling order.
 // A Parent naming a dead entity counts as a root. Scans the whole world.

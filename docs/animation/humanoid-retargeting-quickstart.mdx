@@ -73,12 +73,11 @@ entity's skeleton, `AnimationSystem` runs the auto-bootstrap:
 1. Takes the target `HumanoidRig` from your character's model, and loads
    the model if it is not loaded.
 2. Takes the source `HumanoidRig` from `Walk.glb` in the same way.
-3. Looks for `Walk_to_MyCharacter.retargetmap.json` next to the
-   target model.
-4. If absent, or refused because it does not load or does not name its
-   two models, builds a map with default chain pairings in memory and
-   writes no file. A refused file logs one error that names the file
-   and both fixes.
+3. Looks for the retarget map of the project that names the two models.
+   The map's name and folder can be any.
+4. If no map names them, builds a map with default chain pairings in
+   memory and writes no file. A map that does not load or does not name
+   two models logs one error that names the file and the fix.
 5. Adds `Components::HumanoidRetargeterComponent` to the entity with
    `Map = <map GUID>`, `SourceClipIndex = <clip store index>`, defaults
    for the rest.
@@ -100,7 +99,7 @@ The character walks. Per-frame, `HumanoidRetargetSystem`:
    reads a torn pointer mid-frame).
 2. Iterates entities with `HumanoidRetargeterComponent`.
 3. Resolves the map and rigs (cached after first lookup).
-4. Samples the source clip at `ClipTimeSeconds` onto the source
+4. Samples the source clip at the playback clock's time onto the source
    skeleton.
 5. By default, retargets on the GPU: one compute kernel,
    `retarget_full.comp`, dispatched by `RetargetFullPass`, writes skin
@@ -111,8 +110,8 @@ The character walks. Per-frame, `HumanoidRetargetSystem`:
    into `SkeletonRuntimeState::CompactSkinMatrices`.
    `SkinningUploadSystem` ships them to the atlas.
 
-`ClipTimeSeconds` advances by `deltaTime * Speed`. If `Loop = true`,
-wraps at clip duration. If `Paused = true`, holds.
+The clip time advances by `deltaTime * Speed`. If `Loop = true`, it
+wraps at the clip's length. If `Paused = true`, it holds.
 
 ## Verifying it worked
 
@@ -148,7 +147,9 @@ world.AddComponent(entity, retargeter);
 ```
 
 Use this for:
-- A hand-authored or hand-edited `RetargetMap`.
+- A character that needs another map than the other characters of its
+  model. Without the component, each of them uses the project's map for
+  the two models.
 - Programmatic spawning (crowd scenes, replays).
 
 `RetargetNode` runs only inside `HumanoidRetargetSystem`. Animation graph
@@ -179,7 +180,8 @@ only when actual retargeting is needed.
 | Auto-import did not run | Skeleton coverage < 80% required bones | Open `HumanoidRigInspector`, fix red bone slots manually |
 | Character T-poses with splayed arms | Synty A-pose source, retarget pose not baked | Verify shoulder / upper-arm `RetargetPoseRotation` are non-identity in `HumanoidRigInspector` |
 | Foot sliding | Source and target leg proportions differ; no foot locking runs | Use a source clip authored on similar proportions |
-| Cloak / sword / hair does not follow | No `AttachmentBone` declared, or wrong parent | Add via `HumanoidRigInspector` with parent canonical bone |
+| Sword, shield, or another held item does not follow the hand | The item is a child of the character at a fixed offset | Put it under a [bone socket](bone-sockets.mdx) |
+| A cloak or hair bone does not move with the clip | No humanoid slot maps it, so it keeps its rest rotation under its parent | It follows its parent. A humanoid slot names a body bone, so do not map a cloak or hair bone to one. To hold an item on such a bone, set the `BoneName` of a [bone socket](bone-sockets.mdx) to it |
 | Clip plays once and stops | `Loop = false` | Toggle `Loop` on the component |
 | Character locks at first frame | `Paused = true` | Toggle on the component |
 

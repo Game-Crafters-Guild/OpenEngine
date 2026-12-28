@@ -127,6 +127,59 @@ TEST(DescriptorWriter, WritesRequestNoMemoryBeyondTheBackendsOwn) {
     RecordProperty("storageWriter", std::to_string(viaStorageWriter));
     EXPECT_EQ(viaStorageWriter, storageFloor);
 
+    // A set of 24 bindings, the size of the largest pass set (23 writes), with storage-image views: a named writer
+    // keeps every write inline and requests no memory beyond the binding helpers.
+    constexpr uint32_t kBindingsOfEachKind = 8;
+    TextureDesc sid{}; sid.width = 4; sid.height = 4; sid.format = (uint32_t)TextureFormat::RGBA8_UNORM;
+    sid.usage = (uint32_t)(TextureUsage::ShaderResource | TextureUsage::UnorderedAccess); sid.debugName = "DW_CountStorageImage";
+    const TextureHandle storageImage = dev->CreateTexture(sid);
+    ASSERT_TRUE(storageImage.IsValid());
+    TextureViewDesc vd{}; vd.viewType = TextureViewType::View2D; vd.levelCount = 1; vd.layerCount = 1;
+    const TextureViewHandle storageView = dev->CreateTextureView(storageImage, vd);
+    ASSERT_TRUE(storageView.IsValid());
+    DescriptorSetLayoutDesc largeLayout{};
+    ShaderMeta largeMeta{};
+    DescriptorSetMeta largeSet0{}; largeSet0.Set = 0;
+    for (uint32_t i = 0; i < 3 * kBindingsOfEachKind; ++i)
+    {
+        const uint32_t kind = i / kBindingsOfEachKind;
+        DescriptorBinding b{}; b.binding = i; b.count = 1; b.shaderStages = kShaderStageCompute;
+        b.type = kind == 0 ? DescriptorType::UniformBuffer : kind == 1 ? DescriptorType::CombinedImageSampler : DescriptorType::StorageImage;
+        largeLayout.bindings.push_back(b);
+        DescriptorBindingMeta m{}; m.Binding = i; m.Name = "b" + std::to_string(i); m.Count = 1; m.StagesMask = ShaderMetaStage::kCompute;
+        largeSet0.Bindings.push_back(m);
+    }
+    largeMeta.Sets.push_back(largeSet0);
+    DescriptorSetDesc lds{}; lds.layout = largeLayout; lds.debugName = "DW_CountLargeSet";
+    const DescriptorSetHandle largeSet = dev->CreateDescriptorSet(lds);
+    ASSERT_TRUE(largeSet.IsValid());
+    const auto largeHelpers = [&] {
+        for (uint32_t i = 0; i < kBindingsOfEachKind; ++i)
+        {
+            dev->UpdateBufferBinding(largeSet, i, ubo, 0, 256);
+            dev->UpdateCombinedImageSamplerBinding(largeSet, kBindingsOfEachKind + i, tex, samp);
+            dev->UpdateStorageImageBinding(largeSet, 2 * kBindingsOfEachKind + i, storageView);
+        }
+    };
+    const auto largeNamed = [&] {
+        NamedDescriptorWriter w(dev.get(), largeSet, largeMeta, 0);
+        for (uint32_t i = 0; i < kBindingsOfEachKind; ++i)
+        {
+            w.AddUniformBuffer(largeMeta.Sets[0].Bindings[i].Name, ubo, 0, 256);
+            w.AddCombinedImageSampler(largeMeta.Sets[0].Bindings[kBindingsOfEachKind + i].Name, tex, samp);
+            w.AddStorageImage(largeMeta.Sets[0].Bindings[2 * kBindingsOfEachKind + i].Name, storageView);
+        }
+        w.Flush();
+    };
+    const uint64_t largeFloor = requests(largeHelpers);
+    const uint64_t viaLargeNamed = requests(largeNamed);
+    RecordProperty("largeHelpers", std::to_string(largeFloor));
+    RecordProperty("largeNamed", std::to_string(viaLargeNamed));
+    EXPECT_EQ(viaLargeNamed, largeFloor) << "a writer of a pass-sized set requests memory beyond the binding helpers";
+
+    dev->DestroyDescriptorSet(largeSet);
+    dev->DestroyTextureView(storageView);
+    dev->DestroyTexture(storageImage);
     dev->DestroyDescriptorSet(storageSet);
     dev->DestroyDescriptorSet(set);
     dev->DestroyTexture(tex);
@@ -197,7 +250,7 @@ class RecordingDevice final : public VulkanDevice
     void UpdateDescriptorSet(DescriptorSetHandle, const DescriptorSetUpdate& update) override { Sent.push_back(update); }
 };
 
-// The writers send one update for each Add, in Add order, at the binding of the name's last declaration.
+// The writers send one update for each Add, in Add order, at the binding that the name has.
 // A storage buffer's range goes as given, also 0; the backend binds a range of 0 as the whole buffer.
 TEST(DescriptorWriter, SendsEachAddInOrderAtItsBinding) {
     RecordingDevice dev;
@@ -220,11 +273,18 @@ TEST(DescriptorWriter, SendsEachAddInOrderAtItsBinding) {
 
     ShaderMeta meta{};
     DescriptorSetMeta set0{}; set0.Set = 0;
-    DescriptorBindingMeta first{}; first.Binding = 7; first.Name = "Dup";
-    DescriptorBindingMeta last{}; last.Binding = 4; last.Name = "Dup";
-    set0.Bindings = {first, last};
+    DescriptorBindingMeta ubo{}; ubo.Binding = 4; ubo.Name = "Params";
+    DescriptorBindingMeta image{}; image.Binding = 7; image.Name = "uOut";
+    set0.Bindings = {ubo, image};
     meta.Sets.push_back(set0);
-    NamedDescriptorWriter(&dev, set, meta, 0).AddUniformBuffer("Dup", BufferHandle(1, 1), 0, 16).Flush();
-    ASSERT_EQ(dev.Sent.size(), 5u);
+    NamedDescriptorWriter(&dev, set, meta, 0)
+        .AddUniformBuffer("Params", BufferHandle(1, 1), 0, 16)
+        .AddStorageImage("uOut", TextureViewHandle(5, 1))
+        .Flush();
+    ASSERT_EQ(dev.Sent.size(), 6u);
     EXPECT_EQ(dev.Sent[4].binding, 4u);
+    EXPECT_EQ(dev.Sent[5].binding, 7u);
+    EXPECT_EQ(dev.Sent[5].type, DescriptorType::StorageImage);
+    ASSERT_EQ(dev.Sent[5].textureViews.size(), 1u);
+    EXPECT_TRUE(dev.Sent[5].textures.empty());
 }

@@ -67,18 +67,33 @@ NavigationBounds FitNavigationBoundsToSources(const NavigationGeometrySources& s
                                               JobSystem::WorkStealingThreadPool* pool,
                                               const std::atomic<bool>* cancelled);
 
-// Tests only: when set, each bake job that builds static triangles (a mesh bake's geometry job, a bounds fit)
-// calls it before it builds; a throw from it fails that job.
-void SetBakeGeometryHookForTests(void (*hook)());
-// Calls the hook SetBakeGeometryHookForTests set, if any.
-void CallBakeGeometryHookForTests();
+// Tests only: where the bake code calls the bake hook.
+enum class BakeHookPoint : uint8
+{
+    GeometryBuild,       // A mesh bake's geometry job and a bounds fit, before they build the static triangles.
+    StaticTriangleChunk, // Each chunk of the static triangle build, before it reads the cancel flag.
+    SlopeChunk,          // Each chunk of the grid bake's slope pass, before it reads the cancel flag.
+    ModelScan            // FindUnloadedNavigationModels, on the thread of the update.
+};
+// Tests only: when set, the bake code calls it at each BakeHookPoint; a throw from it in a bake job fails that job.
+void SetBakeHookForTests(void (*hook)(BakeHookPoint point));
+// Calls the hook SetBakeHookForTests set, if any.
+void CallBakeHookForTests(BakeHookPoint point);
 
 // The mesh registry of the engine's renderer, or null when no renderer runs.
 const Rendering::MeshGPURegistry* FindEngineMeshRegistry();
 
-// The models the mesh renderers GatherNavigationStaticGeometry reads show that are not resident,
-// each once. Primitives and generated meshes have no asset behind them and are never listed.
-std::vector<GUID> FindUnloadedNavigationModels(ECS::World& world);
+// A model that is not resident, and the first mesh renderer that shows it.
+struct UnloadedNavigationModel
+{
+    GUID Model;
+    ECS::EntityHandle Entity;
+};
+
+// Fills `found` with the models the mesh renderers GatherNavigationStaticGeometry reads show that are not
+// resident, each once. Primitives and generated meshes have no asset behind them and are never listed. Reads every
+// mesh renderer of `world`. `found` keeps its storage, so a scan of the same models again allocates nothing.
+void FindUnloadedNavigationModels(ECS::World& world, std::vector<UnloadedNavigationModel>& found);
 
 // `surfaceTransform` is the navigation surface's transform; null reads the terrain under the world origin.
 NavigationTerrainSource ResolveNavigationTerrainSource(ECS::World& world,

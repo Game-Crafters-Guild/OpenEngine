@@ -3,6 +3,7 @@
 #include "TerrainECS/DirtyRegionLog.h"
 #include "TerrainECS/ZonePayloadFormat.h"
 #include "TerrainECS/ZoneTexelView.h"
+#include "AssetCore/GUID.h"
 #include "Types/Types.h"
 
 #include <cstddef>
@@ -33,6 +34,9 @@ struct TerrainZonePayload
 
     // Set when the payload changed and the editor should coalesce a save.
     bool NeedsSave = false;
+
+    // Set when the undo of a stroke took this payload from its zone: until a zone names it again, it holds no stroke.
+    bool LeftByUndo = false;
 
     TerrainZonePayload() = default;
     // A copy is a second holder of the table: it marks the table, so the store's next write makes a new one.

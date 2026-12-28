@@ -4,10 +4,14 @@ PlayerApplication.cpp
 PlayerApplication.h
 PlayerFileOpenList.cpp
 PlayerFileOpenList.h
+PlayerGameConfig.cpp
+PlayerGameConfig.h
 PlayerHdrOptions.cpp
 PlayerHdrOptions.h
 PlayerLog.cpp
 PlayerLog.h
+PlayerPerfReport.cpp
+PlayerPerfReport.h
 PlayerRunOptions.cpp
 PlayerRunOptions.h
 PlayerStartupReadiness.cpp

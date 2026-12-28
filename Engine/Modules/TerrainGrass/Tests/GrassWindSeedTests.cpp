@@ -1,13 +1,6 @@
-// The authored per-terrain grass wind seed, and the rule that every noise field in the wind path
-// takes it.
-//
-// The defect these pin: the gust fBm offset its sample point by the seed, but the cross-wind
-// deflection, the strength detail octave and the flutter phase all sampled the noise directly. A
-// seed the author changed moved the gusts and left the resting lean, the cross-wind direction and
-// the flutter byte-identical on every terrain in the world — a knob that silently did a quarter of
-// its job. Seeding one site and not the others is invisible in a screenshot of a single terrain,
-// which is why the wiring is asserted here rather than left to the eye.
-//
+// A Wind Volume's seed must reach every moving noise sample, including
+// crosswind deflection and the flutter phase.
+
 // Two independent instruments, because they fail in different directions:
 //   * WindSeedOffset EXECUTES the shipped expression, lifted verbatim out of the shader at build
 //     time (ExtractShaderBlock.cmake). It is what pins seed 0 as the identity — the claim that
@@ -160,7 +153,7 @@ std::string Squash(const std::string& text)
 // unchanged set is content authored to exactly 0, not content that left the field alone.
 TEST(WindSeedOffset, SeedZeroIsTheIdentityOffset)
 {
-    const vec2 offset = Shader::windSeedOffset(0.0f);
+    const vec2 offset = Shader::WindGustSeedOffset(0.0f);
     EXPECT_FLOAT_EQ(offset.x, 0.0f);
     EXPECT_FLOAT_EQ(offset.y, 0.0f);
 }
@@ -170,8 +163,8 @@ TEST(WindSeedOffset, SeedZeroIsTheIdentityOffset)
 // terrains visibly correlated even though the arithmetic "used" the seed.
 TEST(WindSeedOffset, DistinctSeedsSeparateTheFieldByManyNoiseFeatures)
 {
-    const vec2 a = Shader::windSeedOffset(1.0f);
-    const vec2 b = Shader::windSeedOffset(2.0f);
+    const vec2 a = Shader::WindGustSeedOffset(1.0f);
+    const vec2 b = Shader::WindGustSeedOffset(2.0f);
     const vec2 delta = b - a;
     const float distance = std::sqrt(delta.x * delta.x + delta.y * delta.y);
     // One unit of authored seed must move the sample point by many noise features. 8 is a floor
@@ -183,66 +176,37 @@ TEST(WindSeedOffset, DistinctSeedsSeparateTheFieldByManyNoiseFeatures)
 // noise and two seeds an integer apart can alias onto similar structure.
 TEST(WindSeedOffset, TheTwoAxesMoveInOppositeDirections)
 {
-    const vec2 offset = Shader::windSeedOffset(1.0f);
+    const vec2 offset = Shader::WindGustSeedOffset(1.0f);
     EXPECT_GT(offset.x, 0.0f);
     EXPECT_LT(offset.y, 0.0f);
 }
 
-// THE WIRING TEST. Every noise evaluation in the wind path must be offset by the seed. The
-// extracted-function tests above pass whether or not anything calls it, so this is the assertion
-// that actually fails when a field is left unseeded — the original defect.
-//
-// The wind path evaluates snoise at four sites: the fBm octave inside sfbm (offset once on the way
-// in, so its own argument is the bare running point), the strength detail octave, the cross-wind
-// deflection, and the flutter phase. Three of those pass the offset in the argument; sfbm applies
-// it to its parameter first.
-TEST(GrassWindSeedWiring, EverySnoiseSiteInTheWindPathIsOffsetByTheSeed)
+TEST(GrassWindSeedWiring, VolumeGustAndDetailShareASeedAndTravel)
+{
+    const std::string src = StripComments(ReadWindPathRaw());
+    const auto gust = FindSites(src, "WindGustStrengthAndDetail");
+    ASSERT_EQ(gust.CallArgs.size(), 1u);
+    EXPECT_TRUE(Mentions(gust.CallArgs.front(), "seed"));
+    EXPECT_TRUE(Mentions(gust.CallArgs.front(), "travel"));
+    const auto local = FindSites(src, "WindGustStrength");
+    ASSERT_EQ(local.CallArgs.size(), 1u);
+    EXPECT_TRUE(Mentions(local.CallArgs.front(), "Mode.w"));
+    EXPECT_TRUE(Mentions(local.CallArgs.front(), "Mode.yz"));
+}
+
+TEST(GrassWindSeedWiring, EveryGrassNoiseSiteIsOffsetByTheSeed)
 {
     const std::string src = StripComments(ReadWindPathRaw());
 
     // Positive controls: a scanner that read the wrong file, or matched nothing, would satisfy
     // every loop below vacuously.
     ASSERT_GT(src.size(), 200u) << "the wind path read back empty or stripped to nothing";
-    ASSERT_TRUE(Mentions(src, "windSeedOffset"))
-        << "the shader has no seed offset helper at all - this test's premise has changed";
-
-    const CalleeSites noise = FindSites(src, "snoise");
-    const std::vector<std::string>& noiseArgs = noise.CallArgs;
-    // The definition count is the scanner's own control: snoise is defined in this file, so a
-    // scanner that classified every site as a call (or as a definition) shows up here rather than
-    // silently reshaping the call list below.
-    ASSERT_EQ(noise.Definitions, 1u) << "expected snoise to be defined exactly once in this file";
-    // Reconciled against the shader's four wind-path noise sites. A new site is a deliberate
-    // decision about whether it is seeded, so it should land here and be classified, not slip
-    // through a loop that only checks the sites that already existed.
-    ASSERT_EQ(noiseArgs.size(), 4u)
-        << "the number of snoise call sites changed; classify the new one as seeded or not";
-
-    size_t seededInArgument = 0;
-    size_t bareRunningPoint = 0;
-    for (const std::string& arg : noiseArgs)
-    {
-        if (Mentions(arg, "windSeedOffset"))
-            ++seededInArgument;
-        else if (Squash(arg) == "p")
-            ++bareRunningPoint;
-        else
-            ADD_FAILURE() << "snoise(" << Squash(arg)
-                          << ") samples the wind field without the authored seed offset, so this "
-                             "field is byte-identical on every terrain regardless of WindSeed";
-    }
-
-    EXPECT_EQ(seededInArgument, 3u)
-        << "expected the detail octave, the cross-wind deflection and the flutter phase to carry "
-           "the offset in their argument";
-    EXPECT_EQ(bareRunningPoint, 1u) << "expected exactly one site (the fBm octave) to sample a "
-                                       "point that was offset before the loop";
-
-    // The one site that does NOT carry the offset in its argument is only correct because sfbm
-    // offsets its parameter on the way in. Pin that, or the classification above becomes a licence
-    // to leave a bare snoise(p) unseeded.
-    EXPECT_TRUE(Mentions(src, "p += windSeedOffset("))
-        << "sfbm no longer offsets its sample point, so its octaves are unseeded";
+    // The shared gust function covers the broad and detail octaves. The other samples
+    // supply crosswind deflection and the flutter phase.
+    const CalleeSites noise = FindSites(src, "WindSimplexNoise2D");
+    ASSERT_EQ(noise.CallArgs.size(), 2u);
+    for (const std::string& arg : noise.CallArgs)
+        EXPECT_TRUE(Mentions(arg, "WindGustSeedOffset")) << "unseeded sample at " << Squash(arg);
 }
 
 // The deflection is the site the defect lived at, and it feeds BOTH the animated wind direction and
@@ -255,13 +219,13 @@ TEST(GrassWindSeedWiring, TheCrossWindDeflectionTakesTheSeedFromItsCaller)
     const CalleeSites deflect = FindSites(src, "windDeflectedDir");
     ASSERT_EQ(deflect.Definitions, 1u)
         << "expected windDeflectedDir to be defined exactly once in this file";
-    // Two callers: the animated field (sampleWindField) and the static resting lean
-    // (restingLeanDir). Both must pass the terrain's authored seed.
-    ASSERT_EQ(deflect.CallArgs.size(), 2u)
-        << "expected exactly the animated field and the resting lean to deflect the wind direction";
-    for (const std::string& call : deflect.CallArgs)
-        EXPECT_TRUE(Mentions(call, "GrassWindSeed"))
-            << "windDeflectedDir(" << Squash(call)
-            << ") does not pass the authored seed, so the resting lean and cross-wind direction are "
-               "identical on every terrain";
+    // The still pose has no volume. A volume supplies the seed for both its
+    // resting direction and its moving direction.
+    ASSERT_EQ(deflect.CallArgs.size(), 3u);
+    EXPECT_TRUE(Mentions(deflect.CallArgs[1], "seed"));
+    EXPECT_TRUE(Mentions(deflect.CallArgs[2], "seed"));
+    const auto weather = FindSites(src, "GrassWeatherResponse");
+    ASSERT_EQ(weather.CallArgs.size(), 2u);
+    EXPECT_TRUE(Mentions(weather.CallArgs.front(), "Seed"));
+    EXPECT_TRUE(Mentions(weather.CallArgs.back(), "Mode.w"));
 }

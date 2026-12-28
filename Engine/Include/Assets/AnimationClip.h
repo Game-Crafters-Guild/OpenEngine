@@ -13,7 +13,6 @@ namespace GameEngine
 using AnimPath          = ::GameEngine::Animation::AnimPath;
 using AnimInterp        = ::GameEngine::Animation::AnimInterp;
 using AnimTangentType   = ::GameEngine::Animation::AnimTangentType;
-using AnimExtrapolation = ::GameEngine::Animation::AnimExtrapolation;
 using AnimKeyframe      = ::GameEngine::Animation::AnimKeyframe;
 using AnimChannel       = ::GameEngine::Animation::AnimChannel;
 using AnimationClip     = ::GameEngine::Animation::AnimationClip;

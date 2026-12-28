@@ -31,7 +31,7 @@ public:
 
     /// The quality values as last set (not necessarily applied).
     const PlayerQualitySettings& GetQuality() const { return m_Quality; }
-    /// A size set and not yet applied, else the game window's size now, else the last applied size.
+    /// The values set and not yet applied, else the last applied values with the game window's size now.
     PlayerDisplaySettings GetDisplay() const;
 
     /// Store new values, each clamped and snapped by its row, MSAA samples to the device. A value
@@ -40,8 +40,8 @@ public:
     void SetQuality(const PlayerQualitySettings& quality);
     void SetDisplay(const PlayerDisplaySettings& display);
 
-    /// Send the values to the engine. Only the steps whose values changed run, and the window gets
-    /// a size only when one was set since the last Apply.
+    /// Send the values to the engine. Only the steps whose values changed run, and the display values
+    /// reach the window only when SetDisplay or ResetToDefaults gave some since the last Apply.
     void Apply();
 
     /// Quality values become the default preset's table and display values the shipped values.
@@ -72,7 +72,7 @@ private:
     PlayerQualitySettings m_AppliedQuality;
     // The display values of the last apply. A window target's own size wins over them.
     PlayerDisplaySettings m_Display;
-    // A display size set since the last apply, which Apply gives to the window.
+    // Display values set since the last apply, which Apply gives to the window and the loop.
     std::optional<PlayerDisplaySettings> m_WantedDisplay;
     PlayerQualitySettings m_ShippedQuality;
     PlayerDisplaySettings m_ShippedDisplay;

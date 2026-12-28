@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Platform/KeyStroke.h"
 #include "Platform/Toolbar.h"
 
 struct GLFWwindow;
@@ -33,6 +34,8 @@ class ClientToolbar final : public INativeToolbar
     std::optional<uint32_t> GetOpenMenu() const override { return m_OpenMenu; }
 
   private:
+    friend struct ClientToolbarTestAccess;
+
     struct Entry
     {
         std::string Title;
@@ -51,7 +54,9 @@ class ClientToolbar final : public INativeToolbar
     Menu* FindMenu(uint32_t menuId);
     void PopulatePopup(uint32_t menuId, uint32_t popupParent);
     void ClosePopup();
-    bool HandleKey(int key, int action, int mods);
+    // Alt with the first letter of a heading opens it, and the first letter of an item of the open menu runs it. Both
+    // are the letter that the keyboard prints.
+    bool HandleKey(const Platform::KeyStroke& stroke, int action, int mods);
     static void KeyCallback(GLFWwindow* window, int key, int scanCode, int action, int mods);
 
     Platform::Window* m_Window = nullptr;

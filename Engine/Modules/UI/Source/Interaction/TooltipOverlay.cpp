@@ -2,13 +2,14 @@
 
 #include "Logger/Logger.h"
 #include "UI/Controls/Label.h"
+#include "UI/Controls/PopoverArrow.h"
 #include "UI/ResolvedStyle.h"
 #include "UI/StyleProperties.h"
 #include "UI/UIElement.h"
 #include "UI/Internal/LayoutAccess.h"
 
 #include "UI/UIPrimitive.h"
-#include "../BubblePaint.h"
+#include "../BorderPaint.h"
 #include "../Layout/TooltipBubblePlacement.h"
 #include "../UIManager/UIManager_Internal.h"
 
@@ -30,11 +31,27 @@ constexpr float kArrowFillHeight = 8.0f; // the arrow's fill, from the bubble's 
 constexpr float kArrowFillBase = 9.0f;   // the fill's base on the bubble's edge
 constexpr float kEdgePad = 6.0f;         // the bubble's least distance from the window edge
 
-// The bubble's border on the edge the arrow sits on: the arrow's tip points away from that
-// edge. 0 when the bubble draws no border on that edge.
+// The bubble's edge that the arrow sits on: the arrow's tip points away from it.
+static BoxSide ArrowEdge(UI::ArrowDirection direction)
+{
+    switch (direction)
+    {
+    case UI::ArrowDirection::Down:
+        return BoxSide::Bottom;
+    case UI::ArrowDirection::Left:
+        return BoxSide::Left;
+    case UI::ArrowDirection::Right:
+        return BoxSide::Right;
+    case UI::ArrowDirection::Up:
+    default:
+        return BoxSide::Top;
+    }
+}
+
+// The bubble's border on the edge the arrow sits on. 0 when the bubble draws no border on that edge.
 static float FacingBorderWidth(const ResolvedStyle& style, UI::ArrowDirection direction)
 {
-    const BoxSide edge = UI::ArrowEdge(direction);
+    const BoxSide edge = ArrowEdge(direction);
     if (style.Visual.BorderStyle == BorderStyle::None || (BorderSideColor(style.Visual.BorderColor, edge) >> 24) == 0)
         return 0.0f;
     return BorderSideWidth(style.Layout.BorderWidth, edge);
@@ -122,24 +139,24 @@ static void ShiftLayoutSubtree(UIElement* el, float dx, float dy)
 
 void TooltipOverlay::ResetIfDetached()
 {
-    if (m_Wrapper && m_Wrapper->GetParent() == nullptr)
-    {
-        m_Wrapper  = nullptr;
-        m_Tooltip  = nullptr;
-        m_Label    = nullptr;
-        m_TemplateParts.clear();
-        m_TemplateClasses.clear();
-        m_TemplateSourceId = 0;
-        m_FailedTemplateSourceId = 0;
-        m_SourceStylesheets.clear();
-        m_LastText.clear();
-        m_Visible   = false;
-        m_WarmingUp = false;
-        m_HasShownTooltip = false;
-        m_HasArrow  = false;
-        m_Parked    = false;
-        m_HasLastPlaced = false;
-    }
+    const UIElement* wrapper = m_Wrapper.Get();
+    if (wrapper && wrapper->GetParent())
+        return;
+    m_Wrapper = {};
+    m_Tooltip = {};
+    m_Label = {};
+    m_Arrow = {};
+    m_TemplateParts.clear();
+    m_TemplateClasses.clear();
+    m_TemplateSourceId = 0;
+    m_FailedTemplateSourceId = 0;
+    m_SourceStylesheets.clear();
+    m_LastText.clear();
+    m_Visible = false;
+    m_WarmingUp = false;
+    m_HasShownTooltip = false;
+    m_Parked = false;
+    m_HasLastPlaced = false;
 }
 
 void TooltipOverlay::EnsureElements(UIElement* root)
@@ -147,22 +164,24 @@ void TooltipOverlay::EnsureElements(UIElement* root)
     if (!root)
         return;
 
-    if (m_Wrapper)
+    if (m_Wrapper.Get())
         return;
 
-    if (UIElement* existing = root->FindById("ui-tooltip-wrapper"_sid))
+    UIElement* wrapper = root->FindById("ui-tooltip-wrapper"_sid);
+    UIElement* tooltip = nullptr;
+    if (wrapper)
     {
-        m_Wrapper = existing;
-        m_Tooltip = m_Wrapper->FindById("ui-tooltip"_sid);
-        m_Label   = dynamic_cast<Label*>(m_Wrapper->FindById("ui-tooltip-text"_sid));
+        tooltip = wrapper->FindById("ui-tooltip"_sid);
+        m_Label = UIElement::MakeWeakRef(dynamic_cast<Label*>(wrapper->FindById("ui-tooltip-text"_sid)));
+        m_Arrow = UIElement::MakeWeakRef(dynamic_cast<PopoverArrow*>(wrapper->FindById("ui-tooltip-arrow"_sid)));
         // The wrapper holds only the sheets a source document lent it.
-        m_SourceStylesheets = m_Wrapper->GetStylesheets();
+        m_SourceStylesheets = wrapper->GetStylesheets();
     }
     else
     {
-        auto wrapper = std::make_unique<UIElement>();
-        wrapper->SetId("ui-tooltip-wrapper");
-        wrapper->AddClass("tooltip-wrapper");
+        auto container = std::make_unique<UIElement>();
+        container->SetId("ui-tooltip-wrapper");
+        container->AddClass("tooltip-wrapper");
 
         auto tip = std::make_unique<UIElement>();
         tip->SetId("ui-tooltip");
@@ -171,15 +190,25 @@ void TooltipOverlay::EnsureElements(UIElement* root)
         auto lbl = std::make_unique<Label>();
         lbl->SetId("ui-tooltip-text");
         lbl->AddClass("tooltip-text");
-        m_Label = lbl.get();
+        m_Label = UIElement::MakeWeakRef(lbl.get());
         tip->AddChild(std::move(lbl));
 
-        m_Tooltip = tip.get();
-        wrapper->AddChild(std::move(tip));
+        // The arrow, a part of the bubble's joined shape; PlaceArrow places it on the edge that faces
+        // the source. It shows from the start, with no size until then, so its first placement paints.
+        auto arrow = std::make_unique<PopoverArrow>();
+        arrow->SetId("ui-tooltip-arrow");
+        arrow->Style().Set(Style::Position, PositionType::Absolute);
+        m_Arrow = UIElement::MakeWeakRef(arrow.get());
+        tip->AddChild(std::move(arrow));
 
-        m_Wrapper = wrapper.get();
-        root->AddChild(std::move(wrapper));
+        tooltip = tip.get();
+        container->AddChild(std::move(tip));
+
+        wrapper = container.get();
+        root->AddChild(std::move(container));
     }
+    m_Wrapper = UIElement::MakeWeakRef(wrapper);
+    m_Tooltip = UIElement::MakeWeakRef(tooltip);
 
     // One-shot constant styles, applied on creation and adoption alike.
     // Re-applying these every frame would dirty the wrapper and force a
@@ -188,8 +217,8 @@ void TooltipOverlay::EnsureElements(UIElement* root)
     // Overlay ordering, rather than local z-index, decides precedence once
     // a dropdown/modal escapes its panel stacking context, so hover help
     // lives on the final system layer.
-    m_Wrapper->SetOverlayLayer(OverlayLayer::HoverTooltip);
-    m_Wrapper->Style()
+    wrapper->SetOverlayLayer(OverlayLayer::HoverTooltip);
+    wrapper->Style()
         .Set(Style::Position, PositionType::Absolute)
         .Set(Style::PointerEvents, false)
         .Set(Style::ZIndex, 9600);
@@ -200,18 +229,20 @@ void TooltipOverlay::EnsureElements(UIElement* root)
     // UIManager host gets sane wrapping. The label must NOT carry a percent
     // width: it would resolve against the pre-clamp available width and let
     // the text escape the bubble.
-    if (m_Tooltip)
-        m_Tooltip->Style().Set(Style::MaxWidth, StyleLength::Px(kMaxTooltipWidth));
+    if (tooltip)
+        tooltip->Style().Set(Style::MaxWidth, StyleLength::Px(kMaxTooltipWidth));
 }
 
 void TooltipOverlay::ParkOffscreen()
 {
-    if (!m_Wrapper)
+    UIElement* wrapper = m_Wrapper.Get();
+    if (!wrapper)
         return;
-    m_HasArrow = false;
+    // A parked bubble takes new content and a new size; its arrow stays within the bubble's edge
+    // (PopoverArrow::PointAt), so it touches the bubble at every size.
     if (m_Parked)
         return;
-    m_Wrapper->Style()
+    wrapper->Style()
         .Set(Style::Display, DisplayMode::Flex)
         .Set(Style::PositionLeft, StyleLength::Px(-9999.0f))
         .Set(Style::PositionTop,  StyleLength::Px(-9999.0f));
@@ -231,9 +262,10 @@ void TooltipOverlay::BeginShow(const UIElement* source)
 // a document's .tooltip rule and the classes of its templates reach the bubble.
 void TooltipOverlay::AdoptSourceStylesheets(const UIElement* source)
 {
-    if (!m_Wrapper)
+    UIElement* wrapper = m_Wrapper.Get();
+    if (!wrapper)
         return;
-    const UIElement* root = m_Wrapper->GetParent();
+    const UIElement* root = wrapper->GetParent();
     std::vector<StylesheetHandle> sheets;
     for (const UIElement* element = source; element && element != root; element = element->GetDfsParent())
     {
@@ -243,32 +275,33 @@ void TooltipOverlay::AdoptSourceStylesheets(const UIElement* source)
     if (sheets == m_SourceStylesheets)
         return;
     for (const StylesheetHandle& sheet : m_SourceStylesheets)
-        m_Wrapper->RemoveStylesheet(sheet);
+        wrapper->RemoveStylesheet(sheet);
     for (const StylesheetHandle& sheet : sheets)
-        m_Wrapper->AddStylesheet(sheet);
+        wrapper->AddStylesheet(sheet);
     m_SourceStylesheets = std::move(sheets);
 }
 
 TooltipOverlay::ContentUpdate TooltipOverlay::UpdateContent(const TooltipContent& content)
 {
-    if (!m_Tooltip || !m_Label)
+    UIElement* tooltip = m_Tooltip.Get();
+    Label* label = m_Label.Get();
+    if (!tooltip || !label)
         return ContentUpdate::Failed;
     if (content.Template)
-        return MountTemplate(*content.Source, *content.Template);
+        return MountTemplate(*tooltip, *label, *content.Source, *content.Template);
 
     const bool wasTemplate = m_TemplateSourceId != 0;
     UnmountTemplate();
     if (!wasTemplate && m_LastText == *content.Text)
         return ContentUpdate::Unchanged;
     m_LastText = *content.Text;
-    m_Label->SetText(m_LastText);
+    label->SetText(m_LastText);
     m_WarmingUp = false;
     m_Visible   = false;
-    m_HasArrow  = false;
     return ContentUpdate::Changed;
 }
 
-TooltipOverlay::ContentUpdate TooltipOverlay::MountTemplate(UIElement& source,
+TooltipOverlay::ContentUpdate TooltipOverlay::MountTemplate(UIElement& tooltip, Label& label, UIElement& source,
                                                             const UIElement::TooltipTemplate& tooltipTemplate)
 {
     const uint64_t sourceId = source.GetInstanceId();
@@ -281,14 +314,13 @@ TooltipOverlay::ContentUpdate TooltipOverlay::MountTemplate(UIElement& source,
     m_LastText.clear();
     m_WarmingUp = false;
     m_Visible   = false;
-    m_HasArrow  = false;
 
     // The layout's children join the bubble after the label, and its root's classes join the
     // bubble's, so a document can style the bubble of one template apart from the others.
-    const size_t firstPart = m_Tooltip->GetChildren().size();
-    const std::vector<std::string> classesBefore = m_Tooltip->GetClasses();
-    UIManager* ui = m_Tooltip->GetOwnerManager();
-    if (!ui || !ui->InstantiateLayoutChildrenFromAssetPath(m_Tooltip, tooltipTemplate.LayoutPath))
+    const size_t firstPart = tooltip.GetChildren().size();
+    const std::vector<std::string> classesBefore = tooltip.GetClasses();
+    UIManager* ui = tooltip.GetOwnerManager();
+    if (!ui || !ui->InstantiateLayoutChildrenFromAssetPath(&tooltip, tooltipTemplate.LayoutPath))
     {
         m_FailedTemplateSourceId = sourceId;
         if (m_FailedTemplatePath != tooltipTemplate.LayoutPath)
@@ -302,14 +334,14 @@ TooltipOverlay::ContentUpdate TooltipOverlay::MountTemplate(UIElement& source,
         return ContentUpdate::Failed;
     }
 
-    for (size_t i = firstPart; i < m_Tooltip->GetChildren().size(); ++i)
-        m_TemplateParts.push_back(m_Tooltip->GetChildren()[i].get());
-    m_Label->Style().Set(Style::Display, DisplayMode::None);
+    for (size_t i = firstPart; i < tooltip.GetChildren().size(); ++i)
+        m_TemplateParts.push_back(UIElement::MakeWeakRef(tooltip.GetChildren()[i].get()));
+    label.Style().Set(Style::Display, DisplayMode::None);
     m_TemplateSourceId = sourceId;
     if (tooltipTemplate.Binder)
-        tooltipTemplate.Binder(*m_Tooltip);
+        tooltipTemplate.Binder(tooltip);
     // The classes that the layout's root and the binder add leave with the template.
-    for (const std::string& name : m_Tooltip->GetClasses())
+    for (const std::string& name : tooltip.GetClasses())
     {
         if (std::find(classesBefore.begin(), classesBefore.end(), name) == classesBefore.end())
             m_TemplateClasses.push_back(name);
@@ -321,14 +353,18 @@ void TooltipOverlay::UnmountTemplate()
 {
     if (m_TemplateSourceId == 0)
         return;
-    for (UIElement* part : m_TemplateParts)
-        m_Tooltip->RemoveChild(part);
-    for (const std::string& name : m_TemplateClasses)
-        m_Tooltip->RemoveClass(name);
+    if (UIElement* tooltip = m_Tooltip.Get())
+    {
+        for (const UIElement::WeakRef<>& part : m_TemplateParts)
+            tooltip->RemoveChild(part.Get());
+        for (const std::string& name : m_TemplateClasses)
+            tooltip->RemoveClass(name);
+    }
     m_TemplateParts.clear();
     m_TemplateClasses.clear();
     m_TemplateSourceId = 0;
-    m_Label->Style().Set(Style::Display, DisplayMode::Flex);
+    if (Label* label = m_Label.Get())
+        label->Style().Set(Style::Display, DisplayMode::Flex);
 }
 
 // True when a child of `element` is a popup on an overlay layer that shows now, as a dropdown's open list is.
@@ -388,14 +424,16 @@ TooltipOverlay::TooltipContent TooltipOverlay::FindTooltip(UIElement* element)
 
 void TooltipOverlay::PlaceTooltip(UIElement* root, UIElement* source, float mouseX, float mouseY)
 {
-    if (!m_Wrapper || !m_Tooltip || !root)
+    UIElement* wrapper = m_Wrapper.Get();
+    const UIElement* tooltip = m_Tooltip.Get();
+    if (!wrapper || !tooltip || !root)
         return;
 
     const float vpW = root->GetLayoutWidth();
     const float vpH = root->GetLayoutHeight();
-    const float tipW = m_Tooltip->GetLayoutWidth();
-    const float tipH = m_Tooltip->GetLayoutHeight();
-    const ResolvedStyle& style = m_Tooltip->GetResolvedStyle();
+    const float tipW = tooltip->GetLayoutWidth();
+    const float tipH = tooltip->GetLayoutHeight();
+    const ResolvedStyle& style = tooltip->GetResolvedStyle();
 
     constexpr float kGapAbove = 10.0f; // extra gap above the cursor when there is no source element
 
@@ -428,14 +466,14 @@ void TooltipOverlay::PlaceTooltip(UIElement* root, UIElement* source, float mous
     const float finalY = std::round(placed.Position.Y);
     // An anchored bubble's arrow lines up with the source along the anchor's facing edge: in a
     // grid of tiles it shows the source's column or row, and the source's hover style shows the tile.
-    PlaceArrow(ArrowDirectionFor(placed.Side), placed.ArrowAim, finalX, finalY, tipW, tipH);
+    PlaceArrow(style, ArrowDirectionFor(placed.Side), placed.ArrowAim, finalX, finalY, tipW, tipH);
 
     // Skip the Set chain when nothing actually moved. Re-applying the same
     // Display/Position values would dirty the wrapper every frame.
     if (!m_Parked && m_HasLastPlaced && finalX == m_LastPlacedX && finalY == m_LastPlacedY)
         return;
 
-    m_Wrapper->Style()
+    wrapper->Style()
         .Set(Style::Display, DisplayMode::Flex)
         .Set(Style::PositionLeft, StyleLength::Px(finalX))
         .Set(Style::PositionTop,  StyleLength::Px(finalY));
@@ -444,83 +482,46 @@ void TooltipOverlay::PlaceTooltip(UIElement* root, UIElement* source, float mous
     m_LastPlacedY = finalY;
     m_HasLastPlaced = true;
 
-    const float curX = m_Wrapper->GetLayoutX();
-    const float curY = m_Wrapper->GetLayoutY();
-    ShiftLayoutSubtree(m_Wrapper, finalX - curX, finalY - curY);
+    const float curX = wrapper->GetLayoutX();
+    const float curY = wrapper->GetLayoutY();
+    ShiftLayoutSubtree(wrapper, finalX - curX, finalY - curY);
 }
 
-void TooltipOverlay::PlaceArrow(UI::ArrowDirection direction, float anchor, float bubbleX, float bubbleY,
-                                float bubbleW, float bubbleH)
+void TooltipOverlay::PlaceArrow(const ResolvedStyle& style, UI::ArrowDirection direction, float anchor, float bubbleX,
+                                float bubbleY, float bubbleW, float bubbleH)
 {
-    const ResolvedStyle& style = m_Tooltip->GetResolvedStyle();
+    PopoverArrow* arrow = m_Arrow.Get();
+    if (!arrow)
+        return;
     const CornerRadiiTLTRBRBL radii = UsedBorderRadius(style.Visual, bubbleW, bubbleH);
-    // The border triangle's base reaches across the bubble's border (UI::MakePointerArrow),
-    // where the arrow is widest.
-    const float border = FacingBorderWidth(style, direction);
-    const ArrowSize size = ArrowSizeForBorder(border);
-    const float halfBase = size.BaseWidth * 0.5f * (size.Height + border) / size.Height;
-    Mathematics::Vector2 tip;
+    const ArrowSize size = ArrowSizeForBorder(FacingBorderWidth(style, direction));
+    // The arrow is widest at its base, on the bubble's outer edge.
+    const float halfBase = size.BaseWidth * 0.5f;
+    // The tip's place along the bubble's edge, from its left or top outer edge, with the base clear of
+    // the rounded corners.
+    float along = 0.0f;
     switch (direction)
     {
     case UI::ArrowDirection::Down:
-        tip = {ClampAlongEdge(anchor, bubbleX, bubbleW, radii.BottomLeft.X, radii.BottomRight.X, halfBase),
-               bubbleY + bubbleH + size.Height};
+        along = ClampAlongEdge(anchor, bubbleX, bubbleW, radii.BottomLeft.X, radii.BottomRight.X, halfBase) - bubbleX;
         break;
     case UI::ArrowDirection::Left:
-        tip = {bubbleX - size.Height,
-               ClampAlongEdge(anchor, bubbleY, bubbleH, radii.TopLeft.Y, radii.BottomLeft.Y, halfBase)};
+        along = ClampAlongEdge(anchor, bubbleY, bubbleH, radii.TopLeft.Y, radii.BottomLeft.Y, halfBase) - bubbleY;
         break;
     case UI::ArrowDirection::Right:
-        tip = {bubbleX + bubbleW + size.Height,
-               ClampAlongEdge(anchor, bubbleY, bubbleH, radii.TopRight.Y, radii.BottomRight.Y, halfBase)};
+        along = ClampAlongEdge(anchor, bubbleY, bubbleH, radii.TopRight.Y, radii.BottomRight.Y, halfBase) - bubbleY;
         break;
     case UI::ArrowDirection::Up:
     default:
-        tip = {ClampAlongEdge(anchor, bubbleX, bubbleW, radii.TopLeft.X, radii.TopRight.X, halfBase),
-               bubbleY - size.Height};
+        along = ClampAlongEdge(anchor, bubbleX, bubbleW, radii.TopLeft.X, radii.TopRight.X, halfBase) - bubbleX;
         break;
     }
-    if (!m_HasArrow || direction != m_ArrowDirection || !(tip == m_ArrowTip))
-        m_ArrowChanged = true;
-    m_ArrowTip = tip;
-    m_ArrowDirection = direction;
-    m_HasArrow = true;
-}
-
-bool TooltipOverlay::ConsumeArrowChange()
-{
-    const bool changed = m_ArrowChanged;
-    m_ArrowChanged = false;
-    return changed;
-}
-
-void TooltipOverlay::EmitArrowPrimitives(std::vector<UI::UIPrimitive>& prims, float opacity, float contentScale) const
-{
-    if (!m_HasArrow || !m_Visible || !m_Tooltip)
-        return;
-    // Don't emit the arrow if the tooltip body hasn't been measured yet.
-    if (m_Tooltip->GetLayoutWidth() <= 0.0f || m_Tooltip->GetLayoutHeight() <= 0.0f)
-        return;
-
-    const float cs = (contentScale > 0.0f) ? contentScale : 1.0f;
-    const ResolvedStyle& style = m_Tooltip->GetResolvedStyle();
-    UI::PointerArrow arrow;
-    arrow.Tip = m_ArrowTip * cs;
-    arrow.Direction = m_ArrowDirection;
-    const float border = FacingBorderWidth(style, m_ArrowDirection);
-    const ArrowSize size = ArrowSizeForBorder(border);
-    arrow.BaseWidth = size.BaseWidth * cs;
-    arrow.Height = size.Height * cs;
-    arrow.FillColor = UI::PackFromARGB(style.Visual.BackgroundColor);
-    arrow.BorderColor = UI::PackFromARGB(BorderSideColor(style.Visual.BorderColor, UI::ArrowEdge(m_ArrowDirection)));
-    arrow.BorderWidth = border * cs;
-    const UI::PointerArrowPrimitives triangles = UI::MakePointerArrow(arrow);
-    for (uint32_t i = 0; i < triangles.Count; ++i)
-    {
-        UI::UIPrimitive triangle = triangles.Triangles[i];
-        UI::SetOpacity(triangle, opacity);
-        prims.push_back(triangle);
-    }
+    const bool alongX = direction == UI::ArrowDirection::Up || direction == UI::ArrowDirection::Down;
+    arrow->SetSide(direction);
+    arrow->SetSize(alongX ? Mathematics::Vector2{size.BaseWidth, size.Height}
+                          : Mathematics::Vector2{size.Height, size.BaseWidth});
+    // The bubble shows this frame, after the layout: PointAt moves the arrow's laid-out box at once.
+    arrow->PointAt(along);
 }
 
 void TooltipOverlay::Update(UIElement* root, UIElement* hovered, float mouseX, float mouseY, float time)
@@ -542,7 +543,6 @@ void TooltipOverlay::Update(UIElement* root, UIElement* hovered, float mouseX, f
         {
             m_LastVisibleTime = time;
             m_Visible = false;
-            m_HasArrow = false;
             // Park offscreen (keep Display::Flex) so Yoga continues to measure
             // the wrapper. This ensures dimensions are valid when the next
             // tooltip needs to hop-show immediately.
@@ -580,8 +580,9 @@ void TooltipOverlay::Update(UIElement* root, UIElement* hovered, float mouseX, f
         {
             // Show immediately during hop if the wrapper has valid dimensions.
             // If not (was Display::None), park for 1 frame so Yoga measures.
-            const float cw = m_Tooltip ? m_Tooltip->GetLayoutWidth() : 0.0f;
-            const float ch = m_Tooltip ? m_Tooltip->GetLayoutHeight() : 0.0f;
+            const UIElement* tooltip = m_Tooltip.Get();
+            const float cw = tooltip ? tooltip->GetLayoutWidth() : 0.0f;
+            const float ch = tooltip ? tooltip->GetLayoutHeight() : 0.0f;
             if (cw > 0.0f && ch > 0.0f)
             {
                 m_Visible = true;
@@ -597,11 +598,7 @@ void TooltipOverlay::Update(UIElement* root, UIElement* hovered, float mouseX, f
         }
 
         m_WarmingUp      = false;
-        if (m_Visible)
-        {
-            m_Visible = false;
-            m_HasArrow = false;
-        }
+        m_Visible = false;
         ParkOffscreen();
         return;
     }
@@ -623,8 +620,9 @@ void TooltipOverlay::Update(UIElement* root, UIElement* hovered, float mouseX, f
         return;
     }
 
-    const float curW = m_Wrapper ? m_Wrapper->GetLayoutWidth()  : 0.0f;
-    const float curH = m_Wrapper ? m_Wrapper->GetLayoutHeight() : 0.0f;
+    const UIElement* wrapper = m_Wrapper.Get();
+    const float curW = wrapper ? wrapper->GetLayoutWidth() : 0.0f;
+    const float curH = wrapper ? wrapper->GetLayoutHeight() : 0.0f;
 
     if (curW <= 0.0f || curH <= 0.0f || m_WarmingUp)
     {
@@ -685,8 +683,9 @@ bool TooltipOverlay::UpdatePinned(UIElement* root)
     m_HoverStartTime = 0.0f;
     m_MiddleMousePending = false;
     // New content parks for one frame: it measures before the bubble is placed.
-    if (UpdateContent(content) != ContentUpdate::Unchanged || !m_Tooltip || m_Tooltip->GetLayoutWidth() <= 0.0f ||
-        m_Tooltip->GetLayoutHeight() <= 0.0f)
+    const bool contentChanged = UpdateContent(content) != ContentUpdate::Unchanged;
+    const UIElement* tooltip = m_Tooltip.Get();
+    if (contentChanged || !tooltip || tooltip->GetLayoutWidth() <= 0.0f || tooltip->GetLayoutHeight() <= 0.0f)
     {
         ParkOffscreen();
         return true;
@@ -717,7 +716,6 @@ void TooltipOverlay::Hide()
     m_Visible            = false;
     m_WarmingUp          = false;
     m_MiddleMousePending = false;
-    m_HasArrow           = false;
     ParkOffscreen();
 }
 

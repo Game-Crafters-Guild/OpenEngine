@@ -1,6 +1,7 @@
 #include "EditorContextMenu/InterceptableContextMenu.h"
 
 #include "EditorContextMenu/ContextMenuBackendPolicy.h"
+#include "UI/HandlerFaultGuard.h"
 
 #include <cassert>
 #include <thread>
@@ -189,8 +190,18 @@ bool InterceptableContextMenu::AddSearchField(uint32_t parentId, const std::stri
 
 void InterceptableContextMenu::SetCommandHandler(CommandCallback cb)
 {
-    m_CommandHandler = cb;
-    m_Inner->SetCommandHandler(std::move(cb));
+    // Every backend and the automation's capture run the command under the UI fault guard, so a
+    // command that throws is reported and the menu still closes.
+    if (cb)
+    {
+        m_CommandHandler = [command = std::move(cb)](uint32_t commandId)
+        { UI::InvokeHandlerGuarded(UI::HandlerSite{.Boundary = "menu command"}, command, commandId); };
+    }
+    else
+    {
+        m_CommandHandler = nullptr;
+    }
+    m_Inner->SetCommandHandler(m_CommandHandler);
 }
 
 void InterceptableContextMenu::SetCloseHandler(std::function<void()> cb)

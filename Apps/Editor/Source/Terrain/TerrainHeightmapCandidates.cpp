@@ -4,7 +4,7 @@
 #include "Assets/AssetRegistry.h"
 #include "TerrainECS/RawHeightmap.h"
 #include "TerrainECS/TerrainService.h"
-#include "Types/StringUtils.h"
+#include "Types/PathUtils.h"
 #include "UI/AssetField.h"
 
 #include <climits>
@@ -89,7 +89,7 @@ AssetSearchProvider::Listing TerrainHeightmapCandidates::Describe(const AssetInd
 // A raw file records no grid: the grid comes from its size and its Samples X and Samples Z.
 AssetSearchProvider::Listing TerrainHeightmapCandidates::DescribeRaw(const AssetIndexRecord& record) const
 {
-    const bool floatSamples = ToLowerAscii(record.Path.extension().string()) == ".r32";
+    const bool floatSamples = LowerCaseExtension(record.Path) == ".r32";
     const std::size_t bytesPerSample = floatSamples ? sizeof(float) : sizeof(uint16_t);
     const std::string sampleType = FormatSampleType(static_cast<uint32_t>(bytesPerSample * CHAR_BIT));
     TerrainECS::RawHeightmapLayout declared;
@@ -109,7 +109,7 @@ AssetSearchProvider::Listing TerrainHeightmapCandidates::DescribeRaw(const Asset
 std::optional<Image::ImageHeader> TerrainHeightmapCandidates::CachedHeader(const AssetIndexRecord& record)
 {
     std::lock_guard lock(m_HeadersMutex);
-    const HeaderEntry* entry = m_Headers.Find(record.Path.generic_string());
+    const HeaderEntry* entry = m_Headers.Find(record.Path.Key());
     if (!entry || entry->LastModified != record.LastModified)
         return std::nullopt;
     return entry->Header;
@@ -120,7 +120,7 @@ Image::ImageHeader TerrainHeightmapCandidates::ReadHeader(const AssetIndexRecord
 {
     const Image::ImageHeader header = Image::ReadImageHeader(record.Path);
     std::lock_guard lock(m_HeadersMutex);
-    m_Headers.InsertOrAssign(record.Path.generic_string(), {record.LastModified, header});
+    m_Headers.InsertOrAssign(record.Path.Key(), {record.LastModified, header});
     return header;
 }
 

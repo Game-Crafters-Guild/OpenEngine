@@ -30,6 +30,7 @@ using GameEngine::Mathematics::WorldRay;
 using GameEngine::Scene::MarchTerrainSurface;
 using GameEngine::Scene::RaycastTerrain;
 using GameEngine::Scene::SolvePlanetSurfaceHit;
+using GameEngine::Scene::TerrainPickHeights;
 using GameEngine::Scene::TerrainPickHit;
 
 namespace
@@ -122,6 +123,112 @@ TEST(TerrainPickingRay, RespectsTMaxCap)
     EXPECT_FALSE(MarchTerrainSurface(ray, kAabbMin, kAabbMax, 500.0f, FlatSurface, t, pos));
 }
 
+// ---- A vertical ray reads the one height under it ----
+
+namespace
+{
+// A box 64 m x 64 m wide from -50 m to 450 m. Its ground stands at 20 m + x / 4, with a hole and a spike above
+// the box's lid.
+constexpr float kReliefHalfExtent = 32.0f;
+constexpr float kReliefFloor = -50.0f;
+constexpr float kReliefLid = 450.0f;
+constexpr float kReliefHoleX = -16.0f;
+constexpr float kReliefSpikeX = 16.0f;
+const Vector3 kReliefBoxMin(-kReliefHalfExtent, kReliefFloor, -kReliefHalfExtent);
+const Vector3 kReliefBoxMax(kReliefHalfExtent, kReliefLid, kReliefHalfExtent);
+
+// The ground of the relief box, which counts the heights read from it.
+struct CountedReliefGround
+{
+    int Samples = 0;
+
+    bool operator()(float x, float z, float& outY)
+    {
+        ++Samples;
+        if (std::abs(x) > kReliefHalfExtent || std::abs(z) > kReliefHalfExtent || x == kReliefHoleX)
+            return false;
+        outY = x == kReliefSpikeX ? 600.0f : 20.0f + 0.25f * x;
+        return true;
+    }
+};
+
+struct VerticalRayCase
+{
+    const char* Name;
+    float X;
+    float Y;
+    float DirectionY;
+    float MaxDistance;
+    bool Hit;
+};
+
+constexpr VerticalRayCase kVerticalRayCases[] = {
+    {"down onto the ground", 0.0f, 100.0f, -1.0f, 1000.0f, true},
+    {"down from above the box", 0.0f, 2000.0f, -1.0f, 10000.0f, true},
+    {"down with a direction of length 2", 0.0f, 100.0f, -2.0f, 1000.0f, true},
+    {"down from under the ground", 0.0f, 0.0f, -1.0f, 1000.0f, true},
+    {"down from under the box", 0.0f, -80.0f, -1.0f, 1000.0f, false},
+    {"down onto ground above the box's lid", kReliefSpikeX, 1000.0f, -1.0f, 1000.0f, true},
+    {"down onto ground past the distance limit", 0.0f, 100.0f, -1.0f, 79.0f, false},
+    {"down on the footprint's edge", kReliefHalfExtent, 100.0f, -1.0f, 1000.0f, true},
+    {"down beside the footprint", kReliefHalfExtent + 1.0f, 100.0f, -1.0f, 1000.0f, false},
+    {"down into a hole", kReliefHoleX, 100.0f, -1.0f, 1000.0f, false},
+    {"up from above the ground", 0.0f, 100.0f, 1.0f, 1000.0f, false},
+    {"up from under the ground", 0.0f, 0.0f, 1.0f, 1000.0f, true},
+    {"up from under the box", 0.0f, -80.0f, 1.0f, 1000.0f, true},
+};
+} // namespace
+
+// A vertical ray answers as the march does, from at most one height. The march's answer comes from the same ray
+// with a slope of 1e-7 along z, where the ground is level: it stays within 0.2 mm of the vertical one.
+TEST(TerrainPickingRay, AVerticalRayAnswersAsTheMarchDoesFromOneHeight)
+{
+    // The march halves its bracket down to its span over 131,072, and the span is at most the box's height.
+    constexpr float kMarchError = (kReliefLid - kReliefFloor) / 131072.0f;
+    for (const VerticalRayCase& test : kVerticalRayCases)
+    {
+        SCOPED_TRACE(test.Name);
+        const Vector3 origin(test.X, test.Y, 0.0f);
+        CountedReliefGround directGround;
+        float directT = 0.0f;
+        Vector3 directPos{};
+        const bool directHit =
+            MarchTerrainSurface(Ray3D{origin, Vector3(0.0f, test.DirectionY, 0.0f)}, kReliefBoxMin, kReliefBoxMax,
+                                test.MaxDistance, directGround, directT, directPos);
+        CountedReliefGround marchedGround;
+        float marchedT = 0.0f;
+        Vector3 marchedPos{};
+        const bool marchedHit =
+            MarchTerrainSurface(Ray3D{origin, Vector3(0.0f, test.DirectionY, 1.0e-7f)}, kReliefBoxMin, kReliefBoxMax,
+                                test.MaxDistance, marchedGround, marchedT, marchedPos);
+
+        EXPECT_EQ(marchedHit, test.Hit) << "the march's answer changed: the case is void";
+        EXPECT_EQ(directHit, test.Hit);
+        EXPECT_LE(directGround.Samples, 1);
+        if (!directHit || !marchedHit)
+            continue;
+        EXPECT_GT(marchedGround.Samples, 1) << "the reference ray did not march: the case is void";
+        EXPECT_NEAR(directT, marchedT, kMarchError);
+        EXPECT_NEAR(directPos.x, marchedPos.x, kMarchError);
+        EXPECT_NEAR(directPos.y, marchedPos.y, kMarchError * std::abs(test.DirectionY));
+        EXPECT_NEAR(directPos.z, marchedPos.z, kMarchError);
+    }
+}
+
+// A ray that leans along X alone is not vertical: it hits the slope where it meets it, not the height under its origin.
+TEST(TerrainPickingRay, ARayThatLeansAlongOneAxisHitsTheGroundItMovesOver)
+{
+    // From (0, 100) the ray meets the ground 20 m + x / 4 where 100 - t = 20 + 0.025 t. The ground under its origin
+    // is at t = 80.
+    constexpr float kMeetsAt = 80.0f / 1.025f;
+    CountedReliefGround ground;
+    float t = 0.0f;
+    Vector3 pos{};
+    ASSERT_TRUE(MarchTerrainSurface(Ray3D{Vector3(0.0f, 100.0f, 0.0f), Vector3(0.1f, -1.0f, 0.0f)}, kReliefBoxMin,
+                                    kReliefBoxMax, 1000.0f, ground, t, pos));
+    EXPECT_NEAR(t, kMeetsAt, 0.01f);
+}
+
 // ---- RaycastTerrain (world-level) domain filtering ----
 //
 // A spherical (planet) terrain can retain a residual heightfield (e.g. after a live
@@ -189,7 +296,7 @@ TEST(TerrainPickingRay, PlanarTerrainWithHeightfieldIsPickable)
 
     const WorldRay ray = MakeWorldRay(Vector3(0.0f, 100.0f, 0.0f), Vector3(0.0f, -1.0f, 0.0f));
     TerrainPickHit hit{};
-    ASSERT_TRUE(RaycastTerrain(ray, world, 1000.0f, hit));
+    ASSERT_TRUE(RaycastTerrain(ray, world, 1000.0f, TerrainPickHeights::Finest, hit));
     EXPECT_EQ(hit.Entity, entity);
     EXPECT_NEAR(hit.Point.Y, 0.0f, 0.1f); // flat zero-filled heightfield
 }
@@ -243,7 +350,7 @@ TEST(TerrainPickingRay, PlanarPickFindsGroundLoweredBelowTheEntityOrigin)
 
     const WorldRay ray = MakeWorldRay(Vector3(0.0f, 100.0f, 0.0f), Vector3(0.0f, -1.0f, 0.0f));
     TerrainPickHit hit{};
-    ASSERT_TRUE(RaycastTerrain(ray, world, 1000.0f, hit))
+    ASSERT_TRUE(RaycastTerrain(ray, world, 1000.0f, TerrainPickHeights::Finest, hit))
         << "ground lowered below the entity origin reported a silent miss";
     EXPECT_EQ(hit.Entity, entity);
     EXPECT_NEAR(hit.Point.Y, surfaceY, 0.1f);
@@ -264,7 +371,7 @@ TEST(TerrainPickingRay, PlanarPickFindsGroundRaisedAboveTheHeightScaleCeiling)
 
     const WorldRay ray = MakeWorldRay(Vector3(0.0f, 100.0f, 0.0f), Vector3(0.0f, -1.0f, 0.0f));
     TerrainPickHit hit{};
-    ASSERT_TRUE(RaycastTerrain(ray, world, 1000.0f, hit));
+    ASSERT_TRUE(RaycastTerrain(ray, world, 1000.0f, TerrainPickHeights::Finest, hit));
     EXPECT_EQ(hit.Entity, entity);
     EXPECT_NEAR(hit.Point.Y, surfaceY, 0.1f)
         << "the cast answered with the slab lid, not the ground the renderer draws";
@@ -312,10 +419,34 @@ TEST(TerrainPickingRay, PlanarPickFindsGroundUnderAHeightOffsetVolumeAtSceneScal
     // probes 1000 m down (SplineSurfaceConform's kConformRayLift / kConformRayMaxDistance).
     const WorldRay ray = MakeWorldRay(Vector3(10.0f, 6.0f + 100.0f, -20.0f), Vector3(0.0f, -1.0f, 0.0f));
     TerrainPickHit hit{};
-    ASSERT_TRUE(RaycastTerrain(ray, world, 1000.0f, hit))
+    ASSERT_TRUE(RaycastTerrain(ray, world, 1000.0f, TerrainPickHeights::Finest, hit))
         << "the conform ray found no ground under a lowered volume — the reported miss";
     EXPECT_EQ(hit.Entity, entity);
     EXPECT_NEAR(hit.Point.Y, surfaceY, 0.1f);
+}
+
+// A vertical pick lands on the height that the terrain answers there, not within a march's step of it: over 2 km
+// of relief a march's answer is up to 7.6 mm off.
+TEST(TerrainPickingRay, AVerticalPickOverHighReliefLandsOnTheSampledHeight)
+{
+    TerrainServiceScope scope;
+    World world;
+    auto& svc = TerrainService::Get();
+    const auto entity = MakeHeightfieldTerrainEntity(world, svc, Components::TerrainDomain::Planar);
+    const auto* terrain = world.GetComponent<Components::Terrain>(entity);
+    const TerrainHandle handle{terrain->TerrainDataHandle, terrain->TerrainDataGeneration};
+    constexpr float kPeakY = 2000.0f;
+    for (const float groundY : {3.1f, 117.7f, 641.3f, 1290.9f})
+    {
+        FillTerrainHeight(world, svc, entity, groundY / kTestHeightScale);
+        svc.GetTerrainData(handle)->Heightfield.SetSample(0, 0, kPeakY / kTestHeightScale);
+        svc.RebuildQuadtree(handle);
+
+        const WorldRay ray = MakeWorldRay(Vector3(10.3f, kPeakY + 500.0f, -20.6f), Vector3(0.0f, -1.0f, 0.0f));
+        TerrainPickHit hit{};
+        ASSERT_TRUE(RaycastTerrain(ray, world, 10000.0f, TerrainPickHeights::Finest, hit));
+        EXPECT_NEAR(hit.Point.Y, groundY, 0.0005);
+    }
 }
 
 // ---- A pick far from the world origin ----
@@ -419,7 +550,7 @@ TEST(TerrainPickingRay, APickOnASlope300KilometersFromTheCornerLandsWhereItLands
                                          placement.Corner.Z + rayFromCorner.Z},
                            direction};
         TerrainPickHit hit{};
-        ASSERT_TRUE(RaycastTerrain(ray, world, 1000.0f, hit)) << placement.Name;
+        ASSERT_TRUE(RaycastTerrain(ray, world, 1000.0f, TerrainPickHeights::Finest, hit)) << placement.Name;
         EXPECT_EQ(hit.Entity, entity) << placement.Name;
         hitsFromCorner[arm] = hit.Point.ExactOffsetFrom(placement.Corner);
         ExpectNearOffset(hitsFromCorner[arm], exactFromCorner, placement.Name);
@@ -442,7 +573,7 @@ TEST(TerrainPickingRay, SphericalTerrainWithResidualHeightfieldIsNotPlanarPicked
 
     const WorldRay ray = MakeWorldRay(Vector3(0.0f, 100.0f, 0.0f), Vector3(0.0f, -1.0f, 0.0f));
     TerrainPickHit hit{};
-    EXPECT_FALSE(RaycastTerrain(ray, world, 1000.0f, hit))
+    EXPECT_FALSE(RaycastTerrain(ray, world, 1000.0f, TerrainPickHeights::Finest, hit))
         << "spherical terrain's residual heightfield must not be planar-pickable";
 }
 
@@ -477,7 +608,7 @@ TEST(TerrainPickingRay, SphericalTerrainNeverReportsItsResidualFootprintPosition
 
     const WorldRay ray = MakeWorldRay(Vector3(0.0f, kFootprintY + 100.0f, 0.0f), Vector3(0.0f, -1.0f, 0.0f));
     TerrainPickHit hit{};
-    const bool anyHit = RaycastTerrain(ray, world, 100000.0f, hit);
+    const bool anyHit = RaycastTerrain(ray, world, 100000.0f, TerrainPickHeights::Finest, hit);
     EXPECT_FALSE(anyHit && std::abs(hit.Point.Y - kFootprintY) < 1.0f)
         << "the flat footprint of a spherical terrain is not drawn, so it is not a pick target";
 }

@@ -50,14 +50,17 @@ bool OceanGPUQuery::Initialize(IDevice* device)
         return false;
     auto shaderBytes = std::make_shared<const std::vector<uint8_t>>(std::move(stage->second));
 
-    m_Layout.debugName = "OceanGPUQuery_Set0";
+    m_SetDesc.transient = true;
+    m_SetDesc.debugName = "OceanGPUQuery_DS";
+    auto& layout = m_SetDesc.layout;
+    layout.debugName = "OceanGPUQuery_Set0";
     auto binding = [&](uint32 index, DescriptorType type) {
         DescriptorBinding desc{};
         desc.binding = index;
         desc.type = type;
         desc.count = 1u;
         desc.shaderStages = kShaderStageCompute;
-        m_Layout.bindings.push_back(desc);
+        layout.bindings.push_back(desc);
     };
     binding(0u, DescriptorType::UniformBuffer);
     binding(1u, DescriptorType::CombinedImageSampler);
@@ -66,8 +69,8 @@ bool OceanGPUQuery::Initialize(IDevice* device)
 
     ComputePipelineDesc pipeline{};
     pipeline.ComputeShader = shaderBytes;
-    Rendering::ApplyMetaImageShapeToLayout(result.meta, m_Layout);
-    pipeline.DescriptorSetLayouts.push_back(device->InternDescriptorSetLayout(m_Layout));
+    Rendering::ApplyMetaImageShapeToLayout(result.meta, layout);
+    pipeline.DescriptorSetLayouts.push_back(device->InternDescriptorSetLayout(layout));
     pipeline.DebugName = "OceanGPUQuery";
     m_Pipeline = device->InternComputePipeline(pipeline);
     if (!m_Pipeline.IsValid())
@@ -202,11 +205,7 @@ void OceanGPUQuery::RecordDispatch(IDevice* device, CommandList* commandList,
         return;
 
     commandList->SetPipeline(pipeline);
-    DescriptorSetDesc setDesc{};
-    setDesc.layout = m_Layout;
-    setDesc.transient = true;
-    setDesc.debugName = "OceanGPUQuery_DS";
-    const DescriptorSetHandle set = device->CreateDescriptorSet(setDesc);
+    const DescriptorSetHandle set = device->CreateDescriptorSet(m_SetDesc);
     device->UpdateBufferBinding(set, 0u, paramsBuffer, paramsOffset,
                                 sizeof(OceanGPUQueryParamsGPU));
     device->UpdateCombinedImageSamplerBinding(set, 1u, m_FFT, m_FFTSampler);

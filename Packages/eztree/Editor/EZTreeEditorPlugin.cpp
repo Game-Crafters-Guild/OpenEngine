@@ -8,6 +8,7 @@
 #include "EZTreeEditorPlugin.h"
 
 #include "Components/Hierarchy.h"
+#include "Components/HierarchyQueries.h"
 #include "Components/Name.h"
 #include "Components/Rendering/LocalBounds.h"
 #include "Components/Transform.h"
@@ -25,14 +26,17 @@
 #include "EditorChangeNotifications.h"
 #include "Engine/Rendering/MeshGPURegistry.h"
 #include "Engine/Rendering/RenderServices.h"
-#include "Engine/Rendering/WindVolumeResolver.h"
+#include "EZTreeECS/EZTreeWind.h"
 #include "EZTree/EZTreeOptions.h"
 #include "EZTreeECS/Components/EZTreeComponent.h"
 #include "EZTreeECS/EZTreeDefaultTextures.h"
 #include "InspectorRegistry.h"
 #include "Inspectors/InspectorDragHelpers.h"
+#include "Inspectors/InspectorUIHelpers.h"
 #include "Picking/EditorPickProviders.h"
 #include "PluginAPI/EnginePlugin.h"
+#include "Types/PathUtils.h"
+#include "Types/StringUtils.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/Foldout.h"
 #include "UI/Controls/Label.h"
@@ -72,15 +76,8 @@ Components::Name MakeName(const char* text)
 Components::HierarchyOrder NextOrder(ECS::World* world)
 {
     Components::HierarchyOrder order{};
-    if (!world)
-        return order;
-    std::vector<ECS::EntityHandle> alive;
-    world->GetAliveEntitiesSnapshot(alive);
-    for (const auto& e : alive)
-    {
-        if (const auto* existing = world->GetComponent<Components::HierarchyOrder>(e))
-            order.order = std::max(order.order, existing->order + 1);
-    }
+    if (world)
+        order.order = Components::HighestHierarchyOrder(*world) + 1;
     return order;
 }
 
@@ -204,8 +201,8 @@ GUID ResolveOptionalTrellisTexture()
         AssetMetadata md{};
         if (!registry.TryGetAssetMetadata(guid, md))
             continue;
-        const std::string stem = md.Path.stem().string();
-        if (stem == "trellis" || stem == "wood_planks")
+        const std::string stem = PathToUtf8(md.Path.OnDisk().stem());
+        if (EqualsIgnoreCase(stem, "trellis") || EqualsIgnoreCase(stem, "wood_planks"))
             return guid;
     }
 
@@ -558,95 +555,6 @@ Foldout* AddFoldout(UIElement* parent, const std::string& title, bool expanded =
     return raw;
 }
 
-// ---------------------------------------------------------------------------
-// Selection-mask wind (moved verbatim from the editor's SceneViewOverlaysRG
-// when this half left Editor.exe): resolve the tree's authored wind + wind
-// volumes at the entity, expressed in the mesh's local axes for the mask
-// vertex shader.
-// ---------------------------------------------------------------------------
-
-struct TreeMaskWind
-{
-    float Strength[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float Params[4] = {0.0f, 1.0f, 1.0f, 0.0f};
-};
-
-void NormalizeAxis3(float v[3])
-{
-    const float len = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-    if (len > 1.0e-6f)
-    {
-        v[0] /= len;
-        v[1] /= len;
-        v[2] /= len;
-    }
-}
-
-Engine::Renderer::ResolvedWind BuildTreeMaskBaseWindWorld(const EZTree::TreeOptions& options,
-                                                          const Components::WorldTransform& worldTransform)
-{
-    Engine::Renderer::ResolvedWind wind{};
-    wind.GustFrequency = options.wind.frequency;
-    wind.GustScale = options.wind.scale;
-    if (!options.wind.enabled)
-        return wind;
-
-    const Mathematics::Matrix4x4 basis = worldTransform.ToMatrix4x4(Mathematics::Vector3{});
-    const float* m = basis.Data();
-    wind.VelocityX = m[0] * options.wind.strength.x + m[4] * options.wind.strength.y + m[8] * options.wind.strength.z;
-    wind.VelocityY = m[1] * options.wind.strength.x + m[5] * options.wind.strength.y + m[9] * options.wind.strength.z;
-    wind.VelocityZ = m[2] * options.wind.strength.x + m[6] * options.wind.strength.y + m[10] * options.wind.strength.z;
-    wind.Weight = 1.0f;
-    return wind;
-}
-
-Engine::Renderer::ResolvedWind TreeMaskWorldWindToLocal(const Engine::Renderer::ResolvedWind& worldWind,
-                                                        const Components::WorldTransform& worldTransform)
-{
-    const Mathematics::Matrix4x4 basis = worldTransform.ToMatrix4x4(Mathematics::Vector3{});
-    const float* m = basis.Data();
-    float axisX[3]{m[0], m[1], m[2]};
-    float axisY[3]{m[4], m[5], m[6]};
-    float axisZ[3]{m[8], m[9], m[10]};
-    NormalizeAxis3(axisX);
-    NormalizeAxis3(axisY);
-    NormalizeAxis3(axisZ);
-
-    Engine::Renderer::ResolvedWind localWind = worldWind;
-    localWind.VelocityX = worldWind.VelocityX * axisX[0] + worldWind.VelocityY * axisX[1] + worldWind.VelocityZ * axisX[2];
-    localWind.VelocityY = worldWind.VelocityX * axisY[0] + worldWind.VelocityY * axisY[1] + worldWind.VelocityZ * axisY[2];
-    localWind.VelocityZ = worldWind.VelocityX * axisZ[0] + worldWind.VelocityY * axisZ[1] + worldWind.VelocityZ * axisZ[2];
-    return localWind;
-}
-
-TreeMaskWind BuildTreeMaskWind(ECS::World& world,
-                               const Components::EZTree& tree,
-                               const Components::WorldTransform& worldTransform,
-                               const Components::LocalBounds* bounds,
-                               float strengthScale)
-{
-    TreeMaskWind out{};
-    const float windHeight = bounds ? std::max(0.25f, bounds->Box.halfExtents.y * 2.0f) : 20.0f;
-    const float windBaseY = bounds ? (bounds->Box.center.y - bounds->Box.halfExtents.y) : 0.0f;
-
-    Engine::Renderer::ResolvedWind worldWind = BuildTreeMaskBaseWindWorld(tree.Options, worldTransform);
-    if (tree.Options.wind.enabled)
-    {
-        worldWind = Engine::Renderer::WindVolumeResolver::ResolveAt(world, worldTransform.GetPosition(), worldWind);
-    }
-    const Engine::Renderer::ResolvedWind localWind = TreeMaskWorldWindToLocal(worldWind, worldTransform);
-
-    out.Strength[0] = localWind.VelocityX * strengthScale;
-    out.Strength[1] = localWind.VelocityY * strengthScale;
-    out.Strength[2] = localWind.VelocityZ * strengthScale;
-    out.Strength[3] = tree.Options.wind.enabled ? 1.0f : 0.0f;
-    out.Params[0] = std::max(localWind.GustFrequency, 0.0f);
-    out.Params[1] = std::max(0.001f, localWind.GustScale);
-    out.Params[2] = windHeight;
-    out.Params[3] = windBaseY;
-    return out;
-}
-
 // A mask part only outlines when its mesh actually resolves in the GPU mesh
 // registry — mirrors the editor-side draw validity check so the "no tree part
 // built yet, outline the combined mesh" fallback still works.
@@ -903,9 +811,8 @@ public:
 
                 if (auto* wind = AddFoldout(ctx.Parent, "Wind", false))
                 {
+                    InspectorUI::AddLine(wind, "Wind Volumes set the direction, speed and gusts. Without one, the air is still.");
                     AddToggle(wind, ctx, *tree, "Enabled", o.wind.enabled, [](Components::EZTree& t, bool v) { t.Options.wind.enabled = v; });
-                    AddFloat(wind, ctx, *tree, "Strength X", o.wind.strength.x, [](Components::EZTree& t, float v) { t.Options.wind.strength.x = v; }, 0.5f);
-                    AddFloat(wind, ctx, *tree, "Strength Z", o.wind.strength.z, [](Components::EZTree& t, float v) { t.Options.wind.strength.z = v; }, 0.5f);
                     AddFloat(wind, ctx, *tree, "Frequency", o.wind.frequency, [](Components::EZTree& t, float v) { t.Options.wind.frequency = v; }, 0.5f);
                     AddFloat(wind, ctx, *tree, "Scale", o.wind.scale, [](Components::EZTree& t, float v) { t.Options.wind.scale = v; }, 70.0f);
                 }
@@ -981,16 +888,18 @@ public:
             return;
         const auto* bounds = world.GetComponent<Components::LocalBounds>(entity);
 
-        const TreeMaskWind branchWind = BuildTreeMaskWind(world, *tree, *xf, bounds, 1.0f);
-        const TreeMaskWind leafWind = BuildTreeMaskWind(world, *tree, *xf, bounds, 1.35f);
+        const auto& wind = tree->Options.wind;
+        const auto localWind = EZTreeECS::ResolveTreeWind(Engine::Renderer::WindField::Read(world), wind, *xf);
+        const auto branchWind = EZTreeECS::MakeTreeWindParameters(localWind, wind, bounds, 1.0f);
+        const auto leafWind = EZTreeECS::MakeTreeWindParameters(localWind, wind, bounds, 1.35f);
 
         bool appendedTreePart = false;
         if (IsMaskMeshDrawable(rs, tree->RuntimeBranchMeshHandleId))
         {
             Editor::SelectionMaskPart part{};
             part.MeshGpuHandleId = tree->RuntimeBranchMeshHandleId;
-            std::memcpy(part.WindStrength, branchWind.Strength, sizeof(part.WindStrength));
-            std::memcpy(part.WindParams, branchWind.Params, sizeof(part.WindParams));
+            std::memcpy(part.WindStrength, branchWind.Strength.v, sizeof(part.WindStrength));
+            std::memcpy(part.WindParams, branchWind.Params.v, sizeof(part.WindParams));
             part.WindSeed = static_cast<float>(tree->RuntimeBranchInstanceIndex);
             outParts.push_back(part);
             appendedTreePart = true;
@@ -1012,8 +921,8 @@ public:
             part.UvScale[1] = std::max(0.0001f, tree->Options.leaves.textureScale.y);
             part.UvOffset[0] = tree->Options.leaves.textureOffset.x;
             part.UvOffset[1] = tree->Options.leaves.textureOffset.y;
-            std::memcpy(part.WindStrength, leafWind.Strength, sizeof(part.WindStrength));
-            std::memcpy(part.WindParams, leafWind.Params, sizeof(part.WindParams));
+            std::memcpy(part.WindStrength, leafWind.Strength.v, sizeof(part.WindStrength));
+            std::memcpy(part.WindParams, leafWind.Params.v, sizeof(part.WindParams));
             part.WindSeed = static_cast<float>(tree->RuntimeLeafInstanceIndex);
             outParts.push_back(part);
             appendedTreePart = true;

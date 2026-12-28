@@ -2,6 +2,7 @@
 
 #include "Types/Types.h"
 
+#include <algorithm>
 #include <vector>
 
 namespace GameEngine::TerrainECS
@@ -26,6 +27,16 @@ struct TerrainFieldData
     uint32 DirtyMinX = 0, DirtyMinZ = 0, DirtyMaxX = 0, DirtyMaxZ = 0;
 
     bool IsActive() const { return !Pixels.empty(); }
+
+    // Adds the texels [minX, maxX) x [minZ, maxZ) to those the next upload owes.
+    void MarkDirty(uint32 minX, uint32 minZ, uint32 maxX, uint32 maxZ)
+    {
+        DirtyMinX = Dirty ? std::min(DirtyMinX, minX) : minX;
+        DirtyMinZ = Dirty ? std::min(DirtyMinZ, minZ) : minZ;
+        DirtyMaxX = Dirty ? std::max(DirtyMaxX, maxX) : maxX;
+        DirtyMaxZ = Dirty ? std::max(DirtyMaxZ, maxZ) : maxZ;
+        Dirty = true;
+    }
 };
 
 } // namespace GameEngine::TerrainECS

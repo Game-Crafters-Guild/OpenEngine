@@ -12,6 +12,7 @@
 
 #include "ECS/ECS.h"
 #include "Editor/Registries/DebugRequestGateRegistry.h"
+#include "Memory/AllocationCountScope.h"
 #include "UndoRedo/UndoRedoService.h"
 
 #include <gtest/gtest.h>
@@ -408,11 +409,11 @@ TEST(AssistantGateTests, AnAdmittedEditIsOneNamedUndoStepWithItsIdInTheLedger)
     ASSERT_EQ(connection.Offer(101, "set_component", kSetLight, TwoCommands(value)), DebugRequestDecision::Run);
 
     ASSERT_EQ(connection.Undo.GetUndoCount(), 1u);
-    EXPECT_EQ(std::string(connection.Undo.GetUndoNameAt(connection.Undo.GetUndoCount() - 1)),
+    EXPECT_EQ(std::string(connection.Undo.GetHistoryNodes().back().GetName()),
               "Assistant: Set DirectionalLight (" + kLight + ")");
     const AssistantAction& action = connection.Action(101);
     EXPECT_EQ(action.State, AssistantActionState::Done);
-    EXPECT_EQ(action.UndoEntryId, connection.Undo.GetUndoEntryIdAt(0));
+    EXPECT_EQ(action.UndoEntryId, connection.Undo.GetUndoPath().at(0));
     EXPECT_EQ(action.UndoName, "Assistant: Set DirectionalLight (" + kLight + ")");
     EXPECT_EQ(action.Subject, kLight + " · DirectionalLight · Elevation 12");
     connection.Undo.Undo();
@@ -444,7 +445,7 @@ TEST(AssistantGateTests, ARefusedThrowingOrEmptyCallLeavesNoStepAndNoOpenCompoun
                                   }),
                  std::runtime_error);
     ASSERT_EQ(connection.Undo.GetUndoCount(), 1u);
-    EXPECT_STREQ(connection.Undo.GetUndoNameAt(connection.Undo.GetUndoCount() - 1), "Assistant: Create Entity (Lantern_01)");
+    EXPECT_STREQ(connection.Undo.GetHistoryNodes().back().GetName(), "Assistant: Create Entity (Lantern_01)");
     connection.Undo.Execute(std::make_unique<StepCommand>(value));
     EXPECT_EQ(connection.Undo.GetUndoCount(), 2u) << "the user's next edit is a step of its own, not inside a "
                                                       "compound the throw left open";
@@ -559,8 +560,9 @@ TEST(AssistantGateTests, AnEditDuringTheUsersDragWaitsForItsCommit)
 
     EXPECT_EQ(connection.Offer(601, "set_component", kSetLight, TwoCommands(value)), DebugRequestDecision::Run);
     ASSERT_EQ(connection.Undo.GetUndoCount(), 2u);
-    EXPECT_STREQ(connection.Undo.GetUndoNameAt(0), "Move Rock_04");
-    EXPECT_EQ(std::string(connection.Undo.GetUndoNameAt(1)), "Assistant: Set DirectionalLight (" + kLight + ")");
+    EXPECT_STREQ(connection.Undo.GetHistoryNodes().at(0).GetName(), "Move Rock_04");
+    EXPECT_EQ(std::string(connection.Undo.GetHistoryNodes().at(1).GetName()),
+              "Assistant: Set DirectionalLight (" + kLight + ")");
 }
 
 namespace
@@ -595,7 +597,8 @@ TEST(AssistantGateTests, UndoThisTurnUndoesTheTurnsStepsNewestFirstAndRedoBrings
     EXPECT_EQ(DescribeTurn(connection, 1).Status, AssistantTurnUndo::State::Undone);
     EXPECT_EQ(value, 0);
     EXPECT_EQ(connection.Undo.GetUndoCount(), 0u);
-    EXPECT_EQ(std::string(connection.Undo.GetRedoNameAt(0)), "Assistant: Set DirectionalLight (" + kLight + ")")
+    EXPECT_EQ(std::string(connection.Undo.FindHistoryNode(connection.Undo.GetRedoPath().at(0))->GetName()),
+              "Assistant: Set DirectionalLight (" + kLight + ")")
         << "undone newest first, so Redo starts from the turn's first step";
     const std::vector<AgentCallRowModel> rows = AgentCallRowModel::For(
         {}, connection.Gate().Ledger(connection.Session())->Actions(), 1, connection.Gate().UndoHistory());
@@ -606,6 +609,36 @@ TEST(AssistantGateTests, UndoThisTurnUndoesTheTurnsStepsNewestFirstAndRedoBrings
     connection.Undo.Redo();
     EXPECT_EQ(DescribeTurn(connection, 1).Status, AssistantTurnUndo::State::Ready);
     EXPECT_EQ(value, 3);
+}
+
+// The gate reads the history at each editor update. An update without a change reads no step, and
+// an update after a change reads each step once, however long the history is.
+TEST(AssistantGateTests, AnUpdateReadsTheStepsOnlyAfterAChangeAndThenOnce)
+{
+    BoundConnection connection(AssistantMode::Auto);
+    constexpr size_t kSteps = 256;
+    int value = 0;
+    for (size_t step = 0; step < kSteps; ++step)
+        connection.Undo.Execute(std::make_unique<StepCommand>(value));
+    connection.Gate().Update(&connection.Undo);
+    ASSERT_EQ(connection.Gate().UndoHistory().Undo, connection.Undo.GetUndoPath());
+    const uint64_t revision = connection.Gate().UndoHistoryRevision();
+    {
+        const Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        connection.Gate().Update(&connection.Undo);
+        EXPECT_EQ(scope.Count(), 0u);
+    }
+    EXPECT_EQ(connection.Gate().UndoHistoryRevision(), revision);
+
+    ASSERT_TRUE(connection.Undo.Checkout(connection.Undo.GetHistoryNodes().at(kSteps / 2).Id));
+    {
+        const Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        connection.Gate().Update(&connection.Undo);
+        EXPECT_LT(scope.Count(), kSteps / 2) << "a walk for each step allocates at least once for each step";
+    }
+    EXPECT_EQ(connection.Gate().UndoHistory().Undo, connection.Undo.GetUndoPath());
+    EXPECT_EQ(connection.Gate().UndoHistory().Redo, connection.Undo.GetRedoPath());
+    EXPECT_EQ(connection.Gate().UndoHistoryRevision(), revision + 1);
 }
 
 // A step above the turn's (the user's own edit) disables Undo this turn and names that

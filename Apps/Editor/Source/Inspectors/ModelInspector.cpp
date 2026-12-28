@@ -16,6 +16,8 @@
 #include "Engine/Rendering/MeshGPURegistry.h"
 #include "Engine/Rendering/MeshLODThresholds.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "Engine/Rendering/ViewLodPolicy.h"
+#include "Rendering/Core/GPUScene.h"
 #include "InspectorRegistry.h"
 #include "Inspectors/InspectorComponent/InspectorComponentRowHelpers.h"
 #include "Inspectors/InspectorDragHelpers.h"
@@ -32,6 +34,7 @@
 #include "Mathematics/Interpolation.h"
 #include "Thumbnails/IThumbnailProvider.h"
 #include "Thumbnails/ModelThumbnail/ModelThumbnailHandler.h"
+#include "UI/ControlLayoutLoader.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/CollapsibleInfoCard.h"
 #include "UI/InfoCard.h"
@@ -58,6 +61,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -77,10 +81,10 @@ void SaveAndReload(const std::filesystem::path& path, const Editor::FbxPerAssetI
     ReloadModel(path);
 }
 
-void AddButton(UIElement* root, const std::string& text, std::function<void()> onClick, const char* tooltip = nullptr)
+Button* AddButton(UIElement* root, const std::string& text, std::function<void()> onClick, const char* tooltip = nullptr)
 {
     if (!root)
-        return;
+        return nullptr;
     auto button = std::make_unique<Button>();
     button->SetText(text);
     if (tooltip)
@@ -90,7 +94,9 @@ void AddButton(UIElement* root, const std::string& text, std::function<void()> o
         if (onClick)
             onClick();
     });
+    Button* added = button.get();
     root->AddChild(std::move(button));
+    return added;
 }
 
 // In-memory generation provenance: FNV-1a of the RESOLVED config last used to
@@ -113,7 +119,6 @@ uint64_t HashResolvedLodConfig(const ResolvedLodSettings& r)
         mix(bits);
     };
     mix(r.Generate ? 1u : 0u);
-    mix(r.GenerateSkinned ? 1u : 0u);
     mix(r.Config.LodCount);
     for (int i = 0; i < 4; ++i)
     {
@@ -131,16 +136,24 @@ std::string FormatLodFloat(float value, int decimals = 3)
     return std::string(buffer);
 }
 
-// The LOD selection configuration the renderer is currently running. The panel
-// reports switch points, and a switch point only means anything against the
-// mapping and budget actually in force -- both are live project settings. With
-// no RenderServices (early startup, headless tooling) the constructed defaults
-// stand, which is what a fresh renderer would hold.
+// The level selection that the panel reports switch sizes for: the live project settings, in the reference view that
+// an impostor bake uses too (a Game View kLodSseFallbackViewportH rows high). With no RenderServices the constructed
+// defaults stand, which is what a fresh renderer would hold.
 struct LiveLodConfig
 {
     Rendering::LodSelectionMode Mode = Rendering::LodSelectionMode::Sse;
     float ErrorBudgetPx = Rendering::kDefaultLodErrorBudgetPx;
     float SkinnedBudgetScale = Rendering::kDefaultLodSkinnedBudgetScale;
+    Engine::Renderer::ViewLodPolicy Policy;
+
+    // The size in pixels under which the renderer's level scan picks `level` of `row`; 0 when it never does.
+    float LevelStartPx(const Rendering::GPUMesh& row, uint32 level) const
+    {
+        constexpr uint32 kViewportHeightPx = Rendering::kLodSseFallbackViewportH;
+        return Policy.LevelStartDiameterPx(
+            row, level, kViewportHeightPx,
+            Policy.SseScales(Mode, kViewportHeightPx, ErrorBudgetPx, SkinnedBudgetScale));
+    }
 };
 
 LiveLodConfig ReadLiveLodConfig()
@@ -149,30 +162,29 @@ LiveLodConfig ReadLiveLodConfig()
     if (auto* rs = EngineCore::GetInstance().GetRenderServices())
     {
         cfg.Mode = rs->GetMeshGPURegistry().GetLodSelectionMode();
-        cfg.ErrorBudgetPx = rs->GetLODErrorBudgetPx();
+        cfg.ErrorBudgetPx = Rendering::ResolveLodBudgetPx(
+            rs->GetLODErrorBudgetPx(), rs->GetLODViewBudgetOverride(Rendering::ViewPurpose::Game));
         cfg.SkinnedBudgetScale = rs->GetLODSkinnedBudgetScale();
+        cfg.Policy = rs->GetViewLodPolicy();
     }
     return cfg;
 }
 
-// One line naming the configuration the switch points below belong to, so the
-// numbers are never read against the wrong mapping.
+// The configuration that the switch sizes below belong to, and the view that they are sizes in.
 std::string LodConfigSummary(const LiveLodConfig& cfg, bool tightClass)
 {
-    switch (cfg.Mode)
+    if (cfg.Mode == Rendering::LodSelectionMode::Off)
+        return "Level selection is off: every submesh draws LOD0.";
+    std::string summary = "Level selection: screen coverage.";
+    if (cfg.Mode == Rendering::LodSelectionMode::Sse)
     {
-        case Rendering::LodSelectionMode::Off:
-            return "selection: off -- every submesh draws LOD0";
-        case Rendering::LodSelectionMode::Coverage:
-            return "selection: coverage (screen fraction)";
-        case Rendering::LodSelectionMode::Sse:
-            break;
+        summary = "Level selection: screen-space error, budget " + FormatLodFloat(cfg.ErrorBudgetPx, 1) + " px";
+        if (tightClass)
+            summary += " x " + FormatLodFloat(cfg.SkinnedBudgetScale, 2) + " (skinned)";
+        summary += ".";
     }
-    std::string summary =
-        "selection: screen-space error, budget " + FormatLodFloat(cfg.ErrorBudgetPx, 1) + "px";
-    if (tightClass)
-        summary += " x" + FormatLodFloat(cfg.SkinnedBudgetScale, 2) + " (skinned)";
-    return summary;
+    return summary + " A level starts when the mesh is smaller than the size in its row, in a Game View " +
+           std::to_string(Rendering::kLodSseFallbackViewportH) + " px high.";
 }
 
 // Any submesh with joints/weights => the model has skinned geometry.
@@ -196,34 +208,29 @@ bool AnyLodSlotConfigured(const AssetRegistry& registry, const std::filesystem::
     return false;
 }
 
-// Append a colored provenance pill to a submesh foldout header. `hasSlots` is the
-// model-level explicit-LOD-slot kv presence — the only cheap slot signal available
-// without re-resolving each slot per submesh, so an authored chain on a slotted
-// model is labeled "authored (slot)" with a tooltip owning the imprecision.
-void AddProvenanceBadge(UIElement* header, SubmeshLodProvenance provenance, bool hasSlots)
+// Apply a provenance badge to a submesh foldout header. `hasSlots` reflects model-level explicit
+// LOD slot configuration, so an authored chain on a slotted model is labeled "authored (slot)".
+void ApplySubmeshProvenanceBadge(Foldout& foldout, SubmeshLodProvenance provenance, bool hasSlots)
 {
-    if (!header)
-        return;
-
     const char* text = "";
-    const char* variant = "";
+    Foldout::BadgeKind kind = Foldout::BadgeKind::Neutral;
     const char* tip = "";
     switch (provenance)
     {
     case SubmeshLodProvenance::Lod0Only:
         text = "LOD0 only";
-        variant = "lod0only";
+        kind = Foldout::BadgeKind::Neutral;
         tip = "No simplified levels: this submesh renders at full resolution at every distance.";
         break;
     case SubmeshLodProvenance::Generated:
         text = "generated";
-        variant = "generated";
+        kind = Foldout::BadgeKind::Info;
         tip = "LODs simplified from LOD0 by meshoptimizer (index-only mid levels; "
               "the sloppy far level owns an attribute-honest vertex block).";
         break;
     case SubmeshLodProvenance::Authored:
         text = hasSlots ? "authored (slot)" : "authored";
-        variant = "authored";
+        kind = Foldout::BadgeKind::Success;
         tip = hasSlots
                   ? "Artist-authored LOD chain. This model has explicit LOD slots configured, so "
                     "the chain may draw from slot sources and/or in-file _LOD / MSFT_lod levels."
@@ -231,7 +238,7 @@ void AddProvenanceBadge(UIElement* header, SubmeshLodProvenance provenance, bool
         break;
     case SubmeshLodProvenance::AuthoredDropped:
         text = "authored: LOD0 only";
-        variant = "warn";
+        kind = Foldout::BadgeKind::Warning;
         tip = "This submesh has authored LOD geometry the GPU upload refuses, so it renders LOD0 "
               "at every distance. Three causes, each with its own fix. Per-level vertex blocks "
               "cannot yet be combined with morph targets — remove the blend shapes, or let this "
@@ -244,124 +251,79 @@ void AddProvenanceBadge(UIElement* header, SubmeshLodProvenance provenance, bool
         break;
     }
 
-    auto badge = std::make_unique<Label>();
-    badge->AddClass("inspector-provenance-badge");
-    badge->AddClass(variant);
-    badge->SetText(text);
-    badge->SetTooltip(tip);
-    header->AddChild(std::move(badge));
+    foldout.SetHeaderBadge(text, tip, kind);
 }
 
-// Read-only per-LOD detail for one submesh (tris / achieved error or authored
-// coverage / derived switch threshold) — the artist's clean-simplification window
-// and closest proxy for spotting bad collapses. Built lazily on foldout expand.
+// The tooltip of a submesh's level counts and of each continuation level row.
+constexpr const char* kContinuationLevelTooltip =
+    "A continuation level continues a generated chain below its LOD Count for small, far instances. Only its error "
+    "selects it, never the Triangle Density Limit. Its error measures shape only; the error of a generated level also "
+    "counts normals and UVs, so the two do not compare.";
+
+// The share of `baseTriangles` in whole percent; "<1%" for a level that rounds to 0.
+std::string FormatTriangleShare(size_t triangles, size_t baseTriangles)
+{
+    if (baseTriangles == 0u)
+        return "100%";
+    const long percent =
+        std::lround(100.0 * static_cast<double>(triangles) / static_cast<double>(baseTriangles));
+    return percent == 0 && triangles > 0u ? "<1%" : std::to_string(percent) + "%";
+}
+
+// The part of a level row that says when the renderer draws the level.
+std::string FormatLevelStart(const LiveLodConfig& lodConfig, const Rendering::GPUMesh& row, uint32 level)
+{
+    // The upload can cut a chain that the importer read.
+    if (level >= row.lodCount)
+        return "not drawn";
+    const float startPx = lodConfig.LevelStartPx(row, level);
+    if (startPx <= 0.0f)
+        return "never starts";
+    constexpr float kWholePixelsFrom = 10.0f;
+    return "starts below " + FormatLodFloat(startPx, startPx < kWholePixelsFrom ? 1 : 0) + " px";
+}
+
+// What made a level of `mesh` (1 or more) and the measure it carries: its achieved error or its authored coverage.
+std::string FormatLevelSource(const Mesh& mesh, uint32 level)
+{
+    const size_t slot = level - 1u;
+    if (mesh.HasAuthoredLODs())
+        return slot < mesh.ExtraLODCoverage.size()
+                   ? "authored, screen coverage " + FormatLodFloat(mesh.ExtraLODCoverage[slot])
+                   : "authored";
+    const std::string error = FormatLodFloat(slot < mesh.ExtraLODErrors.size() ? mesh.ExtraLODErrors[slot] : 0.0f);
+    if (slot < mesh.ExtraLODSloppy.size() && mesh.ExtraLODSloppy[slot] != 0u)
+        return "sloppy, error " + error;
+    if (level >= mesh.ConfiguredLODCount())
+        return "continuation, shape error " + error;
+    return "generated, error " + error;
+}
+
+// Read-only per-LOD detail for one submesh (triangles, source, error or coverage, start size): the artist's
+// clean-simplification window and closest proxy for spotting bad collapses. Built lazily on foldout expand.
 void BuildSubmeshLodDetail(UIElement* content, const Mesh& mesh)
 {
-    const uint32 lodCount = std::min<uint32>(mesh.LODCount(), 4u);
-
-    float error[4] = {0, 0, 0, 0};
-    uint8_t sloppy[4] = {0, 0, 0, 0};
-    for (uint32 k = 1; k < lodCount; ++k)
-    {
-        error[k]  = (k - 1u) < mesh.ExtraLODErrors.size() ? mesh.ExtraLODErrors[k - 1u] : 0.0f;
-        sloppy[k] = (k - 1u) < mesh.ExtraLODSloppy.size() ? mesh.ExtraLODSloppy[k - 1u] : 0u;
-    }
-    float threshold[4] = {0, 0, 0, 0};
-    // Mirror BuildGpuMeshRow's branch order under the LIVE selection mode, or
-    // the panel reports switch points for a configuration the renderer is not
-    // in. Off outranks everything and zeroes every switch point; otherwise an
-    // authored chain with switch coverages seeds the thresholds directly (so
-    // the panel shows the AUTHORED coverages); Coverage takes the whole-row
-    // coverage mapping; and the SSE path derives from the achieved meshopt
-    // errors, with sseSlotMask marking which slots came out SSE-normalized.
+    const uint32 lodCount = std::min<uint32>(mesh.LODCount(), Rendering::MeshGPUEntry::kMaxEntryLODs);
     const LiveLodConfig lodConfig = ReadLiveLodConfig();
-    const bool authored = mesh.HasAuthoredLODs();
-    const bool hasCoverage = !mesh.ExtraLODCoverage.empty();
-    const bool selectionOff = lodConfig.Mode == Rendering::LodSelectionMode::Off;
-    uint32 sseSlotMask = 0u;
-    if (selectionOff)
-        Rendering::DeriveLODThresholdsOff(4u, threshold);
-    else if (hasCoverage)
-        Rendering::ApplyAuthoredLODCoverage(mesh.ExtraLODCoverage.data(),
-                                            static_cast<uint32>(mesh.ExtraLODCoverage.size()),
-                                            lodCount, 4u, threshold);
-    else if (lodConfig.Mode == Rendering::LodSelectionMode::Coverage)
-        Rendering::DeriveLODThresholdsCoverage(
-            error, sloppy, lodCount, authored,
-            Rendering::MeshGPURegistry::kDefaultLODThresholds, 4u, threshold);
-    else
-    {
-        // LOD0's box — the reference metric the GPU row's thresholds are derived
-        // from, not the culling envelope the row's boundingRadius carries.
-        // meshopt error is normalized to the max AABB axis, coverage to the
-        // bounding-sphere radius.
-        const Mathematics::BoundingBox bounds = Mathematics::BoundingBox::FromMinMax(
-            {mesh.MinBounds[0], mesh.MinBounds[1], mesh.MinBounds[2]},
-            {mesh.MaxBounds[0], mesh.MaxBounds[1], mesh.MaxBounds[2]});
-        const auto& he = bounds.halfExtents;
-        const float maxExtent = 2.0f * std::max({he.x, he.y, he.z});
-        sseSlotMask = Rendering::DeriveLODThresholds(
-            error, sloppy, lodCount, authored, bounds.Radius(), maxExtent,
-            Rendering::MeshGPURegistry::kDefaultLODThresholds, 4u, threshold);
-    }
-    // BuildGpuMeshRow tags a skinned chain carrying at least one SSE slot as
-    // the tight class, and the scatter budgets that class at budget * scale --
-    // so a character's switch sizes are not the ones the slider reads.
-    const bool tightClass = sseSlotMask != 0u && mesh.IsSkinned();
-    const float effectiveBudgetPx =
-        tightClass ? lodConfig.ErrorBudgetPx * lodConfig.SkinnedBudgetScale
-                   : lodConfig.ErrorBudgetPx;
+    const Rendering::GPUMesh row = Rendering::MeshGPURegistry::BuildSelectionRow(mesh, lodConfig.Mode);
+    const bool tightClass = (row.lodFlags & Rendering::kGPUMeshLodTightClassBit) != 0u;
     InspectorUI::AddTextBlock(content, LodConfigSummary(lodConfig, tightClass), "inspector-text");
 
-    const size_t base = mesh.Indices.size() / 3;
-    for (uint32 k = 0; k < lodCount; ++k)
+    const size_t baseTriangles = mesh.Indices.size() / 3;
+    for (uint32 level = 0; level < lodCount; ++level)
     {
-        const size_t tris = mesh.LODIndices(k).size() / 3;
-        const int pct = base > 0
-            ? static_cast<int>(std::lround(100.0 * static_cast<double>(tris) / static_cast<double>(base)))
-            : 100;
-        std::string line = "LOD" + std::to_string(k) + ": " + std::to_string(tris) +
-                           " tris (" + std::to_string(pct) + "%)  ";
-        if (k == 0)
+        const size_t triangles = mesh.LODIndices(level).size() / 3;
+        std::string line = std::format("LOD{}: {} triangles", level, triangles);
+        if (level > 0)
         {
-            line += "base";
+            line = std::format("{} ({}), {}", line, FormatTriangleShare(triangles, baseTriangles),
+                               FormatLevelSource(mesh, level));
+            if (lodConfig.Mode != Rendering::LodSelectionMode::Off)
+                line = std::format("{}, {}", line, FormatLevelStart(lodConfig, row, level));
         }
-        else if (authored)
-        {
-            // Authored levels display their switch coverage (parallel to ExtraLODs);
-            // achieved error is not meaningful for an artist-made block.
-            const size_t cov = k - 1u;
-            line += cov < mesh.ExtraLODCoverage.size()
-                        ? "cov " + FormatLodFloat(mesh.ExtraLODCoverage[cov])
-                        : "cov -";
-            line += " (authored)";
-        }
-        else
-        {
-            line += "err " + FormatLodFloat(error[k]);
-            line += sloppy[k] ? " (sloppy)" : " (generated)";
-        }
-        // With selection off every switch point is zeroed and the level never
-        // engages, so there is no switch column to report -- the summary line
-        // above says so once instead of repeating "0.000" per slot.
-        if (k > 0 && !selectionOff)
-        {
-            // Each slot is shown in ITS OWN unit: an SSE-normalized slot
-            // switches at a fixed on-screen size, so report that size in pixels
-            // at the budget this mesh's class actually spends; a coverage-space
-            // slot reports its coverage. The pixel size is what a viewport at
-            // or above this mesh's break-even height switches at; a shorter view
-            // pins to the coverage mapping instead (LodSseScaleCeil), which the
-            // panel cannot name because it has no view context.
-            if ((sseSlotMask >> k) & 1u)
-                line += "  sw " +
-                        std::to_string(static_cast<int>(
-                            std::lround(2.0f * effectiveBudgetPx * threshold[k]))) +
-                        "px";
-            else
-                line += "  thr " + FormatLodFloat(threshold[k]);
-        }
-        InspectorUI::AddTextBlock(content, line, "inspector-text");
+        Label* label = InspectorUI::AddTextBlock(content, line, "inspector-text");
+        if (label && level >= mesh.ConfiguredLODCount())
+            label->SetTooltip(kContinuationLevelTooltip);
     }
 }
 
@@ -373,74 +335,94 @@ struct SubmeshPreviewTarget
     Label* ActiveLabel = nullptr;
 };
 
-// Compact per-submesh summary text for a foldout header ("N LODs, lod0->coarse tris").
+// Compact per-submesh summary text for a foldout header ("N LODs, A to B triangles", or
+// "N LODs + M continuation, A to B triangles" for a chain that continues below its LOD Count).
 std::string FormatSubmeshCounts(const Mesh& mesh)
 {
-    const uint32 lodCount = std::min<uint32>(mesh.LODCount(), 4u);
+    const uint32 lodCount = std::min<uint32>(mesh.LODCount(), Rendering::MeshGPUEntry::kMaxEntryLODs);
     const size_t lod0Tris = mesh.Indices.size() / 3;
     if (lodCount <= 1u)
-        return "1 LOD, " + std::to_string(lod0Tris) + " tri";
+        return "1 LOD, " + std::to_string(lod0Tris) + " triangles";
     const size_t coarseTris = mesh.LODIndices(lodCount - 1u).size() / 3;
-    return std::to_string(lodCount) + " LODs, " + std::to_string(lod0Tris) + "->" +
-           std::to_string(coarseTris) + " tri";
+    const uint32 configuredCount = std::min(mesh.ConfiguredLODCount(), lodCount);
+    std::string levels = std::to_string(configuredCount) + " LODs";
+    if (configuredCount < lodCount)
+        levels += " + " + std::to_string(lodCount - configuredCount) + " continuation";
+    return levels + ", " + std::to_string(lod0Tris) + " to " + std::to_string(coarseTris) + " triangles";
 }
 
-// Per-submesh results: one collapsible foldout per submesh. The header carries the
-// submesh name, a compact count summary, a live preview-level indicator, and the
-// provenance badge. Multi-submesh rows start collapsed and build their per-LOD
-// detail lazily on first expand; a lone submesh stays open and builds it eagerly.
+constexpr const char* kSubmeshLodSummaryLayoutPath = "UI/inspectors/ModelInspector/SubmeshLodSummary.uxml";
+constexpr std::string_view kSubmeshLodCountsId = "lod-submesh-counts";
+constexpr std::string_view kSubmeshLodActiveId = "lod-submesh-active";
+constexpr std::array<std::string_view, 2> kSubmeshLodSummaryRequiredIds = {
+    kSubmeshLodCountsId,
+    kSubmeshLodActiveId,
+};
+
+// One collapsible foldout per submesh. Line 1 holds the submesh name and provenance badge; line 2
+// holds the count summary and live preview-level indicator. Multi-submesh rows start collapsed.
 void BuildLodResultsPerSubmesh(UIElement* root, const ModelAsset* model, bool hasSlots,
                                std::shared_ptr<std::vector<SubmeshPreviewTarget>> previewTargets)
 {
     const uint32 meshCount = model->GetMeshCount();
     uint32 maxLods = 1u;
-    for (uint32 i = 0; i < meshCount; ++i)
-        maxLods = std::max(maxLods, model->GetMesh(i).LODCount());
+    for (uint32 meshIndex = 0; meshIndex < meshCount; ++meshIndex)
+        maxLods = std::max(maxLods, model->GetMesh(meshIndex).LODCount());
     if (maxLods <= 1u)
         return; // No submesh has LODs; the preview slider owns the "No LODs" message.
 
     InspectorUI::AddTextBlock(root, "LODs per submesh", "inspector-section-subheader");
 
-    for (uint32 i = 0; i < meshCount; ++i)
+    for (uint32 meshIndex = 0; meshIndex < meshCount; ++meshIndex)
     {
-        const Mesh& mesh = model->GetMesh(i);
+        const Mesh& mesh = model->GetMesh(meshIndex);
         const SubmeshLodProvenance provenance = ClassifySubmeshLod(mesh);
 
         auto foldoutOwned = std::make_unique<Foldout>();
         Foldout* foldout = foldoutOwned.get();
         foldout->AddClass("lod-submesh-foldout");
-        foldout->SetTitle(mesh.Name.empty() ? ("Submesh " + std::to_string(i)) : std::string(mesh.Name));
+        const std::string submeshTitle =
+            mesh.Name.empty() ? ("Submesh " + std::to_string(meshIndex)) : std::string(mesh.Name);
+        foldout->SetTitle(submeshTitle);
+        foldout->SetTitleTooltip(submeshTitle);
+        ApplySubmeshProvenanceBadge(*foldout, provenance, hasSlots);
 
         UIElement* header = foldout->GetHeader();
         if (header)
         {
-            auto counts = std::make_unique<Label>();
-            counts->AddClass("lod-submesh-counts");
-            counts->SetText(FormatSubmeshCounts(mesh));
-            header->AddChild(std::move(counts));
+            header->AddClass("lod-submesh-header");
+            for (const auto& child : header->GetChildren())
+            {
+                if (child->HasClass("foldout-title"))
+                {
+                    child->AddClass("lod-submesh-title");
+                    break;
+                }
+            }
 
-            auto active = std::make_unique<Label>();
-            active->AddClass("lod-submesh-active");
-            Label* activePtr = active.get();
-            header->AddChild(std::move(active));
-            previewTargets->push_back(
-                {std::min<uint32>(mesh.LODCount(), 4u), activePtr});
-
-            AddProvenanceBadge(header, provenance, hasSlots);
+            if (std::unique_ptr<UIElement> summary =
+                    Editor::ControlLayoutLoader::Load(kSubmeshLodSummaryLayoutPath, kSubmeshLodSummaryRequiredIds))
+            {
+                if (auto* countsLabel = dynamic_cast<Label*>(summary->FindById(HashStringId(kSubmeshLodCountsId))))
+                {
+                    countsLabel->SetText(FormatSubmeshCounts(mesh));
+                    if (mesh.ConfiguredLODCount() < mesh.LODCount())
+                        countsLabel->SetTooltip(kContinuationLevelTooltip);
+                }
+                if (auto* activeLabel = dynamic_cast<Label*>(summary->FindById(HashStringId(kSubmeshLodActiveId))))
+                    previewTargets->push_back({std::min<uint32>(mesh.LODCount(), Rendering::MeshGPUEntry::kMaxEntryLODs), activeLabel});
+                header->AddChild(std::move(summary));
+            }
         }
 
-        // Many submeshes: collapse and defer detail construction to first expand.
-        // Re-fetch by index inside the builder so a later vector reallocation can
-        // not dangle a captured Mesh reference; the model outlives the inspector.
-        // A single submesh stays open, but the foldout starts expanded and the lazy
-        // builder only fires on a collapse->expand transition, so that path would
-        // never build — construct its detail eagerly into the content container.
+        // Re-fetch by index inside the lazy builder so vector reallocation cannot dangle a Mesh
+        // reference. A lone submesh starts expanded, so build its detail eagerly.
         if (meshCount > 1u)
         {
             foldout->Collapse();
             foldout->SetLazyContentBuilder(
-                [model, i](UIElement* contentContainer) {
-                    BuildSubmeshLodDetail(contentContainer, model->GetMesh(i));
+                [model, meshIndex](UIElement* contentContainer) {
+                    BuildSubmeshLodDetail(contentContainer, model->GetMesh(meshIndex));
                 });
         }
         else
@@ -459,8 +441,8 @@ void BuildLodPreviewSlider(UIElement* root, ModelAsset* model,
 {
     const uint32 meshCount = model->GetMeshCount();
     uint32 maxLods = 1;
-    for (uint32 i = 0; i < meshCount; ++i)
-        maxLods = std::max(maxLods, model->GetMesh(i).LODCount());
+    for (uint32 meshIndex = 0; meshIndex < meshCount; ++meshIndex)
+        maxLods = std::max(maxLods, model->GetMesh(meshIndex).LODCount());
 
     if (maxLods <= 1)
     {
@@ -471,11 +453,11 @@ void BuildLodPreviewSlider(UIElement* root, ModelAsset* model,
 
     std::vector<size_t> lodTris(maxLods, 0);
     for (uint32 lod = 0; lod < maxLods; ++lod)
-        for (uint32 i = 0; i < meshCount; ++i)
+        for (uint32 meshIndex = 0; meshIndex < meshCount; ++meshIndex)
         {
-            const Mesh& m = model->GetMesh(i);
-            if (lod < m.LODCount())
-                lodTris[lod] += m.LODIndices(lod).size() / 3;
+            const Mesh& mesh = model->GetMesh(meshIndex);
+            if (lod < mesh.LODCount())
+                lodTris[lod] += mesh.LODIndices(lod).size() / 3;
         }
 
     auto readout = std::make_unique<Label>();
@@ -486,11 +468,7 @@ void BuildLodPreviewSlider(UIElement* root, ModelAsset* model,
     auto formatReadout = [lodTris](int lod) {
         const size_t base = lodTris.empty() ? 0 : lodTris[0];
         const size_t tris = (lod >= 0 && lod < static_cast<int>(lodTris.size())) ? lodTris[lod] : 0;
-        const int pct = base > 0
-            ? static_cast<int>(std::lround(100.0 * static_cast<double>(tris) / static_cast<double>(base)))
-            : 100;
-        return "LOD " + std::to_string(lod) + ": " + std::to_string(tris) +
-               " tris (" + std::to_string(pct) + "% of LOD0)";
+        return std::format("LOD {}: {} tris ({} of LOD0)", lod, tris, FormatTriangleShare(tris, base));
     };
 
     // Reflect a model-wide preview level on each submesh's header indicator, clamped
@@ -506,11 +484,13 @@ void BuildLodPreviewSlider(UIElement* root, ModelAsset* model,
             if (lod <= 0)
             {
                 target.ActiveLabel->SetText("");
+                target.ActiveLabel->AddClass("hidden");
                 target.ActiveLabel->RemoveClass("clamped");
                 continue;
             }
             const int clamped = std::min<int>(lod, static_cast<int>(target.LodCount) - 1);
             target.ActiveLabel->SetText("shows LOD" + std::to_string(clamped));
+            target.ActiveLabel->RemoveClass("hidden");
             if (clamped < lod)
                 target.ActiveLabel->AddClass("clamped");
             else
@@ -540,10 +520,10 @@ void BuildLodPreviewSlider(UIElement* root, ModelAsset* model,
                 readoutPtr->SetText(formatReadout(lod));
             updatePreviewTargets(lod);
         };
-        slider->SetOnValueChanging([apply](const float& v) mutable { apply(v); });
-        slider->SetOnValueChanged([apply](const float& v) mutable { apply(v); });
-        valueField->SetOnValueChanging([apply](const int& v) mutable { apply(static_cast<float>(v)); });
-        valueField->SetOnValueChanged([apply](const int& v) mutable { apply(static_cast<float>(v)); });
+        slider->SetOnValueChanging([apply](const float& value) mutable { apply(value); });
+        slider->SetOnValueChanged([apply](const float& value) mutable { apply(value); });
+        valueField->SetOnValueChanging([apply](const int& value) mutable { apply(static_cast<float>(value)); });
+        valueField->SetOnValueChanged([apply](const int& value) mutable { apply(static_cast<float>(value)); });
     }
 }
 
@@ -587,6 +567,29 @@ void BuildExplicitLodSlotSection(UIElement* root, const std::filesystem::path& a
     }
 }
 
+// Saves one edit of the model's LOD settings and refreshes the page. The edit waits for Generate LODs, unless it
+// changes whether the model generates levels: then the model loads again, with generated levels or without them.
+void SaveLodSettings(const std::filesystem::path& assetPath, const GUID& guid,
+                     const std::function<void(LodAssetSettings&)>& edit,
+                     const std::function<void()>& requestInspectorRefresh)
+{
+    auto& assets = EngineCore::GetInstance().GetAssetManager();
+    const bool generated = ResolveLodSettings(&assets, assetPath).Generate;
+    LodAssetSettings settings = LodAssetSettings::Load(assets.GetRegistry(), assetPath);
+    edit(settings);
+    settings.Save(assets.GetRegistry(), assetPath);
+
+    const ResolvedLodSettings resolved = ResolveLodSettings(&assets, assetPath);
+    if (resolved.Generate != generated)
+    {
+        // The load applies the settings of now, so the page asks for no press of Generate LODs.
+        GeneratedLodHashStore()[guid] = HashResolvedLodConfig(resolved);
+        ReloadModel(assetPath);
+    }
+    if (requestInspectorRefresh)
+        requestInspectorRefresh();
+}
+
 void BuildLodSection(UIElement* root, ModelAsset* model, std::function<void()> requestInspectorRefresh)
 {
     const std::filesystem::path assetPath = model->GetPath();
@@ -598,15 +601,8 @@ void BuildLodSection(UIElement* root, ModelAsset* model, std::function<void()> r
     const LodAssetSettings settings = LodAssetSettings::Load(assets.GetRegistry(), assetPath);
     const ResolvedLodSettings resolved = ResolveLodSettings(&assets, assetPath);
 
-    // Persist a single field edit to kv WITHOUT regenerating (explicit Generate
-    // applies it), then refresh so greyed states and the staleness hint update.
-    auto persist = [assetPath, requestInspectorRefresh](const std::function<void(LodAssetSettings&)>& mutate) {
-        auto& registry = EngineCore::GetInstance().GetAssetManager().GetRegistry();
-        LodAssetSettings edited = LodAssetSettings::Load(registry, assetPath);
-        mutate(edited);
-        edited.Save(registry, assetPath);
-        if (requestInspectorRefresh)
-            requestInspectorRefresh();
+    auto persist = [assetPath, guid, requestInspectorRefresh](const std::function<void(LodAssetSettings&)>& edit) {
+        SaveLodSettings(assetPath, guid, edit, requestInspectorRefresh);
     };
 
     InspectorDrag::AddToggleRow(root, "Use project defaults", settings.UseGlobal,
@@ -623,7 +619,7 @@ void BuildLodSection(UIElement* root, ModelAsset* model, std::function<void()> r
     {
         InspectorDrag::AddToggleRow(root, "Auto-generate LODs", settings.Generate,
             [persist](bool v) { persist([v](LodAssetSettings& s) { s.Generate = v; }); },
-            "Generate simplified LODs for this model on import/reload");
+            "Generate simplified LODs when this model loads. A change loads the model again.");
 
         InspectorDrag::AddIntRowWithDrag(root, "LOD Count", static_cast<int>(settings.LodCount),
             [](int) {},
@@ -662,20 +658,14 @@ void BuildLodSection(UIElement* root, ModelAsset* model, std::function<void()> r
                 });
             });
         }
-
-        if (ModelHasSkinnedMesh(model))
-        {
-            InspectorDrag::AddToggleRow(root, "Generate for skinned meshes", settings.GenerateSkinned,
-                [persist](bool v) { persist([v](LodAssetSettings& s) { s.GenerateSkinned = v; }); },
-                "Experimental: simplify skinned meshes (position-only simplify can cause weight swim)");
-        }
     }
 
     // Staleness hint: RESOLVED config changed since the last Generate. Silent
-    // when provenance is unknown (never generated this session).
+    // when provenance is unknown (never generated this session) and while
+    // generation is off, because the button is then off too.
     const uint64_t currentHash = HashResolvedLodConfig(resolved);
     if (auto it = GeneratedLodHashStore().find(guid);
-        it != GeneratedLodHashStore().end() && it->second != currentHash)
+        resolved.Generate && it != GeneratedLodHashStore().end() && it->second != currentHash)
     {
         InspectorUI::AddTextBlock(root, "Settings changed - press Generate to apply",
                                   "inspector-asset-type-line");
@@ -687,19 +677,29 @@ void BuildLodSection(UIElement* root, ModelAsset* model, std::function<void()> r
     }
     else
     {
-        AddButton(root, "Generate LODs", [assetPath, model, guid, requestInspectorRefresh] {
+        const char* generateTooltip =
+            "Generate LODs now using the resolved settings; fires a reload so the preview updates.";
+        if (!resolved.Generate)
+            generateTooltip = settings.UseGlobal
+                                  ? "LOD generation is off in the project settings, so the next load and the export make "
+                                    "no levels. Turn off Use project defaults and turn on Auto-generate LODs."
+                                  : "LOD generation is off for this model, so the next load and the export make no "
+                                    "levels. Turn on Auto-generate LODs.";
+        Button* generate = AddButton(root, "Generate LODs", [assetPath, model, guid, requestInspectorRefresh] {
             auto& assetManager = EngineCore::GetInstance().GetAssetManager();
             const ResolvedLodSettings r = ResolveLodSettings(&assetManager, assetPath);
             // Regenerate in place; the MeshGPURegistry content-hash check
             // re-uploads the changed LOD table under the same handle on reload.
-            model->GenerateLODs(r.Config, r.GenerateSkinned);
+            model->GenerateLODs(r.Config);
             GeneratedLodHashStore()[guid] = HashResolvedLodConfig(r);
             if (!guid.IsNull())
                 assetManager.GetEventDispatcher().DispatchEvent(
-                    AssetEvent(AssetEventType::AssetReloaded, guid, AssetType::Model, assetPath.string()));
+                    AssetEvent(AssetEventType::AssetReloaded, guid, AssetType::Model, assetPath));
             if (requestInspectorRefresh)
                 requestInspectorRefresh();
-        }, "Generate LODs now using the resolved settings; fires a reload so the preview updates.");
+        }, generateTooltip);
+        if (generate)
+            generate->SetEnabled(resolved.Generate);
     }
 
     BuildExplicitLodSlotSection(root, assetPath, requestInspectorRefresh);
@@ -1046,7 +1046,7 @@ void BuildModelTab(UIElement* root,
                    std::function<void()> requestInspectorRefresh,
                    IThumbnailProvider* thumbs)
 {
-    InspectorUI::AddTextBlock(root, assetPath.string(), "inspector-asset-path");
+    InspectorUI::AddAssetPathRow(root, assetPath);
     BuildOrientationPreview(root, assetPath, thumbs);
     const ModelFormat format = ModelAsset::FormatFromPath(assetPath);
     if (ModelAsset::UsesAxisImportOptions(format))

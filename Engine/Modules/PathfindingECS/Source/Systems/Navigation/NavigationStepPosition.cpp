@@ -41,17 +41,27 @@ const Mathematics::WorldPosition* FindOutsideMove(ECS::World& world, ECS::Entity
     return placed != state.DrawnPosition ? &placed : nullptr;
 }
 
+const Mathematics::WorldPosition& FindStepPosition(ECS::World& world, ECS::EntityHandle entity,
+                                                   const Components::NavigationAgentState& state,
+                                                   const Components::Transform* transform,
+                                                   const Components::WorldTransform& worldTransform)
+{
+    if (!state.HasStepPosition)
+        return worldTransform.Position;
+    const Mathematics::WorldPosition* placed = FindOutsideMove(world, entity, state, transform, worldTransform);
+    return placed ? *placed : state.StepPosition;
+}
+
 const Mathematics::WorldPosition& TakeStepPosition(ECS::World& world, ECS::EntityHandle entity,
                                                    Components::NavigationAgentState& state,
                                                    const Components::Transform* transform,
                                                    const Components::WorldTransform& worldTransform)
 {
-    const Mathematics::WorldPosition* placed =
-        state.HasStepPosition ? FindOutsideMove(world, entity, state, transform, worldTransform)
-                              : &worldTransform.Position;
-    if (placed)
+    const Mathematics::WorldPosition& placed = FindStepPosition(world, entity, state, transform, worldTransform);
+    // Only an outside move or a first step gives a place that is not the StepPosition itself.
+    if (&placed != &state.StepPosition)
     {
-        const Mathematics::WorldPosition place = *placed;
+        const Mathematics::WorldPosition place = placed;
         state.PreviousStepPosition = place;
         state.StepPosition = place;
         state.DrawnPosition = place;
@@ -93,10 +103,20 @@ void TurnTowardVelocity(const Components::NavigationAgent& agent, Components::Na
     const float32 speedSquared = state.Velocity.x * state.Velocity.x + state.Velocity.z * state.Velocity.z;
     if (speedSquared < kTurnMinimumSpeed * kTurnMinimumSpeed)
         return;
-    const Mathematics::Radians heading = Math::Atan2(state.Velocity.x, state.Velocity.z);
-    const Mathematics::Radians turn = Math::MoveTowards(0.0f, Mathematics::SignedAngleDifference(state.StepYaw, heading),
-                                                        Mathematics::ToRadians(agent.TurnSpeed) * deltaTime);
+    TurnTowardYaw(agent, state, Math::Atan2(state.Velocity.x, state.Velocity.z), deltaTime);
+}
+
+bool TurnTowardYaw(const Components::NavigationAgent& agent, Components::NavigationAgentState& state, float32 yaw,
+                   float32 deltaTime)
+{
+    state.PreviousStepYaw = state.StepYaw;
+    if (!(agent.TurnSpeed > 0.0f))
+        return true;
+    const Mathematics::Radians difference = Mathematics::SignedAngleDifference(state.StepYaw, yaw);
+    const Mathematics::Radians turn =
+        Math::MoveTowards(0.0f, difference, Mathematics::ToRadians(agent.TurnSpeed) * deltaTime);
     state.StepYaw = Mathematics::WrapAngle(state.StepYaw + turn);
+    return turn == difference;
 }
 
 } // namespace GameEngine::PathfindingECS

@@ -55,7 +55,7 @@ std::map<std::string, uint32_t> ReadGlslLaneAliases()
 std::map<std::string, uint32_t> ReadDdgiHardwareAccessorLanes()
 {
     const fs::path path =
-        fs::path(RENDERING_SOURCE_DIR) / "Shaders" / "Includes" / "ddgi_hit_shade.glsl";
+        fs::path(RENDERING_SOURCE_DIR) / "Shaders" / "Includes" / "ddgi_trace_common.glsl";
     std::ifstream in(path);
     EXPECT_TRUE(in.good()) << "cannot read " << path;
 
@@ -199,7 +199,7 @@ TEST(LegacyMaterialLaneTests, TheDdgiHardwareAccessorsReadTheLanesTheTablePlaces
     for (const Expected& e : expected)
     {
         ASSERT_TRUE(accessors.count(e.Accessor))
-            << e.Accessor << " is not a fixed-lane accessor in ddgi_hit_shade.glsl";
+            << e.Accessor << " is not a fixed-lane accessor in ddgi_trace_common.glsl";
         const LegacyMaterialLane* lane = FindLegacyMaterialLane(e.Name);
         ASSERT_NE(lane, nullptr) << e.Name << " left the legacy table";
         EXPECT_EQ(accessors.at(e.Accessor), lane->Lane)

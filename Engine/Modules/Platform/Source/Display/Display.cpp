@@ -484,6 +484,16 @@ MonitorInfo GetPrimaryMonitorInfo()
     return monitors.empty() ? MonitorInfo{} : monitors.front();
 }
 
+double GetMonitorRefreshRate(int monitorIndex)
+{
+    for (const MonitorInfo& monitor : CurrentMonitors())
+    {
+        if (monitor.index == monitorIndex)
+            return monitor.refreshRate;
+    }
+    return 0.0;
+}
+
 bool IsGamescopeSession()
 {
     return HasEnv("GAMESCOPE_WAYLAND_DISPLAY") || HasEnv("ENABLE_GAMESCOPE_WSI") ||

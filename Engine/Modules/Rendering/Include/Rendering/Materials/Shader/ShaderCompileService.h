@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "Rendering/Materials/Shader/ShaderMeta.h"
+#include "Types/FunctionRef.h"
 
 namespace GameEngine { namespace Rendering {
 
@@ -66,12 +67,16 @@ struct ShaderProgramCompileResult
     // recorded nowhere — the closure scan skips it, and the includer logs an
     // error and substitutes empty content without recording it — so creating
     // that missing file re-triggers nothing.
-    std::vector<std::string> includeClosurePaths;
+    std::vector<std::filesystem::path> includeClosurePaths;
 };
 
 class ShaderCompileService
 {
 public:
+    /// Runs work synchronously. Cache misses on this thread share a shaderc compiler as needed.
+    /// Nested batches restore the outer compiler on return or exception.
+    static void RunCompileBatch(FunctionRef<void()> work);
+
     // Resolve a shader program to its cached .shaderpkg, compiling it if the
     // cache misses and this runtime can compile. The cache key is derived from
     // compile inputs only (source bytes, defines, entry point, stage, and the
@@ -146,6 +151,12 @@ public:
     static bool ServeCachedProgram(const std::filesystem::path& shaderPkgPath, ShaderSourceKind kind,
                                    ShaderProgramCompileResult& out);
 };
+
+// Call this after any shader source file (.glsl, .hlsl, .vert, .frag, ...) is written,
+// created, deleted or renamed. The compile path holds every source and every #include
+// resolution it has read in memory and never re-reads a file until this runs; it empties
+// that cache, so the next compile key and compile read the disk again. Thread-safe.
+void NotifyShaderSourcesChanged();
 
 }} // namespace GameEngine::Rendering
 

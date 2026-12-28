@@ -17,7 +17,7 @@ namespace
 
 constexpr float kTargetPixelError = 8.0f;
 
-// A feature driven the way CBTUpdateSystem drives it: the screen-space metric with the pool-pressure switch on.
+// A feature driven the way CBTUpdateSystem drives it: the screen-space metric with the pool-pressure scale on.
 void DriveFeature(CBTTerrainECS::CBTRenderFeature& feature, uint32_t domainMode)
 {
     CBTTerrain::CBTClassifyDesc classify;

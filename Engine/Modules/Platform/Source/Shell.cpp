@@ -5,10 +5,14 @@
 
 #include "Logger/Logger.h"
 #include "Platform/Process.h"
-#include "ProgramLaunch_Win32.h"
+#include "Platform/ProgramStart.h"
+#include "Platform/WideText.h"
+#include "Program/ProgramLaunch_Win32.h"
+#include "Types/PathUtils.h"
 
 #include <atomic>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
 #include <system_error>
@@ -35,16 +39,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <signal.h>
-#include <spawn.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <thread>
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #endif
-extern char** environ;
 #endif
 
 namespace GameEngine
@@ -92,16 +94,6 @@ BOOL CALLBACK PickLargestWindowProc(HWND hwnd, LPARAM param)
         scan->best = hwnd;
     }
     return TRUE;
-}
-
-std::wstring Utf8ToWide(const std::string& s)
-{
-    if (s.empty())
-        return std::wstring();
-    const int wlen = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring out(static_cast<size_t>(wlen), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), wlen);
-    return out;
 }
 
 HWND ResolveDialogOwnerHwnd()
@@ -152,10 +144,16 @@ void PrepareDialogForeground(HWND ownerHwnd)
 // Z-order race between SetForegroundWindow and the swapchain present).
 struct DialogPromoteContext
 {
-    DWORD pid = 0;
-    HWND ownerHwnd = nullptr;
-    std::atomic<bool> stop{false};
+    DWORD Pid = 0;
+    HWND OwnerHwnd = nullptr;
+    std::atomic<bool> Stop{false};
 };
+
+// The promoter looks for the dialog window once per interval, at most kPromoterAttemptCount times (3 s in total).
+constexpr int kPromoterAttemptIntervalMs = 50;
+constexpr int kPromoterAttemptCount = 60;
+// The longest time that a closed dialog waits for its promoter to end.
+constexpr DWORD kPromoterExitWaitMs = 1000;
 
 DWORD WINAPI PromoteDialogToForegroundThread(LPVOID lpParam)
 {
@@ -168,7 +166,7 @@ DWORD WINAPI PromoteDialogToForegroundThread(LPVOID lpParam)
         DWORD pid;
         std::vector<HWND> existing;
     };
-    Snapshot before{ctx->pid, {}};
+    Snapshot before{ctx->Pid, {}};
     EnumWindows([](HWND hwnd, LPARAM param) -> BOOL
     {
         auto* s = reinterpret_cast<Snapshot*>(param);
@@ -181,12 +179,11 @@ DWORD WINAPI PromoteDialogToForegroundThread(LPVOID lpParam)
 
     HWND promoted = nullptr;
     int promoteAttemptMs = 0;
-    // Try for up to ~3 seconds (60 * 50ms). The dialog usually appears
-    // within 100-300ms of Show() being called.
-    for (int attempt = 0; attempt < 60 && !ctx->stop.load(); ++attempt)
+    // The dialog usually opens 100 to 300 ms after Show() starts.
+    for (int attempt = 0; attempt < kPromoterAttemptCount && !ctx->Stop.load(); ++attempt)
     {
-        Sleep(50);
-        promoteAttemptMs = (attempt + 1) * 50;
+        Sleep(kPromoterAttemptIntervalMs);
+        promoteAttemptMs = (attempt + 1) * kPromoterAttemptIntervalMs;
         struct Scan
         {
             DWORD pid;
@@ -195,7 +192,7 @@ DWORD WINAPI PromoteDialogToForegroundThread(LPVOID lpParam)
             HWND found;
             wchar_t foundClassName[64];
         };
-        Scan scan{ctx->pid, ctx->ownerHwnd, &before.existing, nullptr, {}};
+        Scan scan{ctx->Pid, ctx->OwnerHwnd, &before.existing, nullptr, {}};
         EnumWindows([](HWND hwnd, LPARAM param) -> BOOL
         {
             auto* s = reinterpret_cast<Scan*>(param);
@@ -233,11 +230,8 @@ DWORD WINAPI PromoteDialogToForegroundThread(LPVOID lpParam)
                          SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
             SetForegroundWindow(promoted);
             BringWindowToTop(promoted);
-            char classUtf8[256] = {};
-            WideCharToMultiByte(CP_UTF8, 0, scan.foundClassName, -1,
-                                classUtf8, sizeof(classUtf8), nullptr, nullptr);
             Logger::Log::Info("Shell: promoted dialog HWND={} class='{}' after {}ms",
-                              reinterpret_cast<void*>(promoted), classUtf8, promoteAttemptMs);
+                              reinterpret_cast<void*>(promoted), WideToUtf8(scan.foundClassName), promoteAttemptMs);
             break;
         }
     }
@@ -245,70 +239,71 @@ DWORD WINAPI PromoteDialogToForegroundThread(LPVOID lpParam)
         Logger::Log::Warning("Shell: dialog promote thread timed out after {}ms (no new visible window appeared in our process)", promoteAttemptMs);
     return 0;
 }
+
+// Shows `dialog` owned by the editor window and returns what Show() returns. The promoter runs on a thread of its own:
+// Show() holds this thread in the modal loop of the dialog until the dialog closes, and Platform cannot get the
+// engine's job pool. An inline pool would run the promoter before Show() and hold the caller for its full 3 s.
+HRESULT ShowDialogInForeground(IFileDialog& dialog)
+{
+    const HWND ownerHwnd = ResolveDialogOwnerHwnd();
+    PrepareDialogForeground(ownerHwnd);
+    DialogPromoteContext promoteContext;
+    promoteContext.Pid = ::GetCurrentProcessId();
+    promoteContext.OwnerHwnd = ownerHwnd;
+    HANDLE promoteThread = CreateThread(nullptr, 0, PromoteDialogToForegroundThread, &promoteContext, 0, nullptr);
+    const HRESULT shown = dialog.Show(ownerHwnd);
+    promoteContext.Stop.store(true);
+    if (promoteThread)
+    {
+        WaitForSingleObject(promoteThread, kPromoterExitWaitMs);
+        CloseHandle(promoteThread);
+    }
+    return shown;
+}
 #endif
 
 #if !defined(_WIN32)
-// Sets the spawned child's working directory without touching the parent's. macOS has the
-// standard posix_spawn_file_actions_addchdir only from macOS 26, where the _np spelling is
-// deprecated; an older macOS has only the _np spelling.
-void AddSpawnWorkingDirectory(posix_spawn_file_actions_t& actions, const char* directory)
+// The fire-and-forget detached children not reaped yet (including any unpolled ChildProcess handed off on destroy). No
+// thread waits on them: an ended one stays a zombie until the next detached start reaps it; the ones left at exit pass
+// to init. Only these ids are waited on; other code waits on its own children.
+std::mutex s_DetachedChildrenMutex;
+std::vector<pid_t> s_DetachedChildren;
+
+// True when the child ended and is reaped here, or when waitpid finds no such child of this process.
+bool ReapIfEnded(pid_t pid)
 {
-#if defined(__APPLE__)
-    if (__builtin_available(macOS 26.0, *))
+    int status = 0;
+    pid_t result = 0;
+    do
     {
-        posix_spawn_file_actions_addchdir(&actions, directory);
-        return;
-    }
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    posix_spawn_file_actions_addchdir_np(&actions, directory);
-#pragma clang diagnostic pop
-#else
-    posix_spawn_file_actions_addchdir_np(&actions, directory);
-#endif
+        result = waitpid(pid, &status, WNOHANG);
+    } while (result == -1 && errno == EINTR);
+    return result != 0;
 }
 
-void ReapDetachedProcess(pid_t pid)
+void KeepDetachedChildForReaping(pid_t pid)
 {
     if (pid <= 0)
     {
         return;
     }
 
-    std::thread([pid]()
-    {
-        int status = 0;
-        while (waitpid(pid, &status, 0) == -1 && errno == EINTR)
-        {
-        }
-    }).detach();
+    const std::lock_guard<std::mutex> lock(s_DetachedChildrenMutex);
+    std::erase_if(s_DetachedChildren, ReapIfEnded);
+    s_DetachedChildren.push_back(pid);
 }
 
-bool SpawnDetached(const char* const argv[])
+// Hands `arguments` to the program of the system that opens a URL, a file or a folder in its default application.
+bool StartSystemOpener(const std::vector<std::string>& arguments)
 {
-    if (!argv || !argv[0])
-    {
-        return false;
-    }
-    
-    pid_t pid = 0;
-    int status = posix_spawnp(&pid, argv[0], nullptr, nullptr,
-                              const_cast<char* const*>(argv),
-                              environ);
-    if (status != 0)
-    {
-        std::string cmd = argv[0];
-        for (int i = 1; argv[i] != nullptr; ++i)
-        {
-            cmd += " ";
-            cmd += argv[i];
-        }
-        Logger::Log::Warning("Platform: Failed to spawn '{}': error {}", cmd, status);
-        return false;
-    }
-
-    ReapDetachedProcess(pid);
-    return true;
+#if defined(__APPLE__)
+    const std::filesystem::path opener = "/usr/bin/open";
+#else
+    const std::filesystem::path opener = FindNativeProgramOnPath("xdg-open");
+    if (opener.empty())
+        Logger::Log::Warning("Platform: xdg-open is in no PATH folder, so nothing opens; install xdg-utils");
+#endif
+    return LaunchDetached(opener, arguments);
 }
 
 #if !defined(__APPLE__)
@@ -495,6 +490,59 @@ bool ShellExecuteProgram(const std::filesystem::path& executable, std::span<cons
 
 #endif // !defined(_WIN32)
 
+#if !defined(_WIN32)
+// Each stream is /dev/null. With a stream closed, the first file that the program opens gets its number, and what the
+// program prints goes into that file.
+pid_t SpawnPosixExecutable(const std::filesystem::path& executable,
+                           const std::vector<std::string>& arguments,
+                           const std::filesystem::path& workingDirectory)
+{
+    if (executable.empty())
+    {
+        return 0;
+    }
+
+    std::error_code ec;
+    const std::filesystem::path absExe = executable.is_absolute() ? executable : std::filesystem::absolute(executable, ec);
+    const std::string exeUtf8 = ec ? executable.string() : absExe.string();
+
+    ProgramStart start{.Program = exeUtf8,
+                       .Arguments = {exeUtf8},
+                       .Environment = BuildChildEnvironment({}).value(),
+                       .WorkingDirectory = workingDirectory.string(),
+                       .Stdin = kNullStream,
+                       .Stdout = kNullStream,
+                       .Stderr = kNullStream};
+    start.Arguments.insert(start.Arguments.end(), arguments.begin(), arguments.end());
+    const StartedProgram started = StartProgram(start);
+    if (started.Error != 0)
+    {
+        Logger::Log::Warning("Platform: Failed to launch '{}': {}", exeUtf8, started.Error);
+        return 0;
+    }
+    return started.Id;
+}
+#else
+std::optional<std::vector<std::wstring>> ConvertUtf8ArgumentsToWide(
+    const std::filesystem::path& executable, const std::vector<std::string>& arguments)
+{
+    std::vector<std::wstring> wideArguments;
+    wideArguments.reserve(arguments.size());
+    for (const std::string& argument : arguments)
+    {
+        const std::optional<std::filesystem::path> text = PathFromUtf8IfValid(argument);
+        if (!text)
+        {
+            Logger::Log::Warning("Platform: did not launch '{}': an argument is not UTF-8 text; pass text as UTF-8",
+                                 PathToUtf8(executable));
+            return std::nullopt;
+        }
+        wideArguments.push_back(text->native());
+    }
+    return wideArguments;
+}
+#endif
+
 } // namespace
 
 bool OpenUrl(const std::string& url)
@@ -506,12 +554,8 @@ bool OpenUrl(const std::string& url)
     const std::wstring wUrl(url.begin(), url.end());
     HINSTANCE res = ::ShellExecuteW(nullptr, L"open", wUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     return reinterpret_cast<INT_PTR>(res) > 32;
-#elif defined(__APPLE__)
-    const char* argv[] = {"open", url.c_str(), nullptr};
-    return SpawnDetached(argv);
 #else
-    const char* argv[] = {"xdg-open", url.c_str(), nullptr};
-    return SpawnDetached(argv);
+    return StartSystemOpener({url});
 #endif
 }
 
@@ -537,26 +581,13 @@ bool OpenPath(const std::filesystem::path& path)
                                     nullptr,
                                     SW_SHOWNORMAL);
     return reinterpret_cast<INT_PTR>(res) > 32;
-#elif defined(__APPLE__)
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec))
-    {
-        return false;
-    }
-
-    const std::string utf8 = path.string();
-    const char* argv[] = {"open", utf8.c_str(), nullptr};
-    return SpawnDetached(argv);
 #else
     std::error_code ec;
     if (!std::filesystem::exists(path, ec))
     {
         return false;
     }
-
-    const std::string utf8 = path.string();
-    const char* argv[] = {"xdg-open", utf8.c_str(), nullptr};
-    return SpawnDetached(argv);
+    return StartSystemOpener({path.string()});
 #endif
 }
 
@@ -626,18 +657,9 @@ bool ShowInFileManager(const std::filesystem::path& path)
     const std::string utf8 = absPath.native();
     const bool isDirectory = std::filesystem::is_directory(absPath, ec);
 
-    if (!isDirectory)
-    {
-        // Reveal the file in Finder using full path to 'open' command
-        const char* argv[] = {"/usr/bin/open", "-R", utf8.c_str(), nullptr};
-        return SpawnDetached(argv);
-    }
-
-    // Directory case: open the directory itself
-    {
-        const char* argv[] = {"/usr/bin/open", utf8.c_str(), nullptr};
-        return SpawnDetached(argv);
-    }
+    if (isDirectory)
+        return StartSystemOpener({utf8});
+    return StartSystemOpener({"-R", utf8}); // reveals the file in Finder
 
 #else
     // On Linux and other Unix-like systems, fall back to opening the
@@ -653,9 +675,7 @@ bool ShowInFileManager(const std::filesystem::path& path)
         return false;
     }
 
-    const std::string utf8 = folder.string();
-    const char* argv[] = {"xdg-open", utf8.c_str(), nullptr};
-    return SpawnDetached(argv);
+    return StartSystemOpener({folder.string()});
 #endif
 }
 
@@ -667,125 +687,17 @@ bool LaunchDetached(const std::filesystem::path& executable,
         return false;
 
 #if defined(_WIN32)
-    std::vector<std::wstring> wideArguments;
-    wideArguments.reserve(arguments.size());
-    for (const std::string& argument : arguments)
-        wideArguments.push_back(std::filesystem::path(argument).wstring());
-    return ShellExecuteProgram(executable, wideArguments, workingDirectory);
-#else
-    std::error_code ec;
-    const std::filesystem::path absExe = executable.is_absolute() ? executable : std::filesystem::absolute(executable, ec);
-    const std::string exeUtf8 = ec ? executable.string() : absExe.string();
-
-    std::vector<std::string> storage;
-    storage.reserve(arguments.size() + 1u);
-    storage.push_back(exeUtf8);
-    for (const auto& arg : arguments)
-        storage.push_back(arg);
-
-    std::vector<char*> argv;
-    argv.reserve(storage.size() + 1u);
-    for (auto& arg : storage)
-        argv.push_back(arg.data());
-    argv.push_back(nullptr);
-
-    posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-#if defined(POSIX_SPAWN_CLOEXEC_DEFAULT)
-    posix_spawnattr_t attr;
-    posix_spawnattr_init(&attr);
-    short flags = POSIX_SPAWN_CLOEXEC_DEFAULT;
-    posix_spawnattr_setflags(&attr, flags);
-#else
-    posix_spawnattr_t attr;
-    posix_spawnattr_init(&attr);
-#endif
-
-    std::string cwdUtf8;
-    if (!workingDirectory.empty())
-    {
-        cwdUtf8 = workingDirectory.string();
-        AddSpawnWorkingDirectory(actions, cwdUtf8.c_str());
-    }
-
-    pid_t pid = 0;
-    const int status = posix_spawn(&pid, exeUtf8.c_str(), &actions, &attr, argv.data(), environ);
-
-    posix_spawn_file_actions_destroy(&actions);
-    posix_spawnattr_destroy(&attr);
-
-    if (status != 0)
-    {
-        Logger::Log::Warning("Platform: Failed to launch '{}': {}", exeUtf8, status);
+    const std::optional<std::vector<std::wstring>> wideArguments = ConvertUtf8ArgumentsToWide(executable, arguments);
+    if (!wideArguments)
         return false;
-    }
+    return ShellExecuteProgram(executable, *wideArguments, workingDirectory);
+#else
+    const pid_t pid = SpawnPosixExecutable(executable, arguments, workingDirectory);
+    if (pid <= 0)
+        return false;
 
-    ReapDetachedProcess(pid);
+    KeepDetachedChildForReaping(pid);
     return true;
-#endif
-}
-
-int LaunchDetachedGetPid(const std::filesystem::path& executable,
-                         const std::vector<std::string>& arguments,
-                         const std::filesystem::path& workingDirectory)
-{
-#if defined(_WIN32)
-    LaunchDetached(executable, arguments, workingDirectory);
-    return 0;
-#else
-    std::error_code ec;
-    const std::filesystem::path absExe = executable.is_absolute() ? executable : std::filesystem::absolute(executable, ec);
-    const std::string exeUtf8 = ec ? executable.string() : absExe.string();
-
-    std::vector<std::string> storage;
-    storage.reserve(arguments.size() + 1u);
-    storage.push_back(exeUtf8);
-    for (const auto& arg : arguments)
-    {
-        storage.push_back(arg);
-    }
-
-    std::vector<char*> argv;
-    argv.reserve(storage.size() + 1u);
-    for (auto& arg : storage)
-    {
-        argv.push_back(arg.data());
-    }
-    argv.push_back(nullptr);
-
-    posix_spawn_file_actions_t actions;
-    posix_spawn_file_actions_init(&actions);
-    std::string cwdUtf8;
-    if (!workingDirectory.empty())
-    {
-        cwdUtf8 = workingDirectory.string();
-        // Set the child's working directory without touching the parent's CWD.
-        AddSpawnWorkingDirectory(actions, cwdUtf8.c_str());
-    }
-
-#if defined(POSIX_SPAWN_CLOEXEC_DEFAULT)
-    posix_spawnattr_t attr;
-    posix_spawnattr_init(&attr);
-    short flags = POSIX_SPAWN_CLOEXEC_DEFAULT;
-    posix_spawnattr_setflags(&attr, flags);
-#else
-    posix_spawnattr_t attr;
-    posix_spawnattr_init(&attr);
-#endif
-
-    pid_t pid = 0;
-    const int status = posix_spawn(&pid, exeUtf8.c_str(), &actions, &attr, argv.data(), environ);
-
-    posix_spawn_file_actions_destroy(&actions);
-    posix_spawnattr_destroy(&attr);
-
-    if (status != 0)
-    {
-        Logger::Log::Warning("Platform: Failed to launch '{}': {}", exeUtf8, status);
-        return 0;
-    }
-
-    return static_cast<int>(pid);
 #endif
 }
 
@@ -811,6 +723,196 @@ bool IsProcessRunning(int pid)
     // kill(pid, 0) probes the process without sending a signal: 0 when it exists and may be
     // signalled, EPERM when it exists and belongs to another user.
     return kill(static_cast<pid_t>(pid), 0) == 0 || errno == EPERM;
+#endif
+}
+
+ChildProcess::~ChildProcess()
+{
+    Reset();
+}
+
+ChildProcess::ChildProcess(ChildProcess&& other) noexcept
+#if defined(_WIN32)
+    : m_Handle(other.m_Handle), m_Pid(other.m_Pid)
+#else
+    : m_Pid(other.m_Pid)
+#endif
+{
+#if defined(_WIN32)
+    other.m_Handle = nullptr;
+#endif
+    other.m_Pid = 0;
+}
+
+ChildProcess& ChildProcess::operator=(ChildProcess&& other) noexcept
+{
+    if (this != &other)
+    {
+        Reset();
+#if defined(_WIN32)
+        m_Handle = other.m_Handle;
+        other.m_Handle = nullptr;
+#endif
+        m_Pid = other.m_Pid;
+        other.m_Pid = 0;
+    }
+    return *this;
+}
+
+ChildProcess ChildProcess::Launch(const std::filesystem::path& executable,
+                                  const std::vector<std::string>& arguments,
+                                  const std::filesystem::path& workingDirectory)
+{
+    if (executable.empty())
+    {
+        return {};
+    }
+#if defined(_WIN32)
+    const std::optional<std::vector<std::wstring>> wideArguments = ConvertUtf8ArgumentsToWide(executable, arguments);
+    if (!wideArguments)
+    {
+        return {};
+    }
+
+    const std::filesystem::path program = ProgramToLaunch(executable);
+    if (program.empty())
+    {
+        return {};
+    }
+
+    const std::wstring programW = program.native();
+    std::wstring commandLine = QuoteWindowsArgument(programW);
+    for (const std::wstring& argument : *wideArguments)
+    {
+        commandLine.push_back(L' ');
+        commandLine += QuoteWindowsArgument(argument);
+    }
+
+    const std::wstring folder = workingDirectory.native();
+    STARTUPINFOW startupInfo{};
+    startupInfo.cb = sizeof(startupInfo);
+    PROCESS_INFORMATION processInfo{};
+    const BOOL created = ::CreateProcessW(
+        programW.c_str(), commandLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+        folder.empty() ? nullptr : folder.c_str(), &startupInfo, &processInfo);
+    if (!created)
+    {
+        Logger::Log::Warning("Platform: Failed to launch '{}': error {}", PathToUtf8(program), ::GetLastError());
+        return {};
+    }
+
+    ::CloseHandle(processInfo.hThread);
+    ChildProcess child;
+    child.m_Handle = processInfo.hProcess;
+    child.m_Pid = static_cast<int>(processInfo.dwProcessId);
+    return child;
+#else
+    const pid_t pid = SpawnPosixExecutable(executable, arguments, workingDirectory);
+    if (pid <= 0)
+    {
+        return {};
+    }
+
+    ChildProcess child;
+    child.m_Pid = static_cast<int>(pid);
+    return child;
+#endif
+}
+
+bool ChildProcess::IsValid() const
+{
+#if defined(_WIN32)
+    return m_Handle != nullptr;
+#else
+    return m_Pid > 0;
+#endif
+}
+
+std::optional<ProcessExitStatus> ChildProcess::PollExit()
+{
+#if defined(_WIN32)
+    if (!m_Handle)
+    {
+        return std::nullopt;
+    }
+
+    const HANDLE handle = static_cast<HANDLE>(m_Handle);
+    const DWORD waitResult = ::WaitForSingleObject(handle, 0);
+    if (waitResult == WAIT_TIMEOUT)
+    {
+        return std::nullopt;
+    }
+
+    ProcessExitStatus status{};
+    if (waitResult == WAIT_OBJECT_0)
+    {
+        DWORD exitCode = 0;
+        if (::GetExitCodeProcess(handle, &exitCode))
+        {
+            status.ExitCode = static_cast<int>(exitCode);
+            status.Known = true;
+        }
+    }
+    ::CloseHandle(handle);
+    m_Handle = nullptr;
+    m_Pid = 0;
+    return status;
+#else
+    if (m_Pid <= 0)
+    {
+        return std::nullopt;
+    }
+
+    int rawStatus = 0;
+    pid_t result = 0;
+    do
+    {
+        result = waitpid(static_cast<pid_t>(m_Pid), &rawStatus, WNOHANG);
+    } while (result == -1 && errno == EINTR);
+    if (result == 0)
+    {
+        return std::nullopt;
+    }
+
+    m_Pid = 0;
+    ProcessExitStatus status{};
+    if (result > 0)
+    {
+        if (WIFEXITED(rawStatus))
+        {
+            status.ExitCode = WEXITSTATUS(rawStatus);
+            status.Known = true;
+        }
+        else if (WIFSIGNALED(rawStatus))
+        {
+            status.Signal = WTERMSIG(rawStatus);
+            status.Known = true;
+        }
+    }
+    return status;
+#endif
+}
+
+void ChildProcess::Reset()
+{
+#if defined(_WIN32)
+    if (m_Handle)
+    {
+        ::CloseHandle(static_cast<HANDLE>(m_Handle));
+        m_Handle = nullptr;
+    }
+    m_Pid = 0;
+#else
+    if (m_Pid > 0)
+    {
+        const pid_t pid = static_cast<pid_t>(m_Pid);
+        m_Pid = 0;
+        // Reap at once if already ended, else hand off to detached reaping so no zombie stays.
+        if (!ReapIfEnded(pid))
+        {
+            KeepDetachedChildForReaping(pid);
+        }
+    }
 #endif
 }
 
@@ -895,12 +997,12 @@ static const std::wstring& LatestVisualStudioDevenv()
         if (!std::filesystem::exists(vswhere, ec))
             return {};
         const std::wstring cmd =
-            L"\"" + vswhere.wstring() + L"\" -latest -prerelease -property productPath";
+            L"\"" + vswhere.wstring() + L"\" -latest -prerelease -utf8 -property productPath";
         std::string out = CaptureProcessStdout(cmd);
         out.erase(out.find_last_not_of(" \t\r\n") + 1);
         if (out.empty())
             return {};
-        const std::filesystem::path devenv(out);
+        const std::filesystem::path devenv = PathFromUtf8(out);
         if (!std::filesystem::exists(devenv, ec))
             return {};
         return devenv.wstring();
@@ -1095,12 +1197,13 @@ bool OpenSourceWithProject(const std::filesystem::path& sourcePath,
 #endif
 }
 
-bool SupportsFolderPicker()
+bool SupportsFolderPicker(FolderPurpose /*purpose*/)
 {
     return true;
 }
 
-std::filesystem::path SelectFolder(const std::filesystem::path& initialPath)
+std::filesystem::path SelectFolder(FolderPurpose /*purpose*/, const std::filesystem::path& initialPath,
+                                   std::string* /*failure*/)
 {
 #if defined(_WIN32)
     // Use IFileDialog for folder selection on Windows
@@ -1175,21 +1278,7 @@ std::filesystem::path SelectFolder(const std::filesystem::path& initialPath)
         // disappear behind the editor and the main thread hangs in Show().
         if (SUCCEEDED(hr))
         {
-            HWND ownerHwnd = ResolveDialogOwnerHwnd();
-            PrepareDialogForeground(ownerHwnd);
-            DialogPromoteContext promoteCtx;
-            promoteCtx.pid = ::GetCurrentProcessId();
-            promoteCtx.ownerHwnd = ownerHwnd;
-            HANDLE promoteThread = CreateThread(nullptr, 0,
-                                                PromoteDialogToForegroundThread,
-                                                &promoteCtx, 0, nullptr);
-            hr = pfd->Show(ownerHwnd);
-            promoteCtx.stop.store(true);
-            if (promoteThread)
-            {
-                WaitForSingleObject(promoteThread, 1000);
-                CloseHandle(promoteThread);
-            }
+            hr = ShowDialogInForeground(*pfd);
             if (SUCCEEDED(hr))
             {
                 IShellItem* psi = nullptr;
@@ -1207,7 +1296,7 @@ std::filesystem::path SelectFolder(const std::filesystem::path& initialPath)
                 }
             }
         }
-        
+
         pfd->Release();
     }
     
@@ -1311,20 +1400,8 @@ std::vector<std::filesystem::path> OpenFileDialogWin32(const std::filesystem::pa
         COMDLG_FILTERSPEC spec{};
         if (SUCCEEDED(hr) && filterName && *filterName && filterPattern && *filterPattern)
         {
-            auto widen = [](const char* s) -> std::wstring
-            {
-                if (!s || !*s)
-                    return {};
-                const int wlen = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
-                if (wlen <= 0)
-                    return {};
-                std::wstring out;
-                out.resize((size_t)wlen - 1);
-                MultiByteToWideChar(CP_UTF8, 0, s, -1, out.data(), wlen);
-                return out;
-            };
-            wFilterName = widen(filterName);
-            wFilterPattern = widen(filterPattern);
+            wFilterName = Utf8ToWide(filterName);
+            wFilterPattern = Utf8ToWide(filterPattern);
             if (!wFilterName.empty() && !wFilterPattern.empty())
             {
                 spec.pszName = wFilterName.c_str();
@@ -1368,21 +1445,7 @@ std::vector<std::filesystem::path> OpenFileDialogWin32(const std::filesystem::pa
 
         if (SUCCEEDED(hr))
         {
-            HWND ownerHwnd = ResolveDialogOwnerHwnd();
-            PrepareDialogForeground(ownerHwnd);
-            DialogPromoteContext promoteCtx;
-            promoteCtx.pid = ::GetCurrentProcessId();
-            promoteCtx.ownerHwnd = ownerHwnd;
-            HANDLE promoteThread = CreateThread(nullptr, 0,
-                                                PromoteDialogToForegroundThread,
-                                                &promoteCtx, 0, nullptr);
-            hr = pfd->Show(ownerHwnd);
-            promoteCtx.stop.store(true);
-            if (promoteThread)
-            {
-                WaitForSingleObject(promoteThread, 1000);
-                CloseHandle(promoteThread);
-            }
+            hr = ShowDialogInForeground(*pfd);
             if (SUCCEEDED(hr))
             {
                 IShellItemArray* items = nullptr;
@@ -1547,20 +1610,8 @@ std::filesystem::path SaveFile(const std::filesystem::path& initialPath,
         COMDLG_FILTERSPEC spec{};
         if (SUCCEEDED(hr) && filterName && *filterName && filterPattern && *filterPattern)
         {
-            auto widen = [](const char* s) -> std::wstring
-            {
-                if (!s || !*s)
-                    return {};
-                const int wlen = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
-                if (wlen <= 0)
-                    return {};
-                std::wstring out;
-                out.resize((size_t)wlen - 1);
-                MultiByteToWideChar(CP_UTF8, 0, s, -1, out.data(), wlen);
-                return out;
-            };
-            wFilterName = widen(filterName);
-            wFilterPattern = widen(filterPattern);
+            wFilterName = Utf8ToWide(filterName);
+            wFilterPattern = Utf8ToWide(filterPattern);
             if (!wFilterName.empty() && !wFilterPattern.empty())
             {
                 spec.pszName = wFilterName.c_str();
@@ -1610,21 +1661,7 @@ std::filesystem::path SaveFile(const std::filesystem::path& initialPath,
 
         if (SUCCEEDED(hr))
         {
-            HWND ownerHwnd = ResolveDialogOwnerHwnd();
-            PrepareDialogForeground(ownerHwnd);
-            DialogPromoteContext promoteCtx;
-            promoteCtx.pid = ::GetCurrentProcessId();
-            promoteCtx.ownerHwnd = ownerHwnd;
-            HANDLE promoteThread = CreateThread(nullptr, 0,
-                                                PromoteDialogToForegroundThread,
-                                                &promoteCtx, 0, nullptr);
-            hr = pfd->Show(ownerHwnd);
-            promoteCtx.stop.store(true);
-            if (promoteThread)
-            {
-                WaitForSingleObject(promoteThread, 1000);
-                CloseHandle(promoteThread);
-            }
+            hr = ShowDialogInForeground(*pfd);
             if (SUCCEEDED(hr))
             {
                 IShellItem* psi = nullptr;
@@ -1777,44 +1814,6 @@ std::filesystem::path GetExecutablePath()
     std::error_code ec;
     auto p = std::filesystem::read_symlink("/proc/self/exe", ec);
     return ec ? std::filesystem::path{} : p;
-#endif
-}
-
-bool MoveToTrash(const std::filesystem::path& path)
-{
-    if (path.empty())
-        return false;
-
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec))
-        return false;
-
-#if defined(_WIN32)
-    // SHFileOperationW requires a double-null-terminated path list.
-    std::wstring from = path.wstring();
-    from.push_back(L'\0');
-    from.push_back(L'\0');
-
-    SHFILEOPSTRUCTW op{};
-    op.wFunc = FO_DELETE;
-    op.pFrom = from.c_str();
-    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
-    const int result = SHFileOperationW(&op);
-    return result == 0 && !op.fAnyOperationsAborted;
-#elif defined(__APPLE__)
-    extern bool MoveToTrash_macOS(const std::filesystem::path& path);
-    return MoveToTrash_macOS(path);
-#else
-    // Prefer gio (GLib) which implements the XDG trash spec.
-    const std::string utf8 = path.string();
-    pid_t pid = 0;
-    const char* argv[] = {"gio", "trash", "--", utf8.c_str(), nullptr};
-    if (posix_spawnp(&pid, "gio", nullptr, nullptr, const_cast<char**>(argv), environ) != 0)
-        return false;
-    int status = 0;
-    if (waitpid(pid, &status, 0) < 0)
-        return false;
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 #endif
 }
 

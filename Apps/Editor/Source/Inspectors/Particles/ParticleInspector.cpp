@@ -15,8 +15,10 @@
 #include "Inspectors/Particles/Controls/ParticlePreviewControls.h"
 #include "Inspectors/Particles/ParticleEmitterStackSection.h"
 #include "Inspectors/Particles/ParticleRendererInspector.h"
+#include "Inspectors/Particles/ParticleSheet/ParticleSheetRegistration.h"
 #include "Inspectors/Particles/ParticleStack/ParticleStackInspector.h"
-#include "Particles/Assets/ParticleStackAsset.h"
+#include "Inspectors/Particles/ParticleStack/ParticleStackReference.h"
+#include "Inspectors/Particles/ParticleTargetSection.h"
 #include "Particles/ParticleRuntime.h"
 #include "Particles/ParticleStack/ParticleStackDocument.h"
 #include "SceneView/Gizmos/ParticleEmitterGizmo.h"
@@ -71,15 +73,10 @@ void AddSubEmitterSection(const InspectorContext& context, const ParticleEmitter
             "The emitter a spawn rule naming this slot spawns its particles in");
 }
 
-// The stack the emitter runs, when it is loaded; the default stack when it names none.
 std::shared_ptr<const Particles::CompiledParticleStack> RunningStack(const ParticleEmitter3D& emitter)
 {
-    if (emitter.Stack.IsNull())
-        return nullptr;
-    auto* assets = EngineCore::GetInstance().TryGetAssetManager();
-    const auto asset =
-        assets ? std::dynamic_pointer_cast<Particles::ParticleStackAsset>(assets->GetAsset(emitter.Stack.ToGuid())) : nullptr;
-    return asset ? asset->Compiled() : nullptr;
+    const auto* assets = EngineCore::GetInstance().TryGetAssetManager();
+    return assets ? ParticleInspectors::FindRunningStack(*assets, emitter.Stack.ToGuid()) : nullptr;
 }
 
 // What the running stack's continuous emission keeps alive (its rate times its longest lifetime), capped
@@ -173,6 +170,7 @@ void BuildParticleEmitterInspector(const InspectorContext& context)
     RefreshWhenAmountShortfallChanges(context, snapshot);
     ParticleInspectors::AddEmitterStackSection(context);
     AddRenderingSection(context);
+    ParticleInspectors::AddTargetSection(context, EngineCore::GetInstance().TryGetAssetManager());
     AddSubEmitterSection(context, snapshot);
 }
 
@@ -214,6 +212,8 @@ void RegisterParticleInspector()
     RegisterParticleStackInspector();
     InspectorRegistry::Get().RegisterComponentInspector<ParticleEmitter3D>(BuildParticleEmitterInspector);
     ParticleInspectors::RegisterParticleRendererInspector();
+    ParticleInspectors::RegisterParticleSheetInspector();
+    ParticleInspectors::RegisterParticleSheetCreation();
     Editor::SceneTools::RegisterParticleEmitterGizmo();
     RegisterParticleComponentTraits();
 }

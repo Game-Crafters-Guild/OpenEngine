@@ -19,6 +19,7 @@ struct OceanSceneDepthBakeOptions
     Rendering::RenderLayerMask Layers = Rendering::RenderLayerMask::All();
     bool LoadMissingAssets = true;
     bool IncludeDisabledRenderers = false;
+    // A skinned mesh bakes in its bind pose, at its entity's WorldTransform.
     bool IncludeSkinnedMeshes = false;
     bool IncludeTerrainHeightfields = true;
     bool OnlyOceanMeshDepthContributors = false;
@@ -40,8 +41,9 @@ struct OceanSceneDepthBakeStats
 };
 
 // Bakes the current scene's MeshRenderer geometry and planar terrains into a
-// saved ocean depth cache. Sources are filtered by Layers, transformed by
-// WorldTransform, and sampled top-down into Ocean's .oceandepth format. A terrain
+// saved ocean depth cache. Sources are filtered by Layers, placed by their entity's
+// WorldTransform alone (where the mesh is drawn; the entity already holds the mesh's
+// node), and sampled top-down into Ocean's .oceandepth format. A terrain
 // is read at its finest height (SurfaceHeightQuery, RequireFinest), streamed out
 // or not; a texel on a terrain whose height store is still cooking fails the bake.
 bool BakeOceanDepthCacheFromSceneMeshes(ECS::World& world,

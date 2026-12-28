@@ -31,11 +31,11 @@ using namespace GameEngine;
 // It may not grow; lower the pin when it shrinks. The MSVC STL sizes its containers by
 // _ITERATOR_DEBUG_LEVEL: 0 in DebugFast and Release, 2 in Debug (the ASan preset included).
 #if defined(_LIBCPP_VERSION) && UINTPTR_MAX == UINT64_MAX
-static_assert(sizeof(UIElement) == 1576, "sizeof(UIElement) changed (libc++): it may not grow; lower the pin when it shrinks");
+static_assert(sizeof(UIElement) == 1544, "sizeof(UIElement) changed (libc++): it may not grow; lower the pin when it shrinks");
 #elif defined(_MSC_VER) && defined(_WIN64) && _ITERATOR_DEBUG_LEVEL == 0
-static_assert(sizeof(UIElement) == 1664, "sizeof(UIElement) changed (MSVC STL): it may not grow; lower the pin when it shrinks");
+static_assert(sizeof(UIElement) == 1632, "sizeof(UIElement) changed (MSVC STL): it may not grow; lower the pin when it shrinks");
 #elif defined(_MSC_VER) && defined(_WIN64) && _ITERATOR_DEBUG_LEVEL == 2
-static_assert(sizeof(UIElement) == 1832, "sizeof(UIElement) changed (MSVC STL, debug iterators): it may not grow; lower the pin when it shrinks");
+static_assert(sizeof(UIElement) == 1800, "sizeof(UIElement) changed (MSVC STL, debug iterators): it may not grow; lower the pin when it shrinks");
 #endif
 
 // Stage 5 Block C: custom-state string-overload helpers. Mirror the
@@ -247,12 +247,9 @@ UIElement::~UIElement()
     // Expire every WeakRef before anything below runs a callback that might Get() one.
     m_WeakRefBlock.reset();
 
-    // Post handles held by other threads: refuse new posts, and skip the ones already queued.
-    if (m_PostLink)
-    {
-        m_PostLink->ElementAlive = false;
-        m_PostLink->Route.Set(nullptr, nullptr);
-    }
+    // Queued actions and post handles: refuse new posts, and skip the ones already queued.
+    m_PostLink->ElementAlive = false;
+    m_PostLink->Route.Set(nullptr, nullptr);
 
     // Module-owned-handler index: leave it BEFORE m_EventHandlers is destroyed,
     // or the index keeps a dangling element the next module unload would walk.
@@ -285,9 +282,9 @@ UIElement::~UIElement()
     // the element's own bool, dispatches nothing, and says so once.
     //
     // Live in DebugFast, not Debug alone: a detector that only exists in a configuration
-    // nobody runs never fires. It would have caught the three gaps found in round-5 review
-    // (the LoadLayout trio, the reconcile's type-change path, a dying manager's surviving
-    // Mount target) on the existing suite's first run.
+    // nobody runs never fires. It catches a destruction path without a
+    // decision point: the LoadLayout trio, the reconcile's type-change path, a dying manager's
+    // surviving Mount target.
 #if !defined(NDEBUG) || defined(GE_DEV_DIAG)
     if (m_AttachStateDispatched)
     {
@@ -606,7 +603,8 @@ void WarnOnDoomedTreeEdit(const char* op)
     Logger::Log::Warning(
         "UI: {} refused inside a destruction-detach — the subtree is already condemned and "
         "is freed as soon as the dispatch returns, so adopting into it or rescuing out of it "
-        "would dangle. Do the work from a PostAction if it must outlive the teardown.",
+        "would dangle. If the work must outlive the teardown, post it on an element outside the "
+        "condemned subtree: a posted action of a destroyed element is skipped.",
         op);
 }
 } // namespace
@@ -1059,22 +1057,11 @@ std::unique_ptr<UIElement> UIElement::TakeChild(UIElement* child)
 
 void UIElement::RoutePostsTo(UIManager* owner)
 {
-    std::shared_ptr<UI::UiDispatcher> dispatcher = owner ? UIManagerSharedDispatcher(*owner) : nullptr;
-    if (m_PostLink)
-        m_PostLink->Route.Set(dispatcher, owner);
-    m_PostTarget.Set(std::move(dispatcher), owner);
+    m_PostLink->Route.Set(owner ? UIManagerSharedDispatcher(*owner) : nullptr, owner);
 }
 
 UI::UiPostHandle UIElement::GetPostHandle()
 {
-    if (!m_PostLink)
-    {
-        m_PostLink = std::make_shared<UI::UiPostLink>();
-        // Copied from the route rather than rebuilt from m_OwnerManager, which dangles on an
-        // element that outlived its manager; the route names that manager's closed dispatcher.
-        UI::UiPostTarget::Route route = m_PostTarget.Load();
-        m_PostLink->Route.Set(std::move(route.Dispatcher), route.Owner);
-    }
     return UI::UiPostHandle(m_PostLink);
 }
 
@@ -1111,10 +1098,11 @@ bool PostThroughRoute(const UI::UiPostTarget::Route& route, std::function<void()
 
 bool UIElement::PostAction(std::function<void()> action)
 {
+    std::function<void()> guarded = UI::UiPostHandle::RunWhileElementLives(m_PostLink, std::move(action));
     // The UI thread inside an update posts to the running manager without touching the route.
     if (UI::IUiDispatcher* current = CurrentUiDispatcher())
-        return current->Post(std::move(action));
-    return PostThroughRoute(m_PostTarget.Load(), std::move(action));
+        return current->Post(std::move(guarded));
+    return PostThroughRoute(m_PostLink->Route.Load(), std::move(guarded));
 }
 
 bool UIElement::PostSafeAction(std::function<void()> action)
@@ -1127,20 +1115,43 @@ bool UIElement::PostSafeAction(std::function<void()> action)
     // route.Owner (m_OwnerManager) may be another one, destroyed before that drain. The guard
     // holds it as a UIManagerRef, built here on the UI thread, so it reads a destroyed owner
     // as gone, including when a successor occupies its address.
-    const UI::UiPostTarget::Route route = m_PostTarget.Load();
+    //
+    // The fault guard names the action's own code, so each posted action is a handler of its own.
+    const UI::UiPostTarget::Route route = m_PostLink->Route.Load();
     const uint64_t id = m_InstanceId;
     if (UI::IUiDispatcher* current = CurrentUiDispatcher())
     {
         return current->Post([action = std::move(action), owner = UIManagerRef(route.Owner), id]() {
             UIManager* manager = owner.Get();
             if (manager && manager->FindElementByInstanceId(id))
-                action();
+                UI::InvokeHandlerGuarded(UI::HandlerSite{"posted action"}, action);
         });
     }
     return PostThroughRoute(route, [action = std::move(action), owner = route.Owner, id]() {
         if (owner && owner->FindElementByInstanceId(id))
-            action();
+            UI::InvokeHandlerGuarded(UI::HandlerSite{"posted action"}, action);
     });
+}
+
+void UIElement::RequestFocus()
+{
+    PostSafeAction([this]
+    {
+        GiveIdOfItsOwn();
+        if (UIManager* const manager = GetOwnerManager())
+            manager->FocusElement(this);
+    });
+}
+
+void UIElement::GiveIdOfItsOwn()
+{
+    const UIManager* const manager = GetOwnerManager();
+    UIElement* const root = manager ? manager->GetRootElement() : nullptr;
+    const UIElement* const first = root ? root->FindById(HashStringId(GetId())) : nullptr;
+    if (!first || first == this)
+        return;
+    static int nextNumber = 2;
+    SetId(GetId() + "-" + std::to_string(nextNumber++));
 }
 
 void UIElement::SetMountHostAsDfsParent(UIElement* host)

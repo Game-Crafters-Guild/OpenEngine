@@ -62,7 +62,7 @@ void ActivateOnRelease(UIElement& element, std::function<void()> activate)
     const UIElement::EventHandlerToken keyToken =
         element.RegisterEventHandler(kEventKeyDown, [activate](UIEvent& ev)
         {
-            if (ev.Key == Input::kKeyCode_Space || ev.Key == Input::kKeyCode_Enter)
+            if (Input::IsActivationKey(ev.Key))
             {
                 activate();
                 ev.Stop();

@@ -89,7 +89,7 @@ void FarFormRenderFeature::Update(RenderServices& services)
             m_Table->MarkRefused(upload.Identity, std::format("its material cannot be made, because {}", error));
             continue;
         }
-        Warming warming{upload.Identity, FarFormMapBytes(upload.Layout, !upload.Maps.Map3.empty()), {}};
+        Warming warming{upload.Identity, FarFormMapBytes(upload.Maps), {}};
         Draw& pending = warming.Pending;
         pending.SphereCenter = upload.Layout.SphereCenter;
         pending.SphereRadius = upload.Layout.SphereRadius;

@@ -4,30 +4,29 @@
 #include "Components/Name.h"
 #include "Components/RuntimeOnlyEntity.h"
 #include "Components/SceneEntityTag.h"
+#include "ECS/ECSTemplates.h"
 #include "EditorContext.h"
 #include "Editor/Hierarchy/HierarchyEntity/HierarchyEntityDecode.h"
-#include "Editor/Vcs/EditorVcsProviderRegistry.h"
 #include "Editor/Vcs/VcsStatusUi.h"
 #include "EditorChangeNotifications.h"
 #include "EditorContextMenu/UIContextMenu.h"
 #include "Logger/Logger.h"
 #include "Panels/HierarchyPanel.h"
 #include "PlayMode/PlayModeManager.h"
-#include "Scene/SceneSchemaRegistry.h"
 #include "Scene/WorldSnapshotCommand.h"
+#include "Types/StringHash.h"
 #include "UI/EditorIcons.h"
 #include "UI/StyleProperties.h"
 #include "UI/UIElement.h"
-#include "UndoRedo/DeleteEntitiesCommand.h"
+#include "UndoRedo/EntityComponentsEdit.h"
 #include "UndoRedo/UndoRedoService.h"
 #include "VersionControl/EditorVersionControlService.h"
+#include "VersionControl/SceneDiff/SceneBaselineRevert.h"
 #include "VersionControl/SceneDiff/SceneDiffLiveOverlay.h"
 
 #include <functional>
 #include <algorithm>
-#include <cstring>
 #include <sstream>
-#include <unordered_map>
 #include <utility>
 
 namespace GameEngine::Editor
@@ -46,13 +45,8 @@ constexpr uint32_t kCmdRestoreGhostEntity = 0x41B6;
 // unchanged, so it must not borrow an Added/Modified/Removed colour.
 constexpr uint32_t kDescendantOnlyDotColor = 0xFF9AA0A6u;
 
-// An empty diff is asked again a bounded number of times, for a scene file or a
-// status snapshot that is not there yet. Each ask is a memo hit until the file
-// or its status changes, so a retry starts no provider process by itself.
-constexpr uint32_t kContentRetryFrameInterval = 30u;
-constexpr uint32_t kContentRetryAttempts = 4u;
-// How often to notice that the active scene changed while no diff is loaded.
-constexpr uint32_t kScenePathPollFrameInterval = 30u;
+// The entities that one frame reads to find the rows of removed entities: 163,000 entities take 80 frames.
+constexpr size_t kGhostScanEntitiesPerFrame = 2048;
 
 const char* DiffClass(SceneDiffState state)
 {
@@ -66,21 +60,9 @@ const char* DiffClass(SceneDiffState state)
     return nullptr;
 }
 
-size_t DiffCountIndex(SceneDiffState state)
-{
-    switch (state)
-    {
-        case SceneDiffState::Added: return 0;
-        case SceneDiffState::Modified: return 1;
-        case SceneDiffState::Removed: return 2;
-        case SceneDiffState::Unchanged: break;
-    }
-    return 1;
-}
-
 std::string DiffTooltip(std::string_view providerName,
                         const SceneObjectDiff& object,
-                        const std::array<uint32_t, 3>* descendantCounts)
+                        const SceneChangeCounts* descendantCounts)
 {
     std::ostringstream tooltip;
     if (!providerName.empty())
@@ -119,7 +101,7 @@ std::string DiffTooltip(std::string_view providerName,
 
 std::string DescendantTooltip(std::string_view providerName,
                               std::string_view entityLabel,
-                              const std::array<uint32_t, 3>& counts)
+                              const SceneChangeCounts& counts)
 {
     std::ostringstream tooltip;
     if (!providerName.empty())
@@ -143,47 +125,6 @@ ECS::EntityHandle EffectiveParent(ECS::World& world, ECS::EntityHandle entity)
         return parent->Entity;
     return {};
 }
-
-ECS::EntityHandle FindEntityBySceneId(ECS::World& world, std::string_view sceneId)
-{
-    if (sceneId.empty())
-        return {};
-    std::vector<ECS::EntityHandle> alive;
-    world.GetAliveEntitiesSnapshot(alive);
-    for (const ECS::EntityHandle candidate : alive)
-    {
-        const auto* tag = world.GetComponent<Components::SceneEntityTag>(candidate);
-        if (tag && sceneId == tag->View())
-            return candidate;
-    }
-    return {};
-}
-
-struct ComponentBaseline
-{
-    std::string Name;
-    // Field names are folded through SceneSchemaFieldName, so they are owned
-    // strings rather than views into the diff keys.
-    std::vector<std::pair<std::string, std::string>> Properties;
-    bool PresentInBaseline = false;
-    bool PresentInCurrent = false;
-};
-
-std::vector<std::pair<std::string_view, std::string_view>> PropertyViews(
-    const ComponentBaseline& component)
-{
-    return {component.Properties.begin(), component.Properties.end()};
-}
-
-// A baseline line naming a field the component does not have is left out of the revert, as a scene
-// load leaves it out, and the rest of the entity reverts. Logs each one and empties the list.
-void LogSkippedBaselineFields(const std::string& component, std::vector<std::string>& unknownFields)
-{
-    for (const std::string& field : unknownFields)
-        Logger::Log::Warning("Hierarchy scene diff: the revert skips a line of the committed version: {}",
-                             Scene::UnknownFieldMessage(component, field));
-    unknownFields.clear();
-}
 } // namespace
 
 HierarchyVcsController::HierarchyVcsController(HierarchyPanel& panel)
@@ -198,39 +139,49 @@ HierarchyVcsController::~HierarchyVcsController()
 
 void HierarchyVcsController::DetachService()
 {
-    // Unsubscribing does not join a callback already running on the status
-    // thread (Broadcast copies the list and invokes outside the lock). A running
-    // callback only touches its own copy of the coalesced post, and Cancel keeps
-    // any refresh it queued from running.
-    m_StatusRefresh.Cancel();
-    m_VcsSubscription.Reset();
+    // Cancel keeps a refresh that is already queued from running.
+    m_AnswersRefresh.Cancel();
+    m_AnswersSubscription.Reset();
 }
 
 void HierarchyVcsController::SetContext(const EditorContext* context)
 {
     DetachService();
-    if (!context || context->UIReplayActive || !context->VcsService)
+    SceneVersionControl* scene = EditorVersionControlService::SceneOf(context);
+    if (!scene)
         return;
-    // The listener runs on the provider's status thread and does nothing but request: the
-    // provider registry is main-thread-only (unlocked; package module reloads mutate it), so
-    // even the has-anything-changed check waits for the UI thread. An idle poll then costs one
-    // posted no-op.
-    m_StatusRefresh = UI::UiCoalescedPost(m_Panel.GetPostHandle(), [this]()
-    {
-        // The broadcast fires once per poll whether or not anything changed; only a real
-        // status transition invalidates and refreshes.
-        if (!InvalidateVersionControlledSceneDiffsWhoseStatusChanged())
-            return;
-        Refresh();
-    });
-    m_VcsSubscription = context->VcsService->AddListener([refresh = m_StatusRefresh]() { refresh.Request(); });
+    m_AnswersRefresh = UI::UiCoalescedPost(m_Panel.GetPostHandle(), [this]() { ShowNewAnswers(); });
+    m_AnswersSubscription = scene->AddListener([refresh = m_AnswersRefresh]() { refresh.Request(); });
 }
 
-void HierarchyVcsController::SetSceneDiffProvider(
-    std::function<std::vector<SceneObjectDiff>()> provider)
+void HierarchyVcsController::ShowNewAnswers()
 {
-    m_SceneDiffProvider = std::move(provider);
-    Refresh();
+    // The answer about one entity that the Inspector or the lock menu asked for changes no row.
+    const SceneVersionControl* scene = SceneState();
+    if (scene && std::exchange(m_ShownSceneRevision, scene->SceneRevision()) != scene->SceneRevision())
+        Refresh();
+    OpenAwaitedLockMenu();
+}
+
+SceneVersionControl* HierarchyVcsController::SceneState() const
+{
+    return EditorVersionControlService::SceneOf(m_Panel.m_Context);
+}
+
+const SceneObjectDiff* HierarchyVcsController::FindChange(std::string_view stableKey) const
+{
+    const SceneVersionControl* scene = SceneState();
+    const SceneChanges* changes = scene ? scene->Changes() : nullptr;
+    if (!changes)
+        return nullptr;
+    const auto found = changes->Entities.find(stableKey);
+    return found == changes->Entities.end() ? nullptr : &found->second;
+}
+
+std::string_view HierarchyVcsController::ProviderName() const
+{
+    const SceneVersionControl* scene = SceneState();
+    return scene ? std::string_view(scene->ProviderName()) : std::string_view{};
 }
 
 void HierarchyVcsController::SetIndicatorVisibilityToggle(std::function<void()> toggle)
@@ -244,32 +195,19 @@ void HierarchyVcsController::ToggleIndicatorVisibility()
         m_IndicatorVisibilityToggle();
 }
 
-void HierarchyVcsController::SetScenePathProvider(
-    std::function<std::optional<std::filesystem::path>()> provider)
-{
-    m_ScenePathProvider = std::move(provider);
-    ReloadLockState(true);
-    if (m_Panel.m_Tree)
-        m_Panel.m_Tree->RefreshFromProvider();
-}
-
 void HierarchyVcsController::Refresh()
 {
     if (!IsEditMode())
         return;
-    // An explicit refresh is a real event (scene load or save, provider
-    // arrival, settings change), so the retry budget starts over.
-    m_RetriesRemaining = kContentRetryAttempts;
-    // No-ops unless the active scene actually changed.
-    ReloadLockState();
-    ReloadDiffCache(false);
+    CountUnsavedDescendants();
+    FindGhostRows();
     RefreshLiveState();
 }
 
 void HierarchyVcsController::RefreshLiveState()
 {
-    if (m_Panel.m_Tree)
-        m_Panel.m_Tree->RefreshFromProvider();
+    // Not only a refresh of the tree: that one binds just the rows that changed in the world when there are any.
+    m_Panel.RePresentHeldRows();
 }
 
 bool HierarchyVcsController::IsEditMode() const
@@ -278,82 +216,25 @@ bool HierarchyVcsController::IsEditMode() const
            m_Panel.m_Context->PlayMode->GetState() == PlayModeState::Edit;
 }
 
-void HierarchyVcsController::ReloadDiffCache(bool isRetry)
-{
-    if (!IsEditMode())
-        return;
-    if (isRetry && m_RetriesRemaining > 0)
-        --m_RetriesRemaining;
-    // Lock state is not reloaded here: it changes on user action, not on every
-    // hierarchy refresh, and querying it costs provider processes.
-    m_SceneDiffByStableKey.clear();
-    m_DescendantDiffCounts.clear();
-    m_SceneDiffProviderName.clear();
-
-    EditorVcsProviderDescriptor provider;
-    const bool hasActiveProvider =
-        EditorVcsProviderRegistry::Get().TryGetActiveProvider(provider) &&
-        provider.Integration && provider.Integration().IsRepository();
-    m_AwaitingProvider = static_cast<bool>(m_SceneDiffProvider) && !hasActiveProvider;
-    m_AwaitingContent = false;
-    if (!m_SceneDiffProvider)
-        return;
-
-    m_DiffScenePath = m_ScenePathProvider ? m_ScenePathProvider() : std::nullopt;
-    auto objects = m_SceneDiffProvider();
-    m_AwaitingContent =
-        hasActiveProvider && objects.empty() && m_RetriesRemaining > 0;
-    m_RetryFrames = m_AwaitingContent ? kContentRetryFrameInterval : 0u;
-    for (SceneObjectDiff& object : objects)
-        if (object.IsEntity)
-            m_SceneDiffByStableKey.emplace(object.StableKey, std::move(object));
-    RebuildDescendantDiffCounts();
-    if (hasActiveProvider)
-        m_SceneDiffProviderName = provider.DisplayName;
-    RebuildGhostRows();
-}
-
-void HierarchyVcsController::ReloadLockState(bool force)
-{
-    if (!IsEditMode())
-        return;
-    const auto nextPath = m_ScenePathProvider ? m_ScenePathProvider() : std::nullopt;
-    // GetLockInfo spawns provider processes and, for Git LFS, talks to the lock
-    // server with no timeout. Query it when the answer can actually have
-    // changed — a different scene, or a user lock action — never on a timer.
-    if (!force && nextPath == m_SceneLockPath && m_LockStateQueried)
-        return;
-
-    m_SceneLockPath = nextPath;
-    m_LockStateQueried = true;
-    m_SceneLockInfo = {};
-    m_SceneLockProviderName.clear();
-    EditorVcsProviderDescriptor provider;
-    if (!m_SceneLockPath ||
-        !EditorVcsProviderRegistry::Get().TryGetActiveProvider(provider) ||
-        !provider.Integration || !provider.Integration().IsRepository())
-        return;
-    m_SceneLockInfo = provider.Integration().GetLockInfo(*m_SceneLockPath);
-    m_SceneLockProviderName = provider.DisplayName;
-}
-
 bool HierarchyVcsController::IsSceneLocked() const
 {
     // Holding the lock is what grants the right to edit, so only someone else's
     // lock presents the hierarchy as locked.
-    return m_SceneLockInfo.State == VCSLockState::LockedByOthers;
+    const SceneVersionControl* scene = SceneState();
+    return scene && scene->Lock().State == VCSLockState::LockedByOthers;
 }
 
 std::string HierarchyVcsController::LockTooltip(bool locallyLocked) const
 {
     std::string text = locallyLocked ? "Editor lock: entity is locked"
                                      : "Editor lock: entity is unlocked";
-    if (m_SceneLockInfo.State == VCSLockState::LockedByMe)
-        text += "\n" + m_SceneLockProviderName + ": scene file locked by you";
-    else if (m_SceneLockInfo.State == VCSLockState::LockedByOthers)
-        text += "\n" + m_SceneLockProviderName + ": scene file locked by " +
-                (m_SceneLockInfo.Owner.empty() ? std::string("another user")
-                                               : m_SceneLockInfo.Owner);
+    const SceneVersionControl* scene = SceneState();
+    const VCSLockInfo lock = scene ? scene->Lock() : VCSLockInfo{};
+    if (lock.State == VCSLockState::LockedByMe)
+        text += "\n" + scene->ProviderName() + ": scene file locked by you";
+    else if (lock.State == VCSLockState::LockedByOthers)
+        text += "\n" + scene->ProviderName() + ": scene file locked by " +
+                (lock.Owner.empty() ? std::string("another user") : lock.Owner);
     text += "\nRight-click for lock actions";
     return text;
 }
@@ -388,26 +269,14 @@ void HierarchyVcsController::DecorateRow(ECS::EntityHandle entity, UIElement& ro
         return;
     }
 
-    const auto* sceneTag =
-        m_Panel.m_World
-            ? m_Panel.m_World->GetComponent<Components::SceneEntityTag>(entity)
-            : nullptr;
-    const auto diffIt = sceneTag && sceneTag->value[0] != '\0'
-                            ? m_SceneDiffByStableKey.find(std::string("entity:") + std::string(sceneTag->View()))
-                            : m_SceneDiffByStableKey.end();
+    const SceneObjectDiff* diff = FindEntityDiff(entity);
     const bool liveAdded = IsLiveAddedEntity(entity);
     // Removed cannot describe a row that exists: it means the entity is gone
     // from the file but alive in the world (an unsaved restore), which the
     // ghost suppression already accounts for.
-    const bool hasDiff =
-        liveAdded ||
-        (diffIt != m_SceneDiffByStableKey.end() &&
-         diffIt->second.State != SceneDiffState::Unchanged &&
-         diffIt->second.State != SceneDiffState::Removed);
-    const auto descendantIt = m_DescendantDiffCounts.find(entity);
-    const bool hasDescendantDiff =
-        descendantIt != m_DescendantDiffCounts.end() &&
-        descendantIt->second[0] + descendantIt->second[1] + descendantIt->second[2] > 0;
+    const bool hasDiff = liveAdded || (diff && diff->State != SceneDiffState::Removed);
+    const SceneChangeCounts descendants = DescendantCounts(entity);
+    const bool hasDescendantDiff = descendants != SceneChangeCounts{};
 
     if ((hasDiff || hasDescendantDiff) && !diffDot)
     {
@@ -440,8 +309,7 @@ void HierarchyVcsController::DecorateRow(ECS::EntityHandle entity, UIElement& ro
 
     const SceneDiffState state =
         liveAdded ? SceneDiffState::Added
-                  : (hasDiff ? diffIt->second.State
-                             : SceneDiffState::Modified);
+                  : (hasDiff ? diff->State : SceneDiffState::Modified);
     if (const char* cssClass = DiffClass(state))
         diffDot->AddClass(cssClass);
     if (!hasDiff)
@@ -455,15 +323,11 @@ void HierarchyVcsController::DecorateRow(ECS::EntityHandle entity, UIElement& ro
         if (liveAdded)
         {
             const SceneObjectDiff object = MakeLiveAddedDiff(entity);
-            diffDot->SetTooltip(DiffTooltip(
-                m_SceneDiffProviderName, object,
-                hasDescendantDiff ? &descendantIt->second : nullptr));
+            diffDot->SetTooltip(DiffTooltip(ProviderName(), object, hasDescendantDiff ? &descendants : nullptr));
         }
         else
         {
-            diffDot->SetTooltip(DiffTooltip(
-                m_SceneDiffProviderName, diffIt->second,
-                hasDescendantDiff ? &descendantIt->second : nullptr));
+            diffDot->SetTooltip(DiffTooltip(ProviderName(), *diff, hasDescendantDiff ? &descendants : nullptr));
         }
     }
     else
@@ -472,11 +336,21 @@ void HierarchyVcsController::DecorateRow(ECS::EntityHandle entity, UIElement& ro
             m_Panel.m_World
                 ? m_Panel.m_World->GetComponent<Components::Name>(entity)
                 : nullptr;
-        diffDot->SetTooltip(DescendantTooltip(
-            m_SceneDiffProviderName,
-            name ? name->View() : std::string_view{},
-            descendantIt->second));
+        diffDot->SetTooltip(
+            DescendantTooltip(ProviderName(), name ? name->View() : std::string_view{}, descendants));
     }
+}
+
+bool HierarchyVcsController::ShowContextMenu(TreeId id, float x, float y)
+{
+    m_AwaitedLockMenu.reset();
+    if (IsGhostTreeId(id))
+        ShowGhostContextMenu(id, x, y);
+    else if (IsVcsRowControlPoint(x, y))
+        ShowLockContextMenu(id, x, y);
+    else
+        return false;
+    return true;
 }
 
 void HierarchyVcsController::ShowLockContextMenu(TreeId id, float x, float y)
@@ -486,6 +360,17 @@ void HierarchyVcsController::ShowLockContextMenu(TreeId id, float x, float y)
     const ECS::EntityHandle handle = DecodeHierarchyTreeId(id);
     if (!handle.IsValid() || !m_Panel.m_World->IsValid(handle))
         return;
+
+    SceneVersionControl* scene = SceneState();
+    const auto* tag = m_Panel.m_World->GetComponent<Components::SceneEntityTag>(handle);
+    const SceneVersionControl::EntityAnswer saved =
+        scene && tag ? scene->FindEntity(tag->View()) : SceneVersionControl::EntityAnswer{};
+    if (saved.IsReading)
+    {
+        // A job reads the base values, which decide whether the menu offers a revert. The menu opens when they come.
+        m_AwaitedLockMenu = AwaitedLockMenu{id, x, y, m_Panel.GetSelectionAnchor()};
+        return;
+    }
 
     if (!m_LockContextMenu)
         m_LockContextMenu = CreateContextMenu();
@@ -498,10 +383,9 @@ void HierarchyVcsController::ShowLockContextMenu(TreeId id, float x, float y)
     // unsaved edit. Revert claims to restore the entity, not the last save, so
     // it works from the live-overlaid diff.
     std::optional<SceneObjectDiff> revertDiff;
-    if (const SceneObjectDiff* entityDiff = FindEntityDiff(handle))
+    if (saved.Diff)
     {
-        SceneObjectDiff live = OverlaySceneDiffWithLiveValues(
-            *entityDiff, *m_Panel.m_World, handle);
+        SceneObjectDiff live = OverlaySceneDiffWithLiveValues(*saved.Diff, *m_Panel.m_World, handle);
         if (live.State != SceneDiffState::Unchanged)
             revertDiff = std::move(live);
     }
@@ -518,28 +402,28 @@ void HierarchyVcsController::ShowLockContextMenu(TreeId id, float x, float y)
         0, locallyLocked ? "Unlock Entity" : "Lock Entity", kCmdLockEntity);
     m_LockContextMenu->SetItemIcon(kCmdLockEntity,
                                    locallyLocked ? EditorIcons::kLockOpen : EditorIcons::kLockClosed);
-    if (m_SceneLockInfo.State != VCSLockState::Unsupported && m_SceneLockPath)
+    const VCSLockInfo lock = scene ? scene->Lock() : VCSLockInfo{};
+    if (lock.State != VCSLockState::Unsupported)
     {
         m_LockContextMenu->AddSeparator(0);
-        if (m_SceneLockInfo.CanAcquire)
+        if (lock.CanAcquire)
         {
             m_LockContextMenu->AddItem(0, "Lock Scene File", kCmdLockSceneAcquire);
             m_LockContextMenu->SetItemIcon(kCmdLockSceneAcquire, EditorIcons::kLockClosed);
         }
-        if (m_SceneLockInfo.CanRelease)
+        if (lock.CanRelease)
         {
             m_LockContextMenu->AddItem(0, "Unlock Scene File", kCmdLockSceneRelease);
             m_LockContextMenu->SetItemIcon(kCmdLockSceneRelease, EditorIcons::kLockOpen);
         }
-        if (m_SceneLockInfo.CanRequest)
+        if (lock.CanRequest)
         {
             m_LockContextMenu->AddItem(0, "Request Scene Lock", kCmdLockSceneRequest);
             m_LockContextMenu->SetItemIcon(kCmdLockSceneRequest, EditorIcons::kLockClosed);
         }
-        if (m_SceneLockInfo.State == VCSLockState::LockedByOthers)
+        if (lock.State == VCSLockState::LockedByOthers)
         {
-            const std::string owner =
-                m_SceneLockInfo.Owner.empty() ? "another user" : m_SceneLockInfo.Owner;
+            const std::string owner = lock.Owner.empty() ? "another user" : lock.Owner;
             m_LockContextMenu->AddItem(
                 0, "Locked by " + owner, 0, MenuItemFlag_Disabled);
         }
@@ -562,25 +446,28 @@ void HierarchyVcsController::ShowLockContextMenu(TreeId id, float x, float y)
             else
                 m_Panel.m_LockedEntities.insert(handle);
         }
-        else if (m_SceneLockPath)
+        else if (SceneVersionControl* lockedScene = SceneState())
         {
-            if (auto* vcs = EditorVcsProviderRegistry::Get().ActiveIntegration())
-            {
-                if (command == kCmdLockSceneAcquire)
-                    (void)vcs->AcquireLock(*m_SceneLockPath);
-                else if (command == kCmdLockSceneRelease)
-                    (void)vcs->ReleaseLock(*m_SceneLockPath);
-                else if (command == kCmdLockSceneRequest)
-                    (void)vcs->RequestLock(*m_SceneLockPath);
-                vcs->RefreshStatus(*m_SceneLockPath);
-            }
+            if (command == kCmdLockSceneAcquire)
+                lockedScene->RunLockAction(SceneLockAction::Acquire);
+            else if (command == kCmdLockSceneRelease)
+                lockedScene->RunLockAction(SceneLockAction::Release);
+            else if (command == kCmdLockSceneRequest)
+                lockedScene->RunLockAction(SceneLockAction::Request);
+            else if (command == kCmdLockSceneRefresh)
+                lockedScene->RefreshLock();
         }
-        ReloadLockState(true);
-        if (m_Panel.m_Tree)
-            m_Panel.m_Tree->RefreshFromProvider();
+        RefreshLiveState();
     });
     m_LockContextMenu->Show(
         m_Panel.m_Window, static_cast<int>(x), static_cast<int>(y));
+}
+
+void HierarchyVcsController::OpenAwaitedLockMenu()
+{
+    const auto menu = std::exchange(m_AwaitedLockMenu, std::nullopt);
+    if (menu && menu->SelectionAnchor == m_Panel.GetSelectionAnchor())
+        ShowLockContextMenu(menu->Id, menu->X, menu->Y);
 }
 
 const SceneObjectDiff* HierarchyVcsController::FindEntityDiff(
@@ -591,24 +478,21 @@ const SceneObjectDiff* HierarchyVcsController::FindEntityDiff(
         return nullptr;
     const auto* tag =
         m_Panel.m_World->GetComponent<Components::SceneEntityTag>(entity);
-    if (!tag || tag->value[0] == '\0')
+    if (!tag || tag->View().empty())
         return nullptr;
-    const auto it =
-        m_SceneDiffByStableKey.find(std::string("entity:") + std::string(tag->View()));
-    return it != m_SceneDiffByStableKey.end() ? &it->second : nullptr;
+    return FindChange(EntityStableKey(tag->View()));
 }
 
 bool HierarchyVcsController::IsLiveAddedEntity(
     ECS::EntityHandle entity) const
 {
     if (!IsEditMode() || !m_Panel.m_World || !entity.IsValid() ||
-        !m_Panel.m_World->IsValid(entity) ||
-        m_SceneDiffProviderName.empty() || !m_SceneLockPath ||
+        !m_Panel.m_World->IsValid(entity) || ProviderName().empty() ||
         m_Panel.m_World->HasComponent<Components::RuntimeOnlyEntity>(entity))
         return false;
     const auto* tag =
         m_Panel.m_World->GetComponent<Components::SceneEntityTag>(entity);
-    return !tag || tag->value[0] == '\0';
+    return !tag || tag->View().empty();
 }
 
 SceneObjectDiff HierarchyVcsController::MakeLiveAddedDiff(
@@ -627,123 +511,13 @@ SceneObjectDiff HierarchyVcsController::MakeLiveAddedDiff(
 void HierarchyVcsController::RevertEntityToBaseline(
     ECS::EntityHandle entity, const SceneObjectDiff& object)
 {
-    if (m_Panel.m_Undo)
-        m_Panel.m_Undo->CommitPendingEdit();
-
     if (!m_Panel.m_World || !entity.IsValid() ||
         !m_Panel.m_World->IsValid(entity))
         return;
-
-    ECS::World& world = *m_Panel.m_World;
-    const std::vector<uint8_t> before = world.SerializeWorld();
-    bool applied = true;
     std::string error;
-
-    if (object.State == SceneDiffState::Added)
+    if (!Editor::RevertEntityToBaseline(*m_Panel.m_World, entity, object, m_Panel.m_Undo,
+                                        m_Panel.m_ChangeNotifications, error))
     {
-        auto subtree = DeleteEntitiesCommand::CollectSubtree(world, entity);
-        std::reverse(subtree.begin(), subtree.end()); // children before parents
-        world.DestroyEntitiesImmediate(subtree);
-    }
-    else
-    {
-        std::vector<ComponentBaseline> components;
-        std::unordered_map<std::string, size_t> componentIndices;
-        for (const ScenePropertyDiff& property : object.Properties)
-        {
-            const size_t dot = property.Key.find('.');
-            if (dot == std::string::npos)
-                continue;
-            const std::string componentName = property.Key.substr(0, dot);
-            auto [indexIt, inserted] =
-                componentIndices.try_emplace(componentName, components.size());
-            if (inserted)
-                components.push_back(ComponentBaseline{componentName});
-            ComponentBaseline& component = components[indexIt->second];
-            if (!property.OriginalValue.empty())
-                component.PresentInBaseline = true;
-            if (!property.CurrentValue.empty())
-                component.PresentInCurrent = true;
-            if (property.State != SceneDiffState::Unchanged &&
-                !property.OriginalValue.empty())
-                component.Properties.emplace_back(
-                    SceneSchemaFieldName(
-                        std::string_view(property.Key).substr(dot + 1)),
-                    property.OriginalValue);
-        }
-
-        std::vector<std::string> unknownFields;
-        Scene::SceneReadContext loadContext{};
-        loadContext.TargetWorld = &world;
-        loadContext.UnknownFields = &unknownFields;
-        for (const ComponentBaseline& component : components)
-        {
-            const Scene::ISceneComponentSchema* schema =
-                Scene::SceneSchemaRegistry::Find(component.Name);
-            if (!schema)
-            {
-                applied = false;
-                error = "no scene schema for component '" + component.Name + "'";
-                break;
-            }
-            if (!component.PresentInBaseline)
-            {
-                if (component.PresentInCurrent && !schema->Remove(world, entity))
-                {
-                    applied = false;
-                    error = "could not remove added component '" +
-                            component.Name + "'";
-                    break;
-                }
-                continue;
-            }
-            if (component.Properties.empty())
-                continue;
-            size_t failedIndex = 0;
-            const auto views = PropertyViews(component);
-            if (!schema->ApplyProperties(
-                    world, entity, loadContext, views, &error, &failedIndex))
-            {
-                applied = false;
-                break;
-            }
-            LogSkippedBaselineFields(component.Name, unknownFields);
-        }
-    }
-
-    // Parenting lives in the section header rather than in a component, so it
-    // is restored here rather than through a schema.
-    if (applied && object.State != SceneDiffState::Added && object.WasReparented())
-    {
-        const ECS::EntityHandle baselineParent =
-            FindEntityBySceneId(world, object.OriginalParent);
-        if (!object.OriginalParent.empty() && !baselineParent.IsValid())
-        {
-            applied = false;
-            error = "baseline parent '" + object.OriginalParent +
-                    "' is not in the scene";
-        }
-        else if (baselineParent == entity)
-        {
-            applied = false;
-            error = "baseline parent is the entity itself";
-        }
-        else if (auto* parent =
-                     world.GetComponentForWrite<Components::Parent>(entity))
-        {
-            parent->Entity = baselineParent;
-        }
-        else
-        {
-            world.AddComponentImmediate(entity, Components::Parent{baselineParent});
-        }
-    }
-
-    world.ProcessCommands();
-    if (!applied)
-    {
-        world.DeserializeWorld(before);
-        world.ProcessCommands();
         Logger::Log::Warning(
             "Hierarchy scene diff: failed to revert entity '{}': {}",
             object.CurrentLabel.empty() ? object.OriginalLabel
@@ -751,40 +525,23 @@ void HierarchyVcsController::RevertEntityToBaseline(
             error);
         return;
     }
-
-    const std::vector<uint8_t> after = world.SerializeWorld();
-    if (before == after)
-        return;
-    if (m_Panel.m_Undo)
-        m_Panel.m_Undo->CommitAlreadyApplied(
-            std::make_unique<WorldSnapshotCommand>(
-                "Revert Entity to VCS Baseline", &world,
-                m_Panel.m_ChangeNotifications, before, after),
-            Editor::WorldStructureNotifier(m_Panel.m_ChangeNotifications, &world));
-    else
-        NotifyWorldStructure(m_Panel.m_ChangeNotifications, &world);
     RefreshLiveState();
 }
 
-void HierarchyVcsController::RestoreGhostEntity(TreeId id)
+void HierarchyVcsController::RestoreGhostEntity(const std::string& stableKey)
 {
     if (m_Panel.m_Undo)
         m_Panel.m_Undo->CommitPendingEdit();
 
-    if (!m_Panel.m_World || !IsGhostTreeId(id))
+    if (!m_Panel.m_World)
         return;
-    const uint32_t index = GhostTreeIdIndex(id);
-    if (index >= m_GhostStableKeys.size())
+    const SceneObjectDiff* removed = FindChange(stableKey);
+    if (!removed || removed->State != SceneDiffState::Removed)
         return;
-    const auto diffIt = m_SceneDiffByStableKey.find(m_GhostStableKeys[index]);
-    if (diffIt == m_SceneDiffByStableKey.end())
-        return;
-    const SceneObjectDiff object = diffIt->second;
+    const SceneObjectDiff object = *removed;
 
     ECS::World& world = *m_Panel.m_World;
-    const std::string sceneId =
-        object.StableKey.rfind("entity:", 0) == 0 ? object.StableKey.substr(7)
-                                                  : object.StableKey;
+    const std::string sceneId(SceneIdOfKey(object.StableKey));
     // A stale row can outlive the entity it describes by a frame; restoring
     // through it must not mint a second copy.
     if (FindEntityBySceneId(world, sceneId).IsValid())
@@ -795,91 +552,11 @@ void HierarchyVcsController::RestoreGhostEntity(TreeId id)
         Refresh();
         return;
     }
-    const std::vector<uint8_t> before = world.SerializeWorld();
+    const std::vector<uint8_t> before = StepCapture(world).WholeWorld();
 
-    const ECS::EntityHandle entity = world.CreateEntity();
-    bool applied = entity.IsValid();
-    std::string error = applied ? std::string{} : "could not create the entity";
-
-    // The scene id is what ties the entity back to its baseline; without it the
-    // restored entity would immediately read as a new addition.
-    if (applied)
-    {
-        Components::SceneEntityTag tag{};
-        const size_t copied = std::min(sceneId.size(), sizeof(tag.value) - 1);
-        std::memcpy(tag.value, sceneId.data(), copied);
-        tag.value[copied] = '\0';
-        world.AddComponentImmediate(entity, tag);
-    }
-
-    if (applied)
-    {
-        std::vector<ComponentBaseline> components;
-        std::unordered_map<std::string, size_t> componentIndices;
-        for (const ScenePropertyDiff& property : object.Properties)
-        {
-            if (property.OriginalValue.empty())
-                continue;
-            const size_t dot = property.Key.find('.');
-            if (dot == std::string::npos)
-                continue;
-            const std::string componentName = property.Key.substr(0, dot);
-            auto [indexIt, inserted] =
-                componentIndices.try_emplace(componentName, components.size());
-            if (inserted)
-                components.push_back(ComponentBaseline{componentName});
-            components[indexIt->second].Properties.emplace_back(
-                SceneSchemaFieldName(
-                    std::string_view(property.Key).substr(dot + 1)),
-                property.OriginalValue);
-        }
-
-        std::vector<std::string> unknownFields;
-        Scene::SceneReadContext loadContext{};
-        loadContext.TargetWorld = &world;
-        loadContext.UnknownFields = &unknownFields;
-        for (const ComponentBaseline& component : components)
-        {
-            const Scene::ISceneComponentSchema* schema =
-                Scene::SceneSchemaRegistry::Find(component.Name);
-            if (!schema)
-            {
-                applied = false;
-                error = "no scene schema for component '" + component.Name + "'";
-                break;
-            }
-            if (component.Properties.empty())
-                continue;
-            size_t failedIndex = 0;
-            const auto views = PropertyViews(component);
-            if (!schema->ApplyProperties(world, entity, loadContext, views,
-                                         &error, &failedIndex))
-            {
-                applied = false;
-                break;
-            }
-            LogSkippedBaselineFields(component.Name, unknownFields);
-        }
-    }
-
-    // Restoring under a parent that is itself still deleted would silently
-    // reroot the entity, so that is refused rather than half-done.
-    if (applied && !object.OriginalParent.empty())
-    {
-        const ECS::EntityHandle parent =
-            FindEntityBySceneId(world, object.OriginalParent);
-        if (!parent.IsValid())
-        {
-            applied = false;
-            error = "baseline parent '" + object.OriginalParent +
-                    "' is not in the scene — restore it first";
-        }
-        else
-        {
-            world.AddComponentImmediate(entity, Components::Parent{parent});
-        }
-    }
-
+    ECS::EntityHandle entity;
+    std::string error;
+    const bool applied = CreateEntityOfBaseline(world, object, entity, error);
     world.ProcessCommands();
     if (!applied)
     {
@@ -891,7 +568,11 @@ void HierarchyVcsController::RestoreGhostEntity(TreeId id)
         return;
     }
 
-    const std::vector<uint8_t> after = world.SerializeWorld();
+    // Before the notification below, which starts a new scan: the ghost goes in this frame.
+    m_GhostScan.Record(sceneId, entity);
+    RebuildGhostRows();
+
+    const std::vector<uint8_t> after = StepCapture(world).WholeWorld();
     if (before == after)
         return;
     if (m_Panel.m_Undo)
@@ -902,56 +583,58 @@ void HierarchyVcsController::RestoreGhostEntity(TreeId id)
             Editor::WorldStructureNotifier(m_Panel.m_ChangeNotifications, &world));
     else
         NotifyWorldStructure(m_Panel.m_ChangeNotifications, &world);
-    // The structure notification above makes the panel rebuild its provider;
-    // this controller still owns retiring the ghost, which only ReloadDiffCache
-    // re-evaluates against the now-live entity. The panel's own Refresh stops
-    // at RefreshLiveState and would leave the ghost standing.
-    Refresh();
+    RefreshLiveState();
+}
+
+void HierarchyVcsController::FindGhostRows()
+{
+    m_GhostScan.Stop();
+    const SceneVersionControl* scene = SceneState();
+    const SceneChanges* changes = scene ? scene->Changes() : nullptr;
+    if (!changes || changes->RemovedKeys.empty() || !m_Panel.m_World || !AreVcsSceneDiffIndicatorsVisible())
+    {
+        m_GhostStableKeys.clear();
+        m_Panel.SetGhostRows({});
+        return;
+    }
+
+    // The file diff lags the world: an entity restored from the base (or brought back by an undo) is still Removed on
+    // disk until the next save, and a ghost beside the live row would offer to restore a second copy. So the scan
+    // looks for each removed entity, and for the live parent that its ghost goes under.
+    std::vector<std::string_view> sceneIds;
+    sceneIds.reserve(changes->RemovedKeys.size() * 2);
+    for (const std::string& key : changes->RemovedKeys)
+    {
+        sceneIds.push_back(SceneIdOfKey(key));
+        if (const SceneObjectDiff* object = FindChange(key); object && !object->OriginalParent.empty())
+            sceneIds.push_back(object->OriginalParent);
+    }
+    m_GhostScan.Start(*m_Panel.m_World, sceneIds);
+    if (!m_GhostScan.IsRunning())
+        RebuildGhostRows();
 }
 
 void HierarchyVcsController::RebuildGhostRows()
 {
     m_GhostStableKeys.clear();
-    if (!AreVcsSceneDiffIndicatorsVisible())
+    const SceneVersionControl* scene = SceneState();
+    const SceneChanges* changes = scene ? scene->Changes() : nullptr;
+    if (!changes)
     {
         m_Panel.SetGhostRows({});
         return;
     }
 
-    // Removed entities, sorted by stable key so the rows keep a deterministic
-    // order across rebuilds (the map has already lost the baseline's file
-    // order; subtree shape comes from parent nesting, not from this sort).
-    // The file diff lags the
-    // world: an entity restored from baseline (or re-created by hand) is still
-    // Removed on disk until the next save, and a ghost standing beside the
-    // live row would offer to restore a second copy.
+    // In key order, so the rows keep a deterministic order across rebuilds (the baseline's file order is lost;
+    // subtree shape comes from parent nesting, not from this order).
     std::vector<const SceneObjectDiff*> removed;
-    for (const auto& [key, object] : m_SceneDiffByStableKey)
-    {
-        if (object.State != SceneDiffState::Removed)
-            continue;
-        if (m_Panel.m_World)
-        {
-            const std::string_view sceneId =
-                key.rfind("entity:", 0) == 0 ? std::string_view(key).substr(7)
-                                             : std::string_view(key);
-            if (FindEntityBySceneId(*m_Panel.m_World, sceneId).IsValid())
-                continue;
-        }
-        removed.push_back(&object);
-    }
-    std::sort(removed.begin(), removed.end(),
-              [](const SceneObjectDiff* a, const SceneObjectDiff* b)
-              { return a->StableKey < b->StableKey; });
-    if (removed.empty())
-    {
-        m_Panel.SetGhostRows({});
-        return;
-    }
+    for (const std::string& key : changes->RemovedKeys)
+        if (!m_GhostScan.Find(SceneIdOfKey(key)).IsValid())
+            removed.push_back(FindChange(key));
 
     // A removed entity's baseline parent may itself be removed; resolving the
     // ghost ids first lets a whole deleted subtree nest under its own root.
-    std::unordered_map<std::string, TreeId> ghostIdByStableKey;
+    FastHashMap<std::string_view, TreeId, StringHash> ghostIdByStableKey;
     m_GhostStableKeys.reserve(removed.size());
     for (const SceneObjectDiff* object : removed)
     {
@@ -972,33 +655,15 @@ void HierarchyVcsController::RebuildGhostRows()
         row.ParentId = kHierarchyRootTreeId;
         if (!object->OriginalParent.empty())
         {
-            const std::string parentKey = "entity:" + object->OriginalParent;
-            if (const auto ghost = ghostIdByStableKey.find(parentKey);
+            if (const auto ghost = ghostIdByStableKey.find(EntityStableKey(object->OriginalParent));
                 ghost != ghostIdByStableKey.end())
                 row.ParentId = ghost->second;
-            else if (m_Panel.m_World)
-            {
-                const ECS::EntityHandle live =
-                    FindEntityBySceneId(*m_Panel.m_World, object->OriginalParent);
-                if (live.IsValid())
-                    row.ParentId = EncodeHierarchyTreeId(live);
-            }
+            else if (const ECS::EntityHandle live = m_GhostScan.Find(object->OriginalParent); live.IsValid())
+                row.ParentId = EncodeHierarchyTreeId(live);
         }
         rows.push_back(std::move(row));
     }
     m_Panel.SetGhostRows(std::move(rows));
-}
-
-std::string HierarchyVcsController::GhostLabel(TreeId id) const
-{
-    const uint32_t index = GhostTreeIdIndex(id);
-    if (index >= m_GhostStableKeys.size())
-        return {};
-    const auto it = m_SceneDiffByStableKey.find(m_GhostStableKeys[index]);
-    if (it == m_SceneDiffByStableKey.end())
-        return {};
-    return it->second.OriginalLabel.empty() ? it->second.StableKey
-                                            : it->second.OriginalLabel;
 }
 
 void HierarchyVcsController::DecorateGhostRow(TreeId id, UIElement& row)
@@ -1029,122 +694,81 @@ void HierarchyVcsController::DecorateGhostRow(TreeId id, UIElement& row)
         .Set(Style::Display, DisplayMode::Flex);
 
     const uint32_t index = GhostTreeIdIndex(id);
-    const SceneObjectDiff* object =
-        index < m_GhostStableKeys.size()
-            ? [&]() -> const SceneObjectDiff*
-              {
-                  const auto it = m_SceneDiffByStableKey.find(m_GhostStableKeys[index]);
-                  return it == m_SceneDiffByStableKey.end() ? nullptr : &it->second;
-              }()
-            : nullptr;
+    const SceneObjectDiff* object = index < m_GhostStableKeys.size() ? FindChange(m_GhostStableKeys[index]) : nullptr;
     if (object)
-        dot->SetTooltip(DiffTooltip(m_SceneDiffProviderName, *object, nullptr));
+        dot->SetTooltip(DiffTooltip(ProviderName(), *object, nullptr));
 }
 
-bool HierarchyVcsController::ShowGhostContextMenu(TreeId id, float x, float y)
+void HierarchyVcsController::ShowGhostContextMenu(TreeId id, float x, float y)
 {
-    if (!m_Panel.m_Window || !IsGhostTreeId(id))
-        return false;
     const uint32_t index = GhostTreeIdIndex(id);
-    if (index >= m_GhostStableKeys.size())
-        return false;
+    if (!m_Panel.m_Window || index >= m_GhostStableKeys.size())
+        return;
 
     if (!m_LockContextMenu)
         m_LockContextMenu = CreateContextMenu();
     if (!m_LockContextMenu)
-        return false;
+        return;
     m_LockContextMenu->Clear();
     m_LockContextMenu->AddItem(0, "Restore Entity from Baseline",
                                kCmdRestoreGhostEntity);
     m_LockContextMenu->SetItemIcon(kCmdRestoreGhostEntity, EditorIcons::kReset);
-    m_LockContextMenu->SetCommandHandler([this, id](uint32_t command)
+    // The key, not the row id: a new answer while the menu is open gives the row ids to other entities.
+    m_LockContextMenu->SetCommandHandler([this, stableKey = m_GhostStableKeys[index]](uint32_t command)
     {
         if (command == kCmdRestoreGhostEntity)
-            RestoreGhostEntity(id);
+            RestoreGhostEntity(stableKey);
     });
     m_LockContextMenu->Show(m_Panel.m_Window, static_cast<int>(x),
                             static_cast<int>(y));
-    return true;
 }
 
-void HierarchyVcsController::RebuildDescendantDiffCounts()
+SceneChangeCounts HierarchyVcsController::DescendantCounts(ECS::EntityHandle entity) const
 {
-    m_DescendantDiffCounts.clear();
-    if (!m_Panel.m_World)
+    SceneChangeCounts counts{};
+    const SceneVersionControl* scene = SceneState();
+    const SceneChanges* changes = scene ? scene->Changes() : nullptr;
+    const auto* tag = m_Panel.m_World ? m_Panel.m_World->GetComponent<Components::SceneEntityTag>(entity) : nullptr;
+    if (changes && tag)
+        if (const auto saved = changes->DescendantCounts.find(tag->View()); saved != changes->DescendantCounts.end())
+            counts = saved->second;
+    if (const auto unsaved = m_UnsavedDescendants.find(entity); unsaved != m_UnsavedDescendants.end())
+        counts[0] += unsaved->second;
+    return counts;
+}
+
+void HierarchyVcsController::CountUnsavedDescendants()
+{
+    m_UnsavedDescendants.clear();
+    if (!m_Panel.m_World || ProviderName().empty())
         return;
 
-    std::vector<ECS::EntityHandle> alive;
-    m_Panel.m_World->GetAliveEntitiesSnapshot(alive);
-    for (const ECS::EntityHandle entity : alive)
-    {
-        const auto* tag =
-            m_Panel.m_World->GetComponent<Components::SceneEntityTag>(entity);
-        SceneDiffState state = SceneDiffState::Unchanged;
-        if (IsLiveAddedEntity(entity))
-            state = SceneDiffState::Added;
-        else if (tag && tag->value[0] != '\0')
-        {
-            const auto diffIt =
-                m_SceneDiffByStableKey.find(std::string("entity:") + std::string(tag->View()));
-            if (diffIt != m_SceneDiffByStableKey.end())
-                state = diffIt->second.State;
-        }
-        // Removed on an alive entity is the unsaved-restore case; see DecorateRow.
-        if (state == SceneDiffState::Unchanged || state == SceneDiffState::Removed)
-            continue;
+    // An entity gets its scene id at its first save. The query reads the archetypes without one, so its cost follows
+    // the unsaved entities, not the scene.
+    std::vector<ECS::EntityHandle> unsaved;
+    m_Panel.m_World->Query<ECS::Read<Components::Parent>>()
+        .Without<Components::SceneEntityTag, Components::RuntimeOnlyEntity>()
+        .IncludeDisabled()
+        .Each([&unsaved](ECS::EntityHandle entity, const Components::Parent&) { unsaved.push_back(entity); });
 
-        ECS::EntityHandle parent = EffectiveParent(*m_Panel.m_World, entity);
-        FastHashSet<ECS::EntityHandle, ECS::EntityHandleHash> visited;
-        while (parent.IsValid() && m_Panel.m_World->IsValid(parent) &&
-               visited.insert(parent).second)
-        {
-            ++m_DescendantDiffCounts[parent][DiffCountIndex(state)];
-            parent = EffectiveParent(*m_Panel.m_World, parent);
-        }
+    FastHashSet<ECS::EntityHandle, ECS::EntityHandleHash> visited;
+    for (const ECS::EntityHandle entity : unsaved)
+    {
+        visited.clear();
+        for (ECS::EntityHandle parent = EffectiveParent(*m_Panel.m_World, entity);
+             parent.IsValid() && visited.insert(parent).second; parent = EffectiveParent(*m_Panel.m_World, parent))
+            ++m_UnsavedDescendants[parent];
     }
 }
 
 void HierarchyVcsController::Update()
 {
-    if (!IsEditMode())
+    if (!IsEditMode() || !m_Panel.m_World)
         return;
-    if (m_AwaitingProvider)
+    if (m_GhostScan.Step(*m_Panel.m_World, kGhostScanEntitiesPerFrame))
     {
-        EditorVcsProviderDescriptor provider;
-        if (EditorVcsProviderRegistry::Get().TryGetActiveProvider(provider) &&
-            provider.Integration && provider.Integration().IsRepository())
-            Refresh();
-    }
-    else if (m_AwaitingContent)
-    {
-        if (m_RetryFrames > 0)
-            --m_RetryFrames;
-        if (m_RetryFrames == 0)
-        {
-            ReloadDiffCache(true);
-            RefreshLiveState();
-        }
-    }
-    else if (m_SceneDiffByStableKey.empty() && m_SceneDiffProvider)
-    {
-        // Nothing is loaded and the retries are spent. The scene path can still
-        // arrive later — a scene load finishing after the budget expired leaves
-        // the markers permanently absent until something else forces a reload.
-        // Polling stops as soon as a diff exists, and never starts without an
-        // active provider.
-        if (m_ScenePathPollFrames > 0)
-        {
-            --m_ScenePathPollFrames;
-            return;
-        }
-        m_ScenePathPollFrames = kScenePathPollFrameInterval;
-        EditorVcsProviderDescriptor provider;
-        if (!EditorVcsProviderRegistry::Get().TryGetActiveProvider(provider) ||
-            !provider.Integration || !provider.Integration().IsRepository())
-            return;
-        const auto path = m_ScenePathProvider ? m_ScenePathProvider() : std::nullopt;
-        if (path != m_DiffScenePath)
-            Refresh();
+        RebuildGhostRows();
+        RefreshLiveState();
     }
 }
 

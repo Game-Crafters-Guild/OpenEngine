@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <utility>
 #include <vector>
 
 namespace GameEngine
@@ -140,6 +141,22 @@ bool CreateSeededCube(IDevice& device, const char* name, uint32_t size, uint32_t
     vd.debugName = name;
     viewOut = device.CreateTextureView(texOut, vd);
     return viewOut != INVALID_TEXTURE_VIEW_HANDLE;
+}
+
+// A view of mip `mip` of all six faces of the cube `texture`: View2DArray for a storage write, ViewCube to sample.
+TextureViewHandle CreateFaceArrayView(IDevice& device, TextureHandle texture, TextureViewType type, uint32_t mip,
+                                      const char* name)
+{
+    TextureViewDesc vd{};
+    vd.aspect = TextureAspect::Color;
+    vd.viewType = type;
+    vd.baseMip = mip;
+    vd.levelCount = 1;
+    vd.baseLayer = 0;
+    vd.layerCount = 6;
+    vd.formatOverride = 0;
+    vd.debugName = name;
+    return device.CreateTextureView(texture, vd);
 }
 
 // Real-size split-sum BRDF integration LUT (UnorderedAccess so the one-shot
@@ -274,6 +291,7 @@ struct EnvDataGpu
     // every view of the frame: each view subtracts its own render origin in ibl.glsl.
     Mathematics::Vector4 localReflectionSector;
     // xyz = the sky bake eye's unit up (+Y on a flat world), under which the plain reads darken the cubes' ground.
+    // w = 1 where the environment source has content, else 0.
     Mathematics::Vector4 iblUp{0.0f, 1.0f, 0.0f, 0.0f};
     // The sky light per point (env_data_ubo.glsl): planet center and radius, sun direction and night
     // floor, bake eye up and atmosphere thickness, flat (x 1), its sea level's y and the cubes' bake
@@ -308,10 +326,8 @@ ImageBasedLightingFeature::~ImageBasedLightingFeature()
     if (!m_Device)
         return;
     DestroyCaptureResources();
-    if (m_Set.diffuseEnvView != INVALID_TEXTURE_VIEW_HANDLE)
-        m_Device->DestroyTextureView(m_Set.diffuseEnvView);
-    if (m_Set.diffuseEnvTex.IsValid())
-        m_Device->DestroyTexture(m_Set.diffuseEnvTex);
+    DestroyIrradianceCube(m_Set.diffuseEnvTex, m_Set.diffuseEnvView, m_IrradianceStoreView);
+    DestroyIrradianceCube(m_IrradianceBackTex, m_IrradianceBackView, m_IrradianceBackStoreView);
     if (m_Set.brdfLutTex.IsValid())
         m_Device->DestroyTexture(m_Set.brdfLutTex);
     if (m_CubeSampler.IsValid())
@@ -321,9 +337,6 @@ ImageBasedLightingFeature::~ImageBasedLightingFeature()
     for (auto& b : m_EnvDataBuffer)
         if (b.IsValid())
             m_Device->DestroyBuffer(b);
-
-    if (m_IrradianceStoreView.IsValid())
-        m_Device->DestroyTextureView(m_IrradianceStoreView);
 }
 
 EnvironmentSourceIdentity ImageBasedLightingFeature::GetEnvironmentSourceIdentity() const
@@ -401,22 +414,111 @@ void ImageBasedLightingFeature::DestroyCaptureResources()
         m_EnvCaptureTex = {};
     }
 
-    if (m_Set.specularEnvView != INVALID_TEXTURE_VIEW_HANDLE)
-    {
-        m_Device->DestroyTextureView(m_Set.specularEnvView);
-        m_Set.specularEnvView = {};
-    }
-    for (auto& v : m_PrefilterStoreViews)
+    DestroyPrefilterCube(m_Set.specularEnvTex, m_Set.specularEnvView, m_PrefilterStoreViews);
+    DestroyPrefilterCube(m_PrefilterBackTex, m_PrefilterBackView, m_PrefilterBackStoreViews);
+}
+
+void ImageBasedLightingFeature::DestroyPrefilterCube(TextureHandle& texture, TextureViewHandle& cubeView,
+                                                     TextureViewHandle (&storeViews)[kMaxPrefilterMipCount])
+{
+    if (cubeView.IsValid())
+        m_Device->DestroyTextureView(cubeView);
+    cubeView = {};
+    for (auto& v : storeViews)
     {
         if (v.IsValid())
             m_Device->DestroyTextureView(v);
         v = {};
     }
-    if (m_Set.specularEnvTex.IsValid())
+    if (texture.IsValid())
+        m_Device->DestroyTexture(texture);
+    texture = {};
+}
+
+bool ImageBasedLightingFeature::CreatePrefilterCube(uint32_t size, uint32_t mipCount, TextureHandle& texture,
+                                                    TextureViewHandle& cubeView,
+                                                    TextureViewHandle (&storeViews)[kMaxPrefilterMipCount])
+{
+    constexpr ColorLinear kSeedAmbient{0.1f, 0.1f, 0.1f, 1.0f};
+    if (!CreateSeededCube(*m_Device, "IBL_Prefilter", size, mipCount, static_cast<uint32_t>(TextureUsage::UnorderedAccess),
+                          kSeedAmbient, texture, cubeView))
     {
-        m_Device->DestroyTexture(m_Set.specularEnvTex);
-        m_Set.specularEnvTex = {};
+        Logger::Log::Error("ImageBasedLightingFeature: failed to create prefilter cube");
+        return false;
     }
+    for (uint32_t mip = 0; mip < kMaxPrefilterMipCount; ++mip)
+    {
+        storeViews[mip] = {};
+        if (mip >= mipCount)
+            continue;
+        storeViews[mip] =
+            CreateFaceArrayView(*m_Device, texture, TextureViewType::View2DArray, mip, "IBL_PrefilterStore");
+        if (!storeViews[mip].IsValid())
+            return false;
+    }
+    return true;
+}
+
+bool ImageBasedLightingFeature::CreateIrradianceCube(TextureHandle& texture, TextureViewHandle& cubeView,
+                                                     TextureViewHandle& storeView)
+{
+    // The neutral seed makes an unbaked scene read as a mild ambient probe, not black. The diffuse
+    // convolve writes the cube as storage, and IrradianceReadbackFeature copies its up face to the CPU.
+    constexpr ColorLinear kSeedAmbient{0.1f, 0.1f, 0.1f, 1.0f};
+    const uint32_t usage = static_cast<uint32_t>(TextureUsage::UnorderedAccess | TextureUsage::TransferSrc);
+    if (!CreateSeededCube(*m_Device, "IBL_Irradiance", kIrradianceSize, 1, usage, kSeedAmbient, texture, cubeView))
+    {
+        Logger::Log::Error("ImageBasedLightingFeature: failed to create irradiance cube");
+        return false;
+    }
+    if (!storeView.IsValid())
+        storeView = CreateFaceArrayView(*m_Device, texture, TextureViewType::View2DArray, 0, "IBL_IrradianceStore");
+    return storeView.IsValid();
+}
+
+void ImageBasedLightingFeature::DestroyIrradianceCube(TextureHandle& texture, TextureViewHandle& cubeView,
+                                                      TextureViewHandle& storeView)
+{
+    if (cubeView.IsValid())
+        m_Device->DestroyTextureView(cubeView);
+    cubeView = {};
+    if (storeView.IsValid())
+        m_Device->DestroyTextureView(storeView);
+    storeView = {};
+    if (texture.IsValid())
+        m_Device->DestroyTexture(texture);
+    texture = {};
+}
+
+bool ImageBasedLightingFeature::EnsureBackCubes()
+{
+    if (m_PrefilterBackTex.IsValid() && m_IrradianceBackTex.IsValid())
+        return true;
+    if (!m_Device || !m_Set.specularEnvTex.IsValid())
+        return false;
+    if (!m_PrefilterBackTex.IsValid() &&
+        !CreatePrefilterCube(m_PrefilterSize, m_PrefilterMipCount, m_PrefilterBackTex, m_PrefilterBackView,
+                             m_PrefilterBackStoreViews))
+    {
+        DestroyPrefilterCube(m_PrefilterBackTex, m_PrefilterBackView, m_PrefilterBackStoreViews);
+        return false;
+    }
+    if (!CreateIrradianceCube(m_IrradianceBackTex, m_IrradianceBackView, m_IrradianceBackStoreView))
+    {
+        DestroyIrradianceCube(m_IrradianceBackTex, m_IrradianceBackView, m_IrradianceBackStoreView);
+        return false;
+    }
+    return true;
+}
+
+void ImageBasedLightingFeature::SwapCubes()
+{
+    std::swap(m_Set.specularEnvTex, m_PrefilterBackTex);
+    std::swap(m_Set.specularEnvView, m_PrefilterBackView);
+    std::swap(m_PrefilterStoreViews, m_PrefilterBackStoreViews);
+    std::swap(m_Set.diffuseEnvTex, m_IrradianceBackTex);
+    std::swap(m_Set.diffuseEnvView, m_IrradianceBackView);
+    std::swap(m_IrradianceStoreView, m_IrradianceBackStoreView);
 }
 
 bool ImageBasedLightingFeature::CreateCaptureResources(uint32_t resolution)
@@ -428,15 +530,9 @@ bool ImageBasedLightingFeature::CreateCaptureResources(uint32_t resolution)
     const uint32_t envMipCount = std::min(FullMipCount(size), kMaxEnvCaptureMipCount);
     const uint32_t prefilterMipCount = PrefilterMipCountForSize(size);
 
-    constexpr ColorLinear kSeedAmbient{0.1f, 0.1f, 0.1f, 1.0f};
-    const uint32_t kStorageUsage = static_cast<uint32_t>(TextureUsage::UnorderedAccess);
-    if (!CreateSeededCube(*m_Device, "IBL_Prefilter", size, prefilterMipCount,
-                          kStorageUsage, kSeedAmbient, m_Set.specularEnvTex,
-                          m_Set.specularEnvView))
-    {
-        Logger::Log::Error("ImageBasedLightingFeature: failed to create prefilter cube");
+    if (!CreatePrefilterCube(size, prefilterMipCount, m_Set.specularEnvTex, m_Set.specularEnvView,
+                             m_PrefilterStoreViews))
         return false;
-    }
 
     constexpr ColorLinear kEnvSeed{0.0f, 0.0f, 0.0f, 1.0f};
     if (!CreateSeededCube(*m_Device, "IBL_EnvCapture", size, envMipCount,
@@ -448,36 +544,10 @@ bool ImageBasedLightingFeature::CreateCaptureResources(uint32_t resolution)
         return false;
     }
 
-    auto makeView = [&](TextureHandle tex, TextureViewType type,
-                        uint32_t baseMip, const char* name) -> TextureViewHandle {
-        TextureViewDesc vd{};
-        vd.aspect = TextureAspect::Color;
-        vd.viewType = type;
-        vd.baseMip = baseMip;
-        vd.levelCount = 1;
-        vd.baseLayer = 0;
-        vd.layerCount = 6;
-        vd.formatOverride = 0;
-        vd.debugName = name;
-        return m_Device->CreateTextureView(tex, vd);
-    };
-
-    for (uint32_t mip = 0; mip < prefilterMipCount; ++mip)
-    {
-        m_PrefilterStoreViews[mip] =
-            makeView(m_Set.specularEnvTex, TextureViewType::View2DArray, mip,
-                     "IBL_PrefilterStore");
-        if (!m_PrefilterStoreViews[mip].IsValid())
-            return false;
-    }
-    for (uint32_t mip = prefilterMipCount; mip < kMaxPrefilterMipCount; ++mip)
-        m_PrefilterStoreViews[mip] = {};
-
     for (uint32_t mip = 1; mip < envMipCount; ++mip)
     {
         m_EnvCaptureStoreViews[mip] =
-            makeView(m_EnvCaptureTex, TextureViewType::View2DArray, mip,
-                     "IBL_EnvCaptureStore");
+            CreateFaceArrayView(*m_Device, m_EnvCaptureTex, TextureViewType::View2DArray, mip, "IBL_EnvCaptureStore");
         if (!m_EnvCaptureStoreViews[mip].IsValid())
             return false;
     }
@@ -490,8 +560,7 @@ bool ImageBasedLightingFeature::CreateCaptureResources(uint32_t resolution)
     for (uint32_t mip = 0; mip + 1 < envMipCount; ++mip)
     {
         m_EnvCaptureMipSampleViews[mip] =
-            makeView(m_EnvCaptureTex, TextureViewType::ViewCube, mip,
-                     "IBL_EnvCaptureMipSample");
+            CreateFaceArrayView(*m_Device, m_EnvCaptureTex, TextureViewType::ViewCube, mip, "IBL_EnvCaptureMipSample");
         if (!m_EnvCaptureMipSampleViews[mip].IsValid())
             return false;
     }
@@ -536,16 +605,8 @@ bool ImageBasedLightingFeature::Initialize(IDevice* device)
     }
     m_Device = device;
 
-    // The neutral seed makes an unbaked scene read as a mild ambient probe, not black. The diffuse
-    // convolve writes the cube as storage, and IrradianceReadbackFeature copies its up face to the CPU.
-    constexpr ColorLinear kSeedAmbient{0.1f, 0.1f, 0.1f, 1.0f};
-    const uint32_t kIrradianceUsage = static_cast<uint32_t>(TextureUsage::UnorderedAccess | TextureUsage::TransferSrc);
-    if (!CreateSeededCube(*device, "IBL_Irradiance", kIrradianceSize, 1, kIrradianceUsage, kSeedAmbient,
-                          m_Set.diffuseEnvTex, m_Set.diffuseEnvView))
-    {
-        Logger::Log::Error("ImageBasedLightingFeature: failed to create irradiance cube");
+    if (!CreateIrradianceCube(m_Set.diffuseEnvTex, m_Set.diffuseEnvView, m_IrradianceStoreView))
         return false;
-    }
 
     // Bake resources: the sky capture cube (render-target written by the 6 face
     // passes, sampled by the convolves) + the storage views the convolve / per-mip
@@ -560,22 +621,6 @@ bool ImageBasedLightingFeature::Initialize(IDevice* device)
     // box-downsample compute fills the rest, and the convolve/prefilter read the
     // pre-blurred mips via textureLod. UnorderedAccess so the downsample can write
     // mips 1..N-1 in place; RenderTarget so the capture pass can attach mip 0.
-    auto makeView = [&](TextureHandle tex, TextureViewType type,
-                        uint32_t baseMip, const char* name) -> TextureViewHandle {
-        TextureViewDesc vd{};
-        vd.aspect = TextureAspect::Color;
-        vd.viewType = type;
-        vd.baseMip = baseMip;
-        vd.levelCount = 1;
-        vd.baseLayer = 0;
-        vd.layerCount = 6;
-        vd.formatOverride = 0;
-        vd.debugName = name;
-        return device->CreateTextureView(tex, vd);
-    };
-
-    if (!m_IrradianceStoreView.IsValid())
-        m_IrradianceStoreView = makeView(m_Set.diffuseEnvTex, TextureViewType::View2DArray, 0, "IBL_IrradianceStore");
     if (!EnsureCaptureResolution(kDefaultEnvCaptureSize))
         return false;
 
@@ -645,6 +690,12 @@ void ImageBasedLightingFeature::OnScheduleCulling(const FeatureCullingContext& c
         m_Source->ScheduleCulling(ctx);
 }
 
+void ImageBasedLightingFeature::PublishFinishedBake()
+{
+    if (m_Source)
+        m_Source->PublishFinishedBake(*this);
+}
+
 void ImageBasedLightingFeature::OnDeviceRebuilt(IDevice* device)
 {
     if (!device)
@@ -671,7 +722,14 @@ void ImageBasedLightingFeature::OnDeviceRebuilt(IDevice* device)
     for (auto& v : m_EnvCaptureMipSampleViews)
         v = {};
     m_IrradianceStoreView = {};
+    m_IrradianceBackTex = {};
+    m_IrradianceBackView = {};
+    m_IrradianceBackStoreView = {};
     for (auto& v : m_PrefilterStoreViews)
+        v = {};
+    m_PrefilterBackTex = {};
+    m_PrefilterBackView = {};
+    for (auto& v : m_PrefilterBackStoreViews)
         v = {};
 
     m_Initialized = false;
@@ -836,8 +894,9 @@ BufferHandle ImageBasedLightingFeature::UploadEnvData(IDevice* device)
     BufferHandle buf = m_EnvDataBuffer[slot];
     if (!buf.IsValid())
         return {};
+    const bool hasContent = m_Source && m_Source->HasActiveContent();
     EnvDataGpu d{};
-    d.iblUp = Mathematics::Vector4(m_SkyBakeEyeUp.x, m_SkyBakeEyeUp.y, m_SkyBakeEyeUp.z, 0.0f);
+    d.iblUp = Mathematics::Vector4(m_SkyBakeEyeUp.x, m_SkyBakeEyeUp.y, m_SkyBakeEyeUp.z, hasContent ? 1.0f : 0.0f);
     d.iblIntensity = m_IblIntensity;
     d.prefilterMaxMip = static_cast<float>(GetPrefilterMaxMip());
 
@@ -853,7 +912,7 @@ BufferHandle ImageBasedLightingFeature::UploadEnvData(IDevice* device)
         d.ambientFloorGround[i]  = m_AmbientFloor.Ground[i];
     }
 
-    if (m_Source && m_Source->HasActiveContent())
+    if (hasContent)
     {
         d.lowerHemisphereDarkness =
             Math::Clamp01(m_Source->LowerHemisphereDarkness());

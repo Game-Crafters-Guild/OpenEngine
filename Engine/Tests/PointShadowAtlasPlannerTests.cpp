@@ -853,6 +853,55 @@ TEST(PointShadowAtlasPlannerL1b, AnimatingCharacterKeepsALightOutOfItsReachCache
     EXPECT_TRUE(AssignOf(r, 2)->NeedsRender);
 }
 
+// A crowd that animates out of every light's reach keeps the maps, at any size below the ceiling of the change store.
+TEST(PointShadowAtlasPlannerL1b, APosedCrowdOutOfReachKeepsEveryLightCached)
+{
+    GameEngine::Engine::Renderer::RenderServices rs;
+    constexpr uint64_t kWorld = 3;
+    PointShadowAtlasPlanner planner;
+    uint64_t frame = 0;
+    const auto c = TwoFarLights();
+    rs.NotifyShadowCasterContentChanged(kWorld, {},
+                                        GameEngine::Engine::Renderer::ShadowCasterChangeScope::Unbounded);
+    CacheInputs cache = Cache(0);
+    cache.TakeCasterChanges(rs.ReadShadowCasterChanges(kWorld));
+    planner.Plan(c, 4u, 0u, frame++, cache); // FirstRender both
+
+    std::vector<ShadowCasterChangeSphere> crowd;
+    for (int i = 0; i < 1000; ++i)
+        crowd.push_back({{200.0f + static_cast<float>(i), 0.0f, 0.0f}, 1.0f});
+    for (const bool inReach : {false, true})
+    {
+        if (inReach)
+            crowd.back().Center.X = 103.0;
+        rs.NotifySkinPaletteContentChanged(kWorld);
+        rs.AttributeSkinPoseChange(kWorld, crowd);
+        cache.TakeCasterChanges(rs.ReadShadowCasterChanges(kWorld));
+        const auto r = planner.Plan(c, 4u, 0u, frame++, cache);
+        EXPECT_FALSE(AssignOf(r, 1)->NeedsRender);
+        EXPECT_EQ(AssignOf(r, 2)->NeedsRender, inReach);
+    }
+}
+
+// A light that holds no slot takes each change untested: a change in its reach meets it without a map, and the light
+// draws when it gets the slot back.
+TEST(PointShadowAtlasPlannerL1b, ALightThatGetsItsSlotBackDrawsTheChangesItMissed)
+{
+    PointShadowAtlasPlanner planner;
+    uint64_t frame = 0;
+    const auto c = TwoFarLights();
+    planner.Plan(c, 2u, 0u, frame++, Cache(5)); // FirstRender both
+    const auto lost = planner.Plan(c, 1u, 0u, frame++, Cache(5));
+    ASSERT_EQ(AssignOf(lost, 2), nullptr) << "premise: a budget of one slot takes the slot of the second light";
+
+    const ShadowCasterChangeSphere nearB{{103.0f, 0.0f, 0.0f}, 1.0f};
+    planner.Plan(c, 1u, 0u, frame++, CacheAttributed(6, {&nearB, 1}));
+    const auto back = planner.Plan(c, 2u, 0u, frame++, Cache(6));
+    ASSERT_NE(AssignOf(back, 2), nullptr);
+    EXPECT_TRUE(AssignOf(back, 2)->NeedsRender);
+    EXPECT_FALSE(AssignOf(back, 1)->NeedsRender);
+}
+
 namespace
 {
 // Frames of sway each test checks after the first render.
@@ -1054,6 +1103,51 @@ TEST(PointShadowAtlasPlannerL1b, DeformingCasterReachesALightThroughItsDeformati
     EXPECT_EQ(FindSlotsReachedByDeformingCasters({}, instances, margins, lights), 0u);
 }
 
+TEST(PointShadowAtlasPlannerL1b, ASkinnedDeformingCasterReachesALightThroughItsPoseSlack)
+{
+    using GameEngine::Engine::Renderer::FindSlotsReachedByDeformingCasters;
+    using GameEngine::Engine::Renderer::PointShadowLightReach;
+    // A caster of bounds radius 1 at x=8: a skinned pose reaches 1.5 m from its center.
+    std::vector<GameEngine::Rendering::GPUInstance> instances(1);
+    GameEngine::Rendering::GPUInstance& caster = instances[0];
+    caster.transform = GameEngine::Mathematics::Matrix4x4::Identity();
+    caster.boundingCenter = {8.0f, 0.0f, 0.0f};
+    caster.boundingRadius = 1.0f;
+    const std::vector<uint32_t> casters{0u};
+
+    // The light's range of 6.75 meets the posed caster only (8 - 1.5 = 6.5 < 6.75 < 8 - 1 = 7).
+    const std::vector<PointShadowLightReach> lights{{2u, {{0.0f, 0.0f, 0.0f}, 6.75f}}};
+    EXPECT_EQ(FindSlotsReachedByDeformingCasters(casters, instances, {}, lights), 0u)
+        << "a rigid caster's bounds stop at 7 m";
+    caster.skinPaletteOffset = 64u;
+    EXPECT_EQ(FindSlotsReachedByDeformingCasters(casters, instances, {}, lights), 1u << 2u)
+        << "a skinned caster reaches the light through its pose slack";
+}
+
+TEST(PointShadowAtlasPlannerL1b, AChangeHoldsTheReachOfItsPreviousRow)
+{
+    // A caster that loses its palette or its swaying material shrinks its reach from 1.5 m
+    // to 1 m: the change still holds the shadow that the previous row drew.
+    using GameEngine::Engine::Renderer::AppendCasterRowChange;
+    GameEngine::Rendering::GPUInstance rigid{};
+    rigid.transform = GameEngine::Mathematics::Matrix4x4::Identity();
+    rigid.boundingRadius = 1.0f;
+    rigid.flags = GameEngine::Rendering::kInstanceFlagCastsShadows;
+    const std::vector<float> margins{0.0f, 0.5f};
+
+    GameEngine::Rendering::GPUInstance skinned = rigid;
+    skinned.skinPaletteOffset = 64u;
+    GameEngine::Rendering::GPUInstance swaying = rigid;
+    swaying.materialIndex = 1u;
+
+    std::vector<ShadowCasterChangeSphere> changes;
+    AppendCasterRowChange(&skinned, rigid, margins, changes);
+    AppendCasterRowChange(&swaying, rigid, margins, changes);
+    ASSERT_EQ(changes.size(), 2u);
+    EXPECT_FLOAT_EQ(changes[0].Radius, 1.5f) << "the skinned row's pose slack";
+    EXPECT_FLOAT_EQ(changes[1].Radius, 1.5f) << "the swaying row's deformation margin";
+}
+
 TEST(PointShadowAtlasPlannerL1b, AProducerRowWriteNamesTheCasterItMoved)
 {
     // A producer outside the extraction (the tree generator) rewrites its rows on
@@ -1089,6 +1183,78 @@ TEST(PointShadowAtlasPlannerL1b, AProducerRowWriteNamesTheCasterItMoved)
     hiddenMoved.boundingCenter = {9.0f, 0.0f, 0.0f};
     AppendCasterRowChange(&hidden, hiddenMoved, margins, changes);
     EXPECT_EQ(changes.size(), 2u) << "a row that casts no shadow changes no shadow";
+}
+
+TEST(PointShadowAtlasPlannerL1b, ARowWriteNamesTheCasterWhenAFieldThatAShadowPassReadsChanged)
+{
+    // Each field that the shadow depth passes, the shadow culling or the caster sphere read
+    // makes a row write a caster change by itself. The motion vectors read the previous
+    // transform and the skinning reads the runtime id: a change of those alone is none.
+    using GameEngine::Engine::Renderer::AppendCasterRowChange;
+    using Row = GameEngine::Rendering::GPUInstance;
+    struct FieldEdit
+    {
+        const char* Field;
+        void (*Edit)(Row&);
+    };
+    const FieldEdit readFields[] = {
+        {"transform", [](Row& row) { row.transform.Data()[12] += 1.0f; }},
+        {"sectorPacked[0]", [](Row& row) { row.sectorPacked[0] += 1u; }},
+        {"sectorPacked[1]", [](Row& row) { row.sectorPacked[1] += 1u; }},
+        {"boundingCenter", [](Row& row) { row.boundingCenter.z += 1.0f; }},
+        {"boundingRadius", [](Row& row) { row.boundingRadius += 1.0f; }},
+        {"meshIndex", [](Row& row) { row.meshIndex += 1u; }},
+        {"materialIndex", [](Row& row) { row.materialIndex = 0u; }},
+        {"flags", [](Row& row) { row.flags |= GameEngine::Rendering::kInstanceFlagDepthDoubleSided; }},
+        {"lodBias", [](Row& row) { row.lodBias += 1.0f; }},
+        {"skinPaletteOffset", [](Row& row) { row.skinPaletteOffset += 3u; }},
+        {"renderLayerMask", [](Row& row) { row.renderLayerMask = 1u << 2u; }},
+        {"normalMatrixCol0", [](Row& row) { row.normalMatrixCol0.z += 1.0f; }},
+        {"normalMatrixCol1", [](Row& row) { row.normalMatrixCol1.x += 1.0f; }},
+        {"normalMatrixCol2", [](Row& row) { row.normalMatrixCol2.y += 1.0f; }},
+        {"custom0.xyz", [](Row& row) { row.custom0.y = 0.5f; }},
+        {"custom0.w", [](Row& row) { row.custom0.w = 0.5f; }},
+    };
+    const FieldEdit unreadFields[] = {
+        {"prevTransform", [](Row& row) { row.prevTransform.Data()[12] += 1.0f; }},
+        {"runtimeId", [](Row& row) { row.runtimeId += 1u; }},
+    };
+
+    Row rest{};
+    rest.transform = GameEngine::Mathematics::Matrix4x4::Identity();
+    rest.prevTransform = rest.transform;
+    rest.normalMatrixCol0 = {1.0f, 0.0f, 0.0f};
+    rest.normalMatrixCol1 = {0.0f, 1.0f, 0.0f, 0.0f};
+    rest.normalMatrixCol2 = {0.0f, 0.0f, 1.0f, 0.0f};
+    rest.boundingCenter = {4.0f, 0.0f, 0.0f};
+    rest.boundingRadius = 1.0f;
+    rest.meshIndex = 2u;
+    rest.materialIndex = 1u;
+    rest.flags = GameEngine::Rendering::kInstanceFlagCastsShadows;
+    rest.lodBias = 0.0f;
+    rest.skinPaletteOffset = 64u;
+    rest.runtimeId = 5u;
+    const std::vector<float> margins{0.0f, 0.5f};
+
+    std::vector<ShadowCasterChangeSphere> changes;
+    AppendCasterRowChange(&rest, rest, margins, changes);
+    ASSERT_TRUE(changes.empty()) << "a row written again unchanged is no caster change";
+    for (const FieldEdit& edit : readFields)
+    {
+        Row written = rest;
+        edit.Edit(written);
+        changes.clear();
+        AppendCasterRowChange(&rest, written, margins, changes);
+        EXPECT_EQ(changes.size(), 1u) << "a shadow pass reads " << edit.Field;
+    }
+    for (const FieldEdit& edit : unreadFields)
+    {
+        Row written = rest;
+        edit.Edit(written);
+        changes.clear();
+        AppendCasterRowChange(&rest, written, margins, changes);
+        EXPECT_TRUE(changes.empty()) << "no shadow pass reads " << edit.Field;
+    }
 }
 
 namespace
@@ -1323,6 +1489,7 @@ TEST(PointShadowAtlasPlannerL1b, ReturningLightStaysCachedWhenNothingChangedWhil
 namespace
 {
 using GameEngine::Engine::Renderer::EnclosingCasterSphere;
+using GameEngine::Engine::Renderer::ShadowCasterChangeSource;
 using GameEngine::Engine::Renderer::HashPointShadowContent;
 using GameEngine::Mathematics::WorldPosition;
 
@@ -1366,7 +1533,8 @@ TEST(PointShadowAtlasPlannerFarFromOrigin, ACasterThatMovesIntoReachRendersTheLi
 
         const auto previous = CasterRowAt(WorldPosition{base.X + 4.516, base.Y, base.Z}, kCasterRadius);
         const auto current = CasterRowAt(WorldPosition{base.X + 4.521, base.Y, base.Z}, kCasterRadius);
-        const ShadowCasterChangeSphere sphere = EnclosingCasterSphere(previous, current, 1.0f, {});
+        const ShadowCasterChangeSphere sphere =
+            EnclosingCasterSphere(previous, current, ShadowCasterChangeSource::Transform, {});
         const auto r = planner.Plan(lights, 4u, 0u, frame++, CacheAttributed(6, {&sphere, 1}));
         ASSERT_NE(AssignOf(r, 1), nullptr);
         EXPECT_TRUE(AssignOf(r, 1)->NeedsRender) << "light at x = " << base.X + 0.015;
@@ -1381,7 +1549,8 @@ TEST(PointShadowAtlasPlannerFarFromOrigin, TheChangeSphereHoldsTheExactMidpoint)
     {
         const auto previous = CasterRowAt(WorldPosition{base.X + 4.516, base.Y, base.Z + 0.007}, 0.5f);
         const auto current = CasterRowAt(WorldPosition{base.X + 4.521, base.Y, base.Z + 0.011}, 0.5f);
-        const ShadowCasterChangeSphere sphere = EnclosingCasterSphere(previous, current, 1.0f, {});
+        const ShadowCasterChangeSphere sphere =
+            EnclosingCasterSphere(previous, current, ShadowCasterChangeSource::Transform, {});
         EXPECT_NEAR(sphere.Center.X, base.X + 4.5185, 1e-4) << "caster at x = " << base.X;
         EXPECT_NEAR(sphere.Center.Y, base.Y, 1e-4) << "caster at x = " << base.X;
         EXPECT_NEAR(sphere.Center.Z, base.Z + 0.009, 1e-4) << "caster at x = " << base.X;

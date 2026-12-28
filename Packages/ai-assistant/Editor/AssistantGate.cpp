@@ -232,12 +232,6 @@ std::string ArgumentInName(std::string_view key, const nlohmann::json& value)
     return value.is_string() ? value.get<std::string>() : value.dump();
 }
 
-uint64_t TopEntryId(const Editor::UndoRedoService& undo)
-{
-    const size_t count = undo.GetUndoCount();
-    return count == 0 ? 0 : undo.GetUndoEntryIdAt(count - 1);
-}
-
 // The most of a call's subject a log line carries, in bytes.
 constexpr size_t kLogSubjectBytes = 120;
 
@@ -282,7 +276,7 @@ public:
         : m_Undo(undo)
         , m_RequestId(requestId)
         , m_Name(std::move(name))
-        , m_TopBefore(TopEntryId(undo))
+        , m_TopBefore(undo.GetNewestStepId())
     {
         m_Undo.BeginCompound(m_Name);
     }
@@ -301,7 +295,7 @@ public:
     {
         m_Closed = true;
         m_Undo.EndCompound();
-        const uint64_t top = TopEntryId(m_Undo);
+        const uint64_t top = m_Undo.GetNewestStepId();
         // Ids only grow: a newer top is the step this call pushed.
         return top > m_TopBefore ? top : 0;
     }
@@ -481,23 +475,20 @@ void AssistantGate::Update(Editor::UndoRedoService* undo)
 
 void AssistantGate::ReadUndoHistory(const Editor::UndoRedoService* undo)
 {
+    const uint64_t changeCount = undo ? undo->GetChangeCount() : 0;
+    if (undo == m_ReadHistory && changeCount == m_ReadChangeCount)
+        return;
+    m_ReadHistory = undo;
+    m_ReadChangeCount = changeCount;
     AssistantUndoSnapshot history;
     if (undo)
     {
-        const size_t undoCount = undo->GetUndoCount();
-        const size_t redoCount = undo->GetRedoCount();
-        // Every push, undo, redo and trim moves a count or the top of a stack.
-        const bool same = undoCount == m_UndoHistory.Undo.size() && redoCount == m_UndoHistory.Redo.size() &&
-                          (undoCount == 0 || m_UndoHistory.Undo.back() == undo->GetUndoEntryIdAt(undoCount - 1)) &&
-                          (redoCount == 0 || m_UndoHistory.Redo.front() == undo->GetRedoEntryIdAt(0)) &&
-                          (undoCount == 0 || m_UndoHistory.Undo.front() == undo->GetUndoEntryIdAt(0));
-        if (same)
-            return;
-        history.Undo.reserve(undoCount);
-        for (size_t index = 0; index < undoCount; ++index)
-            history.Undo.push_back(undo->GetUndoEntryIdAt(index));
-        for (size_t index = 0; index < redoCount; ++index)
-            history.Redo.push_back(undo->GetRedoEntryIdAt(index));
+        history.Undo = undo->GetUndoPath();
+        // A pending command is the newest step and is not in the path yet.
+        const uint64_t newest = undo->GetNewestStepId();
+        if (newest != 0 && (history.Undo.empty() || history.Undo.back() != newest))
+            history.Undo.push_back(newest);
+        history.Redo = undo->GetRedoPath();
         history.TopName = undo->GetNextUndoStep().Title;
     }
     if (history == m_UndoHistory)
@@ -516,8 +507,10 @@ void AssistantGate::UndoRequestedTurn(Editor::UndoRedoService& undo)
     // The rule is checked again here: an edit may have landed since the button was enabled.
     if (turn.Status != AssistantTurnUndo::State::Ready)
         return;
-    for (size_t step = 0; step < turn.Steps.size(); ++step)
-        undo.Undo();
+    // A refused step ends the turn: the history tells the user why.
+    for (size_t step = 0; step < turn.Steps.size() && undo.Undo(); ++step)
+    {
+    }
 }
 
 void AssistantGate::Log(const Session& session, uint64_t requestId) const

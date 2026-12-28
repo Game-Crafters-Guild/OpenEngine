@@ -1,6 +1,6 @@
 // CPU-only unit tests for the view-priority near-bias radius curve (CBTNearBias.h). No GPU
 // device is needed — these pin the shape of the sub-linear altitude curve so a future retune
-// is caught, and lock the PR #620 zoom-in acceptance case (a mid-distance feature must KEEP
+// is caught, and lock the zoom-in case (a mid-distance feature must KEEP
 // full detail as the camera descends toward it). The GPU demand/occupancy probe
 // (CBTFarFieldDrainProbe) exercises the same curve through the real kernels; these tests
 // bound the curve itself.
@@ -24,7 +24,7 @@ float OldLinearNearR(float altitude)
     return std::max(50.0f, 1.5f * alt);
 }
 
-// The fixed ground distance of the PR #620 acceptance feature, measured from the sub-camera
+// The fixed ground distance of the zoom-in feature, measured from the sub-camera
 // point. It must stay inside the full-detail near disc through the whole 4000 m -> 1000 m
 // descent under the new curve (and did NOT under the old one).
 constexpr float kAcceptanceFeatureM = 3000.0f;
@@ -51,7 +51,7 @@ TEST(CBTNearBias, RadiiTableMatchesTunedCurve)
     }
 }
 
-// THE PR #620 acceptance. A feature 3000 m from the sub-camera point must stay INSIDE the
+// The zoom-in case. A feature 3000 m from the sub-camera point must stay INSIDE the
 // full-detail near disc (nearR >= 3000) across the whole 4000 m -> 1000 m descent, so it keeps
 // its tessellation as the camera zooms in. Sampled densely so a non-monotone dip is caught.
 TEST(CBTNearBias, ZoomInKeepsMidFeatureDetailedThroughDescent)

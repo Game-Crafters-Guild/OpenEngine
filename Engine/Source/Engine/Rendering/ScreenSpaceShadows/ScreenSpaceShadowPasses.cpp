@@ -6,7 +6,6 @@
 #include <cstring>
 #include <span>
 #include "Mathematics/MatrixOps.h"
-#include "Engine/Rendering/Pipeline/Nodes/PipelineNodeUtils.h"
 #include "Engine/Rendering/ScreenSpaceShadows/ScreenSpaceShadowDispatch.h"
 #include "Logger/Logger.h"
 #include "Rendering/Camera/CameraTypes.h"
@@ -91,10 +90,10 @@ bool ScreenSpaceShadowPasses::InternPipelines()
     const NamedBinding resolveBindings[] = {{"uDepth", m_ResolveDepthBinding},
                                             {"Visibility", m_ResolveVisibilityBinding},
                                             {"uMask", m_ResolveMaskBinding}};
-    return InternPassPipeline(kTraceShader, m_Pipeline, m_Meta, m_Layout, {}) &&
+    return InternPassPipeline(kTraceShader, m_Pipeline, m_Meta, m_TraceSet.layout, {}) &&
            InternPassPipeline(kPrepareShader, m_PreparePipeline, m_PrepareMeta, m_PrepareLayout, prepareBindings) &&
            InternPassPipeline(kResolveShader, m_ResolvePipeline, m_ResolveMeta, m_ResolveLayout, resolveBindings) &&
-           InternPassPipeline(kMatchShader, m_MatchPipeline, m_MatchMeta, m_MatchLayout, {});
+           InternPassPipeline(kMatchShader, m_MatchPipeline, m_MatchMeta, m_MatchSet.layout, {});
 }
 
 void ScreenSpaceShadowPasses::RequestPipelines()
@@ -204,6 +203,7 @@ Rendering::RenderGraph::RGTexture ScreenSpaceShadowPasses::DeclareMaskPass(
     frame.AddComputePass(prepareName, Rendering::PassPhase::kDefault,
         [=](RG::RGPassBuilder& pass)
         {
+            pass.RequestAsyncCompute();
             pass.Read(depth, RG::RGTextureRead::Sampled);
             pass.Write(visibility, RG::RGBufferWrite::Storage);
         },
@@ -235,6 +235,7 @@ Rendering::RenderGraph::RGTexture ScreenSpaceShadowPasses::DeclareMaskPass(
     frame.AddComputePass(name, Rendering::PassPhase::kDefault,
         [=](RG::RGPassBuilder& pass)
         {
+            pass.RequestAsyncCompute();
             pass.Read(depth, RG::RGTextureRead::Sampled);
             pass.Read(visibility, RG::RGBufferRead::Storage);
             pass.Write(visibility, RG::RGBufferWrite::Storage);
@@ -252,11 +253,7 @@ Rendering::RenderGraph::RGTexture ScreenSpaceShadowPasses::DeclareMaskPass(
             command->SetPipeline(pipeline);
             for (uint32_t i = 0; i < plan.Count; ++i)
             {
-                Rendering::DescriptorSetDesc setDesc{};
-                setDesc.layout = m_Layout;
-                setDesc.transient = true;
-                setDesc.debugName = "ScreenSpaceShadows.Set0";
-                auto set = device->CreateDescriptorSet(setDesc);
+                const auto set = device->CreateDescriptorSet(m_TraceSet);
                 Rendering::NamedDescriptorWriter writer(device, set, *m_Meta, 0);
                 writer.AddCombinedImageSampler("uDepth", context.GetTexture(depth), m_Sampler);
                 writer.AddUniformBuffer("ScreenSpaceShadowParams", uploads[i].Buffer,
@@ -273,6 +270,7 @@ Rendering::RenderGraph::RGTexture ScreenSpaceShadowPasses::DeclareMaskPass(
     frame.AddComputePass(resolveName, Rendering::PassPhase::kDefault,
         [=](RG::RGPassBuilder& pass)
         {
+            pass.RequestAsyncCompute();
             pass.Read(depth, RG::RGTextureRead::Sampled);
             pass.Read(visibility, RG::RGBufferRead::Storage);
             pass.Write(mask, RG::RGTextureWrite::Storage);
@@ -324,6 +322,7 @@ Rendering::RenderGraph::RGTexture ScreenSpaceShadowPasses::DeclareMaskPass(
             frame.AddComputePass(matchedName.c_str(), Rendering::PassPhase::kDefault,
                 [=](RG::RGPassBuilder& pass)
                 {
+                    pass.RequestAsyncCompute();
                     pass.Read(depth, RG::RGTextureRead::Sampled);
                     pass.Read(mask, RG::RGTextureRead::Sampled);
                     pass.Read(visibility, RG::RGBufferRead::Storage);
@@ -338,11 +337,7 @@ Rendering::RenderGraph::RGTexture ScreenSpaceShadowPasses::DeclareMaskPass(
                     if (!device || !command) return;
                     const auto pipeline = context.GetOrCreatePipelineVariant(m_MatchPipeline);
                     if (!pipeline.IsValid()) return;
-                    Rendering::DescriptorSetDesc setDesc{};
-                    setDesc.layout = m_MatchLayout;
-                    setDesc.transient = true;
-                    setDesc.debugName = "ScreenSpaceShadows.Match.Set0";
-                    const auto set = device->CreateDescriptorSet(setDesc);
+                    const auto set = device->CreateDescriptorSet(m_MatchSet);
                     Rendering::NamedDescriptorWriter writer(device, set, *m_MatchMeta, 0);
                     writer.AddCombinedImageSampler("uDepth", context.GetTexture(depth), m_Sampler);
                     writer.AddCombinedImageSampler("uResolved", context.GetTexture(mask), m_Sampler);
@@ -354,9 +349,8 @@ Rendering::RenderGraph::RGTexture ScreenSpaceShadowPasses::DeclareMaskPass(
                         Logger::Log::Error("ScreenSpaceShadows: missing matching shader uniform binding");
                         return;
                     }
+                    writer.AddStorageImage("uOutput", context.GetTexture(matched));
                     writer.Flush();
-                    Pipeline::Nodes::Detail::BindStorageImageByName(
-                        device, set, *m_MatchMeta, "uOutput", context.GetTexture(matched));
                     command->SetPipeline(pipeline);
                     command->BindDescriptorSet(0, set, pipeline);
                     command->Dispatch((width + kImageGroupSize - 1) / kImageGroupSize, (height + kImageGroupSize - 1) / kImageGroupSize, 1);

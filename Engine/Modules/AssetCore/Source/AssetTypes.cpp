@@ -32,7 +32,6 @@ static FlatMap<String, AssetType> BuildExtensionMap()
         {".jpeg", AssetType::Texture},
         {".bmp", AssetType::Texture},
         {".tga", AssetType::Texture},
-        {".dds", AssetType::Texture},
         {".hdr", AssetType::Texture},
         {".exr", AssetType::Texture},
         {".ktx", AssetType::Texture},
@@ -154,6 +153,9 @@ static FlatMap<String, AssetType> BuildExtensionMap()
         // A particle emitter's processor stack
         {".particlestack", AssetType::ParticleStack},
 
+        // A Lit particle's cells and light maps
+        {".particlesheet", AssetType::ParticleSheet},
+
         // An AI program's option set and its difficulty presets
         {".aioptions", AssetType::AiOptionSet},
 
@@ -195,7 +197,7 @@ static const FlatMap<String, AssetType>& GetExtensionMap()
 
 String AssetTypeToString(AssetType type) {
     switch (type) {
-#define GE_ASSET_TYPE_TO_STRING_CASE(name) case AssetType::name: return #name;
+#define GE_ASSET_TYPE_TO_STRING_CASE(name, displayName) case AssetType::name: return #name;
         GE_ASSET_TYPE_LIST(GE_ASSET_TYPE_TO_STRING_CASE)
 #undef GE_ASSET_TYPE_TO_STRING_CASE
     }
@@ -204,9 +206,18 @@ String AssetTypeToString(AssetType type) {
     return "Unknown";
 }
 
+String AssetTypeDisplayName(AssetType type) {
+    switch (type) {
+#define GE_ASSET_TYPE_DISPLAY_NAME_CASE(name, displayName) case AssetType::name: return displayName;
+        GE_ASSET_TYPE_LIST(GE_ASSET_TYPE_DISPLAY_NAME_CASE)
+#undef GE_ASSET_TYPE_DISPLAY_NAME_CASE
+    }
+    return {};
+}
+
 AssetType AssetTypeFromString(const String& name) {
     static const std::unordered_map<String, AssetType> nameMap = {
-#define GE_ASSET_TYPE_FROM_STRING_ENTRY(entry) {#entry, AssetType::entry},
+#define GE_ASSET_TYPE_FROM_STRING_ENTRY(entry, displayName) {#entry, AssetType::entry},
         GE_ASSET_TYPE_LIST(GE_ASSET_TYPE_FROM_STRING_ENTRY)
 #undef GE_ASSET_TYPE_FROM_STRING_ENTRY
     };
@@ -217,7 +228,7 @@ AssetType AssetTypeFromString(const String& name) {
 
 bool IsRecognizedAssetType(AssetType type) {
     switch (type) {
-#define GE_ASSET_TYPE_RECOGNIZED_CASE(name) case AssetType::name:
+#define GE_ASSET_TYPE_RECOGNIZED_CASE(name, displayName) case AssetType::name:
         GE_ASSET_TYPE_LIST(GE_ASSET_TYPE_RECOGNIZED_CASE)
 #undef GE_ASSET_TYPE_RECOGNIZED_CASE
         return true;
@@ -333,6 +344,7 @@ bool IsTextBasedAssetType(AssetType type) {
         case AssetType::LensFlareDefinition:
         case AssetType::TerrainMaterialLibrary:
         case AssetType::ParticleStack:
+        case AssetType::ParticleSheet:
         case AssetType::DayCycleProfile:
         case AssetType::AiOptionSet:
         case AssetType::AiStateTree:

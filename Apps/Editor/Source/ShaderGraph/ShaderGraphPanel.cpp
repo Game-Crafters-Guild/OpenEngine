@@ -351,11 +351,9 @@ void ShaderGraphPanel::OnUpdate(float dt)
         m_PreviewHost->Update(dt);
     if (m_Shader)
         m_Shader->SyncMainPreview(m_PreviewHost);
-    UIManager* ui = Canvas() ? Canvas()->GetOwnerManager() : nullptr;
-    const bool gestureActive = (ui && ui->IsMouseCaptured()) || NodeDragInProgress();
     if (m_Shader)
         m_Shader->PumpDeferredPreviewRebuild(Context(), RootModel(), ExpandedNodesEnabled(), Canvas(),
-                                             gestureActive);
+                                             HasPointerGesture());
 }
 
 void ShaderGraphPanel::OnModelChanged()
@@ -414,8 +412,7 @@ void ShaderGraphPanel::Compile()
     ctx.Context = Context();
     ctx.Canvas = Canvas();
     ctx.ExpandedNodes = ExpandedNodesEnabled();
-    UIManager* ui = Canvas() ? Canvas()->GetOwnerManager() : nullptr;
-    ctx.GestureActive = (ui && ui->IsMouseCaptured()) || NodeDragInProgress();
+    ctx.GestureActive = HasPointerGesture();
     ctx.PostAction = [this](std::function<void()> action) { PostAction(std::move(action)); };
     m_Shader->Compile(ctx);
     m_Shader->SyncToolbar(ShaderToolbar());

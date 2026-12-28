@@ -41,4 +41,12 @@ bool ReadRestoredRuntimeAssemblies(std::string_view assetsJson, std::string_view
 bool ReadEvaluatedReferences(std::string_view evaluationJson, std::vector<std::filesystem::path>& outReferences,
                              std::vector<std::string>& outWarnings, std::string& error);
 
+/// Copies `assemblies` into `dependenciesDir` (only those whose source changed since they were
+/// staged), adds each copy's path to `staged`, and deletes every other assembly there. A file
+/// stays only when it is the same file on disk as one of `staged`. False, with `error`, when a
+/// copy fails.
+bool StageAssemblies(const std::vector<std::filesystem::path>& assemblies,
+                     const std::filesystem::path& dependenciesDir, std::vector<std::filesystem::path>& staged,
+                     std::string& error);
+
 } // namespace GameEngine

@@ -2,6 +2,7 @@
 
 #include "Components/Hierarchy.h"
 #include "Components/RuntimeOnlyEntity.h"
+#include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
 #include "Editor/Entities/EntityDisplayName.h"
 #include "UI/Controls/InspectorNotice.h"

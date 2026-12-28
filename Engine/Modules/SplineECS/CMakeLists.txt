@@ -9,6 +9,7 @@ add_library(SplineECS OBJECT
     Source/Systems/SplineNetworkSystem.cpp
     Source/Systems/SplineExtractionSystem.cpp
     Source/Systems/RegisterSplineSystems.cpp
+    Source/Systems/SplineWorldHooks.cpp
 )
 
 target_compile_features(SplineECS PUBLIC cxx_std_20)
@@ -35,6 +36,7 @@ target_link_libraries(SplineECS
 if(BUILD_TESTING)
     find_package(GTest REQUIRED)
     add_executable(SplineECSTests
+        Tests/SplineLifetimeTests.cpp
         Tests/SplineNetworkTests.cpp
     )
     target_link_libraries(SplineECSTests PRIVATE Engine GTest::gtest GTest::gtest_main)

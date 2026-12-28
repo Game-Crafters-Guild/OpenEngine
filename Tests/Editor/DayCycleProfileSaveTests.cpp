@@ -9,6 +9,7 @@
 #include "DayCycle/DayCycleProfile/DayCycleProfileSave.h"
 #include "DayCycle/DayCycleShippedProfiles.h"
 
+#include "EarlierProjectSession.h"
 #include "StagedTestPaths.h"
 #include "TestTempDir.h"
 
@@ -44,6 +45,7 @@ class DayCycleProfileSaveTests : public ::testing::Test
         for (const char* file : {"Default.daycycle.json", "ClearDay.daycycle.json"})
             std::filesystem::copy_file(TestPaths::ExecutableDirectory() / "Assets" / "DayCycles" / file,
                                        Root / "Editor" / "DayCycles" / file, ec);
+        TestUtils::LeaveDatabaseOfEarlierSession(Root / "AssetDatabase.assetdb");
         ASSERT_TRUE(Assets.Initialize(Root / "Project", nullptr, Root / "AssetDatabase.assetdb", Root / "Cache"));
         AssetSourceDesc editor{};
         editor.Alias = "editor";
@@ -121,5 +123,24 @@ TEST_F(DayCycleProfileSaveTests, AProjectProfileSavesInPlace)
     data.Tracks.front().Keys.Keys[1].Value = -0.75f;
     std::string error;
     ASSERT_TRUE(SaveDayCycleProfile(Assets, path, data, error)) << error;
+    EXPECT_FLOAT_EQ(Read(path).Tracks.front().Keys.Keys[1].Value, -0.75f);
+}
+
+// A save puts a new file in place of the profile's file and never writes into the old one, so a save that fails keeps
+// the old profile whole. A hard link to the old file keeps its bytes.
+TEST_F(DayCycleProfileSaveTests, ASaveReplacesTheProfileFileAndDoesNotWriteIntoIt)
+{
+    const std::filesystem::path path = Root / "Project" / "DayCycles" / "Fen.daycycle.json";
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    const std::string old = ReadText(ShippedDefault());
+    std::ofstream(path, std::ios::binary) << old;
+    std::filesystem::create_hard_link(path, Root / "Project" / "DayCycles" / "Fen.link");
+
+    DayCycleProfileData data = Read(path);
+    data.Tracks.front().Keys.Keys[1].Value = -0.75f;
+    std::string error;
+    ASSERT_TRUE(SaveDayCycleProfile(Assets, path, data, error)) << error;
+    EXPECT_EQ(ReadText(Root / "Project" / "DayCycles" / "Fen.link"), old);
     EXPECT_FLOAT_EQ(Read(path).Tracks.front().Keys.Keys[1].Value, -0.75f);
 }

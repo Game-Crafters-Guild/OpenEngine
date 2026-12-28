@@ -4,16 +4,18 @@
 #include "AssetCore/GUID.h"
 #include "Animation/AnimationPose.h"
 #include "Animation/PoseStack.h"
-#include "Animation/RetargetAssetWatcher.h"
 #include "Components/Animation/HumanoidRetargeterComponent.h"
 #include "Engine/Rendering/AnimationSampling.h"
 #include "Engine/Rendering/ClipChannelBonesTable.h"
+#include "Engine/Rendering/ClipMorphTargetsTable.h"
+#include "Engine/Rendering/PairRetargetMaps.h"
+#include "ECSModules/Rendering/Systems/InstanceMorphGroups.h"
+#include "Engine/Rendering/RetargetBindings.h"
+#include "Engine/Rendering/RetargetGPUDataStore.h"
+#include "Engine/Rendering/RetargetSourceResolver.h"
 #include "Types/Types.h"
 
-#include <array>
-#include <atomic>
 #include <memory>
-#include <mutex>
 #include <span>
 #include <vector>
 
@@ -27,15 +29,20 @@ namespace Animation
 class AnimationClip;
 class HumanoidRig;
 class RetargetMap;
-class RetargetNode;
-struct AnimationPose;
 }
+
+namespace Components
+{
+struct MeshRenderer;
+struct MorphTargetWeights;
+} // namespace Components
 
 namespace Engine::Renderer
 {
 class RenderServices;
+class WorldPlayback;
+struct PartPlayback;
 class RetargetGPUDataStore;
-struct GPURetargetCharacterParams;
 struct HumanoidRetargetSystemTestAccess;
 }
 }
@@ -62,45 +69,28 @@ namespace GameEngine { namespace Engine::Renderer {
 class HumanoidRetargetSystem : public ECS::ISystem
 {
 public:
-    explicit HumanoidRetargetSystem(RenderServices* renderServices);
+    // The animation system of the same world gets the same `pairMaps`.
+    explicit HumanoidRetargetSystem(RenderServices* renderServices,
+                                    std::shared_ptr<PairRetargetMaps> pairMaps = std::make_shared<PairRetargetMaps>());
     ~HumanoidRetargetSystem();
 
     const char* GetName() const override { return "HumanoidRetargetSystem"; }
     void Update(ECS::World& world, float32 deltaTime) override;
-
-    // Test seam: drop all per-character cached state. Called between tests
-    // that recycle the global SkeletonStore / ClipStore so stale RetargetNode
-    // builds don't leak into a fresh world.
-    void ResetForTest();
 
     // Test seam: read the LOD level the most recent Update() applied for a
     // given target runtimeId. Returns Full when no entry exists. Used by the
     // perf gate test to verify LOD overrides actually take effect.
     ::GameEngine::Components::HumanoidRetargetLOD GetLastLODForRuntime(uint32 runtimeId) const;
 
+    /// The morph targets this system bound for the triple, or null when it bound none.
+    const ClipMorphTargets* MorphTargetsForTest(const GUID& model, uint32 meshId, uint32 clipIndex) const
+    {
+        return m_MorphTargets.Find(model, meshId, clipIndex);
+    }
+
 private:
     // The tests read the rig a character uses through HumanoidRetargetSystemTestAccess.
     friend struct HumanoidRetargetSystemTestAccess;
-
-    // Retained capacity only: references/results are cleared after each Update.
-    // Shared clips resolve their model once per update, including pending misses.
-    struct SourceResolution
-    {
-        std::shared_ptr<Animation::AnimationClip> Clip;
-        uint32 SkeletonId = 0;
-        // A source model whose load is still in flight, as opposed to one that
-        // can never resolve: only the second is worth a diagnostic.
-        bool Pending = false;
-    };
-    std::vector<SourceResolution> m_FrameSources;
-
-    // The model that a lookup by path found for a clip, keyed by the clip's GUID; a null value means none was found.
-    // Only clips that name their model by a path alone or by an unknown GUID enter it, so a warm frame does no path
-    // work. It is cleared when the mounts change and on a model or clip content event.
-    FastHashMap<::GameEngine::GUID, ::GameEngine::GUID> m_ClipModelLookups;
-    uint64 m_ClipModelLookupsSourceVersion = 0;
-    std::atomic<bool> m_ClipModelLookupsDirty{false};
-    std::array<::GameEngine::AssetReloadInvalidator, 2> m_ClipModelLookupWatchers; // model and clip content events
 
     // Everything a character's skin palette is a function of. Time and blend
     // alpha are raw float bits: exact equality, no epsilons, so a paused
@@ -135,30 +125,14 @@ private:
     // submeshes sharing one runtime collapse to one entry.
     struct CharacterEntry
     {
-        // Cached resolved assets. Cleared when a hot-reload event fires
-        // for the matching GUID.
-        ::GameEngine::GUID MapGUID;
-        const Animation::RetargetMap* Map = nullptr;
-        const Animation::HumanoidRig* SourceRig = nullptr;
-        const Animation::HumanoidRig* TargetRig = nullptr;
-        // Runtime IDs for the per-entity source skeleton and target
-        // skeleton runtimes. Source = the SkeletonData we sample the clip
-        // onto; Target = the entity's SkeletonRef::runtimeId (where final
-        // skin matrices go).
-        uint32 SourceSkeletonId = 0;
-        uint32 SourceRuntimeId  = 0;
+        // The binding of each source whose clips the character played: the clip that plays, the clip that a fade
+        // leaves when its source differs, and the sources before them up to the bound.
+        RetargetBindings Bindings;
         uint32 TargetSkeletonId = 0;
         uint32 TargetRuntimeId  = 0;
-        // GPU slot in RetargetGPUDataStore (~0u when GPU not available).
-        uint32 GPUSlot = static_cast<uint32>(~0u);
-        // CPU evaluator for the fallback path. Built lazily on first use.
-        std::unique_ptr<Animation::RetargetNode> CpuNode;
-        bool CpuNodeBuilt = false;
-        bool MapDirty = true; // rebuild GPU map upload + CPU node on next tick
-        // Advances on every RetargetNode build (new map, rig or source
-        // skeleton, hot reload): the evaluated pose can differ for unchanged
-        // clip inputs, so it is part of the palette input record.
-        uint32 BuildGeneration = 0;
+        // The allocation identity of the runtime (SkeletonStore::GetRuntimeGeneration). A runtime id is reused by
+        // another body; an entry whose generation is not the live one belongs to a body that left.
+        uint64 RuntimeGeneration = 0;
         // Phase 8: most-recently-applied LOD level. Used for transitions
         // (PoseHold -> Full forces a full evaluate this frame to refresh the
         // cached pose) and exposed for tests.
@@ -170,69 +144,97 @@ private:
         // ECS lambda each frame — 6,000 allocs/sec at 100 chars × 60 Hz.
         // Both objects are owned per-character-entry so concurrent ticks
         // on different characters don't collide; both reuse their internal
-        // storage across frames once warmed up.
+        // storage across frames once warmed up. OutLocalPose holds the blend
+        // of a fade between two sources.
         Animation::PoseStack ScratchStack;
         Animation::AnimationPose OutLocalPose;
 
-        // GE_RETARGET_DIAG=1 one-shot guards. Track whether the per-character
-        // build / first-eval log has already fired so we emit a single line
-        // per character rather than per-frame spam.
-        bool DiagBuildLogged = false;
+        // GE_RETARGET_DIAG=1 one-shot guard: one first-evaluation line for each character, not one for each frame.
         bool DiagEvalLogged  = false;
 
-        // One-shot guard for the unresolvable-source warning. Cleared as soon
-        // as the clip's source model resolves, so a later failure reports again.
-        bool SourceUnusableLogged = false;
+        // The dispatch of the last GPU frame, or none when the CPU drew the last frame. At PoseHold, while a binding
+        // cannot evaluate (its map file loads) and while a clip's model does not resolve, the character draws this
+        // pose again.
+        GPURetargetCharacterParams HeldGpuParams{};
+        bool HasHeldGpuParams = false;
+        // What the held dispatch packs again after a clear of the store's blocks: the ClipStore indices of its clip
+        // and of its fade's outgoing clip, their source skeleton, its rig pair, and the generation its header indices
+        // name.
+        uint32 HeldClipIndex = 0;
+        uint32 HeldPrevClipIndex = 0;
+        uint32 HeldSourceSkeletonId = 0;
+        RetargetRigPairKey HeldRigPair{};
+        uint32 HeldClipGeneration = 0;
 
         // The inputs of the last evaluated pose. PoseHold reports these, so
         // a held character keeps its record while its clip time advances.
         PaletteInputs EvaluatedInputs;
+
+        // The index in m_FaceRows of the character's last face row, valid in the update FaceRowUpdate.
+        uint64 FaceRowUpdate = 0;
+        uint32 FaceRow = 0;
     };
 
-    // Resolve / load a RetargetMap GUID through AssetManager. Caches the
-    // resolved pointer. Returns nullptr if the asset can't be loaded.
-    const Animation::RetargetMap* ResolveMap(const ::GameEngine::GUID& mapGuid);
-    // The rig that a model publishes under its derived GUID. On a miss it asks for the model's load.
-    const Animation::HumanoidRig* ResolveModelRig(const ::GameEngine::GUID& modelGuid);
+    // Draws the last drawn pose of a character again: on the GPU path the last dispatch in a new atlas slot, on the
+    // CPU path the palette that the runtime holds. Called at PoseHold, while a binding cannot evaluate and while a
+    // clip's animation model does not resolve.
+    void HoldLastPose(CharacterEntry& entry, uint32 runtimeId);
+    // Packs the held clips again at the store's clip generation and points the held dispatch at them. False when the
+    // clip or its source skeleton is gone, when no binding has the held map and rig content, or when it packs nothing.
+    bool PackHeldClipsAgain(CharacterEntry& entry);
+    // The GPU rig pair that a built binding packs: its map, the two skeletons with their write stamps, the map's
+    // build stamp and the content of its two rigs.
+    static RetargetRigPairKey RigPairKey(const RetargetBindings::Binding& binding, uint32 sourceSkeletonId,
+                                         uint32 targetSkeletonId);
+
+    // Brings the playback part of one character up to its AnimatorRef, or to the retargeter's own playback fields
+    // when it has none, and returns the part's index; kNoCharacterPart when it plays no clip.
+    uint32 BindCharacterPart(ECS::World& world, WorldPlayback& playback, ECS::EntityHandle entity,
+                             Components::HumanoidRetargeterComponent& rc);
+    // Fires the clip events that the steps of a character's part crossed in this update.
+    void CollectCharacterEvents(ECS::World& world, const WorldPlayback& playback, ECS::EntityHandle entity,
+                                const PartPlayback& part, bool blending);
+    static constexpr uint32 kNoCharacterPart = UINT32_MAX;
+    // The part of each row of this update, in query order. Kept between updates.
+    std::vector<uint32> m_CharacterParts;
+
+    // A row whose body this update evaluates and whose clip drives shapes: its own weights, or the morph parts of its
+    // runtime, follow the clip at the row's clip time.
+    struct FaceRow
+    {
+        ECS::EntityHandle Entity;
+        uint32 RuntimeId = 0;
+        uint32 ClipIndex = 0;
+        SharedPtr<Animation::AnimationClip> Clip;
+        float32 Time = 0.0f;
+        const Components::MeshRenderer* MeshRenderer = nullptr;
+        const Components::MorphTargetWeights* Morph = nullptr;
+        bool MovesParts = false; // the last face row of its runtime in this update
+    };
+    // Writes the weights of the face rows of this update, after the query: the face of each row, and the morph parts
+    // of each runtime once, from the runtime's last row. AnimationSystem runs in an earlier wave and writes the morph
+    // parts from the clip of a runtime's part that plays on its own skeleton, so where both clips drive one shape of
+    // one part, the retargeted clip wins.
+    void ApplyFaceRows(ECS::World& world);
+    std::vector<FaceRow> m_FaceRows;
+    // The morph targets that each clip drives on each mesh, bound as AnimationSystem binds them.
+    ClipMorphTargetsTable m_MorphTargets;
+    // The morph parts without a SkeletonRef of each runtime.
+    InstanceMorphGroups m_MorphGroups;
 
     // Drain hot-reload events from the watcher. Called once at the top of
     // Update(), BEFORE the per-character iteration so no entry processes
     // a torn pointer mid-frame.
     void DrainHotReloadEvents();
-    // Queues a rig GUID for the next drain. The asset event callbacks call it on any thread.
-    void QueueRigReload(const ::GameEngine::GUID& rigGuid)
-    {
-        std::lock_guard<std::mutex> lk(m_PendingReloadMutex);
-        m_PendingRigReloads.push_back(rigGuid);
-        m_RigReloadPending.store(true, std::memory_order_release);
-    }
-    // Queues the GUID of a rig file for the next drain. The asset event callbacks call it on any thread.
-    void QueueRigFileReload(const ::GameEngine::GUID& rigFileGuid)
-    {
-        std::lock_guard<std::mutex> lk(m_PendingReloadMutex);
-        m_PendingRigFileReloads.push_back(rigFileGuid);
-        m_RigReloadPending.store(true, std::memory_order_release);
-    }
-    // Each loaded model whose settings name the edited rig file `rigFileGuid` publishes its rig again, in use by
-    // a character or not. Adds the rig GUIDs that the characters of such a model resolve to `rigs`.
-    void RepublishRigsOfEditedRigFile(const ::GameEngine::GUID& rigFileGuid,
-                                      std::vector<::GameEngine::GUID>& rigs);
 
     RenderServices*            m_RenderServices = nullptr;
     AssetManager*              m_AssetManager   = nullptr;
     RetargetGPUDataStore*      m_GPUStore       = nullptr;
 
-    Animation::RetargetAssetWatcher m_Watcher;
-    std::atomic<bool>          m_RigReloadPending{false};
-    std::atomic<bool>          m_MapReloadPending{false};
-    std::atomic<bool>          m_ProfileReloadPending{false};
-    std::vector<::GameEngine::GUID> m_PendingRigReloads;
-    std::vector<::GameEngine::GUID> m_PendingRigFileReloads;
-    std::vector<::GameEngine::GUID> m_PendingMapReloads;
-    std::mutex                 m_PendingReloadMutex;
-    // Hears the model events: a model reload replaces the model's rig under the same derived GUID and sends
-    // no rig event. Declared after the pending queues, so it stops before they go.
-    ::GameEngine::AssetReloadInvalidator m_ModelWatcher;
+    // The clip sources, the maps and the rigs of every character, and the asset events that drop them.
+    RetargetSourceResolver     m_Resolver;
+    // Counts the updates. A binding keeps the count of the update that used it last.
+    uint64                     m_UpdateCount = 0;
 
     // Per-runtimeId character entries. Keyed by target runtimeId because
     // that's the stable identity (mesh root); entities with multiple
@@ -240,18 +242,16 @@ private:
     // An insert or an erase moves entries: hold a reference to an entry only inside one character's update.
     FastHashMap<uint32, CharacterEntry> m_Characters;
 
-    // Resolved-asset caches. Populated on demand via AssetManager.
-    FastHashMap<::GameEngine::GUID, const Animation::RetargetMap*> m_MapCache;
-    // Holds each rig it hands out: a model load that replaces a rig in the registry sends no event.
-    FastHashMap<::GameEngine::GUID, std::shared_ptr<const Animation::HumanoidRig>> m_RigCache;
-
     // Source-clip sample workspaces and pose, shared by all characters. Update walks the characters in sequence
     // (q.Each), so one copy serves all; a parallel walk needs one copy per worker.
     PoseSampleWorkspace m_SourceSampleWorkspace;
     PoseSampleWorkspace m_BlendFromWorkspace;
     PoseSampleWorkspace m_TargetPoseWorkspace;
     Animation::AnimationPose m_SourcePose;
-    // The bone of each channel of each source pair sampled on the CPU, bound once a pair.
+    // The target pose of the direct side of a fade whose other side is retargeted.
+    Animation::AnimationPose m_DirectPose;
+    // The bone of each channel of each pair sampled on the CPU, bound once a pair, and whether a clip plays directly
+    // on a target skeleton.
     ClipChannelBonesTable m_ChannelBones;
 
     // Per-frame collector for GPU character params, reused across frames.

@@ -38,8 +38,13 @@ layout(set = 0, binding = 45, std140) uniform DeformationMotionParams
     vec4 uMotionViewportRect;
     // xy = this frame's temporal jitter as a viewport-UV offset. zw unused.
     vec4 uMotionJitterUv;
+    // xyz = the eye of the frame this view last rendered, relative to Cam's render origin. w unused.
+    vec4 uMotionPrevEyeRel;
 } MotionParams;
 
+// Procedural output (terrain grass) has no scene instance, so it has no per-instance history and
+// does not declare the binding.
+#ifndef GE_PROCEDURAL_VERTEX_OUTPUT
 // The scatter's per-instance rendered level and phase history for THIS frame —
 // the buffer draw_command_scatter.comp wrote at binding 13, read here by a
 // later graphics pass of the same frame. Indexed by the global instance index.
@@ -64,5 +69,6 @@ bool ge_DeformationHistoryContinuous(uint instanceIndex)
     return (MotionHistory.uMotionRenderedHistory[instanceIndex]
             & kMotionHistoryContinuousBit) != 0u;
 }
+#endif // !GE_PROCEDURAL_VERTEX_OUTPUT
 
 #endif // GE_DEFORMATION_MOTION_GLSL

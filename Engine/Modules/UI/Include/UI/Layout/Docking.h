@@ -1,8 +1,11 @@
 #pragma once
 
+#include "Types/StringHash.h"
+
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -114,19 +117,24 @@ class DockingManager
         bool isLeaf = true;
     };
 
+    // Panel id -> content (not owned). A node map, not FastHashMap: a key read from GetPanels() keeps its address
+    // while panels register.
+    using PanelMap = std::unordered_map<std::string, UIElement*, StringHash, std::equal_to<>>;
+
     // Register a panel's root UI element (not owned). Caller owns element lifetime.
     void RegisterPanel(const std::string& id, UIElement* content)
     {
         m_Panels[id] = content;
     }
 
-    UIElement* GetPanel(const std::string& id) const
+    // Finds the panel without building a std::string for the key.
+    UIElement* GetPanel(std::string_view id) const
     {
         auto it = m_Panels.find(id);
         return it == m_Panels.end() ? nullptr : it->second;
     }
 
-    const std::unordered_map<std::string, UIElement*>& GetPanels() const { return m_Panels; }
+    const PanelMap& GetPanels() const { return m_Panels; }
 
     // Layout root (owned)
     const DockNode* GetRoot() const { return m_Root.get(); }
@@ -232,7 +240,7 @@ class DockingManager
                                                  size_t i, const NodeTransform& transform) const;
     std::unique_ptr<DockNode> DockAsTabIntoFirstLeaf(const DockNode* sub, const std::string& panelId) const;
 
-    std::unordered_map<std::string, UIElement*> m_Panels; // id -> content (not owned)
+    PanelMap m_Panels;
     std::unique_ptr<DockNode> m_Root;                     // layout tree
     std::unordered_map<std::string, ClosedPanelPlacement> m_LastClosedPlacements;
 

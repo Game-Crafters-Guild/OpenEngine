@@ -14,10 +14,22 @@ namespace Engine::Renderer
 {
 namespace
 {
+// The index of refraction that stands for KHR_materials_ior's 0, an infinite index: its F0 is 0.9996, so the
+// dielectric F0 is the specular weight times the specular color, as the extension states.
+constexpr float kInfiniteIor = 1.0e4f;
+
 bool IsIdentityTransform(const std::array<float, 8>& st)
 {
     return st[0] == 1.0f && st[1] == 0.0f && st[2] == 0.0f &&
            st[4] == 0.0f && st[5] == 1.0f && st[6] == 0.0f;
+}
+
+void AddTextureTransform(MaterialDocument& doc,
+                         const char* textureName,
+                         const std::array<float, 8>& st)
+{
+    if (!IsIdentityTransform(st))
+        doc.textureTransforms[textureName] = st;
 }
 
 // An emission component as a file stores it, made usable: negative, NaN and infinite values read 0.
@@ -45,12 +57,76 @@ void AddEmission(MaterialDocument& doc, const ImportedMaterialData& material)
     doc.properties["emissiveExposureWeight"] = kDefaultEmissiveExposureWeight;
 }
 
-void AddTextureTransform(MaterialDocument& doc,
-                         const char* textureName,
-                         const std::array<float, 8>& st)
+std::vector<float> ColorProperty(const Mathematics::Vector3& color)
 {
-    if (!IsIdentityTransform(st))
-        doc.textureTransforms[textureName] = st;
+    return {color.x, color.y, color.z};
+}
+
+// The glTF material extensions as the StandardPBR lobes. A present extension writes each property
+// it defines at the imported value, so no engine default stands in for one. A lobe input that no
+// extension defines (the coat's index, color and darkening) keeps the neutral value that the
+// material registry sets before it applies the document. A lobe whose strength is 0 is not
+// compiled in. A material without an extension writes nothing here.
+void AddExtensionLobes(MaterialDocument& doc, const ImportedMaterialData& material)
+{
+    if (const auto& coat = material.ClearCoat)
+    {
+        doc.properties["enableClearCoat"] = coat->Factor > 0.0f;
+        doc.properties["clearCoat"] = coat->Factor;
+        doc.properties["clearCoatRoughness"] = coat->Roughness;
+        if (!material.CoatNormalTexture.empty())
+        {
+            doc.properties["enableCoatNormal"] = coat->Factor > 0.0f;
+            doc.textures["coatNormalMap"] = std::string(material.CoatNormalTexture.c_str());
+            AddTextureTransform(doc, "coatNormalMap", material.CoatNormalTextureTransform);
+        }
+    }
+    if (const auto& sheen = material.Sheen)
+    {
+        doc.properties["enableSheen"] = std::max({sheen->Color.x, sheen->Color.y, sheen->Color.z}) > 0.0f;
+        doc.properties["sheenColor"] = ColorProperty(sheen->Color);
+        // The sheen lobe reads alpha (standard_pbr.glsl, GE_CharlieLobe).
+        doc.properties["sheenRoughness"] = sheen->Roughness * sheen->Roughness;
+    }
+    if (material.Transmission)
+    {
+        // glTF tints the transmitted light with the base color.
+        const float weight = *material.Transmission;
+        doc.properties["enableTransmission"] = weight > 0.0f;
+        doc.properties["transmissionWeight"] = weight;
+        doc.properties["transmissionColor"] =
+            std::vector<float>{material.DiffuseColor[0], material.DiffuseColor[1], material.DiffuseColor[2]};
+        const bool thick = weight > 0.0f && material.Volume && material.Volume->Thickness > 0.0f;
+        doc.properties["enableTransmissionThick"] = thick;
+    }
+    if (const auto& volume = material.Volume)
+    {
+        doc.properties["refractionDistance"] = volume->Thickness;
+        doc.properties["attenuationColor"] = ColorProperty(volume->AttenuationColor);
+        // The engine reads a distance of 0 as no absorption.
+        const float distance = volume->AttenuationDistance;
+        doc.properties["attenuationDistance"] = std::isfinite(distance) && distance > 0.0f ? distance : 0.0f;
+    }
+    if (material.Ior)
+        doc.properties["specularIor"] = *material.Ior == 0.0f ? kInfiniteIor : *material.Ior;
+    if (const auto& specular = material.Specular)
+    {
+        doc.properties["specularWeight"] = specular->Factor;
+        doc.properties["specularColor"] = ColorProperty(specular->Color);
+    }
+    if (const auto& anisotropy = material.Anisotropy)
+    {
+        doc.properties["enableAnisotropy"] = anisotropy->Strength > 0.0f;
+        doc.properties["anisotropy"] = anisotropy->Strength;
+        doc.properties["anisotropyRotation"] = anisotropy->Rotation;
+    }
+    if (const auto& film = material.Iridescence)
+    {
+        doc.properties["enableIridescence"] = film->Factor > 0.0f;
+        doc.properties["thinFilmWeight"] = film->Factor;
+        doc.properties["thinFilmIor"] = film->Ior;
+        doc.properties["thinFilmThickness"] = film->ThicknessMax;
+    }
 }
 
 // The standard surface samples emissive and AO maps as well; only separate
@@ -103,6 +179,7 @@ ConvertedModelMaterial ModelMaterialBridge::Convert(const GUID& modelGuid,
     doc.properties["roughness"] = material.Roughness;
 
     AddEmission(doc, material);
+    AddExtensionLobes(doc, material);
 
     // Alpha cutoff (relevant when AlphaMode == Mask).
     doc.properties["alphaCutoff"] = material.AlphaCutoff;

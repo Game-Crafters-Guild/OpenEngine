@@ -79,7 +79,7 @@ void RegisterJobSystemDebugHandlers(EditorDebugServer& server)
     // Reply: enabled, framesRecorded, frameCapacity, summary (ecsMs, framePeriodMs, joinWaitMs,
     //   inlineMs, helpMs, gapsMs, forkedWaves, forks, joins, publishes {waveForks, inSystems,
     //   duringUpdate, perFrame, outsideSystems}, dropped), waves[] per plan wave, systems[] per
-    //   system, frames[] (see SystemWaveTraceReport.h).
+    //   system, frames[], ringBudget when the ring's byte budget drops waves (see SystemWaveTraceReport.h).
     server.RegisterHandler("get_ecs_wave_trace", HandleEcsWaveTrace);
 }
 

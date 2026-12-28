@@ -14,6 +14,7 @@
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/GPUScene.h"
 #include "Thumbnails/ModelThumbnail/ModelThumbnailHandlerShared.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <cassert>
@@ -343,8 +344,7 @@ void ModelThumbnailHandler::FinalizeInFlightRender(WindowState& ws, RenderLane& 
         Slot& slot = ws.slots[slotIdx];
         slot.inFlight = false;
         slot.needsUiDetachBeforeRender = false;
-        // Single buffer — the per-frame publish/device bind picks the texture
-        // up once ready flips; nothing to swap.
+        // Single buffer: the per-frame publish picks the texture up once ready flips.
         slot.ready = true;
     }
 
@@ -591,7 +591,7 @@ void ModelThumbnailHandler::NoteLoadWait(Slot& slot, const Asset& asset, const c
     slot.loadWaitReported = true;
     Logger::Log::Warning("ModelThumbnailHandler: thumbnail for '{}' has waited {} s because {}; "
                          "it stays queued while the queue lanes render ready requests",
-                         asset.GetPath().string(), kLoadWaitWarnAfter.count(), reason);
+                         PathToNativeUtf8(asset.GetPath()), kLoadWaitWarnAfter.count(), reason);
 }
 
 } // namespace GameEngine

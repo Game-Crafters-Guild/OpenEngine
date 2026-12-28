@@ -4,7 +4,9 @@
 #include "ECS/WorldTestAccess.h"
 #include "EditorChangeNotifications.h"
 #include "LogCapture.h"
+#include "SaveSceneAsDialog.h"
 #include "SceneBackupTestFolders.h"
+#include "Scene/SceneAutoSaveSettings.h"
 #include "Scene/SceneBackupRecovery.h"
 #include "Scene/SceneDocumentManager.h"
 #include "Scene/SceneEditorController.h"
@@ -13,20 +15,27 @@
 #include "UndoRedo/UndoRedoService.h"
 
 #include "Assets/AssetManager.h"
+#include "Components/Name.h"
+#include "Components/PrefabInstance.h"
 #include "Components/Transform.h"
 #include "Core/Engine.h"
 #include "ECS/UnresolvedComponentStore.h"
+#include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/Label.h"
 #include "UI/UIElement.h"
 
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -36,18 +45,9 @@
 #include <unistd.h>
 #endif
 
-// A scene open can fail on either side of World::Clear, and the two failures
-// leave the editor in states that must not look alike. A pre-clear failure is
-// harmless — the open document is untouched. A failure after the clear has
-// already destroyed the open scene and half-filled the world with a scene that
-// did not load, and until it is recorded NOTHING says so: the title keeps
-// naming the old scene, get_editor_state keeps reporting an entity count that
-// looks fine, and Save writes the wreckage over the file it is still named for.
-//
-// These tests pin the loud half of that: what the document reports after each
-// kind of failure. What the editor should DO about a half-loaded world (leave
-// it, empty it, reload the outgoing scene) is a separate, open question — no
-// test here asserts a recovery, because none is implemented.
+// A scene open can fail on either side of World::Clear. A failure before the clear leaves the open document as it is.
+// Only the end of the memory for entities stops a load after the clear: the open scene is gone then, so the document
+// becomes an empty untitled one, and the record of the failure says why.
 
 namespace
 {
@@ -57,8 +57,7 @@ namespace fs = std::filesystem;
 
 // Loads, but one assignment cannot be applied: SplineFence.SpanGrade is a reflected enum whose
 // enumerator names this build knows (Racked/Stepped/Sheared), and "Cantilevered" is what a scene
-// written by a NEWER build looks like. The document is real and keeps its identity — it is simply
-// missing that one value, and saving it back is what would destroy the user's data.
+// written by a NEWER build looks like. The document is real and keeps its identity, and a save writes the text back.
 constexpr const char* kLoadsDegraded =
     "[scene name=\"Degraded\" version=1]\n"
     "\n"
@@ -68,6 +67,13 @@ constexpr const char* kLoadsDegraded =
     "\n"
     "[entity id=\"bystander\"]\n"
     "Transform.position = (9, 9, 9)\n";
+
+// Loads, but a save loses one line: Transform does not have the field, and an engine component cannot get one.
+constexpr const char* kDropsOneField = "[scene name=\"Dropper\" version=1]\n"
+                                       "\n"
+                                       "[entity id=\"a\"]\n"
+                                       "Transform.position = (1, 2, 3)\n"
+                                       "Transform.noSuchProperty = 7\n";
 
 // Duplicate ids fail ValidateDocument, which runs before the clear.
 constexpr const char* kFailsBeforeClear =
@@ -79,8 +85,7 @@ constexpr const char* kFailsBeforeClear =
     "[entity id=\"same\"]\n"
     "Transform.position = (1, 1, 1)\n";
 
-// Loads without complaint, and brings an entity with it — an additive load of
-// this into a wrecked world grows the wreck.
+// Loads without complaint, and brings an entity with it.
 constexpr const char* kLoadsCleanly =
     "[scene name=\"Fine\" version=1]\n"
     "\n"
@@ -200,25 +205,11 @@ class SceneLoadFailureTests : public ::testing::Test
         return p;
     }
 
-    // Writes a scene that reads and validates, then fails inside LoadParsedIntoWorld, after the clear:
-    // its entity "bad_one" names "crate.no_such_child" as its parent, a member that the prefab does not
-    // have, and the placement refuses it. "good_one" precedes it, so it lands in the world. The path is
-    // absolute because the editor resolves a relative [resource] path against the asset root.
-    fs::path WriteSceneFailingAfterTheClear(const char* name) const
+    // A scene with two entities, for OpenWithoutMemory.
+    fs::path WriteTwoEntities(const char* name) const
     {
-        const fs::path crate = WriteScene("crate.prefab", "[prefab version=1]\n[entity id=\"root\"]\n");
-        const std::string text = "[scene name=\"PartialLoad\" version=1]\n"
-                                 "[resource id=\"bp\" path=\"" +
-                                 PathToUtf8(crate) +
-                                 "\"]\n"
-                                 "\n"
-                                 "[entity id=\"good_one\"]\n"
-                                 "Transform.position = (1, 2, 3)\n"
-                                 "\n"
-                                 "[prefab id=\"crate\" source=\"bp\"]\n"
-                                 "\n"
-                                 "[entity id=\"bad_one\" parent=\"crate.no_such_child\"]\n";
-        return WriteScene(name, text.c_str());
+        return WriteScene(name, "[scene name=\"Two\" version=1]\n\n; a comment of the scene\n[entity id=\"first\"]\n"
+                                "[entity id=\"second\"]\n");
     }
 
     // A real, loadable scene minted through the save path.
@@ -241,6 +232,39 @@ class SceneLoadFailureTests : public ::testing::Test
     fs::path m_Dir;
 };
 
+// Calls `open`, which opens a scene with two entities through `owner`. The memory for entities ends at the second one:
+// the release of the scene-scoped state runs after the entity count and before the clear.
+template <typename Owner>
+void OpenWithoutMemory(Owner& owner, World& world, const std::function<void()>& open)
+{
+    owner.SetSceneScopedGeneratorRelease([&world] { ECS::WorldTestAccess::SetEntityLimit(world, 1u); });
+    open();
+    owner.SetSceneScopedGeneratorRelease({});
+    ECS::WorldTestAccess::SetEntityLimit(world, ECS::kMaxEntities);
+}
+
+// A replace open of `scene` that stops after the clear.
+void FailAfterTheClear(Editor::SceneDocumentManager& doc, World& world, const fs::path& scene)
+{
+    OpenWithoutMemory(doc, world, [&doc, &scene] { EXPECT_FALSE(doc.OpenSceneReplace(scene)); });
+    ASSERT_TRUE(doc.GetLastLoadFailure().has_value());
+    ASSERT_TRUE(doc.GetLastLoadFailure()->WorldCleared);
+}
+
+// Opens `scene` as a tool does, with no question about the open one.
+void Open(Editor::SceneEditorController& controller, const fs::path& scene)
+{
+    controller.RequestOpenScene(scene, /*additive*/ false, Editor::SceneEditorController::OpenRestorePolicy::Discard);
+    controller.Update(nullptr);
+}
+
+void FailAfterTheClear(Editor::SceneEditorController& controller, World& world, const fs::path& scene)
+{
+    OpenWithoutMemory(controller, world, [&controller, &scene] { Open(controller, scene); });
+    ASSERT_TRUE(controller.GetLastSceneLoadFailure().has_value());
+    ASSERT_TRUE(controller.GetLastSceneLoadFailure()->WorldCleared);
+}
+
 // A scene that fails its read leaves the open scene as it is: the read runs before the
 // scene-scoped state is released, so the release does not run.
 TEST_F(SceneLoadFailureTests, AReadFailureKeepsTheSceneScopedState)
@@ -262,38 +286,41 @@ TEST_F(SceneLoadFailureTests, AReadFailureKeepsTheSceneScopedState)
     EXPECT_EQ(doc.GetScenePath(), good);
 }
 
-// The core of it: after a failure that cleared the world, the document must not
-// go on naming a scene. An empty path is not a cosmetic detail — it is what
-// stops the title, the debug server and Save from all agreeing on a scene that
-// is not loaded.
-TEST_F(SceneLoadFailureTests, FailureAfterClearLeavesNoScenePathAndRecordsWhy)
+// After the clear the open scene is gone, so no path, name or record may go on naming it, and nothing of the scene that
+// did not load stays in the world. The record says why, and the log says what is left.
+TEST_F(SceneLoadFailureTests, AStopAfterTheClearLeavesAnEmptyUntitledDocumentAndRecordsWhy)
 {
     const fs::path good = MintGoodScene("outgoing.scene");
-    const fs::path bad = WriteSceneFailingAfterTheClear("half.scene");
+    const fs::path bad = WriteTwoEntities("two.scene");
 
     World world;
     Editor::SceneDocumentManager doc;
     doc.SetWorld(&world);
     ASSERT_TRUE(doc.OpenSceneReplace(good));
-    ASSERT_TRUE(doc.GetScenePath().has_value());
-    ASSERT_FALSE(doc.GetLastLoadFailure().has_value());
+    (void)world.CreateEntity();
+    doc.MarkDirty();
 
-    EXPECT_FALSE(doc.OpenSceneReplace(bad));
+    std::vector<std::string> errors;
+    {
+        const TestLog::ScopedLogCapture capture(&errors, Logger::LogLevel::Error);
+        ASSERT_NO_FATAL_FAILURE(FailAfterTheClear(doc, world, bad));
+    }
 
-    ASSERT_TRUE(doc.GetLastLoadFailure().has_value());
-    const auto& failure = *doc.GetLastLoadFailure();
-    EXPECT_TRUE(failure.WorldCleared);
+    EXPECT_EQ(world.GetEntityCount(), 0u);
+    EXPECT_FALSE(doc.GetScenePath().has_value());
+    EXPECT_FALSE(doc.GetDisplaySceneName().has_value());
+    EXPECT_FALSE(doc.IsDirty()) << "an empty world is no change to save";
+    const Editor::SceneLoadFailure& failure = *doc.GetLastLoadFailure();
     EXPECT_EQ(failure.DocumentPath, bad);
-    EXPECT_EQ(failure.Message, "Missing parent 'crate.no_such_child'") << failure.Message;
-    EXPECT_GT(failure.EntitiesInWorld, 0u) << "the half-loaded entities are the whole problem";
-
-    EXPECT_FALSE(doc.GetScenePath().has_value())
-        << "the outgoing scene is gone from the world; the document must stop naming it";
+    EXPECT_NE(failure.Message.find("The entity \"second\" is not created: "), std::string::npos) << failure.Message;
+    EXPECT_EQ(failure.EntitiesInWorld, 0u);
+    const std::string line = TestLog::FirstLineContaining(errors, "SceneDocument:");
+    EXPECT_NE(line.find("The scene before it is closed, and the world is empty."), std::string::npos) << line;
 }
 
-// A replace open refused by the entity-room pre-check clears the world and creates nothing.
-// The logged error reports an empty world (not a partial load) and omits a :0 line number.
-TEST_F(SceneLoadFailureTests, EntityLimitRefusalLogsEmptyClearedWorldWithoutZeroLine)
+// A replace open of a scene with more entities than the world holds keeps the open scene and its scene-scoped state.
+// The logged error says so and omits a :0 line number.
+TEST_F(SceneLoadFailureTests, EntityLimitRefusalKeepsTheOpenSceneAndLogsNoZeroLine)
 {
     const fs::path tooBig = WriteScene("too_big.scene",
                                        "[scene name=\"TooBig\" version=1]\n"
@@ -301,10 +328,16 @@ TEST_F(SceneLoadFailureTests, EntityLimitRefusalLogsEmptyClearedWorldWithoutZero
                                        "[entity id=\"b\"]\n"
                                        "[entity id=\"c\"]\n");
 
+    const fs::path good = MintGoodScene("outgoing.scene");
+
     World world;
     ECS::WorldTestAccess::SetEntityLimit(world, 2u);
     Editor::SceneDocumentManager doc;
     doc.SetWorld(&world);
+    ASSERT_TRUE(doc.OpenSceneReplace(good));
+    int releases = 0;
+    doc.SetSceneScopedGeneratorRelease([&releases] { ++releases; });
+    world.CreateEntity();
 
     std::vector<std::string> errors;
     {
@@ -313,35 +346,31 @@ TEST_F(SceneLoadFailureTests, EntityLimitRefusalLogsEmptyClearedWorldWithoutZero
     }
 
     ASSERT_TRUE(doc.GetLastLoadFailure().has_value());
-    EXPECT_TRUE(doc.GetLastLoadFailure()->WorldCleared);
-    EXPECT_EQ(doc.GetLastLoadFailure()->EntitiesInWorld, 0u);
+    EXPECT_FALSE(doc.GetLastLoadFailure()->WorldCleared);
+    EXPECT_EQ(doc.GetLastLoadFailure()->EntitiesInWorld, 1u);
     EXPECT_EQ(doc.GetLastLoadFailure()->ErrorLine, 0);
-    EXPECT_EQ(world.GetEntityCount(), 0u);
+    EXPECT_EQ(world.GetEntityCount(), 1u);
 
     const std::string line = TestLog::FirstLineContaining(errors, "SceneDocument:");
     ASSERT_FALSE(line.empty()) << "RecordLoadFailure must log an error line";
-    EXPECT_NE(line.find("The world was cleared and is empty."), std::string::npos) << line;
-    EXPECT_EQ(line.find("partial load"), std::string::npos) << line;
+    EXPECT_NE(line.find("'outgoing.scene' stays open, and the world holds 1 entity."), std::string::npos) << line;
     EXPECT_EQ(line.find(PathToUtf8(tooBig) + ":0"), std::string::npos) << line;
     EXPECT_EQ(line.find(":0:"), std::string::npos) << line;
     EXPECT_NE(line.find("failed to load at " + PathToUtf8(tooBig) + ": "), std::string::npos) << line;
     EXPECT_NE(line.find("3 entities"), std::string::npos) << line;
 }
 
-// The consequence that costs data. With the stale path still in place, one
-// Ctrl+S writes a half-loaded world over a scene the user never meant to touch.
 // ---------------------------------------------------------------------------
 // Degraded documents: the scene loaded, but not all of it.
 //
 // The failure tests above are about a world that is NOT the scene. These are
 // about one that IS — which is exactly why they are dangerous. Nothing looks
-// wrong: the title is right, the entity count is right, the document has its
-// path. The damage happens later, when a reflex Ctrl+S writes the file back
-// with the unreadable data replaced by whatever the fields defaulted to.
+// wrong: the entity count is right, and the document has its path. A save writes
+// the text of a value that it cannot read back. The damage is a line that a save
+// has no place for: a reflex Ctrl+S would write the file without it.
 // ---------------------------------------------------------------------------
 
-// The document survives intact. Losing part of a scene must not cost its identity the way a real
-// failure does — the user has to be able to keep working.
+// The document survives intact. Losing part of a scene must not cost its identity.
 TEST_F(SceneLoadFailureTests, DegradedLoadKeepsTheDocumentAndRecordsWhatWasSkipped)
 {
     const fs::path scene = WriteScene("degraded.scene", kLoadsDegraded);
@@ -375,29 +404,49 @@ TEST_F(SceneLoadFailureTests, DegradedLoadKeepsTheDocumentAndRecordsWhatWasSkipp
     EXPECT_NE(shown->find("(PARTIAL LOAD)"), std::string::npos) << *shown;
 }
 
-// The load-bearing one. A degraded document must not write itself over its own source on a plain
-// Save — that file is the only copy of the data this build cannot read.
+// The load-bearing one. A document that a save would write without one of its lines must not write itself over its own
+// source, by whatever name the save goes: that file is the only copy of the line. Autosave writes no backup of it.
 TEST_F(SceneLoadFailureTests, DegradedDocumentRefusesToSaveOverItsOwnSource)
 {
-    const fs::path scene = WriteScene("degraded_guard.scene", kLoadsDegraded);
-    const std::vector<char> before = ReadAllBytes(scene);
-    ASSERT_FALSE(before.empty());
+    const fs::path crane = WriteScene("armless_crane.prefab", "[prefab version=1]\n[entity id=\"root\"]\n");
+    struct LostLine
+    {
+        const char* Kind;
+        std::string Sections;
+    };
+    const std::string instance = "[resource id=\"crane\" path=\"" + PathToUtf8(crane) +
+                                 "\"]\n[prefab id=\"crane\" source=\"crane\"]\n";
+    const LostLine lostLines[] = {
+        {"a field that its component does not have", "[entity id=\"a\"]\nTransform.noSuchProperty = 7\n"},
+        {"a file that is cut off in its last line", "[entity id=\"a\"]\nLight.intensity = 2\nLight.ran"},
+        {"a parent that is a part that the prefab does not have", instance + "[entity id=\"a\" parent=\"crane.hook\"]\n"},
+        {"an override of a part that the prefab does not have", instance + "hook/Light.intensity = 2\n"},
+    };
+    for (const LostLine& lost : lostLines)
+    {
+        SCOPED_TRACE(lost.Kind);
+        const std::string text = "[scene name=\"Guard\" version=1]\n" + lost.Sections;
+        const fs::path scene = WriteScene("degraded_guard.scene", text.c_str());
+        const std::vector<char> before = ReadAllBytes(scene);
+        World world;
+        Editor::SceneDocumentManager doc;
+        doc.SetWorld(&world);
+        ASSERT_TRUE(doc.OpenSceneReplace(scene));
+        ASSERT_EQ(doc.CountLinesThatASaveLoses(), 1u);
 
-    World world;
-    Editor::SceneDocumentManager doc;
-    doc.SetWorld(&world);
-    ASSERT_TRUE(doc.OpenSceneReplace(scene));
-    ASSERT_TRUE(doc.GetLastLoadDegraded().has_value());
-
-    EXPECT_FALSE(doc.Save()) << "the guard, not the untitled check: this document HAS a path";
-    EXPECT_EQ(ReadAllBytes(scene), before) << "the source file must be untouched, byte for byte";
+        EXPECT_FALSE(doc.Save()) << "the guard, not the untitled check: this document HAS a path";
+        EXPECT_FALSE(doc.SaveAs(scene));
+        EXPECT_EQ(ReadAllBytes(scene), before) << "the source file must be untouched, byte for byte";
+        doc.MarkDirty();
+        EXPECT_EQ(doc.SaveBackupCopy(), Editor::SceneBackupWrite::RefusedLosesLines);
+    }
 }
 
 // Consent is what lifts the guard, and once the file has been rewritten it agrees with the world
 // again, so the warning must stop.
 TEST_F(SceneLoadFailureTests, DegradedDocumentSavesWhenTheUserSaysSoAndStopsWarning)
 {
-    const fs::path scene = WriteScene("degraded_anyway.scene", kLoadsDegraded);
+    const fs::path scene = WriteScene("degraded_anyway.scene", kDropsOneField);
 
     World world;
     Editor::SceneDocumentManager doc;
@@ -411,13 +460,68 @@ TEST_F(SceneLoadFailureTests, DegradedDocumentSavesWhenTheUserSaysSoAndStopsWarn
     EXPECT_TRUE(doc.Save()) << "and a later plain Save is no longer refused";
 }
 
-// Discarding is the OTHER way the disagreement gets resolved, and the guard has to see it. The
-// census is the load's record and cannot change; asking it alone leaves the document reporting an
-// override that is gone and refusing a save that would now lose nothing.
-//
-// Light, not kLoadsDegraded, for the same reason the accepted-save test below gives: SplineFence
-// cannot be constructed in this binary, so its text is a DROP here and drops never retire.
-TEST_F(SceneLoadFailureTests, DiscardingEveryOverrideLiftsTheGuardAndEmptiesTheOutstandingCensus)
+// A value that nobody can read, also one of a part of an instance, a link to no object, a component of an unknown type,
+// and a section of an unknown type. A save writes each of these lines back, so an autosave, a plain Save and a Save As
+// onto the file ask nothing. The lines are in each file that the document writes. The load says once what it could not
+// apply.
+TEST_F(SceneLoadFailureTests, ASceneWhoseLinesASaveKeepsSavesWithoutAQuestion)
+{
+    const fs::path crane = WriteScene("crane.prefab", "[prefab version=1]\n[entity id=\"root\"]\n"
+                                                      "[entity id=\"arm\" parent=\"root\"]\nLight.intensity = 2\n");
+    const std::string sceneText = "[scene name=\"Kept\" version=1]\n"
+                                  "[resource id=\"crane\" path=\"" + PathToUtf8(crane) + "\"]\n"
+                                  "[tile_map id=\"ground\" width=2]\n"
+                                  "row0 = \"gd\"\n"
+                                  "\n"
+                                  "[entity id=\"lamp\"]\n"
+                                  "Light.type = NotANumber\n"
+                                  "NavigationAgent.Surface = \"gone\"\n"
+                                  "NoModuleHasThis.Height = 2\n"
+                                  "\n"
+                                  "[prefab id=\"crane\" source=\"crane\"]\n"
+                                  "arm/Light.type = NotANumber\n";
+    const fs::path scene = WriteScene("kept_lines.scene", sceneText.c_str());
+    World world;
+    Editor::SceneDocumentManager doc;
+    doc.SetWorld(&world);
+    std::vector<std::string> errors;
+    {
+        const TestLog::ScopedLogCapture capture(&errors, Logger::LogLevel::Error);
+        ASSERT_TRUE(doc.OpenSceneReplace(scene));
+    }
+    EXPECT_EQ(TestLog::CountLinesContaining(errors, "loaded with 3 line(s) that did not apply. Saving writes 3 of them "
+                                                    "back unchanged. The scene is open and usable."),
+              1u);
+    EXPECT_NE(doc.GetDisplaySceneName().value_or("").find("(PARTIAL LOAD)"), std::string::npos);
+    ASSERT_TRUE(doc.GetOutstandingLoadDegraded().has_value());
+    EXPECT_EQ(doc.GetOutstandingLoadDegraded()->SkippedCount(), 3u);
+    EXPECT_EQ(doc.CountLinesThatASaveLoses(), 0u);
+    EXPECT_FALSE(doc.WouldRefuseDegradedOverwrite(scene, Editor::DegradedSavePolicy::Refuse));
+    const auto expectTheLinesIn = [](const fs::path& file)
+    {
+        const std::vector<char> bytes = ReadAllBytes(file);
+        const std::string text(bytes.begin(), bytes.end());
+        for (const char* line : {"\nLight.type = NotANumber\n", "\nNavigationAgent.Surface = \"gone\"\n",
+                                 "\nNoModuleHasThis.Height = 2\n", "\narm/Light.type = NotANumber\n",
+                                 "\n[tile_map id=\"ground\" width=2]\nrow0 = \"gd\"\n"})
+            EXPECT_NE(text.find(line), std::string::npos) << line << text;
+    };
+    doc.MarkDirty();
+    ASSERT_EQ(doc.SaveBackupCopy(), Editor::SceneBackupWrite::Written) << doc.GetLastSaveFailure().value_or("");
+    expectTheLinesIn(Editor::SceneBackupPathFor(scene));
+    ASSERT_TRUE(doc.Save()) << doc.GetLastSaveFailure().value_or("");
+    expectTheLinesIn(scene);
+    for (const fs::path& target : {scene, m_Dir / "kept_lines_copy.scene"})
+    {
+        ASSERT_TRUE(doc.SaveAs(target)) << doc.GetLastSaveFailure().value_or("");
+        expectTheLinesIn(target);
+    }
+}
+
+// Discarding is the OTHER way the disagreement gets resolved, and each report of the document has to
+// see it. The census is the load's record and cannot change; asking it alone leaves the document
+// reporting an override that is gone.
+TEST_F(SceneLoadFailureTests, DiscardingEveryOverrideEmptiesTheOutstandingCensus)
 {
     const fs::path scene = WriteScene("degraded_discarded.scene",
                                       "[scene name=\"Discarded\" version=1]\n"
@@ -437,8 +541,7 @@ TEST_F(SceneLoadFailureTests, DiscardingEveryOverrideLiftsTheGuardAndEmptiesTheO
     ASSERT_EQ(skips.size(), 1u);
     ASSERT_TRUE(skips[0].preserved)
         << "precondition: only a PRESERVED skip can retire, and this one must be preserved here";
-    ASSERT_EQ(doc.OutstandingDegradedSkipCount(), 1u);
-    ASSERT_FALSE(doc.Save()) << "precondition: the guard refuses while the override stands";
+    ASSERT_TRUE(doc.GetOutstandingLoadDegraded().has_value());
 
     // The TypeId comes from the store's own entry rather than a second registry lookup: the entry
     // is what the discard has to find, so this asserts the census and the store agree on the row.
@@ -448,13 +551,11 @@ TEST_F(SceneLoadFailureTests, DiscardingEveryOverrideLiftsTheGuardAndEmptiesTheO
     ASSERT_TRUE(world.GetUnresolvedComponents().DiscardField(
         skips[0].entityHandle, fields->front().TypeId, skips[0].field));
 
-    EXPECT_EQ(doc.OutstandingDegradedSkipCount(), 0u);
     EXPECT_FALSE(doc.GetOutstandingLoadDegraded().has_value())
         << "the outstanding VIEW is empty — nothing is left for a save to answer for";
     EXPECT_TRUE(doc.GetLastLoadDegraded().has_value())
         << "while the load-time record is a record and stays put";
-    EXPECT_TRUE(doc.Save())
-        << "and the guard lifts: the user adjudicated the only thing it was protecting";
+    EXPECT_TRUE(doc.Save());
 }
 
 // The two facts a reader gets must never contradict each other. The window title says PARTIAL LOAD
@@ -485,7 +586,7 @@ TEST_F(SceneLoadFailureTests, TheDegradedFactsAndTheTitleNeverDisagree)
 
     ASSERT_TRUE(titleSaysPartial()) << "precondition: the human-facing surface marks the scene";
     ASSERT_TRUE(doc.GetLastLoadDegraded().has_value());
-    ASSERT_EQ(doc.OutstandingDegradedSkipCount(), 1u);
+    ASSERT_TRUE(doc.GetOutstandingLoadDegraded().has_value());
 
     const auto skips = doc.GetLastLoadDegraded()->Census.skips;
     ASSERT_EQ(skips.size(), 1u);
@@ -497,7 +598,7 @@ TEST_F(SceneLoadFailureTests, TheDegradedFactsAndTheTitleNeverDisagree)
     // The reconciliation: outstanding drops to zero, and the record the title reads is STILL there,
     // so a reporting surface keyed on it stays present and can say "0 of 1 outstanding" instead of
     // going silent and calling the scene healthy.
-    EXPECT_EQ(doc.OutstandingDegradedSkipCount(), 0u);
+    EXPECT_FALSE(doc.GetOutstandingLoadDegraded().has_value());
     EXPECT_TRUE(titleSaysPartial()) << "the title is unchanged — the load really was partial";
     EXPECT_TRUE(doc.GetLastLoadDegraded().has_value())
         << "so the fact the title is derived from must remain readable, or the two surfaces "
@@ -516,19 +617,17 @@ TEST_F(SceneLoadFailureTests, WithNoWorldBothOutstandingPathsFallBackToTheLoadTi
                                       "[scene name=\"NoWorld\" version=1]\n"
                                       "\n"
                                       "[entity id=\"lamp\"]\n"
-                                      "Light.enabled = true\n"
-                                      "Light.type = NotANumber\n"
-                                      "Light.intensity = 7\n");
+                                      "Transform.noSuchProperty = 7\n");
 
     World world;
     Editor::SceneDocumentManager doc;
     doc.SetWorld(&world);
     ASSERT_TRUE(doc.OpenSceneReplace(scene));
-    ASSERT_EQ(doc.OutstandingDegradedSkipCount(), 1u);
+    ASSERT_EQ(doc.CountLinesThatASaveLoses(), 1u);
 
     doc.SetWorld(nullptr);
 
-    EXPECT_EQ(doc.OutstandingDegradedSkipCount(), 1u)
+    EXPECT_EQ(doc.CountLinesThatASaveLoses(), 1u)
         << "no world means no way to know what retired; keep the load's answer, never zero";
     const auto fallback = doc.GetOutstandingLoadDegraded();
     ASSERT_TRUE(fallback.has_value())
@@ -540,7 +639,7 @@ TEST_F(SceneLoadFailureTests, WithNoWorldBothOutstandingPathsFallBackToTheLoadTi
 // Save As to ANOTHER path is the escape hatch: the source is not the target, so nothing is at risk.
 TEST_F(SceneLoadFailureTests, DegradedDocumentCanAlwaysSaveAsToADifferentFile)
 {
-    const fs::path scene = WriteScene("degraded_saveas.scene", kLoadsDegraded);
+    const fs::path scene = WriteScene("degraded_saveas.scene", kDropsOneField);
     const std::vector<char> before = ReadAllBytes(scene);
 
     World world;
@@ -559,7 +658,7 @@ TEST_F(SceneLoadFailureTests, DegradedDocumentCanAlwaysSaveAsToADifferentFile)
 // server can ask for exactly that, so the guard has to recognise it.
 TEST_F(SceneLoadFailureTests, DegradedDocumentRefusesSaveAsOntoItsOwnPath)
 {
-    const fs::path scene = WriteScene("degraded_saveas_self.scene", kLoadsDegraded);
+    const fs::path scene = WriteScene("degraded_saveas_self.scene", kDropsOneField);
     const std::vector<char> before = ReadAllBytes(scene);
 
     World world;
@@ -569,6 +668,34 @@ TEST_F(SceneLoadFailureTests, DegradedDocumentRefusesSaveAsOntoItsOwnPath)
 
     EXPECT_FALSE(doc.SaveAs(scene)) << "same path = overwriting the source, whatever it is called";
     EXPECT_EQ(ReadAllBytes(scene), before);
+}
+
+// One file can have two paths: in other letters where the disk ignores the letter case, and through a link. A volume
+// that keeps the letter case has only the link, and Windows can refuse to make one.
+TEST_F(SceneLoadFailureTests, DegradedDocumentRefusesSaveAsOntoItsOwnFileByAnotherPath)
+{
+    const fs::path scene = WriteScene("Degraded_By_Another_Path.scene", kDropsOneField);
+    const std::vector<char> before = ReadAllBytes(scene);
+    std::error_code noLink;
+    fs::create_directory_symlink(m_Dir, m_Dir / "Again", noLink);
+
+    int paths = 0;
+    for (const fs::path& opened : {FoldPathCase(scene, PathLetterCase::Ignored), m_Dir / "Again" / scene.filename()})
+    {
+        SCOPED_TRACE(PathToUtf8(opened));
+        if (!fs::exists(opened))
+            continue;
+        ++paths;
+        World world;
+        Editor::SceneDocumentManager doc;
+        doc.SetWorld(&world);
+        ASSERT_TRUE(doc.OpenSceneReplace(opened));
+        ASSERT_TRUE(doc.GetLastLoadDegraded().has_value());
+
+        EXPECT_FALSE(doc.SaveAs(scene)) << "the target is the file that the document was read from";
+        EXPECT_EQ(ReadAllBytes(scene), before);
+    }
+    EXPECT_GT(paths, 0);
 }
 
 // Autosave is unattended, so it cannot ask. It must not leave a stripped backup behind for crash
@@ -593,20 +720,15 @@ TEST_F(SceneLoadFailureTests, AutosaveDoesNotBackUpADocumentThatWouldLoseData)
     ASSERT_TRUE(degraded.has_value());
     ASSERT_GT(degraded->DroppedCount(), 0u) << "this corpus must model real loss, not preservation";
 
+    EXPECT_EQ(doc.SaveBackupCopy(), Editor::SceneBackupWrite::Skipped) << "nothing unsaved, so nothing to say";
     doc.MarkDirty();
-    EXPECT_EQ(doc.SaveBackupCopy(), Editor::SceneBackupWrite::Skipped) << "an unattended backup must not write a stripped scene";
+    EXPECT_EQ(doc.SaveBackupCopy(), Editor::SceneBackupWrite::RefusedLosesLines)
+        << "an unattended backup must not write a stripped scene";
     EXPECT_FALSE(fs::exists(Editor::SceneBackupPathFor(scene)));
 }
 
 namespace
 {
-
-// A Transform field this build does not know: the row is never preserved, and a save drops it.
-constexpr const char* kDropsOneField = "[scene name=\"Dropper\" version=1]\n"
-                                       "\n"
-                                       "[entity id=\"a\"]\n"
-                                       "Transform.position = (1, 2, 3)\n"
-                                       "Transform.noSuchProperty = 7\n";
 
 // Opens kDropsOneField and returns its one row, which must be never preserved and outstanding.
 Scene::SceneDegradation::Skip OpenTheDroppedRow(Editor::SceneDocumentManager& doc, const fs::path& scene)
@@ -620,7 +742,7 @@ Scene::SceneDegradation::Skip OpenTheDroppedRow(Editor::SceneDocumentManager& do
     }
     const Scene::SceneDegradation::Skip skip = doc.GetLastLoadDegraded()->Census.skips[0];
     EXPECT_FALSE(skip.preserved) << "precondition: the row must be one a save drops";
-    EXPECT_EQ(doc.OutstandingDegradedSkipCount(), 1u) << "precondition: the row stands while its entity lives";
+    EXPECT_EQ(doc.CountLinesThatASaveLoses(), 1u) << "precondition: the row stands while its entity lives";
     return skip;
 }
 
@@ -646,7 +768,7 @@ TEST_F(SceneLoadFailureTests, ANeverPreservedRowLeavesWithTheEntityItDescribes)
     EXPECT_EQ(report["outstandingCount"], 0u);
     EXPECT_EQ(report["droppedCount"], 0u) << "a save drops nothing now";
     EXPECT_EQ(report["loadTimeCount"], 1u) << "the load-time record does not change";
-    EXPECT_EQ(doc.OutstandingDegradedSkipCount(), 0u);
+    EXPECT_EQ(doc.CountLinesThatASaveLoses(), 0u);
     EXPECT_TRUE(doc.Save()) << "the guard lifts: the text it protected went with the entity";
 }
 
@@ -663,7 +785,7 @@ TEST_F(SceneLoadFailureTests, ANeverPreservedFieldRowLeavesWithItsComponent)
     ASSERT_TRUE(world.RemoveComponentByTypeIdImmediate(skip.entityHandle, transformType));
 
     ASSERT_TRUE(world.IsValid(skip.entityHandle)) << "the entity stays; only its component left";
-    EXPECT_EQ(doc.OutstandingDegradedSkipCount(), 0u);
+    EXPECT_EQ(doc.CountLinesThatASaveLoses(), 0u);
     EXPECT_FALSE(doc.GetOutstandingLoadDegraded().has_value());
 }
 
@@ -677,12 +799,210 @@ TEST_F(SceneLoadFailureTests, AutosaveBacksUpOnceTheDroppedRowsEntityIsGone)
     doc.SetWorld(&world);
     const Scene::SceneDegradation::Skip skip = OpenTheDroppedRow(doc, scene);
     doc.MarkDirty();
-    ASSERT_EQ(doc.SaveBackupCopy(), Editor::SceneBackupWrite::Skipped) << "precondition: a backup would drop the row's text";
+    ASSERT_EQ(doc.SaveBackupCopy(), Editor::SceneBackupWrite::RefusedLosesLines)
+        << "precondition: a backup would drop the row's text";
 
     world.DestroyEntityImmediatePreserveHandle(skip.entityHandle);
 
     EXPECT_EQ(doc.SaveBackupCopy(), Editor::SceneBackupWrite::Written);
 }
+
+// The person restored a backup, and autosave refuses the scene from then on. The next offer of that backup says that it
+// is older: the record needs no new backup by the document that restored it.
+TEST_F(SceneLoadFailureTests, ARestoredBackupIsMarkedOlderWhenAutosaveRefusesTheFirstChange)
+{
+    const fs::path scene =
+        WriteScene("restored.scene", "[scene name=\"Restored\" version=1]\n\n[entity id=\"a\"]\n");
+    fs::last_write_time(scene, fs::file_time_type::clock::now() - std::chrono::minutes(1));
+    const fs::path backup = Editor::SceneBackupPathFor(scene);
+    {
+        World world;
+        Editor::SceneDocumentManager crashed;
+        crashed.SetWorld(&world);
+        ASSERT_TRUE(crashed.OpenSceneReplace(scene));
+        crashed.MarkDirty();
+        ASSERT_EQ(crashed.SaveBackupCopy(), Editor::SceneBackupWrite::Written);
+    }
+    // A build that no longer has a field reads a backup of the build that had it.
+    std::ofstream(backup, std::ios::binary | std::ios::app) << "\n[entity id=\"b\"]\nTransform.noSuchProperty = 7\n";
+    const auto isOlder = [&scene] { return Editor::ScanForSceneRecovery(scene).OlderThanLastChanges; };
+
+    World world;
+    Editor::SceneDocumentManager doc;
+    doc.SetWorld(&world);
+    ASSERT_TRUE(doc.OpenSceneRecovered(backup, scene));
+    EXPECT_FALSE(isOlder());
+    doc.MarkDirty();
+    ASSERT_EQ(doc.SaveBackupCopy(), Editor::SceneBackupWrite::RefusedLosesLines);
+
+    EXPECT_TRUE(isOlder());
+}
+
+// Autosave refuses the last changes of the scene, so the backup on disk is older than they are. The offer of the backup
+// after a crash says so. The next backup that autosave writes takes the sentence away.
+TEST_F(SceneLoadFailureTests, ABackupOlderThanAChangeThatAutosaveRefusedSaysSoWhenItIsOffered)
+{
+    const fs::path scene = WriteScene("drop_old_backup.scene", kDropsOneField);
+    fs::last_write_time(scene, fs::file_time_type::clock::now() - std::chrono::minutes(1));
+    World world;
+    Editor::SceneDocumentManager doc;
+    doc.SetWorld(&world);
+    const Scene::SceneDegradation::Skip skip = OpenTheDroppedRow(doc, scene);
+    const auto offer = [&scene]
+    {
+        const Editor::SceneRecoveryScan scan = Editor::ScanForSceneRecovery(scene);
+        EXPECT_TRUE(scan.BackupSceneUsable);
+        return Editor::SceneRecoveryPromptText(scan, {});
+    };
+    constexpr std::string_view older = "older than your last changes";
+    doc.MarkDirty();
+    world.DestroyEntityImmediatePreserveHandle(skip.entityHandle);
+    ASSERT_EQ(doc.SaveBackupCopy(), Editor::SceneBackupWrite::Written);
+    EXPECT_EQ(offer().find(older), std::string::npos) << offer();
+
+    // The undo of the delete brings the line back, so autosave writes nothing, and the backup does not have the object:
+    // with other unsaved changes, and also when the undo ends at the saved scene.
+    for (const bool dirty : {true, false})
+    {
+        SCOPED_TRACE(dirty ? "with other unsaved changes" : "at the saved scene");
+        ASSERT_TRUE(world.ReviveEntityImmediatePreserveHandle(skip.entityHandle));
+        world.AddComponentImmediate(skip.entityHandle, Components::Transform{});
+        if (!dirty)
+            doc.MarkClean();
+        ASSERT_EQ(doc.SaveBackupCopy(),
+                  dirty ? Editor::SceneBackupWrite::RefusedLosesLines : Editor::SceneBackupWrite::Skipped);
+        EXPECT_NE(offer().find(older), std::string::npos) << offer();
+
+        world.DestroyEntityImmediatePreserveHandle(skip.entityHandle);
+        doc.MarkDirty();
+        ASSERT_EQ(doc.SaveBackupCopy(), Editor::SceneBackupWrite::Written);
+        EXPECT_EQ(offer().find(older), std::string::npos) << offer();
+    }
+}
+
+namespace
+{
+// Lets the longest interval of the settings page pass, so the autosave runs once.
+void RunAutosaveOnce(Editor::SceneEditorController& controller)
+{
+    controller.TickAutoSave(Editor::ClampSceneAutoSaveIntervalSeconds(std::numeric_limits<double>::max()),
+                            /*inhibitWhileNotEditing*/ false);
+}
+} // namespace
+
+// A scene with a line that a save loses gets no autosave backup. The editor says so once, when there is unsaved work,
+// and after a save the backups start again.
+TEST_F(SceneLoadFailureTests, AutosaveSaysOnceThatASceneWithALineThatASaveLosesHasNoBackup)
+{
+    const fs::path scene = WriteScene("drop_notice.scene", kDropsOneField);
+    World world;
+    Editor::EditorChangeNotifications notifications;
+    UIElement root("TestRoot");
+    Editor::SceneEditorController controller;
+    controller.AttachToRoot(root, world, notifications, nullptr);
+    controller.SetAutoSaveEnabled(true);
+    Editor::SceneDocumentManager& doc = *controller.GetDocument();
+    ASSERT_TRUE(doc.OpenSceneReplace(scene));
+    constexpr std::string_view cause = "has lines that did not apply and that a save does not keep";
+
+    std::vector<std::string> warnings;
+    {
+        const TestLog::ScopedLogCapture capture(&warnings, Logger::LogLevel::Warning);
+        RunAutosaveOnce(controller);
+        EXPECT_EQ(controller.GetActiveModalKind(), "") << "a scene without unsaved work needs no backup";
+
+        doc.MarkDirty();
+        RunAutosaveOnce(controller);
+        ASSERT_EQ(controller.GetActiveModalKind(), "notice");
+        const auto* message = dynamic_cast<const Label*>(root.FindById("confirm-action-message"_sid));
+        ASSERT_NE(message, nullptr);
+        EXPECT_NE(message->GetText().find(cause), std::string::npos) << message->GetText();
+        ASSERT_TRUE(controller.RespondToActiveModal("ok", nullptr));
+        RunAutosaveOnce(controller);
+        RunAutosaveOnce(controller);
+    }
+    EXPECT_EQ(controller.GetActiveModalKind(), "");
+    EXPECT_EQ(TestLog::CountLinesContaining(warnings, cause), 1u);
+    EXPECT_FALSE(fs::exists(Editor::SceneBackupPathFor(scene)));
+
+    ASSERT_TRUE(doc.Save(Editor::DegradedSavePolicy::SaveAnyway));
+    doc.MarkDirty();
+    RunAutosaveOnce(controller);
+    EXPECT_TRUE(fs::exists(Editor::SceneBackupPathFor(scene)));
+}
+
+// The file of a prefab or a subscene has a line for an unknown field and one with a value that cannot be read, whose
+// text the load keeps. The scene file has neither, so a backup and a save lose nothing: autosave writes the backup, a
+// restore opens the same work with the same rows, and a save asks nothing and leaves both lines in their file.
+struct OtherFileCase
+{
+    const char* Name;
+    const char* File;
+    const char* Header;
+    const char* Section;
+};
+
+class SceneLoadFailureOfAnotherFileTests : public SceneLoadFailureTests,
+                                           public ::testing::WithParamInterface<OtherFileCase>
+{
+};
+
+TEST_P(SceneLoadFailureOfAnotherFileTests, ItsLineThatDidNotApplyDoesNotStopTheAutosave)
+{
+    const std::string lampText = std::string(GetParam().Header) +
+                                 "[entity id=\"root\"]\nTransform.noSuchProperty = 7\n"
+                                 "Light.intensity = 2\nLight.type = Bogus\n";
+    const fs::path lamp = WriteScene(GetParam().File, lampText.c_str());
+    const std::string text = "[scene name=\"Yard\" version=1]\n[resource id=\"lamp\" path=\"" + PathToUtf8(lamp) +
+                             "\"]\n[entity id=\"mine\"]\nTransform.position = (1, 2, 3)\n" + GetParam().Section;
+    const fs::path scene = WriteScene("row_of_another_file.scene", text.c_str());
+    World world;
+    Editor::EditorChangeNotifications notifications;
+    UIElement root("TestRoot");
+    Editor::SceneEditorController controller;
+    controller.AttachToRoot(root, world, notifications, nullptr);
+    controller.SetAutoSaveEnabled(true);
+    Editor::SceneDocumentManager& doc = *controller.GetDocument();
+    ASSERT_TRUE(doc.OpenSceneReplace(scene));
+    ASSERT_TRUE(doc.GetLastLoadDegraded().has_value());
+    const Scene::SceneDegradation& census = doc.GetLastLoadDegraded()->Census;
+    ASSERT_EQ(census.skips.size(), 2u);
+    EXPECT_NE(census.skips[0].preserved, census.skips[1].preserved) << "the load keeps the text of one line only";
+    EXPECT_EQ(census.CountOf(Scene::SceneDegradation::SaveEffect::LeavesInItsFile), 2u);
+
+    world.AddComponentImmediate(world.CreateEntity(), Components::MakeName("Unsaved"));
+    doc.MarkDirty();
+    RunAutosaveOnce(controller);
+    EXPECT_EQ(controller.GetActiveModalKind(), "");
+    const fs::path backup = Editor::SceneBackupPathFor(scene);
+    ASSERT_TRUE(fs::exists(backup));
+
+    World restored;
+    Editor::SceneDocumentManager restoredDocument;
+    restoredDocument.SetWorld(&restored);
+    ASSERT_TRUE(restoredDocument.OpenSceneRecovered(backup, scene));
+    EXPECT_EQ(restored.GetEntityCount(), world.GetEntityCount());
+    ASSERT_TRUE(restoredDocument.GetLastLoadDegraded().has_value());
+    EXPECT_EQ(restoredDocument.GetLastLoadDegraded()->SkippedCount(), 2u);
+
+    EXPECT_EQ(doc.GetOutstandingLoadDegraded().value_or(Editor::SceneLoadDegraded{}).Census.DescribeSave(),
+              "Saving leaves 2 of them unchanged in the file of a prefab or a subscene.");
+    controller.RequestSaveScene();
+    EXPECT_EQ(controller.GetActiveModalKind(), "");
+    EXPECT_FALSE(doc.IsDirty());
+    const std::vector<char> savedLamp = ReadAllBytes(lamp);
+    EXPECT_EQ(std::string(savedLamp.begin(), savedLamp.end()), lampText);
+}
+
+constexpr const char* kSceneHeader = "[scene name=\"Lamp\" version=1]\n";
+INSTANTIATE_TEST_SUITE_P(
+    Files, SceneLoadFailureOfAnotherFileTests,
+    ::testing::Values(OtherFileCase{"Prefab", "lamp.prefab", "[prefab version=1]\n",
+                                    "[prefab id=\"lamp\" source=\"lamp\"]\n"},
+                      OtherFileCase{"Subscene", "lamp.scene", kSceneHeader, "[subscene id=\"lamp\" source=\"lamp\"]\n"},
+                      OtherFileCase{"SubsceneThatIsOff", "lamp.scene", kSceneHeader,
+                                    "[subscene id=\"lamp\" source=\"lamp\"]\nenabled = false\n"}),
+    [](const auto& test) { return test.param.Name; });
 
 // A missing asset is the commonest partial load, and it opens without a degraded record: the
 // reference loads, holding only its GUID. A plain Save must still write the path the scene authored,
@@ -715,7 +1035,7 @@ TEST_F(SceneLoadFailureTests, SaveKeepsTheAuthoredPathOfAMissingAsset)
 // Save. A clean additive recovers nothing.
 TEST_F(SceneLoadFailureTests, CleanAdditiveLoadLeavesTheDegradedRecordStanding)
 {
-    const fs::path degradedScene = WriteScene("degraded_base.scene", kLoadsDegraded);
+    const fs::path degradedScene = WriteScene("degraded_base.scene", kDropsOneField);
     const fs::path cleanScene = WriteScene("clean_add.scene", kLoadsCleanly);
 
     World world;
@@ -728,7 +1048,7 @@ TEST_F(SceneLoadFailureTests, CleanAdditiveLoadLeavesTheDegradedRecordStanding)
     ASSERT_TRUE(doc.LoadSceneAdditive(cleanScene));
 
     ASSERT_TRUE(doc.GetLastLoadDegraded().has_value())
-        << "the unreadable data is still in this world; adding entities did not recover it";
+        << "the scene file still has the line; adding entities did not recover it";
     EXPECT_EQ(doc.GetLastLoadDegraded()->SkippedCount(), before);
     EXPECT_FALSE(doc.Save()) << "and Save is still guarded";
 }
@@ -765,13 +1085,10 @@ TEST_F(SceneLoadFailureTests, ACleanOpenClearsTheDegradedRecord)
     EXPECT_TRUE(doc.Save()) << "a clean document saves without a prompt";
 }
 
-// A load that fails after the clear destroys the document the degraded record described. Leaving
-// the record standing reports two different files as the current state at once — a degradation for
-// a scene that is no longer open, beside a failure for the one that replaced it.
+// A load that fails after the clear destroys the document the degraded record described, so the record goes with it.
 TEST_F(SceneLoadFailureTests, PostClearFailureClearsTheDegradedRecordOfTheSceneItDestroyed)
 {
     const fs::path degradedScene = WriteScene("degraded_before_fail.scene", kLoadsDegraded);
-    const fs::path failingScene = WriteSceneFailingAfterTheClear("fails_after_clear.scene");
 
     World world;
     Editor::SceneDocumentManager doc;
@@ -779,15 +1096,9 @@ TEST_F(SceneLoadFailureTests, PostClearFailureClearsTheDegradedRecordOfTheSceneI
     ASSERT_TRUE(doc.OpenSceneReplace(degradedScene));
     ASSERT_TRUE(doc.GetLastLoadDegraded().has_value());
 
-    EXPECT_FALSE(doc.OpenSceneReplace(failingScene));
+    ASSERT_NO_FATAL_FAILURE(FailAfterTheClear(doc, world, WriteTwoEntities("two.scene")));
 
-    const auto& failure = doc.GetLastLoadFailure();
-    ASSERT_TRUE(failure.has_value());
-    ASSERT_TRUE(failure->WorldCleared) << "this test is only meaningful if the clear ran";
-    EXPECT_EQ(failure->DocumentPath.lexically_normal(), failingScene.lexically_normal());
-
-    EXPECT_FALSE(doc.GetLastLoadDegraded().has_value())
-        << "the degraded scene is gone; only the failure describes what the world now holds";
+    EXPECT_FALSE(doc.GetLastLoadDegraded().has_value());
 }
 
 // The other half of the rule, and the reason the reset is not unconditional: a failure BEFORE the
@@ -795,7 +1106,7 @@ TEST_F(SceneLoadFailureTests, PostClearFailureClearsTheDegradedRecordOfTheSceneI
 // that depends on it — must survive.
 TEST_F(SceneLoadFailureTests, PreClearFailureKeepsTheDegradedRecordOfTheSceneStillOpen)
 {
-    const fs::path degradedScene = WriteScene("degraded_kept.scene", kLoadsDegraded);
+    const fs::path degradedScene = WriteScene("degraded_kept.scene", kDropsOneField);
     const fs::path failingScene = WriteScene("fails_before_clear.scene", kFailsBeforeClear);
 
     World world;
@@ -822,10 +1133,6 @@ TEST_F(SceneLoadFailureTests, PreClearFailureKeepsTheDegradedRecordOfTheSceneSti
 // file. Without preservation this is where the user's data would quietly become a default.
 TEST_F(SceneLoadFailureTests, AnAcceptedSaveWritesThePreservedTextBackNotTheDefault)
 {
-    // Deliberately NOT kLoadsDegraded: SplineFence cannot be constructed in this test binary, so
-    // its authored text has no serialized line to survive in and the loader correctly reports it as
-    // a DROP. Light is a hand-written schema whose component this binary does build, which is the
-    // shape that can actually round-trip.
     const fs::path scene = WriteScene("degraded_preserve.scene",
                                       "[scene name=\"Preserve\" version=1]\n"
                                       "\n"
@@ -855,74 +1162,47 @@ TEST_F(SceneLoadFailureTests, AnAcceptedSaveWritesThePreservedTextBackNotTheDefa
         << text;
 }
 
-TEST_F(SceneLoadFailureTests, FailureAfterClearCannotSaveOverTheOutgoingScene)
+// A save after the stop has no file to write over, and a Save As writes nothing of either scene.
+TEST_F(SceneLoadFailureTests, ASaveAfterAStopAfterTheClearWritesNothingOfEitherScene)
 {
-    const fs::path good = MintGoodScene("precious.scene");
-    const fs::path bad = WriteSceneFailingAfterTheClear("half.scene");
+    const fs::path good = WriteScene("precious.scene", "[scene name=\"Good\" version=1]\n\n; an outgoing line\n"
+                                                       "[entity id=\"fine_one\"]\nTransform.position = (4, 5, 6)\n");
+    const fs::path bad = WriteTwoEntities("two.scene");
     const std::vector<char> before = ReadAllBytes(good);
-    ASSERT_FALSE(before.empty());
 
     World world;
     Editor::SceneDocumentManager doc;
     doc.SetWorld(&world);
     ASSERT_TRUE(doc.OpenSceneReplace(good));
-    ASSERT_FALSE(doc.OpenSceneReplace(bad));
+    ASSERT_NO_FATAL_FAILURE(FailAfterTheClear(doc, world, bad));
 
-    EXPECT_FALSE(doc.Save()) << "an untitled document cannot Save; that is the point";
-    EXPECT_EQ(ReadAllBytes(good), before) << "the outgoing scene file must be untouched";
+    EXPECT_FALSE(doc.Save()) << "an untitled document asks for a name";
+    EXPECT_EQ(ReadAllBytes(good), before);
+    const fs::path empty = m_Dir / "empty.scene";
+    ASSERT_TRUE(doc.SaveAs(empty)) << doc.GetLastSaveFailure().value_or("");
+    const std::vector<char> bytes = ReadAllBytes(empty);
+    const std::string_view text(bytes.data(), bytes.size());
+    for (const std::string_view part : {"; an outgoing line", "; a comment of the scene", "[entity"})
+        EXPECT_EQ(text.find(part), std::string_view::npos) << part << " is in\n" << text;
 }
 
-// The visible half. GetDisplaySceneName feeds the main window title, which is
-// otherwise the loudest possible lie: it keeps showing a scene that is gone.
-TEST_F(SceneLoadFailureTests, FailureAfterClearShowsInTheDisplayName)
-{
-    const fs::path good = MintGoodScene("outgoing.scene");
-    const fs::path bad = WriteSceneFailingAfterTheClear("half.scene");
-
-    World world;
-    Editor::SceneDocumentManager doc;
-    doc.SetWorld(&world);
-    ASSERT_TRUE(doc.OpenSceneReplace(good));
-    ASSERT_FALSE(doc.OpenSceneReplace(bad));
-
-    const auto name = doc.GetDisplaySceneName();
-    ASSERT_TRUE(name.has_value());
-    EXPECT_NE(name->find("LOAD FAILED"), std::string::npos) << *name;
-    EXPECT_NE(name->find("half.scene"), std::string::npos)
-        << "name the scene that failed, not the one that is gone: " << *name;
-    EXPECT_EQ(name->find("outgoing"), std::string::npos) << *name;
-}
-
-// The mirror case, and the reason the record cannot simply be "an open
-// returned false": a failure raised before the clear costs the user nothing,
-// and taking their document away for it would be the worse bug.
-//
-// The post-clear failure first is not scene-setting, it is the whole arm.
-// WorldCleared is default-false, so a pre-clear failure that never ran through a
-// cleared one reports false whether the flag works or not; only a stale true
-// left over from the previous load can prove the false is computed.
+// A failure before the clear costs the user nothing and keeps the document. The stop after the clear comes first: its
+// WorldCleared must not carry over to the next failure.
 TEST_F(SceneLoadFailureTests, FailureBeforeClearKeepsTheOpenDocument)
 {
     const fs::path good = MintGoodScene("kept.scene");
-    const fs::path cleared = WriteSceneFailingAfterTheClear("half.scene");
     const fs::path bad = WriteScene("dupes.scene", kFailsBeforeClear);
 
     World world;
     Editor::SceneDocumentManager doc;
     doc.SetWorld(&world);
-
-    ASSERT_FALSE(doc.OpenSceneReplace(cleared));
-    ASSERT_TRUE(doc.GetLastLoadFailure().has_value());
-    ASSERT_TRUE(doc.GetLastLoadFailure()->WorldCleared)
-        << "arms the stale true that the EXPECT_FALSE below has to survive";
-
+    ASSERT_NO_FATAL_FAILURE(FailAfterTheClear(doc, world, WriteTwoEntities("two.scene")));
     ASSERT_TRUE(doc.OpenSceneReplace(good));
 
     EXPECT_FALSE(doc.OpenSceneReplace(bad));
 
     ASSERT_TRUE(doc.GetLastLoadFailure().has_value());
-    EXPECT_FALSE(doc.GetLastLoadFailure()->WorldCleared)
-        << "this load never reached the clear; the previous load's flag must not carry over";
+    EXPECT_FALSE(doc.GetLastLoadFailure()->WorldCleared);
     ASSERT_TRUE(doc.GetScenePath().has_value());
     EXPECT_EQ(*doc.GetScenePath(), good);
 }
@@ -932,13 +1212,11 @@ TEST_F(SceneLoadFailureTests, FailureBeforeClearKeepsTheOpenDocument)
 TEST_F(SceneLoadFailureTests, TheNextSuccessfulOpenClearsTheRecord)
 {
     const fs::path good = MintGoodScene("recover.scene");
-    const fs::path bad = WriteSceneFailingAfterTheClear("half.scene");
 
     World world;
     Editor::SceneDocumentManager doc;
     doc.SetWorld(&world);
-    ASSERT_FALSE(doc.OpenSceneReplace(bad));
-    ASSERT_TRUE(doc.GetLastLoadFailure().has_value());
+    ASSERT_NO_FATAL_FAILURE(FailAfterTheClear(doc, world, WriteTwoEntities("two.scene")));
 
     ASSERT_TRUE(doc.OpenSceneReplace(good));
     EXPECT_FALSE(doc.GetLastLoadFailure().has_value());
@@ -948,32 +1226,38 @@ TEST_F(SceneLoadFailureTests, TheNextSuccessfulOpenClearsTheRecord)
 
 TEST_F(SceneLoadFailureTests, NewSceneClearsTheRecord)
 {
-    const fs::path bad = WriteSceneFailingAfterTheClear("half.scene");
-
     World world;
     Editor::SceneDocumentManager doc;
     doc.SetWorld(&world);
-    ASSERT_FALSE(doc.OpenSceneReplace(bad));
-    ASSERT_TRUE(doc.GetLastLoadFailure().has_value());
+    ASSERT_NO_FATAL_FAILURE(FailAfterTheClear(doc, world, WriteTwoEntities("two.scene")));
 
     doc.NewSceneUntitled(nullptr);
     EXPECT_FALSE(doc.GetLastLoadFailure().has_value());
 }
 
-// An additive load never clears, so the open document survives — but the
-// entities the failed file did create are still there, and the record is the
-// only thing that says the world is not what the scene file describes.
+// A failed additive load leaves the open document as it was: no entity of the file, no unsaved
+// change and nothing to undo.
 TEST_F(SceneLoadFailureTests, AdditiveFailureRecordsWithoutTakingTheDocument)
 {
     const fs::path good = MintGoodScene("host.scene");
-    const fs::path bad = WriteSceneFailingAfterTheClear("half.scene");
+    const fs::path bad = WriteTwoEntities("two.scene");
 
     World world;
+    Editor::UndoRedoService undo;
     Editor::SceneDocumentManager doc;
     doc.SetWorld(&world);
+    doc.SetUndoRedoService(&undo);
     ASSERT_TRUE(doc.OpenSceneReplace(good));
+    const auto entitiesBefore = world.GetEntityCount();
+    ASSERT_FALSE(undo.CanUndo());
 
+    // The memory for entities ends at the second one of the file.
+    ECS::WorldTestAccess::SetEntityLimit(world, entitiesBefore + 1);
     EXPECT_FALSE(doc.LoadSceneAdditive(bad));
+
+    EXPECT_EQ(world.GetEntityCount(), entitiesBefore);
+    EXPECT_FALSE(undo.CanUndo());
+    EXPECT_FALSE(doc.IsDirty());
 
     ASSERT_TRUE(doc.GetLastLoadFailure().has_value());
     EXPECT_FALSE(doc.GetLastLoadFailure()->WorldCleared);
@@ -982,44 +1266,8 @@ TEST_F(SceneLoadFailureTests, AdditiveFailureRecordsWithoutTakingTheDocument)
     EXPECT_EQ(*doc.GetScenePath(), good);
 }
 
-// A load that SUCCEEDS on top of a wrecked world has recovered nothing. An
-// additive open restores no outgoing scene and adopts no document identity — it
-// only adds more entities to the partial load already there. The record and the
-// failed name are the only things saying so, so a success that is not a document
-// open must not clear either.
-TEST_F(SceneLoadFailureTests, AdditiveSuccessLeavesTheClearedWorldRecordStanding)
-{
-    const fs::path bad = WriteSceneFailingAfterTheClear("half.scene");
-    const fs::path added = WriteScene("added.scene", kLoadsCleanly);
-
-    World world;
-    Editor::SceneDocumentManager doc;
-    doc.SetWorld(&world);
-    ASSERT_FALSE(doc.OpenSceneReplace(bad));
-    ASSERT_TRUE(doc.GetLastLoadFailure().has_value());
-    ASSERT_TRUE(doc.GetLastLoadFailure()->WorldCleared);
-
-    ASSERT_TRUE(doc.LoadSceneAdditive(added));
-
-    ASSERT_TRUE(doc.GetLastLoadFailure().has_value())
-        << "the partial load is still in the world; nothing has put the outgoing scene back";
-    EXPECT_TRUE(doc.GetLastLoadFailure()->WorldCleared);
-    EXPECT_EQ(doc.GetLastLoadFailure()->DocumentPath, bad);
-    EXPECT_FALSE(doc.GetScenePath().has_value());
-
-    const auto name = doc.GetDisplaySceneName();
-    ASSERT_TRUE(name.has_value());
-    EXPECT_NE(name->find("LOAD FAILED"), std::string::npos) << *name;
-    EXPECT_EQ(name->find("added.scene"), std::string::npos)
-        << "an additive file is not the document, and naming the title after it while the wreck is "
-           "still loaded is the impersonation this suite exists to end: "
-        << *name;
-}
-
-// The control that keeps the rule above from becoming "an additive load never
-// clears anything". A failure that did NOT clear left the document intact, so it
-// is ordinary state that the next load supersedes.
-TEST_F(SceneLoadFailureTests, AdditiveSuccessStillClearsAFailureThatKeptTheDocument)
+// The next load that succeeds supersedes the record of a failure, also one that adds its entities to the open scene.
+TEST_F(SceneLoadFailureTests, AnAdditiveLoadThatSucceedsClearsTheFailureBeforeIt)
 {
     const fs::path host = MintGoodScene("host.scene");
     const fs::path bad = WriteScene("dupes.scene", kFailsBeforeClear);
@@ -1040,16 +1288,12 @@ TEST_F(SceneLoadFailureTests, AdditiveSuccessStillClearsAFailureThatKeptTheDocum
     EXPECT_EQ(*doc.GetScenePath(), host);
 }
 
-// The controller is what the debug server and the window title read; a record
-// stranded on the document manager would be invisible to both.
-//
-// The successful open first is load-bearing. Asserting an absent path on a
-// controller that never had one is a tautology: it holds whether or not the
-// failure drops the identity, so it guards nothing at the layer that matters.
+// The debug server and the window title read the failure from the controller. The open that succeeds comes first, so
+// that the controller has a path to drop.
 TEST_F(SceneLoadFailureTests, ControllerSurfacesTheFailureThroughTheOpenFunnel)
 {
     const fs::path good = MintGoodScene("outgoing.scene");
-    const fs::path bad = WriteSceneFailingAfterTheClear("half.scene");
+    const fs::path bad = WriteTwoEntities("two.scene");
 
     World world;
     Editor::EditorChangeNotifications notifications;
@@ -1059,58 +1303,14 @@ TEST_F(SceneLoadFailureTests, ControllerSurfacesTheFailureThroughTheOpenFunnel)
 
     ScopedUserDataRedirect prefsGuard(m_Dir);
     EXPECT_FALSE(controller.GetLastSceneLoadFailure().has_value());
-
-    controller.RequestOpenScene(good, /*additive*/ false,
-                                Editor::SceneEditorController::OpenRestorePolicy::Discard);
-    controller.Update(nullptr);
+    Open(controller, good);
     ASSERT_FALSE(controller.GetLastSceneLoadFailure().has_value());
-    ASSERT_TRUE(controller.GetActiveScenePath().has_value())
-        << "the drop below is only meaningful if the controller had a path to drop";
-    ASSERT_EQ(*controller.GetActiveScenePath(), good);
+    ASSERT_EQ(controller.GetActiveScenePath(), std::optional<fs::path>(good));
 
-    controller.RequestOpenScene(bad, /*additive*/ false,
-                                Editor::SceneEditorController::OpenRestorePolicy::Discard);
-    controller.Update(nullptr);
+    ASSERT_NO_FATAL_FAILURE(FailAfterTheClear(controller, world, bad));
 
-    ASSERT_TRUE(controller.GetLastSceneLoadFailure().has_value());
-    EXPECT_TRUE(controller.GetLastSceneLoadFailure()->WorldCleared);
     EXPECT_EQ(controller.GetLastSceneLoadFailure()->DocumentPath, bad);
-    EXPECT_FALSE(controller.GetActiveScenePath().has_value())
-        << "a scenePath alongside a cleared-world failure is exactly the impersonation this closes";
-    const auto name = controller.GetActiveSceneDisplayName();
-    ASSERT_TRUE(name.has_value());
-    EXPECT_NE(name->find("LOAD FAILED"), std::string::npos) << *name;
-}
-
-// Two failed opens in a row are two different failures, and only the display
-// name can say which one you are looking at — the path is empty for both.
-// Anything caching the title has to watch the name for that reason; watching the
-// path alone leaves the window naming the FIRST failed file indefinitely.
-TEST_F(SceneLoadFailureTests, ConsecutiveFailuresMoveTheDisplayNameNotThePath)
-{
-    const fs::path first = WriteSceneFailingAfterTheClear("first_half.scene");
-    const fs::path second = WriteSceneFailingAfterTheClear("second_half.scene");
-
-    World world;
-    Editor::SceneDocumentManager doc;
-    doc.SetWorld(&world);
-
-    ASSERT_FALSE(doc.OpenSceneReplace(first));
-    const auto afterFirst = doc.GetDisplaySceneName();
-    ASSERT_TRUE(afterFirst.has_value());
-    EXPECT_NE(afterFirst->find("first_half.scene"), std::string::npos) << *afterFirst;
-
-    ASSERT_FALSE(doc.OpenSceneReplace(second));
-    const auto afterSecond = doc.GetDisplaySceneName();
-    ASSERT_TRUE(afterSecond.has_value());
-
-    EXPECT_EQ(doc.GetScenePath(), std::optional<fs::path>())
-        << "both failures cleared the world, so the path is empty across the pair — which is "
-           "exactly why it cannot be the only thing a title cache watches";
-    EXPECT_NE(*afterSecond, *afterFirst);
-    EXPECT_NE(afterSecond->find("second_half.scene"), std::string::npos)
-        << "the record names the second file; the display name must follow it: " << *afterSecond;
-    EXPECT_EQ(doc.GetLastLoadFailure()->DocumentPath, second);
+    EXPECT_FALSE(controller.GetActiveScenePath().has_value());
 }
 
 namespace
@@ -1129,13 +1329,11 @@ class NoopCommand final : public Editor::IEditorCommand
 };
 } // namespace
 
-// A post-clear failure destroys the world the undo history was recorded against.
-// Every successful swap site clears the stack for exactly this reason; the
-// failure that clears the world and then stops is the one path that did not.
+// A post-clear failure destroys the world the undo history was recorded against, so the stack goes with it, as in a
+// swap that succeeds.
 TEST_F(SceneLoadFailureTests, FailureAfterClearClearsTheUndoStack)
 {
     const fs::path good = MintGoodScene("outgoing.scene");
-    const fs::path bad = WriteSceneFailingAfterTheClear("half.scene");
 
     World world;
     Editor::EditorChangeNotifications notifications;
@@ -1153,16 +1351,9 @@ TEST_F(SceneLoadFailureTests, FailureAfterClearClearsTheUndoStack)
     undo.Execute(std::make_unique<NoopCommand>());
     ASSERT_EQ(undo.GetUndoCount(), 1u);
 
-    controller.RequestOpenScene(bad, /*additive*/ false,
-                                Editor::SceneEditorController::OpenRestorePolicy::Discard);
-    controller.Update(nullptr);
-    ASSERT_TRUE(controller.GetLastSceneLoadFailure().has_value());
-    ASSERT_TRUE(controller.GetLastSceneLoadFailure()->WorldCleared);
+    ASSERT_NO_FATAL_FAILURE(FailAfterTheClear(controller, world, WriteTwoEntities("two.scene")));
 
-    EXPECT_EQ(undo.GetUndoCount(), 0u)
-        << "the world those commands were recorded against is gone; replaying one restores a "
-           "snapshot of a destroyed world over the partial load, and its entity handles alias "
-           "whatever recycled their indices";
+    EXPECT_EQ(undo.GetUndoCount(), 0u);
 }
 
 // The control: a failure that never reached the clear left the world — and so
@@ -1252,11 +1443,6 @@ void AppendVisibleModalButtons(const UIElement& element, bool insideVisibleModal
     for (const auto& child : element.GetChildren())
         AppendVisibleModalButtons(*child, visible, out);
 }
-
-std::string EntityCountText(std::size_t count)
-{
-    return std::to_string(count) + (count == 1 ? " entity" : " entities");
-}
 } // namespace
 
 // The common failure: the file is rejected before World::Clear, and the scene
@@ -1314,12 +1500,13 @@ TEST_F(SceneLoadFailureTests, FailedOpenShowsTheLoaderErrorAndSaysThePreviousSce
     EXPECT_TRUE(VisibleModalMessage(root).empty());
 }
 
-// After the clear the previous scene is gone, and saying it stays open would be
-// the same impersonation the record exists to end.
-TEST_F(SceneLoadFailureTests, FailedOpenAfterClearSaysThePreviousSceneIsGone)
+// After the clear the previous scene is gone, and the world is empty. The notice says both, and that no file changed.
+// The next open that fails before the clear finds an untitled scene.
+TEST_F(SceneLoadFailureTests, FailedOpenAfterClearSaysThatTheWorldIsEmpty)
 {
     const fs::path good = MintGoodScene("outgoing.scene");
-    const fs::path bad = WriteSceneFailingAfterTheClear("half.scene");
+    const fs::path bad = WriteTwoEntities("two.scene");
+    const fs::path dupes = WriteScene("dupes.scene", kFailsBeforeClear);
 
     World world;
     Editor::EditorChangeNotifications notifications;
@@ -1328,89 +1515,88 @@ TEST_F(SceneLoadFailureTests, FailedOpenAfterClearSaysThePreviousSceneIsGone)
     controller.AttachToRoot(root, world, notifications, nullptr);
 
     ScopedUserDataRedirect prefsGuard(m_Dir);
-    controller.RequestOpenScene(good, /*additive*/ false,
-                                Editor::SceneEditorController::OpenRestorePolicy::Discard);
-    controller.Update(nullptr);
-    controller.RequestOpenScene(bad, /*additive*/ false,
-                                Editor::SceneEditorController::OpenRestorePolicy::Discard);
-    controller.Update(nullptr);
-    const auto& failure = controller.GetLastSceneLoadFailure();
-    ASSERT_TRUE(failure.has_value());
-    ASSERT_TRUE(failure->WorldCleared);
+    Open(controller, good);
+    ASSERT_NO_FATAL_FAILURE(FailAfterTheClear(controller, world, bad));
 
     EXPECT_EQ(controller.GetActiveModalKind(), "loadFailed");
-    const std::string shown = VisibleModalMessage(root);
-    EXPECT_NE(shown.find(failure->Message), std::string::npos) << shown;
-    EXPECT_NE(shown.find("half.scene was only partly loaded. outgoing.scene closed before the error."),
+    std::string shown = VisibleModalMessage(root);
+    EXPECT_NE(shown.find(controller.GetLastSceneLoadFailure()->Message), std::string::npos) << shown;
+    EXPECT_NE(shown.find("two.scene did not load. outgoing.scene closed before the error, and the world is empty. The "
+                         "files on disk are unchanged."),
               std::string::npos)
         << shown;
-    EXPECT_NE(shown.find("The world now holds " + EntityCountText(failure->EntitiesInWorld) +
-                         " from half.scene. The file on disk is unchanged."),
-              std::string::npos)
-        << "the count agrees with its noun, and the file is not described as lost: " << shown;
-    EXPECT_EQ(shown.find("stays open"), std::string::npos)
-        << "the outgoing scene was cleared; the notice must not claim it survived: " << shown;
-    EXPECT_EQ(shown.find("did not load"), std::string::npos)
-        << "part of the file did load; the notice must not say none of it did: " << shown;
-    EXPECT_FALSE(controller.IsSceneDirty())
-        << "the partial content is not a document to save; marking it dirty invites a Save of it";
+    EXPECT_FALSE(controller.IsSceneDirty());
+    std::string error;
+    ASSERT_TRUE(controller.RespondToActiveModal("ok", &error)) << error;
+
+    Open(controller, dupes);
+    shown = VisibleModalMessage(root);
+    EXPECT_NE(shown.find("dupes.scene did not load. The untitled scene stays open."), std::string::npos) << shown;
 }
 
-// After a failure that cleared the world there is no document, only the partial
-// load it left. A later failed open must say what the world still holds rather
-// than claim a "previous scene" that does not exist — and that partial load
-// outlives the next failure's record, so a third failed open still names it.
-TEST_F(SceneLoadFailureTests, FailedOpenAfterAPartialLoadNamesWhatTheWorldStillHolds)
+// The person sees why a save did not write the file: in the Save As dialog, and after "Save" in the question that comes
+// before another scene opens.
+TEST_F(SceneLoadFailureTests, ARefusedSaveSaysWhyInANotice)
 {
-    const fs::path half = WriteSceneFailingAfterTheClear("half.scene");
-    const fs::path dupes = WriteScene("dupes.scene", kFailsBeforeClear);
-    const fs::path halfAgain = WriteSceneFailingAfterTheClear("half_again.scene");
-
+    const fs::path degraded = WriteScene("degraded.scene", kDropsOneField);
+    const std::vector<char> before = ReadAllBytes(degraded);
+    const fs::path other = MintGoodScene("other.scene");
+    ScopedUserDataRedirect prefsGuard(m_Dir);
     World world;
     Editor::EditorChangeNotifications notifications;
     UIElement root("TestRoot");
     Editor::SceneEditorController controller;
     controller.AttachToRoot(root, world, notifications, nullptr);
-    ScopedUserDataRedirect prefsGuard(m_Dir);
     std::string error;
+    const auto expectRefusal = [&]
+    {
+        const std::string shown = VisibleModalMessage(root);
+        EXPECT_NE(shown.find("degraded.scene' was not saved: "), std::string::npos) << shown;
+        EXPECT_NE(shown.find("under another name"), std::string::npos) << shown;
+        EXPECT_EQ(ReadAllBytes(degraded), before);
+        EXPECT_TRUE(controller.RespondToActiveModal("ok", &error)) << error;
+    };
 
-    controller.RequestOpenScene(half, /*additive*/ false,
-                                Editor::SceneEditorController::OpenRestorePolicy::Discard);
-    controller.Update(nullptr);
-    ASSERT_TRUE(controller.GetLastSceneLoadFailure().has_value());
-    ASSERT_TRUE(controller.GetLastSceneLoadFailure()->WorldCleared);
-    ASSERT_FALSE(controller.GetActiveScenePath().has_value());
-    ASSERT_TRUE(controller.RespondToActiveModal("ok", &error)) << error;
+    Open(controller, degraded);
+    ASSERT_NO_FATAL_FAILURE(EditorTesting::SaveInTheDialog(root, degraded));
+    expectRefusal();
 
-    // Fails before the clear: the world is still the partial load of half.scene.
-    controller.RequestOpenScene(dupes, /*additive*/ false,
-                                Editor::SceneEditorController::OpenRestorePolicy::Discard);
+    controller.GetDocument()->MarkDirty();
+    // A person opens this scene: the policy of a tool answers the question.
+    controller.RequestOpenScene(other, /*additive*/ false);
     controller.Update(nullptr);
-    const auto& beforeClear = controller.GetLastSceneLoadFailure();
-    ASSERT_TRUE(beforeClear.has_value());
-    ASSERT_FALSE(beforeClear->WorldCleared);
-    const std::string shownBefore = VisibleModalMessage(root);
-    EXPECT_NE(shownBefore.find("dupes.scene did not load. The world still holds " +
-                               EntityCountText(beforeClear->EntitiesInWorld) + " from half.scene."),
-              std::string::npos)
-        << shownBefore;
-    EXPECT_EQ(shownBefore.find("stays open"), std::string::npos)
-        << "no document is open, so none can stay open: " << shownBefore;
-    EXPECT_EQ(shownBefore.find("previous scene"), std::string::npos) << shownBefore;
-    ASSERT_TRUE(controller.RespondToActiveModal("ok", &error)) << error;
+    ASSERT_EQ(controller.GetActiveModalKind(), "saveChanges");
+    ASSERT_TRUE(controller.RespondToActiveModal("save", &error)) << error;
+    expectRefusal();
+}
 
-    // Fails after the clear: what it cleared was that same partial load.
-    controller.RequestOpenScene(halfAgain, /*additive*/ false,
-                                Editor::SceneEditorController::OpenRestorePolicy::Discard);
-    controller.Update(nullptr);
-    ASSERT_TRUE(controller.GetLastSceneLoadFailure().has_value());
-    ASSERT_TRUE(controller.GetLastSceneLoadFailure()->WorldCleared);
-    const std::string shownAfter = VisibleModalMessage(root);
-    EXPECT_NE(shownAfter.find("half_again.scene was only partly loaded. The partial load of half.scene was "
-                              "cleared before the error."),
-              std::string::npos)
-        << shownAfter;
-    EXPECT_EQ(shownAfter.find("previous scene"), std::string::npos) << shownAfter;
+// The world holds an instance of a prefab that the project does not have, so the first save is refused.
+TEST_F(SceneLoadFailureTests, ARefusedSaveAsEndsTheQuitThatWaitedForIt)
+{
+    const fs::path other = MintGoodScene("other.scene");
+    ScopedUserDataRedirect prefsGuard(m_Dir);
+    World world;
+    Editor::EditorChangeNotifications notifications;
+    UIElement root("TestRoot");
+    Editor::SceneEditorController controller;
+    controller.AttachToRoot(root, world, notifications, nullptr);
+    const ECS::EntityHandle crate = world.CreateEntity();
+    world.AddComponentImmediate(crate, Components::PrefabInstance{GUID::Generate()});
+    std::string error;
+    controller.GetDocument()->MarkDirty();
+    int quits = 0;
+    int stays = 0;
+    controller.PromptSaveBefore("quitting", [&quits](bool) { ++quits; }, [&stays]() { ++stays; });
+    ASSERT_TRUE(controller.RespondToActiveModal("save", &error)) << error;
+
+    ASSERT_NO_FATAL_FAILURE(EditorTesting::SaveInTheDialog(root, other));
+    EXPECT_EQ(stays, 1);
+    ASSERT_TRUE(controller.RespondToActiveModal("ok", &error)) << "the notice of the save: " << error;
+    world.DestroyEntityImmediate(crate);
+    controller.RequestSaveScene();
+    ASSERT_NO_FATAL_FAILURE(EditorTesting::SaveInTheDialog(root, other));
+    EXPECT_FALSE(controller.IsSceneDirty()) << controller.GetDocument()->GetLastSaveFailure().value_or("");
+    EXPECT_EQ(quits, 0) << "the later save started the quit";
 }
 
 // A notice describes the open that raised it. A later open that succeeds makes

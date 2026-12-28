@@ -3,15 +3,18 @@
 #include "AssetCore/GUID.h"
 #include "ECS/ECS.h"
 #include "Types/FunctionRef.h"
+#include "Types/Types.h"
 
 #include <cstdint>
 #include <filesystem>
+#include <future>
 #include <optional>
 #include <span>
 #include <string>
 
 namespace GameEngine {
 
+class Asset;
 class AssetManager;
 class TreeView;
 class UIElement;
@@ -29,8 +32,9 @@ using EntityChildrenOf = FunctionRef<std::span<const ECS::EntityHandle>(ECS::Ent
 
 void ClearHierarchyEntityIconClasses(UIElement* element);
 /// \p childrenOf, when given, answers the model-GUID subtree walk (see
-/// FindModelGuidForEntityOrChildren).
-void ApplyHierarchyEntityIconClasses(ECS::World* world, UIElement* element, ECS::EntityHandle handle,
+/// FindModelGuidForEntityOrChildren). Returns the model that the walk found below an entity whose own
+/// components give it no icon, and null for every other entity.
+GUID ApplyHierarchyEntityIconClasses(ECS::World* world, UIElement* element, ECS::EntityHandle handle,
                                      std::optional<EntityChildrenOf> childrenOf = std::nullopt);
 /// Same, for the element that actually draws the glyph. Adds the shared
 /// `entity-icon` marker on top of the kind class, so one CSS selector
@@ -41,6 +45,9 @@ void ApplyHierarchyEntityIconClasses(ECS::World* world, UIElement* element, ECS:
 void ApplyHierarchyEntityIconClassesToIcon(ECS::World* world, UIElement* icon,
                                            ECS::EntityHandle handle,
                                            std::optional<EntityChildrenOf> childrenOf = std::nullopt);
+
+/// Gives \p icon the glyph that ApplyHierarchyEntityIconClasses gave \p row, without a second read of the entity.
+void CopyHierarchyEntityIconClassesToIcon(const UIElement& row, UIElement& icon);
 
 /// True when \p element carries a hierarchy-entity CSS class that renders as a pure CSS
 /// glyph (lights, cameras, primitives, empties, terrain, ocean, physics, etc.) rather than
@@ -64,12 +71,17 @@ void ApplyHeldHierarchyRowDecorations(ECS::World& world, ECS::EntityHandle entit
 GUID FindModelGuidForEntityOrChildren(ECS::World* world, ECS::EntityHandle handle,
                                       std::optional<EntityChildrenOf> childrenOf = std::nullopt);
 
-/// If \p handle is a sprite (plane primitive + file-backed MaterialAsset),
-/// returns the absolute filesystem path of its albedoMap texture. Returns an
-/// empty path when the entity isn't a sprite or the texture can't be resolved.
-std::filesystem::path TryResolveSpriteAlbedoTexturePath(ECS::World* world,
-                                                        ECS::EntityHandle handle,
-                                                        AssetManager* assets);
+/// The albedo texture of a sprite, which its Hierarchy row shows as the icon.
+struct SpriteAlbedoTexture
+{
+    std::filesystem::path Path; ///< absolute; empty when the texture can't be resolved
+    /// Valid when the sprite's material is not loaded yet: the texture can be resolved after this load.
+    std::shared_future<SharedPtr<Asset>> MaterialLoad;
+};
+
+/// The albedoMap texture of \p handle when it is a sprite (plane primitive + file-backed MaterialAsset); nothing when
+/// it is not. Starts the load of a material that is not loaded.
+SpriteAlbedoTexture TryResolveSpriteAlbedoTexture(ECS::World* world, ECS::EntityHandle handle, AssetManager* assets);
 
 /// Returns the source-relative asset path (metadata path) corresponding to the
 /// asset displayed by the inspector header icon: the sprite's albedo texture if

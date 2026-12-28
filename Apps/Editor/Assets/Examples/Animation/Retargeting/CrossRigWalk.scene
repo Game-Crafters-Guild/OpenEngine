@@ -79,7 +79,7 @@ Transform.scale = (1.2, 0.02, 1.2)
 ; auto-bootstrap:
 ;   1. takes the rig that your mesh's model keeps (T-pose bind -> identity retarget pose)
 ;   2. takes the rig that your clip's model keeps (T-pose bind -> identity)
-;   3. loads or creates <Source>_to_<Target>.retargetmap.json next to the model
+;   3. uses the retarget map that names the two models, or builds one in memory
 ;   4. adds a HumanoidRetargeterComponent that uses it
 
 [entity id="e_1100"]

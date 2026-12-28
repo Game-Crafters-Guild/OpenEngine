@@ -2,7 +2,10 @@
 
 #include "AssetCore/AssetReloadInvalidator.h"
 #include "AssetCore/GUID.h"
+#include "Rendering/Core/FrameBufferAllocator.h"
 #include "Rendering/Core/Handle.h"
+#include "Rendering/Core/ImmutableBlockBuffer.h"
+#include "Rendering/Core/RetiredBufferQueue.h"
 #include "Types/StampedIdSet.h"
 #include "Types/Types.h"
 
@@ -11,7 +14,7 @@
 #include <span>
 #include <vector>
 
-namespace GameEngine { namespace Rendering { class IDevice; } }
+namespace GameEngine { namespace Rendering { class CommandList; class IDevice; } }
 namespace GameEngine { class AssetEventDispatcher; }
 namespace GameEngine { namespace Animation {
     class AnimationClip;
@@ -25,10 +28,11 @@ namespace GameEngine { namespace Engine { namespace Renderer {
 
 // Hard cap on bones per skeleton. Sized to fit the LDS budget of the fused
 // retarget_full.comp (about 24 KB / workgroup: six 256-bone vec4 arrays).
-// MetaHuman ~150 bones; humanoid rigs all fit comfortably.
+// MetaHuman ~150 bones; humanoid rigs all fit comfortably. EnsureRigPairUploaded refuses a larger pair, and the CPU
+// retargets its characters.
 constexpr uint32_t kRetargetMaxBones = 256;
 
-// Sentinel for "no parent" / "no canonical mapping" / "non-canonical bone"
+// Sentinel for "no parent" / "no canonical mapping" / "a bone without a source bone"
 // in the GPU-side flat uint32 arrays. Mirrors the shader's `0xFFFFFFFFu`
 // branch in retarget_full.comp.
 constexpr uint32_t kRetargetInvalidIndex = 0xFFFFFFFFu;
@@ -94,14 +98,16 @@ struct GPURigPairHeader {
     uint32_t tgtBindLocal;              // vec4 per tgt bone (AUTHORED bind local rotation, NOT retarget pose)
     uint32_t tgtRestPos;                // vec4 (xyz, 1) per tgt bone (rest local translation)
 
-    // Per-target-bone canonical routing — SoA, two parallel arrays.
-    uint32_t tgtSrcIdx;                 // 1 packed uint32 per tgt bone (kRetargetInvalidIndex for non-canonical)
-    uint32_t tgtBindCorrection;         // vec4 per tgt bone (BindCorrection quat; identity for non-canonical)
+    // Per-target-bone routing (RetargetNode's mapped and followed bones) — SoA, two parallel arrays.
+    uint32_t tgtSrcIdx;         // 1 packed uint32 per tgt bone (kRetargetInvalidIndex: keeps its bind local)
+    uint32_t tgtBindCorrection; // vec4 per tgt bone (BindCorrection quat; identity without a source)
 
     // Translation retargeting.
     uint32_t srcHipBoneIndex;
     uint32_t tgtHipBoneIndex;
-    float    hipScale;                  // tgt_hip_height / src_hip_height
+    // 3 vec4: the columns of the hips' model-to-target-parents map (xyz; w of the first = source
+    // ancestor count bits), then 1 vec4 per source ancestor of the hips, parent first (rest scale xyz, bone index bits).
+    uint32_t hipTranslationMap;
     uint32_t translationTgtBones;       // packed uint32 list (4 / vec4)
     uint32_t translationTgtBoneCount;
 
@@ -113,7 +119,9 @@ struct GPURigPairHeader {
     // vec4 (xyz, 1) per tgt bone (rest local scale). An FBX centimeter rig keeps
     // scale 100 on its root, and the inverse binds include that scale.
     uint32_t tgtRestScale;
-    uint32_t _pad[3];
+    // The source hips' rest translation. The kernel uses it when the clip has no translation channel for the hips,
+    // as the CPU path plays such a clip with the hips at the source's rest.
+    float srcHipRestPos[3];
 };
 static_assert(sizeof(GPURigPairHeader) == 96, "GPURigPairHeader must be 96 bytes");
 
@@ -132,31 +140,52 @@ struct GPURetargetCharacterParams {
     uint32_t prevClipHeaderIdx = kRetargetInvalidIndex;
     float    prevClipTime = 0.0f;       // seconds since the previous clip's start
     float    blendAlpha = 0.0f;         // weight of the current clip; the kernel clamps it to [0, 1]
-    uint32_t _pad = 0;
+    // The joints that the character's atlas slot holds. The kernel writes no more rows than this, so a rig pair
+    // with more skin joints cannot write into the next slot.
+    uint32_t paletteJointCount = 0;
+};
+
+// The identity of one uploaded rig pair: the map with its build stamp (RetargetMap::BuildStamp), and the source and
+// target skeletons with the write stamp of each (SkeletonStore::GetSkeletonWriteStamp), and the content of the two
+// rigs. A pair with another skeleton is another upload; a new stamp or rig content uploads again.
+struct RetargetRigPairKey
+{
+    GUID Map;
+    uint32_t SourceSkeletonId = 0;
+    uint64_t SourceStamp = 0;
+    uint32_t TargetSkeletonId = 0;
+    uint64_t TargetStamp = 0;
+    uint64_t MapStamp = 0;
+    // RetargetBindings::Binding::RigsHash: equal for every rig object with equal values, so all systems agree.
+    uint64_t RigsHash = 0;
 };
 static_assert(sizeof(GPURetargetCharacterParams) == 32, "GPURetargetCharacterParams must be 32 bytes");
 
 // Owns the persistent GPU SSBOs that feed retarget_full.comp:
 //   - clipBuf : [GPURetargetClipHeader[N_clips]] [GPURetargetClipBoneRec[N_bones]] [vec4 samples[]]
-//                Immutable per AnimationClip asset; uploaded at clip post-load.
+//                A block per (clip, source skeleton) pair and keys stamp; packed at its first use. BeginFrame
+//                clears every block once the old blocks pass the live ones, and raises GetClipGeneration.
 //   - rigBuf  : [GPURigPairHeader[N_rigs]] [vec4 data[]]
-//                Immutable per (srcRig, tgtRig, retargetMap) triple; uploaded
-//                at retarget map post-load.
+//                A block per (map, source skeleton, target skeleton) triple and their stamps; packed at its first
+//                use. BeginFrame clears every block once the old blocks pass the live ones, and raises GetClipGeneration.
 //   - charsBuf: GPURetargetCharacterParams[active_chars]
-//                Mutable per frame; one CPU memcpy populates the whole array.
+//                Mutable per frame; allocated from a FrameBufferAllocator ring
+//                (one slot per frame in flight) so frame N+1 never overwrites
+//                a slot an earlier in-flight frame still reads.
 //
-// All three buffers are device-local SSBOs grown as needed. The atlas (where
+// All three buffers are host-visible SSBOs that grow as needed. The atlas (where
 // the fused shader writes its mat4s) is the global SkinPaletteAtlas owned by
 // PerFrameWritePool; this store does not allocate it.
 //
 // Lifecycle:
 //   Initialize(device)               at engine boot
-//   EnsureClipUploaded(guid, clip)   at AnimationClip post-load
-//   EnsureRigPairUploaded(...)       at RetargetMap post-load
-//   ResolveClipIdx / RigPairIdx      per-frame lookup (hash)
+//   EnsureClipUploaded(...)          per frame: a hash lookup, packs the clip at first use
+//   EnsureRigPairUploaded(...)       per frame: a hash lookup, packs the pair at first use
 //   AppendCharacterParams(span)      per-frame add of charsBuf entries
-//   BeginFrame(frame)                clears charsBuf + dispatch-scheduled guard
-//   GetClip/Rig/CharsBuffer()        bound by RetargetFullPass
+//   BeginFrame(frame)                advances charsBuf ring slot; clears chars + dispatch guard
+//   FlushUploads(commands)           RetargetFullPass: writes the clips and pairs that are new
+//   FlushIfDirty()                   RetargetFullPass: writes the frame's charsBuf entries
+//   GetClip/Rig/CharsBuffer()        bound by RetargetFullPass (chars at GetCharsOffset())
 //   Shutdown()                       teardown
 class RetargetGPUDataStore {
 public:
@@ -167,10 +196,8 @@ public:
     bool Initialize(GameEngine::Rendering::IDevice* device);
     void Shutdown();
 
-    // Q6 slice 4 (§8-completion): zero the dead clip/rig/character SSBO handles +
-    // capacities after a device rebuild (WITHOUT DestroyBuffer — the grow-path
-    // double-free hazard) so CreateOrGrowBuffer recreates them; the CPU mirrors +
-    // id->offset caches survive, so a re-flush restores identical GPU content.
+    // Call after an in-place device rebuild, which freed every buffer of the store. The header indices
+    // stay valid: the next FlushUploads writes each clip and rig pair again to its place.
     void ReprovisionAfterDeviceRebuild();
 
     void BeginFrame(uint32_t frameIndex);
@@ -181,35 +208,39 @@ public:
     bool IsDispatchScheduledThisFrame() const { return m_DispatchScheduledThisFrame; }
     void MarkDispatchScheduledThisFrame() { m_DispatchScheduledThisFrame = true; }
 
-    // -- Asset-load uploads ----------------------------------------------
+    // -- Uploads at first use -------------------------------------------
 
     // Pre-bakes the clip's per-bone channels into uniform 30 Hz samples and
-    // appends them to clipBuf. Idempotent: returns the existing index if the
-    // GUID has already been uploaded.
+    // appends them to clipBuf, once for each source skeleton the clip plays on.
+    // Each channel drives the bone that has its name on `sourceSkeleton`
+    // (Animation::BindClipChannels), the rule of the CPU sampler; a channel
+    // with no bone is left out, and of two channels on one bone the later one
+    // wins. Packs a new block after a write of the skeleton (`sourceStamp`) or
+    // of the clip's keys (AnimationClip::GetKeysStamp). The old block stays.
     //
     // Returns the clip header index, or kRetargetInvalidIndex on failure
     // (null clip, no animated bones, etc.).
-    uint32_t EnsureClipUploaded(const GUID& guid, const Animation::AnimationClip& clip);
+    uint32_t EnsureClipUploaded(const GUID& guid, const Animation::AnimationClip& clip, uint32_t sourceSkeletonId,
+                                uint64_t sourceStamp, const Animation::SkeletonData& sourceSkeleton);
 
     // Serializes the rig pair (canonical Q values, BindCorrection, parent
-    // indices, depth-sorted topo, inverse-bind matrices, ...) into rigBuf.
-    // The CPU build state for the pair lives on a temporary RetargetNode used
-    // only to compute the canonical routing table — caller passes a fully-
-    // configured node whose Build() has already returned true.
+    // indices, depth-sorted topo, inverse-bind matrices, ...) into rigBuf,
+    // once for each key. A key whose stamps changed uploads again and
+    // replaces its entry. The caller passes a fully-configured node whose
+    // Build() returned true for the key's two skeletons.
     //
     // Returns the rig pair header index, or kRetargetInvalidIndex on failure.
-    uint32_t EnsureRigPairUploaded(const GUID& mapGuid,
+    uint32_t EnsureRigPairUploaded(const RetargetRigPairKey& key,
                                    const Animation::RetargetNode& built,
-                                   const Animation::SkeletonData& srcSkel,
                                    const Animation::SkeletonData& tgtSkel,
                                    uint32_t skinJointCount);
 
-    // Idempotent lookups. Return kRetargetInvalidIndex when not yet uploaded.
-    uint32_t ResolveClipIdx(const GUID& guid) const;
-    uint32_t ResolveRigPairIdx(const GUID& mapGuid) const;
+    // Lookups that upload nothing. Return kRetargetInvalidIndex when not uploaded.
+    uint32_t ResolveClipIdx(const GUID& guid, uint32_t sourceSkeletonId) const;
+    uint32_t ResolveRigPairIdx(const RetargetRigPairKey& key) const;
 
-    // Drop a previously-uploaded rig pair / clip. Frees the slot but doesn't
-    // shrink the buffer (next upload may reuse the bytes via a free list).
+    // Drop the uploads of a clip, for every source skeleton, or of a map, for
+    // every skeleton pair. Frees the entries but doesn't shrink the buffer.
     // Called when an asset is unloaded; idempotent if already absent.
     void ReleaseClip(const GUID& guid);
     void ReleaseRigPair(const GUID& mapGuid);
@@ -242,16 +273,19 @@ public:
 
     // -- Buffer accessors ------------------------------------------------
 
-    GameEngine::Rendering::BufferHandle GetClipBuffer()  const { return m_ClipBuf; }
-    GameEngine::Rendering::BufferHandle GetRigBuffer()   const { return m_RigBuf; }
-    GameEngine::Rendering::BufferHandle GetCharsBuffer() const { return m_CharsBuf; }
+    GameEngine::Rendering::BufferHandle GetClipBuffer()  const { return m_ClipData.GetBuffer(); }
+    GameEngine::Rendering::BufferHandle GetRigBuffer()   const { return m_RigData.GetBuffer(); }
+    GameEngine::Rendering::BufferHandle GetCharsBuffer() const;
+    size_t GetCharsOffset() const { return m_CharsOffset; }
 
     // Used-byte ranges per buffer. Required when binding storage buffers in
     // a descriptor set: this engine's UpdateStorageBufferBinding treats
     // range=0 as "empty bind" rather than VK_WHOLE_SIZE, so callers must
     // supply explicit sizes.
-    size_t GetClipUsedBytes()  const { return m_ClipData.size() * sizeof(uint32_t); }
-    size_t GetRigUsedBytes()   const { return m_RigData.size()  * sizeof(uint32_t); }
+    size_t GetClipUsedBytes()  const { return m_ClipData.SizeBytes(); }
+    // Raised by each clear of the clip or rig blocks. A header index of an older generation names other words.
+    uint32_t GetClipGeneration() const { return m_ClipGeneration; }
+    size_t GetRigUsedBytes()   const { return m_RigData.SizeBytes(); }
     size_t GetCharsUsedBytes() const { return m_Chars.size()    * sizeof(GPURetargetCharacterParams); }
 
     uint32_t GetActiveCharacterCount() const { return m_ActiveCharCount; }
@@ -261,8 +295,12 @@ public:
     bool IsRetargetGPUHandled(uint32_t rtId) const { return m_HandledRuntimes.Contains(rtId); }
     void RegisterHandledRuntime(uint32_t rtId) { m_HandledRuntimes.Insert(rtId); }
 
-    // Flush dirty CPU mirrors to GPU. Called once per frame before dispatch
-    // by the render-graph compile path. Safe to call multiple times.
+    // Writes the clips and rig pairs that were packed since the last call, one write for each buffer.
+    // RetargetFullPass calls it on its command list before it binds the buffers.
+    void FlushUploads(GameEngine::Rendering::CommandList& commands);
+
+    // Writes the frame's character params to the ring. RetargetFullPass calls
+    // it once per frame before the dispatch. Safe to call multiple times.
     void FlushIfDirty();
 
     // Aggregate resident-RAM accounting (CPU mirrors + device-side capacity).
@@ -270,42 +308,78 @@ public:
 
     // -- Test seams ------------------------------------------------------
 
-    // CPU mirror accessors for parity-test introspection. Mirror what
-    // FlushIfDirty pushes to the GPU.
-    std::span<const uint32_t> GetClipDataForTest() const { return m_ClipData; }
-    std::span<const uint32_t> GetRigDataForTest() const { return m_RigData; }
+    // The packed words of the newest rig pair, its GPURigPairHeader first, as FlushUploads writes them.
+    std::span<const uint32_t> GetNewestRigPairForTest() const
+    {
+        const auto& newest = m_RigData.GetBlocks().back();
+        return newest.Words;
+    }
+
+    // The block that holds the clip header at vec4 `headerVec4`, or null. The header's offsets count from the start
+    // of the buffer, the block's words from its FirstWord.
+    const GameEngine::Rendering::ImmutableBlockBuffer::Block* GetClipBlockForTest(uint32_t headerVec4) const
+    {
+        const uint32_t word = headerVec4 * 4u;
+        for (const auto& block : m_ClipData.GetBlocks())
+            if (word >= block.FirstWord && word < block.NextWord())
+                return &block;
+        return nullptr;
+    }
 
 private:
-    GameEngine::Rendering::BufferHandle CreateOrGrowBuffer(
-        GameEngine::Rendering::BufferHandle existing,
-        size_t& currentCapacity,
-        size_t requiredSize,
-        const char* debugName);
-
     // Recomputes m_ResidentBytes and reports the change to the process-wide
     // "Animation.RetargetGPUData" stats record (Memory::TrackedBytes).
     void UpdateResidentBytes();
 
     GameEngine::Rendering::IDevice* m_Device = nullptr;
 
-    // Clip data (immutable per asset).
-    GameEngine::Rendering::BufferHandle m_ClipBuf;
-    std::vector<uint32_t> m_ClipData;       // flat: [GPURetargetClipHeader[]][GPURetargetClipBoneRec[]][vec4 samples[]]
-    size_t m_ClipBufCapacity = 0;
-    bool m_ClipDirty = false;
-    FastHashMap<uint64_t, uint32_t> m_ClipGuidToHeaderIdx;  // packed-GUID -> idx into clip-header section
+    // An upload's key: a packed asset GUID and one or two skeleton ids.
+    struct UploadKey
+    {
+        uint64_t Asset = 0;
+        uint32_t FirstSkeletonId = 0;
+        uint32_t SecondSkeletonId = 0;
+        bool operator==(const UploadKey&) const = default;
+    };
+    struct UploadKeyHash
+    {
+        uint64_t operator()(const UploadKey& key) const;
+    };
+    // A header index and the stamps of the inputs it was made from.
+    struct Upload
+    {
+        uint32_t HeaderIdx = 0;
+        uint64_t FirstStamp = 0;
+        uint64_t SecondStamp = 0;
+        // The words of the block.
+        uint32_t Words = 0;
+        // The build stamp of the rig pair's map; 0 for a clip.
+        uint64_t MapStamp = 0;
+        // The content hash of the rig pair's two rigs; 0 for a clip.
+        uint64_t RigsHash = 0;
+    };
 
-    // Rig data (immutable per rig-pair).
-    GameEngine::Rendering::BufferHandle m_RigBuf;
-    std::vector<uint32_t> m_RigData;        // flat: [GPURigPairHeader[]][vec4 data[]]
-    size_t m_RigBufCapacity = 0;
-    bool m_RigDirty = false;
-    FastHashMap<uint64_t, uint32_t> m_RigGuidToHeaderIdx;   // packed map-GUID -> idx into rig-header section
+    // Clip data. One block per clip and source skeleton:
+    // [GPURetargetClipHeader][GPURetargetClipBoneRec[]][vec4 samples[]]
+    GameEngine::Rendering::ImmutableBlockBuffer m_ClipData{"RetargetClipBuf"};
+    uint32_t m_ClipGeneration = 0;
+    // (clip, source skeleton) -> header, with the skeleton's write stamp and the clip's keys stamp.
+    FastHashMap<UploadKey, Upload, UploadKeyHash> m_ClipUploads;
 
-    // Per-frame character params.
-    GameEngine::Rendering::BufferHandle m_CharsBuf;
+    // Rig data (immutable per rig-pair). One block per pair: [GPURigPairHeader][vec4 data[]]
+    GameEngine::Rendering::ImmutableBlockBuffer m_RigData{"RetargetRigBuf"};
+    // (map, source skeleton, target skeleton) -> header, with the write stamps of the two skeletons.
+    FastHashMap<UploadKey, Upload, UploadKeyHash> m_RigPairUploads;
+
+    // The buffers that a growth of the two above replaced. BeginFrame counts their frames.
+    GameEngine::Rendering::RetiredBufferQueue m_RetiredBuffers;
+
+    // Per-frame character params ring (one slot per frame in flight). FlushIfDirty runs
+    // in RetargetFullPass::RecordDispatch behind IDevice::BeginFrame's fence wait.
+    GameEngine::Rendering::FrameBufferAllocator m_CharsAllocator;
+    size_t m_CharsOffset = 0;
+    bool m_CharsFlushed = false;
     std::vector<GPURetargetCharacterParams> m_Chars;
-    size_t m_CharsBufCapacity = 0;
     bool m_CharsDirty = false;
     uint32_t m_ActiveCharCount = 0;
 

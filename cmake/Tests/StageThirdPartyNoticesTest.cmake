@@ -8,7 +8,7 @@ set(_out "${WORK}/out")
 # result as a list without its empty elements and escapes, and the aggregate must not.
 foreach(_port IN ITEMS ez-tree-upstream diharaw-volumetric-fog-upstream
         sanielx-height-fog-upstream mirzabeig-gpu-fog-particles-upstream
-        crest-ocean-upstream godot-visual-shader-upstream renderdoc-app-api-upstream
+        crest-ocean-upstream renderdoc-app-api-upstream
         transitive-only-port)
     file(WRITE "${_share}/${_port}/copyright" "Copyright ${_port}\nPermission text; keep this complete.\nfor (;;) keeps both semicolons, and \\; keeps its backslash;\n```nested fence```\n")
 endforeach()

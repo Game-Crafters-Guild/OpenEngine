@@ -17,7 +17,7 @@ constexpr std::array<ParticleEnumOption, 4> kValueModes = {{
     {"curveRange", "Random Curves", static_cast<uint32>(ParticleValueMode::CurveRange)},
 }};
 
-constexpr std::array<ParticleEnumOption, 11> kDrivers = {{
+constexpr std::array<ParticleEnumOption, 16> kDrivers = {{
     {"normalizedAge", "Age / Lifetime", static_cast<uint32>(ParticleDriver::NormalizedAge), "particle-choice-time"},
     {"age", "Age (seconds)", static_cast<uint32>(ParticleDriver::Age), "particle-choice-time"},
     {"phaseAge", "Phase Age (seconds)", static_cast<uint32>(ParticleDriver::PhaseAge), "particle-choice-time"},
@@ -25,6 +25,11 @@ constexpr std::array<ParticleEnumOption, 11> kDrivers = {{
     {"speed", "Speed", static_cast<uint32>(ParticleDriver::Speed), "particle-choice-move"},
     {"size", "Size", static_cast<uint32>(ParticleDriver::Size), "particle-choice-size"},
     {"emitterSpeed", "Emitter Speed", static_cast<uint32>(ParticleDriver::EmitterSpeed), "particle-choice-move"},
+    {"distanceToEmitter", "Distance to Emitter", static_cast<uint32>(ParticleDriver::DistanceToEmitter), "particle-choice-emission"},
+    {"distanceToTarget1", "Distance to Target 1", static_cast<uint32>(ParticleDriver::DistanceToTarget1), "particle-choice-attract"},
+    {"distanceToTarget2", "Distance to Target 2", static_cast<uint32>(ParticleDriver::DistanceToTarget2), "particle-choice-attract"},
+    {"distanceToTarget3", "Distance to Target 3", static_cast<uint32>(ParticleDriver::DistanceToTarget3), "particle-choice-attract"},
+    {"distanceToTarget4", "Distance to Target 4", static_cast<uint32>(ParticleDriver::DistanceToTarget4), "particle-choice-attract"},
     {"custom0", "Custom 1", static_cast<uint32>(ParticleDriver::Custom0), "particle-choice-custom"},
     {"custom1", "Custom 2", static_cast<uint32>(ParticleDriver::Custom1), "particle-choice-custom"},
     {"custom2", "Custom 3", static_cast<uint32>(ParticleDriver::Custom2), "particle-choice-custom"},

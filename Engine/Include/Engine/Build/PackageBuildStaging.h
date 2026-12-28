@@ -7,8 +7,8 @@
 //               runtimeAssets listed for the components those scenes use
 //   C# code  -> Managed/Packages/<Assembly>.dll (managed builds; AOT compiles
 //               package sources into the single AOT csproj instead)
-//   native   -> Packages/<alias>/NativeScripts/ (relative record + engine_abi
-//               marker, the per-module generalization of NativeScriptStaging)
+//   native   -> Packages/<alias>/NativeScripts/ (relative record,
+//               the per-module generalization of NativeScriptStaging)
 //   index    -> Packages/packages.index (the Player's mount list)
 // plus the loud build-time validation pass. Pure filesystem/data logic —
 // callable against fake staged dirs in tests; BuildPipeline orchestrates.
@@ -27,8 +27,8 @@ namespace GameEngine
 {
 
 // Build-time package resolution — the ONE snapshot every build consumer reads
-// (validation, package asset staging, defines collection, native ABI
-// digests, packages.index). Resolves fresh from <projectRoot>/Packages/
+// (validation, package asset staging, defines collection, native module
+// staging, packages.index). Resolves fresh from <projectRoot>/Packages/
 // manifest.json with the same resolver the editor uses at project open, then
 // logs one line per package whose enabled/disabled state drifted from the
 // session's live mounts (mid-session manifest edits apply to mounts only on
@@ -45,7 +45,7 @@ PackageResolution ResolveBuildTimePackages(
 //    still registered in this session (mid-session disable): the session still
 //    resolves its GUIDs and compiled its defines while the build would drop it
 //    — its assets would vanish with nothing referencing them, and
-//    the native ABI gate would fail later with a far less actionable message;
+//    the check of the native modules would fail later with a far less actionable message;
 //  - ERROR: a collected scene/asset references a GUID owned by a DISABLED
 //    package (attributed by deriving GUIDs over the disabled package's tree);
 //  - ERROR: unresolved referenced GUIDs while package resolution reported
@@ -68,19 +68,16 @@ bool ValidatePackagedBuild(const AssetManifest& manifest,
 
 // Stage each package's built native runtime modules from
 // the running configuration's cache in the module's CacheDir into <contentRoot>/Packages/<alias>/
-// NativeScripts (DLL + optional PDB + RELATIVE record + engine_abi marker — the exact
+// NativeScripts (DLL + optional PDB + RELATIVE record — the exact
 // layout LoadPrebuiltUserModule(<gameRoot>/Packages/<alias>, module) reads).
-// `engineAbiDigestsForModule` yields the shipping engine's ABI digest set
-// computed with THAT module's compile defines — the editor stamped each
-// module's build record per-config, so a single project-wide digest would
-// falsely fail the staleness gate for defines-bearing packages. A declared
+// `needsOfModule` yields the engine that ships and THAT module's package definitions. A declared
 // runtime Cpp module with no editor build is a build ERROR: a "successful"
 // package without its native gameplay is worse than a failed one.
 bool StagePackageNativeModules(
     const std::filesystem::path& contentRoot,
     const PackageResolution& resolution,
     const std::vector<PackageCodeModule>& runtimeModules,
-    const std::function<EngineAbiDigestSet(const PackageCodeModule&)>& engineAbiDigestsForModule,
+    const std::function<ShippedModuleNeeds(const PackageCodeModule&)>& needsOfModule,
     std::vector<std::string>& errors,
     bool includeDebugSymbols);
 

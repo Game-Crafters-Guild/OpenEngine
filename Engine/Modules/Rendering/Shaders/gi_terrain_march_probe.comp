@@ -1,0 +1,154 @@
+#version 460
+
+// Test-only GPU compute probe executing the shipped Form 1 hierarchical terrain height march
+// (Includes/gi_terrain_march.glsl) and analytic water plane trace (Includes/gi_water_trace.glsl)
+// against real GPU clipmap textures and water SSBOs (CBTTerrainTests parity and Metal validation).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std140) uniform GITerrainClipmapProbeUBO
+{
+    uvec4 uHeader;                  // x = levelCount, y = resolution, z = floatBitsToUint(baseTexel), w = maxSteps
+    vec4 uLevelOriginRelXZTexel[9]; // x = relX, y = relZ, z = texelSize, w = invTexelSize
+    uvec4 uLevelStorageOrigin[9];   // x = originX & 255, y = originZ & 255
+    vec4 uCurvatureParams;          // x = tanOriginRelX, y = tanOriginRelZ, z = kappa, w = planetRadius
+    vec4 uTangentRight;             // xyz = Right, w = 0
+    vec4 uTangentUp;                // xyz = Up, w = tanOriginRelY
+    vec4 uTangentForward;           // xyz = Forward, w = 0
+    uvec4 uProbeCount;              // x = rayCount, y = testWater (0/1), z = 0, w = 0
+};
+
+layout(set = 0, binding = 1) uniform usampler2DArray uClipmapBase;
+layout(set = 0, binding = 2) uniform sampler2DArray uClipmapMinMax;
+
+struct ProbeRayInput
+{
+    vec4 OriginTMin; // xyz = origin, w = tMin
+    vec4 DirTMax;    // xyz = unit direction, w = tMax
+};
+
+struct ProbeRayOutput
+{
+    vec4 HitPosT;     // xyz = normalWS, w = hitT
+    vec4 ColorFlags;  // rgb = baseColor, a = packed flags (bit0=hit, bit1=waterHit, bit2=stepCapHit)
+    uvec4 Meta;       // x = hitKind (0=miss, 1=terrain, 2=water), y = hitLevel, z = steps, w = stepCapHit
+};
+
+layout(std430, set = 0, binding = 3) readonly buffer ProbeRayInBuffer
+{
+    ProbeRayInput uRays[];
+};
+
+layout(std430, set = 0, binding = 4) writeonly buffer ProbeRayOutBuffer
+{
+    ProbeRayOutput uResults[];
+};
+
+// Water plane SSBO matching GIWaterPlaneBufferGPU (std430).
+struct WaterPlaneRecordRaw
+{
+    vec4 PlaneMeta;
+    vec4 BoundsXZ;
+    vec4 BaseColorPriority;
+    vec4 Optics;
+};
+
+layout(std430, set = 0, binding = 5) readonly buffer GIWaterPlaneBuffer
+{
+    uvec4 uWaterHeader;
+    WaterPlaneRecordRaw uWaterPlanes[64];
+    vec4 uWaterPolyVertPairs[256];
+};
+
+uvec2 GE_GIClipmapFetchBase(int level, int sx, int sz)
+{
+    return texelFetch(uClipmapBase, ivec3(sx, sz, level), 0).xy;
+}
+
+vec2 GE_GIClipmapFetchMinMax(int level, int mip, int mx, int mz)
+{
+    return texelFetch(uClipmapMinMax, ivec3(mx, mz, level), mip).xy;
+}
+
+#include "Includes/gi_terrain_march.glsl"
+
+uint GE_GIWaterPlaneCount()
+{
+    return uWaterHeader.x;
+}
+
+vec4 GE_GIWaterReadPlaneMeta(uint index)
+{
+    return uWaterPlanes[index].PlaneMeta;
+}
+
+vec4 GE_GIWaterReadPlaneBounds(uint index)
+{
+    return uWaterPlanes[index].BoundsXZ;
+}
+
+vec4 GE_GIWaterReadPlaneColorPriority(uint index)
+{
+    return uWaterPlanes[index].BaseColorPriority;
+}
+
+vec2 GE_GIWaterReadPolyVert(uint vertIndex)
+{
+    vec4 pair = uWaterPolyVertPairs[vertIndex >> 1u];
+    return (vertIndex & 1u) == 0u ? vec2(pair.x, pair.y) : vec2(pair.z, pair.w);
+}
+
+#include "Includes/gi_water_trace.glsl"
+
+void main()
+{
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= uProbeCount.x)
+        return;
+
+    GE_GITerrainClipmapDesc desc;
+    desc.LevelCount = int(uHeader.x);
+    desc.MaxMarchSteps = int(uHeader.w);
+    for (int i = 0; i < 9; ++i)
+    {
+        desc.LevelOriginRelXZTexel[i] = uLevelOriginRelXZTexel[i];
+        desc.LevelStorageOriginX[i] = uLevelStorageOrigin[i].x;
+        desc.LevelStorageOriginZ[i] = uLevelStorageOrigin[i].y;
+    }
+    desc.CurvatureParams = uCurvatureParams;
+    desc.TangentRight = uTangentRight;
+    desc.TangentUp = uTangentUp;
+    desc.TangentForward = uTangentForward;
+
+    vec3 origin = uRays[idx].OriginTMin.xyz;
+    float tMin = uRays[idx].OriginTMin.w;
+    vec3 dir = uRays[idx].DirTMax.xyz;
+    float tMax = uRays[idx].DirTMax.w;
+
+    GE_GITerrainMarchHit terrainHit = GE_GITerrainMarch(desc, origin, dir, tMin, tMax);
+
+    uint hitKind = terrainHit.Hit ? 1u : 0u;
+    float bestT = terrainHit.Hit ? terrainHit.HitT : tMax;
+    vec3 bestNormal = terrainHit.NormalWS;
+    vec3 bestColor = terrainHit.BaseColor;
+    uint stepCap = terrainHit.StepCapHit ? 1u : 0u;
+
+    if (uProbeCount.y != 0u)
+    {
+        GE_GIWaterHit waterHit = GE_GIWaterTrace(origin, dir, tMin, bestT);
+        if (waterHit.Hit)
+        {
+            hitKind = 2u;
+            bestT = waterHit.HitT;
+            bestNormal = waterHit.NormalWS;
+            bestColor = waterHit.BaseColor;
+            stepCap = 0u;
+        }
+    }
+
+    ProbeRayOutput outRec;
+    outRec.HitPosT = vec4(bestNormal, bestT);
+    outRec.ColorFlags = vec4(bestColor, float(hitKind));
+    outRec.Meta = uvec4(hitKind, uint(max(terrainHit.HitLevel, 0)), uint(terrainHit.Steps), stepCap);
+    uResults[idx] = outRec;
+}

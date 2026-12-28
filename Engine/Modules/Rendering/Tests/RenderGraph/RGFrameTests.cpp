@@ -919,6 +919,7 @@ TEST(RGFrame, ExportBatchRecordsOnTheQueueThatTouchedTheResource)
     frame.AddComputePass("Analyze", 0, // final submission is COMPUTE; never touches color
                          [&](RGPassBuilder& p)
                          {
+                             p.RequestAsyncCompute();
                              p.Read(data);
                              p.Write(analysis);
                          },
@@ -942,39 +943,6 @@ TEST(RGFrame, ExportBatchRecordsOnTheQueueThatTouchedTheResource)
     ASSERT_LT(placement, subs.size());
     EXPECT_EQ(subs[placement].Queue, RGQueue::Graphics)
         << "the graphics pass owns the texture — the trailing compute submission must not attract the export";
-}
-
-TEST(RGFrame, AttachDepthResolveRecordsResolveTarget)
-{
-    RG_REQUIRE_DEVICE(dev);
-    FramePools pools(dev.get());
-    RGFrame frame(dev.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
-    frame.BeginFrame(0);
-
-    TextureDesc depthMsaa = ColorDesc();
-    depthMsaa.format = static_cast<uint32_t>(TextureFormat::D32_FLOAT);
-    depthMsaa.usage = static_cast<uint32_t>(TextureUsage::DepthStencil);
-    depthMsaa.sampleCount = 4;
-    TextureDesc depthResolved = depthMsaa;
-    depthResolved.sampleCount = 1;
-    depthResolved.usage =
-        static_cast<uint32_t>(TextureUsage::DepthStencil | TextureUsage::ShaderResource);
-
-    RGTexture msaa = frame.CreateTexture("DepthMsaa", depthMsaa);
-    RGTexture resolved = frame.CreateTexture("DepthResolved", depthResolved);
-    frame.AddPass("DepthMsaaPass", 0,
-                  [&](RGPassBuilder& p)
-                  { p.AttachDepthResolve(msaa, resolved, {.Load = RGLoadOp::Clear, .Clear = {.Depth = 0.0f}}); },
-                  [](RGContext&) {});
-    frame.MarkOutput(resolved);
-    frame.Execute();
-    dev->WaitForIdle();
-
-    ASSERT_EQ(frame.Attachments().size(), 1u);
-    const RGAttachmentRec& rec = frame.Attachments()[0];
-    EXPECT_TRUE(rec.IsDepth);
-    EXPECT_EQ(rec.Resolve, resolved.Id);
-    EXPECT_TRUE(frame.PhysicalTexture(resolved).IsValid());
 }
 
 // LoadOp::Load consumes prior contents — the derived read must (a) keep the

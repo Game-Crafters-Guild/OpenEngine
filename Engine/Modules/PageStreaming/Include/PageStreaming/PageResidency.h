@@ -49,6 +49,29 @@ struct PageResidencyBudget
     uint32 CpuSyncFetchPages = 0;
 };
 
+/// Where a page stands for a caller that waits for it on the CPU.
+enum class PageLoadState : uint8
+{
+    Idle,     ///< not there, and no load of any page runs, or its stream is gone
+    UnderWay, ///< its load or its next try is due, or loads of other pages run before it
+    OnCpu,
+    Absent, ///< the source has no such page
+};
+
+struct PageLoadProgress
+{
+    PageLoadState State = PageLoadState::Idle;
+    /// The loads of the page that failed since it was last on the CPU.
+    uint32 FailedLoads = 0;
+
+    /// Whether the page can still come for a reader that asked for it: it is not there, its source has one, and no load
+    /// of it has failed.
+    bool HoldsReader() const
+    {
+        return FailedLoads == 0u && (State == PageLoadState::Idle || State == PageLoadState::UnderWay);
+    }
+};
+
 /// The one page residency of a process: every field of every terrain streams through it under one
 /// budget (design D5 and #3042). Each terrain's field is a stream with its own source; the streams
 /// of one field (every terrain's height, say) share that field's physical cache (PageCache), whose
@@ -77,9 +100,10 @@ struct PageResidencyBudget
 ///   than kCpuSyncFetchDeadline has passed since the Update began, each later one only when the time
 ///   passed plus the last fetch's cost is under it (the clock is read before each fetch, so a fetch
 ///   that costs more than the last can still end past the deadline); the other CPU window pages
-///   (every window page of a stream over faces, whose page bodies wait for them), then the CPU pinned
-///   levels' pages coarsest first, load like the wanted pages with at most a quarter of the loads
-///   in flight, so the CPU never holds most of the queue the drawn pages wait on.
+///   (every window page of a stream over faces, whose page bodies wait for them), then the pages of
+///   RequestCpuOnWorkers, then the CPU pinned levels' pages coarsest first, load like the wanted pages
+///   with at most a quarter of the loads in flight, so the CPU never holds most of the queue the drawn
+///   pages wait on.
 /// A page is fetched once for both sides: its bytes stay on the CPU past its upload, for the CPU
 /// readers (CpuPages) and for a later upload of the same page, until the trim drops them; a stream
 /// over planes keeps them only until their upload. Every count it reports is edge-triggered, and a
@@ -121,6 +145,9 @@ public:
     /// faces (a planet) pins no level (`firstPinnedLevel` past its coarsest). The first call builds the
     /// stream's CPU directory (CpuPages): an entry only for a page the CPU holds or knows is absent.
     void RequestCpu(uint32 stream, uint32 firstPinnedLevel, std::span<const PageAddress> windowPages);
+    /// Adds `pages` to stream `stream`'s CPU window of this frame, after the pages of its RequestCpu. They load on
+    /// workers only: for a reader that waits for them, so that the frame does not.
+    void RequestCpuOnWorkers(uint32 stream, std::span<const PageAddress> pages);
 
     /// Fetches page `address` of stream `stream` now, on the calling thread, when it is not on the
     /// CPU, not in flight and not waiting for a retry: a reader that cannot wait for an Update (a
@@ -169,9 +196,13 @@ public:
     /// the stream is not configured or its source has no levels). Call RequestCpu first: a read
     /// before the stream's first RequestCpu asserts, and gets an empty directory without asserts.
     CpuPageDirectory CpuPages(uint32 stream) const;
-    /// The CPU window pages the last Update kept for stream `stream`, each once, nearest first (empty
-    /// when the stream is not configured). Valid until the next Update.
+    /// The pages of RequestCpu that the last Update kept for stream `stream`, each once, nearest first (empty
+    /// when the stream is not configured). Not the pages of RequestCpuOnWorkers. Valid until the next Update.
     std::span<const PageAddress> CpuWindow(uint32 stream) const;
+
+    /// Where the load of page `address` of stream `stream` stands, for a caller that waits for a page that CpuPages
+    /// calls Missing.
+    PageLoadProgress LoadProgress(uint32 stream, const PageAddress& address) const;
 
     uint32 LoadsStartedThisFrame() const { return m_LoadsStarted; }
     /// The pages stream `stream`'s loads have made since its Configure: every finished load that returned
@@ -231,7 +262,8 @@ private:
         std::unordered_map<PageAddress, LoadFailure, PageAddressHash> Failures;
         uint32 CpuPinnedLevel = ~0u;               // the CPU keeps every page of this level and coarser
         std::vector<PageAddress> CpuWindow;        // this frame's CPU window pages, nearest first
-        std::vector<PageAddress> KeptCpuWindow;    // the CPU window pages the last Update kept
+        std::size_t CpuWindowSyncPages = 0;        // the first pages of CpuWindow, which the main thread may read
+        std::vector<PageAddress> KeptCpuWindow;    // the pages of RequestCpu the last Update kept
         std::vector<PageAddress> CpuPinnedPending; // CPU pinned pages not loaded yet, coarsest first
         // The CpuPageDirectory's entries: the Loaded and Absent pages. BuildCpuDirectory enters them at
         // the first RequestCpu and sets HasCpuDirectory; SetCpuEntry then follows Loaded and Absent.
@@ -268,7 +300,12 @@ private:
     bool NeedsLoad(const Stream& stream, const PageAddress& address, uint64 frameIndex) const;
     void FetchNow(Stream& stream, uint64 frameIndex, const PageAddress& address);
     void FetchCpuNow(uint64 frameIndex, std::chrono::steady_clock::time_point start);
-    void StartCpuLoads(uint64 frameIndex, bool pinned);
+    void StartCpuWindowLoads(uint64 frameIndex);
+    void StartCpuPinnedLoads(uint64 frameIndex);
+    // Starts the loads that `pages` of `stream` need. False when the CPU's share of the loads is in flight.
+    bool StartCpuLoads(uint32 streamId, Stream& stream, std::span<const PageAddress> pages, uint64 frameIndex);
+    // Leaves each page of `window` once, at its first place.
+    void DropRepeatedWindowPages(std::vector<PageAddress>& window);
     void RebuildCandidates(uint64 lastFrame);
     // Keeps the wait of each page `stream` still wants and adds one for each newly wanted page, waiting from this
     // Update when it has no slot. A page it does not want has no wait. CountArrivals ends and restarts kept waits.
@@ -357,8 +394,8 @@ private:
     std::vector<TrimCandidate> m_TrimOrder;                 // reused by the trim
     std::vector<CachedPage> m_UploadedPlanePages;           // the plane streams' uploads of the last Update
     std::vector<PageAddress> m_CommittedPages;              // reused by RetryAbsentPages
-    std::vector<std::pair<uint64, uint32>> m_CpuOrder;      // reused by RequestCpu: (page key, place)
-    std::vector<uint32> m_CpuFirst;                         // reused by RequestCpu: each page's first place
+    std::vector<std::pair<uint64, uint32>> m_CpuOrder;      // reused by DropRepeatedWindowPages: (page key, place)
+    std::vector<uint32> m_CpuFirst;                         // reused by DropRepeatedWindowPages: the first places
     bool m_CandidatesStale = false; // a stream was forgotten or restarted
     bool m_LoadsChanged = true;     // the candidate pass of StartLoads can start a load
     uint64 m_NextRetryFrame = ~0ull; // the first frame a failed candidate may load again

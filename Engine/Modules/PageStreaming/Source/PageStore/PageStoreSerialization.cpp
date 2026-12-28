@@ -1,6 +1,6 @@
 #include "PageStoreSerialization.h"
 
-#include "FileSystem/SharedFileRead.h"
+#include "FileSystem/Content/ContentFileReader.h"
 
 #include <bit>
 #include <cmath>
@@ -34,9 +34,9 @@ T Take(const uint8* data, std::size_t& cursor)
     return value;
 }
 
-bool ReadExact(SharedFileReader& file, uint64 offset, void* destination, uint64 bytes)
+bool ReadExact(FileSystem::ContentFileReader& file, uint64 offset, void* destination, uint64 bytes)
 {
-    return file.SeekTo(offset) && file.Read(destination, bytes) == static_cast<int64>(bytes);
+    return file.ReadAt(offset, destination, bytes) == static_cast<int64>(bytes);
 }
 
 std::string VersionRefusal(uint32 version)
@@ -201,21 +201,24 @@ std::vector<uint8> SerializePageStoreHead(const PageStoreLayout& layout)
     return bytes;
 }
 
-std::string ReadPageStoreHead(SharedFileReader& file, PageFieldKind kind, uint64 baseOffset, uint64 availableBytes,
-                              PageStoreLayout& out)
+std::string ReadPageStoreHead(FileSystem::ContentFileReader& file, PageFieldKind kind, uint64 baseOffset,
+                              uint64 availableBytes, PageStoreLayout& out)
 {
     uint8 fixed[kPageStoreHeaderBytes];
-    if (availableBytes < kPageStorePrefixBytes || !ReadExact(file, baseOffset, fixed, kPageStorePrefixBytes))
+    if (availableBytes < kPageStorePrefixBytes)
         return "the file is shorter than a page store header";
+    if (!ReadExact(file, baseOffset, fixed, kPageStorePrefixBytes))
+        return "the page store's header could not be read";
     std::size_t cursor = 0;
     if (Take<uint32>(fixed, cursor) != kPageStoreMagic)
         return "the file is not a page store";
     const uint32 version = Take<uint32>(fixed, cursor);
-    if (availableBytes < kPageStoreHeaderBytes ||
-        !ReadExact(file, baseOffset + kPageStorePrefixBytes, fixed + kPageStorePrefixBytes,
-                   kPageStoreHeaderBytes - kPageStorePrefixBytes))
+    if (availableBytes < kPageStoreHeaderBytes)
         return version != kPageStoreFormatVersion ? VersionRefusal(version)
                                                   : "the file is shorter than a page store header";
+    if (!ReadExact(file, baseOffset + kPageStorePrefixBytes, fixed + kPageStorePrefixBytes,
+                   kPageStoreHeaderBytes - kPageStorePrefixBytes))
+        return "the page store's header could not be read";
 
     PageStoreLayout layout;
     PageStoreHeader& header = layout.Header;

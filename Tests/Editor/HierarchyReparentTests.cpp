@@ -4,6 +4,7 @@
 
 #include "Editor/Hierarchy/HierarchyOrdering.h"
 #include "Editor/Hierarchy/HierarchyReparent.h"
+#include "UndoRedo/ReparentReorderEntitiesCommand.h"
 
 #include "Components/Hierarchy.h"
 #include "ECS/ECSTemplates.h"
@@ -82,4 +83,24 @@ TEST_F(HierarchyReparentTest, ADropBesideAChildThatStaysLandsNextToIt)
               (std::vector<EntityHandle>{m_Second, m_First, m_Third}));
     EXPECT_EQ(DropBeside(m_Second, /*afterTarget=*/true, {m_Third}),
               (std::vector<EntityHandle>{m_Second, m_Third, m_First}));
+}
+
+// The new row is moved before the editor gave it its place, and another object comes after it.
+TEST_F(HierarchyReparentTest, TheUndoOfAMoveOfANewRowPutsItBackIntoItsRow)
+{
+    const EntityHandle added = m_World.CreateEntity();
+    m_World.AddComponentImmediate(added, Parent{m_Open});
+    const std::vector<EntityHandle> moved{added};
+    GameEngine::Editor::ReparentReorderEntitiesCommand step(
+        "Reorder", &m_World, nullptr, moved, MoveEntitiesKeepingWorldPose(m_World, moved, m_Open, 0));
+    const EntityHandle later = m_World.CreateEntity();
+    m_World.AddComponentImmediate(later, Parent{m_Open});
+    GameEngine::Editor::GivePlacesToNewRows(m_World);
+    ASSERT_EQ(ChildrenInHierarchyOrder(m_World, m_Open),
+              (std::vector<EntityHandle>{added, m_First, m_Second, m_Third, later}));
+
+    step.Undo();
+    GameEngine::Editor::GivePlacesToNewRows(m_World);
+    EXPECT_EQ(ChildrenInHierarchyOrder(m_World, m_Open),
+              (std::vector<EntityHandle>{m_First, m_Second, m_Third, added, later}));
 }

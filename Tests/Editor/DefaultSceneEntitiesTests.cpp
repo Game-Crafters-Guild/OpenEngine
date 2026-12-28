@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "Scene/DefaultSceneEntities.h"
+#include "Components/Rendering/WindVolume.h"
 
 #include "Assets/AssetRegistry.h"
 #include "Assets/MaterialAsset.h"
@@ -17,19 +18,49 @@
 #include "Components/TemplateGroundPlaceholder.h"
 #include "Components/Transform.h"
 #include "Editor/Hierarchy/HierarchyEntity/HierarchyEntityIcon.h"
+#include "Editor/Hierarchy/HierarchyOrdering.h"
 #include "Engine/Rendering/PrimitiveGenerator.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "PhysicsECS/Components/PlaneColliderShape.h"
 #include "UI/UIElement.h"
+#include "Wind/WindSettings.h"
 
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
+#include "NewSceneLightExpectations.h"
 #include "StagedTestPaths.h"
 
 #include <algorithm>
 #include <cmath>
+#include <string>
+#include <vector>
 
 using namespace GameEngine;
+
+TEST(DefaultSceneEntities, WindHasItsOwnGlobalVolumeIndependentOfTheSky)
+{
+    ECS::World world;
+    Editor::SeedDefaultSceneEntities(world, nullptr);
+    int count = 0;
+    ECS::EntityHandle windEntity;
+    world.Query<ECS::Read<Components::WindVolume>>().Each(
+        [&](ECS::EntityHandle entity, const Components::WindVolume& wind)
+        {
+            ++count;
+            windEntity = entity;
+            EXPECT_TRUE(wind.IsGlobal);
+            EXPECT_FLOAT_EQ(wind.Speed, Wind::kVegetationReferenceSpeed);
+            EXPECT_NEAR(wind.DirectionX, std::cos(Editor::kSceneWindAngleRadians), 1.0e-5f);
+            EXPECT_NEAR(wind.DirectionZ, std::sin(Editor::kSceneWindAngleRadians), 1.0e-5f);
+            EXPECT_FLOAT_EQ(wind.GustScale, Editor::kSceneGustSizeMeters);
+            EXPECT_FLOAT_EQ(wind.GustSeed, Editor::kSceneGustSeed);
+            EXPECT_FLOAT_EQ(wind.GustFrequency, Editor::kSceneGustFrequency);
+            EXPECT_NEAR(wind.Speed * wind.GustFrequency / Components::WindVolume{}.GustFrequency,
+                        18.0f, 1.0e-5f);
+        });
+    ASSERT_EQ(count, 1);
+    EXPECT_EQ(world.GetComponent<Components::SkyEnvironment>(windEntity), nullptr);
+}
 
 // A new scene takes its ambient from the sky. A reflection probe the camera stands in replaces the sky as the
 // view's diffuse and specular environment (ReflectionProbeSystem), so a capture probe seeded into every new scene
@@ -50,10 +81,9 @@ TEST(DefaultSceneEntities, ANewSceneTakesItsAmbientFromTheSky)
     EXPECT_EQ(probes, 0) << "a new scene seeds no reflection probe; its ambient is the sky's";
 }
 
-// A new scene's sun stands mid-morning in the south-east, not overhead: about 42 degrees up at
-// 10:00 at 40 degrees north on the equinox, so vertical faces are sunlit and shadows fall away
-// from the default camera (0, 3, -10) looking +Z. Noon on the equator puts it at the zenith.
-TEST(DefaultSceneEntities, ANewScenesSunStandsOffTheZenithInTheSouthEast)
+// A new scene's sun stands low in the south-west in the late afternoon, over the left shoulder of the default camera
+// (0, 3, -10) looking +Z: vertical faces are sunlit and long shadows fall to the right, away from the camera.
+TEST(DefaultSceneEntities, ANewScenesSunStandsLowInTheSouthWest)
 {
     ECS::World world;
     Editor::SeedDefaultSceneEntities(world, nullptr);
@@ -66,32 +96,33 @@ TEST(DefaultSceneEntities, ANewScenesSunStandsOffTheZenithInTheSouthEast)
             const Rendering::SolarFrame frame =
                 Rendering::MakeSolarFrame(Components::SkySunPath::PathAngles(sky));
             const Rendering::SolarPosition sun = Rendering::SolarPositionAtHour(frame, sky.TimeOfDayHours);
-            EXPECT_GT(sun.ElevationDegrees, 30.0f);
-            EXPECT_LT(sun.ElevationDegrees, 55.0f);
-            EXPECT_GT(sun.AzimuthDegrees, 90.0f) << "east of south";
-            EXPECT_LT(sun.AzimuthDegrees, 180.0f) << "east of south";
+            EXPECT_GT(sun.ElevationDegrees, 12.0f) << "above the red light of a sunset";
+            EXPECT_LT(sun.ElevationDegrees, 25.0f);
+            EXPECT_GT(sun.AzimuthDegrees, 180.0f) << "west of south";
+            EXPECT_LT(sun.AzimuthDegrees, 270.0f) << "south of west: behind the camera";
         });
     EXPECT_EQ(skies, 1);
 }
 
-// A new scene's sky is the component default, and its global volume carries the default height
-// fog, so a new scene shows the same horizon haze as the project templates.
-TEST(DefaultSceneEntities, ANewSceneHasTheDefaultSkyAndHorizonFog)
+// A new scene has an afternoon sky with clouds, a light color grade, and a faint bloom. ShippedTemplateSceneTests holds
+// the project templates to the same values.
+TEST(DefaultSceneEntities, ANewSceneHasAnAfternoonSkyWithClouds)
 {
     ECS::World world;
     Editor::SeedDefaultSceneEntities(world, nullptr);
+    GlobalVolumeTests::ExpectTheLightOfANewScene(world);
 
-    const Components::SkyEnvironment defaultSky{};
-    int skies = 0;
-    world.Query<ECS::Read<Components::SkyEnvironment>>().Each(
-        [&](ECS::EntityHandle, const Components::SkyEnvironment& sky)
-        {
-            ++skies;
-            EXPECT_FLOAT_EQ(sky.TimeOfDayHours, defaultSky.TimeOfDayHours);
-            EXPECT_FLOAT_EQ(sky.Latitude, defaultSky.Latitude);
-            EXPECT_EQ(sky.DayOfYear, defaultSky.DayOfYear);
-        });
-    EXPECT_EQ(skies, 1);
+    const Components::VolumetricClouds clouds = Editor::MakeNewSceneClouds();
+    EXPECT_TRUE(clouds.Enabled);
+    EXPECT_FALSE(clouds.CastShadows) << "no passing cloud darkens the objects of a new scene";
+}
+
+// A new scene's global volume carries the default height fog, so a new scene shows the same horizon haze as the
+// project templates.
+TEST(DefaultSceneEntities, ANewSceneHasTheDefaultHorizonFog)
+{
+    ECS::World world;
+    Editor::SeedDefaultSceneEntities(world, nullptr);
 
     const Components::HeightFogEffect defaultFog{};
     int fogs = 0;
@@ -107,6 +138,15 @@ TEST(DefaultSceneEntities, ANewSceneHasTheDefaultSkyAndHorizonFog)
             EXPECT_FLOAT_EQ(fog.SkyFillEnd, defaultFog.SkyFillEnd);
         });
     EXPECT_EQ(fogs, 1) << "the global post-process volume carries the height fog";
+}
+
+// A new scene's global volume carries ambient occlusion at the component defaults, so contact shadows show without a
+// step from the user.
+TEST(DefaultSceneEntities, ANewScenesGlobalVolumeHasAmbientOcclusion)
+{
+    ECS::World world;
+    Editor::SeedDefaultSceneEntities(world, nullptr);
+    GlobalVolumeTests::ExpectTheGlobalVolumeHasDefaultOcclusion(world);
 }
 
 // The Main Camera sees, and the ground reaches, as far as the default height fog takes to cover the
@@ -151,7 +191,7 @@ TEST(DefaultSceneEntities, TheGroundIsTheEnginesGridGround)
     const GUID gridGround =
         AssetRegistry::DeriveGuidForSourcePath(kAssetSourceAliasEditor, "Materials/GroundGrid.material");
     MaterialAsset material(gridGround, TestPaths::StagedEngineAssetsDir() / "Materials/GroundGrid.material");
-    ASSERT_TRUE(material.Load()) << material.GetPath();
+    ASSERT_TRUE(material.Load()) << material.GetPath().Shown();
     const auto tiling = material.GetDocument().textureTransforms.find("albedoMap");
     ASSERT_NE(tiling, material.GetDocument().textureTransforms.end());
     const auto albedo = material.GetDocument().textures.find("albedoMap");
@@ -180,7 +220,7 @@ TEST(DefaultSceneEntities, TheGridGroundTagsItsPatternSquare)
     const GUID gridGround =
         AssetRegistry::DeriveGuidForSourcePath(kAssetSourceAliasEditor, "Materials/GroundGrid.material");
     MaterialAsset material(gridGround, TestPaths::StagedEngineAssetsDir() / "Materials/GroundGrid.material");
-    ASSERT_TRUE(material.Load()) << material.GetPath();
+    ASSERT_TRUE(material.Load()) << material.GetPath().Shown();
     EXPECT_EQ(material.GetDocument().patternSymmetry, MaterialPatternSymmetry::Square);
 }
 
@@ -287,4 +327,31 @@ TEST(DefaultSceneEntities, SeededPrimitiveBottomsRestOnThePlane)
             EXPECT_FLOAT_EQ(bottom, planeHeight) << name.value;
         });
     EXPECT_EQ(primitives, 3) << "the plane and both spheres must be seeded";
+}
+
+// The world gives the last free slot first, so the handles of the new objects run against the order of their creation.
+TEST(DefaultSceneEntities, TheRowsStandInTheOrderOfTheirCreationInAWorldThatHadObjects)
+{
+    Engine::Renderer::RenderServices renderServices;
+    const auto rowsOf = [&renderServices](ECS::World& world)
+    {
+        Editor::SeedDefaultSceneEntities(world, &renderServices);
+        std::vector<std::string> names;
+        for (const ECS::EntityHandle row : Editor::ChildrenInHierarchyOrder(world, {}))
+            names.emplace_back(world.GetComponent<Components::Name>(row)->View());
+        return names;
+    };
+    const std::vector<std::string> expected{
+        "Directional Light", "Sky Environment", "Main Camera", "Post Process Volume",
+        "Ground", "Sphere", "Mirror Sphere", "Wind"};
+    ECS::World fresh;
+    EXPECT_EQ(rowsOf(fresh), expected);
+
+    ECS::World used;
+    std::vector<ECS::EntityHandle> deleted(expected.size());
+    for (ECS::EntityHandle& entity : deleted)
+        entity = used.CreateEntity();
+    for (const ECS::EntityHandle entity : deleted)
+        used.DestroyEntityImmediate(entity);
+    EXPECT_EQ(rowsOf(used), expected);
 }

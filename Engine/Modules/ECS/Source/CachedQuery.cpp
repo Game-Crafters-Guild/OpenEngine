@@ -39,6 +39,12 @@ CachedQuery::CachedQuery(World* world,
         m_DisabledExclude.Remove(id);
 }
 
+void CachedQuery::IncludeDisabled()
+{
+    m_IncludesDisabled = true;
+    m_HasRefreshed = false;
+}
+
 void CachedQuery::Refresh()
 {
     if (!m_World)
@@ -51,7 +57,7 @@ void CachedQuery::Refresh()
     ArchetypeFilter filter;
     filter.Required = &m_Required;
     filter.Exclude = m_HasExcluded ? &m_Excluded : nullptr;
-    filter.DisabledExclude = &m_DisabledExclude;
+    filter.DisabledExclude = m_IncludesDisabled ? nullptr : &m_DisabledExclude;
     m_World->CollectMatchingArchetypes(filter, m_CachedArchetypes);
     // Managed iteration indexes this list; an archetype with no entities has no chunk to hand out.
     std::erase_if(m_CachedArchetypes,
@@ -121,6 +127,8 @@ bool CachedQuery::ArchetypeHasComponent(std::size_t archetypeIndex, ComponentTyp
     auto* archetype = GetArchetype(archetypeIndex);
     if (!archetype || !archetype->GetSignature().Contains(typeId))
         return false;
+    if (m_IncludesDisabled)
+        return true;
     const ComponentRegistry::ComponentInfo* info = ComponentRegistry::GetComponentInfo(typeId);
     return !info || !archetype->GetSignature().Contains(ComponentDisabledTypeId(info->Name));
 }

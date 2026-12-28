@@ -8,6 +8,18 @@
 namespace GameEngine::Components
 {
 
+/// What an agent's body does while it has no order and stands in the way of another agent. No Cells is for a grid
+/// surface only: on a Mesh surface it acts as Steps Aside.
+enum class NavigationGridBody : uint8
+{
+    /// With no order, it steps aside for an agent whose way it closes, then walks back. On a grid it holds its cells.
+    StepsAside = 0,
+    /// With no order, it keeps its place: agents whose way it closes wait. On a grid it holds its cells.
+    HoldsPlace = 1,
+    /// On a grid, the body holds no cell: other agents walk through it and do not wait for it. It still waits for theirs.
+    NoCells = 2,
+};
+
 // An entity that walks a NavigationSurface. Navigation::SetDestination orders it; NavigationMovementSystem
 // moves its Transform and turns it about +Y, so a physics body on it must be kinematic.
 struct NavigationAgent
@@ -42,6 +54,10 @@ struct NavigationAgent
     // @ge-tooltip 0 to 3. Higher looks at more ways around other agents and costs more.
     // @ge-range 0 3
     uint8 AvoidanceQuality = 3;
+    // Body config, in the padding after AvoidanceQuality.
+    // @ge-label Body
+    // @ge-tooltip Steps Aside: with no order, it steps aside and walks back. Holds Place: with no order, it keeps its place. No Cells: on a grid surface, other agents walk through it.
+    NavigationGridBody GridBody = NavigationGridBody::StepsAside;
     // @ge-tooltip How strongly the agent keeps apart from agents near it.
     // @ge-range 0
     float32 SeparationWeight = 2.0f;
@@ -50,11 +66,6 @@ struct NavigationAgent
     // @ge-tooltip Seconds between solves of a path the agent walks, so it follows changes on the way. 0: solve once.
     // @ge-range 0
     float32 ReplanInterval = 2.0f;
-
-    // Entity ID used for reservation ownership
-    // @ge-hidden
-    // [DoNotSerialize]
-    uint32 AgentId = 0;
 };
 
 static_assert(std::is_trivially_copyable_v<NavigationAgent>);

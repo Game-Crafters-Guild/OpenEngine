@@ -293,22 +293,21 @@ TEST_F(NavigationSurfaceInspectorTest, OverlayOutlinesTheWalkableSurfaceEdge)
     GizmoRenderContext context(kView, 31, Editor::TestStubs::MakeGizmoTestCamera(eye), &eye);
     ComponentGizmoRegistry::Get().Draw(context, world, entity);
 
-    // The outline is one screen-facing quad (six vertices) per boundary edge, opaque; the fill is the
-    // rest, faint.
+    // The outline is one thick line per boundary edge, opaque; the fill is the rest, faint.
     const auto* triangles = GetGizmoTriangleGroups(kView);
     ASSERT_NE(triangles, nullptr);
-    std::size_t outlineVertices = 0;
+    std::size_t outlineLines = 0;
     std::size_t fillGroups = 0;
     for (const auto& group : *triangles)
     {
         if (group.color.a >= 0.999f)
-            outlineVertices += group.vertices.size() / 3;
+            outlineLines += group.ThickLines.size();
         else
         {
             ++fillGroups;
             EXPECT_LT(group.color.a, 0.3f) << "the walkable tint stays faint so the ground reads through it";
         }
     }
-    EXPECT_EQ(outlineVertices, 6u * mesh->GetDebugBoundaryEdgeCount());
+    EXPECT_EQ(outlineLines, mesh->GetDebugBoundaryEdgeCount());
     EXPECT_EQ(fillGroups, 1u);
 }

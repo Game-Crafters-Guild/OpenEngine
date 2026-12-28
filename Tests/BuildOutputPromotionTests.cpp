@@ -3,14 +3,19 @@
 // and the candidate where they were, and a successful one must leave no backup.
 
 #include "Engine/Build/OutputPromotion.h"
+#include "FileSystem/Content/ContentArchive.h"
+#include "FileSystem/Content/ContentArchiveWriter.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -75,6 +80,42 @@ std::string ReadText(const fs::path& path)
 {
     std::ifstream input(path);
     return std::string(std::istreambuf_iterator<char>(input), {});
+}
+
+using GameEngine::FileSystem::ContentArchive;
+
+fs::path PackedFileIn(const fs::path& folder)
+{
+    return folder / fs::path(GameEngine::FileSystem::kContentArchiveFileName);
+}
+
+// A packed game file that holds one file, "a.txt", with `text` in it.
+void WritePackedFile(const fs::path& file, const std::string& text)
+{
+    fs::create_directories(file.parent_path());
+    GameEngine::FileSystem::ContentArchiveWriter writer;
+    writer.Add("a.txt", {std::vector<std::uint8_t>(text.begin(), text.end())});
+    std::string error;
+    ASSERT_TRUE(writer.Write(file, error)) << error;
+}
+
+std::string ReadPackedText(const ContentArchive& archive)
+{
+    std::vector<std::uint8_t> bytes;
+    std::string error;
+    if (!archive.ReadFile("a.txt", bytes, error))
+        return "no read: " + error;
+    return std::string(bytes.begin(), bytes.end());
+}
+
+// The names in `folder`, sorted.
+std::vector<std::string> EntryNames(const fs::path& folder)
+{
+    std::vector<std::string> names;
+    for (const fs::directory_entry& entry : fs::directory_iterator(folder))
+        names.push_back(entry.path().filename().string());
+    std::sort(names.begin(), names.end());
+    return names;
 }
 
 class BuildOutputPromotion : public ::testing::Test
@@ -146,6 +187,29 @@ TEST_F(BuildOutputPromotion, ReplacementMovesCandidateAndRemovesBackup)
     EXPECT_EQ(ReadText(m_Output / "Player"), "replacement");
     EXPECT_FALSE(fs::exists(m_Stage));
     EXPECT_FALSE(fs::exists(m_Backup));
+}
+
+// The folders beside the output and the messages keep every letter of the output's name, also letters outside the
+// system code page.
+TEST_F(BuildOutputPromotion, AnOutputNameWithLettersOfAnyScriptIsNamedInTheMessageAndReplaced)
+{
+    const char8_t* name = u8"game-жα";
+    const fs::path output = m_Root / fs::path(name);
+    const fs::path backup = fs::path(output).concat(".previous");
+    WriteText(output / "Player", "previous");
+    WriteText(m_Stage / "Player", "replacement");
+    WriteText(backup / "Player", "recovery");
+
+    EXPECT_FALSE(Promote(m_Stage, output));
+    ASSERT_EQ(m_Errors.size(), 1u);
+    EXPECT_NE(m_Errors[0].find(reinterpret_cast<const char*>(name)), std::string::npos) << m_Errors[0];
+
+    fs::remove_all(backup);
+    m_Errors.clear();
+    EXPECT_TRUE(Promote(m_Stage, output));
+    EXPECT_TRUE(m_Errors.empty());
+    EXPECT_EQ(ReadText(output / "Player"), "replacement");
+    EXPECT_FALSE(fs::exists(backup));
 }
 
 TEST_F(BuildOutputPromotion, LeftoverDiscardIsClearedAndDoesNotBlock)
@@ -300,5 +364,52 @@ TEST_F(BuildOutputPromotion, LoadedLibraryInReplacedGameDoesNotBlockLaterBuilds)
     EXPECT_EQ(ReadText(m_Output / "Player"), "build 3");
     EXPECT_FALSE(fs::exists(m_Discard));
     EXPECT_FALSE(fs::exists(m_Backup));
+}
+#endif
+
+#if defined(_WIN32)
+// A running game holds its packed file open from ContentArchive::Open to the end of the archive, and Windows
+// refuses to rename a folder with an open file in it. An export into the folder of a running game fails with the
+// fix, and the game, its packed file and the candidate stay as they were.
+TEST_F(BuildOutputPromotion, PackedFileHeldByARunningGameFailsWithTheFixAndChangesNothing)
+{
+    WritePackedFile(PackedFileIn(m_Output), "previous");
+    WritePackedFile(PackedFileIn(m_Stage), "replacement");
+    const std::uintmax_t packedBytes = fs::file_size(PackedFileIn(m_Output));
+    const std::uintmax_t candidateBytes = fs::file_size(PackedFileIn(m_Stage));
+    // The two packed files differ in size, so each size check below tells the game's file from the candidate's.
+    ASSERT_NE(packedBytes, candidateBytes);
+    std::string error;
+    std::optional<ContentArchive> running = ContentArchive::Open(PackedFileIn(m_Output), error);
+    ASSERT_TRUE(running.has_value()) << error;
+
+    EXPECT_FALSE(Promote(m_Stage, m_Output));
+    EXPECT_EQ(ReadPackedText(*running), "previous");
+    running.reset();
+    ASSERT_EQ(m_Errors.size(), 1u);
+    EXPECT_NE(m_Errors[0].find("Close the running game"), std::string::npos) << m_Errors[0];
+    EXPECT_EQ(fs::file_size(PackedFileIn(m_Output)), packedBytes);
+    EXPECT_EQ(fs::file_size(PackedFileIn(m_Stage)), candidateBytes);
+    // No backup, discard or temporary folder is left beside them.
+    EXPECT_EQ(EntryNames(m_Root), (std::vector<std::string>{"candidate", "game"}));
+}
+#else
+// Off Windows the folder renames with the packed file open. The running game's archive reads the file that it
+// opened, so each read matches the index that Open read; the new packed file is read from the next Open.
+TEST_F(BuildOutputPromotion, RunningGameReadsThePackedFileItOpenedAfterItsFolderIsReplaced)
+{
+    WritePackedFile(PackedFileIn(m_Output), "previous");
+    WritePackedFile(PackedFileIn(m_Stage), "replaced");
+    std::string error;
+    const std::optional<ContentArchive> running = ContentArchive::Open(PackedFileIn(m_Output), error);
+    ASSERT_TRUE(running.has_value()) << error;
+
+    EXPECT_TRUE(Promote(m_Stage, m_Output));
+    EXPECT_TRUE(m_Errors.empty());
+    EXPECT_EQ(EntryNames(m_Root), std::vector<std::string>{"game"});
+    EXPECT_EQ(ReadPackedText(*running), "previous");
+    const std::optional<ContentArchive> next = ContentArchive::Open(PackedFileIn(m_Output), error);
+    ASSERT_TRUE(next.has_value()) << error;
+    EXPECT_EQ(ReadPackedText(*next), "replaced");
 }
 #endif

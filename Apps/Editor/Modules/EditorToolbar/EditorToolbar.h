@@ -73,8 +73,9 @@ class EditorToolbar
     Platform::Window* m_Window = nullptr;
     UIElement::WeakRef<EditorTitleBar> m_TitleBar;
     ScopedSubscription m_ExitItem;
-    // Rebuilds the menus so their shortcut text follows a changed binding.
+    // Rebuild the menus so their shortcut text follows a changed binding and a changed keyboard layout.
     EventSubscription m_ShortcutBindingsSaved;
+    EventSubscription m_KeyboardLayoutChanged;
     // Keeps the Undo and Redo titles current.
     EventSubscription m_HistoryChanged;
     std::string m_Caption;

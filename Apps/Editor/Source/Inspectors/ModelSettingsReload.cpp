@@ -3,6 +3,7 @@
 #include "AssetCore/AssetEvents.h"
 #include "Assets/AssetManager.h"
 #include "Editor/Assets/AsyncAssetHelpers.h"
+#include "Types/PathUtils.h"
 
 #include <string>
 
@@ -22,13 +23,13 @@ void ReloadModelForChangedSettings(AssetManager& assets, const GUID& guid, const
     // the frame loop, so there is no element to post to, and no world is written.
     RunWhenAssetLoaded(
         assets, guid, AssetLoadPriority::High, nullptr, nullptr,
-        [&assets, guid, source = path.string()]
+        [&assets, guid, source = path]
         {
             if (assets.GetAsset(guid))
                 assets.GetEventDispatcher().DispatchEvent(
                     AssetEvent(AssetEventType::AssetReloaded, guid, AssetType::Model, source));
         },
-        path.filename().string());
+        PathToUtf8(path.filename()));
 }
 
 } // namespace GameEngine::Editor

@@ -31,6 +31,10 @@ std::optional<FileSystem::FileFacts> FileFactsOf(const struct stat& status);
 bool IsSharedOpenFailureTransient(const std::filesystem::path& path, uint32 error);
 #endif
 
+/// The opens that a read of a whole file or of one range can take. On the web a reader refuses to read on in a file
+/// that another one replaced after the open; a second open then finds the new file.
+inline constexpr int kOpensOfARead = 2;
+
 /// Counts an open of `path` in the file-open record. Returns the record id that RecordFileBytes takes,
 /// or 0 when no record is on.
 uint64 RecordFileOpen(const std::filesystem::path& path);

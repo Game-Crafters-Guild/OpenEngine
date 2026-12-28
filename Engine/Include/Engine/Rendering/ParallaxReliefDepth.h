@@ -33,11 +33,9 @@ inline bool WritesReliefDepth(Rendering::MaterialKeyword materialKeywords)
 enum class ReliefDepthSource : uint8_t
 {
     NoPrepass,                  // no prepass wrote this view's depth: the colour pass writes it
-    PrepassUnreadable,          // a prepass wrote it, but the pass attaches depth writable (a forward
-                                // draw that writes its own depth, ForwardDrawDepth::ColourPass, such as
-                                // opaque grass, or terrain before its head's pipeline is built), so it cannot
-                                // also sample it: the colour pass marches and tests with a tolerance,
-                                // writing nothing
+    PrepassUnreadable,          // a prepass wrote it, but a forward draw that writes its own depth keeps the pass's
+                                // depth writable, so a relief colour draw marches and tests with a tolerance; a Mask
+                                // head still tests Equal (ColorTestsPrepassCoverage)
     PrepassReadable,            // a prepass wrote it and the pass attaches it read-only, single-sampled
     PrepassReadableMultisample, // the same, multisampled
 };
@@ -52,6 +50,13 @@ inline ReliefDepthSource WorldPassReliefDepthSource(bool depthPrepassWroteThisDe
     if (!depthAttachedReadOnly)
         return ReliefDepthSource::PrepassUnreadable;
     return depthSampleCount > 1u ? ReliefDepthSource::PrepassReadableMultisample : ReliefDepthSource::PrepassReadable;
+}
+
+// The world pass attaches its depth read-only when the prepass wrote that depth and no forward draw of the
+// view writes its own depth there (ViewRegistry::PerViewResources::ForwardDrawsWritingDepth).
+inline bool WorldPassDepthReadOnly(bool depthPrepassWroteThisDepth, uint32_t forwardDrawsWritingDepth)
+{
+    return depthPrepassWroteThisDepth && forwardDrawsWritingDepth == 0u;
 }
 
 // The relief-depth pass keywords the world pass adds to one Opaque or Mask material's colour draw (a Blend or a

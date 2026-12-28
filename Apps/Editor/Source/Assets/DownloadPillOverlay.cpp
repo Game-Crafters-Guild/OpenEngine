@@ -3,6 +3,7 @@
 #include "Assets/Polyhaven/PolyhavenService.h"
 #include "ECS/Entity.h"
 #include "Mathematics/Interpolation.h"
+#include "Types/PathUtils.h"
 #include "UI/Controls/Label.h"
 #include "UI/Controls/ProgressBar.h"
 #include "UI/Layout/ElementOverrideHelpers.h"
@@ -125,7 +126,7 @@ void DownloadPillOverlay::ApplyImage(Widgets& w, const std::string& slug)
     if (!slug.empty() && std::filesystem::exists(thumb, ec))
     {
         w.Image->RemoveClass("download-pill-image-empty");
-        UI::Layout::SetBackgroundPath(*w.Image, thumb.string());
+        UI::Layout::SetBackgroundPath(*w.Image, PathToUtf8(thumb));
     }
     else
     {

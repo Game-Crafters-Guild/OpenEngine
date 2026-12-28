@@ -236,6 +236,29 @@ void WriteText(const std::filesystem::path& path, const std::string& text)
     file << text;
 }
 
+// The lines of a save that hold the run state of a state-tree agent.
+std::vector<std::string> StateTreeLines(const std::filesystem::path& path)
+{
+    std::vector<std::string> lines;
+    std::istringstream text(ReadText(path));
+    for (std::string line; std::getline(text, line);)
+    {
+        if (line.starts_with("AiStateTree."))
+            lines.push_back(line);
+    }
+    return lines;
+}
+
+// Gives the agents of the save the program `to` in the place of `from`.
+void NameAnotherProgram(const std::filesystem::path& path, const GUID& from, const GUID& to)
+{
+    std::string text = ReadText(path);
+    const std::string old = from.ToString();
+    for (size_t at = text.find(old); at != std::string::npos; at = text.find(old, at))
+        text.replace(at, old.size(), to.ToString());
+    WriteText(path, text);
+}
+
 // Sets field `field` of the saved frame of state `stateId` in the AiStateTree.path line of the save to `value`. The
 // fields are (state id, task key, entered tick, task cursor, done tasks, repeats left).
 void SetSavedFrameField(const std::filesystem::path& path, uint32 stateId, size_t field, std::string_view value)
@@ -365,6 +388,49 @@ TEST_F(AiStateTreeSaveTests, ALoadContinuesThePathAndTheTraceEqualsTheRunThatWas
     EXPECT_EQ(unsavedTrace.Count, kComparedTicks + 1);
     EXPECT_TRUE(SamePathTrace(unsavedTrace, loadedTrace));
     EXPECT_EQ(CellsOf(loaded.GetWorld(), loadedAgent)[kEnterCell], CellsOf(unsaved.GetWorld(), agent)[kEnterCell]);
+}
+
+// A game can save again before the first AI tick after a load, for example while it is paused. The agent then holds
+// the loaded path only, and the second save has the run state of the first one.
+TEST_F(AiStateTreeSaveTests, ASaveBeforeTheFirstStepAfterALoadKeepsTheRunState)
+{
+    const uint16 program = CompileTree(kCampTree, GUID::Generate());
+    ASSERT_NE(program, Components::AiAgent::kNoProgram);
+    AIECS::AiTestWorld unsaved(AIECS::AiRegistry::Get(), kSeed);
+    CreateAgent(unsaved.GetWorld(), program);
+    unsaved.Step(4);
+    const std::filesystem::path path = Save(unsaved.GetWorld());
+    const std::vector<std::string> saved = StateTreeLines(path);
+    ASSERT_EQ(saved.size(), 4u) << "the path, the result, the last step and the cooldowns";
+
+    AIECS::AiTestWorld loaded(AIECS::AiRegistry::Get(), kSeed);
+    ASSERT_TRUE(Load(loaded, path).IsValid());
+    EXPECT_EQ(StateTreeLines(Save(loaded.GetWorld())), saved);
+}
+
+// The agent of a program that does not load holds the loaded path for the whole session, so each save has it.
+TEST_F(AiStateTreeSaveTests, ASaveKeepsTheRunStateOfAnAgentWhoseProgramDoesNotLoad)
+{
+    const GUID savedId = GUID::Generate();
+    AIECS::AiTestWorld unsaved(AIECS::AiRegistry::Get(), kSeed);
+    CreateAgent(unsaved.GetWorld(), CompileTree(kPatrolTree, savedId));
+    unsaved.Step(4);
+    const std::filesystem::path path = Save(unsaved.GetWorld());
+    const std::vector<std::string> saved = StateTreeLines(path);
+    ASSERT_FALSE(saved.empty());
+    const GUID missing = GUID::Generate();
+    NameAnotherProgram(path, savedId, missing);
+
+    StateTreeAsset resolver(missing);
+    Scene::SceneReadOptions options;
+    options.AssetResolver = &resolver;
+    AIECS::AiTestWorld loaded(AIECS::AiRegistry::Get(), kSeed);
+    const ECS::EntityHandle agent = Load(loaded, path, options);
+    EXPECT_EQ(StateTreeLines(Save(loaded.GetWorld())), saved) << "before the first step";
+    loaded.Step(3);
+    ASSERT_TRUE(AIECS::AiRegistry::Get().IsProgramPending(
+        loaded.GetWorld().GetComponent<Components::AiAgent>(agent)->Program));
+    EXPECT_EQ(StateTreeLines(Save(loaded.GetWorld())), saved) << "after three steps";
 }
 
 // A save in the middle of a task keeps the task's memory in the agent's cells: after the load the task continues its
@@ -734,11 +800,7 @@ TEST_F(AiStateTreeSaveTests, APendingProgramContinuesTheSavedPathWhenItBinds)
     // The scene names an asset that no registered program has: the load reserves a pending program.
     const std::filesystem::path path = Save(unsaved.GetWorld());
     const GUID assetId = GUID::Generate();
-    std::string text = ReadText(path);
-    const std::string from = savedId.ToString();
-    for (size_t at = text.find(from); at != std::string::npos; at = text.find(from, at))
-        text.replace(at, from.size(), assetId.ToString());
-    WriteText(path, text);
+    NameAnotherProgram(path, savedId, assetId);
     const std::filesystem::path file = m_Directory.Path() / "patrol.scribe";
     WriteText(file, kPatrolTree);
     const auto asset = std::make_shared<AIECS::AiStateTreeAsset>(assetId, file);

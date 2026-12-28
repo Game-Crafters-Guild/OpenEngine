@@ -33,8 +33,12 @@ add_executable(TypesTests
     ParseIntegerTests.cpp
     ParseStrictDecimalTests.cpp
     PathUtilsTests.cpp
+    RadixSortTests.cpp
+    Sha1Tests.cpp
     StampedIdSetTests.cpp
     StringUtilsTests.cpp
+    Utf16TextTests.cpp
+    Utf8CommandLineTests.cpp
 )
 
 target_link_libraries(TypesTests

@@ -32,9 +32,9 @@ namespace Detail
  * the census. Each one is a pool thread (s_CurrentPool is the pool) that is
  * no compute worker (s_CurrentWorkerId is SIZE_MAX): a job on it publishes to
  * the global lanes through the thread's own producer tokens, made at the
- * thread's start, and TaskHandle::Wait's
- * worker assert does not fire there. Each runs its jobs as bodies of their
- * channel and writes its own occupancy slot.
+ * thread's start, and TaskHandle::Wait's compute-worker assert does not fire
+ * there (waiting on a task of the same channel asserts instead). Each runs its
+ * jobs as bodies of their channel and writes its own occupancy slot.
  */
 class BlockingThreads
 {

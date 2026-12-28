@@ -10,12 +10,13 @@
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
 #include "AssetCore/AssetEvents.h"
+#include "FileSystem/Content/ContentSources.h"
 #include <chrono>
 #include "Assets/TextureAsset.h"
-#include "JobSystem/WorkStealingThreadPool.h"
 #include "Logger/Logger.h"
 #include "Rendering/Common/Utils.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
+#include "Types/PathUtils.h"
 #include "UI/Assets/UILayoutAsset.h"
 #include "UI/Assets/UIStyleAsset.h"
 #include "UI/Controls/Mount.h"
@@ -28,11 +29,13 @@
 #include "UI/UiContext.h"
 #include "UI/Internal/AttributeAccess.h"
 #include "../Assets/CssImportsInternal.h"
+#include "../StyleUtilInternal.h"
 
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <mutex>
+#include <optional>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -155,21 +158,32 @@ static std::unordered_map<std::string, int> BuildCssUrlLineMap(const std::string
     return m;
 }
 
-struct ParsedCssFileResult
+// How many imported sheets a call loaded, and how many it found loaded.
+struct ImportedStyleLoads
 {
-    bool ok = false;
-    std::string path;
-    Stylesheet sheet{};
-    std::unordered_map<std::string, int> urlLineMap;
+    size_t Loaded = 0;
+    size_t Resident = 0;
 };
 
-struct ParsedLayoutFileResult
+// Loads the sheets that `style` imports and that are not loaded, and returns when every load has ended.
+ImportedStyleLoads LoadImportedStyles(AssetManager& assets, const UIStyleAsset& style)
 {
-    bool ok = false;
-    std::string path;
-    std::unique_ptr<UIElement> root;
-};
-
+    ImportedStyleLoads count;
+    std::vector<AssetFuture> loads;
+    for (const GUID& sheet : style.GetImportedStyleGuids())
+    {
+        if (sheet.IsNull())
+            continue;
+        if (assets.IsAssetLoaded(sheet))
+            ++count.Resident;
+        else
+            loads.push_back(assets.LoadAssetAsync(sheet, AssetLoadPriority::High));
+    }
+    for (AssetFuture& load : loads)
+        (void)load.get();
+    count.Loaded = loads.size();
+    return count;
+}
 } // namespace
 
 void UIManager::LoadLayout(const GUID& guid)
@@ -248,16 +262,7 @@ void UIManager::AttachStyle(const GUID& guid)
 
     // Ensure imported styles are loaded so GetCascadeHandles() can resolve them immediately.
     // This runs on the UI thread and only happens on attach, not per-frame.
-    for (const GUID& dep : style->GetImportedStyleGuids())
-    {
-        if (dep.IsNull() || !m_AssetManager || m_AssetManager->IsAssetLoaded(dep))
-            continue;
-        auto handle = m_AssetManager->LoadAsset(dep, AssetLoadResultCallback{}, AssetLoadPriority::High);
-        if (handle.Future.has_value())
-        {
-            handle.Future->wait();
-        }
-    }
+    LoadImportedStyles(*m_AssetManager, *style);
 
     // Attach full cascade (including @imports) preserving in-file ordering.
     std::vector<StylesheetHandle> cascade = style->GetCascadeHandles(*m_AssetManager);
@@ -267,10 +272,8 @@ void UIManager::AttachStyle(const GUID& guid)
         cascade.push_back(style->GetStylesheetHandle());
     }
 
-    // Reattachment can precede the queued reload event. Adopt an existing
-    // binding first so the current handles do not stack beside old snapshots.
     if (m_HotReload)
-        m_HotReload->ApplyStyleNow(guid);
+        m_HotReload->AdoptLoadedStyles(/*target=*/nullptr);
     bool anyAdded = false;
     for (const auto& h : cascade)
     {
@@ -294,7 +297,7 @@ void UIManager::AttachStyle(const GUID& guid)
 
     if (m_HotReload)
     {
-        m_HotReload->RegisterStyleBinding(guid, /*target=*/nullptr, UIHotReload::StyleBindMode::Global);
+        m_HotReload->RegisterStyleBinding(guid, /*target=*/nullptr, std::move(cascade));
     }
 }
 
@@ -341,29 +344,10 @@ bool UIManager::AttachStyleFromAsset(const UIStyleAsset& asset)
     std::vector<StylesheetHandle> cascade;
     if (m_AssetManager)
     {
-        // Kick off all import loads in parallel, then wait once for all to complete.
         auto tImports = std::chrono::high_resolution_clock::now();
-        std::vector<AssetLoadHandle> pendingLoads;
-        size_t alreadyLoaded = 0;
-        for (const GUID& dep : asset.GetImportedStyleGuids())
-        {
-            if (dep.IsNull())
-                continue;
-            if (m_AssetManager->IsAssetLoaded(dep))
-            {
-                ++alreadyLoaded;
-                continue;
-            }
-            pendingLoads.push_back(
-                m_AssetManager->LoadAsset(dep, AssetLoadResultCallback{}, AssetLoadPriority::High));
-        }
-        for (auto& load : pendingLoads)
-        {
-            if (load.Future.has_value())
-                load.Future->wait();
-        }
+        const ImportedStyleLoads imports = LoadImportedStyles(*m_AssetManager, asset);
         Logger::Log::Info("[Startup]       CSS imports: {:.1f}ms ({} loaded, {} were cached)",
-                         MsSince(tImports), pendingLoads.size(), alreadyLoaded);
+                         MsSince(tImports), imports.Loaded, imports.Resident);
 
         auto tCascade = std::chrono::high_resolution_clock::now();
         cascade = asset.GetCascadeHandles(*m_AssetManager);
@@ -378,14 +362,13 @@ bool UIManager::AttachStyleFromAsset(const UIStyleAsset& asset)
             Logger::Log::Warning(
                 "UI: stylesheet cascade for '{}' resolved {} of {} sheets — "
                 "unresolved @imports are absent from this attach",
-                asset.GetPath().string(), cascade.size(), expected);
+                PathToUtf8(asset.GetPath()), cascade.size(), expected);
     }
     if (cascade.empty())
         cascade.push_back(asset.GetStylesheetHandle());
 
-    // Adopt a prior binding before current snapshots are deduplicated/appended.
     if (m_HotReload)
-        m_HotReload->ApplyStyleNow(asset.GetGUID());
+        m_HotReload->AdoptLoadedStyles(/*target=*/nullptr);
     bool anyAdded = false;
     for (const auto& h : cascade)
     {
@@ -412,7 +395,7 @@ bool UIManager::AttachStyleFromAsset(const UIStyleAsset& asset)
     // Track this style as asset-driven so UIHotReload can mark dirty on AssetReloaded(UIStyle).
     if (m_HotReload)
     {
-        m_HotReload->RegisterStyleBinding(asset.GetGUID(), /*target=*/nullptr, UIHotReload::StyleBindMode::Global);
+        m_HotReload->RegisterStyleBinding(asset.GetGUID(), /*target=*/nullptr, std::move(cascade));
     }
 
     return true;
@@ -461,20 +444,7 @@ bool UIManager::AttachStyleToSubtreeFromAsset(UIElement* target, const UIStyleAs
     std::vector<StylesheetHandle> cascade;
     if (m_AssetManager)
     {
-        // Kick off all import loads in parallel, then wait once for all to complete.
-        std::vector<AssetLoadHandle> pendingLoads;
-        for (const GUID& dep : asset.GetImportedStyleGuids())
-        {
-            if (dep.IsNull() || m_AssetManager->IsAssetLoaded(dep))
-                continue;
-            pendingLoads.push_back(
-                m_AssetManager->LoadAsset(dep, AssetLoadResultCallback{}, AssetLoadPriority::High));
-        }
-        for (auto& load : pendingLoads)
-        {
-            if (load.Future.has_value())
-                load.Future->wait();
-        }
+        LoadImportedStyles(*m_AssetManager, asset);
         cascade = asset.GetCascadeHandles(*m_AssetManager);
     }
     if (cascade.empty())
@@ -483,7 +453,7 @@ bool UIManager::AttachStyleToSubtreeFromAsset(UIElement* target, const UIStyleAs
         return false;
 
     if (m_HotReload)
-        m_HotReload->ApplyStyleNow(asset.GetGUID());
+        m_HotReload->AdoptLoadedStyles(target);
     // Attach to subtree and register hot reload.
     const auto& existing = target->GetStylesheets();
     for (const auto& h : cascade)
@@ -499,7 +469,7 @@ bool UIManager::AttachStyleToSubtreeFromAsset(UIElement* target, const UIStyleAs
     }
     if (m_HotReload)
     {
-        m_HotReload->RegisterStyleBinding(asset.GetGUID(), target, UIHotReload::StyleBindMode::Subtree);
+        m_HotReload->RegisterStyleBinding(asset.GetGUID(), target, std::move(cascade));
     }
 
     // Ensure styles are recomputed for this subtree immediately.
@@ -526,7 +496,7 @@ UIManager::StyleImportStatus UIManager::QueryStyleImports(const UIStyleAsset& as
             return StyleImportStatus::Failed; // permanently-failed import: let the caller latch
         status = StyleImportStatus::Pending;
         // Kick the load (non-blocking) so it's resident for a later retry, mirroring
-        // AttachStyleToSubtreeFromAsset's request — minus the blocking Future->wait().
+        // AttachStyleToSubtreeFromAsset's request, which waits for the load.
         (void)m_AssetManager->LoadAsset(dep, AssetLoadResultCallback{}, AssetLoadPriority::High);
     }
     return status;
@@ -561,14 +531,7 @@ bool UIManager::AttachStyleToSubtreeFromAssetPath(UIElement* target, const std::
     GUID g = m_AssetManager->GetRegistry().GetAssetGUID(resolved);
     if (g.IsNull())
         return false;
-    if (!m_AssetManager->IsAssetLoaded(g))
-    {
-        auto h = m_AssetManager->LoadAsset(g, AssetLoadResultCallback{}, AssetLoadPriority::High);
-        if (h.Future.has_value())
-            h.Future->wait();
-    }
-
-    auto a = m_AssetManager->GetAsset(g);
+    const SharedPtr<Asset> a = m_AssetManager->LoadAssetAsync(g, AssetLoadPriority::High).get();
     if (!a || a->GetType() != AssetType::UIStyle || !a->IsLoaded() || a->HasFailed())
         return false;
 
@@ -597,14 +560,15 @@ GUID ResolveAssetGuidRegisteringOnDemand(AssetManager& assets, const std::string
     GUID g = assets.GetRegistry().GetAssetGUID(resolved);
     if (!g.IsNull())
         return g;
-    std::error_code ec;
-    if (!std::filesystem::exists(resolved, ec) || !std::filesystem::is_regular_file(resolved, ec))
+    // A packed game's registry holds every file of its manifest (and registers nothing more): asking the mounted
+    // content and the disk keeps one answer to "is there such a file" for both games.
+    if (!FileSystem::ContentOrDiskHasFile(resolved))
         return GUID{};
     (void)assets.GetRegistry().RegisterAsset(resolved);
     g = assets.GetRegistry().GetAssetGUID(resolved);
     if (!g.IsNull())
         Logger::Log::Info("UI: '{}' resolved to '{}' but was not registered; registered on demand (guid={})",
-                          assetPath, resolved.string(), g.ToString());
+                          assetPath, PathToUtf8(resolved), g.ToString());
     return g;
 }
 } // namespace
@@ -620,17 +584,10 @@ bool UIManager::InstantiateLayoutChildrenFromAssetPath(UIElement* target, const 
     if (g.IsNull())
     {
         Logger::Log::Warning("UI: layout '{}' resolved to '{}' but has no AssetRegistry GUID (not instantiated)",
-                             assetPath, resolved.string());
+                             assetPath, PathToUtf8(resolved));
         return false;
     }
-    if (!m_AssetManager->IsAssetLoaded(g))
-    {
-        auto h = m_AssetManager->LoadAsset(g, AssetLoadResultCallback{}, AssetLoadPriority::High);
-        if (h.Future.has_value())
-            h.Future->wait();
-    }
-
-    auto a = m_AssetManager->GetAsset(g);
+    const SharedPtr<Asset> a = m_AssetManager->LoadAssetAsync(g, AssetLoadPriority::High).get();
     if (!a || a->GetType() != AssetType::UILayout || !a->IsLoaded() || a->HasFailed())
         return false;
 
@@ -677,10 +634,7 @@ void UIManager::NotifyElementOwnerChanged(UIElement* el)
         auto a = m_AssetManager->GetAsset(g);
         if (!a || !a->IsLoaded() || a->HasFailed())
         {
-            auto h = m_AssetManager->LoadAsset(g, AssetLoadResultCallback{}, AssetLoadPriority::High);
-            if (h.Future.has_value())
-                h.Future->wait();
-            a = m_AssetManager->GetAsset(g);
+            a = m_AssetManager->LoadAssetAsync(g, AssetLoadPriority::High).get();
         }
         if (a && a->GetType() == AssetType::UIStyle && a->IsLoaded() && !a->HasFailed())
         {
@@ -701,7 +655,7 @@ void UIManager::NotifyElementOwnerChanged(UIElement* el)
         // even if the shipped file is missing.
         const bool pinSource = !request.SourceAlias.empty() && p.find(':') == std::string::npos &&
                                !std::filesystem::path(p).is_absolute() &&
-                               !m_AssetManager->GetSourceRoot(request.SourceAlias).empty();
+                               m_AssetManager->IsSourceMounted(request.SourceAlias);
         const std::string stylePath = pinSource ? request.SourceAlias + ":" + p : p;
         const GUID g = ResolveAssetGuidRegisteringOnDemand(*m_AssetManager, stylePath, &resolved);
         if (resolved.empty())
@@ -711,7 +665,7 @@ void UIManager::NotifyElementOwnerChanged(UIElement* el)
             // Best-effort diagnostics: we could resolve to a concrete file on disk, but it does not
             // have a registry identity, so AttachStyleToSubtreeFromAssetPath will fail.
             Logger::Log::Warning("UI: requested subtree style '{}' resolved to '{}' but has no AssetRegistry GUID (style will not attach)",
-                                 p, resolved.string());
+                                 p, PathToUtf8(resolved));
             continue;
         }
         if (AttachStyleToSubtreeFromAssetPath(el, stylePath))
@@ -721,7 +675,7 @@ void UIManager::NotifyElementOwnerChanged(UIElement* el)
     }
 }
 
-bool UIManager::LoadLayoutFromFile(const std::string& path)
+bool UIManager::LoadLayoutFromFile(const std::filesystem::path& path)
 {
     UI::UiContextScope uiScope(m_Dispatcher.get(), m_Scheduler.get());
     std::unique_ptr<UIElement> parsed;
@@ -736,82 +690,30 @@ bool UIManager::LoadLayoutFromFile(const std::string& path)
     return m_Root != nullptr;
 }
 
-void UIManager::LoadLayoutFromFileAsync(const std::string& path)
-{
-    UI::UiContextScope uiScope(m_Dispatcher.get(), m_Scheduler.get());
-    if (!m_JobSystem)
-    {
-        (void)LoadLayoutFromFile(path);
-        return;
-    }
-
-    const uint64_t gen = ++m_AsyncLayoutParseGeneration;
-    // Shared, so the completion can post from a worker after this manager is gone: the closed
-    // dispatcher refuses it. Posted work runs only from this manager's own drains.
-    std::shared_ptr<UI::UiDispatcher> dispatcher = m_Dispatcher;
-    JobSystem::WorkStealingThreadPool* js = m_JobSystem;
-    const std::string pathCopy = path;
-
-    JobSystem::TaskHandle handle = js->Submit([pathCopy]() -> std::shared_ptr<ParsedLayoutFileResult>
-                                              {
-                                                 auto res = std::make_shared<ParsedLayoutFileResult>();
-                                                 res->path = pathCopy;
-                                                 std::unique_ptr<UIElement> parsed;
-                                                 res->ok = UIParsing::XMLParser::ParseLayoutFromFile(pathCopy, parsed);
-                                                 if (res->ok)
-                                                     res->root = std::move(parsed);
-                                                 return res; });
-
-    handle.OnComplete([this, dispatcher, gen](const JobSystem::TaskHandle& h)
-                      {
-                          std::shared_ptr<ParsedLayoutFileResult> res;
-                          if (!h.TryGetResult(res) || !res)
-                              return;
-                          dispatcher->Post([this, gen, res]()
-                                           {
-                                               if (!m_AppliesAsyncResults)
-                                                   return;
-                                               if (gen != m_AsyncLayoutParseGeneration)
-                                                   return; // superseded by newer request
-                                               if (!res->ok || !res->root)
-                                               {
-                                                   Logger::Log::Warning("UI: Async layout parse failed for '{}'", res->path);
-                                                   return;
-                                               }
-                                               Logger::Log::Info("UI: Async layout parsed '{}'", res->path);
-                                               SetRoot(std::move(res->root));
-                                           }); });
-    handle.OnFailure([dispatcher, pathCopy](const JobSystem::String& err)
-                     {
-                         dispatcher->Post([pathCopy, err]()
-                                          { Logger::Log::Warning("UI: Async layout parse failed for '{}': {}", pathCopy, err); }); });
-}
-
-bool UIManager::AttachStyleFromFile(const std::string& path)
+bool UIManager::AttachStyleFromFile(const std::filesystem::path& path)
 {
     UI::UiContextScope uiScope(m_Dispatcher.get(), m_Scheduler.get());
     auto bytes = Rendering::Utils::ReadFile(path);
     if (bytes.empty())
         return false;
+    const std::string pathText = PathToUtf8(path);
     // Read stylesheet and parse
-    Logger::Log::Info("UI: Read stylesheet ({} bytes) from '{}'", (uint32_t)bytes.size(), path);
+    Logger::Log::Info("UI: Read stylesheet ({} bytes) from '{}'", (uint32_t)bytes.size(), pathText);
     std::string css(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     std::string expanded;
     std::vector<std::filesystem::path> importFiles;
-    UI::ExpandCssImports(std::filesystem::path(path), css, m_AssetManager, expanded, importFiles);
+    UI::ExpandCssImports(path, css, m_AssetManager, expanded, importFiles);
 
     Stylesheet sheet{};
     if (UIParsing::CSSParser::ParseStylesFromString(expanded.empty() ? css : expanded, sheet))
     {
         // Record source name for diagnostics
-        sheet.SourceName = path;
+        sheet.SourceName = pathText;
         UIParsing::WarnUnknownStylesheetProperties(sheet);
         // Build url(...) -> line map (best effort)
         auto urlLineMap = BuildCssUrlLineMap(expanded.empty() ? css : expanded);
         if (m_AssetManager)
         {
-            auto normalize = [](const std::string& p)
-            { return UIUtil::NormalizeCssUrlPath(p); };
             // Pre-resolve background-image paths and warn once at load/hot-reload
             for (auto& rule : sheet.Rules)
             {
@@ -826,18 +728,19 @@ bool UIManager::AttachStyleFromFile(const std::string& path)
                     auto itL = urlLineMap.find(src.Value);
                     if (itL != urlLineMap.end())
                         prop.SourceLine = itL->second;
-                    std::string norm = normalize(src.Value);
-                    auto resolved = m_AssetManager->ResolveAssetPath(norm);
+                    const std::optional<std::filesystem::path> urlPath = UIUtil::PathFromCssUrl(src.Value);
+                    const std::filesystem::path resolved =
+                        urlPath ? m_AssetManager->ResolveAssetPath(*urlPath) : std::filesystem::path();
                     GUID g = m_AssetManager->GetRegistry().GetAssetGUID(resolved);
                     if (g.IsNull())
                     {
                         if (prop.SourceLine > 0)
                         {
-                            Logger::Log::Warning("UI: background-image path '{}' not found in '{}' at line {} (resolved '{}')", src.Value, path, prop.SourceLine, resolved.string());
+                            Logger::Log::Warning("UI: background-image path '{}' not found in '{}' at line {} (resolved '{}')", src.Value, pathText, prop.SourceLine, PathToUtf8(resolved));
                         }
                         else
                         {
-                            Logger::Log::Warning("UI: background-image path '{}' not found in '{}' (resolved '{}')", src.Value, path, resolved.string());
+                            Logger::Log::Warning("UI: background-image path '{}' not found in '{}' (resolved '{}')", src.Value, pathText, PathToUtf8(resolved));
                         }
                     }
                 }
@@ -878,153 +781,8 @@ bool UIManager::AttachStyleFromFile(const std::string& path)
         }
         return true;
     }
-    Logger::Log::Warning("UI: Stylesheet parse failed for '{}'", path);
+    Logger::Log::Warning("UI: Stylesheet parse failed for '{}'", pathText);
     return false;
-}
-
-void UIManager::AttachStyleFromFileAsync(const std::string& path)
-{
-    UI::UiContextScope uiScope(m_Dispatcher.get(), m_Scheduler.get());
-    if (!m_JobSystem)
-    {
-        (void)AttachStyleFromFile(path);
-        return;
-    }
-
-    const std::string key = UI::NormalizeStylesheetPathKey(path);
-    const uint64_t gen = ++m_AsyncStyleParseGeneration[key];
-
-    // Shared, so the completion can post from a worker after this manager is gone: the closed
-    // dispatcher refuses it. Posted work runs only from this manager's own drains.
-    std::shared_ptr<UI::UiDispatcher> dispatcher = m_Dispatcher;
-    JobSystem::WorkStealingThreadPool* js = m_JobSystem;
-    AssetManager* assets = m_AssetManager;
-    const std::string pathCopy = path;
-
-    JobSystem::TaskHandle handle = js->Submit([pathCopy, assets]() -> std::shared_ptr<ParsedCssFileResult>
-                                              {
-                                                 auto res = std::make_shared<ParsedCssFileResult>();
-                                                 res->path = pathCopy;
-                                                 auto bytes = Rendering::Utils::ReadFile(pathCopy);
-                                                 if (bytes.empty())
-                                                 {
-                                                     res->ok = false;
-                                                     return res;
-                                                 }
-                                                 std::string css(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-                                                 std::string expanded;
-                                                 std::vector<std::filesystem::path> importFiles;
-                                                 UI::ExpandCssImports(std::filesystem::path(pathCopy), css, assets, expanded, importFiles);
-
-                                                 Stylesheet sheet{};
-                                                 if (!UIParsing::CSSParser::ParseStylesFromString(expanded.empty() ? css : expanded, sheet))
-                                                 {
-                                                     res->ok = false;
-                                                     return res;
-                                                 }
-                                                 sheet.SourceName = pathCopy;
-                                                 res->urlLineMap = BuildCssUrlLineMap(expanded.empty() ? css : expanded);
-                                                 res->sheet = std::move(sheet);
-                                                 res->ok = true;
-                                                 return res; });
-
-    handle.OnComplete([this, dispatcher, key, gen](const JobSystem::TaskHandle& h)
-                      {
-                          std::shared_ptr<ParsedCssFileResult> res;
-                          if (!h.TryGetResult(res) || !res)
-                              return;
-                          dispatcher->Post([this, key, gen, res]()
-                                           {
-                                               if (!m_AppliesAsyncResults)
-                                                   return;
-                                               auto itGen = m_AsyncStyleParseGeneration.find(key);
-                                               if (itGen != m_AsyncStyleParseGeneration.end() && itGen->second != gen)
-                                                   return; // superseded by newer request for this file
-
-                                               if (!res->ok)
-                                               {
-                                                   Logger::Log::Warning("UI: Async stylesheet parse failed for '{}'", res->path);
-                                                   return;
-                                               }
-
-                                               Stylesheet sheet = std::move(res->sheet);
-                                               const auto& urlLineMap = res->urlLineMap;
-
-                                               if (m_AssetManager)
-                                               {
-                                                   auto normalize = [](const std::string& p)
-                                                   { return UIUtil::NormalizeCssUrlPath(p); };
-                                                   // Pre-resolve background-image paths and warn once at load/hot-reload
-                                                   for (auto& rule : sheet.Rules)
-                                                   {
-                                                      for (auto& prop : rule.Properties)
-                                                      {
-                                                          if (prop.PropertyId != StylePropertyId::BackgroundImage)
-                                                              continue;
-                                                          const auto& src = std::get<BackgroundImageSource>(prop.Value);
-                                                          if (src.Kind != BackgroundImageSource::SourceKind::Path || src.Value.empty())
-                                                              continue;
-
-                                                          auto itL = urlLineMap.find(src.Value);
-                                                          if (itL != urlLineMap.end())
-                                                              prop.SourceLine = itL->second;
-                                                          std::string norm = normalize(src.Value);
-                                                          auto resolved = m_AssetManager->ResolveAssetPath(norm);
-                                                          GUID g = m_AssetManager->GetRegistry().GetAssetGUID(resolved);
-                                                          if (g.IsNull())
-                                                          {
-                                                              if (prop.SourceLine > 0)
-                                                              {
-                                                                  Logger::Log::Warning("UI: background-image path '{}' not found in '{}' at line {} (resolved '{}')",
-                                                                                      src.Value, res->path, prop.SourceLine, resolved.string());
-                                                              }
-                                                              else
-                                                              {
-                                                                  Logger::Log::Warning("UI: background-image path '{}' not found in '{}' (resolved '{}')",
-                                                                                      src.Value, res->path, resolved.string());
-                                                              }
-                                                          }
-                                                      }
-                                                   }
-                                               }
-
-                                               Logger::Log::Info("UI: Async stylesheet parsed ({} rules)", (uint32_t)sheet.Rules.size());
-
-                                               const std::string mapKey = UI::NormalizeStylesheetPathKey(res->path);
-                                               auto itS = m_FileStylesheets.find(mapKey);
-                                               if (itS == m_FileStylesheets.end())
-                                               {
-                                                   auto shared = std::make_shared<Stylesheet>(sheet);
-                                                   m_FileStylesheets.emplace(mapKey, shared);
-                                                   StylesheetHandle handle = shared;
-                                                   m_GlobalStylesheets.push_back(handle);
-                                                   ++m_StylesheetSetGeneration;
-                                                   InvalidateAllInternedSheetSets();
-                                               }
-                                               else
-                                               {
-                                                   // Hot reload: update the existing stylesheet object in-place so removed
-                                                   // properties/rules revert correctly and precedence stays stable.
-                                                   if (itS->second)
-                                                   {
-                                                       *(itS->second) = sheet;
-                                                   }
-                                                   // Defensive: ensure the handle is attached globally (without reordering).
-                                                   const Stylesheet* ptr = itS->second.get();
-                                                   auto it = std::find_if(m_GlobalStylesheets.begin(), m_GlobalStylesheets.end(),
-                                                                          [&](const StylesheetHandle& existing) { return existing && existing.get() == ptr; });
-                                                   if (it == m_GlobalStylesheets.end())
-                                                   {
-                                                       m_GlobalStylesheets.push_back(itS->second);
-                                                   }
-                                                   NotifyStylesheetContentChanged();
-                                                   MarkStyleDirtyAll();
-                                               }
-                                           }); });
-    handle.OnFailure([dispatcher, pathCopy](const JobSystem::String& err)
-                     {
-                         dispatcher->Post([pathCopy, err]()
-                                          { Logger::Log::Warning("UI: Async stylesheet parse failed for '{}': {}", pathCopy, err); }); });
 }
 
 void UIManager::AddStylesheet(const StylesheetHandle& sheet)
@@ -1283,7 +1041,6 @@ void UIManager::SetRoot(std::unique_ptr<UIElement> root)
     m_Hovered = nullptr;
     m_HoveredInstanceId = 0;
     m_MouseCaptured = false;
-    m_CaptureElement = nullptr;
     m_CaptureInstanceId = 0;
     m_CaptureId.clear();
     // A whole-tree replace is a structural change: consumers that trust the
@@ -1412,7 +1169,6 @@ void UIManager::ClearHover()
     m_Hovered = nullptr;
     m_HoveredInstanceId = 0;
     m_MouseCaptured = false;
-    m_CaptureElement = nullptr;
     m_CaptureInstanceId = 0;
     m_CaptureId.clear();
 
@@ -1440,7 +1196,7 @@ void UIManager::ClearHoverForSubtree(UIElement* subtreeRoot)
             // ListView::UnbindCell unbinding a pooled cell, while the
             // captured element (e.g. the scrollbar being dragged) typically
             // lives OUTSIDE the subtree. Calling the full ClearHover() would
-            // wipe m_MouseCaptured/m_CaptureElement and silently terminate an
+            // wipe m_MouseCaptured and silently terminate an
             // active drag the moment the cursor moves over a recycled cell.
             UIElement* prev = m_Hovered;
             m_Hovered = nullptr;
@@ -1549,9 +1305,9 @@ void UIManager::SetExternalTexture(std::string_view name, Rendering::TextureHand
     // Remove from the RenderGraph map if present (device texture takes precedence).
     if (auto itRg = m_ExternalRGRegistrations.find(name); itRg != m_ExternalRGRegistrations.end())
     {
-        m_ExternalRGRegistrations.erase(itRg);
+        m_RemovedRGRegistrationName = m_ExternalRGRegistrations.extract(itRg).first;
         if (auto itPub = m_ExternalRGPublished.find(name); itPub != m_ExternalRGPublished.end())
-            m_ExternalRGPublished.erase(itPub);
+            m_RemovedRGPublicationName = m_ExternalRGPublished.extract(itPub).first;
     }
 
     // Elements that referenced this key before it resolved have cached
@@ -1591,7 +1347,11 @@ void UIManager::SetExternalTextureRG(std::string_view name, uint32_t width, uint
     if (it != m_ExternalRGRegistrations.end())
         it->second = ExternalRGRegistration{width, height, space};
     else
-        m_ExternalRGRegistrations.emplace(std::string(name), ExternalRGRegistration{width, height, space});
+    {
+        m_RemovedRGRegistrationName.assign(name);
+        m_ExternalRGRegistrations.emplace(std::move(m_RemovedRGRegistrationName),
+                                          ExternalRGRegistration{width, height, space});
+    }
     MarkPrimitivesNeedRegen(PrimitiveRegenCause::TextureSlots);
 }
 
@@ -1604,7 +1364,10 @@ void UIManager::PublishExternalTextureRG(std::string_view name,
     // stale incarnation of this one. Main-thread only (declaration scope).
     auto it = m_ExternalRGPublished.find(name);
     if (it == m_ExternalRGPublished.end())
-        it = m_ExternalRGPublished.emplace(std::string(name), PublishedRGTexture{}).first;
+    {
+        m_RemovedRGPublicationName.assign(name);
+        it = m_ExternalRGPublished.emplace(std::move(m_RemovedRGPublicationName), PublishedRGTexture{}).first;
+    }
     it->second.TexId = tex.Id;
     it->second.For.Stamp(frame);
 }
@@ -1636,11 +1399,11 @@ void UIManager::RemoveExternalTexture(std::string_view name)
     }
     if (auto itRg = m_ExternalRGRegistrations.find(name); itRg != m_ExternalRGRegistrations.end())
     {
-        m_ExternalRGRegistrations.erase(itRg);
+        m_RemovedRGRegistrationName = m_ExternalRGRegistrations.extract(itRg).first;
         removed = true;
     }
     if (auto itPub = m_ExternalRGPublished.find(name); itPub != m_ExternalRGPublished.end())
-        m_ExternalRGPublished.erase(itPub);
+        m_RemovedRGPublicationName = m_ExternalRGPublished.extract(itPub).first;
     if (removed)
         MarkPrimitivesNeedRegen(PrimitiveRegenCause::TextureSlots);
     static const bool s_Log = []() -> bool

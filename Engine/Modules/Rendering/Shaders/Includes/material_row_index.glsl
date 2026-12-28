@@ -2,7 +2,7 @@
 //
 // The binding's range is exactly the rows MaterialSystem::PackMaterialSSBO
 // published for this frame. When the whole material table does not fit the
-// per-frame ring slot, that frame publishes the single zero-filled fallback
+// per-frame ring slot, that frame publishes the single defaults-filled fallback
 // row instead — so a per-instance materialIndex can point past the binding,
 // and neither backend enables robust buffer access. Clamping collapses every
 // draw onto the fallback row for that one frame; without it the fetch is a GPU

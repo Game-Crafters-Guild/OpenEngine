@@ -4,6 +4,7 @@
 
 #include "Assets/AssetManager.h"
 #include "Assets/BinaryAsset.h"
+#include "Assets/SourceAssetSaveFailure.h"
 #include <gtest/gtest.h>
 
 #include "ECS/Reflection.h"
@@ -16,6 +17,10 @@
 #include "Particles/Assets/ParticleStackAsset.h"
 #include "Particles/ParticleProcessor/ParticleProcessorRegistry.h"
 #include "Particles/ParticleStack/ParticleStackAuthoring.h"
+#include "Particles/Processors/ParticlePropertyProcessor.h"
+#include "SceneViewNoticeRecorder.h"
+#include "ScopedReadOnlyFile.h"
+#include "TestTempDir.h"
 #include "UI/Controls/FloatField.h"
 #include "UI/Controls/Foldout.h"
 #include "UI/Controls/Label.h"
@@ -33,6 +38,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -42,9 +48,17 @@ struct WindParameters
 {
     float Strength = 1.0f;
 };
+
+// As large as the parameters of a color, so that a write meant for those stays inside the block.
+struct WideParameters
+{
+    float Strength = 1.0f;
+    GameEngine::Particles::ParticlePropertyParameters Rest;
+};
 } // namespace ParticleStackInspectorTestTypes
 
 GE_REFLECT(ParticleStackInspectorTestTypes::WindParameters, Strength);
+GE_REFLECT(ParticleStackInspectorTestTypes::WideParameters, Strength);
 
 using namespace GameEngine;
 using namespace GameEngine::Particles;
@@ -65,13 +79,14 @@ void ExecuteWind(ParticleProcessorContext& context)
         velocities[index].x += push;
 }
 
-void RegisterWindProcessor()
+template <typename Parameters = ParticleStackInspectorTestTypes::WindParameters>
+void RegisterWindProcessor(const char* id = "test.wind", const char* name = "Test Wind")
 {
-    if (ParticleProcessorRegistry::Find("test.wind"))
+    if (ParticleProcessorRegistry::Find(id))
         return;
     ParticleProcessorDescriptor descriptor;
-    descriptor.Id = "test.wind";
-    descriptor.DisplayName = "Test Wind";
+    descriptor.Id = id;
+    descriptor.DisplayName = name;
     descriptor.Description = "Pushes particles along X";
     descriptor.IconClass = "particle-choice-noise";
     descriptor.Category = "Tests";
@@ -80,7 +95,7 @@ void RegisterWindProcessor()
     descriptor.Reads = ChannelBits(ParticleChannel::Velocity);
     descriptor.Writes = ChannelBits(ParticleChannel::Velocity);
     descriptor.Execute = ExecuteWind;
-    BindParticleParameters<ParticleStackInspectorTestTypes::WindParameters>(descriptor, kWindFields);
+    BindParticleParameters<Parameters>(descriptor, kWindFields);
     ParticleProcessorRegistry::Register(descriptor);
 }
 
@@ -290,6 +305,58 @@ TEST(ParticleStackInspector, AColourChannelEditShowsTheStoredColourBesideItsSwat
     std::filesystem::remove(file);
 }
 
+// A new processor can get the number of a removed one. An open color window of the removed one writes nothing into it.
+TEST(ParticleStackInspector, AColorWindowDoesNotWriteIntoAnotherProcessorWithTheSameNumber)
+{
+    RegisterParticleStackInspector();
+    RegisterWindProcessor<ParticleStackInspectorTestTypes::WideParameters>("test.wide", "Test Wide");
+    const TestUtils::ScopedTempDir folder{TestUtils::MakeUniqueTempDirectory("ge_particle_stack_color_number")};
+    const auto file = folder.Path() / "Sparks.particlestack";
+    std::ofstream(file, std::ios::binary)
+        << R"({"version":1,"entryPhase":1,"lifetime":2,"phases":[{"id":1,"label":"Spawn","processors":[)"
+        << R"({"type":"emitRate","id":2,"stage":"emission"},)"
+        << R"({"type":"property","id":3,"label":"Tint","stage":"birth","parameters":)"
+        << R"({"target":"color","operation":"set","value":[{"mode":"constant","value":0.55},)"
+        << R"({"mode":"constant","value":0.55},{"mode":"constant","value":0.55},{"mode":"constant","value":1}]}}]}]})";
+    ParticleStackAsset asset(GUID::Generate(), file);
+    ASSERT_TRUE(asset.Load());
+
+    Editor::UndoRedoService undo;
+    UIElement root;
+    std::optional<ColorPickerCallbacks> window;
+    InspectorContext context{};
+    context.Parent = &root;
+    context.Object = &asset;
+    context.Undo = &undo;
+    context.OpenColorPickerWindow = [&window](std::uint32_t, float, ColorPickerCallbacks callbacks)
+    { window = std::move(callbacks); };
+    auto* inspector = InspectorRegistry::Get().TryGetAssetInspector(AssetType::ParticleStack);
+    ASSERT_NE(inspector, nullptr);
+    (*inspector)(context);
+    Label* color = FindUnder<Label>(root, HasText, "(0.55, 0.55, 0.55) \xC2\xB7 Alpha 1.00");
+    ASSERT_NE(color, nullptr);
+    UIEvent press{};
+    press.Id = kEventMouseDown;
+    press.Button = 0;
+    color->DispatchEvent(press);
+    ASSERT_TRUE(window) << "control: the swatch opens the window";
+    window->onValueChanging(0xFFFF0000u, 1.0f);
+    ASSERT_NE(asset.Compiled()->Document.get(), asset.Document()) << "control: the window shows a preview";
+
+    ParticleInspectors::ParticleStackEditor editor(asset, nullptr, &undo, {});
+    editor.Commit("Remove Processor", [](StackDocument& document) { RemoveProcessor(document, 3); }, true);
+    const ParticleProcessorInstance added = MakeProcessorInstance(*ParticleProcessorRegistry::Find("test.wide"));
+    uint32 id = 0;
+    std::string error;
+    editor.Commit("Add Processor", [&](StackDocument& document) { AddProcessor(document, 1, added, id, error); }, true);
+    ASSERT_EQ(id, 3u) << "control: the new processor has the number of the removed one";
+    EXPECT_EQ(FindProcessor(*asset.Compiled()->Document, 3)->Parameters, added.Parameters)
+        << "the preview of the removed processor writes into the new one";
+    window->onApply(0xFFFF0000u, 1.0f);
+    EXPECT_EQ(FindProcessor(*asset.Document(), 3)->Parameters, added.Parameters)
+        << "Apply writes the color into another processor";
+}
+
 // The emitter inspector says why an emitter emits nothing: a reference no asset carries is missing,
 // not loading forever.
 TEST(ParticleStackInspector, AStackReferenceNoAssetCarriesIsMissing)
@@ -352,6 +419,142 @@ TEST(ParticleStackInspector, AnUndoOutlivesTheStackObjectItEdited)
     EXPECT_FLOAT_EQ(FindProcessor(*reloaded->Document(), 3)->Params<ParticleStackInspectorTestTypes::WindParameters>().Strength,
                     2.5f);
     std::filesystem::remove(file);
+}
+
+// An edit saves the stack by a new file in place of the old one and never writes into the old file, so a save that
+// fails keeps the stack whole. A hard link to the old file keeps its bytes.
+TEST(ParticleStackInspector, AnEditReplacesTheStackFileAndDoesNotWriteIntoIt)
+{
+    RegisterWindProcessor();
+    const std::string source =
+        R"({"version":1,"entryPhase":1,"lifetime":2,"phases":[{"id":1,"label":"Spawn","processors":[)"
+        R"({"type":"emitRate","id":2,"stage":"emission"},)"
+        R"({"type":"test.wind","id":3,"label":"Gust","stage":"update","parameters":{"strength":2.5}}]}]})";
+    const auto folder = std::filesystem::temp_directory_path() / "ge_particle_stack_replace";
+    std::error_code ec;
+    std::filesystem::remove_all(folder, ec);
+    std::filesystem::create_directories(folder);
+    const auto file = folder / "Sparks.particlestack";
+    std::ofstream(file, std::ios::binary) << source;
+    std::filesystem::create_hard_link(file, folder / "Sparks.link");
+    AssetManager assets;
+    const GUID guid = GUID::Generate();
+    auto edited = std::make_shared<ParticleStackAsset>(guid, file);
+    ASSERT_TRUE(edited->Load());
+    assets.RegisterLoadedAsset(guid, edited);
+
+    {
+        ParticleInspectors::ParticleStackEditor editor(*edited, &assets, nullptr, {});
+        editor.Commit("Set Gust", SetGustToFour, false);
+    }
+    EXPECT_FLOAT_EQ(StoredStrength(file), 4.0f);
+    EXPECT_EQ(ReadFile(folder / "Sparks.link"), source);
+    assets.UnregisterLoadedAsset(guid);
+    std::filesystem::remove_all(folder, ec);
+}
+
+// A color picker or a list of the rows holds the editor after another selection, and the stack is unloaded then.
+TEST(ParticleStackInspector, AnEditorKeepsItsStackInMemory)
+{
+    AssetManager assets;
+    const GUID guid = GUID::Generate();
+    auto edited = std::make_shared<ParticleStackAsset>(guid, "Sparks.particlestack");
+    assets.RegisterLoadedAsset(guid, edited);
+    const WeakPtr<ParticleStackAsset> alive = edited;
+    {
+        const ParticleInspectors::ParticleStackEditor editor(*edited, &assets, nullptr, {});
+        edited.reset();
+        assets.UnregisterLoadedAsset(guid);
+        EXPECT_FALSE(alive.expired());
+    }
+    EXPECT_TRUE(alive.expired());
+}
+
+// An undo writes the stack as it was by a new file in place of the edited one and never writes into the edited
+// file, so an undo that fails keeps the stack whole. A hard link to the edited file keeps its bytes.
+TEST(ParticleStackInspector, AnUndoReplacesTheStackFileAndDoesNotWriteIntoIt)
+{
+    RegisterWindProcessor();
+    const char* source =
+        R"({"version":1,"entryPhase":1,"lifetime":2,"phases":[{"id":1,"label":"Spawn","processors":[)"
+        R"({"type":"emitRate","id":2,"stage":"emission"},)"
+        R"({"type":"test.wind","id":3,"label":"Gust","stage":"update","parameters":{"strength":2.5}}]}]})";
+    const auto folder = std::filesystem::temp_directory_path() / "ge_particle_stack_undo_replace";
+    std::error_code ec;
+    std::filesystem::remove_all(folder, ec);
+    std::filesystem::create_directories(folder);
+    const auto file = folder / "Sparks.particlestack";
+    std::ofstream(file, std::ios::binary) << source;
+    AssetManager assets;
+    const GUID guid = GUID::Generate();
+    auto edited = std::make_shared<ParticleStackAsset>(guid, file);
+    ASSERT_TRUE(edited->Load());
+    assets.RegisterLoadedAsset(guid, edited);
+    Editor::UndoRedoService undo;
+    {
+        ParticleInspectors::ParticleStackEditor editor(*edited, &assets, &undo, {});
+        editor.Commit("Set Gust", SetGustToFour, false);
+    }
+    const std::string editedBytes = ReadFile(file);
+    std::filesystem::create_hard_link(file, folder / "Sparks.link");
+
+    undo.Undo();
+    EXPECT_FLOAT_EQ(StoredStrength(file), 2.5f);
+    EXPECT_EQ(ReadFile(folder / "Sparks.link"), editedBytes);
+
+    // A pull changes the file after the undo: neither Redo nor an edit of the old stack writes over it.
+    const std::string pulled = ReadFile(file) + "\n";
+    std::ofstream(file, std::ios::binary) << pulled;
+    ParticleInspectors::ParticleStackEditor(*edited, &assets, &undo, {}).Commit("Set Gust", SetGustToFour, false);
+    EXPECT_EQ(ReadFile(file), pulled) << "the edit wrote over the pull";
+    EXPECT_FLOAT_EQ(StoredStrength(file), 2.5f);
+    ASSERT_EQ(edited->Reload(), ReloadOutcome::Reloaded);
+    undo.Redo();
+    EXPECT_EQ(ReadFile(file), pulled) << "Redo wrote over the pull";
+    assets.UnregisterLoadedAsset(guid);
+    std::filesystem::remove_all(folder, ec);
+}
+
+// An edit whose save fails keeps the file and the loaded stack as they were, takes no undo step, and says so once in
+// the Editor with the file and the fix.
+TEST(ParticleStackInspector, AnEditThatCannotBeSavedIsNotKeptAndSaysSo)
+{
+    RegisterWindProcessor();
+    const std::string source =
+        R"({"version":1,"entryPhase":1,"lifetime":2,"phases":[{"id":1,"label":"Spawn","processors":[)"
+        R"({"type":"emitRate","id":2,"stage":"emission"},)"
+        R"({"type":"test.wind","id":3,"label":"Gust","stage":"update","parameters":{"strength":2.5}}]}]})";
+    const auto folder = std::filesystem::temp_directory_path() / "ge_particle_stack_refused";
+    std::error_code ec;
+    std::filesystem::remove_all(folder, ec);
+    std::filesystem::create_directories(folder);
+    const auto file = folder / "Sparks.particlestack";
+    std::ofstream(file, std::ios::binary) << source;
+    AssetManager assets;
+    const GUID guid = GUID::Generate();
+    auto edited = std::make_shared<ParticleStackAsset>(guid, file);
+    ASSERT_TRUE(edited->Load());
+    assets.RegisterLoadedAsset(guid, edited);
+    Editor::UndoRedoService undo;
+    Editor::TestStubs::SceneViewNoticeCount() = 0;
+    Editor::TestStubs::LastSceneViewNotice().clear();
+    {
+        const TestUtils::ScopedReadOnlyFile readOnly(file);
+        ParticleInspectors::ParticleStackEditor editor(*edited, &assets, &undo, {});
+        editor.Commit("Set Gust", SetGustToFour, false);
+    }
+    Editor::NoteSourceAssetSaved(file);
+
+    EXPECT_EQ(undo.GetUndoCount(), 0u);
+    EXPECT_EQ(ReadFile(file), source);
+    EXPECT_FLOAT_EQ(FindProcessor(*edited->Document(), 3)->Params<ParticleStackInspectorTestTypes::WindParameters>().Strength,
+                    2.5f);
+    EXPECT_EQ(Editor::TestStubs::SceneViewNoticeCount(), 1u);
+    const std::string& notice = Editor::TestStubs::LastSceneViewNotice();
+    EXPECT_NE(notice.find("Particle Stack: cannot write"), std::string::npos) << notice;
+    EXPECT_NE(notice.find("Make the file writable"), std::string::npos) << notice;
+    assets.UnregisterLoadedAsset(guid);
+    std::filesystem::remove_all(folder, ec);
 }
 
 // A Flags parameter (the event processor's Inherit) is one MaskField row: a click on an option turns that
@@ -426,12 +629,13 @@ TEST(ParticleStackInspector, EachParameterGestureIsItsOwnUndoStep)
     Editor::UndoRedoService undo;
     ParticleInspectors::ParticleStackEditor editor(asset, nullptr, &undo, {});
     editor.Preview("Set Gust", SetGustToFour);
-    editor.FinishPreview();
-    editor.Preview("Set Gust", [](StackDocument& document)
+    editor.Commit("Set Gust", SetGustToFour, false);
+    const auto setGustToSix = [](StackDocument& document)
     {
         FindProcessor(document, 3)->Params<ParticleStackInspectorTestTypes::WindParameters>().Strength = 6.0f;
-    });
-    editor.FinishPreview();
+    };
+    editor.Preview("Set Gust", setGustToSix);
+    editor.Commit("Set Gust", setGustToSix, false);
     EXPECT_EQ(undo.GetHistoryNodes().size(), 2u);
     EXPECT_EQ(undo.GetUndoCount(), 2u);
     undo.Undo();

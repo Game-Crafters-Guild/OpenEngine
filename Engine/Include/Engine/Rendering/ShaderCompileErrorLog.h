@@ -77,11 +77,8 @@ class ShaderCompileErrorLog
     // (renamed or deleted): its entries describe an identity nothing can
     // recompile, so they would otherwise outlive the file forever.
     //
-    // Entries carry whatever casing their producer held (the registry's
-    // case-folded metadata path on the compile path; on-disk casing from
-    // synthetic builds) while purge callers pass the on-disk path, so both
-    // sides are reduced to the registry's canonical key at compare time —
-    // no producer or caller can regress the match by picking the other form.
+    // Entries carry whatever casing their producer held, so both sides are
+    // reduced to the registry's canonical key at compare time.
     void RemoveMaterialAsset(const std::filesystem::path& materialPath)
     {
         const std::string key = AssetPaths::NormalizeForRegistryKey(materialPath);

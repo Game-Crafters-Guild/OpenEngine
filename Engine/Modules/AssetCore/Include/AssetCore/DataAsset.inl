@@ -2,6 +2,7 @@
 
 #include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
+#include "Types/PathUtils.h"
 
 #include <string>
 #include <string_view>
@@ -16,7 +17,7 @@ bool DataAsset<TData>::Load()
     ByteBuffer bytes;
     if (!ReadFileBytesShared(GetPath(), bytes))
     {
-        Logger::Log::Error("{} '{}' could not be read", DataAssetFormat<TData>::kNoun, GetPath().string());
+        Logger::Log::Error("{} '{}' could not be read", DataAssetFormat<TData>::kNoun, PathToNativeUtf8(GetPath()));
         SetState(AssetState::Failed);
         return false;
     }
@@ -68,7 +69,7 @@ std::shared_ptr<const TData> DataAsset<TData>::ParseBytes(std::span<const uint8>
     std::string error;
     if (!DataAssetFormat<TData>::Parse(data, *parsed, error))
     {
-        Logger::Log::Error("{} '{}' was not loaded: {}", DataAssetFormat<TData>::kNoun, GetPath().string(), error);
+        Logger::Log::Error("{} '{}' was not loaded: {}", DataAssetFormat<TData>::kNoun, PathToNativeUtf8(GetPath()), error);
         return nullptr;
     }
     // A data type with a StableId takes the GUID of the asset that loaded it.

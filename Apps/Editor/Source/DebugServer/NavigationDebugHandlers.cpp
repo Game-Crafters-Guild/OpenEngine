@@ -235,7 +235,7 @@ json HandleFindPath(const EditorDebugServer::RequestContext& ctx)
     const auto& surface = *world->GetComponent<Components::NavigationSurface>(surfaceEntity);
     const std::string bakeStatus = Navigation::FormatBakeStatus(surface);
     const Pathfinding::NavMapHandle map = PathfindingECS::ResolveNavigationSurfaceMap(*world, surface);
-    if (surface.BakePhase != Components::NavigationBakePhase::Baked || !map.IsValid())
+    if (!surface.MapHoldsBake || !map.IsValid())
         return Editor::RefuseRequest("The surface on entity " + surfaceEntity.ToString() +
                                      " is not baked: " + bakeStatus);
 
@@ -289,7 +289,7 @@ const char* SourcePolicyName(Components::NavigationSourcePolicy policy)
     return "Auto";
 }
 
-// The name a source lists under. A mesh with no model is one a recipe or a script generated: when its
+// The name a source lists under. A mesh with no model is one a recipe generated: when its
 // parent has a name, the parent's name comes first ("Harbor Road / Section 0"), because many chunks
 // share one name.
 std::optional<std::string> SourceDisplayName(ECS::World& world, const Navigation::BakeSource& source)

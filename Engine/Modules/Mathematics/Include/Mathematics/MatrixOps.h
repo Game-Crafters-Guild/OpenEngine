@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <type_traits>
 
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
@@ -159,6 +161,44 @@ inline Matrix4x4 Inverse(const Matrix4x4& m)
 inline Matrix3x3 Inverse(const Matrix3x3& m)
 {
     return Matrix3x3(glm::inverse(m.GetGLM()));
+}
+
+/// True when `first` and `second` hold the same bits: a matrix, a vector or a quaternion that a still pose writes
+/// again. No tolerance: -0 and 0 differ, and a NaN equals the same NaN.
+template <typename Value>
+    requires std::is_trivially_copyable_v<Value>
+inline bool SameBits(const Value& first, const Value& second)
+{
+    return std::memcmp(&first, &second, sizeof(Value)) == 0;
+}
+
+/// The rotation of the polar decomposition m = rotation * stretch: the orthogonal matrix closest to `m` in the
+/// Frobenius norm. It does not depend on the order of the axes, so a sheared matrix keeps no turn from its shear.
+/// det(rotation) has the sign of det(m), so a mirroring `m` gives a mirroring rotation. A singular `m` gives the identity.
+inline Matrix3x3 PolarDecompose(const Matrix3x3& m)
+{
+    constexpr float kMinDeterminant = 1e-12f;
+    constexpr int kMaxIterations = 32;
+    constexpr float kConverged = 1e-7f;
+    const glm::mat3& source = m.GetGLM();
+    if (std::abs(glm::determinant(source)) < kMinDeterminant)
+        return Matrix3x3::Identity();
+    // Newton's iteration R <- (R + R^-T) / 2 converges to the orthogonal polar factor for any non-singular start.
+    glm::mat3 estimate = source;
+    for (int iteration = 0; iteration < kMaxIterations; ++iteration)
+    {
+        const glm::mat3 next = 0.5f * (estimate + glm::transpose(glm::inverse(estimate)));
+        float change = 0.0f;
+        for (int column = 0; column < 3; ++column)
+        {
+            const glm::vec3 step = next[column] - estimate[column];
+            change += glm::dot(step, step);
+        }
+        estimate = next;
+        if (change < kConverged * kConverged)
+            break;
+    }
+    return Matrix3x3(estimate);
 }
 
 /// True when the bottom row of `m` (m[0..3][3]: elements 3, 7, 11 and 15 of the column-major floats) is 0, 0, 0, 1

@@ -2,8 +2,8 @@
 #include <string>
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/Pipeline/PipelineTypes.h"
-#include "Rendering/Materials/ReflectionCache.h"
 #include "Rendering/Materials/MaterialBuilder.h"
+#include "Rendering/Materials/Shader/ShaderMeta.h"
 
 namespace GameEngine { namespace Rendering {
 

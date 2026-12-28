@@ -5,7 +5,7 @@
 #include "DebugServer/EditorDebugServer.h"
 #include "ECS/World.h"
 #include "Serialization/JsonMath.h"
-#include "WindECS/Systems/SceneWindSystem.h"
+#include "Engine/Rendering/WindField.h"
 
 #include <algorithm>
 #include <string>
@@ -66,7 +66,7 @@ json SampleWind(const EditorDebugServer::RequestContext& request)
     if (!world)
         return Editor::RefuseRequest("No world available");
 
-    const Wind::WindQuery query = WindECS::SceneWindQuery(*world);
+    const auto query = Engine::Renderer::WindField::Read(*world);
     json samples = json::array();
     for (const json& point : points)
     {
@@ -74,14 +74,16 @@ json SampleWind(const EditorDebugServer::RequestContext& request)
                                                   point[2].get<double>()};
         const Wind::WindSample mean = query.SampleMean(position);
         const Mathematics::Vector3 now = query.SampleNow(position);
+        const Mathematics::Vector3F64 globalTravel = query.SampleGlobalTravel(position);
         samples.push_back(json{{"point", json::array({position.X, position.Y, position.Z})},
                                {"mean", Serialization::ToJson(mean.Velocity)},
                                {"meanSpeed", mean.Velocity.Length()},
                                {"gustiness", mean.Gustiness},
                                {"now", Serialization::ToJson(now)},
-                               {"nowSpeed", now.Length()}});
+                               {"nowSpeed", now.Length()},
+                               {"globalTravel", json::array({globalTravel.X, globalTravel.Y, globalTravel.Z})}});
     }
-    return json{{"wind", DescribeSettings(query)}, {"samples", std::move(samples)}};
+    return json{{"wind", DescribeSettings(query.Profile())}, {"samples", std::move(samples)}};
 }
 
 } // namespace

@@ -115,7 +115,7 @@ public:
     /// Stores `effortId` for `providerId`; an id outside EffortChoices() is ignored.
     static void SetEffort(std::string_view providerId, std::string_view effortId);
     /// Counts the changes of a stored model or effort and of an answered model in this
-    /// process, so the panel's model button follows a choice made on the settings page
+    /// process, so the panel's provider button follows a choice made on the settings page
     /// and names the model that answered.
     static uint64_t ModelGeneration();
 

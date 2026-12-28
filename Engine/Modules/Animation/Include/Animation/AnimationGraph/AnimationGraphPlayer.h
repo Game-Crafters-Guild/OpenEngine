@@ -92,6 +92,8 @@ struct AnimationGraphPlayer
     void Evaluate(EvaluationContext& ctx, AnimationPose& outPose)
     {
         ctx.Parameters = &Parameters;
+        outPose.RootTravel = Mathematics::Vector3();
+        outPose.RootTurn = 0.0f;
         if (RootNode)
             RootNode->Evaluate(ctx, outPose);
         else

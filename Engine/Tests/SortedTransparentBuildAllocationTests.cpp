@@ -1,14 +1,19 @@
 // The sorted transparent per-view build on a real device: once the view's retained staging has
-// grown, a frame's build takes nothing from the heap (its working sets live in a ScratchScope); and
-// the Scene View's build leaves out a pane its eye hides.
+// grown, a frame's build takes nothing from the heap (its working sets live in a ScratchScope);
+// the Scene View's build leaves out a pane its eye hides; and the build stages its records in
+// the order of their instances, whatever their order in the view.
 
 #include "ExtractionHarness.h"
+#include "RenderServicesTestAccess.h"
 
 #include "Components/SceneViewHidden.h"
 #include "Memory/AllocationCountScope.h"
 #include "Rendering/Core/GPUScene.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <span>
+#include <vector>
 
 namespace GameEngine::Testing::ExtractionFastPath
 {
@@ -35,7 +40,7 @@ Material* RegisterBlendMaterial(ExtractionHarness& h, const GUID& guid, const ch
     return material;
 }
 
-using SortedTransparentBuildAllocationTest = ExtractionFastPathTest;
+using SortedTransparentBuildAllocationTest = ExtractionFrameLoopTest;
 
 TEST_F(SortedTransparentBuildAllocationTest, SortedTransparencyAllocatesNothingPerViewAfterWarmup)
 {
@@ -122,6 +127,62 @@ TEST_F(SortedTransparentBuildAllocationTest, TheSceneViewLeavesOutAPaneItsEyeHid
     scene->EndFrame();
     m_Device->Present();
     m_Device->WaitForIdle();
+}
+
+// One device frame that builds the batch keys and the sorted transparent records of the view, and
+// returns the instances of the staged records. With no `records`, the extraction submits the frame.
+std::vector<uint32_t> StageSortedTransparents(ExtractionHarness& h, Rendering::IDevice& device,
+                                              std::span<const WorldSubmissionRecord> records)
+{
+    Rendering::GPUScene* scene = h.rs.GetGPUScene();
+    if (!device.BeginFrame())
+        return {};
+    scene->AdvanceFrameSlot();
+    h.rs.BeginWorldDrawFrame();
+    if (records.empty())
+        h.StepFrame();
+    else
+        h.rs.SubmitWorldSubmissions(records);
+    h.rs.BuildWorldBatchKeys();
+    scene->FlushGPUBuffers();
+    h.rs.BuildSortedTransparentForView(h.viewId);
+    std::vector<uint32_t> staged = RenderServicesTestAccess::SortedTransparentInstancesOf(h.rs, h.viewId);
+    scene->EndFrame();
+    device.Present();
+    return staged;
+}
+
+// The order of the records in a view is not defined between record sets, so the build stages its
+// records in the order of their instances: panes at one view depth draw in the same order when
+// their records change places in the view.
+TEST_F(SortedTransparentBuildAllocationTest, RecordsStageInInstanceOrderWhateverTheirOrderInTheView)
+{
+    ExtractionHarness h;
+    ASSERT_TRUE(h.Initialize(m_Device.get(), /*fastPath=*/true));
+    if (!m_Device->GetCapabilities().supportsBufferDeviceAddress)
+        GTEST_SKIP() << "the sorted transparent path needs buffer device addresses";
+
+    const GUID glass = FixedGuid(0x44);
+    ASSERT_NE(RegisterBlendMaterial(h, glass, "Glass", 1u), nullptr);
+    h.materialGuid = glass;
+    for (int i = 0; i < 3; ++i)
+        h.SpawnRenderable(-0.4f + 0.4f * static_cast<float>(i), 0.0f, 0.5f);
+
+    const std::vector<uint32_t> extracted = StageSortedTransparents(h, *m_Device, {});
+    ASSERT_EQ(extracted.size(), 3u) << "the extraction stages the three panes";
+    std::vector<WorldSubmissionRecord> reversed;
+    for (const WorldSubmissionRecord& record : h.rs.GetWorldDrawBuilder().GetSubmissions(h.viewId))
+    {
+        if (record.material)
+            reversed.push_back(record);
+    }
+    std::reverse(reversed.begin(), reversed.end());
+    ASSERT_EQ(reversed.size(), 3u);
+
+    const std::vector<uint32_t> fromReversed = StageSortedTransparents(h, *m_Device, reversed);
+    m_Device->WaitForIdle();
+    EXPECT_EQ(fromReversed, extracted);
+    EXPECT_TRUE(std::is_sorted(extracted.begin(), extracted.end()));
 }
 
 } // namespace

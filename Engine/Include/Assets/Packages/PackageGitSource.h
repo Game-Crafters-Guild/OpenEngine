@@ -39,6 +39,11 @@ bool TryParseGitPackageSpec(const std::string& name,
                             GitPackageSpec& out,
                             std::string& outError);
 
+// Why git cannot take `ref` as a ref name or commit id, or empty when it can.
+// A leading '-' would reach git as an option. The other rules are those of
+// git check-ref-format, except that a name with one level is allowed.
+std::string_view GitRefRefusal(std::string_view ref);
+
 // Global immutable package cache root: %LOCALAPPDATA%/GameEngine/PackageCache
 // on Windows, ~/.cache/GameEngine/PackageCache elsewhere. Overridable via the
 // GE_PACKAGE_CACHE_DIR environment variable (tests, CI). Entries are populated
@@ -61,14 +66,14 @@ std::string PackageCacheEntryName(std::string_view packageName,
 // original cacheRoot with the entry identity, keeping isolated caches separate.
 // Other desktop platforms use <cacheRoot>/.native. Both retain the layout
 // "<prefix8>-<fnv1a12(package identity)>/<fnv1a12(engine)>": a package retention
-// scope containing isolated Engine-build generations. Browser uses .derived
-// with a single package segment.
+// scope containing one generation for each engine version. Browser uses
+// .derived with a single package segment.
 //
-// `engineBuildId` (NativeScripting::EngineBuildIdentity) names the second
-// segment. Distinct builds must not share a generation: the cache root is
-// machine-global and its DLLs link against one specific Engine.dll.
+// `engineVersion` (the digits of NativeScripting::EngineInterface) names the
+// second segment. Two versions must not share a generation: the cache root is
+// machine-global, and a module fits the engine version that it was built for.
 std::filesystem::path PackageCacheDerivedNativeRoot(const std::filesystem::path& cacheRoot,
                                                     std::string_view entryName,
-                                                    std::string_view engineBuildId);
+                                                    std::string_view engineVersion);
 
 } // namespace GameEngine

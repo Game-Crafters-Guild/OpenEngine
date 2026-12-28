@@ -1,16 +1,13 @@
 #include "Assets/Polyhaven/PolyhavenService.h"
 
-#include "Logger/CallbackSink.h"
+#include "LogCapture.h"
 #include "Logger/Logger.h"
 
 #include <gtest/gtest.h>
 
-#include <atomic>
-#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
-#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -25,38 +22,6 @@ namespace
 constexpr std::string_view kSlug = "gameengine_thumbnail_cache_test";
 const std::string kPngBody("\x89PNG\r\n\x1a\n\0\0\0\rIHDR", 16);
 const std::string kWebpBody("RIFF\x8a\x13\0\0WEBPVP8X", 16);
-
-// Counts the warning lines that name kSlug. The logger owns the sink; only the callback is unregistered.
-class SlugWarningCounter
-{
-  public:
-    SlugWarningCounter()
-    {
-        Logger::Log::Initialize({Logger::LogLevel::Debug, false});
-        auto sink = std::make_unique<Logger::CallbackSink>();
-        m_Sink = sink.get();
-        Logger::Log::AddSink(std::move(sink));
-        m_CallbackId = m_Sink->RegisterCallback([this](const Logger::LogMessage& message) { Count(message); });
-    }
-    ~SlugWarningCounter() { m_Sink->UnregisterCallback(m_CallbackId); }
-
-    int Lines() const
-    {
-        Logger::Log::Flush();
-        return m_Count.load();
-    }
-
-  private:
-    void Count(const Logger::LogMessage& message)
-    {
-        if (message.Level == Logger::LogLevel::Warning && message.Message.find(kSlug) != std::string::npos)
-            ++m_Count;
-    }
-
-    Logger::CallbackSink* m_Sink = nullptr;
-    std::uint64_t m_CallbackId = 0;
-    std::atomic<int> m_Count{0};
-};
 
 std::string TestSlug(int index)
 {
@@ -191,7 +156,8 @@ TEST_F(PolyhavenThumbnailCacheTests, SlugThatIsNotPlainHasNoPathAndIsSkippedWith
     const std::string absoluteSlug = "C:/" + std::string(kSlug);
     EXPECT_TRUE(PolyhavenService::GetThumbnailPath(parentSlug).empty());
     EXPECT_TRUE(PolyhavenService::GetThumbnailPath(absoluteSlug).empty());
-    SlugWarningCounter warnings;
+    std::vector<std::string> warnings;
+    const TestLog::ScopedLogCapture capture(&warnings, Logger::LogLevel::Warning);
     int fetches = 0;
     const PolyhavenService::ThumbnailFetch countFetch = [&fetches](const std::string&)
     {
@@ -206,16 +172,19 @@ TEST_F(PolyhavenThumbnailCacheTests, SlugThatIsNotPlainHasNoPathAndIsSkippedWith
     ASSERT_EQ(result.pathAndLabels.size(), 1u);
     EXPECT_EQ(result.pathAndLabels[0].first, PolyhavenService::GetThumbnailPath(TestSlug(0)));
     EXPECT_EQ(fetches, 1);
-    EXPECT_EQ(warnings.Lines(), 1);
+    Logger::Log::Flush();
+    EXPECT_EQ(TestLog::CountLinesContaining(warnings, kSlug), 1u);
 }
 
 TEST_F(PolyhavenThumbnailCacheTests, ThumbnailsThatAreNotPngWarnOncePerBatch)
 {
-    SlugWarningCounter warnings;
+    std::vector<std::string> warnings;
+    const TestLog::ScopedLogCapture capture(&warnings, Logger::LogLevel::Warning);
 
     Materialize({Entry(0), Entry(1), Entry(2)}, Answering("image/webp", kWebpBody));
 
-    EXPECT_EQ(warnings.Lines(), 1);
+    Logger::Log::Flush();
+    EXPECT_EQ(TestLog::CountLinesContaining(warnings, kSlug), 1u);
 }
 
 } // namespace

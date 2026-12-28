@@ -1,8 +1,9 @@
 #include "SceneView/SplineTool/SplineTool.h"
 
 #include "Components/Spline/SplineComponent.h"
-#include "Components/Name.h"
+#include "Core/CpuProfiler.h"
 #include "EditorChangeNotifications.h"
+#include "UndoRedo/EntityComponentsEdit.h"
 #include "UndoRedo/Spline/SplinePointEdits.h"
 #include "UndoRedo/Spline/SplineUndoHelpers.h"
 #include "Scene/WorldSnapshotCommand.h"
@@ -11,6 +12,7 @@
 #include "ECS/Components.h"
 #include "ECS/ECS.h"
 #include "ECS/ECSTemplates.h"
+#include "Editor/Hierarchy/HierarchyOrdering.h"
 #include "Editor/Settings/SplineEditorSettings.h"
 #include "Logger/Logger.h"
 #include "Mathematics/BezierCurve.h"
@@ -25,7 +27,6 @@
 #include "Spline/SplineEvaluator.h"
 #include "Spline/SplineUtility.h"
 #include "SplineECS/SplineService.h"
-#include "SplineRecipes/SplineSurfaceConform.h"
 #include "Types/ColorUtils.h"
 #include "Types/FlatMap.h"
 #include "Editor/Entities/EntityDisplayName.h"
@@ -111,6 +112,16 @@ SplineSelection& SplineInteractionState::Selection()
     return m_Selection;
 }
 
+void SplineInteractionState::ClearSelection()
+{
+    const SplineSelection& selection = Selection();
+    if (!selection.Entity.IsValid() && selection.Controls.empty())
+        return;
+    m_Selection = {};
+    m_Hover = {};
+    m_SelectionChanged.Invoke();
+}
+
 SplineHover& SplineInteractionState::Hover()
 {
     Refresh();
@@ -161,6 +172,34 @@ Mathematics::Vector3 SplineCirclePlaneNormal(const GizmoRenderContext& context, 
     return Vector3(0.0f, 1.0f, 0.0f);
 }
 
+namespace
+{
+// A solid marker's half extent as a fraction of the marker's radius.
+constexpr float32 kSolidMarkerScale = 0.5f;
+
+GizmoMarkerShape SolidMarkerShape()
+{
+    return Editor::SplineEditorSettings::Get().GetControlRenderShape() == Editor::SplineControlRenderShape::Sphere
+               ? GizmoMarkerShape::Sphere
+               : GizmoMarkerShape::Cube;
+}
+
+bool DrawsSolidMarkers()
+{
+    return Editor::SplineEditorSettings::Get().GetControlRenderShape() != Editor::SplineControlRenderShape::Ring;
+}
+} // namespace
+
+float32 SplineControlMarkerWidth(float32 radius)
+{
+    return 2.0f * radius * (DrawsSolidMarkers() ? kSolidMarkerScale : 1.0f);
+}
+
+void SplineControlBatch::FlushSolids(GizmoRenderContext& context, const Color& color) const
+{
+    context.DrawMarkers(SolidMarkerShape(), Solids, color);
+}
+
 void DrawSplineControlMarker(GizmoRenderContext& context,
                              const GizmoPoint& pos,
                              float32 radius,
@@ -168,32 +207,22 @@ void DrawSplineControlMarker(GizmoRenderContext& context,
                              float32 thickness,
                              bool constantScreen,
                              bool smartDistance,
-                             std::vector<GizmoPoint>* ringBatch)
+                             SplineControlBatch* batch)
 {
-    switch (Editor::SplineEditorSettings::Get().GetControlRenderShape())
+    if (DrawsSolidMarkers())
     {
-    case Editor::SplineControlRenderShape::Sphere:
-        context.DrawSolidSphere(pos, radius * 0.5f, color);
-        break;
-    case Editor::SplineControlRenderShape::Cube:
-    {
-        const float halfExtent = radius * 0.5f;
-        context.DrawSolidBox(pos, Vector3(halfExtent, halfExtent, halfExtent), color);
-        break;
-    }
-    case Editor::SplineControlRenderShape::Ring:
-    default:
-    {
-        const Vector3 ringNormal = SplineCirclePlaneNormal(context, pos);
-        if (ringBatch)
-            AppendThickWireCircleTriangles(context, pos, ringNormal, radius, thickness,
-                                           constantScreen, smartDistance, *ringBatch);
+        const GizmoMarker marker{pos.FromRenderOrigin(), radius * kSolidMarkerScale};
+        if (batch)
+            batch->Solids.push_back(marker);
         else
-            DrawThickWireCircle(context, pos, ringNormal, radius, color, thickness,
-                                constantScreen, smartDistance);
-        break;
+            context.DrawMarkers(SolidMarkerShape(), {&marker, 1u}, color);
+        return;
     }
-    }
+    const Vector3 ringNormal = SplineCirclePlaneNormal(context, pos);
+    if (batch)
+        AppendThickWireCircle(pos, ringNormal, radius, thickness, constantScreen, smartDistance, batch->Lines);
+    else
+        DrawThickWireCircle(context, pos, ringNormal, radius, color, thickness, constantScreen, smartDistance);
 }
 
 namespace
@@ -265,6 +294,7 @@ Vector3 CenteredDiffTangent(const std::vector<Vector3>& pts, uint32 i)
 
 void SplineGizmo::Render(GizmoRenderContext& context)
 {
+    GE_CPU_PROFILE_SCOPE("Gizmo.SplineStroke");
     if (!m_Active)
         return;
 
@@ -492,11 +522,10 @@ void SplineTool::OnDeactivated()
     if (m_TransformTool)
         m_TransformTool->ClearExternalPointTarget();
     CancelStroke();
-    m_State->Selection() = SplineSelection{};
+    m_State->ClearSelection();
 }
 
-
-bool SplineTool::RaycastScene(const GizmoRay& ray, Vector3& outHit, ECS::EntityHandle* hitEntity)
+bool SplineTool::RaycastScene(const GizmoRay& ray, Vector3& outHit, bool mayWait, ECS::EntityHandle* hitEntity)
 {
     if (hitEntity)
         *hitEntity = {};
@@ -512,17 +541,19 @@ bool SplineTool::RaycastScene(const GizmoRay& ray, Vector3& outHit, ECS::EntityH
 
     const bool snapToMeshes = Editor::SplineEditorSettings::Get().GetSnapToMeshes();
 
-    // Generator output (paving, a road band) is rebuilt from its spline: the ray passes through
-    // it to the ground under it, as the recipes' conform ray does.
-    const std::vector<ECS::EntityHandle> ignore = SplineRecipes::CollectConformRayIgnoreList(*world);
-
     // No bounds fallback: a box is not a surface. A mesh with no CPU copy, or with its BVH still
     // building, gives no hit, and the ray lands on what is under it.
     Scene::PickOptions options;
     options.IncludeMeshes     = snapToMeshes;
     options.IncludePrimitives = snapToMeshes;
     options.IncludeTerrain    = true;
-    options.IgnoreEntities    = ignore;
+    // Generator output (paving, a road band) is rebuilt from its spline: the ray passes through
+    // it to the ground under it, as the recipes' conform ray does.
+    options.IncludeGenerated  = false;
+
+    options.WaitForSceneTlas = mayWait;
+    if (snapToMeshes && !mayWait && !m_SceneMeshes.Ready(*world))
+        return false;
 
     const auto pick = Editor::Picking::PickScene(mathRay, *world, options);
     if (pick.Hit)
@@ -603,6 +634,17 @@ Vector3 SplineTool::FromNetworkPoint(const Mathematics::WorldPosition& networkPo
     return networkPoint - m_Frame;
 }
 
+void SplineTool::OnFrame(std::chrono::steady_clock::time_point /*now*/)
+{
+    // The moves of a stroke or a drag read the scene's meshes from a tree that this keeps current.
+    const bool readsMeshes = (m_IsDrawingBrush || m_EditDragKind != 0) &&
+                             Editor::SplineEditorSettings::Get().GetSnapToMeshes();
+    if (readsMeshes)
+        m_SceneMeshes.RequestNext(m_State->World());
+    else
+        m_SceneMeshes.Stop();
+}
+
 void SplineTool::OnPointerEvent(const ScenePointerEvent& event)
 {
     // The tool's points are 32-bit offsets from the event's anchor: the anchor ray meets them.
@@ -613,6 +655,14 @@ void SplineTool::OnPointerEvent(const ScenePointerEvent& event)
         SyncTransformGizmoTarget();
         m_TransformTool->OnPointerEvent(event);
     }
+
+    // Update hover highlight on any mouse move (regardless of button).
+    if (event.phase == PointerPhase::Move && m_EditDragKind == 0)
+        UpdateHover(event);
+
+    // Only a press, a stroke and a release read the ground.
+    if (event.button != PointerButton::Left)
+        return;
 
     const bool stickyEnabled = Editor::SplineEditorSettings::Get().GetStickToMesh();
 
@@ -637,15 +687,8 @@ void SplineTool::OnPointerEvent(const ScenePointerEvent& event)
     }
     else
     {
-        hit = RaycastScene(eventRay, hitPos, &hitEntity);
+        hit = RaycastScene(eventRay, hitPos, /*mayWait=*/event.phase != PointerPhase::Move, &hitEntity);
     }
-
-    // Update hover highlight on any mouse move (regardless of button).
-    if (event.phase == PointerPhase::Move && m_EditDragKind == 0)
-        UpdateHover(event);
-
-    if (event.button != PointerButton::Left)
-        return;
 
     // Marquee in progress: pump it directly so a drag-select stays consistent
     // even if the pointer leaves the world geometry mid-drag.
@@ -884,15 +927,6 @@ void SplineTool::SyncTransformGizmoTarget()
     });
 }
 
-void SplineTool::NotifySplineSelectionChanged(ECS::World* world, ECS::EntityHandle entity)
-{
-    if (!m_ChangeNotifications || !world || !entity.IsValid() || !world->IsValid(entity))
-        return;
-
-    m_ChangeNotifications->NotifyComponentChange<Components::SplineComponent>(
-        world, entity, Editor::EditorChangeNotifications::ChangeKind::InspectorRebuild);
-}
-
 void SplineTool::NotifyEditedSplineControls(ECS::World* world,
                                             Editor::EditorChangeNotifications::ChangeKind kind)
 {
@@ -1010,6 +1044,11 @@ void SplineTool::ApplySelectedControlTransformDelta(const Vector3& deltaWorld)
 {
     if (m_EditDragKind == 0 || m_EditDragControls.empty())
         return;
+    if (m_SplineDragUndo.HasEndedEarly())
+    {
+        ClearSelectedControlTransformEdit();
+        return;
+    }
 
     auto* splineService = SplineECS::SplineService::TryGet();
     if (!splineService)
@@ -1074,20 +1113,17 @@ void SplineTool::ApplySelectedControlTransformDelta(const Vector3& deltaWorld)
 
 void SplineTool::CommitSelectedControlTransformEdit()
 {
+    CommitControlEdit();
+    ClearSelectedControlTransformEdit();
+}
+
+void SplineTool::CommitControlEdit()
+{
     if (m_SplineDragUndo)
         m_SplineDragUndo.Commit();
+    else if (!m_SplineDragUndo.HasEndedEarly())
+        NotifyEditedSplineControls(&m_State->World(), Editor::EditorChangeNotifications::ChangeKind::Commit);
     m_SplineDragUndo = {};
-
-    auto* world = &m_State->World();
-    if (m_ChangeNotifications && world)
-    {
-        Editor::EditorChangeNotifications::WorldStructureChangedEvent e{};
-        e.world = world;
-        e.kind = Editor::EditorChangeNotifications::ChangeKind::Commit;
-        m_ChangeNotifications->NotifyWorldStructureChanged(e);
-    }
-
-    ClearSelectedControlTransformEdit();
 }
 
 void SplineTool::ClearSelectedControlTransformEdit()
@@ -1183,7 +1219,7 @@ void SplineTool::FinalizeSpline(const GizmoRay& releaseRay)
     const bool undoNewSplineEntity = static_cast<bool>(m_UndoRedo) && world;
     std::vector<uint8_t> worldUndoBefore;
     if (undoNewSplineEntity)
-        worldUndoBefore = world->SerializeWorld();
+        worldUndoBefore = Editor::StepCapture(*world).WholeWorld();
 
     auto handle = splineService->CreateSpline(engineType, closed);
     auto* data = splineService->GetSplineData(handle);
@@ -1217,24 +1253,15 @@ void SplineTool::FinalizeSpline(const GizmoRay& releaseRay)
 
     splineService->RebuildCache(handle);
 
-    // Create entity with Transform + Name + SplineComponent.
-    // Use AddComponentImmediate so the entity is fully formed this frame.
-    auto entity = world->CreateEntity();
+    Components::Transform xf{};
+    xf.SetIdentity();
+    xf.Position = m_Frame + pointsCopy[0];
+    const ECS::EntityHandle entity = Editor::MakeSceneEntity(*world, "Spline", xf);
     if (!entity.IsValid())
     {
         CancelStroke();
         return;
     }
-
-    Components::Transform xf{};
-    xf.SetIdentity();
-    xf.Position = m_Frame + pointsCopy[0];
-    world->AddComponentImmediate(entity, xf);
-
-    Components::Name nm{};
-    std::memset(nm.value, 0, sizeof(nm.value));
-    std::strncpy(nm.value, "Spline", sizeof(nm.value) - 1);
-    world->AddComponentImmediate(entity, nm);
 
     Components::SplineComponent splineComp{};
     splineComp.SplineDataIndex = handle.Index();
@@ -1244,7 +1271,7 @@ void SplineTool::FinalizeSpline(const GizmoRay& releaseRay)
 
     if (undoNewSplineEntity && m_UndoRedo)
     {
-        std::vector<uint8_t> worldAfter = world->SerializeWorld();
+        std::vector<uint8_t> worldAfter = Editor::StepCapture(*world).WholeWorld();
         if (worldAfter != worldUndoBefore)
         {
             m_UndoRedo->CommitAlreadyApplied(std::make_unique<GameEngine::Editor::WorldSnapshotCommand>(
@@ -1268,6 +1295,7 @@ void SplineTool::FinalizeSpline(const GizmoRay& releaseRay)
 void SplineTool::CancelStroke()
 {
     m_SplineDragUndo = {};
+    ClearSelectedControlTransformEdit();
     m_ClickPoints.clear();
     m_RawStrokePoints.clear();
     m_SimplifiedPoints.clear();
@@ -1601,17 +1629,10 @@ bool ApplyMultiSplineEdit(const MultiSplineEditTarget& target, const UndoRedoSer
             std::memcpy(one.data(), snap.data() + offset, bytes);
         offset += bytes;
 
-        Spline::SplineData restored{};
-        if (!Editor::SplineUndo::DecodeSplineConfig(one, restored))
-            return false;
         const auto currentHandle =
             Editor::SplineUndo::ResolveSplineUndoHandle(target.World, target.Splines[i].first, target.Splines[i].second);
-        auto* data = target.Service ? target.Service->GetSplineData(currentHandle) : nullptr;
-        if (!data)
+        if (!Editor::SplineUndo::RestoreSplineConfig(target.Service, currentHandle, one))
             return false;
-        *data = std::move(restored);
-        data->MarkDirty();
-        target.Service->RebuildCache(currentHandle);
     }
     return offset == snap.size();
 }
@@ -1820,10 +1841,13 @@ bool SplineTool::DeleteSelectedControlPoints()
         sel.Controls.push_back({survivorEntity, static_cast<int32>(survivorIndex), 1});
     SyncLegacySplineSelection(sel);
 
-    // The point count changed, so the inspector needs new rows built, not the
-    // existing ones refreshed.
-    for (const RemovalTarget& target : removable)
-        NotifySplineSelectionChanged(world, target.Entity);
+    // The Spline section states the number of points, so it is built again.
+    if (m_ChangeNotifications)
+    {
+        for (const RemovalTarget& target : removable)
+            m_ChangeNotifications->NotifyComponentChange<Components::SplineComponent>(
+                world, target.Entity, Editor::EditorChangeNotifications::ChangeKind::InspectorRebuild);
+    }
 
     SyncTransformGizmoTarget();
     return true;
@@ -1917,12 +1941,11 @@ bool SplineTool::TryBeginEditDrag(const ScenePointerEvent& event,
         Logger::Log::Trace("SplineTool::EditDrag: no knot hit (n={}, bestDist={})",
                            0, best.DistSq);
         SplineSelection& s = m_State->Selection();
-        const ECS::EntityHandle previousEntity = s.Entity;
         s.Kind = 0;
         s.PointIndex = -1;
         s.KnotIndices.clear();
         s.Controls.clear();
-        NotifySplineSelectionChanged(world, previousEntity);
+        m_State->SelectionChanged().Invoke();
         return false;
     }
 
@@ -1944,7 +1967,7 @@ bool SplineTool::TryBeginEditDrag(const ScenePointerEvent& event,
                     }),
                     sel.Controls.end());
                 SyncLegacySplineSelection(sel);
-                NotifySplineSelectionChanged(world, best.Entity);
+                m_State->SelectionChanged().Invoke();
                 return true;
             }
 
@@ -1956,7 +1979,7 @@ bool SplineTool::TryBeginEditDrag(const ScenePointerEvent& event,
                     }),
                     sel.Controls.end());
                 SyncLegacySplineSelection(sel);
-                NotifySplineSelectionChanged(world, best.Entity);
+                m_State->SelectionChanged().Invoke();
                 return true;
             }
 
@@ -1977,7 +2000,7 @@ bool SplineTool::TryBeginEditDrag(const ScenePointerEvent& event,
         if (activeIt != sel.Controls.end())
             std::rotate(activeIt, activeIt + 1, sel.Controls.end());
         SyncLegacySplineSelection(sel);
-        NotifySplineSelectionChanged(world, best.Entity);
+        m_State->SelectionChanged().Invoke();
     }
 
     m_EditDragKind = best.Kind;
@@ -2095,16 +2118,11 @@ bool SplineTool::UpdateEditDrag(const ScenePointerEvent& event,
 
     auto* world = &m_State->World();
     auto* splineService = SplineECS::SplineService::TryGet();
-    if (!world || !splineService || m_EditDragControls.empty())
+    if (!world || !splineService || m_EditDragControls.empty() || m_SplineDragUndo.HasEndedEarly())
     {
+        ShowNetworkSnap(std::nullopt);
         m_SplineDragUndo = {};
-        m_EditDragKind = 0;
-        m_EditDragPointIndex = -1;
-        m_EditDragEntity = {};
-        m_EditDragControls.clear();
-        m_EditDragAccumulatedWorldDelta = Vector3(0.0f, 0.0f, 0.0f);
-        m_EditDragHasPlane = false;
-        m_EditDragAwaitingMotion = false;
+        ClearSelectedControlTransformEdit();
         return false;
     }
 
@@ -2277,32 +2295,20 @@ bool SplineTool::UpdateEditDrag(const ScenePointerEvent& event,
         ShowNetworkSnap(std::nullopt);
         if (closedLoop && m_UndoRedo)
             m_UndoRedo->BeginCompound("Close Spline Loop");
-        if (m_SplineDragUndo)
-            m_SplineDragUndo.Commit();
-        m_SplineDragUndo = {};
+        CommitControlEdit();
         if (closedLoop)
         {
             Editor::SplinePointEdited().Invoke(
                 {world, closedLoopEntity, m_UndoRedo, m_ChangeNotifications, &*closedLoop});
             if (m_UndoRedo)
                 m_UndoRedo->EndCompound();
+            // The Spline section states the number of points, so it is built again.
+            if (m_ChangeNotifications)
+                m_ChangeNotifications->NotifyComponentChange<Components::SplineComponent>(
+                    world, closedLoopEntity, Editor::EditorChangeNotifications::ChangeKind::InspectorRebuild);
         }
 
-        m_EditDragKind = 0;
-        m_EditDragPointIndex = -1;
-        m_EditDragEntity = {};
-        m_EditDragControls.clear();
-        m_EditDragAccumulatedWorldDelta = Vector3(0.0f, 0.0f, 0.0f);
-        m_EditDragHasPlane = false;
-        m_EditDragAwaitingMotion = false;
-
-        if (m_ChangeNotifications)
-        {
-            Editor::EditorChangeNotifications::WorldStructureChangedEvent e{};
-            e.world = world;
-            e.kind = Editor::EditorChangeNotifications::ChangeKind::Commit;
-            m_ChangeNotifications->NotifyWorldStructureChanged(e);
-        }
+        ClearSelectedControlTransformEdit();
         return true;
     }
 
@@ -2494,10 +2500,9 @@ bool SplineTool::TryExtendExistingSpline(std::vector<Vector3> stroke, const Gizm
 
     if (m_ChangeNotifications)
     {
-        Editor::EditorChangeNotifications::WorldStructureChangedEvent ev{};
-        ev.world = world;
-        ev.kind = Editor::EditorChangeNotifications::ChangeKind::Commit;
-        m_ChangeNotifications->NotifyWorldStructureChanged(ev);
+        // The Spline section states the number of points, so it is built again.
+        m_ChangeNotifications->NotifyComponentChange<Components::SplineComponent>(
+            world, best.entity, Editor::EditorChangeNotifications::ChangeKind::InspectorRebuild);
     }
 
     return true;
@@ -2546,7 +2551,7 @@ void SplineTool::SnapPointsToSurface(std::vector<Vector3>& points)
         downRay.origin    = {point.x, dropHeight, point.z};
         downRay.direction = {0.0f, -1.0f, 0.0f};
         Vector3 snapped;
-        if (RaycastScene(downRay, snapped))
+        if (RaycastScene(downRay, snapped, /*mayWait=*/true))
             point = snapped;
     }
 }
@@ -2720,7 +2725,6 @@ void SplineTool::FinishMarquee()
     }
 
     SplineSelection& sel = m_State->Selection();
-    const ECS::EntityHandle previousEntity = sel.Entity;
     if (!picked.empty() && targetEntity.IsValid())
     {
         sel.Entity = targetEntity;
@@ -2731,7 +2735,7 @@ void SplineTool::FinishMarquee()
             sel.Controls.push_back({targetEntity, idx, 1});
         sel.Kind = 1;
         sel.PointIndex = sel.KnotIndices.front();
-        NotifySplineSelectionChanged(world, targetEntity);
+        m_State->SelectionChanged().Invoke();
     }
     else
     {
@@ -2739,7 +2743,7 @@ void SplineTool::FinishMarquee()
         sel.PointIndex = -1;
         sel.KnotIndices.clear();
         sel.Controls.clear();
-        NotifySplineSelectionChanged(world, previousEntity);
+        m_State->SelectionChanged().Invoke();
     }
 
     CancelMarquee();

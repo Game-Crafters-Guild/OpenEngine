@@ -8,7 +8,6 @@
 
 #include <cstdio>
 #include <cstring>
-#include <sstream>
 #include <string>
 
 namespace GameEngine::Scene
@@ -19,13 +18,6 @@ namespace
 // ---------------------------------------------------------------------------
 // Helpers (same as BuiltInSceneSchemas.cpp local helpers)
 // ---------------------------------------------------------------------------
-
-static std::string FormatFloat(float v)
-{
-    std::ostringstream ss;
-    ss << v;
-    return ss.str();
-}
 
 static bool ParseF32(std::string_view value, float32& out, std::string* outError)
 {
@@ -70,6 +62,10 @@ class NavigationObstacleSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "NavigationObstacle"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::NavigationObstacle>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override
     {
@@ -139,6 +135,10 @@ class NavigationDebugSettingsSchema final : public ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "NavigationDebugSettings"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::NavigationDebugSettings>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, [[maybe_unused]] const SceneWriteContext& ctx, std::vector<std::string>& outLines) const override
     {

@@ -222,25 +222,5 @@ std::filesystem::path SaveFile_macOS(const std::filesystem::path& initialPath,
     return result;
 }
 
-bool MoveToTrash_macOS(const std::filesystem::path& path)
-{
-    if (path.empty())
-        return false;
-
-    @autoreleasepool {
-        NSString* nsPath = [NSString stringWithUTF8String:path.string().c_str()];
-        if (!nsPath)
-            return false;
-        NSURL* url = [NSURL fileURLWithPath:nsPath];
-        if (!url)
-            return false;
-        NSError* error = nil;
-        const BOOL ok = [[NSFileManager defaultManager] trashItemAtURL:url
-                                                      resultingItemURL:nil
-                                                                 error:&error];
-        return ok == YES;
-    }
-}
-
 } // namespace Platform
 } // namespace GameEngine

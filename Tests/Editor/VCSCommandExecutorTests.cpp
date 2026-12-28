@@ -7,10 +7,15 @@
 #include "VCSIntegration/VCSCommandExecutor.h"
 
 #include "EngineLogCapture.h"
+#include "GitCommandExecutor.h"
+#include "VCSProcessTreeTestSupport.h"
+#include "VCSTimeLimitTestSupport.h"
 #include "Logger/Logger.h"
 #include "Platform/Shell.h"
 #include "Types/PathUtils.h"
 
+#include "../HangGuard.h"
+#include "../InheritablePipe.h"
 #include "../ScopedCurrentPath.h"
 #include "../TestEnvVar.h"
 #include "../TestTempDir.h"
@@ -18,8 +23,13 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <future>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -45,6 +55,9 @@ std::filesystem::path FixturePath(const std::string& name)
     return self.parent_path() / (name + kExecutableSuffix);
 }
 
+using VCSTestSupport::ComesFarEnoughInTime;
+using VCSTestSupport::kOutlivesTheHangGuard;
+
 std::filesystem::path ArgvEchoPath()
 {
     return FixturePath("ArgvEcho");
@@ -59,6 +72,19 @@ std::string WithoutCarriageReturns(std::string text)
 {
     text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
     return text;
+}
+
+// Runs git in `repository` with no system or global configuration, so the settings of the machine's user do not
+// apply and nothing is written outside the repository.
+VCSCommandExecutor::Result RunIsolatedGit(const std::filesystem::path& git,
+                                          const std::filesystem::path& repository,
+                                          const std::vector<std::string>& arguments)
+{
+    const VCSCommandExecutor::Environment environment = {
+        {"GIT_CONFIG_NOSYSTEM", "1"},
+        {"GIT_CONFIG_GLOBAL", PathToUtf8(repository.parent_path() / "no-global-config")},
+    };
+    return VCSCommandExecutor::Execute(git, repository, arguments, true, environment);
 }
 
 #if defined(_WIN32)
@@ -87,6 +113,37 @@ bool HasMark(const std::filesystem::path& folder)
     std::error_code error;
     return std::filesystem::is_regular_file(folder / kMarkFile, error);
 }
+
+// An inheritable event in this process, named so ProcessStreamProbe's "holds"
+// mode can tell whether the handle value it was given names this event in the child.
+class VcsInheritableMarker
+{
+public:
+    VcsInheritableMarker() : m_Name("GE_VCS_Marker_" + std::to_string(::GetCurrentProcessId()))
+    {
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = static_cast<DWORD>(sizeof(sa));
+        sa.bInheritHandle = TRUE;
+        m_Event = ::CreateEventA(&sa, TRUE, FALSE, m_Name.c_str());
+    }
+
+    ~VcsInheritableMarker()
+    {
+        if (m_Event != nullptr)
+            ::CloseHandle(m_Event);
+    }
+
+    VcsInheritableMarker(const VcsInheritableMarker&) = delete;
+    VcsInheritableMarker& operator=(const VcsInheritableMarker&) = delete;
+
+    bool IsValid() const { return m_Event != nullptr; }
+    const std::string& Name() const { return m_Name; }
+    std::string HandleValue() const { return std::to_string(reinterpret_cast<std::uintptr_t>(m_Event)); }
+
+private:
+    std::string m_Name;
+    HANDLE m_Event = nullptr;
+};
 #endif
 
 } // namespace
@@ -142,6 +199,42 @@ TEST(VCSCommandExecutorTests, ArgumentsWithBackslashesQuotesAndWhiteSpaceReachTh
         expected += "[" + argument + "]\n";
     EXPECT_EQ(WithoutCarriageReturns(result.output), expected) << result.error;
     EXPECT_TRUE(result.success) << result.error;
+}
+
+// The folder, the file and the commit message hold Hebrew and CJK letters: no single code page of Windows holds
+// both, so the test does not depend on the code page of the machine. Git reads its arguments as UTF-8 text and
+// writes the names and the message back in UTF-8.
+TEST(VCSCommandExecutorTests, ArgumentsWithLettersOutsideAsciiReachGitAsWritten)
+{
+    const std::filesystem::path git = GitCommandExecutor::FindGitExecutable();
+    if (git.empty())
+        GTEST_SKIP() << "this test runs the git executable; install git or put it on PATH";
+
+    // A name with a space is quoted in the status, so only the folder and the message hold one.
+    const std::string letters = "\xD7\x90\xD7\x91\xD7\x92\xD7\x93\xE6\xBC\xA2\xE5\xAD\x97";
+    const std::string fileName = letters + ".txt";
+    const std::string message = "Add " + letters;
+    const TestUtils::ScopedTempDir directory(TestUtils::MakeUniqueTempDirectory("vcs-letters"));
+    const std::filesystem::path repository = directory.Path() / PathFromUtf8(letters + " repository");
+    std::filesystem::create_directories(repository);
+    std::ofstream(repository / PathFromUtf8(fileName), std::ios::binary) << "text\n";
+
+    const VCSCommandExecutor::Result init = RunIsolatedGit(git, repository, {"init", "-q"});
+    ASSERT_TRUE(init.success) << init.error;
+    const VCSCommandExecutor::Result status =
+        RunIsolatedGit(git, repository, {"-c", "core.quotepath=false", "status", "--porcelain"});
+    EXPECT_EQ(WithoutCarriageReturns(status.output), "?? " + fileName + "\n") << status.error;
+    const VCSCommandExecutor::Result add = RunIsolatedGit(git, repository, {"add", "--", fileName});
+    ASSERT_TRUE(add.success) << add.error;
+    const VCSCommandExecutor::Result commit =
+        RunIsolatedGit(git, repository,
+                       {"-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+                        "commit", "-q", "--no-verify", "-m", message});
+    ASSERT_TRUE(commit.success) << commit.error;
+
+    const VCSCommandExecutor::Result log = RunIsolatedGit(
+        git, repository, {"-c", "core.quotepath=false", "log", "-1", "--name-only", "--format=%s"});
+    EXPECT_EQ(WithoutCarriageReturns(log.output), message + "\n\n" + fileName + "\n") << log.error;
 }
 
 TEST(VCSCommandExecutorTests, OutputWrittenJustBeforeExitIsCaptured)
@@ -206,7 +299,316 @@ TEST(VCSCommandExecutorTests, NoOverridesLeaveTheInheritedEnvironment)
     EXPECT_EQ(output.find("[PATH unset]"), std::string::npos) << output;
 }
 
+TEST(VCSCommandExecutorTests, CommandExceedingTimeoutIsTerminated)
+{
+    const std::filesystem::path probe = VCSTestSupport::ProcessStreamProbePath();
+    ASSERT_FALSE(probe.empty()) << "could not resolve this executable's own path";
+    ASSERT_TRUE(std::filesystem::exists(probe)) << probe.string();
+
+    constexpr std::chrono::milliseconds kLimit{200};
+    const auto start = std::chrono::steady_clock::now();
+    const VCSCommandExecutor::Result result =
+        VCSCommandExecutor::Execute(probe, probe.parent_path(),
+                                    {"linger", std::to_string(kOutlivesTheHangGuard.count())}, true, {}, kLimit);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+
+    EXPECT_FALSE(result.success);
+    EXPECT_EQ(result.stopReason, VCSCommandExecutor::StopReason::TimedOut);
+    EXPECT_EQ(result.exitCode, -1);
+    EXPECT_NE(result.error.find("ProcessStreamProbe"), std::string::npos) << result.error;
+    EXPECT_NE(result.error.find("linger"), std::string::npos) << result.error;
+    EXPECT_NE(result.error.find("Run the command in a terminal"), std::string::npos) << result.error;
+    EXPECT_GE(elapsed, kLimit);
+    EXPECT_LT(elapsed, Tests::kHangGuard) << "the command was not ended; this bound is a hang guard";
+}
+
+TEST(VCSCommandExecutorTests, CommandExceedingTimeoutWithoutCaptureIsTerminated)
+{
+    const std::filesystem::path probe = VCSTestSupport::ProcessStreamProbePath();
+    ASSERT_FALSE(probe.empty()) << "could not resolve this executable's own path";
+    ASSERT_TRUE(std::filesystem::exists(probe)) << probe.string();
+
+    constexpr std::chrono::milliseconds kLimit{200};
+    const auto start = std::chrono::steady_clock::now();
+    const VCSCommandExecutor::Result result =
+        VCSCommandExecutor::Execute(probe, probe.parent_path(),
+                                    {"linger", std::to_string(kOutlivesTheHangGuard.count())}, false, {}, kLimit);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+
+    EXPECT_FALSE(result.success);
+    EXPECT_EQ(result.stopReason, VCSCommandExecutor::StopReason::TimedOut);
+    EXPECT_EQ(result.exitCode, -1);
+    EXPECT_FALSE(result.error.empty());
+    EXPECT_GE(elapsed, kLimit);
+    EXPECT_LT(elapsed, Tests::kHangGuard) << "the uncaptured command was not ended; this bound is a hang guard";
+}
+
+// The child writes lines without a stop, so output arrives up to the deadline.
+TEST(VCSCommandExecutorTests, CommandExceedingTimeoutWhileStreamingOutputIsTerminated)
+{
+    const std::filesystem::path probe = VCSTestSupport::ProcessStreamProbePath();
+    ASSERT_FALSE(probe.empty()) << "could not resolve this executable's own path";
+    ASSERT_TRUE(std::filesystem::exists(probe)) << probe.string();
+
+    const auto wroteBeforeTheLimit = [&probe](std::chrono::milliseconds limit)
+    {
+        const auto start = std::chrono::steady_clock::now();
+        const VCSCommandExecutor::Result result = VCSCommandExecutor::Execute(
+            probe, probe.parent_path(), {"stream-lines", std::to_string(kOutlivesTheHangGuard.count())}, true, {},
+            limit);
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+
+        EXPECT_FALSE(result.success);
+        EXPECT_EQ(result.stopReason, VCSCommandExecutor::StopReason::TimedOut);
+        EXPECT_EQ(result.exitCode, -1);
+        EXPECT_FALSE(result.error.empty());
+        EXPECT_GE(elapsed, limit);
+        EXPECT_LT(elapsed, Tests::kHangGuard) << "the command was not ended; this bound is a hang guard";
+        return result.output.find("line") != std::string::npos;
+    };
+    EXPECT_TRUE(ComesFarEnoughInTime(std::chrono::seconds(2), wroteBeforeTheLimit))
+        << "the output before the deadline was lost";
+}
+
+// A scene of 86 MB at HEAD comes through this pipe. The child writes it in about a second when the pipe takes what the
+// child has; with a pipe of 4 KB the same output takes more than a minute, because each refill waits for a poll.
+TEST(VCSCommandExecutorTests, ALargeOutputDoesNotWaitForAPollPerPipeRefill)
+{
+    const std::filesystem::path probe = VCSTestSupport::ProcessStreamProbePath();
+    ASSERT_TRUE(std::filesystem::exists(probe)) << PathToUtf8(probe);
+    constexpr size_t kOutputBytes = 96u * 1024u * 1024u;
+    constexpr std::chrono::seconds kFarAboveTheWriteTime{20};
+
+    const auto result = VCSCommandExecutor::Execute(probe, probe.parent_path(), {"line", std::to_string(kOutputBytes)},
+                                                    true, {}, kFarAboveTheWriteTime);
+
+    EXPECT_EQ(result.stopReason, VCSCommandExecutor::StopReason::None) << result.error;
+    EXPECT_TRUE(result.success);
+    EXPECT_GE(result.output.size(), kOutputBytes);
+    EXPECT_TRUE(result.output.starts_with("before"));
+    EXPECT_NE(result.output.find("after"), std::string::npos);
+}
+
+TEST(VCSCommandExecutorTests, UnboundedTimeoutWaitsForExitWhileShorterLimitTimesOut)
+{
+    const std::filesystem::path probe = VCSTestSupport::ProcessStreamProbePath();
+    ASSERT_FALSE(probe.empty()) << "could not resolve this executable's own path";
+    ASSERT_TRUE(std::filesystem::exists(probe)) << probe.string();
+
+    const VCSCommandExecutor::Result unbounded = VCSCommandExecutor::Execute(
+        probe, probe.parent_path(), {"linger", "300"}, true, {}, std::nullopt);
+    EXPECT_TRUE(unbounded.success) << unbounded.error;
+    EXPECT_EQ(unbounded.exitCode, 0);
+    EXPECT_EQ(unbounded.stopReason, VCSCommandExecutor::StopReason::None);
+
+    const VCSCommandExecutor::Result bounded = VCSCommandExecutor::Execute(
+        probe, probe.parent_path(), {"linger", std::to_string(kOutlivesTheHangGuard.count())}, true, {},
+        std::chrono::milliseconds(100));
+    EXPECT_FALSE(bounded.success);
+    EXPECT_EQ(bounded.stopReason, VCSCommandExecutor::StopReason::TimedOut);
+    EXPECT_EQ(bounded.exitCode, -1);
+}
+
+TEST(VCSCommandExecutorTests, NormalExitPreservesSurvivingDescendantsAndDoesNotWaitForThem)
+{
+    const std::filesystem::path probe = VCSTestSupport::ProcessStreamProbePath();
+    ASSERT_FALSE(probe.empty()) << "could not resolve this executable's own path";
+    ASSERT_TRUE(std::filesystem::exists(probe)) << probe.string();
+
+    const TestUtils::ScopedTempDir directory(TestUtils::MakeUniqueTempDirectory("vcs-surviving-descendant"));
+    const std::filesystem::path pidFile = directory.Path() / "pids.txt";
+
+    const VCSCommandExecutor::Result result = VCSCommandExecutor::Execute(
+        probe, directory.Path(),
+        {"spawn-detached-linger", std::to_string(kOutlivesTheHangGuard.count()), PathToUtf8(pidFile)}, true, {},
+        Tests::kHangGuard);
+
+    const std::optional<VCSTestSupport::ChildTreePids> pids = VCSTestSupport::TryReadPidFile(pidFile);
+    ASSERT_TRUE(pids.has_value()) << "spawn-detached-linger fixture did not write its pid file";
+    VCSTestSupport::WatchedProcess descendant(pids->Grandchild);
+
+    EXPECT_TRUE(result.success) << result.error;
+    EXPECT_EQ(result.exitCode, 0);
+    EXPECT_EQ(result.stopReason, VCSCommandExecutor::StopReason::None);
+    EXPECT_NE(WithoutCarriageReturns(result.output).find("parent-done"), std::string::npos) << result.output;
+    EXPECT_TRUE(descendant.IsAlive()) << "the normal exit ended its descendant or waited for its end";
+}
+
+TEST(VCSCommandExecutorTests, CommandCancelledByFlagTerminatesChildAndDescendants)
+{
+    const std::filesystem::path probe = VCSTestSupport::ProcessStreamProbePath();
+    ASSERT_FALSE(probe.empty()) << "could not resolve this executable's own path";
+    ASSERT_TRUE(std::filesystem::exists(probe)) << probe.string();
+
+    const TestUtils::ScopedTempDir directory(TestUtils::MakeUniqueTempDirectory("vcs-cancel-tree"));
+    const std::filesystem::path pidFile = directory.Path() / "pids.txt";
+    std::atomic<bool> cancelFlag{false};
+
+    struct CancelOnExit
+    {
+        std::atomic<bool>& Flag;
+        ~CancelOnExit() { Flag.store(true); }
+    };
+
+    std::future<VCSCommandExecutor::Result> running = std::async(
+        std::launch::async,
+        [&probe, &directory, &pidFile, &cancelFlag] {
+            return VCSCommandExecutor::Execute(
+                probe, directory.Path(),
+                {"child-tree", std::to_string(kOutlivesTheHangGuard.count()), PathToUtf8(pidFile)}, true, {},
+                kOutlivesTheHangGuard, &cancelFlag);
+        });
+    const CancelOnExit cancelGuard{cancelFlag};
+
+    const std::optional<VCSTestSupport::ChildTreePids> pids =
+        VCSTestSupport::WaitForPidFile(pidFile, Tests::kHangGuard);
+    ASSERT_TRUE(pids.has_value()) << "child-tree fixture did not write its pid file before the hang guard";
+    VCSTestSupport::WatchedProcess child(pids->Child);
+    VCSTestSupport::WatchedProcess grandchild(pids->Grandchild);
+
+    cancelFlag.store(true);
+
+    ASSERT_TRUE(Tests::IsReadyBeforeHangGuard(running));
+    const VCSCommandExecutor::Result result = running.get();
+
+    EXPECT_FALSE(result.success);
+    EXPECT_EQ(result.stopReason, VCSCommandExecutor::StopReason::Cancelled);
+    EXPECT_EQ(result.exitCode, -1);
+    EXPECT_FALSE(result.error.empty());
+    EXPECT_TRUE(child.WaitUntilDead(Tests::kHangGuard)) << "child process survived cancellation";
+    EXPECT_TRUE(grandchild.WaitUntilDead(Tests::kHangGuard)) << "grandchild process survived cancellation";
+}
+
+TEST(VCSCommandExecutorTests, CommandExceedingTimeoutTerminatesChildAndDescendants)
+{
+    const std::filesystem::path probe = VCSTestSupport::ProcessStreamProbePath();
+    ASSERT_FALSE(probe.empty()) << "could not resolve this executable's own path";
+    ASSERT_TRUE(std::filesystem::exists(probe)) << probe.string();
+
+    const TestUtils::ScopedTempDir directory(TestUtils::MakeUniqueTempDirectory("vcs-timeout-tree"));
+    const std::filesystem::path pidFile = directory.Path() / "pids.txt";
+
+    const auto childTree = [&probe, &directory, &pidFile](std::chrono::milliseconds limit) {
+        return VCSCommandExecutor::Execute(
+            probe, directory.Path(),
+            {"child-tree", std::to_string(kOutlivesTheHangGuard.count()), PathToUtf8(pidFile)}, true, {}, limit);
+    };
+    EXPECT_TRUE(VCSTestSupport::TimeLimitEndsTheChildTree(pidFile, std::chrono::seconds(2), childTree));
+}
+
+TEST(VCSCommandExecutorTests, CommandCompletingBeforeTimeoutSucceedsWithUnsetCancelFlag)
+{
+    const std::filesystem::path echo = ArgvEchoPath();
+    ASSERT_FALSE(echo.empty()) << "could not resolve this executable's own path";
+    ASSERT_TRUE(std::filesystem::exists(echo)) << echo.string();
+
+    const std::atomic<bool> cancelFlag{false};
+    const VCSCommandExecutor::Result result = VCSCommandExecutor::Execute(
+        echo, echo.parent_path(), {"ok"}, true, {}, Tests::kHangGuard, &cancelFlag);
+
+    EXPECT_TRUE(result.success) << result.error;
+    EXPECT_EQ(result.stopReason, VCSCommandExecutor::StopReason::None);
+    EXPECT_EQ(result.exitCode, 0);
+    EXPECT_EQ(WithoutCarriageReturns(result.output), "[ok]\n");
+}
+
+TEST(VCSCommandExecutorTests, NonPositiveTimeoutSetsNoDeadlineAndCompletesNormally)
+{
+    const std::filesystem::path probe = VCSTestSupport::ProcessStreamProbePath();
+    ASSERT_FALSE(probe.empty()) << "could not resolve this executable's own path";
+    ASSERT_TRUE(std::filesystem::exists(probe)) << probe.string();
+
+    for (const std::chrono::milliseconds nonPositive : {std::chrono::milliseconds(0), std::chrono::milliseconds(-5)})
+    {
+        const VCSCommandExecutor::Result result = VCSCommandExecutor::Execute(
+            probe, probe.parent_path(), {"linger", "100"}, true, {}, nonPositive);
+        EXPECT_TRUE(result.success) << result.error;
+        EXPECT_EQ(result.stopReason, VCSCommandExecutor::StopReason::None);
+        EXPECT_EQ(result.exitCode, 0);
+    }
+}
+
+TEST(VCSCommandExecutorTests, AlreadySetCancelFlagSkipsStartingTheChild)
+{
+    const std::filesystem::path echo = ArgvEchoPath();
+    ASSERT_FALSE(echo.empty()) << "could not resolve this executable's own path";
+    ASSERT_TRUE(std::filesystem::exists(echo)) << echo.string();
+
+    const std::atomic<bool> cancelFlag{true};
+    const VCSCommandExecutor::Result result = VCSCommandExecutor::Execute(
+        echo, echo.parent_path(), {"should-not-run"}, true, {}, std::chrono::milliseconds(5000), &cancelFlag);
+
+    EXPECT_FALSE(result.success);
+    EXPECT_EQ(result.stopReason, VCSCommandExecutor::StopReason::Cancelled);
+    EXPECT_EQ(result.exitCode, -1);
+    EXPECT_TRUE(result.output.empty());
+    EXPECT_FALSE(result.error.empty());
+}
+
+// A command line, and each argv entry, ends at its first NUL byte, so such an argument cannot reach the child whole.
+TEST(VCSCommandExecutorTests, AnArgumentThatHoldsANulByteStartsNothingAndTheErrorNamesIt)
+{
+    const std::filesystem::path echo = ArgvEchoPath();
+    ASSERT_FALSE(echo.empty()) << "could not resolve this executable's own path";
+    ASSERT_TRUE(std::filesystem::exists(echo)) << echo.string();
+
+    const std::string withNul("cut\0here", 8);
+    const VCSCommandExecutor::Result result =
+        VCSCommandExecutor::Execute(echo, echo.parent_path(), {"before", withNul, "after"}, true);
+
+    EXPECT_FALSE(result.success);
+    EXPECT_TRUE(result.output.empty()) << "the child must not start: " << result.output;
+    EXPECT_NE(result.error.find("argument 2"), std::string::npos) << result.error;
+    EXPECT_NE(result.error.find("NUL byte"), std::string::npos) << result.error;
+}
+
+#if !defined(_WIN32)
+TEST(VCSCommandExecutorTests, AStartThatFailsNamesTheProgramAndTheFolder)
+{
+    const TestUtils::ScopedTempDir directory(TestUtils::MakeUniqueTempDirectory("vcs program that may not run"));
+    const std::filesystem::path program = directory.Path() / "program";
+    std::ofstream(program) << "text";
+
+    const VCSCommandExecutor::Result result = VCSCommandExecutor::Execute(program, directory.Path(), {"arg"}, true);
+
+    EXPECT_FALSE(result.success);
+    EXPECT_EQ(result.exitCode, -1) << "an exit code of a program that never ran has a meaning for its caller";
+    EXPECT_NE(result.error.find("'" + program.string() + "'"), std::string::npos) << result.error;
+    EXPECT_NE(result.error.find("'" + directory.Path().string() + "'"), std::string::npos) << result.error;
+}
+#endif
+
+#if defined(__APPLE__)
+TEST(VCSCommandExecutorTests, ChildInheritsOnlyItsOwnPipeEnds)
+{
+    const GameEngine::TestUtils::InheritablePipe pipe;
+    ASSERT_TRUE(pipe.IsValid());
+
+    const VCSCommandExecutor::Result result = VCSCommandExecutor::Execute(
+        "/bin/sh", "/", {"-c", GameEngine::TestUtils::kExitZeroWithoutDescriptor, pipe.WriteEnd()}, true);
+
+    EXPECT_TRUE(result.success) << "the command holds the pipe of another thread: " << result.error;
+}
+#endif
+
 #if defined(_WIN32)
+TEST(VCSCommandExecutorTests, ChildInheritsOnlyItsOwnPipeEnds)
+{
+    const std::filesystem::path probe = VCSTestSupport::ProcessStreamProbePath();
+    ASSERT_FALSE(probe.empty()) << "could not resolve this executable's own path";
+    ASSERT_TRUE(std::filesystem::exists(probe)) << probe.string();
+
+    const VcsInheritableMarker marker;
+    ASSERT_TRUE(marker.IsValid());
+
+    const VCSCommandExecutor::Result result = VCSCommandExecutor::Execute(
+        probe, probe.parent_path(), {"holds", marker.HandleValue(), marker.Name()}, true);
+
+    EXPECT_TRUE(result.success) << result.error;
+    EXPECT_EQ(result.exitCode, 0);
+    EXPECT_EQ(result.stopReason, VCSCommandExecutor::StopReason::None);
+    EXPECT_NE(WithoutCarriageReturns(result.output).find("holds=0"), std::string::npos) << result.output;
+}
 // The Editor's current folder is the root of the open project, so the test makes a current folder of its own.
 TEST(VCSCommandExecutorTests, ANameWithoutAFolderStartsTheProgramInAPathFolderAndNotTheOneInTheCurrentFolder)
 {

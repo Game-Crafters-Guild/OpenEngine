@@ -68,6 +68,8 @@ void EmitRecord(std::string& out, const ApiRecord& record, const Index& index)
     out += "        public " + record.Name + "()\n        {\n        }\n\n";
     for (const ApiField& field : record.Fields)
     {
+        if (!field.Doc.empty())
+            EmitSummary(out, field.Doc, "        ");
         out += "        [FieldOffset(" + std::to_string(field.Offset) + ")]\n        public " +
                CSharpPublicType(field.Type, index) + " " + CSharpField(field.Name);
         const std::string initializer = CSharpFieldDefault(field, index);

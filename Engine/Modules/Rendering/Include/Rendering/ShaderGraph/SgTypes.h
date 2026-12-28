@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -146,5 +147,7 @@ std::string GlslTypeToGraphType(std::string_view glslType);
 std::string GraphTypeToGlslType(std::string_view graphType);
 bool ArePortTypesCompatible(std::string_view sourceGraphType, std::string_view targetGraphType);
 std::string BroadcastScalarToVector(std::string_view scalarExpr, std::string_view targetGlslType);
+std::string FormatPortDefaultExpression(std::string_view rawDefault, std::string_view glslType);
+std::string DefaultSurfacePortExpression(const SgPortMeta& port);
 
 } // namespace GameEngine::ShaderGraph

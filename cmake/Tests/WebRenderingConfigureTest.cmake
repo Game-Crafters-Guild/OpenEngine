@@ -73,9 +73,10 @@ if(TEST_SIMULATE_EMSCRIPTEN)
     set(EMSCRIPTEN TRUE)
 endif()
 
-include(GoogleTest)
+include("${TEST_REPO_ROOT}/cmake/TestDiscovery.cmake")
 include("${TEST_REPO_ROOT}/cmake/OutputLayout.cmake")
 include("${TEST_REPO_ROOT}/cmake/GlslcCompiler.cmake")
+include("${TEST_REPO_ROOT}/cmake/ParallelCustomCommands.cmake")
 
 if(TEST_SIMULATE_EMSCRIPTEN)
     ge_find_glslc()
@@ -110,7 +111,8 @@ if(TEST_EXPECT_PACKAGING)
         sky_stars_billboard_fog.vert.spv
         ocean_underwater_shadowed.frag.spv
         taa_resolve_upscale_tile.comp.spv
-        taa_motion_vectors_skinned8.vert.spv)
+        taa_motion_vectors_skinned8.vert.spv
+        shadow_depth_shared_skinned8.vert.spv)
         set(_expectedPath "${CMAKE_BINARY_DIR}/Shaders/${_variant}")
         if(NOT _expectedPath IN_LIST _spvOutputs)
             message(FATAL_ERROR "Missing '${_expectedPath}' from GE_SHADER_SPV_OUTPUTS")

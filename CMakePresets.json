@@ -17,8 +17,7 @@
         "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
         "VCPKG_TARGET_TRIPLET": "x64-windows",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
-        "BUILD_TESTING": "OFF",
-        "RENDERING_ENABLE_GPU_CULLING": "OFF"
+        "BUILD_TESTING": "OFF"
       },
       "environment": {
         "VCPKG_FEATURE_FLAGS": "manifests,binarycaching",
@@ -36,8 +35,7 @@
         "VCPKG_TARGET_TRIPLET": "x64-windows",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
         "BUILD_TESTING": "OFF",
-        "CMAKE_UNITY_BUILD": "ON",
-        "RENDERING_ENABLE_GPU_CULLING": "OFF"
+        "CMAKE_UNITY_BUILD": "ON"
       },
       "environment": {
         "VCPKG_FEATURE_FLAGS": "manifests,binarycaching",
@@ -71,8 +69,7 @@
         "CMAKE_TOOLCHAIN_FILE": "dependencies/vcpkg/scripts/buildsystems/vcpkg.cmake",
         "VCPKG_TARGET_TRIPLET": "x64-windows",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
-        "BUILD_TESTING": "OFF",
-        "RENDERING_ENABLE_GPU_CULLING": "OFF"
+        "BUILD_TESTING": "OFF"
       },
       "environment": {
         "MSBUILDDISABLENODEREUSE": "1",
@@ -92,7 +89,6 @@
         "VCPKG_TARGET_TRIPLET": "x64-windows",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
         "BUILD_TESTING": "OFF",
-        "RENDERING_ENABLE_GPU_CULLING": "OFF",
         "CMAKE_UNITY_BUILD": "ON"
       },
       "environment": {
@@ -114,7 +110,6 @@
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
         "BUILD_TESTING": "OFF",
         "BUILD_EXAMPLES": "ON",
-        "RENDERING_ENABLE_GPU_CULLING": "OFF",
         "CMAKE_UNITY_BUILD": "ON"
       },
       "environment": {
@@ -135,7 +130,6 @@
         "VCPKG_TARGET_TRIPLET": "x64-windows",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
         "BUILD_TESTING": "ON",
-        "RENDERING_ENABLE_GPU_CULLING": "OFF",
         "CMAKE_UNITY_BUILD": "ON"
       },
       "environment": {
@@ -156,7 +150,6 @@
 	        "VCPKG_TARGET_TRIPLET": "x64-windows",
 	        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
 	        "BUILD_TESTING": "OFF",
-	        "RENDERING_ENABLE_GPU_CULLING": "OFF",
 	        "ENABLE_ASAN": "ON"
 	      },
 	      "environment": {
@@ -176,8 +169,7 @@
         "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
         "VCPKG_TARGET_TRIPLET": "x64-windows",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
-        "BUILD_TESTING": "OFF",
-        "RENDERING_ENABLE_GPU_CULLING": "OFF"
+        "BUILD_TESTING": "OFF"
       },
       "environment": {
         "VCPKG_FEATURE_FLAGS": "manifests,binarycaching",
@@ -195,8 +187,7 @@
         "VCPKG_TARGET_TRIPLET": "x64-windows",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
         "BUILD_TESTING": "OFF",
-        "CMAKE_UNITY_BUILD": "ON",
-        "RENDERING_ENABLE_GPU_CULLING": "OFF"
+        "CMAKE_UNITY_BUILD": "ON"
       },
       "environment": {
         "VCPKG_FEATURE_FLAGS": "manifests,binarycaching",
@@ -230,8 +221,7 @@
         "CMAKE_TOOLCHAIN_FILE": "dependencies/vcpkg/scripts/buildsystems/vcpkg.cmake",
         "VCPKG_TARGET_TRIPLET": "x64-windows",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
-        "BUILD_TESTING": "OFF",
-        "RENDERING_ENABLE_GPU_CULLING": "OFF"
+        "BUILD_TESTING": "OFF"
       },
       "environment": {
         "MSBUILDDISABLENODEREUSE": "1",
@@ -251,7 +241,6 @@
         "VCPKG_TARGET_TRIPLET": "x64-windows",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
         "BUILD_TESTING": "OFF",
-        "RENDERING_ENABLE_GPU_CULLING": "OFF",
         "CMAKE_UNITY_BUILD": "ON"
       },
       "environment": {
@@ -271,8 +260,7 @@
         "CMAKE_TOOLCHAIN_FILE": "dependencies/vcpkg/scripts/buildsystems/vcpkg.cmake",
         "VCPKG_TARGET_TRIPLET": "arm64-windows",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
-        "BUILD_TESTING": "OFF",
-        "RENDERING_ENABLE_GPU_CULLING": "OFF"
+        "BUILD_TESTING": "OFF"
       },
       "environment": {
         "MSBUILDDISABLENODEREUSE": "1",
@@ -292,7 +280,6 @@
         "VCPKG_TARGET_TRIPLET": "arm64-windows",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
         "BUILD_TESTING": "OFF",
-        "RENDERING_ENABLE_GPU_CULLING": "OFF",
         "CMAKE_UNITY_BUILD": "ON"
       },
       "environment": {
@@ -313,7 +300,6 @@
         "VCPKG_TARGET_TRIPLET": "arm64-windows",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
         "BUILD_TESTING": "ON",
-        "RENDERING_ENABLE_GPU_CULLING": "OFF",
         "CMAKE_UNITY_BUILD": "ON"
       },
       "environment": {
@@ -335,7 +321,6 @@
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
         "BUILD_TESTING": "OFF",
         "BUILD_EXAMPLES": "ON",
-        "RENDERING_ENABLE_GPU_CULLING": "OFF",
         "CMAKE_UNITY_BUILD": "ON"
       },
       "environment": {
@@ -357,7 +342,6 @@
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
         "BUILD_TESTING": "OFF",
         "BUILD_EXAMPLES": "ON",
-        "RENDERING_ENABLE_GPU_CULLING": "OFF",
         "CMAKE_UNITY_BUILD": "ON"
       },
       "environment": {
@@ -378,7 +362,6 @@
         "VCPKG_TARGET_TRIPLET": "x64-windows",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
         "BUILD_TESTING": "ON",
-        "RENDERING_ENABLE_GPU_CULLING": "OFF",
         "CMAKE_UNITY_BUILD": "ON"
       },
       "environment": {
@@ -399,7 +382,6 @@
 	        "VCPKG_TARGET_TRIPLET": "x64-windows",
 	        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
 	        "BUILD_TESTING": "ON",
-	        "RENDERING_ENABLE_GPU_CULLING": "OFF",
 	        "ENABLE_ASAN": "ON"
 	      },
 	      "environment": {
@@ -418,8 +400,7 @@
         "CMAKE_TOOLCHAIN_FILE": "dependencies/vcpkg/scripts/buildsystems/vcpkg.cmake",
         "VCPKG_TARGET_TRIPLET": "x64-windows",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
-        "BUILD_TESTING": "OFF",
-        "RENDERING_ENABLE_GPU_CULLING": "OFF"
+        "BUILD_TESTING": "OFF"
       },
       "environment": {
         "VCPKG_FEATURE_FLAGS": "manifests,binarycaching",
@@ -436,8 +417,7 @@
         "VCPKG_TARGET_TRIPLET": "x64-linux",
         "VCPKG_OVERLAY_TRIPLETS": "${sourceDir}/cmake/triplets",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
-        "BUILD_TESTING": "OFF",
-        "RENDERING_ENABLE_GPU_CULLING": "OFF"
+        "BUILD_TESTING": "OFF"
       },
       "environment": {
         "VCPKG_FEATURE_FLAGS": "manifests,binarycaching"
@@ -454,7 +434,6 @@
         "VCPKG_OVERLAY_TRIPLETS": "${sourceDir}/cmake/triplets",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
         "BUILD_TESTING": "OFF",
-        "RENDERING_ENABLE_GPU_CULLING": "OFF",
         "CMAKE_UNITY_BUILD": "ON"
       },
       "environment": {
@@ -471,8 +450,7 @@
         "VCPKG_TARGET_TRIPLET": "x64-linux",
         "VCPKG_OVERLAY_TRIPLETS": "${sourceDir}/cmake/triplets",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
-        "BUILD_TESTING": "OFF",
-        "RENDERING_ENABLE_GPU_CULLING": "OFF"
+        "BUILD_TESTING": "OFF"
       },
       "environment": {
         "VCPKG_FEATURE_FLAGS": "manifests,binarycaching",
@@ -490,7 +468,6 @@
         "VCPKG_OVERLAY_TRIPLETS": "${sourceDir}/cmake/triplets",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
         "BUILD_TESTING": "OFF",
-        "RENDERING_ENABLE_GPU_CULLING": "OFF",
         "CMAKE_UNITY_BUILD": "ON"
       },
       "environment": {
@@ -516,8 +493,7 @@
         "BUILD_EDITOR": "OFF",
         "BUILD_PLAYER": "ON",
         "ENABLE_SCRIPTING": "OFF",
-        "GE_STEAMDECK_BUILD": "ON",
-        "RENDERING_ENABLE_GPU_CULLING": "OFF"
+        "GE_STEAMDECK_BUILD": "ON"
       },
       "environment": {
         "VCPKG_FEATURE_FLAGS": "manifests,binarycaching"
@@ -542,7 +518,6 @@
         "BUILD_PLAYER": "ON",
         "ENABLE_SCRIPTING": "OFF",
         "GE_STEAMDECK_BUILD": "ON",
-        "RENDERING_ENABLE_GPU_CULLING": "OFF",
         "CMAKE_UNITY_BUILD": "ON"
       },
       "environment": {
@@ -581,8 +556,7 @@
         "BUILD_EDITOR": "OFF",
         "BUILD_PLAYER": "ON",
         "ENABLE_SCRIPTING": "OFF",
-        "GE_STEAMDECK_BUILD": "ON",
-        "RENDERING_ENABLE_GPU_CULLING": "OFF"
+        "GE_STEAMDECK_BUILD": "ON"
       },
       "environment": {
         "VCPKG_FEATURE_FLAGS": "manifests,binarycaching",
@@ -608,7 +582,6 @@
         "BUILD_PLAYER": "ON",
         "ENABLE_SCRIPTING": "OFF",
         "GE_STEAMDECK_BUILD": "ON",
-        "RENDERING_ENABLE_GPU_CULLING": "OFF",
         "CMAKE_UNITY_BUILD": "ON"
       },
       "environment": {
@@ -628,8 +601,7 @@
         "CMAKE_XCODE_ATTRIBUTE_OTHER_CODE_SIGN_FLAGS": "--deep",
         "CMAKE_XCODE_ATTRIBUTE_GCC_WARN_64_TO_32_BIT_CONVERSION": "NO",
         "ENABLE_SCRIPTING": "ON",
-        "BUILD_TESTING": "OFF",
-        "RENDERING_ENABLE_GPU_CULLING": "OFF"
+        "BUILD_TESTING": "OFF"
       },
       "environment": {
         "VCPKG_FEATURE_FLAGS": "manifests,binarycaching",
@@ -648,8 +620,7 @@
         "CMAKE_XCODE_ATTRIBUTE_OTHER_CODE_SIGN_FLAGS": "--deep",
         "CMAKE_XCODE_ATTRIBUTE_GCC_WARN_64_TO_32_BIT_CONVERSION": "NO",
         "ENABLE_SCRIPTING": "ON",
-        "BUILD_TESTING": "OFF",
-        "RENDERING_ENABLE_GPU_CULLING": "OFF"
+        "BUILD_TESTING": "OFF"
       },
       "environment": {
         "VCPKG_FEATURE_FLAGS": "manifests,binarycaching",
@@ -667,8 +638,7 @@
         "VCPKG_TARGET_TRIPLET": "arm64-osx",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
         "ENABLE_SCRIPTING": "ON",
-        "BUILD_TESTING": "OFF",
-        "RENDERING_ENABLE_GPU_CULLING": "OFF"
+        "BUILD_TESTING": "OFF"
       },
       "environment": {
         "VCPKG_FEATURE_FLAGS": "manifests,binarycaching",
@@ -684,7 +654,6 @@
       "cacheVariables": {
         "BUILD_EDITOR": "ON",
         "BUILD_PLAYER": "OFF",
-        "GE_SKIP_VCPKG_VERIFY": "ON",
         "CMAKE_C_COMPILER_LAUNCHER": "ccache",
         "CMAKE_CXX_COMPILER_LAUNCHER": "ccache",
         "CMAKE_UNITY_BUILD": "OFF"
@@ -702,7 +671,6 @@
       "cacheVariables": {
         "BUILD_EDITOR": "ON",
         "BUILD_PLAYER": "ON",
-        "GE_SKIP_VCPKG_VERIFY": "ON",
         "CMAKE_C_COMPILER_LAUNCHER": "ccache",
         "CMAKE_CXX_COMPILER_LAUNCHER": "ccache",
         "CMAKE_UNITY_BUILD": "ON"
@@ -748,8 +716,7 @@
         "VCPKG_TARGET_TRIPLET": "x64-osx",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
         "ENABLE_SCRIPTING": "ON",
-        "BUILD_TESTING": "OFF",
-        "RENDERING_ENABLE_GPU_CULLING": "OFF"
+        "BUILD_TESTING": "OFF"
       },
       "environment": {
         "VCPKG_FEATURE_FLAGS": "manifests,binarycaching",

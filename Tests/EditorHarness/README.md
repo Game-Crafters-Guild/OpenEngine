@@ -7,8 +7,7 @@ per-channel diff. Every assertion is effect-side: a handler answering `ok: true`
 is never treated as evidence.
 
 These are the only automated tests that exercise the editor as a running
-application. `CLAUDE.md` calls runtime smoke mandatory for rendering, UI, GPU and
-text changes; this harness is what automates it.
+application. Run them after a change to rendering, UI, GPU or text code.
 
 ## Why these are not CTest targets
 
@@ -100,6 +99,7 @@ that isolates one feature. No script opens them automatically.
 |---|---|
 | `aniso-rotation` | Anisotropic rotation across two materials |
 | `beer-lambert` | Thin and thick glass absorption |
+| `cut-frame-occlusion` | A camera cut under two-phase occlusion culling: arches, glass, far objects and clouds; the first frame must match the same cut with occlusion culling off |
 | `game-ui-hud` | A game-UI HUD driven from native systems |
 | `game-ui-hud-csharp` | The same HUD driven from C# systems. The pair stays as two projects on purpose: both scripting hosts discover every script under a project, and both drivers target the same element ids, so one merged project would run both handlers on every click and could not attribute the HUD to either host. |
 | `mat-selfheal` | Material recovery after an asset-identity change |

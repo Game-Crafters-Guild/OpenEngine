@@ -1,10 +1,17 @@
 #include "Assets/MeshLODGenerator.h"
 #include "Assets/AssetDecodeCancellation.h"
 #include "Assets/ModelAsset.h"
+#include "MeshLevelViews.h"
+#include "MeshTriangleTree.h"
 
+#include "Engine/Rendering/LodProjectSettings.h"
+#include "Engine/Rendering/MeshLODThresholds.h"
 #include "Logger/Logger.h"
 #include "Mathematics/Geometry.h"
 #include "Mathematics/Interpolation.h"
+#include "Mathematics/Vector2.h"
+#include "Mathematics/Vector3F64.h"
+#include "Types/Color.h"
 #include "Types/DisjointSets.h"
 
 #include <algorithm>
@@ -20,7 +27,9 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <utility>
 
 #if defined(GE_HAVE_MESHOPTIMIZER)
 #include <meshoptimizer.h>
@@ -32,6 +41,9 @@ namespace {
 
 // Round a triangle-index count down to a whole number of triangles.
 size_t RoundToTriangles(size_t indexCount) { return (indexCount / 3) * 3; }
+
+// Set only by tests (SetLevelStartHookForTest); null in production.
+thread_local void (*t_LevelStartHookForTest)(uint32 lod) = nullptr;
 
 #if defined(GE_HAVE_MESHOPTIMIZER)
 // Reorder the triangles of one level in place; a list that is not whole triangles stays as it is.
@@ -352,15 +364,15 @@ MeshBoundsInfo ComputeMeshBounds(const Mesh& mesh) {
 }
 
 #if defined(GE_HAVE_MESHOPTIMIZER)
-// Optional vertex streams are parallel to Mesh::Vertices. The generator emits
-// no per-level copy of any of them, so a shell built on such a mesh would leave
-// the level's parallel data addressing LOD0's block. Vertex color has a per-level
-// block on the authored path (Mesh::ExtraLODColor0) that this generator does not
-// produce, so it is refused here too. Refuse to build shells — the level then
-// simply skips, never regresses to LOD0-only.
+Mathematics::AABB BoxOf(const MeshBoundsInfo& bounds) {
+    return {{bounds.Min[0], bounds.Min[1], bounds.Min[2]}, {bounds.Max[0], bounds.Max[1], bounds.Max[2]}};
+}
+
+// A shell carries no copy of the optional vertex streams or the blend shape deltas, so a mesh with one of them gets no
+// shell and the level skips. Vertex color
+// is refused too: a shell face joins corners of distant parts, whose colors would blend across it.
 bool CanBuildOwnVertexShell(const Mesh& mesh) {
-    return !mesh.HasColor0() && !mesh.HasTexCoords1() && !mesh.IsSkinned() &&
-           mesh.ExtraTexCoords.empty();
+    return !mesh.HasColor0() && !mesh.CarriesLevelStreams() && mesh.OwnVertexLODStreamsSupported();
 }
 
 // A border vertex is "on a seam plane" when it sits within this fraction of
@@ -382,9 +394,11 @@ constexpr float kSeamPlaneRelativeEpsilon = 1e-3f;
 // coarser budget try instead (levels are independent, so nothing compounds).
 constexpr float kMinLevelReduction = 0.9f;
 
-// Levels at or below this target ratio simplify over the PRUNED index source
-// (floaters and micro-detail components removed); near levels keep every
-// component. See kPruneErrorBudget for why pruning has its own budget.
+// Levels of a static mesh at or below this target ratio simplify over the
+// PRUNED index source (floaters and micro-detail components removed); near
+// levels keep every component. See kPruneErrorBudget for why pruning has its
+// own budget. A skinned mesh is never pruned: its small closed components are
+// its eyes, teeth, claws and feathers.
 constexpr float kPruneRatioCeiling = 0.25f;
 
 // Dedicated error budget for component pruning (meshopt_simplifyPrune),
@@ -392,9 +406,9 @@ constexpr float kPruneRatioCeiling = 0.25f;
 // rode the level budget (v6, meshopt_SimplifyPrune under TargetError 0.35),
 // the generous far budgets licensed it to delete components spanning a third
 // of the mesh — window-decoration garlands, hanging vine cascades — which is
-// "missing geometry", the one thing a mid tier must never produce. 0.05 sheds
-// true floaters (sub-5%-of-extent debris) at coarse levels while anything
-// structurally visible survives every quality level.
+// "missing geometry", the one thing a mid tier must never produce. The library
+// compares the budget with a component's radius, so 0.05 sheds components up to
+// about 10% of the extent across.
 constexpr float kPruneErrorBudget = 0.05f;
 
 // Co-located wedge groups whose UVs sit farther apart than this (atlas
@@ -474,118 +488,8 @@ constexpr float kContactSeamRelativeEpsilon = 0.01f;
 // their geometric midpoint, sqrt(0.025 x 0.056), a 1.5x margin to each side.
 constexpr float kContactGapPartFraction = 0.037f;
 
-// Grid cells per axis at most for the contact query; a cell is never smaller
-// than the contact distance.
-constexpr int32 kContactGridMaxCells = 64;
-
 Mathematics::Vector3 PositionOf(const Vertex& vertex) {
     return {vertex.Position[0], vertex.Position[1], vertex.Position[2]};
-}
-
-// Triangles bucketed by the grid cells their bounds, grown by the contact
-// distance, overlap; a vertex then tests only the triangles of its own cell.
-// Cell coordinates are integer triples; Mathematics has no integer vector, so
-// they stay plain int32[3].
-struct ContactTriangleGrid {
-    Mathematics::Vector3 Origin;
-    float CellSize = 1.0f;
-    int32 Cells[3] = {1, 1, 1};
-    Vector<uint32> Offsets;   // cell -> [Offsets[c], Offsets[c + 1]) into Triangles
-    Vector<uint32> Triangles; // first index of each bucketed triangle
-};
-
-// Inclusive cell range on each axis.
-struct ContactCellRange {
-    int32 Low[3];
-    int32 High[3];
-};
-
-int32 ContactCellCoordinate(const ContactTriangleGrid& grid, float value, int32 axis) {
-    const int32 cell = static_cast<int32>(
-        std::floor((value - grid.Origin[static_cast<size_t>(axis)]) / grid.CellSize));
-    return std::clamp(cell, 0, grid.Cells[axis] - 1);
-}
-
-size_t ContactCellIndex(const ContactTriangleGrid& grid, int32 x, int32 y, int32 z) {
-    return (static_cast<size_t>(z) * static_cast<size_t>(grid.Cells[1]) + static_cast<size_t>(y)) *
-               static_cast<size_t>(grid.Cells[0]) +
-           static_cast<size_t>(x);
-}
-
-ContactCellRange TriangleContactCells(const Mesh& mesh, const ContactTriangleGrid& grid,
-                                      size_t firstIndex, float contactDistance) {
-    ContactCellRange range;
-    for (int32 axis = 0; axis < 3; ++axis) {
-        float minValue = std::numeric_limits<float>::max();
-        float maxValue = std::numeric_limits<float>::lowest();
-        for (size_t corner = 0; corner < 3; ++corner) {
-            const float value = mesh.Vertices[mesh.Indices[firstIndex + corner]].Position[axis];
-            minValue = std::min(minValue, value);
-            maxValue = std::max(maxValue, value);
-        }
-        range.Low[axis] = ContactCellCoordinate(grid, minValue - contactDistance, axis);
-        range.High[axis] = ContactCellCoordinate(grid, maxValue + contactDistance, axis);
-    }
-    return range;
-}
-
-ContactTriangleGrid BuildContactTriangleGrid(const Mesh& mesh, const MeshBoundsInfo& bounds,
-                                             float contactDistance) {
-    ContactTriangleGrid grid;
-    grid.Origin = Mathematics::Vector3(bounds.Min[0], bounds.Min[1], bounds.Min[2]);
-    grid.CellSize = std::max(contactDistance,
-                             bounds.Extent / static_cast<float>(kContactGridMaxCells));
-    for (int32 axis = 0; axis < 3; ++axis) {
-        grid.Cells[axis] = std::clamp(
-            static_cast<int32>(std::ceil((bounds.Max[axis] - bounds.Min[axis]) / grid.CellSize)), 1,
-            kContactGridMaxCells);
-    }
-    const size_t cellCount = static_cast<size_t>(grid.Cells[0]) * grid.Cells[1] * grid.Cells[2];
-    // CSR layout: count each cell's triangles, prefix-sum, then fill.
-    grid.Offsets.assign(cellCount + 1, 0u);
-    for (size_t first = 0; first + 2 < mesh.Indices.size(); first += 3) {
-        const ContactCellRange range = TriangleContactCells(mesh, grid, first, contactDistance);
-        for (int32 z = range.Low[2]; z <= range.High[2]; ++z)
-            for (int32 y = range.Low[1]; y <= range.High[1]; ++y)
-                for (int32 x = range.Low[0]; x <= range.High[0]; ++x)
-                    ++grid.Offsets[ContactCellIndex(grid, x, y, z) + 1];
-    }
-    for (size_t cell = 0; cell < cellCount; ++cell)
-        grid.Offsets[cell + 1] += grid.Offsets[cell];
-    grid.Triangles.resize(grid.Offsets[cellCount]);
-    Vector<uint32> cursor(grid.Offsets.begin(), grid.Offsets.end() - 1);
-    for (size_t first = 0; first + 2 < mesh.Indices.size(); first += 3) {
-        const ContactCellRange range = TriangleContactCells(mesh, grid, first, contactDistance);
-        for (int32 z = range.Low[2]; z <= range.High[2]; ++z)
-            for (int32 y = range.Low[1]; y <= range.High[1]; ++y)
-                for (int32 x = range.Low[0]; x <= range.High[0]; ++x)
-                    grid.Triangles[cursor[ContactCellIndex(grid, x, y, z)]++] = static_cast<uint32>(first);
-    }
-    return grid;
-}
-
-// Whether `point` lies within `contactDistance` (at most the distance the grid
-// was built for) of a triangle of a welded component other than `part`;
-// `component` maps each vertex to its welded component root.
-bool TouchesAnotherComponent(const Mesh& mesh, const ContactTriangleGrid& grid,
-                             const Vector<uint32>& component, const Mathematics::Vector3& point,
-                             uint32 part, float contactDistance) {
-    const size_t cell = ContactCellIndex(grid, ContactCellCoordinate(grid, point.x, 0),
-                                         ContactCellCoordinate(grid, point.y, 1),
-                                         ContactCellCoordinate(grid, point.z, 2));
-    const float limitSq = contactDistance * contactDistance;
-    for (uint32 slot = grid.Offsets[cell]; slot < grid.Offsets[cell + 1]; ++slot) {
-        const uint32 first = grid.Triangles[slot];
-        if (component[mesh.Indices[first]] == part)
-            continue;
-        const Mathematics::Vector3 nearest = Mathematics::ClosestPointOnTriangle(
-            point, PositionOf(mesh.Vertices[mesh.Indices[first]]),
-            PositionOf(mesh.Vertices[mesh.Indices[first + 1]]),
-            PositionOf(mesh.Vertices[mesh.Indices[first + 2]]));
-        if ((nearest - point).LengthSquared() <= limitSq)
-            return true;
-    }
-    return false;
 }
 
 // Locks the free border of every part closed against other parts along all of
@@ -605,6 +509,11 @@ bool LockContactSeams(const Mesh& mesh, const Vector<uint32>& canonical,
     Vector<uint32> component(vertexCount);
     for (size_t v = 0; v < vertexCount; ++v)
         component[v] = roots[canonical[v]];
+    const bool isOnePart = std::all_of(mesh.Indices.begin(), mesh.Indices.end(), [&](uint32 vertex) {
+        return component[vertex] == component[mesh.Indices.front()];
+    });
+    if (isOnePart)
+        return false;
 
     // Per part, indexed by its root: its area, then its contact distance.
     Vector<float> contactDistance(vertexCount, 0.0f);
@@ -619,13 +528,12 @@ bool LockContactSeams(const Mesh& mesh, const Vector<uint32>& canonical,
     for (float& distance : contactDistance)
         distance = std::min(meshContactDistance, kContactGapPartFraction * std::sqrt(distance));
 
-    const ContactTriangleGrid grid = BuildContactTriangleGrid(mesh, bounds, meshContactDistance);
+    MeshTriangleTree triangles(mesh.Vertices, mesh.Indices);
     Vector<uint8> openToAir(vertexCount, 0u);
     for (const uint32 vertex : freeBorder) {
         const uint32 part = component[vertex];
         if (openToAir[part] == 0u &&
-            !TouchesAnotherComponent(mesh, grid, component, PositionOf(mesh.Vertices[vertex]), part,
-                                     contactDistance[part]))
+            !triangles.TouchesAnotherPart(PositionOf(mesh.Vertices[vertex]), component, part, contactDistance[part]))
             openToAir[part] = 1u;
     }
     for (const uint64 edge : freeBorderEdges) {
@@ -644,7 +552,7 @@ bool LockContactSeams(const Mesh& mesh, const Vector<uint32>& canonical,
         for (uint32 sample = 1; sample < intervals && openToAir[part] == 0u; ++sample) {
             const Mathematics::Vector3 point =
                 start + span * (static_cast<float>(sample) / static_cast<float>(intervals));
-            if (!TouchesAnotherComponent(mesh, grid, component, point, part, distance))
+            if (!triangles.TouchesAnotherPart(point, component, part, distance))
                 openToAir[part] = 1u;
         }
     }
@@ -1005,7 +913,7 @@ struct SilhouetteMasks {
     std::array<Vector<uint64>, 3> Views;
 };
 
-void RasterizeSilhouette(const Mesh& mesh, const Vector<uint32>& indices,
+void RasterizeSilhouette(std::span<const Vertex> vertices, std::span<const uint32> indices,
                          const MeshBoundsInfo& bounds, SilhouetteMasks& out) {
     constexpr int32 res = kSilhouetteRasterRes;
     for (int view = 0; view < 3; ++view) {
@@ -1022,7 +930,7 @@ void RasterizeSilhouette(const Mesh& mesh, const Vector<uint32>& indices,
         for (size_t i = 0; i + 2 < indices.size(); i += 3) {
             float px[3], py[3];
             for (int c = 0; c < 3; ++c) {
-                const float* p = mesh.Vertices[indices[i + static_cast<size_t>(c)]].Position;
+                const float* p = vertices[indices[i + static_cast<size_t>(c)]].Position;
                 px[c] = (p[axisU] - bounds.Min[axisU]) * scale + 1.0f;
                 py[c] = (p[axisV] - bounds.Min[axisV]) * scale + 1.0f;
             }
@@ -1073,19 +981,9 @@ Vector<uint64> DilateMask(const Vector<uint64>& mask) {
     return out;
 }
 
-uint32 PopcountMask(const Vector<uint64>& mask) {
-    uint32 n = 0;
-    for (uint64 w : mask)
-        n += static_cast<uint32>(std::popcount(w));
-    return n;
-}
-
-// Worst-view symmetric silhouette mismatch of `levelIndices` against the
-// prebuilt LOD0 masks, normalized by LOD0's view coverage.
-float ComputeSilhouetteLoss(const Mesh& mesh, const Vector<uint32>& levelIndices,
-                            const MeshBoundsInfo& bounds, const SilhouetteMasks& lod0) {
-    SilhouetteMasks level;
-    RasterizeSilhouette(mesh, levelIndices, bounds, level);
+// Worst-view symmetric silhouette mismatch of a level's masks against LOD0's
+// masks, normalized by LOD0's view coverage.
+float SilhouetteLoss(const SilhouetteMasks& level, const SilhouetteMasks& lod0) {
     float worst = 0.0f;
     for (int view = 0; view < 3; ++view) {
         const Vector<uint64>& a = lod0.Views[view];
@@ -1142,6 +1040,561 @@ float ComputeChartAmalgamationError(const Mesh& mesh, const UvIslandMap& islands
     }
     return totalArea > 0.0 ? static_cast<float>(weighted / totalArea) : 0.0f;
 }
+
+// Per-mesh data that the measures of a quality level read, each built on first use.
+struct QualityLevelMeasures {
+    std::optional<UvIslandMap> Islands;
+    std::optional<SilhouetteMasks> Lod0Silhouette;
+    std::optional<ColocatedWedges> Colocated;
+};
+
+// Re-points every corner of an emitted quality level to the co-located wedge
+// whose normal matches the emitted triangle's own plane. It changes which wedge
+// each corner references, so it runs before anything measures the level.
+void RepointQualityLevel(const Mesh& mesh, const Vector<float>& simplifyPositions,
+                         QualityLevelMeasures& measures, Vector<uint32>& lodIndices) {
+    if (!measures.Colocated)
+        measures.Colocated = BuildColocatedWedges(simplifyPositions, mesh.Vertices.size());
+    RepointCornersToBestMatchingWedge(mesh, *measures.Colocated, lodIndices);
+}
+
+const SilhouetteMasks& Lod0Silhouette(const Mesh& mesh, const MeshBoundsInfo& bounds,
+                                      QualityLevelMeasures& measures) {
+    if (!measures.Lod0Silhouette) {
+        measures.Lod0Silhouette.emplace();
+        RasterizeSilhouette(mesh.Vertices, mesh.Indices, bounds, *measures.Lod0Silhouette);
+    }
+    return *measures.Lod0Silhouette;
+}
+
+// The simplifier's error of a re-pointed quality level, raised to the chart and
+// silhouette tripwires. `levelMasks` is the level's silhouette.
+float RaiseToTripwires(const Mesh& mesh, const MeshBoundsInfo& bounds, QualityLevelMeasures& measures,
+                       const Vector<uint32>& lodIndices, const SilhouetteMasks& levelMasks,
+                       float simplifierError) {
+    // Residual chart amalgamation raises the achieved error, so a level that still interpolates across distant atlas
+    // regions (what the Protect flags could not prevent) engages farther away instead of showing wrong palette colors
+    // at mid distances.
+    if (!measures.Islands)
+        measures.Islands = BuildUvIslandMap(mesh);
+    const float amalgamation = ComputeChartAmalgamationError(mesh, *measures.Islands, lodIndices);
+    const float error = std::max(simplifierError, kChartAmalgamationErrorScale * amalgamation);
+
+    // Silhouette honesty: shape damage the quadric under-priced (vanished
+    // sheets, destroyed icon shapes) self-delays the level's engagement.
+    const float silhouetteLoss = SilhouetteLoss(levelMasks, Lod0Silhouette(mesh, bounds, measures));
+    return std::max(error, kSilhouetteErrorScale * silhouetteLoss);
+}
+
+// Re-points the corners of an emitted quality level and returns its achieved
+// error: the simplifier's error, raised to the chart and silhouette tripwires.
+float FinishQualityLevel(const Mesh& mesh, const MeshBoundsInfo& bounds,
+                         const Vector<float>& simplifyPositions, QualityLevelMeasures& measures,
+                         Vector<uint32>& lodIndices, float simplifierError) {
+    RepointQualityLevel(mesh, simplifyPositions, measures, lodIndices);
+    SilhouetteMasks levelMasks;
+    RasterizeSilhouette(mesh.Vertices, lodIndices, bounds, levelMasks);
+    return RaiseToTripwires(mesh, bounds, measures, lodIndices, levelMasks, simplifierError);
+}
+
+// The source of the coarse levels (ratio <= kPruneRatioCeiling) and of the continuation levels, built on first use.
+struct PrunedSource {
+    Vector<uint32> Indices;
+    bool Built = false;
+};
+
+// The source of a static mesh without its floaters and micro-detail components: one meshopt_simplifyPrune pass at the
+// tight kPruneErrorBudget, apart from the level budgets, so a generous far TargetError cannot widen what it prunes. A
+// prune that removes nothing or everything gives the full source. So does a skinned mesh: its small pieces (eyes,
+// nails, buttons) show at the sizes where its levels start.
+std::span<const uint32> CoarseSourceIndices(const Mesh& mesh, const Vector<float>& simplifyPositions,
+                                            PrunedSource& pruned) {
+    if (mesh.IsSkinned())
+        return mesh.Indices;
+    if (!pruned.Built) {
+        pruned.Built = true;
+        pruned.Indices.resize(mesh.Indices.size());
+        const size_t prunedCount = meshopt_simplifyPrune(
+            pruned.Indices.data(), mesh.Indices.data(), mesh.Indices.size(), simplifyPositions.data(),
+            mesh.Vertices.size(), sizeof(float) * 3, kPruneErrorBudget);
+        if (prunedCount >= 3 && prunedCount < mesh.Indices.size())
+            pruned.Indices.resize(prunedCount);
+        else
+            pruned.Indices.clear();
+    }
+    if (pruned.Indices.empty())
+        return mesh.Indices;
+    return pruned.Indices;
+}
+
+double TriangleArea(std::span<const Vertex> vertices, std::span<const uint32> indices, size_t first) {
+    const Mathematics::Vector3 a = PositionOf(vertices[indices[first]]);
+    const Mathematics::Vector3 b = PositionOf(vertices[indices[first + 1]]);
+    const Mathematics::Vector3 c = PositionOf(vertices[indices[first + 2]]);
+    return 0.5 * static_cast<double>(Mathematics::Vector3::Cross(b - a, c - a).Length());
+}
+
+// The larger one of `error` and the largest distance between the surfaces of a quality level and LOD0, as a fraction of
+// the mesh extent (the unit of the achieved error). LOD0's vertices and triangle centers measure against the level; the
+// level's corners, edge midpoints and triangle centers measure against LOD0.
+float RaiseToLevelDistance(float error, const Mesh& mesh, MeshTriangleTree& lod0Triangles,
+                           std::span<const Vertex> levelVertices, std::span<const uint32> levelIndices,
+                           const MeshBoundsInfo& bounds) {
+    MeshTriangleTree levelTriangles(levelVertices, levelIndices);
+    // A sample with a triangle nearer than this needs no exact search. The start is a little below the error, so that its
+    // rounding hides no distance at the error itself.
+    const float startSquared = error * bounds.Extent * (error * bounds.Extent) * (1.0f - 1.0e-6f);
+    float farthestSquared = startSquared;
+    const auto measure = [&farthestSquared](MeshTriangleTree& triangles, const Mathematics::Vector3& sample) {
+        farthestSquared = std::max(farthestSquared, triangles.NearestDistanceSquared(sample, farthestSquared));
+    };
+    // The first, coarse step finds a distance near the largest one, so most samples of the second look at one triangle.
+    for (const size_t step : {size_t{64 * 3}, size_t{3}}) {
+        for (size_t first = 0; first + 2 < mesh.Indices.size(); first += step) {
+            const Mathematics::Vector3 a = PositionOf(mesh.Vertices[mesh.Indices[first]]);
+            const Mathematics::Vector3 b = PositionOf(mesh.Vertices[mesh.Indices[first + 1]]);
+            const Mathematics::Vector3 c = PositionOf(mesh.Vertices[mesh.Indices[first + 2]]);
+            for (const Mathematics::Vector3& sample : {a, b, c, (a + b + c) / 3.0f})
+                measure(levelTriangles, sample);
+        }
+        for (size_t first = 0; first + 2 < levelIndices.size(); first += step) {
+            const Mathematics::Vector3 a = PositionOf(levelVertices[levelIndices[first]]);
+            const Mathematics::Vector3 b = PositionOf(levelVertices[levelIndices[first + 1]]);
+            const Mathematics::Vector3 c = PositionOf(levelVertices[levelIndices[first + 2]]);
+            for (const Mathematics::Vector3& sample :
+                 {a, b, c, (a + b) * 0.5f, (b + c) * 0.5f, (c + a) * 0.5f, (a + b + c) / 3.0f})
+                measure(lod0Triangles, sample);
+        }
+    }
+    return farthestSquared > startSquared ? std::max(error, std::sqrt(farthestSquared) / bounds.Extent) : error;
+}
+
+// A continuation level asks for this fraction of its predecessor's triangles,
+// the step of the last configured ratios (0.25 to 0.10).
+constexpr float kContinuationTriangleStep = 0.4f;
+
+// A continuation level scales a part back to its LOD0 area only when a scale of
+// at most this much does it. A part that simplification all but erased keeps its
+// shape, so no part grows far beyond where LOD0 draws it.
+constexpr float kMaxPartCoverageScale = 2.0f;
+
+// The width, as a scale factor, to which a continuation level bisects the widening of its parts. It moves the edge of
+// a part as large as the mesh by at most one cell of a level view (kLevelViewCells).
+constexpr float kCoverageSpreadTolerance = 1.0f / 128.0f;
+
+// The most coverages that one fit of a continuation level measures: at the LOD0 area, at kMaxPartCoverageScale, and the
+// seven halvings of the range between them that reach kCoverageSpreadTolerance.
+constexpr uint32 kMaxCoverageEvaluations = 9;
+
+// How much farther the mean color of a continuation level may be from LOD0's, and from that of the last configured
+// level, than those two are from each other, as a fraction of LOD0's largest channel. The last configured levels of a
+// prop corpus are 0.03 to 0.12 away from LOD0 at the median of the drawn parts.
+constexpr float kMeanColorTolerance = 0.1f;
+
+// The first continuation level may grow its parts up to a box of this factor times LOD0's when LOD0's box does not hold
+// its coverage, so the culling sphere of the chain grows by at most this factor.
+constexpr float kMaxBoxGrowth = 1.25f;
+
+// The mean vertex color (RGB) of a level's surface, by triangle area: the tint of a mesh that is a few pixels wide.
+// Alpha does not tint an opaque surface, so it does not count.
+ColorLinear MeanVertexColor(std::span<const Vertex> vertices, std::span<const uint32> indices,
+                            std::span<const float> color0) {
+    Mathematics::Vector3F64 colorSum;
+    double areaSum = 0.0;
+    for (size_t first = 0; first + 2 < indices.size(); first += 3) {
+        const double area = TriangleArea(vertices, indices, first);
+        areaSum += area;
+        for (size_t corner = 0; corner < 3; ++corner) {
+            const std::span<const float> rgb = color0.subspan(static_cast<size_t>(indices[first + corner]) * 4u, 3u);
+            colorSum = colorSum + Mathematics::Vector3F64(rgb[0], rgb[1], rgb[2]) * (area / 3.0);
+        }
+    }
+    const Mathematics::Vector3F64 mean = colorSum / std::max(areaSum, std::numeric_limits<double>::min());
+    return {static_cast<float>(mean.X), static_cast<float>(mean.Y), static_cast<float>(mean.Z)};
+}
+
+// The largest channel difference between the mean colors of two levels, as a fraction of LOD0's largest channel.
+float MeanColorDistance(const ColorLinear& a, const ColorLinear& b, const ColorLinear& lod0) {
+    const float difference = std::max({std::abs(a.r - b.r), std::abs(a.g - b.g), std::abs(a.b - b.b)});
+    return difference / std::max({lod0.r, lod0.g, lod0.b, std::numeric_limits<float>::min()});
+}
+
+// The welded parts of LOD0 that a continuation level scales.
+struct ScalableParts {
+    // Per vertex, the root vertex of its part.
+    Vector<uint32> RootOf;
+    // Per root vertex, the area of the part's LOD0 triangles.
+    Vector<double> Lod0Area;
+    // Per vertex, 1 where a seam locks it: it does not move.
+    Vector<uint8> Locked;
+};
+
+// The root vertex of each vertex's welded part. Parts join through shared vertices and through co-located wedges, so a
+// UV or normal seam does not split a part.
+Vector<uint32> WeldedPartRoots(const Mesh& mesh, const ColocatedWedges& colocated) {
+    const size_t vertexCount = mesh.Vertices.size();
+    DisjointSets parts(vertexCount);
+    for (size_t first = 0; first + 2 < mesh.Indices.size(); first += 3) {
+        parts.Join(mesh.Indices[first], mesh.Indices[first + 1]);
+        parts.Join(mesh.Indices[first], mesh.Indices[first + 2]);
+    }
+    for (size_t group = 0; group + 1 < colocated.Offsets.size(); ++group)
+        for (uint32 member = colocated.Offsets[group] + 1u; member < colocated.Offsets[group + 1]; ++member)
+            parts.Join(colocated.Members[colocated.Offsets[group]], colocated.Members[member]);
+    Vector<uint32> roots(vertexCount);
+    for (size_t vertex = 0; vertex < vertexCount; ++vertex)
+        roots[vertex] = parts.Find(static_cast<uint32>(vertex));
+    return roots;
+}
+
+ScalableParts BuildScalableParts(const Mesh& mesh, const ColocatedWedges& colocated,
+                                 const unsigned char* vertexLocks) {
+    const size_t vertexCount = mesh.Vertices.size();
+    ScalableParts result;
+    result.RootOf = WeldedPartRoots(mesh, colocated);
+    result.Locked.assign(vertexCount, 0u);
+    for (size_t vertex = 0; vertex < vertexCount; ++vertex) {
+        if (vertexLocks && (vertexLocks[vertex] & meshopt_SimplifyVertex_Lock) != 0u)
+            result.Locked[vertex] = 1u;
+    }
+    result.Lod0Area.assign(vertexCount, 0.0);
+    for (size_t first = 0; first + 2 < mesh.Indices.size(); first += 3)
+        result.Lod0Area[result.RootOf[mesh.Indices[first]]] += TriangleArea(mesh.Vertices, mesh.Indices, first);
+    return result;
+}
+
+// The scale that brings each part of a level back to its LOD0 area, and the
+// point it scales about.
+struct LevelPartScales {
+    // Per root vertex: 0 for a part that does not scale (absent from the level,
+    // or all but erased), else the square root of LOD0's area over the level's
+    // area, at least 1.
+    Vector<float> AreaScale;
+    // Per root vertex: the mean of the part's locked vertices in the level, so
+    // a part held by a seam grows away from it; else the area-weighted center
+    // of the part's level triangles.
+    Vector<Mathematics::Vector3> Anchor;
+    // Per root vertex: the box of the part's level vertices.
+    Vector<Mathematics::AABB> Box;
+    // Per root vertex: 1 where a locked vertex holds the part in place.
+    Vector<uint8> Held;
+};
+
+LevelPartScales MeasureLevelParts(const Mesh& mesh, const ScalableParts& parts, std::span<const uint32> levelIndices) {
+    const size_t vertexCount = mesh.Vertices.size();
+    Vector<double> area(vertexCount, 0.0);
+    Vector<Mathematics::Vector3> center(vertexCount);
+    for (size_t first = 0; first + 2 < levelIndices.size(); first += 3) {
+        const uint32 root = parts.RootOf[levelIndices[first]];
+        const double triangleArea = TriangleArea(mesh.Vertices, levelIndices, first);
+        const Mathematics::Vector3 triangleCenter = (PositionOf(mesh.Vertices[levelIndices[first]]) +
+                                                     PositionOf(mesh.Vertices[levelIndices[first + 1]]) +
+                                                     PositionOf(mesh.Vertices[levelIndices[first + 2]])) /
+                                                    3.0f;
+        area[root] += triangleArea;
+        center[root] = center[root] + triangleCenter * static_cast<float>(triangleArea);
+    }
+    LevelPartScales result;
+    result.AreaScale.assign(vertexCount, 0.0f);
+    result.Anchor.resize(vertexCount);
+    result.Box.assign(vertexCount, Mathematics::AABB::Empty());
+    result.Held.assign(vertexCount, 0u);
+    Vector<Mathematics::Vector3> lockedSum(vertexCount);
+    Vector<uint32> lockedCount(vertexCount, 0u);
+    Vector<uint8> counted(vertexCount, 0u);
+    for (const uint32 vertex : levelIndices) {
+        if (counted[vertex] != 0u)
+            continue;
+        counted[vertex] = 1u;
+        const uint32 root = parts.RootOf[vertex];
+        const Mathematics::Vector3 position = PositionOf(mesh.Vertices[vertex]);
+        result.Box[root].Expand(position);
+        if (parts.Locked[vertex] == 0u)
+            continue;
+        result.Held[root] = 1u;
+        lockedSum[root] = lockedSum[root] + position;
+        ++lockedCount[root];
+    }
+
+    for (size_t root = 0; root < vertexCount; ++root) {
+        if (area[root] <= 0.0)
+            continue;
+        const float areaScale = static_cast<float>(std::sqrt(std::max(parts.Lod0Area[root] / area[root], 1.0)));
+        if (areaScale > kMaxPartCoverageScale)
+            continue;
+        result.AreaScale[root] = areaScale;
+        result.Anchor[root] = lockedCount[root] > 0u
+                                  ? lockedSum[root] / static_cast<float>(lockedCount[root])
+                                  : center[root] / static_cast<float>(area[root]);
+    }
+    return result;
+}
+
+// The shift that brings the range [low, high] inside [boxLow, boxHigh]; 0 when it is longer than the box.
+float ShiftIntoBox(float low, float high, float boxLow, float boxHigh) {
+    if (high - low > boxHigh - boxLow)
+        return 0.0f;
+    return std::max(boxLow - low, 0.0f) + std::min(boxHigh - high, 0.0f);
+}
+
+// Writes the level's vertices: each part that scales grows about its anchor by its area scale times `spread`, at most
+// kMaxPartCoverageScale, and locked vertices stay. A grown part shifts into `room`; what a seam holds or `room` cannot
+// hold stops at its faces. Returns whether a vertex moved.
+bool ScaleLevelParts(const Mesh& mesh, const ScalableParts& parts, const LevelPartScales& scales,
+                     std::span<const uint32> levelIndices, const Mathematics::AABB& room, float spread,
+                     Vector<Vertex>& levelVertices) {
+    levelVertices = mesh.Vertices;
+    bool moved = false;
+    Vector<uint8> placed(levelVertices.size(), 0u);
+    for (const uint32 vertex : levelIndices) {
+        const uint32 root = parts.RootOf[vertex];
+        if (placed[vertex] != 0u || parts.Locked[vertex] != 0u || scales.AreaScale[root] == 0.0f)
+            continue;
+        placed[vertex] = 1u;
+        const float scale = std::min(scales.AreaScale[root] * spread, kMaxPartCoverageScale);
+        if (scale == 1.0f)
+            continue;
+        const Mathematics::Vector3& anchor = scales.Anchor[root];
+        Mathematics::Vector3 position = anchor + (PositionOf(mesh.Vertices[vertex]) - anchor) * scale;
+        const Mathematics::Vector3 low = anchor + (scales.Box[root].min - anchor) * scale;
+        const Mathematics::Vector3 high = anchor + (scales.Box[root].max - anchor) * scale;
+        for (size_t axis = 0; axis < 3; ++axis) {
+            if (scales.Held[root] == 0u)
+                position[axis] += ShiftIntoBox(low[axis], high[axis], room.min[axis], room.max[axis]);
+            levelVertices[vertex].Position[axis] = std::clamp(position[axis], room.min[axis], room.max[axis]);
+        }
+        moved = true;
+    }
+    return moved;
+}
+
+// A continuation level's coverage after FitLevelCoverage, and its own vertices
+// when it moved one.
+struct FittedLevel {
+    Vector<Vertex> Vertices;
+    float Coverage = 0.0f;
+    bool OwnVertices = false;
+};
+
+// Scales the shrunken parts of a level back to their LOD0 area, then bisects the widening of all parts for the least
+// one, to kCoverageSpreadTolerance, that covers `requiredCoverage`. The result covers less only when the parts do not
+// cover it at kMaxPartCoverageScale.
+FittedLevel FitLevelCoverage(const Mesh& mesh, const ScalableParts& parts, std::span<const uint32> levelIndices,
+                             const Mathematics::AABB& room, const LevelViewFrame& frame,
+                             const LevelCoverage& lod0Coverage, float requiredCoverage) {
+    const LevelPartScales scales = MeasureLevelParts(mesh, parts, levelIndices);
+    const auto evaluate = [&](float spread, FittedLevel& level) {
+        level.OwnVertices = ScaleLevelParts(mesh, parts, scales, levelIndices, room, spread, level.Vertices);
+        level.Coverage = CoverageRatio(RasterizeCoverage(level.Vertices, levelIndices, frame), lod0Coverage);
+    };
+    FittedLevel best;
+    evaluate(1.0f, best);
+    uint32 evaluations = 1;
+    // `high` covers the requirement and `low` does not. Half size stands for a widening that does not.
+    float low = 1.0f / kMaxPartCoverageScale;
+    float high = 1.0f;
+    if (best.Coverage < requiredCoverage) {
+        low = 1.0f;
+        high = kMaxPartCoverageScale;
+        evaluate(high, best);
+        ++evaluations;
+        if (best.Coverage < requiredCoverage)
+            return best;
+    }
+    FittedLevel candidate;
+    for (; evaluations < kMaxCoverageEvaluations && high - low > kCoverageSpreadTolerance; ++evaluations) {
+        const float middle = 0.5f * (low + high);
+        evaluate(middle, candidate);
+        if (candidate.Coverage < requiredCoverage) {
+            low = middle;
+            continue;
+        }
+        high = middle;
+        std::swap(best, candidate);
+    }
+    return best;
+}
+
+// Marks a vertex that a level block does not hold yet.
+constexpr uint32 kNoLocalVertex = 0xFFFFFFFFu;
+
+// The vertex block of a level that owns its vertices.
+struct LevelVertexBlock {
+    Vector<Vertex> Vertices;
+    // RGBA per vertex; empty when the mesh has no vertex color.
+    Vector<float> Color0;
+};
+
+// The vertices that a level references as a block of its own, in first-use
+// order, each with its color of LOD0 (`color0`, empty for none); rewrites
+// `indices` into that block.
+LevelVertexBlock TakeLevelVertices(const Vector<Vertex>& vertices, const Vector<float>& color0,
+                                   Vector<uint32>& indices) {
+    Vector<uint32> local(vertices.size(), kNoLocalVertex);
+    LevelVertexBlock block;
+    for (uint32& index : indices) {
+        if (local[index] == kNoLocalVertex) {
+            local[index] = static_cast<uint32>(block.Vertices.size());
+            block.Vertices.push_back(vertices[index]);
+            if (!color0.empty()) {
+                const auto rgba = color0.begin() + static_cast<std::ptrdiff_t>(index) * 4;
+                block.Color0.insert(block.Color0.end(), rgba, rgba + 4);
+            }
+        }
+        index = local[index];
+    }
+    return block;
+}
+
+// Continues a chain that holds every configured level and ends in a quality level. Each level simplifies by position
+// only and scales its parts to the coverage of the last configured level, and its error is at least its measured
+// distance to LOD0. The first level that cannot keep the coverage, or the mean vertex color, ends the chain.
+void AppendContinuationLevels(const Mesh& mesh, const MeshBoundsInfo& bounds,
+                              const Vector<float>& simplifyPositions, const unsigned char* vertexLocks,
+                              unsigned int borderOption, PrunedSource& pruned,
+                              QualityLevelMeasures& measures, MeshLODs& result) {
+    if (result.LodCount() != MeshLODConfig::kMaxLODs || result.LodSloppy.back() != 0u ||
+        bounds.Extent <= 0.0f)
+        return;
+    const std::shared_ptr<std::atomic<bool>>& cancelRequested = CurrentAssetDecodeCancellation();
+    const std::span<const uint32> source = CoarseSourceIndices(mesh, simplifyPositions, pruned);
+    const Mathematics::AABB lod0Box = BoxOf(bounds);
+    const LevelViewFrame frame = MakeLevelViewFrame(lod0Box.min, lod0Box.max);
+    const LevelCoverage lod0Coverage = RasterizeCoverage(mesh.Vertices, mesh.Indices, frame);
+    const float requiredCoverage =
+        std::min(CoverageRatio(RasterizeCoverage(mesh.Vertices, result.LodIndices.back(), frame), lod0Coverage), 1.0f);
+
+    // Simplification does not look at vertex color, so it can drop the vertices that hold a mesh's tint or glow.
+    const bool hasColor = mesh.HasColor0();
+    ColorLinear lod0Color;
+    ColorLinear lastColor;
+    float allowedColorDistance = 0.0f;
+    if (hasColor) {
+        lod0Color = MeanVertexColor(mesh.Vertices, mesh.Indices, mesh.Color0);
+        lastColor = MeanVertexColor(mesh.Vertices, result.LodIndices.back(), mesh.Color0);
+        allowedColorDistance = MeanColorDistance(lastColor, lod0Color, lod0Color) + kMeanColorTolerance;
+    }
+
+    if (!measures.Colocated)
+        measures.Colocated = BuildColocatedWedges(simplifyPositions, mesh.Vertices.size());
+    // The generator gives a block of its own vertex color and no other optional
+    // parallel stream, and a seam locked by the border rule must not move.
+    const bool canScaleParts =
+        !mesh.CarriesLevelStreams() && mesh.OwnVertexLODStreamsSupported() && borderOption == 0u;
+    std::optional<ScalableParts> parts;
+    if (canScaleParts)
+        parts = BuildScalableParts(mesh, *measures.Colocated, vertexLocks);
+    Mathematics::AABB grownBox = lod0Box;
+    grownBox.Inflate((lod0Box.max - lod0Box.min) * (0.5f * (kMaxBoxGrowth - 1.0f)));
+
+    std::optional<MeshTriangleTree> lod0Triangles;
+    Vector<uint32> simplified(source.size());
+    size_t prevIndexCount = result.LodIndices.back().size();
+    while (result.LodCount() < MeshLODConfig::kMaxChainLODs) {
+        if (cancelRequested && cancelRequested->load(std::memory_order_acquire))
+            break;
+        const size_t stepCount = RoundToTriangles(
+            static_cast<size_t>(static_cast<float>(prevIndexCount) * kContinuationTriangleStep));
+        const size_t targetIndexCount = std::min(std::max<size_t>(stepCount, 3), source.size());
+        if (targetIndexCount >= prevIndexCount)
+            break;
+
+        // Position only: no attribute stream, and an error limit of one mesh
+        // extent. The measured distance below sets where the level engages.
+        float lodError = 0.0f;
+        const size_t newCount = meshopt_simplifyWithAttributes(
+            simplified.data(), source.data(), source.size(), simplifyPositions.data(),
+            mesh.Vertices.size(), sizeof(float) * 3, nullptr, 0, nullptr, 0, vertexLocks,
+            targetIndexCount, /*target_error*/ 1.0f, borderOption | meshopt_SimplifyPermissive, &lodError);
+        if (newCount == 0 ||
+            static_cast<float>(newCount) > static_cast<float>(prevIndexCount) * kMinLevelReduction)
+            break;
+
+        Vector<uint32> lodIndices(simplified.begin(), simplified.begin() + newCount);
+        RepointQualityLevel(mesh, simplifyPositions, measures, lodIndices);
+        FittedLevel level;
+        if (parts) {
+            level = FitLevelCoverage(mesh, *parts, lodIndices, lod0Box, frame, lod0Coverage, requiredCoverage);
+            // A larger culling sphere passes more instances in every view. Only the first added level may have one, and
+            // only when it cannot keep its coverage inside LOD0's box: else LOD3 would draw at every distance.
+            if (level.Coverage < requiredCoverage && result.ContinuationLevelCount == 0u)
+                level = FitLevelCoverage(mesh, *parts, lodIndices, grownBox, frame, lod0Coverage, requiredCoverage);
+        } else {
+            level.Coverage = CoverageRatio(RasterizeCoverage(mesh.Vertices, lodIndices, frame), lod0Coverage);
+        }
+        if (level.Coverage < requiredCoverage)
+            break;
+
+        const std::span<const Vertex> levelVertices = level.OwnVertices ? level.Vertices : mesh.Vertices;
+        if (hasColor) {
+            const ColorLinear levelColor = MeanVertexColor(levelVertices, lodIndices, mesh.Color0);
+            if (MeanColorDistance(levelColor, lod0Color, lod0Color) > allowedColorDistance ||
+                MeanColorDistance(levelColor, lastColor, lod0Color) > allowedColorDistance)
+                break;
+        }
+        SilhouetteMasks levelMasks;
+        RasterizeSilhouette(levelVertices, lodIndices, bounds, levelMasks);
+        lodError = RaiseToTripwires(mesh, bounds, measures, lodIndices, levelMasks, lodError);
+        if (!lod0Triangles)
+            lod0Triangles.emplace(mesh.Vertices, mesh.Indices);
+        lodError = RaiseToLevelDistance(lodError, mesh, *lod0Triangles, levelVertices, lodIndices, bounds);
+
+        LevelVertexBlock block;
+        if (level.OwnVertices)
+            block = TakeLevelVertices(level.Vertices, mesh.Color0, lodIndices);
+        result.LodVertices.push_back(std::move(block.Vertices));
+        result.LodColor0.push_back(std::move(block.Color0));
+        result.LodIndices.push_back(std::move(lodIndices));
+        result.LodErrors.push_back(lodError);
+        result.LodSloppy.push_back(0u);
+        ++result.ContinuationLevelCount;
+        ++result.ErrorOnlyLevelCount;
+        prevIndexCount = newCount;
+    }
+}
+
+// The error of a missing patch per unit of its width: a level starts where its widest one spans half of the error
+// budget. A piece that is gone shows more than a surface that moves as far.
+constexpr float kMissingPatchErrorScale = 2.0f;
+
+// Records the widest patch of LOD0's visible surface that a level does not draw (MeasureMissingPatches) in its error.
+// Counts the levels from the first one whose patch spans more than its budget where the density need would start it as
+// error-only. The configured levels of a static mesh keep the error of the simplifier and its tripwires.
+void RecordMissingPatches(const Mesh& mesh, const MeshBoundsInfo& bounds, const Vector<float>& simplifyPositions,
+                          QualityLevelMeasures& measures, MeshLODs& result) {
+    const uint32 firstContinuation = result.LodCount() - result.ContinuationLevelCount;
+    const uint32 firstLevel = mesh.IsSkinned() ? 1u : firstContinuation;
+    if (firstLevel >= result.LodCount() || bounds.Extent <= 0.0f)
+        return;
+    if (!measures.Colocated)
+        measures.Colocated = BuildColocatedWedges(simplifyPositions, mesh.Vertices.size());
+    const Vector<uint32> partOfVertex = WeldedPartRoots(mesh, *measures.Colocated);
+
+    Vector<LevelSurface> surfaces;
+    for (uint32 level = firstLevel; level < result.LodCount(); ++level) {
+        // The vertices that a level owns do not name their parts.
+        const Vector<Vertex>& ownVertices = result.LodVertices[level];
+        if (ownVertices.empty())
+            surfaces.push_back({mesh.Vertices, result.LodIndices[level], partOfVertex});
+        else
+            surfaces.push_back({ownVertices, result.LodIndices[level], {}});
+    }
+    const Mathematics::AABB box = BoxOf(bounds);
+    const Vector<float> patches = MeasureMissingPatches({mesh.Vertices, mesh.Indices, partOfVertex}, surfaces,
+                                                        MakeLevelViewFrame(box.min, box.max));
+
+    const float classScale = mesh.IsSkinned() ? Rendering::kDefaultLodSkinnedBudgetScale : 1.0f;
+    const float patchBudgetPx = Rendering::kDefaultLodErrorBudgetPx * classScale / kMissingPatchErrorScale;
+    const float sphereDiameter = (box.max - box.min).Length();
+    for (uint32 level = firstLevel; level < result.LodCount(); ++level) {
+        const float patch = patches[level - firstLevel];
+        result.LodErrors[level] = std::max(result.LodErrors[level], kMissingPatchErrorScale * patch / bounds.Extent);
+        const float densityStartPx = Rendering::LodDensityDiameterPx(
+            result.TriangleCount(level - 1u), Rendering::LodProjectSettings::kDefaultLodDensityBudget);
+        if (patch * densityStartPx > patchBudgetPx * sphereDiameter)
+            result.ErrorOnlyLevelCount = std::max(result.ErrorOnlyLevelCount, result.LodCount() - level);
+    }
+}
 #endif // GE_HAVE_MESHOPTIMIZER
 
 } // namespace
@@ -1162,8 +1615,10 @@ float ComputeSilhouetteLossForTest(const Mesh& mesh, const Vector<uint32>& level
 #if defined(GE_HAVE_MESHOPTIMIZER)
     const MeshBoundsInfo bounds = ComputeMeshBounds(mesh);
     SilhouetteMasks lod0;
-    RasterizeSilhouette(mesh, mesh.Indices, bounds, lod0);
-    return ComputeSilhouetteLoss(mesh, levelIndices, bounds, lod0);
+    RasterizeSilhouette(mesh.Vertices, mesh.Indices, bounds, lod0);
+    SilhouetteMasks level;
+    RasterizeSilhouette(mesh.Vertices, levelIndices, bounds, level);
+    return SilhouetteLoss(level, lod0);
 #else
     (void)mesh;
     (void)levelIndices;
@@ -1182,6 +1637,8 @@ void RepointCornersForTest(const Mesh& mesh, Vector<uint32>& indices) {
     (void)indices;
 #endif
 }
+
+void SetLevelStartHookForTest(void (*hook)(uint32 lod)) { t_LevelStartHookForTest = hook; }
 
 bool BuildSloppyShellForTest(const Mesh& mesh, const Vector<uint32>& sloppyIndices,
                              Vector<uint32>& outLocalIndices, Vector<Vertex>& outVertices) {
@@ -1204,6 +1661,7 @@ MeshLODs GenerateMeshLODs(const Mesh& mesh, const MeshLODConfig& config) {
     result.LodErrors.push_back(0.0f);
     result.LodSloppy.push_back(0u);
     result.LodVertices.emplace_back();
+    result.LodColor0.emplace_back();
 
     const size_t srcIndexCount = mesh.Indices.size();
     const size_t vertexCount   = mesh.Vertices.size();
@@ -1291,20 +1749,12 @@ MeshLODs GenerateMeshLODs(const Mesh& mesh, const MeshLODConfig& config) {
     size_t prevIndexCount = srcIndexCount;
 
     // Attribute-honest shells need per-vertex UV/attribute context; a mesh with
-    // optional parallel streams cannot carry them per-LOD yet (C3), so its far
+    // optional parallel streams cannot carry them in a shell (C3), so its far
     // levels simply skip instead of shipping a corrupt or LOD0-only shell.
     const bool canBuildShell = CanBuildOwnVertexShell(mesh);
-    std::optional<UvIslandMap> islands;            // built lazily on first consumer
-    std::optional<SilhouetteMasks> lod0Silhouette; // built lazily on first quality level
-    std::optional<ColocatedWedges> colocated;      // built lazily on first quality level
-
-    // Coarse levels (ratio <= kPruneRatioCeiling) simplify over a pruned copy
-    // of the source: one standalone meshopt_simplifyPrune pass at the tight
-    // kPruneErrorBudget, built lazily. Decoupled from the level budgets so a
-    // generous far TargetError can never widen pruning's reach (v6 deleted
-    // 0.34-extent garlands that way). Near levels always keep every component.
-    Vector<uint32> prunedIndices;
-    bool prunedBuilt = false;
+    QualityLevelMeasures measures;
+    // Near levels keep every component.
+    PrunedSource pruned;
 
     // A cancelled load must stop simplifying instead of running to completion.
     // One meshopt_simplify* call is opaque (no progress or cancellation callback,
@@ -1320,6 +1770,8 @@ MeshLODs GenerateMeshLODs(const Mesh& mesh, const MeshLODConfig& config) {
     for (uint32 lod = 1; lod < lodCount; ++lod) {
         if (cancelRequested && cancelRequested->load(std::memory_order_acquire))
             break;
+        if (t_LevelStartHookForTest)
+            t_LevelStartHookForTest(lod);
 
         const float ratio = Math::Clamp01(config.TargetRatios[lod]);
         size_t targetIndexCount = RoundToTriangles(static_cast<size_t>(srcIndexCount * ratio));
@@ -1332,28 +1784,11 @@ MeshLODs GenerateMeshLODs(const Mesh& mesh, const MeshLODConfig& config) {
             continue;
         }
 
-        const uint32* levelSource = mesh.Indices.data();
-        size_t levelSourceCount = srcIndexCount;
-        if (ratio <= kPruneRatioCeiling) {
-            if (!prunedBuilt) {
-                prunedBuilt = true;
-                prunedIndices.resize(srcIndexCount);
-                const size_t prunedCount = meshopt_simplifyPrune(
-                    prunedIndices.data(), mesh.Indices.data(), srcIndexCount,
-                    simplifyPositions.data(), vertexCount, sizeof(float) * 3,
-                    kPruneErrorBudget);
-                // A degenerate prune (everything was floater-sized) keeps the
-                // full source — pruning must reduce, never erase the mesh.
-                if (prunedCount >= 3 && prunedCount < srcIndexCount)
-                    prunedIndices.resize(prunedCount);
-                else
-                    prunedIndices.clear();
-            }
-            if (!prunedIndices.empty()) {
-                levelSource = prunedIndices.data();
-                levelSourceCount = prunedIndices.size();
-            }
-        }
+        const std::span<const uint32> source = ratio <= kPruneRatioCeiling
+                                                   ? CoarseSourceIndices(mesh, simplifyPositions, pruned)
+                                                   : std::span<const uint32>(mesh.Indices);
+        const uint32* levelSource = source.data();
+        const size_t levelSourceCount = source.size();
 
         // The budget above is a fraction of the ORIGINAL mesh, but this level's
         // simplify INPUT is whatever the prune left. On floater-dominated
@@ -1402,7 +1837,7 @@ MeshLODs GenerateMeshLODs(const Mesh& mesh, const MeshLODConfig& config) {
         if (config.AllowSloppy && ratio <= config.SloppyRatioThreshold &&
             newCount > targetIndexCount + targetIndexCount / 2) {
             if (!canBuildShell) {
-                // C3 gap: optional streams cannot ride an own-vertex shell yet;
+                // C3 gap: optional streams and blend shapes cannot ride an own-vertex shell yet;
                 // the level skips, counted so the cook log surfaces the
                 // forfeited far savings.
                 ++result.SloppyLevelsSkippedForStreams;
@@ -1415,10 +1850,10 @@ MeshLODs GenerateMeshLODs(const Mesh& mesh, const MeshLODConfig& config) {
                     targetIndexCount, /*target_error*/ 1.0f, &sloppyError);
                 if (sloppyCount >= 3 && sloppyCount < newCount &&
                     sloppyCount < prevIndexCount) {
-                    if (!islands)
-                        islands = BuildUvIslandMap(mesh);
+                    if (!measures.Islands)
+                        measures.Islands = BuildUvIslandMap(mesh);
                     ShellBuildOutcome shell = BuildAttributeHonestShell(
-                        mesh, *islands, sloppyScratch.data(), sloppyCount, meshExtent);
+                        mesh, *measures.Islands, sloppyScratch.data(), sloppyCount, meshExtent);
                     if (shell.Accepted &&
                         static_cast<float>(shell.LocalIndices.size()) <=
                             static_cast<float>(prevIndexCount) * kMinLevelReduction) {
@@ -1427,6 +1862,7 @@ MeshLODs GenerateMeshLODs(const Mesh& mesh, const MeshLODConfig& config) {
                         result.LodErrors.push_back(sloppyError);
                         result.LodSloppy.push_back(1u);
                         result.LodVertices.push_back(std::move(shell.Vertices));
+                        result.LodColor0.emplace_back();
                         continue;
                     }
                     ++result.SloppyShellsRejected;
@@ -1453,41 +1889,21 @@ MeshLODs GenerateMeshLODs(const Mesh& mesh, const MeshLODConfig& config) {
         }
 
         Vector<uint32> lodIndices(simplified.begin(), simplified.begin() + newCount);
-
-        // Re-point every corner to the co-located wedge whose normal matches
-        // the emitted triangle's own plane, before anything measures the level:
-        // it changes which wedge each corner references, so both tripwires must
-        // see the indices that actually ship.
-        if (!colocated)
-            colocated = BuildColocatedWedges(simplifyPositions, vertexCount);
-        RepointCornersToBestMatchingWedge(mesh, *colocated, lodIndices);
-
-        // Residual chart amalgamation folds into the achieved error so a level
-        // that still interpolates across distant atlas regions (whatever the
-        // Protect flags could not prevent) engages proportionally further away
-        // instead of showing wrong palette colors at mid distances.
-        if (!islands)
-            islands = BuildUvIslandMap(mesh);
-        const float amalgamation =
-            ComputeChartAmalgamationError(mesh, *islands, lodIndices);
-        lodError = std::max(lodError, kChartAmalgamationErrorScale * amalgamation);
-
-        // Silhouette honesty: shape damage the quadric under-priced (vanished
-        // sheets, destroyed icon shapes) self-delays the level's engagement.
-        if (!lod0Silhouette) {
-            lod0Silhouette.emplace();
-            RasterizeSilhouette(mesh, result.LodIndices[0], meshBounds, *lod0Silhouette);
-        }
-        const float silhouetteLoss =
-            ComputeSilhouetteLoss(mesh, lodIndices, meshBounds, *lod0Silhouette);
-        lodError = std::max(lodError, kSilhouetteErrorScale * silhouetteLoss);
+        lodError = FinishQualityLevel(mesh, meshBounds, simplifyPositions, measures, lodIndices, lodError);
 
         result.LodIndices.push_back(std::move(lodIndices));
         result.LodErrors.push_back(lodError);
         result.LodSloppy.push_back(0u);
         result.LodVertices.emplace_back();
+        result.LodColor0.emplace_back();
         prevIndexCount = newCount;
     }
+
+    AppendContinuationLevels(mesh, meshBounds, simplifyPositions, vertexLocks, borderOption, pruned,
+                             measures, result);
+    // A cancelled load drops the chain, so it needs no measure.
+    if (!cancelRequested || !cancelRequested->load(std::memory_order_acquire))
+        RecordMissingPatches(mesh, meshBounds, simplifyPositions, measures, result);
 #else
     (void)config;
     (void)generatable;
@@ -1504,9 +1920,9 @@ uint32 GenerateMeshLODsInto(Mesh& mesh, const MeshLODConfig& config,
     mesh.ExtraLODSloppy.clear();
     mesh.ExtraLODVertices.clear();
     mesh.ExtraLODColor0.clear();
+    mesh.ExtraLODStreams.clear(); // a generated level carries no joints, weights or UV1..UV7 of its own
     // ExtraLODs[j] = LOD(j+1); its error/sloppy/vertex-block live at slot j+1 of
-    // the MeshLODs arrays (LOD0 occupies slot 0). Keep the four arrays the same
-    // size.
+    // the MeshLODs arrays (LOD0 occupies slot 0). Keep the arrays the same size.
     bool anyOwnVertexLevel = false;
     for (uint32 lod = 1; lod < lods.LodCount(); ++lod) {
         mesh.ExtraLODs.push_back(std::move(lods.LodIndices[lod]));
@@ -1514,13 +1930,18 @@ uint32 GenerateMeshLODsInto(Mesh& mesh, const MeshLODConfig& config,
         mesh.ExtraLODSloppy.push_back(lods.LodSloppy[lod]);
         anyOwnVertexLevel |= !lods.LodVertices[lod].empty();
         mesh.ExtraLODVertices.push_back(std::move(lods.LodVertices[lod]));
+        mesh.ExtraLODColor0.push_back(std::move(lods.LodColor0[lod]));
     }
     // Normalize an all-index-only chain to an empty block array: "no blocks" and
     // "N empty blocks" are semantically identical, and the canonical form keeps
     // the GPU content hash and the cook bytes stable across the generate and
-    // cache-hit paths.
+    // cache-hit paths. The color blocks follow the same rule.
     if (!anyOwnVertexLevel)
         mesh.ExtraLODVertices.clear();
+    if (!anyOwnVertexLevel || !mesh.HasColor0())
+        mesh.ExtraLODColor0.clear();
+    mesh.ContinuationLODCount = static_cast<uint8>(lods.ContinuationLevelCount);
+    mesh.ErrorOnlyLODCount = static_cast<uint8>(lods.ErrorOnlyLevelCount);
     if (outStats) {
         outStats->ShellsRejected += lods.SloppyShellsRejected;
         outStats->ShellsSkippedForStreams += lods.SloppyLevelsSkippedForStreams;
@@ -1552,10 +1973,6 @@ void OrderShippedLevelsForVertexCache(Vector<Mesh>& meshes,
     (void)meshes;
     (void)materials;
 #endif
-}
-
-bool ShouldGenerateLODsForMesh(const Mesh& mesh, bool generateSkinned) {
-    return generateSkinned || !mesh.IsSkinned();
 }
 
 bool IsMeshLODGenerationAvailable() {

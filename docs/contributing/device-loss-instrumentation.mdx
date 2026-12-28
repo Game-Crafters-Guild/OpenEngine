@@ -22,9 +22,9 @@ This engine ships with `VK_EXT_descriptor_buffer` ON, and several standard instr
 | DebugPrintf | Shader-side printf | No: force-disabled by the layer | n/a |
 | Crash Diagnostic Layer :badge[external]{variant=note} | WHERE execution stopped, at *per-command* granularity | Yes: inserts buffer markers, touches no descriptors | Marker writes only; `sync_after_commands` does add barriers |
 
-### Measured capability on the current dev machine
+### What your GPU offers
 
-From `DeviceDiagnosticsTests` (headless, prints on every run — re-check rather than trusting this table on other hardware):
+`DeviceDiagnosticsTests` runs without a window and prints what the GPU of your machine offers. One desktop GPU printed this:
 
 ```text title="DeviceDiagnosticsTests probe lines"
 [ probe    ] VK_NV_device_diagnostic_checkpoints advertised=yes available=yes
@@ -32,11 +32,11 @@ From `DeviceDiagnosticsTests` (headless, prints on every run — re-check rather
 [ probe    ] VK_AMD_buffer_marker advertised=yes (crash-diagnostic-layer per-command granularity)
 ```
 
-All three instruments are therefore available here. Because `VK_AMD_buffer_marker` is present, the Crash Diagnostic Layer can use its buffer-marker path rather than falling back to checkpoints.
+All three instruments are available on that GPU. Because `VK_AMD_buffer_marker` is present, the Crash Diagnostic Layer can use its buffer-marker path rather than falling back to checkpoints.
 
 ### Why checkpoints alone are not enough here
 
-On this machine every queue family reports `checkpointExecutionStageMask = 0x2001`: `TOP_OF_PIPE | BOTTOM_OF_PIPE` and nothing else. A pass therefore reports only "started" and "finished". When a checkpoint dump brackets a fault as *the same pass at both stages*, the pass ran to completion and checkpoints cannot narrow the window further, no matter how many markers are added. That is a hardware/driver granularity limit, not a wiring gap, which is what motivates the other two instruments.
+On that GPU, every queue family reports `checkpointExecutionStageMask = 0x2001`: `TOP_OF_PIPE | BOTTOM_OF_PIPE` and nothing else. A pass therefore reports only "started" and "finished". When a checkpoint dump brackets a fault as *the same pass at both stages*, the pass ran to completion and checkpoints cannot narrow the window further, no matter how many markers are added. That is a hardware/driver granularity limit, not a wiring gap, which is what motivates the other two instruments.
 
 ## Arming them
 
@@ -70,7 +70,7 @@ Reported addresses are precise only to a power-of-two granule (`addressPrecision
 
 The retrieval is a two-call protocol and `VK_INCOMPLETE` has three independent causes, so the report names which one fired rather than asserting that records were lost:
 
-- `NOTE: records TRUNCATED (n/m address, n/m vendor)`: records were genuinely lost. If it adds `— capped at 256 records per array`, *we* dropped them: the driver reported an implausible count and the request was capped rather than allowed to allocate unbounded inside the crash handler.
+- `NOTE: records TRUNCATED (n/m address, n/m vendor)`: records were genuinely lost. If it adds `— capped at 256 records per array`, the engine dropped them: the driver reported an implausible count and the request was capped rather than allowed to allocate unbounded inside the crash handler.
 - `NOTE: all records retrieved; driver also holds an N-byte vendor binary
  crash dump (not requested...)`: **nothing was lost.** The vendor blob is declined on purpose (it needs a vendor offline tool), and declining it returns `VK_INCOMPLETE` by itself. Since `deviceFaultVendorBinary` is not enabled, a conformant driver should report 0 here, so a nonzero size also says something about the driver.
 - `NOTE: driver returned VK_INCOMPLETE but reported nothing short`: the driver's record counts moved between the sizing and retrieval calls, which the spec forbids. Records may be missing that these numbers cannot name.
@@ -79,6 +79,31 @@ The retrieval is a two-call protocol and `VK_INCOMPLETE` has three independent c
 :::
 
 If the extension is unavailable, or the driver did not report the loss (fault injection, the hung-escalation cap, or a queue timeline that reads more than one past its last submitted value, none of which proves the *lost* state that `vkGetDeviceFaultInfoEXT` requires), the loss path says so explicitly rather than printing nothing. An absent report is never mistaken for a clean one.
+
+### Fault address names — `GE_VK_GPU_CHECKPOINTS=1`
+
+The fault records give an address, not a resource. `GE_VK_GPU_CHECKPOINTS=1` also arms an address record when the device has `VK_EXT_device_address_binding_report`. The driver then reports each GPU address range that a buffer, an image or a memory block takes or gives back, and the engine keeps the newest 65,536 of these events with the object's debug name and the frame. A normal run asks the driver for nothing more and keeps no record. Startup states which case you have:
+
+```text
+VulkanDevice: GPU address record ARMED (GE_VK_GPU_CHECKPOINTS, VK_EXT_device_address_binding_report, 65536 events) — ...
+VulkanDevice: GPU address record UNAVAILABLE (no VK_EXT_device_address_binding_report on this device) — ...
+```
+
+After the fault records, the loss report names each fault range:
+
+```text title="Fault address names"
+VulkanDevice: fault address names: [0] [0x7001000, 0x7002000): holds 'MyMesh.Vertices' buffer 0x... [0x7000000, 0x7010000) 65536 B bound at frame 3
+VulkanDevice: fault address names: [1] [0x8000001000, 0x8000002000): no recorded range holds or held it
+VulkanDevice: fault address names: the address record holds all 1834 events, from frame 0
+```
+
+- `holds ... bound at frame N`: the object held the range when the device was lost. The read went to a live resource, so look for a wrong offset or a wrong size.
+- `last held ... unbound at frame N`: the object gave the range back at frame N. The GPU read a freed resource: look for a descriptor or an address that outlived it.
+- `no recorded range holds or held it`: no object of this device's instance had the range while the record ran. An instruction address (`IP_...`) is normally in no range.
+
+The record belongs to the Vulkan instance, so it also holds the ranges of other devices of that instance. An in-place device rebuild clears it. When the record is full, the last line says from which frame it reaches back.
+
+The log drains on a thread of its own, so a process that ends right after a loss can lose these lines. Set `GE_VK_DEVICE_LOSS_REPORT_FILE=<path>` to also append the loss line, the marker ring, the checkpoints and the fault records with their names to that file on the loss itself.
 
 ### GPU-AV buffer-content checks — `GE_VK_GPU_AV=1`
 
@@ -112,7 +137,7 @@ Ships with the Vulkan SDK as `VK_LAYER_LUNARG_crash_diagnostic`. It is registere
 
 ```bat title="Load the Crash Diagnostic Layer"
 set VK_LOADER_LAYERS_ENABLE=VK_LAYER_LUNARG_crash_diagnostic
-set CDL_OUTPUT_PATH=C:\Dev\_cdl
+set CDL_OUTPUT_PATH=C:\Temp\cdl
 set CDL_INSTRUMENT_ALL_COMMANDS=true
 set CDL_DUMP_COMMANDS=all
 set CDL_DUMP_SHADERS=on_crash
@@ -138,7 +163,7 @@ With `VK_AMD_buffer_marker` it writes a per-command marker value and gets true p
 
 ## Suggested order for a device-loss investigation
 
-1. **Read the existing loss log first.** Checkpoints plus device fault are already armed and cost nothing. If the fault records name an address, correlate it with buffer device addresses before adding any instrument.
+1. **Read the existing loss log first.** Checkpoints plus device fault are already armed and cost nothing. If the fault records give an address, run again with `GE_VK_GPU_CHECKPOINTS=1`: the fault address names line says which object holds or last held it.
 2. **If the fault window is a single pass that both started and finished**, checkpoints are exhausted. Go to per-command granularity with the Crash Diagnostic Layer rather than adding more markers.
 3. **If the suspect pass consumes GPU-written indirect arguments or an index buffer**, run `GE_VK_GPU_AV=1`. That is exactly the check that is otherwise missing, and it produces a VUID rather than a silent fault. Corroborate any hit against a control run.
 4. **Only then reach for RenderDoc.** A capture of a run that device-losses is often unobtainable. The passive instruments above survive the loss, which is why they come first.

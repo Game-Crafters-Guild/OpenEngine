@@ -11,6 +11,7 @@
 #include "TerrainECS/TerrainService.h"
 #include "TerrainHeightFunction/TerrainHeightFunctionInstances.h"
 #include "TerrainHeightFunction/TerrainHeightFunctionRegistry.h"
+#include "Types/PathUtils.h"
 
 #include <gtest/gtest.h>
 #include <windows.h>
@@ -59,8 +60,7 @@ fs::path ExecutableDirectory()
 bool LoadProbe(const fs::path& root, const fs::path& dll)
 {
     Check(ns::WriteBuildCacheRecord(ns::NativeModuleCacheDir(root, ns::EngineBuildConfiguration()) / "build",
-                                    ns::BuildCacheRecord{"terrain-height-function-test", dll.generic_string(), "",
-                                                         ns::EngineBuildIdentity()}),
+                                    ns::BuildCacheRecord{"terrain-height-function-test", GameEngine::PathToUtf8(dll)}),
           "could not write the build record");
     return EngineCore::GetInstance().GetNativeScriptManager()->LoadPrebuiltUserModule(root, kModuleId);
 }

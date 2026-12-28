@@ -36,6 +36,7 @@
 #include "ScopedEditorUserDataRoot.h"
 #include "TestTempDir.h"
 #include "Types/ColorUtils.h"
+#include "Types/PathUtils.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/CollapsibleInfoCard.h"
 #include "UI/Controls/Dropdown.h"
@@ -196,9 +197,7 @@ class MarkupEditorBridgeTest : public ::testing::Test
     // What a scene save does to an untagged entity: it gives it a scene tag.
     void Tag(ECS::EntityHandle entity, const std::string& tag)
     {
-        Components::SceneEntityTag sceneTag{};
-        std::strncpy(sceneTag.value, tag.c_str(), sizeof(sceneTag.value) - 1);
-        World.AddComponentImmediate(entity, sceneTag);
+        World.AddComponentImmediate(entity, Components::MakeSceneEntityTag(tag));
     }
 
     void Hide(ECS::EntityHandle entity) { m_Bridge->SetHidden(World, {&entity, 1}, true); }
@@ -556,6 +555,19 @@ TEST_F(MarkupEditorBridgeTest, TheViewerFileListsScenesAndTagsInNameOrder)
     EXPECT_EQ(user.Json().at("markupViewer").dump(),
               R"({"hidden":{"Scenes/Harbor.scene":["pier"],"Scenes/Village.scene":["dock","lake","reeds"]},)"
               R"("seen":{"Scenes/Village.scene":{"dock":1000,"lake":1000,"reeds":1000}}})");
+}
+
+// The scene's name holds a Greek and a Hebrew letter, which no single-byte code page holds together.
+// Its key in the viewer file is its path in the project as UTF-8 text.
+TEST_F(MarkupEditorBridgeTest, AScenePathWithLettersOutsideTheCodePageIsItsKeyAsUtf8)
+{
+    m_Bridge->LoadProjectState(m_Project);
+    m_ScenePath = m_Project / "Scenes" / PathFromUtf8("\xCE\xA9\xD7\x90.scene");
+    Hide(CreateTaggedMarkup("pier"));
+
+    Editor::SettingsStore user = Editor::OpenUserProjectSettings(m_Project);
+    ASSERT_TRUE(user.Load());
+    EXPECT_EQ(user.Json().at("markupViewer").at("hidden").dump(), "{\"Scenes/\xCE\xA9\xD7\x90.scene\":[\"pier\"]}");
 }
 
 // The last look is the user's, per project: in the next session the agent's change from before

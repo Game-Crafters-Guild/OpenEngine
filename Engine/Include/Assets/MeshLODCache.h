@@ -59,12 +59,25 @@ enum class LodCacheStatus : uint8 {
 // fails the exact version check below and misses cleanly — a one-time full
 // re-cook on first load after the bump (dev-only; packaged titles co-version the
 // importer + baked cache).
-inline constexpr uint32 kLodCacheFormatVersion = 3u;
+//
+// v4: each submesh gains a continuation-count byte after its level count: the
+// generated levels at the end of its chain that continue it below the
+// configured levels (Mesh::ContinuationLODCount).
+//
+// v5: each level gains a colored byte after its vertexCount field: 1 when RGBA
+// floats, four per vertex, follow its vertex block (Mesh::ExtraLODColor0). An
+// own-vertex level has colors when, and only when, its parsed submesh has them.
+//
+// v6: each submesh gains an error-only count byte after its continuation count:
+// the generated levels at the end of its chain that only their error starts
+// (Mesh::ErrorOnlyLODCount), the continuation levels included.
+inline constexpr uint32 kLodCacheFormatVersion = 6u;
 
 // Authored admission affects the parsed submesh partition before generated
 // cache application. Fold it independently of the generator algorithm version.
 // v1 admits aligned per-level RGBA; authored payloads still come from source.
-inline constexpr uint32 kAuthoredLodImportVersion = 1u;
+// v2 admits own-vertex levels of skinned meshes and of meshes with UV1..UV7.
+inline constexpr uint32 kAuthoredLodImportVersion = 2u;
 
 // Bump when the generator algorithm changes in a way that alters produced indices
 // for an unchanged config + input. Folded into the config hash so a generator
@@ -139,13 +152,49 @@ inline constexpr uint32 kAuthoredLodImportVersion = 1u;
 // import puts every shipped level in vertex-cache order after the chain is final
 // (OrderShippedLevelsForVertexCache).
 //
+// v15: a chain that holds every configured level continues below them with
+// position-only quality levels, each at kContinuationTriangleStep of its
+// predecessor's triangles, whose error is at least their measured distance to LOD0.
+//
+// v17: a continuation level scales its parts (an own vertex block) so that it
+// covers as much as the last configured level, and ends the chain when it
+// cannot.
+//
+// v18: coverage is the cells of all views together, so a view in which a flat
+// mesh is edge-on adds nothing.
+//
+// v19: the coverage raster fills row spans; a cell center on a triangle edge
+// and a triangle with no area count as the span test decides.
+//
+// v20: a continuation level bisects the widening of its parts up to the scale
+// limit, so a chain ends only when the limit cannot keep the coverage.
+//
+// v21: a continuation level of a mesh with vertex color scales its parts and
+// carries the colors of its vertices, and the chain ends at a level that loses
+// the mesh's mean color. Scaled parts stay inside LOD0's box; only the
+// first added level may pass it, where it cannot keep its coverage inside.
+//
+// v22: the first added level may grow its parts to a box of at most 1.25 times
+// LOD0's, and the chain also ends at a level whose mean color lies too far from
+// the last configured level's.
+//
+// v23: a skinned mesh simplifies its full source at every configured level; only
+// static meshes prune the source of their coarse levels. A mesh with blend
+// shapes gets no own-vertex shell.
+//
+// v24: the continuation levels of a skinned mesh simplify its full source too.
+//
+// v26: the error of a skinned level and of a continuation level holds the widest
+// patch of LOD0's visible surface that the level does not draw, and the density
+// need does not start a skinned level where that patch shows.
+//
 // Bump this on EVERY generator-behavior change, including intra-iteration
 // commits: v8 covered two behaviorally different generators (v8a silhouette
 // fold, v8b corner re-point), so cooks measured across those commits aliased
 // in .Cache/Lod and cross-commit comparisons silently reused the older cook.
 // If a change is meant to be measured, it needs its own version — otherwise
 // purge .Cache/Lod between measurement runs.
-inline constexpr uint32 kLodGeneratorVersion = 14u;
+inline constexpr uint32 kLodGeneratorVersion = 26u;
 
 // Full FNV-1a-64 content hash of a model's source bytes. Portable across machines
 // and fresh git checkouts (unlike the registry's mtime+size fingerprint), at the
@@ -154,7 +203,7 @@ inline constexpr uint32 kLodGeneratorVersion = 14u;
 uint64 ComputeLodSourceHash(const uint8* data, std::size_t size);
 
 // Hash the resolved generation inputs: the MeshLODConfig fields that affect
-// produced indices, the skinned opt-in, meshopt + generator + authored-import revisions, and
+// produced indices, meshopt + generator + authored-import revisions, and
 // the format-specific parse-options hash (FBX / glTF / Blend loader options;
 // 0 for formats with none). A non-zero parseOptionsHash is folded in, so a
 // parse-option change is a miss; a 0 leaves the hash byte-identical to a
@@ -162,8 +211,7 @@ uint64 ComputeLodSourceHash(const uint8* data, std::size_t size);
 // and packaging must fold identical inputs so their keys agree. The authored-
 // import revision is a defaulted parameter so callers bind the current salt
 // while tests can perturb it.
-uint64 ComputeLodConfigHash(const MeshLODConfig& config, bool generateSkinned,
-                            uint64 parseOptionsHash,
+uint64 ComputeLodConfigHash(const MeshLODConfig& config, uint64 parseOptionsHash,
                             uint32 authoredImportVersion = kAuthoredLodImportVersion);
 
 // Provenance fingerprint of the produced LOD output (index buffers + errors),
@@ -172,8 +220,8 @@ uint64 ComputeLodConfigHash(const MeshLODConfig& config, bool generateSkinned,
 // (A5: derived provenance lives in the header, never in the authoritative kv).
 uint64 ComputeGeneratedLodHash(const Vector<Mesh>& meshes);
 
-// Serialize every mesh's ExtraLODs / ExtraLODErrors / ExtraLODSloppy — plus the
-// per-level ExtraLODVertices block for generated own-vertex shells — to `file`,
+// Serialize every mesh's ExtraLODs / ExtraLODErrors / ExtraLODSloppy / ContinuationLODCount / ErrorOnlyLODCount —
+// plus the per-level ExtraLODVertices and ExtraLODColor0 blocks of generated own-vertex levels — to `file`,
 // written atomically via a temp file + rename so a crash mid-write can never
 // leave a half-blob that passes magic/version with a truncated tail. Meshes with
 // no ExtraLODs serialize as zero-LOD entries so the submesh array stays aligned

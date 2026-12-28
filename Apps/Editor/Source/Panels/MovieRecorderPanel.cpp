@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <format>
 #include <memory>
 #include <string>
 #include <system_error>
@@ -43,6 +44,14 @@ namespace
 namespace Prefs = Editor::MovieRecorderPrefs;
 constexpr auto kRecentRecordingListVerificationInterval = std::chrono::milliseconds(250);
 constexpr double kRecentRecordingListVerificationSeconds = 15.0;
+
+// What each encoder mode allows, by the labels that the dropdown shows.
+std::string EncoderModeTooltip()
+{
+    return std::format("{}: a software encoder can record. {}: where the platform has hardware encoding, the "
+                       "recording fails when no hardware encoder accepts it.",
+                       Prefs::kEncoderModeAllowSoftwareLabel, Prefs::kEncoderModeHardwareLabel);
+}
 
 Editor::SettingsStore OpenSettings()
 {
@@ -559,11 +568,12 @@ void MovieRecorderPanel::BuildUI()
 
     {
         m_EncoderDropdown = InspectorUI::AddDropdownRow(settingsBody, "Encoder", {
-            {"hardware", "Hardware accel"},
-            {"software-ok", "Allow fallback"},
-        }, 0, "Hardware acceleration mode");
+            {Prefs::kEncoderModeHardware, Prefs::kEncoderModeHardwareLabel},
+            {Prefs::kEncoderModeAllowSoftware, Prefs::kEncoderModeAllowSoftwareLabel},
+        }, 0, EncoderModeTooltip().c_str());
         if (m_EncoderDropdown)
         {
+            m_EncoderDropdown->SetSelectedValue(Prefs::kDefaultEncoderMode);
             m_EncoderDropdown->SetOnValueChanged([this](const std::string&) { CommitSettingsChange("Change Movie Encoder Mode"); });
         }
     }
@@ -738,7 +748,7 @@ void MovieRecorderPanel::LoadSettings()
         m_HdrDropdown->SetSelectedValue(hdr);
     }
 
-    std::string encoderMode = "hardware";
+    std::string encoderMode = Prefs::kDefaultEncoderMode;
     prefs.TryGetString(Prefs::kEncoderMode, encoderMode);
     if (m_EncoderDropdown)
     {
@@ -2083,10 +2093,10 @@ std::string MovieRecorderPanel::SelectedEncoderMode() const
 {
     if (!m_EncoderDropdown)
     {
-        return "hardware";
+        return Prefs::kDefaultEncoderMode;
     }
     const std::string value = m_EncoderDropdown->GetSelectedValue();
-    return value.empty() ? "hardware" : value;
+    return value.empty() ? Prefs::kDefaultEncoderMode : value;
 }
 
 const char* MovieRecorderPanel::CodecFilterPattern() const

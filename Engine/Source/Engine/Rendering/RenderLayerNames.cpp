@@ -3,6 +3,7 @@
 #include "Engine/Build/GameConfig.h"
 #include "Logger/Logger.h"
 #include "Rendering/RenderLayersScriptApi.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <bit>
@@ -131,7 +132,7 @@ RenderLayerNames RenderLayerNames::Load(const std::filesystem::path& workspaceRo
     if (root.is_discarded() || !root.is_object())
     {
         Logger::Log::Warning("RenderLayerNames: '{}' is not readable JSON; every layer keeps its default name",
-                             settingsPath.generic_string());
+                             PathToUtf8(settingsPath));
         return {};
     }
     const auto rendering = root.find(kRenderingKey);

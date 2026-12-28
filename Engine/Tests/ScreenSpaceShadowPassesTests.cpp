@@ -1,21 +1,31 @@
-#include <gtest/gtest.h>
+#include "Engine/Rendering/ScreenSpaceShadows/ScreenSpaceShadowPasses.h"
+
+#include "Assets/ModelAsset.h"
 #include "Components/Rendering/PostProcessEffects/ShadowSettingsEffect.h"
-#include "ECS/World.h"
 #include "ECS/ECSTemplates.h"
+#include "ECS/World.h"
+#include "Engine/Rendering/Material.h"
 #include "Engine/Rendering/PostProcessEffectRegistry.h"
 #include "Engine/Rendering/PostProcessVolumeExtract.h"
-#include "Engine/Rendering/ScreenSpaceShadows/ScreenSpaceShadowPasses.h"
+#include "Engine/Rendering/RenderOrigin.h"
+#include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/ShadowMapRenderFeature.h"
 #include "Mathematics/MatrixOps.h"
+#include "Mathematics/WorldPosition.h"
 #include "Rendering/Camera/CameraTypes.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
+#include "RGPassQuery.h"
 #include "TestDeviceHelper.h"
+
 #include <array>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <string>
 #include <vector>
+
+#include <gtest/gtest.h>
 
 using namespace GameEngine;
 using namespace GameEngine::Rendering;
@@ -361,4 +371,112 @@ TEST(ScreenSpaceShadowSettings, CascadeDepthRoundingRejectsJitterWithoutConverge
         EXPECT_FLOAT_EQ(feature.GetSDSMBounds(1).nearDepth, target.nearDepth);
         EXPECT_FLOAT_EQ(feature.GetSDSMBounds(1).farDepth, target.farDepth);
     }
+}
+
+// The world pass draws the surfaces that phase B of the occlusion cull recovered, and the contact mask holds them:
+// it is traced after the depth recover.
+TEST(ScreenSpaceShadowPasses, TheContactMaskOfTheWorldPassIsTracedAfterTheDepthRecover)
+{
+    auto device = CreateVulkanDeviceFast();
+    if (!device) GTEST_SKIP() << "No Vulkan device";
+
+    RenderServices renderServices;
+    ASSERT_TRUE(renderServices.Initialize(device.get()));
+    {
+        const CameraId cameraId = renderServices.Views().AllocateCamera("SSSRecoverCam");
+        const ViewId viewId = renderServices.Views().AllocateView("SSSRecoverView", cameraId);
+        renderServices.Views().SetViewRenderLayerMask(viewId, RenderLayerMask::Default());
+        ViewClearConfig clear{};
+        clear.clearColor = true;
+        clear.clearDepth = true;
+        renderServices.Views().SetViewTargets(viewId, 0, 0, 0, clear);
+
+        CameraData camera = PerspectiveCamera();
+        SetCameraEye(camera, Mathematics::WorldPosition{0.0, 0.0, 0.0});
+        renderServices.Views().SetCameraData(cameraId, camera, CameraRanges{0.1f, 200.0f});
+
+        Mesh mesh{};
+        mesh.Name = "SSSRecoverTriangle";
+        Vertex v0{}, v1{}, v2{};
+        v0.Position[1] = 1.0f;
+        v1.Position[0] = -1.0f;
+        v1.Position[1] = -1.0f;
+        v2.Position[0] = 1.0f;
+        v2.Position[1] = -1.0f;
+        v0.Normal[2] = v1.Normal[2] = v2.Normal[2] = 1.0f;
+        mesh.Vertices = {v0, v1, v2};
+        mesh.Indices = {0, 1, 2};
+        const MeshGPUHandle meshHandle =
+            renderServices.GetMeshGPURegistry().RegisterSubmesh({GUID::Generate(), 0}, mesh, false);
+
+        Material material = Material::TestFactory::Create(GUID::Generate(), "SSSRecoverMat", 32u);
+        Material::TestFactory::SetGraphicsPipelineId(material, GraphicsPipelineId{1u});
+        Material::TestFactory::SetGpuSceneMaterialIndex(material, 1u);
+
+        renderServices.BeginWorldDrawFrame();
+        WorldSubmissionRecord submission{};
+        submission.viewId = viewId;
+        submission.meshHandle = meshHandle;
+        submission.material = &material;
+        submission.renderLayerMask = RenderLayerMask::Default();
+        renderServices.SubmitWorldSubmissions(std::span<const WorldSubmissionRecord>(&submission, 1u));
+        renderServices.BuildWorldBatchKeys();
+
+        ExtractedLight sun{};
+        sun.type = Components::LightType::Directional;
+        sun.castsShadows = 1;
+        sun.castsLight = 1;
+        sun.directionWS[0] = 0.48f;
+        sun.directionWS[1] = -0.6f;
+        sun.directionWS[2] = 0.64f;
+        sun.cascadeCount = 1;
+        renderServices.SubmitLight(0u, sun);
+
+        ResolvedShadowSettings shadow{};
+        shadow.HasOverride = true;
+        shadow.ScreenSpaceShadows = true;
+        renderServices.SetWorldShadowSettings(0u, shadow);
+
+        constexpr uint32_t kTargetExtent = 64u;
+        TextureDesc colorDesc{};
+        colorDesc.width = kTargetExtent;
+        colorDesc.height = kTargetExtent;
+        colorDesc.depth = colorDesc.mipLevels = colorDesc.arrayLayers = colorDesc.sampleCount = 1;
+        colorDesc.format = static_cast<uint32_t>(TextureFormat::RGBA8_UNORM);
+        colorDesc.usage = static_cast<uint32_t>(TextureUsage::RenderTarget | TextureUsage::ShaderResource);
+
+        Pools pools(device.get());
+        RG::RGFrame frame(device.get(), &pools.Persistent, &pools.Transient, &pools.Upload);
+        frame.BeginFrame(0);
+        const RG::RGTexture color = frame.ImportPersistentTexture("SSSRecover.Color", colorDesc);
+        const RG::RGTexture depth = frame.ImportPersistentTexture(
+            "SSSRecover.Depth", DepthDesc(kTargetExtent, kTargetExtent));
+
+        ASSERT_TRUE(renderServices.AddWorldDepthPrepassForView(frame, viewId, depth, 0.0f).IsValid());
+        const RG::RGPass recover = renderServices.AddWorldDepthRecoverPassForView(frame, viewId, depth);
+        ASSERT_TRUE(recover.IsValid());
+
+        RenderServices::WorldPassTargetsRG targets{};
+        targets.Color = color;
+        targets.Depth = depth;
+        const auto world = renderServices.AddWorldPassForView(
+            frame, viewId, targets, MaterialKeyword::Shadows, RenderServices::WorldPassDrawScope::All);
+        ASSERT_TRUE(world.Pass.IsValid());
+
+        const std::string maskName = "ScreenSpaceShadows.View" + std::to_string(static_cast<uint32_t>(viewId));
+        const RG::RGTexture mask = frame.FindTexture(maskName.c_str());
+        ASSERT_TRUE(mask.IsValid()) << "the world pass must declare the screen-space shadow mask";
+
+        const auto keywords = renderServices.GetWorldPassKeywords(viewId);
+        ASSERT_TRUE(keywords.has_value());
+        ASSERT_TRUE(HasKeyword(*keywords, MaterialKeyword::ScreenSpaceShadows));
+        EXPECT_TRUE(GameEngine::Testing::RGQuery::ReadsSampled(frame.Graph(), world.Pass.Id, mask.Id));
+        for (const RG::RGAccessRecord& access : frame.Graph().Accesses())
+        {
+            if (access.Resource == mask.Id && RG::IsWrite(access.Access))
+                EXPECT_GT(access.Pass, recover.Id) << frame.Graph().PassName(access.Pass);
+        }
+        device->WaitForIdle();
+    }
+    renderServices.Shutdown();
 }

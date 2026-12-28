@@ -150,8 +150,8 @@ struct TextureAlphaProbeResult
 /// resolve to "keep Mask", but only Unprobeable may be remembered.
 TextureAlphaProbeResult ProbeTextureMinAlphaFromBytes(const uint8* bytes, size_t size);
 
-/// Reads the file (refusing anything past kMaxProbeSourceBytes) and forwards to
-/// ProbeTextureMinAlphaFromBytes. Unreadable files are Unprobeable.
+/// Reads the file from the game's packed content first, else the disk (refusing anything past kMaxProbeSourceBytes),
+/// and forwards to ProbeTextureMinAlphaFromBytes. Unreadable files are Unprobeable.
 TextureAlphaProbeResult ProbeTextureMinAlphaFromFile(const std::filesystem::path& path);
 
 } // namespace GameEngine

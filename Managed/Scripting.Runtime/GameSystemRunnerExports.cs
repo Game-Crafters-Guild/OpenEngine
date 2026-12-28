@@ -31,17 +31,32 @@ namespace GameEngine.Scripting.Runtime
             }
         }
 
-        [UnmanagedCallersOnly(EntryPoint = "ge_scripts_tick", CallConvs = new[] { typeof(CallConvCdecl) })]
-        public static int NativeTick(float deltaTime)
+        [UnmanagedCallersOnly(EntryPoint = "ge_scripts_tick_frame", CallConvs = new[] { typeof(CallConvCdecl) })]
+        public static int NativeTickFrame(float gameplayDeltaTime, float realDeltaTime)
         {
             try
             {
-                GameSystemRunner.Tick(deltaTime);
+                GameSystemRunner.Tick(gameplayDeltaTime, realDeltaTime);
                 return 0;
             }
             catch (Exception ex)
             {
-                Console.Error.WriteLine($"[GameSystemRunner] NativeTick failed: {ex}");
+                Console.Error.WriteLine($"[GameSystemRunner] NativeTickFrame failed: {ex}");
+                return -1;
+            }
+        }
+
+        [UnmanagedCallersOnly(EntryPoint = "ge_scripts_tick_simulation", CallConvs = new[] { typeof(CallConvCdecl) })]
+        public static int NativeTickSimulation(ulong tick, double fixedDeltaSeconds)
+        {
+            try
+            {
+                GameSystemRunner.TickSimulation(tick, fixedDeltaSeconds);
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[GameSystemRunner] NativeTickSimulation failed: {ex}");
                 return -1;
             }
         }

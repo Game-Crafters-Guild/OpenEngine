@@ -13,6 +13,7 @@
 #include "UI/GlyphRunEmitter.h"
 #include "UI/UITextureRegistry.h"
 #include "Logger/Logger.h"
+#include "Types/PathUtils.h"
 #include <sstream>
 #include <algorithm>
 #include <vector>
@@ -264,7 +265,7 @@ bool DiffPanel::OpenDiff(const std::filesystem::path& filePath,
     m_CurrentFilePath = filePath;
     m_OriginalContent = originalContent;
     m_CurrentContent = currentContent;
-    const bool isSceneDiff = filePath.extension() == ".scene";
+    const bool isSceneDiff = LowerCaseExtension(filePath) == ".scene";
 
     if (isSceneDiff)
     {

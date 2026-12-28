@@ -39,6 +39,7 @@ WindLocalAxes WindFrame::AxesAt(const Mathematics::WorldPosition& point) const
         // The center has no up and no east: no wind there.
         axes.East = Mathematics::Vector3();
         axes.North = Mathematics::Vector3();
+        axes.Up = Mathematics::Vector3();
         return axes;
     }
 

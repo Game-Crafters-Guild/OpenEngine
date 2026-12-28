@@ -12,15 +12,14 @@ using namespace GameEngine::Rendering;
 
 struct PC64 { unsigned char bytes[64]; };
 
-static bool LoadBlob(const char* p, std::vector<uint8_t>& out) {
+static bool LoadBlob(const std::filesystem::path& p, std::vector<uint8_t>& out) {
     std::ifstream in(p, std::ios::binary);
     if (!in) return false;
     out.assign(std::istreambuf_iterator<char>(in), {});
     return true;
 }
 static bool LoadShaderWithFallbacks(const char* name, std::vector<uint8_t>& out) {
-    std::string p = GameEngine::Rendering::Utils::ResolveShaderPath(name);
-    return LoadBlob(p.c_str(), out);
+    return LoadBlob(GameEngine::Rendering::Utils::ResolveShaderPath(name), out);
 }
 
 TEST(TypedPushConstants, OffsetWritesWithinDeclaredLimit) {

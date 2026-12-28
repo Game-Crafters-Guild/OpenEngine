@@ -13,6 +13,7 @@
 #include "Components/Transform.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
+#include "SceneView/Gizmos/GizmoUnitCircle.h"
 #include "SceneView/SceneViewEvents.h"
 #include "SceneView/SceneViewGizmos.h"
 #include "SceneView/SceneViewProjection.h"
@@ -21,7 +22,6 @@
 using GameEngine::Color;
 using GameEngine::Editor::SceneTools::BuildBillboardBasis;
 using GameEngine::Editor::SceneTools::BuildPlaneBasis;
-using GameEngine::Editor::SceneTools::BuildThickLineQuad;
 using GameEngine::Editor::SceneTools::ComputeGizmoIconWorldRadius;
 using GameEngine::Editor::SceneTools::DrawCircleInto;
 using GameEngine::Editor::SceneTools::DrawWireEllipsoid;
@@ -45,6 +45,8 @@ using GameEngine::Rendering::ViewId;
 namespace
 {
 constexpr float kEpsilon = 1e-4f;
+const std::array<Vector3, 3> kWorldAxes = {Vector3(1.0f, 0.0f, 0.0f), Vector3(0.0f, 1.0f, 0.0f),
+                                           Vector3(0.0f, 0.0f, 1.0f)};
 
 // A point at `p` meters from the world origin. The test contexts render from sector (0,0,0), so the drawn
 // frame is the world frame and the point keeps the bits of `p`.
@@ -250,7 +252,7 @@ TEST(SceneViewGizmoHelpersTests, SolidBoxPutsTwoOutwardTrianglesOnEachFace)
 
     const Vector3 center(1.0f, 2.0f, 3.0f);
     const Vector3 halfExtents(0.5f, 1.0f, 2.0f);
-    context.DrawSolidBox(At(context, center), halfExtents, Color(1.0f, 1.0f, 1.0f, 1.0f));
+    context.DrawSolidOrientedBox(At(context, center), halfExtents, kWorldAxes, Color(1.0f, 1.0f, 1.0f, 1.0f));
 
     const auto* groups = GetGizmoTriangleGroups(viewId);
     ASSERT_NE(groups, nullptr);
@@ -439,41 +441,62 @@ TEST(SceneViewGizmoHelpersTests, AFarLightIconIsPickedAtItsExactCenter)
                      .IsValid());
 }
 
-TEST(SceneViewGizmoHelpersTests, ThickLineQuadCoversTheSegmentAtItsHalfWidthFacingTheCamera)
+// A thick line is one instance with its two ends; its vertex stage makes the quad (GizmoInstanceShaderTests). A line at
+// the thin limit and a context with no camera draw a plain line, and a line with no length draws nothing.
+TEST(SceneViewGizmoHelpersTests, AThickLineIsOneInstanceAndAThinOneAPlainLine)
 {
+    using GameEngine::Editor::SceneTools::DrawThickLine;
+    const ViewId viewId{21};
+    ResetGizmoLineGroups(viewId);
+    ResetGizmoTriangleGroups(viewId);
     const WorldPosition camera{0.0, 0.0, -10.0};
-    GizmoRenderContext context(ViewId{21}, CameraId{21}, MakeGizmoTestCamera(camera), &camera);
+    GizmoRenderContext context(viewId, CameraId{21}, MakeGizmoTestCamera(camera), &camera);
+    const Color color(1.0f, 0.5f, 0.25f, 1.0f);
+    const GizmoPoint a = At(context, Vector3(-1.0f, 0.0f, 0.0f));
+    const GizmoPoint b = At(context, Vector3(1.0f, 0.0f, 0.0f));
 
-    const auto quad = BuildThickLineQuad(context, At(context, Vector3(-1.0f, 0.0f, 0.0f)),
-                                         At(context, Vector3(1.0f, 0.0f, 0.0f)), 2.0f,
-                                         /*constantScreenSpaceWidth=*/false, /*smartDistanceScaling=*/false);
-    ASSERT_TRUE(quad.has_value());
+    DrawThickLine(context, a, a, color, 2.0f);
+    EXPECT_EQ(GetGizmoTriangleGroups(viewId), nullptr) << "a line with no length drew";
+    DrawThickLine(context, a, b, color, 2.0f, /*constantScreenSpaceWidth=*/false);
+    ASSERT_NE(GetGizmoTriangleGroups(viewId), nullptr);
+    ASSERT_EQ(GetGizmoTriangleGroups(viewId)->front().ThickLines.size(), 1u);
+    const auto& line = GetGizmoTriangleGroups(viewId)->front().ThickLines.front();
+    EXPECT_FLOAT_EQ(line.From.x, -1.0f);
+    EXPECT_FLOAT_EQ(line.To.x, 1.0f);
+    EXPECT_FLOAT_EQ(line.HalfWidth, 0.02f) << "a world thickness of 2 is 0.02 m of half width";
+    EXPECT_FLOAT_EQ(line.DistancePower, 0.0f);
+    EXPECT_EQ(GetGizmoLineGroups(viewId), nullptr) << "the thick line also drew a plain one";
 
-    // World-space width: thickness 2 is a 0.02 half-width, offset along the
-    // camera-facing perpendicular of the segment (here -Y). Two triangles:
-    // (a - o, a + o, b + o) and (a - o, b + o, b - o).
-    const Vector3 expected[6] = {
-        Vector3(-1.0f, 0.02f, 0.0f), Vector3(-1.0f, -0.02f, 0.0f), Vector3(1.0f, -0.02f, 0.0f),
-        Vector3(-1.0f, 0.02f, 0.0f), Vector3(1.0f, -0.02f, 0.0f), Vector3(1.0f, 0.02f, 0.0f)};
-    for (std::size_t i = 0; i < quad->size(); ++i)
-    {
-        const Vector3& vertex = (*quad)[i].FromRenderOrigin();
-        EXPECT_NEAR(vertex.x, expected[i].x, 1e-6f) << "vertex " << i;
-        EXPECT_NEAR(vertex.y, expected[i].y, 1e-6f) << "vertex " << i;
-        EXPECT_NEAR(vertex.z, expected[i].z, 1e-6f) << "vertex " << i;
-    }
+    DrawThickLine(context, a, b, color, 1.0f);
+    ASSERT_NE(GetGizmoLineGroups(viewId), nullptr);
+    EXPECT_EQ(GetGizmoLineGroups(viewId)->front().vertices.size(), 6u);
+
+    const ViewId noCameraView{22};
+    ResetGizmoLineGroups(noCameraView);
+    GizmoRenderContext noCamera(noCameraView, CameraId{22}, MakeGizmoTestCamera());
+    DrawThickLine(noCamera, a, b, color, 2.0f);
+    ASSERT_NE(GetGizmoLineGroups(noCameraView), nullptr);
+    EXPECT_EQ(GetGizmoTriangleGroups(noCameraView), nullptr);
+    ResetGizmoLineGroups(viewId);
+    ResetGizmoTriangleGroups(viewId);
+    ResetGizmoLineGroups(noCameraView);
 }
 
-TEST(SceneViewGizmoHelpersTests, ThickLineQuadNeedsACameraAndASegment)
+// Every circle reads the same stored points: asking again computes none, and the last point closes the circle exactly.
+TEST(SceneViewGizmoHelpersTests, AUnitCircleIsBuiltOnceAndCloses)
 {
-    GizmoRenderContext noCamera(ViewId{22}, CameraId{22}, MakeGizmoTestCamera());
-    const GizmoPoint a = At(noCamera, Vector3(-1.0f, 0.0f, 0.0f));
-    const GizmoPoint b = At(noCamera, Vector3(1.0f, 0.0f, 0.0f));
-    EXPECT_FALSE(BuildThickLineQuad(noCamera, a, b, 2.0f, false, false).has_value());
-
-    const WorldPosition camera{0.0, 0.0, -10.0};
-    GizmoRenderContext context(ViewId{22}, CameraId{22}, MakeGizmoTestCamera(camera), &camera);
-    EXPECT_FALSE(BuildThickLineQuad(context, a, a, 2.0f, false, false).has_value());
+    using GameEngine::Editor::SceneTools::UnitCircle;
+    const auto circle = UnitCircle(32);
+    ASSERT_EQ(circle.size(), 33u);
+    const auto other = UnitCircle(7);
+    EXPECT_EQ(other.size(), 8u);
+    EXPECT_EQ(UnitCircle(32).data(), circle.data()) << "the circle was built again";
+    EXPECT_EQ(circle.front().x, circle.back().x);
+    EXPECT_EQ(circle.front().y, circle.back().y);
+    for (std::size_t i = 0; i < circle.size(); ++i)
+        EXPECT_NEAR(circle[i].x * circle[i].x + circle[i].y * circle[i].y, 1.0f, 1e-6f) << "point " << i;
+    EXPECT_NEAR(circle[8].x, 0.0f, 1e-6f);
+    EXPECT_NEAR(circle[8].y, 1.0f, 1e-6f);
 }
 
 TEST(SceneViewGizmoHelpersTests, PlaneBasisSeedsFromWorldUpUnlessTheNormalIsNearVertical)
@@ -519,7 +542,7 @@ TEST(SceneViewGizmoHelpersTests, AReleasedViewDropsItsGizmoStreamsAndAnOpenViewK
         for (int i = 0; i < 256; ++i)
         {
             context.DrawColoredLine(At(context, origin), At(context, unit), white);
-            context.DrawSolidBox(At(context, origin), unit, white);
+            context.DrawSolidOrientedBox(At(context, origin), unit, kWorldAxes, white);
         }
         ASSERT_NE(GetGizmoLineGroups(viewId), nullptr);
         ASSERT_NE(GetGizmoTriangleGroups(viewId), nullptr);
@@ -535,7 +558,7 @@ TEST(SceneViewGizmoHelpersTests, AReleasedViewDropsItsGizmoStreamsAndAnOpenViewK
     {
         GizmoRenderContext context(viewId, CameraId{1}, MakeGizmoTestCamera());
         context.DrawColoredLine(At(context, origin), At(context, unit), white);
-        context.DrawSolidBox(At(context, origin), unit, white);
+        context.DrawSolidOrientedBox(At(context, origin), unit, kWorldAxes, white);
         ASSERT_NE(GetGizmoLineGroups(viewId), nullptr);
         ASSERT_NE(GetGizmoTriangleGroups(viewId), nullptr);
     }

@@ -17,9 +17,11 @@
 // Skips only without a Vulkan device; a missing shader fails.
 #include <gtest/gtest.h>
 
+#include "Components/Rendering/PostProcessEffects/HeightFogEffect.h"
 #include "Engine/Rendering/CameraUtils.h"
 #include "Engine/Rendering/ExposureReadbackFeature.h"
 #include "Engine/Rendering/HeightFogParamsUBO.h"
+#include "Engine/Rendering/PostProcessSettings.h"
 #include "Mathematics/Matrix4x4.h"
 #include "Mathematics/MatrixOps.h"
 #include "Mathematics/Vector3.h"
@@ -772,6 +774,51 @@ TEST_F(FogForwardParity, HeightFogDistanceOnlyAndHeightOnlyFogAgreeWithThePostPr
     fog.flags = HeightFogFlagHeightEnabled;
     fog.density = 2.0f;
     CheckParity(fog, "height only");
+}
+
+// SmoothLength 0 gives a hard start at MinDistance: IsHeightFogActive stays true, forward and
+// resolved-scene fog agree, and transmittance matches exp(-extinction * max(0, d - minDist)).
+TEST_F(FogForwardParity, HeightFogZeroSmoothLengthMatchesHardStartAnalyticalAndForwardParity)
+{
+    GameEngine::Engine::Renderer::PostProcessSettings post{};
+    post.HeightFogIntensity = 1.0f;
+    post.HeightFogDensity = 0.5f;
+    post.HeightFogMaxOpacity = 1.0f;
+    post.HeightFogMinDistance = 50.0f;
+    post.HeightFogSmoothLength = 0.0f;
+    post.HeightFogMaxDistance = 1000.0f;
+    post.HeightFogDistanceFogEnabled = 1;
+    post.HeightFogHeightFogEnabled = 0;
+    post.HeightFogSkyEnabled = 0;
+    post.HeightFogColorMode = static_cast<GameEngine::int32>(GameEngine::Components::HeightFogColorMode::FixedColor);
+    post.HeightFogEmissiveR = 0.0f;
+    post.HeightFogEmissiveG = 1.0f;
+    post.HeightFogEmissiveB = 0.0f;
+    post.HeightFogSunIntensity = 0.0f;
+    ASSERT_TRUE(post.IsHeightFogActive()) << "SmoothLength 0 must keep distance fog active";
+
+    HeightFogParamsUBO fog{};
+    GameEngine::Engine::Renderer::FillHeightFogParamsUBO(post, fog);
+    ASSERT_NE((fog.flags & HeightFogFlagDistanceEnabled), 0);
+    ASSERT_FLOAT_EQ(fog.smoothLength, 0.0f);
+
+    CheckParity(fog, "distance hard start");
+
+    SetFog(fog);
+    const Pixel red{1.0f, 0.0f, 0.0f, 1.0f};
+    const float extinction = 4.0f * post.HeightFogDensity * post.HeightFogDensity / post.HeightFogMaxDistance;
+    for (const float distance : {40.0f, 50.0f, 250.0f, 550.0f, 950.0f})
+    {
+        const Pose pose{{40.0f, 15.0f, -25.0f}, 0.0f, 0.0f, distance};
+        const float expectedTransmittance =
+            std::exp(-extinction * std::max(0.0f, distance - post.HeightFogMinDistance));
+        const Pixel forward = Forward(pose, red, 1.0f, "forward_fog_probe");
+        const Pixel resolved = PostProcess(pose, red);
+        EXPECT_NEAR(forward[0], expectedTransmittance, 5e-4f) << "forward T at d=" << distance;
+        EXPECT_NEAR(forward[1], 1.0f - expectedTransmittance, 5e-4f) << "forward opacity at d=" << distance;
+        EXPECT_NEAR(resolved[0], expectedTransmittance, 5e-4f) << "resolved T at d=" << distance;
+        EXPECT_NEAR(resolved[1], 1.0f - expectedTransmittance, 5e-4f) << "resolved opacity at d=" << distance;
+    }
 }
 
 TEST_F(FogForwardParity, HeightFogSkyColourSourcesAgreeWithThePostProcess)

@@ -9,6 +9,7 @@
 #include "Image/Encode.h"
 #include "Image/Resample.h"
 #include "Mathematics/Interpolation.h"
+#include "Types/PathUtils.h"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <chrono>
@@ -21,6 +22,8 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
+#include <unordered_map>
 #include <unordered_set>
 #include <iterator>
 #include <vector>
@@ -28,6 +31,8 @@
 namespace ThumbnailPersistenceHost
 {
 using GameEngine::GUID;
+using GameEngine::PathFromUtf8;
+using GameEngine::PathToUtf8;
 namespace ThumbnailCachePolicy = GameEngine::ThumbnailCachePolicy;
 namespace Math = GameEngine::Math;
 namespace Rendering
@@ -106,16 +111,43 @@ bool PublishFile(const std::filesystem::path& from, const std::filesystem::path&
 }
 }
 struct AssetMetadata { std::filesystem::path Path; };
-struct Registry
+struct AssetRegistry
 {
     std::filesystem::path source;
+    std::unordered_map<GUID, GUID> redirects;
     bool TryGetAssetMetadata(const GUID&, AssetMetadata& meta) { meta.Path = source; return true; }
+    GUID ResolveRecordGuid(const GUID& guid) const
+    {
+        const auto it = redirects.find(guid);
+        return it == redirects.end() ? guid : it->second;
+    }
 };
-struct Asset {};
+struct Asset { virtual ~Asset() = default; };
+struct ModelAsset : Asset {};
+enum class AssetLoadPriority { High };
+enum class AssetResidency { Pinned, Transient };
+struct AssetLoadResultCallback {};
+struct AssetLoadRequest
+{
+    AssetLoadRequest(const GUID& guid, AssetLoadResultCallback, AssetLoadPriority) : AssetGuid(guid) {}
+    GUID AssetGuid;
+    AssetResidency Residency = AssetResidency::Pinned;
+};
+struct AssetLoadHandle { std::optional<std::shared_future<std::shared_ptr<Asset>>> Future; };
 struct AssetManager
 {
-    Registry registry;
-    Registry& GetRegistry() { return registry; }
+    AssetRegistry registry;
+    AssetRegistry& GetRegistry() { return registry; }
+    // Each load ends at once with `loadResult`; null is a file that is missing or broken.
+    std::vector<GUID> loads;
+    std::shared_ptr<Asset> loadResult = std::make_shared<ModelAsset>();
+    AssetLoadHandle LoadAsset(const AssetLoadRequest& request)
+    {
+        loads.push_back(request.AssetGuid);
+        std::promise<std::shared_ptr<Asset>> promise;
+        promise.set_value(loadResult);
+        return {promise.get_future().share()};
+    }
     std::vector<GUID> releasedTransient;
     std::unordered_set<GUID> loadSuppressed;
     bool IsLoadSuppressed(const GUID& guid) const { return loadSuppressed.contains(guid); }
@@ -147,7 +179,7 @@ struct ModelThumbnailHandler
         GUID guid;
         bool occupied = true, isMaterial = false, isLensFlare = false;
         bool ready = true, inFlight = false, deviceTexInitialized = true, showsBakedImage = false;
-        bool bakeOnly = false, restoresBakedImage = false;
+        bool bakeOnly = false, restoresBakedImage = false, listStaticThumb = false;
         std::chrono::steady_clock::time_point bakeClockStart;
         bool previewIblEnabled = true, materialRenderSettled = false, renderGaveUp = false;
         uint32_t texWidth = 4, texHeight = 4;
@@ -233,6 +265,10 @@ struct ModelThumbnailHandler
         std::shared_future<std::shared_ptr<Asset>> modelImport;
     };
     std::vector<DeferredModelRelease> m_DeferredModelReleases;
+    std::shared_ptr<ModelAsset> AcquireSlotModel(Slot& slot, const GUID& guid);
+    static std::shared_ptr<ModelAsset> ImportedSlotModel(const Slot& slot);
+    static bool IsSlotModelImporting(const Slot& slot);
+    void RetryFailedImports(std::span<const GUID> changedFiles);
     bool ReleaseSlotModel(Slot& slot);
     bool ReleaseModelImport(const GUID& guid, std::shared_future<std::shared_ptr<Asset>>& modelImport);
     bool IsModelImportHeld(const GUID& guid) const;
@@ -287,8 +323,6 @@ struct ModelThumbnailHandler
     {
         ws.pending.push_back(guid);
     }
-    std::vector<GUID> importedModels;
-    void AcquireSlotModel(Slot&, const GUID& guid) { importedModels.push_back(guid); }
     void RequestModelTile(WindowState& ws, const GUID& guid, bool listStatic);
     void StartQueuedBakes(WindowState& ws);
     void NoteBakeFailure(const GUID& guid) { m_BakeBatch.failed.push_back(guid); }
@@ -596,6 +630,56 @@ TEST(ThumbnailImportRelease, SlotReleasedMidRenderUnloadsItsModelOnceTheLaneFini
     EXPECT_TRUE(handler.m_DeferredModelReleases.empty());
 }
 
+// A row asked for the icon of a model whose file is missing or broken. Each change of the file gives one more import,
+// and no frame between two changes does, although this asset manager suppresses no load. The row names the model by
+// the GUID that it had before a rename.
+TEST(ThumbnailImportRetry, AFailedImportIsTriedAgainOnceForEachChangeOfItsFile)
+{
+    using namespace ThumbnailPersistenceHost;
+    AssetManager assets;
+    ModelThumbnailHandler handler{};
+    handler.m_AssetManager = &assets;
+    const GUID model = GUID::Generate(), file = GUID::Generate();
+    assets.registry.redirects[model] = file;
+    auto& window = handler.m_Windows[1];
+    window.slots.resize(1);
+    window.slots[0].occupied = false;
+    // What the render lanes do with a queued tile, in a few frames.
+    const auto runFrames = [&handler, &window, &model]
+    {
+        window.pending.clear();
+        std::shared_ptr<ModelAsset> imported;
+        for (int frame = 0; frame < 3; ++frame)
+            imported = handler.AcquireSlotModel(window.slots[0], model);
+        return imported;
+    };
+
+    assets.loadResult = nullptr;
+    handler.RequestModelTile(window, model, false);
+    EXPECT_EQ(runFrames(), nullptr);
+    ASSERT_EQ(assets.loads.size(), 1u);
+
+    const GUID otherFile = GUID::Generate();
+    handler.RetryFailedImports({&otherFile, 1});
+    EXPECT_TRUE(window.pending.empty()) << "the change of another file is no reason";
+
+    handler.RetryFailedImports({&file, 1});
+    EXPECT_EQ(window.pending, std::vector<GUID>{model});
+    EXPECT_EQ(runFrames(), nullptr) << "the file is still broken";
+    EXPECT_EQ(assets.loads.size(), 2u);
+
+    assets.loadResult = std::make_shared<ModelAsset>();
+    handler.RetryFailedImports({&file, 1});
+    EXPECT_EQ(window.pending, std::vector<GUID>{model});
+    EXPECT_NE(runFrames(), nullptr);
+    EXPECT_EQ(assets.loads.size(), 3u);
+
+    handler.RetryFailedImports({&file, 1});
+    EXPECT_TRUE(window.pending.empty()) << "a model that is imported comes again by its reload";
+    EXPECT_NE(runFrames(), nullptr);
+    EXPECT_EQ(assets.loads.size(), 3u);
+}
+
 // A project switch lets go of every slot's import and unloads each model once,
 // including one that two windows imported.
 TEST(ThumbnailImportRelease, ProjectResetUnloadsEveryImportedModel)
@@ -731,7 +815,9 @@ TEST(ThumbnailBakeQueue, VisibleTileCountsByItsOutcome)
 TEST(ThumbnailSlotRelease, ReleasedTileBoundAgainRestoresItsPng)
 {
     using namespace ThumbnailPersistenceHost;
+    AssetManager assets;
     ModelThumbnailHandler handler{};
+    handler.m_AssetManager = &assets;
     auto& window = handler.m_Windows[1];
     window.slots.resize(2);
     window.slots[0].guid = GUID::Generate();
@@ -747,14 +833,14 @@ TEST(ThumbnailSlotRelease, ReleasedTileBoundAgainRestoresItsPng)
     const auto& restored = window.slots[window.guidToSlot.at(served)];
     EXPECT_TRUE(restored.restoresBakedImage);
     EXPECT_TRUE(window.pending.empty());
-    EXPECT_TRUE(handler.importedModels.empty());
+    EXPECT_TRUE(assets.loads.empty());
 
     const GUID unseen = GUID::Generate();
     window.guidToSlot.erase(served);
     window.slots[0].occupied = false;
     handler.RequestModelTile(window, unseen, false);
     EXPECT_EQ(window.pending, std::vector<GUID>{unseen});
-    EXPECT_EQ(handler.importedModels, std::vector<GUID>{unseen});
+    EXPECT_EQ(assets.loads, std::vector<GUID>{unseen});
 }
 
 // The copy leaves the slot TRANSFER_SRC. The grid's sample and a re-render (an empty capture is

@@ -32,6 +32,7 @@ bool InheritProperties(VisualStyle& child, const VisualStyle& parent)
     InheritField(child.HasFontVariant, child.FontVariant, parent.FontVariant, changed);
     InheritField(child.HasFontFamily, child.FontFamily, parent.FontFamily, changed);
     InheritField(child.HasTextAlign, child.TextAlign, parent.TextAlign, changed);
+    InheritField(child.HasTextAlign, child.TextAlignSpecified, parent.TextAlignSpecified, changed);
     InheritField(child.HasWordBreak, child.WordBreak, parent.WordBreak, changed);
     InheritField(child.HasOverflowWrap, child.OverflowWrap, parent.OverflowWrap, changed);
     InheritField(child.HasWhiteSpace, child.WhiteSpace, parent.WhiteSpace, changed);

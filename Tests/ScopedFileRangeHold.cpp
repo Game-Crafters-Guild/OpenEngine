@@ -27,7 +27,8 @@ OVERLAPPED RangeStart(std::uint64_t offset)
 }
 } // namespace
 
-ScopedFileRangeHold::ScopedFileRangeHold(const std::filesystem::path& path, std::uint64_t offset) : m_Offset(offset)
+ScopedFileRangeHold::ScopedFileRangeHold(const std::filesystem::path& path, std::uint64_t offset, HeldAccess denied)
+    : m_Offset(offset)
 {
     const HANDLE handle = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -35,8 +36,9 @@ ScopedFileRangeHold::ScopedFileRangeHold(const std::filesystem::path& path, std:
         return;
     m_Handle = handle;
     // A shared lock lets every handle read the range and denies every handle a write to it.
+    const DWORD exclusive = denied == HeldAccess::ReadAndWrite ? LOCKFILE_EXCLUSIVE_LOCK : 0;
     OVERLAPPED start = RangeStart(m_Offset);
-    m_Held = ::LockFileEx(handle, LOCKFILE_FAIL_IMMEDIATELY, 0, kLength, 0, &start) != 0;
+    m_Held = ::LockFileEx(handle, LOCKFILE_FAIL_IMMEDIATELY | exclusive, 0, kLength, 0, &start) != 0;
 }
 
 ScopedFileRangeHold::~ScopedFileRangeHold()

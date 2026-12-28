@@ -1448,6 +1448,12 @@ std::string FormatReadOnlyValue(const Snapshot& bytes, const ECS::FieldInfo& fie
             while (len < maxLen && text[len] != '\0') ++len;
             return std::string(text, len);
         }
+        case FieldTypeId::Text:
+        {
+            Memory::ProcessLifetimeText text;
+            ReadPod(bytes, off, text);
+            return std::string(text.View());
+        }
         case FieldTypeId::EntityHandle:
         {
             ECS::EntityHandle entity;
@@ -1517,8 +1523,10 @@ static bool RenderFieldRows(const InspectorContext& ctx, ECS::ComponentTypeId ty
     if (!ctx.Parent || !ctx.World || !ctx.Entity.IsValid())
         return false;
 
+    // Without a field to show, the caller shows the kept lines of the component in one place.
     const std::span<const ECS::FieldInfo> fields = ECS::ComponentFieldRegistry::Get(typeId);
-    if (fields.empty())
+    if (std::ranges::all_of(fields, [](const ECS::FieldInfo& field)
+                            { return ECS::HasAnyFlag(field.Flags, ECS::FieldFlags::Hidden); }))
         return false;
 
     Snapshot bytes;

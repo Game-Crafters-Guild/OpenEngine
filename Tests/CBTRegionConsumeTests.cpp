@@ -1,4 +1,4 @@
-// CBTUpdateSystem::ConsumeDirtyRegion integration coverage (adversarial-review C5).
+// CBTUpdateSystem::ConsumeDirtyRegion integration coverage.
 // Drives the real ECS -> TerrainService -> classify path that C4/C5 rely on, with a
 // real slot-0 terrain, and asserts:
 //   * C1: the FIRST terrain (TerrainService slot 0 == handle index 0, generation 1)
@@ -216,7 +216,7 @@ void RunPlanetPageFrames(TerrainService& service, TerrainRenderFeature& renderFe
             request.OverlayChangedSince = overlay->ChangedSince;
         }
         service.GetTerrainPages().RequestPlanet(request, {&camera, 1}, view);
-        UpdateHeightPages(service, renderFeature, pageFeature, frame, 1.0f / 60.0f, false, 2);
+        UpdateHeightPages(service, &renderFeature, &pageFeature, frame, 1.0f / 60.0f, false, 2);
     }
 }
 } // namespace
@@ -899,6 +899,90 @@ TEST(CBTRegionConsume, PlanetDabsOnTwoFacesReachTheDrainAsOneRectOnEachFaceOnce)
     EXPECT_EQ(again.Count, 0u);
 }
 
+// A planet that is switched off, deleted or planar can come back, so its unsaved sculpt stays until the scene closes.
+TEST(CBTRegionConsume, APlanetThatIsNotActiveKeepsItsSculpt)
+{
+    ScopedTerrainService scoped;
+    TerrainService& service = TerrainService::Get();
+    const TerrainHandle handle = service.CreateTerrain(MakeConfig());
+    Components::Terrain terrain{};
+    terrain.Domain = Components::TerrainDomain::Spherical;
+    terrain.PlanetRadius = 500.0f;
+    terrain.TerrainDataHandle = handle.Index;
+    terrain.TerrainDataGeneration = handle.Generation;
+    ECS::World world;
+    const ECS::EntityHandle planet = world.CreateEntity();
+    world.AddComponentImmediate(planet, terrain);
+    service.ApplyPlanetSculptDab(planet, PlanetFaceSamples(terrain.PlanetRadius, 1.0f),
+                                 PlanetSculptDab({0.0f, 1.0f, 0.0f}, 0.05f, 2.0f));
+    const std::shared_ptr<PageStreaming::HeightPageLayer> sculpt = service.FindPlanetPageOverlay(planet)->Layer;
+    Engine::Renderer::RenderServices services;
+    CBTUpdateSystem system(&services);
+    const auto expectSculptAfterAFrame = [&](const char* change)
+    {
+        system.Update(world, 1.0f / 60.0f);
+        const TerrainService::PlanetPageOverlay* overlay = service.FindPlanetPageOverlay(planet);
+        ASSERT_NE(overlay, nullptr) << change;
+        EXPECT_EQ(overlay->Layer, sculpt) << change;
+        EXPECT_TRUE(service.PlanetHeightLayerNeedsSave(planet, GUID::Null())) << change;
+    };
+    expectSculptAfterAFrame("active");
+
+    ASSERT_TRUE(world.SetEntityEnabledImmediate(planet, false));
+    expectSculptAfterAFrame("switched off");
+    ASSERT_TRUE(world.SetEntityEnabledImmediate(planet, true));
+    expectSculptAfterAFrame("switched on again");
+    world.DestroyEntityImmediatePreserveHandle(planet);
+    expectSculptAfterAFrame("deleted");
+    ASSERT_TRUE(world.ReviveEntityImmediatePreserveHandle(planet));
+    world.AddComponentImmediate(planet, terrain);
+    expectSculptAfterAFrame("back by an undo of the delete");
+    terrain.Domain = Components::TerrainDomain::Planar;
+    world.AddComponentImmediate(planet, terrain);
+    expectSculptAfterAFrame("planar");
+}
+
+// The bake gives every planet a modifier layer, also one that is not the active planet, and makes it again when the
+// planet comes back. The height pages can hold the old layer, so its end is a change of the planet's layers.
+TEST(CBTRegionConsume, APlanetThatIsNotActiveFreesItsModifierLayer)
+{
+    ScopedTerrainService scoped;
+    TerrainService& service = TerrainService::Get();
+    const TerrainHandle handle = service.CreateTerrain(MakeConfig());
+    Components::Terrain planet{};
+    planet.Domain = Components::TerrainDomain::Spherical;
+    planet.PlanetRadius = 500.0f;
+    planet.TerrainDataHandle = handle.Index;
+    planet.TerrainDataGeneration = handle.Generation;
+    ECS::World world;
+    const ECS::EntityHandle active = world.CreateEntity();
+    const ECS::EntityHandle gone = world.CreateEntity();
+    const ECS::EntityHandle stays = world.CreateEntity();
+    world.AddComponentImmediate(active, planet);
+    const uint32 faceSamples = PlanetFaceSamples(planet.PlanetRadius, 1.0f);
+    const PlanetSculptDab dab({0.0f, 1.0f, 0.0f}, 0.05f, 2.0f);
+    for (const ECS::EntityHandle entity : {active, gone, stays})
+        service.WritePlanetModifierLayer(entity, faceSamples, true,
+                                         [&dab](PageStreaming::HeightPageLayer& layer,
+                                                std::vector<PageStreaming::PageFaceRect>& changed) { dab.AddTo(layer, changed); });
+    Engine::Renderer::RenderServices services;
+    CBTUpdateSystem system(&services);
+    system.Update(world, 1.0f / 60.0f);
+    const uint64 bakedVersion = service.PlanetLayerVersion();
+    world.DestroyEntityImmediate(gone);
+    ASSERT_TRUE(world.SetEntityEnabledImmediate(active, false));
+    system.Update(world, 1.0f / 60.0f);
+
+    for (const ECS::EntityHandle entity : {active, gone})
+    {
+        const TerrainService::PlanetPageOverlay* overlay = service.FindPlanetPageOverlay(entity);
+        ASSERT_NE(overlay, nullptr);
+        EXPECT_EQ(overlay->Modifiers, nullptr) << "the layer stays until the scene closes";
+        EXPECT_GT(overlay->Version, bakedVersion) << "the height pages keep the layer that went";
+    }
+    EXPECT_NE(service.FindPlanetPageOverlay(stays)->Modifiers, nullptr);
+}
+
 // Defensive routing: a null feature or a tiled handle with no live TiledTerrainData drains
 // nothing and leaves the rect empty (no crash) — the discipline still runs so a prior
 // pending rect could re-arm / commit.
@@ -920,9 +1004,9 @@ TEST(CBTRegionConsume, TiledHeightChangesWithNoFeatureOrDataMarkNothing)
 // Schedule ordering: CBTUpdate must run STRICTLY BEFORE TerrainModifiers.
 // ---------------------------------------------------------------------------
 
-// CBTUpdateSystem calls TerrainService::ResetPlanetSculpt when the active planet
+// CBTUpdateSystem calls TerrainService::DropPlanetModifierLayers when the active planet
 // entity changes (CBTUpdateSystem.cpp, the currentPlanet block); the reset drops the
-// planet page layers. TerrainModifierSystem::BakeSphereModifiers writes the modifier
+// planet's modifier layer. TerrainModifierSystem::BakeSphereModifiers writes the modifier
 // layer.
 //
 // The reset must come before the bake. Reversed, the reset drops the bake, and the

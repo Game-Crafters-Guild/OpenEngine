@@ -1,11 +1,12 @@
 #include "Jobs/CompileServerClient.h"
 #include "Engine/Build/DotnetHost.h"
+#include "Jobs/HotReloadTestHooks.h"
 #include "Jobs/PipeTransport.h"
-#include "Jobs/WideStringUtil.h"
 #include "Logger/Logger.h"
 #include "Core/ApplicationPaths.h"
 #include "Platform/Process.h"
 #include "Platform/Shell.h"
+#include "Platform/WideText.h"
 #include "Scripting/ScriptTargetFramework.h"
 #include "Types/FlatMap.h"
 #include "Types/PathUtils.h"
@@ -28,6 +29,8 @@
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/prctl.h>
+#else
+#include "Platform/ProgramStart.h"
 #endif
 #endif
 
@@ -300,6 +303,13 @@ static bool ConnectFast(IHotReloadTransport& transport)
 }
 
 // Cross-platform sleep helper
+// The process id of the host that held the transport's last request past CompileReplyLimit(), or 0.
+static int StuckHostOf(const IHotReloadTransport& transport)
+{
+    const auto* pipe = dynamic_cast<const PipeTransport*>(&transport);
+    return pipe ? pipe->HostPastReplyLimit() : 0;
+}
+
 static void SleepMs(int ms)
 {
 #ifdef _WIN32
@@ -324,6 +334,43 @@ static int GetEnvIntCompileClient(const char* key, int defv)
     }
 }
 
+static std::mutex& HostFakeMutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+
+static CompileServerHostFakeForTests& HostFake()
+{
+    static CompileServerHostFakeForTests fake;
+    return fake;
+}
+
+void SetCompileServerHostFakeForTests(CompileServerHostFakeForTests fake)
+{
+    std::lock_guard<std::mutex> lock(HostFakeMutex());
+    HostFake() = std::move(fake);
+}
+
+static CompileServerHostFakeForTests CurrentHostFake()
+{
+    std::lock_guard<std::mutex> lock(HostFakeMutex());
+    return HostFake();
+}
+
+// True when a host accepts connections on the pipe. A single fast attempt:
+// PipeTransport::Connect() retries and can block for seconds.
+static bool HostIsListening(const std::string& pipeNameUtf8)
+{
+    if (const CompileServerHostFakeForTests fake = CurrentHostFake(); fake.IsListening)
+        return fake.IsListening(pipeNameUtf8);
+    PipeTransport probe(pipeNameUtf8);
+    if (!probe.TryConnectOnce(/*waitMs=*/kFastPipeWaitMs))
+        return false;
+    probe.Close();
+    return true;
+}
+
 // Wait for the managed CompileServerHost to start listening on the pipe/unix socket.
 static bool WaitForServerReady(const std::string& pipeNameUtf8)
 {
@@ -336,21 +383,24 @@ static bool WaitForServerReady(const std::string& pipeNameUtf8)
 
     for (int i = 0; i < attempts; ++i)
     {
-        PipeTransport retry(pipeNameUtf8);
-        // Important: this must be a *fast* single-attempt probe; PipeTransport::Connect()
-        // has its own retry loop (env-tunable) and can block for seconds, which would
-        // turn this 10s readiness wait into minutes.
-        if (retry.TryConnectOnce(/*waitMs=*/kFastPipeWaitMs))
-        {
-            retry.Close();
+        if (HostIsListening(pipeNameUtf8))
             return true;
-        }
         SleepMs(pollMs);
     }
     return false;
 }
 
 static bool IsStaleCompileServerPidFile(const std::filesystem::path& pidPath);
+
+// The pid file of a pipe's host, <Temp>/GE_CompileServer/<pipe>.pid. Empty when there is no temp folder.
+static std::filesystem::path HostPidFilePath(const std::string& pipeNameUtf8)
+{
+    std::error_code ec;
+    const std::filesystem::path tempDir = std::filesystem::temp_directory_path(ec);
+    if (ec)
+        return {};
+    return tempDir / "GE_CompileServer" / (pipeNameUtf8 + ".pid");
+}
 
 // A CompileServerHost this process launched. A host belongs to the process
 // that launched it: it dies with it (the Windows kill-on-close job, the Linux
@@ -416,7 +466,7 @@ static std::optional<LaunchedHost> LaunchCompileServerProcess(const std::filesys
     // Only an absolute dotnet path starts: CreateProcess resolves a bare name or a relative path against the
     // working directory.
     const std::string& dotnetCmd = DotnetHostCommand();
-    const std::filesystem::path dotnetPath(dotnetCmd);
+    const std::filesystem::path dotnetPath = PathFromUtf8(dotnetCmd);
     if (!dotnetPath.is_absolute())
     {
         if (!dotnetPath.has_parent_path())
@@ -431,8 +481,8 @@ static std::optional<LaunchedHost> LaunchCompileServerProcess(const std::filesys
     }
     const std::wstring dotnetPathW = dotnetPath.wstring();
     const wchar_t* app = dotnetPathW.c_str();
-    std::wstring cmd = L"\"" + dotnetPathW + L"\" \"" + hostDll.wstring() + L"\" " + ToWide(pipeNameUtf8) +
-                       L" --parent-pid " + ToWide(parentPid);
+    std::wstring cmd = L"\"" + dotnetPathW + L"\" \"" + hostDll.wstring() + L"\" " +
+                       Platform::Utf8ToWide(pipeNameUtf8) + L" --parent-pid " + Platform::Utf8ToWide(parentPid);
     std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
     cmdBuf.push_back(L'\0');
     STARTUPINFOW si{};
@@ -440,7 +490,7 @@ static std::optional<LaunchedHost> LaunchCompileServerProcess(const std::filesys
     PROCESS_INFORMATION pi{};
     std::wstring wd = hostDll.parent_path().wstring();
     Logger::Log::Debug("[CompileServerClient] Launching server: dotnet={} host={} pipe={}",
-                       PathToUtf8(dotnetPathW), PathToUtf8(hostDll), pipeNameUtf8);
+                       PathToUtf8(dotnetPath), PathToUtf8(hostDll), pipeNameUtf8);
 
     // Hosts start suspended so they are inside the kill-on-close job before
     // their first instruction; a host that raced ahead of the assignment could
@@ -466,10 +516,8 @@ static std::optional<LaunchedHost> LaunchCompileServerProcess(const std::filesys
     CloseHandle(pi.hThread);
     return LaunchedHost{static_cast<uint32_t>(pi.dwProcessId), pipeNameUtf8, pi.hProcess};
 #else
-    // Resolve in the parent: only async-signal-safe calls are allowed between
-    // fork and exec, which rules out the resolver's getenv/filesystem probing.
-    const std::string dotnetCmd = DotnetHostCommand();
-    const bool dotnetIsAbsolute = std::filesystem::path(dotnetCmd).is_absolute();
+    const std::string& dotnetCmd = DotnetHostCommand();
+    const bool dotnetIsAbsolute = PathFromUtf8(dotnetCmd).is_absolute();
     const std::string hostDir = hostDll.parent_path().string();
     const std::string apphost = std::filesystem::path(hostDll).replace_extension().string();
     std::error_code ec;
@@ -481,6 +529,9 @@ static std::optional<LaunchedHost> LaunchCompileServerProcess(const std::filesys
                            apphost, dotnetCmd);
         return std::nullopt;
     }
+#ifdef __linux__
+    // Linux keeps a fork() of its own: the parent-death signal is set by the child before its exec. Everything else that
+    // the child needs is built above, because it may only make async-signal-safe calls.
     pid_t pid = fork();
     if (pid < 0)
     {
@@ -489,14 +540,10 @@ static std::optional<LaunchedHost> LaunchCompileServerProcess(const std::filesys
     }
     if (pid == 0)
     {
-#ifdef __linux__
         // Linux analogue of the Windows kill-on-close job: die with the parent.
         ::prctl(PR_SET_PDEATHSIG, SIGKILL);
         if (::getppid() == 1)
             _exit(127); // parent already gone between fork and prctl
-#endif
-        // macOS has no parent-death signal: the host's --parent-pid watch
-        // is what ends it when this process exits.
         if (::chdir(hostDir.c_str()) != 0)
             _exit(127);
 
@@ -511,8 +558,30 @@ static std::optional<LaunchedHost> LaunchCompileServerProcess(const std::filesys
         }
         _exit(127);
     }
-
     return LaunchedHost{static_cast<uint32_t>(pid), pipeNameUtf8};
+#else
+    // No parent-death signal here: the host's --parent-pid watch ends it when this process exits.
+    // Start the staged apphost, else the host DLL through the resolved dotnet. Only absolute paths start.
+    Platform::ProgramStart start{.Program = apphost,
+                                 .Arguments = {apphost, pipeNameUtf8, "--parent-pid", parentPid},
+                                 .Environment = Platform::BuildChildEnvironment({}).value(),
+                                 .WorkingDirectory = hostDir};
+    Platform::StartedProgram host = Platform::StartProgram(start);
+    if (host.Error != 0 && dotnetIsAbsolute)
+    {
+        start.Program = dotnetCmd;
+        start.Arguments = {dotnetCmd, hostDll.string(), pipeNameUtf8, "--parent-pid", parentPid};
+        host = Platform::StartProgram(start);
+    }
+    if (host.Error != 0)
+    {
+        Logger::Log::Error("[CompileServerClient] could not start {} (errno={}). Build the Editor target again; it "
+                           "stages the compile server.",
+                           start.Program, host.Error);
+        return std::nullopt;
+    }
+    return LaunchedHost{static_cast<uint32_t>(host.Id), pipeNameUtf8};
+#endif
 #endif
 }
 
@@ -560,12 +629,9 @@ static void ReleaseHost(LaunchedHost& host)
 // of the pipe has written since is kept.
 static void RemoveStalePidFile(const std::string& pipeNameUtf8)
 {
+    const std::filesystem::path pidPath = HostPidFilePath(pipeNameUtf8);
     std::error_code ec;
-    const std::filesystem::path tempDir = std::filesystem::temp_directory_path(ec);
-    if (ec)
-        return;
-    const std::filesystem::path pidPath = tempDir / "GE_CompileServer" / (pipeNameUtf8 + ".pid");
-    if (std::filesystem::exists(pidPath, ec) && IsStaleCompileServerPidFile(pidPath))
+    if (!pidPath.empty() && std::filesystem::exists(pidPath, ec) && IsStaleCompileServerPidFile(pidPath))
         std::filesystem::remove(pidPath, ec);
 }
 
@@ -659,29 +725,40 @@ static bool ProcessStartedAfter(int pid, std::filesystem::file_time_type writeTi
 }
 #endif
 
-// A pid file is stale when it is not in the current format (line 1 the pid, line 2 the
-// host's assembly path), when its process has exited, or (Windows) when its pid now belongs
-// to a process that started after the file was written.
-static bool IsStaleCompileServerPidFile(const std::filesystem::path& pidPath)
+// The host that a pid file names: line 1 the process id, line 2 the host's assembly path.
+struct HostPidFile
 {
-    int pid = 0;
-    std::string hostPath;
+    int ProcessId = 0;
+    std::string HostPathUtf8;
+};
+
+// The host that a pid file names, while it runs. ProcessId is 0 when there is no such file, when the file is
+// not in the current format, when its process has exited, or (Windows) when its pid now belongs to a process
+// that started after the file was written.
+static HostPidFile ReadRunningHostPidFile(const std::filesystem::path& pidPath)
+{
+    HostPidFile file;
     {
         std::ifstream in(pidPath);
-        if (!(in >> pid) || pid <= 0)
-            return true;
+        if (!(in >> file.ProcessId) || file.ProcessId <= 0)
+            return {};
         in >> std::ws;
-        std::getline(in, hostPath);
+        std::getline(in, file.HostPathUtf8);
     }
-    if (hostPath.empty() || !Platform::IsProcessRunning(pid))
-        return true;
+    if (file.HostPathUtf8.empty() || !Platform::IsProcessRunning(file.ProcessId))
+        return {};
 #ifdef _WIN32
     std::error_code ec;
     const auto writeTime = std::filesystem::last_write_time(pidPath, ec);
-    if (!ec && ProcessStartedAfter(pid, writeTime))
-        return true;
+    if (!ec && ProcessStartedAfter(file.ProcessId, writeTime))
+        return {};
 #endif
-    return false;
+    return file;
+}
+
+static bool IsStaleCompileServerPidFile(const std::filesystem::path& pidPath)
+{
+    return ReadRunningHostPidFile(pidPath).ProcessId == 0;
 }
 
 void PruneStaleCompileServerPidFiles(const std::filesystem::path& pidDir)
@@ -706,6 +783,120 @@ static void PruneStaleCompileServerPidFilesOnce()
         if (!ec)
             PruneStaleCompileServerPidFiles(tempDir / "GE_CompileServer");
     });
+}
+
+// The launch attempt that the gate holds for the pipe, or 0 when it holds none.
+static uint64_t ServerLaunchIdForPipe(const std::string& pipeNameUtf8)
+{
+    std::lock_guard<std::mutex> lock(ServerLaunchRegistryMutex());
+    const ServerLaunchRecord* record = ServerLaunchRegistry().Find(pipeNameUtf8);
+    return record ? record->LaunchId : 0;
+}
+
+// True once the host process pid that served the pipe has gone. A host that this process launched is
+// reaped here: until then the OS reports it as running.
+static bool SentAwayHostHasGone(const std::string& pipeNameUtf8, int pid)
+{
+    if (pid <= 0)
+        return true;
+    {
+        std::lock_guard<std::mutex> lock(StartedHostsMutex());
+        std::vector<LaunchedHost>& hosts = StartedHosts();
+        const auto own = std::find_if(hosts.begin(), hosts.end(),
+                                      [pid](const LaunchedHost& host) { return host.ProcessId == static_cast<uint32_t>(pid); });
+        if (own != hosts.end())
+        {
+            if (!ReleaseIfExited(*own))
+                return false;
+            hosts.erase(own);
+            return true;
+        }
+    }
+#ifdef _WIN32
+    (void)pipeNameUtf8;
+    return !Platform::IsProcessRunning(pid);
+#else
+    // A host that its own parent has not reaped still counts as running. The host deletes its socket file
+    // after it closes the socket, so a missing file also tells that it has gone.
+    std::error_code ec;
+    return !Platform::IsProcessRunning(pid) || !std::filesystem::exists(PipeSocketPath(pipeNameUtf8), ec);
+#endif
+}
+
+// Waits until a host that was sent __shutdown__ has closed its pipe and its process has
+// exited, at most kHostExitWait. False when the host is still there.
+static bool WaitForSentAwayHostToGo(const std::string& pipeNameUtf8, int hostPid)
+{
+    const auto deadline = std::chrono::steady_clock::now() + kHostExitWait;
+    for (;;)
+    {
+        if (SentAwayHostHasGone(pipeNameUtf8, hostPid) && !HostIsListening(pipeNameUtf8))
+            return true;
+        if (std::chrono::steady_clock::now() >= deadline)
+            return false;
+        SleepMs(50);
+    }
+}
+
+static std::mutex& StuckHostsMutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+
+// Hosts of other processes that held a request past CompileReplyLimit(), by pipe: the process id of each.
+static FlatMap<std::string, int>& StuckForeignHosts()
+{
+    static FlatMap<std::string, int> hosts;
+    return hosts;
+}
+
+// True while a host of another process that held a request past CompileReplyLimit() still runs on the pipe.
+static bool PipeHasStuckForeignHost(const std::string& pipeNameUtf8)
+{
+    std::lock_guard<std::mutex> lock(StuckHostsMutex());
+    const int* hostPid = StuckForeignHosts().Find(pipeNameUtf8);
+    if (!hostPid)
+        return false;
+    if (Platform::IsProcessRunning(*hostPid))
+        return true;
+    StuckForeignHosts().Erase(pipeNameUtf8);
+    return false;
+}
+
+// The host sent no reply in CompileReplyLimit(). A host that this process launched is stopped;
+// a host of another process is left alone and gets no more requests from this process while it runs.
+static void GiveUpOnStuckHost(const std::string& pipeNameUtf8, int hostPid)
+{
+    std::optional<LaunchedHost> own;
+    {
+        std::lock_guard<std::mutex> lock(StartedHostsMutex());
+        std::vector<LaunchedHost>& hosts = StartedHosts();
+        const auto found = std::find_if(hosts.begin(), hosts.end(),
+                                        [hostPid](const LaunchedHost& host) { return host.ProcessId == static_cast<uint32_t>(hostPid); });
+        if (found != hosts.end())
+        {
+            own = std::move(*found);
+            hosts.erase(found);
+        }
+    }
+    const HostPidFile pidFile = ReadRunningHostPidFile(HostPidFilePath(pipeNameUtf8));
+    const std::string hostPath = pidFile.ProcessId == hostPid ? pidFile.HostPathUtf8 : std::string("(no pid file)");
+    Logger::Log::Error("[CompileServerClient] The CompileServerHost '{}' (process {}) sent no reply in {} ms. {} "
+                       "This compile does not use the server (pipe='{}')",
+                       hostPath, hostPid, CompileReplyLimit().count(),
+                       own ? "This process stops it; the next compile starts a new one."
+                           : "Another process started it: this process sends it nothing more while it runs. Stop that host, or the "
+                             "process that started it, to use the server again.",
+                       pipeNameUtf8);
+    if (own)
+    {
+        ForgetServerLaunch(pipeNameUtf8, own->LaunchId);
+        StopLaunchedHost(*own);
+        return;
+    }
+    std::lock_guard<std::mutex> lock(StuckHostsMutex());
+    StuckForeignHosts().InsertOrAssign(pipeNameUtf8, hostPid);
 }
 
 CompileServerClient::CompileServerClient(std::unique_ptr<IHotReloadTransport> transport, std::string pipeNameUtf8)
@@ -764,20 +955,18 @@ std::filesystem::path FindStagedCompileServerHost(const std::filesystem::path& e
 
 bool CompileServerClient::StartServerIfNeeded()
 {
-    // If already listening, succeed
-    {
-        PipeTransport probe(m_PipeNameUtf8);
-        if (probe.TryConnectOnce(/*waitMs=*/kFastPipeWaitMs))
-        {
-            probe.Close();
-            return true;
-        }
-    }
+    if (HostIsListening(m_PipeNameUtf8))
+        return true;
 
     // Otherwise, start the server for this pipe name
-    const std::filesystem::path hostDll = FindStagedCompileServerHost(ApplicationPaths::GetExecutableDirectory());
-    if (hostDll.empty())
-        return false;
+    const CompileServerHostFakeForTests fake = CurrentHostFake();
+    std::filesystem::path hostDll;
+    if (!fake.Launch)
+    {
+        hostDll = FindStagedCompileServerHost(ApplicationPaths::GetExecutableDirectory());
+        if (hostDll.empty())
+            return false;
+    }
 
     const ServerLaunchDecision decision = GateServerLaunchForPipe(m_PipeNameUtf8);
     switch (decision.Gate)
@@ -790,6 +979,15 @@ bool CompileServerClient::StartServerIfNeeded()
         return false;
     case ServerLaunchGate::Launch:
     {
+        if (fake.Launch)
+        {
+            if (!fake.Launch(m_PipeNameUtf8))
+            {
+                RecordServerLaunchFailure(m_PipeNameUtf8, decision.LaunchId);
+                return false;
+            }
+            break;
+        }
         PruneStaleCompileServerPidFilesOnce();
         std::optional<LaunchedHost> host = LaunchCompileServerProcess(hostDll, m_PipeNameUtf8);
         if (!host)
@@ -845,6 +1043,12 @@ bool CompileServerClient::Compile(const std::string& requestJson, CompileServerR
     const std::string assemblyName = RequestAssemblyName(requestJson);
     NotifyCompileStarted(assemblyName);
 
+    if (PipeHasStuckForeignHost(m_PipeNameUtf8))
+    {
+        Logger::Log::Debug("[CompileServerClient] Pipe '{}' has a host that held a compile past the limit: no request sent", m_PipeNameUtf8);
+        return false;
+    }
+
     // Retry connect with server auto-start/backoff. The fixed 3-attempt budget
     // (~450 ms) applies when no server is coming; while a server we JUST
     // spawned is still booting (pipe up, handshake stalling on JIT/Roslyn
@@ -868,13 +1072,16 @@ bool CompileServerClient::Compile(const std::string& requestJson, CompileServerR
         return attempt < kMaxAttempts ? kBackoffMs[attempt] : kFreshLaunchBackoffMs;
     };
 
+    // An injected transport owns its server end: hosts are launched and waited for only with the host fake.
+    const bool managesHost = !m_ExternalTransport || static_cast<bool>(CurrentHostFake().Launch);
+    bool sentHostAway = false;
     for (int attempt = 0;; ++attempt)
     {
         const int attemptIndex = attempt + 1;
 
         if (!ConnectFast(*m_Transport))
         {
-            if (m_ExternalTransport || !StartServerIfNeeded())
+            if (!managesHost || !StartServerIfNeeded())
             {
                 if (shouldRetry(attemptIndex))
                 {
@@ -904,7 +1111,13 @@ bool CompileServerClient::Compile(const std::string& requestJson, CompileServerR
             const bool okVer = m_Transport->SendRequest("__version__", verResp);
             if (!okVer || verResp.empty())
             {
+                const int stuckHostPid = StuckHostOf(*m_Transport);
                 m_Transport->Close();
+                if (stuckHostPid != 0)
+                {
+                    GiveUpOnStuckHost(m_PipeNameUtf8, stuckHostPid);
+                    return false;
+                }
                 if (shouldRetry(attemptIndex))
                 {
                     SleepMs(backoffFor(attempt));
@@ -920,13 +1133,33 @@ bool CompileServerClient::Compile(const std::string& requestJson, CompileServerR
                 std::string serverVer = jv.value("Version", std::string());
                 if (serverVer != kExpectedCompileServerVersion)
                 {
-                    Logger::Log::Warning("[CompileServerClient] Version mismatch: server='{}' expected='{}' (pipe='{}')",
-                                         serverVer, kExpectedCompileServerVersion, m_PipeNameUtf8);
-                    // Ask old server to shutdown and retry (will auto-start a fresh one)
+                    const HostPidFile host = ReadRunningHostPidFile(HostPidFilePath(m_PipeNameUtf8));
+                    if (sentHostAway)
+                    {
+                        // The host started for this compile is old too: its staged file is older than this engine.
+                        Logger::Log::Warning("[CompileServerClient] The CompileServerHost '{}' answers version '{}', this engine needs '{}'. "
+                                             "Scripts compile without the server. Build the CompileServerHost target to restage it (pipe='{}')",
+                                             host.HostPathUtf8, serverVer, kExpectedCompileServerVersion, m_PipeNameUtf8);
+                        m_Transport->Close();
+                        return false;
+                    }
+                    Logger::Log::Info("[CompileServerClient] Version mismatch: server='{}' expected='{}': stopping that host (pipe='{}')",
+                                      serverVer, kExpectedCompileServerVersion, m_PipeNameUtf8);
+                    const uint64_t sentAwayLaunchId = ServerLaunchIdForPipe(m_PipeNameUtf8);
                     std::string shutResp;
                     (void)m_Transport->SendRequest("__shutdown__", shutResp);
                     m_Transport->Close();
-                    if (!m_ExternalTransport && !StartServerIfNeeded())
+                    sentHostAway = true;
+                    // A host that was sent away is no launch to wait for: once it has gone, the gate lets the next one start at once.
+                    if (managesHost)
+                    {
+                        if (WaitForSentAwayHostToGo(m_PipeNameUtf8, host.ProcessId))
+                            ForgetServerLaunch(m_PipeNameUtf8, sentAwayLaunchId);
+                        else
+                            Logger::Log::Warning("[CompileServerClient] CompileServerHost pid={} still serves pipe '{}' {} ms after __shutdown__",
+                                                 host.ProcessId, m_PipeNameUtf8, kHostExitWait.count());
+                    }
+                    if (managesHost && !StartServerIfNeeded())
                     {
                         if (shouldRetry(attemptIndex))
                         {
@@ -967,7 +1200,9 @@ bool CompileServerClient::Compile(const std::string& requestJson, CompileServerR
         // to reconnecting with polling.
         std::string response;
         bool ok = m_Transport->SendRequest(requestJson, response);
-        if (!ok || response.empty())
+        // A host that held the request past the limit gets it no second time.
+        int stuckHostPid = StuckHostOf(*m_Transport);
+        if (stuckHostPid == 0 && (!ok || response.empty()))
         {
             // Fallback: old server may have disconnected after version handshake.
             // Close and reconnect with retry polling.
@@ -989,9 +1224,15 @@ bool CompileServerClient::Compile(const std::string& requestJson, CompileServerR
             if (reconnected)
             {
                 ok = m_Transport->SendRequest(requestJson, response);
+                stuckHostPid = StuckHostOf(*m_Transport);
             }
         }
         m_Transport->Close();
+        if (stuckHostPid != 0)
+        {
+            GiveUpOnStuckHost(m_PipeNameUtf8, stuckHostPid);
+            return false;
+        }
         if (!ok || response.empty())
         {
             if (shouldRetry(attemptIndex))

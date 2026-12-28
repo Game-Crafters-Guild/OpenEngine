@@ -588,21 +588,15 @@ void GridView::EnsureCellPoolSize(int desired)
             if (m_Selection)
             {
                 const bool shift = (e.Mods & Input::kModShift) != 0;
-                const bool primaryMod = Input::IsPrimaryShortcutModifier(e.Mods);
+                const bool primaryMod = Input::IsPrimaryModifierHeld(e.Mods);
                 if (shift && m_Provider)
                 {
                     m_PendingCollapseToSingle = false;
                     m_PendingCollapseId = 0;
-                    // Avoid scanning provider ids (O(n)). Use our cached anchor index.
-                    if (m_SelectedIndex < 0)
-                        m_SelectedIndex = m_CellPool[slotIndex].boundIndex;
-                    if (m_ShiftAnchorIndex < 0)
-                        m_ShiftAnchorIndex = m_SelectedIndex;
-
-                    const int a = m_ShiftAnchorIndex;
                     const int b = m_CellPool[slotIndex].boundIndex;
-                    if (a >= 0 && b >= 0 && a < m_Provider->GetItemCount() && b < m_Provider->GetItemCount())
+                    if (b < m_Provider->GetItemCount())
                     {
+                        const int a = UI::Interaction::FindRangeStart(*m_Provider, *m_Selection, m_SelectedId, b);
                         const int lo = std::min(a, b);
                         const int hi = std::max(a, b);
                         std::vector<UI::Interaction::ItemId> ids;
@@ -631,7 +625,6 @@ void GridView::EnsureCellPoolSize(int desired)
                     m_PendingCollapseToSingle = false;
                     m_PendingCollapseId = 0;
                     m_Selection->Toggle(gid);
-                    m_ShiftAnchorIndex = m_CellPool[slotIndex].boundIndex;
                 }
                 else
                 {
@@ -659,7 +652,6 @@ void GridView::EnsureCellPoolSize(int desired)
                         m_PendingCollapseToSingle = false;
                         m_PendingCollapseId = 0;
                     }
-                    m_ShiftAnchorIndex = m_CellPool[slotIndex].boundIndex;
                 }
 
                 // Track "primary" selection for keyboard-style operations, but keep visuals
@@ -671,7 +663,7 @@ void GridView::EnsureCellPoolSize(int desired)
                 for (auto& s : m_CellPool)
                 {
                     if (!s.cell) continue;
-                    const bool sel = (s.boundId != 0) && (m_Selection ? m_Selection->IsSelected(s.boundId) : (s.boundId == m_SelectedId));
+                    const bool sel = (s.boundId != 0) && (m_Selection ? m_Selection->IsHighlighted(s.boundId) : (s.boundId == m_SelectedId));
                     if (sel) s.cell->AddClass("selected");
                     else s.cell->RemoveClass("selected");
                 }
@@ -765,14 +757,14 @@ void GridView::EnsureCellPoolSize(int desired)
             if (m_Selection && m_PendingCollapseToSingle && m_PendingCollapseId == gid)
             {
                 const bool shift = (e.Mods & Input::kModShift) != 0;
-                const bool primaryMod = Input::IsPrimaryShortcutModifier(e.Mods);
+                const bool primaryMod = Input::IsPrimaryModifierHeld(e.Mods);
                 if (!shift && !primaryMod)
                 {
                     m_Selection->SetSingle(gid);
                     for (auto& s : m_CellPool)
                     {
                         if (!s.cell) continue;
-                        const bool sel = (s.boundId != 0) && m_Selection->IsSelected(s.boundId);
+                        const bool sel = (s.boundId != 0) && m_Selection->IsHighlighted(s.boundId);
                         if (sel) s.cell->AddClass("selected");
                         else s.cell->RemoveClass("selected");
                     }
@@ -935,7 +927,7 @@ bool GridView::BindCell(int slotIndex, int itemIndex, int row, int col)
     auto sid = std::string("gridcell-") + std::to_string((uint64_t)(std::uintptr_t)this) + "-" + std::to_string((uint64_t)gid);
     slot.cell->SetId(sid);
 
-    const bool isSelected = (gid != 0) && (m_Selection ? m_Selection->IsSelected(gid) : (gid == m_SelectedId));
+    const bool isSelected = (gid != 0) && (m_Selection ? m_Selection->IsHighlighted(gid) : (gid == m_SelectedId));
     if (isSelected)
         slot.cell->AddClass("selected");
     else
@@ -1394,38 +1386,23 @@ void GridView::SetSelectedIndexKeyboard(int index, bool extendRange, bool scroll
 
     if (extendRange && m_Selection)
     {
-        if (m_SelectedIndex < 0)
-            m_SelectedIndex = clamped;
-        if (m_ShiftAnchorIndex < 0)
-            m_ShiftAnchorIndex = m_SelectedIndex;
-
-        const int a = m_ShiftAnchorIndex;
-        const int b = clamped;
-        if (a >= 0 && b >= 0 && a < count && b < count)
+        const int a = UI::Interaction::FindRangeStart(*m_Provider, *m_Selection, m_SelectedId, clamped);
+        const int lo = std::min(a, clamped);
+        const int hi = std::max(a, clamped);
+        std::vector<UI::Interaction::ItemId> ids;
+        ids.reserve((size_t)(hi - lo + 1));
+        for (int i = lo; i <= hi; ++i)
         {
-            const int lo = std::min(a, b);
-            const int hi = std::max(a, b);
-            std::vector<UI::Interaction::ItemId> ids;
-            ids.reserve((size_t)(hi - lo + 1));
-            for (int i = lo; i <= hi; ++i)
-            {
-                const GridId rangeId = m_Provider->GetItemId(i);
-                if (rangeId != 0)
-                    ids.push_back(rangeId);
-            }
-            const GridId anchorId = m_Provider->GetItemId(a);
-            m_Selection->SetSelection(ids, anchorId);
+            const GridId rangeId = m_Provider->GetItemId(i);
+            if (rangeId != 0)
+                ids.push_back(rangeId);
         }
-        else
-        {
-            m_Selection->SetSingle(id);
-            m_ShiftAnchorIndex = clamped;
-        }
+        const GridId anchorId = m_Provider->GetItemId(a);
+        m_Selection->SetSelection(ids, anchorId);
     }
     else
     {
         m_SelectedIndex = clamped;
-        m_ShiftAnchorIndex = clamped;
         m_SelectedId = id;
         if (m_Selection)
             m_Selection->SetSingle(id);
@@ -1445,7 +1422,7 @@ void GridView::SetSelectedIndexKeyboard(int index, bool extendRange, bool scroll
             continue;
         const bool sel =
             (s.boundId != 0) &&
-            (m_Selection ? m_Selection->IsSelected(s.boundId) : (s.boundId == m_SelectedId));
+            (m_Selection ? m_Selection->IsHighlighted(s.boundId) : (s.boundId == m_SelectedId));
         if (sel)
             s.cell->AddClass("selected");
         else
@@ -1505,23 +1482,33 @@ void GridView::OnEvent(UIEvent& e)
         const bool primaryMod = Input::IsPrimaryShortcutModifier(e.Mods);
         if (primaryMod && e.Key == Input::kKeyCode_A)
         {
+            if (!m_Selection)
+            {
+                e.Stop();
+                return;
+            }
+
             const int count = m_Provider->GetItemCount();
             if (count > 0)
             {
                 std::vector<UI::Interaction::ItemId> ids;
                 ids.reserve((size_t)count);
+                int firstIndex = -1;
                 for (int i = 0; i < count; ++i)
                 {
                     const GridId id = m_Provider->GetItemId(i);
-                    if (id != 0)
-                        ids.push_back(id);
+                    if (!m_Selection->IsSelectable(id))
+                        continue;
+                    if (ids.empty())
+                        firstIndex = i;
+                    ids.push_back(id);
                 }
                 if (!ids.empty())
                 {
                     const GridId anchor = ids.front();
                     m_Selection->SetSelection(ids, anchor);
                     m_SelectedId = anchor;
-                    m_SelectedIndex = 0;
+                    m_SelectedIndex = firstIndex;
                     m_LastClickedId = anchor;
                     for (auto& s : m_CellPool)
                     {
@@ -1529,7 +1516,7 @@ void GridView::OnEvent(UIEvent& e)
                             continue;
                         const bool sel =
                             (s.boundId != 0) &&
-                            (m_Selection ? m_Selection->IsSelected(s.boundId) : (s.boundId == m_SelectedId));
+                            (m_Selection ? m_Selection->IsHighlighted(s.boundId) : (s.boundId == m_SelectedId));
                         if (sel)
                             s.cell->AddClass("selected");
                         else

@@ -47,4 +47,18 @@ TEST(SkySunCurveReference, TheSameSkyReadsAsTheSameInputs)
 
     sky.DayOfYear = 173;
     EXPECT_FALSE(*a == ReadSkySunCurveReferenceInputs(sky)) << "a new day must redraw it";
+
+    Components::SkyEnvironment hazy = sky;
+    hazy.DayOfYear = 172;
+    hazy.AerosolPreset = Rendering::SkyAerosolPreset::Hazy;
+    EXPECT_TRUE(*a == ReadSkySunCurveReferenceInputs(hazy))
+        << "a new aerosol preset must not redraw the Crisp-day reference line";
+
+    Components::SkyEnvironment customA = hazy;
+    customA.AerosolPreset = Rendering::SkyAerosolPreset::Custom;
+    customA.AerosolOpticalDepth = 0.30f;
+    Components::SkyEnvironment customB = customA;
+    customB.AerosolOpticalDepth = 0.45f;
+    EXPECT_TRUE(ReadSkySunCurveReferenceInputs(customA) == ReadSkySunCurveReferenceInputs(customB))
+        << "a new custom aerosol optical depth must not redraw the Crisp-day reference line";
 }

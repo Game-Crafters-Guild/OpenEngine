@@ -3,6 +3,7 @@
 #include "TerrainECS/TerrainGrass/TerrainGrassField.h"
 #include "TerrainECS/TerrainModifierSystem.h"
 #include "TerrainECS/TerrainService.h"
+#include "TerrainGrass/TerrainGrassPatches.h"
 #include "Types/Types.h"
 
 #include <atomic>
@@ -44,7 +45,7 @@ struct TerrainGrassComposeTarget
     bool RegionsActive = false;
     // False when the field already shows the requested stack and only records it as applied.
     bool Compose = false;
-    // The whole field rather than the edit's dirty rectangle.
+    // The whole field rather than the texels under the edit.
     bool Entire = false;
     uint32 Width = 0;
     uint32 Height = 0;
@@ -55,13 +56,10 @@ struct TerrainGrassComposeTarget
     // The exact world position of each column and row, for a field past the near band (FillExactGridAxes).
     std::vector<float64> ExactX;
     std::vector<float64> ExactZ;
-    // Inclusive sample rectangle; negative maxima mean the full field (ComposeTerrainGrassField).
-    int32 MinX = 0;
-    int32 MinZ = 0;
-    int32 MaxX = -1;
-    int32 MaxZ = -1;
-    // A copy of the live field with no pending upload, composed in place by the job.
+    // Entire: a copy of the live field with no pending upload, composed in place by the job.
     TerrainGrassField Field;
+    // Not Entire: the texels under the edit, which the landing writes into the live field.
+    TerrainGrassPatches Patches;
     std::chrono::duration<float64, std::milli> ComposeTime{};
 };
 
@@ -81,9 +79,9 @@ void ComposeTerrainGrassRequest(TerrainGrassComposeRequest& request, JobSystem::
 // The live field a target names, or null when its terrain or tile is gone.
 TerrainGrassField* FindTerrainGrassField(TerrainService& service, const TerrainGrassComposeTarget& target);
 
-// Moves a composed target's field into the live field it was copied from. An upload still pending
-// on the live field is kept: its rectangle joins the result's on the same lattice (a resized result
-// already uploads whole).
+// Writes a composed target into the live field it was requested for: its patches, or its whole field. An upload still
+// pending on the live field is kept: its rectangle joins the result's on the same lattice (a resized result already
+// uploads whole).
 void ApplyTerrainGrassComposeTarget(TerrainGrassComposeTarget& target, TerrainGrassField& live);
 
 } // namespace GameEngine::TerrainECS

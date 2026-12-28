@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -48,7 +49,7 @@ public:
 
     /// Opens a source file at a 1-based line (0 opens the file): the menu's Open Source, the detail
     /// pane's source button and a click on a stack frame.
-    void SetOnOpenSourceFile(std::function<void(const std::string&, int)> callback)
+    void SetOnOpenSourceFile(std::function<void(const std::filesystem::path&, int)> callback)
     {
         m_OnOpenSourceFile = std::move(callback);
     }
@@ -76,7 +77,7 @@ private:
     void CopyText(const std::string& text, const std::string& confirmation, bool besideSelection);
     std::optional<float> FindNoticeTopBesideSelection() const;
     void OpenSelectedSource();
-    void OpenSource(const std::string& file, int line);
+    void OpenSource(const std::filesystem::path& file, int line);
     void ShowContextMenu(float x, float y);
     void OnContextMenuCommand(uint32_t commandId);
 
@@ -101,7 +102,7 @@ private:
 
     std::unique_ptr<INativeContextMenu> m_ContextMenu;
     LogChannelPopover* m_ChannelPopover = nullptr;
-    std::function<void(const std::string&, int)> m_OnOpenSourceFile;
+    std::function<void(const std::filesystem::path&, int)> m_OnOpenSourceFile;
 
     std::uint64_t m_CallbackId = 0;
 

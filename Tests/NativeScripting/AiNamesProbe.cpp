@@ -1,7 +1,7 @@
 // A user module that registers AI names with the GameSDK macros. The GE_PROBE_DROPPED build stands in for a
 // newer version of the module's code that registers only the condition.
 #include "GameSDK/AiNames.h"
-#include "NativeScripting/NativeScriptingABI.h"
+#include "NativeScripting/UserModuleMark.inl"
 
 #include <algorithm>
 #include <type_traits>
@@ -47,13 +47,6 @@ static_assert(std::is_same_v<decltype(kProbeStrike), const GameEngine::uint16>, 
 
 extern "C"
 {
-GE_USERAPI uint32_t GE_UserModule_AbiVersion_v1() { return GE_USERMODULE_ABI_VERSION; }
-
-GE_USERAPI void GE_UserModule_ToolchainFingerprint_v1(GE_ToolchainFingerprint* out)
-{
-    GE_FillToolchainFingerprint(out);
-}
-
 GE_USERAPI int GE_UserModule_Register_v1(const GE_UserModuleHostApi*) { return 0; }
 
 GE_USERAPI void GE_UserModule_Unregister_v1(const GE_UserModuleHostApi*) {}

@@ -2,6 +2,7 @@
 
 #include "FileSystem/FileReadQueue.h"
 #include "Types/ByteBuffer.h"
+#include "Types/PathUtils.h"
 #include "Types/Types.h"
 #include <any>
 #include <filesystem>
@@ -34,6 +35,12 @@ struct AssetLoadStep
     bool NamesReads() const { return ReadAsset || !Files.empty(); }
 };
 
+/// AssetLoadState::Plan of a reload whose payload the live asset holds (AssetLoadState::HeldPayload): the decode
+/// has nothing to do, and the asset keeps its payload.
+struct KeepsHeldPayload
+{
+};
+
 /// What the batches of one load read so far, and the parser's own data. Only the load's steps and
 /// its decode use it, one at a time.
 struct AssetLoadState
@@ -45,6 +52,8 @@ struct AssetLoadState
     /// The files the decode reads besides the payload (ReadAssetDecodeInputFile), by the path's generic string;
     /// nullopt reads as absent. Only what a step hands over with GiveToDecode.
     FastHashMap<String, std::optional<ByteBuffer>> DecodeFiles;
+    /// Asset::GetPayloadName of the live asset that this load reloads; empty for a first load.
+    String HeldPayload;
     /// The parser's own data. The decode gets it through CurrentAssetDecodePlan (Assets/AssetDecodeInputFiles.h).
     std::any Plan;
 
@@ -52,7 +61,7 @@ struct AssetLoadState
     void GiveToDecode(const std::filesystem::path& path, FileSystem::FileReadResult& result)
     {
         const bool hasBytes = result.Status == FileSystem::FileReadStatus::Complete && !result.Digest;
-        DecodeFiles.insert_or_assign(path.generic_string(),
+        DecodeFiles.insert_or_assign(PathToUtf8(path),
                                      hasBytes ? std::optional<ByteBuffer>(std::move(result.Bytes)) : std::nullopt);
     }
 };

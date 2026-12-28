@@ -27,9 +27,12 @@ GameEngine.Scripting.IEntitySystem       — interface for per-entity systems
 GameEngine.Scripting.IComponent          — marker interface for user components
 GameEngine.Scripting.BuiltInComponentAttribute — binds a mirror to a native component name
 GameEngine.Scripting.WithoutAttribute    — excludes component types from a query
+GameEngine.Scripting.IncludeDisabledAttribute — makes a query visit what is switched off
 ```
 
 Most user-facing types live in `Managed/Scripting.ABI/` (the public API surface). `Managed/ECS.ABI/` holds `Entity` and the ECS plumbing, and `Managed/Scripting.Runtime/` holds the runtime plumbing.
+
+A scene file names a component by the name of its struct. When another component has the same name, the file has the full name with `::` between the parts, `Combat::Health` for `Combat.Health`. See [The name of a component in a scene file](./native-cpp-scripting.mdx#the-name-of-a-component-in-a-scene-file).
 
 ### Assembly layout
 
@@ -88,12 +91,36 @@ public partial struct MovementSystem : IEntitySystem
 Use `[Without]` to exclude entities that have a specific component:
 
 ```csharp title="Excluding entities with a component"
-[Without(typeof(Static), typeof(Disabled))]
+[Without(typeof(Frozen))]
 public partial struct MovementSystem : IEntitySystem
 {
     void Execute(ref Position pos, in Velocity vel, float deltaTime) { ... }
 }
 ```
+
+### What is switched off
+
+A system skips each entity that is switched off, each entity under it, and each entity on which a component that the system requires is off. An optional component that is off reads as absent. Put `[IncludeDisabled]` on a system that must visit all of them:
+
+```csharp title="Crates that a player took come back later"
+[StructLayout(LayoutKind.Sequential)]
+public struct Crate : IComponent { public float HoursUntilRefill; }
+
+[IncludeDisabled]
+public partial struct CrateRefillSystem : IEntitySystem
+{
+    void Execute(Entity entity, ref Crate crate, EntityCommands commands, float deltaTime)
+    {
+        if (crate.HoursUntilRefill <= 0.0f)
+            return;
+        crate.HoursUntilRefill -= deltaTime / 60.0f;
+        if (crate.HoursUntilRefill <= 0.0f)
+            commands.SetEnabled(entity, true);
+    }
+}
+```
+
+`WorldHandle.IsEnabledInHierarchy(entity)` tells whether the visited entity is on. A subscene has no component of a game, so a system finds the objects in it and not the switch of the subscene. Name the subscene in [an `Entity` field](./entity.mdx#in-a-component).
 
 ### Parameter convention
 
@@ -101,7 +128,8 @@ public partial struct MovementSystem : IEntitySystem
 |---|---|
 | `ref T` | Read-write access to component T (required) |
 | `in T` | Read-only access to component T (required) |
-| `float deltaTime` | Injected gameplay frame time: the frame delta, at most 0.25 s, times the time scale, 0 while the game is paused |
+| `float deltaTime` | Injected gameplay frame time: the frame delta, at most 0.25 s, times the time scale, 0 while the game is paused. In a `[SimulationSystem]` it is the fixed step. With `[UpdateEveryNRuns]` or `[UpdateRateHz]` it is the time of the run (see [Rates](time-and-the-simulation-clock.mdx#rates)) |
+| `float fixedDeltaTime` | The same value, in a `[SimulationSystem]` only |
 | `Entity` (any name) | Injected: the current entity |
 
 All component types must be `unmanaged` structs implementing `IComponent`.
@@ -113,6 +141,7 @@ All component types must be `unmanaged` structs implementing `IComponent`.
 - **No `bool` fields**: use `byte` instead (C#/C++ `bool` size can differ)
 - **Enums must have explicit backing type** matching C++ side (e.g., `: int`, `: byte`)
 - Safe types: `float`, `double`, `int`, `uint`, `short`, `ushort`, `byte`, `sbyte`, `long`, `ulong`
+- An `Entity` field is a link to an object of the scene. See [In a component](./entity.mdx#in-a-component)
 - No `nint`/`nuint` (pointer-sized, not portable)
 
 ### What the source generator emits
@@ -148,8 +177,9 @@ it through the IDE's generated sources instead of maintaining a handwritten copy
 
 ```csharp title="The GameSystem base class"
 /// <summary>
-/// Base class for global per-frame systems (spawners, managers, state machines).
-/// Not source-generated. Commands spawns prefabs and queues structural changes; World reads and writes at once.
+/// Base class for global systems (spawners, managers, state machines), with a hook for each frame and a hook for each
+/// fixed step. Not source-generated. Commands spawns prefabs and queues structural changes; World reads components and
+/// creates entities at once.
 /// </summary>
 public abstract class GameSystem
 {
@@ -157,8 +187,8 @@ public abstract class GameSystem
     protected internal GameEngine.ECS.WorldHandle World { get; internal set; }
 
     /// <summary>
-    /// Commands on this system's world. Spawn and CreateEntity act at once; the other commands run after all
-    /// systems complete.
+    /// Commands on this system's world. Spawn and CreateEntity act at once. The other commands apply after the C#
+    /// systems of the frame, or at the end of the step when OnFixedUpdate gives them.
     /// </summary>
     protected EntityCommands Commands { get; }
 
@@ -168,14 +198,29 @@ public abstract class GameSystem
     /// <summary>Execution order. Lower runs first. Default 0.</summary>
     public virtual int Order => 0;
 
+    /// <summary>Optional rate of OnUpdate. Read in each frame, so it can change.</summary>
+    public virtual SystemRate UpdateRate => SystemRate.EveryRun;
+
+    /// <summary>
+    /// Optional rate of OnFixedUpdate. Read in each step. Return a constant, or a value of the simulated state, so that
+    /// a second run of the same tick gives the same result.
+    /// </summary>
+    public virtual SystemRate FixedUpdateRate => SystemRate.EveryRun;
+
     public virtual void OnCreate() { }
     public virtual void OnEnable() { }
     /// <summary>
-    /// Called once every frame while enabled, after the engine's systems of the frame. deltaTime is the gameplay
-    /// frame time: the frame delta, at most 0.25 s, times the time scale, 0 while the game is paused, in the
-    /// editor's Play as in a built game.
+    /// Called once every frame while enabled, after the fixed steps and the engine's systems of the frame. deltaTime is
+    /// the gameplay frame time: the frame delta, at most 0.25 s, times the time scale, 0 while the game is paused, in
+    /// the editor's Play as in a built game. With an UpdateRate, the calls and deltaTime follow SystemRate.
     /// </summary>
     public virtual void OnUpdate(float deltaTime) { }
+    /// <summary>
+    /// Called for each fixed step while enabled, before the character controller and the physics step. A frame has 0, 1
+    /// or more steps, so read a key press in OnUpdate, keep it in a field, and use it and clear it here. With a
+    /// FixedUpdateRate, the calls and fixedDeltaTime follow SystemRate.
+    /// </summary>
+    public virtual void OnFixedUpdate(float fixedDeltaTime) { }
     public virtual void OnDisable() { }
     public virtual void OnDestroy() { }
 }
@@ -185,7 +230,7 @@ public abstract class GameSystem
 
 A `GameSystem` creates entities in two ways:
 
-- `Commands` holds the same `EntityCommands` that an entity system gets in `Execute`. `Commands.Spawn` creates a [prefab](prefabs.mdx) instance at once and returns its root. `Commands.CreateEntity` returns a new entity at once. `AddComponent`, `SetComponent`, `RemoveComponent` and `DestroyEntity` run after all systems complete, so a system does not change the chunks that another system iterates.
+- `Commands` holds the same `EntityCommands` that an entity system gets in `Execute`. `Commands.Spawn` creates a [prefab](prefabs.mdx) instance at once and returns its root. `Commands.CreateEntity` returns a new entity at once. `AddComponent`, `SetComponent`, `RemoveComponent` and `DestroyEntity` wait until the systems of the frame, or of the fixed step, have run, so a system does not change the chunks that another system iterates ([Structural change fencing](#structural-change-fencing)).
 - `World.CreateEmptyEntity` and `World.CreatePrimitive` create a named entity with its components at once and return it. Every call of `World` that acts on an entity takes the `Entity` ([the Entity type](entity.mdx) says what a script can do with one).
 
 Use `Commands` to spawn a prefab or to change entities during `OnUpdate`. Use `World` for a single named entity or primitive.
@@ -293,10 +338,26 @@ also participate in sorting. See `GameSystemRunner.cs` for cycle handling.
 
 ### Structural change fencing
 
-`GameSystemRunner.Tick()` enables deferred structural changes before executing
-systems. Its `finally` block flushes deferred commands and clears the deferral
-flag, so a system exception does not leave deferral enabled. This is the only fence
-around the managed dispatch.
+The changes that a C# system asks for wait in the world, so the chunks that a system iterates
+do not change under it. This holds for every command of `Commands` except `Spawn` and
+`CreateEntity`, for `World.DestroyEntity`, and for `ComponentType<T>.Set`. The place of the
+call decides when the changes apply:
+
+| Asked for in | The changes apply |
+|---|---|
+| `OnUpdate`, or `Execute` of an entity system | When all C# systems of the frame have run. |
+| `OnFixedUpdate`, or `Execute` of a `[SimulationSystem]` | At the end of the step, after the character controller and the physics step. The next step sees them. |
+
+A change from `OnFixedUpdate` is thus too late for the physics of its own step. To change
+something that the same step must see, take the component as `ref` in the `Execute` of a
+`[SimulationSystem]`, give the place to `Commands.Spawn`, or call `SetCharacterPosition`
+([Move a character to a place](physics-from-scripts.mdx#move-a-character-to-a-place)).
+
+For a frame, `GameSystemRunner.Tick()` turns the deferral on, and its `finally` block applies
+the changes and turns the deferral off. For a step, the native `ManagedRunnerLink` turns the
+deferral on around `GameSystemRunner.TickSimulation()`, and the ECS scheduler applies the
+changes together with those of the native systems of the step. An exception in a system does
+not leave the deferral on.
 
 Keep component spans within the generated iteration. Entity creation, destruction,
 and component changes can invalidate native storage after commands are processed.
@@ -492,7 +553,7 @@ For each `partial struct` implementing `IEntitySystem` with an `Execute` method:
 | `GE0002` | Error | Execute method not found |
 | `GE0003` | Error | Component parameter type is not unmanaged |
 | `GE0004` | Error | Component parameter type does not implement IComponent |
-| `GE0005` | Warning | Component struct missing [StructLayout(LayoutKind.Sequential)] |
+| `GE0005` | Error | Component struct missing [StructLayout(LayoutKind.Sequential)] |
 | `GE0006` | Error | Execute must have at least one component parameter |
 | `GE0007` | Warning | Execute has no deltaTime parameter (unusual) |
 | `GE0008` | Error | Multiple Execute methods found (overloads not supported) |
@@ -505,6 +566,7 @@ For each `partial struct` implementing `IEntitySystem` with an `Execute` method:
 | `GE0016` | Warning | IEntitySystem struct declares instance fields (zero-initialized each frame) |
 | `GE0027` | Error | A `ref` parameter of a component the engine owns (take it as `in`) |
 | `GE0028` | Error | A whole-value assignment, in the body of `Execute`, to a `ref` parameter of a mirror with fields the engine keeps (set the fields you change) |
+| `GE0051` | Error | A wrong rate attribute: a divisor or a `maxCatchUp` of 0, a rate that is not a finite number above 0, both rate attributes, or `SystemTime.Real` on a `[SimulationSystem]` |
 
 ## Hot-reload behavior
 
@@ -522,7 +584,7 @@ Diagnostics warn about fields or layouts that cannot be exported in the schema.
 Those fields are excluded from inspection, persistence, and migration.
 
 The older name-and-size-only `RegisterBlobComponent` path cannot perform this
-schema migration. It is to be removed, tracked by issue #3940. Treat registration failures as errors. Re-entering play mode is
+schema migration. Do not use it in new code. Treat registration failures as errors. Re-entering play mode is
 not a general repair for an incompatible layout. Native built-in mirrors must
 continue to match their C++ definitions.
 
@@ -579,7 +641,8 @@ internal static class PlayModeDriver
 ```
 
 `PlayModeDriver.Tick` runs before the frame's system pass. The native `ManagedSystemBridge`
-ECS system calls `GameSystemRunnerExports.NativeTick` in the pass, through the
+and `ManagedSimulationBridge` ECS systems call `GameSystemRunnerExports.NativeTickFrame` and
+`GameSystemRunnerExports.NativeTickSimulation` in the pass, through the
 `[UnmanagedCallersOnly]` exports in `Scripting.Runtime`. In the Player, the bridge also calls
 `NativeInitialize` and `NativeShutdown`.
 

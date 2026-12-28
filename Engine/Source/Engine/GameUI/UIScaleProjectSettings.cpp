@@ -2,6 +2,7 @@
 
 #include "Engine/Build/GameConfig.h"
 #include "Logger/Logger.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <fstream>
@@ -88,7 +89,7 @@ UI::UIScaleSettings UIScaleProjectSettings::Load(const std::filesystem::path& wo
     if (root.is_discarded() || !root.is_object())
     {
         Logger::Log::Warning("UIScaleProjectSettings: '{}' is not readable JSON — using platform scaling",
-                             settingsPath.generic_string());
+                             PathToUtf8(settingsPath));
         return {};
     }
 

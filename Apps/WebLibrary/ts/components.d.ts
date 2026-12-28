@@ -1,8 +1,8 @@
-// Reflected component types: a hand-written draft of the seven components the pages
-// touch. The scanner's --emit-dts generates this file from the engine's component
-// headers and names every component; the generated file replaces this draft when it lands.
+// Reflected component types: the seven components that the library exports, written by hand.
+// The scanner's --emit-dts writes the same form for every component that the engine
+// reflects: the package ships that file as types/components.d.ts, for reading.
 //
-// What the generator emits, and this draft with it:
+// The form of both files:
 // - Per component `X`: `export interface X { ... }` with one member per reflected field, and
 //   `export declare const X: ComponentType<X>`, the value `entity.get / set / add / remove /
 //   has` take. A component marked @ge-no-add, and a struct another component's field
@@ -106,8 +106,6 @@ export interface MeshRenderer {
     meshId: number;
     /** Submesh selector by source-node name hash; used when meshId is 0. */
     meshNameId: bigint;
-    /** Runtime GPU mesh handle; 0 until the renderer binds the model. */
-    meshGpuHandleId: bigint;
     materialAssetGuid: AssetRef;
     modelAssetGuid: AssetRef;
     /** The render layers this mesh is on; bit i is layer i. */
@@ -152,9 +150,8 @@ export interface Camera {
     antiAliasing: number;
     /**
      * 0 = inherit the engine's render scale (1). Otherwise the fraction of the width and height the
-     * scene draws at before it is scaled up to the canvas (TAA upscales when it runs). It applies only
-     * to a single-sample camera (TAA, anti-aliasing off, or `msaaSamples` 1); under MSAA it does
-     * nothing, and the engine logs one warning.
+     * scene draws at before it is scaled up to the canvas. It works in every anti-aliasing mode: TAA
+     * upscales when it runs, else the engine scales the resolved picture up.
      */
     renderScale: number;
     /** The volume layers this camera takes; bit i is layer i. */
@@ -242,7 +239,7 @@ export declare const SkyEnvironment: ComponentType<SkyEnvironment>;
 // probes, sized and placed by the entity's transform (a unit cube scaled by Transform.scale),
 // that traces how light bounces between surfaces and the sky and lights everything inside it.
 //
-// DRAFT SUBSET: 12 of the 28 reflected fields, the ones a page sets. The generated file
+// DRAFT SUBSET: 12 of the 31 reflected fields, the ones a page sets. The generated file
 // carries all of them.
 
 export type DDGIVolumeFit = 'Manual' | 'FollowCamera';
@@ -269,7 +266,7 @@ export interface DDGIVolume {
     /** 0: one bounce; about 1: full multi-bounce. */
     bounceIntensity: number;
     /** How much sky light probe rays that hit nothing pick up; 1 is the sky's own brightness. */
-    skyLight: number;
+    skyIntensity: number;
     /** 'Cascaded2' adds a finer grid over the middle of the volume at about twice the cost. */
     cascades: DDGICascadeMode;
     /** Reflections from the probes on metals and smooth surfaces. */

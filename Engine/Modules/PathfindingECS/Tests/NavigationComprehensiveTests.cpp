@@ -6,6 +6,7 @@
 #include "PathfindingECS/Systems/NavigationSurfaceSystem.h"
 #include "PathfindingECS/Systems/NavigationPathfindingSystem.h"
 #include "PathfindingECS/Systems/NavigationMovementSystem.h"
+#include "Systems/Navigation/NavigationAgentReservations.h"
 #include "Components/Transform.h"
 #include "ECS/World.h"
 #include "ECS/Entity.h"
@@ -65,7 +66,6 @@ protected:
         agent.StoppingDistance = 0.3f;
         agent.Radius = radius;
         agent.ReplanInterval = 0.0f; // disable replan by default in tests
-        agent.AgentId = static_cast<uint32>(entity.GetHandle().Bits());
         entity.Set(agent);
 
         Components::NavigationAgentState state{};
@@ -567,7 +567,7 @@ TEST_F(NavigationComprehensiveTest, IdleAgentKeepsBodyStampAfterCancel)
     uint32 hereX = 0;
     uint32 hereZ = 0;
     ASSERT_TRUE(gridMap->LocalToCell({px, 0.0f, pz}, hereX, hereZ));
-    EXPECT_EQ(gridMap->GetCellReservation(hereX, hereZ).AgentId, GetAgent(agentEntity).AgentId)
+    EXPECT_EQ(gridMap->GetCellReservation(hereX, hereZ).AgentId, NavigationAgentId(agentEntity.GetHandle()))
         << "Idle agents keep a body stamp so others cannot walk through them";
     EXPECT_NE(gridMap->GetCellReservation(hereX, hereZ).Occupancy, 0u);
 }

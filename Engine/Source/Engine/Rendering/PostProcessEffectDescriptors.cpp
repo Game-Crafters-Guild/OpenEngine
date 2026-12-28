@@ -98,6 +98,13 @@ ECS::ComponentTypeId RegisterEffectComponent()
     return id;
 }
 
+template <class T>
+bool IsEffectOn(const ECS::World& world, const ECS::EntityHandle& entity)
+{
+    const T* const effect = world.GetComponent<T>(entity);
+    return effect && effect->Enabled;
+}
+
 using PPS = Engine::Renderer::PostProcessSettings;
 static_assert(std::is_standard_layout_v<PPS>,
               "PostProcessSettings must stay standard-layout: the settings-write "
@@ -217,7 +224,7 @@ void CopyHeightFogEffectToSettings(
     settings.HeightFogDensity = Math::Clamp01(effect.Density);
     settings.HeightFogMaxOpacity = Math::Clamp01(effect.MaxOpacity);
     settings.HeightFogMinDistance = std::max(effect.MinDistance, 0.0f);
-    settings.HeightFogSmoothLength = std::max(effect.SmoothLength, 0.0001f);
+    settings.HeightFogSmoothLength = std::max(effect.SmoothLength, 0.0f);
     settings.HeightFogBaseHeight = effect.BaseHeight;
     settings.HeightFogTransitionLength = std::max(effect.TransitionLength, 0.01f);
     settings.HeightFogEmissiveR = std::max(effect.Emissive[0], 0.0f);
@@ -868,6 +875,10 @@ constexpr EffectSettingsField kVolumetricCloudsSettings[]{
     PP_BLEND_IN(CloudsPhaseBack, VolumetricClouds),
     PP_BLEND_IN(CloudsPhaseBase, VolumetricClouds),
     PP_BLEND_IN(CloudsPhaseFactor, VolumetricClouds),
+    PP_BLEND_IN(CloudsMultipleScattering, VolumetricClouds),
+    PP_BLEND_IN(CloudsSkyLighting, VolumetricClouds),
+    PP_BLEND_IN(CloudsShadowStrength, VolumetricClouds),
+    PP_BLEND_IN(CloudsShadowDistance, VolumetricClouds),
     PP_BLEND_IN(CloudsTimeScale, VolumetricClouds),
     PP_BLEND_IN(CloudsBaseSpeed, VolumetricClouds),
     PP_BLEND_IN(CloudsDetailSpeed, VolumetricClouds),
@@ -931,12 +942,13 @@ constexpr EffectSettingsField kDebandSettings[]{
     PP_BLEND(DebandThresholdLsb),
 };
 
-// AO pushes through the write-only TryWriteField appendix (aoIntensity /
-// aoRadius / aoThickness stay unreadable by design); the blend still lerps.
+// AO pushes through the write-only TryWriteField appendix (aoIntensity / aoRadius / aoThickness
+// stay unreadable); AmbientOcclusion grouping keeps unrelated volumes from diluting authored AO.
 constexpr EffectSettingsField kAmbientOcclusionSettings[]{
-    PP_BLEND(AOIntensity),
-    PP_BLEND(AORadius),
-    PP_BLEND(AOThickness),
+    PP_BLEND_IN(AOIntensity, AmbientOcclusion),
+    PP_BLEND_IN(AORadius, AmbientOcclusion),
+    PP_BLEND_IN(AOThickness, AmbientOcclusion),
+    PP_BLEND_IN(AOAuthoredWeight, AmbientOcclusion),
 };
 
 // Blend-only: ScreenSpaceReflectionsNode writes its own push constants by
@@ -1002,6 +1014,7 @@ constexpr EffectSettingsGate kCrtGates[]{
 constexpr EffectSettingsGate kVhsGates[]{
     {"vhsActive", [](const PPS& s) { return s.IsVhsActive(); }},
 };
+// Authored AO volume active (does not reflect GI-driven AONode activation).
 constexpr EffectSettingsGate kAmbientOcclusionGates[]{
     {"aoActive", [](const PPS& s) { return s.IsAOActive(); }},
 };
@@ -1068,6 +1081,8 @@ void RegisterBuiltInPostProcessEffectDescriptors()
         .DisplayName = "Bloom Effect",
         .Description = "HDR bloom with tint, depth veil, and lens-dirt overlays",
         .IconPath = "Icons/PostFX/Bloom.svg",
+        .DrawnBy = {"bloomChainActive", "bloomIntensity"},
+        .IsOn = &IsEffectOn<BloomEffect>,
         .SettingsFields = kBloomSettings,
         .Gates = kBloomGates,
         .Extract =
@@ -1138,6 +1153,8 @@ void RegisterBuiltInPostProcessEffectDescriptors()
         .DisplayName = "CRT Effect",
         .Description = "CRT display emulation: curvature, scanlines, and phosphor softness",
         .IconPath = "Icons/PostFX/CRT.svg",
+        .DrawnBy = {"crtIntensity"},
+        .IsOn = &IsEffectOn<CrtEffect>,
         .SettingsFields = kCrtSettings,
         .Gates = kCrtGates,
         .Extract =
@@ -1167,6 +1184,8 @@ void RegisterBuiltInPostProcessEffectDescriptors()
         .DisplayName = "VHS Effect",
         .Description = "Analog tape transport, composite-signal artifacts, and recorded overlays",
         .IconPath = "Icons/PostFX/VHS.svg",
+        .DrawnBy = {"vhsIntensity"},
+        .IsOn = &IsEffectOn<VhsEffect>,
         .SettingsFields = kVhsSettings,
         .Gates = kVhsGates,
         .Extract =
@@ -1296,6 +1315,8 @@ void RegisterBuiltInPostProcessEffectDescriptors()
         .DisplayName = "Exposure Adjustment",
         .Description = "Per-volume exposure compensation and adaptation clamps on top of the camera sensor",
         .IconPath = "Icons/PostFX/ExposureAdjustment.svg",
+        .DrawnBy = {"exposure", "AutoExposure"},
+        .IsOn = &IsEffectOn<ExposureAdjustmentEffect>,
         .SettingsFields = kExposureAdjustmentSettings,
         .Extract =
             +[](ECS::World& world, const ECS::EntityHandle& entity,
@@ -1327,6 +1348,9 @@ void RegisterBuiltInPostProcessEffectDescriptors()
         .DisplayName = "Ambient Occlusion",
         .Description = "Screen-space ground-truth ambient occlusion (GTAO)",
         .IconPath = "Icons/PostFX/AmbientOcclusion.svg",
+        .DrawnBy = {"AmbientOcclusion"},
+        .NeedsFilterableFloat32 = true,
+        .IsOn = &IsEffectOn<AmbientOcclusionEffect>,
         .FieldIO = kAmbientOcclusionIO,
         .SettingsFields = kAmbientOcclusionSettings,
         .Gates = kAmbientOcclusionGates,
@@ -1336,11 +1360,15 @@ void RegisterBuiltInPostProcessEffectDescriptors()
                 Engine::Renderer::PostProcessExtractedVolume& out)
         {
             (void)ctx;
-            if (auto* ao = world.GetComponent<GameEngine::Components::AmbientOcclusionEffect>(entity); ao && ao->Enabled)
+            // A present component always authors the AO group: AOAuthoredWeight = 1, and AOIntensity = Intensity,
+            // or 0 while Enabled is off, so a disabled AO volume fades GI-driven GTAO out across its blend band.
+            if (auto* ao = world.GetComponent<GameEngine::Components::AmbientOcclusionEffect>(entity))
             {
-                out.Settings.AOIntensity = ao->Intensity;
-                out.Settings.AORadius    = ao->Radius;
-                out.Settings.AOThickness = ao->Thickness;
+                out.HasAmbientOcclusion       = true;
+                out.Settings.AOAuthoredWeight = 1.0f;
+                out.Settings.AOIntensity      = ao->Enabled ? ao->Intensity : 0.0f;
+                out.Settings.AORadius         = ao->Radius;
+                out.Settings.AOThickness      = ao->Thickness;
             }
         },
     });
@@ -1350,6 +1378,9 @@ void RegisterBuiltInPostProcessEffectDescriptors()
         .DisplayName = "Screen Space Reflections",
         .Description = "Stochastic screen-space reflections traced against the scene HZB",
         .IconPath = "Icons/PostFX/ScreenSpaceReflections.svg",
+        .DrawnBy = {"ScreenSpaceReflections"},
+        .NeedsFilterableFloat32 = true,
+        .IsOn = &IsEffectOn<ScreenSpaceReflectionsEffect>,
         .FieldIO = kScreenSpaceReflectionsIO,
         .SettingsFields = kScreenSpaceReflectionsSettings,
         .Extract =
@@ -1380,6 +1411,8 @@ void RegisterBuiltInPostProcessEffectDescriptors()
         .DisplayName = "Deband",
         .Description = "Terminal-encode dither gate that hides gradient banding",
         .IconPath = "Icons/PostFX/Deband.svg",
+        .DrawnBy = {"ditherMode"},
+        .IsOn = &IsEffectOn<DebandEffect>,
         .FieldIO = kDebandIO,
         .SettingsFields = kDebandSettings,
         .Extract =
@@ -1409,6 +1442,8 @@ void RegisterBuiltInPostProcessEffectDescriptors()
         .DisplayName = "Contrast Adaptive Sharpening",
         .Description = "AMD FidelityFX contrast-adaptive sharpening",
         .IconPath = "Icons/PostFX/ContrastAdaptiveSharpening.svg",
+        .DrawnBy = {"casStrength"},
+        .IsOn = &IsEffectOn<ContrastAdaptiveSharpenEffect>,
         .FieldIO = kContrastAdaptiveSharpenIO,
         .SettingsFields = kContrastAdaptiveSharpenSettings,
         .Gates = kContrastAdaptiveSharpenGates,
@@ -1431,6 +1466,8 @@ void RegisterBuiltInPostProcessEffectDescriptors()
         .DisplayName = "Fast Blur",
         .Description = "Fast single-pass depth-of-field blur",
         .IconPath = "Icons/PostFX/FastBlur.svg",
+        .DrawnBy = {"fastBlurIntensity"},
+        .IsOn = &IsEffectOn<FastBlurEffect>,
         .FieldIO = kFastBlurIO,
         .SettingsFields = kFastBlurSettings,
         .Gates = kFastBlurGates,
@@ -1456,6 +1493,8 @@ void RegisterBuiltInPostProcessEffectDescriptors()
         .DisplayName = "Heat Distortion",
         .Description = "Screen-space heat shimmer distortion",
         .IconPath = "Icons/PostFX/HeatDistortion.svg",
+        .DrawnBy = {"heatDistortionStrength"},
+        .IsOn = &IsEffectOn<HeatDistortionEffect>,
         .FieldIO = kHeatDistortionIO,
         .SettingsFields = kHeatDistortionSettings,
         .Gates = kHeatDistortionGates,
@@ -1487,6 +1526,8 @@ void RegisterBuiltInPostProcessEffectDescriptors()
         .DisplayName = "Vignette",
         .Description = "Optical vignette darkening toward the frame corners",
         .IconPath = "Icons/PostFX/Vignette.svg",
+        .DrawnBy = {"vignetteIntensity"},
+        .IsOn = &IsEffectOn<VignetteEffect>,
         .FieldIO = kVignetteIO,
         .SettingsFields = kVignetteSettings,
         .Extract =
@@ -1514,6 +1555,8 @@ void RegisterBuiltInPostProcessEffectDescriptors()
         .DisplayName = "Color Filter Effect",
         .Description = "Per-channel color multiplier before HDR color grading and tonemapping",
         .IconPath = "Icons/PostFX/ColorFilter.svg",
+        .DrawnBy = {"colorFilterIntensity"},
+        .IsOn = &IsEffectOn<ColorFilterEffect>,
         .FieldIO = kColorFilterIO,
         .SettingsFields = kColorFilterSettings,
         .Gates = kColorFilterGates,
@@ -1539,6 +1582,8 @@ void RegisterBuiltInPostProcessEffectDescriptors()
         .DisplayName = "Color Grade",
         .Description = "Three-way HDR color corrector (shadows / midtones / highlights) before tonemap",
         .IconPath = "Icons/PostFX/ColorGrade.svg",
+        .DrawnBy = {"ColorGradeParamsUpload"},
+        .IsOn = &IsEffectOn<ColorGradeEffect>,
         .FieldIO = kColorGradeIO,
         .SettingsFields = kColorGradeSettings,
         .Gates = kColorGradeGates,
@@ -1592,6 +1637,8 @@ void RegisterBuiltInPostProcessEffectDescriptors()
         .Description = "Radial RGB fringing toward the frame edges, as from lens dispersion",
         .IconPath = "Icons/PostFX/ChromaticAberration.svg",
         .RequiredPackage = "chromatic-aberration",
+        .DrawnBy = {"chromaticAberrationIntensity"},
+        .IsOn = &IsEffectOn<ChromaticAberrationEffect>,
         .FieldIO = kChromaticAberrationIO,
         .SettingsFields = kChromaticAberrationSettings,
         .Gates = kChromaticAberrationGates,
@@ -1623,6 +1670,9 @@ void RegisterBuiltInPostProcessEffectDescriptors()
         .Description = "Physical depth of field: focus distance and f-number come from the Camera",
         .IconPath = "Icons/PostFX/DepthOfField.svg",
         .RequiredPackage = "fidelityfx-dof",
+        .DrawnBy = {"FidelityFXDepthOfField"},
+        .NeedsFilterableFloat32 = true,
+        .IsOn = &IsEffectOn<DepthOfFieldEffect>,
         .FieldIO = kDepthOfFieldIO,
         .SettingsFields = kDepthOfFieldSettings,
         .Gates = kDepthOfFieldGates,
@@ -1651,6 +1701,8 @@ void RegisterBuiltInPostProcessEffectDescriptors()
         .Description = "Simulate film halation, grain, gate weave, hairs, scratches, and aperture masks",
         .IconPath = "Icons/PostFX/FilmSimulation.svg",
         .RequiredPackage = "film-simulation",
+        .DrawnBy = {"halationActive", "filmSimulationGrainActive", "filmSimulationArtifactsActive"},
+        .IsOn = &IsEffectOn<FilmSimulationEffect>,
         .FieldIO = kFilmSimulationIO,
         .SettingsFields = kFilmSimulationSettings,
         .Gates = kFilmSimulationGates,
@@ -1736,6 +1788,8 @@ void RegisterBuiltInPostProcessEffectDescriptors()
         .DisplayName = "Shadow Settings",
         .Description = "Per-volume directional shadow overrides (mode, distance, cascade split, biases)",
         .IconPath = "Icons/PostFX/ShadowSettings.svg",
+        .DrawnBy = {"ShadowMap"},
+        .IsOn = &IsEffectOn<ShadowSettingsEffect>,
         .FieldIO = kShadowSettingsIO,
         .Extract =
             +[](ECS::World& world, const ECS::EntityHandle& entity,
@@ -1775,6 +1829,8 @@ void RegisterBuiltInPostProcessEffectDescriptors()
         .DisplayName = "LUT",
         .Description = "Apply a LUT post-processing effect from a Resolve .cube asset",
         .IconPath = "Icons/PostFX/LutPostFX.svg",
+        .DrawnBy = {"uLut3d"},
+        .IsOn = &IsEffectOn<CubeLutEffect>,
         .SettingsFields = kCubeLutSettings,
         .Gates = kCubeLutGates,
         .Extract =
@@ -1803,6 +1859,8 @@ void RegisterBuiltInPostProcessEffectDescriptors()
         .DisplayName = "Volumetric Fog",
         .Description = "Froxel-grid volumetric fog resolved through the post-FX stack",
         .IconPath = "Icons/PostFX/VolumetricFog.svg",
+        .DrawnBy = {"VolumetricFog"},
+        .IsOn = &IsEffectOn<VolumetricFogEffect>,
         .SettingsFields = kVolumetricFogSettings,
         .Gates = kVolumetricFogGates,
         .Extract =
@@ -1921,6 +1979,8 @@ void RegisterBuiltInPostProcessEffectDescriptors()
         .DisplayName = "Height Fog",
         .Description = "Analytical screen-space height fog",
         .IconPath = "Icons/PostFX/HeightFog.svg",
+        .DrawnBy = {"HeightFogParamsUpload"},
+        .IsOn = &IsEffectOn<HeightFogEffect>,
         .SettingsFields = kHeightFogSettings,
         .Gates = kHeightFogGates,
         .Extract =
@@ -1942,6 +2002,8 @@ void RegisterBuiltInPostProcessEffectDescriptors()
         .DisplayName = "Atmospheric Cloud Layer",
         .Description = "World-space atmospheric cloud volume",
         .IconPath = "Icons/PostFX/AtmosphericCloudLayer.svg",
+        .DrawnBy = {"atmosphericCloudActive"},
+        .IsOn = &IsEffectOn<AtmosphericCloudLayer>,
         .SettingsFields = kAtmosphericCloudSettings,
         .Gates = kAtmosphericCloudGates,
         .Extract =
@@ -1988,6 +2050,8 @@ void RegisterBuiltInPostProcessEffectDescriptors()
         .DisplayName = "Volumetric Clouds",
         .Description = "Raymarched cloud container box (the volume entity's transform)",
         .IconPath = "Icons/PostFX/VolumetricClouds.svg",
+        .DrawnBy = {"volumetricCloudsActive"},
+        .IsOn = &IsEffectOn<VolumetricClouds>,
         .SettingsFields = kVolumetricCloudsSettings,
         .Gates = kVolumetricCloudsGates,
         .Extract =
@@ -2036,6 +2100,10 @@ void RegisterBuiltInPostProcessEffectDescriptors()
             s.CloudsPhaseBack = Math::Clamp01(clouds->BackScattering);
             s.CloudsPhaseBase = Math::Clamp01(clouds->BaseBrightness);
             s.CloudsPhaseFactor = Math::Clamp01(clouds->PhaseFactor);
+            s.CloudsMultipleScattering = Math::Clamp01(clouds->MultipleScattering);
+            s.CloudsSkyLighting = std::max(clouds->SkyLighting, 0.0f);
+            s.CloudsShadowStrength = clouds->CastShadows ? Math::Clamp01(clouds->ShadowStrength) : 0.0f;
+            s.CloudsShadowDistance = std::max(clouds->ShadowDistance, 1.0f);
             s.CloudsTimeScale = clouds->TimeScale;
             s.CloudsBaseSpeed = clouds->BaseSpeed;
             s.CloudsDetailSpeed = clouds->DetailSpeed;

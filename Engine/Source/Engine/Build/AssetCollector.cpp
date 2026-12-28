@@ -1,18 +1,37 @@
 #include "Engine/Build/AssetCollector.h"
+#include "Animation/RetargetMap.h"
 #include "AssetCore/EditorOnlyAssetPath.h"
 #include "AssetCore/GUID.h"
 #include "AssetCore/PathNormalization.h"
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
+#include "Assets/AuthoredLodImport.h"
+#include "Assets/MaterialAsset.h"
 #include "Assets/ModelAssetSettings.h"
+#include "Assets/ModelMaterialSlotTable.h"
 #include "Assets/Packages/PackageResolver.h"
 #include "Assets/Parsers/ParserExtractionHelpers.h"
 #include "Assets/Parsers/SceneAssetParser.h"
+#include "Assets/Parsers/UILayoutAssetParser.h"
+#include "Assets/ReferencesFoundByPath.h"
+#include "Assets/RenderPipelineAsset.h"
 #include "Assets/RuntimeHumanoidProfile.h"
+#include "CBTTerrainECS/Systems/RegisterCBTSystems.h"
 #include "Engine/GameUI/GameUIHost.h"
+#include "Engine/Rendering/AuthoredRetargetMaps.h"
+#include "Engine/Rendering/Pipeline/Nodes/EngineNodeTypes.h"
+#include "Engine/Rendering/Pipeline/RenderPipeline.h"
+#include "Engine/Rendering/Pipeline/RenderPipelineNodes.h"
+#include "Engine/Rendering/TextureService.h"
+#include "Ocean/Systems/RegisterOceanSystems.h"
+#include "TerrainECS/Systems/RegisterTerrainSystems.h"
+#include "TerrainGrass/RegisterTerrainGrass.h"
+#include "Engine/UI/FontResolver.h"
+#include "FileSystem/FileSystem.h"
+#include "FileSystem/SharedFileRead.h"
+#include "UI/Assets/CssFontFamilies.h"
 #include "UI/ControlAssetPaths.h"
 #include "Logger/Logger.h"
-#include "Types/Fnv1a.h"
 #include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 #include "Types/Types.h"
@@ -46,7 +65,7 @@ std::string SourceRelativePath(const AssetRegistry& registry, const std::filesys
     AssetMetadata meta;
     if (!registry.TryGetAssetMetadata(guid, meta) || meta.Path.empty())
         return {};
-    if (meta.Path.is_relative())
+    if (meta.Path.OnDisk().is_relative())
         return AssetPaths::CanonicalizeStorePath(PathToUtf8(meta.Path));
     std::string relative;
     if (!AssetPaths::TryMakeCanonicalRelativePath(sourceRoot, meta.Path, relative))
@@ -60,9 +79,30 @@ std::string DisplayPath(const AssetRegistry& registry, const std::filesystem::pa
     AssetMetadata meta;
     if (!registry.TryGetAssetMetadata(guid, meta) || meta.Path.empty())
         return guid.ToString();
-    const std::filesystem::path file = meta.Path.is_absolute() ? meta.Path : sourceRoot / meta.Path;
+    const std::filesystem::path file = meta.Path.OnDisk().is_absolute() ? meta.Path.OnDisk() : sourceRoot / meta.Path;
     std::string relative = ShipRules::SpelledRelativePath(sourceRoot, file);
     return relative.empty() ? PathToUtf8(meta.Path) : relative;
+}
+
+using Engine::Renderer::AuthoredRetargetMaps;
+
+// The registered retarget maps, read from their files. Adds a line to `outWarnings` for a map that no character can
+// use.
+AuthoredRetargetMaps ReadRetargetMaps(const AssetRegistry& registry, const std::filesystem::path& sourceRoot,
+                                      std::vector<std::string>& outWarnings)
+{
+    std::vector<AuthoredRetargetMaps::Map> maps;
+    for (AuthoredRetargetMaps::MapFile& file : AuthoredRetargetMaps::ListFiles(registry))
+    {
+        Animation::RetargetMap map(file.Guid, file.File);
+        if (map.Load() && !map.IsBroken())
+            maps.push_back({file.Guid, std::move(file.File), map.SourceModelRef(), map.TargetModelRef()});
+        else
+            outWarnings.push_back("Retarget map '" + DisplayPath(registry, sourceRoot, file.Guid) +
+                                  "' does not ship: it does not load or does not name its two models. Correct it, or "
+                                  "delete it.");
+    }
+    return AuthoredRetargetMaps(registry, std::move(maps));
 }
 
 } // namespace
@@ -78,19 +118,17 @@ AssetCollector::AssetCollector(AssetManager& assetManager)
         m_SourceRoots.push_back({source.Alias, source.Root});
 }
 
+AssetCollector::~AssetCollector() = default;
+
+const std::vector<std::string>& AssetCollector::WalkWarnings() const
+{
+    return m_WalkWarnings;
+}
+
 std::filesystem::path AssetCollector::PackageAssetOutputPath(std::string_view alias,
                                                              const std::filesystem::path& relPath)
 {
     return std::filesystem::path("Packages") / alias / "Assets" / relPath.lexically_normal();
-}
-
-uint64_t AssetCollector::ComputeContentHash(const AssetMetadata& meta)
-{
-    // Simple hash combining file size and last-modified time for change detection.
-    uint64_t h = static_cast<uint64_t>(meta.FileSize);
-    const auto mtime = meta.LastModified.time_since_epoch().count();
-    h ^= static_cast<uint64_t>(mtime) * Hashing::kGoldenRatio64;
-    return h;
 }
 
 // C++/C# source and project/build files are registered asset types but must
@@ -136,9 +174,7 @@ bool AssetCollector::IsShippableContent(const std::filesystem::path& path)
 
 bool AssetCollector::TryAddAsset(const GUID& guid, AssetManifest& manifest)
 {
-    if (guid.IsNull())
-        return false;
-    if (manifest.ContainsGuid(guid))
+    if (guid.IsNull() || IsCollected(guid, manifest))
         return false;
 
     auto& registry = m_AssetManager.GetRegistry();
@@ -158,17 +194,50 @@ bool AssetCollector::TryAddAsset(const GUID& guid, AssetManifest& manifest)
 
     namespace fs = std::filesystem;
 
-    // Source-root-relative path first: it keys the output layout below AND is
-    // the correct scope for the shippable check (the Editor/ deny must only see
-    // segments under the owning asset root, not the root's own ancestry).
-    // Relative metadata paths are project-source records already. The deepest
-    // matching root wins so an asset under a nested root relativizes against
-    // its own mount. Package-owned assets stage under Packages/<alias>/Assets/,
-    // so same-relative-path assets from different mounts can never collide in
-    // the staged output.
+    // The mount-relative path keys the output layout below and is the scope of the shippable check.
+    // Package-owned assets stage under Packages/<alias>/Assets/, so same-relative-path assets from
+    // different mounts can never collide in the staged output.
+    std::string ownerAlias;
+    const fs::path relPath = MountRelativePath(meta, ownerAlias);
+
+    // Don't ship source/build files or Editor/-convention folders.
+    if (!IsShippableContent(relPath))
+        return false;
+
+    AssetManifestEntry entry;
+    entry.guid = registry.ResolveGuid(guid);
+    entry.type = meta.Type;
+
+    // Ensure sourcePath is absolute for CopyAssets to find the file.
+    entry.sourcePath = meta.Path.OnDisk().is_absolute()
+        ? meta.Path.OnDisk()
+        : (m_ProjectAssetRoot / meta.Path).lexically_normal();
+    // Project and editor assets keep the flat Assets/ layout; package assets get
+    // their alias-scoped subtree (see PackageAssetOutputPath).
+    const bool isPackageAlias =
+        ownerAlias != kAssetSourceAliasProject && ownerAlias != kAssetSourceAliasEditor;
+    entry.outputPath = isPackageAlias ? PackageAssetOutputPath(ownerAlias, relPath)
+                                      : fs::path("Assets") / relPath.lexically_normal();
+    entry.sourceAlias = std::move(ownerAlias);
+
+    manifest.entries.push_back(std::move(entry));
+    return true;
+}
+
+bool AssetCollector::IsCollected(const GUID& guid, const AssetManifest& manifest) const
+{
+    return manifest.ContainsGuid(m_AssetManager.GetRegistry().ResolveGuid(guid));
+}
+
+std::filesystem::path AssetCollector::MountRelativePath(const AssetMetadata& meta, std::string& outAlias) const
+{
+    // Relative metadata paths are project-source records already. The deepest matching root wins so an asset
+    // under a nested root relativizes against its own mount, and the shippable check sees only the segments
+    // under that root, not the root's own ancestry.
+    namespace fs = std::filesystem;
     fs::path relPath = meta.Path;
-    std::string ownerAlias(kAssetSourceAliasProject);
-    if (meta.Path.is_absolute())
+    outAlias = std::string(kAssetSourceAliasProject);
+    if (meta.Path.OnDisk().is_absolute())
     {
         size_t bestRootLen = 0;
         for (const auto& source : m_SourceRoots)
@@ -184,43 +253,36 @@ bool AssetCollector::TryAddAsset(const GUID& guid, AssetManifest& manifest)
             {
                 bestRootLen = rootLen;
                 relPath = std::move(candidate);
-                ownerAlias = source.Alias;
+                outAlias = source.Alias;
             }
         }
         if (relPath.is_absolute())
-            relPath = meta.Path.filename();
+            relPath = meta.Path.OnDisk().filename();
     }
+    return relPath;
+}
 
-    // Don't ship source/build files or Editor/-convention folders.
-    if (!IsShippableContent(relPath))
-        return false;
-
-    AssetManifestEntry entry;
-    entry.guid = guid;
-    entry.type = meta.Type;
-
-    // Ensure sourcePath is absolute for CopyAssets to find the file.
-    entry.sourcePath = meta.Path.is_absolute()
-        ? meta.Path
-        : (m_ProjectAssetRoot / meta.Path).lexically_normal();
-    // Project and editor assets keep the flat Assets/ layout; package assets get
-    // their alias-scoped subtree (see PackageAssetOutputPath).
-    const bool isPackageAlias =
-        ownerAlias != kAssetSourceAliasProject && ownerAlias != kAssetSourceAliasEditor;
-    entry.outputPath = isPackageAlias ? PackageAssetOutputPath(ownerAlias, relPath)
-                                      : fs::path("Assets") / relPath.lexically_normal();
-    entry.sourceAlias = std::move(ownerAlias);
-    entry.contentHash = ComputeContentHash(meta);
-
-    manifest.entries.push_back(std::move(entry));
-    return true;
+std::string AssetCollector::DescribeUnreadable(const std::filesystem::path& path, std::string_view usedBy)
+{
+    // A plain Windows path of 260 characters or more finds nothing, also when the file is there.
+    std::error_code existsError;
+    if (!std::filesystem::exists(FileSystem::ExtendedLengthPath(path), existsError) && !existsError)
+        return "The export ships " + PathToUtf8(path) + ", but the file is gone" +
+               (usedBy.empty() ? std::string{} : " (a shipped asset uses it: " + std::string(usedBy) + ")") +
+               ". Restore it, or remove what uses it, then export again.";
+    return "The export could not read " + PathToUtf8(path) +
+           ". Close the program that locks it or make it readable, then export again.";
 }
 
 const std::vector<DepEdge>& AssetCollector::FreshEdges(const GUID& guid)
 {
     if (const std::vector<DepEdge>* fresh = m_FreshEdges.Find(guid))
         return *fresh;
-    return m_FreshEdges.InsertOrAssign(guid, m_AssetManager.GetRegistry().RefreshDependencyEdges(guid));
+    AssetRegistry& registry = m_AssetManager.GetRegistry();
+    std::vector<DepEdge> edges = registry.RefreshDependencyEdges(guid);
+    for (DepEdge& edge : edges)
+        edge.Target = registry.ResolveGuid(edge.Target);
+    return m_FreshEdges.InsertOrAssign(guid, std::move(edges));
 }
 
 void AssetCollector::WalkDependencies(const GUID& root, AssetManifest& manifest, EdgeRefresh refresh)
@@ -251,11 +313,20 @@ void AssetCollector::WalkDependencies(const GUID& root, AssetManifest& manifest,
             const std::vector<std::string> chain = ChainTo(reachedFrom, current);
             m_ShipErrors.push_back(ShipRules::DescribeNever(chain.back(), m_ShipRules.Resolve(SourceRelativePath(
                                                                               registry, m_ProjectAssetRoot, current))) +
-                                   ", but a shipped asset uses it: " + Join(chain, " → ") +
+                                   ", but a shipped asset uses it: " + Join(chain, " -> ") +
                                    ". Remove the reference, or change the rule.");
             continue;
         }
         const bool added = TryAddAsset(current, manifest);
+        // The export reads the files it ships: this walk for their edges, later steps for their components,
+        // fonts and pass states, the copy for their bytes. A file that it cannot open stops the export here.
+        if (added && !SharedFileReader(manifest.entries.back().sourcePath).IsOpen())
+        {
+            const std::vector<std::string> chain = ChainTo(reachedFrom, current);
+            m_ShipErrors.push_back(DescribeUnreadable(manifest.entries.back().sourcePath,
+                                                      chain.size() > 1 ? Join(chain, " -> ") : std::string{}));
+            continue;
+        }
 
         // A cached edge set can be stale: a root (a built scene or pipeline) may be new, and a style sheet or
         // shader source resolves @import and #include through the thread's manager, which the cache does not
@@ -267,7 +338,8 @@ void AssetCollector::WalkDependencies(const GUID& root, AssetManifest& manifest,
         const bool sceneOrPrefab = haveMeta && (meta.Type == AssetType::Scene || meta.Type == AssetType::Prefab);
         Vector<GUID> deps;
         // A scene or prefab is read from its file once per collection, and its entry keeps the edges for the
-        // texture cook. An Always walk reads every node so: the cache can miss by-path references.
+        // texture cook. An Always walk reads every node so: the cache misses a reference by path when the file came
+        // after the last read of the node.
         if (sceneOrPrefab || refresh == EdgeRefresh::EveryNode)
         {
             const std::vector<DepEdge>& edges = FreshEdges(current);
@@ -281,11 +353,26 @@ void AssetCollector::WalkDependencies(const GUID& root, AssetManifest& manifest,
         {
             deps = reextract ? registry.RefreshDependencies(current) : registry.GetDependencies(current);
         }
+        // A family name is no edge: the faces it stands for depend on the fonts registered at this export.
+        if (haveMeta && (meta.Type == AssetType::UIStyle || meta.Type == AssetType::UILayout))
+            AddNamedFontFaces(meta, deps);
+        if (haveMeta && meta.Type == AssetType::Material)
+            AddTexturesFoundByPath(meta, deps);
 
-        // A model's edited rig file is the key in the asset database, so the walk reads the key and not the
-        // model file. A file that is not in the project stops the export.
+        // A model's slot table, its LOD models and its edited rig file are keys in the asset database, so the walk
+        // reads the keys and not the model file. A rig file that is not in the project stops the export.
         if (haveMeta && meta.Type == AssetType::Model)
         {
+            for (const ModelMaterialSlotAssignment& assignment : LoadModelMaterialSlots(registry, meta.Path))
+                deps.push_back(assignment.Material);
+            for (uint32 slot = 1u; slot <= kMaxLodSlots; ++slot)
+            {
+                const GUID lodModel = LoadLodSlotRef(registry, meta.Path, slot);
+                if (lodModel.IsNull())
+                    break; // as the model load, which ends the chain at an empty slot
+                deps.push_back(lodModel);
+            }
+
             const ModelAssetSettings settings = ModelAssetSettings::Load(registry, meta.Path);
             AssetMetadata rigFile;
             std::error_code fileError;
@@ -302,9 +389,22 @@ void AssetCollector::WalkDependencies(const GUID& root, AssetManifest& manifest,
                 std::vector<std::string> chain = ChainTo(reachedFrom, current);
                 chain.push_back(settings.EditedHumanoidRigPath.empty() ? settings.EditedHumanoidRig.ToString()
                                                                        : settings.EditedHumanoidRigPath);
-                m_ShipErrors.push_back(Join(chain, " → ") +
+                m_ShipErrors.push_back(Join(chain, " -> ") +
                                        ": the model names an edited rig file that is not in the project. Restore "
                                        "the file, or click Use automatic rig on the model's Rig tab.");
+            }
+        }
+
+        // A shipped file that did not parse has edges that nobody knows, so what it names may not ship.
+        if (added && haveMeta)
+        {
+            if (const std::string parseError = registry.GetDependencyParseError(current); !parseError.empty())
+            {
+                std::string warning = "The export ships " + DisplayPath(registry, m_ProjectAssetRoot, current) +
+                                      ", but the file does not parse, so the files it names may not ship: " +
+                                      parseError + ". Fix the file, then export again.";
+                Logger::Log::Warning("AssetCollector: {}", warning);
+                m_WalkWarnings.push_back(std::move(warning));
             }
         }
 
@@ -327,9 +427,161 @@ void AssetCollector::WalkDependencies(const GUID& root, AssetManifest& manifest,
     }
 }
 
-// The error when the scenes and the Always rules collect nothing. It names each listed scene that is not
-// found and each one that never ships, with the reason. With `hasAlwaysRule` true, it does not ask for an
-// Always rule.
+const std::vector<std::string>& AssetCollector::NamedFontFamilies(const AssetMetadata& meta)
+{
+    if (const std::vector<std::string>* known = m_NamedFontFamilies.Find(meta.Guid))
+        return *known;
+    const std::filesystem::path path =
+        meta.Path.OnDisk().is_absolute() ? meta.Path.OnDisk() : (m_ProjectAssetRoot / meta.Path).lexically_normal();
+    const std::string body = ParserExtraction::ReadFileBody(path);
+    std::vector<std::string> families;
+    if (meta.Type == AssetType::UIStyle)
+    {
+        families = UI::FindNamedFontFamilies(body);
+    }
+    else
+    {
+        for (const std::string& style : UILayoutAssetParser::FindInlineStyles(body))
+            for (std::string& family : UI::FindNamedFontFamiliesInInlineStyle(style))
+                families.push_back(std::move(family));
+    }
+    return m_NamedFontFamilies.InsertOrAssign(meta.Guid, std::move(families));
+}
+
+void AssetCollector::AddNamedFontFaces(const AssetMetadata& meta, std::vector<GUID>& deps)
+{
+    const std::vector<std::string>& families = NamedFontFamilies(meta);
+    if (families.empty())
+        return;
+
+    auto& registry = m_AssetManager.GetRegistry();
+    if (!m_FontFamilies)
+    {
+        m_FontFamilies = std::make_unique<Engine::UI::FontFamilyIndex>(registry);
+        m_FontFamilies->Rebuild();
+    }
+    for (const std::string& family : families)
+    {
+        const std::vector<GUID> faces = m_FontFamilies->FindFamilyFaces(family);
+        bool faceShips = false;
+        for (const GUID& face : faces)
+        {
+            // A face under a Never rule or outside shippable content leaves the family, as a shadowed face does.
+            AssetMetadata faceMeta;
+            std::string faceAlias;
+            if (!registry.TryGetAssetMetadata(face, faceMeta) || IsShadowedFace(faceMeta) || IsNeverShipped(face) ||
+                !IsShippableContent(MountRelativePath(faceMeta, faceAlias)))
+                continue;
+            deps.push_back(face);
+            faceShips = true;
+        }
+        if (faceShips)
+            continue;
+        // A sheet of the project is named by its path there; a sheet of another mount by "<mount>/<path in it>".
+        std::string file = DisplayPath(registry, m_ProjectAssetRoot, meta.Guid);
+        std::string sheetAlias;
+        const std::filesystem::path inMount = MountRelativePath(meta, sheetAlias);
+        if (sheetAlias != kAssetSourceAliasProject)
+        {
+            const std::string spelled = ShipRules::SpelledRelativePath(registry.GetSourceRoot(sheetAlias), meta.Path);
+            file = sheetAlias + "/" + (spelled.empty() ? PathToUtf8(inMount) : spelled);
+        }
+        if (!m_WarnedFontFamilies.Insert(Engine::UI::FontFamilyIndex::NormalizeKey(family) + '\n' + file))
+            continue;
+        std::string warning =
+            faces.empty()
+                ? "Font family '" + family + "' that " + file +
+                      " names has no font file, so the export ships no face for it. Add a font file named '" + family +
+                      "-Regular.ttf' (the family is the file name before the first '-'), or change the family."
+                : "Font family '" + family + "' that " + file +
+                      " names has font files, but each is kept out of the export by a Never rule or is not shippable "
+                      "content, so the export ships no face for it. Change the rule, move a font file that is not "
+                      "shippable content (one under an Editor folder, for example), or change the family.";
+        Logger::Log::Warning("AssetCollector: {}", warning);
+        m_WalkWarnings.push_back(std::move(warning));
+    }
+}
+
+void AssetCollector::AddTexturesFoundByPath(const AssetMetadata& meta, std::vector<GUID>& deps)
+{
+    // The texture stands in for the GUID of its entry, so the export neither reports nor counts that GUID as missing.
+    const auto standIn = [&deps](const std::vector<std::pair<GUID, GUID>>& found)
+    {
+        for (const auto& [authored, texture] : found)
+        {
+            std::erase(deps, authored);
+            deps.push_back(texture);
+        }
+    };
+    if (const std::vector<std::pair<GUID, GUID>>* known = m_TexturesFoundByPath.Find(meta.Guid))
+    {
+        standIn(*known);
+        return;
+    }
+    std::vector<std::pair<GUID, GUID>>& found = m_TexturesFoundByPath.GetOrInsert(meta.Guid);
+    AssetRegistry& registry = m_AssetManager.GetRegistry();
+    // The renderer reads the path of an entry only when its GUID names no asset, and the edges hold those GUIDs.
+    const auto namesNoAsset = [&registry](const GUID& dep)
+    {
+        AssetMetadata target;
+        return !registry.TryGetAssetMetadata(registry.ResolveGuid(dep), target) || target.Path.empty();
+    };
+    if (std::ranges::none_of(deps, namesNoAsset))
+        return;
+    // The edges hold the GUID of an entry alone, so the walk reads the GUID and the path from the file. As the texture
+    // cook, without a manager, so that the load registers and rewrites nothing.
+    const std::filesystem::path file = m_AssetManager.ResolveAssetPath(meta.Path);
+    MaterialAsset material(meta.Guid, file);
+    material.SetSourceRoot(registry.GetSourceRootOf(file));
+    ByteBuffer bytes;
+    {
+        AssetManager::ScopedThreadAssetManager readOnlyParse(nullptr);
+        if (!ReadFileBytesShared(file, bytes) || !material.LoadFromData(bytes))
+            return;
+    }
+    const MaterialDocument& document = material.GetDocument();
+    for (const auto& [slot, path] : document.texturePaths)
+    {
+        const auto reference = document.textures.find(slot);
+        if (reference == document.textures.end())
+            continue;
+        // The renderer's rule, and its test for a texture that the path gave (TextureService::ResolveTextureRefGuid).
+        const GUID texture = Engine::Renderer::TextureService::ResolveTextureRefGuid(registry, reference->second, path);
+        const GUID authored(reference->second);
+        if (texture.IsNull() || texture == authored || texture == registry.ResolveGuid(authored))
+            continue;
+        found.emplace_back(authored, texture);
+        std::string warning = DescribeReferenceFoundByPath(DisplayPath(registry, m_ProjectAssetRoot, meta.Guid),
+                                                           DisplayPath(registry, m_ProjectAssetRoot, texture), 0,
+                                                           AdviceForReferenceFoundByPath(AssetType::Material));
+        Logger::Log::Warning("AssetCollector: {}", warning);
+        m_WalkWarnings.push_back(std::move(warning));
+    }
+    standIn(found);
+}
+
+bool AssetCollector::IsShadowedFace(const AssetMetadata& face) const
+{
+    // A project-relative path is the project's own copy, which the mounts resolve first.
+    if (!face.Path.OnDisk().is_absolute())
+        return false;
+    for (const SourceRootEntry& source : m_SourceRoots)
+    {
+        if (source.Alias != kAssetSourceAliasProject && source.Alias != kAssetSourceAliasEditor)
+            continue;
+        std::string relative;
+        if (!AssetPaths::TryMakeCanonicalRelativePath(source.Root, face.Path, relative))
+            continue;
+        const std::filesystem::path resolved = m_AssetManager.ResolveAssetPath(PathFromUtf8(relative));
+        std::error_code ec;
+        const bool sameFile = std::filesystem::equivalent(resolved, face.Path, ec);
+        return !resolved.empty() && !ec && !sameFile;
+    }
+    return false;
+}
+
+// The error when the scenes and the Always rules collect nothing. It names each listed scene that never ships,
+// with the reason. With `hasAlwaysRule` true, it does not ask for an Always rule.
 static std::string DescribeNothingToExport(const std::vector<std::string>& scenePaths, bool hasAlwaysRule,
                                            AssetRegistry& registry)
 {
@@ -340,19 +592,13 @@ static std::string DescribeNothingToExport(const std::vector<std::string>& scene
     }
     else
     {
-        std::vector<std::string> notFound;
         std::vector<std::string> neverShips;
         for (const std::string& scenePath : scenePaths)
         {
-            AssetMetadata sceneMeta;
-            if (!registry.TryGetAssetMetadata(PathFromUtf8(scenePath), sceneMeta))
-                notFound.push_back(scenePath);
-            else if (const std::string reason = DescribeUnshippableContent(PathFromUtf8(scenePath)); !reason.empty())
+            if (const std::string reason = DescribeUnshippableContent(PathFromUtf8(scenePath)); !reason.empty())
                 neverShips.push_back(scenePath + " (" + reason + ")");
         }
         message += "The build's scene list: " + Join(scenePaths, ", ") + ".";
-        if (!notFound.empty())
-            message += " Not found in the project: " + Join(notFound, ", ") + ".";
         if (!neverShips.empty())
             message += " Never ships: " + Join(neverShips, ", ") +
                        ". Keep the listed scenes out of Editor, obj and bin folders.";
@@ -364,9 +610,10 @@ static std::string DescribeNothingToExport(const std::vector<std::string>& scene
         message += " No asset is set to Always ship. Add a scene of the project to the build's scene list, or set a "
                    "folder of the assets that the game loads by path to Always ship: select the folder and set Ship "
                    "in builds in the Inspector.";
-    // The export does not wait for the startup scan, so a listed scene can also be missing because the scan still runs.
+    // The export does not wait for the startup scan, so an asset set to Always ship can be unknown because the scan
+    // still runs.
     if (registry.IsStartupScanRunning(kAssetSourceAliasProject))
-        message += "\nThe project's asset scan is still running, so the registry may not hold a listed scene yet. "
+        message += "\nThe project's asset scan is still running, so the registry may not hold every asset yet. "
                    "Wait for the scan to end, then export again.";
     return message;
 }
@@ -397,6 +644,7 @@ bool AssetCollector::CollectGameContent(const std::vector<std::string>& scenePat
     }
     outManifest = CollectFromScenes(shippedScenes);
     CollectAlwaysShipped(outManifest, outWarnings);
+    CollectRetargetMaps(outManifest, outWarnings);
     if (!m_ShipErrors.empty())
     {
         outError = Join(m_ShipErrors, "\n");
@@ -410,10 +658,16 @@ bool AssetCollector::CollectGameContent(const std::vector<std::string>& scenePat
     }
 
     // The render pipeline that game.config names ships in the manifest: the Player resolves it by path
-    // through the .assetmanifest. A packaged game has no stand-in pipeline, so one missing from the package
-    // draws nothing.
-    if (!CollectRenderPipeline(renderPipelinePath, outManifest))
-        outWarnings.push_back("Selected render pipeline not found; the game will draw nothing: " + renderPipelinePath);
+    // through the .assetmanifest. A packaged game has no stand-in pipeline, so a windowed Player does not start when
+    // the pipeline is not in the package or does not compile.
+    if (CollectRenderPipeline(renderPipelinePath, outManifest) && !renderPipelinePath.empty())
+    {
+        const std::filesystem::path source = m_AssetManager.ResolveAssetPath(PathFromUtf8(renderPipelinePath));
+        if (std::string error =
+                RenderPipelineShipError(source, renderPipelinePath, m_PipelineShaderSource, &outWarnings);
+            !error.empty())
+            m_ShipErrors.push_back(std::move(error));
+    }
 
     if (!CollectRuntimeHumanoidProfile(outManifest))
     {
@@ -427,6 +681,7 @@ bool AssetCollector::CollectGameContent(const std::vector<std::string>& scenePat
     }
     for (const std::string& missing : CollectUIControlAssets(outManifest))
         outWarnings.push_back("UI control asset not found; the control draws unstyled: " + missing);
+    outWarnings.insert(outWarnings.end(), m_WalkWarnings.begin(), m_WalkWarnings.end());
     // The walks add no Never asset, so a Never entry here is an engine default.
     m_ShipRules.ReportNeverEntries(outManifest, projectAssetRoot,
                                    "every game ships it as an engine default (the render pipeline, the runtime "
@@ -504,6 +759,58 @@ void AssetCollector::CollectAlwaysShipped(AssetManifest& manifest, std::vector<s
                       manifest.entries.size() - before);
 }
 
+void AssetCollector::CollectRetargetMaps(AssetManifest& manifest, std::vector<std::string>& outWarnings)
+{
+    // The collection does not know which character plays which clip, so a map ships when its two models ship.
+    const AssetRegistry& registry = m_AssetManager.GetRegistry();
+    FastHashSet<GUID> shipped;
+    shipped.reserve(manifest.entries.size());
+    for (const AssetManifestEntry& entry : manifest.entries)
+        shipped.insert(registry.ResolveGuid(entry.guid));
+
+    const AuthoredRetargetMaps maps = ReadRetargetMaps(registry, m_ProjectAssetRoot, outWarnings);
+    for (const AuthoredRetargetMaps::SamePair& same : maps.SamePairs())
+        // A second map that ships already is named by a component of a shipped scene.
+        if (shipped.contains(same.Used.Source) && shipped.contains(same.Used.Target) &&
+            !shipped.contains(registry.ResolveGuid(same.Unused.Guid)))
+            outWarnings.push_back("Retarget map '" + DisplayPath(registry, m_ProjectAssetRoot, same.Unused.Guid) +
+                                  "' does not ship: '" + DisplayPath(registry, m_ProjectAssetRoot, same.Used.Guid) +
+                                  "' names the same two models, and a character with no map of its own uses that one. "
+                                  "Delete the first one, or name it in a HumanoidRetargeterComponent of a shipped "
+                                  "scene.");
+
+    for (const AuthoredRetargetMaps::Map& map : maps.Maps())
+    {
+        if (!shipped.contains(map.Target))
+            continue;
+        const std::string mapName = DisplayPath(registry, m_ProjectAssetRoot, map.Guid);
+        const std::string target = DisplayPath(registry, m_ProjectAssetRoot, map.Target);
+        const std::string source = DisplayPath(registry, m_ProjectAssetRoot, map.Source);
+        const std::string clipOfSource =
+            "A character of '" + target + "' that plays a clip of '" + source + "' ";
+        if (!shipped.contains(map.Source))
+        {
+            // The game reads the source rig from the source model, so with no source model there is no retarget.
+            outWarnings.push_back("Retarget map '" + mapName + "' does not ship: its source model '" + source +
+                                  "' is not in the export. " + clipOfSource +
+                                  "plays it with no retarget. Add the source model to a shipped scene.");
+        }
+        else if (IsNeverShipped(map.Guid))
+        {
+            // No asset names the map, so its Never rule is no error.
+            const ShipRules::Resolved rule =
+                m_ShipRules.Resolve(SourceRelativePath(registry, m_ProjectAssetRoot, map.Guid));
+            outWarnings.push_back("Retarget map '" + mapName + "' does not ship: " +
+                                  ShipRules::DescribeNever(mapName, rule) + ". " + clipOfSource +
+                                  "uses a map that the engine builds.");
+        }
+        else
+        {
+            WalkDependencies(map.Guid, manifest);
+        }
+    }
+}
+
 std::vector<std::string> AssetCollector::ChainTo(const FlatMap<GUID, GUID>& reachedFrom, const GUID& node)
 {
     const AssetRegistry& registry = m_AssetManager.GetRegistry();
@@ -528,8 +835,15 @@ AssetManifest AssetCollector::CollectFromScenes(const std::vector<std::string>& 
     auto& registry = m_AssetManager.GetRegistry();
     // A new manifest is a new collection: each file is read again, so an edit since the last collection is seen.
     m_FreshEdges.Clear();
+    m_NamedFontFamilies.Clear();
+    m_TexturesFoundByPath.Clear();
+    m_FontFamilies.reset();
+    m_WarnedFontFamilies.Clear();
+    m_WalkWarnings.clear();
 
-    // Resolve scene paths to GUIDs and walk their dependencies.
+    // Resolve scene paths to GUIDs and walk their dependencies. A listed scene that the registry does not hold
+    // stops the export: the game would start without it.
+    std::vector<std::string> notFound;
     for (const auto& scenePath : scenePaths)
     {
         AssetMetadata sceneMeta;
@@ -540,8 +854,19 @@ AssetManifest AssetCollector::CollectFromScenes(const std::vector<std::string>& 
         }
         else
         {
-            Logger::Log::Warning("AssetCollector: Scene '{}' not found in registry", scenePath);
+            notFound.push_back(scenePath);
         }
+    }
+    if (!notFound.empty())
+    {
+        std::string error = "The build's scene list names scenes that are not in the project: " +
+                            Join(notFound, ", ") + ". Restore them, or remove them from the list, then export again.";
+        // The export does not wait for the startup scan, so a listed scene can also be missing because the scan
+        // still runs.
+        if (registry.IsStartupScanRunning(kAssetSourceAliasProject))
+            error += "\nThe project's asset scan is still running, so the registry may not hold a listed scene yet. "
+                     "Wait for the scan to end, then export again.";
+        m_ShipErrors.push_back(std::move(error));
     }
 
     Logger::Log::Info("AssetCollector: Collected {} assets from {} scene(s)",
@@ -551,7 +876,7 @@ AssetManifest AssetCollector::CollectFromScenes(const std::vector<std::string>& 
 
 bool AssetCollector::CollectRuntimeHumanoidProfile(AssetManifest& manifest)
 {
-    const auto guid = ResolveRuntimeHumanoidProfile(m_AssetManager);
+    const auto guid = m_AssetManager.GetRegistry().ResolveGuid(ResolveRuntimeHumanoidProfile(m_AssetManager));
     if (guid.IsNull())
         return false;
     const auto* existing = manifest.FindByGuid(guid);
@@ -587,7 +912,7 @@ bool AssetCollector::CollectDefaultUIFont(AssetManifest& manifest)
                            GameUIHost::kDefaultFontPath);
         return false;
     }
-    if (manifest.ContainsGuid(meta.Guid) || TryAddAsset(meta.Guid, manifest))
+    if (IsCollected(meta.Guid, manifest) || TryAddAsset(meta.Guid, manifest))
         return true;
 
     Logger::Log::Error("AssetCollector: default UI font '{}' resolves to '{}', which is not shippable content; "
@@ -598,20 +923,27 @@ bool AssetCollector::CollectDefaultUIFont(AssetManifest& manifest)
 
 std::vector<std::string> AssetCollector::CollectUIControlAssets(AssetManifest& manifest)
 {
-    const std::string_view source = m_AssetManager.GetSourceRoot(kAssetSourceAliasEditor).empty()
-                                        ? kAssetSourceAliasProject
-                                        : kAssetSourceAliasEditor;
+    const std::string_view source = m_AssetManager.IsSourceMounted(kAssetSourceAliasEditor) ? kAssetSourceAliasEditor
+                                                                                             : kAssetSourceAliasProject;
     std::vector<std::string> missing;
     for (std::string_view path : UI::kControlAssetPaths)
     {
         const GUID guid = m_AssetManager.ResolveAssetGuid(std::string(path), source);
         if (!guid.IsNull())
             WalkDependencies(guid, manifest);
-        if (guid.IsNull() || !manifest.ContainsGuid(guid))
+        if (guid.IsNull() || !IsCollected(guid, manifest))
             missing.emplace_back(path);
     }
     return missing;
 }
+
+namespace
+{
+// The end of each error for a render pipeline that cannot ship. The export cannot tell how the game will be started, so
+// a game that never opens a window needs a pipeline too.
+constexpr char kChooseAnotherPipeline[] = "or choose another render pipeline in Settings > Build, then export again. A "
+                                          "game that runs only with --headless needs one too.";
+} // namespace
 
 bool AssetCollector::CollectRenderPipeline(const std::string& renderPipelinePath, AssetManifest& manifest)
 {
@@ -622,25 +954,162 @@ bool AssetCollector::CollectRenderPipeline(const std::string& renderPipelinePath
     // resolve it, not against the project root: the default pipelines live in the
     // editor mount.
     const std::filesystem::path source = m_AssetManager.ResolveAssetPath(PathFromUtf8(renderPipelinePath));
-    AssetMetadata meta;
     std::error_code ec;
-    if (source.empty() || !std::filesystem::exists(source, ec) ||
-        !m_AssetManager.GetRegistry().TryGetAssetMetadata(source, meta))
+    if (source.empty() || !std::filesystem::exists(source, ec))
     {
-        Logger::Log::Warning("AssetCollector: Render pipeline '{}' is not supplied by any asset source",
-                             renderPipelinePath);
+        m_ShipErrors.push_back("The render pipeline " + renderPipelinePath +
+                               " is not in the project or in an enabled package, so the exported game does not start "
+                               "with a window. Restore the file, " + kChooseAnotherPipeline);
+        return false;
+    }
+    const AssetRegistry& registry = m_AssetManager.GetRegistry();
+    AssetMetadata meta;
+    const bool registered = registry.TryGetAssetMetadata(source, meta);
+    if (!registered)
+        meta.Path = source;
+    // Before the registry's answer: the scan leaves out some of the files that never ship.
+    std::string alias;
+    if (const std::string reason = DescribeUnshippableContent(MountRelativePath(meta, alias)); !reason.empty())
+    {
+        m_ShipErrors.push_back("The render pipeline " + renderPipelinePath + " never ships, because it is " + reason +
+                               ", so the exported game does not start with a window. Move or rename the file, " +
+                               kChooseAnotherPipeline);
+        return false;
+    }
+    if (!registered && registry.IsStartupScanRunning(alias))
+    {
+        m_ShipErrors.push_back("The asset registry does not hold the render pipeline " + renderPipelinePath +
+                               " yet. Wait for the asset scan to end, then export again.");
+        return false;
+    }
+    if (!registered)
+    {
+        m_ShipErrors.push_back("The render pipeline " + renderPipelinePath +
+                               " is not in the asset registry, so it cannot ship and the exported game does not "
+                               "start with a window. The asset scan leaves out what .assetignore names and the "
+                               "folders build, out, Library and Generated at the top of the assets. Move or rename "
+                               "the file, " +
+                               kChooseAnotherPipeline);
         return false;
     }
 
     Logger::Log::Info("AssetCollector: Walking dependencies for pipeline '{}'", renderPipelinePath);
     WalkDependencies(meta.Guid, manifest);
-    if (manifest.ContainsGuid(meta.Guid))
+    if (IsCollected(meta.Guid, manifest))
         return true;
 
-    Logger::Log::Warning("AssetCollector: Render pipeline '{}' resolves to '{}', which is not shippable content "
-                         "(an Editor/, obj/ or bin/ folder, a dotfile or a source file); move it out of there",
-                         renderPipelinePath, PathToUtf8(source));
+    // The path had no file at the start, so its GUID leads to the file that left it. A start with the file repairs that.
+    m_ShipErrors.push_back("The asset registry finds another file in place of the render pipeline " + renderPipelinePath +
+                           ", so it cannot ship and the exported game does not start with a window. Restart the "
+                           "editor, then export again.");
     return false;
+}
+
+namespace
+{
+
+// The pass types that the Player knows before project or package code loads: the engine's own, and the types of the
+// engine modules that EngineCore::EnableRenderingLoop registers.
+Engine::Renderer::Pipeline::RenderPipelineNodeRegistry EngineNodeTypeRegistry()
+{
+    Engine::Renderer::Pipeline::RenderPipelineNodeRegistry registry;
+    Engine::Renderer::Pipeline::Nodes::RegisterEngineNodeTypes(registry);
+    TerrainECS::RegisterTerrainPipelineNodes(registry);
+    CBTTerrainECS::RegisterCBTPipelineNodes(registry);
+    TerrainGrass::RegisterTerrainGrassPipelineNodes(registry);
+    Ocean::RegisterOceanPipelineNodes(registry);
+    return registry;
+}
+
+// A compile issue as a clause: without the compiler's or the loader's class-name prefix and the end period, and
+// naming its pass.
+std::string PipelineIssueClause(const Engine::Renderer::Pipeline::PipelineIssue& issue)
+{
+    std::string clause = issue.message;
+    for (const std::string_view prefix : {"RenderPipelineCompiler: ", "RenderPipelineAsset: "})
+        if (clause.starts_with(prefix))
+            clause.erase(0, prefix.size());
+    while (!clause.empty() && (clause.back() == '.' || clause.back() == ' '))
+        clause.pop_back();
+    if (!issue.nodeId.empty() && clause.find("'" + issue.nodeId + "'") == std::string::npos)
+        clause += " (pass '" + issue.nodeId + "')";
+    return clause;
+}
+
+// The types of the passes that wait for the project's or a package's code (PendingScriptPass issues), each once.
+std::string WaitingPassTypes(const Engine::Renderer::Pipeline::RenderPipelineBlueprint& blueprint,
+                             const RenderPipelineDocument& document)
+{
+    std::string types;
+    for (const Engine::Renderer::Pipeline::PipelineIssue& issue : blueprint.issues)
+        for (const RenderPipelinePassSummary& pass : document.passes)
+            if (issue.code == Engine::Renderer::Pipeline::PipelineIssueCode::PendingScriptPass &&
+                pass.id == issue.nodeId && types.find("'" + pass.type + "'") == std::string::npos)
+                types += (types.empty() ? "'" : ", '") + pass.type + "'";
+    return types;
+}
+
+} // namespace
+
+std::string AssetCollector::RenderPipelineShipError(const std::filesystem::path& source, std::string_view pipelinePath,
+                                                    Rendering::ShaderSourceKind shaderSource,
+                                                    std::vector<std::string>* outWarnings)
+{
+    using namespace Engine::Renderer::Pipeline;
+    const std::string text = ParserExtraction::ReadFileBody(source);
+    RenderPipelineAsset asset(GUID::Null(), source);
+    // A text that does not parse leaves its errors on the asset, and Compile reports them.
+    (void)asset.LoadFromData(std::span<const uint8>(reinterpret_cast<const uint8*>(text.data()), text.size()));
+    // The project's and the packages' code is not loaded here, so a pass of a type only it registers waits
+    // (an Info issue) with the passes that read its output, as in the Editor while the scripts build.
+    const RenderPipelineBlueprint blueprint =
+        RenderPipelineCompiler{}.Compile(asset, EngineNodeTypeRegistry(), shaderSource, UnknownPassTypes::PendingScripts);
+
+    // A waiting pass's type may write a name that nothing here provides, so a name error does not stop the export.
+    const std::string waitingTypes = WaitingPassTypes(blueprint, asset.GetDocument());
+    bool nameUnchecked = false;
+    // The compile carries each loader error and finds the same fault again in its own words, so the loader's line is
+    // left out. An equal clause is said once.
+    const std::vector<std::string>& loaderErrors = asset.GetErrors();
+    std::vector<std::string> clauses;
+    std::string errors;
+    for (const PipelineIssue& issue : blueprint.issues)
+    {
+        if (issue.severity == PipelineIssueSeverity::Warning)
+            Logger::Log::Warning("AssetCollector: render pipeline '{}': {}.", pipelinePath, PipelineIssueClause(issue));
+        if (issue.severity != PipelineIssueSeverity::Error)
+            continue;
+        if (!waitingTypes.empty() && (issue.code == PipelineIssueCode::UnresolvedResource ||
+                                      issue.code == PipelineIssueCode::UnwrittenResource))
+        {
+            nameUnchecked = true;
+            continue;
+        }
+        if (std::find(loaderErrors.begin(), loaderErrors.end(), issue.message) != loaderErrors.end())
+            continue;
+        std::string clause = PipelineIssueClause(issue);
+        if (std::find(clauses.begin(), clauses.end(), clause) != clauses.end())
+            continue;
+        errors += (errors.empty() ? "" : "; ") + clause;
+        clauses.push_back(std::move(clause));
+    }
+    // The Player refuses each loader error, so one that the compile does not find again stops the export too.
+    if (errors.empty() && !loaderErrors.empty())
+    {
+        PipelineIssue loaderIssue{};
+        loaderIssue.message = loaderErrors.front();
+        errors = PipelineIssueClause(loaderIssue);
+    }
+    if (nameUnchecked && outWarnings != nullptr)
+        outWarnings->push_back("The render pipeline " + std::string(pipelinePath) + " has passes of types that the "
+                               "project's or a package's code adds (" + waitingTypes + "). The export could not check "
+                               "the resources those passes write or the passes that read them; the game checks them "
+                               "when it starts.");
+    if (errors.empty())
+        return {};
+    return "The render pipeline " + std::string(pipelinePath) + " does not compile, so the exported game does not "
+           "start: " + errors + ". Correct the pipeline as each error says (the Render Pipeline editor lists them), "
+           "then export again.";
 }
 
 std::unordered_set<std::string> AssetCollector::CollectComponentNames(const AssetManifest& manifest)
@@ -687,7 +1156,7 @@ std::vector<std::string> AssetCollector::CollectPackageRuntimeAssets(
     }
 
     auto& registry = m_AssetManager.GetRegistry();
-    const std::filesystem::path sourceRoot = m_AssetManager.GetSourceRoot(package.Alias);
+    const std::filesystem::path sourceRoot = registry.GetSourceRoot(package.Alias);
     const size_t before = manifest.entries.size();
     for (const GUID& guid : registry.GetAssetsForSource(package.Alias))
     {

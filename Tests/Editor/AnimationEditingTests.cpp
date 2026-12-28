@@ -3,6 +3,8 @@
 #include "Panels/Animation/CurveReduction.h"
 
 #include <gtest/gtest.h>
+#include <glm/glm.hpp>
+#include <glm/gtc/quaternion.hpp>
 #include <limits>
 
 using namespace GameEngine;
@@ -177,4 +179,98 @@ TEST(AnimationCurveReduction, LimitsErrorSamplingToTheAffectedLateSegments)
     EXPECT_GT(samples, 0);
     EXPECT_LE(samples, 72);
     EXPECT_FLOAT_EQ(result[190].time, 191.0f);
+}
+
+namespace
+{
+
+// A rotation key at `time`: `degrees` about `axis`.
+Animation::AnimKeyframe TurnKey(float time, float degrees, const glm::vec3& axis)
+{
+    const glm::quat q = glm::angleAxis(glm::radians(degrees), axis);
+    Animation::AnimKeyframe key{};
+    key.time = time;
+    key.rotation[0] = q.x;
+    key.rotation[1] = q.y;
+    key.rotation[2] = q.z;
+    key.rotation[3] = q.w;
+    return key;
+}
+
+std::vector<Animation::AnimKeyframe> SimplifyRotation(const std::vector<Animation::AnimKeyframe>& keys,
+                                                      Animation::AnimInterp interp, float tolerance)
+{
+    return ReduceCurveKeys(keys, 0.1f, tolerance,
+        [interp](const auto& original, const auto& candidate, float time) {
+            return PlaybackKeyError(original, candidate, Animation::AnimPath::Rotation, interp, time);
+        }, [](const Animation::AnimKeyframe&) { return true; });
+}
+
+} // namespace
+
+// Playback slerps a linear rotation, so a key on the arc of its neighbours changes nothing and goes.
+TEST(AnimationCurveReduction, RemovesARotationKeyThatPlaybackDoesNotNeed)
+{
+    const glm::vec3 up(0.0f, 1.0f, 0.0f);
+    const std::vector keys{TurnKey(0.0f, 0.0f, up), TurnKey(1.0f / 30.0f, 45.0f, up), TurnKey(2.0f / 30.0f, 90.0f, up)};
+    EXPECT_EQ(SimplifyRotation(keys, Animation::AnimInterp::Linear, 0.001f).size(), 2u);
+}
+
+TEST(AnimationCurveReduction, KeepsARotationKeyThatPlaybackNeeds)
+{
+    const glm::vec3 up(0.0f, 1.0f, 0.0f);
+    const std::vector keys{TurnKey(0.0f, 0.0f, up), TurnKey(1.0f / 30.0f, 10.0f, glm::vec3(1.0f, 0.0f, 0.0f)),
+                           TurnKey(2.0f / 30.0f, 20.0f, up)};
+    EXPECT_EQ(SimplifyRotation(keys, Animation::AnimInterp::Linear, 0.001f).size(), 3u);
+}
+
+// Simplify reads a stepped and a curved rotation between keys as playback does: held, and eased then normalized.
+TEST(AnimationCurveReduction, ReadsSteppedAndCurvedRotationsAsPlayback)
+{
+    const glm::vec3 side(1.0f, 0.0f, 0.0f);
+    const std::vector keys{TurnKey(0.0f, 30.0f, side), TurnKey(1.0f, 120.0f, side)};
+    const std::vector held{TurnKey(0.0f, 30.0f, side)};
+    EXPECT_LT(PlaybackKeyError(keys, held, Animation::AnimPath::Rotation, Animation::AnimInterp::Step, 0.5f), 1e-6f);
+
+    // Flat tangents: each component eases by 3a^2 - 2a^3, then the rotation is normalized.
+    const float a = 0.25f;
+    const float ease = 3.0f * a * a - 2.0f * a * a * a;
+    const glm::quat from = glm::angleAxis(glm::radians(30.0f), side);
+    const glm::quat to = glm::angleAxis(glm::radians(120.0f), side);
+    const glm::quat eased = glm::normalize(from + (to - from) * ease);
+    Animation::AnimKeyframe easedKey{};
+    easedKey.rotation[0] = eased.x;
+    easedKey.rotation[1] = eased.y;
+    easedKey.rotation[2] = eased.z;
+    easedKey.rotation[3] = eased.w;
+    const std::vector curved{easedKey};
+    EXPECT_LT(PlaybackKeyError(keys, curved, Animation::AnimPath::Rotation, Animation::AnimInterp::CubicSpline, a),
+              1e-5f);
+}
+
+// A key that is not a number in one component keeps its key, whichever component it is.
+TEST(AnimationCurveReduction, AKeyThatIsNotANumberInItsSecondComponentGivesNoFiniteError)
+{
+    std::vector<Animation::AnimKeyframe> keys(3);
+    for (size_t i = 0; i < keys.size(); ++i)
+        keys[i].time = static_cast<float>(i) / 30.0f;
+    keys[1].translation[1] = std::numeric_limits<float>::quiet_NaN();
+    const std::vector candidate{keys[0], keys[2]};
+    EXPECT_FALSE(std::isfinite(PlaybackKeyError(keys, candidate, Animation::AnimPath::Translation,
+                                                Animation::AnimInterp::Linear, keys[1].time)));
+}
+
+// A morph weight is read by the weight sampler: a peak that playback shows stays.
+TEST(AnimationCurveReduction, KeepsAMorphWeightKeyThatPlaybackNeeds)
+{
+    std::vector<Animation::AnimKeyframe> keys(3);
+    for (size_t i = 0; i < keys.size(); ++i)
+        keys[i].time = static_cast<float>(i) / 30.0f;
+    keys[1].translation[0] = 1.0f;
+    const auto result = ReduceCurveKeys(keys, 0.1f, 0.001f,
+        [](const auto& original, const auto& candidate, float time) {
+            return PlaybackKeyError(original, candidate, Animation::AnimPath::MorphWeight,
+                                    Animation::AnimInterp::Linear, time);
+        }, [](const Animation::AnimKeyframe&) { return true; });
+    EXPECT_EQ(result.size(), 3u);
 }

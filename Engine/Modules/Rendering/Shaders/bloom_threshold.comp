@@ -1,0 +1,203 @@
+#version 450
+#include "Includes/exposed_brightness.glsl"
+// The bloom bright pass. It reads the full-extent scene colour and writes the half-extent first
+// octave (BloomA, or ScatteringA when thresholdFree != 0). A workgroup reads each sample of its
+// tile once into shared memory, so neighbouring output pixels do not read one texel again.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set=0,binding=0) uniform sampler2D uHDR;
+// Last frame's adapted exposure (ExposureHistory), read when useAutoExposure != 0 as Tonemap reads
+// it, so the threshold acts on displayed brightness. Input and output are in stored units; a stored
+// value times exposure / P, with P the frame's pre-exposure, is in display units.
+#define GE_EXPOSURE_HISTORY_BINDING 1
+#include "Includes/exposure_history.glsl"
+layout(set=0,binding=2) uniform sampler2D uDepth;
+layout(set=0,binding=3,std140) uniform ViewParamsBlock {
+#define GE_VP_MAT4(name) mat4 name;
+#define GE_VP_VEC4(name) vec4 name;
+#define GE_VIEWPARAMS_CORE_ONLY 1
+#include "Includes/view_params_fields.glsl"
+#undef GE_VIEWPARAMS_CORE_ONLY
+#undef GE_VP_VEC4
+#undef GE_VP_MAT4
+} ViewParams;
+#include "Includes/reverse_z.glsl"
+// The MSAA resolve's plain sample mean minus its weighted mean, in stored units (black when the view
+// is not multisampled or the pipeline does not wire it). uHDR plus this is the plain mean.
+layout(set=0,binding=4) uniform sampler2D uSampleDelta;
+layout(set=0,binding=5,rgba16f) uniform writeonly image2D TargetTexture;
+// The depth veil follows an MIT-licensed OCASM technique while using the
+// engine's multiscale bloom reconstruction in place of a temporal ghost buffer.
+// See ThirdParty/OCASMDepthVeil/LICENSE and UPSTREAM.md.
+layout(push_constant) uniform PC {
+    float threshold;
+    float knee;
+    float exposure;          // static exposure scale (Fixed/Manual/Physical), resolved per-view
+    int   useAutoExposure;   // != 0 -> read uExposure.exposureScale instead of `exposure`
+    int   bloomAntiFlicker;
+    int   bloomDepthVeilEnabled;
+    float bloomDepthVeilIntensity;
+    float bloomDepthVeilStart;
+    float bloomDepthVeilEnd;
+    int thresholdFree;
+} pc;
+
+// Output pixels per workgroup side.
+const int kTile = 8;
+// Samples per side of a tile's lattice. Lattice sample L lies L - 3 full-extent texels from
+// the centre of the tile's first output pixel; the 13 taps and their anti-flicker
+// neighbours reach 3 texels past each output pixel.
+const int kLattice = 2 * kTile + 5;
+
+// The bloom input (rgb) and its exposed max channel (a) at each lattice sample. The anti-flicker
+// pass then writes the bright-pass result over the rgb of the samples that are taps.
+shared vec4 sLattice[kLattice * kLattice];
+
+vec3 SafeHDR(vec3 c)
+{
+    return clamp(c, vec3(0.0), vec3(65000.0));
+}
+
+// Cap on the exposed max channel that one bright-pass texel contributes: 100x display white.
+// It bounds sun glints and specular fireflies and keeps bright emitters distinct.
+const float kBloomClampMax = 100.0;
+
+vec3 BrightPass(vec3 c, float expScale)
+{
+    float t = pc.threshold;
+    // Match the inspector response curve and keep a nominally hard knee
+    // finite; 1e-5 is visually indistinguishable from zero.
+    float k = max(pc.knee, 1e-5);
+    float le = GE_ExposedMaxChannel(c, expScale);  // exposed max channel drives the bright-pass decision
+    float soft = clamp((le - t + k) / (2.0*k), 0.0, 1.0);
+    soft = soft * soft * k;                          // quadratic knee
+    // Firefly clamp folded into the pass-through weight: a texel contributes
+    // at most kBloomClampMax exposed units to the blur chain.
+    float w = min(max(le - t, soft), kBloomClampMax);
+    return c * (w / max(le, 1e-6)); // scene-linear result from an exposed fraction
+}
+
+// The bloom input at uv: the scene color with the sub-pixel brightness the weighted resolve removed.
+vec3 BloomInput(vec2 uv)
+{
+    return SafeHDR(textureLod(uHDR, uv, 0.0).rgb + textureLod(uSampleDelta, uv, 0.0).rgb);
+}
+
+// Clamps an isolated outlier against the exposed max channels one full-extent texel away along x
+// and y. One RGB scale keeps the hue. Multi-pixel emitters and small colored lights below sixteen
+// display whites keep their brightness; brighter isolated outliers are softly bounded.
+vec3 AntiFlicker(vec3 c, float brightness, float previousX, float nextX, float previousY, float nextY)
+{
+    float neighbour = max(min(nextX, previousX), min(nextY, previousY));
+    float shoulder = max(neighbour * 2.0, pc.threshold + 16.0);
+    float excess = max(brightness - shoulder, 0.0);
+    float stable = min(brightness, shoulder) + excess / (1.0 + excess / 2.0);
+    return c * (stable / max(brightness, 1e-6));
+}
+
+// The centre of a lattice sample in UV. Sample L of an axis belongs to output pixel (L + 1) / 2:
+// an even L is that pixel's centre, an odd L lies one full-extent texel before it. So the sample
+// is where each output pixel's own footprint reads it, at any extent.
+float LatticeUV(int lattice, float outputSize, float inputTexel)
+{
+    // The mirror form, owner = lattice >> 1, is equally valid at an odd extent.
+    int owner = (lattice + 1) >> 1;
+    return (float(owner) + 0.5) / outputSize - float(owner * 2 - lattice) * inputTexel;
+}
+
+// The 13-tap footprint of the output pixel at lattice index `centre`: four outer 2x2 groups share
+// half the weight; the four inner taps share the other half. All channels use the same linear
+// weights, preserving tiny colored lights and constant fields.
+vec3 WidePrefilter(int centre)
+{
+    const int row = kLattice;
+    vec3 a = sLattice[centre - 2 * row - 2].rgb;
+    vec3 b = sLattice[centre - 2 * row].rgb;
+    vec3 c = sLattice[centre - 2 * row + 2].rgb;
+    vec3 e = sLattice[centre - 2].rgb;
+    vec3 f = sLattice[centre].rgb;
+    vec3 g = sLattice[centre + 2].rgb;
+    vec3 i = sLattice[centre + 2 * row - 2].rgb;
+    vec3 j = sLattice[centre + 2 * row].rgb;
+    vec3 k = sLattice[centre + 2 * row + 2].rgb;
+    vec3 inner = sLattice[centre - row - 1].rgb
+               + sLattice[centre - row + 1].rgb
+               + sLattice[centre + row - 1].rgb
+               + sLattice[centre + row + 1].rgb;
+    return (a + c + i + k) * 0.03125 + (b + e + g + j) * 0.0625
+         + f * 0.125 + inner * 0.125;
+}
+
+void main()
+{
+    float expScale = GE_ResolveExposureScale(pc.exposure, pc.useAutoExposure, uExposure.exposureScale) /
+                     GE_PreExposure();
+    ivec2 outputSize = imageSize(TargetTexture);
+    vec2 outputSizeF = vec2(outputSize);
+    vec2 inputTexel = 1.0 / vec2(textureSize(uHDR, 0));
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    vec2 uv = (vec2(pixel) + 0.5) / outputSizeF;
+
+    vec3 bloomSource;
+    if (pc.bloomAntiFlicker != 0)
+    {
+        // Lattice sample 0 of the tile lies 3 texels before its first output pixel's centre.
+        ivec2 latticeOrigin = ivec2(gl_WorkGroupID.xy) * (2 * kTile) - 3;
+        for (int n = int(gl_LocalInvocationIndex); n < kLattice * kLattice; n += kTile * kTile)
+        {
+            ivec2 lattice = latticeOrigin + ivec2(n % kLattice, n / kLattice);
+            vec2 sampleUV = vec2(LatticeUV(lattice.x, outputSizeF.x, inputTexel.x),
+                                 LatticeUV(lattice.y, outputSizeF.y, inputTexel.y));
+            vec3 c = BloomInput(sampleUV);
+            sLattice[n] = vec4(c, GE_ExposedMaxChannel(c, expScale));
+        }
+        barrier();
+
+        if (pc.thresholdFree == 0)
+        {
+            // Threshold each tap before the wide average. Thresholding the diluted
+            // result would erase small emitters even when they exceed the threshold.
+            // Taps are the samples whose two lattice coordinates have the same parity; their
+            // anti-flicker neighbours have mixed parity, so a tap's write races no read.
+            for (int n = int(gl_LocalInvocationIndex); n < kLattice * kLattice; n += kTile * kTile)
+            {
+                ivec2 local = ivec2(n % kLattice, n / kLattice);
+                if (((local.x + local.y) & 1) != 0 || any(lessThan(local, ivec2(1))) ||
+                    any(greaterThan(local, ivec2(kLattice - 2))))
+                    continue;
+                vec4 sample0 = sLattice[n];
+                vec3 c = AntiFlicker(sample0.rgb, sample0.a, sLattice[n - 1].a, sLattice[n + 1].a,
+                                     sLattice[n - kLattice].a, sLattice[n + kLattice].a);
+                sLattice[n] = vec4(BrightPass(c, expScale), 0.0);
+            }
+            barrier();
+        }
+        ivec2 centre = ivec2(gl_LocalInvocationID.xy) * 2 + 3;
+        bloomSource = WidePrefilter(centre.y * kLattice + centre.x);
+    }
+    else
+    {
+        vec3 c = BloomInput(uv);
+        bloomSource = pc.thresholdFree != 0 ? c : BrightPass(c, expScale);
+    }
+
+    if (any(greaterThanEqual(pixel, outputSize)))
+        return;
+
+    float veilSource = 0.0;
+    if (pc.thresholdFree == 0 && pc.bloomDepthVeilEnabled != 0 && pc.bloomDepthVeilIntensity > 0.0
+        && pc.bloomDepthVeilEnd > pc.bloomDepthVeilStart)
+    {
+        // The nearest depth texel, as a point-sampled read at uv.
+        ivec2 depthSize = textureSize(uDepth, 0);
+        ivec2 depthTexel = clamp(ivec2(uv * vec2(depthSize)), ivec2(0), depthSize - 1);
+        float rawDepth = texelFetch(uDepth, depthTexel, 0).r;
+        float linearDepth = IsBackgroundDepth(rawDepth) ? ViewParams.ge_viewRanges.y
+                                                        : LinearizeReverseZ(rawDepth, ViewParams.ge_depthTerms);
+        float startDistance = max(pc.bloomDepthVeilStart, 0.0);
+        float endDistance = max(pc.bloomDepthVeilEnd, startDistance + 1e-4);
+        float depthMask = smoothstep(startDistance, endDistance, linearDepth);
+        veilSource = depthMask * pc.bloomDepthVeilIntensity / expScale;
+    }
+    imageStore(TargetTexture, pixel, vec4(bloomSource, veilSource));
+}

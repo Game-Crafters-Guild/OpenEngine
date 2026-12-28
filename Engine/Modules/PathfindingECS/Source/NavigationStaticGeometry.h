@@ -29,7 +29,7 @@ struct NavigationGeometrySources;
 
 // The static geometry a surface bakes besides the terrain: the collider shapes of Static bodies and the
 // meshes that the NavigationSource policy admits (Components/Navigation/NavigationSource.h). Every vertex
-// and box is an offset in meters from Origin. Never changed after it is built, so tile jobs read it concurrently.
+// and box is an offset in meters from Origin. Tile jobs share the built geometry read-only.
 struct NavigationStaticGeometry
 {
     // One shape or mesh: a run of Triangles.Indices, its box and the entity it came from. Its indices
@@ -40,6 +40,11 @@ struct NavigationStaticGeometry
         uint32 IndexCount = 0;
         Mathematics::AABB Bounds = Mathematics::AABB::Empty();
         Navigation::BakeSource Source;
+        // True for closed solid colliders (box, sphere, capsule) whose interior is carved out.
+        bool SolidVolume = false;
+
+        // The only mutable field. Tile jobs share this value through atomic_ref after the snapshot is built.
+        alignas(std::atomic_ref<uint64>::required_alignment) mutable uint64 CachedPositionHash = 0;
 
         // True when the box touches the XZ rectangle, which is in the geometry's frame.
         bool OverlapsXZ(float32 minX, float32 minZ, float32 maxX, float32 maxZ) const;
@@ -49,10 +54,15 @@ struct NavigationStaticGeometry
     NavigationTriangles Triangles;
     std::vector<Item> Items;
     Mathematics::AABB Bounds = Mathematics::AABB::Empty();
+    // True when at least one item in Items has SolidVolume set.
+    bool HasSolidVolumes = false;
 
     // Appends the triangles of every item whose box touches the XZ rectangle to `out`. Each list of
     // `out` grows at most once.
     void AppendOverlapping(float32 minX, float32 minZ, float32 maxX, float32 maxZ, NavigationTriangles& out) const;
+    // Returns indices into Items for every SolidVolume item touching the XZ rectangle, backed by `scratch`.
+    std::span<const uint32> CollectOverlappingSolidItems(float32 minX, float32 minZ, float32 maxX, float32 maxZ,
+                                                         Memory::ScratchScope& scratch) const;
     // A hash of the triangles of every item whose box touches the XZ rectangle, the same whatever
     // order the items were gathered in: each item's vertex positions are hashed in its own order,
     // then the item hashes are sorted and hashed together.
@@ -102,7 +112,13 @@ struct NavigationStaticGeometry
     void BuildSpatialIndex();
     std::span<uint32> CollectOverlappingItems(float32 minX, float32 minZ, float32 maxX, float32 maxZ,
                                               Memory::ScratchScope& scratch) const;
-    static void SetBoundsTestCounter(uint64* counter);
+    struct QueryCounters
+    {
+        uint64 BoundsTests = 0;
+        uint64 PositionsHashed = 0;
+    };
+    static thread_local QueryCounters* s_QueryCounters;
+    static void SetQueryCounters(QueryCounters* counters);
 
     SpatialIndex m_SpatialIndex;
 };

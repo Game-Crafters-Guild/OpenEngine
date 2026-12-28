@@ -224,3 +224,33 @@ TEST_F(AudioMasterMuteTest, MuteSetBeforeInitializeAppliesOnceTheDeviceStarts)
     ASSERT_GE(mutedPeak, 0.0f) << "the device stopped delivering output blocks";
     EXPECT_EQ(mutedPeak, 0.0f) << "a mute requested before the device started must apply to it";
 }
+
+TEST_F(AudioMasterMuteTest, ScriptMuteCombinesWithMasterMuteWithoutOverwritingIt)
+{
+    if (const char* unavailable = StartAudio())
+        FAIL() << unavailable;
+    const Audio::AudioEmitterHandle voice = PlayTone(/*loop=*/true);
+    ASSERT_TRUE(m_Audio->IsPlaying(voice));
+    ASSERT_GT(MeasureSpeakerPeak(), 0.0f);
+
+    m_Audio->SetScriptMuted(true);
+    EXPECT_TRUE(m_Audio->IsScriptMuted());
+    EXPECT_FALSE(m_Audio->IsMasterMuted());
+    EXPECT_EQ(MeasureSpeakerPeak(), 0.0f);
+    EXPECT_GT(MeasureCapturePeak(), 0.0f);
+
+    m_Audio->SetMasterMuted(true);
+    m_Audio->SetScriptMuted(false);
+    EXPECT_FALSE(m_Audio->IsScriptMuted());
+    EXPECT_TRUE(m_Audio->IsMasterMuted());
+    EXPECT_EQ(MeasureSpeakerPeak(), 0.0f);
+
+    m_Audio->SetScriptMuted(true);
+    m_Audio->SetMasterMuted(false);
+    EXPECT_TRUE(m_Audio->IsScriptMuted());
+    EXPECT_FALSE(m_Audio->IsMasterMuted());
+    EXPECT_EQ(MeasureSpeakerPeak(), 0.0f);
+
+    m_Audio->SetScriptMuted(false);
+    EXPECT_GT(MeasureSpeakerPeak(), 0.0f);
+}

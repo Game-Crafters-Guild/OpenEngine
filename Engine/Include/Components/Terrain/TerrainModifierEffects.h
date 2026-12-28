@@ -246,7 +246,7 @@ struct TerrainNoiseEffect
     float32 ErosionFrequency = 2.0f;     // The largest gullies are FeatureSize / ErosionFrequency wide
     float32 ErosionDetail = 0.5f;        // How far fine gullies keep to steep ground
     float32 ErosionGullyWeight = 0.5f;   // How strongly gullies branch off each other
-    float32 ErosionEdgeRounding = 0.35f; // 0 = crisp branching, 1 = rounded
+    float32 ErosionEdgeRounding = 0.35f; // How fine gullies branch: 0 = straight, 1 = curling, fewer on ridges
     float32 ErosionFade = 0.7f;          // Fade-out at peaks and valleys
 
     // Pooled value: the fBM sample, a DISPLACEMENT. The pool adds the weighted

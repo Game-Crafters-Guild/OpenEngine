@@ -3,7 +3,8 @@
 #extension GL_EXT_nonuniform_qualifier : require
 
 // The wind of every drawn blade, once per frame: the wind volumes, the gust field, the resting lean and the
-// flutter at the blade's root. Every vertex of the blade reads the record (terrain_grass_vertex_modifier.glsl).
+// flutter at the blade's root, and the lean at the previous frame's clock. Every vertex of the blade reads the
+// record (terrain_grass_vertex_modifier.glsl).
 // One invocation per slot of the two draw ranges (GrassWindCoveredSlot); an empty slot writes nothing.
 
 #include "grass_placement.glsl"
@@ -47,13 +48,9 @@ struct TerrainParamsEntry
     uint GrassRootColor;
     uint GrassTipColor;
     uint GrassBacklightColor;
-    float GrassWindDirection;
-    float GrassWindGustSpeed;
-    float GrassWindGustScale;
     float GrassWindRestingLean;
     float GrassWindFlutterAmount;
     float GrassWindFlutterSpeed;
-    float GrassWindSeed;
     uint GrassBladeSegments;
     uint GrassAlbedoBindless;
     uint GrassAlphaBindless;
@@ -84,6 +81,7 @@ struct TerrainParamsEntry
     float GrassGroundTintHeight;
     float LatticeOverhangX;
     float LatticeOverhangZ;
+    float GrassInvLightBlendHeight;
 };
 
 struct GrassBladeInstance
@@ -147,19 +145,46 @@ layout(std430, set = 0, binding = 3) GE_WRITEONLY buffer TerrainGrassBladeWind
     GrassBladeWind bladeWinds[];
 };
 
+// The terrain table of the params element the previous lean's volumes come from: the view's previous frame's
+// (this frame's element when the draws do not export the previous endpoint).
+layout(std430, set = 0, binding = 7) readonly buffer PreviousTerrainParamsBuffer
+{
+    TerrainParamsEntry previousTerrains[];
+};
+
 #define GRASS_WIND_VOLUMES_SET 0
 #define GRASS_WIND_VOLUMES_BINDING 4
+#define GRASS_PREVIOUS_WIND_VOLUMES_BINDING 6
 #include "TerrainGrass/grass_wind_volumes.glsl"
-#include "TerrainGrass/grass_wind.glsl"
 
-// The view's animation clock for this frame (ViewTemporalHistory::ResolveDeformationClock).
+// GrassSceneWind, extracted with the terrain row. A positive scale selects
+// the scene's moving gust pattern.
+struct GrassSceneWind
+{
+    vec2 Travel;
+    float Gustiness;
+    float GustScale;
+    float Seed;
+    uint LayerCount;
+    vec2 Padding;
+    vec4 Profile[5];
+    vec4 Planet;
+};
+
+// The view's animation clock for this frame (ViewTemporalHistory::ResolveDeformationClock) and the clock of the
+// view's previous rendered frame, the previous endpoint of the deformation motion pass. ResolvePrevious is 1 when
+// the draws export that endpoint (GrassWindParamsGPU).
 layout(std140, set = 0, binding = 5) uniform GrassWindParamsBuffer
 {
     float TimeSeconds;
-    float _Pad0;
-    float _Pad1;
-    float _Pad2;
+    float PrevTimeSeconds;
+    uint ResolvePrevious;
+    uint VolumeMask;
+    GrassSceneWind Scene[2];
 } WindParams;
+
+#include "Includes/wind_gust.glsl"
+#include "TerrainGrass/grass_wind.glsl"
 
 #if !defined(GE_COMPAT_PROFILE)
 #include "Includes/bindless_textures.glsl"
@@ -187,6 +212,24 @@ float GrassBladeDrawnRootY(GrassBladeInstance blade, TerrainParamsEntry tp)
     return blade.RootY;
 }
 
+// This frame's entry `tp` with the wind settings of the previous params element (previousTerrains), the settings
+// the previous lean takes. An index past that table, or an entry of another terrain there (another origin or
+// size: the table was built again), keeps this frame's settings.
+TerrainParamsEntry GrassPreviousWindSettings(TerrainParamsEntry tp, uint terrainIndex)
+{
+    if (terrainIndex >= uint(previousTerrains.length()))
+        return tp;
+    TerrainParamsEntry previous = previousTerrains[terrainIndex];
+    if (previous.WorldOriginX != tp.WorldOriginX || previous.WorldOriginZ != tp.WorldOriginZ
+        || previous.WorldSizeX != tp.WorldSizeX || previous.WorldSizeZ != tp.WorldSizeZ)
+        return tp;
+    tp.GrassWindStrength = previous.GrassWindStrength;
+    tp.GrassWindRestingLean = previous.GrassWindRestingLean;
+    tp.GrassWindFlutterAmount = previous.GrassWindFlutterAmount;
+    tp.GrassWindFlutterSpeed = previous.GrassWindFlutterSpeed;
+    return tp;
+}
+
 void main()
 {
     uint slot = GrassWindCoveredSlot(gl_GlobalInvocationID.x, Args.drawArgs[0].FirstInstance,
@@ -199,6 +242,9 @@ void main()
     if (blade.BladeHeight <= 0.0 && blade.BladeWidth <= 0.0)
         return;
     TerrainParamsEntry tp = terrains[blade.TerrainIndex];
-    bladeWinds[slot] = GrassResolveBladeWind(tp, vec2(blade.WorldX, blade.WorldZ), GrassBladeDrawnRootY(blade, tp),
-                                             WindParams.TimeSeconds);
+    TerrainParamsEntry previousTp =
+        WindParams.ResolvePrevious != 0u ? GrassPreviousWindSettings(tp, blade.TerrainIndex) : tp;
+    bladeWinds[slot] = GrassResolveBladeWind(tp, previousTp, vec2(blade.WorldX, blade.WorldZ),
+                                             GrassBladeDrawnRootY(blade, tp), WindParams.TimeSeconds,
+                                             WindParams.PrevTimeSeconds, WindParams.ResolvePrevious != 0u);
 }

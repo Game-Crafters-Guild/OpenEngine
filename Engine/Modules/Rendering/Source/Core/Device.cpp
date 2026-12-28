@@ -1,5 +1,6 @@
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/CommandList.h"
+#include "Rendering/Core/Pipeline/FramePipelineWork.h"
 #include "Rendering/Core/Pipeline/PipelineCache.h"
 #include "Pipeline/PipelineBuildTable.h"
 #include "DescriptorSetCache.h"
@@ -27,6 +28,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <optional>
 #include <string>
@@ -55,13 +57,6 @@ std::string FormatGraphicsPipelineFailureKey(GraphicsPipelineId id,
            " stencil=" + ToString(fk.StencilFormat) +
            " samples=" + std::to_string(static_cast<uint32_t>(fk.RasterizationSamples));
 }
-}
-
-// Default: backend does not support secondary command lists. (Relocated from the
-// deleted RenderPassContext.cpp during the RenderGraph cutover.)
-std::unique_ptr<CommandList> IDevice::CreateSecondaryCommandList(QueueType /*queue*/)
-{
-    return nullptr;
 }
 
     // SamplerDesc preset factories (moved from IDevice to SamplerDesc to reduce API bloat)
@@ -266,6 +261,7 @@ std::unique_ptr<CommandList> IDevice::CreateSecondaryCommandList(QueueType /*que
     IDevice::IDevice()
         : m_PipelineCache(std::make_unique<PipelineCache>()),
           m_PipelineBuilds(std::make_shared<PipelineBuildTable>()),
+          m_DiskPipelineCacheSave(std::make_shared<PipelineBuildTable>()),
           m_DescriptorSetCache(std::make_unique<DescriptorSetCache>()),
           m_StageRecorder(std::make_unique<ShaderStageRecorder>())
     {
@@ -360,10 +356,7 @@ std::unique_ptr<CommandList> IDevice::CreateSecondaryCommandList(QueueType /*que
 
     void IDevice::AgeCachedDescriptorSets()
     {
-        std::vector<DescriptorSetHandle> expired;
-        m_DescriptorSetCache->Age(expired);
-        for (const DescriptorSetHandle set : expired)
-            DestroyDescriptorSet(set);
+        m_DescriptorSetCache->AgeAndDestroy([this](DescriptorSetHandle set) { DestroyDescriptorSet(set); });
     }
 
     void IDevice::EvictCachedDescriptorSetsUsing(BufferHandle buffer)
@@ -407,6 +400,7 @@ std::unique_ptr<CommandList> IDevice::CreateSecondaryCommandList(QueueType /*que
         // anything they use is destroyed. Queued ones are cancelled: their jobs
         // find no request and do nothing.
         m_PipelineBuilds->Quiesce();
+        m_DiskPipelineCacheSave->Quiesce();
 
         std::vector<DescriptorSetHandle> cachedSets;
         m_DescriptorSetCache->TakeAll(cachedSets);
@@ -509,6 +503,11 @@ std::unique_ptr<CommandList> IDevice::CreateSecondaryCommandList(QueueType /*que
         return m_PipelineCache->TryCopyGraphicsPipeline(id, outDesc);
     }
 
+    uint32_t IDevice::GetGraphicsPipelineSetLayoutCount(GraphicsPipelineId id) const
+    {
+        return m_PipelineCache->GetGraphicsPipelineSetLayoutCount(id);
+    }
+
     std::string IDevice::GetLastGraphicsPipelineFailure() const
     {
         std::lock_guard lock(m_GraphicsPipelineFailureMutex);
@@ -578,7 +577,8 @@ std::unique_ptr<CommandList> IDevice::CreateSecondaryCommandList(QueueType /*que
         return {};
     }
 
-    PipelineBuildState IDevice::RequestGraphicsPipeline(GraphicsPipelineId id, const PipelineFormatKey& fk)
+    PipelineBuildState IDevice::RequestGraphicsPipeline(GraphicsPipelineId id, const PipelineFormatKey& fk,
+                                                        PipelineBuildPriority priority)
     {
         if (!id.IsValid())
             return PipelineBuildState::Failed;
@@ -588,10 +588,10 @@ std::unique_ptr<CommandList> IDevice::CreateSecondaryCommandList(QueueType /*que
             return PipelineBuildState::Warm;
         request.PipelineIdValue = id.Value;
         request.FormatKey = fk;
-        return RequestPipelineBuild(request);
+        return RequestPipelineBuild(request, priority);
     }
 
-    PipelineBuildState IDevice::RequestComputePipeline(ComputePipelineId id)
+    PipelineBuildState IDevice::RequestComputePipeline(ComputePipelineId id, PipelineBuildPriority priority)
     {
         if (!id.IsValid())
             return PipelineBuildState::Failed;
@@ -601,7 +601,7 @@ std::unique_ptr<CommandList> IDevice::CreateSecondaryCommandList(QueueType /*que
             return PipelineBuildState::Warm;
         request.IsCompute = true;
         request.PipelineIdValue = id.Value;
-        return RequestPipelineBuild(request);
+        return RequestPipelineBuild(request, priority);
     }
 
     uint64_t IDevice::GetBuildingPipelineLookupCount() const
@@ -626,14 +626,11 @@ std::unique_ptr<CommandList> IDevice::CreateSecondaryCommandList(QueueType /*que
                m_HasPipelineBuildDispatcher.load(std::memory_order_relaxed);
     }
 
-    PipelineBuildState IDevice::RequestPipelineBuild(const PipelineBuildRequest& request)
+    PipelineBuildState IDevice::RequestPipelineBuild(const PipelineBuildRequest& request,
+                                                     PipelineBuildPriority priority)
     {
         const uint64_t epoch = m_PipelineCache->GetInvalidationEpoch();
-        std::shared_ptr<const PipelineBuildDispatcher> dispatcher;
-        {
-            std::lock_guard lock(m_PipelineBuildDispatcherMutex);
-            dispatcher = m_PipelineBuildDispatcher;
-        }
+        const std::shared_ptr<const PipelineBuildDispatcher> dispatcher = InstalledDispatcher();
         if (!dispatcher || !GetCapabilities().supportsMultithreadedResourceCreation)
         {
             // Inline, as before asynchronous requests existed; a remembered
@@ -644,19 +641,52 @@ std::unique_ptr<CommandList> IDevice::CreateSecondaryCommandList(QueueType /*que
                                                                    : PipelineBuildState::Failed;
         }
 
-        const PipelineBuildTable::RequestResult queued = m_PipelineBuilds->Request(request.Key, epoch);
+        const PipelineBuildTable::RequestResult queued = m_PipelineBuilds->Request(request.Key, epoch, priority);
         PipelineBuildState state = queued.State;
         if (queued.Ticket != 0)
         {
-            DispatchQueuedPipelineBuild(*dispatcher, request, queued.Ticket, epoch, PipelineBuildPriority::Load);
+            DispatchQueuedPipelineBuild(*dispatcher, request, queued.Ticket, epoch, priority);
             state = ProbeWarmPipeline(request.Key).IsValid()
                         ? PipelineBuildState::Warm
                         : m_PipelineBuilds->Find(request.Key, epoch).value_or(PipelineBuildState::Pending);
         }
-        if (state == PipelineBuildState::Pending)
+        // A caller that only may need the pipeline skips no draw.
+        if (state == PipelineBuildState::Pending && priority != PipelineBuildPriority::Background)
             m_BuildingPipelineLookups.fetch_add(1, std::memory_order_relaxed);
         return state;
     }
+
+    namespace
+    {
+    // m_DiskPipelineCacheSave holds this one row. Finish never marks it failed, so its epoch has no use.
+    constexpr uint64_t kDiskPipelineCacheSaveRow = 0;
+    constexpr uint64_t kDiskPipelineCacheSaveEpoch = 0;
+
+    // Hands `work` of the row `key`, queued in `rows` under `ticket`, to the dispatcher. The job claims the row
+    // before it calls `work`, which may use the device and must end the row with Finish.
+    void DispatchQueuedRow(const IDevice::PipelineBuildDispatcher& dispatcher,
+                           const std::shared_ptr<PipelineBuildTable>& rows, uint64_t key, uint64_t ticket,
+                           PipelineBuildPriority priority, std::string_view name, std::function<void()> work)
+    {
+        // The job shares the table; `work` reaches the device only after a successful
+        // claim. At shutdown the table cancels unclaimed rows and waits for claimed
+        // ones (Quiesce), so a job that runs after the device is gone claims nothing.
+        // releaseIfUnrun fires when the last copy of the job is destroyed. After the job ran
+        // its ticket no longer names a queued request and this does nothing;
+        // a job the dispatcher destroyed unrun releases the request here.
+        auto releaseIfUnrun =
+            std::shared_ptr<void>(nullptr, [rows, key, ticket](void*) { rows->ReleaseUnrun(key, ticket); });
+        // Called outside every device lock: a dispatcher may run the job inline.
+        dispatcher.Dispatch(
+            [rows, key, ticket, work = std::move(work), releaseIfUnrun]()
+            {
+                // Cancelled, taken over, or done by another job of the ticket.
+                if (rows->ClaimQueued(key, ticket))
+                    work();
+            },
+            priority, name);
+    }
+    } // namespace
 
     void IDevice::DispatchQueuedPipelineBuild(const PipelineBuildDispatcher& dispatcher,
                                               const PipelineBuildRequest& request, uint64_t ticket,
@@ -665,35 +695,50 @@ std::unique_ptr<CommandList> IDevice::CreateSecondaryCommandList(QueueType /*que
         PipelineBuildRequest job = request;
         job.Ticket = ticket;
         job.InvalidationEpoch = invalidationEpoch;
-        // The job shares the table and keeps the device only as `this`, reached after
-        // a successful claim. At shutdown the table cancels unclaimed rows and waits for
-        // claimed builds (Quiesce), so a job that runs after the device is gone claims nothing.
-        std::shared_ptr<PipelineBuildTable> builds = m_PipelineBuilds;
-        // Fires when the last copy of the job is destroyed. After the job ran
-        // its ticket no longer names a queued request and this does nothing;
-        // a job the dispatcher destroyed unrun releases the request here.
-        auto releaseIfUnrun = std::shared_ptr<void>(
-            nullptr, [builds, key = job.Key, ticket = job.Ticket](void*) { builds->ReleaseUnrun(key, ticket); });
-        // Called outside every device lock: a dispatcher may run the job inline.
-        dispatcher.Dispatch(
-            [this, builds, job, releaseIfUnrun]()
-            {
-                // Cancelled, taken over, or built by another job of the ticket.
-                if (builds->ClaimQueued(job.Key, job.Ticket))
-                    RunClaimedPipelineBuild(job);
-            },
-            priority);
+        DispatchQueuedRow(dispatcher, m_PipelineBuilds, job.Key, ticket, priority, PipelineNameOf(job),
+                          [this, job] { RunClaimedPipelineBuild(job); });
+    }
+
+    std::shared_ptr<const IDevice::PipelineBuildDispatcher> IDevice::InstalledDispatcher() const
+    {
+        std::lock_guard lock(m_PipelineBuildDispatcherMutex);
+        return m_PipelineBuildDispatcher;
+    }
+
+    void IDevice::RequestDiskPipelineCacheSave()
+    {
+        const std::shared_ptr<const PipelineBuildDispatcher> dispatcher = InstalledDispatcher();
+        if (!dispatcher || !GetCapabilities().supportsMultithreadedResourceCreation)
+            return;
+        const uint64_t ticket = m_DiskPipelineCacheSave
+                                    ->Request(kDiskPipelineCacheSaveRow, kDiskPipelineCacheSaveEpoch,
+                                              PipelineBuildPriority::Background)
+                                    .Ticket;
+        if (ticket == 0)
+            return;
+        DispatchQueuedRow(*dispatcher, m_DiskPipelineCacheSave, kDiskPipelineCacheSaveRow, ticket,
+                          PipelineBuildPriority::Background, "Save of the pipeline cache",
+                          [this, ticket] { RunClaimedDiskPipelineCacheSave(ticket); });
+    }
+
+    void IDevice::RunClaimedDiskPipelineCacheSave(uint64_t ticket)
+    {
+        try
+        {
+            SaveDiskPipelineCache();
+        }
+        catch (const std::exception& error)
+        {
+            Logger::Log::Warning("IDevice: the disk pipeline cache was not saved: {}", error.what());
+        }
+        m_DiskPipelineCacheSave->Finish(kDiskPipelineCacheSaveRow, ticket, true, kDiskPipelineCacheSaveEpoch);
     }
 
     std::shared_ptr<const IDevice::PipelineBuildDispatcher> IDevice::DispatcherForWaitingCaller() const
     {
         if (!GetCapabilities().supportsMultithreadedResourceCreation)
             return {};
-        std::shared_ptr<const PipelineBuildDispatcher> dispatcher;
-        {
-            std::lock_guard lock(m_PipelineBuildDispatcherMutex);
-            dispatcher = m_PipelineBuildDispatcher;
-        }
+        std::shared_ptr<const PipelineBuildDispatcher> dispatcher = InstalledDispatcher();
         if (!dispatcher || !dispatcher->CallerMayWait || !dispatcher->CallerMayWait())
             return {};
         return dispatcher;
@@ -721,9 +766,19 @@ std::unique_ptr<CommandList> IDevice::CreateSecondaryCommandList(QueueType /*que
                 if (queued.MustDispatch)
                     DispatchQueuedPipelineBuild(*dispatcher, request, queued.Ticket, epoch,
                                                 PipelineBuildPriority::Blocking);
-                if (m_PipelineBuilds->WaitForBuildEnd(request.Key, queued.Ticket))
+                const auto waitStart = std::chrono::steady_clock::now();
+                const bool buildFailed = m_PipelineBuilds->WaitForBuildEnd(request.Key, queued.Ticket);
+                CountBuildOfTheFrame(request, waitStart, FramePipelineWork::BuildKind::Waited);
+                if (buildFailed)
                     return {};
             }
+        }
+        else if (BuildsPipelineRequestsOffCallingThread() &&
+                 m_PipelineBuilds->Find(request.Key, m_PipelineCache->GetInvalidationEpoch()) ==
+                     PipelineBuildState::Failed)
+        {
+            // A job worker, which may not wait, stops at a failed build as a waiting thread does.
+            return {};
         }
         return BuildPipelineOnCallingThread(request);
     }
@@ -733,10 +788,12 @@ std::unique_ptr<CommandList> IDevice::CreateSecondaryCommandList(QueueType /*que
         for (;;)
         {
             bool waitedBuildFailed = false;
+            const auto claimStart = std::chrono::steady_clock::now();
             const std::optional<uint64_t> ticket =
                 m_PipelineBuilds->ClaimForSynchronousBuild(request.Key, waitedBuildFailed);
             if (!ticket)
             {
+                CountBuildOfTheFrame(request, claimStart, FramePipelineWork::BuildKind::Waited);
                 // Another thread's build of this key ended: serve what it
                 // published. It can publish nothing without failing when an
                 // invalidation overtook it; build again then.
@@ -753,10 +810,42 @@ std::unique_ptr<CommandList> IDevice::CreateSecondaryCommandList(QueueType /*que
             // An unpublished handle (the cache was invalidated during the build)
             // is still the pipeline this caller asked for; it is returned
             // uncached, as a lost insert race always left it.
+            const bool builtMeanwhile = ProbeWarmPipeline(claimed.Key).IsValid();
+            const auto buildStart = std::chrono::steady_clock::now();
             const PipelineHandle h = CreateAndPublishPipeline(claimed, published);
             m_PipelineBuilds->Finish(claimed.Key, claimed.Ticket, h.IsValid(), claimed.InvalidationEpoch);
+            if (!builtMeanwhile)
+                CountBuildOfTheFrame(request, buildStart, FramePipelineWork::BuildKind::RanItself);
             return h;
         }
+    }
+
+    void IDevice::CountBuildOfTheFrame(const PipelineBuildRequest& request,
+                                       std::chrono::steady_clock::time_point start,
+                                       FramePipelineWork::BuildKind kind) const
+    {
+        if (!FramePipelineWork::IsThreadOfTheFrame())
+            return;
+        const std::chrono::duration<double, std::milli> taken = std::chrono::steady_clock::now() - start;
+        FramePipelineWork::CountBuild(PipelineNameOf(request), taken.count(), kind);
+    }
+
+    std::string IDevice::PipelineNameOf(const PipelineBuildRequest& request) const
+    {
+        std::string name;
+        if (request.IsCompute)
+        {
+            ComputePipelineDesc desc{};
+            if (m_PipelineCache->TryCopyComputePipeline(ComputePipelineId{request.PipelineIdValue}, desc))
+                name = std::move(desc.DebugName);
+        }
+        else
+        {
+            GraphicsPipelineDesc desc{};
+            if (m_PipelineCache->TryCopyGraphicsPipeline(GraphicsPipelineId{request.PipelineIdValue}, desc))
+                name = std::move(desc.DebugName);
+        }
+        return name;
     }
 
     void IDevice::RunClaimedPipelineBuild(const PipelineBuildRequest& request)
@@ -800,6 +889,13 @@ std::unique_ptr<CommandList> IDevice::CreateSecondaryCommandList(QueueType /*que
 
     PipelineHandle IDevice::CreateAndPublishPipeline(const PipelineBuildRequest& request, bool& published)
     {
+        // The caller claimed the key after its lookup missed. Another thread's build of the key can have ended
+        // between the two: a second build would replace a pipeline that is in use.
+        if (PipelineHandle hit = ProbeWarmPipeline(request.Key); hit.IsValid())
+        {
+            published = true;
+            return hit;
+        }
         published = false;
         if (request.IsCompute)
             return CreateAndPublishComputePipeline(ComputePipelineId{request.PipelineIdValue},
@@ -898,11 +994,12 @@ std::unique_ptr<CommandList> IDevice::CreateSecondaryCommandList(QueueType /*que
     {
         if (!id.IsValid())
             return {};
-        const auto* gd = m_PipelineCache->LookupGraphicsPipeline(id);
-        if (!gd)
+        // A copy: the backend build is slow, and interning on other threads can move the cache's storage.
+        GraphicsPipelineDesc gd{};
+        if (!m_PipelineCache->TryCopyGraphicsPipeline(id, gd))
             return {};
-        RecordPipelineStages(*gd);
-        return CreateConcreteGraphicsPipeline(*gd, fk);
+        RecordPipelineStages(gd);
+        return CreateConcreteGraphicsPipeline(gd, fk);
     }
 
     namespace
@@ -949,10 +1046,7 @@ std::unique_ptr<CommandList> IDevice::CreateSecondaryCommandList(QueueType /*que
 
     std::vector<DescriptorSetLayoutDesc> IDevice::CopyDescriptorSetLayouts(std::span<const DescriptorSetLayoutId> ids) const
     {
-        std::vector<DescriptorSetLayoutDesc> layouts(ids.size());
-        for (size_t i = 0; i < ids.size(); ++i)
-            CopyDescriptorSetLayout(ids[i], layouts[i]);
-        return layouts;
+        return m_PipelineCache->CopyDescriptorSetLayouts(ids);
     }
 
     PipelineCacheStats IDevice::GetPipelineCacheStats() const

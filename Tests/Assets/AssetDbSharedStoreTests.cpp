@@ -15,6 +15,7 @@
 #include "Assets/Packages/PackageMounts.h"
 #include "Assets/TextureCook.h"
 #include "TestTempDir.h"
+#include "Types/PathUtils.h"
 
 #include <atomic>
 #include <chrono>
@@ -146,7 +147,7 @@ TEST(AssetDbSharedStore, ARefusedSaveKeepsItsDeltasForTheRetry)
         std::string error;
         EXPECT_FALSE(store.SaveToFile(fixture.DbFile, &error));
         EXPECT_NE(error.find("Another process"), std::string::npos) << error;
-        EXPECT_NE(error.find("could not lock '" + fixture.LockFile.string() + "'"), std::string::npos)
+        EXPECT_NE(error.find("could not lock '" + GameEngine::PathToNativeUtf8(fixture.LockFile) + "'"), std::string::npos)
             << "the refusal does not say which lock failed and why: " << error;
         EXPECT_EQ(CountRecordLines(fixture.DbFile), 1u) << "a refused save wrote anyway";
     }

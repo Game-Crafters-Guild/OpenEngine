@@ -2,6 +2,6 @@
 
 // HZB downsample, tile pass (1 of 2), of the occlusion pyramid: MIN keeps the
 // farthest depth (Includes/hzb_reduce.glsl). HZBBuildNode selects this path;
-// GE_HZB_SPD=0, over-long chains, or a missing shaderpkg fall back to the
-// hzb_build.comp chain.
+// over-long chains, a small shared memory limit or a missing shaderpkg fall
+// back to the hzb_build.comp chain.
 #include "Includes/hzb_spd_tile.glsl"

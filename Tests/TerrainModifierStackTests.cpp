@@ -15,9 +15,12 @@
 #include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h"
 #include "ECS/World.h"
+#include "Mathematics/Rect.h"
 #include "Mathematics/Vector3.h"
 #include "ModifierStack/TerrainModifierBakeOrder.h" // TerrainECS/Source
+#include "ModifierStack/TerrainModifierFootprint.h" // TerrainECS/Source
 #include "Spline/SplineData.h"
+#include "Spline/SplineEvaluator.h"
 #include "SplineECS/SplineService.h"
 #include "TerrainECS/TerrainModifierComponents.h"
 #include "TerrainECS/ModifierStack/TerrainModifierStack.h"
@@ -27,7 +30,6 @@
 #include "TerrainTestHelpers.h"
 
 #include <algorithm>
-#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
@@ -112,9 +114,7 @@ TiledTerrain CreateTiledTerrain(ECS::World& world, float32 originX,
 
 void Tag(ECS::World& world, ECS::EntityHandle entity, const char* text)
 {
-    Components::SceneEntityTag tag{};
-    std::strncpy(tag.value, text, sizeof(tag.value) - 1);
-    world.AddComponentImmediate<Components::SceneEntityTag>(entity, tag);
+    world.AddComponentImmediate<Components::SceneEntityTag>(entity, Components::MakeSceneEntityTag(text));
 }
 
 // A volume of `shape` at (x, z) with one Add offset, so the bake keeps it.
@@ -681,4 +681,46 @@ TEST(TerrainModifierStack, SwitchingAnAreaOffAndOnKeepsEveryRowInPlace)
         EXPECT_EQ(off[index].Entity, on[index].Entity) << "row " << index;
         EXPECT_EQ(again[index].Entity, on[index].Entity) << "row " << index;
     }
+}
+
+// A band's boxes hold every sample where it weighs more than zero, on a curve that bends 2.65 m out of the bounds of
+// one of its 4 m chords: the boxes' growth by the chord length is what holds that bend.
+TEST(TerrainModifierFootprint, ASplineBandsBoxesHoldEverySampleItWeighs)
+{
+    Spline::SplineData spline;
+    spline.Type = Spline::SplineType::CatmullRom;
+    for (const Mathematics::Vector3& point :
+         {Mathematics::Vector3(-56.55f, 0.0f, -20.76f), Mathematics::Vector3(-60.18f, 0.0f, -18.66f),
+          Mathematics::Vector3(15.01f, 0.0f, -2.14f), Mathematics::Vector3(-54.40f, 0.0f, 16.70f),
+          Mathematics::Vector3(39.44f, 0.0f, -54.75f)})
+        spline.AddPoint(point, 0.5f); // a 1 m band with no falloff: the weight is above zero within 0.5 m of the curve
+    Spline::RebuildSplineCache(spline);
+    ResolvedModifier band{};
+    band.ModType = ResolvedModifier::Type::Volume;
+    band.Shape = Components::TerrainModifierShape::Spline;
+    band.SplineFillInterior = false;
+    band.ResolvedSpline = &spline;
+    band.Falloff = 0.0f;
+    ComputeModifierBounds(band);
+    constexpr float32 kStep = 4.0f;
+    std::vector<Mathematics::Rect> boxes;
+    ASSERT_TRUE(AppendSplineBandBoxes(band, kStep, boxes));
+
+    constexpr float32 kSampleSpacing = 0.25f;
+    uint32 weighed = 0;
+    uint32 outside = 0;
+    for (float32 z = band.BoundsMinZ; z <= band.BoundsMaxZ; z += kSampleSpacing)
+        for (float32 x = band.BoundsMinX; x <= band.BoundsMaxX; x += kSampleSpacing)
+        {
+            if (ComputeWeight(band, x, z) <= 0.0f)
+                continue;
+            ++weighed;
+            const bool inBox = std::any_of(boxes.begin(), boxes.end(), [x, z](const Mathematics::Rect& box) {
+                return x >= box.X && x <= box.Right() && z >= box.Y && z <= box.Bottom();
+            });
+            outside += inBox ? 0u : 1u;
+            EXPECT_TRUE(inBox || outside > 3u) << "sample (" << x << ", " << z << ") weighs more than zero outside every box";
+        }
+    EXPECT_GT(weighed, 0u);
+    EXPECT_EQ(outside, 0u);
 }

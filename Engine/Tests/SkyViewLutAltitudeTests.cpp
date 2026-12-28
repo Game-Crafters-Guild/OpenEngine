@@ -124,14 +124,43 @@ TEST(SkyViewLutAltitude, TheTransmittanceLutIsStaleAfterTheAtmosphereHeightChang
 {
     SkyRenderer sky;
     SkyPlanet planet = SphericalPlanet();
-    sky.MarkTransmittanceComputed(planet);
-    EXPECT_TRUE(sky.IsTransmittanceCurrentFor(planet));
+    const GameEngine::Rendering::SkyAerosol aerosol = GameEngine::Rendering::SkyAerosol::CrispDay();
+    sky.MarkTransmittanceComputed(planet, aerosol);
+    EXPECT_TRUE(sky.IsTransmittanceCurrentFor(planet, aerosol));
 
     planet.AtmosphereHeight = 0.5f * SkyPlanet::kEarthAtmosphereHeightMeters;
-    EXPECT_FALSE(sky.IsTransmittanceCurrentFor(planet));
+    EXPECT_FALSE(sky.IsTransmittanceCurrentFor(planet, aerosol));
 
-    sky.MarkTransmittanceComputed(planet);
-    EXPECT_TRUE(sky.IsTransmittanceCurrentFor(planet));
+    sky.MarkTransmittanceComputed(planet, aerosol);
+    EXPECT_TRUE(sky.IsTransmittanceCurrentFor(planet, aerosol));
+}
+
+// The transmittance LUT depends on aerosol scattering and absorption as well as planet geometry:
+// switching presets or custom AOD makes the baked transmittance LUT stale until rebaked.
+TEST(SkyViewLutAltitude, TheTransmittanceLutIsStaleAfterTheAerosolChanges)
+{
+    using GameEngine::Rendering::ResolveSkyAerosol;
+    using GameEngine::Rendering::SkyAerosol;
+    using GameEngine::Rendering::SkyAerosolPreset;
+
+    SkyRenderer sky;
+    const SkyPlanet planet{};
+    const SkyAerosol crisp = ResolveSkyAerosol(SkyAerosolPreset::CrispDay, 0.0f);
+    const SkyAerosol hazy = ResolveSkyAerosol(SkyAerosolPreset::Hazy, 0.0f);
+    const SkyAerosol custom = ResolveSkyAerosol(SkyAerosolPreset::Custom, 0.35f);
+
+    sky.MarkTransmittanceComputed(planet, crisp);
+    EXPECT_TRUE(sky.IsTransmittanceCurrentFor(planet, crisp));
+    EXPECT_FALSE(sky.IsTransmittanceCurrentFor(planet, hazy));
+    EXPECT_FALSE(sky.IsTransmittanceCurrentFor(planet, custom));
+
+    sky.MarkTransmittanceComputed(planet, hazy);
+    EXPECT_TRUE(sky.IsTransmittanceCurrentFor(planet, hazy));
+    EXPECT_FALSE(sky.IsTransmittanceCurrentFor(planet, crisp));
+    EXPECT_FALSE(sky.IsTransmittanceCurrentFor(planet, custom));
+
+    sky.MarkTransmittanceComputed(planet, custom);
+    EXPECT_TRUE(sky.IsTransmittanceCurrentFor(planet, custom));
 }
 
 // On the flat planet the altitude is the eye's height over the surface plane (y = Center.Y + Radius, the world's

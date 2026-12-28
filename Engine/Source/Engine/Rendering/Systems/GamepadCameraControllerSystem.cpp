@@ -1,9 +1,10 @@
 #include "ECSModules/Rendering/Systems/GamepadCameraControllerSystem.h"
 
+#include "Components/OneOfMany.h"
 #include "Components/Rendering/Camera.h"
 #include "Components/Transform.h"
 #include "Components/TransformDirtyFeed.h"
-#include "ECS/Query.h"
+#include "ECS/ECSTemplates.h"
 #include "Input/GamepadCodes.h"
 #include "Input/InputSystem.h"
 #include "Mathematics/Quaternion.h"
@@ -73,7 +74,6 @@ void GamepadCameraControllerSystem::Update(ECS::World& world, float32 deltaTime)
         m_SmoothedMoveX = 0.0f;
         m_SmoothedMoveY = 0.0f;
         m_SmoothedMoveZ = 0.0f;
-        m_OrientationInitialized = false;
         return;
     }
 
@@ -102,43 +102,39 @@ void GamepadCameraControllerSystem::Update(ECS::World& world, float32 deltaTime)
     if (!hasInput || dt <= 0.0f)
         return;
 
-    bool updated = false;
-    world.Query<ECS::Write<Transform>, ECS::Write<WorldTransform>, ECS::Read<GameEngine::Components::Camera>>().Each(
-        [&](ECS::EntityHandle entity, Transform& transform, WorldTransform& worldTransform, const GameEngine::Components::Camera&)
-        {
-            if (updated)
-                return;
+    const ECS::EntityHandle camera =
+        GameEngine::Components::FindOneOfMany<GameEngine::Components::Camera>(world).Entity();
+    if (!camera.IsValid() || !world.HasComponent<Transform>(camera) || !world.HasComponent<WorldTransform>(camera))
+        return;
+    Transform& transform = *world.GetComponentForWrite<Transform>(camera);
+    WorldTransform& worldTransform = *world.GetComponentForWrite<WorldTransform>(camera);
 
-            if (!m_OrientationInitialized)
-            {
-                ExtractYawPitch(transform.GetRotation(), m_YawRadians, m_PitchRadians);
-                m_OrientationInitialized = true;
-            }
+    Mathematics::WorldPosition position = transform.GetPosition();
+    const Vector3 scale = transform.GetScale();
 
-            Mathematics::WorldPosition position = transform.GetPosition();
-            const Vector3 scale = transform.GetScale();
+    // From the rotation that the camera has now: another camera can draw, and a timeline can have turned this one.
+    float yaw = 0.0f;
+    float pitch = 0.0f;
+    ExtractYawPitch(transform.GetRotation(), yaw, pitch);
+    yaw += lookX * kYawSpeedDegrees * kDegToRad * dt;
+    // A positive pitch about +X tilts the view down, so a right stick pushed up (+Y) lowers the pitch.
+    pitch -= lookY * kPitchSpeedDegrees * kDegToRad * dt;
+    const float pitchLimit = kPitchLimitDegrees * kDegToRad;
+    pitch = std::clamp(pitch, -pitchLimit, pitchLimit);
 
-            m_YawRadians += lookX * kYawSpeedDegrees * kDegToRad * dt;
-            // A positive pitch about +X tilts the view down, so a right stick pushed up (+Y) lowers the pitch.
-            m_PitchRadians -= lookY * kPitchSpeedDegrees * kDegToRad * dt;
-            const float pitchLimit = kPitchLimitDegrees * kDegToRad;
-            m_PitchRadians = std::clamp(m_PitchRadians, -pitchLimit, pitchLimit);
+    const Quaternion rotation = RotationFromYawPitch(yaw, pitch);
+    const Vector3 forward = rotation.Rotate(Vector3{0.0f, 0.0f, 1.0f});
+    const Vector3 right = rotation.Rotate(Vector3{1.0f, 0.0f, 0.0f});
+    const Vector3 up{0.0f, 1.0f, 0.0f};
 
-            const Quaternion rotation = RotationFromYawPitch(m_YawRadians, m_PitchRadians);
-            const Vector3 forward = rotation.Rotate(Vector3{0.0f, 0.0f, 1.0f});
-            const Vector3 right = rotation.Rotate(Vector3{1.0f, 0.0f, 0.0f});
-            const Vector3 up{0.0f, 1.0f, 0.0f};
+    position = position + forward * (moveZ * kMoveSpeed * dt);
+    position = position + right * (moveX * kMoveSpeed * dt);
+    position = position + up * (moveY * kVerticalSpeed * dt);
 
-            position = position + forward * (moveZ * kMoveSpeed * dt);
-            position = position + right * (moveX * kMoveSpeed * dt);
-            position = position + up * (moveY * kVerticalSpeed * dt);
-
-            transform = Transform::FromTRS(position, rotation, scale);
-            worldTransform.Position = transform.Position;
-            worldTransform.Basis = transform.Basis;
-            GameEngine::Components::BumpWorldTransform(world, entity, worldTransform);
-            updated = true;
-        });
+    transform = Transform::FromTRS(position, rotation, scale);
+    worldTransform.Position = transform.Position;
+    worldTransform.Basis = transform.Basis;
+    GameEngine::Components::BumpWorldTransform(world, camera, worldTransform);
 }
 
 } // namespace GameEngine::Engine::Renderer

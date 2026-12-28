@@ -30,7 +30,12 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 // The source is the previous pyramid mip as r32f storage. The hzb_build_from_depth build
 // (HZB_BUILD_FROM_DEPTH) reads the view depth for mip 0: a depth format has no storage usage,
 // so that build samples it, and a texel fetch gives the same float as an image load.
-#ifdef HZB_BUILD_FROM_DEPTH
+// The hzb_build_from_multisampled_depth build (HZB_BUILD_FROM_MULTISAMPLED_DEPTH, mode 0 only) copies the farthest
+// sample of each pixel. The color pass can show a surface through any sample, so an occlusion bound must not be
+// nearer than that one.
+#if defined(HZB_BUILD_FROM_MULTISAMPLED_DEPTH)
+layout(set = 0, binding = 0) uniform sampler2DMS uSrc;
+#elif defined(HZB_BUILD_FROM_DEPTH)
 layout(set = 0, binding = 0) uniform sampler2D uSrc;
 #else
 layout(set = 0, binding = 0, r32f) uniform readonly image2D uSrc;
@@ -49,7 +54,14 @@ layout(push_constant) uniform PushConstants
 
 float LoadClamped(ivec2 c, ivec2 maxCoord)
 {
-#ifdef HZB_BUILD_FROM_DEPTH
+#if defined(HZB_BUILD_FROM_MULTISAMPLED_DEPTH)
+    const ivec2 pixel = clamp(c, ivec2(0), maxCoord);
+    const int sampleCount = textureSamples(uSrc);
+    float farthest = texelFetch(uSrc, pixel, 0).r;
+    for (int i = 1; i < sampleCount; ++i)
+        farthest = min(farthest, texelFetch(uSrc, pixel, i).r);
+    return farthest;
+#elif defined(HZB_BUILD_FROM_DEPTH)
     return texelFetch(uSrc, clamp(c, ivec2(0), maxCoord), 0).r;
 #else
     return imageLoad(uSrc, clamp(c, ivec2(0), maxCoord)).r;

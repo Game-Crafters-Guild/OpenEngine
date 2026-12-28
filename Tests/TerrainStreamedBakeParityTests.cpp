@@ -59,13 +59,20 @@ namespace
 using namespace GameEngine;
 using namespace GameEngine::TerrainECS;
 
+// The side of a tile of the pinned scene. AuthorScene's positions are written for it.
 constexpr float32 kTileWorld = 1024.0f;
+// The side of a tile of a scene whose bytes no test pins, at one sample a meter. Its splat arrives over several
+// frames, and its bakes split into row bands.
+constexpr float32 kSceneTileWorld = 512.0f;
+constexpr uint32 kSceneTileSamples = static_cast<uint32>(kSceneTileWorld) + 1u;
+static_assert(kSceneTileSamples > TerrainModifierSystem::kArrivalSplatRowsPerFrame);
+static_assert(static_cast<uint64>(kSceneTileSamples) * kSceneTileSamples >= kParallelBakeMinTexels);
 constexpr float32 kHeightScale = 64.0f;
 constexpr float32 kRouteRadius = 4.0f;
 constexpr float32 kStationSpacing = 0.5f;
 
 // A road that winds and turns back on itself, so segments far apart in index lie
-// near each other in XZ. Crosses the border between tiles 0 and 1 at X = 1024.
+// near each other in XZ. Crosses the border between tiles 0 and 1 at X = kTileWorld.
 const std::vector<Mathematics::Vector3> kRoutePoints = {
     {760.0f, 4.0f, 300.0f},  {900.0f, 9.0f, 380.0f},  {1060.0f, 15.0f, 340.0f},
     {1180.0f, 12.0f, 420.0f}, {1090.0f, 7.0f, 470.0f}, {960.0f, 3.0f, 430.0f},
@@ -113,12 +120,26 @@ struct AuthoredScene
     ECS::EntityHandle Noise;
 };
 
-AuthoredScene AuthorScene(ECS::World& world, TiledTerrainHandle handle, float32 sizeZ = kTileWorld)
+std::vector<Mathematics::Vector3> ScaledInXZ(std::vector<Mathematics::Vector3> points, float32 scale)
 {
+    for (Mathematics::Vector3& point : points)
+    {
+        point.x *= scale;
+        point.z *= scale;
+    }
+    return points;
+}
+
+// The entity of the terrain at `handle`, and its modifiers. Their XZ positions and the noise circle scale with the
+// terrain's tile side, so they reach the same tiles at each size.
+AuthoredScene AuthorScene(ECS::World& world, TiledTerrainHandle handle)
+{
+    const TiledTerrainConfig& config = TerrainService::Get().GetTiledTerrainData(handle)->Config;
+    const float32 scale = config.TileWorldSize / kTileWorld;
     auto terrainEntity = world.CreateEntity();
     Components::Terrain terrain{};
-    terrain.SizeX = 2.0f * kTileWorld;
-    terrain.SizeZ = sizeZ;
+    terrain.SizeX = config.WorldSizeX;
+    terrain.SizeZ = config.WorldSizeZ;
     terrain.HeightScale = kHeightScale;
     terrain.TiledTerrainHandle = handle.Index;
     terrain.TiledTerrainGeneration = handle.Generation;
@@ -127,16 +148,16 @@ AuthoredScene AuthorScene(ECS::World& world, TiledTerrainHandle handle, float32 
         terrainEntity, TerrainTests::TransformOfATerrainWithItsCornerAt(handle, terrain));
 
     // The route: a pooled flatten that grades to the route's own heights.
-    const auto road = AddSplineVolume(world, kRoutePoints, false, Components::TerrainVolumeShape::SplinePath,
-                                      10.0f, 10.0f);
+    const auto road = AddSplineVolume(world, ScaledInXZ(kRoutePoints, scale), false,
+                                      Components::TerrainVolumeShape::SplinePath, 10.0f, 10.0f);
     Components::TerrainFlattenEffect roadFlatten{};
     roadFlatten.Blend = Components::TerrainModifierBlend::Average;
     roadFlatten.UseVolumeHeight = true;
     world.AddComponentImmediate(road, roadFlatten);
 
     // The polygon area.
-    const auto area = AddSplineVolume(world, kAreaPoints, true, Components::TerrainVolumeShape::SplineArea, 12.0f,
-                                      20.0f);
+    const auto area = AddSplineVolume(world, ScaledInXZ(kAreaPoints, scale), true,
+                                      Components::TerrainVolumeShape::SplineArea, 12.0f, 20.0f);
     Components::TerrainFlattenEffect areaFlatten{};
     areaFlatten.TargetHeight = 6.0f;
     world.AddComponentImmediate(area, areaFlatten);
@@ -145,13 +166,13 @@ AuthoredScene AuthorScene(ECS::World& world, TiledTerrainHandle handle, float32 
     auto noiseEntity = world.CreateEntity();
     Components::TerrainModifierVolume noiseVolume{};
     noiseVolume.Shape = Components::TerrainVolumeShape::Circle;
-    noiseVolume.Radius = 90.0f;
-    noiseVolume.Falloff = 20.0f;
+    noiseVolume.Radius = 90.0f * scale;
+    noiseVolume.Falloff = 20.0f * scale;
     noiseVolume.Priority = 5.0f;
     world.AddComponentImmediate<Components::TerrainModifierVolume>(noiseEntity, noiseVolume);
     Components::WorldTransform noiseTransform{};
-    noiseTransform.Position.X = 1020.0f;
-    noiseTransform.Position.Z = 600.0f;
+    noiseTransform.Position.X = 1020.0f * scale;
+    noiseTransform.Position.Z = 600.0f * scale;
     world.AddComponentImmediate<Components::WorldTransform>(noiseEntity, noiseTransform);
     Components::TerrainNoiseEffect noise{};
     noise.Amplitude = 5.0f;
@@ -293,7 +314,7 @@ BatchedLoad LoadInBatches(StreamingGather mode, SplineEdit splineEdit)
 
     ECS::World world;
     EnableTerrainModifierLifecycleEvents(world);
-    const AuthoredScene scene = AuthorScene(world, handle, 2.0f * kTileWorld);
+    const AuthoredScene scene = AuthorScene(world, handle);
     auto corner = world.CreateEntity();
     Components::TerrainModifierVolume cornerVolume{};
     cornerVolume.Shape = Components::TerrainVolumeShape::Circle;
@@ -354,8 +375,8 @@ BatchedLoad LoadInBatches(StreamingGather mode, SplineEdit splineEdit)
 }
 
 // The bytes of the scene's heights as the station scan bakes them.
-constexpr uint64 kPinnedTile0Hash = 2308198835280334469ull;
-constexpr uint64 kPinnedTile1Hash = 17589719795089139055ull;
+constexpr uint64 kPinnedTile0Hash = 6702989984608946326ull;
+constexpr uint64 kPinnedTile1Hash = 14377725904230279024ull;
 constexpr float32 kRouteFalloff = 10.0f;
 
 RoutePolyline BuildFixtureRoute()
@@ -582,9 +603,11 @@ void SetTerrainHeightScaleAndY(ECS::World& world, float32 heightScale, float32 y
         });
 }
 
-// Bakes the arrival with the terrain component's height scale and world Y, takes the snapshot, then moves the
-// component's height scale and Y and the set's height scale. The services shut down before it returns.
-ArrivalSnapshot BakeArrivalAndSnapshot(float32 terrainHeightScale, float32 terrainY)
+// Bakes the arrival of a tile `tileWorld` wide with the terrain component's height scale and world Y, takes the
+// snapshot, then moves the component's height scale and Y and the set's height scale. The services shut down before it
+// returns.
+ArrivalSnapshot BakeArrivalAndSnapshot(float32 terrainHeightScale, float32 terrainY,
+                                       float32 tileWorld = kSceneTileWorld)
 {
     if (TerrainService::IsInitialized())
         TerrainService::Shutdown();
@@ -596,8 +619,8 @@ ArrivalSnapshot BakeArrivalAndSnapshot(float32 terrainHeightScale, float32 terra
 
     TiledTerrainConfig config{};
     config.Base = TerrainTests::GeneratedNoiseBase();
-    config.WorldSizeX = 2.0f * kTileWorld;
-    config.WorldSizeZ = kTileWorld;
+    config.WorldSizeX = 2.0f * tileWorld;
+    config.WorldSizeZ = tileWorld;
     config.HeightScale = kHeightScale;
     config.SamplesPerMeter = 1.0f;
     const TiledTerrainHandle handle = svc.CreateTiledTerrain(config);
@@ -679,7 +702,7 @@ std::vector<float32> Samples(const Terrain::HeightfieldData& heights)
 // heights. Its splat, range and normals equal the bake's own passes over those heights.
 TEST(TerrainStreamedBake, ATileComposedOffTheFrameHasTheArrivalBakesBytes)
 {
-    const ArrivalSnapshot snapshot = BakeArrivalAndSnapshot(kHeightScale, 0.0f);
+    const ArrivalSnapshot snapshot = BakeArrivalAndSnapshot(kHeightScale, 0.0f, kTileWorld);
     const ComposedTile tile = ComposeSnapshot(snapshot, nullptr);
 
     EXPECT_EQ(Hashing::Fnv1a64(tile.Heightfield.GetRawSamples(), tile.Heightfield.GetSampleCount() * sizeof(float32)),
@@ -1022,13 +1045,15 @@ TEST(TerrainStreamedBake, ASplineEditWhileTilesStreamInGathersOnceAndBakesTheMov
 
 namespace
 {
-// The authored scene on a two-tile terrain with no tile resident, streamed by a TileStreamingManager as the extraction
-// system drives it; `base` is every tile's ground. With `gather`, one modifier update publishes the stack before the
-// first stream update. With `slopeRules`, the scene also has AddSlopeRulesRow's row, so a slope change moves the splat.
+// The authored scene on a terrain of two tiles `tileWorld` wide with no tile resident, streamed by a
+// TileStreamingManager as the extraction system drives it; `base` is every tile's ground. A scene of kTileWorld has the
+// pinned bytes. With `gather`, one modifier update publishes the stack before the first stream update. With
+// `slopeRules`, the scene also has AddSlopeRulesRow's row, so a slope change moves the splat.
 struct StreamedScene
 {
-    explicit StreamedScene(bool gather, bool slopeRules = false,
+    explicit StreamedScene(bool gather, float32 tileWorld = kSceneTileWorld, bool slopeRules = false,
                            TiledTerrainBase base = TerrainTests::GeneratedNoiseBase())
+        : TileWorld(tileWorld)
     {
         if (TerrainService::IsInitialized())
             TerrainService::Shutdown();
@@ -1038,8 +1063,8 @@ struct StreamedScene
         SplineECS::SplineService::Initialize();
         TiledTerrainConfig config{};
         config.Base = std::move(base);
-        config.WorldSizeX = 2.0f * kTileWorld;
-        config.WorldSizeZ = kTileWorld;
+        config.WorldSizeX = 2.0f * tileWorld;
+        config.WorldSizeZ = tileWorld;
         config.HeightScale = kHeightScale;
         config.SamplesPerMeter = 1.0f;
         Handle = TerrainService::Get().CreateTiledTerrain(config);
@@ -1058,19 +1083,23 @@ struct StreamedScene
         TerrainService::Shutdown();
     }
 
-    // One update of the streaming manager at the component's HeightScale. With `compose` its jobs compose, as the
-    // extraction system asks for a set whose config matches its component. A camera over tile (1,0) makes that tile the
-    // first of each update's results. The camera looks along `view`.
-    void Stream(TileStreamingManager& streaming, bool compose = true,
-                Mathematics::Vector3 camera = Mathematics::Vector3{1.5f * kTileWorld, 50.0f, 0.5f * kTileWorld},
-                Mathematics::Vector3 view = Mathematics::Vector3{0.0f, 0.0f, 1.0f},
+    // One update of the streaming manager at the component's HeightScale. With `compose` its jobs compose, as for a set
+    // whose config matches its component. The camera over tile (1,0) puts that tile first among one update's results. A
+    // test that counts updates streams with StreamingConfigBoundByTilesOnly: each update then takes both tiles.
+    void Stream(TileStreamingManager& streaming, bool compose = true) const
+    {
+        Stream(streaming, compose, OverTile1());
+    }
+    // The same from `camera`, which looks along `view`.
+    void Stream(TileStreamingManager& streaming, bool compose, const Mathematics::Vector3& camera,
+                const Mathematics::Vector3& view = Mathematics::Vector3{0.0f, 0.0f, 1.0f},
                 CameraTeleportWindow* teleport = nullptr) const
     {
         const std::vector<Mathematics::WorldPosition> cameras{Mathematics::WorldPosition::FromVector3(camera)};
         const std::array<Rendering::ViewId, 1> viewIds{1u};
         const bool teleportActive = teleport ? teleport->Update(viewIds, cameras, nullptr, 1.0f / 60.0f) : false;
         const TileComposeTerrainValues values{.HeightScale = HeightScale, .WorldOriginY = 0.0f};
-        streaming.Update(Handle, *Tiled, TerrainService::Get(), cameras, view, 4.0f * kTileWorld, 1.0f / 60.0f, values,
+        streaming.Update(Handle, *Tiled, TerrainService::Get(), cameras, view, 4.0f * TileWorld, 1.0f / 60.0f, values,
                          compose, teleportActive);
     }
 
@@ -1080,6 +1109,10 @@ struct StreamedScene
         return it != Tiled->Tiles.end() ? it->second.get() : nullptr;
     }
 
+    // 50 m over the center of tile (1,0).
+    Mathematics::Vector3 OverTile1() const { return {1.5f * TileWorld, 50.0f, 0.5f * TileWorld}; }
+
+    float32 TileWorld;
     TiledTerrainHandle Handle;
     TiledTerrainData* Tiled = nullptr;
     // The terrain component's Height Scale, which each Stream passes. The set is made at kHeightScale.
@@ -1100,8 +1133,8 @@ ComposedTile ComposeFromTheCurrentStack(const TiledTerrainData& tiled, TileCoord
     inputs.Stack = tiled.GatheredModifierStack;
     ComposedTile tile;
     ComposeTile(inputs,
-                TileComposeRequest{.TileWorldOriginX = static_cast<float32>(coord.X) * kTileWorld,
-                                   .TileWorldOriginZ = static_cast<float32>(coord.Z) * kTileWorld},
+                TileComposeRequest{.TileWorldOriginX = static_cast<float32>(coord.X) * tiled.Config.TileWorldSize,
+                                   .TileWorldOriginZ = static_cast<float32>(coord.Z) * tiled.Config.TileWorldSize},
                 tile, nullptr);
     return tile;
 }
@@ -1116,7 +1149,7 @@ struct BakedTileBytes
 // with the noise's amplitude.
 BakedTileBytes FullBakeOfTile1(float32 noiseAmplitude)
 {
-    StreamedScene scene(false, /*slopeRules*/ true);
+    StreamedScene scene(false, kSceneTileWorld, /*slopeRules*/ true);
     for (const TileCoord coord : {TileCoord{0, 0}, TileCoord{1, 0}})
         TerrainService::Get().LoadTile(scene.Handle, coord)->LodState = TileLodState::Full;
     scene.World.GetComponentForWrite<Components::TerrainNoiseEffect>(scene.Authored.Noise)->Amplitude = noiseAmplitude;
@@ -1132,7 +1165,7 @@ BakedTileBytes FullBakeOfTile1(float32 noiseAmplitude)
 // it Full with its modifiers not applied (no coarse stand-in phase), and it has the frame arrival bake's bytes.
 TEST(TerrainStreamedBake, AStreamedTileTurnsFullComposedByItsJobWithTheArrivalBakesBytes)
 {
-    StreamedScene scene(true);
+    StreamedScene scene(true, kTileWorld);
     ASSERT_NE(scene.Tiled->GatheredModifierStack, nullptr);
     JobSystem::WorkStealingThreadPool pool(2);
     TileStreamingManager streaming(&pool);
@@ -1178,9 +1211,9 @@ TEST(TerrainStreamedBake, AnEditDuringTheFullJobLeavesTheTileToTheFrameBake)
 {
     const BakedTileBytes fullBake = FullBakeOfTile1(9.0f);
     ASSERT_NE(FullBakeOfTile1(5.0f).Splatmap, fullBake.Splatmap) << "the edit must move the splat";
-    StreamedScene scene(true, /*slopeRules*/ true);
+    StreamedScene scene(true, kSceneTileWorld, /*slopeRules*/ true);
     JobSystem::WorkStealingThreadPool pool(0);
-    TileStreamingManager streaming(&pool);
+    TileStreamingManager streaming(&pool, TerrainTests::StreamingConfigBoundByTilesOnly());
     const TileCoord coord{1, 0};
 
     // The coarse result integrates and starts the Full job, which delivers to the next update.
@@ -1243,7 +1276,7 @@ TileVersions VersionsAfterTheBaseOnlyFullJob(float32 integrateHeightScale)
 {
     StreamedScene scene(false);
     JobSystem::WorkStealingThreadPool pool(0);
-    TileStreamingManager streaming(&pool);
+    TileStreamingManager streaming(&pool, TerrainTests::StreamingConfigBoundByTilesOnly());
     const TileCoord coord{1, 0};
     scene.Stream(streaming);
     EXPECT_TRUE(scene.Tile(coord) && scene.Tile(coord)->LodState == TileLodState::Coarse)
@@ -1519,7 +1552,7 @@ TEST(TerrainStreamedBake, AFinishedRemakeInFrontOfTheCameraIsTakenBeforeANearerO
     StreamingConfig config;
     config.NormalRemakesTakenPerFrame = 1;
     TileStreamingManager streaming(&pool, config);
-    const Mathematics::Vector3 camera{1.1f * kTileWorld, 50.0f, 0.5f * kTileWorld};
+    const Mathematics::Vector3 camera{1.1f * scene.TileWorld, 50.0f, 0.5f * scene.TileWorld};
     const Mathematics::Vector3 towardTile0{-1.0f, 0.0f, 0.0f};
     for (uint32 update = 0; update < 4u && !BothTilesAre(scene, TileLodState::Full); ++update)
         scene.Stream(streaming, false, camera, towardTile0);
@@ -1545,11 +1578,11 @@ TEST(TerrainStreamedBake, AHeightScaleEditRemakesTheStandInOfAResidentCoarseTile
     // No Full job starts beside the coarse ones, and a camera that jumps every update keeps teleport mode on, which
     // loads coarse only: both tiles stay Coarse.
     config.MaxConcurrentJobs = 2;
-    config.TeleportThreshold = 0.25f * kTileWorld;
+    config.TeleportThreshold = 0.25f * scene.TileWorld;
     TileStreamingManager streaming(&pool, config);
     CameraTeleportWindow teleport(config.TeleportThreshold, config.TeleportFullDetailWait);
-    const Mathematics::Vector3 here{1.0f * kTileWorld, 50.0f, 0.5f * kTileWorld};
-    const Mathematics::Vector3 there{1.5f * kTileWorld, 50.0f, 0.5f * kTileWorld};
+    const Mathematics::Vector3 here{1.0f * scene.TileWorld, 50.0f, 0.5f * scene.TileWorld};
+    const Mathematics::Vector3 there{1.5f * scene.TileWorld, 50.0f, 0.5f * scene.TileWorld};
     uint32 update = 0;
     for (; update < 8u; ++update)
         scene.Stream(streaming, false, update % 2 == 0 ? here : there, Mathematics::Vector3{0.0f, 0.0f, 1.0f},
@@ -1573,11 +1606,11 @@ TEST(TerrainStreamedBake, AHeightScaleEditRemakesTheStandInOfAResidentCoarseTile
     {
         const TerrainTileData& tile = *scene.Tile(coord);
         ASSERT_NE(tile.CoarseStandIn, nullptr);
-        EXPECT_TRUE(tile.CoarseStandIn->Matches(tileRes, kTileWorld, editedScale, tile.HeightfieldVersion))
+        EXPECT_TRUE(tile.CoarseStandIn->Matches(tileRes, scene.TileWorld, editedScale, tile.HeightfieldVersion))
             << "tile (" << coord.X << ", 0) keeps the stand-in of the old height scale";
         EXPECT_TRUE(tile.HeightfieldDirty) << "tile (" << coord.X << ", 0) is not marked for its upload";
         CoarseTileStandIn atTheEditedScale;
-        BuildCoarseTileStandIn(tile.Heightfield(), tileRes, kTileWorld, editedScale, atTheEditedScale);
+        BuildCoarseTileStandIn(tile.Heightfield(), tileRes, scene.TileWorld, editedScale, atTheEditedScale);
         EXPECT_EQ(tile.CoarseStandIn->Normalmap, atTheEditedScale.Normalmap) << "tile (" << coord.X << ", 0)";
     }
 }
@@ -1591,11 +1624,11 @@ TEST(TerrainStreamedBake, AStandInRemadeFromOlderHeightsIsNotApplied)
     JobSystem::WorkStealingThreadPool pool(0);
     StreamingConfig config;
     config.MaxConcurrentJobs = 2;
-    config.TeleportThreshold = 0.25f * kTileWorld;
+    config.TeleportThreshold = 0.25f * scene.TileWorld;
     TileStreamingManager streaming(&pool, config);
     CameraTeleportWindow teleport(config.TeleportThreshold, config.TeleportFullDetailWait);
-    const Mathematics::Vector3 here{1.0f * kTileWorld, 50.0f, 0.5f * kTileWorld};
-    const Mathematics::Vector3 there{1.5f * kTileWorld, 50.0f, 0.5f * kTileWorld};
+    const Mathematics::Vector3 here{1.0f * scene.TileWorld, 50.0f, 0.5f * scene.TileWorld};
+    const Mathematics::Vector3 there{1.5f * scene.TileWorld, 50.0f, 0.5f * scene.TileWorld};
     uint32 update = 0;
     for (; update < 8u; ++update)
         scene.Stream(streaming, false, update % 2 == 0 ? here : there, Mathematics::Vector3{0.0f, 0.0f, 1.0f},
@@ -1626,8 +1659,8 @@ TEST(TerrainStreamedBake, ATerrainWithAHeightScaleOf0IsComposedByItsJobAsTheFram
     RestartTerrainAndSplineServices();
     TiledTerrainConfig config{};
     config.Base = TerrainTests::GeneratedNoiseBase();
-    config.WorldSizeX = 2.0f * kTileWorld;
-    config.WorldSizeZ = kTileWorld;
+    config.WorldSizeX = 2.0f * kSceneTileWorld;
+    config.WorldSizeZ = kSceneTileWorld;
     config.HeightScale = kHeightScale;
     config.SamplesPerMeter = 1.0f;
     const TiledTerrainHandle handle = TerrainService::Get().CreateTiledTerrain(config);
@@ -1635,8 +1668,8 @@ TEST(TerrainStreamedBake, ATerrainWithAHeightScaleOf0IsComposedByItsJobAsTheFram
     ECS::World world;
     EnableTerrainModifierLifecycleEvents(world);
     Components::Terrain terrain{};
-    terrain.SizeX = 2.0f * kTileWorld;
-    terrain.SizeZ = kTileWorld;
+    terrain.SizeX = 2.0f * kSceneTileWorld;
+    terrain.SizeZ = kSceneTileWorld;
     terrain.HeightScale = 0.0f;
     terrain.TiledTerrainHandle = handle.Index;
     terrain.TiledTerrainGeneration = handle.Generation;
@@ -1656,14 +1689,14 @@ TEST(TerrainStreamedBake, ATerrainWithAHeightScaleOf0IsComposedByItsJobAsTheFram
         JobSystem::WorkStealingThreadPool pool(2);
         TileStreamingManager streaming(&pool);
         const std::vector<Mathematics::WorldPosition> cameras{
-            Mathematics::WorldPosition{1.5f * kTileWorld, 50.0f, 0.5f * kTileWorld}};
+            Mathematics::WorldPosition{1.5f * kSceneTileWorld, 50.0f, 0.5f * kSceneTileWorld}};
         const TileComposeTerrainValues zeroScale{.HeightScale = 0.0f, .WorldOriginY = 0.0f};
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
         const TerrainTileData* arrival = nullptr;
         while (!(arrival && arrival->LodState == TileLodState::Full) && std::chrono::steady_clock::now() < deadline)
         {
             streaming.Update(handle, tiled, TerrainService::Get(), cameras, Mathematics::Vector3{0.0f, 0.0f, 1.0f},
-                             4.0f * kTileWorld, 1.0f / 60.0f, zeroScale, true, false);
+                             4.0f * kSceneTileWorld, 1.0f / 60.0f, zeroScale, true, false);
             const auto it = tiled.Tiles.find(coord);
             arrival = it != tiled.Tiles.end() ? it->second.get() : nullptr;
         }
@@ -1916,16 +1949,16 @@ TEST(TerrainStreamedBake, TheColorMapComposesATileThatTurnsFullComposedInTheNext
 {
     StreamedScene scene(true);
     JobSystem::WorkStealingThreadPool pool(0);
-    TileStreamingManager streaming(&pool);
+    TileStreamingManager streaming(&pool, TerrainTests::StreamingConfigBoundByTilesOnly());
     const TileCoord coord{1, 0};
     scene.Stream(streaming);
     scene.Stream(streaming);
     const TerrainTileData& tile = *scene.Tile(coord);
     ASSERT_EQ(tile.LodState, TileLodState::Full);
     ASSERT_TRUE(tile.ModifiersApplied);
-    EXPECT_TRUE(tile.SplatColorDirtyFull);
+    EXPECT_TRUE(tile.SplatColorDirty.Whole);
     TickAndSwap(scene.World, scene.System);
-    EXPECT_FALSE(tile.SplatColorDirtyFull) << "the colour map did not compose the tile's splat";
+    EXPECT_FALSE(tile.SplatColorDirty.Whole) << "the colour map did not compose the tile's splat";
     EXPECT_EQ(tile.ColorMap.Width, tile.SplatmapWidth);
 }
 
@@ -1933,7 +1966,7 @@ TEST(TerrainStreamedBake, TheColorMapComposesATileThatTurnsFullComposedInTheNext
 // turns Full composed by the jobs of its return (cases 4 and 26).
 TEST(TerrainStreamedBake, ATileEvictedWhileItsComposingJobRunsTakesTheJobOfItsReturn)
 {
-    StreamedScene scene(true);
+    StreamedScene scene(true, kTileWorld);
     JobSystem::WorkStealingThreadPool pool(2);
     TileStreamingManager streaming(&pool);
     const TileCoord coord{1, 0};
@@ -1968,9 +2001,9 @@ TEST(TerrainStreamedBake, ATileEvictedWhileItsComposingJobRunsTakesTheJobOfItsRe
 // the new set's tile streams in from its own jobs, never from the old set's result (case 12).
 TEST(TerrainStreamedBake, ASetMadeAgainInItsSlotTakesNoResultOfTheOldSet)
 {
-    StreamedScene scene(true);
+    StreamedScene scene(true, kTileWorld);
     JobSystem::WorkStealingThreadPool pool(0);
-    TileStreamingManager streaming(&pool);
+    TileStreamingManager streaming(&pool, TerrainTests::StreamingConfigBoundByTilesOnly());
     const TileCoord coord{1, 0};
     scene.Stream(streaming);
     const TiledTerrainHandle oldSet = scene.Handle;
@@ -2000,7 +2033,7 @@ TEST(TerrainStreamedBake, ARetiringSetsArrivalComposesNothing)
 {
     StreamedScene scene(true);
     JobSystem::WorkStealingThreadPool pool(0);
-    TileStreamingManager streaming(&pool);
+    TileStreamingManager streaming(&pool, TerrainTests::StreamingConfigBoundByTilesOnly());
     const TileCoord coord{1, 0};
     scene.Stream(streaming);
     scene.Stream(streaming, false);
@@ -2031,7 +2064,7 @@ TEST(TerrainStreamedBake, ADabOnAZoneDuringAComposingJobEndsInTheTile)
     zone.PayloadRef.Set(payload);
     scene.World.AddComponentImmediate<Components::TerrainSculptZone>(zoneEntity, zone);
     Components::WorldTransform zoneTransform{};
-    zoneTransform.Position = Mathematics::WorldPosition{1.5 * kTileWorld, 0.0, 0.5 * kTileWorld};
+    zoneTransform.Position = Mathematics::WorldPosition{1.5 * scene.TileWorld, 0.0, 0.5 * scene.TileWorld};
     scene.World.AddComponentImmediate<Components::WorldTransform>(zoneEntity, zoneTransform);
     TickAndSwap(scene.World, scene.System);
     ASSERT_NE(scene.Tiled->GatheredModifierStack, nullptr);
@@ -2070,9 +2103,9 @@ TEST(TerrainStreamedBake, ADabOnAZoneDuringAComposingJobEndsInTheTile)
 // tile's heights during its job; the test writes them through the tile, as a GPU height readback does.
 TEST(TerrainStreamedBake, AHeightWriteOnACoarseTileDuringItsFullJobLeavesTheTileToTheFrameBake)
 {
-    StreamedScene scene(true);
+    StreamedScene scene(true, kTileWorld);
     JobSystem::WorkStealingThreadPool pool(0);
-    TileStreamingManager streaming(&pool);
+    TileStreamingManager streaming(&pool, TerrainTests::StreamingConfigBoundByTilesOnly());
     const TileCoord coord{1, 0};
     scene.Stream(streaming);
     ASSERT_NE(scene.Tile(coord), nullptr);
@@ -2099,7 +2132,7 @@ TEST(TerrainStreamedBake, AWholeUploadMarkKeepsTheFullJobsResultAndTakesTheWhole
 {
     StreamedScene scene(true);
     JobSystem::WorkStealingThreadPool pool(0);
-    TileStreamingManager streaming(&pool);
+    TileStreamingManager streaming(&pool, TerrainTests::StreamingConfigBoundByTilesOnly());
     const TileCoord coord{1, 0};
     scene.Stream(streaming);
     ASSERT_NE(scene.Tile(coord), nullptr);
@@ -2128,7 +2161,7 @@ TEST(TerrainStreamedBake, AComposedArrivalWidensTheSetsHeightRangeToTheComposedT
     scene.World.GetComponentForWrite<Components::TerrainFlattenEffect>(scene.Authored.Area)->TargetHeight = 200.0f;
     TickAndSwap(scene.World, scene.System);
     JobSystem::WorkStealingThreadPool pool(0);
-    TileStreamingManager streaming(&pool);
+    TileStreamingManager streaming(&pool, TerrainTests::StreamingConfigBoundByTilesOnly());
     const TileCoord coord{1, 0};
     scene.Stream(streaming);
     ASSERT_NE(scene.Tile(coord), nullptr);
@@ -2146,7 +2179,7 @@ TEST(TerrainStreamedBake, AComposedArrivalWidensTheSetsHeightRangeToTheComposedT
 // It is not shown: teleport mode loads coarse only. On a pool with no worker the result waits for the next update.
 TEST(TerrainStreamedBake, AFullResultThatTeleportModeGaveUpIsNotShown)
 {
-    StreamedScene scene(true);
+    StreamedScene scene(true, kTileWorld);
     JobSystem::WorkStealingThreadPool pool(0);
     TileStreamingManager streaming(&pool);
     CameraTeleportWindow teleport(streaming.GetConfig().TeleportThreshold,
@@ -2348,7 +2381,7 @@ TEST(TerrainStreamedBake, AResultThatTeleportModeGaveUpFreesOneSlotWhileAnotherG
 namespace
 {
 
-// A flatten to 30 m whose footprint stops half a meter before the seam at x = kTileWorld: a step one sample before
+// A flatten to 30 m whose footprint stops half a meter before the seam at x = kSceneTileWorld: a step one sample before
 // the seam, which the slope and the border box of tile (1, 0)'s first column read.
 void AddFlattenBesideTheSeam(ECS::World& world)
 {
@@ -2359,8 +2392,8 @@ void AddFlattenBesideTheSeam(ECS::World& world)
     volume.Falloff = 0.5f;
     world.AddComponentImmediate(entity, volume);
     Components::WorldTransform transform{};
-    transform.Position.X = kTileWorld - 11.0f;
-    transform.Position.Z = 300.0f;
+    transform.Position.X = kSceneTileWorld - 11.0f;
+    transform.Position.Z = 128.0f;
     world.AddComponentImmediate(entity, transform);
     Components::TerrainFlattenEffect flatten{};
     flatten.TargetHeight = 30.0f;
@@ -2393,8 +2426,8 @@ SeamTileBake BakeSeamTile(SeamBake mode)
     auto& svc = TerrainService::Get();
     TiledTerrainConfig config{};
     config.Base = TerrainTests::GeneratedNoiseBase();
-    config.WorldSizeX = 2.0f * kTileWorld;
-    config.WorldSizeZ = kTileWorld;
+    config.WorldSizeX = 2.0f * kSceneTileWorld;
+    config.WorldSizeZ = kSceneTileWorld;
     config.HeightScale = kHeightScale;
     config.SamplesPerMeter = 1.0f;
     const TiledTerrainHandle handle = svc.CreateTiledTerrain(config);
@@ -2474,8 +2507,8 @@ std::vector<float32> FullBakeHeightsUnderARulesRow(float32 scale)
     auto& svc = TerrainService::Get();
     TiledTerrainConfig config{};
     config.Base = TerrainTests::GeneratedNoiseBase();
-    config.WorldSizeX = 2.0f * kTileWorld;
-    config.WorldSizeZ = kTileWorld;
+    config.WorldSizeX = 2.0f * kSceneTileWorld;
+    config.WorldSizeZ = kSceneTileWorld;
     config.HeightScale = kHeightScale;
     config.SamplesPerMeter = 1.0f;
     const TiledTerrainHandle handle = svc.CreateTiledTerrain(config);
@@ -2487,8 +2520,8 @@ std::vector<float32> FullBakeHeightsUnderARulesRow(float32 scale)
     ECS::World world;
     EnableTerrainModifierLifecycleEvents(world);
     Components::Terrain terrain{};
-    terrain.SizeX = 2.0f * kTileWorld;
-    terrain.SizeZ = kTileWorld;
+    terrain.SizeX = 2.0f * kSceneTileWorld;
+    terrain.SizeZ = kSceneTileWorld;
     terrain.HeightScale = scale;
     terrain.TiledTerrainHandle = handle.Index;
     terrain.TiledTerrainGeneration = handle.Generation;
@@ -2640,7 +2673,7 @@ TEST(TerrainStreamedBake, DestroyingTheStreamingManagerStopsARunningFullComposeA
     // The scene's first modifier update composes the base's rows for the terrain's height range: let it run through,
     // then count and hold only the rows of the streaming job.
     std::atomic<bool> release{true};
-    StreamedScene scene(true, false, RowCountingFunctionBase(rows, composing, &release));
+    StreamedScene scene(true, kSceneTileWorld, false, RowCountingFunctionBase(rows, composing, &release));
     ASSERT_NE(scene.Tiled->GatheredModifierStack, nullptr);
     rows.store(0);
     composing.store(false);
@@ -2688,11 +2721,11 @@ TEST(TerrainStreamedBakeDeathTest, AStreamingUpdateWithValuesThatNoCallerFilledA
     JobSystem::WorkStealingThreadPool pool(0);
     TileStreamingManager streaming(&pool);
     const std::vector<Mathematics::WorldPosition> cameras{
-        Mathematics::WorldPosition{1.5f * kTileWorld, 50.0f, 0.5f * kTileWorld}};
+        Mathematics::WorldPosition::FromVector3(scene.OverTile1())};
     const TileComposeTerrainValues unfilled{.WorldOriginY = 0.0f};
     EXPECT_DEATH(streaming.Update(scene.Handle, *scene.Tiled, TerrainService::Get(), cameras,
-                                  Mathematics::Vector3{0.0f, 0.0f, 1.0f}, 4.0f * kTileWorld, 1.0f / 60.0f, unfilled,
-                                  true, false),
+                                  Mathematics::Vector3{0.0f, 0.0f, 1.0f}, 4.0f * scene.TileWorld, 1.0f / 60.0f,
+                                  unfilled, true, false),
                  "TileStreamingManager::Update needs compose values");
 }
 #endif
@@ -2707,13 +2740,13 @@ TEST(TerrainStreamedBake, AStreamingUpdateWithValuesThatNoCallerFilledStreamsThe
     JobSystem::WorkStealingThreadPool pool(0);
     TileStreamingManager streaming(&pool);
     const std::vector<Mathematics::WorldPosition> cameras{
-        Mathematics::WorldPosition{1.5f * kTileWorld, 50.0f, 0.5f * kTileWorld}};
+        Mathematics::WorldPosition::FromVector3(scene.OverTile1())};
     const TileComposeTerrainValues unfilled{.WorldOriginY = 0.0f};
     const TileCoord coord{1, 0};
     for (uint32 update = 0; update < 4u && !(scene.Tile(coord) && scene.Tile(coord)->LodState == TileLodState::Full);
          ++update)
         streaming.Update(scene.Handle, *scene.Tiled, TerrainService::Get(), cameras,
-                         Mathematics::Vector3{0.0f, 0.0f, 1.0f}, 4.0f * kTileWorld, 1.0f / 60.0f, unfilled, true,
+                         Mathematics::Vector3{0.0f, 0.0f, 1.0f}, 4.0f * scene.TileWorld, 1.0f / 60.0f, unfilled, true,
                          false);
     ASSERT_NE(scene.Tile(coord), nullptr);
     ASSERT_EQ(scene.Tile(coord)->LodState, TileLodState::Full);

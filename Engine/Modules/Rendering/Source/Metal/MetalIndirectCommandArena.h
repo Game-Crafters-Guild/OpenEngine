@@ -30,7 +30,7 @@ class MetalIndirectCommandArena
   public:
     struct CommandRange
     {
-        MTL::IndirectCommandBuffer* CommandBuffer = nullptr; // nullptr when allocation failed
+        MTL::IndirectCommandBuffer* CommandBuffer = nullptr; // nullptr when every reserved page is full
         uint32_t FirstCommand = 0;
         uint32_t CommandCount = 0;
     };
@@ -43,22 +43,26 @@ class MetalIndirectCommandArena
         uint64_t GpuAddress = 0;
     };
 
-    explicit MetalIndirectCommandArena(MetalIndirectCountResources& resources);
+    MetalIndirectCommandArena(MetalIndirectCountResources& resources, NS::SharedPtr<MTL::ResidencySet> residency);
     ~MetalIndirectCommandArena();
 
     MetalIndirectCommandArena(const MetalIndirectCommandArena&) = delete;
     MetalIndirectCommandArena& operator=(const MetalIndirectCommandArena&) = delete;
 
-    // Between one and `count` consecutive commands in one page: what is left of the current page, else a new
-    // or reused page. Grows the arena when needed. After Metal refuses a page, no new page of that kind is
-    // tried until ReuseCommands or Reset.
+    // Makes command pages until they hold `commands` commands, or until Metal refuses one. Call it while no
+    // encoder that writes to or executes this arena's commands has been created since ReuseCommands or Reset.
+    void ReserveCommands(uint32_t commands);
+    // Between one and `count` consecutive commands in one reserved page, or no command buffer when every
+    // reserved page is full.
     CommandRange AllocateCommands(uint32_t count);
-    // Makes every command page free again for the next pass and clears both
-    // refusals.
+    // Makes every command page free again for the next pass and clears the
+    // upload page refusal.
     void ReuseCommands();
-    // `bytes` of 16-byte-aligned shared memory; grows the arena as
-    // AllocateCommands does.
+    // `bytes` of 16-byte-aligned shared memory; grows the arena when needed. After Metal refuses a page, no
+    // new one is tried until ReuseCommands or Reset.
     UploadRange AllocateUpload(size_t bytes);
+    // Attach after the last allocation. No other command buffer can change this set until Reset.
+    void BindResidency(MTL::CommandBuffer* buffer);
     // Makes every page free again for reuse. Call it only after the GPU finishes with the arena.
     void Reset();
 
@@ -76,12 +80,13 @@ class MetalIndirectCommandArena
     };
 
     MetalIndirectCountResources& m_Resources;
+    NS::SharedPtr<MTL::ResidencySet> m_ResidencySet;
+    bool m_PagesAdded = false;
     std::vector<CommandPage> m_CommandPages;
     size_t m_CurrentCommandPage = 0;
     std::vector<UploadPage> m_UploadPages;
     size_t m_CurrentUploadPage = 0;
-    // Metal refused a page of this kind in this pass: no new one is tried.
-    bool m_CommandPageRefused = false;
+    // Metal refused an upload page in this pass: no new one is tried.
     bool m_UploadPageRefused = false;
 };
 

@@ -43,6 +43,18 @@ SkyEnvironment.TimeOfDayHours = 12
 SkyEnvironment.Latitude = 0
 Name.value = "Sky Environment"
 
+[entity id="wind"]
+Name.value = "Wind"
+Transform.position = (0, 0, 0)
+Transform.scale = (1, 1, 1)
+WindVolume.isGlobal = true
+WindVolume.direction = (-0.8011436, 0, -0.5984721)
+WindVolume.speed = 8
+WindVolume.turbulence = 0.35932204
+WindVolume.gustFrequency = 1.125
+WindVolume.gustScale = 20
+WindVolume.gustSeed = 3
+
 [entity id="e_planet"]
 Name.value = "Planet P-50"
 Terrain.terrainAssetType = 0

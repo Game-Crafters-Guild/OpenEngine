@@ -5,6 +5,7 @@
 
 #include "UI/Controls/Mount.h"
 #include "UI/Controls/ScrollView.h"
+#include "UI/HandlerFaultGuard.h"
 #include "UI/Layout/ElementOverrideHelpers.h"
 #include "UI/Layout/YogaLayout.h"
 #include "UI/Parsers/CSSParser.h"
@@ -33,6 +34,7 @@
 #include <cstring>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string_view>
 
 using namespace GameEngine::UIParsing;
@@ -640,9 +642,7 @@ void UIManager::ResetRetainedYogaTree()
     // Invalidate the FocusOrder skip gate. It compares against the
     // structure-change generation captured on the last run and would
     // otherwise wrongly reuse a stale m_FocusOrder vector against a fresh
-    // ctx.nodes population on the first post-reset frame. (The matching
-    // IndicesAndClips skip gate retired in Stage 7 step 7.2 alongside
-    // RebuildNodeIndices.)
+    // ctx.nodes population on the first post-reset frame.
     m_FocusOrderPrimed = false;
 }
 
@@ -1115,9 +1115,12 @@ UIParsing::ElementState UIManager::BuildCascadeElementState(UIElement* el) const
     st.FocusVisible = st.Focus && m_FocusViaKeyboard;
     // Stage 5 Block D: :focus-within is true for the focused element and all
     // its ancestors. The chain is precomputed by RebuildFocusWithinChain at
-    // Update entry; this is an O(1) hash lookup.
-    st.FocusWithin = m_FocusWithinChain.count(el) > 0;
-    st.Active = m_MouseDown && (m_MouseCaptured ? (el == m_CaptureElement) : (el == m_Hovered));
+    // Update entry; it is one path to the root, so the search is short.
+    st.FocusWithin =
+        std::find(m_FocusWithinChain.begin(), m_FocusWithinChain.end(), el) != m_FocusWithinChain.end();
+    st.Active = m_MouseDown &&
+                (m_MouseCaptured ? (m_CaptureInstanceId != 0 && el->GetInstanceId() == m_CaptureInstanceId)
+                                 : (el == m_Hovered));
     // Stage 5 Block C: copy the element's active custom-state ids into the
     // cascade's ElementState. MatchesSelectorChain looks up custom :my-state
     // selectors via ResolvedCustomNameId in this set.
@@ -1422,6 +1425,7 @@ void UIManager::ReResolvePseudoStateElement(UIElement* el)
             inheritedBefore.FontVariant != after.FontVariant ||
             inheritedBefore.FontFamily != after.FontFamily ||
             inheritedBefore.TextAlign != after.TextAlign ||
+            inheritedBefore.TextAlignSpecified != after.TextAlignSpecified ||
             inheritedBefore.WordBreak != after.WordBreak ||
             inheritedBefore.OverflowWrap != after.OverflowWrap ||
             inheritedBefore.WhiteSpace != after.WhiteSpace ||
@@ -1576,7 +1580,7 @@ bool UIManager::EvaluateSubtreeSkipGate(UIElement* el, const YogaBuildItem& item
         isDisplayNone &&
         retained->PrevDisplayModeNone;
 
-    if ((subtreeIsCleanVisible || subtreeIsCleanStableNone) && m_SubtreeSkipEnabled)
+    if (subtreeIsCleanVisible || subtreeIsCleanStableNone)
     {
         if (ctx.profEnabled && ctx.prof)
             ++ctx.prof->SubtreeFastPathHits;
@@ -1873,7 +1877,7 @@ BuiltNode UIManager::ApplyElementBuild(UIElement* el, const ResolvedStyle* paren
     // display:none ↔ visible transitions change ctx.nodes size
     // (descendants appear/disappear via the display:none early-return
     // branch below) without ChildrenDirty firing. Bump the structure
-    // counter here so downstream skip gates (indicesAndClips) know the
+    // counter here so the focus-order skip gate knows the
     // node list changed. `cs` holds the currently-resolved style (whether
     // cascade ran this frame via needCascade above, or was inherited from
     // a prior frame) — either way it's the right value to compare.
@@ -2518,7 +2522,12 @@ bool UIManager::FlushScrollCallbacks(UpdateContext& ctx)
     {
         if (!sv)
             continue;
-        if (sv->FlushPendingScrollChanged())
+        // A callback that throws has taken its pending offsets and may have changed the tree,
+        // so it counts as flushed.
+        bool flushed = true;
+        UI::InvokeHandlerGuarded(UI::HandlerSite{"scroll callback", sv},
+                                 [sv, &flushed] { flushed = sv->FlushPendingScrollChanged(); });
+        if (flushed)
             anyFlushed = true;
     }
     return anyFlushed;
@@ -2803,6 +2812,40 @@ bool UIManager::ApplyScrollTransforms(UpdateContext& ctx)
 
 namespace
 {
+// The visual style that a text element's measure reads (BuildYogaRecursive sets it on the TextMeasureCtx). The
+// layout inputs do not hold it, so a restyle that changes only these values must rebuild the measure context.
+struct TextMeasureStyle
+{
+    WhiteSpace WhiteSpace = GameEngine::WhiteSpace::Normal;
+    WordBreak WordBreak = GameEngine::WordBreak::Normal;
+    OverflowWrap OverflowWrap = GameEngine::OverflowWrap::Normal;
+    float FontSize = 0.0f;
+    float LineHeight = 0.0f;
+    float LetterSpacing = 0.0f;
+    int FontWeight = 0;
+    FontStyle FontStyle = GameEngine::FontStyle::Normal;
+    FontVariant FontVariant = GameEngine::FontVariant::Normal;
+    std::shared_ptr<const std::vector<std::string>> FontFamily;
+
+    explicit TextMeasureStyle(const VisualStyle& visual)
+        : WhiteSpace(visual.WhiteSpace), WordBreak(visual.WordBreak), OverflowWrap(visual.OverflowWrap),
+          FontSize(visual.FontSize), LineHeight(visual.LineHeight), LetterSpacing(visual.LetterSpacing),
+          FontWeight(visual.FontWeight), FontStyle(visual.FontStyle), FontVariant(visual.FontVariant),
+          FontFamily(visual.FontFamily)
+    {
+    }
+
+    bool operator==(const TextMeasureStyle& other) const
+    {
+        const bool sameFamily = FontFamily == other.FontFamily ||
+                                (FontFamily && other.FontFamily && *FontFamily == *other.FontFamily);
+        return sameFamily && WhiteSpace == other.WhiteSpace && WordBreak == other.WordBreak &&
+               OverflowWrap == other.OverflowWrap && FontSize == other.FontSize && LineHeight == other.LineHeight &&
+               LetterSpacing == other.LetterSpacing && FontWeight == other.FontWeight &&
+               FontStyle == other.FontStyle && FontVariant == other.FontVariant;
+    }
+};
+
 // Walks visible subtrees pre-order and visits display:none elements whose own style or
 // layout override changed, without descending into hidden subtrees. Stops the walk once
 // visit returns true.
@@ -2886,6 +2929,9 @@ void UIManager::ConvergePostLayout(YGNodeRef& rootNode, UpdateContext& ctx)
             {
                 const bool wasDisplayNone =
                     (el->GetResolvedStyle().Layout.DisplayMode == DisplayMode::None);
+                std::optional<TextMeasureStyle> textBefore;
+                if (el->GetTextMeasurable())
+                    textBefore.emplace(el->GetResolvedStyle().Visual);
 
                 const ResolvedStyle* parentStyle = nullptr;
                 if (UIElement* dfsParent = el->GetDfsParent())
@@ -2944,6 +2990,15 @@ void UIManager::ConvergePostLayout(YGNodeRef& rootNode, UpdateContext& ctx)
                 // Coming out of display:none: BuildYogaRecursive pruned this subtree
                 // while hidden, so escalate to the rebuild to attach and cascade it.
                 if (wasDisplayNone)
+                {
+                    el->MarkDirty(UIElement::LayoutDirty);
+                    res.needsRebuildYogaTree = true;
+                    return true;
+                }
+
+                // A text element whose restyle changed how its text measures (a wrap mode, a font) gets a new
+                // measure context only from a build walk, so escalate to the rebuild.
+                if (textBefore && !(TextMeasureStyle(cs2.Visual) == *textBefore))
                 {
                     el->MarkDirty(UIElement::LayoutDirty);
                     res.needsRebuildYogaTree = true;
@@ -3104,90 +3159,6 @@ void UIManager::ConvergePostLayout(YGNodeRef& rootNode, UpdateContext& ctx)
         if (pass + 1 < kMaxConvergePasses)
             (void)ConsumeRelayoutRequest();
     }
-
-    // After post-layout convergence, auto-size absolutely positioned
-    // containers based on their children when they use auto width and/or
-    // height. Lets popups (dropdowns) sized position:absolute with auto
-    // dimensions naturally fit their options. Children must already have
-    // their rects committed (post-order ensures this).
-    walkPostOrderVisible(walkPostOrderVisible, m_Root.get(), [](UIElement* el) {
-        const ResolvedStyle& cs = el->GetResolvedStyle();
-        if (cs.Layout.PositionType != PositionType::Absolute)
-            return;
-        const bool widthAuto = (cs.Layout.Width.Unit == StyleLength::UnitType::Auto);
-        const bool heightAuto = (cs.Layout.Height.Unit == StyleLength::UnitType::Auto);
-        if (!widthAuto && !heightAuto)
-            return;
-        float baseX = el->GetLayoutX();
-        float baseY = el->GetLayoutY();
-        float curW = el->GetLayoutWidth();
-        float curH = el->GetLayoutHeight();
-        float maxRight = baseX;
-        float maxBottom = baseY;
-        bool foundChild = false;
-        for (const auto& ch : el->GetChildren())
-        {
-            if (!ch)
-                continue;
-            // display:none children keep their last committed rect
-            // (CommitLayoutRects skips them, Yoga doesn't solve them), so a
-            // hidden child must not hold the container open at its old size.
-            if (ch->GetResolvedStyle().Layout.DisplayMode == DisplayMode::None)
-                continue;
-            float cw = ch->GetLayoutWidth();
-            float chH = ch->GetLayoutHeight();
-            if (cw <= 0.0f || chH <= 0.0f)
-                continue;
-            // Trailing margins belong to the content extent: a child with
-            // `margin: 0 5px` must not sit 5px from the left edge but flush
-            // against the right (the row-hover asymmetry this fixes). Percent
-            // and auto margins carry bare numbers/zeros here — count only
-            // resolved px edges.
-            const auto& chLayout = ch->GetResolvedStyle().Layout;
-            const float marginRight =
-                (!chLayout.MarginIsPercent.Right && !chLayout.MarginIsAuto.Right)
-                    ? chLayout.Margin.Right : 0.0f;
-            const float marginBottom =
-                (!chLayout.MarginIsPercent.Bottom && !chLayout.MarginIsAuto.Bottom)
-                    ? chLayout.Margin.Bottom : 0.0f;
-            float cx1 = ch->GetLayoutX() + cw + marginRight;
-            float cy1 = ch->GetLayoutY() + chH + marginBottom;
-            if (!foundChild)
-            {
-                maxRight = cx1;
-                maxBottom = cy1;
-                foundChild = true;
-            }
-            else
-            {
-                if (cx1 > maxRight)
-                    maxRight = cx1;
-                if (cy1 > maxBottom)
-                    maxBottom = cy1;
-            }
-        }
-        if (!foundChild)
-            return;
-        // baseX/baseY are the container's BORDER-box origin and the children
-        // are inset from it by border AND padding, so the size being built here
-        // is a border box and both trailing insets belong in it. Padding alone
-        // leaves the box one border-width short on each of the two edges.
-        // The trailing padding is the LAYOUT-resolved one — the leading inset
-        // baked into the children's positions came from the same solve, and
-        // `cs.Layout.Padding` would hand back a bare `10` for `padding: 10%`.
-        const Box4& resolvedPadding = el->GetLayoutPadding();
-        float newW = curW;
-        float newH = curH;
-        if (widthAuto)
-            newW = std::max(0.0f, maxRight - baseX + resolvedPadding.Right +
-                                      cs.Layout.BorderWidth.Right);
-        if (heightAuto)
-            newH = std::max(0.0f, maxBottom - baseY + resolvedPadding.Bottom +
-                                      cs.Layout.BorderWidth.Bottom);
-        if (newW <= 0.0f && newH <= 0.0f)
-            return;
-        UILayoutAccess::SetLastLayoutRect(*el, baseX, baseY, newW, newH);
-    });
 }
 
 #if defined(GE_HAVE_YOGA) && GE_HAVE_YOGA

@@ -6,6 +6,8 @@
 #include "Editor/Registries/EditorModuleRegistries.h"
 #include "Editor/Settings/EditorSettingsRegistry.h"
 #include "Editor/Settings/SettingsTreeDataProvider.h"
+#include "EngineLogCapture.h"
+#include "Logger/Logger.h"
 #include "Panels/SettingsPanel.h"
 
 #include <gtest/gtest.h>
@@ -86,6 +88,42 @@ FlatSet<TreeId> SetOf(std::initializer_list<TreeId> ids)
 std::vector<TreeId> IdsOf(const FlatSet<TreeId>& set)
 {
     return {set.begin(), set.end()};
+}
+
+class ScopedModulePurge
+{
+  public:
+    ScopedModulePurge(std::string_view moduleId, std::uint64_t generation)
+        : m_ModuleId(moduleId)
+        , m_Generation(generation)
+    {
+        GameEngine::ECS::SetActiveRegistrationModule(m_ModuleId, m_Generation);
+    }
+
+    ~ScopedModulePurge()
+    {
+        GameEngine::ECS::ClearActiveRegistrationModule();
+        EditorModuleRegistries::PurgeModuleRegistrations(m_ModuleId, m_Generation);
+    }
+
+    ScopedModulePurge(const ScopedModulePurge&) = delete;
+    ScopedModulePurge& operator=(const ScopedModulePurge&) = delete;
+
+  private:
+    std::string m_ModuleId;
+    std::uint64_t m_Generation = 0;
+};
+
+std::vector<std::string> CycleWarningsIn(const std::vector<Logger::LogMessage>& records)
+{
+    std::vector<std::string> warnings;
+    for (const Logger::LogMessage& record : records)
+    {
+        if (record.Level == Logger::LogLevel::Warning &&
+            record.Message.find("SettingsTreeDataProvider") != std::string::npos)
+            warnings.push_back(record.Message);
+    }
+    return warnings;
 }
 
 } // namespace
@@ -210,4 +248,243 @@ TEST(SettingsTreeDataProviderTest, RefreshShowsRegisteredAndRemovedPages)
     EXPECT_TRUE(ChildrenOf(provider, host).empty());
     EXPECT_FALSE(provider.IsExpandable(host));
     EXPECT_EQ(ChildLabeled(provider, user, "Stp Refresh Page"), 0u);
+}
+
+// ResolvePageId and ListPageIds expose built-in and registered pages without
+// duplicates; a registered page with a built-in id wins cleanly on migration.
+TEST(SettingsTreeDataProviderTest, ResolveAndListPageIdsCoverBuiltInAndRegisteredPages)
+{
+    EXPECT_EQ(SettingsTreeDataProvider::ResolvePageId("tags"), SettingsCategory::Tags);
+    EXPECT_EQ(SettingsTreeDataProvider::ResolvePageId("sceneView"), SettingsCategory::Camera);
+    EXPECT_EQ(SettingsTreeDataProvider::ResolvePageId("ui.appearance"), SettingsCategory::UIAppearance);
+    EXPECT_EQ(SettingsTreeDataProvider::ResolvePageId("performance"), SettingsCategory::Performance);
+    EXPECT_FALSE(SettingsTreeDataProvider::ResolvePageId("").has_value());
+    EXPECT_FALSE(SettingsTreeDataProvider::ResolvePageId("noSuchPage").has_value());
+
+    {
+        const ScopedModulePurge module("StpPageIdTestModule", 1);
+        RegisterPage("stpUniquePage", "Stp Unique Page", SettingsCategoryGroup::UserSettings);
+        RegisterPage("tags", "Migrated Tags", SettingsCategoryGroup::ProjectSettings);
+
+        const std::vector<std::string> ids = SettingsTreeDataProvider::ListPageIds();
+        EXPECT_TRUE(std::is_sorted(ids.begin(), ids.end()));
+        EXPECT_EQ(std::adjacent_find(ids.begin(), ids.end()), ids.end());
+        EXPECT_NE(std::find(ids.begin(), ids.end(), "tags"), ids.end());
+        EXPECT_NE(std::find(ids.begin(), ids.end(), "stpUniquePage"), ids.end());
+
+        const auto migratedTags = SettingsTreeDataProvider::ResolvePageId("tags");
+        ASSERT_TRUE(migratedTags.has_value());
+        EXPECT_TRUE(GameEngine::IsRegistrySettingsCategory(*migratedTags));
+    }
+
+    EXPECT_EQ(SettingsTreeDataProvider::ResolvePageId("tags"), SettingsCategory::Tags);
+    EXPECT_FALSE(SettingsTreeDataProvider::ResolvePageId("stpUniquePage").has_value());
+}
+
+// GetAncestorIdsToExpandForNodes refreshes dynamic nodes so late-registered
+// sub-pages expand both their registered parent and their group root.
+TEST(SettingsTreeDataProviderTest, ExpandForNodesCoversLateRegisteredSubPageAndPerformance)
+{
+    const SettingsTreeDataProvider provider;
+
+    EXPECT_EQ(IdsOf(provider.GetAncestorIdsToExpandForNodes(SetOf({Id(SettingsCategory::Performance)}))),
+              IdsOf(SetOf({Id(SettingsCategory::UserSettings)})));
+
+    const ScopedModulePurge module("StpExpandLateSubPageModule", 1);
+    RegisterPage("stpExpandHost", "Stp Expand Host", SettingsCategoryGroup::ProjectSettings);
+    RegisterPage("stpExpandSub", "Stp Expand Sub", SettingsCategoryGroup::ProjectSettings, "stpExpandHost");
+
+    const auto host = SettingsTreeDataProvider::ResolvePageId("stpExpandHost");
+    const auto sub = SettingsTreeDataProvider::ResolvePageId("stpExpandSub");
+    ASSERT_TRUE(host.has_value());
+    ASSERT_TRUE(sub.has_value());
+    EXPECT_EQ(IdsOf(provider.GetAncestorIdsToExpandForNodes(SetOf({Id(*sub)}))),
+              IdsOf(SetOf({Id(SettingsCategory::ProjectSettings), Id(*host)})));
+}
+
+// A cyclic ParentCategoryId chain terminates cleanly and logs one warning per cycle per
+// provider naming only the cyclic page ids.
+TEST(SettingsTreeDataProviderTest, ExpandForNodesTerminatesOnParentCycle)
+{
+    const SettingsTreeDataProvider provider;
+    {
+        const ScopedModulePurge module("StpExpandCycleModule", 1);
+        RegisterPage("stpCycleA", "Stp Cycle A", SettingsCategoryGroup::ProjectSettings, "stpCycleB");
+        RegisterPage("stpCycleB", "Stp Cycle B", SettingsCategoryGroup::ProjectSettings, "stpCycleA");
+        RegisterPage("stpCycleChild", "Stp Cycle Child", SettingsCategoryGroup::ProjectSettings, "stpCycleA");
+
+        RegisterPage("stpTriCycleA", "Stp Tri Cycle A", SettingsCategoryGroup::ProjectSettings, "stpTriCycleB");
+        RegisterPage("stpTriCycleB", "Stp Tri Cycle B", SettingsCategoryGroup::ProjectSettings, "stpTriCycleC");
+        RegisterPage("stpTriCycleC", "Stp Tri Cycle C", SettingsCategoryGroup::ProjectSettings, "stpTriCycleA");
+        RegisterPage("stpTriCycleMid", "Stp Tri Cycle Mid", SettingsCategoryGroup::ProjectSettings, "stpTriCycleA");
+        RegisterPage("stpTriCycleLeaf", "Stp Tri Cycle Leaf", SettingsCategoryGroup::ProjectSettings, "stpTriCycleMid");
+
+        const auto cycleA = SettingsTreeDataProvider::ResolvePageId("stpCycleA");
+        const auto cycleB = SettingsTreeDataProvider::ResolvePageId("stpCycleB");
+        const auto cycleChild = SettingsTreeDataProvider::ResolvePageId("stpCycleChild");
+        const auto triCycleA = SettingsTreeDataProvider::ResolvePageId("stpTriCycleA");
+        const auto triCycleB = SettingsTreeDataProvider::ResolvePageId("stpTriCycleB");
+        const auto triCycleC = SettingsTreeDataProvider::ResolvePageId("stpTriCycleC");
+        const auto triCycleMid = SettingsTreeDataProvider::ResolvePageId("stpTriCycleMid");
+        const auto triCycleLeaf = SettingsTreeDataProvider::ResolvePageId("stpTriCycleLeaf");
+        ASSERT_TRUE(cycleA.has_value());
+        ASSERT_TRUE(cycleB.has_value());
+        ASSERT_TRUE(cycleChild.has_value());
+        ASSERT_TRUE(triCycleA.has_value());
+        ASSERT_TRUE(triCycleB.has_value());
+        ASSERT_TRUE(triCycleC.has_value());
+        ASSERT_TRUE(triCycleMid.has_value());
+        ASSERT_TRUE(triCycleLeaf.has_value());
+
+        {
+            std::vector<Logger::LogMessage> records;
+            const GameEngine::TestLog::ScopedEngineLogCapture capture(&records, Logger::LogLevel::Warning);
+
+            EXPECT_EQ(IdsOf(provider.GetAncestorIdsToExpandForNodes(SetOf({Id(*cycleA)}))),
+                      IdsOf(SetOf({Id(*cycleA), Id(*cycleB)})));
+            Logger::Log::Flush();
+            const std::vector<std::string> firstWarnings = CycleWarningsIn(records);
+            ASSERT_EQ(firstWarnings.size(), 1u);
+            EXPECT_NE(firstWarnings[0].find("stpCycleA"), std::string::npos);
+            EXPECT_NE(firstWarnings[0].find("stpCycleB"), std::string::npos);
+
+            // Repeated walks through the same cycle on one provider emit no new warnings.
+            EXPECT_EQ(IdsOf(provider.GetAncestorIdsToExpandForNodes(SetOf({Id(*cycleA), Id(*cycleB)}))),
+                      IdsOf(SetOf({Id(*cycleA), Id(*cycleB)})));
+            Logger::Log::Flush();
+            EXPECT_EQ(CycleWarningsIn(records).size(), 1u);
+
+            EXPECT_EQ(IdsOf(provider.GetAncestorIdsToExpandForNodes(SetOf({Id(*cycleChild)}))),
+                      IdsOf(SetOf({Id(*cycleA), Id(*cycleB)})));
+            Logger::Log::Flush();
+            EXPECT_EQ(CycleWarningsIn(records).size(), 1u);
+        }
+
+        // A fresh provider entering from a descendant logs one warning naming only the cyclic pages,
+        // excluding immediate children and multi-hop non-cyclic prefixes.
+        {
+            const SettingsTreeDataProvider freshProvider;
+            std::vector<Logger::LogMessage> records;
+            const GameEngine::TestLog::ScopedEngineLogCapture capture(&records, Logger::LogLevel::Warning);
+
+            EXPECT_EQ(IdsOf(freshProvider.GetAncestorIdsToExpandForNodes(SetOf({Id(*cycleChild)}))),
+                      IdsOf(SetOf({Id(*cycleA), Id(*cycleB)})));
+            Logger::Log::Flush();
+            const std::vector<std::string> twoNodeWarnings = CycleWarningsIn(records);
+            ASSERT_EQ(twoNodeWarnings.size(), 1u);
+            EXPECT_NE(twoNodeWarnings[0].find("stpCycleA"), std::string::npos);
+            EXPECT_NE(twoNodeWarnings[0].find("stpCycleB"), std::string::npos);
+            EXPECT_EQ(twoNodeWarnings[0].find("stpCycleChild"), std::string::npos);
+
+            EXPECT_EQ(IdsOf(freshProvider.GetAncestorIdsToExpandForNodes(SetOf({Id(*triCycleLeaf)}))),
+                      IdsOf(SetOf({Id(*triCycleMid), Id(*triCycleA), Id(*triCycleB), Id(*triCycleC)})));
+            Logger::Log::Flush();
+            const std::vector<std::string> allWarnings = CycleWarningsIn(records);
+            ASSERT_EQ(allWarnings.size(), 2u);
+            EXPECT_NE(allWarnings[1].find("stpTriCycleA"), std::string::npos);
+            EXPECT_NE(allWarnings[1].find("stpTriCycleB"), std::string::npos);
+            EXPECT_NE(allWarnings[1].find("stpTriCycleC"), std::string::npos);
+            EXPECT_EQ(allWarnings[1].find("stpTriCycleLeaf"), std::string::npos);
+            EXPECT_EQ(allWarnings[1].find("stpTriCycleMid"), std::string::npos);
+
+            // Entering the 3-node cycle at a different node on the same provider emits no new warning.
+            EXPECT_EQ(IdsOf(freshProvider.GetAncestorIdsToExpandForNodes(SetOf({Id(*triCycleB)}))),
+                      IdsOf(SetOf({Id(*triCycleA), Id(*triCycleB), Id(*triCycleC)})));
+            Logger::Log::Flush();
+            EXPECT_EQ(CycleWarningsIn(records).size(), 2u);
+        }
+    }
+
+    // After registrations change, the same provider reports a newly registered cycle once even when
+    // it reuses the freed registry TreeId slots.
+    {
+        const ScopedModulePurge reloadedModule("StpExpandCycleReloadModule", 2);
+        RegisterPage("stpReloadCycleA", "Stp Reload Cycle A", SettingsCategoryGroup::ProjectSettings,
+                     "stpReloadCycleB");
+        RegisterPage("stpReloadCycleB", "Stp Reload Cycle B", SettingsCategoryGroup::ProjectSettings,
+                     "stpReloadCycleA");
+
+        const auto reloadA = SettingsTreeDataProvider::ResolvePageId("stpReloadCycleA");
+        const auto reloadB = SettingsTreeDataProvider::ResolvePageId("stpReloadCycleB");
+        ASSERT_TRUE(reloadA.has_value());
+        ASSERT_TRUE(reloadB.has_value());
+
+        std::vector<Logger::LogMessage> records;
+        {
+            const GameEngine::TestLog::ScopedEngineLogCapture capture(&records, Logger::LogLevel::Warning);
+            EXPECT_EQ(IdsOf(provider.GetAncestorIdsToExpandForNodes(SetOf({Id(*reloadA)}))),
+                      IdsOf(SetOf({Id(*reloadA), Id(*reloadB)})));
+            EXPECT_EQ(IdsOf(provider.GetAncestorIdsToExpandForNodes(SetOf({Id(*reloadB)}))),
+                      IdsOf(SetOf({Id(*reloadA), Id(*reloadB)})));
+        }
+        const std::vector<std::string> reloadWarnings = CycleWarningsIn(records);
+        ASSERT_EQ(reloadWarnings.size(), 1u);
+        EXPECT_NE(reloadWarnings[0].find("stpReloadCycleA"), std::string::npos);
+        EXPECT_NE(reloadWarnings[0].find("stpReloadCycleB"), std::string::npos);
+    }
+}
+
+// Search ancestor expansion shares the same cycle guard and logs one warning per cycle across repeated queries.
+TEST(SettingsTreeDataProviderTest, ExpandForSearchTerminatesOnParentCycle)
+{
+    const ScopedModulePurge module("StpSearchCycleModule", 1);
+    RegisterPage("stpSearchCycleA", "Stp Search Cycle A", SettingsCategoryGroup::ProjectSettings, "stpSearchCycleB");
+    RegisterPage("stpSearchCycleB", "Stp Search Cycle B", SettingsCategoryGroup::ProjectSettings, "stpSearchCycleA");
+
+    const auto cycleA = SettingsTreeDataProvider::ResolvePageId("stpSearchCycleA");
+    const auto cycleB = SettingsTreeDataProvider::ResolvePageId("stpSearchCycleB");
+    ASSERT_TRUE(cycleA.has_value());
+    ASSERT_TRUE(cycleB.has_value());
+
+    const SettingsTreeDataProvider provider;
+    std::vector<Logger::LogMessage> records;
+    {
+        const GameEngine::TestLog::ScopedEngineLogCapture capture(&records, Logger::LogLevel::Warning);
+        // Progressive keystrokes narrow onto the same cyclic pages; unchanged refreshes do not re-warn.
+        EXPECT_EQ(IdsOf(provider.GetAncestorIdsToExpandForSearch("Stp Search Cyc")),
+                  IdsOf(SetOf({Id(*cycleA), Id(*cycleB)})));
+        EXPECT_EQ(IdsOf(provider.GetAncestorIdsToExpandForSearch("Stp Search Cycle")),
+                  IdsOf(SetOf({Id(*cycleA), Id(*cycleB)})));
+    }
+    const std::vector<std::string> logged = CycleWarningsIn(records);
+    ASSERT_EQ(logged.size(), 1u);
+    EXPECT_NE(logged[0].find("stpSearchCycleA"), std::string::npos);
+    EXPECT_NE(logged[0].find("stpSearchCycleB"), std::string::npos);
+}
+
+// Non-cyclic sibling pages that share ancestors expand cleanly without logging a cycle warning.
+TEST(SettingsTreeDataProviderTest, SharedAncestorsLogNoCycleWarning)
+{
+    const ScopedModulePurge module("StpSharedAncestorModule", 1);
+    RegisterPage("stpSharedHost", "Stp Shared Host", SettingsCategoryGroup::ProjectSettings);
+    RegisterPage("stpSharedLeafA", "Stp Shared Leaf A", SettingsCategoryGroup::ProjectSettings, "stpSharedHost");
+    RegisterPage("stpSharedLeafB", "Stp Shared Leaf B", SettingsCategoryGroup::ProjectSettings, "stpSharedHost");
+
+    const auto host = SettingsTreeDataProvider::ResolvePageId("stpSharedHost");
+    ASSERT_TRUE(host.has_value());
+
+    const SettingsTreeDataProvider provider;
+    std::vector<Logger::LogMessage> records;
+    {
+        const GameEngine::TestLog::ScopedEngineLogCapture capture(&records, Logger::LogLevel::Warning);
+        Logger::Log::Warning("stpSharedAncestorProbe");
+
+        EXPECT_EQ(IdsOf(provider.GetAncestorIdsToExpandForNodes(
+                      SetOf({Id(SettingsCategory::AudioSettings), Id(SettingsCategory::Tags)}))),
+                  IdsOf(SetOf({Id(SettingsCategory::ProjectSettings)})));
+        EXPECT_EQ(IdsOf(provider.GetAncestorIdsToExpandForNodes(
+                      SetOf({Id(SettingsCategory::UI), Id(SettingsCategory::UIAppearance),
+                             Id(SettingsCategory::UIHiDpi)}))),
+                  IdsOf(SetOf({Id(SettingsCategory::UserSettings), Id(SettingsCategory::UI)})));
+        EXPECT_EQ(IdsOf(provider.GetAncestorIdsToExpandForSearch("Stp Shared Leaf")),
+                  IdsOf(SetOf({Id(SettingsCategory::ProjectSettings), Id(*host)})));
+        EXPECT_EQ(IdsOf(provider.GetAncestorIdsToExpandForSearch("Stp Shared")),
+                  IdsOf(SetOf({Id(SettingsCategory::ProjectSettings), Id(*host)})));
+    }
+
+    ASSERT_TRUE(std::any_of(records.begin(), records.end(), [](const Logger::LogMessage& record) {
+        return record.Level == Logger::LogLevel::Warning &&
+               record.Message.find("stpSharedAncestorProbe") != std::string::npos;
+    })) << "log capture saw no warning";
+    EXPECT_TRUE(CycleWarningsIn(records).empty());
 }

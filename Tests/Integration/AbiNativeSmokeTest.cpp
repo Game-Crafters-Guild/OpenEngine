@@ -1,4 +1,5 @@
 #include "Scripting/ScriptingABI.h"
+#include "Scripting/ContentFileABI.h"
 #include "Scripting/ModelABI.h"
 #include "AssetCore/GUID.h"
 #include "Assets/AssetManager.h"
@@ -7,14 +8,23 @@
 #include "Core/Engine.h"
 #include "Engine/GameUI/GameplayUI.h"
 #include "Scripting/ScriptManager.h"
+#include "ScopedShippedContent.h"
+#include "TestTempDir.h"
+#include "Types/PathUtils.h"
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <atomic>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
+#include <utility>
+#include <vector>
 
 using namespace GameEngine;
 
@@ -121,6 +131,16 @@ TEST(ScriptingAbi, GameUiExportsAreSafeWithNoHost)
 	EXPECT_EQ(GE_GameUI_FindPointerTargetAt(10.0f, 10.0f, nullptr), GE_Result_InvalidArg);
 	instanceId = 5;
 	EXPECT_EQ(GE_GameUI_FindPointerTargetAt(std::numeric_limits<float>::quiet_NaN(), 10.0f, &instanceId),
+	          GE_Result_InvalidArg);
+	EXPECT_EQ(instanceId, 0ull);
+	// The press query: with no host the press goes to the game; the out-parameter is optional;
+	// a point that is not a number is a caller error.
+	instanceId = 5;
+	EXPECT_EQ(GE_GameUI_TakesPointerPressAt(10.0f, 10.0f, &instanceId), GE_Result_NotFound);
+	EXPECT_EQ(instanceId, 0ull);
+	EXPECT_EQ(GE_GameUI_TakesPointerPressAt(10.0f, 10.0f, nullptr), GE_Result_NotFound);
+	instanceId = 5;
+	EXPECT_EQ(GE_GameUI_TakesPointerPressAt(10.0f, std::numeric_limits<float>::quiet_NaN(), &instanceId),
 	          GE_Result_InvalidArg);
 	EXPECT_EQ(instanceId, 0ull);
 
@@ -373,6 +393,514 @@ TEST(ScriptingAbi, GetExtrasFromAWorkerIsAdmitted)
     EngineCore::GetInstance().TryGetAssetManager()->UnregisterLoadedAsset(modelGuid);
 }
 
+namespace
+{
+// The file at `path` by GE_Content_ReadFile's two calls, a size query and a read; `result` is the last call's.
+std::string ReadContentFileByAbi(std::string_view path, GE_Result& result)
+{
+    int32_t length = -1;
+    result = GE_Content_ReadFile(path.data(), static_cast<int32_t>(path.size()), nullptr, 0, &length);
+    if (result != GE_Result_Ok)
+        return std::string();
+    std::string bytes(static_cast<std::size_t>(length), '\0');
+    result = GE_Content_ReadFile(path.data(), static_cast<int32_t>(path.size()),
+                                 reinterpret_cast<uint8_t*>(bytes.data()), length, &length);
+    return bytes;
+}
+} // namespace
+
+// GE_Content_ReadFile, the export of GameContent.ReadFile, reads a file that only the mounted packed file holds, by
+// a path under the asset root, under the buffer contract of GE_Model_GetExtras. A missing file is NotFound.
+TEST(ScriptingAbi, ContentReadFileReadsAFileOnlyThePackedFileHolds)
+{
+    ASSERT_NO_FATAL_FAILURE(EnsureEngineForModelTests());
+    const std::filesystem::path assetRoot = EngineCore::GetInstance().TryGetAssetManager()->GetAssetRoot();
+    TestUtils::ScopedTempDir temp(TestUtils::MakeUniqueTempDirectory("content-read-file"));
+    const std::string packedText = "{\"waves\": [3, 5, 8]}";
+    const std::string_view packedPath = "Data/ContentReadFilePackedOnly.json";
+    ASSERT_FALSE(std::filesystem::exists(assetRoot / packedPath)) << "the file must exist only in the packed file";
+    FileSystem::ScopedShippedContent shipped(temp.Path() / "Content.gepak", assetRoot,
+                                             {{std::string(packedPath), {packedText.begin(), packedText.end()}}});
+
+    GE_Result result = GE_Result_Fail;
+    EXPECT_EQ(ReadContentFileByAbi(packedPath, result), packedText);
+    EXPECT_EQ(result, GE_Result_Ok);
+
+    uint8_t shortBuffer[4] = {};
+    int32_t length = -1;
+    EXPECT_EQ(GE_Content_ReadFile(packedPath.data(), static_cast<int32_t>(packedPath.size()), shortBuffer, 4, &length),
+              GE_Result_Ok);
+    EXPECT_EQ(length, static_cast<int32_t>(packedText.size())) << "a short buffer still reports the whole size";
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(shortBuffer), 4), packedText.substr(0, 4));
+
+    EXPECT_EQ(ReadContentFileByAbi("Data/ContentReadFileNoSuchFile.json", result), "");
+    EXPECT_EQ(result, GE_Result_NotFound);
+}
+
+namespace
+{
+// The last script error of this thread.
+std::string LastScriptError()
+{
+    char error[2048] = {};
+    int32_t length = 0;
+    if (GE_GetLastScriptError(error, sizeof(error), &length) != GE_Result_Ok)
+        return std::string();
+    return std::string(error, static_cast<std::size_t>(std::min<int32_t>(length, sizeof(error))));
+}
+} // namespace
+
+// GameContent.ReadFile asks the size first and then reads once: the size of a packed file comes from its index with
+// no read, so a damaged entry gives its size, and only the read fails, with a last error that names the file.
+TEST(ScriptingAbi, ContentReadFileAsksTheSizeWithNoReadAndFailsAFileThatDoesNotRead)
+{
+    ASSERT_NO_FATAL_FAILURE(EnsureEngineForModelTests());
+    const std::filesystem::path assetRoot = EngineCore::GetInstance().TryGetAssetManager()->GetAssetRoot();
+    TestUtils::ScopedTempDir temp(TestUtils::MakeUniqueTempDirectory("content-read-file-damaged"));
+    const std::string_view packedPath = "Data/ContentReadFileDamaged.json";
+    const std::vector<uint8_t> packedBytes(64 * 1024, 'x');
+    const std::filesystem::path archive = temp.Path() / "Content.gepak";
+    FileSystem::ScopedShippedContent shipped(archive, assetRoot, {{std::string(packedPath), packedBytes}});
+    {
+        // Zeros in place of the archive's bytes: its index is read at the mount, and its compressed part no longer
+        // decodes.
+        const std::string zeros(static_cast<std::size_t>(std::filesystem::file_size(archive)), '\0');
+        std::fstream out(archive, std::ios::in | std::ios::out | std::ios::binary);
+        out.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+        ASSERT_TRUE(out.good());
+    }
+
+    int32_t length = -1;
+    EXPECT_EQ(GE_Content_ReadFile(packedPath.data(), static_cast<int32_t>(packedPath.size()), nullptr, 0, &length),
+              GE_Result_Ok) << LastScriptError();
+    EXPECT_EQ(length, static_cast<int32_t>(packedBytes.size())) << "the size comes from the index";
+    std::vector<uint8_t> buffer(packedBytes.size());
+    EXPECT_EQ(GE_Content_ReadFile(packedPath.data(), static_cast<int32_t>(packedPath.size()), buffer.data(),
+                                  static_cast<int32_t>(buffer.size()), &length),
+              GE_Result_Fail);
+    EXPECT_NE(LastScriptError().find("ContentReadFileDamaged.json"), std::string::npos) << LastScriptError();
+}
+
+namespace
+{
+// The listing of `path` by GE_Content_ListFolder's two calls, a size query and a copy; `result` is the last call's.
+std::string ListContentFolderByAbi(std::string_view path, GE_Result& result)
+{
+    int32_t length = -1;
+    result = GE_Content_ListFolder(path.data(), static_cast<int32_t>(path.size()), nullptr, 0, &length);
+    if (result != GE_Result_Ok)
+        return std::string();
+    std::string text(static_cast<std::size_t>(length), '\0');
+    result = GE_Content_ListFolder(path.data(), static_cast<int32_t>(path.size()), text.data(), length, &length);
+    return text;
+}
+} // namespace
+
+// GE_Content_ListFolder, the export of GameContent.ListFolder, lists a folder that only the mounted packed file holds:
+// its files, then its folders with a '/' at the end, each name followed by a NUL. A folder that the game does not have
+// gives no names.
+TEST(ScriptingAbi, ContentListFolderListsAFolderOnlyThePackedFileHolds)
+{
+    ASSERT_NO_FATAL_FAILURE(EnsureEngineForModelTests());
+    const std::filesystem::path assetRoot = EngineCore::GetInstance().TryGetAssetManager()->GetAssetRoot();
+    TestUtils::ScopedTempDir temp(TestUtils::MakeUniqueTempDirectory("content-list-folder"));
+    const std::string_view folder = "Data/ContentListFolderPackedOnly";
+    ASSERT_FALSE(std::filesystem::exists(assetRoot / folder)) << "the folder must exist only in the packed file";
+    FileSystem::ScopedShippedContent shipped(temp.Path() / "Content.gepak", assetRoot,
+                                             {{std::string(folder) + "/b.json", {'b'}},
+                                              {std::string(folder) + "/A.json", {'a'}},
+                                              {std::string(folder) + "/Maps/first.map", {'m'}}});
+
+    GE_Result result = GE_Result_Fail;
+    EXPECT_EQ(ListContentFolderByAbi(folder, result), std::string("A.json\0b.json\0Maps/\0", 20));
+    EXPECT_EQ(result, GE_Result_Ok);
+    EXPECT_EQ(ListContentFolderByAbi(std::string(folder) + "/Maps", result), std::string("first.map\0", 10));
+    EXPECT_EQ(result, GE_Result_Ok);
+    EXPECT_EQ(ReadContentFileByAbi(std::string(folder) + "/Maps/first.map", result), "m")
+        << "a listed name, joined to its folder, reads";
+    EXPECT_EQ(ListContentFolderByAbi("Data/ContentListFolderNoSuchFolder", result), "");
+    EXPECT_EQ(result, GE_Result_Ok);
+    int32_t length = -1;
+    EXPECT_EQ(GE_Content_ListFolder(folder.data(), 0, nullptr, 0, &length), GE_Result_InvalidArg);
+}
+
+namespace
+{
+// Removes a folder that a test made under the asset root, also when the test stops early.
+struct ScopedAssetFolder
+{
+    std::filesystem::path Path;
+    ~ScopedAssetFolder()
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(Path, ec);
+    }
+};
+} // namespace
+
+// A folder that the disk and the packed file both hold lists a shared name once, in the disk's letter case, and orders
+// names with ASCII letter case ignored. A file's path lists as no names. An empty packed file reads as 0 bytes.
+TEST(ScriptingAbi, ContentListFolderMergesTheDiskAndThePackedFile)
+{
+    ASSERT_NO_FATAL_FAILURE(EnsureEngineForModelTests());
+    const std::filesystem::path assetRoot = EngineCore::GetInstance().TryGetAssetManager()->GetAssetRoot();
+    TestUtils::ScopedTempDir temp(TestUtils::MakeUniqueTempDirectory("content-list-merged"));
+    const std::string folder = "Data/ContentListFolderMerged";
+    ASSERT_FALSE(std::filesystem::exists(assetRoot / folder));
+    ScopedAssetFolder diskFolder{assetRoot / folder};
+    std::filesystem::create_directories(diskFolder.Path);
+    std::ofstream(diskFolder.Path / "Shared.json", std::ios::binary) << "disk";
+    FileSystem::ScopedShippedContent shipped(temp.Path() / "Content.gepak", assetRoot,
+                                             {{folder + "/shared.json", {'p'}},
+                                              {folder + "/B.json", {'b'}},
+                                              {folder + "/a.json", {'a'}},
+                                              {folder + "/empty.json", {}}});
+
+    GE_Result result = GE_Result_Fail;
+    EXPECT_EQ(ListContentFolderByAbi(folder, result), std::string("a.json\0B.json\0empty.json\0Shared.json\0", 37));
+    EXPECT_EQ(result, GE_Result_Ok);
+    EXPECT_EQ(ListContentFolderByAbi(folder + "/a.json", result), "") << "a file's path is no folder";
+    EXPECT_EQ(result, GE_Result_Ok);
+    EXPECT_EQ(ReadContentFileByAbi(folder + "/empty.json", result), "");
+    EXPECT_EQ(result, GE_Result_Ok);
+}
+
+// A content path is the asset root, or a package's alias and a colon with one '/' after it or none, then names that
+// Windows, macOS and Linux all take; "." names the root as the whole path or right after the colon, and a folder's
+// path may end in one '/'. The paths of the first tables read and list, with an alias and without. Each refused path
+// is InvalidArg for the read, the size ask and the list, with a last error that names the path and the reason, with
+// control characters written as \xNN. A Windows device name is refused, and a name near one is not.
+TEST(ScriptingAbi, ContentCallsTakeAPathOfPlainNamesOnly)
+{
+    ASSERT_NO_FATAL_FAILURE(EnsureEngineForModelTests());
+    AssetManager* assets = EngineCore::GetInstance().TryGetAssetManager();
+    TestUtils::ScopedTempDir temp(TestUtils::MakeUniqueTempDirectory("content-paths"));
+    FileSystem::ScopedShippedContent shipped(temp.Path() / "Content.gepak", assets->GetAssetRoot(),
+                                             {{"Data/ContentPaths/a.json", {'a'}},
+                                              {"Data/ContentPaths/.b c..d.json", {'b'}},
+                                              {"Data/ContentPaths/\xC3\x89toile/\xC3\xA9.json", {'e'}}});
+    std::filesystem::create_directories(temp.Path() / "Package" / "Data");
+    std::ofstream(temp.Path() / "Package" / "Data" / "pkg.json", std::ios::binary) << "package";
+    AssetSourceDesc source;
+    source.Alias = "contentpathtest";
+    source.Root = temp.Path() / "Package";
+    source.RequiresScan = false;
+    ASSERT_TRUE(assets->RegisterSource(source));
+
+    const std::pair<std::string_view, std::string_view> reads[] = {
+        {"Data/ContentPaths/a.json", "a"},
+        {"Assets/Data/ContentPaths/a.json", "a"},
+        {"Data/ContentPaths/.b c..d.json", "b"},
+        {"Data/ContentPaths/\xC3\x89toile/\xC3\xA9.json", "e"},
+        {"contentpathtest:Data/pkg.json", "package"},
+        {"contentpathtest:/Data/pkg.json", "package"}};
+    for (const auto& [path, text] : reads)
+    {
+        GE_Result result = GE_Result_Fail;
+        EXPECT_EQ(ReadContentFileByAbi(path, result), text) << path;
+        EXPECT_EQ(result, GE_Result_Ok) << path << ": " << LastScriptError();
+    }
+    const std::string folderNames(".b c..d.json\0a.json\0\xC3\x89toile/\0", 29);
+    const std::string packageRootNames("Data/\0", 6);
+    const std::pair<std::string_view, std::string_view> lists[] = {
+        {"Data/ContentPaths", folderNames},       {"Data/ContentPaths/", folderNames},
+        {"contentpathtest:.", packageRootNames}, {"contentpathtest:./", packageRootNames},
+        {"contentpathtest:Data/", std::string_view("pkg.json\0", 9)}};
+    for (const auto& [path, names] : lists)
+    {
+        GE_Result result = GE_Result_Fail;
+        EXPECT_EQ(ListContentFolderByAbi(path, result), names) << path;
+        EXPECT_EQ(result, GE_Result_Ok) << path << ": " << LastScriptError();
+    }
+    // "Assets" lists the asset root, as "Assets/x" names root/x.
+    for (const std::string_view root :
+         {std::string_view("."), std::string_view("./"), std::string_view("Assets"), std::string_view("Assets/")})
+    {
+        GE_Result result = GE_Result_Fail;
+        EXPECT_NE(ListContentFolderByAbi(root, result).find(std::string("Data/\0", 6)), std::string::npos) << root;
+        EXPECT_EQ(result, GE_Result_Ok) << root << ": " << LastScriptError();
+    }
+    // Names near a Windows device name are plain names: no file is there, so each reads as NotFound.
+    for (const std::string_view plainName : {"Data/Console.json", "Data/COM10.json", "Data/COM.json", "Data/.con",
+                                             "Data/a.CON", "Data/LPTX.txt"})
+    {
+        GE_Result result = GE_Result_Fail;
+        EXPECT_EQ(ReadContentFileByAbi(plainName, result), "") << plainName;
+        EXPECT_EQ(result, GE_Result_NotFound) << plainName << ": " << LastScriptError();
+    }
+    // A '/' at the end names a folder: the read and the size ask refuse it, and the list takes it.
+    const std::string fileAsFolder = "Data/ContentPaths/a.json/";
+    int32_t fileAsFolderLength = -1;
+    uint8_t fileAsFolderBytes[4] = {};
+    EXPECT_EQ(GE_Content_ReadFile(fileAsFolder.data(), static_cast<int32_t>(fileAsFolder.size()), nullptr, 0,
+                                  &fileAsFolderLength),
+              GE_Result_InvalidArg);
+    EXPECT_NE(LastScriptError().find("ends in '/', which names a folder"), std::string::npos) << LastScriptError();
+    EXPECT_EQ(GE_Content_ReadFile(fileAsFolder.data(), static_cast<int32_t>(fileAsFolder.size()), fileAsFolderBytes,
+                                  4, &fileAsFolderLength),
+              GE_Result_InvalidArg);
+    GE_Result listedFileAsFolder = GE_Result_Fail;
+    EXPECT_EQ(ListContentFolderByAbi(fileAsFolder, listedFileAsFolder), "") << "a file's path is no folder";
+    EXPECT_EQ(listedFileAsFolder, GE_Result_Ok) << LastScriptError();
+
+    constexpr std::string_view kEmpty = "has an empty name";
+    constexpr std::string_view kDevice = "which Windows opens as a device";
+    constexpr std::string_view kDot = "ends in a dot or a space";
+    constexpr std::string_view kCharacter = "which no Windows file name holds";
+    constexpr std::string_view kTwoDots = "which starts with '..'";
+    constexpr std::string_view kNoAlias = "no package alias";
+    const std::string diskFile = PathToUtf8(temp.Path() / "Content.gepak");
+    // {path, the path as the last error writes it (empty: as it is), the reason}
+    const std::tuple<std::string, std::string, std::string_view> refused[] = {
+        {diskFile, "", diskFile.starts_with('/') ? kEmpty : std::string_view("drive letter")},
+        {"/Data/ContentPaths/a.json", "", kEmpty},
+        {"Data//ContentPaths/a.json", "", kEmpty},
+        {"Data/ContentPaths//", "", kEmpty},
+        {"\\Data\\ContentPaths\\a.json", "", "separate folders with '/'"},
+        {"Data\\ContentPaths\\a.json", "", "separate folders with '/'"},
+        {"C:/Data/a.json", "", "drive letter"},
+        {"C:", "", "drive letter"},
+        {"c:a.json", "", "drive letter"},
+        {"../a.json", "", kDot},
+        {"./../a.json", "", kDot},
+        {"./Data/ContentPaths/a.json", "", kDot},
+        {"Data/../../a.json", "", kDot},
+        {"Assets/../a.json", "", kDot},
+        {"Data/ContentPaths/../ContentPaths/a.json", "", kDot},
+        {"Data/.", "", kDot},
+        {"Data/ContentPaths/a.json.", "", kDot},
+        {"Data/ContentPaths/a.json ", "", kDot},
+        {"Data/ContentPaths:colon.json", "", kCharacter},
+        {"Data/a:b.json", "", kCharacter},
+        {"Data/C:/a.json", "", kCharacter},
+        {"Assets/C:../a.json", "", kDot},
+        {"Data/a<b.json", "", kCharacter},
+        {"Data/a>b.json", "", kCharacter},
+        {"Data/a\"b.json", "", kCharacter},
+        {"Data/a|b.json", "", kCharacter},
+        {"Data/a?b.json", "", kCharacter},
+        {"Data/a*b.json", "", kCharacter},
+        {"Data/a\tb.json", "Data/a\\x09b.json", kCharacter},
+        {"Data/CON", "", kDevice},
+        {"Data/con.json", "", kDevice},
+        {"Data/Nul .txt", "", kDevice},
+        {"PRN/a.json", "", kDevice},
+        {"Data/aux.tar.gz", "", kDevice},
+        {"Data/COM1.log", "", kDevice},
+        {"Data/lpt9", "", kDevice},
+        {"Data/CONIN$", "", kDevice},
+        {"Data/conout$.json", "", kDevice},
+        {"Data/COM\xC2\xB9.txt", "", "COM or LPT with a superscript 1, 2 or 3"},
+        {"Data/ContentPaths/a.json/..namedfork/rsrc", "", kTwoDots},
+        {"..a.json", "", kTwoDots},
+        {" contentpathtest:Data/pkg.json", "", kNoAlias},
+        {"contentpathtest :Data/pkg.json", "", kNoAlias},
+        {"\tcontentpathtest:Data/pkg.json", "\\x09contentpathtest:Data/pkg.json", kNoAlias},
+        {"contentpathtest:Data/NUL.json", "", kDevice},
+        {"contentpathtest:/.", "", "write the root as 'contentpathtest:.'"},
+        {"contentpathtest:/./", "", "write the root as 'contentpathtest:.'"},
+        {std::string("..\0x", 4), "..\\x00x", kCharacter},
+        {std::string("Data/ContentPaths/a.json\0", 25), "Data/ContentPaths/a.json\\x00", kCharacter},
+        {"contentpathtest:../Data/pkg.json", "", kDot},
+        {"contentpathtest:Data/./pkg.json", "", kDot},
+        {"contentpathtest:C:../a.json", "", kDot},
+        {"contentpathtest:C:/a.json", "", kCharacter},
+        {"contentpathtest://server/x/../../a.json", "", kEmpty},
+        {"contentpathtest://?/x/../../a.json", "", kEmpty},
+        {"contentpathtest:/?" "?/x/../../a.json", "", kCharacter}, // Two literals: "??/" reads as a trigraph.
+        {"contentpathtest://s/..", "", kEmpty},
+        {"contentpathtest:\\Data\\pkg.json", "", "separate folders with '/'"},
+        {"project:", "", "nothing after it"},
+        {"project:/", "", "nothing after it"},
+        {"a.b:Data/x.json", "", "no package alias"},
+        {":Data/x.json", "", "no package alias"}};
+    for (const auto& [path, written, reason] : refused)
+    {
+        const std::string shown = "'" + (written.empty() ? path : written) + "'";
+        int32_t length = -1;
+        EXPECT_EQ(GE_Content_ReadFile(path.data(), static_cast<int32_t>(path.size()), nullptr, 0, &length),
+                  GE_Result_InvalidArg)
+            << shown;
+        EXPECT_NE(LastScriptError().find(shown), std::string::npos) << LastScriptError();
+        EXPECT_NE(LastScriptError().find(reason), std::string::npos) << LastScriptError();
+        EXPECT_NE(LastScriptError().find("System.IO"), std::string::npos) << LastScriptError();
+        uint8_t bytes[4] = {};
+        EXPECT_EQ(GE_Content_ReadFile(path.data(), static_cast<int32_t>(path.size()), bytes, 4, &length),
+                  GE_Result_InvalidArg)
+            << shown;
+        EXPECT_NE(LastScriptError().find(reason), std::string::npos) << LastScriptError();
+        EXPECT_EQ(GE_Content_ListFolder(path.data(), static_cast<int32_t>(path.size()), nullptr, 0, &length),
+                  GE_Result_InvalidArg)
+            << shown;
+        EXPECT_NE(LastScriptError().find(shown), std::string::npos) << LastScriptError();
+        EXPECT_NE(LastScriptError().find(reason), std::string::npos) << LastScriptError();
+        EXPECT_NE(LastScriptError().find("GE_Content_ListFolder"), std::string::npos) << LastScriptError();
+    }
+    EXPECT_TRUE(assets->BeginUnregisterSource("contentpathtest"));
+}
+
+// Each export refuses a null outLen, a pathLength under 1, a null buffer with a bufferLen and a negative bufferLen,
+// with a last error that names the argument.
+TEST(ScriptingAbi, ContentCallsRefuseBadArguments)
+{
+    ASSERT_NO_FATAL_FAILURE(EnsureEngineForModelTests());
+    const std::string_view path = "Data/ContentRefused/a.json";
+    int32_t length = -1;
+    EXPECT_EQ(GE_Content_ReadFile(path.data(), static_cast<int32_t>(path.size()), nullptr, 0, nullptr),
+              GE_Result_InvalidArg);
+    EXPECT_NE(LastScriptError().find("outLen"), std::string::npos) << LastScriptError();
+    EXPECT_EQ(GE_Content_ReadFile(path.data(), 0, nullptr, 0, &length), GE_Result_InvalidArg);
+    EXPECT_NE(LastScriptError().find("pathLength"), std::string::npos) << LastScriptError();
+    EXPECT_EQ(GE_Content_ReadFile(path.data(), static_cast<int32_t>(path.size()), nullptr, 4, &length),
+              GE_Result_InvalidArg);
+    EXPECT_NE(LastScriptError().find("buffer"), std::string::npos) << LastScriptError();
+    EXPECT_EQ(GE_Content_ListFolder(path.data(), static_cast<int32_t>(path.size()), nullptr, -1, &length),
+              GE_Result_InvalidArg);
+    EXPECT_NE(LastScriptError().find("bufferLen"), std::string::npos) << LastScriptError();
+}
+
+// A path with a package's alias reads and lists under the package's root, in both spellings of the alias. An alias
+// that no package has is InvalidArg with a last error that names it, never a read of the asset root.
+TEST(ScriptingAbi, ContentCallsReadAPackagesFileByItsAlias)
+{
+    ASSERT_NO_FATAL_FAILURE(EnsureEngineForModelTests());
+    AssetManager* assets = EngineCore::GetInstance().TryGetAssetManager();
+    TestUtils::ScopedTempDir package(TestUtils::MakeUniqueTempDirectory("content-alias"));
+    std::filesystem::create_directories(package.Path() / "Data");
+    std::ofstream(package.Path() / "Data" / "pkg.json", std::ios::binary) << "package";
+    AssetSourceDesc source;
+    source.Alias = "contentabitest";
+    source.Root = package.Path();
+    source.RequiresScan = false;
+    ASSERT_TRUE(assets->RegisterSource(source));
+
+    GE_Result result = GE_Result_Fail;
+    EXPECT_EQ(ReadContentFileByAbi("contentabitest:Data/pkg.json", result), "package");
+    EXPECT_EQ(result, GE_Result_Ok);
+    EXPECT_EQ(ReadContentFileByAbi("contentabitest:/Data/pkg.json", result), "package");
+    EXPECT_EQ(result, GE_Result_Ok);
+    EXPECT_EQ(ListContentFolderByAbi("contentabitest:Data", result), std::string("pkg.json\0", 9));
+    EXPECT_EQ(result, GE_Result_Ok);
+    EXPECT_EQ(ListContentFolderByAbi("contentabitest:.", result), std::string("Data/\0", 6)) << "the package's root";
+    EXPECT_EQ(result, GE_Result_Ok);
+
+    for (const std::string_view path : {std::string_view("nosuchpackage:Data/pkg.json"),
+                                        std::string_view("nosuchpackage:Data")})
+    {
+        int32_t length = -1;
+        EXPECT_EQ(GE_Content_ReadFile(path.data(), static_cast<int32_t>(path.size()), nullptr, 0, &length),
+                  GE_Result_InvalidArg);
+        EXPECT_NE(LastScriptError().find("'nosuchpackage'"), std::string::npos) << LastScriptError();
+        EXPECT_EQ(GE_Content_ListFolder(path.data(), static_cast<int32_t>(path.size()), nullptr, 0, &length),
+                  GE_Result_InvalidArg);
+        EXPECT_NE(LastScriptError().find("'nosuchpackage'"), std::string::npos) << LastScriptError();
+    }
+    EXPECT_TRUE(assets->BeginUnregisterSource("contentabitest"));
+}
+
+// A path with a package alias reads and lists on a thread that is not the main thread, as a plain path does.
+TEST(ScriptingAbi, ContentCallsReadAnAliasPathOffTheMainThread)
+{
+    ASSERT_NO_FATAL_FAILURE(EnsureEngineForModelTests());
+    ASSERT_TRUE(EngineCore::GetInstance().IsMainThread());
+    AssetManager* assets = EngineCore::GetInstance().TryGetAssetManager();
+    TestUtils::ScopedTempDir temp(TestUtils::MakeUniqueTempDirectory("content-thread"));
+    std::filesystem::create_directories(temp.Path() / "Package");
+    std::ofstream(temp.Path() / "Package" / "pkg.json", std::ios::binary) << "package";
+    FileSystem::ScopedShippedContent shipped(temp.Path() / "Content.gepak", assets->GetAssetRoot(),
+                                             {{"Data/ContentThread/a.json", {'a'}}});
+    AssetSourceDesc source;
+    source.Alias = "contentthreadtest";
+    source.Root = temp.Path() / "Package";
+    source.RequiresScan = false;
+    ASSERT_TRUE(assets->RegisterSource(source));
+
+    GE_Result readResult = GE_Result_Fail;
+    GE_Result listResult = GE_Result_Fail;
+    GE_Result plainResult = GE_Result_Fail;
+    std::string readText;
+    std::string listText;
+    std::string readError;
+    std::string plainText;
+    std::thread worker([&] {
+        readText = ReadContentFileByAbi("contentthreadtest:pkg.json", readResult);
+        readError = LastScriptError();
+        listText = ListContentFolderByAbi("contentthreadtest:.", listResult);
+        plainText = ReadContentFileByAbi("Data/ContentThread/a.json", plainResult);
+    });
+    worker.join();
+    EXPECT_EQ(readResult, GE_Result_Ok) << readError;
+    EXPECT_EQ(readText, "package") << "the worker reads the alias path";
+    EXPECT_EQ(listResult, GE_Result_Ok);
+    EXPECT_EQ(listText, std::string("pkg.json\0", 9)) << "the worker lists the package's root";
+    EXPECT_EQ(plainResult, GE_Result_Ok);
+    EXPECT_EQ(plainText, "a") << "a plain path reads off the main thread";
+    EXPECT_TRUE(assets->BeginUnregisterSource("contentthreadtest"));
+}
+
+// A worker reads two packages' files by their aliases while the main thread mounts and removes the second one
+// kCycles times. The first gives its bytes each time; the second gives its bytes or InvalidArg (no such package).
+// Under the thread sanitizer, a read of the package list without its lock is reported when the two threads overlap.
+TEST(ScriptingAbi, ContentCallsReadAnAliasPathWhileTheMainThreadChangesThePackages)
+{
+    constexpr int kCycles = 100;
+    ASSERT_NO_FATAL_FAILURE(EnsureEngineForModelTests());
+    ASSERT_TRUE(EngineCore::GetInstance().IsMainThread());
+    AssetManager* assets = EngineCore::GetInstance().TryGetAssetManager();
+    TestUtils::ScopedTempDir temp(TestUtils::MakeUniqueTempDirectory("content-thread-churn"));
+    std::filesystem::create_directories(temp.Path() / "Stable");
+    std::filesystem::create_directories(temp.Path() / "Churn");
+    std::ofstream(temp.Path() / "Stable" / "pkg.json", std::ios::binary) << "package";
+    std::ofstream(temp.Path() / "Churn" / "churn.json", std::ios::binary) << "churn";
+    AssetSourceDesc stable;
+    stable.Alias = "contentstabletest";
+    stable.Root = temp.Path() / "Stable";
+    stable.RequiresScan = false;
+    ASSERT_TRUE(assets->RegisterSource(stable));
+    AssetSourceDesc churn;
+    churn.Alias = "contentchurntest";
+    churn.Root = temp.Path() / "Churn";
+    churn.RequiresScan = false;
+    churn.RegisterFileWatcher = false;
+
+    std::atomic<bool> stop{false};
+    std::atomic<bool> firstPassDone{false};
+    std::atomic<int> wrongStable{0};
+    std::atomic<int> wrongChurn{0};
+    std::thread worker([&] {
+        do
+        {
+            GE_Result result = GE_Result_Fail;
+            if (ReadContentFileByAbi("contentstabletest:pkg.json", result) != "package" || result != GE_Result_Ok)
+                wrongStable.fetch_add(1, std::memory_order_relaxed);
+            const std::string churnText = ReadContentFileByAbi("contentchurntest:churn.json", result);
+            if (!(result == GE_Result_Ok && churnText == "churn") && result != GE_Result_InvalidArg)
+                wrongChurn.fetch_add(1, std::memory_order_relaxed);
+            firstPassDone.store(true, std::memory_order_release);
+        } while (!stop.load(std::memory_order_acquire));
+    });
+    while (!firstPassDone.load(std::memory_order_acquire))
+        std::this_thread::yield();
+
+    int completedCycles = 0;
+    for (int cycle = 0; cycle < kCycles; ++cycle)
+    {
+        if (!assets->RegisterSource(churn))
+            break;
+        bool removed = false;
+        if (!assets->BeginUnregisterSource("contentchurntest", [&removed](bool ok) { removed = ok; }) || !removed)
+            break;
+        ++completedCycles;
+    }
+    stop.store(true, std::memory_order_release);
+    worker.join();
+
+    EXPECT_EQ(completedCycles, kCycles);
+    EXPECT_EQ(wrongStable.load(), 0) << "a read of the package that stays mounted";
+    EXPECT_EQ(wrongChurn.load(), 0) << "a read of the package that the main thread mounts and removes";
+    EXPECT_TRUE(assets->BeginUnregisterSource("contentstabletest"));
+}
+
 // A process that has run the engine owns it for good. A GE_* export reached after this
 // harness's Shutdown() — a managed finalizer, a stale callback — must find no engine, not
 // start a second one under the bootstrap's own ApplicationConfig (GE_NATIVE_DIR or a bare
@@ -395,5 +923,11 @@ TEST(ScriptingAbi, ExportAfterHostShutdownDoesNotStartAnotherEngine)
 	// instead — and the engine must stay down.
 	int32_t count = 42;
 	EXPECT_EQ(GE_GetAssetCount(&count), GE_Result_Fail);
+	// The content calls pass the bootstrap's answer through.
+	const std::string_view path = "Data/levels.json";
+	EXPECT_EQ(GE_Content_ReadFile(path.data(), static_cast<int32_t>(path.size()), nullptr, 0, &count),
+	          GE_Result_NotInitialized);
+	EXPECT_EQ(GE_Content_ListFolder(path.data(), static_cast<int32_t>(path.size()), nullptr, 0, &count),
+	          GE_Result_NotInitialized);
 	EXPECT_FALSE(engine.IsInitialized()) << "the ABI started an engine this process had already shut down";
 }

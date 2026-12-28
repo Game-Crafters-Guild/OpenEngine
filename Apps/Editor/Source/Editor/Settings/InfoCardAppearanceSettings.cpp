@@ -131,6 +131,12 @@ InfoCardAppearanceSettings& InfoCardAppearanceSettings::Get()
 InfoCardAppearanceSettings::InfoCardAppearanceSettings()
 {
     Load();
+    m_PreferencesRepaired = SubscribePreferencesRepaired(
+        [this]
+        {
+            Load();
+            ApplyToTrackedManagers();
+        });
 }
 
 void InfoCardAppearanceSettings::Load()

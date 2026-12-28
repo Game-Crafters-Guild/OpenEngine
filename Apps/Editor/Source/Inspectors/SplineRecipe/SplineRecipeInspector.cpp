@@ -58,7 +58,7 @@ struct BuildStateFollower
 };
 
 // The recipe system sets the state; the notice follows it. A new state can need another kind
-// of notice, so it rebuilds the inspector.
+// of notice, so it rebuilds the section.
 void FollowBuildState(BuildStateFollower& follower)
 {
     if (follower.RefreshRequested)
@@ -134,7 +134,7 @@ void AddBuildStateNotice(const InspectorContext& context, BuildState state, std:
     ShowWords(*notice, words);
     if (!context.SimulationRefreshCallbacks)
         return;
-    BuildStateFollower follower{notice, context.World, context.Entity, context.RequestInspectorRefresh, state,
+    BuildStateFollower follower{notice, context.World, context.Entity, context.RequestSectionRefresh, state,
                                 builtNothing};
     context.SimulationRefreshCallbacks->push_back([follower]() mutable
                                                   { FollowBuildState(follower); });

@@ -5,12 +5,15 @@
 #include "ECS/Query.h"
 #include "ECS/Components.h"
 #include "ECS/SimulationClock.h"
+#include "ECS/RateSchedule.h"
 #include "ECS/SystemWaveTrace.h"
 #include "Logger/Logger.h"
 #include "JobSystem/JobCounter.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "Memory/ProcessLifetimeName.h"
 #include "Memory/ScratchScope.h"
 #include <algorithm>
+#include <cmath>
 #include <concepts>
 #include <cstdint>
 #include <span>
@@ -20,42 +23,6 @@
 
 namespace GameEngine {
 namespace ECS {
-
-// When a system runs. Frame: once per frame with the frame delta. Simulation:
-// once per step of the world's SimulationClock with the fixed delta, so a frame
-// runs it 0, 1 or more times.
-enum class SystemCadence : uint8 {
-    Frame,
-    Simulation,
-};
-
-// The cadence a system type declares with `static constexpr SystemCadence Cadence`;
-// Frame when it declares none.
-template <typename T>
-constexpr SystemCadence CadenceOf() {
-    if constexpr (requires { { T::Cadence } -> std::convertible_to<SystemCadence>; })
-        return T::Cadence;
-    else
-        return SystemCadence::Frame;
-}
-
-// The delta a Frame system gets. Gameplay: the world clock's frame seconds (the frame delta
-// clamped to SimulationClock::kMaxFrameDeltaSeconds, times the time scale), so 0 while paused.
-// Real: the frame delta, for systems that run while the game is paused (editor tools, UI).
-enum class SystemTime : uint8 {
-    Gameplay,
-    Real,
-};
-
-// The time a system type declares with `static constexpr SystemTime Time`;
-// Gameplay when it declares none.
-template <typename T>
-constexpr SystemTime TimeOf() {
-    if constexpr (requires { { T::Time } -> std::convertible_to<SystemTime>; })
-        return T::Time;
-    else
-        return SystemTime::Gameplay;
-}
 
 // Where a system runs. EditAndPlay: always. PlayOnly: only while its SystemManager runs Play-only
 // systems. The editor turns them off outside Play; every other host leaves them on.
@@ -86,6 +53,10 @@ public:
     // system executing concurrently. Dependencies still establish relative
     // ordering; this requirement also applies to AddParallelSystem.
     virtual bool RequiresExclusiveUpdate() const { return false; }
+    // Ends the work that Update started and left running. SystemManager calls it after the updates of a
+    // frame or a step, on their thread. SystemScheduleBuilder::EndUpdateAfter puts it after a later wave:
+    // then it runs once in every frame, also when Update did not run, and as RequiresExclusiveUpdate says.
+    virtual void EndUpdate(World&) {}
 
 protected:
     bool Enabled = true;
@@ -97,6 +68,9 @@ struct SystemExecutionPlan {
     struct Wave {
         std::vector<size_t> SystemIndices; // indices into SystemManager::systems
         SystemCadence Cadence = SystemCadence::Frame;
+        // The slots whose update the manager ends when the systems of this Frame wave have run
+        // (SystemScheduleBuilder::EndUpdateAfter). Every other slot's update ends directly after it.
+        std::vector<size_t> UpdateEnds;
     };
     std::vector<Wave> Waves;
     bool IsValid() const { return !Waves.empty(); }
@@ -116,6 +90,11 @@ struct SystemExecutionPlan {
     }
 };
 
+/// Runs one system update for a SystemManager (SystemManager::SetUpdateRunner), on the thread that runs the
+/// system. It calls `system.Update(world, deltaTime)` once. `scopeName` is the system's name and stays valid
+/// for the life of the process (Memory::ProcessLifetimeName).
+using SystemUpdateRunner = void (*)(const char* scopeName, ISystem& system, World& world, float32 deltaTime);
+
 // System manager for organizing and running systems
 class SystemManager {
 private:
@@ -123,16 +102,21 @@ private:
     std::vector<std::unique_ptr<ISystem>> parallelSystems;
     JobSystem::WorkStealingThreadPool* jobSystem = nullptr;
     bool m_ParallelWaves = true;
+    // Null: each update calls ISystem::Update directly.
+    SystemUpdateRunner m_UpdateRunner = nullptr;
+    // The runner's scope name of each sequential and each parallel slot, read when the slot's system is installed.
+    std::vector<const char*> m_SequentialScopeNames;
+    std::vector<const char*> m_ParallelScopeNames;
 
-    // Optional per-system update frequency control: every N runs, which are frames
-    // for a Frame system and clock steps for a Simulation system.
-    std::vector<uint32> seqEveryNFrames;   // 0/1 = every run; >1 = every N runs
-    std::vector<uint32> seqFrameCounters;  // incremented each run
-    std::vector<uint32> parEveryNFrames;
-    std::vector<uint32> parFrameCounters;
+    // Optional per-system update rate control (EveryRun, EveryNRuns, Hz).
+    std::vector<SystemRate> seqRate;           // per sequential slot
+    std::vector<SystemRateState> seqRateState; // per sequential slot
+    std::vector<SystemRate> parRate;           // per parallel slot: EveryRun or EveryNRuns
+    std::vector<SystemRateState> parRateState; // per parallel slot
     std::vector<SystemCadence> seqCadence; // per sequential slot
     std::vector<SystemTime> seqTime;       // per sequential slot
     std::vector<SystemRunsIn> seqRunsIn;   // per sequential slot
+    std::vector<bool> seqEndsLater;        // per sequential slot: in the UpdateEnds of a wave of the plan
     std::vector<SystemTime> parTime;       // per parallel system
 
     // False while the host is outside Play: the update then skips each PlayOnly system,
@@ -179,6 +163,10 @@ public:
     /// anywhere else, and the owner of the device is what knows that.
     void SetParallelWavesEnabled(bool enable) { m_ParallelWaves = enable; }
 
+    /// Runs every system update through `runner`, on the thread that runs the system; null runs ISystem::Update
+    /// directly. The engine sets Profiling::RunSystemInCpuProfileScope, so each system has a CPU profiler row.
+    void SetUpdateRunner(SystemUpdateRunner runner) { m_UpdateRunner = runner; }
+
     /// Whether the update runs the systems that declare SystemRunsIn::PlayOnly. On by default, so a
     /// host that never sets it runs every system. The editor turns it off outside Play. It is not
     /// ISystem::SetEnabled: a system's own enabled flag keeps its meaning.
@@ -209,6 +197,12 @@ public:
     // goes through Clear() or SetEnabled(false), not plan omission.
     void SetExecutionPlan(SystemExecutionPlan plan) {
         m_ExecutionPlan = std::move(plan);
+        m_WaveTrace.Clear();
+        seqEndsLater.assign(systems.size(), false);
+        for (const auto& wave : m_ExecutionPlan.Waves)
+            for (size_t slot : wave.UpdateEnds)
+                if (slot < seqEndsLater.size())
+                    seqEndsLater[slot] = true;
         if (!m_ExecutionPlan.IsValid())
             return; // invalid plan → flat sequential path runs every system anyway
         for (size_t lateIdx : m_LateAddedSystems) {
@@ -233,8 +227,10 @@ public:
     const SystemExecutionPlan& GetExecutionPlan() const { return m_ExecutionPlan; }
 
     /// The record of how the waves ran (see SystemWaveTrace). Frames name
-    /// systems by slot, so every change to the system set clears it. Only the
-    /// wave-based path is traced; without an execution plan nothing is recorded.
+    /// systems by slot and waves by plan index, so every change to the system
+    /// set or the plan clears it, and its next frame sizes it for the plan. A raised
+    /// step cap also clears it and sizes it again, within SystemWaveTrace::kRingByteBudget.
+    /// Only the wave-based path is traced; without an execution plan nothing is recorded.
     SystemWaveTrace& GetWaveTrace() { return m_WaveTrace; }
     size_t GetSequentialSystemCount() const { return systems.size(); }
     /// True when the update runs the sequential system at `slot` now: the slot holds a system, it is
@@ -264,9 +260,18 @@ public:
     // frequency counters are slot-keyed and persist naturally. Returns the
     // slot index.
     size_t InstallSystem(std::unique_ptr<ISystem> system, size_t replaceIndex, SystemCadence cadence,
-                         SystemTime time, SystemRunsIn runsIn) {
+                         SystemTime time, SystemRate rate = SystemRate::EveryRun(),
+                         SystemRunsIn runsIn = SystemRunsIn::EditAndPlay) {
         if (!system)
             return kAppendSystem;
+
+        if (const char* fault = RateFault(rate, cadence)) {
+            Logger::Log::Error("[ECS] InstallSystem('{}'): invalid SystemRate (kind={}, hz={}, divisor={}, "
+                               "maxCatchUp={}); falling back to EveryRun — {}",
+                               system->GetName(), static_cast<uint32>(rate.Kind), rate.RateHz, rate.Divisor,
+                               rate.MaxCatchUp, fault);
+            rate = SystemRate::EveryRun();
+        }
 
         if (replaceIndex != kAppendSystem) {
             if (replaceIndex >= systems.size()) {
@@ -278,9 +283,16 @@ public:
             const char* name = system->GetName();
             systems[replaceIndex] = std::move(system);
             systems[replaceIndex]->SetEnabled(wasEnabled);
+            const bool cadenceOrTimeChanged =
+                (seqCadence[replaceIndex] != cadence) || (seqTime[replaceIndex] != time);
             seqCadence[replaceIndex] = cadence;
             seqTime[replaceIndex] = time;
+            if (seqRate[replaceIndex] != rate || cadenceOrTimeChanged) {
+                seqRate[replaceIndex] = rate;
+                seqRateState[replaceIndex].Reset();
+            }
             seqRunsIn[replaceIndex] = runsIn;
+            m_SequentialScopeNames[replaceIndex] = Memory::ProcessLifetimeName(systems[replaceIndex]->GetName());
             m_WaveTrace.Clear();
             if (replaceIndex < performanceData.size())
                 performanceData[replaceIndex].Name = name;
@@ -289,19 +301,20 @@ public:
             return replaceIndex;
         }
 
-        ISystem* ptr = system.get();
+        ISystem* installed = system.get();
         systems.push_back(std::move(system));
         m_WaveTrace.Clear();
-        // default: every frame
-        seqEveryNFrames.push_back(1u);
-        seqFrameCounters.push_back(0u);
+        seqRate.push_back(rate);
+        seqRateState.push_back({});
         seqCadence.push_back(cadence);
         seqTime.push_back(time);
         seqRunsIn.push_back(runsIn);
+        seqEndsLater.push_back(false);
+        m_SequentialScopeNames.push_back(Memory::ProcessLifetimeName(installed->GetName()));
 
         if (trackPerformance) {
             SystemPerformance perf;
-            perf.Name = ptr->GetName();
+            perf.Name = installed->GetName();
             performanceData.push_back(perf);
         }
 
@@ -313,10 +326,10 @@ public:
             m_LateAddedSystems.push_back(systems.size() - 1);
             Logger::Log::Info("[ECS] System '{}' added after the execution plan was built — "
                               "appended as a trailing wave",
-                              ptr->GetName());
+                              installed->GetName());
         }
 
-        Logger::Log::Debug("[ECS] Added system: {}", ptr->GetName());
+        Logger::Log::Debug("[ECS] Added system: {}", installed->GetName());
         return systems.size() - 1;
     }
 
@@ -340,7 +353,7 @@ public:
     T* AddSystem(Args&&... args) {
         auto system = std::make_unique<T>(std::forward<Args>(args)...);
         T* ptr = system.get();
-        InstallSystem(std::move(system), kAppendSystem, CadenceOf<T>(), TimeOf<T>(), RunsInOf<T>());
+        InstallSystem(std::move(system), kAppendSystem, CadenceOf<T>(), TimeOf<T>(), RateOf<T>(), RunsInOf<T>());
         return ptr;
     }
 
@@ -352,20 +365,20 @@ public:
         static_assert(RunsInOf<T>() == SystemRunsIn::EditAndPlay,
                       "AddParallelSystem runs in edit mode and in Play; add a PlayOnly system with AddSystem");
         auto system = std::make_unique<T>(std::forward<Args>(args)...);
-        T* ptr = system.get();
+        T* added = system.get();
         parallelSystems.push_back(std::move(system));
-        parEveryNFrames.push_back(1u);
-        parFrameCounters.push_back(0u);
+        parRate.push_back(SystemRate::EveryRun());
+        parRateState.push_back({});
         parTime.push_back(TimeOf<T>());
+        m_ParallelScopeNames.push_back(Memory::ProcessLifetimeName(added->GetName()));
 
-        Logger::Log::Debug("[ECS] Added parallel system: {}", ptr->GetName());
-        return ptr;
+        Logger::Log::Debug("[ECS] Added parallel system: {}", added->GetName());
+        return added;
     }
 
-    // Advances the world's SimulationClock, runs the Simulation systems once per clock step with the
-    // fixed delta and the Frame systems once with the delta of their SystemTime. The world's deferred
-    // commands are applied after each step. With no plan, every step's Simulation systems run first,
-    // then the Frame systems, in slot order.
+    // Advances the world's SimulationClock, runs the Simulation systems once per step with the fixed delta and the
+    // Frame systems once with their SystemTime delta; deferred commands apply after each step. The world's step
+    // hooks (World::StepHooks) run around each run and each step. With no plan, Simulation runs before Frame.
     void Update(World& world, float32 deltaTime) {
         SimulationClock& clock = world.GetSimulationClock();
         clock.Advance(deltaTime);
@@ -376,48 +389,64 @@ public:
         }
 
         const float32 fixedDelta = static_cast<float32>(clock.GetFixedDeltaSeconds());
+        const World::StepHooks& stepHooks = world.GetStepHooks();
+        if (clock.GetStepsThisFrame() > 0)
+            stepHooks.Call(stepHooks.BeginRun, world);
         while (clock.BeginStep())
         {
+            stepHooks.Call(stepHooks.BeginStep, world);
             UpdateFlatSequential(world, fixedDelta, SystemCadence::Simulation);
             // Every pending deferred command of the world applies here, so the next step sees it.
             world.ProcessCommands();
+            stepHooks.Call(stepHooks.EndStep, world);
         }
         UpdateFlatSequential(world, deltaTime, SystemCadence::Frame);
 
-        // Legacy parallel systems (separate from wave-based scheduling).
-        // Slice 5: joined on a JobCounter instead of vector<TaskHandle>.
+        // The parallel systems (AddParallelSystem): forked on the job pool and joined on one JobCounter.
         if (!parallelSystems.empty() && jobSystem) {
             JobSystem::JobCounter waveCounter;
-            for (size_t i = 0; i < parallelSystems.size(); ++i) {
-                auto& system = parallelSystems[i];
+            for (size_t slot = 0; slot < parallelSystems.size(); ++slot) {
+                auto& system = parallelSystems[slot];
                 if (!system->IsEnabled()) continue;
-                uint32 n = (i < parEveryNFrames.size()) ? parEveryNFrames[i] : 1u;
-                if (n > 1u) {
-                    uint32 c = (i < parFrameCounters.size()) ? parFrameCounters[i]++ : 0u;
-                    if ((c % n) != 0u) continue;
-                }
-                const float32 systemDelta = FrameDelta(parTime[i], world, deltaTime);
+                const SystemRateStep step = PlanParallelRun(slot, world, deltaTime);
+                if (step.Steps == 0u) continue;
+                const float32 systemDelta = step.StepDelta;
                 if (system->RequiresExclusiveUpdate()) {
                     jobSystem->Wait(waveCounter);
-                    system->Update(world, systemDelta);
+                    RunParallelSlot(slot, world, systemDelta);
                 } else {
-                    ISystem* sys = system.get();
-                    jobSystem->Run([sys, &world, systemDelta]() {
-                        sys->Update(world, systemDelta);
+                    jobSystem->Run([this, slot, &world, systemDelta]() {
+                        RunParallelSlot(slot, world, systemDelta);
                     }, waveCounter);
                 }
             }
             jobSystem->Wait(waveCounter);
         } else {
-            for (size_t i = 0; i < parallelSystems.size(); ++i) {
-                auto& system = parallelSystems[i];
-                if (system && system->IsEnabled())
-                    system->Update(world, FrameDelta(parTime[i], world, deltaTime));
+            for (size_t slot = 0; slot < parallelSystems.size(); ++slot) {
+                auto& system = parallelSystems[slot];
+                if (!system || !system->IsEnabled()) continue;
+                const SystemRateStep step = PlanParallelRun(slot, world, deltaTime);
+                if (step.Steps != 0u)
+                    RunParallelSlot(slot, world, step.StepDelta);
             }
         }
     }
 
 private:
+    // The one place where a system update runs: through the update runner when one is set.
+    void RunUpdate(ISystem& system, const char* scopeName, World& world, float32 deltaTime) {
+        if (m_UpdateRunner)
+            m_UpdateRunner(scopeName, system, world, deltaTime);
+        else
+            system.Update(world, deltaTime);
+    }
+
+    // One update of a parallel slot and its end.
+    void RunParallelSlot(size_t slot, World& world, float32 deltaTime) {
+        RunUpdate(*parallelSystems[slot], m_ParallelScopeNames[slot], world, deltaTime);
+        parallelSystems[slot]->EndUpdate(world);
+    }
+
     // The delta a Frame system of `time` gets from the frame delta. Read after the clock advanced.
     static float32 FrameDelta(SystemTime time, World& world, float32 frameDelta) {
         if (time == SystemTime::Real)
@@ -432,101 +461,177 @@ private:
                std::find(m_EditModeSlots.begin(), m_EditModeSlots.end(), slot) == m_EditModeSlots.end();
     }
 
-    // The delta a sequential system gets: the fixed delta for a Simulation system, as passed.
-    float32 SystemDelta(size_t idx, World& world, float32 deltaTime) const {
-        if (seqCadence[idx] == SystemCadence::Simulation)
-            return deltaTime;
-        return FrameDelta(seqTime[idx], world, deltaTime);
+    struct ScheduledSlotRun {
+        size_t Slot = 0;
+        uint32 Steps = 0;
+        float32 StepDelta = 0.0f;
+    };
+
+    // Resolves how many times sequential slot `idx` runs this outer invocation and with what delta: a Simulation
+    // slot from the clock's tick, a Frame slot from its own rate state, which changes here, on the calling thread
+    // before any wave fork.
+    ScheduledSlotRun PlanSlotRun(size_t idx, World& world, float32 deltaTime) {
+        ScheduledSlotRun run{idx, 0u, 0.0f};
+        const SystemRate rate = (idx < seqRate.size()) ? seqRate[idx] : SystemRate::EveryRun();
+        const SimulationClock& clock = world.GetSimulationClock();
+        if (seqCadence[idx] == SystemCadence::Simulation) {
+            const SystemRateStep step = SimulationRateStep(rate, clock.GetTick(), clock.GetFixedDeltaSeconds());
+            run.Steps = step.Steps;
+            run.StepDelta = step.StepDelta;
+            if (step.LosesTime && !seqRateState[idx].LostTimeLogged)
+                LogLostTime(idx, clock);
+            return run;
+        }
+        const float32 directDelta = FrameDelta(seqTime[idx], world, deltaTime);
+        SystemTime time = seqTime[idx];
+        float64 inputDt = 0.0;
+        if (rate.Kind == SystemRateKind::Hz) {
+            if (rate.UseExplicitTime)
+                time = rate.Time;
+            if (time == SystemTime::Real) {
+                inputDt = (std::isfinite(deltaTime) && deltaTime > 0.0f)
+                              ? std::min(static_cast<float64>(deltaTime), SimulationClock::kMaxFrameDeltaSeconds)
+                              : 0.0;
+            } else {
+                inputDt = clock.m_FrameSeconds;
+            }
+        }
+        const SystemRateStep step = seqRateState[idx].Advance(rate, time, inputDt, directDelta);
+        run.Steps = step.Steps;
+        run.StepDelta = step.StepDelta;
+        return run;
+    }
+
+    // Whether parallel slot `slot` runs in this frame and with what delta. Changes the slot's rate state, on the calling
+    // thread before the fork.
+    SystemRateStep PlanParallelRun(size_t slot, World& world, float32 deltaTime) {
+        return parRateState[slot].Advance(parRate[slot], parTime[slot], 0.0, FrameDelta(parTime[slot], world, deltaTime));
+    }
+
+    void LogLostTime(size_t slot, const SimulationClock& clock) {
+        seqRateState[slot].LostTimeLogged = true;
+        Logger::Log::Warning("[ECS] system '{}' at {} Hz has more than {} runs in a fixed step of {} s, and the runs over "
+                             "that number are lost; lower the rate, or raise maxCatchUp",
+                             systems[slot]->GetName(), seqRate[slot].RateHz, seqRate[slot].MaxCatchUp,
+                             clock.GetFixedDeltaSeconds());
+    }
+
+    // Runs the planned updates of one slot, one after another, and ends them when no later wave does.
+    void RunSteps(const ScheduledSlotRun& run, World& world) {
+        for (uint32 step = 0; step < run.Steps; ++step)
+            RunUpdate(*systems[run.Slot], m_SequentialScopeNames[run.Slot], world, run.StepDelta);
+        if (!seqEndsLater[run.Slot])
+            systems[run.Slot]->EndUpdate(world);
     }
 
     // The flat sequential path (no execution plan): the systems of one cadence in slot order.
     void UpdateFlatSequential(World& world, float32 deltaTime, SystemCadence cadence) {
-        for (size_t i = 0; i < systems.size(); ++i) {
-            auto& system = systems[i];
-            if (!system || !system->IsEnabled() || SkipsPlayOnly(i)) continue; // null = retired slot
-            if (seqCadence[i] != cadence) continue;
+        for (size_t slot = 0; slot < systems.size(); ++slot) {
+            auto& system = systems[slot];
+            if (!system || !system->IsEnabled() || SkipsPlayOnly(slot)) continue; // null = retired slot
+            if (seqCadence[slot] != cadence) continue;
 
-            const uint32 everyN = (i < seqEveryNFrames.size()) ? seqEveryNFrames[i] : 1u;
-            if (everyN > 1u) {
-                const uint32 runCount = (i < seqFrameCounters.size()) ? seqFrameCounters[i]++ : 0u;
-                if ((runCount % everyN) != 0u) continue;
-            }
+            const ScheduledSlotRun planned = PlanSlotRun(slot, world, deltaTime);
+            if (planned.Steps == 0u)
+                continue;
+            const auto start = std::chrono::high_resolution_clock::now();
+            RunSteps(planned, world);
+            const auto end = std::chrono::high_resolution_clock::now();
 
-            auto start = std::chrono::high_resolution_clock::now();
-            system->Update(world, SystemDelta(i, world, deltaTime));
-            auto end = std::chrono::high_resolution_clock::now();
-
-            if (trackPerformance && i < performanceData.size()) {
-                auto duration = std::chrono::duration<float32, std::milli>(end - start).count();
-                UpdatePerformanceData(i, duration);
+            if (trackPerformance && slot < performanceData.size()) {
+                const auto duration = std::chrono::duration<float32, std::milli>(end - start).count();
+                UpdatePerformanceData(slot, duration);
             }
         }
     }
 
-    // Runs one system on the calling thread. With a traced frame it stamps
+    // Runs one planned slot on the calling thread. With a traced sample it stamps
     // the body into `sample` (written only here, by this thread) and counts
     // the jobs the body publishes.
-    void UpdateSequentialSystem(size_t idx, World& world, float32 deltaTime,
-                                SystemWaveTrace::Frame* frame = nullptr,
-                                uint16 sample = SystemWaveTrace::kNoSample) {
-        deltaTime = SystemDelta(idx, world, deltaTime);
-        if (frame && sample != SystemWaveTrace::kNoSample) {
-            UpdateTracedSystem(idx, world, deltaTime, frame->Systems[sample]);
+    void UpdateSequentialSystem(const ScheduledSlotRun& run, World& world,
+                                SystemWaveTrace::SystemSample* sample = nullptr) {
+        if (sample) {
+            UpdateTracedSystem(run, world, *sample);
             return;
         }
-        if (!trackPerformance || idx >= performanceData.size()) {
-            systems[idx]->Update(world, deltaTime);
+        if (!trackPerformance || run.Slot >= performanceData.size()) {
+            RunSteps(run, world);
             return;
         }
         const auto start = std::chrono::high_resolution_clock::now();
-        systems[idx]->Update(world, deltaTime);
+        RunSteps(run, world);
         const auto duration = std::chrono::duration<float32, std::milli>(
             std::chrono::high_resolution_clock::now() - start).count();
-        UpdatePerformanceData(idx, duration);
+        UpdatePerformanceData(run.Slot, duration);
     }
 
-    void UpdateTracedSystem(size_t idx, World& world, float32 deltaTime,
-                            SystemWaveTrace::SystemSample& sample) {
+    void UpdateTracedSystem(const ScheduledSlotRun& run, World& world, SystemWaveTrace::SystemSample& sample) {
         const size_t worker = jobSystem ? jobSystem->GetCurrentWorkerId() : SIZE_MAX;
         sample.Worker = worker < SystemWaveTrace::kCallerThread ? static_cast<uint16>(worker)
                                                                 : SystemWaveTrace::kCallerThread;
-        ISystem& system = *systems[idx];
+        ISystem& system = *systems[run.Slot];
         SystemWaveTrace::BodyInterval interval(system.GetName());
         JobSystem::WorkStealingThreadPool::PublishCountScope publishes(sample.Publishes);
+#if GE_DEBUG_INSTRUMENTATION
+        StampAuditLog* auditLog = m_WaveTrace.GetStampAuditLog(sample.Slot);
+        const StampAuditLog::Binding auditBinding(auditLog);
+        if (auditLog)
+            auditLog->BeginUpdate(world.GetGlobalSystemVersion() + 1);
+#endif
         sample.BeginNs = SystemWaveTrace::NowNs();
-        system.Update(world, deltaTime);
+        RunSteps(run, world);
         sample.EndNs = SystemWaveTrace::NowNs();
-        if (trackPerformance && idx < performanceData.size()) {
-            UpdatePerformanceData(idx, static_cast<float32>(sample.EndNs - sample.BeginNs) * 1.0e-6f);
+#if GE_DEBUG_INSTRUMENTATION
+        if (auditLog) {
+            const StampAuditLog::UpdateCounts counts = auditLog->Finish(system.GetName());
+            sample.StampedChunks = counts.StampedChunks;
+            sample.FalseStamps = counts.FalseStamps;
+        }
+#endif
+        if (trackPerformance && run.Slot < performanceData.size()) {
+            UpdatePerformanceData(run.Slot, static_cast<float32>(sample.EndNs - sample.BeginNs) * 1.0e-6f);
         }
     }
 
-    // A traced system's sample in `frame`, or kNoSample when untraced.
-    uint16 AddTracedSystem(SystemWaveTrace::Frame* frame, SystemWaveTrace::WaveSample* wave, size_t idx) {
+    // A traced system's sample in `frame`, or null when untraced. A dropped wave
+    // (a null `wave`) counted its systems when BeginWave dropped it.
+    SystemWaveTrace::SystemSample* AddTracedSystem(SystemWaveTrace::Frame* frame, SystemWaveTrace::WaveSample* wave,
+                                                   size_t idx) {
         if (!frame || !wave)
-            return SystemWaveTrace::kNoSample;
+            return nullptr;
         return m_WaveTrace.AddSystem(*frame, *wave, static_cast<uint32>(idx));
     }
 
-    void UpdateWaveRange(std::span<const size_t> enabled, size_t begin, size_t end,
-                         World& world, float32 deltaTime,
+    // The most waves and system updates one frame of the plan runs at `maxStepsPerFrame`:
+    // a Frame wave runs once, a Simulation wave once a step. In 64 bits, because the cap has no limit.
+    SystemWaveTrace::FrameCapacity WaveTraceCapacity(uint32 maxStepsPerFrame) const {
+        SystemWaveTrace::FrameCapacity capacity;
+        for (const SystemExecutionPlan::Wave& wave : m_ExecutionPlan.Waves) {
+            const uint64 runs = wave.Cadence == SystemCadence::Simulation ? maxStepsPerFrame : 1u;
+            capacity.Waves += runs;
+            capacity.Systems += runs * wave.SystemIndices.size();
+        }
+        return capacity;
+    }
+
+    void UpdateWaveRange(std::span<const ScheduledSlotRun> enabled, size_t begin, size_t end,
+                         World& world,
                          SystemWaveTrace::Frame* frame, SystemWaveTrace::WaveSample* wave) {
         if (begin == end) return;
         if (end - begin == 1 || !jobSystem || !m_ParallelWaves) {
             for (size_t i = begin; i < end; ++i)
-                UpdateSequentialSystem(enabled[i], world, deltaTime, frame,
-                                       AddTracedSystem(frame, wave, enabled[i]));
+                UpdateSequentialSystem(enabled[i], world, AddTracedSystem(frame, wave, enabled[i].Slot));
             return;
         }
         if (frame && wave) {
-            UpdateTracedFork(enabled, begin, end, world, deltaTime, *frame, *wave);
+            UpdateTracedFork(enabled, begin, end, world, *frame, *wave);
             return;
         }
         JobSystem::JobCounter waveCounter;
         for (size_t i = begin; i < end; ++i) {
-            const size_t idx = enabled[i];
-            jobSystem->Run([this, idx, &world, deltaTime]() {
-                UpdateSequentialSystem(idx, world, deltaTime);
+            const ScheduledSlotRun run = enabled[i];
+            jobSystem->Run([this, run, &world]() {
+                UpdateSequentialSystem(run, world);
             }, waveCounter);
         }
         jobSystem->Wait(waveCounter);
@@ -534,21 +639,20 @@ private:
 
     // The forked range of a traced wave: a publish stamp per system, the
     // publish loop's jobs counted, the join timed.
-    void UpdateTracedFork(std::span<const size_t> enabled, size_t begin, size_t end,
-                          World& world, float32 deltaTime,
+    void UpdateTracedFork(std::span<const ScheduledSlotRun> enabled, size_t begin, size_t end,
+                          World& world,
                           SystemWaveTrace::Frame& frame, SystemWaveTrace::WaveSample& wave) {
         JobSystem::JobCounter waveCounter;
         {
             JobSystem::WorkStealingThreadPool::PublishCountScope publishes(frame.WaveForkPublishes);
             for (size_t i = begin; i < end; ++i) {
-                const size_t idx = enabled[i];
-                const uint16 sample = m_WaveTrace.AddSystem(frame, wave, static_cast<uint32>(idx));
-                if (sample != SystemWaveTrace::kNoSample)
-                    frame.Systems[sample].PublishNs = SystemWaveTrace::NowNs();
+                const ScheduledSlotRun run = enabled[i];
+                SystemWaveTrace::SystemSample* sample = m_WaveTrace.AddSystem(frame, wave, static_cast<uint32>(run.Slot));
+                if (sample)
+                    sample->PublishNs = SystemWaveTrace::NowNs();
                 ++wave.Forks;
-                SystemWaveTrace::Frame* framePtr = &frame;
-                jobSystem->Run([this, idx, &world, deltaTime, framePtr, sample]() {
-                    UpdateSequentialSystem(idx, world, deltaTime, framePtr, sample);
+                jobSystem->Run([this, run, &world, sample]() {
+                    UpdateSequentialSystem(run, world, sample);
                 }, waveCounter);
             }
         }
@@ -562,10 +666,14 @@ private:
     // Each Frame wave once with the frame delta. Each run of adjacent Simulation waves once per
     // clock step with the fixed delta; every run of the frame steps the same ticks.
     void UpdateWaveBased(World& world, float32 deltaTime) {
+        SimulationClock& clock = world.GetSimulationClock();
         SystemWaveTrace::Frame* frame = nullptr;
         if (m_WaveTrace.IsEnabled())
-            frame = &m_WaveTrace.BeginFrame(jobSystem ? jobSystem->GetPublishedJobCount() : 0);
-        SimulationClock& clock = world.GetSimulationClock();
+            frame = &m_WaveTrace.BeginFrame(jobSystem ? jobSystem->GetPublishedJobCount() : 0,
+                                            WaveTraceCapacity(clock.GetMaxStepsPerFrame()));
+#if GE_DEBUG_INSTRUMENTATION
+        world.SetStampAuditArmed(frame != nullptr);
+#endif
         const float32 fixedDelta = static_cast<float32>(clock.GetFixedDeltaSeconds());
         const std::vector<SystemExecutionPlan::Wave>& waves = m_ExecutionPlan.Waves;
         size_t runBegin = 0;
@@ -577,13 +685,18 @@ private:
             if (cadence == SystemCadence::Frame) {
                 UpdateWaves(world, deltaTime, runBegin, runEnd, frame);
             } else {
+                const World::StepHooks& stepHooks = world.GetStepHooks();
+                if (clock.GetStepsThisFrame() > 0)
+                    stepHooks.Call(stepHooks.BeginRun, world);
                 clock.RestartSteps();
                 while (clock.BeginStep())
                 {
+                    stepHooks.Call(stepHooks.BeginStep, world);
                     UpdateWaves(world, fixedDelta, runBegin, runEnd, frame);
                     // Every pending deferred command of the world applies here, after the waves
                     // of the step have joined, so the next step sees it.
                     world.ProcessCommands();
+                    stepHooks.Call(stepHooks.EndStep, world);
                 }
             }
             runBegin = runEnd;
@@ -597,45 +710,47 @@ private:
                      SystemWaveTrace::Frame* frame) {
         for (size_t planWave = firstWave; planWave < endWave; ++planWave) {
             const auto& wave = m_ExecutionPlan.Waves[planWave];
-            // Collect enabled systems in this wave. The list lives in the calling
-            // thread's scratch until the wave has joined; forked bodies receive
-            // indices, never the list.
+            // Collect enabled systems and resolve their per-slot rate plan on the calling thread.
+            // The list lives in the calling thread's scratch until the wave has joined.
             Memory::ScratchScope scratch;
-            std::span<size_t> enabledSlots =
-                scratch.AllocateArrayForOverwrite<size_t>(wave.SystemIndices.size());
+            std::span<ScheduledSlotRun> enabledSlots =
+                scratch.AllocateArrayForOverwrite<ScheduledSlotRun>(wave.SystemIndices.size());
             size_t enabledCount = 0;
             for (size_t idx : wave.SystemIndices) {
                 if (idx >= systems.size()) continue;
                 auto& sys = systems[idx];
                 if (!sys || !sys->IsEnabled() || SkipsPlayOnly(idx)) continue;
 
-                // Frequency control
-                uint32 n = (idx < seqEveryNFrames.size()) ? seqEveryNFrames[idx] : 1u;
-                if (n > 1u) {
-                    uint32 c = (idx < seqFrameCounters.size()) ? seqFrameCounters[idx]++ : 0u;
-                    if ((c % n) != 0u) continue;
-                }
-                enabledSlots[enabledCount++] = idx;
+                const ScheduledSlotRun planned = PlanSlotRun(idx, world, deltaTime);
+                if (planned.Steps == 0u) continue;
+                enabledSlots[enabledCount++] = planned;
             }
 
-            if (enabledCount == 0) continue;
-            const std::span<const size_t> enabled = enabledSlots.first(enabledCount);
+            // A copy: a system that is added from inside an update moves the waves of the plan.
+            const std::span<const size_t> updateEnds = scratch.CopyArray(std::span<const size_t>(wave.UpdateEnds));
+            if (enabledCount + updateEnds.size() == 0) continue;
+            const std::span<const ScheduledSlotRun> enabled = enabledSlots.first(enabledCount);
 
             SystemWaveTrace::WaveSample* waveSample =
-                frame ? m_WaveTrace.BeginWave(*frame, static_cast<uint32>(planWave)) : nullptr;
+                frame ? m_WaveTrace.BeginWave(*frame, static_cast<uint32>(planWave), static_cast<uint32>(enabled.size()))
+                      : nullptr;
 
             // Each exclusive system splits this wave into joined ranges. It
             // never leaves the caller thread or overlaps a neighboring range.
             // No extra vector or task registry is needed for the split.
             size_t begin = 0;
             for (size_t i = 0; i < enabled.size(); ++i) {
-                if (!systems[enabled[i]]->RequiresExclusiveUpdate()) continue;
-                UpdateWaveRange(enabled, begin, i, world, deltaTime, frame, waveSample);
-                UpdateSequentialSystem(enabled[i], world, deltaTime, frame,
-                                       AddTracedSystem(frame, waveSample, enabled[i]));
+                if (!systems[enabled[i].Slot]->RequiresExclusiveUpdate()) continue;
+                UpdateWaveRange(enabled, begin, i, world, frame, waveSample);
+                UpdateSequentialSystem(enabled[i], world, AddTracedSystem(frame, waveSample, enabled[i].Slot));
                 begin = i + 1;
             }
-            UpdateWaveRange(enabled, begin, enabled.size(), world, deltaTime, frame, waveSample);
+            UpdateWaveRange(enabled, begin, enabled.size(), world, frame, waveSample);
+
+            for (const size_t slot : updateEnds) {
+                if (slot < systems.size() && systems[slot])
+                    systems[slot]->EndUpdate(world);
+            }
 
             if (waveSample)
                 m_WaveTrace.EndWave(*frame, *waveSample);
@@ -709,27 +824,36 @@ public:
         return matched;
     }
 
-    // Configure update frequency (every N frames). Returns true if a system was matched.
-    bool SetSystemEveryNFramesByName(const std::string& systemName, uint32 n) {
-        // Sequential systems
+    // Configure update rate for a sequential system by name. Returns true if valid and matched; a system keeps its
+    // rate when the new one is not valid for it. The count of the frames and the time that waits for a run stay, so
+    // the rate can be set in each frame.
+    bool SetSystemRateByName(const std::string& systemName, SystemRate rate) {
         for (size_t i = 0; i < systems.size(); ++i) {
             auto& s = systems[i];
-            if (s && s->GetName() && systemName == s->GetName()) {
-                if (i >= seqEveryNFrames.size()) seqEveryNFrames.resize(i+1, 1u);
-                if (i >= seqFrameCounters.size()) seqFrameCounters.resize(i+1, 0u);
-                seqEveryNFrames[i] = (n < 1u) ? 1u : n;
-                seqFrameCounters[i] = 0u;
-                return true;
-            }
+            if (s && s->GetName() && systemName == s->GetName())
+                return ApplySlotRate(i, rate);
         }
+        return false;
+    }
+
+    template<typename T>
+    bool SetRate(SystemRate rate) {
+        for (size_t i = 0; i < systems.size(); ++i) {
+            if (dynamic_cast<T*>(systems[i].get()))
+                return ApplySlotRate(i, rate);
+        }
+        return false;
+    }
+
+    // Configure update frequency (every N frames). Returns true if a system was matched.
+    bool SetSystemEveryNFramesByName(const std::string& systemName, uint32 n) {
+        if (SetSystemRateByName(systemName, SystemRate::EveryNRuns(std::max(n, 1u))))
+            return true;
         // Parallel systems
         for (size_t i = 0; i < parallelSystems.size(); ++i) {
             auto& s = parallelSystems[i];
             if (s && s->GetName() && systemName == s->GetName()) {
-                if (i >= parEveryNFrames.size()) parEveryNFrames.resize(i+1, 1u);
-                if (i >= parFrameCounters.size()) parFrameCounters.resize(i+1, 0u);
-                parEveryNFrames[i] = (n < 1u) ? 1u : n;
-                parFrameCounters[i] = 0u;
+                parRate[i] = SystemRate::EveryNRuns(std::max(n, 1u));
                 return true;
             }
         }
@@ -738,23 +862,12 @@ public:
 
     template<typename T>
     bool SetEveryNFrames(uint32 n) {
-        // Sequential
-        for (size_t i = 0; i < systems.size(); ++i) {
-            if (dynamic_cast<T*>(systems[i].get())) {
-                if (i >= seqEveryNFrames.size()) seqEveryNFrames.resize(i+1, 1u);
-                if (i >= seqFrameCounters.size()) seqFrameCounters.resize(i+1, 0u);
-                seqEveryNFrames[i] = (n < 1u) ? 1u : n;
-                seqFrameCounters[i] = 0u;
-                return true;
-            }
-        }
+        if (SetRate<T>(SystemRate::EveryNRuns(std::max(n, 1u))))
+            return true;
         // Parallel
         for (size_t i = 0; i < parallelSystems.size(); ++i) {
             if (dynamic_cast<T*>(parallelSystems[i].get())) {
-                if (i >= parEveryNFrames.size()) parEveryNFrames.resize(i+1, 1u);
-                if (i >= parFrameCounters.size()) parFrameCounters.resize(i+1, 0u);
-                parEveryNFrames[i] = (n < 1u) ? 1u : n;
-                parFrameCounters[i] = 0u;
+                parRate[i] = SystemRate::EveryNRuns(std::max(n, 1u));
                 return true;
             }
         }
@@ -771,19 +884,35 @@ public:
         m_ExecutionPlan = {};
         m_LateAddedSystems.clear();
         m_WaveTrace.Clear();
-        seqEveryNFrames.clear();
-        seqFrameCounters.clear();
-        parEveryNFrames.clear();
-        parFrameCounters.clear();
+        seqRate.clear();
+        seqRateState.clear();
+        parRate.clear();
+        parRateState.clear();
         seqCadence.clear();
         seqTime.clear();
         seqRunsIn.clear();
+        seqEndsLater.clear();
         m_EditModeSlots.clear();
         parTime.clear();
+        m_SequentialScopeNames.clear();
+        m_ParallelScopeNames.clear();
         Logger::Log::Debug("[ECS] All systems cleared");
     }
 
 private:
+    // Gives sequential slot `i` the rate. Returns false, with a message, and keeps the slot's rate when the system
+    // cannot have the new one.
+    bool ApplySlotRate(size_t i, SystemRate rate) {
+        if (const char* fault = RateFault(rate, seqCadence[i])) {
+            Logger::Log::Error("[ECS] system '{}': invalid rate (kind={}, hz={}, divisor={}, maxCatchUp={}); it keeps "
+                               "its rate — {}",
+                               systems[i]->GetName(), static_cast<uint32>(rate.Kind), rate.RateHz, rate.Divisor,
+                               rate.MaxCatchUp, fault);
+            return false;
+        }
+        seqRate[i] = rate;
+        return true;
+    }
     void UpdatePerformanceData(size_t index, float32 frameTime) {
         auto& perf = performanceData[index];
         perf.UpdateCount++;

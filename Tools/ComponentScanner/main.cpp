@@ -5,8 +5,8 @@
 #include <string>
 #include <vector>
 
-// Run takes the arguments as UTF-8. Windows hands a narrow main its arguments in the ANSI code
-// page, which cannot spell every path, so the wide arguments are converted instead.
+// Run takes the arguments as UTF-8. The narrow arguments of a main are UTF-8 only from Windows 10 version 1903 on
+// (cmake/Utf8CodePage.cmake), so the wide arguments are converted instead.
 #if defined(_WIN32)
 int wmain(int argc, wchar_t** argv)
 {

@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <numbers>
 
 namespace GameEngine::Engine::Renderer
@@ -86,39 +87,34 @@ void WriteLinkedSunIntensity(ECS::World& world, ECS::EntityHandle lightEntity, f
         lightW->Intensity = intensity;
 }
 
-// Turns `lightEntity`, which the drive has already checked is drivable, to shine from `targetDir`. With `hold`
-// false (the first frame of a drive) it writes even when the direction is right, so the light holds a rotation times
-// a scale: a basis with a shear has no rotation line in a save.
-void WriteLinkedSunDirection(ECS::World& world, ECS::EntityHandle lightEntity, const Mathematics::Vector3& targetDir,
-                             bool hold)
+// Turns `lightEntity`, which the drive has already checked is drivable, to shine from `write.TowardSun`. It writes
+// when the target or the light's basis differs, bit for bit, from the last write; with `write.HoldDirection` false
+// (the first frame of a drive) it writes always, so the light holds a rotation times a scale and never a sheared basis.
+void WriteLinkedSunDirection(ECS::World& world, ECS::EntityHandle lightEntity, SkySunDriveWrite& write)
 {
     const auto* localXf = world.GetComponent<Components::Transform>(lightEntity);
-
-    // Value-gated on the shine direction, not the matrix bytes, so an idle frame takes no write grant (the
-    // IdleEditorStampCount gate). The hold band steps the sun by about 0.028 degrees, about one cascade-0 shadow texel.
-    // Each write takes the scale from the column lengths again, so the scale moves by rounding.
+    // A standing hour gives the same target bits every frame and takes no write grant (the IdleEditorStampCount
+    // gate); any change of the hour turns the light. The target is compared, not the light's direction: a written
+    // basis does not give its direction back bit for bit. A basis that another writer changed is written back.
+    const bool sameTarget = std::memcmp(&write.TowardSun, &write.PreviousTowardSun, sizeof(write.TowardSun)) == 0;
+    const bool sameBasis = std::memcmp(&localXf->Basis, &write.PreviousBasis, sizeof(localXf->Basis)) == 0;
+    if (write.HoldDirection && sameTarget && sameBasis)
     {
-        // Toward-sun is -col2 (shine is +col2).
-        const Mathematics::Vector3 currentSun =
-            (Mathematics::Vector3(localXf->Basis[2]) * -1.0f).NormalizeOr(kZenith);
-        const Mathematics::Vector3 targetSun = targetDir.NormalizeOr(kZenith);
-        const float align = Mathematics::Vector3::Dot(currentSun, targetSun);
-        constexpr float kSunDirHoldBand = 1e-7f;
-        // Written as !(>=) so a NaN align (a degenerate or zero-scale authored matrix) fails open into the write
-        // path: `align < band` would hold forever and leave the sun not drivable.
-        if (!hold || !(align >= 1.0f - kSunDirHoldBand))
-        {
-            Components::Transform updatedXf = *localXf;
-            WriteLightSunDir(updatedXf, targetDir);
-            if (auto* xfW = world.GetComponentForWrite<Components::Transform>(lightEntity))
-                *xfW = updatedXf;
-        }
+        write.WrittenTowardSun = write.PreviousTowardSun;
+        write.WrittenBasis = write.PreviousBasis;
+        return;
     }
+    Components::Transform updatedXf = *localXf;
+    WriteLightSunDir(updatedXf, write.TowardSun);
+    if (auto* xfW = world.GetComponentForWrite<Components::Transform>(lightEntity))
+        *xfW = updatedXf;
+    write.WrittenTowardSun = write.TowardSun;
+    write.WrittenBasis = updatedXf.Basis;
 }
 
 void WriteSunDirection(ECS::World& world, ECS::EntityHandle light, SkySunDriveWrite& write)
 {
-    WriteLinkedSunDirection(world, light, write.TowardSun, write.HoldDirection);
+    WriteLinkedSunDirection(world, light, write);
 }
 
 void WriteSunColor(ECS::World& world, ECS::EntityHandle light, SkySunDriveWrite& write)

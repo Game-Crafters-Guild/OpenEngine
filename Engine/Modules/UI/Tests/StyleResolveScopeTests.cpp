@@ -66,7 +66,8 @@ struct WalkedFields
         const VisualStyle& b = o.Visual;
         return a.Color == b.Color && a.FontSize == b.FontSize && a.FontWeight == b.FontWeight &&
                a.FontStyle == b.FontStyle && a.FontVariant == b.FontVariant && a.FontFamily == b.FontFamily &&
-               a.TextAlign == b.TextAlign && a.WordBreak == b.WordBreak && a.OverflowWrap == b.OverflowWrap &&
+               a.TextAlign == b.TextAlign && a.TextAlignSpecified == b.TextAlignSpecified &&
+               a.WordBreak == b.WordBreak && a.OverflowWrap == b.OverflowWrap &&
                a.WhiteSpace == b.WhiteSpace && a.LineHeight == b.LineHeight && a.LetterSpacing == b.LetterSpacing &&
                a.Cursor == b.Cursor && a.Visible == b.Visible && a.PointerEvents == b.PointerEvents &&
                a.Opacity == b.Opacity;

@@ -1,6 +1,7 @@
 #include "Prefabs/PrefabHierarchyRows.h"
 
 #include "Assets/AssetCreation.h"
+#include "Assets/AssetRename.h"
 #include "Assets/AssetsFolderDropRegistry.h"
 #include "Editor/DragDropPayloads.h"
 #include "Editor/Entities/EditorComponentTraits.h"
@@ -12,6 +13,7 @@
 #include "Inspectors/DefaultComponentInspector.h"
 #include "Prefabs/CreatePrefab/CreatePrefabCommand.h"
 #include "Prefabs/CreatePrefab/CreatePrefabDialog.h"
+#include "Prefabs/InstanceEntryWatch.h"
 #include "Prefabs/PrefabOverridesList/PrefabOverridesList.h"
 #include "Prefabs/PrefabBar.h"
 #include "Prefabs/PrefabInstanceDescriptions.h"
@@ -28,6 +30,7 @@
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
 #include "AssetCore/AssetTypes.h"
+#include "AssetCore/GUID.h"
 #include "Components/HierarchyQueries.h"
 #include "Components/Name.h"
 #include "Components/PrefabInstance.h"
@@ -38,14 +41,20 @@
 #include "Events/Event.h"
 #include "Logger/Logger.h"
 #include "Scene/PrefabAuthoring.h"
+#include "Scene/SceneIO.h"
 #include "Scene/SceneSchemaRegistry.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
+#include "Types/Types.h"
 
 #include <algorithm>
 #include <filesystem>
 #include <format>
 #include <functional>
 #include <memory>
+#include <new>
+#include <ranges>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -76,6 +85,7 @@ struct CreatePrefabTarget
     UndoRedoService* Undo = nullptr;
     std::function<void(ECS::EntityHandle)> SelectEntity;
     std::function<void()> NotifyWorldStructureChanged;
+    std::function<EditWindowScope*()> EditWindows; // HierarchyCommandContext::EditWindows
 };
 
 // Create Prefab applies to an entity that is not an instance and is not inside one.
@@ -90,15 +100,14 @@ std::string PrefabFileStem(ECS::World& world, ECS::EntityHandle root)
 {
     const auto* name = world.GetComponent<Components::Name>(root);
     const std::string stem = name ? TrimWhitespace(std::string(name->View())) : std::string();
-    return CreatePrefabDialog::DescribeNameProblem(stem).empty() ? stem : std::string("Prefab");
+    return DescribeAssetNameProblem(stem, ".prefab").empty() ? stem : std::string("Prefab");
 }
 
 // True for an instance root that is inside no other instance: Unpack applies to it.
 bool CanUnpack(ECS::World& world, ECS::EntityHandle entity)
 {
-    const AssetRegistry& registry = EngineCore::GetInstance().GetAssetManager().GetRegistry();
     const auto* parent = world.GetComponent<Components::Parent>(entity);
-    return ClassifyPrefabRow(world, entity, registry).Role == PrefabRowRole::InstanceRoot &&
+    return world.HasComponent<Components::PrefabInstance>(entity) &&
            !FindInstanceRoot(world, parent ? parent->Entity : ECS::EntityHandle{}).IsValid();
 }
 
@@ -138,6 +147,8 @@ std::string DescribeCreateRefusal(ECS::World& world, const std::vector<ECS::Enti
         return "Select an entity in the scene to create a prefab.";
     for (const ECS::EntityHandle root : roots)
     {
+        if (std::string lost = Scene::DescribeLostPrefab(world, root); !lost.empty())
+            return lost;
         if (!CanCreatePrefab(world, root))
             return std::format("{} is part of a prefab instance. Unpack the instance, or select entities outside "
                                "prefab instances.",
@@ -153,6 +164,50 @@ void NotifyPrefabCreation(const CreatePrefabTarget& target)
         target.NotifyWorldStructureChanged();
 }
 
+// Undoes `command`. False, with the cause in the Log, when the system does not take the file back; the command can then
+// undo it later.
+bool UndoCreate(CreatePrefabCommand& command)
+{
+    try
+    {
+        return command.TryUndo() != ReplayResult::Refused;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return false;
+    }
+}
+
+// Undoes `commands`, the last one first; each made the file at its index in `prefabFiles`. A command that the system
+// does not undo stays in the list, and its file goes to `staying`, which has the room.
+void UndoCreates(std::vector<std::unique_ptr<CreatePrefabCommand>>& commands,
+                 const std::vector<std::filesystem::path>& prefabFiles,
+                 std::vector<const std::filesystem::path*>& staying)
+{
+    for (std::size_t index = commands.size(); index-- > 0;)
+    {
+        if (UndoCreate(*commands[index]))
+            commands[index].reset();
+        else
+            staying.push_back(&prefabFiles[index]);
+    }
+    std::erase(commands, nullptr);
+}
+
+// The sentence for a user whose creates were undone, except those of the files `staying`.
+std::string DescribeUndoneCreates(const std::vector<const std::filesystem::path*>& staying)
+{
+    if (staying.empty())
+        return " No prefab was created.";
+    // In the order of the roots.
+    const auto files = staying | std::views::reverse |
+                       std::views::transform([](const std::filesystem::path* file)
+                                             { return PathToNativeUtf8(file->filename()); });
+    return std::format(" These prefabs stay, because the system did not take their files back: {}. Undo Create Prefab "
+                       "to try again.",
+                       Join(files, ", "));
+}
+
 // Creates a prefab of each root at its file, as one undo step, and selects the one root. When one root
 // fails, the prefabs made before it are undone, so the files and the scene are as before.
 bool CreatePrefabsFromDialog(const CreatePrefabTarget& target, const std::vector<std::filesystem::path>& prefabFiles,
@@ -164,6 +219,10 @@ bool CreatePrefabsFromDialog(const CreatePrefabTarget& target, const std::vector
     if (prefabFiles.size() != target.Roots.size())
         return false;
     std::vector<std::unique_ptr<CreatePrefabCommand>> commands;
+    // Before the first write, because a command that is lost takes the replaced prefab with it.
+    commands.reserve(target.Roots.size());
+    std::vector<const std::filesystem::path*> staying;
+    staying.reserve(target.Roots.size());
     for (std::size_t index = 0; index < target.Roots.size(); ++index)
     {
         auto command = CreatePrefabCommand::Create(*target.World, target.Notifications, target.Roots[index],
@@ -173,27 +232,27 @@ bool CreatePrefabsFromDialog(const CreatePrefabTarget& target, const std::vector
         commands.push_back(std::move(command));
     }
     const bool created = commands.size() == target.Roots.size();
-    if (!created)
-    {
-        std::for_each(commands.rbegin(), commands.rend(), [](const auto& command) { command->Undo(); });
-        if (!commands.empty())
-            outError += " No prefab was created.";
-    }
-    const bool several = target.Roots.size() > 1;
-    if (created && target.Undo)
+    const bool undone = !created && !commands.empty();
+    if (undone)
+        UndoCreates(commands, prefabFiles, staying);
+    const bool several = commands.size() > 1;
+    if (!commands.empty() && target.Undo)
     {
         if (several)
-            target.Undo->BeginCompound(std::format("Create {} Prefabs", target.Roots.size()));
+            target.Undo->BeginCompound(std::format("Create {} Prefabs", commands.size()));
         for (auto& command : commands)
             target.Undo->CommitAlreadyApplied(std::move(command),
                 [&target]() { NotifyPrefabCreation(target); });
         if (several)
             target.Undo->EndCompound();
     }
-    if (!created || !target.Undo)
+    else
         NotifyPrefabCreation(target);
     if (created && !several && target.SelectEntity)
         target.SelectEntity(target.Roots.front());
+    // Last, because the text needs memory and the history then has the steps.
+    if (undone)
+        outError += DescribeUndoneCreates(staying);
     return created;
 }
 
@@ -238,6 +297,9 @@ UIElement& FindDialogRoot(UIElement& host)
 // Opens the dialog under `root` for `request`, and attaches the dialog on the first open.
 void ShowCreatePrefabDialog(UIElement& root, CreatePrefabDialogRequest request)
 {
+    EditWindowScope* scope = request.Target.EditWindows ? request.Target.EditWindows() : nullptr;
+    if (request.Target.EditWindows && !scope)
+        return;
     auto* dialog = dynamic_cast<CreatePrefabDialog*>(root.FindById(HashStringId(CreatePrefabDialog::kElementId)));
     if (!dialog)
     {
@@ -251,7 +313,7 @@ void ShowCreatePrefabDialog(UIElement& root, CreatePrefabDialogRequest request)
                                                       std::string& outError)
                  { return CreatePrefabsFromDialog(target, files, replace, outError); },
                  [world](const std::filesystem::path& file)
-                 { return CreatePrefabCommand::DescribeReplaceRefusal(*world, file); });
+                 { return CreatePrefabCommand::DescribeReplaceRefusal(*world, file); }, scope);
 }
 
 // Opens the dialog for `target` with the folder set to `folder`, a name per root from the root's name,
@@ -313,7 +375,7 @@ void OpenCreatePrefabDialog(const HierarchyCommandContext& context)
     }
     OpenCreatePrefabDialog(*context.DialogHost,
                            {context.World, roots, context.ChangeNotifications, context.Undo, context.SelectEntity,
-                            context.NotifyWorldStructureChanged},
+                            context.NotifyWorldStructureChanged, context.EditWindows},
                            DefaultPrefabFolder(context.EditorCtx));
 }
 
@@ -353,7 +415,8 @@ std::vector<std::filesystem::path> CreatePrefabFromFolderDrop(const AssetsFolder
         files.push_back(MakeNumberedFilePath(drop.Folder, PrefabFileStem(*target.World, root) + ".prefab", files));
         outgoing += Scene::CollectOutgoingReferences(*target.World, root).size();
     }
-    std::string error = std::format("Every name for a prefab in {} is taken. Drop on another folder.",
+    std::string error = std::format("No name for a prefab is free in {}, or the folder cannot be searched. Drop on "
+                                    "another folder.",
                                     drop.Folder.filename().string());
     const bool named = std::find(files.begin(), files.end(), std::filesystem::path()) == files.end();
     if (!named || !CreatePrefabsFromDialog(target, files, false, error))
@@ -423,17 +486,24 @@ PrefabOverridesListContext& OverridesListContext()
     return s_Context;
 }
 
-// The Inspector's prefab bar on every entity of an instance. Each Inspector build describes the
-// instance again, and the bar, the component headers and the field rows read that description.
+// The Inspector's prefab bar for an entity of an instance, or the watch that brings it for another entity. Each
+// Inspector build describes the instance again, and the bar, the component headers and the field rows read that.
+std::unique_ptr<UIElement> MakePrefabBar(const InspectorContext& context)
+{
+    ECS::World& world = *context.World;
+    if (!FindInstanceRoot(world, context.Entity).IsValid())
+        return std::make_unique<InstanceEntryWatch>(world, context.Entity, context.ChangeNotifications,
+                                                    context.RequestInspectorRefresh);
+    PrefabInstanceDescriptions::Get().Forget(world, context.Entity);
+    return std::make_unique<PrefabBar>(world, context.Entity, context.ChangeNotifications, context.Undo,
+                                       OverridesListContext(), context.PingAsset, context.RefreshOverrideMarks,
+                                       context.RequestInspectorRefresh);
+}
+
 void AddPrefabBar(const InspectorContext& context)
 {
-    if (!context.World || !context.Parent || !FindInstanceRoot(*context.World, context.Entity).IsValid())
-        return;
-    PrefabInstanceDescriptions::Get().Forget(*context.World, context.Entity);
-    context.Parent->AddChild(std::make_unique<PrefabBar>(*context.World, context.Entity, context.ChangeNotifications,
-                                                         context.Undo, OverridesListContext(), context.PingAsset,
-                                                         context.RefreshOverrideMarks,
-                                                         context.RequestInspectorRefresh));
+    if (context.World && context.Parent)
+        context.Parent->AddChild(MakePrefabBar(context));
 }
 
 // The Inspector's answer for one component of an instance entity: the fields it overrides and whether
@@ -576,13 +646,46 @@ EventSubscription& InstancesChangedSubscription()
     return s_Subscription;
 }
 
-// A prefab file change is no edit of the scene: the panels read the world again and the scene stays clean.
-void RefreshViewsOf(EditorChangeNotifications& notifications, ECS::World& world)
+// Turns a prefab file that goes or comes back into a structure change of the open world.
+EventSubscription& FilesChangedSubscription()
 {
-    EditorChangeNotifications::WorldStructureChangedEvent change{};
-    change.world = &world;
-    change.kind = EditorChangeNotifications::ChangeKind::InspectorRebuild;
-    notifications.NotifyWorldStructureChanged(change);
+    static EventSubscription s_Subscription;
+    return s_Subscription;
+}
+
+// A prefab file change is no edit of the scene: the panels read the world again and the scene stays clean.
+void RefreshViewsOf(EditorChangeNotifications& notifications, ECS::World& world,
+                    EditorChangeNotifications::StructureChange change)
+{
+    EditorChangeNotifications::WorldStructureChangedEvent event{};
+    event.world = &world;
+    event.kind = EditorChangeNotifications::ChangeKind::InspectorRebuild;
+    event.change = change;
+    notifications.NotifyWorldStructureChanged(event);
+}
+
+// Each instance in the open world shows whether its prefab file is there. A file that goes, or that comes back as it
+// was, changes no instance, so InstancesChanged does not report it.
+void RefreshViewsOfInstancesOf(std::span<const GUID> changed, EditorChangeNotifications& notifications)
+{
+    EngineCore& engine = EngineCore::GetInstance();
+    ECS::World* world = engine.GetPrimaryWorld();
+    if (!world)
+        return;
+    const AssetRegistry& registry = engine.GetAssetManager().GetRegistry();
+    // A renamed prefab has two GUIDs. When its file goes, the change names the one of the record that is gone, and
+    // ResolveRecordGuid answers the other one.
+    FastHashSet<GUID> changedFiles(changed.begin(), changed.end());
+    for (const GUID& guid : changed)
+        changedFiles.insert(registry.ResolveRecordGuid(guid));
+    bool isUsed = false;
+    world->Query<ECS::Read<Components::PrefabInstance>>().IncludeDisabled().Each(
+        [&](ECS::EntityHandle, const Components::PrefabInstance& instance)
+        { isUsed = isUsed || changedFiles.contains(registry.ResolveRecordGuid(instance.Source)); });
+    if (!isUsed)
+        return;
+    ForgetMissingPrefabPaths();
+    RefreshViewsOf(notifications, *world, EditorChangeNotifications::StructureChange::PrefabFile);
 }
 
 } // namespace
@@ -595,7 +698,10 @@ void RegisterPrefabEditor(EditorChangeNotifications& notifications, UndoRedoServ
     OverridesListContext() = {std::move(document), isInPlayMode, &OverridesListReopen()};
     PrefabInstanceDescriptions::Get().Track(notifications, undo, isInPlayMode);
     InstancesChangedSubscription() = Scene::SubscribePrefabInstancesChanged(
-        [&notifications](ECS::World& world) { RefreshViewsOf(notifications, world); });
+        [&notifications](ECS::World& world)
+        { RefreshViewsOf(notifications, world, EditorChangeNotifications::StructureChange::Composition); });
+    FilesChangedSubscription() = EngineCore::GetInstance().GetAssetManager().FilesChanged.Subscribe(
+        [&notifications](std::span<const GUID> changed) { RefreshViewsOfInstancesOf(changed, notifications); });
     EditorComponentTraits traits;
     traits.HierarchyRowClass = "hierarchy-entity-prefab";
     traits.IsPickClimbRoot = true;

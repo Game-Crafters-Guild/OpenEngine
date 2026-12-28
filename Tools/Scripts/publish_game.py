@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -52,10 +53,197 @@ def under(root, value):
     return path
 
 
+def export_file(root, folder, value):
+    """The file that the relative path `value` in an export's record names, joined to `folder` as the engine joins it.
+    The path may leave `folder` (a macOS export records a module in Contents/Frameworks from Contents/Resources), but
+    not the export `root`, through '..' or a symbolic link."""
+    if not isinstance(value, str) or not value or "\\" in value or ":" in value or value.startswith("/"):
+        raise ReleaseError(f"Expected a portable relative path: {value!r}")
+    path = folder.joinpath(*value.split("/"))
+    if not path.resolve().is_relative_to(root.resolve()):
+        raise ReleaseError(f"Path leaves the export: {value}; export the game again")
+    return path
+
+
 def identifier(value, label):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", str(value)):
         raise ReleaseError(f"{label} must use letters, digits, dots, underscores or hyphens")
     return str(value)
+
+
+# The packed content file at the root of an export's content, in the layout of
+# Engine/Modules/FileSystem/Source/ContentArchive/ContentArchiveFormat.h. This tool reads only the index.
+CONTENT_ARCHIVE = "Content.gepak"
+ARCHIVE_MAGIC = b"GEPAK\0\0\0"
+ARCHIVE_VERSION = 3
+# Magic, version, file count, part count, index offset, index bytes, index hash, the two identities.
+ARCHIVE_HEADER = struct.Struct("<8s3I3Q32s")
+# Offset, stored bytes, decoded bytes, storage.
+ARCHIVE_PART = struct.Struct("<3QB")
+# Flags, bytes, part count: the fields after a file record's path.
+ARCHIVE_FILE_FIELDS = struct.Struct("<IQI")
+ARCHIVE_MIN_FILE_RECORD_BYTES = 20
+ARCHIVE_STORED_AS_IS = 0
+ARCHIVE_STORED_AS_ZSTD_FRAME = 1
+# The fix for a file that another engine wrote: the tool and the export must come from one engine.
+ARCHIVE_OTHER_ENGINE = "prepare the release with the publish_game.py of the engine that exported the game"
+# The most bytes a compressed part decodes to or is stored in.
+ARCHIVE_PART_BYTES = 1 << 20
+ARCHIVE_MAX_INDEX_BYTES = 1 << 26
+ARCHIVE_MAX_FILE_BYTES = 1 << 36
+ARCHIVE_MAX_FILE_PARTS = 1 << 16
+# The engine's lookups in the packed file fold ASCII letters only, on every platform.
+ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+ASCII_LOWER_BYTES = bytes.maketrans(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ", b"abcdefghijklmnopqrstuvwxyz")
+
+
+def fnv1a64(data):
+    value = 0xCBF29CE484222325
+    for byte in data:
+        value = ((value ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return value
+
+
+def archive_refusal(archive, reason, fix="export the game again"):
+    return ReleaseError(f"The packed content {archive} {reason}; {fix}")
+
+
+def archive_path_is_legal(path):
+    return bool(path) and "\\" not in path and not path.startswith("/") and ":" not in path.split("/")[0] and not any(
+        part in ("", ".", "..") for part in path.split("/"))
+
+
+def read_archive_index(archive):
+    """The index bytes, file count and part count of the packed content file `archive`, after the header checks
+    of ContentArchive::Open."""
+    try:
+        with open(archive, "rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            header = stream.read(ARCHIVE_HEADER.size)
+            if len(header) < ARCHIVE_HEADER.size:
+                raise archive_refusal(archive, "is shorter than its header")
+            magic, version, file_count, part_count, index_offset, index_bytes, index_hash, identities = (
+                ARCHIVE_HEADER.unpack(header))
+            if magic != ARCHIVE_MAGIC:
+                raise archive_refusal(archive, "is not a .gepak file")
+            if version != ARCHIVE_VERSION:
+                raise archive_refusal(archive, f"has format version {version}, but this tool reads version "
+                                               f"{ARCHIVE_VERSION}", ARCHIVE_OTHER_ENGINE)
+            if any(identities):
+                raise archive_refusal(archive, "sets an archive or base identity, which this tool does not read",
+                                      ARCHIVE_OTHER_ENGINE)
+            if index_bytes > ARCHIVE_MAX_INDEX_BYTES:
+                raise archive_refusal(archive, f"is corrupt (its index of {index_bytes} bytes is more than the "
+                                               f"{ARCHIVE_MAX_INDEX_BYTES} bytes an index may hold)")
+            if index_offset < ARCHIVE_HEADER.size or index_offset > size or index_bytes != size - index_offset:
+                raise archive_refusal(archive, "is truncated or has extra bytes after its index")
+            stream.seek(index_offset)
+            index = stream.read(index_bytes)
+    except OSError as error:
+        raise archive_refusal(archive, f"cannot be read ({error.strerror or error})") from error
+    if len(index) != index_bytes:
+        raise archive_refusal(archive, "cannot be read")
+    if fnv1a64(index) != index_hash:
+        raise archive_refusal(archive, "is corrupt (its index does not match its hash)")
+    if part_count * ARCHIVE_PART.size + file_count * ARCHIVE_MIN_FILE_RECORD_BYTES > index_bytes:
+        raise archive_refusal(archive, "is corrupt (its counts do not fit its index)")
+    return index, file_count, part_count, index_offset
+
+
+def archive_paths(archive):
+    """The paths of every file in the packed content file `archive`, in their ASCII lower-case form. The index is
+    checked as ContentArchive::Open checks it, except for paths: archive_path_is_legal is looser than the engine's
+    rule. A file that the engine refuses for another reason raises ReleaseError with the reason."""
+    index, file_count, part_count, stored_end = read_archive_index(archive)
+    part_bytes = []
+    for number in range(part_count):
+        offset, stored, decoded, storage = ARCHIVE_PART.unpack_from(index, number * ARCHIVE_PART.size)
+        if offset < ARCHIVE_HEADER.size or offset > stored_end or stored > stored_end - offset:
+            raise archive_refusal(archive, "is corrupt (a part lies outside the stored bytes)")
+        if storage not in (ARCHIVE_STORED_AS_IS, ARCHIVE_STORED_AS_ZSTD_FRAME):
+            raise archive_refusal(archive, f"stores a part in a way this tool cannot read (storage {storage})",
+                                  ARCHIVE_OTHER_ENGINE)
+        if storage == ARCHIVE_STORED_AS_IS and decoded != stored:
+            raise archive_refusal(archive, f"is corrupt (a part stored as is has a decoded size of {decoded} bytes, "
+                                           f"not its stored {stored})")
+        # The tool decodes no frame; it checks a compressed part's sizes as ContentArchive::Open does.
+        if storage == ARCHIVE_STORED_AS_ZSTD_FRAME and (not 0 < decoded <= ARCHIVE_PART_BYTES or
+                                                        stored > ARCHIVE_PART_BYTES):
+            why = (f"is stored in {stored}" if 0 < decoded <= ARCHIVE_PART_BYTES else f"decodes to {decoded}")
+            limit = f" bytes, more than the part size of {ARCHIVE_PART_BYTES}" if decoded else " bytes"
+            raise archive_refusal(archive, f"is corrupt (a compressed part {why}{limit})")
+        part_bytes.append(decoded)
+    position = part_count * ARCHIVE_PART.size
+    keys = []
+    for _ in range(file_count):
+        try:
+            (path_bytes,) = struct.unpack_from("<I", index, position)
+            raw_path = index[position + 4:position + 4 + path_bytes]
+            if len(raw_path) != path_bytes:
+                raise struct.error("path")
+            flags, file_bytes, count = ARCHIVE_FILE_FIELDS.unpack_from(index, position + 4 + path_bytes)
+            position += 4 + path_bytes + ARCHIVE_FILE_FIELDS.size
+            if count > len(index) // 4:
+                raise struct.error("part count")
+            numbers = struct.unpack_from(f"<{count}I", index, position)
+            position += 4 * count
+        except struct.error:
+            raise archive_refusal(archive, "is corrupt (its index ends inside a file record)") from None
+        # The engine takes a path that is not UTF-8, and orders the paths by their bytes.
+        path = raw_path.decode("utf-8", "surrogateescape")
+        if not archive_path_is_legal(path):
+            raise archive_refusal(archive, "is corrupt (a file path is not legal)")
+        if flags:
+            raise archive_refusal(archive, f"sets file flags this tool does not read, on the file '{path}'",
+                                  ARCHIVE_OTHER_ENGINE)
+        if count > ARCHIVE_MAX_FILE_PARTS:
+            raise archive_refusal(archive, f"is corrupt (the file '{path}' names {count} parts, more than the "
+                                           f"{ARCHIVE_MAX_FILE_PARTS} a file may name)")
+        if any(number >= part_count for number in numbers):
+            raise archive_refusal(archive, f"is corrupt (the file '{path}' names a part it does not have)")
+        decoded = sum(part_bytes[number] for number in numbers)
+        if decoded > ARCHIVE_MAX_FILE_BYTES:
+            raise archive_refusal(archive, f"is corrupt (the file '{path}' holds more than the "
+                                           f"{ARCHIVE_MAX_FILE_BYTES} bytes a file may hold)")
+        if decoded != file_bytes:
+            raise archive_refusal(archive, f"is corrupt (the parts of the file '{path}' hold {decoded} bytes, but "
+                                           f"its record says {file_bytes})")
+        key = raw_path.translate(ASCII_LOWER_BYTES)
+        if keys and keys[-1] >= key:
+            raise archive_refusal(archive, f"is corrupt (the path '{path}' is not in order)")
+        keys.append(key)
+    if position != len(index):
+        raise archive_refusal(archive, "is corrupt (its index is longer than its records)")
+    return frozenset(key.decode("utf-8", "surrogateescape") for key in keys)
+
+
+class ExportContent:
+    """The files of an export's content folder: those in its packed content file, then those on the disk."""
+
+    def __init__(self, folder):
+        self.folder = folder
+        archive = folder / CONTENT_ARCHIVE
+        self.packed = archive_paths(archive) if archive.is_file() else frozenset()
+
+    def has_file(self, path):
+        """Whether the export holds the file `path`, relative to the content folder with '/' separators."""
+        file = under(self.folder, path)
+        return path.translate(ASCII_LOWER) in self.packed or file.is_file()
+
+    def has_file_under(self, folder, extension):
+        """Whether the export holds a file that ends in `extension` anywhere under `folder`."""
+        prefix, suffix = folder.translate(ASCII_LOWER) + "/", extension.translate(ASCII_LOWER)
+        if any(key.startswith(prefix) and key.endswith(suffix) for key in self.packed):
+            return True
+        return any(path.is_file() for path in (self.folder / folder).rglob("*" + extension))
+
+    # The export's own records (game.config, the asset manifests, the package index and the native module records)
+    # are read from the disk. When the export packs them, these two methods are the place that changes.
+    def has_record(self, path):
+        return under(self.folder, path).is_file()
+
+    def record(self, path):
+        return under(self.folder, path).read_bytes()
 
 
 def steam_id(value, label):
@@ -123,11 +311,12 @@ def validate_payload(root, target):
     if actual != expected:
         raise ReleaseError(f"Wrong Player binary in {root}: expected {expected}, found {actual}")
     config_path = under(root, target["gameConfig"])
-    config = read_json(config_path)
     content = config_path.parent
+    files = ExportContent(content)
+    config = json.loads(files.record(config_path.name).decode("utf-8-sig"))
     for field in ("startupScene", "renderPipeline"):
         value = config.get(field)
-        if not value or not under(content / "Assets", value).is_file():
+        if not value or not files.has_file(f"Assets/{value}"):
             raise ReleaseError(f"Missing {field} asset in {config_path}: {value!r}")
     assembly = config.get("scriptAssemblyPath")
     if assembly:
@@ -139,15 +328,14 @@ def validate_payload(root, target):
                 "linux": "GameEngine.Scripts.native.so"}[target["platform"]]
     # NativeAOT gameplay is code, so it sits beside the executable; on macOS that is
     # Contents/MacOS, while game.config and Assets/ are in Contents/Resources.
-    if list((content / "Assets").rglob("*.cs")) and not assembly and not (executable.parent / aot_name).is_file():
+    if files.has_file_under("Assets", ".cs") and not assembly and not (executable.parent / aot_name).is_file():
         raise ReleaseError("C# sources are present but no compiled gameplay was staged; rebuild through the native target pipeline")
-    if not (content / "Assets/.assetmanifest").is_file():
+    if not files.has_record("Assets/.assetmanifest"):
         raise ReleaseError(f"Missing .assetmanifest in {content}; export through the current build pipeline")
-    if not list((content / "Assets").rglob("*.shaderpkg")):
+    if not files.has_file_under("Assets", ".shaderpkg"):
         raise ReleaseError(f"No compiled shader packages in {content / 'Assets'}")
-    index = content / "Packages/packages.index"
-    if index.is_file():
-        packages = read_json(index).get("packages")
+    if files.has_record("Packages/packages.index"):
+        packages = json.loads(files.record("Packages/packages.index").decode("utf-8-sig")).get("packages")
         if not isinstance(packages, list):
             raise ReleaseError("packages.index must contain a packages array")
         aliases = set()
@@ -157,17 +345,20 @@ def validate_payload(root, target):
                 raise ReleaseError(f"Duplicate package alias: {alias}")
             aliases.add(alias)
             package_root = content / "Packages" / alias
-            if not (package_root / "Assets/.assetmanifest").is_file():
+            if not files.has_record(f"Packages/{alias}/Assets/.assetmanifest"):
                 raise ReleaseError(f"Incomplete staged package: {alias}")
             for module in package.get("nativeModules", []):
                 identifier(module, "Native module")
-                record = package_root / "NativeScripts/last_build.txt"
-                if not record.is_file():
+                record = f"Packages/{alias}/NativeScripts/last_build.txt"
+                if not files.has_record(record):
                     raise ReleaseError(f"Missing native package module record: {alias}/{module}")
-                lines = record.read_text(encoding="utf-8").splitlines()
-                if len(lines) < 3 or not lines[2] or not (package_root / "NativeScripts/engine_abi.txt").is_file():
-                    raise ReleaseError(f"Missing native module ABI identity: {alias}/{module}")
-                if binary_target(under(package_root, lines[1])) != expected:
+                lines = files.record(record).decode("utf-8").splitlines()
+                if len(lines) < 2 or not lines[1]:
+                    raise ReleaseError(f"The native package module record names no module: {alias}/{module}")
+                module_file = export_file(root, package_root, lines[1])
+                if not module_file.is_file():
+                    raise ReleaseError(f"Missing native package module: {alias}/{module} ({lines[1]}); export the game again")
+                if binary_target(module_file) != expected:
                     raise ReleaseError(f"Wrong native package module architecture: {alias}/{module}")
     for item in target.get("requiredFiles", []):
         if not under(root, item).is_file():
@@ -509,7 +700,28 @@ print('Restored: ' + str(current.resolve()))
 '''
 
 
-REMOTE_SMOKE = r'''
+def startup_failure(log, stopped_after=None):
+    """The reason why a Player with the log text `log` did not show its startup scene, or None. `stopped_after` is the
+    limit in seconds when the check stopped the Player. Each failed load counts, also one that the game repeats.
+    The Deck runs a copy of this function (REMOTE_SMOKE), so it uses no other name of this module."""
+    def reports(owner):
+        return [line[line.index(owner):] for line in log.splitlines() if owner in line]
+    loads, player = reports("SceneLoad: "), reports("Player: ")
+    for report in loads + player:
+        if report.startswith(("SceneLoad: cannot load ", "Player: cannot start")):
+            return report
+    limit = f" (the check stopped the Player after {stopped_after} s; --seconds takes up to 60)" if stopped_after else ""
+    if not any(report.startswith("Player: Initialized successfully") for report in player):
+        return "the Player did not report that it started" + limit
+    if any("' revealed " in load for load in loads):
+        return None
+    if loads:
+        return "no scene was shown; the last report was: " + loads[-1] + limit
+    return next((report for report in player if report.startswith("Player: this run has no startup scene")),
+                "no scene was shown; no scene load started")
+
+
+REMOTE_SMOKE = inspect.getsource(startup_failure) + r'''
 import os, pathlib, signal, subprocess, sys, tempfile, time
 root = (pathlib.Path.home() / sys.argv[1] / 'current').resolve(strict=True)
 launcher = root / sys.argv[2]
@@ -524,6 +736,7 @@ env['LD_LIBRARY_PATH'] = str(root) + (':' + env['LD_LIBRARY_PATH'] if env.get('L
 dependencies = subprocess.run(['ldd', str(root / 'Player')], env=env, capture_output=True, text=True)
 if dependencies.returncode or 'not found' in dependencies.stdout or 'not found' in dependencies.stderr:
     raise SystemExit('Runtime dependencies failed:\n' + dependencies.stdout + dependencies.stderr)
+stopped_after = None
 with log.open('w') as output:
     process = subprocess.Popen([str(launcher)], cwd=root, env=env, stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
     try:
@@ -532,6 +745,7 @@ with log.open('w') as output:
         pass
     finally:
         if process.poll() is None:
+            stopped_after = seconds
             os.killpg(process.pid, signal.SIGTERM)
             try:
                 process.wait(timeout=5)
@@ -541,8 +755,9 @@ with log.open('w') as output:
 text = log.read_text(errors='replace')
 print('Log: ' + str(log))
 print(text[-16000:])
-if 'Player: Initialized successfully' not in text or 'Runtime: Loaded scene' not in text:
-    raise SystemExit('Smoke failed: expected initialization and startup scene markers were not observed')
+failure = startup_failure(text, stopped_after)
+if failure:
+    raise SystemExit('Smoke failed: ' + failure)
 if process.returncode not in (0, -signal.SIGTERM):
     raise SystemExit('Player exited unexpectedly: ' + str(process.returncode))
 print('Startup smoke passed; controller, suspend/resume and frame pacing still require device testing')

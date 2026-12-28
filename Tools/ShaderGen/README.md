@@ -77,7 +77,7 @@ After regenerating anywhere, run the gates rather than comparing bytes.
 
 The validator's `tier_at()` mirrors `Aces2SelectTier` shape-for-shape and pins
 the shader's ENTIRE tier-blend machinery as one contiguous exact-text block
-(`_LOCKSTEP_BLOCK`; line-level pins missed 5/8 review mutants, the block
+(`_LOCKSTEP_BLOCK`; line-level pins miss 5 of 8 mutants, the block
 catches all 8); change the two together.
 
 ### Changing the pin

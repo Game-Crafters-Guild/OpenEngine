@@ -180,6 +180,12 @@ void InspectorNotice::SetAction(const std::string& label, const std::string& too
     m_Action->RemoveClass(kHiddenClass);
 }
 
+void InspectorNotice::SetActionEnabled(bool enabled)
+{
+    if (m_Action)
+        m_Action->SetEnabled(enabled);
+}
+
 void InspectorNotice::SetSecondAction(const std::string& label, const std::string& tooltip,
                                       std::function<void()> onInvoke)
 {
@@ -188,7 +194,10 @@ void InspectorNotice::SetSecondAction(const std::string& label, const std::strin
         return;
     m_SecondAction->SetText(label);
     m_SecondAction->SetTooltip(tooltip);
-    m_SecondAction->RemoveClass(kHiddenClass);
+    if (label.empty())
+        m_SecondAction->AddClass(kHiddenClass);
+    else
+        m_SecondAction->RemoveClass(kHiddenClass);
 }
 
 void InspectorNotice::SetDismiss(const std::string& tooltip, std::function<void()> onDismiss)
@@ -240,7 +249,7 @@ void InspectorNotice::SetMarkdownText(std::string_view markdown)
 
 void InspectorNotice::InvokeAction()
 {
-    if (m_OnInvoke)
+    if (m_OnInvoke && (!m_Action || m_Action->IsEnabled()))
         m_OnInvoke();
 }
 

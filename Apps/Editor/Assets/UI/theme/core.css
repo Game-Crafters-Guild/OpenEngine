@@ -222,6 +222,18 @@ textarea {
 .bottom-toolbar-status-item {
 	margin-right: 12px;
 }
+.bottom-toolbar-status-item-action {
+	color: var(--ui_color_text);
+	cursor: pointer;
+}
+.bottom-toolbar-status-item-action:hover {
+	color: var(--ui_color_text_bright);
+}
+.bottom-toolbar-status-item-action:focus-visible {
+	color: var(--ui_color_text_bright);
+	outline: 2px solid var(--ui_color_accent_blue);
+	outline-offset: 2px;
+}
 /* Vulkan validation-error badge: empty (invisible) at zero errors, red count otherwise. */
 .vk-validation-badge {
 	color: #E05050;

@@ -51,6 +51,30 @@ void EmitPolygon(LidPieces& pieces, std::span<const uint32> polygon, uint32 mapp
 
 } // namespace
 
+std::vector<uint32> PointsOfMapping(const LidPieces& pieces, uint32 mapping)
+{
+    std::vector<uint32> points;
+    std::vector<bool> visited(pieces.Points.size(), false);
+    for (size_t i = 0; i < pieces.Triangles.size(); ++i)
+    {
+        const uint32 point = pieces.Triangles[i];
+        if (pieces.TriangleMapping[i / 3u] != mapping || visited[point])
+            continue;
+        visited[point] = true;
+        points.push_back(point);
+    }
+    return points;
+}
+
+std::vector<float32> ValuesOfMapping(const LidPieces& pieces, uint32 mapping,
+                                     FunctionRef<float32(const Mathematics::Vector2& xz)> valueAt)
+{
+    std::vector<float32> values(pieces.Points.size());
+    for (const uint32 point : PointsOfMapping(pieces, mapping))
+        values[point] = valueAt(Mathematics::Vector2(pieces.Points[point].x, pieces.Points[point].z));
+    return values;
+}
+
 void CutAlongZero(LidPieces& pieces, std::vector<float32>& margin, uint32 claim, uint32 index)
 {
     FlatMap<uint64, uint32> cuts;

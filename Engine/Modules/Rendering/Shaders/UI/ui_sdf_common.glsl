@@ -91,6 +91,11 @@ float uiDrawOrderDepth(uint position)
 // --- Mode/flag bit layout (matches UIPrimitive.h) ---
 const uint MODE_MASK        = 0x00000007u;
 const uint POINT_FILTER_BIT = 0x00000008u;
+// Rect mode: a joined shape (ShapeJoin/ShapeParts.h). packed.y holds the first part
+// slot in its low 29 bits and the part count minus one in its top 3 bits.
+const uint SHAPE_PARTS_BIT = 0x00000008u;
+const uint SHAPE_FIRST_SLOT_MASK = 0x1FFFFFFFu;
+const uint SHAPE_PART_COUNT_SHIFT = 29u;
 const uint GRADIENT_SHIFT   = 8u;
 const uint GRADIENT_MASK    = 0x00000700u;
 const uint ENCODED_SRC_BIT  = 0x00000800u;

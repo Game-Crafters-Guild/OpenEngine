@@ -39,6 +39,39 @@ TEST(ScriptStatusIndicator, EachManagedStateReadsAsItsOwnStatus)
               (ScriptStatusDisplay{"C# scripting is off in this build, C++ modules loaded", "is-ok"}));
 }
 
+TEST(ScriptStatusIndicator, LoadedAssemblyWithZeroTypesReadsAsNoCSharpComponentsOrSystems)
+{
+    EXPECT_EQ(Describe(NativeScriptState::None, ScriptAssemblyState::Loaded, 0),
+              (ScriptStatusDisplay{"No C# components or systems", ""}));
+    EXPECT_EQ(Describe(NativeScriptState::Loaded, ScriptAssemblyState::Loaded, 0),
+              (ScriptStatusDisplay{"No C# components or systems, C++ modules loaded", "is-ok"}));
+    EXPECT_EQ(Describe(NativeScriptState::Building, ScriptAssemblyState::Loaded, 0),
+              (ScriptStatusDisplay{"No C# components or systems, building C++ modules...", "is-building"}));
+    EXPECT_EQ(Describe(NativeScriptState::Failed, ScriptAssemblyState::Loaded, 0),
+              (ScriptStatusDisplay{"No C# components or systems, C++ build failed - using last good build", "is-fail"}));
+
+    EXPECT_EQ(Describe(NativeScriptState::None, ScriptAssemblyState::Loaded, 1),
+              (ScriptStatusDisplay{"C# scripts loaded (1 type)", "is-ok"}));
+    EXPECT_EQ(Describe(NativeScriptState::None, ScriptAssemblyState::Loaded, 2),
+              (ScriptStatusDisplay{"C# scripts loaded (2 types)", "is-ok"}));
+
+    GameEngine::Label label;
+    ScriptStatusIndicator indicator([&label]() { return &label; }, nullptr);
+    indicator.Update(ScriptAssemblyStatus{ScriptAssemblyState::Loaded, 2});
+    EXPECT_EQ(label.GetText(), "C# scripts loaded (2 types)");
+    EXPECT_TRUE(label.HasClass("is-ok"));
+
+    indicator.Update(ScriptAssemblyStatus{ScriptAssemblyState::Loaded, 0});
+    EXPECT_EQ(label.GetText(), "No C# components or systems");
+    EXPECT_FALSE(label.HasClass("is-ok"));
+    EXPECT_FALSE(label.HasClass("is-building"));
+    EXPECT_FALSE(label.HasClass("is-fail"));
+
+    indicator.Update(ScriptAssemblyStatus{ScriptAssemblyState::Loaded, 1});
+    EXPECT_EQ(label.GetText(), "C# scripts loaded (1 type)");
+    EXPECT_TRUE(label.HasClass("is-ok"));
+}
+
 // The scripts side reads Disabled in a build without C# scripting, which is what lets the bar
 // say so; a scripting build starts from NotLoaded.
 TEST(ScriptStatusIndicator, ScriptManagerReportsABuildWithoutCSharpScriptingAsDisabled)
@@ -55,6 +88,9 @@ TEST(ScriptStatusIndicator, BothSidesShareOneStatusAndTheWorseSideSetsItsColor)
 {
     EXPECT_EQ(Describe(NativeScriptState::Loaded, ScriptAssemblyState::NotLoaded),
               (ScriptStatusDisplay{"C# scripts not loaded, C++ modules loaded", "is-ok"}));
+    EXPECT_EQ(Describe(NativeScriptState::Waiting, ScriptAssemblyState::Loaded, 2),
+              (ScriptStatusDisplay{"C# scripts loaded (2 types), C++ modules wait for the running build...",
+                                   "is-building"}));
     EXPECT_EQ(Describe(NativeScriptState::Building, ScriptAssemblyState::Loaded, 2),
               (ScriptStatusDisplay{"C# scripts loaded (2 types), building C++ modules...", "is-building"}));
     EXPECT_EQ(Describe(NativeScriptState::Failed, ScriptAssemblyState::Building),

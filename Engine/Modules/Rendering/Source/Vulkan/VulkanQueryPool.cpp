@@ -235,9 +235,39 @@ namespace Rendering {
                                  vkCommandList->GetQueueFamilyIndex(), name);
     }
 
+    uint32_t VulkanQueryPool::ReserveTimestamp(const CommandList* commandList) {
+        if (!commandList)
+            return UINT32_MAX;
+        const auto* vkCommandList = static_cast<const VulkanCommandList*>(commandList);
+        return TakeTimestampQuery(vkCommandList->GetQueueFamilyIndex(), {});
+    }
+
+    void VulkanQueryPool::WriteReservedTimestamp(CommandList* commandList, uint32_t queryIndex) {
+        if (!commandList || queryIndex == UINT32_MAX || m_TimestampPool == VK_NULL_HANDLE)
+            return;
+        auto* vkCommandList = static_cast<VulkanCommandList*>(commandList);
+        if (!vkCommandList->IsRecording())
+            return;
+        vkCmdWriteTimestamp(vkCommandList->GetVkCommandBuffer(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                            m_TimestampPool, queryIndex);
+    }
+
     uint32_t VulkanQueryPool::WriteTimestampRaw(VkCommandBuffer commandBuffer, uint32_t queueFamilyIndex,
                                                 const std::string& name) {
-        if (!m_TimestampSupported || m_TimestampPool == VK_NULL_HANDLE || commandBuffer == VK_NULL_HANDLE)
+        if (commandBuffer == VK_NULL_HANDLE)
+            return UINT32_MAX;
+
+        const uint32_t queryIndex = TakeTimestampQuery(queueFamilyIndex, name);
+        if (queryIndex == UINT32_MAX)
+            return UINT32_MAX;
+
+        vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                            m_TimestampPool, queryIndex);
+        return queryIndex;
+    }
+
+    uint32_t VulkanQueryPool::TakeTimestampQuery(uint32_t queueFamilyIndex, const std::string& name) {
+        if (!m_TimestampSupported || m_TimestampPool == VK_NULL_HANDLE)
             return UINT32_MAX;
 
         if (!m_TimestampSupport.SupportsQueueFamily(queueFamilyIndex))
@@ -250,9 +280,6 @@ namespace Rendering {
             InvalidateCachedTimestampResults(m_CurrentFrame);
 
         const uint32_t queryIndex = GetFrameQueryIndex(m_CurrentTimestampQuery, m_Config.MaxTimestampQueries);
-
-        vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                            m_TimestampPool, queryIndex);
 
         QueryInfo info;
         info.NameId = name.empty() ? 0 : HashStringId(name);

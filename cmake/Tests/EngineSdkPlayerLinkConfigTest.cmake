@@ -1,6 +1,7 @@
 # Usage: cmake -DSCRIPT=<EngineSdkPlayerLinkTest.cmake> -DSDK_CONFIG=<GameEngineConfig.cmake>
 #   -DPLAYER_TEMPLATE=<GeneratedCMakeLists.txt.in> -DGENERATOR=<gen> [-DMAKE_PROGRAM=<prog>] -DWORK=<dir> -P <this>
 # Covered: Player links SDK/lib/<CONFIG> beside a stale sibling config; missing, mismatched or bad CONFIG is refused.
+# An SDK away from the folder of its build gives a game the engine version; one without a version is refused.
 foreach(_required SCRIPT SDK_CONFIG PLAYER_TEMPLATE GENERATOR WORK)
     if(NOT DEFINED ${_required} OR "${${_required}}" STREQUAL "")
         message(FATAL_ERROR
@@ -127,7 +128,11 @@ function(stage_stub_sdk sdk_dir expected_debug_instrumentation)
     file(REMOVE_RECURSE "${sdk_dir}")
     file(MAKE_DIRECTORY "${sdk_dir}/cmake" "${sdk_dir}/templates/Player"
                         "${sdk_dir}/include/Logger" "${sdk_dir}/include/UI/Controls")
+    file(WRITE "${sdk_dir}/nativescripting/manifest.txt" "sdkfolder=${sdk_dir}\n")
+    file(WRITE "${sdk_dir}/generated-include/EngineInterface.h" "#define GE_ENGINE_INTERFACE 0x00000000000012abull\n")
     file(COPY_FILE "${SDK_CONFIG}" "${sdk_dir}/cmake/GameEngineConfig.cmake")
+    file(COPY_FILE "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../Utf8CodePage.manifest"
+                   "${sdk_dir}/cmake/Utf8CodePage.manifest")
     file(COPY_FILE "${PLAYER_TEMPLATE}" "${sdk_dir}/templates/Player/GeneratedCMakeLists.txt.in")
     file(WRITE "${sdk_dir}/include/Logger/LogChannel.h" [=[
 #pragma once
@@ -225,6 +230,16 @@ stage_stub_lib("${_sdk_release}" Release current-Release)
 stage_stub_lib("${_sdk_release}" DebugFast stale-Release)
 expect_pass("release-ignores-stale-debugfast" "${_sdk_release}" Release Release)
 
+# The link test copies the SDK on Linux, so only elsewhere is it in the folder of its build.
+if(NOT CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
+    file(WRITE "${_sdk_release}/templates/Player/StagedSdkProbe.cpp" [=[
+#if defined(GE_INSTALLED_ENGINE)
+#error "Each new engine version compiles the whole game again in the SDK of an engine build"
+#endif
+]=])
+    expect_pass("staged-sdk-gives-no-version" "${_sdk_release}" Release Release)
+endif()
+
 # Case 4: Missing requested config fails early instead of falling back to another staged config.
 set(_sdk_missing "${WORK}/sdk-missing")
 stage_stub_sdk("${_sdk_missing}" 1)
@@ -246,6 +261,24 @@ expect_fail("mismatched-link-config-refused" "${_sdk_mismatch}" DebugFast
 # Case 6: Missing or unsupported CONFIG is refused.
 expect_fail("missing-config-refused" "${_sdk_debugfast}" "<OMIT>" "CONFIG")
 expect_fail("unsupported-config-refused" "${_sdk_debugfast}" "Bogus" "unsupported CONFIG 'Bogus'")
+
+# Case 7: An installed engine gives a game its version, so a new engine compiles all of the game again.
+set(_sdk_installed "${WORK}/sdk-installed")
+stage_stub_sdk("${_sdk_installed}" 0)
+stage_stub_lib("${_sdk_installed}" Release current-Release)
+file(WRITE "${_sdk_installed}/nativescripting/manifest.txt" "sdkfolder=${WORK}/engine-build/SDK\n")
+file(WRITE "${_sdk_installed}/templates/Player/InstalledEngineProbe.cpp" [=[
+#define GE_PROBE_TEXT_OF(value) #value
+#define GE_PROBE_TEXT(value) GE_PROBE_TEXT_OF(value)
+constexpr char kVersion[] = GE_PROBE_TEXT(GE_INSTALLED_ENGINE);
+static_assert(sizeof(kVersion) == 17 && kVersion[12] == '1' && kVersion[15] == 'b',
+              "GameEngine::Engine does not give a game the version of an installed engine");
+]=])
+expect_pass("installed-engine-gives-its-version" "${_sdk_installed}" Release Release)
+
+# Case 8: An SDK whose headers have no version is refused.
+file(WRITE "${_sdk_installed}/generated-include/EngineInterface.h" "#pragma once\n")
+expect_fail("sdk-without-version-refused" "${_sdk_installed}" Release "does not say the engine version")
 
 file(REMOVE_RECURSE "${WORK}")
 message(STATUS "EngineSdkPlayerLinkConfigTest: passed")

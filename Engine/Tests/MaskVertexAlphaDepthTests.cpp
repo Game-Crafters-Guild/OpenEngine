@@ -16,15 +16,20 @@
 // which depth draws read the colour stream, so the cost stays on the draws whose
 // coverage needs it. The range test draws two meshes of one pool group under one
 // material through the same path and counts the prepass's draws of their range.
+// The order tests draw Mask cards and an opaque wall, or a terrain-like prepass
+// head, through the same path: the prepass and its recover pass draw the wall
+// first, the depth does not depend on that order, and the early depth test then
+// rejects card fragments behind the wall before they run.
 
 #include <gtest/gtest.h>
 
 #include "AssetCore/GUID.h"
 #include "Assets/ModelAsset.h"
 #include "Engine/Rendering/DepthDrawRecorder.h"
+#include "Engine/Rendering/DrawCommandProducer.h"
 #include "Engine/Rendering/Material.h"
 #include "Engine/Rendering/MeshGPURegistry.h"
-#include "Engine/Rendering/MeshPoolGroupPlan.h"
+#include "Engine/Rendering/PipelineVariantCache.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/ViewReadbackUtils.h"
 #include "Engine/Rendering/WorldDrawTypes.h"
@@ -33,12 +38,14 @@
 #include "Rendering/Core/GPUInstanceDepthClass.h"
 #include "Rendering/Core/GPUInstanceWorldKey.h"
 #include "Rendering/Core/GPUScene.h"
+#include "Rendering/Core/QueryPool.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "Rendering/Core/RenderGraph/RGResourcePool.h"
 #include "Rendering/Core/RenderGraph/RGTransientPool.h"
 #include "Rendering/Core/RenderGraph/RGUploadRing.h"
 #include "Rendering/Materials/MaterialBuildContext.h"
 #include "Rendering/Materials/MaterialDocument.h"
+#include "Types/Fnv1a.h"
 
 #include "StagedTestPaths.h"
 #include "TestCameraEye.h"
@@ -52,6 +59,8 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 using namespace GameEngine;
@@ -86,11 +95,11 @@ struct FramePools
     explicit FramePools(IDevice* device) : Persistent(device), Transient(device), Ring(device, 2, 65536) {}
 };
 
-TextureDesc TargetDesc(TextureFormat format, uint32_t usage)
+TextureDesc TargetDesc(TextureFormat format, uint32_t usage, uint32_t size)
 {
     TextureDesc desc{};
-    desc.width = kTargetSize;
-    desc.height = kTargetSize;
+    desc.width = size;
+    desc.height = size;
     desc.depth = 1;
     desc.mipLevels = 1;
     desc.arrayLayers = 1;
@@ -200,13 +209,19 @@ uint32_t AddInstance(RenderServices& rs, const MeshGPUEntry& entry, const Materi
     return rs.GetGPUScene()->AddInstance(instance);
 }
 
-float DepthAt(const ViewReadbackResult& result, uint32_t x, uint32_t y)
+// The depth at texel (x, y) of a D32 readback `width` texels wide, or -1 outside it.
+float DepthAt(std::span<const uint8_t> pixels, uint32_t width, uint32_t x, uint32_t y)
 {
     float depth = -1.0f;
-    const size_t offset = (static_cast<size_t>(y) * result.width + x) * sizeof(float);
-    if (offset + sizeof(float) <= result.pixels.size())
-        std::memcpy(&depth, result.pixels.data() + offset, sizeof(float));
+    const size_t offset = (static_cast<size_t>(y) * width + x) * sizeof(float);
+    if (offset + sizeof(float) <= pixels.size())
+        std::memcpy(&depth, pixels.data() + offset, sizeof(float));
     return depth;
+}
+
+float DepthAt(const ViewReadbackResult& result, uint32_t x, uint32_t y)
+{
+    return DepthAt(result.pixels, result.width, x, y);
 }
 
 // Draws the card, with the material `cardDocument` describes, over the opaque
@@ -288,7 +303,7 @@ void DrawTheCardOverTheFloor(IDevice* device, const MaterialDocument& cardDocume
         const RenderGraph::RGTexture depth = frame.ImportPersistentTexture(
             "MaskVertexAlpha.Depth",
             TargetDesc(TextureFormat::D32_FLOAT,
-                       static_cast<uint32_t>(TextureUsage::DepthStencil | TextureUsage::ShaderResource)));
+                       static_cast<uint32_t>(TextureUsage::DepthStencil | TextureUsage::ShaderResource), kTargetSize));
 
         rs.ScheduleGpuSkinningAndRetarget(frame);
         rs.ScheduleViewCullingDispatches(frame, 1.0f / 60.0f);
@@ -341,18 +356,21 @@ Mesh MakeFloorHalfMesh(const char* name, float x0, float x1)
 // full (RenderServicesDetail.cpp). One frame of these scenes adds fewer.
 constexpr size_t kDiagnosticsRingDrop = 128u;
 
-// The depth draws issued for `viewId` among the ring entries added after the
-// ring held `ringBefore` entries.
-size_t DepthDrawsIssuedSince(const RenderServices& rs, size_t ringBefore, ViewId viewId)
+// The material index of each depth draw entry with `reason` ("issued", or the reason of a skip) for
+// `viewId` among the ring entries added after the ring held `ringBefore` entries, in record order.
+std::vector<uint32_t> DepthDrawMaterialsSince(const RenderServices& rs, size_t ringBefore, ViewId viewId,
+                                              std::string_view reason)
 {
     const std::vector<RenderServices::MeshDrawDiagnostic> ring = rs.GetRecentMeshDrawDiagnostics();
     const size_t first = ring.size() >= ringBefore ? ringBefore : ringBefore - kDiagnosticsRingDrop;
-    return static_cast<size_t>(std::count_if(ring.begin() + static_cast<std::ptrdiff_t>(first), ring.end(),
-                                             [&](const RenderServices::MeshDrawDiagnostic& d)
-                                             {
-                                                 return d.pass == "depth" && d.reason == "issued" &&
-                                                        d.viewId == static_cast<uint32_t>(viewId);
-                                             }));
+    std::vector<uint32_t> materials;
+    for (size_t i = first; i < ring.size(); ++i)
+    {
+        const RenderServices::MeshDrawDiagnostic& d = ring[i];
+        if (d.pass == "depth" && d.reason == reason && d.viewId == static_cast<uint32_t>(viewId))
+            materials.push_back(d.materialIndex);
+    }
+    return materials;
 }
 
 // The indirect-count tally of the frame that drew the halves, and of the frame after it, which records no pass.
@@ -435,7 +453,7 @@ void DrawTwoFloorHalvesUnderOneMaterial(IDevice* device, size_t& issuedDepthDraw
         const RenderGraph::RGTexture depth = frame.ImportPersistentTexture(
             "MaskVertexAlpha.HalvesDepth",
             TargetDesc(TextureFormat::D32_FLOAT,
-                       static_cast<uint32_t>(TextureUsage::DepthStencil | TextureUsage::ShaderResource)));
+                       static_cast<uint32_t>(TextureUsage::DepthStencil | TextureUsage::ShaderResource), kTargetSize));
         rs.ScheduleGpuSkinningAndRetarget(frame);
         rs.ScheduleViewCullingDispatches(frame, 1.0f / 60.0f);
         rs.ScheduleWorldBucketerDispatches(frame);
@@ -455,7 +473,7 @@ void DrawTwoFloorHalvesUnderOneMaterial(IDevice* device, size_t& issuedDepthDraw
                   std::abs(DepthAt(result, kKeptX, kCentreY) - kFloorDepth) < kDepthTolerance;
         if (settled)
         {
-            issuedDepthDraws = DepthDrawsIssuedSince(rs, ringBefore, viewId);
+            issuedDepthDraws = DepthDrawMaterialsSince(rs, ringBefore, viewId, "issued").size();
             // The next app frame's start ends this one; a frame that records no pass ends empty.
             rs.BeginWorldDrawFrame();
             slots.drawnFrame = rs.GetDrawStreamBuilder()->IndirectSlots().Read();
@@ -472,6 +490,339 @@ void DrawTwoFloorHalvesUnderOneMaterial(IDevice* device, size_t& issuedDepthDraw
     std::filesystem::remove_all(cacheRoot, ec);
 }
 
+// The order scenes' target. The test GPU rejects fragments of a discarding head early only by a coarse
+// depth cull: at 64 texels it rejects none of them, at 512 texels about four in ten.
+constexpr uint32_t kOrderTargetSize = 512u;
+
+// One rectangle of an order scene, with a material of its own, over the full height of the target.
+struct OrderLayer
+{
+    const char* Name;
+    MaterialAlphaMode AlphaMode;
+    float X0;
+    float X1;
+    float Depth;
+    // The left half carries vertex alpha 0, which the alpha test of a Mask material cuts away.
+    bool CutLeftHalf = false;
+    // The layer draws as a forward producer's camera prepass head, as the terrain does, not as an entity.
+    bool PrepassHead = false;
+};
+
+// What the camera prepass did in the first frame that drew every layer.
+struct OrderSceneResult
+{
+    std::vector<uint32_t> LayerMaterials;  // the material index of each layer
+    std::vector<uint32_t> IssuedMaterials; // the material index of each issued depth draw, in record order
+    // The material index of each entity key that the recover pass records, in record order. No instance is
+    // recovered, so the pass reaches each key's range lookup and finds no range.
+    std::vector<uint32_t> RecoverMaterials;
+    std::vector<uint8_t> Depth; // the depth target of that frame
+    // The prepass's fragment shader runs in a later frame of the same scene; set when the device measured them.
+    std::optional<uint64_t> FragmentRuns;
+};
+
+// The push-constant block of adapter_vertex.glsl's non-instanced path: a column-major mat4 and four vec4.
+struct HeadPushConstants
+{
+    Matrix4x4 ModelMatrix = Matrix4x4::Identity();
+    Vector4 NormalColumn0{1.0f, 0.0f, 0.0f, 0.0f};
+    Vector4 NormalColumn1{0.0f, 1.0f, 0.0f, 0.0f};
+    Vector4 NormalColumn2{0.0f, 0.0f, 1.0f, 0.0f};
+    Vector4 Extra{}; // x = the material's row index, as uint bits
+};
+static_assert(sizeof(HeadPushConstants) == 128, "must match adapter_vertex.glsl's PC block");
+
+// A layer that a forward producer draws in the camera prepass, with the push constants its draw points to.
+struct PrepassHeadLayer
+{
+    const Material* LayerMaterial = nullptr;
+    MeshGPUHandle Mesh{};
+    HeadPushConstants PushConstants{};
+};
+
+// Emits the colour draw of `head` with its camera prepass head, built as a terrain's head is: the material's
+// depth variant with no fragment stage, over the mesh's core stream. False while the variant or its pipeline
+// for the view's prepass is not built: the prepass then does not draw the layer.
+bool EmitPrepassHead(RenderServices& rs, ViewId viewId, const PrepassHeadLayer& head)
+{
+    const MeshGPUEntry* entry = rs.GetMeshGPURegistry().Find(head.Mesh);
+    MeshGPUEntryBindings bindings{};
+    if (!entry || !rs.GetMeshGPURegistry().TryGetDrawableBindings(*entry, bindings))
+        return false;
+    const MaterialKeyword keywords =
+        ChooseDepthHeadPipeline(ForwardProducerPrepassKeywords(rs.GetWorldPassKeywords(viewId)),
+                                DepthPassType::Prepass, /*alphaTest=*/false, /*vertexModified=*/false,
+                                /*sharedDepthOffered=*/false, /*writesReliefDepth=*/false, /*shadesAlongRay=*/false)
+            .Keywords;
+    const VertexAttributeFlags vertexFlags =
+        StrippedDepthVertexFlags(BoundStreamVertexFlags(*entry, bindings, /*ignoreVertexColor=*/true));
+    PipelineVariantCache& variants = rs.Materials().Variants();
+    const PipelineVariantCache::VariantServeUnit* variant = variants.FindOrRequestPrepassVariant(
+        *head.LayerMaterial, vertexFlags, entry->topology, keywords, rs.GetFrontFace());
+    if (!variant ||
+        !variants.EnsureConcreteWarm(*head.LayerMaterial, variant->PipelineId, rs.Views().GetViewPrepassFormatKey(viewId)))
+        return false;
+
+    DrawCommand draw{};
+    draw.Material = head.LayerMaterial;
+    draw.InternedPipeline = variant->PipelineId;
+    draw.PipelineMeta = variant->VariantMeta.get();
+    draw.PipelineSetCount = static_cast<uint32_t>(variant->SetLayouts.size());
+    draw.PassKeywords = keywords;
+    draw.VertexFlags = vertexFlags;
+    draw.Geometry.AltGeom = {bindings.coreVB, bindings.indexBuffer, static_cast<IndexType>(entry->indexType)};
+    draw.IndexCount = entry->indexCount;
+    draw.FirstIndex = entry->firstIndex;
+    draw.VertexOffset = static_cast<int32_t>(entry->vertexOffset);
+    draw.InstanceCount = 1;
+    draw.Bindings.PushConstants = std::as_bytes(std::span<const HeadPushConstants>(&head.PushConstants, 1));
+    rs.EmitForwardCommand(viewId, draw, ForwardDrawDepth::Prepass, &draw);
+    return true;
+}
+
+Mesh MakeLayerMesh(const OrderLayer& layer)
+{
+    Mesh mesh{};
+    mesh.Name = layer.Name;
+    const float middle = (layer.X0 + layer.X1) * 0.5f;
+    AppendRectangle(mesh, layer.X0, -1.0f, middle, 1.0f, layer.Depth);
+    AppendRectangle(mesh, middle, -1.0f, layer.X1, 1.0f, layer.Depth);
+    for (size_t i = 0; i < mesh.Vertices.size(); ++i)
+    {
+        const float alpha = layer.CutLeftHalf && i < 4 ? 0.0f : 1.0f;
+        mesh.Color0.insert(mesh.Color0.end(), {1.0f, 1.0f, 1.0f, alpha});
+    }
+    SetBounds(mesh);
+    return mesh;
+}
+
+bool EveryLayerIssued(std::span<const uint32_t> layerMaterials, std::span<const uint32_t> issued)
+{
+    return std::all_of(layerMaterials.begin(), layerMaterials.end(), [&](uint32_t material)
+                       { return std::find(issued.begin(), issued.end(), material) != issued.end(); });
+}
+
+// Draws `layers` through the world path's depth prepass and its recover pass. The materials register in
+// layer order, so their material indices rise in that order. Frames repeat until one frame draws every
+// layer; two more frames of the same scene then resolve the prepass's pipeline statistics.
+void DrawOrderScene(IDevice* device, std::span<const OrderLayer> layers, OrderSceneResult& out)
+{
+    const std::filesystem::path shaderDir = TestPaths::StagedRenderingShadersDir();
+    ASSERT_TRUE(std::filesystem::exists(shaderDir)) << "staged shader tree not found: " << shaderDir.string();
+    RenderServices rs;
+    ASSERT_TRUE(rs.Initialize(device));
+    ASSERT_NE(rs.GetGPUScene(), nullptr);
+
+    const std::filesystem::path cacheRoot =
+        std::filesystem::temp_directory_path() / ("ge_prepass_order_" + GUID::Generate().ToString());
+    MaterialBuildContext context{};
+    context.AdapterShaderDir = shaderDir;
+    context.CacheRoot = cacheRoot / "Shaders";
+    context.IncludeDirs = {shaderDir};
+    rs.Materials().SetMaterialBuildContext(context);
+
+    const CameraId cameraId = rs.Views().AllocateCamera("PrepassOrder.Camera");
+    CameraData camera{};
+    camera.view = Mathematics::Matrix4x4::Identity();
+    camera.proj = Mathematics::Matrix4x4::Identity();
+    camera.viewProj = Mathematics::Matrix4x4::Identity();
+    rs.Views().SetCameraData(cameraId, ::GameEngine::Tests::TestCameraWithEye(camera), {0.1f, 1000.0f});
+    const ViewId viewId = rs.Views().AllocateView("PrepassOrder.View", cameraId);
+    rs.Views().SetViewRenderLayerMask(viewId, GameEngine::Rendering::RenderLayerMask::Default());
+    rs.Views().SetViewWorldId(viewId, kWorldId);
+    ViewClearConfig clear{};
+    clear.clearColor = true;
+    clear.clearColorValue.a = 1.0f;
+    clear.clearDepth = true;
+    clear.clearDepthValue = 0.0f;
+    rs.Views().SetViewTargets(viewId, 0, 0, 0, clear);
+
+    std::vector<WorldSubmissionRecord> submissions;
+    std::vector<uint32_t> entityMaterials;
+    std::vector<PrepassHeadLayer> heads;
+    heads.reserve(layers.size()); // each emitted head points to its layer's push constants
+    out.LayerMaterials.clear();
+    for (const OrderLayer& layer : layers)
+    {
+        Material* material =
+            rs.Materials().RegisterMaterialFromDocument(GUID::Generate(), StandardDocument(layer.Name, layer.AlphaMode));
+        ASSERT_NE(material, nullptr);
+        ASSERT_EQ(material->GetAlphaMode(), layer.AlphaMode) << layer.Name << " must keep its alpha mode";
+        const Mesh mesh = MakeLayerMesh(layer);
+        const MeshGPUHandle handle = rs.GetMeshGPURegistry().RegisterSubmesh({GUID::Generate(), 0}, mesh);
+        const MeshGPUEntry* entry = rs.GetMeshGPURegistry().Find(handle);
+        ASSERT_NE(entry, nullptr);
+        const uint32_t materialIndex = material->GetGpuSceneMaterialIndex();
+        out.LayerMaterials.push_back(materialIndex);
+        if (layer.PrepassHead)
+        {
+            PrepassHeadLayer& head = heads.emplace_back();
+            head.LayerMaterial = material;
+            head.Mesh = handle;
+            std::memcpy(&head.PushConstants.Extra.x, &materialIndex, sizeof(materialIndex));
+            continue;
+        }
+        const uint32_t instance = AddInstance(rs, *entry, *material, mesh);
+        submissions.push_back({viewId, handle, material, instance, RenderLayerMask::Default(), 0u});
+        entityMaterials.push_back(materialIndex);
+    }
+    // The producers emit in BuildWorldBatchKeys, as the terrain's producer does.
+    size_t headsEmitted = 0;
+    ScopedSubscription headEmit = rs.RegisterForwardEmit(
+        [&](ForwardEmitContext& ctx)
+        {
+            for (const PrepassHeadLayer& head : heads)
+                headsEmitted += ctx.ViewId == viewId && EmitPrepassHead(*ctx.Services, ctx.ViewId, head) ? 1u : 0u;
+        });
+
+    FramePools pools(device);
+    RenderGraph::RGFrame frame(device, &pools.Persistent, &pools.Transient, &pools.Ring);
+    frame.SetProfilingEnabled(true);
+    frame.SetPipelineStatisticsEnabled(true);
+    std::optional<int> settledFrame;
+    std::string prepassName;
+    constexpr int kResolveFrames = 2;
+    for (int frameIndex = 0; settledFrame ? frameIndex <= *settledFrame + kResolveFrames : frameIndex < kMaxFrames;
+         ++frameIndex)
+    {
+        const size_t ringBefore = rs.GetRecentMeshDrawDiagnostics().size();
+        frame.BeginFrame(static_cast<uint64_t>(frameIndex));
+        rs.BeginWorldDrawFrame();
+        rs.GetPerFrameWritePool().BeginFrame(static_cast<uint32_t>(frameIndex));
+        rs.SubmitWorldSubmissions(std::span<const WorldSubmissionRecord>(submissions));
+        headsEmitted = 0;
+        rs.BuildWorldBatchKeys();
+        rs.Materials().FinalizeFrameBuffers();
+        if (rs.GetGPUScene()->IsDirty())
+            rs.GetGPUScene()->FlushGPUBuffers();
+
+        const RenderGraph::RGTexture depth = frame.ImportPersistentTexture(
+            "PrepassOrder.Depth",
+            TargetDesc(TextureFormat::D32_FLOAT,
+                       static_cast<uint32_t>(TextureUsage::DepthStencil | TextureUsage::ShaderResource), kOrderTargetSize));
+        rs.ScheduleGpuSkinningAndRetarget(frame);
+        rs.ScheduleViewCullingDispatches(frame, 1.0f / 60.0f);
+        rs.ScheduleWorldBucketerDispatches(frame);
+        const RenderGraph::RGPass prepass = rs.AddWorldDepthPrepassForView(frame, viewId, depth, 0.0f);
+        ASSERT_TRUE(prepass.IsValid());
+        prepassName = frame.Graph().PassName(prepass.Id);
+        ASSERT_TRUE(rs.AddWorldDepthRecoverPassForView(frame, viewId, depth).IsValid());
+        frame.MarkOutput(depth);
+
+        const auto ticket = RequestTextureReadbackRG(device, frame, depth, "PrepassOrder.DepthReadback");
+        ASSERT_TRUE(ticket);
+        frame.Execute();
+        OnFrameSubmittedReadbacksRG(frame, frame.SubmissionToken());
+        device->WaitForIdle();
+        device->GetQueryPool()->BeginFrame(device->GetFrameIndex());
+
+        ViewReadbackResult result{};
+        ASSERT_TRUE(ticket->TryGet(result)) << "the depth readback did not resolve";
+        const std::vector<uint32_t> issued = DepthDrawMaterialsSince(rs, ringBefore, viewId, "issued");
+        if (!settledFrame && EveryLayerIssued(entityMaterials, issued) && headsEmitted == heads.size())
+        {
+            settledFrame = frameIndex;
+            out.IssuedMaterials = issued;
+            // The prepass issued every key in this frame, so each range miss is the recover pass's.
+            out.RecoverMaterials = DepthDrawMaterialsSince(rs, ringBefore, viewId, "draw-range-invalid");
+            out.Depth = std::move(result.pixels);
+        }
+    }
+    ASSERT_TRUE(settledFrame.has_value()) << "no frame in " << kMaxFrames
+                                          << " drew every layer: the scene cannot be judged";
+
+    const RenderGraph::RGFrame::RGProfilingSnapshot profiling = frame.LastFrameProfiling();
+    for (const RenderGraph::RGFrame::RGPassTiming& pass : profiling.Passes)
+    {
+        if (prepassName == pass.Name && profiling.ResolveStats.Frame >= static_cast<uint64_t>(*settledFrame) &&
+            pass.StatisticsState == RenderGraph::RGFrame::RGPassStatisticsState::Measured)
+            out.FragmentRuns = pass.Statistics.FragmentShaderInvocations;
+    }
+
+    headEmit.Reset();
+    rs.Shutdown();
+    std::error_code ec;
+    std::filesystem::remove_all(cacheRoot, ec);
+}
+
+// The position of the first depth draw of `material` in `issued`.
+size_t IssuePosition(std::span<const uint32_t> issued, uint32_t material)
+{
+    return static_cast<size_t>(std::find(issued.begin(), issued.end(), material) - issued.begin());
+}
+
+// Three Mask cards, registered back to front, and the opaque wall in front of them, registered last.
+constexpr std::array<OrderLayer, 4> kCardsBehindTheWall{{
+    {"CardFar", MaterialAlphaMode::Mask, -0.8f, 0.8f, 0.25f},
+    {"CardMiddle", MaterialAlphaMode::Mask, -0.8f, 0.8f, 0.35f},
+    {"CardNear", MaterialAlphaMode::Mask, -0.8f, 0.8f, 0.45f},
+    {"Wall", MaterialAlphaMode::Opaque, -1.0f, 1.0f, 0.75f},
+}};
+
+// The same cards, and in front of them a wall that a forward producer draws in the camera prepass.
+constexpr std::array<OrderLayer, 4> kCardsBehindTheTerrainHead{{
+    kCardsBehindTheWall[0],
+    kCardsBehindTheWall[1],
+    kCardsBehindTheWall[2],
+    {"TerrainHead", MaterialAlphaMode::Opaque, -1.0f, 1.0f, 0.75f, /*CutLeftHalf=*/false, /*PrepassHead=*/true},
+}};
+
+// The prepass's fragment runs of the cards behind a Mask wall that draws first, and behind the same wall when it
+// draws last. Mask keys record in material order, so the wall's place in the scene is its place in the prepass.
+struct EarlyRejectionControl
+{
+    std::optional<uint64_t> WallFirst;
+    std::optional<uint64_t> WallLast;
+};
+
+// The control of the fragment tests. The two scenes run the same fragments unless the device rejects
+// fragments of a discarding head early, which a fragment test needs to show the order.
+void MeasureEarlyRejectionControl(IDevice* device, EarlyRejectionControl& out)
+{
+    constexpr OrderLayer kMaskWall{"MaskWall", MaterialAlphaMode::Mask, -1.0f, 1.0f, 0.75f};
+    const std::array<OrderLayer, 4> wallFirst{
+        {kMaskWall, kCardsBehindTheWall[0], kCardsBehindTheWall[1], kCardsBehindTheWall[2]}};
+    const std::array<OrderLayer, 4> wallLast{
+        {kCardsBehindTheWall[0], kCardsBehindTheWall[1], kCardsBehindTheWall[2], kMaskWall}};
+    OrderSceneResult first;
+    ASSERT_NO_FATAL_FAILURE(DrawOrderScene(device, wallFirst, first));
+    OrderSceneResult last;
+    ASSERT_NO_FATAL_FAILURE(DrawOrderScene(device, wallLast, last));
+    ASSERT_LT(IssuePosition(first.IssuedMaterials, first.LayerMaterials[0]),
+              IssuePosition(first.IssuedMaterials, first.LayerMaterials[1]))
+        << "the Mask wall that registers first must draw first";
+    out.WallFirst = first.FragmentRuns;
+    out.WallLast = last.FragmentRuns;
+}
+
+// Draws the cards of `layers` alone, then all of `layers` (the cards, and the occluder in front of them last),
+// then the control. Expects the cards behind the occluder to run fewer prepass fragments than the cards alone.
+// Skips where the control shows that the device rejects no fragment of a discarding head early.
+void ExpectFewerCardFragmentsBehindTheOccluder(IDevice* device, std::span<const OrderLayer> layers,
+                                               OrderSceneResult& behind)
+{
+    OrderSceneResult cardsAlone;
+    ASSERT_NO_FATAL_FAILURE(DrawOrderScene(device, layers.first(layers.size() - 1), cardsAlone));
+    ASSERT_NO_FATAL_FAILURE(DrawOrderScene(device, layers, behind));
+    EarlyRejectionControl control;
+    ASSERT_NO_FATAL_FAILURE(MeasureEarlyRejectionControl(device, control));
+    if (!cardsAlone.FragmentRuns || !behind.FragmentRuns || !control.WallFirst || !control.WallLast)
+        GTEST_SKIP() << "the device measured no pipeline statistics for the prepass";
+    ::testing::Test::RecordProperty("cardsAloneFragments", std::to_string(*cardsAlone.FragmentRuns));
+    ::testing::Test::RecordProperty("behindTheOccluderFragments", std::to_string(*behind.FragmentRuns));
+    ::testing::Test::RecordProperty("controlWallFirstFragments", std::to_string(*control.WallFirst));
+    ::testing::Test::RecordProperty("controlWallLastFragments", std::to_string(*control.WallLast));
+    if (*control.WallFirst >= *control.WallLast)
+        GTEST_SKIP() << "the device rejects no fragment of a discarding head early (" << *control.WallFirst
+                     << " fragments with the Mask wall first, " << *control.WallLast
+                     << " with it last), so the prepass order does not change the count";
+
+    EXPECT_GT(*cardsAlone.FragmentRuns, 0u) << "the cards alone must run fragments";
+    EXPECT_LT(*behind.FragmentRuns, *cardsAlone.FragmentRuns)
+        << "every card fragment behind " << layers.back().Name
+        << " ran its alpha test: the prepass drew the cards before it";
+}
+
 } // namespace
 
 // Two meshes of one vertex layout under one material are two batch keys over one
@@ -485,10 +836,7 @@ TEST(MaskVertexAlphaDepth, ThePrepassDrawsARangeThatTwoBatchKeysShareOnce)
     size_t issuedDepthDraws = 0;
     HalvesIndirectSlots slots;
     ASSERT_NO_FATAL_FAILURE(DrawTwoFloorHalvesUnderOneMaterial(device.get(), issuedDepthDraws, slots));
-    const size_t expectedDraws = MeshPoolGroupPlan::ConsolidationEnabled() ? 1u : 2u;
-    EXPECT_EQ(issuedDepthDraws, expectedDraws)
-        << "with draw consolidation the two halves share one range, which the prepass must draw once; "
-           "without it each half has its own range";
+    EXPECT_EQ(issuedDepthDraws, 1u) << "the two halves share one range, which the prepass must draw once";
     device->Shutdown();
 }
 
@@ -675,4 +1023,104 @@ TEST(MaskVertexAlphaDepth, OnlyAMaskedCoverageFragmentReadsTheVertexColour)
     }
     EXPECT_FALSE(DepthPassReadsVertexColor(DepthPassType::TransmittanceCascade, MaterialAlphaMode::Mask))
         << "the glass tint writes the transmission colour without evaluating opacity";
+}
+
+// The camera prepass draws its occluders first: the opaque wall's draw comes before the draw of each
+// Mask card behind it, though the cards' material indices sort first.
+TEST(MaskVertexAlphaDepth, ThePrepassDrawsTheWallBeforeTheCardsBehindIt)
+{
+    auto device = CreateVulkanDeviceFast();
+    if (!device)
+        GTEST_SKIP() << "No graphics device available";
+    OrderSceneResult scene;
+    ASSERT_NO_FATAL_FAILURE(DrawOrderScene(device.get(), kCardsBehindTheWall, scene));
+    device->Shutdown();
+
+    const size_t wall = IssuePosition(scene.IssuedMaterials, scene.LayerMaterials.back());
+    for (size_t layer = 0; layer + 1 < kCardsBehindTheWall.size(); ++layer)
+        EXPECT_LT(wall, IssuePosition(scene.IssuedMaterials, scene.LayerMaterials[layer]))
+            << kCardsBehindTheWall[layer].Name << " draws before the wall, so the early depth test cannot reject it";
+}
+
+// The recover pass records its keys in the prepass's order: the opaque wall before each Mask card behind it, so
+// the early depth test rejects the fragments of a recovered card behind a recovered wall.
+TEST(MaskVertexAlphaDepth, TheRecoverPassRecordsTheWallBeforeTheCardsBehindIt)
+{
+    auto device = CreateVulkanDeviceFast();
+    if (!device)
+        GTEST_SKIP() << "No graphics device available";
+    OrderSceneResult scene;
+    ASSERT_NO_FATAL_FAILURE(DrawOrderScene(device.get(), kCardsBehindTheWall, scene));
+    device->Shutdown();
+
+    ASSERT_TRUE(EveryLayerIssued(scene.LayerMaterials, scene.RecoverMaterials))
+        << "the recover pass did not record every key";
+    const size_t wall = IssuePosition(scene.RecoverMaterials, scene.LayerMaterials.back());
+    for (size_t layer = 0; layer + 1 < kCardsBehindTheWall.size(); ++layer)
+        EXPECT_LT(wall, IssuePosition(scene.RecoverMaterials, scene.LayerMaterials[layer]))
+            << "the recover pass records " << kCardsBehindTheWall[layer].Name << " before the wall";
+}
+
+// The order changes only the work: the depth target is bit-equal when the wall draws first (opaque)
+// and when it draws after the cards (a Mask wall with no cut, which the prepass orders by material).
+TEST(MaskVertexAlphaDepth, TheDepthIsTheSameWhetherTheWallDrawsFirstOrLast)
+{
+    auto device = CreateVulkanDeviceFast();
+    if (!device)
+        GTEST_SKIP() << "No graphics device available";
+    // A cut card in front of the wall, the wall over the right part of the target, a card behind both.
+    std::array<OrderLayer, 3> layers{{
+        {"CutCardInFront", MaterialAlphaMode::Mask, -0.8f, 0.8f, 0.75f, /*CutLeftHalf=*/true},
+        {"CardBehind", MaterialAlphaMode::Mask, -1.0f, 1.0f, 0.25f},
+        {"Wall", MaterialAlphaMode::Opaque, -0.4f, 1.0f, 0.5f},
+    }};
+    OrderSceneResult wallFirst;
+    ASSERT_NO_FATAL_FAILURE(DrawOrderScene(device.get(), layers, wallFirst));
+    layers[2].AlphaMode = MaterialAlphaMode::Mask;
+    OrderSceneResult wallLast;
+    ASSERT_NO_FATAL_FAILURE(DrawOrderScene(device.get(), layers, wallLast));
+    device->Shutdown();
+
+    EXPECT_LT(IssuePosition(wallFirst.IssuedMaterials, wallFirst.LayerMaterials[2]),
+              IssuePosition(wallFirst.IssuedMaterials, wallFirst.LayerMaterials[0]))
+        << "the opaque wall draws before the cards";
+    EXPECT_GT(IssuePosition(wallLast.IssuedMaterials, wallLast.LayerMaterials[2]),
+              IssuePosition(wallLast.IssuedMaterials, wallLast.LayerMaterials[1]))
+        << "the Mask wall draws after the cards";
+    // The run's XML records the depth's hash, so two builds can compare their depth.
+    ::testing::Test::RecordProperty("wallFirstDepthFnv1a",
+                                    std::to_string(Hashing::Fnv1a64(wallFirst.Depth.data(), wallFirst.Depth.size())));
+    ASSERT_EQ(wallFirst.Depth.size(), static_cast<size_t>(kOrderTargetSize) * kOrderTargetSize * sizeof(float));
+    EXPECT_TRUE(wallFirst.Depth == wallLast.Depth) << "the order of the prepass's draws changed its depth";
+}
+
+// Three Mask cards behind an opaque wall run fewer prepass fragments than the cards alone: the wall's depth
+// is there first, and the early depth test rejects card fragments before their alpha test. The test GPU
+// rejects them only coarsely, so the count stays above zero (kOrderTargetSize).
+TEST(MaskVertexAlphaDepth, TheCardsBehindAWallRunFewerFragmentsInThePrepass)
+{
+    auto device = CreateVulkanDeviceFast();
+    if (!device)
+        GTEST_SKIP() << "No graphics device available";
+    OrderSceneResult behindTheWall;
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectFewerCardFragmentsBehindTheOccluder(device.get(), kCardsBehindTheWall, behindTheWall));
+    device->Shutdown();
+}
+
+// The camera prepass draws a forward producer's head, as the terrain's, before the Mask cards behind it: the
+// cards run fewer prepass fragments than the cards alone.
+TEST(MaskVertexAlphaDepth, TheCardsBehindATerrainHeadRunFewerFragmentsInThePrepass)
+{
+    auto device = CreateVulkanDeviceFast();
+    if (!device)
+        GTEST_SKIP() << "No graphics device available";
+    OrderSceneResult behindTheHead;
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectFewerCardFragmentsBehindTheOccluder(device.get(), kCardsBehindTheTerrainHead, behindTheHead));
+    device->Shutdown();
+    // Only the head covers the left edge of the target.
+    EXPECT_NEAR(DepthAt(behindTheHead.Depth, kOrderTargetSize, 2u, kOrderTargetSize / 2u),
+                kCardsBehindTheTerrainHead.back().Depth, kDepthTolerance)
+        << "the prepass did not draw the terrain head";
 }

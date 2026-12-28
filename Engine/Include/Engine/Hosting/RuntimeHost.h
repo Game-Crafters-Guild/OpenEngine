@@ -3,17 +3,21 @@
 #include "Core/WindowInputRouter.h"
 #include "Engine/Build/GameConfig.h"
 #include "Engine/Rendering/AntiAliasingProjectSettings.h"
+#include "Engine/Rendering/DirectionalShadowProjectSettings.h"
 #include "Engine/Rendering/LodProjectSettings.h"
 #include "Rendering/Camera/CameraTypes.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/RenderGraph/RGWindowFrame.h"
 #include "UI/UIScaleSettings.h"
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 
 namespace JobSystem { class JobChannel; }
 
@@ -42,6 +46,15 @@ struct RuntimeHostDesc
     /// device starts at when the window reports no framebuffer yet.
     uint32_t WindowWidth = 1920;
     uint32_t WindowHeight = 1080;
+    /// When true, the window is created with its client area's top-left corner at WindowX,
+    /// WindowY in screen coordinates (Platform::WindowDesc::HasPosition); otherwise the system
+    /// places it.
+    bool HasWindowPosition = false;
+    int32_t WindowX = 0;
+    int32_t WindowY = 0;
+    /// When false, the window is created without a title bar and border, for example a borderless
+    /// game window or a launcher (Platform::WindowDesc::Decorated).
+    bool Decorated = true;
     /// When false, the window shows without activation, so the program in use keeps the
     /// keyboard focus (Platform::WindowDesc::FocusOnShow).
     bool FocusOnShow = true;
@@ -61,6 +74,8 @@ struct RuntimeHostDesc
     Rendering::LodProjectSettings LodSelection;
     /// The engine-wide anti-aliasing and render scale; per-camera overrides still win per view.
     Rendering::AntiAliasingProjectSettings RenderQuality;
+    /// The size and projection of the sun's shadow map.
+    Rendering::DirectionalShadowProjectSettings DirectionalShadows;
     /// Asset-relative path of the .rendergraph to render with; empty selects the engine's
     /// default pipeline.
     std::string RenderPipeline;
@@ -82,6 +97,21 @@ struct RuntimeHostHooks
     /// the window, with the composited image. Readbacks declared on the frame are stamped once
     /// the frame is submitted, like every readback the frame declares.
     std::function<void(RuntimeFrameReadback&)> OnFrameComposited;
+};
+
+/// Optional CPU boundaries for one Render call. Build covers FrameOrchestrator::BuildFrameGraph,
+/// Execute covers the graph's Execute, and Presented follows the device's Present. A stage the
+/// host did not reach keeps the default time point.
+struct RuntimeRenderTimestamps
+{
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point Begin;
+    Clock::time_point DeviceReady;
+    Clock::time_point BuildBegin;
+    Clock::time_point BuildEnd;
+    Clock::time_point ExecuteBegin;
+    Clock::time_point ExecuteEnd;
+    Clock::time_point Presented;
 };
 
 /// What RuntimeHost::Render did with one call. Every value other than Rendered presented nothing.
@@ -153,14 +183,19 @@ public:
     /// Adds the default camera to `world` when the world has no active camera, so that Render
     /// has a view. Call it after the scene is in the world.
     void EnsureCamera(ECS::World& world);
-    /// Renders one frame of the primary world's active camera and presents it. `deltaTime` is
-    /// the frame time the pipeline's temporal passes advance by, in seconds. Returns Rendered, or
-    /// the reason the host skipped the frame. Headless: does nothing and returns NoRenderDevice.
-    RuntimeFrameResult Render(float deltaTime);
+    /// Renders and presents the primary world's active camera. Temporal passes advance by `deltaTime` seconds.
+    /// Returns Rendered or the reason for skipping, including NoRenderDevice when headless.
+    /// Resets and fills the optional timestamps for this call, including on a skip.
+    RuntimeFrameResult Render(float deltaTime, RuntimeRenderTimestamps* timestamps = nullptr);
     /// Waits for the device, then releases the frame stream, the view, the HUD, the rendering
     /// loop, the render device and the window. Readbacks the owner still holds must be read or
     /// dropped before it: they cannot resolve after it.
     void Shutdown();
+
+    /// The folder of the render device's pipeline cache for the game named `gameName` (the Player
+    /// passes GameConfig::gameName, which also names its log folder): `PipelineCache` in the game's
+    /// user cache folder (StandardPaths::UserCacheRoot). Each game keeps its own cache.
+    static std::filesystem::path PipelineCacheDirectory(std::string_view gameName);
 
     /// Null before InitWindow, after Shutdown, and always when headless.
     Platform::Window* GetWindow() const { return m_Window.get(); }
@@ -178,11 +213,16 @@ private:
     WindowInputRouterConfig::PlaySurface HudPlaySurface() const;
     // The renderer and, in windowed mode, the window that the player settings apply to.
     Settings::PlayerSettingsTargets CollectPlayerSettingsTargets();
+    // Gives the device a VSync change, and the application the frame rate limit.
+    // Render calls it before BeginFrame: the game's UI can call PlayerSettings::Apply inside a frame,
+    // and a VSync change can recreate the swapchain that the frame draws to.
+    void ApplyFramePacing(Rendering::IDevice& device);
     // The immediate-mode frame for the window — pool imports for the view targets,
     // ImportBackbuffer, the spine, the HUD composite, the composite hook, the
     // terminal encode reading GetPipelineOutputRG, Execute, token stamps.
     void RenderFrameRG(Engine::Renderer::RenderServices& rs, Rendering::IDevice& device,
-                       uint32_t w, uint32_t h, bool useBlackClear, float deltaTime);
+                       uint32_t w, uint32_t h, bool useBlackClear, float deltaTime,
+                       RuntimeRenderTimestamps* timestamps);
     // Recreates the window's swapchain at a positive framebuffer size (the monitor-changed handler).
     void RecreateSwapchain(int width, int height);
     // Recreates it only when the framebuffer size differs from the swapchain's (the
@@ -195,6 +235,12 @@ private:
     Application& m_Application;
     RuntimeHostDesc m_Desc;
     RuntimeHostHooks m_Hooks;
+    // The player's VSync choice until ApplyFramePacing gives it to the device.
+    std::optional<bool> m_NewVerticalSync;
+    // The player's frame rate limit; 0 is no limit.
+    uint32_t m_FrameRateLimit = 0;
+    // The cap that the limit last gave the application. A game's own SetFrameRateCap stays until it changes.
+    double m_LimitCap = 0.0;
 
     std::unique_ptr<Platform::Window> m_Window;
     std::unique_ptr<Engine::Renderer::RenderDeviceContext> m_RenderCtx;

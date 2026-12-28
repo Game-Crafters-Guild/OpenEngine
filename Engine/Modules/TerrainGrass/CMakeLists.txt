@@ -1,11 +1,13 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(TerrainGrass LANGUAGES CXX)
+ge_run_custom_commands_side_by_side()
 
 add_library(TerrainGrass OBJECT
     Include/TerrainGrass/GrassBladeRows.h
     Include/TerrainGrass/GrassComputePrograms.h
     Include/TerrainGrass/GrassMaterialKeywords.h
+    Include/TerrainGrass/GrassMotionHistory.h
     Include/TerrainGrass/GrassPlacementElisionInputs.h
     Include/TerrainGrass/GrassPlacementModel.h
     Include/TerrainGrass/TerrainGrassClamps.h
@@ -16,6 +18,7 @@ add_library(TerrainGrass OBJECT
     Include/TerrainGrass/RegisterTerrainGrass.h
     Include/TerrainGrass/Scene/TerrainGrassSceneSchemas.h
     Source/GrassComputePrograms.cpp
+    Source/GrassMotionHistory.cpp
     Source/GrassPlacementElisionInputs.cpp
     Source/TerrainGrassComponents.cpp
     Source/TerrainGrassPlacementStats.cpp
@@ -55,10 +58,6 @@ else()
 endif()
 
 if(BUILD_TESTING)
-    # This module is added BEFORE the Rendering module and the root test block, so no
-    # find_package(GTest) has run yet in any enclosing scope: without its own find here the
-    # guard below is silently false and the suite never generates (the CBTTerrain test block
-    # does the same normalize for the same reason).
     find_package(GTest CONFIG QUIET)
     if(NOT GTest_FOUND AND TARGET GTest::gtest)
         set(GTest_FOUND TRUE)
@@ -109,7 +108,7 @@ if(BUILD_TESTING)
         # expression rather than restating it: a restatement could not tell whether seed 0 is still
         # the identity that the "unseeded content is unchanged" claim rests on.
         set(GRASS_WIND_GLSL
-            ${CMAKE_CURRENT_SOURCE_DIR}/Shaders/TerrainGrass/grass_wind.glsl)
+            ${CMAKE_CURRENT_SOURCE_DIR}/../Rendering/Shaders/Includes/wind_gust.glsl)
         set(GRASS_WIND_SEED_HEADER
             ${CMAKE_CURRENT_BINARY_DIR}/generated/GrassWindSeedOffsetExtracted.h)
         add_custom_command(
@@ -121,7 +120,7 @@ if(BUILD_TESTING)
                                      -P ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
             DEPENDS ${GRASS_WIND_GLSL}
                     ${CMAKE_SOURCE_DIR}/cmake/ExtractShaderBlock.cmake
-            COMMENT "Extracting the wind seed offset from grass_wind.glsl"
+            COMMENT "Extracting the wind seed offset from wind_gust.glsl"
             VERBATIM)
 
         set(GRASS_VERTEX_MODIFIER_GLSL
@@ -380,6 +379,8 @@ if(BUILD_TESTING)
             Tests/GrassBladeVertexTests.cpp
             Tests/GrassColorDecodeTests.cpp
             Tests/GrassBladeLightTests.cpp
+            Tests/GrassMotionHistoryTests.cpp
+            Source/GrassMotionHistory.cpp
             Source/TerrainGrassPlacementStats.cpp
         )
         set_target_properties(TerrainGrassStatsTests PROPERTIES FOLDER "TerrainGrass/Tests")
@@ -407,7 +408,9 @@ if(BUILD_TESTING)
             # rather than against a literal.
             ${GRASS_GLSL_SHIM_DIR}
             ${CMAKE_CURRENT_BINARY_DIR}/generated
-            ${CMAKE_SOURCE_DIR}/Engine/Modules/Terrain/Include)
+            ${CMAKE_SOURCE_DIR}/Engine/Modules/Terrain/Include
+            # GrassWindVolumeRing.h, for the previous-frame gap GrassMotionHistory checks.
+            ${CMAKE_SOURCE_DIR}/Engine/Modules/TerrainECS/Include)
         ge_set_output_tests(TerrainGrassStatsTests)
         ge_stage_runtime_dependencies(TerrainGrassStatsTests)
         add_test(NAME TerrainGrassStatsTests COMMAND TerrainGrassStatsTests)

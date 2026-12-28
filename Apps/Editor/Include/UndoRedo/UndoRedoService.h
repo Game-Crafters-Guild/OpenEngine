@@ -4,6 +4,8 @@
 #include "Events/Event.h"
 #include "Types/FlatMap.h"
 #include "Types/FlatSet.h"
+#include "Types/ScopedValue.h"
+#include "UndoRedo/HeldGesture.h"
 #include "UndoRedo/History/CompoundHistoryCommand.h"
 #include "UndoRedo/History/HistoryGraph.h"
 #include "UndoRedo/History/HistoryMutationScope.h"
@@ -17,8 +19,10 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -38,6 +42,8 @@ class UndoRedoService
         HistorySnapshotTarget::Snapshot Before;
         bool Active = true;
         bool Previewed = false;
+        // InteractiveEdit::CommitSave wrote the target.
+        bool Saved = false;
         FlatSet<const void*> Documents;
     };
 
@@ -62,6 +68,8 @@ public:
         NodeId Revision = 0;
         RevisionScope Scope = RevisionScope::History;
     };
+    /// The revision of a SavedRevision whose document has a change that no save wrote and no revision holds.
+    static constexpr NodeId kNoRevision = std::numeric_limits<NodeId>::max();
     /// Default byte limit (256 MiB) on the step state retained across all branches of the undo history.
     static constexpr std::size_t kDefaultMaxUndoBytes = std::size_t{256} * 1024u * 1024u;
     struct Config
@@ -89,16 +97,30 @@ public:
     }
 
     bool CanUndo() const { return HasPendingCommand() || HasPendingEdit() || m_Graph.GetCurrent() != m_Graph.GetRoot(); }
-    bool CanRedo() const { return !HasPendingCommand() && !HasPendingEdit() && !m_Graph.GetFuture().empty(); }
+    bool CanRedo() const { return !HasPendingCommand() && !HasPendingEdit() && m_Graph.GetRedoRevision() != 0; }
     /// The revisions from the root to the current revision, and a pending command. An open drag is not counted.
     std::size_t GetUndoCount() const { return m_Graph.GetAncestors().size() + (HasPendingCommand() ? 1u : 0u); }
     std::size_t GetRedoCount() const { return m_Graph.GetFuture().size(); }
+    /// The id of the pending command, or of the revision Undo reverts next; 0 for none. An open drag is not counted.
+    NodeId GetNewestStepId() const { return HasPendingCommand() ? m_PendingCommandId : m_Graph.GetUndoRevision(); }
     NodeId GetCurrentNodeId() const { return m_Graph.GetCurrent(); }
     NodeId GetRootNodeId() const { return m_Graph.GetRoot(); }
+    /// The newest revision of every branch. A revision that is made later has a greater id.
+    NodeId GetNewestNodeId() const
+    {
+        const auto& nodes = m_Graph.GetNodes();
+        return nodes.empty() ? m_Graph.GetRoot() : nodes.back().Id;
+    }
     /// Every recorded revision of every branch, in the order they were made. A pending action is not in it.
     const std::vector<HistoryGraph::Node>& GetHistoryNodes() const { return m_Graph.GetNodes(); }
-    /// The revision with `id`; null for the root and for an id the history does not hold.
+    /// The revision with `id`; null for the root and for an id the history does not hold. An id is never reused and
+    /// stays the same through Undo, Redo, Checkout and DetachHistory.
     const HistoryGraph::Node* FindHistoryNode(NodeId id) const { return m_Graph.Find(id); }
+    /// True when an Undo takes back `command` next, alone or with the other commands of its step.
+    bool IsNewestStep(const IEditorCommand& command) const
+    {
+        return !HasPendingCommand() && !HasPendingEdit() && m_Graph.IsAt(command);
+    }
     /// The applied revisions, from the oldest to the current one.
     std::vector<NodeId> GetUndoPath() const { return m_Graph.GetAncestors(); }
     /// The revisions Redo applies one by one from the current revision, along the branch visited last.
@@ -107,6 +129,34 @@ public:
     std::size_t GetNextStepNumber() const { return m_Graph.GetNextNumber(); }
     /// What the last Undo, Redo, Checkout or settle could not do, and why. Empty after a success.
     const std::string& GetLastError() const { return m_LastError; }
+
+    enum class ReplayKind : uint8_t
+    {
+        Undo,
+        Redo,
+        Checkout
+    };
+    /// An Undo, Redo or Checkout that kept the current revision, because a document holds a change from outside the
+    /// history that the step would take away (HistoryReplayScope::Ask), or for a cause that the user must remove
+    /// first (HistoryReplayScope::ExplainRefusal).
+    struct ReplayRefusal
+    {
+        NodeId Start = 0;
+        NodeId Destination = 0;
+        ReplayKind Kind = ReplayKind::Checkout;
+        std::vector<ChangedSinceStep> Changes; // empty for such a cause
+        std::string Text;                      // what happened, for the user
+        std::string AnywayLabel;               // of the button that calls ReplayAnyway; empty for no button
+        std::string AnywayTooltip;             // what that button does, and how to take it back
+    };
+    /// The last Undo, Redo or Checkout, when it was refused so.
+    const std::optional<ReplayRefusal>& GetRefusal() const { return m_Refusal; }
+    /// Fires after such a replay.
+    Event<const ReplayRefusal&>& ReplayRefused() { return m_ReplayRefused; }
+    /// Goes to the destination of `refusal` and takes its changes away; the way back brings them back. False
+    /// when a document has a newer change, which refuses again, and when the history is not at the start any more; the
+    /// reason is in GetLastError.
+    bool ReplayAnyway(const ReplayRefusal& refusal);
     /// Marks `document` saved now. Document scope ignores revisions that change other documents.
     void MarkSaved(const void* document, RevisionScope scope = RevisionScope::History)
     {
@@ -123,23 +173,21 @@ public:
             return saved->Revision == m_Graph.GetDocumentRevision(document) && !HasPendingDocumentChange(document);
         return saved->Revision == GetCurrentNodeId() && !HasPendingEdit() && !HasPendingCommand();
     }
+    /// True when Clear would remove more than the applied steps of `document`: work of another panel, the content of a
+    /// file, or undone steps. An open interactive edit does not count.
+    bool HoldsWorkOutside(const void* document) const
+    {
+        const bool pendingOutside = HasPendingCommand() && (!m_PendingCommandDocuments.Contains(document) ||
+                                                            m_PendingCommand->HoldsFileContent());
+        return pendingOutside || m_Graph.HoldsWorkOutside(document);
+    }
     /// Ties a synchronous, recorded change to the document it changes. False when no recorded action
     /// runs now: the caller then treats the change as one the history does not hold.
     bool MarkDocumentChanged(const void* document)
     {
         if (!document || !HistoryMutationScope::IsActiveFor(this) || HistoryMutationScope::IsRestoringFor(this))
             return false;
-        if (m_Pending && m_Pending->Active)
-            m_Pending->Documents.Insert(document);
-        else if (!m_CompoundStack.empty())
-            m_CompoundStack.back().Documents.Insert(document);
-        else if (m_PendingCommand)
-            m_PendingCommandDocuments.Insert(document);
-        else if (m_AnnouncedEntryId && *m_AnnouncedEntryId != 0)
-            m_Graph.AddDocument(*m_AnnouncedEntryId, document);
-        else
-            return false;
-        return true;
+        return AddDocumentToChange(document, m_AnnouncedEntryId.value_or(0));
     }
     /// An open drag has written a preview.
     bool HasPendingEdit() const { return m_Pending && m_Pending->Active && m_Pending->Previewed; }
@@ -151,6 +199,8 @@ public:
     {
         return HasPendingCommand() ? m_PendingCommand->GetName() : HasPendingEdit() ? m_Pending->Name.c_str() : nullptr;
     }
+    /// The type name of the pending command; null for none and for an open drag.
+    const char* GetPendingTypeName() const { return HasPendingCommand() ? m_PendingCommand->GetTypeName() : nullptr; }
     /// The title the pending action's revision gets: the object and what changes. Empty for none.
     std::string GetPendingTitle() const
     {
@@ -190,60 +240,30 @@ public:
     /// The step Redo takes next, along the branch visited last.
     StepTitle GetNextRedoStep() const
     {
-        const auto* node = CanRedo() ? m_Graph.Find(m_Graph.GetFuture().front()) : nullptr;
+        const auto* node = CanRedo() ? m_Graph.Find(m_Graph.GetRedoRevision()) : nullptr;
         return node ? StepTitle{node->Number, node->GetTitle()} : StepTitle{};
-    }
-
-    // A revision's id is never reused and stays the same through Undo, Redo, Checkout and DetachHistory.
-    // Index 0 is the oldest revision; the last index is the pending command when there is one.
-    // 0 for an index out of range.
-    NodeId GetUndoEntryIdAt(std::size_t index) const
-    {
-        const auto path = m_Graph.GetAncestors();
-        if (index < path.size())
-            return path[index];
-        return index == path.size() && HasPendingCommand() ? m_PendingCommandId : 0;
-    }
-    // Redo: index 0 = next to redo, along the branch visited last.
-    NodeId GetRedoEntryIdAt(std::size_t index) const
-    {
-        const auto path = m_Graph.GetFuture();
-        return index < path.size() ? path[index] : 0;
-    }
-    const char* GetUndoNameAt(std::size_t index) const
-    {
-        if (const auto* node = m_Graph.Find(GetUndoEntryIdAt(index)))
-            return node->GetName();
-        return index == m_Graph.GetAncestors().size() && HasPendingCommand() ? m_PendingCommand->GetName() : nullptr;
-    }
-    const char* GetRedoNameAt(std::size_t index) const
-    {
-        const auto* node = m_Graph.Find(GetRedoEntryIdAt(index));
-        return node ? node->GetName() : nullptr;
-    }
-    const char* GetUndoTypeNameAt(std::size_t index) const
-    {
-        if (const auto* node = m_Graph.Find(GetUndoEntryIdAt(index)))
-            return node->GetTypeName();
-        return index == m_Graph.GetAncestors().size() && HasPendingCommand() ? m_PendingCommand->GetTypeName() : nullptr;
-    }
-    const char* GetRedoTypeNameAt(std::size_t index) const
-    {
-        const auto* node = m_Graph.Find(GetRedoEntryIdAt(index));
-        return node ? node->GetTypeName() : nullptr;
-    }
-    std::chrono::system_clock::time_point GetUndoTimestampAt(std::size_t index) const
-    {
-        const auto* node = m_Graph.Find(GetUndoEntryIdAt(index));
-        return node ? node->Timestamp : std::chrono::system_clock::time_point{};
     }
 
     /// Fires after every change to the revisions, the current revision or the pending action.
     Event<>& HistoryChanged() { return m_HistoryChanged; }
+    /// The number of times HistoryChanged fired. A reader that polls compares it and reads the steps only when it moves.
+    std::uint64_t GetChangeCount() const { return m_ChangeCount; }
 
-    // Runs before Execute, CommitAlreadyApplied, Undo, Redo, Checkout and BeginInteractiveEdit capture or
-    // apply state. The editor drains a deferred scene build here, so no step records or restores a
-    // MeshRenderer whose meshGpuHandleId is still 0.
+    /// Fires in a Checkout after each step, before the next one runs. A document makes the references that the step
+    /// brought back valid here, as it does in HistoryChanged after one Undo. GetCurrentNodeId is the revision that the
+    /// step reached. A listener records no edit.
+    Event<>& StepReplayed() { return m_StepReplayed; }
+
+    /// Shows the user a sentence after an Undo, a Redo or a Checkout that moved past a target with a reason of its own
+    /// (IEditorCommand::GetSkipReason): the key press seems to do nothing then.
+    void SetSkippedStepNotice(std::function<void(const std::string& sentence)> show)
+    {
+        m_ShowSkippedStep = std::move(show);
+    }
+
+    /// Runs before BeginInteractiveEdit, or before Execute, CommitAlreadyApplied, CommitJoiningTop,
+    /// Undo, Redo, or Checkout when at least one affected step is not a selection step.
+    /// The editor drains a deferred scene build here so no step records or restores unresolved entities.
     void SetBeforeMutation(std::function<void()> callback) { m_BeforeMutation = std::move(callback); }
 
     // The revision of the interactive edit that announces its Commit or Cancel now; 0 when no revision
@@ -251,6 +271,16 @@ public:
     // Empty at every other time: a change announced then is not in the undo history.
     std::optional<NodeId> GetAnnouncedEditEntryId() const { return m_AnnouncedEntryId; }
 
+    /// Ends the open held gesture, if any: its end function records its step. Call before a save, because a save can
+    /// give the target of the gesture another file.
+    void EndHeldGesture()
+    {
+        const std::shared_ptr<HeldGesture::State> gesture = std::exchange(m_HeldGesture, nullptr);
+        if (!gesture || !gesture->Open)
+            return;
+        gesture->Open = false;
+        gesture->End();
+    }
     /// Records the pending command or the open drag as a revision. Call before a save, a document
     /// switch or a discrete operation. A drag whose target cannot be read records nothing; the reason
     /// is in GetLastError.
@@ -261,6 +291,7 @@ public:
             FinishEdit(m_Pending);
         if (!m_PendingCommand)
             return;
+        MakeRoomForStep(); // before the command moves: it stays the pending one without memory
         auto command = std::move(m_PendingCommand);
         auto documents = std::move(m_PendingCommandDocuments);
         m_PendingCommandDocuments.Clear();
@@ -270,10 +301,12 @@ public:
         else
             NotifyHistoryChanged();
     }
-    /// Takes the revisions and the save marks out. A document saved at the current revision stays
-    /// saved at the start of the empty history left behind, as Clear keeps it.
+    /// Takes the revisions and the save marks out. A held gesture ends and an open drag records first, so their
+    /// steps go with the revisions. A document saved at the current revision stays saved at the start of the empty
+    /// history left behind, as Clear keeps it.
     History DetachHistory()
     {
+        EndHeldGesture();
         CommitPendingEdit();
         History result{std::move(m_Graph), m_SavedRevisions};
         for (auto& [document, saved] : m_SavedRevisions)
@@ -281,7 +314,7 @@ public:
             const bool atSaved = saved.Scope == RevisionScope::Document
                 ? saved.Revision == result.Graph.GetDocumentRevision(document)
                 : saved.Revision == result.Graph.GetCurrent();
-            saved.Revision = atSaved ? 0 : std::numeric_limits<NodeId>::max();
+            saved.Revision = atSaved ? 0 : kNoRevision;
         }
         m_Graph = {};
         m_CompoundStack.clear();
@@ -293,9 +326,7 @@ public:
         Clear();
         m_Graph = std::move(history.Graph);
         m_SavedRevisions = std::move(history.SavedRevisions);
-        const auto& nodes = m_Graph.GetNodes();
-        const NodeId greatest = nodes.empty() ? m_Graph.GetRoot() : nodes.back().Id;
-        m_NextEntryId = std::max(m_NextEntryId, greatest + 1);
+        m_NextEntryId = std::max(m_NextEntryId, GetNewestNodeId() + 1);
         NotifyHistoryChanged();
     }
     /// Removes every revision of every branch. A document saved at the current revision stays saved.
@@ -303,53 +334,54 @@ public:
     {
         m_LastError.clear();
         for (auto& [document, saved] : m_SavedRevisions)
-            saved.Revision = IsAtSavedRevision(document) ? 0 : std::numeric_limits<NodeId>::max();
+            saved.Revision = IsAtSavedRevision(document) ? 0 : kNoRevision;
         DiscardPendingEdit();
         m_Graph = {};
         m_CompoundStack.clear();
         NotifyHistoryChanged();
-    }
-    /// Drops the pending action without a revision. Only for a world that is about to be replaced.
-    void DiscardPendingEdit()
-    {
-        if (m_Pending)
-            m_Pending->Active = false;
-        m_Pending.reset();
-        m_PendingCommand.reset();
-        m_PendingCommandDocuments.Clear();
-        m_PendingCommandId = 0;
     }
     void Execute(std::unique_ptr<IEditorCommand> command)
     {
         if (!command || m_Replaying)
             return;
         CommitPendingEdit();
-        FireBeforeMutation();
-        // What is committed while the command runs (the records its announcements write) collects in a compound
-        // of the service's own and joins the command's step.
-        m_CompoundStack.push_back({std::make_unique<CompoundHistoryCommand>(command->GetName()), {}});
+        if (!IsSelectionStepTypeName(command->GetTypeName()))
+            FireBeforeMutation();
+        // What is committed while the command runs (the records its announcements write) joins the command's step.
+        // The command is the first there: an undo reverts what it caused before the command itself.
+        IEditorCommand& running = *command;
+        auto step = std::make_unique<CompoundHistoryCommand>(command->GetName());
+        step->Add(std::move(command));
+        PendingCompound done;
+        try
         {
-            const HistoryMutationScope mutationScope(this);
-            AnnounceWithEntry(0, [&command]() { command->Do(); });
+            RunningStep runningStep(*this, std::move(step));
+            {
+                const HistoryMutationScope mutationScope(this);
+                AnnounceWithEntry(0, [&running]() { running.Do(); });
+            }
+            done = runningStep.Take();
         }
-        PendingCompound joined = std::move(m_CompoundStack.back());
-        m_CompoundStack.pop_back();
-        if (!joined.Command->Empty())
+        catch (...)
         {
-            // The command first: an undo reverts what it caused before the command itself.
-            auto step = std::make_unique<CompoundHistoryCommand>(command->GetName());
-            step->Add(std::move(command));
-            step->Add(std::move(joined.Command));
-            command = std::move(step);
+            // The unwinding ended the step before this handler, so a command can still see the exception when it goes.
+            NotifyHistoryChanged();
+            throw;
         }
-        CommitInternal(std::move(command), 0, std::move(joined.Documents));
+        command = CompoundHistoryCommand::Unwrap(std::move(done.Command));
+        if (command->IsNoOp())
+        {
+            NotifyHistoryChanged();
+            return;
+        }
+        CommitInternal(std::move(command), 0, std::move(done.Documents));
     }
 
     // True when a command can join the newest revision: a revision is current, it has no later
     // revision on any branch, and no compound or pending command is open.
     bool CanJoinTop() const
     {
-        return m_Graph.GetCurrent() != m_Graph.GetRoot() && m_Graph.GetFuture().empty() && m_CompoundStack.empty() &&
+        return m_Graph.GetUndoRevision() != 0 && m_Graph.GetRedoRevision() == 0 && m_CompoundStack.empty() &&
                !m_PendingCommand;
     }
 
@@ -363,8 +395,14 @@ public:
     {
         if (!command || !CanJoinTop())
             return;
-        FireBeforeMutation();
-        m_Graph.JoinCurrent(std::move(command), m_Config.maxUndo, m_Config.maxUndoBytes);
+        const bool isSelection = IsSelectionStepTypeName(command->GetTypeName());
+        RunChange(isSelection,
+                  [&]
+                  {
+                      if (!isSelection)
+                          FireBeforeMutation();
+                      m_Graph.JoinCurrent(std::move(command), m_Config.maxUndo, m_Config.maxUndoBytes);
+                  });
         NotifyHistoryChanged();
     }
 
@@ -375,72 +413,91 @@ public:
     {
         if (!command || m_Replaying)
             return;
-        if (m_PendingCommand && m_PendingCommand->CanMergeWith(*command) && m_PendingCommand->MergeWith(*command))
-        {
-            NotifyAlreadyApplied(notify);
+        const bool isSelection = IsSelectionStepTypeName(command->GetTypeName());
+        bool isPending = true;
+        RunChange(isSelection,
+                  [&]
+                  {
+                      if (!m_PendingCommand || !m_PendingCommand->CanMergeWith(*command) ||
+                          !m_PendingCommand->MergeWith(*command))
+                      {
+                          CommitPendingEdit();
+                          if (!isSelection)
+                              FireBeforeMutation();
+                          m_PendingCommandId = m_NextEntryId++;
+                          isPending = command->IsContinuous();
+                          m_PendingCommand = std::move(command);
+                      }
+                      if (!notify)
+                          return;
+                      const HistoryMutationScope mutationScope(this);
+                      notify();
+                  });
+        if (isPending)
             NotifyHistoryChanged();
-            return;
-        }
-        CommitPendingEdit();
-        FireBeforeMutation();
-        m_PendingCommandId = m_NextEntryId++;
-        const bool continuous = command->IsContinuous();
-        m_PendingCommand = std::move(command);
-        NotifyAlreadyApplied(notify);
-        if (!continuous)
-            CommitPendingEdit();
         else
-            NotifyHistoryChanged();
+            CommitPendingEdit();
     }
-    /// Moves to `destination` on any branch: undoes back to the common ancestor, then redoes forward.
-    /// A step whose target is gone is passed over and logged. A step whose target refuses the
-    /// write stops the checkout, which restores the revision it started from; the reason is in GetLastError.
-    bool Checkout(NodeId destination)
+    /// Moves to `destination` on any branch: undoes back to the common ancestor, then redoes forward. A step whose
+    /// target is gone is passed over and logged. A refused write restores the revision that the checkout started from,
+    /// or stops at the step that refuses the way back; the reason is in GetLastError. `consent` is what the replay may
+    /// take away, and `kind` what the user asked for, for the text of a refusal.
+    bool Checkout(NodeId destination, ReplayConsent consent = {}, ReplayKind kind = ReplayKind::Checkout)
     {
         if (m_Replaying)
             return false;
+        EndHeldGesture();
         CommitPendingEdit();
-        FireBeforeMutation();
+        const bool isSelection = !m_Graph.CheckoutHasNonSelectionStep(destination);
+        if (!isSelection)
+            FireBeforeMutation();
+        const NodeId start = m_Graph.GetCurrent();
         bool success = false;
-        Replay([this, destination, &success]() { success = m_Graph.Checkout(destination); });
-        if (success)
-            ReportPassedOverSteps();
-        else
-            m_LastError = "Could not go to that step: a change could not be written back. The current step was kept.";
-        NotifyHistoryChanged();
+        Replay(isSelection, std::move(consent),
+               [this, destination, &success]()
+               { success = m_Graph.Checkout(destination, [this] { m_StepReplayed.Invoke(); }); });
+        EndReplay(success, start, destination, kind);
         return success;
     }
-    void Undo()
+    /// One step back. False when there is none and when the step was refused; the reason is then in GetLastError.
+    bool Undo(ReplayConsent consent = {})
     {
         if (m_Replaying)
-            return;
+            return false;
+        EndHeldGesture();
         CommitPendingEdit();
         if (m_Graph.GetCurrent() == m_Graph.GetRoot())
-            return;
-        FireBeforeMutation();
+            return false;
+        const HistoryGraph::Node* current = m_Graph.Find(m_Graph.GetCurrent());
+        const bool isSelection = !current || IsSelectionStepTypeName(current->GetTypeName());
+        if (!isSelection)
+            FireBeforeMutation();
+        const NodeId start = m_Graph.GetCurrent();
+        const NodeId destination = m_Graph.Find(start)->Parent;
         bool success = false;
-        Replay([this, &success]() { success = m_Graph.Undo(); });
-        if (success)
-            ReportPassedOverSteps();
-        else
-            m_LastError = "Undo failed: a change could not be written back. The current step was kept.";
-        NotifyHistoryChanged();
+        Replay(isSelection, std::move(consent), [this, &success]() { success = m_Graph.Undo(); });
+        EndReplay(success, start, destination, ReplayKind::Undo);
+        return success;
     }
-    void Redo()
+    /// One step forward, along the branch visited last. False as for Undo.
+    bool Redo(ReplayConsent consent = {})
     {
         if (m_Replaying)
-            return;
+            return false;
+        EndHeldGesture();
         CommitPendingEdit();
-        if (m_Graph.GetFuture().empty())
-            return;
-        FireBeforeMutation();
+        const HistoryGraph::Node* next = m_Graph.Find(m_Graph.GetRedoRevision());
+        if (!next)
+            return false;
+        const NodeId destination = next->Id;
+        const bool isSelection = IsSelectionStepTypeName(next->GetTypeName());
+        if (!isSelection)
+            FireBeforeMutation();
+        const NodeId start = m_Graph.GetCurrent();
         bool success = false;
-        Replay([this, &success]() { success = m_Graph.Redo(); });
-        if (success)
-            ReportPassedOverSteps();
-        else
-            m_LastError = "Redo failed: a change could not be written back. The current step was kept.";
-        NotifyHistoryChanged();
+        Replay(isSelection, std::move(consent), [this, &success]() { success = m_Graph.Redo(); });
+        EndReplay(success, start, destination, ReplayKind::Redo);
+        return success;
     }
 
     // --- Compound commands -------------------------------------------------
@@ -448,7 +505,7 @@ public:
     void BeginCompound(std::string name)
     {
         CommitPendingEdit();
-        m_CompoundStack.push_back({std::make_unique<CompoundHistoryCommand>(std::move(name)), {}});
+        OpenCompound(std::make_unique<CompoundHistoryCommand>(std::move(name)));
     }
     void EndCompound()
     {
@@ -485,6 +542,10 @@ public:
 
         explicit operator bool() const { return m_Edit && m_Edit->Active; }
 
+        // True after the history ended this edit: Stop, a save, an undo or the next edit recorded it, or a clear of the
+        // history dropped it. The drag that owns it must write no more, because no step would hold what it writes.
+        bool HasEndedEarly() const { return m_Edit && !m_Edit->Active; }
+
         // Apply a live preview update (drag/scrub step). The caller performs the
         // domain-specific mutation; we only emit notifications.
         template <typename ApplyFn>
@@ -518,6 +579,27 @@ public:
                 return;
             const auto edit = std::move(m_Edit);
             m_Service->FinishEdit(edit);
+        }
+
+        /// Ends an edit of a file with `save`, which writes the file, and records what it wrote as one step. The step
+        /// starts at the file as it is now, so what another program wrote since the edit began is no part of it. A file
+        /// that does not read now gives no start, and then the save is no step. When `save` gives false, the edit is
+        /// cancelled. Without an edit this only runs `save`. Returns what `save` gave.
+        template <typename SaveFn>
+        bool CommitSave(SaveFn&& save)
+        {
+            // The edit that is open until now ends here without a step (FinishEdit).
+            if (m_Edit)
+                *this = m_Service->BeginInteractiveEdit(m_Edit->Name, m_Edit->Target);
+            const bool saved = save();
+            if (!saved)
+                Cancel();
+            else if (m_Edit)
+            {
+                m_Edit->Saved = true;
+                Commit();
+            }
+            return saved;
         }
 
         // Cancel the edit by restoring the captured "before" snapshot.
@@ -575,25 +657,121 @@ public:
         return InteractiveEdit(this, m_Pending);
     }
 
+    /// Opens the held gesture of a tool that records its step when the gesture ends (a brush stroke). `end` ends the
+    /// gesture and records its step: Undo, Redo, Checkout and DetachHistory call it first, so they move from that step,
+    /// or take it with the detached history. A save of a scene calls it too (EndHeldGesture). A gesture
+    /// that is still open ends before the next one opens.
+    HeldGesture OpenHeldGesture(std::function<void()> end, GestureHold hold = GestureHold::Hand)
+    {
+        EndHeldGesture();
+        m_HeldGesture = std::make_shared<HeldGesture::State>();
+        m_HeldGesture->End = std::move(end);
+        m_HeldGesture->Hold = hold;
+        return HeldGesture(m_HeldGesture);
+    }
+
+    /// True while the user holds a gesture that OpenHeldGesture opened, such as a brush stroke. A dialog would end it. False
+    /// for a tool that only stays open (GestureHold::OpenTool).
+    bool HasHeldGesture() const
+    {
+        return m_HeldGesture && m_HeldGesture->Open && m_HeldGesture->Hold == GestureHold::Hand;
+    }
+
 private:
+    // Drops the pending action without a revision.
+    void DiscardPendingEdit()
+    {
+        if (m_Pending)
+            m_Pending->Active = false;
+        m_Pending.reset();
+        m_PendingCommand.reset();
+        m_PendingCommandDocuments.Clear();
+        m_PendingCommandId = 0;
+    }
+
     // Runs `announce` with `entryId` as GetAnnouncedEditEntryId, then gives back the value from before.
     // An announcement made inside `announce` sets its own entry the same way.
     template <typename Announce>
     void AnnounceWithEntry(NodeId entryId, const Announce& announce)
     {
-        const std::optional<NodeId> outer = m_AnnouncedEntryId;
-        m_AnnouncedEntryId = entryId;
+        const ScopedValue<std::optional<NodeId>> announcedEntry(m_AnnouncedEntryId, entryId);
         announce();
-        m_AnnouncedEntryId = outer;
     }
-    template <typename Traverse>
-    void Replay(const Traverse& traverse)
+    // Adds `document` to the change that the history takes now: the open drag, the compound, the pending command or the
+    // revision `entry`, 0 for none. False when there is no such change.
+    bool AddDocumentToChange(const void* document, NodeId entry)
     {
-        const HistoryReplayScope replayScope;
-        const HistoryMutationScope mutationScope(this, HistoryMutationScope::Phase::Restore);
-        m_Replaying = true;
-        AnnounceWithEntry(0, traverse);
-        m_Replaying = false;
+        if (m_Pending && m_Pending->Active)
+            m_Pending->Documents.Insert(document);
+        else if (!m_CompoundStack.empty())
+            m_CompoundStack.back().Documents.Insert(document);
+        else if (m_PendingCommand)
+            m_PendingCommandDocuments.Insert(document);
+        else if (entry != 0)
+            m_Graph.AddDocument(entry, document);
+        else
+            return false;
+        return true;
+    }
+    // After an exception the history cannot say which document has a change: a command throws between its write and its
+    // announcement, or a listener throws before the one that names the document. So each document counts as unsaved.
+    void CountDocumentsAsUnsaved()
+    {
+        for (auto& [document, saved] : m_SavedRevisions)
+            saved.Revision = kNoRevision;
+    }
+    // The step of a change can stay without its document after an exception. It then changes each document, so a save
+    // and an undo of the step do not leave a document as saved. `entry` is the step's revision, 0 for none.
+    void AddEachDocumentToChange(NodeId entry)
+    {
+        try
+        {
+            for (const auto& [document, saved] : m_SavedRevisions)
+                AddDocumentToChange(document, entry);
+        }
+        catch (const std::bad_alloc&)
+        {
+            // The documents count as unsaved now without this too, and the exception of the change goes on.
+        }
+    }
+    // Runs a part of a change until the history has its documents. An exception ends the change, and the listeners of
+    // the history hear that the documents count as unsaved. A selection step changes no document.
+    template <typename Change>
+    void RunChange(bool isSelection, const Change& change)
+    {
+        const NodeId newest = GetNewestNodeId();
+        try
+        {
+            change();
+        }
+        catch (...)
+        {
+            if (!isSelection)
+            {
+                AddEachDocumentToChange(GetNewestNodeId() == newest ? 0 : GetNewestNodeId());
+                CountDocumentsAsUnsaved();
+            }
+            NotifyHistoryChanged();
+            throw;
+        }
+    }
+    // A command can throw std::bad_alloc: its step then stays current, and the history goes on from there.
+    template <typename Traverse>
+    void Replay(bool isSelection, ReplayConsent consent, const Traverse& traverse)
+    {
+        m_Refusal.reset();
+        m_StoppingChanges.clear();
+        m_StoppingReason.clear();
+        RunChange(isSelection,
+                  [&]
+                  {
+                      const HistoryReplayScope replayScope(std::move(consent));
+                      const HistoryMutationScope mutationScope(this, HistoryMutationScope::Phase::Restore);
+                      const ScopedValue<bool> replaying(m_Replaying, true);
+                      AnnounceWithEntry(0, traverse);
+                      m_StoppingChanges = replayScope.GetStoppingChanges();
+                      m_StoppingReason = replayScope.GetReason();
+                  });
     }
     // Ends `edit`: records it when its target changed, then announces the commit.
     // Takes `edit` by value: the caller may pass m_Pending, which this resets.
@@ -601,14 +779,22 @@ private:
     {
         if (!edit->Active)
             return;
+        RunChange(false, [&] { RecordEdit(edit); });
+        NotifyHistoryChanged();
+    }
+    void RecordEdit(const std::shared_ptr<PendingEdit>& edit)
+    {
         edit->Active = false;
         if (m_Pending == edit)
             m_Pending.reset();
+        // Without a save of its own, the edit changed nothing in the file: a change of it is from another program.
+        if (edit->Target.CanChangeOutsideTheEditor() && !edit->Saved)
+            return;
+        const bool changesRows = edit->Target.Settle();
         SnapshotTarget::Snapshot after;
         if (!edit->Target.Capture(after))
         {
             m_LastError = "Could not record \"" + edit->Name + "\": an entity or asset it changes no longer exists.";
-            NotifyHistoryChanged();
             return;
         }
         const bool changed = !edit->Target.Equal(edit->Before, after);
@@ -617,19 +803,11 @@ private:
             entry = CommitInternal(std::make_unique<HistorySnapshotCommand>(edit->Name, edit->Target,
                                                                             std::move(edit->Before), std::move(after)),
                                    edit->Id, std::move(edit->Documents));
-        {
-            const HistoryMutationScope mutationScope(
-                this, changed ? HistoryMutationScope::Phase::Edit : HistoryMutationScope::Phase::Restore);
-            AnnounceWithEntry(entry, [&edit]() { edit->Target.Notify(EditChangeKind::Commit); });
-        }
-        NotifyHistoryChanged();
-    }
-    void NotifyAlreadyApplied(const std::function<void()>& notify)
-    {
-        if (!notify)
-            return;
-        const HistoryMutationScope mutationScope(this);
-        notify();
+        const HistoryMutationScope mutationScope(
+            this, changed ? HistoryMutationScope::Phase::Edit : HistoryMutationScope::Phase::Restore);
+        AnnounceWithEntry(entry, [&edit]() { edit->Target.Notify(EditChangeKind::Commit); });
+        if (changesRows)
+            edit->Target.Notify(EditChangeKind::InspectorRebuild);
     }
     bool HasPendingDocumentChange(const void* document) const
     {
@@ -641,6 +819,85 @@ private:
                            [document](const PendingCompound& compound) { return compound.Documents.Contains(document); });
     }
     bool HasPendingCommand() const { return m_PendingCommand && !m_PendingCommand->IsNoOp(); }
+    // The step of a running command, on the compound stack. An exception of the command takes it off again with what
+    // the command opened, so the next step goes into the history.
+    class RunningStep
+    {
+    public:
+        RunningStep(UndoRedoService& service, std::unique_ptr<CompoundHistoryCommand> step)
+            : m_Service(service), m_Depth(service.m_CompoundStack.size()),
+              m_IsSelection(IsSelectionStepTypeName(step->GetTypeName()))
+        {
+            service.OpenCompound(std::move(step));
+        }
+        // Each document counts as unsaved, but not after a selection step that named none.
+        ~RunningStep()
+        {
+            if (m_IsTaken)
+                return;
+            auto& stack = m_Service.m_CompoundStack;
+            for (; stack.size() > m_Depth; stack.pop_back())
+                m_IsSelection = m_IsSelection && stack.back().Documents.Empty();
+            if (!m_IsSelection)
+                m_Service.CountDocumentsAsUnsaved();
+        }
+        RunningStep(const RunningStep&) = delete;
+        RunningStep& operator=(const RunningStep&) = delete;
+
+        // After the command. Nothing from here to the commit needs memory.
+        PendingCompound Take()
+        {
+            m_IsTaken = true;
+            auto& stack = m_Service.m_CompoundStack;
+            // A listener leaves a compound open when a guard of the UI stops its exception. It joins this step.
+            while (stack.size() > m_Depth + 1)
+            {
+                PendingCompound left = std::move(stack.back());
+                stack.pop_back();
+                if (!left.Command->Empty())
+                    stack.back().Command->Add(std::move(left.Command));
+                m_Service.AddDocuments(left.Documents);
+            }
+            PendingCompound step = std::move(stack.back());
+            stack.pop_back();
+            return step;
+        }
+
+    private:
+        UndoRedoService& m_Service;
+        std::size_t m_Depth;
+        bool m_IsSelection;
+        bool m_IsTaken = false;
+    };
+    // The open compound changes `documents`. Without memory for that they count as unsaved, and the step stays.
+    void AddDocuments(const FlatSet<const void*>& documents)
+    {
+        try
+        {
+            for (const void* document : documents)
+                m_CompoundStack.back().Documents.Insert(document);
+        }
+        catch (const std::bad_alloc&)
+        {
+            for (const void* document : documents)
+                if (SavedRevision* saved = m_SavedRevisions.Find(document))
+                    saved->Revision = kNoRevision;
+        }
+    }
+    // The room for the compound's own step comes first: a change that is made while it is open always gets its step.
+    void OpenCompound(std::unique_ptr<CompoundHistoryCommand> compound)
+    {
+        MakeRoomForStep();
+        m_CompoundStack.push_back({std::move(compound), {}});
+    }
+    // The next CommitInternal then holds its command before it needs memory.
+    void MakeRoomForStep()
+    {
+        if (m_CompoundStack.empty())
+            m_Graph.MakeRoom();
+        else
+            m_CompoundStack.back().Command->MakeRoom();
+    }
     // Adds `command` to the open compound, or as a revision after the current one. Returns the
     // revision's id; 0 inside a compound.
     NodeId CommitInternal(std::unique_ptr<IEditorCommand> command, NodeId id, FlatSet<const void*> documents)
@@ -649,8 +906,7 @@ private:
         if (!m_CompoundStack.empty())
         {
             m_CompoundStack.back().Command->Add(std::move(command));
-            for (const void* document : documents)
-                m_CompoundStack.back().Documents.Insert(document);
+            AddDocuments(documents);
         }
         else
         {
@@ -660,9 +916,16 @@ private:
         NotifyHistoryChanged();
         return entry;
     }
-    // Logs one warning that names the steps the last replay passed over, if any.
-    void ReportPassedOverSteps() const;
-    void NotifyHistoryChanged() { m_HistoryChanged.Invoke(); }
+    // Logs the steps that the last replay, which `verb` names, passed over or skipped a part of, and shows the user the
+    // ones with a reason.
+    void ReportSkippedSteps(std::string_view verb);
+    // Tells the user and the listeners how the replay from `start` to `destination` ended.
+    void EndReplay(bool success, NodeId start, NodeId destination, ReplayKind kind);
+    void NotifyHistoryChanged()
+    {
+        ++m_ChangeCount;
+        m_HistoryChanged.Invoke();
+    }
     void FireBeforeMutation()
     {
         if (m_BeforeMutation)
@@ -678,10 +941,19 @@ private:
     FlatSet<const void*> m_PendingCommandDocuments;
     NodeId m_PendingCommandId = 0;
     std::vector<PendingCompound> m_CompoundStack;
+    std::shared_ptr<HeldGesture::State> m_HeldGesture;
     std::optional<NodeId> m_AnnouncedEntryId;
     bool m_Replaying = false;
     std::function<void()> m_BeforeMutation;
     std::string m_LastError;
+    // Of the replay that runs or ran last, as HistoryReplayScope tells them.
+    std::vector<ChangedSinceStep> m_StoppingChanges;
+    std::string m_StoppingReason;
+    std::optional<ReplayRefusal> m_Refusal;
+    Event<const ReplayRefusal&> m_ReplayRefused;
     Event<> m_HistoryChanged;
+    std::uint64_t m_ChangeCount = 0;
+    Event<> m_StepReplayed;
+    std::function<void(const std::string&)> m_ShowSkippedStep;
 };
 } // namespace GameEngine::Editor

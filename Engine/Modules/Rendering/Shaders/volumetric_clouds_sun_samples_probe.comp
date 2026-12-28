@@ -1,0 +1,32 @@
+#version 450
+
+// Test-only device coverage for volumetric_clouds_sun_samples.glsl: where a sample toward the sun lies, and the stretch
+// that it stands for. w = 1 marks a write.
+#extension GL_GOOGLE_include_directive : require
+#include "Includes/storage_access.glsl"
+#include "../../VolumetricClouds/Shaders/volumetric_clouds_sun_samples.glsl"
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+struct SunSampleInput
+{
+    ivec2 indexCount;
+    vec2 wayThickness; // meters
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer SunSampleInputs
+{
+    SunSampleInput inputs[];
+};
+
+layout(std430, set = 0, binding = 1) GE_STORAGE_WRITEONLY buffer SunSampleOutputs
+{
+    vec4 samples[];
+};
+
+void main()
+{
+    SunSampleInput i = inputs[gl_GlobalInvocationID.x];
+    samples[gl_GlobalInvocationID.x] =
+        vec4(GE_CloudSunSample(i.indexCount.x, i.indexCount.y, i.wayThickness.x, i.wayThickness.y), 0.0, 1.0);
+}

@@ -13,7 +13,6 @@
 #include "Core/Engine.h"
 #include "Editor/Settings/AxisLayoutSerializer.h"
 #include "Editor/Settings/SettingsStore.h"
-#include "Input/KeyCodes.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/DeviceFormatting.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
@@ -220,26 +219,11 @@ void VramPanel::ConfigureTable()
     // Default sort: largest resources first (Details column carries the byte size).
     m_Table->SetSortIndicator(kColDetails, SortDirection::Descending);
 
-    // Single-row selection highlight + keyboard nav. The model + stable row ids keep
-    // the selection across the periodic Refresh().
+    // Single-row selection highlight. The model + stable row ids keep the selection
+    // across the periodic Refresh().
     ListView& body = m_Table->Body();
     body.SetSelectionModel(&m_Selection);
     body.SetFocusable(true);
-    body.RegisterEventHandler(kEventKeyDown, [this](UIEvent& e) {
-        if (e.Mods != 0 || (e.Key != Input::kKeyCode_Up && e.Key != Input::kKeyCode_Down))
-            return;
-        ListView& b = m_Table->Body();
-        const int count = b.GetItemCount();
-        if (count <= 0)
-            return;
-        int index = b.GetSelectedIndex();
-        if (index < 0)
-            index = 0;
-        index += (e.Key == Input::kKeyCode_Up) ? -1 : 1;
-        index = std::clamp(index, 0, count - 1);
-        b.SetSelectedIndexKeyboard(index, /*extendRange*/ false, /*scrollIntoView*/ true);
-        e.Stop();
-    });
 }
 
 void VramPanel::BindCell(UIElement* cell, int colIndex, int rowIndex)

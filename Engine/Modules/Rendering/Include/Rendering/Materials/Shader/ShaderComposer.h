@@ -27,6 +27,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -49,6 +50,11 @@ struct TextureSlotResolution
     // (composition) and the per-material name->slot routing map (registration).
     std::vector<std::pair<std::string, uint8_t>> DeclaredSlots;
 
+    // One bit per ordinal whose declaration ends in `linear`: the slot holds data, not color, and
+    // samples UNORM whatever color space its texture asset has (TextureService tags it at bind).
+    // `srgb` or no token leaves the bit clear, and the texture keeps its own color space.
+    uint8_t LinearDataSlots = 0;
+
     // True when the surface declared at least one `@texture` tag. False for
     // every legacy surface (no tags) — those keep the fixed-ladder behavior with
     // zero change.
@@ -61,6 +67,9 @@ struct TextureSlotResolution
     // cannot fit in the [0,8) slot window.
     bool Rejected = false;
     std::string RejectReason;
+
+    // True when the first declaration of `name` ends in `linear` (its bit in LinearDataSlots).
+    bool DeclaresLinearData(std::string_view name) const;
 };
 
 struct ComposedShaderSource
@@ -79,6 +88,10 @@ struct ComposedShaderSource
     // into ShaderMeta::DeclaredProperties so the inspector and the validator
     // see exactly what the shader reads.
     std::shared_ptr<const ShaderPropertyTable> declaredProperties;
+
+    // The roots that the compile adds, after its own, for a surface or modifier file that no include root can name:
+    // the root of the mounted asset source that holds the file, else the folder of the file's whole path.
+    std::vector<std::filesystem::path> wholePathIncludeFolders;
 
     bool IsValid() const
     {

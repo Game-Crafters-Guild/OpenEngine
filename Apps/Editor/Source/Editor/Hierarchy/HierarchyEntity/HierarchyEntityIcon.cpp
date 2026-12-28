@@ -43,6 +43,7 @@
 #include "Assets/MaterialAsset.h"
 #include "Components/Rendering/Camera.h"
 #include "Components/Rendering/Light.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <cmath>
@@ -234,9 +235,7 @@ void ApplyHeldHierarchyRowDecorations(ECS::World& world, ECS::EntityHandle entit
     ApplyHierarchyRowDecorations(world, entity, parts);
 }
 
-std::filesystem::path TryResolveSpriteAlbedoTexturePath(ECS::World* world,
-                                                        ECS::EntityHandle handle,
-                                                        AssetManager* assets)
+SpriteAlbedoTexture TryResolveSpriteAlbedoTexture(ECS::World* world, ECS::EntityHandle handle, AssetManager* assets)
 {
     if (!world || !assets || !handle.IsValid() || !world->IsValid(handle))
         return {};
@@ -252,12 +251,8 @@ std::filesystem::path TryResolveSpriteAlbedoTexturePath(ECS::World* world,
     SharedPtr<Asset> asset = assets->GetAsset(matGuid);
     if (!asset)
     {
-        // Fire-and-forget async load — the icon falls back to the default
-        // sprite class for now; the next hierarchy panel repaint (after
-        // the load lands) will resolve the texture path on retry.
-        assets->LoadAsset(matGuid, AssetLoadResultCallback{},
-                          AssetLoadPriority::High);
-        return {};
+        const AssetLoadHandle load = assets->LoadAsset(matGuid, AssetLoadResultCallback{}, AssetLoadPriority::High);
+        return {{}, load.Future.value_or(std::shared_future<SharedPtr<Asset>>{})};
     }
     auto* matAsset = dynamic_cast<MaterialAsset*>(asset.get());
     if (!matAsset)
@@ -276,7 +271,7 @@ std::filesystem::path TryResolveSpriteAlbedoTexturePath(ECS::World* world,
     if (!assets->GetRegistry().TryGetAssetMetadata(texGuid, meta))
         return {};
 
-    return assets->ResolveAssetPath(meta.Path);
+    return {assets->ResolveAssetPath(meta.Path), {}};
 }
 
 std::filesystem::path TryResolveInspectorIconAssetPath(ECS::World* world,
@@ -336,6 +331,7 @@ GUID FindModelGuidForEntityOrChildren(ECS::World* world, ECS::EntityHandle handl
     if (const GUID own = ModelGuidDrawnBy(*world, handle); !own.IsNull())
         return own;
 
+    GE_CPU_PROFILE_SCOPE("HierarchyEntityIcon.FindModelBelow");
     // Imported models often put the MeshRenderer several levels deep (under an
     // Armature, or on a submesh under a pivot), so the walk covers the whole subtree.
     if (!childrenOf)
@@ -372,11 +368,11 @@ namespace {
 constexpr const char* kEntityIconMarker = "entity-icon";
 } // namespace
 
-void ClearHierarchyEntityIconClasses(UIElement* row)
+namespace {
+// Calls `apply` with each class that can give an entity its icon.
+template <typename Apply>
+void ForEachEntityIconClass(Apply&& apply)
 {
-    if (!row)
-        return;
-    row->RemoveClass(kEntityIconMarker);
     static constexpr const char* kClasses[] = {
         "hierarchy-entity-camera",
         "hierarchy-entity-sky",
@@ -410,28 +406,35 @@ void ClearHierarchyEntityIconClasses(UIElement* row)
         "hierarchy-entity-terrain-surface-rules",
         "hierarchy-entity-empty",
     };
-    for (const char* c : kClasses)
-        row->RemoveClass(c);
+    for (const char* name : kClasses)
+        apply(std::string(name));
 
-    // Classes contributed by registered component traits are not in the list
-    // above and cannot be — packages register them at runtime. Clearing them
-    // from the same registry Apply reads means a row recycled from an entity
-    // whose type came from a package does not keep that package's icon.
+    // The classes that component traits register are not in the list above and cannot be:
+    // packages register them at runtime.
     const auto registered = Editor::EditorComponentTraitsRegistry::Get().Snapshot();
     for (const auto& [typeId, traits] : *registered)
     {
         (void)typeId;
         if (!traits.HierarchyRowClass.empty())
-            row->RemoveClass(traits.HierarchyRowClass);
+            apply(traits.HierarchyRowClass);
     }
 }
+} // namespace
 
-void ApplyHierarchyEntityIconClasses(ECS::World* world, UIElement* row, ECS::EntityHandle handle,
+void ClearHierarchyEntityIconClasses(UIElement* row)
+{
+    if (!row)
+        return;
+    row->RemoveClass(kEntityIconMarker);
+    ForEachEntityIconClass([row](const std::string& name) { row->RemoveClass(name); });
+}
+
+GUID ApplyHierarchyEntityIconClasses(ECS::World* world, UIElement* row, ECS::EntityHandle handle,
                                      std::optional<EntityChildrenOf> childrenOf)
 {
     ClearHierarchyEntityIconClasses(row);
     if (!world || !row || !handle.IsValid() || !world->IsValid(handle))
-        return;
+        return {};
 
     // A component's registered row class leads the chain: its owner chose the
     // glyph, as a prefab instance root shows the prefab glyph over its mesh.
@@ -441,25 +444,25 @@ void ApplyHierarchyEntityIconClasses(ECS::World* world, UIElement* row, ECS::Ent
         if (!traits.HierarchyRowClass.empty() && world->HasComponent(handle, typeId))
         {
             row->AddClass(traits.HierarchyRowClass);
-            return;
+            return {};
         }
     }
 
     if (world->GetComponent<Components::Camera>(handle) != nullptr)
     {
         row->AddClass("hierarchy-entity-camera");
-        return;
+        return {};
     }
     if (world->GetComponent<Components::Skybox>(handle) != nullptr ||
         world->GetComponent<Components::SkyEnvironment>(handle) != nullptr)
     {
         row->AddClass("hierarchy-entity-sky");
-        return;
+        return {};
     }
     if (world->GetComponent<Components::ReflectionProbe>(handle) != nullptr)
     {
         row->AddClass("hierarchy-entity-reflection-probe");
-        return;
+        return {};
     }
     if (const auto* light = world->GetComponent<Components::Light>(handle))
     {
@@ -468,37 +471,37 @@ void ApplyHierarchyEntityIconClasses(ECS::World* world, UIElement* row, ECS::Ent
         {
         case LT::Ambient:
             row->AddClass("hierarchy-entity-light-ambient");
-            return;
+            return {};
         case LT::Directional:
             row->AddClass("hierarchy-entity-light-directional");
-            return;
+            return {};
         case LT::Spot:
             row->AddClass("hierarchy-entity-light-spot");
-            return;
+            return {};
         case LT::Point:
             row->AddClass("hierarchy-entity-light-point");
-            return;
+            return {};
         case LT::Area:
             row->AddClass("hierarchy-entity-light-area");
-            return;
+            return {};
         case LT::Volume:
             row->AddClass("hierarchy-entity-light-volume");
-            return;
+            return {};
         default:
-            return;
+            return {};
         }
     }
 
     if (world->GetComponent<Components::ParticleEmitter3D>(handle) != nullptr)
     {
         row->AddClass("hierarchy-entity-particles");
-        return;
+        return {};
     }
 
     if (world->GetComponent<Components::VideoTextureComponent>(handle) != nullptr)
     {
         row->AddClass("hierarchy-entity-video-texture");
-        return;
+        return {};
     }
 
     if (const auto* meshRenderer = world->GetComponent<MeshRenderer>(handle))
@@ -510,22 +513,22 @@ void ApplyHierarchyEntityIconClasses(ECS::World* world, UIElement* row, ECS::Ent
             if (g == PG::CubeGuid())
             {
                 row->AddClass("hierarchy-entity-shape-cube");
-                return;
+                return {};
             }
             if (g == PG::SphereGuid())
             {
                 row->AddClass("hierarchy-entity-shape-sphere");
-                return;
+                return {};
             }
             if (g == PG::CapsuleGuid())
             {
                 row->AddClass("hierarchy-entity-shape-capsule");
-                return;
+                return {};
             }
             if (g == PG::GroundGuid())
             {
                 row->AddClass("hierarchy-entity-shape-plane");
-                return;
+                return {};
             }
             if (g == PG::PlaneSpriteUvGuid())
             {
@@ -533,7 +536,7 @@ void ApplyHierarchyEntityIconClasses(ECS::World* world, UIElement* row, ECS::Ent
                     row->AddClass("hierarchy-entity-sprite");
                 else
                     row->AddClass("hierarchy-entity-shape-plane");
-                return;
+                return {};
             }
             if (g == PG::PlaneGuid())
             {
@@ -543,23 +546,23 @@ void ApplyHierarchyEntityIconClasses(ECS::World* world, UIElement* row, ECS::Ent
                         row->AddClass("hierarchy-entity-sprite");
                     else
                         row->AddClass("hierarchy-entity-shape-plane");
-                    return;
+                    return {};
                 }
             }
-            return;
+            return {};
         }
         if (MeshRendererReferencesModelAsset(*meshRenderer))
         {
             row->AddClass("hierarchy-entity-model");
-            return;
+            return {};
         }
-        return;
+        return {};
     }
 
     if (world->GetComponent<Components::OceanSurface>(handle) != nullptr)
     {
         row->AddClass("hierarchy-entity-ocean");
-        return;
+        return {};
     }
 
     if (world->GetComponent<Components::Terrain>(handle) != nullptr)
@@ -569,72 +572,77 @@ void ApplyHierarchyEntityIconClasses(ECS::World* world, UIElement* row, ECS::Ent
             row->AddClass("hierarchy-entity-planet");
         else
             row->AddClass("hierarchy-entity-terrain");
-        return;
+        return {};
     }
 
     if (world->GetComponent<Components::TerrainModifierVolume>(handle) != nullptr)
     {
         row->AddClass("hierarchy-entity-terrain");
-        return;
+        return {};
     }
 
     if (world->GetComponent<Components::SplineComponent>(handle) != nullptr)
     {
         row->AddClass("hierarchy-entity-spline");
-        return;
+        return {};
     }
 
     if (world->GetComponent<Components::MeasureComponent>(handle) != nullptr)
     {
         row->AddClass("hierarchy-entity-measure");
-        return;
+        return {};
     }
 
     if (IsMeasureEndpointEntity(*world, handle))
     {
         row->AddClass("hierarchy-entity-measure-point");
-        return;
+        return {};
     }
 
     if (world->GetComponent<Components::PostProcessVolume>(handle) != nullptr)
     {
         row->AddClass("hierarchy-entity-post-process-volume");
-        return;
+        return {};
     }
 
     if (world->GetComponent<Components::WindVolume>(handle) != nullptr)
     {
         row->AddClass("hierarchy-entity-wind-volume");
-        return;
+        return {};
     }
 
     if (world->GetComponent<Components::LensFlareSource>(handle) != nullptr)
     {
         row->AddClass("hierarchy-entity-lens-flare");
-        return;
+        return {};
     }
 
     if (world->GetComponent<Components::PhysicsWorldSettingsComponent>(handle) != nullptr)
     {
         row->AddClass("hierarchy-entity-physics-settings");
-        return;
+        return {};
     }
 
     if (world->GetComponent<Components::PhysicsBody>(handle) != nullptr ||
         world->GetComponent<Components::PhysicsCollider>(handle) != nullptr)
     {
         row->AddClass("hierarchy-entity-physics");
-        return;
+        return {};
     }
 
-    const GUID childModelGuid = FindModelGuidForEntityOrChildren(world, handle, childrenOf);
-    if (!childModelGuid.IsNull())
-    {
-        row->AddClass("hierarchy-entity-model");
-        return;
-    }
+    const GUID modelBelow = FindModelGuidForEntityOrChildren(world, handle, childrenOf);
+    row->AddClass(modelBelow.IsNull() ? "hierarchy-entity-empty" : "hierarchy-entity-model");
+    return modelBelow;
+}
 
-    row->AddClass("hierarchy-entity-empty");
+void CopyHierarchyEntityIconClassesToIcon(const UIElement& row, UIElement& icon)
+{
+    ClearHierarchyEntityIconClasses(&icon);
+    ForEachEntityIconClass([&](const std::string& name)
+                           {
+        if (row.HasClass(name))
+            icon.AddClass(name); });
+    icon.AddClass(kEntityIconMarker);
 }
 
 void ApplyHierarchyEntityIconClassesToIcon(ECS::World* world, UIElement* icon,
@@ -723,7 +731,7 @@ void ApplyInspectorEntityIcon(ECS::World* world,
         std::error_code ec;
         if (std::filesystem::exists(thumbPath, ec) && uiManager && ctx->Assets)
         {
-            std::string pathStr = thumbPath.string();
+            std::string pathStr = PathToUtf8(thumbPath);
             GUID thumbGuid = uiManager->BackgroundImages().ResolvePath(pathStr);
             if (!thumbGuid.IsNull())
             {
@@ -759,13 +767,13 @@ void ApplyInspectorEntityIcon(ECS::World* world,
     if (ctx->Assets && uiManager)
     {
         const std::filesystem::path spritePath =
-            TryResolveSpriteAlbedoTexturePath(world, handle, ctx->Assets);
+            TryResolveSpriteAlbedoTexture(world, handle, ctx->Assets).Path;
         if (!spritePath.empty())
         {
             std::error_code ec;
             if (std::filesystem::exists(spritePath, ec))
             {
-                const std::string pathStr = spritePath.string();
+                const std::string pathStr = PathToUtf8(spritePath);
                 const GUID bgGuid = uiManager->BackgroundImages().ResolvePath(pathStr);
                 if (!bgGuid.IsNull())
                 {

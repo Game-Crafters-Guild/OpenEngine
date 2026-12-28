@@ -1,7 +1,7 @@
 #pragma once
 
 #include "Handle.h"
-#include <mutex>
+#include "ResourceHandleTable.h"
 
 namespace GameEngine::Rendering {
 
@@ -36,10 +36,7 @@ public:
      * @param handle Buffer handle
      * @return The stored backend pointer, or nullptr if the handle is not alive
      *
-     * Returns the stored pointer BY VALUE, loaded under m_Mutex. The manager must
-     * never hand out a pointer into m_Buffers: GenerationalVector::Get() yields an
-     * interior pointer, and a concurrent CreateBuffer reallocates the backing
-     * vector out from under it.
+     * Takes no lock, so command recording can call it for each draw on any thread.
      */
     void* GetBuffer(BufferHandle handle) const;
 
@@ -82,11 +79,7 @@ private:
     BufferManager() = default;
     ~BufferManager() = default;
 
-    // Thread safety for global access
-    mutable std::mutex m_Mutex;
-
-    // Buffer storage using simplified generational vector of void pointers
-    GenerationalVector<void*> m_Buffers;
+    ResourceHandleTable<BufferHandle> m_Buffers;
 };
 
 // === Clean C-style API Functions ===
@@ -126,39 +119,30 @@ inline BufferManager& BufferManager::Instance() {
 }
 
 inline BufferHandle BufferManager::CreateBuffer(void* buffer) {
-    std::lock_guard<std::mutex> lock(m_Mutex);
     return m_Buffers.Create(buffer);
 }
 
 inline void* BufferManager::GetBuffer(BufferHandle handle) const {
-    std::lock_guard<std::mutex> lock(m_Mutex);
-    void* const* slot = m_Buffers.Get(handle);
-    return slot ? *slot : nullptr;
+    return m_Buffers.Get(handle);
 }
 
 inline void BufferManager::DestroyBuffer(BufferHandle handle) {
-    std::lock_guard<std::mutex> lock(m_Mutex);
     m_Buffers.Destroy(handle);
 }
 
 inline bool BufferManager::IsValidBuffer(BufferHandle handle) const {
-    std::lock_guard<std::mutex> lock(m_Mutex);
-    return m_Buffers.IsValid(handle);
+    return m_Buffers.IsAlive(handle);
 }
 
 inline size_t BufferManager::GetBufferCount() const {
-    std::lock_guard<std::mutex> lock(m_Mutex);
     return m_Buffers.Size();
 }
 
 inline void BufferManager::Clear() {
-    std::lock_guard<std::mutex> lock(m_Mutex);
     m_Buffers.Clear();
 }
 
 inline BufferManager::BufferStats BufferManager::GetStats() const {
-    std::lock_guard<std::mutex> lock(m_Mutex);
-
     BufferStats stats;
     stats.TotalBuffers = m_Buffers.Size();
 

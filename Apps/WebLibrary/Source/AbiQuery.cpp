@@ -1,8 +1,7 @@
 // Chunk queries, the page's batched tier: ge_query_begin, ge_query_next_chunk and ge_query_end
-// (Apps/WebLibrary/ts/src/abi.ts; design: workbench designs/web/web-api.md 3.4). A query walks
-// every chunk of the entities that have all of its components and hands the page the chunk's
-// columns as addresses in module memory, so one call serves up to a chunk of entities instead of
-// one call per entity per field.
+// (Apps/WebLibrary/ts/src/abi.ts). A query walks every chunk of the entities that have all of its
+// components and hands the page the chunk's columns as addresses in module memory, so one call
+// serves up to a chunk of entities instead of one call per entity per field.
 //
 // The read/write split is the ECS's: a read column is handed out through the const chunk access
 // and never stamped; a write column is a write grant, stamped at visit, so a Changed<T> system

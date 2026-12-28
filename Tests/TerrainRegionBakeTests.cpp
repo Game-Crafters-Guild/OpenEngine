@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "EngineLogCapture.h"
+#include "HangGuard.h"
 #include "AssetCore/GUID.h"
 #include "CBTTerrain/CBTPlanetShading.h"
 #include "Components/SceneEntityTag.h"
@@ -87,11 +88,14 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <functional>
 #include <future>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -2098,31 +2102,35 @@ TEST(TerrainRegionBake, ModifierFreeHeightmapEvictionRefillsBase)
 
 namespace
 {
-// A tiled terrain `tilesX` tiles across and one deep, WorldSizeX = tilesX * 1024. A tile has at most 1025 x 1025
-// samples, so it is 1024 m at 1 sample a meter and 512 m at 2. Each tile loads the Generated noise base and is
-// set to LodState Full, because the modifier bake changes only Full tiles.
+// A tiled terrain `tilesX` * `tileWorld` meters wide and `tileWorld` deep. A tile has at most 1025 x 1025 samples, so
+// the default is `tilesX` by one tile at 1 sample a meter and 2 * `tilesX` by two at 2. Each tile loads the Generated
+// noise base and is set to LodState Full, because the modifier bake changes only Full tiles.
 constexpr float32 kTiledTileWorld = 1024.0f;
 constexpr float32 kTiledHeightScale = 64.0f;
 
+// Loads every tile of `handle` and sets it to LodState Full.
+void LoadEveryTileFull(TerrainService& svc, TiledTerrainHandle handle)
+{
+    const TiledTerrainConfig& config = svc.GetTiledTerrainData(handle)->Config;
+    for (uint32 z = 0; z < config.TilesPerAxisZ; ++z)
+        for (uint32 x = 0; x < config.TilesPerAxisX; ++x)
+            svc.LoadTile(handle, TileCoord{static_cast<int32>(x), static_cast<int32>(z)})->LodState =
+                TileLodState::Full;
+}
+
 TiledTerrainHandle CreateResidentTiledTerrain(TerrainService& svc, uint32 tilesX, float32 samplesPerMeter = 1.0f,
                                               float32 originX = 0.0f, float32 originZ = 0.0f,
-                                              float32 heightScale = kTiledHeightScale)
+                                              float32 tileWorld = kTiledTileWorld)
 {
     TiledTerrainConfig cfg{};
     cfg.Base = TerrainTests::GeneratedNoiseBase();
-    cfg.WorldSizeX = static_cast<float32>(tilesX) * kTiledTileWorld;
-    cfg.WorldSizeZ = kTiledTileWorld;
-    cfg.HeightScale = heightScale;
+    cfg.WorldSizeX = static_cast<float32>(tilesX) * tileWorld;
+    cfg.WorldSizeZ = tileWorld;
+    cfg.HeightScale = kTiledHeightScale;
     cfg.SamplesPerMeter = samplesPerMeter;
     const TiledTerrainHandle handle = svc.CreateTiledTerrain(cfg);
-    auto* tiled = svc.GetTiledTerrainData(handle);
-    TerrainTests::PlaceTiledTerrainCorner(*tiled, originX, originZ);
-    for (uint32 z = 0; z < tiled->Config.TilesPerAxisZ; ++z)
-        for (uint32 x = 0; x < tiled->Config.TilesPerAxisX; ++x)
-        {
-            auto* tile = svc.LoadTile(handle, TileCoord{static_cast<int32>(x), static_cast<int32>(z)});
-            tile->LodState = TileLodState::Full;
-        }
+    TerrainTests::PlaceTiledTerrainCorner(*svc.GetTiledTerrainData(handle), originX, originZ);
+    LoadEveryTileFull(svc, handle);
     return handle;
 }
 
@@ -2133,12 +2141,13 @@ TileComposeTerrainValues UneditedTerrainValues(const TiledTerrainData& tiled)
     return TileComposeTerrainValues{.HeightScale = tiled.Config.HeightScale, .WorldOriginY = 0.0f};
 }
 
-ECS::EntityHandle CreateTiledTerrainEntity(ECS::World& world, TiledTerrainHandle handle, uint32 tilesX)
+ECS::EntityHandle CreateTiledTerrainEntity(ECS::World& world, TiledTerrainHandle handle, uint32 tilesX,
+                                           float32 tileWorld = kTiledTileWorld)
 {
     auto e = world.CreateEntity();
     Components::Terrain terrain{};
-    terrain.SizeX = static_cast<float32>(tilesX) * kTiledTileWorld;
-    terrain.SizeZ = kTiledTileWorld;
+    terrain.SizeX = static_cast<float32>(tilesX) * tileWorld;
+    terrain.SizeZ = tileWorld;
     terrain.HeightScale = kTiledHeightScale;
     terrain.TiledTerrainHandle = handle.Index;
     terrain.TiledTerrainGeneration = handle.Generation;
@@ -2155,21 +2164,16 @@ TerrainTileData* Tile(TiledTerrainData* tiled, int32 x, int32 z)
 
 // Square NxN resident tiled terrain (the timing harness models the editor's 2048m/spm2
 // case = 4x4 tiles of 1025^2). All tiles Full-resident from the start.
-TiledTerrainHandle CreateResidentSquareTiledTerrain(TerrainService& svc, uint32 tilesPerAxis,
-                                                    float32 heightScale = kTiledHeightScale)
+TiledTerrainHandle CreateResidentSquareTiledTerrain(TerrainService& svc, uint32 tilesPerAxis)
 {
     TiledTerrainConfig cfg{};
     cfg.Base = TerrainTests::GeneratedNoiseBase();
     cfg.WorldSizeX = static_cast<float32>(tilesPerAxis) * kTiledTileWorld;
     cfg.WorldSizeZ = static_cast<float32>(tilesPerAxis) * kTiledTileWorld;
-    cfg.HeightScale = heightScale;
+    cfg.HeightScale = kTiledHeightScale;
     cfg.SamplesPerMeter = 1.0f;
     const TiledTerrainHandle handle = svc.CreateTiledTerrain(cfg);
-    auto* tiled = svc.GetTiledTerrainData(handle);
-    for (uint32 z = 0; z < tiled->Config.TilesPerAxisZ; ++z)
-        for (uint32 x = 0; x < tiled->Config.TilesPerAxisX; ++x)
-            svc.LoadTile(handle, TileCoord{static_cast<int32>(x), static_cast<int32>(z)})->LodState =
-                TileLodState::Full;
+    LoadEveryTileFull(svc, handle);
     return handle;
 }
 
@@ -2321,12 +2325,12 @@ TEST(TerrainRegionBake, DISABLED_SculptStrokeTiming)
 
 // PLANAR GPU-BAKE DRAG TIMING (DISABLED — run with --gtest_also_run_disabled_tests). The #602
 // flatten-drag before/after: a radius-100 flatten dragged across a spm2 512m-tile planar terrain,
-// timing the per-drag-tick MODIFIER-SYSTEM CPU cost with the GPU eval-skip path OFF (the shipped
-// per-tile CPU region bake — base-noise refill + splat regen + region normal + block min/max on
-// every tile the footprint straddles) vs ON (record the straddled tiles into the batch + return;
-// height/normal/splat are produced on the GPU). Not an assertion — prints min/avg/worst per-tick ms
-// for both paths so the ~6-14 ms CPU tick is shown collapsing to a sub-2 ms record-and-dispatch
-// tick. Effect-side, min-of-N over the sweep. GE_TERRAIN_HARNESS_WORLD picks the terrain extent
+// timing the per-drag-tick MODIFIER-SYSTEM CPU cost on a terrain that is not eligible for the GPU bake
+// (the per-tile CPU region bake — base-noise refill + splat regen + region normal + block min/max on
+// every tile the footprint straddles) vs an eligible one (record the straddled tiles into the batch +
+// return; height/normal/splat are produced on the GPU). Asserts only the path of each sweep — prints
+// min/avg/worst per-tick ms for both paths so the ~6-14 ms CPU tick is shown collapsing to a sub-2 ms
+// record-and-dispatch tick. Effect-side, min-of-N over the sweep. GE_TERRAIN_HARNESS_WORLD picks the terrain extent
 // (default 2048 m = 4x4 tiles; 4096 = 8x8, the 4096 m, 64-tile configuration).
 TEST(TerrainRegionBake, DISABLED_PlanarGpuBakeDragTiming)
 {
@@ -2342,6 +2346,7 @@ TEST(TerrainRegionBake, DISABLED_PlanarGpuBakeDragTiming)
     ScopedTerrainService scoped;
     auto& svc = TerrainService::Get();
     TiledTerrainConfig cfg{};
+    cfg.Base = TerrainTests::GeneratedNoiseBase(); // the GPU bake composes only this base
     cfg.WorldSizeX = worldSize;
     cfg.WorldSizeZ = worldSize;
     cfg.HeightScale = kTiledHeightScale;
@@ -2354,7 +2359,6 @@ TEST(TerrainRegionBake, DISABLED_PlanarGpuBakeDragTiming)
         for (uint32 x = 0; x < tilesX; ++x)
             svc.LoadTile(handle, TileCoord{static_cast<int32>(x), static_cast<int32>(z)})->LodState =
                 TileLodState::Full;
-    tiled->AtlasGpuBakeEligible = true; // whole-resident: the flag extraction sets, the drag path reads
 
     ECS::World world;
     RegisterModifierLifecycleEvents(world);
@@ -2378,7 +2382,7 @@ TEST(TerrainRegionBake, DISABLED_PlanarGpuBakeDragTiming)
     // so running the CPU sweep first (which mutates heights) then the GPU sweep on the same terrain
     // is a fair A/B. Returns {min, avg, worst} per-tick ms.
     auto runSweep = [&](bool gpu) {
-        SetGpuHeightBakeEnabledForTests(gpu ? 1 : 0);
+        tiled->AtlasGpuBakeEligible = gpu; // a terrain that extraction does not mark bakes on the CPU
         world.GetComponentForWrite<Components::WorldTransform>(mod)->Position.X = 512.0f;
         world.GetComponentForWrite<Components::WorldTransform>(mod)->Position.Z = 512.0f;
         system.Update(world, 1.0f / 60.0f); // warm: settle onto the start position
@@ -2396,7 +2400,7 @@ TEST(TerrainRegionBake, DISABLED_PlanarGpuBakeDragTiming)
             sum += ms;
             mx = std::max(mx, ms);
         }
-        SetGpuHeightBakeEnabledForTests(-1);
+        EXPECT_EQ(tiled->HeightBakeReport.Path, gpu ? TerrainHeightBakePath::Gpu : TerrainHeightBakePath::Cpu);
         return std::array<double, 3>{mn, sum / kTicks, mx};
     };
 
@@ -2410,7 +2414,7 @@ TEST(TerrainRegionBake, DISABLED_PlanarGpuBakeDragTiming)
 #else
                 "debug/debugfast");
 #endif
-    std::printf("  CPU path (GE_TERRAIN_GPU_BAKE off): per-tick  min %.3f  avg %.3f  worst %.3f ms\n",
+    std::printf("  CPU path (terrain not eligible):     per-tick  min %.3f  avg %.3f  worst %.3f ms\n",
                 cpu[0], cpu[1], cpu[2]);
     std::printf("  GPU path (eval-skip record+return):  per-tick  min %.3f  avg %.3f  worst %.3f ms\n",
                 gpu[0], gpu[1], gpu[2]);
@@ -2419,7 +2423,7 @@ TEST(TerrainRegionBake, DISABLED_PlanarGpuBakeDragTiming)
 }
 
 // TILED MODIFIER BAKE ATTRIBUTION (DISABLED — run with --gtest_also_run_disabled_tests).
-// Reproduces the coordinator's round-5 hitch (a LARGE-radius flatten modifier nudged
+// Reproduces a hitch (a LARGE-radius flatten modifier nudged
 // across a tiled terrain) and splits the per-nudge cost into (1) the modifier-system
 // CPU bake and (2) the extraction-thread normal regen, replicating the EXACT whole-vs-
 // region decision patchSlot makes (TerrainExtractionSystem.cpp) so the ~184 ms editor
@@ -2451,14 +2455,13 @@ TEST(TerrainRegionBake, DISABLED_TiledModifierBakeAttribution)
     auto* tiled = svc.GetTiledTerrainData(handle);
 
     ECS::World world;
-    // A pool lets the modifier bake fan its per-tile row bands across workers
-    // (GE_TERRAIN_MODIFIER_PARALLEL=0 forces serial for the A/B).
+    // A pool lets the modifier bake fan its per-tile row bands across workers.
     JobSystem::WorkStealingThreadPool pool(std::max(2u, std::thread::hardware_concurrency()));
     world.SetJobSystem(&pool);
     RegisterModifierLifecycleEvents(world);
     CreateSquareTiledTerrainEntity(world, handle, axis);
 
-    // Large-radius flatten centered on the terrain, nudged along X (the coordinator's burst).
+    // Large-radius flatten centered on the terrain, nudged along X (one burst).
     const float32 terrainWorld = static_cast<float32>(axis) * kTiledTileWorld;
     const float32 startX = terrainWorld * 0.5f - static_cast<float32>(3) * nudge; // start left-of-center
     const float32 centerZ = terrainWorld * 0.5f;
@@ -3476,6 +3479,14 @@ const uint8* TileSplatTexel(TiledTerrainData& tiled, uint32 gx, uint32 gz)
                            4u];
 }
 
+// The count of the level-0 surface samples of `tiled`. A comparison of every level-0 page counts the samples of the
+// page aprons again, so it reaches this count also when it skips the tile seams, but not when it lacks an inner page.
+std::size_t Level0SampleCount(const TiledTerrainData& tiled)
+{
+    const PageStreaming::PageStoreLevel level0 = TileLatticeLevels(tiled).front();
+    return static_cast<std::size_t>(level0.SamplesX) * level0.SamplesZ;
+}
+
 // Counts of a comparison of surface pages against the tile bake.
 struct SplatPageComparison
 {
@@ -3532,15 +3543,15 @@ TEST(TerrainRegionBake, ALevel0SurfacePageHoldsTheTileBakesSplatBitForBit)
 {
     ScopedTerrainService scoped;
     auto& svc = TerrainService::Get();
-    const auto handle = CreateResidentTiledTerrain(svc, 2, 2.0f);
+    const auto handle = CreateResidentTiledTerrain(svc, 1, 2.0f); // two tiles a side
     auto* tiled = svc.GetTiledTerrainData(handle);
     ASSERT_NE(tiled, nullptr);
 
     ECS::World world;
     RegisterModifierLifecycleEvents(world);
-    CreateTiledTerrainEntity(world, handle, 2);
+    CreateTiledTerrainEntity(world, handle, 1);
     CreateSeamRulesModifier(world);
-    CreateFlattenModifier(world, kTiledTileWorld, 300.0f, 20.0f);
+    CreateFlattenModifier(world, 0.5f * kTiledTileWorld, 300.0f, 20.0f);
     TerrainModifierSystem system;
     system.Update(world, 1.0f / 60.0f);
     ASSERT_TRUE(tiled->ResidentSplatsBaked);
@@ -3575,7 +3586,7 @@ TEST(TerrainRegionBake, ALevel0SurfacePageHoldsTheTileBakesSplatBitForBit)
             if (HasFatalFailure())
                 return;
         }
-    EXPECT_GT(comparison.Compared, 2000000u);
+    EXPECT_GE(comparison.Compared, Level0SampleCount(*tiled));
     EXPECT_GT(comparison.Weighted, 1000u) << "the rules never reached a compared texel";
     EXPECT_GT(comparison.Sloped, 1000u) << "the slope row never reached a compared texel";
 }
@@ -3589,8 +3600,11 @@ ECS::EntityHandle CreateFlattenBesideSeam(ECS::World& world, float32 seamX, floa
     return e;
 }
 
-// The terrain of CreateResidentTiledTerrain at 2 samples/m with the seam rules and a flatten beside
-// the seam between tiles (0, 0) and (1, 0), at `z`.
+// The side of a tile of the tests of one seam at 2 samples/m: 513 samples a side, two tiles in a row.
+constexpr float32 kSeamTileWorld = 256.0f;
+
+// Two tiles of kSeamTileWorld at 2 samples/m with the seam rules and a flatten beside the seam between
+// tiles (0, 0) and (1, 0), at `z`.
 struct SeamEditTerrain
 {
     TiledTerrainData* Tiled = nullptr;
@@ -3601,11 +3615,11 @@ struct SeamEditTerrain
 
 void MakeSeamEditTerrain(TerrainService& svc, float32 z, SeamEditTerrain& out)
 {
-    const auto handle = CreateResidentTiledTerrain(svc, 1, 2.0f);
+    const auto handle = CreateResidentTiledTerrain(svc, 2, 2.0f, 0.0f, 0.0f, kSeamTileWorld);
     out.Tiled = svc.GetTiledTerrainData(handle);
     ASSERT_NE(out.Tiled, nullptr);
     RegisterModifierLifecycleEvents(out.World);
-    CreateTiledTerrainEntity(out.World, handle, 1);
+    CreateTiledTerrainEntity(out.World, handle, 2, kSeamTileWorld);
     CreateSeamRulesModifier(out.World);
     const float32 seamX = TileWorldOrigin(out.Tiled->Corner().Float32X(), 1, out.Tiled->Config.TileWorldSize);
     out.Flatten = CreateFlattenBesideSeam(out.World, seamX, z);
@@ -3660,11 +3674,11 @@ struct NeighborRingBake
 
 NeighborRingBake BakeBesideANeighbor(TerrainService& svc, bool neighborFull, bool neighborApplied = true)
 {
-    const auto handle = CreateResidentTiledTerrain(svc, 2, 2.0f);
+    const auto handle = CreateResidentTiledTerrain(svc, 2, 2.0f, 0.0f, 0.0f, kSeamTileWorld);
     TiledTerrainData* tiled = svc.GetTiledTerrainData(handle);
     ECS::World world;
     RegisterModifierLifecycleEvents(world);
-    CreateTiledTerrainEntity(world, handle, 2);
+    CreateTiledTerrainEntity(world, handle, 2, kSeamTileWorld);
     const ECS::EntityHandle rules = CreateSeamRulesModifier(world);
     TerrainModifierSystem system;
     system.Update(world, 1.0f / 60.0f);
@@ -3769,6 +3783,21 @@ struct ScopedStoreFolder : TestUtils::ScopedTempDir
     }
 };
 
+// The side of a tile of a SplatStoreTerrain that is one tile deep, at 1 sample a meter. Two such tiles hold 15 level-0
+// surface pages, which fit in one job of the driver.
+constexpr float32 kStoreTileWorld = 256.0f;
+// The tiles in a row whose level-0 surface pages take two jobs of the driver (27 pages) and three jobs (39 pages).
+constexpr uint32 kTwoJobTiles = 4u;
+constexpr uint32 kThreeJobTiles = 6u;
+
+// The tiles that a SplatStoreTerrain loads. The surface pages bake from the height pages and the modifiers, not from
+// the tiles, so a test that reads no tile loads none.
+enum class StoreTiles
+{
+    Full,
+    None,
+};
+
 // A tiled terrain with the global surface rules baked, for the splat store tests.
 struct SplatStoreTerrain
 {
@@ -3779,15 +3808,25 @@ struct SplatStoreTerrain
     TerrainModifierSystem System;
     ECS::EntityHandle Rules; // the global surface rules
 
-    // `tilesX` by one tile, or a square of `tilesX` tiles a side when `tilesZ` is not one, made at `heightScale`.
-    explicit SplatStoreTerrain(uint32 tilesX = 2u, uint32 tilesZ = 1u, float32 heightScale = kTiledHeightScale)
+    // `tilesX` by `tilesZ` tiles, made at `heightScale`. The tiles of a terrain one tile deep are kStoreTileWorld wide.
+    // A deeper terrain has the tiles that the sizing plan gives it: kTiledTileWorld wide.
+    explicit SplatStoreTerrain(uint32 tilesX = 2u, uint32 tilesZ = 1u, StoreTiles tiles = StoreTiles::Full,
+                               float32 heightScale = kTiledHeightScale)
     {
         auto& svc = TerrainService::Get();
-        const auto handle = tilesZ == 1u ? CreateResidentTiledTerrain(svc, tilesX, 1.0f, 0.0f, 0.0f, heightScale)
-                                         : CreateResidentSquareTiledTerrain(svc, tilesX, heightScale);
+        const float32 tileWorld = tilesZ == 1u ? kStoreTileWorld : kTiledTileWorld;
+        TiledTerrainConfig config{};
+        config.Base = TerrainTests::GeneratedNoiseBase();
+        config.WorldSizeX = static_cast<float32>(tilesX) * tileWorld;
+        config.WorldSizeZ = static_cast<float32>(tilesZ) * tileWorld;
+        config.HeightScale = heightScale;
+        config.SamplesPerMeter = 1.0f;
+        const TiledTerrainHandle handle = svc.CreateTiledTerrain(config);
+        if (tiles == StoreTiles::Full)
+            LoadEveryTileFull(svc, handle);
         Tiled = svc.GetTiledTerrainData(handle);
         RegisterModifierLifecycleEvents(World);
-        Entity = CreateTiledTerrainEntity(World, handle, tilesX);
+        Entity = CreateTiledTerrainEntity(World, handle, tilesX, tileWorld);
         Components::Terrain& terrain = *World.GetComponentForWrite<Components::Terrain>(Entity);
         terrain.SizeZ = Tiled->Config.WorldSizeZ;
         terrain.HeightScale = Tiled->Config.HeightScale;
@@ -3826,7 +3865,7 @@ TEST(TerrainRegionBake, ARulesEditAcrossTilesHoldsOneTileWindowAtATime)
 // of level 0 whatever the tile order.
 TEST(TerrainRegionBake, ASplatStoreBakesItsCoarseLevelsFirstAndSettlesOnTheTentOfLevel0)
 {
-    SplatStoreTerrain terrain;
+    SplatStoreTerrain terrain(kTwoJobTiles);
     ASSERT_NE(terrain.Tiled, nullptr);
     ASSERT_TRUE(terrain.Tiled->ResidentSplatsBaked);
     TiledTerrainData& tiled = *terrain.Tiled;
@@ -3855,11 +3894,11 @@ TEST(TerrainRegionBake, ASplatStoreBakesItsCoarseLevelsFirstAndSettlesOnTheTentO
                 }
     }
     ASSERT_EQ(baker.CreateStore(backward, 7u, kFirstCoarse), "");
-    for (uint32 tx = 0; tx < 2u; ++tx)
+    for (uint32 tx = 0; tx < kTwoJobTiles; ++tx)
     {
         ASSERT_EQ(baker.BakePages(forward, TilePageBatch(tiled, tx, 0u)), "");
         ASSERT_EQ(baker.Finish(), "");
-        ASSERT_EQ(baker.BakePages(backward, TilePageBatch(tiled, 1u - tx, 0u)), "");
+        ASSERT_EQ(baker.BakePages(backward, TilePageBatch(tiled, kTwoJobTiles - 1u - tx, 0u)), "");
         ASSERT_EQ(baker.Finish(), "");
     }
 
@@ -3902,7 +3941,7 @@ TEST(TerrainRegionBake, ASplatStoreBakesItsCoarseLevelsFirstAndSettlesOnTheTentO
                 if (HasFatalFailure())
                     return;
             }
-    EXPECT_GT(comparison.Compared, 2000000u);
+    EXPECT_GE(comparison.Compared, Level0SampleCount(tiled));
     EXPECT_GT(comparison.Weighted, 1000u) << "the rules never reached a compared texel";
 }
 
@@ -3956,8 +3995,8 @@ TEST(TerrainRegionBake, ASurfacePageReadsItsNeighborsHeightsForItsApronAndClamps
     ASSERT_TRUE(terrain.Tiled->ResidentSplatsBaked);
     TiledTerrainData& tiled = *terrain.Tiled;
 
-    // Page 8 owns samples 1024 to 1151, tile 1's first; its apron column is sample 1023, whose
-    // slope reads sample 1022 of height page 7.
+    // Page 2 owns samples 256 to 383, tile 1's first; its apron column is sample 255, whose
+    // slope reads sample 254 of height page 1.
     const uint32 interior = tiled.Config.TileConfig.HeightmapWidth - 1u;
     const PageStreaming::PageAddress boundary{0, 0, interior / PageStreaming::kPageOwnedSamples, 0};
     ASSERT_EQ(boundary.X * PageStreaming::kPageOwnedSamples, interior);
@@ -4033,9 +4072,12 @@ std::vector<std::vector<uint8>> TileNormalBytes(TiledTerrainData& tiled)
             const auto* half = reinterpret_cast<const uint16*>(halves.data());
             for (std::size_t t = 0; t < static_cast<std::size_t>(width) * height; ++t)
             {
-                const float32 x = Mathematics::HalfToFloat(half[t * 2u]);
-                const float32 z = Mathematics::HalfToFloat(half[t * 2u + 1u]);
-                PageStreaming::EncodeNormalSample(Mathematics::Vector3(x, 0.0f, z), &bytes[t * 2u]);
+                // The tile map stores the slope; a page stores the unit normal's x and z.
+                const float32 slopeX = Mathematics::HalfToFloat(half[t * 2u]);
+                const float32 slopeZ = Mathematics::HalfToFloat(half[t * 2u + 1u]);
+                const float32 length = std::sqrt(slopeX * slopeX + 1.0f + slopeZ * slopeZ);
+                PageStreaming::EncodeNormalSample(Mathematics::Vector3(-slopeX / length, 1.0f / length, -slopeZ / length),
+                                                  &bytes[t * 2u]);
             }
             tiles.push_back(std::move(bytes));
         }
@@ -4075,7 +4117,7 @@ std::vector<std::vector<uint8>> BakeNormalBatches(SplatStoreTerrain& terrain, co
 // else the bake of its own level. On a noise relief the direct texels differ from the filtered ones.
 TEST(TerrainRegionBake, ACoarsePageBakedBeforeItsFinerPagesHoldsTheBytesOfTheFinerPagesBakedFirst)
 {
-    SplatStoreTerrain terrain(2u, 2u);
+    SplatStoreTerrain terrain;
     ASSERT_NE(terrain.Tiled, nullptr);
     const std::vector<PageStreaming::PageAddress> coarse{{0, 1, 0, 0}};
     const std::vector<PageStreaming::PageAddress> finer{{0, 0, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}, {0, 0, 1, 1}};
@@ -4176,7 +4218,7 @@ TEST(TerrainRegionBake, ANormalStoresLevel0PagesAreTheTileNormalMapWithinTheBc5E
                             << "page (" << px << ", " << pz << ") stride texel (" << i << ", " << j << ")";
                 }
         }
-    EXPECT_GT(compared, 2000000u);
+    EXPECT_GE(compared, Level0SampleCount(tiled));
     EXPECT_LE(worstBc5, kBc5Error);
 
     EXPECT_TRUE(RemoveSurfaceStore(file));
@@ -4297,8 +4339,8 @@ TEST(TerrainRegionBake, AGrassControlStoresLevel0PagesAreTheTileGrassField)
     const ECS::EntityHandle region = terrain.World.CreateEntity();
     Components::TerrainModifierVolume volume{};
     volume.Shape = Components::TerrainVolumeShape::Circle;
-    volume.Radius = 250.0f;
-    volume.Falloff = 60.0f;
+    volume.Radius = 90.0f;
+    volume.Falloff = 25.0f;
     terrain.World.AddComponentImmediate<Components::TerrainModifierVolume>(region, volume);
     Components::TerrainGrassEffect grass{};
     grass.HeightScale = 0.3f;
@@ -4306,7 +4348,7 @@ TEST(TerrainRegionBake, AGrassControlStoresLevel0PagesAreTheTileGrassField)
     terrain.World.AddComponentImmediate<Components::TerrainGrassEffect>(region, grass);
     Components::WorldTransform transform{};
     transform.Position.X = tiled.Corner().Float32X() + tiled.Config.TileWorldSize;
-    transform.Position.Z = tiled.Corner().Float32Z() + 300.0f;
+    transform.Position.Z = tiled.Corner().Float32Z() + 125.0f;
     terrain.World.AddComponentImmediate<Components::WorldTransform>(region, transform);
     // The grass compose runs as a job: each update swaps in the one before.
     for (int32 settle = 0; settle < 3; ++settle)
@@ -4365,13 +4407,12 @@ TEST(TerrainRegionBake, AGrassControlStoresLevel0PagesAreTheTileGrassField)
                         ++shaped;
                 }
         }
-    EXPECT_GT(compared, 2000000u);
+    EXPECT_GE(compared, Level0SampleCount(tiled));
     EXPECT_GT(shaped, 10000u) << "the grass region never reached a compared texel";
 }
 
 // A Color store's level-0 pages are the tile bake's color map (a terrain this size has one unified
-// map), within two steps: the page samples the grass control on its own lattice. Tile seams are skipped
-// as for the splat.
+// map), within two steps: the page samples the grass control on its own lattice. Tile seams are skipped.
 TEST(TerrainRegionBake, AColorStoresLevel0PagesAreTheTileColorMap)
 {
     SplatStoreTerrain terrain;
@@ -4384,22 +4425,22 @@ TEST(TerrainRegionBake, AColorStoresLevel0PagesAreTheTileColorMap)
     const ECS::EntityHandle region = terrain.World.CreateEntity();
     Components::TerrainModifierVolume circle{};
     circle.Shape = Components::TerrainVolumeShape::Circle;
-    circle.Radius = 250.0f;
-    circle.Falloff = 60.0f;
+    circle.Radius = 60.0f;
+    circle.Falloff = 15.0f;
     terrain.World.AddComponentImmediate<Components::TerrainModifierVolume>(region, circle);
     Components::TerrainGrassEffect grass{};
     grass.DensityScale = 0.4f;
     terrain.World.AddComponentImmediate<Components::TerrainGrassEffect>(region, grass);
     Components::WorldTransform regionAt{};
     regionAt.Position.X = tiled.Corner().Float32X() + tiled.Config.TileWorldSize;
-    regionAt.Position.Z = tiled.Corner().Float32Z() + 300.0f;
+    regionAt.Position.Z = tiled.Corner().Float32Z() + 75.0f;
     terrain.World.AddComponentImmediate<Components::WorldTransform>(region, regionAt);
     const ECS::EntityHandle paintVolume = terrain.World.CreateEntity();
     Components::TerrainModifierVolume rectangle{};
     rectangle.Shape = Components::TerrainVolumeShape::Rectangle;
-    rectangle.RectHalfX = 200.0f;
-    rectangle.RectHalfZ = 120.0f;
-    rectangle.Falloff = 40.0f;
+    rectangle.RectHalfX = 100.0f;
+    rectangle.RectHalfZ = 35.0f;
+    rectangle.Falloff = 20.0f;
     terrain.World.AddComponentImmediate<Components::TerrainModifierVolume>(paintVolume, rectangle);
     Components::TerrainColorEffect color{};
     color.Color.r = 0.8f;
@@ -4409,7 +4450,7 @@ TEST(TerrainRegionBake, AColorStoresLevel0PagesAreTheTileColorMap)
     terrain.World.AddComponentImmediate<Components::TerrainColorEffect>(paintVolume, color);
     Components::WorldTransform paintedAt{};
     paintedAt.Position.X = tiled.Corner().Float32X() + tiled.Config.TileWorldSize;
-    paintedAt.Position.Z = tiled.Corner().Float32Z() + 700.0f;
+    paintedAt.Position.Z = tiled.Corner().Float32Z() + 190.0f;
     terrain.World.AddComponentImmediate<Components::WorldTransform>(paintVolume, paintedAt);
     // The grass compose runs as a job and the color map follows the field it lands.
     for (int32 settle = 0; settle < 4; ++settle)
@@ -4467,12 +4508,12 @@ TEST(TerrainRegionBake, AColorStoresLevel0PagesAreTheTileColorMap)
                             << "page (" << px << ", " << pz << ") stride texel (" << i << ", " << j
                             << ") channel " << c;
                     ++compared;
-                    // The color volume starts 540 m in: below that only the ground write writes.
-                    darkened += gz < 500u && paged[3] > 0u ? 1u : 0u;
+                    // The color volume starts 135 m in: below that only the ground write writes.
+                    darkened += gz < 125u && paged[3] > 0u ? 1u : 0u;
                     painted += paged[0] > paged[1] + 20u ? 1u : 0u;
                 }
         }
-    EXPECT_GT(compared, 2000000u);
+    EXPECT_GE(compared, Level0SampleCount(tiled));
     EXPECT_GT(darkened, 1000u) << "the ground write never reached a compared texel";
     EXPECT_GT(painted, 10000u) << "the color volume never reached a compared texel";
 }
@@ -4643,14 +4684,17 @@ uint64 BakeJobsOverCoarseLevels(SplatStoreTerrain& terrain, const PageStreaming:
 // between them: the store is the store of two jobs of one page each, made with fewer page writes.
 TEST(TerrainRegionBake, AJobOfTwoDistantPagesRefiltersOnlyTheCoarserPagesThatReadThem)
 {
-    SplatStoreTerrain terrain(3u, 3u);
+    SplatStoreTerrain terrain(12u, 1u, StoreTiles::None);
     ASSERT_NE(terrain.Tiled, nullptr);
     const std::vector<PageStreaming::PageStoreLevel> levels = TileLatticeLevels(*terrain.Tiled);
     ASSERT_GE(levels.size(), 5u);
     const PageStreaming::GeneratedHeightPageProvider provider(TileNoiseLattice(*terrain.Tiled));
     JobSystem::WorkStealingThreadPool pool(4);
-    const PageStreaming::PageAddress nearPage{0, 0, 2u, 2u};
-    const PageStreaming::PageAddress farPage{0, 0, levels[0].PagesX - 3u, levels[0].PagesZ - 3u};
+    const PageStreaming::PageAddress nearPage{0, 0, 2u, 0u};
+    const PageStreaming::PageAddress farPage{0, 0, levels[0].PagesX - 3u, 0u};
+    // The level-2 page beside an ancestor can read the same page through its apron, so the ancestors are four apart.
+    ASSERT_GE(farPage.Parent().Parent().X, nearPage.Parent().Parent().X + 4u)
+        << "every level-2 page between the two pages can read one of them";
     const std::vector<PageStreaming::PageAddress> oneJob[] = {{nearPage, farPage}};
     const std::vector<PageStreaming::PageAddress> twoJobs[] = {{nearPage}, {farPage}};
     ScopedStoreFolder folder("distant-pages");
@@ -4673,9 +4717,7 @@ void GiveSurfaceStores(SplatStoreTerrain& terrain, const std::filesystem::path& 
     HeightPageStoreLocation cache;
     cache.CacheDirectory = folder;
     TerrainService::Get().SetHeightPageStoreLocation(cache);
-    Components::SceneEntityTag tag{};
-    std::strncpy(tag.value, "terrain-near", sizeof(tag.value));
-    terrain.World.AddComponentImmediate<Components::SceneEntityTag>(terrain.Entity, tag);
+    terrain.World.AddComponentImmediate(terrain.Entity, Components::MakeSceneEntityTag("terrain-near"));
     terrain.World.GetComponentForWrite<Components::Terrain>(terrain.Entity)->BakeOriginScene = scene;
     terrain.Tiled->PageOverlayByteCap = kDesktopHeightPages.OverlayByteCap;
     terrain.System.Update(terrain.World, 1.0f / 60.0f);
@@ -4722,6 +4764,11 @@ uint32 FramesToSettle(const PageStreaming::PageStoreLevel& level0)
 
 // The vertical field of view of the views that the tests request surface pages for.
 constexpr float32 kSurfaceViewFov = 1.0f;
+// A vertical field of view so wide that level 0 ends about 190 m from the eye, and each next level at twice the
+// distance: the view wants pages of every level below the pinned ones of a 3 by 3 tile terrain, and few of each.
+constexpr float32 kWideSurfaceViewFov = 2.8f;
+// An eye that is high in the wide view, with the ground under it inside the reach of level 0.
+constexpr float32 kHighWideViewEye = 72.0f;
 // A vertical field of view so narrow that a camera at the terrain's middle wants every level-0 surface page.
 constexpr float32 kEveryLevel0Fov = 1.0e-4f;
 
@@ -4835,7 +4882,7 @@ std::size_t WantedBelowPinnedCount(SplatStoreTerrain& terrain)
 // and their ancestors, and no other page, so most level-0 pages of the lattice are never baked.
 TEST(TerrainRegionBake, TheDriverBakesOnlyThePagesTheSurfaceStreamWants)
 {
-    SplatStoreTerrain terrain(3u, 3u);
+    SplatStoreTerrain terrain(3u, 3u, StoreTiles::None);
     ASSERT_NE(terrain.Tiled, nullptr);
     ScopedStoreFolder folder("wanted-only");
     GiveSurfaceStores(terrain, folder.Path(), GUID::Generate());
@@ -4851,7 +4898,7 @@ TEST(TerrainRegionBake, TheDriverBakesOnlyThePagesTheSurfaceStreamWants)
     RequestSurfacePages(terrain,
                         Mathematics::Vector3{static_cast<float32>(level0.SamplesX) - 2.0f, 2.0f,
                                              static_cast<float32>(level0.SamplesZ) - 2.0f},
-                        kSurfaceViewFov);
+                        kWideSurfaceViewFov);
     std::vector<PageStreaming::PageAddress> wanted = WantedBelow(terrain, pinned);
     const std::size_t wantedLevel0 = std::ranges::count_if(wanted, [](const auto& page) { return page.Level == 0u; });
     ASSERT_GT(wantedLevel0, 0u) << "the test needs level-0 pages at the camera";
@@ -4874,7 +4921,7 @@ TEST(TerrainRegionBake, TheDriverBakesOnlyThePagesTheSurfaceStreamWants)
 // a wanted page of a level coarser than a wanted page that an earlier job baked: the coarsest level first.
 TEST(TerrainRegionBake, AViewFromHighAboveBakesTheCoarsestWantedLevelFirst)
 {
-    SplatStoreTerrain terrain(3u, 3u);
+    SplatStoreTerrain terrain(3u, 3u, StoreTiles::None);
     ASSERT_NE(terrain.Tiled, nullptr);
     ScopedStoreFolder folder("coarsest-first");
     GiveSurfaceStores(terrain, folder.Path(), GUID::Generate());
@@ -4888,11 +4935,11 @@ TEST(TerrainRegionBake, AViewFromHighAboveBakesTheCoarsestWantedLevelFirst)
     ASSERT_GE(pinned, 2u) << "the test needs two levels below the pinned ones";
 
     RequestSurfacePages(terrain,
-                        Mathematics::Vector3{static_cast<float32>(level0.SamplesX) * 0.5f,
-                                             static_cast<float32>(level0.SamplesX) * 0.25f,
+                        Mathematics::Vector3{static_cast<float32>(level0.SamplesX) * 0.5f, kHighWideViewEye,
                                              static_cast<float32>(level0.SamplesZ) * 0.5f},
-                        kSurfaceViewFov);
+                        kWideSurfaceViewFov);
     const std::vector<PageStreaming::PageAddress> wanted = WantedBelow(terrain, pinned);
+    ASSERT_GT(wanted.size(), TerrainSurfacePageDriver::kPagesAJob) << "the order needs more than one job";
     ASSERT_TRUE(std::ranges::any_of(wanted, [](const auto& page) { return page.Level == 0u; }))
         << "the test needs a wanted level-0 page";
     ASSERT_TRUE(std::ranges::any_of(wanted, [](const auto& page) { return page.Level > 0u; }))
@@ -4932,7 +4979,7 @@ TEST(TerrainRegionBake, AViewFromHighAboveBakesTheCoarsestWantedLevelFirst)
 // level-0 page under it. A paint dab under that page bakes it again: the far field sees the edit.
 TEST(TerrainRegionBake, APaintDabUnderAPresentDirectCoarsePageChangesThatPage)
 {
-    SplatStoreTerrain terrain(3u, 3u);
+    SplatStoreTerrain terrain(3u, 3u, StoreTiles::None);
     ASSERT_NE(terrain.Tiled, nullptr);
     TiledTerrainData& tiled = *terrain.Tiled;
     ScopedStoreFolder folder("direct-edit");
@@ -4943,11 +4990,9 @@ TEST(TerrainRegionBake, APaintDabUnderAPresentDirectCoarsePageChangesThatPage)
     ASSERT_NE(access, nullptr);
     const std::vector<PageStreaming::PageStoreLevel> levels = TileLatticeLevels(tiled);
     const PageStreaming::PageStoreLevel& level0 = levels.front();
-    RequestSurfacePages(terrain,
-                        Mathematics::Vector3{static_cast<float32>(level0.SamplesX) - 2.0f,
-                                             static_cast<float32>(level0.SamplesX) * 0.25f,
-                                             static_cast<float32>(level0.SamplesZ) - 2.0f},
-                        kSurfaceViewFov);
+    const uint32 pinned = OpenedPinnedLevel(*access, levels);
+    // The dab's corner is about 740 m from the eye: past the reach of level 0 and nearer than the pinned levels.
+    RequestSurfacePages(terrain, Mathematics::Vector3{500.0f, kHighWideViewEye, 500.0f}, kWideSurfaceViewFov);
     ASSERT_TRUE(SettleSurfacePages(terrain, FramesToSettle(level0)));
 
     // The finest present page over the dab's corner sample, and no level-0 page there.
@@ -4961,6 +5006,7 @@ TEST(TerrainRegionBake, APaintDabUnderAPresentDirectCoarsePageChangesThatPage)
             direct = page;
     }
     ASSERT_TRUE(direct.has_value());
+    ASSERT_LT(direct->Level, pinned) << "the test needs a wanted page over the dab, not a page that the open made";
     const PageStreaming::PageAddress cornerLevel0{0, 0, corner / PageStreaming::kPageOwnedSamples,
                                                   corner / PageStreaming::kPageOwnedSamples};
     ASSERT_EQ(access->Fetch(cornerLevel0).Bytes, nullptr) << "the test needs no level-0 page under the dab";
@@ -5068,9 +5114,7 @@ TEST(TerrainRegionBake, TheSurfaceStoreOpenPinsTheLevelTheSurfaceStreamPins)
     HeightPageStoreLocation cache;
     cache.CacheDirectory = folder.Path();
     service.SetHeightPageStoreLocation(cache);
-    Components::SceneEntityTag tag{};
-    std::strncpy(tag.value, "terrain-pinned", sizeof(tag.value));
-    world.AddComponentImmediate<Components::SceneEntityTag>(entity, tag);
+    world.AddComponentImmediate<Components::SceneEntityTag>(entity, Components::MakeSceneEntityTag("terrain-pinned"));
     world.GetComponentForWrite<Components::Terrain>(entity)->BakeOriginScene = GUID::Generate();
     tiled.PageOverlayByteCap = kDesktopHeightPages.OverlayByteCap;
     system.Update(world, 1.0f / 60.0f);
@@ -5097,7 +5141,7 @@ TEST(TerrainRegionBake, TheSurfaceStoreOpenPinsTheLevelTheSurfaceStreamPins)
 // the pages that read its rect and their ancestors. Each settled store is the full bake of the terrain.
 TEST(TerrainRegionBake, ASceneLoadMakesTheSurfaceStoresAndAStrokeRebakesOnlyItsPages)
 {
-    SplatStoreTerrain terrain;
+    SplatStoreTerrain terrain(kTwoJobTiles);
     ASSERT_NE(terrain.Tiled, nullptr);
     TiledTerrainData& tiled = *terrain.Tiled;
     ScopedStoreFolder folder("driver");
@@ -5270,13 +5314,15 @@ TEST(TerrainRegionBake, AnUnsavedTerrainBakesIntoTheSessionStoresUntilItsSceneIs
     EXPECT_EQ(terrain.Tiled->SurfacePages.Planes.size(), 2u) << StoreFailureDetails(folder.Path(), warnings);
 
     auto& service = TerrainService::Get();
-    const TiledTerrainHandle otherHandle = CreateResidentTiledTerrain(service, 2u);
-    TiledTerrainData& other = *service.GetTiledTerrainData(otherHandle);
-    other.PageOverlayByteCap = kDesktopHeightPages.OverlayByteCap;
-    const ECS::EntityHandle otherEntity = CreateTiledTerrainEntity(terrain.World, otherHandle, 2u);
-    Components::WorldTransform* transform = terrain.World.GetComponentForWrite<Components::WorldTransform>(otherEntity);
-    transform->Position.X = other.Corner().Float32X() + other.Config.WorldSizeX * 0.5f;
-    transform->Position.Z = other.Corner().Float32Z() + other.Config.WorldSizeZ * 0.5f;
+    const TiledTerrainHandle otherHandle = service.CreateTiledTerrain(terrain.Tiled->Config);
+    service.GetTiledTerrainData(otherHandle)->PageOverlayByteCap = kDesktopHeightPages.OverlayByteCap;
+    Components::Terrain otherTerrain = *terrain.World.GetComponent<Components::Terrain>(terrain.Entity);
+    otherTerrain.TiledTerrainHandle = otherHandle.Index;
+    otherTerrain.TiledTerrainGeneration = otherHandle.Generation;
+    const ECS::EntityHandle otherEntity = terrain.World.CreateEntity();
+    terrain.World.AddComponentImmediate<Components::Terrain>(otherEntity, otherTerrain);
+    terrain.World.AddComponentImmediate<Components::WorldTransform>(
+        otherEntity, TerrainTests::TransformOfATerrainWithItsCornerAt(otherHandle, otherTerrain));
     for (uint32 frame = 0; frame < 4u && SessionStoreTerrains(folder.Path()).size() < 4u; ++frame)
         terrain.System.Update(terrain.World, 1.0f / 60.0f);
     Logger::Log::Flush();
@@ -5689,10 +5735,10 @@ uint32 GrassStoreDensity(const std::filesystem::path& file, const TiledTerrainDa
 
 // A grass region added after the stores open makes the GrassControl store, which then clears the
 // grass in the region. Its move and its removal reach the store. No Splat or Normal page bakes again.
-// The terrain has two tiles: the region moves from the center of one tile to the center of the other.
+// The terrain has four tiles: the region moves from the center of the first tile to the center of the second.
 TEST(TerrainRegionBake, AGrassRegionChangedAfterTheStoresOpenReachesOnlyTheGrassStore)
 {
-    SplatStoreTerrain terrain;
+    SplatStoreTerrain terrain(kTwoJobTiles);
     ASSERT_NE(terrain.Tiled, nullptr);
     TiledTerrainData& tiled = *terrain.Tiled;
     ScopedStoreFolder folder("grass-regions");
@@ -5700,6 +5746,8 @@ TEST(TerrainRegionBake, AGrassRegionChangedAfterTheStoresOpenReachesOnlyTheGrass
     GiveSurfaceStores(terrain, folder.Path(), scene);
     WantEveryLevel0SurfacePage(terrain);
     const std::vector<PageStreaming::PageStoreLevel> levels = TileLatticeLevels(tiled);
+    ASSERT_GT(std::size_t{levels.front().PagesX} * levels.front().PagesZ, TerrainSurfacePageDriver::kPagesAJob)
+        << "a plane that one job bakes cannot show too early";
     ASSERT_TRUE(SettleSurfacePages(terrain, FramesToSettle(levels.front())));
     const std::vector<SceneSurfaceStore> ground = SceneSurfaceStores(folder.Path(), scene);
     ASSERT_EQ(ground.size(), 2u);
@@ -5820,7 +5868,7 @@ struct SurfaceStoreHashes
 SurfaceStoreHashes StoreHashesOfATerrainMadeAt(float32 heightScale)
 {
     const ScopedStoreFolder folder("made-at-scale");
-    SplatStoreTerrain terrain(2u, 1u, heightScale);
+    SplatStoreTerrain terrain(2u, 1u, StoreTiles::Full, heightScale);
     const GUID scene = GUID::Generate();
     GiveSurfaceStores(terrain, folder.Path(), scene);
     WantEveryLevel0SurfacePage(terrain);
@@ -5966,6 +6014,12 @@ private:
     std::atomic<bool> m_Released{false};
 };
 
+// Waits until `pool`, of `workers` workers, has run every job queued before this call.
+void WaitForQueuedJobs(JobSystem::WorkStealingThreadPool& pool, std::size_t workers)
+{
+    const BusyPool everyWorker(pool, workers);
+}
+
 // Updates `terrain`, whose world runs the surface jobs on a pool, until its driver has no page to
 // bake and no job, at most 300 s. False when pages stay. The wanted pages bake one job after the
 // other, so the time grows with the count of wanted pages.
@@ -6078,7 +6132,10 @@ TEST(TerrainRegionBake, EditsWhileASurfaceJobRunsSettleIntoOneJobOfTheNewestInpu
     RemoveSurfaceStore(full);
 }
 
-// A paint volume of layer 3 on `terrain`, a fifth of a tile in radius, at `alongX` and `alongZ` of the terrain's
+// The radius of an AddPaintVolume edit, in tile sides.
+constexpr float32 kPaintRadiusInTiles = 0.2f;
+
+// A paint volume of layer 3 on `terrain`, kPaintRadiusInTiles in radius, at `alongX` and `alongZ` of the terrain's
 // size from its corner (0.5 and 0.5 is the middle).
 ECS::EntityHandle AddPaintVolume(SplatStoreTerrain& terrain, float32 alongX, float32 alongZ)
 {
@@ -6086,7 +6143,7 @@ ECS::EntityHandle AddPaintVolume(SplatStoreTerrain& terrain, float32 alongX, flo
     const ECS::EntityHandle paint = terrain.World.CreateEntity();
     Components::TerrainModifierVolume volume{};
     volume.Shape = Components::TerrainVolumeShape::Circle;
-    volume.Radius = 0.2f * tiled.Config.TileWorldSize;
+    volume.Radius = kPaintRadiusInTiles * tiled.Config.TileWorldSize;
     volume.Falloff = 8.0f;
     terrain.World.AddComponentImmediate<Components::TerrainModifierVolume>(paint, volume);
     Components::TerrainPaintLayerEffect effect{};
@@ -6098,6 +6155,31 @@ ECS::EntityHandle AddPaintVolume(SplatStoreTerrain& terrain, float32 alongX, flo
     at.Position.Z = tiled.Corner().Float32Z() + alongZ * tiled.Config.WorldSizeZ;
     terrain.World.AddComponentImmediate<Components::WorldTransform>(paint, at);
     return paint;
+}
+
+// The count of the level-0 pages under an AddPaintVolume edit at `alongX` and `alongZ` that the open splat store of
+// `terrain` lacks.
+std::size_t AbsentPagesUnderEdit(SplatStoreTerrain& terrain, float32 alongX, float32 alongZ)
+{
+    const TiledTerrainData& tiled = *terrain.Tiled;
+    const std::shared_ptr<const PageStreaming::PageStoreAccess> access =
+        terrain.System.SurfacePages().SurfaceStore(TiledHandleOf(terrain), PageStreaming::PageFieldKind::Splat);
+    EXPECT_NE(access, nullptr);
+    if (!access)
+        return 0u;
+    const float32 metersASample =
+        tiled.Config.TileWorldSize / static_cast<float32>(tiled.Config.TileConfig.HeightmapWidth - 1u);
+    const float32 metersAPage = metersASample * static_cast<float32>(PageStreaming::kPageOwnedSamples);
+    const float32 radius = kPaintRadiusInTiles * tiled.Config.TileWorldSize;
+    const float32 middleX = alongX * tiled.Config.WorldSizeX;
+    const float32 middleZ = alongZ * tiled.Config.WorldSizeZ;
+    std::size_t absent = 0;
+    for (uint32 x = static_cast<uint32>((middleX - radius) / metersAPage);
+         x <= static_cast<uint32>((middleX + radius) / metersAPage); ++x)
+        for (uint32 z = static_cast<uint32>((middleZ - radius) / metersAPage);
+             z <= static_cast<uint32>((middleZ + radius) / metersAPage); ++z)
+            absent += access->Fetch(PageStreaming::PageAddress{0, 0, x, z}).Absent ? 1u : 0u;
+    return absent;
 }
 
 // Updates `terrain`, whose world runs the surface jobs on a pool, until the job that opens its stores has ended, at
@@ -6157,7 +6239,7 @@ TEST(TerrainRegionBake, AnEditMadeWhileAJobBakesAbsentPagesReachesThosePages)
 {
     constexpr std::size_t kWorkers = 2;
     JobSystem::WorkStealingThreadPool pool(kWorkers);
-    SplatStoreTerrain terrain;
+    SplatStoreTerrain terrain(kThreeJobTiles);
     ASSERT_NE(terrain.Tiled, nullptr);
     terrain.World.SetJobSystem(&pool);
     ScopedStoreFolder folder("settle-over-absent-pages");
@@ -6171,10 +6253,14 @@ TEST(TerrainRegionBake, AnEditMadeWhileAJobBakesAbsentPagesReachesThosePages)
     terrain.System.Update(terrain.World, 1.0f / 60.0f);
     ASSERT_TRUE(UpdateUntilAnyPending(terrain)) << "no wanted page is queued";
 
-    AddPaintVolume(terrain, 0.5f, 0.5f);
+    // The first job baked the pages in the middle. The waiting job bakes the pages beside them, under this edit.
+    ASSERT_GT(AbsentPagesUnderEdit(terrain, 0.25f, 0.5f), 0u) << "the first job baked the pages under the edit";
+    AddPaintVolume(terrain, 0.25f, 0.5f);
     terrain.World.SwapLifecycleEvents();
     SettleAnEdit(terrain);
     busy.Release();
+    WaitForQueuedJobs(pool, kWorkers);
+    ASSERT_EQ(AbsentPagesUnderEdit(terrain, 0.25f, 0.5f), 0u) << "the waiting job did not bake the pages under the edit";
     ASSERT_TRUE(DrainSurfacePages(terrain));
     EXPECT_EQ(StaleSplatPages(terrain, folder, scene, pool), 0u)
         << "pages that a job baked from the inputs before the edit kept them";
@@ -6186,7 +6272,7 @@ TEST(TerrainRegionBake, TwoEditsMadeWhileAJobBakesAbsentPagesReachThosePages)
 {
     constexpr std::size_t kWorkers = 2;
     JobSystem::WorkStealingThreadPool pool(kWorkers);
-    SplatStoreTerrain terrain;
+    SplatStoreTerrain terrain(kThreeJobTiles);
     ASSERT_NE(terrain.Tiled, nullptr);
     terrain.World.SetJobSystem(&pool);
     ScopedStoreFolder folder("two-settles-over-absent-pages");
@@ -6200,13 +6286,20 @@ TEST(TerrainRegionBake, TwoEditsMadeWhileAJobBakesAbsentPagesReachThosePages)
     terrain.System.Update(terrain.World, 1.0f / 60.0f);
     ASSERT_TRUE(UpdateUntilAnyPending(terrain)) << "no wanted page is queued";
 
-    AddPaintVolume(terrain, 0.5f, 0.5f);
-    terrain.World.SwapLifecycleEvents();
-    SettleAnEdit(terrain);
-    AddPaintVolume(terrain, 0.25f, 0.5f);
-    terrain.World.SwapLifecycleEvents();
-    SettleAnEdit(terrain);
+    // The first job baked the pages in the middle. The waiting job bakes the pages under both edits.
+    constexpr float32 kEdits[] = {0.75f, 0.25f};
+    for (const float32 alongX : kEdits)
+    {
+        ASSERT_GT(AbsentPagesUnderEdit(terrain, alongX, 0.5f), 0u) << "the first job baked the pages under the edit at " << alongX;
+        AddPaintVolume(terrain, alongX, 0.5f);
+        terrain.World.SwapLifecycleEvents();
+        SettleAnEdit(terrain);
+    }
     busy.Release();
+    WaitForQueuedJobs(pool, kWorkers);
+    for (const float32 alongX : kEdits)
+        ASSERT_EQ(AbsentPagesUnderEdit(terrain, alongX, 0.5f), 0u)
+            << "the waiting job did not bake the pages under the edit at " << alongX;
     ASSERT_TRUE(DrainSurfacePages(terrain));
     EXPECT_EQ(StaleSplatPages(terrain, folder, scene, pool), 0u)
         << "pages that a job baked from the inputs before the edits kept them";
@@ -6218,7 +6311,7 @@ TEST(TerrainRegionBake, AnEditMadeWhileAJobBakesSettlesBeforeTheNextWantedJob)
 {
     constexpr std::size_t kWorkers = 2;
     JobSystem::WorkStealingThreadPool pool(kWorkers);
-    SplatStoreTerrain terrain;
+    SplatStoreTerrain terrain(kThreeJobTiles);
     ASSERT_NE(terrain.Tiled, nullptr);
     terrain.World.SetJobSystem(&pool);
     ScopedStoreFolder folder("settle-before-wanted-job");
@@ -6254,7 +6347,7 @@ TEST(TerrainRegionBake, AStoreThatAJobPublishesAfterTheCacheLocationClearsIsPatc
 {
     constexpr std::size_t kWorkers = 2;
     JobSystem::WorkStealingThreadPool pool(kWorkers);
-    SplatStoreTerrain terrain(3u, 3u);
+    SplatStoreTerrain terrain(3u, 3u, StoreTiles::None);
     ASSERT_NE(terrain.Tiled, nullptr);
     ScopedStoreFolder folder("publish-after-clear");
     const GUID scene = GUID::Generate();
@@ -6307,7 +6400,7 @@ TEST(TerrainRegionBake, AStoreThatARunHoldsOpenIsPublishedWhenItsTerrainCloses)
 {
     constexpr std::size_t kWorkers = 2;
     JobSystem::WorkStealingThreadPool pool(kWorkers);
-    SplatStoreTerrain terrain;
+    SplatStoreTerrain terrain(kThreeJobTiles);
     ASSERT_NE(terrain.Tiled, nullptr);
     TiledTerrainData& tiled = *terrain.Tiled;
     ScopedStoreFolder folder("close");
@@ -6441,7 +6534,7 @@ TEST(TerrainRegionBake, ARunWhoseWantedPagesGoEndsWithAJobThatPublishesTheStores
 {
     constexpr std::size_t kWorkers = 2;
     JobSystem::WorkStealingThreadPool pool(kWorkers);
-    SplatStoreTerrain terrain(3u, 3u);
+    SplatStoreTerrain terrain(3u, 3u, StoreTiles::None);
     ASSERT_NE(terrain.Tiled, nullptr);
     ScopedStoreFolder folder("wanted-go");
     const GUID scene = GUID::Generate();
@@ -6488,7 +6581,7 @@ TEST(TerrainRegionBake, ASurfaceJobBakesFromItsSnapshotWhenTheLiveRulesChange)
 {
     constexpr std::size_t kWorkers = 2;
     JobSystem::WorkStealingThreadPool pool(kWorkers);
-    SplatStoreTerrain terrain(2u, 2u);
+    SplatStoreTerrain terrain(kTwoJobTiles);
     ASSERT_NE(terrain.Tiled, nullptr);
     TiledTerrainData& tiled = *terrain.Tiled;
     terrain.World.SetJobSystem(&pool);
@@ -6507,7 +6600,8 @@ TEST(TerrainRegionBake, ASurfaceJobBakesFromItsSnapshotWhenTheLiveRulesChange)
     const ScopedStoreFolder reference("snapshot-rules-full");
     const std::filesystem::path full = reference.Path() / "full.gepage";
 
-    AddCornerPaintDab(terrain);
+    const ECS::EntityHandle stroke = AddPaintVolume(terrain, 0.5f, 0.5f);
+    terrain.World.GetComponentForWrite<Components::TerrainModifierVolume>(stroke)->Radius = 270.0f;
     terrain.World.SwapLifecycleEvents();
     BusyPool busy(pool, kWorkers);
     terrain.System.Update(terrain.World, 1.0f / 60.0f);
@@ -6522,8 +6616,13 @@ TEST(TerrainRegionBake, ASurfaceJobBakesFromItsSnapshotWhenTheLiveRulesChange)
     const TerrainSurfacePageBaker reader(terrain.SurfaceSnapshot(), PageStreaming::PageFieldKind::Splat,
                                          SurfaceAccess(tiled, PageStreaming::PageFieldKind::Splat),
                                          SurfaceHeightPageFetch{}, nullptr);
-    const std::size_t pages = PresentPagesReading(reader, *access, tiled.SurfaceChanged).size();
-    ASSERT_GT(pages, TerrainSurfacePageDriver::kPagesAJob) << "the stroke fits in one job";
+    const std::vector<PageStreaming::PageAddress> strokePages =
+        PresentPagesReading(reader, *access, tiled.SurfaceChanged);
+    const std::size_t pages = strokePages.size();
+    // A coarse page only filters its finer pages, so the second job reads the rules when it holds a level-0 page.
+    ASSERT_GT(std::ranges::count(strokePages, 0u, &PageStreaming::PageAddress::Level),
+              static_cast<std::ptrdiff_t>(TerrainSurfacePageDriver::kPagesAJob))
+        << "the stroke's level-0 pages fit in one job";
     ASSERT_LE(pages, 2u * TerrainSurfacePageDriver::kPagesAJob) << "the stroke takes more than two jobs";
     ASSERT_TRUE(UpdateUntilPending(terrain, pages)) << "the settle started no job";
 
@@ -6691,7 +6790,7 @@ TEST(TerrainRegionBake, ASurfacePageBakedMidRunIsReadByItsStreamBeforeTheRunEnds
     constexpr std::size_t kWorkers = 2;
     JobSystem::WorkStealingThreadPool pool(kWorkers);
     JobSystem::WorkStealingThreadPool readers(1);
-    SplatStoreTerrain terrain(2u, 2u);
+    SplatStoreTerrain terrain(kThreeJobTiles);
     ASSERT_NE(terrain.Tiled, nullptr);
     TiledTerrainData& tiled = *terrain.Tiled;
     ScopedStoreFolder folder("live-read");
@@ -6776,7 +6875,7 @@ TEST(TerrainRegionBake, ASurfaceStoreAccessOutlivesItsDriverAndReadsTheRunItsLas
     constexpr std::size_t kWorkers = 2;
     JobSystem::WorkStealingThreadPool pool(kWorkers);
     JobSystem::WorkStealingThreadPool readers(1);
-    auto terrain = std::make_unique<SplatStoreTerrain>(3u, 3u);
+    auto terrain = std::make_unique<SplatStoreTerrain>(3u, 3u, StoreTiles::None);
     ASSERT_NE(terrain->Tiled, nullptr);
     ScopedStoreFolder folder("live-read-outlives");
     const GUID scene = GUID::Generate();
@@ -7217,7 +7316,7 @@ void ExpectTheCornerStrokeRewritesTheResidentPagesThatReadIt(SplatStoreTerrain& 
 // its rect reload and are rewritten in their slots with the new Splat bytes. A page far from the stroke stays as it is.
 TEST(TerrainRegionBake, APaintStrokeRewritesTheResidentSplatPagesThatReadIt)
 {
-    SplatStoreTerrain terrain(2u, 2u);
+    SplatStoreTerrain terrain(kTwoJobTiles);
     ASSERT_NE(terrain.Tiled, nullptr);
     ScopedStoreFolder folder("stroke-resident-splat");
     Level0SurfaceStream stream(*terrain.Tiled);
@@ -7233,7 +7332,7 @@ TEST(TerrainRegionBake, APaintStrokeRewritesTheResidentSplatPagesThatReadIt)
 // the resident pages that read its rect are rewritten in their slots with the new Normal bytes.
 TEST(TerrainRegionBake, ASculptStrokeRewritesTheResidentNormalPagesThatReadIt)
 {
-    SplatStoreTerrain terrain(2u, 2u);
+    SplatStoreTerrain terrain(kTwoJobTiles);
     ASSERT_NE(terrain.Tiled, nullptr);
     ScopedStoreFolder folder("stroke-resident-normal");
     Level0SurfaceStream stream(*terrain.Tiled);
@@ -7253,7 +7352,7 @@ TEST(TerrainRegionBake, ASculptStrokeRewritesTheResidentNormalPagesThatReadIt)
 // resident pages that read its rect are rewritten in their slots with the new Color bytes, which compose the new splat.
 TEST(TerrainRegionBake, APaintStrokeRewritesTheResidentColorPagesThatReadIt)
 {
-    SplatStoreTerrain terrain(2u, 2u);
+    SplatStoreTerrain terrain(kTwoJobTiles);
     ASSERT_NE(terrain.Tiled, nullptr);
     ScopedStoreFolder folder("stroke-resident-color");
     // The grass grows on layer 1, which the rules give the corner. The dab's layer 3 takes the grass's dominance
@@ -7339,7 +7438,7 @@ struct SurfaceReloadTracker
 TEST(TerrainRegionBake, ASurfaceBakeReloadsOnlyTheResidentPagesWhoseBytesChanged)
 {
     JobSystem::WorkStealingThreadPool pool(4);
-    SplatStoreTerrain terrain(3u, 3u);
+    SplatStoreTerrain terrain(3u, 3u, StoreTiles::None);
     ASSERT_NE(terrain.Tiled, nullptr);
     TiledTerrainData& tiled = *terrain.Tiled;
     terrain.World.SetJobSystem(&pool);
@@ -7351,12 +7450,11 @@ TEST(TerrainRegionBake, ASurfaceBakeReloadsOnlyTheResidentPagesWhoseBytesChanged
     const PageStreaming::PageStoreLevel level0 = TileLatticeLevels(tiled).front();
     const float32 extentX = static_cast<float32>(level0.SamplesX);
     const float32 extentZ = static_cast<float32>(level0.SamplesZ);
-    constexpr float32 kCornerJumpFov = 2.2f;
-    SurfaceReloadTracker tracker(tiled, kCornerJumpFov);
+    SurfaceReloadTracker tracker(tiled, kWideSurfaceViewFov);
 
     // Phase 1: camera near one corner settles all pinned coarse pages plus a subset of level-0 pages.
     const Mathematics::Vector3 startEye{0.15f * extentX, 1.0f, 0.15f * extentZ};
-    RequestSurfacePages(terrain, startEye, kCornerJumpFov);
+    RequestSurfacePages(terrain, startEye, kWideSurfaceViewFov);
     const PageRequestCamera startCamera = SurfaceCameraAt(startEye);
     const std::size_t startWantedLevel0 = WantedBelow(terrain, 1u).size();
     ASSERT_GT(startWantedLevel0, 0u) << "the start camera wanted no level-0 page";
@@ -7366,11 +7464,13 @@ TEST(TerrainRegionBake, ASurfaceBakeReloadsOnlyTheResidentPagesWhoseBytesChanged
     tracker.Pump(startCamera, /*countRewrites=*/false);
     ASSERT_FALSE(HasFatalFailure());
     const uint32 residentBeforeJump = tracker.Stream.Residency().FieldCache(kSurfacePageField).ResidentCount();
-    ASSERT_GT(residentBeforeJump, 100u) << "the pinned coarse pages and start-corner pages did not become resident";
+    ASSERT_GT(residentBeforeJump, startWantedLevel0) << "no coarse page became resident";
+    ASSERT_EQ(residentBeforeJump, tracker.Stream.Surface().WantedPages(tracker.Request.Terrain).size())
+        << "a page that the start camera wants did not become resident";
 
     // Phase 2: camera jumps to the opposite corner, queuing new level-0 pages across multiple bake jobs.
     const Mathematics::Vector3 jumpEye{0.85f * extentX, 1.0f, 0.85f * extentZ};
-    RequestSurfacePages(terrain, jumpEye, kCornerJumpFov);
+    RequestSurfacePages(terrain, jumpEye, kWideSurfaceViewFov);
     const PageRequestCamera jumpCamera = SurfaceCameraAt(jumpEye);
     const TiledTerrainHandle handle = TiledHandleOf(terrain);
     uint32 jobsRun = 0;
@@ -7424,7 +7524,7 @@ TEST(TerrainRegionBake, ASurfaceBakeReloadsOnlyTheResidentPagesWhoseBytesChanged
 TEST(TerrainRegionBake, AMultiPlaneSurfaceBakeJobCommitsItsPlanesTogether)
 {
     JobSystem::WorkStealingThreadPool pool(2);
-    SplatStoreTerrain terrain(2u, 2u);
+    SplatStoreTerrain terrain(kTwoJobTiles);
     ASSERT_NE(terrain.Tiled, nullptr);
     terrain.World.SetJobSystem(&pool);
     ScopedStoreFolder folder("multi-plane-commit-together");
@@ -7520,7 +7620,7 @@ TEST(TerrainRegionBake, AStrokeThatSettlesWhileKeptStoresOpenBakesAfterTheOpen)
 // names while the drag holds and through the settle frames, then are made again once.
 TEST(TerrainRegionBake, ARuleDragMakesTheSurfaceStoresAgainOnceAtItsSettle)
 {
-    SplatStoreTerrain terrain(3u, 3u);
+    SplatStoreTerrain terrain;
     ASSERT_NE(terrain.Tiled, nullptr);
     TiledTerrainData& tiled = *terrain.Tiled;
     ScopedStoreFolder folder("rule-drag");
@@ -7557,13 +7657,9 @@ TEST(TerrainRegionBake, ARuleDragMakesTheSurfaceStoresAgainOnceAtItsSettle)
     }
     ASSERT_EQ(settled.size(), 2u);
     EXPECT_NE(settled[0].File, opened[0].File) << "the settle did not make the splat store under the new rule";
-    // The open job ends, then the new stores queue every wanted page below their pinned level.
-    std::size_t pending = 0;
-    for (uint32 frame = 0; frame < TerrainSurfacePageDriver::kSurfaceSettleFrames && pending == 0u; ++frame)
-    {
-        terrain.System.Update(terrain.World, 1.0f / 60.0f);
-        pending = terrain.System.SurfacePages().PendingPages(TiledHandleOf(terrain));
-    }
+    // The frame that made the stores queued every wanted page below their pinned level; the next frame bakes them.
+    const std::size_t pending = terrain.System.SurfacePages().PendingPages(TiledHandleOf(terrain));
+    ASSERT_GT(pending, 0u) << "the new stores queued no wanted page";
     EXPECT_EQ(pending, WantedBelowPinnedCount(terrain));
 }
 
@@ -7616,8 +7712,6 @@ TEST(TerrainRegionBake, AWholeSurfacePublishOrAGroundWriteMakesTheSurfaceStoresA
 // new stores from the relief heights.
 TEST(TerrainRegionBake, AddReliefOnAWholeResidentAtlasTerrainOpensNewSurfaceStores)
 {
-    const TerrainTests::ScopedGpuBakeOverride gpuBakeOn(1);
-
     ScopedTerrainService scoped;
     auto& service = TerrainService::Get();
     constexpr uint32 kStripTilesX = 9u;
@@ -7701,8 +7795,6 @@ TEST(TerrainRegionBake, AddReliefOnAWholeResidentAtlasTerrainOpensNewSurfaceStor
 // first GPU eval-skip bake is waiting for settle readback opens its surface stores at once.
 TEST(TerrainRegionBake, SurfaceStoresOpenBeforeAGpuHeightBakeReadbackBakesResidentSplats)
 {
-    const TerrainTests::ScopedGpuBakeOverride gpuBakeOn(1);
-
     ScopedTerrainService scoped;
     auto& service = TerrainService::Get();
     TiledTerrainConfig config{};
@@ -7899,7 +7991,6 @@ TEST(TerrainRegionBake, TheHeightPageOverlayReadsTheBakedTilesOfACpuTerrain)
 TEST(TerrainRegionBake, TheHeightPageOverlayComposesOnATerrainTheGpuBakeWrites)
 {
     ScopedTerrainService scoped;
-    SetGpuHeightBakeEnabledForTests(1);
     auto& svc = TerrainService::Get();
     const auto handle = CreateResidentTiledTerrain(svc, 2);
     auto* tiled = svc.GetTiledTerrainData(handle);
@@ -7913,7 +8004,6 @@ TEST(TerrainRegionBake, TheHeightPageOverlayComposesOnATerrainTheGpuBakeWrites)
     tiled->PageOverlayByteCap = kDesktopHeightPages.OverlayByteCap;
     TerrainModifierSystem system;
     system.Update(world, 1.0f / 60.0f);
-    SetGpuHeightBakeEnabledForTests(-1);
     EXPECT_EQ(tiled->HeightBakeReport.Path, TerrainHeightBakePath::Cpu);
     EXPECT_EQ(tiled->HeightBakeReport.TerrainRefusal, GpuHeightBakeRefusalReason::None);
     EXPECT_EQ(tiled->HeightBakeReport.ModifierRefusal.Reason, GpuHeightBakeRefusalReason::PooledBlend);
@@ -9221,6 +9311,143 @@ TEST(TerrainHeightRange, ARangeThatFinishesWhileANewerEditWaitsStillLands)
         << "the range of the second edit did not land";
 }
 
+namespace
+{
+// The probe of one station reads the ground at three points before the volume and three after it.
+constexpr uint32 kPointReadsOfOneStation = 6;
+
+// Flat ground whose point reads (rows of one sample: the flatten-wall measure reads its ground point by point) are
+// counted, and wait while `hold` is set. Rows of more samples (the bake, the composed range) neither wait nor count.
+class HoldingPointReads final : public ITerrainHeightFunction
+{
+public:
+    HoldingPointReads(const std::atomic<bool>& hold, std::atomic<uint32>& reads)
+        : m_Hold(hold)
+        , m_Reads(reads)
+    {
+    }
+    void HeightRow(float32, std::span<const float32> x, float32, std::span<float32> outMeters) const override
+    {
+        std::fill(outMeters.begin(), outMeters.end(), 0.0f);
+        if (x.size() != 1)
+            return;
+        m_Reads.fetch_add(1);
+        const auto deadline = std::chrono::steady_clock::now() + kHoldTimeout;
+        while (m_Hold.load() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+    }
+    TerrainHeightRange HeightRange(float32, float32, float32, float32, float32) const override { return {}; }
+
+private:
+    const std::atomic<bool>& m_Hold;
+    std::atomic<uint32>& m_Reads;
+};
+
+// A tiled terrain on the ground of HoldingPointReads under a circle that fills 128 m with an 8 m falloff (a wall), in
+// a world with a pool, whose modifier system measures the walls as the Editor's does. The first measure has landed.
+class FlattenWallJobScene
+{
+    // First, so it ends last: the system's jobs and the world use it.
+    JobSystem::WorkStealingThreadPool m_Pool{4};
+
+public:
+    FlattenWallJobScene()
+    {
+        TiledTerrainBase base;
+        base.Source = Components::TerrainBaseSource::Function;
+        base.HeightFunction =
+            std::make_shared<RevocableTerrainHeightFunction>(std::make_unique<HoldingPointReads>(Hold, Reads));
+        const TiledTerrainHandle handle =
+            TerrainService::Get().CreateTiledTerrain(MakeBaseTestTiledConfig(std::move(base)));
+        Tiled = TerrainService::Get().GetTiledTerrainData(handle);
+        TerrainTests::PlaceTiledTerrainCorner(*Tiled, kBaseTerrainOriginX, kBaseTerrainOriginZ);
+        World.SetJobSystem(&m_Pool);
+        RegisterModifierLifecycleEvents(World);
+        const auto terrainEntity = CreateTiledTerrainEntity(World, handle, 2);
+        World.GetComponentForWrite<Components::Terrain>(terrainEntity)->BaseSource =
+            Components::TerrainBaseSource::Function;
+        auto* terrainXf = World.GetComponentForWrite<Components::WorldTransform>(terrainEntity);
+        terrainXf->Position.X = kBaseTerrainOriginX + kTiledTileWorld;
+        terrainXf->Position.Z = kBaseTerrainOriginZ + 0.5f * kTiledTileWorld;
+        Volume = CreateFlattenModifier(World, RangeSceneTileCenterX(0), kRangeSceneCenterZ, 2.0f * kTiledHeightScale);
+        World.SwapLifecycleEvents();
+        System.SetFlattenWallsMeasured(true);
+        System.Update(World, 1.0f / 60.0f);
+        System.WaitForFlattenWallsForTests();
+        System.Update(World, 1.0f / 60.0f);
+    }
+
+    // Holds the point reads, sets the fill to `targetMeters` and starts its measure: true when the measure is inside
+    // its first read.
+    bool StartAHeldMeasure(float32 targetMeters)
+    {
+        Reads.store(0);
+        Hold.store(true);
+        SetFlattenTarget(World, Volume, targetMeters);
+        System.Update(World, 1.0f / 60.0f);
+        const auto deadline = std::chrono::steady_clock::now() + kHoldTimeout;
+        while (Reads.load() == 0 && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        return Reads.load() > 0;
+    }
+
+    // Lets the held read go and waits for the running measure to end: the point reads that it made, the held one
+    // included.
+    uint32 ReleaseAndWait()
+    {
+        Hold.store(false);
+        System.WaitForFlattenWallsForTests();
+        return Reads.load();
+    }
+
+    std::atomic<bool> Hold{false};
+    std::atomic<uint32> Reads{0};
+    ECS::World World;
+    TiledTerrainData* Tiled = nullptr;
+    ECS::EntityHandle Volume{};
+    TerrainModifierSystem System;
+};
+} // namespace
+
+// A world reset (a scene load) while a flatten-wall measure runs on the pool stops the measure at its next station,
+// and its walls never land on the terrain.
+TEST(TerrainFlattenWall, AWorldResetWhileAMeasureRunsDropsItsWalls)
+{
+    ScopedTerrainService scoped;
+    FlattenWallJobScene scene;
+    ASSERT_EQ(scene.Tiled->FlattenWalls.size(), 1u) << "the first measure on the pool did not land";
+
+    ASSERT_TRUE(scene.StartAHeldMeasure(3.0f * kTiledHeightScale)) << "the measure of the edit did not start";
+    const uint64 revision = FlattenWallRevision();
+    scene.World.Clear();
+    scene.System.Update(scene.World, 1.0f / 60.0f);
+    EXPECT_LE(scene.ReleaseAndWait(), kPointReadsOfOneStation) << "the measure read on after the world reset";
+
+    scene.System.WaitForComposedRangesForTests();
+    scene.System.Update(scene.World, 1.0f / 60.0f);
+    EXPECT_EQ(FlattenWallRevision(), revision) << "the measure of the old world landed after the reset";
+}
+
+// A newer edit of the same terrain stops the running measure at its next station; the measure of the newer edit then
+// runs and lands.
+TEST(TerrainFlattenWall, ANewerEditStopsTheRunningMeasure)
+{
+    ScopedTerrainService scoped;
+    FlattenWallJobScene scene;
+    ASSERT_EQ(scene.Tiled->FlattenWalls.size(), 1u) << "the first measure on the pool did not land";
+
+    ASSERT_TRUE(scene.StartAHeldMeasure(3.0f * kTiledHeightScale)) << "the measure of the first edit did not start";
+    SetFlattenTarget(scene.World, scene.Volume, 4.0f * kTiledHeightScale);
+    scene.System.Update(scene.World, 1.0f / 60.0f);
+    EXPECT_LE(scene.ReleaseAndWait(), kPointReadsOfOneStation) << "the measure of the first edit read on";
+
+    scene.System.Update(scene.World, 1.0f / 60.0f);
+    scene.System.WaitForFlattenWallsForTests();
+    scene.System.Update(scene.World, 1.0f / 60.0f);
+    ASSERT_EQ(scene.Tiled->FlattenWalls.size(), 1u) << "the measure of the newer edit did not land";
+    EXPECT_NEAR(scene.Tiled->FlattenWalls.front().DropMeters, 4.0f * kTiledHeightScale, 0.01f);
+}
+
 // A row that a user edited or typed in meters keeps its band when a volume moves the range.
 TEST(TerrainHeightRange, ARowThatAUserEditedKeepsItsBandWhenTheRangeChanges)
 {
@@ -9946,6 +10173,134 @@ TEST(TileStreaming, AnUpdateWithADeltaNotAboveZeroCountsNoWaitTime)
     }
 }
 
+namespace
+{
+// A row of flat tiles, one tile more than the streaming has job slots, streamed by one worker.
+class StreamedTileRow
+{
+public:
+    static constexpr int32 kFirstJobs = static_cast<int32>(StreamingConfig{}.MaxConcurrentJobs);
+    static constexpr int32 kTiles = kFirstJobs + 1;
+
+    explicit StreamedTileRow(const StreamingConfig& config) : m_Streaming(&m_Pool, config)
+    {
+        TerrainService& service = TerrainService::Get();
+        TiledTerrainConfig terrain = MakeBaseTestTiledConfig(
+            service.ResolveTiledTerrainBase(Components::TerrainBaseSource::Flat, GUID{}));
+        terrain.WorldSizeX = static_cast<float32>(kTiles) * kTiledTileWorld;
+        m_Handle = service.CreateTiledTerrain(terrain);
+        m_Tiled = service.GetTiledTerrainData(m_Handle);
+        TerrainTests::PlaceTiledTerrainCorner(*m_Tiled, 0.0, 0.0);
+    }
+
+    // One Update with the eye `eyeTiles` tiles along the row and every tile in front of it and in reach. Returns the
+    // tiles that arrived, in order.
+    std::vector<TileArrival> Update(float32 eyeTiles, bool teleport = false)
+    {
+        const Mathematics::WorldPosition eye{eyeTiles * kTiledTileWorld, 50.0f, 0.0f};
+        std::vector<TileArrival> arrivals;
+        for (const TileCoord coord :
+             m_Streaming.Update(m_Handle, *m_Tiled, TerrainService::Get(), std::span(&eye, 1),
+                                Mathematics::Vector3{0.0f, 0.0f, 1.0f}, 2.0f * kTiles * kTiledTileWorld, 1.0f / 60.0f,
+                                UneditedTerrainValues(*m_Tiled), false, teleport))
+            arrivals.push_back({coord.X, m_Tiled->Tiles.at(coord)->LodState, teleport});
+        return arrivals;
+    }
+
+    // Asks for the tiles nearest to tile 0, one for each job slot, and waits until every one of them has its result.
+    void FinishTheFirstJobs(bool teleport = false)
+    {
+        std::promise<void> gate;
+        HoldTheOnlyWorker(m_Pool, gate.get_future().share());
+        EXPECT_TRUE(Update(0.5f, teleport).empty()) << "a tile arrived before any job ran";
+        EXPECT_EQ(m_Streaming.GetStats().TilesLoading, static_cast<uint32>(kFirstJobs));
+        gate.set_value();
+        FinishTheJobs();
+    }
+
+    void FinishTheJobs()
+    {
+        ASSERT_TRUE(Tests::HoldsBeforeHangGuard([this] { return m_Pool.GetPendingTasksApprox() == 0u; }));
+    }
+
+    JobSystem::WorkStealingThreadPool& Pool() { return m_Pool; }
+    const TiledTerrainData& Tiled() const { return *m_Tiled; }
+
+private:
+    ScopedTerrainService m_Service;
+    TiledTerrainHandle m_Handle;
+    TiledTerrainData* m_Tiled = nullptr;
+    JobSystem::WorkStealingThreadPool m_Pool{1};
+    TileStreamingManager m_Streaming;
+};
+} // namespace
+
+// Eight tiles finish together while the camera crosses them. Each frame takes no more than its tile budget, the tiles
+// nearest to where the camera is now first, so the extraction never uploads the eight in one frame.
+TEST(TileStreaming, TilesThatFinishTogetherArriveAFewAFrameNearestFirst)
+{
+    const StreamingConfig config = TerrainTests::StreamingConfigBoundByTilesOnly();
+    for (const bool teleport : {false, true})
+    {
+        SCOPED_TRACE(teleport ? "teleport" : "walk");
+        const std::size_t tilesPerFrame =
+            teleport ? config.TilesIntegratedPerFrameTeleport : config.TilesIntegratedPerFrame;
+        StreamedTileRow row(config);
+        ASSERT_NO_FATAL_FAILURE(row.FinishTheFirstJobs(teleport));
+
+        // The worker is held, so only those eight results can arrive. The eye is 0.25 tiles from the center of the
+        // last of them, so they lie farther from it one after the other.
+        std::promise<void> gate;
+        HoldTheOnlyWorker(row.Pool(), gate.get_future().share());
+        const float32 eyeTiles = static_cast<float32>(StreamedTileRow::kFirstJobs) - 0.75f;
+        int32 expected = StreamedTileRow::kFirstJobs - 1;
+        for (uint32 frame = 0; expected >= 0; ++frame)
+        {
+            const std::vector<TileArrival> arrivals = row.Update(eyeTiles, teleport);
+            ASSERT_EQ(arrivals.size(), std::min(tilesPerFrame, static_cast<std::size_t>(expected) + 1u))
+                << "frame " << frame;
+            for (const TileArrival& arrival : arrivals)
+                EXPECT_EQ(arrival.TileX, expected--) << "frame " << frame;
+        }
+    }
+}
+
+// The longest wait of a finished tile: the time budget lets one tile through a frame, and the camera moves on to
+// tiles that finish meanwhile and lie nearer. The tiles that already wait still go first, so the last of them arrives
+// in the frame that its place in the queue gives it, and in the end every tile asked for arrived Coarse and Full.
+TEST(TileStreaming, AFinishedTileWaitsBehindTheEarlierOnesOnlyAndIsNeverDropped)
+{
+    StreamingConfig config;
+    config.IntegrationBudgetMs = 0.0f;
+    StreamedTileRow row(config);
+    ASSERT_NO_FATAL_FAILURE(row.FinishTheFirstJobs());
+
+    const float32 eyeTiles = static_cast<float32>(StreamedTileRow::kTiles) - 0.5f;
+    std::vector<TileArrival> arrivals;
+    for (int32 frame = 0; frame < StreamedTileRow::kFirstJobs; ++frame)
+    {
+        const std::vector<TileArrival> arrived = row.Update(eyeTiles);
+        ASSERT_EQ(arrived.size(), 1u) << "frame " << frame;
+        EXPECT_EQ(arrived[0].TileX, StreamedTileRow::kFirstJobs - 1 - frame) << "frame " << frame;
+        EXPECT_EQ(arrived[0].Lod, TileLodState::Coarse) << "frame " << frame;
+        arrivals.push_back(arrived[0]);
+        ASSERT_NO_FATAL_FAILURE(row.FinishTheJobs());
+    }
+
+    // Each tile arrives twice, one arrival a frame; a frame more for each dispatch that waits for a free slot.
+    constexpr int32 kMostFrames = 4 * StreamedTileRow::kTiles;
+    for (int32 frame = 0; frame < kMostFrames && !AllTilesFull(row.Tiled()); ++frame)
+    {
+        std::ranges::copy(row.Update(eyeTiles), std::back_inserter(arrivals));
+        ASSERT_NO_FATAL_FAILURE(row.FinishTheJobs());
+    }
+    for (int32 tileX = 0; tileX < StreamedTileRow::kTiles; ++tileX)
+    {
+        EXPECT_EQ(CountArrivals(arrivals, tileX, TileLodState::Coarse), 1u) << "tile " << tileX;
+        EXPECT_EQ(CountArrivals(arrivals, tileX, TileLodState::Full), 1u) << "tile " << tileX;
+    }
+}
+
 // Tile streaming and page residency share one 3D camera-cut rule: a vertical cut past
 // StreamingConfig::TeleportThreshold enters tile streaming teleport mode, while a smaller vertical move does not.
 TEST(TileStreaming, AVerticalCameraCutEntersTeleportModeThroughTheSharedDetector)
@@ -10306,7 +10661,7 @@ TEST(TerrainRegionBake, ABaseEditReprovisionsATiledTerrainAtOnce)
     const auto tick = [&](const Components::Terrain& terrain,
                           std::optional<GeneratedNoiseRelief> generatedNoise = std::nullopt) {
         return StepTiledReprovision(debounces, kSlot, svc.CompareTiledTerrainConfig(live, terrain, generatedNoise),
-                                    terrain.SamplesPerMeter, terrain.SizeX, terrain.SizeZ,
+                                    terrain.SamplesPerMeter, terrain.SizeX, terrain.SizeZ, generatedNoise,
                                     kReprovisionSettleFrames);
     };
 
@@ -10359,6 +10714,44 @@ TEST(TerrainRegionBake, ABaseEditReprovisionsATiledTerrainAtOnce)
     EXPECT_EQ(debounces.count(kSlot), 0u) << "the debounce state outlived the edit";
 }
 
+// An Inspector drag of a Generated noise's Weight sets a new value on each of 30 ticks. The tiled terrain re-provisions
+// once, after the last value holds for kReprovisionSettleFrames ticks, not once for each value.
+TEST(TerrainRegionBake, AWeightDragOfAGeneratedNoiseReprovisionsOnceItSettles)
+{
+    ScopedTerrainService scoped;
+    auto& svc = TerrainService::Get();
+    const Components::Terrain terrain = MakeTiledTerrainComponent(Components::TerrainBaseSource::Flat, GUID{});
+    GeneratedNoiseRelief relief{Components::TerrainNoisePreset::Rolling, 1.0f};
+    TiledTerrainConfig live = svc.BuildTiledTerrainConfig(terrain, "", relief);
+    std::unordered_map<uint32, TerrainReprovisionDebounce> debounces;
+    constexpr uint32 kSlot = 5;
+    uint32 reprovisions = 0;
+    const auto tick = [&]
+    {
+        if (!StepTiledReprovision(debounces, kSlot, svc.CompareTiledTerrainConfig(live, terrain, relief),
+                                  terrain.SamplesPerMeter, terrain.SizeX, terrain.SizeZ, relief,
+                                  kReprovisionSettleFrames))
+            return;
+        ++reprovisions;
+        live = svc.BuildTiledTerrainConfig(terrain, "", relief);
+    };
+
+    constexpr uint32 kDragValues = 30;
+    for (uint32 value = 1; value <= kDragValues; ++value)
+    {
+        relief.Weight = 1.0f + 0.02f * static_cast<float32>(value);
+        tick();
+    }
+    EXPECT_EQ(reprovisions, 0u) << "the drag of " << kDragValues << " values re-provisioned before it settled";
+    for (uint32 hold = 0; hold < kReprovisionSettleFrames; ++hold)
+        tick();
+    EXPECT_EQ(reprovisions, 1u) << "the settled Weight did not re-provision exactly once";
+    for (uint32 hold = 0; hold < 2 * kReprovisionSettleFrames; ++hold)
+        tick();
+    EXPECT_EQ(reprovisions, 1u) << "the terrain provisioned at the settled Weight re-provisioned again";
+    EXPECT_EQ(debounces.count(kSlot), 0u) << "the debounce state outlived the edit";
+}
+
 // A planar terrain authored below 0.01 samples per meter clamps to the minimum when created,
 // compares equal to that clamped config on every tick, and still re-provisions when raised above it.
 TEST(TerrainRegionBake, ATerrainBelowTheMinimumSampleDensitySettlesAfterOneProvision)
@@ -10389,7 +10782,7 @@ TEST(TerrainRegionBake, ATerrainBelowTheMinimumSampleDensitySettlesAfterOneProvi
     {
         const TiledTerrainEdit edit = service.CompareTiledTerrainConfig(tiled->Config, authored, std::nullopt);
         EXPECT_FALSE(StepTiledReprovision(debounces, kSlot, edit, authored.SamplesPerMeter, authored.SizeX,
-                                          authored.SizeZ, kReprovisionSettleFrames))
+                                          authored.SizeZ, std::nullopt, kReprovisionSettleFrames))
             << "the clamped terrain re-provisioned at tick " << tickIndex;
     }
     EXPECT_EQ(debounces.count(kSlot), 0u);
@@ -10410,9 +10803,9 @@ TEST(TerrainRegionBake, ATerrainBelowTheMinimumSampleDensitySettlesAfterOneProvi
     EXPECT_TRUE(finerEdit.ResolutionChanged);
     for (uint32 tickIndex = 0; tickIndex < kReprovisionSettleFrames; ++tickIndex)
         EXPECT_FALSE(StepTiledReprovision(debounces, kSlot, finerEdit, finer.SamplesPerMeter, finer.SizeX,
-                                          finer.SizeZ, kReprovisionSettleFrames));
+                                          finer.SizeZ, std::nullopt, kReprovisionSettleFrames));
     EXPECT_TRUE(StepTiledReprovision(debounces, kSlot, finerEdit, finer.SamplesPerMeter, finer.SizeX,
-                                     finer.SizeZ, kReprovisionSettleFrames));
+                                     finer.SizeZ, std::nullopt, kReprovisionSettleFrames));
 
     service.DestroyTiledTerrain(handle);
 }
@@ -12158,7 +12551,7 @@ TEST(TerrainRegionBake, AFannedOutBakeOfTilesWhoseHeightsAJobHoldsMatchesTheSeri
     }
 }
 
-// STREAM-CHURN CONTRACT (E6-review#3): streaming a tile in with a modifier
+// STREAM-CHURN CONTRACT: streaming a tile in with a modifier
 // present must bake ONLY the new tile — zero HeightfieldVersion bumps on the
 // already-resident tiles (each version bump is a re-upload and normal regen
 // trigger, so zero other bumps == zero other regens / quiescence timers preserved).
@@ -12669,7 +13062,7 @@ TEST(TerrainRegionBake, TheColorMapWaitsForAnArrivalsSplatBakeToEnd)
                     kCoarse, {}, 0, 0);
     system.Update(world, 1.0f / 60.0f);
     TerrainTileData& arrived = *Tile(tiled, 2, 0);
-    ASSERT_FALSE(arrived.SplatColorDirtyFull) << "the colour map never composed the coarse tile";
+    ASSERT_FALSE(arrived.SplatColorDirty.Whole) << "the colour map never composed the coarse tile";
 
     StreamInFullTile(svc, handle, coord);
     const uint32 res = arrived.Heightfield().GetWidth();
@@ -12678,12 +13071,12 @@ TEST(TerrainRegionBake, TheColorMapWaitsForAnArrivalsSplatBakeToEnd)
 
     system.Update(world, 1.0f / 60.0f);
     ASSERT_FALSE(arrived.ModifiersApplied) << "one frame baked the whole tile: no bake to wait for";
-    EXPECT_TRUE(arrived.SplatColorDirtyFull) << "the colour map was composed from a partly baked splat";
+    EXPECT_TRUE(arrived.SplatColorDirty.Whole) << "the colour map was composed from a partly baked splat";
 
     UpdateUntilArrivalBaked(system, world, arrived);
     ASSERT_TRUE(arrived.ModifiersApplied);
     system.Update(world, 1.0f / 60.0f);
-    EXPECT_FALSE(arrived.SplatColorDirtyFull) << "the colour map did not compose the baked splat";
+    EXPECT_FALSE(arrived.SplatColorDirty.Whole) << "the colour map did not compose the baked splat";
     EXPECT_EQ(arrived.ColorMap.Width, res);
 }
 
@@ -12707,7 +13100,7 @@ TEST(TerrainRegionBake, ACoarseStandInGoesStaleWhenItsTileHeightsChange)
     EXPECT_FALSE(standIn.Matches(2u * kTileRes - 1u, kTiledTileWorld, kTiledHeightScale, 7u)) << "new resolution";
 }
 
-// ZERO-WORK count oracle (coordinator REQUIRED 2): a stream-in in a scene where
+// ZERO-WORK count oracle: a stream-in in a scene where
 // NO modifier touches the tile must cost ZERO bake work — no whole-tile noise
 // re-fill (rescan count flat), no version bump beyond the streaming write, no
 // re-upload. Discriminates against the first-pass code, which re-baked every
@@ -13103,11 +13496,9 @@ TEST(TerrainRegionBake, GpuFirstBakeRecordsASplatEligibleBatch)
     for (int32 x = 0; x < 3; ++x)
         svc.LoadTile(handle, TileCoord{x, 0})->LodState = TileLodState::Full;
 
-    // Arm the GPU eval-skip path deterministically: force the gate on and mark the terrain
-    // whole-resident-eligible (extraction sets AtlasGpuBakeEligible at runtime; the modifier
-    // system reads it). A flatten (a slice-1 GPU-bakeable height type) is the edit that makes
-    // the first bake record tiles into the batch.
-    SetGpuHeightBakeEnabledForTests(1);
+    // Arm the GPU eval-skip path: mark the terrain whole-resident-eligible (extraction sets
+    // AtlasGpuBakeEligible at runtime; the modifier system reads it). A flatten (a slice-1
+    // GPU-bakeable height type) is the edit that makes the first bake record tiles into the batch.
     tiled->AtlasGpuBakeEligible = true;
 
     ECS::World world;
@@ -13117,8 +13508,6 @@ TEST(TerrainRegionBake, GpuFirstBakeRecordsASplatEligibleBatch)
 
     TerrainModifierSystem system;
     system.Update(world, 1.0f / 60.0f);
-
-    SetGpuHeightBakeEnabledForTests(-1); // restore the env gate for the rest of the suite
 
     // The bake must have taken the GPU eval-skip path (recorded tiles for GPU dispatch).
     ASSERT_FALSE(tiled->GpuBakeBatch.Tiles.empty())
@@ -13157,7 +13546,6 @@ TEST(TerrainRegionBake, GlobalVolumeForcesTheCpuBake)
     for (int32 x = 0; x < 3; ++x)
         svc.LoadTile(handle, TileCoord{x, 0})->LodState = TileLodState::Full;
 
-    SetGpuHeightBakeEnabledForTests(1);
     tiled->AtlasGpuBakeEligible = true;
 
     ECS::World world;
@@ -13181,8 +13569,6 @@ TEST(TerrainRegionBake, GlobalVolumeForcesTheCpuBake)
 
     TerrainModifierSystem system;
     system.Update(world, 1.0f / 60.0f);
-
-    SetGpuHeightBakeEnabledForTests(-1); // restore the env gate for the rest of the suite
 
     EXPECT_TRUE(tiled->GpuBakeBatch.Tiles.empty())
         << "a Shape::Global volume was packed for the GPU height bake — the kernel has no "
@@ -13225,7 +13611,6 @@ TEST(TerrainRegionBake, AHeightmapBaseKeepsTheTiledBakeOnTheCpu)
         for (int32 x = 0; x < 2; ++x)
             svc.LoadTile(handle, TileCoord{x, 0})->LodState = TileLodState::Full;
 
-        SetGpuHeightBakeEnabledForTests(1);
         tiled->AtlasGpuBakeEligible = true;
 
         ECS::World world;
@@ -13235,8 +13620,6 @@ TEST(TerrainRegionBake, AHeightmapBaseKeepsTheTiledBakeOnTheCpu)
                               kBaseTerrainOriginZ + 0.5f * kTiledTileWorld, 20.0f);
         TerrainModifierSystem system;
         system.Update(world, 1.0f / 60.0f);
-
-        SetGpuHeightBakeEnabledForTests(-1); // restore the env gate for the rest of the suite
 
         EXPECT_EQ(!tiled->GpuBakeBatch.Tiles.empty(), arm.ExpectGpuTiles)
             << (arm.ExpectGpuTiles ? "the noise-base arm never reached the GPU bake, so the "
@@ -13283,7 +13666,6 @@ TEST(TerrainRegionBake, ARulesEffectDoesNotRefuseTheGpuHeightBake)
     for (int32 x = 0; x < 3; ++x)
         svc.LoadTile(handle, TileCoord{x, 0})->LodState = TileLodState::Full;
 
-    SetGpuHeightBakeEnabledForTests(1);
     tiled->AtlasGpuBakeEligible = true;
 
     ECS::World world;
@@ -13319,8 +13701,6 @@ TEST(TerrainRegionBake, ARulesEffectDoesNotRefuseTheGpuHeightBake)
 
     TerrainModifierSystem system;
     system.Update(world, 1.0f / 60.0f);
-
-    SetGpuHeightBakeEnabledForTests(-1); // restore the env gate for the rest of the suite
 
     EXPECT_FALSE(tiled->GpuBakeBatch.Tiles.empty())
         << "a rules effect refused the GPU HEIGHT bake — it contributes no height at all, so the "
@@ -13367,7 +13747,6 @@ TEST(TerrainRegionBake, APooledFlattenForcesTheCpuBake)
         for (int32 x = 0; x < 3; ++x)
             svc.LoadTile(handle, TileCoord{x, 0})->LodState = TileLodState::Full;
 
-        SetGpuHeightBakeEnabledForTests(1);
         tiled->AtlasGpuBakeEligible = true;
 
         ECS::World world;
@@ -13397,7 +13776,6 @@ TEST(TerrainRegionBake, APooledFlattenForcesTheCpuBake)
         TerrainModifierSystem system;
         system.Update(world, 1.0f / 60.0f);
 
-        SetGpuHeightBakeEnabledForTests(-1); // restore the env gate for the rest of the suite
         return !tiled->GpuBakeBatch.Tiles.empty();
     };
 
@@ -13559,8 +13937,8 @@ TEST(TerrainRegionBake, CoarseUpsampleSharedEdgeMatchesAcrossTiles)
     }
 }
 
-// COARSE-ADJACENT-TO-FULL STOMP (coordinator REQUIRED 1 — the common frontier
-// case the coarse<->coarse oracle could not see): a coarse tile's patch must NOT
+// COARSE-ADJACENT-TO-FULL STOMP (the common frontier case, which the
+// coarse<->coarse oracle does not cover): a coarse tile's patch must NOT
 // overwrite the boundary texel shared with a resident-Full neighbor. That texel
 // carries the Full side's exact + modifier-applied height; a coarse write there
 // (approximate, modifier-free) leaves a persistent seam trench. The interior
@@ -13616,7 +13994,7 @@ TEST(TerrainRegionBake, CoarsePatchDoesNotStompFullNeighborSharedEdge)
         << "the coarse value at the shared column differs from Full — proving the stomp is real";
 }
 
-// Paint-only region bake proportionality (review Fix 2): a paint-only (splat)
+// Paint-only region bake proportionality: a paint-only (splat)
 // edit on a tiled terrain must NOT bump any tile's HeightfieldVersion, must NOT
 // bump tiled.Revision — heights are untouched, so a re-upload and normal regen would
 // be pure waste. Pre-fix (unconditional rescan + version bumps) fails this.
@@ -13675,6 +14053,66 @@ TEST(TerrainRegionBake, TiledPaintOnlyEditDoesNotBumpHeightOrRevision)
         << "paint-only edit must not bump tiled.Revision";
     // The splat still updated (the paint actually ran).
     EXPECT_TRUE(Tile(tiled, 0, 0)->SplatmapDirty);
+}
+
+// A paint of 8 m on a tile of 1025 x 1025 samples recomposes the colour map over the splat rect that the paint baked,
+// not over the whole tile. The compose marks the texels it composed as the map's dirty rect.
+TEST(TerrainRegionBake, APaintDabRecomposesTheColorMapOverItsSplatRectOnly)
+{
+    ScopedTerrainService scoped;
+    auto& svc = TerrainService::Get();
+    const auto handle = CreateResidentTiledTerrain(svc, /*tilesX*/ 1);
+    auto* tiled = svc.GetTiledTerrainData(handle);
+    ASSERT_NE(tiled, nullptr);
+    ECS::World world;
+    RegisterModifierLifecycleEvents(world);
+    const ECS::EntityHandle terrainEntity = CreateTiledTerrainEntity(world, handle, 1);
+    Components::TerrainGrass grass{};
+    grass.GroundDarkening = 0.55f;
+    world.AddComponentImmediate<Components::TerrainGrass>(terrainEntity, grass);
+
+    // An 8 m paint of layer 1 over the grass layer, well inside the tile, at strength 0 until the dab.
+    const ECS::EntityHandle paintEntity = world.CreateEntity();
+    Components::TerrainModifierVolume volume{};
+    volume.Shape = Components::TerrainVolumeShape::Circle;
+    volume.Radius = 4.0f;
+    volume.Falloff = 0.0f;
+    world.AddComponentImmediate<Components::TerrainModifierVolume>(paintEntity, volume);
+    Components::TerrainPaintLayerEffect paint{};
+    paint.LayerIndex = 1;
+    paint.Strength = 0.0f;
+    world.AddComponentImmediate<Components::TerrainPaintLayerEffect>(paintEntity, paint);
+    Components::WorldTransform transform{};
+    transform.Position.X = 300.0f;
+    transform.Position.Z = 400.0f;
+    world.AddComponentImmediate<Components::WorldTransform>(paintEntity, transform);
+
+    TerrainModifierSystem system;
+    system.Update(world, 1.0f / 60.0f);
+    TerrainTileData* tile = Tile(tiled, 0, 0);
+    ASSERT_EQ(tile->SplatmapWidth, 1025u);
+    ASSERT_TRUE(tile->ColorMap.IsActive()) << "the grass wrote no colour map, so the test measures nothing";
+    tile->ColorMap.Dirty = false;
+    const uint64 composedVersion = tile->ColorMap.Version;
+
+    world.GetComponentForWrite<Components::TerrainPaintLayerEffect>(paintEntity)->Strength = 1.0f;
+    system.Update(world, 1.0f / 60.0f);
+    ASSERT_GT(tile->ColorMap.Version, composedVersion) << "the paint changed no texel of the colour map";
+    ASSERT_TRUE(tile->ColorMap.Dirty);
+    const uint64 composedTexels = static_cast<uint64>(tile->ColorMap.DirtyMaxX - tile->ColorMap.DirtyMinX)
+        * (tile->ColorMap.DirtyMaxZ - tile->ColorMap.DirtyMinZ);
+    // At 1 sample a meter: the 9 samples of the paint's 8 m box, one sample of rounding and the splat bake's pad of 3
+    // samples on each side.
+    constexpr uint64 kSplatRectSide = 9u + 2u * (1u + 3u);
+    constexpr uint64 kSplatRectTexels = kSplatRectSide * kSplatRectSide;
+    EXPECT_LE(composedTexels, kSplatRectTexels) << "the dab composed " << composedTexels << " texels of the tile's "
+                                                << 1025u * 1025u;
+
+    // The rect compose leaves the bytes of a whole compose.
+    const std::vector<uint8> rectComposed = tile->ColorMap.Pixels;
+    tile->MarkSplatChanged();
+    system.Update(world, 1.0f / 60.0f);
+    EXPECT_TRUE(tile->ColorMap.Pixels == rectComposed) << "the rect compose left other bytes than a whole compose";
 }
 
 // ---------------------------------------------------------------------------
@@ -13742,35 +14180,6 @@ TEST(TerrainNormalRegen, CoarsePathProducesRealGradientNotZeros)
         << "coarse normals all zero -> the flat-up stand-in, not the regenerated gradient";
 }
 
-// IEEE-754 binary16 -> float32 (normal components are in [-1,1], so subnormals appear for a near-flat
-// normal but never inf/NaN). Mirrors the FloatToHalf the normal generator writes.
-float32 DecodeHalf(uint16 half)
-{
-    const uint32 sign = static_cast<uint32>(half & 0x8000u) << 16;
-    const uint32 exp = (half >> 10) & 0x1Fu;
-    uint32 mant = half & 0x3FFu;
-    uint32 bits;
-    if (exp == 0u)
-    {
-        if (mant == 0u)
-            bits = sign; // +/-0
-        else
-        {
-            int32 e = -1;
-            do { mant <<= 1; ++e; } while ((mant & 0x400u) == 0u);
-            mant &= 0x3FFu;
-            bits = sign | (static_cast<uint32>(127 - 15 - e) << 23) | (mant << 13);
-        }
-    }
-    else
-    {
-        bits = sign | (static_cast<uint32>(exp + (127 - 15)) << 23) | (mant << 13);
-    }
-    float32 out;
-    std::memcpy(&out, &bits, sizeof(out));
-    return out;
-}
-
 // CONTENT ASSERT (finding-1 diagnosis, SPM=2 tile-shaped normal seam): a tile that reaches Full carries a
 // DETAILED (tilted) normal because its normal is generated over the TILE world footprint, while the
 // whole-terrain coarse-field fallback a slot-LESS tile resolves through is generated over the whole
@@ -13781,12 +14190,12 @@ float32 DecodeHalf(uint16 half)
 // patchSlotRegion in TerrainExtractionSystem), so a resident Full tile cannot carry a coarse normal. This
 // oracle locks both halves of that invariant: the Full-tile normal is markedly non-flat (a regression
 // that generated it at the wrong world scale would flat-shade EVERY resident tile), and the coarse
-// fallback is, by construction, the flat one. The 20x ratio is her config (10240 m terrain / 512 m tile).
+// fallback is, by construction, the flat one. The 20x ratio is a 10240 m terrain of 512 m tiles.
 TEST(TerrainNormalRegen, AtlasFullTileNormalIsDetailedWhileCoarseFallbackIsFlat)
 {
     constexpr uint32 dim = 65;
     constexpr float32 kTileWorld = 512.0f;       // one tile
-    constexpr float32 kTerrainWorld = 10240.0f;  // 20x20 tiles (her config)
+    constexpr float32 kTerrainWorld = 10240.0f;  // 20x20 tiles
     constexpr float32 kOracleHeightScale = 256.0f;
 
     // Real high-frequency relief across the tile (what a Full tile's cooked heightfield holds).
@@ -13812,8 +14221,8 @@ TEST(TerrainNormalRegen, AtlasFullTileNormalIsDetailedWhileCoarseFallbackIsFlat)
         double acc = 0.0;
         for (size_t i = 0; i < texels; ++i)
         {
-            const double nx = DecodeHalf(halves[i * 2 + 0]);
-            const double nz = DecodeHalf(halves[i * 2 + 1]);
+            const double nx = Mathematics::HalfToFloat(halves[i * 2 + 0]);
+            const double nz = Mathematics::HalfToFloat(halves[i * 2 + 1]);
             acc += std::sqrt(nx * nx + nz * nz);
         }
         return texels ? acc / static_cast<double>(texels) : 0.0;
@@ -13876,7 +14285,124 @@ TEST(TerrainNormalRegen, AdjacentTileBoundaryNormalBitEqualWithNeighbor)
     EXPECT_GT(diffs, 0u) << "boundary normals should diverge WITHOUT neighbours (test not discriminating)";
 }
 
-// Work-quiescence oracle (planet-modifier review): an idle spherical terrain carrying
+namespace
+{
+// Heights that hold the cases a float16 store that truncates or flushes subnormals gets wrong: slopes whose components
+// fall in the float16 subnormal range (rows 0-15), a spread of slopes (rows 16-47), and a wall of about 88 degrees
+// (rows 48-64) beside flat ground. The rows between the parts are walls along X.
+Terrain::HeightfieldData HalfEdgeCaseHeights(uint32 dim)
+{
+    Terrain::HeightfieldData heights(dim, dim);
+    for (uint32 z = 0; z < dim; ++z)
+        for (uint32 x = 0; x < dim; ++x)
+        {
+            const float32 fx = static_cast<float32>(x);
+            const float32 fz = static_cast<float32>(z);
+            float32 height = x < dim / 2u ? 0.1f : 0.9f;
+            if (z < 16u)
+                height = fx * 2.0e-7f * (fz + 1.0f);
+            else if (z < 48u)
+                height = 0.5f + 0.3f * std::sin(0.37f * fx + 0.11f * fz) * std::cos(0.23f * fz);
+            heights.SetSample(x, z, height);
+        }
+    return heights;
+}
+
+// Component `component` (0 = x, 1 = z) of texel (x, z) of an R16G16_FLOAT normal map `dim` texels wide.
+uint16 StoredNormalHalf(const std::vector<uint8>& normalmap, uint32 dim, uint32 x, uint32 z, uint32 component)
+{
+    uint16 half = 0;
+    std::memcpy(&half, &normalmap[(static_cast<size_t>(z) * dim + x) * 4u + component * 2u], sizeof(half));
+    return half;
+}
+} // namespace
+
+// Both normal generators store each texel's slope (dh/dx, dh/dz, meters per meter) as the nearest float16
+// (Mathematics::FloatToHalf: round to nearest, ties to even, subnormals kept). The heights hold the cases a converter
+// that truncates or flushes subnormals to zero gets wrong; the last two checks prove that they are there.
+TEST(TerrainNormalRegen, SlopesAreStoredAsTheNearestHalf)
+{
+    constexpr uint32 kNormalDim = 65;
+    constexpr float32 kNormalWorldSize = 64.0f;
+    constexpr float32 kNormalHeightScale = 100.0f;
+    constexpr float32 kSmallestNormalHalf = 6.103515625e-05f; // 2^-14
+    constexpr int32 kRegionMin = 8;
+    constexpr int32 kRegionMax = 56;
+    const Terrain::HeightfieldData heights = HalfEdgeCaseHeights(kNormalDim);
+    // The generators' spacing: the world size over the sample intervals, in units of the height scale.
+    const float32 spacing = kNormalWorldSize / (static_cast<float32>(kNormalDim - 1u) * kNormalHeightScale);
+
+    std::vector<uint8> full;
+    uint32 w = 0, h = 0;
+    GenerateNormalmapFromHeightfield(heights, kNormalWorldSize, kNormalWorldSize, kNormalHeightScale, full, w, h);
+    ASSERT_EQ(full.size(), static_cast<size_t>(kNormalDim) * kNormalDim * 4u);
+    std::vector<uint8> region(full.size(), 0xFFu);
+    GenerateNormalmapRegionFromHeightfield(heights, kNormalWorldSize, kNormalWorldSize, kNormalHeightScale, region, kRegionMin,
+                                           kRegionMin, kRegionMax, kRegionMax);
+
+    uint32 fullMisses = 0, regionMisses = 0, subnormals = 0, roundedAway = 0;
+    std::string firstMiss;
+    for (uint32 z = 0; z < kNormalDim; ++z)
+        for (uint32 x = 0; x < kNormalDim; ++x)
+        {
+            const Mathematics::Vector2 slope = heights.ComputeSlopeWithNeighbor(
+                static_cast<int32>(x), static_cast<int32>(z), spacing, spacing, nullptr, nullptr, nullptr, nullptr);
+            const bool inRegion = static_cast<int32>(x) >= kRegionMin && static_cast<int32>(x) <= kRegionMax &&
+                                  static_cast<int32>(z) >= kRegionMin && static_cast<int32>(z) <= kRegionMax;
+            const float32 components[2] = {slope.x, slope.y};
+            for (uint32 c = 0; c < 2u; ++c)
+            {
+                const uint16 expected = Mathematics::FloatToHalf(components[c]);
+                const uint16 stored = StoredNormalHalf(full, kNormalDim, x, z, c);
+                if (stored != expected && fullMisses++ == 0u)
+                    firstMiss = std::format("texel ({}, {}) component {}: {} stored as 0x{:04x}, nearest 0x{:04x}", x,
+                                            z, c, components[c], stored, expected);
+                if (inRegion && StoredNormalHalf(region, kNormalDim, x, z, c) != expected)
+                    ++regionMisses;
+                const float32 magnitude = std::abs(components[c]);
+                if (magnitude > 0.0f && magnitude < kSmallestNormalHalf)
+                    ++subnormals;
+                if (std::abs(Mathematics::HalfToFloat(expected)) > magnitude)
+                    ++roundedAway;
+            }
+        }
+    EXPECT_EQ(fullMisses, 0u) << "GenerateNormalmapFromHeightfield; the first: " << firstMiss;
+    EXPECT_EQ(regionMisses, 0u) << "GenerateNormalmapRegionFromHeightfield";
+    EXPECT_GT(subnormals, 0u) << "no component in the float16 subnormal range";
+    EXPECT_GT(roundedAway, 0u) << "no component whose nearest float16 is farther from zero";
+}
+
+// A tile edge with no neighbor (the terrain's outer edge, or a tile whose neighbor is not Full) takes the slope of a
+// one-sided difference over one spacing: on a plane it stores the plane's slope, as the interior does. Half of it
+// there draws a line where a face crosses the edge.
+TEST(TerrainNormalRegen, AnEdgeWithNoNeighborStoresTheWholeSlope)
+{
+    constexpr uint32 kDim = 33;
+    constexpr float32 kWorld = 32.0f;
+    constexpr float32 kScale = 50.0f;
+    constexpr float32 kRiseX = 0.03f; // normalized height per sample along X: 1.5 m a meter
+    constexpr float32 kRiseZ = -0.01f;
+    Terrain::HeightfieldData plane(kDim, kDim);
+    for (uint32 z = 0; z < kDim; ++z)
+        for (uint32 x = 0; x < kDim; ++x)
+            plane.SetSample(x, z, 0.5f + kRiseX * static_cast<float32>(x) + kRiseZ * static_cast<float32>(z));
+    std::vector<uint8> normalmap;
+    uint32 w = 0, h = 0;
+    GenerateNormalmapFromHeightfield(plane, kWorld, kWorld, kScale, normalmap, w, h);
+    const float32 slopeX = Mathematics::HalfToFloat(StoredNormalHalf(normalmap, kDim, kDim / 2u, kDim / 2u, 0u));
+    const float32 slopeZ = Mathematics::HalfToFloat(StoredNormalHalf(normalmap, kDim, kDim / 2u, kDim / 2u, 1u));
+    ASSERT_NEAR(slopeX, kRiseX * kScale, 1e-2f) << "the interior's slope";
+    for (const uint32 edge : {0u, kDim - 1u})
+        for (uint32 i = 0; i < kDim; ++i)
+        {
+            EXPECT_EQ(Mathematics::HalfToFloat(StoredNormalHalf(normalmap, kDim, edge, i, 0u)), slopeX)
+                << "column " << edge << ", row " << i;
+            EXPECT_EQ(Mathematics::HalfToFloat(StoredNormalHalf(normalmap, kDim, i, edge, 1u)), slopeZ)
+                << "row " << edge << ", column " << i;
+        }
+}
+
+// Work-quiescence oracle: an idle spherical terrain carrying
 // static modifiers must bake NOTHING after the initial settle. The planet layer version
 // advances only on a real bake (WritePlanetModifierLayer, gated by a non-empty footprint diff
 // AND the modifier change gate), so a version that holds constant across idle frames is a
@@ -13989,7 +14515,7 @@ TEST(TerrainRegionBake, UneditedPlanetOpenedAfterAnotherSceneRecordsNoLayerChang
         secondScene.SwapLifecycleEvents();
     }
 
-    EXPECT_FALSE(svc.PlanetHeightLayerNeedsSave(planet));
+    EXPECT_FALSE(svc.PlanetHeightLayerNeedsSave(planet, GUID::Null()));
     EXPECT_EQ(svc.PlanetLayerVersion(), 0u) << "an empty full bake must not record a layer change";
     EXPECT_EQ(PlanetLayerHeight(svc, planet, Mathematics::Vector3(0.0f, 1.0f, 0.0f)), 0.0f);
 }
@@ -14008,7 +14534,8 @@ TEST(TerrainRegionBake, ADabOnAPlanetOfAnotherSizeKeepsTheLayerItHolds)
         PageStreaming::BuildPageStoreLevels(kSavedFaceSamples, kSavedFaceSamples);
     const std::vector<float32> deltas(4u, 1.0f);
     svc.WritePlanetPageLayer(kPlanet, levels, 0u, PageStreaming::PageSampleRect{10u, 10u, 11u, 11u}, deltas);
-    svc.MarkPlanetHeightLayerSaved(kPlanet, GUID::Generate(), svc.FindPlanetPageOverlay(kPlanet)->SculptVersion);
+    const GUID layer = GUID::Generate();
+    svc.MarkPlanetHeightLayerSaved(kPlanet, layer, svc.FindPlanetPageOverlay(kPlanet)->SculptVersion);
     const std::shared_ptr<PageStreaming::HeightPageLayer> saved = svc.FindPlanetPageOverlay(kPlanet)->Layer;
     EXPECT_TRUE(svc.PlanetSculptRefusal(kPlanet, kSavedFaceSamples, kTexel).empty());
 
@@ -14016,7 +14543,7 @@ TEST(TerrainRegionBake, ADabOnAPlanetOfAnotherSizeKeepsTheLayerItHolds)
     svc.ApplyPlanetSculptDab(kPlanet, kResizedFaceSamples,
                              PlanetSculptDab(Mathematics::Vector3(0.0f, 1.0f, 0.0f), 0.05f, 2.0f));
     EXPECT_EQ(svc.FindPlanetPageOverlay(kPlanet)->Layer, saved) << "the dab dropped the layer the planet held";
-    EXPECT_FALSE(svc.PlanetHeightLayerNeedsSave(kPlanet)) << "a save would write over the held layer";
+    EXPECT_FALSE(svc.PlanetHeightLayerNeedsSave(kPlanet, layer)) << "a save would write over the held layer";
     // At one sample a meter, PlanetFaceSamples is 1025 for a radius of 647 m to 651 m.
     const std::string refusal = svc.PlanetSculptRefusal(kPlanet, kResizedFaceSamples, kTexel);
     EXPECT_NE(refusal.find("Planet Radius from 647\xC2\xA0m to 651\xC2\xA0m"), std::string::npos) << refusal;
@@ -14037,12 +14564,12 @@ TEST(TerrainRegionBake, APlanetLayerIsNotFoundByAnotherVersionOfItsSlot)
     svc.WritePlanetPageLayer(written, levels, 0u, PageStreaming::PageSampleRect{10u, 10u, 11u, 11u}, deltas);
 
     ASSERT_NE(svc.FindPlanetPageOverlay(written), nullptr);
-    EXPECT_TRUE(svc.PlanetHeightLayerNeedsSave(written));
+    EXPECT_TRUE(svc.PlanetHeightLayerNeedsSave(written, GUID::Null()));
     EXPECT_EQ(svc.FindPlanetPageOverlay(reused), nullptr) << "slot 7 at version 2 found the layer of version 1";
-    EXPECT_FALSE(svc.PlanetHeightLayerNeedsSave(reused));
+    EXPECT_FALSE(svc.PlanetHeightLayerNeedsSave(reused, GUID::Null()));
 }
 
-// ---- Flatten / Stamp on spherical (planet) terrain (round-6 P2, her #12) ------------------------
+// ---- Flatten / Stamp on spherical (planet) terrain ---------------------------------------------
 //
 // A planet has no planar heightfield: modifiers bake world-meter offsets into the planet's modifier
 // height page layer, added to the closed-form base relief (CBTTerrain::PlanetRelief). The surface
@@ -14082,7 +14609,7 @@ uint32 TestPlanetFaceSamples()
 }
 } // namespace
 
-// Her #12: a Flatten modifier dragged over a planet must actually flatten the heightmap under the
+// A Flatten modifier dragged over a planet must actually flatten the heightmap under the
 // ring. With UseEntityHeight (the drag default) the target radius is the entity's distance from the
 // planet centre. Oracle: across a fan of directions inside the footprint the reconstructed surface
 // radius collapses to a near-constant plateau at the target — even though the underlying relief
@@ -14307,7 +14834,7 @@ TEST(TerrainRegionBake, SphereNonHeightEffectsDoNotCreateFlattenPlacements)
 
 // Planet-grass gate oracle. TerrainExtractionSystem sources a terrain's grass params only when the
 // domain supports the planar placement compute; a spherical planet would otherwise get blades rooted
-// on a flat XZ grid, floating off its curved surface (the reported "grass in outer space" bug). The
+// on a flat XZ grid, floating off its curved surface (grass in outer space). The
 // production gate is `TerrainGrassSupportsDomain(domain) ? grassComp : nullptr`; this locks that
 // policy so a future edit cannot silently re-enable planar grass on a sphere without dealing with
 // radial placement. The regression half (planar keeps grass) rides the same predicate.

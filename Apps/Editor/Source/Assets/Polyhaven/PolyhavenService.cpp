@@ -39,23 +39,7 @@ bool WriteAndPublishFile(const std::filesystem::path& dest, std::string_view byt
         return false;
     }
 
-    const std::filesystem::path temp = GameEngine::FileSystem::MakeTemporarySiblingPath(dest);
-    std::ofstream of(temp, std::ios::binary | std::ios::trunc);
-    if (!of)
-    {
-        Logger::Log::Warning("Polyhaven: cannot open '{}' for writing", temp.string());
-        return false;
-    }
-    of.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-    of.close();
-    if (!of)
-    {
-        Logger::Log::Warning("Polyhaven: write failed for '{}'", temp.string());
-        std::filesystem::remove(temp, ec);
-        return false;
-    }
-
-    return GameEngine::FileSystem::PublishFile(temp, dest);
+    return GameEngine::FileSystem::ReplaceFileContents(dest, bytes);
 }
 
 bool DownloadFile(const std::string& url, const std::filesystem::path& dest)
@@ -146,7 +130,7 @@ bool PolyhavenService::ParseVirtualPath(const std::filesystem::path& p,
                                         std::string& outType,
                                         std::string& outCategory)
 {
-    std::string s = p.generic_string();
+    std::string s = PathToUtf8(p);
     if (s.rfind("polyhaven:/", 0) == 0 && s.rfind("polyhaven://", 0) != 0)
         s.insert(10, "/");
     if (s.size() < 12 || s.compare(0, 12, "polyhaven://") != 0)

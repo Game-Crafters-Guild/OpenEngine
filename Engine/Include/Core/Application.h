@@ -11,11 +11,19 @@
 #error "GE_DEBUG_INSTRUMENTATION is not defined. Engine classes lay out differently under its two values, so a host that includes engine headers must be compiled with the value the Engine library it links was built with. Link the engine through find_package(GameEngine) (SDK consumers) or through the repository's own CMake (in-tree targets); both define it."
 #endif
 
+#include "Core/FrameDeadline.h"
 #include "Core/WindowInputRouter.h"
 #include "Types/Types.h"
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+// A program that is built with an SDK reads the number of its headers. GE_NO_HOST_INTERFACE is for the engine's own tree
+// and for native modules, whose number is in their mark: a new number then compiles no source that includes this file.
+#if !defined(GE_NO_HOST_INTERFACE)
+#include <EngineInterface.h>
+#endif
+
+#include <filesystem>
 #include <memory>
 
 namespace GameEngine {
@@ -28,42 +36,52 @@ inline constexpr const char* kDefaultAssetDirectory = "Assets";
 inline constexpr const char* kDefaultAssetDatabaseFile = "AssetDatabase.assetdb";
 inline constexpr const char* kDefaultAssetDatabaseCacheDirectory = ".Cache/AssetDatabase";
 
+/// ApplicationConfig::HostInterface where GE_NO_HOST_INTERFACE is defined. No GE_ENGINE_INTERFACE is this number.
+inline constexpr uint64 kNoHostInterface = 0x7472'6565'2d68'6f73ull;
+
 /**
  * @brief Application configuration
  */
 struct ApplicationConfig {
-    /// The value of GE_DEBUG_INSTRUMENTATION the HOST was compiled with.
-    ///
-    /// Public engine headers declare data members under that switch, so a host
-    /// compiled with the other value lays out engine classes differently from
-    /// the Engine library it loads and reads every member past the first
-    /// difference at the wrong offset — garbage values, then a crash far from
-    /// the cause. The default initializer is evaluated in whichever translation
-    /// unit constructs the config, so every host reports its own value without
-    /// having to remember to; EngineCore::Initialize refuses a host that
-    /// disagrees with the engine. First member deliberately: a layout
-    /// disagreement cannot move offset zero, so the check that detects one is
-    /// itself readable across the boundary.
+    /// GE_ENGINE_INTERFACE of the engine headers that the HOST was compiled with. Headers of another engine
+    /// version lay engine classes out differently, and the host would read each member past the first difference
+    /// at the wrong offset — garbage values, then a crash far from the cause. The default initializers of this
+    /// member and the next one are evaluated in whichever translation unit constructs the config, so every host
+    /// reports its own values without having to remember to; EngineCore::Initialize refuses a host that disagrees
+    /// with the engine. These two come first deliberately: another layout cannot move them, so the check that
+    /// detects one is itself readable across the boundary.
+#if defined(GE_NO_HOST_INTERFACE)
+    uint64 HostInterface = kNoHostInterface;
+#else
+    uint64 HostInterface = GE_ENGINE_INTERFACE;
+#endif
+    /// The value of GE_DEBUG_INSTRUMENTATION the HOST was compiled with: public engine headers declare data
+    /// members under that switch.
     uint32 HostDebugInstrumentation = GE_DEBUG_INSTRUMENTATION;
 
     String Name = "Game Engine Application";
     uint32 WindowWidth = 1280;
     uint32 WindowHeight = 720;
     bool Fullscreen = false;
-    String AssetDirectory = kDefaultAssetDirectory;
+    /// The folder settings below are paths. A std::string assigned to one is read in the code page on Windows;
+    /// assign UTF-8 text through PathFromUtf8 (Types/PathUtils.h).
+    std::filesystem::path AssetDirectory = kDefaultAssetDirectory;
     // Workspace root for scripts/projects/assemblies; interpreted relative to the executable when not absolute.
     // Empty means "use the executable directory".
-    String WorkspaceDirectory;
+    std::filesystem::path WorkspaceDirectory;
     // True when WorkspaceDirectory is only a safe writable staging root, not a
     // project explicitly selected by the user. Editor startup uses this to avoid
     // persisting project state for the staging workspace.
     bool WorkspaceDirectoryIsFallback = false;
+    // The game's content root, where the start mounts Content.gepak when the folder holds one. Empty means the
+    // install's content root beside the executable (ApplicationPaths::InstallContentRootFor).
+    std::filesystem::path ContentDirectory;
     // Optional override: authoritative asset database file location.
     // When not absolute, interpreted relative to the resolved workspace root.
-    String AssetDatabaseFile = kDefaultAssetDatabaseFile;
+    std::filesystem::path AssetDatabaseFile = kDefaultAssetDatabaseFile;
     // Optional override: derived asset database cache directory (SQLite, diagnostics, etc.).
     // When not absolute, interpreted relative to the resolved workspace root.
-    String AssetDatabaseCacheDirectory = kDefaultAssetDatabaseCacheDirectory;
+    std::filesystem::path AssetDatabaseCacheDirectory = kDefaultAssetDatabaseCacheDirectory;
     bool EnableEditor = false;
     // Editor: give every scene a file as soon as it exists — name a new scene on
     // creation, and prompt once to save an untitled scene — so auto-save has a
@@ -219,6 +237,7 @@ public:
     /// @brief Hold each frame to at most `fps` with the GE_FRAME_CAP wait; 0 removes the cap. Main thread only.
     /// When GE_FRAME_CAP or a paced headless fixed frame rate also holds the frame, the lower rate applies.
     void SetFrameRateCap(double fps);
+    double GetFrameRateCap() const { return m_FrameRateCap; }
 
     // Coarse per-frame phase timings (CPU), captured once per frame from the main loop.
     struct FramePhaseTimings
@@ -339,6 +358,7 @@ private:
 	    uint64 m_FrameCount;
         float64 m_FixedDeltaTime = 0.0;
         float64 m_FrameRateCap = 0.0; // 0: no cap from SetFrameRateCap
+        FrameDeadline m_FrameDeadline;
 
 	    // Sliding-window FPS state. Fixed-size ring instead of std::deque to
 	    // avoid per-block bookkeeping in Debug builds and per-frame heap

@@ -62,8 +62,9 @@ inline uint64 HashStep(uint64 hash, int64 cell)
 }
 
 /// Value and gradient, per lattice cell, of the noise in one cell. Corner c is the upper corner
-/// along axis a when bit a of c is set; its hash selects the gradient. Every 3D gradient noise in
-/// this module evaluates its cell here.
+/// along axis a when bit a of c is set; its hash selects the gradient. Every scalar 3D gradient
+/// noise in this module evaluates its cell here. GradientCurl3DRow.h repeats these operations in lanes
+/// and must change with them.
 inline NoiseSample3D EvaluateCell(const std::array<uint32, 8>& cornerHashes, const Mathematics::Vector3& fraction)
 {
     Mathematics::Vector3 fade, fadeSlope;

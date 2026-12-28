@@ -88,6 +88,13 @@ TEST_F(SceneSimulationTick, SaveWithoutTheOptionWritesNoTick)
     EXPECT_EQ(ReadText(path).find("simulation_tick"), std::string::npos);
 }
 
+TEST_F(SceneSimulationTick, TheHeaderSaysWhetherAGameSavedTheFile)
+{
+    EXPECT_TRUE(Scene::IsSavedGame(SaveWorldAt(0u, true))) << "a save before the first step";
+    EXPECT_FALSE(Scene::IsSavedGame(SaveWorldAt(kSavedTick, false)));
+    EXPECT_FALSE(Scene::IsSavedGame(m_Directory.Path() / "none.scene"));
+}
+
 TEST_F(SceneSimulationTick, LoadRefusesATickThatIsNotAWholeNumber)
 {
     const std::filesystem::path path = m_Directory.Path() / "malformed.scene";

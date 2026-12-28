@@ -11,6 +11,8 @@
 #include "Components/Terrain/TerrainGrass.h"
 #include "Components/Terrain/TerrainPlanetRelief.h"
 #include "Core/Engine.h"
+#include "ECS/Systems.h"
+#include "ECSModules/Rendering/RenderingLoop.h"
 #include "Editor/Entities/EditorComponentTraits.h"
 #include "Editor/Entities/EditorECSHelpers.h"
 #include "Mathematics/Angle.h"
@@ -29,6 +31,7 @@
 #include "Terrain/TerrainRule/TerrainRuleConditionVocabulary.h"
 #include "Terrain/TerrainTypes.h"
 #include "TerrainECS/Planet/PlanetPageRequester.h"
+#include "TerrainECS/Systems/TerrainExtractionSystem.h"
 #include "TerrainECS/TerrainGrass/TerrainGrassAlpha.h"
 #include "TerrainGrass/GrassPlacementModel.h"      // the fit the Range row reports
 #include "TerrainGrass/TerrainGrassRenderFeature.h" // kMaxInstancesPerView
@@ -42,6 +45,8 @@
 #include "Types/ParseNumber.h"
 #include "UndoRedo/UndoRedoService.h"
 
+#include "Inspectors/InspectorColorSwatchRow.h"
+#include "Inspectors/InspectorComponent/InspectorColorPickerEdit.h"
 #include "Inspectors/InspectorComponent/InspectorComponentRowHelpers.h"
 #include "Inspectors/InspectorComponent/InspectorComponentSection.h"
 #include "Inspectors/InspectorDragHelpers.h"
@@ -141,6 +146,99 @@ static uint32_t OpaqueArgb(uint32_t argb)
     return 0xFF000000u | (argb & 0x00FFFFFFu);
 }
 
+// A preview can pass through zero as the user types a decimal. Only the commit can change the preset.
+void AddGrassHeightRow(UIElement* parent, const InspectorContext& ctx, const Components::TerrainGrass& grass,
+                       const char* label, const char* property, float Components::TerrainGrass::*member, float minimum)
+{
+    using namespace InspectorDrag;
+    auto handlers = MakeComponentInteractiveHandlers<Components::TerrainGrass, float>(
+        ctx.World, ctx.Entity, ctx.ChangeNotifications, ctx.Undo, std::string("Change Grass ") + label,
+        [member](Components::TerrainGrass& updated, float value) { updated.*member = value; },
+        [member](Components::TerrainGrass& updated, float value) {
+            updated.*member = value;
+            TerrainGrass::ReconcileTerrainGrassPreset(updated);
+        }, {});
+    FloatField* field = AddFloatRowWithDrag(parent, label, grass.*member,
+        std::move(handlers.Preview), std::move(handlers.Commit), grass.*member,
+        ReflectedTooltip(ECS::GetComponentTypeId<Components::TerrainGrass>(), property), minimum, 1.0f);
+    field->SetOnCancel(std::move(handlers.Cancel));
+}
+
+// The Root Fade ends that the two-thumb slider `fade` asks for, kept the least span apart.
+void ApplyRootFade(Components::TerrainGrass& updated, const Slider& fade)
+{
+    updated.RootFadeStart = std::clamp(fade.GetRangeStart(), Components::kMinTerrainGrassRootFadeStart,
+                                       1.0f - Components::kMinTerrainGrassRootFadeSpan);
+    updated.RootFadeEnd =
+        std::clamp(fade.GetValue(), updated.RootFadeStart + Components::kMinTerrainGrassRootFadeSpan, 1.0f);
+}
+
+// Each end's value on its side of the track.
+void ShowRootFade(Label& startLabel, Label& endLabel, const Slider& fade)
+{
+    Components::TerrainGrass shown{};
+    ApplyRootFade(shown, fade);
+    startLabel.SetText(FormatFixed(shown.RootFadeStart, 2));
+    endLabel.SetText(FormatFixed(shown.RootFadeEnd, 2));
+}
+
+// One two-thumb slider for the fade: the low thumb is Root Fade Start, the high thumb is Root Fade End. Both thumbs
+// report through the same value callbacks, so the edit reads both ends off the slider. A drag is one undo step from
+// the press to the release, and Escape puts both ends back. Only the commit can change the preset.
+void AddGrassRootFadeRow(UIElement* parent, const InspectorContext& ctx, const Components::TerrainGrass& grass)
+{
+    using namespace InspectorDrag;
+    UIElement* row = InspectorUI::AddRow(parent);
+    InspectorUI::AddLabel(row, "Root Fade",
+             "Material look, not lighting: where the base of a blade changes from the color "
+             "of its ground to the blade's own color. The ground color is one color per "
+             "blade, the ground's average around its root. Below the low thumb the blade "
+             "has the ground color; above the high thumb it has its own Root Color to Tip "
+             "Color gradient, which always runs the full blade. A low thumb below 0 starts "
+             "the change under the root. Light Blend Height controls lighting separately");
+    // The low value, then a slider row of the slider and the high value: the slider leaves the row when its two
+    // thumbs do not fit apart on its track (inspector.css, .inspector-slider-row-range).
+    UIElement* fieldContainer = InspectorUI::AddFieldContainer(row);
+    fieldContainer->AddClass("inspector-slider-with-value");
+    fieldContainer->AddClass("inspector-range-slider-field");
+
+    Label* startLabel = InspectorUI::AddTextBlock(fieldContainer, "", "inspector-range-value");
+    UIElement* sliderRow = InspectorDrag::AddNestedSliderRow(fieldContainer);
+    auto sliderOwned = std::make_unique<Slider>();
+    Slider* fade = sliderOwned.get();
+    fade->AddClass("property-slider");
+    fade->AddClass("inspector-slider-row-range");
+    fade->SetMin(Components::kMinTerrainGrassRootFadeStart);
+    fade->SetMax(1.0f);
+    fade->SetShowValueBubble(false);
+    sliderRow->AddChild(std::move(sliderOwned));
+    Label* endLabel = InspectorUI::AddTextBlock(sliderRow, "", "inspector-range-value");
+    endLabel->AddClass("inspector-slider-row-trailing");
+
+    fade->SetRangeMode(true);
+    fade->SetRangeValues(grass.RootFadeStart, grass.RootFadeEnd);
+    startLabel->SetText(FormatFixed(grass.RootFadeStart, 2));
+    endLabel->SetText(FormatFixed(grass.RootFadeEnd, 2));
+    auto handlers = MakeComponentInteractiveHandlers<Components::TerrainGrass, float>(
+        ctx.World, ctx.Entity, ctx.ChangeNotifications, ctx.Undo, "Change Grass Root Fade",
+        [fade](Components::TerrainGrass& updated, float) { ApplyRootFade(updated, *fade); },
+        [fade](Components::TerrainGrass& updated, float) {
+            ApplyRootFade(updated, *fade);
+            TerrainGrass::ReconcileTerrainGrassPreset(updated);
+        }, {});
+    // The callbacks come after the range is seeded, so the seeding notification records no undo step. The labels
+    // change before the edit, which can rebuild the inspector.
+    fade->SetOnValueChanging([fade, startLabel, endLabel, preview = std::move(handlers.Preview)](const float& value) {
+        ShowRootFade(*startLabel, *endLabel, *fade);
+        preview(value);
+    });
+    fade->SetOnValueChanged([fade, startLabel, endLabel, commit = std::move(handlers.Commit)](const float& value) {
+        ShowRootFade(*startLabel, *endLabel, *fade);
+        commit(value);
+    });
+    SetCancelAfterResync(fade, std::move(handlers.Cancel),
+                         [fade, startLabel, endLabel]() { ShowRootFade(*startLabel, *endLabel, *fade); });
+}
 
 template <typename Setter>
 static void AddGrassTextureField(UIElement* parent,
@@ -226,20 +324,75 @@ static void SetGrassColor(Components::TerrainGrass& grass, int slot, uint32_t ar
     TerrainGrass::ReconcileTerrainGrassPreset(grass);
 }
 
-// One colour chip plus its caption, appended to an existing field container. Factored out because
-// the palette no longer lives in one row: the canopy colour is a top-level look dial, the root
-// colour belongs beside the toggle that decides whether it is read at all, and the backlight colour
-// shares a row with the strength it tints.
-static void AddGrassColorSwatch(UIElement* field,
-                                int slot,
-                                const char* name,
-                                ECS::World* w,
-                                ECS::EntityHandle e,
-                                Editor::EditorChangeNotifications* n,
-                                OpenColorPickerWindowFn openPicker,
+template <int Slot>
+static void WriteGrassColor(Components::TerrainGrass& grass, uint32_t argb, float)
+{
+    SetGrassColor(grass, Slot, argb);
+}
+
+// The undo step and the writer of each grass color, by slot.
+struct GrassColorEdit
+{
+    const char* StepName;
+    void (*Write)(Components::TerrainGrass&, uint32_t, float);
+};
+static constexpr GrassColorEdit kGrassColorEdits[] = {{"Change Root Color", &WriteGrassColor<0>},
+                                                      {"Change Tip Color", &WriteGrassColor<1>},
+                                                      {"Change Backlight Color", &WriteGrassColor<2>},
+                                                      {"Change Soil Color", &WriteGrassColor<3>}};
+
+// A press on the color chip of `slot` or on its caption opens the picker. A preview and Apply restyle
+// the chip and its tooltip; Apply is one undo step. Cancel restores the component as it was, not the color
+// it displayed: an Auto root displays its derived color, and that color in the component would end Auto.
+static void WireGrassColorPicker(const InspectorContext& ctx, UIElement* swatchRaw, Label* labelRaw, int slot,
+                                 const char* name, std::function<void()> onCommitted)
+{
+    // The picker outlives the row.
+    const auto show = [ctx, slot, label = std::string(name), swatch = UIElement::MakeWeakRef(swatchRaw)]
+    {
+        const ECS::World* world = InspectorDrag::LiveInspectedWorld(ctx);
+        const auto* grass = world ? world->GetComponent<Components::TerrainGrass>(ctx.Entity) : nullptr;
+        UIElement* chip = swatch.Get();
+        if (!grass || !chip)
+            return;
+        const uint32_t color = GetGrassColor(*grass, slot);
+        StyleColorSwatch(chip, color);
+        chip->SetTooltip(label + " " + ColorUtils::FormatHexColor(color, ColorUtils::HexColorForm::Rgb));
+    };
+    show();
+
+    const auto clickHandler = [ctx, slot, show, onCommitted = std::move(onCommitted)](UIEvent& ev)
+    {
+        if (ev.Button != 0)
+            return;
+        ev.Stop();
+        const ECS::World* world = InspectorDrag::LiveInspectedWorld(ctx);
+        const auto* grass = world ? world->GetComponent<Components::TerrainGrass>(ctx.Entity) : nullptr;
+        if (!ctx.OpenColorPickerWindow || !grass)
+            return;
+        using PickerEdit = InspectorUI::InspectorColorPickerEdit;
+        PickerEdit::Binding binding = PickerEdit::ForComponent<Components::TerrainGrass>(
+            ctx, kGrassColorEdits[slot].StepName, kGrassColorEdits[slot].Write);
+        binding.Changed = [show, onCommitted](Editor::EditChangeKind kind)
+        {
+            show();
+            if (kind == Editor::EditChangeKind::UndoRedo && onCommitted)
+                onCommitted();
+        };
+        binding.Applied = onCommitted;
+        ctx.OpenColorPickerWindow(GetGrassColor(*grass, slot), 1.0f, PickerEdit::Bind(std::move(binding)));
+    };
+
+    swatchRaw->RegisterEventHandler(kEventMouseDown, clickHandler);
+    labelRaw->RegisterEventHandler(kEventMouseDown, clickHandler);
+}
+
+// One colour chip plus its caption, appended to an existing field container: a colour row's field,
+// or the backlight's field beside the strength it tints.
+static void AddGrassColorSwatch(const InspectorContext& ctx, UIElement* field, int slot, const char* name,
                                 std::function<void()> onCommitted = {})
 {
-    auto* comp = w ? w->GetComponent<Components::TerrainGrass>(e) : nullptr;
+    auto* comp = ctx.World ? ctx.World->GetComponent<Components::TerrainGrass>(ctx.Entity) : nullptr;
     if (!field || !comp)
         return;
 
@@ -249,88 +402,30 @@ static void AddGrassColorSwatch(UIElement* field,
         .Set(Style::FlexDir, FlexDirection::Row)
         .Set(Style::AlignItems, AlignItems::Center)
         .Set(Style::Gap, StyleLength::Px(4.0f));
-    UIElement* groupRaw = group.get();
 
     auto swatch = std::make_unique<UIElement>();
     UIElement* swatchRaw = swatch.get();
-    const uint32_t initialArgb = GetGrassColor(*comp, slot);
-    StyleColorSwatch(swatchRaw, initialArgb);
+    StyleColorSwatch(swatchRaw, GetGrassColor(*comp, slot));
     swatchRaw->Style().Set(Style::Cursor, CursorStyle::Pointer);
-    swatchRaw->SetTooltip(std::string(name) + " " + ColorUtils::FormatHexColor(initialArgb, ColorUtils::HexColorForm::Rgb));
-    groupRaw->AddChild(std::move(swatch));
+    group->AddChild(std::move(swatch));
 
     auto label = std::make_unique<Label>();
     label->AddClass("inspector-text");
     label->SetText(name);
     label->Style().Set(Style::Cursor, CursorStyle::Pointer);
     Label* labelRaw = label.get();
-    groupRaw->AddChild(std::move(label));
+    group->AddChild(std::move(label));
 
-    auto clickHandler = [w, e, n, openPicker, swatchRaw, slot, label = std::string(name),
-                         onCommitted](UIEvent& ev)
-    {
-        if (ev.Button != 0)
-            return;
-        ev.Stop();
-        if (!openPicker)
-            return;
-        auto* current = w->GetComponent<Components::TerrainGrass>(e);
-        if (!current)
-            return;
-        const uint32_t originalArgb = GetGrassColor(*current, slot);
-        // Cancel restores the component as it was, not the colour it displayed: an Auto root
-        // displays its derived colour, and writing that back would turn Auto into an explicit one.
-        const Components::TerrainGrass original = *current;
-
-        auto apply = [w, e, n, swatchRaw, slot, label, onCommitted](uint32_t argb, bool commit)
-        {
-            auto* c = w->GetComponent<Components::TerrainGrass>(e);
-            if (!c)
-                return;
-            Components::TerrainGrass updated = *c;
-            SetGrassColor(updated, slot, argb);
-            if (commit)
-                Editor::CommitComponentUpdate(w, e, n, updated);
-            else
-                Editor::PreviewComponentUpdate(w, e, n, updated);
-            const uint32_t newColor = GetGrassColor(updated, slot);
-            StyleColorSwatch(swatchRaw, newColor);
-            swatchRaw->SetTooltip(label + " " + ColorUtils::FormatHexColor(newColor, ColorUtils::HexColorForm::Rgb));
-            if (commit && onCommitted)
-                onCommitted();
-        };
-
-        ColorPickerCallbacks cbs;
-        cbs.onApply = [apply](uint32_t argb, float) { apply(argb, true); };
-        cbs.onCancel = [w, e, n, original, onCommitted]()
-        {
-            Editor::CommitComponentUpdate(w, e, n, original);
-            if (onCommitted)
-                onCommitted();
-        };
-        cbs.onValueChanging = [apply](uint32_t argb, float) { apply(argb, false); };
-        openPicker(originalArgb, 1.0f, std::move(cbs));
-    };
-
-    swatchRaw->RegisterEventHandler(kEventMouseDown, clickHandler);
-    labelRaw->RegisterEventHandler(kEventMouseDown, clickHandler);
+    WireGrassColorPicker(ctx, swatchRaw, labelRaw, slot, name, std::move(onCommitted));
     field->AddChild(std::move(group));
 }
 
 // A labelled row carrying one colour chip.
-static void AddGrassColorRow(UIElement* parent,
-                             const char* rowLabel,
-                             const char* tooltip,
-                             int slot,
-                             const char* swatchName,
-                             ECS::World* w,
-                             ECS::EntityHandle e,
-                             Editor::EditorChangeNotifications* n,
-                             OpenColorPickerWindowFn openPicker,
-                             std::function<void()> onCommitted)
+static void AddGrassColorRow(const InspectorContext& ctx, UIElement* parent, const char* rowLabel, const char* tooltip,
+                             int slot, const char* swatchName, std::function<void()> onCommitted)
 {
     using namespace InspectorDrag;
-    if (!parent || !w || !w->GetComponent<Components::TerrainGrass>(e))
+    if (!parent || !ctx.World || !ctx.World->GetComponent<Components::TerrainGrass>(ctx.Entity))
         return;
 
     UIElement* row = InspectorUI::AddRow(parent);
@@ -340,7 +435,7 @@ static void AddGrassColorRow(UIElement* parent,
         .Set(Style::FlexDir, FlexDirection::Row)
         .Set(Style::AlignItems, AlignItems::Center)
         .Set(Style::Gap, StyleLength::Px(8.0f));
-    AddGrassColorSwatch(field, slot, swatchName, w, e, n, openPicker, std::move(onCommitted));
+    AddGrassColorSwatch(ctx, field, slot, swatchName, std::move(onCommitted));
 }
 
 // Darken Ground, shown as a percentage. The colour map recomposes the whole terrain when the value
@@ -386,43 +481,40 @@ static void AddGrassDarkenGroundRow(UIElement* parent, const Components::Terrain
 }
 
 // Root Color: Auto (derived from Tip Color, the default) or an authored colour. The swatch always
-// shows the colour the blades use; picking a colour authors it, and the Auto button clears it.
-static void AddGrassRootColorRow(UIElement* parent,
-                                 ECS::World* w,
-                                 ECS::EntityHandle e,
-                                 Editor::EditorChangeNotifications* n,
-                                 OpenColorPickerWindowFn openPicker,
-                                 std::function<void()> requestRefresh)
+// shows the colour the blades use; picking a colour authors it, and the Auto button clears it. The
+// caption is the shared colour row's readout, so a narrow column ends it in an ellipsis.
+static void AddGrassRootColorRow(const InspectorContext& ctx, UIElement* parent)
 {
+    ECS::World* w = ctx.World;
+    const ECS::EntityHandle e = ctx.Entity;
     const auto* grass = w ? w->GetComponent<Components::TerrainGrass>(e) : nullptr;
     if (!parent || !grass)
         return;
     const bool automatic = grass->RootColor == Components::kTerrainGrassAutoRootColor;
+    const char* autoName = grass->UseSplatRootColor ? "Auto (from ground)" : "Auto (from tip color)";
+    const char* caption = automatic ? autoName : "Root";
 
-    UIElement* row = InspectorUI::AddRow(parent);
-    InspectorUI::AddLabel(row, "Root Color",
+    const InspectorUI::ColorSwatchRow row = InspectorUI::AddColorSwatchRow(parent, "Root Color",
         "The color at the root of each blade's own gradient. Auto starts it from the color of the "
         "ground under the blade, so the blade goes from its ground into the leaf; with Splat Root "
         "Color off, Auto uses Tip Color at 40% of its brightness. Pick a color to set it yourself; "
         "Auto clears it again. Over the Root Fade span the base of the blade also takes the color "
-        "of the ground under it.");
-    UIElement* field = InspectorUI::AddFieldContainer(row);
-    field->Style()
-        .Set(Style::FlexDir, FlexDirection::Row)
-        .Set(Style::AlignItems, AlignItems::Center)
-        .Set(Style::Gap, StyleLength::Px(8.0f));
-    const char* autoName = grass->UseSplatRootColor ? "Auto (from ground)" : "Auto (from tip color)";
-    AddGrassColorSwatch(field, 0, automatic ? autoName : "Root", w, e, n, openPicker,
-                        requestRefresh);
+        "of the ground under it.",
+        OpaqueArgb(GetGrassColor(*grass, 0)), caption);
+    if (!row.Swatch || !row.Value)
+        return;
+    WireGrassColorPicker(ctx, row.Swatch, row.Value, 0, caption, ctx.RequestInspectorRefresh);
     if (automatic)
         return;
+    UIElement* field = row.Value->GetParent();
 
     auto button = std::make_unique<Button>();
     button->SetId("terrain-grass-root-color-auto");
     button->AddClass("small");
     button->SetText("Auto");
     button->SetTooltip("Set Root Color to Auto");
-    button->RegisterEventHandler(kEventButtonClick, [w, e, n, requestRefresh](UIEvent&)
+    button->RegisterEventHandler(kEventButtonClick, [w, e, n = ctx.ChangeNotifications,
+                                                     requestRefresh = ctx.RequestInspectorRefresh](UIEvent&)
         {
             auto* c = w->GetComponent<Components::TerrainGrass>(e);
             if (!c)
@@ -1343,7 +1435,7 @@ void RegisterTerrainInspector()
             ". A denser field costs no extra memory: the grass instance pool is a fixed per-view "
             "budget, so the range shortens to pay for the density (the note below says when)";
         AddComponentFloatRowWithDrag<Components::TerrainGrass>(
-            grassSection, "blades / m² (at camera)", grass->BladesPerSquareMeter, w, e, n,
+            grassSection, "Blades / m²", grass->BladesPerSquareMeter, w, e, n,
             [](Components::TerrainGrass& u, float v) {
                 u.BladesPerSquareMeter =
                     std::clamp(v, 0.0f, TerrainGrass::kGrassMaxBladesPerSquareMeter);
@@ -1356,26 +1448,24 @@ void RegisterTerrainInspector()
             [](Components::TerrainGrass& u, float v) { u.Range = std::max(0.0f, v); },
             Editor::TerrainGrassVocabulary::RangeTooltip().c_str(), {}, 0.0f, 2000.0f);
 
-        // The authored range is a ceiling. Run this terrain's own authored numbers through the SAME
-        // fit the renderer uses and say so when it comes back shorter, because nothing else in the
-        // editor does: the row would otherwise read 500 while the field stops at 369.
-        //
-        // The density fed in is the MODE's, matching TerrainRenderFeature's summary and the
-        // placement compute. Reading BladesPerSquareMeter unconditionally made the card case say
-        // the opposite of what shipped: a card terrain at 0.35 cards/m2 delivers its full 500 m,
-        // and the note claimed 369.
+        // Estimate range with the renderer's budget and this terrain's scaled blade or card density.
         {
+            auto& engine = EngineCore::GetInstance();
+            auto* loop = engine.IsInitialized() ? engine.GetRenderingLoop() : nullptr;
+            auto* systems = loop ? loop->GetSystemManager() : nullptr;
+            const auto* extraction = systems ? systems->GetSystem<TerrainECS::TerrainExtractionSystem>() : nullptr;
+            const float scale = extraction ? extraction->GrassDensityScale() : 1.0f;
             TerrainGrass::GrassPlacementParams fitInput;
-            fitInput.NearDensity = grass->TextureGrass ? grass->TextureCardsPerSquareMeter
-                                                       : grass->BladesPerSquareMeter;
+            fitInput.NearDensity =
+                (grass->TextureGrass ? grass->TextureCardsPerSquareMeter : grass->BladesPerSquareMeter) * scale;
             fitInput.FarRadius = grass->Range;
             fitInput.Falloff = grass->DensityFalloff;
             const auto plan = TerrainGrass::GrassFitPlacementToBudget(
                 fitInput, TerrainGrass::TerrainGrassRenderFeature::kMaxInstancesPerView);
             if (const std::string note = Editor::TerrainGrassVocabulary::RangeFitNote(
-                    grass->Range, plan.Params.FarRadius, grass->TextureGrass);
+                    grass->Range, plan.Params.FarRadius, grass->TextureGrass, scale);
                 !note.empty())
-                InspectorUI::AddInfoCard(grassSection, note);
+                InspectorUI::AddNotice(grassSection, note, EditorUI::InspectorNotice::Kind::Information);
         }
 
         AddComponentFloatRowWithDrag<Components::TerrainGrass>(
@@ -1397,9 +1487,8 @@ void RegisterTerrainInspector()
             "width for denser grass or close-up views. The sides stay parallel up to Blade Taper Start, and "
             "a blade is never wider than a fifth of its height", {}, 0.0f, 0.4f);
 
-        // The blade's shape: five physical dials. Angles are stored in radians, as Wind Direction is,
-        // and shown in degrees, because nobody pictures a tilt in radians.
-        AddComponentFloatRowWithDrag<Components::TerrainGrass>(
+        // Store blade angles in radians and display them in degrees.
+        FloatField* bladeTilt = AddComponentFloatRowWithDrag<Components::TerrainGrass>(
             grassSection, "Blade Tilt (deg)", Mathematics::ToDegrees(grass->BladeTilt), w, e, n,
             [](Components::TerrainGrass& u, float v) {
                 u.BladeTilt = std::clamp(Mathematics::ToRadians(v), 0.0f, Components::kMaxTerrainGrassBladeTilt);
@@ -1410,8 +1499,9 @@ void RegisterTerrainInspector()
             "this plus or minus 40%, and tilt and bend together never take the tip past 80 degrees "
             "from vertical, so no tip goes into the ground",
             {}, 0.0f, Mathematics::ToDegrees(Components::kMaxTerrainGrassBladeTilt));
+        bladeTilt->SetFixedDecimalPlaces(1);
 
-        AddComponentFloatRowWithDrag<Components::TerrainGrass>(
+        FloatField* bladeBend = AddComponentFloatRowWithDrag<Components::TerrainGrass>(
             grassSection, "Blade Bend (deg)", Mathematics::ToDegrees(grass->BladeBend), w, e, n,
             [](Components::TerrainGrass& u, float v) {
                 u.BladeBend = std::clamp(Mathematics::ToRadians(v), 0.0f, Components::kMaxTerrainGrassBladeBend);
@@ -1420,6 +1510,7 @@ void RegisterTerrainInspector()
             "How far a blade curves over its length under its own weight; the tip droops by 0.6 of "
             "this again. The wind bends it further. Each blade takes this plus or minus 40%",
             {}, 0.0f, Mathematics::ToDegrees(Components::kMaxTerrainGrassBladeBend));
+        bladeBend->SetFixedDecimalPlaces(1);
 
         AddComponentFloatRowWithDrag<Components::TerrainGrass>(
             grassSection, "Blade Twist (turns)", grass->BladeTwist, w, e, n,
@@ -1442,16 +1533,19 @@ void RegisterTerrainInspector()
             "point. 0 tapers from the root",
             {}, 0.0f, Components::kMaxTerrainGrassBladeTaperStart);
 
-        AddComponentFloatRowWithDrag<Components::TerrainGrass>(
-            grassSection, "Tuft Fan (deg per Clump Size)", Mathematics::ToDegrees(grass->TuftFan), w, e, n,
+        FloatField* tuftFan = AddComponentFloatRowWithDrag<Components::TerrainGrass>(
+            grassSection, "Tuft Fan (deg)", Mathematics::ToDegrees(grass->TuftFan), w, e, n,
+            ctx.Undo, "Change Tuft Fan",
             [](Components::TerrainGrass& u, float v) {
                 u.TuftFan = std::clamp(Mathematics::ToRadians(v), 0.0f, Components::kMaxTerrainGrassTuftFan);
                 TerrainGrass::ReconcileTerrainGrassPreset(u);
             },
+            Mathematics::ToDegrees(grass->TuftFan),
             "How far a blade leans away from the center of its tuft, in degrees for each Clump Size "
             "of distance from it, so a tuft opens like a fan with its outer blades lowest. 0 leaves "
             "no fan. Needs Clump Size above 0",
             {}, 0.0f, Mathematics::ToDegrees(Components::kMaxTerrainGrassTuftFan));
+        tuftFan->SetFixedDecimalPlaces(1);
 
         AddComponentFloatRowWithDrag<Components::TerrainGrass>(
             grassSection, "Clump Size", grass->ClumpSize, w, e, n,
@@ -1462,15 +1556,14 @@ void RegisterTerrainInspector()
             "Edge of a tuft in meters, on a coarse lattice whose blades share a height, a facing "
             "and a color. 0 or less turns clumping off and restores the plain field", {}, 0.0f, 8.0f);
 
-        AddGrassColorRow(grassSection, "Tip Color",
+        AddGrassColorRow(ctx, grassSection, "Tip Color",
             "The color at the tip of each blade, and so the main color of the field. A blade's own "
             "color is a gradient from Root Color at the root to this at the tip, over the full blade",
-            1, "Tip", w, e, n, ctx.OpenColorPickerWindow,
+            1, "Tip",
             // An Auto root follows the tip, so its swatch is redrawn with it.
             ctx.RequestInspectorRefresh);
 
-        AddGrassRootColorRow(grassSection, w, e, n, ctx.OpenColorPickerWindow,
-                             ctx.RequestInspectorRefresh);
+        AddGrassRootColorRow(ctx, grassSection);
 
         AddComponentFloatRowWithDrag<Components::TerrainGrass>(
             grassSection, "Hue Variation", grass->HueVariation, w, e, n,
@@ -1485,88 +1578,15 @@ void RegisterTerrainInspector()
             "ceiling is how much spread still reads as ONE plant: far enough up, neighboring "
             "blades read as two species mixed rather than one sward", {}, 0.0f, 1.0f);
 
-        // One two-thumb slider for the fade: the low thumb is Root Fade Start, the high thumb is
-        // Root Fade End, and each end's value sits on its side of the track. Both thumbs report
-        // through the same value callbacks, so one handler reads both ends off the slider and
-        // writes the pair.
-        {
-            UIElement* row = InspectorUI::AddRow(grassSection);
-            InspectorUI::AddLabel(row, "Root Fade",
-                     "Material look, not lighting: where the base of a blade changes from the color "
-                     "of its ground to the blade's own color. The ground color is one color per "
-                     "blade, the ground's average around its root. Below the low thumb the blade "
-                     "has the ground color; above the high thumb it has its own Root Color to Tip "
-                     "Color gradient, which always runs the full blade. A low thumb below 0 starts "
-                     "the change under the root. The lighting handover always runs the full blade");
-            UIElement* fieldContainer = InspectorUI::AddFieldContainer(row);
-            fieldContainer->AddClass("inspector-slider-with-value");
+        AddGrassRootFadeRow(grassSection, ctx, *grass);
 
-            auto makeValueLabel = [fieldContainer]() {
-                auto owned = std::make_unique<Label>();
-                Label* label = owned.get();
-                label->AddClass("inspector-range-value");
-                fieldContainer->AddChild(std::move(owned));
-                return label;
-            };
-
-            Label* startLabel = makeValueLabel();
-            auto sliderOwned = std::make_unique<Slider>();
-            Slider* fade = sliderOwned.get();
-            fade->AddClass("property-slider");
-            fade->SetMin(Components::kMinTerrainGrassRootFadeStart);
-            fade->SetMax(1.0f);
-            fade->SetShowValueBubble(false);
-            fieldContainer->AddChild(std::move(sliderOwned));
-            Label* endLabel = makeValueLabel();
-
-            auto applyFade = [w, e, n, fade, startLabel, endLabel](bool commit)
-            {
-                auto* comp = w->GetComponent<Components::TerrainGrass>(e);
-                if (!comp)
-                    return;
-                Components::TerrainGrass updated = *comp;
-                updated.RootFadeStart =
-                    std::clamp(fade->GetRangeStart(), Components::kMinTerrainGrassRootFadeStart,
-                               1.0f - Components::kMinTerrainGrassRootFadeSpan);
-                updated.RootFadeEnd = std::clamp(
-                    fade->GetValue(), updated.RootFadeStart + Components::kMinTerrainGrassRootFadeSpan,
-                    1.0f);
-                TerrainGrass::ReconcileTerrainGrassPreset(updated);
-                startLabel->SetText(FormatFixed(updated.RootFadeStart, 2));
-                endLabel->SetText(FormatFixed(updated.RootFadeEnd, 2));
-                if (commit)
-                    Editor::CommitComponentUpdate(w, e, n, updated);
-                else
-                    Editor::PreviewComponentUpdate(w, e, n, updated);
-            };
-            fade->SetRangeMode(true);
-            fade->SetRangeValues(grass->RootFadeStart, grass->RootFadeEnd);
-            startLabel->SetText(FormatFixed(grass->RootFadeStart, 2));
-            endLabel->SetText(FormatFixed(grass->RootFadeEnd, 2));
-            // Install the change callbacks only after the range is seeded, so the seeding
-            // notification cannot commit an undo entry every time the panel rebuilds.
-            fade->SetOnValueChanging([applyFade](const float&) { applyFade(false); });
-            fade->SetOnValueChanged([applyFade](const float&) { applyFade(true); });
-        }
-
-        // Authored in RADIANS on the component; degrees in the panel, because a heading is a
-        // compass reading and nobody drags one in radians.
-        AddComponentFloatRowWithDrag<Components::TerrainGrass>(
-            grassSection, "Wind Direction (deg)", Mathematics::ToDegrees(grass->WindDirection), w, e, n,
-            [](Components::TerrainGrass& u, float v) { u.WindDirection = Mathematics::ToRadians(v); },
-            "Wind heading in degrees", {}, -360.0f, 360.0f);
-
+        InspectorUI::AddInfoCard(grassSection, "Wind Volumes set the direction, speed and gusts. Without one, the air is still.");
         AddComponentFloatRowWithDrag<Components::TerrainGrass>(
             grassSection, "Wind Strength", grass->WindStrength, w, e, n,
             [](Components::TerrainGrass& u, float v) { u.WindStrength = std::max(0.0f, v); },
-            "How hard the wind pushes the blades: how far gusts lean them, how much they flutter, "
-            "and the light and dark waves gusts send across the field. 0 is a still meadow",
+            "How much grass bends and flutters in global wind. Set the wind on a Wind Volume. "
+            "Local drafts move the grass even when this is 0.",
             {}, 0.0f, 5.0f);
-
-        AddComponentFloatRowWithDrag<Components::TerrainGrass>(
-            grassSection, "Gust Speed", grass->WindGustSpeed, w, e, n,
-            [](Components::TerrainGrass& u, float v) { u.WindGustSpeed = std::max(0.0f, v); },
-            "Speed of the broad wind noise flow", {}, 0.0f, 8.0f);
 
         AddComponentFloatRowWithDrag<Components::TerrainGrass>(
             grassSection, "Canopy Shade", grass->CanopyShade, w, e, n,
@@ -1581,9 +1601,9 @@ void RegisterTerrainInspector()
             {}, 0.0f, TerrainGrass::kMaxGrassCanopyShade);
 
         AddGrassDarkenGroundRow(grassSection, *grass, w, e, n);
-        AddGrassColorRow(grassSection, "Soil Color",
+        AddGrassColorRow(ctx, grassSection, "Soil Color",
             "The color Darken Ground mixes the ground under the field toward",
-            3, "Soil", w, e, n, ctx.OpenColorPickerWindow, {});
+            3, "Soil", {});
 
         // Strength and colour in ONE row: the tint is meaningless without the term it tints, and
         // two rows for one effect is exactly the surface this pass exists to shrink.
@@ -1605,7 +1625,7 @@ void RegisterTerrainInspector()
             if (UIElement* field = backlight->GetParent())
             {
                 field->AddClass("inspector-grass-value-and-swatch");
-                AddGrassColorSwatch(field, 2, "Color", w, e, n, ctx.OpenColorPickerWindow);
+                AddGrassColorSwatch(ctx, field, 2, "Color");
             }
         }
 
@@ -1746,11 +1766,6 @@ void RegisterTerrainInspector()
             "Minimum grass texture mask weight", {}, 0.0f, 1.0f);
 
         AddComponentFloatRowWithDrag<Components::TerrainGrass>(
-            advanced, "Gust Scale", grass->WindGustScale, w, e, n,
-            [](Components::TerrainGrass& u, float v) { u.WindGustScale = std::max(0.0001f, v); },
-            "World-space scale for wind gust noise", {}, 0.001f, 1.0f);
-
-        AddComponentFloatRowWithDrag<Components::TerrainGrass>(
             advanced, "Resting Lean", grass->WindRestingLean, w, e, n,
             [](Components::TerrainGrass& u, float v) {
                 u.WindRestingLean = v;
@@ -1773,11 +1788,6 @@ void RegisterTerrainInspector()
                 TerrainGrass::ReconcileTerrainGrassPreset(u);
             },
             "Small high-frequency blade flutter speed", {}, 0.0f, 12.0f);
-
-        AddComponentFloatRowWithDrag<Components::TerrainGrass>(
-            advanced, "Wind Seed", grass->WindSeed, w, e, n,
-            [](Components::TerrainGrass& u, float v) { u.WindSeed = v; },
-            "Offset for procedural wind noise", {}, -1000.0f, 1000.0f);
 
         AddComponentFloatRowWithDrag<Components::TerrainGrass>(
             advanced, "Brightness", grass->Brightness, w, e, n,
@@ -1811,14 +1821,11 @@ void RegisterTerrainInspector()
             "ground's color; use 0 for a stylized field",
             {}, 0.0f, 1.0f);
 
-        AddComponentFloatRowWithDrag<Components::TerrainGrass>(
-            advanced, "Ground Tint Height", grass->GroundTintHeight, w, e, n,
-            [](Components::TerrainGrass& u, float v) {
-                u.GroundTintHeight = std::clamp(v, Components::kMinTerrainGrassGroundTintHeight, 1.0f);
-                TerrainGrass::ReconcileTerrainGrassPreset(u);
-            },
-            ReflectedTooltip(ECS::GetComponentTypeId<Components::TerrainGrass>(), "GroundTintHeight"), {},
-            Components::kMinTerrainGrassGroundTintHeight, 1.0f);
+        AddGrassHeightRow(advanced, ctx, *grass, "Light Blend Height", "LightBlendHeight",
+            &Components::TerrainGrass::LightBlendHeight, Components::kMinTerrainGrassLightBlendHeight);
+
+        AddGrassHeightRow(advanced, ctx, *grass, "Ground Tint Height", "GroundTintHeight",
+            &Components::TerrainGrass::GroundTintHeight, Components::kMinTerrainGrassGroundTintHeight);
         // The Root Color row and the Splat Root Color toggle rebuild the inspector, so the note
         // follows them.
         if (const std::string inactive = Editor::TerrainGrassVocabulary::GroundTintHeightInactiveNote(
@@ -1855,7 +1862,7 @@ void RegisterTerrainInspector()
             "Use the texture card mesh path instead of raw procedural blades");
 
         AddComponentFloatRowWithDrag<Components::TerrainGrass>(
-            texture, "cards / m² (at camera)", grass->TextureCardsPerSquareMeter, w, e, n,
+            texture, "Cards / m²", grass->TextureCardsPerSquareMeter, w, e, n,
             [](Components::TerrainGrass& u, float v) {
                 u.TextureCardsPerSquareMeter =
                     std::clamp(v, 0.0f, TerrainGrass::kGrassMaxBladesPerSquareMeter);

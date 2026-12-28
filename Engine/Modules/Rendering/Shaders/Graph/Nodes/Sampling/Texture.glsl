@@ -1,10 +1,12 @@
 // @category Sampling
 // @version 1
 
+#include "Includes/world_pattern.glsl"
+
 // @sgnode SampleTexture2D
 // @display "Sample Texture 2D"
 // @param tex "Texture" hint=texture2d
-// @param uv "UV" hint=uv default=vec2(0)
+// @param uv "UV" hint=uv
 // @out rgba RGBA
 // @out rgb RGB
 // @out r R
@@ -92,7 +94,7 @@ vec3 SG_TriplanarWeights(vec3 normalWS, float sharpness)
 // @display "Triplanar Sample"
 // @param tex "Texture" hint=texture2d
 // @param positionWS "Position (WS)" hint=position
-// @param weights "Weights"
+// @param weights "Weights" default=vec3(0, 1, 0)
 // @param tiling "Tiling" default=1
 // @out rgb RGB
 // @stage fragment
@@ -117,6 +119,43 @@ void SG_TriplanarSample(GE_MaterialTexture tex, vec3 positionWS, vec3 weights, f
     vec3 cY = texture(tex, uvY).rgb;
     vec3 cZ = texture(tex, uvZ).rgb;
     rgb = cX * weights.x + cY * weights.y + cZ * weights.z;
+}
+#endif
+
+// The three projected UVs of a position relative to the render origin of `originSector`. The pattern coordinate of
+// that sector keeps them on the world pattern at any distance; in sector (0,0,0) it is zero.
+void SG_TriplanarAnchoredUvs(vec3 positionRel, ivec3 originSector, float tiling, out vec2 uvX, out vec2 uvY,
+                             out vec2 uvZ)
+{
+    uvX = positionRel.zy * tiling;
+    uvY = positionRel.xz * tiling;
+    uvZ = positionRel.xy * tiling;
+    if (any(notEqual(originSector, ivec3(0))))
+    {
+        vec3 originPhase = GE_SectorOriginPatternCoordinate3(originSector, tiling);
+        uvX += originPhase.zy;
+        uvY += originPhase.xz;
+        uvZ += originPhase.xy;
+    }
+}
+
+// Triplanar Sample of a position relative to the render origin of `originSector`. Not a node: the graph compiler
+// calls it for a Triplanar Texture node whose position is unconnected.
+void SG_TriplanarSampleAnchored(sampler2D tex, vec3 positionRel, ivec3 originSector, vec3 weights, float tiling,
+                                out vec3 rgb)
+{
+    vec2 uvX, uvY, uvZ;
+    SG_TriplanarAnchoredUvs(positionRel, originSector, tiling, uvX, uvY, uvZ);
+    rgb = texture(tex, uvX).rgb * weights.x + texture(tex, uvY).rgb * weights.y + texture(tex, uvZ).rgb * weights.z;
+}
+
+#ifdef GE_MATERIAL_TEXTURE_DEFINED
+void SG_TriplanarSampleAnchored(GE_MaterialTexture tex, vec3 positionRel, ivec3 originSector, vec3 weights,
+                                float tiling, out vec3 rgb)
+{
+    vec2 uvX, uvY, uvZ;
+    SG_TriplanarAnchoredUvs(positionRel, originSector, tiling, uvX, uvY, uvZ);
+    rgb = texture(tex, uvX).rgb * weights.x + texture(tex, uvY).rgb * weights.y + texture(tex, uvZ).rgb * weights.z;
 }
 #endif
 

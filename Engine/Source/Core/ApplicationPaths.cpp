@@ -1,5 +1,7 @@
 #include "Core/ApplicationPaths.h"
+#include "FileSystem/Content/ContentSources.h"
 #include "Logger/Logger.h"
+#include "Platform/Environment.h"
 #include "Types/PathUtils.h"
 #if defined(__EMSCRIPTEN__)
 #include "Platform/WebPersistentStorage.h"
@@ -8,6 +10,7 @@
 #include <cstdlib> // getenv
 #include <cstring>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -130,7 +133,7 @@ std::filesystem::path ApplicationPaths::GetExecutableDirectory()
     cachedPath = exePath.parent_path();
 #endif
 
-    Logger::Log::Debug("Executable directory: {}", cachedPath.string());
+    Logger::Log::Debug("Executable directory: {}", PathToUtf8(cachedPath));
     return cachedPath;
 }
 
@@ -156,6 +159,15 @@ std::filesystem::path ApplicationPaths::GetInstallAssetsRoot()
     // later call is a copy of the answer.
     static const std::filesystem::path installAssetsRoot = InstallAssetsRootFor(GetExecutableDirectory());
     return installAssetsRoot;
+}
+
+std::filesystem::path ApplicationPaths::FindInstalledShaderFolder(const std::filesystem::path& folder,
+                                                                  const std::filesystem::path& file)
+{
+    std::filesystem::path shaderFolder = GetInstallAssetsRoot() / "Shaders" / folder;
+    if (!FileSystem::ContentOrDiskHasFile(shaderFolder / file))
+        return {};
+    return shaderFolder;
 }
 
 std::filesystem::path ApplicationPaths::InstallAssetsRootFor(const std::filesystem::path& executableDirectory)
@@ -190,7 +202,7 @@ std::filesystem::path ApplicationPaths::GetScriptsAssemblyDirectory()
     std::filesystem::create_directories(outDir, ec);
     if (ec)
     {
-        Logger::Log::Warning("Failed to create scripts assembly output directory: {} - {}", outDir.string(), ec.message());
+        Logger::Log::Warning("Failed to create scripts assembly output directory: {} - {}", PathToUtf8(outDir), ec.message());
     }
 
     return outDir;
@@ -241,9 +253,9 @@ void ApplicationPaths::EnsureWorkingDirectoryMatches(const std::filesystem::path
     Logger::Log::Info("Working directory mismatch detected:");
     if (!current.empty())
     {
-        Logger::Log::Info("  Current: {}", current.string());
+        Logger::Log::Info("  Current: {}", PathToUtf8(current));
     }
-    Logger::Log::Info("  Desired: {}", target.string());
+    Logger::Log::Info("  Desired: {}", PathToUtf8(target));
     Logger::Log::Info("Setting working directory to match desired location...");
 
     fs::current_path(target, ec);
@@ -253,7 +265,7 @@ void ApplicationPaths::EnsureWorkingDirectoryMatches(const std::filesystem::path
     }
     else
     {
-        Logger::Log::Info("✅ Working directory updated to: {}", target.string());
+        Logger::Log::Info("Working directory updated to: {}", PathToUtf8(target));
     }
 }
 
@@ -300,10 +312,10 @@ std::filesystem::path ApplicationPaths::GetUserCacheDirectory()
     return WebPersistentDir(Platform::Web::kUserCacheDir);
 #elif defined(_WIN32)
     // Prefer LocalAppData for caches (non-roaming). Fall back to AppData if needed.
-    if (const char* p = std::getenv("LOCALAPPDATA"); p && *p)
-        return NormalizeUserDir(fs::path(p));
-    if (const char* p = std::getenv("APPDATA"); p && *p)
-        return NormalizeUserDir(fs::path(p));
+    if (const std::optional<fs::path> p = Platform::EnvironmentPath("LOCALAPPDATA"))
+        return NormalizeUserDir(*p);
+    if (const std::optional<fs::path> p = Platform::EnvironmentPath("APPDATA"))
+        return NormalizeUserDir(*p);
     return NormalizeUserDir(fs::temp_directory_path(ec));
 #elif defined(__APPLE__)
     if (const char* home = std::getenv("HOME"); home && *home)
@@ -327,10 +339,10 @@ std::filesystem::path ApplicationPaths::GetUserDataDirectory()
     return WebPersistentDir(Platform::Web::kUserDataDir);
 #elif defined(_WIN32)
     // Prefer roaming AppData for user data/settings. Fall back to LocalAppData.
-    if (const char* p = std::getenv("APPDATA"); p && *p)
-        return NormalizeUserDir(fs::path(p));
-    if (const char* p = std::getenv("LOCALAPPDATA"); p && *p)
-        return NormalizeUserDir(fs::path(p));
+    if (const std::optional<fs::path> p = Platform::EnvironmentPath("APPDATA"))
+        return NormalizeUserDir(*p);
+    if (const std::optional<fs::path> p = Platform::EnvironmentPath("LOCALAPPDATA"))
+        return NormalizeUserDir(*p);
     return NormalizeUserDir(fs::temp_directory_path(ec));
 #elif defined(__APPLE__)
     if (const char* home = std::getenv("HOME"); home && *home)
@@ -366,9 +378,9 @@ std::filesystem::path ApplicationPaths::GetUserDocumentsDirectory()
     }
 
     // Fallback: %USERPROFILE%\\Documents
-    if (const char* profile = std::getenv("USERPROFILE"); profile && *profile)
+    if (const std::optional<fs::path> profile = Platform::EnvironmentPath("USERPROFILE"))
     {
-        return NormalizeUserDir(fs::path(profile) / "Documents");
+        return NormalizeUserDir(*profile / "Documents");
     }
     return NormalizeUserDir(fs::temp_directory_path(ec));
 #elif defined(__APPLE__)
@@ -452,7 +464,7 @@ std::filesystem::path ApplicationPaths::GetUserDocumentsDirectory()
 #endif
 }
 
-std::string ApplicationPaths::SanitizeForFolderName(std::string_view name)
+std::string ApplicationPaths::ReplaceRefusedNameCharacters(std::string_view name)
 {
     auto isBad = [](unsigned char c) -> bool
     {
@@ -486,6 +498,12 @@ std::string ApplicationPaths::SanitizeForFolderName(std::string_view name)
         }
         out.push_back(ch);
     }
+    return out;
+}
+
+std::string ApplicationPaths::SanitizeForFolderName(std::string_view name)
+{
+    std::string out = ReplaceRefusedNameCharacters(name);
 
     // Trim leading/trailing spaces.
     size_t start = 0;

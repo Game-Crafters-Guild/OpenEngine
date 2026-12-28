@@ -12,8 +12,8 @@
 
 namespace GameEngine::Tests
 {
-// An interval shorter than this is not measured: a run keeps the load read before it, a tail joins the window before
-// it. The machine counters move in ticks of 10 to 15.6 ms on each hardware thread.
+// An interval shorter than this is not measured: the judge waits for this time after a short run, a tail joins the
+// window before it. The machine counters move in ticks of 10 to 15.6 ms on each hardware thread.
 constexpr double kShortestMeasuredSeconds = 0.25;
 // The length of a window of the other processes' load; one compile step of a build keeps a core busy for longer. A
 // window is off by under one counter tick on each hardware thread plus its two samples' ReadGap, over its length, so on

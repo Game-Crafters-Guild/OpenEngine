@@ -15,6 +15,12 @@
 namespace GameEngine::TerrainECS
 {
 
+BakeBandRegion UnionOf(const BakeBandRegion& a, const BakeBandRegion& b)
+{
+    return BakeBandRegion{std::min(a.MinX, b.MinX), std::min(a.MinZ, b.MinZ), std::max(a.MaxX, b.MaxX),
+                          std::max(a.MaxZ, b.MaxZ)};
+}
+
 int32 AxisSample(float32 value, float32 origin, float32 size, uint32 samples, bool roundUp)
 {
     const float32 sample = Math::Clamp01((value - origin) / size) * (samples - 1);
@@ -101,6 +107,77 @@ void FillExactGridAxes(float32 originX, float32 originZ, float32 sizeX, float32 
         return;
     outX = ExactGridPositions(exactOrigin.X, sizeX / static_cast<float32>(width - 1u), width);
     outZ = ExactGridPositions(exactOrigin.Z, sizeZ / static_cast<float32>(height - 1u), height);
+}
+
+namespace
+{
+
+// The samples of one rect in one cell of the grid.
+struct CellPart
+{
+    int32 CellZ = 0;
+    int32 CellX = 0;
+    BakeBandRegion Samples;
+};
+
+std::vector<CellPart> PartsByCell(const std::vector<BakeBandRegion>& rects, int32 cellSamples)
+{
+    std::vector<CellPart> parts;
+    for (const BakeBandRegion& rect : rects)
+        for (int32 cellZ = rect.MinZ / cellSamples; cellZ <= rect.MaxZ / cellSamples; ++cellZ)
+            for (int32 cellX = rect.MinX / cellSamples; cellX <= rect.MaxX / cellSamples; ++cellX)
+            {
+                const int32 firstX = cellX * cellSamples;
+                const int32 firstZ = cellZ * cellSamples;
+                parts.push_back(CellPart{cellZ, cellX,
+                                         BakeBandRegion{std::max(rect.MinX, firstX), std::max(rect.MinZ, firstZ),
+                                                        std::min(rect.MaxX, firstX + cellSamples - 1),
+                                                        std::min(rect.MaxZ, firstZ + cellSamples - 1)}});
+            }
+    std::sort(parts.begin(), parts.end(), [](const CellPart& a, const CellPart& b) {
+        return a.CellZ != b.CellZ ? a.CellZ < b.CellZ : a.CellX < b.CellX;
+    });
+    return parts;
+}
+
+} // namespace
+
+void MakeDisjointRects(std::vector<BakeBandRegion>& rects, int32 cellSamples)
+{
+    assert(cellSamples > 0);
+    if (rects.size() < 2)
+        return;
+    const std::vector<CellPart> parts = PartsByCell(rects, cellSamples);
+    rects.clear();
+    // The rects that end in the cell row above, which a run of the same columns can go on from.
+    std::size_t aboveFirst = 0;
+    std::size_t aboveLast = 0;
+    for (std::size_t first = 0; first < parts.size();)
+    {
+        const std::size_t rowFirst = rects.size();
+        const int32 cellZ = parts[first].CellZ;
+        while (first < parts.size() && parts[first].CellZ == cellZ)
+        {
+            // A run's bounds stay inside its cells, so two runs share no sample.
+            BakeBandRegion run = parts[first].Samples;
+            std::size_t next = first + 1u;
+            for (; next < parts.size() && parts[next].CellZ == cellZ && parts[next].CellX <= parts[next - 1u].CellX + 1;
+                 ++next)
+                run = UnionOf(run, parts[next].Samples);
+            first = next;
+            for (std::size_t above = aboveFirst; above < aboveLast; ++above)
+                if (rects[above].MinX == run.MinX && rects[above].MaxX == run.MaxX && rects[above].MaxZ + 1 == run.MinZ)
+                {
+                    run.MinZ = rects[above].MinZ;
+                    rects[above].MaxZ = rects[above].MinZ - 1; // empty: it goes on in `run`
+                    break;
+                }
+            rects.push_back(run);
+        }
+        aboveFirst = rowFirst;
+        aboveLast = rects.size();
+    }
+    std::erase_if(rects, [](const BakeBandRegion& rect) { return rect.MaxZ < rect.MinZ; });
 }
 
 int32 SplatBandRows(uint32 boxRadius)

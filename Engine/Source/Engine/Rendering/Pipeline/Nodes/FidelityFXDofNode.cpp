@@ -1,6 +1,5 @@
 #include "Engine/Rendering/Pipeline/Nodes/FidelityFXDofNode.h"
 
-#include "Engine/Rendering/Pipeline/Nodes/PipelineNodeUtils.h"
 #include "Engine/Rendering/Pipeline/PipelineResourceNames.h"
 #include "Engine/Rendering/Pipeline/RenderPipeline.h"
 #include "Engine/Rendering/PostProcessSettings.h"
@@ -97,7 +96,12 @@ void FidelityFXDofNode::Declare(RenderPipelineInstance& instance,
     if (!instance.GetRenderServices().IsPackageAvailable(m_RequiredPackage))
         return;
     if (auto* device = instance.GetRenderServices().GetDevice())
+    {
         LoadShaders(device);
+        // The texture service owns the sampler: the node never destroys it.
+        if (!m_LinearSampler.IsValid())
+            m_LinearSampler = instance.GetRenderServices().Textures().GetSampler(SamplerPreset::LinearClamp);
+    }
 }
 
 void FidelityFXDofNode::DeclareForView(ViewDeclare& d)
@@ -147,6 +151,9 @@ void FidelityFXDofNode::DeclareForView(ViewDeclare& d)
         d.PublishTexture(m_OutputKey, source);
         return;
     }
+    // Only a game view has the lens of a camera that a person sets.
+    if (settings.DofIntensity > 0.0f && d.View.purpose == ViewPurpose::Game)
+        d.Services.Spine().UndrawnEffects().ReportLensBlur(settings.LargestLensBlur());
 
     const uint32_t halfW = (width + 1u) / 2u;
     const uint32_t halfH = (height + 1u) / 2u;
@@ -198,6 +205,7 @@ void FidelityFXDofNode::DeclareForView(ViewDeclare& d)
         d.PassName(".Prepare").c_str(), PassPhase::kPostProcess,
         [&](RenderGraph::RGPassBuilder& p)
         {
+            p.RequestAsyncCompute();
             p.Read(source, RenderGraph::RGTextureRead::Sampled);
             p.Read(depth, RenderGraph::RGTextureRead::Sampled);
             p.Write(half, RenderGraph::RGTextureWrite::Storage);
@@ -214,9 +222,9 @@ void FidelityFXDofNode::DeclareForView(ViewDeclare& d)
             NamedDescriptorWriter wd(dev, ds, *stage.Meta, 0);
             wd.AddCombinedImageSampler("uSceneColor", src, m_LinearSampler)
               .AddCombinedImageSampler("uDepth", dep, m_LinearSampler)
-              .AddUniformBuffer("ViewParams", viewParams.Buffer, viewParams.Offset, viewParams.Size);
+              .AddUniformBuffer("ViewParams", viewParams.Buffer, viewParams.Offset, viewParams.Size)
+              .AddStorageImage("uHalfColorCoc", dst);
             wd.Flush();
-            Detail::BindStorageImageByName(dev, ds, *stage.Meta, "uHalfColorCoc", dst);
             auto pipe = ctx.GetOrCreatePipelineVariant(stage.Pipeline); if (!pipe.IsValid()) return;
             cl->SetPipeline(pipe); WriteDofPushConstants(stage.Meta.get(), cl, settings);
             cl->BindDescriptorSet(0, ds, pipe); cl->Dispatch(halfGX, halfGY, 1);
@@ -226,15 +234,14 @@ void FidelityFXDofNode::DeclareForView(ViewDeclare& d)
     d.Frame.AddComputePass(
         d.PassName(".Tile").c_str(), PassPhase::kPostProcess,
         [&](RenderGraph::RGPassBuilder& p)
-        { p.Read(half, RenderGraph::RGTextureRead::Sampled); p.Write(tile, RenderGraph::RGTextureWrite::Storage); },
+        { p.RequestAsyncCompute(); p.Read(half, RenderGraph::RGTextureRead::Sampled); p.Write(tile, RenderGraph::RGTextureWrite::Storage); },
         [this, half, tile, tileW, tileH](RenderGraph::RGContext& ctx)
         {
             auto* dev = ctx.GetDevice(); auto* cl = ctx.Cmd; if (!dev || !cl) return;
             const auto src = ctx.GetTexture(half), dst = ctx.GetTexture(tile); if (!src.IsValid() || !dst.IsValid()) return;
             const auto& stage = m_Stages[1]; DescriptorSetDesc dd{}; dd.layout = stage.Set0; dd.transient = true; dd.debugName = "FidelityFXDoF.Tile.Set0";
             auto ds = dev->CreateDescriptorSet(dd); NamedDescriptorWriter wd(dev, ds, *stage.Meta, 0);
-            wd.AddCombinedImageSampler("uHalfColorCoc", src, m_LinearSampler); wd.Flush();
-            Detail::BindStorageImageByName(dev, ds, *stage.Meta, "uTileCoc", dst);
+            wd.AddCombinedImageSampler("uHalfColorCoc", src, m_LinearSampler).AddStorageImage("uTileCoc", dst); wd.Flush();
             auto pipe = ctx.GetOrCreatePipelineVariant(stage.Pipeline); if (!pipe.IsValid()) return;
             cl->SetPipeline(pipe); cl->BindDescriptorSet(0, ds, pipe); cl->Dispatch(tileW, tileH, 1);
         });
@@ -243,15 +250,14 @@ void FidelityFXDofNode::DeclareForView(ViewDeclare& d)
     d.Frame.AddComputePass(
         d.PassName(".Dilate").c_str(), PassPhase::kPostProcess,
         [&](RenderGraph::RGPassBuilder& p)
-        { p.Read(tile, RenderGraph::RGTextureRead::Sampled); p.Write(dilated, RenderGraph::RGTextureWrite::Storage); },
+        { p.RequestAsyncCompute(); p.Read(tile, RenderGraph::RGTextureRead::Sampled); p.Write(dilated, RenderGraph::RGTextureWrite::Storage); },
         [this, tile, dilated, settings, tileGX, tileGY](RenderGraph::RGContext& ctx)
         {
             auto* dev = ctx.GetDevice(); auto* cl = ctx.Cmd; if (!dev || !cl) return;
             const auto src = ctx.GetTexture(tile), dst = ctx.GetTexture(dilated); if (!src.IsValid() || !dst.IsValid()) return;
             const auto& stage = m_Stages[2]; DescriptorSetDesc dd{}; dd.layout = stage.Set0; dd.transient = true; dd.debugName = "FidelityFXDoF.Dilate.Set0";
             auto ds = dev->CreateDescriptorSet(dd); NamedDescriptorWriter wd(dev, ds, *stage.Meta, 0);
-            wd.AddCombinedImageSampler("uTileCoc", src, m_LinearSampler); wd.Flush();
-            Detail::BindStorageImageByName(dev, ds, *stage.Meta, "uDilatedCoc", dst);
+            wd.AddCombinedImageSampler("uTileCoc", src, m_LinearSampler).AddStorageImage("uDilatedCoc", dst); wd.Flush();
             auto pipe = ctx.GetOrCreatePipelineVariant(stage.Pipeline); if (!pipe.IsValid()) return;
             cl->SetPipeline(pipe); WriteDofPushConstants(stage.Meta.get(), cl, settings);
             cl->BindDescriptorSet(0, ds, pipe); cl->Dispatch(tileGX, tileGY, 1);
@@ -262,6 +268,7 @@ void FidelityFXDofNode::DeclareForView(ViewDeclare& d)
         d.PassName(".Blur").c_str(), PassPhase::kPostProcess,
         [&](RenderGraph::RGPassBuilder& p)
         {
+            p.RequestAsyncCompute();
             p.Read(half, RenderGraph::RGTextureRead::Sampled); p.Read(dilated, RenderGraph::RGTextureRead::Sampled);
             if (exposure.Graph.IsValid()) p.Read(exposure.Graph, RenderGraph::RGBufferRead::Storage);
             p.Write(nearField, RenderGraph::RGTextureWrite::Storage); p.Write(farField, RenderGraph::RGTextureWrite::Storage);
@@ -275,9 +282,10 @@ void FidelityFXDofNode::DeclareForView(ViewDeclare& d)
             auto ds = dev->CreateDescriptorSet(dd); NamedDescriptorWriter wd(dev, ds, *stage.Meta, 0);
             wd.AddCombinedImageSampler("uHalfColorCoc", src, m_LinearSampler)
               .AddCombinedImageSampler("uDilatedCoc", tiles, m_LinearSampler)
-              .AddStorageBuffer("uExposure", exposure.Buffer, exposure.Offset, exposure.Size); wd.Flush();
-            Detail::BindStorageImageByName(dev, ds, *stage.Meta, "uNearField", nearTex);
-            Detail::BindStorageImageByName(dev, ds, *stage.Meta, "uFarField", farTex);
+              .AddStorageBuffer("uExposure", exposure.Buffer, exposure.Offset, exposure.Size)
+              .AddStorageImage("uNearField", nearTex)
+              .AddStorageImage("uFarField", farTex);
+            wd.Flush();
             auto pipe = ctx.GetOrCreatePipelineVariant(stage.Pipeline); if (!pipe.IsValid()) return;
             cl->SetPipeline(pipe); WriteDofPushConstants(stage.Meta.get(), cl, settings);
             cl->BindDescriptorSet(0, ds, pipe); cl->Dispatch(halfGX, halfGY, 1);
@@ -288,6 +296,7 @@ void FidelityFXDofNode::DeclareForView(ViewDeclare& d)
         d.PassName(".Composite").c_str(), PassPhase::kPostProcess,
         [&](RenderGraph::RGPassBuilder& p)
         {
+            p.RequestAsyncCompute();
             p.Read(source, RenderGraph::RGTextureRead::Sampled); p.Read(depth, RenderGraph::RGTextureRead::Sampled);
             p.Read(nearField, RenderGraph::RGTextureRead::Sampled); p.Read(farField, RenderGraph::RGTextureRead::Sampled);
             if (exposure.Graph.IsValid()) p.Read(exposure.Graph, RenderGraph::RGBufferRead::Storage);
@@ -305,8 +314,9 @@ void FidelityFXDofNode::DeclareForView(ViewDeclare& d)
               .AddCombinedImageSampler("uNearField", nearTex, m_LinearSampler)
               .AddCombinedImageSampler("uFarField", farTex, m_LinearSampler)
               .AddUniformBuffer("ViewParams", viewParams.Buffer, viewParams.Offset, viewParams.Size)
-              .AddStorageBuffer("uExposure", exposure.Buffer, exposure.Offset, exposure.Size);
-            wd.Flush(); Detail::BindStorageImageByName(dev, ds, *stage.Meta, "uOutput", dst);
+              .AddStorageBuffer("uExposure", exposure.Buffer, exposure.Offset, exposure.Size)
+              .AddStorageImage("uOutput", dst);
+            wd.Flush();
             auto pipe = ctx.GetOrCreatePipelineVariant(stage.Pipeline); if (!pipe.IsValid()) return;
             cl->SetPipeline(pipe); WriteDofPushConstants(stage.Meta.get(), cl, settings);
             cl->BindDescriptorSet(0, ds, pipe); cl->Dispatch(fullGX, fullGY, 1);
@@ -325,9 +335,8 @@ void FidelityFXDofNode::LoadShaders(IDevice* device)
         // filtering sampler; binding an R32F view to a Float layout needs
         // WebGPU's float32-filterable feature. Without it the bind fails and an
         // invalid pass poisons the shared per-frame encoder — decline instead,
-        // the same way SSSR and GTAO do.
-        LOG_INFO("FidelityFXDofNode: depth of field needs float32-filterable, which this "
-                 "adapter lacks; the effect stays inactive.");
+        // the same way SSSR and GTAO do. Pipeline::UndrawnEffects says so when
+        // a scene has it on.
         return;
     }
     static constexpr const char* kPaths[] = {
@@ -373,9 +382,6 @@ void FidelityFXDofNode::LoadShaders(IDevice* device)
         }
         stage.Pipeline = device->InternComputePipeline(std::move(desc));
     }
-    if (!m_LinearSampler.IsValid())
-        m_LinearSampler = device->CreateSampler(
-            SamplerDesc::MaterialLinearClamp("FidelityFXDoF.LinearClamp"));
 }
 
 } // namespace GameEngine::Engine::Renderer::Pipeline::Nodes

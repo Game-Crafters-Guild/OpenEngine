@@ -1,0 +1,75 @@
+#version 450
+
+// Test-only device coverage for the texture coordinates of the shipped triplanar surface (Surfaces/triplanar_pbr.glsl).
+// The material sample returns its own UV, so with a normal along one axis the base color is the UV of that axis's
+// projection: +X gives uvX, +Y gives uvY, +Z gives uvZ.
+#extension GL_GOOGLE_include_directive : require
+#define GE_COMPAT_PROFILE
+#include "Includes/storage_access.glsl"
+#include "Includes/surface_io.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct TriplanarProbeCase
+{
+    vec4 positionWS;    // xyz: the fragment's 32-bit world position
+    vec4 positionRelWS; // xyz: the position relative to the origin of originSector
+    vec4 normalWS;      // xyz: the geometric normal
+    ivec4 originSector; // xyz: the sector of the pass's render origin
+    vec4 tiling;        // x: top, y: side, z: bottom, in tiles per meter
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer CasesIn
+{
+    TriplanarProbeCase cases[];
+};
+
+layout(std430, set = 0, binding = 1) GE_STORAGE_WRITEONLY buffer ResultsOut
+{
+    vec4 resultsOut[]; // xy: the projected UV; w: 1 marks a write
+};
+
+// The adapter-side names that the surface reads.
+struct TriplanarProbeMaterial
+{
+    vec4 uBaseColor;
+    vec4 uParams22;
+    vec4 uParams23;
+    vec4 uParams24;
+};
+TriplanarProbeMaterial Mat;
+vec4 ge_mipBiasParams;
+ivec3 ge_ProbeOriginSector;
+
+ivec3 GE_SurfaceOriginSector()
+{
+    return ge_ProbeOriginSector;
+}
+
+vec4 ge_CompatSampleSlot(uint slot, vec2 uv, float bias)
+{
+    return vec4(uv, 0.0, 1.0);
+}
+
+#include "Surfaces/triplanar_pbr.glsl"
+
+void main()
+{
+    const uint caseIndex = gl_GlobalInvocationID.x;
+    if (caseIndex >= uint(cases.length()))
+        return;
+    const TriplanarProbeCase probeCase = cases[caseIndex];
+    Mat.uBaseColor = vec4(1.0);
+    Mat.uParams22 = vec4(probeCase.tiling.xyz, 0.0);
+    Mat.uParams23 = vec4(0.0);
+    Mat.uParams24 = vec4(0.5, 0.5, 0.5, 0.0);
+    ge_mipBiasParams = vec4(0.0);
+    ge_ProbeOriginSector = probeCase.originSector.xyz;
+
+    SurfaceInput surfaceInput;
+    surfaceInput.normalWS = probeCase.normalWS.xyz;
+    surfaceInput.positionWS = probeCase.positionWS.xyz;
+    surfaceInput.positionRelWS = probeCase.positionRelWS.xyz;
+    surfaceInput.vertexColor = vec4(1.0);
+    resultsOut[caseIndex] = vec4(EvaluateSurface(surfaceInput).baseColor.xy, 0.0, 1.0);
+}

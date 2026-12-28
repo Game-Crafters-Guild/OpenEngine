@@ -36,10 +36,11 @@ void SplineExtractionSystem::Update(ECS::World& world, float32 /*deltaTime*/)
                 return;
             }
 
-            // Rebuild cache if dirty.
+            // Rebuild cache if dirty. A spline that fell below two points too: its cache empties, and the edit
+            // epoch tells the readers that keep what they built from it.
             const SplineHandle handle(comp.SplineDataIndex, comp.SplineDataGeneration);
             auto* data = service->GetSplineData(handle);
-            if (data && data->Dirty && data->IsValid())
+            if (data && data->Dirty)
                 service->RebuildCache(handle);
         });
 
@@ -51,6 +52,8 @@ void SplineExtractionSystem::Update(ECS::World& world, float32 /*deltaTime*/)
         const SplineHandle handle = service->CreateSpline();
         comp->SplineDataIndex = handle.Index();
         comp->SplineDataGeneration = handle.Generation();
+        // A write through the pointer runs no set hook.
+        service->Claim(handle, {world.GetWorldId(), entity});
     }
 }
 

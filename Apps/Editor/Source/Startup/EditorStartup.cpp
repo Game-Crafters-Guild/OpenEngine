@@ -14,7 +14,7 @@ GameEngine::ApplicationConfig BuildEditorApplicationConfig(const EditorCommandLi
 
     if (editorArgs.projectRoot.has_value())
     {
-        config.WorkspaceDirectory = editorArgs.projectRoot->string();
+        config.WorkspaceDirectory = *editorArgs.projectRoot;
     }
     else
     {
@@ -23,7 +23,7 @@ GameEngine::ApplicationConfig BuildEditorApplicationConfig(const EditorCommandLi
         // app and make the next build fail code signing. The default project root
         // is user-writable on every platform and is already the path advertised by
         // the editor's project picker.
-        config.WorkspaceDirectory = GameEngine::Editor::GetEditorGlobalPaths().defaultProjectRoot.string();
+        config.WorkspaceDirectory = GameEngine::Editor::GetEditorGlobalPaths().defaultProjectRoot;
         config.WorkspaceDirectoryIsFallback = true;
     }
 

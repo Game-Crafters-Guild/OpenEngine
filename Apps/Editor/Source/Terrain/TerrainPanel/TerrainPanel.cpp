@@ -11,6 +11,7 @@
 #include "Editor/Registries/EditorPanelRegistry.h"
 #include "EditorPanelIds.h"
 #include "Terrain/TerrainPanel/TerrainModifierRow.h"
+#include "TerrainECS/FlattenWall/FlattenWall.h"
 #include "TerrainECS/ModifierStack/TerrainModifierStack.h"
 #include "TerrainECS/TerrainModifierSystem.h"
 #include "Types/StringId.h"
@@ -61,7 +62,8 @@ TerrainPanelServices EditorTerrainPanelServices(UndoRedoService* undo, EditorCha
     services.Notifications = notifications;
     services.World = []() { return EngineCore::GetInstance().GetPrimaryWorld(); };
     services.SelectedEntity = &LastSelectedEntity;
-    services.BakeRevision = []() { return TerrainECS::TerrainModifierSystem::GetGatherCount(); };
+    services.BakeRevision = &TerrainECS::TerrainModifierSystem::GetGatherCount;
+    services.WallRevision = &TerrainECS::FlattenWallRevision;
     services.Select = [](ECS::EntityHandle entity, bool frame) {
         if (const EditorUI::EntityLinkActions& actions = EditorUI::EditorEntityLinkActions(); actions.Select)
             actions.Select(entity, frame);
@@ -234,6 +236,9 @@ void TerrainPanel::Refresh()
         m_ShownBakeRevision = revision;
         m_Dirty = true;
     }
+    const uint64 wallRevision = m_Services.WallRevision ? m_Services.WallRevision() : 0;
+    const bool wallsChanged = wallRevision != m_ShownWallRevision;
+    m_ShownWallRevision = wallRevision;
     const ECS::EntityHandle selected = m_Services.SelectedEntity ? m_Services.SelectedEntity() : ECS::EntityHandle{};
     const bool selectionChanged = selected != m_LastSelected;
     m_LastSelected = selected;
@@ -250,6 +255,8 @@ void TerrainPanel::Refresh()
     }
     if (selectionChanged)
         ShowSelection();
+    else if (wallsChanged)
+        RebindRows();
 }
 
 void TerrainPanel::PickTerrain(int index)
@@ -364,6 +371,19 @@ void TerrainPanel::ShowSelection()
     m_Selection->SetSelection(lines, lines.empty() ? 0 : lines.front());
     if (ListView* list = m_List.Get())
         list->RefreshFromProvider();
+}
+
+void TerrainPanel::RebindRows()
+{
+    GE_CPU_PROFILE_SCOPE("TerrainPanel.RebindRows");
+    ListView* list = m_List.Get();
+    if (!list)
+        return;
+    // The list keeps its scroll, its hover and its selection: each bound row shows its own line again.
+    list->ForEachVisibleCell([this](UIElement* row) {
+        if (const int* index = m_BoundLines.Find(static_cast<const TerrainModifierRow*>(row)))
+            BindRow(row, *index);
+    });
 }
 
 void TerrainPanel::SelectRow(ListId id, bool frame)

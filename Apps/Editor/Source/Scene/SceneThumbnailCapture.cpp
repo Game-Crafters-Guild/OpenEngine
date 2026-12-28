@@ -5,8 +5,10 @@
 #include "Engine/Rendering/ViewReadbackUtils.h"
 #include "Image/Encode.h"
 #include "Logger/Logger.h"
+#include "Thumbnails/ThumbnailService.h"
 #include "Core/Engine.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <cmath>
@@ -117,53 +119,52 @@ void SceneThumbnailCapture::CommitResult(const Rendering::ViewReadbackResult& re
     if (ec)
         return;
 
-    // Name the file by hashing the scene path — same convention as VideoThumbnailHandler.
-    const std::size_t h = std::hash<std::string>{}(capturePath.string());
-    const std::filesystem::path cachePath = projectPaths.thumbnailsRoot /
-        ("scenethumb_" + std::to_string(h) + ".png");
+    const std::filesystem::path cachePath =
+        projectPaths.thumbnailsRoot / ThumbnailService::MakeSceneCacheFileName(capturePath);
 
-    const std::string cachePathStr = cachePath.generic_string();
+    // The cache path goes to the UI's image loader as UTF-8 text; the files are written by path.
+    const std::string cachePathText = PathToUtf8(cachePath);
     // Fixed-name project-card thumbnail: the picker reads this with a single
     // exists() (no directory walk), so it shows on web and always reflects the
     // latest load/save capture.
-    const std::string cardPathStr = (projectPaths.thumbnailsRoot / "card.png").generic_string();
-    const std::string scenePathStr = capturePath.string();
-    const Rendering::TextureFormat fmt = result.format;
-    const uint32_t w = result.width;
-    const uint32_t h2 = result.height;
+    const std::filesystem::path cardPath = projectPaths.thumbnailsRoot / "card.png";
+    const std::string scenePathText = PathToNativeUtf8(capturePath);
+    const Rendering::TextureFormat format = result.format;
+    const uint32_t width = result.width;
+    const uint32_t height = result.height;
     std::vector<uint8_t> pixels = result.pixels;
 
-    EngineCore::GetInstance().GetJobSystem().EnqueueWork([ready = m_Ready, pixels = std::move(pixels), cachePathStr, cardPathStr, scenePathStr, fmt, w, h2,
+    EngineCore::GetInstance().GetJobSystem().EnqueueWork([ready = m_Ready, pixels = std::move(pixels), cachePath, cachePathText, cardPath, scenePathText, format, width, height,
                  sourceSpace]() mutable
     {
         // Normalize the readback to sRGB 8-bit RGBA via the shared converter, under
         // the space the pipeline stamped when the copy was declared.
-        Rendering::ViewReadbackResult rb;
-        rb.width = w;
-        rb.height = h2;
-        rb.format = fmt;
-        rb.pixels = std::move(pixels);
-        std::vector<uint8_t> rgba8 = Rendering::ReadbackToRgba8Srgb(rb, sourceSpace);
+        Rendering::ViewReadbackResult readback;
+        readback.width = width;
+        readback.height = height;
+        readback.format = format;
+        readback.pixels = std::move(pixels);
+        std::vector<uint8_t> rgba8 = Rendering::ReadbackToRgba8Srgb(readback, sourceSpace);
         if (rgba8.empty())
         {
             Logger::Log::Warning("SceneThumbnailCapture: unhandled pixel format {}",
-                                 static_cast<int>(fmt));
+                                 static_cast<int>(format));
             return;
         }
-        if (!Image::WritePngFile(cachePathStr, rgba8, w, h2))
+        if (!Image::WritePngFile(cachePath, rgba8, width, height))
         {
-            Logger::Log::Warning("SceneThumbnailCapture: failed to write '{}'", cachePathStr);
+            Logger::Log::Warning("SceneThumbnailCapture: failed to write '{}'", cachePathText);
             return;
         }
 
-        Logger::Log::Info("Editor: wrote scene thumbnail '{}'", cachePathStr);
+        Logger::Log::Info("Editor: wrote scene thumbnail '{}'", cachePathText);
 
         // Also update the fixed-name card thumbnail the picker reads without a walk.
-        Image::WritePngFile(cardPathStr, rgba8, w, h2);
+        Image::WritePngFile(cardPath, rgba8, width, height);
 
         std::lock_guard<std::mutex> lock(ready->Mutex);
-        ready->CachePath = cachePathStr;
-        ready->ScenePath = scenePathStr;
+        ready->CachePath = cachePathText;
+        ready->ScenePath = scenePathText;
         ready->Flag = true;
     }, JobSystem::JobPriority::Background);
 }

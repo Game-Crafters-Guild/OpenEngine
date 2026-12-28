@@ -4,7 +4,7 @@
 #include "EditorPanelIds.h"
 #include "Graph/GraphModel.h"
 #include "Panels/Animation/AnimationWindowPanel.h"
-#include "Panels/AssetViewPanel.h"
+#include "Panels/AssetView/AssetViewPanel.h"
 #include "Panels/AssetsPanel.h"
 #include "Panels/BookmarksPanel.h"
 #include "Panels/BuildPanel.h"

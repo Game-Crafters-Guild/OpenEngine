@@ -9,16 +9,66 @@ namespace Rendering
 namespace Text
 {
 
+namespace
+{
+
+// Resolves the UAX #9 paragraph direction of the paragraph containing `targetByte`
+// across `runs`, starting after the last '\n' strictly before `targetByte`.
+Detail::ParagraphDirection DetectParagraphDirectionAtByte(std::span<const StyledRun> runs, size_t targetByte)
+{
+    size_t paraStart = 0;
+    if (targetByte > 0)
+    {
+        size_t globalOffset = 0;
+        for (const auto& run : runs)
+        {
+            if (globalOffset >= targetByte)
+                break;
+            const size_t limit = std::min(run.Text.size(), targetByte - globalOffset);
+            if (limit > 0)
+            {
+                const size_t lastNl = run.Text.rfind('\n', limit - 1);
+                if (lastNl != std::string::npos)
+                    paraStart = globalOffset + lastNl + 1;
+            }
+            globalOffset += run.Text.size();
+        }
+    }
+
+    size_t isolateDepth = 0;
+    size_t globalOffset = 0;
+    for (const auto& run : runs)
+    {
+        const size_t runEnd = globalOffset + run.Text.size();
+        if (runEnd > paraStart)
+        {
+            const size_t localStart = paraStart > globalOffset ? (paraStart - globalOffset) : 0;
+            const size_t nl = run.Text.find('\n', localStart);
+            const size_t localLen = (nl == std::string::npos) ? (run.Text.size() - localStart) : (nl - localStart);
+            const std::string_view slice(run.Text.data() + localStart, localLen);
+            const Detail::ParagraphDirection detected =
+                Detail::DetectStrongParagraphDirectionUtf8(slice, isolateDepth);
+            if (detected != Detail::ParagraphDirection::Auto)
+                return detected;
+            if (nl != std::string::npos)
+                break;
+        }
+        globalOffset = runEnd;
+    }
+    return Detail::ParagraphDirection::Auto;
+}
+
+} // namespace
+
 uint64_t TextLayout::ShapingContextKey(std::string_view text)
 {
 #if defined(GE_HAVE_HARFBUZZ)
-    Detail::HBDirScript properties = Detail::DetectDirScriptUtf8(text);
+    Detail::HBDirScript properties = Detail::DetectParagraphContextUtf8(text);
     if (properties.script == HB_SCRIPT_INVALID)
         properties = Detail::GuessDirScriptUtf8(text);
     return (static_cast<uint64_t>(properties.script) << 32) | static_cast<uint64_t>(properties.dir);
 #else
-    (void)text;
-    return 0;
+    return Detail::DetectParagraphRightToLeftUtf8(text) ? 1ull : 0ull;
 #endif
 }
 
@@ -59,9 +109,21 @@ TextLayout::MultilineShapeResult TextLayout::ShapeMultiline(std::span<const Styl
         float Baseline = 0.0f;
     };
 
+    // Resolve paragraph base direction from the first strong character of the first
+    // paragraph for block metrics, and from the paragraph containing `firstByte`
+    // for tail shaping so wrapped lines match full-document layout.
+    const Detail::ParagraphDirection firstParagraphDir = DetectParagraphDirectionAtByte(runs, 0);
+    out.Metrics.isRightToLeft = (firstParagraphDir == Detail::ParagraphDirection::RTL);
+    const Detail::ParagraphDirection startParagraphDir =
+        (firstByte > 0) ? DetectParagraphDirectionAtByte(runs, firstByte) : firstParagraphDir;
+    Detail::ParagraphDirection activeParagraphDir =
+        startParagraphDir == Detail::ParagraphDirection::RTL ? Detail::ParagraphDirection::RTL
+                                                             : Detail::ParagraphDirection::LTR;
+
     // Shape a single visual line (list of run segments) and append placements to out.
     // lineY is the top of this line in Y-down coordinates.
-    auto shapeLine = [&](const std::vector<StyledRun>& lineRuns, float lineY) -> ShapedLine {
+    auto shapeLine = [&](const std::vector<StyledRun>& lineRuns, float lineY,
+                         Detail::ParagraphDirection baseDir) -> ShapedLine {
         ShapedLine line{};
         line.GlyphStart = out.Glyphs.size();
         float penX = 0.0f;
@@ -74,7 +136,7 @@ TextLayout::MultilineShapeResult TextLayout::ShapeMultiline(std::span<const Styl
             auto* font = const_cast<FontAtlas*>(run.Font);
             FontAtlas::ShapeResult sr;
             uint32_t rgba = packRgba(run.Color);
-            font->ShapeText(run.Text, run.PixelSize, sr, rgba, run.LetterSpacingPx);
+            font->ShapeTextWithParagraphDirection(run.Text, run.PixelSize, sr, rgba, run.LetterSpacingPx, baseDir);
             if (sr.atlasChanged) out.AtlasChanged = true;
             auto lm = font->GetFontLineMetrics(run.PixelSize);
             line.Height = std::max(line.Height, std::max(1.0f, lm.ascender + lm.descender));
@@ -110,7 +172,7 @@ TextLayout::MultilineShapeResult TextLayout::ShapeMultiline(std::span<const Styl
         size_t lineByteStart = firstByte;
 
         auto flushLine = [&](size_t lineByteEnd) {
-            const ShapedLine line = shapeLine(lineRuns, curY);
+            const ShapedLine line = shapeLine(lineRuns, curY, Detail::ParagraphDirection::Auto);
             const float lineH = std::max(line.Height, std::max(1.0f, minLineH));
             curY += (lineBoxPx > 0.0f) ? lineBoxPx : lineH;
             lineRuns.clear();
@@ -271,12 +333,21 @@ TextLayout::MultilineShapeResult TextLayout::ShapeMultiline(std::span<const Styl
             // Whitespace the breaker consumed hangs past the wrap point: it is
             // still part of the line's byte range (so caret mapping stays
             // contiguous) but contributes no width, matching CSS.
-            for (size_t i = endIdx + 1; i > startIdx; --i)
+            size_t contentEndIdx = endIdx + 1;
+            while (contentEndIdx > startIdx && atoms[contentEndIdx - 1].isWhitespace)
             {
-                if (!atoms[i - 1].isWhitespace)
-                    break;
-                hangWidth += atoms[i - 1].advance;
+                --contentEndIdx;
+                hangWidth += atoms[contentEndIdx].advance;
             }
+
+            // In an RTL line, logical trailing whitespace reorders to visual x = 0 (UAX #9 L1)
+            // and would shift every visible glyph right by +hangWidth; exclude it from shaping
+            // so the visible glyphs occupy [0, lineWidth] like LTR lines.
+            const bool trimRtlHang =
+                activeParagraphDir == Detail::ParagraphDirection::RTL && hangWidth > 0.0f;
+            const size_t shapeEndExclusive = trimRtlHang ? contentEndIdx : (endIdx + 1);
+            if (trimRtlHang)
+                hangWidth = 0.0f;
 
             std::vector<StyledRun> lineRuns;
             const StyledRun* curRun = nullptr;
@@ -287,7 +358,7 @@ TextLayout::MultilineShapeResult TextLayout::ShapeMultiline(std::span<const Styl
                 r.Text.assign(run->Text.data() + s, e - s);
                 lineRuns.push_back(std::move(r));
             };
-            for (size_t i = startIdx; i <= endIdx; ++i)
+            for (size_t i = startIdx; i < shapeEndExclusive; ++i)
             {
                 const auto& atom = atoms[i];
                 if (atom.isNewline) continue;
@@ -298,7 +369,7 @@ TextLayout::MultilineShapeResult TextLayout::ShapeMultiline(std::span<const Styl
             pushSeg(curRun, segStart, segEnd);
             if (!lineRuns.empty())
             {
-                shaped = shapeLine(lineRuns, curY);
+                shaped = shapeLine(lineRuns, curY, activeParagraphDir);
                 lineH = shaped.Height;
             }
         }
@@ -326,7 +397,25 @@ TextLayout::MultilineShapeResult TextLayout::ShapeMultiline(std::span<const Styl
         {
             const bool lineHasAtoms = (i > curStart);
             flushLineRange(curStart, lineHasAtoms ? (i - 1) : curStart, lineHasAtoms, lastAtomLineH, atom.globalStart);
-            curStart = i + 1; curWidth = 0.0f; lastBreak = std::string::npos; ++i; continue;
+            curStart = i + 1; curWidth = 0.0f; lastBreak = std::string::npos; ++i;
+            Detail::ParagraphDirection nextDir = Detail::ParagraphDirection::Auto;
+            size_t isolateDepth = 0;
+            for (size_t j = i; j < atoms.size() && !atoms[j].isNewline; ++j)
+            {
+                const std::string_view slice(atoms[j].run->Text.data() + atoms[j].start,
+                                             atoms[j].end - atoms[j].start);
+                const Detail::ParagraphDirection detected =
+                    Detail::DetectStrongParagraphDirectionUtf8(slice, isolateDepth);
+                if (detected != Detail::ParagraphDirection::Auto)
+                {
+                    nextDir = detected;
+                    break;
+                }
+            }
+            activeParagraphDir =
+                nextDir == Detail::ParagraphDirection::RTL ? Detail::ParagraphDirection::RTL
+                                                           : Detail::ParagraphDirection::LTR;
+            continue;
         }
         const bool hasContent = (curStart < i);
         const float nextWidth = curWidth + atom.advance;

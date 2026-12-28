@@ -2,23 +2,12 @@
 
 #include <algorithm>
 #include <cassert>
-#include <cstdlib>
 #include <utility>
 
 namespace GameEngine
 {
 namespace Rendering
 {
-
-bool MeshPoolGroupPlan::ConsolidationEnabled()
-{
-    static const bool s_Enabled = []
-    {
-        const char* env = std::getenv("GE_DRAW_CONSOLIDATION");
-        return env == nullptr || env[0] != '0';
-    }();
-    return s_Enabled;
-}
 
 size_t MeshPoolGroupPlan::PoolIdentityHash::operator()(const PoolIdentity& k) const
 {
@@ -59,9 +48,22 @@ MeshPoolGroupPlan::PoolIdentity MeshPoolGroupPlan::MakeIdentity(const MeshGPUEnt
 
 void MeshPoolGroupPlan::Refresh(const MeshGPURegistry& registry, uint32_t meshTableCount)
 {
+    ++m_Refreshes;
+    // Read the inputs before the walk. A change that lands later moves a revision past the stored
+    // inputs, so the next Refresh walks again and no frame keeps a stale map.
+    const WalkInputs inputs{&registry, registry.GetContentRevision(), registry.GetResidencyRevision(),
+                            meshTableCount};
+    if (inputs == m_WalkedInputs)
+        return;
+    m_WalkedInputs = inputs;
+    Walk(registry, meshTableCount);
+}
+
+void MeshPoolGroupPlan::Walk(const MeshGPURegistry& registry, uint32_t meshTableCount)
+{
     m_MeshToGroup.assign(meshTableCount, kAbsentGroup);
     m_SkippedNonResident = 0;
-    ++m_Refreshes;
+    ++m_Walks;
 
     registry.ForEachEntry(
         [&](const MeshGPUEntry& entry)
@@ -74,7 +76,7 @@ void MeshPoolGroupPlan::Refresh(const MeshGPURegistry& registry, uint32_t meshTa
             // Route A chokepoint. An entry whose uploaded bytes are not
             // readable by the GPU yet stays absent, so no (classKey, group)
             // range contains it and nothing draws over storage that has not
-            // been filled. It reappears on the Refresh after its upload lands.
+            // been filled. It reappears on the walk after its upload lands.
             if (!registry.IsFlushResident(entry))
             {
                 ++m_SkippedNonResident;
@@ -89,7 +91,7 @@ void MeshPoolGroupPlan::Refresh(const MeshGPURegistry& registry, uint32_t meshTa
             m_MeshToGroup[entry.gpuMeshIndex] = it->second;
         });
 
-    // Live census: distinct groups actually referenced by the map this refresh.
+    // Live census: distinct groups actually referenced by the map this walk.
     m_SeenGroups.assign(m_KeyToGroup.size(), false);
     uint32_t live = 0;
     for (uint32_t g : m_MeshToGroup)
@@ -104,7 +106,7 @@ void MeshPoolGroupPlan::Refresh(const MeshGPURegistry& registry, uint32_t meshTa
 
     // Ordered mesh axis: dense ranks over the live meshes sorted by
     // (groupId, gpuMeshIndex), so a group's members occupy a contiguous rank
-    // range. Recomputed from scratch every Refresh — ranks are per-snapshot
+    // range. Recomputed from scratch every walk — ranks are per-snapshot
     // data (each schedule call uploads the span it keyed its tables on), so
     // they carry none of the group ids' append-only burden.
     m_LiveMeshes.clear();
@@ -116,14 +118,9 @@ void MeshPoolGroupPlan::Refresh(const MeshGPURegistry& registry, uint32_t meshTa
     }
     if (m_LiveMeshes.empty())
     {
-        // Both-or-neither at the source: with ZERO live registry entries (a
-        // scene-load streaming transient before the first mesh upload, or a
-        // teardown seam) publish EMPTY spans on every axis, so the scatter
-        // schedule, the range publisher, and the record-time consumers all
-        // degrade to the per-mesh (consolidation-OFF) path coherently for the
-        // frame. A non-empty all-absent mesh map paired with an empty
-        // rank->group inverse would trip the schedule's paired-span assert —
-        // live in DebugFast, the daily-driver config.
+        // No live mesh (a scene load before its first upload, or a teardown): publish EMPTY spans on every axis,
+        // so that every reader takes the per-mesh path. A non-empty all-absent mesh map with an empty rank->group
+        // inverse would trip the schedule's paired-span assert.
         m_MeshToGroup.clear();
         m_MeshToOrdered.clear();
         m_OrderedToGroup.clear();

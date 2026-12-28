@@ -1,13 +1,19 @@
 #include <gtest/gtest.h>
 #include "ECS/World.h"
+#include "ECS/ClonePlan.h"
 #include "ECS/Entity.h"
+#include "ECS/EntityRemap.h"
 #include "ECS/ECSTemplates.h"
+#include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <future>
 #include <memory>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 
 namespace
 {
@@ -27,6 +33,22 @@ void ReleaseWithWorld(const World& world, EntityHandle entity, Resource& resourc
     ReleaseWithEntity(entity, resource);
 }
 
+// A capture hook that writes the state a system computes from the stored value: the value plus 10.
+void CaptureWithWorld(const World& world, EntityHandle entity, Resource& copy)
+{
+    observedWorld = &world;
+    observed = entity;
+    copy.Value += 10;
+}
+
+// The value of the one Resource in `world`, or -1 when it holds none.
+int ResourceValueIn(World& world)
+{
+    int value = -1;
+    world.Query<Read<Resource>>().Each([&value](const Resource& resource) { value = resource.Value; });
+    return value;
+}
+
 ComponentHookToken Register(World& world, ComponentHookKind kind, bool entityAware)
 {
     switch (kind)
@@ -37,6 +59,8 @@ ComponentHookToken Register(World& world, ComponentHookKind kind, bool entityAwa
         return entityAware ? world.RegisterOnSet<Resource>(ReleaseWithEntity) : world.RegisterOnSet<Resource>(Release);
     case ComponentHookKind::Remove:
         return entityAware ? world.RegisterOnRemove<Resource>(ReleaseWithEntity) : world.RegisterOnRemove<Resource>(Release);
+    case ComponentHookKind::Capture: // Only the world-aware form, tested on its own.
+        break;
     }
     return {};
 }
@@ -51,6 +75,8 @@ ScopedSubscription Subscribe(World& world, ComponentHookKind kind, bool entityAw
         return entityAware ? world.SubscribeOnSet<Resource>(ReleaseWithEntity) : world.SubscribeOnSet<Resource>(Release);
     case ComponentHookKind::Remove:
         return entityAware ? world.SubscribeOnRemove<Resource>(ReleaseWithEntity) : world.SubscribeOnRemove<Resource>(Release);
+    case ComponentHookKind::Capture: // Only the world-aware form, tested on its own.
+        break;
     }
     return {};
 }
@@ -314,6 +340,78 @@ TEST_F(ComponentHookSubscription, WorldAwareRemoveSubscriptionReceivesWorldDetac
     EXPECT_EQ(released, 12);
     outlivingScope.Reset();
     EXPECT_FALSE(outlivingScope);
+}
+
+// A capture hook changes the copy that a capture, a world snapshot and a copy into another world take, and
+// never the stored component.
+TEST_F(ComponentHookSubscription, ACaptureHookChangesTheCapturedCopyAndNotTheStoredComponent)
+{
+    World world(nullptr);
+    const ComponentHookToken token = world.RegisterOnCapture<Resource>(CaptureWithWorld);
+    ASSERT_TRUE(token);
+    const EntityHandle entity = world.CreateEntity();
+    world.AddComponentImmediate(entity, Resource{1});
+
+    std::vector<uint8_t> bytes;
+    ASSERT_TRUE(world.CaptureComponentBytes(entity, GetComponentTypeId<Resource>(), bytes));
+    Resource captured;
+    std::memcpy(&captured, bytes.data(), sizeof(captured));
+    EXPECT_EQ(captured.Value, 11);
+    EXPECT_EQ(observedWorld, &world);
+    EXPECT_EQ(observed, entity);
+    EXPECT_EQ(ResourceValueIn(world), 1) << "the stored component keeps its value";
+
+    World restored(nullptr);
+    restored.DeserializeWorld(world.SerializeWorld());
+    EXPECT_EQ(ResourceValueIn(restored), 11) << "a world snapshot holds the captured copy";
+
+    ClonePlan plan;
+    ASSERT_TRUE(world.PlanClone(std::span<const EntityHandle>(&entity, 1), plan));
+    World cloned(nullptr);
+    EntityRemap remap;
+    ASSERT_EQ(cloned.CreateBatchFromWorld(world, plan, remap), CloneResult::Created);
+    EXPECT_EQ(ResourceValueIn(cloned), 11) << "a copy into another world holds the captured copy";
+    EXPECT_EQ(observed, entity) << "the hook reads the source entity";
+    EXPECT_EQ(ResourceValueIn(world), 1);
+
+    ASSERT_TRUE(world.UnregisterComponentHook(token));
+    ASSERT_TRUE(world.CaptureComponentBytes(entity, GetComponentTypeId<Resource>(), bytes));
+    std::memcpy(&captured, bytes.data(), sizeof(captured));
+    EXPECT_EQ(captured.Value, 1) << "with no hook, a capture copies the stored bytes";
+}
+
+// The values that a capture reads outside the component, by source entity, as the clip times of a part are.
+FastHashMap<EntityHandle, int, EntityHandleHash> liveValues;
+void CaptureLiveValue(const World&, EntityHandle entity, Resource& copy)
+{
+    copy.Value = liveValues.at(entity);
+}
+
+// A copy of several entities into another world gives each copy the capture of its own source.
+TEST_F(ComponentHookSubscription, ABatchCopyGivesEachCopyTheCaptureOfItsOwnSource)
+{
+    World world(nullptr);
+    ASSERT_TRUE(world.RegisterOnCapture<Resource>(CaptureLiveValue));
+    std::vector<EntityHandle> sources;
+    liveValues.clear();
+    for (int value : {1, 2, 3})
+    {
+        const EntityHandle entity = world.CreateEntity();
+        world.AddComponentImmediate(entity, Resource{value});
+        liveValues.emplace(entity, 10 * value);
+        sources.push_back(entity);
+    }
+
+    ClonePlan plan;
+    ASSERT_TRUE(world.PlanClone(sources, plan));
+    World cloned(nullptr);
+    EntityRemap remap;
+    ASSERT_EQ(cloned.CreateBatchFromWorld(world, plan, remap), CloneResult::Created);
+    std::vector<int> copies;
+    cloned.Query<Read<Resource>>().Each([&copies](const Resource& resource) { copies.push_back(resource.Value); });
+    std::sort(copies.begin(), copies.end());
+    EXPECT_EQ(copies, (std::vector<int>{10, 20, 30}));
+    liveValues.clear();
 }
 
 TEST_F(ComponentHookSubscription, ImagePinEndsWhenScopeResets)

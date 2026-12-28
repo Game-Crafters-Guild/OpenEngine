@@ -266,7 +266,7 @@ TEST(RGSchedule, ClusterSplitsWhenOutsidePassForcedBetween)
     EXPECT_EQ(PositionOf(g, a2), 2);
 }
 
-// Re-review fix (3): symmetric cross dependencies (a1→b2, b1→a2) make the
+// Symmetric cross dependencies (a1→b2, b1→a2) make the
 // working-set contraction {a1,a2}⇄{b1,b2} a 2-cycle even though the PASS graph
 // is acyclic. The scheduler must split the stalled clusters and run all four
 // passes — not cull them as a false "cycle".

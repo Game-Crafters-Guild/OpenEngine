@@ -14,7 +14,9 @@
 #include "EditorChangeNotifications.h"
 #include "EditorContext.h"
 #include "InspectorRegistry.h"
+#include "InspectorLayoutFixture.h"
 #include "Inspectors/SplineRecipe/Paving/SplinePavingInspector.h"
+#include "Panels/Inspector/InspectorFocusKeeper.h"
 #include "PlayMode/PlayModeManager.h"
 #include "Rendering/Materials/MaterialDocument.h"
 #include "Spline/SplineData.h"
@@ -36,14 +38,18 @@
 #include "UI/UIEvents.h"
 #include "UIElementSearch.h"
 #include "UndoRedo/UndoRedoService.h"
+#include "UndoStepAt.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <initializer_list>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace GameEngine
@@ -306,7 +312,8 @@ class SplinePavingInspectorTest : public ::testing::Test
 
     // The inspector of `entity`'s paving under a section, as the Inspector builds it.
     std::unique_ptr<InspectorSection> Build(ECS::EntityHandle entity, const PavingStatus& status,
-                                            const EditorContext* editor = nullptr)
+                                            const EditorContext* editor = nullptr,
+                                            const std::function<void()>& requestRefresh = {})
     {
         auto section = std::make_unique<InspectorSection>("Spline Paving");
         InspectorContext context;
@@ -317,6 +324,7 @@ class SplinePavingInspectorTest : public ::testing::Test
         context.Entity = entity;
         context.Undo = &Undo;
         context.ChangeNotifications = &Notifications;
+        context.RequestInspectorRefresh = requestRefresh;
         AddSplinePavingRows(context, &status);
         return section;
     }
@@ -366,7 +374,7 @@ TEST_F(SplinePavingInspectorTest, TheBedAndTheRoadReadPavedAndLeavingTheRoadOutI
     ASSERT_EQ(recipe->MemberCount, 1u);
     EXPECT_EQ(recipe->Members[0].Entity, road);
     EXPECT_EQ(recipe->Members[0].Mode, Components::SplinePavingMemberMode::Ignore);
-    EXPECT_STREQ(Undo.GetUndoNameAt(Undo.GetUndoCount() - 1), "Leave Out of Paving");
+    EXPECT_STREQ(NewestUndoStep(Undo).GetName(), "Leave Out of Paving");
 }
 
 TEST_F(SplinePavingInspectorTest, ARowKeepsItsPlaceWhenItIsSwitchedOff)
@@ -426,7 +434,7 @@ TEST_F(SplinePavingInspectorTest, TwoJunctionsWithOneRoadNameTheirDistanceAlongI
                                                                   "High Street \xC2\xB7 entry at 50 m"}));
 }
 
-TEST_F(SplinePavingInspectorTest, AStatusThatDiffersFromTheShownOneRebuildsTheInspectorOnce)
+TEST_F(SplinePavingInspectorTest, AStatusThatDiffersFromTheShownOneRebuildsItsSectionOnce)
 {
     const ECS::EntityHandle square = CreateSquare();
     PavingStatus status;
@@ -442,7 +450,7 @@ TEST_F(SplinePavingInspectorTest, AStatusThatDiffersFromTheShownOneRebuildsTheIn
     context.Undo = &Undo;
     context.ChangeNotifications = &Notifications;
     context.SimulationRefreshCallbacks = &refreshCallbacks;
-    context.RequestInspectorRefresh = [&refreshes]() { ++refreshes; };
+    context.RequestSectionRefresh = [&refreshes]() { ++refreshes; };
 
     // No running recipe system has built this paving, so its status is none: it differs from the shown one.
     AddSplinePavingRows(context, &status);
@@ -538,7 +546,7 @@ TEST_F(SplinePavingInspectorTest, ARoadAboveTheSquareShowsTheBadgeItsHeightAndJo
     EXPECT_EQ(join->GetText(), "Join at Grade");
     join->TriggerClick();
 
-    EXPECT_STREQ(Undo.GetUndoNameAt(Undo.GetUndoCount() - 1), "Join Mill Lane at Grade");
+    EXPECT_STREQ(NewestUndoStep(Undo).GetName(), "Join Mill Lane at Grade");
 }
 
 TEST_F(SplinePavingInspectorTest, GroundAuthorityReadsAutoOwnsWithItsNoteAndTheMemberFieldsHaveNoRows)
@@ -768,13 +776,76 @@ TEST_F(SplinePavingInspectorTest, TheCornerMouthAndGroundArePictureTilesAndAPick
 
     PickTile(*section, "Corner", 1);
     EXPECT_EQ(World.GetComponent<Components::SplinePaving>(square)->BorderCorner, Components::SplineWallCorner::Round);
-    EXPECT_STREQ(Undo.GetUndoNameAt(Undo.GetUndoCount() - 1), "Change Spline Paving Corner");
+    EXPECT_STREQ(NewestUndoStep(Undo).GetName(), "Change Spline Paving Corner");
     PickTile(*section, "Conform Target", 1);
     EXPECT_EQ(World.GetComponent<Components::SplinePaving>(square)->ConformTarget, Components::SplineConformTarget::Scene);
 
     Undo.Undo();
     EXPECT_EQ(World.GetComponent<Components::SplinePaving>(square)->ConformTarget,
               Components::SplineConformTarget::TerrainOnly);
+}
+
+// Each pick rebuilds the section. After a click the release gives the focus to the new field of the row, and after an
+// arrow key the inspector does, so that the next arrow key goes on from the last picture.
+TEST_F(SplinePavingInspectorTest, ArrowKeysAfterAClickOnAPictureWorkInTheRebuiltRow)
+{
+    const ECS::EntityHandle square = CreateSquare();
+    PavingStatus status;
+    status.Entity = square;
+    auto root = std::make_unique<UIElement>();
+    UIElement* const inspector = root.get();
+    std::function<void()> rebuild;
+    const auto show = [&] { inspector->AddChild(Build(square, status, nullptr, rebuild)); };
+    rebuild = [&] {
+        inspector->PostSafeAction([&] {
+            const Editor::InspectorFocusKeeper keepFocus(*inspector);
+            inspector->RemoveAllChildren();
+            show();
+        });
+    };
+    show();
+    InspectorLayoutTesting::InspectorLayoutFixture fixture;
+    fixture.ViewportH = 4000;
+    fixture.ExtraSheets = {"Assets/UI/controls/PictureChoiceField/PictureChoiceField.css"};
+    const bool isBuilt = fixture.Build(std::move(root));
+    if (!fixture.Device)
+        GTEST_SKIP() << fixture.Diagnostic;
+    ASSERT_TRUE(isBuilt) << fixture.Diagnostic;
+    const auto frame = [&fixture] { fixture.Ui->Update(1.0f / 60.0f, /*interactive=*/true); };
+
+    for (const char* const label : {"Corner", "Shape", "Conform Target", "Seam"})
+    {
+        UIElement* const row = RowLabeled(*inspector, label);
+        ASSERT_NE(row, nullptr) << label;
+        std::vector<UIElement*> tiles;
+        CollectWithClass(*row, "picture-choice-tile", tiles);
+        const auto other = std::ranges::find_if(
+            tiles, [](const UIElement* tile) { return !tile->HasClass("picture-choice-tile-selected"); });
+        ASSERT_NE(other, tiles.end()) << label;
+        ASSERT_GT((*other)->GetLayoutHeight(), 0.0f) << label;
+        fixture.Ui->OnMouseMove((*other)->GetLayoutX() + 5.0f, (*other)->GetLayoutY() + 5.0f);
+        frame();
+        const std::uint64_t pressedRow = row->GetInstanceId();
+        const std::size_t stepsBefore = Undo.GetUndoCount();
+        fixture.Ui->OnMouseButton(Input::kMouseButton_Left, true);
+        frame();
+        frame();
+        ASSERT_EQ(Undo.GetUndoCount(), stepsBefore + 1) << label << ": the click picked nothing";
+        const UIElement* const rebuiltRow = RowLabeled(*inspector, label);
+        ASSERT_TRUE(rebuiltRow && rebuiltRow->GetInstanceId() != pressedRow) << label << ": no rebuild";
+        fixture.Ui->OnMouseButton(Input::kMouseButton_Left, false);
+        frame();
+
+        // Away from the rows, because a key without a focus goes to the element under the pointer.
+        fixture.Ui->OnMouseMove(1.0f, static_cast<float>(fixture.ViewportH) - 1.0f);
+        frame();
+        for (std::size_t arrow = 1; arrow <= 2; ++arrow)
+        {
+            (void)fixture.Ui->OnKey(Input::kKeyCode_Left, Input::kKeyActionPress, 0);
+            frame();
+            EXPECT_EQ(Undo.GetUndoCount(), stepsBefore + 1 + arrow) << label << ": arrow key " << arrow;
+        }
+    }
 }
 
 TEST_F(SplinePavingInspectorTest, TheRadiusIsASliderThatReadsInactiveWithAStraightMouthAndSaysWhy)
@@ -937,7 +1008,7 @@ TEST_F(SplinePavingInspectorTest, TheSeamIsPictureTilesAndABlendNoticeSaysWhichF
 
     PickTile(*crossfade, "Seam", 3);
     EXPECT_EQ(World.GetComponent<Components::SplinePaving>(square)->Seam, Components::SplinePavingSeam::StoneCourse);
-    EXPECT_STREQ(Undo.GetUndoNameAt(Undo.GetUndoCount() - 1), "Change Spline Paving Seam");
+    EXPECT_STREQ(NewestUndoStep(Undo).GetName(), "Change Spline Paving Seam");
     std::unique_ptr<InspectorSection> stones = Build(square, status);
     EXPECT_FALSE(ShowsNotice(*stones, crossfadeText)) << "only Blend shows the notice";
 }

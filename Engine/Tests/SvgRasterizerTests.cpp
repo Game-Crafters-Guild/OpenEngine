@@ -1,10 +1,20 @@
 #include "Assets/SvgRasterizer.h"
 #include "Assets/TextureAsset.h"
+#include "Image/Encode.h"
+#include "JobSystem/JobCounter.h"
+#include "JobSystem/WorkStealingThreadPool.h"
+#include "ProcessThreadCount.h"
+#include "Types/StringUtils.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>
+#include <string>
+#include <thread>
+#include <vector>
 
 namespace GameEngine
 {
@@ -73,6 +83,140 @@ TEST(SvgRasterizerTests, RasterizesToExplicitLongestAxisSize)
     EXPECT_EQ(image.Height, 40u);
     EXPECT_EQ(image.DataSize, 80u * 40u * 4u);
     EXPECT_NE(image.Data.get(), nullptr);
+}
+
+// The thread-count child exits with this code when the build has no ThorVG.
+constexpr int kChildExitWithoutLibrary = 3;
+
+// Callers spread SVG documents over the engine's job workers, so the library
+// rasterizes on the calling thread and starts no threads of its own.
+TEST(SvgRasterizerTests, RasterizingStartsNoThreadsOfItsOwn)
+{
+    constexpr const char* svg =
+        R"(<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#fff"/></svg>)";
+
+    // A child process, so the library's one-time start falls inside the count
+    // whatever earlier tests of this suite rasterized.
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    bool libraryMissing = false;
+    const auto passedOrLibraryMissing = [&libraryMissing](int status)
+    {
+        libraryMissing = ::testing::ExitedWithCode(kChildExitWithoutLibrary)(status);
+        return libraryMissing || ::testing::ExitedWithCode(0)(status);
+    };
+    EXPECT_EXIT(
+        {
+            const size_t before = TestUtils::CountProcessThreads();
+            SvgRasterizedImage image;
+            const bool rasterized = RasterizeSvgToRgbaAtSize(svg, 64.0f, image);
+            const size_t after = TestUtils::CountProcessThreads();
+            std::fprintf(stderr, "threads before %zu, after %zu, rasterized %d\n", before, after, rasterized ? 1 : 0);
+            // The library probe of the other tests comes after the count: it starts the library.
+            float32 sourceWidth = 0.0f;
+            float32 sourceHeight = 0.0f;
+            if (!rasterized && !GetSvgSourceSize(svg, sourceWidth, sourceHeight))
+                std::_Exit(kChildExitWithoutLibrary);
+            std::_Exit(!rasterized || before == 0 ? 2 : (after > before ? 1 : 0));
+        },
+        passedOrLibraryMissing, "");
+    if (libraryMissing)
+        GTEST_SKIP() << "ThorVG is not available in this build";
+}
+
+constexpr uint32 kEmbeddedImageSide = 16;
+constexpr float32 kEmbeddedImageRasterPixels = 64.0f;
+constexpr int kRasterThreads = 8;
+constexpr int kRastersPerThread = 200;
+
+// A 32 x 32 SVG: a dark square under four 16 x 16 PNG images in data URIs. Each
+// image pixel is (16 x, 16 y, 128).
+std::string MakeSvgWithEmbeddedImages()
+{
+    std::vector<uint8_t> rgba(static_cast<size_t>(kEmbeddedImageSide) * kEmbeddedImageSide * 4u);
+    for (uint32 y = 0; y < kEmbeddedImageSide; ++y)
+    {
+        for (uint32 x = 0; x < kEmbeddedImageSide; ++x)
+        {
+            uint8_t* pixel = rgba.data() + (static_cast<size_t>(y) * kEmbeddedImageSide + x) * 4u;
+            pixel[0] = static_cast<uint8_t>(x * 16u);
+            pixel[1] = static_cast<uint8_t>(y * 16u);
+            pixel[2] = 128;
+            pixel[3] = 255;
+        }
+    }
+    const std::string png = Base64Encode(Image::EncodePng(rgba, kEmbeddedImageSide, kEmbeddedImageSide));
+    std::string svg = R"(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">)"
+                      R"(<rect width="32" height="32" fill="#204060"/>)";
+    for (const char* x : {"0", "16"})
+    {
+        for (const char* y : {"0", "16"})
+        {
+            svg += std::string(R"(<image width="16" height="16" x=")") + x + R"(" y=")" + y +
+                   R"(" href="data:image/png;base64,)" + png + R"("/>)";
+        }
+    }
+    return svg + "</svg>";
+}
+
+// One job of RasterizeFromManyThreadsAgainstReference: waits for `start`, then
+// adds each raster of `svg` that fails or differs from `reference` to `mismatches`.
+void RasterizeAndCompare(const std::string& svg, const SvgRasterizedImage& reference, const std::atomic<bool>& start,
+                         std::atomic<int>& mismatches)
+{
+    while (!start.load(std::memory_order_acquire))
+        std::this_thread::yield();
+    for (int i = 0; i < kRastersPerThread; ++i)
+    {
+        SvgRasterizedImage image;
+        const bool same = RasterizeSvgToRgbaAtSize(svg, kEmbeddedImageRasterPixels, image) &&
+                          image.DataSize == reference.DataSize &&
+                          std::equal(image.Data.get(), image.Data.get() + image.DataSize, reference.Data.get());
+        if (!same)
+            mismatches.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+// Rasterizes `svg` from kRasterThreads jobs at once on as many pool workers and
+// compares each raster with one made alone. Returns 0 when all are equal, 2 when
+// the reference fails, 3 when it shows no image and 4 when a raster fails or differs.
+int RasterizeFromManyThreadsAgainstReference(const std::string& svg)
+{
+    SvgRasterizedImage reference;
+    if (!RasterizeSvgToRgbaAtSize(svg, kEmbeddedImageRasterPixels, reference))
+        return 2;
+    // Raster pixel (16, 16) is pixel (8, 8) of the first image, (128, 128, 128),
+    // not the square's (0x20, 0x40, 0x60).
+    const uint8* pixel = reference.Data.get() + (16u * reference.Width + 16u) * 4u;
+    if (pixel[0] == 0x20 && pixel[1] == 0x40 && pixel[2] == 0x60)
+        return 3;
+
+    std::atomic<int> mismatches{0};
+    std::atomic<bool> start{false};
+    ::JobSystem::WorkStealingThreadPool pool(kRasterThreads);
+    ::JobSystem::JobCounter counter;
+    for (int t = 0; t < kRasterThreads; ++t)
+        pool.Run([&svg, &reference, &start, &mismatches] { RasterizeAndCompare(svg, reference, start, mismatches); },
+                 counter);
+    start.store(true, std::memory_order_release);
+    pool.Wait(counter);
+    std::fprintf(stderr, "rasters that failed or differed: %d of %d\n", mismatches.load(), kRasterThreads * kRastersPerThread);
+    return mismatches.load() == 0 ? 0 : 4;
+}
+
+// Engine job workers rasterize SVG documents at the same time. A document with
+// embedded images goes through the library's process-wide list of image loaders,
+// so each raster must equal the one made alone. A child process, so a crash
+// reads as a failure and the suite goes on.
+TEST(SvgRasterizerTests, DocumentsWithEmbeddedImagesRasterizeFromManyThreadsAtOnce)
+{
+    const std::string svg = MakeSvgWithEmbeddedImages();
+    float32 probeWidth = 0.0f;
+    float32 probeHeight = 0.0f;
+    if (!GetSvgSourceSize(svg, probeWidth, probeHeight))
+        GTEST_SKIP() << "ThorVG is not available in this build";
+
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(std::_Exit(RasterizeFromManyThreadsAgainstReference(svg)), ::testing::ExitedWithCode(0), "");
 }
 
 // A UI draws one SVG at many on-screen sizes, so the loaded asset keeps its

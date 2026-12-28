@@ -27,19 +27,6 @@ inline float Smoothstep01(float edge0, float edge1, float x)
     return t * t * (3.0f - 2.0f * t);
 }
 
-/// Places the sun and the moon for the hour in `settings.timeOfDayHours`.
-///
-/// The sun rides its daily circle in `solarFrame` (see SolarPath.h):
-///   sun(t) = SolarDirection(frame, cos(theta), sin(theta)),  theta = (t/24 - 0.25) * 2pi
-/// so 06:00 is the eastern end of the celestial equator, 12:00 is solar noon and 18:00 the western
-/// end. At latitude 0 on the equinox with north 0 the frame is exactly east = +X, meridian = +Y,
-/// declination 0, and this is the great circle through the zenith.
-///
-/// The moon rides the SAME circle (the sun's declination), 2pi * moonArcPosition of hour angle behind
-/// the sun, as the real moon trails it eastward through the month: at 0.25 it is due south at sunset
-/// (the evening first quarter), and a growing moonArcPosition (AutoMoonArc) makes it rise later each
-/// day. It has no declination of its own. The disc is lit toward the sun's direction, so its phase
-/// follows from where the two sit.
 // The handover band's spans in the sun's up component, below and above sunBelowHorizonDotThreshold.
 inline constexpr float kMoonBlendSpanBelow = 0.12f;
 inline constexpr float kMoonBlendSpanAbove = 0.07f;
@@ -82,21 +69,25 @@ inline float LinkedLightMoonScale(const SkySystemConfig& config, bool showMoon)
     return showMoon ? config.moonLightIlluminanceScale : 0.0f;
 }
 
+/// Places the sun and the moon for the hour in `settings.timeOfDayHours`.
+///
+/// The sun rides its daily circle in `solarFrame` (see SolarPath.h):
+///   sun(t) = SolarDirection(frame, cos(theta), sin(theta)),  theta = (t/24 - 0.25) * 2pi
+/// so 06:00 is the eastern end of the celestial equator, 12:00 is solar noon and 18:00 the western
+/// end. At latitude 0 on the equinox with north 0 the frame is exactly east = +X, meridian = +Y,
+/// declination 0, and this is the great circle through the zenith.
+///
+/// The moon stands on the ecliptic, 2pi * moonArcPosition of longitude east of the sun (MoonDirection
+/// in SolarPath.h); the 5 degree tilt of its orbit is not modeled. The disc is lit toward the sun, and
+/// the angle between the two directions is the phase law's angle.
 inline void ComputeSimpleSunMoon(const SkySettings& settings,
                                  const SkySystemConfig& config,
                                  const SolarFrame& solarFrame,
                                  SkySystemState& outState)
 {
-    constexpr float kTwoPi = 2.0f * 3.14159265f;
-
     const float theta = SolarHourAngleRadians(settings.timeOfDayHours);
     outState.sunDirWS = SolarDirection(solarFrame, std::cos(theta), std::sin(theta));
-
-    // The moon runs `cycle` of a turn behind the sun on the same circle.
-    float cycle = settings.moonArcPosition;
-    cycle = cycle - std::floor(cycle);
-    const float moonTheta = theta - cycle * kTwoPi;
-    outState.moonDirWS = SolarDirection(solarFrame, std::cos(moonTheta), std::sin(moonTheta));
+    outState.moonDirWS = MoonDirection(solarFrame, theta, settings.moonArcPosition);
 
     outState.primaryMoonBlend = PrimaryMoonBlend(config, outState.sunDirWS[1]);
 }

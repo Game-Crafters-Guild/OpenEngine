@@ -37,7 +37,8 @@ namespace Rendering {
      * @brief What the interval between a span's two timestamps actually measures.
      *
      * PipelinePoint - the timestamps are per-command pipeline points, so the
-     *   interval is the bracketed commands' own execution (Vulkan).
+     *   interval is the GPU wall time from the first bracketed command to the
+     *   last, which can hold work that another queue runs at the same time (Vulkan).
      * EncoderSpan - the finest granularity the device can sample is a GPU work
      *   unit (a Metal command encoder). The value is the summed span of the
      *   unit(s) the bracketed work created (see GetTimestampSpanTicks), which
@@ -166,6 +167,32 @@ namespace Rendering {
          */
         virtual uint32_t WriteTimestamp(CommandList* commandList, TimestampPoint point,
                                         const std::string& name = "") = 0;
+
+        /**
+         * @brief Take the next timestamp query of the frame without writing it.
+         *
+         * The index is the one that WriteTimestamp would return at this point. Call it on the
+         * thread that records the frame, in recording order.
+         * @param commandList A command list of the queue family that writes the timestamp
+         * @return Query index for WriteReservedTimestamp, or UINT32_MAX when the backend cannot
+         *         write a timestamp at a reserved index
+         */
+        virtual uint32_t ReserveTimestamp(const CommandList* commandList)
+        {
+            (void)commandList;
+            return UINT32_MAX;
+        }
+
+        /**
+         * @brief Write the timestamp of a query from ReserveTimestamp into `commandList`.
+         *
+         * Two threads may call it at the same time on different command lists.
+         */
+        virtual void WriteReservedTimestamp(CommandList* commandList, uint32_t queryIndex)
+        {
+            (void)commandList;
+            (void)queryIndex;
+        }
 
         /**
          * @brief What an interval between two of this pool's timestamps measures.

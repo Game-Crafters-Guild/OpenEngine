@@ -1,9 +1,11 @@
 #include "Panels/RestoreSceneBackupModal.h"
 
 #include "Input/KeyCodes.h"
+#include "Logger/Logger.h"
 #include "UI/ControlLayoutLoader.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/Label.h"
+#include "UI/StyleUtil.h"
 #include "UI/UIEvents.h"
 #include "UI/UIManager.h"
 
@@ -36,18 +38,20 @@ RestoreSceneBackupModal::RestoreSceneBackupModal()
         return;
     m_Backdrop = backdrop.get();
     m_Backdrop->SetFocusable(true);
+    m_Backdrop->SetTabIndex(-1);
     m_Title = m_Backdrop->FindById("restore-backup-title"_sid);
     m_Message = m_Backdrop->FindById("restore-backup-message"_sid);
     if (auto* discard = dynamic_cast<Button*>(m_Backdrop->FindById("restore-backup-discard"_sid)))
         discard->RegisterEventHandler(kEventButtonClick, [this](UIEvent&) { OnDiscardClicked(); });
-    if (auto* restore = dynamic_cast<Button*>(m_Backdrop->FindById("restore-backup-restore"_sid)))
+    m_Restore = m_Backdrop->FindById("restore-backup-restore"_sid);
+    if (auto* restore = dynamic_cast<Button*>(m_Restore))
         restore->RegisterEventHandler(kEventButtonClick, [this](UIEvent&) { OnRestoreClicked(); });
 
-    // Enter restores (the safe choice). Deliberately no Escape binding:
+    // Enter restores (the safe choice, unless Show says that there is none). Deliberately no Escape binding:
     // Discard deletes the autosaved work and must be an explicit click.
     m_Backdrop->RegisterEventHandler(kEventKeyDown, [this](UIEvent& e)
     {
-        if (!m_Visible)
+        if (!m_Visible || !m_EnterRestores)
             return;
         if (e.Key == Input::kKeyCode_Enter || e.Key == Input::kKeyCode_NumPadEnter)
         {
@@ -59,11 +63,18 @@ RestoreSceneBackupModal::RestoreSceneBackupModal()
     AddChild(std::move(backdrop));
 }
 
-void RestoreSceneBackupModal::Show(const std::string& title, const std::string& message)
+bool RestoreSceneBackupModal::Show(const std::string& title, const std::string& message, bool enterRestores)
 {
     if (!m_Backdrop)
-        return;
+    {
+        Logger::Log::Error("RestoreSceneBackupModal: the \"{}\" dialog cannot show, because its layout '{}' did not "
+                           "load. Check that the file is staged under the editor asset mount.",
+                           title, kLayoutAssetPath);
+        return false;
+    }
     m_Visible = true;
+    m_EnterRestores = enterRestores;
+    UIUtil::SetButtonAccent(*m_Restore, enterRestores);
     if (auto* t = dynamic_cast<Label*>(m_Title))
         t->SetText(title);
     if (auto* m = dynamic_cast<Label*>(m_Message))
@@ -78,26 +89,35 @@ void RestoreSceneBackupModal::Show(const std::string& title, const std::string& 
                 manager->FocusElement(backdrop);
         });
     }
+    return true;
 }
 
 void RestoreSceneBackupModal::Hide()
 {
     m_Visible = false;
     RemoveClass("visible");
+    m_OnRestore = nullptr;
+    m_OnDiscard = nullptr;
 }
 
 void RestoreSceneBackupModal::OnRestoreClicked()
 {
+    if (!m_Visible)
+        return;
+    const std::function<void()> answer = std::move(m_OnRestore);
     Hide();
-    if (m_OnRestore)
-        m_OnRestore();
+    if (answer)
+        answer();
 }
 
 void RestoreSceneBackupModal::OnDiscardClicked()
 {
+    if (!m_Visible)
+        return;
+    const std::function<void()> answer = std::move(m_OnDiscard);
     Hide();
-    if (m_OnDiscard)
-        m_OnDiscard();
+    if (answer)
+        answer();
 }
 
 } // namespace GameEngine

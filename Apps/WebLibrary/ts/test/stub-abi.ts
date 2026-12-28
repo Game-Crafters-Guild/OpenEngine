@@ -3,6 +3,8 @@
 // and a log of every call. It enforces nothing about the call contract, so a facade that
 // broke the contract would go unnoticed here; the tests assert the facade's own refusals.
 
+// From dist/test, where this file runs.
+import '../../test/process-bound.mjs';
 import type { Abi, EntityId, FieldKind, Ptr, ReflectionJson, TypeId } from '../src/abi.js';
 import { entityText, kInvalidEntity } from '../src/abi.js';
 import { basisOf, matrixFromPositionBasis, type Vec3 } from '../src/math.js';
@@ -91,6 +93,7 @@ export class StubAbi implements Abi {
     /** LocalBounds boxes: center then half extents, local space. */
     private readonly m_Bounds = new Map<EntityId, number[]>();
     private readonly m_Animations = new Map<EntityId, { clips: string[]; clip: string | null; speed: number; paused: boolean }>();
+    private readonly m_AnimationTimes = new Map<EntityId, number>();
 
     constructor() {
         kSchema.forEach(([name, fields], index) => {
@@ -401,6 +404,19 @@ export class StubAbi implements Abi {
         const animation = this.m_Animations.get(entity);
         if (!animation) return this.fail(`entity ${entityText(entity)} is not an animated model`);
         animation.paused = true;
+        return 0;
+    }
+
+    /** Sets the clip time that ge_animation_time reads for an animated model that plays a clip. */
+    setAnimationTime(entity: EntityId, seconds: number): void {
+        this.m_AnimationTimes.set(entity, seconds);
+    }
+
+    ge_animation_time(entity: EntityId, outSeconds: Ptr): number {
+        const animation = this.m_Animations.get(entity);
+        if (!animation) return this.fail(`entity ${entityText(entity)} is not an animated model`);
+        if (animation.clip === null) return this.fail(`entity ${entityText(entity)} plays no clip yet`);
+        new DataView(this.m_Buffer, outSeconds, 4).setFloat32(0, this.m_AnimationTimes.get(entity) ?? 0, true);
         return 0;
     }
 

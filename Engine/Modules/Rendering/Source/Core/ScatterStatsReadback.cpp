@@ -10,7 +10,7 @@ namespace Rendering
 
 ScatterStatsReadback::ScatterStatsReadback(IDevice* device) : m_Device(device) {}
 
-bool ScatterStatsReadback::Ensure(uint32_t rowBytes, uint32_t cursorCapacity)
+bool ScatterStatsReadback::Ensure(uint32_t rowBytes)
 {
     if (m_Ring.IsInitialized())
         return true;
@@ -18,7 +18,7 @@ bool ScatterStatsReadback::Ensure(uint32_t rowBytes, uint32_t cursorCapacity)
         return false;
     m_RowBytes = rowBytes;
     BufferDesc slot{};
-    slot.size        = RowsRegionBytes() + static_cast<size_t>(cursorCapacity) * sizeof(uint32_t);
+    slot.size        = RowsRegionBytes();
     slot.usage       = static_cast<uint32_t>(BufferUsage::TransferDst);
     slot.memoryUsage = BufferMemoryUsage::Readback;
     slot.debugName   = "GPUDrawStream.StatsReadback";
@@ -26,43 +26,12 @@ bool ScatterStatsReadback::Ensure(uint32_t rowBytes, uint32_t cursorCapacity)
                      m_Device->GetFramesInFlight() + RenderGraph::RGReadbackRing<uint64_t>::kSlotsPastFramesInFlight))
         return false;
     m_RowsCopy.resize(RowsRegionBytes(), 0u);
-    m_CursorsCopy.resize(cursorCapacity, 0u);
     return true;
-}
-
-void ScatterStatsReadback::Retire(uint32_t framesLeft)
-{
-    if (m_Ring.IsInitialized())
-        m_RetiredRings.push_back({std::move(m_Ring), framesLeft});
-    m_Ring          = {};
-    m_FrameSlot       = BufferHandle{};
-    m_FrameSlotOpened = false;
-    // A record whose slot lived in the retired ring can never complete.
-    while (!m_Records.empty())
-        RecycleOldestRecord();
-}
-
-void ScatterStatsReadback::TickRetired()
-{
-    for (auto it = m_RetiredRings.begin(); it != m_RetiredRings.end();)
-    {
-        if (--it->framesLeft == 0u)
-        {
-            it->ring.Destroy(m_Device);
-            it = m_RetiredRings.erase(it);
-        }
-        else
-        {
-            ++it;
-        }
-    }
 }
 
 void ScatterStatsReadback::Destroy()
 {
     m_Ring.Destroy(m_Device);
-    for (RetiredRing& retired : m_RetiredRings)
-        retired.ring.Destroy(m_Device);
     Forget();
 }
 
@@ -70,9 +39,6 @@ void ScatterStatsReadback::Forget()
 {
     // A null device forgets the handles without a destroy.
     m_Ring.Destroy(nullptr);
-    for (RetiredRing& retired : m_RetiredRings)
-        retired.ring.Destroy(nullptr);
-    m_RetiredRings.clear();
     m_RowBytes = 0;
     m_FrameSlot       = BufferHandle{};
     m_FrameSlotOpened = false;
@@ -81,8 +47,8 @@ void ScatterStatsReadback::Forget()
     m_FrameUnobservableTailSlices = 0;
     m_Records.clear();
     m_RowsCopy.clear();
-    m_CursorsCopy.clear();
     m_Reading.clear();
+    m_ReadingLevels.clear();
     m_HasReading = false;
     m_ReadingFrame = 0;
     m_ReadingRecomputeCount = 0;
@@ -99,6 +65,31 @@ BufferHandle ScatterStatsReadback::OpenFrame(const RenderGraph::RGFrame& frame, 
         m_FrameSlotOpened = true;
     }
     return m_FrameSlot;
+}
+
+void ScatterStatsReadback::DropStaticCount(uint32_t statsIndex)
+{
+    for (SliceBinding& binding : m_FrameBindings)
+    {
+        if (binding.statsIndex == statsIndex)
+        {
+            binding.splitsCasterClasses = false;
+            return;
+        }
+    }
+}
+
+void ScatterStatsReadback::DeferSlice(uint32_t statsIndex)
+{
+    // Bindings follow publish order, not stats-row order. Overflow rows have no binding.
+    for (SliceBinding& binding : m_FrameBindings)
+    {
+        if (binding.statsIndex == statsIndex)
+        {
+            binding.deferred = true;
+            return;
+        }
+    }
 }
 
 void ScatterStatsReadback::AddCopy(const RenderGraph::RGFrame& frame, const CopyRange& copy)
@@ -156,7 +147,7 @@ bool ScatterStatsReadback::ReduceCompleted()
     if (!m_Device)
         return false;
     // Walk the completed slots in frame order: each one's copies go into the
-    // CPU copies before any later frame reads them. Completion is in submission
+    // CPU copy before any later frame reads them. Completion is in submission
     // order, so the walk stops at the first slot still in flight.
     bool completed = false;
     for (;;)
@@ -188,55 +179,37 @@ void ScatterStatsReadback::ApplyCopies(const void* slot, const std::vector<CopyR
 {
     const auto* bytes = static_cast<const uint8_t*>(slot);
     const size_t rowBytes = m_RowBytes;
-    const size_t cursorRegion = RowsRegionBytes();
     for (const CopyRange& c : copies)
     {
         const size_t rowsBegin = static_cast<size_t>(c.statsBase) * rowBytes;
         const size_t rowsSize  = static_cast<size_t>(c.statsRows) * rowBytes;
         if (rowsBegin + rowsSize <= m_RowsCopy.size())
             std::memcpy(m_RowsCopy.data() + rowsBegin, bytes + rowsBegin, rowsSize);
-        if (static_cast<size_t>(c.cursorBase) + c.cursorCount <= m_CursorsCopy.size())
-            std::memcpy(m_CursorsCopy.data() + c.cursorBase,
-                        bytes + cursorRegion + static_cast<size_t>(c.cursorBase) * sizeof(uint32_t),
-                        static_cast<size_t>(c.cursorCount) * sizeof(uint32_t));
     }
 }
 
 void ScatterStatsReadback::Reduce(const FrameRecord& record)
 {
-    // drawnTriangles comes from the slice's stats row; passedCasters sums its cursors (the
-    // DrawIndexedIndirectCount counts). The tripwire sums the real slices only.
+    // Each slice reads its own stats row. The tripwire sums the real slices only.
     m_Reading.clear();
     m_Reading.reserve(record.bindings.size());
     m_ReadingTripwire = Tripwire{};
     m_ReadingTripwireSlices.clear();
     const size_t rowBytes = m_RowBytes;
-    const bool hasLevelCounts = rowBytes >= sizeof(GPUDrawStreamBuilder::ScatterSliceStats)
-                                                + sizeof(GPUDrawStreamBuilder::ScatterSliceLevelStats);
-    const size_t cursorCount = m_CursorsCopy.size();
+    // Only the stats variant's rows hold level counts; without them the level array stays empty.
+    const bool hasLevelCounts = rowBytes >= sizeof(GPUDrawStreamBuilder::ScatterSliceStats) + sizeof(LevelStats);
+    m_ReadingLevels.clear();
+    if (hasLevelCounts)
+        m_ReadingLevels.reserve(record.bindings.size());
     for (const SliceBinding& b : record.bindings)
     {
-        uint32_t passedCasters = 0;
-        if (static_cast<size_t>(b.cursorBase) + b.batchCount <= cursorCount)
-            for (uint32_t k = 0; k < b.batchCount; ++k)
-                passedCasters += m_CursorsCopy[b.cursorBase + k];
-        // A fading instance's pair is in the tail rows, so they join the sum. They are
-        // also kept apart: a populated tail row is the live-fade signal of the elision
-        // suppression.
-        uint32_t tailRecords = 0;
-        if (b.tailCursorBase != 0u
-            && static_cast<size_t>(b.tailCursorBase) + b.batchCount <= cursorCount)
-            for (uint32_t k = 0; k < b.batchCount; ++k)
-                tailRecords += m_CursorsCopy[b.tailCursorBase + k];
-        passedCasters += tailRecords;
-
         SliceStat s{};
         s.frame         = record.frame;
         s.viewId        = b.viewId;
         s.cascadeIndex  = b.cascadeIndex;
         s.phase         = b.phase;
-        s.passedCasters = passedCasters;
-        s.tailRecords   = tailRecords;
+        s.deferred      = b.deferred;
+        LevelStats levels{};
         if (b.statsIndex < GPUDrawStreamBuilder::kStatsSliceCapacity)
         {
             const uint8_t* rowStart = m_RowsCopy.data() + static_cast<size_t>(b.statsIndex) * rowBytes;
@@ -244,13 +217,14 @@ void ScatterStatsReadback::Reduce(const FrameRecord& record)
             std::memcpy(&row, rowStart, sizeof(row));
             s.drawnTriangles = row.drawnTriangles;
             s.lodChanges     = row.lodChanges;
+            // The pair of a fading instance is in the tail rows. The tail count is also kept apart: a populated
+            // tail is the live-fade signal of the elision suppression.
+            s.passedCasters = row.headRecords + row.tailRecords;
+            s.tailRecords   = row.tailRecords;
+            if (b.splitsCasterClasses)
+                s.staticCasters = row.staticRecords;
             if (hasLevelCounts)
-            {
-                GPUDrawStreamBuilder::ScatterSliceLevelStats levels{};
                 std::memcpy(&levels, rowStart + sizeof(row), sizeof(levels));
-                s.sizeCulled        = levels.sizeCulled;
-                s.instancesPerLevel = levels.instancesPerLevel;
-            }
             m_ReadingTripwire.tableMisses += row.tableMisses;
             m_ReadingTripwire.overflows   += row.overflows;
             if (row.tableMisses != 0u || row.overflows != 0u)
@@ -258,6 +232,8 @@ void ScatterStatsReadback::Reduce(const FrameRecord& record)
                     {b.viewId, b.cascadeIndex, b.phase, row.tableMisses, row.overflows});
         }
         m_Reading.push_back(s);
+        if (hasLevelCounts)
+            m_ReadingLevels.push_back(levels);
     }
     m_ReadingFrame = record.frame;
     m_ReadingRecomputeCount = record.recomputeCount;

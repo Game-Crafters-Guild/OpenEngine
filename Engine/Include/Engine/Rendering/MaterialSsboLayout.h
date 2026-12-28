@@ -24,4 +24,16 @@ static_assert(kMaterialEntryStride % 16 == 0, "MaterialData std430 array stride 
 static_assert(kNormalVarianceIndexOffset + sizeof(uint32_t) <= kMaterialEntryStride,
               "the normal-variance index must fit in the tail block");
 
+// Writes identity UV transforms for every slot of a zeroed row. TextureST[8] and TextureST2[8] are split
+// arrays, not interleaved: identity is row0.x = 1 in the first and row1.y = 1 in the second.
+inline void WriteIdentityTextureTransforms(uint8_t* rowPtr)
+{
+    float* stPtr = reinterpret_cast<float*>(rowPtr + kMaterialParamBytes + kTextureIndexBytes);
+    for (uint32_t s = 0; s < kTextureSlotArraySize; ++s)
+    {
+        stPtr[s * 4 + 0] = 1.0f;                           // TextureST[s].x  (row0)
+        stPtr[(kTextureSlotArraySize + s) * 4 + 1] = 1.0f; // TextureST2[s].y (row1)
+    }
+}
+
 } // namespace GameEngine::Engine::Renderer

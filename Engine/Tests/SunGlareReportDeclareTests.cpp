@@ -21,6 +21,7 @@
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/PassPhase.h"
+#include "Rendering/Core/RenderGraph/RGBarrier.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "Rendering/Core/ReverseZ.h"
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
@@ -131,6 +132,31 @@ class DepthFillNode final : public IRenderPipelineNode
     const float& m_Depth;
 };
 
+// One sampled texture of a pass, with the shader stages (RGStage) that the graph's barrier for the read covers.
+struct SampledStages
+{
+    std::string Pass;
+    std::string Texture;
+    uint32_t Stages = 0;
+};
+
+// The textures that the passes of the SunGlare node sample.
+std::vector<SampledStages> GlareSamples(const RenderGraph::RGGraph& graph)
+{
+    std::vector<SampledStages> samples;
+    for (const RenderGraph::RGAccessRecord& access : graph.Accesses())
+    {
+        const std::string pass = graph.PassName(access.Pass) ? graph.PassName(access.Pass) : "";
+        const bool sampled = access.Access == RenderGraph::RGAccess::Sampled ||
+                             access.Access == RenderGraph::RGAccess::SampledVertex ||
+                             access.Access == RenderGraph::RGAccess::SampledCompute;
+        if (sampled && pass.find(".SunGlare.") != std::string::npos)
+            samples.push_back({pass, graph.ResourceName(access.Resource),
+                               RenderGraph::MapAccess(access.Access, graph.PassQueue(access.Pass)).Stage});
+    }
+    return samples;
+}
+
 // One frame of the view with a report open: the view's entry, and the vertex stage's values when it drew.
 struct GlareFrame
 {
@@ -140,6 +166,8 @@ struct GlareFrame
     std::optional<SunGlareVertexTerms> Terms;
     // The view's color after the frame (the sky and the sun disc), when the fixture reads it back.
     std::vector<uint8_t> Sky;
+    // Each texture that the glare pass and its report pass sample, with the stages that the graph's barrier covers.
+    std::vector<SampledStages> SampledTextures;
 };
 
 // Sets an environment variable of this process; an empty value removes it.
@@ -284,6 +312,7 @@ struct SunGlareReportFixture
         const std::vector<ViewTargetsRG> targets = {ViewTargetsRG{View, color, depth, resolve}};
         const std::vector<Rendering::ViewDesc> views(Rs->Views().GetViews().begin(), Rs->Views().GetViews().end());
         instance.Declare(frame, targets, views);
+        std::vector<SampledStages> samples = GlareSamples(frame.Graph());
         const std::shared_ptr<RGReadbackTicket> skyTicket =
             ReadSky ? RequestTextureReadbackRG(Device, frame, color, "SGR.SkyReadback") : nullptr;
         frame.MarkOutput(color);
@@ -299,6 +328,7 @@ struct SunGlareReportFixture
         if (skyTicket && skyTicket->TryGet(sky))
             out.Sky = std::move(sky.pixels);
         out.Report = report;
+        out.SampledTextures = std::move(samples);
         out.Resolved = ResolveSunGlareVertexTerms(*report);
         for (const SunGlareViewReport& entry : report->Views)
             if (entry.ViewId == View)
@@ -409,6 +439,26 @@ void ExpectGate(const GlareFrame& frame, const char* gateName)
 
 } // namespace
 
+// The glare's vertex stage reads the transmittance table and the scene depth, and the report runs the same stage. So
+// both passes sample both textures under a barrier that covers the vertex stage.
+TEST(SunGlareReportDeclare, TheGlareAndItsReportSampleTheirTexturesFromTheVertexStage)
+{
+    SunGlareReportFixture f;
+    const Rendering::SkySettings sky = DaySky();
+    if (!f.Up(&sky))
+        GTEST_SKIP() << "No Vulkan device available";
+    const GlareFrame frame = f.RunPastTheFirstFrame();
+    f.Down();
+    ASSERT_EQ(frame.SampledTextures.size(), 4u) << "the glare and its report each sample two textures";
+    for (const SampledStages& sample : frame.SampledTextures)
+    {
+        EXPECT_TRUE(sample.Stages & RenderGraph::RGStage::VertexShader)
+            << sample.Pass << " samples " << sample.Texture << " under a barrier for stages " << sample.Stages
+            << ", without the vertex stage that reads it";
+        EXPECT_TRUE(sample.Stages & RenderGraph::RGStage::FragmentShader) << sample.Pass << " " << sample.Texture;
+    }
+}
+
 // The report's packages hold the glare's vertex stages byte for byte: the report reads the shipped code.
 TEST(SunGlareReportDeclare, TheReportRunsTheShippedGlareVertexStages)
 {
@@ -446,7 +496,7 @@ TEST(SunGlareReportDeclare, ADrawnGlareReportsThePushConstantsOfItsPass)
 
     const Rendering::SkySettings& held = f.Rs->GetFeature<SkyRenderFeature>()->GetSettings();
     Rendering::AtmosphereParametersGPU atmo{};
-    Rendering::SkyRenderer::FillDefaultAtmosphere(atmo, held.planet);
+    Rendering::SkyRenderer::FillAtmosphere(atmo, held.planet, held.aerosol);
     const Mathematics::Vector3 sun = SunAhead();
     EXPECT_EQ(pc.SunDirRadius.x, sun.x);
     EXPECT_EQ(pc.SunDirRadius.y, sun.y);
@@ -490,7 +540,8 @@ TEST(SunGlareReportDeclare, AnEyeOnAnEarthSizedPlanetGivesTheGlareItsExactHeight
     ASSERT_TRUE(r.View->PushConstants.has_value()) << SunGlareGateName(r.View->Gate);
 
     Rendering::AtmosphereParametersGPU atmo{};
-    Rendering::SkyRenderer::FillDefaultAtmosphere(atmo, f.Rs->GetFeature<SkyRenderFeature>()->GetSettings().planet);
+    const auto& heldSettings = f.Rs->GetFeature<SkyRenderFeature>()->GetSettings();
+    Rendering::SkyRenderer::FillAtmosphere(atmo, heldSettings.planet, heldSettings.aerosol);
     const double shell = static_cast<double>(atmo.atmosphereRadius) - atmo.planetRadius;
     EXPECT_NEAR(r.View->PushConstants->Params.z, kHeightOverEarth / shell, 1.0e-3 / shell);
     f.Down();
@@ -707,7 +758,7 @@ TEST(SunGlareReportDeclare, EveryReaderOfAJoinedReportReadsTheVertexStage)
     f.Down();
 }
 
-// The names that get_sun_glare reports, as the pull request and the GPU debugging guide give them.
+// The gate names that get_sun_glare reports.
 TEST(SunGlareReportDeclare, EachGateHasTheNameTheMethodReports)
 {
     const std::pair<SunGlareGate, const char*> names[] = {

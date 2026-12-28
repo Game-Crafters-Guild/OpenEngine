@@ -91,6 +91,13 @@ RenderGraph::RGPassId FindPass(const RenderGraph::RGGraph& graph, std::string_vi
     return RenderGraph::kInvalidId;
 }
 
+// The pass `name` of the frame's declaration when it is not idle (RGPassBuilder::Idle), else kInvalidId.
+RenderGraph::RGPassId FindDuePass(const RenderGraph::RGFrame& frame, std::string_view name)
+{
+    const RenderGraph::RGPassId p = FindPass(frame.Graph(), name);
+    return p != RenderGraph::kInvalidId && !frame.IsPassIdle(p) ? p : RenderGraph::kInvalidId;
+}
+
 RenderGraph::RGResourceId FindResource(const RenderGraph::RGGraph& graph, std::string_view name)
 {
     for (uint32_t r = 0; r < graph.ResourceCount(); ++r)
@@ -169,7 +176,8 @@ class IrradianceReadbackTest : public ::testing::Test
         const RenderGraph::RGTexture cube = frame.ImportExternalTexture(
             "IBL_Irradiance", Ibl().GetIrradianceCube(), ResourceState::ShaderResource,
             TextureFormat::R16G16B16A16_FLOAT, 1, ImageBasedLightingFeature::kNumCaptureFaces);
-        readback.DeclareCopy(*m_Device, frame, cube, ImageBasedLightingFeature::kIrradianceSize, up, bakeDigest);
+        readback.DeclareCopy(*m_Device, frame, cube, ImageBasedLightingFeature::kIrradianceSize, up, bakeDigest,
+                             /*due=*/true);
         frame.Execute();
         readback.OnFrameSubmittedRG(frame, frame.SubmissionToken());
         m_Device->WaitForIdle();
@@ -218,7 +226,7 @@ class IrradianceReadbackTest : public ::testing::Test
         ctx.Device = m_Device.get();
         ctx.Feature = &Ibl();
         source.ScheduleBake(ctx);
-        const bool bakes = FindPass(frame.Graph(), kConvolvePass) != RenderGraph::kInvalidId;
+        const bool bakes = FindDuePass(frame, kConvolvePass) != RenderGraph::kInvalidId;
         frame.Execute();
         m_Device->WaitForIdle();
         return bakes;
@@ -369,8 +377,9 @@ TEST_F(IrradianceReadbackTest, TheSkyDeclaresTheCopyOnlyWithItsBake)
     sky.SetSettings(settings, SkySunState{});
 
     SkyEnvironmentSource source(*m_Services);
-    // Declares this frame's sky bake and returns the graph. A bake's exec latches its digest;
-    // these frames are declared, not executed, so the test latches it the way the exec does.
+    // Declares and executes this frame's sky bake and returns what it declared to run. This file does not run
+    // the sky node that writes the LUTs, so a bake can record digest 0; the test latches the digest of each
+    // bake that ran.
     struct Declared
     {
         bool Copies = false;
@@ -387,20 +396,19 @@ TEST_F(IrradianceReadbackTest, TheSkyDeclaresTheCopyOnlyWithItsBake)
         ctx.Feature = &Ibl();
         source.ScheduleBake(ctx);
         const auto& graph = frame.Graph();
-        const RenderGraph::RGPassId copy = FindPass(graph, kCopyPass);
-        const RenderGraph::RGPassId convolve = FindPass(graph, kConvolvePass);
-        const RenderGraph::RGResourceId cube = FindResource(graph, "IBL_Irradiance");
+        const RenderGraph::RGPassId copy = FindDuePass(frame, kCopyPass);
+        const RenderGraph::RGPassId convolve = FindDuePass(frame, kConvolvePass);
+        const RenderGraph::RGResourceId cube = FindResource(graph, "IBL_IrradianceNext");
         Declared out;
         out.Copies = copy != RenderGraph::kInvalidId;
         out.Bakes = convolve != RenderGraph::kInvalidId;
         out.CopyReadsTheConvolvedCube = out.Copies && out.Bakes && cube != RenderGraph::kInvalidId &&
                                         graph.HasWriteAccess(convolve, cube) && graph.HasReadAccess(copy, cube) &&
                                         convolve < copy;
+        frame.Execute();
+        m_Device->WaitForIdle();
         if (out.Bakes)
-        {
             Ibl().SetLastBakedDigest(source.InputDigest());
-            Ibl().MarkBaked();
-        }
         return out;
     };
 
@@ -423,10 +431,16 @@ TEST_F(IrradianceReadbackTest, TheSkyDeclaresTheCopyOnlyWithItsBake)
         EXPECT_FALSE(steady.Copies) << "frame " << i << ": the reading is re-derived only when the sky bakes";
     }
 
-    // The sky changes: the bake reruns and the copy follows its convolve.
+    // The sky changes: the bake reruns, spread over its frames, and the copy follows its convolve in the last.
     settings.primarySunIntensity *= 0.5f;
     sky.SetSettings(settings, SkySunState{});
-    const Declared changed = declareFrame(2 + ImageBasedLightingFeature::kIblRebakeIntervalFrames);
+    uint64_t index = 2 + ImageBasedLightingFeature::kIblRebakeIntervalFrames;
+    Declared changed = declareFrame(index++);
+    for (uint32_t step = 1; step < SkyEnvironmentSource::kSpreadBakeFrames && !changed.Bakes; ++step)
+    {
+        EXPECT_FALSE(changed.Copies) << "step " << step << ": the copy is declared before the bake's convolve";
+        changed = declareFrame(index++);
+    }
     ASSERT_TRUE(changed.Bakes) << "a changed sky must bake again; the check is void";
     EXPECT_TRUE(changed.Copies);
     EXPECT_TRUE(changed.CopyReadsTheConvolvedCube) << "the copy must read the cube the convolve writes, after it";

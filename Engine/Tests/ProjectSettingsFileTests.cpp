@@ -7,6 +7,7 @@
 #include "Engine/GameUI/UIScaleProjectSettings.h"
 #include "Engine/Rendering/AntiAliasing.h"
 #include "Engine/Rendering/AntiAliasingProjectSettings.h"
+#include "Engine/Rendering/DirectionalShadowProjectSettings.h"
 #include "Engine/Rendering/LodProjectSettings.h"
 #include "Engine/Rendering/RenderLayerNames.h"
 #include "EngineLogCapture.h"
@@ -16,8 +17,11 @@
 
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <vector>
+
+#include <nlohmann/json.hpp>
 
 namespace
 {
@@ -93,7 +97,8 @@ TEST_F(ProjectSettingsFileReaders, AProjectThatSetsEachFieldGetsTheSameValueInIt
   "window.height": 720,
   "window.vsync": false,
   "import.autoGenerateLODs": false,
-  "rendering": { "lodMode": "coverage", "renderLayerNames": ["Ground"], "hdr": { "enabled": true, "swapchainBitDepth": 16 } },
+  "rendering": { "lodMode": "coverage", "renderLayerNames": ["Ground"], "hdr": { "enabled": true, "swapchainBitDepth": 16 },
+                 "activeRenderPipeline": "RenderPipelines/Probe.rendergraph" },
   "uiScale": { "mode": "fit" }
 })");
 
@@ -108,7 +113,98 @@ TEST_F(ProjectSettingsFileReaders, AProjectThatSetsEachFieldGetsTheSameValueInIt
     EXPECT_EQ(config.hdrSwapchainBitDepth, gr::HdrSwapchainBitDepth::Float16);
     EXPECT_EQ(config.lodSelection.SelectionMode, gr::LodSelectionMode::Coverage);
     EXPECT_EQ(config.renderLayerNames.Authored(0), "Ground");
+    EXPECT_EQ(config.renderPipeline, "RenderPipelines/Probe.rendergraph");
     EXPECT_EQ(config.uiScale.mode, GameEngine::UI::UIScaleMode::Fit);
+}
+
+TEST_F(ProjectSettingsFileReaders, TheStartupSceneIsTheFirstBuildSceneElseTheProjectsStartupScene)
+{
+    AuthorProjectSettings(R"({ "build.globalScenes": "\n  Scenes/My Menu.scene \r\nScenes/Level.scene",
+  "project.startupScene": "Scenes/Main.scene" })");
+    EXPECT_EQ(GameEngine::LoadProjectGameConfig(m_Root).startupScene, "Scenes/My Menu.scene");
+
+    AuthorProjectSettings(R"({ "build.globalScenes": " \n", "project.startupScene": "Scenes/Main.scene" })");
+    EXPECT_EQ(GameEngine::LoadProjectGameConfig(m_Root).startupScene, "Scenes/Main.scene");
+
+    AuthorProjectSettings("{}");
+    EXPECT_TRUE(GameEngine::LoadProjectGameConfig(m_Root).startupScene.empty());
+}
+
+// The export writes the size and projection of the sun's shadow map into game.config, so a built game draws the sun's
+// shadow as the Editor does.
+TEST_F(ProjectSettingsFileReaders, AnExportCarriesTheSunsShadowMapSettingsIntoGameConfig)
+{
+    AuthorProjectSettings(R"({
+  "rendering": { "directionalShadowResolution": 4096, "directionalShadowProjection": "stable" }
+})");
+    const fs::path shippedPath = m_Root / "game.config";
+    ASSERT_TRUE(GameEngine::SaveGameConfig(shippedPath, GameEngine::LoadProjectGameConfig(m_Root)));
+
+    std::ifstream file(shippedPath);
+    const nlohmann::json shipped = nlohmann::json::parse(file, nullptr, /*allow_exceptions=*/false);
+    ASSERT_TRUE(shipped.is_object()) << "game.config is not a JSON object";
+    ASSERT_TRUE(shipped.contains("rendering"));
+    const nlohmann::json& rendering = shipped["rendering"];
+    ASSERT_TRUE(rendering.contains("directionalShadowResolution"))
+        << "the export dropped the project's shadow map size, so a built game draws another size than the Editor";
+    EXPECT_EQ(rendering["directionalShadowResolution"], 4096);
+    ASSERT_TRUE(rendering.contains("directionalShadowProjection"));
+    EXPECT_EQ(rendering["directionalShadowProjection"], "stable");
+}
+
+// A stored sun shadow setting that the readers cannot use is named once, with the value and the fix, by the export's
+// reader of the project file and by the Player's reader of game.config.
+TEST_F(ProjectSettingsFileReaders, AnUnusableSunShadowSettingIsNamedByTheExportAndByThePlayer)
+{
+    using GameEngine::TestLog::CountLinesContaining;
+    using GameEngine::TestLog::FirstLineContaining;
+    constexpr const char* kSteps = "not one of 1024, 2048, 4096 or 8192";
+    constexpr const char* kPlace = "Project Settings > Rendering > Directional Shadows";
+    std::vector<std::string> lines;
+    GameEngine::TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+
+    AuthorProjectSettings(R"({
+  "rendering": { "directionalShadowResolution": 4096.0, "directionalShadowProjection": "fast" }
+})");
+    (void)GameEngine::LoadProjectGameConfig(m_Root);
+    Logger::Log::Flush();
+    const std::string size = FirstLineContaining(lines, "rendering.directionalShadowResolution is 4096.0");
+    EXPECT_EQ(CountLinesContaining(lines, "rendering.directionalShadowResolution is"), 1u);
+    EXPECT_NE(size.find("ProjectSettings.json"), std::string::npos) << size;
+    EXPECT_NE(size.find(kSteps), std::string::npos) << size;
+    const std::string usesDefault =
+        "uses " + std::to_string(GameEngine::Rendering::DirectionalShadowProjectSettings::kDefaultResolution);
+    EXPECT_NE(size.find(usesDefault), std::string::npos) << size;
+    EXPECT_NE(size.find(kPlace), std::string::npos) << size;
+    const std::string projection = FirstLineContaining(lines, "rendering.directionalShadowProjection is \"fast\"");
+    EXPECT_NE(projection.find("not \"close\" or \"stable\""), std::string::npos) << projection;
+    EXPECT_NE(projection.find(kPlace), std::string::npos) << projection;
+
+    const fs::path shippedPath = m_Root / "game.config";
+    {
+        std::ofstream file(shippedPath, std::ios::binary);
+        file << R"({ "rendering": { "directionalShadowResolution": true } })";
+    }
+    capture.Clear();
+    (void)GameEngine::LoadGameConfig(shippedPath);
+    Logger::Log::Flush();
+    const std::string shipped = FirstLineContaining(lines, "rendering.directionalShadowResolution is true");
+    EXPECT_NE(shipped.find("game.config"), std::string::npos) << shipped;
+    EXPECT_NE(shipped.find(kSteps), std::string::npos) << shipped;
+
+    AuthorProjectSettings(R"({ "rendering": { "directionalShadowResolution": 5000 } })");
+    capture.Clear();
+    EXPECT_EQ(GameEngine::LoadProjectGameConfig(m_Root).directionalShadows.Resolution, std::optional<uint32_t>(4096u));
+    Logger::Log::Flush();
+    EXPECT_NE(FirstLineContaining(lines, "rendering.directionalShadowResolution is 5000").find("uses 4096"),
+              std::string::npos);
+
+    AuthorProjectSettings(
+        R"({ "rendering": { "directionalShadowResolution": 8192, "directionalShadowProjection": "stable" } })");
+    capture.Clear();
+    (void)GameEngine::LoadProjectGameConfig(m_Root);
+    Logger::Log::Flush();
+    EXPECT_EQ(CountLinesContaining(lines, "rendering.directionalShadow"), 0u) << "a usable setting was named";
 }
 
 TEST_F(ProjectSettingsFileReaders, AProjectWithNoSettingsFileGetsTheEngineDefaultsUnderItsFolderName)
@@ -175,7 +271,7 @@ TEST_F(ProjectSettingsFileReaders, BothLoadersReadEachHdrKeyAndKeepTheDefaultFor
 }
 
 // A settings file the export cannot read, and a window size it does not use as written, each get one warning that
-// names the file or the key, the stored value and what the export uses.
+// names the file or the key, the stored value and what the game uses.
 TEST_F(ProjectSettingsFileReaders, AFileThatIsNotJsonAndAWindowSizeNotUsedAsWrittenEachGetAWarning)
 {
     using GameEngine::TestLog::CountLinesContaining;
@@ -195,10 +291,30 @@ TEST_F(ProjectSettingsFileReaders, AFileThatIsNotJsonAndAWindowSizeNotUsedAsWrit
     EXPECT_EQ(CountLinesContaining(lines, "is not a JSON object"), 1u);
     EXPECT_NE(FirstLineContaining(lines, "'" + file + "' is not a JSON object").find("fix the file or delete it"),
               std::string::npos);
-    EXPECT_NE(FirstLineContaining(lines, "window.width is " + aboveTheBound).find("the export uses " + bound),
+    EXPECT_NE(FirstLineContaining(lines, "window.width is " + aboveTheBound).find("the game uses " + bound),
               std::string::npos);
-    EXPECT_NE(FirstLineContaining(lines, "window.height is 720.5").find("the export uses 1080"), std::string::npos);
+    EXPECT_NE(FirstLineContaining(lines, "window.height is 720.5").find("the game uses 1080"), std::string::npos);
 }
+
+#ifndef _WIN32
+// Permission bits do not close a file for its owner on Windows.
+TEST_F(ProjectSettingsFileReaders, ASettingsFileThatCannotBeOpenedGetsAWarningThatNamesIt)
+{
+    using GameEngine::TestLog::CountLinesContaining;
+    std::vector<std::string> lines;
+    GameEngine::TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+    AuthorProjectSettings(R"({ "window.width": 1280 })");
+    const fs::path file = ProjectSettingsFilePath(m_Root);
+
+    fs::permissions(file, fs::perms::none);
+    const GameEngine::GameConfig config = GameEngine::LoadProjectGameConfig(m_Root);
+    fs::permissions(file, fs::perms::owner_all);
+    Logger::Log::Flush();
+
+    EXPECT_EQ(config.windowWidth, 1920u);
+    EXPECT_EQ(CountLinesContaining(lines, "could not open '" + GameEngine::PathToUtf8(file) + "'"), 1u);
+}
+#endif
 
 // A size outside the Player's window bound is clamped to the bound with one warning, by the loader and by the
 // Player's reader of a game.config. The game.config written from the loader's result gets no second warning.
@@ -219,9 +335,9 @@ TEST_F(ProjectSettingsFileReaders, AWindowSizeOutsideThePlayersBoundIsClampedWit
     EXPECT_EQ(shipped.windowWidth, 320u);
     EXPECT_EQ(shipped.windowHeight, 7680u);
     Logger::Log::Flush();
-    EXPECT_EQ(CountLinesContaining(lines, "not a whole number of pixels from 320 to 7680; the export uses"), 2u);
-    EXPECT_NE(FirstLineContaining(lines, "window.width is 319").find("the export uses 320"), std::string::npos);
-    EXPECT_NE(FirstLineContaining(lines, "window.height is 7681").find("the export uses 7680"), std::string::npos);
+    EXPECT_EQ(CountLinesContaining(lines, "not a whole number of pixels from 320 to 7680; the game uses"), 2u);
+    EXPECT_NE(FirstLineContaining(lines, "window.width is 319").find("the game uses 320"), std::string::npos);
+    EXPECT_NE(FirstLineContaining(lines, "window.height is 7681").find("the game uses 7680"), std::string::npos);
     EXPECT_EQ(CountLinesContaining(lines, "the Player uses"), 0u);
 
     {

@@ -1,0 +1,37 @@
+#version 450
+
+// Test-only probe for GlassScreenTapShaderTests: evaluates Includes/glass_screen_tap.glsl on the device, so the tests
+// measure the shipped GLSL.
+
+#include "Includes/glass_screen_tap.glsl"
+
+layout(local_size_x = 1) in;
+
+// Two lookups of one surface: `At` is the first one's place on the screen, `ExitAt` the place of the one that covers it.
+// `FirstColor` is what the first one reads: 1 makes FirstWeight its weight.
+// Out: the share of `At`, and how much of the background each lookup and the environment give together.
+struct Probe
+{
+    vec2  At;
+    vec2  ExitAt;
+    float FirstColor;
+    float Share;
+    float FirstWeight;
+    float ExitWeight;
+    float EnvironmentWeight;
+};
+layout(set = 0, binding = 0) buffer ProbeData { Probe values[]; } uData;
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    float share = GE_GlassScreenTapShare(uData.values[i].At);
+    uData.values[i].Share = share;
+    // Each source is one color channel, so the mixed background holds the three weights.
+    vec3 color = vec3(uData.values[i].FirstColor, 0.0, 0.0);
+    GE_CoverGlassScreenTap(color, share, vec3(0.0, 1.0, 0.0), GE_GlassScreenTapShare(uData.values[i].ExitAt));
+    vec3 background = mix(vec3(0.0, 0.0, 1.0), color, share);
+    uData.values[i].FirstWeight       = background.x;
+    uData.values[i].ExitWeight        = background.y;
+    uData.values[i].EnvironmentWeight = background.z;
+}

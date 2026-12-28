@@ -26,6 +26,57 @@ enum class StoreSaveWait : uint8
     WaitForPeers,
 };
 
+// The store's file, as the store found it when it last looked.
+enum class StoreFileState : uint8
+{
+    // The store holds every row of the file, or the file does not exist.
+    Read,
+    // The file is empty or has no format header. The store did not take its rows.
+    Damaged,
+    // A line of the file is no row (StoreFileLook::BrokenLine). The store keeps the rows that it has, or at its load
+    // the rows of the other lines, and does not write until a person corrects the line. A cut last line that a save
+    // left is healed instead: at a load, and in a file that processes share.
+    BrokenLine,
+    // Version control left merge markers in the file. The store holds the rows of both sides and does not write.
+    Conflicted,
+    // A newer version of the engine wrote the file, so a row can mean something else than here. The store takes no row
+    // of it, keeps the rows that it has, and does not write.
+    NewerVersion,
+    // The file could not be read, or it changed during the read. The next look reads it again.
+    Busy,
+};
+
+struct StoreFileLook
+{
+    StoreFileState State = StoreFileState::Read;
+    // Of the state BrokenLine: the first such line and what is wrong, as "line 12 (what is wrong)".
+    std::string BrokenLine;
+    // Another program wrote or removed the file since the store last read or wrote it.
+    bool Changed = false;
+};
+
+// What JoinFileChanges changed in the store: each row and redirect as it was and as it is now.
+struct StoreFileChanges
+{
+    struct Row
+    {
+        std::optional<AssetRecord> Before;
+        std::optional<AssetRecord> After;
+        bool WasInFile = false; // the file held a row with this GUID, so a saved scene can name it
+    };
+    struct Redirect
+    {
+        GUID From = GUID::Null();
+        GUID Before = GUID::Null(); // null: no redirect
+        GUID After = GUID::Null();  // null: no redirect
+    };
+
+    std::vector<Row> Rows;
+    std::vector<Redirect> Redirects;
+
+    bool Empty() const { return Rows.empty() && Redirects.empty(); }
+};
+
 // Authoritative persistence for asset identity + user-authored metadata.
 // This is designed to be git-friendly (text format, deterministic output).
 class IAssetStore
@@ -35,12 +86,38 @@ class IAssetStore
 
     virtual bool LoadFromFile(const std::filesystem::path& filePath, std::string* outError = nullptr) = 0;
     virtual bool SaveToFile(const std::filesystem::path& filePath, std::string* outError = nullptr,
-                            StoreSaveWait wait = StoreSaveWait::NonBlocking) const = 0;
+                            StoreSaveWait wait = StoreSaveWait::NonBlocking) = 0;
+
+    // Another program can write the store's file while the store is open: version control, a second editor, a tool.
+    // True when the file at `filePath`, the store's own, is not as this store last read or wrote it. One file-system
+    // call; on a disk with a clock of whole seconds also a read of the file for two seconds after each write.
+    virtual bool IsFileChanged(const std::filesystem::path& filePath) = 0;
+    // Reads the file when IsFileChanged and joins it row by row with the changes of this store that are not saved.
+    // The file wins, except for a value that changed only here.
+    virtual StoreFileLook JoinFileChanges(const std::filesystem::path& filePath) = 0;
+    // Drains what the joins changed since the last call. SaveToFile joins too.
+    virtual StoreFileChanges TakeFileChanges() = 0;
+
+    // For a file that cannot be saved: writes the unsaved changes, each with the saved row that it changed, to
+    // `filePath`. ReadUnsavedChanges joins them with the rows of a later session, each where the row still has the value
+    // that it changed. A newer value stays, and a row that is gone comes back only for a renamed file. The log names
+    // each change that is dropped. While the file has a broken line, no value is newer.
+    virtual bool WriteUnsavedChanges(const std::filesystem::path& filePath, std::string* outError = nullptr) const = 0;
+    virtual bool ReadUnsavedChanges(const std::filesystem::path& filePath, std::string* outError = nullptr) = 0;
+    // Another number after each change that WriteUnsavedChanges writes.
+    virtual uint64 GetUnsavedRevision() const = 0;
 
     // Upsert/remove records. UpsertAsset writes the record whole — use it only
     // where the caller owns every field (replay, reconciliation, tools).
     virtual bool UpsertAsset(const AssetRecord& record, std::string* outError = nullptr) = 0;
     virtual bool RemoveAsset(const GUID& guid, std::string* outError = nullptr) = 0;
+    // For a file that is at `canonicalPath` again: puts back the row that RemoveAsset took from there last, with its
+    // GUID and settings, also after a save. A table that another program writes replaces the removed rows. Returns the
+    // GUID, or nothing when no such row is known, the path has a row, or the GUID has or had a later one elsewhere.
+    virtual std::optional<GUID> RestoreRemovedAsset(const std::string& canonicalPath) = 0;
+    // Removes the row of a file that gets another GUID, and returns it. RestoreRemovedAsset does not know it: a new file
+    // at the path is another asset.
+    virtual std::optional<AssetRecord> TakeAsset(const GUID& guid) = 0;
     virtual bool MarkMissing(const GUID& guid, bool missing, std::string* outError = nullptr) = 0;
 
     // Fold one registrar's observation onto the stored row under this store's
@@ -49,7 +126,8 @@ class IAssetStore
     // registrars of one asset (a directory scan and a caller registering the
     // same file) otherwise resolve last-writer-wins on stale snapshots, and the
     // one that could not classify the asset wins as often as the one that
-    // could.
+    // could. The path of the row stays when RowKeepsItsPath says so; a rename
+    // writes its letters with UpsertAsset.
     virtual StoreMergeResult MergeObservation(const AssetObservation& observation,
                                               AssetRecord& outMerged,
                                               std::string* outError = nullptr) = 0;
@@ -132,6 +210,17 @@ class IAssetStore
     // references authored against it keep resolving. Default-empty for stores
     // that do not arbitrate path keys.
     virtual std::vector<AssetRecord> TakeDisplacedRecords() { return {}; }
+
+    // The version of the content that the owner of this store last compared the rows with: for the table of a package,
+    // which version of the package. The store only keeps the text. Empty when no owner wrote one, when the file holds
+    // no readable one, and when a merge left two.
+    virtual std::string GetContentVersion() const = 0;
+    // False when `version` is the present one. A save writes it with the rows. WriteUnsavedChanges leaves it out: the
+    // owner then compares the rows again at the next start.
+    virtual bool SetContentVersion(const std::string& version) = 0;
+
+    // The next save that has changes writes the whole file with its rows sorted, and adds no lines to the old one.
+    virtual void RewriteFileOnNextSave() = 0;
 };
 
 } // namespace GameEngine::AssetDatabase

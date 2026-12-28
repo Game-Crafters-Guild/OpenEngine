@@ -28,14 +28,7 @@ static int FcWeightFromCss(int weight)
 #endif
 
 #if defined(GE_HAVE_FONTCONFIG) && GE_HAVE_FONTCONFIG
-constexpr GenericFontFamily kGenericFamilies[] = {
-    {"sans-serif", "DejaVu Sans"},
-    {"sansserif", "DejaVu Sans"},
-    {"system-ui", "DejaVu Sans"},
-    {"serif", "DejaVu Serif"},
-    {"monospace", "DejaVu Sans Mono"},
-    {"ui-monospace", "DejaVu Sans Mono"},
-};
+constexpr GenericFontFaces kGenericFaces{"DejaVu Sans", "DejaVu Serif", "DejaVu Sans Mono"};
 
 static int FcSlantFromStyle(SystemFontStyle style)
 {
@@ -58,7 +51,7 @@ bool TryResolveSystemFontFile(std::string_view family, int weight, SystemFontSty
     (void)style;
     return false;
 #else
-    family = MapGenericFontFamily(family, kGenericFamilies);
+    family = MapGenericFontFamily(family, kGenericFaces);
     if (family.empty())
         return false;
 

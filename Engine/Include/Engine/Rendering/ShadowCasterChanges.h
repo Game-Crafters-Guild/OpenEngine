@@ -27,7 +27,38 @@ enum class ShadowCasterClass : uint8_t
     Dynamic,
 };
 
-// Bounds enclosing BOTH the previous and current caster bounds, centered at an exact
+// What changed a caster. The counters read it, and a moved row that may deform (Transform) makes its cascades take
+// the sway.
+enum class ShadowCasterChangeSource : uint8_t
+{
+    Transform, // A written row changed a caster input: its placement, mesh, material, flags or another field.
+    Pose,      // A skin pose changed: the row stays the same.
+    Presence,  // The caster appeared or vanished, or changed outside its row (a new mesh upload).
+    Count,
+};
+
+// The caster changes of one class that one advance of a world can name. More of them read as unbounded for that class:
+// so many changes are a bulk change (a scene load writes every row). A change takes 40 bytes, so the lists of a world
+// stay under 2 MB each.
+inline constexpr uint32_t kMaxCasterChangesPerClass = 16384;
+
+// The storage that the lists of the store and of the render extraction reserve at their setup. A frame with more
+// changes grows a list by the vector's geometric rule, up to about kMaxCasterChangesPerClass for each class; the list
+// keeps the storage.
+inline constexpr size_t kReservedCasterChanges = 1024;
+
+// The bits that name what passed kMaxCasterChangesPerClass.
+enum CasterChangeOverflow : uint32_t
+{
+    kCasterOverflowStatic = 1u << 0,
+    kCasterOverflowDynamic = 1u << 1,
+    kCasterOverflowPosed = 1u << 2, // With kCasterOverflowDynamic: the change that passed the ceiling is a pose.
+};
+
+// The displacement bound of a change that has no known bound.
+inline constexpr float kUnknownCasterDisplacement = -1.0f;
+
+// A sphere enclosing BOTH the previous and current caster reach (CasterReachRadius), centered at an exact
 // world position. A departing caster must invalidate the map that still contains its old shadow.
 struct ShadowCasterChangeSphere
 {
@@ -35,6 +66,12 @@ struct ShadowCasterChangeSphere
     float Radius = 0.0f;
     // Dynamic when each row of the change that casts is dynamic: no static layer held the caster.
     ShadowCasterClass Class = ShadowCasterClass::Static;
+    ShadowCasterChangeSource Source = ShadowCasterChangeSource::Transform;
+    // The largest distance in meters that a point of the rigid caster moved, or kUnknownCasterDisplacement.
+    float DisplacementBound = kUnknownCasterDisplacement;
+    // Set when a row of the change has a depth material-dependent material: each material that moves its own
+    // vertices is one, so a clear flag proves that the caster does not deform.
+    bool MayDeform = false;
 };
 
 /// Static when a row of the change that casts is a static caster: a caster that
@@ -42,16 +79,26 @@ struct ShadowCasterChangeSphere
 ShadowCasterClass ChangedCasterClass(const Rendering::GPUInstance& previous,
                                      const Rendering::GPUInstance& current);
 
-/// The sphere that holds a caster's previous and current bounds, each radius widened
-/// by `deformationMargins` (DeformedCullRadius), then scaled by `boundsScale`. Both
-/// centers compose against the current row's sector. Its class is ChangedCasterClass.
+/// The radius around the row's bounding center that the caster can draw to: its bounds widened by the material's
+/// deformation margin and the skinned pose reach (DeformedCullRadius), times kCullMarginConservative for a skinned row,
+/// as the view margin of the camera's and the first cascade's frustum test widens it.
+float CasterReachRadius(const Rendering::GPUInstance& row, std::span<const float> deformationMargins);
+
+/// The sphere that holds the reach (CasterReachRadius) of a caster's previous and current rows; both centers compose
+/// against the current row's sector. Its class is ChangedCasterClass. `source` is the caller's: Presence needs
+/// SameCasterRow of both rows, and only Transform carries a displacement bound.
 ShadowCasterChangeSphere EnclosingCasterSphere(const Rendering::GPUInstance& previous,
-                                               const Rendering::GPUInstance& current, float boundsScale,
+                                               const Rendering::GPUInstance& current, ShadowCasterChangeSource source,
                                                std::span<const float> deformationMargins);
+
+/// True when both rows give every shadow reader the same input (the depth passes, the shadow culling, the caster
+/// sphere): transform, normal matrix, sector, bounds, mesh, material, flags, LOD bias, palette offset, layers and
+/// custom0. The previous transform and the runtime id are not compared.
+bool SameCasterRow(const Rendering::GPUInstance& a, const Rendering::GPUInstance& b);
 
 /// For a producer that writes GPU scene rows outside the extraction: appends the change
 /// that writing `current` over `previous` makes (null `previous`: a new row). It appends
-/// nothing when both rows hold the same transform, bounds, mesh, material and flags.
+/// nothing when SameCasterRow holds for both rows.
 void AppendCasterRowChange(const Rendering::GPUInstance* previous, const Rendering::GPUInstance& current,
                            std::span<const float> deformationMargins,
                            std::vector<ShadowCasterChangeSphere>& changes);
@@ -61,8 +108,6 @@ enum class ShadowCasterChangeScope : uint8_t
 {
     Bounded,           // The spheres enclose every changed caster.
     Unbounded,         // Any caster can have changed: every light and cascade refreshes.
-    DynamicUnbounded,  // Dynamic casters changed beyond the spheres: static layers keep,
-                       // every other consumer refreshes.
     VertexDeformation, // Only material vertex motion (vegetation sway): no caster moved,
                        // appeared or vanished. The spheres are empty; a consumer that
                        // cannot bound the drift treats it as Unbounded.
@@ -93,6 +138,10 @@ class ShadowCasterChangeStage;
 class ShadowCasterChanges
 {
   public:
+    /// The frames in a row with no overflow that end an overflow episode of a world. An episode logs one line for each
+    /// class.
+    static constexpr uint32_t kOverflowEpisodeFrames = 64;
+
     ShadowCasterChanges();
     ~ShadowCasterChanges();
     ShadowCasterChanges(const ShadowCasterChanges&) = delete;
@@ -110,6 +159,10 @@ class ShadowCasterChanges
     /// read takes `posedCasterSpheres` in its place; otherwise this does nothing.
     void AttributeSkinPoseChange(uint64 worldId,
                                  std::span<const ShadowCasterChangeSphere> posedCasterSpheres);
+    /// True when the world's advance holds a skin pose change that AttributeSkinPoseChange can still name.
+    bool HasUnnamedSkinPoseChange(uint64 worldId) const;
+    /// The CasterChangeOverflow bits of what passed kMaxCasterChangesPerClass in an advance since the last call.
+    uint32_t TakeSphereOverflow(uint64 worldId);
     /// A new stage for one producer, joined in creation order at every JoinStages. The
     /// returned pointer is the producer's handle: when the last copy is destroyed, the
     /// stage leaves the store and a change still staged in it is dropped.
@@ -140,12 +193,15 @@ class ShadowCasterChanges
         uint32_t DynamicSpheres = 0;
         // A skin pose changed and the extraction has not named the posed casters.
         bool SkinPoseUnattributed = false;
+        uint32_t SphereOverflow = 0; // Outlives the advance: TakeSphereOverflow clears it.
+        uint32_t LoggedOverflow = 0; // The class bits that logged their line in this overflow episode.
+        uint32_t FramesSinceOverflow = 0; // The CloseAll calls since the last overflow.
         std::vector<ShadowCasterChangeSphere> Spheres;
     };
-    // An advance with more spheres of one class than this is unbounded for that class.
-    static constexpr uint32_t kMaxSpheresPerClass = 128;
     // Opens the world's advance for this frame when it is closed.
     WorldAdvance& Open(uint64 worldId);
+    // Records that `sphere` passed the ceiling of its class, and logs the first overflow of an episode.
+    static void MarkOverflow(WorldAdvance& changes, const ShadowCasterChangeSphere& sphere);
     // True when a stage holds a change of `worldId` that no join moved in yet.
     bool StagedChangeWaits(uint64 worldId) const;
 

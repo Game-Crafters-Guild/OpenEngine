@@ -5,7 +5,7 @@
 // hook — so one Initialize must re-register nothing, and every registry entry
 // must be spelled by its canonical type name.
 //
-// A second registrar fails in one of two ways, and the two tests pin one each. If
+// A second registrar fails in one of two ways, and the first two tests pin one each. If
 // it reaches a type AFTER the canonical registrar, the registry skips it and the
 // only trace is its "already registered, skipping" line (the first test reads the
 // log for exactly that). If it reaches a type FIRST under another spelling — the
@@ -18,6 +18,8 @@
 #include "Components/Transform.h"
 #include "Core/Application.h"
 #include "Core/Engine.h"
+#include "ECS/Component/ComponentFactory.h"
+#include "ECS/Component/ComponentFieldRegistry.h"
 #include "ECS/Component/ComponentRegistry.h"
 #include "ECS/Component/ComponentTypeName.h"
 #include "ECS/ECS.h"
@@ -57,7 +59,7 @@ class EngineComponentRegistrationTests : public ::testing::Test
         Logger::Log::Flush();
         ASSERT_EQ(TestLog::CountLinesContaining(m_Lines, "log-capture self test"), 1u)
             << "the log capture is not receiving Debug-level engine lines";
-        m_Lines.clear();
+        m_Capture->Clear();
 
         m_OriginalWorkingDirectory = std::filesystem::current_path();
         m_Workspace = TestUtils::MakeUniqueTempDirectory("EngineComponentRegistrationTests");
@@ -112,6 +114,19 @@ TEST_F(EngineComponentRegistrationTests, EveryRegisteredComponentIsKeyedByItsCan
         EXPECT_EQ(info->TypeId, Hashing::Fnv1a64(name))
             << "'" << name << "' is registered under a spelling other than its canonical type name";
     }
+}
+
+// With no game module, the engine must be able to add each component that Add Component lists. A C++ use of a type in
+// this file registers its storage here, so the test finds the types through the list.
+TEST_F(EngineComponentRegistrationTests, TheEngineHasTheStorageOfEachComponentThatAddComponentLists)
+{
+    const std::vector<ECS::ComponentTypeId> listed = ECS::ComponentFactory::RegisteredTypes();
+    ASSERT_FALSE(listed.empty());
+    std::string missing;
+    for (const ECS::ComponentTypeId type : listed)
+        if (!ECS::ComponentRegistry::GetHandler(type))
+            missing += "\n  " + std::string(ECS::ComponentFieldRegistry::GetCanonicalName(type));
+    EXPECT_TRUE(missing.empty()) << "add GE_INSTANTIATE_ENGINE_COMPONENT in the engine for:" << missing;
 }
 
 } // namespace

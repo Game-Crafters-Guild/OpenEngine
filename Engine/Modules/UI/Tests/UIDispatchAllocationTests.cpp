@@ -23,13 +23,21 @@
 #include <gtest/gtest.h>
 
 #include "UI/Controls/BaseField.h"
+#include "UI/Controls/Label.h"
+#include "UI/StyleDeclaration.h"
+#include "UI/StyleProperties.h"
+#include "UI/UIManager.h"
 #include "UI/UIElement.h"
 #include "UI/UIEvents.h"
+#include "UI/UiContext.h"
+#include "UI/UiDispatcher.h"
 #include "Memory/AllocationCountScope.h"
+#include "Memory/Testing/EngineAllocationsCounted.h"
 
 #include <cstddef>
 #include <iostream>
 #include <memory>
+#include <string>
 
 using namespace GameEngine;
 
@@ -333,4 +341,158 @@ TEST(UIDispatchAllocationTests, ASubscribedTextChangeAllocatesNothing)
         << "over " << kIterations
         << " changes; the dispatch-window copy is allocating per dispatch instead of reusing its "
            "buffer, or something on the dispatch path is copying the handler list";
+}
+
+// The fault guard on the dispatch path (UI::InvokeHandlerGuarded) costs nothing until a handler throws:
+// the try blocks are table-based, and the site it names is built on the stack. A warm dispatch of 1,000
+// events through the control's own handling and a subscriber, both under the guard, allocates nothing.
+TEST(UIDispatchAllocationTests, AWarmDispatchThroughTheFaultGuardAllocatesNothing)
+{
+    UIElement element;
+    int seen = 0;
+    element.RegisterEventHandler(kEventMouseDown, [&](UIEvent&) { ++seen; });
+    UIEvent warm{};
+    warm.Id = kEventMouseDown;
+    element.DispatchEvent(warm); // outside the window: the first dispatch settles the handler table
+
+    constexpr int kEvents = 1000;
+    size_t allocations = 0;
+    {
+        const Memory::AllocationCountScope probe(Memory::CountWindow::Process);
+        for (int i = 0; i < kEvents; ++i)
+        {
+            UIEvent e{};
+            e.Id = kEventMouseDown;
+            element.DispatchEvent(e);
+        }
+        allocations = probe.Count();
+    }
+
+    ASSERT_EQ(seen, kEvents + 1) << "control: the subscriber must run for every event, or a zero means nothing ran";
+    EXPECT_EQ(allocations, 0u) << "a warm dispatch through the fault guard allocated " << allocations << " times over "
+                               << kEvents << " events; the guard must cost nothing on the path that does not throw";
+}
+
+// An element's posted action runs under the fault guard inside its wrapper. The post itself builds the
+// queued std::function; the drain that runs 1,000 warm posted actions through the guard allocates nothing.
+TEST(UIDispatchAllocationTests, AWarmDrainOfPostedActionsThroughTheFaultGuardAllocatesNothing)
+{
+    UI::UiDispatcher dispatcher;
+    UI::UiContextScope scope(&dispatcher, nullptr);
+    UIElement element;
+    int ran = 0;
+    constexpr int kActions = 1000;
+    for (int i = 0; i < kActions; ++i)
+        element.PostAction([&ran] { ++ran; });
+    dispatcher.Drain(); // outside the window: the drain buffer grows to its size here
+
+    for (int i = 0; i < kActions; ++i)
+        element.PostAction([&ran] { ++ran; });
+    size_t allocations = 0;
+    {
+        const Memory::AllocationCountScope probe(Memory::CountWindow::Process);
+        dispatcher.Drain();
+        allocations = probe.Count();
+    }
+
+    ASSERT_EQ(ran, 2 * kActions) << "control: every posted action must run, or a zero means nothing ran";
+    EXPECT_EQ(allocations, 0u) << "a warm drain of " << kActions << " posted actions allocated " << allocations
+                               << " times; the guard in the post's wrapper must build no std::function";
+}
+
+// A STEADY FRAME'S UI ASKS FOR NO MEMORY. A game sets its labels and style values every frame,
+// mostly to what they already hold; those sets must cost nothing. The texts here are longer than
+// 22 characters on purpose: a shorter std::string stays in place, and the arm would be green
+// without the change it pins.
+namespace
+{
+constexpr const char* kSteadyText = "Gold 1250 / Wood 830 / Stone 415 / Pop 42";
+
+template <class Step>
+size_t RequestsOver(int repeats, Step&& step)
+{
+    const Memory::AllocationCountScope probe(Memory::CountWindow::ThisThread);
+    for (int i = 0; i < repeats; ++i)
+        step();
+    return probe.Count();
+}
+} // namespace
+
+// A game passes its label text as a const char*. Label::SetText takes a view and compares it with
+// the stored text, so an unchanged text builds no temporary string.
+TEST(UIDispatchAllocationTests, AnUnchangedLabelTextFromACharPointerAsksForNoMemory)
+{
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    Label label;
+    // Control: the first set stores the text, and the probe sees that store in Label's own code.
+    const size_t firstSet = RequestsOver(1, [&] { label.SetText(kSteadyText); });
+    ASSERT_EQ(label.GetText(), kSteadyText);
+    ASSERT_GE(firstSet, 1u) << "the probe saw no request for a new long text, so a zero below would prove nothing";
+
+    constexpr int kFrames = 64;
+    const size_t steady = RequestsOver(kFrames, [&] { label.SetText(kSteadyText); });
+    EXPECT_EQ(steady, 0u) << "an unchanged label text asked for memory " << steady << " times over " << kFrames
+                          << " sets";
+
+    // A view into the label's own text is stored correctly (the copy may overlap its source).
+    label.SetText(std::string_view(label.GetText()).substr(5));
+    EXPECT_EQ(label.GetText(), "1250 / Wood 830 / Stone 415 / Pop 42");
+}
+
+// The same image set on an element's style each frame: the compare runs before the stored entry
+// is built, so the image name is not copied.
+TEST(UIDispatchAllocationTests, AnUnchangedStyleImageNameAsksForNoMemory)
+{
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    const BackgroundImageSource image = BackgroundImageSource::Resource("an_image_name_longer_than_the_string_buffer");
+    StyleDeclaration style;
+    // Control: the first set stores the name, and the probe sees that copy.
+    const size_t firstSet = RequestsOver(1, [&] { style.Set(Style::BackgroundImage, image); });
+    ASSERT_EQ(style.Get(Style::BackgroundImage), image);
+    ASSERT_GE(firstSet, 1u) << "the probe saw no request for a new long name, so a zero below would prove nothing";
+
+    constexpr int kFrames = 64;
+    const size_t steady = RequestsOver(kFrames, [&] { style.Set(Style::BackgroundImage, image); });
+    EXPECT_EQ(steady, 0u) << "an unchanged style image asked for memory " << steady << " times over " << kFrames
+                          << " sets";
+
+    // Controls: a changed name is stored, and so is a value set while a keyword is stored.
+    const BackgroundImageSource other = BackgroundImageSource::Resource("another_image_name_longer_than_the_buffer");
+    style.Set(Style::BackgroundImage, other);
+    EXPECT_EQ(style.Get(Style::BackgroundImage), other) << "a changed image name must be stored";
+    style.SetKeyword(Style::BackgroundImage, StyleKeyword::Inherit);
+    style.Set(Style::BackgroundImage, other);
+    EXPECT_EQ(style.Get(Style::BackgroundImage), other) << "a value set over a keyword must be stored";
+}
+
+// The :focus-within chain is rebuilt on every update. Its storage is kept, so a steady frame with a
+// focused element some levels deep asks for nothing.
+TEST(UIDispatchAllocationTests, ASteadyUpdateWithADeepFocusAsksForNoMemory)
+{
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    UIManager ui{nullptr};
+    auto root = std::make_unique<UIElement>();
+    UIElement* parent = root.get();
+    for (int depth = 0; depth < 4; ++depth)
+    {
+        auto child = std::make_unique<UIElement>();
+        UIElement* next = child.get();
+        parent->AddChild(std::move(child));
+        parent = next;
+    }
+    parent->SetId("leaf");
+    parent->SetFocusable(true);
+    ui.SetRoot(std::move(root));
+    ui.SetFocusById("leaf");
+    for (int i = 0; i < 4; ++i)
+        ui.Update(0.0f, /*interactive=*/false);
+
+    constexpr int kFrames = 16;
+    const size_t steady = RequestsOver(kFrames, [&] { ui.Update(0.0f, /*interactive=*/false); });
+    ASSERT_EQ(ui.GetFocusedElementId(), "leaf") << "control: the leaf must still hold focus";
+    EXPECT_EQ(steady, 0u) << "a steady update with a focused element asked for memory " << steady
+                          << " times over " << kFrames << " frames";
 }

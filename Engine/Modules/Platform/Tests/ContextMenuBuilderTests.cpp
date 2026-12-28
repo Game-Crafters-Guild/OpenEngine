@@ -67,6 +67,14 @@ public:
     {
         m_Shortcuts.emplace_back(commandId, keyText);
     }
+    void SetItemIcon(uint32_t commandId, const std::string& imagePath) override
+    {
+        m_ItemIcons.emplace_back(commandId, imagePath);
+    }
+    void SetItemTooltip(uint32_t commandId, const std::string& text) override
+    {
+        m_Tooltips.emplace_back(commandId, text);
+    }
     void Show(Platform::Window*, int, int) override {}
 
     std::vector<SubMenuRecord>    m_SubMenus;
@@ -74,6 +82,8 @@ public:
     std::vector<SeparatorRecord>  m_Separators;
     std::vector<std::pair<uint32_t, std::string>> m_SubMenuIcons;
     std::vector<std::pair<uint32_t, std::string>> m_Shortcuts;
+    std::vector<std::pair<uint32_t, std::string>> m_ItemIcons;
+    std::vector<std::pair<uint32_t, std::string>> m_Tooltips;
 
 private:
     uint32_t m_NextId = 1;
@@ -147,31 +157,36 @@ TEST(ContextMenuBuilderTests, ReusesSubmenusForSharedPrefixes)
 }
 
 
-TEST(ContextMenuBuilderTests, CreatesSubmenusForCommandLessLeaf)
+// Such a row was a submenu with nothing in it: it looked like a choice and lost its tooltip. "View" and "Viewer" share
+// their first letters only, so "View" has nothing below it.
+TEST(ContextMenuBuilderTests, ARowWithNoCommandAndNothingBelowItIsDisabledAndKeepsItsIconAndTooltip)
 {
     FakeContextMenu menu;
+    ContextMenuBuilder builder;
+    builder.AddItem("Viewer/Open", 1)
+        .AddItem("View", 0, MenuItemFlag_Checked, 0, "editor:Icons/eye.svg", {}, "Open a scene first.")
+        .AddItem("Viewer/Missing: Rock.fbx", 0, MenuItemFlag_None, 0, "editor:Icons/info.svg");
+    builder.Build(&menu, /*SortByPriorityThenPath=*/false);
 
-    std::vector<ContextMenuItemDesc> items;
-    items.push_back({ "View/Advanced/Options", 0u, MenuItemFlag_None, 0 });
-
-    BuildContextMenuFromPaths(&menu, items, /*SortByPriorityThenPath=*/false);
-
-    // Expect a chain of three submenus and no items.
-    ASSERT_EQ(menu.m_SubMenus.size(), 3u);
-    ASSERT_TRUE(menu.m_Items.empty());
-
-    const auto& view    = menu.m_SubMenus[0];
-    const auto& advanced = menu.m_SubMenus[1];
-    const auto& options  = menu.m_SubMenus[2];
-
-    EXPECT_EQ(view.parentId, 0u);
+    ASSERT_EQ(menu.m_SubMenus.size(), 1u);
+    EXPECT_EQ(menu.m_SubMenus[0].title, "Viewer");
+    ASSERT_EQ(menu.m_Items.size(), 3u);
+    const FakeContextMenu::ItemRecord& view = menu.m_Items[1];
+    const FakeContextMenu::ItemRecord& missing = menu.m_Items[2];
     EXPECT_EQ(view.title, "View");
+    EXPECT_EQ(view.flags, MenuItemFlag_Checked | MenuItemFlag_Disabled);
+    EXPECT_EQ(missing.title, "Missing: Rock.fbx");
+    EXPECT_EQ(missing.parentId, menu.m_SubMenus[0].id);
+    EXPECT_EQ(missing.flags, MenuItemFlag_Disabled);
 
-    EXPECT_EQ(advanced.parentId, view.id);
-    EXPECT_EQ(advanced.title, "Advanced");
-
-    EXPECT_EQ(options.parentId, advanced.id);
-    EXPECT_EQ(options.title, "Options");
+    EXPECT_NE(view.commandId, 0u) << "no menu gives an icon or a tooltip to id 0";
+    EXPECT_NE(missing.commandId, 0u);
+    EXPECT_NE(view.commandId, missing.commandId);
+    const std::vector<std::pair<uint32_t, std::string>> icons{{view.commandId, "editor:Icons/eye.svg"},
+                                                              {missing.commandId, "editor:Icons/info.svg"}};
+    EXPECT_EQ(menu.m_ItemIcons, icons);
+    const std::vector<std::pair<uint32_t, std::string>> tooltips{{view.commandId, "Open a scene first."}};
+    EXPECT_EQ(menu.m_Tooltips, tooltips);
 }
 
 TEST(ContextMenuBuilderTests, AppliesIconToCommandlessSubmenu)

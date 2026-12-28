@@ -1,6 +1,7 @@
 #include "Rendering/Materials/Shader/ShaderPropertyTable.h"
 
 #include "Mathematics/Vector4.h"
+#include "Rendering/Materials/LegacyMaterialLanes.h"
 #include "Rendering/Materials/MaterialParamsLayout.h"
 #include "Rendering/Materials/MaterialPropertyBinding.h"
 #include "Rendering/ShaderGraph/SgTagParser.h"
@@ -15,6 +16,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <optional>
 #include <utility>
 
@@ -473,37 +475,88 @@ const char* OriginName(ShaderPropertyOrigin origin)
     return "shader";
 }
 
-// Greedy first-fit over the lane grid. A vec4 needs a whole lane, a vec3 the
-// first three components of a lane (its .w stays free for a scalar), a vec2 an
-// 8-byte-aligned pair, a scalar any free component.
-bool PlaceProperty(ShaderProperty& prop, std::array<std::array<bool, kComponentsPerLane>,
-                                                    kMaterialParamLaneCount>& used)
+// Fixed surface lanes store raw IEEE-754 floats; bool clamps non-zero values
+// to 1.0, and int/enum store integer bit patterns.
+bool IsFloatLaneCompatible(ShaderPropertyType type)
 {
-    const uint32_t n = prop.ComponentCount();
-    for (uint32_t lane = 0; lane < kMaterialParamLaneCount; ++lane)
+    switch (type)
     {
-        for (uint32_t c = 0; c + n <= kComponentsPerLane; ++c)
+    case ShaderPropertyType::Float:
+    case ShaderPropertyType::Vec2:
+    case ShaderPropertyType::Vec3:
+    case ShaderPropertyType::Vec4:
+    case ShaderPropertyType::Color:
+        return true;
+    case ShaderPropertyType::Bool:
+    case ShaderPropertyType::Int:
+    case ShaderPropertyType::Enum:
+        return false;
+    }
+    return false;
+}
+
+// Greedy first-fit over the lane grid starting at `firstLane`. A vec4 needs a
+// whole lane, a vec3 the first three components of a lane (its .w stays free
+// for a scalar), a vec2 an 8-byte-aligned pair, a scalar any free component.
+bool PlaceProperty(ShaderProperty& prop,
+                   std::array<std::array<bool, kComponentsPerLane>, kMaterialParamLaneCount>& used,
+                   uint32_t firstLane)
+{
+    const uint32_t componentCount = prop.ComponentCount();
+    for (uint32_t lane = firstLane; lane < kMaterialParamLaneCount; ++lane)
+    {
+        for (uint32_t component = 0; component + componentCount <= kComponentsPerLane; ++component)
         {
-            if ((n == 4 || n == 3) && c != 0)
+            if ((componentCount == 4 || componentCount == 3) && component != 0)
                 break;
-            if (n == 2 && (c % 2) != 0)
+            if (componentCount == 2 && (component % 2) != 0)
                 continue;
             bool free = true;
-            for (uint32_t k = 0; k < n; ++k)
-                free = free && !used[lane][c + k];
+            for (uint32_t offset = 0; offset < componentCount; ++offset)
+                free = free && !used[lane][component + offset];
             if (!free)
                 continue;
-            for (uint32_t k = 0; k < n; ++k)
-                used[lane][c + k] = true;
+            for (uint32_t offset = 0; offset < componentCount; ++offset)
+                used[lane][component + offset] = true;
             prop.HasLane = true;
             prop.Lane = lane;
-            prop.Component = c;
-            prop.ByteOffset = (lane * kComponentsPerLane + c) * kBytesPerComponent;
-            prop.ByteSize = n * kBytesPerComponent;
+            prop.Component = component;
+            prop.ByteOffset = (lane * kComponentsPerLane + component) * kBytesPerComponent;
+            prop.ByteSize = componentCount * kBytesPerComponent;
             return true;
         }
     }
     return false;
+}
+
+std::string FormatPlacementFailureReason(const ShaderProperty& prop, bool hasSurfaceDeclarations,
+                                         uint32_t firstFreeLane, uint32_t availableLanes,
+                                         uint32_t availableFloats, uint32_t floatsRequested)
+{
+    if (hasSurfaceDeclarations)
+    {
+        return floatsRequested > availableFloats
+                   ? "the declared properties need more than the " + std::to_string(availableFloats) +
+                         " floats the material parameter block holds (" + std::to_string(floatsRequested) +
+                         " requested so far)"
+                   : "the block still has floats free (" + std::to_string(floatsRequested) + " of " +
+                         std::to_string(availableFloats) + " requested) but no lane placement is left for a " +
+                         prop.GlslType() + " — a vec4 or vec3 must start a lane and a vec2 needs an "
+                         "aligned pair; reorder declarations (wider types first) or drop one";
+    }
+    const uint32_t fullBlockFloats = kMaterialParamLaneCount * kComponentsPerLane;
+    return floatsRequested > availableFloats
+               ? "the vertex modifier's declared properties need more than the " + std::to_string(availableFloats) +
+                     " floats available after the " + std::to_string(firstFreeLane) +
+                     " reserved legacy surface lanes (" + std::to_string(floatsRequested) +
+                     " requested so far); declare the surface's properties with // @property to use all " +
+                     std::to_string(fullBlockFloats) + " floats"
+               : "the " + std::to_string(availableLanes) + " lanes after the " + std::to_string(firstFreeLane) +
+                     " reserved legacy surface lanes still have floats free (" + std::to_string(floatsRequested) +
+                     " of " + std::to_string(availableFloats) + " requested) but no lane placement is left for a " +
+                     prop.GlslType() + " — a vec4 or vec3 must start a lane and a vec2 needs an aligned pair; "
+                     "reorder declarations (wider types first), drop one, or declare the surface's properties "
+                     "with // @property";
 }
 
 } // namespace
@@ -581,7 +634,7 @@ ShaderPropertyTable ParseDeclaredProperties(const ShaderPropertySource& source)
 ShaderPropertyTable BuildShaderPropertyTable(const std::vector<ShaderPropertySource>& sources)
 {
     ShaderPropertyTable table{};
-    std::vector<bool> declaredBySurface; // parallel to table.Properties
+    std::vector<bool> declaredByProducer; // parallel to table.Properties
 
     for (const ShaderPropertySource& source : sources)
     {
@@ -589,17 +642,18 @@ ShaderPropertyTable BuildShaderPropertyTable(const std::vector<ShaderPropertySou
             table.DeformationEnvelope = ParseDeformationEnvelope(source);
         ShaderPropertyTable parsed = ParseDeclaredProperties(source);
         table.Errors.insert(table.Errors.end(), parsed.Errors.begin(), parsed.Errors.end());
-        const bool fromSurface = source.Origin != ShaderPropertyOrigin::Adapter;
+        const bool fromSurface = source.Origin == ShaderPropertyOrigin::Surface;
+        const bool fromProducer = source.Origin != ShaderPropertyOrigin::Adapter;
         for (ShaderProperty& prop : parsed.Properties)
         {
             if (fromSurface)
                 table.HasSurfaceDeclarations = true;
             auto existing = std::find_if(table.Properties.begin(), table.Properties.end(),
-                                         [&](const ShaderProperty& p) { return p.Name == prop.Name; });
+                                         [&prop](const ShaderProperty& candidate) { return candidate.Name == prop.Name; });
             if (existing == table.Properties.end())
             {
                 table.Properties.push_back(std::move(prop));
-                declaredBySurface.push_back(fromSurface);
+                declaredByProducer.push_back(fromProducer);
                 continue;
             }
             if (existing->Type != prop.Type || existing->HasAlpha != prop.HasAlpha)
@@ -613,10 +667,11 @@ ShaderPropertyTable BuildShaderPropertyTable(const std::vector<ShaderPropertySou
                 continue;
             }
             // Same name, same type: one slot at the first declaration's position;
-            // the later (surface-side) declaration owns the metadata.
+            // a surface declaration keeps ownership over a vertex modifier.
             const size_t index = static_cast<size_t>(existing - table.Properties.begin());
-            *existing = std::move(prop);
-            declaredBySurface[index] = declaredBySurface[index] || fromSurface;
+            if (existing->Origin != ShaderPropertyOrigin::Surface || fromSurface)
+                *existing = std::move(prop);
+            declaredByProducer[index] = declaredByProducer[index] || fromProducer;
         }
     }
 
@@ -625,25 +680,44 @@ ShaderPropertyTable BuildShaderPropertyTable(const std::vector<ShaderPropertySou
     ValidateDeformationEnvelopeScale(table.DeformationEnvelope, table);
 
     std::array<std::array<bool, kComponentsPerLane>, kMaterialParamLaneCount> used{};
+    const uint32_t firstFreeLane = table.HasSurfaceDeclarations ? 0u : kGenericLaneFirst;
+    const uint32_t availableLanes = kMaterialParamLaneCount - firstFreeLane;
+    const uint32_t availableFloats = availableLanes * kComponentsPerLane;
     uint32_t floatsRequested = 0;
-    for (size_t i = 0; i < table.Properties.size(); ++i)
+    for (size_t index = 0; index < table.Properties.size(); ++index)
     {
-        ShaderProperty& prop = table.Properties[i];
-        if (!declaredBySurface[i])
+        ShaderProperty& prop = table.Properties[index];
+        if (!declaredByProducer[index])
             continue; // an adapter read no producer stores: a compile-time constant, no lane
-        floatsRequested += prop.ComponentCount();
-        if (!PlaceProperty(prop, used))
+        if (!table.HasSurfaceDeclarations)
         {
-            const uint32_t totalFloats = kMaterialParamLaneCount * kComponentsPerLane;
-            const std::string reason =
-                floatsRequested > totalFloats
-                    ? "the declared properties need more than the " + std::to_string(totalFloats) +
-                          " floats the material parameter block holds (" + std::to_string(floatsRequested) +
-                          " requested so far)"
-                    : "the block still has floats free (" + std::to_string(floatsRequested) + " of " +
-                          std::to_string(totalFloats) + " requested) but no lane placement is left for a " +
-                          prop.GlslType() + " — a vec4 or vec3 must start a lane and a vec2 needs an "
-                          "aligned pair; reorder declarations (wider types first) or drop one";
+            if (const LegacyMaterialLane* fixedLane = FindLegacyMaterialLane(prop.Name);
+                fixedLane && fixedLane->Lane < kGenericLaneFirst)
+            {
+                if (!IsFloatLaneCompatible(prop.Type) || prop.ComponentCount() != fixedLane->Components)
+                {
+                    table.Errors.push_back(
+                        {prop.SourceFile, prop.SourceLine,
+                         "property '" + prop.Name + "' collides with reserved legacy surface lane '" +
+                             std::string(fixedLane->Name) + "' (" + std::to_string(fixedLane->Components) +
+                             " float component(s)) on a surface without @property declarations; match its float "
+                             "width, rename the property, or declare the surface's properties"});
+                    continue;
+                }
+                prop.HasLane = true;
+                prop.Lane = fixedLane->Lane;
+                prop.Component = fixedLane->Component;
+                prop.ByteOffset = LegacyLaneByteOffset(*fixedLane);
+                prop.ByteSize = LegacyLaneByteSize(*fixedLane);
+                table.LanesUsed = std::max(table.LanesUsed, prop.Lane + 1);
+                continue;
+            }
+        }
+        floatsRequested += prop.ComponentCount();
+        if (!PlaceProperty(prop, used, firstFreeLane))
+        {
+            const std::string reason = FormatPlacementFailureReason(
+                prop, table.HasSurfaceDeclarations, firstFreeLane, availableLanes, availableFloats, floatsRequested);
             table.Errors.push_back({prop.SourceFile, prop.SourceLine,
                                     "property '" + prop.Name + "' does not fit: " + reason});
             return table;
@@ -651,6 +725,20 @@ ShaderPropertyTable BuildShaderPropertyTable(const std::vector<ShaderPropertySou
         table.LanesUsed = std::max(table.LanesUsed, prop.Lane + 1);
     }
     return table;
+}
+
+int32_t FloatToInt32Clamped(float value)
+{
+    if (std::isnan(value))
+        return 0;
+    // -2^31 is exact in IEEE-754 float; +2^31 is the smallest float above INT32_MAX.
+    constexpr float kMinInt32Float = -2147483648.0f;
+    constexpr float kAboveMaxInt32Float = 2147483648.0f;
+    if (value <= kMinInt32Float)
+        return std::numeric_limits<int32_t>::min();
+    if (value >= kAboveMaxInt32Float)
+        return std::numeric_limits<int32_t>::max();
+    return static_cast<int32_t>(std::trunc(value));
 }
 
 bool ReadDeclaredValue(const MaterialPropertyMap& properties,
@@ -673,6 +761,35 @@ bool ReadDeclaredValue(const MaterialPropertyMap& properties,
         for (size_t component = 0; component < count; ++component)
             out[component] = (*components)[component];
     }
+    return true;
+}
+
+int32_t CoerceDeclaredIntValue(const MaterialValue& value, float defaultFloat)
+{
+    if (const int32_t* authoredInt = std::get_if<int32_t>(&value))
+        return *authoredInt;
+    if (const bool* authoredBool = std::get_if<bool>(&value))
+        return *authoredBool ? 1 : 0;
+    if (const float* authoredFloat = std::get_if<float>(&value))
+        return FloatToInt32Clamped(*authoredFloat);
+    if (const std::vector<float>* vectorValue = std::get_if<std::vector<float>>(&value);
+        vectorValue && !vectorValue->empty())
+    {
+        return FloatToInt32Clamped((*vectorValue)[0]);
+    }
+    return FloatToInt32Clamped(defaultFloat);
+}
+
+bool ReadDeclaredIntValue(const MaterialPropertyMap& properties,
+                          const ShaderProperty& property, int32_t& out)
+{
+    const auto it = properties.find(property.Name);
+    if (it == properties.end())
+    {
+        out = FloatToInt32Clamped(property.Default[0]);
+        return false;
+    }
+    out = CoerceDeclaredIntValue(it->second, property.Default[0]);
     return true;
 }
 

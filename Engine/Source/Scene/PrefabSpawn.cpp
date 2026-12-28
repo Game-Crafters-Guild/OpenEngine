@@ -19,11 +19,11 @@
 namespace GameEngine::Scene
 {
 
-ECS::EntityHandle SpawnTemplate(ECS::World& world, const PrefabLibrary& library, const PrefabTemplate& prefab,
+ECS::EntityHandle SpawnTemplate(ECS::World& world, PrefabLibrary& library, const PrefabTemplate& prefab,
                                 const GUID& source, const Components::Transform& at, ECS::EntityHandle parent,
                                 ECS::EntityRemap& remap)
 {
-    if (world.CreateBatchFromWorld(library.GetWorld(), prefab.Plan, remap) != ECS::CloneResult::Created)
+    if (library.Clone(prefab, world, remap) != ECS::CloneResult::Created)
         return {};
     const ECS::EntityHandle root = remap.GetTargets().front();
     world.AddComponentImmediate(root, at);
@@ -46,7 +46,7 @@ ECS::EntityHandle SpawnPrefab(ECS::World& world, const GUID& prefab, const Compo
     }
     assert(ScriptingAbi::IsMainThreadOutsideJobFor(EngineCore::GetInstance()) &&
            "Scene::SpawnPrefab runs on the main thread only, outside any job");
-    const PrefabTemplate* prefabTemplate = library->FindByGuid(prefab);
+    const PrefabTemplate* prefabTemplate = library->FindForSpawn(prefab);
     if (!prefabTemplate)
     {
         library->ReportNotResident(prefab);

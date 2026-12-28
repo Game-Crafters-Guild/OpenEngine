@@ -3,6 +3,7 @@
 #include "AssetCore/GUID.h"
 #include "AssetCore/AssetTypes.h"
 #include "Types/Types.h"
+#include <filesystem>
 #include <functional>
 #include <mutex>
 #include <unordered_map>
@@ -23,6 +24,7 @@ enum class AssetEventType {
     AssetCreated,       ///< New asset has been created
     AssetDestroyed,     ///< Asset has been destroyed
     AssetModified,      ///< Asset file has been modified on disk
+    AssetReloadUnchanged, ///< A reload ended at the payload that the asset holds (Asset::GetPayloadName): nothing changed
     GuidRemapped        ///< Asset identity remapped in place (overlapping-source re-claim); AssetGuid = new, Message = old GUID string
 };
 
@@ -33,7 +35,7 @@ struct AssetEvent {
     AssetEventType EventType;                ///< Type of event
     GUID AssetGuid;                     ///< GUID of the affected asset
     AssetType Type;                ///< Type of the affected asset
-    String AssetPath;                   ///< Path to the asset file
+    std::filesystem::path AssetPath;    ///< Path to the asset file
     String Message;                     ///< Optional message or error description
     /// Other GUIDs that name the same asset: the end of AssetGuid's redirect chain (after a rename
     /// the record keeps the old GUID, and ResolveGuid gives the new one) and every redirect source
@@ -48,7 +50,8 @@ struct AssetEvent {
     /**
      * @brief Constructor
      */
-    AssetEvent(AssetEventType eventType, const GUID& guid, GameEngine::AssetType type, const String& path, const String& msg = "")
+    AssetEvent(AssetEventType eventType, const GUID& guid, GameEngine::AssetType type, const std::filesystem::path& path,
+               const String& msg = "")
         : EventType(eventType), AssetGuid(guid), Type(type), AssetPath(path), Message(msg) {}
 };
 
@@ -143,13 +146,14 @@ String AssetEventTypeToString(AssetEventType type);
  * @brief Helper function to create asset events
  */
 namespace AssetEvents {
-    AssetEvent AssetLoaded(const GUID& guid, AssetType type, const String& path);
-    AssetEvent AssetUnloaded(const GUID& guid, AssetType type, const String& path);
-    AssetEvent AssetReloaded(const GUID& guid, AssetType type, const String& path);
-    AssetEvent AssetLoadFailed(const GUID& guid, AssetType type, const String& path, const String& error);
-    AssetEvent AssetCreated(const GUID& guid, AssetType type, const String& path);
-    AssetEvent AssetDestroyed(const GUID& guid, AssetType type, const String& path);
-    AssetEvent AssetModified(const GUID& guid, AssetType type, const String& path);
+    AssetEvent AssetLoaded(const GUID& guid, AssetType type, const std::filesystem::path& path);
+    AssetEvent AssetUnloaded(const GUID& guid, AssetType type, const std::filesystem::path& path);
+    AssetEvent AssetReloaded(const GUID& guid, AssetType type, const std::filesystem::path& path);
+    AssetEvent AssetReloadUnchanged(const GUID& guid, AssetType type, const std::filesystem::path& path);
+    AssetEvent AssetLoadFailed(const GUID& guid, AssetType type, const std::filesystem::path& path, const String& error);
+    AssetEvent AssetCreated(const GUID& guid, AssetType type, const std::filesystem::path& path);
+    AssetEvent AssetDestroyed(const GUID& guid, AssetType type, const std::filesystem::path& path);
+    AssetEvent AssetModified(const GUID& guid, AssetType type, const std::filesystem::path& path);
 }
 
 } // namespace GameEngine

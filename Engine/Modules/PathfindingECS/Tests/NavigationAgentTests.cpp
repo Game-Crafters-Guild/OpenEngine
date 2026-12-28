@@ -13,6 +13,7 @@
 #include "PhysicsECS/Components/BoxColliderShape.h"
 #include "PhysicsECS/Components/PhysicsBody.h"
 #include "PhysicsECS/Components/PhysicsCollider.h"
+#include "Systems/Navigation/NavigationAgentReservations.h"
 
 #include "Components/Transform.h"
 #include "ECS/Component/ComponentRegistry.h"
@@ -20,9 +21,12 @@
 #include "ECS/Systems.h"
 #include "ECS/World.h"
 #include "EngineLogCapture.h"
+#include "Memory/AllocationCountScope.h"
 #include "Pathfinding/GridMap.h"
 #include "Pathfinding/NavigationWorld.h"
 #include "Pathfinding/ObstacleAvoidance.h"
+#include "Pathfinding/PathBuffer.h"
+#include "Pathfinding/PathfindingTypes.h"
 
 #include <gtest/gtest.h>
 
@@ -30,8 +34,8 @@
 #include <cmath>
 #include <initializer_list>
 #include <memory>
-#include <numbers>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace GameEngine;
@@ -45,6 +49,8 @@ namespace
 constexpr float32 kDt = 1.0f / 60.0f;
 // The x, in meters, of the point that OrderAGroupToOnePoint orders its agents to.
 constexpr float32 kGroupPointX = 6.0f;
+// Meters before that point where an agent ordered to it starts: it comes to an agent on the point in half a second.
+constexpr float32 kBeforeThePointMeters = 2.0f;
 
 class NavigationAgentTest : public ::testing::Test
 {
@@ -129,6 +135,24 @@ protected:
         return agents;
     }
 
+    // On a baked mesh, an agent with Speed 0 and an order elsewhere stands on the point of OrderAGroupToOnePoint, and
+    // an agent kBeforeThePointMeters before the point is ordered to it. Returns the two: the standing agent first.
+    std::pair<ECS::Entity, ECS::Entity> OrderAnAgentToAPointThatAnAgentWithSpeedZeroStandsOn()
+    {
+        CreateMeshSurface(16.0f);
+        Testing::BakeSurfaces(*world);
+        ECS::Entity standing = CreateAgent(kGroupPointX, 0.0f);
+        standing.GetForWrite<Components::NavigationAgent>()->Speed = 0.0f;
+        world->ProcessCommands();
+        EXPECT_TRUE(Navigation::SetDestination(*world, standing.GetHandle(), {-6.0f, 0.0f, 6.0f}));
+        ECS::Entity mover = CreateAgent(kGroupPointX - kBeforeThePointMeters, 0.0f);
+        EXPECT_TRUE(Navigation::SetDestination(*world, mover.GetHandle(), {kGroupPointX, 0.0f, 0.0f}));
+        return {standing, mover};
+    }
+
+    // Frames of kDt in `seconds`.
+    static uint32 FramesOf(float32 seconds) { return static_cast<uint32>(std::lround(seconds / kDt)); }
+
     int CountArrived(const std::vector<ECS::Entity>& agents)
     {
         int arrived = 0;
@@ -153,15 +177,12 @@ protected:
     }
 
     // Walks `agents` (OrderAGroupToOnePoint) for 1,200 frames at 1/60 s and counts those that read
-    // Arrived. An agent arrives beside an arrived one or one on the point: within their radii plus
-    // the crowd's 0.5 m stand-off, the reach. So each agent must read Arrived inside the disc of the
-    // pile, one reach per agent of area plus one reach, after it walked one reach.
+    // Arrived. Each agent must read Arrived inside the disc of the pile (Testing::PileRadius), after it
+    // walked one Testing::ArrivalReach.
     int ArrivedInThePileAroundThePoint(std::vector<ECS::Entity>& agents, float32 largestRadius)
     {
-        constexpr float64 kStandOffMeters = 0.5;
-        const float64 reach = 2.0 * largestRadius + kStandOffMeters;
-        const float64 pileRadius =
-            reach * std::sqrt(static_cast<float64>(agents.size()) / std::numbers::pi) + reach;
+        const float64 reach = Testing::ArrivalReach(largestRadius);
+        const float64 pileRadius = Testing::PileRadius(largestRadius, agents.size());
         std::vector<float64> spawnDistances;
         for (auto& agent : agents)
             spawnDistances.push_back(DistanceToTheGroupsPoint(agent));
@@ -236,6 +257,19 @@ protected:
             systems.Update(*world, kDt);
             world->ProcessCommands();
         }
+    }
+
+    Pathfinding::PathHandle PathOf(ECS::Entity& agent)
+    {
+        return {StateOf(agent).PathIndex, StateOf(agent).PathGeneration};
+    }
+
+    // How many of `paths` the store still has.
+    static uint32 CountStored(const std::vector<Pathfinding::PathHandle>& paths)
+    {
+        const Pathfinding::PathBuffer& store = NavigationService::Get().GetPathBuffer();
+        return static_cast<uint32>(std::ranges::count_if(
+            paths, [&store](Pathfinding::PathHandle path) { return store.GetPointCount(path) > 0u; }));
     }
 
     const Components::NavigationAgentState& StateOf(ECS::Entity& agent)
@@ -371,11 +405,7 @@ protected:
         navigation.CellSize = cellSize;
         surface.Set(navigation);
         world->ProcessCommands();
-        for (int32 step = 0;
-             step < 64 && surface.Get<Components::NavigationSurface>()->BakePhase !=
-                              Components::NavigationBakePhase::Baked;
-             ++step)
-            Testing::BakeSurfaces(*world);
+        Testing::BakeSurfaces(*world);
         return surface;
     }
 
@@ -412,7 +442,12 @@ TEST_F(NavigationAgentTest, AnEmptySurfaceAmongTwoSurfacesWaitsWithNoSurface)
     {
         TestLog::ScopedEngineLogCapture capture(&lines);
         EXPECT_TRUE(Navigation::SetDestination(*world, agent.GetHandle(), {14.5f, 0.0f, 14.5f}));
-        Solve(30);
+        Solve(29);
+        {
+            const Memory::AllocationCountScope count(Memory::CountWindow::ThisThread);
+            Solve();
+            EXPECT_EQ(count.Count(), 0u);
+        }
         Logger::Log::Flush();
     }
     const Navigation::AgentStatus waiting = Navigation::GetStatus(*world, agent.GetHandle());
@@ -430,6 +465,74 @@ TEST_F(NavigationAgentTest, AnEmptySurfaceAmongTwoSurfacesWaitsWithNoSurface)
     const auto* bound = agent.Get<Components::NavigationAgentState>();
     EXPECT_EQ((Pathfinding::NavMapHandle{bound->NavMapIndex, bound->NavMapGeneration}),
               Testing::SurfaceMap(*world, second));
+}
+
+// A walker moved to another surface leaves no cell on the first: its cell there is free in the step of the move,
+// also when the game zeroed the state's map handle with the move.
+TEST_F(NavigationAgentTest, AWalkerMovedToAnotherGridSurfaceFreesItsCellOnTheFirstAtOnce)
+{
+    auto first = Testing::CreateFlatGridSurface(*world, 16, 16, 1.0f);
+    auto second = Testing::CreateFlatGridSurface(*world, 16, 16, 1.0f);
+    auto kept = CreateAgent(1.5f, 1.5f, first.GetHandle());
+    auto zeroed = CreateAgent(5.5f, 5.5f, first.GetHandle());
+    Walk(2);
+    const auto* firstGrid = NavigationService::Get().GetGridMap(Testing::SurfaceMap(*world, first));
+    ASSERT_NE(firstGrid, nullptr);
+    ASSERT_EQ(firstGrid->GetCellReservation(1, 1).AgentId, NavigationAgentId(kept.GetHandle()));
+    ASSERT_EQ(firstGrid->GetCellReservation(5, 5).AgentId, NavigationAgentId(zeroed.GetHandle()));
+
+    kept.GetForWrite<Components::NavigationAgent>()->Surface = second.GetHandle();
+    zeroed.GetForWrite<Components::NavigationAgent>()->Surface = second.GetHandle();
+    auto* state = zeroed.GetForWrite<Components::NavigationAgentState>();
+    state->NavMapIndex = 0;
+    state->NavMapGeneration = 0;
+    Walk(1);
+    EXPECT_FALSE(firstGrid->GetCellReservation(1, 1).IsActive(0.0f)) << "the cell of the walker that kept its map handle";
+    EXPECT_FALSE(firstGrid->GetCellReservation(5, 5).IsActive(0.0f)) << "the cell of the walker whose map handle was zeroed";
+}
+
+// A game moves a walker to another surface and writes that surface's map into the walker's map handle. The walker is
+// destroyed before a step: its cell on the first surface is free.
+TEST_F(NavigationAgentTest, AWalkerDestroyedWhileItsCellIsOnAnotherMapThanItsSurfacesFreesTheCell)
+{
+    auto first = Testing::CreateFlatGridSurface(*world, 16, 16, 1.0f);
+    auto second = Testing::CreateFlatGridSurface(*world, 16, 16, 1.0f);
+    auto walker = CreateAgent(1.5f, 1.5f, first.GetHandle());
+    Walk(2);
+    const auto* firstGrid = NavigationService::Get().GetGridMap(Testing::SurfaceMap(*world, first));
+    ASSERT_NE(firstGrid, nullptr);
+    ASSERT_EQ(firstGrid->GetCellReservation(1, 1).AgentId, NavigationAgentId(walker.GetHandle()));
+
+    walker.GetForWrite<Components::NavigationAgent>()->Surface = second.GetHandle();
+    const Pathfinding::NavMapHandle secondMap = Testing::SurfaceMap(*world, second);
+    auto* state = walker.GetForWrite<Components::NavigationAgentState>();
+    state->NavMapIndex = secondMap.Index;
+    state->NavMapGeneration = secondMap.Generation;
+    walker.Destroy();
+    world->ProcessCommands();
+    EXPECT_FALSE(firstGrid->GetCellReservation(1, 1).IsActive(0.0f));
+}
+
+// A copy of a walker holds the bytes of its source's state, which name the source's cells. The first stamp of the
+// copy leaves those cells to the source.
+TEST_F(NavigationAgentTest, TheFirstStampOfACopiedWalkerLeavesTheCellsOfItsSource)
+{
+    auto surface = Testing::CreateFlatGridSurface(*world, 16, 16, 1.0f);
+    auto source = CreateAgent(1.5f, 1.5f, surface.GetHandle());
+    Walk(2);
+    const auto* grid = NavigationService::Get().GetGridMap(Testing::SurfaceMap(*world, surface));
+    ASSERT_NE(grid, nullptr);
+    ASSERT_EQ(grid->GetCellReservation(1, 1).AgentId, NavigationAgentId(source.GetHandle()));
+
+    const ECS::EntityHandle copy = world->CloneEntityBytes(source.GetHandle());
+    world->ProcessCommands();
+    auto* state = world->GetComponentForWrite<Components::NavigationAgentState>(copy);
+    ASSERT_NE(state, nullptr);
+    StampNavigationAgentOccupancy(copy, *world->GetComponent<Components::NavigationAgent>(copy), *state,
+                                  Mathematics::WorldPosition{5.5, 0.0, 5.5}, 0.0f);
+    EXPECT_EQ(grid->GetCellReservation(1, 1).AgentId, NavigationAgentId(source.GetHandle()))
+        << "the copy's stamp cleared the cell of its source";
+    EXPECT_EQ(grid->GetCellReservation(5, 5).AgentId, NavigationAgentId(copy)) << "the copy stamped no cell";
 }
 
 TEST_F(NavigationAgentTest, ADestinationOffTheSurfaceIsRefusedWithItsDistance)
@@ -467,9 +570,15 @@ TEST_F(NavigationAgentTest, AFailedSolveLogsItsReasonOnce)
     {
         TestLog::ScopedEngineLogCapture capture(&lines);
         ASSERT_TRUE(Navigation::SetDestination(*world, agent.GetHandle(), {13.5f, 0.0f, 8.5f}));
-        // A second of frames: the Failed request is solved again every
-        // NavigationPathfindingSystem::kFailedPathRetrySeconds.
-        Solve(60);
+        Solve(30);
+        const auto solved = paths.GetStatistics().TotalSolved;
+        ASSERT_GT(solved, 0u);
+        {
+            const Memory::AllocationCountScope count(Memory::CountWindow::ThisThread);
+            Solve(30);
+            EXPECT_EQ(count.Count(), 0u);
+        }
+        EXPECT_GT(paths.GetStatistics().TotalSolved, solved);
         Logger::Log::Flush();
     }
 
@@ -522,6 +631,120 @@ TEST_F(NavigationAgentTest, ADestinationAboveTheSurfaceMovesOntoIt)
     EXPECT_EQ(Navigation::GetStatus(*world, agent.GetHandle()).State, AgentState::Walking);
     EXPECT_NEAR(StateOf(agent).Destination.Y, 0.0, 0.5);
     EXPECT_DOUBLE_EQ(StateOf(agent).Destination.X, 10.0);
+}
+
+// A destination on the ground and one a cell height above it are both taken, and both lie at the ground's
+// height: the mesh is at the ground, so the 5 m that a destination may be above or below counts from the ground.
+TEST_F(NavigationAgentTest, ADestinationOnTheGroundOrACellHeightAboveItLiesOnTheGround)
+{
+    CreateMeshSurface(16.0f);
+    Testing::BakeSurfaces(*world);
+    auto onGround = CreateAgent(0.0f, 0.0f);
+    auto aboveGround = CreateAgent(0.0f, 4.0f);
+
+    ASSERT_TRUE(Navigation::SetDestination(*world, onGround.GetHandle(), {10.0f, 0.0f, 10.0f}));
+    ASSERT_TRUE(Navigation::SetDestination(*world, aboveGround.GetHandle(), {10.0f, 0.2f, 6.0f}));
+    Solve();
+
+    constexpr float64 kMillimeter = 1.0e-3;
+    for (ECS::Entity* agent : {&onGround, &aboveGround})
+    {
+        EXPECT_EQ(Navigation::GetStatus(*world, agent->GetHandle()).State, AgentState::Walking);
+        EXPECT_NEAR(StateOf(*agent).Destination.Y, 0.0, kMillimeter);
+    }
+}
+
+namespace
+{
+
+// Solves `request` on `map` with the navigation world, as a game does, and returns the points.
+std::vector<Mathematics::WorldPosition> SolvePoints(Pathfinding::NavMapHandle map, const Pathfinding::PathRequest& request,
+                                                    Pathfinding::PathStatus& status)
+{
+    auto& navigation = NavigationService::Get();
+    Pathfinding::PathHandle path;
+    status = navigation.FindPath(map, request, path);
+    std::vector<Mathematics::WorldPosition> points(navigation.GetPathBuffer().GetPointCount(path));
+    navigation.GetPathBuffer().CopyPoints(path, points.data(), static_cast<uint32>(points.size()));
+    if (path.IsValid())
+        navigation.GetPathBuffer().FreePath(path);
+    return points;
+}
+
+} // namespace
+
+// A walker that walks along row z=8 holds lookahead cells ahead of it. A solve of its own request to a point on
+// that row, on the map it returns, stays on the row: its own cells cost nothing.
+TEST_F(NavigationAgentTest, AnAgentPathRequestIgnoresTheAgentsOwnCells)
+{
+    auto surface = Testing::CreateFlatGridSurface(*world, 16, 16, 1.0f);
+    auto walker = CreateAgent(1.5f, 8.5f);
+    walker.GetForWrite<Components::NavigationAgent>()->SmoothPaths = false;
+    ASSERT_TRUE(Navigation::SetDestination(*world, walker.GetHandle(), {14.5f, 0.0f, 8.5f}));
+    Walk(30);
+    const auto* grid = NavigationService::Get().GetGridMap(Testing::SurfaceMap(*world, surface));
+    ASSERT_NE(grid, nullptr);
+    ASSERT_EQ(grid->GetCellReservation(6, 8).AgentId, NavigationAgentId(walker.GetHandle()))
+        << "the walker holds no lookahead cell ahead of it";
+
+    Pathfinding::PathRequest request;
+    const Pathfinding::NavMapHandle map =
+        Navigation::MakeAgentPathRequest(*world, walker.GetHandle(), {12.5f, 0.0f, 8.5f}, request);
+    EXPECT_EQ(map, Testing::SurfaceMap(*world, surface));
+    Pathfinding::PathStatus status = Pathfinding::PathStatus::Invalid;
+    const std::vector<Mathematics::WorldPosition> points = SolvePoints(map, request, status);
+    EXPECT_EQ(status, Pathfinding::PathStatus::Complete);
+    ASSERT_FALSE(points.empty());
+    for (const Mathematics::WorldPosition& point : points)
+        EXPECT_NEAR(point.Z, 8.5, 0.01) << "the path leaves the row at x=" << point.X;
+}
+
+// A walker with no order stands on row z=8 between a second walker and its point. A solve of the second walker's
+// request goes round it, and equals the solve of the engine's own request at the navigation clock.
+TEST_F(NavigationAgentTest, AnAgentPathRequestTaxesOtherAgentsCells)
+{
+    auto surface = Testing::CreateFlatGridSurface(*world, 16, 16, 1.0f);
+    auto walker = CreateAgent(2.5f, 8.5f);
+    CreateAgent(7.5f, 8.5f);
+    constexpr uint32 kSteps = 120;
+    Walk(kSteps);
+
+    const Mathematics::WorldPosition destination{12.5f, 0.0f, 8.5f};
+    Pathfinding::PathRequest request;
+    const Pathfinding::NavMapHandle map = Navigation::MakeAgentPathRequest(*world, walker.GetHandle(), destination, request);
+    Pathfinding::PathStatus status = Pathfinding::PathStatus::Invalid;
+    const std::vector<Mathematics::WorldPosition> points = SolvePoints(map, request, status);
+    EXPECT_EQ(status, Pathfinding::PathStatus::Complete);
+    const bool goesRound = std::any_of(points.begin(), points.end(),
+                                       [](const Mathematics::WorldPosition& point) { return std::abs(point.Z - 8.5) > 0.4; });
+    EXPECT_TRUE(goesRound) << "the path goes through the cell of the walker with no order";
+
+    Pathfinding::PathRequest engine;
+    engine.Start = {2.5f, 0.0f, 8.5f};
+    engine.End = destination;
+    const auto& config = *walker.Get<Components::NavigationAgent>();
+    engine.AgentRadius = config.Radius;
+    engine.AgentHeight = config.Height;
+    engine.ExcludeAgentId = NavigationAgentId(walker.GetHandle());
+    engine.CurrentTime = static_cast<float32>(kSteps) * kDt;
+    engine.SmoothPath = config.SmoothPaths;
+    Pathfinding::PathStatus engineStatus = Pathfinding::PathStatus::Invalid;
+    EXPECT_EQ(points, SolvePoints(Testing::SurfaceMap(*world, surface), engine, engineStatus))
+        << "the path differs from the solve at the navigation clock";
+}
+
+TEST_F(NavigationAgentTest, AnAgentPathRequestOfAnEntityWithoutAnAgentNamesNoMap)
+{
+    Testing::CreateFlatGridSurface(*world, 16, 16, 1.0f);
+    auto entity = world->Create();
+    entity.Set(Components::Transform{});
+    entity.Set(Components::WorldTransform{});
+    world->ProcessCommands();
+
+    Pathfinding::PathRequest request;
+    request.End = {1.0f, 0.0f, 1.0f};
+    EXPECT_FALSE(Navigation::MakeAgentPathRequest(*world, entity.GetHandle(), {12.5f, 0.0f, 8.5f}, request).IsValid());
+    EXPECT_EQ(request.End, (Mathematics::WorldPosition{1.0f, 0.0f, 1.0f})) << "the request of no agent was written";
 }
 
 TEST_F(NavigationAgentTest, AnAgentOnADynamicBodyWaitsWithDynamicBody)
@@ -754,24 +977,38 @@ TEST_F(NavigationAgentTest, FortyAgentsOfTwoSizesOrderedToOnePointAllArriveInThe
     EXPECT_EQ(ArrivedInThePileAroundThePoint(agents, 0.5f), 40);
 }
 
-// An agent with Speed 0 and an order elsewhere stands on the point. An agent ordered to the point
-// stops beside it, as it slides around it, and arrives there.
-TEST_F(NavigationAgentTest, AnAgentWhosePointAnotherAgentStandsOnArrivesBesideIt)
+// An agent with Speed 0 and an order elsewhere stands on the point for 2 s, less than the wait for a holder. An agent
+// ordered to the point waits beside it and keeps its order, and arrives at the point once that agent walks away.
+TEST_F(NavigationAgentTest, AnAgentWhosePointAnAgentWithAnOrderElsewhereStandsOnArrivesOnceItLeaves)
 {
-    CreateMeshSurface(16.0f);
-    Testing::BakeSurfaces(*world);
-    auto standing = CreateAgent(kGroupPointX, 0.0f);
-    standing.GetForWrite<Components::NavigationAgent>()->Speed = 0.0f;
-    world->ProcessCommands();
-    ASSERT_TRUE(Navigation::SetDestination(*world, standing.GetHandle(), {-6.0f, 0.0f, 6.0f}));
-    auto mover = CreateAgent(-6.0f, 0.0f);
-    ASSERT_TRUE(Navigation::SetDestination(*world, mover.GetHandle(), {kGroupPointX, 0.0f, 0.0f}));
-    Walk(600);
+    auto [standing, mover] = OrderAnAgentToAPointThatAnAgentWithSpeedZeroStandsOn();
+    Walk(FramesOf(2.0f));
+    EXPECT_EQ(Navigation::GetStatus(*world, mover.GetHandle()).State, AgentState::Walking);
 
+    standing.GetForWrite<Components::NavigationAgent>()->Speed = Components::NavigationAgent{}.Speed;
+    world->ProcessCommands();
+    Walk(600);
     EXPECT_EQ(Navigation::GetStatus(*world, mover.GetHandle()).State, AgentState::Arrived);
     const Mathematics::WorldPosition position = Testing::SimulatedPosition(mover);
-    // Within the reach of "beside": the two radii plus the 0.5 m stand-off, 1.5 m.
-    EXPECT_LE(std::hypot(position.X - kGroupPointX, position.Z), 1.5);
+    EXPECT_LE(std::hypot(position.X - kGroupPointX, position.Z),
+              mover.Get<Components::NavigationAgent>()->StoppingDistance);
+}
+
+// An agent with Speed 0 and an order elsewhere stays on the point. An agent ordered to the point waits beside it, and
+// arrives beside it once that agent stood for the wait for a holder, as on a grid surface: not before, and not never.
+TEST_F(NavigationAgentTest, AnAgentWhosePointAnAgentWithAnOrderElsewhereStaysOnArrivesBesideItAfterTheWait)
+{
+    auto [standing, mover] = OrderAnAgentToAPointThatAnAgentWithSpeedZeroStandsOn();
+    Walk(FramesOf(Pathfinding::kDestinationHolderWaitSeconds));
+    EXPECT_EQ(Navigation::GetStatus(*world, mover.GetHandle()).State, AgentState::Walking);
+
+    Walk(FramesOf(1.0f));
+    const Navigation::AgentStatus status = Navigation::GetStatus(*world, mover.GetHandle());
+    EXPECT_EQ(status.State, AgentState::Arrived) << Navigation::FormatAgentStatus(status);
+    const Mathematics::WorldPosition position = Testing::SimulatedPosition(mover);
+    // Beside the standing agent: within three radii of the point.
+    EXPECT_LE(std::hypot(position.X - kGroupPointX, position.Z), 3.0f * Components::NavigationAgent{}.Radius);
+    EXPECT_EQ(Navigation::GetStatus(*world, standing.GetHandle()).State, AgentState::Walking);
 }
 
 // Speed 0: an agent at rest with a neighbor 1.2 m ahead on the line to their point, 30 m away. The
@@ -1261,11 +1498,7 @@ TEST_F(NavigationAgentTest, AWalkerSeparatedByAWallFromAnArrivedWalkerDoesNotArr
     navigation.AgentRadius = 0.25f;
     surface.Set(navigation);
     world->ProcessCommands();
-    for (int32 step = 0;
-         step < 64 && surface.Get<Components::NavigationSurface>()->BakePhase !=
-                          Components::NavigationBakePhase::Baked;
-         ++step)
-        Testing::BakeSurfaces(*world);
+    Testing::BakeSurfaces(*world);
 
     // `across` stands just past the wall tip while `trapped` is blocked behind the wall corner
     // within touch (2.125 m); the 1-corner detour keeps the goal in Detour's lookahead.
@@ -1381,10 +1614,7 @@ TEST_F(NavigationAgentTest, AnAgentWithoutACrowdSlotArrivesAtItsDestinationAcros
     navigation.AgentRadius = 0.2f;
     surface.Set(navigation);
     world->ProcessCommands();
-    for (int32 step = 0; step < 400 && surface.Get<Components::NavigationSurface>()->BakePhase !=
-                                           Components::NavigationBakePhase::Baked;
-         ++step)
-        Testing::BakeSurfaces(*world);
+    Testing::BakeSurfaces(*world);
     ASSERT_EQ(surface.Get<Components::NavigationSurface>()->BakePhase, Components::NavigationBakePhase::Baked);
 
     for (int32 parkedIndex = 0; parkedIndex < 200; ++parkedIndex)
@@ -1580,6 +1810,152 @@ TEST_F(NavigationAgentTest, ACrowdIsShutDownInTheStepItsLastWalkerLeaves)
     EXPECT_EQ(CrowdOfSurface(*world, surface), nullptr) << "the empty crowd is still started";
 }
 
+// Each way in which a walker takes no part. A parent that is off gives DisabledInHierarchy to what is below it.
+enum class WayToBeOff
+{
+    Entity,
+    Parent,
+    Component,
+    RemovedComponent
+};
+
+class NavigationAgentOffTest : public NavigationAgentTest, public ::testing::WithParamInterface<WayToBeOff>
+{
+protected:
+    void Switch(ECS::Entity& walker, bool isOn)
+    {
+        if (GetParam() == WayToBeOff::Entity)
+            walker.SetEnabled(isOn);
+        else if (GetParam() == WayToBeOff::Component)
+            walker.SetEnabled<Components::NavigationAgent>(isOn);
+        else if (GetParam() == WayToBeOff::RemovedComponent)
+            SetHasAgent(walker, isOn);
+        else if (isOn)
+            world->RemoveComponentImmediate<ECS::DisabledInHierarchy>(walker.GetHandle());
+        else
+            world->AddComponentImmediate(walker.GetHandle(), ECS::DisabledInHierarchy{});
+        world->ProcessCommands();
+    }
+
+private:
+    void SetHasAgent(ECS::Entity& walker, bool hasAgent)
+    {
+        if (hasAgent)
+            return void(world->AddComponentImmediate(walker.GetHandle(), m_Removed));
+        m_Removed = *walker.Get<Components::NavigationAgent>();
+        world->RemoveComponentImmediate<Components::NavigationAgent>(walker.GetHandle());
+    }
+
+    Components::NavigationAgent m_Removed{};
+};
+
+INSTANTIATE_TEST_SUITE_P(EachWay, NavigationAgentOffTest,
+                         ::testing::Values(WayToBeOff::Entity, WayToBeOff::Parent, WayToBeOff::Component,
+                                           WayToBeOff::RemovedComponent));
+
+// A walker that takes no part is no body, so the others do not go around it, and no crowd walks it on.
+TEST_P(NavigationAgentOffTest, AWalkerThatGoesOffLeavesItsCrowdAndWalksOnFromItsPlace)
+{
+    auto surface = CreateMeshSurface(16.0f);
+    Testing::BakeSurfaces(*world);
+    auto other = CreateAgent(0.0f, 5.0f);
+    auto walker = CreateAgent(0.0f, 0.0f);
+    ASSERT_TRUE(Navigation::SetDestination(*world, other.GetHandle(), {8.0f, 0.0f, 5.0f}));
+    ASSERT_TRUE(Navigation::SetDestination(*world, walker.GetHandle(), {8.0f, 0.0f, 0.0f}));
+    Walk(30);
+    ASSERT_NE(CrowdOfSurface(*world, surface), nullptr);
+    ASSERT_EQ(CrowdOfSurface(*world, surface)->GetAgentCount(), 2u);
+    const float64 whereItWentOff = Testing::SimulatedPosition(walker).X;
+
+    Switch(walker, false);
+    Walk(1);
+    EXPECT_EQ(CrowdOfSurface(*world, surface)->GetAgentCount(), 1u) << "a walker that is off is still in the crowd";
+    Walk(60);
+    EXPECT_DOUBLE_EQ(Testing::SimulatedPosition(walker).X, whereItWentOff);
+
+    Switch(walker, true);
+    Walk(1);
+    EXPECT_NEAR(Testing::SimulatedPosition(walker).X, whereItWentOff, 0.2) << "it jumps when it is on again";
+    Walk(600);
+    EXPECT_NEAR(Testing::SimulatedPosition(walker).X, 8.0, 0.5) << "it has lost its order";
+    EXPECT_NEAR(Testing::SimulatedPosition(other).X, 8.0, 0.5);
+}
+
+// A carriage takes a walker along, and its driver tells it where to go next.
+TEST_F(NavigationAgentTest, AnOrderAndAPlaceThatAWalkerGetsWhileItIsOffHold)
+{
+    CreateMeshSurface(16.0f);
+    Testing::BakeSurfaces(*world);
+    auto walker = CreateAgent(0.0f, 0.0f);
+    ASSERT_TRUE(Navigation::SetDestination(*world, walker.GetHandle(), {8.0f, 0.0f, 0.0f}));
+    Walk(30);
+    walker.SetEnabled(false);
+    const Mathematics::WorldPosition whereItWentOff = Testing::SimulatedPosition(walker);
+
+    PlaceAt(walker, -10.0, 0.0, -10.0);
+    ASSERT_TRUE(Navigation::SetDestination(*world, walker.GetHandle(), {-10.0f, 0.0f, 0.0f}));
+    Walk(10);
+    EXPECT_EQ(Testing::SimulatedPosition(walker), whereItWentOff) << "it walks while it is off";
+
+    walker.SetEnabled(true);
+    Walk(1);
+    EXPECT_NEAR(Testing::SimulatedPosition(walker).X, -10.0, 0.2) << "it does not begin at the place that it got";
+    EXPECT_NEAR(Testing::SimulatedPosition(walker).Z, -10.0, 0.2);
+    Walk(600);
+    EXPECT_NEAR(Testing::SimulatedPosition(walker).X, -10.0, 0.5) << "it goes to the older destination";
+    EXPECT_NEAR(Testing::SimulatedPosition(walker).Z, 0.0, 0.5);
+}
+
+// A crowd gives a free slot to the next walker, so a walker must not free one twice.
+TEST_F(NavigationAgentTest, AWalkerDestroyedWhileItIsOffLeavesNothingInTheCrowdAndTakesNobodyOut)
+{
+    auto surface = CreateMeshSurface(16.0f);
+    Testing::BakeSurfaces(*world);
+    auto other = CreateAgent(0.0f, 5.0f);
+    ASSERT_TRUE(Navigation::SetDestination(*world, other.GetHandle(), {12.0f, 0.0f, 5.0f}));
+    for (const uint32 stepsWhileOff : {0u, 5u})
+    {
+        SCOPED_TRACE(stepsWhileOff);
+        auto walker = CreateAgent(0.0f, 0.0f);
+        ASSERT_TRUE(Navigation::SetDestination(*world, walker.GetHandle(), {12.0f, 0.0f, 0.0f}));
+        Walk(10);
+        ASSERT_EQ(CrowdOfSurface(*world, surface)->GetAgentCount(), 2u);
+
+        walker.SetEnabled(false);
+        Walk(stepsWhileOff);
+        // It gets the slot that a walker gave back.
+        auto next = CreateAgent(0.0f, -5.0f);
+        ASSERT_TRUE(Navigation::SetDestination(*world, next.GetHandle(), {12.0f, 0.0f, -5.0f}));
+        Walk(stepsWhileOff);
+        walker.Destroy();
+        world->ProcessCommands();
+        Walk(1);
+        EXPECT_EQ(CrowdOfSurface(*world, surface)->GetAgentCount(), 2u) << "the other one and the next one";
+        next.Destroy();
+        world->ProcessCommands();
+        Walk(1);
+        EXPECT_EQ(CrowdOfSurface(*world, surface)->GetAgentCount(), 1u);
+    }
+}
+
+TEST_F(NavigationAgentTest, AWalkerThatGoesOffFreesItsCellsOnAGrid)
+{
+    auto surface = Testing::CreateFlatGridSurface(*world, 16, 16, 1.0f);
+    auto walker = CreateAgent(1.5f, 1.5f);
+    Walk(2);
+    const auto* grid = NavigationService::Get().GetGridMap(Testing::SurfaceMap(*world, surface));
+    ASSERT_NE(grid, nullptr);
+    ASSERT_EQ(grid->GetCellReservation(1, 1).AgentId, NavigationAgentId(walker.GetHandle()));
+
+    walker.SetEnabled(false);
+    Walk(1);
+    EXPECT_FALSE(grid->GetCellReservation(1, 1).IsActive(0.0f)) << "nobody can walk over the cell of a walker that is off";
+
+    walker.SetEnabled(true);
+    Walk(1);
+    EXPECT_EQ(grid->GetCellReservation(1, 1).AgentId, NavigationAgentId(walker.GetHandle()));
+}
+
 // A walker that joins a crowd again after it was shut down holds a handle of the new start, not of
 // the old one, and walks to its point.
 TEST_F(NavigationAgentTest, AWalkerThatJoinsAShutDownCrowdAgainGetsAFreshHandle)
@@ -1634,6 +2010,73 @@ TEST_F(NavigationAgentTest, AWalkerDestroyedAfterItChangedSurfaceLeavesTheCrowdO
 
     EXPECT_FALSE(westCrowd->IsAgentActive(moverHandle)) << "the destroyed walker still holds a slot";
     EXPECT_EQ(westCrowd->GetAgentCount(), 1u);
+}
+
+// The server of a co-op world runs for hours, and its walkers die on their way.
+TEST_F(NavigationAgentTest, WalkersThatGoOnTheirWayLeaveNoPathInTheStore)
+{
+    constexpr uint32 kWalkers = 1000;
+    CreateMeshSurface(16.0f);
+    Testing::BakeSurfaces(*world);
+    for (const bool clearsTheWorld : {false, true})
+    {
+        SCOPED_TRACE(clearsTheWorld);
+        std::vector<ECS::Entity> walkers;
+        for (uint32 i = 0; i < kWalkers; ++i)
+        {
+            walkers.push_back(CreateAgent(-10.0f, -10.0f + 0.02f * static_cast<float32>(i)));
+            ASSERT_TRUE(Navigation::SetDestination(*world, walkers.back().GetHandle(), {10.0f, 0.0f, 0.0f}));
+        }
+        Solve(kWalkers / NavigationPathfindingSystem::kDefaultMaxPathSolvesPerFrame + 1u);
+        std::vector<Pathfinding::PathHandle> held;
+        for (ECS::Entity& walker : walkers)
+            held.push_back(PathOf(walker));
+        ASSERT_EQ(CountStored(held), kWalkers) << "setup: a walker has no path";
+        EXPECT_LT(std::ranges::max(held, {}, &Pathfinding::PathHandle::Index).Index, kWalkers)
+            << "the store has grown since the first thousand";
+
+        if (clearsTheWorld)
+            world->Clear();
+        else
+            for (ECS::Entity& walker : walkers)
+                walker.Destroy();
+        world->ProcessCommands();
+        EXPECT_EQ(CountStored(held), 0u);
+    }
+}
+
+// An arrived walker keeps its path, and so does one whose NavigationAgent was removed.
+TEST_F(NavigationAgentTest, AWalkerHasOnePathAtMostAndNoneWhenItIsGone)
+{
+    CreateMeshSurface(16.0f);
+    Testing::BakeSurfaces(*world);
+    auto walker = CreateAgent(0.0f, 0.0f);
+    std::vector<Pathfinding::PathHandle> held;
+    for (const float32 x : {4.0f, -4.0f})
+    {
+        SCOPED_TRACE(x);
+        ASSERT_TRUE(Navigation::SetDestination(*world, walker.GetHandle(), {x, 0.0f, 0.0f}));
+        Walk(5);
+        held.push_back(PathOf(walker));
+        EXPECT_EQ(CountStored(held), 1u) << "the path of the order before";
+        walker.GetForWrite<Components::NavigationAgentState>()->ReplanRequested = true;
+        Walk(1);
+        held.push_back(PathOf(walker));
+        EXPECT_EQ(CountStored(held), 1u) << "the path before the refresh";
+    }
+    Navigation::ClearDestination(*world, walker.GetHandle());
+    EXPECT_EQ(CountStored(held), 0u) << "the path of an order that was taken back";
+
+    ASSERT_TRUE(Navigation::SetDestination(*world, walker.GetHandle(), {2.0f, 0.0f, 0.0f}));
+    Walk(600);
+    ASSERT_EQ(Navigation::GetStatus(*world, walker.GetHandle()).State, AgentState::Arrived);
+    held.push_back(PathOf(walker));
+    world->RemoveComponentImmediate<Components::NavigationAgent>(walker.GetHandle());
+    Walk(1);
+    ASSERT_EQ(CountStored(held), 1u);
+    walker.Destroy();
+    world->ProcessCommands();
+    EXPECT_EQ(CountStored(held), 0u);
 }
 
 // A new layout fills the mesh tile by tile while orders on it are held back: a walking walker does

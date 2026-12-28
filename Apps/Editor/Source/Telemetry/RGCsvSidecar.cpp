@@ -1,6 +1,7 @@
 #include "Telemetry/RGCsvSidecar.h"
 
 #include "Logger/Logger.h"
+#include "Types/PathUtils.h"
 
 #include <chrono>
 
@@ -8,11 +9,12 @@ namespace GameEngine::Editor::Telemetry
 {
 namespace
 {
-    std::FILE* OpenForWrite(const std::string& path)
+    // Opens by the path's native text, so a name with letters outside the code page opens on Windows.
+    std::FILE* OpenForWrite(const std::filesystem::path& path)
     {
         std::FILE* file = nullptr;
 #if defined(_MSC_VER)
-        if (fopen_s(&file, path.c_str(), "wb") != 0)
+        if (_wfopen_s(&file, path.c_str(), L"wb") != 0)
             file = nullptr;
 #else
         file = std::fopen(path.c_str(), "wb");
@@ -20,11 +22,11 @@ namespace
         return file;
     }
 
-    std::string DerivePassesPath(const std::filesystem::path& aggregate)
+    std::filesystem::path DerivePassesPath(const std::filesystem::path& aggregate)
     {
         std::filesystem::path p = aggregate;
         p += ".passes.csv";
-        return p.string();
+        return p;
     }
 } // namespace
 
@@ -32,8 +34,8 @@ std::unique_ptr<RGCsvSidecar> RGCsvSidecar::Open(const std::filesystem::path& cs
                                                  std::string_view commitSha,
                                                  std::string_view workload)
 {
-    const std::string pathStr = csvPath.string();
-    std::FILE* file = OpenForWrite(pathStr);
+    const std::string pathStr = PathToUtf8(csvPath);
+    std::FILE* file = OpenForWrite(csvPath);
     if (!file)
     {
         Logger::Log::Error("RGCsvSidecar: failed to open '{}' for writing", pathStr);
@@ -50,8 +52,9 @@ std::unique_ptr<RGCsvSidecar> RGCsvSidecar::Open(const std::filesystem::path& cs
         file);
     std::fflush(file);
 
-    const std::string passesPathStr = DerivePassesPath(csvPath);
-    std::FILE* passesFile = OpenForWrite(passesPathStr);
+    const std::filesystem::path passesPath = DerivePassesPath(csvPath);
+    const std::string passesPathStr = PathToUtf8(passesPath);
+    std::FILE* passesFile = OpenForWrite(passesPath);
     if (!passesFile)
     {
         Logger::Log::Warning("RGCsvSidecar: failed to open per-pass CSV '{}'; aggregate capture continues",

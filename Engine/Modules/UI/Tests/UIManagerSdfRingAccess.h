@@ -27,6 +27,8 @@ struct UIManagerSdfRingAccess
         return ui.m_SdfPrimRing ? ui.m_SdfPrimRing->GetCapacity() : 0;
     }
     static size_t PrimitiveSlots(const UIManager& ui) { return ui.m_PrimitiveAllocator.GetTotalSlots(); }
+    static void GeneratePrimitives(UIManager& ui) { ui.GenerateAllPrimitives(); }
+    static uint64_t DrawOrderVersion(const UIManager& ui) { return ui.m_DrawOrderStoreVersion; }
     static size_t OpaqueInteriorCount(const UIManager& ui) { return ui.m_SdfOpaqueInteriors->Interiors().size(); }
     // The state of a build staged without the pre-pass shaders: the main draw runs alone.
     static void DisableOpaquePrePass(UIManager& ui)

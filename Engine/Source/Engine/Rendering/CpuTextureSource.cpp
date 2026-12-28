@@ -1,5 +1,4 @@
 #include "CpuTextureSources.h"
-#include "Rendering/Utils/TextureUploadHelpers.h"
 #include <algorithm>
 #include <cstring>
 #include <new>
@@ -22,7 +21,10 @@ struct CpuTextureSourceState
     const CpuTextureSourceDesc Desc;
     std::mutex Mutex;
     bool Closed = false;
-    std::shared_ptr<const CpuTextureRevision> Pending;
+    // Revisions in Pending or an entry's Uploaded are read-only.
+    // Publish can reuse a revision only after taking it from Spare.
+    std::shared_ptr<CpuTextureRevision> Pending;
+    std::shared_ptr<CpuTextureRevision> Spare;
 };
 
 namespace
@@ -52,6 +54,7 @@ void Close(const std::weak_ptr<CpuTextureSourceState>& weak)
         std::lock_guard lock(source->Mutex);
         source->Closed = true;
         source->Pending.reset();
+        source->Spare.reset();
     }
 }
 } // namespace
@@ -87,9 +90,16 @@ bool CpuTextureSource::Publish(uint32_t width, uint32_t height,
     // Copied outside the mutex: the render thread's drain and lookups take it and
     // must never wait behind a publisher's copy.
     std::shared_ptr<CpuTextureRevision> revision;
+    {
+        std::lock_guard lock(m_State->Mutex);
+        if (m_State->Closed)
+            return false;
+        revision = std::move(m_State->Spare);
+    }
     try
     {
-        revision = std::make_shared<CpuTextureRevision>();
+        if (!revision || revision->Pixels.size() != bytes)
+            revision = std::make_shared<CpuTextureRevision>();
         revision->Width = width;
         revision->Height = height;
         revision->Pixels.assign(pixels.begin(), pixels.end());
@@ -102,6 +112,8 @@ bool CpuTextureSource::Publish(uint32_t width, uint32_t height,
     std::lock_guard lock(m_State->Mutex);
     if (m_State->Closed)
         return false;
+    // A drain during the copy may have returned a buffer. Keep at most two revisions.
+    m_State->Spare.reset();
     m_State->Pending = std::move(revision);
     return true;
 }
@@ -153,7 +165,7 @@ void CpuTextureSources::Flush(IDevice& device)
     for (auto it = m_Entries.begin(); it != m_Entries.end();)
     {
         auto source = it->Source.lock();
-        std::shared_ptr<const CpuTextureRevision> pending;
+        std::shared_ptr<CpuTextureRevision> pending;
         bool closed = !source;
         if (source)
         {
@@ -193,7 +205,8 @@ void CpuTextureSources::Flush(IDevice& device)
             bool submitted = false;
             try
             {
-                submitted = target.IsValid() && UploadTexturesBatched(&device, &upload, 1, "CpuTextureUpload");
+                submitted = target.IsValid() &&
+                            UploadTexturesBatched(&device, &upload, 1, "CpuTextureUpload", &m_UploadCommands);
             }
             catch (...)
             {
@@ -211,6 +224,14 @@ void CpuTextureSources::Flush(IDevice& device)
                 if (resize && it->Texture.IsValid())
                     device.DestroyTexture(it->Texture);
                 it->Texture = target;
+                // An in-place upload replaced a distinct revision. Flush and Lookup are
+                // serialized, so the old bytes are free once staging has succeeded.
+                if (!resize)
+                {
+                    std::lock_guard stateLock(source->Mutex);
+                    if (source->Pending == pending)
+                        source->Spare = std::move(it->Uploaded);
+                }
                 it->Uploaded = std::move(pending);
             }
             else if (resize && target.IsValid())
@@ -242,6 +263,7 @@ CpuTextureBinding CpuTextureSources::Lookup(uint64_t worldId, StringId name) con
 void CpuTextureSources::Reprovision()
 {
     std::lock_guard lock(m_Mutex);
+    m_UploadCommands = {};
     // The rebuilt device already freed these handles; do not destroy reissued
     // numeric IDs. Retained CPU revisions will upload at the next drain.
     for (auto& entry : m_Entries)
@@ -251,6 +273,7 @@ void CpuTextureSources::Shutdown(IDevice* device)
 {
     std::lock_guard lock(m_Mutex);
     m_Open = false;
+    m_UploadCommands = {};
     for (auto& entry : m_Entries)
     {
         Close(entry.Source);

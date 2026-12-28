@@ -106,10 +106,18 @@ add_executable(EditorSdkRegistryTests
     # Status-subscription lifetime: outliving the service, and surviving the
     # Shutdown() that every project switch runs.
     EditorVcsSubscriptionLifetimeTests.cpp
-    ${CMAKE_SOURCE_DIR}/Apps/Editor/Source/VersionControl/EditorVersionControlService.cpp)
+    ${CMAKE_SOURCE_DIR}/Apps/Editor/Source/VersionControl/EditorVersionControlService.cpp
+    # The service's state of the active scene file.
+    ${CMAKE_SOURCE_DIR}/Apps/Editor/Source/VersionControl/SceneLockQuery.cpp
+    ${CMAKE_SOURCE_DIR}/Apps/Editor/Source/VersionControl/SceneVersionControl.cpp
+    ${CMAKE_SOURCE_DIR}/Apps/Editor/Source/VersionControl/SceneDiff/SceneDiff.cpp
+    ${CMAKE_SOURCE_DIR}/Apps/Editor/Source/VersionControl/SceneDiff/SceneDiffVcs.cpp
+    ${CMAKE_SOURCE_DIR}/Apps/Editor/Source/VersionControl/SceneDiff/SceneEntityReader.cpp
+    ${CMAKE_SOURCE_DIR}/Apps/Editor/Source/VersionControl/SceneDiff/SceneSections.cpp)
 set_target_properties(EditorSdkRegistryTests PROPERTIES UNITY_BUILD OFF)
 target_include_directories(EditorSdkRegistryTests PRIVATE
     ${CMAKE_SOURCE_DIR}/Apps/Editor/Include
+    ${CMAKE_SOURCE_DIR}/Engine/Tests  # EngineLogCapture.h
     # LodSettingsPage.h and SteamDeckToolLaunches.h are Source-local headers (only the
     # Editor target and this test include them), unlike LodProjectSettings.h which is
     # public in Include/.
@@ -177,9 +185,8 @@ file(GENERATE
     CONTENT
 "cmake=${CMAKE_COMMAND}
 importlib=$<TARGET_LINKER_FILE:Engine>
-enginebinary=$<TARGET_FILE:Engine>
+interface=${CMAKE_BINARY_DIR}/engine-interface/EngineInterface.h
 editorimportlib=$<TARGET_LINKER_FILE:EditorSDK>
-editorbinary=$<TARGET_FILE:EditorSDK>
 config=$<CONFIG>
 sdkentry=${CMAKE_SOURCE_DIR}/Engine/Modules/NativeScripting/GameSDK/Source/UserModuleEntry.cpp
 stampscript=${CMAKE_SOURCE_DIR}/Engine/Modules/NativeScripting/GameSDK/CMake/StampNativeModule.cmake

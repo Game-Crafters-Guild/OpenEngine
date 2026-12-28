@@ -1,8 +1,6 @@
 #version 450
-// Ocean FFT: horizontal (per-row) butterfly pass. the reference ComputeFFT !FINAL.
-// One workgroup per row; GE_FFT_SIZE threads transform that row across columns.
-// Conjugates the spectral input (the IFFT-via-FFT convention), writes the
-// half-transformed complex H/X/Z into the temp arrays for the vertical pass.
+// Each stored spectrum row uses one workgroup of GE_FFT_SIZE threads.
+// Conjugate the input for the inverse transform. The column pass reads the row results.
 
 #include "Ocean/ocean_fft_butterfly.glsl"
 
@@ -32,9 +30,20 @@ void main()
 
     const uint coord = uint(id.x);
 
-    sIntH[coord] = OceanConj(imageLoad(uInH, id).xy);
-    sIntX[coord] = OceanConj(imageLoad(uInX, id).xy);
-    sIntZ[coord] = OceanConj(imageLoad(uInZ, id).xy);
+    const int band = id.x - GE_FFT_BAND_BEGIN;
+    if (band >= 0 && band < GE_FFT_BAND_SIZE)
+    {
+        const ivec3 src = ivec3(band, id.y, id.z);
+        sIntH[coord] = OceanConj(imageLoad(uInH, src).xy);
+        sIntX[coord] = OceanConj(imageLoad(uInX, src).xy);
+        sIntZ[coord] = OceanConj(imageLoad(uInZ, src).xy);
+    }
+    else
+    {
+        sIntH[coord] = vec2(0.0);
+        sIntX[coord] = vec2(0.0);
+        sIntZ[coord] = vec2(0.0);
+    }
 
     OceanRunFFT(coord);
 

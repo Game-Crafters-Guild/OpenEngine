@@ -1,7 +1,6 @@
 #pragma once
 
-#include <string>
-#include <string_view>
+#include <filesystem>
 #include <optional>
 
 namespace GameEngine {
@@ -10,10 +9,10 @@ struct ApplicationConfig; // fwd-declare to avoid heavy includes
 
 struct EngineArgs {
     bool DisableClr = false;
-    std::optional<std::string> AssetDirectory; // if set, overrides config
+    std::optional<std::filesystem::path> AssetDirectory; // if set, overrides config
 };
 
-// Parse engine-specific command-line options.
+// Parse engine-specific command-line options. The arguments are UTF-8 text.
 // Supported flags:
 //   --engine-disable-clr[=true|false]
 //   --engine-assets=<path>
@@ -23,4 +22,3 @@ EngineArgs ParseEngineArgs(int argc, char** argv);
 void ApplyEngineArgsToConfig(const EngineArgs& args, ApplicationConfig& cfg);
 
 } // namespace GameEngine
-

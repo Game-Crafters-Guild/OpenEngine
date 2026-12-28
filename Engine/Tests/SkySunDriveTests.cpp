@@ -82,6 +82,16 @@ struct CurveRig
     }
 };
 
+void ConfigureEquatorCurveRig(CurveRig& rig, Rendering::SkyAerosolPreset preset)
+{
+    rig.EditSky([preset](Components::SkyEnvironment& sky) {
+        sky.Latitude = 0.0f;
+        sky.DayOfYear = Rendering::kMarchEquinoxDay;
+        sky.AerosolPreset = preset;
+        sky.SunIlluminanceCurve = SunDrive::DefaultSunIlluminanceCurve();
+    });
+}
+
 // A curve no seed made: one value all day.
 Math::Curve FlatCurve(float lux)
 {
@@ -94,7 +104,7 @@ Math::Curve FlatCurve(float lux)
 float GroundLuminance(const ColorLinear& source, float upDot)
 {
     return ColorUtils::LinearRec709Luminance(
-        Rendering::EvaluateGroundLevelSunColor(Rendering::ScatteringAtmosphere(), source, upDot));
+        Rendering::EvaluateGroundLevelSunColor(Rendering::ScatteringAtmosphere(Rendering::SkyAerosol::CrispDay()), source, upDot));
 }
 
 // The wave of the execution plan the system named `systemName` runs in, or -1 when it is not in the plan.
@@ -166,7 +176,7 @@ TEST(SkySunDrive, TheCurveSetsTheIntensityInTheLightsUnitAndTheColourIsHueOnly)
         const Components::Light light = lux.Light();
         EXPECT_NEAR(ColorUtils::LinearRec709Luminance({light.Color[0], light.Color[1], light.Color[2]}), 1.0f, 1e-6f) << "hour " << hours;
         const ColorLinear ground = Rendering::EvaluateGroundLevelSunColor(
-            Rendering::ScatteringAtmosphere(), ColorLinear(1.0f, 1.0f, 1.0f), lux.Settings().scatteringSunDir[1]);
+            Rendering::ScatteringAtmosphere(Rendering::SkyAerosol::CrispDay()), ColorLinear(1.0f, 1.0f, 1.0f), lux.Settings().scatteringSunDir[1]);
         const float groundLuminance = ColorUtils::LinearRec709Luminance(ground);
         EXPECT_NEAR(light.Color[0], ground.r / groundLuminance, 1e-5f) << "hour " << hours;
         EXPECT_NEAR(light.Color[1], ground.g / groundLuminance, 1e-5f) << "hour " << hours;
@@ -253,7 +263,7 @@ TEST(SkySunDrive, TheSkyFollowsTheCurvesNoon)
         // primarySunIntensity is the sky's day source while the moon has not taken over.
         const float expected = Components::LightIntensityToUnitless(SunDrive::SkySourceLux(rig.Rig.Sky(), hours),
                                                                     Components::LightUnit::Lux) *
-                               Rendering::SkySourceIlluminanceScale(Rendering::ScatteringAtmosphere());
+                               Rendering::SkySourceIlluminanceScale();
         if (hours < 15.5f)
         {
             EXPECT_EQ(rig.Settings().primarySunIntensity, expected) << "hour " << hours;
@@ -404,6 +414,61 @@ TEST(SkySunDrive, AStaticTimeStampsNothing)
     const uint64_t before = LightAndTransformVersions(rig.Rig.World, rig.Sun);
     rig.Tick();
     EXPECT_EQ(LightAndTransformVersions(rig.Rig.World, rig.Sun), before);
+}
+
+// The angle, in radians, between the sky's sun and the direction the rig's light shines from.
+float AngleToSkySun(const CurveRig& rig)
+{
+    const auto* transform = rig.Rig.World.GetComponent<Components::Transform>(rig.Sun);
+    const Mathematics::Vector3 towardSun = (Mathematics::Vector3(transform->Basis[2]) * -1.0f).Normalize();
+    const Mathematics::Vector3 target = rig.Settings().primarySunDir.Normalize();
+    return std::acos(std::min(1.0f, Mathematics::Vector3::Dot(towardSun, target)));
+}
+
+// The hour of a 20-minute day moves by one 60 Hz simulation step (0.005 degrees of sun): the light turns in that
+// frame, to the sky's direction, so the shadows follow every step of the sun.
+TEST(SkySunDrive, OneStepOfADayCycleTurnsTheLightInThatFrame)
+{
+    constexpr float kStepHours = 24.0f / 1200.0f / 60.0f;
+    CurveRig rig(kShippedSunLux);
+    rig.SetHours(9.0f);
+    rig.Tick();
+    rig.Tick();
+    const Mathematics::Matrix3x3 before = rig.Rig.World.GetComponent<Components::Transform>(rig.Sun)->Basis;
+    rig.SetHours(9.0f + kStepHours);
+    rig.Tick();
+    const auto* transform = rig.Rig.World.GetComponent<Components::Transform>(rig.Sun);
+    ASSERT_NE(std::memcmp(&before, &transform->Basis, sizeof(before)), 0) << "the light did not turn";
+    EXPECT_LT(AngleToSkySun(rig), 1e-5f) << "the light does not shine from the sky's sun";
+}
+
+// A standing hour writes nothing on the light over 600 frames once the drive has started: the idle frames keep
+// their skips.
+TEST(SkySunDrive, AStandingHourWritesNothingOver600Frames)
+{
+    CurveRig rig(kShippedSunLux);
+    rig.SetHours(9.0f);
+    rig.Tick();
+    rig.Tick();
+    const uint64_t before = LightAndTransformVersions(rig.Rig.World, rig.Sun);
+    for (int frame = 0; frame < 600; ++frame)
+        rig.Tick();
+    EXPECT_EQ(LightAndTransformVersions(rig.Rig.World, rig.Sun), before);
+}
+
+// Another writer turns the driven light: the next frame turns it back to the sky's sun, though the hour stands.
+TEST(SkySunDrive, ALightTurnedByAnotherWriterIsTurnedBack)
+{
+    CurveRig rig(kShippedSunLux);
+    rig.SetHours(9.0f);
+    rig.Tick();
+    rig.Tick();
+    Components::Transform turned = *rig.Rig.World.GetComponent<Components::Transform>(rig.Sun);
+    turned.Basis = Mathematics::Matrix3x3::Identity();
+    rig.Rig.World.AddComponentImmediate(rig.Sun, turned);
+    ASSERT_GT(AngleToSkySun(rig), 0.1f) << "the other writer did not turn the light";
+    rig.Tick();
+    EXPECT_LT(AngleToSkySun(rig), 1e-5f);
 }
 
 // While the light holds the illuminance its colour carries the night, so the sky writes it whatever
@@ -729,7 +794,7 @@ TEST(SkySunDrive, WithNoRenderServicesTheCurveSetsTheLightsIntensityAndColor)
     const Components::Light light = rig.Light();
     EXPECT_EQ(light.Intensity, SunDrive::CurveIlluminanceLux(now.SunIlluminanceCurve, now.TimeOfDayHours));
     const ColorLinear ground =
-        Rendering::EvaluateGroundLevelSunColor(Rendering::ScatteringAtmosphere(), ColorLinear(1.0f, 1.0f, 1.0f), sunUpDot);
+        Rendering::EvaluateGroundLevelSunColor(Rendering::ScatteringAtmosphere(Rendering::SkyAerosol::CrispDay()), ColorLinear(1.0f, 1.0f, 1.0f), sunUpDot);
     const float groundLuminance = ColorUtils::LinearRec709Luminance(ground);
     EXPECT_NEAR(light.Color[0], ground.r / groundLuminance, 1e-5f);
     EXPECT_NEAR(light.Color[1], ground.g / groundLuminance, 1e-5f);
@@ -770,4 +835,148 @@ TEST(SkySunDrive, WithNoRenderServicesAnHdriSkyboxLeavesTheSkyAndItsLightAsTheyW
     rig.Tick(0.5f);
     EXPECT_EQ(LightAndTransformVersions(rig.Rig.World, rig.Sun), versions) << "the frame wrote the light";
     EXPECT_EQ(rig.Rig.Sky().TimeOfDayHours, hours) << "the frame advanced the sky's hour";
+}
+
+// PhysicalIlluminanceLux and PhysicalCurveSamples follow the authored aerosol, while the
+// clear-day curve helpers (PhysicalSeedCurve, NoonReferenceLux, SkySourceLux) stay anchored to
+// CrispDay so CrispDay keeps DefaultSunIlluminanceCurve bit-identical.
+TEST(SkySunDrive, PhysicalIlluminanceFollowsAerosolWhileCurveReferenceStaysCrispDay)
+{
+    Components::SkyEnvironment crisp{};
+    EXPECT_TRUE(SunDrive::IsDefaultSunIlluminanceCurve(
+        SunDrive::PhysicalSeedCurve(crisp, Components::kClearNoonSunIlluminanceLux)));
+
+    Components::SkyEnvironment hazy{};
+    hazy.AerosolPreset = Rendering::SkyAerosolPreset::Hazy;
+
+    // At 08:00 (low-to-mid sun), hazy air attenuates direct sun more strongly than CrispDay.
+    const float crispMorning = SunDrive::PhysicalIlluminanceLux(crisp, Components::kClearNoonSunIlluminanceLux, 8.0f);
+    const float hazyMorning = SunDrive::PhysicalIlluminanceLux(hazy, Components::kClearNoonSunIlluminanceLux, 8.0f);
+    EXPECT_LT(hazyMorning, crispMorning);
+
+    const auto crispSamples = SunDrive::PhysicalCurveSamples(crisp, Components::kClearNoonSunIlluminanceLux);
+    const auto hazySamples = SunDrive::PhysicalCurveSamples(hazy, Components::kClearNoonSunIlluminanceLux);
+    ASSERT_EQ(crispSamples.size(), hazySamples.size());
+    EXPECT_LT(hazySamples[8 * 4].Value, crispSamples[8 * 4].Value);
+
+    const Math::Curve hazySeed = SunDrive::PhysicalSeedCurve(hazy, Components::kClearNoonSunIlluminanceLux);
+    EXPECT_TRUE(SunDrive::IsDefaultSunIlluminanceCurve(hazySeed));
+
+    // NoonReferenceLux and SkySourceLux stay anchored to CrispDay rather than inflating under haze.
+    EXPECT_FLOAT_EQ(SunDrive::NoonReferenceLux(hazy), SunDrive::NoonReferenceLux(crisp));
+    EXPECT_FLOAT_EQ(SunDrive::SkySourceLux(hazy, 8.0f), SunDrive::SkySourceLux(crisp, 8.0f));
+
+    // Under clear-day-anchored lux, an overhead sun at equator noon delivers 100,000 lx on CrispDay,
+    // more in Pristine air, and ~21% less in Hazy (0.30) air.
+    Components::SkyEnvironment equatorPristine{};
+    equatorPristine.Latitude = 0.0f;
+    equatorPristine.AerosolPreset = Rendering::SkyAerosolPreset::Pristine;
+    Components::SkyEnvironment equatorCrisp{};
+    equatorCrisp.Latitude = 0.0f;
+    Components::SkyEnvironment equatorHazy{};
+    equatorHazy.Latitude = 0.0f;
+    equatorHazy.AerosolPreset = Rendering::SkyAerosolPreset::Hazy;
+    const float overheadPristine =
+        SunDrive::PhysicalIlluminanceLux(equatorPristine, Components::kClearNoonSunIlluminanceLux, 12.0f);
+    const float overheadCrisp =
+        SunDrive::PhysicalIlluminanceLux(equatorCrisp, Components::kClearNoonSunIlluminanceLux, 12.0f);
+    const float overheadHazy =
+        SunDrive::PhysicalIlluminanceLux(equatorHazy, Components::kClearNoonSunIlluminanceLux, 12.0f);
+    EXPECT_GT(overheadPristine, Components::kClearNoonSunIlluminanceLux * 1.045f);
+    EXPECT_NEAR(overheadCrisp, Components::kClearNoonSunIlluminanceLux, 10.0f);
+    EXPECT_LT(overheadHazy, Components::kClearNoonSunIlluminanceLux * 0.82f);
+    EXPECT_GT(overheadHazy, Components::kClearNoonSunIlluminanceLux * 0.76f);
+}
+
+// A Custom illuminance curve holds CrispDay lux: under Hazy at equator noon the driven light
+// delivers ~0.79 of CrispDay's lux (~0.71 at 45 degrees), Pristine delivers slightly more, CrispDay
+// matches the curve bit-for-bit, and SkySourceLux / NoonReferenceLux / PhysicalSeedCurve stay at CrispDay.
+TEST(SkySunDrive, CustomCurveIsCalibratedForCrispDayAndHazeDimsTheDrivenLight)
+{
+    CurveRig crisp(kShippedSunLux);
+    CurveRig hazy(kShippedSunLux);
+    CurveRig pristine(kShippedSunLux);
+    ConfigureEquatorCurveRig(crisp, Rendering::SkyAerosolPreset::CrispDay);
+    ConfigureEquatorCurveRig(hazy, Rendering::SkyAerosolPreset::Hazy);
+    ConfigureEquatorCurveRig(pristine, Rendering::SkyAerosolPreset::Pristine);
+
+    // Equator noon (sun straight overhead): CrispDay delivers the curve exact; Hazy ~0.79x; Pristine > 1.045x.
+    for (CurveRig* rig : {&crisp, &hazy, &pristine})
+    {
+        rig->SetHours(12.0f);
+        rig->Tick();
+    }
+    const float curveNoon = SunDrive::CurveIlluminanceLux(crisp.Rig.Sky().SunIlluminanceCurve, 12.0f);
+    const float crispNoon = SunIlluminance::DeliveredLux(crisp.Light());
+    const float hazyNoon = SunIlluminance::DeliveredLux(hazy.Light());
+    const float pristineNoon = SunIlluminance::DeliveredLux(pristine.Light());
+
+    EXPECT_EQ(crisp.Light().Intensity, curveNoon);
+    EXPECT_NEAR(crispNoon, curveNoon, curveNoon * 1e-5f);
+    EXPECT_LT(hazyNoon, crispNoon * 0.82f);
+    EXPECT_GT(hazyNoon, crispNoon * 0.76f);
+    EXPECT_GT(pristineNoon, crispNoon * 1.045f);
+
+    const float expectedHazyNoonRatio =
+        SunDrive::PhysicalIlluminanceLux(hazy.Rig.Sky(), kShippedSunLux, 12.0f) /
+        SunDrive::PhysicalIlluminanceLux(crisp.Rig.Sky(), kShippedSunLux, 12.0f);
+    EXPECT_NEAR(hazyNoon / crispNoon, expectedHazyNoonRatio, 1e-4f);
+
+    // SkySourceLux, NoonReferenceLux, primarySunIntensity, and PhysicalSeedCurve stay at CrispDay.
+    EXPECT_FLOAT_EQ(SunDrive::SkySourceLux(hazy.Rig.Sky(), 12.0f), SunDrive::SkySourceLux(crisp.Rig.Sky(), 12.0f));
+    EXPECT_FLOAT_EQ(SunDrive::SkySourceLux(pristine.Rig.Sky(), 12.0f), SunDrive::SkySourceLux(crisp.Rig.Sky(), 12.0f));
+    EXPECT_FLOAT_EQ(SunDrive::NoonReferenceLux(hazy.Rig.Sky()), SunDrive::NoonReferenceLux(crisp.Rig.Sky()));
+    EXPECT_FLOAT_EQ(hazy.Settings().primarySunIntensity, crisp.Settings().primarySunIntensity);
+    EXPECT_FLOAT_EQ(pristine.Settings().primarySunIntensity, crisp.Settings().primarySunIntensity);
+
+    const Math::Curve crispSeed = SunDrive::PhysicalSeedCurve(crisp.Rig.Sky(), kShippedSunLux);
+    const Math::Curve hazySeed = SunDrive::PhysicalSeedCurve(hazy.Rig.Sky(), kShippedSunLux);
+    EXPECT_EQ(std::memcmp(&hazySeed, &crispSeed, sizeof(Math::Curve)), 0);
+
+    // DrivenSunShareLux (used by the Inspector readout card) agrees with the driven light under every preset.
+    EXPECT_NEAR(Components::SkySunPath::DrivenSunShareLux(hazy.Rig.Sky(), 90.0f, kShippedSunLux, 12.0f), hazyNoon,
+                hazyNoon * 1e-4f);
+    EXPECT_NEAR(Components::SkySunPath::DrivenSunShareLux(pristine.Rig.Sky(), 90.0f, kShippedSunLux, 12.0f),
+                pristineNoon, pristineNoon * 1e-4f);
+
+    // 45-degree sun (equator 09:00): Hazy delivers ~0.71 of CrispDay and keeps CrispDay's sky source.
+    for (CurveRig* rig : {&crisp, &hazy})
+    {
+        rig->SetHours(9.0f);
+        rig->Tick();
+    }
+    const float crisp45 = SunIlluminance::DeliveredLux(crisp.Light());
+    const float hazy45 = SunIlluminance::DeliveredLux(hazy.Light());
+    EXPECT_LT(hazy45, crisp45 * 0.74f);
+    EXPECT_GT(hazy45, crisp45 * 0.68f);
+    EXPECT_FLOAT_EQ(SunDrive::SkySourceLux(hazy.Rig.Sky(), 9.0f), SunDrive::SkySourceLux(crisp.Rig.Sky(), 9.0f));
+    EXPECT_FLOAT_EQ(hazy.Settings().primarySunIntensity, crisp.Settings().primarySunIntensity);
+
+    // Below-horizon / twilight hours stay finite and bounded (no division by zero or Pristine blow-up).
+    for (const float hour : {5.95f, 0.0f})
+    {
+        for (CurveRig* rig : {&hazy, &pristine})
+        {
+            rig->SetHours(hour);
+            rig->Tick();
+            EXPECT_TRUE(std::isfinite(rig->Light().Intensity)) << "hour " << hour;
+            EXPECT_GE(rig->Light().Intensity, 0.0f) << "hour " << hour;
+            EXPECT_LT(rig->Light().Intensity, 5000.0f) << "hour " << hour;
+        }
+    }
+
+    // Switching back to Light at equator noon under Hazy keeps the delivered noon lux continuous.
+    CurveRig handback(kShippedSunLux);
+    ConfigureEquatorCurveRig(handback, Rendering::SkyAerosolPreset::Hazy);
+    handback.SetHours(18.5f);
+    handback.Tick();
+    handback.SetHours(12.0f);
+    handback.Tick();
+    const float curveHazyNoon = SunIlluminance::DeliveredLux(handback.Light());
+    handback.EditSky([](Components::SkyEnvironment& sky) {
+        sky.SunIlluminanceSource = Components::SkySunIlluminanceSource::Light;
+    });
+    handback.Tick();
+    handback.Tick();
+    EXPECT_NEAR(SunIlluminance::DeliveredLux(handback.Light()), curveHazyNoon, curveHazyNoon * 1e-4f);
 }

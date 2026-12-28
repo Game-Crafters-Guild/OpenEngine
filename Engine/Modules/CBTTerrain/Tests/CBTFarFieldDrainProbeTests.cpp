@@ -1,4 +1,4 @@
-// Far-field drain probes (clipmap/bisector-pool arc, round-9 far-field-drain design).
+// Far-field drain probes (clipmap/bisector-pool arc, far-field-drain design).
 //
 // THE PREMISE THESE PROBES WERE WRITTEN TO TEST HAS BEEN FALSIFIED TWICE, and they are kept because
 // their own measurements are half of what falsified it. PR #620 root-caused the static-camera
@@ -15,7 +15,7 @@
 // gate (#620) keeps the VISIBLE field responsive.
 //
 // These probes MEASURE the load-bearing claims the far-field-drain design rests on, on the REAL GPU
-// kernels at her scene (R=50000, relief 1250, alt 4000):
+// kernels at one planet scene (R=50000, relief 1250, alt 4000):
 //
 //   Probe 1 (rounds-to-drain): hold the camera DEAD STILL at a coarsen-everything TargetPixelError and
 //     run the update many rounds. Does the far field drain if given unlimited static rounds, or does it
@@ -122,10 +122,10 @@ class CBTFarFieldDrainProbe : public ::testing::Test
         return h;
     }
 
-    // Her scene shape with the editor's shipped demand shaping (near-bias + demand-tuning + priority),
+    // The planet scene with the editor's shipped demand shaping (near-bias + demand-tuning + priority),
     // so the probe drives the production demand model. altM = camera altitude above the surface;
     // oblique look across the sub-camera point. The merge threshold is half of splitPx.
-    void BuildHerParams(CBTFrameParams& p, float radius, float altM, float splitPx)
+    void BuildSceneParams(CBTFrameParams& p, float radius, float altM, float splitPx)
     {
         using namespace GameEngine::Mathematics;
         const Vector3 dir = Vector3(0.03f, 0.0f, 1.0f).Normalize();
@@ -133,14 +133,14 @@ class CBTFarFieldDrainProbe : public ::testing::Test
         const Vector3 tangent = Vector3::Cross(dir, Vector3(0, 1, 0)).Normalize();
         const Vector3 eye = surf + dir * altM - tangent * (altM * 1.4f);
         p = CBTFrameParams{};
-        WritePlanet(p, {radius, 1250.0f, 6.0f, 4u}); // relief amplitude 1250 m (her mountains)
+        WritePlanet(p, {radius, 1250.0f, 6.0f, 4u}); // relief amplitude 1250 m
         WriteCameraFrame(p, {eye, surf, dir, 1.1f, 0.5f, 8000000.0f, splitPx, kSphereBaseDepthLocal + kMaxDecodeSubdiv});
         WriteShippedSphereDemandShaping(p, 1.0f);
         WriteShippedPriority(p);
     }
 
     // Descend from orbit to restAltM at TargetPixelError = splitPx. The abrupt descent leaves the same
-    // saturated-and-staircased tree her smooth navigation does — the state from which the far field must
+    // saturated-and-staircased tree a smooth flight does — the state from which the far field must
     // drain. c.NearFieldGate selects the A/B branch. Returns the next frame index.
     uint32_t DescendToSaturation(CBTInstance& inst, CBTClassifyDesc& c, float radius, float restAltM,
                                  float splitPx)
@@ -150,7 +150,7 @@ class CBTFarFieldDrainProbe : public ::testing::Test
         for (int di = 0; di < 6; ++di)
         {
             CBTFrameParams p;
-            BuildHerParams(p, radius, descent[di], splitPx);
+            BuildSceneParams(p, radius, descent[di], splitPx);
             for (uint32_t f = 0; f < 40u; ++f)
             {
                 c.GateVertexEval = (frame == 0u) ? 0u : 1u;
@@ -166,7 +166,7 @@ class CBTFarFieldDrainProbe : public ::testing::Test
 };
 
 // ============================================================================
-// PROBE 1 — rounds-to-drain. Saturate at her scene, then hold the camera DEAD STILL at a coarsen-
+// PROBE 1 — rounds-to-drain. Saturate at the planet scene, then hold the camera DEAD STILL at a coarsen-
 // everything TargetPixelError and run the update many rounds. Log the drain curve (occupancy + merge
 // demand/served + overflow per round). The decisive question for candidate 1: does the far field drain
 // if given unlimited static rounds, or does it stall with the pool still full and mergeServed pinned
@@ -197,7 +197,7 @@ TEST_F(CBTFarFieldDrainProbe, RoundsToDrainUnderStaticCoarsenDemand)
         // descent's final pose — it never moves for the rest of the probe. This is #620's TPE=1000
         // condition made concrete.
         CBTFrameParams p;
-        BuildHerParams(p, radius, 4000.0f, /*splitPx=*/2000.0f);
+        BuildSceneParams(p, radius, 4000.0f, /*splitPx=*/2000.0f);
 
         const CBTTessellationStats s0 = inst.ReadTessellationStats();
         const double occ0 = static_cast<double>(s0.LiveCount) / s0.PoolSize;
@@ -397,7 +397,7 @@ TEST_F(CBTFarFieldDrainProbe, BulkReseedIsConformingAndReentryIsBounded)
     // One inert-ish frame at the saturated pose to let Validate run over the reseeded base + repopulate
     // the counters (InitializeRoots itself does not run the update kernels).
     CBTFrameParams p;
-    BuildHerParams(p, radius, 4000.0f, 6.5f);
+    BuildSceneParams(p, radius, 4000.0f, 6.5f);
     c.GateVertexEval = 0u;
     RunFrame(inst, c, p, frame++);
     const CBTTessellationStats sBase = inst.ReadTessellationStats();

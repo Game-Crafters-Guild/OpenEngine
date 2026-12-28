@@ -52,6 +52,11 @@ template <typename Cells>
 class AiCellsSceneSchema : public Scene::ISceneComponentSchema
 {
   public:
+    ECS::ComponentTypeId GetOwnedComponentType() const override { return ECS::GetComponentTypeId<Cells>(); }
+
+    // The lines read the entity's AiAgent, and a cell can name an entity.
+    bool LinesFollowComponentBytes() const override { return false; }
+
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, const Scene::SceneWriteContext& ctx,
                    std::vector<std::string>& outLines) const override
     {

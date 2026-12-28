@@ -7,6 +7,7 @@
 #include "PageStreaming/TerrainPageContainer.h"
 #include "Core/Engine.h"
 #include "Assets/AssetManager.h"
+#include "FileSystem/Content/ContentSources.h"
 #include "JobSystem/JobChannel.h"
 #include "Logger/Logger.h"
 #include "Types/PathUtils.h"
@@ -35,14 +36,14 @@ struct CookJob
     std::filesystem::path CacheDirectory;
 };
 
-// Cooks (or finds) the store of `job`, opens it and hands it over. Logs the start and the end
-// with the store's size and the time taken; reports its rows to `progress`.
+// Cooks (or finds) the store of `job`, opens it and hands it over; a cook that fails hands over no reader. Logs the
+// start and the end with the store's size and the time taken; reports its rows to `progress`.
 void CookStore(const CookJob& job, const std::shared_ptr<std::atomic<bool>>& cancel,
                const std::shared_ptr<std::mutex>& mutex,
                const std::shared_ptr<std::vector<HeightPageStoreLoader::Cooked>>& out,
                const std::shared_ptr<PageStreaming::HeightCookProgress>& progress)
 {
-    const std::string name = job.Source.filename().string();
+    const std::string name = PathToNativeUtf8(job.Source.filename());
     Logger::Log::Info("Terrain pages: preparing the height store of {} ({} x {} samples)", name, job.SamplesX,
                       job.SamplesZ);
     const auto start = std::chrono::steady_clock::now();
@@ -53,15 +54,16 @@ void CookStore(const CookJob& job, const std::shared_ptr<std::atomic<bool>>& can
     const float64 seconds = std::chrono::duration<float64>(std::chrono::steady_clock::now() - start).count();
     if (cancel->load())
         return;
-    if (!result.Error.empty())
-    {
-        Logger::Log::Warning("Terrain pages: {} keeps its height texture: {}", name, result.Error);
-        return;
-    }
     auto reader = std::make_shared<PageStreaming::PageStoreReader>();
-    if (const std::string error = reader->Open(result.Store, PageStreaming::PageFieldKind::Height); !error.empty())
+    if (const std::string error = result.Error.empty()
+                                      ? reader->Open(result.Store, PageStreaming::PageFieldKind::Height)
+                                      : result.Error;
+        !error.empty())
     {
-        Logger::Log::Warning("Terrain pages: {} keeps its height texture: {}", name, error);
+        Logger::Log::Warning("Terrain pages: {} has no height store, so the terrain draws from pages of its decoded heightmap: {}",
+                             name, error);
+        std::lock_guard<std::mutex> lock(*mutex);
+        out->push_back({job.Asset, job.ContentVersion, nullptr});
         return;
     }
     std::error_code ec;
@@ -156,9 +158,12 @@ void HeightPageStoreLoader::StopCook(Entry& entry)
 
 void HeightPageStoreLoader::OpenPackaged(const GUID& asset, Entry& entry) const
 {
-    const std::filesystem::path container = m_Location.PackagedDirectory / (asset.ToString() + ".geterrain");
-    std::error_code ec;
-    if (!std::filesystem::exists(container, ec))
+    // The export names the file by the GUID of the manifest. A scene from before a rename has another one.
+    EngineCore& engine = EngineCore::GetInstance();
+    const GUID shipped =
+        engine.IsInitialized() ? engine.GetAssetManager().GetRegistry().ResolveGuid(asset) : asset;
+    const std::filesystem::path container = m_Location.PackagedDirectory / (shipped.ToString() + ".geterrain");
+    if (!FileSystem::ContentOrDiskHasFile(container))
     {
         entry.Failed = true;
         Logger::Log::Info("Terrain pages: no packaged height store for {}, so the terrain draws from pages of its decoded heightmap",
@@ -172,7 +177,7 @@ void HeightPageStoreLoader::OpenPackaged(const GUID& asset, Entry& entry) const
     {
         entry.Failed = true;
         Logger::Log::Warning("Terrain pages: {} cannot be read, so the terrain draws from pages of its decoded heightmap: {}",
-                             container.string(), error);
+                             PathToNativeUtf8(container), error);
         return;
     }
     entry.Reader = std::move(reader);
@@ -184,8 +189,10 @@ void HeightPageStoreLoader::AdoptCooked()
     for (Cooked& cooked : *m_Cooked)
     {
         Entry* entry = m_Entries.Find(cooked.Asset);
-        if (entry && entry->ContentVersion == cooked.ContentVersion)
-            entry->Reader = std::move(cooked.Reader);
+        if (!entry || entry->ContentVersion != cooked.ContentVersion)
+            continue;
+        entry->Failed = cooked.Reader == nullptr;
+        entry->Reader = std::move(cooked.Reader);
     }
     m_Cooked->clear();
 }
@@ -223,6 +230,12 @@ bool HeightPageStoreLoader::NeverOpensStore(const GUID& asset) const
 {
     const Entry* entry = m_Entries.Find(asset);
     return entry && entry->Failed;
+}
+
+bool HeightPageStoreLoader::IsCooking(const GUID& asset) const
+{
+    const Entry* entry = m_Entries.Find(asset);
+    return entry && entry->Cook.IsValid() && !entry->Cook.IsDone();
 }
 
 void HeightPageStoreLoader::CookStatuses(std::vector<CookStatus>& out) const

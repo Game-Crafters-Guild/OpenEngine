@@ -4,12 +4,13 @@
 #include "Assets/HlodCache.h"
 #include "Assets/HlodClustering.h"
 #include "Assets/ModelAsset.h"
+#include "Components/OneOfMany.h"
 #include "Components/Rendering/HLODVolume.h"
 
-#include "ECS/Components.h"
-#include "ECS/Query.h"
+#include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
 #include "Logger/Logger.h"
+#include "Types/PathUtils.h"
 
 #include <optional>
 #include <system_error>
@@ -20,7 +21,8 @@ namespace Hlod {
 
 std::filesystem::path ResolveHlodCacheFile(AssetManager& assetManager,
                                            const std::filesystem::path& scenePath) {
-    const std::string name = scenePath.stem().string() + ".gehlod";
+    std::filesystem::path name = scenePath.stem();
+    name += ".gehlod";
     if (std::optional<std::filesystem::path> cacheRoot =
             assetManager.GetRegistry().TryGetCacheRoot(scenePath)) {
         return *cacheRoot / "Hlod" / name;
@@ -38,18 +40,15 @@ constexpr uint64 kBytesPerMegabyte = 1024ull * 1024ull;
 } // namespace
 
 bool ResolveHlodVolumeConfig(GameEngine::ECS::World& world, GridConfig& outConfig) {
-    bool found = false;
-    world.Query<GameEngine::ECS::Read<GameEngine::Components::HLODVolume>>().Each(
-        [&](const GameEngine::Components::HLODVolume& volume) {
-            if (found)
-                return;
-            found = true;
-            outConfig.CellSize = volume.CellSize;
-            outConfig.MaxInstancingRatio = volume.MaxInstancingRatio;
-            outConfig.MinMembers = volume.MinMembers;
-            outConfig.VbBudgetBytes = static_cast<uint64>(volume.VBBudgetMB) * kBytesPerMegabyte;
-        });
-    return found;
+    const auto* volume = world.GetComponent<GameEngine::Components::HLODVolume>(
+        GameEngine::Components::FindOneOfMany<GameEngine::Components::HLODVolume>(world).Entity());
+    if (!volume)
+        return false;
+    outConfig.CellSize = volume->CellSize;
+    outConfig.MaxInstancingRatio = volume->MaxInstancingRatio;
+    outConfig.MinMembers = volume->MinMembers;
+    outConfig.VbBudgetBytes = static_cast<uint64>(volume->VBBudgetMB) * kBytesPerMegabyte;
+    return true;
 }
 
 BakeDriverResult BakeHlodForWorld(GameEngine::ECS::World& world,
@@ -108,7 +107,7 @@ bool BakeHlodForScene(AssetManager& assets, GameEngine::ECS::World& world,
         Logger::Log::Info(
             "Bake HLOD: wrote '{}' ({} clusters, {} admitted, {} gathered / {} skipped members, "
             "{} KB proxy VB)",
-            outPath.string(), result.Stats.ClusterCount, result.Stats.AdmittedCount,
+            PathToNativeUtf8(outPath), result.Stats.ClusterCount, result.Stats.AdmittedCount,
             result.GatheredMembers, result.SkippedMembers, result.Stats.ProxyVertexBytes / 1024ull);
         return true;
     case BakeOutcome::NoVolume:

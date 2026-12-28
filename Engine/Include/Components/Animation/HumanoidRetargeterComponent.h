@@ -8,18 +8,15 @@
 
 namespace GameEngine { namespace Components {
 
-// Phase 8 LOD policy. The system picks a level per character per frame from
-// distance / on-screen heuristics; an explicit per-component override forces
-// the level (used by tests + crowd benchmarks). Higher levels shed more work:
+// Phase 8 LOD levels. LODOverride forces a level when LODOverrideEnabled is set; otherwise IKEnabled = false selects
+// FKOnly and every other character is Full. No level runs IK or the op stack.
 //
-//   Full      = Stages 1-7 + op stack (FootLock + Attachment + LookAt). Default
-//               for close, on-screen characters.
-//   NoOps     = skip op stack only. Saves ~50 us / character (plan §6).
-//   FKOnly    = skip Stage 5 IK + op stack. Saves ~200 us / character.
-//   PoseHold  = skip retarget entirely; reuse last frame's pose. Saves the
-//               whole pipeline cost minus the 1 atlas write the rasterizer
-//               still needs (and we leave the previous-frame palette resident,
-//               so even that cost is amortized across frames).
+//   Full      = retarget the clip.
+//   NoOps     = same as Full.
+//   FKOnly    = same as Full.
+//   PoseHold  = evaluate no new pose; draw the last evaluated pose. The atlas
+//               is per frame: the CPU path uploads the held palette, the GPU
+//               path runs the held dispatch again at the GPU cost of Full.
 //
 // Stable values: serialized into save files, used in baseline JSON.
 enum class HumanoidRetargetLOD : uint8_t
@@ -70,9 +67,9 @@ struct HumanoidRetargeterComponent
     // 0 selects the target skeleton (the intentional same-rig path).
     uint32 SourceSkeletonId = 0; // @ge-readonly the animation system
 
-    // Per-frame clock. Identical semantics to AnimatorRef::Time. The system
-    // advances this when the entity is enabled and not paused.
-    float32 ClipTimeSeconds = 0.0f; // @ge-readonly the animation system
+    // Clip seconds at the last re-anchor of a retargeter with no AnimatorRef, as AnimatorRef::AnchorTime. The
+    // current time comes from the world's playback clock (Playback::ClipTimeOf); the system does not write it.
+    float32 ClipAnchorSeconds = 0.0f; // @ge-readonly
 
     // Playback speed multiplier. Mirrors AnimatorRef::Speed.
     float32 Speed = 1.0f;
@@ -93,9 +90,7 @@ struct HumanoidRetargeterComponent
     // Pause flag. Time advancement halts when true.
     bool Paused = false;
 
-    // Phase 8 LOD override. When LODOverrideEnabled is true the system uses
-    // LODOverride directly instead of running the heuristic. Used by the
-    // crowd benchmark to force a level + by tests to assert the gating logic.
+    // When LODOverrideEnabled is true the system uses LODOverride.
     HumanoidRetargetLOD LODOverride = HumanoidRetargetLOD::Full;
     bool LODOverrideEnabled = false;
 };

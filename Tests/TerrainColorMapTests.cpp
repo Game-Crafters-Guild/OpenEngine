@@ -10,6 +10,7 @@
 #include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h"
 #include "ECS/World.h"
+#include "JobSystem/WorkStealingThreadPool.h"
 #include "Mathematics/Interpolation.h"
 #include "Memory/AllocationCountScope.h"
 #include "Memory/Testing/EngineAllocationsCounted.h"
@@ -64,9 +65,7 @@ TerrainColorGroundWrite SoilWrite(float32 amount)
     write.Enabled = true;
     write.Amount = amount;
     const ColorLinear soil = DefaultSoil();
-    write.SoilLinear[0] = soil.r;
-    write.SoilLinear[1] = soil.g;
-    write.SoilLinear[2] = soil.b;
+    write.SoilLinear = ColorLinear(soil.r, soil.g, soil.b);
     return write;
 }
 
@@ -258,6 +257,36 @@ TEST(TerrainColorMap, ACompositeOverAnEmptyTexelIsFinite)
             EXPECT_TRUE(std::isfinite(channel)) << weight;
         EXPECT_FLOAT_EQ(texel[3], weight);
     }
+}
+
+// A whole tile of 1025 x 1025 texels composes in jobs on the pool it is given, to the bytes of a compose on the
+// calling thread.
+TEST(TerrainColorMap, AWholeTileComposesInJobsToTheBytesOfOneThread)
+{
+    constexpr uint32 kTileSamples = 1025;
+    std::vector<uint8> splat(static_cast<size_t>(kTileSamples) * kTileSamples * 4u, 0);
+    for (size_t texel = 0; texel < splat.size(); texel += 4)
+    {
+        const uint8 second = static_cast<uint8>((texel / 4) % 256u);
+        splat[texel] = static_cast<uint8>(255u - second);
+        splat[texel + 1] = second;
+    }
+    TerrainColorComposeInputs inputs;
+    inputs.Width = inputs.Height = kTileSamples;
+    inputs.OriginX = inputs.OriginZ = -512.0f;
+    inputs.SizeX = inputs.SizeZ = 1024.0f;
+    inputs.Splat = {splat.data(), kTileSamples, kTileSamples, true};
+    inputs.Write = SoilWrite(0.55f);
+
+    TerrainColorMap oneThread;
+    ComposeTerrainColorMap(oneThread, inputs);
+    JobSystem::WorkStealingThreadPool pool(4);
+    const uint64 publishedBefore = pool.GetPublishedJobCount();
+    TerrainColorMap inJobs;
+    ComposeTerrainColorMap(inJobs, inputs, {}, &pool);
+    EXPECT_GT(pool.GetPublishedJobCount(), publishedBefore) << "the compose ran no job on the pool";
+    ASSERT_TRUE(oneThread.IsActive());
+    EXPECT_TRUE(inJobs.Pixels == oneThread.Pixels) << "the jobs composed other bytes than one thread";
 }
 
 // No writer reaching the lattice leaves the map empty: identity everywhere, and no texture.
@@ -634,8 +663,9 @@ TEST_F(TerrainColorMapBake, ASplatRegionEditRecomposesTheMap)
     splat[1] = 255;
     splat[2] = 0;
     splat[3] = 0;
-    Data->MarkSplatChanged({static_cast<int32>(ix), static_cast<int32>(iz), static_cast<int32>(ix + 1),
-                            static_cast<int32>(iz + 1)});
+    const BakeBandRegion painted{static_cast<int32>(ix), static_cast<int32>(iz), static_cast<int32>(ix),
+                                 static_cast<int32>(iz)};
+    Data->MarkSplatChanged({&painted, 1});
     System.Update(World, 1.0f / 60.0f);
     EXPECT_EQ(AlphaAt(0, 0), 0) << "the soil stays on a texel whose splat left layer 0";
 }
@@ -662,10 +692,10 @@ TEST_F(TerrainColorMapBake, ATiledTerrainThatGoesAwayLeavesNoState)
     TerrainColorMapBaker baker;
     TerrainModifierStackFrames frames;
     frames.Reset(std::make_shared<const ModifierStack>(), 0);
-    baker.Update(World, service, frames);
+    baker.Update(World, service, frames, nullptr);
     EXPECT_EQ(TerrainColorMapBakerTestAccess::TrackedTiledTerrains(baker), 1u);
     World.DestroyEntityImmediate(entity);
-    baker.Update(World, service, frames);
+    baker.Update(World, service, frames, nullptr);
     EXPECT_EQ(TerrainColorMapBakerTestAccess::TrackedTiledTerrains(baker), 0u);
 }
 
@@ -692,15 +722,15 @@ TEST_F(TerrainColorMapBake, ASteadyUpdateOfATiledTerrainAsksForNoMemory)
     TerrainColorMapBaker baker;
     TerrainModifierStackFrames frames;
     frames.Reset(std::make_shared<const ModifierStack>(), 0);
-    baker.Update(World, service, frames);
-    baker.Update(World, service, frames);
+    baker.Update(World, service, frames, nullptr);
+    baker.Update(World, service, frames, nullptr);
     for (const TerrainTileData* tile : tiles)
         ASSERT_TRUE(tile->ColorMap.IsActive()) << "a resident tile composed no map, so the update measures nothing";
 
     uint64 requests = 0;
     {
         Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
-        baker.Update(World, service, frames);
+        baker.Update(World, service, frames, nullptr);
         requests = scope.Count();
     }
     const uint64 keptStamp = TerrainColorMapBakerTestAccess::KeptTiledStamp(baker);

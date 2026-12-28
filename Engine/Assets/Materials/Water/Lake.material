@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 3,
+  "materialName": "Lake",
+  "lightingModel": "StandardPBR",
+  "alphaMode": "Opaque",
+  "doubleSided": false,
+  "surfaceShader": "Water/water_sheet.glsl",
+  "properties": {
+    "enableTransmission": true,
+    "roughness": 0.05,
+    "subsurfaceColor": [
+      0.0885,
+      0.497,
+      0.456
+    ]
+  },
+  "textures": {}
+}

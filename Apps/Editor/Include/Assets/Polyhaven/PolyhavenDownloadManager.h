@@ -42,7 +42,7 @@ public:
     // An entity handle recorded when a download is requested and spent when it
     // completes, potentially many frames later.
     //
-    // World::Clear restarts entity versions and fires no per-entity Removed
+    // World::Clear can restart entity versions and fires no per-entity Removed
     // event (ECS/LifecycleEvents.h), so a handle cached before a scene swap,
     // play-mode exit or undo restore still passes World::IsValid while naming
     // an unrelated freshly-loaded entity. Pairing the handle with the world's

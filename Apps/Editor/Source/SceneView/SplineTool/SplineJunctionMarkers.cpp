@@ -3,6 +3,7 @@
 #include "Components/Name.h"
 #include "Core/CpuProfiler.h"
 #include "ECS/ECS.h"
+#include "ECS/ECSTemplates.h"
 #include "Editor/Entities/EntityDisplayName.h"
 #include "Editor/Settings/SplineEditorSettings.h"
 #include "Inspectors/Spline/SplineInspector.h"
@@ -220,6 +221,7 @@ uint64 HoverTextKey(const ECS::World& world, const SplineNode& node)
 void SplineJunctionMarkers::Render(GizmoRenderContext& context, const ECS::World& world,
                                    SplineInteractionState& state)
 {
+    GE_CPU_PROFILE_SCOPE("Gizmo.SplineJunctions");
     const auto& settings = SplineEditorSettings::Get();
     const bool constantScreen = settings.GetConstantScreenSize();
     const bool smartDistance = settings.GetSmartDistanceScaling();
@@ -256,15 +258,20 @@ void SplineJunctionMarkers::Render(GizmoRenderContext& context, const ECS::World
             if (snapRadius > 0.0f && (node.Position - snap.Point).Length() <= snapRadius * kSnapHidesMarkerRadii)
                 continue;
 
+            const GizmoPoint center = context.ToDrawFrame(node.Position);
+            const float32 radius =
+                MarkerRadius(ComputeSplineScreenScale(context, center, constantScreen, smartDistance));
+            const float32 widestEdge = ThickLineHalfWidth(
+                context, center, thickness * kEmphasisThicknessScale + kBackingExtraThickness, constantScreen, lineSmart);
+            if (!context.IsInView(center, radius + widestEdge))
+                continue;
+
             const bool settling = now - seen->First < kFirstSettleDuration;
             const bool heightsDiffer = SplineRecipes::JunctionHeightsDiffer(node, FindPavingJunction(node));
             const Color& color = heightsDiffer ? kHeightsDifferColor : settling ? kAttachColor : kJoinedColor;
             const float32 lineThickness =
                 node.Id == m_HoveredNodeId ? thickness * kEmphasisThicknessScale : thickness;
-            const GizmoPoint center = context.ToDrawFrame(node.Position);
             const Vector3 normal = SplineCirclePlaneNormal(context, center);
-            const float32 radius =
-                MarkerRadius(ComputeSplineScreenScale(context, center, constantScreen, smartDistance));
             GlyphFrame frame{center, FirstMemberForward(node), {}, radius * kGlyphScale};
             frame.Across = Vector3::Cross(normal, frame.Along);
             if (frame.Across.LengthSquared() > 1e-8f)

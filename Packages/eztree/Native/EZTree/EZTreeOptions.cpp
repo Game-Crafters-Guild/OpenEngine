@@ -223,9 +223,6 @@ TreeOptions SanitizeOptions(TreeOptions options)
     options.trellis.forceFalloff = ClampFinite(options.trellis.forceFalloff, 0.001f, 16.0f, 1.0f);
     options.trellis.cylinderRadius = ClampFinite(options.trellis.cylinderRadius, 0.001f, 16.0f, 0.05f);
 
-    options.wind.strength.x = ClampFinite(options.wind.strength.x, -100.0f, 100.0f, 0.5f);
-    options.wind.strength.y = ClampFinite(options.wind.strength.y, -100.0f, 100.0f, 0.0f);
-    options.wind.strength.z = ClampFinite(options.wind.strength.z, -100.0f, 100.0f, 0.5f);
     options.wind.frequency = ClampFinite(options.wind.frequency, 0.0f, 1000.0f, 0.5f);
     options.wind.scale = ClampFinite(options.wind.scale, 0.001f, 10000.0f, 70.0f);
 
@@ -300,7 +297,6 @@ uint64 HashOptions(const TreeOptions& options)
     HashBytes(h, sanitized.trellis.color);
 
     HashBytes(h, sanitized.wind.enabled);
-    HashVec3(h, sanitized.wind.strength);
     HashBytes(h, sanitized.wind.frequency);
     HashBytes(h, sanitized.wind.scale);
 

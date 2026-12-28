@@ -1,9 +1,12 @@
 #include "Panels/SaveSceneAsModal.h"
 
+#include "Assets/AssetRename.h"
+#include "FileSystem/FileSystem.h"
 #include "Input/KeyCodes.h"
 #include "Logger/Logger.h"
-#include "Platform/Capabilities.h"
 #include "Platform/Shell.h"
+#include "Types/PathUtils.h"
+#include "Types/StringUtils.h"
 #include "UI/ControlLayoutLoader.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/Label.h"
@@ -13,8 +16,8 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -37,25 +40,7 @@ constexpr std::array<std::string_view, 7> kRequiredIds = {
     "save-scene-as-save",
 };
 
-static std::string SanitizeFileStem(std::string s)
-{
-    // Very small sanitizer: keep alnum, '_' '-' and space; replace others with '_'.
-    for (auto& ch : s)
-    {
-        const unsigned char c = static_cast<unsigned char>(ch);
-        if (std::isalnum(c) || ch == '_' || ch == '-' || ch == ' ')
-            continue;
-        ch = '_';
-    }
-    // trim spaces
-    while (!s.empty() && s.front() == ' ')
-        s.erase(s.begin());
-    while (!s.empty() && s.back() == ' ')
-        s.pop_back();
-    if (s.empty())
-        s = "NewScene";
-    return s;
-}
+constexpr std::string_view kSceneExtension = ".scene";
 } // namespace
 
 SaveSceneAsModal::SaveSceneAsModal()
@@ -70,27 +55,25 @@ SaveSceneAsModal::SaveSceneAsModal()
     m_NameField = dynamic_cast<TextField*>(backdrop->FindById("save-scene-as-name"_sid));
     m_DirLabel = dynamic_cast<Label*>(backdrop->FindById("save-scene-as-directory"_sid));
     m_FolderList = backdrop->FindById("save-scene-as-folders"_sid);
-    m_OverwriteWarningLabel = dynamic_cast<Label*>(backdrop->FindById("save-scene-as-warning"_sid));
+    m_WarningLabel = dynamic_cast<Label*>(backdrop->FindById("save-scene-as-warning"_sid));
     m_SaveButton = dynamic_cast<Button*>(backdrop->FindById("save-scene-as-save"_sid));
     if (m_NameField)
-        m_NameField->SetOnCommit([this]() { OnSaveClicked(); });
+    {
+        m_NameField->SetOnEnter([this]() { RequestSave(/*answersQuestion=*/false); });
+        m_NameField->SetOnValueChanging([this](const std::string&) { ClearWarning(); });
+    }
     backdrop->FindById("save-scene-as-browse"_sid)
         ->RegisterEventHandler(kEventButtonClick, [this](UIEvent&) { OnBrowseClicked(); });
     backdrop->FindById("save-scene-as-cancel"_sid)
         ->RegisterEventHandler(kEventButtonClick, [this](UIEvent&) { OnCancelClicked(); });
     backdrop->FindById("save-scene-as-save"_sid)
-        ->RegisterEventHandler(kEventButtonClick, [this](UIEvent&) { OnSaveClicked(); });
+        ->RegisterEventHandler(kEventButtonClick,
+                               [this](UIEvent& e) { RequestSave(/*answersQuestion=*/e.ClickCount < 2); });
 
+    // Escape alone: the name and each button take Enter themselves.
     backdrop->RegisterEventHandler(kEventKeyDown, [this](UIEvent& e)
     {
-        if (!m_Visible)
-            return;
-        if (e.Key == Input::kKeyCode_Enter || e.Key == Input::kKeyCode_NumPadEnter)
-        {
-            e.Handled = true;
-            OnSaveClicked();
-        }
-        else if (e.Key == Input::kKeyCode_Escape)
+        if (m_Visible && e.Key == Input::kKeyCode_Escape)
         {
             e.Handled = true;
             OnCancelClicked();
@@ -103,7 +86,7 @@ SaveSceneAsModal::SaveSceneAsModal()
 void SaveSceneAsModal::Show(const std::filesystem::path& initialDirectory)
 {
     m_Visible = true;
-    ClearOverwritePrompt();
+    ClearWarning();
     m_SelectedDir = initialDirectory;
     m_ProjectRoot = initialDirectory; // Confine the web folder chooser to this subtree.
     if (m_FolderList)
@@ -138,7 +121,7 @@ void SaveSceneAsModal::Show(const std::filesystem::path& initialDirectory)
 void SaveSceneAsModal::Hide()
 {
     m_Visible = false;
-    ClearOverwritePrompt();
+    ClearWarning();
     if (m_FolderList)
         m_FolderList->RemoveAllChildren();
     RemoveClass("visible");
@@ -146,11 +129,10 @@ void SaveSceneAsModal::Hide()
 
 void SaveSceneAsModal::OnBrowseClicked()
 {
-    if (Platform::ProjectStorageIsSandboxed())
+    if (!Platform::SupportsFolderPicker(Platform::FolderPurpose::Location))
     {
-        // An OS folder dialog cannot name a location inside the project here (it
-        // would import an arbitrary folder instead). Toggle the in-project
-        // chooser: a second click closes it.
+        // No OS dialog can name a location inside the project here. Toggle the
+        // in-project chooser: a second click closes it.
         if (m_FolderList && !m_FolderList->GetChildren().empty())
         {
             m_FolderList->RemoveAllChildren();
@@ -159,7 +141,7 @@ void SaveSceneAsModal::OnBrowseClicked()
         PopulateFolderList();
         return;
     }
-    const std::filesystem::path picked = Platform::SelectFolder(m_SelectedDir);
+    const std::filesystem::path picked = Platform::SelectFolder(Platform::FolderPurpose::Location, m_SelectedDir);
     if (picked.empty())
         return;
     m_SelectedDir = picked;
@@ -219,12 +201,20 @@ bool SaveSceneAsModal::AddFolderRow(const std::string& text, const std::filesyst
     return true;
 }
 
-void SaveSceneAsModal::ClearOverwritePrompt()
+void SaveSceneAsModal::ShowWarning(const std::string& text)
+{
+    if (!m_WarningLabel)
+        return;
+    m_WarningLabel->SetText(text);
+    m_WarningLabel->AddClass("visible");
+}
+
+void SaveSceneAsModal::ClearWarning()
 {
     m_PendingOverwrite = false;
     m_PendingOverwritePath.clear();
-    if (m_OverwriteWarningLabel)
-        m_OverwriteWarningLabel->RemoveClass("visible");
+    if (m_WarningLabel)
+        m_WarningLabel->RemoveClass("visible");
     if (m_SaveButton)
         m_SaveButton->SetText("Save");
 }
@@ -236,41 +226,47 @@ void SaveSceneAsModal::CommitSave(const std::filesystem::path& outPath)
         m_OnSave(outPath);
 }
 
-void SaveSceneAsModal::OnSaveClicked()
+void SaveSceneAsModal::RequestSave(bool answersQuestion)
 {
-    if (!m_NameField)
+    if (!m_NameField || !m_Visible || m_SelectedDir.empty())
         return;
-    std::string stem = SanitizeFileStem(m_NameField->GetValue());
-    if (m_SelectedDir.empty())
+    std::string name = TrimWhitespace(m_NameField->GetValue());
+    // A person can type the name of the file, with its extension.
+    if (EndsWithIgnoreCase(name, kSceneExtension))
+        name.resize(name.size() - kSceneExtension.size());
+    if (const std::string problem = Editor::DescribeAssetNameProblem(name, kSceneExtension); !problem.empty())
+    {
+        ClearWarning();
+        ShowWarning(problem);
         return;
+    }
 
-    const std::filesystem::path outPath = (m_SelectedDir / (stem + ".scene")).lexically_normal();
+    const std::filesystem::path outPath =
+        (m_SelectedDir / PathFromUtf8(name + std::string(kSceneExtension))).lexically_normal();
 
     if (m_PendingOverwrite)
     {
         if (outPath != m_PendingOverwritePath)
-            ClearOverwritePrompt();
+            ClearWarning();
         else
         {
-            CommitSave(outPath);
+            if (answersQuestion)
+                CommitSave(outPath);
             return;
         }
     }
 
-    const bool fileExists =
-        std::filesystem::exists(outPath) && std::filesystem::is_regular_file(outPath);
-    if (fileExists)
+    std::error_code ec;
+    if (FileSystem::IsNameTaken(outPath) && !std::filesystem::is_directory(outPath, ec))
     {
         m_PendingOverwrite = true;
         m_PendingOverwritePath = outPath;
-        if (m_OverwriteWarningLabel)
-        {
-            m_OverwriteWarningLabel->SetText(
-                "A scene file already exists at this path. Replace the existing file?");
-            m_OverwriteWarningLabel->AddClass("visible");
-        }
+        ShowWarning("A scene file already exists at this path. Replace the existing file?");
         if (m_SaveButton)
             m_SaveButton->SetText("Overwrite");
+        // The caret goes back into the name, so the person can type another one.
+        if (UIManager* manager = GetOwnerManager())
+            manager->FocusElement(m_NameField);
         return;
     }
 
@@ -281,7 +277,7 @@ void SaveSceneAsModal::OnCancelClicked()
 {
     if (m_PendingOverwrite)
     {
-        ClearOverwritePrompt();
+        ClearWarning();
         return;
     }
     Hide();

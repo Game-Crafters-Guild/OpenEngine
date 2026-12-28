@@ -1,6 +1,7 @@
 #include "Rendering/Core/RenderGraph/RGUploadRing.h"
 
 #include <algorithm>
+#include <bit>
 #include <cassert>
 
 namespace GameEngine::Rendering::RenderGraph
@@ -11,6 +12,23 @@ namespace
 constexpr uint64_t kMinOverflowBlockBytes = 64 * 1024;
 
 uint64_t AlignUp(uint64_t v, uint64_t a) { return (v + (a - 1)) & ~(a - 1); }
+
+uint64_t NextPowerOfTwoOrOne(uint64_t value)
+{
+    if (value <= 1u)
+        return 1u;
+    if (value > (uint64_t{1} << 63))
+        return uint64_t{1} << 63;
+    return std::bit_ceil(value);
+}
+
+uint64_t QueryMinStorageBufferOffsetAlignment(const IDevice* device)
+{
+    if (!device)
+        return 1u;
+    return NextPowerOfTwoOrOne(
+        static_cast<uint64_t>(device->GetCapabilities().minStorageBufferOffsetAlignment));
+}
 
 BufferDesc UploadDesc(uint64_t size)
 {
@@ -33,7 +51,8 @@ void RGUploadRing::CreateBlock(Block& b, uint64_t capacity)
 }
 
 RGUploadRing::RGUploadRing(IDevice* device, uint32_t slotCount, uint64_t initialSlotCapacityBytes)
-    : m_Device(device)
+    : m_Device(device),
+      m_MinStorageBufferOffsetAlignment(QueryMinStorageBufferOffsetAlignment(device))
 {
     const uint64_t cap = initialSlotCapacityBytes ? initialSlotCapacityBytes : 256;
     const uint32_t n = slotCount ? slotCount : 1;
@@ -78,6 +97,7 @@ void RGUploadRing::ReprovisionAfterDeviceRebuild()
 {
     if (!m_Device)
         return;
+    m_MinStorageBufferOffsetAlignment = QueryMinStorageBufferOffsetAlignment(m_Device);
     for (Slot& s : m_Slots)
     {
         // Overflow blocks are per-frame scratch; forget the dead ones (no
@@ -96,6 +116,8 @@ void RGUploadRing::ReprovisionAfterDeviceRebuild()
 
 RGUploadRing::Alloc RGUploadRing::Allocate(uint64_t size, uint64_t align)
 {
+    assert(align != 0 && (align & (align - 1)) == 0 && "RGUploadRing: align must be a power of two");
+    align = std::max(align, m_MinStorageBufferOffsetAlignment);
     assert(align != 0 && (align & (align - 1)) == 0 && "RGUploadRing: align must be a power of two");
     Slot& s = m_Slots[m_CurSlot];
 

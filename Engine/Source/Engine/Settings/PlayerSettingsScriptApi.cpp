@@ -14,6 +14,8 @@ namespace
 using NativeAntiAliasingMode = Engine::Renderer::AntiAliasingMode;
 using NativeFxaaQuality = Engine::Renderer::FxaaQuality;
 using NativeDynamicResolutionMode = Engine::Renderer::DynamicResolutionMode;
+using NativeReflectionsLimit = Engine::Renderer::ScreenSpaceReflectionsLimit;
+using NativeAmbientOcclusionLimit = Engine::Renderer::AmbientOcclusionLimit;
 using NativeQuality = Settings::PlayerQualitySettings;
 using NativeDisplay = Settings::PlayerDisplaySettings;
 using NativeRecord = Settings::PlayerSettingRecord;
@@ -43,6 +45,28 @@ static_assert(static_cast<std::uint8_t>(DynamicResolutionMode::Dynamic) ==
               static_cast<std::uint8_t>(NativeDynamicResolutionMode::Dynamic));
 static_assert(static_cast<std::uint8_t>(NativeDynamicResolutionMode::Dynamic) == 2u,
               "DynamicResolutionMode last value differs; update PlayerSettingsScriptApi.h.");
+
+static_assert(static_cast<std::uint8_t>(ScreenSpaceReflectionsLimit::Off) ==
+              static_cast<std::uint8_t>(NativeReflectionsLimit::Off));
+static_assert(static_cast<std::uint8_t>(ScreenSpaceReflectionsLimit::Low) ==
+              static_cast<std::uint8_t>(NativeReflectionsLimit::Low));
+static_assert(static_cast<std::uint8_t>(ScreenSpaceReflectionsLimit::Medium) ==
+              static_cast<std::uint8_t>(NativeReflectionsLimit::Medium));
+static_assert(static_cast<std::uint8_t>(ScreenSpaceReflectionsLimit::High) ==
+              static_cast<std::uint8_t>(NativeReflectionsLimit::High));
+static_assert(static_cast<std::uint8_t>(NativeReflectionsLimit::High) == 3u,
+              "ScreenSpaceReflectionsLimit last value differs; update PlayerSettingsScriptApi.h.");
+
+static_assert(static_cast<std::uint8_t>(AmbientOcclusionLimit::Off) ==
+              static_cast<std::uint8_t>(NativeAmbientOcclusionLimit::Off));
+static_assert(static_cast<std::uint8_t>(AmbientOcclusionLimit::Low) ==
+              static_cast<std::uint8_t>(NativeAmbientOcclusionLimit::Low));
+static_assert(static_cast<std::uint8_t>(AmbientOcclusionLimit::Medium) ==
+              static_cast<std::uint8_t>(NativeAmbientOcclusionLimit::Medium));
+static_assert(static_cast<std::uint8_t>(AmbientOcclusionLimit::High) ==
+              static_cast<std::uint8_t>(NativeAmbientOcclusionLimit::High));
+static_assert(static_cast<std::uint8_t>(NativeAmbientOcclusionLimit::High) == 3u,
+              "AmbientOcclusionLimit last value differs; update PlayerSettingsScriptApi.h.");
 
 static_assert(static_cast<std::uint8_t>(PlayerSettingRecord::Quality) == static_cast<std::uint8_t>(NativeRecord::Quality));
 static_assert(static_cast<std::uint8_t>(PlayerSettingRecord::Display) == static_cast<std::uint8_t>(NativeRecord::Display));
@@ -119,6 +143,38 @@ constexpr DynamicResolutionMode FromNativeDynamicResolutionMode(NativeDynamicRes
     return static_cast<DynamicResolutionMode>(mode);
 }
 
+constexpr ScreenSpaceReflectionsLimit FromNativeReflectionsLimit(NativeReflectionsLimit limit)
+{
+    switch (limit)
+    {
+    case NativeReflectionsLimit::Off:
+        return ScreenSpaceReflectionsLimit::Off;
+    case NativeReflectionsLimit::Low:
+        return ScreenSpaceReflectionsLimit::Low;
+    case NativeReflectionsLimit::Medium:
+        return ScreenSpaceReflectionsLimit::Medium;
+    case NativeReflectionsLimit::High:
+        return ScreenSpaceReflectionsLimit::High;
+    }
+    return static_cast<ScreenSpaceReflectionsLimit>(limit);
+}
+
+constexpr AmbientOcclusionLimit FromNativeAmbientOcclusionLimit(NativeAmbientOcclusionLimit limit)
+{
+    switch (limit)
+    {
+    case NativeAmbientOcclusionLimit::Off:
+        return AmbientOcclusionLimit::Off;
+    case NativeAmbientOcclusionLimit::Low:
+        return AmbientOcclusionLimit::Low;
+    case NativeAmbientOcclusionLimit::Medium:
+        return AmbientOcclusionLimit::Medium;
+    case NativeAmbientOcclusionLimit::High:
+        return AmbientOcclusionLimit::High;
+    }
+    return static_cast<AmbientOcclusionLimit>(limit);
+}
+
 constexpr PlayerSettingRecord FromNativeRecord(NativeRecord record)
 {
     switch (record)
@@ -176,14 +232,19 @@ static_assert(PlayerQualitySettings{}.RenderScale == NativeQuality{}.RenderScale
 static_assert(PlayerQualitySettings{}.DynamicResolutionTargetFps == NativeQuality{}.DynamicResolutionTargetFps);
 static_assert(PlayerQualitySettings{}.DrawWorldAtFullDensity == NativeQuality{}.DrawWorldAtFullDensity);
 static_assert(PlayerQualitySettings{}.LodErrorBudgetPx == NativeQuality{}.LodErrorBudgetPx);
+static_assert(FromNativeReflectionsLimit(NativeQuality{}.ReflectionsLimit) == PlayerQualitySettings{}.ReflectionsLimit);
+static_assert(FromNativeAmbientOcclusionLimit(NativeQuality{}.AmbientOcclusionLimit) ==
+              PlayerQualitySettings{}.AmbientOcclusionLimit);
 static_assert(PlayerDisplaySettings{}.WindowWidth == NativeDisplay{}.WindowWidth);
 static_assert(PlayerDisplaySettings{}.WindowHeight == NativeDisplay{}.WindowHeight);
+static_assert(PlayerDisplaySettings{}.VerticalSync == NativeDisplay{}.VerticalSync);
+static_assert(PlayerDisplaySettings{}.FrameRateLimit == NativeDisplay{}.FrameRateLimit);
 
-static_assert(sizeof(NativeQuality) == 28,
+static_assert(sizeof(NativeQuality) == 32,
               "Settings::PlayerQualitySettings size differs; update PlayerSettingsScriptApi.h and converters.");
 static_assert(sizeof(PlayerQualitySettings) == sizeof(NativeQuality),
               "Script PlayerQualitySettings size differs from Settings::PlayerQualitySettings.");
-static_assert(sizeof(NativeDisplay) == 8,
+static_assert(sizeof(NativeDisplay) == 16,
               "Settings::PlayerDisplaySettings size differs; update PlayerSettingsScriptApi.h and converters.");
 static_assert(sizeof(PlayerDisplaySettings) == sizeof(NativeDisplay),
               "Script PlayerDisplaySettings size differs from Settings::PlayerDisplaySettings.");
@@ -199,6 +260,8 @@ NativeQuality ToNativeQuality(const PlayerQualitySettings& quality)
     result.DynamicResolutionTargetFps = quality.DynamicResolutionTargetFps;
     result.DrawWorldAtFullDensity = quality.DrawWorldAtFullDensity;
     result.LodErrorBudgetPx = quality.LodErrorBudgetPx;
+    result.ReflectionsLimit = static_cast<NativeReflectionsLimit>(quality.ReflectionsLimit);
+    result.AmbientOcclusionLimit = static_cast<NativeAmbientOcclusionLimit>(quality.AmbientOcclusionLimit);
     return result;
 }
 
@@ -213,6 +276,8 @@ PlayerQualitySettings FromNativeQuality(const NativeQuality& quality)
     result.DynamicResolutionTargetFps = quality.DynamicResolutionTargetFps;
     result.DrawWorldAtFullDensity = quality.DrawWorldAtFullDensity;
     result.LodErrorBudgetPx = quality.LodErrorBudgetPx;
+    result.ReflectionsLimit = FromNativeReflectionsLimit(quality.ReflectionsLimit);
+    result.AmbientOcclusionLimit = FromNativeAmbientOcclusionLimit(quality.AmbientOcclusionLimit);
     return result;
 }
 
@@ -221,6 +286,8 @@ NativeDisplay ToNativeDisplay(const PlayerDisplaySettings& display)
     NativeDisplay result;
     result.WindowWidth = display.WindowWidth;
     result.WindowHeight = display.WindowHeight;
+    result.VerticalSync = display.VerticalSync;
+    result.FrameRateLimit = display.FrameRateLimit;
     return result;
 }
 
@@ -229,6 +296,8 @@ PlayerDisplaySettings FromNativeDisplay(const NativeDisplay& display)
     PlayerDisplaySettings result;
     result.WindowWidth = display.WindowWidth;
     result.WindowHeight = display.WindowHeight;
+    result.VerticalSync = display.VerticalSync;
+    result.FrameRateLimit = display.FrameRateLimit;
     return result;
 }
 

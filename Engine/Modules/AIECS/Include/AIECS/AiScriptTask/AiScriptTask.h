@@ -79,6 +79,11 @@ struct AiScriptTask
 };
 
 static_assert(std::is_standard_layout_v<AiScriptTaskEvent> && sizeof(AiScriptTaskEvent) == 24);
-static_assert(std::is_standard_layout_v<AiScriptTaskCall> && sizeof(AiScriptTaskCall) == 112);
+// GE_AI_TaskCall of the script interface has this layout; AiNamesABI.cpp compares the two at every pointer width.
+// The size below is the size where pointers have 8 bytes.
+static_assert(std::is_standard_layout_v<AiScriptTaskCall> &&
+                  (sizeof(void*) != 8 || sizeof(AiScriptTaskCall) == 112),
+              "AiScriptTaskCall changed size: change GE_AI_TaskCall and AiTaskCallNative to match, then update this "
+              "size");
 
 } // namespace GameEngine::AIECS

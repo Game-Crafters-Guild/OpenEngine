@@ -17,9 +17,7 @@
 // (ComponentRegistrationCommon.h). A user-script DLL includes ComponentRegistrationLite.h, which defines
 // the same macro names for the blob path, so the two headers are never in one translation unit.
 //
-// Place in a .cpp, never a header: GE_REFLECT defines an explicit specialization
-// of Reflection<T>, which must have exactly one definition, and keeping it out of
-// headers avoids an engine-wide recompile.
+// Place in a .cpp: that keeps the macros out of headers and avoids an engine-wide recompile.
 
 #include "Components/ComponentRegistrationCommon.h"  // metadata helpers, strategy-free macros, RegisterReflectedTypedComponent
 
@@ -28,49 +26,37 @@
 // 1-24 fields; caller supplies the trailing ';'.
 #define GE_REGISTER_COMPONENT(TypeName, ...)                                       \
     GE_REFLECT(TypeName, __VA_ARGS__);                                             \
-    namespace {                                                                    \
-    [[maybe_unused]] const bool GE_PP_CONCAT(ge_auto_register_, __LINE__) =        \
-        ::GameEngine::Components::RegisterReflectedTypedComponent<TypeName>(true); \
-    }
+    GE_PP_RUN_AT_LOAD(bool, ge_auto_register_,                                     \
+        ::GameEngine::Components::RegisterReflectedTypedComponent<TypeName>(true))
 
 // GE_REGISTER_COMPONENT_NO_ADD(Type, ...) — same, but NOT offered in the Add menu.
 // For data helpers and components that are added by other means.
 #define GE_REGISTER_COMPONENT_NO_ADD(TypeName, ...)                                \
     GE_REFLECT(TypeName, __VA_ARGS__);                                             \
-    namespace {                                                                    \
-    [[maybe_unused]] const bool GE_PP_CONCAT(ge_auto_register_, __LINE__) =        \
-        ::GameEngine::Components::RegisterReflectedTypedComponent<TypeName>(false); \
-    }
+    GE_PP_RUN_AT_LOAD(bool, ge_auto_register_,                                     \
+        ::GameEngine::Components::RegisterReflectedTypedComponent<TypeName>(false))
 
 // Close a block opened with GE_REGISTER_COMPONENT_BEGIN (ComponentRegistrationCommon.h); no
 // trailing ';'. _END_NO_ADD keeps the type out of the Add Component menu: the scanner emits it
 // for a struct marked // @ge-no-add and for a struct another component's field holds.
 #define GE_REGISTER_COMPONENT_END(TypeName)                                        \
     GE_REFLECT_END(TypeName);                                                      \
-    namespace {                                                                    \
-    [[maybe_unused]] const bool GE_PP_CONCAT(ge_auto_register_, __LINE__) =        \
-        ::GameEngine::Components::RegisterReflectedTypedComponent<TypeName>(true); \
-    }
+    GE_PP_RUN_AT_LOAD(bool, ge_auto_register_,                                     \
+        ::GameEngine::Components::RegisterReflectedTypedComponent<TypeName>(true))
 
 #define GE_REGISTER_COMPONENT_END_NO_ADD(TypeName)                                 \
     GE_REFLECT_END(TypeName);                                                      \
-    namespace {                                                                    \
-    [[maybe_unused]] const bool GE_PP_CONCAT(ge_auto_register_, __LINE__) =        \
-        ::GameEngine::Components::RegisterReflectedTypedComponent<TypeName>(false); \
-    }
+    GE_PP_RUN_AT_LOAD(bool, ge_auto_register_,                                     \
+        ::GameEngine::Components::RegisterReflectedTypedComponent<TypeName>(false))
 
 // A component with no fields (a tag, "// @ge-tag"): an empty field table and the same
 // self-registration. _NO_ADD keeps it out of the Add Component menu.
 #define GE_REGISTER_TAG_COMPONENT(TypeName)                                        \
     GE_REFLECT_TAG(TypeName);                                                      \
-    namespace {                                                                    \
-    [[maybe_unused]] const bool GE_PP_CONCAT(ge_auto_register_, __LINE__) =        \
-        ::GameEngine::Components::RegisterReflectedTypedComponent<TypeName>(true); \
-    }
+    GE_PP_RUN_AT_LOAD(bool, ge_auto_register_,                                     \
+        ::GameEngine::Components::RegisterReflectedTypedComponent<TypeName>(true))
 
 #define GE_REGISTER_TAG_COMPONENT_NO_ADD(TypeName)                                 \
     GE_REFLECT_TAG(TypeName);                                                      \
-    namespace {                                                                    \
-    [[maybe_unused]] const bool GE_PP_CONCAT(ge_auto_register_, __LINE__) =        \
-        ::GameEngine::Components::RegisterReflectedTypedComponent<TypeName>(false); \
-    }
+    GE_PP_RUN_AT_LOAD(bool, ge_auto_register_,                                     \
+        ::GameEngine::Components::RegisterReflectedTypedComponent<TypeName>(false))

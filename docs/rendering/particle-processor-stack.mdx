@@ -48,8 +48,20 @@ Curves hold up to 32 keys with linear, smooth, or stepped interpolation and edit
 | Speed | The particle's speed. |
 | Size | The particle's size. |
 | Emitter Speed | How fast the emitter moves. |
+| Distance to Emitter | How far the particle is from the middle of the emitter. |
+| Distance to Target 1 to Distance to Target 4 | How far the particle is from the entity in that target slot of the emitter (see [Curves over a distance](#curves-over-a-distance)). |
 
 Random picks come from the emitter's seed, the particle, and the processor, so an effect replays exactly and reordering processors does not reroll them.
+
+### Curves over a distance
+
+A distance lets a value depend on a place: particles that shrink as they reach a hand, dust that glows near a stone, or lights that fade away from the emitter. Each curve can read it in every processor that works on particles. The rate of Emission Rate has inputs of its own.
+
+The distance is from the particle to the origin of the emitter or of the entity. It is in world units, also in Local Space and when the emitter or the target has a scale. For an emitter in 2D, it is measured on the plane of the emitter. **Input From** is the distance at the start of the curve, and **Input To** is the distance at its end.
+
+A tick reads the distance before it moves the particle. At 30 ticks per second, a particle with a speed of 6 goes 0.2 units in each tick. So make the range of the curve several times as long as that, or the particle passes most of the curve between two ticks.
+
+The entity comes from the same slots that [anchors](#anchors) use. A slot with no entity to follow counts as far away: the curve reads its end, also when **Outside the Range** repeats. So make the end of the curve the look of a particle that nothing is near.
 
 ## Processors
 
@@ -65,16 +77,101 @@ Every built-in processor. Each row's parameters are the processor's rows in the 
 | Acceleration | Update | Gravity, wind or thrust. | Space (World keeps gravity down however the emitter turns), Acceleration. |
 | Drag | Update | Slows particles. | Mode (Exponential: a fraction of the velocity per second; Linear: a fixed speed per second, like friction), Drag. |
 | Limit Speed | Update | Caps speed, keeping the direction. | Maximum Speed. |
-| Orbit | Update | Accelerates particles away from and around an axis through the emitter. | Axis, Radial (negative pulls in), Tangential. |
-| Noise | Update | Turbulence from a divergence-free curl field. | Motion (Force or Displacement), Field (Analytic, the default: a trigonometric field scrolled by the emitter's clock from a place set by the emitter's seed, which repeats every 2π wavelengths; Gradient: seeded gradient noise with no repeating pattern, at several times the cost per particle), Octaves with their strength and frequency, Axis Weights, Rotation, Size Modulation, Strength, Wavelength, Scroll Speed. A shorter wavelength makes the field finer, not stronger. |
-| Collision | Update | Bounces particles off a plane or the physics world and raises collision events. | Collide With (Plane, Physics), Plane Normal and Offset, Radius (a multiple of the particle size), Bounce, Damping, Kill on Contact, Layer Mask (a bit per physics layer). |
+| Attract | Update | Pulls particles toward a point, a line, or another entity, or pushes them away (see [Attract](#attract)). | Anchor, Pull Toward (Point, Line), Center, Axis (of a line), Strength (negative pushes away), Falloff (Constant, Linear, Inverse, Inverse Square), Radius, Core Radius. |
+| Orbit | Update | Accelerates particles away from, around, and along an axis: swirls, vortices, and orbits. | Anchor, Center, Axis, Radial (negative pulls in), Tangential, Lift. |
+| Noise | Update | Turbulence from a divergence-free curl field. | Motion (Force or Displacement), Field (Analytic, the default: a trigonometric field scrolled by the emitter's clock from a place set by the emitter's seed, which repeats every 2π wavelengths; Gradient: seeded gradient noise with no repeating pattern, at a higher cost per particle), Octaves with their strength and frequency, Axis Weights, Rotation, Size Modulation, Strength, Wavelength, Scroll Speed. A shorter wavelength makes the field finer, not stronger. |
+| Collision | Update | Bounces particles off a plane, the physics world, or a sphere, or ends them there, and raises collision events. | Collide With (Plane, Physics World, Sphere), Plane Normal and Offset, Anchor, Center, and Sphere Radius of a sphere, Radius (a multiple of the particle size), Bounce, Damping, Kill on Contact, Layer Mask (a bit per physics layer). |
 | Event | Event | When something happens to a particle, moves it to another phase, spawns children, or kills it. | When (On Birth, On Death, On Collision, At Age, At Phase Age, On Phase Enter, On Phase Exit, On Game Event, Every Distance, Every Interval), Do (Move to Phase, Spawn in Child Emitter, Kill), Probability, and per action: the Phase; the Child Emitter slot, Count, Inherit (velocity, size, color, rotation, lifetime), Velocity Scale, Align to Contact Normal, Kill This Particle. |
 | Light | Update | Makes each particle a point light of its color while active. | Intensity, Range. |
-| Trail | Update | Records each particle's recent path; the renderer draws it as a ribbon. | Trail Lifetime, Points (2 to 64), Point Spacing, Remove with Particle. |
+| Trail | Update | Records each particle's recent path; the renderer draws it as a ribbon. | Trail Lifetime, Points (2 to 256), Point Spacing, Remove with Particle. |
 
 The Mesh Vertices and Mesh Surface shapes carry their geometry in the stack file, as the processor's `"vertices"` and `"indices"` arrays (up to 65,536 vertices). The inspector shows how many vertices and triangles a shape holds. Mesh Surface picks triangles by area, so particles spread evenly over the surface.
 
 A spawn rule names one of the emitter's four sub-emitter slots rather than an entity, so one stack works for every emitter that runs it. Each emitter says which entity each slot is (see [Particles](particles.mdx)). A game-event rule reacts to the name a game sends with `ParticlePlayback::SendEvent`.
+
+### Anchors
+
+Attract, Orbit, and the sphere of Collision each have a place, and their **Anchor** says what that place moves with. The processor's Center and Axis are in the space of the anchor:
+
+| Anchor | The place |
+|---|---|
+| Emitter | Moves, turns, and scales with the emitter. This is the default. |
+| World | Stays at one place in the world. |
+| Target 1 to Target 4 | Moves, turns, and scales with the entity in that target slot of the emitter. |
+
+A stack names a slot rather than an entity, so one stack works for every emitter that runs it. Each emitter says which entity each slot is (see [Targets](particles.mdx#targets)). A processor whose slot has no entity to follow does nothing. A line, or an orbit around a target, also does nothing while a scale of zero leaves its axis no direction. An orbit around the emitter goes on: around the world's Y axis, or in Local Space around the axis itself. For an emitter in 2D, the place is on the plane of the emitter.
+
+Each tick sees the emitter and its targets where they were when the tick ended, as [The emitter](particles.mdx#the-emitter) describes. The particles follow a moving target in the same way at every frame rate.
+
+### Attract
+
+Attract adds an acceleration toward its center, or toward the nearest point of an endless line. **Strength** is that acceleration at the edge of the core, in units per second squared. A negative strength pushes the particles away. **Falloff** says how the acceleration weakens between the core and the **Radius**:
+
+| Falloff | The acceleration at a distance from the center |
+|---|---|
+| Constant | The strength, at every distance. |
+| Linear | Decreases evenly to nothing at the radius. |
+| Inverse | `strength * core / distance` |
+| Inverse Square | `strength * (core / distance)^2`, as gravity decreases. |
+
+Inside the **Core Radius**, the acceleration decreases evenly to nothing at the center, so a particle that arrives does not leave faster than it came. Beyond the radius, the processor does nothing. The distances and the strength are in world units, also when the emitter or the target has a scale.
+
+A large strength with a small core can be too fast for the tick rate: a particle would jump over the center in one tick and gain speed each time. Attract then uses a wider core than the one that you set. A push that is too strong is also weaker near the center. For a tighter center, increase **Ticks Per Second** on the emitter. With **Ticks Per Second** at 0, the core is as wide as at 30, so that a slow frame does not throw the particles out.
+
+Each Attract has its own limit. Two strong pulls on one center can add up to more than the tick rate can follow. Use one Attract with the sum of the strengths instead.
+
+Use the line of Attract for a pull that ends at a radius or weakens with the distance. Use a negative **Radial** of Orbit for a swirl, where the same axis also turns or lifts the particles.
+
+A pull alone does not stop a particle: it goes through the center and comes back. Add Drag to make the particles collect there, or Collision with a sphere to end them there.
+
+### Recipes
+
+Each recipe is a list of processors to add to a stack. The numbers are a start for an effect a few meters wide.
+
+#### Sparks into a hand
+
+The sparks fly to an entity and disappear in it.
+
+:::steps
+
+1. In the emitter's **Targets** section, set **Target 1** to the entity of the hand.
+2. Add **Attract**. Set **Anchor** to Target 1, **Strength** to 30, and **Radius** to 20.
+3. Add **Drag** with a **Drag** of 4, so that the sparks do not fly past the hand or circle it.
+4. Add **Collision**. Set **Collide With** to Sphere, **Anchor** to Target 1, **Sphere Radius** to 0.15, and **Radius** to 0. Switch **Kill on Contact** on.
+
+:::
+
+To make the sparks smaller as they come near the hand, add a **Property** with **Attribute** set to Size and **Operation** set to Multiply. Make its value a **Curve** from 0 to 1, set **Curve Input** to Distance to Target 1, and set **Input To** to 1.5. If a Property at Birth sets the size, no other change is necessary. If another Property in Update already changes the size, put this one after it, and set its **Basis** to Current Value.
+
+To make the hand flash at each arrival, add an **Event** with **When** set to On Collision and **Do** set to Spawn in Child Emitter.
+
+#### Leaves into a well
+
+The leaves turn around the well, come nearer until they are 1 m from its middle, and sink.
+
+:::steps
+
+1. Put the emitter in the middle of the well, and give its **Shape** a radius larger than the well.
+2. Add **Orbit**. Set **Radial** to -4, **Tangential** to 3, and **Lift** to -1.5.
+3. Add **Drag** with a **Drag** of 1.5. A larger **Tangential** or less drag makes a wider ring.
+4. Add **Collision**. Set **Collide With** to Sphere, **Center** to the bottom of the well, and **Sphere Radius** to 1.5. Switch **Kill on Contact** on.
+
+:::
+
+#### A push away from a blast
+
+A cloud of dust hangs in the air. One second later, a blast in its middle throws the dust outward.
+
+:::steps
+
+1. Put the emitter at the place of the blast. Make the dust with one **Emission Burst**, so that all its particles have the same age.
+2. Add **Attract**. Set **Strength** to -120, **Falloff** to Linear, **Radius** to 8, and **Core Radius** to 0.5.
+3. In the same processor, set **Active From** to 1, switch **Stops** on, and set **Active Until** to 1.1. The push lasts 0.1 seconds.
+4. Add **Drag** with a **Drag** of 2, so that the dust comes to rest again.
+
+:::
+
+When the game decides the moment of the blast, use an entity in place of the interval. Set **Anchor** to Target 1, and assign an entity at the place of the blast that is switched off. When the blast happens, switch that entity on for 0.1 seconds. The dust can then come from any emitter near the blast, at any age.
 
 ## The file
 
@@ -153,11 +250,26 @@ void RegisterSpinProcessor()
 }
 ```
 
+An emission processor sets `Emit`, which returns how many particles to spawn in the window from `context.Begin` for `context.Duration` seconds. Set `NextEmission` too: it returns the earliest emitter time, not before `context.Begin`, at which `Emit` can spawn a particle or change `context.State`, or infinity when it never does again. An emitter with no particle runs no tick until that time. Without `NextEmission`, the emitter runs every tick. A time that is too late makes the emitter miss its emission.
+
 :::note
 
-Call the registration from the module's initialization. A stack naming a processor type nobody registered does not validate. Its emitters run nothing and the inspector says why. A stack can load before the module that registers its processors, as when the editor opens a scene while the game's module is still building. Its emitters then ask for it again as soon as a module registers a processor type nobody had registered, and run it once it validates. An id keeps the parameter struct it was first registered with for the whole run: registering it again with another struct is refused with an error, because loaded stacks hold parameter bytes laid out for the first. Give a changed struct a new id, or restart. When a native module reloads, its processors are registered again in place and the stacks that hold them run the new code. The module's earlier image stays mapped until the editor restarts, since stacks compiled while it served may still hold data it built. The execute function runs once per processor per tick over a contiguous batch, never once per particle through a virtual call, so a processor costs what its loop costs.
+Call the registration from the module's initialization. A stack naming a processor type nobody registered does not validate. Its emitters run nothing and the inspector says why. A stack can load before the module that registers its processors, as when the editor opens a scene while the game's module is still building. Its emitters then ask for it again as soon as a module registers a processor type nobody had registered, and run it once it validates. An id keeps the parameter struct it was first registered with while its project is open: registering it again with another struct is refused with an error, because loaded stacks hold parameter bytes laid out for the first. Give a changed struct a new id, or restart. When a native module reloads, its processors are registered again in place and the stacks that hold them run the new code. The module's earlier image stays mapped until the editor restarts, since stacks compiled while it served may still hold data it built. The execute function runs once per processor per tick over a contiguous batch, never once per particle through a virtual call, so a processor costs what its loop costs.
 
 :::
+
+### Processors on worker threads
+
+Emitters simulate on the job workers, several at the same time, while the main thread runs other systems of the frame. `Execute`, `Emit`, and `NextEmission` run on any thread, and one of these functions can run for several emitters at once. For one emitter, they run one after another. All of them have ended when the frame's systems have run. A processor follows these rules:
+
+- Use the data that the context gives. The channels, the scratch arrays, and the emission state belong to one emitter.
+- Keep no data that changes in a global or static variable. If several emitters must share such data, guard it with a lock or make it atomic.
+- Do not call the ECS world, the scene, or another service that only the main thread may use. The main thread can change them at the same time. Put the values that the function needs into its parameters.
+- Do not let the result depend on which emitter runs first. That order changes from frame to frame.
+
+A processor that follows an entity reads its place from `context.Emitter.Targets`, which has one entry for each target slot. Set the descriptor's `TargetSlots` too: it returns the slots that an instance reads, one bit for each. The simulation places only the slots that the processors of the stack name. A curve input of the processor names its own slot, so `TargetSlots` does not include it. An entry whose `IsSet` is false has no entity.
+
+Two more values help a processor that works around a place. `context.EmitterBefore` is the emitter and its targets where the tick began. Use it when the place moves and must not pass over a particle between two ticks. It is null for newborn particles, and when the emitter has no way from there, for example after a jump. A target with no way from there, for example one that jumped, has `IsSet` false in it. `context.Emitter.LongestTick` is the longest tick that the emitter can have, in seconds. Use it for a limit that depends on the tick length: when **Ticks Per Second** is 0, each tick is as long as its frame, and a limit from the current tick changes with every frame.
 
 ## Limits
 

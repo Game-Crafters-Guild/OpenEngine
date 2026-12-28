@@ -11,6 +11,8 @@
 #include "NativeScripting/NativeBuildConfig.h"
 #include "NativeScripting/NativeScriptManager.h"
 
+#include "FakeToolchainSearch.h"
+
 #include "../TestTempDir.h"
 
 #include <gtest/gtest.h>
@@ -48,13 +50,9 @@ constexpr auto kCanceledDetectionJoinDeadline = 1s;
 // A compute job on an idle worker finishes in microseconds; this bounds it on a
 // loaded machine without letting a parked worker pass.
 constexpr auto kComputeJobDeadline = 5s;
-// The module build waits up to 20 s for the toolchain detection (vswhere and vcvars,
-// real processes) before its first cmake call, and the detection itself runs those
-// processes: on a loaded machine either took longer than 10 s. These bounds sit well
-// above that, so only a build or a detection that waits on the parked worker misses
-// them.
+// Stops a wait for a build or a real probe that never starts.
 constexpr auto kReachCMakeDeadline = 60s;
-constexpr auto kToolchainDetectionDeadline = 60s;
+constexpr auto kProbeStartDeadline = 60s;
 
 // A latch the test opens. Declare it before the pool: a job can still be
 // inside Wait() after the gate opens, and only the pool's destructor joins it.
@@ -119,7 +117,7 @@ bool WaitUntilTheVcvarsProbeRuns()
             CollectChildProcessIds(seen);
             return seen.size() >= 2;
         },
-        kToolchainDetectionDeadline);
+        kProbeStartDeadline);
 }
 
 bool HasVswhere()
@@ -197,6 +195,7 @@ TEST(NativeBuildChannel, ParkedModuleBuildHoldsNoComputeWorker)
     config.ActiveDir = root / "Cache" / "NativeScripts" / "active";
     config.ModuleName = "ParkedModule";
 
+    const ns::Testing::FakeToolchainSearch search;
     JobSystem::WorkStealingThreadPool pool(1);
     {
         ParkedCMakeProcesses cmake;
@@ -214,7 +213,7 @@ TEST(NativeBuildChannel, ParkedModuleBuildHoldsNoComputeWorker)
 
 TEST(NativeBuildChannel, ToolchainDetectionHoldsNoComputeWorker)
 {
-    GameEngine::TestUtils::ScopedTempDir toolchainCache(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_nbc_toolchain"));
+    ns::Testing::FakeToolchainSearch search;
     Gate workerGate;
     JobSystem::WorkStealingThreadPool pool(1);
     std::atomic<bool> workerParked{false};
@@ -225,11 +224,8 @@ TEST(NativeBuildChannel, ToolchainDetectionHoldsNoComputeWorker)
     ASSERT_TRUE(WaitUntil([&] { return workerParked.load(); }, kDeadline));
 
     ns::MsvcToolchain toolchain;
-    toolchain.WarmAsync(&pool, toolchainCache.Path());
-    // Wait before JoinWarm: JoinWarm cancels the probes, and this test needs a full detection.
-    const auto waitStart = std::chrono::steady_clock::now();
-    toolchain.WaitUntilReady(kToolchainDetectionDeadline);
-    const bool detectedWhileWorkerParked = std::chrono::steady_clock::now() - waitStart < kToolchainDetectionDeadline;
+    toolchain.WarmAsync(&pool);
+    const bool detectedWhileWorkerParked = search.WaitUntilStarted(kDeadline);
 
     workerGate.Open();
     toolchain.JoinWarm();
@@ -303,36 +299,30 @@ TEST(NativeBuildChannel, WarmAsyncWithoutAJobSystemAfterJoinWarmDoesNotWait)
     toolchain.JoinWarm();
     toolchain.WarmAsync(nullptr, toolchainCache.Path());
 
-    const auto waitStart = std::chrono::steady_clock::now();
-    toolchain.WaitUntilReady(kDeadline);
-    const auto waitTime = std::chrono::steady_clock::now() - waitStart;
-
-    EXPECT_LT(waitTime, kCanceledDetectionJoinDeadline) << "WaitUntilReady waited for a detection that never starts";
+    EXPECT_FALSE(toolchain.WaitForDetection([] {
+        ADD_FAILURE() << "WaitForDetection waits for a detection that never starts";
+        return true;
+    }));
 }
+
+#endif
 
 // A warm after JoinWarm runs a full detection: the cancel of the previous detection does not carry over.
 TEST(NativeBuildChannel, WarmAsyncAfterJoinWarmDetectsAgain)
 {
-    GameEngine::TestUtils::ScopedTempDir toolchainCache(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_nbc_toolchain"));
+    using ns::Testing::FakeToolchainSearch;
+    FakeToolchainSearch search(FakeToolchainSearch::Found(), FakeToolchainSearch::Start::Held);
     JobSystem::WorkStealingThreadPool pool(1);
     ns::MsvcToolchain toolchain;
-    toolchain.WarmAsync(&pool, toolchainCache.Path());
+    toolchain.WarmAsync(&pool);
     toolchain.JoinWarm();
-    toolchain.WarmAsync(&pool, toolchainCache.Path());
-    const bool readyAfterRewarm = toolchain.WaitUntilReady(kToolchainDetectionDeadline);
-    toolchain.JoinWarm();
-    if (readyAfterRewarm)
-        return;
+    EXPECT_FALSE(toolchain.NinjaReady()) << "a canceled detection counts as complete";
 
-    ns::MsvcToolchain reference;
-    reference.WarmAsync(&pool, toolchainCache.Path());
-    const bool hostHasToolchain = reference.WaitUntilReady(kToolchainDetectionDeadline);
-    reference.JoinWarm();
-    if (!hostHasToolchain)
-        GTEST_SKIP() << "no Ninja and MSVC environment on this host: a full detection finds nothing either";
-    ADD_FAILURE() << "the warm after JoinWarm found no toolchain, but a fresh detection does";
+    search.Finish();
+    toolchain.WarmAsync(&pool);
+    EXPECT_TRUE(toolchain.WaitForDetection([] { return false; })) << "the second detection was canceled too";
+    toolchain.JoinWarm();
 }
-#endif
 
 #if !defined(_WIN32)
 // POSIX detection is a PATH scan, so a host without a job system builds with Ninja, as the editor
@@ -342,7 +332,7 @@ TEST(NativeBuildChannel, ToolchainDetectsNinjaWithoutAJobSystemOnPosix)
     GameEngine::TestUtils::ScopedTempDir toolchainCache(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_nbc_toolchain"));
     ns::MsvcToolchain toolchain;
     toolchain.WarmAsync(nullptr, toolchainCache.Path());
-    EXPECT_TRUE(toolchain.WaitUntilReady(0ms)) << "no Ninja detected without a job system (BUILD.md requires ninja on PATH)";
+    EXPECT_TRUE(toolchain.NinjaReady()) << "no Ninja detected without a job system (BUILD.md requires ninja on PATH)";
     EXPECT_FALSE(toolchain.NinjaExe().empty());
 }
 #endif

@@ -99,8 +99,7 @@ namespace GameEngine {
          *
          * A step runs on a compute worker under FileSystem::NoFileIoScope: it must not open, stat or
          * resolve a file. The FileSystem calls assert it in Debug. The code of a parser's steps lives in
-         * Engine/Source/Assets/<Name>LoadStep.cpp, where the cleanup gate refuses a direct
-         * std::filesystem call or file stream; the gate does not read other files.
+         * Engine/Source/Assets/<Name>LoadStep.cpp, without a direct std::filesystem call or file stream.
          * It may keep data for the later steps and the decode in `state.Plan`.
          */
         virtual AssetLoadStep NextLoadStep([[maybe_unused]] const AssetMetadata& metadata, AssetLoadState& state,

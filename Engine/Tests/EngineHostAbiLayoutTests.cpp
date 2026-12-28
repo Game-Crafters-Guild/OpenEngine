@@ -1,9 +1,11 @@
 #include <gtest/gtest.h>
 
 #include "EngineHostAbiLayoutProbe.h"
+#include "EngineLogCapture.h"
 
 #include "Core/Application.h"
 #include "Core/Engine.h"
+#include "NativeScripting/EngineBuildIdentity.h"
 
 #include <algorithm>
 #include <array>
@@ -30,8 +32,9 @@
 //    the probe does not name.
 //
 // 2. Whatever else diverges, the disagreement is announced. EngineCore::Initialize
-//    compares the host's GE_DEBUG_INSTRUMENTATION against its own and refuses
-//    rather than handing back objects the caller will read at the wrong offsets.
+//    compares the host's GE_ENGINE_INTERFACE and GE_DEBUG_INSTRUMENTATION against
+//    its own and refuses rather than handing back objects the caller will read at
+//    the wrong offsets.
 namespace
 {
 
@@ -84,13 +87,37 @@ TEST(EngineHostAbiLayout, InitializeRefusesAHostBuiltAgainstTheOtherInstrumentat
     EXPECT_FALSE(GameEngine::EngineCore::GetInstance().IsInitialized());
 }
 
+// A program outside this source tree reports GE_ENGINE_INTERFACE of the SDK that it was built with.
+TEST(EngineHostAbiLayout, InitializeRefusesAHostBuiltForAnotherEngineVersion)
+{
+    GameEngine::ApplicationConfig config;
+    ASSERT_EQ(config.HostInterface, GameEngine::kNoHostInterface);
+
+    config.HostInterface = GameEngine::NativeScripting::EngineInterface() ^ 1u;
+    EXPECT_FALSE(GameEngine::EngineCore::GetInstance().Initialize(config));
+    EXPECT_FALSE(GameEngine::EngineCore::GetInstance().IsInitialized());
+
+    // With the number of this engine the next check is reached, and that one refuses.
+    config.HostInterface = GameEngine::NativeScripting::EngineInterface();
+    config.HostDebugInstrumentation = GE_DEBUG_INSTRUMENTATION ? 0u : 1u;
+    std::vector<std::string> errors;
+    {
+        const GameEngine::TestLog::ScopedEngineLogCapture capture(&errors, Logger::LogLevel::Error);
+        EXPECT_FALSE(GameEngine::EngineCore::GetInstance().Initialize(config));
+        Logger::Log::Flush();
+    }
+    ASSERT_EQ(errors.size(), 1u);
+    EXPECT_NE(errors[0].find("GE_DEBUG_INSTRUMENTATION="), std::string::npos)
+        << "a program of this engine version was refused: " << errors[0];
+}
+
 // Macros whose value a host's configuration decides independently of the
 // engine's: NDEBUG follows the host's own configuration, GE_DEV_DIAG and
 // GE_DEBUGFAST are set by this repository's CMake and never republished by the
 // SDK. A declaration a public header gates on any of them is compiled into a
 // host and into the engine under different conditions. _DEBUG is deliberately
 // not listed: it follows the CRT flavour, which the SDK's library selection and
-// the native ABI marker's CrtId already refuse to mix.
+// the CrtId in a module's mark already refuse to mix.
 //
 // Each allowed site is one that cannot move a member. Its file must still test
 // the macro (a stale entry fails), and any hit outside this list fails with the

@@ -15,15 +15,29 @@ The build generates the native and the C# bindings from the description: [Exposi
 
 A module's script API headers are the files `Engine/Modules/<Module>/Include/<Module>/*ScriptApi.h`. Each `<Name>ScriptApi.h` is the `<Name>` script module, with its own description, `Engine/Scripting/engine-api/<Name>.json`, and its own C# class: `Input/InputScriptApi.h` is `Input`, and `PhysicsECS/PhysicsScriptApi.h` is `Physics`. The scanner reads only these headers for markers. A marker in any other file under the module's `Include` folder fails the scan. So does a marker in a file under `Engine/Include` or `Engine/ECSModules`.
 
-The header declares free functions in the `GameEngine::<Module>::Script` namespace. Each function takes the system that it reaches as its first parameter. Its body is in the module, in `Source/<Module>ScriptApi.cpp`. Native code calls the same functions.
+The header declares free functions in the `GameEngine::<Module>::Script` namespace. Native code calls the same functions. A function finds what it reaches in one of two ways:
+
+- **It takes the system as its first parameter**, marked `@ge-context`. Its body is in the module, in `Source/<Module>ScriptApi.cpp`.
+- **It asks the engine for the one system there is**, so a native script has nothing to pass or to check. Its body is in `Engine/Source`, because a module does not know the engine, and it answers a default without that system. `Input`, `Application` and `SceneLoader` do this.
+
+```cpp title="Audio/AudioScriptApi.h"
+namespace GameEngine::Audio::Script
+{
+
+/// True while voice refers to a live pending, playing, or paused voice.
+// @ge-script @ge-context
+bool IsAlive(AudioSystem& audio, AudioVoiceHandle voice);
+
+} // namespace GameEngine::Audio::Script
+```
 
 ```cpp title="Input/InputScriptApi.h"
 namespace GameEngine::Input::Script
 {
 
 /// True while the key is held down.
-// @ge-script @ge-context @ge-engine-thread
-bool IsKeyDown(InputSystem& input, Key key);
+// @ge-script @ge-engine-thread
+bool IsKeyDown(Key key);
 
 } // namespace GameEngine::Input::Script
 ```
@@ -46,7 +60,7 @@ A marker is a `//` comment that starts with the marker. Put it on the line direc
 | `@ge-engine-thread` | a function | Call it on the main thread or in a job. |
 | `@ge-any-thread` | a function | Call it on any thread. |
 
-A `@ge-` word in a marker comment that is not in this table fails the scan, so a misspelled thread marker such as `@ge-any-thead` cannot leave a function on the main thread without a message.
+A `@ge-` word in a marker comment that is not in this table fails the scan, so a misspelled thread marker such as `@ge-any-thead` cannot leave a function on the main thread without a message. The [component markers](../scripting/native-cpp-scripting.mdx#marker-comments) of a component header are another set: there, an unknown word is a build warning.
 
 A function without a thread marker is for the main thread. An event's delivery tells when its handler runs:
 
@@ -58,6 +72,8 @@ A function without a thread marker is for the main thread. An event's delivery t
 ## Documentation
 
 The `///` lines in the run are the entry's documentation. Write them for a game developer. Give the units and the conventions. Do not name a C++-only type or idiom.
+
+A record field's documentation is the run of `///` lines directly above the field. A blank line or a line of code ends the run. A comment at the end of the field's line is not read.
 
 ## The kinds
 

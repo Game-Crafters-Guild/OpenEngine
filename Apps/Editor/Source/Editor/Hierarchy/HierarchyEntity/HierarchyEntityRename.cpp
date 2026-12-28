@@ -1,9 +1,7 @@
 #include "Editor/Hierarchy/HierarchyEntity/HierarchyEntityRename.h"
 #include "Editor/Hierarchy/EntityNameEdit.h"
 
-#include "EditorChangeNotifications.h"
 #include "UndoRedo/EntityComponentsEdit.h"
-#include "UndoRedo/UndoRedoService.h"
 
 #include "Components/Name.h"
 #include "UI/Controls/Label.h"
@@ -46,10 +44,8 @@ bool CommitEntityRename(ECS::World& world, ECS::EntityHandle entity, const std::
 {
     if (!ValidateEntityName(name).empty() || !entity.IsValid() || !world.IsValid(entity))
         return false;
-    // The Name commit is announced inside the compound, so what it records joins the rename's step.
-    if (undo)
-        undo->BeginCompound(kRenameEntityLabel);
-    const bool renamed = CommitEntityComponentsEdit(world, entity, undo, notifications, kRenameEntityLabel, [&world, entity, &name]()
+    constexpr ECS::ComponentTypeId kName = ECS::GetComponentTypeId<Components::Name>();
+    return CommitAnnouncedComponentsEdit(world, entity, undo, notifications, kRenameEntityLabel, {&kName, 1}, [&world, entity, &name]()
     {
         Components::Name value{};
         std::memcpy(value.value, name.data(), name.size());
@@ -58,15 +54,7 @@ bool CommitEntityRename(ECS::World& world, ECS::EntityHandle entity, const std::
         else
             world.AddComponentImmediate(entity, value);
         return true;
-    }, [&world, entity, notifications]()
-    {
-        if (notifications)
-            notifications->NotifyComponentChanged(
-                {&world, entity, ECS::GetComponentTypeId<Components::Name>(), EditorChangeNotifications::ChangeKind::Commit});
     });
-    if (undo)
-        undo->EndCompound();
-    return renamed;
 }
 
 void HierarchyEntityRename::Begin(Label* title, UIElement* tree, ECS::World& world, ECS::EntityHandle entity,

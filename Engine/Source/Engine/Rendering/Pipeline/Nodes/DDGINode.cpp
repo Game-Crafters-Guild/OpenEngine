@@ -1,6 +1,7 @@
 #include "Engine/Rendering/Pipeline/Nodes/DDGINode.h"
 
 #include "Engine/Rendering/DDGIProbeFeature.h"
+#include "Engine/Rendering/GIWorldLightGrid.h"
 #include "Engine/Rendering/Pipeline/RenderPipeline.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/SceneAccelerationStructureService.h"
@@ -33,6 +34,10 @@ void DDGINode::Declare(RenderPipelineInstance& /*instance*/, const PipelineDecla
     // the device's own capability, not from whether this pointer is valid.
     Engine::Renderer::SceneAccelerationStructureService* sceneAS =
         ctx.Services.EnsureSceneAccelerationStructureService();
+
+    auto& lightGrid = ctx.Services.EnsureFeature<Engine::Renderer::GIWorldLightGrid>();
+    if (!lightGrid.IsInitialized())
+        lightGrid.Initialize(device);
 
     auto& feature = ctx.Services.EnsureFeature<Engine::Renderer::DDGIProbeFeature>();
     if (!feature.IsInitialized())

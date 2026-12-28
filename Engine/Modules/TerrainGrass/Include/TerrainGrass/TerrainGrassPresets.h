@@ -62,7 +62,8 @@ inline const Components::TerrainGrass kTerrainGrassPresets[] = {
      .Translucency = 0.35f,
      .RootColor = 0xFF4C702Eu,
      .TipColor = 0xFF507338u,
-     .BacklightColor = 0xFF708E54u},
+     .BacklightColor = 0xFF708E54u,
+     .LightBlendHeight = 1.0f},
 };
 
 namespace Detail
@@ -83,7 +84,7 @@ inline constexpr float32 Components::TerrainGrass::*kTerrainGrassPresetFloatDial
     &Components::TerrainGrass::HueVariation,         &Components::TerrainGrass::RootFadeStart,
     &Components::TerrainGrass::RootFadeEnd,          &Components::TerrainGrass::GroundingStrength,
     &Components::TerrainGrass::GroundTintHeight,     &Components::TerrainGrass::CanopyShade,
-    &Components::TerrainGrass::Translucency,
+    &Components::TerrainGrass::Translucency,         &Components::TerrainGrass::LightBlendHeight,
 };
 inline constexpr uint32 Components::TerrainGrass::*kTerrainGrassPresetColorDials[] = {
     &Components::TerrainGrass::RootColor,

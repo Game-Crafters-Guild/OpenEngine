@@ -30,7 +30,7 @@ struct ProjectAcquireRequest
     ProjectCatalogEntry Entry;
     // Directory Local sources resolve against (the template catalog root).
     std::filesystem::path CatalogRoot;
-    // Final project directory; must not exist yet.
+    // Final project directory: a new one, or an empty one.
     std::filesystem::path Destination;
     // Written to the new project's settings as project.displayName.
     std::string DisplayName;
@@ -92,19 +92,32 @@ private:
         std::atomic<bool> Running{false};
     };
 
+    // The destination folder of one acquisition, and what the acquisition did to it.
+    struct DestinationFolder
+    {
+        std::filesystem::path Path;
+        bool IsNew = false;      // the acquisition made the folder
+        bool HasProject = false; // the acquisition began to write the project into it
+    };
+
     static void PublishTo(SharedState& state, ProjectAcquireState status,
                           const std::filesystem::path& destination, std::string error);
-    // Removes destination when the acquisition made it, then publishes Failed with error.
-    static void Fail(SharedState& state, const std::filesystem::path& destination, bool destinationExisted,
-                     std::string error);
+    // Makes the folder, or takes the one that is there when it is empty. False with the reason otherwise.
+    static bool TakeEmptyFolder(DestinationFolder& folder, std::string& outError);
+    // Call it directly before the first write into the folder: somebody can put files there while a clone or a
+    // download runs. False with the reason when the project may not go there.
+    static bool BeginWriting(DestinationFolder& folder, std::string& outError);
+    // Publishes Failed with error. Takes a folder away again that the acquisition made: with its files after
+    // BeginWriting, and only when it is empty before. A folder that was there stays.
+    static void Fail(SharedState& state, const DestinationFolder& folder, std::string error);
     // The job: runs Acquire and ends the acquisition as failed, with the message, when Acquire
     // throws, so the status never stays Running.
     static void RunWorker(const std::shared_ptr<SharedState>& state,
                           ProjectAcquireRequest request, WorkerContext context);
-    // Acquires the project into request.Destination and publishes the result. destinationExisted
-    // tells whether the folder was there before the acquisition, which then never deletes it.
+    // Acquires the project into request.Destination and publishes the result. folder has the same path; it
+    // outlives an exception, so that RunWorker can call Fail.
     static void Acquire(const std::shared_ptr<SharedState>& state, ProjectAcquireRequest request,
-                        WorkerContext context, bool destinationExisted);
+                        WorkerContext context, DestinationFolder& folder);
 
     std::shared_ptr<SharedState> m_Shared = std::make_shared<SharedState>();
     std::unique_ptr<JobSystem::JobChannel> m_Channel;

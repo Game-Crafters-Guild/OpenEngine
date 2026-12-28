@@ -7,6 +7,7 @@ layout(local_size_x = 1) in;
 layout(std430, set = 0, binding = 0) writeonly buffer SeabedProbeResult
 {
     vec4 result;
+    vec4 displacement;
 };
 
 void main()
@@ -15,4 +16,11 @@ void main()
     // either side of the repaired lane and in its runtime-sized tail.
     result = vec4(OceanSampleSeabedDepth(vec2(1.0)), uDepthFogFalloff.w,
                   uCausticsScale, uWaves[0].Amplitude);
+
+    // The smaller cutoff decides where the search starts. Also sample a threshold exactly
+    // on a band edge and a footprint only the last physical layer can cover.
+    displacement = vec4(float(OceanFirstDisplacementBand(0.25, 2.0, uFFTCascadeCount)),
+                        OceanSampleDisplacementFilteredAniso(vec2(0.0), 0.0, 2.0).x,
+                        OceanSampleDisplacementFiltered(vec2(0.0), 0.25).x,
+                        OceanSampleDisplacementFiltered(vec2(0.0), 2.0).x);
 }

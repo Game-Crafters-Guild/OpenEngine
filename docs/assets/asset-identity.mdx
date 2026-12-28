@@ -1,0 +1,108 @@
+---
+title: Asset identity
+description: How the engine derives the GUID of a project file from its path, with the exact steps and test vectors for a tool that writes GUIDs.
+---
+
+The identity of a project file is a GUID that the engine derives from the path of the file. No file stores it first, and two machines derive the same GUID for the same path. A new path is a new identity.
+
+The rule applies to the project's `Assets` folder and to a package that has no `.assetmanifest` file. A package with an `.assetmanifest` file uses the GUIDs that the manifest stores, and a file that you rename in it keeps its GUID.
+
+A tool that only adds files needs no GUID. When the editor opens the project, it registers each new file and derives the identity. A tool needs the rule on this page when it writes a GUID, for example in a scene, a material, or a row of `AssetDatabase.assetdb`.
+
+## Derive an identity in a tool
+
+A tool that writes a scene can write the path of an asset and no GUID. The path then decides, and the next save in the editor adds the GUID. Do not write a GUID that you did not derive as below: the editor then uses the file at the path, and the Missing Assets panel lists it, because another asset can be meant.
+
+All text is UTF-8 without a terminating zero. All integers are unsigned 64-bit, and a product or a sum keeps the low 64 bits.
+
+:::steps
+
+1. **Take the source name.** The project's `Assets` folder is the source `project`. A package is a source with the package name, changed as follows: remove each `@`, replace each `/`, `.`, and `_` with `-`, and change `A` to `Z` to lowercase.
+2. **Derive the namespace.** The namespace is `Derive(null GUID, "asset-source-namespace:" + source name)`. The null GUID is 16 zero bytes. The next section defines `Derive`.
+3. **Make the path text.** Join the source name, a `/`, and the path of the file relative to the root folder of the source. The path includes the file extension. For `Assets/Textures/Grass.PNG` the text is `project/Textures/Grass.PNG`. The root folder of a package is its assets folder, not the folder of `package.json`: `my-pack/Assets/Textures/Grass.PNG` gives `my-pack/Textures/Grass.PNG`.
+4. **Fold the text.** Apply the full Unicode case folding to the text, then normalize the result to Unicode NFC. Do not normalize the text before the fold, because some Greek letters then give another key. In Python this step is `unicodedata.normalize("NFC", text.casefold())`. Full case folding can change the length: `ß` becomes `ss`. A lowercase function keeps `ß`, so it gives a wrong key.
+5. **Normalize the separators.** Replace each `\` with `/`. Remove empty segments and `.` segments, and resolve `..` segments. The result is the key.
+6. **Derive the identity.** The identity is `Derive(namespace, key)`.
+
+:::
+
+The identity of an object inside a model file comes from the identity of the model file: `Derive(identity of the model file, subasset key)`. The subasset key is not folded.
+
+| Object in the model file | Subasset key |
+|---|---|
+| Material with the zero-based index `i` | `material/i`, for example `material/0` |
+| Animation with the zero-based index `i` | `embedded:i`, for example `embedded:0` |
+
+## The Derive function
+
+`Derive(parent, text)` makes 16 bytes from a parent GUID and a text.
+
+```text title="Derive(parent, text)"
+input = 16 bytes of parent, then the byte 0x7C ("|"), then the bytes of text
+
+low = 14695981039346656037
+for each byte b of input:
+    low = (low xor b) * 1099511628211
+
+high = low + 0x9E3779B97F4A7C15
+high = (high xor (high >> 30)) * 0xBF58476D1CE4E5B9
+high = (high xor (high >> 27)) * 0x94D049BB133111EB
+high = high xor (high >> 31)
+
+bytes 0 to 7  = low, least significant byte first
+bytes 8 to 15 = high, least significant byte first
+byte 6 = (byte 6 and 0x0F) or 0x40
+byte 8 = (byte 8 and 0x3F) or 0x80
+```
+
+The text form of a GUID is the 16 bytes in order as lowercase hexadecimal digits, with a `-` after bytes 4, 6, 8, and 10. No byte group is reversed. A GUID type that stores its first groups as little-endian integers needs a constructor that takes big-endian bytes.
+
+## Test vectors
+
+A tool that gives these identities follows the rule. The namespace of the source `project` is `9400c1f3-1ee2-41d0-8aaf-290456ed973d`.
+
+| Source | Path in the source | Subasset key | Identity |
+|---|---|---|---|
+| `project` | `textures/grass.png` | | `6742f2b8-4367-4995-9fc7-a7eee6ebf7bb` |
+| `project` | `Textures/Grass.PNG` | | `6742f2b8-4367-4995-9fc7-a7eee6ebf7bb` |
+| `project` | `Models/Props/Barrel.gltf` | | `f0ec3656-5fc2-480d-bf57-6afa6cf8eafd` |
+| `project` | `Models\Props\Barrel.gltf` | | `f0ec3656-5fc2-480d-bf57-6afa6cf8eafd` |
+| `project` | `Textures/Cafe<U+0301>.png` | | `bba81692-2793-4a84-a86e-3bf8af0f6e2d` |
+| `project` | `Textures/Café.png` | | `bba81692-2793-4a84-a86e-3bf8af0f6e2d` |
+| `project` | `Models/Äsir/Straße.gltf` | | `2cf9c8f9-1ac3-430e-ba48-1019d504aac3` |
+| `project` | `Models/Props/Barrel.gltf` | `material/0` | `4eaaec2d-2103-4333-800b-e1e3c3f72326` |
+| `project` | `Models/Props/Barrel.gltf` | `embedded:0` | `5885c382-05e0-4a53-ad40-086e2fe8d593` |
+| `my-pack` | `Textures/Grass.PNG` | | `7dabbe42-9d5e-402d-b365-4d23f077e59a` |
+
+`<U+0301>` is the one character COMBINING ACUTE ACCENT. In the next row, `é` is the one character U+00E9. The key of the row with `Straße` is `project/models/äsir/strasse.gltf`.
+
+## What is frozen
+
+Scenes store these GUIDs, so the engine keeps these parts as they are:
+
+- The namespace text and the source name `project`.
+- The fold, the separator rule, and the key.
+- The `Derive` function and its byte layout.
+- The subasset keys `material/i` and `embedded:i`.
+
+These parts can change:
+
+- The fold of a character that the Unicode standard adds later. Use only characters that the Unicode tables of your tool know.
+- The keys and identities of objects that exist only while the engine runs.
+- The format of `AssetDatabase.assetdb`.
+
+## Two files with one identity
+
+`Brick.png` and `brick.png` have the same key, and so do `Straße.png` and `Strasse.png`. Some disks can hold both files of such a pair, but the project uses only one: the file that already has the identity. Of two new files, the project uses the one that the scan reads first. The log shows one warning that names both files. The engine changes neither of them. To use both, give the file that is not used another name.
+
+## When a row has another identity
+
+A row of `AssetDatabase.assetdb` can name a file with a GUID that is not the derived one. The file has the derived identity all the same, and the engine retires the other GUID and keeps a redirect from it in the database. A scene that stores the retired GUID still finds the file, in the project and in a package.
+
+The engine retires the GUID at the next start of the editor whose scan reads the file. The scan reads a file that is new since the last session, and a known file whose size or time changed, but it skips a subfolder in which no file was added, removed, or renamed. Until then, a scene that stores the other GUID does not find the file. To make the scan read every file, close the editor and delete the project's `.Cache/AssetDatabase` folder.
+
+When another program writes `AssetDatabase.assetdb` while the project is open, for example git or a second editor, the editor reads the file again. Until the editor closes, each file has the GUID of its row, also when it is not the derived one.
+
+The log shows one warning for each pass that retires such GUIDs, with their number. Change the tool so that it writes the derived identity. If the tool writes the same GUID for the same file again, no second warning appears while the redirect is in the database.
+
+A rename while the editor is open also leaves the earlier GUID in the row until a scan reads the file. The rename adds the redirect at once, gives no warning, and needs no action.

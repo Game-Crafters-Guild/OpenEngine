@@ -275,8 +275,10 @@ void AddPostProcessEffectButton(const InspectorContext& ctx)
                         "Add Post FX", "Add a post-process effect to this volume.",
                         [ctx] { return MakePostProcessEffectProvider(ctx); },
                         [ctx](const SearchResultItem& item, UIElement&) { AddChosenPostProcessEffect(ctx, item); }));
-    if (button)
-        button->AddClass("inspector-picker-button-after-sections");
+    if (!button)
+        return;
+    button->AddClass("inspector-picker-button-after-sections");
+    button->SetEditWindows(ctx.EditWindows);
 }
 
 } // namespace

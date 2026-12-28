@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 #include "LogCapture.h"
@@ -423,4 +425,29 @@ TEST(HumanoidRigTest, AnUnreadableFileIsRefusedNamingThePlaceOrTheField)
                   lines, "'Animations/Truncated.humanoidrig.json' is not loaded: it is not JSON (parse error at line 1, column"),
               "");
     EXPECT_NE(TestLog::FirstLineContaining(lines, "'Animations/Mistyped.humanoidrig.json' is not loaded: 'boneMap[0].canonical' is a number; write it as a string"), "");
+}
+
+// A save puts a new file in place of the rig's file and never writes into the old one, so a save that fails keeps
+// the old file whole. A hard link to the old file keeps its bytes.
+TEST(HumanoidRig, ASaveReplacesTheFileAndDoesNotWriteIntoIt)
+{
+    const std::filesystem::path folder = std::filesystem::temp_directory_path() / "ge_humanoid_rig_save_replaces";
+    std::error_code ec;
+    std::filesystem::remove_all(folder, ec);
+    std::filesystem::create_directories(folder);
+    const std::filesystem::path file = folder / "Saved.humanoidrig.json";
+    std::ofstream(file, std::ios::binary) << "{}";
+    std::filesystem::create_hard_link(file, folder / "Saved.link");
+
+    HumanoidRig asset(GUID(), file);
+    ASSERT_TRUE(asset.Load());
+    ASSERT_TRUE(asset.SaveToPath(file));
+
+    std::ifstream link(folder / "Saved.link", std::ios::binary);
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(link), std::istreambuf_iterator<char>()), "{}");
+    link.close();
+    std::ifstream saved(file, std::ios::binary);
+    EXPECT_NE(std::string(std::istreambuf_iterator<char>(saved), std::istreambuf_iterator<char>()), "{}");
+    saved.close();
+    std::filesystem::remove_all(folder, ec);
 }

@@ -15,6 +15,8 @@
 #include <string>
 #include <vector>
 
+#include "AssetCore/AssetSave.h"
+#include "Assets/SourceAssetSaveFailure.h"
 #include "Assets/TerrainMaterialLibraryAsset.h"
 #include "Components/Terrain/Terrain.h"
 #include "Terrain/TerrainMaterialLibraryInspector.h"
@@ -28,6 +30,11 @@
 #include "UI/StyleProperties.h"
 #include "UI/UIElement.h"
 #include "UI/UIEvents.h"
+#include "UndoRedo/UndoRedoService.h"
+
+#include "SceneViewNoticeRecorder.h"
+#include "ScopedReadOnlyFile.h"
+#include "ScopedUnreadableFile.h"
 
 #if defined(_WIN32)
 #include <process.h>
@@ -1040,4 +1047,103 @@ TEST(TerrainRoleMaterials, OpenLibraryRowIsNotBuiltWithoutALibraryOrAnOpener)
     TerrainMaterialLibraryAsset unsaved(GUID(kLibraryGuid), "");
     UIElement noPath("div");
     EXPECT_EQ(Roles::AddOpenLibraryRow(&noPath, &unsaved, opener), nullptr);
+}
+
+namespace
+{
+// The bytes of the whole file at `path`.
+std::string ReadWholeFile(const std::filesystem::path& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    std::stringstream text;
+    text << in.rdbuf();
+    return text.str();
+}
+} // namespace
+
+// An edit whose save fails keeps the file and the loaded library as they were, takes no undo step, and says so once
+// in the Editor with the file and the fix.
+TEST(TerrainRoleMaterials, AnEditThatCannotBeSavedIsNotKeptAndSaysSo)
+{
+    const std::filesystem::path path = MakeLibraryPath("edit_refused");
+    TerrainMaterialLibraryAsset library(GUID(kLibraryGuid), path);
+    library.EditMaterials().push_back(MakeEntry(0, "Meadow"));
+    ASSERT_EQ(library.Save(), SaveAnswer::Saved);
+    const std::string saved = ReadWholeFile(path);
+    {
+        // Windows makes a file read-only only when every write bit goes.
+        const TestUtils::ScopedReadOnlyFile readOnly(path);
+        Editor::UndoRedoService undo;
+        Editor::TestStubs::SceneViewNoticeCount() = 0;
+        Editor::TestStubs::LastSceneViewNotice().clear();
+        Roles::EditLibraryUndoable(&library, &undo, "Rename Terrain Material", {},
+                                   [](std::vector<TerrainMaterialEntry>& entries) { entries[0].Name = "Marsh"; });
+        EXPECT_EQ(undo.GetUndoCount(), 0u);
+        EXPECT_EQ(Editor::TestStubs::SceneViewNoticeCount(), 1u);
+        const std::string& notice = Editor::TestStubs::LastSceneViewNotice();
+        EXPECT_NE(notice.find("Terrain Material Library: cannot write"), std::string::npos) << notice;
+        EXPECT_NE(notice.find("Make the file writable"), std::string::npos) << notice;
+    }
+    Editor::NoteSourceAssetSaved(path);
+    EXPECT_EQ(ReadWholeFile(path), saved);
+    ASSERT_EQ(library.GetMaterials().size(), 1u);
+    EXPECT_EQ(library.GetMaterials()[0].Name, "Meadow");
+}
+
+// Another program holds the file, so nobody knows if it changed. The edit is refused before it changes the library: a
+// reload cannot take it back, because the file does not read.
+TEST(TerrainRoleMaterials, AnEditWhileTheFileDoesNotReadChangesNothing)
+{
+    const std::filesystem::path path = MakeLibraryPath("edit_while_held");
+    TerrainMaterialLibraryAsset library(GUID(kLibraryGuid), path);
+    library.EditMaterials().push_back(MakeEntry(0, "Meadow"));
+    ASSERT_EQ(library.Save(), SaveAnswer::Saved);
+    Editor::UndoRedoService undo;
+    int edits = 0;
+    int refreshes = 0;
+    const auto rename = [&](std::vector<TerrainMaterialEntry>& entries)
+    {
+        ++edits;
+        entries[0].Name = "Marsh";
+    };
+    {
+        const TestUtils::ScopedUnreadableFile held(path);
+        if (!held.Holds())
+            GTEST_SKIP() << "This user can read each file.";
+        Roles::EditLibraryUndoable(&library, &undo, "Rename Terrain Material", [&refreshes] { ++refreshes; }, rename);
+    }
+    Editor::NoteSourceAssetSaved(path);
+    EXPECT_EQ(edits, 0);
+    EXPECT_EQ(refreshes, 1) << "the row shows the name that the person typed";
+    EXPECT_EQ(library.GetMaterials()[0].Name, "Meadow");
+    EXPECT_EQ(undo.GetUndoCount(), 0u);
+
+    Roles::EditLibraryUndoable(&library, &undo, "Rename Terrain Material", {}, rename);
+    EXPECT_EQ(library.GetMaterials()[0].Name, "Marsh");
+    EXPECT_EQ(undo.GetUndoCount(), 1u);
+}
+
+// An undo writes the library as it was by a new file in place of the edited one and never writes into the edited
+// file, so an undo that fails keeps the library whole. A hard link to the edited file keeps its bytes.
+TEST(TerrainRoleMaterials, AnUndoReplacesTheLibraryFileAndDoesNotWriteIntoIt)
+{
+    const std::filesystem::path path = MakeLibraryPath("undo_replaces");
+    TerrainMaterialLibraryAsset library(GUID(kLibraryGuid), path);
+    library.EditMaterials().push_back(MakeEntry(0, "Meadow"));
+    ASSERT_EQ(library.Save(), SaveAnswer::Saved);
+    Editor::UndoRedoService undo;
+    Roles::EditLibraryUndoable(&library, &undo, "Rename Terrain Material", {},
+                               [](std::vector<TerrainMaterialEntry>& entries) { entries[0].Name = "Marsh"; });
+    ASSERT_EQ(undo.GetUndoCount(), 1u);
+    const std::string edited = ReadWholeFile(path);
+    std::filesystem::path link = path;
+    link.replace_extension(".link");
+    std::error_code ec;
+    std::filesystem::remove(link, ec);
+    std::filesystem::create_hard_link(path, link);
+
+    undo.Undo();
+    EXPECT_EQ(library.GetMaterials()[0].Name, "Meadow");
+    EXPECT_EQ(ReadWholeFile(link), edited);
+    std::filesystem::remove(link, ec);
 }

@@ -42,6 +42,9 @@ class SceneBuildPump
     /// prior state, so it also restarts the build for a new scene.
     void Begin(ECS::World& world, RenderServices& renderServices);
 
+    /// Where the user sees the scene from: the build brings what is largest from there first.
+    void SetViewPoint(const Mathematics::WorldPosition& point) { m_Resolves.SetViewPoint(point); }
+
     /// Report the build's pending resolves to `tracker`, so a scene opened in the
     /// editor holds the ready-to-show query as the engine's resolve does.
     void ReportLoadingWork(SceneLoadTracker& tracker) { m_Resolves.ReportLoadingWork(tracker); }
@@ -78,6 +81,9 @@ class SceneBuildPump
     bool m_Begun = false;
     bool m_CountedAsActive = false;
 };
+
+/// Whether a build that runs holds `entity`.
+bool IsHeldBySceneBuild(const ECS::World& world, ECS::EntityHandle entity);
 
 } // namespace Engine::Renderer
 } // namespace GameEngine

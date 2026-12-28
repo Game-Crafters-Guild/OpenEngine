@@ -8,12 +8,12 @@
     background-color: var(--ui_color_bg_item_hover);
 }
 
-/* The weight strip under a band slider. Its plot box is the slider's track: the slider reaches 3 px
-   past its field cell (theme/slider.css) and insets its track by 7 px (kInspectorSliderTrackPaddingPx). */
+/* The weight strip under a band slider. Its plot box is the slider's track: the slider starts at its field cell
+   and insets its track by 7 px (kInspectorSliderTrackPaddingPx). */
 .terrain-rule-weight-profile {
     flex-grow: 1;
     height: 26px;
     min-height: 26px;
-    margin-left: 4px;
+    margin-left: 7px;
     margin-right: 7px;
 }

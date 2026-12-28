@@ -213,3 +213,81 @@ TEST(SplineChunkCommit, ANewChunkUnderAnUnresolvedOwnerWaitsForTheHierarchy)
     ASSERT_NE(chunkWorld, nullptr);
     EXPECT_EQ(chunkWorld->Version, 0u);
 }
+
+// A device-free MeshGPURegistry (headless server) still computes bounds and retains the content
+// hash and CPU mesh, so steady-state re-registrations deduplicate without churning revision and
+// content edits update bounds + hash in place while remaining non-GPU-resident (uploadSeq == 0).
+TEST(SplineChunkCommit, CpuOnlyRegistryPopulatesBoundsContentHashAndDeduplicates)
+{
+    MeshGPURegistry registry;
+    const MeshGPUKey key = KeyOf("headless-cpu-mesh");
+    const Mesh base = Triangle(0.0f);
+
+    const MeshGPUHandle h1 = registry.RegisterSubmesh(key, base, /*retainCpuMesh=*/true);
+    ASSERT_TRUE(h1.IsValid());
+    const Rendering::MeshGPUEntry* entry = registry.Find(h1);
+    ASSERT_NE(entry, nullptr);
+    EXPECT_EQ(entry->uploadSeq, 0u);
+    EXPECT_NE(entry->contentHash, 0u);
+    ASSERT_NE(entry->cpuMesh, nullptr);
+    EXPECT_EQ(entry->cpuMesh->Vertices.size(), base.Vertices.size());
+    EXPECT_NEAR(entry->bounds.center.x, 0.5f, 1e-5f);
+    EXPECT_NEAR(entry->bounds.center.y, 0.0f, 1e-5f);
+    EXPECT_NEAR(entry->bounds.center.z, 0.5f, 1e-5f);
+    EXPECT_NEAR(entry->bounds.halfExtents.x, 0.5f, 1e-5f);
+    EXPECT_NEAR(entry->bounds.halfExtents.y, 0.0f, 1e-5f);
+    EXPECT_NEAR(entry->bounds.halfExtents.z, 0.5f, 1e-5f);
+
+    const uint64_t hash1 = entry->contentHash;
+    const uint64_t rev1 = registry.GetContentRevision();
+    const MeshGPUHandle h2 = registry.RegisterSubmesh(key, base, /*retainCpuMesh=*/true);
+    EXPECT_EQ(h2, h1);
+    EXPECT_EQ(registry.GetContentRevision(), rev1)
+        << "byte-identical re-registration in CPU-only mode must hit the dedup fast path";
+
+    const Mesh lifted = Triangle(3.0f);
+    const MeshGPUHandle h3 = registry.RegisterSubmesh(key, lifted, /*retainCpuMesh=*/true);
+    EXPECT_EQ(h3, h1);
+    EXPECT_GT(registry.GetContentRevision(), rev1);
+    const Rendering::MeshGPUEntry* updated = registry.Find(h3);
+    ASSERT_NE(updated, nullptr);
+    EXPECT_NE(updated->contentHash, 0u);
+    EXPECT_NE(updated->contentHash, hash1);
+    EXPECT_NEAR(updated->bounds.center.y, 3.0f, 1e-5f);
+    ASSERT_NE(updated->cpuMesh, nullptr);
+    EXPECT_NEAR(updated->cpuMesh->Vertices[0].Position[1], 3.0f, 1e-5f);
+
+    const MeshGPUHandle emptyHandle = registry.RegisterSubmesh(KeyOf("headless-empty"), Mesh{}, true);
+    const Rendering::MeshGPUEntry* emptyEntry = registry.Find(emptyHandle);
+    ASSERT_NE(emptyEntry, nullptr);
+    EXPECT_EQ(emptyEntry->contentHash, 0u);
+
+    // Same-key non-empty -> empty -> non-empty clears bounds to default + contentHash to 0 and heals cleanly.
+    const MeshGPUHandle hCleared = registry.RegisterSubmesh(key, Mesh{}, /*retainCpuMesh=*/true);
+    EXPECT_EQ(hCleared, h1);
+    const Rendering::MeshGPUEntry* cleared = registry.Find(hCleared);
+    ASSERT_NE(cleared, nullptr);
+    EXPECT_EQ(cleared->contentHash, 0u);
+    const Mathematics::BoundingBox defaultBox{};
+    EXPECT_FLOAT_EQ(cleared->bounds.center.x, defaultBox.center.x);
+    EXPECT_FLOAT_EQ(cleared->bounds.halfExtents.x, defaultBox.halfExtents.x);
+
+    const MeshGPUHandle hHealed = registry.RegisterSubmesh(key, base, /*retainCpuMesh=*/true);
+    EXPECT_EQ(hHealed, h1);
+    const Rendering::MeshGPUEntry* healed = registry.Find(hHealed);
+    ASSERT_NE(healed, nullptr);
+    EXPECT_EQ(healed->contentHash, hash1);
+    EXPECT_NEAR(healed->bounds.center.x, 0.5f, 1e-5f);
+
+    // Dedup hit with retainCpuMesh=false -> true retains cpuMesh without changing handle.
+    const MeshGPUKey retainKey = KeyOf("headless-retain-upgrade");
+    const MeshGPUHandle r1 = registry.RegisterSubmesh(retainKey, base, /*retainCpuMesh=*/false);
+    ASSERT_NE(registry.Find(r1), nullptr);
+    EXPECT_EQ(registry.Find(r1)->cpuMesh, nullptr);
+    const uint64_t revBeforeUpgrade = registry.GetContentRevision();
+    const MeshGPUHandle r2 = registry.RegisterSubmesh(retainKey, base, /*retainCpuMesh=*/true);
+    EXPECT_EQ(r2, r1);
+    EXPECT_GT(registry.GetContentRevision(), revBeforeUpgrade);
+    ASSERT_NE(registry.Find(r2)->cpuMesh, nullptr);
+    EXPECT_EQ(registry.Find(r2)->cpuMesh->Vertices.size(), base.Vertices.size());
+}

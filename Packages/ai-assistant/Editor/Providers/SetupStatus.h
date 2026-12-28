@@ -28,7 +28,7 @@ enum class SetupSurface : uint8_t
     SettingsPage,
     /// The AI Assistant panel's reply to a prompt: no executable field and no Check.
     Panel,
-    /// The AI Assistant panel's setup notice: no executable field, and its own Check.
+    /// The AI Assistant panel's setup notice: no executable field, and its own Check setup.
     PanelNotice,
 };
 

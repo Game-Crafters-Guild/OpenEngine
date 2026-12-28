@@ -274,18 +274,20 @@ TEST_F(RevertSceneTests, PlayModeDoesNotOpenTheModal)
 {
     const fs::path scene = WriteScene("revert_play.scene", kOneEntityScene);
 
+    bool playing = false;
     World world;
     Editor::EditorChangeNotifications notifications;
     UIElement root("TestRoot");
     Editor::SceneEditorController controller;
     controller.AttachToRoot(root, world, notifications, nullptr);
-    controller.SetPlayModeProbe([]() { return true; });
+    controller.SetPlayModeProbe([&playing]() { return playing; });
 
     ScopedUserDataRedirect prefsGuard(m_Dir);
     controller.RequestOpenScene(scene, /*additive*/ false,
                                 Editor::SceneEditorController::OpenRestorePolicy::Discard);
     controller.Update(nullptr);
     ASSERT_TRUE(controller.GetActiveScenePath().has_value());
+    playing = true;
 
     controller.MarkSceneDirty();
     controller.RequestRevertScene();

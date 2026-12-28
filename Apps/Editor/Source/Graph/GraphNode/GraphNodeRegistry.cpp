@@ -302,10 +302,11 @@ GraphNodeRegistry::GetDefaultParameterValues(std::string_view kindId, const std:
     for (const auto& port : meta->Ports)
     {
         if (port.Direction != Graph::PortDirection::In || port.DataType == "flow" ||
-            port.DataType == "texture2d")
+            port.DataType == "texture2d" || port.DataType == "texture2d_array" ||
+            port.DataType == "texture_cube" || port.UsesImplicitDefault)
             continue;
         if (out.find(port.Id) == out.end())
-            Put(out, port.Id, GenericDefaultForPortType(port.DataType));
+            Put(out, port.Id, port.DefaultValue ? *port.DefaultValue : GenericDefaultForPortType(port.DataType));
     }
     return out;
 }

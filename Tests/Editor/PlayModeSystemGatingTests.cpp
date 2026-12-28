@@ -36,6 +36,7 @@
 #include "PlayMode/PlayModeManager.h"
 #include "PlayModeEditingWorldFixture.h"
 #include "Scripting/ManagedSystemBridge.h"
+#include "Scripting/NativeSimulationSystem.h"
 #include "UndoRedo/UndoRedoService.h"
 
 namespace GameEngine::Editor
@@ -173,6 +174,8 @@ TEST(PlayModeSystemDeclarations, TheSystemsThatRunOnlyInPlayDeclareIt)
     EXPECT_TRUE(RunsInOf<Engine::Audio::AudioListenerSystem>() == SystemRunsIn::PlayOnly);
     EXPECT_TRUE(RunsInOf<Engine::Audio::AudioEmitterSystem>() == SystemRunsIn::PlayOnly);
     EXPECT_TRUE(RunsInOf<ManagedSystemBridge>() == SystemRunsIn::PlayOnly);
+    EXPECT_TRUE(RunsInOf<ManagedSimulationBridge>() == SystemRunsIn::PlayOnly);
+    EXPECT_TRUE(RunsInOf<NativeSimulationSystem>() == SystemRunsIn::PlayOnly);
 }
 
 } // namespace GameEngine::Editor

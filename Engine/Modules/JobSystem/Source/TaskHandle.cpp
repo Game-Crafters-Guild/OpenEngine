@@ -433,6 +433,15 @@ void TaskHandle::Wait() {
         return;
     }
 
+    // Keyed on channel identity, not on the handle's state, so it fires
+    // whether or not the target task has finished: a channel job that parks
+    // here can hold the MaxRunning slot its target is queued behind.
+    assert((data->ChannelId == 0 ||
+            !WorkStealingThreadPool::IsHoldingChannel(data->ChannelId)) &&
+           "TaskHandle::Wait on a task of the same JobChannel parks the blocking thread while "
+           "its target may be queued behind this channel's MaxRunning cap; register OnComplete "
+           "or submit the continuation with Submit(fn, deps)");
+
     // Unregistered fast path: already done, no gate interaction needed.
     if (data->IsDone()) {
         return;

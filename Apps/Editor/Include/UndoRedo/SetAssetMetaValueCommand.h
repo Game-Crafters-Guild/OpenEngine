@@ -41,6 +41,7 @@ class SetAssetMetaValueCommand final : public IEditorCommand
 
     const char* GetName() const override { return "Change Import Setting"; }
     const char* GetTypeName() const override { return "SetAssetMetaValueCommand"; }
+    bool HoldsFileContent() const override { return true; }
 
     void Do() override;
     void Undo() override;

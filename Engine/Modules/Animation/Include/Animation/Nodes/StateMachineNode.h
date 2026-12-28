@@ -2,6 +2,7 @@
 
 #include "Animation/AnimGraphNode.h"
 #include "Animation/AnimParam.h"
+#include "Animation/AnimationPose.h"
 
 #include <cstdint>
 #include <memory>
@@ -72,6 +73,8 @@ private:
     uint32_t m_TransitionTarget = 0;
     float m_TransitionDuration = 0.0f;
     float m_TransitionElapsed = 0.0f;
+    AnimationPose m_TempPoseFrom;
+    AnimationPose m_TempPoseTo;
 };
 
 } // namespace Animation

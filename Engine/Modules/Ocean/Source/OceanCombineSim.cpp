@@ -80,15 +80,18 @@ bool OceanCombineSim::Initialize(IDevice* device)
     auto shaderBytes = std::make_shared<const std::vector<uint8_t>>(std::move(it->second));
 
     // Layout: UBO(0), FFT-displacement sampler(1), output combined cascade(2).
-    m_Layout = DescriptorSetLayoutDesc{};
-    m_Layout.debugName = "OceanCombine_Set0";
+    m_SetDesc = {};
+    m_SetDesc.transient = true;
+    m_SetDesc.debugName = "OceanCombine_DS";
+    auto& layout = m_SetDesc.layout;
+    layout.debugName = "OceanCombine_Set0";
     auto addBinding = [&](uint32 binding, DescriptorType type) {
         DescriptorBinding b{};
         b.binding = binding;
         b.type = type;
         b.count = 1;
         b.shaderStages = kShaderStageCompute;
-        m_Layout.bindings.push_back(b);
+        layout.bindings.push_back(b);
     };
     addBinding(0, DescriptorType::UniformBuffer);
     addBinding(1, DescriptorType::CombinedImageSampler);
@@ -96,8 +99,8 @@ bool OceanCombineSim::Initialize(IDevice* device)
 
     ComputePipelineDesc cd{};
     cd.ComputeShader = shaderBytes;
-    Rendering::ApplyMetaImageShapeToLayout(result.meta, m_Layout);
-    cd.DescriptorSetLayouts.push_back(m_Device->InternDescriptorSetLayout(m_Layout));
+    Rendering::ApplyMetaImageShapeToLayout(result.meta, layout);
+    cd.DescriptorSetLayouts.push_back(m_Device->InternDescriptorSetLayout(layout));
     cd.DebugName = "OceanCombine";
     m_Pipe = m_Device->InternComputePipeline(cd);
     if (!m_Pipe.IsValid())
@@ -155,11 +158,7 @@ void OceanCombineSim::RecordDispatch(IDevice* device, CommandList* cl,
 
     cl->SetPipeline(pipe);
 
-    DescriptorSetDesc dsDesc{};
-    dsDesc.layout = m_Layout;
-    dsDesc.transient = true;
-    dsDesc.debugName = "OceanCombine_DS";
-    DescriptorSetHandle ds = device->CreateDescriptorSet(dsDesc);
+    DescriptorSetHandle ds = device->CreateDescriptorSet(m_SetDesc);
 
     device->UpdateBufferBinding(ds, 0, paramsBuffer, paramsOffset, sizeof(OceanCombineParamsGPU));
     device->UpdateCombinedImageSamplerBinding(ds, 1, m_FFTDisplacement, m_FFTSampler);

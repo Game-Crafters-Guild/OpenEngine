@@ -79,6 +79,17 @@ TEST(ShaderErrorRowsTests, DiagnosticLineYieldsFileLineAndMessage)
     EXPECT_EQ(message, "';' expected");
 }
 
+TEST(ShaderErrorRowsTests, ADiagnosticKeepsItsLineWhenItsFileNameIsNotUtf8)
+{
+    std::string file = "earlier.glsl";
+    size_t line = 0;
+    std::string message;
+    ASSERT_TRUE(ParseShaderDiagnosticLine("caf\xE9.glsl:3: error: x", file, line, message));
+    EXPECT_EQ(file, "");
+    EXPECT_EQ(line, 3u);
+    EXPECT_EQ(message, "x");
+}
+
 TEST(ShaderErrorRowsTests, ContextLineIsNotADiagnostic)
 {
     std::string file;
@@ -216,11 +227,8 @@ TEST(ShaderErrorRowsTests, UnparseableFailureStillProducesARow)
 // an error for a file that no longer exists. RemoveMaterialAsset is the rename
 // command's purge; entries for other materials are untouched.
 //
-// The compile path stores the REGISTRY-normalized metadata path (case-folded
-// on Windows/macOS) while the purge caller passes the on-disk casing, so the
-// two sides deliberately differ here: an exact-compare purge could never
-// match a real entry and left phantom rows forever.
-TEST(ShaderErrorRowsTests, RemoveMaterialAssetMatchesRegistryNormalizedEntriesFromAnOnDiskCasedPath)
+// The entry and the purge can name the file in other letters.
+TEST(ShaderErrorRowsTests, RemoveMaterialAssetIgnoresTheLetterCaseOfAPath)
 {
     Engine::Renderer::ShaderCompileErrorLog log;
     log.ReportFailure(MakeEntry(
@@ -235,7 +243,7 @@ TEST(ShaderErrorRowsTests, RemoveMaterialAssetMatchesRegistryNormalizedEntriesFr
 
     const auto entries = log.Snapshot();
     ASSERT_EQ(entries.size(), 1u)
-        << "an on-disk-cased purge path must clear the registry-normalized entry";
+        << "the purge must clear the entry of its file in other letters";
     EXPECT_EQ(entries.front().MaterialName, "Other");
     EXPECT_GT(log.Version(), versionBefore);
 

@@ -79,7 +79,7 @@ TEST(PreExposureSourceContract, EveryWriterStoresItsRadianceAtThePreExposure)
 TEST(PreExposureSourceContract, EveryAbsoluteReaderDividesByThePreExposure)
 {
     const std::vector<const char*> readers = {
-        "auto_exposure_histogram.comp", "tonemap.frag", "bloom_threshold.frag", "halation_prefilter.frag",
+        "auto_exposure_histogram.comp", "tonemap.frag", "bloom_threshold.comp", "halation_prefilter.frag",
         "hdr_color_fx.frag", "fog_glow_fast.frag", "fog_glow_prefilter.frag", "fog_glow_downsample.frag",
         "taa_resolve.comp", "taa_resolve_upscale.comp", "ScreenSpaceReflections/sssr_intersect.comp",
         "ScreenSpaceReflections/sssr_reproject.comp", "ScreenSpaceReflections/sssr_temporal.comp",
@@ -151,7 +151,7 @@ TEST(PreExposureSourceContract, TheShippedGraphsSnapshotTheViewsExposureBeforeAn
     }
 }
 
-TEST(PreExposureSourceContract, EveryFullscreenPassOnAPreExposureShaderBindsTheExposureHistory)
+TEST(PreExposureSourceContract, EveryPassOnAPreExposureShaderBindsTheExposureHistory)
 {
     const std::vector<std::string> shaders = {
         "Shaders/atmospheric_cloud_layer.shaderpkg", "Shaders/volumetric_clouds_composite.shaderpkg",
@@ -228,7 +228,7 @@ TEST(PreExposureSourceContract, SceneColourGrabsAreScaledByThePreExposureOnce)
     const std::string ibl = ReadSource("Engine/Modules/Rendering/Shaders/Includes/ibl.glsl");
     EXPECT_TRUE(ContainsTokens(ibl, "textureLod(ge_sceneColor, clamp(ssUV, 0.0, 1.0), 0.0).rgb / GE_PreExposure()"))
         << "glass transmission reads its grab back to absolute";
-    EXPECT_TRUE(ContainsTokens(ibl, "textureLod(ge_sceneColor, uvE, 0.0).rgb / GE_PreExposure()"))
+    EXPECT_TRUE(ContainsTokens(ibl, "textureLod(ge_sceneColor, tapUV, 0.0).rgb / GE_PreExposure()"))
         << "the transmission's edge sample reads its grab back to absolute";
     const std::string water = ReadSource("Engine/Modules/Rendering/Shaders/Water/water_shading.glsl");
     EXPECT_TRUE(ContainsTokens(water, "vec3 sceneColour = WaterSampleRefraction(grabUV, sceneRaw) / GE_PreExposure();"))

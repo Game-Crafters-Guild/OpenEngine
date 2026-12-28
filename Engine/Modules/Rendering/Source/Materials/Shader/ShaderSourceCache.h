@@ -33,7 +33,7 @@ struct TextureSlotResolution;
 //
 // THE CACHE IS ANNOUNCED, NOT VALIDATED. A lookup never touches the disk once a
 // file is held, so an edit is seen only after NotifyShaderSourcesChanged
-// (HotReloadIntegration.h) runs, which empties the whole cache. The editor's
+// (ShaderCompileService.h) runs, which empties the whole cache. The editor's
 // file watcher reaches it through MaterialSystem's shader-source lane; every
 // in-process writer of a shader source calls it after writing (the generated
 // shader-graph surfaces under the cache root, which no watcher reports); a
@@ -84,7 +84,8 @@ public:
 
     static ShaderSourceCache& Get();
 
-    // Absolute and lexically normal: the key a file is held by.
+    // Absolute and lexically normal, as UTF-8 text in the native form: the key a file is held by.
+    // PathFromUtf8 gives the path back.
     static std::string NormalizedKey(const std::filesystem::path& path);
 
     // The held entry for `normalizedKey`, reading `path` on the first request.
@@ -113,6 +114,15 @@ public:
     // from (MakeRootsSignature).
     ResolutionPtr Resolve(const std::filesystem::path& requestingDir, const std::vector<std::filesystem::path>& roots,
                           const std::string& rootsSignature, const std::string& operand);
+
+    // Resolve for the operand of an #include. The file must lie inside `requestingDir` or inside one of `roots`,
+    // as spelled or as real paths (a root named through a link or in another letter case holds its files): an
+    // operand with '..' or a root that reaches a file outside all of them is refused. Then null is returned and
+    // `outRefusal`, when given, says what the operand reached and what to write instead. A link inside a root that
+    // leads out of it is the author's choice: the file it leads to is read.
+    ResolutionPtr ResolveInclude(const std::filesystem::path& requestingDir,
+                                 const std::vector<std::filesystem::path>& roots, const std::string& rootsSignature,
+                                 const std::string& operand, std::string* outRefusal = nullptr);
 
     // The memo key of a search-root list: built once per walk, not per directive.
     static std::string MakeRootsSignature(const std::vector<std::filesystem::path>& roots);

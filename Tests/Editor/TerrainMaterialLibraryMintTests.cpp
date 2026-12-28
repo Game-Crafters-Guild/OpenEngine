@@ -12,9 +12,11 @@
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
 #include "FileSystem/FileReadQueue.h"
+#include "Inspectors/SavedComponentSettings/ComponentSettings.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Terrain/TerrainMaterialLibraryMint.h"
 #include "Terrain/TerrainMaterialRecord.h"
+#include "TerrainECS/Scene/TerrainSceneSchemas.h"
 #include "Types/PathUtils.h"
 #include "UndoRedo/UndoRedoService.h"
 
@@ -68,10 +70,7 @@ protected:
 
         // Instrument check: the refusal under test is "outside THIS root", so a fixture whose
         // asset root resolved somewhere else would make every refusal assertion pass for the
-        // wrong reason, and every happy-path assertion fail for one. Compared with equivalent()
-        // rather than == because the registry case-folds its source root on non-Linux
-        // filesystems — the same fold the mint's containment test has to apply, and the reason it
-        // cannot use a plain lexically_relative.
+        // wrong reason, and every happy-path assertion fail for one.
         ASSERT_TRUE(std::filesystem::equivalent(m_Assets->GetAssetRoot(), m_AssetsRoot, ec))
             << m_Assets->GetAssetRoot().string() << " vs " << m_AssetsRoot.string();
 
@@ -177,7 +176,7 @@ TEST_F(TerrainMaterialLibraryMintTest, MintMissingMigratesOnlyTheUnboundTerrains
     ASSERT_TRUE(second.IsValid());
 
     const std::filesystem::path scenePath = m_AssetsRoot / "Island.scene";
-    EXPECT_EQ(Editor::MintMissingTerrainMaterialLibraries(m_World, scenePath, *m_Assets), 2u);
+    EXPECT_EQ(Editor::MintMissingTerrainMaterialLibraries(m_World, scenePath, *m_Assets).size(), 2u);
 
     const GUID firstBinding = LiveTerrain().MaterialLibraryGuid.ToGuid();
     const auto* secondTerrain = m_World.GetComponent<Components::Terrain>(second);
@@ -189,8 +188,67 @@ TEST_F(TerrainMaterialLibraryMintTest, MintMissingMigratesOnlyTheUnboundTerrains
     EXPECT_EQ(CountLibraryFiles(m_AssetsRoot), 2u);
 
     // Everything is migrated now, so a second save mints nothing and writes nothing.
-    EXPECT_EQ(Editor::MintMissingTerrainMaterialLibraries(m_World, scenePath, *m_Assets), 0u);
+    EXPECT_EQ(Editor::MintMissingTerrainMaterialLibraries(m_World, scenePath, *m_Assets).size(), 0u);
     EXPECT_EQ(CountLibraryFiles(m_AssetsRoot), 2u);
+}
+
+// The settings of a terrain from before its first save name no library. A restore of them and a save keep the library
+// that the terrain has now, with the materials that the user edited there, and write no second file.
+TEST_F(TerrainMaterialLibraryMintTest, ARestoreOfSettingsFromBeforeTheFirstSaveKeepsTheLibrary)
+{
+    Scene::EnsureTerrainSceneSchemasRegistered();
+    const ECS::ComponentTypeId terrainType = ECS::GetComponentTypeId<Components::Terrain>();
+    const Editor::ComponentSettings settings{"Setting 1",
+                                             Editor::ReadComponentSettings(m_World, m_Terrain, terrainType)};
+    const std::filesystem::path scenePath = m_AssetsRoot / "Island.scene";
+    ASSERT_EQ(Editor::MintMissingTerrainMaterialLibraries(m_World, scenePath, *m_Assets).size(), 1u);
+    Components::Terrain edited = LiveTerrain();
+    const GUID library = edited.MaterialLibraryGuid.ToGuid();
+    edited.LayerRoleSlot[0] = 3;
+    edited.MaterialTiling = 40.0f;
+    m_World.AddComponentImmediate(m_Terrain, edited);
+
+    std::string error;
+    ASSERT_TRUE(Editor::RestoreComponentSettings(m_World, m_Terrain, terrainType, settings, nullptr, nullptr, nullptr,
+                                                 error))
+        << error;
+    EXPECT_EQ(Editor::MintMissingTerrainMaterialLibraries(m_World, scenePath, *m_Assets).size(), 0u);
+
+    EXPECT_EQ(LiveTerrain().MaterialLibraryGuid.ToGuid(), library);
+    EXPECT_EQ(LiveTerrain().LayerRoleSlot[0], 3u) << "the channel shades with another material than the user chose";
+    EXPECT_EQ(LiveTerrain().MaterialTiling, Components::Terrain{}.MaterialTiling) << "the restore did nothing";
+    EXPECT_EQ(CountLibraryFiles(m_AssetsRoot), 1u);
+}
+
+// The Inspector remembers the values that a new terrain had before its first save. A reset to them and a save keep the
+// library with the materials that the user edited there, and write no second file.
+TEST_F(TerrainMaterialLibraryMintTest, AResetToTheValuesFromBeforeTheFirstSaveKeepsTheLibrary)
+{
+    Scene::EnsureTerrainSceneSchemasRegistered();
+    const ECS::ComponentTypeId terrainType = ECS::GetComponentTypeId<Components::Terrain>();
+    std::vector<std::uint8_t> values;
+    ASSERT_TRUE(m_World.CaptureComponentBytes(m_Terrain, terrainType, values));
+    const std::filesystem::path scenePath = m_AssetsRoot / "Island.scene";
+    ASSERT_EQ(Editor::MintMissingTerrainMaterialLibraries(m_World, scenePath, *m_Assets).size(), 1u);
+    Components::Terrain edited = LiveTerrain();
+    const GUID library = edited.MaterialLibraryGuid.ToGuid();
+    edited.LayerRoleSlot[0] = 3;
+    edited.MaterialTiling = 40.0f;
+    m_World.AddComponentImmediate(m_Terrain, edited);
+
+    Editor::UndoRedoService undo;
+    std::string error;
+    ASSERT_TRUE(Editor::ResetComponentValues(m_World, m_Terrain, terrainType, values, nullptr, &undo, nullptr, error))
+        << error;
+    EXPECT_EQ(Editor::MintMissingTerrainMaterialLibraries(m_World, scenePath, *m_Assets).size(), 0u);
+    EXPECT_EQ(LiveTerrain().MaterialLibraryGuid.ToGuid(), library);
+    EXPECT_EQ(LiveTerrain().LayerRoleSlot[0], 3u) << "the channel shades with another material than the user chose";
+    EXPECT_EQ(LiveTerrain().MaterialTiling, Components::Terrain{}.MaterialTiling) << "the reset did nothing";
+    EXPECT_EQ(CountLibraryFiles(m_AssetsRoot), 1u);
+
+    undo.Undo();
+    EXPECT_EQ(LiveTerrain().MaterialLibraryGuid.ToGuid(), library);
+    EXPECT_EQ(LiveTerrain().MaterialTiling, 40.0f);
 }
 
 // File and binding undo together or not at all. They were separate entries: the file create was
@@ -224,7 +282,7 @@ TEST_F(TerrainMaterialLibraryMintTest, UndoRestoresTheFileAndTheBindingTogether)
 TEST_F(TerrainMaterialLibraryMintTest, MintMissingRefusesASceneOutsideTheAssetRoot)
 {
     const std::filesystem::path scenePath = m_OutsideRoot / "Island.scene";
-    EXPECT_EQ(Editor::MintMissingTerrainMaterialLibraries(m_World, scenePath, *m_Assets), 0u);
+    EXPECT_EQ(Editor::MintMissingTerrainMaterialLibraries(m_World, scenePath, *m_Assets).size(), 0u);
 
     EXPECT_EQ(CountLibraryFiles(m_OutsideRoot), 0u);
     EXPECT_TRUE(LiveTerrain().MaterialLibraryGuid.IsNull());

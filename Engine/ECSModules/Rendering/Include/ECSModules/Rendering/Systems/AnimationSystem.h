@@ -6,8 +6,12 @@
 #include "AssetCore/GUID.h"
 #include "Assets/AnimationClip.h"
 #include "Components/Animation/AnimatorRef.h"
+#include "Engine/Rendering/AnimationEventDispatch.h"
 #include "Engine/Rendering/AnimationSampling.h"
 #include "Engine/Rendering/ClipChannelBonesTable.h"
+#include "Engine/Rendering/ClipMorphTargetsTable.h"
+#include "Engine/Rendering/PairRetargetMaps.h"
+#include "ECSModules/Rendering/Systems/InstanceMorphGroups.h"
 
 #include "AssetCore/AssetReloadInvalidator.h"
 #include <array>
@@ -17,10 +21,16 @@
 #include <vector>
 
 namespace GameEngine {
+namespace Components {
+struct MeshRenderer;
+struct MorphTargetWeights;
+struct SkeletonRef;
+}
 namespace Engine::Renderer {
 
 class RenderServices;
 class ClipStore;
+class WorldPlayback;
 // SkeletonData is provided by SkeletonStore.h via the Animation module shim.
 
 // Collects animated entities per frame and dispatches animation work to the GPU
@@ -31,9 +41,19 @@ public:
     // In edit mode it runs only while an editor clip preview lets it (SystemManager::SetAllowedInEditMode).
     static constexpr ECS::SystemRunsIn RunsIn = ECS::SystemRunsIn::PlayOnly;
 
-    explicit AnimationSystem(RenderServices* rs) : m_RenderServices(rs) {}
+    // The humanoid retarget system of the same world gets the same `pairMaps`.
+    explicit AnimationSystem(RenderServices* rs,
+                             std::shared_ptr<PairRetargetMaps> pairMaps = std::make_shared<PairRetargetMaps>())
+        : m_RenderServices(rs), m_PairMaps(std::move(pairMaps))
+    {
+    }
     const char* GetName() const override { return "AnimationSystem"; }
     void Update(ECS::World& world, float32 deltaTime) override;
+    // The morph targets that this system bound for mesh `meshId` of model `model` and clip `clipIndex`; null if none.
+    const ClipMorphTargets* MorphTargetsForTest(const GUID& model, uint32 meshId, uint32 clipIndex) const
+    {
+        return m_MorphTargets.Find(model, meshId, clipIndex);
+    }
 
     // Per-(skeletonId, clipIndex) GPU-safety predicate. Returns true when
     // the skeleton's joint closure fits the kernel's bone and level limits
@@ -44,8 +64,13 @@ public:
     bool IsClipSkeletonGPUSafe(uint32 skeletonId, uint32 clipIndex,
                                const SkeletonData& skeleton, const AnimationClip* clip);
 
+    /// The runtimes whose pose this system sampled on the CPU, summed over all updates. The difference of two reads
+    /// is the count between them. Safe to read on any thread.
+    uint64 GetCPUPoseSampleCount() const { return m_CPUPoseSampleCount.load(std::memory_order_relaxed); }
+
 private:
     RenderServices* m_RenderServices;
+    std::atomic<uint64> m_CPUPoseSampleCount{0};
 
     struct WorkItem {
         uint32 SkeletonId;
@@ -59,11 +84,46 @@ private:
         float32 BlendAlpha = 1.0f;
     };
 
+    // Separate the presence of a clip (including a retargeted or unresolved one) from the
+    // last row that can actually pose this runtime. The clip is held only during the update.
+    struct FrameRuntime
+    {
+        bool Played = false;
+        SharedPtr<AnimationClip> Clip;
+        uint32 ClipIndex = 0; // The ClipStore index of Clip.
+        WorkItem Last{};
+        ClipEventOwnerCache EventOwner;
+    };
+    FastHashMap<uint32, FrameRuntime> m_FrameRuntimes;
     std::vector<WorkItem> m_WorkItems;
-    std::vector<WorkItem> m_CompactedWorkItems;
-    // (runtime id, work item index) pairs, sorted each frame to keep one item per runtime.
-    // Kept between frames so the sort and its list ask for no memory once warm.
-    std::vector<std::pair<uint32, size_t>> m_ItemsByRuntimeId;
+    // A row that plays a clip on this frame: its part in the world's playback and what its work item needs. Kept
+    // between frames; cleared at the end of each update, so it holds no clip between frames.
+    struct PlayingRow
+    {
+        uint32 Part = 0;
+        ECS::EntityHandle Entity;
+        uint32 SkeletonId = 0;
+        uint32 RuntimeId = 0;
+        const SkeletonData* Skeleton = nullptr;
+        SharedPtr<AnimationClip> Clip;
+        uint32 ClipIndex = 0;
+        const Components::MeshRenderer* MeshRenderer = nullptr;
+        const Components::MorphTargetWeights* Morph = nullptr;
+        const Components::Animator* Animator = nullptr;
+        const Components::Parent* Parent = nullptr;
+    };
+    std::vector<PlayingRow> m_PlayingRows;
+
+    // Brings the part of one animated row up to its AnimatorRef and lists the row when it plays a clip.
+    void CollectRow(WorldPlayback& playback, ECS::EntityHandle entity,
+                    const Components::AnimatorRef& anim, const Components::SkeletonRef& sref,
+                    const Components::MeshRenderer* meshRenderer, const Components::MorphTargetWeights* morph,
+                    const Components::Animator* animator, const Components::Parent* parent, bool retargeted);
+    // Reads the times and steps of a listed row after the clocks advanced, fires its events and sets its runtime's
+    // work item.
+    void PlayRow(ECS::World& world, WorldPlayback& playback, PlayingRow& row);
+    // The morph parts of each instance runtime that carry no SkeletonRef. Each work item applies its clip to them.
+    InstanceMorphGroups m_MorphGroups;
     PoseSampleWorkspace m_Workspace; // CPU fallback (used until compute shader loads)
     PoseSampleWorkspace m_BlendFrom; // outgoing clip locals during a crossfade
 
@@ -100,31 +160,41 @@ private:
 
     // The bone of each channel of each pair that this system samples on the CPU, bound once a pair.
     ClipChannelBonesTable m_ChannelBones;
+    // The morph target of each morph weight channel of each (model, mesh, clip) that this system plays, bound once.
+    ClipMorphTargetsTable m_MorphTargets;
 
     // Cross-rig clips play through HumanoidRetargetSystem, which runs right after this system in the Animation wave and
     // samples, retargets and primes the GPU for entities with a HumanoidRetargeterComponent; this system samples
     // same-rig clips only.
 
     // Same-rig decisions and failed bootstrap attempts. Successful components
-    // stay entity-owned so Play restore can bootstrap them again.
+    // stay entity-owned, so Play restore adds them again from m_BootstrapRouted.
     std::shared_ptr<std::atomic<bool>> m_BootstrapContentDirty = std::make_shared<std::atomic<bool>>(false);
-    std::array<AssetReloadInvalidator, 5> m_BootstrapWatchers;
+    std::array<AssetReloadInvalidator, 4> m_BootstrapWatchers;
     uint64 m_BootstrapSourceVersion = 0;
     uint64 m_BootstrapWorldId = 0;
     uint64 m_BootstrapWorldReset = 0;
     bool m_BootstrapWatching = false;
     FastHashSet<uint64> m_BootstrapAttempted;
-    // Map files at a pair path that were refused. Each logs one error and is not read again until
-    // m_BootstrapAttempted clears.
-    FastHashSet<GUID> m_RefusedRetargetMaps;
+    // The answer for each pair that a bootstrap retargets, so that a later character of the pair gets its component
+    // with no rig lookup, profile read or load. Cleared with m_BootstrapAttempted.
+    struct RoutedPair
+    {
+        GUID Map;
+        uint32 SourceSkeletonId = 0;
+    };
+    FastHashMap<uint64, RoutedPair> m_BootstrapRouted;
+    // The retarget map of each model pair, shared with the humanoid retarget system. Never null.
+    std::shared_ptr<PairRetargetMaps> m_PairMaps;
+    uint64 m_BootstrapMapChanges = 0; // PairRetargetMaps::ForgetChangedFiles at the last update
 };
 
 // Test hooks: enable unit tests to inject a parsed clip without filesystem/cgltf
 namespace TestHooks {
     bool SetClipCacheForTest(const GUID& guid, SharedPtr<AnimationClip> clip);
     void ClearClipCacheForTest();
-    // CPU sampling path for tests without ECS or GPU device.
-    void SampleByRefsForTest(Components::AnimatorRef& animRef, uint32 skeletonId, float32 deltaTime);
+    // CPU sampling of `animRef` at its anchors, for tests without ECS or GPU device.
+    void SampleByRefsForTest(const Components::AnimatorRef& animRef, uint32 skeletonId);
     // Runtime ID most recently created/used by SampleByRefsForTest. Lets tests
     // inspect the sampled pose via SkeletonStore::GetRuntime(). Returns 0 if
     // SampleByRefsForTest has not yet run.

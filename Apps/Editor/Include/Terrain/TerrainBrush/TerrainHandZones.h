@@ -52,7 +52,7 @@ struct HandZoneRect
 };
 
 /// The hand zones of a world's terrains: the zone entities the Terrain Brush makes as children of the
-/// terrain a stroke lands on. A zone holds one kind, and a Hand Paint one material. A zone has a bound
+/// terrain a dab lands on. A zone holds one kind, and a Hand Paint one material. A zone has a bound
 /// (Bound), so strokes in one place build one zone and a stroke far from it starts the next zone. Main thread.
 class TerrainHandZones
 {
@@ -87,13 +87,29 @@ public:
     bool Serves(ECS::EntityHandle terrain, ECS::EntityHandle zone, const HandZoneDab& dab) const;
 
     /// Fills `out` with the zones of `zones` that Serves the dab on `terrain`, in the order the Hierarchy lists them.
-    void ListServing(ECS::EntityHandle terrain, std::span<const ECS::EntityHandle> zones, const HandZoneDab& dab,
-                     std::vector<ECS::EntityHandle>& out) const;
+    /// A valid `pinned` zone of another terrain comes last, so a list of `terrain` still names the pin.
+    void ListServing(ECS::EntityHandle terrain, std::span<const ECS::EntityHandle> zones, ECS::EntityHandle pinned,
+                     const HandZoneDab& dab, std::vector<ECS::EntityHandle>& out) const;
 
     /// True when `zone` is a child of `terrain` of the dab's kind (for Paint, of the dab's material) that
     /// takes the whole of `dab`: the zone holds the dab, or it lies along the world axes and can grow to
-    /// hold the dab inside Bound.
+    /// hold the dab inside Bound. A zone that came with a subscene never grows, because no save of the open scene
+    /// writes its extents, and it takes a dab only when SaveKeepsStroke is true for its data. A zone of the open scene
+    /// takes a dab on the terrain of a subscene as on each other terrain.
     bool CanTake(ECS::EntityHandle terrain, ECS::EntityHandle zone, const HandZoneDab& dab) const;
+
+    /// Drops the answer about a prefab that CanTake keeps. A change of the prefab does not change the open world, so
+    /// each stroke starts with a new answer. Main thread only.
+    static void ForgetPrefabAnswer();
+
+    /// True when `zone` is an entity of a prefab instance and names the payload of its prefab: each instance and the
+    /// prefab's file show that payload.
+    bool HoldsPrefabPayload(ECS::EntityHandle zone) const;
+
+    /// True when a stroke on `zone` must first give it a payload of its own: a prefab or another zone of the scene,
+    /// such as its duplicate, names the payload too, or its file belongs to a package and not to the scene. False for a
+    /// zone of a subscene: a save writes the payload that it names, and not a new reference.
+    bool SharesPayload(ECS::EntityHandle zone) const;
 
     /// The rectangle of `zone`, the one the bake samples its payload over. False when `zone` holds no hand zone
     /// or has no world transform.
@@ -107,9 +123,12 @@ public:
     /// The name a zone of `kind` takes before any number: "Hand Sculpt", or "Hand Paint (<materialName>)".
     static std::string KindName(HandZoneKind kind, std::string_view materialName);
 
+    /// The name that the brush's texts give the terrain of a zone when that terrain has no Name.
+    static constexpr std::string_view kUnnamedTerrainName = "another terrain";
+
     /// The name of a new zone of `kind` on `terrain`: "Hand Sculpt", or "Hand Paint (<materialName>)". When a
     /// child of the terrain has that name, MakeNumberedName adds a number to the whole name: "Hand Sculpt (1)",
-    /// "Hand Paint (Dirt) (1)", "Hand Paint (2) (1)".
+    /// "Hand Paint (Dirt) (1)", "Hand Paint (2) (1)". A name that is too long for a Name is cut in front of the number.
     std::string NewZoneName(ECS::EntityHandle terrain, HandZoneKind kind, std::string_view materialName) const;
 
     /// Makes a zone of `kind` as the last child of `terrain`, over `footprint` (meters from `frame`, along the

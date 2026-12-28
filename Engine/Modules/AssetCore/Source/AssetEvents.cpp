@@ -80,6 +80,7 @@ String AssetEventTypeToString(AssetEventType type) {
         case AssetEventType::AssetCreated:      return "AssetCreated";
         case AssetEventType::AssetDestroyed:    return "AssetDestroyed";
         case AssetEventType::AssetModified:     return "AssetModified";
+        case AssetEventType::AssetReloadUnchanged: return "AssetReloadUnchanged";
         case AssetEventType::GuidRemapped:      return "GuidRemapped";
         default:                                return "Unknown";
     }
@@ -87,31 +88,35 @@ String AssetEventTypeToString(AssetEventType type) {
 
 namespace AssetEvents {
 
-AssetEvent AssetLoaded(const GUID& guid, AssetType type, const String& path) {
+AssetEvent AssetLoaded(const GUID& guid, AssetType type, const std::filesystem::path& path) {
     return AssetEvent(AssetEventType::AssetLoaded, guid, type, path);
 }
 
-AssetEvent AssetUnloaded(const GUID& guid, AssetType type, const String& path) {
+AssetEvent AssetUnloaded(const GUID& guid, AssetType type, const std::filesystem::path& path) {
     return AssetEvent(AssetEventType::AssetUnloaded, guid, type, path);
 }
 
-AssetEvent AssetReloaded(const GUID& guid, AssetType type, const String& path) {
+AssetEvent AssetReloaded(const GUID& guid, AssetType type, const std::filesystem::path& path) {
     return AssetEvent(AssetEventType::AssetReloaded, guid, type, path);
 }
 
-AssetEvent AssetLoadFailed(const GUID& guid, AssetType type, const String& path, const String& error) {
+AssetEvent AssetReloadUnchanged(const GUID& guid, AssetType type, const std::filesystem::path& path) {
+    return AssetEvent(AssetEventType::AssetReloadUnchanged, guid, type, path);
+}
+
+AssetEvent AssetLoadFailed(const GUID& guid, AssetType type, const std::filesystem::path& path, const String& error) {
     return AssetEvent(AssetEventType::AssetLoadFailed, guid, type, path, error);
 }
 
-AssetEvent AssetCreated(const GUID& guid, AssetType type, const String& path) {
+AssetEvent AssetCreated(const GUID& guid, AssetType type, const std::filesystem::path& path) {
     return AssetEvent(AssetEventType::AssetCreated, guid, type, path);
 }
 
-AssetEvent AssetDestroyed(const GUID& guid, AssetType type, const String& path) {
+AssetEvent AssetDestroyed(const GUID& guid, AssetType type, const std::filesystem::path& path) {
     return AssetEvent(AssetEventType::AssetDestroyed, guid, type, path);
 }
 
-AssetEvent AssetModified(const GUID& guid, AssetType type, const String& path) {
+AssetEvent AssetModified(const GUID& guid, AssetType type, const std::filesystem::path& path) {
     return AssetEvent(AssetEventType::AssetModified, guid, type, path);
 }
 

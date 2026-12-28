@@ -11,7 +11,7 @@ using System.Runtime.InteropServices;
 
 namespace GameEngine.Scripting
 {
-    [StructLayout(LayoutKind.Explicit, Size = 40)]
+    [StructLayout(LayoutKind.Explicit, Size = 48)]
     [BuiltInComponent("GameEngine::Components::AnimatorRef")]
     public partial struct AnimatorRef : IComponent
     {
@@ -27,13 +27,13 @@ namespace GameEngine.Scripting
         public readonly uint ClipIndex;
 
         [FieldOffset(4)]
-        public float Time;
+        public readonly float AnchorTime;
 
         [FieldOffset(8)]
         public float Speed;
 
         [FieldOffset(12)]
-        public float BlendTime;
+        public readonly float BlendAnchor;
 
         [FieldOffset(16)]
         public float BlendDuration;
@@ -51,6 +51,12 @@ namespace GameEngine.Scripting
         public readonly uint PrevClipIndex;
 
         [FieldOffset(36)]
-        public float PrevTime;
+        public readonly float PrevAnchorTime;
+
+        [FieldOffset(40)]
+        private uint m_PlaybackSerial;
+
+        [FieldOffset(44)]
+        private bool m_PosedByGraph;
     }
 }

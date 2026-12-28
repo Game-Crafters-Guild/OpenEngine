@@ -1,14 +1,14 @@
 #include "Editor/Entities/SkyboxEntityFactory.h"
 
 #include "Assets/AssetManager.h"
+#include "Assets/AssetRegistry.h"
 #include "Assets/Polyhaven/PolyhavenDownloadManager.h"
 #include "Assets/Polyhaven/PolyhavenService.h"
-#include "Components/Name.h"
 #include "Components/Rendering/Skybox.h"
 #include "Components/Transform.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
-#include "Editor/Assets/AssetRelativePath.h"
+#include "Editor/Hierarchy/HierarchyOrdering.h"
 #include "EditorChangeNotifications.h"
 #include "EditorContext.h"
 #include "Logger/Logger.h"
@@ -25,19 +25,11 @@ namespace
 // enough to arrive quickly and bind as a preview.
 constexpr std::string_view kPreviewHdriResolution = "1k";
 
-void SetSkyboxName(ECS::World& world, ECS::EntityHandle skyEntity, const std::string& label)
+ECS::EntityHandle MakeSkyEntity(ECS::World& world, const std::string& name)
 {
-    Components::Name name{};
-    std::memset(name.value, 0, sizeof(name.value));
-    std::strncpy(name.value, label.c_str(), sizeof(name.value) - 1);
-    world.AddComponentImmediate(skyEntity, name);
-}
-
-void AddIdentityTransform(ECS::World& world, ECS::EntityHandle skyEntity)
-{
-    Components::Transform xf{};
-    xf.SetIdentity();
-    world.AddComponentImmediate(skyEntity, xf);
+    Components::Transform transform{};
+    transform.SetIdentity();
+    return MakeSceneEntity(world, name, transform);
 }
 
 // A Skybox with no HDRI bound yet, waiting for a Polyhaven download.
@@ -46,11 +38,10 @@ ECS::EntityHandle CreatePendingHDRISkybox(ECS::World& world,
                                           std::string_view sourceSlug,
                                           std::string_view resolution)
 {
-    ECS::EntityHandle skyEntity = world.CreateEntity();
+    const ECS::EntityHandle skyEntity =
+        MakeSkyEntity(world, displayName.empty() ? std::string("Skybox") : "Skybox - " + std::string(displayName));
     if (!skyEntity.IsValid())
         return {};
-
-    AddIdentityTransform(world, skyEntity);
 
     Components::Skybox sky{};
     sky.HDRIIntensity = 1.0f;
@@ -60,9 +51,6 @@ ECS::EntityHandle CreatePendingHDRISkybox(ECS::World& world,
                  std::string(resolution.empty() ? kPreviewHdriResolution : resolution).c_str(),
                  sizeof(sky.Resolution) - 1);
     world.AddComponentImmediate(skyEntity, sky);
-
-    SetSkyboxName(world, skyEntity,
-                  displayName.empty() ? std::string("Skybox") : "Skybox - " + std::string(displayName));
 
     return skyEntity;
 }
@@ -87,23 +75,18 @@ ECS::EntityHandle CreateSkyboxEntityFromHdri(ECS::World& world,
     if (guid.IsNull())
         return {};
 
-    ECS::EntityHandle skyEntity = world.CreateEntity();
+    const ECS::EntityHandle skyEntity = MakeSkyEntity(world, "Skybox - " + PathToUtf8(hdriPath.stem()));
     if (!skyEntity.IsValid())
         return {};
-
-    AddIdentityTransform(world, skyEntity);
 
     Components::Skybox sky{};
     sky.HDRIIntensity = 1.0f;
     sky.RotationDegrees = 0.0f;
 
     // HDRIPath is persisted into the scene, so it must be project-relative.
-    // The path can arrive as a registry path (folded on case-insensitive
-    // platforms) while the root carries its own spelling, and a lexical
-    // subtraction compares case — it would store an absolute path.
-    std::string pathString = TryMakeAssetRelativePathString(assets, hdriPath);
+    std::string pathString = assets.GetRegistry().GetPathInSource(hdriPath);
     if (pathString.empty())
-        pathString = hdriPath.generic_string();
+        pathString = PathToUtf8(hdriPath);
 
     const std::string guidString = guid.ToString();
     std::memset(sky.HDRIAssetGuid, 0, sizeof(sky.HDRIAssetGuid));
@@ -117,8 +100,6 @@ ECS::EntityHandle CreateSkyboxEntityFromHdri(ECS::World& world,
                  std::string(resolution.empty() ? kPreviewHdriResolution : resolution).c_str(),
                  sizeof(sky.Resolution) - 1);
     world.AddComponentImmediate(skyEntity, sky);
-
-    SetSkyboxName(world, skyEntity, "Skybox - " + hdriPath.stem().string());
 
     return skyEntity;
 }

@@ -1,5 +1,6 @@
 #include "ClientToolbar.h"
 
+#include "GlfwKeyStroke.h"
 #include "Platform/ContextMenu.h"
 #include "Platform/Window.h"
 #include "Types/FlatMap.h"
@@ -226,8 +227,9 @@ void ClientToolbar::ShowTitleBarMenu(uint32_t menuId)
     m_Popup->Show(m_Window, x, static_cast<int>(std::lround(bottom / scale)));
 }
 
-bool ClientToolbar::HandleKey(int key, int action, int mods)
+bool ClientToolbar::HandleKey(const Platform::KeyStroke& stroke, int action, int mods)
 {
+    const int key = stroke.Place;
     if (action != GLFW_PRESS || !m_Factory ||
         (mods & (GLFW_MOD_CONTROL | GLFW_MOD_SUPER)) != 0 || m_Height <= 0)
         return false;
@@ -242,7 +244,7 @@ bool ClientToolbar::HandleKey(int key, int action, int mods)
     if ((mods & GLFW_MOD_ALT) != 0)
     {
         for (const auto& menu : m_TopMenus)
-            if (MatchesAccessKey(menu.Title, key))
+            if (MatchesAccessKey(menu.Title, stroke.Printed))
             {
                 ShowTitleBarMenu(menu.Id);
                 return true;
@@ -277,7 +279,7 @@ bool ClientToolbar::HandleKey(int key, int action, int mods)
     }
     const Entry* match = nullptr;
     for (const auto& entry : current->Entries)
-        if (MatchesAccessKey(entry.Title, key))
+        if (MatchesAccessKey(entry.Title, stroke.Printed))
         {
             if (match)
                 return false;
@@ -304,7 +306,7 @@ void ClientToolbar::KeyCallback(GLFWwindow* window, int key, int scanCode, int a
     if (!owner)
         return;
     ClientToolbar* toolbar = *owner;
-    if (!toolbar->HandleKey(key, action, mods) && toolbar->m_PreviousKeyCallback)
+    if (!toolbar->HandleKey(Platform::ReadKeyStroke(key), action, mods) && toolbar->m_PreviousKeyCallback)
         toolbar->m_PreviousKeyCallback(window, key, scanCode, action, mods);
 }
 }

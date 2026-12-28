@@ -214,8 +214,11 @@ class GridView : public UIElement
     // Used by editor panels to implement Enter-key activation that mirrors double-click.
     void ActivateSelected()
     {
-        if (m_OnItemActivated && m_SelectedId != 0)
-            m_OnItemActivated(m_SelectedId);
+        const GridId id = m_Selection && m_Provider
+                              ? UI::Interaction::FindItemToOpen(*m_Provider, *m_Selection, m_SelectedId)
+                              : m_SelectedId;
+        if (m_OnItemActivated && id != 0)
+            m_OnItemActivated(id);
     }
 
     // Refresh visible cells from the provider (virtualized, pooled).
@@ -361,7 +364,6 @@ class GridView : public UIElement
     UIElement* m_LastHoverCell = nullptr;
     GridId m_SelectedId = 0;
     int m_SelectedIndex = -1;
-    int m_ShiftAnchorIndex = -1; // cached index for Shift-range selection
 
     // Layout parameters (match theme.css defaults). The content inset comes
     // from the stylesheet via GetContentPadding(), not from a member.

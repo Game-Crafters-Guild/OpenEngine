@@ -11,7 +11,7 @@ namespace Rendering {
 /// place on Earth and a day of the year the pole stands at the latitude and the circle's declination
 /// comes from the day; a custom path authors the pole and the circle directly.
 ///
-/// Geometric throughout: every angle is for the centre of the disc, with no refraction. Published
+/// Geometric throughout: every angle is for the center of the disc, with no refraction. Published
 /// sunrise tables add about 0.83 degrees of refraction and disc radius, which lengthens a day at
 /// 51.5 degrees north by about 14 minutes.
 ///
@@ -49,15 +49,21 @@ struct SolarSite
     float NorthDegrees = 0.0f;
 };
 
-/// The three angles a sun path is built from, however they were authored, in radians: how high the
+/// The angles a sun path is built from, however they were authored, in radians: how high the
 /// celestial pole stands above the horizon (the latitude, on Earth), the compass heading it lies
 /// toward (north, on Earth), and the declination of the sun's daily circle from the celestial
 /// equator.
+///
+/// The ecliptic, the sun's yearly path among the stars, places the moon (MoonDirection): its tilt to
+/// the celestial equator and the sun's longitude on it from the March equinox, so that the
+/// declination is asin(sin(tilt) sin(longitude)).
 struct SolarPathAngles
 {
     double PoleAltitudeRadians = 0.0;
     double PoleHeadingRadians = 0.0;
     double DeclinationRadians = 0.0;
+    double EclipticTiltRadians = 0.0;
+    double SunEclipticLongitudeRadians = 0.0;
 };
 
 /// The frame the sun's daily circle is traced in. East, Meridian and Pole are orthonormal; East and
@@ -72,19 +78,28 @@ struct SolarFrame
     Mathematics::Vector3 Pole;
     float CosDeclination;
     float SinDeclination;
+    /// The ecliptic's tilt, the sun's longitude on it and the sun's right ascension (its angle along
+    /// the celestial equator from the March equinox), as cosines and sines, for MoonDirection.
+    float CosEclipticTilt;
+    float SinEclipticTilt;
+    float CosSunLongitude;
+    float SinSunLongitude;
+    float CosSunRightAscension;
+    float SinSunRightAscension;
 };
 
 /// A heading in degrees brought into [0, 360); a non-finite heading reads as 0.
 float SanitisedHeadingDegrees(float degrees);
 
-/// The sun's declination on `dayOfYear`, in radians: a circular orbit plus the equation of centre,
+/// The sun's declination on `dayOfYear`, in radians: a circular orbit plus the equation of center,
 /// measured from the March equinox. Within 0.1 degrees of the Spencer (1971) series every day and
 /// exactly zero on kMarchEquinoxDay.
 float SolarDeclinationRadians(int32_t dayOfYear);
 
 /// The angles of `site`'s path: the pole at the latitude, toward north, and the declination of the
-/// day. A non-finite latitude or north reads as 0; the latitude is clamped to [-90, 90] and the day
-/// to [1, 365].
+/// day; the ecliptic at Earth's tilt of 23.44 degrees, with the sun at the day's longitude. A
+/// non-finite latitude or north reads as 0; the latitude is clamped to [-90, 90] and the day to
+/// [1, 365].
 SolarPathAngles EarthPathAngles(const SolarSite& site);
 
 /// The angles of a custom path: an axis `axisAltitudeDegrees` above the horizon (clamped to
@@ -94,6 +109,10 @@ SolarPathAngles EarthPathAngles(const SolarSite& site);
 /// declination is noon height + axis altitude - 90, clamped to [-90, 90]; that clamp is where the
 /// reachable noon heights depend on the axis. A non-finite angle reads as its default: 0, or 90 for
 /// the noon height.
+///
+/// A custom path has no date: its ecliptic has Earth's tilt, or the declination's size where larger,
+/// and the sun is on its way north (longitude in [-90, 90] degrees; Earth's at declination 0). A
+/// switch from an Earth date between June and December moves the quarter moons across the equator.
 SolarPathAngles CustomPathAngles(float axisAltitudeDegrees, float axisHeadingDegrees, float noonHeightDegrees);
 
 /// The noon heights an axis `axisAltitudeDegrees` above the horizon can reach: [-altitude,
@@ -117,7 +136,7 @@ SolarFrame MakeSolarFrame(const SolarPathAngles& angles);
 /// The direction toward the sun at the point of its daily circle whose angle from the eastern end
 /// of the equator is theta, given as its cosine and sine. theta = (hours / 24 - 1/4) * 2 pi, so
 /// 06:00 is theta = 0 and solar noon is theta = pi / 2. The result is unit length by construction
-/// and is deliberately not renormalised: at latitude 0 on the equinox with north 0 every frame
+/// and is deliberately not renormalized: at latitude 0 on the equinox with north 0 every frame
 /// component is exactly 0 or 1, so the direction is exactly (cos theta, sin theta, +0).
 inline Mathematics::Vector3 SolarDirection(const SolarFrame& frame, float cosTheta, float sinTheta)
 {
@@ -130,6 +149,15 @@ inline Mathematics::Vector3 SolarDirection(const SolarFrame& frame, float cosThe
 /// The angle theta of `hours` of solar time on the day's circle: (hours / 24 - 1/4) * 2 pi, with the
 /// hour wrapped into [0, 24). The one mapping from an hour to the sun's place.
 float SolarHourAngleRadians(float hours);
+
+/// The unit direction toward the moon with the sun at `sunTheta` (SolarHourAngleRadians) on `frame`'s
+/// circle: on the ecliptic, `moonArcPosition` of a turn east of the sun (wrapped into [0, 1)), so its
+/// angle from the sun is the phase's. The 5 degree tilt of the moon's orbit is not modeled.
+Mathematics::Vector3 MoonDirection(const SolarFrame& frame, float sunTheta, float moonArcPosition);
+
+/// The moon's declination on the path of `angles` at `moonArcPosition`, in radians: the declination
+/// of the circle MoonDirection traces over a day.
+double MoonDeclinationRadians(const SolarPathAngles& angles, float moonArcPosition);
 
 /// The direction toward the sun at `hours` of solar time on `frame`'s day: SolarDirection at
 /// SolarHourAngleRadians(hours).
@@ -158,7 +186,7 @@ struct SolarPosition
 /// anything that describes the day (the inspector's preview, its sunrise and noon readout) reads.
 SolarPosition SolarPositionAtHour(const SolarFrame& frame, float hours);
 
-/// Hours the centre of the sun spends above the horizon on the path, in [0, 24]: 0 when it never
+/// Hours the center of the sun spends above the horizon on the path, in [0, 24]: 0 when it never
 /// rises (polar night), 24 when it never sets (polar day).
 float SolarDayLengthHours(const SolarPathAngles& angles);
 

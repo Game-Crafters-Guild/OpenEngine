@@ -12,6 +12,7 @@
 #include "LogCapture.h"
 #include "Logger/Logger.h"
 #include "ScopedReadOnlyFile.h"
+#include "Types/Fnv1a.h"
 #include "Types/PathUtils.h"
 
 #include <gtest/gtest.h>
@@ -314,6 +315,39 @@ TEST(TextureThumbnailHandler, WarmCacheAnswersSynchronously)
     EXPECT_EQ(warm.Threads[0], std::this_thread::get_id());
 }
 
+// The answer is UTF-8 text: a cache folder whose name holds a Greek and a Hebrew letter, which no single-byte code
+// page holds together, answers its cached image's path, and the request does not throw.
+TEST(TextureThumbnailHandler, ACacheFolderWithLettersOfTwoScriptsAnswersItsPathAsUtf8)
+{
+    const auto root = MakeTempRoot("utf8cache");
+    const auto source = root / "Assets" / "warm.png";
+    const auto cacheRoot = root / GameEngine::PathFromUtf8("\xCE\xA9\xD7\x90") / "Thumbnails";
+    ASSERT_TRUE(WriteTestPng(source, 600, 600));
+    const auto cached = cacheRoot / TextureThumbnailHandler::MakeCacheFileName(source);
+    ASSERT_TRUE(WriteTestPng(cached, 64, 64));
+    std::filesystem::last_write_time(cached, std::filesystem::last_write_time(source));
+
+    HandlerHarness harness;
+    harness.Handler.SetCacheRoot(cacheRoot);
+    std::string immediate;
+    EXPECT_NO_THROW(immediate = harness.Handler.GetOrRequest(source, 128, nullptr, false));
+    EXPECT_EQ(immediate, GameEngine::PathToUtf8(cached));
+}
+
+// The cache name is the FNV-1a 64 of the source path's generic UTF-8 text. On Windows an ASCII path keeps its earlier
+// name, so its cached image stays valid; a path with a Greek and a Hebrew letter gets a name with no throw.
+TEST(TextureThumbnailHandler, TheCacheFileNameHashesThePathsUtf8Text)
+{
+    const std::filesystem::path ascii = GameEngine::PathFromUtf8("C:/Project/Assets/ge-image-4c7e.png");
+    EXPECT_EQ(TextureThumbnailHandler::MakeCacheFileName(ascii),
+              "texthumb_" + std::to_string(GameEngine::Hashing::Fnv1a64(ascii.generic_string())) + ".png");
+
+    const std::string twoScripts = "C:/Project/Assets/\xCE\xA9\xD7\x90/ge-image-4c7e.png";
+    std::string name;
+    EXPECT_NO_THROW(name = TextureThumbnailHandler::MakeCacheFileName(GameEngine::PathFromUtf8(twoScripts)));
+    EXPECT_EQ(name, "texthumb_" + std::to_string(GameEngine::Hashing::Fnv1a64(twoScripts)) + ".png");
+}
+
 // A source already no larger than a thumbnail is verified decodable once and
 // declined without writing a cache file, so the service serves the source itself
 // and repeats run no decode.
@@ -351,6 +385,29 @@ TEST(TextureThumbnailHandler, SubThumbnailSizeSourceIsDeclinedNotReEncoded)
     ASSERT_TRUE(repeat.AnsweredOnceAtOnce());
     EXPECT_TRUE(repeat.Results[0].empty());
     EXPECT_EQ(TextureThumbnailHandler::GetDecodeAttemptCount(), decodesBefore + 1);
+}
+
+// A small source in a folder whose name holds a Greek and a Hebrew letter, which no single-byte code page holds
+// together, keeps its verdict under the same UTF-8 key: the raw source may be shown, and asking does not throw.
+TEST(TextureThumbnailHandler, ASmallSourceInAFolderWithLettersOfTwoScriptsKeepsItsVerdict)
+{
+    const auto root = MakeTempRoot("smallutf8");
+    const auto source = root / "Assets" / GameEngine::PathFromUtf8("\xCE\xA9\xD7\x90") / "icon.png";
+    ASSERT_TRUE(WriteTestPng(source, 64, 32));
+
+    HandlerHarness harness;
+    TextureThumbnailHandler& handler = harness.Handler;
+    handler.SetCacheRoot(root / ".Editor" / "Thumbnails");
+    ReadyRecorder recorder;
+    handler.GetOrRequest(source, 128, recorder.Callback(), false);
+    ASSERT_TRUE(recorder.WaitForCount(1));
+
+    bool allowsRawSource = false;
+    bool undecodable = true;
+    EXPECT_NO_THROW(allowsRawSource = handler.AllowsRawSourceFallback(source));
+    EXPECT_NO_THROW(undecodable = handler.IsUndecodable(source));
+    EXPECT_TRUE(allowsRawSource);
+    EXPECT_FALSE(undecodable);
 }
 
 // A source at exactly the thumbnail size is on the declining side of the same

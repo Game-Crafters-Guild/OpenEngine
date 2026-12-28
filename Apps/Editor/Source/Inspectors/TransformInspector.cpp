@@ -7,11 +7,14 @@
 #include "Inspectors/InspectorOverrideRows.h"
 
 #include "EditorChangeNotifications.h"
+#include "Editor/Entities/EditorComponentTraits.h"
+#include "Editor/Entities/EntityDisplayName.h"
 #include "Editor/Entities/EditorECSHelpers.h"
 #include "UndoRedo/History/HistoryComponentTargets.h"
 #include "UndoRedo/UndoRedoService.h"
 
 #include "UI/EditorIcons.h"
+#include "UI/Controls/InspectorNotice.h"
 #include "UI/Controls/Label.h"
 #include "UI/Controls/Vector3Field.h"
 #include "UI/Controls/WorldPositionField.h"
@@ -69,6 +72,40 @@ void TeleportPhysicsBodyToWorldPose(ECS::World* world, ECS::EntityHandle entity)
                                       Components::ComputeChainRotation(*world, entity));
 }
 
+constexpr const char* kDrivenRowReason =
+    "A component writes the Transform of a selected entity. The notice above says what to edit.";
+
+// The notice of the first component of `entity` whose traits say that it writes the entity's Transform; empty for none.
+std::string TransformDrivenNoticeOf(ECS::World& world, ECS::EntityHandle entity)
+{
+    const auto entries = Editor::EditorComponentTraitsRegistry::Get().Snapshot();
+    for (const auto& [typeId, traits] : *entries)
+    {
+        if (!traits.TransformDrivenNotice || !world.HasComponent(entity, typeId))
+            continue;
+        if (std::string notice = traits.TransformDrivenNotice(world, entity); !notice.empty())
+            return notice;
+    }
+    return {};
+}
+
+// The driven notice of a selection: the primary entity's, else that of the first other selected entity that a
+// component drives, after the entity's name. An edit writes every selected entity, so one driven entity is enough.
+std::string TransformDrivenNoticeOfSelection(ECS::World& world, ECS::EntityHandle primary,
+                                             const std::vector<ECS::EntityHandle>& others)
+{
+    if (std::string notice = TransformDrivenNoticeOf(world, primary); !notice.empty())
+        return notice;
+    for (ECS::EntityHandle other : others)
+    {
+        if (!world.IsValid(other))
+            continue;
+        if (std::string notice = TransformDrivenNoticeOf(world, other); !notice.empty())
+            return "Selected entity '" + Editor::EntityDisplayName(world, other) + "': " + notice;
+    }
+    return {};
+}
+
 using InspectorUI::ContainsFocusedElement;
 
 class TransformInspectorSection final : public UIElement
@@ -91,7 +128,16 @@ public:
         AddClass("inspector-section");
         AddClass("inspector-section-transform");
 
+        // A Transform that a system writes shows its notice over read-only rows.
+        m_DrivenNotice = TransformDrivenNoticeOfSelection(*ctx.World, ctx.Entity, m_AdditionalEntities);
+        if (EditorUI::InspectorNotice* notice =
+                m_DrivenNotice.empty()
+                    ? nullptr
+                    : InspectorUI::AddNotice(this, m_DrivenNotice, EditorUI::InspectorNotice::Kind::Information))
+            notice->SetId("transform-driven");
         BuildUI(ctx);
+        if (!m_DrivenNotice.empty())
+            DisableTrsRows();
         RefreshFromWorld();
         Subscribe();
 
@@ -234,6 +280,15 @@ private:
             },
             [this](const Mathematics::WorldPosition& v) { OnWorldPositionChanging(v); },
             [this](const Mathematics::WorldPosition& v) { OnWorldPositionChanged(v); });
+    }
+
+    void DisableTrsRows()
+    {
+        for (const auto& child : GetChildren())
+        {
+            if (child->HasClass("inspector-transform-trs-row"))
+                InspectorUI::DisableRow(child.get(), kDrivenRowReason);
+        }
     }
 
     void Subscribe()
@@ -1170,23 +1225,32 @@ private:
                         MenuItemFlag_None,
                         0,
                         EditorIcons::kCopy);
+        // A driven Transform takes no edit: Paste and Reset are inactive, with the reason of the rows.
+        const bool driven = !m_DrivenNotice.empty();
+        const std::string drivenReason = driven ? kDrivenRowReason : "";
         builder.AddItem("Paste All Transform Values",
                         kCmdPasteAll,
-                        canPaste ? MenuItemFlag_None : MenuItemFlag_Disabled,
+                        canPaste && !driven ? MenuItemFlag_None : MenuItemFlag_Disabled,
                         10,
-                        EditorIcons::kPaste);
+                        EditorIcons::kPaste,
+                        {},
+                        drivenReason);
         builder.AddItem("---reset", 0, MenuItemFlag_None, 14);
         builder.AddItem("Reset All Transform Values",
                         kCmdResetAll,
-                        MenuItemFlag_None,
+                        driven ? MenuItemFlag_Disabled : MenuItemFlag_None,
                         15,
-                        EditorIcons::kReset);
+                        EditorIcons::kReset,
+                        {},
+                        drivenReason);
         builder.Build(m_SectionContextMenu.get());
         m_SectionContextMenu->Show(m_Window, static_cast<int>(x), static_cast<int>(y));
     }
 
     void OnContextMenuCommand(uint32_t cmd)
     {
+        if ((cmd == kCmdResetAll || cmd == kCmdPasteAll) && !m_DrivenNotice.empty())
+            return;
         if (cmd == kCmdResetAll)
         {
             ResetAllTransformValues();
@@ -1239,6 +1303,8 @@ private:
     Editor::EditorChangeNotifications* m_Changes = nullptr;
     Editor::EditorChangeNotifications::SubscriptionToken m_Sub{};
     Platform::Window* m_Window = nullptr;
+    // The notice of a component that writes a selected entity's Transform; empty while every row takes edits.
+    std::string m_DrivenNotice;
 
     WorldPositionField* m_LocalPos = nullptr;
     Vector3Field* m_LocalRot = nullptr;

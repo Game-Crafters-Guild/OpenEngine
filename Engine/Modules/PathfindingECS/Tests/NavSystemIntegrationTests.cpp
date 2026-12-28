@@ -10,14 +10,17 @@
 #include "PathfindingECS/Systems/NavigationMovementSystem.h"
 #include "PathfindingECS/Systems/NavigationDebugSystem.h"
 #include "PathfindingECS/Systems/NavigationWorldHooks.h"
+#include "Systems/Navigation/NavigationAgentReservations.h"
 #include "Systems/Navigation/NavigationMakeWay.h"
 #include "Memory/AllocationCountScope.h"
+#include "Mathematics/Angle.h"
 #include "Components/Transform.h"
 #include "ECS/World.h"
 #include "ECS/Entity.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/Systems.h"
 #include "ECS/Component/ComponentRegistry.h"
+#include "Pathfinding/DetourNavMap.h"
 #include "Pathfinding/NavigationWorld.h"
 #include "Pathfinding/GridMap.h"
 #include "Pathfinding/PathfindingTypes.h"
@@ -69,14 +72,18 @@ protected:
                             float32 destX, float32 destZ,
                             uint32 navMapIndex, uint32 navMapGeneration)
     {
-        auto entity = world->Create();
+        return AddAgentComponents(world->Create(), posX, posZ, destX, destZ, navMapIndex, navMapGeneration);
+    }
 
+    // Adds the components of an agent at a given position with a destination to `entity`.
+    ECS::Entity AddAgentComponents(ECS::Entity entity, float32 posX, float32 posZ, float32 destX, float32 destZ,
+                                   uint32 navMapIndex, uint32 navMapGeneration)
+    {
         Components::NavigationAgent agent{};
         agent.Speed = 3.5f;
         agent.Acceleration = 100.0f; // High acceleration so velocity converges quickly in tests
         agent.StoppingDistance = 0.3f;
         agent.Radius = 0.25f;
-        agent.AgentId = static_cast<uint32>(entity.GetHandle().Bits());
         entity.Set(agent);
 
         Components::NavigationAgentState state{};
@@ -115,6 +122,12 @@ protected:
         auto* ptr = entity.Get<Components::NavigationAgent>();
         EXPECT_NE(ptr, nullptr);
         return *ptr;
+    }
+
+    // The id that navigation gives the agent: its cells' stamps and the make-way fields name it by this id.
+    static uint32 AgentIdOf(const ECS::Entity& entity)
+    {
+        return NavigationAgentId(entity.GetHandle());
     }
 
     // Helper: read NavigationAgentState back from entity
@@ -173,24 +186,25 @@ protected:
         float32 X, Z, DestX, DestZ;
     };
 
-    // One agent a leg, leg k with AgentId k + 1, created in leg order or, when `reversed`, in reverse
-    // order, so that the movement visits them in the other order. Returns them in leg order.
+    // One agent a leg. The entities are created in leg order, so the agent ids rise in leg order. The
+    // components are added in leg order or, when `reversed`, in reverse order, so that the movement
+    // visits the agents in the other order. Returns them in leg order.
     std::vector<ECS::Entity> CreateLegs(const std::vector<Leg>& legs, bool reversed, uint32 navMapIndex,
                                         uint32 navMapGeneration)
     {
         std::vector<ECS::Entity> agents;
+        for (std::size_t k = 0; k < legs.size(); ++k)
+            agents.push_back(world->Create());
         for (std::size_t n = 0; n < legs.size(); ++n)
         {
             const std::size_t k = reversed ? legs.size() - 1 - n : n;
-            agents.push_back(CreateAgent(legs[k].X, legs[k].Z, legs[k].DestX, legs[k].DestZ, navMapIndex, navMapGeneration));
-            agents.back().GetForWrite<Components::NavigationAgent>()->AgentId = static_cast<uint32>(k) + 1;
+            AddAgentComponents(agents[k], legs[k].X, legs[k].Z, legs[k].DestX, legs[k].DestZ, navMapIndex,
+                               navMapGeneration);
         }
-        if (reversed)
-            std::reverse(agents.begin(), agents.end());
         return agents;
     }
 
-    // Appends each make-way that starts this step: the AgentId that makes way, then the one it makes
+    // Appends each make-way that starts this step: the agent id that makes way, then the one it makes
     // way for. `wasFor` holds each agent's MakeWayFor of the step before.
     void RecordMakeWays(std::vector<ECS::Entity>& agents, std::vector<uint32>& wasFor, std::vector<uint32>& starts)
     {
@@ -200,7 +214,7 @@ protected:
             const uint32 makeWayFor = GetAgentState(agents[a]).MakeWayFor;
             if (makeWayFor != 0 && makeWayFor != wasFor[a])
             {
-                starts.push_back(agents[a].Get<Components::NavigationAgent>()->AgentId);
+                starts.push_back(AgentIdOf(agents[a]));
                 starts.push_back(makeWayFor);
             }
             wasFor[a] = makeWayFor;
@@ -217,7 +231,7 @@ protected:
     // The make-ways of `legs` in 30 s, as RecordMakeWays lists them; `door` walls x=8 but for z=8.
     std::vector<uint32> MakeWaysOf(const std::vector<Leg>& legs, bool door, bool reversed);
 
-    // Two groups of three in opposite traffic along z=8 (`door` walls x=8 but for z=8), created by AgentId,
+    // Two groups of three in opposite traffic along z=8 (`door` walls x=8 but for z=8), created in leg order,
     // or in reverse when `reversed`. All arrive within half a cell in 30 s, no two share a cell, none solves
     // over 30 times; the largest count of make-ways of one agent for the same other is recorded.
     void RunTwoGroupsOfThree(bool door, bool reversed);
@@ -231,6 +245,11 @@ protected:
     // it stands on its via cell's center), it is moved beside the wall on the far side. In the next 3 s it
     // never stands in a wall cell.
     void RunAMakeWayMovedBehindTheWall(bool secondLeg);
+
+    // Two walkers that a scene load adds stand at the two end cells of a corridor one cell wide, x 4..11 at z=8,
+    // between a west room (x 0..3) and an east room (x 12..15). Each is ordered to (destX, 8.5), the left one first.
+    // Expects that one makes way, that no two share a cell, and that both arrive within 30 s.
+    void RunHeadOnThroughACorridorBetweenRooms(float32 leftDestX, float32 rightDestX);
 
     // The agent stands within half a cell of (x, z): an agent that only stopped, aside or short of its
     // destination, fails.
@@ -268,6 +287,45 @@ TEST_F(NavSystemIntegrationTest, GridSourceInit)
     auto updatedSource = GetGridSource(gridEntity);
     EXPECT_EQ(updatedSource.BakePhase, Components::NavigationBakePhase::Baked);
     EXPECT_NE(updatedSource.NavMapGeneration, 0u);
+}
+
+// ---------------------------------------------------------------------------
+// BakeSurfacesCompletesMultiBatchMeshSurface
+// ---------------------------------------------------------------------------
+
+// A 288 m flat mesh surface at the default 0.5 m cell size (32 m tiles) has 9 x 9 = 81 tiles,
+// more than NavigationSurfaceSystem::kTileSnapshotsPerUpdate (64). BakeSurfaces must step one
+// NavigationSurfaceSystem across all batches until the surface reaches Baked.
+TEST_F(NavSystemIntegrationTest, BakeSurfacesCompletesMultiBatchMeshSurface)
+{
+    auto surfaceEntity = Testing::CreateFlatMeshSurface(*world, 144.0f);
+    const auto* surface = surfaceEntity.Get<Components::NavigationSurface>();
+    ASSERT_NE(surface, nullptr);
+
+    EXPECT_EQ(surface->BakePhase, Components::NavigationBakePhase::Baked);
+    EXPECT_GT(surface->BakeTotal, NavigationSurfaceSystem::kTileSnapshotsPerUpdate);
+    EXPECT_EQ(surface->BakeDone, surface->BakeTotal);
+
+    const Pathfinding::NavMapHandle map = ResolveNavigationSurfaceMap(*world, *surface);
+    ASSERT_TRUE(map.IsValid());
+    auto& navWorld = NavigationService::Get();
+    const Pathfinding::DetourNavMap* mesh = navWorld.GetDetourNavMap(map);
+    ASSERT_NE(mesh, nullptr);
+    EXPECT_EQ(mesh->GetTileCount(), surface->BakeTotal);
+
+    // Tile (8, 8) covers [112, 144) x [112, 144), past the first 64 row-major tiles.
+    const Mathematics::WorldPosition farCorner{128.0, 0.0, 128.0};
+    EXPECT_TRUE(mesh->IsPointNavigable(farCorner, surface->AgentRadius));
+
+    Pathfinding::PathRequest request;
+    request.Start = {-128.0, 0.0, -128.0};
+    request.End = farCorner;
+    request.AgentRadius = surface->AgentRadius;
+    request.AgentHeight = surface->AgentHeight;
+    Pathfinding::PathHandle path;
+    EXPECT_EQ(navWorld.FindPath(map, request, path), Pathfinding::PathStatus::Complete);
+    if (path.IsValid())
+        navWorld.GetPathBuffer().FreePath(path);
 }
 
 // ---------------------------------------------------------------------------
@@ -664,7 +722,7 @@ TEST_F(NavSystemIntegrationTest, StandingOccupancyRemainsWhenDestinationCancelle
 
     auto agentEntity = CreateAgent(2.5f, 2.5f, 5.5f, 5.5f,
                                    src.NavMapIndex, src.NavMapGeneration);
-    const uint32 agentId = GetAgent(agentEntity).AgentId;
+    const uint32 agentId = AgentIdOf(agentEntity);
 
     NavigationPathfindingSystem pathSystem;
     pathSystem.Update(*world, kDeltaTime);
@@ -711,7 +769,7 @@ TEST_F(NavSystemIntegrationTest, BodyStampRemainsOnPathDirtyRetarget)
 
     auto agentEntity = CreateAgent(2.5f, 2.5f, 5.5f, 5.5f,
                                    src.NavMapIndex, src.NavMapGeneration);
-    const uint32 agentId = GetAgent(agentEntity).AgentId;
+    const uint32 agentId = AgentIdOf(agentEntity);
 
     NavigationPathfindingSystem pathSystem;
     pathSystem.Update(*world, kDeltaTime);
@@ -761,7 +819,7 @@ TEST_F(NavSystemIntegrationTest, ReservationsClearedWhenAgentDestroyed)
 
     auto agentEntity = CreateAgent(2.5f, 2.5f, 5.5f, 5.5f,
                                    src.NavMapIndex, src.NavMapGeneration);
-    const uint32 agentId = GetAgent(agentEntity).AgentId;
+    const uint32 agentId = AgentIdOf(agentEntity);
 
     NavigationPathfindingSystem pathSystem;
     pathSystem.Update(*world, kDeltaTime);
@@ -797,7 +855,7 @@ TEST_F(NavSystemIntegrationTest, ReservationsDroppedFromCellsTheAgentLeft)
 
     auto agentEntity = CreateAgent(1.5f, 1.5f, 14.5f, 1.5f,
                                    src.NavMapIndex, src.NavMapGeneration);
-    const uint32 agentId = GetAgent(agentEntity).AgentId;
+    const uint32 agentId = AgentIdOf(agentEntity);
 
     uint32 startX = 0;
     uint32 startZ = 0;
@@ -839,7 +897,7 @@ TEST_F(NavSystemIntegrationTest, ReservationsDroppedWhenPathDirtyWithoutReplan)
 
     auto agentEntity = CreateAgent(2.5f, 2.5f, 12.5f, 2.5f,
                                    src.NavMapIndex, src.NavMapGeneration);
-    const uint32 agentId = GetAgent(agentEntity).AgentId;
+    const uint32 agentId = AgentIdOf(agentEntity);
     uint32 startX = 0;
     uint32 startZ = 0;
     ASSERT_TRUE(gridMap->LocalToCell({2.5f, 0.0f, 2.5f}, startX, startZ));
@@ -892,7 +950,7 @@ TEST_F(NavSystemIntegrationTest, IdleAgentKeepsOccupancyOnCurrentCell)
 
     auto walker = CreateAgent(1.5f, 8.5f, 14.5f, 8.5f, src.NavMapIndex, src.NavMapGeneration);
     auto blocker = CreateAgent(8.5f, 8.5f, 8.5f, 8.5f, src.NavMapIndex, src.NavMapGeneration);
-    const uint32 blockerId = GetAgent(blocker).AgentId;
+    const uint32 blockerId = AgentIdOf(blocker);
 
     NavigationPathfindingSystem pathSystem;
     pathSystem.Update(*world, kDeltaTime);
@@ -1471,13 +1529,13 @@ std::vector<uint32> NavSystemIntegrationTest::MakeWaysOf(const std::vector<Leg>&
         if (z != 8)
             gridMap->SetCellBlocked(8, z, true);
     std::vector<ECS::Entity> agents = CreateLegs(legs, reversed, src.NavMapIndex, src.NavMapGeneration);
-    uint32 firstVisited = 0;
+    ECS::EntityHandle firstVisited;
     world->Query<ECS::Read<Components::NavigationAgent>>().Each(
-        [&](ECS::EntityHandle, const Components::NavigationAgent& agent) {
-            if (firstVisited == 0)
-                firstVisited = agent.AgentId;
+        [&](ECS::EntityHandle entity, const Components::NavigationAgent&) {
+            if (!firstVisited)
+                firstVisited = entity;
         });
-    EXPECT_EQ(firstVisited, reversed ? static_cast<uint32>(legs.size()) : 1u) << "the movement's visit order";
+    EXPECT_EQ(firstVisited, (reversed ? agents.back() : agents.front()).GetHandle()) << "the movement's visit order";
     NavigationPathfindingSystem pathSystem;
     NavigationMovementSystem moveSystem;
     std::vector<uint32> wasFor;
@@ -1493,7 +1551,7 @@ std::vector<uint32> NavSystemIntegrationTest::MakeWaysOf(const std::vector<Leg>&
     return makeWays;
 }
 
-// Who makes way is decided by distance and AgentId, never by the order the movement visits the agents
+// Who makes way is decided by distance and agent id, never by the order the movement visits the agents
 // in. Both scenes form the same refusal cycle in both orders; a scene whose steps differ by order before
 // any refusal (three a side) cannot compare decisions and is an arrival test in both orders instead.
 TEST_F(NavSystemIntegrationTest, HeadOnThroughOneCellDoorMakesWayByTheSameAgentWhateverTheVisitOrder)
@@ -1764,8 +1822,8 @@ TEST_F(NavSystemIntegrationTest, ResolvingRefusalsAllocatesNothingAfterTheFirstC
     auto right = CreateAgent(8.5f, 8.5f, 1.5f, 8.5f, src.NavMapIndex, src.NavMapGeneration);
     auto behind = CreateAgent(6.5f, 8.5f, 14.5f, 8.5f, src.NavMapIndex, src.NavMapGeneration);
     auto aside = CreateAgent(10.5f, 10.5f, 1.5f, 8.5f, src.NavMapIndex, src.NavMapGeneration);
-    const uint32 leftId = GetAgent(left).AgentId;
-    const uint32 rightId = GetAgent(right).AgentId;
+    const uint32 leftId = AgentIdOf(left);
+    const uint32 rightId = AgentIdOf(right);
     const uint32 asideCell = gridMap->CellIndex(10, 10);
     constexpr int kSteps = 8;
     std::uint64_t allocations = 0;
@@ -1802,10 +1860,10 @@ TEST_F(NavSystemIntegrationTest, ResolvingRefusalsKeepsTheFileBehindACycleThatMa
     auto right = CreateAgent(8.5f, 8.5f, 1.5f, 8.5f, src.NavMapIndex, src.NavMapGeneration);
     auto second = CreateAgent(6.5f, 8.5f, 14.5f, 8.5f, src.NavMapIndex, src.NavMapGeneration);
     auto third = CreateAgent(5.5f, 8.5f, 14.5f, 8.5f, src.NavMapIndex, src.NavMapGeneration);
-    SetContention(left, 7.5f, 8.5f, GetAgent(right).AgentId, 0, 0);
-    SetContention(right, 8.5f, 8.5f, GetAgent(left).AgentId, 0, 0);
-    SetContention(second, 6.5f, 8.5f, GetAgent(left).AgentId, 0, 0);
-    SetContention(third, 5.5f, 8.5f, GetAgent(second).AgentId, 0, 0);
+    SetContention(left, 7.5f, 8.5f, AgentIdOf(right), 0, 0);
+    SetContention(right, 8.5f, 8.5f, AgentIdOf(left), 0, 0);
+    SetContention(second, 6.5f, 8.5f, AgentIdOf(left), 0, 0);
+    SetContention(third, 5.5f, 8.5f, AgentIdOf(second), 0, 0);
     ResolveRefusals(*world, *navWorld, kDeltaTime, 0.0f);
     ASSERT_NE(GetAgentState(left).MakeWayFor + GetAgentState(right).MakeWayFor, 0u)
         << "the cycle at the door must make one agent make way";
@@ -1826,7 +1884,7 @@ TEST_F(NavSystemIntegrationTest, ResolvingRefusalsHoldsAMakeWayUntilTheOtherAgen
     ASSERT_NE(gridMap, nullptr);
     auto passer = CreateAgent(5.5f, 8.5f, 7.5f, 1.5f, src.NavMapIndex, src.NavMapGeneration);
     auto yielder = CreateAgent(4.5f, 9.5f, 13.5f, 8.5f, src.NavMapIndex, src.NavMapGeneration);
-    const uint32 passerId = GetAgent(passer).AgentId;
+    const uint32 passerId = AgentIdOf(passer);
     // The yielder left cell (4, 8) and stands in its aside cell (4, 9).
     SetContention(yielder, 4.5f, 9.5f, 0, passerId, gridMap->CellIndex(4, 9));
     yielder.GetForWrite<Components::NavigationAgentState>()->MakeWayVia = gridMap->CellIndex(4, 8);
@@ -1912,8 +1970,8 @@ protected:
     {
         // The step at which each agent arrived; 0 for one that did not arrive in 30 s.
         std::vector<int> ArrivedAt;
-        // For each step in which a make-way starts while its agent stands inside the corridor, the AgentIds
-        // of those agents, in AgentId order.
+        // For each step in which a make-way starts while its agent stands inside the corridor, the agent ids
+        // of those agents, in agent id order.
         std::vector<std::vector<uint32>> BackOutSteps;
         int MakeWays = 0;
         int SharedFrames = 0;
@@ -1961,7 +2019,7 @@ protected:
     // Stands `body` with no destination at (x, z), stamped in cell (cellX, cellZ) alone.
     void StandBodyAt(Pathfinding::GridMap& gridMap, ECS::Entity& body, float32 x, float32 z, uint32 cellX, uint32 cellZ)
     {
-        const uint32 id = GetAgent(body).AgentId;
+        const uint32 id = AgentIdOf(body);
         gridMap.ClearReservationsForAgent(id);
         gridMap.ReserveCell(cellX, cellZ, id, Pathfinding::CellStamp::StandingBody, 0.0f, 1.0e6f);
         SetContention(body, x, z, 0, 0, 0);
@@ -2009,7 +2067,7 @@ protected:
                                                      false, src.NavMapIndex, src.NavMapGeneration);
         agents[0].GetForWrite<Components::NavigationAgent>()->Radius = 0.45f * refusal.CellSize;
         agents[1].GetForWrite<Components::NavigationAgent>()->Radius = refusal.BodyRadius * refusal.CellSize;
-        const uint32 body = GetAgent(agents[1]).AgentId;
+        const uint32 body = AgentIdOf(agents[1]);
         for (uint32 z = refusal.StampMinZ; z <= refusal.StampMaxZ; ++z)
         {
             for (uint32 x = refusal.StampMinX; x <= refusal.StampMaxX; ++x)
@@ -2084,7 +2142,7 @@ protected:
                 {
                     ++outcome.MakeWays;
                     if (onGrid && InCorridor(shape, x, z))
-                        backOuts.push_back(GetAgent(agents[a]).AgentId);
+                        backOuts.push_back(AgentIdOf(agents[a]));
                 }
                 wasFor[a] = state.MakeWayFor;
                 if (outcome.ArrivedAt[a] == 0 && !state.HasDestination)
@@ -2158,6 +2216,55 @@ protected:
     void RunAWalkerAtTheEdgeOfAnArrivedAgentsCell(NavigationPathfindingSystem& pathSystem,
                                                   NavigationMovementSystem& moveSystem, const char* name, bool row,
                                                   float32 walkerZ, float32 destX, float32 destZ);
+
+    // A walker with an order (Walker) and walkers with no order at their legs' starts (Standers), on the open cells
+    // of IsOpen. Standers are idle, or arrived with Arrived. GridBody is the standers' Grid Body, WalkerGridBody the
+    // walker's.
+    struct NoOrderCase
+    {
+        bool (*IsOpen)(uint32 x, uint32 z) = nullptr;
+        Leg Walker{};
+        std::vector<Leg> Standers;
+        float32 Radius = 0.0f;
+        bool Arrived = false;
+        Components::NavigationGridBody GridBody = Components::NavigationGridBody::StepsAside;
+        Components::NavigationGridBody WalkerGridBody = Components::NavigationGridBody::StepsAside;
+        // A cell no stander may stand in; -1: none.
+        int32 ForbiddenX = -1;
+        int32 ForbiddenZ = -1;
+    };
+
+    struct NoOrderOutcome
+    {
+        bool Arrived = false;
+        int SharedFrames = 0;
+        int WallFrames = 0;
+        int ForbiddenFrames = 0;
+        // Make-ways that start, of all walkers.
+        int MakeWays = 0;
+        int DeepestDepth = 0;
+        // Steps in which a stander's status is not Idle (or Arrived).
+        int StatusChanges = 0;
+        // Steps in which the first stander's retry time moves on: its make-way decisions.
+        int StanderSearches = 0;
+        int WalkerSolves = 0;
+        std::vector<float32> StanderYaws;
+        // The walker's status at the end.
+        Navigation::AgentStatus WalkerEnd;
+    };
+
+    // Runs `noOrderCase` until the walker arrived and every stander stood 1 s with no make-way and no home, or 30 s.
+    // Expects each stander to stand on its cell at the end.
+    NoOrderOutcome RunPastWalkersWithNoOrder(const NoOrderCase& noOrderCase);
+
+    // Runs `legs` beside a one-cell door (IsOpenBesideADoor), with radius 0.45 m. The first `ordered` legs have an
+    // order, the others stand with no order at their starts. The walker that makes way first is set to Grid Body No
+    // Cells in that step. Expects each walker at the end of its leg with no make-way within 30 s.
+    void RunAMakeWaySetToNoCells(const std::vector<Leg>& legs, std::size_t ordered);
+
+    // A walker that walks back at `depth` is refused a second time by a walker with no order on open ground. True
+    // when the pass makes that walker make way.
+    bool WalkBackAtDepthMovesTheStander(uint8 depth);
 };
 
 constexpr float32 kCorridorAgentRadius = 0.25f;
@@ -2261,14 +2368,14 @@ TEST_F(NavCorridorTest, ResolvingACycleWithNoAsideCellAllocatesNothingAfterTheFi
     ASSERT_NE(GetAgentState(agents[0]).PathGeneration, 0u);
     ASSERT_NE(GetAgentState(agents[1]).PathGeneration, 0u);
     // The bodies stand in their cells: a ring cell behind the other agent is out of reach.
-    gridMap->ReserveCell(7, 8, GetAgent(agents[0]).AgentId, Pathfinding::CellStamp::MovingBody, 0.0f, 1.0e6f);
-    gridMap->ReserveCell(8, 8, GetAgent(agents[1]).AgentId, Pathfinding::CellStamp::MovingBody, 0.0f, 1.0e6f);
+    gridMap->ReserveCell(7, 8, AgentIdOf(agents[0]), Pathfinding::CellStamp::MovingBody, 0.0f, 1.0e6f);
+    gridMap->ReserveCell(8, 8, AgentIdOf(agents[1]), Pathfinding::CellStamp::MovingBody, 0.0f, 1.0e6f);
     constexpr int kSteps = 8;
     std::uint64_t allocations = 0;
     for (int step = 0; step <= kSteps; ++step)
     {
-        SetContention(agents[0], 7.5f, 8.5f, 2, 0, 0);
-        SetContention(agents[1], 8.5f, 8.5f, 1, 0, 0);
+        SetContention(agents[0], 7.5f, 8.5f, AgentIdOf(agents[1]), 0, 0);
+        SetContention(agents[1], 8.5f, 8.5f, AgentIdOf(agents[0]), 0, 0);
         for (ECS::Entity& agent : agents)
             ClearMakeWay(agent);
         Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
@@ -2301,12 +2408,12 @@ TEST_F(NavCorridorTest, ResolvingABackOutThatPushesAFileMateAllocatesNothingAfte
     NavigationPathfindingSystem pathSystem;
     pathSystem.Update(*world, kDeltaTime);
     world->ProcessCommands();
-    const uint32 east = GetAgent(agents[0]).AgentId;
-    const uint32 west = GetAgent(agents[1]).AgentId;
+    const uint32 east = AgentIdOf(agents[0]);
+    const uint32 west = AgentIdOf(agents[1]);
     for (std::size_t a = 0; a < agents.size(); ++a)
     {
         ASSERT_NE(GetAgentState(agents[a]).PathGeneration, 0u);
-        gridMap->ReserveCell(10 + static_cast<uint32>(a), 8, GetAgent(agents[a]).AgentId, Pathfinding::CellStamp::MovingBody,
+        gridMap->ReserveCell(10 + static_cast<uint32>(a), 8, AgentIdOf(agents[a]), Pathfinding::CellStamp::MovingBody,
                              0.0f, 1.0e6f);
     }
     constexpr int kSteps = 8;
@@ -2331,7 +2438,7 @@ TEST_F(NavCorridorTest, ResolvingABackOutThatPushesAFileMateAllocatesNothingAfte
     auto* backOut = agents[1].GetForWrite<Components::NavigationAgentState>();
     ASSERT_EQ(backOut->MakeWayLeg, startLeg);
     backOut->MakeWayStage = Components::NavigationMakeWayStage::ToAsideCell;
-    backOut->BlockedBy = GetAgent(agents[2]).AgentId;
+    backOut->BlockedBy = AgentIdOf(agents[2]);
     ClearMakeWay(agents[2]);
     {
         Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
@@ -2371,14 +2478,14 @@ TEST_F(NavCorridorTest, ACycleWithNoBackOutSearchesAtMostOnceARetryPeriod)
     for (int step = 0; step < kSteps; ++step)
     {
         const float32 currentTime = static_cast<float32>(step) * kDeltaTime;
-        SetContention(agents[0], 7.5f, 8.5f, 2, 0, 0);
-        SetContention(agents[1], 8.5f, 8.5f, 1, 0, 0);
+        SetContention(agents[0], 7.5f, 8.5f, AgentIdOf(agents[1]), 0, 0);
+        SetContention(agents[1], 8.5f, 8.5f, AgentIdOf(agents[0]), 0, 0);
         // The bodies stand in their cells and stamp them each step, as the movement does: a ring cell behind the
         // other agent is out of reach.
         for (ECS::Entity& agent : agents)
         {
             auto* state = agent.GetForWrite<Components::NavigationAgentState>();
-            StampNavigationAgentOccupancy(GetAgent(agent), *state, state->StepPosition, currentTime);
+            StampNavigationAgentOccupancy(agent.GetHandle(), GetAgent(agent), *state, state->StepPosition, currentTime);
         }
         ResolveRefusals(*world, *navWorld, kDeltaTime, currentTime);
         for (std::size_t a = 0; a < agents.size(); ++a)
@@ -2406,10 +2513,10 @@ TEST_F(NavCorridorTest, AnAgentThatMakesWayIsNeverACycleMember)
     std::vector<ECS::Entity> agents =
         CreateLegs({{7.5f, 7.5f, 13.5f, 7.5f}, {8.5f, 7.5f, 1.5f, 7.5f}}, false, src.NavMapIndex, src.NavMapGeneration);
     const uint32 aside = gridMap->CellIndex(7, 9);
-    SetContention(agents[0], 7.5f, 7.5f, 2, 2, aside);
-    SetContention(agents[1], 8.5f, 7.5f, 1, 0, 0);
+    SetContention(agents[0], 7.5f, 7.5f, AgentIdOf(agents[1]), AgentIdOf(agents[1]), aside);
+    SetContention(agents[1], 8.5f, 7.5f, AgentIdOf(agents[0]), 0, 0);
     ResolveRefusals(*world, *navWorld, kDeltaTime, 0.0f);
-    EXPECT_EQ(GetAgentState(agents[0]).MakeWayFor, 2u) << "the make-way for the second agent holds";
+    EXPECT_EQ(GetAgentState(agents[0]).MakeWayFor, AgentIdOf(agents[1])) << "the make-way for the second agent holds";
     EXPECT_EQ(GetAgentState(agents[0]).MakeWayCell, aside) << "the make-way keeps its cell";
     EXPECT_EQ(GetAgentState(agents[1]).MakeWayFor, 0u) << "the agent refused by one that makes way waits";
 }
@@ -2438,7 +2545,7 @@ TEST_F(NavCorridorTest, ABackOutWhoseFileMateHasNoFreeCellIsNotChosen)
     for (ECS::Entity& agent : agents)
     {
         ASSERT_NE(GetAgentState(agent).PathGeneration, 0u);
-        ids.push_back(GetAgent(agent).AgentId);
+        ids.push_back(AgentIdOf(agent));
     }
     const float32 xs[] = {7.5f, 6.5f, 8.5f, 9.5f};
     const uint32 blockers[] = {ids[2], ids[0], ids[0], ids[2]};
@@ -2472,11 +2579,11 @@ TEST_F(NavCorridorTest, ABodyThatRefusesALegOfABackOutIsPushedForTheSameAgent)
     NavigationPathfindingSystem pathSystem;
     pathSystem.Update(*world, kDeltaTime);
     world->ProcessCommands();
-    const uint32 passer = GetAgent(agents[0]).AgentId;
-    const uint32 yielder = GetAgent(agents[1]).AgentId;
-    const uint32 body = GetAgent(agents[2]).AgentId;
+    const uint32 passer = AgentIdOf(agents[0]);
+    const uint32 yielder = AgentIdOf(agents[1]);
+    const uint32 body = AgentIdOf(agents[2]);
     for (std::size_t a = 0; a < agents.size(); ++a)
-        gridMap->ReserveCell(7 + static_cast<uint32>(a), 8, GetAgent(agents[a]).AgentId, Pathfinding::CellStamp::MovingBody,
+        gridMap->ReserveCell(7 + static_cast<uint32>(a), 8, AgentIdOf(agents[a]), Pathfinding::CellStamp::MovingBody,
                              0.0f, 1.0e6f);
     SetContention(agents[0], 7.5f, 8.5f, yielder, 0, 0);
     // The yielder backs out east to (13, 9); its next leg is (9, 8), where the body stands.
@@ -2546,7 +2653,7 @@ TEST_F(NavCorridorTest, AWalkerWhoseRouteCrossesAnAgentWithNoDestinationGoesRoun
     auto* standing = agents[1].GetForWrite<Components::NavigationAgentState>();
     standing->HasDestination = false;
     standing->PathDirty = false;
-    gridMap->ReserveCell(8, 7, GetAgent(agents[1]).AgentId, Pathfinding::CellStamp::StandingBody, 0.0f, 1.0f);
+    gridMap->ReserveCell(8, 7, AgentIdOf(agents[1]), Pathfinding::CellStamp::StandingBody, 0.0f, 1.0f);
     for (uint32 x = 5; x <= 11; ++x)
         if (x != 8)
             gridMap->ReserveCell(x, 7, kOtherAgent, Pathfinding::CellStamp::Lookahead, 0.0f, 1.0e6f);
@@ -2591,7 +2698,7 @@ TEST_F(NavCorridorTest, AWalkerWhoseRouteCrossesAnAgentWithNoDestinationGoesRoun
     ExpectStandsAt(agents[0], 8.5f, 11.5f);
 }
 
-// A one-cell passage that holds an agent with no destination is not opened: a walker whose only way it is holds at
+// A one-cell passage that holds an agent that holds its place is not opened: a walker whose only way it is holds at
 // its cell's center (WaitFor) and solves again once a retry period. While it stands, the two discs do not overlap.
 TEST_F(NavCorridorTest, AWalkerThatStandsAtAnAgentWithNoDestinationInAOneCellPassageDoesNotOverlapIt)
 {
@@ -2611,6 +2718,7 @@ TEST_F(NavCorridorTest, AWalkerThatStandsAtAnAgentWithNoDestinationInAOneCellPas
     auto* standing = agents[1].GetForWrite<Components::NavigationAgentState>();
     standing->HasDestination = false;
     standing->PathDirty = false;
+    agents[1].GetForWrite<Components::NavigationAgent>()->GridBody = Components::NavigationGridBody::HoldsPlace;
     NavigationPathfindingSystem pathSystem;
     NavigationMovementSystem moveSystem;
     Mathematics::Vector3 was = PositionOf(SimulatedTransform(agents[0]));
@@ -2636,7 +2744,7 @@ TEST_F(NavCorridorTest, AWalkerThatStandsAtAnAgentWithNoDestinationInAOneCellPas
     EXPECT_GE(closestAtRest, 2.0f * kRadius) << "while the walker stands, the centers are " << closestAtRest << " m apart";
 }
 
-// A walker refused by an agent with no destination that holds a one-cell passage solves again once at the first
+// A walker refused by an agent that holds its place in a one-cell passage solves again once at the first
 // refusal, then again, at most once a retry period, while the refusal lasts. A refused walker has no velocity at
 // the end of the step; a solve shows as a new path generation in the step after the refusal.
 TEST_F(NavCorridorTest, AWalkerRefusedByAnAgentWithNoDestinationSolvesOnceAtTheFirstRefusalThenOnceAPeriod)
@@ -2659,6 +2767,7 @@ TEST_F(NavCorridorTest, AWalkerRefusedByAnAgentWithNoDestinationSolvesOnceAtTheF
     auto* standing = agents[1].GetForWrite<Components::NavigationAgentState>();
     standing->HasDestination = false;
     standing->PathDirty = false;
+    agents[1].GetForWrite<Components::NavigationAgent>()->GridBody = Components::NavigationGridBody::HoldsPlace;
     NavigationPathfindingSystem pathSystem;
     NavigationMovementSystem moveSystem;
     uint32 path = 0;
@@ -2832,7 +2941,6 @@ void NavCorridorTest::RunAWalkerAtTheEdgeOfAnArrivedAgentsCell(NavigationPathfin
         for (uint32 x = 0; x < kTestGridWidth; ++x)
             gridMap->SetCellBlocked(x, z, row && z != 8);
     ECS::Entity arrived = CreateAgent(8.46f, 8.46f, 8.5f, 8.5f, src.NavMapIndex, src.NavMapGeneration);
-    arrived.GetForWrite<Components::NavigationAgent>()->AgentId = 2;
     arrived.GetForWrite<Components::NavigationAgent>()->Radius = kRadius;
     for (int step = 0; step < 10 && GetAgentState(arrived).HasDestination; ++step)
     {
@@ -2848,9 +2956,9 @@ void NavCorridorTest::RunAWalkerAtTheEdgeOfAnArrivedAgentsCell(NavigationPathfin
     ASSERT_TRUE(gridMap->LocalToCell(restsAt, cellX, cellZ));
     ASSERT_TRUE(cellX == 8 && cellZ == 8) << "the arrived agent rests in cell " << cellX << "," << cellZ;
     const Pathfinding::CellReservation body = gridMap->GetCellReservation(8, 8);
-    ASSERT_TRUE(body.AgentId == 2 && body.Standing != 0) << "setup: the arrived agent's cell holds its standing stamp";
+    ASSERT_TRUE(body.AgentId == AgentIdOf(arrived) && body.Standing != 0)
+        << "setup: the arrived agent's cell holds its standing stamp";
     ECS::Entity walker = CreateAgent(7.9987f, walkerZ, destX, destZ, src.NavMapIndex, src.NavMapGeneration);
-    walker.GetForWrite<Components::NavigationAgent>()->AgentId = 1;
     walker.GetForWrite<Components::NavigationAgent>()->Radius = kRadius;
     const Mathematics::Vector3 start = PositionOf(SimulatedTransform(walker));
     ASSERT_TRUE(gridMap->LocalToCell(start, cellX, cellZ));
@@ -2952,7 +3060,6 @@ TEST_F(NavCorridorTest, AWalkerPastTheCornerOfAnAgentWithNoDestinationGoesRoundA
     auto* gridMap = NavigationService::TryGet()->GetGridMap({src.NavMapIndex, src.NavMapGeneration});
     ASSERT_NE(gridMap, nullptr);
     ECS::Entity standing = CreateAgent(8.46f, 8.46f, 8.5f, 8.5f, src.NavMapIndex, src.NavMapGeneration);
-    standing.GetForWrite<Components::NavigationAgent>()->AgentId = 2;
     standing.GetForWrite<Components::NavigationAgent>()->Radius = kRadius;
     for (int step = 0; step < 10 && GetAgentState(standing).HasDestination; ++step)
     {
@@ -2963,10 +3070,10 @@ TEST_F(NavCorridorTest, AWalkerPastTheCornerOfAnAgentWithNoDestinationGoesRoundA
     }
     ASSERT_FALSE(GetAgentState(standing).HasDestination) << "setup: the agent did not arrive";
     const Pathfinding::CellReservation body = gridMap->GetCellReservation(8, 8);
-    ASSERT_TRUE(body.AgentId == 2 && body.Standing != 0) << "setup: cell 8,8 holds the agent's standing stamp";
+    ASSERT_TRUE(body.AgentId == AgentIdOf(standing) && body.Standing != 0)
+        << "setup: cell 8,8 holds the agent's standing stamp";
     ASSERT_EQ(gridMap->GetCellReservation(7, 7).AgentId, 0u) << "setup: the side cell 7,7 is free";
     ECS::Entity walker = CreateAgent(7.5f, 8.5f, 9.5f, 6.5f, src.NavMapIndex, src.NavMapGeneration);
-    walker.GetForWrite<Components::NavigationAgent>()->AgentId = 1;
     walker.GetForWrite<Components::NavigationAgent>()->Radius = kRadius;
     uint32 firstX = 0;
     uint32 firstZ = 0;
@@ -3030,12 +3137,12 @@ TEST_F(NavCorridorTest, ABackOutEndsWhenTheOtherAgentHasGoneThroughTheLastCellOf
     NavigationPathfindingSystem pathSystem;
     pathSystem.Update(*world, kDeltaTime);
     world->ProcessCommands();
-    const uint32 passer = GetAgent(agents[0]).AgentId;
-    const uint32 yielder = GetAgent(agents[1]).AgentId;
+    const uint32 passer = AgentIdOf(agents[0]);
+    const uint32 yielder = AgentIdOf(agents[1]);
     ASSERT_NE(GetAgentState(agents[0]).PathGeneration, 0u);
     gridMap->ReserveCell(7, 8, passer, Pathfinding::CellStamp::MovingBody, 0.0f, 1.0e6f);
     gridMap->ReserveCell(6, 8, yielder, Pathfinding::CellStamp::MovingBody, 0.0f, 1.0e6f);
-    gridMap->ReserveCell(5, 9, GetAgent(agents[2]).AgentId, Pathfinding::CellStamp::MovingBody, 0.0f, 1.0e6f);
+    gridMap->ReserveCell(5, 9, AgentIdOf(agents[2]), Pathfinding::CellStamp::MovingBody, 0.0f, 1.0e6f);
     agents[0].GetForWrite<Components::NavigationAgentState>()->StepPosition = Mathematics::WorldPosition{7.5, 0.0, 8.5};
     agents[0].GetForWrite<Components::NavigationAgentState>()->BlockedBy = yielder;
     SetContention(agents[1], 6.5f, 8.5f, passer, 0, 0);
@@ -3075,7 +3182,7 @@ TEST_F(NavCorridorTest, AWalkerRefusedByAStampOfNoAgentStandsWhereItWasRefused)
         gridMap->SetCellBlocked(x, 8, x != 7);
     gridMap->ReserveCell(7, 8, kNoAgentId, Pathfinding::CellStamp::MovingBody, 0.0f, 1.0e6f);
     std::vector<ECS::Entity> agents = CreateLegs({{7.5f, 4.5f, 7.5f, 12.5f}}, false, src.NavMapIndex, src.NavMapGeneration);
-    ASSERT_NE(GetAgent(agents[0]).AgentId, kNoAgentId);
+    ASSERT_NE(AgentIdOf(agents[0]), kNoAgentId);
     agents[0].GetForWrite<Components::NavigationAgent>()->Radius = kRadius;
     NavigationPathfindingSystem pathSystem;
     NavigationMovementSystem moveSystem;
@@ -3115,7 +3222,7 @@ TEST_F(NavCorridorTest, AWalkerBesideABodyWithNoDestinationIsNotHeldForAWayOutTh
                                                  src.NavMapIndex, src.NavMapGeneration);
     for (ECS::Entity& agent : agents)
         agent.GetForWrite<Components::NavigationAgent>()->Radius = kRadius;
-    const uint32 body = GetAgent(agents[1]).AgentId;
+    const uint32 body = AgentIdOf(agents[1]);
     gridMap->ReserveCell(7, 8, body, Pathfinding::CellStamp::StandingBody, 0.0f, 1.0e6f);
     SetContention(agents[0], 8.5f, 8.5f, body, 0, 0);
     SetContention(agents[1], 7.614f, 8.5f, 0, 0, 0);
@@ -3144,7 +3251,7 @@ TEST_F(NavCorridorTest, AWalkerBesideABodyWithNoDestinationIsHeldForAWayOutIntoI
                                                  src.NavMapIndex, src.NavMapGeneration);
     for (ECS::Entity& agent : agents)
         agent.GetForWrite<Components::NavigationAgent>()->Radius = kRadius;
-    const uint32 body = GetAgent(agents[1]).AgentId;
+    const uint32 body = AgentIdOf(agents[1]);
     gridMap->ReserveCell(7, 8, body, Pathfinding::CellStamp::StandingBody, 0.0f, 1.0e6f);
     SetContention(agents[0], 8.5f, 8.5f, body, 0, 0);
     SetContention(agents[1], 7.614f, 8.5f, 0, 0, 0);
@@ -3179,7 +3286,7 @@ TEST_F(NavCorridorTest, AWalkerBesideABodyStandingOffItsCellCenterGoesRoundAndAr
     body.GetForWrite<Components::NavigationAgent>()->Radius = kRadius;
     ECS::Entity walker = CreateAgent(4.5f, 8.5f, 10.5f, 8.5f, src.NavMapIndex, src.NavMapGeneration);
     walker.GetForWrite<Components::NavigationAgent>()->Radius = kRadius;
-    const uint32 bodyId = GetAgent(body).AgentId;
+    const uint32 bodyId = AgentIdOf(body);
     bool refusedByBody = false;
     int heldSteps = 0;
     float32 closest = 1.0e6f;
@@ -3286,9 +3393,10 @@ TEST_F(NavCorridorTest, AWalkerIsReleasedWhenTheBodyMovesOffItsWayOutAndHeldAgai
                                                  src.NavMapIndex, src.NavMapGeneration);
     for (ECS::Entity& agent : agents)
         agent.GetForWrite<Components::NavigationAgent>()->Radius = kRadius;
-    const uint32 body = GetAgent(agents[1]).AgentId;
+    const uint32 body = AgentIdOf(agents[1]);
     const Mathematics::Vector3 walkerAt{8.5f, 0.0f, 8.5f};
     const Mathematics::Vector3 wayOut{7.5f, 0.0f, 8.5f};
+    agents[1].GetForWrite<Components::NavigationAgent>()->GridBody = Components::NavigationGridBody::HoldsPlace;
     ClearMakeWay(agents[0]);
     ClearMakeWay(agents[1]);
     StandBodyAt(*gridMap, agents[1], 7.614f, 8.5f, 7, 8);
@@ -3305,7 +3413,7 @@ TEST_F(NavCorridorTest, AWalkerIsReleasedWhenTheBodyMovesOffItsWayOutAndHeldAgai
     EXPECT_EQ(GetAgentState(agents[0]).WaitFor, body) << "the walker is not held when the body comes back";
 }
 
-// A dead end whose only way holds an agent with no destination: the walker it refuses holds (WaitFor) and walks
+// A dead end whose only way holds an agent that holds its place: the walker it refuses holds (WaitFor) and walks
 // back to its cell's center from the step of the refusal on. It does not stand a step with the two discs
 // overlapping, and it does not walk toward the body again when it solves its path again.
 TEST_F(NavCorridorTest, AWalkerHeldByAnAgentWithNoDestinationInADeadEndNeitherStandsInItNorWalksBackToIt)
@@ -3331,6 +3439,7 @@ TEST_F(NavCorridorTest, AWalkerHeldByAnAgentWithNoDestinationInADeadEndNeitherSt
     auto* standing = agents[1].GetForWrite<Components::NavigationAgentState>();
     standing->HasDestination = false;
     standing->PathDirty = false;
+    agents[1].GetForWrite<Components::NavigationAgent>()->GridBody = Components::NavigationGridBody::HoldsPlace;
     NavigationPathfindingSystem pathSystem;
     NavigationMovementSystem moveSystem;
     Mathematics::Vector3 was = PositionOf(SimulatedTransform(agents[0]));
@@ -3370,7 +3479,7 @@ TEST_F(NavCorridorTest, AWalkerHeldByAnAgentWithNoDestinationInADeadEndNeitherSt
     EXPECT_EQ(closerAgainAt, 0) << "the walker walked toward the body again at step " << closerAgainAt;
 }
 
-// A walker held by an agent with no destination in a one-cell passage gets a new order: the order ends the hold
+// A walker held by an agent that holds its place in a one-cell passage gets a new order: the order ends the hold
 // (WaitFor and LastBlockedBy are 0) before any system runs again.
 TEST_F(NavCorridorTest, ANewOrderEndsTheHoldOfAWalker)
 {
@@ -3388,6 +3497,7 @@ TEST_F(NavCorridorTest, ANewOrderEndsTheHoldOfAWalker)
     auto* standing = agents[1].GetForWrite<Components::NavigationAgentState>();
     standing->HasDestination = false;
     standing->PathDirty = false;
+    agents[1].GetForWrite<Components::NavigationAgent>()->GridBody = Components::NavigationGridBody::HoldsPlace;
     NavigationPathfindingSystem pathSystem;
     NavigationMovementSystem moveSystem;
     for (int step = 1; step <= 180 && GetAgentState(agents[0]).WaitFor == 0; ++step) // 3 s
@@ -3397,14 +3507,14 @@ TEST_F(NavCorridorTest, ANewOrderEndsTheHoldOfAWalker)
         moveSystem.Update(*world, kDeltaTime);
         world->ProcessCommands();
     }
-    ASSERT_EQ(GetAgentState(agents[0]).WaitFor, GetAgent(agents[1]).AgentId) << "setup: the walker is never held";
+    ASSERT_EQ(GetAgentState(agents[0]).WaitFor, AgentIdOf(agents[1])) << "setup: the walker is never held";
     ASSERT_TRUE(Navigation::SetDestination(*world, agents[0].GetHandle(), Mathematics::WorldPosition{7.5, 0.0, 2.5}));
     EXPECT_EQ(GetAgentState(agents[0]).WaitFor, 0u) << "the new order keeps the hold";
     EXPECT_EQ(GetAgentState(agents[0]).LastBlockedBy, 0u) << "the new order keeps the last blocker";
 }
 
 // A load in the middle of a hold (ClearMakeWay: WaitFor and LastBlockedBy at their defaults) in a one-cell passage
-// that holds an agent with no destination: the walker is held again and never rests with the discs overlapping.
+// that holds an agent that holds its place: the walker is held again and never rests with the discs overlapping.
 TEST_F(NavCorridorTest, AfterALoadInTheMiddleOfAHoldTheWalkerIsHeldAgainAndDoesNotRestInsideTheBody)
 {
     constexpr float32 kRadius = 0.45f;
@@ -3424,6 +3534,7 @@ TEST_F(NavCorridorTest, AfterALoadInTheMiddleOfAHoldTheWalkerIsHeldAgainAndDoesN
     auto* standing = agents[1].GetForWrite<Components::NavigationAgentState>();
     standing->HasDestination = false;
     standing->PathDirty = false;
+    agents[1].GetForWrite<Components::NavigationAgent>()->GridBody = Components::NavigationGridBody::HoldsPlace;
     NavigationPathfindingSystem pathSystem;
     NavigationMovementSystem moveSystem;
     Mathematics::Vector3 was = PositionOf(SimulatedTransform(agents[0]));
@@ -3482,7 +3593,7 @@ TEST_F(NavCorridorTest, AnAgentWhoseDestinationCellHoldsABackOutArrivesWhenTheBa
     world->ProcessCommands();
     // The holder backs out for that agent and holds at the end of a walk of six cells.
     const float32 holdUntil = 2.0f + 2.0f * 6.0f * gridMap->GetSettings().CellSize / GetAgent(agents[1]).Speed;
-    SetContention(agents[1], 8.5f, 8.5f, 0, GetAgent(agents[0]).AgentId, gridMap->CellIndex(8, 8));
+    SetContention(agents[1], 8.5f, 8.5f, 0, AgentIdOf(agents[0]), gridMap->CellIndex(8, 8));
     agents[1].GetForWrite<Components::NavigationAgentState>()->MakeWayVia = gridMap->CellIndex(9, 8);
     agents[1].GetForWrite<Components::NavigationAgentState>()->MakeWayUntil = holdUntil;
     NavigationMovementSystem moveSystem;
@@ -3519,10 +3630,10 @@ TEST_F(NavSystemIntegrationTest, ResolvingRefusalsSendsANewYielderOffTheCellOfAY
     auto passer = CreateAgent(2.5f, 2.5f, 14.5f, 2.5f, src.NavMapIndex, src.NavMapGeneration);
     auto earlier = CreateAgent(5.5f, 5.5f, 5.5f, 5.5f, src.NavMapIndex, src.NavMapGeneration);
     const uint32 taken = gridMap->CellIndex(7, 7);
-    SetContention(left, 7.5f, 8.5f, GetAgent(right).AgentId, 0, 0);
-    SetContention(right, 8.5f, 8.5f, GetAgent(left).AgentId, 0, 0);
+    SetContention(left, 7.5f, 8.5f, AgentIdOf(right), 0, 0);
+    SetContention(right, 8.5f, 8.5f, AgentIdOf(left), 0, 0);
     SetContention(passer, 2.5f, 2.5f, 0, 0, 0);
-    SetContention(earlier, 5.5f, 5.5f, 0, GetAgent(passer).AgentId, taken);
+    SetContention(earlier, 5.5f, 5.5f, 0, AgentIdOf(passer), taken);
     ResolveRefusals(*world, *navWorld, kDeltaTime, 0.0f);
     const Components::NavigationAgentState leftState = GetAgentState(left);
     const Components::NavigationAgentState rightState = GetAgentState(right);
@@ -3597,4 +3708,924 @@ void NavSystemIntegrationTest::RunAMakeWayMovedBehindTheWall(bool secondLeg)
         framesInAWall += gridMap->IsCellBlocked(x, z) ? 1 : 0;
     }
     EXPECT_EQ(framesInAWall, 0) << "frames the moved agent stood in a wall cell";
+}
+
+namespace
+{
+
+// A walker as a scene load adds it: its components with their authored values in one create, no
+// runtime state written by hand. A test orders it through Navigation::SetDestination.
+ECS::Entity AddWalkerAsASceneLoadDoes(ECS::World& world, float32 x, float32 z)
+{
+    Components::NavigationAgent agent{};
+    agent.Acceleration = 100.0f;
+    agent.StoppingDistance = 0.3f;
+    agent.Radius = 0.25f;
+    Components::Transform transform{};
+    transform.Position = Mathematics::WorldPosition{x, 0.0, z};
+    Components::WorldTransform worldTransform{};
+    worldTransform.Position = transform.Position;
+    ECS::Entity walker = world.Create(agent, transform, worldTransform);
+    world.ProcessCommands();
+    return walker;
+}
+
+// One simulation step of the path and movement systems.
+void StepNavigation(ECS::World& world, NavigationPathfindingSystem& pathSystem, NavigationMovementSystem& moveSystem)
+{
+    pathSystem.Update(world, kDeltaTime);
+    world.ProcessCommands();
+    moveSystem.Update(world, kDeltaTime);
+    world.ProcessCommands();
+}
+
+} // namespace
+
+// Two walkers that a scene load adds meet head-on at a one-cell door. Navigation gives each an id of its
+// own: each stamps its cell under its id, and one makes way for the other. Both arrive. The left walker
+// is the first entity of the world, so it holds slot 0.
+TEST_F(NavSystemIntegrationTest, WalkersThatASceneLoadAddsStampTheirCellsUnderIdsOfTheirOwnAndOneMakesWayAtADoor)
+{
+    ECS::Entity left = AddWalkerAsASceneLoadDoes(*world, 1.5f, 8.5f);
+    ASSERT_EQ(left.GetHandle().Index, 0u) << "setup: the left walker does not hold slot 0";
+    auto gridEntity = CreateGridSource();
+    auto src = GetGridSource(gridEntity);
+    auto* gridMap = NavigationService::TryGet()->GetGridMap({src.NavMapIndex, src.NavMapGeneration});
+    ASSERT_NE(gridMap, nullptr);
+    for (uint32 z = 0; z < kTestGridDepth; ++z)
+        if (z != 8)
+            gridMap->SetCellBlocked(8, z, true);
+    ECS::Entity right = AddWalkerAsASceneLoadDoes(*world, 14.5f, 8.5f);
+    ASSERT_TRUE(Navigation::SetDestination(*world, left.GetHandle(), Mathematics::WorldPosition{14.5, 0.0, 8.5}));
+    ASSERT_TRUE(Navigation::SetDestination(*world, right.GetHandle(), Mathematics::WorldPosition{1.5, 0.0, 8.5}));
+    NavigationPathfindingSystem pathSystem;
+    NavigationMovementSystem moveSystem;
+    for (int i = 0; i < 10 && (GetAgentState(left).CellReservationOwner == 0 ||
+                               GetAgentState(right).CellReservationOwner == 0); ++i)
+        StepNavigation(*world, pathSystem, moveSystem);
+    const uint32 leftId = GetAgentState(left).CellReservationOwner;
+    const uint32 rightId = GetAgentState(right).CellReservationOwner;
+    ASSERT_NE(leftId, 0u) << "the left walker stamps no cell";
+    ASSERT_NE(rightId, 0u) << "the right walker stamps no cell";
+    ASSERT_NE(leftId, rightId) << "the two walkers stamp their cells under one id";
+    uint32 x = 0, z = 0;
+    ASSERT_TRUE(gridMap->LocalToCell(PositionOf(SimulatedTransform(left)), x, z));
+    EXPECT_EQ(gridMap->GetCellReservation(x, z).AgentId, leftId) << "the left walker's cell holds its stamp";
+    ASSERT_TRUE(gridMap->LocalToCell(PositionOf(SimulatedTransform(right)), x, z));
+    EXPECT_EQ(gridMap->GetCellReservation(x, z).AgentId, rightId) << "the right walker's cell holds its stamp";
+
+    bool madeWay = false;
+    int sharedFrames = 0;
+    // 30 s; the free walk is about 4 s.
+    for (int i = 0; i < 1800 && (GetAgentState(left).HasDestination || GetAgentState(right).HasDestination); ++i)
+    {
+        StepNavigation(*world, pathSystem, moveSystem);
+        madeWay = madeWay || GetAgentState(left).MakeWayFor != 0 || GetAgentState(right).MakeWayFor != 0;
+        uint32 leftX = 0, leftZ = 0, rightX = 0, rightZ = 0;
+        ASSERT_TRUE(gridMap->LocalToCell(PositionOf(SimulatedTransform(left)), leftX, leftZ));
+        ASSERT_TRUE(gridMap->LocalToCell(PositionOf(SimulatedTransform(right)), rightX, rightZ));
+        sharedFrames += leftX == rightX && leftZ == rightZ ? 1 : 0;
+    }
+    EXPECT_TRUE(madeWay) << "neither walker made way for the other at the door";
+    EXPECT_EQ(sharedFrames, 0) << "frames in which the two walkers share a cell";
+    EXPECT_FALSE(GetAgentState(left).HasDestination) << "the left walker did not arrive in 30 s";
+    EXPECT_FALSE(GetAgentState(right).HasDestination) << "the right walker did not arrive in 30 s";
+    ExpectStandsAt(left, 14.5f, 8.5f);
+    ExpectStandsAt(right, 1.5f, 8.5f);
+}
+
+void NavSystemIntegrationTest::RunHeadOnThroughACorridorBetweenRooms(float32 leftDestX, float32 rightDestX)
+{
+    auto gridEntity = CreateGridSource();
+    auto src = GetGridSource(gridEntity);
+    auto* gridMap = NavigationService::TryGet()->GetGridMap({src.NavMapIndex, src.NavMapGeneration});
+    ASSERT_NE(gridMap, nullptr);
+    for (uint32 z = 0; z < kTestGridDepth; ++z)
+        for (uint32 x = 4; x <= 11; ++x)
+            gridMap->SetCellBlocked(x, z, z != 8);
+    ECS::Entity left = AddWalkerAsASceneLoadDoes(*world, 4.5f, 8.5f);
+    ECS::Entity right = AddWalkerAsASceneLoadDoes(*world, 11.5f, 8.5f);
+    ASSERT_TRUE(Navigation::SetDestination(*world, left.GetHandle(), Mathematics::WorldPosition{leftDestX, 0.0, 8.5}));
+    ASSERT_TRUE(Navigation::SetDestination(*world, right.GetHandle(), Mathematics::WorldPosition{rightDestX, 0.0, 8.5}));
+    NavigationPathfindingSystem pathSystem;
+    NavigationMovementSystem moveSystem;
+    bool madeWay = false;
+    int sharedFrames = 0;
+    int steps = 0;
+    // 30 s; the free walk is about 3 s.
+    for (; steps < 1800 && (GetAgentState(left).HasDestination || GetAgentState(right).HasDestination); ++steps)
+    {
+        StepNavigation(*world, pathSystem, moveSystem);
+        madeWay = madeWay || GetAgentState(left).MakeWayFor != 0 || GetAgentState(right).MakeWayFor != 0;
+        uint32 leftX = 0, leftZ = 0, rightX = 0, rightZ = 0;
+        ASSERT_TRUE(gridMap->LocalToCell(PositionOf(SimulatedTransform(left)), leftX, leftZ));
+        ASSERT_TRUE(gridMap->LocalToCell(PositionOf(SimulatedTransform(right)), rightX, rightZ));
+        sharedFrames += leftX == rightX && leftZ == rightZ ? 1 : 0;
+    }
+    RecordProperty("steps", steps);
+    RecordProperty("made_way", madeWay ? 1 : 0);
+    RecordProperty("frames_with_a_shared_cell", sharedFrames);
+    const Components::NavigationAgentState leftState = GetAgentState(left);
+    const Components::NavigationAgentState rightState = GetAgentState(right);
+    EXPECT_TRUE(madeWay) << "neither walker made way in the corridor; the left walker waits for " << leftState.WaitFor
+                         << ", the right walker for " << rightState.WaitFor;
+    EXPECT_EQ(sharedFrames, 0) << "frames in which the two walkers share a cell";
+    EXPECT_FALSE(leftState.HasDestination) << "the left walker did not arrive in 30 s; it stands at x="
+                                           << SimulatedTransform(left).GetPosition().X;
+    EXPECT_FALSE(rightState.HasDestination) << "the right walker did not arrive in 30 s; it stands at x="
+                                            << SimulatedTransform(right).GetPosition().X;
+    ExpectStandsAt(left, leftDestX, 8.5f);
+    ExpectStandsAt(right, rightDestX, 8.5f);
+}
+
+// Two walkers at the two end cells of a corridor one cell wide between two rooms, each ordered to the other's
+// cell, meet head-on. One backs out into its room and makes way. Both arrive.
+TEST_F(NavSystemIntegrationTest, WalkersOrderedToTheEndCellsOfACorridorBetweenRoomsMakeWayAndBothArrive)
+{
+    RunHeadOnThroughACorridorBetweenRooms(11.5f, 4.5f);
+}
+
+// The same corridor with each walker ordered one cell into the far room.
+TEST_F(NavSystemIntegrationTest, WalkersOrderedIntoTheRoomsBeyondACorridorMakeWayAndBothArrive)
+{
+    RunHeadOnThroughACorridorBetweenRooms(12.5f, 3.5f);
+}
+
+// The same corridor with each walker ordered three cells into the far room.
+TEST_F(NavSystemIntegrationTest, WalkersOrderedDeepIntoTheRoomsBeyondACorridorMakeWayAndBothArrive)
+{
+    RunHeadOnThroughACorridorBetweenRooms(14.5f, 1.5f);
+}
+
+// A walker that a scene load adds after another walker was destroyed stamps its cell under an id that no
+// live walker holds; the destroyed walker's cell is free and the live walker keeps its stamp.
+TEST_F(NavSystemIntegrationTest, AWalkerAddedAfterAnotherIsDestroyedStampsUnderAnIdThatNoLiveWalkerHolds)
+{
+    auto gridEntity = CreateGridSource();
+    auto src = GetGridSource(gridEntity);
+    auto* gridMap = NavigationService::TryGet()->GetGridMap({src.NavMapIndex, src.NavMapGeneration});
+    ASSERT_NE(gridMap, nullptr);
+    ECS::Entity destroyed = AddWalkerAsASceneLoadDoes(*world, 2.5f, 2.5f);
+    ECS::Entity kept = AddWalkerAsASceneLoadDoes(*world, 5.5f, 5.5f);
+    NavigationPathfindingSystem pathSystem;
+    NavigationMovementSystem moveSystem;
+    StepNavigation(*world, pathSystem, moveSystem);
+    const uint32 keptId = GetAgentState(kept).CellReservationOwner;
+    ASSERT_NE(keptId, 0u) << "setup: the kept walker stamps no cell";
+    ASSERT_NE(GetAgentState(destroyed).CellReservationOwner, 0u) << "setup: the destroyed walker stamps no cell";
+
+    destroyed.Destroy();
+    world->ProcessCommands();
+    EXPECT_EQ(gridMap->GetCellReservation(2, 2).AgentId, 0u) << "the destroyed walker's cell stays stamped";
+    ECS::Entity added = AddWalkerAsASceneLoadDoes(*world, 10.5f, 10.5f);
+    StepNavigation(*world, pathSystem, moveSystem);
+    const uint32 addedId = GetAgentState(added).CellReservationOwner;
+    EXPECT_NE(addedId, 0u) << "the added walker stamps no cell";
+    EXPECT_NE(addedId, keptId) << "the added walker stamps under the id of a live walker";
+    EXPECT_EQ(gridMap->GetCellReservation(10, 10).AgentId, addedId) << "the added walker's cell holds its stamp";
+    EXPECT_EQ(gridMap->GetCellReservation(5, 5).AgentId, keptId) << "the live walker's cell holds its stamp";
+}
+
+// Play ends with a restore of the snapshot taken when it started. After the restore and the new bake, each
+// walker stamps its cell under the id it had before, and the two ids differ.
+TEST_F(NavSystemIntegrationTest, AfterAWorldSnapshotRestoreEachWalkerStampsUnderTheIdItHadBefore)
+{
+    auto gridEntity = CreateGridSource();
+    ECS::Entity first = AddWalkerAsASceneLoadDoes(*world, 2.5f, 2.5f);
+    ECS::Entity second = AddWalkerAsASceneLoadDoes(*world, 5.5f, 5.5f);
+    NavigationPathfindingSystem pathSystem;
+    NavigationMovementSystem moveSystem;
+    StepNavigation(*world, pathSystem, moveSystem);
+    const uint32 firstId = GetAgentState(first).CellReservationOwner;
+    const uint32 secondId = GetAgentState(second).CellReservationOwner;
+    ASSERT_NE(firstId, 0u) << "setup: the first walker stamps no cell";
+    ASSERT_NE(secondId, 0u) << "setup: the second walker stamps no cell";
+    ASSERT_NE(firstId, secondId) << "setup: the two walkers stamp under one id";
+
+    const auto snapshot = world->SerializeWorld();
+    world->DeserializeWorld(snapshot);
+    world->ProcessCommands();
+    Testing::BakeSurfaces(*world);
+    auto src = GetGridSource(gridEntity);
+    auto* gridMap = NavigationService::TryGet()->GetGridMap({src.NavMapIndex, src.NavMapGeneration});
+    ASSERT_NE(gridMap, nullptr) << "the restored surface did not bake again";
+    StepNavigation(*world, pathSystem, moveSystem);
+    EXPECT_EQ(gridMap->GetCellReservation(2, 2).AgentId, firstId) << "the first walker's id after the restore";
+    EXPECT_EQ(gridMap->GetCellReservation(5, 5).AgentId, secondId) << "the second walker's id after the restore";
+}
+
+NavCorridorTest::NoOrderOutcome NavCorridorTest::RunPastWalkersWithNoOrder(const NoOrderCase& noOrderCase)
+{
+    NoOrderOutcome outcome;
+    auto gridEntity = CreateGridSource();
+    auto src = GetGridSource(gridEntity);
+    auto* gridMap = NavigationService::TryGet()->GetGridMap({src.NavMapIndex, src.NavMapGeneration});
+    EXPECT_NE(gridMap, nullptr);
+    if (!gridMap)
+        return outcome;
+    for (uint32 z = 0; z < kTestGridDepth; ++z)
+        for (uint32 x = 0; x < kTestGridWidth; ++x)
+            gridMap->SetCellBlocked(x, z, !noOrderCase.IsOpen(x, z));
+    std::vector<Leg> legs{noOrderCase.Walker};
+    legs.insert(legs.end(), noOrderCase.Standers.begin(), noOrderCase.Standers.end());
+    std::vector<ECS::Entity> agents = CreateLegs(legs, false, src.NavMapIndex, src.NavMapGeneration);
+    for (ECS::Entity& agent : agents)
+        agent.GetForWrite<Components::NavigationAgent>()->Radius = noOrderCase.Radius;
+    agents[0].GetForWrite<Components::NavigationAgent>()->GridBody = noOrderCase.WalkerGridBody;
+    for (std::size_t a = 1; a < agents.size(); ++a)
+    {
+        agents[a].GetForWrite<Components::NavigationAgent>()->GridBody = noOrderCase.GridBody;
+        auto* state = agents[a].GetForWrite<Components::NavigationAgentState>();
+        state->HasDestination = false;
+        state->PathDirty = false;
+        state->Status = noOrderCase.Arrived ? Pathfinding::PathStatus::Complete : Pathfinding::PathStatus::Invalid;
+    }
+    const Navigation::AgentState standing = noOrderCase.Arrived ? Navigation::AgentState::Arrived : Navigation::AgentState::Idle;
+    std::vector<uint32> wasFor(agents.size(), 0);
+    std::vector<uint32> cells(agents.size(), 0);
+    float32 standerRetryTime = 0.0f;
+    uint32 walkerPath = 0;
+    NavigationPathfindingSystem pathSystem;
+    NavigationMovementSystem moveSystem;
+    int settledSteps = 0;
+    for (int step = 1; step <= 1800 && settledSteps < 60; ++step) // 30 s
+    {
+        StepNavigation(*world, pathSystem, moveSystem);
+        bool settled = !GetAgentState(agents[0]).HasDestination;
+        bool shared = false;
+        bool inWall = false;
+        bool forbidden = false;
+        for (std::size_t a = 0; a < agents.size(); ++a)
+        {
+            uint32 x = 0;
+            uint32 z = 0;
+            const bool onGrid = gridMap->LocalToCell(PositionOf(SimulatedTransform(agents[a])), x, z);
+            cells[a] = onGrid ? gridMap->CellIndex(x, z) : kTestGridWidth * kTestGridDepth;
+            inWall = inWall || !onGrid || !noOrderCase.IsOpen(x, z);
+            forbidden = forbidden || (a > 0 && static_cast<int32>(x) == noOrderCase.ForbiddenX &&
+                                      static_cast<int32>(z) == noOrderCase.ForbiddenZ);
+            for (std::size_t b = 0; b < a; ++b)
+                shared = shared || cells[a] == cells[b];
+            const Components::NavigationAgentState state = GetAgentState(agents[a]);
+            if (state.MakeWayFor != 0 && state.MakeWayFor != wasFor[a])
+                ++outcome.MakeWays;
+            wasFor[a] = state.MakeWayFor;
+            outcome.DeepestDepth = std::max(outcome.DeepestDepth, static_cast<int>(state.MakeWayDepth));
+            if (a == 0)
+            {
+                outcome.WalkerSolves += walkerPath != 0 && state.PathGeneration != walkerPath ? 1 : 0;
+                walkerPath = state.PathGeneration;
+                continue;
+            }
+            outcome.StatusChanges += Navigation::GetStatus(*world, agents[a].GetHandle()).State != standing ? 1 : 0;
+            settled = settled && state.MakeWayFor == 0 && state.MakeWayDepth == 0;
+            if (a == 1)
+            {
+                outcome.StanderSearches += state.BlockedRetryTime != standerRetryTime ? 1 : 0;
+                standerRetryTime = state.BlockedRetryTime;
+            }
+        }
+        outcome.SharedFrames += shared ? 1 : 0;
+        outcome.WallFrames += inWall ? 1 : 0;
+        outcome.ForbiddenFrames += forbidden ? 1 : 0;
+        settledSteps = settled ? settledSteps + 1 : 0;
+    }
+    outcome.Arrived = !GetAgentState(agents[0]).HasDestination;
+    outcome.WalkerEnd = Navigation::GetStatus(*world, agents[0].GetHandle());
+    for (std::size_t a = 1; a < agents.size(); ++a)
+    {
+        outcome.StanderYaws.push_back(GetAgentState(agents[a]).StepYaw);
+        ExpectStandsAt(agents[a], noOrderCase.Standers[a - 1].X, noOrderCase.Standers[a - 1].Z);
+    }
+    RecordProperty("arrived", outcome.Arrived ? 1 : 0);
+    RecordProperty("make_ways", outcome.MakeWays);
+    RecordProperty("deepest_make_way_depth", outcome.DeepestDepth);
+    RecordProperty("frames_with_a_shared_cell", outcome.SharedFrames);
+    RecordProperty("frames_in_a_wall", outcome.WallFrames);
+    RecordProperty("stander_searches", outcome.StanderSearches);
+    RecordProperty("path_solves", outcome.WalkerSolves);
+    RecordProperty("walker_x_mm", static_cast<int>(SimulatedTransform(agents[0]).GetPosition().X * 1000.0));
+    RecordProperty("walker_z_mm", static_cast<int>(SimulatedTransform(agents[0]).GetPosition().Z * 1000.0));
+    return outcome;
+}
+
+namespace
+{
+
+// A wall along z=8 with one open cell, (7, 8): a door one cell wide.
+bool IsOpenBesideADoor(uint32 x, uint32 z)
+{
+    return z != 8 || x == 7;
+}
+
+} // namespace
+
+// A walker with no order, idle or arrived, stands in a one-cell door. For a walker ordered through the door, it
+// steps into the room off the walker's line; the walker goes through, and it walks back to its cell and its
+// facing. Its status does not change.
+TEST_F(NavCorridorTest, AWalkerWithNoOrderInADoorStepsAsideAndWalksBackToItsCellAndFacing)
+{
+    NoOrderCase door;
+    door.IsOpen = IsOpenBesideADoor;
+    door.Walker = {7.5f, 4.5f, 7.5f, 12.5f};
+    door.Standers = {{7.5f, 8.5f, 7.5f, 8.5f}};
+    door.Radius = 0.45f;
+    for (const bool arrived : {false, true})
+    {
+        SCOPED_TRACE(arrived ? "arrived" : "idle");
+        door.Arrived = arrived;
+        const NoOrderOutcome outcome = RunPastWalkersWithNoOrder(door);
+        EXPECT_TRUE(outcome.Arrived) << "the walker did not get through the door";
+        EXPECT_GE(outcome.MakeWays, 1) << "the walker in the door did not make way";
+        ASSERT_EQ(outcome.StanderYaws.size(), 1u);
+        EXPECT_LE(std::abs(Mathematics::SignedAngleDifference(outcome.StanderYaws[0], 0.0f)), 1.0e-3f)
+            << "the walker in the door faces yaw " << outcome.StanderYaws[0] << ", not the facing it had";
+        EXPECT_EQ(outcome.StatusChanges, 0) << "steps in which the status of the walker in the door changed";
+        EXPECT_EQ(outcome.SharedFrames, 0) << "frames in which the two walkers share a cell";
+        TearDown();
+        SetUp();
+    }
+}
+
+// The same door, with Grid Body Holds Place on the walker in the door: it never moves, and the walker waits for 30 s
+// and reads why.
+TEST_F(NavCorridorTest, AWalkerWithNoOrderThatHoldsItsPlaceIsNeverMoved)
+{
+    NoOrderCase door;
+    door.IsOpen = IsOpenBesideADoor;
+    door.Walker = {7.5f, 4.5f, 7.5f, 12.5f};
+    door.Standers = {{7.5f, 8.5f, 7.5f, 8.5f}};
+    door.Radius = 0.45f;
+    door.GridBody = Components::NavigationGridBody::HoldsPlace;
+    const NoOrderOutcome outcome = RunPastWalkersWithNoOrder(door);
+    EXPECT_FALSE(outcome.Arrived) << "the walker got through a door that a walker that holds its place stands in";
+    EXPECT_EQ(outcome.WalkerEnd.State, Navigation::AgentState::Waiting);
+    EXPECT_EQ(outcome.WalkerEnd.Reason, Navigation::StatusReason::BlockedByAgent);
+    EXPECT_EQ(outcome.MakeWays, 0) << "make-ways at a door held by a walker that holds its place";
+    EXPECT_EQ(outcome.SharedFrames, 0) << "frames in which the two walkers share a cell";
+}
+
+// The same door, with Grid Body No Cells on the walker in the door: the walker walks through it and arrives, and
+// no walker makes way.
+TEST_F(NavCorridorTest, AnAgentWalksThroughAnAgentWithNoCells)
+{
+    NoOrderCase door;
+    door.IsOpen = IsOpenBesideADoor;
+    door.Walker = {7.5f, 4.5f, 7.5f, 12.5f};
+    door.Standers = {{7.5f, 8.5f, 7.5f, 8.5f}};
+    door.Radius = 0.45f;
+    door.GridBody = Components::NavigationGridBody::NoCells;
+    const NoOrderOutcome outcome = RunPastWalkersWithNoOrder(door);
+    EXPECT_TRUE(outcome.Arrived) << "the walker did not get through a door that a walker with no cells stands in";
+    EXPECT_EQ(outcome.MakeWays, 0) << "make-ways at a door that only a walker with no cells stands in";
+}
+
+// The same door, with Grid Body No Cells on the walker with the order: the walker in the door steps aside for it as
+// for any walker and walks back to its cell, and the walker arrives.
+TEST_F(NavCorridorTest, AWalkerWithNoOrderInADoorStepsAsideForAWalkerWithNoCells)
+{
+    NoOrderCase door;
+    door.IsOpen = IsOpenBesideADoor;
+    door.Walker = {7.5f, 4.5f, 7.5f, 12.5f};
+    door.Standers = {{7.5f, 8.5f, 7.5f, 8.5f}};
+    door.Radius = 0.45f;
+    door.WalkerGridBody = Components::NavigationGridBody::NoCells;
+    const NoOrderOutcome outcome = RunPastWalkersWithNoOrder(door);
+    EXPECT_TRUE(outcome.Arrived) << "the walker with no cells did not get through the door";
+    EXPECT_GE(outcome.MakeWays, 1) << "the walker in the door did not make way";
+}
+
+void NavCorridorTest::RunAMakeWaySetToNoCells(const std::vector<Leg>& legs, std::size_t ordered)
+{
+    auto gridEntity = CreateGridSource();
+    auto src = GetGridSource(gridEntity);
+    auto* gridMap = NavigationService::TryGet()->GetGridMap({src.NavMapIndex, src.NavMapGeneration});
+    ASSERT_NE(gridMap, nullptr);
+    for (uint32 z = 0; z < kTestGridDepth; ++z)
+        for (uint32 x = 0; x < kTestGridWidth; ++x)
+            gridMap->SetCellBlocked(x, z, !IsOpenBesideADoor(x, z));
+    std::vector<ECS::Entity> agents = CreateLegs(legs, false, src.NavMapIndex, src.NavMapGeneration);
+    for (std::size_t a = 0; a < agents.size(); ++a)
+    {
+        agents[a].GetForWrite<Components::NavigationAgent>()->Radius = 0.45f;
+        if (a < ordered)
+            continue;
+        auto* state = agents[a].GetForWrite<Components::NavigationAgentState>();
+        state->HasDestination = false;
+        state->PathDirty = false;
+        state->Status = Pathfinding::PathStatus::Invalid;
+    }
+    NavigationPathfindingSystem pathSystem;
+    NavigationMovementSystem moveSystem;
+    bool switched = false;
+    int settledSteps = 0;
+    for (int step = 1; step <= 1800 && settledSteps < 60; ++step) // 30 s
+    {
+        StepNavigation(*world, pathSystem, moveSystem);
+        bool settled = switched;
+        for (ECS::Entity& agent : agents)
+        {
+            const Components::NavigationAgentState state = GetAgentState(agent);
+            if (!switched && state.MakeWayFor != 0)
+            {
+                agent.GetForWrite<Components::NavigationAgent>()->GridBody = Components::NavigationGridBody::NoCells;
+                switched = true;
+            }
+            settled = settled && !state.HasDestination && state.MakeWayFor == 0 && state.MakeWayDepth == 0;
+        }
+        settledSteps = settled ? settledSteps + 1 : 0;
+    }
+    ASSERT_TRUE(switched) << "no walker made way";
+    for (std::size_t a = 0; a < agents.size(); ++a)
+    {
+        SCOPED_TRACE("walker " + std::to_string(a));
+        EXPECT_EQ(GetAgentState(agents[a]).MakeWayFor, 0u) << "the walker still makes way";
+        ExpectStandsAt(agents[a], legs[a].DestX, legs[a].DestZ);
+    }
+}
+
+// A walker that makes way at a door is set to Grid Body No Cells: it ends the make-way. With an order it goes on to
+// its destination; with no order it walks back to its cell.
+TEST_F(NavCorridorTest, AWalkerSetToNoCellsWhileItMakesWayEndsTheMakeWay)
+{
+    {
+        SCOPED_TRACE("with an order");
+        RunAMakeWaySetToNoCells({{7.5f, 4.5f, 7.5f, 12.5f}, {7.5f, 12.5f, 7.5f, 4.5f}}, 2);
+    }
+    TearDown();
+    SetUp();
+    {
+        SCOPED_TRACE("with no order");
+        RunAMakeWaySetToNoCells({{7.5f, 4.5f, 7.5f, 12.5f}, {7.5f, 8.5f, 7.5f, 8.5f}}, 1);
+    }
+}
+
+// A walker that holds its place in a one-cell door holds a walker with an order (WaitFor). A game then sets it to
+// Grid Body No Cells: the walker goes through the door, and the walker in the door makes no way and stays on its cell.
+TEST_F(NavCorridorTest, AWalkerInADoorSetToNoCellsWhileAWalkerWaitsForItLetsThatWalkerThrough)
+{
+    auto gridEntity = CreateGridSource();
+    auto src = GetGridSource(gridEntity);
+    auto* gridMap = NavigationService::TryGet()->GetGridMap({src.NavMapIndex, src.NavMapGeneration});
+    ASSERT_NE(gridMap, nullptr);
+    for (uint32 z = 0; z < kTestGridDepth; ++z)
+        for (uint32 x = 0; x < kTestGridWidth; ++x)
+            gridMap->SetCellBlocked(x, z, !IsOpenBesideADoor(x, z));
+    std::vector<ECS::Entity> agents =
+        CreateLegs({{7.5f, 4.5f, 7.5f, 12.5f}, {7.5f, 8.5f, 7.5f, 8.5f}}, false, src.NavMapIndex, src.NavMapGeneration);
+    for (ECS::Entity& agent : agents)
+        agent.GetForWrite<Components::NavigationAgent>()->Radius = 0.45f;
+    auto* standing = agents[1].GetForWrite<Components::NavigationAgentState>();
+    standing->HasDestination = false;
+    standing->PathDirty = false;
+    standing->Status = Pathfinding::PathStatus::Invalid;
+    agents[1].GetForWrite<Components::NavigationAgent>()->GridBody = Components::NavigationGridBody::HoldsPlace;
+    NavigationPathfindingSystem pathSystem;
+    NavigationMovementSystem moveSystem;
+    for (int step = 1; step <= 180 && GetAgentState(agents[0]).WaitFor == 0; ++step) // 3 s
+        StepNavigation(*world, pathSystem, moveSystem);
+    ASSERT_EQ(GetAgentState(agents[0]).WaitFor, AgentIdOf(agents[1])) << "setup: the walker is never held";
+
+    agents[1].GetForWrite<Components::NavigationAgent>()->GridBody = Components::NavigationGridBody::NoCells;
+    int makeWays = 0;
+    uint32 wasFor = 0;
+    for (int step = 1; step <= 600 && GetAgentState(agents[0]).HasDestination; ++step) // 10 s
+    {
+        StepNavigation(*world, pathSystem, moveSystem);
+        const uint32 makeWayFor = GetAgentState(agents[1]).MakeWayFor;
+        makeWays += makeWayFor != 0 && makeWayFor != wasFor ? 1 : 0;
+        wasFor = makeWayFor;
+    }
+    EXPECT_FALSE(GetAgentState(agents[0]).HasDestination) << "the walker did not get through the door";
+    ExpectStandsAt(agents[0], 7.5f, 12.5f);
+    EXPECT_EQ(makeWays, 0) << "make-ways of the walker set to No Cells";
+    ExpectStandsAt(agents[1], 7.5f, 8.5f);
+}
+
+// A walker with no order makes way at a one-cell door on the grid, and a game then sets its Surface to a mesh
+// surface over the same ground: the make-way ends, and the walker stands where it was for the next 3 s.
+TEST_F(NavCorridorTest, AWalkerMovedToAMeshSurfaceWhileItMakesWayEndsTheMakeWayWhereItStands)
+{
+    auto gridEntity = CreateGridSource();
+    auto meshEntity = Testing::CreateFlatMeshSurface(*world, 16.0f);
+    auto src = GetGridSource(gridEntity);
+    auto* gridMap = NavigationService::TryGet()->GetGridMap({src.NavMapIndex, src.NavMapGeneration});
+    ASSERT_NE(gridMap, nullptr);
+    for (uint32 z = 0; z < kTestGridDepth; ++z)
+        for (uint32 x = 0; x < kTestGridWidth; ++x)
+            gridMap->SetCellBlocked(x, z, !IsOpenBesideADoor(x, z));
+    std::vector<ECS::Entity> agents =
+        CreateLegs({{7.5f, 4.5f, 7.5f, 12.5f}, {7.5f, 8.5f, 7.5f, 8.5f}}, false, src.NavMapIndex, src.NavMapGeneration);
+    constexpr float32 kRadius = 0.45f;
+    for (ECS::Entity& agent : agents)
+    {
+        auto* config = agent.GetForWrite<Components::NavigationAgent>();
+        config->Radius = kRadius;
+        config->Surface = gridEntity.GetHandle();
+    }
+    auto* standing = agents[1].GetForWrite<Components::NavigationAgentState>();
+    standing->HasDestination = false;
+    standing->PathDirty = false;
+    standing->Status = Pathfinding::PathStatus::Invalid;
+    NavigationPathfindingSystem pathSystem;
+    NavigationMovementSystem moveSystem;
+    for (int step = 1; step <= 600 && GetAgentState(agents[1]).MakeWayFor == 0; ++step) // 10 s
+        StepNavigation(*world, pathSystem, moveSystem);
+    ASSERT_NE(GetAgentState(agents[1]).MakeWayFor, 0u) << "setup: the walker in the door never made way";
+
+    const Mathematics::WorldPosition place = Testing::SimulatedPosition(agents[1]);
+    agents[1].GetForWrite<Components::NavigationAgent>()->Surface = meshEntity.GetHandle();
+    float64 farthest = 0.0;
+    for (int step = 1; step <= 180; ++step) // 3 s
+    {
+        StepNavigation(*world, pathSystem, moveSystem);
+        farthest = std::max(farthest, Testing::DistanceAcross(Testing::SimulatedPosition(agents[1]), place));
+    }
+    RecordProperty("farthest_mm", static_cast<int>(farthest * 1000.0));
+    EXPECT_EQ(GetAgentState(agents[1]).MakeWayFor, 0u) << "the walker still makes way";
+    EXPECT_EQ(GetAgentState(agents[1]).MakeWayDepth, 0) << "the walker still has a home";
+    EXPECT_LE(farthest, kRadius) << "the walker walked away from where it stood";
+}
+
+// A walker with no cells, standing or walking, holds no grid cell.
+TEST_F(NavSystemIntegrationTest, AnAgentWithNoCellsStampsNothing)
+{
+    auto gridEntity = CreateGridSource();
+    auto src = GetGridSource(gridEntity);
+    auto* gridMap = NavigationService::TryGet()->GetGridMap({src.NavMapIndex, src.NavMapGeneration});
+    ASSERT_NE(gridMap, nullptr);
+    auto walking = CreateAgent(1.5f, 4.5f, 14.5f, 4.5f, src.NavMapIndex, src.NavMapGeneration);
+    auto standing = CreateAgent(7.5f, 10.5f, 7.5f, 10.5f, src.NavMapIndex, src.NavMapGeneration);
+    standing.GetForWrite<Components::NavigationAgentState>()->HasDestination = false;
+    for (ECS::Entity* agent : {&walking, &standing})
+        agent->GetForWrite<Components::NavigationAgent>()->GridBody = Components::NavigationGridBody::NoCells;
+
+    NavigationPathfindingSystem pathSystem;
+    NavigationMovementSystem moveSystem;
+    for (int step = 0; step < 30; ++step)
+        StepNavigation(*world, pathSystem, moveSystem);
+
+    EXPECT_TRUE(GetAgentState(walking).HasDestination) << "the walking agent arrived before the check";
+    for (ECS::Entity* agent : {&walking, &standing})
+    {
+        EXPECT_FALSE(GridHasReservationFor(*gridMap, AgentIdOf(*agent)));
+        EXPECT_EQ(GetAgentState(*agent).CellReservationOwner, 0u);
+    }
+}
+
+// A standing walker that holds its cell is set to No Cells: its cell is free after the next step.
+TEST_F(NavSystemIntegrationTest, SwitchingToNoCellsFreesTheCellsAtTheNextStep)
+{
+    auto gridEntity = CreateGridSource();
+    auto src = GetGridSource(gridEntity);
+    auto* gridMap = NavigationService::TryGet()->GetGridMap({src.NavMapIndex, src.NavMapGeneration});
+    ASSERT_NE(gridMap, nullptr);
+    auto agent = CreateAgent(7.5f, 7.5f, 7.5f, 7.5f, src.NavMapIndex, src.NavMapGeneration);
+    agent.GetForWrite<Components::NavigationAgentState>()->HasDestination = false;
+    NavigationPathfindingSystem pathSystem;
+    NavigationMovementSystem moveSystem;
+    StepNavigation(*world, pathSystem, moveSystem);
+    ASSERT_EQ(gridMap->GetCellReservation(7, 7).AgentId, AgentIdOf(agent)) << "the walker holds no cell before the switch";
+
+    agent.GetForWrite<Components::NavigationAgent>()->GridBody = Components::NavigationGridBody::NoCells;
+    StepNavigation(*world, pathSystem, moveSystem);
+    EXPECT_FALSE(GridHasReservationFor(*gridMap, AgentIdOf(agent)));
+}
+
+namespace
+{
+
+// The cells on row z=8 east of the cell `bodyX` that the agent `id` holds.
+int CellsHeldEastOfBody(const Pathfinding::GridMap& grid, uint32 id, uint32 bodyX)
+{
+    int cells = 0;
+    for (uint32 x = bodyX + 1; x < kTestGridWidth; ++x)
+        cells += grid.GetCellReservation(x, 8).AgentId == id ? 1 : 0;
+    return cells;
+}
+
+} // namespace
+
+// A game retires the path of a walker that walks east along row z=8: it keeps the destination and sets PathDirty
+// false and Status Invalid. At the next step the walker holds its body cell and no lookahead cell.
+TEST_F(NavSystemIntegrationTest, AWalkerWhosePathAGameRetiredDropsItsLookaheadAtTheNextStep)
+{
+    auto gridEntity = CreateGridSource();
+    auto src = GetGridSource(gridEntity);
+    auto* gridMap = NavigationService::TryGet()->GetGridMap({src.NavMapIndex, src.NavMapGeneration});
+    ASSERT_NE(gridMap, nullptr);
+    auto walker = CreateAgent(1.5f, 8.5f, 14.5f, 8.5f, src.NavMapIndex, src.NavMapGeneration);
+    NavigationPathfindingSystem pathSystem;
+    NavigationMovementSystem moveSystem;
+    for (int step = 0; step < 30; ++step)
+        StepNavigation(*world, pathSystem, moveSystem);
+    const uint32 id = AgentIdOf(walker);
+    uint32 bodyX = 0;
+    uint32 bodyZ = 0;
+    ASSERT_TRUE(gridMap->LocalToCell(PositionOf(SimulatedTransform(walker)), bodyX, bodyZ));
+    ASSERT_GT(CellsHeldEastOfBody(*gridMap, id, bodyX), 0) << "the walker holds no lookahead cell ahead of it";
+
+    auto* state = walker.GetForWrite<Components::NavigationAgentState>();
+    state->PathDirty = false;
+    state->Status = Pathfinding::PathStatus::Invalid;
+    StepNavigation(*world, pathSystem, moveSystem);
+    ASSERT_TRUE(gridMap->LocalToCell(PositionOf(SimulatedTransform(walker)), bodyX, bodyZ));
+    EXPECT_EQ(CellsHeldEastOfBody(*gridMap, id, bodyX), 0) << "lookahead cells of the retired path";
+    EXPECT_EQ(gridMap->GetCellReservation(bodyX, bodyZ).AgentId, id) << "the walker holds no body cell";
+}
+
+// Three walkers with no order stand in a row in a corridor one cell wide. A walker ordered through the corridor
+// arrives: the first backs out of the corridor and pushes the other two, each to a free cell of its own, and all
+// three walk back to their cells.
+TEST_F(NavCorridorTest, ARowOfThreeWalkersWithNoOrderInACorridorLetsAWalkerThroughAndAllWalkBack)
+{
+    NoOrderCase row;
+    row.IsOpen = [](uint32 x, uint32 z) { return IsOpen(Shape::OpenEnds, x, z); };
+    row.Walker = {1.5f, 8.5f, 14.5f, 8.5f};
+    row.Standers = {{6.5f, 8.5f, 6.5f, 8.5f}, {7.5f, 8.5f, 7.5f, 8.5f}, {8.5f, 8.5f, 8.5f, 8.5f}};
+    row.Radius = kCorridorAgentRadius;
+    const NoOrderOutcome outcome = RunPastWalkersWithNoOrder(row);
+    EXPECT_TRUE(outcome.Arrived) << "the walker did not get through the corridor";
+    EXPECT_EQ(outcome.SharedFrames, 0) << "frames in which two walkers share a cell";
+    EXPECT_EQ(outcome.WallFrames, 0) << "frames in which a walker stands in a wall cell";
+    EXPECT_LE(outcome.MakeWays, 6) << "make-ways of all kinds";
+}
+
+// Two arrived walkers stand on the two end cells of a corridor one cell wide between two rooms. A walker ordered
+// from room to room arrives, both walk back to their end cells, and no make-way is deeper than 2.
+TEST_F(NavCorridorTest, AWalkerThroughACorridorWithArrivedWalkersOnBothEndCellsArrivesAndBothWalkBack)
+{
+    NoOrderCase ends;
+    ends.IsOpen = [](uint32 x, uint32 z) { return z == 8 || x <= 3 || x >= 12; };
+    ends.Walker = {1.5f, 8.5f, 14.5f, 8.5f};
+    ends.Standers = {{4.5f, 8.5f, 4.5f, 8.5f}, {11.5f, 8.5f, 11.5f, 8.5f}};
+    ends.Radius = kCorridorAgentRadius;
+    ends.Arrived = true;
+    const NoOrderOutcome outcome = RunPastWalkersWithNoOrder(ends);
+    EXPECT_TRUE(outcome.Arrived) << "the walker did not get through the corridor";
+    EXPECT_EQ(outcome.SharedFrames, 0) << "frames in which two walkers share a cell";
+    EXPECT_EQ(outcome.WallFrames, 0) << "frames in which a walker stands in a wall cell";
+    EXPECT_LE(outcome.DeepestDepth, 2) << "the deepest make-way";
+    EXPECT_EQ(outcome.StatusChanges, 0) << "steps in which an arrived walker's status changed";
+}
+
+// A dead end of three cells, x=7 for z 8..10, holds a walker with no order on its outer cell; a walker is ordered to
+// the middle cell. The walker with no order never enters the middle cell: it leaves through the walker's cell
+// while the walker steps aside, and the walker arrives.
+TEST_F(NavCorridorTest, AWalkerWithNoOrderInADeadEndLeavesThroughTheWalkersCellNeverIntoItsDestination)
+{
+    NoOrderCase deadEnd;
+    deadEnd.IsOpen = [](uint32 x, uint32 z) { return z <= 7 || (x == 7 && z <= 10); };
+    deadEnd.Walker = {7.5f, 4.5f, 7.5f, 9.5f};
+    deadEnd.Standers = {{7.5f, 8.5f, 7.5f, 8.5f}};
+    deadEnd.Radius = kCorridorAgentRadius;
+    deadEnd.ForbiddenX = 7;
+    deadEnd.ForbiddenZ = 9;
+    const NoOrderOutcome outcome = RunPastWalkersWithNoOrder(deadEnd);
+    EXPECT_TRUE(outcome.Arrived) << "the walker did not reach the middle cell of the dead end";
+    EXPECT_EQ(outcome.ForbiddenFrames, 0) << "frames in which the walker with no order stood in the walker's destination";
+    EXPECT_EQ(outcome.SharedFrames, 0) << "frames in which the two walkers share a cell";
+}
+
+// The same dead end at the end of a tube one cell wide: the walker has no ring cell to step aside to, so the walker
+// with no order cannot leave. Nothing moves; the walker holds, and the pass decides for the walker with no order
+// at most once a second.
+TEST_F(NavCorridorTest, AWalkerWithNoOrderAtTheEndOfATubeIsNotMovedAndIsDecidedForAtMostOnceASecond)
+{
+    NoOrderCase tube;
+    tube.IsOpen = [](uint32 x, uint32 z) { return x == 7 && z >= 2 && z <= 10; };
+    tube.Walker = {7.5f, 3.5f, 7.5f, 9.5f};
+    tube.Standers = {{7.5f, 8.5f, 7.5f, 8.5f}};
+    tube.Radius = kCorridorAgentRadius;
+    const NoOrderOutcome outcome = RunPastWalkersWithNoOrder(tube);
+    EXPECT_FALSE(outcome.Arrived) << "the walker got past a walker with no order in a tube";
+    EXPECT_EQ(outcome.MakeWays, 0) << "make-ways in a tube with no ring cell";
+    EXPECT_LE(outcome.StanderSearches, 31) << "decisions for the walker with no order in 30 s";
+}
+
+// A walker with no order in a door steps aside for a first walker. While it walks back, a third walker is ordered
+// through the door from the room it stepped into. The third walker arrives, and the walker with no order makes way
+// once more and ends on its cell.
+TEST_F(NavCorridorTest, AThirdWalkerThatMeetsAWalkerOnItsWayBackArrivesAndTheOtherReachesItsCell)
+{
+    auto gridEntity = CreateGridSource();
+    auto src = GetGridSource(gridEntity);
+    auto* gridMap = NavigationService::TryGet()->GetGridMap({src.NavMapIndex, src.NavMapGeneration});
+    ASSERT_NE(gridMap, nullptr);
+    for (uint32 z = 0; z < kTestGridDepth; ++z)
+        for (uint32 x = 0; x < kTestGridWidth; ++x)
+            gridMap->SetCellBlocked(x, z, !IsOpenBesideADoor(x, z));
+    std::vector<ECS::Entity> agents = CreateLegs({{7.5f, 4.5f, 10.5f, 12.5f}, {7.5f, 8.5f, 7.5f, 8.5f}, {5.5f, 10.5f, 5.5f, 10.5f}},
+                                                 false, src.NavMapIndex, src.NavMapGeneration);
+    for (ECS::Entity& agent : agents)
+        agent.GetForWrite<Components::NavigationAgent>()->Radius = 0.45f;
+    for (std::size_t a = 1; a < agents.size(); ++a)
+    {
+        auto* state = agents[a].GetForWrite<Components::NavigationAgentState>();
+        state->HasDestination = false;
+        state->PathDirty = false;
+    }
+    NavigationPathfindingSystem pathSystem;
+    NavigationMovementSystem moveSystem;
+    std::vector<uint32> wasFor(agents.size(), 0);
+    int makeWays = 0;
+    int orderedAt = 0;
+    int settledSteps = 0;
+    for (int step = 1; step <= 1800 && settledSteps < 60; ++step) // 30 s
+    {
+        StepNavigation(*world, pathSystem, moveSystem);
+        const Components::NavigationAgentState stander = GetAgentState(agents[1]);
+        if (orderedAt == 0 && stander.MakeWayStage == Components::NavigationMakeWayStage::ToHome)
+        {
+            ASSERT_TRUE(Navigation::SetDestination(*world, agents[2].GetHandle(), Mathematics::WorldPosition{7.5, 0.0, 2.5}));
+            orderedAt = step;
+        }
+        for (std::size_t a = 0; a < agents.size(); ++a)
+        {
+            const uint32 makeWayFor = GetAgentState(agents[a]).MakeWayFor;
+            makeWays += makeWayFor != 0 && makeWayFor != wasFor[a] ? 1 : 0;
+            wasFor[a] = makeWayFor;
+        }
+        const bool settled = orderedAt != 0 && !GetAgentState(agents[0]).HasDestination &&
+                             !GetAgentState(agents[2]).HasDestination && stander.MakeWayFor == 0 && stander.MakeWayDepth == 0;
+        settledSteps = settled ? settledSteps + 1 : 0;
+    }
+    RecordProperty("ordered_at", orderedAt);
+    RecordProperty("make_ways", makeWays);
+    ASSERT_NE(orderedAt, 0) << "the walker with no order never walked back";
+    ExpectStandsAt(agents[0], 10.5f, 12.5f);
+    ExpectStandsAt(agents[2], 7.5f, 2.5f);
+    ExpectStandsAt(agents[1], 7.5f, 8.5f);
+    EXPECT_LE(makeWays, 2) << "make-ways of all kinds";
+}
+
+// A walker with no order steps aside from a door; once it walks back, a walker that holds its place stands in its
+// cell. The walk back is refused, and it ends where the walker stands after three retry periods with no new leg;
+// the status stays Idle.
+TEST_F(NavCorridorTest, AWalkBackRefusedForThreePeriodsEndsWhereTheWalkerStands)
+{
+    auto gridEntity = CreateGridSource();
+    auto src = GetGridSource(gridEntity);
+    auto* gridMap = NavigationService::TryGet()->GetGridMap({src.NavMapIndex, src.NavMapGeneration});
+    ASSERT_NE(gridMap, nullptr);
+    for (uint32 z = 0; z < kTestGridDepth; ++z)
+        for (uint32 x = 0; x < kTestGridWidth; ++x)
+            gridMap->SetCellBlocked(x, z, !IsOpenBesideADoor(x, z));
+    std::vector<ECS::Entity> agents =
+        CreateLegs({{7.5f, 4.5f, 7.5f, 12.5f}, {7.5f, 8.5f, 7.5f, 8.5f}}, false, src.NavMapIndex, src.NavMapGeneration);
+    for (ECS::Entity& agent : agents)
+        agent.GetForWrite<Components::NavigationAgent>()->Radius = 0.45f;
+    auto* standing = agents[1].GetForWrite<Components::NavigationAgentState>();
+    standing->HasDestination = false;
+    standing->PathDirty = false;
+    NavigationPathfindingSystem pathSystem;
+    NavigationMovementSystem moveSystem;
+    int homeAt = 0;
+    int endedAt = 0;
+    int statusChanges = 0;
+    std::vector<ECS::Entity> holder;
+    for (int step = 1; step <= 1200 && endedAt == 0; ++step) // 20 s
+    {
+        StepNavigation(*world, pathSystem, moveSystem);
+        const Components::NavigationAgentState stander = GetAgentState(agents[1]);
+        statusChanges += Navigation::GetStatus(*world, agents[1].GetHandle()).State != Navigation::AgentState::Idle ? 1 : 0;
+        if (homeAt == 0 && stander.MakeWayStage == Components::NavigationMakeWayStage::ToHome)
+        {
+            homeAt = step;
+            holder = CreateLegs({{7.5f, 8.5f, 7.5f, 8.5f}}, false, src.NavMapIndex, src.NavMapGeneration);
+            holder[0].GetForWrite<Components::NavigationAgent>()->Radius = 0.45f;
+            holder[0].GetForWrite<Components::NavigationAgent>()->GridBody = Components::NavigationGridBody::HoldsPlace;
+            auto* holderState = holder[0].GetForWrite<Components::NavigationAgentState>();
+            holderState->HasDestination = false;
+            holderState->PathDirty = false;
+        }
+        if (homeAt != 0 && step > homeAt && stander.MakeWayStage != Components::NavigationMakeWayStage::ToHome)
+        {
+            endedAt = step;
+            EXPECT_EQ(stander.MakeWayDepth, 0) << "the walk back ended with a home";
+            EXPECT_EQ(stander.MakeWayFor, 0u) << "the walker that holds its place was made to make way";
+        }
+    }
+    RecordProperty("home_at", homeAt);
+    RecordProperty("ended_at", endedAt);
+    ASSERT_NE(homeAt, 0) << "the walker with no order never walked back";
+    ASSERT_NE(endedAt, 0) << "the refused walk back never ended";
+    // Three retry periods from the last new leg, which is at or after the start of the walk back.
+    EXPECT_GE(endedAt - homeAt, 180) << "the walk back ended before three retry periods";
+    EXPECT_LE(endedAt - homeAt, 300) << "the walk back went on long after three retry periods";
+    EXPECT_EQ(statusChanges, 0) << "steps in which the status of the walker with no order was not Idle";
+    ExpectStandsAt(holder[0], 7.5f, 8.5f);
+}
+
+bool NavCorridorTest::WalkBackAtDepthMovesTheStander(uint8 depth)
+{
+    auto gridEntity = CreateGridSource();
+    auto src = GetGridSource(gridEntity);
+    auto* navWorld = NavigationService::TryGet();
+    auto* gridMap = navWorld->GetGridMap({src.NavMapIndex, src.NavMapGeneration});
+    EXPECT_NE(gridMap, nullptr);
+    if (!gridMap)
+        return false;
+    std::vector<ECS::Entity> agents =
+        CreateLegs({{5.5f, 8.5f, 5.5f, 8.5f}, {6.5f, 8.5f, 6.5f, 8.5f}}, false, src.NavMapIndex, src.NavMapGeneration);
+    const uint32 walker = AgentIdOf(agents[0]);
+    const uint32 stander = AgentIdOf(agents[1]);
+    gridMap->ReserveCell(5, 8, walker, Pathfinding::CellStamp::StandingBody, 0.0f, 1.0e6f);
+    gridMap->ReserveCell(6, 8, stander, Pathfinding::CellStamp::StandingBody, 0.0f, 1.0e6f);
+    ClearMakeWay(agents[0]);
+    ClearMakeWay(agents[1]);
+    SetContention(agents[1], 6.5f, 8.5f, 0, 0, 0);
+    ClearMakeWay(agents[1]);
+    agents[1].GetForWrite<Components::NavigationAgentState>()->HasDestination = false;
+    SetContention(agents[0], 5.5f, 8.5f, stander, 0, 0);
+    auto* state = agents[0].GetForWrite<Components::NavigationAgentState>();
+    state->HasDestination = false;
+    state->LastBlockedBy = stander;
+    state->MakeWayStage = Components::NavigationMakeWayStage::ToHome;
+    state->MakeWayDepth = depth;
+    state->MakeWayHome = gridMap->CellIndex(9, 8);
+    state->MakeWayLeg = gridMap->CellIndex(5, 8);
+    ResolveRefusals(*world, *navWorld, kDeltaTime, 0.0f);
+    return GetAgentState(agents[1]).MakeWayFor == walker;
+}
+
+// A walker that walks back at depth 1 and is refused a second time by a walker with no order makes that walker make
+// way; at depth 2 it moves no other walker, so the walkers that one order moves stay bounded.
+TEST_F(NavCorridorTest, AWalkerThatWalksBackAtDepthTwoNeverMovesAnother)
+{
+    EXPECT_TRUE(WalkBackAtDepthMovesTheStander(1)) << "a walk back at depth 1 must move the walker that refuses it";
+    TearDown();
+    SetUp();
+    EXPECT_FALSE(WalkBackAtDepthMovesTheStander(2)) << "a walk back at depth 2 moved another walker";
+}
+
+// Two walkers walk back at depth 1, and each refuses the other a second time. The pass reads them in agent id
+// order: the walker with the lower id walks on, and only the other makes way for it.
+TEST_F(NavCorridorTest, OfTwoWalkersThatWalkBackAndRefuseEachOtherOnlyTheOneWithTheHigherIdMakesWay)
+{
+    auto gridEntity = CreateGridSource();
+    auto src = GetGridSource(gridEntity);
+    auto* navWorld = NavigationService::TryGet();
+    auto* gridMap = navWorld->GetGridMap({src.NavMapIndex, src.NavMapGeneration});
+    ASSERT_NE(gridMap, nullptr);
+    std::vector<ECS::Entity> agents =
+        CreateLegs({{5.5f, 8.5f, 5.5f, 8.5f}, {6.5f, 8.5f, 6.5f, 8.5f}}, false, src.NavMapIndex, src.NavMapGeneration);
+    const uint32 lower = AgentIdOf(agents[0]);
+    const uint32 higher = AgentIdOf(agents[1]);
+    ASSERT_LT(lower, higher);
+    gridMap->ReserveCell(5, 8, lower, Pathfinding::CellStamp::StandingBody, 0.0f, 1.0e6f);
+    gridMap->ReserveCell(6, 8, higher, Pathfinding::CellStamp::StandingBody, 0.0f, 1.0e6f);
+    const uint32 homes[2] = {gridMap->CellIndex(9, 8), gridMap->CellIndex(2, 8)};
+    const uint32 legs[2] = {gridMap->CellIndex(5, 8), gridMap->CellIndex(6, 8)};
+    const uint32 refusers[2] = {higher, lower};
+    const float32 xs[2] = {5.5f, 6.5f};
+    for (std::size_t a = 0; a < agents.size(); ++a)
+    {
+        ClearMakeWay(agents[a]);
+        SetContention(agents[a], xs[a], 8.5f, refusers[a], 0, 0);
+        auto* state = agents[a].GetForWrite<Components::NavigationAgentState>();
+        state->HasDestination = false;
+        state->LastBlockedBy = refusers[a];
+        state->MakeWayStage = Components::NavigationMakeWayStage::ToHome;
+        state->MakeWayDepth = 1;
+        state->MakeWayHome = homes[a];
+        state->MakeWayLeg = legs[a];
+    }
+    ResolveRefusals(*world, *navWorld, kDeltaTime, 0.0f);
+    EXPECT_EQ(GetAgentState(agents[0]).MakeWayFor, 0u) << "the walker with the lower id made way";
+    EXPECT_EQ(GetAgentState(agents[1]).MakeWayFor, lower) << "the walker with the higher id did not make way for the other";
+}
+
+// A walker with an order is refused a second time by a walker that walks back at depth 1, which is refused a second
+// time by a walker with no order. The walk back makes way for the walker with the order and moves no other walker.
+TEST_F(NavCorridorTest, AWalkerThatWalksBackAndMakesWayForAWalkerWithAnOrderMovesNoOtherWalker)
+{
+    auto gridEntity = CreateGridSource();
+    auto src = GetGridSource(gridEntity);
+    auto* navWorld = NavigationService::TryGet();
+    auto* gridMap = navWorld->GetGridMap({src.NavMapIndex, src.NavMapGeneration});
+    ASSERT_NE(gridMap, nullptr);
+    std::vector<ECS::Entity> agents =
+        CreateLegs({{4.5f, 8.5f, 12.5f, 8.5f}, {5.5f, 8.5f, 5.5f, 8.5f}, {6.5f, 8.5f, 6.5f, 8.5f}}, false,
+                   src.NavMapIndex, src.NavMapGeneration);
+    const uint32 ids[3] = {AgentIdOf(agents[0]), AgentIdOf(agents[1]), AgentIdOf(agents[2])};
+    const uint32 refusers[3] = {ids[1], ids[2], 0};
+    for (std::size_t a = 0; a < agents.size(); ++a)
+    {
+        gridMap->ReserveCell(4 + static_cast<uint32>(a), 8, ids[a], Pathfinding::CellStamp::StandingBody, 0.0f, 1.0e6f);
+        SetContention(agents[a], 4.5f + static_cast<float32>(a), 8.5f, refusers[a], 0, 0);
+        ClearMakeWay(agents[a]);
+        auto* state = agents[a].GetForWrite<Components::NavigationAgentState>();
+        state->LastBlockedBy = refusers[a];
+        state->HasDestination = a == 0;
+    }
+    auto* walkBack = agents[1].GetForWrite<Components::NavigationAgentState>();
+    walkBack->MakeWayStage = Components::NavigationMakeWayStage::ToHome;
+    walkBack->MakeWayUntil = 1.0e6f;
+    walkBack->MakeWayDepth = 1;
+    walkBack->MakeWayHome = gridMap->CellIndex(9, 8);
+    walkBack->MakeWayLeg = gridMap->CellIndex(5, 8);
+    ResolveRefusals(*world, *navWorld, kDeltaTime, 0.0f);
+    EXPECT_EQ(GetAgentState(agents[1]).MakeWayFor, ids[0]) << "the walk back did not make way for the ordered walker";
+    EXPECT_EQ(GetAgentState(agents[2]).MakeWayFor, 0u) << "the walk back that makes way moved the walker with no order";
 }

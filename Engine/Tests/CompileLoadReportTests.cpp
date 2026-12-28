@@ -3,15 +3,23 @@
 // held while a task is submitted, so the task stays queued until the test releases them.
 
 #include "EngineLogCapture.h"
+#include "HangGuard.h"
 #include "HeldAssetImportFixture.h"
+#include "HeldJobWorkers.h"
 #include "MaterialCompileTestInputs.h"
+#include "ModelAssetFbxTestAccess.h"
 
+#include "Assets/ModelAsset.h"
 #include "Engine/Rendering/Material.h"
+#include "Engine/Rendering/MaterialRegistry.h"
+#include "Engine/Rendering/ModelMaterialBridge.h"
+#include "Engine/Rendering/ModelRenderSetup.h"
 #include "Engine/Rendering/MaterialSystem.h"
 #include "Engine/Rendering/Pipeline/Nodes/EngineNodeTypes.h"
 #include "Engine/Rendering/Pipeline/RenderPipeline.h"
 #include "Engine/Rendering/PipelineVariantCache.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "Rendering/Core/Pipeline/PipelineTypes.h"
 #include "Rendering/Materials/MaterialDocument.h"
 #include "Rendering/Materials/MaterialBuildService.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
@@ -36,69 +44,32 @@ using namespace GameEngine;
 using namespace GameEngine::Engine::Renderer;
 using namespace GameEngine::Rendering;
 using GameEngine::Testing::HdrTargetFormats;
+using GameEngine::Testing::LaneQueues;
 using GameEngine::Testing::StandardDocument;
+using GameEngine::Testing::WorkerHold;
 
 namespace
 {
 
-// Occupies every worker of the engine's pool until Release, so a task submitted meanwhile stays queued.
-class WorkerHold
-{
-  public:
-    WorkerHold()
-    {
-        JobSystem::WorkStealingThreadPool& pool = EngineCore::GetInstance().GetJobSystem();
-        m_Workers = static_cast<int>(pool.GetWorkerCount());
-        for (int worker = 0; worker < m_Workers; ++worker)
-            pool.EnqueueWork([gate = m_Gate] { gate->Hold(); });
-    }
-    ~WorkerHold() { Release(); }
-    WorkerHold(const WorkerHold&) = delete;
-    WorkerHold& operator=(const WorkerHold&) = delete;
-
-    bool AllHeld() const { return m_Gate->WaitForEntered(m_Workers); }
-    void Release() { m_Gate->Release(); }
-
-  private:
-    std::shared_ptr<Testing::ImportGate> m_Gate = std::make_shared<Testing::ImportGate>();
-    int m_Workers = 0;
-};
-
-// The count of jobs queued on each lane of the engine's pool. While every worker is held, a job
-// that the compile gate dispatches stays in the queue of its lane.
-struct LaneQueues
-{
-    uint32_t Normal = 0;
-    uint32_t Awaited = 0;
-    uint32_t Background = 0;
-
-    static LaneQueues Now()
-    {
-        const JobSystem::JobSystemStatistics stats = EngineCore::GetInstance().GetJobSystem().GetStatistics();
-        return {stats.Normal.Queued, stats.Awaited.Queued, stats.Background.Queued};
-    }
-};
-
-// Polls the lanes until a job joins the Awaited lane, for at most 10 s.
+// Polls the lanes until a job joins the Awaited lane, for at most kHangGuard.
 LaneQueues WaitForAnAwaitedJob(const LaneQueues& before)
 {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     LaneQueues now = LaneQueues::Now();
-    while (now.Awaited == before.Awaited && std::chrono::steady_clock::now() < deadline)
-    {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        now = LaneQueues::Now();
-    }
+    EXPECT_TRUE(Tests::HoldsBeforeHangGuard(
+        [&now, &before]
+        {
+            now = LaneQueues::Now();
+            return now.Awaited != before.Awaited;
+        }));
     return now;
 }
 
 // Releases `hold` when a held compile task is destroyed unrun (its count of completed tasks moves
-// past `completedBefore`), or after 10 s. Runs on a thread of its own: every pool worker is held.
+// past `completedBefore`), or after kHangGuard. Runs on a thread of its own: every pool worker is held.
 void ReleaseAfterTheFirstCancel(const MaterialSystem& materials, WorkerHold& hold, uint64_t completedBefore)
 {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (materials.GetPrewarmProgress().completed == completedBefore && std::chrono::steady_clock::now() < deadline)
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    EXPECT_TRUE(Tests::HoldsBeforeHangGuard([&materials, completedBefore]
+                                            { return materials.GetPrewarmProgress().completed != completedBefore; }));
     hold.Release();
 }
 
@@ -112,6 +83,11 @@ class CompileLoadReportTest : public Testing::HeldAssetImportFixture
             return;
         m_Renderer = std::make_unique<RenderServices>();
         ASSERT_TRUE(m_Renderer->Initialize(m_Device.get()));
+        SetStagedBuildContext();
+    }
+
+    void SetStagedBuildContext()
+    {
         // The staged shaders, so a compile reads real GLSL.
         const std::filesystem::path shaders = TestPaths::StagedRenderingShadersDir();
         ASSERT_TRUE(std::filesystem::exists(shaders)) << shaders.string();
@@ -134,6 +110,14 @@ class CompileLoadReportTest : public Testing::HeldAssetImportFixture
 
     MaterialSystem& Materials() { return m_Renderer->Materials(); }
 
+    void WarmSharedColor(const Material& material)
+    {
+        Materials().Variants().WarmColorVariant(
+            material, VertexAttributeFlags::StandardMesh | VertexAttributeFlags::HasColor,
+            PrimitiveTopology::TriangleList, MaterialKeyword::ForwardPlus | MaterialKeyword::Instanced,
+            FrontFace::CounterClockwise, ColorDepthTest::Material, HdrTargetFormats());
+    }
+
     // Ticks the tracker and returns the row of `id`.
     const SceneLoadTracker::CategoryStatus& Row(const char* id)
     {
@@ -146,32 +130,23 @@ class CompileLoadReportTest : public Testing::HeldAssetImportFixture
         return kNone;
     }
 
-    // Ticks until the row of `id` has `done` tickets done and none open, for at most 10 s.
-    bool WaitUntilDone(const char* id, uint64_t done)
+    // Ticks until the row of `id` has `done` tickets done and none open, for at most kHangGuard.
+    ::testing::AssertionResult WaitUntilDone(const char* id, uint64_t done)
     {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while (std::chrono::steady_clock::now() < deadline)
-        {
-            const SceneLoadTracker::CategoryStatus& row = Row(id);
-            if (row.Done >= done && row.Queued == 0 && row.Running == 0 && row.Background == 0)
-                return true;
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        return false;
+        return Tests::HoldsBeforeHangGuard(
+            [this, id, done]
+            {
+                const SceneLoadTracker::CategoryStatus& row = Row(id);
+                return row.Done >= done && row.Queued == 0 && row.Running == 0 && row.Background == 0;
+            });
     }
 
-    // Waits until the material system's count of returned tasks reaches `completed`, for at most 10 s. It does not
-    // tick the tracker, so no frame boundary comes between the request and the end of its task.
-    bool WaitForCompletedTasks(uint64_t completed) const
+    // Waits until the material system's count of returned tasks reaches `completed`, for at most kHangGuard. It does
+    // not tick the tracker, so no frame boundary comes between the request and the end of its task.
+    ::testing::AssertionResult WaitForCompletedTasks(uint64_t completed) const
     {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while (m_Renderer->Materials().GetPrewarmProgress().completed < completed)
-        {
-            if (std::chrono::steady_clock::now() >= deadline)
-                return false;
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        return true;
+        return Tests::HoldsBeforeHangGuard(
+            [this, completed] { return m_Renderer->Materials().GetPrewarmProgress().completed >= completed; });
     }
 
     SceneLoadTracker m_Tracker;
@@ -179,6 +154,88 @@ class CompileLoadReportTest : public Testing::HeldAssetImportFixture
 };
 
 } // namespace
+
+TEST_F(CompileLoadReportTest, AModelWarmsAdjacentMatchingMaterialsOnceAndKeepsEveryBase)
+{
+    const GUID modelGuid = GUID::Generate();
+    ModelAsset model(modelGuid, "synthetic://parts.gltf");
+    constexpr uint32 kMaterials = 3;
+    Vector<Mesh> meshes;
+    Vector<ImportedMaterialData> materials;
+    for (uint32 index = 0; index < kMaterials; ++index)
+    {
+        Mesh& mesh = meshes.emplace_back();
+        mesh.Name = "Part" + std::to_string(index);
+        mesh.Vertices.resize(3);
+        mesh.Vertices[1].Position[0] = 1.0f;
+        mesh.Vertices[2].Position[1] = 1.0f;
+        mesh.Indices = {0u, 1u, 2u};
+        mesh.MaterialIndex = index;
+        ImportedMaterialData& material = materials.emplace_back();
+        material.Name = mesh.Name;
+        material.IgnoresVertexColor = index == 2;
+    }
+    ModelAssetFbxTestAccess::DemoteMasks(model, meshes, materials, {});
+    model.SetMeshesForTest(std::move(meshes));
+
+    WorkerHold hold;
+    ASSERT_TRUE(hold.AllHeld());
+    const auto before = Materials().GetPrewarmProgress().submitted;
+    ASSERT_TRUE(RegisterLoadedModelRenderResources(*m_Renderer, modelGuid, model));
+    EXPECT_EQ(Materials().GetPrewarmProgress().submitted - before, kMaterials + 2u);
+    hold.Release();
+    Materials().FlushAsyncMaterialCompiles();
+    for (uint32 index = 0; index < kMaterials; ++index)
+    {
+        const GUID guid = ModelMaterialBridge::DeriveMaterialGuid(modelGuid, index);
+        const Material* material = Materials().Registry().Find(guid);
+        ASSERT_NE(material, nullptr);
+        EXPECT_TRUE(material->GetMaterialAssetPath().empty());
+        EXPECT_TRUE(material->GetGraphicsPipelineId().IsValid());
+    }
+
+    const auto after = Materials().GetPrewarmProgress().submitted;
+    ASSERT_TRUE(RegisterLoadedModelRenderResources(*m_Renderer, modelGuid, model));
+    EXPECT_EQ(Materials().GetPrewarmProgress().submitted - after, 2u);
+}
+
+TEST_F(CompileLoadReportTest, ModelWarmSharingRequiresTheSamePathlessInputsAndShaderGeneration)
+{
+    Material* material = Materials().RegisterMaterialFromDocument(GUID::Generate(), StandardDocument("ModelWarm"));
+    ASSERT_NE(material, nullptr);
+    Materials().FlushAsyncMaterialCompiles();
+    WorkerHold hold;
+    ASSERT_TRUE(hold.AllHeld());
+    MaterialSystem::ModelPrewarmBatch batch;
+    const auto submit = [&](MaterialKeyword pass = MaterialKeyword::ForwardPlus)
+    {
+        const uint64_t before = Materials().GetPrewarmProgress().submitted;
+        Materials().PrewarmMaterialVariants(*material, pass, &batch);
+        return Materials().GetPrewarmProgress().submitted - before;
+    };
+    EXPECT_EQ(submit(), 1u);
+    EXPECT_EQ(submit(), 0u);
+    // A sweep advances the epoch even when the edited file has no dependents.
+    Materials().NotifyShaderSourceEdited("unrelated.glsl");
+    Materials().DrainPendingShaderSourceEdits();
+    EXPECT_EQ(submit(), 1u);
+    SetStagedBuildContext();
+    EXPECT_EQ(submit(), 1u);
+    EXPECT_EQ(submit(MaterialKeyword::None), 1u);
+    EXPECT_EQ(submit(), 1u);
+
+    MaterialCompileSpec spec = material->GetCompileSpec();
+    spec.surfaceShaderPath = "./" + spec.surfaceShaderPath;
+    Material::TestFactory::SetCompileSpec(*material, spec);
+    EXPECT_EQ(submit(), 1u);
+    Material::TestFactory::SetMaterialAssetPath(*material, TestPaths::StagedRenderingShadersDir() / "local.material");
+    EXPECT_EQ(submit(), 1u);
+    EXPECT_EQ(submit(), 1u);
+    Material::TestFactory::SetMaterialAssetPath(*material, {});
+    EXPECT_EQ(submit(), 1u);
+    hold.Release();
+    Materials().FlushAsyncMaterialCompiles();
+}
 
 // A base compile that a draw waits for holds the query, named by its material.
 TEST_F(CompileLoadReportTest, AnOnDemandBaseCompileHoldsTheQueryUnderItsMaterialsName)
@@ -252,6 +309,41 @@ TEST_F(CompileLoadReportTest, ADrawVariantCompileCountsOnceInShaderVariantUnderI
     EXPECT_FALSE(Row("shader.variant").HoldsReady()) << m_Tracker.Describe();
 }
 
+// A second material needs its own publication, but an identical, already published color
+// variant needs no worker. The load still waits for the publish even without a worker ticket.
+TEST_F(CompileLoadReportTest, EqualPublishedColorVariantWaitsForApplyWithoutSubmittingAnotherCompile)
+{
+    const auto doc = StandardDocument("SharedColor");
+    const Material* first = Materials().RegisterMaterialFromDocument(GUID::Generate(), doc);
+    const Material* second = Materials().RegisterMaterialFromDocument(GUID::Generate(), doc);
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    Materials().FlushAsyncMaterialCompiles();
+    ASSERT_TRUE(first->GetGraphicsPipelineId().IsValid());
+    ASSERT_EQ(first->GetGraphicsPipelineId(), second->GetGraphicsPipelineId());
+    Materials().ReportLoadingWork(m_Tracker);
+
+    PipelineVariantCache& variants = Materials().Variants();
+    WarmSharedColor(*first);
+    variants.SubmitPendingVariantCompiles();
+    ASSERT_TRUE(WaitUntilDone("shader.variant", 1)) << m_Tracker.Describe();
+    variants.ApplyPendingVariantPublishes();
+
+    WarmSharedColor(*second);
+    ASSERT_EQ(variants.PendingVariantCompileCount(), 1u);
+    const auto submitted = Materials().GetPrewarmProgress().submitted;
+    variants.SubmitPendingVariantCompiles();
+    EXPECT_EQ(Materials().GetPrewarmProgress().submitted, submitted);
+    EXPECT_TRUE(variants.HasPipelineBuildsInFlight(*second));
+    ASSERT_TRUE(WaitUntilDone("shader.variant", 1)) << m_Tracker.Describe();
+    EXPECT_EQ(Row("shader.variant").Done, 1u);
+    EXPECT_EQ(Row("shader.variant").WaitingGates, 1u);
+    variants.ApplyPendingVariantPublishes();
+    EXPECT_FALSE(Row("shader.variant").HoldsReady()) << m_Tracker.Describe();
+    WarmSharedColor(*second);
+    EXPECT_EQ(variants.PendingVariantCompileCount(), 0u);
+}
+
 // A frame waits for a draw's variant compile, so the compile queues on the Normal lane. The pool
 // runs the Background lane last, and the bulk work of a load (a navigation bake) uses it.
 TEST_F(CompileLoadReportTest, ADrawVariantCompileQueuesOnTheNormalLane)
@@ -309,6 +401,39 @@ TEST_F(CompileLoadReportTest, ADevicePipelineBuildQueuesOnTheNormalLane)
     EXPECT_TRUE(WaitUntilDone("gpu.pipeline", 1)) << m_Tracker.Describe();
 }
 
+// A pipeline that a frame may need builds on the Background lane, and the load is ready without it. The first Load
+// request holds the load, with the name of the pipeline.
+TEST_F(CompileLoadReportTest, ABackgroundPipelineBuildHoldsTheLoadOnlyOnceAFrameAsksForThePipeline)
+{
+    Material* material = Materials().RegisterMaterialFromDocument(GUID::Generate(), StandardDocument("MaybeNeeded"));
+    ASSERT_NE(material, nullptr);
+    Materials().FlushAsyncMaterialCompiles();
+    const Rendering::GraphicsPipelineId pipeline = material->GetGraphicsPipelineId();
+    ASSERT_TRUE(pipeline.IsValid());
+    Materials().ReportLoadingWork(m_Tracker);
+
+    WorkerHold hold;
+    ASSERT_TRUE(hold.AllHeld());
+    const LaneQueues before = LaneQueues::Now();
+    ASSERT_EQ(m_Device->RequestGraphicsPipeline(pipeline, HdrTargetFormats(),
+                                                Rendering::PipelineBuildPriority::Background),
+              Rendering::PipelineBuildState::Pending);
+    EXPECT_EQ(Row("gpu.pipeline").Background, 1u);
+    EXPECT_TRUE(m_Tracker.IsReadyToShow()) << m_Tracker.Describe();
+    EXPECT_GE(LaneQueues::Now().Background, before.Background + 1) << "the build is not queued on the Background lane";
+
+    ASSERT_EQ(m_Device->RequestGraphicsPipeline(pipeline, HdrTargetFormats()), Rendering::PipelineBuildState::Pending);
+    EXPECT_EQ(Row("gpu.pipeline").Queued, 1u);
+    EXPECT_FALSE(m_Tracker.IsReadyToShow());
+    Rendering::GraphicsPipelineDesc desc{};
+    ASSERT_TRUE(m_Device->CopyGraphicsPipeline(pipeline, desc));
+    ASSERT_FALSE(desc.DebugName.empty());
+    EXPECT_NE(m_Tracker.Describe().find(desc.DebugName), std::string::npos) << m_Tracker.Describe();
+
+    hold.Release();
+    EXPECT_TRUE(WaitUntilDone("gpu.pipeline", 1)) << m_Tracker.Describe();
+}
+
 // A frame that asked for a pipeline still building skipped those draws. The build can land before the next
 // frame boundary, and that boundary still holds ready-to-show. One frame that finds the pipeline warm releases it.
 TEST_F(CompileLoadReportTest, ALandedBuildHoldsReadyToShowUntilAFrameFindsItsPipelineWarm)
@@ -325,7 +450,7 @@ TEST_F(CompileLoadReportTest, ALandedBuildHoldsReadyToShowUntilAFrameFindsItsPip
     const uint64_t completedBefore = Materials().GetPrewarmProgress().completed;
     ASSERT_EQ(m_Device->RequestGraphicsPipeline(pipeline, HdrTargetFormats()), Rendering::PipelineBuildState::Pending);
     hold.Release();
-    ASSERT_TRUE(WaitForCompletedTasks(completedBefore + 1)) << "the pipeline build did not return in 10 s";
+    ASSERT_TRUE(WaitForCompletedTasks(completedBefore + 1)) << "the pipeline build did not return";
 
     const SceneLoadTracker::CategoryStatus& landed = Row("gpu.pipeline");
     EXPECT_EQ(landed.Queued + landed.Running, 0u) << "the pipeline build is still open";
@@ -354,7 +479,7 @@ TEST_F(CompileLoadReportTest, AWarmProbeOfABuildingPipelineHoldsReadyToShowAfter
     ASSERT_EQ(Row("gpu.pipeline").Queued, 1u);
     EXPECT_FALSE(m_Device->TryGetWarmGraphicsPipeline(pipeline, HdrTargetFormats()).IsValid());
     hold.Release();
-    ASSERT_TRUE(WaitForCompletedTasks(completedBefore + 1)) << "the pipeline build did not return in 10 s";
+    ASSERT_TRUE(WaitForCompletedTasks(completedBefore + 1)) << "the pipeline build did not return";
 
     const SceneLoadTracker::CategoryStatus& landed = Row("gpu.pipeline");
     EXPECT_EQ(landed.Queued + landed.Running, 0u) << "the pipeline build is still open";

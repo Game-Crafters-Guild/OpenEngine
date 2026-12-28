@@ -49,6 +49,12 @@ class ChartView : public UIElement
     void SetCursorIndex(int index) { m_CursorIndex = index; MarkDirty(VisualDirty); }
     int GetCursorIndex() const { return m_CursorIndex; }
 
+    // Where a chart of `width` draws the sample `index` of `sampleCount`, from its left edge.
+    static float SampleOffsetPx(std::size_t index, std::size_t sampleCount, float width)
+    {
+        return sampleCount > 1 ? static_cast<float>(index) / static_cast<float>(sampleCount - 1) * width : width * 0.5f;
+    }
+
     // Axis label formatter. Receives a raw sample value and returns the
     // string to draw at the y-axis tick. Leave unset for the default "%.1f".
     void SetValueFormatter(FormatterFn formatter) { m_Formatter = std::move(formatter); MarkDirty(VisualDirty); }
@@ -188,9 +194,7 @@ class ChartView : public UIElement
         const float yRange = std::max(1e-6f, yMax - yMin);
 
         const std::size_t n = m_Samples.size();
-        auto indexToPx = [&](std::size_t i) {
-            return x + (n > 1 ? static_cast<float>(i) / static_cast<float>(n - 1) * w : w * 0.5f);
-        };
+        auto indexToPx = [&](std::size_t i) { return x + SampleOffsetPx(i, n, w); };
         auto valueToPy = [&](float v) {
             const float ny = (v - yMin) / yRange;
             return y + h - Math::Clamp01(ny) * h;

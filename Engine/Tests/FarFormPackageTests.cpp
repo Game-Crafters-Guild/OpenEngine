@@ -7,9 +7,12 @@
 #include "Engine/Build/FarFormExport.h"
 #include "Engine/Rendering/FarRepresentation/FarPlacementResults.h"
 #include "Engine/Rendering/FarRepresentation/FarRepresentationPlacement.h"
+#include "FileSystem/FileSystem.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "../Source/Engine/Rendering/FarRepresentation/PackagedFarForms.h"
 #include "EngineLogCapture.h"
+#include "ScopedDeepTempDir.h"
+#include "ScopedShippedContent.h"
 #include "TestTempDir.h"
 
 #include <gtest/gtest.h>
@@ -19,6 +22,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <utility>
@@ -146,11 +150,11 @@ std::vector<std::string> CheckPackage(const fs::path& assetRoot,
 {
     std::vector<std::string> lines;
     TestLog::ScopedEngineLogCapture capture(&lines);
-    JobSystem::WorkStealingThreadPool pool(2);
+    // Read inline. A damaged list never makes HasList return true.
+    JobSystem::WorkStealingThreadPool pool(0);
     AssetRegistry registry;
     {
         PackagedFarForms packaged(assetRoot, registry, pool);
-        WaitForTheList(packaged);
         packaged.Check(results);
         packaged.Check(results);
     }
@@ -181,6 +185,19 @@ TEST(FarFormPackage, TheBuildPacksABakedImpostorThatThePlayerReadsBack)
     const Vector<FarFormBuildEntry> list = ReadList(assetRoot);
     ASSERT_EQ(list.size(), 1u);
     EXPECT_EQ(list[0], (FarFormBuildEntry{kTree, combination, BakedKey(combination), 3u, FarFormBuildState::Packed}));
+}
+
+// The build list in a folder whose path passes the 260 characters of a plain Windows path is written and reads back.
+TEST(FarFormPackage, TheBuildListUnderALongPathIsWrittenAndReadsBack)
+{
+    const TestUtils::ScopedDeepTempDir content("far-package-content");
+    const fs::path assetRoot = content.Path() / TestUtils::LongRelativeFolder(300) / "Assets";
+    const FarCombination combination = Leaves(kLeaves);
+    WriteListOfOne(assetRoot, combination, BakedKey(combination));
+
+    const Vector<FarFormBuildEntry> list = ReadList(assetRoot);
+    ASSERT_EQ(list.size(), 1u);
+    EXPECT_EQ(list[0], (FarFormBuildEntry{kTree, combination, BakedKey(combination), 1u, FarFormBuildState::Packed}));
 }
 
 // A far form whose bake failed fails the build with an error that names it and the cause, and is not listed.
@@ -420,4 +437,216 @@ TEST(FarFormPackage, ACutListWarnsThatItDoesNotRead)
                                "levels. Rebuild the content."),
               1);
     EXPECT_EQ(LinesWith(lines, "in use"), 0) << "with a list that does not read, nothing is checked";
+}
+
+namespace
+{
+
+// A packaged game at `game` whose content holds the list of one packed far form and its file.
+struct PackagedImpostor
+{
+    fs::path AssetRoot;
+    fs::path File;
+    FarCombination Combination = Leaves(kLeaves);
+};
+
+PackagedImpostor WritePackagedImpostor(const fs::path& game)
+{
+    PackagedImpostor impostor;
+    impostor.AssetRoot = game / "Assets";
+    impostor.File = PackagedFarFormFile(impostor.AssetRoot, kTree, ComputeFarIdentityHash(kTree, impostor.Combination));
+    fs::create_directories(impostor.File.parent_path());
+    WriteBakedFile(impostor.File, impostor.Combination);
+    WriteListOfOne(impostor.AssetRoot, impostor.Combination, BakedKey(impostor.Combination));
+    return impostor;
+}
+
+// Each of `files` under `game` as an entry of a packed file with its bytes; the loose files are removed.
+FileSystem::ScopedShippedContent::Files TakeIntoPackedFile(const fs::path& game, const std::vector<fs::path>& files)
+{
+    FileSystem::ScopedShippedContent::Files entries;
+    for (const fs::path& file : files)
+    {
+        std::vector<uint8_t> bytes;
+        {
+            std::ifstream in(file, std::ios::binary);
+            bytes.assign(std::istreambuf_iterator<char>(in), {});
+        }
+        entries.emplace_back(file.lexically_relative(game).generic_string(), std::move(bytes));
+        fs::remove(file);
+    }
+    return entries;
+}
+
+} // namespace
+
+// A packaged game reads the list of built impostors from its packed file with no loose copy, as it reads it loose.
+TEST(FarFormPackage, TheListOfBuiltImpostorsReadsFromThePackedFile)
+{
+    const TestUtils::ScopedTempDir folder{TestUtils::MakeUniqueTempDirectory("far-package-packed-list")};
+    const fs::path game = folder.Path() / "Game";
+    const PackagedImpostor impostor = WritePackagedImpostor(game);
+    const fs::path list = FarFormBuildListFile(impostor.AssetRoot);
+    const Vector<FarFormBuildEntry> loose = ReadList(impostor.AssetRoot);
+    ASSERT_EQ(loose.size(), 1u);
+
+    const FileSystem::ScopedShippedContent shipped(folder.Path() / "Content.gepak", game,
+                                                   TakeIntoPackedFile(game, {list}));
+    ASSERT_FALSE(fs::exists(list));
+    const Vector<FarFormBuildEntry> packed = ReadList(impostor.AssetRoot);
+    ASSERT_EQ(packed.size(), 1u);
+    EXPECT_EQ(packed[0].Model, loose[0].Model);
+    EXPECT_TRUE(packed[0].Combination == loose[0].Combination);
+    EXPECT_TRUE(packed[0].Key == loose[0].Key);
+    EXPECT_EQ(packed[0].Placements, loose[0].Placements);
+    EXPECT_EQ(packed[0].State, loose[0].State);
+}
+
+// A packaged game checks a packed impostor file with no loose copy, by its header and its size, as it checks it loose.
+TEST(FarFormPackage, APackedImpostorFileChecksFromThePackedFile)
+{
+    const TestUtils::ScopedTempDir folder{TestUtils::MakeUniqueTempDirectory("far-package-packed-check")};
+    const fs::path game = folder.Path() / "Game";
+    const PackagedImpostor impostor = WritePackagedImpostor(game);
+    const FarFormKey key = BakedKey(impostor.Combination);
+    const FarFormFileCheck loose = CheckFarFormFile(impostor.File, kTree, impostor.Combination, &key);
+    ASSERT_EQ(loose.Status, FarFormStatus::Hit);
+
+    const FileSystem::ScopedShippedContent shipped(folder.Path() / "Content.gepak", game,
+                                                   TakeIntoPackedFile(game, {impostor.File}));
+    ASSERT_FALSE(fs::exists(impostor.File));
+    const FarFormFileCheck packed = CheckFarFormFile(impostor.File, kTree, impostor.Combination, &key);
+    EXPECT_EQ(packed.Status, FarFormStatus::Hit);
+    EXPECT_TRUE(packed.Key == loose.Key);
+}
+
+// The header of a packed impostor file reads with no loose copy, as it reads loose.
+TEST(FarFormPackage, APackedImpostorHeaderReadsFromThePackedFile)
+{
+    const TestUtils::ScopedTempDir folder{TestUtils::MakeUniqueTempDirectory("far-package-packed-header")};
+    const fs::path game = folder.Path() / "Game";
+    const PackagedImpostor impostor = WritePackagedImpostor(game);
+    const FarFormKey key = BakedKey(impostor.Combination);
+    FarMatchRecord looseMatch;
+    ASSERT_EQ(ReadFarFormHeader(impostor.File, kTree, impostor.Combination, &key, looseMatch), FarFormStatus::Hit);
+
+    const FileSystem::ScopedShippedContent shipped(folder.Path() / "Content.gepak", game,
+                                                   TakeIntoPackedFile(game, {impostor.File}));
+    ASSERT_FALSE(fs::exists(impostor.File));
+    FarMatchRecord packedMatch;
+    EXPECT_EQ(ReadFarFormHeader(impostor.File, kTree, impostor.Combination, &key, packedMatch), FarFormStatus::Hit);
+    EXPECT_TRUE(packedMatch == looseMatch);
+}
+
+// A packaged game whose list and impostor file are only in its packed file counts the impostor as read.
+TEST(FarFormPackage, APlayerReadsAnImpostorThatOnlyThePackedFileHolds)
+{
+    const TestUtils::ScopedTempDir folder{TestUtils::MakeUniqueTempDirectory("far-package-packed-player")};
+    const fs::path game = folder.Path() / "Game";
+    const PackagedImpostor impostor = WritePackagedImpostor(game);
+    const std::vector<std::pair<ECS::EntityHandle, FarPlacementResult>> results{Admitted(impostor.Combination)};
+    const std::vector<std::string> looseLines = CheckPackage(impostor.AssetRoot, results);
+
+    const FileSystem::ScopedShippedContent shipped(
+        folder.Path() / "Content.gepak", game,
+        TakeIntoPackedFile(game, {impostor.File, FarFormBuildListFile(impostor.AssetRoot)}));
+    ASSERT_FALSE(fs::exists(impostor.File) || fs::exists(FarFormBuildListFile(impostor.AssetRoot)));
+    EXPECT_EQ(CheckPackage(impostor.AssetRoot, results), looseLines);
+}
+
+namespace
+{
+
+// The status of the check and of the header read of the impostor file at `impostor.File`, and the lines they log.
+struct ImpostorRead
+{
+    FarFormStatus Check = FarFormStatus::Hit;
+    FarFormStatus Header = FarFormStatus::Hit;
+    std::vector<std::string> Lines;
+};
+
+ImpostorRead ReadImpostor(const PackagedImpostor& impostor)
+{
+    ImpostorRead read;
+    TestLog::ScopedEngineLogCapture capture(&read.Lines);
+    const FarFormKey key = BakedKey(impostor.Combination);
+    read.Check = CheckFarFormFile(impostor.File, kTree, impostor.Combination, &key).Status;
+    FarMatchRecord match;
+    read.Header = ReadFarFormHeader(impostor.File, kTree, impostor.Combination, &key, match);
+    return read;
+}
+
+} // namespace
+
+// An impostor file that is cut short or missing reads from the packed file as it reads loose: the same status and the
+// same lines. A cut file's reads stop at its end, so no range past the end reaches the packed file.
+TEST(FarFormPackage, ACutOrMissingImpostorFileReadsTheSameFromThePackedFileAsLoose)
+{
+    const TestUtils::ScopedTempDir folder{TestUtils::MakeUniqueTempDirectory("far-package-packed-cut")};
+    const fs::path game = folder.Path() / "Game";
+    const PackagedImpostor impostor = WritePackagedImpostor(game);
+    std::vector<uint8_t> whole;
+    {
+        std::ifstream in(impostor.File, std::ios::binary);
+        whole.assign(std::istreambuf_iterator<char>(in), {});
+    }
+    ASSERT_GT(whole.size(), 32u);
+    const fs::path other = game / "Assets" / "other.txt";
+    // The bytes kept: half (the header whole and the maps cut, so the check reads past the end), 16 (shorter than the
+    // header), none (no file and no entry).
+    for (const std::size_t kept : {whole.size() / 2, std::size_t{16}, std::size_t{0}})
+    {
+        SCOPED_TRACE(kept);
+        fs::remove(impostor.File);
+        if (kept != 0)
+        {
+            std::ofstream out(impostor.File, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(whole.data()), static_cast<std::streamsize>(kept));
+        }
+        std::ofstream(other) << "beside";
+        const ImpostorRead loose = ReadImpostor(impostor);
+        if (kept == whole.size() / 2)
+        {
+            EXPECT_EQ(loose.Header, FarFormStatus::Hit) << "the half file holds the whole header";
+            EXPECT_EQ(loose.Check, FarFormStatus::Corrupt);
+        }
+        else if (kept == 0)
+        {
+            EXPECT_EQ(loose.Check, FarFormStatus::Missing);
+            EXPECT_EQ(loose.Header, FarFormStatus::Missing);
+        }
+        else
+            EXPECT_EQ(loose.Check, FarFormStatus::Corrupt);
+
+        std::vector<fs::path> files{other};
+        if (kept != 0)
+            files.push_back(impostor.File);
+        const fs::path archive = folder.Path() / std::to_string(kept) / "Content.gepak";
+        fs::create_directories(archive.parent_path());
+        const FileSystem::ScopedShippedContent shipped(archive, game, TakeIntoPackedFile(game, files));
+        ASSERT_FALSE(fs::exists(impostor.File));
+        const ImpostorRead packed = ReadImpostor(impostor);
+        EXPECT_EQ(packed.Check, loose.Check);
+        EXPECT_EQ(packed.Header, loose.Header);
+        EXPECT_EQ(packed.Lines, loose.Lines);
+    }
+}
+
+// A game with no list of built impostors reads it as missing, not as an empty list or a damaged one, loose and from a
+// packed file that holds other files, and logs nothing.
+TEST(FarFormPackage, AMissingListReadsMissingLooseAndFromThePackedFile)
+{
+    const TestUtils::ScopedTempDir folder{TestUtils::MakeUniqueTempDirectory("far-package-no-list")};
+    const fs::path game = folder.Path() / "Game";
+    const fs::path other = game / "Assets" / "other.txt";
+    fs::create_directories(other.parent_path());
+    std::ofstream(other) << "beside";
+    std::vector<std::string> lines;
+    TestLog::ScopedEngineLogCapture capture(&lines);
+    Vector<FarFormBuildEntry> entries;
+    EXPECT_EQ(ReadFarFormBuildList(FarFormBuildListFile(game / "Assets"), entries), FarFormBuildListStatus::Missing);
+    const FileSystem::ScopedShippedContent shipped(folder.Path() / "Content.gepak", game,
+                                                   TakeIntoPackedFile(game, {other}));
+    EXPECT_EQ(ReadFarFormBuildList(FarFormBuildListFile(game / "Assets"), entries), FarFormBuildListStatus::Missing);
+    EXPECT_EQ(LinesWith(lines, ""), 0);
 }

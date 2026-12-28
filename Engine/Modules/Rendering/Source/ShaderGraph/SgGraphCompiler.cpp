@@ -72,6 +72,12 @@ std::string ZeroExpressionForType(const std::string& glslType)
 {
     if (glslType == "vec2" || glslType == "vec3" || glslType == "vec4")
         return glslType + "(0.0)";
+    if (glslType == "int")
+        return "0";
+    if (glslType == "uint")
+        return "0u";
+    if (glslType == "bool")
+        return "false";
     return "0.0";
 }
 
@@ -218,8 +224,9 @@ std::optional<std::string> GetEngineInputExpr(const std::string& port, bool vert
     {
         if (port == "Position")
             return "position";
+        // Normal and Tangent are in the frame of the position: posed for a skinned mesh (adapter_vertex.glsl).
         if (port == "Normal")
-            return "aNormal";
+            return "GE_VertexNormal()";
         if (port == "UV0")
             return "aUV0";
         if (port == "UV1")
@@ -227,7 +234,7 @@ std::optional<std::string> GetEngineInputExpr(const std::string& port, bool vert
         if (port == "VertexColor")
             return "aColor";
         if (port == "Tangent")
-            return "aTangent";
+            return "GE_VertexTangent()";
         // The vertex stage deforms at its endpoint's clock (instance_io.glsl), never the
         // per-view global, so the same ModifyVertex can run at a second endpoint.
         if (port == "Time")
@@ -417,9 +424,8 @@ std::string DefaultTextureNameForNode(std::string_view typeId)
         return "textureArrayMap";
     if (typeId == "SampleCubemap")
         return "cubemap";
-    if (typeId == "SampleTexture2D" || typeId == "SampleTexture")
-        return "albedoMap";
-    if (typeId == "TriplanarTexture")
+    if (typeId == "SampleTexture2D" || typeId == "SampleTexture" || typeId == "SampleTexture2DLOD" ||
+        typeId == "TriplanarTexture" || typeId == "TriplanarSample" || typeId == "CurveTexture")
         return "albedoMap";
     return {};
 }
@@ -440,19 +446,10 @@ std::optional<std::string> FindNodePortDefault(const SgGraphNode& node, const Sg
     return std::nullopt;
 }
 
-std::string DefaultSurfacePortExpression(const SgPortMeta& port)
+std::string DefaultVertexPortExpression(const SgPortMeta& port)
 {
-    if (port.GlslType == "vec3")
-    {
-        if (port.Name == "normal")
-            return "normalize(sIn.normalWS)";
-        if (port.Name == "view")
-            return "normalize(sIn.viewDirWS)";
-        if (port.Name == "position" || port.Name == "worldPosition")
-            return "sIn.positionWS";
-    }
-    if (port.GlslType == "vec2" && (port.Name == "uv" || port.Name == "UV0"))
-        return "sIn.uv0";
+    if (port.GlslType == "vec3" && port.Hint == "position")
+        return "position";
     return {};
 }
 
@@ -462,7 +459,10 @@ std::string GetInputForPort(CompileContext& ctx, const SgGraphNode& node, const 
         return ResolveSourceExpr(ctx, *edge, port.GlslType, vertexStage);
 
     if (const std::optional<std::string> portDefault = FindNodePortDefault(node, port))
-        return *portDefault;
+    {
+        if (const std::string formatted = FormatPortDefaultExpression(*portDefault, port.GlslType); !formatted.empty())
+            return formatted;
+    }
 
     if (port.Name == "tex")
     {
@@ -470,14 +470,19 @@ std::string GetInputForPort(CompileContext& ctx, const SgGraphNode& node, const 
             return defaultTexture;
     }
 
-    if (!vertexStage)
+    if (!port.DefaultExpression.empty())
+        return port.DefaultExpression;
+
+    if (vertexStage)
+    {
+        if (const std::string vertexDefault = DefaultVertexPortExpression(port); !vertexDefault.empty())
+            return vertexDefault;
+    }
+    else
     {
         if (const std::string surfaceDefault = DefaultSurfacePortExpression(port); !surfaceDefault.empty())
             return surfaceDefault;
     }
-
-    if (!port.DefaultExpression.empty())
-        return port.DefaultExpression;
 
     return ZeroExpressionForType(port.GlslType);
 }
@@ -533,7 +538,12 @@ void CompileTriplanarTextureNode(CompileContext& ctx, const SgGraphNode& node, b
         return expr == "0.0" ? fallback : expr;
     };
 
-    const std::string position = editorInput("position", "vec3", "sIn.positionWS");
+    SgPortMeta positionPort;
+    positionPort.Name = "position";
+    positionPort.GlslType = "vec3";
+    const bool positionGiven = FindEdgeTo(ctx.doc, node.Id, positionPort.Name) != nullptr ||
+                               FindNodePortDefault(node, positionPort).has_value();
+    const std::string position = positionGiven ? editorInput("position", "vec3", "sIn.positionWS") : std::string{};
     const std::string normal = editorInput("normal", "vec3", "normalize(sIn.normalWS)");
     const std::string sharpness = editorInput("sharpness", "float", "4.0");
     const std::string tiling = editorInput("scale", "float", "1.0");
@@ -543,8 +553,14 @@ void CompileTriplanarTextureNode(CompileContext& ctx, const SgGraphNode& node, b
     std::ostringstream decl;
     decl << "vec3 " << weightsVar << " = SG_TriplanarWeights(" << normal << ", " << sharpness << ");\n";
     decl << "vec3 " << rgbVar << ";\n";
-    decl << "SG_TriplanarSample(" << tex << ", " << position << ", " << weightsVar << ", " << tiling << ", "
-         << rgbVar << ");\n";
+    // An unconnected position projects the position relative to the pass's render origin and adds that origin's
+    // pattern coordinate, so the texture keeps its world pattern at any distance. A given position keeps its frame.
+    if (positionGiven)
+        decl << "SG_TriplanarSample(" << tex << ", " << position << ", " << weightsVar << ", " << tiling << ", "
+             << rgbVar << ");\n";
+    else
+        decl << "SG_TriplanarSampleAnchored(" << tex << ", sIn.positionRelWS, GE_SurfaceOriginSector(), " << weightsVar
+             << ", " << tiling << ", " << rgbVar << ");\n";
     if (ctx.nodeBody)
         *ctx.nodeBody += decl.str();
 
@@ -582,7 +598,9 @@ void CompileNodeInstance(CompileContext& ctx, const SgGraphNode& node, bool vert
         positionPort.GlslType = "vec3";
         positionPort.DefaultExpression = "position";
         const std::string pos = GetInputForPort(ctx, node, positionPort, vertexStage);
-        ctx.portExprs.InsertOrAssign(PortKey(node.Id, "out"), "SG_Billboard(" + pos + ", inst)");
+        // SG_Billboard returns the billboarded corner in local space. Subtract the incoming vertex position
+        // rather than pos so wired custom inputs also yield a displacement for VertexOutput.PositionOffset.
+        ctx.portExprs.InsertOrAssign(PortKey(node.Id, "out"), "vec3(SG_Billboard(" + pos + ", inst) - position)");
         return;
     }
 

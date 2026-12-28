@@ -9,7 +9,11 @@ namespace GameEngine
 
 /// The Editor's conventional custom Player source tree. Native gameplay sources
 /// elsewhere in Assets belong to the separately staged user module.
-std::vector<std::filesystem::path> CollectCustomPlayerSources(const std::filesystem::path& assetRoot);
+/// Returns false, with an empty `sources` and an `error` that names the path, when the
+/// Source folder or an entry in it cannot be read. A missing Source folder is no error.
+bool CollectCustomPlayerSources(const std::filesystem::path& assetRoot,
+                                std::vector<std::filesystem::path>& sources,
+                                std::string& error);
 
 /// Prepares the desktop executable's source list. Custom sources are read-only;
 /// a custom main.cpp or PlayerApplication.cpp replaces the default application.

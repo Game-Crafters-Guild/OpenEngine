@@ -442,7 +442,8 @@ GE_ParallaxReliefCheck GE_ParallaxCheckRelief(vec2 heightUv, GE_ParallaxRay ray,
     check.onRelief = true;
     check.fetches = 0;
     int steps = ray.linearSteps;
-    if (steps <= 0)
+    // A negative rayDepthError: the depth stored the samples' floor, which has no hit to check.
+    if (steps <= 0 || rayDepthError < 0.0f)
         return check;
     float parts = float(steps) * float(max(min(steps, kParallaxRefinementBudget), 1));
     float gapAt = GE_ParallaxSampleHeight(heightUv + ray.heightUvEnd * rayDepth, lod) - (1.0f - rayDepth);

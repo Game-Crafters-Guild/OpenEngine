@@ -2,9 +2,13 @@
 
 #include "Mathematics/Interpolation.h"
 #include "Mathematics/Vector2.h"
+#include "Mathematics/WorldPosition.h"
+#include "Rendering/Camera/CameraTypes.h"
+#include "Rendering/Common/Frustum.h"
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace GameEngine::Ocean
 {
@@ -44,7 +48,7 @@ struct PatchSkirts
     int32 ZPlus = 0;
 };
 
-constexpr uint32 kGeometryLodCount = 8u;
+constexpr uint32 kGeometryLodCount = static_cast<uint32>(OceanRingIndexCounts{}.size());
 // GE_OCEAN_RING_MIN_ROOT_SCALE and GE_OCEAN_RING_OCTAVE_BIAS of ocean_ring_layout.glsl.
 constexpr float32 kRingMinRootScale = 20.0f;
 constexpr float32 kRingOctaveBias = 1.0e-4f;
@@ -221,6 +225,64 @@ void AppendLod(OceanRingMesh& mesh, uint32 lod, uint32 cellsPerTile)
 
 } // namespace
 
+uint32 OceanRingIndexCount(const OceanRingIndexCounts& counts, const OceanParamsGPU& params,
+                           const Rendering::CameraData& camera)
+{
+    // Only the FFT path clamps both axes. A dynamic horizontal slope is unbounded.
+    const bool dynamic = params.DynamicWavesAvailable != 0u;
+    if (params.FFTCascadeCount == 0u || camera.ShadowPass.w < 0.0f ||
+        (dynamic && (params.DynWavesHorizontalDisplacement != 0.0f || !(params.DynWavesDisplacementClamp >= 0.0f))) ||
+        !(params.MaxHorizontalDisplacement >= 0.0f && params.MaxVerticalDisplacement >= 0.0f))
+        return counts.back();
+
+    // The adapter projects sector-relative XZ and rebases the displaced world Y.
+    // Allow for rounding the two additions to sea level before the sector subtraction.
+    const float32 originY = static_cast<float32>(camera.renderOriginSector[1]) *
+                            static_cast<float32>(Mathematics::kWorldSectorSize);
+    const float32 sea = params.SeaLevel - originY;
+    const float32 vertical = params.MaxVerticalDisplacement + (dynamic ? params.DynWavesDisplacementClamp : 0.0f);
+    const float32 pad = 1.0f + 8.0f * std::numeric_limits<float32>::epsilon() * (std::abs(params.SeaLevel) + vertical);
+    Mathematics::Vector4 planes[6];
+    Rendering::ExtractFrustumPlanes(camera.viewProjRel, planes);
+
+    // Split the water into four wedges about the ring eye. In the +X wedge, x >= |z|, a plane
+    // with -nx > |nz| loses at least (-nx - |nz|) per meter outward. Bound the last possible
+    // intersection even with maximum wave displacement. Every wedge needs a closing side plane.
+    float32 reach = 0.0f;
+    uint32 closed = 0u;
+    for (uint32 i = 0; i < 4u; ++i)
+    {
+        const auto& plane = planes[i];
+        const float32 x = std::abs(plane.x);
+        const float32 z = std::abs(plane.z);
+        const float32 slope = std::abs(x - z);
+        if (!(slope > 0.01f))
+            return counts.back();
+        const float32 distance = plane.x * params.RingEyeX + plane.y * sea + plane.z * params.RingEyeZ + plane.w;
+        const float32 margin = (x + z) * params.MaxHorizontalDisplacement + std::abs(plane.y) * vertical + pad;
+        const float32 limit = (distance + margin) / slope;
+        if (!std::isfinite(limit))
+            return counts.back();
+        reach = std::max(reach, limit);
+        closed |= x > z ? (plane.x < 0.0f ? 1u : 2u) : (plane.z < 0.0f ? 4u : 8u);
+    }
+    if (closed != 0xFu)
+        return counts.back();
+
+    // OceanPlaceRingVertex rounds the height down to an octave, at least half the clamped
+    // height. Each outer tile starts at least one tile out on one axis. Snap takes at most two
+    // cells inward and morph less than 1.5. Skirts extend only on the outside.
+    const float32 height = std::max(std::abs(params.RingEyeY - params.SeaLevel), kRingMinRootScale);
+    if (!std::isfinite(height))
+        return counts.back();
+    const float32 cells = std::max(params.RingCellsPerTile, kRingMinCellsPerTile);
+    float32 inner = height * (1.0f - 4.0f / cells); // LOD 1 is twice the root scale.
+    for (uint32 lod = 1; lod < kGeometryLodCount; ++lod, inner *= 2.0f)
+        if (inner > reach)
+            return counts[lod - 1u];
+    return counts.back();
+}
+
 float32 OceanRingSnapPeriod(float32 patchExtent, float32 cellsPerTile, float32 eyeHeightAboveSea)
 {
     const float32 outermostLodScale = std::exp2(static_cast<float32>(kGeometryLodCount - 1u));
@@ -242,7 +304,10 @@ OceanRingMesh BuildOceanRingMesh(uint32 cellsPerTile)
     mesh.Indices.reserve(patchCount * static_cast<size_t>(cellsPerTile + 1u) *
                          static_cast<size_t>(cellsPerTile + 1u) * 6u);
     for (uint32 lod = 0; lod < kGeometryLodCount; ++lod)
+    {
         AppendLod(mesh, lod, cellsPerTile);
+        mesh.IndexCounts[lod] = static_cast<uint32>(mesh.Indices.size());
+    }
     return mesh;
 }
 

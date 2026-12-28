@@ -66,12 +66,25 @@ protected:
     void TearDown() override
     {
         std::error_code ec;
+        if (!Closed.empty())
+            fs::permissions(Closed, fs::perms::owner_all, fs::perm_options::replace, ec);
         fs::remove_all(Root, ec);
+    }
+    std::vector<fs::path> Collect()
+    {
+        std::vector<fs::path> custom;
+        std::string error;
+        EXPECT_TRUE(CollectCustomPlayerSources(Assets, custom, error)) << error;
+        EXPECT_TRUE(error.empty()) << error;
+        return custom;
     }
     bool Prepare()
     {
-        return PreparePlayerSources(Templates, Generated, CollectCustomPlayerSources(Assets), Sources, Error);
+        return PreparePlayerSources(Templates, Generated, Collect(), Sources, Error);
     }
+
+    // A folder whose permission bits the test clears; TearDown restores them so the fixture can remove it.
+    fs::path Closed;
 };
 }
 
@@ -87,7 +100,7 @@ TEST_F(PlayerSourcePreparation, FirstExportWritesOnlyGeneratedDesktopSources)
     EXPECT_FALSE(fs::exists(Generated / "WebDistLoader.cpp"));
     EXPECT_FALSE(fs::exists(Generated / "WebMain.cpp"));
     EXPECT_EQ(Capture(Assets), before);
-    EXPECT_TRUE(CollectCustomPlayerSources(Assets).empty());
+    EXPECT_TRUE(Collect().empty());
 }
 
 TEST_F(PlayerSourcePreparation, RepeatedExportRefreshesChangedAndNewCompanionsWithoutAssetWrites)
@@ -106,7 +119,7 @@ TEST_F(PlayerSourcePreparation, RepeatedExportRefreshesChangedAndNewCompanionsWi
     EXPECT_EQ(Read(Generated / "NewCompanion.h"), Read(Templates / "NewCompanion.h"));
     EXPECT_EQ(fs::last_write_time(Generated / "PlayerApplication.cpp"), unchangedTime);
     EXPECT_EQ(Capture(Assets), before);
-    EXPECT_TRUE(CollectCustomPlayerSources(Assets).empty());
+    EXPECT_TRUE(Collect().empty());
 }
 
 TEST_F(PlayerSourcePreparation, CustomApplicationAndLegacyCopiesAreNeverRefreshed)
@@ -117,7 +130,7 @@ TEST_F(PlayerSourcePreparation, CustomApplicationAndLegacyCopiesAreNeverRefreshe
     Write(Assets / "Source/WebDistLoader.cpp", "// ambiguous old copy remains user-owned\n");
     const auto before = Capture(Assets);
     ASSERT_TRUE(Prepare()) << Error;
-    EXPECT_EQ(Sources, CollectCustomPlayerSources(Assets));
+    EXPECT_EQ(Sources, Collect());
     EXPECT_FALSE(fs::exists(Generated));
     EXPECT_EQ(Capture(Assets), before);
     ASSERT_TRUE(Prepare()) << Error;
@@ -143,13 +156,92 @@ TEST_F(PlayerSourcePreparation, CustomHelpersAreAddedButGameplaySourcesStayInThe
     Write(Assets / "Source/Helpers/Utility.h", "// executable helper header\n");
     Write(Assets / "Source/notes.txt", "not a source\n");
     const auto before = Capture(Assets);
-    const auto custom = CollectCustomPlayerSources(Assets);
+    const auto custom = Collect();
     ASSERT_EQ(custom.size(), 2u);
     ASSERT_TRUE(Prepare()) << Error;
     EXPECT_EQ(Sources.size(), 5u);
     EXPECT_EQ(Capture(Assets), before);
     for (const auto& source : Sources)
         EXPECT_NE(source.filename(), "Gameplay.cpp");
+}
+
+// The Build panel turns this error into its refusal of the build. A collector that skipped
+// the entry would let a build ship the template's entry point in place of the project's own.
+TEST_F(PlayerSourcePreparation, ASourceEntryThatCannotBeReadFailsWithAnErrorThatNamesThePath)
+{
+    Write(Assets / "Source/Open.cpp", "// readable helper\n");
+    const fs::path link = Assets / "Source/Loop.cpp";
+    std::error_code linkError;
+    fs::create_symlink("Loop.cpp", link, linkError);
+    if (linkError)
+        GTEST_SKIP() << "this machine cannot make a symbolic link (" << linkError.message()
+                     << "); on Windows that needs developer mode or the privilege to create symbolic links";
+    std::error_code queryError;
+    static_cast<void>(fs::is_regular_file(link, queryError));
+    if (!queryError)
+        GTEST_SKIP() << "a link that points at itself does not make the query fail on this platform";
+
+    std::vector<fs::path> custom;
+    EXPECT_FALSE(CollectCustomPlayerSources(Assets, custom, Error));
+    EXPECT_TRUE(custom.empty());
+    EXPECT_NE(Error.find(link.filename().string()), std::string::npos) << Error;
+
+    // The preparation names the same entry and the reason, without the library's own prefix.
+    EXPECT_FALSE(PreparePlayerSources(Templates, Generated, {link}, Sources, Error));
+    EXPECT_NE(Error.find(link.filename().string()), std::string::npos) << Error;
+    EXPECT_EQ(Error.find("filesystem error"), std::string::npos) << Error;
+}
+
+// A link to a missing file is not a regular file, so it is not a source and is no error.
+TEST_F(PlayerSourcePreparation, ALinkToAMissingFileIsNotASource)
+{
+    Write(Assets / "Source/Open.cpp", "// readable helper\n");
+    std::error_code linkError;
+    fs::create_symlink("Missing.cpp", Assets / "Source/Gone.cpp", linkError);
+    if (linkError)
+        GTEST_SKIP() << "this machine cannot make a symbolic link (" << linkError.message()
+                     << "); on Windows that needs developer mode or the privilege to create symbolic links";
+
+    EXPECT_EQ(Collect(), std::vector<fs::path>{Assets / "Source/Open.cpp"});
+}
+
+// A folder the collector cannot search may hold the project's own entry point, so it is an error, not a skip.
+TEST_F(PlayerSourcePreparation, AFolderThatCannotBeSearchedFailsWithAnErrorThatNamesTheFolder)
+{
+    Write(Assets / "Source/Open.cpp", "// readable helper\n");
+    Write(Assets / "Source/Closed/main.cpp", "// custom entry point\n");
+    Closed = Assets / "Source/Closed";
+    fs::permissions(Closed, fs::perms::none, fs::perm_options::replace);
+    std::error_code probeError;
+    static_cast<void>(fs::directory_iterator(Closed, probeError));
+    if (!probeError)
+        GTEST_SKIP() << "a folder without permission bits still opens: the test runs as root, or the file system "
+                        "(on Windows, NTFS) ignores the bits";
+
+    std::vector<fs::path> custom;
+    EXPECT_FALSE(CollectCustomPlayerSources(Assets, custom, Error));
+    EXPECT_TRUE(custom.empty());
+    EXPECT_NE(Error.find("Closed"), std::string::npos) << Error;
+}
+
+// A Source folder whose own query fails may hold the project's own entry point, so it is an error, not a missing folder.
+TEST_F(PlayerSourcePreparation, ASourceFolderThatCannotBeQueriedFailsWithAnErrorThatNamesTheFolder)
+{
+    const fs::path source = Assets / "Source";
+    std::error_code linkError;
+    fs::create_symlink("Source", source, linkError);
+    if (linkError)
+        GTEST_SKIP() << "this machine cannot make a symbolic link (" << linkError.message()
+                     << "); on Windows that needs developer mode or the privilege to create symbolic links";
+    std::error_code queryError;
+    static_cast<void>(fs::status(source, queryError));
+    if (!queryError)
+        GTEST_SKIP() << "a link that points at itself does not make the query fail on this platform";
+
+    std::vector<fs::path> custom;
+    EXPECT_FALSE(CollectCustomPlayerSources(Assets, custom, Error));
+    EXPECT_TRUE(custom.empty());
+    EXPECT_NE(Error.find(source.generic_string()), std::string::npos) << Error;
 }
 
 TEST_F(PlayerSourcePreparation, MissingManifestFailsBeforeWritingGeneratedSources)
@@ -197,4 +289,17 @@ TEST_F(PlayerSourcePreparation, EmptyManifestCannotProduceAnEmptyExecutable)
     EXPECT_FALSE(Prepare());
     EXPECT_NE(Error.find("nonempty"), std::string::npos);
     EXPECT_FALSE(fs::exists(Generated));
+}
+
+// A name in two scripts is outside every single code page. The dedupe keys and the texts are UTF-8, so the
+// preparation keeps one copy of the source and throws nothing.
+TEST_F(PlayerSourcePreparation, ASourceNameInTwoScriptsIsCollectedAndDeduplicated)
+{
+    const fs::path helper = Assets / "Source" / fs::path(u8"Größe_名前.cpp");
+    Write(helper, "// helper whose name is in two scripts\n");
+    ASSERT_EQ(Collect(), std::vector<fs::path>{helper});
+    ASSERT_TRUE(PreparePlayerSources(Templates, Generated, {helper, helper.parent_path() / "." / helper.filename()},
+                                     Sources, Error)) << Error;
+    ASSERT_EQ(Sources.size(), 4u);
+    EXPECT_EQ(Sources.front(), helper);
 }

@@ -54,7 +54,7 @@ class FileSinkOpenFailureTest : public ::testing::Test
     FileSink::Config ConfigForLogPath() const
     {
         FileSink::Config cfg;
-        cfg.filename = m_LogPath.string().c_str();
+        cfg.path = m_LogPath;
         cfg.append = true;
         cfg.autoFlush = true;
         return cfg;
@@ -108,7 +108,7 @@ TEST_F(FileSinkOpenFailureTest, AFailedOpenStopsRecreatingTheParentDirectory)
     ASSERT_TRUE(std::filesystem::create_directories(nestedLog, ec)) << ec.message();
 
     FileSink::Config cfg;
-    cfg.filename = nestedLog.string().c_str();
+    cfg.path = nestedLog;
     cfg.append = true;
     cfg.autoFlush = true;
     FileSink sink(cfg);

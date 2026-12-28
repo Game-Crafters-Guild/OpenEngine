@@ -21,7 +21,7 @@ same code. Provision both tools with toolchain/setup.py.
 from __future__ import annotations
 
 import argparse
-import platform
+import os
 import shutil
 import subprocess
 import sys
@@ -42,9 +42,9 @@ void main() { values[gl_GlobalInvocationID.x] = gl_GlobalInvocationID.x * 3u + 7
 
 
 def HostToolchainDir() -> Path:
-    machine = platform.machine().lower()
     if sys.platform == "darwin":
-        host = "macos-arm64" if machine in ("arm64", "aarch64") else "macos-x64"
+        # platform.machine() asks WMI on Windows. When WMI answers late, that query can crash the interpreter.
+        host = "macos-arm64" if os.uname().machine == "arm64" else "macos-x64"
     elif sys.platform.startswith("linux"):
         host = "linux-x64"
     else:

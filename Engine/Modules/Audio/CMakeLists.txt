@@ -8,6 +8,7 @@ file(GLOB_RECURSE AUDIO_PUBLIC_HEADERS
 
 set(AUDIO_SOURCES
     Source/AudioDecoderConfig.cpp
+    Source/AudioScriptApi.cpp
     Source/AudioSystem.cpp
     Source/MiniaudioBackend.cpp
     Source/miniaudio_impl.c

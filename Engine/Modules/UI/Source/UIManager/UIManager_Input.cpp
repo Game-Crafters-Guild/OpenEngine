@@ -1,19 +1,26 @@
 #include "UI/UIManager.h"
+#include "UIManager_Internal.h"
 
 #include "Input/InputSystem.h"
 #include "Input/KeyCodes.h"
 #include "Logger/Logger.h"
 #include "Memory/ScratchScope.h"
+#include "Platform/SystemMetrics.h"
 #include "UI/Controls/Mount.h"
 #include "UI/Interaction/DragDrop/DragDropManager.h"
 #include "UI/Interaction/TooltipOverlay.h"
+#include "UI/HandlerFaultGuard.h"
+#include "UI/StyleProperties.h"
 #include "UI/UiContext.h"
 #include "UI/UIElement.h"
 #include "UI/UIEvents.h"
 #include "UI/Utf8Helpers.h"
 #include "UI/Internal/AttributeAccess.h"
 
+#include <chrono>
+#include <cmath>
 #include <filesystem>
+#include <optional>
 
 using namespace GameEngine;
 
@@ -33,18 +40,56 @@ public:
     ScopedInputEventDispatchGuard& operator=(const ScopedInputEventDispatchGuard&) = delete;
 };
 
-// The delivery rule for disabled subtrees: an element that is disabled, or inside a disabled
-// element (a mount's content counts as its host's), receives no press, release, key or text
-// input and takes no focus, the way a disabled form control behaves. Such input goes to the first
-// ancestor outside the disabled subtree instead (FirstInputReceiver), so the panels around it
-// still hear it. Hover, and so tooltips, and the wheel still reach the element: scrolling only
-// reads, so a disabled list still scrolls, and a control that changes a value on the wheel checks
-// its own enabled state. A pointer stream captured before the disable keeps its moves and ends as
-// a cancel at the release. Hit testing is unaffected. Controls keep their own enabled checks as a
-// second guarantee.
+// A press or a release on a disabled element, or on one in a disabled container, goes to the first
+// ancestor outside it (FirstInputReceiver). Hover and the wheel still reach it. Keys, text and focus
+// follow TakesKeyboardInput.
 bool ReceivesInput(const UIElement* el)
 {
     return el && el->IsEnabledInHierarchy();
+}
+
+// False when the resolved style of `element` or of an element on its DFS chain has `display: none`,
+// or the element's own visibility is hidden. It reads the styles of the last cascade.
+bool IsShownInHierarchy(const UIElement& element)
+{
+    for (const UIElement* node = &element; node; node = node->GetDfsParent())
+    {
+        if (node->GetResolvedStyle().Layout.DisplayMode == DisplayMode::None)
+            return false;
+    }
+    return element.GetResolvedStyle().Visual.Visible;
+}
+
+// True when code has given `element` a display value that shows it, and the next cascade applies it. Such a value marks
+// the layout and not the style.
+bool IsShownByCodeAtTheNextCascade(const UIElement& element)
+{
+    const std::optional<DisplayMode> display = element.Style().Get(Style::Display);
+    return element.IsDirty(UIElement::LayoutDirty) && display && *display != DisplayMode::None;
+}
+
+// The rule for focus that code sets: TakesKeyboardInput, but a style marked to wait for the next
+// cascade counts as shown, so code can show an element and focus it in one step. A running
+// transition also sets that mark, so the check after the next cascade judges such focus again.
+bool TakesKeyboardInputOrAwaitsCascade(const UIElement& element)
+{
+    if (!element.IsEnabledInHierarchy())
+        return false;
+    bool stylesResolved = true;
+    for (const UIElement* node = &element; node; node = node->GetDfsParent())
+    {
+        if (node->IsDirty(UIElement::StyleDirty))
+        {
+            stylesResolved = false;
+        }
+        else if (node->GetResolvedStyle().Layout.DisplayMode == DisplayMode::None)
+        {
+            if (!IsShownByCodeAtTheNextCascade(*node))
+                return false;
+            stylesResolved = false;
+        }
+    }
+    return !stylesResolved || element.GetResolvedStyle().Visual.Visible;
 }
 
 // True when a CSS transform applies anywhere on `el`'s DFS chain. Every bubble
@@ -83,7 +128,81 @@ UIElement* FirstInputReceiver(UIElement* el)
         el = el->GetParent();
     return el;
 }
+
+// A press of the left or the right button closes the open popups that it lands outside of. A press of
+// another button passes the popups by.
+bool DismissesPopups(int button)
+{
+    constexpr int kLeftMouseButton = 0;
+    constexpr int kRightMouseButton = 1;
+    return button == kLeftMouseButton || button == kRightMouseButton;
+}
+
+// Where a key or text aimed at `element` is delivered: `element`, or the first ancestor on the
+// event's bubble path (GetParent) that takes keyboard input. Null when there is none.
+UIElement* FirstKeyReceiver(UIElement* element)
+{
+    while (element && !TakesKeyboardInput(*element))
+        element = element->GetParent();
+    return element;
+}
+
+bool IsDialog(const UIElement& element)
+{
+    return element.GetOverlayLayer() == OverlayLayer::BlockingDialog;
+}
+
+// The part of the window that Tab stays in: the nearest docked panel or dialog around `focused`, else null for the
+// whole window. DockPanel adds the class "panel".
+UIElement* FindTabScope(UIElement* focused)
+{
+    for (UIElement* element = focused; element; element = element->GetParent())
+        if (element->HasClass("panel") || IsDialog(*element))
+            return element;
+    return nullptr;
+}
+
+// The open dialog that lies on top: `focusOrder` has the order of the tree, and a later dialog covers an earlier one.
+// Null without an open dialog. A dialog without a stop is not found.
+UIElement* FindOpenDialog(const std::vector<std::string>& focusOrder, UIElement& root)
+{
+    for (size_t i = focusOrder.size(); i-- > 0;)
+    {
+        UIElement* const stop = root.FindById(HashStringId(focusOrder[i]));
+        if (!stop || !TakesKeyboardInput(*stop))
+            continue;
+        for (UIElement* element = stop; element; element = element->GetParent())
+            if (IsDialog(*element))
+                return element;
+    }
+    return nullptr;
+}
+
+// The index in `order` that Tab moves to from `from` (-1 for none), wrapping at the ends: the first
+// entry whose element under `root` takes keyboard input. The cached order can miss a style change,
+// so each entry is checked here. -1 when no entry qualifies.
+int NextTabTarget(const std::vector<std::string>& order, int from, bool backwards, UIElement& root)
+{
+    const int count = static_cast<int>(order.size());
+    int index = from;
+    for (int step = 0; step < count; ++step)
+    {
+        if (backwards)
+            index = (index <= 0) ? count - 1 : index - 1;
+        else
+            index = (index + 1) % count;
+        const UIElement* candidate = root.FindById(HashStringId(order[static_cast<size_t>(index)]));
+        if (candidate && TakesKeyboardInput(*candidate))
+            return index;
+    }
+    return -1;
+}
 } // namespace
+
+bool GameEngine::TakesKeyboardInput(const UIElement& element)
+{
+    return element.IsEnabledInHierarchy() && IsShownInHierarchy(element);
+}
 
 void UIManager::OnMouseMove(float x, float y)
 {
@@ -135,11 +254,10 @@ void UIManager::OnCursorEnter(bool entered)
 
 UIElement* UIManager::ResolveButtonTarget() const
 {
-    // Capture outranks the pointer: a control that took the gesture keeps it
-    // even once the cursor has left, which is the same rule the release edge
-    // and CancelPress apply.
-    if (m_MouseCaptured && m_CaptureElement)
-        return m_CaptureElement;
+    // Capture outranks the pointer for release and cancel. A holder that left
+    // the tree resolves to null so the gesture does not leak to a bystander.
+    if (m_MouseCaptured)
+        return ResolveCaptureHolder();
     return PointerTargetForDispatch();
 }
 
@@ -158,6 +276,24 @@ UIElement* UIManager::PointerTargetForDispatch() const
     if (!m_MouseMoved)
         return m_HoveredInstanceId != 0 ? FindElementByInstanceId(m_HoveredInstanceId) : nullptr;
     return FindPointerTargetAt(m_MouseX, m_MouseY);
+}
+
+UIManager::PointerPressRoute UIManager::RoutePointerPress(UIElement* pointerTarget, int button) const
+{
+    // Capture outranks the pointer, as on the release edge. A holder that left the tree is not found
+    // by its id: its capture ends at the next update, and the press goes by the pointer until then.
+    UIElement* const holder = ResolveCaptureHolder();
+    PointerPressRoute route;
+    route.Target = holder ? holder : pointerTarget;
+    if (DismissesPopups(button) && PressLandsOutsideOpenPopups(route.Target))
+    {
+        route.Swallowed = true;
+        return route;
+    }
+    // A press on a disabled subtree goes to the first ancestor outside it (FirstInputReceiver), so
+    // nothing in it arms, captures or starts a drag. A capture holder receives the press as it is.
+    route.Receiver = holder ? holder : FirstInputReceiver(route.Target);
+    return route;
 }
 
 void UIManager::MarkPseudoStateForSyncTransition(uint64_t activeBeforeInstanceId,
@@ -206,6 +342,18 @@ void UIManager::MarkPseudoStateForSyncTransition(uint64_t activeBeforeInstanceId
     }
 }
 
+void UIManager::CountPress(int button)
+{
+    constexpr float kDoubleClickTolerancePx = 8.0f;
+    const auto now = std::chrono::steady_clock::now();
+    const bool isNextOfRow = button == m_LastPress.Button &&
+                             now - m_LastPress.Time < Platform::GetDoubleClickInterval() &&
+                             std::abs(m_MouseX - m_LastPress.X) <= kDoubleClickTolerancePx &&
+                             std::abs(m_MouseY - m_LastPress.Y) <= kDoubleClickTolerancePx;
+    m_LastPress = {.Time = now, .X = m_MouseX, .Y = m_MouseY, .Button = button,
+                   .ClickCount = isNextOfRow ? m_LastPress.ClickCount + 1 : 1};
+}
+
 bool UIManager::OnMouseButton(int button, bool down)
 {
     UI::UiContextScope uiScope(m_Dispatcher.get(), m_Scheduler.get());
@@ -240,6 +388,8 @@ bool UIManager::OnMouseButton(int button, bool down)
 
     if (!isEdge)
         return false;
+    if (down)
+        CountPress(button);
     m_MouseButton = button;
     m_MouseDown = down;
     m_ButtonEdgeSinceLastUpdate = true;
@@ -262,13 +412,15 @@ bool UIManager::DispatchMouseButtonPress()
     DismissActiveTooltip();
 
     UIElement* const pointerTarget = PointerTargetForDispatch();
-    UIElement* target = m_MouseCaptured ? ResolveButtonTarget() : pointerTarget;
+    UIElement* const pressedFocusTarget = pointerTarget ? pointerTarget->ResolveFocusTarget() : nullptr;
+    m_PressFocusId = pressedFocusTarget && pressedFocusTarget->IsFocusable() ? EnsureElementId(pressedFocusTarget)
+                                                                            : std::string{};
+    const PointerPressRoute route = RoutePointerPress(pointerTarget, m_MouseButton);
 
-    constexpr int kLeftMouseButton = 0;
-    constexpr int kRightMouseButton = 1;
-    if (m_MouseButton == kLeftMouseButton || m_MouseButton == kRightMouseButton)
+    if (DismissesPopups(m_MouseButton))
     {
-        if (DismissPopupsForOutsidePress(target))
+        DismissPopupsForOutsidePress(route.Target);
+        if (route.Swallowed)
         {
             // Consume the outside click that dismissed the popup, and capture
             // the rest of this press so controls underneath the closing popup
@@ -298,17 +450,13 @@ bool UIManager::DispatchMouseButtonPress()
 
     bool treeMutated = false;
     const uint64_t treeGenBefore = m_TreeStructureGeneration.load(std::memory_order_relaxed);
-    // A press on a disabled subtree goes to the first ancestor outside it (FirstInputReceiver), so
-    // nothing in it arms, captures or starts a drag. It still dismissed an open popup above.
-    if (!m_MouseCaptured)
-        target = FirstInputReceiver(target);
     // DispatchBubbleEvent, not a bare bubble: accepting a handler's capture
     // request is part of dispatching a press, and it is what every drag,
     // slider and scrollbar gesture is built on.
     const bool consumed =
-        target ? DispatchBubbleEvent(target, kEventMouseDown, m_MouseButton, /*bubble=*/true, treeMutated,
-                                     treeGenBefore)
-               : false;
+        route.Receiver ? DispatchBubbleEvent(route.Receiver, kEventMouseDown, m_MouseButton, /*bubble=*/true,
+                                             treeMutated, treeGenBefore)
+                       : false;
 
     m_FocusViaKeyboard = false;
     // If the press started a captured interaction (drag, slider, etc.), defer
@@ -316,11 +464,11 @@ bool UIManager::DispatchMouseButtonPress()
     // before move.
     if (!treeMutated && !m_FocusExplicitSetDuringDispatch && !m_MouseCaptured)
     {
-        // A disabled control takes no focus from a press, as it takes none from
-        // Tab: pressing one leaves the caret nowhere rather than parking it on a
-        // control that refuses every key it is then sent.
+        // A disabled or hidden control takes no focus from a press, as it takes
+        // none from Tab: pressing one leaves the caret nowhere rather than parking
+        // it on a control that refuses every key it is then sent.
         UIElement* focusTarget = pointerTarget ? pointerTarget->ResolveFocusTarget() : nullptr;
-        if (focusTarget && focusTarget->IsFocusable() && focusTarget->IsEnabledInHierarchy())
+        if (focusTarget && focusTarget->IsFocusable() && TakesKeyboardInput(*focusTarget))
         {
             EnsureElementId(focusTarget);
             m_FocusId = focusTarget->GetId();
@@ -336,25 +484,20 @@ bool UIManager::DispatchMouseButtonPress()
 
 bool UIManager::DispatchMouseButtonRelease()
 {
+    const bool hadCapture = m_MouseCaptured;
+    const uint64_t captureInstanceForFocus = hadCapture ? m_CaptureInstanceId : 0;
+    UIElement* const captureHolder = ResolveCaptureHolder();
+
     // A gesture whose capturer was disabled mid-drag (it or a container of it) ends as a cancel,
     // not a release (ReceivesInput): it lets go cleanly and completes nothing, no click and no drop.
-    if (m_MouseCaptured)
+    if (captureHolder && !ReceivesInput(captureHolder))
     {
-        if (UIElement* capturer = ResolveButtonTarget(); capturer && !ReceivesInput(capturer))
-        {
-            CancelPress(PointerCancelCause::CapturerDisabled);
-            return true;
-        }
+        CancelPress(PointerCancelCause::CapturerDisabled);
+        return true;
     }
 
-    const bool hadCapture = m_MouseCaptured;
-    UIElement* const capturedForFocus = m_CaptureElement;
-
-    UIElement* const pointerTarget = PointerTargetForDispatch();
-    UIElement* upTarget = hadCapture ? ResolveButtonTarget() : pointerTarget;
-    // A release on a disabled subtree goes to the first ancestor outside it (FirstInputReceiver).
-    if (!hadCapture)
-        upTarget = FirstInputReceiver(upTarget);
+    UIElement* const pointerTarget = hadCapture ? nullptr : PointerTargetForDispatch();
+    UIElement* upTarget = hadCapture ? captureHolder : FirstInputReceiver(pointerTarget);
 
     bool treeMutated = false;
     const uint64_t treeGenBefore = m_TreeStructureGeneration.load(std::memory_order_relaxed);
@@ -374,7 +517,6 @@ bool UIManager::DispatchMouseButtonRelease()
     }
 
     m_MouseCaptured = false;
-    m_CaptureElement = nullptr;
     m_CaptureInstanceId = 0;
     m_CaptureId.clear();
     if (hadCapture)
@@ -384,8 +526,11 @@ bool UIManager::DispatchMouseButtonRelease()
         m_MouseMoved = true;
     }
 
-    if (treeMutated)
+    if (treeMutated || m_TreeStructureGeneration.load(std::memory_order_relaxed) != treeGenBefore)
         return consumed;
+
+    UIElement* const capturedForFocus =
+        (captureHolder && captureInstanceForFocus != 0) ? FindElementByInstanceId(captureInstanceForFocus) : nullptr;
 
     bool preserveFocus = false;
     if (hadCapture && !m_FocusId.empty())
@@ -403,8 +548,9 @@ bool UIManager::DispatchMouseButtonRelease()
     // ends outside the control (text drag-selection past the field edge) still
     // focuses it, and a non-focusable capture (scrollbar thumb, splitter, the
     // root holding a swallowed press) ends without touching focus, whatever
-    // lies under the pointer by now. Only an uncaptured release focuses the
-    // pointer target.
+    // lies under the pointer by now. An uncaptured release focuses the pointer
+    // target when the press was on it too: a drag can end over another field, and
+    // a dialog that the press opened can lie under the pointer now.
     UIElement* released = nullptr;
     if (hadCapture)
     {
@@ -415,7 +561,8 @@ bool UIManager::DispatchMouseButtonRelease()
     if (!released && !hadCapture)
         released = pointerTarget;
     UIElement* focusTarget = released ? released->ResolveFocusTarget() : nullptr;
-    if (focusTarget && focusTarget->IsFocusable() && focusTarget->IsEnabledInHierarchy())
+    const bool wasPressed = hadCapture || (released && released->IsFocusTargetForId(m_PressFocusId));
+    if (focusTarget && wasPressed && focusTarget->IsFocusable() && TakesKeyboardInput(*focusTarget))
     {
         EnsureElementId(focusTarget);
         m_FocusId = focusTarget->GetId();
@@ -462,7 +609,6 @@ void UIManager::CancelPress(PointerCancelCause cause)
 
     // Cleared after dispatch so a handler cannot re-capture into a dead gesture.
     m_MouseCaptured = false;
-    m_CaptureElement = nullptr;
     m_CaptureInstanceId = 0;
     m_CaptureId.clear();
     // Retarget hover from scratch once a pointer is fed again.
@@ -526,11 +672,14 @@ bool UIManager::DispatchInputEvent(UIEvent& ev, bool allowHoveredFallback)
     UIElement* focusedEl = (root && !m_FocusId.empty()) ? root->FindById(HashStringId(m_FocusId)) : nullptr;
     UIElement* hoveredEl =
         (allowHoveredFallback && m_HoveredInstanceId != 0) ? FindElementByInstanceId(m_HoveredInstanceId) : nullptr;
-    // Keys and text never reach a disabled subtree, whether by focus (a control disabled while it
-    // holds focus, before the focus chain drops it) or by the hover fallback: they go to the first
-    // ancestor outside it (FirstInputReceiver), so a panel's own keys keep working over it.
-    focusedEl = FirstInputReceiver(focusedEl);
-    hoveredEl = FirstInputReceiver(hoveredEl);
+    // Keys and text go to the first element of the bubble path that takes keyboard input
+    // (FirstKeyReceiver), so a panel's own keys keep working over a disabled or hidden control.
+    // Focus that code set since the last cascade uses that focus rule until the cascade.
+    const bool focusAwaitsCascade =
+        m_FocusSetBeforeCascade && focusedEl && TakesKeyboardInputOrAwaitsCascade(*focusedEl);
+    if (!focusAwaitsCascade)
+        focusedEl = FirstKeyReceiver(focusedEl);
+    hoveredEl = FirstKeyReceiver(hoveredEl);
 
     bool handled = false;
     {
@@ -564,6 +713,10 @@ bool UIManager::OnChar(unsigned int codepoint)
         return false;
     if (m_FocusId.empty())
         return false;
+    // Some systems send Enter as a character too. The one of a repeat that OnKey dropped goes with it.
+    const bool isLineBreak = codepoint == '\n' || codepoint == '\r';
+    if (isLineBreak && m_HeldActivationKey.HasDroppedRepeat && !FocusTakesHeldActivationKey())
+        return m_HeldActivationKey.IsConsumed;
 
     m_KeyInputSinceLastUpdate = true;
 
@@ -577,7 +730,20 @@ bool UIManager::OnChar(unsigned int codepoint)
     return DispatchInputEvent(ev, /*allowHoveredFallback=*/false);
 }
 
-bool UIManager::OnKey(int key, int action, int mods)
+bool UIManager::FocusTakesHeldActivationKey() const
+{
+    UIElement* root = GetRootElement();
+    if (!root || m_FocusId.empty() || m_FocusId != m_HeldActivationKey.FocusId)
+        return false;
+    for (const UIElement* element = root->FindById(HashStringId(m_FocusId)); element; element = element->GetParent())
+    {
+        if (element->TakesHeldActivationKey())
+            return true;
+    }
+    return false;
+}
+
+bool UIManager::OnKey(const Platform::KeyStroke& stroke, int action, int mods)
 {
     UI::UiContextScope uiScope(m_Dispatcher.get(), m_Scheduler.get());
     // Key action constants (GLFW-compatible values)
@@ -598,6 +764,7 @@ bool UIManager::OnKey(int key, int action, int mods)
     }();
     static int s_KeyLogBudget = 128;
 
+    const int key = m_HeardKeys.Hear(stroke, action, mods);
     m_Modifiers.ApplyKeyEvent(key, isRelease, mods);
 
     // Escape cancels a locked drag, or a capture that asked for it, before
@@ -792,23 +959,16 @@ bool UIManager::OnKey(int key, int action, int mods)
             return false;
         m_FocusViaKeyboard = true;
 
-        // Tab cycles within the panel that currently holds focus, wrapping at the
+        // Tab cycles within the panel or the dialog that currently holds focus, wrapping at the
         // ends, instead of walking every focusable in the window. Without this,
         // tabbing past the last inspector field would continue into other panels
-        // rather than returning to the first field. The scope is the nearest
-        // ancestor carrying the "panel" class (added by DockPanel); when focus is
-        // not inside a panel we fall back to the global order.
+        // rather than returning to the first field, and past the last button of a dialog
+        // into what the dialog blocks. A press on the text of a dialog leaves no element with the
+        // focus; Tab then starts in the dialog that lies on top.
         UIElement* root = GetRootElement();
         UIElement* focusedEl = (root && !m_FocusId.empty()) ? root->FindById(HashStringId(m_FocusId)) : nullptr;
-        UIElement* scope = nullptr;
-        for (UIElement* p = focusedEl; p; p = p->GetParent())
-        {
-            if (p->HasClass("panel"))
-            {
-                scope = p;
-                break;
-            }
-        }
+        UIElement* scope = focusedEl || !root ? FindTabScope(focusedEl) : FindOpenDialog(m_FocusOrder, *root);
+        const bool isInDialog = scope && IsDialog(*scope);
 
         std::vector<std::string> scopedOrder;
         if (scope && root)
@@ -823,27 +983,28 @@ bool UIManager::OnKey(int key, int action, int mods)
             for (const std::string& id : m_FocusOrder)
             {
                 UIElement* e = root->FindById(HashStringId(id));
-                if (e && isWithin(e, scope))
+                // The dialog itself can have the focus, so that its keys work, but it is no stop of Tab.
+                if (e && isWithin(e, scope) && !(isInDialog && e == scope))
                     scopedOrder.push_back(id);
             }
         }
-        const std::vector<std::string>& order = scopedOrder.empty() ? m_FocusOrder : scopedOrder;
+        // Tab does not leave a dialog that has no stop.
+        const std::vector<std::string>& order = scopedOrder.empty() && !isInDialog ? m_FocusOrder : scopedOrder;
 
         // find current index within the active order
-        int idx = -1;
+        int currentIndex = -1;
         for (size_t i = 0; i < order.size(); ++i)
             if (order[i] == m_FocusId)
             {
-                idx = (int)i;
+                currentIndex = static_cast<int>(i);
                 break;
             }
-        bool backwards = (mods & Input::kModShift) != 0;
-        if (backwards)
-            idx = (idx <= 0) ? (int)order.size() - 1 : idx - 1;
-        else
-            idx = (idx + 1) % (int)order.size();
+        const bool backwards = (mods & Input::kModShift) != 0;
+        const int targetIndex = root ? NextTabTarget(order, currentIndex, backwards, *root) : -1;
+        if (targetIndex < 0)
+            return true;
         const std::string prevFocusId = m_FocusId;
-        m_FocusId = order[idx];
+        m_FocusId = order[static_cast<size_t>(targetIndex)];
         // OnKey runs before Update snapshots focus (ctx.focusIdForYoga), so the
         // DispatchEvents pass that repaints :focus / :focus-visible on mouse and
         // programmatic focus changes sees no diff for Tab and the focus outline
@@ -872,6 +1033,18 @@ bool UIManager::OnKey(int key, int action, int mods)
     if (!isPress && !isRelease && !isRepeat)
         return false;
 
+    const bool isActivation = Input::IsActivationKey(key);
+    if (isActivation && isRepeat && !FocusTakesHeldActivationKey())
+    {
+        const bool hasPress = m_HeldActivationKey.Key == key;
+        m_HeldActivationKey.HasDroppedRepeat |= hasPress;
+        return hasPress && m_HeldActivationKey.IsConsumed;
+    }
+    if (isActivation && isPress)
+        m_HeldActivationKey = {.Key = key, .FocusId = m_FocusId};
+    else if (isRelease && key == m_HeldActivationKey.Key)
+        m_HeldActivationKey = {};
+
     m_KeyInputSinceLastUpdate = true;
 
     // Keyboard input dismisses hover help, the same as a pointer press and the
@@ -887,6 +1060,7 @@ bool UIManager::OnKey(int key, int action, int mods)
     ev.X = m_MouseX;
     ev.Y = m_MouseY;
     ev.Key = key;
+    ev.PrintedKey = stroke.Printed;
     ev.Mods = mods;
     ev.Platform = m_Platform;
 
@@ -902,6 +1076,8 @@ bool UIManager::OnKey(int key, int action, int mods)
     // ordinary path for one raised by a toolbar click the pointer has since left.
     if (!consumed && !isRelease && key == Input::kKeyCode_Escape)
         consumed = DismissTopmostPopup();
+    if (isActivation && isPress)
+        m_HeldActivationKey.IsConsumed = consumed;
 
     if (s_KeyLog && s_KeyLogBudget-- > 0)
     {
@@ -952,14 +1128,17 @@ void UIManager::ReconcileModifierKeys(int liveMods)
 
 void UIManager::SetFocusById(const std::string& id)
 {
-    // A disabled element, or one inside a disabled element, takes no focus (ReceivesInput): the
-    // request leaves focus where it was. An id that does not resolve yet is kept, as before.
+    // A disabled or hidden element takes no focus (TakesKeyboardInputOrAwaitsCascade): the request
+    // leaves focus where it was. An id that does not resolve yet is kept. The check after the next
+    // cascade judges the focus again.
     if (!id.empty() && GetRootElement())
     {
-        if (const UIElement* el = GetRootElement()->FindById(HashStringId(id)); el && !ReceivesInput(el))
+        if (const UIElement* element = GetRootElement()->FindById(HashStringId(id));
+            element && !TakesKeyboardInputOrAwaitsCascade(*element))
             return;
     }
     m_FocusId = id;
+    m_FocusSetBeforeCascade = !id.empty();
     m_FocusExplicitSetDuringDispatch = true;
     // Made while a key is dispatched, the move answers that key: :focus-visible draws, as after
     // Tab. A press clears the origin again after its own dispatch.
@@ -968,8 +1147,8 @@ void UIManager::SetFocusById(const std::string& id)
     // Mark style dirty so :focus pseudo-class updates on the target element.
     if (!id.empty() && GetRootElement())
     {
-        if (auto* el = GetRootElement()->FindById(HashStringId(id)))
-            el->MarkDirty(UIElement::StyleDirty | UIElement::VisualDirty);
+        if (UIElement* element = GetRootElement()->FindById(HashStringId(id)))
+            element->MarkDirty(UIElement::StyleDirty | UIElement::VisualDirty);
     }
 }
 
@@ -1123,6 +1302,7 @@ bool UIManager::DispatchBubbleEvent(UIElement* target, EventId id, int button,
     }
     ev.Button = button;
     ev.ButtonDown = m_MouseDown;
+    ev.ClickCount = m_LastPress.ClickCount;
     ev.Target = target;
     ev.Mods = m_Modifiers.Mask();
     // Snapshot a stable bubble chain by instanceId so UI tree mutations during dispatch
@@ -1150,6 +1330,7 @@ bool UIManager::DispatchBubbleEvent(UIElement* target, EventId id, int button,
         }
     }
 
+    const std::uint64_t faultsBefore = UI::Detail::HandlerFaultCount();
     {
         // The guard lowers the depth when a handler throws; a raised depth makes every later
         // RemoveChild defer.
@@ -1186,15 +1367,28 @@ bool UIManager::DispatchBubbleEvent(UIElement* target, EventId id, int button,
     // Execute scheduled and deferred actions posted during dispatch after leaving event-dispatch.
     // Detect structural mutations via UIManager's tree-generation counter rather than guessing
     // based on "pending count" (many actions only mark dirty and do not change the tree).
+    // A due UI timer is a handler of its own, so its fault does not end this press.
+    std::uint64_t timerFaults = 0;
     if (m_Scheduler)
     {
+        const std::uint64_t faultsBeforeTimers = UI::Detail::HandlerFaultCount();
         m_Scheduler->ProcessDue();
+        timerFaults = UI::Detail::HandlerFaultCount() - faultsBeforeTimers;
     }
     if (m_Dispatcher)
     {
         m_Dispatcher->Drain();
     }
     if (!treeMutated) { if (m_TreeStructureGeneration.load(std::memory_order_relaxed) != treeGenBefore) treeMutated = true; }
+    // A handler that threw in this dispatch or in a posted action ends the press: the capture it
+    // asked for is refused, a held capture and a drag session are released, and the event counts
+    // as handled. A cancel that faults ends here too, or CancelPress would dispatch it again.
+    if (UI::Detail::HandlerFaultCount() - faultsBefore != timerFaults)
+    {
+        if (id != kEventMouseCancel)
+            CancelPress(PointerCancelCause::HandlerFailed);
+        return true;
+    }
     // Accept capture — but only if the requesting element survived the deferred actions above.
     // Prefer storing the pointer (re-resolved by id) to work across Mount portals.
     // A press whose requester did not survive (a dropdown item whose commit rebuilt the

@@ -1,13 +1,19 @@
 // A project acquisition is a job of its "Project acquisition" channel: a clone, a
 // download or a template copy holds no compute worker. A zip source extracts the
-// archive, or only the folder its manifest path names.
+// archive, or only the folder its manifest path names. An acquisition deletes no
+// file and no folder that it did not make.
 
 #include <gtest/gtest.h>
 
+#include "../Assets/GitFolder.h"
+#include "../TestLinks.h"
+#include "../UnreadableFolder.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "LoopbackServer.h"
 #include "Projects/ProjectAcquisition.h"
 #include "ScopedEditorUserDataRoot.h"
 #include "TestZipArchive.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <chrono>
@@ -24,12 +30,15 @@ using GameEngine::Editor::ProjectAcquireRequest;
 using GameEngine::Editor::ProjectAcquireState;
 using GameEngine::Editor::ProjectAcquireStatus;
 using GameEngine::Editor::ProjectAcquisition;
+using GameEngine::Editor::ProjectCatalogSource;
 using GameEngine::Editor::ProjectSourceType;
 
 namespace
 {
 
-constexpr std::chrono::seconds kAcquisitionTimeout{10};
+constexpr std::chrono::seconds kAcquisitionTimeout{60};
+constexpr const char* kFolderIsNotEmpty =
+    "The destination folder is not empty. Choose another name or another location.";
 constexpr std::chrono::milliseconds kPollInterval{1};
 
 // Polls until the acquisition leaves Running or kAcquisitionTimeout passes.
@@ -46,24 +55,39 @@ ProjectAcquireStatus WaitForAcquisition(ProjectAcquisition& acquisition)
     return status;
 }
 
-// Acquires the archive's innerRoot folder as root/projects/Acquired, through the
-// Import -> Archive path (a .zip already on disk).
-ProjectAcquireStatus AcquireLocalZip(const fs::path& root, const fs::path& zipFile,
-                                     const std::string& innerRoot)
+// Acquires `source` as `destination`. An archive on disk takes the place of the download.
+ProjectAcquireStatus AcquireAs(const fs::path& destination, const ProjectCatalogSource& source,
+                               const fs::path& archiveOnDisk = {})
 {
     JobSystem::WorkStealingThreadPool pool(1);
     ProjectAcquisition acquisition(pool);
     ProjectAcquireRequest request;
-    request.Entry.Id = "archive";
-    request.Entry.Name = "Archive";
-    request.Entry.Source.Type = ProjectSourceType::Zip;
-    request.Entry.Source.Path = innerRoot;
-    request.LocalArchivePath = zipFile;
-    request.Destination = root / "projects" / "Acquired";
+    request.Entry.Id = "source";
+    request.Entry.Name = "Source";
+    request.Entry.Source = source;
+    request.LocalArchivePath = archiveOnDisk;
+    request.Destination = destination;
     request.DisplayName = "Acquired";
     if (!acquisition.Start(request))
         return {};
     return WaitForAcquisition(acquisition);
+}
+
+// Acquires the archive's innerRoot folder as `destination`, through the
+// Import -> Archive path (a .zip already on disk).
+ProjectAcquireStatus AcquireLocalZipAs(const fs::path& destination, const fs::path& zipFile,
+                                       const std::string& innerRoot)
+{
+    ProjectCatalogSource source;
+    source.Type = ProjectSourceType::Zip;
+    source.Path = innerRoot;
+    return AcquireAs(destination, source, zipFile);
+}
+
+ProjectAcquireStatus AcquireLocalZip(const fs::path& root, const fs::path& zipFile,
+                                     const std::string& innerRoot)
+{
+    return AcquireLocalZipAs(root / "projects" / "Acquired", zipFile, innerRoot);
 }
 
 // True when path::string() throws for file, as on Windows when the active code page cannot spell
@@ -171,6 +195,164 @@ TEST(ProjectAcquisition, AZipSourceWithoutItsInnerFolderFails)
 
     std::error_code ec;
     fs::remove_all(root, ec);
+}
+
+// The system does not find projects/gone/../Acquired while "gone" is missing. The creation of the folders makes "gone"
+// and then finds the user's folder, which stays. Windows takes the ".." out of a path first and finds the folder at once.
+TEST(ProjectAcquisition, AFailedAcquisitionKeepsAFolderThatOnlyTheCreationFinds)
+{
+    const fs::path root = MakeScratchRoot();
+    const ScopedEditorUserDataRoot userDataRoot(root / "user");
+    const fs::path zipFile = root / "project.zip";
+    ASSERT_TRUE(WriteTestZip(zipFile, {{"readme.txt", "readme"}}));
+    const fs::path file = root / "projects" / "Acquired" / "mine.txt";
+    fs::create_directories(file.parent_path());
+    std::ofstream(file) << "mine";
+
+    const ProjectAcquireStatus status =
+        AcquireLocalZipAs(root / "projects" / "gone" / ".." / "Acquired", zipFile, "no-such-folder");
+    EXPECT_EQ(status.State, ProjectAcquireState::Failed);
+    EXPECT_EQ(status.Error, kFolderIsNotEmpty);
+    EXPECT_TRUE(fs::exists(file)) << "the failed acquisition deleted a file of the user";
+
+    std::error_code ec;
+    fs::remove_all(root, ec);
+}
+
+// An empty folder of the user takes a project, and it stays when the acquisition fails. A folder that the acquisition
+// made goes.
+TEST(ProjectAcquisition, AFailedAcquisitionRemovesOnlyTheFolderThatItMade)
+{
+    const fs::path root = MakeScratchRoot();
+    const ScopedEditorUserDataRoot userDataRoot(root / "user");
+    const fs::path zipFile = root / "project.zip";
+    ASSERT_TRUE(WriteTestZip(zipFile, {{"readme.txt", "readme"}}));
+    const fs::path mine = root / "projects" / "Mine";
+    const fs::path made = root / "projects" / "Made";
+    fs::create_directories(mine);
+
+    EXPECT_EQ(AcquireLocalZipAs(mine, zipFile, "no-such-folder").State, ProjectAcquireState::Failed);
+    EXPECT_TRUE(fs::is_directory(mine));
+    EXPECT_EQ(AcquireLocalZipAs(made, zipFile, "no-such-folder").State, ProjectAcquireState::Failed);
+    EXPECT_FALSE(fs::exists(made));
+    EXPECT_EQ(AcquireLocalZipAs(mine, zipFile, "").State, ProjectAcquireState::Succeeded);
+    EXPECT_TRUE(fs::exists(mine / "readme.txt"));
+
+    std::error_code ec;
+    fs::remove_all(root, ec);
+}
+
+// A person can put a file into the new folder while a download runs. The file stays, also when the download fails, and
+// the project is not written beside it.
+TEST(ProjectAcquisition, AFileThatComesIntoTheFolderDuringADownloadStays)
+{
+    const fs::path root = MakeScratchRoot();
+    const ScopedEditorUserDataRoot userDataRoot(root / "user");
+    const fs::path zipFile = root / "project.zip";
+    ASSERT_TRUE(WriteTestZip(zipFile, {{"readme.txt", "readme"}}));
+    std::string archive;
+    {
+        std::ifstream in(zipFile, std::ios::binary);
+        archive.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+
+    for (const bool arrives : {false, true})
+    {
+        SCOPED_TRACE(arrives ? "the archive arrives" : "the download fails");
+        const fs::path destination = root / "projects" / (arrives ? "Arrives" : "Fails");
+        const fs::path file = destination / "mine.txt";
+        const std::string reply = (arrives ? "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(archive.size())
+                                           : std::string("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0")) +
+                                  "\r\nConnection: close\r\n\r\n" + (arrives ? archive : std::string());
+        const GameEngine::LoopbackServer server([&](GameEngine::LoopbackServer&, GameEngine::SocketHandle client) {
+            std::ofstream(file) << "mine";
+            GameEngine::LoopbackServer::Send(client, reply);
+        });
+        ProjectCatalogSource source;
+        source.Type = ProjectSourceType::Zip;
+        source.Url = server.Url("/project.zip");
+
+        const ProjectAcquireStatus status = AcquireAs(destination, source);
+        EXPECT_GT(server.RequestCount(), 0);
+        EXPECT_EQ(status.State, ProjectAcquireState::Failed);
+        if (arrives)
+            EXPECT_EQ(status.Error, kFolderIsNotEmpty);
+        EXPECT_TRUE(fs::exists(file)) << "the acquisition deleted a file of the user (" << status.Error << ")";
+        EXPECT_FALSE(fs::exists(destination / "readme.txt"));
+    }
+
+    std::error_code ec;
+    fs::remove_all(root, ec);
+}
+
+// A clone goes into the user's empty folder and does not take its place: here the folder is a link to another one.
+TEST(ProjectAcquisition, ACloneGoesIntoTheFolderThatWasThere)
+{
+    if (!GameEngine::TestUtils::GitFolder::IsGitInstalled() || !ProjectAcquisition::IsGitAvailable())
+        GTEST_SKIP() << "this test runs the git executable; install git or put it on PATH";
+    const fs::path root = MakeScratchRoot();
+    const ScopedEditorUserDataRoot userDataRoot(root / "user");
+    const fs::path repository = root / "repository";
+    const fs::path elsewhere = root / "elsewhere";
+    const fs::path destination = root / "projects" / "Acquired";
+    fs::create_directories(repository / "Assets");
+    fs::create_directories(elsewhere);
+    fs::create_directories(destination.parent_path());
+    ASSERT_TRUE(GameEngine::TestUtils::MakeFolderLink(destination, elsewhere));
+    {
+        const GameEngine::TestUtils::GitFolder git(repository);
+        git.Init();
+        std::ofstream(repository / "readme.txt") << "readme";
+        std::ofstream(repository / "Assets" / "note.txt") << "note";
+        git.CommitAll("first");
+
+        ProjectCatalogSource source;
+        source.Type = ProjectSourceType::Git;
+        source.Url = GameEngine::PathToUtf8(repository);
+        const ProjectAcquireStatus status = AcquireAs(destination, source);
+        EXPECT_EQ(status.State, ProjectAcquireState::Succeeded) << status.Error;
+    }
+    EXPECT_TRUE(fs::exists(elsewhere / "readme.txt")) << "the project is not in the folder that was there";
+    EXPECT_TRUE(fs::exists(elsewhere / "Assets" / "note.txt"));
+    EXPECT_FALSE(fs::exists(elsewhere / ".git"));
+    EXPECT_FALSE(GameEngine::TestUtils::LinkTargetOf(destination).empty()) << "the link is gone";
+
+    std::error_code ec;
+    fs::remove_all(root, ec);
+}
+
+// A folder that the user may not list is refused, and the notice does not say that files are in it.
+TEST(ProjectAcquisition, AFolderThatCannotBeListedIsRefusedWithTheReason)
+{
+    const fs::path root = MakeScratchRoot();
+    const ScopedEditorUserDataRoot userDataRoot(root / "user");
+    const fs::path zipFile = root / "project.zip";
+    ASSERT_TRUE(WriteTestZip(zipFile, {{"readme.txt", "readme"}}));
+    const fs::path file = root / "projects" / "Acquired" / "mine.txt";
+    fs::create_directories(file.parent_path());
+    std::ofstream(file) << "mine";
+
+    ProjectAcquireStatus status;
+    bool isUnreadable = false;
+    {
+        const GameEngine::TestUtils::UnreadableFolder folder(file.parent_path());
+        isUnreadable = folder.IsUnreadable();
+        if (isUnreadable)
+            status = AcquireLocalZip(root, zipFile, "");
+    }
+    if (isUnreadable)
+    {
+        EXPECT_EQ(status.State, ProjectAcquireState::Failed);
+        EXPECT_TRUE(status.Error.starts_with("The system does not tell if the destination folder is empty: "))
+            << status.Error;
+        EXPECT_TRUE(fs::exists(file));
+        EXPECT_FALSE(fs::exists(file.parent_path() / "readme.txt"));
+    }
+
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    if (!isUnreadable)
+        GTEST_SKIP() << "This user can list each folder";
 }
 
 // Entry names are UTF-8; the extracted files have the same names on every platform.

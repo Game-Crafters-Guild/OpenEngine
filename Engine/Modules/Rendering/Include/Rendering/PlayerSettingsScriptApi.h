@@ -41,6 +41,27 @@ enum class DynamicResolutionMode : std::uint8_t
     Dynamic = 2,
 };
 
+/// The most a scene may spend on screen-space reflections. A scene that asks for less keeps its own value.
+// @ge-script
+enum class ScreenSpaceReflectionsLimit : std::uint8_t
+{
+    Off = 0,
+    Low = 1,
+    Medium = 2,
+    High = 3,
+};
+
+/// The most a scene may spend on ambient occlusion. A render graph that asks for less keeps its own quality.
+/// High is no limit, Off draws none.
+// @ge-script
+enum class AmbientOcclusionLimit : std::uint8_t
+{
+    Off = 0,
+    Low = 1,
+    Medium = 2,
+    High = 3,
+};
+
 /// The record that holds a player setting.
 // @ge-script
 enum class PlayerSettingRecord : std::uint8_t
@@ -69,7 +90,8 @@ enum class PlayerSettingUnit : std::uint8_t
 };
 
 /// The quality values a player can change. Each field has a matching row in GetRows that gives its
-/// label, unit, and choices or range.
+/// label, unit, and choices or range. In C#, start from GetQuality, never from
+/// default(PlayerQualitySettings): that is all zeros, so reflections and ambient occlusion are Off.
 // @ge-script
 struct PlayerQualitySettings
 {
@@ -89,6 +111,11 @@ struct PlayerQualitySettings
     bool DrawWorldAtFullDensity = false;
     /// Screen-space error budget in pixels before a mesh switches to a coarser level of detail.
     float LodErrorBudgetPx = 10.0f;
+    /// The most a scene may spend on screen-space reflections. Not used with 2 or more MSAA samples, which
+    /// draw without them.
+    ScreenSpaceReflectionsLimit ReflectionsLimit = ScreenSpaceReflectionsLimit::High;
+    /// The most a scene may spend on ambient occlusion.
+    Script::AmbientOcclusionLimit AmbientOcclusionLimit = Script::AmbientOcclusionLimit::High;
 };
 
 /// The display values a player can change. Presets do not change display values.
@@ -99,6 +126,12 @@ struct PlayerDisplaySettings
     std::uint32_t WindowWidth = 1920u;
     /// Window height in screen coordinates. Applied only in windowed mode.
     std::uint32_t WindowHeight = 1080u;
+    /// Each frame waits for a refresh of the display. Off, a frame can show sooner and can tear.
+    bool VerticalSync = true;
+    /// The most frames per second the game draws; 0 is no limit. With VerticalSync on, the lower of
+    /// this and the display's refresh rate holds. SetDisplay takes only a value that the frameRateLimit
+    /// row lists, and keeps the current limit for another. The web has no such row and no limit.
+    std::uint32_t FrameRateLimit = 0u;
 };
 
 /// Numeric metadata for one player setting row returned by GetRows.
@@ -127,8 +160,8 @@ struct PlayerSettingRowInfo
 // @ge-script
 PlayerQualitySettings GetQuality();
 
-/// A display size set and not yet applied, else the game window's current size, else the last
-/// applied size.
+/// The display values set and not yet applied, else the last applied values with the game window's
+/// current size.
 // @ge-script
 PlayerDisplaySettings GetDisplay();
 
@@ -138,18 +171,18 @@ PlayerDisplaySettings GetDisplay();
 // @ge-script
 void SetQuality(PlayerQualitySettings quality);
 
-/// Stores display values, clamped and snapped by each setting's row. Call Apply to resize the
-/// window.
+/// Stores display values, clamped and snapped by each setting's row. Call Apply to send changes to
+/// the window.
 // @ge-script
 void SetDisplay(PlayerDisplaySettings display);
 
 /// Sends stored quality and display changes to the engine. Only steps whose values differ from the
-/// last apply run, and the window resizes only when SetDisplay or ResetToDefaults staged a size.
+/// last apply run, and the window changes only when SetDisplay or ResetToDefaults staged values.
 // @ge-script
 void Apply();
 
-/// Sets quality values to the default preset's table and stages the shipped window size. Call Apply
-/// to send them to the engine.
+/// Sets quality values to the default preset's table and stages the shipped display values. Call
+/// Apply to send them to the engine.
 // @ge-script
 void ResetToDefaults();
 

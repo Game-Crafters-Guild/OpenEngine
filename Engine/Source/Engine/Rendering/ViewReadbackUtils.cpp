@@ -368,13 +368,19 @@ bool RGReadbackTicket::TryGet(ViewReadbackResult& out)
     }
     // Deterministic completion only: stamped (the declaring frame really was
     // submitted) AND the GPU proved it finished that submission. No frame-count
-    // fallback — an unstamped ticket, or one whose token carries no completion
-    // information, can never resolve.
+    // fallback — an unstamped ticket can never resolve yet.
     if (!m_Stamped)
         return false;
-    if (m_Device->QueryGpuSyncToken(m_Token) != IDevice::GpuSyncStatus::Complete)
+    const IDevice::GpuSyncStatus status = m_Device->QueryGpuSyncToken(m_Token);
+    if (status == IDevice::GpuSyncStatus::Unknown)
+    {
+        // A stamped token with no completion information can never resolve: fail observably.
+        Cancel();
         return false;
-
+    }
+    if (status == IDevice::GpuSyncStatus::Pending)
+        return false;
+    // A null map is not final: WebGPU starts an asynchronous map and answers on a later call.
     void* mapped = m_Device->MapBuffer(m_Buffer);
     if (!mapped)
         return false;
@@ -452,9 +458,15 @@ bool RGBufferReadbackTicket::TryGet(BufferReadbackResult& out)
     }
     if (!m_Stamped)
         return false;
-    if (m_Device->QueryGpuSyncToken(m_Token) != IDevice::GpuSyncStatus::Complete)
+    const IDevice::GpuSyncStatus status = m_Device->QueryGpuSyncToken(m_Token);
+    if (status == IDevice::GpuSyncStatus::Unknown)
+    {
+        // Same contract as RGReadbackTicket::TryGet.
+        Cancel();
         return false;
-
+    }
+    if (status == IDevice::GpuSyncStatus::Pending)
+        return false;
     void* mapped = m_Device->MapBuffer(m_Buffer);
     if (!mapped)
         return false;

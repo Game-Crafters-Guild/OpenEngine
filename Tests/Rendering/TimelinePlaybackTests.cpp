@@ -10,8 +10,10 @@
 #include "Audio/AudioOutputProbe.h"
 #include "Audio/AudioSystem.h"
 #include "Audio/AudioTestTone.h"
+#include "ChangedRowsSince.h"
 #include "Components/Animation/Animator.h"
 #include "Components/Animation/AnimatorRef.h"
+#include "Components/Animation/BoneSocket.h"
 #include "Components/Animation/SkeletonRef.h"
 #include "Components/Animation/TimelinePlaybackState.h"
 #include "Components/Audio/AudioListener.h"
@@ -28,6 +30,7 @@
 #include "ECSModules/Rendering/ClipStore.h"
 #include "ECSModules/Rendering/Systems/TimelinePlaybackSystem.h"
 #include "Engine/Rendering/TimelinePlayback.h"
+#include "HangGuard.h"
 #include "Logger/CallbackSink.h"
 #include "Logger/Logger.h"
 #include "Mathematics/Vector3.h"
@@ -39,7 +42,7 @@
 #include "TestTempDir.h"
 
 #include <array>
-#include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -49,10 +52,43 @@
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <thread>
 #include <vector>
 
 #include <nlohmann/json.hpp>
+
+namespace GameEngine::ECS
+{
+struct RelationIndexTestAccess
+{
+    template <class Index>
+    static std::size_t RebuildCount(const Index& index)
+    {
+        return index.m_RebuildCount;
+    }
+};
+} // namespace GameEngine::ECS
+
+namespace GameEngine::Engine::Renderer
+{
+struct TimelineValueTargetsTestAccess
+{
+    static std::size_t ComparedChildren(const TimelineValueTargets& targets) { return targets.m_ComparedChildren; }
+};
+
+struct TimelinePlaybackSystemTestAccess
+{
+    // The children that the target paths of the last player in the last update compared.
+    static std::size_t ComparedChildren(const TimelinePlaybackSystem& system)
+    {
+        return TimelineValueTargetsTestAccess::ComparedChildren(system.m_ValueTargets);
+    }
+
+    static std::size_t ParentIndexBuilds(const TimelinePlaybackSystem& system)
+    {
+        return ECS::RelationIndexTestAccess::RebuildCount(system.m_ParentIndex);
+    }
+};
+} // namespace GameEngine::Engine::Renderer
 
 using namespace GameEngine;
 using namespace GameEngine::Engine::Renderer;
@@ -89,8 +125,6 @@ constexpr const char* kMoveTimeline = R"({"schemaVersion": 1, "assetType": "Time
     {"time": 0, "value": [0, 0, 0], "componentCount": 3},
     {"time": 10, "value": [10, 0, 0], "componentCount": 3}]}]})";
 
-constexpr auto kWatchdog = std::chrono::seconds(5);
-
 // Holds the decode of a .timeline whose file name starts with "hold" until `gate` is ready, so a play
 // can meet its timeline while the load is in flight. Every other file decodes as usual.
 bool HoldTimelineDecodes(AssetManager& assets, std::shared_future<void> gate)
@@ -101,7 +135,7 @@ bool HoldTimelineDecodes(AssetManager& assets, std::shared_future<void> gate)
         return false;
     AssetFactory create = registration.factory;
     registration.factory = [create, gate](const AssetMetadata& metadata) {
-        if (metadata.Path.filename().string().starts_with("hold"))
+        if (metadata.Path.OnDisk().filename().string().starts_with("hold"))
             gate.wait();
         return create(metadata);
     };
@@ -194,6 +228,60 @@ class TimelinePlaybackAssetTests : public ::testing::Test
         return m_Assets->GetRegistry().GetAssetGUID(path);
     }
 
+    struct RefusedTimelineAllocations
+    {
+        std::uint64_t LoadRequests = 0;
+        std::uint64_t ScriptRequests = 0;
+    };
+
+    RefusedTimelineAllocations MeasureRefusedTimelineGuid(const char* label, const GUID& guid)
+    {
+        constexpr int kRepeats = 8;
+        uint8 bytes[GUID::kSize];
+        guid.WriteBytes(bytes);
+
+        // Warm once so the refused load is suppressed and the redirect reverse index is built.
+        float warmDuration = -1.0f;
+        EXPECT_EQ(GE_Timeline_GetDurationAssetGuid(bytes, &warmDuration), GE_Result_Fail) << label;
+        EXPECT_EQ(warmDuration, -1.0f) << label;
+        EXPECT_EQ(m_Assets->GetAsset(guid), nullptr) << label;
+
+        bool anyLoaded = false;
+        std::uint64_t loadRequests = 0;
+        {
+            Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+            for (int repeat = 0; repeat < kRepeats; ++repeat)
+            {
+                AssetFuture load = m_Assets->LoadAssetAsync(guid, AssetLoadPriority::High);
+                if (load.Valid() && load.get() != nullptr)
+                    anyLoaded = true;
+            }
+            loadRequests = scope.Count();
+        }
+
+        bool allFailed = true;
+        std::uint64_t scriptRequests = 0;
+        {
+            Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+            for (int repeat = 0; repeat < kRepeats; ++repeat)
+            {
+                float repeatDuration = -1.0f;
+                if (GE_Timeline_GetDurationAssetGuid(bytes, &repeatDuration) != GE_Result_Fail ||
+                    repeatDuration != -1.0f)
+                {
+                    allFailed = false;
+                }
+            }
+            scriptRequests = scope.Count();
+        }
+
+        EXPECT_FALSE(anyLoaded) << label;
+        EXPECT_TRUE(allFailed) << label;
+        RecordProperty(std::string(label) + "_load_requests", std::to_string(loadRequests));
+        RecordProperty(std::string(label) + "_script_requests", std::to_string(scriptRequests));
+        return {loadRequests, scriptRequests};
+    }
+
     static ECS::EntityHandle MakePlayer(ECS::World& world, const GUID& timelineGuid)
     {
         const ECS::EntityHandle entity = world.CreateEntity();
@@ -235,21 +323,29 @@ class TimelinePlaybackAssetTests : public ::testing::Test
         return volume ? volume->Weight : -1.0f;
     }
 
-    // Updates until the timeline `guid` is loaded, then two frames more, so that the next frame is steady.
-    // False when the timeline did not load.
-    [[nodiscard]] bool PlayUntilSteady(TimelinePlaybackSystem& system, ECS::World& world, const GUID& guid)
+    // Updates by no time until the timeline `guid` is loaded.
+    [[nodiscard]] testing::AssertionResult UpdateUntilLoaded(TimelinePlaybackSystem& system, ECS::World& world,
+                                                             const GUID& guid)
     {
-        const auto deadline = std::chrono::steady_clock::now() + kWatchdog;
-        while (!m_Assets->GetAsset(guid) && std::chrono::steady_clock::now() < deadline)
-        {
+        return Tests::HoldsBeforeHangGuard([this, &system, &world, &guid] {
+            if (m_Assets->GetAsset(guid))
+                return true;
             system.Update(world, 0.0f);
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        }
-        if (!m_Assets->GetAsset(guid))
             return false;
-        system.Update(world, 0.01f);
-        system.Update(world, 0.01f);
-        return true;
+        });
+    }
+
+    // Updates until the timeline `guid` is loaded, then two frames more, so that the next frame is steady.
+    [[nodiscard]] testing::AssertionResult PlayUntilSteady(TimelinePlaybackSystem& system, ECS::World& world,
+                                                           const GUID& guid)
+    {
+        const testing::AssertionResult loaded = UpdateUntilLoaded(system, world, guid);
+        if (loaded)
+        {
+            system.Update(world, 0.01f);
+            system.Update(world, 0.01f);
+        }
+        return loaded;
     }
 
     std::filesystem::path m_OriginalCwd;
@@ -271,7 +367,7 @@ TEST_F(TimelinePlaybackAssetTests, APlayOfATimelineNotLoadedReturnsWithoutAWaitA
     TimelinePlaybackSystem system(nullptr);
 
     std::future<void> update = std::async(std::launch::async, [&system, &world] { system.Update(world, 1.0f); });
-    const bool returned = update.wait_for(kWatchdog) == std::future_status::ready;
+    const testing::AssertionResult returned = Tests::IsReadyBeforeHangGuard(update);
     release.set_value();
     update.wait();
     ASSERT_TRUE(returned) << "the update waited for the timeline's load";
@@ -280,10 +376,8 @@ TEST_F(TimelinePlaybackAssetTests, APlayOfATimelineNotLoadedReturnsWithoutAWaitA
     EXPECT_TRUE(state->playing);
     EXPECT_FLOAT_EQ(state->timeSeconds, 0.0f) << "the play starts when its timeline arrives";
 
-    const auto deadline = std::chrono::steady_clock::now() + kWatchdog;
-    while (!m_Assets->GetAsset(guid) && std::chrono::steady_clock::now() < deadline)
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    ASSERT_NE(m_Assets->GetAsset(guid), nullptr) << "the released load did not finish";
+    ASSERT_TRUE(Tests::HoldsBeforeHangGuard([this, &guid] { return m_Assets->GetAsset(guid) != nullptr; }))
+        << "the released load did not finish";
 
     system.Update(world, 1.0f);
     EXPECT_FLOAT_EQ(world.GetComponent<Components::TimelinePlaybackState>(player)->timeSeconds, 1.0f);
@@ -301,12 +395,10 @@ TEST_F(TimelinePlaybackAssetTests, AFailedLoadIsReportedOnceAndThePlayStops)
     world.AddComponentImmediate(player, Components::MakeName("Hero"));
     TimelinePlaybackSystem system(nullptr);
 
-    const auto deadline = std::chrono::steady_clock::now() + kWatchdog;
-    while (IsPlaying(world, player) && std::chrono::steady_clock::now() < deadline)
-    {
+    EXPECT_TRUE(Tests::HoldsBeforeHangGuard([&system, &world, player] {
         system.Update(world, 0.016f);
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    }
+        return !IsPlaying(world, player);
+    }));
     for (int frame = 0; frame < 30; ++frame)
         system.Update(world, 0.016f);
 
@@ -314,8 +406,9 @@ TEST_F(TimelinePlaybackAssetTests, AFailedLoadIsReportedOnceAndThePlayStops)
     EXPECT_EQ(stops.Messages().size(), 1u) << "the failed load is reported once";
 }
 
-// The list from a kept parent index is the list without an index: root first, the same entities in the same order.
-TEST(TimelinePlaybackTests, TheIndexedSubtreeListIsTheListWithoutAnIndex)
+// The pose subtree is the root first and its descendants level by level, as DescendantsOf lists them, without
+// each bone socket and the entities under it.
+TEST(TimelinePlaybackTests, ThePoseSubtreeIsTheDescendantListWithoutSocketSubtrees)
 {
     ECS::World world;
     std::vector<ECS::EntityHandle> nodes{world.CreateEntity()};
@@ -328,15 +421,21 @@ TEST(TimelinePlaybackTests, TheIndexedSubtreeListIsTheListWithoutAnIndex)
     world.AddComponentImmediate(nodes[2], Components::Transform{}); // the children of the root are in two archetypes
 
     Components::ParentRelationIndex index;
-    std::vector<ECS::EntityHandle> plain;
-    std::vector<ECS::EntityHandle> indexed;
-    CollectEntitiesInSubtree(world, nodes[0], plain);
-    CollectEntitiesInSubtree(world, nodes[0], index, indexed);
-    EXPECT_EQ(indexed.size(), 7u);
-    EXPECT_EQ(indexed, plain);
+    std::vector<ECS::EntityHandle> pose;
+    CollectPoseSubtree(world, nodes[0], index, pose);
+    std::vector<ECS::EntityHandle> expected{nodes[0]};
+    const std::vector<ECS::EntityHandle> descendants = Components::DescendantsOf(world, nodes[0]);
+    expected.insert(expected.end(), descendants.begin(), descendants.end());
+    EXPECT_EQ(pose.size(), 7u);
+    EXPECT_EQ(pose, expected);
 
-    CollectEntitiesInSubtree(world, ECS::EntityHandle{}, index, indexed);
-    EXPECT_TRUE(indexed.empty()) << "a root that is not valid gives an empty list";
+    // nodes[2] holds nodes[5] and nodes[6]: a socket there removes all three.
+    world.AddComponentImmediate(nodes[2], Components::BoneSocket{});
+    CollectPoseSubtree(world, nodes[0], index, pose);
+    EXPECT_EQ(pose, (std::vector<ECS::EntityHandle>{nodes[0], nodes[1], nodes[3], nodes[4]}));
+
+    CollectPoseSubtree(world, ECS::EntityHandle{}, index, pose);
+    EXPECT_TRUE(pose.empty()) << "a root that is not valid gives an empty list";
 }
 
 static std::uint64_t CountUpdateRequests(TimelinePlaybackSystem& system, ECS::World& world)
@@ -356,15 +455,7 @@ TEST_F(TimelinePlaybackAssetTests, OtherParentedEntitiesAddNoRequestToAFrame)
     const ECS::EntityHandle player = MakePlayer(world, guid);
     TimelinePlaybackSystem system(nullptr);
 
-    const auto deadline = std::chrono::steady_clock::now() + kWatchdog;
-    while (!m_Assets->GetAsset(guid) && std::chrono::steady_clock::now() < deadline)
-    {
-        system.Update(world, 0.0f);
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    }
-    ASSERT_NE(m_Assets->GetAsset(guid), nullptr) << "the timeline did not load";
-    system.Update(world, 0.01f);
-    system.Update(world, 0.01f);
+    ASSERT_TRUE(PlayUntilSteady(system, world, guid)) << "the timeline did not load";
     const std::uint64_t rootOnly = CountUpdateRequests(system, world);
 
     world.AddComponentImmediate(world.CreateEntity(), Components::Parent{player});
@@ -410,15 +501,7 @@ TEST_F(TimelinePlaybackAssetTests, ASteadyFrameOfTimelinePlayersAsksNoRequest)
     const std::array players{MakePlayer(world, guid), MakePlayer(world, guid), MakePlayer(world, guid)};
     TimelinePlaybackSystem system(nullptr);
 
-    const auto deadline = std::chrono::steady_clock::now() + kWatchdog;
-    while (!m_Assets->GetAsset(guid) && std::chrono::steady_clock::now() < deadline)
-    {
-        system.Update(world, 0.0f);
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    }
-    ASSERT_NE(m_Assets->GetAsset(guid), nullptr) << "the timeline did not load";
-    system.Update(world, 0.01f);
-    system.Update(world, 0.01f);
+    ASSERT_TRUE(PlayUntilSteady(system, world, guid)) << "the timeline did not load";
 
     const std::uint64_t requests = CountUpdateRequests(system, world);
     RecordProperty("requests", std::to_string(requests));
@@ -427,6 +510,42 @@ TEST_F(TimelinePlaybackAssetTests, ASteadyFrameOfTimelinePlayersAsksNoRequest)
     if (!Memory::Testing::kEngineAllocationsCounted)
         GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
     EXPECT_EQ(requests, 0u);
+}
+
+// The system writes an Animator only to take its command. A steady frame of two playing timelines and a clip
+// Animator marks no Animator; a pause marks only the paused player's row in the frame that takes it, and a
+// Changed<Animator> reader sees it after that frame. A playing timeline marks its state in each frame, and a paused
+// player's state is not written again.
+TEST_F(TimelinePlaybackAssetTests, OnlyATakenCommandMarksAPlayersAnimator)
+{
+    const GUID guid = WriteTimeline("ten_tracks.timeline", TenPositionTracksTimeline());
+    ASSERT_FALSE(guid.IsNull());
+    ECS::World world;
+    const ECS::EntityHandle paused = MakePlayer(world, guid);
+    const ECS::EntityHandle playing = MakePlayer(world, guid);
+    world.AddComponentImmediate(playing, Components::MakeName("playing")); // a chunk of its own
+    const ECS::EntityHandle clipAnimator = world.CreateEntity();
+    world.AddComponentImmediate(clipAnimator, Components::Animator{});
+    TimelinePlaybackSystem system(nullptr);
+    ASSERT_TRUE(PlayUntilSteady(system, world, guid)) << "the timeline did not load";
+
+    uint64 gate = world.GetGlobalSystemVersion();
+    system.Update(world, 0.01f);
+    EXPECT_TRUE(TestUtils::RowsChangedSince<Components::Animator>(world, gate).empty()) << "a steady frame";
+    EXPECT_GT(world.GetEntityColumnVersion(playing, ECS::GetComponentTypeId<Components::TimelinePlaybackState>()), gate)
+        << "the state of a playing timeline";
+
+    world.GetComponentForWrite<Components::Animator>(paused)->pendingCommand = Components::AnimatorPlaybackCommand::Pause;
+    gate = world.GetGlobalSystemVersion();
+    system.Update(world, 0.01f);
+    EXPECT_EQ(TestUtils::RowsChangedSince<Components::Animator>(world, gate), std::vector<ECS::EntityHandle>{paused})
+        << "the frame of the pause";
+
+    gate = world.GetGlobalSystemVersion();
+    system.Update(world, 0.01f);
+    EXPECT_LE(world.GetEntityColumnVersion(paused, ECS::GetComponentTypeId<Components::TimelinePlaybackState>()), gate)
+        << "the state of a paused player";
+    EXPECT_TRUE(world.GetComponent<Components::TimelinePlaybackState>(paused)->paused) << "the pause was taken";
 }
 
 // The voices that a player starts go into a list that the system keeps, so a frame that starts a
@@ -455,15 +574,7 @@ TEST_F(TimelinePlaybackAssetTests, AFrameThatStartsATimelineSoundAsksNoRequest)
     MakePlayer(world, guid);
     TimelinePlaybackSystem system(&audio);
 
-    const auto deadline = std::chrono::steady_clock::now() + kWatchdog;
-    while (!m_Assets->GetAsset(guid) && std::chrono::steady_clock::now() < deadline)
-    {
-        system.Update(world, 0.0f);
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    }
-    ASSERT_NE(m_Assets->GetAsset(guid), nullptr) << "the timeline did not load";
-    system.Update(world, 0.01f);
-    system.Update(world, 0.01f);
+    ASSERT_TRUE(PlayUntilSteady(system, world, guid)) << "the timeline did not load";
     system.Update(world, 0.01f);
     ASSERT_EQ(audio.GetAliveVoiceCount(), 2u) << "the frames before the count start two sounds";
 
@@ -549,6 +660,102 @@ TEST_F(TimelinePlaybackAssetTests, EachPlayerAppliesItsOwnTimelineToItsOwnTarget
     EXPECT_FLOAT_EQ(VolumeWeight(world, crateOfCartPlayer), 1.0f) << "the cart timeline names no crate";
 }
 
+// The children of a target path's entities are all that a steady frame compares, whatever else the World holds. The
+// parent index does not build in that frame.
+TEST_F(TimelinePlaybackAssetTests, ATrackComparesOnlyTheChildrenOfTheEntitiesOnItsPath)
+{
+    constexpr std::size_t kOtherParentedEntities = 100'000;
+    constexpr std::array<std::string_view, 4> kPath{"Boat", "Swell", "Hull", "Sail"};
+    const GUID guid = WriteTimeline("sail.timeline", R"({"schemaVersion": 1, "tracks": [
+  {"type": "position3d", "name": "Sway", "targetPath": "Boat/Swell/Hull/Sail", "valueKeys": [
+    {"time": 0, "value": [0, 0, 0], "componentCount": 3},
+    {"time": 10, "value": [10, 0, 0], "componentCount": 3}]}]})");
+    ASSERT_FALSE(guid.IsNull());
+    ECS::World world;
+    const ECS::EntityHandle town = world.CreateEntity();
+    for (std::size_t house = 0; house < kOtherParentedEntities; ++house)
+        world.CreateHandle(Components::Parent{town}, Components::MakeName("House"));
+
+    ECS::EntityHandle last = MakePlayer(world, guid);
+    std::size_t childrenOnThePath = 0;
+    for (const std::string_view segment : kPath)
+    {
+        world.CreateHandle(Components::Parent{last}, Components::MakeName("Rope"), Components::Transform{});
+        last = world.CreateHandle(Components::Parent{last}, Components::MakeName(segment), Components::Transform{});
+        childrenOnThePath += 2;
+    }
+    TimelinePlaybackSystem system(nullptr);
+    ASSERT_TRUE(PlayUntilSteady(system, world, guid)) << "the timeline did not load";
+
+    const float32 before = PositionX(world, last);
+    const std::size_t builds = TimelinePlaybackSystemTestAccess::ParentIndexBuilds(system);
+    system.Update(world, 1.0f);
+    const std::size_t compared = TimelinePlaybackSystemTestAccess::ComparedChildren(system);
+    RecordProperty("comparedChildren", std::to_string(compared));
+    EXPECT_FLOAT_EQ(PositionX(world, last), before + 1.0f) << "the track moves the entity at the end of its path";
+    EXPECT_LE(compared, childrenOnThePath);
+    EXPECT_EQ(TimelinePlaybackSystemTestAccess::ParentIndexBuilds(system), builds);
+}
+
+// The first child in the World's row order takes the track where several children have the name of the segment. When
+// that child takes another name, the next one takes the track in the next frame.
+TEST_F(TimelinePlaybackAssetTests, ATrackDrivesTheFirstChildInRowOrderWhereNamesRepeat)
+{
+    constexpr float32 kLampWeight = 0.25f;
+    const GUID guid = WriteTimeline("lamp.timeline", TimelineJson(WeightTrackJson("Lamp glow", "Lamp", kLampWeight)));
+    ASSERT_FALSE(guid.IsNull());
+    ECS::World world;
+    const ECS::EntityHandle player = MakePlayer(world, guid);
+    const ECS::EntityHandle oldest = AddVolumeChild(world, player, "Lamp");
+    AddVolumeChild(world, player, "Lamp");
+    AddVolumeChild(world, player, "Lamp");
+    world.AddComponentImmediate(oldest, Components::HierarchyOrder{}); // to an archetype after the others
+    std::vector<ECS::EntityHandle> lamps;
+    world.Query<ECS::Read<Components::Parent>, ECS::Read<Components::Name>>().Each(
+        [&lamps](ECS::EntityHandle entity, const Components::Parent&, const Components::Name&)
+        { lamps.push_back(entity); });
+    ASSERT_EQ(lamps.size(), 3u);
+    ASSERT_EQ(lamps.back(), oldest) << "premise: the row order is not the order of creation";
+
+    TimelinePlaybackSystem system(nullptr);
+    ASSERT_TRUE(PlayUntilSteady(system, world, guid)) << "the timeline did not load";
+    EXPECT_FLOAT_EQ(VolumeWeight(world, lamps[0]), kLampWeight);
+    EXPECT_FLOAT_EQ(VolumeWeight(world, lamps[1]), 1.0f);
+    EXPECT_FLOAT_EQ(VolumeWeight(world, lamps[2]), 1.0f);
+
+    *world.GetComponentForWrite<Components::Name>(lamps[0]) = Components::MakeName("Broken lamp");
+    system.Update(world, 0.01f);
+    EXPECT_FLOAT_EQ(VolumeWeight(world, lamps[1]), kLampWeight) << "the next child with the name";
+    EXPECT_FLOAT_EQ(VolumeWeight(world, lamps[2]), 1.0f);
+}
+
+// The target paths of a player start at the entity that its root node path names, and at the player itself when that
+// path names nothing.
+TEST_F(TimelinePlaybackAssetTests, TargetPathsStartAtTheRootNodeOrAtThePlayer)
+{
+    constexpr float32 kLampWeight = 0.25f;
+    const GUID guid = WriteTimeline("deck.timeline", TimelineJson(WeightTrackJson("Lamp glow", "Lamp", kLampWeight)));
+    ASSERT_FALSE(guid.IsNull());
+    ECS::World world;
+    const std::array players{MakePlayer(world, guid), MakePlayer(world, guid)};
+    std::vector<ECS::EntityHandle> lamps;
+    std::vector<ECS::EntityHandle> deckLamps;
+    for (const ECS::EntityHandle player : players)
+    {
+        lamps.push_back(AddVolumeChild(world, player, "Lamp"));
+        deckLamps.push_back(AddVolumeChild(world, AddVolumeChild(world, player, "Deck"), "Lamp"));
+    }
+    world.GetComponentForWrite<Components::Animator>(players[0])->SetRootNode("Deck");
+    world.GetComponentForWrite<Components::Animator>(players[1])->SetRootNode("Cellar");
+    TimelinePlaybackSystem system(nullptr);
+    ASSERT_TRUE(PlayUntilSteady(system, world, guid)) << "the timeline did not load";
+
+    EXPECT_FLOAT_EQ(VolumeWeight(world, deckLamps[0]), kLampWeight) << "the root node is the deck";
+    EXPECT_FLOAT_EQ(VolumeWeight(world, lamps[0]), 1.0f);
+    EXPECT_FLOAT_EQ(VolumeWeight(world, lamps[1]), kLampWeight) << "the root node names nothing";
+    EXPECT_FLOAT_EQ(VolumeWeight(world, deckLamps[1]), 1.0f);
+}
+
 static ECS::EntityHandle AddSkinnedChild(ECS::World& world, ECS::EntityHandle parent)
 {
     const ECS::EntityHandle child = world.CreateEntity();
@@ -577,15 +784,7 @@ TEST_F(TimelinePlaybackAssetTests, AChildAddedOrMovedAfterTheFirstFramesGetsTheC
     const ECS::EntityHandle moved = AddSkinnedChild(world, world.CreateEntity());
     TimelinePlaybackSystem system(nullptr);
 
-    const auto deadline = std::chrono::steady_clock::now() + kWatchdog;
-    while (!m_Assets->GetAsset(guid) && std::chrono::steady_clock::now() < deadline)
-    {
-        system.Update(world, 0.0f);
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    }
-    ASSERT_NE(m_Assets->GetAsset(guid), nullptr) << "the timeline did not load";
-    system.Update(world, 0.01f);
-    system.Update(world, 0.01f);
+    ASSERT_TRUE(PlayUntilSteady(system, world, guid)) << "the timeline did not load";
     ASSERT_EQ(world.GetComponent<Components::AnimatorRef>(moved)->ClipIndex, 0u) << "outside the subtree";
 
     const ECS::EntityHandle added = AddSkinnedChild(world, player);
@@ -593,6 +792,70 @@ TEST_F(TimelinePlaybackAssetTests, AChildAddedOrMovedAfterTheFirstFramesGetsTheC
     system.Update(world, 0.01f);
     EXPECT_EQ(world.GetComponent<Components::AnimatorRef>(added)->ClipIndex, clipIndex);
     EXPECT_EQ(world.GetComponent<Components::AnimatorRef>(moved)->ClipIndex, clipIndex);
+}
+
+// A one-second clip with no channel in the clip store: its GUID and its clip index.
+static std::pair<GUID, uint32> RegisterEmptyClip()
+{
+    const GUID clipGuid = GUID::Generate();
+    auto clip = MakeShared<AnimationClip>(clipGuid, std::filesystem::path("Synthetic://SocketClip"));
+    clip->SetChannelsAndDurationForTest({}, 1.0f);
+    return {clipGuid, Engine::Renderer::ClipStore::Instance().RegisterRuntimeClip(clipGuid, clip)};
+}
+
+// A skinned prop under a bone socket keeps its own clip when the character's timeline plays an animation track.
+TEST_F(TimelinePlaybackAssetTests, APropUnderABoneSocketKeepsItsOwnClip)
+{
+    const auto [characterClipGuid, characterClip] = RegisterEmptyClip();
+    const auto propClip = RegisterEmptyClip().second;
+    ASSERT_NE(characterClip, 0u);
+    ASSERT_NE(propClip, 0u);
+    const GUID guid = WriteTimeline("socket_clip.timeline",
+                                    std::string(R"({"schemaVersion": 1, "assetType": "Timeline", "tracks": [
+  {"type": "animation", "name": "Clip", "animationKeys": [{"time": 0, "animationGuid": ")") +
+                                        characterClipGuid.ToString() + R"("}]}]})");
+    ASSERT_FALSE(guid.IsNull());
+    ECS::World world;
+    const ECS::EntityHandle player = MakePlayer(world, guid);
+    const ECS::EntityHandle body = AddSkinnedChild(world, player);
+    const ECS::EntityHandle socket = world.CreateEntity();
+    world.AddComponentImmediate(socket, Components::Parent{player});
+    world.AddComponentImmediate(socket, Components::BoneSocket{});
+    const ECS::EntityHandle prop = AddSkinnedChild(world, socket);
+    world.GetComponentForWrite<Components::AnimatorRef>(prop)->ClipIndex = propClip;
+    TimelinePlaybackSystem system(nullptr);
+
+    ASSERT_TRUE(PlayUntilSteady(system, world, guid)) << "the timeline did not load";
+    EXPECT_EQ(world.GetComponent<Components::AnimatorRef>(body)->ClipIndex, characterClip);
+    EXPECT_EQ(world.GetComponent<Components::AnimatorRef>(prop)->ClipIndex, propClip)
+        << "the character's timeline clip reached the prop under its socket";
+}
+
+// A track that names a held item under a bone socket by its path still moves it.
+TEST_F(TimelinePlaybackAssetTests, ATrackReachesAnItemUnderABoneSocket)
+{
+    const GUID guid = WriteTimeline("socket_item.timeline", R"({"schemaVersion": 1, "assetType": "Timeline", "tracks": [
+  {"type": "position3d", "name": "Swing", "targetPath": "RightHand/Sword", "valueKeys": [
+    {"time": 0, "value": [0, 0, 0], "componentCount": 3},
+    {"time": 10, "value": [10, 0, 0], "componentCount": 3}]}]})");
+    ASSERT_FALSE(guid.IsNull());
+    ECS::World world;
+    const ECS::EntityHandle player = MakePlayer(world, guid);
+    const ECS::EntityHandle socket = world.CreateEntity();
+    world.AddComponentImmediate(socket, Components::MakeName("RightHand"));
+    world.AddComponentImmediate(socket, Components::Parent{player});
+    world.AddComponentImmediate(socket, Components::Transform{});
+    world.AddComponentImmediate(socket, Components::BoneSocket{});
+    const ECS::EntityHandle sword = world.CreateEntity();
+    world.AddComponentImmediate(sword, Components::MakeName("Sword"));
+    world.AddComponentImmediate(sword, Components::Parent{socket});
+    world.AddComponentImmediate(sword, Components::Transform{});
+    TimelinePlaybackSystem system(nullptr);
+
+    ASSERT_TRUE(UpdateUntilLoaded(system, world, guid)) << "the timeline did not load";
+    system.Update(world, 0.0f);
+    system.Update(world, 1.0f);
+    EXPECT_FLOAT_EQ(PositionX(world, sword), 1.0f);
 }
 
 // The name of the clip and of the animation key has more than 22 characters, more than any standard library
@@ -710,6 +973,39 @@ TEST_F(TimelinePlaybackAssetTests, TheScriptCallGivesNotFoundForAnUnknownGuidAnd
     EXPECT_EQ(duration, -1.0f);
 }
 
+// Checking whether a timeline GUID has metadata must find direct, forward-redirected and
+// reverse-redirected records without copying AssetMetadata on the heap.
+TEST_F(TimelinePlaybackAssetTests, TheScriptCallChecksMetadataPresenceWithoutCopyingRecord)
+{
+    const GUID direct = WriteTimeline(
+        "refused_direct_timeline_name_past_small_string_storage.timeline", "this is not JSON");
+    const GUID renamedSource = WriteTimeline(
+        "refused_renamed_timeline_name_past_small_string_storage.timeline", "this is not JSON");
+    ASSERT_FALSE(direct.IsNull());
+    ASSERT_FALSE(renamedSource.IsNull());
+
+    const GUID forward = GUID::Generate();
+    const GUID reverse = GUID::Generate();
+    ASSERT_TRUE(m_Assets->GetRegistry().AddRedirect(forward, direct));
+    ASSERT_TRUE(m_Assets->GetRegistry().AddRedirect(renamedSource, reverse));
+    ASSERT_FALSE(m_Assets->GetRegistry().IsAssetRegistered(reverse));
+
+    uint8 unknownBytes[GUID::kSize];
+    GUID::Generate().WriteBytes(unknownBytes);
+    float duration = -1.0f;
+    EXPECT_EQ(GE_Timeline_GetDurationAssetGuid(unknownBytes, &duration), GE_Result_NotFound);
+    EXPECT_EQ(duration, -1.0f);
+
+    const RefusedTimelineAllocations directCounts = MeasureRefusedTimelineGuid("direct", direct);
+    const RefusedTimelineAllocations forwardCounts = MeasureRefusedTimelineGuid("forward", forward);
+    const RefusedTimelineAllocations reverseCounts = MeasureRefusedTimelineGuid("reverse", reverse);
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    EXPECT_EQ(directCounts.ScriptRequests, directCounts.LoadRequests);
+    EXPECT_EQ(forwardCounts.ScriptRequests, forwardCounts.LoadRequests);
+    EXPECT_EQ(reverseCounts.ScriptRequests, reverseCounts.LoadRequests);
+}
+
 // The script call's result gives the name and the paths of each sample's track and the name of each clip.
 TEST_F(TimelinePlaybackAssetTests, TheScriptEvaluationNamesTheTrackOfEachSampleAndEachClip)
 {
@@ -757,7 +1053,6 @@ constexpr uint32 kEventToneFrames = 40000;
 constexpr uint64 kSettleBlocks = 4;
 // 8 blocks of 512 frames hold the tone's whole repeat (1200 output frames) several times.
 constexpr uint64 kMeasureBlocks = 8;
-constexpr auto kBlockWaitTimeout = std::chrono::seconds(3);
 
 // A timeline's audio event through ApplyTimelineEvaluation into an AudioSystem on the Silent output.
 // The output capture gives the level of the mix, and the level gives the distance the mixer heard.
@@ -788,7 +1083,7 @@ class TimelineAudioPlacementTests : public ::testing::Test
         m_Audio->SetOutputCaptureCallback(
             [probe = &m_Probe](const float* samples, std::uint32_t frames, std::uint32_t channels, std::uint32_t)
             { probe->OnBlock(samples, frames, channels); });
-        if (!m_Probe.WaitForBlocks(1, kBlockWaitTimeout))
+        if (!m_Probe.WaitForBlocks(1, Tests::kHangGuard))
             return "the output capture never fired on the null backend";
 
         m_ClipGuid = GUID::Generate();
@@ -819,6 +1114,8 @@ class TimelineAudioPlacementTests : public ::testing::Test
         evaluation.AudioEvents.push_back(event);
 
         const std::vector<ECS::EntityHandle> subtree{m_Root};
+        Components::ParentRelationIndex parentIndex;
+        TimelineValueTargets valueTargets;
         std::vector<Audio::AudioEmitterHandle> voices;
         TimelinePlaybackApplyContext context;
         context.world = &m_World;
@@ -828,15 +1125,15 @@ class TimelineAudioPlacementTests : public ::testing::Test
         context.subtree = &subtree;
         context.activeVoices = &voices;
         // The evaluation is made by hand and has no sample, so it goes with a timeline of no track.
-        ApplyTimelineEvaluation(Animation::Timeline{}, evaluation, context);
+        ApplyTimelineEvaluation(Animation::Timeline{}, evaluation, context, parentIndex, valueTargets);
         if (voices.size() != 1 || !m_Audio->IsPlaying(voices.front()))
             return -1.0f;
 
         float32 level = -1.0f;
-        if (m_Probe.WaitForBlocks(kSettleBlocks, kBlockWaitTimeout))
+        if (m_Probe.WaitForBlocks(kSettleBlocks, Tests::kHangGuard))
         {
             m_Probe.ResetPeaks();
-            if (m_Probe.WaitForBlocks(kMeasureBlocks, kBlockWaitTimeout))
+            if (m_Probe.WaitForBlocks(kMeasureBlocks, Tests::kHangGuard))
                 level = m_Probe.MaxPeak.load();
         }
         m_Audio->Stop(voices.front());

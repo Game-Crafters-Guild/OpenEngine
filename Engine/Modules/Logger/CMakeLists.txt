@@ -82,8 +82,9 @@ target_include_directories(Logger PRIVATE Source)
 set_target_properties(Logger PROPERTIES INTERFACE_GE_LOGGER_LINKED ON)
 set_property(TARGET Logger APPEND PROPERTY COMPATIBLE_INTERFACE_BOOL GE_LOGGER_LINKED)
 
-# Logger is standalone - no external dependencies except standard library
-# This makes it the foundation for all other modules
+# Logger depends only on the standard library and the header-only Types module, so
+# every other module can depend on it. The file sink names its file through Types/PathUtils.h.
+target_link_libraries(Logger PRIVATE Types)
 
 # Platform-specific definitions
 if(WIN32)

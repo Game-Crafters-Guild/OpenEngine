@@ -11,11 +11,14 @@ set(UI_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/UIManager/UIManager_Input.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/UIManager/UIManager_Assets.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/UIElement.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/Source/HandlerFaultGuard.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/ElementIdIndex.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/Source/StyleBindingIndex.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/ModuleOwnedHandlers.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/ITextMeasurable.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/GlyphRunEmitter.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/UIHotReload.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/Source/BasicShape.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/UIStyle.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/UITargetSpace.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/UITextureSpace.cpp
@@ -27,7 +30,7 @@ set(UI_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/UITransform.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/ResolvedStyle.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/BorderPaint.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/Source/BubblePaint.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/Source/ShapeJoin/ShapeGroupPainter.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/UIManager/UIManager_StyleResolve.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/UIManager/UIManager_StyleAnalysis.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/UIManager/UIManager_HoverAndEvents.cpp
@@ -36,12 +39,16 @@ set(UI_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/UiContext.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/UiPostTarget.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/UiPostHandle.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/Source/PeriodicRefreshHandle.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/UiCoalescedPost.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/UIManager/UIManagerRef.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/ModifierKeyState.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/Source/HeardKeyCodes.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/Source/TypeAhead.cpp
 
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/Assets/UILayoutAsset.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/Assets/UIStyleAsset.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/Source/Assets/CssFontFamilies.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/Assets/CssImports.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/BackgroundImage/BackgroundImageCache.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/BackgroundImage/BackgroundImageGeometry.cpp
@@ -49,6 +56,7 @@ set(UI_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/SvgBackgroundRaster.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/Parsers/XMLParser.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/Parsers/CSSParser.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/Source/Parsers/BasicShapeParser.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/Parsers/CSSValueParsers.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/Parsers/CSSVarResolver.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/Parsers/CSSStylesheetParser.cpp
@@ -105,7 +113,7 @@ set(UI_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/Interaction/PointerManipulator.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/Interaction/ContextMenuManipulator.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/Interaction/DismissablePopup.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/Source/Interaction/FocusQueries.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/Source/Interaction/InputQueries.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/Interaction/ItemResizeGesture.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/Interaction/DragDrop/DragDropManager.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/Interaction/DragDrop/DragDropOverlay.cpp
@@ -436,6 +444,7 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/Source
             ${CMAKE_SOURCE_DIR}/Engine/Source
             ${CMAKE_CURRENT_SOURCE_DIR}/../Rendering/Tests
+            ${CMAKE_SOURCE_DIR}/Engine/Tests
             ${CMAKE_SOURCE_DIR}/Tests)
         add_dependencies(${target_name} CompileShaders)
         set_target_properties(${target_name} PROPERTIES
@@ -487,6 +496,7 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/SubtreeDirtyTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/TextFieldOverflowClipTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/TextOverflowEllipsisTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Tests/TextBidiLayoutTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/TextInputGeometryTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/TextSegmentationTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/TextSegmentationPerfTests.cpp
@@ -511,6 +521,7 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/ZeroSizeSubtreeTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/PercentBorderRadiusTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/BorderBoxModelTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Tests/AbsoluteChildLayoutTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/FlexShorthandLayoutTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/BorderPaintPrimitiveTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/BorderSideColorTests.cpp
@@ -535,6 +546,9 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/BorderBackgroundCompositeTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/OverflowClipPaddingBoxTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/ViewportUnitsLayoutTests.cpp)
+    ge_stage_test_asset(UITextLayoutTests
+        "${CMAKE_SOURCE_DIR}/Tests/Text/Fonts/NotoSansArabic-Regular.ttf"
+        "Assets/Fonts/NotoSansArabic-Regular.ttf")
 
     # Styling: the CSS and XML parsers, the cascade and its caches, restyle and
     # invalidation, transitions, and every test that reads the shipped editor
@@ -545,6 +559,8 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/UITransitionCostTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/CSSParserTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/CSSValueWhitespaceTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Tests/BasicShapeParserTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Tests/ShapeJoinStyleTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/CssImportsTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/CSSMathFunctionTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/CSSViewportUnitTests.cpp
@@ -590,7 +606,15 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/CssTransformStyleTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/TransitionEngineTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/SearchDialogFocusTests.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/Tests/DefaultStylesheetTests.cpp)
+        ${CMAKE_CURRENT_SOURCE_DIR}/Tests/ShippedEditorColumnAlignmentTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Tests/DefaultStylesheetTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Tests/StyleSheetsFromPackedContentTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Tests/LayoutsFromPackedContentTests.cpp)
+    ge_stage_test_asset(UIStyleTests
+        "${CMAKE_SOURCE_DIR}/Tests/Text/Fonts/NotoSansArabic-Regular.ttf"
+        "Assets/Fonts/NotoSansArabic-Regular.ttf")
+    # The packed-content oracles mount a packed file through the FileSystem module's test support.
+    target_link_libraries(UIStyleTests PRIVATE FileSystemTestSupport)
     # Stage the shipped editor stylesheets next to the test exe, at the same
     # relative path the editor reads them from under its own exe. ShippedFocusRingTests
     # asserts against these bytes rather than inline CSS, which is the only way a
@@ -666,11 +690,20 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/DropdownTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/MaskFieldTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/DisabledControlInputTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Tests/HiddenControlInputTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Tests/HeldActivationKeyTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Tests/ClickCountTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/CancelledPointerGestureTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/DismissablePopupTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/PopupPlacementTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/TooltipPlacementTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/PointerArrowTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Tests/BubbleOutlineCompositeTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Tests/JoinedShapeCompositeTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Tests/JoinedShapeCullTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Tests/JoinedShapeJointTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Tests/JoinedShapeRingTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Tests/JoinedShapePictures.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/UIScrollVirtualizationTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/VirtualWindowCoreTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/TextFieldXmlTests.cpp
@@ -688,12 +721,14 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/EscapeCancelsCaptureTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/TextInputSelectionTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/ReleaseFocusHandoffTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Tests/RequestFocusTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/TextInputCursorTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/TextAreaTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/TextSelectionTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/TreeViewTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/TableViewTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/SliderTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Tests/FoldoutTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/ProgressBarTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/ListViewTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/GridViewTests.cpp
@@ -704,11 +739,13 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/MarkdownParserTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/MarkdownTextTests.cpp)
 
-    # MaskFieldTests lay out the option rows with the control's shipped sheet, read from
-    # the path the editor stages it to under its own exe.
+    # MaskFieldTests and FoldoutTests resolve styles against the controls' shipped sheets.
     ge_stage_test_asset(UIControlTests
         "${CMAKE_CURRENT_SOURCE_DIR}/Assets/UI/controls/MaskField.css"
         "Assets/UI/controls/MaskField.css")
+    ge_stage_test_asset(UIControlTests
+        "${CMAKE_CURRENT_SOURCE_DIR}/Assets/UI/controls/Foldout.css"
+        "Assets/UI/controls/Foldout.css")
 
     # The UI core the rest sits on: event dispatch and handler tables, element
     # registration and lifecycle, attach/detach, UIManager ordering and input
@@ -722,6 +759,7 @@ if(BUILD_TESTING)
     # AbiNativeSmokeTest links the exports but has no host, so every call there
     # stops at not-found before a type is ever examined.
     ge_add_ui_test(UITests
+        ${CMAKE_CURRENT_SOURCE_DIR}/Tests/TypeAheadTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/ElementBuilderTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/ElementIdAttachmentTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/ElementIdLookupTests.cpp
@@ -733,6 +771,7 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/PostActionThreadingTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/UIManagerTeardownTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/UIElementEventDispatchTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Tests/HandlerFaultGuardTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/HandlerTableCompactionTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/DispatchWalkStabilityTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/ButtonClickEventTests.cpp
@@ -744,29 +783,37 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/ControlValueEventTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/UIManagerOrderTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/UIHitTestPaintOrderTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Tests/PointerPressQueryTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/UIMouseButtonDispatchTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/PressOwnerRemovedTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/UIManagerRenderRGTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/UIOpaqueInteriorsTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Tests/ShapeRepaintQueueTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/UITargetSpaceTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/UITextureSpaceTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/UIBackgroundTextureMipTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/UIBackgroundImageFailedLoadTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Tests/UIBackgroundImageUtf8PathTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/UIDeferredTextureSlotTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/SvgBackgroundRasterTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/UISvgBackgroundVariantTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Tests/BackgroundMinificationTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/GameUIHostTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/GameUIHostKeyboardTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/GameUIElementHandleTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Tests/GameUIPointerPressQueryTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/UIIdleGateTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/UILayoutSolveReasonTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Tests/PercentFlexBasisResizeTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/ManagedElementOrphanTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/ManagedTypeLifecycleTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/TagIdentityTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/UIHotReloadTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Tests/UIStyleBindingCostTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/UIStyleAssetReloadTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/OverlayLayerOrderTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/TooltipTemplateTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Tests/UIAssetLoadWaitTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/UITextureRegistryTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/UITextureRegistryDeviceRebuildTests.cpp)
 
@@ -822,6 +869,27 @@ if(BUILD_TESTING)
     ge_stage_runtime_dependencies(UIMouseDispatchAllocationTests)
     add_test(NAME UIMouseDispatchAllocationTests ${_ge_engine_allocation_test_configurations}
         COMMAND $<TARGET_FILE:UIMouseDispatchAllocationTests>)
+
+    # --- Warm relayout allocation contract. Its own target for the same
+    #     isolation reason; it counts this thread only, where Update lays out.
+    add_executable(UILayoutAllocationTests
+        ${CMAKE_CURRENT_SOURCE_DIR}/Tests/UILayoutAllocationTests.cpp
+    )
+    target_link_libraries(UILayoutAllocationTests PRIVATE Engine SharedHeadlessDeviceTestSupport GTest::gtest GTest::gtest_main)
+    target_include_directories(UILayoutAllocationTests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/Tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/../Rendering/Tests)
+    add_dependencies(UILayoutAllocationTests CompileShaders)
+    set_target_properties(UILayoutAllocationTests PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        FOLDER "UI/Tests"
+        VCPKG_APPLOCAL_DEPS OFF
+    )
+    ge_set_output_tests(UILayoutAllocationTests)
+    ge_stage_runtime_dependencies(UILayoutAllocationTests)
+    add_test(NAME UILayoutAllocationTests ${_ge_engine_allocation_test_configurations}
+        COMMAND $<TARGET_FILE:UILayoutAllocationTests>)
 
     # --- Stage 0 of the event-driven UI rewrite: standalone slot-allocator
     #     correctness + microbench. Intentionally has no dependency on the UI

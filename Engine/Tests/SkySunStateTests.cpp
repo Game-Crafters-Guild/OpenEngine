@@ -104,7 +104,7 @@ TEST(SkySunState, TheSunStandsWhereTheTemplatesPathPutsIt)
 // geometric one plus that dip for the main camera.
 TEST(SkySunState, TheHorizonDipsWithTheMainCamerasAltitude)
 {
-    const float radius = Rendering::ScatteringAtmosphere().planetRadius;
+    const float radius = Rendering::ScatteringAtmosphere(Rendering::SkyAerosol::CrispDay()).planetRadius;
     const double expectedDip = std::acos(static_cast<double>(radius) / (static_cast<double>(radius) + 10000.0));
     EXPECT_NEAR(expectedDip / kDegrees, 3.2, 0.05);
 
@@ -119,7 +119,7 @@ TEST(SkySunState, TheHorizonDipsWithTheMainCamerasAltitude)
 // draw.
 TEST(SkySunState, TheHorizonDipsForTheGameViewWhicheverViewCameFirst)
 {
-    const float radius = Rendering::ScatteringAtmosphere().planetRadius;
+    const float radius = Rendering::ScatteringAtmosphere(Rendering::SkyAerosol::CrispDay()).planetRadius;
     const double gameDip = std::acos(static_cast<double>(radius) / (static_cast<double>(radius) + 10000.0));
 
     SunStateRig sceneFirst;
@@ -135,9 +135,9 @@ TEST(SkySunState, TheHorizonDipsForTheGameViewWhicheverViewCameFirst)
     EXPECT_NEAR(gameFirstState.SunApparentElevation - gameFirstState.SunElevation, gameDip, kHundredthDegree);
 }
 
-// The moon rides the sun's circle 2 pi * arc position behind it: a full moon (0.5) at midnight
-// stands where the noon sun does, opposite it, at the phase law's full fraction; a first quarter
-// (0.25) at 18:00 stands due south, a quarter turn from the setting sun, at the law's 0.091.
+// On the default equinox at latitude 40 a full moon (0.5) at midnight stands opposite the sun, 50
+// degrees up, at the phase law's full fraction. A first quarter (0.25) at 18:00 stands due south on
+// the ecliptic, 23.44 degrees north of the equator (73.44 up), at the law's 0.091.
 TEST(SkySunState, TheMoonStandsAndIsLitAsThePhaseLawSays)
 {
     SunStateRig rig(0.0f);
@@ -149,7 +149,7 @@ TEST(SkySunState, TheMoonStandsAndIsLitAsThePhaseLawSays)
     EXPECT_NEAR(full.MoonSunSeparation, kPi, kHundredthDegree);
 
     const Rendering::SkySunState quarter = rig.RunAt(18.0f, 0.25f);
-    EXPECT_NEAR(quarter.MoonElevation, 50.0 * kDegrees, kHundredthDegree);
+    EXPECT_NEAR(quarter.MoonElevation, 73.44 * kDegrees, kHundredthDegree);
     EXPECT_FLOAT_EQ(quarter.MoonPhaseFraction, Rendering::MoonPhaseIlluminanceFraction(0.25f));
     EXPECT_NEAR(quarter.MoonPhaseFraction, 0.0910f, 0.0005f);
     EXPECT_NEAR(quarter.MoonSunSeparation, 0.5 * kPi, kHundredthDegree);

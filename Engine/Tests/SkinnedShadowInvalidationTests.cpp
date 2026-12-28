@@ -11,6 +11,8 @@
 // three consumers at once rather than per-cache.
 
 #include "Engine/Rendering/RenderServices.h"
+#include "Engine/Rendering/ShadowCasterChanges.h"
+#include "Rendering/Core/GPUScene.h"
 
 #include <gtest/gtest.h>
 
@@ -101,6 +103,32 @@ TEST(SkinnedShadowInvalidation, PaletteChangeIsScopedToItsWorld)
         << "the notified world must advance";
     EXPECT_EQ(rs.ReadShadowCasterContentVersion(kOtherWorld), otherBefore)
         << "an animation in one world must not invalidate another world's shadows";
+}
+
+// A skinned caster can draw as far as its pose reach goes: its change sphere holds the reach, times the view margin
+// that the first cascade's frustum test applies.
+TEST(SkinnedShadowInvalidation, ACastersChangeSphereHoldsItsPoseReach)
+{
+    GameEngine::Rendering::GPUInstance row{};
+    row.transform = GameEngine::Mathematics::Matrix4x4::Identity();
+    row.boundingRadius = 0.2f;
+    row.skinPaletteOffset = 64u;
+    row.normalMatrixCol1.w = 1.5f;
+    EXPECT_FLOAT_EQ(GameEngine::Engine::Renderer::CasterReachRadius(row, {}),
+                    1.7f * GameEngine::Rendering::kCullMarginConservative);
+}
+
+// Two rows that differ only in their pose reach are not the same caster: the change sphere must cover the new reach.
+TEST(SkinnedShadowInvalidation, ARowWhosePoseReachChangedIsAChangedCaster)
+{
+    GameEngine::Rendering::GPUInstance row{};
+    row.transform = GameEngine::Mathematics::Matrix4x4::Identity();
+    row.boundingRadius = 0.2f;
+    row.skinPaletteOffset = 64u;
+    GameEngine::Rendering::GPUInstance reached = row;
+    reached.normalMatrixCol1.w = 1.5f;
+    EXPECT_TRUE(GameEngine::Engine::Renderer::SameCasterRow(row, row)) << "control";
+    EXPECT_FALSE(GameEngine::Engine::Renderer::SameCasterRow(row, reached));
 }
 
 } // namespace

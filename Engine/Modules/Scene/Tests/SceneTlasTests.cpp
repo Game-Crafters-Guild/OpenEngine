@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "DeathTestChild.h"
+#include "HangGuard.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 
 #include "Components/Rendering/LocalBounds.h"
@@ -20,20 +21,37 @@
 #include "Components/Transform.h"
 #include "Components/TransformDirtyFeed.h"
 #include "Core/Engine.h"  // EngineCore::IsInitialized — the never-touches-EngineCore lock only
+#include "ECS/Components.h"
 #include "ECS/ECSTemplates.h"  // World::AddComponent<T> bodies for real-entity tests
 #include "ECS/World.h"
 #include "ECSModules/Rendering/Systems/RenderExtractionSystem.h"
 #include "Mathematics/Geometry.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/Vector3Int.h"
 #include "Mathematics/WorldPosition.h"
 #include "Mathematics/WorldRay.h"
+#include "Memory/AllocationCountScope.h"
 #include "Scene/SceneTlas.h"
+#include "Scene/SceneTlasReader.h"
+#include "../Source/SceneTlas/TlasInternal.h"
+#include "WorkerBlocker.h"
+
+namespace GameEngine::Scene
+{
+
+struct SceneTlasTestAccess
+{
+    static uint64 RefitScanCount(const SceneTlas& tlas) { return tlas.m_Impl->RefitScanCount; }
+};
+
+} // namespace GameEngine::Scene
 
 namespace
 {
 
 using namespace GameEngine;
 using namespace GameEngine::Scene;
+using GameEngine::TestUtils::WorkerBlocker;
 
 using GameEngine::Engine::Renderer::RenderExtractionSystem;
 
@@ -356,6 +374,41 @@ TEST_F(SceneTlasFixture, TraverseRayIgnoreEntitiesFilters)
     tlas.TraverseRay(ToWorldRay(ray), opts, cb);
     ASSERT_EQ(hits.size(), 1u);
     EXPECT_EQ(hits[0], e2);
+}
+
+void ExpectOrderedSectorHits(const SceneTlas& tlas, const Mathematics::Ray3D& ray, const TraverseRayOptions& options)
+{
+    uint32 next = 1u;
+    auto visit = [&next](const TlasInstance& inst, float32, float32) {
+        EXPECT_EQ(inst.Entity, MakeHandle(next));
+        next += next == 1u ? 2u : 1u;
+        return true;
+    };
+    EXPECT_EQ(tlas.TraverseRay(ToWorldRay(ray), options, visit), 79u);
+    EXPECT_EQ(next, 81u);
+}
+
+TEST_F(SceneTlasFixture, WarmSectorRaysKeepHitOrderAndAllocateNothing)
+{
+    ECS::World world;
+    SceneTlas tlas;
+    // Many hits in one sector, one of them ignored, plus an ignored oversize leaf.
+    std::vector<RenderExtractionSystem::WorldRenderableRecord> records;
+    for (uint32 i = 1; i <= 80; ++i)
+        records.push_back(MakeRecord(MakeHandle(i), {8.0f, 8.0f, 2.0f * static_cast<float32>(i)}));
+    records.push_back(MakeRecord(MakeHandle(81), {8.0f, 8.0f, 6.0f}, {4600.0f, 0.5f, 4600.0f}));
+    tlas.SyncFromRecords(records);
+
+    Mathematics::Ray3D ray;
+    ray.origin = {8.0f, 8.0f, 0.0f};
+    ray.direction = {0.0f, 0.0f, 1.0f};
+    ECS::EntityHandle ignore[] = {MakeHandle(2), MakeHandle(81)};
+    TraverseRayOptions opts;
+    opts.IgnoreEntities = ignore;
+    ExpectOrderedSectorHits(tlas, ray, opts);
+    const Memory::AllocationCountScope allocations(Memory::CountWindow::ThisThread);
+    ExpectOrderedSectorHits(tlas, ray, opts);
+    EXPECT_EQ(allocations.Count(), 0u);
 }
 
 TEST_F(SceneTlasFixture, TraverseRayMaxDistanceClipsFar)
@@ -1970,40 +2023,6 @@ protected:
 namespace
 {
 
-// Occupies a one-worker pool's only worker until released, so a job
-// submitted behind it stays in flight until the blocker is released or the
-// main thread joins that job itself.
-class WorkerBlocker
-{
-public:
-    explicit WorkerBlocker(JobSystem::WorkStealingThreadPool& pool) : m_Pool(pool)
-    {
-        m_Pool.Run([this]
-        {
-            m_Started.store(true, std::memory_order_release);
-            while (!m_Released.load(std::memory_order_acquire))
-                std::this_thread::yield();
-        }, m_Counter);
-        while (!m_Started.load(std::memory_order_acquire))
-            std::this_thread::yield();
-    }
-    ~WorkerBlocker() { Release(); }
-    WorkerBlocker(const WorkerBlocker&) = delete;
-    WorkerBlocker& operator=(const WorkerBlocker&) = delete;
-
-    void Release()
-    {
-        m_Released.store(true, std::memory_order_release);
-        m_Pool.Wait(m_Counter);
-    }
-
-private:
-    JobSystem::WorkStealingThreadPool& m_Pool;
-    JobSystem::JobCounter m_Counter;
-    std::atomic<bool> m_Started{false};
-    std::atomic<bool> m_Released{false};
-};
-
 void WaitUntilNoWorkInFlight(const SceneTlas& tlas)
 {
     while (tlas.IsWorkInFlightForTesting())
@@ -2019,6 +2038,26 @@ std::vector<ECS::EntityHandle> EntitiesNear(const SceneTlas& tlas, const Mathema
     std::sort(ids.begin(), ids.end());
     ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
     return ids;
+}
+
+// Every renderable of the world, sorted by id.
+std::vector<ECS::EntityHandle> RenderablesOf(ECS::World& world)
+{
+    std::vector<ECS::EntityHandle> ids;
+    for (const RenderExtractionSystem::WorldRenderableRecord& record : GatherRecords(world))
+        ids.push_back(record.entity);
+    std::sort(ids.begin(), ids.end());
+    return ids;
+}
+
+// Removes T from `e`, or adds a default T when `e` has none.
+template <typename T>
+void ToggleComponent(ECS::World& world, ECS::EntityHandle e)
+{
+    if (world.HasComponent<T>(e))
+        world.RemoveComponentImmediate<T>(e);
+    else
+        world.AddComponentImmediate<T>(e, T{});
 }
 
 } // namespace
@@ -2040,6 +2079,34 @@ TEST_F(SceneTlasRequestFixture, FirstRequestReconcilesAndIdleRequestsDoNothing)
         EXPECT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
     EXPECT_EQ(tlas.GetReconcileCountForTesting(), 1u);
     EXPECT_EQ(tlas.GetRefitLeafCountForTesting(), refits);
+}
+
+TEST_F(SceneTlasRequestFixture, RepeatedWaitsScanForMoversOnlyAfterAWrite)
+{
+    ECS::World world;
+    auto e = MakeRealEntity(world, {5.0f, 0.0f, 0.0f});
+    SceneTlas& tlas = GetSceneTlas(world);
+    tlas.WaitCurrent(world);
+    MoveEntity(world, e, {8.0f, 0.0f, 0.0f});
+    tlas.WaitCurrent(world);
+    EXPECT_EQ(SceneTlasTestAccess::RefitScanCount(tlas), 1u);
+    ASSERT_EQ(CubeHitCount(tlas, {8.0f, 0.0f, 0.0f}, 0.25f, e), 1);
+
+    // The same freshness check runs before every scene ray, even in one batch.
+    constexpr int kRequests = 256;
+    {
+        const Memory::AllocationCountScope allocations(Memory::CountWindow::ThisThread);
+        for (int i = 0; i < kRequests; ++i)
+            tlas.WaitCurrent(world);
+        EXPECT_EQ(allocations.Count(), 0u);
+    }
+    EXPECT_EQ(SceneTlasTestAccess::RefitScanCount(tlas), 1u);
+
+    MoveEntity(world, e, {12.0f, 0.0f, 0.0f});
+    tlas.WaitCurrent(world);
+    EXPECT_EQ(SceneTlasTestAccess::RefitScanCount(tlas), 2u);
+    EXPECT_EQ(CubeHitCount(tlas, {8.0f, 0.0f, 0.0f}, 0.25f, e), 0);
+    EXPECT_EQ(CubeHitCount(tlas, {12.0f, 0.0f, 0.0f}, 0.25f, e), 1);
 }
 
 // The version goes up when the tree changes and holds while it does not.
@@ -2064,6 +2131,106 @@ TEST_F(SceneTlasRequestFixture, VersionChangesOnlyWithTheTree)
     MakeRealEntity(world, {20.0f, 0.0f, 0.0f});
     ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
     EXPECT_GT(tlas.Version(), refit) << "a reconcile did not change the version";
+}
+
+// The cube of 1 m around `center` that a reader of one place asks for.
+bool HasChangedAt(const SceneTlas& tlas, const Mathematics::Vector3& center, uint64 version)
+{
+    constexpr float32 kHalfSize = 0.5f;
+    const Mathematics::Vector3 half(kHalfSize, kHalfSize, kHalfSize);
+    return tlas.HasChangedIn(Mathematics::WorldPosition{}, Mathematics::AABB{center - half, center + half}, version);
+}
+
+// A move changes the place that the mesh left and the one that it took, and a new model the place of its mesh. Every
+// other place stays as it was.
+TEST_F(SceneTlasRequestFixture, AChangeIsToldOnlyWhereItIs)
+{
+    const Mathematics::Vector3 rest{5.0f, 0.0f, 0.0f};
+    const Mathematics::Vector3 from{100.0f, 0.0f, 0.0f};
+    const Mathematics::Vector3 to{120.0f, 0.0f, 0.0f};
+    ECS::World world;
+    const auto still = MakeRealEntity(world, rest);
+    const auto mover = MakeRealEntity(world, from);
+    SceneTlas& tlas = GetSceneTlas(world);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    const uint64 before = tlas.Version();
+    EXPECT_FALSE(HasChangedAt(tlas, from, before)) << "nothing changed since the last read";
+
+    MoveEntity(world, mover, to);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    EXPECT_TRUE(HasChangedAt(tlas, from, before)) << "the place that the mesh left";
+    EXPECT_TRUE(HasChangedAt(tlas, to, before)) << "the place that the mesh took";
+    EXPECT_FALSE(HasChangedAt(tlas, rest, before)) << "a mesh moved elsewhere";
+    EXPECT_FALSE(HasChangedAt(tlas, (from + to) * 0.5f, before)) << "the mesh never was between the two places";
+
+    const uint64 moved = tlas.Version();
+    const Rendering::RenderLayerMask layers = world.GetComponent<Components::MeshRenderer>(still)->RenderLayers;
+    world.GetComponentForWrite<Components::MeshRenderer>(still)->modelAssetGuid =
+        Components::ModelRef(GUID::Derive(GUID::Null(), "another model"));
+    ASSERT_EQ(world.GetComponent<Components::MeshRenderer>(still)->RenderLayers, layers);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    EXPECT_TRUE(HasChangedAt(tlas, rest, moved)) << "the mesh took another model";
+    EXPECT_FALSE(HasChangedAt(tlas, to, moved));
+}
+
+// A mesh that arrives, and one that leaves, changes the place where it stands and no other, also one that is too large
+// for the sectors of the tree.
+TEST_F(SceneTlasRequestFixture, AMeshThatArrivesOrLeavesIsToldWhereItIs)
+{
+    const Mathematics::Vector3 rest{5.0f, 0.0f, 0.0f};
+    const Mathematics::Vector3 place{100.0f, -20.0f, 0.0f};
+    for (const float32 halfSize : {0.5f, 4600.0f})
+    {
+        SCOPED_TRACE(halfSize);
+        ECS::World world;
+        MakeRealEntity(world, rest);
+        SceneTlas& tlas = GetSceneTlas(world);
+        ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+        const uint64 before = tlas.Version();
+
+        const auto mesh = MakeRealEntity(world, place, {halfSize, 0.5f, halfSize});
+        ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+        EXPECT_TRUE(HasChangedAt(tlas, place, before)) << "the mesh arrived";
+        EXPECT_FALSE(HasChangedAt(tlas, rest, before));
+
+        const uint64 arrived = tlas.Version();
+        world.DestroyEntityImmediate(mesh);
+        ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+        EXPECT_TRUE(HasChangedAt(tlas, place, arrived)) << "the mesh left";
+        EXPECT_FALSE(HasChangedAt(tlas, rest, arrived));
+    }
+}
+
+// The tree holds a bounded number of changes. A reader that comes back after more of them, one that read another tree,
+// and one that read the tree before it was cleared cannot know what is new: every place can have changed.
+TEST_F(SceneTlasRequestFixture, AReaderThatMissedChangesIsToldThatEveryPlaceCanHaveChanged)
+{
+    constexpr int kMoreMovesThanTheTreeHolds = 600; // each one leaves a place and takes one
+    const Mathematics::Vector3 rest{5.0f, 0.0f, 0.0f};
+    ECS::World world;
+    MakeRealEntity(world, rest);
+    const auto mover = MakeRealEntity(world, {100.0f, 0.0f, 0.0f});
+    SceneTlas& tlas = GetSceneTlas(world);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    const uint64 longAgo = tlas.Version();
+    uint64 lastFrame = longAgo;
+    for (int move = 0; move < kMoreMovesThanTheTreeHolds; ++move)
+    {
+        lastFrame = tlas.Version();
+        MoveEntity(world, mover, {100.0f + 0.1f * static_cast<float32>(move + 1), 0.0f, 0.0f});
+        ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+        ASSERT_FALSE(HasChangedAt(tlas, rest, lastFrame)) << "a reader of every frame, move " << move;
+    }
+    EXPECT_TRUE(HasChangedAt(tlas, rest, longAgo));
+
+    SceneTlas other;
+    other.SyncFromRecords(GatherRecords(world));
+    EXPECT_TRUE(HasChangedAt(other, rest, tlas.Version())) << "a version of an older tree";
+    EXPECT_TRUE(HasChangedAt(tlas, rest, other.Version())) << "a version of a newer tree";
+
+    const uint64 beforeTheClear = tlas.Version();
+    tlas.Clear();
+    EXPECT_TRUE(HasChangedAt(tlas, rest, beforeTheClear));
 }
 
 // The S1 counter: movers do no TLAS work until a request, however many
@@ -2094,6 +2261,37 @@ TEST_F(SceneTlasRequestFixture, MovedLeavesRefitOnceAtTheNextRequest)
                                movers[i]), 1) << "mover " << i;
 }
 
+// A request that refits moved leaves after the first refits takes no heap memory: every scratch
+// that the refit uses keeps its capacity.
+TEST_F(SceneTlasRequestFixture, AWarmRefitAllocatesNothing)
+{
+    constexpr int kMovers = 64;
+    constexpr int kWarmFrames = 2;
+    ECS::World world;
+    std::vector<ECS::EntityHandle> movers;
+    for (int i = 0; i < kMovers; ++i)
+        movers.push_back(MakeRealEntity(world, {2.0f * static_cast<float32>(i), 0.0f, 0.0f}));
+    SceneTlas& tlas = GetSceneTlas(world);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    const auto moveAll = [&world, &movers](int frame)
+    {
+        for (int i = 0; i < kMovers; ++i)
+            MoveEntity(world, movers[i], {2.0f * static_cast<float32>(i), static_cast<float32>(frame), 0.0f});
+    };
+    for (int frame = 1; frame <= kWarmFrames; ++frame)
+    {
+        moveAll(frame);
+        ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    }
+
+    moveAll(kWarmFrames + 1);
+    const uint64 refitsBefore = tlas.GetRefitLeafCountForTesting();
+    const Memory::AllocationCountScope allocations(Memory::CountWindow::Process);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    EXPECT_EQ(allocations.Count(), 0u);
+    EXPECT_EQ(tlas.GetRefitLeafCountForTesting(), refitsBefore + kMovers) << "the request did not refit the movers";
+}
+
 // A spawn and a despawn between requests are reconciled at the next one.
 TEST_F(SceneTlasRequestFixture, StructuralChangesReconcileAtTheNextRequest)
 {
@@ -2110,10 +2308,261 @@ TEST_F(SceneTlasRequestFixture, StructuralChangesReconcileAtTheNextRequest)
     EXPECT_EQ(CubeHitCount(tlas, {20.0f, 0.0f, 0.0f}, 1.0f, b), 1);
 }
 
-// A refit that moves an entity into a sector it has no replica in is
-// followed by a reconcile before the tree reports Ready: no stale replica,
+// An entity with no renderer that comes and goes changes no leaf: the request gathers no record and takes
+// no heap memory, however many renderables the scene holds.
+TEST_F(SceneTlasRequestFixture, AnEntityWithNoRendererThatComesAndGoesGathersNoRecord)
+{
+    constexpr int kRenderables = 100'000;
+    constexpr int kSide = 316;
+    constexpr int kCycles = 3; // the first cycle makes the archetype and the query's scratch
+    ECS::World world;
+    for (int i = 0; i < kRenderables; ++i)
+        MakeRealEntity(world, {10.0f + static_cast<float32>(i % kSide), 0.0f, 10.0f + static_cast<float32>(i / kSide)});
+    SceneTlas& tlas = GetSceneTlas(world);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    const uint64 gatheredBefore = tlas.GetGatheredRecordCountForTesting();
+    ASSERT_EQ(gatheredBefore, static_cast<uint64>(kRenderables));
+    const uint64 versionBefore = tlas.Version();
+
+    for (int cycle = 0; cycle < kCycles; ++cycle)
+    {
+        const ECS::EntityHandle spawned = world.CreateEntity();
+        world.AddComponentImmediate<Components::WorldTransform>(spawned, Components::WorldTransform{});
+        {
+            const Memory::AllocationCountScope allocations(Memory::CountWindow::ThisThread);
+            EXPECT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+            EXPECT_TRUE(cycle == 0 || allocations.Count() == 0u) << "cycle " << cycle;
+        }
+        world.DestroyEntityImmediate(spawned);
+        EXPECT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    }
+    EXPECT_EQ(tlas.GetGatheredRecordCountForTesting() - gatheredBefore, 0u);
+    EXPECT_EQ(tlas.Version(), versionBefore) << "the tree is the same, so its version must be";
+}
+
+// A spawn and a despawn between two requests leave the number of renderables equal. The refit job meets the
+// new row, in the serial loop and in the last chunk of a fork, and the tree is ready only after the reconcile.
+TEST_F(SceneTlasRequestFixture, ASpawnAndADespawnTogetherAreReconciledBeforeReady)
+{
+    constexpr int kRenderables = 64;
+    for (const uint32 refitChunks : {1u, 4u})
+    {
+        JobSystem::WorkStealingThreadPool pool(2);
+        ECS::World world;
+        world.SetJobSystem(&pool);
+        std::vector<ECS::EntityHandle> entities;
+        for (int i = 0; i < kRenderables; ++i)
+            entities.push_back(MakeRealEntity(world, {2.0f * static_cast<float32>(i), 0.0f, 0.0f}));
+        SceneTlas tlas;
+        tlas.SetParallelRefitChunkCountForTesting(refitChunks);
+        tlas.WaitCurrent(world);
+
+        world.DestroyEntityImmediate(entities.front());
+        const ECS::EntityHandle spawned = MakeRealEntity(world, {-20.0f, 0.0f, 0.0f}); // the last row of its chunk
+        ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Updating);
+        do
+            WaitUntilNoWorkInFlight(tlas);
+        while (tlas.CheckRequest(world) != SceneTlas::Readiness::Ready);
+
+        EXPECT_EQ(tlas.GetReconcileCountForTesting(), 2u) << refitChunks << " chunk(s)";
+        EXPECT_EQ(CubeHitCount(tlas, {-20.0f, 0.0f, 0.0f}, 1.0f, spawned), 1) << refitChunks << " chunk(s)";
+        EXPECT_FALSE(tlas.Contains(entities.front())) << refitChunks << " chunk(s)";
+    }
+}
+
+// A tree that nobody requested holds nothing. A check of it makes the first request, and does not call the empty tree
+// an answer.
+TEST_F(SceneTlasRequestFixture, ACheckWithNoRequestBeforeItMakesTheFirstOne)
+{
+    JobSystem::WorkStealingThreadPool pool(1);
+    ECS::World world;
+    world.SetJobSystem(&pool);
+    const ECS::EntityHandle entity = MakeRealEntity(world, {0.0f, 0.0f, 0.0f});
+    SceneTlas tlas;
+    {
+        WorkerBlocker blocker(pool);
+        EXPECT_EQ(tlas.CheckRequest(world), SceneTlas::Readiness::Updating);
+        EXPECT_EQ(tlas.CheckRequest(world), SceneTlas::Readiness::Updating);
+    }
+    WaitUntilNoWorkInFlight(tlas);
+    ASSERT_EQ(tlas.CheckRequest(world), SceneTlas::Readiness::Ready);
+    EXPECT_TRUE(tlas.Contains(entity));
+}
+
+// Several readers in one frame, while a renderable moves in every frame: each finds the tree ready in at least every
+// second frame, and the tree follows the move. No reader takes the work over.
+TEST_F(SceneTlasRequestFixture, EachReaderOfAMovingSceneFindsTheTreeReady)
+{
+    JobSystem::WorkStealingThreadPool pool(1);
+    ECS::World world;
+    world.SetJobSystem(&pool);
+    const ECS::EntityHandle moving = MakeRealEntity(world, {0.0f, 0.0f, 0.0f});
+    const SceneTlas& tlas = GetSceneTlas(world);
+    std::array<SceneTlasReader, 4> readers;
+    std::array<int, 4> found{};
+    constexpr int kFrames = 40;
+    for (int frame = 0; frame < kFrames; ++frame)
+    {
+        auto* transform = world.GetComponentForWrite<Components::WorldTransform>(moving);
+        transform->Position.X += 1.0;
+        ++transform->Version;
+        {
+            // Within a frame no work ends.
+            WorkerBlocker blocker(pool);
+            for (std::size_t reader = 0; reader < readers.size(); ++reader)
+            {
+                found[reader] += readers[reader].Ready(world) != nullptr ? 1 : 0;
+                readers[reader].RequestNext(world);
+            }
+        }
+        WaitUntilNoWorkInFlight(tlas);
+    }
+    for (std::size_t reader = 0; reader < readers.size(); ++reader)
+        EXPECT_GE(found[reader], kFrames / 2 - 1) << "reader " << reader;
+    ASSERT_NE(readers[0].Ready(world), nullptr);
+    EXPECT_EQ(CubeHitCount(tlas, {static_cast<float32>(kFrames), 0.0f, 0.0f}, 4.0f, moving), 1);
+}
+
+// A reader that missed the tree and never comes back (its view closed) does not stop the others from newer trees.
+TEST_F(SceneTlasRequestFixture, AReaderThatIsGoneDoesNotHoldTheTree)
+{
+    JobSystem::WorkStealingThreadPool pool(1);
+    ECS::World world;
+    world.SetJobSystem(&pool);
+    const ECS::EntityHandle moving = MakeRealEntity(world, {0.0f, 0.0f, 0.0f});
+    const SceneTlas& tlas = GetSceneTlas(world);
+    SceneTlasReader reader;
+    {
+        WorkerBlocker blocker(pool);
+        EXPECT_EQ(reader.Ready(world), nullptr);
+        SceneTlasReader gone;
+        EXPECT_EQ(gone.Ready(world), nullptr);
+    }
+    WaitUntilNoWorkInFlight(tlas);
+    for (int frame = 0; frame < 3; ++frame)
+    {
+        auto* transform = world.GetComponentForWrite<Components::WorldTransform>(moving);
+        transform->Position.X = 100.0;
+        ++transform->Version;
+        ASSERT_NE(reader.Ready(world), nullptr);
+        reader.RequestNext(world);
+        WaitUntilNoWorkInFlight(tlas);
+    }
+    EXPECT_EQ(CubeHitCount(tlas, {100.0f, 0.0f, 0.0f}, 1.0f, moving), 1) << "the readers still read the first tree";
+}
+
+// The snapshot version tells whether a ready tree holds a write.
+TEST_F(SceneTlasRequestFixture, TheSnapshotVersionTellsWhichWritesTheTreeHolds)
+{
+    JobSystem::WorkStealingThreadPool pool(1);
+    ECS::World world;
+    world.SetJobSystem(&pool);
+    MakeRealEntity(world, {0.0f, 0.0f, 0.0f});
+    SceneTlas tlas;
+    tlas.WaitCurrent(world);
+    EXPECT_GE(tlas.SnapshotVersion(), world.GetGlobalSystemVersion());
+
+    const ECS::EntityHandle spawned = MakeRealEntity(world, {50.0f, 0.0f, 0.0f});
+    const uint64 afterTheSpawn = world.GetGlobalSystemVersion();
+    ASSERT_EQ(tlas.CheckRequest(world), SceneTlas::Readiness::Ready) << "nobody asked for a tree of the spawn";
+    EXPECT_LT(tlas.SnapshotVersion(), afterTheSpawn);
+    tlas.WaitCurrent(world);
+    EXPECT_GE(tlas.SnapshotVersion(), afterTheSpawn);
+    EXPECT_TRUE(tlas.Contains(spawned));
+}
+
+// A reader that stopped reads no tree that nobody kept current: its next call asks for a new one.
+TEST_F(SceneTlasRequestFixture, AReaderThatStoppedAsksForANewTree)
+{
+    JobSystem::WorkStealingThreadPool pool(1);
+    ECS::World world;
+    world.SetJobSystem(&pool);
+    MakeRealEntity(world, {0.0f, 0.0f, 0.0f});
+    const SceneTlas& tlas = GetSceneTlas(world);
+    SceneTlasReader reader;
+    EXPECT_EQ(reader.Ready(world), nullptr) << "nobody requested the tree yet";
+    WaitUntilNoWorkInFlight(tlas);
+    ASSERT_NE(reader.Ready(world), nullptr);
+    reader.Stop();
+
+    const ECS::EntityHandle spawned = MakeRealEntity(world, {50.0f, 0.0f, 0.0f});
+    EXPECT_EQ(reader.Ready(world), nullptr) << "the tree is older than the pause of the reader";
+    WaitUntilNoWorkInFlight(tlas);
+    ASSERT_NE(reader.Ready(world), nullptr);
+    EXPECT_TRUE(tlas.Contains(spawned));
+}
+
+// Random structural edits: a spawn, a despawn, a renderer or a LocalBounds that is added or removed, the
+// Disabled tag, and an entity with no renderer. After each frame the answers equal a reference that reads
+// every renderable, and the tree has reconciled once for each frame that changed the set of renderables.
+TEST_F(SceneTlasRequestFixture, StructuralEditsReconcileOnlyWhenTheSetOfRenderablesChanged)
+{
+    constexpr int kEntities = 100;
+    constexpr int kFrames = 300;
+    constexpr int kEditsPerFrame = 2;
+    enum Edit : int { Spawn, Despawn, Renderer, Bounds, Disable, SpawnWithNoRenderer, Move, EditCount };
+    const Mathematics::Vector3 halfExtents{2.0f, 2.0f, 2.0f}; // not the box of a renderable with no LocalBounds
+    std::mt19937 rng(9318u);
+    std::uniform_real_distribution<float32> coord(10.0f, 90.0f);
+    std::uniform_int_distribution<int> pickEdit(0, EditCount - 1);
+    ECS::World world;
+    std::vector<ECS::EntityHandle> entities;
+    for (int i = 0; i < kEntities; ++i)
+        entities.push_back(MakeRealEntity(world, {coord(rng), 0.0f, coord(rng)}, halfExtents));
+    SceneTlas& tlas = GetSceneTlas(world);
+    SceneTlas reference;
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+
+    std::vector<ECS::EntityHandle> before = RenderablesOf(world);
+    uint64 expectedReconciles = 1u;
+    int equalCountSwaps = 0;
+    for (int frame = 0; frame < kFrames; ++frame)
+    {
+        for (int edit = 0; edit < kEditsPerFrame; ++edit)
+        {
+            const std::size_t index = std::uniform_int_distribution<std::size_t>(0, entities.size() - 1)(rng);
+            const ECS::EntityHandle e = entities[index];
+            switch (pickEdit(rng))
+            {
+            case Spawn:
+                entities.push_back(MakeRealEntity(world, {coord(rng), 0.0f, coord(rng)}, halfExtents));
+                break;
+            case Despawn:
+                world.DestroyEntityImmediate(e);
+                entities.erase(entities.begin() + static_cast<std::ptrdiff_t>(index));
+                break;
+            case Renderer: ToggleComponent<Components::MeshRenderer>(world, e); break;
+            case Bounds: ToggleComponent<Components::LocalBounds>(world, e); break;
+            case Disable: ToggleComponent<ECS::Disabled>(world, e); break;
+            case SpawnWithNoRenderer: ToggleComponent<Components::WorldTransform>(world, world.CreateEntity()); break;
+            case Move: MoveEntity(world, e, {coord(rng), 0.0f, coord(rng)}); break;
+            }
+        }
+        std::vector<ECS::EntityHandle> now = RenderablesOf(world);
+        if (now != before)
+        {
+            ++expectedReconciles;
+            equalCountSwaps += now.size() == before.size() ? 1 : 0;
+        }
+        before = std::move(now);
+
+        ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+        reference.SyncFromRecords(GatherRecords(world));
+        ASSERT_EQ(tlas.GetReconcileCountForTesting(), expectedReconciles) << "frame " << frame;
+        ASSERT_EQ(tlas.InstanceCount(), reference.InstanceCount()) << "frame " << frame;
+        for (float32 x = 0.0f; x <= 100.0f; x += 20.0f)
+            for (float32 z = 0.0f; z <= 100.0f; z += 20.0f)
+                ASSERT_EQ(EntitiesNear(tlas, {x, 0.0f, z}, 10.0f), EntitiesNear(reference, {x, 0.0f, z}, 10.0f))
+                    << "frame " << frame << " probe (" << x << ", " << z << ")";
+    }
+    EXPECT_GT(equalCountSwaps, 0) << "no frame swapped a renderable for another, so the check proves less";
+    EXPECT_LT(expectedReconciles, static_cast<uint64>(kFrames));
+}
+
+// A refit that moves an entity into a sector it has no replica in moves its
+// leaves before the tree reports Ready, with no reconcile: no stale replica,
 // found at the new position only.
-TEST_F(SceneTlasRequestFixture, SectorCrossingIsReconciledBeforeReady)
+TEST_F(SceneTlasRequestFixture, SectorCrossingIsPatchedBeforeReady)
 {
     ECS::World world;
     SceneTlas& tlas = GetSceneTlas(world);
@@ -2122,15 +2571,15 @@ TEST_F(SceneTlasRequestFixture, SectorCrossingIsReconciledBeforeReady)
 
     MoveEntity(world, e, {1024.0f, 0.0f, 0.0f}); // sector (1,0,0)
     EXPECT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
-    EXPECT_EQ(tlas.GetReconcileCountForTesting(), 2u);
+    EXPECT_EQ(tlas.GetReconcileCountForTesting(), 1u);
     EXPECT_EQ(tlas.InstanceCount(), 1u);
     EXPECT_EQ(CubeHitCount(tlas, {1024.0f, 0.0f, 0.0f}, 2.0f, e), 1);
     EXPECT_EQ(CubeHitCount(tlas, {-300.0f, 0.0f, 0.0f}, 2.0f, e), 0);
 }
 
 // A refit that moves a box 1.6 m into a sector that it did not overlap, under the hysteresis, is
-// followed by a reconcile before Ready: the new sector gets its leaf, and the old one keeps its leaf.
-TEST_F(SceneTlasRequestFixture, AShortCrossingUnderTheHysteresisIsReconciledBeforeReady)
+// patched before Ready: the new sector gets its leaf, and the old one keeps its leaf.
+TEST_F(SceneTlasRequestFixture, AShortCrossingUnderTheHysteresisIsPatchedBeforeReady)
 {
     ECS::World world;
     SceneTlas& tlas = GetSceneTlas(world);
@@ -2140,7 +2589,7 @@ TEST_F(SceneTlasRequestFixture, AShortCrossingUnderTheHysteresisIsReconciledBefo
 
     MoveEntity(world, e, {1535.6f, 10.0f, 10.0f});
     EXPECT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
-    EXPECT_EQ(tlas.GetReconcileCountForTesting(), 2u);
+    EXPECT_EQ(tlas.GetReconcileCountForTesting(), 1u);
     EXPECT_EQ(tlas.GetLeafCountForTesting(), 2u);
 }
 
@@ -2161,9 +2610,9 @@ TEST_F(SceneTlasRequestFixture, AnOversizeBoxMovedByARefitIsFoundAtItsNewPlace)
 }
 
 // The same for a short move, inside the hysteresis band: the refit that
-// takes an entity into a sector it has no replica in is followed by a
-// reconcile before Ready, and a cube that touches only that sector finds it.
-TEST_F(SceneTlasRequestFixture, AShortMoveIntoASectorWithNoReplicaIsReconciledBeforeReady)
+// takes an entity into a sector it has no replica in is patched before
+// Ready, and a cube that touches only that sector finds it.
+TEST_F(SceneTlasRequestFixture, AShortMoveIntoASectorWithNoReplicaIsPatchedBeforeReady)
 {
     ECS::World world;
     SceneTlas& tlas = GetSceneTlas(world);
@@ -2172,13 +2621,13 @@ TEST_F(SceneTlasRequestFixture, AShortMoveIntoASectorWithNoReplicaIsReconciledBe
 
     MoveEntity(world, e, {1535.0f, 10.0f, 10.0f}); // sector (1,0,0), 2 m away: the band is 102.4 m
     EXPECT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
-    EXPECT_EQ(tlas.GetReconcileCountForTesting(), 2u);
+    EXPECT_EQ(tlas.GetReconcileCountForTesting(), 1u);
     EXPECT_EQ(CubeHitCount(tlas, {1535.0f, 10.0f, 10.0f}, 0.6f, e), 1);
 }
 
 // A replica set that grows inside the band stays in (Z, Y, X) order: a later
-// box over the same two sectors, out of the band, matches it and asks for no
-// reconcile.
+// box over the same two sectors, out of the band, matches it and is refit
+// without routing.
 TEST_F(SceneTlasRequestFixture, AReplicaSetThatGrewInsideTheBandMatchesTheSameSectorsLater)
 {
     ECS::World world;
@@ -2187,11 +2636,11 @@ TEST_F(SceneTlasRequestFixture, AReplicaSetThatGrewInsideTheBandMatchesTheSameSe
     ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
     MoveEntity(world, e, {513.0f, 10.0f, 10.0f}); // into (1,0,0), inside the band
     ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
-    ASSERT_EQ(tlas.GetReconcileCountForTesting(), 2u);
+    const uint64 routedAfterGrowth = tlas.GetRoutedRecordCountForTesting();
 
     MoveEntity(world, e, {512.0f, 120.0f, 10.0f}); // over x = 512, 110 m up: out of the band
     EXPECT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
-    EXPECT_EQ(tlas.GetReconcileCountForTesting(), 2u);
+    EXPECT_EQ(tlas.GetRoutedRecordCountForTesting(), routedAfterGrowth);
 }
 
 // A LocalBounds write (a mesh reload republishes it; so does an edit) is
@@ -2208,6 +2657,1224 @@ TEST_F(SceneTlasRequestFixture, LocalBoundsWriteIsReflectedAtTheNextRequest)
     EXPECT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
     EXPECT_EQ(CubeHitCount(tlas, {4.0f, 0.0f, 0.0f}, 0.5f, e), 1)
         << "the grown bounds were not re-read";
+    EXPECT_EQ(tlas.GetReconcileCountForTesting(), 1u) << "a bounds write reconciled every record";
+}
+
+namespace
+{
+
+// True when a ray straight down onto `point` from 50 m above it, on the render layers `layers`, visits `e`.
+bool DownRayHits(const SceneTlas& tlas, const Mathematics::Vector3& point, ECS::EntityHandle e,
+                 Rendering::RenderLayerMask layers = Rendering::RenderLayerMask::All())
+{
+    const Mathematics::WorldRay ray{Mathematics::WorldPosition::FromVector3({point.x, point.y + 50.0f, point.z}),
+                                    {0.0f, -1.0f, 0.0f}};
+    TraverseRayOptions options;
+    options.LayerMask = layers;
+    bool hit = false;
+    tlas.TraverseRay(ray, options, [&hit, e](const TlasInstance& inst, float32, float32)
+    {
+        hit = hit || inst.Entity == e;
+        return true;
+    });
+    return hit;
+}
+
+// One hit of a ray: the entity, its entry and exit distances, and the render layers of its leaf.
+struct RayHit
+{
+    ECS::EntityHandle Entity{};
+    float32           TEnter = 0.0f;
+    float32           TExit = 0.0f;
+    uint32            Layers = 0u;
+
+    bool operator==(const RayHit& other) const
+    {
+        return Entity == other.Entity && TEnter == other.TEnter && TExit == other.TExit && Layers == other.Layers;
+    }
+};
+
+// Every hit of `ray` in visit order. Hits that enter at the same distance are sorted by entity, since
+// the traversal orders only by entry.
+std::vector<RayHit> HitsOf(const SceneTlas& tlas, const Mathematics::WorldRay& ray)
+{
+    std::vector<RayHit> hits;
+    tlas.TraverseRay(ray, {}, [&hits](const TlasInstance& inst, float32 tEnter, float32 tExit)
+    {
+        hits.push_back({inst.Entity, tEnter, tExit, inst.LayerMask.Bits});
+        return true;
+    });
+    std::stable_sort(hits.begin(), hits.end(), [](const RayHit& a, const RayHit& b)
+                     { return a.TEnter < b.TEnter || (a.TEnter == b.TEnter && a.Entity < b.Entity); });
+    return hits;
+}
+
+// A fixed set of rays over the square [352, 672] on x and z, around the sector corner at (512, 512):
+// rays straight down on a grid, and level rays across the corner along x, z and both diagonals.
+std::vector<Mathematics::WorldRay> CornerRays()
+{
+    std::vector<Mathematics::WorldRay> rays;
+    for (float32 x = 352.0f; x <= 672.0f; x += 40.0f)
+        for (float32 z = 352.0f; z <= 672.0f; z += 40.0f)
+            rays.push_back({Mathematics::WorldPosition::FromVector3({x, 50.0f, z}), {0.0f, -1.0f, 0.0f}});
+    for (float32 offset = 352.0f; offset <= 672.0f; offset += 80.0f)
+    {
+        rays.push_back({Mathematics::WorldPosition::FromVector3({300.0f, 0.0f, offset}), {1.0f, 0.0f, 0.0f}});
+        rays.push_back({Mathematics::WorldPosition::FromVector3({offset, 0.0f, 300.0f}), {0.0f, 0.0f, 1.0f}});
+    }
+    rays.push_back({Mathematics::WorldPosition::FromVector3({300.0f, 0.0f, 300.0f}), {0.70710678f, 0.0f, 0.70710678f}});
+    rays.push_back({Mathematics::WorldPosition::FromVector3({724.0f, 0.0f, 300.0f}), {-0.70710678f, 0.0f, 0.70710678f}});
+    return rays;
+}
+
+// The position of a live entity's WorldTransform, relative to the world origin.
+Mathematics::Vector3 PositionOf(ECS::World& world, ECS::EntityHandle e)
+{
+    return world.GetComponent<Components::WorldTransform>(e)->GetPosition() - Mathematics::WorldPosition{};
+}
+
+} // namespace
+
+// A train of 6 cars of 10 rows each that crosses the sector corner at (512, 512) among many still
+// renderables routes the rows that crossed only, and no reconcile runs or gathers records. A ray finds
+// each car on the far side of the corner and no longer on the near side.
+TEST_F(SceneTlasRequestFixture, ATrainThatCrossesASectorCornerRoutesOnlyTheRowsThatCrossed)
+{
+    constexpr int kStill = 256;
+    constexpr int kCars = 6;
+    constexpr int kRowsPerCar = 10;
+    constexpr uint64 kRowsThatCrossed = kCars * kRowsPerCar;
+    ECS::World world;
+    for (int i = 0; i < kStill; ++i)
+        MakeRealEntity(world, {300.0f + 2.0f * static_cast<float32>(i % 64), 0.0f, 300.0f + 2.0f * static_cast<float32>(i / 64)});
+    const auto carRow = [](int car, int row, float32 corner)
+    {
+        return Mathematics::Vector3{corner + 3.0f * static_cast<float32>(row), 0.0f, corner + 12.0f * static_cast<float32>(car)};
+    };
+    std::vector<ECS::EntityHandle> train;
+    for (int car = 0; car < kCars; ++car)
+        for (int row = 0; row < kRowsPerCar; ++row)
+            train.push_back(MakeRealEntity(world, carRow(car, row, 380.0f))); // sector (0,0,0)
+    const auto slowMover = MakeRealEntity(world, {100.0f, 0.0f, 100.0f});
+    SceneTlas& tlas = GetSceneTlas(world);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    const uint64 routedBefore = tlas.GetRoutedRecordCountForTesting();
+    const uint64 gatheredBefore = tlas.GetGatheredRecordCountForTesting();
+
+    for (int car = 0; car < kCars; ++car)
+        for (int row = 0; row < kRowsPerCar; ++row)
+            MoveEntity(world, train[static_cast<std::size_t>(car * kRowsPerCar + row)], carRow(car, row, 640.0f)); // sector (1,0,1)
+    MoveEntity(world, slowMover, {101.0f, 0.0f, 100.0f});
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    EXPECT_EQ(tlas.GetRoutedRecordCountForTesting() - routedBefore, kRowsThatCrossed);
+    EXPECT_EQ(tlas.GetGatheredRecordCountForTesting(), gatheredBefore);
+    EXPECT_EQ(tlas.GetReconcileCountForTesting(), 1u);
+    for (int car = 0; car < kCars; ++car)
+    {
+        const ECS::EntityHandle first = train[static_cast<std::size_t>(car * kRowsPerCar)];
+        EXPECT_TRUE(DownRayHits(tlas, carRow(car, 0, 640.0f), first)) << "car " << car;
+        EXPECT_FALSE(DownRayHits(tlas, carRow(car, 0, 380.0f), first)) << "car " << car;
+    }
+    EXPECT_TRUE(DownRayHits(tlas, {101.0f, 0.0f, 100.0f}, slowMover));
+    EXPECT_EQ(tlas.GetLeafCountForTesting(), static_cast<uint64>(kStill + kRowsThatCrossed + 1));
+}
+
+// A row moved 1,000 m away and back (a way to hide it) routes its own record at each move, and no
+// reconcile runs.
+TEST_F(SceneTlasRequestFixture, ARowMovedFarAndBackRoutesOnlyItsOwnRecord)
+{
+    constexpr int kStill = 64;
+    ECS::World world;
+    for (int i = 0; i < kStill; ++i)
+        MakeRealEntity(world, {2.0f * static_cast<float32>(i), 0.0f, 0.0f});
+    const auto row = MakeRealEntity(world, {10.0f, 0.0f, 30.0f});
+    SceneTlas& tlas = GetSceneTlas(world);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+
+    const uint64 routedBefore = tlas.GetRoutedRecordCountForTesting();
+    const uint64 gatheredBefore = tlas.GetGatheredRecordCountForTesting();
+    MoveEntity(world, row, {1010.0f, 0.0f, 30.0f});
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    EXPECT_EQ(tlas.GetRoutedRecordCountForTesting() - routedBefore, 1u);
+    EXPECT_FALSE(DownRayHits(tlas, {10.0f, 0.0f, 30.0f}, row));
+
+    MoveEntity(world, row, {10.0f, 0.0f, 30.0f});
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    EXPECT_EQ(tlas.GetRoutedRecordCountForTesting() - routedBefore, 2u);
+    EXPECT_TRUE(DownRayHits(tlas, {10.0f, 0.0f, 30.0f}, row));
+    EXPECT_EQ(tlas.GetReconcileCountForTesting(), 1u);
+    EXPECT_EQ(tlas.GetGatheredRecordCountForTesting(), gatheredBefore);
+}
+
+// A MeshRenderer.RenderLayers write is honored by the next ray that filters on render layers: the
+// write routes the row's own record, and no reconcile runs or gathers records. A write of the same
+// layers routes nothing.
+TEST_F(SceneTlasRequestFixture, ALayerWriteIsHonoredByTheNextRayWithNoReconcile)
+{
+    constexpr int kStill = 64;
+    const Mathematics::Vector3 at{10.0f, 0.0f, 30.0f};
+    ECS::World world;
+    for (int i = 0; i < kStill; ++i)
+        MakeRealEntity(world, {2.0f * static_cast<float32>(i), 0.0f, 0.0f});
+    const auto row = MakeRealEntity(world, at);
+    SceneTlas& tlas = GetSceneTlas(world);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    ASSERT_TRUE(DownRayHits(tlas, at, row, Rendering::RenderLayerMask::FromLayer(0)));
+    const uint64 routedBefore = tlas.GetRoutedRecordCountForTesting();
+    const uint64 gatheredBefore = tlas.GetGatheredRecordCountForTesting();
+
+    world.GetComponentForWrite<Components::MeshRenderer>(row)->RenderLayers = Rendering::RenderLayerMask::FromLayer(3);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    EXPECT_TRUE(DownRayHits(tlas, at, row, Rendering::RenderLayerMask::FromLayer(3)));
+    EXPECT_FALSE(DownRayHits(tlas, at, row, Rendering::RenderLayerMask::FromLayer(0)));
+    EXPECT_EQ(tlas.GetRoutedRecordCountForTesting() - routedBefore, 1u);
+    EXPECT_EQ(tlas.GetReconcileCountForTesting(), 1u);
+    EXPECT_EQ(tlas.GetGatheredRecordCountForTesting(), gatheredBefore);
+
+    world.GetComponentForWrite<Components::MeshRenderer>(row)->RenderLayers = Rendering::RenderLayerMask::FromLayer(3);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    EXPECT_EQ(tlas.GetRoutedRecordCountForTesting() - routedBefore, 1u) << "a write of the same layers routed the row";
+}
+
+// Each ray of a fixed set gets the same hits (entities, order, distances, layers) from a tree asked every frame as from
+// one reconciled every frame, through sector crossings, writes of layers and bounds, oversize changes, far moves, spawns,
+// despawns, disables and a scene load. HasChangedIn tells each column whose hits change in a frame.
+TEST_F(SceneTlasRequestFixture, PatchedAnswersMatchAReferenceReconciledEveryFrame)
+{
+    constexpr int kEntities = 160;
+    constexpr int kFrames = 40;
+    constexpr int kFarRows = 10;
+    const Mathematics::Vector3 kOversizeHalfExtents{4600.0f, 0.5f, 4600.0f};
+    std::mt19937 rng(1218u);
+    std::uniform_real_distribution<float32> coord(392.0f, 632.0f);
+    std::uniform_int_distribution<int> pick(0, kEntities - 1);
+    std::uniform_real_distribution<float32> jump(-60.0f, 60.0f);
+    std::uniform_int_distribution<uint32> layer(0u, 3u);
+    ECS::World world;
+    std::vector<ECS::EntityHandle> entities;
+    const auto spawnField = [&]
+    {
+        for (int i = 0; i < kEntities; ++i)
+            entities.push_back(MakeRealEntity(world, {coord(rng), 0.0f, coord(rng)}));
+    };
+    spawnField();
+    const auto oversize = MakeRealEntity(world, {512.0f, -20.0f, 512.0f}, kOversizeHalfExtents);
+    SceneTlas& onDemand = GetSceneTlas(world);
+    SceneTlas reference;
+    const std::vector<Mathematics::WorldRay> rays = CornerRays();
+    std::vector<std::vector<RayHit>> hitsBefore(rays.size());
+    uint64 versionBefore = 0u;
+    int quietColumns = 0;
+    const auto setHalfExtents = [&world](ECS::EntityHandle e, const Mathematics::Vector3& halfExtents)
+    { world.GetComponentForWrite<Components::LocalBounds>(e)->Box.halfExtents = halfExtents; };
+    const auto setLayer = [&world](ECS::EntityHandle e, uint32 layerIndex)
+    { world.GetComponentForWrite<Components::MeshRenderer>(e)->RenderLayers = Rendering::RenderLayerMask::FromLayer(layerIndex); };
+
+    for (int frame = 0; frame < kFrames; ++frame)
+    {
+        for (int m = 0; m < kEntities / 4; ++m)
+        {
+            const ECS::EntityHandle e = entities[static_cast<std::size_t>(pick(rng))];
+            if (!world.IsValid(e) || world.HasComponent<ECS::Disabled>(e))
+                continue;
+            const Mathematics::Vector3 at = PositionOf(world, e);
+            MoveEntity(world, e, {at.x + jump(rng), 0.0f, at.z + jump(rng)});
+        }
+        for (int w = 0; w < kEntities / 16; ++w)
+        {
+            const ECS::EntityHandle e = entities[static_cast<std::size_t>(pick(rng))];
+            if (world.IsValid(e) && !world.HasComponent<ECS::Disabled>(e))
+                setLayer(e, layer(rng));
+        }
+        if (frame == 2 || frame == 20)
+            setLayer(oversize, layer(rng) + 4u);
+        if (frame == 4)
+            setHalfExtents(oversize, {3.0f, 0.5f, 3.0f});
+        if (frame == 6 && world.IsValid(entities[2]))
+            setHalfExtents(entities[2], {80.0f, 1.0f, 80.0f});
+        if (frame == 8)
+            setHalfExtents(oversize, kOversizeHalfExtents);
+        if (frame == 10)
+        {
+            world.DestroyEntityImmediate(entities.front());
+            entities.push_back(MakeRealEntity(world, {coord(rng), 0.0f, coord(rng)}));
+        }
+        if (frame == 12 || frame == 13)
+        {
+            const float32 shift = frame == 12 ? 1000.0f : -1000.0f;
+            for (int i = 0; i < kFarRows; ++i)
+            {
+                const ECS::EntityHandle e = entities[static_cast<std::size_t>(10 + i)];
+                const Mathematics::Vector3 at = PositionOf(world, e);
+                MoveEntity(world, e, {at.x + shift, 0.0f, at.z});
+            }
+        }
+        if (frame == 14)
+            world.SetEntityEnabledImmediate(entities[1], false);
+        if (frame == 18)
+            world.SetEntityEnabledImmediate(entities[1], true);
+        if (frame == 26)
+        {
+            for (const ECS::EntityHandle e : entities)
+                if (world.IsValid(e))
+                    world.DestroyEntityImmediate(e);
+            entities.clear();
+            spawnField();
+        }
+        reference.SyncFromRecords(GatherRecords(world));
+        ASSERT_EQ(onDemand.RequestCurrent(world), SceneTlas::Readiness::Ready);
+        ASSERT_EQ(onDemand.GetLeafCountForTesting(), reference.GetLeafCountForTesting()) << "frame " << frame;
+        for (std::size_t r = 0; r < rays.size(); ++r)
+        {
+            const std::vector<RayHit> hits = HitsOf(onDemand, rays[r]);
+            ASSERT_EQ(hits, HitsOf(reference, rays[r])) << "frame " << frame << " ray " << r;
+            if (rays[r].Direction.y == -1.0f)
+            {
+                constexpr float32 kDepth = 100.0f;
+                const bool told = onDemand.HasChangedIn(
+                    rays[r].Origin, Mathematics::AABB{{0.0f, -kDepth, 0.0f}, {0.0f, 0.0f, 0.0f}}, versionBefore);
+                ASSERT_TRUE(told || hits == hitsBefore[r]) << "a change was not told, frame " << frame << " ray " << r;
+                quietColumns += told ? 0 : 1;
+            }
+            hitsBefore[r] = hits;
+        }
+        versionBefore = onDemand.Version();
+    }
+    EXPECT_GT(quietColumns, 0) << "every column was told as changed in every frame: the check proves nothing";
+    EXPECT_EQ(onDemand.GetReconcileCountForTesting(), 5u)
+        << "only the first request and the four structural frames reconcile";
+}
+
+// Movers routed one by one onto the same spot of a sector with 2,000 still rows stack up in its tree.
+// The edit bound of that sector allows more inserts than the traversal's depth, so the depth guard
+// keeps the tree traversable, and a ray at the spot finds every mover.
+TEST_F(SceneTlasRequestFixture, ManyMoversRoutedOntoOneSpotStayTraversable)
+{
+    constexpr int kStillColumns = 50;
+    constexpr int kStill = 2000;
+    constexpr int kMovers = 300;
+    ECS::World world;
+    for (int i = 0; i < kStill; ++i) // sector (2,0,0), on a 16 m grid
+        MakeRealEntity(world, {1650.0f + 16.0f * static_cast<float32>(i % kStillColumns), 0.0f,
+                               -320.0f + 16.0f * static_cast<float32>(i / kStillColumns)});
+    std::vector<ECS::EntityHandle> movers;
+    for (int i = 0; i < kMovers; ++i)
+        movers.push_back(MakeRealEntity(world, {2.0f * static_cast<float32>(i % 100), 0.0f, 2.0f * static_cast<float32>(i / 100)}));
+    SceneTlas& tlas = GetSceneTlas(world);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+
+    const Mathematics::Vector3 spot{2048.0f, 0.0f, 0.0f}; // between the still rows of sector (2,0,0)
+    for (const ECS::EntityHandle e : movers)
+    {
+        MoveEntity(world, e, spot);
+        ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    }
+    EXPECT_EQ(tlas.GetReconcileCountForTesting(), 1u);
+    std::size_t found = 0;
+    for (const ECS::EntityHandle e : movers)
+        found += DownRayHits(tlas, spot, e) ? 1u : 0u;
+    EXPECT_EQ(found, static_cast<std::size_t>(kMovers));
+}
+
+namespace
+{
+
+// The sector tree nodes that the rays of `rays` test on `tlas`: the median and the worst over the set.
+struct RayNodeCost
+{
+    double Median = 0.0;
+    double Worst = 0.0;
+};
+
+RayNodeCost NodeCostOf(const SceneTlas& tlas, const std::vector<Mathematics::WorldRay>& rays)
+{
+    std::vector<uint32> nodes;
+    for (const Mathematics::WorldRay& ray : rays)
+    {
+        HitsOf(tlas, ray);
+        nodes.push_back(tlas.GetNodesVisitedByLastRayForTesting());
+    }
+    std::sort(nodes.begin(), nodes.end());
+    return {static_cast<double>(nodes[nodes.size() / 2]), static_cast<double>(nodes.back())};
+}
+
+} // namespace
+
+// Tree quality: after 10,000 patched moves between the four sectors around (512, 512), the rays test
+// at most kMedianFactor (median) and kWorstFactor (worst) times the nodes of a fresh build. The worst
+// ray gets the wider factor: one parent box over a recent insert can span two clusters.
+TEST_F(SceneTlasRequestFixture, TenThousandPatchedMovesKeepRaysNearAFreshBuildsCost)
+{
+    constexpr int kStill = 8000;
+    constexpr int kMovers = 40;
+    constexpr int kFrames = 250;
+    constexpr int kSampleEvery = 5;
+    constexpr double kMedianFactor = 1.5;
+    constexpr double kWorstFactor = 2.0;
+    std::mt19937 rng(10000u);
+    std::uniform_real_distribution<float32> anywhere(262.0f, 762.0f);
+    std::uniform_real_distribution<float32> inQuadrant(0.0f, 150.0f);
+    ECS::World world;
+    for (int i = 0; i < kStill; ++i)
+        MakeRealEntity(world, {anywhere(rng), 0.0f, anywhere(rng)});
+    // A point of a quadrant: each quadrant's points are 150 m or more from both sector lines, past the
+    // hysteresis, so every move into the next quadrant changes the mover's replica set.
+    const auto quadrantPoint = [&](int quadrant)
+    {
+        const float32 x = (quadrant & 1) ? 662.0f + inQuadrant(rng) : 212.0f + inQuadrant(rng);
+        const float32 z = (quadrant & 2) ? 662.0f + inQuadrant(rng) : 212.0f + inQuadrant(rng);
+        return Mathematics::Vector3{x, 0.0f, z};
+    };
+    std::vector<ECS::EntityHandle> movers;
+    for (int i = 0; i < kMovers; ++i)
+        movers.push_back(MakeRealEntity(world, quadrantPoint(i % 4)));
+    SceneTlas& tlas = GetSceneTlas(world);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    const std::vector<Mathematics::WorldRay> rays = CornerRays();
+
+    const uint64 routedBefore = tlas.GetRoutedRecordCountForTesting();
+    double worstMedianRatio = 0.0;
+    double worstWorstRatio = 0.0;
+    for (int frame = 1; frame <= kFrames; ++frame)
+    {
+        for (int i = 0; i < kMovers; ++i)
+            MoveEntity(world, movers[static_cast<std::size_t>(i)], quadrantPoint((i + frame) % 4));
+        ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+        if (frame % kSampleEvery != 0)
+            continue;
+        SceneTlas fresh;
+        fresh.SyncFromRecords(GatherRecords(world));
+        const RayNodeCost patched = NodeCostOf(tlas, rays);
+        const RayNodeCost built = NodeCostOf(fresh, rays);
+        worstMedianRatio = std::max(worstMedianRatio, patched.Median / built.Median);
+        worstWorstRatio = std::max(worstWorstRatio, patched.Worst / built.Worst);
+    }
+    ASSERT_EQ(tlas.GetRoutedRecordCountForTesting() - routedBefore, static_cast<uint64>(kMovers * kFrames));
+    ASSERT_EQ(tlas.GetReconcileCountForTesting(), 1u);
+    RecordProperty("worstMedianRatio", std::to_string(worstMedianRatio));
+    RecordProperty("worstWorstRatio", std::to_string(worstWorstRatio));
+    EXPECT_LE(worstMedianRatio, kMedianFactor);
+    EXPECT_LE(worstWorstRatio, kWorstFactor);
+}
+
+// Tree quality in the worst order for in-place inserts: rows routed one per frame along a line into an
+// empty sector, each one past the last, keep the rays' tested nodes within kFactor of a tree freshly
+// built from the same records, at every frame.
+TEST_F(SceneTlasRequestFixture, RowsRoutedInOrderAlongALineKeepRaysNearAFreshBuildsCost)
+{
+    constexpr int kRows = 48;
+    constexpr double kFactor = 1.5;
+    ECS::World world;
+    std::vector<ECS::EntityHandle> rows;
+    for (int i = 0; i < kRows; ++i)
+        rows.push_back(MakeRealEntity(world, {3.0f * static_cast<float32>(i), 0.0f, 40.0f}));
+    SceneTlas& tlas = GetSceneTlas(world);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    const auto linePoint = [](int i) { return Mathematics::Vector3{1600.0f + 2.0f * static_cast<float32>(i), 0.0f, 0.0f}; };
+    std::vector<Mathematics::WorldRay> rays;
+    for (int i = 0; i < kRows; ++i)
+    {
+        const Mathematics::Vector3 at = linePoint(i);
+        rays.push_back({Mathematics::WorldPosition::FromVector3({at.x, 50.0f, at.z}), {0.0f, -1.0f, 0.0f}});
+    }
+
+    double worstRatio = 0.0;
+    for (int i = 0; i < kRows; ++i)
+    {
+        MoveEntity(world, rows[static_cast<std::size_t>(i)], linePoint(i)); // sector (2,0,0)
+        ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+        SceneTlas fresh;
+        fresh.SyncFromRecords(GatherRecords(world));
+        worstRatio = std::max(worstRatio, NodeCostOf(tlas, rays).Median / NodeCostOf(fresh, rays).Median);
+    }
+    ASSERT_EQ(tlas.GetReconcileCountForTesting(), 1u);
+    RecordProperty("worstMedianRatio", std::to_string(worstRatio));
+    EXPECT_LE(worstRatio, kFactor);
+}
+
+namespace
+{
+
+// Rays over sector (0,0,0): straight down on an 80 m grid, and level along x and along z.
+std::vector<Mathematics::WorldRay> SectorGridRays()
+{
+    std::vector<Mathematics::WorldRay> rays;
+    for (float32 x = -440.0f; x <= 440.0f; x += 80.0f)
+        for (float32 z = -440.0f; z <= 440.0f; z += 80.0f)
+            rays.push_back({Mathematics::WorldPosition::FromVector3({x, 50.0f, z}), {0.0f, -1.0f, 0.0f}});
+    for (float32 offset = -440.0f; offset <= 440.0f; offset += 160.0f)
+    {
+        rays.push_back({Mathematics::WorldPosition::FromVector3({-500.0f, 0.0f, offset}), {1.0f, 0.0f, 0.0f}});
+        rays.push_back({Mathematics::WorldPosition::FromVector3({offset, 0.0f, -500.0f}), {0.0f, 0.0f, 1.0f}});
+    }
+    return rays;
+}
+
+// A crowd of 300 movers among 3,000 still rows in sector (0,0,0), each bouncing across the square at
+// 2 m a frame, for kFrames frames; with `crossingTrain`, six rows also cross x = 512 out of the sector
+// and back every 50 frames. Returns the worst median and worst ray ratios against a fresh build.
+RayNodeCost CrowdDriftAgainstAFreshBuild(bool crossingTrain)
+{
+    constexpr int kStill = 3000;
+    constexpr int kMovers = 300;
+    constexpr int kFrames = 1000;
+    constexpr int kSampleEvery = 100;
+    constexpr int kTrainEvery = 50;
+    std::mt19937 rng(42u);
+    std::uniform_real_distribution<float32> anywhere(-450.0f, 450.0f);
+    std::uniform_real_distribution<float32> angle(0.0f, 6.2831853f);
+    ECS::World world;
+    for (int i = 0; i < kStill; ++i)
+        MakeRealEntity(world, {anywhere(rng), 0.0f, anywhere(rng)});
+    std::vector<ECS::EntityHandle> movers;
+    std::vector<Mathematics::Vector3> positions;
+    std::vector<Mathematics::Vector3> velocities;
+    for (int i = 0; i < kMovers; ++i)
+    {
+        positions.push_back({anywhere(rng), 0.0f, anywhere(rng)});
+        const float32 heading = angle(rng);
+        velocities.push_back({2.0f * std::cos(heading), 0.0f, 2.0f * std::sin(heading)});
+        movers.push_back(MakeRealEntity(world, positions.back()));
+    }
+    std::vector<ECS::EntityHandle> train;
+    for (int i = 0; crossingTrain && i < 6; ++i)
+        train.push_back(MakeRealEntity(world, {380.0f + 3.0f * static_cast<float32>(i), 0.0f, 0.0f}));
+    SceneTlas& tlas = GetSceneTlas(world);
+    EXPECT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    const std::vector<Mathematics::WorldRay> rays = SectorGridRays();
+
+    RayNodeCost worstRatios;
+    for (int frame = 1; frame <= kFrames; ++frame)
+    {
+        for (std::size_t i = 0; i < movers.size(); ++i)
+        {
+            Mathematics::Vector3& position = positions[i];
+            Mathematics::Vector3& velocity = velocities[i];
+            position = position + velocity;
+            if (position.x < -450.0f || position.x > 450.0f) velocity.x = -velocity.x;
+            if (position.z < -450.0f || position.z > 450.0f) velocity.z = -velocity.z;
+            MoveEntity(world, movers[i], position);
+        }
+        if (crossingTrain && frame % kTrainEvery == 0)
+        {
+            const float32 x = (frame / kTrainEvery) % 2 == 1 ? 660.0f : 380.0f;
+            for (std::size_t i = 0; i < train.size(); ++i)
+                MoveEntity(world, train[i], {x + 3.0f * static_cast<float32>(i), 0.0f, 0.0f});
+        }
+        EXPECT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+        if (frame % kSampleEvery != 0 && frame != kTrainEvery)
+            continue;
+        SceneTlas fresh;
+        fresh.SyncFromRecords(GatherRecords(world));
+        const RayNodeCost patched = NodeCostOf(tlas, rays);
+        const RayNodeCost built = NodeCostOf(fresh, rays);
+        worstRatios.Median = std::max(worstRatios.Median, patched.Median / built.Median);
+        worstRatios.Worst = std::max(worstRatios.Worst, patched.Worst / built.Worst);
+    }
+    EXPECT_EQ(tlas.GetReconcileCountForTesting(), 1u);
+    ::testing::Test::RecordProperty("costRebuilds", std::to_string(tlas.GetCostRebuildCountForTesting()));
+    return worstRatios;
+}
+
+} // namespace
+
+// Tree quality under refits: refits grow the boxes of a sector's tree in place, so a crowd that crosses
+// one sector keeps the rays' tested nodes near a fresh build only through the sector's cost bound.
+TEST_F(SceneTlasRequestFixture, ACrowdCrossingOneSectorKeepsRaysNearAFreshBuildsCost)
+{
+    const RayNodeCost ratios = CrowdDriftAgainstAFreshBuild(false);
+    RecordProperty("worstMedianRatio", std::to_string(ratios.Median));
+    RecordProperty("worstWorstRatio", std::to_string(ratios.Worst));
+    EXPECT_LE(ratios.Median, 1.5);
+    EXPECT_LE(ratios.Worst, 2.0);
+}
+
+// The same crowd while a train crosses out of the sector and back every 50 frames: the crossings patch
+// the sector in place, and the cost bound still holds the tree near a fresh build.
+TEST_F(SceneTlasRequestFixture, ACrowdWithATrainCrossingOutAndBackKeepsRaysNearAFreshBuildsCost)
+{
+    const RayNodeCost ratios = CrowdDriftAgainstAFreshBuild(true);
+    RecordProperty("worstMedianRatio", std::to_string(ratios.Median));
+    RecordProperty("worstWorstRatio", std::to_string(ratios.Worst));
+    EXPECT_LE(ratios.Median, 1.5);
+    EXPECT_LE(ratios.Worst, 2.0);
+}
+
+namespace
+{
+
+// A row of the cost-bound layout: its home and the point mirrored through the center of its sector.
+struct MirroredRow
+{
+    ECS::EntityHandle    Row;
+    Mathematics::Vector3 Home;
+    Mathematics::Vector3 Mirrored;
+};
+
+// Sectors (0,0,0) and (1,0,0) with 400 rows each on a 40 m grid. Returns a quarter of the rows of each
+// sector: when they go to their mirrored points, their leaf nodes and the nodes above them span the
+// sector, so both sectors pass the cost bound in one request.
+std::vector<MirroredRow> MakeTwoSectorsForTheCostBound(ECS::World& world)
+{
+    constexpr int kRowsPerSide = 20;
+    std::vector<MirroredRow> rows;
+    for (const float32 anchor : {0.0f, 1024.0f})
+    {
+        for (int i = 0; i < kRowsPerSide; ++i)
+            for (int j = 0; j < kRowsPerSide; ++j)
+            {
+                const float32 x = -380.0f + 40.0f * static_cast<float32>(i);
+                const float32 z = -380.0f + 40.0f * static_cast<float32>(j);
+                const Mathematics::Vector3 home{anchor + x, 0.0f, z};
+                const ECS::EntityHandle row = MakeRealEntity(world, home);
+                if ((i + j) % 4 == 0)
+                    rows.push_back({row, home, {anchor - x, 0.0f, -z}});
+            }
+    }
+    return rows;
+}
+
+// Moves each row of `rows` to its mirrored point, or back to its home.
+void MoveMirroredRows(ECS::World& world, const std::vector<MirroredRow>& rows, bool mirrored)
+{
+    for (const MirroredRow& row : rows)
+        MoveEntity(world, row.Row, mirrored ? row.Mirrored : row.Home);
+}
+
+// The sector tree nodes that `rays` test, summed over the rays.
+uint64 NodesTestedBy(const SceneTlas& tlas, const std::vector<Mathematics::WorldRay>& rays)
+{
+    uint64 nodes = 0u;
+    for (const Mathematics::WorldRay& ray : rays)
+    {
+        HitsOf(tlas, ray);
+        nodes += tlas.GetNodesVisitedByLastRayForTesting();
+    }
+    return nodes;
+}
+
+} // namespace
+
+// The cost bound rebuilds one sector in a request: of two sectors in which a quarter of the rows jump
+// across the sector in one frame, one is rebuilt at that request and the other at the next request,
+// which finds no change. A request after that rebuilds nothing.
+TEST_F(SceneTlasRequestFixture, TheCostBoundRebuildsOneSectorInARequest)
+{
+    ECS::World world;
+    const std::vector<MirroredRow> rows = MakeTwoSectorsForTheCostBound(world);
+    SceneTlas& tlas = GetSceneTlas(world);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+
+    MoveMirroredRows(world, rows, true);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    EXPECT_EQ(tlas.GetCostRebuildCountForTesting(), 1u);
+
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    EXPECT_EQ(tlas.GetCostRebuildCountForTesting(), 2u);
+
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    EXPECT_EQ(tlas.GetCostRebuildCountForTesting(), 2u);
+    EXPECT_EQ(tlas.GetReconcileCountForTesting(), 1u);
+}
+
+// Scene rays bring the tree current through WaitCurrent. A WaitCurrent that finds no change rebuilds the
+// sector that stayed over the cost bound. Then no sector is over the bound, and the next one rebuilds nothing.
+TEST_F(SceneTlasRequestFixture, AWaitCurrentThatFindsNoChangeRebuildsTheSectorLeftOverTheCostBound)
+{
+    ECS::World world;
+    const std::vector<MirroredRow> rows = MakeTwoSectorsForTheCostBound(world);
+    SceneTlas& tlas = GetSceneTlas(world);
+    tlas.WaitCurrent(world);
+
+    MoveMirroredRows(world, rows, true);
+    tlas.WaitCurrent(world);
+    ASSERT_EQ(tlas.GetCostRebuildCountForTesting(), 1u);
+
+    tlas.WaitCurrent(world);
+    EXPECT_EQ(tlas.GetCostRebuildCountForTesting(), 2u) << "WaitCurrent ran no idle cost rebuild";
+
+    tlas.WaitCurrent(world);
+    EXPECT_EQ(tlas.GetCostRebuildCountForTesting(), 2u);
+    EXPECT_EQ(tlas.GetReconcileCountForTesting(), 1u);
+}
+
+// A sector that is over the cost bound when the rows stop moving does not keep its slow tree: requests
+// that find no change rebuild it, and the rays over both sectors then test about the nodes of a fresh
+// build. With no such rebuild, 30 requests leave a sector at about 18 times its built inner area.
+TEST_F(SceneTlasRequestFixture, ASectorLeftOverTheCostBoundIsRebuiltWhileNothingMoves)
+{
+    constexpr int kIdleRequests = 30;
+    constexpr double kFactor = 1.5;
+    ECS::World world;
+    const std::vector<MirroredRow> rows = MakeTwoSectorsForTheCostBound(world);
+    SceneTlas& tlas = GetSceneTlas(world);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    MoveMirroredRows(world, rows, true);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    ASSERT_EQ(tlas.GetCostRebuildCountForTesting(), 1u);
+
+    for (int request = 0; request < kIdleRequests; ++request)
+        ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+
+    std::vector<Mathematics::WorldRay> rays;
+    for (const float32 anchor : {0.0f, 1024.0f})
+        for (float32 x = -440.0f; x <= 440.0f; x += 80.0f)
+            for (float32 z = -440.0f; z <= 440.0f; z += 80.0f)
+                rays.push_back({Mathematics::WorldPosition::FromVector3({anchor + x, 50.0f, z}), {0.0f, -1.0f, 0.0f}});
+    SceneTlas fresh;
+    fresh.SyncFromRecords(GatherRecords(world));
+    const uint64 tested = NodesTestedBy(tlas, rays);
+    const uint64 built = NodesTestedBy(fresh, rays);
+    RecordProperty("nodesTested", std::to_string(tested));
+    RecordProperty("nodesOfAFreshBuild", std::to_string(built));
+    EXPECT_EQ(tlas.GetCostRebuildCountForTesting(), 2u);
+    EXPECT_LE(static_cast<double>(tested), kFactor * static_cast<double>(built));
+    for (const Mathematics::Vector3Int key : {Mathematics::Vector3Int{0, 0, 0}, Mathematics::Vector3Int{1, 0, 0}})
+        EXPECT_LE(tlas.GetSectorForTesting(key).KeptInnerArea, kFactor * fresh.GetSectorForTesting(key).WalkedInnerArea)
+            << "sector (" << key.x << ", " << key.y << ", " << key.z << ")";
+}
+
+// On a world with a job system, the cost rebuild of a request that finds no change runs as the request's
+// job, and requests after it start no work. WaitCurrent runs no such rebuild after the work that it
+// joined, so the refit's request rebuilds one sector and the other waits for the next request.
+TEST_F(SceneTlasRequestFixture, AnIdleCostRebuildRunsAsAJobAndLaterIdleRequestsStartNoWork)
+{
+    JobSystem::WorkStealingThreadPool pool(1);
+    ECS::World world;
+    world.SetJobSystem(&pool);
+    const std::vector<MirroredRow> rows = MakeTwoSectorsForTheCostBound(world);
+    SceneTlas& tlas = GetSceneTlas(world);
+    tlas.WaitCurrent(world);
+
+    MoveMirroredRows(world, rows, true);
+    tlas.WaitCurrent(world);
+    ASSERT_EQ(tlas.GetCostRebuildCountForTesting(), 1u) << "WaitCurrent rebuilt more than its refit's sector";
+
+    EXPECT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Updating) << "the cost rebuild was not published";
+    WaitUntilNoWorkInFlight(tlas);
+    EXPECT_EQ(tlas.GetCostRebuildCountForTesting(), 2u);
+    for (int request = 0; request < 3; ++request)
+    {
+        EXPECT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+        EXPECT_FALSE(tlas.IsWorkInFlightForTesting()) << "an idle request under the bound started work";
+    }
+    EXPECT_EQ(tlas.GetCostRebuildCountForTesting(), 2u);
+    EXPECT_EQ(tlas.GetReconcileCountForTesting(), 1u);
+}
+
+// A warm request that finds no change and rebuilds a sector left over the cost bound takes no heap
+// memory. Each move of the mirrored rows, out and back, puts both sectors over the bound, so each move
+// and the request after it rebuild one sector each.
+TEST_F(SceneTlasRequestFixture, AWarmIdleCostRebuildAllocatesNothing)
+{
+    constexpr int kWarmCycles = 3;
+    constexpr int kMeasuredCycles = 3;
+    ECS::World world;
+    const std::vector<MirroredRow> rows = MakeTwoSectorsForTheCostBound(world);
+    SceneTlas& tlas = GetSceneTlas(world);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    for (int cycle = 0; cycle < kWarmCycles; ++cycle)
+    {
+        for (const bool mirrored : {true, false})
+        {
+            MoveMirroredRows(world, rows, mirrored);
+            ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+            ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+        }
+    }
+
+    const uint64 rebuildsBefore = tlas.GetCostRebuildCountForTesting();
+    uint64 allocationCount = 0u;
+    for (int cycle = 0; cycle < kMeasuredCycles; ++cycle)
+    {
+        for (const bool mirrored : {true, false})
+        {
+            MoveMirroredRows(world, rows, mirrored);
+            ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+            const Memory::AllocationCountScope allocations(Memory::CountWindow::Process);
+            ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+            allocationCount += allocations.Count();
+        }
+    }
+    EXPECT_EQ(allocationCount, 0u);
+    EXPECT_EQ(tlas.GetCostRebuildCountForTesting() - rebuildsBefore, static_cast<uint64>(2 * 2 * kMeasuredCycles))
+        << "a move or the idle request after it did not rebuild a sector";
+    EXPECT_EQ(tlas.GetReconcileCountForTesting(), 1u);
+}
+
+namespace
+{
+
+// Expects the inner area that sector `key` keeps for the cost bound to equal a fresh sum over its tree.
+void ExpectKeptInnerAreaIsFresh(const SceneTlas& tlas, const Mathematics::Vector3Int& key)
+{
+    constexpr double kRelativeTolerance = 1e-9;
+    const SceneTlas::SectorForTesting sector = tlas.GetSectorForTesting(key);
+    ASSERT_TRUE(sector.Present) << "sector (" << key.x << ", " << key.y << ", " << key.z << ")";
+    EXPECT_NEAR(sector.KeptInnerArea, sector.WalkedInnerArea, kRelativeTolerance * std::max(1.0, sector.WalkedInnerArea))
+        << "sector (" << key.x << ", " << key.y << ", " << key.z << ")";
+}
+
+} // namespace
+
+// The in-place inserts and removes keep each sector's inner area equal to a fresh sum over its tree: rows
+// cross into an occupied sector and an empty one, rows of the occupied one cross out, and the empty one
+// ends empty, all within the edit bound and with no cost rebuild.
+TEST_F(SceneTlasRequestFixture, InPlaceCrossingsKeepEachSectorsInnerAreaEqualToAFreshSum)
+{
+    const Mathematics::Vector3Int primary{0, 0, 0};
+    const Mathematics::Vector3Int occupied{1, 0, 0};
+    const Mathematics::Vector3Int emptied{2, 0, 0};
+    ECS::World world;
+    for (int i = 0; i < 200; ++i)
+        MakeRealEntity(world, {-400.0f + 4.0f * static_cast<float32>(i), 0.0f, -200.0f});
+    std::vector<ECS::EntityHandle> grid;
+    for (int i = 0; i < 11; ++i)
+        for (int j = 0; j < 11; ++j)
+            grid.push_back(MakeRealEntity(world, {612.0f + 20.0f * static_cast<float32>(i), 0.0f, -100.0f + 20.0f * static_cast<float32>(j)}));
+    std::vector<ECS::EntityHandle> intoOccupied;
+    std::vector<ECS::EntityHandle> intoEmptied;
+    for (int i = 0; i < 6; ++i)
+        intoOccupied.push_back(MakeRealEntity(world, {380.0f, 0.0f, 20.0f * static_cast<float32>(i)}));
+    for (int i = 0; i < 3; ++i)
+        intoEmptied.push_back(MakeRealEntity(world, {380.0f, 0.0f, -20.0f - 20.0f * static_cast<float32>(i)}));
+    SceneTlas& tlas = GetSceneTlas(world);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    const auto expectAllFresh = [&tlas, &primary, &occupied, &emptied]
+    {
+        ExpectKeptInnerAreaIsFresh(tlas, primary);
+        ExpectKeptInnerAreaIsFresh(tlas, occupied);
+        ExpectKeptInnerAreaIsFresh(tlas, emptied);
+    };
+
+    // Rows go between the grid's rows of the occupied sector, and into the empty sector.
+    for (int i = 0; i < 6; ++i)
+        MoveEntity(world, intoOccupied[static_cast<std::size_t>(i)], {622.0f + 20.0f * static_cast<float32>(i), 0.0f, 10.0f});
+    for (int i = 0; i < 3; ++i)
+        MoveEntity(world, intoEmptied[static_cast<std::size_t>(i)], {1700.0f + 30.0f * static_cast<float32>(i), 0.0f, 10.0f});
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    ASSERT_EQ(tlas.GetSectorForTesting(occupied).Rows, 127u);
+    ASSERT_EQ(tlas.GetSectorForTesting(emptied).Rows, 3u);
+    expectAllFresh();
+
+    // Six of the grid's rows cross out into the primary sector.
+    for (int i = 0; i < 6; ++i)
+        MoveEntity(world, grid[static_cast<std::size_t>(i * 20)], {380.0f, 0.0f, -100.0f - 3.0f * static_cast<float32>(i)});
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    ASSERT_EQ(tlas.GetSectorForTesting(occupied).Rows, 121u);
+    expectAllFresh();
+
+    // The rows that came in go back, and the sector that they alone held ends empty.
+    for (int i = 0; i < 6; ++i)
+        MoveEntity(world, intoOccupied[static_cast<std::size_t>(i)], {380.0f, 0.0f, 20.0f * static_cast<float32>(i)});
+    for (int i = 0; i < 3; ++i)
+        MoveEntity(world, intoEmptied[static_cast<std::size_t>(i)], {380.0f, 0.0f, -20.0f - 20.0f * static_cast<float32>(i)});
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    ASSERT_EQ(tlas.GetSectorForTesting(emptied).Rows, 0u);
+    EXPECT_EQ(tlas.GetSectorForTesting(emptied).KeptInnerArea, 0.0);
+    expectAllFresh();
+
+    EXPECT_EQ(tlas.GetCostRebuildCountForTesting(), 0u) << "a cost rebuild resets the sum and hides its drift";
+    EXPECT_EQ(tlas.GetReconcileCountForTesting(), 1u);
+}
+
+// A warm frame in which movers cross a sector line between two occupied sectors takes no heap memory:
+// the warm-up runs each sector to its edit bound and its rebuild more than once, so the tree storage
+// and the routing scratch have their full size before the measured frame.
+TEST_F(SceneTlasRequestFixture, AWarmFrameWithSectorCrossingsAllocatesNothing)
+{
+    constexpr int kMovers = 8;
+    constexpr int kWarmCycles = 12;
+    ECS::World world;
+    for (int i = 0; i < 64; ++i)
+    {
+        MakeRealEntity(world, {300.0f + 2.0f * static_cast<float32>(i), 0.0f, 0.0f});
+        MakeRealEntity(world, {700.0f + 2.0f * static_cast<float32>(i), 0.0f, 0.0f});
+    }
+    std::vector<ECS::EntityHandle> movers;
+    for (int i = 0; i < kMovers; ++i)
+        movers.push_back(MakeRealEntity(world, {380.0f, 0.0f, 10.0f + 2.0f * static_cast<float32>(i)}));
+    SceneTlas& tlas = GetSceneTlas(world);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    // Each side is past the hysteresis from the other, so each move routes every mover.
+    const auto moveAll = [&world, &movers](float32 x)
+    {
+        for (int i = 0; i < kMovers; ++i)
+            MoveEntity(world, movers[static_cast<std::size_t>(i)], {x, 0.0f, 10.0f + 2.0f * static_cast<float32>(i)});
+    };
+    for (int cycle = 0; cycle < kWarmCycles; ++cycle)
+    {
+        moveAll(660.0f);
+        ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+        moveAll(380.0f);
+        ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    }
+
+    moveAll(660.0f);
+    const uint64 routedBefore = tlas.GetRoutedRecordCountForTesting();
+    const Memory::AllocationCountScope allocations(Memory::CountWindow::Process);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    EXPECT_EQ(allocations.Count(), 0u);
+    EXPECT_EQ(tlas.GetRoutedRecordCountForTesting() - routedBefore, static_cast<uint64>(kMovers))
+        << "the frame did not route the movers";
+    EXPECT_EQ(tlas.GetReconcileCountForTesting(), 1u);
+}
+
+namespace
+{
+
+const Mathematics::BoundingBox kRecordedHall{{0.0f, 5.0f, 0.0f}, {20.0f, 5.0f, 20.0f}};
+
+// A renderable that waits for its model: it has no LocalBounds.
+ECS::EntityHandle MakeWaitingEntity(ECS::World& world, const Mathematics::Vector3& position)
+{
+    const ECS::EntityHandle entity = MakeRealEntity(world, position);
+    world.RemoveComponentImmediate<Components::LocalBounds>(entity);
+    return entity;
+}
+
+// How many leaves a ray straight down at (x, z) enters.
+uint32 LeavesUnder(const SceneTlas& tlas, float32 x, float32 z)
+{
+    uint32 leaves = 0;
+    const Mathematics::Ray3D down{{x, 50.0f, z}, {0.0f, -1.0f, 0.0f}};
+    tlas.TraverseRay(ToWorldRay(down), {}, [&leaves](const TlasInstance&, float32, float32) { ++leaves; return true; });
+    return leaves;
+}
+
+} // namespace
+
+// The box that somebody recorded for an entity with no LocalBounds is the box of its leaf until it is dropped. The
+// entity's own LocalBounds win.
+TEST_F(SceneTlasRequestFixture, ARecordedBoxStandsInForMissingLocalBounds)
+{
+    ECS::World world;
+    const ECS::EntityHandle hall = MakeWaitingEntity(world, {0.0f, 0.0f, 0.0f});
+    SceneTlas& tlas = GetSceneTlas(world);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    ASSERT_EQ(LeavesUnder(tlas, 15.0f, 0.0f), 0u);
+
+    tlas.SetRecordedBounds(world, hall, kRecordedHall);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    EXPECT_EQ(LeavesUnder(tlas, 15.0f, 0.0f), 1u);
+    ASSERT_NE(tlas.RayBounds(world, hall), nullptr);
+    EXPECT_EQ(tlas.RayBounds(world, hall)->Box.halfExtents.x, kRecordedHall.halfExtents.x);
+
+    Components::LocalBounds own{};
+    own.Box = {{0.0f, 0.0f, 0.0f}, {2.0f, 2.0f, 2.0f}};
+    world.AddComponentImmediate(hall, own);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    EXPECT_EQ(LeavesUnder(tlas, 15.0f, 0.0f), 0u) << "the recorded box won over the entity's own";
+    EXPECT_EQ(LeavesUnder(tlas, 1.5f, 0.0f), 1u);
+
+    world.RemoveComponentImmediate<Components::LocalBounds>(hall);
+    tlas.DropRecordedBounds(hall);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    EXPECT_EQ(LeavesUnder(tlas, 15.0f, 0.0f), 0u);
+    EXPECT_EQ(tlas.RayBounds(world, hall), nullptr);
+    EXPECT_EQ(tlas.GetRecordedBoundsForTesting().Boxes, 0u);
+}
+
+// The recorded box is mostly the same box that the bind gives. The leaf does not move, but a ray through it hits
+// triangles from now on, so whoever compares versions, or asks for changes at the place, must see the bind, once.
+TEST_F(SceneTlasRequestFixture, ABindWithTheRecordedBoxIsOneChangeAtItsPlace)
+{
+    const Mathematics::AABB atTheHall{{-1.0f, -1.0f, -1.0f}, {1.0f, 1.0f, 1.0f}};
+    const Mathematics::WorldPosition farAway = Mathematics::WorldPosition::FromVector3({500.0f, 0.0f, 0.0f});
+    ECS::World world;
+    const ECS::EntityHandle hall = MakeWaitingEntity(world, {0.0f, 0.0f, 0.0f});
+    SceneTlas& tlas = GetSceneTlas(world);
+    tlas.SetRecordedBounds(world, hall, kRecordedHall);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    const uint64 beforeTheBind = tlas.Version();
+
+    Components::LocalBounds own{};
+    own.Box = kRecordedHall;
+    world.AddComponentImmediate(hall, own);
+    world.GetComponentForWrite<Components::MeshRenderer>(hall)->meshGpuHandleId = 1u;
+    tlas.DropRecordedBounds(hall);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    const uint64 afterTheBind = tlas.Version();
+    EXPECT_NE(afterTheBind, beforeTheBind);
+    EXPECT_TRUE(tlas.HasChangedIn({}, atTheHall, beforeTheBind));
+    EXPECT_FALSE(tlas.HasChangedIn(farAway, atTheHall, beforeTheBind));
+
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    EXPECT_EQ(tlas.Version(), afterTheBind);
+}
+
+// While many models load, a frame that brings no box and no bind costs the tree nothing: no memory, no refit, no list
+// that grows.
+TEST_F(SceneTlasRequestFixture, ManyRecordedBoxesAtRestAllocateNothingAndDoNotGrow)
+{
+    constexpr int kWaiting = 5000;
+    constexpr int kFrames = 64;
+    ECS::World world;
+    SceneTlas& tlas = GetSceneTlas(world);
+    std::vector<ECS::EntityHandle> waiting;
+    for (int i = 0; i < kWaiting; ++i)
+        waiting.push_back(MakeWaitingEntity(
+            world, {50.0f * static_cast<float32>(i % 100), 0.0f, 50.0f * static_cast<float32>(i / 100)}));
+    tlas.WaitCurrent(world);
+    for (const ECS::EntityHandle entity : waiting)
+        tlas.SetRecordedBounds(world, entity, kRecordedHall);
+    tlas.WaitCurrent(world);
+    ASSERT_TRUE(Tests::HoldsBeforeHangGuard([&] {
+        return tlas.RequestCurrent(world) == SceneTlas::Readiness::Ready && LeavesUnder(tlas, 15.0f, 0.0f) == 1u;
+    }));
+    const uint64 version = tlas.Version();
+    const uint64 refits = tlas.GetRefitLeafCountForTesting();
+
+    uint32 leaves = 0;
+    const Memory::AllocationCountScope allocations(Memory::CountWindow::Process);
+    for (int frame = 0; frame < kFrames; ++frame)
+    {
+        ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+        leaves += LeavesUnder(tlas, 15.0f, 0.0f);
+    }
+    EXPECT_EQ(allocations.Count(), 0u);
+    EXPECT_EQ(leaves, static_cast<uint32>(kFrames));
+    EXPECT_EQ(tlas.Version(), version);
+    EXPECT_EQ(tlas.GetRefitLeafCountForTesting(), refits);
+    EXPECT_EQ(tlas.GetRecordedBoundsForTesting().Boxes, static_cast<std::size_t>(kWaiting));
+    EXPECT_EQ(tlas.GetRecordedBoundsForTesting().WaitingChanges, 0u);
+}
+
+// A game that casts no ray makes no request, and nothing else empties the list of changed boxes. The list is bounded,
+// and the first ray after it still finds every box.
+TEST_F(SceneTlasRequestFixture, ChangedBoxesWaitInABoundedListWhileNobodyAsksTheTree)
+{
+    constexpr std::size_t kMaxWaitingChanges = 4096;
+    ECS::World world;
+    const ECS::EntityHandle first = MakeWaitingEntity(world, {0.0f, 0.0f, 0.0f});
+    const ECS::EntityHandle last = MakeWaitingEntity(world, {200.0f, 0.0f, 0.0f});
+    SceneTlas& tlas = GetSceneTlas(world);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    tlas.SetRecordedBounds(world, first, kRecordedHall);
+    for (std::size_t change = 0; change < 2 * kMaxWaitingChanges; ++change)
+    {
+        tlas.SetRecordedBounds(world, last, kRecordedHall);
+        ASSERT_LE(tlas.GetRecordedBoundsForTesting().WaitingChanges, kMaxWaitingChanges);
+    }
+
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    EXPECT_EQ(LeavesUnder(tlas, 15.0f, 0.0f), 1u);
+    EXPECT_EQ(LeavesUnder(tlas, 215.0f, 0.0f), 1u);
+    EXPECT_EQ(tlas.GetRecordedBoundsForTesting().WaitingChanges, 0u);
+}
+
+// A world that is reset hands out the old handles again: an entity of the next scene must not get the box of the last.
+TEST_F(SceneTlasRequestFixture, AWorldResetLeavesNoRecordedBox)
+{
+    ECS::World world;
+    const ECS::EntityHandle before = MakeWaitingEntity(world, {0.0f, 0.0f, 0.0f});
+    SceneTlas& tlas = GetSceneTlas(world);
+    tlas.SetRecordedBounds(world, before, kRecordedHall);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    ASSERT_EQ(LeavesUnder(tlas, 15.0f, 0.0f), 1u);
+
+    world.Clear();
+    MakeWaitingEntity(world, {0.0f, 0.0f, 0.0f});
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    EXPECT_EQ(LeavesUnder(tlas, 15.0f, 0.0f), 0u);
+    EXPECT_EQ(LeavesUnder(tlas, 0.0f, 0.0f), 1u);
+    EXPECT_EQ(tlas.GetRecordedBoundsForTesting().Boxes, 0u);
+}
+
+// A warm move of a row 1,000 m away into a sector that holds nothing else, and back, takes no heap
+// memory: the sector that the move back empties keeps its storage for the next move away.
+TEST_F(SceneTlasRequestFixture, AWarmMoveIntoAnEmptySectorAndBackAllocatesNothing)
+{
+    constexpr int kWarmCycles = 12;
+    ECS::World world;
+    for (int i = 0; i < 64; ++i)
+        MakeRealEntity(world, {2.0f * static_cast<float32>(i), 0.0f, 0.0f});
+    const ECS::EntityHandle row = MakeRealEntity(world, {10.0f, 0.0f, 30.0f});
+    SceneTlas& tlas = GetSceneTlas(world);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    for (int cycle = 0; cycle < kWarmCycles; ++cycle)
+    {
+        MoveEntity(world, row, {1010.0f, 0.0f, 30.0f});
+        ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+        MoveEntity(world, row, {10.0f, 0.0f, 30.0f});
+        ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    }
+
+    const uint64 routedBefore = tlas.GetRoutedRecordCountForTesting();
+    MoveEntity(world, row, {1010.0f, 0.0f, 30.0f});
+    uint64 away = 0u;
+    {
+        const Memory::AllocationCountScope allocations(Memory::CountWindow::Process);
+        ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+        away = allocations.Count();
+    }
+    MoveEntity(world, row, {10.0f, 0.0f, 30.0f});
+    uint64 back = 0u;
+    {
+        const Memory::AllocationCountScope allocations(Memory::CountWindow::Process);
+        ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+        back = allocations.Count();
+    }
+    EXPECT_EQ(away, 0u);
+    EXPECT_EQ(back, 0u);
+    EXPECT_EQ(tlas.GetRoutedRecordCountForTesting() - routedBefore, 2u) << "the moves were not routed";
+    EXPECT_EQ(tlas.GetReconcileCountForTesting(), 1u);
+}
+
+// After a row tours six empty sectors in order, warm trips far into the third to the sixth sector and
+// back take no heap memory: the routing keeps the four sectors that were emptied last.
+TEST_F(SceneTlasRequestFixture, AWarmTripIntoTheSectorsEmptiedLastAllocatesNothing)
+{
+    constexpr int kTourSectors = 6;
+    constexpr int kWarmTours = 3;
+    constexpr int kMeasuredCycles = 3;
+    ECS::World world;
+    for (int i = 0; i < 64; ++i)
+        MakeRealEntity(world, {2.0f * static_cast<float32>(i), 0.0f, 0.0f});
+    const Mathematics::Vector3 home{10.0f, 0.0f, 30.0f};
+    const ECS::EntityHandle row = MakeRealEntity(world, home);
+    SceneTlas& tlas = GetSceneTlas(world);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    const auto inSector = [](int sector) { return Mathematics::Vector3{1024.0f * static_cast<float32>(sector) + 10.0f, 0.0f, 30.0f}; };
+    for (int tour = 0; tour < kWarmTours; ++tour)
+    {
+        for (int sector = 1; sector <= kTourSectors; ++sector)
+        {
+            MoveEntity(world, row, inSector(sector));
+            ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+        }
+        MoveEntity(world, row, home);
+        ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    }
+
+    const uint64 routedBefore = tlas.GetRoutedRecordCountForTesting();
+    uint64 allocationCount = 0u;
+    for (const int sector : {kTourSectors - 3, kTourSectors - 2, kTourSectors - 1, kTourSectors})
+    {
+        for (int cycle = 0; cycle < kMeasuredCycles; ++cycle)
+        {
+            for (const Mathematics::Vector3& to : {inSector(sector), home})
+            {
+                MoveEntity(world, row, to);
+                const Memory::AllocationCountScope allocations(Memory::CountWindow::Process);
+                ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+                allocationCount += allocations.Count();
+            }
+        }
+    }
+    EXPECT_EQ(allocationCount, 0u);
+    EXPECT_EQ(tlas.GetRoutedRecordCountForTesting() - routedBefore, static_cast<uint64>(2 * 4 * kMeasuredCycles))
+        << "the moves were not routed";
+    EXPECT_EQ(tlas.GetReconcileCountForTesting(), 1u);
+}
+
+// A sector holds leaf storage for the rows that it held, not for the largest sector that its thread
+// built: 17 rows cross from a sector of 2,017 rows into an empty sector, which the edit bound rebuilds,
+// and back, and the kept empty sector holds storage for at most twice 17 leaves.
+TEST_F(SceneTlasRequestFixture, AKeptEmptySectorHoldsLeafStorageForItsOwnRows)
+{
+    constexpr int kMovers = 17;
+    const Mathematics::Vector3Int visited{1, 0, 0};
+    ECS::World world;
+    for (int i = 0; i < 50; ++i)
+        for (int j = 0; j < 40; ++j)
+            MakeRealEntity(world, {-400.0f + 16.0f * static_cast<float32>(i), 0.0f, -400.0f + 20.0f * static_cast<float32>(j)});
+    std::vector<ECS::EntityHandle> movers;
+    for (int i = 0; i < kMovers; ++i)
+        movers.push_back(MakeRealEntity(world, {380.0f, 0.0f, 10.0f + 2.0f * static_cast<float32>(i)}));
+    SceneTlas& tlas = GetSceneTlas(world);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+
+    for (int i = 0; i < kMovers; ++i)
+        MoveEntity(world, movers[static_cast<std::size_t>(i)], {660.0f, 0.0f, 10.0f + 2.0f * static_cast<float32>(i)});
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    ASSERT_EQ(tlas.GetSectorForTesting(visited).Rows, static_cast<uint64>(kMovers));
+    for (int i = 0; i < kMovers; ++i)
+        MoveEntity(world, movers[static_cast<std::size_t>(i)], {380.0f, 0.0f, 10.0f + 2.0f * static_cast<float32>(i)});
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+
+    const SceneTlas::SectorForTesting sector = tlas.GetSectorForTesting(visited);
+    ASSERT_TRUE(sector.Present) << "the emptied sector was not kept";
+    EXPECT_EQ(sector.Rows, 0u);
+    EXPECT_LE(sector.LeafCapacity, static_cast<uint64>(2 * kMovers));
+    EXPECT_EQ(tlas.GetReconcileCountForTesting(), 1u);
+}
+
+// A sector that its rebuild empties leaves the tree over the occupied sectors in the same request: 20
+// rows leave the middle one of three sectors in one request, so the edit bound sends the last removals
+// to the rebuild, and a ray along the three sectors then tests two sectors.
+TEST_F(SceneTlasRequestFixture, ASectorEmptiedThroughItsRebuildLeavesTheTreeOverTheSectors)
+{
+    constexpr int kRows = 20;
+    const Mathematics::Vector3Int middle{1, 0, 0};
+    ECS::World world;
+    const ECS::EntityHandle nearRow = MakeRealEntity(world, {-300.0f, 0.0f, 0.0f});
+    const ECS::EntityHandle farRow = MakeRealEntity(world, {2300.0f, 0.0f, 0.0f});
+    std::vector<ECS::EntityHandle> rows;
+    for (int i = 0; i < kRows; ++i)
+        rows.push_back(MakeRealEntity(world, {1024.0f, 0.0f, 10.0f + 2.0f * static_cast<float32>(i)}));
+    SceneTlas& tlas = GetSceneTlas(world);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+
+    for (int i = 0; i < kRows; ++i)
+        MoveEntity(world, rows[static_cast<std::size_t>(i)], {300.0f, 0.0f, 10.0f + 2.0f * static_cast<float32>(i)});
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    ASSERT_TRUE(tlas.GetSectorForTesting(middle).Present) << "the emptied sector was not kept";
+    ASSERT_EQ(tlas.GetSectorForTesting(middle).Rows, 0u);
+
+    const std::vector<RayHit> hits = HitsOf(tlas, {Mathematics::WorldPosition::FromVector3({-500.0f, 0.0f, 0.0f}), {1.0f, 0.0f, 0.0f}});
+    ASSERT_EQ(hits.size(), 2u);
+    EXPECT_EQ(hits[0].Entity, nearRow);
+    EXPECT_EQ(hits[1].Entity, farRow);
+    EXPECT_EQ(tlas.GetSectorsVisitedByLastRayForTesting(), 2u);
+    EXPECT_EQ(tlas.GetReconcileCountForTesting(), 1u);
+}
+
+// Warm crossings among sectors of unequal size take no heap memory: 17 movers cross between a sector of
+// 2,000 rows and one of 40 each frame, so both sectors are rebuilt. The 120 frames include runs of the
+// debug leaf validator, which runs on each 64th request that finds no change.
+TEST_F(SceneTlasRequestFixture, AWarmFrameWithCrossingsAmongSectorsOfUnequalSizeAllocatesNothing)
+{
+    constexpr int kMovers = 17;
+    constexpr int kWarmFrames = 600;
+    constexpr int kMeasuredFrames = 120;
+    ECS::World world;
+    for (int i = 0; i < 50; ++i)
+        for (int j = 0; j < 40; ++j)
+            MakeRealEntity(world, {-400.0f + 16.0f * static_cast<float32>(i), 0.0f, -400.0f + 20.0f * static_cast<float32>(j)});
+    for (int i = 0; i < 40; ++i)
+        MakeRealEntity(world, {800.0f + 2.0f * static_cast<float32>(i), 0.0f, 300.0f});
+    std::vector<ECS::EntityHandle> movers;
+    for (int i = 0; i < kMovers; ++i)
+        movers.push_back(MakeRealEntity(world, {380.0f, 0.0f, 10.0f + 2.0f * static_cast<float32>(i)}));
+    SceneTlas& tlas = GetSceneTlas(world);
+    ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    // Each side is past the hysteresis from the other, so each frame routes every mover.
+    const auto moveAll = [&world, &movers](int frame)
+    {
+        const float32 x = frame % 2 == 0 ? 380.0f : 660.0f;
+        for (int i = 0; i < kMovers; ++i)
+            MoveEntity(world, movers[static_cast<std::size_t>(i)], {x, 0.0f, 10.0f + 2.0f * static_cast<float32>(i)});
+    };
+    for (int frame = 1; frame <= kWarmFrames; ++frame)
+    {
+        moveAll(frame);
+        ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+    }
+
+    uint64 allocationCount = 0u;
+    int framesWithAllocations = 0;
+    for (int frame = kWarmFrames + 1; frame <= kWarmFrames + kMeasuredFrames; ++frame)
+    {
+        moveAll(frame);
+        const Memory::AllocationCountScope allocations(Memory::CountWindow::Process);
+        ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Ready);
+        allocationCount += allocations.Count();
+        framesWithAllocations += allocations.Count() > 0u ? 1 : 0;
+    }
+    RecordProperty("framesWithAllocations", std::to_string(framesWithAllocations));
+    EXPECT_EQ(allocationCount, 0u) << "in " << framesWithAllocations << " of " << kMeasuredFrames << " frames";
+    EXPECT_EQ(tlas.GetReconcileCountForTesting(), 1u);
 }
 
 // An undo-style byte restore rewinds the transform's Version; the leaf keys
@@ -2335,9 +4002,11 @@ TEST_F(SceneTlasRequestFixture, WaitCurrentRunsWorkQueuedBehindABusyWorkerOnTheC
     MoveEntity(world, e, {15.0f, 0.0f, 0.0f});
     WorkerBlocker blocker(pool);
     ASSERT_EQ(tlas.RequestCurrent(world), SceneTlas::Readiness::Updating);
+    const uint64 scans = SceneTlasTestAccess::RefitScanCount(tlas);
     tlas.WaitCurrent(world);
     EXPECT_FALSE(tlas.IsWorkInFlightForTesting());
     EXPECT_EQ(tlas.GetReconcileCountForTesting(), 1u) << "the joined refit was redone as a reconcile";
+    EXPECT_EQ(SceneTlasTestAccess::RefitScanCount(tlas), scans);
     EXPECT_EQ(CubeHitCount(tlas, {15.0f, 0.0f, 0.0f}, 1.0f, e), 1);
 }
 
@@ -2388,6 +4057,7 @@ TEST_F(SceneTlasRequestFixture, ARefitCancelledByShutdownIsReconciledAtTheNextRe
     SceneTlas tlas;
     tlas.WaitCurrent(world);
     ASSERT_EQ(tlas.GetReconcileCountForTesting(), 1u);
+    const uint64 before = tlas.Version();
 
     MoveEntity(world, e, {15.0f, 0.0f, 0.0f});
     WorkerBlocker blocker(pool);
@@ -2403,15 +4073,12 @@ TEST_F(SceneTlasRequestFixture, ARefitCancelledByShutdownIsReconciledAtTheNextRe
     EXPECT_EQ(tlas.GetReconcileCountForTesting(), 2u) << "the cancelled refit was not followed by a reconcile";
     EXPECT_EQ(CubeHitCount(tlas, {15.0f, 0.0f, 0.0f}, 1.0f, e), 1) << "the tree misses the move";
     EXPECT_EQ(CubeHitCount(tlas, {5.0f, 0.0f, 0.0f}, 1.0f, e), 0);
+    EXPECT_TRUE(HasChangedAt(tlas, {900.0f, 0.0f, 900.0f}, before)) << "work that did not end told where it changed the tree";
 }
 
-// I5: answers after on-demand requests equal a reference reconciled from
-// every renderable each frame, across random motion, a spawn and a despawn
-// between requests: every live entity at its current position, and every
-// probe of a grid over the field. The field stays inside one sector, so the
-// replica sets never change: near a sector plane the reconcile's replica
-// hysteresis makes an incremental tree differ from a fresh one whatever the
-// cadence (SectorCrossingIsReconciledBeforeReady covers crossings).
+// I5: answers after on-demand requests equal a reference reconciled each frame, through random motion,
+// spawns and despawns inside one sector, for every live entity and every probe of a grid over the
+// field. PatchedAnswersMatchAReferenceReconciledEveryFrame covers sector crossings.
 TEST_F(SceneTlasRequestFixture, OnDemandAnswersMatchAReferenceReconciledEveryFrame)
 {
     constexpr int kEntities = 300;
@@ -2615,7 +4282,7 @@ TEST_F(SceneTlasFeedFixture, SyncEntitiesToleratesDupsAndDeadEntries)
     EXPECT_EQ(CubeHitCount(tlas, {8.0f, 0.0f, 0.0f}, 1.0f, e), 1);
 }
 
-// Dedup correctness lock (refit S1.a, review F4): a same-window destroy +
+// Dedup correctness lock: a same-window destroy +
 // create that recycles the entity INDEX must not let the dedup stamp treat
 // the new handle as a duplicate of the dead one — the stamp matches on the
 // full 32-bit id (index + version), invariant I7. The window also carries
@@ -2706,8 +4373,7 @@ TEST_F(SceneTlasFeedFixture, CountStaleLeavesDetectsSilentBump)
 
 // ---- Parallel leaf refit (refit-arc S2) -----------------------------------
 //
-// These drive SceneTlas::SyncEntities with an explicit RefitExecution policy
-// (the A5 seam) and a World-wired thread pool, so a genuine fork happens in
+// These drive SceneTlas::SyncEntities with a World-wired thread pool, so a genuine fork happens in
 // this standalone host (which never initializes EngineCore's pool). The
 // forced-chunk-count seam bypasses the auto-serial threshold so small
 // in-process workloads still fork.
@@ -2788,16 +4454,16 @@ protected:
 
 }  // anon
 
-// I3 parity lock: scripted multi-frame motion (movers, a mid-script spawn,
-// sector crossings, replicated straddlers, dup-laden candidate windows)
-// applied to two TLAS instances — one refit Serial, one Parallel with a
-// forced fork — must produce memcmp-identical trees after every frame.
+// Scripted motion over many frames (movers, a spawn, sector crossings, straddlers of two sectors, candidates that come
+// twice) gives two instances, one refit Serial and one Parallel with a forced fork, memcmp-identical trees after every
+// frame. They tell the same places as changed.
 TEST_F(SceneTlasParallelFixture, ParallelRefitMatchesSerialByteIdentical)
 {
     ECS::World world;
     world.SetJobSystem(&m_Pool);
 
     SceneTlas tlasSerial;
+    tlasSerial.SetParallelRefitChunkCountForTesting(1);  // the serial loop
     SceneTlas tlasParallel;
     tlasParallel.SetParallelRefitChunkCountForTesting(5);  // force a genuine fork
 
@@ -2808,8 +4474,12 @@ TEST_F(SceneTlasParallelFixture, ParallelRefitMatchesSerialByteIdentical)
 
     std::vector<uint8> snapSerial;
     std::vector<uint8> snapParallel;
+    std::size_t told = 0;
+    std::size_t notTold = 0;
     for (int frame = 0; frame < 6; ++frame)
     {
+        const uint64 serialBefore = tlasSerial.Version();
+        const uint64 parallelBefore = tlasParallel.Version();
         MoveWorkload(world, entities, frame);
         if (frame == 3)
         {
@@ -2822,25 +4492,28 @@ TEST_F(SceneTlasParallelFixture, ParallelRefitMatchesSerialByteIdentical)
         }
 
         const auto candidates = MakeCandidates(entities);
-        const auto rs = tlasSerial.SyncEntities(world, candidates, RefitExecution::Serial);
-        const auto rp = tlasParallel.SyncEntities(world, candidates, RefitExecution::Parallel);
-        EXPECT_EQ(rs.NeedsReconcile, rp.NeedsReconcile) << "frame " << frame;
+        const auto rs = tlasSerial.SyncEntities(world, candidates);
+        const auto rp = tlasParallel.SyncEntities(world, candidates);
+        EXPECT_FALSE(rs.NeedsReconcile) << "frame " << frame;
+        EXPECT_FALSE(rp.NeedsReconcile) << "frame " << frame;
 
         tlasSerial.SnapshotTreeForTesting(snapSerial);
         tlasParallel.SnapshotTreeForTesting(snapParallel);
         ASSERT_EQ(snapSerial.size(), snapParallel.size()) << "frame " << frame;
         ASSERT_EQ(std::memcmp(snapSerial.data(), snapParallel.data(), snapSerial.size()), 0)
             << "serial/parallel tree divergence at frame " << frame;
-
-        if (rs.NeedsReconcile)
+        for (const ECS::EntityHandle entity : entities)
         {
-            // Both lanes escalate identically; converge them like the
-            // system's next tick would and continue the script.
-            records = GatherRecords(world);
-            tlasSerial.SyncFromRecords(records);
-            tlasParallel.SyncFromRecords(records);
+            const Mathematics::Vector3 at = PositionOf(world, entity);
+            const bool inSerial = HasChangedAt(tlasSerial, at, serialBefore);
+            ++(inSerial ? told : notTold);
+            ASSERT_EQ(HasChangedAt(tlasParallel, at, parallelBefore), inSerial) << "frame " << frame;
         }
     }
+    EXPECT_GT(told, 0u) << "no place was told as changed: the check proves nothing";
+    EXPECT_GT(notTold, 0u) << "every place was told as changed: the check proves nothing";
+    EXPECT_GT(tlasSerial.GetRoutedRecordCountForTesting(), tlasSerial.GetReconcileCountForTesting() * 300u)
+        << "no frame routed a sector crossing";
 
     EXPECT_GT(tlasParallel.GetParallelRefitForkCountForTesting(), 0u)
         << "parallel instance never actually forked — the lock proved nothing";
@@ -2870,7 +4543,7 @@ TEST_F(SceneTlasParallelFixture, ParallelRefitDeterministicAcrossRuns)
         {
             MoveWorkload(world, entities, frame);
             const auto candidates = MakeCandidates(entities);
-            tlas.SyncEntities(world, candidates, RefitExecution::Parallel);
+            tlas.SyncEntities(world, candidates);
         }
 
         std::vector<uint8> snapshot;
@@ -2887,9 +4560,9 @@ TEST_F(SceneTlasParallelFixture, ParallelRefitDeterministicAcrossRuns)
     }
 }
 
-// OR-reduce: a sector-crossing mover whose candidate lands in the LAST
-// chunk still surfaces NeedsReconcile after the chunk-flag merge.
-TEST_F(SceneTlasParallelFixture, ParallelSectorCrossingSetsNeedsReconcile)
+// Merge: a sector-crossing mover whose candidate lands in the LAST chunk is
+// still routed after the merge of the chunks' route lists.
+TEST_F(SceneTlasParallelFixture, ParallelSectorCrossingInTheLastChunkIsRouted)
 {
     ECS::World world;
     world.SetJobSystem(&m_Pool);
@@ -2914,9 +4587,12 @@ TEST_F(SceneTlasParallelFixture, ParallelSectorCrossingSetsNeedsReconcile)
         NudgeEntity(world, entities[static_cast<std::size_t>(i)], 0.5f, 0.25f);
     NudgeEntity(world, crosser, 130.0f, 0.0f);  // x=580: over the x=512 plane
 
-    const auto result = tlas.SyncEntities(world, entities, RefitExecution::Parallel);
-    EXPECT_TRUE(result.NeedsReconcile)
-        << "crossing in the last chunk was lost by the OR-reduce";
+    const uint64 routedBefore = tlas.GetRoutedRecordCountForTesting();
+    const auto result = tlas.SyncEntities(world, entities);
+    EXPECT_FALSE(result.NeedsReconcile);
+    EXPECT_EQ(tlas.GetRoutedRecordCountForTesting() - routedBefore, 1u)
+        << "crossing in the last chunk was lost by the merge";
+    EXPECT_EQ(CubeHitCount(tlas, {580.0f, 0.0f, 10.0f}, 1.0f, crosser), 1);
     EXPECT_GT(tlas.GetParallelRefitForkCountForTesting(), 0u);
 }
 
@@ -2933,7 +4609,7 @@ TEST_F(SceneTlasParallelFixture, ThresholdTakesSerialPath)
 
     MoveWorkload(world, entities, 0);
     const std::vector<ECS::EntityHandle> candidates(entities.begin(), entities.end());
-    tlas.SyncEntities(world, candidates, RefitExecution::Parallel);
+    tlas.SyncEntities(world, candidates);
 
     EXPECT_EQ(tlas.GetParallelRefitForkCountForTesting(), 0u);
     EXPECT_EQ(tlas.CountStaleLeavesForValidation(world), 0u);

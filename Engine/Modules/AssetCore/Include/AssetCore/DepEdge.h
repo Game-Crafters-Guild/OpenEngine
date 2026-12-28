@@ -3,7 +3,9 @@
 #include "AssetCore/GUID.h"
 
 #include <cstdint>
+#include <filesystem>
 #include <string>
+#include <utility>
 
 namespace GameEngine
 {
@@ -78,7 +80,7 @@ bool IsValidDepEdge(const DepEdge& edge) noexcept;
 
 // Importer interface for emitting dep edges during scan/import. The registry
 // supplies an implementation that buffers edges and persists them in the
-// dep graph + cache database.
+// dep graph + cache database, and gives it the root of the referrer's source.
 //
 // Implementations must be thread-safe with respect to themselves; importers
 // run on the work-stealing pool. The sink does NOT need to handle edges from
@@ -92,10 +94,21 @@ public:
     // Emit a single edge. The sink may copy or move the edge as it sees fit.
     virtual void Emit(DepEdge edge) = 0;
 
+    // The referrer's file does not parse, so its edges are not known. `error` is the parser's message. A sink
+    // that does not override this ignores it.
+    virtual void ReportParseError([[maybe_unused]] std::string error) {}
+
+    // The root of the referrer's asset source: a path the referrer names walks up only inside it. Empty when no
+    // source holds the referrer: then the referrer's own folder bounds the path.
+    const std::filesystem::path& SourceRoot() const { return m_SourceRoot; }
+
 protected:
-    DepEdgeSink() = default;
+    explicit DepEdgeSink(std::filesystem::path sourceRoot) : m_SourceRoot(std::move(sourceRoot)) {}
     DepEdgeSink(const DepEdgeSink&) = delete;
     DepEdgeSink& operator=(const DepEdgeSink&) = delete;
+
+private:
+    std::filesystem::path m_SourceRoot;
 };
 
 } // namespace GameEngine

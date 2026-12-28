@@ -4,8 +4,10 @@
 #include "Assets/FileWatchingService.h"
 #include "FileSystem/FileReadQueue.h"
 #include "FileWatcher/FileWatcher.h"
+#include "HangGuard.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "TestTempDir.h"
+#include "WatchedFileEvents.h"
 
 #include <algorithm>
 #include <chrono>
@@ -31,7 +33,7 @@ static void WriteTextFile(const std::filesystem::path& p, const std::string& con
 }
 
 static bool WaitUntil(const std::function<bool()>& pred,
-                      std::chrono::milliseconds timeout = std::chrono::seconds(5),
+                      std::chrono::milliseconds timeout = GameEngine::Tests::kHangGuard,
                       std::chrono::milliseconds step = std::chrono::milliseconds(25))
 {
     const auto start = std::chrono::steady_clock::now();
@@ -50,7 +52,7 @@ class AssetMetaMaintenanceTest : public ::testing::Test
 protected:
     void SetUp() override
     {
-        root = TestUtils::MakeUniqueTempDirectory("asset_meta_maintenance_test");
+        root = GameEngine::TestUtils::MakeUniqueTempDirectory("asset_meta_maintenance_test");
         std::filesystem::remove_all(root);
         std::filesystem::create_directories(root);
 
@@ -61,7 +63,9 @@ protected:
 
         // Start centralized file watching (AssetManager is subscribed).
         FileWatchingService::GetInstance().StartWatching();
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        // A write before the watcher's first walk is part of its baseline and is never reported.
+        ASSERT_TRUE(::TestUtils::WaitUntilWatchingIsArmed(root))
+            << "no watcher reports the project";
     }
 
     void TearDown() override
@@ -116,7 +120,7 @@ TEST_F(AssetMetaMaintenanceTest, RenamingAssetPreservesGuidWithoutMeta)
 // the polling backend; the Windows backend reports as the OS delivers.
 static void ExpectRenameReportedWithOldPath(const char* tempPrefix, uint32 pollingIntervalMs)
 {
-    const auto dir = TestUtils::MakeUniqueTempDirectory(tempPrefix);
+    const auto dir = GameEngine::TestUtils::MakeUniqueTempDirectory(tempPrefix);
     std::filesystem::remove_all(dir);
     std::filesystem::create_directories(dir);
 
@@ -154,7 +158,7 @@ static void ExpectRenameReportedWithOldPath(const char* tempPrefix, uint32 polli
     // until the watcher answers — a single write is itself lost by the race it
     // is probing, and nothing would ever re-trigger it.
     bool armed = false;
-    const auto armDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    const auto armDeadline = std::chrono::steady_clock::now() + GameEngine::Tests::kHangGuard;
     while (!armed && std::chrono::steady_clock::now() < armDeadline)
     {
         WriteTextFile(dir / "armed_probe.txt", "probe");
@@ -166,7 +170,7 @@ static void ExpectRenameReportedWithOldPath(const char* tempPrefix, uint32 polli
     const auto oldPath = dir / "old_name.txt";
     const auto newPath = dir / "new_name.txt";
     WriteTextFile(oldPath, "hello");
-    ASSERT_TRUE(WaitUntil([&]() { return sawEventFor("old_name.txt"); }, std::chrono::seconds(10)))
+    ASSERT_TRUE(WaitUntil([&]() { return sawEventFor("old_name.txt"); }, GameEngine::Tests::kHangGuard))
         << "watcher never reported the file being renamed";
 
     std::error_code ec;
@@ -175,7 +179,7 @@ static void ExpectRenameReportedWithOldPath(const char* tempPrefix, uint32 polli
 
     {
         std::unique_lock<std::mutex> lk(m);
-        cv.wait_for(lk, std::chrono::seconds(5), [&]() { return gotRename; });
+        cv.wait_for(lk, GameEngine::Tests::kHangGuard, [&]() { return gotRename; });
     }
 
     watcher.StopWatching();
@@ -235,7 +239,7 @@ TEST(FileWatcherRenamePairingTest, PollingDoesNotPairARecycledIdentityWithANewTi
 #ifdef PLATFORM_WINDOWS
     GTEST_SKIP() << "The polling backend does not run on Windows.";
 #else
-    const auto dir = TestUtils::MakeUniqueTempDirectory("filewatcher_polling_recycled_identity");
+    const auto dir = GameEngine::TestUtils::MakeUniqueTempDirectory("filewatcher_polling_recycled_identity");
     std::filesystem::remove_all(dir);
     std::filesystem::create_directories(dir);
 
@@ -258,7 +262,7 @@ TEST(FileWatcherRenamePairingTest, PollingDoesNotPairARecycledIdentityWithANewTi
 
     ASSERT_TRUE(watcher.StartWatching(dir, true));
     bool armed = false;
-    const auto armDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    const auto armDeadline = std::chrono::steady_clock::now() + GameEngine::Tests::kHangGuard;
     while (!armed && std::chrono::steady_clock::now() < armDeadline)
     {
         WriteTextFile(dir / "armed_probe.txt", "probe");
@@ -271,7 +275,7 @@ TEST(FileWatcherRenamePairingTest, PollingDoesNotPairARecycledIdentityWithANewTi
     const auto a = dir / "a.txt";
     const auto b = dir / "b.txt";
     WriteTextFile(a, "a");
-    ASSERT_TRUE(WaitUntil([&]() { return sawEvent(FileChangeType::Created, a); }, std::chrono::seconds(10)));
+    ASSERT_TRUE(WaitUntil([&]() { return sawEvent(FileChangeType::Created, a); }, GameEngine::Tests::kHangGuard));
 
     // Same identity, new path, new timestamp, A gone: the recycled-inode shape.
     std::error_code ec;
@@ -282,9 +286,9 @@ TEST(FileWatcherRenamePairingTest, PollingDoesNotPairARecycledIdentityWithANewTi
     std::filesystem::last_write_time(b, std::filesystem::last_write_time(b) + std::chrono::seconds(5), ec);
     ASSERT_FALSE(ec) << ec.message();
 
-    EXPECT_TRUE(WaitUntil([&]() { return sawEvent(FileChangeType::Created, b); }, std::chrono::seconds(10)))
+    EXPECT_TRUE(WaitUntil([&]() { return sawEvent(FileChangeType::Created, b); }, GameEngine::Tests::kHangGuard))
         << "B is a new file and must be reported as Created";
-    EXPECT_TRUE(WaitUntil([&]() { return sawEvent(FileChangeType::Deleted, a); }, std::chrono::seconds(10)))
+    EXPECT_TRUE(WaitUntil([&]() { return sawEvent(FileChangeType::Deleted, a); }, GameEngine::Tests::kHangGuard))
         << "A is gone and must be reported as Deleted";
     watcher.StopWatching();
     std::filesystem::remove_all(dir);

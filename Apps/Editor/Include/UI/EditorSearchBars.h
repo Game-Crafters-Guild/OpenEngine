@@ -29,7 +29,9 @@ public:
 
 private:
     static void ApplyPlacement(UIElement* searchBar);
+    static void ApplyPlacementToAll();
     static void ApplyFocusOutline(UIElement* searchBar);
+    static void ApplyFocusOutlineToAll();
     static void SaveToPreferences();
 
     // What a profile that never saved a value reads.

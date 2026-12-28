@@ -41,7 +41,7 @@ namespace GameEngine.Scripting
         public readonly uint SourceSkeletonId;
 
         [FieldOffset(24)]
-        public readonly float ClipTimeSeconds;
+        public readonly float ClipAnchorSeconds;
 
         [FieldOffset(28)]
         public float Speed;

@@ -76,12 +76,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -103,53 +105,6 @@ std::shared_ptr<GameEngine::Rendering::ICullingStrategy> FixedOrthographicSceneV
     static std::shared_ptr<GameEngine::Rendering::ICullingStrategy> s_Strategy =
         std::make_shared<GameEngine::Rendering::NoneCullingStrategy>();
     return s_Strategy;
-}
-
-void ClearStaleSplineSelection(GameEngine::Editor::SceneTools::SplineInteractionState& state, const std::vector<GameEngine::ECS::EntityHandle>& selection,
-                               bool clearControlsForEntitySelection = false)
-{
-    auto& splineSelection = state.Selection();
-    splineSelection.Controls.erase(
-        std::remove_if(splineSelection.Controls.begin(), splineSelection.Controls.end(),
-                       [&](const GameEngine::Editor::SceneTools::SplineControlSelection& c) {
-                           return std::find(selection.begin(), selection.end(), c.Entity) == selection.end();
-                       }),
-        splineSelection.Controls.end());
-
-    if (clearControlsForEntitySelection &&
-        (splineSelection.Entity.IsValid() || !splineSelection.Controls.empty()))
-    {
-        splineSelection = GameEngine::Editor::SceneTools::SplineSelection{};
-        auto& hover = state.Hover();
-        hover = GameEngine::Editor::SceneTools::SplineHover{};
-        return;
-    }
-
-    if (!splineSelection.Entity.IsValid() && splineSelection.Controls.empty())
-        return;
-
-    if (std::find(selection.begin(), selection.end(), splineSelection.Entity) != selection.end())
-        return;
-
-    if (!splineSelection.Controls.empty())
-    {
-        const auto& active = splineSelection.Controls.back();
-        splineSelection.Entity = active.Entity;
-        splineSelection.Kind = active.Kind;
-        splineSelection.PointIndex = active.PointIndex;
-        splineSelection.KnotIndices.clear();
-        for (const auto& c : splineSelection.Controls)
-        {
-            if (c.Entity == active.Entity && c.Kind == 1)
-                splineSelection.KnotIndices.push_back(c.PointIndex);
-        }
-        return;
-    }
-
-    splineSelection = GameEngine::Editor::SceneTools::SplineSelection{};
-
-    auto& hover = state.Hover();
-    hover = GameEngine::Editor::SceneTools::SplineHover{};
 }
 
 // The Scene View's near clip: the setting, at least 1 mm.
@@ -336,6 +291,7 @@ class HitPointGizmo : public IGizmo
 
     void Render(GizmoRenderContext& context) override
     {
+        GE_CPU_PROFILE_SCOPE("Gizmo.HitPoint");
         using Mathematics::Vector3;
 
         // The ray and the hit are 32-bit world points: they draw from the world origin.
@@ -685,8 +641,11 @@ bool SceneViewController::UpdatePresentedSnapshotRG(Rendering::RenderGraph::RGFr
                                                     UI::UITextureSpace sourceSpace)
 {
     auto* device = m_RenderServices ? m_RenderServices->GetDevice() : nullptr;
-    const std::string name = "Editor.SceneView.PresentationSnapshot." + std::to_string(m_ViewId);
-    return device && m_PresentationSnapshot.Update(frame, *device, source, sourceSpace, name.c_str());
+    if (!device)
+        return false;
+    char name[sizeof("Editor.SceneView.PresentationSnapshot.") + std::numeric_limits<Rendering::ViewId>::digits10 + 1];
+    *std::format_to(name, "Editor.SceneView.PresentationSnapshot.{}", m_ViewId) = '\0';
+    return m_PresentationSnapshot.Update(frame, *device, source, sourceSpace, name);
 }
 
 void SceneViewController::SetFixedViewOrientation(FixedViewOrientation orientation)
@@ -1426,7 +1385,7 @@ void SceneViewController::SilentlyClearSelection()
     m_PickCycleCount = 0;
     ClearMeasureEndpointTransformTarget();
     m_SelectedEntities.clear();
-    ClearStaleSplineSelection(m_SplineSceneGizmo.State(), m_SelectedEntities, true);
+    m_SplineSceneGizmo.State().ClearSelection();
     m_SelectionGizmo.SetSelection(m_SelectedEntities);
     m_ComponentGizmos.SetSelection(m_SelectedEntities);
     m_ReflectionProbeGizmo.SetSelection(m_SelectedEntities);
@@ -1462,7 +1421,7 @@ void SceneViewController::SilentlySetSelection(const std::vector<GameEngine::ECS
             m_SelectedEntities.push_back(entity);
     }
 
-    ClearStaleSplineSelection(m_SplineSceneGizmo.State(), m_SelectedEntities, true);
+    m_SplineSceneGizmo.State().ClearSelection();
 
     m_SelectionGizmo.SetSelection(m_SelectedEntities);
     m_ComponentGizmos.SetSelection(m_SelectedEntities);
@@ -1743,7 +1702,7 @@ void SceneViewController::OnEntityPicked(GameEngine::ECS::EntityHandle entity,
             m_SelectedEntities.push_back(entity);
     }
 
-    ClearStaleSplineSelection(m_SplineSceneGizmo.State(), m_SelectedEntities, true);
+    m_SplineSceneGizmo.State().ClearSelection();
 
     // Update selection gizmo with full selection set.
     m_SelectionGizmo.SetSelection(m_SelectedEntities);
@@ -1838,7 +1797,7 @@ void SceneViewController::OnEntitiesMarqueeSelected(
         }
     }
 
-    ClearStaleSplineSelection(m_SplineSceneGizmo.State(), m_SelectedEntities, true);
+    m_SplineSceneGizmo.State().ClearSelection();
 
     m_SelectionGizmo.SetSelection(m_SelectedEntities);
     m_ComponentGizmos.SetSelection(m_SelectedEntities);
@@ -3394,6 +3353,7 @@ void SceneViewController::SchedulePipelinePreWarm()
                 a0.format = Format::R32G32B32_FLOAT;
                 a0.offset = 0;
                 pdStatic.vertexAttributes.push_back(a0);
+                pdStatic.vertexAttributes.push_back({VertexLocation::UV0, VertexBinding::Core, Format::R32G32_FLOAT, 24u});
             }
             {
                 PipelineDesc::PushConstantRangeDesc pr{};
@@ -3502,6 +3462,21 @@ void SceneViewController::SchedulePipelinePreWarm()
     }
     GameEngine::EngineCore::GetInstance().GetJobSystem().Submit(std::move(preWarm));
 }
+
+namespace
+{
+Rendering::RenderGraph::RGTexture ImportSceneTarget(Rendering::RenderGraph::RGFrame& frame, uint64_t windowId,
+                                                  std::string_view panePrefix, std::string_view suffix,
+                                                  const Rendering::TextureDesc& desc)
+{
+    // Preserve the full pane prefix. Truncating a pool key can alias two views.
+    constexpr size_t kWindowDigits = std::numeric_limits<uint64_t>::digits10 + 1;
+    auto name = frame.AllocateArrayForOverwrite<char>(
+        sizeof("Editor.W..") + kWindowDigits + panePrefix.size() + suffix.size());
+    *std::format_to(name.data(), "Editor.W{}.{}.{}", windowId, panePrefix, suffix) = '\0';
+    return frame.ImportPersistentTexture(name.data(), desc);
+}
+} // namespace
 
 bool SceneViewController::DeclareTargetsRG(Rendering::RenderGraph::RGFrame& frame, uint32_t width,
                                             uint32_t height, uint64_t windowId,
@@ -3784,7 +3759,7 @@ bool SceneViewController::DeclareTargetsRG(Rendering::RenderGraph::RGFrame& fram
                 // Extraction writes this view's fog list again every frame, so an emptied list
                 // lasts only while the switches keep the fog off.
                 if (fogOff && localFogVolumes.size() != extractedFogVolumes.size())
-                    rs->Views().SetViewVolumetricFogVolumesOverride(m_ViewId, std::move(localFogVolumes));
+                    rs->Views().SetViewVolumetricFogVolumesOverride(m_ViewId, localFogVolumes);
                 // Fixed: pin the Scene View to the Fixed EV100 instead of leaving a
                 // metered/stale scale. This override is authoritative for
                 // the view, so exposure is set here rather than via the clobbered camera path.
@@ -3844,8 +3819,6 @@ bool SceneViewController::DeclareTargetsRG(Rendering::RenderGraph::RGFrame& fram
     // Pool imports — window-namespaced names (the persistent pool keyspace is
     // global; "SceneView.Color" would collide across windows). A resize is
     // just a new desc: the pool reallocs and the old physical defer-destroys.
-    const std::string baseName =
-        "Editor.W" + std::to_string(windowId) + "." + m_RenderNamePrefix;
     Rendering::TextureDesc colorDesc{};
     colorDesc.width = w;
     colorDesc.height = h;
@@ -3863,7 +3836,7 @@ bool SceneViewController::DeclareTargetsRG(Rendering::RenderGraph::RGFrame& fram
     colorDesc.debugName = "Editor.SceneView.Color";
 
     // TransferSrc: viewport picking reads depth back through
-    // CopyTextureSubresourceToBuffer.
+    // CopyTextureSubresourceToBuffer, and the occlusion pyramid copies it (HZBBuildNode).
     Rendering::TextureDesc depthDesc = colorDesc;
     depthDesc.format = static_cast<uint32_t>(TextureFormat::D32_FLOAT);
     depthDesc.usage = static_cast<uint32_t>(Rendering::TextureUsage::DepthStencil) |
@@ -3871,17 +3844,15 @@ bool SceneViewController::DeclareTargetsRG(Rendering::RenderGraph::RGFrame& fram
                       static_cast<uint32_t>(Rendering::TextureUsage::TransferSrc);
     depthDesc.debugName = "Editor.SceneView.Depth";
 
-    const Rendering::RenderGraph::RGTexture color =
-        frame.ImportPersistentTexture((baseName + ".Color").c_str(), colorDesc);
-    const Rendering::RenderGraph::RGTexture depth =
-        frame.ImportPersistentTexture((baseName + ".Depth").c_str(), depthDesc);
+    const auto color = ImportSceneTarget(frame, windowId, m_RenderNamePrefix, "Color", colorDesc);
+    const auto depth = ImportSceneTarget(frame, windowId, m_RenderNamePrefix, "Depth", depthDesc);
     Rendering::RenderGraph::RGTexture resolve{};
     if (samples > 1)
     {
         Rendering::TextureDesc resolveDesc = colorDesc;
         resolveDesc.sampleCount = 1;
         resolveDesc.debugName = "Editor.SceneView.Resolve";
-        resolve = frame.ImportPersistentTexture((baseName + ".Resolve").c_str(), resolveDesc);
+        resolve = ImportSceneTarget(frame, windowId, m_RenderNamePrefix, "Resolve", resolveDesc);
     }
 
     outTargets.View = m_ViewId;

@@ -1,12 +1,18 @@
 #include <gtest/gtest.h>
 
+#include "CBTTerrain/CBTLayout.h"
+#include "CBTTerrainECS/CBTWaterPlane.h"
 #include "Engine/Rendering/RenderOrigin.h"
+#include "Mathematics/Angle.h"
+#include "Mathematics/HalfFloat.h"
+#include "Mathematics/MatrixOps.h"
 #include "Mathematics/WorldPosition.h"
 #include "Ocean/OceanAnchor.h"
 #include "Ocean/OceanClipSim.h"
 #include "Ocean/OceanRenderFeature.h"
 #include "Ocean/OceanSplineRaster.h"
 #include "Ocean/OceanTypes.h"
+#include "Ocean/OceanWaterMaterial.h"
 #include "Rendering/Common/Utils.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
@@ -108,6 +114,10 @@ class OceanCascadeLayoutTest : public ::testing::Test
         if (!m_Device)
             return;
         m_Device->WaitForIdle();
+        if (m_FoamSet.IsValid())
+            m_Device->DestroyDescriptorSet(m_FoamSet);
+        if (m_FoamOutput.IsValid())
+            m_Device->DestroyTexture(m_FoamOutput);
         if (m_View.IsValid())
             m_Device->DestroyTextureView(m_View);
         if (m_Texture.IsValid())
@@ -284,6 +294,8 @@ class OceanCascadeLayoutTest : public ::testing::Test
 
     std::unique_ptr<IDevice> m_Device;
     std::vector<BufferHandle> m_Buffers;
+    DescriptorSetHandle m_FoamSet{};
+    TextureHandle m_FoamOutput{};
     TextureHandle m_Texture{};
     TextureViewHandle m_View{};
     SamplerHandle m_Sampler{};
@@ -317,6 +329,84 @@ void ExpectSameWorldOrigins(const OceanCascadeLayoutGPU& stored, const OceanAnch
 }
 
 } // namespace
+
+// A 9x9 field leaves one live column and row in the last 8x8 groups. Their
+// neighbors outside the output still supply displacement for the difference.
+TEST_F(OceanCascadeLayoutTest, FoamBreaksOnBothSidesOfAPartialWorkgroupBoundary)
+{
+    constexpr uint32_t extent = 9;
+    const auto bytes = LoadProbe("ocean_foam_sim.comp.spv");
+    ASSERT_FALSE(bytes.empty());
+    DescriptorSetDesc set{};
+    set.layout.bindings = {ComputeBinding(0, DescriptorType::UniformBuffer),
+                           ComputeBinding(1, DescriptorType::CombinedImageSampler),
+                           ComputeBinding(2, DescriptorType::CombinedImageSampler),
+                           ComputeBinding(3, DescriptorType::StorageImage),
+                           ComputeBinding(4, DescriptorType::CombinedImageSampler),
+                           ComputeBinding(5, DescriptorType::CombinedImageSampler),
+                           ComputeBinding(6, DescriptorType::CombinedImageSampler)};
+    ComputePipelineDesc desc{};
+    desc.ComputeShader = std::make_shared<const std::vector<uint8_t>>(bytes);
+    desc.DescriptorSetLayouts.push_back(m_Device->InternDescriptorSetLayout(set.layout));
+    const auto pipeline = m_Device->GetOrCreateComputePipeline(m_Device->InternComputePipeline(desc));
+    ASSERT_TRUE(pipeline.IsValid());
+
+    // The input snaps six meters east of the output. Only columns 7 and 8
+    // straddle the step from +2 to -2 meters of X displacement.
+    ASSERT_NO_FATAL_FAILURE(CreateProbeTexture({2.0f, 2.0f, -2.0f, -2.0f}));
+    OceanFoamParamsGPU params{};
+    params.Resolution = extent;
+    params.LodCount = 1;
+    params.DeltaTime = 1.0f;
+    params.ShapeRespectShallowAttenuation = 0.0f;
+    params.CombinedDisplacementAvailable = 1;
+    params.Cascade = ProbeLayout(0.0f);
+    params.CombineCascade = ProbeLayout(6.0f);
+    const auto uniform = MakeBuffer(sizeof(params), BufferUsage::Uniform, &params);
+    ASSERT_TRUE(uniform.IsValid());
+    const auto readback = m_Device->CreateReadbackBuffer(extent * extent * 4u * sizeof(uint16_t));
+    ASSERT_TRUE(readback.IsValid());
+    m_Buffers.push_back(readback);
+    TextureDesc output{};
+    output.width = output.height = extent;
+    output.format = static_cast<uint32_t>(TextureFormat::R16G16B16A16_FLOAT);
+    output.flags = TextureCreateFlags::ForceArrayView;
+    output.usage = static_cast<uint32_t>(TextureUsage::UnorderedAccess | TextureUsage::TransferSrc);
+    m_FoamOutput = m_Device->CreateTexture(output);
+    ASSERT_TRUE(m_FoamOutput.IsValid());
+    m_FoamSet = m_Device->CreateDescriptorSet(set);
+    ASSERT_TRUE(m_FoamSet.IsValid());
+    m_Device->UpdateBufferBinding(m_FoamSet, 0, uniform, 0, sizeof(params));
+    for (const uint32_t slot : {1u, 2u, 4u, 5u, 6u})
+        m_Device->UpdateCombinedImageSamplerBinding(m_FoamSet, slot, m_View, m_Sampler);
+    m_Device->UpdateStorageImageBinding(m_FoamSet, 3, m_FoamOutput);
+
+    auto command = m_Device->CreateCommandList(IDevice::QueueType::Graphics);
+    command->Begin();
+    command->Barrier(ResourceBarrier::CreateTextureBarrier(m_FoamOutput, ResourceState::Undefined,
+                                                           ResourceState::UnorderedAccess));
+    command->SetPipeline(pipeline);
+    command->BindDescriptorSet(0, m_FoamSet, pipeline);
+    command->Dispatch(2, 2, 1);
+    command->Barrier(ResourceBarrier::CreateTextureBarrier(m_FoamOutput, ResourceState::UnorderedAccess,
+                                                           ResourceState::CopySource));
+    command->CopyTextureToBuffer(m_FoamOutput, readback, extent, extent);
+    command->End();
+    m_Device->ExecuteCommandLists({command.get()});
+    m_Device->WaitForIdle();
+    const auto* texels = static_cast<const uint16_t*>(m_Device->MapBuffer(readback));
+    ASSERT_NE(texels, nullptr);
+    for (uint32_t y = 0; y < extent; ++y)
+        for (uint32_t x = 0; x < extent; ++x)
+        {
+            // Jacobian = 1 + (-2 - 2) / 2 = -1 at the fold. One second
+            // deposits 1 + 0.35 there and zero on the flat part.
+            const float expected = x >= 7u ? 1.35f : 0.0f;
+            const float foam = Mathematics::HalfToFloat(texels[(y * extent + x) * 4u]);
+            EXPECT_NEAR(foam, expected, 0.001f) << "x=" << x << " y=" << y;
+        }
+    m_Device->UnmapBuffer(readback);
+}
 
 // The clip cascade and the foam cascade snap to the camera on different frames,
 // so when only the camera moves the foam layout can differ from the layout the
@@ -801,4 +891,309 @@ TEST_F(OceanCascadeLayoutTest, TheWaveMaskLayoutOfAViewIsInTheViewsSector)
     ASSERT_NE(std::memcmp(&inView, &inWorld, sizeof(OceanCascadeLayoutGPU)), 0);
     const OceanCascadeLayoutGPU got = feature.GetWaveMaskLayoutForView(camera);
     EXPECT_EQ(std::memcmp(&got, &inView, sizeof(OceanCascadeLayoutGPU)), 0);
+}
+
+namespace
+{
+// The ocean of the seabed cover tests: a fog that hides the seabed, refraction, and a dynamic-wave clamp of 3 m.
+OceanParamsGPU SeabedCoverParams()
+{
+    OceanParamsGPU params{};
+    params.DepthFogDensity = {0.4f, 0.3f, 0.35f};
+    params.RefractionStrength = 0.5f;
+    params.DynWavesDisplacementClamp = 3.0f;
+    return params;
+}
+
+// A camera at (eyeX, eyeY, 0), over the sea level 0, that looks 20 degrees down at the sea along +Z.
+Rendering::CameraData SeabedCoverCamera(float eyeY = 100.0f, float eyeX = 0.0f)
+{
+    Rendering::CameraData camera{};
+    camera.proj = Mathematics::MakePerspectiveLH_ZO_ReverseZ(Mathematics::ToRadians(60.0f), 16.0f / 9.0f, 0.1f,
+                                                             1000.0f);
+    const Mathematics::Vector3 eye(eyeX, eyeY, 0.0f);
+    camera.view = Mathematics::MakeLookAtLH(eye, eye + Mathematics::Vector3(0.0f, -0.34f, 0.94f),
+                                            Mathematics::Vector3(0.0f, 1.0f, 0.0f));
+    Engine::Renderer::SetCameraEye(camera, Mathematics::WorldPosition{double(eyeX), double(eyeY), 0.0});
+    return camera;
+}
+} // namespace
+
+// The seabed cover takes the clearest water of the ocean and its materials (least fog density, largest refraction
+// strength), as an ocean authored with it gives. Moving dynamic waves lower the floor by their clamp, and it holds
+// when they stop; quiescent ones, which the surface does not draw, leave it. A volume or an exclusion that breaks the
+// surface leaves no cover.
+TEST_F(OceanCascadeLayoutTest, SeabedCoverTakesTheClearestWaterAndNoCoverWhereTheSurfaceBreaks)
+{
+    OceanRenderFeature feature;
+    ASSERT_TRUE(feature.Initialize(m_Device.get()));
+    ASSERT_TRUE(feature.IsDynWavesReady());
+    const OceanParamsGPU params = SeabedCoverParams();
+    feature.SetParams(params);
+    feature.SetHasOcean(true);
+
+    const Rendering::CameraData camera = SeabedCoverCamera();
+    const OceanSeabedCover plain = feature.GetSeabedCover(camera, 0.1f);
+    ASSERT_GT(plain.HiddenPathM, 0.0f);
+
+    OceanWaterMaterialGPU material{};
+    material.Fog = Mathematics::Vector4(0.9f, 0.1f, 0.9f, 1.5f);
+    feature.SetWaterMaterials({material});
+    const OceanSeabedCover blended = feature.GetSeabedCover(camera, 0.1f);
+    feature.SetWaterMaterials({});
+    OceanParamsGPU clearest = params;
+    clearest.DepthFogDensity = {0.4f, 0.1f, 0.35f};
+    clearest.RefractionStrength = 1.5f;
+    feature.SetParams(clearest);
+    const OceanSeabedCover authored = feature.GetSeabedCover(camera, 0.1f);
+    feature.SetParams(params);
+    EXPECT_GT(blended.HiddenPathM, plain.HiddenPathM);
+    EXPECT_EQ(blended.HiddenPathM, authored.HiddenPathM);
+    EXPECT_EQ(blended.FaintPathM, authored.FaintPathM);
+    EXPECT_EQ(blended.RefractionReach, authored.RefractionReach);
+    EXPECT_NEAR(blended.RefractionReach, plain.RefractionReach * 3.0f, 1e-6f);
+
+    feature.SetDynWavesEnabled(true);
+    ASSERT_TRUE(feature.GetDynWaves().IsQuiescent());
+    EXPECT_EQ(feature.GetSeabedCover(camera, 0.1f).SurfaceFloorY, plain.SurfaceFloorY) << "quiescent dynamic waves";
+    const OceanWaveImpulseGPU impulse{Mathematics::Vector4(0.0f, 0.0f, 2.0f, 1.0f)};
+    feature.GetDynWaves().SetFrameInputs(&impulse, 1u, 1.0f, 0.0f, 0.016f);
+    EXPECT_EQ(feature.GetSeabedCover(camera, 0.1f).SurfaceFloorY, plain.SurfaceFloorY - 3.0f);
+    feature.SetDynWavesEnabled(false);
+    EXPECT_EQ(feature.GetSeabedCover(camera, 0.1f).SurfaceFloorY, plain.SurfaceFloorY - 3.0f) << "the floor holds";
+
+    const OceanRenderFeature::UnderwaterVolumeBox box{Mathematics::Vector3(0.0f, -5.0f, 50.0f),
+                                                      Mathematics::Vector3(10.0f, 5.0f, 10.0f)};
+    feature.SetUnderwaterVolumes({box});
+    EXPECT_EQ(feature.GetSeabedCover(camera, 0.1f).HiddenPathM, 0.0f) << "an underwater volume";
+    feature.SetUnderwaterVolumes({});
+    feature.SetUnderwaterExclusionVolumes({box});
+    EXPECT_EQ(feature.GetSeabedCover(camera, 0.1f).HiddenPathM, 0.0f) << "an exclusion";
+    feature.SetUnderwaterExclusionVolumes({});
+    EXPECT_EQ(feature.GetSeabedCover(camera, 0.1f).HiddenPathM, plain.HiddenPathM);
+}
+
+// An ocean that covers the seabed from SeabedCoverCamera() until a test breaks, reshapes or raises its surface.
+class OceanSeabedCoverTest : public OceanCascadeLayoutTest
+{
+  protected:
+    void SetUp() override
+    {
+        OceanCascadeLayoutTest::SetUp();
+        if (IsSkipped())
+            return;
+        ASSERT_TRUE(m_Feature.Initialize(m_Device.get()));
+        m_Feature.SetParams(SeabedCoverParams());
+        m_Feature.SetHasOcean(true);
+        ASSERT_GT(HiddenPathM(), 0.0f);
+    }
+
+    float HiddenPathM() const { return m_Feature.GetSeabedCover(m_Camera, 0.1f).HiddenPathM; }
+
+    OceanRenderFeature m_Feature;
+    const Rendering::CameraData m_Camera = SeabedCoverCamera();
+};
+
+// A clip source cuts a hole in the surface, where the far plane would show through a culled seabed: no cover. The
+// clip with no source keeps it.
+TEST_F(OceanSeabedCoverTest, NoCoverWhereAClipSourceCutsTheSurface)
+{
+    m_Feature.SetClipEnabled(true);
+    ASSERT_TRUE(m_Feature.IsClipReady());
+    EXPECT_GT(HiddenPathM(), 0.0f) << "the clip with no source";
+    OceanClipSourceGPU hole{};
+    hole.OriginExtent = Mathematics::Vector4(0.0f, 50.0f, 10.0f, 10.0f);
+    m_Feature.GetClip().SetSources(&hole, 1u);
+    EXPECT_EQ(HiddenPathM(), 0.0f);
+}
+
+// Water bodies that confine the surface leave open ground between them: no cover. Bodies that do not confine it keep it.
+TEST_F(OceanSeabedCoverTest, NoCoverWhereWaterBodiesConfineTheSurface)
+{
+    OceanRenderFeature::WaterBodyBox body{};
+    body.CenterXZ = Mathematics::Vector2(0.0f, 50.0f);
+    body.HalfExtentXZ = Mathematics::Vector2(20.0f, 20.0f);
+    m_Feature.SetWaterBodies({body}, false);
+    EXPECT_GT(HiddenPathM(), 0.0f) << "a body that does not confine the surface";
+    m_Feature.SetWaterBodies({body}, true);
+    EXPECT_EQ(HiddenPathM(), 0.0f);
+}
+
+// An underwater volume polygon confines the underwater look to a bounded body: no cover.
+TEST_F(OceanSeabedCoverTest, NoCoverWhereAnUnderwaterVolumePolygonBoundsTheWater)
+{
+    OceanRenderFeature::UnderwaterVolumePolygon polygon{};
+    polygon.SurfaceY = 0.0f;
+    polygon.Depth = 10.0f;
+    polygon.PointCount = 3u;
+    polygon.PointsXZ[0] = Mathematics::Vector2(-10.0f, 40.0f);
+    polygon.PointsXZ[1] = Mathematics::Vector2(10.0f, 40.0f);
+    polygon.PointsXZ[2] = Mathematics::Vector2(0.0f, 60.0f);
+    m_Feature.SetUnderwaterVolumePolygons({polygon});
+    EXPECT_EQ(HiddenPathM(), 0.0f);
+}
+
+// A height or animated-wave input moves the surface past the wave bound: no cover. Another family keeps it.
+TEST_F(OceanSeabedCoverTest, NoCoverWhereAnInputMovesTheSurfaceHeight)
+{
+    OceanInputDrawPacket input{};
+    input.CenterZ = 50.0f;
+    input.ExtentX = 20.0f;
+    input.ExtentZ = 20.0f;
+    input.Family = OceanInputFamily::Clip;
+    m_Feature.SetTypedInputPackets({input});
+    EXPECT_GT(HiddenPathM(), 0.0f) << "a clip input";
+    for (const OceanInputFamily family : {OceanInputFamily::Height, OceanInputFamily::AnimatedWaves})
+    {
+        input.Family = family;
+        m_Feature.SetTypedInputPackets({input});
+        EXPECT_EQ(HiddenPathM(), 0.0f) << static_cast<int>(family);
+    }
+}
+
+// A spline ribbon with an underwater volume bounds the water under it: no cover. A ribbon with surface only keeps it.
+TEST_F(OceanSeabedCoverTest, NoCoverWhereASplineRibbonHasAnUnderwaterVolume)
+{
+    OceanRibbonTriangleGPU ribbon{};
+    ribbon.A[0] = -5.0f;
+    ribbon.A[1] = 45.0f;
+    ribbon.B[0] = 5.0f;
+    ribbon.B[1] = 45.0f;
+    ribbon.C[0] = 0.0f;
+    ribbon.C[1] = 55.0f;
+    ribbon.Meta[0] = 16u;
+    m_Feature.GetSplineRaster().SetTriangles({ribbon});
+    EXPECT_GT(HiddenPathM(), 0.0f) << "a surface ribbon";
+    ribbon.Meta[0] = 16u | 32u;
+    m_Feature.GetSplineRaster().SetTriangles({ribbon});
+    ASSERT_TRUE(m_Feature.GetSplineRaster().HasUnderwater());
+    EXPECT_EQ(HiddenPathM(), 0.0f);
+}
+
+// Under a linear fog with an automatic end, the end follows the blended density of a water material, which no least
+// density bounds: no cover. A material dense in one channel ends the fog at 4 m, where it shows 30 percent of the
+// seabed, but the least densities end it at 23 m, past the faint path. An authored end keeps the cover.
+TEST_F(OceanSeabedCoverTest, NoCoverWhereAWaterMaterialMovesAnAutomaticFogEnd)
+{
+    OceanParamsGPU params = SeabedCoverParams();
+    params.DepthFogFalloffMode = 1.0f;
+    params.DepthFogEndDistance = 200.0f;
+    m_Feature.SetParams(params);
+    OceanWaterMaterialGPU material{};
+    material.Fog = Mathematics::Vector4(0.3f, 0.3f, 2.0f, 0.5f);
+    m_Feature.SetWaterMaterials({material});
+    EXPECT_GT(m_Feature.GetSeabedCover(m_Camera, 0.1f).FaintPathM, 0.0f) << "an authored end";
+    params.DepthFogEndDistance = 0.0f;
+    m_Feature.SetParams(params);
+    EXPECT_EQ(m_Feature.GetSeabedCover(m_Camera, 0.1f).FaintPathM, 0.0f);
+}
+
+namespace
+{
+// A live sea of one Gerstner wave 4 m high and 60 m long, along +X, with dynamic waves that are on and quiescent.
+OceanParamsGPU LiveSeaParams()
+{
+    OceanParamsGPU params = SeabedCoverParams();
+    params.GerstnerWaveCount = 1u;
+    params.Waves[0].Amplitude = 4.0f;
+    params.Waves[0].Wavelength = 60.0f;
+    params.Time = 2.0f;
+    return params;
+}
+
+// The X of the lowest and the highest surface along the wave, sampled each meter.
+void FindTroughAndCrest(const OceanRenderFeature& feature, float& troughX, float& crestX)
+{
+    float lowest = 1.0e30f;
+    float highest = -1.0e30f;
+    for (int32 x = 0; x < 60; ++x)
+    {
+        const float height = feature.SampleSurfaceForRendering(Mathematics::WorldPosition{double(x), 0.0, 0.0}).Height;
+        if (height < lowest)
+        {
+            lowest = height;
+            troughX = float(x);
+        }
+        if (height > highest)
+        {
+            highest = height;
+            crestX = float(x);
+        }
+    }
+}
+} // namespace
+
+// The eye takes the crest under it and its near plane, not the bound of the whole sea (4 m, which an eye needs 6 m
+// over the sea level to clear): over a trough, an eye 5 m over the sea level keeps the cover and an eye 2 m over it
+// gets none; over the crest, an eye 5 m over the sea level gets none.
+TEST_F(OceanSeabedCoverTest, AnEyeOverALiveSeaKeepsTheCoverAboveTheCrestUnderIt)
+{
+    m_Feature.SetParams(LiveSeaParams());
+    m_Feature.SetDynWavesEnabled(true);
+    float troughX = 0.0f;
+    float crestX = 0.0f;
+    FindTroughAndCrest(m_Feature, troughX, crestX);
+    const OceanSeabedCover overTrough = m_Feature.GetSeabedCover(SeabedCoverCamera(5.0f, troughX), 0.1f);
+    EXPECT_GT(overTrough.HiddenPathM, 0.0f);
+    EXPECT_EQ(overTrough.SurfaceFloorY, -4.0f);
+    EXPECT_EQ(m_Feature.GetSeabedCover(SeabedCoverCamera(2.0f, troughX), 0.1f).HiddenPathM, 0.0f);
+    EXPECT_EQ(m_Feature.GetSeabedCover(SeabedCoverCamera(5.0f, crestX), 0.1f).HiddenPathM, 0.0f);
+}
+
+// An eye with no cover (2 m over the trough of the live sea) keeps the terrain's rule for an eye over a calm sea: the
+// seabed its visible depth under the sea level coarsens, so the eye draws no more seabed than with no cover at all.
+// The eye 5 m over the trough coarsens the seabed past its cover's faint path.
+TEST_F(OceanSeabedCoverTest, AnEyeWithNoCoverCoarsensTheSeabedPastItsVisibleDepth)
+{
+    m_Feature.SetParams(LiveSeaParams());
+    m_Feature.SetDynWavesEnabled(true);
+    float troughX = 0.0f;
+    float crestX = 0.0f;
+    FindTroughAndCrest(m_Feature, troughX, crestX);
+    const OceanParamsGPU params = m_Feature.GetParams();
+    const float visibleDepthM = OceanSeabedVisibleDepthM(params);
+    ASSERT_GT(visibleDepthM, CBTTerrain::kCBTWaterShoreSlackM);
+
+    const OceanSeabedCover none = m_Feature.GetSeabedCover(SeabedCoverCamera(2.0f, troughX), 0.1f);
+    ASSERT_EQ(none.FaintPathM, 0.0f);
+    const CBTTerrainECS::CBTWaterPlane calm = CBTTerrainECS::ResolveOceanWaterPlane(params.SeaLevel, visibleDepthM, none);
+    EXPECT_EQ(calm.SurfaceY, params.SeaLevel);
+    EXPECT_EQ(calm.MarginM, 0.0f) << "opaque: every box past the shore depth coarsens";
+    EXPECT_EQ(calm.ShoreDepthM, visibleDepthM);
+    EXPECT_EQ(calm.OpaqueDepthM, visibleDepthM);
+    EXPECT_EQ(calm.SubmergedCoarsen, CBTTerrainECS::kCBTSubmergedCoarsen);
+
+    const OceanSeabedCover cover = m_Feature.GetSeabedCover(SeabedCoverCamera(5.0f, troughX), 0.1f);
+    ASSERT_GT(cover.FaintPathM, 0.0f);
+    const CBTTerrainECS::CBTWaterPlane covered =
+        CBTTerrainECS::ResolveOceanWaterPlane(params.SeaLevel, visibleDepthM, cover);
+    EXPECT_EQ(covered.SurfaceY, cover.SurfaceFloorY);
+    EXPECT_EQ(covered.MarginM, cover.FaintPathM);
+    EXPECT_EQ(covered.ShoreDepthM, CBTTerrain::kCBTWaterShoreSlackM);
+    // The seabed past the visible depth under the sea level coarsens on every ray, as with no cover.
+    ASSERT_LT(params.SeaLevel - cover.SurfaceFloorY, visibleDepthM - CBTTerrain::kCBTWaterShoreSlackM);
+    EXPECT_NEAR(covered.SurfaceY - covered.OpaqueDepthM, params.SeaLevel - visibleDepthM, 1.0e-3f);
+    EXPECT_EQ(covered.SubmergedCoarsen, CBTTerrainECS::kCBTSubmergedCoarsen);
+    // The faint path counts each ray that a refracted read can take (CBT_WaterCoarsensBox).
+    ASSERT_GT(cover.RefractionReach, 0.0f);
+    EXPECT_EQ(covered.RefractionReach, cover.RefractionReach);
+    // The camera's axis drops 0.34 a meter and its vertical field is 60 degrees: its lowest ray drops 0.34 + 0.94 x
+    // tan 30 degrees a meter of eye depth, and no read lands on seabed nearer than its drop over that.
+    EXPECT_NEAR(cover.SteepestRayDrop, 0.8831f, 1.0e-3f);
+    EXPECT_EQ(covered.SteepestRayDrop, cover.SteepestRayDrop);
+}
+
+// Moving dynamic waves rise past what the readback under the eye shows: the eye takes the bound of the whole sea, and
+// one 5 m over a trough gets no cover.
+TEST_F(OceanSeabedCoverTest, AnEyeOverMovingDynamicWavesTakesTheWholeSeasBound)
+{
+    m_Feature.SetParams(LiveSeaParams());
+    m_Feature.SetDynWavesEnabled(true);
+    float troughX = 0.0f;
+    float crestX = 0.0f;
+    FindTroughAndCrest(m_Feature, troughX, crestX);
+    const OceanWaveImpulseGPU impulse{Mathematics::Vector4(0.0f, 0.0f, 2.0f, 1.0f)};
+    m_Feature.GetDynWaves().SetFrameInputs(&impulse, 1u, 1.0f, 0.0f, 0.016f);
+    ASSERT_FALSE(m_Feature.GetDynWaves().IsQuiescent());
+    EXPECT_EQ(m_Feature.GetSeabedCover(SeabedCoverCamera(5.0f, troughX), 0.1f).HiddenPathM, 0.0f);
 }

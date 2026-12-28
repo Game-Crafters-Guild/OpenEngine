@@ -49,6 +49,10 @@ namespace AIECS
 {
 class AiProgramLoader;
 }
+namespace Ocean
+{
+class OceanRenderFeature;
+}
 namespace Scene
 {
 class PrefabLibrary;
@@ -67,6 +71,7 @@ namespace GameEngine
 namespace Rendering
 {
 class IDevice;
+class MeshGPURegistry;
 }
 } // namespace GameEngine
 // Forward declare RenderingLoop to avoid heavy includes
@@ -203,6 +208,8 @@ class EngineCore
      * no frame loop (ApplicationConfig::StandaloneHosted): the caller is the only thread.
      */
     bool IsStandaloneHosted() const { return m_StandaloneHosted.load(std::memory_order_acquire); }
+    /// True when the engine was initialized with ApplicationConfig::Headless = true.
+    bool IsHeadless() const { return m_Headless.load(std::memory_order_acquire); }
 
     /// What a request to reach the main thread got.
     enum class MainThreadPost : uint8
@@ -290,10 +297,18 @@ class EngineCore
      *
      * Precondition: the pool exists only between Initialize and Shutdown.
      * Callers that can run without an initialized engine (standalone test
-     * hosts) must check IsInitialized() before calling — dereferencing the
-     * returned reference from an uninitialized engine is undefined behavior.
+     * hosts) use FindJobSystem() instead — dereferencing the returned
+     * reference from an uninitialized engine is undefined behavior.
      */
     JobSystem::WorkStealingThreadPool& GetJobSystem() { return *m_JobSystem; }
+
+    /**
+     * @brief The job system while the engine is initialized, else null.
+     *
+     * For code that also runs without an initialized engine (standalone test
+     * hosts); it runs its work on the calling thread when this is null.
+     */
+    JobSystem::WorkStealingThreadPool* FindJobSystem() { return IsInitialized() ? m_JobSystem.get() : nullptr; }
 
     /**
      * @brief The "Engine startup" channel (cap 2) on the job system's blocking
@@ -313,6 +328,9 @@ class EngineCore
      * outside Initialize and Shutdown.
      */
     FileSystem::FileReadQueue* GetFileReadQueue() { return m_FileReadQueue.get(); }
+    /// The blocking channel "Video encode" (cap 1) that movie recorders write on. It lives from the job system's
+    /// start to its shutdown: finish or destroy every recorder before the engine shuts down.
+    JobSystem::JobChannel& GetVideoEncodeChannel() { return *m_VideoEncodeChannel; }
 
     // Native C++ user-script hot-reload manager. Null until EngineCore::Initialize runs.
     // The editor uses it to point the watcher at a project and surface build results.
@@ -355,11 +373,12 @@ class EngineCore
     void SetInputSystem(Input::InputSystem* input) { m_InputSystem = input; }
     Input::InputSystem* GetInputSystem() const { return m_InputSystem; }
 
-    // Runtime input for gameplay code. In the editor, a separate InputSystem
+    // Runtime input for gameplay code, which reads it with Input::Script
+    // (Input/InputScriptApi.h). In the editor, a separate InputSystem
     // that only receives events when the game view is focused. Falls back to
     // the main InputSystem when no runtime input is set (Player builds).
-    // Thread safety: must only be called from the main thread (window input
-    // callbacks, Update tick, and shutdown are all main-thread).
+    // Thread safety: set it on the main thread while no system runs. Read it
+    // there or in a system's update.
     void SetRuntimeInput(Input::InputSystem* input) { m_RuntimeInput = input; }
     Input::InputSystem* GetRuntimeInput() const { return m_RuntimeInput ? m_RuntimeInput : m_InputSystem; }
 
@@ -393,13 +412,18 @@ class EngineCore
      */
     static EngineCore& GetInstance();
 
-    /// Enable the engine-owned rendering loop and its shared system schedule. A null `renderServices` (a headless host)
-    /// runs every system with no render work, so terrain height (no terrain collider), ocean buoyancy and the skeleton
-    /// binding of scene-loaded skinned meshes are missing. A `renderServices` with no device also runs every system.
+    /// Enable the engine-owned rendering loop and its shared system schedule. A null `renderServices`
+    /// runs the schedule headlessly: CPU terrain pages, deterministic ocean, CPU animation, and CPU
+    /// spline recipes run against a device-free mesh registry without GPU passes.
     bool EnableRenderingLoop(Engine::Renderer::RenderServices* renderServices);
     void DisableRenderingLoop();
     // Non-owning access to the RenderServices instance currently driving the engine-managed rendering loop (if enabled).
     Engine::Renderer::RenderServices* GetRenderServices() const { return m_RenderServices; }
+    // Active mesh registry: RenderServices' registry when a renderer is attached, or the
+    // engine-owned CPU-only registry when the rendering loop runs headlessly (nullptr if disabled).
+    Rendering::MeshGPURegistry* GetMeshRegistry() const;
+    /// Drains model GUIDs invalidated since the last frame while the headless mesh registry is active.
+    std::vector<GUID> TakeHeadlessModelsInvalidated();
     /// The owners of loading work report it here; a game asks it if the scene is ready to
     /// show (docs/scripting/scene-ready-to-show.mdx). Lives as long as the engine instance.
     SceneLoadTracker& GetSceneLoadTracker() { return *m_SceneLoadTracker; }
@@ -439,10 +463,6 @@ class EngineCore
     // Access to the engine-managed rendering loop (nullptr if not enabled).
     Engine::Renderer::RenderingLoop* GetRenderingLoop() const;
 
-    // invalidates pipeline variants on shader/material reload.
-    void EnableRenderingHotReload(Rendering::IDevice& device);
-    void DisableRenderingHotReload();
-
   private:
     // The schedule tests add the module systems through EngineCoreScheduleTestAccess.
     friend struct ::GameEngine::EngineCoreScheduleTestAccess;
@@ -452,7 +472,10 @@ class EngineCore
     // navigation, the spatial grid, wind and AI. EnableRenderingLoop adds the plugins after them.
     static void AddModuleSystemsToSchedule(ECS::SystemScheduleBuilder& schedule,
                                            Engine::Renderer::RenderServices* renderServices,
-                                           Audio::AudioSystem* audioSystem);
+                                           Audio::AudioSystem* audioSystem,
+                                           Rendering::MeshGPURegistry* headlessMeshRegistry,
+                                           Ocean::OceanRenderFeature* headlessOceanFeature);
+    void ResetHeadlessRuntimeState();
 
     // Points the terrain service's height page stores at this run's location (the
     // build's terrain containers, the project workspace's .Cache, or none). Called when
@@ -483,6 +506,7 @@ class EngineCore
     // The thread of the most recent Initialize(); default id before the first one.
     std::atomic<std::thread::id> m_MainThreadId{};
     std::atomic<bool> m_StandaloneHosted{false};
+    std::atomic<bool> m_Headless{false};
 
     // The post gate: whether a request from any thread may reach m_ScriptManager's
     // main-thread queue. Every Initialize() sets it under the mutex: Live once it constructed
@@ -524,7 +548,9 @@ class EngineCore
     UniquePtr<SceneLoadTracker> m_SceneLoadTracker;
     UniquePtr<SceneLoader> m_SceneLoader; // reports to m_SceneLoadTracker
     UniquePtr<Settings::PlayerSettings> m_PlayerSettings;
-    // Engine-managed rendering loop state
+    struct HeadlessRuntimeState;
+    // Declared before m_RenderingLoop so rendering systems detach before headless registries destroy.
+    UniquePtr<HeadlessRuntimeState> m_HeadlessState;
     UniquePtr<Engine::Renderer::RenderingLoop> m_RenderingLoop;
     bool m_RenderingLoopEnabled = false;
     // Non-owning pointer to RenderServices used by the rendering loop.
@@ -545,6 +571,7 @@ class EngineCore
     // job system, destroyed by Shutdown (and a failed Initialize) before it.
     UniquePtr<JobSystem::JobChannel> m_StartupChannel;
     UniquePtr<FileSystem::FileReadQueue> m_FileReadQueue; // after m_JobSystem, reset before it
+    UniquePtr<JobSystem::JobChannel> m_VideoEncodeChannel; // after m_JobSystem, reset before it
     // SetStartupJobsHook's hook: called once by the next Initialize, then cleared.
     std::function<void(JobSystem::JobChannel&)> m_StartupJobsHook;
 
@@ -559,9 +586,6 @@ class EngineCore
 
     // ECS primary world (Phase 1 façade target)
     UniquePtr<ECS::World> m_PrimaryWorld;
-
-    // Hot-reload bridge registration state
-    uint32_t m_ShaderHotReloadHandle = 0; // 0 = not registered
 
     // Singleton instance
     static EngineCore* s_Instance;

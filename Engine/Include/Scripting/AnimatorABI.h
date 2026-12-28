@@ -38,6 +38,12 @@ GE_API GE_Result GE_CDECL GE_Animator_StopOnEntity(GE_Handle worldHandle, GE_ECS
 // A non-finite time is ignored and returns GE_Result_InvalidArg.
 // Each refused request logs the submitted value and entity id.
 GE_API GE_Result GE_CDECL GE_Animator_SeekOnEntity(GE_Handle worldHandle, GE_ECS_Entity entityId, float timeSeconds);
+// The clip time in seconds that `entityId` plays now: of its AnimatorRef or HumanoidRetargeterComponent, else of the
+// first part in the pose subtree of its Animator. Computed from the playback clock at each call. Main thread only; a
+// refusal leaves *outTimeSeconds 0 and the fix in GE_GetLastScriptError.
+GE_API GE_Result GE_CDECL GE_Animator_GetTimeOnEntity(GE_Handle worldHandle,
+                                                      GE_ECS_Entity entityId,
+                                                      float* outTimeSeconds);
 
 GE_API GE_Result GE_CDECL GE_Animator_PlayGraphOnEntity(GE_Handle worldHandle,
                                                         GE_ECS_Entity entityId,
@@ -96,6 +102,23 @@ GE_API GE_Result GE_CDECL GE_Animator_PollEventsOnEntity(GE_Handle worldHandle,
                                                          GE_AnimationEventRecord* records,
                                                          int32_t recordCapacity,
                                                          int32_t* outCount);
+
+// The world pose of a bone: the position in world meters, then the rotation as x, y, z, w. No scale. 40 bytes; managed
+// code mirrors the layout (BonePose).
+typedef struct GE_BonePose
+{
+    double position[3];
+    float rotation[4];
+} GE_BonePose;
+
+// The world pose of the bone with the key boneKeyUtf8 (as BoneSocket.BoneName holds it) on `characterId`, from the last
+// animation update. Only a bone that a BoneSocket watches answers; any other is GE_Result_NotFound. Main thread only;
+// a refusal leaves *outPose zero and the fix in GE_GetLastScriptError.
+GE_API GE_Result GE_CDECL GE_Animator_GetBoneWorldTransformOnEntity(GE_Handle worldHandle,
+                                                                    GE_ECS_Entity characterId,
+                                                                    const char* boneKeyUtf8,
+                                                                    uint32_t boneKeyLength,
+                                                                    GE_BonePose* outPose);
 
 #ifdef __cplusplus
 } // extern "C"

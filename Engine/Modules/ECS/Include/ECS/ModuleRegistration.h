@@ -1,6 +1,6 @@
 #pragma once
 
-// ModuleRegistration — the process-wide "which module DLL is registering right
+// ModuleRegistration — the per-thread "which module DLL is registering right
 // now" stamp (C12 module-reload protocol).
 //
 // NativeScriptManager::LoadModule brackets a module's registrars (static init
@@ -9,8 +9,9 @@
 // plugins, scene schemas, schedule registrations) can attribute its entries to
 // the owning module and its load GENERATION. The attribution powers three
 // things:
-//   - load-abort purge: a DLL unmapped after a failed handshake had already run
-//     its registrars; its entries must be dropped before the image goes away,
+//   - module purge: a DLL unmapped after a failed handshake had already run its
+//     registrars; its entries must be dropped before the image goes away. The
+//     entries of a module of another project are dropped too,
 //   - reload reconcile: a re-registration from a NEWER generation of the same
 //     module replaces the older generation's entry (handler/system/schema code
 //     must come from the newest mapped image),
@@ -18,8 +19,8 @@
 //     registry holds an entry stamped with an older generation of it.
 //
 // Registrations made outside a bracket (engine static init, tests) carry the
-// empty stamp — never purged, never counted stale. Main thread only, matching
-// the registries themselves.
+// empty stamp — never purged, never counted stale. Each thread has its own
+// stamp: a registration on a thread that opened no bracket carries the empty one.
 
 #include <cstdint>
 #include <string>
@@ -56,7 +57,8 @@ void ClearActiveRegistrationModule();
 const ModuleRegistrationStamp& GetActiveRegistrationModule();
 
 // Stamps the registrations made while it lives with {moduleId, generation},
-// and puts back the stamp that was active before it. Main thread only.
+// and puts back the stamp that was active before it. It stamps only the
+// registrations of the thread that opened it.
 class ActiveRegistrationModuleScope
 {
 public:
@@ -72,6 +74,14 @@ private:
 // The module id that the managed (C#) side's component registrations carry. No native module has
 // this id, so no native purge, reconcile or unload count selects them.
 inline constexpr std::string_view kManagedModuleId = "<managed>";
+
+// The number of the current load of the C# assemblies, the Generation of the stamp above. The script host begins a load
+// before each swap; the swap registers every C# component that lives on, so a component of an older load is replaced.
+void BeginManagedLoad();
+std::uint64_t GetManagedLoad();
+
+// Takes back the number of a load whose swap did not start: the components of the load before it live on.
+void CancelManagedLoad();
 
 } // namespace ECS
 } // namespace GameEngine

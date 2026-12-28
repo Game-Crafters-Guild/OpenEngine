@@ -22,9 +22,9 @@
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/Pipeline/PipelineTypes.h"
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
+#include "SharedHeadlessDevice.h"
 
 #include "StorageImageLayoutHelper.h"
-#include "TestDeviceHelper.h"
 
 #include <algorithm>
 #include <bit>
@@ -82,12 +82,12 @@ struct HzbParityCase
 std::unique_ptr<IDevice> CreateParityDevice(GraphicsAPI api)
 {
     if (api == GraphicsAPI::Vulkan)
-        return CreateVulkanDeviceFast();
+        return MakeHeadlessDevice();
     DeviceDesc desc{};
     desc.preferredAPI = api;
     desc.enableSwapchain = false;
-    std::unique_ptr<IDevice> device = DeviceFactory::CreateDevice(desc);
-    if (!device || !device->Initialize(desc) || device->GetAPI() != api)
+    std::unique_ptr<IDevice> device = CreateTestDevice(desc);
+    if (!device || device->GetAPI() != api)
         return nullptr;
     return device;
 }

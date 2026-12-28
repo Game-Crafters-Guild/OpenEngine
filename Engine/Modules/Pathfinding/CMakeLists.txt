@@ -10,7 +10,11 @@ add_library(Pathfinding OBJECT
     Source/AStarSolverPool.cpp
     Source/HexGridHelpers.cpp
     Source/DetourNavMap.cpp
+    Source/GroundDetail/NavGroundTriangles.cpp
+    Source/GroundDetail/NavPolygonGroundDetail.cpp
+    Source/GroundDetail/NavTileGroundDetail.cpp
     Source/NavSurfaceFile.cpp
+    Source/CrowdBypassSearch.cpp
     Source/ObstacleAvoidance.cpp
     Source/NavigationWorld.cpp
     Source/PathSmoother.cpp
@@ -74,6 +78,8 @@ if(BUILD_TESTING)
         Tests/NavigationWorldTests.cpp
         Tests/DetourNavMapTests.cpp
         Tests/DetourNavMapChartTests.cpp
+        Tests/DetourNavMapGroundHeightTests.cpp
+        Tests/CrowdBypassSearchTests.cpp
         Tests/NavSurfaceFileTests.cpp
         Tests/PathSmootherTests.cpp
     )
@@ -91,13 +97,34 @@ if(BUILD_TESTING)
         GTest::gtest_main
     )
     target_include_directories(PathfindingTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Source)
-    # The chart tests hold raw Detour polygon references.
+    # The chart tests hold raw Detour polygon references; the ground height tests bake a mesh; CrowdBypassSearch.h
+    # includes Detour.
     if(GE_PATHFINDING_BACKEND_DETOUR)
         target_link_libraries(PathfindingTests PRIVATE RecastNavigation::Detour)
     else()
-        set_source_files_properties(Tests/DetourNavMapChartTests.cpp PROPERTIES HEADER_FILE_ONLY ON)
+        set_source_files_properties(Tests/DetourNavMapChartTests.cpp Tests/DetourNavMapGroundHeightTests.cpp
+            Tests/CrowdBypassSearchTests.cpp PROPERTIES HEADER_FILE_ONLY ON)
     endif()
     ge_set_output_tests(PathfindingTests)
     ge_stage_runtime_dependencies(PathfindingTests)
     add_test(NAME PathfindingTests COMMAND PathfindingTests)
+
+    # NavigationBench: the crowd step and the tile bake on flat and on rolling ground. A Release bench, built only by
+    # name; no ctest entry.
+    if(GE_PATHFINDING_BACKEND_DETOUR)
+        add_executable(NavigationBench EXCLUDE_FROM_ALL Tests/NavigationBench.cpp)
+        target_link_libraries(NavigationBench PRIVATE
+            Pathfinding
+            Logger
+            JobSystem
+            Memory
+            AssetCore
+            FileSystemObjects
+            RecastNavigation::Detour
+            GTest::gtest
+            GTest::gtest_main
+        )
+        ge_set_output_tests(NavigationBench)
+        ge_stage_runtime_dependencies(NavigationBench)
+    endif()
 endif()

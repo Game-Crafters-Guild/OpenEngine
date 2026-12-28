@@ -7,6 +7,7 @@
 #include "Core/Time.h"
 #include "Core/CpuProfiler.h"
 #include "Engine/Rendering/IRenderFeature.h"
+#include "Engine/Rendering/DepthDrawPlanCache.h"
 
 #include "Core/DebugMetrics.h"
 #include "Engine/Rendering/Material.h"
@@ -95,7 +96,7 @@ constexpr float kScrollAnimationPeriodSeconds = 1000.0f;
 
 } // namespace
 
-// Shader animation is part of the captured frame, so it reads the engine frame
+// Shader animation is part of the captured frame, so it reads the engine's animation
 // clock rather than wall time (movie capture uses a fixed recording delta, and
 // backpressure can stall rendering beyond one frame — wall time would make wind
 // jump between adjacent recorded frames). Derived from the process-global
@@ -175,14 +176,6 @@ RenderServices::PipelineOutputRG RenderServices::GetPipelineOutputRG(
                : ::GameEngine::UI::UITextureSpace::DisplayLinearSdr();
 }
 
-void RenderServices::AddFrameMover(uint32_t instanceIndex, Rendering::MeshGPUHandle meshHandle,
-                                   uint32_t skinPaletteOffset, uint32_t prevSkinPaletteOffset)
-{
-    std::lock_guard lock(m_FrameMoversMutex);
-    m_FrameMovers.push_back(
-        {instanceIndex, meshHandle, skinPaletteOffset, prevSkinPaletteOffset});
-}
-
 void RenderServices::AddFrameMovers(std::span<const FrameMoverRecord> movers)
 {
     if (movers.empty())
@@ -212,6 +205,8 @@ void RenderServices::BeginWorldDrawFrame()
     // read as unset) and resets each view's WorldPassKeywords. CONTRACT: this function runs once per app frame, never
     // from the per-window BuildFrameGraph, where window 1 would reset window 0's per-frame view state mid-frame.
     m_ViewRegistry.BeginFrame();
+    // The plan slots age before any declaration acquires them for this frame.
+    m_DepthDrawPlans->BeginFrame(m_Device ? m_Device->GetDeviceRebuildGeneration() : 0u);
 
     // The previous app frame's indirect-count passes become the reading. The draw attribution
     // switch also asks for the tally.
@@ -248,8 +243,8 @@ void RenderServices::BeginWorldDrawFrame()
     // frame serial, so last frame's per-view marks read as unset, and resets each
     // view's WorldPassKeywords.
 
-    // Run deferred asset invalidations first: evictions queue rebinds that
-    // the upload flush below then services in the same frame.
+    // Run deferred asset invalidations first: evictions queue rebinds, and reloaded textures
+    // queue re-uploads, that the upload flush below then services in the same frame.
     DrainPendingAssetInvalidations();
     m_Textures->FlushPendingUploads();
 
@@ -275,13 +270,19 @@ void RenderServices::BeginWorldDrawFrame()
     m_ShadowCasterChanges.CloseAll();
     for (auto& [worldId, lights] : m_WorldLights)
         lights.clear();
-    m_WorldPostProcess.clear();
+    // A world that published local fog volumes last frame keeps its list's storage for this frame. An empty
+    // list goes, so the list of a destroyed world goes at the second frame start.
+    m_WorldVolumetricFogVolumes.EraseIf([](uint64, const auto& volumes) { return volumes.empty(); });
+    for (auto& [worldId, volumes] : m_WorldVolumetricFogVolumes)
+        volumes.clear();
+    m_WorldPostProcess.Clear();
     // Cleared with the other per-world extraction state so destroyed worlds
     // (thumbnail/preview churn) can't accumulate entries; every live world's
     // extraction republishes before probes read it later the same frame.
     m_WorldRenderContentDigests.Clear();
-    m_WorldVolumetricFogVolumes.Clear();
-    m_WorldShadowSettings.clear();
+    m_WorldShadowSettings.Clear();
+    m_WorldWinds.Clear();
+    m_WorldWaterLights.Clear();
     m_WorldDrawBuilder.BeginFrame();
 
     // Advance the MeshGPURegistry frame counter so its bucket pools'

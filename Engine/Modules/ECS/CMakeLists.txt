@@ -17,10 +17,21 @@ set(ECS_SOURCES
     Source/Component/ComponentFieldRegistry.cpp
     Source/Component/ComponentFactory.cpp
     Source/Component/ComponentLayoutReloadMigrator.cpp
+    Source/Component/OwnedFieldTable.cpp
+    Source/Component/SceneKeys.cpp
+    Source/Component/ComponentLayoutHistory.h
+    Source/Component/StoredComponentBytes.cpp
     Source/BlobComponent.cpp
     Source/CachedQuery.cpp
+    Source/KeptSceneDataSnapshot.cpp
+    Source/KeptSceneDataSnapshot.h
+    Source/KnownParents.cpp
+    Source/KnownParents.h
+    Source/WorldSnapshotEnvelope.cpp
+    Source/WorldSnapshotEnvelope.h
     Source/UnresolvedComponentStore.cpp
     Source/OrderedHandleSet.cpp
+    Source/StampAudit.cpp
     Source/SystemWaveTrace.cpp
     Source/SimulationClock.cpp
     Source/SimulationClockScriptApi.cpp
@@ -47,6 +58,10 @@ set(ECS_HEADERS
     Include/ECS/Component/ComponentFieldRegistry.h
     Include/ECS/Component/ComponentFactory.h
     Include/ECS/Component/ComponentLayoutReloadMigrator.h
+    Include/ECS/Component/OwnedFieldTable.h
+    Include/ECS/Component/SceneKeys.h
+    Include/ECS/Component/SnapshotComponents.h
+    Include/ECS/Component/StoredComponentBytes.h
     Include/ECS/Component/ComponentBase.h
     Include/ECS/BlobComponent.h
     Include/ECS/CachedQuery.h
@@ -56,6 +71,8 @@ set(ECS_HEADERS
     Include/ECS/AutoRegistration.h
     Include/ECS/ECSTemplates.h
     Include/ECS/Systems.h
+    Include/ECS/RateSchedule.h
+    Include/ECS/StampAudit.h
     Include/ECS/SystemWaveTrace.h
     Include/ECS/SimulationClock.h
     Include/ECS/SimulationClockScriptApi.h

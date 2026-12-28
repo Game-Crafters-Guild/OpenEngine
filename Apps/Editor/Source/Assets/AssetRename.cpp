@@ -3,18 +3,22 @@
 #include "AssetCore/AssetTypes.h"
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
+#include "FileSystem/FileIdentity.h"
 #include "FileSystem/FileSystem.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <nlohmann/json.hpp>
 
 #include <array>
 #include <cctype>
-#include <fstream>
 #include <functional>
+#include <optional>
 #include <string_view>
 #include <system_error>
+#include <utility>
 
 namespace GameEngine::Editor
 {
@@ -25,32 +29,17 @@ namespace
 constexpr std::size_t kMaxFileNameBytes = 255;
 constexpr std::string_view kForbiddenNameChars = "/\\:*?\"<>|";
 
-// Names no Windows volume accepts, with or without an extension.
-constexpr std::array<std::string_view, 22> kWindowsReservedNames = {
-    "CON", "PRN", "AUX", "NUL",
-    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-};
-
 bool IsShaderPath(const std::filesystem::path& path)
 {
-    return GetAssetTypeFromExtension(path.extension().string()) == AssetType::Shader;
+    return GetAssetTypeFromExtension(PathToUtf8(path.extension())) == AssetType::Shader;
 }
 
 bool FilenameMatches(const std::string& reference, const std::string& filename)
 {
     if (reference.empty())
         return false;
-    return ToLowerAscii(std::filesystem::path(reference).filename().string()) == ToLowerAscii(filename);
-}
-
-bool ReadFile(const std::filesystem::path& path, std::string& out)
-{
-    std::ifstream in(path, std::ios::binary);
-    if (!in.is_open())
-        return false;
-    out.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    return true;
+    const std::optional<std::filesystem::path> path = PathFromUtf8IfValid(reference);
+    return path && ToLowerAscii(PathToUtf8(path->filename())) == ToLowerAscii(filename);
 }
 
 // What a rename keeps after the edited name: a file's extension; nothing for a folder, whose
@@ -58,7 +47,7 @@ bool ReadFile(const std::filesystem::path& path, std::string& out)
 std::string KeptSuffix(const std::filesystem::path& path)
 {
     std::error_code ec;
-    return std::filesystem::is_directory(path, ec) ? std::string{} : path.extension().string();
+    return std::filesystem::is_directory(path, ec) ? std::string{} : PathToUtf8(path.extension());
 }
 
 } // namespace
@@ -66,48 +55,53 @@ std::string KeptSuffix(const std::filesystem::path& path)
 std::string AssetRenameEditableName(const std::filesystem::path& path)
 {
     std::error_code ec;
-    return std::filesystem::is_directory(path, ec) ? path.filename().string() : path.stem().string();
+    return std::filesystem::is_directory(path, ec) ? PathToUtf8(path.filename()) : PathToUtf8(path.stem());
+}
+
+std::string DescribeAssetNameProblem(const std::string& name, std::string_view extension)
+{
+    if (name.empty())
+        return "Name can't be empty";
+
+    const bool allSpace = TrimWhitespaceView(name).empty();
+    if (allSpace)
+        return "Name can't be only spaces";
+
+    for (const char c : name)
+    {
+        if (IsControlCharacter(c))
+            return "Name can't contain control characters";
+        if (kForbiddenNameChars.find(c) != std::string_view::npos)
+            return "Name can't contain any of / \\ : * ? \" < > |";
+    }
+
+    if (name.front() == '.')
+        return "Name can't start with a dot";
+    if (std::isspace(static_cast<unsigned char>(name.front())))
+        return "Name can't start with a space";
+    if (name.back() == '.' || std::isspace(static_cast<unsigned char>(name.back())))
+        return "Name can't end with a space or a dot";
+
+    // The end is checked above, so what is left is the name of a device, such as "CON" or "con.v2".
+    if (IsWindowsSpecialPathPart(name))
+        return "'" + name + "' is a reserved name on Windows";
+
+    if (name.size() + extension.size() > kMaxFileNameBytes)
+        return "Name is too long";
+    if (!PathFromUtf8IfValid(name))
+        return "Name has characters that can't be read. Type the name again.";
+    return {};
 }
 
 AssetRenameValidation ValidateAssetRename(const std::string& newName, const std::filesystem::path& currentPath)
 {
-    if (newName.empty())
-        return {false, "Name can't be empty"};
-
-    const bool allSpace = TrimWhitespaceView(newName).empty();
-    if (allSpace)
-        return {false, "Name can't be only spaces"};
-
-    for (unsigned char c : newName)
-    {
-        if (std::iscntrl(c))
-            return {false, "Name can't contain control characters"};
-        if (kForbiddenNameChars.find(static_cast<char>(c)) != std::string_view::npos)
-            return {false, "Name can't contain any of / \\ : * ? \" < > |"};
-    }
-
-    if (newName.front() == '.')
-        return {false, "Name can't start with a dot"};
-    if (std::isspace(static_cast<unsigned char>(newName.front())))
-        return {false, "Name can't start with a space"};
-    if (newName.back() == '.' || std::isspace(static_cast<unsigned char>(newName.back())))
-        return {false, "Name can't end with a space or a dot"};
-
-    const std::string upper = ToUpperAscii(newName);
-    for (std::string_view reserved : kWindowsReservedNames)
-    {
-        if (upper == reserved)
-            return {false, "'" + newName + "' is a reserved name on Windows"};
-    }
-
     const std::string extension = KeptSuffix(currentPath);
-    if (newName.size() + extension.size() > kMaxFileNameBytes)
-        return {false, "Name is too long"};
+    if (std::string problem = DescribeAssetNameProblem(newName, extension); !problem.empty())
+        return {false, std::move(problem)};
 
-    const std::filesystem::path target = currentPath.parent_path() / (newName + extension);
-    std::error_code ec;
-    if (std::filesystem::exists(target, ec) && !std::filesystem::equivalent(target, currentPath, ec))
-        return {false, "'" + target.filename().string() + "' already exists here. Choose another name."};
+    const std::filesystem::path target = currentPath.parent_path() / PathFromUtf8(newName + extension);
+    if (FileSystem::RenameWouldReplace(currentPath, target))
+        return {false, "'" + PathToUtf8(target.filename()) + "' already exists here. Choose another name."};
 
     if (IsShaderPath(currentPath))
     {
@@ -115,10 +109,9 @@ AssetRenameValidation ValidateAssetRename(const std::string& newName, const std:
         if (!companion.empty())
         {
             const std::filesystem::path companionTarget =
-                companion.parent_path() / (newName + companion.extension().string());
-            if (std::filesystem::exists(companionTarget, ec) &&
-                !std::filesystem::equivalent(companionTarget, companion, ec))
-                return {false, "'" + companionTarget.filename().string() + "' already exists here. Choose another name."};
+                companion.parent_path() / PathFromUtf8(newName + PathToUtf8(companion.extension()));
+            if (FileSystem::RenameWouldReplace(companion, companionTarget))
+                return {false, "'" + PathToUtf8(companionTarget.filename()) + "' already exists here. Choose another name."};
         }
     }
 
@@ -130,13 +123,11 @@ std::filesystem::path FindPairedSurfaceShaderMaterial(const std::filesystem::pat
     if (shaderPath.empty() || !IsShaderPath(shaderPath))
         return {};
 
-    const std::filesystem::path candidate = shaderPath.parent_path() / (shaderPath.stem().string() + ".material");
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(candidate, ec))
-        return {};
+    std::filesystem::path candidate = shaderPath.parent_path() / shaderPath.stem();
+    candidate += ".material";
 
     std::string text;
-    if (!ReadFile(candidate, text))
+    if (!ReadFileTextShared(candidate, text))
         return {};
 
     const nlohmann::json doc = nlohmann::json::parse(text, nullptr, /*allow_exceptions=*/false);
@@ -144,29 +135,29 @@ std::filesystem::path FindPairedSurfaceShaderMaterial(const std::filesystem::pat
         return {};
 
     const std::string surfaceShader = doc.value("surfaceShader", std::string());
-    return FilenameMatches(surfaceShader, shaderPath.filename().string()) ? candidate : std::filesystem::path{};
+    return FilenameMatches(surfaceShader, PathToUtf8(shaderPath.filename())) ? candidate : std::filesystem::path{};
 }
 
 namespace
 {
 
 // Applies `edit` to the material document and writes it back; false when the file is
-// unreadable, not a JSON object, `edit` declined to change it, or the write fails. A failed
-// write keeps the file as it was.
+// unreadable, not a JSON object, `edit` declined to change it, or the write fails. False for a
+// link too: its document is the one of its target.
 bool RewriteMaterialDocument(const std::filesystem::path& materialPath,
                              const std::function<bool(nlohmann::json&)>& edit)
 {
     std::string text;
-    if (!ReadFile(materialPath, text))
+    if (FileSystem::IsLink(materialPath) || !ReadFileTextShared(materialPath, text))
         return false;
 
     nlohmann::json doc = nlohmann::json::parse(text, nullptr, /*allow_exceptions=*/false);
     if (!doc.is_object() || !edit(doc))
         return false;
 
-    if (!FileSystem::ReplaceFileContents(materialPath, doc.dump(2) + "\n"))
+    if (std::string reason; !FileSystem::ReplaceFileContents(materialPath, doc.dump(2) + "\n", &reason))
     {
-        Logger::Log::Warning("AssetRename: cannot rewrite '{}'. It is unchanged.", materialPath.string());
+        Logger::Log::Warning("AssetRename: cannot rewrite '{}': {}", PathToUtf8(materialPath), reason);
         return false;
     }
     return true;
@@ -199,9 +190,9 @@ bool RewriteMaterialShaderReferences(const std::filesystem::path& materialPath,
             const std::string current = doc.value(reference.PathKey, std::string());
             if (!FilenameMatches(current, oldShaderFilename))
                 continue;
-            std::filesystem::path path(current);
-            path.replace_filename(newShaderFilename);
-            doc[reference.PathKey] = path.generic_string();
+            std::filesystem::path path = PathFromUtf8(current);
+            path.replace_filename(PathFromUtf8(newShaderFilename));
+            doc[reference.PathKey] = PathToUtf8(path);
             // The GUID was derived from the shader's old path: kept, it would name
             // whatever file next claims that path. The path carries the reference;
             // the next save refills the GUID from it.
@@ -229,13 +220,13 @@ AssetRenamePlan PlanAssetRename(const std::filesystem::path& currentPath, const 
 {
     AssetRenamePlan plan;
     plan.From = currentPath;
-    plan.To = currentPath.parent_path() / (newName + KeptSuffix(currentPath));
+    plan.To = currentPath.parent_path() / PathFromUtf8(newName + KeptSuffix(currentPath));
 
     const std::filesystem::path companion = FindPairedSurfaceShaderMaterial(currentPath);
     if (!companion.empty())
     {
         plan.CompanionFrom = companion;
-        plan.CompanionTo = companion.parent_path() / (newName + companion.extension().string());
+        plan.CompanionTo = companion.parent_path() / PathFromUtf8(newName + PathToUtf8(companion.extension()));
     }
     return plan;
 }

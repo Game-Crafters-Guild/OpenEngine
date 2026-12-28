@@ -22,6 +22,7 @@
 #include "Engine/Rendering/ShadowMapRenderFeature.h"
 
 #include "Engine/Rendering/CameraUtils.h"
+#include "Engine/Rendering/DirectionalShadowProjectSettings.h"
 #include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/ViewLodPolicy.h"
@@ -58,7 +59,10 @@ namespace
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kNearPlane = 0.1f;
 constexpr float kFarPlane = 1000.0f;
-constexpr uint32_t kResolution = 2048;
+// The cascade size of a feature that no settings reached: the size that the texel math of these tests reads.
+constexpr uint32_t kResolution = GameEngine::Rendering::DirectionalShadowProjectSettings::kDefaultResolution;
+// The golden hashes of CascadeFitBytes are of a fit at this size.
+constexpr uint32_t kGoldenHashResolution = 2048;
 
 // Overview-scale editor pose (matches the ElvenRealm gate-scene capture pose:
 // position ~[70, 9, 50], yaw 300, pitch -6).
@@ -748,7 +752,7 @@ TEST(CascadeFitLongRange, CascadeZeroFitsItsSplitUnderALongRangeProjection)
 
     ShadowMapRenderFeature feature;
     feature.SetFitFreezeEnabled(false);
-    feature.ApplyRuntimeShadowSettings(200.0f, 0.5f, 0.0001f, 0.02f);
+    feature.ApplyRuntimeShadowSettings(200.0f, 0.5f, 0.0001f, 0.02f, 0.1f);
     const ShadowMapRenderFeature::SceneBoundsRel scene{Vector3{-4000.0f, -50.0f, -4000.0f},
                                                        Vector3{4000.0f, 400.0f, 4000.0f}};
     const CascadeFrameData fd = feature.ComputeCascades(cam, nearPlane, farPlane, kLightDir.Normalize(),
@@ -791,7 +795,7 @@ TEST(CascadeFitWorldMagnitude, EmittedExtentsAreTranslationInvariant)
                 const OriginMagnitudePose& pose = kOriginLadder[p];
                 ShadowMapRenderFeature feature;
                 feature.SetFitFreezeEnabled(false);
-                feature.ApplyRuntimeShadowSettings(maxDist, 0.5f, 0.0001f, 0.02f);
+                feature.ApplyRuntimeShadowSettings(maxDist, 0.5f, 0.0001f, 0.02f, 0.1f);
                 const Rendering::CameraData cam =
                     MakeCameraAt(OverviewRotation(), pose.X, pose.Y, pose.Z, kNearPlane, farPlane);
                 const CascadeFrameData fd = feature.ComputeCascades(cam, kNearPlane, farPlane,
@@ -841,7 +845,7 @@ TEST(CascadeFitWorldMagnitude, SliceCornerErrorStaysSubMetreAtEarthRadius)
         const bool isControl = std::fabs(pose.X) < 1000.0;
         ShadowMapRenderFeature feature;
         feature.SetFitFreezeEnabled(false);
-        feature.ApplyRuntimeShadowSettings(200.0f, 0.5f, 0.0001f, 0.02f);
+        feature.ApplyRuntimeShadowSettings(200.0f, 0.5f, 0.0001f, 0.02f, 0.1f);
         const Rendering::CameraData cam =
             MakeCameraAt(OverviewRotation(), pose.X, pose.Y, pose.Z, kNearPlane, kPlanetFar);
         const CascadeFrameData fd =
@@ -937,7 +941,7 @@ TEST(CascadeFitWorldMagnitude, RelFitTexelStepStaysInputLimitedAtPlanetaryMagnit
             std::nextafterf(eyeMag, std::numeric_limits<float>::infinity()) - eyeMag);
         ShadowMapRenderFeature feature;
         feature.SetFitFreezeEnabled(false);
-        feature.ApplyRuntimeShadowSettings(200.0f, 0.5f, 0.0001f, 0.02f);
+        feature.ApplyRuntimeShadowSettings(200.0f, 0.5f, 0.0001f, 0.02f, 0.1f);
         const uint32_t vid = ++viewId;
         double maxStep[Renderer::kMaxShadowCascades] = {};
         uint32_t nonIntegralSteps[Renderer::kMaxShadowCascades] = {};
@@ -1033,7 +1037,7 @@ TEST(CascadeFitWorldMagnitude, EmittedFitContainsTrueSliceAtPlanetaryMagnitude)
             const float maxDist = 50.0f + static_cast<float>(step);
             ShadowMapRenderFeature feature;
             feature.SetFitFreezeEnabled(false);
-            feature.ApplyRuntimeShadowSettings(maxDist, 0.5f, 0.0001f, 0.02f);
+            feature.ApplyRuntimeShadowSettings(maxDist, 0.5f, 0.0001f, 0.02f, 0.1f);
             const Rendering::CameraData cam =
                 MakeCameraAt(OverviewRotation(), pose.X, pose.Y, pose.Z, kNearPlane, kPlanetFar);
             const CascadeFrameData fd =
@@ -1127,7 +1131,7 @@ TEST(CascadeFitWorldMagnitude, StaticReceiverTexelPhaseIsTranslationInvariant)
         {
             ShadowMapRenderFeature feature;
             feature.SetFitFreezeEnabled(false);
-            feature.ApplyRuntimeShadowSettings(200.0f, 0.5f, 0.0001f, 0.02f);
+            feature.ApplyRuntimeShadowSettings(200.0f, 0.5f, 0.0001f, 0.02f, 0.1f);
             const uint32_t vid = ++viewId;
 
             // Receivers fixed in WORLD space, taken from the ladder's first pose
@@ -1326,7 +1330,7 @@ TEST(CascadeSceneClamp, LowCameraFitStaysWithinSceneBounds)
     ShadowMapRenderFeature feature;
     const Vector3 lightDir = kLightDir.Normalize();
 
-    // Camera 0.5 m up, pitched down ~36 degrees — the reported repro shape.
+    // Camera 0.5 m up, pitched down ~36 degrees.
     const Vector3 pos{-2.0f, 0.5f, -2.0f};
     const Vector3 fwd = Vector3{0.45f, -0.58f, 0.68f}.Normalize();
     const Rendering::CameraData cam = MakeCamera(pos, fwd);
@@ -1433,6 +1437,286 @@ TEST(CascadeSceneClamp, ClampedFitHoldsStillUnderSubTexelCameraDrift)
     EXPECT_EQ(changes, 0u)
         << "cascade 0 refit on " << changes << " of 8 sub-texel camera steps — the reuse test is "
            "not applying the same clamp as the fit, so it rejects the frozen record every frame";
+}
+
+// Disjoint lateral scene bounds must leave the cascade slice at its own position instead of snapping onto the caster.
+TEST(CascadeSceneClamp, DisjointLateralSceneBoundsDoNotSnapCascadeOntoCaster)
+{
+    const Vector3 lightDir = kLightDir.Normalize();
+    const Matrix4x4 lightRot = ShadowMapRenderFeature::CascadeLightRotation(lightDir);
+    Rendering::CameraData farBlockCamera{};
+    const Vector3 eye{0.0f, 30.0f, -40.0f};
+    farBlockCamera.view = MakeLookAtLH(eye, eye + Vector3{0.0f, -20.0f, 80.0f}, Vector3{0.0f, 1.0f, 0.0f});
+    farBlockCamera.proj = MakePerspectiveLH_ZO_ReverseZ(0.9f, 16.0f / 9.0f, 0.5f, 400.0f);
+    farBlockCamera.viewProj = farBlockCamera.proj * farBlockCamera.view;
+    farBlockCamera.cameraPos = Vector4{eye.x, eye.y, eye.z, 1.0f};
+    const Rendering::CameraData cam = ::GameEngine::Tests::TestCameraWithEye(farBlockCamera);
+
+    // Direct bounds and sphere checks against a lateral box overlapping only in world Y.
+    Vector3 sliceCorners[8]{};
+    ShadowMapRenderFeature::ComputeExtendedSliceCornersWS(cam.viewProjRel, 0.5f, 400.0f, 0.5f, 26.3f, sliceCorners);
+    const ShadowMapRenderFeature::SceneBoundsRel farBlock{Vector3{-2008.0f, 0.0f, 5.0f},
+                                                          Vector3{-1992.0f, 12.0f, 15.0f}};
+
+    Vector3 unclampedMin{}, unclampedMax{};
+    Vector3 clampedMin{}, clampedMax{};
+    ShadowMapRenderFeature::ComputeClampedLightSpaceBounds(lightRot, sliceCorners, nullptr, unclampedMin, unclampedMax);
+    ShadowMapRenderFeature::ComputeClampedLightSpaceBounds(lightRot, sliceCorners, &farBlock, clampedMin, clampedMax);
+    EXPECT_FLOAT_EQ(clampedMin.x, unclampedMin.x);
+    EXPECT_FLOAT_EQ(clampedMax.x, unclampedMax.x);
+    EXPECT_FLOAT_EQ(clampedMin.y, unclampedMin.y);
+    EXPECT_FLOAT_EQ(clampedMax.y, unclampedMax.y);
+    EXPECT_FLOAT_EQ(clampedMin.z, unclampedMin.z);
+    EXPECT_FLOAT_EQ(clampedMax.z, unclampedMax.z);
+
+    float unclampedRadius = 0.0f, unclampedCenterX = 0.0f, unclampedCenterY = 0.0f;
+    float clampedRadius = 0.0f, clampedCenterX = 0.0f, clampedCenterY = 0.0f;
+    ShadowMapRenderFeature::ComputeClampedLightSpaceSphere(lightRot, sliceCorners, nullptr, unclampedRadius,
+                                                           unclampedCenterX, unclampedCenterY);
+    ShadowMapRenderFeature::ComputeClampedLightSpaceSphere(lightRot, sliceCorners, &farBlock, clampedRadius,
+                                                           clampedCenterX, clampedCenterY);
+    EXPECT_FLOAT_EQ(clampedRadius, unclampedRadius);
+    EXPECT_FLOAT_EQ(clampedCenterX, unclampedCenterX);
+    EXPECT_FLOAT_EQ(clampedCenterY, unclampedCenterY);
+
+    // Full cascade fit at 200 m range against both a 2000 m and a 200 m lateral caster, plus 100 m finiteness.
+    const ShadowMapRenderFeature::SceneBoundsRel casterAt200m{Vector3{-208.0f, 0.0f, 5.0f},
+                                                              Vector3{-192.0f, 12.0f, 15.0f}};
+    uint32_t nextViewId = 71u;
+    for (const float shadowDistance : {100.0f, 200.0f})
+    {
+        for (const auto& sceneBounds : {farBlock, casterAt200m})
+        {
+            ShadowMapRenderFeature feature;
+            feature.ApplyRuntimeShadowSettings(shadowDistance, 0.5f, 0.0001f, 0.02f, 0.1f);
+            const CascadeFrameData frame =
+                feature.ComputeCascades(cam, 0.5f, 400.0f, lightDir, nullptr, nextViewId++, &sceneBounds);
+            const float* matrixValues = frame.LightVP[0].Data();
+            for (int elementIndex = 0; elementIndex < 16; ++elementIndex)
+                EXPECT_TRUE(std::isfinite(matrixValues[elementIndex])) << "distance " << shadowDistance;
+
+            Vector4 planes[6]{};
+            ShadowMapRenderFeature::BuildCascadeCasterCullPlanes(frame.LightVPRel[0], planes);
+            const Vector3 center = (sceneBounds.Min + sceneBounds.Max) * 0.5f;
+            const Vector3 halfSize = (sceneBounds.Max - sceneBounds.Min) * 0.5f;
+            const float radius = halfSize.Length();
+            EXPECT_FALSE(Rendering::TestSphereFrustum(center, radius, planes))
+                << "distance " << shadowDistance << " caster min.x " << sceneBounds.Min.x;
+        }
+    }
+
+    // Diagonal slice whose world AABB overlaps the box while light-space XY stays disjoint.
+    const Matrix4x4 rotY45 = MakeRotationY(kPi * 0.25f);
+    Vector3 diagonalCorners[8]{};
+    for (int cornerIndex = 0; cornerIndex < 8; ++cornerIndex)
+    {
+        const float localX = (cornerIndex & 1) ? 0.5f : -0.5f;
+        const float localY = (cornerIndex & 2) ? 1.0f : -1.0f;
+        const float localZ = (cornerIndex & 4) ? 10.0f : -10.0f;
+        const Vector4 rotated = rotY45.Transform(Vector4{localX, localY, localZ, 1.0f});
+        diagonalCorners[cornerIndex] = Vector3{rotated.x, rotated.y, rotated.z};
+    }
+    const ShadowMapRenderFeature::SceneBoundsRel cornerBox{Vector3{-6.0f, -1.0f, 4.0f},
+                                                           Vector3{-4.0f, 1.0f, 6.0f}};
+    const Matrix4x4 invRotY45 = MakeRotationY(-kPi * 0.25f);
+    ShadowMapRenderFeature::ComputeClampedLightSpaceBounds(invRotY45, diagonalCorners, nullptr, unclampedMin,
+                                                           unclampedMax);
+    ShadowMapRenderFeature::ComputeClampedLightSpaceBounds(invRotY45, diagonalCorners, &cornerBox, clampedMin,
+                                                           clampedMax);
+    EXPECT_FLOAT_EQ(clampedMin.x, unclampedMin.x);
+    EXPECT_FLOAT_EQ(clampedMax.x, unclampedMax.x);
+}
+
+// An upstream caster on the sun side overlaps light-space XY and stays unculled while receivers remain inside [0, 1].
+TEST(CascadeSceneClamp, UpstreamSunSideCasterRemainsUnculled)
+{
+    ShadowMapRenderFeature feature;
+    feature.ApplyRuntimeShadowSettings(40.0f, 0.5f, 0.0001f, 0.02f, 0.1f);
+    const Vector3 sunDown{0.0f, -1.0f, 0.0f};
+    const Rendering::CameraData cam = MakeCamera(Vector3{0.0f, 2.0f, 0.0f}, Vector3{0.0f, 0.0f, 1.0f});
+    const ShadowMapRenderFeature::SceneBoundsRel upstreamCaster{Vector3{-2.0f, 7.0f, 1.0f},
+                                                                Vector3{2.0f, 11.0f, 5.0f}};
+
+    const CascadeFrameData frame =
+        feature.ComputeCascades(cam, kNearPlane, kFarPlane, sunDown, nullptr, 81u, &upstreamCaster);
+
+    Vector4 planes[6]{};
+    ShadowMapRenderFeature::BuildCascadeCasterCullPlanes(frame.LightVPRel[0], planes);
+    const Vector3 center = (upstreamCaster.Min + upstreamCaster.Max) * 0.5f;
+    const float radius = ((upstreamCaster.Max - upstreamCaster.Min) * 0.5f).Length();
+    EXPECT_TRUE(Rendering::TestSphereFrustum(center, radius, planes));
+
+    // A far upstream caster past the near back-extension still passes because plane 4 is retired.
+    EXPECT_TRUE(Rendering::TestSphereFrustum(Vector3{0.0f, 45.0f, 3.0f}, 3.0f, planes));
+
+    // A receiver inside cascade 0 stays inside reverse-Z clip depth [0, 1].
+    const Vector4 receiverClip = frame.LightVPRel[0].Transform(Vector4{0.0f, 0.0f, 3.0f, 1.0f});
+    const float receiverNdcZ = receiverClip.z / receiverClip.w;
+    EXPECT_GE(receiverNdcZ, 0.0f);
+    EXPECT_LE(receiverNdcZ, 1.0f);
+}
+
+// A downstream caster strictly behind the receiver slice away from the sun is excluded by the far plane.
+TEST(CascadeSceneClamp, DownstreamCasterBehindReceiverIsSkipped)
+{
+    ShadowMapRenderFeature feature;
+    feature.ApplyRuntimeShadowSettings(40.0f, 0.5f, 0.0001f, 0.02f, 0.1f);
+    const Vector3 sunDown{0.0f, -1.0f, 0.0f};
+    const Rendering::CameraData cam = MakeCamera(Vector3{0.0f, 20.0f, 0.0f}, Vector3{0.0f, 0.0f, 1.0f});
+    const ShadowMapRenderFeature::SceneBoundsRel downstreamCaster{Vector3{-2.0f, 0.0f, 1.0f},
+                                                                  Vector3{2.0f, 6.0f, 5.0f}};
+
+    const CascadeFrameData frame =
+        feature.ComputeCascades(cam, kNearPlane, kFarPlane, sunDown, nullptr, 82u, &downstreamCaster);
+
+    Vector4 planes[6]{};
+    ShadowMapRenderFeature::BuildCascadeCasterCullPlanes(frame.LightVPRel[0], planes);
+    const Vector3 center = (downstreamCaster.Min + downstreamCaster.Max) * 0.5f;
+    const float radius = ((downstreamCaster.Max - downstreamCaster.Min) * 0.5f).Length();
+    EXPECT_FALSE(Rendering::TestSphereFrustum(center, radius, planes));
+}
+
+// A diagonal slice whose world AABB overlaps an upstream-only caster stays unclamped when light-space Z is disjoint.
+// Without the upper light-space Z overlap check, clamping pulls outMaxLS.z onto the caster and clips receivers.
+TEST(CascadeSceneClamp, DiagonalSliceWithUpstreamOnlyCasterDoesNotClipReceivers)
+{
+    const Vector3 lightDir = Vector3{0.6f, -0.8f, 0.0f}.Normalize();
+    const Matrix4x4 lightRot = ShadowMapRenderFeature::CascadeLightRotation(lightDir);
+    const Vector3 diagonalCorners[8]{
+        Vector3{0.0f, 0.0f, 0.0f},  Vector3{1.0f, 0.0f, 0.0f},
+        Vector3{0.0f, 0.0f, 1.0f},  Vector3{1.0f, 0.0f, 1.0f},
+        Vector3{9.0f, 10.0f, 0.0f}, Vector3{10.0f, 10.0f, 0.0f},
+        Vector3{9.0f, 10.0f, 1.0f}, Vector3{10.0f, 10.0f, 1.0f},
+    };
+    const ShadowMapRenderFeature::SceneBoundsRel upstreamBox{Vector3{0.0f, 9.0f, 0.0f},
+                                                             Vector3{1.0f, 10.0f, 1.0f}};
+
+    Vector3 unclampedMin{}, unclampedMax{};
+    Vector3 clampedMin{}, clampedMax{};
+    ShadowMapRenderFeature::ComputeClampedLightSpaceBounds(lightRot, diagonalCorners, nullptr, unclampedMin,
+                                                           unclampedMax);
+    ShadowMapRenderFeature::ComputeClampedLightSpaceBounds(lightRot, diagonalCorners, &upstreamBox, clampedMin,
+                                                           clampedMax);
+    EXPECT_FLOAT_EQ(clampedMin.x, unclampedMin.x);
+    EXPECT_FLOAT_EQ(clampedMax.x, unclampedMax.x);
+    EXPECT_FLOAT_EQ(clampedMin.y, unclampedMin.y);
+    EXPECT_FLOAT_EQ(clampedMax.y, unclampedMax.y);
+    EXPECT_FLOAT_EQ(clampedMin.z, unclampedMin.z);
+    EXPECT_FLOAT_EQ(clampedMax.z, unclampedMax.z);
+
+    float unclampedRadius = 0.0f, unclampedCenterX = 0.0f, unclampedCenterY = 0.0f;
+    float clampedRadius = 0.0f, clampedCenterX = 0.0f, clampedCenterY = 0.0f;
+    ShadowMapRenderFeature::ComputeClampedLightSpaceSphere(lightRot, diagonalCorners, nullptr, unclampedRadius,
+                                                           unclampedCenterX, unclampedCenterY);
+    ShadowMapRenderFeature::ComputeClampedLightSpaceSphere(lightRot, diagonalCorners, &upstreamBox, clampedRadius,
+                                                           clampedCenterX, clampedCenterY);
+    EXPECT_FLOAT_EQ(clampedRadius, unclampedRadius);
+    EXPECT_FLOAT_EQ(clampedCenterX, unclampedCenterX);
+    EXPECT_FLOAT_EQ(clampedCenterY, unclampedCenterY);
+
+    // Full ComputeCascades check on a narrow diagonal view whose world AABB overlaps an upstream-only box.
+    Rendering::CameraData diagonalCamera{};
+    const Vector3 eye{0.5f, 0.5f, 0.5f};
+    const Vector3 target{9.5f, 10.5f, 0.5f};
+    diagonalCamera.view = MakeLookAtLH(eye, target, Vector3{0.0f, 0.0f, 1.0f});
+    diagonalCamera.proj = MakePerspectiveLH_ZO_ReverseZ(0.08f, 1.0f, 0.1f, 100.0f);
+    diagonalCamera.viewProj = diagonalCamera.proj * diagonalCamera.view;
+    diagonalCamera.cameraPos = Vector4{eye.x, eye.y, eye.z, 1.0f};
+    const Rendering::CameraData camera = ::GameEngine::Tests::TestCameraWithEye(diagonalCamera);
+
+    const ShadowMapRenderFeature::SceneBoundsRel cascade0Upstream{Vector3{0.4f, 4.5f, 0.2f},
+                                                                  Vector3{0.9f, 5.1f, 0.8f}};
+    ShadowMapRenderFeature feature;
+    feature.ApplyRuntimeShadowSettings(50.0f, 0.5f, 0.0001f, 0.02f, 0.1f);
+    const CascadeFrameData frame =
+        feature.ComputeCascades(camera, 0.1f, 100.0f, lightDir, nullptr, 83u, &cascade0Upstream);
+
+    const Vector3 forward = (target - eye).Normalize();
+    for (const float depth : {0.5f, 2.0f, 4.0f, 6.0f})
+    {
+        const Vector3 receiver = eye + forward * depth;
+        const Vector4 clip = frame.LightVPRel[0].Transform(Vector4{receiver.x, receiver.y, receiver.z, 1.0f});
+        const float ndcZ = clip.z / clip.w;
+        EXPECT_GE(ndcZ, 0.0f) << "receiver at depth " << depth << " clipped past far plane";
+        EXPECT_LE(ndcZ, 1.0f) << "receiver at depth " << depth << " clipped past near plane";
+    }
+}
+
+// Single-point contact, point bounds, and light-parallel edge contact fall back to unclamped bounds.
+// A flat horizontal ground plane keeps positive XY extent and still clamps below-ground corners.
+TEST(CascadeSceneClamp, CornerTouchAndPointSceneBoundsStayFiniteWhileFlatPlaneClamps)
+{
+    const Matrix4x4 identity = Matrix4x4::Identity();
+    Vector3 negativeCube[8]{};
+    for (int cornerIndex = 0; cornerIndex < 8; ++cornerIndex)
+    {
+        negativeCube[cornerIndex] = Vector3{(cornerIndex & 1) ? 0.0f : -10.0f,
+                                            (cornerIndex & 2) ? 0.0f : -10.0f,
+                                            (cornerIndex & 4) ? 0.0f : -10.0f};
+    }
+
+    // Single-corner touch at (0, 0, 0).
+    const ShadowMapRenderFeature::SceneBoundsRel cornerScene{Vector3{0.0f, 0.0f, 0.0f},
+                                                             Vector3{10.0f, 10.0f, 10.0f}};
+    Vector3 minLS{}, maxLS{};
+    ShadowMapRenderFeature::ComputeClampedLightSpaceBounds(identity, negativeCube, &cornerScene, minLS, maxLS);
+    EXPECT_FLOAT_EQ(minLS.x, -10.0f);
+    EXPECT_FLOAT_EQ(maxLS.x, 0.0f);
+    EXPECT_FLOAT_EQ(minLS.y, -10.0f);
+    EXPECT_FLOAT_EQ(maxLS.y, 0.0f);
+
+    float radius = 0.0f, centerX = 0.0f, centerY = 0.0f;
+    ShadowMapRenderFeature::ComputeClampedLightSpaceSphere(identity, negativeCube, &cornerScene, radius, centerX,
+                                                           centerY);
+    EXPECT_GT(radius, 0.0f);
+
+    // Zero-volume point scene bounds inside the slice.
+    const ShadowMapRenderFeature::SceneBoundsRel pointScene{Vector3{-2.0f, -2.0f, -2.0f},
+                                                            Vector3{-2.0f, -2.0f, -2.0f}};
+    ShadowMapRenderFeature::ComputeClampedLightSpaceBounds(identity, negativeCube, &pointScene, minLS, maxLS);
+    EXPECT_FLOAT_EQ(minLS.x, -10.0f);
+    EXPECT_FLOAT_EQ(maxLS.x, 0.0f);
+    ShadowMapRenderFeature::ComputeClampedLightSpaceSphere(identity, negativeCube, &pointScene, radius, centerX,
+                                                           centerY);
+    EXPECT_GT(radius, 0.0f);
+
+    // 1D edge contact parallel to light +Z collapses light-space XY to zero and falls back to unclamped bounds.
+    const ShadowMapRenderFeature::SceneBoundsRel edgeScene{Vector3{0.0f, 0.0f, -10.0f},
+                                                           Vector3{10.0f, 10.0f, 0.0f}};
+    ShadowMapRenderFeature::ComputeClampedLightSpaceBounds(identity, negativeCube, &edgeScene, minLS, maxLS);
+    EXPECT_FLOAT_EQ(minLS.x, -10.0f);
+    EXPECT_FLOAT_EQ(maxLS.x, 0.0f);
+
+    // Point scene inside cascade 0 still produces an all-finite LightVP.
+    ShadowMapRenderFeature feature;
+    const Rendering::CameraData cam = MakeCamera(Vector3{0.0f, 2.0f, 0.0f}, Vector3{0.0f, 0.0f, 1.0f});
+    const ShadowMapRenderFeature::SceneBoundsRel inViewPoint{Vector3{0.0f, 2.0f, 2.0f}, Vector3{0.0f, 2.0f, 2.0f}};
+    const CascadeFrameData frame =
+        feature.ComputeCascades(cam, kNearPlane, kFarPlane, kLightDir.Normalize(), nullptr, 84u, &inViewPoint);
+    const float* matrixValues = frame.LightVP[0].Data();
+    for (int elementIndex = 0; elementIndex < 16; ++elementIndex)
+        EXPECT_TRUE(std::isfinite(matrixValues[elementIndex])) << "element " << elementIndex;
+    EXPECT_GT(frame.OrthoHalfExtent[0], 0.0f);
+
+    // A flat horizontal ground plane (Min.y == Max.y) keeps positive XY extent and still clamps normally.
+    const ShadowMapRenderFeature::SceneBoundsRel flatGround{Vector3{-10.0f, 0.0f, -10.0f},
+                                                            Vector3{10.0f, 0.0f, 10.0f}};
+    Vector3 groundSlice[8]{};
+    for (int cornerIndex = 0; cornerIndex < 8; ++cornerIndex)
+    {
+        groundSlice[cornerIndex] = Vector3{(cornerIndex & 1) ? 4.0f : -4.0f,
+                                           (cornerIndex & 2) ? 2.0f : -30.0f,
+                                           (cornerIndex & 4) ? 4.0f : -4.0f};
+    }
+    ShadowMapRenderFeature::ComputeClampedLightSpaceBounds(identity, groundSlice, &flatGround, minLS, maxLS);
+    EXPECT_FLOAT_EQ(minLS.y, 0.0f);
+    EXPECT_FLOAT_EQ(maxLS.y, 0.0f);
+    EXPECT_FLOAT_EQ(minLS.x, -4.0f);
+    EXPECT_FLOAT_EQ(maxLS.x, 4.0f);
+    ShadowMapRenderFeature::ComputeClampedLightSpaceSphere(identity, groundSlice, &flatGround, radius, centerX,
+                                                           centerY);
+    EXPECT_GT(radius, 0.0f);
+    EXPECT_LT(radius, 6.0f);
 }
 
 // ── Shimmer attribution ─────────────────────────────────────────────────────
@@ -1681,7 +1965,7 @@ TEST(CascadeShimmerAttribution, SplitLambdaSetsTheNearFieldTexelSize)
     {
         ShadowMapRenderFeature feature;
         // Mirrors what a ShadowSettingsEffect volume would push at runtime.
-        feature.ApplyRuntimeShadowSettings(100.0f, lambda, 0.0001f, 0.02f);
+        feature.ApplyRuntimeShadowSettings(100.0f, lambda, 0.0001f, 0.02f, 0.1f);
         const CascadeFrameData fd = feature.ComputeCascades(MakeCamera(pos, fwd), kNearPlane,
                                                            kFarPlane, lightDir, nullptr, 1);
         ASSERT_GT(fd.NumCascades, 0u);
@@ -1861,7 +2145,7 @@ Vector3 GroundHit(const Vector3& pos, const Vector3& forward)
     return pos + forward * (-pos.y / forward.y);
 }
 
-// The user's repro: a camera close to the ground looking down at a shadow.
+// A camera close to the ground looks down at a shadow.
 const Vector3 kLowCameraPos{-2.0f, 0.5f, -2.0f};
 const Vector3 kLowCameraFwd = Vector3{0.45f, -0.58f, 0.68f}.Normalize();
 constexpr float kCasterRadius = 0.5f; // a ShadowStress sphere
@@ -2144,7 +2428,7 @@ uint64_t HashCascadeFrame(const CascadeFrameData& frame)
 // The receiver matrices and PCSS metrics without a content fit, and with one committed one sector step away.
 uint64_t HashSamplingFits(const CascadeFrameData& frame)
 {
-    const float resolution = static_cast<float>(kResolution);
+    const float resolution = static_cast<float>(kGoldenHashResolution);
     uint64_t hash = Hashing::kFnv1a64OffsetBasis;
     for (uint32_t c = 0; c < frame.NumCascades; ++c)
     {
@@ -2194,6 +2478,16 @@ TEST(CascadeFitBytes, AFixedFarInputGivesTheSameBytes)
                                             Vector3{0.0f, 1.0f, 0.0f});
     const Vector3 lightDir = kLightDir.Normalize();
     ShadowMapRenderFeature feature;
+    // Pin explicit runtime shadow settings matching the fixed golden hashes below.
+    constexpr float kPinnedMaxShadowDistanceMeters = 100.0f;
+    constexpr float kPinnedSplitLambda = 0.5f;
+    constexpr float kPinnedDepthBias = 0.0001f;
+    constexpr float kPinnedNormalBias = 0.02f;
+    constexpr float kPinnedDistanceFadeFraction = 0.1f;
+    feature.SetResolution(kGoldenHashResolution);
+    feature.ApplyRuntimeShadowSettings(
+        kPinnedMaxShadowDistanceMeters, kPinnedSplitLambda, kPinnedDepthBias, kPinnedNormalBias,
+        kPinnedDistanceFadeFraction);
     constexpr double kEyeX = 300070.25;
     constexpr double kEyeY = 9.0;
     constexpr double kEyeZ = -200050.5;
@@ -2204,6 +2498,10 @@ TEST(CascadeFitBytes, AFixedFarInputGivesTheSameBytes)
         MakeCameraAt(rotation, kEyeX + 0.3, kEyeY, kEyeZ + 0.2, kNearPlane, kFarPlane);
     const CascadeFrameData reuse = feature.ComputeCascades(reuseCamera, kNearPlane, kFarPlane, lightDir, nullptr, 1);
     ShadowMapRenderFeature liveFeature;
+    liveFeature.SetResolution(kGoldenHashResolution);
+    liveFeature.ApplyRuntimeShadowSettings(
+        kPinnedMaxShadowDistanceMeters, kPinnedSplitLambda, kPinnedDepthBias, kPinnedNormalBias,
+        kPinnedDistanceFadeFraction);
     liveFeature.SetFitFreezeEnabled(false);
     const CascadeFrameData live = liveFeature.ComputeCascades(reuseCamera, kNearPlane, kFarPlane, lightDir, nullptr, 1);
 
@@ -2212,10 +2510,10 @@ TEST(CascadeFitBytes, AFixedFarInputGivesTheSameBytes)
     // The frozen fit and its cull inputs come back byte for byte on the moved camera.
     EXPECT_EQ(HashCascadeFrame(reuse), HashCascadeFrame(refit));
     // The bytes of this input. A change that moves one changes what the cascades draw and cull.
-    EXPECT_EQ(HashCascadeFrame(refit), 0x9d02014f8d11019aull);
-    EXPECT_EQ(HashSamplingFits(refit), 0xf542396c7c58370aull);
-    EXPECT_EQ(HashCasterPlanes(refit), 0x1953336b9eb398afull);
-    EXPECT_EQ(HashCascadeFrame(live), 0xdc7fc2e78314188aull);
-    EXPECT_EQ(HashSamplingFits(live), 0x743e086d370ac28bull);
-    EXPECT_EQ(HashCasterPlanes(live), 0x1333bcba1fa5f5e3ull);
+    EXPECT_EQ(HashCascadeFrame(refit), 0xf8690ee8e560204dull);
+    EXPECT_EQ(HashSamplingFits(refit), 0x68789796c7913b84ull);
+    EXPECT_EQ(HashCasterPlanes(refit), 0xe3f7d897ace11078ull);
+    EXPECT_EQ(HashCascadeFrame(live), 0xdde6a36efecc3e1eull);
+    EXPECT_EQ(HashSamplingFits(live), 0x71028b3a29615089ull);
+    EXPECT_EQ(HashCasterPlanes(live), 0xa5c26eaafb442e0full);
 }

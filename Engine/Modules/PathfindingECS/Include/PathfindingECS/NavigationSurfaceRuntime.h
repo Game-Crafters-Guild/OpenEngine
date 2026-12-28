@@ -48,4 +48,9 @@ void ReleaseNavigationMap(Pathfinding::NavMapHandle handle);
 // inside the same world (entity duplication), which would otherwise share, and on destruction
 // release, the original's map.
 void ForgetNavigationSurfaceMap(Components::NavigationSurface& surface);
+// Requests the saved tiles (BakedData) of each mesh surface of `world`. Whoever requests the models of a whole scene
+// calls it first: the file queue takes the files of one priority in the order of their requests, and agents can walk as
+// soon as this file is there. The surface's own request joins this one.
+void RequestSavedTiles(ECS::World& world);
+
 } // namespace GameEngine::PathfindingECS

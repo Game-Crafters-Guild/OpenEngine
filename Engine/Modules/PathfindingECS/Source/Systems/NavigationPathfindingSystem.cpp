@@ -3,8 +3,8 @@
 #include "PathfindingECS/NavigationService.h"
 #include "Components/Navigation/NavigationAgent.h"
 #include "PathfindingECS/Components/NavigationAgentState.h"
+#include "Systems/Navigation/NavigationAgentReservations.h"
 #include "Systems/Navigation/NavigationStepPosition.h"
-#include "PathfindingECS/Systems/NavigationWorldHooks.h"
 #include "Components/Transform.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/Query.h"
@@ -29,8 +29,9 @@ namespace
 // by it, still marked as a body and not yet expired. A warm centre alone cannot
 // prove a large body, so the whole footprint is tested. Cells outside the map
 // are excluded, matching the edge clipping the stamp itself performs.
-bool HasCurrentBody(const Pathfinding::GridMap& grid, const Components::NavigationAgent& agent,
-                    const Mathematics::WorldPosition& position, float32 currentTime)
+bool HasCurrentBody(const Pathfinding::GridMap& grid, ECS::EntityHandle entity,
+                    const Components::NavigationAgent& agent, const Mathematics::WorldPosition& position,
+                    float32 currentTime)
 {
     uint32 x = 0, z = 0;
     const Mathematics::Vector3 here = grid.GetSettings().ToLocal(position);
@@ -47,12 +48,13 @@ bool HasCurrentBody(const Pathfinding::GridMap& grid, const Components::Navigati
     const uint32 minZ = radius < z ? z - radius : 0;
     const uint32 maxX = std::min(x + radius, settings.Width - 1);
     const uint32 maxZ = std::min(z + radius, settings.Depth - 1);
+    const uint32 agentId = NavigationAgentId(entity);
     for (uint32 cz = minZ; cz <= maxZ; ++cz)
     {
         for (uint32 cx = minX; cx <= maxX; ++cx)
         {
             const auto cell = grid.GetCellReservation(cx, cz);
-            if (cell.AgentId != agent.AgentId || cell.Occupancy == 0 || !cell.IsActive(currentTime))
+            if (cell.AgentId != agentId || cell.Occupancy == 0 || !cell.IsActive(currentTime))
                 return false;
         }
     }
@@ -73,30 +75,6 @@ void CacheWaypointsFromPath(Components::NavigationAgentState& state, const Pathf
     state.CurrentWaypoint = pathBuffer.GetPoint(pathHandle, currentIdx);
     const uint32 nextIdx = currentIdx + 1;
     state.NextWaypoint = nextIdx < pointCount ? pathBuffer.GetPoint(pathHandle, nextIdx) : state.CurrentWaypoint;
-}
-
-Pathfinding::PathRequest BuildPathRequest(const Components::NavigationAgent& agent,
-                                          const Components::NavigationAgentState& state, float32 currentTime)
-{
-    Pathfinding::PathRequest request;
-    request.Start = state.StepPosition;
-    request.End = state.Destination;
-    request.AgentRadius = agent.Radius;
-    request.AgentHeight = agent.Height;
-    request.ExcludeAgentId = agent.AgentId;
-    request.CurrentTime = currentTime;
-    request.SmoothPath = agent.SmoothPaths;
-    return request;
-}
-
-void ReleasePath(Components::NavigationAgentState& state, Pathfinding::PathBuffer& pathBuffer)
-{
-    const Pathfinding::PathHandle oldPath{state.PathIndex, state.PathGeneration};
-    if (!oldPath.IsValid())
-        return;
-    pathBuffer.FreePath(oldPath);
-    state.PathIndex = 0;
-    state.PathGeneration = 0;
 }
 
 // True when `a` closed more cells than `b`, or as many cells in more time.
@@ -162,19 +140,14 @@ void NavigationPathfindingSystem::Update(ECS::World& world, float32 deltaTime)
                 status != Pathfinding::PathStatus::Partial)
                 return;
 
-            // Stagger timer initialization: on first tick (timer == 0 and path
-            // is active), set the timer to a fraction of the interval based on a
-            // simple hash of the agent's ID. This spreads replans across steps
-            // instead of all agents replanning simultaneously.
+            // Each time the replan timer runs out, the timer restarts at 0.5 to 1
+            // times Replan Interval. A hash of the entity's index sets the
+            // fraction, so walkers replan on different steps.
             if (state.ReplanTimer <= 0.0f && !state.PathDirty && !state.ReplanRequested)
             {
                 state.ReplanRequested = true;
 
-                // Stagger the next replan using a cheap hash to distribute across steps.
-                // The hash reads AgentId when it is set, else the entity's index: a spread, not an identity.
-                uint32 hashInput = (agent.AgentId != 0) ? agent.AgentId : e.Index;
-                uint32 hash = hashInput * 2654435761u; // Knuth multiplicative hash
-                float32 jitter = static_cast<float32>(hash & 0xFFu) / 255.0f; // 0..1
+                const float32 jitter = static_cast<float32>(NavigationReplanOffset(e.Index)) / 255.0f; // 0..1
                 state.ReplanTimer = agent.ReplanInterval * (0.5f + 0.5f * jitter);
             }
             else
@@ -201,7 +174,6 @@ void NavigationPathfindingSystem::Update(ECS::World& world, float32 deltaTime)
 bool NavigationPathfindingSystem::CollectRequests(ECS::World& world)
 {
     auto& navWorld = NavigationService::Get();
-    auto& pathBuffer = navWorld.GetPathBuffer();
     m_Queue.clear();
     m_Statistics.NewRequests = 0;
     bool hasGridRequest = false;
@@ -234,7 +206,7 @@ bool NavigationPathfindingSystem::CollectRequests(ECS::World& world)
 
             if (state.PathDirty && state.Status != Pathfinding::PathStatus::Pending)
             {
-                ReleasePath(state, pathBuffer);
+                ReleasePath(state);
                 state.Status = Pathfinding::PathStatus::Pending;
             }
 
@@ -243,7 +215,7 @@ bool NavigationPathfindingSystem::CollectRequests(ECS::World& world)
             // again; a timer refresh becomes one.
             if (!map.IsValid())
             {
-                ReleasePath(state, pathBuffer);
+                ReleasePath(state);
                 state.PathDirty = true;
                 state.ReplanRequested = false;
                 state.Status = Pathfinding::PathStatus::Pending;
@@ -258,7 +230,7 @@ bool NavigationPathfindingSystem::CollectRequests(ECS::World& world)
             }
             TakeStepPosition(world, e, state, transform, wt);
             m_Queue.push_back({e, state.PathRequestSequence, map,
-                               BuildPathRequest(agent, state, m_AccumulatedTime)});
+                               BuildPathRequest(e, agent, state.StepPosition, state.Destination, m_AccumulatedTime)});
         });
     m_Statistics.TotalNewRequests += m_Statistics.NewRequests;
     return hasGridRequest;
@@ -279,10 +251,8 @@ void NavigationPathfindingSystem::PrepareBodies(ECS::World& world)
             Components::NavigationAgentState& state, const Components::Transform* transform,
             const Components::WorldTransform& wt)
         {
-            if (agent.AgentId == 0)
-                return;
             auto* grid = navWorld.GetGridMap({state.NavMapIndex, state.NavMapGeneration});
-            if (!grid)
+            if (!grid || agent.GridBody == Components::NavigationGridBody::NoCells)
                 return;
 
             const bool requesting = state.HasDestination && state.PathDirty;
@@ -297,9 +267,9 @@ void NavigationPathfindingSystem::PrepareBodies(ECS::World& world)
             // are missing, expired or at their previous position. The
             // CellReservationOwner hint can outlive its expired cells.
             const Mathematics::WorldPosition& position = TakeStepPosition(world, entity, state, transform, wt);
-            if (!requesting && HasCurrentBody(*grid, agent, position, m_AccumulatedTime))
+            if (!requesting && HasCurrentBody(*grid, entity, agent, position, m_AccumulatedTime))
                 return;
-            StampNavigationAgentOccupancy(agent, state, position, m_AccumulatedTime);
+            StampNavigationAgentOccupancy(entity, agent, state, position, m_AccumulatedTime);
         });
 }
 
@@ -376,7 +346,7 @@ void NavigationPathfindingSystem::SolveOldestRequests(ECS::World& world)
         {
             status = navWorld.FindPath(queued.Map, queued.Request, outPath);
         }
-        ReleasePath(*state, pathBuffer);
+        ReleasePath(*state);
         state->ReplanRequested = false;
         state->PathIndex = outPath.Index;
         state->PathGeneration = outPath.Generation;

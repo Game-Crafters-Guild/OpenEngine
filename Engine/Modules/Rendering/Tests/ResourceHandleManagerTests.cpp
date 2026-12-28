@@ -1,35 +1,28 @@
-// The global resource managers hand out the pointer they STORE, never a pointer
-// INTO their storage.
+// The global resource managers resolve a handle to the pointer they STORE, without a lock.
 //
-// GenerationalVector::Get() returns an interior pointer into a std::vector that
-// Create() resizes. TextureManager / BufferManager / PipelineManager /
-// SamplerManager hold m_Mutex only for the duration of the accessor, so returning
-// that interior pointer published a reference into storage that a concurrent
-// registration could reallocate, and the Vulkan backend dereferenced it after the
-// lock was already gone (VulkanHandleHelpers.h). Registration reaches
-// IDevice::CreateTexture from ECS extraction workers via
-// TextureService::GetOrUpload, concurrently with the resolves in
-// CreateTextureView / GetTextureFormat / UpdateImageBinding, so the window was
-// reachable in the default configuration rather than theoretical.
+// Each manager keeps its pointers in a ResourceHandleTable. Command recording resolves handles on several threads for
+// each draw, while asset uploads create and destroy resources: registration reaches IDevice::CreateTexture from ECS
+// extraction workers via TextureService::GetOrUpload.
 //
-// These pin three things: the premise (Get() really is an interior pointer that
-// Create() invalidates), the API shape (the managers return a value, so the old
-// void** cannot come back without breaking the build), and the concurrent
-// contract (a resolve under a registration storm always observes exactly the
-// pointer that was registered).
+// These pin three things: the API shape (the managers return a value, never a pointer into their storage), the
+// lookup beside a held lock, and the concurrent contract (a live handle always resolves to exactly the pointer that
+// was registered, and an ended handle never resolves to the object that got its slot).
 //
-// Deliberately CPU-only: the managers are header-only containers behind a mutex,
-// so no device, no GPU work, and the concurrency arm is a plain thread hammer.
+// Deliberately CPU-only: the managers are header-only, so no device and no GPU work.
 
 #include "Rendering/Core/BufferManager.h"
 #include "Rendering/Core/Handle.h"
 #include "Rendering/Core/Pipeline/PipelineManager.h"
+#include "Rendering/Core/ResourceHandleTable.h"
 #include "Rendering/Core/SamplerManager.h"
 #include "Rendering/Core/TextureManager.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <future>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -38,6 +31,27 @@
 #include <gtest/gtest.h>
 
 using namespace GameEngine::Rendering;
+
+namespace GameEngine::Rendering
+{
+struct ResourceHandleTableTestAccess
+{
+    template <typename HandleT>
+    static std::unique_lock<std::mutex> HoldLock(ResourceHandleTable<HandleT>& table)
+    {
+        return std::unique_lock(table.m_Mutex);
+    }
+
+    // Get, with `edit` run where another thread can come between its two steps.
+    template <typename HandleT, typename Edit>
+    static void* GetWithEditInside(const ResourceHandleTable<HandleT>& table, HandleT handle, Edit&& edit)
+    {
+        const auto* slot = table.FindLiveSlot(handle);
+        edit();
+        return slot ? table.ReadObject(*slot, handle) : nullptr;
+    }
+};
+} // namespace GameEngine::Rendering
 
 namespace
 {
@@ -48,8 +62,7 @@ std::vector<std::uint8_t> MakePayloadStorage(size_t count)
     return std::vector<std::uint8_t>(count, 0u);
 }
 
-// Enough registrations to force several geometric reallocations of the backing
-// vector, which is what invalidates an interior pointer handed out earlier.
+// Enough registrations to add several storage blocks.
 constexpr size_t kGrowthRegistrations = 4096;
 
 // A slot retires after Detail::kGenerationMask create/destroy cycles, so four
@@ -72,33 +85,6 @@ private:
     }
 };
 } // namespace
-
-// --- Premise -----------------------------------------------------------------
-
-// The defect's mechanism, isolated from the managers: Get() hands back &m_Data[i],
-// and a later Create() that grows past capacity moves the storage. Only addresses
-// are compared — the stale pointer is never dereferenced.
-TEST_F(ResourceHandleManagerTest, GenerationalVectorGetReturnsAnInteriorPointer)
-{
-    GenerationalVector<void*> storage;
-    const Handle first = storage.Create(nullptr);
-
-    void** const before = storage.Get(first);
-    ASSERT_NE(before, nullptr);
-
-    for (size_t i = 0; i < kGrowthRegistrations; ++i)
-    {
-        storage.Create(nullptr);
-    }
-
-    void** const after = storage.Get(first);
-    ASSERT_NE(after, nullptr);
-
-    EXPECT_NE(before, after)
-        << "GenerationalVector::Get() is expected to be an interior pointer; if the "
-           "storage no longer moves on growth, the managers' copy-out is redundant "
-           "and this test should be revisited rather than deleted.";
-}
 
 // --- Shape -------------------------------------------------------------------
 
@@ -128,8 +114,7 @@ TEST_F(ResourceHandleManagerTest, ManagersResolveToAValueNotAnInteriorPointer)
 
 // --- Behaviour ---------------------------------------------------------------
 
-// The resolved value is the registered payload, before and after the growth that
-// used to move the storage under a published interior pointer.
+// The resolved value is the registered payload, before and after the storage grows.
 TEST_F(ResourceHandleManagerTest, ResolvedValueSurvivesReallocatingGrowth)
 {
     auto payloads = MakePayloadStorage(kGrowthRegistrations + 1);
@@ -172,7 +157,7 @@ TEST_F(ResourceHandleManagerTest, InvalidHandleResolvesToNull)
     EXPECT_FALSE(IsValidPipeline(INVALID_PIPELINE_HANDLE));
 }
 
-TEST_F(ResourceHandleManagerTest, DestroyedHandleResolvesToNullAndItsIndexIsReusedWithANewGeneration)
+TEST_F(ResourceHandleManagerTest, DestroyedHandleResolvesToNullAndTheNextHandleDiffers)
 {
     auto payloads = MakePayloadStorage(2);
 
@@ -185,11 +170,35 @@ TEST_F(ResourceHandleManagerTest, DestroyedHandleResolvesToNullAndItsIndexIsReus
     EXPECT_EQ(GetTexture(first), nullptr);
 
     const TextureHandle second = CreateTexture(&payloads[1]);
-    EXPECT_EQ(second.Index(), first.Index());
-    EXPECT_NE(second.Generation(), first.Generation());
+    // The singleton keeps its generations across the fixture's Clear, so its FIFO
+    // may hand out a slot an earlier test released: the promise is a new id.
+    // Index reuse itself is pinned on fresh managers (HandleManagerLifetime).
+    EXPECT_NE(second, first);
     EXPECT_EQ(GetTexture(second), &payloads[1]);
     // The stale handle must not resurrect through the recycled slot.
     EXPECT_EQ(GetTexture(first), nullptr);
+}
+
+TEST(ResourceHandleTable, ClearEndsTheLiveHandlesAndTheCopyNamesOnlyThem)
+{
+    auto payloads = MakePayloadStorage(4);
+    ResourceHandleTable<BufferHandle> table;
+    const BufferHandle destroyed = table.Create(&payloads[0]);
+    const BufferHandle first = table.Create(&payloads[1]);
+    const BufferHandle second = table.Create(&payloads[2]);
+    table.Destroy(destroyed);
+    EXPECT_EQ(table.CopyLiveHandles(), (std::vector<BufferHandle>{first, second}));
+    EXPECT_EQ(table.Size(), 2u);
+
+    table.Clear();
+    EXPECT_TRUE(table.CopyLiveHandles().empty());
+    EXPECT_EQ(table.Size(), 0u);
+    EXPECT_FALSE(table.IsAlive(first));
+    EXPECT_EQ(table.Get(second), nullptr);
+
+    const BufferHandle later = table.Create(&payloads[3]);
+    EXPECT_EQ(table.Get(later), &payloads[3]);
+    EXPECT_EQ(table.Get(destroyed), nullptr);
 }
 
 TEST(HandleManagerLifetime, RepeatedReuseNeverReturnsInvalidOrResurrectsAnyStaleHandle)
@@ -241,7 +250,7 @@ TEST(HandleManagerLifetime, RepeatedReuseNeverReturnsInvalidOrResurrectsAnyStale
     }
 }
 
-TEST(HandleManagerLifetime, RetiredSlotsPreserveMoveResetAndAliveIterationAccounting)
+TEST(HandleManagerLifetime, RetiredSlotsPreserveMoveClearAndAliveIterationAccounting)
 {
     // Each slot absorbs kGenerationMask create/destroy cycles before it retires,
     // so this retires exactly three slots and leaves the fourth free.
@@ -293,7 +302,7 @@ TEST(HandleManagerLifetime, RetiredSlotsPreserveMoveResetAndAliveIterationAccoun
     assigned.Destroy(first);
     assigned.Destroy(first);
     EXPECT_EQ(assigned.Size(), 2u);
-    assigned.Reset();
+    assigned.Clear();
     expectEmpty(assigned);
     EXPECT_FALSE(assigned.IsAlive(first));
     EXPECT_FALSE(assigned.IsAlive(second));
@@ -357,13 +366,86 @@ TEST(HandleManagerLifetime, RetiredGenerationalVectorSlotsReleaseOwnedPayloads)
     EXPECT_EQ(live, 0u);
 }
 
+// A handle kept across a Clear never resolves again, and the freed slots are
+// reused under new generations (the Vulkan view table is cleared at a
+// device rebuild while holders may keep view handles).
+TEST(HandleManagerLifetime, ClearKeepsGenerationsSoAHandleKeptAcrossItNeverResolvesAgain)
+{
+    GenerationalVector<int> storage;
+    const Handle kept = storage.Create(1);
+    const Handle freed = storage.Create(2);
+    storage.Destroy(freed);
+    storage.Clear();
+    EXPECT_EQ(storage.Size(), 0u);
+    EXPECT_EQ(storage.Get(kept), nullptr);
+
+    // FIFO order: the slot freed before the Clear, then the slots it released.
+    const Handle first = storage.Create(3);
+    const Handle second = storage.Create(4);
+    EXPECT_EQ(first.Index(), freed.Index());
+    EXPECT_EQ(second.Index(), kept.Index());
+    EXPECT_NE(first, freed);
+    EXPECT_NE(second, kept);
+    EXPECT_EQ(storage.Get(kept), nullptr);
+    EXPECT_EQ(storage.Get(freed), nullptr);
+    ASSERT_NE(storage.Get(second), nullptr);
+    EXPECT_EQ(*storage.Get(second), 4);
+}
+
+TEST(HandleManagerLifetime, ClearRetiresALiveSlotAtTheLastGeneration)
+{
+    GenerationalVector<int> storage;
+    Handle exhausted = storage.Create(0);
+    while (exhausted.Generation() != Detail::kGenerationMask)
+    {
+        storage.Destroy(exhausted);
+        exhausted = storage.Create(0);
+    }
+    storage.Clear();
+    EXPECT_EQ(storage.Get(exhausted), nullptr);
+    const Handle next = storage.Create(1);
+    EXPECT_NE(next.Index(), exhausted.Index());
+    EXPECT_EQ(storage.Get(exhausted), nullptr);
+}
+
 // --- Concurrent contract -----------------------------------------------------
+
+// Every draw resolves its buffers and its pipeline, so a lookup must not wait for a thread that creates or destroys
+// a resource. The lookup runs on a second thread while this one holds the lock that every write takes.
+TEST(ResourceHandleTable, ALookupFinishesWhileAnotherThreadHoldsTheLock)
+{
+    std::uint8_t payload = 0;
+    ResourceHandleTable<BufferHandle> table;
+    const BufferHandle handle = table.Create(&payload);
+
+    std::unique_lock<std::mutex> held = ResourceHandleTableTestAccess::HoldLock(table);
+    std::future<void*> lookup =
+        std::async(std::launch::async, [&] { return table.IsAlive(handle) ? table.Get(handle) : nullptr; });
+    const bool finished = lookup.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    held.unlock();
+    EXPECT_TRUE(finished) << "the lookup waited for the table's lock";
+    EXPECT_EQ(lookup.get(), &payload);
+}
+
+// Another thread destroys the handle and gives its slot to a new one while a lookup is between its two steps.
+TEST(ResourceHandleTable, ALookupNeverReturnsTheObjectThatGotTheSlotOfItsHandle)
+{
+    auto payloads = MakePayloadStorage(2);
+    ResourceHandleTable<BufferHandle> table;
+    const BufferHandle ended = table.Create(&payloads[0]);
+    BufferHandle next{};
+    void* const resolved = ResourceHandleTableTestAccess::GetWithEditInside(table, ended, [&] {
+        table.Destroy(ended);
+        next = table.Create(&payloads[1]);
+    });
+    ASSERT_EQ(next.Index(), ended.Index()) << "the new handle must take the same slot for this test to test anything";
+    EXPECT_EQ(resolved, nullptr);
+    EXPECT_EQ(table.Get(next), &payloads[1]);
+}
 
 // Registration on one thread, resolves on others: the exact shape that reaches
 // TextureManager from the ECS extraction wave. Every resolve must observe the
-// pointer that was registered for that handle. With the accessor returning an
-// interior pointer this ran the reader into a vector the writer was reallocating;
-// with a value copied out under the lock it is well-defined.
+// pointer that was registered for that handle.
 TEST_F(ResourceHandleManagerTest, ConcurrentRegistrationDoesNotDisturbResolves)
 {
     constexpr size_t kTrackedCount = 64;
@@ -385,7 +467,7 @@ TEST_F(ResourceHandleManagerTest, ConcurrentRegistrationDoesNotDisturbResolves)
     std::atomic<uint64_t> mismatches{0};
     std::atomic<uint64_t> nulls{0};
 
-    // Writer: grows the backing vector continuously for the whole run.
+    // Writer: grows the storage continuously for the whole run.
     std::thread writer([&] {
         while (!start.load(std::memory_order_acquire)) { std::this_thread::yield(); }
         for (size_t i = 0; i < kGrowthRegistrations; ++i)

@@ -5,19 +5,22 @@
 
 #include <gtest/gtest.h>
 
+#include "Engine/Rendering/MeshGPUChangeReader.h"
 #include "Engine/Rendering/MeshGPURegistry.h"
 #include "Engine/Rendering/MeshLODThresholds.h"
+#include "ECSModules/Rendering/SkeletonStore.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/GPUScene.h"
 #include "Rendering/Geometry/VertexAttributeFlags.h"
 #include "Assets/ModelAsset.h"
 #include "Assets/MeshLODGeometry.h"
 
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
+#include <iterator>
 
 using namespace GameEngine;
 using namespace GameEngine::Rendering;
@@ -30,14 +33,14 @@ class GPUMeshTableTest : public ::testing::Test
   protected:
     void SetUp() override
     {
-        m_Device = CreateVulkanDeviceFast();
+        m_Device = SharedHeadlessDevice();
         if (!m_Device)
         {
             GTEST_SKIP() << "No Vulkan device available";
         }
-        m_Scene = std::make_unique<GPUScene>(m_Device.get());
+        m_Scene = std::make_unique<GPUScene>(m_Device);
         ASSERT_TRUE(m_Scene->Initialize(1024u, 256u));
-        m_Registry.Initialize(m_Device.get());
+        m_Registry.Initialize(m_Device);
         m_Registry.SetGPUScene(m_Scene.get());
     }
 
@@ -47,8 +50,6 @@ class GPUMeshTableTest : public ::testing::Test
         if (m_Scene)
             m_Scene->Shutdown();
         m_Scene.reset();
-        if (m_Device)
-            m_Device->Shutdown();
     }
 
     // Build a deterministic triangle-fan mesh of N vertices (N>=3). Each
@@ -89,12 +90,56 @@ class GPUMeshTableTest : public ::testing::Test
         return m;
     }
 
-    std::unique_ptr<Rendering::IDevice> m_Device;
+    Rendering::IDevice* m_Device = nullptr;
     std::unique_ptr<GPUScene>           m_Scene;
     MeshGPURegistry                     m_Registry;
 };
 
 } // namespace
+
+// A reader with no uploaded mesh (the Model inspector) gets the selection fields that an upload writes, for a
+// generated chain that continues, a skinned chain and an authored chain with coverages.
+TEST_F(GPUMeshTableTest, TheSelectionRowOfAMeshEqualsItsUploadedRow)
+{
+    Mesh generated = MakeTriangleMesh(12, false);
+    for (const uint32_t triangles : {8u, 6u, 4u, 2u, 1u})
+    {
+        generated.ExtraLODs.emplace_back(generated.Indices.begin(), generated.Indices.begin() + triangles * 3u);
+        generated.ExtraLODErrors.push_back(0.3f / static_cast<float>(triangles));
+        generated.ExtraLODSloppy.push_back(0u);
+    }
+    generated.ContinuationLODCount = 2u;
+    generated.ErrorOnlyLODCount = 3u;
+    Mesh skinned = MakeTriangleMesh(12, true);
+    skinned.ExtraLODs = {{0, 1, 2}};
+    skinned.ExtraLODErrors = {0.3f};
+    skinned.ExtraLODSloppy = {0u};
+    Mesh authored = MakeTriangleMesh(12, false);
+    authored.ExtraLODs = {{0, 1, 2}};
+    authored.AuthoredLODs = true;
+    authored.ExtraLODCoverage = {0.8f};
+
+    uint32_t submesh = 0;
+    for (const Mesh* mesh : {&generated, &skinned, &authored})
+    {
+        const auto* entry = m_Registry.Find(m_Registry.RegisterSubmesh({GUID{}, submesh}, *mesh));
+        ASSERT_NE(entry, nullptr);
+        ASSERT_NE(entry->gpuMeshIndex, ~0u);
+        const GPUMesh uploaded = m_Scene->GetMeshes()[entry->gpuMeshIndex];
+        const GPUMesh selection = MeshGPURegistry::BuildSelectionRow(*mesh, m_Registry.GetLodSelectionMode());
+        EXPECT_EQ(selection.lodCount, uploaded.lodCount) << "mesh " << submesh;
+        EXPECT_EQ(selection.lodFlags, uploaded.lodFlags) << "mesh " << submesh;
+        EXPECT_EQ(selection.indexCount, uploaded.indexCount) << "mesh " << submesh;
+        EXPECT_EQ(selection.lodSseScaleCeil, uploaded.lodSseScaleCeil) << "mesh " << submesh;
+        EXPECT_EQ(selection.lodCoverageScale, uploaded.lodCoverageScale) << "mesh " << submesh;
+        for (uint32_t level = 0; level < kMaxMeshLODs; ++level)
+        {
+            EXPECT_EQ(selection.lodThreshold[level], uploaded.lodThreshold[level]) << submesh << " " << level;
+            EXPECT_EQ(selection.lodIndexCount[level], uploaded.lodIndexCount[level]) << submesh << " " << level;
+        }
+        ++submesh;
+    }
+}
 
 TEST_F(GPUMeshTableTest, OwnVertexBoundsKeepAuthoredAndSseReferenceMetrics)
 {
@@ -250,8 +295,7 @@ TEST_F(GPUMeshTableTest, SkinnedAndNonSkinnedMeshesLandInDifferentBuckets)
 
 TEST_F(GPUMeshTableTest, UnregisterClearsTheGPUMeshRowAndReturnsSlotToFreeList)
 {
-    GUID guid{};
-    guid.Generate();
+    const GUID guid = GUID::Generate();
     Mesh mesh = MakeTriangleMesh(5, /*skinned=*/false);
     MeshGPUKey key{guid, 0u};
 
@@ -293,8 +337,7 @@ TEST_F(GPUMeshTableTest, RegisterModelMeshesWritesOneRowPerSubmesh)
     Mesh b = MakeTriangleMesh(5, /*skinned=*/false);
     Mesh c = MakeTriangleMesh(6, /*skinned=*/false);
 
-    GUID guid{};
-    guid.Generate();
+    const GUID guid = GUID::Generate();
     auto hA = m_Registry.RegisterSubmesh({guid, 0u}, a);
     auto hB = m_Registry.RegisterSubmesh({guid, 1u}, b);
     auto hC = m_Registry.RegisterSubmesh({guid, 2u}, c);
@@ -371,6 +414,67 @@ TEST_F(GPUMeshTableTest, LODChainPopulatesRowRangesAndThresholdTable)
     // class on an unskinned mesh.
     EXPECT_EQ(row.lodFlags, 0b011u);
     EXPECT_EQ(row.lodFlags & Rendering::kGPUMeshLodTightClassBit, 0u);
+}
+
+// A chain of eight levels fills every slot of the row: its ranges, its seven error-derived switch points and their
+// SSE bits. A skinned chain takes the floors of a posed chain. Above the slot mask it carries the tight class bit and the
+// count of the levels that only their error starts: LOD2 to LOD7.
+TEST_F(GPUMeshTableTest, AnEightLevelChainFillsEveryRowSlot)
+{
+    for (const bool skinned : {false, true})
+    {
+        Mesh mesh = MakeTriangleMesh(9, skinned); // 21 LOD0 indices
+        mesh.ExtraLODs.assign(7u, Vector<uint32>{0u, 1u, 2u});
+        mesh.ExtraLODErrors = {0.05f, 0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f};
+        mesh.ExtraLODSloppy.assign(7u, 0u);
+
+        const auto handle = m_Registry.RegisterSubmesh(MeshGPUKey{GUID{}, skinned ? 1u : 0u}, mesh);
+        const auto* entry = m_Registry.Find(handle);
+        ASSERT_NE(entry, nullptr);
+        ASSERT_EQ(entry->lodCount, 8u);
+        const auto& row = m_Scene->GetMeshes()[entry->gpuMeshIndex];
+
+        EXPECT_EQ(row.lodCount, 8u);
+        for (uint32_t level = 1u; level < 8u; ++level)
+        {
+            EXPECT_EQ(row.lodIndexCount[level], 3u) << "level " << level;
+            EXPECT_EQ(row.lodIndexOffset[level], row.lodIndexOffset[0] + 21u + 3u * (level - 1u)) << "level " << level;
+        }
+        // Slot k leaves level k at boundingRadius / (max(error of level k + 1, floor) * maxExtent); the last slot
+        // keeps the last level.
+        const auto& floors = skinned ? Rendering::kPosedLodErrorFloor : Rendering::kLodErrorFloor;
+        for (uint32_t slot = 0u; slot < 7u; ++slot)
+        {
+            const float floor = floors[std::min<size_t>(slot, std::size(floors) - 1u)];
+            const float error = std::max(mesh.ExtraLODErrors[slot], floor);
+            EXPECT_NEAR(row.lodThreshold[slot], entry->lodReferenceRadius / (error * entry->lodReferenceMaxExtent), 1e-4f)
+                << "slot " << slot;
+        }
+        EXPECT_FLOAT_EQ(row.lodThreshold[7], 0.0f);
+        EXPECT_EQ(row.lodFlags & kGPUMeshLodSseSlotMask, 0x7Fu);
+        const uint32_t skinnedFlags = kGPUMeshLodTightClassBit | (6u << GE_LOD_ERROR_ONLY_SHIFT);
+        EXPECT_EQ(row.lodFlags & ~kGPUMeshLodSseSlotMask, skinned ? skinnedFlags : 0u);
+    }
+}
+
+// The row carries the count of its mesh's error-only levels in lodFlags bits 10..12, beside the slot mask.
+TEST_F(GPUMeshTableTest, TheRowCarriesTheErrorOnlyCountOfItsMesh)
+{
+    Mesh mesh = MakeTriangleMesh(9, /*skinned=*/false);
+    mesh.ExtraLODs.assign(6u, Vector<uint32>{0u, 1u, 2u});
+    mesh.ExtraLODErrors = {0.05f, 0.1f, 0.2f, 0.3f, 0.4f, 0.5f};
+    mesh.ExtraLODSloppy.assign(6u, 0u);
+    mesh.ContinuationLODCount = 1u;
+    mesh.ErrorOnlyLODCount = 3u;
+
+    const auto handle = m_Registry.RegisterSubmesh(MeshGPUKey{GUID{}, 0u}, mesh);
+    const auto* entry = m_Registry.Find(handle);
+    ASSERT_NE(entry, nullptr);
+    ASSERT_EQ(entry->lodCount, 7u);
+    const auto& row = m_Scene->GetMeshes()[entry->gpuMeshIndex];
+
+    EXPECT_EQ((row.lodFlags >> GE_LOD_ERROR_ONLY_SHIFT) & GE_LOD_ERROR_ONLY_MASK, 3u);
+    EXPECT_EQ(row.lodFlags & kGPUMeshLodSseSlotMask, 0x3Fu);
 }
 
 // LodSelectionMode::Coverage is the pre-SSE reference arm of an A/B. It exists to
@@ -574,8 +678,8 @@ TEST_F(GPUMeshTableTest, ContentChangedReRegisterKeepsHandleAndGpuMeshIndex)
     const uint64_t oldContentHash = entry->contentHash;
     ASSERT_NE(rowIndex, ~0u);
 
-    size_t notifications = 0;
-    auto token = m_Registry.SubscribeReload([&](const GUID&) { ++notifications; });
+    std::vector<GUID> notified;
+    auto token = m_Registry.SubscribeReload([&](const GUID& g) { notified.push_back(g); });
 
     // Same key, different content (more vertices -> different hash).
     Mesh regenerated = MakeTriangleMesh(9, /*skinned=*/false);
@@ -589,12 +693,15 @@ TEST_F(GPUMeshTableTest, ContentChangedReRegisterKeepsHandleAndGpuMeshIndex)
     EXPECT_EQ(m_Scene->GetMeshes()[rowIndex].indexCount,
               static_cast<uint32_t>(regenerated.Indices.size()))
         << "the row must reflect the new content";
-    EXPECT_EQ(notifications, 0u)
-        << "an index-preserving update must not fire the unregister notification";
+    ASSERT_EQ(notified.size(), 1u)
+        << "readers that keep data derived from the old content (shadow layers, light maps) "
+           "learn of the new content only through the notification";
+    EXPECT_EQ(notified[0], guid);
     EXPECT_NE(entry2->contentHash, oldContentHash)
-        << "this event-free update MUST stay observable through the entry's "
-           "contentHash: consumers caching derived per-row geometry (the RT "
-           "shadow BLAS sweep's BlasSourceKey revalidation) key on it";
+        << "the BLAS sweep's BlasSourceKey revalidation keys on the content hash";
+
+    m_Registry.RegisterSubmesh(key, regenerated);
+    EXPECT_EQ(notified.size(), 1u) << "a register of equal content tells no reader";
 
     token.Reset();
 }
@@ -658,6 +765,54 @@ TEST_F(GPUMeshTableTest, ReRegisterAfterSentinelAllocatesRowAgainWithoutNotifica
     token.Reset();
 }
 
+// Each reader keeps its own cursor, so both read each change. A mesh that registers is no change.
+TEST_F(GPUMeshTableTest, EachReaderReadsTheChangedMeshesOnce)
+{
+    using Result = MeshGPUChangeReader::Result;
+    MeshGPUChangeReader first;
+    MeshGPUChangeReader second;
+    const MeshGPUKey keys[] = {{GUID::Generate(), 0}, {GUID::Generate(), 0}};
+    Mesh mesh = MakeTriangleMesh(3, /*skinned=*/false);
+    const MeshGPUHandle handles[] = {m_Registry.RegisterSubmesh(keys[0], mesh),
+                                     m_Registry.RegisterSubmesh(keys[1], mesh)};
+    EXPECT_EQ(first.Read(m_Registry), Result::Unchanged) << "new meshes";
+    m_Registry.RegisterSubmesh(keys[0], mesh);
+    EXPECT_EQ(first.Read(m_Registry), Result::Unchanged) << "equal content";
+
+    mesh.Vertices[0].Position[0] += 1.0f;
+    ASSERT_EQ(m_Registry.RegisterSubmesh(keys[1], mesh), handles[1]);
+    for (MeshGPUChangeReader* reader : {&first, &second})
+    {
+        ASSERT_EQ(reader->Read(m_Registry), Result::Named);
+        ASSERT_EQ(reader->Changes().size(), 1u);
+        EXPECT_EQ(reader->Changes()[0].AssetGuid, keys[1].assetGuid);
+        EXPECT_EQ(reader->Changes()[0].Mesh, handles[1]);
+        EXPECT_TRUE(reader->NamesIndex(handles[1].Index()));
+        EXPECT_FALSE(reader->NamesIndex(handles[0].Index()));
+    }
+    ASSERT_TRUE(m_Registry.UnregisterSubmesh(keys[0]));
+    ASSERT_EQ(first.Read(m_Registry), Result::Named);
+    EXPECT_TRUE(first.NamesIndex(handles[0].Index()));
+    EXPECT_FALSE(first.NamesIndex(handles[1].Index())) << "the last read";
+    EXPECT_EQ(first.Read(m_Registry), Result::Unchanged);
+    EXPECT_FALSE(first.NamesIndex(handles[0].Index()));
+
+    const auto replace = [&](uint64_t times) {
+        for (uint64_t change = 0; change < times; ++change)
+        {
+            mesh.Vertices[0].Position[0] += 1.0f;
+            m_Registry.RegisterSubmesh(keys[1], mesh);
+        }
+    };
+    replace(MeshGPURegistry::kRetainedChanges);
+    ASSERT_EQ(first.Read(m_Registry), Result::Named) << "as many as the registry keeps";
+    EXPECT_EQ(first.Changes().size(), MeshGPURegistry::kRetainedChanges);
+    replace(MeshGPURegistry::kRetainedChanges + 1u);
+    EXPECT_EQ(first.Read(m_Registry), Result::Lost) << "one more than it keeps";
+    EXPECT_TRUE(first.Changes().empty());
+    EXPECT_EQ(first.Read(m_Registry), Result::Unchanged) << "a lost read moves the cursor too";
+}
+
 TEST_F(GPUMeshTableTest, UnregisterSubmeshFiresUnregisterNotification)
 {
     GUID guid = GUID::Generate();
@@ -692,19 +847,19 @@ TEST_F(GPUMeshTableTest, UnregisterSubmeshFiresUnregisterNotification)
 // ---------------------------------------------------------------------------
 
 // The byte-identity oracle at unit scope: a generated (index-only) mesh must
-// leave lodVertexOffset[*] == 0. The row has no reserved bytes left — 120..124
-// is lodFlags (the per-slot SSE bits) and 124..128 is lodSseScaleCeil (the
+// leave lodVertexOffset[*] == 0. The row has no reserved bytes left — 184..188
+// is lodFlags (the per-slot SSE bits) and 188..192 is lodSseScaleCeil (the
 // per-mesh cap on the per-view SSE factor) — so the oracle covers
-// lodVertexOffset (104..120) and asserts both tail words to their expected
+// lodVertexOffset (152..184) and asserts both tail words to their expected
 // values instead of to zero.
 TEST_F(GPUMeshTableTest, GeneratedMeshRowReservedTailIsZero)
 {
-    static_assert(offsetof(GPUMesh, lodVertexOffset) == 104,
-                  "lodVertexOffset must sit at offset 104 (consuming reserved _pad)");
-    static_assert(offsetof(GPUMesh, lodFlags) == 120, "lodFlags must sit at offset 120");
-    static_assert(offsetof(GPUMesh, lodSseScaleCeil) == 124,
-                  "lodSseScaleCeil must sit at offset 124");
-    static_assert(sizeof(GPUMesh) == 128, "GPUMesh row must stay 128 bytes");
+    static_assert(offsetof(GPUMesh, lodVertexOffset) == 152,
+                  "lodVertexOffset must sit at offset 152");
+    static_assert(offsetof(GPUMesh, lodFlags) == 184, "lodFlags must sit at offset 184");
+    static_assert(offsetof(GPUMesh, lodSseScaleCeil) == 188,
+                  "lodSseScaleCeil must sit at offset 188");
+    static_assert(sizeof(GPUMesh) == 192, "GPUMesh row must stay 192 bytes");
 
     Mesh mesh = MakeTriangleMesh(9, /*skinned=*/false);
     mesh.ExtraLODs.push_back({0u, 1u, 2u, 0u, 3u, 4u}); // generated (index-only) LOD1
@@ -732,7 +887,7 @@ TEST_F(GPUMeshTableTest, GeneratedMeshRowReservedTailIsZero)
 
     uint8_t bytes[sizeof(GPUMesh)];
     std::memcpy(bytes, &row, sizeof(GPUMesh));
-    for (size_t b = 104; b < 120; ++b)
+    for (size_t b = 152; b < 184; ++b)
         EXPECT_EQ(bytes[b], 0u) << "lodVertexOffset byte " << b << " must be zero";
 }
 
@@ -1040,10 +1195,80 @@ TEST_F(GPUMeshTableTest, GeneratedLevelAmongAuthoredKeepsZeroVertexOffset)
 // UnregisterModel that makes it the wrong tool for a reload.
 // =====================================================================
 
+TEST_F(GPUMeshTableTest, ASubmeshRegisteredAloneFirstLeavesNoSubmeshOfItsModelOut)
+{
+    const GUID guid = GUID::Generate();
+    ModelAsset asset(guid, "synthetic://model.glb");
+    asset.SetMeshesForTest({MakeTriangleMesh(4, false), MakeTriangleMesh(5, false), MakeTriangleMesh(6, false),
+                            MakeTriangleMesh(7, false)});
+
+    const MeshGPUHandle alone = m_Registry.RegisterSubmesh(MeshGPUKey{guid, 2u}, asset.GetMesh(2));
+    ASSERT_TRUE(alone.IsValid());
+
+    const std::vector<MeshGPUHandle> handles = m_Registry.RegisterModelMeshes(guid, asset);
+    ASSERT_EQ(handles.size(), 4u);
+    EXPECT_EQ(handles[2], alone);
+    for (uint32_t i = 0; i < 4u; ++i)
+    {
+        EXPECT_TRUE(handles[i].IsValid()) << "submesh " << i;
+        EXPECT_EQ(handles[i], m_Registry.FindHandle(MeshGPUKey{guid, i})) << "submesh " << i;
+    }
+    const std::vector<MeshGPUHandle> listed = m_Registry.GetModelHandles(guid);
+    EXPECT_TRUE(std::is_permutation(listed.begin(), listed.end(), handles.begin(), handles.end()))
+        << "the model's list holds each submesh once";
+
+    m_Registry.UnregisterModel(guid);
+    EXPECT_EQ(m_Registry.GetEntryCount(), 0u);
+}
+
+TEST_F(GPUMeshTableTest, SubmeshesRegisteredAloneInAnotherOrderComeBackInSubmeshOrder)
+{
+    const GUID guid = GUID::Generate();
+    ModelAsset asset(guid, "synthetic://model.glb");
+    asset.SetMeshesForTest({MakeTriangleMesh(4, false), MakeTriangleMesh(5, false)});
+
+    const MeshGPUHandle second = m_Registry.RegisterSubmesh(MeshGPUKey{guid, 1u}, asset.GetMesh(1));
+    const MeshGPUHandle first = m_Registry.RegisterSubmesh(MeshGPUKey{guid, 0u}, asset.GetMesh(0));
+
+    EXPECT_EQ(m_Registry.RegisterModelMeshes(guid, asset), (std::vector<MeshGPUHandle>{first, second}));
+    EXPECT_EQ(m_Registry.GetEntryCount(), 2u);
+}
+
+TEST_F(GPUMeshTableTest, ASubmeshRegisteredAlonePastTheModelsCountGoesWithTheModel)
+{
+    const GUID guid = GUID::Generate();
+    ModelAsset asset(guid, "synthetic://model.glb");
+    asset.SetMeshesForTest({MakeTriangleMesh(4, false), MakeTriangleMesh(5, false)});
+
+    ASSERT_TRUE(m_Registry.RegisterSubmesh(MeshGPUKey{guid, 3u}, MakeTriangleMesh(6, false)).IsValid());
+    const std::vector<MeshGPUHandle> handles = m_Registry.RegisterModelMeshes(guid, asset);
+    ASSERT_GE(handles.size(), 2u);
+    EXPECT_EQ(handles[0], m_Registry.FindHandle(MeshGPUKey{guid, 0u}));
+    EXPECT_EQ(handles[1], m_Registry.FindHandle(MeshGPUKey{guid, 1u}));
+    ASSERT_EQ(m_Registry.GetEntryCount(), 3u);
+
+    m_Registry.UnregisterModel(guid);
+    EXPECT_EQ(m_Registry.GetEntryCount(), 0u) << "a handle left out of the model's list stays uploaded";
+}
+
+TEST_F(GPUMeshTableTest, ASubmeshRegisteredAloneBeforeAReimportLeavesTheNewContentToTheReload)
+{
+    const GUID guid = GUID::Generate();
+    ModelAsset asset(guid, "synthetic://model.glb");
+    asset.SetMeshesForTest({MakeTriangleMesh(4, false)});
+    const MeshGPUHandle alone = m_Registry.RegisterSubmesh(MeshGPUKey{guid, 0u}, asset.GetMesh(0));
+
+    asset.SetMeshesForTest({MakeTriangleMesh(6, false), MakeTriangleMesh(5, false)});
+    ASSERT_EQ(m_Registry.RegisterModelMeshes(guid, asset).front(), alone);
+
+    const MeshGPUReloadReport report = m_Registry.ReloadModelMeshes(guid, asset);
+    EXPECT_EQ(report.SubmeshesReuploaded, 1u) << "the reload is the one place that announces new content";
+    EXPECT_TRUE(report.ChangedAnything());
+}
+
 TEST_F(GPUMeshTableTest, ReloadModelMeshesSwapsGeometryUnderTheSameHandlesAndRows)
 {
-    GUID guid{};
-    guid.Generate();
+    const GUID guid = GUID::Generate();
 
     ModelAsset asset(guid, "synthetic://model.glb");
     asset.SetMeshesForTest({MakeTriangleMesh(4, false), MakeTriangleMesh(5, false)});
@@ -1104,8 +1329,7 @@ TEST_F(GPUMeshTableTest, ReloadModelMeshesReuploadsTheMeshesAHotReloadAdopted)
 
 TEST_F(GPUMeshTableTest, ReloadModelMeshesWithIdenticalGeometryUploadsNothing)
 {
-    GUID guid{};
-    guid.Generate();
+    const GUID guid = GUID::Generate();
 
     ModelAsset asset(guid, "synthetic://model.glb");
     asset.SetMeshesForTest({MakeTriangleMesh(6, false), MakeTriangleMesh(7, false)});
@@ -1132,8 +1356,7 @@ TEST_F(GPUMeshTableTest, ReloadModelMeshesWithIdenticalGeometryUploadsNothing)
 // so it is the cheapest way to drive it.
 TEST_F(GPUMeshTableTest, ReloadModelMeshesReportsARetriedFailedUploadAsReuploaded)
 {
-    GUID guid{};
-    guid.Generate();
+    const GUID guid = GUID::Generate();
 
     ModelAsset asset(guid, "synthetic://model.glb");
     asset.SetMeshesForTest({Mesh{}}); // no vertices: UploadMesh returns before it allocates
@@ -1162,8 +1385,7 @@ TEST_F(GPUMeshTableTest, ReloadModelMeshesReportsARetriedFailedUploadAsReuploade
 
 TEST_F(GPUMeshTableTest, ReloadModelMeshesDropsSubmeshesTheReimportRemoved)
 {
-    GUID guid{};
-    guid.Generate();
+    const GUID guid = GUID::Generate();
 
     ModelAsset asset(guid, "synthetic://model.glb");
     asset.SetMeshesForTest(
@@ -1192,8 +1414,7 @@ TEST_F(GPUMeshTableTest, ReloadModelMeshesDropsSubmeshesTheReimportRemoved)
 // walks that same list, so nothing can reclaim it afterwards.
 TEST_F(GPUMeshTableTest, ReloadModelMeshesReclaimsTrailingSubmeshesAcrossAnIndexGap)
 {
-    GUID guid{};
-    guid.Generate();
+    const GUID guid = GUID::Generate();
 
     ModelAsset asset(guid, "synthetic://model.glb");
     asset.SetMeshesForTest({MakeTriangleMesh(4, false), MakeTriangleMesh(5, false)});
@@ -1231,8 +1452,7 @@ TEST_F(GPUMeshTableTest, ReloadModelMeshesReclaimsTrailingSubmeshesAcrossAnIndex
 
 TEST_F(GPUMeshTableTest, ReloadModelMeshesRegistersSubmeshesTheReimportAdded)
 {
-    GUID guid{};
-    guid.Generate();
+    const GUID guid = GUID::Generate();
 
     ModelAsset asset(guid, "synthetic://model.glb");
     asset.SetMeshesForTest({MakeTriangleMesh(4, false)});
@@ -1252,8 +1472,7 @@ TEST_F(GPUMeshTableTest, ReloadModelMeshesRegistersSubmeshesTheReimportAdded)
 
 TEST_F(GPUMeshTableTest, ReloadModelMeshesNotifiesSubscribersOnlyWhenGeometryChanged)
 {
-    GUID guid{};
-    guid.Generate();
+    const GUID guid = GUID::Generate();
 
     ModelAsset asset(guid, "synthetic://model.glb");
     asset.SetMeshesForTest({MakeTriangleMesh(4, false)});
@@ -1272,13 +1491,48 @@ TEST_F(GPUMeshTableTest, ReloadModelMeshesNotifiesSubscribersOnlyWhenGeometryCha
     m_Registry.ReloadModelMeshes(guid, asset);
     EXPECT_EQ(notifications, 1u) << "in-place geometry swap must announce itself";
 
+    notifications = 0;
+    asset.SetMeshesForTest({MakeTriangleMesh(10, false), MakeTriangleMesh(8, false)});
+    m_Registry.ReloadModelMeshes(guid, asset);
+    EXPECT_EQ(notifications, 1u) << "a reload that only adds a submesh sends one event";
+
+    notifications = 0;
+    asset.SetMeshesForTest({MakeTriangleMesh(11, false), MakeTriangleMesh(9, false)});
+    m_Registry.ReloadModelMeshes(guid, asset);
+    EXPECT_EQ(notifications, 1u) << "a reload with two changed submeshes sends one event, not one per submesh";
+
+    token.Reset();
+}
+
+// A subscriber that derives its data again inside the callback must read the reloaded model, not a part of it.
+TEST_F(GPUMeshTableTest, ReloadModelMeshesNotifiesAfterTheRegistryHasSettled)
+{
+    const GUID guid = GUID::Generate();
+    ModelAsset asset(guid, "synthetic://model.glb");
+    asset.SetMeshesForTest({MakeTriangleMesh(4, false), MakeTriangleMesh(5, false), MakeTriangleMesh(6, false)});
+    m_Registry.RegisterModelMeshes(guid, asset);
+
+    std::vector<size_t> modelHandleCounts;
+    std::vector<bool>   staleKeyResident;
+    auto token = m_Registry.SubscribeReload([&](const GUID& g) {
+        modelHandleCounts.push_back(m_Registry.GetModelHandles(g).size());
+        staleKeyResident.push_back(m_Registry.FindHandle({g, 2u}).IsValid());
+    });
+
+    // Both kept submeshes change and the third goes.
+    asset.SetMeshesForTest({MakeTriangleMesh(9, false), MakeTriangleMesh(10, false)});
+    m_Registry.ReloadModelMeshes(guid, asset);
+
+    ASSERT_EQ(modelHandleCounts.size(), 1u);
+    EXPECT_EQ(modelHandleCounts[0], 2u) << "the model's handles are keyed again before the event";
+    EXPECT_FALSE(staleKeyResident[0]) << "the dropped submesh is gone before the event";
+
     token.Reset();
 }
 
 TEST_F(GPUMeshTableTest, ReloadModelMeshesIsANoOpForAnUnregisteredModel)
 {
-    GUID guid{};
-    guid.Generate();
+    const GUID guid = GUID::Generate();
 
     ModelAsset asset(guid, "synthetic://model.glb");
     asset.SetMeshesForTest({MakeTriangleMesh(4, false)});
@@ -1296,8 +1550,7 @@ TEST_F(GPUMeshTableTest, ReloadModelMeshesIsANoOpForAnUnregisteredModel)
 // Pinned so the reload path can't quietly regress back to it.
 TEST_F(GPUMeshTableTest, UnregisterModelInvalidatesHandlesLiveComponentsStillHold)
 {
-    GUID guid{};
-    guid.Generate();
+    const GUID guid = GUID::Generate();
 
     ModelAsset asset(guid, "synthetic://model.glb");
     asset.SetMeshesForTest({MakeTriangleMesh(4, false), MakeTriangleMesh(5, false)});
@@ -1321,4 +1574,240 @@ TEST_F(GPUMeshTableTest, UnregisterModelInvalidatesHandlesLiveComponentsStillHol
     ASSERT_EQ(reregistered.size(), 2u);
     EXPECT_EQ(m_Registry.Find(handles[0]), nullptr)
         << "a stale MeshRenderer handle stays dead across re-registration";
+}
+
+namespace
+{
+
+// A triangle 0.2 m wide and 0.15 m tall about (0, y, 0), bound to joint 0 when `skinned`.
+Mesh MakeFigureTriangle(float y, bool skinned)
+{
+    Mesh m{};
+    m.Vertices.resize(3);
+    const float xs[3] = {-0.1f, 0.1f, 0.0f};
+    const float ys[3] = {y - 0.075f, y - 0.075f, y + 0.075f};
+    for (uint32_t i = 0; i < 3; ++i)
+    {
+        m.Vertices[i].Position[0] = xs[i];
+        m.Vertices[i].Position[1] = ys[i];
+        m.Vertices[i].Normal[2] = 1.0f;
+    }
+    m.Indices = {0, 1, 2};
+    m.MinBounds[0] = -0.1f;
+    m.MinBounds[1] = y - 0.075f;
+    m.MaxBounds[0] = 0.1f;
+    m.MaxBounds[1] = y + 0.075f;
+    if (skinned)
+    {
+        m.Skinned = true;
+        m.Joints0.assign(12, 0u);
+        m.Weights0.assign(12, 0.0f);
+        for (uint32_t i = 0; i < 3; ++i)
+            m.Weights0[i * 4] = 1.0f;
+    }
+    return m;
+}
+
+// A skeleton of two joints on the y axis: the hips at `hipsY` and the head at 1.6 m.
+uint32 MakeTwoJointSkeleton(float hipsY)
+{
+    auto& store = GameEngine::Engine::Renderer::SkeletonStore::Instance();
+    const uint32 id = store.CreateSkeleton(2);
+    auto* skeleton = store.Get(id);
+    const float jointY[2] = {hipsY, 1.6f};
+    for (uint32_t bone = 0; bone < 2; ++bone)
+    {
+        float* inverseBind = skeleton->InverseBind.data() + bone * 16;
+        std::fill(inverseBind, inverseBind + 16, 0.0f);
+        inverseBind[0] = inverseBind[5] = inverseBind[10] = inverseBind[15] = 1.0f;
+        inverseBind[13] = -jointY[bone];
+    }
+    return id;
+}
+
+} // namespace
+
+// A hair from its own file, bound to a body's skeleton, reaches over the skeleton's joints with the view margin: the hips
+// lie 0.725 m below the hair's centre. A reload of the model with lower hips writes the larger reach.
+TEST_F(GPUMeshTableTest, AHairFromItsOwnFileReachesOverItsSkeletonAndAReloadRewritesIt)
+{
+    const GUID guid = GUID::Generate();
+    ModelAsset asset(guid, "synthetic://hair.glb");
+    asset.SetMeshesForTest({MakeFigureTriangle(1.725f, true)});
+    asset.SetSkeletonIdForTest(MakeTwoJointSkeleton(1.0f));
+    const std::vector<MeshGPUHandle> handles = m_Registry.RegisterModelMeshes(guid, asset);
+    ASSERT_EQ(handles.size(), 1u);
+    const MeshGPUEntry* hair = m_Registry.Find(handles[0]);
+    ASSERT_NE(hair, nullptr);
+    EXPECT_GE(kCullMarginConservative * (hair->bounds.Radius() + hair->poseReach), 0.725f)
+        << "the reach holds the hips joint";
+    const float firstReach = hair->poseReach;
+
+    ModelAsset lower(guid, "synthetic://hair.glb");
+    lower.SetMeshesForTest({MakeFigureTriangle(1.725f, true)});
+    lower.SetSkeletonIdForTest(MakeTwoJointSkeleton(0.0f));
+    m_Registry.ReloadModelMeshes(guid, lower);
+    hair = m_Registry.Find(handles[0]);
+    ASSERT_NE(hair, nullptr) << "precondition: the handle is stable across the reload";
+    EXPECT_GE(kCullMarginConservative * (hair->bounds.Radius() + hair->poseReach), 1.725f)
+        << "the reload wrote the reach of the lower hips";
+    EXPECT_GT(hair->poseReach, firstReach);
+}
+
+// The rows of the parts hold the reach, so the change log names each mesh whose reach a reload changed and each copy of
+// it. The first registration of a model is no change: no part has drawn its meshes.
+TEST_F(GPUMeshTableTest, AReloadThatChangesOnlyAReachNamesTheMeshAndItsCopy)
+{
+    using Result = MeshGPUChangeReader::Result;
+    const GUID guid = GUID::Generate();
+    const auto figureWithHipsAt = [&guid](float hipsY)
+    {
+        auto asset = std::make_unique<ModelAsset>(guid, "synthetic://figure.glb");
+        asset->SetMeshesForTest({MakeFigureTriangle(1.725f, true), MakeFigureTriangle(1.0f, false)});
+        asset->SetSkeletonIdForTest(MakeTwoJointSkeleton(hipsY));
+        return asset;
+    };
+    MeshGPUChangeReader reader;
+    const auto figure = figureWithHipsAt(1.0f);
+    const std::vector<MeshGPUHandle> handles = m_Registry.RegisterModelMeshes(guid, *figure);
+    ASSERT_EQ(handles.size(), 2u);
+    const MeshGPUHandle copy =
+        m_Registry.RegisterMorphedSubmesh({GUID::Generate(), 0}, MakeFigureTriangle(1.7f, true), handles[0],
+                                          ComputeMeshContentHash(figure->GetMesh(0)));
+    ASSERT_NE(copy, handles[0]);
+    const float firstReach = m_Registry.Find(handles[0])->poseReach;
+    ASSERT_GT(firstReach, 0.0f) << "control: the skinned part has a reach";
+    EXPECT_EQ(reader.Read(m_Registry), Result::Unchanged) << "new meshes";
+
+    const MeshGPUReloadReport report = m_Registry.ReloadModelMeshes(guid, *figureWithHipsAt(0.0f));
+    ASSERT_FALSE(report.ChangedAnything()) << "control: every mesh kept its content";
+    ASSERT_GT(m_Registry.Find(handles[0])->poseReach, firstReach) << "control: the reload grew the reach";
+    ASSERT_EQ(reader.Read(m_Registry), Result::Named);
+    EXPECT_TRUE(reader.NamesIndex(handles[0].Index()));
+    EXPECT_TRUE(reader.NamesIndex(copy.Index())) << "a copy reads the reach of its source";
+    EXPECT_FALSE(reader.NamesIndex(handles[1].Index())) << "a rigid mesh has no reach";
+
+    m_Registry.ReloadModelMeshes(guid, *figureWithHipsAt(0.0f));
+    EXPECT_EQ(reader.Read(m_Registry), Result::Unchanged) << "the same reach";
+}
+
+// A registration can find a mesh that a part has drawn with the reach of an earlier figure. The change log names that
+// mesh when its reach changes, and no mesh that the registration uploads.
+TEST_F(GPUMeshTableTest, ARegistrationThatChangesTheReachOfAnEarlierMeshNamesThatMeshAlone)
+{
+    using Result = MeshGPUChangeReader::Result;
+    const GUID guid = GUID::Generate();
+    MeshGPUChangeReader reader;
+    ModelAsset onePart(guid, "synthetic://figure.glb");
+    onePart.SetMeshesForTest({MakeFigureTriangle(1.725f, true)});
+    onePart.SetSkeletonIdForTest(MakeTwoJointSkeleton(1.0f));
+    const MeshGPUHandle earlier = m_Registry.RegisterModelMeshes(guid, onePart)[0];
+    const float firstReach = m_Registry.Find(earlier)->poseReach;
+    ASSERT_EQ(reader.Read(m_Registry), Result::Unchanged) << "a new mesh";
+
+    ModelAsset twoParts(guid, "synthetic://figure.glb");
+    twoParts.SetMeshesForTest({MakeFigureTriangle(1.725f, true), MakeFigureTriangle(1.0f, true)});
+    twoParts.SetSkeletonIdForTest(MakeTwoJointSkeleton(0.0f));
+    const std::vector<MeshGPUHandle> handles = m_Registry.RegisterModelMeshes(guid, twoParts);
+    ASSERT_EQ(handles.size(), 2u);
+    ASSERT_EQ(handles[0], earlier);
+    ASSERT_GT(m_Registry.Find(earlier)->poseReach, firstReach) << "control: the registration grew the reach";
+    ASSERT_GT(m_Registry.Find(handles[1])->poseReach, 0.0f) << "control: the new mesh has a reach";
+    ASSERT_EQ(reader.Read(m_Registry), Result::Named);
+    EXPECT_TRUE(reader.NamesIndex(earlier.Index()));
+    EXPECT_FALSE(reader.NamesIndex(handles[1].Index())) << "no part has drawn the new mesh";
+}
+
+// A rigid mesh beside a skinned one in the same file gets no reach: its cull radius is its bounding radius.
+TEST_F(GPUMeshTableTest, ARigidMeshBesideASkinnedOneGetsNoPoseReach)
+{
+    const GUID guid = GUID::Generate();
+    ModelAsset asset(guid, "synthetic://figure.glb");
+    asset.SetMeshesForTest({MakeFigureTriangle(1.725f, true), MakeFigureTriangle(1.0f, false)});
+    asset.SetSkeletonIdForTest(MakeTwoJointSkeleton(1.0f));
+    const std::vector<MeshGPUHandle> handles = m_Registry.RegisterModelMeshes(guid, asset);
+    ASSERT_EQ(handles.size(), 2u);
+    ASSERT_NE(m_Registry.Find(handles[0]), nullptr);
+    ASSERT_NE(m_Registry.Find(handles[1]), nullptr);
+    EXPECT_GT(m_Registry.Find(handles[0])->poseReach, 0.0f) << "control: the skinned part has a reach";
+    EXPECT_EQ(m_Registry.Find(handles[1])->poseReach, 0.0f);
+}
+
+// A runtime copy of a skinned part (a morphed mesh) culls as its source does, also after a reload changes the reach.
+TEST_F(GPUMeshTableTest, ACopyOfASkinnedPartTakesItsPoseReach)
+{
+    const GUID guid = GUID::Generate();
+    ModelAsset asset(guid, "synthetic://hair.glb");
+    asset.SetMeshesForTest({MakeFigureTriangle(1.725f, true)});
+    asset.SetSkeletonIdForTest(MakeTwoJointSkeleton(1.0f));
+    const std::vector<MeshGPUHandle> handles = m_Registry.RegisterModelMeshes(guid, asset);
+    ASSERT_EQ(handles.size(), 1u);
+    const GUID copyGuid = GUID::Generate();
+    const MeshGPUHandle copy = m_Registry.RegisterMorphedSubmesh(
+        {copyGuid, 0}, MakeFigureTriangle(1.7f, true), handles[0], ComputeMeshContentHash(asset.GetMesh(0)));
+    const MeshGPUEntry* copyEntry = m_Registry.Find(copy);
+    ASSERT_NE(copyEntry, nullptr);
+    const float firstReach = m_Registry.Find(handles[0])->poseReach;
+    ASSERT_GT(firstReach, 0.0f) << "control: the source has a reach";
+    EXPECT_EQ(m_Registry.PoseReachOf(*copyEntry), firstReach);
+
+    ModelAsset lower(guid, "synthetic://hair.glb");
+    lower.SetMeshesForTest({MakeFigureTriangle(1.725f, true)});
+    lower.SetSkeletonIdForTest(MakeTwoJointSkeleton(0.0f));
+    m_Registry.ReloadModelMeshes(guid, lower);
+    ASSERT_GT(m_Registry.Find(handles[0])->poseReach, firstReach) << "control: the reload grew the source's reach";
+    EXPECT_EQ(m_Registry.PoseReachOf(*m_Registry.Find(copy)), m_Registry.Find(handles[0])->poseReach);
+}
+
+// A skinned part that the blend shape pass registered alone gets the reach of its figure when its model registers, and
+// the reload event goes out once. A model of one part finds every part registered. A new model, and a rigid part
+// registered alone, send no event.
+TEST_F(GPUMeshTableTest, ASkinnedPartRegisteredAloneFirstHasItsReachAfterTheModelRegisters)
+{
+    uint32_t notifications = 0;
+    auto token = m_Registry.SubscribeReload([&](const GUID&) { ++notifications; });
+    const uint32 skeleton = MakeTwoJointSkeleton(1.0f);
+    for (const bool withRigidPart : {true, false})
+    {
+        SCOPED_TRACE(withRigidPart ? "two parts" : "one part");
+        notifications = 0;
+        const GUID plainGuid = GUID::Generate();
+        ModelAsset plain(plainGuid, "synthetic://plain.glb");
+        if (withRigidPart)
+            plain.SetMeshesForTest({MakeFigureTriangle(1.725f, true), MakeFigureTriangle(1.0f, false)});
+        else
+            plain.SetMeshesForTest({MakeFigureTriangle(1.725f, true)});
+        plain.SetSkeletonIdForTest(skeleton);
+        const float plainReach = m_Registry.Find(m_Registry.RegisterModelMeshes(plainGuid, plain)[0])->poseReach;
+        ASSERT_GT(plainReach, 0.0f) << "control: a plain registration gives the skinned part a reach";
+        EXPECT_EQ(notifications, 0u) << "a new model has no row to write again";
+
+        const GUID guid = GUID::Generate();
+        ModelAsset asset(guid, "synthetic://figure.glb");
+        if (withRigidPart)
+            asset.SetMeshesForTest({MakeFigureTriangle(1.725f, true), MakeFigureTriangle(1.0f, false)});
+        else
+            asset.SetMeshesForTest({MakeFigureTriangle(1.725f, true)});
+        asset.SetSkeletonIdForTest(skeleton);
+        const MeshGPUHandle alone = m_Registry.RegisterSubmesh(MeshGPUKey{guid, 0u}, asset.GetMesh(0));
+        ASSERT_EQ(m_Registry.Find(alone)->poseReach, 0.0f) << "control: a part registered alone has no reach";
+
+        const std::vector<MeshGPUHandle> handles = m_Registry.RegisterModelMeshes(guid, asset);
+        ASSERT_EQ(handles[0], alone);
+        EXPECT_EQ(m_Registry.Find(alone)->poseReach, plainReach);
+        EXPECT_EQ(notifications, 1u);
+
+        m_Registry.RegisterModelMeshes(guid, asset);
+        EXPECT_EQ(notifications, 1u) << "a model that is registered already changes no reach";
+    }
+
+    notifications = 0;
+    const GUID guid = GUID::Generate();
+    ModelAsset rigidFirst(guid, "synthetic://rigid-first.glb");
+    rigidFirst.SetMeshesForTest({MakeFigureTriangle(1.0f, false), MakeFigureTriangle(1.725f, true)});
+    rigidFirst.SetSkeletonIdForTest(skeleton);
+    m_Registry.RegisterSubmesh(MeshGPUKey{guid, 0u}, rigidFirst.GetMesh(0));
+    const std::vector<MeshGPUHandle> handles = m_Registry.RegisterModelMeshes(guid, rigidFirst);
+    ASSERT_GT(m_Registry.Find(handles[1])->poseReach, 0.0f) << "control: the new skinned part takes a reach";
+    EXPECT_EQ(notifications, 0u) << "a rigid part registered alone has no reach to take";
 }

@@ -1,8 +1,9 @@
-// DescriptorSetCache alone, then IDevice::GetOrCreateDescriptorSet on each backend in the build. Last, the test
-// device of one interface while GE_GFX_API names another.
+// DescriptorSetCache alone, then its aging through a stub IDevice, then IDevice::GetOrCreateDescriptorSet on each
+// backend in the build. Last, the test device of one interface while GE_GFX_API names another.
 
 #include <gtest/gtest.h>
 
+#include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
 
 #include "Memory/AllocationCountScope.h"
@@ -21,7 +22,7 @@ using namespace GameEngine::Rendering;
 namespace
 {
 
-constexpr uint64_t kCachedSetBufferSize = 256;
+constexpr uint64_t kCachedSetBufferSize = 512;
 
 DescriptorSetLayoutDesc StorageBufferLayout()
 {
@@ -54,7 +55,7 @@ TEST(DescriptorSetCache, ContentsThatShareAKeyKeepTheirOwnSets)
     EXPECT_FALSE(cache.Find(sharedKey, layout, first).IsValid()) << "the replaced content still has a set";
 }
 
-TEST(DescriptorSetCache, SetThatLosesItsKeyExpiresOnTheAgeRule)
+TEST(DescriptorSetCache, SetThatLosesItsKeyRetiresOnTheEvictionSchedule)
 {
     DescriptorSetCache cache;
     const DescriptorSetLayoutDesc layout = StorageBufferLayout();
@@ -68,7 +69,7 @@ TEST(DescriptorSetCache, SetThatLosesItsKeyExpiresOnTheAgeRule)
 
     // The second set is used in each frame, so only the replaced set expires.
     std::vector<DescriptorSetHandle> expired;
-    for (uint64_t frame = 0; frame < DescriptorSetCache::kFramesKeptAfterLastUse; ++frame)
+    for (uint64_t frame = 0; frame < DescriptorSetCache::kEvictedFramesAfterLastUse; ++frame)
     {
         cache.Age(expired);
         ASSERT_EQ(cache.Find(sharedKey, layout, second), secondSet);
@@ -76,6 +77,189 @@ TEST(DescriptorSetCache, SetThatLosesItsKeyExpiresOnTheAgeRule)
     EXPECT_TRUE(expired.empty()) << "the replaced set expired before the kept frames";
     cache.Age(expired);
     EXPECT_EQ(expired, std::vector<DescriptorSetHandle>{firstSet}) << "the replaced set did not expire";
+}
+
+namespace
+{
+
+// Minimal IDevice stub exercising IDevice's descriptor-set cache lifecycle without backend allocations.
+class DescriptorSetCacheStubDevice final : public IDevice
+{
+  public:
+    using OnDestroyFn = void (*)(DescriptorSetCacheStubDevice&, DescriptorSetHandle, void*);
+
+    void AgeCache() { AgeCachedDescriptorSets(); }
+    void EvictBuffer(BufferHandle buffer) { EvictCachedDescriptorSetsUsing(buffer); }
+    uint32_t DestroyedCount() const { return m_DestroyedCount; }
+    DescriptorSetHandle LastDestroyed() const { return m_LastDestroyed; }
+    void SetOnDestroy(OnDestroyFn callback, void* userData)
+    {
+        m_OnDestroy = callback;
+        m_OnDestroyUserData = userData;
+    }
+
+    bool Initialize(const DeviceDesc&) override { return true; }
+    void Shutdown() override {}
+    const RenderingDeviceCapabilities& GetCapabilities() const override { return m_Capabilities; }
+    GraphicsAPI GetAPI() const override { return GraphicsAPI::Vulkan; }
+    uint32_t GetPipelinePushConstantRangeCount(PipelineHandle) const override { return 0; }
+    bool GetPipelinePushConstantRangeInfo(PipelineHandle, uint32_t, PushConstantRangeInfo&) const override
+    {
+        return false;
+    }
+    bool FindPipelinePushConstantRangeId(PipelineHandle, const char*, uint32_t&) const override { return false; }
+    uint32_t GetGraphicsQueueFamilyIndex() const override { return 0; }
+    uint32_t GetComputeQueueFamilyIndex() const override { return 0; }
+    uint32_t GetTransferQueueFamilyIndex() const override { return 0; }
+    bool GetPipelinePushConstantInfo(PipelineHandle, PipelinePushConstantInfo&) const override { return false; }
+    BufferHandle CreateBuffer(const BufferDesc&) override { return {}; }
+    TextureHandle CreateTexture(const TextureDesc&) override { return {}; }
+    SamplerHandle CreateSampler(const SamplerDesc&) override { return {}; }
+    PipelineHandle CreateConcreteGraphicsPipeline(const GraphicsPipelineDesc&, const PipelineFormatKey&) override
+    {
+        return {};
+    }
+    PipelineHandle CreateConcreteComputePipeline(const ComputePipelineDesc&) override { return {}; }
+    void DestroyBuffer(BufferHandle) override {}
+    void DestroyTexture(TextureHandle) override {}
+    void DestroySampler(SamplerHandle) override {}
+    void DestroyPipeline(PipelineHandle) override {}
+    void* MapBuffer(BufferHandle) override { return nullptr; }
+    void UnmapBuffer(BufferHandle) override {}
+    void UpdateBuffer(BufferHandle, size_t, size_t, const void*) override {}
+    std::unique_ptr<CommandList> CreateCommandList(QueueType) override { return nullptr; }
+    void ExecuteCommandLists(const std::vector<CommandList*>&) override {}
+    void WaitForIdle() override {}
+    bool BeginFrame() override { return true; }
+    void Present() override {}
+    WindowTargetHandle CreateWindowTarget(void*, uint32_t, uint32_t) override { return {}; }
+    bool DestroyWindowTarget(WindowTargetHandle) override { return false; }
+    bool SetActiveWindowTarget(WindowTargetHandle) override { return false; }
+    WindowTargetHandle GetActiveWindowTarget() const override { return {}; }
+    bool RecreateWindowTargetSwapchain(WindowTargetHandle, uint32_t, uint32_t) override { return false; }
+    bool GetWindowTargetSize(WindowTargetHandle, uint32_t&, uint32_t&) const override { return false; }
+    bool AcquireNextImage(uint32_t&) override { return false; }
+    bool PresentImage(uint32_t) override { return false; }
+    uint32_t GetSwapchainImageCount() const override { return 0; }
+    TextureHandle GetSwapchainImage(uint32_t) const override { return {}; }
+    IQueryPool* GetQueryPool() override { return nullptr; }
+    TextureHandle GetCurrentSwapchainImageHandle() override { return {}; }
+    DescriptorSetHandle CreateDescriptorSet(const DescriptorSetDesc&) override
+    {
+        return DescriptorSetHandle(m_NextDescriptorSetId++);
+    }
+    void UpdateDescriptorSet(DescriptorSetHandle, const DescriptorSetUpdate&) override {}
+    void DestroyDescriptorSet(DescriptorSetHandle descriptorSet) override
+    {
+        ++m_DestroyedCount;
+        m_LastDestroyed = descriptorSet;
+        if (m_OnDestroy)
+            m_OnDestroy(*this, descriptorSet, m_OnDestroyUserData);
+    }
+    bool IsTextureFormatSupported(TextureFormat, uint32_t) const override { return false; }
+
+  private:
+    RenderingDeviceCapabilities m_Capabilities{};
+    uint64_t m_NextDescriptorSetId = 1;
+    uint32_t m_DestroyedCount = 0;
+    DescriptorSetHandle m_LastDestroyed{};
+    OnDestroyFn m_OnDestroy = nullptr;
+    void* m_OnDestroyUserData = nullptr;
+};
+
+} // namespace
+
+TEST(DescriptorSetCache, WarmDeviceAgeExpiresUnusedAndEvictedSetsWithoutAllocating)
+{
+    DescriptorSetCacheStubDevice device;
+    const DescriptorSetLayoutDesc layout = StorageBufferLayout();
+
+    // Warm the device cache's expiration scratch storage with one unused-set retirement.
+    const DescriptorWrite warmWrites[] = {StorageBufferWrite(BufferHandle(1))};
+    const DescriptorSetHandle warmSet = device.GetOrCreateDescriptorSet(layout, warmWrites);
+    ASSERT_TRUE(warmSet.IsValid());
+    for (uint64_t frame = 0; frame < DescriptorSetCache::kFramesKeptAfterLastUse; ++frame)
+        device.AgeCache();
+    ASSERT_EQ(device.DestroyedCount(), 0u);
+    uint64_t warmAllocations = 0;
+    {
+        const GameEngine::Memory::AllocationCountScope warmScope(GameEngine::Memory::CountWindow::ThisThread);
+        device.AgeCache();
+        warmAllocations = warmScope.Count();
+    }
+    ASSERT_EQ(device.DestroyedCount(), 1u);
+    ASSERT_EQ(device.LastDestroyed(), warmSet);
+    EXPECT_GT(warmAllocations, 0u) << "first expiry should grow the scratch vector from 0 to 1";
+
+    // Next unused-set expiry must allocate nothing and release m_Mutex before DestroyDescriptorSet.
+    const DescriptorWrite keepWrites[] = {StorageBufferWrite(BufferHandle(2))};
+    const DescriptorSetHandle keepSet = device.GetOrCreateDescriptorSet(layout, keepWrites);
+    const DescriptorWrite unusedWrites[] = {StorageBufferWrite(BufferHandle(3))};
+    const DescriptorSetHandle unusedSet = device.GetOrCreateDescriptorSet(layout, unusedWrites);
+    ASSERT_TRUE(keepSet.IsValid() && unusedSet.IsValid());
+
+    struct ReentryState
+    {
+        const DescriptorSetLayoutDesc* Layout = nullptr;
+        std::span<const DescriptorWrite> KeepWrites;
+        DescriptorSetHandle ReturnedSet{};
+        uint32_t HitCount = 0;
+    };
+    ReentryState reentry{&layout, keepWrites};
+    device.SetOnDestroy(
+        [](DescriptorSetCacheStubDevice& dev, DescriptorSetHandle, void* userData)
+        {
+            auto* state = static_cast<ReentryState*>(userData);
+            state->ReturnedSet = dev.GetOrCreateDescriptorSet(*state->Layout, state->KeepWrites);
+            ++state->HitCount;
+        },
+        &reentry);
+
+    for (uint64_t frame = 0; frame < DescriptorSetCache::kFramesKeptAfterLastUse; ++frame)
+    {
+        device.AgeCache();
+        ASSERT_EQ(device.GetOrCreateDescriptorSet(layout, keepWrites), keepSet);
+    }
+    ASSERT_EQ(device.DestroyedCount(), 1u);
+
+    uint64_t unusedExpiryAllocations = 0;
+    {
+        const GameEngine::Memory::AllocationCountScope scope(GameEngine::Memory::CountWindow::ThisThread);
+        device.AgeCache();
+        unusedExpiryAllocations = scope.Count();
+    }
+    device.SetOnDestroy(nullptr, nullptr);
+
+    EXPECT_EQ(device.DestroyedCount(), 2u);
+    EXPECT_EQ(device.LastDestroyed(), unusedSet);
+    EXPECT_EQ(reentry.HitCount, 1u);
+    EXPECT_EQ(reentry.ReturnedSet, keepSet);
+    EXPECT_EQ(unusedExpiryAllocations, 0u) << "warm unused-set expiry allocated in IDevice::AgeCachedDescriptorSets";
+
+    // Evicted-set expiry must also reuse the warmed scratch storage without allocating.
+    const BufferHandle evictedBuffer(4);
+    const DescriptorWrite evictedWrites[] = {StorageBufferWrite(evictedBuffer)};
+    const DescriptorSetHandle evictedSet = device.GetOrCreateDescriptorSet(layout, evictedWrites);
+    ASSERT_TRUE(evictedSet.IsValid());
+    device.EvictBuffer(evictedBuffer);
+
+    for (uint64_t frame = 0; frame < DescriptorSetCache::kEvictedFramesAfterLastUse; ++frame)
+    {
+        device.AgeCache();
+        ASSERT_EQ(device.GetOrCreateDescriptorSet(layout, keepWrites), keepSet);
+    }
+    ASSERT_EQ(device.DestroyedCount(), 2u);
+
+    uint64_t evictedExpiryAllocations = 0;
+    {
+        const GameEngine::Memory::AllocationCountScope scope(GameEngine::Memory::CountWindow::ThisThread);
+        device.AgeCache();
+        evictedExpiryAllocations = scope.Count();
+    }
+
+    EXPECT_EQ(device.DestroyedCount(), 3u);
+    EXPECT_EQ(device.LastDestroyed(), evictedSet);
+    EXPECT_EQ(evictedExpiryAllocations, 0u) << "warm evicted-set expiry allocated in IDevice::AgeCachedDescriptorSets";
 }
 
 namespace
@@ -129,9 +313,11 @@ class DescriptorSetContentCacheTest : public ::testing::TestWithParam<GraphicsAP
         }
     }
 
-    DescriptorSetHandle GetSet(BufferHandle buffer, uint64_t& allocations, uint64_t range = kCachedSetBufferSize)
+    DescriptorSetHandle GetSet(BufferHandle buffer, uint64_t& allocations, uint64_t range = kCachedSetBufferSize,
+                               uint64_t offset = 0)
     {
-        const DescriptorWrite writes[] = {StorageBufferWrite(buffer, range)};
+        DescriptorWrite writes[] = {StorageBufferWrite(buffer, range)};
+        writes[0].Offset = offset;
         const GameEngine::Memory::AllocationCountScope scope(GameEngine::Memory::CountWindow::ThisThread);
         const DescriptorSetHandle set = m_Device->GetOrCreateDescriptorSet(m_Layout, writes, "CachedSetTest");
         allocations = scope.Count();
@@ -158,6 +344,26 @@ TEST_P(DescriptorSetContentCacheTest, UnchangedWritesReturnTheCachedSetAndAlloca
     EXPECT_EQ(hitAllocations, 0u) << "the second call with the same writes built a new set";
 }
 
+// The same upload slot returns every five frames. A pass recorded every third frame shifts
+// later uploads, so this slot only returns to its first offset on frame fifteen.
+TEST_P(DescriptorSetContentCacheTest, APeriodicUploadReusesItsSetWhenTheBufferAndOffsetLineUpAgain)
+{
+    constexpr uint32_t kRingDepth = IDevice::FrameRingDepth(3);
+    constexpr uint64_t kRange = kCachedSetBufferSize / 2;
+    uint64_t allocations = 0;
+    const DescriptorSetHandle first = GetSet(m_Buffers[0], allocations, kRange);
+    ASSERT_TRUE(first.IsValid());
+    RunFrames(kRingDepth);
+    const DescriptorSetHandle shifted = GetSet(m_Buffers[0], allocations, kRange, kRange);
+    ASSERT_TRUE(shifted.IsValid());
+    EXPECT_NE(shifted, first);
+    RunFrames(kRingDepth);
+    EXPECT_EQ(GetSet(m_Buffers[0], allocations, kRange, kRange), shifted);
+    RunFrames(kRingDepth);
+    EXPECT_EQ(GetSet(m_Buffers[0], allocations, kRange), first);
+    EXPECT_EQ(allocations, 0u);
+}
+
 TEST_P(DescriptorSetContentCacheTest, ChangedWriteBuildsANewSet)
 {
     uint64_t allocations = 0;
@@ -179,6 +385,35 @@ TEST_P(DescriptorSetContentCacheTest, ChangedRangeBuildsANewSet)
     ASSERT_TRUE(whole.IsValid() && half.IsValid());
     EXPECT_NE(half, whole);
     EXPECT_GT(allocations, 0u);
+}
+
+// Two passes that read through different sampler presets get a set each, so neither samples with the other's filter.
+TEST_P(DescriptorSetContentCacheTest, ChangedSamplerBuildsANewSet)
+{
+    DescriptorSetLayoutDesc layout;
+    layout.bindings.push_back({.binding = 0, .type = DescriptorType::Sampler, .shaderStages = kShaderStageCompute});
+    const SamplerHandle point = m_Device->CreateSampler(SamplerDesc::PointClamp());
+    const SamplerHandle linear = m_Device->CreateSampler(SamplerDesc::MaterialLinearClamp());
+    ASSERT_TRUE(point.IsValid() && linear.IsValid());
+    ASSERT_NE(point, linear) << "control: the two presets are two samplers";
+    const DescriptorWrite pointWrites[] = {{.Binding = 0, .Type = DescriptorType::Sampler, .Sampler = point}};
+    const DescriptorWrite linearWrites[] = {{.Binding = 0, .Type = DescriptorType::Sampler, .Sampler = linear}};
+    const DescriptorSetHandle pointSet = m_Device->GetOrCreateDescriptorSet(layout, pointWrites, "CachedSetTest");
+    const DescriptorSetHandle linearSet = m_Device->GetOrCreateDescriptorSet(layout, linearWrites, "CachedSetTest");
+    DescriptorSetHandle pointSetAgain{};
+    uint64_t allocations = 0;
+    {
+        const GameEngine::Memory::AllocationCountScope scope(GameEngine::Memory::CountWindow::ThisThread);
+        pointSetAgain = m_Device->GetOrCreateDescriptorSet(layout, pointWrites, "CachedSetTest");
+        allocations = scope.Count();
+    }
+    m_Device->DestroySampler(point);
+    m_Device->DestroySampler(linear);
+
+    ASSERT_TRUE(pointSet.IsValid() && linearSet.IsValid());
+    EXPECT_NE(linearSet, pointSet) << "the second sampler got the set of the first";
+    EXPECT_EQ(pointSetAgain, pointSet);
+    EXPECT_EQ(allocations, 0u) << "the call with the first sampler again built a new set";
 }
 
 TEST_P(DescriptorSetContentCacheTest, DestroyedResourceEvictsItsSets)

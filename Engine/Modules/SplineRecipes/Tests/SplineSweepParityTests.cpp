@@ -40,7 +40,7 @@ namespace SG = GameEngine::SplineGeometry;
 namespace
 {
 
-// SplineExtrudeController.cpp pins these.
+// Extrude/ExtrudeBuild.cpp pins these.
 constexpr float32 kChunkLengthMetres = 50.0f;
 constexpr uint32 kMaxChunks = 200;
 

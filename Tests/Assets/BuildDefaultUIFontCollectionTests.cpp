@@ -113,6 +113,32 @@ TEST_F(BuildDefaultUIFontCollection, ProjectCopyShadowsTheEditorFont)
     EXPECT_EQ(manifest.entries.size(), 1u);
 }
 
+TEST_F(BuildDefaultUIFontCollection, SheetFamilyShipsTheProjectCopyOfAShadowedFace)
+{
+    WriteFontFile(m_ProjectAssets / kFontPath);
+    WriteFontFile(m_EditorAssets / kFontPath);
+    WriteFontFile(m_EditorAssets / "Fonts/Roboto-Bold.ttf");
+    {
+        fs::create_directories(m_ProjectAssets / "UI");
+        std::ofstream(m_ProjectAssets / "UI" / "Menu.css") << ".menu { font-family: Roboto; }\n";
+    }
+    Mount();
+    const GUID projectGuid = GuidOf(m_ProjectAssets / kFontPath);
+    const GUID editorGuid = GuidOf(m_EditorAssets / kFontPath);
+    const GUID boldGuid = GuidOf(m_EditorAssets / "Fonts/Roboto-Bold.ttf");
+    const GUID sheetGuid = GuidOf(m_ProjectAssets / "UI" / "Menu.css");
+    ASSERT_FALSE(sheetGuid.IsNull());
+
+    // The walk starts at the sheet, as at a scene that names it; the default font is added after the walks.
+    AssetCollector collector(m_AssetManager);
+    AssetManifest withSheet = collector.CollectFromScenes({"UI/Menu.css"});
+    ASSERT_TRUE(collector.CollectDefaultUIFont(withSheet));
+    EXPECT_NE(withSheet.FindByGuid(projectGuid), nullptr) << "the project's copy did not ship";
+    EXPECT_EQ(withSheet.FindByGuid(editorGuid), nullptr) << "the shadowed editor copy shipped";
+    EXPECT_NE(withSheet.FindByGuid(boldGuid), nullptr) << "the editor's bold face of the named family did not ship";
+    EXPECT_EQ(withSheet.entries.size(), 3u) << "the sheet, the project's regular face and the editor's bold face";
+}
+
 TEST_F(BuildDefaultUIFontCollection, FontNoMountSuppliesIsFalseAndAddsNothing)
 {
     Mount();

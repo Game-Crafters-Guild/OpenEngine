@@ -10,7 +10,9 @@
 #include "Assets/ImportedMaterialCache.h"
 #include "Assets/ModelAsset.h"
 #include "FileSystem/FileReadQueue.h"
+#include "FileSystem/FileSystem.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "ScopedDeepTempDir.h"
 #include "TestTempDir.h"
 
 #include <algorithm>
@@ -113,6 +115,23 @@ TEST(ImportedMaterialCache, RoundTripPreservesEveryField)
 
     std::error_code ec;
     fs::remove_all(root, ec);
+}
+
+// A record in a folder whose path passes the 260 characters of a plain Windows path is written and reads back, and
+// the next write of the same materials finds it unchanged.
+TEST(ImportedMaterialCache, ARecordUnderALongPathIsWrittenAndReadsBack)
+{
+    namespace fs = std::filesystem;
+    const TestUtils::ScopedDeepTempDir root("ge_imported_material_long_path");
+    const fs::path file = root.Path() / TestUtils::LongRelativeFolder(300) / "ModelMaterials" / "model.json";
+    const ImportedMaterialData written = MakeImportedMaterial();
+
+    ASSERT_EQ(WriteImportedMaterialCache(file, {written}), ImportedMaterialCacheWrite::Written);
+    const auto read = ReadImportedMaterialCache(file);
+    ASSERT_TRUE(read.has_value());
+    ASSERT_EQ(read->size(), 1u);
+    EXPECT_EQ(read->front().Name, written.Name);
+    EXPECT_EQ(WriteImportedMaterialCache(file, {written}), ImportedMaterialCacheWrite::Unchanged);
 }
 
 TEST(ImportedMaterialCache, UnreadableRecordIsAMiss)

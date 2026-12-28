@@ -17,6 +17,7 @@
 #include "Assets/HlodMemberGather.h"
 #include "Assets/ModelAsset.h"
 #include "Components/Animation/AnimatorRef.h"
+#include "Components/Name.h"
 #include "Components/Rendering/MeshGPUData.h"
 #include "Components/Rendering/MeshRenderer.h"
 #include "Components/Rendering/SkinnedMeshRenderer.h"
@@ -41,7 +42,7 @@
 #include "EngineLogCapture.h"
 #include "ModelAssetFbxTestAccess.h"
 #include "TestCameraEye.h"
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 #include <algorithm>
 #include <chrono>
@@ -464,7 +465,7 @@ void BuildTwoMaterialModel(ModelAsset& model)
 // What a part draws: its own material, else its submesh's slot material from the model, else nothing.
 TEST(ModelRenderSetupTest, DrawnMaterialIsThePartsOwnElseItsModelsSlot)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
     RenderServices rs;
@@ -580,7 +581,7 @@ GUID GatheredMaterialOf(const Hlod::GatheredMembers& gathered, ECS::EntityHandle
 // submesh has no file material.
 TEST(ModelRenderSetupTest, ExtractionAndHlodGatherAgreeOnDrawnMaterial)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -635,7 +636,7 @@ TEST(ModelRenderSetupTest, ExtractionAndHlodGatherAgreeOnDrawnMaterial)
             const ECS::EntityHandle alwaysRefreshFollowing = alwaysRefreshFollowingEntity.GetHandle();
 
             TransformHierarchySystem hierarchy;
-            RenderExtractionSystem extraction(&renderServices, true);
+            RenderExtractionSystem extraction(&renderServices);
             ASSERT_TRUE(PrimeExtractionFastPath(world, hierarchy, extraction));
 
             constexpr double kMovedPositionX = 12.0;
@@ -758,7 +759,7 @@ ModelRenderResources SeededResources(const GUID& modelGuid, ModelAsset& model,
 // and WorldTransform — and NO SkinnedMeshRenderer / MorphTargetWeights.
 TEST(ModelRenderSetupTest, ResolveOneModelEntity_Static_WritesExpectedComponentSet)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
     RenderServices rs;
@@ -795,7 +796,7 @@ TEST(ModelRenderSetupTest, ResolveOneModelEntity_Static_WritesExpectedComponentS
 // only the MeshRenderer; the resolve reconstructs the skinned component).
 TEST(ModelRenderSetupTest, ResolveOneModelEntity_Skinned_AddsSkinnedMeshRenderer)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
     RenderServices rs;
@@ -827,7 +828,7 @@ TEST(ModelRenderSetupTest, ResolveOneModelEntity_Skinned_AddsSkinnedMeshRenderer
 // survives the resolve — the [mat k] recolor path.
 TEST(ModelRenderSetupTest, ResolveOneModelEntity_KeepsThePartsOwnMaterial)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
     RenderServices rs;
@@ -866,12 +867,60 @@ TEST(ModelRenderSetupTest, ResolveOneModelEntity_KeepsThePartsOwnMaterial)
     device->Shutdown();
 }
 
+// A model with no mesh (an animation-only file) leaves the renderer unbound. A second resolve of it writes the same
+// values, so it must not mark the MeshRenderer changed: the changed-renderer bind walk would resolve it again each frame.
+TEST(ModelRenderSetupTest, ResolveOneModelEntity_MarksTheRendererOnlyWhenItsBindingChanges)
+{
+    auto device = MakeHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    RenderServices rs;
+    ASSERT_TRUE(rs.Initialize(device.get()));
+
+    ECS::World world;
+    ModelAsset meshModel(GUID::Generate(), "mesh.fbx");
+    meshModel.SetMeshesForTest([]{ Vector<Mesh> v; v.push_back(StaticMesh("SM_Wall_01", 0)); return v; }());
+    ModelAsset clipModel(GUID::Generate(), "clip.fbx");
+
+    const GUID meshGuid = GUID::Generate();
+    const GUID clipGuid = GUID::Generate();
+    GUID slot0, slot1;
+    ModelResolveCache cache;
+    cache.emplace(meshGuid, SeededResources(meshGuid, meshModel, slot0, slot1));
+    ModelRenderResources clipResources = SeededResources(clipGuid, clipModel, slot0, slot1);
+    clipResources.meshHandles.clear();
+    cache.emplace(clipGuid, std::move(clipResources));
+
+    Components::MeshRenderer authored{};
+    authored.modelAssetGuid.Set(clipGuid);
+    const ECS::EntityHandle clip = world.Create<Components::MeshRenderer>(authored).GetHandle();
+    ResolveOneModelEntity(world, rs, clip, clipGuid, cache);
+    ASSERT_EQ(world.GetComponent<Components::MeshRenderer>(clip)->meshGpuHandleId, 0u);
+
+    authored.modelAssetGuid.Set(meshGuid);
+    const ECS::EntityHandle mesh = world.Create<Components::MeshRenderer>(authored).GetHandle();
+    world.AddComponentImmediate(mesh, Components::MakeName("mesh")); // a chunk of its own
+
+    const uint64 before = world.GetGlobalSystemVersion();
+    ResolveOneModelEntity(world, rs, clip, clipGuid, cache);
+    ResolveOneModelEntity(world, rs, mesh, meshGuid, cache);
+
+    std::vector<ECS::EntityHandle> marked;
+    auto renderers = world.Query<ECS::Read<Components::MeshRenderer>>();
+    renderers.Changed<Components::MeshRenderer>(ECS::ChangeGate{before});
+    renderers.Each([&marked](ECS::EntityHandle entity, const Components::MeshRenderer&) { marked.push_back(entity); });
+    EXPECT_EQ(marked, std::vector<ECS::EntityHandle>{mesh}) << "only the renderer whose mesh handle it bound is marked";
+    EXPECT_NE(world.GetComponent<Components::MeshRenderer>(mesh)->meshGpuHandleId, 0u);
+
+    device->Shutdown();
+}
+
 // Runtime bind walks Changed MeshRenderers and hands the unresolved ones to the
 // resolve service. An unresolvable model GUID is a miss the service records
 // once: the contract is "no crash, no retry once the miss is recorded".
 TEST(ModelRenderSetupTest, BindChangedMeshRenderers_UnresolvableGuidDoesNotCrash)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
     RenderServices rs;
@@ -887,14 +936,14 @@ TEST(ModelRenderSetupTest, BindChangedMeshRenderers_UnresolvableGuidDoesNotCrash
 
     ECS::ChangeGate gate{};
     SceneResolveService resolves;
-    BindChangedMeshRenderers(world, rs, gate, resolves);
+    BindChangedMeshRenderers(world, &rs, gate, resolves);
     EXPECT_NE(gate.LastRunVersion, 0u);
     EXPECT_EQ(resolves.Counts().HeldEntities, 1u) << "the unresolved entity was handed to the service";
-    resolves.Step(world, rs, std::chrono::milliseconds(5));
+    resolves.Step(world, &rs, std::chrono::milliseconds(5));
     EXPECT_EQ(resolves.Counts().HeldEntities, 0u);
     EXPECT_EQ(resolves.Counts().MissedEntities, 1u);
 
-    BindChangedMeshRenderers(world, rs, gate, resolves);
+    BindChangedMeshRenderers(world, &rs, gate, resolves);
     EXPECT_EQ(resolves.Counts().HeldEntities, 0u) << "an unchanged entity was handed over again";
 
     device->Shutdown();

@@ -10,10 +10,11 @@
 #include "Components/Animation/Animator.h"
 #include "Components/Animation/AnimatorRef.h"
 #include "Components/Animation/SkeletonRef.h"
-#include "Components/Rendering/MeshRenderer.h"
 #include "Core/Engine.h"
 #include "ECSModules/Rendering/ClipStore.h"
 #include "Editor/Entities/EditorComponentTraits.h"
+#include "Engine/Rendering/Playback/Playback.h"
+#include "Engine/Rendering/TimelinePlayback.h"
 #include "Editor/Entities/EditorECSHelpers.h"
 #include "ECS/World.h"
 #include "Types/Types.h"
@@ -53,7 +54,8 @@ void ApplyClipChangeLive(ECS::World& world, ECS::EntityHandle rootEntity,
 
     // Otherwise (play mode), load clip and apply directly
     std::vector<ECS::EntityHandle> subtree;
-    Editor::CollectEntitiesInSubtree(world, rootEntity, subtree);
+    Components::ParentRelationIndex parentIndex;
+    Engine::Renderer::CollectPoseSubtree(world, rootEntity, parentIndex, subtree);
 
     auto& am = EngineCore::GetInstance().GetAssetManager();
     uint32_t clipIndex = Editor::ResolveClipIndex(clipGuid, am);
@@ -81,6 +83,7 @@ struct ClipSelection
 };
 
 constexpr const char* kNoEmbeddedClipOption = "none";
+constexpr const char* kPlayModeReason = "The game poses the character in play mode.";
 
 // Drag-drop / search-dialog selection: a Model asset (FBX/GLB) picked as the
 // "animation source" resolves to its first embedded clip.
@@ -115,14 +118,27 @@ float ReadCurrentTime(ECS::World& world, ECS::EntityHandle rootEntity)
         {
             auto* anim = world.GetComponent<Components::AnimatorRef>(e);
             if (anim && anim->ClipIndex != 0)
-                return anim->Time;
+                return Engine::Renderer::Playback::ClipTimeOf(world, e);
         }
         return 0.0f;
     }
 
     // Fallback: check root directly (play mode, no preview state)
     auto* anim = world.GetComponent<Components::AnimatorRef>(rootEntity);
-    return (anim && anim->ClipIndex != 0) ? anim->Time : 0.0f;
+    return (anim && anim->ClipIndex != 0) ? Engine::Renderer::Playback::ClipTimeOf(world, rootEntity) : 0.0f;
+}
+
+// The Preview row takes input in edit mode only: the game poses the character in play mode, and the start of play
+// stops every preview.
+void ShowPreviewRowForPlayMode(Toggle* previewToggle, bool inPlayMode)
+{
+    if (inPlayMode)
+    {
+        InspectorUI::DisableRowOfControl(previewToggle, kPlayModeReason);
+        return;
+    }
+    InspectorUI::SetRowOfControlEnabled(previewToggle, true);
+    previewToggle->SetTooltip({});
 }
 
 // Format a float for display as a short string (e.g. "1.2s" or "0.5x").
@@ -188,8 +204,9 @@ void RegisterAnimatorInspector()
         //   2. Convenience dropdown of clips embedded in the model attached
         //      to this entity, if any.
         std::vector<ECS::EntityHandle> subtree;
-        Editor::CollectEntitiesInSubtree(*w, e, subtree);
-        const GUID modelGuid = Editor::FindFirstModelGuidInSubtree(*w, subtree);
+        Components::ParentRelationIndex parentIndex;
+        Engine::Renderer::CollectPoseSubtree(*w, e, parentIndex, subtree);
+        const GUID modelGuid = Engine::Renderer::FindInstanceModel(*w, subtree);
 
         auto& am = EngineCore::GetInstance().GetAssetManager();
 
@@ -502,6 +519,7 @@ void RegisterAnimatorInspector()
                 // Show/hide playback controls immediately
                 controlsPtr->Style().Set(Style::Display, v ? DisplayMode::Flex : DisplayMode::None);
             }, "Preview animation in edit mode");
+        ShowPreviewRowForPlayMode(previewToggle, IsInPlayMode(ctx));
 
         // Add controls container after the toggle in DOM order
         ctx.Parent->AddChild(std::move(controlsContainer));
@@ -586,8 +604,10 @@ void RegisterAnimatorInspector()
             Slider* timeScrubber = timeSlider;
             Label* timeValLabel = timeValuePtr;
             ctx.SimulationRefreshCallbacks->push_back(
-                [getWorld, e, controlsPtr, previewToggle, timeScrubber, timeValLabel]()
+                [context = ctx, getWorld, e, controlsPtr, previewToggle, timeScrubber, timeValLabel]()
             {
+                // The start of play may leave the inspector as it was built, so the row follows the play state here.
+                ShowPreviewRowForPlayMode(previewToggle, IsInPlayMode(context));
                 ECS::World* world = getWorld ? getWorld() : nullptr;
                 if (!world) return;
                 // Guard against entity deletion while preview is active

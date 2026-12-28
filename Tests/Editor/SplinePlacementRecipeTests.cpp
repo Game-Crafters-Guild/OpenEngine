@@ -232,9 +232,8 @@ TEST(SplinePlacementRecipe, EveryFieldParticipatesInEquality)
 
 // ---- Per-station variation: the determinism contract ----
 
-// The zero-behaviour-change promise, stated where a reviewer will look for it:
-// a recipe that has never been touched must ask for no variation at all, and
-// must conform the way every recipe authored before the knobs existed did.
+// The zero-behavior-change promise: a recipe that has never been touched asks
+// for no variation at all, and conforms as a recipe without the knobs does.
 TEST(SplinePlacementRecipe, VariationKnobsDefaultToNoOps)
 {
     const SplinePlacement fresh{};

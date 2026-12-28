@@ -191,6 +191,54 @@ TEST(ResolveTextureSlots, DuplicateDeclarationIsDeduped)
     EXPECT_FALSE(r.Rejected);
     EXPECT_EQ(r.DeclaredSlots.size(), 1u);
     EXPECT_EQ(OrdinalOf(r, "flowMask"), 0);
+    EXPECT_EQ(r.LinearDataSlots, uint8_t(1u << 0)) << "the first declaration also decides the color space";
+}
+
+// A later `linear` does not mark a name as data when its first declaration has no token.
+TEST(ResolveTextureSlots, ALaterLinearDeclarationDoesNotMarkTheNameAsData)
+{
+    const auto r = ShaderComposer::ResolveTextureSlots("// @texture flowMask\n// @texture flowMask linear\n");
+    ASSERT_FALSE(r.Rejected) << r.RejectReason;
+    EXPECT_EQ(r.LinearDataSlots, uint8_t(0));
+}
+
+// The token after a name marks its ordinal as data: `linear` sets the bit; `srgb`, no token, or a
+// word that only starts with "linear" leave it clear.
+TEST(ResolveTextureSlots, ALinearTokenMarksItsOrdinalAsData)
+{
+    const std::string src =
+        "// @texture albedoMap srgb\n"   // 0
+        "// @texture normalMap linear\n" // 1
+        "// @texture alpha linear\n"     // 2
+        "// @texture beta\n"             // 3
+        "// @texture gamma linearish\n"; // 4
+    const auto r = ShaderComposer::ResolveTextureSlots(src);
+    ASSERT_FALSE(r.Rejected) << r.RejectReason;
+    EXPECT_EQ(OrdinalOf(r, "gamma"), 4);
+    EXPECT_EQ(r.LinearDataSlots, uint8_t((1u << 1) | (1u << 2)));
+    EXPECT_TRUE(r.DeclaresLinearData("normalMap"));
+    EXPECT_TRUE(r.DeclaresLinearData("alpha"));
+    EXPECT_FALSE(r.DeclaresLinearData("albedoMap"));
+    EXPECT_FALSE(r.DeclaresLinearData("beta"));
+    EXPECT_FALSE(r.DeclaresLinearData("gamma"));
+    EXPECT_FALSE(r.DeclaresLinearData("undeclaredMask")) << "a name the surface does not declare is not data";
+}
+
+// The shipped particle surface declares both six-way response maps as data, and no other slot.
+TEST(ResolveTextureSlots, TheParticleSurfaceDeclaresItsSixWayMapsAsData)
+{
+    const fs::path surface = fs::path(RENDERING_SOURCE_DIR) / "Shaders" / "Surfaces" / "particle_surface.glsl";
+    std::ifstream in(surface, std::ios::binary);
+    ASSERT_TRUE(in.good()) << "cannot read " << surface.string();
+    const std::string source((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+
+    const auto r = ShaderComposer::ResolveTextureSlots(source);
+    ASSERT_FALSE(r.Rejected) << r.RejectReason;
+    const int positive = OrdinalOf(r, "positiveAxesMap");
+    const int negative = OrdinalOf(r, "negativeAxesMap");
+    ASSERT_GE(positive, 0);
+    ASSERT_GE(negative, 0);
+    EXPECT_EQ(r.LinearDataSlots, uint8_t((1u << positive) | (1u << negative)));
 }
 
 // ---- Compose: GE_TEXSLOT_* emission + rejection ----

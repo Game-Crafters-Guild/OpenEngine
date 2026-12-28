@@ -77,13 +77,73 @@ struct EnemyHealth : ECS::ComponentBase
 };
 ```
 
-The build scanner finds tagged components in headers and generates their registration. A tagged component defined only in a `.cpp` file is not scanned.
+The build scanner finds tagged components in headers and generates their registration. The scanner reads only a `struct` in a named namespace or in the global one. The build warns about a tagged component that it does not register: one in a `.cpp` file, one that is a `class`, and one inside another type or an unnamed namespace. There is no warning about a type that you register with `GE_REGISTER_COMPONENT`, about a base of another type, and about a type in an unnamed namespace of a `.cpp` file.
 
-The scanner does not run the preprocessor. It skips the lines of an `#if 0` branch and reads every branch of any other condition. A component that a macro declares is not registered. The scan warns with the macro's name, so declare the struct directly or register it with `GE_REGISTER_COMPONENT`. A component's name must be ASCII. A component with any other name is listed as skipped.
+The scanner takes no component and no system from the `Tests` folder at the root of a package, because the tests of a package are another build, or from a folder whose name starts with a dot. It reads the headers in every other folder of the module, also in one that the [asset ignore rules](../assets/asset-ignore-rules.mdx) skip, because your code can include them.
+
+The scanner does not run the preprocessor. It skips the lines of an `#if 0` branch and reads every branch of any other condition. A component that a macro declares is not registered. The scan warns with the macro's name, so declare the struct directly or register it with `GE_REGISTER_COMPONENT`. A component's name must be ASCII. The build stops at a component with any other name.
+
+### Fields that the scanner reads
+
+A scene saves only the fields that the scanner finds. So the compiler counts the members of each component that the scanner registers, and the build stops when the two numbers are different. The error is on the line of the member, or on the line of the component when the scanner does not know which member it is. The compiler reports C3448 (MSVC), `decomposes into` (Clang) or `names provided for structured binding` (GCC), and the next lines of the log have the place and the fix.
+
+Write each member as `Type Name;`, with an array size, an initializer, an attribute or `alignas` where you need one. The scanner cannot read these members:
+
+- A member that a macro declares, such as `FIELD(float, Height);`.
+- A member in a branch of an `#if` that is off in this build. Write the member outside the `#if`.
+- A union without a name, and a `struct` or an `enum` that is defined together with its member, such as `struct { int X; } Cell;`. Give the type a name, and declare the member on a line of its own.
+- A member with `struct` or `enum` before its type, such as `enum Team Side;`. Leave the word out.
+- A pointer to a function, and a type with parentheses in it, such as `Array<sizeof(int)>`. Give the type a name with `using`.
+
+To keep such a member and not save it, register the component with `GE_REGISTER_COMPONENT` (Explicit registration, below) and list the fields that a scene saves. The build does not count the members of such a component.
+
+### A base of your own
+
+A component can inherit the tag through a base in a header of the same module. The base can be a struct, a class with public fields, a template or an alias.
+
+```cpp title="Two components with the fields of one base"
+struct Stat : ECS::ComponentBase
+{
+    float Current = 100.0f;
+    float Maximum = 100.0f; // @ge-range 1 1000
+};
+
+struct Health : Stat {};
+struct Mana : Stat {};
+```
+
+- All fields of a component are in one struct: in the component itself, or in one of its bases. The build warns about a component with fields in two of them, and does not register it.
+- A field keeps the markers that the base gives it. A marker on the base itself, such as `@ge-no-add`, is for the base only.
+- A base that is a struct with fields is a component too. Mark it `@ge-no-add` when no entity should have it on its own, or make it a template.
+- A component with a `virtual` base, or with two bases that are components, is not registered. The build warns about it.
+- The scanner does not read a base in a header of another module, a base that a macro names, a base that is the parameter of a template (`template <class Base> struct Logged : Base`), or a base in an inline namespace that the line does not name. A component with such a base is not registered, and the build does not report it. Register it with `GE_REGISTER_COMPONENT` (Explicit registration, below).
+
+### The name of a component in a scene file
+
+A scene or prefab file names a component by its short name, `EnemyHealth.Current = 80`. When two components of the project have the same short name, the editor writes the full name of each one, with `::` between the parts:
+
+```text title="Two components with the short name Health in a .scene file"
+Combat::Health.Current = 80
+Vehicles::Health.Current = 400
+```
+
+- A component of the engine has its short name. The one exception is a name that a scene format of your game already uses: a Warning in the Log then gives a better name for the format, because a scene that opens without your module gives the lines of the format to the component of the engine. A component of yours with the name of an engine component has its full name, `MyGame::Camera`.
+- C# components follow the same rules, and their full names have `::` too: `Combat.Health` in code is `Combat::Health` in the file.
+- The full name of a component in no namespace starts with `::`, as in `::Health`.
+- You can write the full name of a component of yours by hand. The next save writes the short name when no other component has it.
+- The editor shows the namespace after such a name, as in **Health (Combat)**: in the Inspector, the Add Component menu, the undo history and the overrides of a prefab.
+
+A file from before the second component has only the short name, which can then mean both. The editor applies such a line to neither component, writes an error with both full names to the Log, and keeps the line in the file at each save. The Inspector shows the component with the badge **Name Not Clear**. Write the full name in the file, or rename one of the two components.
+
+A short name on a line that changes or removes a component of a prefab instance means the one that the entity has, when it has only one of them.
+
+Give a component a name of its own when you can. Two full names that differ only in upper and lower case, or only in `.` and `::`, are the same name in a file. Then only one of the two components is saved, the C++ one before the C# one, and an error in the Log names both.
 
 ### Marker comments
 
 A component the component scanner registers takes marker comments that change how the editor and the build treat it: the engine's own components, and a component a game declares in a header as `struct EnemyHealth : ECS::ComponentBase` (`GameSDK/Component.h`). A marker is a `//` line comment that starts with the marker; one comment can hold several markers (`// [DoNotSerialize] @ge-readonly`). A comment that starts with other text is prose, and a marker word in it has no effect. Markers are lower case: `// @GE-hidden` is prose. A documentation comment (`///`, `///<`, `//!`, `//!<`) carries no marker: a marker in it has no effect, and the scan prints a warning. A struct marker sits on the line of the `struct` or in the comment lines directly above it. A field marker sits on the field's line or directly above it. Text after the marker is free, but a marker word in it also counts.
+
+A word that starts with `@ge-` and is no marker has no effect. The build warns with its line and the nearest marker. The build also warns about a marker on a struct or a field that is not part of a component, such as a marker on a system.
 
 ```cpp title="Component and field markers"
 #include <GameSDK/Component.h>
@@ -101,11 +161,11 @@ struct SpawnHint : ECS::ComponentBase {
 | Marker | On | Effect |
 |---|---|---|
 | `@ge-no-add` | struct | The component registers, loads and saves as usual but stays out of the Add Component menu. Use it for a component a tool or a system adds, where a hand-added one would be wrong. A struct that a field of another component holds, as one value or as an array, is never offered in the menu, needs no marker, and the editor log counts such structs after each build. When a game needs both, hold an `ECS::EntityHandle` to a template entity instead of the copy, or register the held type with `GE_REGISTER_COMPONENT` (Explicit registration, below) instead of inheriting `ECS::ComponentBase`. |
-| `@ge-editor-only` | struct | The component loads, saves and shows in the editor as usual. A game export removes its lines from every scene and prefab it ships, so the shipped scene has no trace of it. The entity stays, with its other components and its children. Use it for annotations only the editor reads. |
+| `@ge-editor-only` | struct | The component loads, saves and shows in the editor as usual. A game export removes its lines from every scene and prefab it ships, so the shipped scene has no trace of it. A game that reads the project's scenes directly, such as a Player run with `--asset-root`, skips its lines with no message. The entity stays, with its other components and its children. Use it for annotations only the editor reads. |
 | `[DoNotSerialize]` | struct or field | Never saved or loaded: runtime state rebuilt every session. On a field, only that field. |
 | `@ge-readonly Writer` | struct | The engine owns the component, and `Writer` (the text after the marker) is the system that writes it. Its C# mirror is read-only, and a script's `ComponentType<T>.Set` is refused with an error that names the writer. |
 | `@ge-engine-internal Writer` | struct | Engine runtime state, no game API: the component has no C# mirror and no web type, and a script cannot write it. `Writer` is the system that writes it. |
-| `@ge-tag` | struct | A struct with no fields is a component (a tag that an entity has or not). A struct with no fields and no marker is not a component. |
+| `@ge-tag` | struct | A struct with no fields is a component (a tag that an entity has or not). A struct with no fields and no marker is not a component, and the build warns about it when it inherits `ECS::ComponentBase`. |
 | `@ge-readonly` | field | Shown in the inspector, not editable there. In the C# mirror the field is get-only, and a script's write keeps the engine's value. |
 | `@ge-hidden` | field | Not shown in the inspector and not saved in scenes. The C# mirror has no member for it, and a script's write keeps the engine's value. |
 | `@ge-tooltip Text` | field | The inspector's tooltip for the field; the text may be quoted. |
@@ -114,9 +174,11 @@ struct SpawnHint : ECS::ComponentBase {
 
 A field that refers to an asset is an `AssetRef<AssetType::...>` (`Components/AssetRef.h`), for example `AssetRef<AssetType::Audio> Sound;`. The inspector shows an asset picker for that asset type, and a scene saves the asset's GUID.
 
+A field whose type is an enum shows a dropdown with the names of the enumerators, and a scene saves the name. The enum can be in a header of the module. It can also be in a header of another module or of the engine, when the component's header includes that header. The field shows and saves a number when the names are not clear: an enumerator has a value that is not a plain number (such as `1 << 2`), the field's type is another name for the enum (`using Mode = Sim::FireMode;`), a macro declares the enum, an `#if` leaves out one of its enumerators or declares it with different ones, or the module has another enum or struct with the same name, also in a different namespace and also when no field uses it. When the build finds an enum by that name but the field's type has other enumerators, the log names the component and the field as the module loads. An enumerator that an `#if` leaves out in one build only can make a name that one build saves unreadable in the other. Declare each enumerator in all builds. It also shows and saves a number when the fields of one module use two enums of shared headers that have the same name. The build then warns and names both.
+
 A field that holds a point in the world, far from the origin, is a `Mathematics::WorldPosition` (`Mathematics/WorldPosition.h`): three doubles in meters. In a C# component, use `GameEngine.Scripting.WorldPosition`. The inspector shows one number row for each axis, a scene saves the field as `(x, y, z)`, and the editor's debug port reads and writes it as `[x, y, z]`. Each form keeps every digit of the double, so a point 300 km out loads back at the same position.
 
-The scanner skips a component that has a pointer, a reference, a `std::` container or any other template type in a field, and the build output names the component and the field.
+The build stops at a component that has a field with a pointer, a reference, a `std::` container or any other template type. The error names the component and the field. The engine copies a component as bytes, so a component cannot have a reference or a container such as `std::vector` or `std::string`. Use an `ECS::EntityHandle` to refer to an entity, `char Text[64]` for a text, and an array with a fixed size, such as `int Items[8]`, for a list. To keep a pointer or plain data such as `std::array`, register the component with `GE_REGISTER_COMPONENT` (Explicit registration, below) and leave the field out of its list. A component that no scene saves does not need to inherit `ECS::ComponentBase`.
 
 A fixed-size array field saves as one line, with every element in order inside square brackets. Each element has the form that one field of its type has: a number, `true` or `false`, a vector or a color in parentheses.
 
@@ -142,7 +204,7 @@ struct EnemyHealth
 GE_REGISTER_COMPONENT(EnemyHealth, Current, Maximum);
 ```
 
-These are alternative declarations of the same example. Use one registration path for a type.
+These are alternative declarations of the same example. Use one registration path for a type. When a `GE_REGISTER_` line in a header or a source file of the build names a component, the build generates no registration for it. A header in a folder that the build leaves out is part of the build when a file of the build includes it. A line in any other file that the build leaves out, or in the `Tests` folder of a package, has no effect. For a line in an `.inl` file, the build generates a registration too, and it warns about the line. Put no condition such as `#if` around the line, or around the include of its header: the build does not evaluate it. When the condition is false, nothing registers the component, or an old copy of the header registers its own type, and no message says so.
 
 ## Adding a system
 
@@ -168,36 +230,68 @@ struct DamageSystem : ECS::SystemBase
 };
 ```
 
-`OnStart`, `OnUpdate`, `OnPostSimulation`, and `OnDestroy` are optional hooks. Their ordering and permitted world access are defined in [Native User Systems](./native-user-systems.mdx). Use that contract when choosing between gameplay before simulation and presentation after simulation.
+`OnStart`, `OnUpdate`, `OnFixedUpdate`, `OnPostSimulation`, and `OnDestroy` are optional hooks. Their ordering and permitted world access are defined in [Native User Systems](./native-user-systems.mdx). Use that contract when choosing between gameplay before simulation, gameplay in the fixed step, and presentation after simulation.
+
+The build reports a system that would compile and never run. Each message names the file, the line, and the fix, and the editor's Log shows it. A system that a macro declares is not registered, and the build does not report it.
+
+A system can inherit `ECS::SystemBase` or `ECS::EntitySystem<Self>` through a base in a header of the same module, as [a component can](#a-base-of-your-own). `Self` is the system that runs, so a base of per-entity systems is a template: `template <class Self> struct Burning : ECS::EntitySystem<Self>`. The systems that inherit it can share its `ForEach`. A base that is a struct with a hook is a system too, and the engine runs it on its own. A base that is abstract or that has no public default constructor is no system of its own. Make any other base a template when only the systems that inherit it must run. A system that your own code creates and calls also runs on its own when it inherits an engine base, so give a part of another system no engine base. The hooks and the constants of a base are checked for each system that inherits it. A base can hold a `FixedUpdateRate` with no `OnFixedUpdate`, but each system that inherits the rate needs the hook, its own or one of a base. The scanner does not read a base in a header of another module, or a base that is the parameter of a template: a system with such a base is not registered, and the build does not report it.
+
+| Mistake | Report |
+|---|---|
+| A hook with a wrong parameter list, or a hook that is not public (in a `final` system, only a single public function with a wrong parameter list) | Error |
+| A function whose name is one slip from a hook, such as `OnUpdat` or `onUpdate`. It takes `ECS::World&` first, or only its letter case is wrong. | Error |
+| Any other function whose name is one slip from a hook, when nothing in the module calls it | Warning |
+| A system with no hook and no constructor of its own | Warning |
+| An `EntitySystem` with a `ForEach` and an `OnUpdate` of its own: the `OnUpdate` replaces the one that runs `ForEach`. An `OnUpdate` that calls `ForEach`, or the `OnUpdate` of `EntitySystem`, is correct. With `Cadence = ECS::SystemCadence::Simulation`, all of this is true for `OnFixedUpdate`, and an `OnUpdate` of its own is correct. | Warning |
+| A constant for a rate that the engine does not use, such as a `FixedUpdateRate` without an `OnFixedUpdate` (see [Authoring](./native-user-systems.mdx#authoring)), or a `Cadence` of an `EntitySystem` that is not a public constant (in a `final` system, only a public one) | Error |
+| An `Order` that is not a public `int` constant (in a `final` system, a private one gives no message, and the order is 0) | Error |
+| A `ForEach` without a component before `float dt`, without `float dt` as its last parameter, or with `static`, `const` or `noexcept` | Error |
+| A `static` constant of the type `ECS::SystemRate` or `ECS::SystemCadence` whose name is one slip from `FixedUpdateRate` or `Cadence`, when nothing in the module uses it | Error |
+| A per-entity system that inherits another one, as in `struct FastBurn : Burn`. The engine would not run the `ForEach` or use the `Cadence` of `FastBurn`, or it would run the `ForEach` of `Burn` twice. Make the base a template. An abstract base whose `ForEach` the system does not replace is correct, and so is an `override` of a virtual `ForEach`. A `ForEach` with other parameters than the virtual one of the base is an error, because it never runs. | Error |
+| A system that is abstract or that has no public default constructor, when no other type in the module inherits it: the engine cannot create it | Error |
+| A system in a `.cpp` file, a system that is a `class`, or a system inside another type or an unnamed namespace | Warning |
+
+A slip is one letter that is missing, extra, or wrong, or two letters in the wrong order. A function of your own can have such a name when the module calls it. The five hook names themselves are reserved: a function of your own must not use one, unless the system also declares the real hook. A function marked `override` or `final` belongs to another base of the system, and it is not checked. The functions of a base that is not a system are not checked. The build does not check a slip in the name `Order`. In a constant of a base that is not a system, and in a system that your own code registers, it checks only the `Order` and the public `Cadence` of an `EntitySystem`. There, the error is in `GameSDK/System.h`, and it gives the form to write. A function with the name of a constant gives no message, except an `Order`, a `FixedUpdateRate`, and a public `Cadence` of an `EntitySystem` that returns an `ECS::SystemCadence`. A private `Cadence` whose type is an alias gives no message. A misspelled constant gives none when it is not `static`, when its type is `auto` or an alias, or when `constexpr` is after the type. A `FixedUpdateRate` that the engine cannot read gives `OnFixedUpdate` in each step, and a wrong value is an error in the log when the module loads. A system that your own code registers, derives from or creates gives no warning.
 
 User systems run in ascending order of a `static constexpr int Order` member, 0 when a system declares none; give a system an `Order` when it must run after another in the same frame. See [the order systems run in](./native-user-systems.mdx#the-order-systems-run-in).
 
 ## Input
 
-A system reads the game's input from `EngineCore::GetInstance().GetRuntimeInput()` (`Core/Engine.h`), an `Input::InputSystem`: keys, mouse buttons, the mouse position and delta, and pointer lock for mouse look.
+A system reads the game's input with the functions of `Input::Script` (`Input/InputScriptApi.h`), such as `Input::Script::WasKeyPressed(Input::Key::Space)`: keys, mouse buttons, the mouse position and delta, gamepads, actions, and pointer lock for mouse look.
 
 The API, its contract and how the editor and the Player deliver input are in [The input system](../input/input-system.mdx).
 
 ## Reloading
 
-The native script manager watches source changes and rebuilds the affected module. Build output and errors are reported through the editor's log. It validates the candidate module's ABI and toolchain fingerprint before accepting it. A failed build is not a successful reload: read the diagnostic before continuing.
+The native script manager watches source changes and rebuilds the affected module. Build output and errors are reported through the editor's log. Before a module loads, it reads the module's mark from the file: the engine version, the compiler, and the packages that the module was built with must match. A failed build is not a successful reload: read the diagnostic before continuing.
 
 These files are watched:
 
 - Under the project's `Assets` folder and under the root of each package C++ module: every `.cpp`, `.cc`, `.cxx`, `.c`, `.h`, `.hpp`, `.hxx` and `.hh` file.
 - Under the root of each module that a module includes: every header. An edit of one of these headers rebuilds both modules. See [using the headers of another module](#using-the-headers-of-another-module).
-- Files and folders that the asset ignore rules skip are not watched. These include names that start with a dot (such as `.Cache`), build trees, and the folders and the file extensions that the root's `.assetignore` names.
+- Every other file that the last build of a module read, wherever it is. Examples are a header that the module includes by a relative path out of these folders (such as `../../Shared/Math.h`), a header with another extension (such as `.inl`), and a header in a folder that the rules below skip. The component scan reads each header and each `.inl` file under the module's root, also one that no file includes. It skips the `Tests` folder of a package and each folder whose name starts with a dot. An edit of one of these files rebuilds the module. The headers of the compiler and of the engine SDK are not watched.
+- Files and folders that the asset ignore rules skip are not watched, unless the last build of a module read them. These include names that start with a dot (such as `.Cache`), build trees, and the folders and the file extensions that the root's `.assetignore` names.
 - `Source/main.*` and `Source/PlayerApplication.*` directly under the module's root are not watched. These are the Player's own sources: they compile into the Player, never into the module.
 
-The module's build skips the same files.
+The module's build compiles none of the files that the rules skip.
 
-A header that a module includes by a relative path out of these folders is not watched, and an edit of it does not rebuild the module. Include the headers of a package by their path from a public include folder of the package.
+When a project opens, a watched file that changed while the editor was closed rebuilds the module.
+
+The list of the files that a build read comes from Ninja. When the editor builds a module without Ninja, the Log shows a warning once for each module in an editor session, with the cause and the fix. An edit of a file outside the folders above then does not rebuild the module. On Windows, Ninja comes with the C++ CMake tools for Windows in Visual Studio. When Ninja is there again, the editor builds that module once more, which gives it the list.
+
+After it starts, the editor looks for the compiler. On a busy PC this can take a minute. A build that starts during that time waits for the result. When you press Play, the message then shows `looking for the compiler`. An export with C# scripts waits for it too.
+
+The components of the open scene keep their values by field name. When an edit removes a field, or changes its type, the scene keeps the value as text. A save writes that text to the scene file, and the value is in the component again when the field is back. A field with a new type gets the value when the text is a value of that type. When you rename a field, the new field starts at its default (in a prefab instance, at the value of the prefab), and the value stays under the old name. C# components follow the same rules.
+
+A [marker](#marker-comments) that an edit adds or removes counts from the load of the new build. For example, a save writes a component again after you delete its `[DoNotSerialize]`. A C++ component that an edit deletes leaves the Add Component menu, and the scenes keep its lines.
+
+A C# script can also reload during Play. Stop brings back the scene of before Play, and no value of the running game goes to the scene file. When that reload removed a field, the scene keeps the value that the field had before Play as text. An undo does the same with the value from before the edit.
 
 Build duration depends on the source and toolchain. Component data restoration and module replacement have failure paths. Keep authored scenes saved rather than relying on a reload to preserve every live change.
 
 ### Play mode
 
-User systems start when Play begins and stop when Play ends. `OnUpdate` runs before the engine simulation. `OnPostSimulation` runs later in the scheduled frame. See [the lifecycle guide](./native-user-systems.mdx) for delivery, pause, and reset behavior.
+User systems start when Play begins and stop when Play ends. Each Play makes new objects, so the members of a system start fresh. `OnUpdate` runs before the engine simulation. `OnPostSimulation` runs later in the scheduled frame. See [the life of a system](./native-user-systems.mdx#the-life-of-a-system) for what a system keeps, and [the delivery table](./native-user-systems.mdx#delivery) for pause and reset behavior.
 
 ## Editor extensions
 
@@ -220,7 +314,7 @@ Build in your IDE is the editor's build. The editor writes two files at the proj
 | `CMakeLists.txt` | The CMake project of the module: its sources and headers, the SDK include directories, import libraries, and compile definitions. |
 | `CMakeUserPresets.json` | One configure preset and one build preset, both named `editor`. They name the editor's own build tree (`.Cache/NativeScripts/<configuration>/build/ninja`), the Ninja generator, the build type of the editor's module build, the SDK, and the make program that takes turns with the editor. On Windows, the configure preset also holds the compiler environment of the editor, so the IDE compiles with the editor's compiler. |
 
-When the project has C++ sources under `Assets`, the editor checks `CMakeLists.txt` at each project open and each build. The editor checks `CMakeUserPresets.json` once at each project open, also when the project has no C++ sources. It writes a file only when the file is missing or its text differs from the text that the editor makes for the project at that check. It also writes `.Cache/NativeScripts/CMakeUserPresets.json.written`, which records what it wrote last. Each write goes to a temporary file beside its target (`<file>.<id>.tmp`), which then replaces the target. A crash can leave that temporary file behind, and the next write of the same file removes it first. Only a temporary file of that file's own name goes: a temporary file of a longer name that ends in it stays.
+When the project has C++ sources under `Assets`, the editor checks `CMakeLists.txt` at each project open and each build. The editor checks `CMakeUserPresets.json` once at each project open, also when the project has no C++ sources. It writes a file only when the file is missing or its text differs from the text that the editor makes for the project at that check. It also writes `.Cache/NativeScripts/CMakeUserPresets.json.written`, which records what it wrote last. Each write goes to a temporary file beside its target (`<file>.ge-<id>.tmp`), which then replaces the target. A crash can leave that temporary file behind, and the next write of the same file removes it first. Only a temporary file of that file's own name goes: a temporary file of a longer name that ends in it stays.
 
 Both root files hold paths of this computer. Keep them out of version control. For a project in git, add these lines to the `.gitignore` file at the project root. The leading `/` matches the files at the project root only.
 
@@ -249,7 +343,7 @@ What Build in the IDE does:
 - Both generated files carry the editor's marker: the first line of `CMakeLists.txt`, which starts with `# AUTO-GENERATED by NativeScripting UserProjectGenerator`, and an entry in the `vendor` object of `CMakeUserPresets.json`. A file of the same name without the marker is a file that you wrote, and the editor never replaces it. For a presets file without the marker, the Log names the file and the fix: move that file to another folder, and the editor writes its own at the next project open. When you edit the editor's presets file, the editor keeps it, and the Log says so. Delete the file to get the editor's presets again.
 - A project that must keep a `CMakeLists.txt` of its own at its root cannot build a native module until that file is moved. The build stops with a message that names the file: move that file to another folder, then build again.
 - Editors of two build configurations that open one project share the presets file. The editor that opened the project last names its build tree.
-- The presets need Ninja. Without Ninja, the editor builds with the default generator, writes no presets, and the Log says `Install Ninja (it comes with the CMake tools of Visual Studio) to build this project from an IDE.`
+- The presets need Ninja. Without Ninja, the editor builds with the default generator, writes no presets, and the Log says what is missing and how to install it.
 
 The generated file's baked `GAMEENGINE_SDK_DIR` is a last-known-good default. The editor passes the current SDK on each configure that it starts. Let the editor write the files again after you change the engine installation.
 
@@ -257,6 +351,12 @@ The generated file's baked `GAMEENGINE_SDK_DIR` is a last-known-good default. Th
 
 - **No native scripting:** check that the staged SDK manifest is present beside the editor and that the build log reports a usable toolchain.
 - **A component does not register:** put its tagged declaration in a header, or use explicit registration with the field list.
-- **A module is refused:** rebuild it against the matching engine and configuration. An ABI or fingerprint mismatch is not bypassed.
+- **The build stops at a member of a component, with `decomposes into` or C3448:** the scanner cannot read the member. See Fields that the scanner reads, above.
+- **The build stops because a scene schema of your own is an abstract class, with `GetOwnedComponentType` in the message:** a schema (`Scene::ISceneComponentSchema`) states the component that it writes. For a component `Health`, add `ECS::ComponentTypeId GetOwnedComponentType() const override { return ECS::GetComponentTypeId<Health>(); }`.
+- **Lines of a scene schema of your own are missing from a saved scene:** a save asks a schema only for the entities that hold the component of `GetOwnedComponentType`. When the schema also writes lines for an entity without that component, return the other component types from `GetOtherSourceTypes`.
+- **A system never runs, or a marker has no effect:** look in the Log for a warning of the last build that compiled the file. The warning names the line and the fix.
+- **A module does not load, and the message says that it was built for another engine version:** follow the message. For a project or package with sources, the editor builds the module again. When the engine was built again while the editor runs, build the Editor to its end and start it again. A finished module that a package ships must come from a new version of the package, built with this engine.
+- **A module does not load with `cannot load the module:` and a missing symbol or procedure:** a header declares a function that this engine does not have. Change the call in your code and build the module again. On Windows the text of the system does not name the function; the error of the build does.
+- **A module does not load, and the message says `its start code failed`:** the constructor of a component or of a global object uses a null pointer, throws an exception, or fails in another way. The engine makes one object of each component when the module loads, to read the default values. On Windows the message names the function and the line. Repair it and save the file; the last build stays loaded until then. On macOS and Linux such a fault ends the editor.
 - **Text outside ASCII shows wrong, or the build log shows warning C4828:** the source is saved in another encoding. Save it as UTF-8 and rebuild.
 - **A build fails:** inspect the compiler output under `.Cache/NativeScripts/<configuration>/build` and the editor log.

@@ -176,7 +176,8 @@ struct ViewDesc
     bool worldHidden = false;
     // True for a game view whose worldPaused follows its world's active camera. Extraction then
     // copies the camera's pause into worldPaused before it reads the view, so the frame that
-    // resumes the camera extracts the view and draws it.
+    // resumes the camera extracts the view and draws it. While a scene load holds the world paused,
+    // the view stays paused (ViewRegistry::HoldActiveCameraViewsWorld).
     bool worldPauseFollowsActiveCamera = false;
 
     // Whether the view's passes, its own shadow passes included, leave out what the

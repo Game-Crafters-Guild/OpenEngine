@@ -1,7 +1,7 @@
 #pragma once
 
 // A model's material slot table, the import setting kModelMaterialSlotsMetaKey. Engine-internal: the
-// model render setup reads it; no code outside the engine library writes or reads it.
+// model render setup and the export read it; no code outside the engine library writes or reads it.
 
 #include "AssetCore/GUID.h"
 #include "Types/Types.h"

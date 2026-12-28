@@ -1,11 +1,11 @@
 """Generates the Blank template's picker thumbnail: an illustrated card of what the template holds.
 
-The sky gradient is the Blank scene's own Game View sky (zenith to horizon), with a thin horizon
-line and a camera and a sun drawn as line glyphs. The card carries no text: the picker prints the
-template's description directly below the image. The picker shows the 680x410 image covering a
-280x131 preview, so it is scaled by 680/280 and loses about 46 rows top and bottom: everything
-drawn stays inside that window. The glyph pair is centred vertically on the image, which is the
-centre of that window, and the horizon sits below it.
+The sky gradient is the Blank scene's own Game View sky between its clouds (zenith to horizon), with
+a thin horizon line and a camera, a sun, and a cloud drawn as glyphs. The card carries no text: the
+picker prints the template's description directly below the image. The picker shows the 680x410
+image covering a 280x131 preview, so it is scaled by 680/280 and loses about 46 rows top and bottom:
+everything drawn stays inside that window. The glyphs are centered vertically on the image, which is
+the center of that window, and the horizon sits below them.
 
 Run from anywhere: python generate_blank_thumbnail.py
 """
@@ -22,12 +22,13 @@ SUPERSAMPLE = 4
 HORIZON_Y = 280
 GLYPHS_CENTRE_Y = HEIGHT // 2  # the camera and sun together span 104 rows, the sun 28 rows higher
 
-ZENITH = (15, 74, 140)     # the Blank scene's sky at the top of its Game View
-MID_SKY = (49, 105, 157)
-HORIZON = (82, 118, 143)
-BELOW = (66, 96, 118)      # below the horizon, a step darker so the line reads
+ZENITH = (37, 76, 111)     # the Blank scene's sky at the top of its Game View
+MID_SKY = (59, 95, 121)
+HORIZON = (98, 107, 100)
+BELOW = (80, 84, 78)       # below the horizon, a step darker so the line reads
 GLYPH = (236, 242, 248)
 SUN = (255, 236, 196)
+CLOUD = (244, 234, 214)    # the sunlit side of the scene's clouds
 
 
 def lerp(a, b, t):
@@ -69,6 +70,14 @@ def draw_sun(draw, s, cx, cy):
                    ((cx + dx * outer) * s, (cy + dy * outer) * s)], fill=SUN, width=4 * s)
 
 
+def draw_cloud(draw, s, cx, cy):
+    for dx, dy, radius in [(-26, 4, 15), (-6, -8, 28), (18, 0, 17)]:
+        draw.ellipse([(cx + dx - radius) * s, (cy + dy - radius) * s,
+                      (cx + dx + radius) * s, (cy + dy + radius) * s], fill=CLOUD)
+    draw.rounded_rectangle([(cx - 41) * s, (cy - 1) * s, (cx + 39) * s, (cy + 20) * s],
+                           radius=10 * s, fill=CLOUD)
+
+
 def main():
     s = SUPERSAMPLE
     image = Image.new("RGB", (WIDTH * s, HEIGHT * s))
@@ -76,6 +85,7 @@ def main():
     draw_background(draw, s)
     draw_camera(draw, s, 250, GLYPHS_CENTRE_Y + 22)
     draw_sun(draw, s, 446, GLYPHS_CENTRE_Y - 6)
+    draw_cloud(draw, s, 480, GLYPHS_CENTRE_Y + 22)
     image = image.resize((WIDTH, HEIGHT), Image.LANCZOS)
     image.save(OUT, optimize=True)
     print(f"{OUT} {image.size} {OUT.stat().st_size} bytes")

@@ -480,6 +480,14 @@ bool HumanoidNameMatcher::IsRequiredBone(HumanBone bone)
     return false;
 }
 
+HumanoidNameMatcher::NameSide HumanoidNameMatcher::SideOf(std::string_view boneName)
+{
+    const NormalizedName name = Normalize(boneName);
+    if (name.HasLeft == name.HasRight)
+        return NameSide::None;
+    return name.HasLeft ? NameSide::Left : NameSide::Right;
+}
+
 HumanBone HumanoidNameMatcher::Match(std::string_view boneName) const
 {
     if (boneName.empty()) return HumanBone::None;

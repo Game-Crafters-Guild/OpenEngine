@@ -384,3 +384,23 @@ TEST(RenderedViewReport, IndirectSlotsCountOnlyWhileARequestAsksForThem)
     EXPECT_TRUE(stats.Read().passes.empty()) << "a stopped tally still shows a counted frame";
 }
 } // namespace
+
+TEST(RenderedViewReport, EachFieldOfThePipelineReadinessHoldsItsCount)
+{
+    using GameEngine::Rendering::FramePipelineWork;
+    const FramePipelineWork::Counts counts{
+        .Compiles = 3,
+        .LastCompile = "Smoke",
+        .Builds = 2,
+        .LongestBuildMs = 41.5,
+        .RecentBuilds = {{"Ocean", "Water", 41.5, FramePipelineWork::BuildKind::Waited},
+                         {"Fog", "Sky", 2.0, FramePipelineWork::BuildKind::RanItself}}};
+    const nlohmann::json expected = {{"frameThreadCompiles", 3},
+                                     {"lastFrameThreadCompile", "Smoke"},
+                                     {"frameBuilds", 2},
+                                     {"longestFrameBuildMs", 41.5},
+                                     {"recentFrameBuilds",
+                                      {{{"pass", "Ocean"}, {"pipeline", "Water"}, {"ms", 41.5}, {"waited", true}},
+                                       {{"pass", "Fog"}, {"pipeline", "Sky"}, {"ms", 2.0}, {"waited", false}}}}};
+    EXPECT_EQ(GameEngine::Editor::BuildPipelineReadinessReport(counts), expected);
+}

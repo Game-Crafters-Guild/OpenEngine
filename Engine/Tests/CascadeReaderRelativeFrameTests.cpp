@@ -318,7 +318,7 @@ std::optional<float> RunGlareCasters(IDevice& device, SunGlareRenderFeature& gla
     const Mathematics::Vector4 zeros{};
     const BufferHandle shadowData = objects.HostBuffer(&view.ShadowData(), sizeof(ShadowDataGPU));
     const BufferHandle result = objects.HostBuffer(&zeros, kCastersBufferBytes);
-    const DescriptorSetHandle set = objects.Set(glare.GetCastersLayout());
+    const DescriptorSetHandle set = objects.Set(glare.GetCastersSetDesc().layout);
     const auto pipeline = device.GetOrCreateComputePipeline(glare.GetCastersPipelineId());
     if (!shadowArray.IsValid() || !compare.IsValid() || !set.IsValid() || !pipeline.IsValid())
         return std::nullopt;

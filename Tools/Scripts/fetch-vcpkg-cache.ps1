@@ -4,7 +4,7 @@
 # $env:VCPKG_DEFAULT_BINARY_CACHE if set, else %LOCALAPPDATA%\vcpkg\archives.
 # Shared by every clone and worktree on the machine.
 #
-# Requires GitHub CLI (gh) and authentication (private repo):
+# Requires GitHub CLI (gh) and a login:
 #   gh auth login
 
 param(

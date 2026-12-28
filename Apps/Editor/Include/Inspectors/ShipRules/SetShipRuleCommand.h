@@ -26,6 +26,7 @@ class SetShipRuleCommand final : public IEditorCommand
 
     const char* GetName() const override { return "Change Ship Rule"; }
     const char* GetTypeName() const override { return "SetShipRuleCommand"; }
+    bool HoldsFileContent() const override { return true; }
 
     void Do() override;
     void Undo() override;

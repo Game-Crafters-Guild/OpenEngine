@@ -41,8 +41,8 @@ set(_dest "${DEST_ROOT}/${_platform_dir}")
 
 # One platform dir per config per toolchain: siblings that share this build's
 # <platform>-<arch>- prefix under a different fingerprint can never pass the
-# loader's engine_abi gate against this tree's binaries — they are residue of
-# ABI changes and only accumulate dead DLL+PDB sets (observed >200 MB per
+# loader's comparison of marks against this tree's binaries — they are residue of
+# toolchain changes and only accumulate dead DLL+PDB sets (observed >200 MB per
 # config). Dirs for other platform prefixes are left alone.
 string(REGEX MATCH "^(.+-)[0-9a-f]+$" _unused_match "${_platform_dir}")
 if(CMAKE_MATCH_1)

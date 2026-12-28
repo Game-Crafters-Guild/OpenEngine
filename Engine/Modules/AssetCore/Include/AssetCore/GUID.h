@@ -42,7 +42,7 @@ public:
      * @brief Generate a new random (RFC 4122 version 4) GUID: 122 random bits.
      * Thread-safe without locking: every thread draws from its own generator.
      */
-    static GUID Generate();
+    [[nodiscard]] static GUID Generate();
 
     // Deterministically derive a child GUID from a parent GUID and a sub-key (e.g., "animations/Walk")
     static GUID Derive(const GUID& parent, const String& subKey);

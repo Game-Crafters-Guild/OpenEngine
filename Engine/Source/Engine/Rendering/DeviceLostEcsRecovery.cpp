@@ -27,9 +27,9 @@ DeviceLostEcsRecoveryReport RecoverEcsComponentHandlesAfterDeviceRebuild(
     //     data on its next tick. The registry entry still exists post-rebuild (the
     //     registry survives; only its GPU buffers died), so Find() would report the
     //     dead handle as valid and the system would skip the rebuild — zeroing the
-    //     handle is what forces runtimeMissing. runtimeModelGuid is LEFT SET so the
-    //     system unregisters the stale entry before re-registering. sourceMeshGpuHandleId
-    //     is asset-backed (slice 4 restores it in place) and is left alone.
+    //     handle is what forces runtimeMissing, and the system then unregisters the
+    //     stale entry before re-registering. sourceMeshGpuHandleId is asset-backed
+    //     (slice 4 restores it in place) and is left alone.
     // A device loss invalidates every entity's GPU state, disabled ones
     // included: their handles are just as dead, and they are re-enabled later.
     world.Query<ECS::Write<Components::MorphTargetWeights>>()
@@ -63,7 +63,7 @@ DeviceLostEcsRecoveryReport RecoverEcsComponentHandlesAfterDeviceRebuild(
     // (3) Belt-and-suspenders full-lane escalation. The column stamp above already
     //     trips E5 for this world; this also flags the RenderServices full-extraction
     //     hook so the first extraction after resume takes the full lane even if the
-    //     probe path is bypassed (extraction feed disabled, caches unprimed). One
+    //     probe path is bypassed (no transform feed, caches unprimed). One
     //     boolean, consumed once — free at steady state.
     renderServices.RequestHlodResidencyExtraction();
     report.FullExtractionRequested = true;

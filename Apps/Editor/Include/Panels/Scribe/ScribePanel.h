@@ -131,6 +131,7 @@ class ScribePanel final : public AssetBoundDockPanel
     void Select(RowKey key);
     void SaveDocument(AfterSave after);
     void WriteDocument(AfterSave after);
+    void EndSave(AfterSave after, const std::string& error);
     void ConfirmSaveWithRefusal(AfterSave after);
     void ConfirmPendingOpen();
     void CancelPendingOpen();
@@ -148,9 +149,11 @@ class ScribePanel final : public AssetBoundDockPanel
     RowKey m_Selected;
     std::weak_ptr<const ScribeDocument> m_ShownDocument;
     uint64 m_ShownVersion = ~uint64{0};
+    std::filesystem::path m_ShownPath; // a rename changes it, and no version
     uint64 m_ShownNamesVersion = ~uint64{0};
     // Why the last Save failed, with the fix; empty after a Save that wrote the file.
     std::string m_SaveError;
+    bool m_SaveWaitsForAnswer = false; // the question about a file that changed on disk shows
     bool m_NeedsBuild = true;
     // Set by a build that shows a selected row: the next layout scrolls the row into view.
     bool m_RevealSelectedRow = false;

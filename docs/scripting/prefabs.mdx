@@ -57,11 +57,11 @@ public partial struct TrainSoldiers : IEntitySystem
 ::::
 :::::
 
-A spawned instance is a set of plain entities. Change them with the usual component calls. The entities of a spawn carry no scene identity, so a scene save does not write them.
+A spawned instance is a set of plain entities. Change them with the usual component calls. The entities of a spawn have no scene identity in the running world. A [save of the world](save-files.mdx) writes them as it writes the objects of the scene.
 
 ## Despawn an instance
 
-A despawn destroys the root and every entity under it in the hierarchy. A destroy of the root alone destroys only the root, and its children stay in the world, so use a despawn to remove an instance. The entities go at the point where a destroy goes: in C#, after all systems complete. A root that is not alive destroys nothing.
+A despawn destroys the root and every entity under it in the hierarchy. A destroy of the root alone destroys only the root, and its children stay in the world, so use a despawn to remove an instance. The entities go at the point where a destroy goes: in C#, after the C# systems of the frame, or at the end of the step when `OnFixedUpdate` or a `[SimulationSystem]` asks for it. A root that is not alive destroys nothing.
 
 :::::tabs
 ::::tab[C++]
@@ -82,7 +82,11 @@ public void Despawn(Entity root);
 
 ## Keep a prefab loaded
 
-A spawn works only for a prefab that is loaded. A prefab is loaded while a loaded scene places an instance of it, or while a component in a loaded scene holds a `PrefabRef` field that names it. The engine unloads a prefab at the end of the frame in which the last such scene is unloaded.
+A spawn works only for a prefab that is loaded. A prefab is loaded while a loaded scene places an instance of it, or while a component in a loaded scene holds a `PrefabRef` field that names it. The prefabs that a loaded prefab names are loaded too, at every depth: a scene that places a barracks loads the soldier that the barracks names, and the bullet that the soldier names.
+
+A field that you set, paste or duplicate in the editor counts from the next start of Play. A field that a script sets while the game runs loads nothing, so give each prefab that the game can spawn a field in the scene or in a prefab that the scene uses.
+
+A prefab stays in memory from the open of the scene until the scene closes, also when no field names it any more. The engine unloads a prefab at the end of the frame in which the last scene that needs it is unloaded. So a prefab that names many others brings all of them into memory with each scene that uses it.
 
 Give the component that spawns a `PrefabRef` field, and assign the prefab to it in the scene:
 
@@ -120,6 +124,25 @@ Prefab Soldier.prefab is not loaded. Reference it from a PrefabRef field of a co
 ## Place an instance in a scene
 
 `Scene::PlacePrefab`, in `Scene/PrefabAuthoring.h`, takes the same arguments as `Scene::SpawnPrefab` and is for tools that build a scene, such as the editor when you drop a prefab into the Scene View. It loads the prefab from its file when the prefab is not loaded, and keeps it loaded while `world` exists, together with the prefabs that its `PrefabRef` fields name, as a scene load does. It also gives the instance a scene identity, so a save of the scene writes the instance as a reference to the prefab. A game spawns with `Scene::SpawnPrefab`, which never reads a file.
+
+## Copy an entity of a running game
+
+`Scene::CopyEntitySubtrees`, in `Scene/EntityCopy.h`, copies entities with everything below them:
+
+```cpp title="A second crate beside the first one"
+const std::vector<ECS::EntityHandle> copies = Scene::CopyEntitySubtrees(world, std::array{crate});
+if (!copies.empty())
+    world.GetComponentForWrite<Components::Transform>(copies[0])->Position.X += 2.0;
+```
+
+A copy is an object of its own. It has the values that the components of the original have at the call, and the engine gives it its own physics body, skeleton pose, spline points and terrain, so each one moves and plays without the other. What runs starts again, as after a load: a body has the start velocity of its **Physics Body**, an animation graph is at its first state, and an agent looks for its own path. When a component of the original names an entity below it, such as the wheels of a car, the component of the copy names the copy of that entity; an entity outside stays the same for both. The copy has the parent, the place and the name of the original. The list holds one copy for each entity that you gave, in the same order; it is empty when one of them is not alive or the world has no room, and the world then has no part of a copy. Call it from the main thread, outside a system or a job. In the C# API there is no such call: make a prefab and spawn it.
+
+A copy of a placed instance is one more placed instance, and a copy of a spawned one is one more spawned one. A copy of a subscene is one more subscene of the same file, at the offset of the first one. To put it at another place, write another `offset` in the scene file: a save does not keep a move of its objects. Copy an object that changed since it came into the world. For many equal objects, such as bullets or trees, make a prefab and spawn it: each call of `Scene::CopyEntitySubtrees` reads the parent of every entity of the world to find what is below the roots, and a spawn does not. The roots must be different objects, and none of them below another one.
+
+Some names of an entity stay on the original, so set them on the copy yourself:
+
+- An `EntityHandle` in a `std::array` or in a nested struct of a component.
+- The scene data of a component whose module is not loaded. The copy keeps the text of each line. When a line holds the id of an entity of the copied tree, a warning in the log names it: build the game module, then copy again.
 
 ## When a prefab file changes
 

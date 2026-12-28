@@ -38,10 +38,10 @@ layout(set = 0, binding = 1) uniform SkyUBO
     vec3  moonDirectionWS;    float moonIntensity;
     float moonAngularRadius;
     float skyRotateAroundZenithRadians;
-    float moonUboPad1;
+    float staticExposure;
     float moonUboPad2;
     vec3  sunColor;           float sunIntensity;
-    float timeOfDayHours;     float starsUndoCompensation;
+    float timeOfDayHours;     float autoExposureResolves;
     float viewportAspect;     float tanHalfFovY;
     vec2  viewportResolution; float nightSkyBlend; float skyTimeSeconds;
     vec4  starModel;    // x = limiting magnitude, y = highlight compression, z = twinkle amount, w = twinkle rate

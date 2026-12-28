@@ -14,8 +14,10 @@
 #include "Logger/Logger.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
+#include <span>
 
 namespace GameEngine::Engine::Renderer { using namespace ::GameEngine::Rendering; }
 
@@ -51,6 +53,13 @@ void RequestModelIfNotResident(const GUID& modelGuid)
     (void)EngineCore::GetInstance().GetAssetManager().GetAssetOrRequestLoad(modelGuid);
 }
 
+// The content hash of a model's mesh: the one its load computed, or a new one when the meshes changed after the load.
+uint64 ModelMeshContentHash(const ModelAsset& model, uint32 meshId)
+{
+    const std::span<const uint64> loaded = model.GetMeshContentHashes();
+    return loaded.size() == model.GetMeshCount() ? loaded[meshId] : ComputeMeshContentHash(model.GetMesh(meshId));
+}
+
 bool AnyNonZeroWeight(const Components::MorphTargetWeights& weights, uint32 count)
 {
     const uint32 clampedCount = std::min(count, Components::MorphTargetWeights::kMaxWeights);
@@ -62,29 +71,6 @@ bool AnyNonZeroWeight(const Components::MorphTargetWeights& weights, uint32 coun
     return false;
 }
 
-bool WeightsChanged(const Components::MorphTargetWeights& weights, uint32 count)
-{
-    if (weights.appliedVersion != weights.version)
-        return true;
-    const uint32 clampedCount = std::min(count, Components::MorphTargetWeights::kMaxWeights);
-    for (uint32 i = 0; i < clampedCount; ++i)
-    {
-        if (weights.weights[i] != weights.appliedWeights[i])
-            return true;
-    }
-    return false;
-}
-
-void MarkWeightsApplied(Components::MorphTargetWeights& weights, uint32 count)
-{
-    const uint32 clampedCount = std::min(count, Components::MorphTargetWeights::kMaxWeights);
-    std::fill(weights.appliedWeights,
-              weights.appliedWeights + Components::MorphTargetWeights::kMaxWeights,
-              0.0f);
-    std::memcpy(weights.appliedWeights, weights.weights, sizeof(float) * clampedCount);
-    weights.appliedVersion = weights.version;
-}
-
 void ClearGuid(uint8 (&bytes)[16])
 {
     std::memset(bytes, 0, 16);
@@ -94,7 +80,8 @@ void ClearGuid(uint8 (&bytes)[16])
 // frame, and MeshRenderer/LocalBounds are columns Changed<>-gated consumers
 // probe. Write grants stamp the whole (chunk, column), so grants are taken
 // only when a value actually differs — idle frames must not stamp (same
-// idiom as SkyEnvironmentSystem's per-frame sun writes).
+// idiom as SkyEnvironmentSystem's per-frame sun writes). New vertices are the
+// exception: they always take the MeshRenderer grant.
 void AssignMeshGpuHandle(ECS::World& world, ECS::EntityHandle entity,
                          const Components::MeshRenderer& meshRenderer, uint64 handleId)
 {
@@ -116,17 +103,29 @@ void WriteBounds(ECS::World& world, ECS::EntityHandle entity,
         localBoundsW->Box = entry->bounds;
 }
 
-void UnregisterRuntimeMesh(Rendering::MeshGPURegistry& meshRegistry,
-                           Components::MorphTargetWeights& morph)
+// False when the model was imported again in place after the copy was made, and when the upload of the copy failed. An
+// empty source makes an empty copy, which is then right.
+bool CopyIsCurrent(const Rendering::MeshGPUEntry& copy, const Rendering::MeshGPUEntry& source)
 {
-    const GUID runtimeGuid = GUID::FromBytes(morph.runtimeModelGuid);
-    if (!runtimeGuid.IsNull())
-        meshRegistry.UnregisterSubmesh({runtimeGuid, 0});
+    return copy.MorphSourceHash == source.contentHash && (copy.contentHash != 0u || source.contentHash == 0u);
+}
+
+// Clears the copy's names in the component. The record of the part removes the copy: a component that was copied or put
+// back can name the copy of another part.
+void ForgetRuntimeMesh(Components::MorphTargetWeights& morph)
+{
     ClearGuid(morph.runtimeModelGuid);
     morph.runtimeMeshGpuHandleId = 0;
 }
 
 } // namespace
+
+MorphTargetSystem::MorphTargetSystem(RenderServices* renderServices)
+    : m_RenderServices(renderServices)
+{
+}
+
+MorphTargetSystem::~MorphTargetSystem() = default;
 
 void MorphTargetSystem::Update(ECS::World& world, float32 /*deltaTime*/)
 {
@@ -161,9 +160,10 @@ void MorphTargetSystem::Update(ECS::World& world, float32 /*deltaTime*/)
     // to span the whole pass, not each call. Nothing inside it may block.
     Rendering::MeshGPURegistry::TableScope registryScope(meshRegistry);
 
-    // MeshRenderer and LocalBounds are bound const and written through the
-    // value-gated helpers above; MorphTargetWeights is a genuine per-frame
-    // write column (applied-weight bookkeeping) and stays Write-declared.
+    // MeshRenderer and LocalBounds are bound const. They are written through the
+    // value-gated helpers above, or with a copy that takes new vertices;
+    // MorphTargetWeights is a genuine per-frame write column (the names of the
+    // source and of the copy) and stays Write-declared.
     // A switched-off MorphTargetWeights is still visited: the entity has to go
     // back to its source mesh, which only this pass can hand it.
     auto query = world.Query<ECS::Read<Components::MeshRenderer>,
@@ -171,6 +171,7 @@ void MorphTargetSystem::Update(ECS::World& world, float32 /*deltaTime*/)
                              ECS::Optional<Components::LocalBounds>,
                              ECS::Optional<ECS::ComponentDisabled<Components::MorphTargetWeights>>>();
     query.IncludeDisabled<Components::MorphTargetWeights>();
+    bool meshWithTargetsSeen = false;
     query.Each([&](ECS::EntityHandle entity,
                    const Components::MeshRenderer& meshRenderer,
                    Components::MorphTargetWeights& morph,
@@ -186,11 +187,10 @@ void MorphTargetSystem::Update(ECS::World& world, float32 /*deltaTime*/)
             previousSourceGuid.IsNull() || previousSourceGuid != modelGuid || morph.sourceMeshId != meshRenderer.meshId;
         if (sourceChanged)
         {
-            UnregisterRuntimeMesh(meshRegistry, morph);
+            ForgetRuntimeMesh(morph);
             modelGuid.WriteBytes(morph.sourceModelGuid);
             morph.sourceMeshId = meshRenderer.meshId;
             morph.sourceMeshGpuHandleId = 0;
-            morph.appliedVersion = 0;
         }
 
         ModelAsset* modelAsset = m_ModelResolverForTest ? m_ModelResolverForTest(modelGuid)
@@ -201,10 +201,11 @@ void MorphTargetSystem::Update(ECS::World& world, float32 /*deltaTime*/)
         const Mesh& sourceMesh = modelAsset->GetMesh(meshRenderer.meshId);
         if (!sourceMesh.HasMorphTargets())
         {
-            UnregisterRuntimeMesh(meshRegistry, morph);
+            ForgetRuntimeMesh(morph);
             morph.weightCount = 0;
             return;
         }
+        meshWithTargetsSeen = true;
 
         const uint32 targetCount = std::min<uint32>(
             static_cast<uint32>(sourceMesh.MorphTargets.size()),
@@ -222,51 +223,73 @@ void MorphTargetSystem::Update(ECS::World& world, float32 /*deltaTime*/)
 
         if (morphOff || !AnyNonZeroWeight(morph, targetCount))
         {
-            UnregisterRuntimeMesh(meshRegistry, morph);
+            ForgetRuntimeMesh(morph);
             if (sourceHandle.IsValid())
             {
                 AssignMeshGpuHandle(world, entity, meshRenderer, static_cast<uint64>(sourceHandle));
                 WriteBounds(world, entity, localBounds, meshRegistry.Find(sourceHandle));
             }
-            MarkWeightsApplied(morph, targetCount);
             return;
         }
 
         m_SeenEntities.push_back(entity);
 
         Rendering::MeshGPUHandle runtimeHandle(morph.runtimeMeshGpuHandleId);
-        const GUID runtimeGuid = RuntimeMorphGuid(modelGuid, worldId, entity, meshRenderer.meshId);
         const GUID previousRuntimeGuid = GUID::FromBytes(morph.runtimeModelGuid);
-        const bool runtimeMissing = !runtimeHandle.IsValid() || !meshRegistry.Find(runtimeHandle);
-        const bool runtimeGuidChanged = previousRuntimeGuid != runtimeGuid;
-        if (!runtimeMissing && !runtimeGuidChanged && !WeightsChanged(morph, targetCount))
+        // The strings of a key take heap memory, so a part that this system gave its copy keeps the key. A part that
+        // was copied with its component names the key of another entity, and a changed source has cleared the key.
+        const RuntimeMeshRecord* record = m_RuntimeMeshes.Find(entity);
+        const bool ownsCopy = record && record->runtimeGuid == previousRuntimeGuid;
+        const GUID runtimeGuid =
+            ownsCopy ? previousRuntimeGuid : RuntimeMorphGuid(modelGuid, worldId, entity, meshRenderer.meshId);
+        // The copy draws the material of its source, so a source with another handle needs another copy.
+        const Rendering::MeshGPUEntry* runtimeEntry = meshRegistry.Find(runtimeHandle);
+        const bool runtimeMissing = !runtimeEntry || runtimeEntry->MorphSource != sourceHandle;
+        const Rendering::MeshGPUEntry* sourceEntry = meshRegistry.Find(sourceHandle);
+        const bool runtimeCurrent =
+            ownsCopy && !runtimeMissing && (!sourceEntry || CopyIsCurrent(*runtimeEntry, *sourceEntry));
+        if (runtimeCurrent && std::memcmp(record->weights.data(), morph.weights, targetCount * sizeof(float)) == 0)
         {
             AssignMeshGpuHandle(world, entity, meshRenderer, static_cast<uint64>(runtimeHandle));
+            WriteBounds(world, entity, localBounds, runtimeEntry);
             return;
         }
 
-        if (!previousRuntimeGuid.IsNull())
-            meshRegistry.UnregisterSubmesh({previousRuntimeGuid, 0});
+        // A new weight and new source vertices keep the key, so the copy keeps its handle and its mesh row and only its
+        // vertices change.
+        // A record with another key holds the copy of a mesh that this part does not draw now.
+        if (record && record->runtimeGuid != runtimeGuid)
+            meshRegistry.UnregisterSubmesh({record->runtimeGuid, 0});
+        if (runtimeMissing)
+            meshRegistry.UnregisterSubmesh({runtimeGuid, 0});
 
-        Mesh morphedMesh = CreateMorphedMesh(sourceMesh, morph.weights, targetCount);
-        runtimeHandle = meshRegistry.RegisterSubmesh({runtimeGuid, 0}, morphedMesh);
+        if (!m_MorphBuffers)
+            m_MorphBuffers = std::make_unique<MorphedMeshBuffers>();
+        MorphMeshInto(sourceMesh, morph.weights, targetCount, *m_MorphBuffers);
+        runtimeHandle = meshRegistry.RegisterMorphedSubmesh({runtimeGuid, 0}, m_MorphBuffers->Output, sourceHandle,
+                                                            ModelMeshContentHash(*modelAsset, meshRenderer.meshId));
         if (!runtimeHandle.IsValid())
         {
             Logger::Log::Warning("MorphTargetSystem: failed to upload morphed mesh for entity {}", entity.ToString());
             if (sourceHandle.IsValid())
                 AssignMeshGpuHandle(world, entity, meshRenderer, static_cast<uint64>(sourceHandle));
-            ClearGuid(morph.runtimeModelGuid);
-            morph.runtimeMeshGpuHandleId = 0;
+            ForgetRuntimeMesh(morph);
             return;
         }
 
         runtimeGuid.WriteBytes(morph.runtimeModelGuid);
         morph.runtimeMeshGpuHandleId = static_cast<uint64>(runtimeHandle);
-        AssignMeshGpuHandle(world, entity, meshRenderer, morph.runtimeMeshGpuHandleId);
-        MarkWeightsApplied(morph, targetCount);
+        // The write grant alone marks the part: the extraction then reads its row again, also when the handle and the
+        // bounds hold.
+        if (auto* meshRendererW = world.GetComponentForWrite<Components::MeshRenderer>(entity))
+            meshRendererW->meshGpuHandleId = morph.runtimeMeshGpuHandleId;
         WriteBounds(world, entity, localBounds, meshRegistry.Find(runtimeHandle));
-        m_RuntimeMeshes.InsertOrAssign(entity, {runtimeGuid});
+        m_RuntimeMeshes.InsertOrAssign(entity, {runtimeGuid, std::to_array(morph.weights)});
     });
+
+    // A face at rest keeps the morph buffers; they go when no visited entity has a resident mesh with targets.
+    if (!meshWithTargetsSeen)
+        m_MorphBuffers.reset();
 
     if (m_RuntimeMeshes.Empty())
         return;

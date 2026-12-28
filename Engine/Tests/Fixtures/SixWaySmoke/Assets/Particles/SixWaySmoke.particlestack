@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "entryPhase": 1,
+  "lifetime": 600,
+  "phases": [
+    {
+      "id": 1,
+      "label": "Smoke",
+      "processors": [
+        {
+          "type": "emitBurst",
+          "id": 2,
+          "label": "Four Puffs",
+          "stage": "emission",
+          "parameters": {
+            "time": 0,
+            "count": 4,
+            "repeatInterval": 0
+          }
+        },
+        {
+          "type": "shape",
+          "id": 3,
+          "label": "Emitter Disc",
+          "stage": "birth",
+          "parameters": {
+            "shape": "circle",
+            "radius": 0.6
+          }
+        },
+        {
+          "type": "property",
+          "id": 4,
+          "label": "Puff Size",
+          "stage": "birth",
+          "parameters": {
+            "target": "size",
+            "operation": "set",
+            "value": [
+              {
+                "mode": "constant",
+                "value": 1.6
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -37,7 +37,7 @@ struct SkyPlanetEye
     /// y = Center.Y + Radius. Negative below the surface.
     float Altitude = 0.0f;
     /// The eye in the sky's 32-bit frame, where the atmosphere's planet center is the center rounded once
-    /// (SkyRenderer::FillDefaultAtmosphere): on a spherical planet the eye rounded once; on the flat planet the
+    /// (SkyRenderer::FillAtmosphere): on a spherical planet the eye rounded once; on the flat planet the
     /// point at the eye's height straight over the center, so the draw sees the planet under the eye.
     Mathematics::Vector3 SkyFramePosition{};
 };
@@ -141,11 +141,11 @@ bool IsSkyLightCut(bool newScene, float movedMeters, double elapsedSeconds);
 /// within that step, so a hovering view settles on its height's share exactly.
 float StepSkyLightViewShare(float previous, float target, float elapsedSeconds);
 
-/// Meters a second of a 100 km atmosphere, on the animation clock: how fast the lighting's bake height follows the
+/// Meters a second of a 100 km atmosphere, on the real clock: how fast the lighting's bake height follows the
 /// ground under the camera. In world meters it is this times SkyPlanet::AtmosphereScale (9 m/s with 10 km of air).
 /// The same at every frame rate where the cubes bake every 0.267 s or sooner.
 inline constexpr float kSkyLightingBakeMetersPerSecond = 90.0f;
-/// Seconds on the animation clock: the shortest time between two moves of the bake height (the cubes' bake interval
+/// Seconds on the real clock: the shortest time between two moves of the bake height (the cubes' bake interval
 /// at 60 frames a second), so a high frame rate does not bake the cubes more often.
 inline constexpr double kSkyLightingBakeStepSeconds = 0.133;
 /// Meters of a 100 km atmosphere (in world meters, this times SkyPlanet::AtmosphereScale): the largest move of the

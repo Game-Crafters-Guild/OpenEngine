@@ -6,6 +6,7 @@
 
 #include "Core/Engine.h"
 #include "Editor/Settings/EditorSettingsRegistry.h"
+#include "Editor/Settings/SettingsFiles.h"
 #include "Engine/Rendering/RenderLayerNames.h"
 #include "Rendering/RenderLayersScriptApi.h"
 
@@ -106,6 +107,23 @@ TEST_F(RenderLayersSettingsPageTest, ARenameReachesTheProjectFileAndTheGameReads
     EXPECT_EQ(root["rendering"]["lodMode"], "sse") << "the other rendering keys stay";
     EXPECT_EQ(gr::Script::Find("Foliage"), gr::RenderLayerMask::FromLayer(2));
     EXPECT_EQ(gr::Script::NameOf(gr::RenderLayerMask::FromLayer(1)), "Props");
+}
+
+// The names are one list, so a rename that started from an empty list would lose the others.
+TEST_F(RenderLayersSettingsPageTest, ARenameInAFileWithMergeMarkersKeepsTheOtherNames)
+{
+    const fs::path file = m_Root / ".Editor" / "ProjectSettings.json";
+    constexpr const char* kNames = R"("rendering": {"renderLayerNames": ["", "Props"]})";
+    std::ofstream(file) << "{\n<<<<<<< HEAD\n\"msaa\": 1,\n=======\n>>>>>>> theirs\n" << kNames << "\n}\n";
+    Row(2).Set("Foliage");
+    EXPECT_EQ(Row(1).Get(), "Props");
+    EXPECT_EQ(Row(2).Get(), "Foliage");
+
+    std::ofstream(file) << "{\n" << kNames << "\n}\n";
+    ed::SettingsFiles::TryAgain();
+    std::ifstream in(file);
+    EXPECT_EQ(nlohmann::json::parse(in)["rendering"]["renderLayerNames"],
+              nlohmann::json::parse(R"(["", "Props", "Foliage"])"));
 }
 
 } // namespace

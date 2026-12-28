@@ -7,6 +7,7 @@
 #include "Components/Rendering/PostProcessEffects/HeightFogEffect.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
+#include "Engine/Build/AssetCollector.h"
 #include "Engine/Build/StagedAssetCook.h"
 #include "Engine/Rendering/Pipeline/Nodes/WorldRenderNode.h"
 #include "Engine/Rendering/PostProcessEffectRegistry.h"
@@ -14,24 +15,33 @@
 #include "Engine/Rendering/RenderServices.h"
 #include "FileSystem/Content/ContentArchive.h"
 #include "FileSystem/Content/ContentSources.h"
+#include "FileSystem/FileSystem.h"
 #include "Rendering/Materials/MaterialKeywordDerivation.h"
 #include "Rendering/ShaderCache/MetalLibraryBake.h"
 #include "Rendering/ShaderCache/ShaderCacheArchive.h"
 #include "../../Engine/Modules/Rendering/Source/ShaderCache/ShaderCacheArchivePrivate.h"
 #include "Rendering/ShaderCache/ShaderPackageContainer.h"
 #include "Rendering/ShaderCache/ShaderStageRecord.h"
+#include "ScopedDeepTempDir.h"
+#include "Scripting/PathResolver.h"
+#include "TestTempDir.h"
 #include "Types/PathUtils.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <tuple>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -135,6 +145,7 @@ TEST(MaterialVariantCookTool, TheWorldPassReachFollowsTheGraphAndTheStagedCompon
     using Rendering::MaterialKeyword;
     const std::string graph = R"({"passes": [
         {"id": "Fog", "type": "HeightFogParamsUpload"},
+        {"id": "AO", "type": "AmbientOcclusion"},
         {"id": "Probes", "type": "DDGIGen"},
         {"id": "World", "type": "WorldRender", "keywords": ["ForwardPlus", "Shadows", "IBL"]},
         {"id": "Again", "type": "WorldRender", "keywords": ["IBL", "ForwardPlus", "Shadows"]},
@@ -167,31 +178,69 @@ TEST(MaterialVariantCookTool, TheWorldPassReachFollowsTheGraphAndTheStagedCompon
     EXPECT_FALSE(ReadWorldPassViewReach(oceanGraph, {"Transform"})[0].PlanarReflectionPass);
     EXPECT_FALSE(ReadWorldPassViewReach(graph, {"OceanSurface"})[0].PlanarReflectionPass);
 
-    // A DDGI volume writes the reflection slices, and only an IBL pass takes DDGI.
+    // A DDGI volume uses NormalRoughness via reach.DDGI (not SSR's reflection slices), and only an IBL pass takes DDGI.
     const auto ddgi = ReadWorldPassViewReach(graph, {"DDGIVolume", "AmbientOcclusionEffect"});
     ASSERT_EQ(ddgi.size(), 2u);
-    EXPECT_TRUE(ddgi[0].DDGI && ddgi[0].Reflections && ddgi[0].AmbientOcclusion);
-    EXPECT_TRUE(ddgi[1].Reflections && ddgi[1].AmbientOcclusion);
+    EXPECT_TRUE(ddgi[0].DDGI && ddgi[0].AmbientOcclusion);
+    EXPECT_FALSE(ddgi[0].Reflections);
+    const std::vector<Rendering::WorldPassViewState> ddgiStates = Rendering::ReachedWorldPassViewStates(ddgi[0]);
+    EXPECT_TRUE(std::any_of(ddgiStates.begin(), ddgiStates.end(), [](const Rendering::WorldPassViewState& state) {
+        return state.NormalRoughness && state.DDGI && !state.Reflections;
+    }));
+    EXPECT_TRUE(ddgi[1].AmbientOcclusion);
+    EXPECT_FALSE(ddgi[1].Reflections);
     EXPECT_FALSE(ddgi[1].DDGI);
 
-    // Without the node that publishes the fog's parameters or the probes, the keyword stays off.
+    // A DDGI volume without an AmbientOcclusionEffect still reaches GTAO and NormalRoughness (not SSR Reflections).
+    const auto ddgiOnly = ReadWorldPassViewReach(graph, {"DDGIVolume"});
+    ASSERT_EQ(ddgiOnly.size(), 2u);
+    EXPECT_TRUE(ddgiOnly[0].AmbientOcclusion && ddgiOnly[0].DDGI);
+    EXPECT_FALSE(ddgiOnly[0].Reflections);
+    const std::vector<Rendering::WorldPassViewState> ddgiOnlyStates = Rendering::ReachedWorldPassViewStates(ddgiOnly[0]);
+    EXPECT_TRUE(std::any_of(ddgiOnlyStates.begin(), ddgiOnlyStates.end(), [](const Rendering::WorldPassViewState& state) {
+        return state.NormalRoughness && state.DDGI && state.AmbientOcclusion && !state.Reflections;
+    }));
+    EXPECT_TRUE(ddgiOnly[1].AmbientOcclusion);
+    EXPECT_FALSE(ddgiOnly[1].Reflections);
+    EXPECT_FALSE(ddgiOnly[1].DDGI);
+
+    // Without the node that publishes the fog's parameters, GTAO, or the probes, each keyword stays off.
     const auto bare = ReadWorldPassViewReach(
         R"({"passes": [{"id": "World", "type": "WorldRender", "keywords": ["ForwardPlus", "IBL"]}]})",
-        {"HeightFogEffect", "DDGIVolume"});
+        {"HeightFogEffect", "AmbientOcclusionEffect", "DDGIVolume"});
     ASSERT_EQ(bare.size(), 1u);
     EXPECT_FALSE(bare[0].HeightFog);
+    EXPECT_FALSE(bare[0].AmbientOcclusion);
     EXPECT_FALSE(bare[0].DDGI);
-    EXPECT_TRUE(bare[0].Reflections);
+    EXPECT_FALSE(bare[0].Reflections);
+
+    // A Web-like graph with DDGIGen and WorldRender but no AmbientOcclusion node reaches DDGI and
+    // NormalRoughness without GTAO or Reflections.
+    const auto webDdgi = ReadWorldPassViewReach(
+        R"({"passes": [
+            {"id": "Probes", "type": "DDGIGen"},
+            {"id": "World", "type": "WorldRender", "keywords": ["ForwardPlus", "IBL"]}]})",
+        {"DDGIVolume"});
+    ASSERT_EQ(webDdgi.size(), 1u);
+    EXPECT_TRUE(webDdgi[0].DDGI);
+    EXPECT_FALSE(webDdgi[0].AmbientOcclusion);
+    EXPECT_FALSE(webDdgi[0].Reflections);
+    const std::vector<Rendering::WorldPassViewState> webDdgiStates = Rendering::ReachedWorldPassViewStates(webDdgi[0]);
+    EXPECT_TRUE(std::any_of(webDdgiStates.begin(), webDdgiStates.end(), [](const Rendering::WorldPassViewState& state) {
+        return state.NormalRoughness && state.DDGI && !state.AmbientOcclusion && !state.Reflections;
+    }));
 
     // The runtime does not run a node whose "enabled" is false, so such a node reaches nothing.
     const auto disabled = ReadWorldPassViewReach(R"({"passes": [
         {"id": "Fog", "type": "HeightFogParamsUpload", "enabled": false},
+        {"id": "AO", "type": "AmbientOcclusion", "enabled": false},
         {"id": "Probes", "type": "DDGIGen", "enabled": false},
         {"id": "World", "type": "WorldRender", "enabled": true, "keywords": ["ForwardPlus", "IBL"]},
         {"id": "Flat", "type": "WorldRender", "enabled": false, "keywords": ["ForwardPlus"]}]})",
-        {"HeightFogEffect", "DDGIVolume"});
+        {"HeightFogEffect", "AmbientOcclusionEffect", "DDGIVolume"});
     ASSERT_EQ(disabled.size(), 1u);
     EXPECT_FALSE(disabled[0].HeightFog);
+    EXPECT_FALSE(disabled[0].AmbientOcclusion);
     EXPECT_FALSE(disabled[0].DDGI);
 
     EXPECT_TRUE(ReadWorldPassViewReach("not json", {"HeightFogEffect"}).empty());
@@ -200,8 +249,9 @@ TEST(MaterialVariantCookTool, TheWorldPassReachFollowsTheGraphAndTheStagedCompon
 
 namespace
 {
-// A graph that uploads the height fog parameters before its one IBL world pass.
+// A graph that uploads the height fog parameters and runs GTAO before its one IBL world pass.
 constexpr std::string_view kFogAndIblGraph = R"({"passes": [{"id": "Fog", "type": "HeightFogParamsUpload"},
+    {"id": "AO", "type": "AmbientOcclusion"},
     {"id": "World", "type": "WorldRender", "keywords": ["ForwardPlus", "IBL"]}]})";
 
 // Success when the runtime turns an input on in a view of a world whose one volume holds `effect`
@@ -227,7 +277,8 @@ testing::AssertionResult ReachHoldsTheRuntimeStateOf(const Effect& effect)
     services.SetWorldPostProcessSettings(desc.worldId, volume.Settings);
     const MaterialKeyword pass = MaterialKeyword::ForwardPlus | MaterialKeyword::IBL;
     const WorldPassViewState state =
-        GameEngine::Engine::Renderer::Pipeline::Nodes::ReadWorldPassViewState(services, desc, pass, true);
+        GameEngine::Engine::Renderer::Pipeline::Nodes::ReadWorldPassViewState(
+            services, desc, pass, {.HeightFogParams = true, .Gtao = true});
     if (!state.AmbientOcclusion && !state.HeightFog)
         return testing::AssertionFailure() << descriptor->ComponentName << " turns no input on at run time";
 
@@ -251,6 +302,323 @@ TEST(MaterialVariantCookTool, TheWorldPassReachHoldsTheStateTheRuntimeTakesForEa
 {
     EXPECT_TRUE(ReachHoldsTheRuntimeStateOf(Components::AmbientOcclusionEffect{}));
     EXPECT_TRUE(ReachHoldsTheRuntimeStateOf(Components::HeightFogEffect{}));
+}
+
+namespace
+{
+// The reach components that the script binary `path` names; fails the test when it cannot be read.
+std::vector<std::string_view> ReachComponentsOfBinary(const fs::path& path)
+{
+    std::unordered_set<std::string> components;
+    fs::path unread;
+    EXPECT_TRUE(AddReachComponentsOfScripts(std::span(&path, 1), components, unread)) << PathToUtf8(unread);
+    std::vector<std::string_view> names;
+    for (const std::string_view name : kWorldPassReachComponents)
+        if (components.contains(std::string(name)))
+            names.push_back(name);
+    return names;
+}
+} // namespace
+
+// A game's native module names the component it adds by its type name, and the search finds that one only.
+TEST(MaterialVariantCookTool, TheReachFindsTheEffectANativeScriptModuleNames)
+{
+    EXPECT_EQ(ReachComponentsOfBinary(GE_REACH_NAME_FIXTURE_MODULE),
+              (std::vector<std::string_view>{kHeightFogComponent}));
+}
+
+#if defined(GE_REACH_NAME_FIXTURE_SCRIPTS)
+// A game's IL assembly names a component as a type reference (UTF-8) or as a string (UTF-16LE); the search finds
+// both, and not the components that the referenced bindings define.
+TEST(MaterialVariantCookTool, TheReachFindsTheEffectsAManagedScriptAssemblyNames)
+{
+    EXPECT_EQ(ReachComponentsOfBinary(GE_REACH_NAME_FIXTURE_SCRIPTS),
+              (std::vector<std::string_view>{kScreenSpaceReflectionsComponent, kOceanSurfaceComponent}));
+}
+
+// The engine's binding assembly names every component, so the export reads only the game's own assemblies from
+// the folder that holds both.
+TEST(MaterialVariantCookTool, TheReachDoesNotSearchTheEngineBindingAssembly)
+{
+    ASSERT_EQ(ReachComponentsOfBinary(GE_SCRIPT_BINDINGS_ASSEMBLY).size(), kWorldPassReachComponents.size())
+        << "the control: the binding assembly names every reach component";
+    const TestUtils::ScopedDeepTempDir root("ge_reach_script_assemblies");
+    const fs::path managed = root.Path() / "Managed";
+    fs::create_directories(managed / "Packages");
+    fs::copy_file(GE_REACH_NAME_FIXTURE_SCRIPTS, managed / ScriptingPaths::kScriptsAssemblyFileName);
+    fs::copy_file(GE_REACH_NAME_FIXTURE_SCRIPTS, managed / "Packages" / "Studio.Water.dll");
+    fs::copy_file(GE_SCRIPT_BINDINGS_ASSEMBLY, managed / ScriptingPaths::kScriptBindingsAssemblyFileName);
+    fs::copy_file(GE_SCRIPT_BINDINGS_ASSEMBLY, managed / "Packages" / ScriptingPaths::kScriptBindingsAssemblyFileName);
+
+    const std::vector<fs::path> assemblies = ManagedScriptAssemblies({.HasProjectScripts = true,
+                                                                      .ProjectAssemblyDir = managed,
+                                                                      .PackageAssemblyNames = {"Studio.Water"},
+                                                                      .PackageAssembliesDir = managed / "Packages"});
+    EXPECT_EQ(assemblies, (std::vector<fs::path>{managed / ScriptingPaths::kScriptsAssemblyFileName,
+                                                 managed / "Packages" / "Studio.Water.dll"}));
+    std::unordered_set<std::string> components;
+    fs::path unread;
+    ASSERT_TRUE(AddReachComponentsOfScripts(assemblies, components, unread)) << PathToUtf8(unread);
+    EXPECT_EQ(components, (std::unordered_set<std::string>{std::string(kScreenSpaceReflectionsComponent),
+                                                           std::string(kOceanSurfaceComponent)}));
+
+    // A project with no C# scripts and no staged assembly reads no assembly, so the bindings beside it reach nothing.
+    fs::remove(managed / ScriptingPaths::kScriptsAssemblyFileName);
+    EXPECT_TRUE(ManagedScriptAssemblies({.ProjectAssemblyDir = managed, .PackageAssembliesDir = managed / "Packages"})
+                    .empty());
+}
+
+// A NuGet package assembly that the publish links is searched only when it references the engine's bindings, the
+// only way it can name a component; one that cannot be read reaches every effect.
+TEST(MaterialVariantCookTool, ALinkedPackageAssemblyIsSearchedWhenItReferencesTheBindings)
+{
+    const TestUtils::ScopedDeepTempDir root("ge_reach_linked_assemblies");
+    const fs::path plain = root.Path() / "Studio.Text.dll";
+    WriteFile(plain, "HeightFogEffect");
+    const std::vector<fs::path> assemblies = {GE_REACH_NAME_FIXTURE_SCRIPTS, plain};
+    std::unordered_set<std::string> components;
+    fs::path unread;
+    ASSERT_TRUE(AddReachComponentsOfLinkedAssemblies(assemblies, components, unread)) << PathToUtf8(unread);
+    EXPECT_EQ(components, (std::unordered_set<std::string>{std::string(kScreenSpaceReflectionsComponent),
+                                                           std::string(kOceanSurfaceComponent)}));
+
+    const std::vector<fs::path> missing = {root.Path() / "Studio.Water.dll"};
+    components.clear();
+    EXPECT_FALSE(AddReachComponentsOfLinkedAssemblies(missing, components, unread));
+    EXPECT_EQ(unread, missing[0]);
+    EXPECT_EQ(components.size(), kWorldPassReachComponents.size());
+}
+
+// A script edited after the editor's last compile: the editor's assemblies do not name the ocean or reflections, the
+// IL that the shipping export's publish compiled later does. The shipping export reads the publish's IL.
+TEST(MaterialVariantCookTool, AShippingExportReadsTheScriptsItsPublishCompiled)
+{
+    ASSERT_TRUE(ReachComponentsOfBinary(GE_ECS_ABI_ASSEMBLY).empty())
+        << "the control: the editor's older compile names no reach component";
+    const TestUtils::ScopedDeepTempDir root("ge_reach_publish_scripts");
+    const fs::path editor = root.Path() / "ScriptAssemblies";
+    fs::create_directories(editor / "Packages");
+    fs::copy_file(GE_ECS_ABI_ASSEMBLY, editor / ScriptingPaths::kScriptsAssemblyFileName);
+    fs::copy_file(GE_ECS_ABI_ASSEMBLY, editor / "Packages" / "Studio.Water.dll");
+    const fs::path publish = root.Path() / "NativeAOT";
+    const fs::path il = NativeAotCompiledScripts(publish);
+    fs::create_directories(il.parent_path());
+    fs::copy_file(GE_REACH_NAME_FIXTURE_SCRIPTS, il);
+    fs::last_write_time(editor / ScriptingPaths::kScriptsAssemblyFileName,
+                        fs::last_write_time(il) - std::chrono::hours(1));
+
+    const std::vector<fs::path> assemblies = ManagedScriptAssemblies({.HasProjectScripts = true,
+                                                                      .ProjectAssemblyDir = editor,
+                                                                      .PackageAssemblyNames = {"Studio.Water"},
+                                                                      .PackageAssembliesDir = editor / "Packages",
+                                                                      .NativeAotProjectDir = publish});
+    std::unordered_set<std::string> components;
+    fs::path unread;
+    ASSERT_TRUE(AddReachComponentsOfScripts(assemblies, components, unread)) << PathToUtf8(unread);
+    EXPECT_EQ(components, (std::unordered_set<std::string>{std::string(kScreenSpaceReflectionsComponent),
+                                                           std::string(kOceanSurfaceComponent)}));
+}
+#endif
+
+// A script binary that cannot be read counts as naming every reach component, beside the scene's own components, so
+// the export ships every effect a script can turn on, the ocean's mirror passes too.
+TEST(MaterialVariantCookTool, AScriptBinaryThatCannotBeReadReachesEveryEffect)
+{
+    const TestUtils::ScopedDeepTempDir root("ge_reach_unread_script");
+    const std::vector<fs::path> binaries = {GE_REACH_NAME_FIXTURE_MODULE, root.Path() / "libUserScripts.dylib"};
+    std::unordered_set<std::string> components = {"Transform"};
+    fs::path unread;
+    EXPECT_FALSE(AddReachComponentsOfScripts(binaries, components, unread));
+    EXPECT_EQ(unread, binaries[1]);
+    std::unordered_set<std::string> expected = {"Transform"};
+    for (const std::string_view name : kWorldPassReachComponents)
+        expected.emplace(name);
+    EXPECT_EQ(components, expected);
+
+    const std::string oceanGraph = R"({"passes": [{"id": "Ocean", "type": "OceanRender"},
+        {"id": "Fog", "type": "HeightFogParamsUpload"},
+        {"id": "World", "type": "WorldRender", "keywords": ["ForwardPlus", "IBL"]}]})";
+    const auto reaches = ReadWorldPassViewReach(oceanGraph, components);
+    ASSERT_EQ(reaches.size(), 1u);
+    EXPECT_TRUE(reaches[0].PlanarReflectionPass);
+    EXPECT_TRUE(reaches[0].HeightFog);
+    EXPECT_TRUE(reaches[0].Reflections);
+}
+
+// The export's reach takes the scene's components, the native module's and the publish's; a module with no binary
+// or an unread publish file adds every effect, and the warning names the file and what to do.
+TEST(MaterialVariantCookTool, TheExportScriptReachMergesTheThreeSources)
+{
+    const std::vector<fs::path> binaries = {GE_REACH_NAME_FIXTURE_MODULE};
+    const std::unordered_set<std::string> publish = {std::string(kOceanSurfaceComponent)};
+    std::unordered_set<std::string> components = {"Transform"};
+    EXPECT_EQ(AddExportScriptReach({.Files = binaries}, publish, {}, components), "");
+    EXPECT_EQ(components, (std::unordered_set<std::string>{"Transform", std::string(kHeightFogComponent),
+                                                           std::string(kOceanSurfaceComponent)}));
+
+    std::unordered_set<std::string> every = {"Transform"};
+    AddEveryReachComponent(every);
+    for (const auto& [unfound, publishUnread, advice] :
+         {std::tuple<std::string, fs::path, std::string>{"Studio.Water", {}, "Build the scripts in the editor"},
+          {{}, "NativeAOT/obj/GameEngine.Scripts.AOT.dll", "report it as a fault of the engine"}})
+    {
+        components = {"Transform"};
+        const std::string warning = AddExportScriptReach({.Unfound = unfound}, {}, publishUnread, components);
+        EXPECT_EQ(components, every) << warning;
+        EXPECT_NE(warning.find(unfound.empty() ? PathToUtf8(publishUnread) : unfound), std::string::npos) << warning;
+        EXPECT_NE(warning.find(advice), std::string::npos) << warning;
+    }
+}
+
+namespace
+{
+// The reach components of the files that ExportScriptFilesToRead gives for `code`, and the export's warning.
+std::pair<std::unordered_set<std::string>, std::string> ExportScriptReachOf(const ExportScriptCode& code)
+{
+    const ExportScriptFiles files = ExportScriptFilesToRead(code);
+    std::unordered_set<std::string> components;
+    std::string warning = AddExportScriptReach(files, {}, {}, components);
+    return {std::move(components), std::move(warning)};
+}
+
+std::unordered_set<std::string> EveryReachComponent()
+{
+    std::unordered_set<std::string> every;
+    AddEveryReachComponent(every);
+    return every;
+}
+} // namespace
+
+// The Player compiles the game's own sources: the export reads them and each header that they include, by the
+// including file's folder or a Player header's folder, also a header outside the project and the headers beside it
+// that it includes. A header that no folder holds is the engine's or the system's, and gives no warning.
+TEST(MaterialVariantCookTool, TheReachReadsThePlayerSourcesAndTheHeadersTheyInclude)
+{
+    const TestUtils::ScopedDeepTempDir root("ge_reach_player_sources");
+    const fs::path project = root.Path() / "Game";
+    const fs::path source = project / "Assets" / "Source";
+    WriteFile(source / "Game.cpp", "#include \"Water.h\"\n  #  include \"../../Shared/Fog.h\"\n"
+                                   "#include <Effects/Ocean.h>\n#include \"../../../Engine/Reflections.h\"\n"
+                                   "#include \"Gone.h\"\n#include <vector>\nint main() { return 0; }\n");
+    WriteFile(source / "Water.h", "#pragma once\n");
+    WriteFile(source / "Effects" / "Ocean.h", "#pragma once\n");
+    WriteFile(project / "Shared" / "Fog.h", "#pragma once\n#include \"Ambient.h\"\n// HeightFogEffect\n");
+    WriteFile(project / "Shared" / "Ambient.h", "#pragma once\n// AmbientOcclusionEffect\n");
+    WriteFile(root.Path() / "Engine" / "Reflections.h", "#include \"Probes.h\"\n// ScreenSpaceReflectionsEffect\n");
+    WriteFile(root.Path() / "Engine" / "Probes.h", "// DDGIVolume\n");
+    const std::vector<fs::path> sources = {source / "Game.cpp", source / "Water.h"};
+    const ExportScriptCode code{.PlayerSources = sources};
+
+    // Only in a Player source.
+    WriteFile(source / "Water.h", "#pragma once\n// OceanSurface\n");
+    auto [components, warning] = ExportScriptReachOf(code);
+    EXPECT_EQ(warning, "");
+    EXPECT_EQ(components, EveryReachComponent());
+    EXPECT_EQ(ExportScriptFilesToRead(code).Files.size(), 7u);
+
+    // Only in a header that the Player source includes through the folder of a Player header.
+    WriteFile(source / "Water.h", "#pragma once\n");
+    WriteFile(source / "Effects" / "Ocean.h", "#pragma once\n// OceanSurface\n");
+    std::tie(components, warning) = ExportScriptReachOf(code);
+    EXPECT_TRUE(components.contains(std::string(kOceanSurfaceComponent))) << warning;
+
+    // A Player source that is missing: every effect, and the warning names the file.
+    const ExportScriptCode missing{.PlayerSources = {source / "Gone.cpp"}};
+    std::tie(components, warning) = ExportScriptReachOf(missing);
+    EXPECT_EQ(components, EveryReachComponent());
+    EXPECT_NE(warning.find(PathToUtf8(source / "Gone.cpp")), std::string::npos) << warning;
+}
+
+// A folder link that leads back to its own folder: the walk reads each header once and ends.
+TEST(MaterialVariantCookTool, TheReachReadsAHeaderOnceThroughAFolderLinkToItsOwnFolder)
+{
+    const TestUtils::ScopedDeepTempDir root("ge_reach_folder_link");
+    const fs::path source = root.Path() / "Game" / "Assets" / "Source";
+    WriteFile(source / "Game.cpp", "#include \"Loop/Fog.h\"\n");
+    WriteFile(source / "Fog.h", "#include \"Loop/Fog.h\"\n// HeightFogEffect\n");
+    std::error_code ec;
+    fs::create_directory_symlink(".", source / "Loop", ec);
+    if (ec)
+        GTEST_SKIP() << "this file system makes no folder link here: " << ec.message();
+    const ExportScriptFiles files = ExportScriptFilesToRead({.PlayerSources = {source / "Game.cpp"}});
+    EXPECT_EQ(files.Files, (std::vector<fs::path>{source / "Game.cpp", source / "Loop" / "Fog.h"}));
+}
+
+// A package's native module with no binary that the export can read, also a prebuilt one with no source folder,
+// gives its own name: every effect, and the warning names the module.
+TEST(MaterialVariantCookTool, ACodeModuleWithNoBinaryGivesItsNameToTheWarning)
+{
+    const ExportScriptCode found{.NativeModules = {{.Name = "Game", .Binaries = {GE_REACH_NAME_FIXTURE_MODULE}}}};
+    EXPECT_EQ(ExportScriptFilesToRead(found).Unfound, "");
+    for (const ExportNativeModule& module :
+         {ExportNativeModule{.Name = "Studio.Water"},
+          ExportNativeModule{.Name = "Studio.Water", .Binaries = {GE_REACH_NAME_FIXTURE_MODULE},
+                             .RecordPathUnreadable = true}})
+    {
+        ExportScriptCode code = found;
+        code.NativeModules.push_back(module);
+        EXPECT_EQ(ExportScriptFilesToRead(code).Unfound, "Studio.Water");
+        const auto [components, warning] = ExportScriptReachOf(code);
+        EXPECT_EQ(components, EveryReachComponent());
+        EXPECT_NE(warning.find("'Studio.Water'"), std::string::npos) << warning;
+    }
+}
+
+// A development export ships the scripts assembly that the compile staged, also when the project's Assets folder
+// holds no C# (the compile reads the bound asset root), so the export reads it; with none staged it reads none.
+TEST(MaterialVariantCookTool, ADevelopmentExportReadsTheStagedScriptsAssembly)
+{
+    const TestUtils::ScopedDeepTempDir root("ge_reach_staged_scripts");
+    const fs::path managed = root.Path() / "Managed";
+    const ExportScriptCode code{.Managed = ScriptAssemblyPlaces{.ProjectAssemblyDir = managed}};
+    EXPECT_TRUE(ExportScriptFilesToRead(code).Files.empty());
+    WriteFile(managed / ScriptingPaths::kScriptsAssemblyFileName, "HeightFogEffect");
+    const ExportScriptFiles files = ExportScriptFilesToRead(code);
+    EXPECT_EQ(files.Files, (std::vector<fs::path>{managed / ScriptingPaths::kScriptsAssemblyFileName}));
+    EXPECT_EQ(ExportScriptReachOf(code).first,
+              (std::unordered_set<std::string>{std::string(kHeightFogComponent)}));
+}
+
+// A development export's scripts link their NuGet assemblies from the Dependencies folder beside the scripts
+// assembly: the export searches each one that references the engine's bindings, and a folder that it cannot list
+// reaches every effect, with a warning that names it.
+TEST(MaterialVariantCookTool, ADevelopmentExportSearchesTheNuGetAssembliesItsScriptsLink)
+{
+    const TestUtils::ScopedDeepTempDir root("ge_reach_staged_dependencies");
+    const fs::path managed = root.Path() / "Managed";
+    const fs::path dependencies = managed / ScriptingPaths::kScriptDependenciesFolderName;
+    fs::create_directories(dependencies);
+    fs::copy_file(GE_REACH_NAME_FIXTURE_SCRIPTS, dependencies / "Studio.Water.dll");
+    WriteFile(dependencies / "Studio.Text.dll", "HeightFogEffect");
+    WriteFile(dependencies / "Studio.Text.xml", "AmbientOcclusionEffect");
+    const ExportScriptCode code{.Managed = ScriptAssemblyPlaces{.ProjectAssemblyDir = managed}};
+    EXPECT_EQ(ExportScriptFilesToRead(code).LinkedAssemblies,
+              (std::vector<fs::path>{dependencies / "Studio.Text.dll", dependencies / "Studio.Water.dll"}));
+    auto [components, warning] = ExportScriptReachOf(code);
+    EXPECT_EQ(warning, "");
+    EXPECT_EQ(components, (std::unordered_set<std::string>{std::string(kScreenSpaceReflectionsComponent),
+                                                           std::string(kOceanSurfaceComponent)}));
+
+    fs::remove_all(dependencies);
+    WriteFile(dependencies, "not a folder");
+    std::tie(components, warning) = ExportScriptReachOf(code);
+    EXPECT_EQ(components, EveryReachComponent());
+    EXPECT_NE(warning.find(PathToUtf8(dependencies)), std::string::npos) << warning;
+}
+
+// A NuGet package can ship its assembly as `.DLL`, and the restore stages it under that name: the export searches it.
+TEST(MaterialVariantCookTool, ADevelopmentExportSearchesANuGetAssemblyWhoseEndingIsInCapitals)
+{
+    const TestUtils::ScopedDeepTempDir root("ge_reach_capital_dll");
+    const fs::path managed = root.Path() / "Managed";
+    const fs::path dependencies = managed / ScriptingPaths::kScriptDependenciesFolderName;
+    WriteFile(dependencies / "Studio.Fog.DLL",
+              std::string(ScriptingPaths::kScriptBindingsAssemblyFileName) + " HeightFogEffect");
+    const ExportScriptCode code{.Managed = ScriptAssemblyPlaces{.ProjectAssemblyDir = managed}};
+    EXPECT_EQ(ExportScriptFilesToRead(code).LinkedAssemblies,
+              (std::vector<fs::path>{dependencies / "Studio.Fog.DLL"}));
+    EXPECT_EQ(ExportScriptReachOf(code).first,
+              (std::unordered_set<std::string>{std::string(kHeightFogComponent)}));
 }
 
 // The export writes the reaches and the cook reads them back unchanged, also into an `error` that holds an
@@ -356,7 +724,7 @@ TEST(MaterialVariantCookTool, AMissingCookRecordIsNotAnEmptyOne)
     EXPECT_FALSE(ReadMaterialCookRecord(cache)) << "a cook that wrote no record";
 
     // A write cut short leaves only its temporary sibling, which is not the record.
-    WriteFile(cache / (std::string(kRecordFileName) + ".4242-0.tmp"),
+    WriteFile(cache / (std::string(kRecordFileName) + ".ge-4242-1-0.tmp"),
               std::string(kRecordHeader) + "\npackage\t" + PathToUtf8(cache / "aa" / "program.shaderpkg") +
                   "\n");
     EXPECT_FALSE(ReadMaterialCookRecord(cache));
@@ -373,6 +741,24 @@ TEST(MaterialVariantCookTool, AMissingCookRecordIsNotAnEmptyOne)
     EXPECT_TRUE(empty.Record->Packages.empty());
     EXPECT_TRUE(empty.Error.empty()) << empty.Error;
     EXPECT_TRUE(empty.Warning.empty()) << empty.Warning;
+}
+
+// A cook record in a folder whose path passes the 260 characters of a plain Windows path is written and reads back,
+// and the removal before the next cook removes it, so that cook cannot read it as its own.
+TEST(MaterialVariantCookTool, ACookRecordUnderALongPathIsWrittenReadAndRemoved)
+{
+    const TestUtils::ScopedDeepTempDir root("ge_material_cook_tool_long_path");
+    const fs::path cache = root.Path() / TestUtils::LongRelativeFolder(300) / "Cook";
+    MaterialCookRecord written;
+    written.Packages = {cache / "aa" / "program.shaderpkg"};
+    std::string error;
+    ASSERT_TRUE(WriteMaterialCookRecord(cache, written, error)) << error;
+
+    const std::optional<MaterialCookRecord> read = ReadMaterialCookRecord(cache);
+    ASSERT_TRUE(read);
+    EXPECT_EQ(read->Packages, written.Packages);
+    RemoveMaterialCookOutputs(cache);
+    EXPECT_FALSE(ReadMaterialCookRecord(cache)) << "the record of the last cook stays";
 }
 
 // The writer replaces the record by a rename, so a file linked to the old record keeps its text.
@@ -434,10 +820,54 @@ TEST(MaterialVariantCookTool, TheWarningNamesTheFailedMaterialsOfTheRecord)
         ReadMaterialCookOutcome(cache, 1, "[info] Shader cache: probe  FAIL Glass [forward-color]\n");
     EXPECT_TRUE(outcome.Error.empty()) << outcome.Error;
     EXPECT_NE(outcome.Warning.find("these materials compile when the game first draws them:\n"
-                                   "  Broken: base, forward-color-scene-grab\n"
-                                   "  Glass: forward-color"),
+                                   "  Broken [base, forward-color-scene-grab]: surface 'Missing' not found\n"
+                                   "  Glass [forward-color]: WGSL: naga refused it"),
               std::string::npos)
         << outcome.Warning;
+}
+
+// A failed variant's line gives the compiler's first message, not the head the compiler service puts
+// before it, and the hint when there is one. The list shows five materials in record order, then the count of
+// the rest and the record's path.
+TEST(MaterialVariantCookTool, TheWarningGivesTheFirstCompilerMessageOfFiveMaterialsAndCountsTheRest)
+{
+    TempTree tree;
+    const fs::path cache = tree.Root / "Cook";
+    const std::string rockError = "Material build failed: Compile failed (fs):\nSource: /Game/Assets/rock.glsl\n"
+                                  "Stage: fs\nEntry: main\nDefines: GE_A, GE_B\nshaderc:\n"
+                                  "/Game/Assets/Surfaces/rock.glsl:12: error: 'albedo' : undeclared identifier\n"
+                                  "1 error generated.\n";
+    MaterialCookRecord record;
+    record.Failures = {{"/Game/Assets/Rock.material", "base", rockError + "; Composed fs source dumped to: /c/x.glsl"},
+                       {"/Game/Assets/Ice.material", "base", "Compile failed (fs):\nslang lane:\n" +
+                                                                 std::string(400, 'x')},
+                       {"/Game/Assets/Rock.material", "forward-color", ""},
+                       {"/Game/Assets/Moss.material", "base",
+                        "Material build failed: Compile failed (fs):\nshaderc:\n/Engine/adapter.glsl:9: error: "
+                        "'EvaluateSurface' : no matching overloaded function found\n; Hint: the surface shader "
+                        "'/Game/moss.glsl' must define exactly: SurfaceOutput EvaluateSurface(SurfaceInput)."},
+                       {"Four", "base", ""},
+                       {"Five", "base", ""},
+                       {"Six", "base", ""},
+                       {"Seven", "base", ""}};
+    std::string error;
+    ASSERT_TRUE(WriteMaterialCookRecord(cache, record, error)) << error;
+
+    const MaterialCookOutcome outcome = ReadMaterialCookOutcome(cache, 1, "");
+    EXPECT_EQ(outcome.Warning,
+              "MaterialVariantCook failed (exit 1); these materials compile when the game first draws them:\n"
+              "  /Game/Assets/Rock.material [base, forward-color]: /Game/Assets/Surfaces/rock.glsl:12: error: "
+              "'albedo' : undeclared identifier 1 error generated.\n"
+              "  /Game/Assets/Ice.material [base]: " +
+                  std::string(300, 'x') +
+                  "...\n"
+                  "  /Game/Assets/Moss.material [base]: /Engine/adapter.glsl:9: error: 'EvaluateSurface' : no matching "
+                  "overloaded function found Hint: the surface shader '/Game/moss.glsl' must define exactly: "
+                  "SurfaceOutput EvaluateSurface(SurfaceInput).\n"
+                  "  Four [base]\n"
+                  "  Five [base]\n"
+                  "  and 2 more, all listed in '" +
+                  PathToUtf8(cache / kRecordFileName) + "'");
 }
 
 // A material that did not load is not compiled on first use: the warning names its path and error and
@@ -460,7 +890,7 @@ TEST(MaterialVariantCookTool, TheWarningNamesAMaterialThatDidNotLoadAndItsFix)
     ASSERT_TRUE(WriteMaterialCookRecord(cache, record, error)) << error;
     const MaterialCookOutcome both = ReadMaterialCookOutcome(cache, 1, "");
     EXPECT_EQ(both.Warning, unloaded.Warning + "\nThese materials compile when the game first draws them:\n"
-                                               "  Glass: forward-color");
+                                               "  Glass [forward-color]: WGSL: naga refused it");
 }
 
 TEST(MaterialVariantCookTool, ACookThatStopsEarlyLeavesNothingToStage)
@@ -471,7 +901,7 @@ TEST(MaterialVariantCookTool, ACookThatStopsEarlyLeavesNothingToStage)
     ASSERT_TRUE(WriteMaterialCookRecord(cache, {{cache / "aa" / "program.shaderpkg"}, {}}, error)) << error;
     WriteFile(cache / "program-index.bin", "index of an earlier cook");
     // The temporary sibling of a write whose process is gone (no process has this id).
-    const fs::path orphan = cache / (std::string(kRecordFileName) + ".2147483600-77-0.tmp");
+    const fs::path orphan = cache / (std::string(kRecordFileName) + ".ge-2147483600-77-0.tmp");
     WriteFile(orphan, "cut");
 
     RemoveMaterialCookOutputs(cache);
@@ -564,7 +994,7 @@ TEST(MaterialVariantCookTool, AnExportShipsNoLooseShaderProgram)
     }
     ASSERT_EQ(staged.size(), 4u);
 
-    ASSERT_TRUE(PackStagedContent(content, {}, error)) << error;
+    ASSERT_TRUE(PackStagedContent(content, {}, {}, {}, error)) << error;
     std::size_t loosePrograms = 0;
     for (const fs::directory_entry& file : fs::recursive_directory_iterator(content))
         loosePrograms += file.path().filename() == "program.shaderpkg" ? 1 : 0;
@@ -624,7 +1054,7 @@ TEST(StagedContentPack, AnExportShipsNoLooseLodCache)
     }
 
     std::string error;
-    ASSERT_TRUE(PackStagedContent(content, lodCaches, error)) << error;
+    ASSERT_TRUE(PackStagedContent(content, {}, {}, lodCaches, error)) << error;
     std::size_t looseLodCaches = 0;
     for (const fs::directory_entry& file : fs::recursive_directory_iterator(content))
         looseLodCaches += file.path().extension() == ".gelod" ? 1 : 0;

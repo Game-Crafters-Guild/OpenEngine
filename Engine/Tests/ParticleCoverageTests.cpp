@@ -279,10 +279,9 @@ TEST(ParticleCoverageSourceContract, TheParticleSurfaceTakesItsOpacityThroughThe
 #endif
 }
 
-// Unlit particle colour is relative to the view's exposure: the vertex stage resolves the reciprocal
-// of the view's exposure for unlit particles, and inside the unlit particle branch the surface
-// multiplies its colour and emission by it, after every other write to them.
-TEST(ParticleExposureSourceContract, UnlitParticlesScaleTheirColourAndEmissionByTheReciprocalExposure)
+// Unlit particles take the material's exposure weight in the vertex stage and scale colour and emission by it
+// in the unlit surface branch, after every other write; lit particles take it in the forward adapter.
+TEST(ParticleExposureSourceContract, ParticlesTakeTheMaterialsExposureWeight)
 {
 #ifndef GE_RENDERER_REPO_ROOT
     GTEST_SKIP() << "GE_RENDERER_REPO_ROOT is not defined for this target";
@@ -290,25 +289,30 @@ TEST(ParticleExposureSourceContract, UnlitParticlesScaleTheirColourAndEmissionBy
     const std::filesystem::path shaders = std::filesystem::path(GE_RENDERER_REPO_ROOT) / "Engine/Modules/Rendering/Shaders";
     const std::string vertex = ReadTextFile(shaders / "Particles/particle_vertex.glsl");
     ASSERT_FALSE(vertex.empty()) << "particle_vertex.glsl was not readable";
-    const size_t resolve = vertex.find("v.particleColorScale = 1.0 / GE_ViewExposureScale();");
-    ASSERT_NE(resolve, std::string::npos) << "the vertex stage must resolve the reciprocal of the view's exposure";
+    const size_t resolve = vertex.find("v.particleColorScale = Props.emissiveExposureWeight < 1.0");
+    ASSERT_NE(resolve, std::string::npos) << "the vertex stage must resolve the factor from the material's weight";
     const size_t vertexBranch = vertex.rfind("#if", resolve);
     ASSERT_NE(vertexBranch, std::string::npos);
     constexpr std::string_view kUnlitBranch = "#if !defined(GE_USER_PARTICLE_LIT)";
     EXPECT_EQ(vertex.compare(vertexBranch, kUnlitBranch.size(), kUnlitBranch), 0)
-        << "only unlit particles are exposure-relative";
+        << "the vertex factor belongs to unlit particles only";
 
     const std::string surface = ReadTextFile(shaders / "Surfaces/particle_surface.glsl");
     ASSERT_FALSE(surface.empty()) << "particle_surface.glsl was not readable";
+    const size_t litWeight = surface.find("#define GE_SURFACE_EMISSIVE_EXPOSURE_WEIGHT Props.emissiveExposureWeight\n");
+    ASSERT_NE(litWeight, std::string::npos) << "a lit particle's emission must take the material's weight";
+    constexpr std::string_view kLitBranch = "#if defined(GE_USER_PARTICLE_LIT)\n";
+    EXPECT_EQ(surface.compare(surface.rfind("#if", litWeight), kLitBranch.size(), kLitBranch), 0)
+        << "the adapter's weight belongs to lit particles only: an unlit particle takes it in the vertex stage";
     EXPECT_EQ(surface.find("GE_ViewExposureScale"), std::string::npos) << "no fragment reads the view's exposure";
     const size_t colour = surface.rfind("o.baseColor *= sIn.particleColorScale;");
-    ASSERT_NE(colour, std::string::npos) << "unlit colour must be scaled by the reciprocal exposure";
+    ASSERT_NE(colour, std::string::npos) << "unlit colour must be scaled by the exposure factor";
     const size_t branch = surface.rfind("#if", colour);
     ASSERT_NE(branch, std::string::npos);
     EXPECT_EQ(surface.compare(branch, 70, "#if defined(GE_USER_PARTICLE_BUFFER) && !defined(GE_USER_PARTICLE_LIT)"), 0)
         << "the scale belongs to unlit particles only";
     const size_t emission = surface.find("o.emissive *= sIn.particleColorScale;", colour);
-    ASSERT_NE(emission, std::string::npos) << "unlit emission must be scaled by the reciprocal exposure";
+    ASSERT_NE(emission, std::string::npos) << "unlit emission must be scaled by the exposure factor";
     const size_t end = surface.find("#endif", colour);
     EXPECT_LT(emission, end);
     EXPECT_EQ(surface.find("o.baseColor =", colour), std::string::npos) << "nothing may overwrite the scaled colour";

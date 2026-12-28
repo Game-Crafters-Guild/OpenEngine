@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "Editor/Settings/PhysicsProjectSettings.h"
+#include "Editor/Settings/SettingsFiles.h"
 
 #include "../TestTempDir.h"
 
@@ -302,10 +303,8 @@ TEST_F(PhysicsProjectSettingsTest, MalformedGravityElementCostsOnlyGravity)
     }
 }
 
-// An unreadable document has no keys to merge into and no way to tell which of
-// them the user still wants, so the save is refused rather than replacing the
-// file with a four-key one. Saving anyway would cost every sibling block.
-TEST_F(PhysicsProjectSettingsTest, SaveRefusesAnUnparseableDocumentAndLeavesItUntouched)
+// A save that replaced a document that does not parse by a four-key one would cost every sibling block.
+TEST_F(PhysicsProjectSettingsTest, ASaveIntoAnUnparseableDocumentWaitsAndLeavesItUntouched)
 {
     const std::string corrupt =
         R"({ "schemaVersion": 1, "rendering": { "msaa": "off" }, "lod": { "bias": 1.5 )";
@@ -313,21 +312,36 @@ TEST_F(PhysicsProjectSettingsTest, SaveRefusesAnUnparseableDocumentAndLeavesItUn
 
     Physics::PhysicsWorldSettings settings{};
     settings.collisionSteps = 3;
-    EXPECT_FALSE(Editor::PhysicsProjectSettings::SaveSimulationSettings(m_WorkspaceRoot, settings));
+    EXPECT_TRUE(Editor::PhysicsProjectSettings::SaveSimulationSettings(m_WorkspaceRoot, settings));
     EXPECT_EQ(ReadSettingsFileText(), corrupt) << "the corrupt file must be byte-identical afterwards";
+
+    WriteSettingsFile(corrupt + "} }");
+    Editor::SettingsFiles::TryAgain();
+    const nlohmann::json root = ReadSettingsFile();
+    EXPECT_EQ(root.at("rendering").at("msaa"), "off");
+    EXPECT_EQ(root.at("lod").at("bias"), 1.5);
+    EXPECT_EQ(root.at("physics").at("collisionSteps"), 3);
 }
 
-// A merge-conflicted settings file is the realistic instance of the same case.
-TEST_F(PhysicsProjectSettingsTest, SaveRefusesAMergeConflictedFileAndLeavesItUntouched)
+// A file with merge markers still shows the settings from before the merge, so an edit of them waits for the repair.
+TEST_F(PhysicsProjectSettingsTest, ASaveIntoAMergeConflictedFileWaitsAndLeavesItUntouched)
 {
     const std::string conflicted = "<<<<<<< HEAD\n{ \"rendering\": { \"msaa\": \"off\" } }\n"
                                    "=======\n{ \"rendering\": { \"msaa\": \"4x\" } }\n"
                                    ">>>>>>> theirs\n";
     WriteSettingsFile(conflicted);
 
-    EXPECT_FALSE(Editor::PhysicsProjectSettings::SaveSimulationSettings(
-        m_WorkspaceRoot, Physics::PhysicsWorldSettings{}));
+    Physics::PhysicsWorldSettings settings{};
+    settings.maxSubSteps = 9;
+    EXPECT_TRUE(Editor::PhysicsProjectSettings::SaveSimulationSettings(m_WorkspaceRoot, settings));
     EXPECT_EQ(ReadSettingsFileText(), conflicted);
+    EXPECT_EQ(Editor::PhysicsProjectSettings::Load(m_WorkspaceRoot).maxSubSteps, 9);
+
+    WriteSettingsFile("{ \"rendering\": { \"msaa\": \"4x\" } }");
+    Editor::SettingsFiles::TryAgain();
+    const nlohmann::json root = ReadSettingsFile();
+    EXPECT_EQ(root.at("rendering").at("msaa"), "4x");
+    EXPECT_EQ(root.at("physics").at("maxSubSteps"), 9);
 }
 
 // A genuinely missing file is not the unreadable case: it loads as empty and

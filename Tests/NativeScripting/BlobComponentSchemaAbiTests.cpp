@@ -26,6 +26,7 @@
 #include "ECS/Component/ComponentRegistry.h"
 #include "ECS/UnresolvedComponentStore.h"
 #include "ECS/ECSTemplates.h"
+#include "ECS/ModuleRegistration.h"
 #include "ECS/World.h"
 #include "Scene/SceneIO.h"
 #include "Scene/SceneSchemaRegistry.h"
@@ -238,6 +239,45 @@ TEST_F(BlobComponentSchemaAbiTests, ALineForAFieldTheCSharpComponentLacksIsSaved
     const std::string text = ReadFile(scenePath);
     EXPECT_NE(text.find("Speedless.Count = 3\n"), std::string::npos) << text;
     EXPECT_NE(text.find("Speedless.Speed = 7\n"), std::string::npos) << text;
+
+    std::error_code ec;
+    std::filesystem::remove(scenePath, ec);
+}
+
+// A script reload moves a C# component to another namespace. The entity that has it keeps the old type until the
+// program ends, and a save gives its value to the new one.
+TEST_F(BlobComponentSchemaAbiTests, AReloadThatMovesAComponentToAnotherNamespaceKeepsItsValue)
+{
+    const std::vector<GE_ECS_FieldDesc> fields = {Desc("Value", 0, 4, kFtFloat)};
+    GameEngine::ECS::BeginManagedLoad();
+    const GE_ECS_ComponentTypeId old = RegisterSchema("CsSchemaBefore.Moved", sizeof(float), fields);
+    World world;
+    const float value = 3.0f;
+    ASSERT_EQ(GE_ECSABI_SetComponentBytes(HandleOf(&world), AbiEntity(world.CreateEntity()), old,
+                                          reinterpret_cast<const uint8_t*>(&value), sizeof(value)),
+              GE_Result_Ok);
+    GameEngine::ECS::BeginManagedLoad();
+    const GE_ECS_ComponentTypeId moved = RegisterSchema("CsSchemaAfter.Moved", sizeof(float), fields);
+    ASSERT_NE(moved, old);
+
+    const auto scenePath = TempScene("ge_blob_schema_moved.scene");
+    ASSERT_TRUE(GameEngine::Scene::WriteSceneFile(world, scenePath));
+    const std::string text = ReadFile(scenePath);
+    EXPECT_NE(text.find("\nMoved.Value = 3\n"), std::string::npos) << text;
+    World reopened;
+    ASSERT_TRUE(GameEngine::Scene::ReadSceneInto(reopened, scenePath));
+    std::vector<float> values;
+    for (const GameEngine::ECS::EntityHandle entity : reopened.GetAliveEntitiesSnapshot())
+    {
+        float loaded = 0.0f;
+        uint32_t written = 0;
+        EXPECT_FALSE(reopened.HasComponent(entity, old)) << text;
+        if (reopened.HasComponent(entity, moved) &&
+            GE_ECSABI_GetComponentBytes(HandleOf(&reopened), AbiEntity(entity), moved,
+                                        reinterpret_cast<uint8_t*>(&loaded), sizeof(loaded), &written) == GE_Result_Ok)
+            values.push_back(loaded);
+    }
+    EXPECT_EQ(values, std::vector<float>{3.0f}) << text;
 
     std::error_code ec;
     std::filesystem::remove(scenePath, ec);

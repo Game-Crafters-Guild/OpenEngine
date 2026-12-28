@@ -156,10 +156,9 @@ GE_Result LoadCompiledTimelineNow(const uint8_t timelineGuidBytes[16],
     SharedPtr<Asset> asset = assetManager.GetAsset(guid);
     if (!asset)
     {
-        // This check must find each asset that the load finds. The load also finds a record through a
-        // reverse redirect, and only TryGetAssetMetadata does that; IsAssetRegistered does not.
-        AssetMetadata metadata{};
-        if (!assetManager.GetRegistry().TryGetAssetMetadata(guid, metadata))
+        // HasAssetMetadata runs the lookup of the load: direct records, redirects and reverse redirects.
+        // It copies no AssetMetadata. IsAssetRegistered finds direct records only.
+        if (!assetManager.GetRegistry().HasAssetMetadata(guid))
             return GE_Result_NotFound;
         AssetFuture load = assetManager.LoadAssetAsync(guid, AssetLoadPriority::High);
         if (load.Valid())

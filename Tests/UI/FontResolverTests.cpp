@@ -4,8 +4,16 @@
 #include "Assets/AssetRegistry.h"
 #include "FileSystem/FileReadQueue.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "Platform/SystemFonts.h"
+#include "Rendering/Common/Utils.h"
+#include "ScopedShippedContent.h"
 #include "TestTempDir.h"
+#include "Types/PathUtils.h"
+#include "UI/UIElement.h"
+#include "UI/UIManager.h"
+#include "UI/UIStyle.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -19,6 +27,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -28,6 +37,10 @@ namespace fs = std::filesystem;
 
 namespace
 {
+
+// The resolver's names, not the style system's of the same names (UIStyle.h).
+using Engine::UI::FontStyle;
+using Engine::UI::FontVariant;
 
 class FontResolverTests : public ::testing::Test
 {
@@ -43,7 +56,10 @@ class FontResolverTests : public ::testing::Test
         file.close();
         EXPECT_TRUE(file.good());
 
-        AssetMetadata metadata(GUID::Generate(), AssetType::Font, path);
+        AssetMetadata metadata;
+        metadata.Guid = GUID::Generate();
+        metadata.Type = AssetType::Font;
+        metadata.Path = path;
         metadata.Name = name;
         EXPECT_TRUE(m_Registry.RegisterAssetMetadata(metadata));
         AssetMetadata registered;
@@ -61,7 +77,7 @@ class FontResolverTests : public ::testing::Test
         GUID guid;
         ASSERT_TRUE(index.TryResolveFontAssetPath(family, weight, style, resolved, nullptr, &guid))
             << family;
-        EXPECT_EQ(resolved, font.Path);
+        EXPECT_EQ(resolved, font.Path.OnDisk());
         EXPECT_EQ(guid, font.Guid);
     }
 
@@ -72,7 +88,7 @@ class FontResolverTests : public ::testing::Test
 TEST_F(FontResolverTests, SpacedFamilyUsesPreservedAssetName)
 {
     const auto font = RegisterFont("robotomono-regular.ttf", "RobotoMono-Regular");
-    ASSERT_EQ(font.Path.filename().string(), "robotomono-regular.ttf");
+    ASSERT_EQ(font.Path.OnDisk().filename().string(), "robotomono-regular.ttf");
     FontFamilyIndex index(m_Registry);
     index.Rebuild();
 
@@ -107,6 +123,26 @@ TEST_F(FontResolverTests, SpacedFamilySelectsTheRequestedWeightAndStyle)
     ExpectResolved(index, fonts[1], "Roboto Mono", 700, FontStyle::Normal);
     ExpectResolved(index, fonts[2], "Roboto Mono", 400, FontStyle::Italic);
     ExpectResolved(index, fonts[3], "Roboto Mono", 700, FontStyle::Italic);
+}
+
+// An export ships every face of a family a style sheet names: the weight and style a text
+// ends with come from other rules, so one matched face is not enough.
+TEST_F(FontResolverTests, FamilyFacesAreEveryRegisteredFaceOfTheFamily)
+{
+    const auto regular = RegisterFont("gamesans-regular.ttf", "GameSans-Regular");
+    const auto bold = RegisterFont("gamesans-bold.ttf", "GameSans-Bold");
+    RegisterFont("other-regular.ttf", "Other-Regular");
+    FontFamilyIndex index(m_Registry);
+    index.Rebuild();
+
+    std::vector<GUID> faces = index.FindFamilyFaces("GameSans");
+    std::sort(faces.begin(), faces.end());
+    std::vector<GUID> expected{regular.Guid, bold.Guid};
+    std::sort(expected.begin(), expected.end());
+    EXPECT_EQ(faces, expected);
+    EXPECT_EQ(index.FindFamilyFaces("\"Game Sans\""), index.FindFamilyFaces("GameSans"))
+        << "the spaced name gave other faces";
+    EXPECT_TRUE(index.FindFamilyFaces("Missing").empty());
 }
 
 TEST_F(FontResolverTests, ResolverReadsTheRegisteredFileForASpacedFamily)
@@ -431,6 +467,190 @@ TEST_F(FontResolverTests, UnrelatedWordBoundariesDoNotMatch)
 
     fs::path resolved;
     EXPECT_FALSE(index.TryResolveFontAssetPath("Robo to Mono", 400, FontStyle::Normal, resolved));
+}
+
+// A registered face whose file is in neither the packed file nor the disk stays out of the index: its weight resolves
+// to the face that is there.
+TEST_F(FontResolverTests, AFaceWhoseFileIsGoneStaysOutOfItsFamily)
+{
+    const AssetMetadata regular = RegisterFont("gamesans-regular.ttf", "GameSans-Regular");
+    const AssetMetadata bold = RegisterFont("gamesans-bold.ttf", "GameSans-Bold");
+    ASSERT_TRUE(fs::remove(bold.Path));
+    FontFamilyIndex index(m_Registry);
+    index.Rebuild();
+
+    ExpectResolved(index, regular, "Game Sans", 700);
+}
+
+// What one resolve of a family gave its callback.
+struct ResolvedFace
+{
+    GUID Guid;
+    std::string Bytes;
+    int Callbacks = 0;
+};
+
+// Resolves Game Sans at 400 and 700 with no file read queue, then through one; each arm builds its own resolver, so
+// its family index is built from the registry again.
+std::vector<ResolvedFace> ResolveGameSans(AssetRegistry& registry)
+{
+    constexpr std::array kWeights{400, 700};
+    std::vector<ResolvedFace> faces;
+    {
+        FontResolver resolver(registry);
+        resolver.SetAllowSystemFonts(false);
+        for (const int weight : kWeights)
+        {
+            ResolvedFace& face = faces.emplace_back();
+            resolver.ResolveAsync("Game Sans", weight, FontStyle::Normal, FontVariant::Normal,
+                                  [&face](FontBytes font)
+                                  {
+                                      face.Guid = font.assetGuid;
+                                      face.Bytes.assign(font.bytes.begin(), font.bytes.end());
+                                      ++face.Callbacks;
+                                  });
+        }
+    }
+    // Declared before the pool and the resolver: a callback that comes late still finds them.
+    std::array<std::promise<FontBytes>, kWeights.size()> delivered;
+    std::array<std::atomic<int>, kWeights.size()> deliveries{};
+    {
+        ::JobSystem::WorkStealingThreadPool pool(1);
+        GameEngine::FileSystem::FileReadQueue reads(pool);
+        FontResolver resolver(registry, &reads);
+        resolver.SetAllowSystemFonts(false);
+        for (size_t weightIndex = 0; weightIndex < kWeights.size(); ++weightIndex)
+        {
+            std::future<FontBytes> future = delivered[weightIndex].get_future();
+            resolver.ResolveAsync("Game Sans", kWeights[weightIndex], FontStyle::Normal, FontVariant::Normal,
+                                  [&promise = delivered[weightIndex], &count = deliveries[weightIndex]](FontBytes font)
+                                  {
+                                      if (count.fetch_add(1) == 0)
+                                          promise.set_value(std::move(font));
+                                  });
+            ResolvedFace& face = faces.emplace_back();
+            if (future.wait_for(kPatience) != std::future_status::ready)
+            {
+                ADD_FAILURE() << "the queued resolve of weight " << kWeights[weightIndex] << " gave no answer";
+                continue;
+            }
+            const FontBytes font = future.get();
+            face.Guid = font.assetGuid;
+            face.Bytes.assign(font.bytes.begin(), font.bytes.end());
+        }
+    }
+    // The pool has stopped: every delivery of each queued resolve is counted.
+    for (size_t weightIndex = 0; weightIndex < kWeights.size(); ++weightIndex)
+        faces[kWeights.size() + weightIndex].Callbacks = deliveries[weightIndex].load();
+    return faces;
+}
+
+// A game's own family resolves to the same faces and bytes when its files are only in the packed file, at the place
+// they had on disk: the family index finds a packed face, with no queue and through the queue.
+TEST_F(FontResolverTests, AFamilyOnlyInThePackedFileResolvesAsItDidLoose)
+{
+    const std::array fonts{RegisterFont("gamesans-regular.ttf", "GameSans-Regular"),
+                           RegisterFont("gamesans-bold.ttf", "GameSans-Bold")};
+    const std::vector<ResolvedFace> loose = ResolveGameSans(m_Registry);
+    ASSERT_EQ(loose.size(), 4u);
+    for (size_t resolveIndex = 0; resolveIndex < loose.size(); ++resolveIndex)
+    {
+        const ResolvedFace& face = loose[resolveIndex];
+        EXPECT_EQ(face.Guid, fonts[resolveIndex % fonts.size()].Guid) << "loose resolve " << resolveIndex;
+        EXPECT_EQ(face.Bytes, "font bytes") << "loose resolve " << resolveIndex;
+        EXPECT_EQ(face.Callbacks, 1) << "loose resolve " << resolveIndex;
+    }
+
+    // The packed arm: each face moves into a packed file mounted alone at the faces' folder; the registry keeps its
+    // records, as a shipped game's manifest lists them.
+    GameEngine::FileSystem::ScopedShippedContent::Files files;
+    for (const AssetMetadata& font : fonts)
+        files.emplace_back(PathToUtf8(font.Path.OnDisk().filename()), Rendering::Utils::ReadFile(font.Path));
+    for (const AssetMetadata& font : fonts)
+        ASSERT_TRUE(fs::remove(font.Path)) << font.Path.Shown();
+    const GameEngine::FileSystem::ScopedShippedContent packed(m_Root.Path() / "Content.gepak", m_Root.Path(), files);
+    for (const fs::directory_entry& entry : fs::recursive_directory_iterator(m_Root.Path()))
+        ASSERT_NE(entry.path().extension(), ".ttf") << "a face is still on disk: " << entry.path();
+    // The mount serves each face at its registered path (the shared reader asks the content first).
+    for (const AssetMetadata& font : fonts)
+    {
+        const std::vector<uint8_t> bytes = Rendering::Utils::ReadFile(font.Path);
+        EXPECT_EQ(std::string(bytes.begin(), bytes.end()), "font bytes") << font.Path.Shown();
+    }
+
+    const std::vector<ResolvedFace> shipped = ResolveGameSans(m_Registry);
+    ASSERT_EQ(shipped.size(), loose.size());
+    for (size_t resolveIndex = 0; resolveIndex < shipped.size(); ++resolveIndex)
+    {
+        EXPECT_EQ(shipped[resolveIndex].Guid, loose[resolveIndex].Guid) << "packed resolve " << resolveIndex;
+        EXPECT_EQ(shipped[resolveIndex].Bytes, loose[resolveIndex].Bytes) << "packed resolve " << resolveIndex;
+        EXPECT_EQ(shipped[resolveIndex].Callbacks, 1) << "packed resolve " << resolveIndex;
+    }
+}
+
+// A project in a folder whose name holds letters of two scripts outside the code page: its font, its layout and its
+// style sheet load, and the sheet's import beside it resolves.
+TEST_F(FontResolverTests, AFontALayoutAndAStyleSheetLoadFromAProjectInAFolderWithLettersOutsideTheCodePage)
+{
+    const fs::path project = m_Root.Path() / PathFromUtf8("\xCE\xA9\xD7\x90");
+    ASSERT_TRUE(fs::create_directories(project));
+    const std::array<std::pair<const char*, std::string_view>, 4> files{{
+        {"gamesans-regular.ttf", "font bytes"},
+        {"hud.uxml", "<UI id=\"hud\"><Label id=\"title\"/></UI>"},
+        {"theme.css", "@import \"base.css\";\n.title { width: 3px; }"},
+        {"base.css", ".hud { width: 2px; }"},
+    }};
+    for (const auto& [name, text] : files)
+        std::ofstream(project / name, std::ios::binary) << text;
+
+    AssetMetadata metadata;
+    metadata.Guid = GUID::Generate();
+    metadata.Type = AssetType::Font;
+    metadata.Path = project / "gamesans-regular.ttf";
+    metadata.Name = "GameSans-Regular";
+    ASSERT_TRUE(m_Registry.RegisterAssetMetadata(metadata));
+    FontResolver resolver(m_Registry);
+    resolver.SetAllowSystemFonts(false);
+    FontBytes font;
+    resolver.ResolveAsync("Game Sans", 400, FontStyle::Normal, FontVariant::Normal,
+                          [&font](FontBytes result) { font = std::move(result); });
+    EXPECT_EQ(std::string(font.bytes.begin(), font.bytes.end()), "font bytes");
+    EXPECT_EQ(font.assetGuid, metadata.Guid);
+
+    UIManager ui(nullptr);
+    ASSERT_TRUE(ui.LoadLayoutFromFile(project / "hud.uxml"));
+    ASSERT_NE(ui.GetRootElement(), nullptr);
+    EXPECT_EQ(ui.GetRootElement()->GetId(), "hud");
+
+    ASSERT_TRUE(ui.AttachStyleFromFile(project / "theme.css"));
+    const std::string sheetName = PathToUtf8(project / "theme.css");
+    const std::vector<StylesheetHandle>& sheets = ui.GetStylesheets();
+    const auto sheet = std::find_if(sheets.begin(), sheets.end(),
+                                    [&sheetName](const StylesheetHandle& s) { return s && s->SourceName == sheetName; });
+    ASSERT_NE(sheet, sheets.end());
+    EXPECT_EQ((*sheet)->Rules.size(), 2u) << "the import's rule and the sheet's own";
+}
+
+// Each CSS generic family resolves through the platform backend to a font file on disk, and monospace
+// resolves to another file than sans-serif.
+TEST(SystemFontGenerics, EachGenericFamilyResolvesToAFontFileAndMonospaceIsNotTheSansFile)
+{
+#if defined(__EMSCRIPTEN__)
+    GTEST_SKIP() << "the web platform has no system font files (SystemFonts_Web.cpp)";
+#else
+    for (const char* generic : {"sans-serif", "sansserif", "system-ui", "serif", "monospace", "ui-monospace"})
+    {
+        ASSERT_TRUE(Platform::FindGenericFontKind(generic).has_value()) << generic << " is not a generic family";
+        Platform::SystemFontFile file;
+        ASSERT_TRUE(Platform::TryResolveSystemFontFile(generic, 400, Platform::SystemFontStyle::Normal, file)) << generic;
+        EXPECT_TRUE(fs::is_regular_file(file.path)) << generic << " resolved to " << file.path;
+    }
+    Platform::SystemFontFile sans;
+    Platform::SystemFontFile mono;
+    ASSERT_TRUE(Platform::TryResolveSystemFontFile("sans-serif", 400, Platform::SystemFontStyle::Normal, sans));
+    ASSERT_TRUE(Platform::TryResolveSystemFontFile("monospace", 400, Platform::SystemFontStyle::Normal, mono));
+    EXPECT_NE(fs::weakly_canonical(mono.path), fs::weakly_canonical(sans.path)) << "monospace resolved to " << mono.path;
+#endif
 }
 
 } // namespace

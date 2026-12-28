@@ -32,9 +32,9 @@ namespace GameEngine::Engine::Renderer
 
 class Material;
 
-/// The bounding radius plus the material's deformation margin times the largest axis
-/// scale, as the culling kernels widen it (cull_deformation_margin.glsl). With no
-/// margin, the bounding radius.
+/// The bounding radius plus the material's deformation margin and the row's pose reach
+/// (Rendering::PoseReach), times the largest axis scale, as the culling kernels widen it
+/// (cull_deformation_margin.glsl). With neither, the bounding radius. An empty span reads no margin.
 float DeformedCullRadius(const Rendering::GPUInstance& instance, std::span<const float> deformationMargins);
 
 struct DeformationMargin

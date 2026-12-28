@@ -25,6 +25,7 @@
 
 #include "Types/StringId.h"
 #include "Types/StringUtils.h"
+#include "UI/HandlerFaultGuard.h"
 #include "UI/UIEvents.h"
 #include "UI/UIStyle.h"
 #include "UI/StyleDeclaration.h"
@@ -339,12 +340,9 @@ public:
     // Custom names are stored by hashed StringId (case-insensitive: hashed
     // from lowercased string at the convenience overloads).
     //
-    // Cascade-memoization Phase 5: bodies live in UIElement.cpp so they
-    // can consult CSSParser::IsRuleCacheEnabled() and the per-element
-    // CustomStateRules predicate to narrow the dirty mark — adding or
-    // removing a custom state can only flip a selector match if the
-    // element's rule cache references at least one `:foo-state(...)`
-    // selector.
+    // The dirty mark goes through UIManager::MarkCustomStateScope, which
+    // skips an element whose rule cache names no custom state
+    // (CustomStateRules): no selector match can flip on it.
     void AddCustomState(StringId stateId);
     void RemoveCustomState(StringId stateId);
     bool HasCustomState(StringId stateId) const
@@ -477,8 +475,7 @@ public:
             target->ApplyOwnerManager(owner);
     }
 
-    // Points m_PostTarget, and m_PostLink's route when a handle exists, at `owner`'s dispatcher,
-    // or at nothing for a detached element.
+    // Points m_PostLink's route at `owner`'s dispatcher, or at nothing for a detached element.
     void RoutePostsTo(UIManager* owner);
 
   public:
@@ -565,11 +562,12 @@ public:
     // Null when the element has no template.
     const TooltipTemplate* GetTooltipTemplate() const;
 
-    // Inline style text (original string, kept for inspection/serialization).
-    const std::string& GetInlineStyleText() const { return m_InlineStyleText; }
-
     // Pseudo-class hook for CSS :checked.
     virtual bool IsPseudoChecked() const { return false; }
+
+    // True for an element that writes text with each repeat of a held Enter or Space, such as a line break. For every
+    // other element the key acts once, with its press (UIManager::OnKey).
+    virtual bool TakesHeldActivationKey() const { return false; }
 
     // Per-element stylesheet attachment. Stylesheets added here affect this
     // element and its descendants. Effective ordering across globals and
@@ -944,8 +942,12 @@ public:
     // OnEvent runs unconditionally in BOTH. It is the CONTROL's own handling, not a
     // subscriber's, so skipping it when nobody is listening would change behaviour rather than
     // skip work.
+    //
+    // An exception that leaves OnEvent or a subscriber stops the event at that call: the event
+    // counts as handled, no later subscriber runs, and the caller goes on (UI::InvokeHandlerGuarded).
     void DispatchEvent(UIEvent& e) {
-        OnEvent(e);
+        if (!DispatchToOwnHandling(e))
+            return;
         // No handler of ANY id has ever been registered here, so there is nothing
         // to look up. Strictly cheaper than the miss it replaces, and safe for the
         // same reason the per-id bits are: bits are only ever cleared where the
@@ -960,7 +962,8 @@ public:
         static_assert(EventHandlerBit(kEventId) != kEventEscapeHandlerBit,
                       "The compile-time DispatchEvent needs an id listed in kNamedEventIds; an "
                       "unlisted id shares the escape bit and cannot be tested precisely");
-        OnEvent(e);
+        if (!DispatchToOwnHandling(e))
+            return;
         if ((m_HandlerBits & EventHandlerBit(kEventId)) == 0u)
             return;
         DispatchToHandlers(e);
@@ -987,6 +990,10 @@ public:
     // runs on the UI thread at that manager's next drain. The element itself must be alive for
     // the call; the manager need not be — if it has been destroyed, the action is dropped.
     //
+    // The action runs only if this element still exists at the drain. An action queued for an
+    // element that is destroyed first is skipped and destroyed at the drain, so it may capture
+    // `this`. Work that must outlive this element posts on an element that lives longer.
+    //
     // Returns false when the action is DROPPED rather than run inline, so it will never
     // execute: no dispatcher or scheduler is reachable, or the owning manager is gone. A caller
     // that latched state on the expectation of it running (a "scheduled once" flag) must
@@ -1004,6 +1011,14 @@ public:
     UI::UiPostHandle GetPostHandle();
 
 private:
+    // OnEvent under the fault guard. False when it threw: the event is then handled.
+    bool DispatchToOwnHandling(UIEvent& e) {
+        if (UI::InvokeHandlerGuarded(UI::HandlerSite{"event", this, e.Id}, [this, &e] { OnEvent(e); }))
+            return true;
+        e.Handled = true;
+        return false;
+    }
+
     // The handler-table walk, shared by both dispatch entry points above. Never
     // call it directly: the entry points are what apply the presence test.
     void DispatchToHandlers(UIEvent& e) {
@@ -1084,12 +1099,22 @@ private:
             // immediately before its call, because only this handler's own effect on
             // e.Handled may end the walk.
             const bool handledBeforeCall = e.Handled;
+            bool completed = true;
             {
                 // Publish which handler is running so UnregisterEventHandler can tell a
                 // self-unregister (must keep the callable alive) from every other
                 // unregister (must release it now).
                 ExecutingHandlerScope executing(*this, curKey);
-                cur->handler(e);
+                // The entry's storage outlives the call (the executing scope keeps it), so the
+                // guard's catch can still read the callable's type when the call throws.
+                EventHandler& handler = cur->handler;
+                completed = UI::InvokeHandlerGuarded(UI::HandlerSite{"event", this, dispatchedId}, handler, e);
+            }
+            // A subscriber that threw stops this event: it counts as handled, and no later
+            // subscriber runs.
+            if (!completed) {
+                e.Handled = true;
+                break;
             }
             // A DELIBERATE MIDDLE POSITION, not a principle followed to its end.
             //
@@ -1125,11 +1150,20 @@ private:
     }
 
 public:
-    // Lifetime-safe variant: the action only executes if this element is still
-    // alive (reachable via ownerManager->FindElementByInstanceId). Use this for
-    // any deferred callback that captures `this`. Same threading and false-means-dropped
-    // contract as PostAction.
+    // Like PostAction, but the action also skips when this element is no longer attached to the
+    // manager that owned it at the post (FindElementByInstanceId): a detached or moved element
+    // skips it. Same threading and false-means-dropped contract as PostAction.
     bool PostSafeAction(std::function<void()> action);
+
+    /// Gives this element the focus when the current event or update is over. A dialog calls it when it opens: a press
+    /// that opens the dialog sets the focus too, and this comes after it. Does nothing for an element outside a window.
+    /// Calls GiveIdOfItsOwn first.
+    void RequestFocus();
+
+    /// Gives this element a new ID when another element of its window has the same one. The focus goes to the first
+    /// element with the ID, so the other one gets none: not from a click, from Tab or from code. The new ID is the old
+    /// one with a number behind it.
+    void GiveIdOfItsOwn();
 
     // Event-dispatch state (set by UIManager during event routing).
     // The public API stays bool-based for call sites, but internally we track depth
@@ -1574,15 +1608,10 @@ private:
     uint64_t m_InstanceId = 0;
     uint64_t m_HotReloadBindingId = 0;
 
-    // Where PostAction lands when no UI context is current: m_OwnerManager's dispatcher, held
-    // by shared ownership so a worker thread's post can never reach a destroyed manager.
-    // Written with m_OwnerManager on the UI thread (ApplyOwnerManager), read from any thread.
-    UI::UiPostTarget m_PostTarget;
-
-    // Shared with this element's UiPostHandles. Null until the first GetPostHandle, then kept
-    // in step with m_PostTarget; ~UIElement clears it so handles stop posting and skip what they
-    // already queued. The pointer itself is UI thread only; handles hold their own copy.
-    std::shared_ptr<UI::UiPostLink> m_PostLink;
+    // Shared with this element's queued actions and UiPostHandles; see UI::UiPostLink. Made with
+    // the element and never replaced, so any thread that may touch the element may read it.
+    // Route is where PostAction lands when no UI context is current.
+    const std::shared_ptr<UI::UiPostLink> m_PostLink = std::make_shared<UI::UiPostLink>();
 
 protected:
     struct AttributeKeyHash
@@ -2208,6 +2237,18 @@ private:
         // Set by SetDisableClipCulling: the primitive walk keeps this element's
         // geometry when the element is fully clipped.
         bool DisableClipCulling = false;
+
+        // ShapeLink bits, written by the paint of the joined shape this element feeds (ShapeJoin/ShapeParts.h).
+        enum ShapeLink : uint8_t
+        {
+            // A part that joined its group's shape: it paints no background, border or shadow of its own.
+            ShapeJoined = 1u << 0,
+            // A part, or an element between a part and its group: a repaint of it repaints the group.
+            ShapeFeedsGroup = 1u << 1,
+            // A group that owns part records in the shape part store (ShapeGroupPainter).
+            ShapeOwnsParts = 1u << 2,
+        };
+        uint8_t ShapeLinks = 0;
     };
     // 40 bytes at an 8-byte boundary, so the next member starts with no gap. Keep the
     // struct at a multiple of 8 bytes, or sizeof(UIElement) grows.

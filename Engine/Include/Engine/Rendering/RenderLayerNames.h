@@ -59,7 +59,7 @@ struct RenderLayerNames
     /// Unnamed layers after the last named one are left out; with no name at all the key is removed.
     void WriteTo(nlohmann::json& rendering) const;
 
-    /// Reads <workspaceRoot>/.Editor/ProjectSettings.json: the editor's project open and the build's cook.
+    /// Reads <workspaceRoot>/.Editor/ProjectSettings.json for tests. The editor reads through SettingsStore.
     static RenderLayerNames Load(const std::filesystem::path& workspaceRoot);
 };
 

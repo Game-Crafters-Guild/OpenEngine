@@ -16,6 +16,7 @@ static GameEngine::Components::PhysicsTriggerEventsBuffer* g_triggerBuf = nullpt
 
 static Physics::PhysicsWorld::ListenerId g_bufferContactListenerId = 0;
 static Physics::PhysicsWorld::ListenerId g_bufferTriggerListenerId = 0;
+static uint64 g_listenerWorldGeneration = 0;
 
 static ECS::EntityHandle BufferEntityFromUserData(uint64 ud)
 {
@@ -29,6 +30,14 @@ void PhysicsEventsSystem::Update(ECS::World& world, float32 /*deltaTime*/)
     auto* pw = PhysicsWorldService::TryGet();
     if (!pw)
         return;
+
+    const uint64 worldGeneration = PhysicsWorldService::GetWorldGeneration();
+    if (worldGeneration != g_listenerWorldGeneration)
+    {
+        g_bufferContactListenerId = 0;
+        g_bufferTriggerListenerId = 0;
+        g_listenerWorldGeneration = worldGeneration;
+    }
 
     // Opt-in: only route into buffers if the world already has them.
     // (We avoid buffering all collisions by default.)
@@ -58,9 +67,16 @@ void PhysicsEventsSystem::Update(ECS::World& world, float32 /*deltaTime*/)
 
     if (wantBuffers)
     {
-        // Clear for this frame.
-        contact->Clear();
-        trigger->Clear();
+        // Clear per-step buffers right before PhysicsStep (after Simulation scripts have read
+        // the prior step's events). Frame-scoped buffers are cleared once per frame by
+        // PhysicsInitSystem; when invoked standalone (stepInFrame == 0), clear them here too.
+        contact->ClearStep();
+        trigger->ClearStep();
+        if (world.GetSimulationClock().GetStepInFrame() == 0u)
+        {
+            contact->ClearFrame();
+            trigger->ClearFrame();
+        }
 
         // Point global routing to this world's buffers (PhysicsWorldService is currently a singleton).
         g_contactBuf = contact;

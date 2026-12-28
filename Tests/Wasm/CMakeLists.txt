@@ -44,9 +44,15 @@ if(BUILD_TESTING)
         add_test(NAME WebProgressGate
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/Tools/Web/test_web_progress_gate.py)
         set_tests_properties(WebProgressGate PROPERTIES TIMEOUT 30)
-        add_test(NAME WebSiteSnapshot
-            COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/Tools/Web/test_commit_site_snapshot.py)
-        set_tests_properties(WebSiteSnapshot PROPERTIES TIMEOUT 30)
+        add_test(NAME WebPackageGate
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/Tools/Web/test_web_package_gate.py)
+        set_tests_properties(WebPackageGate PROPERTIES TIMEOUT 30)
+        # Not every checkout has the scripts that publish the site.
+        if(EXISTS "${CMAKE_SOURCE_DIR}/Tools/Web/test_commit_site_snapshot.py")
+            add_test(NAME WebSiteSnapshot
+                COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/Tools/Web/test_commit_site_snapshot.py)
+            set_tests_properties(WebSiteSnapshot PROPERTIES TIMEOUT 30)
+        endif()
     endif()
 endif()
 
@@ -71,8 +77,50 @@ if(EMSCRIPTEN)
     # Node-runnable output; EXIT_RUNTIME so the process ends when main returns
     # (with live pthreads the runtime otherwise keeps the event loop alive).
     set_target_properties(EngineCoreSmoke PROPERTIES SUFFIX ".js")
-    target_link_options(EngineCoreSmoke PRIVATE "SHELL:-s ENVIRONMENT=node" "SHELL:-s EXIT_RUNTIME=1")
+    target_link_options(EngineCoreSmoke PRIVATE
+        "SHELL:-s ENVIRONMENT=node"
+        "SHELL:-s EXIT_RUNTIME=1"
+        # A storage that fails (the __wrap_ functions in EngineCoreSmoke.cpp).
+        "SHELL:-Wl,--wrap=readdir,--wrap=stat,--wrap=lstat,--wrap=unlinkat")
 endif()
+
+# The file operations of the web build on each of its two file systems: WASMFS and emscripten's older one, both with
+# their files in memory. Under node, in both threading configs, as EngineCoreSmoke.
+foreach(_ge_file_smoke IN ITEMS FileSystemSmoke FileSystemSmokeMemfs)
+    add_executable(${_ge_file_smoke} FileSystemSmoke.cpp)
+    target_link_libraries(${_ge_file_smoke} PRIVATE Logger Types FileSystemCore)
+    set_target_properties(${_ge_file_smoke} PROPERTIES SUFFIX ".js")
+    target_link_options(${_ge_file_smoke} PRIVATE "SHELL:-s ENVIRONMENT=node" "SHELL:-s EXIT_RUNTIME=1")
+endforeach()
+target_link_libraries(FileSystemSmoke PRIVATE WebFileSystem)
+
+# The same operations on a storage that is full, stops a read or refuses a move. The storage
+# derives from the private classes of WASMFS.
+add_executable(StorageFaultSmoke StorageFaultSmoke.cpp FaultyStorage.cpp)
+target_link_libraries(StorageFaultSmoke PRIVATE Logger Types FileSystemCore WebFileSystem)
+target_include_directories(StorageFaultSmoke SYSTEM PRIVATE ${EMSCRIPTEN_ROOT_PATH}/system/lib/wasmfs)
+# The reader and the writer of a page store, without the rest of its module (the cook, the loader and their libraries).
+set(_ge_page_streaming ${CMAKE_SOURCE_DIR}/Engine/Modules/PageStreaming)
+target_sources(StorageFaultSmoke PRIVATE
+    ${_ge_page_streaming}/Source/PageStore/PageStoreReader.cpp
+    ${_ge_page_streaming}/Source/PageStore/PageStoreWriter.cpp
+    ${_ge_page_streaming}/Source/PageStore/PageStoreSerialization.cpp
+    ${_ge_page_streaming}/Source/PageStore/PageStoreFormat.cpp
+    ${_ge_page_streaming}/Source/NonInheritedFile.cpp
+    ${_ge_page_streaming}/Source/PageAddress.cpp
+    ${_ge_page_streaming}/Source/PageCodec.cpp
+    ${_ge_page_streaming}/Source/BytePageCodec.cpp
+    ${_ge_page_streaming}/Source/Bc5PageCodec.cpp
+    ${_ge_page_streaming}/Source/Height/HeightPageCodec.cpp)
+target_include_directories(StorageFaultSmoke PRIVATE ${_ge_page_streaming}/Include ${_ge_page_streaming}/Source)
+target_link_libraries(StorageFaultSmoke PRIVATE Mathematics BlockCompression)
+# The save files of a game. FileSystem as a whole needs the job system, so its one source that the provider calls stands here.
+target_link_libraries(StorageFaultSmoke PRIVATE PlatformProviderLocal)
+target_sources(StorageFaultSmoke PRIVATE ${CMAKE_SOURCE_DIR}/Engine/Modules/FileSystem/Source/OrphanedTemporaryFiles.cpp)
+target_include_directories(StorageFaultSmoke PRIVATE
+    ${CMAKE_SOURCE_DIR}/Engine/Include ${CMAKE_SOURCE_DIR}/Engine/Modules/Platform/Include)
+set_target_properties(StorageFaultSmoke PROPERTIES SUFFIX ".js")
+target_link_options(StorageFaultSmoke PRIVATE "SHELL:-s ENVIRONMENT=node" "SHELL:-s EXIT_RUNTIME=1")
 
 # Full-graph link gate: every wasm engine module in one executable, booting
 # what runs headless (no GPU/canvas — device init is environment-gated).
@@ -128,6 +176,48 @@ if(EMSCRIPTEN AND TARGET WebLibraryAbi)
         "SHELL:-Wl,--wrap=malloc")
 endif()
 
+# The start of the web editor copies its sample project under a lock of the browser:
+#
+#   node build/<preset>/bin/SeedProjectSmoke.js
+#
+# ASYNCIFY is per target, as in the web editor: the start waits for the lock.
+if(EMSCRIPTEN)
+    add_executable(SeedProjectSmoke SeedProjectSmoke.cpp)
+    target_link_libraries(SeedProjectSmoke PRIVATE Logger Types FileSystemCore Platform)
+    set_target_properties(SeedProjectSmoke PROPERTIES SUFFIX ".js")
+    target_link_options(SeedProjectSmoke PRIVATE
+        "SHELL:-s ASYNCIFY" "SHELL:-s ENVIRONMENT=node" "SHELL:-s EXIT_RUNTIME=1"
+        # A storage that does not find a folder that is there, and a full one (__wrap_* in SeedProjectSmoke.cpp).
+        "SHELL:-Wl,--wrap=stat,--wrap=open,--wrap=fopen,--wrap=remove")
+endif()
+
+# The web editor clears the undo copies of closed tabs under their locks:
+#
+#   node build/<preset>/bin/UndoTrashSweepSmoke.js
+#
+# ASYNCIFY is per target: the test waits for the browser's answers.
+if(EMSCRIPTEN)
+    add_executable(UndoTrashSweepSmoke
+        UndoTrashSweepSmoke.cpp
+        ${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UndoRedo/UndoTrash/UndoTrash.cpp
+        ${CMAKE_SOURCE_DIR}/Apps/Editor/Source/UndoRedo/UndoTrash/UndoTrashSweep_Web.cpp)
+    target_include_directories(UndoTrashSweepSmoke PRIVATE ${CMAKE_SOURCE_DIR}/Apps/Editor/Include)
+    target_link_libraries(UndoTrashSweepSmoke PRIVATE Logger Types FileSystemCore Platform AssetCore JobSystem Memory)
+    set_target_properties(UndoTrashSweepSmoke PROPERTIES SUFFIX ".js")
+    target_link_options(UndoTrashSweepSmoke PRIVATE
+        "SHELL:-s ASYNCIFY" "SHELL:-s ENVIRONMENT=node" "SHELL:-s EXIT_RUNTIME=1")
+endif()
+
+# The import of a picked folder into the browser's storage; the page's picker and storage are stand-ins in memory.
+# ASYNCIFY is per target, as in the web editor: the import waits for promises of the page.
+if(EMSCRIPTEN)
+    add_executable(FolderImportSmoke FolderImportSmoke.cpp)
+    target_link_libraries(FolderImportSmoke PRIVATE Logger Types Platform)
+    set_target_properties(FolderImportSmoke PROPERTIES SUFFIX ".js")
+    target_link_options(FolderImportSmoke PRIVATE
+        "SHELL:-s ASYNCIFY" "SHELL:-s ENVIRONMENT=node" "SHELL:-s EXIT_RUNTIME=1")
+endif()
+
 # Browser rendering gate: the engine's WebGPU backend renders a test pattern
 # on a real canvas. Serve build/<preset>/bin with Tools/Web/serve.py and open
 # RendererBrowserSmoke.html. ASYNCIFY is per-target (device bring-up pumps
@@ -135,18 +225,6 @@ endif()
 if(EMSCRIPTEN)
     set(GE_WEB_SHELL ${CMAKE_SOURCE_DIR}/Tools/Web/shell.html)
     if(NOT GE_WASM_SINGLE_THREAD)
-        add_executable(FilePublishBrowserSmoke FilePublishBrowserSmoke.cpp)
-        target_link_libraries(FilePublishBrowserSmoke PRIVATE Engine)
-        set_target_properties(FilePublishBrowserSmoke PROPERTIES
-            SUFFIX ".html" LINK_DEPENDS ${GE_WEB_SHELL})
-        target_link_options(FilePublishBrowserSmoke PRIVATE
-            "SHELL:-s ENVIRONMENT=web,worker"
-            "SHELL:-s EXIT_RUNTIME=1"
-            "SHELL:-s WASMFS"
-            "SHELL:-s INITIAL_MEMORY=128MB"
-            "SHELL:-s PTHREAD_POOL_SIZE=8"
-            "SHELL:--shell-file ${GE_WEB_SHELL}")
-
         add_executable(SvgWorkerBudgetBrowserSmoke SvgWorkerBudgetBrowserSmoke.cpp)
         target_link_libraries(SvgWorkerBudgetBrowserSmoke PRIVATE Engine)
         set_target_properties(SvgWorkerBudgetBrowserSmoke PROPERTIES
@@ -177,11 +255,10 @@ if(EMSCRIPTEN)
     # Persistence gate for the OPFS project mount. Browser-only: OPFS does not
     # exist under node, so this is not one of the node smokes above.
     add_executable(WebStorageBrowserSmoke WebStorageBrowserSmoke.cpp)
-    target_link_libraries(WebStorageBrowserSmoke PRIVATE Logger Types Platform)
+    target_link_libraries(WebStorageBrowserSmoke PRIVATE Logger Types Platform FileSystemCore WebFileSystem)
     set_target_properties(WebStorageBrowserSmoke PROPERTIES
         SUFFIX ".html" LINK_DEPENDS ${GE_WEB_SHELL})
     target_link_options(WebStorageBrowserSmoke PRIVATE
-        ${GE_WASM_OPFS_LINK_OPTIONS}
         ${_ge_browser_env}
         "SHELL:--shell-file ${GE_WEB_SHELL}")
 endif()

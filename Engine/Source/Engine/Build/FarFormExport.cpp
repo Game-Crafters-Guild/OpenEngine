@@ -3,6 +3,7 @@
 #include "Engine/Rendering/FarRepresentation/FarMatchCheck.h"
 #include "FileSystem/FileSystem.h"
 #include "Logger/Logger.h"
+#include "Types/PathUtils.h"
 
 #include <format>
 #include <string_view>
@@ -57,7 +58,7 @@ void PackFarForm(const std::filesystem::path& assetRoot, const FarFormBuildInput
     if (!FileSystem::CopyFileContents(farForm.File, packed))
     {
         result.Errors.push_back(std::format("The impostor file of {} does not copy into the build: {}.", farForm.Name,
-                                            packed.filename().string()));
+                                            PathToNativeUtf8(packed.filename())));
         return;
     }
     std::error_code error;

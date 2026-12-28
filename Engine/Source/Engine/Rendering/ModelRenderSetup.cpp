@@ -8,8 +8,12 @@
 #include "Components/Rendering/MorphTargetWeights.h"
 #include "Components/Name.h"
 #include "Components/Rendering/SkinnedMeshRenderer.h"
+#include "Components/Animation/Animator.h"
 #include "Components/Animation/AnimatorRef.h"
+#include "Components/Animation/BoneSocket.h"
 #include "Components/Animation/SkeletonRef.h"
+#include "Components/Hierarchy.h"
+#include "Components/HierarchyQueries.h"
 #include "Components/Rendering/MeshRenderer.h"
 #include "Components/Transform.h"
 #include "Core/Engine.h"
@@ -30,6 +34,7 @@
 #include "Types/FlatMap.h"
 #include "Types/FlatSet.h"
 #include "Types/Fnv1a.h"
+#include "Types/PathUtils.h"
 #include "Types/Types.h"
 
 #include <algorithm>
@@ -48,11 +53,7 @@ namespace Engine::Renderer
 namespace
 {
 
-// Sanity-checks a loaded model and fills `out` with modelGuid, modelAsset,
-// meshHandles and the material state (no GPU registration of materials yet).
-// Returns the ModelAsset* (or nullptr after a warning).
-ModelAsset* ConvertLoadedModel(RenderServices& rs, const GUID& modelGuid, Asset* asset,
-                               ModelRenderResources& out)
+ModelAsset* ValidateLoadedModelAsset(const GUID& modelGuid, Asset* asset)
 {
     if (!asset)
     {
@@ -71,6 +72,18 @@ ModelAsset* ConvertLoadedModel(RenderServices& rs, const GUID& modelGuid, Asset*
         Logger::Log::Warning("ModelRenderSetup: model asset {} is not loaded", modelGuid.ToString());
         return nullptr;
     }
+    return modelAsset;
+}
+
+// Sanity-checks a loaded model and fills `out` with modelGuid, modelAsset,
+// meshHandles and the material state (no GPU registration of materials yet).
+// Returns the ModelAsset* (or nullptr after a warning).
+ModelAsset* ConvertLoadedModel(RenderServices& rs, const GUID& modelGuid, Asset* asset,
+                               ModelRenderResources& out)
+{
+    ModelAsset* modelAsset = ValidateLoadedModelAsset(modelGuid, asset);
+    if (!modelAsset)
+        return nullptr;
 
     out.modelGuid = modelGuid;
     out.modelAsset = modelAsset;
@@ -82,18 +95,23 @@ ModelAsset* ConvertLoadedModel(RenderServices& rs, const GUID& modelGuid, Asset*
     return modelAsset;
 }
 
-// The waiting load: a model that is not resident is loaded and waited for.
-// Authoring tools and the editor's synchronous additive resolve only; the
-// runtime resolve (SceneResolveService) hands in the landed asset instead.
-ModelAsset* LoadAndConvertResources(RenderServices& rs, const GUID& modelGuid,
-                                    ModelRenderResources& out)
+// The waiting load: spline recipes and editor tools wait for a missing model here.
+// SceneResolveService registers the model after its load completes.
+SharedPtr<Asset> LoadModelAssetWaiting(const GUID& modelGuid)
 {
     AssetManager* assetManager = EngineCore::GetInstance().TryGetAssetManager();
     if (!assetManager)
-        return nullptr; // pre-init / headless: nothing to load
+        return {}; // pre-init / headless: nothing to load
     auto asset = assetManager->GetAsset(modelGuid);
     if (!asset)
-        asset = assetManager->LoadAssetAsync(modelGuid).get();
+        asset = assetManager->LoadAssetAsync(modelGuid, AssetLoadPriority::Awaited).get();
+    return asset;
+}
+
+ModelAsset* LoadAndConvertResources(RenderServices& rs, const GUID& modelGuid,
+                                    ModelRenderResources& out)
+{
+    auto asset = LoadModelAssetWaiting(modelGuid);
     return ConvertLoadedModel(rs, modelGuid, asset.get(), out);
 }
 
@@ -101,9 +119,11 @@ ModelAsset* LoadAndConvertResources(RenderServices& rs, const GUID& modelGuid,
 void RegisterModelMaterials(RenderServices& rs, const ModelAsset& modelAsset, const ModelRenderResources& resources)
 {
     const auto& embeddedImages = modelAsset.GetEmbeddedImages();
+    MaterialSystem::ModelPrewarmBatch batch;
     for (const auto& cm : *resources.materialState->Converted)
     {
-        Material* mat = rs.RegisterAndPrewarmMaterial(cm.derivedGuid, cm.document);
+        Material* mat = rs.RegisterAndPrewarmMaterial(cm.derivedGuid, cm.document,
+                                                      Rendering::MaterialKeyword::None, &batch);
         rs.Textures().ResolveEmbeddedTextures(mat, cm.document, resources.modelGuid, embeddedImages);
     }
     RegisterResidentSlotMaterials(rs, *resources.materialState);
@@ -235,7 +255,7 @@ GUID DrawnMaterialGuid(const Rendering::MeshGPURegistry& registry, const Compone
 {
     const Rendering::MeshGPUEntry* entry =
         mr.materialAssetGuid.IsNull() ? FindRendererMeshEntry(registry, mr) : nullptr;
-    return DrawnMaterialGuid(mr, entry);
+    return DrawnMaterialGuid(registry, mr, entry);
 }
 
 std::vector<GUID> ResolveModelSlotMaterials(const GUID& modelGuid, const ModelAsset& model)
@@ -250,7 +270,7 @@ std::vector<GUID> ResolveModelSlotMaterials(const GUID& modelGuid, const ModelAs
     if (const AssetManager* assetManager = EngineCore::GetInstance().TryGetAssetManager())
         assignments = LoadModelMaterialSlots(assetManager->GetRegistry(), model.GetPath());
     std::vector<GUID> slotMaterials =
-        ResolveModelMaterialSlots(model.GetPath().filename().string(), slotNames, assignments);
+        ResolveModelMaterialSlots(PathToNativeUtf8(model.GetPath().OnDisk().filename()), slotNames, assignments);
     for (uint32 index = 0; index < slotMaterials.size(); ++index)
     {
         if (slotMaterials[index].IsNull())
@@ -267,6 +287,21 @@ std::optional<ModelRenderResources> RegisterModelRenderResources(
     if (!modelAsset)
         return std::nullopt;
     RegisterModelMaterials(rs, *modelAsset, result);
+    return result;
+}
+
+std::optional<ModelRenderResources> RegisterModelMeshesWithoutDevice(
+    Rendering::MeshGPURegistry& meshRegistry, const GUID& modelGuid)
+{
+    auto asset = LoadModelAssetWaiting(modelGuid);
+    ModelAsset* modelAsset = ValidateLoadedModelAsset(modelGuid, asset.get());
+    if (!modelAsset)
+        return std::nullopt;
+
+    ModelRenderResources result{};
+    result.modelGuid = modelGuid;
+    result.modelAsset = modelAsset;
+    result.meshHandles = meshRegistry.RegisterModelMeshes(modelGuid, *modelAsset);
     return result;
 }
 
@@ -422,7 +457,7 @@ void RegisterOneStandaloneMaterial(RenderServices& rs, const GUID& materialGuid)
         return; // pre-init / headless: nothing to load
     SharedPtr<Asset> asset = assetManager->GetAsset(materialGuid);
     if (!asset)
-        asset = assetManager->LoadAssetAsync(materialGuid).get();
+        asset = assetManager->LoadAssetAsync(materialGuid, AssetLoadPriority::Awaited).get();
     RegisterLoadedStandaloneMaterial(rs, materialGuid, asset.get());
 }
 
@@ -457,7 +492,7 @@ void ResolveStandaloneMaterials(ECS::World& world, RenderServices& rs)
     {
         PendingLoad p{matGuid, assetManager->GetAsset(matGuid), std::nullopt};
         if (!p.cached)
-            p.future.emplace(assetManager->LoadAssetAsync(matGuid));
+            p.future.emplace(assetManager->LoadAssetAsync(matGuid, AssetLoadPriority::Awaited));
         pending.push_back(std::move(p));
     }
 
@@ -492,10 +527,10 @@ void ResolveOneModelEntity(ECS::World& world, RenderServices& rs, ECS::EntityHan
         it = cache.emplace(modelGuid, RegisterModelRenderResources(rs, modelGuid)).first;
 
     if (it->second)
-        ApplyModelRenderResources(world, rs, entity, *it->second);
+        ApplyModelRenderResources(world, &rs, entity, *it->second);
 }
 
-void ApplyModelRenderResources(ECS::World& world, RenderServices& rs, ECS::EntityHandle entity,
+void ApplyModelRenderResources(ECS::World& world, RenderServices* rs, ECS::EntityHandle entity,
                                const ModelRenderResources& resources)
 {
     const GUID& modelGuid = resources.modelGuid;
@@ -507,7 +542,10 @@ void ApplyModelRenderResources(ECS::World& world, RenderServices& rs, ECS::Entit
     Components::MeshRenderer updated = *mr;
     uint32 submeshIndex = ResolveSubmeshIndex(modelGuid, *resources.modelAsset, updated);
     PopulateMeshRenderer(updated, resources, submeshIndex);
-    world.AddComponentImmediate(entity, updated);
+    // Mark only a changed binding: a model with no mesh stays unbound, and a mark each frame would send it back to
+    // the changed-renderer bind walk each frame. PopulateMeshRenderer writes these two fields only.
+    world.WriteAndMarkIfDifferent(entity, &Components::MeshRenderer::modelAssetGuid, updated.modelAssetGuid);
+    world.WriteAndMarkIfDifferent(entity, &Components::MeshRenderer::meshGpuHandleId, updated.meshGpuHandleId);
 
     // A scene-authored SKINNED model must also gain its SkinnedMeshRenderer
     // — the editor's ModelEntityFactory adds it at instantiation, but scene
@@ -538,7 +576,6 @@ void ApplyModelRenderResources(ECS::World& world, RenderServices& rs, ECS::Entit
             Components::MorphTargetWeights::kMaxWeights);
         for (uint32 wi = 0; wi < morph.weightCount && wi < mesh.MorphTargetDefaultWeights.size(); ++wi)
             morph.weights[wi] = mesh.MorphTargetDefaultWeights[wi];
-        morph.version = 2;
         morph.sourceMeshId = submeshIndex;
         morph.sourceMeshGpuHandleId = updated.meshGpuHandleId;
         resources.modelGuid.WriteBytes(morph.sourceModelGuid);
@@ -549,8 +586,8 @@ void ApplyModelRenderResources(ECS::World& world, RenderServices& rs, ECS::Entit
     if (!world.GetComponent<Components::LocalBounds>(entity))
     {
         // Use per-submesh bounds from the GPU registry when available.
-        const auto* gpuEntry = (submeshIndex < resources.meshHandles.size())
-            ? rs.GetMeshGPURegistry().Find(resources.meshHandles[submeshIndex])
+        const auto* gpuEntry = (rs != nullptr && submeshIndex < resources.meshHandles.size())
+            ? rs->GetMeshGPURegistry().Find(resources.meshHandles[submeshIndex])
             : nullptr;
         if (gpuEntry)
         {
@@ -585,13 +622,16 @@ void ResolveModelMeshRenderers(ECS::World& world, RenderServices& rs)
         ResolveOneModelEntity(world, rs, u.Entity, u.ModelGuid, cache);
 }
 
-void BindChangedMeshRenderers(ECS::World& world, RenderServices& rs, ECS::ChangeGate& gate,
+void BindChangedMeshRenderers(ECS::World& world, RenderServices* rs, ECS::ChangeGate& gate,
                               SceneResolveService& resolves)
 {
     // The service's loads run on workers; what it binds now (a registered
     // model) and its later steps register on this thread.
-    assert(rs.Materials().IsOwnerThread()
-           && "BindChangedMeshRenderers is owner-thread only");
+    if (rs != nullptr)
+    {
+        assert(rs->Materials().IsOwnerThread()
+               && "BindChangedMeshRenderers is owner-thread only");
+    }
 
     // The editor's scene-open build owns first bind while it runs. Leave the
     // gate where it is: the first call after the build walks the changes made
@@ -599,6 +639,9 @@ void BindChangedMeshRenderers(ECS::World& world, RenderServices& rs, ECS::Change
     // made during the build is never dropped.
     if (IsSceneBuildPumpActive())
         return;
+
+    if (rs == nullptr)
+        resolves.PruneHeadlessResolved(world);
 
     const uint64 entryVersion = world.GetGlobalSystemVersion();
     // First call after process start: the gate is at version 0, so this walks
@@ -608,11 +651,19 @@ void BindChangedMeshRenderers(ECS::World& world, RenderServices& rs, ECS::Change
     std::vector<ECS::EntityHandle> unresolved;
     auto q = world.Query<ECS::Read<Components::MeshRenderer>>();
     q.IncludeDisabled();
-    if (ECS::ChangeFilter::Enabled())
-        q.Changed<Components::MeshRenderer>(gate);
-    q.Each([&](ECS::EntityHandle entity, const Components::MeshRenderer& mr)
+    q.Changed<Components::MeshRenderer>(gate);
+    q.Each([rs, &world, &resolves, &unresolved](ECS::EntityHandle entity, const Components::MeshRenderer& mr)
     {
-        if (NeedsResolve(rs, mr))
+        if (rs == nullptr && mr.modelAssetGuid.IsNull())
+        {
+            resolves.ClearHeadlessResolved(world, entity);
+            return;
+        }
+        const bool needs = rs != nullptr
+            ? NeedsResolve(*rs, mr)
+            : (mr.meshGpuHandleId == 0 && !mr.modelAssetGuid.IsNull() && !resolves.IsHeadlessResolved(world, entity, mr));
+        // A held entity is handed over for each change: the ray index can hold a box of the model that it named.
+        if (needs || resolves.IsResolving(world, entity))
             unresolved.push_back(entity);
     });
     for (ECS::EntityHandle entity : unresolved)
@@ -666,6 +717,44 @@ void ReportSourcelessSkeletonRef(ECS::World& world, ECS::EntityHandle entity)
         "rebuilt for it: re-spawn the model from its asset, or set SkeletonRef.sourceModelGuid and "
         "instanceOwner on the node (procedural rigs assign skeletonId in memory).",
         name ? name->View() : std::string_view(), entity.ToString());
+}
+
+// The root of a model instance owns its SkeletonRef, names its model and draws nothing. It is no producer of the
+// pose, so it takes no AnimatorRef: a second producer entity on one runtime plays a clip a second time.
+bool IsModelInstanceRoot(const ECS::World& world, ECS::EntityHandle entity, const Components::SkeletonRef& ref)
+{
+    return ref.ownerMode == Components::SkeletonInstanceOwner::Self && !ref.sourceModelGuid.IsNull() &&
+           !world.GetComponent<Components::MeshRenderer>(entity) &&
+           !world.GetComponent<Components::SkinnedMeshRenderer>(entity);
+}
+
+// What one model instance needs: the kind of its runtime, and whether it needs one now. A Skin instance always needs
+// its runtime. A Pose instance needs one only while an Animator drives it or one of its entities holds a clip.
+struct InstancePlan
+{
+    SkeletonRuntimeKind Kind = SkeletonRuntimeKind::Pose;
+    bool ClipHeld = false;
+    bool NeedsRuntime = false;
+};
+
+// An Animator on the instance root, or on an ancestor whose pose subtree reaches the root first: the walk stops at a
+// BoneSocket entity (CollectPoseSubtree leaves its subtree out) and at another model's SkeletonRef.
+bool AnAnimatorDrivesTheInstance(const ECS::World& world, ECS::EntityHandle root)
+{
+    ECS::EntityHandle current = root;
+    for (size_t depth = 0; depth < Components::kMaxHierarchyDepth && current.IsValid() && world.IsValid(current);
+         ++depth)
+    {
+        if (world.GetComponent<Components::Animator>(current))
+            return true;
+        const bool stops = world.GetComponent<Components::BoneSocket>(current) ||
+                           (current != root && world.GetComponent<Components::SkeletonRef>(current));
+        if (stops)
+            return false;
+        const auto* parent = world.GetComponent<Components::Parent>(current);
+        current = parent ? parent->Entity : ECS::EntityHandle{};
+    }
+    return false;
 }
 
 // Whether `resolves` still holds `entity`, or the instance owner `ref` names
@@ -758,18 +847,6 @@ void ResolveSkeletons(ECS::World& world, AssetManager* assetManager,
                 }
                 item.SkeletonId = *skeleton;
             }
-            // Prefer an already owned runtime in the same exact instance. A
-            // stale cache cannot join another world's or reset's allocation.
-            const auto* runtime = skStore.GetRuntime(ref.runtimeId);
-            if (item.SkeletonId && ref.runtimeGeneration
-                && ref.runtimeGeneration == skStore.GetRuntimeGeneration(ref.runtimeId)
-                && runtime && runtime->Source == item.Source
-                && skStore.GetRuntimeSkeletonId(ref.runtimeId) == item.SkeletonId)
-            {
-                const ModelInstanceKey key{owner, item.Source.ModelGuid};
-                if (!instances.contains(key) && skStore.RetainRuntime(ref.runtimeId))
-                    instances.emplace(key, RuntimeReference(ref.runtimeId));
-            }
         }
         else
         {
@@ -782,6 +859,44 @@ void ResolveSkeletons(ECS::World& world, AssetManager* assetManager,
         if (!item.HadRef && ref.sourceModelGuid.IsNull() && !item.SkeletonId)
             continue;
         pending.push_back(item);
+    }
+
+    // The kind and the need of each instance, from all of its entities, before its first runtime is created: an entity
+    // listed before the instance's skinned mesh gets the same runtime.
+    FastHashMap<ModelInstanceKey, InstancePlan, ModelInstanceHash> plans;
+    for (const auto& item : pending)
+    {
+        if (!item.SkeletonId || item.Updated.sourceModelGuid.IsNull())
+            continue;
+        InstancePlan& plan = plans[ModelInstanceKey{item.Source.InstanceOwner, item.Source.ModelGuid}];
+        if (world.GetComponent<SkinnedMeshRenderer>(item.Entity))
+            plan.Kind = SkeletonRuntimeKind::Skin;
+        if (const auto* animator = world.GetComponent<AnimatorRef>(item.Entity); animator && animator->ClipIndex != 0)
+            plan.ClipHeld = true;
+    }
+    for (auto& [key, plan] : plans)
+        plan.NeedsRuntime = plan.Kind == SkeletonRuntimeKind::Skin || plan.ClipHeld ||
+                            AnAnimatorDrivesTheInstance(world, key.Owner);
+
+    // Prefer an already owned runtime of the right kind in the same exact instance. A stale cache cannot join another
+    // world's or reset's allocation.
+    for (const auto& item : pending)
+    {
+        const auto& ref = item.Updated;
+        if (!item.SkeletonId || ref.sourceModelGuid.IsNull())
+            continue;
+        const ModelInstanceKey key{item.Source.InstanceOwner, item.Source.ModelGuid};
+        const InstancePlan& plan = plans[key];
+        const auto* runtime = skStore.GetRuntime(ref.runtimeId);
+        if (plan.NeedsRuntime && ref.runtimeGeneration
+            && ref.runtimeGeneration == skStore.GetRuntimeGeneration(ref.runtimeId)
+            && runtime && runtime->Source == item.Source
+            && skStore.GetRuntimeSkeletonId(ref.runtimeId) == item.SkeletonId
+            && skStore.GetRuntimeKind(ref.runtimeId) == plan.Kind)
+        {
+            if (!instances.contains(key) && skStore.RetainRuntime(ref.runtimeId))
+                instances.emplace(key, RuntimeReference(ref.runtimeId));
+        }
     }
 
     // Allocate observation storage before component publication. Commit it only
@@ -804,25 +919,31 @@ void ResolveSkeletons(ECS::World& world, AssetManager* assetManager,
             if (!ref.sourceModelGuid.IsNull())
             {
                 const ModelInstanceKey key{item.Source.InstanceOwner, item.Source.ModelGuid};
+                const InstancePlan& plan = plans[key];
                 auto found = instances.find(key);
-                if (found == instances.end())
+                if (found == instances.end() && plan.NeedsRuntime)
                 {
-                    RuntimeReference created(skStore.CreateRuntime(item.SkeletonId));
+                    RuntimeReference created(skStore.CreateRuntime(item.SkeletonId, plan.Kind));
                     if (auto* runtime = skStore.GetRuntime(created.Id)) runtime->Source = item.Source;
                     found = instances.emplace(key, std::move(created)).first;
                 }
-                runtimeId = found->second.Id;
+                runtimeId = found != instances.end() ? found->second.Id : 0u;
             }
             else
             {
+                // A procedural rig has no instance: it keeps a runtime, a Skin one when it draws a skinned mesh.
+                const SkeletonRuntimeKind kind = world.GetComponent<SkinnedMeshRenderer>(item.Entity)
+                                                     ? SkeletonRuntimeKind::Skin
+                                                     : SkeletonRuntimeKind::Pose;
                 const bool generationMatches = ref.runtimeGeneration == 0
                     || ref.runtimeGeneration == skStore.GetRuntimeGeneration(ref.runtimeId);
                 const auto* current = skStore.GetRuntime(ref.runtimeId);
                 if (generationMatches && current && current->Source.ModelGuid.IsNull()
-                    && skStore.GetRuntimeSkeletonId(ref.runtimeId) == item.SkeletonId)
+                    && skStore.GetRuntimeSkeletonId(ref.runtimeId) == item.SkeletonId
+                    && skStore.GetRuntimeKind(ref.runtimeId) == kind)
                     runtimeId = ref.runtimeId;
                 else
-                    runtimeId = procedural.Id = skStore.CreateRuntime(item.SkeletonId);
+                    runtimeId = procedural.Id = skStore.CreateRuntime(item.SkeletonId, kind);
             }
         }
         ref.skeletonId = item.SkeletonId;
@@ -884,7 +1005,7 @@ void ResolveSkeletons(ECS::World& world, AssetManager* assetManager,
                 world.AddComponentImmediate(item.Entity, updated);
             }
         }
-        if (runtimeId && !world.GetComponent<AnimatorRef>(item.Entity))
+        if (runtimeId && !world.GetComponent<AnimatorRef>(item.Entity) && !IsModelInstanceRoot(world, item.Entity, ref))
         {
             AnimatorRef animator{};
             animator.Flags = AnimatorRef::kFlag_Loop;
@@ -893,6 +1014,24 @@ void ResolveSkeletons(ECS::World& world, AssetManager* assetManager,
     }
     if (observations) observations->swap(observedModels);
     if (reported) reported->swap(sourceless);
+}
+
+// True when an Animator joined or left an entity since the last pass. The animation systems write the Animator column
+// each frame, so the add and remove windows name the change. A missed window counts as a change. A world that records
+// no Animator windows shows the change in the count of Animator rows at a structural change only.
+bool AnAnimatorJoinedOrLeft(ECS::World& world, SkeletonResolveState& state, bool structuralChange)
+{
+    const ECS::ComponentTypeId animatorType = ECS::GetComponentTypeId<Components::Animator>();
+    const bool missedWindow =
+        state.AnimatorWindows.ConsumeAndCheckMissed(world.GetWorldId(), world.GetLifecycleSwapGeneration());
+    if (world.IsLifecycleEventsEnabledFor(animatorType))
+        return missedWindow || !world.GetAdded(animatorType).empty() || !world.GetRemoved(animatorType).empty();
+    if (!structuralChange)
+        return false;
+    const size_t animators = world.Query<ECS::Read<Components::Animator>>().IncludeDisabled().Count();
+    const bool countChanged = animators != state.AnimatorCount;
+    state.AnimatorCount = animators;
+    return countChanged;
 }
 
 void BindChangedSkeletons(ECS::World& world, SkeletonResolveState& state, const SceneResolveService& resolves,
@@ -911,11 +1050,15 @@ void BindChangedSkeletons(ECS::World& world, SkeletonResolveState& state, const 
     }
     const uint64 entryVersion = world.GetGlobalSystemVersion();
     const auto structuralVersion = world.GetStructuralChangeVersion();
-    bool changed = !ECS::ChangeFilter::Enabled();
+    bool changed = false;
     // The service let go of a skinned entity without writing its MeshRenderer
     // (its model missed, or another owner resolved it): an entity skipped
     // while held gets no other change to bring it back.
     if (state.ResolveHandBacks != resolves.HandBackGeneration())
+        changed = true;
+    // An animation system asked for a runtime that a clip needs, or reported a Pose runtime that plays no clip.
+    const uint64 demandRequests = SkeletonStore::Instance().GetRuntimeDemandRequests();
+    if (state.RuntimeDemandRequests != demandRequests)
         changed = true;
     if (assets)
         for (const auto& model : state.Models)
@@ -935,6 +1078,8 @@ void BindChangedSkeletons(ECS::World& world, SkeletonResolveState& state, const 
                     && !world.IsValid(ref.instanceOwner)) changed = true;
             });
     }
+    if (AnAnimatorJoinedOrLeft(world, state, state.StructuralVersion != structuralVersion))
+        changed = true;
     auto skeletons = world.Query<ECS::Read<Components::SkeletonRef>>();
     skeletons.IncludeDisabled();
     if (skeletons.ColumnChangedSince<Components::SkeletonRef>(state.Skeletons)) changed = true;
@@ -951,6 +1096,7 @@ void BindChangedSkeletons(ECS::World& world, SkeletonResolveState& state, const 
     });
     if (changed) ResolveSkeletons(world, assets, &state.Models, &state.ReportedSourceless, &resolves);
     state.ResolveHandBacks = resolves.HandBackGeneration();
+    state.RuntimeDemandRequests = demandRequests;
     state.Skeletons.LastRunVersion = entryVersion;
     state.SkinnedMeshes.LastRunVersion = entryVersion;
     state.ModelMeshes.LastRunVersion = entryVersion;

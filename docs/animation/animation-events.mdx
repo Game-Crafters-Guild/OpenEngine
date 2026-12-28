@@ -7,6 +7,8 @@ sidebar:
 
 An animation event marks a moment on a clip: the frame a sword connects, a foot lands, an arrow leaves the bow. A glTF clip declares its events in the `events` list of its [clip schema](./gltf-clip-schema.mdx), each at a frame. The engine times each at that frame over the clip's frame rate, so frame 19 of a clip sampled at 30 frames per second is at 19 / 30 = 0.633 seconds. As an Animator plays the clip, each event *fires* in the frame whose playback reaches its time. The Animator keeps the events it fired in a frame. A script reads them with `AnimatorApi.PollEvents`, an engine system with `GetFiredEvents`.
 
+Several meshes under one Animator share one clip event stream. A paused mesh or one with zero speed leaves the events to a playing mesh. The last mesh to supply events keeps supplying them while it plays the same clip at the same speed as the first playing mesh the engine updates. Otherwise, that first playing mesh supplies the events. If a different mesh takes over at another clip time, events between the two times can fire again or be skipped. Use separate Animators for independent event streams.
+
 ## Reading events from a script
 
 Poll every frame an event matters. `PollEvents` fills a buffer the script owns and returns how many events it wrote. It allocates nothing. Compare names by id: `AnimatorApi.EventNameId` gives the id an event's `NameId` holds, and is worth computing once.
@@ -73,11 +75,13 @@ Each frame, playback moves a clip from the time it had at the frame's start to i
 
 A clip fires only while its share of the Animator's output pose is above 0. In an animation graph, each blend gives its inputs their share of its own: a two-way blend at weight *w* gives the first input 1 − *w* and the second *w*; a blend space gives each sample it blends that sample's weight; a state machine's transition gives the state it leaves 1 − *t* and the one it enters *t*, so the state it leaves fires until the transition ends. A layered blend without a bone mask gives its base 1 − *w* and its overlay *w*. Under a bone mask, and under an additive layer, the base keeps its share, because it still shows on the bones the layer leaves. A clip blended out entirely fires nothing. One at weight 0.01 fires as at 1.
 
-Without a graph, a crossfade (`CrossFadeSeconds`) plays two clips: the outgoing clip fires until the fade ends, and the incoming clip from the fade's first frame. The outgoing clip's events come before the incoming clip's in a frame. A graph's come in the order it evaluates its clips.
+Without a graph, a crossfade (`CrossFadeSeconds`) plays two clips: the outgoing clip fires until the fade ends, and the incoming clip from the fade's first frame. While it fades, the outgoing clip plays by its own loop setting, not by the incoming clip's: a clip played once that has reached its end holds its last frame, and a looping clip keeps looping. The outgoing clip's events come before the incoming clip's in a frame. A graph's come in the order it evaluates its clips.
 
 A montage fires its own events from its first frame to the frame it finishes, whatever its blend weight, while the montage slot's own share is above 0.
 
 An Animator over several skinned meshes plays the same clip on each. Its events fire once.
+
+When the Animator or its entity is disabled at the start of an animation update, the previous events expire as usual. Even if its meshes keep playing, they send no events to that Animator or to a parent Animator. Enabling it again lets it receive events from the next update.
 
 ## How long events last
 
@@ -85,7 +89,7 @@ The animation wave empties every Animator's events before its playback runs, and
 
 ## From engine code
 
-An engine system reads an Animator's events with `GetFiredEvents(animator)` (`Engine/Include/Engine/Rendering/AnimationEventDispatch.h`): a span of `FiredEvent`, each holding a copy of the `AnimationEvent` with its `Name`, `Time`, and payload, in the order they fired. Reading leaves them for scripts. A system that reads them declares a dependency on `HumanoidRetarget`, the last system in the wave that fires events, so it runs after all of them.
+An engine system reads an Animator's events with `GetFiredEvents(animator)` (`Engine/Include/Engine/Rendering/AnimationEventDispatch.h`): a span of `FiredEvent`, in the order they fired. A `FiredEvent` is a fixed record that asks for no memory: the name's id (`NameId`), its time (`Time`), its length in bytes (`NameLength`), its first 64 bytes (`GetName()`), and the payload (`Data`), where a text payload is held by its id (`HashStringId` of the text). Reading leaves them for scripts. A system that reads them declares a dependency on `HumanoidRetarget`, the last system in the wave that fires events, so it runs after all of them.
 
 A host that is not C# calls the export behind `PollEvents` directly:
 

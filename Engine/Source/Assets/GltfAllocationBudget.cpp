@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <limits>
+#include <optional>
+#include <string>
 #include <system_error>
 #include <utility>
 
@@ -116,19 +118,24 @@ std::string ReadersSentence(const cgltf_data& document, const cgltf_accessor& ac
     return Join(readers, ", ", " and ") + " read this accessor, and each one sizes its own copy of it. ";
 }
 
-// The file cgltf_load_buffers opens for `buffer` (ExternalGltfBufferPath), in a form two names of one
+// The file a load reads for `buffer` (ExternalGltfBufferPath), in a form two names of one
 // file share: ".", "..", repeated separators and symbolic links are resolved where the file system has
-// them. Two hard links to one file stay two files.
-std::filesystem::path BufferFile(const cgltf_buffer& buffer, const std::filesystem::path& gltfPath)
+// them. Two hard links to one file stay two files. Nothing when the buffer's path is not UTF-8.
+std::optional<std::filesystem::path> BufferFile(const cgltf_buffer& buffer, const std::filesystem::path& gltfPath)
 {
-    return FileSystem::PathAsOnDisk(PathFromUtf8(ExternalGltfBufferPath(buffer, PathToUtf8(gltfPath)))).lexically_normal();
+    const std::optional<std::string> file = ExternalGltfBufferPath(buffer, PathToUtf8(gltfPath));
+    if (!file)
+        return std::nullopt;
+    return FileSystem::PathAsOnDisk(PathFromUtf8(*file)).lexically_normal();
 }
 
 // The bytes of the document's JSON and of the buffers that hold data, each file once:
 // - a buffer without a URI outside a .glb holds none (cgltf_load_buffers skips it and cgltf_validate
 //   does not check its byteLength), so its declared byteLength does not count;
 // - a data URI's bytes are counted in the JSON, which holds them base64-encoded;
-// - buffers that name one file, by any spelling BufferFile resolves, count its largest byteLength once.
+// - buffers that name one file, by any spelling BufferFile resolves, count its largest byteLength once;
+// - a buffer whose path is not UTF-8, which OpenGltfDocument refuses, counts on its own: no file name is made
+//   from that path.
 size_t FileBytes(const cgltf_data& document, const std::filesystem::path& gltfPath)
 {
     size_t bytes = document.json_size;
@@ -140,8 +147,12 @@ size_t FileBytes(const cgltf_data& document, const std::filesystem::path& gltfPa
             continue;
         if (!buffer.uri)
             bytes = SaturatingAdd(bytes, buffer.size);
-        else if (!IsDataUri(buffer.uri))
-            files.emplace_back(BufferFile(buffer, gltfPath), buffer.size);
+        else if (IsDataUri(buffer.uri))
+            continue;
+        else if (const std::optional<std::filesystem::path> file = BufferFile(buffer, gltfPath))
+            files.emplace_back(*file, buffer.size);
+        else
+            bytes = SaturatingAdd(bytes, buffer.size);
     }
     std::sort(files.begin(), files.end());
     for (size_t i = 0; i < files.size(); ++i)
@@ -185,8 +196,7 @@ std::string GltfAllocationBudget::Charge(const cgltf_accessor& accessor, size_t 
     const bool pastTheWholeBudget = elementCount > m_Budget / bytesPerElement;
     std::string earlierCharges;
     const char* fix = "To load the file, re-export it so that each primitive, morph target and animation channel "
-                      "reads its own accessor, or merge the primitives that share an accessor. Engine issue #2469 "
-                      "removes the copies.";
+                      "reads its own accessor, or merge the primitives that share an accessor.";
     if (pastTheWholeBudget)
     {
         fix = "To load the file, re-export it so that this accessor declares no more elements than the file holds "
@@ -197,8 +207,7 @@ std::string GltfAllocationBudget::Charge(const cgltf_accessor& accessor, size_t 
         earlierCharges =
             "Other arrays of the file already charge " + std::to_string(m_Charged) + " bytes of the budget. ";
         fix = "To load the file, re-export it so that each primitive, morph target and animation channel reads its "
-              "own accessor, and each accessor declares no more elements than the file holds data for. Engine "
-              "issue #2469 removes the copies of shared accessors.";
+              "own accessor, and each accessor declares no more elements than the file holds data for.";
     }
     return "(accessor " + std::to_string(&accessor - m_Document.accessors) + ") whose " +
            std::to_string(elementCount) + " elements are sized into " + std::to_string(bytesPerElement) +

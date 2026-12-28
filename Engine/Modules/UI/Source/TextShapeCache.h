@@ -40,6 +40,8 @@ struct ITextMeasurable::TextShapeCache {
     // glyph quads from a cache hit without reaching back into the atlas.
     float LineH = 0.0f;
     bool NeedsMultiline = false;
+    // Resolved UAX #9 paragraph base direction of the shaped text.
+    bool IsRightToLeft = false;
     // Any color (emoji) glyphs present. Worker-side quad building escalates
     // when set: color pages register lazily against an atlas-global content
     // generation, so a cross-item emoji pack during collect can route a full
@@ -83,6 +85,15 @@ inline float DrawnLineBoxPx(const ITextMeasurable::TextShapeCache& cache, const 
 {
     const float lineBox = Rendering::Text::TextLayout::ResolveLineBoxPx(style.LineHeight, style.FontSize, contentScale);
     return lineBox > 0.0f ? lineBox : cache.LineH;
+}
+
+// Effective horizontal alignment for a run: when CSS did not specify text-align
+// on this element or an ancestor, RTL paragraphs align to the right start edge.
+inline TextAlign EffectiveTextAlign(const VisualStyle& style, bool isRightToLeft)
+{
+    if (!style.TextAlignSpecified && isRightToLeft)
+        return TextAlign::Right;
+    return style.TextAlign;
 }
 
 // How far the whole run starts from the content box's left edge: text-align on `runWidth`, the
@@ -130,9 +141,9 @@ inline float DrawnLineTopPx(const ITextMeasurable::TextShapeCache& cache, size_t
     return DrawnBlockTopPx(cache, contentHeight, lineBox) + cache.Lines[index].BaselineY - cache.Lines.front().BaselineY;
 }
 
-// Where text-overflow cuts one line of glyphs, in the line's pen space, in device px. The head
-// [0, HeadEnd) keeps its place, the "…" spans EllipsisWidth from EllipsisPenX, and the tail
-// [TailBegin, size) starts at TailPenX (the line's width when there is no tail) and moves by TailShiftX.
+// Where text-overflow cuts a line in pen space (device px): [0, HeadEnd) stays put, "…" spans
+// EllipsisWidth from EllipsisPenX, and [TailBegin, size) shifts from TailPenX by TailShiftX.
+// When IsStartCut is true (RTL end-edge ellipsis), there is no head and hidden carets span [0, TailPenX).
 struct EllipsisCut
 {
     size_t HeadEnd = 0;
@@ -141,6 +152,7 @@ struct EllipsisCut
     float EllipsisWidth = 0.0f;
     float TailPenX = 0.0f;
     float TailShiftX = 0.0f;
+    bool IsStartCut = false;
 };
 
 // The glyphs whose quads end at or before `limit`, and the "…" pen where the first dropped glyph
@@ -161,11 +173,41 @@ inline EllipsisCut CutHeadForEllipsis(std::span<const Rendering::Text::FontAtlas
     return cut;
 }
 
-// `ellipsis`: the "…" at the line's end edge, its right edge, where CSS puts it, inside `contentW`.
+// `ellipsis` for LTR: the "…" sits at the line's right end edge inside `contentW`.
 inline EllipsisCut CutEndForEllipsis(std::span<const Rendering::Text::FontAtlas::GlyphPlacement> glyphs,
                                      float lineWidth, float contentW, float ellipsisWidth)
 {
     return CutHeadForEllipsis(glyphs, contentW - ellipsisWidth, lineWidth, ellipsisWidth);
+}
+
+// `ellipsis` for RTL: keeps the right-hand start of the run flush against `contentW`
+// and places the "…" at the left end edge, all inside [0, contentW].
+inline EllipsisCut CutEndForRtlEllipsis(std::span<const Rendering::Text::FontAtlas::GlyphPlacement> glyphs,
+                                          float lineWidth, float contentW, float ellipsisWidth)
+{
+    const float room = contentW - ellipsisWidth;
+    EllipsisCut cut;
+    cut.HeadEnd = 0;
+    cut.TailBegin = glyphs.size();
+    cut.EllipsisWidth = ellipsisWidth;
+    cut.TailPenX = lineWidth;
+    cut.TailShiftX = contentW - lineWidth;
+    cut.IsStartCut = true;
+    while (cut.TailBegin > 0 && lineWidth - glyphs[cut.TailBegin - 1].x <= room)
+        --cut.TailBegin;
+    if (cut.TailBegin < glyphs.size())
+    {
+        float minTailX = glyphs[cut.TailBegin].x;
+        for (size_t i = cut.TailBegin + 1; i < glyphs.size(); ++i)
+            minTailX = std::min(minTailX, glyphs[i].x);
+        cut.TailPenX = minTailX;
+        cut.EllipsisPenX = std::max(0.0f, minTailX + cut.TailShiftX - ellipsisWidth);
+    }
+    else
+    {
+        cut.EllipsisPenX = std::max(0.0f, contentW - ellipsisWidth);
+    }
+    return cut;
 }
 
 // The most of the room that `ellipsis-middle` gives the head; the tail takes the rest.
@@ -199,23 +241,26 @@ inline EllipsisCut CutLineForEllipsis(const ITextMeasurable::TextShapeCache& cac
     const size_t begin = std::min(line.GlyphStart, cache.Glyphs.size());
     const size_t end = std::min(line.GlyphEnd, cache.Glyphs.size());
     const std::span<const Rendering::Text::FontAtlas::GlyphPlacement> glyphs{cache.Glyphs.data() + begin, end - begin};
-    return mode == TextOverflowMode::EllipsisMiddle
-               ? CutMiddleForEllipsis(glyphs, line.Width, contentWidth, cache.EllipsisWidth)
-               : CutEndForEllipsis(glyphs, line.Width, contentWidth, cache.EllipsisWidth);
+    if (mode == TextOverflowMode::EllipsisMiddle)
+        return CutMiddleForEllipsis(glyphs, line.Width, contentWidth, cache.EllipsisWidth);
+    if (cache.IsRightToLeft)
+        return CutEndForRtlEllipsis(glyphs, line.Width, contentWidth, cache.EllipsisWidth);
+    return CutEndForEllipsis(glyphs, line.Width, contentWidth, cache.EllipsisWidth);
 }
 
 // Moves the carets of a cut line (pen x per byte) to where they are drawn: a head caret stays, a tail
 // caret moves with the tail, and the carets of the hidden glyphs spread over the "…" in order.
 inline void MapCaretsThroughEllipsisCut(const EllipsisCut& cut, std::span<float> caretX)
 {
+    const float hiddenStart = cut.IsStartCut ? 0.0f : cut.EllipsisPenX;
     for (float& x : caretX)
     {
-        if (x <= cut.EllipsisPenX)
+        if (!cut.IsStartCut && x <= cut.EllipsisPenX)
             continue;
         if (x >= cut.TailPenX)
             x += cut.TailShiftX;
         else
-            x = Math::Remap(cut.EllipsisPenX, cut.TailPenX, cut.EllipsisPenX, cut.EllipsisPenX + cut.EllipsisWidth, x);
+            x = Math::Remap(hiddenStart, cut.TailPenX, cut.EllipsisPenX, cut.EllipsisPenX + cut.EllipsisWidth, x);
     }
 }
 

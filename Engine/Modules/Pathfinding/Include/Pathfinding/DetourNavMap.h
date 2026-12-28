@@ -75,6 +75,8 @@ public:
     // that refuses a reference to a tile since replaced.
     static constexpr uint32 kMaxTiles = kNavChartTilePool;
     static constexpr uint32 kMaxPolygonsPerTile = 1u << 10;
+    // Vertical cells a Recast heightfield span represents (13-bit RC_SPAN_MAX_HEIGHT).
+    static constexpr uint32 kMaxSpanCells = 8191u;
 
     // Replaces the mesh with an empty one for `settings`'s agent in `chart`'s frame. Fails, leaving
     // the map empty, when RefuseSettings refuses the settings (BuildTile refuses them too) or the
@@ -94,6 +96,8 @@ public:
     // Metres a tile's build reads beyond its rectangle on every side: the agent radius plus three
     // cells, so walkable area erodes the same on both sides of a tile edge.
     static float32 GetTileBorder(const NavMeshSettings& settings);
+    // Vertical cell height in meters used when voxelizing a tile.
+    static float32 GetCellHeight(const NavMeshSettings& settings);
 
     // Builds tile `key` from chart-local `geometry`, which covers the tile's rectangle widened by GetTileBorder;
     // runs on any thread. False with `outError` when RefuseSettings refuses the settings or Recast or Detour
@@ -122,14 +126,15 @@ public:
     // (Detour links tiles in a copy of its own) and its content hash.
     void CopyTiles(std::vector<NavMeshTileData>& out) const;
 
-    // Debug mesh access: the polygons of every tile as a triangle list in world metres, rebuilt on
-    // first access after a tile changes.
+    // Debug mesh access: the detail triangles of every tile's polygons, the surface that an agent
+    // stands on, as a triangle list in world meters, rebuilt on first access after a tile changes.
     uint32 GetDebugVertexCount() const;
     uint32 GetDebugTriangleCount() const;
     const float32* GetDebugVertices() const;
     const uint32* GetDebugIndices() const;
-    // The edges of the walkable surface (polygon edges with no neighbour, tile borders included where
-    // the next tile has no polygon), two indices per edge into GetDebugVertices.
+    // The edges of the walkable surface (the sides of the detail triangles on polygon edges with no
+    // neighbor, tile borders included where the next tile has no polygon), two indices per side into
+    // GetDebugVertices.
     uint32 GetDebugBoundaryEdgeCount() const;
     const uint32* GetDebugBoundaryIndices() const;
     // Changes whenever the debug mesh is rebuilt and never repeats across maps in a process, so a

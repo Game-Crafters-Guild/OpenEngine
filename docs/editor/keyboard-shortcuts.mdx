@@ -85,10 +85,29 @@ blue line, and the next one shows **Redo**. The steps after it have a title a li
 the title of an applied step. Applied steps have filled marks. Steps that only a click on their row
 reaches have a fainter title still.
 
+When a file took a new text from outside the editor after a step, for example from a pull, Undo and
+Redo do not put the old text back. This holds for a script, an AI program and a Day Cycle profile, and
+for each step that wrote an asset file: an edit of a material or another asset in the Inspector, Apply to
+a prefab, Create Prefab over a prefab that was there, and a revert to the committed version. A notice
+names the file. **Undo Anyway** puts the old text back, and Redo then brings the new text back. There is
+no such button for a file with the marks of a merge, for a changed file that does not load, and for a file
+that cannot be read. The notice says what to repair. Then undo again.
+
+When the file of such a step is gone, Undo and Redo ask in the same way, and **Undo Anyway** makes the
+file again. When another file has the name of the deleted file now, or when the folder is gone too, they
+move past the step and change nothing. A notice names the step and the file.
+
+The undo of a step that made a new file deletes that file. When you or another program changed the file since,
+for example because you wrote into a new script, Undo asks first. **Undo Anyway** moves the file to the trash,
+and Redo brings it back as you left it. When the new file is gone already, Undo moves past the step.
+
 When the object a step changed no longer exists (an entity was deleted outside the history, or a
 graph panel was closed), Undo and Redo move past that step without changing anything. The panel
 shows **Skipped** beside the step's title and a ring in the warning color as its mark. Its tooltip
-says that the object no longer exists, and the log records one warning.
+says that the object no longer exists or is not open, and the log records one warning.
+
+A step of a timeline or a clip set changes only that file. When its window shows another file, Undo and
+Redo move past the step in the same way. Open the file again to undo or redo its steps.
 
 **Clear** removes every step of every branch. It asks first when the history has more than one
 step, and it cannot be undone. Clear is not available when the history has no step. History belongs
@@ -103,7 +122,7 @@ The step you made last always stays, also when it alone keeps more than 256 MiB.
 
 | Key | Action | Description |
 |-----|--------|-------------|
-| **F2** | CPU Profiler | Turn the CPU profiler on. Press again to print the last frame's scope summary to the log |
+| **F2** | CPU Profiler | Turn the CPU profiler on. Press again to [export the recorded frames](cpu-profiler.mdx#export-the-recorded-frames) to a file |
 | **Shift + F2** | CPU Profiler Off | Turn the CPU profiler off |
 | **F3** | UI Demo | Open the UI demo panel |
 
@@ -156,6 +175,7 @@ keyboard focus.
 |--------------|--------|-------------|
 | **Click** | Select | Select the line and show its whole message, time, source and stack trace in the detail pane |
 | **Shift + Click** | Select Range | Select every line from the last selected line to this one |
+| **Up**, **Down** | Previous or Next Line | Select the line above or below. With **Shift**, extend the selection to it |
 | **Ctrl + Click** (PC/Linux), **Cmd + Click** (macOS) | Add to Selection | Add the line to the selection, or take it out |
 | **Ctrl + A** (PC/Linux), **Cmd + A** (macOS) | Select All | Select every line the filters show |
 | **Ctrl + C** (PC/Linux), **Cmd + C** (macOS) | Copy | Copy the selected lines, each with its source and stack trace |
@@ -186,6 +206,16 @@ the gesture reaches game UI grids.
 All shortcuts work cross-platform. The only difference is:
 - **macOS** uses **Cmd** (Command) as the primary modifier
 - **Windows/Linux** uses **Ctrl** (Control) as the primary modifier
+
+A shortcut with **Ctrl** or **Cmd** is the key with that letter on it, on every keyboard layout. On a German or French
+keyboard, **Ctrl + Z** is the key that prints Z. A shortcut without them is a place, and so is one with **Ctrl + Alt**:
+**W**, **A**, **S** and **D** are the keys that have these letters on a US keyboard, so they stay together. A shortcut
+that you set yourself follows the same rule. The menus, the tooltips and the settings page show the letter or the sign
+that your keyboard has on the key. A key with a letter of another alphabet, such as a Russian one,
+shows what a US keyboard has on it.
+
+On Windows and in a browser, a shortcut with **Ctrl + Alt** and a letter does not run while you type in a text field:
+AltGr types letters with these keys.
 
 ---
 

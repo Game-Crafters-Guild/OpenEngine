@@ -1,6 +1,5 @@
 #include "ShippedScriptSources.h"
 
-#include <string>
 #include <system_error>
 
 namespace GameEngine
@@ -17,7 +16,7 @@ bool HasAuthoredCSharpSources(const fs::path& scriptsRoot)
         std::error_code entryEc;
         if (it->is_directory(entryEc))
         {
-            const std::string dir = it->path().filename().string();
+            const fs::path dir = it->path().filename();
             if (dir == "obj" || dir == "bin")
             {
                 it.disable_recursion_pending();

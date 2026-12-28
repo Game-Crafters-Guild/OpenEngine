@@ -8,6 +8,7 @@
 #include "UI/Controls/Slider.h"
 #include "UI/UIElement.h"
 #include "UIElementSearch.h"
+#include "UIMouseEvents.h"
 #include "UndoRedo/UndoRedoService.h"
 
 #include <filesystem>
@@ -24,19 +25,8 @@ using namespace GameEngine;
 namespace
 {
 using EditorTesting::FindFirst;
-
-UIElement* FindRow(UIElement& root, const std::string& labelText)
-{
-    if (auto* label = dynamic_cast<Label*>(&root); label && label->GetText() == labelText)
-    {
-        auto* parent = label->GetParent();
-        return parent->HasClass("inspector-label-cell") ? parent->GetParent() : parent;
-    }
-    for (const auto& child : root.GetChildren())
-        if (auto* row = FindRow(*child, labelText))
-            return row;
-    return nullptr;
-}
+using EditorTesting::FindLabelRow;
+using EditorTesting::SendLabelMouse;
 
 UIElement* FindGrid(UIElement& root)
 {
@@ -46,17 +36,6 @@ UIElement* FindGrid(UIElement& root)
         if (auto* grid = FindGrid(*child))
             return grid;
     return nullptr;
-}
-
-void SendMouse(UIElement& element, EventId eventId, float positionX)
-{
-    UIEvent event{};
-    event.Id = eventId;
-    event.Target = &element;
-    event.CurrentTarget = &element;
-    event.Button = 0;
-    event.X = positionX;
-    element.DispatchEvent(event);
 }
 } // namespace
 
@@ -104,19 +83,21 @@ protected:
     template <typename TField>
     void CheckScalarField()
     {
-        auto* row = FindRow(m_Root, "Roughness");
+        auto* row = FindLabelRow(m_Root, "Roughness");
         ASSERT_NE(row, nullptr);
         auto* field = FindFirst<TField>(*row);
         ASSERT_NE(field, nullptr);
+        // Preview updates only the runtime material without opening an interactive undo edit;
+        // settling before commit records nothing, and commit records one step.
         field->SetValueWithoutNotify(0.6f);
         field->NotifyValueChanging();
-        ASSERT_TRUE(m_History.HasOpenInteractiveEdit());
+        EXPECT_FALSE(m_History.HasOpenInteractiveEdit());
         m_History.CommitPendingEdit();
         EXPECT_FALSE(m_History.HasOpenInteractiveEdit());
 
         field->SetValueWithoutNotify(0.8f);
         field->NotifyValueChanging();
-        EXPECT_TRUE(m_History.HasOpenInteractiveEdit());
+        EXPECT_FALSE(m_History.HasOpenInteractiveEdit());
         m_History.CommitPendingEdit();
         field->NotifyValueChanged();
         m_History.CommitPendingEdit();
@@ -134,12 +115,12 @@ protected:
     UIElement m_Root;
 };
 
-TEST_F(MaterialInspectorHistoryTests, SliderReacquiresAfterRepeatedSettlingBeforeCommit)
+TEST_F(MaterialInspectorHistoryTests, SliderDragSettledBeforeCommitIsOneStep)
 {
     CheckScalarField<Slider>();
 }
 
-TEST_F(MaterialInspectorHistoryTests, NumericFieldReacquiresAfterRepeatedSettlingBeforeCommit)
+TEST_F(MaterialInspectorHistoryTests, NumericFieldEditSettledBeforeCommitIsOneStep)
 {
     CheckScalarField<FloatField>();
 }
@@ -172,15 +153,15 @@ TEST_F(MaterialInspectorHistoryTests, TextureHeaderDragIsOneStepAndItsResetIsOne
 {
     auto* grid = FindGrid(m_Root);
     ASSERT_NE(grid, nullptr);
-    auto* headerRow = FindRow(*grid, "Tiling");
+    auto* headerRow = FindLabelRow(*grid, "Tiling");
     ASSERT_NE(headerRow, nullptr);
     auto* header = FindFirst<Label>(*headerRow);
     ASSERT_NE(header, nullptr);
 
     // One released drag on the header writes both axes and is one step.
-    SendMouse(*header, kEventMouseDown, 0.0f);
-    SendMouse(*header, kEventMouseMove, 200.0f);
-    SendMouse(*header, kEventMouseUp, 200.0f);
+    SendLabelMouse(*header, kEventMouseDown, 0.0f);
+    SendLabelMouse(*header, kEventMouseMove, 200.0f);
+    SendLabelMouse(*header, kEventMouseUp, 200.0f);
     m_History.CommitPendingEdit();
     const float tiling = m_Material->GetDocument().textureTransforms.at("albedoMap")[0];
     ASSERT_NE(tiling, 1.0f);
@@ -189,7 +170,7 @@ TEST_F(MaterialInspectorHistoryTests, TextureHeaderDragIsOneStepAndItsResetIsOne
 
     // A press inside the double-click time of the last one resets both axes as one step. The
     // document keeps no entry for the identity transform.
-    SendMouse(*header, kEventMouseDown, 200.0f);
+    SendLabelMouse(*header, kEventMouseDown, 200.0f);
     m_History.CommitPendingEdit();
     EXPECT_EQ(m_Material->GetDocument().textureTransforms.count("albedoMap"), 0u);
     ASSERT_EQ(m_History.GetUndoCount(), 2u);
@@ -202,19 +183,19 @@ TEST_F(MaterialInspectorHistoryTests, TextureHeaderDragSettledWhileHeldIsOneStep
 {
     auto* grid = FindGrid(m_Root);
     ASSERT_NE(grid, nullptr);
-    auto* headerRow = FindRow(*grid, "Tiling");
+    auto* headerRow = FindLabelRow(*grid, "Tiling");
     ASSERT_NE(headerRow, nullptr);
     auto* header = FindFirst<Label>(*headerRow);
     ASSERT_NE(header, nullptr);
     auto* field = FindFirst<FloatField>(*grid);
     ASSERT_NE(field, nullptr);
 
-    SendMouse(*header, kEventMouseDown, 0.0f);
-    SendMouse(*header, kEventMouseMove, 200.0f);
+    SendLabelMouse(*header, kEventMouseDown, 0.0f);
+    SendLabelMouse(*header, kEventMouseMove, 200.0f);
     const float tiling = field->GetValue();
     ASSERT_NE(tiling, 1.0f);
     m_History.CommitPendingEdit();
-    SendMouse(*header, kEventMouseUp, 200.0f);
+    SendLabelMouse(*header, kEventMouseUp, 200.0f);
     m_History.CommitPendingEdit();
     EXPECT_FLOAT_EQ(m_Material->GetDocument().textureTransforms.at("albedoMap")[0], tiling);
     EXPECT_FLOAT_EQ(m_Material->GetDocument().textureTransforms.at("albedoMap")[5], tiling);

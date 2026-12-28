@@ -5,7 +5,7 @@ import { promisify } from "util";
 import { z } from "zod";
 import { freeDebugPort } from "../build/debug-port.js";
 import { defaultCaptureDir, launchEditorProcess, type RenderDocLaunch, resolveRenderdoccmd, waitForEditorReady } from "../build/editor-process.js";
-import { resolveSuiteRun, suiteArguments, type SuiteRun } from "../build/ctest-registry.js";
+import { explainFailedListing, resolveSuiteRun, suiteArguments, type SuiteRun } from "../build/ctest-registry.js";
 import { binaryDirectory, buildArgs, buildDirectory, detectPreset, editorExePath, normalizePreset } from "../build/preset.js";
 import { runStamp, runToLog } from "../build/process.js";
 import { type BuildRecord, formatBuildRecord, formatSuiteRecord, isPassingSuite, outputTail, type SuiteRecord, summarizeBuildOutput, summarizeGtestXml } from "../build/summaries.js";
@@ -17,7 +17,8 @@ const execFileAsync = promisify(execFile);
 const kDefaultBuildJobs = 12;
 const kBuildTimeoutMs = 300_000;
 const kSuiteTimeoutMs = 1_800_000;
-const kCtestListTimeoutMs = 60_000;
+// The first listing after a build starts each new test program, one after the other, to list its cases.
+const kCtestListTimeoutMs = 300_000;
 // Bytes read from the end of a suite log for the last lines of a run that is not a gtest suite.
 const kLogTailReadBytes = 16_384;
 // The ctest listing of every registration runs to a few megabytes on a full tree.
@@ -72,7 +73,7 @@ async function registeredSuiteRun(buildDir: string, config: string, suite: strin
       { cwd: repoRoot(), timeout: kCtestListTimeoutMs, maxBuffer: kCtestListMaxBytes }));
   } catch (err: any) {
     const reason = String(err?.message ?? err).split(/\r?\n/)[0];
-    throw new ToolError(`ctest could not list the tests in ${buildDir} (${reason}). Configure the build with BUILD_TESTING=ON.`);
+    throw new ToolError(explainFailedListing(buildDir, reason, String(err?.stderr ?? "")));
   }
   const resolution = resolveSuiteRun(JSON.parse(listing), suite);
   if (resolution.kind === "notBuilt") {

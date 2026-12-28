@@ -58,7 +58,7 @@ struct AssetHolder
 
 // A component with an enum field — exercises the enum-name serializer. The enum has a gap (Turbo=7)
 // to prove value-based (not index-based) mapping. The macros below mirror exactly what the
-// ComponentScanner emits for an enum field: a constexpr table + a GE_REFLECT_ENUM_FIELD binding.
+// ComponentScanner emits for an enum field: a constexpr table, its check + a GE_REFLECT_ENUM_FIELD binding.
 enum class Mode : std::uint32_t { Off = 0, Low = 1, High = 2, Turbo = 7 };
 
 struct EnumHolder
@@ -90,6 +90,12 @@ GE_REFLECT_ENUM_TABLE_BEGIN(GeReflectTestMode)
     GE_REFLECT_ENUM_TABLE_VALUE("High", 2)
     GE_REFLECT_ENUM_TABLE_VALUE("Turbo", 7)
 GE_REFLECT_ENUM_TABLE_END()
+GE_REFLECT_ENUM_CHECK_BEGIN(GeReflectTestMode)
+    GE_REFLECT_ENUM_CHECK_VALUE(Off)
+    GE_REFLECT_ENUM_CHECK_VALUE(Low)
+    GE_REFLECT_ENUM_CHECK_VALUE(High)
+    GE_REFLECT_ENUM_CHECK_VALUE(Turbo)
+GE_REFLECT_ENUM_CHECK_END()
 GE_REGISTER_COMPONENT(GeReflectTest::EnumHolder, mode, Tag);
 GE_REFLECT_ENUM_FIELD(GeReflectTest::EnumHolder, mode, GeReflectTestMode)
 

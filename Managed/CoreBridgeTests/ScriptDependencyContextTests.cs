@@ -73,7 +73,7 @@ namespace DepTest.Scripts
                 .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
                 .Select(p => MetadataReference.CreateFromFile(p));
 
-        private static void Compile(string assemblyName, string source, string outputPath, params string[] references)
+        internal static void Compile(string assemblyName, string source, string outputPath, params string[] references)
         {
             var compilation = CSharpCompilation.Create(
                 assemblyName,
@@ -245,15 +245,25 @@ namespace DepTest.Scripts
             Assert.That(count, Is.EqualTo(1), errors);
         }
 
-        /// <summary>A staged assembly the engine already has stays the engine's, and a version difference is logged.</summary>
+        /// <summary>A staged assembly the engine already has stays the engine's, and a version difference is logged at Info.</summary>
         [Test]
         public void EngineSharedNameStaysInTheDefaultContext()
         {
             Compile("System.Text.Json", "[assembly: System.Reflection.AssemblyVersion(\"1.0.0.0\")]",
                     Path.Combine(m_Root, "Dependencies", "System.Text.Json.dll"));
-            StageAndLoad(1);
+            TextWriter savedOut = Console.Out;
+            var output = new StringWriter();
+            Console.SetOut(TextWriter.Synchronized(output));
+            try
+            {
+                StageAndLoad(1);
+            }
+            finally
+            {
+                Console.SetOut(savedOut);
+            }
             Assert.That(Call("DepVersion"), Is.EqualTo(1));
-            Assert.That(m_Errors.ToString(), Does.Contain("stage System.Text.Json 1.0.0.0, but the engine already uses System.Text.Json"));
+            Assert.That(output.ToString(), Does.Contain("stage System.Text.Json 1.0.0.0, but the engine already uses System.Text.Json"));
             var stagedCopies = AssemblyLoadContext.All
                 .Where(c => c.Name != null && c.Name.StartsWith("GameEngine.ScriptDependencies", StringComparison.Ordinal))
                 .SelectMany(c => c.Assemblies)

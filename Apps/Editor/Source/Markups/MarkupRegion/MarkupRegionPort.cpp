@@ -50,27 +50,30 @@ json RingJson(const Mathematics::WorldPosition& anchor, std::span<const Vector2>
     return out;
 }
 
-Spline::SplineData* SplineDataOf(const ECS::World& world, ECS::EntityHandle entity)
+// Invalid when `entity` has no spline.
+SplineECS::SplineHandle SplineHandleOf(const ECS::World& world, ECS::EntityHandle entity)
 {
     const auto* spline = world.GetComponent<Components::SplineComponent>(entity);
-    auto* service = SplineECS::SplineService::TryGet();
-    if (!spline || !service)
-        return nullptr;
-    return service->GetSplineData(SplineECS::SplineHandle(spline->SplineDataIndex, spline->SplineDataGeneration));
+    return spline ? SplineECS::SplineHandle(spline->SplineDataIndex, spline->SplineDataGeneration)
+                  : SplineECS::SplineHandle{};
 }
 
-// Writes the knots of `outline` into `data`, local to the world pose `placement`: each knot's offset
-// from the placement is taken in double and rounded once.
-void WriteKnots(Spline::SplineData& data, const Components::WorldTransform& placement, const RegionOutline& outline)
+Spline::SplineData* SplineDataOf(const ECS::World& world, ECS::EntityHandle entity)
 {
-    if (outline.Knots.empty())
-    {
-        data.MarkDirty();
-        Spline::RebuildSplineCache(data);
-        return;
-    }
+    auto* service = SplineECS::SplineService::TryGet();
+    return service ? service->GetSplineData(SplineHandleOf(world, entity)) : nullptr;
+}
+
+// Writes the knots of `outline` into the spline `handle`, local to the world pose `placement`: each knot's offset
+// from the placement is taken in double and rounded once. An empty outline keeps the knots.
+void WriteKnots(SplineECS::SplineHandle handle, const Components::WorldTransform& placement,
+                const RegionOutline& outline)
+{
+    SplineECS::SplineService& splines = SplineECS::SplineService::Get();
+    Spline::SplineData& data = *splines.GetSplineData(handle);
+    if (!outline.Knots.empty())
+        data.Points.clear();
     const Mathematics::Matrix4x4 worldToLocal = Mathematics::Inverse(placement.ToMatrix4x4(Vector3(0.0f, 0.0f, 0.0f)));
-    data.Points.clear();
     for (const Vector2& knot : outline.Knots)
     {
         const Vector3 offset = (outline.Frame + Vector3(knot.x, 0.0f, knot.y)) - placement.GetPosition();
@@ -78,7 +81,7 @@ void WriteKnots(Spline::SplineData& data, const Components::WorldTransform& plac
         data.AddPoint(Vector3(local.x, 0.0f, local.z), 0.0f);
     }
     data.MarkDirty();
-    Spline::RebuildSplineCache(data);
+    splines.RebuildCache(handle);
 }
 
 const char* TypeName(Spline::SplineType type)
@@ -308,7 +311,7 @@ void AddRegionParts(ECS::World& world, ECS::EntityHandle entity, const Component
 {
     SplineECS::SplineService& splines = SplineECS::SplineService::Get();
     const SplineECS::SplineHandle handle = splines.CreateSpline(type, true);
-    WriteKnots(*splines.GetSplineData(handle), placement, outline);
+    WriteKnots(handle, placement, outline);
     Components::SplineComponent spline{};
     spline.SplineDataIndex = handle.Index();
     spline.SplineDataGeneration = handle.Generation();
@@ -331,7 +334,7 @@ void RewriteRegionOutline(ECS::World& world, ECS::EntityHandle region, const Reg
         return;
     if (type)
         data->Type = *type;
-    WriteKnots(*data, MarkupPose(world, region), outline);
+    WriteKnots(SplineHandleOf(world, region), MarkupPose(world, region), outline);
 }
 
 void SetRegionMembers(ECS::World& world, ECS::EntityHandle region, std::span<const MarkupRegionMember> members)

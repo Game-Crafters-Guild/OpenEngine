@@ -1,0 +1,7 @@
+<!-- SlowFrameNavigator (Apps/Editor/Source/Panels/CpuProfiler/SlowFrames/SlowFrameNavigator.h): the step to the slow frame before,
+     the place of the shown frame, and the step to the slow frame after. The ids are the contract with the code. -->
+<UIElement class="slow-frame-navigator-row">
+  <Button id="slow-frame-previous" class="icon-button slow-frame-previous" />
+  <Label id="slow-frame-position" class="slow-frame-position" />
+  <Button id="slow-frame-next" class="icon-button slow-frame-next" />
+</UIElement>

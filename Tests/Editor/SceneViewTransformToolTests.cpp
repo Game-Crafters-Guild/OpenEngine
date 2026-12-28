@@ -1988,6 +1988,27 @@ void DragScaleHandle(IGizmo& gizmo, std::uint32_t handle, const Vector3& pivot,
     DragThrough(gizmo, AxisHandle(handle), AxisPoints(pivot, axes[handle], path),
                 axes[(handle + 1u) % kAxisCount] * -1.0f, false);
 }
+
+// A drag of one handle of a mode: the press on the first point, then a move to each later one.
+struct HeldDrag
+{
+    const char* Name;
+    TransformMode Mode;
+    std::uint32_t Handle;
+    Vector3 View;
+    std::array<Vector3, 3> Points;
+};
+
+std::array<HeldDrag, 3> HeldDrags()
+{
+    const float eighthTurn = std::sqrt(0.5f);
+    return {{{"move", TransformMode::Translate, 0u, {0.0f, 0.0f, -1.0f},
+              {Vector3{}, {1.0f, 0.0f, 0.0f}, {2.0f, 0.0f, 0.0f}}},
+             {"rotate", TransformMode::Rotate, 2u, {0.0f, 0.0f, -1.0f},
+              {Vector3(1.0f, 0.0f, 0.0f), {eighthTurn, eighthTurn, 0.0f}, {0.0f, 1.0f, 0.0f}}},
+             {"scale", TransformMode::Scale, 0u, {0.0f, -1.0f, 0.0f},
+              {Vector3(1.0f, 0.0f, 0.0f), {1.5f, 0.0f, 0.0f}, {2.0f, 0.0f, 0.0f}}}}};
+}
 } // namespace
 
 // A move changes only the position: the nine numbers of a sheared or a mirrored basis stay as they are, and undo
@@ -2363,6 +2384,91 @@ TEST_F(SceneViewTransformToolTests, ATurnOfAShearedMeasureKeepsItsShapeAndItsCen
     EXPECT_NEAR(centerAfter.x, centerBefore.x, kPosEpsilon);
     EXPECT_NEAR(centerAfter.y, centerBefore.y, kPosEpsilon);
     EXPECT_NEAR(centerAfter.z, centerBefore.z, kPosEpsilon);
+}
+
+// A delete during a drag takes the target away, and a change of the active tool takes the release away.
+TEST_F(SceneViewTransformToolTests, TheDragAfterACutOffDragIsAnUndoStepOfItsOwn)
+{
+    World* world = GetWorld();
+    const Transform start = TransformAt(WorldPosition{}, Matrix3x3::Identity());
+    for (const HeldDrag& drag : HeldDrags())
+    {
+        for (const bool isReleased : {true, false})
+        {
+            SCOPED_TRACE(std::string(drag.Name) + (isReleased ? " with the release" : " without the release"));
+            const EntityHandle first = world->Create(start).GetHandle();
+            const EntityHandle next = world->Create(start).GetHandle();
+            RefreshWorldPoses(*world);
+            ToolOnTarget held(*world, first, drag.Mode, TransformAxisSpace::World);
+            auto* gizmo = held.Gizmo<IGizmo>();
+            ASSERT_NE(gizmo, nullptr);
+            const auto send = [&](PointerPhase phase, std::size_t point)
+            {
+                gizmo->HandlePointerEvent(PointerThrough(phase, drag.Points[point], drag.View, false),
+                                          AxisHandle(drag.Handle));
+            };
+
+            send(PointerPhase::Down, 0);
+            send(PointerPhase::Move, 1);
+            held.Undo.CommitPendingEdit();
+            const Transform recorded = Stored(*world, first);
+            held.Tool.SetTargetEntity({});
+            send(PointerPhase::Move, 2);
+            if (isReleased)
+            {
+                send(PointerPhase::Up, 2);
+                EXPECT_FALSE(held.Tool.IsInteractiveEditActive()) << "the terrain waits for the end of the drag";
+            }
+
+            held.Tool.SetTargetEntity(next);
+            send(PointerPhase::Down, 0);
+            send(PointerPhase::Move, 1);
+            send(PointerPhase::Up, 1);
+            EXPECT_EQ(held.Undo.GetUndoCount(), 2u);
+            held.Undo.Undo();
+            ExpectStartTransform(Stored(*world, next), start);
+            ExpectStartTransform(Stored(*world, first), recorded);
+        }
+    }
+}
+
+// Stop, a save and an undo end the undo step of a drag while the mouse button is down. What the drag wrote after that
+// would be in no step.
+TEST_F(SceneViewTransformToolTests, AHeldDragEndsWithItsUndoStep)
+{
+    World* world = GetWorld();
+    const Transform start = TransformAt(WorldPosition{}, Matrix3x3::Identity());
+    for (const HeldDrag& drag : HeldDrags())
+    {
+        SCOPED_TRACE(drag.Name);
+        const EntityHandle target = world->Create(start).GetHandle();
+        RefreshWorldPoses(*world);
+        ToolOnTarget held(*world, target, drag.Mode, TransformAxisSpace::World);
+        auto* gizmo = held.Gizmo<IGizmo>();
+        ASSERT_NE(gizmo, nullptr);
+        const auto send = [&](PointerPhase phase, std::size_t point)
+        {
+            gizmo->HandlePointerEvent(PointerThrough(phase, drag.Points[point], drag.View, false),
+                                      AxisHandle(drag.Handle));
+        };
+
+        send(PointerPhase::Down, 0);
+        send(PointerPhase::Move, 1);
+        held.Undo.CommitPendingEdit();
+        ASSERT_EQ(held.Undo.GetUndoCount(), 1u);
+        const Transform recorded = Stored(*world, target);
+        send(PointerPhase::Move, 2);
+        ExpectStartTransform(Stored(*world, target), recorded);
+        send(PointerPhase::Up, 2);
+        EXPECT_EQ(held.Undo.GetUndoCount(), 1u);
+        held.Undo.Undo();
+        ExpectStartTransform(Stored(*world, target), start);
+
+        send(PointerPhase::Down, 0);
+        send(PointerPhase::Move, 1);
+        send(PointerPhase::Up, 1);
+        EXPECT_EQ(held.Undo.GetUndoCount(), 1u) << "the next drag";
+    }
 }
 
 // A second drag of the same tool starts where the first drag ended: the turn and the scale factors of the first drag

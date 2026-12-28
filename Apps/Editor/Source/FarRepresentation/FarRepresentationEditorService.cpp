@@ -46,7 +46,7 @@ FarRepresentationEditorService* FarRepresentationEditorService::Find()
 
 FarRepresentationEditorService::FarRepresentationEditorService(Engine::Renderer::RenderServices& services,
                                                                RenderGraphTickRegistry& ticks, AssetManager& assets)
-    : m_Ticks(ticks), m_Services(services), m_Assets(assets),
+    : m_Ticks(ticks), m_Services(services), m_ServicesAlive(services.LifetimeToken()), m_Assets(assets),
       m_Bake(std::make_unique<FarRepresentationBakeService>(services, assets)),
       m_Placements(std::make_unique<FarPlacementTracker>(*m_Bake, services, assets))
 {
@@ -71,12 +71,14 @@ std::optional<std::filesystem::path> FarRepresentationEditorService::CurrentFile
 
 FarRepresentationEditorService::~FarRepresentationEditorService()
 {
-    // The registry may be gone by now; Release has then marked the tick gone, and no call reaches it.
+    // Release marks the tick gone when the tick registry runs teardown first; check RenderServices'
+    // lifetime token so unwinding after RenderServices ends never touches a destroyed feature map.
     if (m_Tick != RenderGraphTickRegistry::kInvalidHandle)
     {
         m_Ticks.Unregister(m_Tick);
-        if (auto* farForms = m_Services.GetFeature<Engine::Renderer::FarFormRenderFeature>())
-            farForms->SetFileLocator({});
+        if (Engine::Renderer::RenderServices::IsAlive(m_ServicesAlive))
+            if (auto* farForms = m_Services.GetFeature<Engine::Renderer::FarFormRenderFeature>())
+                farForms->SetFileLocator({});
     }
     m_BuildPreparation.reset();
     // A cancelled bake's read job reads the asset manager, which outlives the service but not the engine.
@@ -180,8 +182,9 @@ void FarRepresentationEditorService::UpdateBuildPreparation()
 
 void FarRepresentationEditorService::Release()
 {
-    if (auto* farForms = m_Services.GetFeature<Engine::Renderer::FarFormRenderFeature>())
-        farForms->SetFileLocator({});
+    if (Engine::Renderer::RenderServices::IsAlive(m_ServicesAlive))
+        if (auto* farForms = m_Services.GetFeature<Engine::Renderer::FarFormRenderFeature>())
+            farForms->SetFileLocator({});
     m_Bake->ReleaseRenderer();
     m_Tick = RenderGraphTickRegistry::kInvalidHandle;
 }

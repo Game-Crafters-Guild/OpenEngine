@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 
 #include "Video/VideoTypes.h"
 
@@ -59,6 +60,10 @@ struct VideoWriterOptions
     float hdrMaxContentLightLevelNits = 1000.0f;
     float hdrMaxFrameAverageLightLevelNits = 400.0f;
 };
+
+/// The name of VideoWriterOptions::requireHardwareAcceleration in the writer's error text.
+/// A host finds it in that text to state the fix as its own control.
+inline constexpr std::string_view kRequireHardwareAccelerationOptionName = "requireHardwareAcceleration";
 
 struct VideoFrameView
 {

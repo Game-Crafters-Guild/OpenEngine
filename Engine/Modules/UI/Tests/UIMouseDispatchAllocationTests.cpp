@@ -24,6 +24,7 @@
 #include <gtest/gtest.h>
 
 #include "UI/Controls/Button.h"
+#include "UI/Interaction/InputQueries.h"
 #include "UI/Registration/ElementRegistration.h"
 #include "UI/UIElement.h"
 #include "UI/UIEvents.h"
@@ -32,6 +33,8 @@
 
 #include "Memory/AllocationCountScope.h"
 #include "Memory/StatsSnapshot.h"
+#include "Memory/Testing/EngineAllocationsCounted.h"
+#include "UI/Layout/YogaLayout.h"
 #include "UI/Parsers/CSSParser.h"
 #include "UI/UIStyle.h"
 
@@ -40,6 +43,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <vector>
 
 using namespace GameEngine;
 
@@ -544,11 +548,32 @@ std::uint64_t OutOfOrderScratchAllocations()
     }
     return total;
 }
+
+// Grows Yoga's per-thread flex-line scratch (port patch 0007) at depth 0 without entering
+// UIManager::Update, so the test still catches any per-thread table kept on the Update path.
+void WarmYogaFlexLineScratch(size_t childCount)
+{
+    if (!UILayout::YogaAdapter::IsAvailable())
+        return;
+    const auto root = UILayout::YogaAdapter::CreateNode();
+    if (!root)
+        return;
+    std::vector<UILayout::YogaAdapter::ChildWithOrder> children;
+    children.reserve(childCount);
+    for (size_t i = 0; i < childCount; ++i)
+        children.push_back({UILayout::YogaAdapter::CreateNode(), 0, i});
+    UILayout::YogaAdapter::InsertChildrenSortedByOrder(root, children);
+    UILayout::YogaAdapter::CalculateLayout(root, 200.0f, 40.0f);
+    UILayout::YogaAdapter::InsertChildrenSortedByOrder(root, {});
+    for (const auto& child : children)
+        UILayout::YogaAdapter::DestroyNode(child.node);
+    UILayout::YogaAdapter::DestroyNode(root);
+}
 } // namespace
 
 // Each Update keeps its sheet-set table and the Yoga build's child stack on one scope. Two identical
 // managers add the same row of children with local sheets in turn, so the counts differ only by what the
-// thread kept from the first. The sheet-handle table stays per thread, so one large set grows it first.
+// thread kept from the first. Pre-warm the two kept per-thread buffers (flatHandles and Yoga flex-line scratch).
 TEST(UIMouseDispatchAllocationTests, AThreadsFirstWideLocalSheetRowAllocatesNoMoreThanItsNext)
 {
     LocalSheetRowFixture first;
@@ -561,6 +586,7 @@ TEST(UIMouseDispatchAllocationTests, AThreadsFirstWideLocalSheetRowAllocatesNoMo
             GTEST_SKIP() << "headless device or stylesheet unavailable";
         warm.AddChildWithSheets(8 * LocalSheetRowFixture::kChildren);
     }
+    WarmYogaFlexLineScratch(static_cast<size_t>(LocalSheetRowFixture::kChildren) + 1);
     const std::uint64_t outOfOrderBefore = OutOfOrderScratchAllocations();
 
     const size_t firstCount = AllocationsOver([&] { first.AddChildren(LocalSheetRowFixture::kChildren); });
@@ -594,4 +620,75 @@ TEST(UIMouseDispatchAllocationTests, ASteadyUpdateAsksForNoMemory)
     }
     EXPECT_EQ(count, 0u) << "a UI in which nothing changed asked for memory " << count << " times over "
                          << kFrames << " frames";
+}
+
+TEST(UIMouseDispatchAllocationTests, WarmTabOrderRebuildAddsNoAllocationRequests)
+{
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    auto device = MakeHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "Device init failed";
+
+    UIManager ui(device.get());
+    auto root = std::make_unique<UIElement>();
+    for (int i = 0; i < 4; ++i)
+    {
+        auto child = std::make_unique<UIElement>();
+        child->SetId("dialogue_button_with_a_long_identifier_" + std::to_string(i));
+        child->SetFocusable(true);
+        root->AddChild(std::move(child));
+    }
+    ui.SetRoot(std::move(root));
+    auto update = [&](unsigned flags) {
+        ui.GetRootElement()->MarkDirty(flags);
+        ui.Update(0.0f, false);
+    };
+    // A dirty child list counts as a structure change, so its frame builds the tab order again.
+    update(UIElement::ChildrenDirty);
+    update(UIElement::VisualDirty);
+    const auto reused = AllocationsOver([&] { update(UIElement::VisualDirty); });
+
+    // Change the order to prove that the measured frame built it.
+    const auto& children = ui.GetRootElement()->GetChildren();
+    children[1]->SetTabIndex(1);
+    children[3]->SetTabIndex(1);
+    EXPECT_EQ(AllocationsOver([&] { update(UIElement::ChildrenDirty); }), reused);
+
+    // Equal positive indices precede zero indices and keep their tree order.
+    for (int i : {1, 3, 0, 2})
+    {
+        ui.OnKey(258, 1, 0); // Tab press
+        EXPECT_EQ(ui.GetFocusedElementId(), "dialogue_button_with_a_long_identifier_" + std::to_string(i));
+    }
+}
+
+// A game asks the press query in every frame, so the query allocates nothing: 1,000 queries after a
+// warm-up, half on the button and half on the bare root. The positive control of this file shows
+// that this thread's count sees the allocations of Engine.dll.
+TEST(UIMouseDispatchAllocationTests, AThousandPressQueriesAllocateNothing)
+{
+    ClickFixture f;
+    if (!f.Init())
+        GTEST_SKIP() << "Device init failed";
+
+    const Mathematics::Vector2 onButton(f.Btn->GetLayoutX() + 5.0f, f.Btn->GetLayoutY() + 5.0f);
+    const Mathematics::Vector2 onRoot(f.Btn->GetLayoutX() + f.Btn->GetLayoutWidth() + 20.0f, onButton.y);
+    UIElement* receiver = nullptr;
+    ASSERT_TRUE(UI::TakesPointerPressAt(*f.Ui, onButton, &receiver)) << "warm-up, and the button takes the press";
+    ASSERT_EQ(receiver, f.Btn);
+    ASSERT_FALSE(UI::TakesPointerPressAt(*f.Ui, onRoot, &receiver)) << "warm-up, and the bare root takes none";
+
+    constexpr int kQueryPairs = 500;
+    int taken = 0;
+    const Memory::AllocationCountScope probe(Memory::CountWindow::ThisThread);
+    for (int i = 0; i < kQueryPairs; ++i)
+    {
+        taken += UI::TakesPointerPressAt(*f.Ui, onButton, &receiver) ? 1 : 0;
+        taken += UI::TakesPointerPressAt(*f.Ui, onRoot, &receiver) ? 1 : 0;
+    }
+    const size_t allocations = probe.Count();
+
+    ASSERT_EQ(taken, kQueryPairs) << "control: every query on the button, and none on the root, took the press";
+    EXPECT_EQ(allocations, 0u) << 2 * kQueryPairs << " press queries allocated " << allocations << " times";
 }

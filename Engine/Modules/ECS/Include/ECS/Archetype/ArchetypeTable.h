@@ -517,9 +517,10 @@ class ArchetypeTable
         std::atomic_ref<uint64_t>(m_StampCount).fetch_add(cc, std::memory_order_relaxed);
     }
 
-    // Total column stamps taken on this table since creation (telemetry for
-    // the IdleEditorStampCount gate — an idle editor frame's world-wide delta
-    // must be ~0). Relaxed monotonic counter; never used for correctness.
+    // Total column stamps taken on this table since creation: telemetry for
+    // the IdleEditorStampCount gate (an idle editor frame's world-wide delta
+    // must be ~0), and KnownParents' test that no chunk was stamped. Every
+    // stamp must raise it. Relaxed monotonic counter.
     uint64_t GetStampCount() const
     {
         return LoadCounterRelaxed(m_StampCount);

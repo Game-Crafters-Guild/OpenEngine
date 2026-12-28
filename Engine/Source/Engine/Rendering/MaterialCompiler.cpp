@@ -19,12 +19,14 @@
 #include "Rendering/ShaderGraph/SgPropertyBinding.h"
 #include "Engine/Rendering/ShaderGraphMaterial.h"
 #include "FileSystem/SharedFileRead.h"
-#include "Graph/MaterialGraphCompiler.h"
 #include "Rendering/ShaderGraph/SgGraphFileIO.h"
 #include "Rendering/ShaderGraph/SgTagParser.h"
+#include "Serialization/JsonRead.h"
+#include "Types/PathUtils.h"
+#include "Types/StringUtils.h"
 
-#include <fstream>
 #include <functional>
+#include <optional>
 #include <nlohmann/json.hpp>
 #include <sstream>
 
@@ -54,11 +56,12 @@ static void ReconcileOneReference(const AssetRegistry& registry,
     if (!guidStr.empty() && pathStr.empty())
     {
         if (registry.TryGetAssetMetadata(GUID(guidStr), meta))
-            pathStr = meta.Path.string();
+            pathStr = PathToNativeUtf8(meta.Path);
     }
     if (guidStr.empty() && !pathStr.empty())
     {
-        if (registry.TryGetAssetMetadata(std::filesystem::path(pathStr), meta))
+        const std::optional<std::filesystem::path> path = PathFromUtf8IfValid(pathStr);
+        if (path && registry.TryGetAssetMetadata(*path, meta))
             guidStr = meta.Guid.ToString();
     }
 }
@@ -98,8 +101,9 @@ static bool MaterialReferencesGraph(const MaterialDocument& doc,
             return true;
     }
 
-    auto resolveRelative = [&](std::filesystem::path p) -> std::filesystem::path
+    auto resolveRelative = [&](const std::string& text) -> std::filesystem::path
     {
+        std::filesystem::path p = PathFromUtf8IfValid(text).value_or(std::filesystem::path{});
         if (p.empty())
             return {};
         if (!p.is_absolute() && !materialPath.empty())
@@ -130,10 +134,27 @@ static bool MaterialReferencesGraph(const MaterialDocument& doc,
     return false;
 }
 
-static void ScanMaterialsReferencingGraph(AssetManager& assets,
-                                          const std::filesystem::path& graphPathAbs,
-                                          const GUID& graphGuid,
-                                          const std::function<void(const GUID&)>& onMatch)
+// The text of `file` at `key`, and an empty one for a member that holds no text.
+static std::string TextMember(const nlohmann::json& file, const char* key)
+{
+    const auto member = file.find(key);
+    return member != file.end() && member->is_string() ? member->get<std::string>() : std::string();
+}
+
+// True when the text of a material that is no JSON has the name or the GUID of the graph. After a merge both versions
+// of the reference are in the text.
+static bool NamesGraph(std::string_view text, const std::filesystem::path& graphPathAbs, const GUID& graphGuid)
+{
+    return ContainsIgnoreCase(text, PathToUtf8(graphPathAbs.filename()))
+           || (!graphGuid.IsNull() && ContainsIgnoreCase(text, graphGuid.ToString()));
+}
+
+// Calls `onMatch` for each material that references the graph. `onNoJson` (optional) gets the file and the parse error
+// of each one that names the graph and is no JSON, for example with the marks of a merge.
+static void ScanMaterialsReferencingGraph(
+    AssetManager& assets, const std::filesystem::path& graphPathAbs, const GUID& graphGuid,
+    const std::function<void(const GUID&)>& onMatch,
+    const std::function<void(const std::filesystem::path&, const std::string&)>& onNoJson)
 {
     const Vector<GUID> materials = assets.GetRegistry().GetAssetsByType(AssetType::Material);
     for (const GUID& materialGuid : materials)
@@ -147,33 +168,34 @@ static void ScanMaterialsReferencingGraph(AssetManager& assets,
             continue;
 
         nlohmann::json j;
-        try
+        std::string parseError;
+        if (!Serialization::ParseJson(matText, j, parseError))
         {
-            j = nlohmann::json::parse(matText);
-        }
-        catch (...)
-        {
+            if (onNoJson && NamesGraph(matText, graphPathAbs, graphGuid))
+                onNoJson(matMeta.Path, parseError);
             continue;
         }
+        if (!j.is_object())
+            continue;
 
         MaterialDocument doc{};
-        doc.surfaceGraphGuid = j.value("surfaceGraphGuid", std::string());
-        doc.surfaceGraph = j.value("surfaceGraph", std::string());
-        doc.surfaceShaderGuid = j.value("surfaceShaderGuid", std::string());
-        doc.surfaceShader = j.value("surfaceShader", std::string());
+        doc.surfaceGraphGuid = TextMember(j, "surfaceGraphGuid");
+        doc.surfaceGraph = TextMember(j, "surfaceGraph");
+        doc.surfaceShaderGuid = TextMember(j, "surfaceShaderGuid");
+        doc.surfaceShader = TextMember(j, "surfaceShader");
 
         if (!doc.surfaceGraphGuid.empty() && doc.surfaceGraph.empty())
         {
             AssetMetadata graphMeta;
             if (assets.GetRegistry().TryGetAssetMetadata(GUID(doc.surfaceGraphGuid), graphMeta))
-                doc.surfaceGraph = graphMeta.Path.string();
+                doc.surfaceGraph = PathToNativeUtf8(graphMeta.Path);
         }
 
         if (!doc.surfaceShaderGuid.empty() && doc.surfaceShader.empty())
         {
             AssetMetadata shaderMeta;
             if (assets.GetRegistry().TryGetAssetMetadata(GUID(doc.surfaceShaderGuid), shaderMeta))
-                doc.surfaceShader = shaderMeta.Path.string();
+                doc.surfaceShader = PathToNativeUtf8(shaderMeta.Path);
         }
 
         if (!MaterialReferencesGraph(doc, matMeta.Path, graphPathAbs, graphGuid))
@@ -183,14 +205,13 @@ static void ScanMaterialsReferencingGraph(AssetManager& assets,
     }
 }
 
-// Logs that a shader graph save leaves the file of `material` as it is. The material does not load,
+// Logs that a shader graph save leaves the file of a material as it is. The material does not load,
 // so its document is not what the file holds, and writing the document would delete what the load refused.
-static void LogMaterialNotSynced(const MaterialAsset& material)
+static void LogMaterialNotSynced(const std::filesystem::path& material, const std::string& reason)
 {
-    const std::vector<std::string>& errors = material.GetErrors();
     Logger::Log::Warning("Material: the shader graph's values are not written into '{}', because the file does not "
                          "load ({}). Fix the file, then save the graph again.",
-                         material.GetPath().generic_string(), errors.empty() ? std::string("no reason given") : errors.front());
+                         PathToUtf8(material), reason);
 }
 } // namespace
 
@@ -326,8 +347,6 @@ MaterialCompiler::Result MaterialCompiler::BuildResultFromSnapshot(
     // editor; nothing reads the package's stage bytes, so no device's ingestion
     // form is in play.
     Rendering::MaterialBuildResult built = builder.Build(Rendering::ShaderSourceKind::SpirV);
-
-    e.generatedShaderPkgPath = built.generatedShaderPkgPath;
 
     if (!built.success || !built.package)
     {
@@ -535,11 +554,12 @@ void MaterialCompiler::NotifySurfaceGraphChanged(const std::filesystem::path& gr
                     it->second->stale = true;
             }
             RequestCompile(materialGuid);
-        });
+        },
+        nullptr);
 }
 
 std::vector<GUID> MaterialCompiler::SyncMaterialDocumentsFromShaderGraph(
-    const std::filesystem::path& graphPath,
+    const std::filesystem::path& graphPath, MaterialFileWriter writeEdit,
     const std::vector<ShaderGraph::SgGraphProperty>* propertiesOverride)
 {
     std::vector<GUID> updated;
@@ -564,7 +584,9 @@ std::vector<GUID> MaterialCompiler::SyncMaterialDocumentsFromShaderGraph(
                                           return;
                                       if (matAsset->GetState() != AssetState::Loaded)
                                       {
-                                          LogMaterialNotSynced(*matAsset);
+                                          const std::vector<std::string>& errors = matAsset->GetErrors();
+                                          LogMaterialNotSynced(matAsset->GetPath(),
+                                                               errors.empty() ? "no reason given" : errors.front());
                                           return;
                                       }
 
@@ -575,24 +597,15 @@ std::vector<GUID> MaterialCompiler::SyncMaterialDocumentsFromShaderGraph(
                                       else
                                           MergeShaderGraphTagsIntoDocument(graphAbs, doc);
 
-                                      try
-                                      {
-                                          nlohmann::json j = SerializeMaterialDocument(doc);
-                                          std::ofstream out(matAsset->GetPath());
-                                          if (!out.is_open())
-                                              return;
-                                          out << j.dump(2);
-                                      }
-                                      catch (...)
-                                      {
-                                          return;
-                                      }
-
-                                      if (matAsset->Reload() != ReloadOutcome::Reloaded)
-                                          return;
-
-                                      updated.push_back(materialGuid);
-                                  });
+                                      // The graph changed no value of this material: its file stays as it is.
+                                      const bool isUnchanged = SerializeMaterialDocument(doc) ==
+                                                               SerializeMaterialDocument(matAsset->GetDocument());
+                                      if (isUnchanged ||
+                                          (writeEdit(*matAsset, doc) &&
+                                           m_Assets.ReloadAssetNow(materialGuid) == ReloadOutcome::Reloaded))
+                                          updated.push_back(materialGuid);
+                                  },
+                                  LogMaterialNotSynced);
     return updated;
 }
 
@@ -650,7 +663,8 @@ void MaterialCompiler::PushPublicShaderGraphPropertiesToRuntime(
                                               }
                                           }
                                       }
-                                  });
+                                  },
+                                  nullptr);
     // The SetFloat/SetVector writes above bump the global content epoch;
     // PackMaterialSSBO repacks the shared MaterialParams SSBO next frame.
 }

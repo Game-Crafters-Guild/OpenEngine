@@ -1,6 +1,7 @@
 #include "SlangCompileLane.h"
 
 #include "Shader/ShaderSourceCache.h"
+#include "Types/PathUtils.h"
 
 #include "Logger/Logger.h"
 
@@ -383,7 +384,7 @@ bool CompileStage(const StageInput& in, std::vector<uint32_t>& outWords,
                 static_cast<std::streamsize>(in.inlineSource.size()));
         if (!f.good())
         {
-            outDiagnostics = "SlangLane: failed writing inline source to " + inlineTemp.string();
+            outDiagnostics = "SlangLane: failed writing inline source to " + PathToNativeUtf8(inlineTemp);
             return false;
         }
         f.close();
@@ -391,7 +392,7 @@ bool CompileStage(const StageInput& in, std::vector<uint32_t>& outWords,
     }
 
     std::vector<std::string> args;
-    args.push_back(srcArg.string());
+    args.push_back(PathToNativeUtf8(srcArg));
     args.push_back("-target");
     args.push_back("spirv");
     args.push_back("-profile");
@@ -408,13 +409,13 @@ bool CompileStage(const StageInput& in, std::vector<uint32_t>& outWords,
     args.push_back("-stage");
     args.push_back(slangStage);
     args.push_back("-o");
-    args.push_back(spvPath.string());
+    args.push_back(PathToNativeUtf8(spvPath));
     args.push_back("-depfile");
-    args.push_back(depPath.string());
+    args.push_back(PathToNativeUtf8(depPath));
     for (const auto& d : in.includeDirs)
     {
         args.push_back("-I");
-        args.push_back(d.string());
+        args.push_back(PathToNativeUtf8(d));
     }
     for (const auto& d : in.defines)
     {
@@ -451,7 +452,7 @@ bool CompileStage(const StageInput& in, std::vector<uint32_t>& outWords,
         std::ifstream f(spvPath, std::ios::binary | std::ios::ate);
         if (!f.is_open())
         {
-            outDiagnostics = "SlangLane: slangc succeeded but no output at " + spvPath.string();
+            outDiagnostics = "SlangLane: slangc succeeded but no output at " + PathToNativeUtf8(spvPath);
             cleanup();
             return false;
         }
@@ -459,7 +460,7 @@ bool CompileStage(const StageInput& in, std::vector<uint32_t>& outWords,
         if (size <= 0 || (size % 4) != 0)
         {
             outDiagnostics = "SlangLane: emitted SPIR-V has invalid size " +
-                             std::to_string(size) + " at " + spvPath.string();
+                             std::to_string(size) + " at " + PathToNativeUtf8(spvPath);
             cleanup();
             return false;
         }
@@ -468,7 +469,7 @@ bool CompileStage(const StageInput& in, std::vector<uint32_t>& outWords,
         f.read(reinterpret_cast<char*>(outWords.data()), size);
         if (!f.good())
         {
-            outDiagnostics = "SlangLane: failed reading emitted SPIR-V at " + spvPath.string();
+            outDiagnostics = "SlangLane: failed reading emitted SPIR-V at " + PathToNativeUtf8(spvPath);
             outWords.clear();
             cleanup();
             return false;
@@ -502,7 +503,7 @@ bool CompileStage(const StageInput& in, std::vector<uint32_t>& outWords,
             // serve stale SPIR-V after a module edit.
             Logger::Log::Warning(
                 "SlangLane: depfile missing at {} — imported-module edits will "
-                "not invalidate this cache entry", depPath.string());
+                "not invalidate this cache entry", PathToNativeUtf8(depPath));
         }
     }
 

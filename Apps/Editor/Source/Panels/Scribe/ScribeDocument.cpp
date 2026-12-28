@@ -7,6 +7,7 @@
 #include "Assets/AssetManager.h"
 #include "Core/Engine.h"
 #include "Editor/Shortcuts/EditorShortcuts.h"
+#include "FileSystem/FileSystem.h"
 #include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
 #include "Panels/Scribe/ScribeEditCommand.h"
@@ -16,7 +17,6 @@
 #include "UndoRedo/UndoRedoService.h"
 
 #include <algorithm>
-#include <fstream>
 #include <iterator>
 #include <span>
 #include <utility>
@@ -622,41 +622,64 @@ uint16 InternName(std::vector<std::string>& names, std::string_view name)
     return static_cast<uint16>(names.size() - 1);
 }
 
+// A new file takes the place of the old one, so a write that fails keeps the old program whole.
 bool WriteFile(const std::filesystem::path& path, const std::string& text, std::string& outError)
 {
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    out << text;
-    if (out.good())
+    std::string reason;
+    if (FileSystem::ReplaceFileContents(path, text, &reason))
         return true;
-    outError = "Could not write " + path.string() + "; check that the file is not read-only or open elsewhere.";
+    outError = std::format("Could not write {}: {}. Check that the file is not read-only or open elsewhere.",
+                           path.string(), reason);
     return false;
 }
 } // namespace
 
 ScribeDocument::ScribeDocument(ConstructionKey, std::filesystem::path path, UndoRedoService* undo,
                                const AIECS::AiRegistry* names)
-    : m_Path(std::move(path)), m_Undo(undo), m_Names(names)
+    : m_File(std::move(path), EngineCore::GetInstance().TryGetAssetManager()), m_Undo(undo), m_Names(names)
 {
+    AssetManager* assets = EngineCore::GetInstance().TryGetAssetManager();
+    if (!assets)
+        return;
+    m_FileChanges = assets->FilesChanged.Subscribe(
+        [this, assets](std::span<const GUID> changed) { m_File.NoteFilesChanged(*assets, changed); });
+}
+
+void ScribeDocument::TakeNewText()
+{
+    if (!m_File.LooksAtFile() || m_Dirty || IsPreviewing() || !m_File.FindsNewText())
+        return;
+    // A text that does not parse, such as one with the marks of a merge, stays out. The next save asks.
+    std::string error;
+    if (!Reload(error))
+        Logger::Log::Warning("Scribe: '{}' changed on disk and was not read again: {}", PathToUtf8(GetPath()), error);
 }
 
 std::shared_ptr<ScribeDocument> ScribeDocument::Open(const std::filesystem::path& path, UndoRedoService* undo,
                                                      const AIECS::AiRegistry* names, std::string& outError)
 {
+    const std::shared_ptr<ScribeDocument> document =
+        std::make_shared<ScribeDocument>(ConstructionKey{}, path, undo, names);
+    return document->Reload(outError) ? document : nullptr;
+}
+
+bool ScribeDocument::Reload(std::string& outError)
+{
+    const std::filesystem::path path = GetPath();
     String text;
     if (!ReadFileTextShared(path, text))
     {
         outError = "Could not read " + path.string() + "; check that the file exists and is not open elsewhere.";
-        return nullptr;
+        return false;
     }
     AIECS::AiStateTreeSource source;
-    if (!AIECS::ParseAiStateTreeSource(text, source, outError))
-        return nullptr;
-    const std::shared_ptr<ScribeDocument> document =
-        std::make_shared<ScribeDocument>(ConstructionKey{}, path, undo, names);
-    if (!AIECS::WriteAiStateTree(source, document->m_SavedText, outError))
-        return nullptr;
-    document->ReplaceSource(std::move(source));
-    return document;
+    std::string savedText;
+    if (!AIECS::ParseAiStateTreeSource(text, source, outError) || !AIECS::WriteAiStateTree(source, savedText, outError))
+        return false;
+    m_File.NoteRead(AssetFileContentOf(std::move(text)));
+    m_SavedText = std::move(savedText);
+    ReplaceSource(std::move(source));
+    return true;
 }
 
 const AI::OptionSet::Option* ScribeDocument::FindOption(uint16 state, uint16& outUtility) const
@@ -696,15 +719,9 @@ const char* ScribeDocument::KindWord(const ScribeOutlineRow& row)
     return "";
 }
 
-std::string ScribeDocument::BindingInParentheses(const char* group, const char* name)
-{
-    const std::string key = CatalogShortcutLabel(group, name);
-    return key.empty() ? std::string() : " (" + key + ")";
-}
-
 std::string ScribeDocument::UndoBindingInParentheses()
 {
-    return BindingInParentheses(kUndoShortcutGroup, kUndoShortcut);
+    return CatalogShortcutInParentheses(kUndoShortcutGroup, kUndoShortcut);
 }
 
 std::string ScribeDocument::GetRowPath(const ScribeOutlineRow& row) const
@@ -998,29 +1015,39 @@ void ScribeDocument::SetNoiseMargin(uint16 state, float32 margin, Phase phase)
     Apply("Set Noise Margin", std::move(edited), phase);
 }
 
-bool ScribeDocument::Save(std::string& outError)
+DocumentSave ScribeDocument::Save(std::string& outError)
 {
     std::string text;
     if (!AIECS::WriteAiStateTree(m_Source, text, outError))
-        return false;
+        return DocumentSave::Failed;
+    if (const std::optional<DocumentSave> stopped = m_File.FindWhatStopsASave(outError))
+        return *stopped;
+    const std::filesystem::path path = GetPath();
     AssetManager* assets = EngineCore::GetInstance().TryGetAssetManager();
     if (!assets)
     {
-        if (!WriteFile(m_Path, text, outError))
-            return false;
+        if (!WriteFile(path, text, outError))
+            return DocumentSave::Failed;
     }
     else
     {
         // The report reloads the asset; the reload moves the running agents to the new program.
-        ExpectedAssetWrite write = assets->ExpectWrite(m_Path);
-        if (!WriteFile(m_Path, text, outError))
-            return false;
-        write.Report(m_Path);
+        ExpectedAssetWrite write = assets->ExpectWrite(path);
+        if (!WriteFile(path, text, outError))
+            return DocumentSave::Failed;
+        write.Report(path);
     }
+    m_File.NoteWritten(AssetFileContentOf(text));
     m_SavedText = std::move(text);
     m_Dirty = false;
     ++m_Version;
-    return true;
+    return DocumentSave::Saved;
+}
+
+bool ScribeDocument::SaveACopy(const std::filesystem::path& newFile, std::string& outError) const
+{
+    std::string text;
+    return AIECS::WriteAiStateTree(m_Source, text, outError) && WriteFile(newFile, text, outError);
 }
 
 void ScribeDocument::ReplaceSource(AIECS::AiStateTreeSource source)
@@ -1049,7 +1076,7 @@ void ScribeDocument::Commit(const char* name, AIECS::AiStateTreeSource edited)
     std::string error;
     if (!Normalize(edited, normalized, error))
     {
-        Logger::Log::Error("Scribe: '{}' was not applied to {}: {}", name, m_Path.string(), error);
+        Logger::Log::Error("Scribe: '{}' was not applied to {}: {}", name, GetPath().string(), error);
         return;
     }
     std::optional<AIECS::AiStateTreeSource> start = std::exchange(m_PreviewStart, std::nullopt);
@@ -1080,7 +1107,7 @@ void ScribeDocument::Apply(const char* name, AIECS::AiStateTreeSource edited, Ph
     std::string error;
     if (!Normalize(edited, normalized, error))
     {
-        Logger::Log::Error("Scribe: the preview of '{}' was not shown for {}: {}", name, m_Path.string(), error);
+        Logger::Log::Error("Scribe: the preview of '{}' was not shown for {}: {}", name, GetPath().string(), error);
         return;
     }
     if (!m_PreviewStart)

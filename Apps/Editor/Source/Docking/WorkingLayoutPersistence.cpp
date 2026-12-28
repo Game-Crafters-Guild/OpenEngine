@@ -4,6 +4,7 @@
 #include "Editor/Settings/SettingsStore.h"
 #include "EditorDockNodeJson.h"
 #include "Logger/Logger.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 #include "UI/Layout/DockLayoutController.h"
 #include "UI/Layout/Docking.h"
@@ -92,7 +93,7 @@ void WorkingLayoutPersistence::Save(const std::filesystem::path& workspaceRoot,
     if (!store.Save(&error))
     {
         Logger::Log::Warning("Editor: could not save the panel layout to '{}': {}",
-                             store.GetFilePath().string(), error);
+                             PathToNativeUtf8(store.GetFilePath()), error);
     }
 }
 
@@ -104,16 +105,16 @@ std::unique_ptr<DockNode> WorkingLayoutPersistence::Load(const std::filesystem::
 
     SettingsStore store = OpenUserProjectSettings(workspaceRoot);
     std::string error;
-    if (!store.Load(&error))
-    {
-        Logger::Log::Warning("Editor: could not read the saved panel layout in '{}' ({}); using the active layout preset",
-                             store.GetFilePath().string(), error);
-        return nullptr;
-    }
-
+    const bool isKnown = store.Load(&error);
     const auto itRecord = store.Json().find(kWorkingLayoutKey);
     if (itRecord == store.Json().end())
+    {
+        if (!isKnown)
+            Logger::Log::Warning("Editor: could not read the saved panel layout in '{}' ({}); using the active layout "
+                                 "preset",
+                                 PathToNativeUtf8(store.GetFilePath()), error);
         return nullptr;
+    }
 
     std::unique_ptr<DockNode> saved;
     if (itRecord->is_object())
@@ -125,7 +126,7 @@ std::unique_ptr<DockNode> WorkingLayoutPersistence::Load(const std::filesystem::
     if (!saved)
     {
         Logger::Log::Warning("Editor: the saved panel layout in '{}' is not a valid layout; using the active layout preset",
-                             store.GetFilePath().string());
+                             PathToNativeUtf8(store.GetFilePath()));
         return nullptr;
     }
 
@@ -136,7 +137,7 @@ std::unique_ptr<DockNode> WorkingLayoutPersistence::Load(const std::filesystem::
     if (std::adjacent_find(sortedIds.begin(), sortedIds.end()) != sortedIds.end())
     {
         Logger::Log::Warning("Editor: the saved panel layout in '{}' is not a valid layout; using the active layout preset",
-                             store.GetFilePath().string());
+                             PathToNativeUtf8(store.GetFilePath()));
         return nullptr;
     }
 
@@ -178,7 +179,7 @@ std::unique_ptr<DockNode> WorkingLayoutPersistence::Load(const std::filesystem::
         Logger::Log::Info("Editor: panels that were in separate windows start closed ({})",
                           Join(separateWindowPanels, ", "));
     }
-    Logger::Log::Info("Editor: restored the saved panel layout from '{}'", store.GetFilePath().string());
+    Logger::Log::Info("Editor: restored the saved panel layout from '{}'", PathToNativeUtf8(store.GetFilePath()));
     return restored;
 }
 

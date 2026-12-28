@@ -46,11 +46,14 @@ class CubeLutThumbnailHandler final : public AssetThumbnailHandler
     void ResetForProjectSwitch() override;
     void TickRenderRG(uint64_t windowId, Rendering::RenderGraph::RGFrame& frame) override;
     bool RegisterReadyThumbnailsRG(uint64_t windowId, UIManager* ui,
-                                   Rendering::RenderGraph::RGFrame* pureFrame) override;
+                                   Rendering::RenderGraph::RGFrame& frame) override;
     void EnsureEngineThumbnailRequested(uint64_t windowId, const std::string& engineName) override;
     bool IsEngineThumbnailReadyForWindow(uint64_t windowId, const std::string& engineName) const override;
 
   private:
+    // Tests put a rendered band in a window without a render (ThumbnailUiBindingTests).
+    friend struct CubeLutThumbnailHandlerTestAccess;
+
     // The preview sources imported into a frame (defined with the handler's source).
     struct FrameSources;
 

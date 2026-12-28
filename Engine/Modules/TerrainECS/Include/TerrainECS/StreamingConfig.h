@@ -16,6 +16,10 @@ struct StreamingConfig
     std::chrono::duration<float32> TeleportFullDetailWait = std::chrono::milliseconds(500);
     uint32 MaxConcurrentJobs = 8;          // Max simultaneous tile generation jobs
     float32 IntegrationBudgetMsTeleport = 4.0f; // Higher budget during teleport for fast coarse loading
+    // Max finished tiles one Update takes into the set, at least 1. The extraction uploads the maps of each one whole in
+    // that frame (three maps of up to 1025 x 1025 texels, 12.6 MB), so this bounds the uploads that streaming starts.
+    uint32 TilesIntegratedPerFrame = 2;
+    uint32 TilesIntegratedPerFrameTeleport = 4;
     uint32 CoarseResolution = 129;         // Coarse LOD heightfield resolution
     float32 UnloadHysteresis = 1.5f;       // Unload radius = streaming radius * this
     // After a height scale edit, the unscaled time the new scale holds before the normal remake jobs start, so a drag of

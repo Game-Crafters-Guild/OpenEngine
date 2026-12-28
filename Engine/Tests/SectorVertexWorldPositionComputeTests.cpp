@@ -14,7 +14,7 @@
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
 
 #include "StagedTestPaths.h"
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 #include <bit>
 #include <cstddef>
@@ -111,7 +111,7 @@ class SectorVertexWorldPositionComputeTest : public ::testing::Test
   protected:
     void SetUp() override
     {
-        m_Device = CreateVulkanDeviceFast();
+        m_Device = MakeHeadlessDevice();
         if (!m_Device)
             GTEST_SKIP() << "No Vulkan device available";
 

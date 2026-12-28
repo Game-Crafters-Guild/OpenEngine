@@ -1,6 +1,6 @@
 // HZB downsample, tile pass (1 of 2) — the SPD-style collapse of the per-mip
 // hzb_build.comp chain into two dispatches (HZBBuildNode selects this path;
-// GE_HZB_SPD=0, over-long chains, or a missing shaderpkg fall back).
+// over-long chains, a small shared memory limit or a missing shaderpkg fall back).
 //
 // The body of hzb_spd.comp (the occlusion pyramid) and hzb_spd_nearest.comp
 // (the reflection traversal pyramid); Includes/hzb_reduce.glsl says which

@@ -1,0 +1,4 @@
+<!-- The Control Points foldout of the Spline inspector (Inspectors/Spline/PointList/SplinePointSection.cpp), which
+     builds its list when it first opens. A search of the Inspector does not hide it: without a selected point the
+     values of the points are in no row that the search could find. -->
+<Foldout class="rp-foldout spline-control-points-foldout search-kept" expanded="false" />

@@ -2,121 +2,63 @@
 
 #include "Editor/Hierarchy/HierarchyReparent.h"
 
+#include "Components/HierarchyQueries.h"
+#include "Components/Name.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <vector>
 
 namespace GameEngine {
 namespace Editor {
 
-namespace {
-
-std::int32_t MaxHierarchyOrder(ECS::World& world)
+ECS::EntityHandle MakeSceneEntity(ECS::World& world, std::string_view name, const Components::Transform& transform,
+                                  ECS::EntityHandle parent)
 {
-    std::int32_t maxOrder = 0;
-    std::vector<ECS::EntityHandle> alive;
-    world.GetAliveEntitiesSnapshot(alive);
-    for (const ECS::EntityHandle ent : alive)
+    const ECS::EntityHandle entity = world.CreateEntity();
+    if (!entity.IsValid())
+        return {};
+    world.AddComponentImmediate(entity, transform);
+    if (!name.empty())
+        world.AddComponentImmediate(entity, Components::MakeName(name));
+    if (parent.IsValid())
+        world.AddComponentImmediate(entity, Components::Parent{parent});
+    GivePlacesToNewRows(world, std::span(&entity, 1));
+    return entity;
+}
+
+void GivePlacesToNewRows(ECS::World& world, std::span<const ECS::EntityHandle> last)
+{
+    std::vector<ECS::EntityHandle> rows = Components::EntitiesWithNoPlace(world);
+    std::erase_if(rows, [last](ECS::EntityHandle row) { return std::ranges::find(last, row) != last.end(); });
+    rows.insert(rows.end(), last.begin(), last.end());
+    if (rows.empty())
+        return;
+
+    std::int32_t place = Components::HighestHierarchyOrder(world);
+    for (const ECS::EntityHandle row : rows)
     {
-        if (!world.IsValid(ent))
+        if (!world.IsValid(row) || world.HasComponent<Components::HierarchyOrder>(row))
             continue;
-        if (const auto* o = world.GetComponent<Components::HierarchyOrder>(ent))
-            maxOrder = std::max(maxOrder, o->order);
-    }
-    return maxOrder;
-}
-
-std::int32_t OrderOrDefault(ECS::World& world, ECS::EntityHandle e)
-{
-    if (!e.IsValid() || !world.IsValid(e))
-        return 0;
-    if (const auto* o = world.GetComponent<Components::HierarchyOrder>(e))
-        return o->order;
-    return 0;
-}
-
-bool PrecedesAmongSiblings(ECS::World& world, ECS::EntityHandle a, ECS::EntityHandle b)
-{
-    const std::int32_t oa = OrderOrDefault(world, a);
-    const std::int32_t ob = OrderOrDefault(world, b);
-    if (oa != ob)
-        return oa < ob;
-    return a < b;
-}
-
-// The entity and its ancestors, the topmost first.
-std::vector<ECS::EntityHandle> PathFromRoot(ECS::World& world, ECS::EntityHandle entity)
-{
-    std::vector<ECS::EntityHandle> path;
-    for (ECS::EntityHandle e = entity; e.IsValid(); e = GetEffectiveParent(world, e))
-        path.push_back(e);
-    std::reverse(path.begin(), path.end());
-    return path;
-}
-
-} // namespace
-
-Components::HierarchyOrder NextHierarchyOrderAtBottom(ECS::World* world)
-{
-    Components::HierarchyOrder ho{};
-    if (!world)
-        return ho;
-    ho.order = MaxHierarchyOrder(*world) + 1;
-    return ho;
-}
-
-void AppendUnorderedRootsToHierarchyEnd(ECS::World& world, std::span<const ECS::EntityHandle> roots)
-{
-    std::int32_t next = MaxHierarchyOrder(world) + 1;
-    for (const ECS::EntityHandle root : roots)
-    {
-        if (!root.IsValid() || !world.IsValid(root))
-            continue;
-        if (world.GetComponent<Components::HierarchyOrder>(root))
-            continue;
-        Components::HierarchyOrder ho{};
-        ho.order = next++;
-        world.AddComponentImmediate(root, ho);
+        place += Components::kHierarchyOrderStep;
+        world.AddComponentImmediate(row, Components::HierarchyOrder{place});
     }
 }
 
 void SortByHierarchyOrder(ECS::World& world, std::vector<ECS::EntityHandle>& entities)
 {
     std::sort(entities.begin(), entities.end(), [&world](const ECS::EntityHandle& a, const ECS::EntityHandle& b) {
-        return PrecedesAmongSiblings(world, a, b);
+        return Components::PrecedesAmongSiblings(world, a, b);
     });
-}
-
-bool PrecedesInHierarchyTree(ECS::World& world, ECS::EntityHandle a, ECS::EntityHandle b)
-{
-    const std::vector<ECS::EntityHandle> pathA = PathFromRoot(world, a);
-    const std::vector<ECS::EntityHandle> pathB = PathFromRoot(world, b);
-    const std::size_t shared = std::min(pathA.size(), pathB.size());
-    for (std::size_t i = 0; i < shared; ++i)
-    {
-        if (pathA[i] != pathB[i])
-            return PrecedesAmongSiblings(world, pathA[i], pathB[i]);
-    }
-    return pathA.size() < pathB.size();
 }
 
 std::vector<ECS::EntityHandle> ChildrenInHierarchyOrder(ECS::World& world, ECS::EntityHandle parent)
 {
-    std::vector<ECS::EntityHandle> children;
-    for (auto* arch : world.GetAllArchetypes())
-    {
-        if (!arch)
-            continue;
-        for (const ECS::EntityHandle e : arch->CollectEntities())
-        {
-            if (!e.IsValid() || !world.IsValid(e))
-                continue;
-            if (GetEffectiveParent(world, e) == parent)
-                children.push_back(e);
-        }
-    }
+    std::vector<ECS::EntityHandle> children = world.GetAliveEntitiesSnapshot();
+    std::erase_if(children, [&world, parent](ECS::EntityHandle entity)
+                  { return GetEffectiveParent(world, entity) != parent; });
     SortByHierarchyOrder(world, children);
     return children;
 }
@@ -129,7 +71,7 @@ void WriteSiblingOrder(ECS::World& world, std::span<const ECS::EntityHandle> sib
         if (!e.IsValid() || !world.IsValid(e))
             continue;
         Components::HierarchyOrder o{};
-        o.order = static_cast<std::int32_t>(i * 10);
+        o.order = static_cast<std::int32_t>(i) * Components::kHierarchyOrderStep;
         world.AddComponentImmediate(e, o);
     }
 }

@@ -7,12 +7,15 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <span>
 #include <vector>
 
 #include "Mathematics/Matrix4x4.h"
 #include "PagedTiledTerrain.h"
-#include "SplineRecipes/ConformGroundWatch.h"
+#include "PageStreaming/Height/HeightPageLayer.h"
+#include "PageStreaming/PageStore/PageStoreFormat.h"
+#include "SplineRecipes/ConformGroundFeed.h"
 #include "SplineRecipes/SplineFillRebuild.h"
 #include "SplineRecipes/SplineSurfaceConform.h"
 #include "SplineSurfaceConformInternal.h"
@@ -659,13 +662,13 @@ class TiledFillProbe : public SplineFillRebuildTests
         return GameEngine::SplineRecipes::GroundReach(run, GameEngine::SplineRecipes::ExtrudeGroundReach(recipe));
     }
 
-    // The half extent of a square bake over more cells than one bake records cell by cell, in meters.
+    // The half extent of a square bake over more cells than one box records cell by cell, in meters.
     static float WideBakeHalfExtent()
     {
         using GameEngine::TerrainECS::TerrainModifierSystem;
         constexpr float kCell = TerrainModifierSystem::GetAppliedGroundCellMetresForTests();
         return 0.5f * kCell *
-                   std::sqrt(static_cast<float>(TerrainModifierSystem::GetMaxAppliedGroundCellsPerBakeForTests())) +
+                   std::sqrt(static_cast<float>(TerrainModifierSystem::GetMaxAppliedGroundCellsPerBoxForTests())) +
                kCell;
     }
 
@@ -679,13 +682,15 @@ class TiledFillProbe : public SplineFillRebuildTests
                                                                  ReachAtBorder(recipe, runX));
     }
 
-    // One frame of `watch` over the run BuildAtBorder lays: this frame's ground stamp, then the read.
+    // One frame of `watch` over the run BuildAtBorder lays: the feed reads this frame's ground, then the watch.
     uint64_t ReadAtBorder(GameEngine::SplineRecipes::ConformGroundWatch& watch)
     {
-        const uint64_t stamp = GameEngine::SplineRecipes::ConformSurfaceRevision(
-            m_World, &m_ModifierSystem, GameEngine::SplineRecipes::UnboundedConformRun());
-        return watch.Revision(m_World, &m_ModifierSystem, ReachAtBorder(WaterRecipe(), m_BorderX), stamp);
+        m_Feed.Read(m_World, &m_ModifierSystem);
+        return m_Feed.Revision(m_World, watch, ReachAtBorder(WaterRecipe(), m_BorderX),
+                               GameEngine::SplineRecipes::ConformGroundTerms::HeightsAndBakes);
     }
+
+    GameEngine::SplineRecipes::ConformGroundFeed m_Feed;
 };
 
 TEST_F(TiledFillProbe, T1_FillCrossesATileBorderSeamlessly)
@@ -1009,15 +1014,15 @@ TEST_F(TiledFillProbe, T4h_ASteadyFrameRunsNoBoundedFold)
     m_ModifierSystem.Update(m_World, 1.0f / 60.0f);
     GameEngine::SplineRecipes::ConformGroundWatch watch;
     const uint64_t first = ReadAtBorder(watch);
-    const uint64_t folds = watch.GetFoldCountForTests();
+    const uint64_t folds = m_Feed.GetFoldCountForTests();
 
     EXPECT_EQ(ReadAtBorder(watch), first);
-    EXPECT_EQ(watch.GetFoldCountForTests(), folds) << "a steady frame ran the bounded fold";
+    EXPECT_EQ(m_Feed.GetFoldCountForTests(), folds) << "a steady frame ran the bounded fold";
 
     m_World.GetComponentForWrite<Components::TerrainFlattenEffect>(far)->TargetHeight = kFloorY - 1.5f;
     m_ModifierSystem.Update(m_World, 1.0f / 60.0f);
     EXPECT_EQ(ReadAtBorder(watch), first) << "a far bake changed the run's revision";
-    EXPECT_EQ(watch.GetFoldCountForTests(), folds + 1u) << "a changed ground stamp did not fold once";
+    EXPECT_EQ(m_Feed.GetFoldCountForTests(), folds + 1u) << "a changed ground stamp did not fold once";
 }
 
 // A build that read only finest pages stops following page changes, but a bed edit under its run still moves it.
@@ -1049,9 +1054,9 @@ class PagedGroundWatch : public SplineFillRebuildTests
         m_Paged = GameEngine::TerrainECS::Test::CreatePagedTiledTerrain(TerrainService::Get(), 2048.0f, 1024.0f,
                                                                         /*heightScale*/ 4.0f);
         m_Paged.Request.GpuPages = false; // only the CPU windows want level 0
-        const auto entity = m_World.CreateEntity();
-        m_World.AddComponentImmediate(entity, m_Paged.Component);
-        m_World.AddComponentImmediate(entity, TerrainTransform());
+        m_Terrain = m_World.CreateEntity();
+        m_World.AddComponentImmediate(m_Terrain, m_Paged.Component);
+        m_World.AddComponentImmediate(m_Terrain, TerrainTransform());
     }
 
     Components::WorldTransform TerrainTransform() const
@@ -1077,9 +1082,12 @@ class PagedGroundWatch : public SplineFillRebuildTests
 
     uint64_t Read(GameEngine::SplineRecipes::ConformGroundWatch& watch)
     {
-        return watch.Revision(m_World, &m_ModifierSystem, Reach(),
-                              ConformSurfaceRevision(m_World, &m_ModifierSystem, UnboundedConformRun()));
+        m_Feed.Read(m_World, &m_ModifierSystem);
+        return m_Feed.Revision(m_World, watch, Reach(),
+                               GameEngine::SplineRecipes::ConformGroundTerms::HeightsAndBakes);
     }
+
+    GameEngine::SplineRecipes::ConformGroundFeed m_Feed;
 };
 
 // A tiled terrain holds the first build until its height pages have a source: a conform ray reads the pages.
@@ -1114,6 +1122,43 @@ TEST_F(PagedGroundWatch, APageThatLandsInTheReachMovesTheRevisionOnlyAfterACoars
     EXPECT_EQ(Read(finestBuild), finestBefore) << "a page arrival re-armed a build that read finest pages";
 }
 
+// A reader that is behind the oldest edit that the feed keeps counts as changed: that edit can be in its reach.
+TEST_F(PagedGroundWatch, AReaderThatMissedTheOldestEditCountsAsChanged)
+{
+    CreatePagedTerrain();
+    CreateChannel(); // another terrain, far from the reach
+    const auto* channel = m_World.GetComponent<Components::Terrain>(m_Terrain);
+    auto* farTerrain =
+        TerrainService::Get().GetTerrainData({channel->TerrainDataHandle, channel->TerrainDataGeneration});
+    ASSERT_NE(farTerrain, nullptr);
+    ASSERT_TRUE(StreamWithCameraAt(-1000.0f));
+    GameEngine::SplineRecipes::ConformGroundWatch behind;
+    GameEngine::SplineRecipes::ConformGroundWatch current;
+    const uint64_t before = Read(behind);
+    const uint64_t currentBefore = Read(current);
+    // A build on finest pages: from here only an edit moves the revision.
+    behind.RecordBuild(GameEngine::SplineRecipes::ConformMissTally{});
+    current.RecordBuild(GameEngine::SplineRecipes::ConformMissTally{});
+
+    GameEngine::TerrainECS::PagedTerrainRequest& request = m_Paged.Request;
+    request.Overlay = std::make_shared<GameEngine::PageStreaming::HeightPageLayer>(
+        1u, GameEngine::PageStreaming::BuildPageStoreLevels(request.Shape.SamplesX, request.Shape.SamplesZ));
+    const auto probeX = static_cast<uint32_t>(kProbeX); // samples, 1 m apart
+    const auto probeZ = static_cast<uint32_t>(kProbeZ);
+    request.OverlayChanged = {probeX, probeZ, probeX + 9u, probeZ + 9u};
+    request.OverlayChangedSince = request.OverlayVersion;
+    ++request.OverlayVersion;
+    ASSERT_TRUE(StreamWithCameraAt(-1000.0f));
+    const uint64_t edited = Read(current);
+    ASSERT_NE(edited, currentBefore) << "the edit under the run did not reach it";
+    for (int count = 0; count < 1100; ++count) // more than the feed keeps
+    {
+        farTerrain->MarkRegionDirty(0, 0, 8, 8);
+        ASSERT_EQ(Read(current), edited) << "a far edit reached the run";
+    }
+    EXPECT_NE(Read(behind), before) << "the run missed the edit under it";
+}
+
 // The pages a build fetches land before the controller reads the revision it marks built: a build that read finest
 // pages leaves the revision where it was, so the next frame does not rebuild.
 TEST_F(PagedGroundWatch, ABuildThatOnlyClearsTheCoarseReadLeavesTheRevision)
@@ -1128,6 +1173,50 @@ TEST_F(PagedGroundWatch, ABuildThatOnlyClearsTheCoarseReadLeavesTheRevision)
     const uint64_t built = Read(watch);
     EXPECT_EQ(built, before) << "the pages the build read moved the revision it is marked built at";
     EXPECT_EQ(Read(watch), built);
+}
+
+// A worker makes the pieces for many frames, and pages land in the reach in that time.
+TEST_F(PagedGroundWatch, ABuildOnFinestHeightsStandsWhenOnlyPagesLandedWhileItWasMade)
+{
+    using GameEngine::SplineRecipes::ConformMissTally;
+    CreatePagedTerrain();
+    ASSERT_TRUE(StreamWithCameraAt(-1000.0f));
+    GameEngine::SplineRecipes::ConformGroundWatch watch;
+    const uint64_t read = Read(watch);
+    ASSERT_TRUE(StreamWithCameraAt(0.0f));
+    const uint64_t landed = Read(watch);
+    ASSERT_NE(landed, read) << "no page landed in the reach: the case is void";
+
+    ConformMissTally coarse;
+    coarse.CoarseHeights = 1u;
+    watch.RecordBuild(coarse);
+    EXPECT_FALSE(watch.StandsSince(read)) << "a build that read a coarse height missed the page that landed";
+    watch.RecordBuild(ConformMissTally{});
+    EXPECT_TRUE(watch.StandsSince(read));
+
+    m_World.GetComponentForWrite<Components::WorldTransform>(m_Terrain)->Position.Y += 1.0;
+    ASSERT_NE(Read(watch), landed);
+    EXPECT_FALSE(watch.StandsSince(read)) << "the ground moved while the pieces were made";
+}
+
+// The build before it read finest heights, so the watch did not follow the pages.
+TEST_F(PagedGroundWatch, ACoarseBuildAfterAFinestOneSeesThePageThatLandedWhileItWasMade)
+{
+    using GameEngine::SplineRecipes::ConformMissTally;
+    CreatePagedTerrain();
+    ASSERT_TRUE(StreamWithCameraAt(-1000.0f));
+    GameEngine::SplineRecipes::ConformGroundWatch watch;
+    (void)Read(watch);
+    watch.RecordBuild(ConformMissTally{});
+
+    const uint64_t read = Read(watch);
+    watch.BeginBuild();
+    ASSERT_TRUE(StreamWithCameraAt(0.0f));
+    (void)Read(watch);
+    ConformMissTally coarse;
+    coarse.CoarseHeights = 1u;
+    watch.RecordBuild(coarse);
+    EXPECT_FALSE(watch.StandsSince(read)) << "the page that landed is lost";
 }
 
 // The fill composes the ground of the terrain the height query answers for, the first one placed

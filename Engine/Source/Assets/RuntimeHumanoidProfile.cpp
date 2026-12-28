@@ -6,9 +6,8 @@ namespace GameEngine
 {
 GUID ResolveRuntimeHumanoidProfile(AssetManager& assets)
 {
-    const auto source = assets.GetSourceRoot(kAssetSourceAliasEditor).empty()
-                            ? kAssetSourceAliasProject
-                            : kAssetSourceAliasEditor;
+    const auto source =
+        assets.IsSourceMounted(kAssetSourceAliasEditor) ? kAssetSourceAliasEditor : kAssetSourceAliasProject;
     return assets.ResolveAssetGuid(kRuntimeHumanoidProfilePath, source);
 }
 

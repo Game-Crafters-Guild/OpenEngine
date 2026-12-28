@@ -116,9 +116,11 @@ written rooted (`nature-pack:/Shaders/custom.shaderpkg`) or with a leading `Asse
 A prefixed name never falls back to another source: an unknown alias or an absent file
 is reported as a missing shader.
 
-Absolute paths are used as given. A deployment with no `editor` mount (unit tests and
-packaged games, which fuse the engine shaders into the project mount) resolves bare
-names project-first.
+Absolute paths are used as given. A deployment with no `editor` mount (an exported game,
+which ships the engine shaders with its own content) resolves bare names in the
+project mount only, loose or in the packed game file. The Editor, the Player, and an
+exported game give a bare name the same meaning. A name found nowhere logs one warning
+that names the path it looked at and the `project:` spelling of a game's own file.
 
 An export ships a prefixed `.shaderpkg` through the build manifest, from the source the
 prefix names. Bare names ship with the engine `Shaders` folder, which the export copies whole.
@@ -229,13 +231,13 @@ Skipping a stage and gating an input:
   output no running stage reads while it is skipped.
 - `optionalInputs` (array of input binding names): when the reference of one of these inputs
   does not resolve this frame, its binding samples the engine's black texture and the stage
-  still runs. Without it, an input that does not resolve skips the stage. `BloomThreshold`
-  lists `uSampleDelta`, which reads `View.BloomSampleDelta`: the engine publishes it only for a
-  multisampled view with bloom on.
+  still runs. Without it, an input that does not resolve skips the stage. `ComputeShader`
+  passes take the same field. `BloomThreshold` lists `uSampleDelta`, which reads
+  `View.BloomSampleDelta`: the engine publishes it only for a multisampled view with bloom on.
 - `inputGates` (object, input binding to a post-process settings gate such as
   `bloomScatteringActive`): while the gate reads inactive, this stage neither resolves nor
   reads that input and its binding samples the engine's black texture. A skipped stage
-  upstream that passes its input through can still allocate that input (#2158). The key must
+  upstream that passes its input through can still allocate that input. The key must
   be one of the stage's `inputs` and the value the name
   of a computed `*Active` gate (not a value field such as `bloomOctaves`); the compiler warns
   otherwise. The stage itself still runs. Combine it with `skipWhen` to skip the whole stage.
@@ -277,7 +279,10 @@ Notes / limitations:
 - An access mode of `StorageWrite` or `UAV` makes the dispatch write the binding, and any other value makes it a read; the match ignores case. `StorageReadWrite` reads and writes a buffer, but makes an image a read: mark an image the kernel stores into `StorageWrite`. The node reads `textureUsages` in place of `inputUsages` only when the pass has no `inputUsages`.
 - `uniformWrites` maps a buffer binding to `{ "u32x4": [a, b, c, d] }`: the dispatch fills that buffer with the four values, which counts as its write.
 - When the shader declares a push-constant block, the pass pushes it before each dispatch. A member that nothing sets reads zero.
-- `shaderPkgFallbacks` (optional) lists the same kernel packaged at smaller workgroups, largest first. The node runs the first package, of `shaderPkg` and these, whose workgroup the device can run. A phone's WebGPU allows 256 invocations per workgroup, and a desktop GPU allows 1024. The last package runs regardless. Every package must write the same output for the same `dispatch`. The shipped graphs list `Shaders/cluster_depth_minmax_t16.shaderpkg` and `_t8` after the 32 x 32 depth min/max kernel.
+- `dispatch` takes a number or an expression for each of `x`, `y` and `z`. An expression can read `renderWidth` and `renderHeight`, and `targetWidth` and `targetHeight`, the extent of the pass's `targetTexture`. A fractional result rounds up. `{ "x": "targetWidth / 8", "y": "targetHeight / 8" }` runs one 8 x 8 workgroup for each 8 x 8 block of the target, as the shipped `BloomThreshold` does.
+- `optionalInputs` works as on `FullscreenShader`: an unresolved input in the list samples the engine's black texture, and the dispatch still runs.
+- `asyncCompute` (default `true`): a dispatch of more than one workgroup asks for the compute queue. The render graph runs it there only when graphics work that does not read it can run beside it. `false` keeps the dispatch on the graphics queue. Set `false` on a short pass when the graphics work beside it is small, as the shipped `BloomThreshold` and `ScatteringThreshold` do: for them, the compute queue adds submissions to each frame and overlaps little work.
+- `shaderPkgFallbacks` (optional) lists the same kernel packaged at smaller workgroups, largest first. The node runs the first package, of `shaderPkg` and these, whose workgroup the device can run. A phone's WebGPU allows 256 invocations per workgroup, and a desktop GPU allows 1024. The last package runs regardless. Every package must exist and write the same output for the same `dispatch`: the compiler rejects a pipeline whose fallback cannot be loaded or is not a compute program. The shipped graphs list `Shaders/cluster_depth_minmax_t16.shaderpkg` and `_t8` after the 32 x 32 depth min/max kernel.
 
 ### `CpuTextureInput`
 
@@ -313,7 +318,10 @@ its texture under `output` and its fixed metadata block under `parameters`, so a
 - `Declare(instance, ctx)` for frame-wide work, or `DeclareForView(ViewDeclare&)` for per-view work
 
 2) **Register it** through the frame spine:
-- `renderServices.Spine().RegisterPipelineNodeType("MyNodeType", factory, perView)`
+- `renderServices.Spine().RegisterPipelineNodeType("MyNodeType", factory, perView, programKind)`
+- `programKind` is optional. A type whose pass names a program in `"shaderPkg"` passes that program's kind
+  (`RenderPipelineProgramKind::VertexAndFragment` or `Compute`). The compiler then rejects a pass of the
+  type that names no program or a program of the other kind. Without it the program is not checked.
 - The pipeline compiler does not know which fields of a type registered this way name resources.
   It counts a pass of the type as writing every resource name in the pass's entry, so a pass that
   reads the type's output is not rejected as a read of a resource that no pass writes.

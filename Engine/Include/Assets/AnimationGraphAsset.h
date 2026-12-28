@@ -1,10 +1,9 @@
 #pragma once
 
 #include "AssetCore/Asset.h"
+#include "FileSystem/SharedFileRead.h"
 
 #include <filesystem>
-#include <fstream>
-#include <sstream>
 #include <string>
 
 #include <nlohmann/json.hpp>
@@ -20,14 +19,13 @@ public:
     AnimationGraphAsset(const GUID& guid, const std::filesystem::path& path)
         : Asset(guid, AssetType::AnimationGraph, path) {}
 
+    // Reads the game's packed content first, else the disk (ReadFileTextShared).
     bool Load() override
     {
-        std::ifstream file(GetPath());
-        if (!file.is_open())
+        String text;
+        if (!ReadFileTextShared(GetPath(), text))
             return false;
-        std::stringstream ss;
-        ss << file.rdbuf();
-        return ParseJson(ss.str());
+        return ParseJson(text);
     }
 
     bool LoadFromData(std::span<const uint8> data) override

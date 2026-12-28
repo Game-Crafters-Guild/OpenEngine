@@ -9,6 +9,8 @@
 namespace GameEngine::Ocean
 {
 
+class OceanRenderFeature;
+
 // Per-view pipeline node for the ocean. Ensures the OceanRenderFeature and its
 // forward contributor exist; from the FFT phase onward it also schedules the
 // wave-simulation compute passes. The actual surface draw is injected into the
@@ -54,6 +56,10 @@ private:
     ::GameEngine::Rendering::RenderGraph::RGTexture SurfaceSceneDepth(Engine::Renderer::Pipeline::ViewDeclare& d);
     // Asks for the copies before and after the surface pass. Both use one pipeline of the same content.
     void RequestDepthCopyPipelines(::GameEngine::Rendering::IDevice& device, uint32_t depthSampleCount);
+    // Whether a view with `camera` draws the underwater look: a submerged one does, and a dry one with an
+    // underwater portal on screen. Fills m_PortalData for the camera.
+    bool DrawsUnderwaterLook(const OceanRenderFeature& feature, const ::GameEngine::Rendering::CameraData& camera,
+                             bool submerged);
 };
 
 } // namespace GameEngine::Ocean

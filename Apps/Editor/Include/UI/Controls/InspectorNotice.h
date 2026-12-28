@@ -44,7 +44,12 @@ public:
     // Shows the action button with `label` and `tooltip`; a click calls `onInvoke`.
     void SetAction(const std::string& label, const std::string& tooltip, std::function<void()> onInvoke);
 
-    // Shows a second action button after the first, with `label` and `tooltip`; a click calls `onInvoke`.
+    // Makes the action button active or inactive. An inactive button keeps its place, its label and the
+    // inactive look of a button, and a click on it calls nothing.
+    void SetActionEnabled(bool enabled);
+
+    // Shows a second action button after the first, with `label` and `tooltip`; a click calls `onInvoke`. An empty
+    // `label` hides the button.
     void SetSecondAction(const std::string& label, const std::string& tooltip, std::function<void()> onInvoke);
 
     // Shows the Dismiss button, after the action, with `tooltip`; a click calls `onDismiss`. The owner

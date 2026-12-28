@@ -28,7 +28,8 @@ public:
     VideoPlayer();
     ~VideoPlayer();
 
-    // Load a video file. Returns false if the path is invalid or format unsupported.
+    // Load the video file at `path`, UTF-8 text. The mounted content is asked first: a clip in the packed game file is
+    // read from it by range, any other clip from the disk. Returns false if the path is invalid or format unsupported.
     // Synchronous: opens the container and starts the decode thread before returning.
     bool Load(const std::string& path);
     // Stop decoding (joining the decode thread) and release the source.
@@ -49,7 +50,8 @@ public:
     float GetPlaybackSpeed() const;
 
     float GetDuration() const;   // seconds; 0 if not loaded
-    // Presentation time of the most recently published frame, in seconds.
+    // Playback position, in seconds. macOS gives the player's clock (once the clip ended, where it ended), not the time
+    // of the shown frame; FFmpeg gives the time of the most recently published frame, or a Seek's target until then.
     float GetCurrentTime() const;
     void Seek(float timeSeconds);
 

@@ -40,7 +40,8 @@ void ReleaseSkeletonRuntime(Components::SkeletonRef& skeleton);
 /// type, so both go through this one.
 void ReleaseAnimatorRuntime(Components::Animator& animator);
 
-/// Registers the above as World OnRemove hooks. Every world that can
+/// Registers the above as World OnRemove hooks, and the playback hooks: the release of a part on its
+/// AnimatorRef's removal and the capture of its clip times (Playback::CaptureTimes). Every world that can
 /// provision these resources needs this — the primary world and the thumbnail
 /// and preview worlds alike, which draw their instances from the same shared
 /// GPUScene, SkeletonStore, AnimationGraphStore and AnimationEventCollectorStore.

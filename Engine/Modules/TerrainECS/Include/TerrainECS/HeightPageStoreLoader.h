@@ -41,8 +41,8 @@ struct HeightPageStoreLocation
 /// The open height store of each heightmap a paged terrain asks for. In the editor a missing store
 /// is cooked by a job on the engine pool's blocking threads (logged at its start and its end with the
 /// size and the time); until it is open, Store answers null and the terrain keeps its texture. In the
-/// Player the packaged container is opened once; a heightmap without one pages its decoded samples for
-/// the session. Main thread, except the cook jobs, which hand their store over under a lock.
+/// Player the packaged container is opened once. A heightmap whose cook failed, or without a container, pages its
+/// decoded samples for the session. Main thread, except the cook jobs, which hand their store over under a lock.
 class HeightPageStoreLoader
 {
 public:
@@ -63,8 +63,12 @@ public:
                                                                 std::string_view terrain);
 
     /// True when heightmap `asset`, asked for through Store, opens no store this session: a format the
-    /// loader does not cook (a PNG), no packaged container, or no location. Its terrain then pages its decoded samples.
+    /// loader does not cook (a PNG), a cook that failed, no packaged container, or no location. Its terrain then
+    /// pages its decoded samples.
     bool NeverOpensStore(const GUID& asset) const;
+
+    /// True while a job cooks the store of heightmap `asset`, or waits to do so.
+    bool IsCooking(const GUID& asset) const;
 
     /// A cook in progress: the terrain that asked for it and the share of its source rows read
     /// (0 to 1; each row is read twice, HeightCookProgress).
@@ -77,7 +81,7 @@ public:
     /// The cooks in progress into `out` (cleared first), by terrain name. Empty in the Player.
     void CookStatuses(std::vector<CookStatus>& out) const;
 
-    /// A store a cook job opened, handed to the main thread.
+    /// What a cook job hands to the main thread: its open store, or a null reader when the cook failed.
     struct Cooked
     {
         GUID Asset;

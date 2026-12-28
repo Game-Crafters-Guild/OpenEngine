@@ -10,8 +10,10 @@
 #include <array>
 #include <cstdint>
 #include <span>
+#include <vector>
 
 #include "CBTTerrain/CBTLayout.h"
+#include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/DeviceFrameCounter.h"
 #include "Rendering/Core/Handle.h"
 
@@ -60,6 +62,9 @@ class CBTResources
     // (IDevice::DescriptorWriteNeedsRetiredSet), each frame slot has its own copy, and a frame binds the copy it writes.
     Rendering::DescriptorSetHandle GetDescriptorSet(uint32_t frameCounter, uint32_t kernelIndex = 0) const;
     Rendering::BufferHandle GetBuffer(CBTBinding binding) const;
+    // The update reuses one batch between kernels. Its handles follow the storage buffers, including
+    // the replacement visible-index buffer when a new cull view needs another stream.
+    const std::vector<Rendering::ResourceBarrier>& GetDataBarriers() const { return m_DataBarriers; }
 
     // Byte size of a storage buffer (binding). 0 for an out-of-range binding. Used to
     // bound debug readbacks against the source.
@@ -227,6 +232,7 @@ class CBTResources
     Rendering::BufferHandle CreateHeightChain(uint32_t words);
     bool CreateNormalChain(uint32_t width, uint32_t height, uint32_t mips);
     void DestroyNormalChain();
+    void RebuildDataBarriers();
     void WriteDescriptorSet();
     uint32_t SetsPerFrame() const;
     // The m_Bound* entry that frame `frameCounter` writes.
@@ -251,6 +257,7 @@ class CBTResources
     // The smallest stream count whose allocation failed; 0 when none failed since Initialize.
     uint32_t m_RefusedCullViewStreams = 0u;
     std::array<Rendering::BufferHandle, kCBTBindingCount> m_Buffers{};
+    std::vector<Rendering::ResourceBarrier> m_DataBarriers;
     Rendering::BufferHandle m_IdentityIndexBuffer{};
     Rendering::BufferHandle m_DrawCountBuffer{};
     Rendering::BufferHandle m_FrameParams{};       // UBO ring (binding 14)

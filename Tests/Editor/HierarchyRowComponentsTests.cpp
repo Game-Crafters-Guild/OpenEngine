@@ -1,5 +1,5 @@
-// The Hierarchy rebuilds every row for a component a row shows or a written order, and no row for
-// a switch on or off, a Scene View eye or an order that a chunk move only stamped.
+// Which changes of an entity's components change its Hierarchy row: a component a row shows and a written order do,
+// a switch on or off, a Scene View eye and an order that a chunk move only stamped do not.
 
 #include <gtest/gtest.h>
 
@@ -16,6 +16,7 @@
 #include "Editor/Hierarchy/HierarchyDataProvider.h"
 #include "Editor/Hierarchy/HierarchyEntity/HierarchyEntityDecode.h"
 #include "PhysicsECS/Components/PhysicsWorldSettingsComponent.h"
+#include "UI/Controls/TreeView.h"
 
 #include <cstdint>
 #include <cstring>
@@ -36,7 +37,6 @@ using GameEngine::ECS::World;
 
 constexpr int kRoots = 100;
 constexpr int kChildrenPerRoot = 3;
-// More runtime-only entities than HierarchyDataProvider::kIncrementalDeltaMax.
 constexpr int kGenerated = 600;
 
 EntityHandle MakeNode(World& world, const std::string& name, std::int32_t order, EntityHandle parent = {})
@@ -54,29 +54,6 @@ EntityHandle MakeNode(World& world, const std::string& name, std::int32_t order,
     return entity;
 }
 
-// The entities a Changed<HierarchyOrder> scan reports since `gate`, as the Hierarchy panel's scan
-// reads them, and how many of those the provider finds moved. Advances `gate`.
-struct OrderScan
-{
-    std::size_t Reported = 0;
-    std::size_t Moved = 0;
-};
-
-OrderScan ScanOrders(World& world, const HierarchyDataProvider& rows, GameEngine::ECS::ChangeGate& gate)
-{
-    const std::uint64_t entry = world.GetGlobalSystemVersion();
-    OrderScan result;
-    auto scan = world.Query<GameEngine::ECS::Read<HierarchyOrder>>();
-    scan.IncludeDisabled();
-    scan.Changed<HierarchyOrder>(gate);
-    scan.Each([&result, &rows](EntityHandle e, const HierarchyOrder&)
-              {
-        ++result.Reported;
-        result.Moved += rows.OrderMoved(e) ? 1 : 0; });
-    gate.LastRunVersion = entry;
-    return result;
-}
-
 // 100 roots with three children each, listed by a provider built once. With `generated` above 0, also
 // one physics-settings entity and `generated` runtime-only entities, which the Hierarchy does not list.
 struct UnitsScene
@@ -86,6 +63,7 @@ struct UnitsScene
     std::vector<EntityHandle> Roots;
     std::vector<EntityHandle> Generated;
     HierarchyDataProvider Rows{&World};
+    GameEngine::TreeView Tree;
 
     explicit UnitsScene(int generated = 0)
     {
@@ -106,45 +84,46 @@ struct UnitsScene
         Pass.Update(World, 0.0f);
         Rows.Rebuild();
     }
+
+    HierarchyDataProvider::SyncResult Sync() { return Rows.Sync(Tree); }
 };
 } // namespace
 
-// A unit switched off, the next frame's derived state on its parts, and the unit switched on again:
-// no step asks for a rebuild, and the diff marks no row. The rows whose state moved are the row
-// activity's to repaint.
-TEST(HierarchyRowComponentsTests, ASwitchOffAndOnAsksForNoRebuildAndMarksNoRow)
+// A unit switched off, the next frame's derived state on its parts, and the unit switched on again: no step changes or
+// marks a row. The rows whose state moved are the row activity's to repaint. The moves stamp the order column too.
+TEST(HierarchyRowComponentsTests, ASwitchOffAndOnChangesAndMarksNoRow)
 {
     UnitsScene scene;
     const std::uint64_t marked = scene.Rows.GetChangeVersion();
     Entity unit(&scene.World, scene.Roots[10]);
 
-    std::vector<HierarchyDataProvider::DiffOutcome> steps;
+    std::vector<HierarchyDataProvider::SyncResult> steps;
     unit.SetEnabled(false);
-    steps.push_back(scene.Rows.ApplyIdentityDiff());
+    steps.push_back(scene.Sync());
     scene.Pass.Update(scene.World, 0.0f);
-    steps.push_back(scene.Rows.ApplyIdentityDiff());
+    steps.push_back(scene.Sync());
     unit.SetEnabled(true);
-    steps.push_back(scene.Rows.ApplyIdentityDiff());
+    steps.push_back(scene.Sync());
     scene.Pass.Update(scene.World, 0.0f);
-    steps.push_back(scene.Rows.ApplyIdentityDiff());
+    steps.push_back(scene.Sync());
 
     for (std::size_t step = 0; step < steps.size(); ++step)
     {
-        EXPECT_FALSE(steps[step].AnyMembershipChange) << "step " << step;
-        EXPECT_FALSE(steps[step].AsksForRebuild()) << "step " << step << " asks for a rebuild";
+        EXPECT_GT(steps[step].RowsCompared, 0u) << "step " << step << " moved no row, so this test is vacuous";
+        EXPECT_FALSE(steps[step].AnyRowDiffers()) << "step " << step;
     }
-    EXPECT_EQ(scene.Rows.GetChangeVersion(), marked) << "the diff marked rows";
+    EXPECT_EQ(scene.Rows.GetChangeVersion(), marked) << "a sync marked rows";
 }
 
-// Hiding a unit in the Scene View, with the derived state on its parts, asks for no rebuild either.
-TEST(HierarchyRowComponentsTests, HidingInTheSceneViewAsksForNoRebuild)
+// Hiding a unit in the Scene View, with the derived state on its parts, changes no row either.
+TEST(HierarchyRowComponentsTests, HidingInTheSceneViewChangesNoRow)
 {
     UnitsScene scene;
     scene.World.AddComponentImmediate(scene.Roots[3], GameEngine::Components::SceneViewHidden{});
     for (const EntityHandle child : scene.Rows.ChildrenOf(scene.Roots[3]))
         scene.World.AddComponentImmediate(child, GameEngine::Components::SceneViewHiddenInHierarchy{});
 
-    EXPECT_FALSE(scene.Rows.ApplyIdentityDiff().AsksForRebuild());
+    EXPECT_FALSE(scene.Sync().AnyRowDiffers());
 }
 
 // A row with no name shows "Entity" and the handle text, the label the inspector and the entity picker use.
@@ -192,77 +171,60 @@ TEST(HierarchyRowComponentsTests, RowsWithNoNameSortByIndexInTheNameModes)
     }
 }
 
-// A unit switched off among entities the Hierarchy does not list, then one of those destroyed: no
-// step reads a row as created or destroyed, so no step falls back to a rebuild.
-TEST(HierarchyRowComponentsTests, ASwitchAmongUnlistedEntitiesChangesNoRows)
+// A unit switched off among entities the Hierarchy does not list, then one of those destroyed: no step reads one of
+// them as a row that came or went.
+TEST(HierarchyRowComponentsTests, AChangeAmongUnlistedEntitiesChangesNoRows)
 {
     UnitsScene scene(kGenerated);
     Entity(&scene.World, scene.Roots[10]).SetEnabled(false);
-    const HierarchyDataProvider::DiffOutcome off = scene.Rows.ApplyIdentityDiff();
-    EXPECT_FALSE(off.Escalate) << "the switch escalated to a rebuild";
-    EXPECT_FALSE(off.AnyMembershipChange) << "the unlisted entities read as created";
+    EXPECT_FALSE(scene.Sync().AnyRowDiffers()) << "the unlisted entities read as created";
 
     scene.World.DestroyEntityImmediate(scene.Generated.front());
-    const HierarchyDataProvider::DiffOutcome destroyed = scene.Rows.ApplyIdentityDiff();
-    EXPECT_FALSE(destroyed.AnyMembershipChange) << "an unlisted entity read as a row";
-    EXPECT_FALSE(destroyed.AnyDestroyed);
+    EXPECT_FALSE(scene.Sync().AnyRowDiffers()) << "an unlisted entity read as a row";
 }
 
-// An entity the Hierarchy does not list gets a row when it loses the component that hides it.
+// An entity the Hierarchy does not list gets a row when it loses the component that hides it, and loses the row
+// when it gets that component back.
 TEST(HierarchyRowComponentsTests, AnUnlistedEntityThatBecomesListedGetsARow)
 {
     UnitsScene scene(1);
     const int roots = scene.Rows.GetChildCount(HierarchyDataProvider::kRootId);
     scene.World.RemoveComponentImmediate<GameEngine::Components::RuntimeOnlyEntity>(scene.Generated.front());
-
-    EXPECT_TRUE(scene.Rows.ApplyIdentityDiff().AnyMembershipChange) << "the listed entity read as unchanged";
+    scene.World.AddComponentImmediate(scene.Generated.front(), Transform{});
+    EXPECT_EQ(scene.Sync().RowsAdded, 1u) << "the listed entity read as unchanged";
     EXPECT_EQ(scene.Rows.GetChildCount(HierarchyDataProvider::kRootId), roots + 1) << "the listed entity has no row";
+
+    scene.World.AddComponentImmediate(scene.Generated.front(), GameEngine::Components::RuntimeOnlyEntity{});
+    EXPECT_EQ(scene.Sync().RowsLost, 1u);
+    EXPECT_EQ(scene.Rows.GetChildCount(HierarchyDataProvider::kRootId), roots);
 }
 
-// A component a row can show, added to or removed from one unit, asks for a rebuild once, also
-// among entities the Hierarchy does not list.
-TEST(HierarchyRowComponentsTests, AComponentARowShowsAsksForARebuildOnce)
+// A component a row can show, added to or removed from one unit, changes that unit's row once and builds no other,
+// also among entities the Hierarchy does not list.
+TEST(HierarchyRowComponentsTests, AComponentARowShowsChangesThatRowOnce)
 {
     for (const int generated : {0, kGenerated})
     {
         SCOPED_TRACE("unlisted entities: " + std::to_string(generated));
         UnitsScene scene(generated);
         scene.World.AddComponentImmediate(scene.Roots[7], GameEngine::Components::Light{});
-        const HierarchyDataProvider::DiffOutcome added = scene.Rows.ApplyIdentityDiff();
-        EXPECT_TRUE(added.AsksForRebuild()) << "a Light added to a unit";
-        EXPECT_FALSE(added.AnyMembershipChange || added.Escalate) << "the Light read as a create";
-        EXPECT_FALSE(scene.Rows.ApplyIdentityDiff().AsksForRebuild()) << "the same Light asked twice";
+        const HierarchyDataProvider::SyncResult added = scene.Sync();
+        EXPECT_FALSE(added.Rebuilt) << "a Light added to a unit built every row";
+        EXPECT_EQ(added.RowsChanged, 1u);
+        EXPECT_FALSE(scene.Sync().AnyRowDiffers()) << "the same Light read twice";
 
         scene.World.RemoveComponentImmediate<GameEngine::Components::Light>(scene.Roots[7]);
-        EXPECT_TRUE(scene.Rows.ApplyIdentityDiff().AsksForRebuild()) << "the Light removed again";
+        EXPECT_EQ(scene.Sync().RowsChanged, 1u) << "the Light removed again";
     }
 }
 
-// More new units than the per-entity ops take in one batch ask for a rebuild.
-TEST(HierarchyRowComponentsTests, AMassCreateAsksForARebuild)
+// A written order moves its row among its siblings.
+TEST(HierarchyRowComponentsTests, AWrittenOrderMovesItsRow)
 {
     UnitsScene scene;
-    for (std::size_t unit = 0; unit <= HierarchyDataProvider::kIncrementalDeltaMax; ++unit)
-        MakeNode(scene.World, "Spawned" + std::to_string(unit), 0);
-
-    EXPECT_TRUE(scene.Rows.ApplyIdentityDiff().AsksForRebuild());
-}
-
-// Switching a unit off moves it and its parts to other chunks, which stamps their HierarchyOrder
-// column: the panel's order scan reports them, and the provider finds no order moved. A written
-// order is found moved.
-TEST(HierarchyRowComponentsTests, ASwitchReportsOrdersThatDidNotMove)
-{
-    UnitsScene scene;
-    GameEngine::ECS::ChangeGate gate;
-    ScanOrders(scene.World, scene.Rows, gate);
-
-    Entity(&scene.World, scene.Roots[10]).SetEnabled(false);
-    scene.Pass.Update(scene.World, 0.0f);
-    const OrderScan afterSwitch = ScanOrders(scene.World, scene.Rows, gate);
-    ASSERT_GT(afterSwitch.Reported, 0u) << "the switch stamped no order, so this test is vacuous";
-    EXPECT_EQ(afterSwitch.Moved, 0u) << afterSwitch.Moved << " of " << afterSwitch.Reported << " reported orders read as moved";
-
     scene.World.GetComponentForWrite<HierarchyOrder>(scene.Roots[20])->order = 500;
-    EXPECT_EQ(ScanOrders(scene.World, scene.Rows, gate).Moved, 1u) << "a written order was not found moved";
+
+    EXPECT_EQ(scene.Sync().RowsChanged, 1u);
+    EXPECT_EQ(scene.Rows.GetChildId(HierarchyDataProvider::kRootId, kRoots - 1),
+              GameEngine::Editor::EncodeHierarchyTreeId(scene.Roots[20]));
 }

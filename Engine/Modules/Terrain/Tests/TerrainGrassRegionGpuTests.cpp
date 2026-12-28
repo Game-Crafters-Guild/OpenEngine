@@ -231,7 +231,8 @@ protected:
 
     // heightmap: the unified height texture the placement reads; invalid = the flat ground field.
     Placement Place(bool card, bool controls, uint8 height, uint8 density, bool atlas = false,
-                    TextureHandle heightmap = {})
+                    TextureHandle heightmap = {}, float32 firstOverhang = 0.0f,
+                    uint32 cellRow = 0u, int32 rowCount = 1)
     {
         constexpr uint32 slots = 1024;
         auto field = Field(height, density);
@@ -261,21 +262,25 @@ protected:
         if (atlas)
             terrain.Flags = Terrain::kTerrainFlagAtlasBacked;
         TerrainGrassRenderFeature::GrassPlaceParamsGPU place{};
-        place.CellWindow[2] = place.CellWindow[3] = 1;
+        // A positive overhang clips the first terrain and exposes the one below it.
+        std::array rows{terrain, terrain};
+        rows[0].LatticeOverhangX = firstOverhang;
+        place.CellWindow[2] = 1;
+        place.CellWindow[3] = rowCount;
         place.CameraPos[3] = 1;
         std::vector<uint32> plan(kGrassCellPlanBytes / sizeof(uint32), 0);
-        GrassCellPlanGPU cell{slots, std::bit_cast<uint32>(1200.0f), kGrassCellValidBit, 0};
+        GrassCellPlanGPU cell{slots, std::bit_cast<uint32>(1200.0f), kGrassCellValidBit | cellRow, 0};
         std::memcpy(plan.data() + kGrassRingHistogramWords, &cell, sizeof(cell));
         GrassIndirectBlockGPU args{}; args.Capacity = slots;
         std::vector<Blade> blank(slots);
         // Bindings 0-3 and 6 (the placement set's buffers on the narrow arm).
         const std::array<BufferHandle,5> buffers = {
-            Buffer(&terrain, sizeof(terrain), BufferUsage::Storage),
+            Buffer(rows.data(), sizeof(rows), BufferUsage::Storage),
             Buffer(plan.data(), plan.size()*4, BufferUsage::Storage),
             Buffer(blank.data(), blank.size()*sizeof(Blade), BufferUsage::Storage),
             Buffer(&args, sizeof(args), BufferUsage::Storage),
             Buffer(&place, sizeof(place), BufferUsage::Uniform)};
-        const size_t sizes[] = {sizeof(terrain), plan.size()*4, blank.size()*sizeof(Blade), sizeof(args), sizeof(place)};
+        const size_t sizes[] = {sizeof(rows), plan.size()*4, blank.size()*sizeof(Blade), sizeof(args), sizeof(place)};
         for (uint32 i=0; i<4; ++i)
             Device->UpdateStorageBufferBinding(DescriptorSet, i, buffers[i], 0, sizes[i]);
         Device->UpdateBufferBinding(DescriptorSet, 6, buffers[4], 0, sizes[4]);
@@ -308,11 +313,11 @@ TEST_F(TerrainGrassRegionGpu, RecreatedUnifiedFieldRetriesWholeUploadAfterStagin
     auto field = Field(40, 90);
     ASSERT_TRUE(Uploader.UpdateUnified(*Feature, Handle, field));
     EXPECT_EQ(ReadMap(TerrainFieldMap::Unified,5,5), field.Pixels);
-    const auto uploaded = Feature->GetGrassPlacementContentEpoch();
+    const auto uploaded = Feature->ContentVersion();
     ASSERT_TRUE(Uploader.UpdateUnified(*Feature, Handle, field));
-    EXPECT_EQ(Feature->GetGrassPlacementContentEpoch(), uploaded);
+    EXPECT_EQ(Feature->ContentVersion(), uploaded);
     Feature->ReleaseFieldResources(TerrainField::GrassControl, Handle);
-    EXPECT_GT(Feature->GetGrassPlacementContentEpoch(), uploaded);
+    EXPECT_GT(Feature->ContentVersion(), uploaded);
     ASSERT_FALSE(field.Dirty);
     Device->RefuseGrassStaging = true;
     EXPECT_FALSE(Uploader.UpdateUnified(*Feature, Handle, field));
@@ -342,9 +347,9 @@ TEST_F(TerrainGrassRegionGpu, AtlasReadinessWaitsForCoarseAndEveryReassignedSlot
     ASSERT_TRUE(Uploader.UpdateAtlas(*Feature,Handle,tiled,geometry,rows,nullptr));
     const auto first = ReadMap(TerrainFieldMap::Atlas,7,7);
     EXPECT_EQ(first.front(),20);
-    const auto version = Feature->GetGrassPlacementContentEpoch();
+    const auto version = Feature->ContentVersion();
     ASSERT_TRUE(Uploader.UpdateAtlas(*Feature,Handle,tiled,geometry,rows,nullptr));
-    EXPECT_EQ(Feature->GetGrassPlacementContentEpoch(),version);
+    EXPECT_EQ(Feature->ContentVersion(),version);
     tiled.Tiles.clear();
     tile=std::make_unique<TerrainTileData>();
     tile->LodState=TileLodState::Full; tile->GrassField=Field(150,170);
@@ -462,6 +467,37 @@ TEST_F(TerrainGrassRegionGpu, ProductionPlacementKeepsNeutralSitesAndScalesCards
         EXPECT_EQ(Place(cards,false,255,255,true).Accepted,0u);
         EXPECT_EQ(Place(cards,true,255,255,true).Accepted,0u);
     }
+}
+
+TEST_F(TerrainGrassRegionGpu, EachBladeUsesTheFirstTerrainCoveringItsPosition)
+{
+    ASSERT_NO_FATAL_FAILURE(CompilePlacement());
+    // Both rows span [-8, 16]. The first row ends at 4 after its unused tile margin.
+    constexpr float32 overhang = 12.0f;
+    const auto placement = Place(false, false, 255, 255, false, {}, overhang, 0u, 2);
+    ASSERT_EQ(placement.Accepted, 1024u);
+    size_t first = 0;
+    for (const auto& blade : placement.Blades)
+    {
+        ASSERT_GT(blade.Height, 0.0f);
+        ASSERT_EQ(blade.Terrain, blade.X <= 4.0f ? 0u : 1u) << blade.X;
+        if (blade.Terrain == 0u)
+            ++first;
+    }
+    EXPECT_GT(first, 0u);
+    EXPECT_LT(first, placement.Blades.size());
+}
+
+TEST_F(TerrainGrassRegionGpu, AnInteriorCellOnTheSecondTerrainKeepsItsRow)
+{
+    ASSERT_NO_FATAL_FAILURE(CompilePlacement());
+    // Row 0 ends at -4, outside the cell [0, 8]. Row 1 covers the cell and its full margin [-8, 16].
+    constexpr float32 overhang = 20.0f;
+    const auto placement = Place(false, false, 255, 255, false, {}, overhang, 1u, 2);
+    ASSERT_EQ(placement.Accepted, 1024u);
+    ASSERT_EQ(placement.Blades.size(), placement.Accepted);
+    for (const auto& blade : placement.Blades)
+        ASSERT_EQ(blade.Terrain, 1u) << blade.X;
 }
 
 // A blade stands on the CPU height field: on a 33 x 33 lattice with a one-cell cliff every four

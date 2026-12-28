@@ -26,6 +26,7 @@ namespace GameEngine::Editor
 {
 class EditorChangeNotifications;
 class EditorModuleRegistries;
+class EditWindowScope;
 class UndoRedoService;
 
 struct HierarchyContextMenuContext
@@ -50,6 +51,9 @@ struct HierarchyCommandContext
     /// An element of the panel that ran the command. A command that opens a dialog attaches it to
     /// the root of this element's window, so the dialog covers the whole window.
     UIElement* DialogHost = nullptr;
+    /// Optional: the scope for a window that the command opens for TargetEntity; null when the entity is
+    /// gone. The scope closes the window when another scene opens. Ask for it when the window opens.
+    std::function<EditWindowScope*()> EditWindows;
 
     std::function<void(ECS::EntityHandle)> SelectEntity;
     std::function<void(ECS::EntityHandle)> NotifyEntityCreated;

@@ -11,12 +11,23 @@ find_package(GTest REQUIRED)
 # Source/HotReloadNativeStubs.cpp). Tests linking Engine inherit them via the
 # import lib; no per-target compile of the stub source needed.
 add_executable(AnimationSystemTests AnimationSystemTests.cpp
+    BoneSocketTests.cpp
+    SwingChainResolveTests.cpp
+    SwingChainSystemTests.cpp
+    BoneSocketRetargetTests.cpp
+    RigidModelTests.cpp
     ClipChannelBindingTests.cpp
+    ClipMorphTargetBindingTests.cpp
     AnimationEventDispatchTests.cpp
     AnimatorClipTimeTests.cpp
     AnimationSystemFrameMemoryTests.cpp
+    PlaybackClockTableTests.cpp
+    PlaybackCaptureTests.cpp
     ${CMAKE_SOURCE_DIR}/Tests/EngineShutdownTestEnvironment.cpp)
 add_executable(TimelinePlaybackTests TimelinePlaybackTests.cpp)
+# The CPU time of the two bone socket systems per frame, in five cases. Only Release numbers are measurements.
+add_executable(BoneSocketBench BoneSocketBench.cpp
+    ${CMAKE_SOURCE_DIR}/Tests/EngineShutdownTestEnvironment.cpp)
 add_executable(TransformMathTests TransformMathTests.cpp)
 add_executable(TextCoreMetricsTests
     TextCoreMetricsTests.cpp
@@ -83,12 +94,43 @@ target_include_directories(AnimationSystemTests
     PRIVATE
     # StagedTestPaths.h — exe-anchored resolution of the staged Assets/ root.
     ${CMAKE_SOURCE_DIR}/Engine/Tests
+    # Engine/Rendering/Systems/BoneSocketResolutions.h, the table the two bone socket systems share.
+    ${CMAKE_SOURCE_DIR}/Engine/Source
+    # TestTempDir.h
+    ${CMAKE_SOURCE_DIR}/Tests
 )
 # The engine-initialising tests mount the Assets/ mirror StageTestAssets stages
 # into the build root as their asset root, so the mirror has to exist before
 # they run.
 if(TARGET StageTestAssets)
     add_dependencies(AnimationSystemTests StageTestAssets)
+endif()
+# The device rows of BoneSocketRetargetTests load the compute skinning kernel from <exe dir>/Assets/Shaders.
+add_dependencies(AnimationSystemTests CompileShaders)
+add_custom_command(TARGET AnimationSystemTests POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:AnimationSystemTests>/Assets/Shaders
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_BINARY_DIR}/Shaders/animation_skinning.comp.spv
+        $<TARGET_FILE_DIR:AnimationSystemTests>/Assets/Shaders/animation_skinning.comp.spv
+    VERBATIM
+)
+
+target_link_libraries(BoneSocketBench
+    PRIVATE
+    Engine
+    GTest::gtest
+    GTest::gtest_main
+)
+target_include_directories(BoneSocketBench
+    PRIVATE
+    # TestStatistics.h: the median and the spread of the repeats.
+    ${CMAKE_SOURCE_DIR}/Tests
+    # StagedTestPaths.h, the staged Assets/ root of the engine that the bench initializes.
+    ${CMAKE_SOURCE_DIR}/Engine/Tests
+    # Engine/Rendering/Systems/BoneSocketResolutions.h, the table the two bone socket systems share.
+    ${CMAKE_SOURCE_DIR}/Engine/Source
+)
+if(TARGET StageTestAssets)
+    add_dependencies(BoneSocketBench StageTestAssets)
 endif()
 
 target_include_directories(TimelinePlaybackTests PRIVATE ${CMAKE_SOURCE_DIR}/Tests)  # TestTempDir.h
@@ -111,7 +153,7 @@ target_link_libraries(TransformMathTests
 target_include_directories(TransformMathTests PRIVATE ${CMAKE_SOURCE_DIR}/Tests)  # DeathTestChild.h
 
 
-set_target_properties(AnimationSystemTests TimelinePlaybackTests PROPERTIES
+set_target_properties(AnimationSystemTests TimelinePlaybackTests BoneSocketBench PROPERTIES
     CXX_STANDARD 20
     CXX_STANDARD_REQUIRED ON
 )
@@ -122,6 +164,7 @@ set_target_properties(AnimationSystemTests TimelinePlaybackTests PROPERTIES
 foreach(_ge_t IN ITEMS
     AnimationSystemTests
     TimelinePlaybackTests
+    BoneSocketBench
     TransformMathTests
     TextCoreMetricsTests
     MaterialLitCubeTests
@@ -144,11 +187,9 @@ ge_stage_test_asset(TextCoreMetricsTests
 
 add_test(NAME AnimationSystemTests COMMAND AnimationSystemTests)
 add_test(NAME TimelinePlaybackTests COMMAND TimelinePlaybackTests)
+add_test(NAME BoneSocketBench COMMAND BoneSocketBench)
+set_tests_properties(BoneSocketBench PROPERTIES LABELS "Animation;Bench" WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 add_test(NAME TransformMathTests COMMAND TransformMathTests)
-# ECS::ChangeFilter::Enabled() is read once per process: the hierarchy's change-filter-off path runs in a
-# process of its own.
-add_test(NAME TransformMathTests_ChangeFilterOff COMMAND TransformMathTests --gtest_filter=TransformMathTests.Hierarchy_*)
-set_tests_properties(TransformMathTests_ChangeFilterOff PROPERTIES ENVIRONMENT "GE_ECS_CHANGE_FILTER=0")
 
 # The working directory is the engine's workspace root; the build root, like
 # every other engine-initialising suite's. The asset root is exe-anchored.

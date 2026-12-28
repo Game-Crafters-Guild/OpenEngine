@@ -11,7 +11,10 @@
 #include "Core/Engine.h"
 #include "ECSModules/Rendering/ClipStore.h"
 #include "ECSModules/Rendering/RenderingLoop.h"
+#include "ECSModules/Rendering/SkeletonStore.h"
 #include "ECSModules/Rendering/Systems/AnimationSystem.h"
+#include "Engine/Rendering/Playback/Playback.h"
+#include "Engine/Rendering/TimelinePlayback.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
 #include "Logger/Logger.h"
@@ -46,8 +49,9 @@ PendingMap& GetPendingPreviews()
 GUID SubtreeModelGuid(ECS::World& world, ECS::EntityHandle rootEntity)
 {
     std::vector<ECS::EntityHandle> subtree;
-    CollectEntitiesInSubtree(world, rootEntity, subtree);
-    return FindFirstModelGuidInSubtree(world, subtree);
+    Components::ParentRelationIndex parentIndex;
+    Engine::Renderer::CollectPoseSubtree(world, rootEntity, parentIndex, subtree);
+    return Engine::Renderer::FindInstanceModel(world, subtree);
 }
 
 // The Animation system runs only in Play; a preview that runs lets it run in edit mode too.
@@ -57,6 +61,19 @@ void UpdateAnimationEditModeAllowance()
     ECS::SystemManager* systems = loop ? loop->GetSystemManager() : nullptr;
     if (systems)
         systems->SetAllowedInEditMode<Engine::Renderer::AnimationSystem>(!GetActivePreviews().Empty());
+}
+
+// Puts the skeleton runtimes of `subtree` back in their bind pose, so the body and its sockets draw what they draw
+// before any preview. No producer writes a runtime whose clip is cleared, so without this the last pose stays.
+void ShowBindPose(ECS::World& world, const std::vector<ECS::EntityHandle>& subtree)
+{
+    auto& store = Engine::Renderer::SkeletonStore::Instance();
+    for (ECS::EntityHandle entity : subtree)
+    {
+        const auto* skeletonRef = world.GetComponent<Components::SkeletonRef>(entity);
+        if (skeletonRef && skeletonRef->runtimeId != 0)
+            store.ShowBindPose(skeletonRef->runtimeId);
+    }
 }
 
 } // namespace
@@ -76,7 +93,8 @@ AnimationPreviewManager::EnableResult AnimationPreviewManager::TryResolveAndEnab
         if (clipIndex != 0)
         {
             PreviewState entry{};
-            CollectEntitiesInSubtree(world, rootEntity, entry.subtree);
+            Components::ParentRelationIndex parentIndex;
+            Engine::Renderer::CollectPoseSubtree(world, rootEntity, parentIndex, entry.subtree);
 
             auto resolved = Engine::Renderer::ClipStore::Instance().Get(clipIndex);
             entry.clipIndex = clipIndex;
@@ -190,6 +208,7 @@ void AnimationPreviewManager::DisablePreview(ECS::World& world, ECS::EntityHandl
         return;
 
     ApplyAnimatorRestState(world, preview->subtree);
+    ShowBindPose(world, preview->subtree);
     previews.Erase(rootEntity);
 
     UpdateAnimationEditModeAllowance();
@@ -224,7 +243,7 @@ bool AnimationPreviewManager::SwitchClip(ECS::World& world, ECS::EntityHandle ro
     entry.clipGuid = clipGuid;
     entry.duration = resolved ? resolved->GetDuration() : 0.0f;
 
-    // Update ClipIndex and reset Time, but preserve existing Flags and Speed.
+    // Update ClipIndex and restart at 0, but preserve existing Flags and Speed.
     for (ECS::EntityHandle e : entry.subtree)
     {
         auto* anim = world.GetComponent<Components::AnimatorRef>(e);
@@ -232,10 +251,10 @@ bool AnimationPreviewManager::SwitchClip(ECS::World& world, ECS::EntityHandle ro
         if (!anim || !skel)
             continue;
 
-        Components::AnimatorRef updated = *anim;
+        Components::AnimatorRef updated = Engine::Renderer::Playback::Snapshot(world, e);
         updated.ClipIndex = clipIndex;
-        updated.Time = 0.0f;
-        world.AddComponentImmediate(e, updated);
+        updated.AnchorTime = 0.0f;
+        Engine::Renderer::Playback::Reanchor(world, e, updated);
     }
 
     return true;
@@ -255,12 +274,12 @@ void AnimationPreviewManager::SetPaused(ECS::World& world, ECS::EntityHandle roo
         if (!anim || !skel)
             continue;
 
-        Components::AnimatorRef updated = *anim;
+        Components::AnimatorRef updated = Engine::Renderer::Playback::Snapshot(world, e);
         if (paused)
             updated.Flags |= Components::AnimatorRef::kFlag_Paused;
         else
             updated.Flags &= ~Components::AnimatorRef::kFlag_Paused;
-        world.AddComponentImmediate(e, updated);
+        Engine::Renderer::Playback::Reanchor(world, e, updated);
     }
 }
 
@@ -300,9 +319,9 @@ void AnimationPreviewManager::SetTime(ECS::World& world, ECS::EntityHandle rootE
         if (!anim || !skel)
             continue;
 
-        Components::AnimatorRef updated = *anim;
-        updated.Time = time;
-        world.AddComponentImmediate(e, updated);
+        Components::AnimatorRef updated = Engine::Renderer::Playback::Snapshot(world, e);
+        updated.AnchorTime = time;
+        Engine::Renderer::Playback::Reanchor(world, e, updated);
     }
 }
 
@@ -324,7 +343,10 @@ void AnimationPreviewManager::DisableAllPreviews(ECS::World& world)
 {
     auto& previews = GetActivePreviews();
     for (auto& [key, entry] : previews)
+    {
         ApplyAnimatorRestState(world, entry.subtree);
+        ShowBindPose(world, entry.subtree);
+    }
 
     previews.Clear();
     GetPendingPreviews().Clear();

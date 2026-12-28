@@ -2,6 +2,7 @@
 #include "EditorContext.h"
 #include "UndoRedo/TodoCommands.h"
 #include "UndoRedo/UndoRedoService.h"
+#include "Editor/Settings/SettingsFiles.h"
 #include "Editor/Settings/SettingsStore.h"
 #include "Editor/EditorPaths.h"
 #include "Core/Engine.h"
@@ -31,6 +32,8 @@ namespace GameEngine {
 namespace {
 // The add field's hint, and the title the add button gives an entry when the field is empty.
 constexpr const char* kNewTodoTitle = "New todo item";
+
+constexpr const char* kFileName = "Todos.json";
 }
 
 TodoPanel::TodoPanel()
@@ -38,6 +41,12 @@ TodoPanel::TodoPanel()
 {
     BuildUI();
     m_CurrentWorkspaceRoot = std::filesystem::path();
+    m_RepairedSubscription = Editor::SettingsFiles::Repaired().Subscribe(
+        [this](const std::filesystem::path& file)
+        {
+            if (file == Editor::GetCurrentEditorProjectPaths().projectEditorRoot / kFileName)
+                Reload();
+        });
 }
 
 TodoPanel::~TodoPanel()
@@ -73,21 +82,20 @@ void TodoPanel::SetEditorContext(EditorContext* context)
     if (workspaceChanged || !newWorkspaceRoot.empty())
     {
         m_CurrentWorkspaceRoot = newWorkspaceRoot;
-        LoadTodos();
-        LoadRowHeight();
-        
-        if (GetOwnerManager())
-        {
-            PostAction([this]()
-            {
-                RebuildTodoRows();
-            });
-        }
-        else
-        {
-            RebuildTodoRows();
-        }
+        Reload();
     }
+}
+
+void TodoPanel::Reload()
+{
+    LoadTodos();
+    LoadRowHeight();
+    if (!GetOwnerManager())
+    {
+        RebuildTodoRows();
+        return;
+    }
+    PostAction([this]() { RebuildTodoRows(); });
 }
 
 void TodoPanel::OnPostLayout()
@@ -223,7 +231,7 @@ void TodoPanel::BuildUI()
         if (e.CurrentTarget != scrollViewPtr)
             return;
         
-        const bool primaryMod = Input::IsPrimaryShortcutModifier(e.Mods);        
+        const bool primaryMod = Input::IsPrimaryModifierHeld(e.Mods);        
         if (primaryMod && e.ScrollY != 0.0f)
         {
             const float step = 2.0f;
@@ -965,7 +973,7 @@ void TodoPanel::SaveTodos()
         return;
     }
     
-    auto todosPath = projectPaths.projectEditorRoot / "Todos.json";
+    auto todosPath = projectPaths.projectEditorRoot / kFileName;
     Editor::SettingsStore store(todosPath);
     
     nlohmann::json todosJson = nlohmann::json::array();
@@ -997,12 +1005,10 @@ void TodoPanel::LoadTodos()
     if (projectPaths.projectEditorRoot.empty())
         return;
     
-    auto todosPath = projectPaths.projectEditorRoot / "Todos.json";
+    auto todosPath = projectPaths.projectEditorRoot / kFileName;
     Editor::SettingsStore store(todosPath);
     
-    std::string err;
-    if (!store.Load(&err))
-        return;
+    (void)store.Load(); // a broken file gives the changes that wait for its repair
     
     if (store.Contains("nextId"))
     {
@@ -1049,7 +1055,7 @@ void TodoPanel::SaveRowHeight()
     if (projectPaths.projectEditorRoot.empty())
         return;
     
-    auto todosPath = projectPaths.projectEditorRoot / "Todos.json";
+    auto todosPath = projectPaths.projectEditorRoot / kFileName;
     Editor::SettingsStore store(todosPath);
     
     std::string err;
@@ -1069,12 +1075,10 @@ void TodoPanel::LoadRowHeight()
     if (projectPaths.projectEditorRoot.empty())
         return;
     
-    auto todosPath = projectPaths.projectEditorRoot / "Todos.json";
+    auto todosPath = projectPaths.projectEditorRoot / kFileName;
     Editor::SettingsStore store(todosPath);
     
-    std::string err;
-    if (!store.Load(&err))
-        return;
+    (void)store.Load();
     
     double rowHeight = 32.0;
     if (store.TryGetDouble("rowHeight", rowHeight))

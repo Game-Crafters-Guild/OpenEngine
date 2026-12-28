@@ -31,7 +31,7 @@ static void BuildScriptInspector(UIElement* root,
     // fixed top strip — don't duplicate it inside the scroll content.
 
     // Basic info: path and type on separate blocks so spacing can target the type line.
-    AddTextBlock(root, script->GetPath().string(), "inspector-asset-path");
+    InspectorUI::AddAssetPathRow(root, script->GetPath());
     AddTextBlock(root, "Type: Script", "inspector-asset-type-line");
 
     const std::filesystem::path scriptPath = script->GetPath();

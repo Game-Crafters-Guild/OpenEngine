@@ -1,6 +1,6 @@
 #include "EditorApplication/EditorApplication.h"
 #include "EditorPanelIds.h"
-#include "Panels/AssetViewPanel.h"
+#include "Panels/AssetView/AssetViewPanel.h"
 #include "UI/Layout/Docking.h"
 #include "UI/Controls/DockspaceElement.h"
 #include "UI/UIElement.h"

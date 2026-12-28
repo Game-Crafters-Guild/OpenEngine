@@ -39,6 +39,7 @@
 
 #include "HeldWorkers.h"
 #include "LatencyBudget.h"
+#include "LostWakeGuard.h"
 #include "TestPlatform.h"
 
 using namespace JobSystem;
@@ -229,83 +230,79 @@ TEST(BatchEnqueueTest, SizesRunAndConserveUnderMpmcMix)
 }
 
 /**
- * @brief With every worker parked (spin off, backstop 500 ms), one batch of
- * 200 makes exactly one caller-side claim. The F3 chain wakes every other
- * worker (the idle count reaches zero), and no task waits for a backstop.
+ * @brief With every worker parked (spin off), one batch of 200 makes exactly
+ * one caller-side claim, and the F3 chain wakes every other worker. A worker
+ * holds its first task until every worker has one. The backstop is longer than
+ * the hang guard, so only the chain can wake them.
  */
 TEST(BatchEnqueueTest, BatchWakeClaimsOneWorkerAndPropagatesToFullWidth)
 {
     constexpr size_t kWorkers = 8;
     constexpr size_t kTasks = 200;
 
-    // Declared before the pool: a queued job can still use it when an ASSERT returns early.
-    std::atomic<uint64_t> warm{0};
     WorkStealingThreadPool pool(kWorkers);
-    pool.SetSpinConfigForTest(0, 0);                 // no spinners: sleepers only
-    pool.SetSleepBackstopForTest(kStressBackstopUs); // a lost wake stalls until a backstop
+    pool.SetSpinConfigForTest(0, 0); // no spinners: sleepers only
+    pool.SetSleepBackstopForTest(kBackstopPastHangGuardUs);
     const LatencyBudget budget = ReadLatencyBudget();
 
-    // Cycle the workers once, then let all of them park.
-    CountingFn warmup[kWorkers];
-    for (auto& w : warmup) {
-        w = CountingFn{&warm};
-    }
-    pool.EnqueueWorkBatch(warmup, kWorkers);
-    ASSERT_TRUE(WaitUntil([&] { return warm.load() == kWorkers; }, std::chrono::seconds(5)));
-    ASSERT_TRUE(WaitUntil([&] { return pool.GetIdleCountForTests() == kWorkers; },
-                          std::chrono::seconds(5)))
+    // Every worker runs one task after the sets, so each parks on the long backstop.
+    HeldWorkers(pool).Release();
+    ASSERT_TRUE(HoldsBeforeHangGuard([&] { return pool.GetIdleCountForTests() == kWorkers; }))
         << "workers never parked; sleeping=" << pool.GetIdleCountForTests();
 
     struct WakeFn
     {
         SteadyClock::time_point PublishedAt{};
         std::atomic<long long>* MaxWaitUs = nullptr;
+        std::atomic<uint64_t>* Started = nullptr;
+        const std::atomic<bool>* Released = nullptr;
         std::atomic<uint64_t>* Completed = nullptr;
 
         void operator()() const
         {
             const long long waitedUs =
                 static_cast<long long>(ElapsedUs(PublishedAt, SteadyClock::now()));
+            // A task that starts after the release waited for the test thread and not for a wake.
             long long prev = MaxWaitUs->load(std::memory_order_relaxed);
-            while (waitedUs > prev &&
+            while (!Released->load() && waitedUs > prev &&
                    !MaxWaitUs->compare_exchange_weak(prev, waitedUs, std::memory_order_relaxed)) {
             }
-            BusyWaitUs(200); // keep the backlog non-empty so propagation must reach width
-            Completed->fetch_add(1, std::memory_order_relaxed);
+            Started->fetch_add(1);
+            while (!Released->load()) {
+                std::this_thread::yield();
+            }
+            Completed->fetch_add(1);
         }
     };
 
     std::atomic<long long> maxWaitUs{0};
+    std::atomic<uint64_t> started{0};
+    std::atomic<bool> released{false};
     std::atomic<uint64_t> completed{0};
     WakeFn batch[kTasks];
     const auto t0 = SteadyClock::now();
     for (auto& fn : batch) {
-        fn = WakeFn{t0, &maxWaitUs, &completed};
+        fn = WakeFn{t0, &maxWaitUs, &started, &released, &completed};
     }
 
     const uint64_t notifiesBefore = pool.GetBatchNotifyCountForTests();
     pool.EnqueueWorkBatch(batch, kTasks);
     const uint64_t callerNotifies = pool.GetBatchNotifyCountForTests() - notifiesBefore;
 
-    // Track how wide the wake front gets while the burst drains.
-    uint32_t minSleeping = pool.GetIdleCountForTests();
-    const bool allDone = WaitUntil(
-        [&] {
-            minSleeping = std::min(minSleeping, pool.GetIdleCountForTests());
-            return completed.load() == kTasks;
-        },
-        std::chrono::seconds(10));
+    const testing::AssertionResult everyWorkerHasATask =
+        HoldsBeforeHangGuard([&] { return started.load() == kWorkers; });
+    const uint64_t workersWithATask = started.load();
+    released.store(true);
+    const testing::AssertionResult allDone = HoldsBeforeHangGuard([&] { return completed.load() == kTasks; });
 
-    std::printf("[BatchWakeClaimsOne] callerNotifies=%llu minSleeping=%u maxTaskWait=%.3fms\n",
-                static_cast<unsigned long long>(callerNotifies), minSleeping,
-                maxWaitUs.load() / 1000.0);
+    std::printf("[BatchWakeClaimsOne] callerNotifies=%llu maxTaskWait=%.3fms\n",
+                static_cast<unsigned long long>(callerNotifies), maxWaitUs.load() / 1000.0);
 
     EXPECT_TRUE(allDone) << "batch did not complete: " << completed.load() << "/" << kTasks;
     EXPECT_EQ(callerNotifies, 1u) << "a batch publish claims exactly one idle worker";
-    EXPECT_EQ(minSleeping, 0u)
-        << "F3 propagation never reached full width — the wake chain stalled";
+    EXPECT_TRUE(everyWorkerHasATask) << "the F3 wake chain stalled at " << workersWithATask << " of " << kWorkers
+                                     << " workers";
     const double maxWait = static_cast<double>(maxWaitUs.load());
-    EXPECT_LT(maxWait, kLostWakeupLineUs) << "a task waited for a backstop: a wake was lost or absorbed";
     ExpectWithinBudget(maxWait, kStressLatencyLineUs, budget, "BatchWakeBounded max task wait");
 
     pool.Shutdown();
@@ -425,7 +422,7 @@ TEST(BatchEnqueueTest, PlacedPoolAddressFollowsItsOffset)
  *    independent bounded-wake decisions. Each batch call against sleeping
  *    workers legitimately pays P4 + one kernel wake, so
  *    the 30us spec line is logged (PR table) and the assert carries
- *    headroom, same convention as the TrueColdFork p99.9 gate;
+ *    headroom;
  *  - burst:    one EnqueueWorkBatch(200) — the spec §3 "200-task burst"
  *    literal, asserted at the spec target <30us.
  * GE_TEST_POOL_OFFSET_BYTES sets the pool's address modulo kFalseSharingSeparation; the [bench] placement line
@@ -592,7 +589,7 @@ TEST(JobSystemBench, BENCHMARK_BatchCallerCost)
                        "BatchCallerCost burst median us (the 200-task burst spec gate)");
     // The 13-run storm pays 13 legitimate bounded-wake decisions; assert the
     // structural wins (large factor over per-task, sane ceiling) and report
-    // the spec line above for the PR table (TrueColdFork convention).
+    // the spec line above for the PR table.
     constexpr double kStormMedianCeilingUs = 100.0;
     ExpectWithinBudget(stormMedian, kStormMedianCeilingUs, budget,
                        "BatchCallerCost storm median us (a storm ceiling regression)");

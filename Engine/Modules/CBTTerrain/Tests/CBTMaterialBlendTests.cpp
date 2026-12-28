@@ -27,8 +27,9 @@ namespace
 {
 using GameEngine::GlslShim::uint;
 using GameEngine::GlslShim::vec4;
-// The block calls max() on two floats, which ADL cannot resolve into the shim's namespace.
+// Scalar arguments do not find the shim through argument-dependent lookup.
 using GameEngine::GlslShim::max;
+using GameEngine::GlslShim::min;
 
 // One instantiation of the shipped block per blend width. The block is a set of free functions, so
 // each namespace gets its own copy compiled against its own CBT_MAX_BLEND_MATERIALS.
@@ -246,6 +247,21 @@ TEST(CBTMaterialBlend, ShippedWidthIsExactWhereNothingIsDropped)
                 << in[3] << ") is not bitwise the full blend";
         }
     }
+}
+
+TEST(CBTMaterialBlend, WidthThreeFadesTiedMinimaAndKeepsTheFirstThreeOnAFourWayTie)
+{
+    auto roles = DistinctRoles();
+    const vec4 tied = K3::CBT_ResolveBlendWeights(vec4(0.25f), roles.data());
+    for (int i = 0; i < 3; ++i)
+        EXPECT_EQ(tied[i], 1.0f / 3.0f);
+    EXPECT_EQ(tied[3], 0.0f);
+
+    const vec4 edge = K3::CBT_ResolveBlendWeights(vec4(0.125f, 0.25f, 0.125f, 0.5f), roles.data());
+    EXPECT_EQ(edge[0], 0.0f);
+    EXPECT_EQ(edge[1], 0.25f);
+    EXPECT_EQ(edge[2], 0.0f);
+    EXPECT_EQ(edge[3], 0.75f);
 }
 
 // (5) Degenerate inputs. All-equal weights make the max scan ambiguous, and an all-zero fragment

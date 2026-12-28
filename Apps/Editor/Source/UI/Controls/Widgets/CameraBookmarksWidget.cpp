@@ -22,6 +22,7 @@
 #include "Core/Engine.h"
 #include "Core/Application.h"
 #include "Editor/EditorPaths.h"
+#include "Editor/Settings/SettingsFiles.h"
 #include "Editor/Settings/SettingsStore.h"
 #include "FileSystem/SharedFileRead.h"
 #include "Image/Decode.h"
@@ -97,6 +98,24 @@ CameraBookmarksWidget::CameraBookmarksWidget()
     m_ActiveBookmarkIndex = -2;
     
     // Build initial buttons
+    RebuildButtons();
+
+    m_SettingsRepaired = Editor::SettingsFiles::Repaired().Subscribe(
+        [this](const std::filesystem::path& file)
+        {
+            if (file == Editor::GetCurrentEditorProjectPaths().userProjectSettingsFile)
+                LoadRepairedBookmarks();
+        });
+}
+
+// A save writes the whole list, so it starts from the one of the repaired file.
+void CameraBookmarksWidget::LoadRepairedBookmarks()
+{
+    // These name a bookmark by its place in the list.
+    m_PendingScreenshotRequests.clear();
+    m_PendingReadbacks.clear();
+    m_ActiveBookmarkIndex = -1;
+    LoadBookmarks();
     RebuildButtons();
 }
 
@@ -198,7 +217,7 @@ void CameraBookmarksWidget::RebuildButtons()
 
                 if (e.Button == Input::kMouseButton_Left)
                 {
-                    if (Input::IsPrimaryShortcutModifier(e.Mods))
+                    if (Input::IsPrimaryModifierHeld(e.Mods))
                         SaveDefaultBookmark();
                     else
                         RecallDefaultBookmark();
@@ -239,7 +258,7 @@ void CameraBookmarksWidget::RebuildButtons()
 
                 if (e.Button == Input::kMouseButton_Left)
                 {
-                    if (Input::IsPrimaryShortcutModifier(e.Mods))
+                    if (Input::IsPrimaryModifierHeld(e.Mods))
                         ReplaceBookmark(i);
                     else
                         RecallBookmark(i);
@@ -249,7 +268,7 @@ void CameraBookmarksWidget::RebuildButtons()
 
             bPtr->RegisterEventHandler(kEventKeyDown, [this, i](UIEvent& e)
                                        {
-                if (e.Key == Input::kKeyCode_Space || e.Key == Input::kKeyCode_Enter)
+                if (Input::IsActivationKey(e.Key))
                 {
                     RecallBookmark(i);
                     e.Stop();
@@ -284,7 +303,7 @@ void CameraBookmarksWidget::RebuildButtons()
                 } });
             addPtr->RegisterEventHandler(kEventKeyDown, [this](UIEvent& e)
                                          {
-                if (e.Key == Input::kKeyCode_Space || e.Key == Input::kKeyCode_Enter)
+                if (Input::IsActivationKey(e.Key))
                 {
                     AddBookmark();
                     e.Stop();
@@ -930,8 +949,7 @@ void CameraBookmarksWidget::LoadBookmarks()
         auto userSettings = Editor::OpenUserProjectSettings(engine.GetWorkspaceRoot());
         
         std::string err;
-        if (!userSettings.Load(&err))
-            return; // No settings file or error loading
+        (void)userSettings.Load(&err); // a broken file gives the changes that wait for its repair
         
         // Load default bookmark with error handling
         if (userSettings.Contains("defaultCameraBookmark"))

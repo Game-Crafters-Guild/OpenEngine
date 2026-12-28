@@ -47,7 +47,7 @@ layout(set = 0, binding = 1, std430) restrict readonly buffer CullingDataBuffer 
 };
 
 layout(set = 0, binding = 2, std430) restrict GE_STORAGE_WRITEONLY buffer FrustumResultsBuffer {
-    uint frustumResults[];  // 1 = visible, 0 = culled
+    uint frustumResults[];  // 0 = culled, 1 = draw, 2 = LOD history only
 };
 
 layout(push_constant) uniform PushConstants {
@@ -92,26 +92,22 @@ void main() {
 	    // main view / cascade 0, tight for distant cascades — SCALE-11). It
 	    // wraps the deformed extent, so it applies after the material's margin.
 	    float radius = DeformedCullRadius(instance);
+	    bool expanded = radius > instance.boundingRadius;
 	    vec3 center = ge_SectorRelativePoint(instance.boundingCenter,
 	                                      ge_UnpackInstanceSector(instance.sectorPacked0, instance.sectorPacked1),
 	                                      cullingData.originSector);
 	    for (uint c = 0u; c < kViewCount; ++c) {
-	        bool isVisible = !SphereOutsideFrustum(
-	            center,
-	            radius * cullingData.cullMargins[c],
+	        float margin = cullingData.cullMargins[c];
+	        uint visibility = SphereFrustumVisibility(
+	            center, radius * margin,
+	            radius * FrustumDrawMargin(instance.flags, cullingData.passFlags, margin, expanded),
 	            cullingData.frustumPlanes[c]
 	        );
-
-	        // Every color and shadow slice honors the requesting view's layers.
-	        isVisible = isVisible && (instance.renderLayerMask & cullingData.renderLayerMask) != 0u;
-
-	        // Shadow dispatches drop non-casters; color dispatches (main,
-	        // reflection, thumbnail views) drop shadows-only instances; the
-	        // Scene View's dispatches of both kinds drop the ones its eye hides.
-	        isVisible = isVisible && InstanceInPass(instance.flags, cullingData.passFlags);
+	        bool inPass = (instance.renderLayerMask & cullingData.renderLayerMask) != 0u
+	                   && InstanceInPass(instance.flags, cullingData.passFlags);
 
 	        // Each view writes into its own slice of the shared visibility
 	        // buffer at `sliceOffsets[c] + localIndex`.
-	        frustumResults[pushConstants.sliceOffsets[c] + localIndex] = isVisible ? 1u : 0u;
+	        frustumResults[pushConstants.sliceOffsets[c] + localIndex] = inPass ? visibility : 0u;
 	    }
 }

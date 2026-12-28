@@ -4,11 +4,15 @@
 
 #include "Rendering/Core/RenderGraph/RGUploadRing.h"
 #include "Tests/RenderGraph/RGTestDevice.h"
+#if defined(RENDERING_HAS_VULKAN)
+#include "Vulkan/VulkanDevice/VulkanDevice.h"
+#endif
 
 #include <gtest/gtest.h>
 
 #include <cstdint>
 #include <cstring>
+#include <memory>
 
 using namespace GameEngine::Rendering;     // handles/enums/IDevice
 using namespace GameEngine::Rendering::RenderGraph; // RenderGraph upload ring
@@ -89,7 +93,7 @@ TEST(RGUploadRing, BeginFrameRewindsUsage)
     EXPECT_EQ(a.Offset, 0u);
 }
 
-// Review fix (7): overflow chains a new block — the allocation is served (no
+// Overflow chains a new block — the allocation is served (no
 // dropped/corrupt frame) — and total demand converges the main slot in one cycle.
 TEST(RGUploadRing, OverflowChainsAndConvergesToHighWater)
 {
@@ -104,7 +108,7 @@ TEST(RGUploadRing, OverflowChainsAndConvergesToHighWater)
     EXPECT_EQ(ring.OverflowBlocksThisFrame(), 1u);
     std::memset(big.Ptr, 0xCD, 1024); // really writable
 
-    // Re-review fix (4): convergence is judged by REPLAYING THE SAME PATTERN —
+    // Convergence is judged by REPLAYING THE SAME PATTERN —
     // the high-water mark must include the alignment padding the workload needs
     // at its converged position (64 aligned up to 256, then 1024 ⇒ 1280), not
     // the padding-less per-block sum (1088), which would overflow forever.
@@ -148,4 +152,89 @@ TEST(RGUploadRing, ReprovisionRecreatesSlotBuffersAndStaysWritable)
     EXPECT_NE(after.Ptr, nullptr) << "fresh persistent map, not a dangling pointer";
     std::memset(after.Ptr, 0xEE, 64); // writable through the fresh map — no UAF
     EXPECT_EQ(ring.BytesUsedThisFrame(), 64u);
+}
+
+#if defined(RENDERING_HAS_VULKAN)
+namespace
+{
+class MinStorageAlignmentDevice final : public VulkanDevice
+{
+  public:
+    explicit MinStorageAlignmentDevice(size_t minStorageBufferOffsetAlignment)
+        : m_MinStorageBufferOffsetAlignment(minStorageBufferOffsetAlignment)
+    {
+    }
+
+    void SetMinStorageBufferOffsetAlignment(size_t alignment)
+    {
+        m_MinStorageBufferOffsetAlignment = alignment;
+    }
+
+    const RenderingDeviceCapabilities& GetCapabilities() const override
+    {
+        m_CapabilitiesOverride = VulkanDevice::GetCapabilities();
+        m_CapabilitiesOverride.minStorageBufferOffsetAlignment = m_MinStorageBufferOffsetAlignment;
+        return m_CapabilitiesOverride;
+    }
+
+  private:
+    size_t m_MinStorageBufferOffsetAlignment = 0;
+    mutable RenderingDeviceCapabilities m_CapabilitiesOverride{};
+};
+} // namespace
+#endif
+
+TEST(RGUploadRing, EnforcesDeviceMinStorageBufferOffsetAlignmentFloor)
+{
+#if defined(RENDERING_HAS_VULKAN)
+    DeviceDesc dd{};
+    dd.preferredAPI = GraphicsAPI::Vulkan;
+    dd.enableDynamicRendering = true;
+    dd.enableSwapchain = false;
+    auto dev = std::make_unique<MinStorageAlignmentDevice>(64u);
+    if (!dev->Initialize(dd))
+        GTEST_SKIP() << "no headless Vulkan device available";
+
+    {
+        RGUploadRing ring(dev.get(), /*slotCount=*/2, /*cap=*/4096);
+        ring.BeginFrame(0);
+        const RGUploadRing::Alloc first = ring.Allocate(4, 4);
+        ASSERT_TRUE(first.Valid());
+        EXPECT_EQ(first.Offset, 0u);
+
+        const RGUploadRing::Alloc second = ring.Allocate(16, 4);
+        ASSERT_TRUE(second.Valid());
+        EXPECT_EQ(second.Offset % 64u, 0u)
+            << "Allocate(16, 4) must honor the 64-byte device minStorageBufferOffsetAlignment floor";
+        EXPECT_EQ(second.Offset, 64u);
+
+        const RGUploadRing::Alloc third = ring.Allocate(16, 256);
+        ASSERT_TRUE(third.Valid());
+        EXPECT_EQ(third.Offset, 256u) << "caller alignment larger than the device floor must be preserved";
+
+        // ReprovisionAfterDeviceRebuild refreshes the cached capability floor too.
+        dev->SetMinStorageBufferOffsetAlignment(128u);
+        ring.ReprovisionAfterDeviceRebuild();
+        ring.BeginFrame(0);
+        const RGUploadRing::Alloc postRebuildFirst = ring.Allocate(4, 4);
+        const RGUploadRing::Alloc postRebuildSecond = ring.Allocate(16, 4);
+        ASSERT_TRUE(postRebuildFirst.Valid() && postRebuildSecond.Valid());
+        EXPECT_EQ(postRebuildFirst.Offset, 0u);
+        EXPECT_EQ(postRebuildSecond.Offset, 128u);
+    }
+
+    // Non-power-of-two capability values round up to the next power of two.
+    dev->SetMinStorageBufferOffsetAlignment(48u);
+    {
+        RGUploadRing ring(dev.get(), /*slotCount=*/2, /*cap=*/4096);
+        ring.BeginFrame(0);
+        const RGUploadRing::Alloc first = ring.Allocate(4, 4);
+        const RGUploadRing::Alloc second = ring.Allocate(16, 4);
+        ASSERT_TRUE(first.Valid() && second.Valid());
+        EXPECT_EQ(first.Offset, 0u);
+        EXPECT_EQ(second.Offset, 64u);
+    }
+#else
+    GTEST_SKIP() << "Vulkan backend not compiled";
+#endif
 }

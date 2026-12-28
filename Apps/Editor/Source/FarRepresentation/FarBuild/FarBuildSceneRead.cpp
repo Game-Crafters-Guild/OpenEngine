@@ -74,7 +74,8 @@ void ReadFarAlwaysPrefabs(FarBuildSceneRead& read)
         AssetMetadata metadata{};
         if (!registry.TryGetAssetMetadata(asset, metadata) || metadata.Type != AssetType::Prefab)
             continue;
-        const std::filesystem::path file = metadata.Path.is_relative() ? sourceRoot / metadata.Path : metadata.Path;
+        const std::filesystem::path& given = metadata.Path;
+        const std::filesystem::path file = given.is_relative() ? sourceRoot / given : given;
         Scene::SceneReadResult prefab = Scene::ReadSceneDocument(file, options);
         if (prefab)
             read.AlwaysPrefabs.push_back({asset, std::move(prefab.Document)});

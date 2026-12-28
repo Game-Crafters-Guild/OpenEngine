@@ -3,6 +3,7 @@
 #include "AssetCore/GUID.h"
 #include "ECS/ChangeFilter.h"
 #include "ECS/ECS.h"
+#include "ECS/SwapGenerationGuard.h"
 #include "Types/Types.h"
 
 #include <cstddef>
@@ -34,6 +35,12 @@ struct SkeletonResolveState
     // The resolve service's hand-back generation this state last saw
     // (SceneResolveService::HandBackGeneration).
     uint64 ResolveHandBacks = 0;
+    // SkeletonStore::GetRuntimeDemandRequests at the last pass.
+    uint64 RuntimeDemandRequests = 0;
+    // An Animator that joins or leaves an entity changes which Pose instances need a runtime. The pass reads the add and
+    // remove windows of Animator; a world that records no Animator windows shows the change in the count of rows only.
+    ECS::SwapGenerationGuard AnimatorWindows;
+    std::size_t AnimatorCount = 0;
 };
 
 } // namespace GameEngine::Engine::Renderer

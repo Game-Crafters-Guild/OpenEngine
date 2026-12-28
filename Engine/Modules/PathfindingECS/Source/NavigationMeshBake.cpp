@@ -4,7 +4,12 @@
 #include "NavigationSourceCollector.h"
 
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "Mathematics/Geometry.h"
+#include "Mathematics/Interpolation.h"
+#include "Mathematics/Vector2.h"
+#include "Mathematics/Vector3.h"
 #include "Mathematics/VectorOps.h"
+#include "Memory/ScratchScope.h"
 #include "Pathfinding/DetourNavMap.h"
 #include "Pathfinding/NavSurfaceFile.h"
 #include "Types/Fnv1a.h"
@@ -14,7 +19,9 @@
 #include <cassert>
 #include <cmath>
 #include <exception>
+#include <limits>
 #include <optional>
+#include <span>
 
 namespace GameEngine::PathfindingECS
 {
@@ -47,6 +54,9 @@ struct NavigationMeshBake::TileJob
 namespace
 {
 
+namespace MeshBake
+{
+
 // The chart-local XZ rectangle a tile's build reads: the tile's rectangle widened by the border.
 void ReadTileRectangle(const Pathfinding::NavMeshSettings& settings, const Pathfinding::NavTileKey& key, float32& minX,
                        float32& minZ, float32& maxX, float32& maxZ)
@@ -62,19 +72,22 @@ void ReadTileRectangle(const Pathfinding::NavMeshSettings& settings, const Pathf
 // Sides of the polygon a carve's cylinder is cut as. The polygon circumscribes the circle, so the cut
 // covers the whole cylinder.
 constexpr uint32 kCarveSides = 12;
+constexpr float32 kMinCarvePolygonDoubledArea = 2.0e-8f;
+constexpr float32 kVerticalPrismFaceTolerance = 1.0e-4f;
+constexpr float64 kVerticalNormalYRatioSquared = 1.0e-8;
 
-// The carves overlapping the rectangle as prisms; `points` holds their polygons. All chart-local.
-void CarvePrisms(const std::vector<NavigationCarve>& carves, float32 minX, float32 minZ, float32 maxX, float32 maxZ,
-                 std::vector<float32>& points, std::vector<Pathfinding::DetourNavMap::CarvePrism>& prisms)
+// Appends obstacle carves overlapping the rectangle as prisms; callers resolve Points once all carves are in.
+void AppendObstacleCarves(const std::vector<NavigationCarve>& carves, float32 minX, float32 minZ, float32 maxX,
+                          float32 maxZ, std::vector<float32>& points, std::vector<size_t>& pointOffsets,
+                          std::vector<Pathfinding::DetourNavMap::CarvePrism>& prisms)
 {
     constexpr float32 kTwoPi = 2.0f * Mathematics::Pi;
     const float32 circumscribe = 1.0f / std::cos(kTwoPi / (2.0f * static_cast<float32>(kCarveSides)));
-    std::vector<size_t> firsts;
     for (const NavigationCarve& carve : carves)
     {
         if (!carve.OverlapsXZ(minX, minZ, maxX, maxZ))
             continue;
-        firsts.push_back(points.size());
+        pointOffsets.push_back(points.size());
         const float32 radius = carve.Radius * circumscribe;
         const Mathematics::Vector3 center(carve.X, carve.MinY, carve.Z);
         for (uint32 side = 0; side < kCarveSides; ++side)
@@ -89,10 +102,230 @@ void CarvePrisms(const std::vector<NavigationCarve>& carves, float32 minX, float
         prism.MinY = carve.MinY;
         prism.MaxY = carve.MaxY;
     }
-    // The pointers are set once every polygon is in: growing the array would move them.
-    for (size_t prism = 0; prism < prisms.size(); ++prism)
-        prisms[prism].Points = points.data() + firsts[prism];
 }
+
+Mathematics::Vector3 VertexAt(const NavigationTriangles& triangles, uint32 vertexIndex)
+{
+    const size_t base = static_cast<size_t>(vertexIndex) * 3;
+    return {triangles.Vertices[base], triangles.Vertices[base + 1], triangles.Vertices[base + 2]};
+}
+
+// Returns the finite, non-degenerate XZ convex hull of `points`, or empty when fewer than 3 vertices or tiny area.
+std::vector<Mathematics::Vector2> CarvePolygonHull(std::vector<Mathematics::Vector2>& points)
+{
+    points.erase(std::remove_if(points.begin(), points.end(),
+                                [](const Mathematics::Vector2& point) {
+                                    return !std::isfinite(point.x) || !std::isfinite(point.y);
+                                }),
+                 points.end());
+    if (points.size() < 3)
+        return {};
+    std::vector<Mathematics::Vector2> hull = Mathematics::ConvexHull(points);
+    if (hull.size() < 3 || !(std::abs(Mathematics::PolygonDoubledSignedArea(hull)) > kMinCarvePolygonDoubledArea))
+        return {};
+    return hull;
+}
+
+// True when every triangle lies on yMin, on yMax, or in a vertical plane (excludes pitch, roll and shear).
+bool IsVerticalPrism(const NavigationTriangles& triangles, const NavigationStaticGeometry::Item& item)
+{
+    if (item.IndexCount < 3)
+        return false;
+    const float32 yMin = item.Bounds.min.y;
+    const float32 yMax = item.Bounds.max.y;
+    const float32 yTolerance = kVerticalPrismFaceTolerance * std::max(1.0f, yMax - yMin);
+
+    for (uint32 offset = 0; offset + 2 < item.IndexCount; offset += 3)
+    {
+        const Mathematics::Vector3 a = VertexAt(triangles, triangles.Indices[item.FirstIndex + offset]);
+        const Mathematics::Vector3 b = VertexAt(triangles, triangles.Indices[item.FirstIndex + offset + 1]);
+        const Mathematics::Vector3 c = VertexAt(triangles, triangles.Indices[item.FirstIndex + offset + 2]);
+        const bool onBottom = std::abs(a.y - yMin) <= yTolerance && std::abs(b.y - yMin) <= yTolerance &&
+                              std::abs(c.y - yMin) <= yTolerance;
+        if (onBottom)
+            continue;
+        const bool onTop = std::abs(a.y - yMax) <= yTolerance && std::abs(b.y - yMax) <= yTolerance &&
+                           std::abs(c.y - yMax) <= yTolerance;
+        if (onTop)
+            continue;
+
+        const float64 e1x = static_cast<float64>(b.x) - static_cast<float64>(a.x);
+        const float64 e1y = static_cast<float64>(b.y) - static_cast<float64>(a.y);
+        const float64 e1z = static_cast<float64>(b.z) - static_cast<float64>(a.z);
+        const float64 e2x = static_cast<float64>(c.x) - static_cast<float64>(a.x);
+        const float64 e2y = static_cast<float64>(c.y) - static_cast<float64>(a.y);
+        const float64 e2z = static_cast<float64>(c.z) - static_cast<float64>(a.z);
+        const float64 nx = e1y * e2z - e1z * e2y;
+        const float64 ny = e1z * e2x - e1x * e2z;
+        const float64 nz = e1x * e2y - e1y * e2x;
+        const float64 lenSq = nx * nx + ny * ny + nz * nz;
+        if (!(lenSq > 0.0) || ny * ny > kVerticalNormalYRatioSquared * lenSq)
+            return false;
+    }
+    return true;
+}
+
+void AddEdgeIntersectionWithY(const Mathematics::Vector3& a, const Mathematics::Vector3& b, float32 ySample,
+                              std::vector<Mathematics::Vector2>& outPoints)
+{
+    if (a.y == ySample)
+        outPoints.push_back(Mathematics::GroundPoint(a));
+    if ((a.y < ySample) != (b.y < ySample) && a.y != ySample && b.y != ySample)
+    {
+        const Mathematics::Vector3& low = a.y < b.y ? a : b;
+        const Mathematics::Vector3& high = a.y < b.y ? b : a;
+        const float64 denom = static_cast<float64>(high.y) - static_cast<float64>(low.y);
+        if (!(denom > 0.0))
+            return;
+        const float32 t = static_cast<float32>((static_cast<float64>(ySample) - static_cast<float64>(low.y)) / denom);
+        outPoints.push_back(Mathematics::Lerp(Mathematics::GroundPoint(low), Mathematics::GroundPoint(high), t));
+    }
+}
+
+// Intersects every triangle edge of `item` with horizontal plane Y = ySample, storing XZ points in Vector2(x, z).
+void SliceItemAtY(const NavigationTriangles& triangles, const NavigationStaticGeometry::Item& item, float32 ySample,
+                  std::vector<Mathematics::Vector2>& outPoints)
+{
+    outPoints.clear();
+    for (uint32 offset = 0; offset + 2 < item.IndexCount; offset += 3)
+    {
+        const Mathematics::Vector3 a = VertexAt(triangles, triangles.Indices[item.FirstIndex + offset]);
+        const Mathematics::Vector3 b = VertexAt(triangles, triangles.Indices[item.FirstIndex + offset + 1]);
+        const Mathematics::Vector3 c = VertexAt(triangles, triangles.Indices[item.FirstIndex + offset + 2]);
+        AddEdgeIntersectionWithY(a, b, ySample, outPoints);
+        AddEdgeIntersectionWithY(b, c, ySample, outPoints);
+        AddEdgeIntersectionWithY(c, a, ySample, outPoints);
+    }
+}
+
+void AppendCarvePolygon(const std::vector<Mathematics::Vector2>& hull, float32 slabMinY, float32 slabMaxY,
+                        float32 tileMinX, float32 tileMinZ, float32 tileMaxX, float32 tileMaxZ,
+                        std::vector<float32>& points, std::vector<size_t>& pointOffsets,
+                        std::vector<Pathfinding::DetourNavMap::CarvePrism>& prisms)
+{
+    if (hull.size() < 3)
+        return;
+    float32 polyMinX = hull[0].x;
+    float32 polyMaxX = hull[0].x;
+    float32 polyMinZ = hull[0].y;
+    float32 polyMaxZ = hull[0].y;
+    for (size_t i = 1; i < hull.size(); ++i)
+    {
+        polyMinX = std::min(polyMinX, hull[i].x);
+        polyMaxX = std::max(polyMaxX, hull[i].x);
+        polyMinZ = std::min(polyMinZ, hull[i].y);
+        polyMaxZ = std::max(polyMaxZ, hull[i].y);
+    }
+    if (polyMaxX < tileMinX || polyMinX > tileMaxX || polyMaxZ < tileMinZ || polyMinZ > tileMaxZ)
+        return;
+
+    pointOffsets.push_back(points.size());
+    for (const Mathematics::Vector2& vertex : hull)
+        points.insert(points.end(), {vertex.x, slabMinY, vertex.y});
+    Pathfinding::DetourNavMap::CarvePrism& prism = prisms.emplace_back();
+    prism.PointCount = static_cast<uint32>(hull.size());
+    prism.MinY = slabMinY;
+    prism.MaxY = slabMaxY;
+}
+
+// Appends interior carves for solid static colliders tall enough to trap walkable headroom under their top face.
+// Vertical prisms emit one prism; tilted or round convex colliders emit horizontal slabs sampled above each slab.
+void AppendSolidColliderCarves(const Pathfinding::NavMeshSettings& settings, const NavigationStaticGeometry& geometry,
+                               float32 minX, float32 minZ, float32 maxX, float32 maxZ, float32 tileMinY,
+                               std::vector<float32>& points, std::vector<size_t>& pointOffsets,
+                               std::vector<Pathfinding::DetourNavMap::CarvePrism>& prisms)
+{
+    if (!geometry.HasSolidVolumes)
+        return;
+    if (!(settings.CellSize > 0.0f && std::isfinite(settings.CellSize)) ||
+        !(settings.AgentHeight >= 0.0f && std::isfinite(settings.AgentHeight)) || !std::isfinite(tileMinY))
+        return;
+
+    const float32 ch = Pathfinding::DetourNavMap::GetCellHeight(settings);
+    int32 walkableHeight = 0;
+    if (!Math::TryCeilToInteger(settings.AgentHeight / ch, walkableHeight))
+        return;
+
+    // A slab's hull is the cross-section margin above the slab's top. A span cut there has at most
+    // (walkableHeight - 1.5) cells of headroom under the collider, so no walkable span is cut. A span with
+    // walkableHeight cells of headroom inside the collider is always cut.
+    float32 margin = 0.0f;
+    float32 topInset = 0.0f;
+    float32 slabThickness = 0.0f;
+    if (walkableHeight >= 3)
+    {
+        margin = ch;
+        topInset = static_cast<float32>(walkableHeight - 1) * ch;
+        slabThickness = (static_cast<float32>(walkableHeight) - 2.5f) * ch;
+    }
+    else if (walkableHeight == 2)
+    {
+        margin = 0.5f * ch;
+        topInset = ch;
+        slabThickness = 0.25f * ch;
+    }
+    else
+    {
+        margin = 0.5f * ch;
+        topInset = 0.5f * ch;
+        slabThickness = 0.0f;
+    }
+
+    Memory::ScratchScope scratch;
+    const std::span<const uint32> solidItems = geometry.CollectOverlappingSolidItems(minX, minZ, maxX, maxZ, scratch);
+    if (solidItems.empty())
+        return;
+
+    const float32 maxSpanY = tileMinY + static_cast<float32>(Pathfinding::DetourNavMap::kMaxSpanCells) * ch;
+    std::vector<Mathematics::Vector2> slicePoints;
+
+    for (const uint32 itemIndex : solidItems)
+    {
+        const NavigationStaticGeometry::Item& item = geometry.Items[itemIndex];
+        if (item.Bounds.IsEmpty() || item.IndexCount < 3)
+            continue;
+        const float32 yMin = item.Bounds.min.y;
+        const float32 yMax = item.Bounds.max.y;
+        if (!std::isfinite(yMin) || !std::isfinite(yMax))
+            continue;
+
+        const float32 loopEndY = std::min(yMax - topInset, maxSpanY);
+        if (loopEndY < yMin)
+            continue;
+
+        if (IsVerticalPrism(geometry.Triangles, item))
+        {
+            slicePoints.clear();
+            for (uint32 offset = 0; offset < item.IndexCount; ++offset)
+            {
+                const Mathematics::Vector3 vertex =
+                    VertexAt(geometry.Triangles, geometry.Triangles.Indices[item.FirstIndex + offset]);
+                slicePoints.push_back(Mathematics::GroundPoint(vertex));
+            }
+            AppendCarvePolygon(CarvePolygonHull(slicePoints), yMin, std::min(yMax - margin, maxSpanY), minX, minZ, maxX,
+                               maxZ, points, pointOffsets, prisms);
+            continue;
+        }
+
+        float32 slabMinY = yMin;
+        for (;;)
+        {
+            const float32 slabMaxY = std::min(slabMinY + slabThickness, loopEndY);
+            const float32 ySample = slabMaxY + margin;
+            SliceItemAtY(geometry.Triangles, item, ySample, slicePoints);
+            AppendCarvePolygon(CarvePolygonHull(slicePoints), slabMinY, slabMaxY, minX, minZ, maxX, maxZ, points,
+                               pointOffsets, prisms);
+            if (slabMaxY >= loopEndY)
+                break;
+            const float32 nextMinY = slabThickness > 0.0f ? slabMaxY : std::min(slabMinY + 0.5f * ch, loopEndY);
+            if (!(nextMinY > slabMinY))
+                break;
+            slabMinY = nextMinY;
+        }
+    }
+}
+
+} // namespace MeshBake
 
 } // namespace
 
@@ -118,17 +351,22 @@ void NavigationMeshBake::RunTileJob(TileJob& job)
     try
     {
         float32 minX = 0.0f, minZ = 0.0f, maxX = 0.0f, maxZ = 0.0f;
-        ReadTileRectangle(job.Settings, job.Key, minX, minZ, maxX, maxZ);
+        MeshBake::ReadTileRectangle(job.Settings, job.Key, minX, minZ, maxX, maxZ);
         const uint64 contentHash =
             NavigationTileContentHash(job.Input, *job.Geometry, *job.Carves, minX, minZ, maxX, maxZ);
         if (job.BakedTile)
         {
-            // The baked bytes serve as they are, under the hash they were baked with.
-            job.Tile.Key = job.Key;
-            job.Tile.Data = job.BakedTile->Data;
-            job.Tile.PolygonCount = job.BakedTile->PolygonCount;
-            job.Tile.ContentHash = job.BakedTile->ContentHash;
             job.Stale = job.BakedTile->ContentHash != contentHash;
+            // A baked tile that the mesh holds already stays in place, so the paths over it hold.
+            job.Unchanged = job.CurrentHash == job.BakedTile->ContentHash;
+            if (!job.Unchanged)
+            {
+                // The baked bytes serve as they are, under the hash they were baked with.
+                job.Tile.Key = job.Key;
+                job.Tile.Data = job.BakedTile->Data;
+                job.Tile.PolygonCount = job.BakedTile->PolygonCount;
+                job.Tile.ContentHash = job.BakedTile->ContentHash;
+            }
             job.Succeeded = true;
         }
         else if (job.CurrentHash == contentHash)
@@ -139,9 +377,26 @@ void NavigationMeshBake::RunTileJob(TileJob& job)
         else
         {
             job.Geometry->AppendOverlapping(minX, minZ, maxX, maxZ, job.Input);
+            // The input can include whole meshes across many tiles. Keep the erosion border and
+            // one more cell for rounding between the chart bounds and the ground sampling grid.
+            const float32 cell = job.Settings.CellSize;
+            job.Input.CullOutsideXZ(minX - cell, minZ - cell, maxX + cell, maxZ + cell);
             std::vector<float32> carvePoints;
+            std::vector<size_t> carvePointOffsets;
             std::vector<Pathfinding::DetourNavMap::CarvePrism> carves;
-            CarvePrisms(*job.Carves, minX, minZ, maxX, maxZ, carvePoints, carves);
+            if (job.Input.TriangleCount() > 0)
+            {
+                float32 tileMinY = std::numeric_limits<float32>::infinity();
+                for (size_t yIndex = 1; yIndex < job.Input.Vertices.size(); yIndex += 3)
+                    tileMinY = std::min(tileMinY, job.Input.Vertices[yIndex]);
+                MeshBake::AppendObstacleCarves(*job.Carves, minX, minZ, maxX, maxZ, carvePoints, carvePointOffsets,
+                                               carves);
+                MeshBake::AppendSolidColliderCarves(job.Settings, *job.Geometry, minX, minZ, maxX, maxZ, tileMinY,
+                                                    carvePoints, carvePointOffsets, carves);
+                // The pointers are set once every polygon is in: growing the array would move them.
+                for (size_t prism = 0; prism < carves.size(); ++prism)
+                    carves[prism].Points = carvePoints.data() + carvePointOffsets[prism];
+            }
 
             Pathfinding::DetourNavMap::InputGeometry input;
             input.Vertices = job.Input.Vertices.data();
@@ -189,7 +444,7 @@ struct NavigationMeshGeometryInput
 static std::shared_ptr<const NavigationStaticGeometry> BuildSharedStaticGeometry(
     NavigationMeshGeometryInput input, JobSystem::WorkStealingThreadPool* pool, const std::atomic<bool>& cancelled)
 {
-    CallBakeGeometryHookForTests();
+    CallBakeHookForTests(BakeHookPoint::GeometryBuild);
     auto geometry = std::make_shared<const NavigationStaticGeometry>(
         BuildNavigationStaticGeometry(input.Sources, input.Origin, pool, &cancelled));
     if (input.RequiredInside && !geometry->HasItemInside(*input.RequiredInside))
@@ -273,7 +528,7 @@ bool NavigationMeshBake::SubmitTiles(const NavigationTerrainSource& terrain, Job
             job->CurrentHash = *current;
 
         float32 minX = 0.0f, minZ = 0.0f, maxX = 0.0f, maxZ = 0.0f;
-        ReadTileRectangle(m_Settings, job->Key, minX, minZ, maxX, maxZ);
+        MeshBake::ReadTileRectangle(m_Settings, job->Key, minX, minZ, maxX, maxZ);
         if (!AppendTerrainLattice(terrain, m_Chart.Origin, minX, minZ, maxX, maxZ, m_TerrainStride, job->Input,
                                   outWaitPoint))
             return false;
@@ -332,6 +587,8 @@ bool NavigationMeshBake::ApplyFinishedTiles(Pathfinding::DetourNavMap& map,
         ++m_FinishedTiles;
         if (job.Stale)
             m_StaleTiles.push_back(job.Key);
+        if (job.Unchanged && !job.BakedTile)
+            m_UnchangedTiles.push_back(job.Key);
         m_InFlight[i] = std::move(m_InFlight.back());
         m_InFlight.pop_back();
     }

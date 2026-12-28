@@ -88,6 +88,8 @@ else()
 endif()
 ge_add_production_allocation_hook(Player)
 
+find_package(nlohmann_json CONFIG REQUIRED)
+target_link_libraries(Player PRIVATE nlohmann_json::nlohmann_json)
 target_include_directories(Player PRIVATE Source)
 target_compile_features(Player PRIVATE cxx_std_20)
 target_compile_definitions(Player PRIVATE
@@ -132,7 +134,6 @@ ge_set_output_app(Player "Player")
 
 # Stage runtime DLLs (vcpkg, nethost, etc.) next to Player.exe
 ge_stage_runtime_dependencies(Player)
-ge_register_application_directory(Player)
 
 # First-party packages (Packages/eztree, ...) staged next to Player.exe
 # for dev runs; packaged games ship them via the build pipeline instead (the
@@ -146,72 +147,95 @@ ge_stage_packages(Player KINDS runtime)
 ge_get_staged_content_dir(Player _GE_PLAYER_CONTENT_DIR)
 set(_GE_PLAYER_NOTICES_DEST "${_GE_PLAYER_CONTENT_DIR}/ThirdPartyNotices")
 
-# Stage engine shader sources (Adapters, Includes, Surfaces) + compiled
-# .shaderpkg/.spv for runtime material variant compilation via
-# MaterialBuildService / ShaderComposer. Vertex modifiers ship with their
-# owning packages (e.g. Packages/eztree), not from the engine tree.
-add_custom_command(TARGET Player POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${_GE_PLAYER_CONTENT_DIR}/Assets/Shaders/Adapters"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
-            "${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering/Shaders/Adapters"
-            "${_GE_PLAYER_CONTENT_DIR}/Assets/Shaders/Adapters"
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${_GE_PLAYER_CONTENT_DIR}/Assets/Shaders/Includes"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
-            "${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering/Shaders/Includes"
-            "${_GE_PLAYER_CONTENT_DIR}/Assets/Shaders/Includes"
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${_GE_PLAYER_CONTENT_DIR}/Assets/Shaders/Surfaces"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
-            "${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering/Shaders/Surfaces"
-            "${_GE_PLAYER_CONTENT_DIR}/Assets/Shaders/Surfaces"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
-            "${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering/Shaders/Particles"
-            "${_GE_PLAYER_CONTENT_DIR}/Assets/Shaders/Particles"
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${_GE_PLAYER_CONTENT_DIR}/Assets/Shaders/GPUFogParticles/Surfaces"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
-            "${CMAKE_SOURCE_DIR}/Engine/Modules/GPUFogParticles/Shaders/Surfaces"
-            "${_GE_PLAYER_CONTENT_DIR}/Assets/Shaders/GPUFogParticles/Surfaces"
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${_GE_PLAYER_CONTENT_DIR}/Assets/Shaders/TerrainGrass"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
-            "${CMAKE_SOURCE_DIR}/Engine/Modules/TerrainGrass/Shaders/TerrainGrass"
-            "${_GE_PLAYER_CONTENT_DIR}/Assets/Shaders/TerrainGrass"
-    # Ocean GLSL sources compile at runtime (shaderc) through the material adapter
-    # pipeline + the sim compute drivers, so the whole source dir must ship.
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${_GE_PLAYER_CONTENT_DIR}/Assets/Shaders/Ocean"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
-            "${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering/Shaders/Ocean"
-            "${_GE_PLAYER_CONTENT_DIR}/Assets/Shaders/Ocean"
-    # The shared water shading the ocean sources include.
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${_GE_PLAYER_CONTENT_DIR}/Assets/Shaders/Water"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
-            "${CMAKE_SOURCE_DIR}/Engine/Modules/Rendering/Shaders/Water"
-            "${_GE_PLAYER_CONTENT_DIR}/Assets/Shaders/Water"
-    # CBT terrain shader sources + both compiled compute kernel arms, the same
-    # set the Editor stages (Apps/Editor/CMakeLists.txt). The sources #include
-    # their siblings, so the whole directory ships. Three runtime consumers
-    # resolve this exact directory from the exe:
-    #   - CBTRenderFeature::FindCBTShaderDir loads cbt_kernels.comp.spv from it,
-    #     or cbt_kernels_heap32.comp.spv on a device without 64-bit integers.
-    #   - TerrainRenderFeature::EnsureGpuBakePipeline loads terrain_height_bake.comp
-    #     from it.
-    #   - The terrain-grass shaders #include cbt_atlas.glsl out of it under both
-    #     spellings in use — "CBT/cbt_atlas.glsl" against the Assets/Shaders include
-    #     root (terrain_grass_surface.glsl) and the bare "cbt_atlas.glsl" against
-    #     the CBT dir itself (terrain_grass_place.comp).
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${_GE_PLAYER_CONTENT_DIR}/Assets/Shaders/CBT"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
-            "${CMAKE_SOURCE_DIR}/Engine/Modules/CBTTerrain/Shaders/CBT"
+# GE_PLAYER_SKIP_SHADERPKG_DEP: cross-build iteration when ShaderReflect cannot run
+# under QEMU (e.g. x64 ShaderReflect on arm64 Docker). Shaders must already exist in
+# CMAKE_BINARY_DIR/Shaders or be staged from a prior build / Deck package step.
+option(GE_PLAYER_SKIP_SHADERPKG_DEP "Skip Player dependency on CompileShaderPkgs" OFF)
+
+# Runtime shader sources and build products must move together on shader-only
+# builds. A target dependency orders the compilers but does not relink Player.
+# The graph node helpers have their own shared staging rule below.
+set(_ge_shader_sources
+    Rendering/Shaders/Adapters
+    Rendering/Shaders/Includes
+    Rendering/Shaders/Surfaces
+    Rendering/Shaders/Particles
+    GPUFogParticles/Shaders/Surfaces
+    TerrainGrass/Shaders/TerrainGrass
+    Rendering/Shaders/Ocean
+    Rendering/Shaders/Water
+    CBTTerrain/Shaders/CBT)
+set(_ge_shader_inputs "")
+set(_ge_shader_commands "")
+foreach(_dir IN LISTS _ge_shader_sources)
+    set(_source "${CMAKE_SOURCE_DIR}/Engine/Modules/${_dir}")
+    get_filename_component(_dest "${_dir}" NAME)
+    if(_dir STREQUAL "GPUFogParticles/Shaders/Surfaces")
+        set(_dest "GPUFogParticles/Surfaces")
+    endif()
+    file(GLOB_RECURSE _inputs CONFIGURE_DEPENDS "${_source}/*")
+    list(APPEND _ge_shader_inputs ${_inputs})
+    list(APPEND _ge_shader_commands
+        COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
+                "${_source}" "${_GE_PLAYER_CONTENT_DIR}/Assets/Shaders/${_dest}")
+endforeach()
+
+# The terrain renderer loads both heap variants beside their CBT sources.
+set(_ge_cbt_kernels
+    "${CMAKE_BINARY_DIR}/Shaders/cbt_kernels.comp.spv"
+    "${CMAKE_BINARY_DIR}/Shaders/cbt_kernels_heap32.comp.spv")
+set(_ge_shader_script "${CMAKE_SOURCE_DIR}/cmake/StageShaderPkgs.cmake")
+list(APPEND _ge_shader_commands
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_ge_cbt_kernels}
             "${_GE_PLAYER_CONTENT_DIR}/Assets/Shaders/CBT"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_BINARY_DIR}/Shaders/cbt_kernels.comp.spv"
-            "${CMAKE_BINARY_DIR}/Shaders/cbt_kernels_heap32.comp.spv"
-            "${_GE_PLAYER_CONTENT_DIR}/Assets/Shaders/CBT"
+    COMMAND ${CMAKE_COMMAND}
+            "-DSRC_DIR=${CMAKE_BINARY_DIR}/Shaders" "-DDST_DIR=${_GE_PLAYER_CONTENT_DIR}/Assets/Shaders"
+            -P "${_ge_shader_script}"
     COMMAND ${CMAKE_COMMAND} "-DPLAYER_CONTENT_DIR=${_GE_PLAYER_CONTENT_DIR}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/Tests/VerifyParticleShaderStaging.cmake"
     COMMAND ${CMAKE_COMMAND} "-DPLAYER_CONTENT_DIR=${_GE_PLAYER_CONTENT_DIR}"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/Tests/VerifyShaderIncludeStaging.cmake"
-    COMMENT "Staging engine shaders (Adapters/Includes/Surfaces/Particles/GPUFogParticles/TerrainGrass/Ocean/CBT) for Player"
-    VERBATIM
-)
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/Tests/VerifyShaderIncludeStaging.cmake")
+
+set(_ge_shader_targets "")
+if(TARGET CompileShaderPkgs AND NOT GE_PLAYER_SKIP_SHADERPKG_DEP)
+    get_property(_pkgs GLOBAL PROPERTY GE_SHADERPKG_OUTPUTS)
+    get_property(_spv GLOBAL PROPERTY GE_SHADER_SPV_OUTPUTS)
+    list(APPEND _ge_shader_inputs ${_pkgs} ${_spv})
+    list(APPEND _ge_shader_targets CompileShaderPkgs)
+endif()
+if(TARGET CBTCompileShaders)
+    list(APPEND _ge_shader_inputs ${_ge_cbt_kernels})
+    list(APPEND _ge_shader_targets CBTCompileShaders)
+endif()
+set(_ge_shader_list "${CMAKE_CURRENT_BINARY_DIR}/stage-stamps/player-shaders.list")
+file(CONFIGURE OUTPUT "${_ge_shader_list}" CONTENT "${_ge_shader_inputs}" @ONLY)
+list(APPEND _ge_shader_inputs "${_ge_shader_list}" "${_ge_shader_script}"
+    "${CMAKE_SOURCE_DIR}/cmake/GeStagedCopy.cmake"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Tests/VerifyParticleShaderStaging.cmake"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Tests/VerifyShaderIncludeStaging.cmake")
+
+if(APPLE OR GE_PLAYER_SKIP_SHADERPKG_DEP)
+    # Keep the bundle's signing and SDK template copy after staging. Ninja
+    # and Make relink when an input changes. Cross builds with prebuilt
+    # shaders retain their normal post-link copy without running ShaderReflect.
+    set_property(TARGET Player APPEND PROPERTY LINK_DEPENDS ${_ge_shader_inputs})
+    add_custom_command(TARGET Player POST_BUILD ${_ge_shader_commands}
+        COMMENT "Staging Player shaders" VERBATIM)
+else()
+    # Visual Studio ignores LINK_DEPENDS. Loose shaders have no signing
+    # step, so stage them independently without relinking the executable.
+    set(_stamp "${CMAKE_CURRENT_BINARY_DIR}/stage-stamps/player-shaders-$<CONFIG>.stamp")
+    add_custom_command(OUTPUT "${_stamp}" ${_ge_shader_commands}
+        COMMAND ${CMAKE_COMMAND} -E touch "${_stamp}"
+        DEPENDS ${_ge_shader_inputs}
+        COMMENT "Staging Player shaders" VERBATIM)
+    # Keep the command on Player so its graph-node dependency also precedes
+    # the include check. The stamp contributes no objects to the link.
+    target_sources(Player PRIVATE "${_stamp}")
+endif()
+if(_ge_shader_targets)
+    add_dependencies(Player ${_ge_shader_targets})
+endif()
 
 if(BUILD_TESTING)
     add_test(NAME PlayerParticleShaderStaging
@@ -284,13 +308,19 @@ add_custom_command(TARGET Player POST_BUILD
 # Scenes reference built-in materials by their 'editor' mount GUID (the grid ground of the New
 # Scene and the Basic 3D template), and a Player run from the build tree resolves them from
 # this tree.
-# A POST_BUILD copy runs only when the Player relinks: an edited material stays stale and a
-# deleted one is not pruned until then. The dependency-tracked mirror is issue #2473.
+# A POST_BUILD copy runs only when the Player relinks: an edited material stays stale until
+# then. The dependency-tracked mirror is issue #2473.
+# The copy prunes what it staged before and the source no longer has. Nothing else stages into
+# this folder, so where no record exists yet it is cleared once: a surface file beside these
+# materials is resolved before the engine's shader tree, so a file deleted from the source must
+# not stay in a staged Player.
 add_custom_command(TARGET Player POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${_GE_PLAYER_CONTENT_DIR}/Assets/Materials"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
-            "${CMAKE_SOURCE_DIR}/Engine/Assets/Materials"
-            "${_GE_PLAYER_CONTENT_DIR}/Assets/Materials"
+    COMMAND ${CMAKE_COMMAND}
+            "-DSRC=${CMAKE_SOURCE_DIR}/Engine/Assets/Materials"
+            "-DDST=${_GE_PLAYER_CONTENT_DIR}/Assets/Materials"
+            "-DMANIFEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/stage-stamps/$<CONFIG>/mirror-manifests"
+            "-DSTAGE_EXCLUSIVE=ON"
+            -P "${CMAKE_SOURCE_DIR}/cmake/PruneStagedMirrorOrphans.cmake"
     COMMENT "Staging engine material assets for Player"
     VERBATIM
 )
@@ -321,29 +351,6 @@ add_custom_command(TARGET Player POST_BUILD
             "-DGE_VCPKG_TARGET_TRIPLET=${VCPKG_TARGET_TRIPLET}"
             -P "${CMAKE_SOURCE_DIR}/cmake/StageThirdPartyNotices.cmake"
     COMMENT "Staging third-party notices for Player"
-    VERBATIM
-)
-
-# Stage compiled .shaderpkg/.spv files.
-# Note: StageShaderPkgs.cmake handles missing SRC_DIR gracefully (empty glob).
-# GE_PLAYER_SKIP_SHADERPKG_DEP: cross-build iteration when ShaderReflect cannot run
-# under QEMU (e.g. x64 ShaderReflect on arm64 Docker). Shaders must already exist in
-# CMAKE_BINARY_DIR/Shaders or be staged from a prior build / Deck package step.
-option(GE_PLAYER_SKIP_SHADERPKG_DEP "Skip Player dependency on CompileShaderPkgs" OFF)
-if(TARGET CompileShaderPkgs AND NOT GE_PLAYER_SKIP_SHADERPKG_DEP)
-    add_dependencies(Player CompileShaderPkgs)
-endif()
-set(_GE_PLAYER_SHADER_STAGE_SCRIPT "${CMAKE_BINARY_DIR}/cmake/StagePlayerShaders.cmake")
-file(WRITE "${_GE_PLAYER_SHADER_STAGE_SCRIPT}" "\
-set(SRC_DIR \"${CMAKE_BINARY_DIR}/Shaders\")
-set(DST_DIR \"\${PLAYER_SHADER_DST}\")
-include(\"${CMAKE_SOURCE_DIR}/cmake/StageShaderPkgs.cmake\")
-")
-add_custom_command(TARGET Player POST_BUILD
-    COMMAND ${CMAKE_COMMAND}
-            -DPLAYER_SHADER_DST=${_GE_PLAYER_CONTENT_DIR}/Assets/Shaders
-            -P "${_GE_PLAYER_SHADER_STAGE_SCRIPT}"
-    COMMENT "Staging compiled shaders (.shaderpkg/.spv) for Player"
     VERBATIM
 )
 
@@ -546,7 +553,9 @@ if(APPLE)
     # the scrub drops any stale per-project content so the template is generic,
     # the dev-layout render pipelines (an export ships only the assigned one), and
     # the development copy of the engine packages (an export stages the packages a
-    # game uses under Contents/Resources/Packages).
+    # game uses under Contents/Resources/Packages), and the engine pictures,
+    # materials, UI faces and humanoid profile (an export stages them itself or no
+    # shipped game reads them; MacBundleAssembler::PrepareBundle drops the same list).
     # Built after codesign so the template is a complete, finalized bundle.
     # Editor depends on Player so building the Editor refreshes the template.
     if(TARGET Editor)
@@ -571,7 +580,7 @@ if(APPLE)
                         -P "${CMAKE_SOURCE_DIR}/cmake/CodesignMacAppBundle.cmake")
         endif()
         add_custom_command(TARGET Player POST_BUILD
-            COMMAND /bin/sh -c "set -e; tpl=\"${_ge_player_template}\"; rm -rf \"$tpl\"; mkdir -p \"$(dirname \"$tpl\")\"; /usr/bin/ditto \"$<TARGET_BUNDLE_DIR:Player>\" \"$tpl\"; rm -rf \"$tpl/Contents/MacOS/.Cache\" \"$tpl/Contents/MacOS/ScriptAssemblies\" \"$tpl/Contents/MacOS/tools\" \"$tpl/Contents/MacOS/AssetDatabase.assetdb\" \"$tpl/Contents/MacOS/Packages\" \"$tpl/Contents/Resources/Assets/RenderPipelines\""
+            COMMAND /bin/sh -c "set -e; tpl=\"${_ge_player_template}\"; rm -rf \"$tpl\"; mkdir -p \"$(dirname \"$tpl\")\"; /usr/bin/ditto \"$<TARGET_BUNDLE_DIR:Player>\" \"$tpl\"; rm -rf \"$tpl/Contents/MacOS/.Cache\" \"$tpl/Contents/MacOS/ScriptAssemblies\" \"$tpl/Contents/MacOS/tools\" \"$tpl/Contents/MacOS/AssetDatabase.assetdb\" \"$tpl/Contents/MacOS/Packages\" \"$tpl/Contents/Resources/Assets/RenderPipelines\" \"$tpl/Contents/Resources/Assets/Textures\" \"$tpl/Contents/Resources/Assets/SkeletonProfiles\"; rm -f \"$tpl\"/Contents/Resources/Assets/Fonts/*.ttf; find \"$tpl/Contents/Resources/Assets/Materials\" -type f -name '*.material' -delete"
             ${_ge_player_template_resign}
             COMMENT "Staging prebuilt Player.app template into Editor SDK (macOS)"
             VERBATIM

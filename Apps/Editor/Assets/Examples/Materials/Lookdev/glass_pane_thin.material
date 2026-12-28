@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 3,
+  "materialName": "Lookdev - Thin Pane",
+  "lightingModel": "StandardPBR",
+  "alphaMode": "Opaque",
+  "doubleSided": false,
+  "surfaceShader": "Surfaces/standard_pbr.glsl",
+  "properties": {
+    "baseColor": [1.0, 1.0, 1.0, 1.0],
+    "metallic": 0.0,
+    "roughness": 0.04,
+    "enableTransmission": true,
+    "transmissionColor": [0.82, 0.95, 0.92],
+    "transmissionWeight": 1.0,
+    "specularIor": 1.02
+  },
+  "textures": {}
+}

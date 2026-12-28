@@ -1,7 +1,10 @@
 #include "Engine/GameUI/GameplayUI.h"
 #include "SessionEvent.h"
 
+#include "Core/Engine.h"
 #include "Engine/GameUI/GameUIHost.h"
+#include "Input/InputSystem.h"
+#include "UI/Interaction/InputQueries.h"
 #include "UI/UIElement.h"
 #include "UI/UIEvents.h"
 #include "UI/UIManager.h"
@@ -51,6 +54,24 @@ UIElement* FindPointerTargetAt(Mathematics::Vector2 position)
     // The host's root fills the window and belongs to no document: open screen finds nothing.
     UIElement* target = ui->FindPointerTargetAt(position.x, position.y);
     return target == ui->GetRootElement() ? nullptr : target;
+}
+
+bool TakesPointerPressAt(Mathematics::Vector2 surfacePoint, UIElement** outReceiver)
+{
+    if (outReceiver)
+        *outReceiver = nullptr;
+    UIManager* ui = GetUIManager();
+    const Input::InputSystem* input = EngineCore::GetInstance().GetRuntimeInput();
+    if (!ui || !input)
+        return false;
+    const UIElement* root = ui->GetRootElement();
+    const Mathematics::Vector2 surface = input->GetPlaySurfaceSize();
+    if (!root || surface.x <= 0.0f || surface.y <= 0.0f)
+        return false;
+    // The game UI covers the play surface: its root box is the surface, in UI pixels.
+    const Mathematics::Vector2 uiPoint(surfacePoint.x * root->GetLayoutWidth() / surface.x,
+                                       surfacePoint.y * root->GetLayoutHeight() / surface.y);
+    return UI::TakesPointerPressAt(*ui, uiPoint, outReceiver);
 }
 
 uint64_t GetBindGeneration()

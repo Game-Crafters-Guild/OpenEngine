@@ -5,6 +5,7 @@
 #include "Water/water_shading.glsl"
 #include "Ocean/ocean_surface_material.glsl"
 #include "Includes/masked_bilinear.glsl"
+#include "Includes/quad_any.glsl"
 
 // Requires: Includes/surface_io.glsl (included by the adapter)
 
@@ -249,19 +250,38 @@ float WaterAccumulatedShadow(vec2 worldXZ, float engineShadow)
     return OceanAccumulatedShadow(worldXZ, engineShadow).y;
 }
 
+#if defined(GE_USER_OCEAN_CLIP)
+// The clipped program (OceanSurfaceProgram::Clipped): per-fragment clip state read by adapter_forward.glsl after all
+// derivatives, lighting and IBL. The open program holds no kill, so the depth test runs before its fragments.
+bool oceanFragmentClipped = false;
+#define GE_SURFACE_DISCARD oceanFragmentClipped
+#endif
+
 SurfaceOutput EvaluateSurface(SurfaceInput sIn)
 {
+#if defined(GE_USER_OCEAN_CLIP)
+    // Clip cascade: flag clipped fragments for adapter discard after shading, lighting and IBL
+    // so surviving lanes in a 2x2 quad keep valid derivatives. Skip ocean shading when all four
+    // lanes of the quad are clipped.
+    oceanFragmentClipped = OceanSampleClip(sIn.uv0) > 0.5;
+#if !defined(GE_COMPAT_PROFILE)
+    if (uClipAvailable != 0u)
+    {
+        if (!GE_QuadAny(!oceanFragmentClipped))
+            return DefaultSurfaceOutput();
+    }
+    else if (oceanFragmentClipped)
+    {
+        return DefaultSurfaceOutput();
+    }
+#else
+    if (oceanFragmentClipped)
+        return DefaultSurfaceOutput();
+#endif
+#endif
+
     OceanResolveSurfaceMaterial(sIn.uv0, uMaterialEdgePhase);
     float surfaceFootprint = WaterSurfaceFootprint(sIn);
-
-    // Clip surface (Phase 10): cut holes in the water (harbors, boat interiors).
-    // The clip cascade stores a per-texel clip state baked from the tagged clip
-    // sources; where it exceeds 0.5 the fragment is discarded so nothing renders
-    // (no colour, no depth) — leaving whatever is behind the water visible. Done
-    // first so a clipped fragment costs no further shading. Inert (returns the
-    // default state) when the cascade is inactive, so the surface stays solid.
-    if (OceanSampleClip(sIn.uv0) > 0.5)
-        discard;
 
     // macroN = the wave normal that drives foam, depth tint, screen-space lookups,
     // shadows, and depth lookups.

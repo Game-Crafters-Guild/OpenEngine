@@ -214,7 +214,7 @@ TEST(AudioAacRefusal, ImportedAacIsNotAudioAndReportsPlainRefusalOnScanAndLoad)
         // WarnUnsupportedAssetOnce again and must not repeat the warning.
         GameEngine::Vector<AssetMetadata> batch;
         batch.push_back(metadata);
-        (void)manager.GetRegistry().RegisterAssetMetadataBatch(std::move(batch), nullptr);
+        (void)manager.GetRegistry().RegisterAssetMetadataBatch(std::move(batch));
     }
 
     EXPECT_EQ(metadata.Type, AssetType::Unknown);
@@ -268,7 +268,7 @@ TEST(AudioAacRefusal, M4aIsRefusedWithPlainFormatMessageOnDirectLoadScanAndAsset
         ASSERT_TRUE(manager.GetRegistry().TryGetAssetMetadata(m4aPath, metadata));
         GameEngine::Vector<AssetMetadata> batch;
         batch.push_back(metadata);
-        (void)manager.GetRegistry().RegisterAssetMetadataBatch(std::move(batch), nullptr);
+        (void)manager.GetRegistry().RegisterAssetMetadataBatch(std::move(batch));
     }
 
     EXPECT_EQ(metadata.Type, AssetType::Unknown);

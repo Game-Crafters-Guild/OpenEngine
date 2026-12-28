@@ -342,7 +342,7 @@ void CubeLutThumbnailHandler::TickRenderRG(uint64_t windowId, Rendering::RenderG
 }
 
 bool CubeLutThumbnailHandler::RegisterReadyThumbnailsRG(uint64_t windowId, UIManager* ui,
-                                                       Rendering::RenderGraph::RGFrame* pureFrame)
+                                                       Rendering::RenderGraph::RGFrame& frame)
 {
     auto win = m_Windows.find(windowId);
     if (!ui || win == m_Windows.end())
@@ -363,20 +363,13 @@ bool CubeLutThumbnailHandler::RegisterReadyThumbnailsRG(uint64_t windowId, UIMan
             changed = true;
         // The tonemap emits display-referred linear [0, 1]: the same producer and space as the
         // model thumbnails.
-        if (pureFrame)
-        {
-            ui->SetExternalTextureRG(key, width, height, UI::UITextureSpace::DisplayLinearSdr(),
-                                     Rendering::TextureFormat::R16G16B16A16_FLOAT);
-            const Rendering::RenderGraph::RGTexture tex = pureFrame->ImportExternalTexture(
-                kBandDebugName, band.Texture, Rendering::ResourceState::ShaderResource,
-                Rendering::TextureFormat::R16G16B16A16_FLOAT);
-            if (tex.IsValid())
-                ui->PublishExternalTextureRG(key, *pureFrame, tex);
-        }
-        else
-        {
-            ui->SetExternalTexture(key, band.Texture, width, height, UI::UITextureSpace::DisplayLinearSdr());
-        }
+        ui->SetExternalTextureRG(key, width, height, UI::UITextureSpace::DisplayLinearSdr(),
+                                 Rendering::TextureFormat::R16G16B16A16_FLOAT);
+        const Rendering::RenderGraph::RGTexture tex = frame.ImportExternalTexture(
+            kBandDebugName, band.Texture, Rendering::ResourceState::ShaderResource,
+            Rendering::TextureFormat::R16G16B16A16_FLOAT);
+        if (tex.IsValid())
+            ui->PublishExternalTextureRG(key, frame, tex);
         band.UiBound = true;
     }
     return changed;

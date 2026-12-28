@@ -320,7 +320,7 @@ TEST_F(HumanoidRetargetEndToEndSmokeTest, ThirtyFrames_ProducesValidNonIdentityF
     Components::HumanoidRetargeterComponent rc;
     rc.Map.Set(map.GetGUID());
     rc.SourceClipIndex = clipIndex;
-    rc.ClipTimeSeconds = 0.0f;
+    rc.ClipAnchorSeconds = 0.0f;
     rc.Loop = true;
     rc.Speed = 1.0f;
 

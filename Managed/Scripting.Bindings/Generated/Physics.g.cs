@@ -95,27 +95,29 @@ namespace GameEngine.Scripting
     {
         public const uint AllLayers = 4294967295u;
 
-        private static readonly BindingTable s_Table = BindingTable.Acquire("Physics", 0x1DAD1E799464748CUL, 20);
+        private static readonly BindingTable s_Table = BindingTable.Acquire("Physics", 0x49ABCB658467D94BUL, 22);
         private static readonly delegate* unmanaged[Cdecl]<ulong, Vector3*, int> s_AddImpulse = (delegate* unmanaged[Cdecl]<ulong, Vector3*, int>)s_Table[0];
         private static readonly delegate* unmanaged[Cdecl]<ulong, Vector3*, WorldPosition*, int> s_AddImpulseAtPosition = (delegate* unmanaged[Cdecl]<ulong, Vector3*, WorldPosition*, int>)s_Table[1];
         private static readonly delegate* unmanaged[Cdecl]<WorldPosition*, Vector3*, Quaternion*, Entity*, int, uint, byte, int*, int> s_BoxOverlap = (delegate* unmanaged[Cdecl]<WorldPosition*, Vector3*, Quaternion*, Entity*, int, uint, byte, int*, int>)s_Table[2];
         private static readonly delegate* unmanaged[Cdecl]<ulong, Vector3*, int> s_GetAngularVelocity = (delegate* unmanaged[Cdecl]<ulong, Vector3*, int>)s_Table[3];
         private static readonly delegate* unmanaged[Cdecl]<ulong, Vector3*, int> s_GetDesiredVelocity = (delegate* unmanaged[Cdecl]<ulong, Vector3*, int>)s_Table[4];
-        private static readonly delegate* unmanaged[Cdecl]<ulong, Vector3*, int> s_GetLinearVelocity = (delegate* unmanaged[Cdecl]<ulong, Vector3*, int>)s_Table[5];
-        private static readonly delegate* unmanaged[Cdecl]<ulong, byte*, int> s_IsGrounded = (delegate* unmanaged[Cdecl]<ulong, byte*, int>)s_Table[6];
-        private static readonly delegate* unmanaged[Cdecl]<WorldPosition*, Vector3*, RayHit*, float, uint, byte, byte*, int> s_RayCast = (delegate* unmanaged[Cdecl]<WorldPosition*, Vector3*, RayHit*, float, uint, byte, byte*, int>)s_Table[7];
-        private static readonly delegate* unmanaged[Cdecl]<WorldPosition*, Vector3*, RayHit*, int, float, uint, byte, int*, int> s_RayCastAll = (delegate* unmanaged[Cdecl]<WorldPosition*, Vector3*, RayHit*, int, float, uint, byte, int*, int>)s_Table[8];
-        private static readonly delegate* unmanaged[Cdecl]<ulong, Vector3*, int> s_SetAngularVelocity = (delegate* unmanaged[Cdecl]<ulong, Vector3*, int>)s_Table[9];
-        private static readonly delegate* unmanaged[Cdecl]<ulong, Vector3*, int> s_SetDesiredVelocity = (delegate* unmanaged[Cdecl]<ulong, Vector3*, int>)s_Table[10];
-        private static readonly delegate* unmanaged[Cdecl]<ulong, Vector3*, int> s_SetLinearVelocity = (delegate* unmanaged[Cdecl]<ulong, Vector3*, int>)s_Table[11];
-        private static readonly delegate* unmanaged[Cdecl]<ulong, ScriptCallbackData*, ulong*, int> s_SubscribeContactBegin = (delegate* unmanaged[Cdecl]<ulong, ScriptCallbackData*, ulong*, int>)s_Table[12];
-        private static readonly delegate* unmanaged[Cdecl]<ulong, int> s_UnsubscribeContactBegin = (delegate* unmanaged[Cdecl]<ulong, int>)s_Table[13];
-        private static readonly delegate* unmanaged[Cdecl]<ulong, ScriptCallbackData*, ulong*, int> s_SubscribeContactEnd = (delegate* unmanaged[Cdecl]<ulong, ScriptCallbackData*, ulong*, int>)s_Table[14];
-        private static readonly delegate* unmanaged[Cdecl]<ulong, int> s_UnsubscribeContactEnd = (delegate* unmanaged[Cdecl]<ulong, int>)s_Table[15];
-        private static readonly delegate* unmanaged[Cdecl]<ulong, ScriptCallbackData*, ulong*, int> s_SubscribeTriggerEnter = (delegate* unmanaged[Cdecl]<ulong, ScriptCallbackData*, ulong*, int>)s_Table[16];
-        private static readonly delegate* unmanaged[Cdecl]<ulong, int> s_UnsubscribeTriggerEnter = (delegate* unmanaged[Cdecl]<ulong, int>)s_Table[17];
-        private static readonly delegate* unmanaged[Cdecl]<ulong, ScriptCallbackData*, ulong*, int> s_SubscribeTriggerExit = (delegate* unmanaged[Cdecl]<ulong, ScriptCallbackData*, ulong*, int>)s_Table[18];
-        private static readonly delegate* unmanaged[Cdecl]<ulong, int> s_UnsubscribeTriggerExit = (delegate* unmanaged[Cdecl]<ulong, int>)s_Table[19];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, Vector3*, int> s_GetGroundVelocity = (delegate* unmanaged[Cdecl]<ulong, Vector3*, int>)s_Table[5];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, Vector3*, int> s_GetLinearVelocity = (delegate* unmanaged[Cdecl]<ulong, Vector3*, int>)s_Table[6];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, byte*, int> s_IsGrounded = (delegate* unmanaged[Cdecl]<ulong, byte*, int>)s_Table[7];
+        private static readonly delegate* unmanaged[Cdecl]<WorldPosition*, Vector3*, RayHit*, float, uint, byte, byte*, int> s_RayCast = (delegate* unmanaged[Cdecl]<WorldPosition*, Vector3*, RayHit*, float, uint, byte, byte*, int>)s_Table[8];
+        private static readonly delegate* unmanaged[Cdecl]<WorldPosition*, Vector3*, RayHit*, int, float, uint, byte, int*, int> s_RayCastAll = (delegate* unmanaged[Cdecl]<WorldPosition*, Vector3*, RayHit*, int, float, uint, byte, int*, int>)s_Table[9];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, Vector3*, int> s_SetAngularVelocity = (delegate* unmanaged[Cdecl]<ulong, Vector3*, int>)s_Table[10];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, WorldPosition*, byte*, int> s_SetCharacterPosition = (delegate* unmanaged[Cdecl]<ulong, WorldPosition*, byte*, int>)s_Table[11];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, Vector3*, int> s_SetDesiredVelocity = (delegate* unmanaged[Cdecl]<ulong, Vector3*, int>)s_Table[12];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, Vector3*, int> s_SetLinearVelocity = (delegate* unmanaged[Cdecl]<ulong, Vector3*, int>)s_Table[13];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, ScriptCallbackData*, ulong*, int> s_SubscribeContactBegin = (delegate* unmanaged[Cdecl]<ulong, ScriptCallbackData*, ulong*, int>)s_Table[14];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, int> s_UnsubscribeContactBegin = (delegate* unmanaged[Cdecl]<ulong, int>)s_Table[15];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, ScriptCallbackData*, ulong*, int> s_SubscribeContactEnd = (delegate* unmanaged[Cdecl]<ulong, ScriptCallbackData*, ulong*, int>)s_Table[16];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, int> s_UnsubscribeContactEnd = (delegate* unmanaged[Cdecl]<ulong, int>)s_Table[17];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, ScriptCallbackData*, ulong*, int> s_SubscribeTriggerEnter = (delegate* unmanaged[Cdecl]<ulong, ScriptCallbackData*, ulong*, int>)s_Table[18];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, int> s_UnsubscribeTriggerEnter = (delegate* unmanaged[Cdecl]<ulong, int>)s_Table[19];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, ScriptCallbackData*, ulong*, int> s_SubscribeTriggerExit = (delegate* unmanaged[Cdecl]<ulong, ScriptCallbackData*, ulong*, int>)s_Table[20];
+        private static readonly delegate* unmanaged[Cdecl]<ulong, int> s_UnsubscribeTriggerExit = (delegate* unmanaged[Cdecl]<ulong, int>)s_Table[21];
 
         /// <summary>
         /// Writes the entity of every body that overlaps a box into bodies, in no fixed order. The box is centered at center, extends halfExtents from it along each of its axes (in meters, each above 0), and is turned by rotation. Returns the number of bodies in the box. When that is more than bodies holds, the ones that fit are written: call again with a larger buffer to get all of them. A buffer of length 0 asks the number only. 0 outside play mode. Only bodies on a layer of layerMask are found; triggers are found unless ignoreTriggers is true.
@@ -391,7 +393,7 @@ namespace GameEngine.Scripting
             }
 
             /// <summary>
-            /// The velocity the entity's CharacterController moves at: X and Z replace the motion every physics step, and a Y above 0 is a jump at that speed. Zero for an entity with no CharacterController.
+            /// The velocity the entity's CharacterController moves at, along the axes of the world: X and Z replace the motion every physics step, and a Y above 0 is a jump at that speed. The physics step adds the motion of the ground under the character, and in the air the speed of the ground that it left. Zero for an entity with no CharacterController.
             /// </summary>
             /// <remarks>Call it on the main thread. A call from any other thread, or from a job, throws EngineCallException.</remarks>
             public Vector3 GetDesiredVelocity()
@@ -400,6 +402,19 @@ namespace GameEngine.Scripting
                 int code = s_GetDesiredVelocity(m_Entity.Bits, &result);
                 if (code != 0 && code != BindingErrors.NotInitialized)
                     BindingErrors.Throw(code, "Physics.GetDesiredVelocity");
+                return result;
+            }
+
+            /// <summary>
+            /// The velocity that the ground gives the entity's character, at its feet. In the air, the velocity of the ground that it left, less the part that a wall stopped. Add it to the velocity of a thing that the character throws. Zero for an entity with no CharacterController, and outside play mode.
+            /// </summary>
+            /// <remarks>Call it on the main thread. A call from any other thread, or from a job, throws EngineCallException.</remarks>
+            public Vector3 GetGroundVelocity()
+            {
+                Vector3 result = default;
+                int code = s_GetGroundVelocity(m_Entity.Bits, &result);
+                if (code != 0 && code != BindingErrors.NotInitialized)
+                    BindingErrors.Throw(code, "Physics.GetGroundVelocity");
                 return result;
             }
 
@@ -441,7 +456,20 @@ namespace GameEngine.Scripting
             }
 
             /// <summary>
-            /// Sets the velocity the entity's CharacterController moves at.
+            /// Moves the entity's character at once to position, the bottom of its capsule: it stops, finds its ground there, and the Transform holds the place on return. Main thread only. Returns false, with no change, outside play mode, for an entity without a CharacterController or Transform, with a PhysicsBody or a Parent, or for a NaN or far position.
+            /// </summary>
+            /// <remarks>Call it on the main thread. A call from any other thread, or from a job, throws EngineCallException.</remarks>
+            public bool SetCharacterPosition(WorldPosition position)
+            {
+                byte result = default;
+                int code = s_SetCharacterPosition(m_Entity.Bits, &position, &result);
+                if (code != 0 && code != BindingErrors.NotInitialized)
+                    BindingErrors.Throw(code, "Physics.SetCharacterPosition");
+                return result != 0;
+            }
+
+            /// <summary>
+            /// Sets the velocity the entity's CharacterController moves at. Do not add the velocity of the ground: the physics step does it.
             /// </summary>
             /// <remarks>Call it on the main thread. A call from any other thread, or from a job, throws EngineCallException.</remarks>
             public void SetDesiredVelocity(Vector3 velocity)

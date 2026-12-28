@@ -2,17 +2,19 @@
 
 #include "Engine/Rendering/MaterialShaderPackageBuilder.h"
 #include "Engine/Rendering/ShaderCompileErrorLog.h"
+#include "FileSystem/Content/ContentSources.h"
 #include "Logger/Logger.h"
 #include "Rendering/Core/Device.h"
+#include "Rendering/Core/Pipeline/FramePipelineWork.h"
 #include "Rendering/Materials/MaterialBuildService.h"
 #include "Rendering/Materials/MaterialBuilder.h"
 #include "Rendering/Materials/MaterialKeywordDerivation.h"
 #include "Rendering/Materials/Shader/ShaderComposer.h"
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <cassert>
-#include <cctype>
 
 namespace GameEngine
 {
@@ -111,6 +113,7 @@ std::shared_ptr<SharedShaderVariant> ShaderCompilationCache::GetOrCompile(
             compileEnteredHook = m_CompileEnteredHook;
         }
     }
+    const Rendering::FramePipelineWork::CompileScope compileScope(debugName);
     if (!myPromise)
         return waitFuture.get(); // another thread is compiling this key — wait for it
 
@@ -178,8 +181,7 @@ std::shared_ptr<SharedShaderVariant> ShaderCompilationCache::GetOrCompile(
         // plant an error row no later success can ever clear.
         if (!materialAssetPath.empty())
         {
-            std::error_code ec;
-            if (!fs::exists(materialAssetPath, ec))
+            if (!FileSystem::ContentOrDiskHasFile(materialAssetPath))
             {
                 Logger::Log::Info(
                     "ShaderCompilationCache '{}': material file vanished mid-build "
@@ -238,18 +240,19 @@ std::shared_ptr<SharedShaderVariant> ShaderCompilationCache::GetOrCompile(
         }
     }
 
-    const auto& pkg = *buildResult.package;
+    auto& pkg = *buildResult.package;
     auto variant = std::make_shared<SharedShaderVariant>();
 
     auto itVs = pkg.stageBytes.find("vs");
     auto itFs = pkg.stageBytes.find("fs");
     if (itVs != pkg.stageBytes.end())
-        variant->vertexBytes = itVs->second;
+        variant->vertexBytes = std::move(itVs->second);
     if (itFs != pkg.stageBytes.end())
-        variant->fragmentBytes = itFs->second;
+        variant->fragmentBytes = std::move(itFs->second);
 
-    variant->meta = std::make_shared<Rendering::ShaderMeta>(pkg.meta);
-    variant->setLayouts = Rendering::MaterialBuilder::BuildSetLayouts(pkg.meta);
+    // The layout borrows binding names from the reflected metadata. Keep their owner with the variant.
+    variant->meta = std::make_shared<Rendering::ShaderMeta>(std::move(pkg.meta));
+    variant->setLayouts = Rendering::MaterialBuilder::BuildSetLayouts(*variant->meta);
 
     result = variant;
     return publish();
@@ -296,18 +299,13 @@ ShaderFileDependents ShaderCompilationCache::InvalidateEntriesForShaderFile(
     ShaderFileDependents dependents;
     if (fileName.empty())
         return dependents;
-    std::string wanted = fileName;
-    std::transform(wanted.begin(), wanted.end(), wanted.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    const std::string wanted = ToLowerAscii(fileName);
 
+    // An authored reference is UTF-8 text.
     auto references = [&wanted](const std::string& authoredPath)
     {
-        if (authoredPath.empty())
-            return false;
-        std::string fn = std::filesystem::path(authoredPath).filename().string();
-        std::transform(fn.begin(), fn.end(), fn.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        return fn == wanted;
+        const std::optional<std::filesystem::path> authored = PathFromUtf8IfValid(authoredPath);
+        return authored && LowerCaseFileName(*authored) == wanted;
     };
 
     std::lock_guard lock(m_Mutex);
@@ -361,18 +359,15 @@ ShaderFileDependents ShaderCompilationCache::InvalidateEntriesForShaderFile(
 }
 
 std::vector<std::string> ShaderCompilationCache::ToLowercaseFilenames(
-    const std::vector<std::string>& paths)
+    const std::vector<std::filesystem::path>& paths)
 {
     std::vector<std::string> names;
     names.reserve(paths.size());
-    for (const std::string& path : paths)
+    for (const std::filesystem::path& path : paths)
     {
-        std::string fn = std::filesystem::path(path).filename().string();
-        if (fn.empty())
-            continue;
-        std::transform(fn.begin(), fn.end(), fn.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        names.push_back(std::move(fn));
+        std::string name = LowerCaseFileName(path);
+        if (!name.empty())
+            names.push_back(std::move(name));
     }
     return names;
 }

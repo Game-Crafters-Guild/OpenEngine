@@ -159,7 +159,6 @@ TEST(DeviceLostEcsRecovery, ZeroesMorphHandleForceDirtiesAndReRegisters)
     e.Set(mr);
     Components::MorphTargetWeights morph{};
     morph.weights[0] = 1.0f; // non-zero: registers a runtime morphed mesh
-    morph.version = 2;
     e.Set(morph);
     e.Set(Components::LocalBounds{});
     world.ProcessCommands();
@@ -200,6 +199,7 @@ TEST(DeviceLostEcsRecovery, ZeroesMorphHandleForceDirtiesAndReRegisters)
     ASSERT_NE(weights, nullptr);
     EXPECT_NE(weights->runtimeMeshGpuHandleId, 0u)
         << "MorphTargetSystem must re-register the runtime mesh after the pass zeroed it";
+    EXPECT_NE(weights->runtimeMeshGpuHandleId, runtimeHandleBefore) << "the entry of the lost device stays in use";
 
     rs.Shutdown();
     device->Shutdown();

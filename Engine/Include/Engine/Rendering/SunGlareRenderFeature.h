@@ -123,11 +123,11 @@ class SunGlareRenderFeature : public IRenderFeature
     {
         return sampleCount > 1u ? m_PipelineIdMS : m_PipelineId;
     }
-    // The layout that matches GetPipelineId(sampleCount): the multisampled one declares the
+    // The set matching GetPipelineId(sampleCount) owns its layout. The multisampled layout declares the
     // depth probe as a multisampled image, which WebGPU bakes into the bind group layout.
-    const ::GameEngine::Rendering::DescriptorSetLayoutDesc& GetLayout(uint32_t sampleCount) const
+    const ::GameEngine::Rendering::DescriptorSetDesc& GetSetDesc(uint32_t sampleCount) const
     {
-        return sampleCount > 1u ? m_LayoutMS : m_Layout;
+        return sampleCount > 1u ? m_SetDescMS : m_SetDesc;
     }
     ::GameEngine::Rendering::SamplerHandle GetSampler() const { return m_Sampler; }
 
@@ -145,9 +145,9 @@ class SunGlareRenderFeature : public IRenderFeature
     {
         return m_CastersPipelineId;
     }
-    const ::GameEngine::Rendering::DescriptorSetLayoutDesc& GetCastersLayout() const
+    const ::GameEngine::Rendering::DescriptorSetDesc& GetCastersSetDesc() const
     {
-        return m_CastersLayout;
+        return m_CastersSetDesc;
     }
     uint32_t GetCastersShadowArrayBinding() const { return m_CastersShadowArrayBinding; }
     uint32_t GetCastersShadowDataBinding() const { return m_CastersShadowDataBinding; }
@@ -190,8 +190,8 @@ class SunGlareRenderFeature : public IRenderFeature
     ::GameEngine::Rendering::PipelineDesc m_Pipeline{};
     ::GameEngine::Rendering::GraphicsPipelineId m_PipelineId{};
     ::GameEngine::Rendering::GraphicsPipelineId m_PipelineIdMS{};
-    ::GameEngine::Rendering::DescriptorSetLayoutDesc m_Layout{};
-    ::GameEngine::Rendering::DescriptorSetLayoutDesc m_LayoutMS{};
+    ::GameEngine::Rendering::DescriptorSetDesc m_SetDesc{.debugName = "SunGlare.DS", .transient = true};
+    ::GameEngine::Rendering::DescriptorSetDesc m_SetDescMS{.debugName = "SunGlare.DS", .transient = true};
     ::GameEngine::Rendering::SamplerHandle m_Sampler{};
     ::GameEngine::Rendering::SamplerHandle m_ShadowSampler{};
     uint32_t m_TransmittanceBinding = 0;
@@ -200,7 +200,7 @@ class SunGlareRenderFeature : public IRenderFeature
     uint32_t m_CastersBinding = 3;
     uint32_t m_ExposureBinding = 5;
     ::GameEngine::Rendering::ComputePipelineId m_CastersPipelineId{};
-    ::GameEngine::Rendering::DescriptorSetLayoutDesc m_CastersLayout{};
+    ::GameEngine::Rendering::DescriptorSetDesc m_CastersSetDesc{.debugName = "SunGlare.Casters.DS", .transient = true};
     uint32_t m_CastersShadowArrayBinding = 0;
     uint32_t m_CastersShadowDataBinding = 1;
     uint32_t m_CastersOutputBinding = 2;

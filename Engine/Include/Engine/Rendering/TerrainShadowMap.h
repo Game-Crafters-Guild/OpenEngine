@@ -57,7 +57,7 @@ struct TerrainShadowMap
     float SamplesV = 0.0f;
     // The terrain draw's level scale for this view: a receiver d meters from the eye is drawn at the
     // continuous level log2(d x DrawLevelScale) (cbt_height_chain.glsl CBT_ChainLevel); 0 when the draw
-    // has no level rule (no height chain), and then no receiver reads the lit field.
+    // has no level rule (it is neither paged nor chained), and then no receiver reads the lit field.
     float DrawLevelScale = 0.0f;
 };
 

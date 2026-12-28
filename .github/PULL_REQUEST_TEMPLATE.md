@@ -8,7 +8,7 @@
 
 ## Verification
 
-<!-- The table: each suite with declared = ran + disabled, the red-first run named, captures with their recorded pose where anything visible changed. -->
+<!-- How you tested it: the test suites you ran and their results, the test that fails without this change, and pictures before and after for a visible change. -->
 
 ## Not verified
 
@@ -16,4 +16,4 @@
 
 ## Certification
 
-- [ ] I certify, under the Developer Certificate of Origin 1.1 (https://developercertificate.org), that I have the right to submit this contribution and that it is licensed under this repository's MIT licence; I keep the copyright in it. If this is my first contribution, I have added one line to `AUTHORS.md`.
+- [ ] I certify, under the Developer Certificate of Origin 1.1 (https://developercertificate.org), that I have the right to submit this contribution and that it is licensed under this repository's MIT license; I keep the copyright in it. If this is my first contribution, I have added one line to `AUTHORS.md`.

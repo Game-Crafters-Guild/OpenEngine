@@ -11,6 +11,7 @@
 #include "UI/UIManager.h"
 
 #include <array>
+#include <format>
 #include <memory>
 #include <string_view>
 
@@ -74,6 +75,7 @@ ConfirmActionModal::ConfirmActionModal()
         return;
     m_Backdrop = backdrop.get();
     m_Backdrop->SetFocusable(true);
+    m_Backdrop->SetTabIndex(-1);
     m_Window = m_Backdrop->FindById("confirm-action-window"_sid);
     m_Title = m_Backdrop->FindById("confirm-action-title"_sid);
     m_ScrollView = dynamic_cast<ScrollView*>(m_Backdrop->FindById("confirm-action-scroll"_sid));
@@ -90,16 +92,17 @@ ConfirmActionModal::ConfirmActionModal()
     if (m_ConfirmBtn)
         m_ConfirmBtn->RegisterEventHandler(kEventButtonClick, [this](UIEvent&) { OnConfirmClicked(); });
 
-    // Enter and Escape reach this handler from the backdrop (Show focuses it)
-    // and bubble up to it from the dismiss button (ShowNotice focuses that,
-    // which handles Enter itself as a click).
+    // Keys reach this handler from the backdrop (Show focuses it) and bubble up from the buttons (ShowNotice
+    // focuses the dismiss button, which handles Enter itself). Escape cancels. A notice dismisses on Enter and
+    // NumPadEnter; a confirmation consumes both and does nothing, so neither key confirms.
     m_Backdrop->RegisterEventHandler(kEventKeyDown, [this](UIEvent& e)
     {
         if (!m_Visible) return;
         if (e.Key == Input::kKeyCode_Enter || e.Key == Input::kKeyCode_NumPadEnter)
         {
             e.Handled = true;
-            OnConfirmClicked();
+            if (m_IsNotice)
+                OnConfirmClicked();
         }
         else if (e.Key == Input::kKeyCode_Escape)
         {
@@ -112,10 +115,14 @@ ConfirmActionModal::ConfirmActionModal()
 }
 
 void ConfirmActionModal::Show(const std::string& title, const std::string& message,
-                              const std::string& confirmLabel)
+                              const std::string& confirmLabel, const std::string& cancelLabel)
 {
+    m_IsNotice = false;
     if (m_CancelBtn)
+    {
+        m_CancelBtn->SetText(cancelLabel);
         m_CancelBtn->RemoveClass(kHiddenClass);
+    }
     if (m_Markdown)
     {
         m_Markdown->SetMarkdown({});
@@ -134,6 +141,7 @@ void ConfirmActionModal::Show(const std::string& title, const std::string& messa
 
 void ConfirmActionModal::ShowNotice(const Notice& notice)
 {
+    m_IsNotice = true;
     if (m_CancelBtn)
         m_CancelBtn->AddClass(kHiddenClass);
     const bool useMarkdown = !notice.MessageMarkdown.empty() && m_Markdown != nullptr;
@@ -179,6 +187,9 @@ void ConfirmActionModal::Present(const std::string& title, const std::string& me
     if (m_ScrollView)
         m_ScrollView->SetScrollY(0.0f);
     AddClass("visible");
+    for (UIElement* const element : {static_cast<UIElement*>(m_CancelBtn), static_cast<UIElement*>(m_ConfirmBtn),
+                                     static_cast<UIElement*>(m_Markdown)})
+        GiveIdOfItsOwn(element);
     if (GetOwnerManager() && focusTarget)
     {
         focusTarget->PostSafeAction([focusTarget]()
@@ -187,6 +198,15 @@ void ConfirmActionModal::Present(const std::string& title, const std::string& me
                 manager->FocusElement(focusTarget);
         });
     }
+}
+
+void ConfirmActionModal::GiveIdOfItsOwn(UIElement* element) const
+{
+    UIElement* const root = GetOwnerManager() ? GetOwnerManager()->GetRootElement() : nullptr;
+    if (!root || !element || root->FindById(HashStringId(element->GetId())) == element)
+        return;
+    static int nextNumber = 2;
+    element->SetId(std::format("{}-{}", element->GetId(), nextNumber++));
 }
 
 void ConfirmActionModal::Hide()

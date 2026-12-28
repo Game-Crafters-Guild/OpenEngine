@@ -2,10 +2,11 @@
 
 // The Navigation script API: what a game asks of a NavigationSurface and of a NavigationAgent. Every
 // marked declaration is generated into the C# binding (Navigation, and entity.Navigation); a native
-// script calls the same functions. Points and boxes are in world meters; +Y is up.
+// script calls the same functions and the unmarked ones. Points and boxes are in world meters; +Y is up.
 
 #include "ECS/ECS.h"
 #include "Mathematics/WorldPosition.h"
+#include "Pathfinding/PathfindingTypes.h"
 
 #include <cstdint>
 
@@ -28,8 +29,11 @@ enum class AgentState : std::uint8_t
     Waiting = 1,
     /// The agent walks its path to the destination.
     Walking = 2,
-    /// The agent reached its destination, within its Stopping Distance. With PartialPath, it
-    /// reached the reachable point nearest the destination.
+    /// The agent reached its destination, within its Stopping Distance. With PartialPath, it reached the reachable
+    /// point nearest the destination. On a mesh surface, it also arrives when other agents keep it from the destination
+    /// for a quarter of a second: agents that arrived there, or an agent that stands less than their two radii from it.
+    /// An agent stands when it arrived, stops at the end of its own path, or stops anywhere for 3 s. An agent sent to
+    /// a body that agents walk round arrives when it touches the body.
     Arrived = 3,
     /// The agent cannot reach its destination; Reason says why. A NoRoute order tries again a few
     /// times a second.
@@ -59,6 +63,9 @@ enum class StatusReason : std::uint8_t
     /// The agent has a dynamic physics body, which would fight the movement: make the body
     /// kinematic or remove it. The order waits, and goes on once the body is kinematic.
     DynamicBody = 6,
+    /// An agent with no order closes the agent's way and does not make way: its Body is Holds Place, or it
+    /// has no place to step aside to. The order waits, and goes on once the way opens.
+    BlockedByAgent = 7,
 };
 
 /// An agent's order: where it stands, why it waits or failed, whether its path ends short of the
@@ -110,5 +117,16 @@ bool RequestBake(ECS::World& world, ECS::EntityHandle surface);
 // @ge-script @ge-context
 bool MarkDirty(ECS::World& world, ECS::EntityHandle surface, Mathematics::WorldPosition min,
                Mathematics::WorldPosition max);
+
+/// Fills `outRequest` for a path solve of the entity's NavigationAgent to `destination`, as its own orders
+/// solve: its own cells cost nothing, and the cells of other agents cost what they cost its orders. Start is
+/// where the agent stands; AgentRadius, AgentHeight and SmoothPath are the agent's. A game may overwrite End,
+/// Start, AgentRadius, AgentHeight and SmoothPath, and solve with NavigationWorld::FindPath on any map. Returns
+/// the map of the surface the agent's Surface names (or the only surface), or an invalid handle when that
+/// surface holds no baked or saved tiles. Returns an invalid handle and leaves `outRequest` unchanged when the
+/// entity has no NavigationAgent. Native only.
+Pathfinding::NavMapHandle MakeAgentPathRequest(ECS::World& world, ECS::EntityHandle agent,
+                                               Mathematics::WorldPosition destination,
+                                               Pathfinding::PathRequest& outRequest);
 
 } // namespace GameEngine::Navigation

@@ -10,7 +10,7 @@ A **Navigation Agent** walks a [Navigation Surface](navigation-surface.mdx) to a
 :::steps
 
 1. Select the entity that walks and choose **Add Component > Navigation > Navigation Agent**.
-2. Leave **Surface** empty when the scene has one Navigation Surface: the agent walks it. With several surfaces, pick the one the agent walks. An agent steers around the agents of its own surface only: agents of two surfaces that overlap walk through each other.
+2. Leave **Surface** empty when the scene has one Navigation Surface: the agent walks it. With several surfaces, pick the one the agent walks. A walking agent steers around the walking agents of its own surface only: walking agents of two mesh surfaces that overlap walk through each other. A walking agent on a mesh surface also steers around every agent that stands, waits for its path, or walks a grid surface over it.
 3. Set **Speed**, **Acceleration**, **Turn Speed**, **Stopping Distance**, **Radius**, and **Height** for the character.
 
 :::
@@ -103,11 +103,75 @@ void Update()
 
 The destination moves onto the walkable ground under or beside it, within 5 m above or below and twice the agent's **Radius** across. A point farther from the ground is refused: the order fails with `DestinationOffSurface`, and the log line gives the distance to the nearest walkable ground.
 
+### Solve a path without an order
+
+From C++, `Navigation::MakeAgentPathRequest` fills a `Pathfinding::PathRequest` for the agent, as its own orders solve: its own cells cost nothing, and the cells of other agents cost what they cost its orders. Solve the request with `NavigationWorld::FindPath`; it gives no order and moves nothing. The request starts where the agent stands and has the agent's radius, height and **Smooth Paths**. Overwrite `Start`, `End`, `AgentRadius`, `AgentHeight` or `SmoothPath` for another leg, such as the second leg of a route over a wall, and solve on any map. Do not write `ExcludeAgentId` or `CurrentTime`: only navigation knows them. Solve after the navigation step of the frame: the step removes the cell stamps that expire in it at its end, and a solve before that end also counts them.
+
+```cpp title="Show a route before the order"
+Pathfinding::PathRequest request;
+const Pathfinding::NavMapHandle map = Navigation::MakeAgentPathRequest(world, unit, target, request);
+auto& navigation = PathfindingECS::NavigationService::Get();
+Pathfinding::PathHandle path;
+if (navigation.FindPath(map, request, path) == Pathfinding::PathStatus::Complete)
+    DrawRoute(navigation.GetPathBuffer(), path);
+if (path.IsValid())
+    navigation.GetPathBuffer().FreePath(path);
+```
+
+The call returns the map of the agent's surface, or an invalid handle when that surface has no baked or saved tiles. When the entity has no `NavigationAgent`, it returns an invalid handle and does not write the request. `FindPath` returns `Partial` when the path ends at the reachable point nearest the target. C# has no form of this call.
+
 ## Facing
 
 The agent turns about the up axis to face the way it moves, on mesh and grid surfaces. **Turn Speed** is in degrees per second; at the default, 360, a half turn takes half a second. The turn runs on the simulation step, so the same steps give the same facing at any frame rate, and each frame draws the facing between the last two steps. Below 0.1 m/s the agent keeps its facing, so an agent that stops, arrives, or waits for other agents keeps the way it faced. When a game turns an agent, the next turn starts from that facing. A simulation system reads the facing from `NavigationAgentState::StepYaw`, in radians about up: 0 faces +Z, and a positive yaw turns +Z toward +X.
 
 The rotation of a turning agent is a turn about up only, with its scale kept: a pitch or a roll on the agent is lost when it turns. An agent that is the child of a turned entity with a uniform scale takes its turn in its parent's space, so it faces the way it moves in the world. Put a model that faces another way than +Z on a child entity. Set **Turn Speed** to 0 when the game turns its characters itself: navigation then does not change the rotation.
+
+## Bodies that agents walk round
+
+On a mesh surface, agents steer round each other while they walk. To make them steer round a body that navigation does not move, such as the player character or a cart that a game drives, give the body a **Navigation Obstacle** with the body's **Radius** and leave **Carve** off:
+
+```cpp title="Agents walk round the player"
+#include "PathfindingECS/Components/NavigationObstacle.h"
+
+world.AddComponent(player, Components::NavigationObstacle{0.4f}); // Radius 0.4 m, Height 2 m, Carve off
+```
+
+- Each simulation step reads the body's place from its WorldTransform, so it does not matter what moves the body: a character controller, a physics body, game code, or a parent entity. The navigation step runs after the physics writeback of the frame. The body's velocity is its last move, so an agent steers aside before a walking body reaches its path.
+- Navigation never moves the body and never writes its Transform. Agents keep at least their radius plus the obstacle's **Radius** from it, and they do not push it.
+- The body is a circle of **Radius** at its position, **Height** tall from it. For a shape that a circle fits badly, such as a long box, put several obstacles along it, or set **Carve** on one that stands still: Carve cuts its cylinder out of the surface and rebakes the tiles under it each time it moves.
+- An agent whose destination is the body's place, or less than the two radii from it, walks up to the body and arrives when it touches it, within 5 cm of the two radii. On the way, once the body is within 12 times the agent's radius, the agent stops steering round other agents and the body, so that it reaches the body; it still does not walk through them.
+- When there is no room to pass, such as a corridor that the body closes, the agent stands at the body, keeps its order with the state `Walking`, and goes on once the body moves away. When the surface has another way to the destination, the agent takes it ([A body that holds the way](#a-body-that-holds-the-way)).
+- Adding, moving, removing or disabling the obstacle rebakes nothing. An agent that steered round it walks straight on in the next step.
+- An agent that stands with no order (never ordered, after `ClearDestination`, or after a failed order) is a body that the walking agents steer round, with its own **Radius** and **Height**, and they do not push it. It needs no Navigation Obstacle. When it gets an order, it walks. An agent that arrived stays a walking agent of the crowd: it yields to a push. Bodies and agents more than half their two heights apart vertically, such as a unit on a bridge above the path, do not meet.
+- An agent that is switched off, itself, through a parent or by its **Navigation Agent**, is no body: the others walk through its place. When it is on again, it walks on to its destination from where it stands. Removing its **Navigation Agent** and adding it again does the same.
+- On a mesh surface, within twice its **Radius** of the end of its path (its destination, or with `PartialPath` the reachable point nearest it), a walking agent stops steering round other agents and keeps no separation from them, so that an agent that stands beside or beyond that point does not hold it short of it. It still does not walk through them. When another agent stands on that point, the agent keeps steering round it and arrives when that agent keeps it from the point (see `Arrived` under [Read the status](#read-the-status)). Its **Separation Weight** and **Avoidance Quality** apply on the rest of the way.
+- A surface's crowd holds 128 walking agents, standing agents and obstacles together, and walking agents come first: when the crowd is full, a walking agent takes the place of the standing agent or obstacle whose nearest walking agent already in the crowd is farthest away, which can be a body on the joining agent's path. A body without a place joins when a place frees; walking agents walk through it until then. An obstacle joins only the crowd of a surface that has ground under it or within one tile of it. The log names the first walking agent and the first body that a full crowd refuses, once for each, with the fix.
+- On a grid surface, an obstacle blocks the cells under it, with or without Carve.
+
+A scene file sets the obstacle with `NavigationObstacle.radius`, `NavigationObstacle.height` and `NavigationObstacle.carve`. C# has no binding for it.
+
+## Agents that meet on a mesh surface
+
+On a mesh surface, an agent with no order, idle or arrived, steps aside for an agent with an order whose way it closes, such as in the mouth of a narrow passage, and walks back after it. It follows the same rule as on a [grid surface](#agents-that-meet-on-a-grid-surface):
+
+- The agent with the order stands at it first: for 1 s it comes nearer its destination slower than a quarter of its **Speed**, and the line to its next corners passes within the two radii of the agent with no order, less than 12 times its own **Radius** away. An agent that only slows down to walk round another agent moves nobody.
+- The agent with no order then walks to a place beside the other agent's route: from its own place on along the route, at most 32 points one **Radius** apart, it takes the first point of walkable ground, on its own side first, that lies beyond the two radii from the route and from the other agent's destination, where no other agent stands. It never steps onto the other agent's destination or past it.
+- Once the other agent has gone by, or after 2 s and twice the time of its walk aside, it walks back to its place and turns back to the way it faced. Its status stays `Idle` or `Arrived` all the time. While it walks aside and back, it keeps no separation from other agents, so that the agents near it do not hold it off its place. A walk back that has not reached its place 3 s after the time the walk takes ends where the agent stands. A scene does not save a make-way: after a load, an agent that stood aside, on a mesh or a grid surface, stays where it stands.
+- An agent that walks back and stands at another agent with no order can make that agent step aside once more; that agent, when it walks back in its turn, moves no other agent.
+- Each agent decides at most once a second. In one simulation step at most 8 agents that stand look for an agent with no order in their way, the agent that has waited longest first; the others look in the next steps, so 128 agents that stand at once, each at another agent with no order, have all looked within 16 steps. Agents that stand at the same agent take a few steps more.
+- An agent with no order that has no place in a full crowd (see [Bodies that agents walk round](#bodies-that-agents-walk-round)) closes no way: the walking agents walk through it, and it is not asked to step aside.
+- An agent whose **Body** is **Holds Place** never moves for another agent. The agent with the order then stands at it and reads `Waiting` with the reason `BlockedByAgent`, and so does an agent whose way an agent with no order closes that finds no place aside. It goes on once the way opens, or it takes another way ([A body that holds the way](#a-body-that-holds-the-way)).
+- An agent that lies asleep or unconscious must not move for another agent, and only the game knows when it lies down. With **Steps Aside**, the default on both kinds of surface, navigation moves it out of the way and back. So the game sets **Body** to **Holds Place** when the agent lies down, and to **Steps Aside** when the agent stands again. The agent must have no order while it lies (`ClearDestination`), because an agent with an order walks. On a mesh surface, an agent whose way it closes then stands at it and reads `Waiting` with the reason `BlockedByAgent`. **No Cells**, which lets other agents walk through the agent, is for a grid surface only: on a mesh surface it acts as **Steps Aside**.
+
+## A body that holds the way
+
+On a mesh surface, a walking agent that a body holds for 3 s takes another way to its destination when the surface has one. The body is one that does not move: an agent with no order that holds its place or finds no place aside, an agent that arrived or that stands for 3 s, or a Navigation Obstacle that moves slower than a quarter of the agent's **Speed**. The agent takes the other way when it is at most twice as long as the way past the body, plus 20 m; else it stands at the body as before. After each 3 s that it stands, it tries again, and its status reads `Walking` on the other way. When a second body holds the other way, the agent stands at it and does not look for a third way. It goes on when the second body moves, or it takes the way past the first body when that way opens.
+
+The agent turns back to the way past the body when the body goes, or when the body no longer closes that way: a body that only shifts its feet in a door still closes it. A body that leaves no room beside it, as in the middle of a long passage, opens the way when it moves more than its own **Radius**. A new order, or a rebake of the tiles under the other way, plans the agent's path again. When that path passes the body, the agent walks back to it, stands 3 s and tries again.
+
+A body that stands for a while and then walks on also sends the agents behind it round. Agents do not wait for good, and this is the price: when an agent at the front of a queue in a door stands 6 to 9 s, the agent behind it sets out for the other way and changes its way once, where a player can see it. It arrives 0.4 to 2.6 s later than if it had waited (a way of 21 m round against 6 m through the door). Behind a stand of 10 s or more, it arrives sooner.
+
+To keep the agents on the way past the body, make the body give way: set its **Body** to **Steps Aside**, or give it an order off the way. To close that way for every agent from the start, set **Carve** on a Navigation Obstacle there: the surface then has no ground under it, and every path goes round it. On a grid surface, a route goes round an agent that stands only when the way round is short ([Agents that meet on a grid surface](#agents-that-meet-on-a-grid-surface)); a Navigation Obstacle blocks its cells, so routes go round it at any length.
 
 ## Agents that meet on a grid surface
 
@@ -115,10 +179,44 @@ On a grid surface, a route goes round an agent that stands with no order when th
 
 - When two agents block each other, one of them makes way. It steps to a free cell off the other's route, at most three cells away, and waits there until the other agent has gone by, for at most 2 s. Then it walks on to its own destination.
 - In a passage with no free cell beside it, such as a corridor one cell wide, the agent with the shorter way out backs out along the passage to the nearest free cell off the other's route. The walking agents behind it back out with it, each to a free cell of its own. The back-out ends when the other agent has gone by, or after 2 s and twice the time of the walk back.
+- An agent with an order may back out through the other agent's destination cell, but it does not stop there.
 - While an agent makes way, its status stays `Walking` and its order is kept.
+- An agent with no order, idle or arrived, makes way too. When an agent with an order stops at it a second time and its route still runs through it, the agent with no order steps to a free cell off the route, or backs out along the passage and pushes the agents with no order on its way, or steps out through the other agent's cell while that agent steps aside. It never walks through or stops in the other agent's destination cell, so when its only way out of a passage leads through that cell, it stays, and the other agent waits as for an agent that holds its place. Once the other agent has gone by, it walks back to its cell and turns back to the way it faced. Its status stays `Idle` or `Arrived` all the time. An agent that walks back and meets an agent with no order at that agent's cell can make it make way once more; that agent, when it walks back in its turn, moves no other agent.
 - When the destination cell holds an agent that stands with no order, the agent arrives in the cell before it. When the cell holds an agent that has an order of its own, the agent waits for it to leave: for 3 s, and while that agent makes way, until its make-way ends and 1 s more. If it has not left by then, the agent arrives in the cell before it.
-- An agent with no order never moves for another agent. When it stands in a passage, the agents that meet it there step back to the center of their own cell, try again at once, then once a second, besides the solves of their own **Replan Interval**.
+- **Body** sets what the agent's body does while it has no order. **Steps Aside**, the default, makes way as above. **Steps Aside** and **Holds Place** act on a mesh surface too ([Agents that meet on a mesh surface](#agents-that-meet-on-a-mesh-surface)). **No Cells** is for a grid surface only.
+- Set **Body** to **Holds Place** on an agent that must keep its cell, such as a guard at a door or an agent that lies asleep. While it has no order, it never moves for another agent. When it stands in a passage, the agents that meet it there step back to the center of their own cell, try again at once, then once a second, besides the solves of their own **Replan Interval**. They do not get through while it stands there, and their status reads `Waiting` with the reason `BlockedByAgent`. To clear the passage, give it an order to a cell off the passage (`Navigation.SetDestination`), or set **Body** to **Steps Aside**. **Holds Place** does nothing while the agent has an order: it makes way as any agent with an order does.
+- Set **Body** to **No Cells** on an agent that other agents walk through, such as a small animal or a ghost. It holds no cell: other agents do not go round it and do not wait for it, and it is never pushed and never makes way. It still does not walk into the cell of another agent, and an agent with no order in its way steps aside for it. A game may set it at any time, for example on a unit that becomes a building site: the next simulation step frees its cells, and the game clears nothing. From that step, an agent that waited for it goes on. An agent that makes way when it is set to **No Cells** ends that make-way.
+- To move an agent to another surface, set its **Surface**. The next simulation step frees its cells on the old surface. The game writes no other field, and a map handle that the game writes in `NavigationAgentState` does not keep the old cells. An agent that makes way, walks back or turns back when it moves to another surface, of either kind, stops that and stands where it is.
+- When a game drops an agent's path and keeps its destination (`PathDirty` false, `Status` `Invalid`), the agent stands, and from the next simulation step it holds its own cell and no cell along the old path.
+- An agent that walks back and cannot reach its cell for 3 s, for example because an agent that holds its place stands there, stops where it stands.
 - When none of the 64 cells nearest an agent along its way back is a free cell off the other's route, such as in a tube closed at both ends, the agents stand and try again once a second.
+
+A game sets **Body** (`GridBody`) from code, for example on each of its guards:
+
+:::::tabs
+::::tab[C++]
+
+```cpp title="A guard keeps its cell while it has no order"
+if (auto* agent = world.GetComponentForWrite<Components::NavigationAgent>(guard))
+    agent->GridBody = Components::NavigationGridBody::HoldsPlace; // StepsAside: it steps aside again and walks back
+```
+
+::::
+::::tab[C#]
+
+```csharp title="A guard keeps its cell while it has no order"
+// Guard is a component of the game.
+public partial struct GuardsHoldTheirPlace : IEntitySystem
+{
+    public void Execute(ref NavigationAgent agent, in Guard guard, float deltaTime)
+    {
+        agent.GridBody = NavigationGridBody.HoldsPlace;
+    }
+}
+```
+
+::::
+:::::
 
 ## Read the status
 
@@ -129,20 +227,21 @@ On a grid surface, a route goes round an agent that stands with no order when th
 | `Idle` | No order. |
 | `Waiting` | The order waits: for its path, which comes in a later simulation step, or for the reason it names. |
 | `Walking` | The agent walks its path. With `PartialPath`, the path ends at the reachable point nearest the destination. |
-| `Arrived` | The agent reached its destination, within its Stopping Distance. With `PartialPath`, it reached the reachable point nearest the destination. On a mesh surface, an agent also arrives when other agents keep it from the destination for a quarter of a second of game time: agents that already arrived there, or an agent that stands on the destination. A group ordered to one point arrives this way, in a pile around the point. Agents in the way farther from the destination do not stop the order: the agent keeps walking. |
+| `Arrived` | The agent reached its destination, within its Stopping Distance. With `PartialPath`, it reached the reachable point nearest the destination. On a mesh surface, an agent also arrives when other agents keep it from the destination for a quarter of a second of game time: agents that already arrived there, or an agent that stands on the destination, less than their two radii from it. An agent stands when it arrived, or when it stops at the end of its own path, or when it stops anywhere for 3 s. A group ordered to one point arrives this way, in a pile around the point. An agent that walks over the destination, or that stands farther from it, does not stop the order: the agent keeps the status `Walking` and arrives when the destination is free. An agent sent to a [body that agents walk round](#bodies-that-agents-walk-round) arrives when it touches the body. |
 | `Failed` | The agent cannot reach its destination. The reason says why. |
 
 | Reason | What to change |
 |---|---|
 | `None` | Nothing: the agent walks, has arrived, has no order, or waits only for its path. |
 | `NoSurface` | Set the agent's Surface, or keep one Navigation Surface in the scene. The order waits and goes on once the agent has a surface. |
-| `SurfaceNotBaked` | Nothing: the order waits until its surface has baked tiles, and `PendingTiles` counts the tiles left. An agent that walks keeps walking while its surface bakes again. |
+| `SurfaceNotBaked` | Nothing: the order waits until its surface has baked tiles, and `PendingTiles` counts the tiles left. While the surface still checks its [saved tiles](navigation-surface.mdx#saved-tiles), an order to ground that they do not hold waits too, and so does an agent that has reached the end of a path that stops short of its destination. An agent that gets such an order while it walks stops and waits. An agent that walks keeps walking while its surface bakes again. |
 | `DestinationOffSurface` | Pick a destination on or next to the walkable ground. |
 | `StartOffSurface` | Move the agent onto the surface. |
 | `NoRoute` | Nothing walkable connects the agent and the destination: open a way, or pick a reachable point. The agent tries again a few times a second. |
 | `DynamicBody` | Make the entity's physics body kinematic, or remove it. The order goes on once the body is kinematic. |
+| `BlockedByAgent` | An agent with no order closes the way and does not make way: its **Body** is **Holds Place**, or it has no place to step aside to. Give it an order or set its **Body** to **Steps Aside**. The order goes on once the way opens. |
 
-Each reason is logged once per order, with the agent's entity and what to change, not on every retry.
+Each reason is logged once per order, with the agent's entity and what to change, not on every retry. `BlockedByAgent` is not logged: it comes and goes as the agents move.
 
 ## From the debug port
 

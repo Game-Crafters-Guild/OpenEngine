@@ -5,6 +5,7 @@
 #include "EngineLogCapture.h"
 #include "TextureAlphaCoverageOracle.h"
 #include "FileSystem/FileReadQueue.h"
+#include "FileSystem/FileSystem.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Memory/Testing/ScopedAllocationFault.h"
 #include <algorithm>
@@ -202,7 +203,7 @@ TEST(TextureAlphaCoverage, AMaskDefaultKeepsAStoredChoiceAndNeverEnablesARefused
     for (const char* choice : {"0", "1"})
         EXPECT_FALSE(MaskDefault(".png", ColorTextureWith(kTextureAlphaCoverageMetaKey, choice), 0.5f).has_value())
             << choice;
-    for (const char* extension : {".hdr", ".ktx", ".ktx2", ".dds", ".svg"})
+    for (const char* extension : {".hdr", ".ktx", ".ktx2", ".svg"})
         EXPECT_FALSE(MaskDefault(extension, kColorTexture, 0.5f).has_value()) << extension;
     for (const char* compression : {"bc1", "bc4", "bc5", "bc6h"})
         EXPECT_FALSE(MaskDefault(".png", ColorTextureWith(kTextureCompressionMetaKey, compression), 0.5f).has_value())
@@ -725,7 +726,10 @@ namespace
 class TextureCoverageCache : public testing::Test
 {
   protected:
-    std::filesystem::path m_Root, m_SourcePath;
+    std::filesystem::path m_Root = std::filesystem::temp_directory_path() / ("ge-coverage-" + GUID::Generate().ToString());
+    std::filesystem::path m_SourcePath;
+    // The folder under m_Root that holds the derived cache (its Tex folder holds the artifacts).
+    std::filesystem::path m_CacheFolder = "Derived";
     std::unique_ptr<JobSystem::WorkStealingThreadPool> m_Pool;
     std::unique_ptr<FileSystem::FileReadQueue> m_ReadQueue;
     std::unique_ptr<AssetManager> m_Assets;
@@ -740,7 +744,6 @@ class TextureCoverageCache : public testing::Test
     }
     void SetUp() override
     {
-        m_Root = std::filesystem::temp_directory_path() / ("ge-coverage-" + GUID::Generate().ToString());
         std::filesystem::create_directories(m_Root / "Assets");
         m_SourcePath = m_Root / "Assets" / "leaf.tga";
         Write(CoverageTga(CoveragePattern(19, 13)));
@@ -752,7 +755,7 @@ class TextureCoverageCache : public testing::Test
         source.Alias = "project";
         source.Root = m_Root / "Assets";
         source.AuthoritativeDbFile = m_Root / "AssetDatabase.assetdb";
-        source.CacheRoot = m_Root / "Derived" / "AssetDatabase";
+        source.CacheRoot = m_Root / m_CacheFolder / "AssetDatabase";
         source.RequiresScan = true;
         ASSERT_TRUE(m_Assets->RegisterSource(source));
         m_Assets->WaitForStartupScan(source.Alias);
@@ -760,7 +763,7 @@ class TextureCoverageCache : public testing::Test
         ASSERT_FALSE(m_Guid.IsNull());
         const auto cacheRoot = m_Assets->GetRegistry().TryGetCacheRoot(m_Guid);
         ASSERT_TRUE(cacheRoot.has_value());
-        ASSERT_EQ(cacheRoot->lexically_normal(), (m_Root / "Derived").lexically_normal());
+        ASSERT_EQ(cacheRoot->lexically_normal(), (m_Root / m_CacheFolder).lexically_normal());
         Set(kTextureCompressionMetaKey, "none");
         Set(kTextureColorSpaceMetaKey, "srgb");
     }
@@ -770,7 +773,7 @@ class TextureCoverageCache : public testing::Test
         m_ReadQueue.reset();
         m_Pool.reset();
         std::error_code error;
-        std::filesystem::remove_all(m_Root, error);
+        std::filesystem::remove_all(FileSystem::ExtendedLengthPath(m_Root), error);
     }
     void Set(const char* key, const std::string& value)
     {
@@ -779,8 +782,8 @@ class TextureCoverageCache : public testing::Test
     std::vector<std::filesystem::path> Artifacts()
     {
         std::vector<std::filesystem::path> result;
-        if (std::filesystem::exists(m_Root / "Derived" / "Tex"))
-            for (const auto& file : std::filesystem::directory_iterator(m_Root / "Derived" / "Tex"))
+        if (std::filesystem::exists(m_Root / m_CacheFolder / "Tex"))
+            for (const auto& file : std::filesystem::directory_iterator(m_Root / m_CacheFolder / "Tex"))
                 if (file.path().extension() == ".ktx2")
                     result.push_back(file.path());
         return result;
@@ -826,6 +829,23 @@ class TextureCoverageCacheInline : public TextureCoverageCache
     }
 };
 
+// The same project with its derived cache so deep that its Tex folder has kTexFolderLength characters: less than
+// the 248 of a plain folder path, so the project opens as before, but an artifact path in it passes the 260
+// characters of a plain Windows file path.
+class TextureCoverageCacheUnderALongPath : public TextureCoverageCache
+{
+  protected:
+    static constexpr size_t kTexFolderLength = 205;
+    // In characters: a plain Windows file path of this length or more does not open.
+    static constexpr size_t kPlainPathLimit = 260;
+    TextureCoverageCacheUnderALongPath()
+    {
+        const size_t used = (m_Root / "Tex").native().size() + 1;
+        if (used < kTexFolderLength)
+            m_CacheFolder = std::string(kTexFolderLength - used, 'd');
+    }
+};
+
 void ExpectSamePayload(const TextureAsset& got, const TextureAsset& want)
 {
     ASSERT_EQ(got.GetDataSize(), want.GetDataSize());
@@ -840,7 +860,7 @@ size_t CooksTo(const std::vector<std::string>& lines, TextureCookOutput output)
 }
 } // namespace
 
-TEST_F(TextureCoverageCache, WorkerRecookRekeysCoverageCutoffAndSourceAndRetiresOldArtifact)
+TEST_F(TextureCoverageCache, WorkerRecookRekeysCoverageCutoffAndSourceAndRetiresTheOldSource)
 {
     AssetManager::ScopedThreadAssetManager context(m_Assets.get());
     // 19 x 13 holds five levels to 1 x 1; with coverage kept it ends at 9 x 6, its last level of
@@ -867,28 +887,25 @@ TEST_F(TextureCoverageCache, WorkerRecookRekeysCoverageCutoffAndSourceAndRetires
     Set(kTextureAlphaCutoffMetaKey, ".538");
     cook(kKeptChain);
     auto covered = Artifacts();
+    ASSERT_EQ(std::erase(covered, originalName), 1u) << "a cook with other settings removed the source's first artifact";
     ASSERT_EQ(covered.size(), 1u);
-    EXPECT_NE(covered[0], originalName);
-    EXPECT_FALSE(std::filesystem::exists(originalName));
     EXPECT_NE(Read(covered[0]), originalBytes);
     Set(kTextureAlphaCutoffMetaKey, ".9");
     cook(kKeptChain);
-    auto changedCutoff = Artifacts();
-    ASSERT_EQ(changedCutoff.size(), 1u);
-    EXPECT_NE(changedCutoff[0], covered[0]);
-    EXPECT_FALSE(std::filesystem::exists(covered[0]));
+    const auto ofTheOldSource = Artifacts();
+    ASSERT_EQ(ofTheOldSource.size(), 3u);
     auto edited = CoveragePattern(19, 13);
     edited.Bytes[3] = 255;
     Write(CoverageTga(edited));
     cook(kKeptChain);
     auto changedSource = Artifacts();
     ASSERT_EQ(changedSource.size(), 1u);
-    EXPECT_NE(changedSource[0], changedCutoff[0]);
-    EXPECT_FALSE(std::filesystem::exists(changedCutoff[0]));
+    for (const auto& old : ofTheOldSource)
+        EXPECT_FALSE(std::filesystem::exists(old)) << old;
 }
 
 // One source cooks to two outputs. Each output keeps its own artifact, so later loads cook
-// nothing; a cook removes only its own output's older artifact.
+// nothing; the first cook of an edited source removes the artifacts of both.
 TEST_F(TextureCoverageCache, ASourceCookedToTwoOutputsKeepsBothArtifactsAndCooksNeitherAgain)
 {
     if (!IsTextureCookEncoderAvailable())
@@ -917,20 +934,19 @@ TEST_F(TextureCoverageCache, ASourceCookedToTwoOutputsKeepsBothArtifactsAndCooks
     EXPECT_EQ(CooksTo(lines, TextureCookOutput::BC7), 0u);
     EXPECT_EQ(Artifacts(), both);
 
-    // An edited source: each output's cook removes that output's older artifact only.
+    // An edited source: its cook to one output removes the old source's artifact of the other output too.
     auto edited = CoveragePattern(19, 13);
     edited.Bytes[3] = 255;
     Write(CoverageTga(edited));
     lines.clear();
     EXPECT_EQ(LoadFor(TextureGpuTranscodeTarget::BC7, lines), TextureFormat::BC7);
     ASSERT_EQ(CooksTo(lines, TextureCookOutput::BC7), 1u);
-    EXPECT_TRUE(std::filesystem::exists(uncompressed[0])) << "the BC7 cook removed the uncompressed artifact";
-    EXPECT_EQ(Artifacts().size(), 2u) << "the BC7 cook of the edited source kept the older BC7 artifact";
-    EXPECT_NE(LoadFor(TextureGpuTranscodeTarget::RGBA32, lines), TextureFormat::BC7);
-    ASSERT_EQ(CooksTo(lines, TextureCookOutput::Uncompressed), 1u);
-    EXPECT_EQ(Artifacts().size(), 2u);
+    EXPECT_EQ(Artifacts().size(), 1u);
     for (const auto& old : both)
         EXPECT_FALSE(std::filesystem::exists(old)) << old;
+    EXPECT_NE(LoadFor(TextureGpuTranscodeTarget::RGBA32, lines), TextureFormat::BC7);
+    ASSERT_EQ(CooksTo(lines, TextureCookOutput::Uncompressed), 1u);
+    EXPECT_EQ(Artifacts().size(), 2u) << "the uncompressed cook removed the BC7 artifact of the same source";
 }
 
 // A cook hit keeps the artifact's bytes as its payload: the load makes no buffer of the payload's
@@ -968,6 +984,47 @@ TEST_F(TextureCoverageCache, ACookHitKeepsTheArtifactBytesAsItsPayload)
         EXPECT_EQ(0, std::memcmp(hit.GetPixelData() + got.Offset, copied.GetPixelData() + want.Offset, want.Size))
             << level;
     }
+}
+
+// A project whose artifact path passes the 260 characters of a plain Windows path keeps its cooked artifact, and the
+// next load adopts it and cooks nothing.
+TEST_F(TextureCoverageCacheUnderALongPath, ACookKeepsItsArtifactAndTheNextLoadAdoptsIt)
+{
+    AssetManager::ScopedThreadAssetManager context(m_Assets.get());
+    std::vector<std::string> lines;
+    TestLog::ScopedEngineLogCapture capture(&lines);
+    TextureAsset miss(m_Guid, m_SourcePath);
+    ASSERT_TRUE(miss.Load());
+    const auto artifacts = Artifacts();
+    ASSERT_EQ(artifacts.size(), 1u) << "the cook wrote no artifact";
+    EXPECT_GE(artifacts[0].native().size(), kPlainPathLimit);
+
+    TextureAsset hit(m_Guid, m_SourcePath);
+    ASSERT_TRUE(hit.Load());
+    Logger::Log::Flush();
+    EXPECT_EQ(CooksTo(lines, TextureCookOutput::Uncompressed), 1u) << "the next load cooked again";
+    EXPECT_EQ(Artifacts(), artifacts);
+}
+
+// In the same project, the cook of an edited source removes the older artifact.
+TEST_F(TextureCoverageCacheUnderALongPath, TheCookOfAnEditedSourceRemovesTheOlderArtifact)
+{
+    AssetManager::ScopedThreadAssetManager context(m_Assets.get());
+    TextureAsset first(m_Guid, m_SourcePath);
+    ASSERT_TRUE(first.Load());
+    const auto older = Artifacts();
+    ASSERT_EQ(older.size(), 1u) << "the cook wrote no artifact";
+
+    auto edited = CoveragePattern(19, 13);
+    edited.Bytes[3] = 255;
+    Write(CoverageTga(edited));
+    TextureAsset second(m_Guid, m_SourcePath);
+    ASSERT_TRUE(second.Load());
+    const auto newer = Artifacts();
+    ASSERT_EQ(newer.size(), 1u) << "the cook of the edited source kept the older artifact";
+    EXPECT_NE(newer[0], older[0]);
+    std::filesystem::path extended;
+    EXPECT_FALSE(std::filesystem::exists(FileSystem::SystemPathOf(older[0], extended)));
 }
 
 TEST_F(TextureCoverageCache, InvalidEnabledMetadataRefusesWorkerLoadBeforeAnyArtifactOrRawSuccess)

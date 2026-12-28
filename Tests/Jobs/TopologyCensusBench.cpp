@@ -27,11 +27,13 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
 #include <initializer_list>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <thread>
@@ -210,6 +212,111 @@ class TaskCountWaits
     double m_LongestWaitSeconds = 0.0;
     std::string m_LongestWaitVerdict;
     double m_LongestStillSeconds = 0.0;
+};
+
+// Bounds a storm whose waves join with the participating pool.Wait(counter). A thread outside the pool reads the
+// storm's count every 20 ms; when the count of a joined wave stays still for kStallSeconds, it fails the storm and
+// releases the wave's units that did not run, so the Wait returns and the test fails with the count, not a hang.
+class StormWatch
+{
+  public:
+    StormWatch(const WorkStealingThreadPool& pool, const std::atomic<uint32_t>& ran, const char* what)
+        : m_Pool(pool), m_Ran(ran), m_What(what), m_Start(SteadyClock::now()), m_Thread([this] { Watch(); })
+    {
+    }
+
+    ~StormWatch()
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_Mutex);
+            m_Stop = true;
+        }
+        m_Wake.notify_one();
+        m_Thread.join();
+    }
+
+    StormWatch(const StormWatch&) = delete;
+    StormWatch& operator=(const StormWatch&) = delete;
+
+    // Joins one wave; ranOnceDone is the storm's count once the wave's units ran. False: the watch failed the storm,
+    // and the counter is never destroyed, since a released unit a worker still holds decrements it when it runs.
+    bool Join(WorkStealingThreadPool& pool, JobSystem::UniquePtr<JobSystem::JobCounter>& counter, uint32_t ranOnceDone)
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_Mutex);
+            m_Joined = counter.get();
+            m_RanOnceDone = ranOnceDone;
+        }
+        pool.Wait(*counter);
+        // The watch touches the counter only under the lock, so it never touches it after the wave ends.
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        m_Joined = nullptr;
+        if (m_Failure.empty())
+        {
+            return true;
+        }
+        (void)counter.release();
+        return false;
+    }
+
+    ::testing::AssertionResult Result() const
+    {
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        if (m_Failure.empty())
+        {
+            return ::testing::AssertionSuccess();
+        }
+        return ::testing::AssertionFailure() << m_Failure;
+    }
+
+  private:
+    // The still time counts only while a wave is joined and short of its count: a test thread held off the CPU
+    // between waves is not a stall. The bodies of these storms never block, and the waiter runs each queued unit of
+    // its counter itself, so a still count of a joined wave means units in no queue, or units a worker holds off
+    // the CPU for the whole bound: Join keeps the counter alive for those.
+    void Watch()
+    {
+        uint32_t count = m_Ran.load(std::memory_order_relaxed);
+        auto lastMove = SteadyClock::now();
+        std::unique_lock<std::mutex> lock(m_Mutex);
+        while (!m_Wake.wait_for(lock, std::chrono::milliseconds(20), [this] { return m_Stop; }))
+        {
+            const auto t = SteadyClock::now();
+            const uint32_t latest = m_Ran.load(std::memory_order_relaxed);
+            if (latest != count || m_Joined == nullptr || latest >= m_RanOnceDone)
+            {
+                count = latest;
+                lastMove = t;
+                continue;
+            }
+            const double stillSeconds = ElapsedSeconds(lastMove, t);
+            if (stillSeconds < kStallSeconds)
+            {
+                continue;
+            }
+            m_Failure = DescribeFailedWait(m_What, latest, m_RanOnceDone, ElapsedSeconds(m_Start, t), stillSeconds,
+                                           0.0) +
+                        "; " + std::to_string(m_Pool.GetPendingTasksApprox()) +
+                        " tasks pending in the pool (0: the missing tasks are in no queue)";
+            for (uint32_t missing = m_RanOnceDone - latest; missing > 0; --missing)
+            {
+                m_Joined->Decrement();
+            }
+            return;
+        }
+    }
+
+    const WorkStealingThreadPool& m_Pool;
+    const std::atomic<uint32_t>& m_Ran;
+    const char* m_What;
+    const SteadyClock::time_point m_Start;
+    mutable std::mutex m_Mutex;
+    std::condition_variable m_Wake;
+    bool m_Stop = false;                         // guarded by m_Mutex
+    JobSystem::JobCounter* m_Joined = nullptr;   // guarded by m_Mutex
+    uint32_t m_RanOnceDone = 0;                  // guarded by m_Mutex
+    std::string m_Failure;                       // guarded by m_Mutex
+    std::thread m_Thread;                        // last: it starts after every member above
 };
 
 Census Delta(const Census& after, const Census& before)
@@ -429,18 +536,20 @@ TEST(TopologyBench, BENCHMARK_MpmcContentionProfile)
 TEST(TopologyBench, BENCHMARK_FeedCensus_EcsParallelStorm)
 {
     TaskCountWaits waits;
+    // Declared before the pool: its jobs can still write it after an ASSERT returns.
+    std::atomic<uint32_t> executed{0};
     WorkStealingThreadPool pool(std::max(2u, std::thread::hardware_concurrency()));
     ASSERT_TRUE(Warmup(pool, waits));
 
     constexpr uint32_t kWaves = 2000;
     constexpr uint32_t kBatchesPerWave = 64;
-    std::atomic<uint64_t> executed{0};
+    StormWatch watch(pool, executed, "the ECS storm's batches");
 
     const Census before = pool.GetStatistics();
     const auto t0 = SteadyClock::now();
     for (uint32_t wave = 0; wave < kWaves; ++wave)
     {
-        JobSystem::JobCounter counter;
+        auto counter = JobSystem::MakeUnique<JobSystem::JobCounter>();
         for (uint32_t b = 0; b < kBatchesPerWave; ++b)
         {
             pool.Run(
@@ -448,13 +557,17 @@ TEST(TopologyBench, BENCHMARK_FeedCensus_EcsParallelStorm)
                     BusyWaitUs(1);
                     executed.fetch_add(1, std::memory_order_relaxed);
                 },
-                counter);
+                *counter);
         }
-        pool.Wait(counter);
+        if (!watch.Join(pool, counter, (wave + 1) * kBatchesPerWave))
+        {
+            break;
+        }
     }
     const double wallMs = ElapsedUs(t0, SteadyClock::now()) / 1000.0;
 
-    EXPECT_EQ(executed.load(), uint64_t{kWaves} * kBatchesPerWave);
+    ASSERT_TRUE(watch.Result());
+    EXPECT_EQ(executed.load(), kWaves * kBatchesPerWave);
     const Census d = Delta(pool.GetStatistics(), before);
     PrintCensus("ECS parallel storm (2000 waves x 64 batches, 1us bodies)", d, wallMs);
     ExpectCensusConserved(d);
@@ -517,27 +630,33 @@ TEST(TopologyBench, BENCHMARK_FeedCensus_GraphChainStorm)
 TEST(TopologyBench, BENCHMARK_FeedCensus_JobCounterWaveStorm)
 {
     TaskCountWaits waits;
+    // Declared before the pool: its jobs can still write it after an ASSERT returns.
+    std::atomic<uint32_t> executed{0};
     WorkStealingThreadPool pool(std::max(2u, std::thread::hardware_concurrency()));
     ASSERT_TRUE(Warmup(pool, waits));
 
     constexpr uint32_t kWaves = 10000;
     constexpr uint32_t kTasksPerWave = 8;
-    std::atomic<uint64_t> executed{0};
+    StormWatch watch(pool, executed, "the wave storm's tasks");
 
     const Census before = pool.GetStatistics();
     const auto t0 = SteadyClock::now();
     for (uint32_t wave = 0; wave < kWaves; ++wave)
     {
-        JobSystem::JobCounter counter;
+        auto counter = JobSystem::MakeUnique<JobSystem::JobCounter>();
         for (uint32_t i = 0; i < kTasksPerWave; ++i)
         {
-            pool.Run([&executed] { executed.fetch_add(1, std::memory_order_relaxed); }, counter);
+            pool.Run([&executed] { executed.fetch_add(1, std::memory_order_relaxed); }, *counter);
         }
-        pool.Wait(counter);
+        if (!watch.Join(pool, counter, (wave + 1) * kTasksPerWave))
+        {
+            break;
+        }
     }
     const double wallMs = ElapsedUs(t0, SteadyClock::now()) / 1000.0;
 
-    EXPECT_EQ(executed.load(), uint64_t{kWaves} * kTasksPerWave);
+    ASSERT_TRUE(watch.Result());
+    EXPECT_EQ(executed.load(), kWaves * kTasksPerWave);
     // The waiter runs its own jobs, so a Run's queue visit can still be queued
     // when Wait returns. Shutdown runs every queued visit and counts its pop,
     // so the census is complete when it returns, at any machine load.

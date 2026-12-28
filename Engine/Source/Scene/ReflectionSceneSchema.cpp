@@ -4,6 +4,8 @@
 #include "AssetCore/GUID.h"
 #include "ECS/Component/ComponentFactory.h"
 #include "ECS/Component/ComponentFieldRegistry.h"
+#include "ECS/Component/ComponentMigration.h"
+#include "ECS/Component/SceneKeys.h"
 #include "ECS/FieldAccess.h"
 #include "Engine/Rendering/PostProcessEffectRegistry.h"
 #include "Scene/FieldSerializerRegistry.h"
@@ -20,8 +22,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <format>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -35,18 +39,6 @@ using Rendering::EffectFieldIO;
 using Rendering::PostProcessEffectDescriptor;
 using Rendering::PostProcessEffectRegistry;
 
-// A field ONE line carries through its codec: a single value, a char array (one String), or a C
-// array of another kind, which the list codec writes as "[e0, e1, ...]". An AssetGuid array writes
-// one line per element instead (below), and an opaque kind (Unknown / Bytes) has no line.
-bool IsSerializableField(const ECS::FieldInfo& f)
-{
-    if (f.Type == ECS::FieldTypeId::String) return true;
-    const std::uint32_t elementSize = ECS::FieldElementSize(f.Type);
-    if (elementSize == 0) return false; // opaque (Unknown / Bytes)
-    if (f.Size <= elementSize) return true;
-    return f.Type != ECS::FieldTypeId::AssetGuid && f.ElementStruct == 0 && f.Size % elementSize == 0;
-}
-
 // The kind of a field that has no scene form, in the words a user knows the field by.
 std::string_view NoSceneFormKindText(const ECS::FieldInfo& f)
 {
@@ -55,6 +47,8 @@ std::string_view NoSceneFormKindText(const ECS::FieldInfo& f)
         return "a value of a type with no reflected fields";
     if (f.Type == ECS::FieldTypeId::Bytes)
         return "a block of raw bytes";
+    if (f.Type == ECS::FieldTypeId::Text)
+        return "a text that only this run of the engine can read";
     if (elementSize != 0 && f.Size % elementSize != 0)
         return "an array whose size is not a whole number of elements";
     if (f.Type == ECS::FieldTypeId::Mat4)
@@ -99,9 +93,7 @@ bool IsAssetGuidArrayField(const ECS::FieldInfo& f)
 // element is not one of these; it nests (WriteStructArrayLines).
 bool IsSerializableElementField(const ECS::FieldInfo& f)
 {
-    return !ECS::HasAnyFlag(f.Flags, ECS::FieldFlags::Transient) &&
-           !ECS::HasAnyFlag(f.Flags, ECS::FieldFlags::Hidden) && f.ElementStruct == 0 &&
-           IsSerializableField(f);
+    return ECS::HasSceneLines(f) && f.ElementStruct == 0 && !IsAssetGuidArrayField(f);
 }
 
 bool IsNestedStructArrayField(const ECS::FieldInfo& f)
@@ -118,15 +110,30 @@ struct StructArrayLine
     std::string Value;
 };
 
+// The layout of the struct array `f`: from `replaced`, the struct tables of a layout that a reload replaces, or from
+// the registry when that is null.
+bool ResolveStructArrayIn(const std::vector<ECS::StructTable>* replaced, const ECS::FieldInfo& f,
+                          ECS::StructArrayLayout& out)
+{
+    if (!replaced)
+        return ECS::ComponentFieldRegistry::ResolveStructArray(f, out);
+    const auto table = std::find_if(replaced->begin(), replaced->end(),
+                                    [&f](const ECS::StructTable& entry) { return entry.Struct == f.ElementStruct; });
+    if (table == replaced->end())
+        return false;
+    out = {table->Fields, table->Stride, f.Size / table->Stride};
+    return true;
+}
+
 // Writes each struct-array element as one line per sub-field (nesting inner struct arrays), skipping
 // elements equal to the owning component's default bytes unless WriteEveryField is set so untouched
 // tables cost nothing on disk; opaque element structs without a field table log a warning.
-void WriteStructArrayLines(const ECS::FieldInfo& f, const std::uint8_t* field, const std::uint8_t* defaults,
-                           const SceneWriteContext& ctx, std::string_view componentName, const std::string& prefix,
-                           std::vector<StructArrayLine>& out)
+void WriteStructArrayLines(const std::vector<ECS::StructTable>* replaced, const ECS::FieldInfo& f,
+                           const std::uint8_t* field, const std::uint8_t* defaults, const SceneWriteContext& ctx,
+                           std::string_view componentName, const std::string& prefix, std::vector<StructArrayLine>& out)
 {
     ECS::StructArrayLayout layout;
-    if (!ECS::ComponentFieldRegistry::ResolveStructArray(f, layout))
+    if (!ResolveStructArrayIn(replaced, f, layout))
     {
         Logger::Log::Warning("Scene: '{}.{}' holds a struct array whose element type has no reflected field "
                              "table; it is not saved",
@@ -146,14 +153,15 @@ void WriteStructArrayLines(const ECS::FieldInfo& f, const std::uint8_t* field, c
                 continue;
             if (IsNestedStructArrayField(sub))
             {
-                WriteStructArrayLines(sub, element + sub.Offset, elementDefault + sub.Offset, ctx, componentName,
-                                      index + std::string(sub.Name), out);
+                WriteStructArrayLines(replaced, sub, element + sub.Offset, elementDefault + sub.Offset, ctx,
+                                      componentName, index + std::string(sub.Name), out);
                 continue;
             }
             if (ECS::HasAnyFlag(sub.Flags, ECS::FieldFlags::Transient) ||
                 ECS::HasAnyFlag(sub.Flags, ECS::FieldFlags::Hidden))
                 continue;
-            const IFieldSerializer* ser = IsSerializableField(sub) ? FieldSerializerRegistry::Resolve(sub) : nullptr;
+            const IFieldSerializer* ser =
+                IsSerializableElementField(sub) ? FieldSerializerRegistry::Resolve(sub) : nullptr;
             if (!ser)
             {
                 ReportFieldWithNoSceneForm(f.ElementStruct, sub, componentName, index, sub.Name);
@@ -253,82 +261,93 @@ struct ResolvedProperty
     std::uint32_t ElementOffset = 0;
 };
 
-// "<Name><index>" split into its name and a bounded decimal index; false when the key does not
-// end in digits or is nothing but digits.
-bool SplitIndexedKey(std::string_view key, std::string_view& outBase, std::uint32_t& outIndex)
+// The values of a component that one key names. The name of an array field can be that of another one with a number, so
+// "Layer20.Mesh" can be of the elements Layer[20] and Layer2[0].
+struct KeyReadings
 {
-    std::size_t digits = 0;
-    while (digits < key.size() && IsAsciiDigit(key[key.size() - 1 - digits]))
-        ++digits;
-    if (digits == 0 || digits > 6 || digits >= key.size())
-        return false;
-    outBase = key.substr(0, key.size() - digits);
-    outIndex = 0;
-    for (char c : key.substr(key.size() - digits))
-        outIndex = outIndex * 10u + static_cast<std::uint32_t>(c - '0');
-    return true;
+    ResolvedProperty First;
+    ResolvedProperty Second; // set when a save writes the key for First and for this value
+    bool IsFirstSaved = false;
+
+    // Adds the value `reading`. `isSaved` is whether a save writes the key for it: such a value goes before one that a
+    // save leaves out.
+    void Add(const ResolvedProperty& reading, bool isSaved)
+    {
+        if (!First.Field || (isSaved && !IsFirstSaved))
+        {
+            First = reading;
+            IsFirstSaved = isSaved;
+        }
+        else if (isSaved && !Second.Field)
+        {
+            Second = reading;
+        }
+    }
+};
+
+// The index of the element of the array `array`, one of `fields`, that `segment` names. Nullopt when it has no such
+// element. An array that a save leaves out takes no key that starts with the name of a saved array of its kind: that
+// line can be of a saved element that is gone.
+std::optional<std::uint32_t> ElementIndexIn(std::span<const ECS::FieldInfo> fields, const ECS::FieldInfo& array,
+                                            std::string_view segment)
+{
+    const std::optional<std::uint32_t> index = ECS::SceneKeyIndexAfter(segment, array.Name);
+    if (!index || *index >= ECS::CountElementsWithKeys(array))
+        return std::nullopt;
+    const auto fitsSavedArray = [&](const ECS::FieldInfo& other)
+    {
+        return ECS::HasSceneLines(other) && ECS::CountElementsWithKeys(other) != 0 &&
+               (other.ElementStruct != 0) == (array.ElementStruct != 0) &&
+               ECS::SceneKeyIndexAfter(segment, other.Name).has_value();
+    };
+    if (!ECS::HasSceneLines(array) && std::ranges::any_of(fields, fitsSavedArray))
+        return std::nullopt;
+    return index;
 }
 
-// A "<Name><index>.<SubField>" key, or a nested "<Name><index>.<Inner><index>.<SubField>", against
-// the struct-array fields of a component: each "<Field><index>" segment steps into one element,
-// and the last segment names a sub-field of the innermost element.
-ResolvedProperty ResolveStructArrayElement(ECS::ComponentTypeId typeId, std::string_view property)
+// Adds the values that `key` names in the struct arrays of `fields`, whose bytes start at `offset`. `outer` is the
+// element of the component's own array, and empty at the first level. `isSaved` is whether a save writes lines for
+// `fields`: ElementIndexIn cannot tell, because it sees one field table only.
+void AddStructArrayReadings(std::span<const ECS::FieldInfo> fields, std::string_view key, std::uint32_t offset,
+                            const ResolvedProperty& outer, bool isSaved, KeyReadings& out)
 {
-    std::span<const ECS::FieldInfo> fields = ECS::ComponentFieldRegistry::Get(typeId);
-    const ECS::FieldInfo* topField = nullptr;
-    int topIndex = -1;
-    std::uint32_t offset = 0;
-    std::string_view rest = property;
-    for (;;)
+    const std::size_t dot = key.find('.');
+    if (dot == std::string_view::npos)
     {
-        const std::size_t dot = rest.find('.');
-        if (dot == std::string_view::npos)
-        {
-            if (!topField)
-                return {};
-            for (const ECS::FieldInfo& sub : fields)
-            {
-                if (EqualsIgnoreCase(sub.Name, rest) && IsSerializableElementField(sub))
-                {
-                    ResolvedProperty resolved{topField, nullptr, -1, topIndex};
-                    resolved.ElementField = &sub;
-                    resolved.ElementOffset = offset + sub.Offset;
-                    return resolved;
-                }
-            }
-            return {};
-        }
-        std::string_view base;
-        std::uint32_t index = 0;
-        if (!SplitIndexedKey(rest.substr(0, dot), base, index))
-            return {};
-        const ECS::FieldInfo* array = nullptr;
-        for (const ECS::FieldInfo& f : fields)
-        {
-            if (f.ElementStruct != 0 && EqualsIgnoreCase(f.Name, base))
-            {
-                array = &f;
-                break;
-            }
-        }
+        const auto sub =
+            std::ranges::find_if(fields, [key](const ECS::FieldInfo& f)
+                                 { return EqualsIgnoreCase(f.Name, key) && IsSerializableElementField(f); });
+        if (sub == fields.end())
+            return;
+        ResolvedProperty reading = outer;
+        reading.ElementField = &*sub;
+        reading.ElementOffset = offset + sub->Offset;
+        out.Add(reading, isSaved);
+        return;
+    }
+    for (const ECS::FieldInfo& array : fields)
+    {
+        const std::optional<std::uint32_t> index = ElementIndexIn(fields, array, key.substr(0, dot));
         ECS::StructArrayLayout layout;
-        if (!array || !ECS::ComponentFieldRegistry::ResolveStructArray(*array, layout) || index >= layout.Count)
-            return {};
-        if (!topField)
+        if (!index || !ECS::ComponentFieldRegistry::ResolveStructArray(array, layout))
+            continue;
+        ResolvedProperty element = outer;
+        if (!element.Field)
         {
-            topField = array;
-            topIndex = static_cast<int>(index);
+            element.Field = &array;
+            element.ArrayIndex = static_cast<int>(*index);
         }
-        offset += array->Offset + index * layout.Stride;
-        fields = layout.ElementFields;
-        rest = rest.substr(dot + 1);
+        AddStructArrayReadings(layout.ElementFields, key.substr(dot + 1),
+                               offset + array.Offset + *index * layout.Stride, element,
+                               isSaved && ECS::HasSceneLines(array), out);
     }
 }
 
+// The field of a component that `property` names, or one channel of a split color.
 // The .scene parser lowercases component and property names (the format is case-insensitive), but
 // reflected field names keep their authored case, so a key matches a field name by EqualsIgnoreCase.
-ResolvedProperty ResolveProperty(ECS::ComponentTypeId typeId, const PostProcessEffectDescriptor* desc,
-                                 std::string_view property)
+ResolvedProperty ResolveFieldName(ECS::ComponentTypeId typeId, const PostProcessEffectDescriptor* desc,
+                                  std::string_view property)
 {
     for (const ECS::FieldInfo& f : ECS::ComponentFieldRegistry::Get(typeId))
     {
@@ -354,29 +373,58 @@ ResolvedProperty ResolveProperty(ECS::ComponentTypeId typeId, const PostProcessE
         if (io && !io->SerializedKey.empty() && EqualsIgnoreCase(f.Name, property))
             return {&f, io, -1, -1};
     }
-
-    // Element form "<Name><index>" of an AssetGuid array field (the mirror of the save path;
-    // exact field names were tried above, so a field literally named e.g. "Pool2" still wins).
-    std::string_view base;
-    std::uint32_t index = 0;
-    if (SplitIndexedKey(property, base, index))
-    {
-        for (const ECS::FieldInfo& f : ECS::ComponentFieldRegistry::Get(typeId))
-        {
-            if (!IsAssetGuidArrayField(f) || !EqualsIgnoreCase(f.Name, base))
-                continue;
-            const std::uint32_t count = f.Size / ECS::FieldElementSize(f.Type);
-            if (index < count)
-                return {&f, nullptr, -1, static_cast<int>(index)};
-            break; // right field, out-of-range index: fall through to the unknown-key skip
-        }
-    }
-
-    // Element sub-field form "<Name><index>.<SubField>" of a struct array field.
-    if (const ResolvedProperty element = ResolveStructArrayElement(typeId, property); element.Field)
-        return element;
-
     return {};
+}
+
+// The values that `property` names: a field by its name, or one element of an array of assets or of structs. The number
+// of elements and the fields of an element tell two arrays apart.
+KeyReadings ResolveProperty(ECS::ComponentTypeId typeId, const PostProcessEffectDescriptor* desc,
+                            std::string_view property)
+{
+    const std::span<const ECS::FieldInfo> fields = ECS::ComponentFieldRegistry::Get(typeId);
+    KeyReadings readings;
+    if (property.find('.') != std::string_view::npos)
+    {
+        AddStructArrayReadings(fields, property, 0, {}, true, readings);
+        return readings;
+    }
+    if (const ResolvedProperty named = ResolveFieldName(typeId, desc, property); named.Field)
+    {
+        // An array whose elements have a key each has no line under its own name.
+        readings.Add(named, ECS::HasSceneLines(*named.Field) && ECS::CountElementsWithKeys(*named.Field) == 0);
+        // The name decides against an element of an asset array, except when the field is one asset too.
+        if (readings.IsFirstSaved && named.Field->Type != ECS::FieldTypeId::AssetGuid)
+            return readings;
+    }
+    for (const ECS::FieldInfo& f : fields)
+    {
+        if (!IsAssetGuidArrayField(f))
+            continue;
+        if (const std::optional<std::uint32_t> index = ElementIndexIn(fields, f, property))
+            readings.Add({&f, nullptr, -1, static_cast<int>(*index)}, ECS::HasSceneLines(f));
+    }
+    return readings;
+}
+
+// `value` as code names it: "Layer2[0].Mesh".
+std::string CodeNameOf(const ResolvedProperty& value)
+{
+    if (!value.ElementField)
+        return value.ArrayIndex < 0 ? std::string(value.Field->Name)
+                                    : std::format("{}[{}]", value.Field->Name, value.ArrayIndex);
+    std::string name;
+    const ECS::FieldInfo* field = value.Field;
+    std::uint32_t offset = value.ElementOffset;
+    ECS::StructArrayLayout layout;
+    while (field != value.ElementField && ECS::ComponentFieldRegistry::ResolveStructArray(*field, layout))
+    {
+        offset -= field->Offset;
+        name += std::format("{}[{}].", field->Name, offset / layout.Stride);
+        offset %= layout.Stride;
+        field = &*std::ranges::find_if(layout.ElementFields, [offset](const ECS::FieldInfo& f)
+                                       { return offset >= f.Offset && offset < f.Offset + f.Size; });
+    }
+    return name.append(field->Name);
 }
 
 enum class PropertyApply
@@ -417,11 +465,21 @@ PropertyApply ApplyPropertyToBytes(ECS::ComponentTypeId typeId, const std::strin
                                    std::string_view value, std::string* outError,
                                    std::vector<std::string_view>& unknownFields)
 {
-    const ResolvedProperty target = ResolveProperty(typeId, desc, property);
+    const KeyReadings readings = ResolveProperty(typeId, desc, property);
+    const ResolvedProperty& target = readings.First;
     if (!target.Field)
     {
         unknownFields.push_back(property);
         return PropertyApply::Skipped;
+    }
+    if (readings.Second.Field)
+    {
+        if (outError)
+            *outError = std::format("this line can be for {} and for {}, so it is not read. Rename one of the two "
+                                    "fields in the component. If the value is of the renamed field, write the new "
+                                    "name in this line before you open the scene again",
+                                    CodeNameOf(target), CodeNameOf(readings.Second));
+        return PropertyApply::Failed;
     }
     const ECS::FieldInfo& field = *target.Field;
     if (ECS::HasAnyFlag(field.Flags, ECS::FieldFlags::Transient))
@@ -547,16 +605,255 @@ PropertyApply ApplyPropertyToBytes(ECS::ComponentTypeId typeId, const std::strin
     }
     return PropertyApply::Applied;
 }
+
+// Calls emit(key, suffix, value) for each line that a save writes for the field `f` of the component `component` of the
+// type `typeId`, whose bytes are `bytes`. `defaults` returns the default bytes of the component, for a struct array.
+// `replaced` as in ResolveStructArrayIn.
+template <typename Defaults, typename Emit>
+void WriteFieldLines(ECS::ComponentTypeId typeId, std::string_view component, const PostProcessEffectDescriptor* desc,
+                     const std::vector<ECS::StructTable>* replaced, const ECS::FieldInfo& f,
+                     std::span<const std::uint8_t> bytes, const Defaults& defaults, const SceneWriteContext& ctx,
+                     const Emit& emit)
+{
+    if (ECS::HasAnyFlag(f.Flags, ECS::FieldFlags::Transient) || ECS::HasAnyFlag(f.Flags, ECS::FieldFlags::Hidden))
+        return;
+    if (static_cast<std::size_t>(f.Offset) + f.Size > bytes.size())
+        return;
+
+    const EffectFieldIO* io = desc ? PostProcessEffectRegistry::FindFieldIO(*desc, f.Name) : nullptr;
+    if (io && io->SkipSerialize)
+        return; // legacy load-only key
+    const std::string_view key = SerializedKeyFor(f, io);
+
+    if (io && (io->SplitRgb || io->TupleVec3))
+    {
+        if (!IsFloat3Field(f))
+            return; // descriptor/field drift: the field is not the float[3] the descriptor names
+        const std::uint8_t* fieldBytes = bytes.data() + f.Offset;
+        Float3 value;
+        std::memcpy(&value.X, fieldBytes, sizeof(float));
+        std::memcpy(&value.Y, fieldBytes + sizeof(float), sizeof(float));
+        std::memcpy(&value.Z, fieldBytes + 2 * sizeof(float), sizeof(float));
+        if (io->SplitRgb)
+        {
+            emit(key, "R", FormatFloat(value.X));
+            emit(key, "G", FormatFloat(value.Y));
+            emit(key, "B", FormatFloat(value.Z));
+        }
+        else
+        {
+            emit(key, {}, FormatFloat3(value.X, value.Y, value.Z));
+        }
+        return;
+    }
+
+    if (io && io->EnumAsInt)
+    {
+        std::int64_t value = 0;
+        ECS::ReadFieldInteger(f, std::as_bytes(bytes), 0, value);
+        emit(key, {}, std::to_string(value));
+        return;
+    }
+
+    if (f.ElementStruct != 0)
+    {
+        // The reader starts from the component's default bytes, so an element is compared
+        // with those, not with its struct's own default.
+        const std::span<const std::uint8_t> ownerDefaults = defaults();
+        if (ownerDefaults.size() != bytes.size())
+        {
+            Logger::Log::Warning("Scene: '{}' has no default bytes to compare its '{}' table with; "
+                                 "the table is not saved",
+                                 component, f.Name);
+            return;
+        }
+        std::vector<StructArrayLine> lines;
+        WriteStructArrayLines(replaced, f, bytes.data() + f.Offset, ownerDefaults.data() + f.Offset, ctx,
+                              component, std::string(key), lines);
+        for (const StructArrayLine& line : lines)
+            emit(key, std::string_view(line.Suffix).substr(key.size()), line.Value);
+        return;
+    }
+
+    if (IsAssetGuidArrayField(f))
+    {
+        // One "<Name><index> = [path=... guid=...]" line per non-null element; null
+        // slots omit their line and load back as empty (the codec's null-omission
+        // rule, element-wise), so a pool round-trips its exact slot layout. A save that writes
+        // every field writes a null slot as its clear form `0`.
+        const IFieldSerializer* ser = FieldSerializerRegistry::Resolve(f);
+        if (!ser)
+            return;
+        const std::uint32_t elem = ECS::FieldElementSize(f.Type);
+        ECS::FieldInfo elemInfo = f;
+        elemInfo.Size = elem;
+        const std::uint32_t count = f.Size / elem;
+        for (std::uint32_t i = 0; i < count; ++i)
+        {
+            const std::byte* elemBytes =
+                reinterpret_cast<const std::byte*>(bytes.data() + f.Offset + i * elem);
+            const std::string value = ser->Write(elemBytes, elemInfo, ctx);
+            if (value.empty())
+                continue;
+            emit(key, std::to_string(i), value);
+        }
+        return;
+    }
+
+    const IFieldSerializer* ser = ECS::HasSceneLines(f) ? FieldSerializerRegistry::Resolve(f) : nullptr;
+    if (!ser)
+    {
+        ReportFieldWithNoSceneForm(typeId, f, component, {}, key);
+        return;
+    }
+
+    const std::byte* fieldBytes = reinterpret_cast<const std::byte*>(bytes.data() + f.Offset);
+    const std::string value = ser->Write(fieldBytes, f, ctx);
+    if (value.empty())
+        return; // serializer opted to omit the field (e.g. a null asset reference)
+    emit(key, {}, value);
+}
+
+// Appends "key" + "suffix" to `out` in the spelling of a saved line. Effect components keep the hand-written schemas'
+// lowerCamel key dialect ("thresholdLsb", "colorR"), so historical scenes resave byte-identical. Loading is
+// case-insensitive either way.
+void AppendLineKey(const PostProcessEffectDescriptor* desc, std::string_view key, std::string_view suffix,
+                   std::string& out)
+{
+    const std::size_t keyStart = out.size();
+    out.append(key);
+    if (desc)
+        out[keyStart] = static_cast<char>(std::tolower(static_cast<unsigned char>(out[keyStart])));
+    out += suffix;
+}
+
+// Whether one of `fields` has a name that is also the name of an array in `fields` and an index, as "Layer2" is for
+// "Layer". Looks into the elements of the struct arrays too.
+bool HasNameOfAnElement(std::span<const ECS::FieldInfo> fields)
+{
+    for (const ECS::FieldInfo& array : fields)
+    {
+        if (!ECS::HasSceneLines(array) || ECS::CountElementsWithKeys(array) == 0)
+            continue;
+        if (std::ranges::any_of(fields, [&array](const ECS::FieldInfo& f)
+                                { return ECS::SceneKeyIndexAfter(f.Name, array.Name).has_value(); }))
+            return true;
+        ECS::StructArrayLayout layout;
+        if (ECS::ComponentFieldRegistry::ResolveStructArray(array, layout) && HasNameOfAnElement(layout.ElementFields))
+            return true;
+    }
+    return false;
+}
+
+// Warns once for each two fields in a process that a load does not give the line `key`, which a save writes for the
+// field `f`, back to that field.
+void ReportKeyOfTwoValues(ECS::ComponentTypeId typeId, std::string_view component,
+                          const PostProcessEffectDescriptor* desc, const ECS::FieldInfo& f, std::string_view key)
+{
+    const KeyReadings readings = ResolveProperty(typeId, desc, key);
+    if (!readings.First.Field || (!readings.Second.Field && readings.First.Field->Name == f.Name))
+        return;
+    // The two fields in the order of the readings, so that a line of each one gives the same pair.
+    const std::string_view oneName = readings.Second.Field ? readings.First.Field->Name : f.Name;
+    const ResolvedProperty& other = readings.Second.Field ? readings.Second : readings.First;
+    static std::mutex mutex;
+    static FlatSet<std::string> reported;
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        if (!reported.Insert(std::format("{}.{}/{}", component, oneName, other.Field->Name)))
+            return;
+    }
+    Logger::Log::Warning("Scene: a save writes the line '{}.{}' for {} and for {}, so the next load does not give both "
+                         "values back. Rename one of the two fields in the component, set the values of the renamed "
+                         "field again, and save. No name may be the name of an array with a number after it",
+                         component, key, readings.Second.Field ? CodeNameOf(readings.First) : std::string(oneName),
+                         CodeNameOf(other));
+}
+
+// Whether the editor writes a file of `type` for one entity when it saves the scene. A user never chooses such a file.
+bool IsWrittenForOneEntity(AssetType type)
+{
+    return type == AssetType::TerrainHeightLayer || type == AssetType::TerrainZoneData ||
+           type == AssetType::NavigationSurfaceData;
+}
+
+// Whether EnumerateAssetReferences visits `field`: one asset reference or an array of them, not transient.
+bool IsEnumeratedAssetField(const ECS::FieldInfo& field)
+{
+    return field.Type == ECS::FieldTypeId::AssetGuid && !ECS::HasAnyFlag(field.Flags, ECS::FieldFlags::Transient);
+}
+
+// The asset reference at `bytes`; null when it names no asset.
+GUID AssetAt(const std::uint8_t* bytes)
+{
+    std::uint8_t raw[GUID::kSize];
+    std::memcpy(raw, bytes, GUID::kSize);
+    return GUID::FromBytes(raw);
+}
+
+// Visits the asset references in the elements of the struct array `array`, whose bytes are `bytes`. A reference has the
+// key of its saved line without the component: "Parts3.Mesh" for the prefix "Parts".
+void VisitStructArrayAssets(const ECS::FieldInfo& array, const std::uint8_t* bytes, const std::string& prefix,
+                            const ISceneComponentSchema::AssetRefVisitor& visitor)
+{
+    ECS::StructArrayLayout layout;
+    if (!HoldsAssetField(array.ElementStruct) || !ECS::ComponentFieldRegistry::ResolveStructArray(array, layout))
+        return;
+    for (std::uint32_t index = 0; index < layout.Count; ++index)
+    {
+        const std::uint8_t* element = bytes + static_cast<std::size_t>(index) * layout.Stride;
+        for (const ECS::FieldInfo& field : layout.ElementFields)
+        {
+            if (field.Offset + field.Size > layout.Stride)
+                continue;
+            if (IsNestedStructArrayField(field))
+                VisitStructArrayAssets(field, element + field.Offset, std::format("{}{}.{}", prefix, index, field.Name),
+                                       visitor);
+            else if (field.Type == ECS::FieldTypeId::AssetGuid && IsSerializableElementField(field))
+                if (const GUID guid = AssetAt(element + field.Offset); !guid.IsNull())
+                    visitor(guid, static_cast<AssetType>(field.AssetCategory), std::string_view{},
+                            std::format("{}{}.{}", prefix, index, field.Name));
+        }
+    }
+}
 } // namespace
 
-ReflectionSceneSchema::ReflectionSceneSchema(ECS::ComponentTypeId typeId, std::string simpleName)
-    : m_TypeId(typeId), m_Name(std::move(simpleName))
+bool HoldsEntityField(ECS::ComponentTypeId typeId)
+{
+    for (const ECS::FieldInfo& f : ECS::ComponentFieldRegistry::Get(typeId))
+    {
+        if (f.Type == ECS::FieldTypeId::EntityHandle ||
+            (f.ElementStruct != 0 && f.ElementStruct != typeId &&
+             HoldsEntityField(f.ElementStruct)))
+            return true;
+    }
+    return false;
+}
+
+bool HoldsAssetField(ECS::ComponentTypeId typeId)
+{
+    return std::ranges::any_of(ECS::ComponentFieldRegistry::Get(typeId), [typeId](const ECS::FieldInfo& field) {
+        return IsEnumeratedAssetField(field) || (IsNestedStructArrayField(field) && field.ElementStruct != typeId &&
+                                                 HoldsAssetField(field.ElementStruct));
+    });
+}
+
+ReflectionSceneSchema::ReflectionSceneSchema(ECS::ComponentTypeId typeId, std::string name)
+    : m_TypeId(typeId), m_Name(std::move(name))
 {
 }
 
-bool ReflectionSceneSchema::IsPresent(const ECS::World& world, ECS::EntityHandle entity) const
+bool ReflectionSceneSchema::LinesFollowComponentBytes() const
 {
-    return world.HasComponent(entity, m_TypeId);
+    return !HoldsEntityField(m_TypeId);
+}
+
+bool ReflectionSceneSchema::IsSavedInSettings(const ECS::World& /*world*/, ECS::EntityHandle /*entity*/,
+                                              std::string_view property) const
+{
+    return std::ranges::none_of(ECS::ComponentFieldRegistry::Get(m_TypeId), [&](const ECS::FieldInfo& field)
+                                { return IsWrittenForOneEntity(static_cast<AssetType>(field.AssetCategory)) &&
+                                         EqualsIgnoreCase(field.Name, property); });
 }
 
 void ReflectionSceneSchema::EnumerateAssetReferences(const ECS::World& world, ECS::EntityHandle entity,
@@ -567,20 +864,18 @@ void ReflectionSceneSchema::EnumerateAssetReferences(const ECS::World& world, EC
         return;
     for (const ECS::FieldInfo& f : ECS::ComponentFieldRegistry::Get(m_TypeId))
     {
-        if (f.Type != ECS::FieldTypeId::AssetGuid || ECS::HasAnyFlag(f.Flags, ECS::FieldFlags::Transient) ||
-            f.Offset + f.Size > bytes.size())
+        if (f.Offset + f.Size > bytes.size())
+            continue;
+        const std::uint8_t* field = bytes.data() + f.Offset;
+        if (IsNestedStructArrayField(f))
+            VisitStructArrayAssets(f, field, std::string(f.Name), visitor);
+        if (!IsEnumeratedAssetField(f))
             continue;
         const std::uint32_t count = f.Size / GUID::kSize;
         for (std::uint32_t index = 0; index < count; ++index)
-        {
-            std::uint8_t raw[GUID::kSize];
-            std::memcpy(raw, bytes.data() + f.Offset + index * GUID::kSize, GUID::kSize);
-            const GUID guid = GUID::FromBytes(raw);
-            if (guid.IsNull())
-                continue;
-            const std::string key = count == 1 ? std::string(f.Name) : std::string(f.Name) + std::to_string(index);
-            visitor(guid, static_cast<AssetType>(f.AssetCategory), std::string_view{}, key);
-        }
+            if (const GUID guid = AssetAt(field + index * GUID::kSize); !guid.IsNull())
+                visitor(guid, static_cast<AssetType>(f.AssetCategory), std::string_view{},
+                        count == 1 ? std::string(f.Name) : std::string(f.Name) + std::to_string(index));
     }
 }
 
@@ -590,8 +885,9 @@ void ReflectionSceneSchema::Serialize(const ECS::World& world, ECS::EntityHandle
     if (!world.HasComponent(entity, m_TypeId))
         return;
 
+    const std::span<const ECS::FieldInfo> fields = ECS::ComponentFieldRegistry::Get(m_TypeId);
     // A tag has no field line, so its bare name is its line; the reader adds the tag from it.
-    if (ECS::ComponentFieldRegistry::Get(m_TypeId).empty())
+    if (fields.empty())
     {
         outLines.push_back(m_Name);
         return;
@@ -608,135 +904,65 @@ void ReflectionSceneSchema::Serialize(const ECS::World& world, ECS::EntityHandle
     std::vector<std::uint8_t> ownerDefaults;
     bool ownerDefaultsFetched = false;
 
+    const auto defaults = [&]() -> std::span<const std::uint8_t>
+    {
+        if (!ownerDefaultsFetched)
+        {
+            ownerDefaultsFetched = true;
+            if (!ECS::ComponentFactory::GetDefaultBytes(m_TypeId, ownerDefaults))
+                ownerDefaults.clear();
+        }
+        return ownerDefaults;
+    };
+    const bool canHaveKeyOfTwoValues = HasNameOfAnElement(fields);
+    const ECS::FieldInfo* written = nullptr; // the field whose lines are written
     const auto emitLine = [&](std::string_view key, std::string_view suffix, const std::string& value)
     {
+        if (canHaveKeyOfTwoValues)
+            ReportKeyOfTwoValues(m_TypeId, m_Name, desc, *written, std::string(key).append(suffix));
         // Build "Component.key = value" in place (one allocation), never std::string(f.Name).
         std::string& line = outLines.emplace_back();
         line.reserve(m_Name.size() + key.size() + suffix.size() + value.size() + 5);
         line += m_Name;
         line += '.';
-        const std::size_t keyStart = line.size();
-        line.append(key);
-        // Effect components keep the hand-written schemas' lowerCamel key dialect
-        // ("thresholdLsb", "colorR"), so historical scenes resave byte-identical —
-        // keys included. Loading is case-insensitive either way.
-        if (desc)
-            line[keyStart] = static_cast<char>(std::tolower(static_cast<unsigned char>(line[keyStart])));
-        line += suffix;
+        AppendLineKey(desc, key, suffix, line);
         line += " = ";
         line += value;
     };
 
-    for (const ECS::FieldInfo& f : ECS::ComponentFieldRegistry::Get(m_TypeId))
+    for (const ECS::FieldInfo& f : fields)
     {
-        if (ECS::HasAnyFlag(f.Flags, ECS::FieldFlags::Transient) || ECS::HasAnyFlag(f.Flags, ECS::FieldFlags::Hidden))
-            continue;
-        if (static_cast<std::size_t>(f.Offset) + f.Size > bytes.size())
-            continue;
-
-        const EffectFieldIO* io = desc ? PostProcessEffectRegistry::FindFieldIO(*desc, f.Name) : nullptr;
-        if (io && io->SkipSerialize)
-            continue; // legacy load-only key
-        const std::string_view key = SerializedKeyFor(f, io);
-
-        if (io && (io->SplitRgb || io->TupleVec3))
-        {
-            if (!IsFloat3Field(f))
-                continue; // descriptor/field drift: the field is not the float[3] the descriptor names
-            const std::uint8_t* fieldBytes = bytes.data() + f.Offset;
-            Float3 value;
-            std::memcpy(&value.X, fieldBytes, sizeof(float));
-            std::memcpy(&value.Y, fieldBytes + sizeof(float), sizeof(float));
-            std::memcpy(&value.Z, fieldBytes + 2 * sizeof(float), sizeof(float));
-            if (io->SplitRgb)
-            {
-                emitLine(key, "R", FormatFloat(value.X));
-                emitLine(key, "G", FormatFloat(value.Y));
-                emitLine(key, "B", FormatFloat(value.Z));
-            }
-            else
-            {
-                emitLine(key, {}, FormatFloat3(value.X, value.Y, value.Z));
-            }
-            continue;
-        }
-
-        if (io && io->EnumAsInt)
-        {
-            std::int64_t value = 0;
-            ECS::ReadFieldInteger(f, std::as_bytes(std::span(bytes)), 0, value);
-            emitLine(key, {}, std::to_string(value));
-            continue;
-        }
-
-        if (f.ElementStruct != 0)
-        {
-            // The reader starts from the component's default bytes, so an element is compared
-            // with those, not with its struct's own default.
-            if (!ownerDefaultsFetched)
-            {
-                ownerDefaultsFetched = true;
-                if (!ECS::ComponentFactory::GetDefaultBytes(m_TypeId, ownerDefaults))
-                    ownerDefaults.clear();
-            }
-            if (ownerDefaults.size() != bytes.size())
-            {
-                Logger::Log::Warning("Scene: '{}' has no default bytes to compare its '{}' table with; "
-                                     "the table is not saved",
-                                     m_Name, std::string(f.Name));
-                continue;
-            }
-            std::vector<StructArrayLine> lines;
-            WriteStructArrayLines(f, bytes.data() + f.Offset, ownerDefaults.data() + f.Offset, ctx, m_Name,
-                                  std::string(key), lines);
-            for (const StructArrayLine& line : lines)
-                emitLine(key, std::string_view(line.Suffix).substr(key.size()), line.Value);
-            continue;
-        }
-
-        if (IsAssetGuidArrayField(f))
-        {
-            // One "<Name><index> = [path=... guid=...]" line per non-null element; null
-            // slots omit their line and load back as empty (the codec's null-omission
-            // rule, element-wise), so a pool round-trips its exact slot layout. A save that writes
-            // every field writes a null slot as its clear form `0`.
-            const IFieldSerializer* ser = FieldSerializerRegistry::Resolve(f);
-            if (!ser)
-                continue;
-            const std::uint32_t elem = ECS::FieldElementSize(f.Type);
-            ECS::FieldInfo elemInfo = f;
-            elemInfo.Size = elem;
-            const std::uint32_t count = f.Size / elem;
-            for (std::uint32_t i = 0; i < count; ++i)
-            {
-                const std::byte* elemBytes =
-                    reinterpret_cast<const std::byte*>(bytes.data() + f.Offset + i * elem);
-                const std::string value = ser->Write(elemBytes, elemInfo, ctx);
-                if (value.empty())
-                    continue;
-                emitLine(key, std::to_string(i), value);
-            }
-            continue;
-        }
-
-        const IFieldSerializer* ser = IsSerializableField(f) ? FieldSerializerRegistry::Resolve(f) : nullptr;
-        if (!ser)
-        {
-            ReportFieldWithNoSceneForm(m_TypeId, f, m_Name, {}, key);
-            continue;
-        }
-
-        const std::byte* fieldBytes = reinterpret_cast<const std::byte*>(bytes.data() + f.Offset);
-        const std::string value = ser->Write(fieldBytes, f, ctx);
-        if (value.empty())
-            continue; // serializer opted to omit the field (e.g. a null asset reference)
-        emitLine(key, {}, value);
+        written = &f;
+        WriteFieldLines(m_TypeId, m_Name, desc, nullptr, f, bytes, defaults, ctx, emitLine);
     }
 
     // A component that writes no field line writes its name, so a load still adds it, with its
     // defaults.
     if (outLines.size() == firstLine)
         outLines.push_back(m_Name);
+}
+
+bool ReadsAsAnotherField(ECS::ComponentTypeId typeId, std::string_view key, std::string_view name)
+{
+    const KeyReadings readings = ResolveProperty(typeId, PostProcessEffectRegistry::Find(typeId), key);
+    const auto isAnother = [name](const ECS::FieldInfo* field)
+    { return field && !EqualsIgnoreCase(field->Name, name); };
+    return isAnother(readings.First.Field) || isAnother(readings.Second.Field);
+}
+
+void WriteReplacedFieldLines(const ECS::ComponentLayoutChange& change, std::string_view component,
+                             const ECS::FieldInfo& field, std::span<const std::uint8_t> bytes,
+                             const SceneWriteContext& ctx, std::vector<FieldLine>& out)
+{
+    const PostProcessEffectDescriptor* desc = PostProcessEffectRegistry::Find(change.Id);
+    const auto defaults = [&change]() -> std::span<const std::uint8_t> { return change.OldDefaults; };
+    const auto emitLine = [&](std::string_view key, std::string_view suffix, const std::string& value)
+    {
+        FieldLine& line = out.emplace_back();
+        AppendLineKey(desc, key, suffix, line.Key);
+        line.Value = value;
+    };
+    WriteFieldLines(change.Id, component, desc, &change.OldStructs, field, bytes, defaults, ctx, emitLine);
 }
 
 bool ReflectionSceneSchema::ApplyProperty(ECS::World& world, ECS::EntityHandle entity, const SceneReadContext& ctx,

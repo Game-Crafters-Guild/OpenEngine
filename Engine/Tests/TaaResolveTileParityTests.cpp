@@ -29,6 +29,7 @@ namespace
 constexpr const char* kTilePackage = "Shaders/taa_resolve_upscale_tile.shaderpkg";
 constexpr const char* kPerPixelPackage = "Shaders/taa_resolve_upscale.shaderpkg";
 constexpr uint32_t kGroupSize = 8; // local_size of taa_resolve_upscale.comp
+constexpr uint32_t kReactiveBinding = 8; // uReactive of taa_resolve_upscale.comp
 constexpr uint32_t kTexelBytes = 8; // R16G16B16A16_FLOAT
 constexpr float kMotionSentinel = 100.f; // above kMVSentinel: reproject from depth
 constexpr float kDebugOff = 0.f;
@@ -205,15 +206,15 @@ protected:
     {
         const ParityCase& c = std::get<0>(GetParam());
         DescriptorSetLayoutDesc layout{};
-        for (uint32_t i = 0; i < 8; ++i)
+        for (uint32_t i = 0; i <= kReactiveBinding; ++i)
         {
             DescriptorBinding b{};
             b.binding = i;
             b.count = 1;
             b.shaderStages = kShaderStageCompute;
             b.type = i < 2 ? DescriptorType::StorageImage
-                   : i < 6 ? DescriptorType::CombinedImageSampler
-                   : i == 6 ? DescriptorType::UniformBuffer : DescriptorType::StorageBuffer;
+                   : i == 6 ? DescriptorType::UniformBuffer
+                   : i == 7 ? DescriptorType::StorageBuffer : DescriptorType::CombinedImageSampler;
             layout.bindings.push_back(b);
         }
         ComputePipelineDesc pd{};
@@ -264,6 +265,10 @@ protected:
                                              display ? c.OutHeight : c.InHeight, *inputs[i]));
             m_Device->UpdateCombinedImageSamplerBinding(set, 2 + i, textures.back(), sampler);
         }
+        // No late transparent drew: the reactive mask is 0 everywhere.
+        textures.push_back(UploadTexture(cl.get(), buffers, c.InWidth, c.InHeight,
+                                         std::vector<Pixel>(size_t(c.InWidth) * c.InHeight, Pixel{})));
+        m_Device->UpdateCombinedImageSamplerBinding(set, kReactiveBinding, textures.back(), sampler);
 
         // Identity matrices; a camera move shifts the previous view by 0.02 in NDC x.
         std::vector<float> params(32, 0.f);

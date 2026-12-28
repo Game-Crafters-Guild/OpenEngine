@@ -25,6 +25,7 @@
 #include "Animation/PoseStack.h"
 #include "Animation/PoseToSkinMatrices.h"
 #include "Animation/RetargetMap.h"
+#include "Animation/Skeleton/ClipChannelBones.h"
 #include "Animation/Skeleton/SkeletonData.h"
 #include "Animation/Skeleton/SkeletonProfile.h"
 
@@ -40,8 +41,11 @@
 #include "ECSModules/Rendering/SkeletonStore.h"
 #include "ECSModules/Rendering/ClipStore.h"
 
+#include "Engine/Rendering/AnimationSampling.h"
+#include "Engine/Rendering/Playback/Playback.h"
 #include "Engine/Rendering/RetargetGPUDataStore.h"
 #include "Engine/Rendering/RetargetSubmission.h"
+#include "HumanoidRetargetSystemTestAccess.h"
 
 #include "Assets/AnimationClip.h"
 #include "Assets/ModelAsset.h"
@@ -50,13 +54,19 @@
 #include "AssetCore/GUID.h"
 
 #include "Memory/AllocationCountScope.h"
+#include "Memory/StatsSnapshot.h"
 #include "Mathematics/Quaternion.h"
 #include "Mathematics/Vector3.h"
+#include "Rendering/Core/Device.h"
+#include "TestDeviceHelper.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
+#include <optional>
 #include <thread>
 
 using namespace GameEngine;
@@ -414,9 +424,9 @@ TEST_F(HumanoidRetargetSystemTest, SameRigCoexistence_BothPathsProducePalettes)
     uint32 sklB = CreateSyntheticSkeleton();
     GameEngine::Components::AnimatorRef animB;
     animB.ClipIndex = clipIdxA; // reuse the same clip
-    animB.Time = 0.5f;
+    animB.AnchorTime = 0.5f;
     animB.Flags = GameEngine::Components::AnimatorRef::kFlag_Paused;
-    GERender::TestHooks::SampleByRefsForTest(animB, sklB, 1.0f / 60.0f);
+    GERender::TestHooks::SampleByRefsForTest(animB, sklB);
     uint32 runtimeB = GERender::TestHooks::GetLastTestRuntimeId();
     ASSERT_NE(runtimeB, 0u);
 
@@ -526,8 +536,8 @@ TEST_F(HumanoidRetargetSystemTest, HotReloadRace_NoCrashNoTorn)
         auto* rt = skStore.GetRuntime(c.TgtRuntime);
         ASSERT_NE(rt, nullptr);
         ASSERT_GE(rt->CompactSkinMatrices.size(), 2u * 16u);
-        for (float v : rt->CompactSkinMatrices)
-            EXPECT_TRUE(std::isfinite(v));
+        for (size_t i = 0; i < rt->CompactSkinMatrices.size(); ++i)
+            EXPECT_TRUE(std::isfinite(rt->CompactSkinMatrices[i]));
     }
     EXPECT_GT(reloadFires.load(), 0u);
 }
@@ -688,13 +698,13 @@ TEST_F(HumanoidRetargetSystemTest, APausedClockHoldsTheAnimatorRefClipTime)
     ECS::SystemManager systems;
     systems.AddSystem<GERender::HumanoidRetargetSystem>(nullptr);
     systems.Update(world, 0.1f);
-    const float held = world.GetComponent<GameEngine::Components::AnimatorRef>(entity)->Time;
+    const float held = GERender::Playback::ClipTimeOf(world, entity);
     ASSERT_GT(held, 0.0f);
 
     world.GetSimulationClock().SetTimeScale(0.0);
     for (int frame = 0; frame < 5; ++frame)
         systems.Update(world, 0.1f);
-    EXPECT_EQ(world.GetComponent<GameEngine::Components::AnimatorRef>(entity)->Time, held)
+    EXPECT_EQ(GERender::Playback::ClipTimeOf(world, entity), held)
         << "a paused clock holds the retargeted clip time";
 }
 
@@ -754,34 +764,82 @@ TEST_F(HumanoidRetargetSystemTest, GPUDataStore_ReleaseOnAssetUnload)
     store.AttachAssetEvents(dispatcher);
 
     // Upload + verify lookup.
-    const uint32_t clipIdx = store.EnsureClipUploaded(clipGuid, *clip);
+    const uint32_t clipIdx = store.EnsureClipUploaded(clipGuid, *clip, srcSkelId, 1, *srcSkel);
     EXPECT_NE(clipIdx, kRetargetInvalidIndex);
-    EXPECT_EQ(store.ResolveClipIdx(clipGuid), clipIdx);
+    EXPECT_EQ(store.ResolveClipIdx(clipGuid, srcSkelId), clipIdx);
 
-    const uint32_t rigIdx = store.EnsureRigPairUploaded(mapGuid, node, *srcSkel, *tgtSkel,
-                                                         tgtSkel->SkinJointCount);
+    const RetargetRigPairKey pair{mapGuid, srcSkelId, 1, tgtSkelId, 1};
+    const uint32_t rigIdx = store.EnsureRigPairUploaded(pair, node, *tgtSkel, tgtSkel->SkinJointCount);
     EXPECT_NE(rigIdx, kRetargetInvalidIndex);
-    EXPECT_EQ(store.ResolveRigPairIdx(mapGuid), rigIdx);
+    EXPECT_EQ(store.ResolveRigPairIdx(pair), rigIdx);
 
     // Fire AssetUnloaded for the clip; the dispatch only queues the release.
     // BeginFrame is the drain site (matches the deferred-queue pattern in
     // HumanoidRetargetSystem) — without it, the table keeps the stale entry.
     dispatcher.DispatchEvent(GameEngine::AssetEvents::AssetUnloaded(
         clipGuid, AssetType::Animation, "synthetic://clip"));
-    EXPECT_EQ(store.ResolveClipIdx(clipGuid), clipIdx)
+    EXPECT_EQ(store.ResolveClipIdx(clipGuid, srcSkelId), clipIdx)
         << "Release fired synchronously from the dispatcher callback — should be deferred";
     store.BeginFrame(0);
-    EXPECT_EQ(store.ResolveClipIdx(clipGuid), kRetargetInvalidIndex)
+    EXPECT_EQ(store.ResolveClipIdx(clipGuid, srcSkelId), kRetargetInvalidIndex)
         << "Clip header didn't release after BeginFrame drain";
-    EXPECT_EQ(store.ResolveRigPairIdx(mapGuid), rigIdx)
+    EXPECT_EQ(store.ResolveRigPairIdx(pair), rigIdx)
         << "Rig header was wrongly released by a clip-typed event";
 
     // Fire AssetUnloaded for the map; queued, drained on next BeginFrame.
     dispatcher.DispatchEvent(GameEngine::AssetEvents::AssetUnloaded(
         mapGuid, AssetType::RetargetMap, "test://map.json"));
     store.BeginFrame(0);
-    EXPECT_EQ(store.ResolveRigPairIdx(mapGuid), kRetargetInvalidIndex)
+    EXPECT_EQ(store.ResolveRigPairIdx(pair), kRetargetInvalidIndex)
         << "Rig pair header didn't release after BeginFrame drain";
+}
+
+// A map built again from an edited rig is a new map object under the same GUID. Its rig pair packs again; the
+// packed block of the old map is not read for it. A pair with other rig content packs again too.
+TEST_F(HumanoidRetargetSystemTest, GPUDataStore_ANewMapUnderTheSameGuidPacksAgain)
+{
+    using namespace GameEngine::Engine::Renderer;
+    RetargetGPUDataStore store;
+    auto& skStore = GERender::SkeletonStore::Instance();
+    const uint32 srcSkelId = CreateSyntheticSkeleton();
+    const uint32 tgtSkelId = CreateSyntheticSkeleton();
+    const auto* srcSkel = skStore.Get(srcSkelId);
+    const auto* tgtSkel = skStore.Get(tgtSkelId);
+    ASSERT_TRUE(srcSkel && tgtSkel);
+    HumanoidRig srcRig(GUID::Generate(), std::filesystem::path("test://srcRig.json"));
+    HumanoidRig tgtRig(GUID::Generate(), std::filesystem::path("test://tgtRig.json"));
+    PopulateMinimalRig(srcRig);
+    PopulateMinimalRig(tgtRig);
+    const GUID mapGuid = GUID::Generate();
+    RetargetMap old(mapGuid, std::filesystem::path{});
+    RetargetMap rebuilt(mapGuid, std::filesystem::path{});
+    for (RetargetMap* map : {&old, &rebuilt})
+    {
+        map->SetSourceModelRef(GUID::Generate());
+        map->SetTargetModelRef(GUID::Generate());
+        AutoCreateRetargetMap(srcRig, tgtRig, *map);
+    }
+    ASSERT_NE(old.BuildStamp(), rebuilt.BuildStamp());
+    StoredPoseProvider provider;
+    RetargetNode oldNode;
+    RetargetNode rebuiltNode;
+    oldNode.Configure(&provider, &srcRig, &tgtRig, &old);
+    rebuiltNode.Configure(&provider, &srcRig, &tgtRig, &rebuilt);
+    ASSERT_TRUE(oldNode.Build(*srcSkel, *tgtSkel) && rebuiltNode.Build(*srcSkel, *tgtSkel));
+
+    const RetargetRigPairKey oldKey{mapGuid, srcSkelId, 1, tgtSkelId, 1, old.BuildStamp()};
+    const RetargetRigPairKey rebuiltKey{mapGuid, srcSkelId, 1, tgtSkelId, 1, rebuilt.BuildStamp()};
+    const uint32_t oldIdx = store.EnsureRigPairUploaded(oldKey, oldNode, *tgtSkel, tgtSkel->SkinJointCount);
+    ASSERT_NE(oldIdx, kRetargetInvalidIndex);
+    const uint32_t rebuiltIdx = store.EnsureRigPairUploaded(rebuiltKey, rebuiltNode, *tgtSkel, tgtSkel->SkinJointCount);
+    EXPECT_NE(rebuiltIdx, kRetargetInvalidIndex);
+    EXPECT_NE(rebuiltIdx, oldIdx) << "the map built again is read from the block of the old map";
+    EXPECT_EQ(store.EnsureRigPairUploaded(rebuiltKey, rebuiltNode, *tgtSkel, tgtSkel->SkinJointCount), rebuiltIdx)
+        << "a warm frame packs the pair again";
+    RetargetRigPairKey editedRigs = rebuiltKey;
+    editedRigs.RigsHash = rebuiltKey.RigsHash + 1;
+    EXPECT_NE(store.EnsureRigPairUploaded(editedRigs, rebuiltNode, *tgtSkel, tgtSkel->SkinJointCount), rebuiltIdx)
+        << "a pair with edited rigs is read from the block of the old rigs";
 }
 
 TEST_F(HumanoidRetargetSystemTest, GPUDataStore_SharedClip_NotReleasedByMapUnload)
@@ -849,15 +907,15 @@ TEST_F(HumanoidRetargetSystemTest, GPUDataStore_SharedClip_NotReleasedByMapUnloa
 
     // Both characters upload the same clip — second EnsureClipUploaded is
     // idempotent (returns the cached header index).
-    const uint32_t clipIdxA = store.EnsureClipUploaded(clipGuid, *clip);
-    const uint32_t clipIdxB = store.EnsureClipUploaded(clipGuid, *clip);
+    const uint32_t clipIdxA = store.EnsureClipUploaded(clipGuid, *clip, srcSkelId, 1, *srcSkel);
+    const uint32_t clipIdxB = store.EnsureClipUploaded(clipGuid, *clip, srcSkelId, 1, *srcSkel);
     EXPECT_NE(clipIdxA, kRetargetInvalidIndex);
     EXPECT_EQ(clipIdxA, clipIdxB);  // idempotent
 
-    const uint32_t rigIdxA = store.EnsureRigPairUploaded(mapAGuid, nodeA, *srcSkel, *tgtSkel,
-                                                          tgtSkel->SkinJointCount);
-    const uint32_t rigIdxB = store.EnsureRigPairUploaded(mapBGuid, nodeB, *srcSkel, *tgtSkel,
-                                                          tgtSkel->SkinJointCount);
+    const RetargetRigPairKey pairA{mapAGuid, srcSkelId, 1, tgtSkelId, 1};
+    const RetargetRigPairKey pairB{mapBGuid, srcSkelId, 1, tgtSkelId, 1};
+    const uint32_t rigIdxA = store.EnsureRigPairUploaded(pairA, nodeA, *tgtSkel, tgtSkel->SkinJointCount);
+    const uint32_t rigIdxB = store.EnsureRigPairUploaded(pairB, nodeB, *tgtSkel, tgtSkel->SkinJointCount);
     EXPECT_NE(rigIdxA, kRetargetInvalidIndex);
     EXPECT_NE(rigIdxB, kRetargetInvalidIndex);
     EXPECT_NE(rigIdxA, rigIdxB);  // distinct slots
@@ -867,10 +925,10 @@ TEST_F(HumanoidRetargetSystemTest, GPUDataStore_SharedClip_NotReleasedByMapUnloa
     dispatcher.DispatchEvent(GameEngine::AssetEvents::AssetUnloaded(
         mapAGuid, AssetType::RetargetMap, "test://mapA.json"));
     store.BeginFrame(0);
-    EXPECT_EQ(store.ResolveRigPairIdx(mapAGuid), kRetargetInvalidIndex);
-    EXPECT_EQ(store.ResolveRigPairIdx(mapBGuid), rigIdxB)
+    EXPECT_EQ(store.ResolveRigPairIdx(pairA), kRetargetInvalidIndex);
+    EXPECT_EQ(store.ResolveRigPairIdx(pairB), rigIdxB)
         << "Map B rig pair was wrongly released by a sibling map's unload";
-    EXPECT_EQ(store.ResolveClipIdx(clipGuid), clipIdxA)
+    EXPECT_EQ(store.ResolveClipIdx(clipGuid, srcSkelId), clipIdxA)
         << "Shared clip was released when only the map unloaded";
 
     // Now unload the clip itself — character B's clip lookup must fail
@@ -878,8 +936,8 @@ TEST_F(HumanoidRetargetSystemTest, GPUDataStore_SharedClip_NotReleasedByMapUnloa
     dispatcher.DispatchEvent(GameEngine::AssetEvents::AssetUnloaded(
         clipGuid, AssetType::Animation, "synthetic://clip"));
     store.BeginFrame(0);
-    EXPECT_EQ(store.ResolveClipIdx(clipGuid), kRetargetInvalidIndex);
-    EXPECT_EQ(store.ResolveRigPairIdx(mapBGuid), rigIdxB);
+    EXPECT_EQ(store.ResolveClipIdx(clipGuid, srcSkelId), kRetargetInvalidIndex);
+    EXPECT_EQ(store.ResolveRigPairIdx(pairB), rigIdxB);
 }
 
 namespace
@@ -918,24 +976,495 @@ TEST(RetargetGPUDataStoreTest, RegisteringRuntimesEachFrameAsksNoMemoryOnceWarm)
     EXPECT_FALSE(store.IsRetargetGPUHandled(kMostRuntimes + 1)) << "a registration of a new highest runtime registers none below it";
 }
 
-namespace GameEngine::Engine::Renderer
+namespace
 {
-struct HumanoidRetargetSystemTestAccess
+// A key at `time` that turns `degrees` about X and moves `degrees` cm along X, with slopes and handle weights that
+// bend a cubic segment.
+AnimKeyframe TurnKey(float time, float degrees)
 {
-    static void SeedCachedAssets(HumanoidRetargetSystem& system,
-                                 const GUID& mapGuid,
-                                 const Animation::RetargetMap* map,
-                                 const GUID& srcModelGuid,
-                                 std::shared_ptr<const Animation::HumanoidRig> srcRig,
-                                 const GUID& tgtModelGuid,
-                                 std::shared_ptr<const Animation::HumanoidRig> tgtRig)
+    AnimKeyframe key{};
+    key.time = time;
+    const glm::quat turn = glm::angleAxis(glm::radians(degrees), glm::vec3(1.0f, 0.0f, 0.0f));
+    key.rotation[0] = turn.x;
+    key.rotation[1] = turn.y;
+    key.rotation[2] = turn.z;
+    key.rotation[3] = turn.w;
+    key.translation[0] = degrees * 0.01f;
+    key.translation[1] = 1.0f;
+    key.scale[0] = key.scale[1] = key.scale[2] = 1.0f;
+    for (uint32 component = 0; component < 4; ++component)
     {
-        system.m_MapCache[mapGuid] = map;
-        system.m_RigCache[ModelAsset::DeriveHumanoidRigGuid(srcModelGuid)] = std::move(srcRig);
-        system.m_RigCache[ModelAsset::DeriveHumanoidRigGuid(tgtModelGuid)] = std::move(tgtRig);
+        key.inTangent[component] = 0.8f;
+        key.outTangent[component] = -0.6f;
+        key.inWeight[component] = 0.25f;
+        key.outWeight[component] = 0.25f;
+    }
+    return key;
+}
+
+AnimChannel ChannelOf(uint32 bone, const char* name, AnimPath path, AnimInterp interp, std::vector<AnimKeyframe> keys)
+{
+    AnimChannel channel{};
+    channel.boneIndex = bone;
+    channel.targetName = name;
+    channel.path = path;
+    channel.interp = interp;
+    channel.keys = std::move(keys);
+    return channel;
+}
+
+// The hips turn in steps from the later of two keys at time 0 and move on a curve. The spine turns on a curve with
+// one linear segment. 1.01 s is not a whole number of 30 Hz samples.
+constexpr float kCurvesClipDuration = 1.01f;
+std::vector<AnimChannel> StepsAndCurvesChannels()
+{
+    AnimKeyframe linearSegment = TurnKey(0.4f, 60.0f);
+    linearSegment.hasSegmentInterpOverride = true;
+    linearSegment.segmentInterp = AnimInterp::Linear;
+    return {
+        ChannelOf(0, "Hips", AnimPath::Rotation, AnimInterp::Step,
+                  {TurnKey(0.0f, 0.0f), TurnKey(0.0f, 20.0f), TurnKey(0.5f, 45.0f), TurnKey(kCurvesClipDuration, 10.0f)}),
+        ChannelOf(0, "Hips", AnimPath::Translation, AnimInterp::CubicSpline,
+                  {TurnKey(0.0f, 0.0f), TurnKey(kCurvesClipDuration, 90.0f)}),
+        ChannelOf(1, "Spine", AnimPath::Rotation, AnimInterp::CubicSpline,
+                  {TurnKey(0.0f, 0.0f), linearSegment, TurnKey(0.7f, -30.0f), TurnKey(kCurvesClipDuration, 15.0f)}),
+    };
+}
+
+using ClipBlock = GameEngine::Rendering::ImmutableBlockBuffer::Block;
+
+// The word at buffer word `word` of `block`. The offsets of a pack count from the start of the buffer.
+const uint32_t* WordAt(const ClipBlock& block, size_t word)
+{
+    return &block.Words[word - block.FirstWord];
+}
+
+glm::vec4 Vec4At(const ClipBlock& block, uint32_t vec4Index)
+{
+    glm::vec4 value;
+    std::memcpy(&value, WordAt(block, static_cast<size_t>(vec4Index) * 4u), sizeof(value));
+    return value;
+}
+
+// Expects each sample of the clip packed at `headerVec4` to hold the turn and the move that the CPU path samples at
+// the time the kernel reads that sample.
+void ExpectPackHoldsCPUPose(const GERender::RetargetGPUDataStore& store, uint32_t headerVec4,
+                            const SkeletonData& skeleton, const AnimationClip& clip)
+{
+    const ClipBlock* block = store.GetClipBlockForTest(headerVec4);
+    ASSERT_NE(block, nullptr);
+    const ClipBlock& data = *block;
+    GERender::GPURetargetClipHeader header{};
+    ASSERT_GE(data.NextWord(), static_cast<size_t>(headerVec4) * 4u + sizeof(header) / 4u);
+    std::memcpy(&header, WordAt(data, static_cast<size_t>(headerVec4) * 4u), sizeof(header));
+    ASSERT_GE(header.sampleCount, 2u);
+    ASSERT_EQ(header.boneCount, 2u);
+    ASSERT_EQ(header.transCount, 1u);
+    const uint32_t stride = header.boneCount + header.transCount;
+    const ClipChannelBones bound = BindClipChannels(skeleton, clip);
+    GERender::PoseSampleWorkspace cpu;
+    for (uint32_t sample = 0; sample < header.sampleCount; ++sample)
+    {
+        const float time = header.duration * static_cast<float>(sample) / static_cast<float>(header.sampleCount - 1u);
+        GERender::SampleLocalAnimationPose(skeleton, &clip, bound.Bones, time, cpu);
+        const uint32_t sampleVec4 = header.firstSampleVec4 + sample * stride;
+        for (uint32_t slot = 0; slot < header.boneCount; ++slot)
+        {
+            GERender::GPURetargetClipBoneRec rec{};
+            std::memcpy(&rec, WordAt(data, static_cast<size_t>(header.firstBoneVec4 + slot) * 4u), sizeof(rec));
+            const glm::vec4 turn = Vec4At(data, sampleVec4 + rec.boneSlot);
+            const glm::quat& cpuTurn = cpu.Pose[rec.boneIndex].r;
+            EXPECT_NEAR(turn.x, cpuTurn.x, 1e-6f) << "bone " << rec.boneIndex << " at " << time << " s";
+            EXPECT_NEAR(turn.y, cpuTurn.y, 1e-6f) << "bone " << rec.boneIndex << " at " << time << " s";
+            EXPECT_NEAR(turn.z, cpuTurn.z, 1e-6f) << "bone " << rec.boneIndex << " at " << time << " s";
+            EXPECT_NEAR(turn.w, cpuTurn.w, 1e-6f) << "bone " << rec.boneIndex << " at " << time << " s";
+            if (rec.transSlot == GERender::kRetargetInvalidIndex)
+                continue;
+            const glm::vec4 move = Vec4At(data, sampleVec4 + header.boneCount + rec.transSlot);
+            const glm::vec3& cpuMove = cpu.Pose[rec.boneIndex].t;
+            EXPECT_NEAR(move.x, cpuMove.x, 1e-6f) << "bone " << rec.boneIndex << " at " << time << " s";
+            EXPECT_NEAR(move.y, cpuMove.y, 1e-6f) << "bone " << rec.boneIndex << " at " << time << " s";
+            EXPECT_NEAR(move.z, cpuMove.z, 1e-6f) << "bone " << rec.boneIndex << " at " << time << " s";
+        }
+    }
+}
+} // namespace
+
+// The GPU retarget packs a clip with the sampler of the CPU path, at the times its kernel reads: a crowd plays
+// stepped, linear and curved keys, and the later of two keys at one time, as one character on the CPU does.
+TEST(RetargetGPUDataStoreTest, APackedClipHoldsTheCPUPoseAtEachSample)
+{
+    const uint32 skeletonId = CreateSyntheticSkeleton();
+    const SkeletonData* skeleton = GERender::SkeletonStore::Instance().Get(skeletonId);
+    ASSERT_NE(skeleton, nullptr);
+    auto clip = MakeShared<AnimationClip>(GUID::Generate(), std::filesystem::path("synthetic://steps-and-curves"));
+    clip->SetChannelsAndDurationForTest(StepsAndCurvesChannels(), kCurvesClipDuration);
+
+    GERender::RetargetGPUDataStore store;
+    const uint32_t headerVec4 = store.EnsureClipUploaded(clip->GetGUID(), *clip, skeletonId, 1, *skeleton);
+    ASSERT_NE(headerVec4, GERender::kRetargetInvalidIndex);
+    ExpectPackHoldsCPUPose(store, headerVec4, *skeleton, *clip);
+}
+
+namespace
+{
+struct KeyEdit
+{
+    const char* Name;
+    bool (*Apply)(AnimationClip& clip);
+};
+
+// Channel 0 turns the hips in steps, 1 moves the hips on a curve, 2 turns the spine on a curve (StepsAndCurvesChannels).
+constexpr KeyEdit kKeyEdits[] = {
+    {"SetChannelKeys",
+     [](AnimationClip& clip)
+     {
+         std::vector<AnimKeyframe> keys = clip.GetChannels()[2].keys;
+         keys[2].time = 0.8f;
+         return clip.SetChannelKeys(2, keys);
+     }},
+    {"SetKeyframeComponentValue", [](AnimationClip& clip) { return clip.SetKeyframeComponentValue(1, kCurvesClipDuration, 1, 2.0f); }},
+    {"SetKeyframeTangent", [](AnimationClip& clip) { return clip.SetKeyframeTangent(1, 0.0f, 0, false, 3.0f, 0.4f); }},
+    {"AddKeyframe", [](AnimationClip& clip) { return clip.AddKeyframe(2, 0.3f); }},
+    {"AddKeyframeWithData", [](AnimationClip& clip) { return clip.AddKeyframeWithData(0, TurnKey(0.25f, 70.0f)); }},
+    {"DuplicateKeyframe", [](AnimationClip& clip) { return clip.DuplicateKeyframe(0, 0.5f, 0.75f); }},
+    {"RemoveKeyframe", [](AnimationClip& clip) { return clip.RemoveKeyframe(0, 0.5f); }},
+    {"SetChannelInterpolation", [](AnimationClip& clip) { return clip.SetChannelInterpolation(0, AnimInterp::Linear); }},
+    {"SetKeyframeTangentType",
+     [](AnimationClip& clip) { return clip.SetKeyframeTangentType(1, 0.0f, 0, false, AnimTangentType::Flat); }},
+    {"SetKeyframeTangentBroken", [](AnimationClip& clip) { return clip.SetKeyframeTangentBroken(1, 0.0f, 0, true); }},
+    {"SetKeyframeSegmentInterp", [](AnimationClip& clip) { return clip.SetKeyframeSegmentInterp(2, 0.7f, AnimInterp::Step); }},
+    {"ResampleBakedChannelToCurve", [](AnimationClip& clip) { return clip.ResampleBakedChannelToCurve(0); }},
+    {"SetDuration", [](AnimationClip& clip) { clip.SetDuration(2.0f); return true; }},
+};
+} // namespace
+
+// An edit of a clip in place (the editor's key edits) gives its keys a new stamp. The next upload of the clip for a
+// crowd packs the edited keys in a new block with a new header; the old block stays as it was.
+TEST(RetargetGPUDataStoreTest, AKeyEditPacksTheClipAgainInANewBlock)
+{
+    const uint32 skeletonId = CreateSyntheticSkeleton();
+    const SkeletonData* skeleton = GERender::SkeletonStore::Instance().Get(skeletonId);
+    ASSERT_NE(skeleton, nullptr);
+    for (const KeyEdit& edit : kKeyEdits)
+    {
+        SCOPED_TRACE(edit.Name);
+        auto clip = MakeShared<AnimationClip>(GUID::Generate(), std::filesystem::path("synthetic://edited"));
+        clip->SetChannelsAndDurationForTest(StepsAndCurvesChannels(), kCurvesClipDuration);
+        GERender::RetargetGPUDataStore store;
+        const uint32_t before = store.EnsureClipUploaded(clip->GetGUID(), *clip, skeletonId, 1, *skeleton);
+        ASSERT_NE(before, GERender::kRetargetInvalidIndex);
+        const std::vector<uint32_t> oldWords = store.GetClipBlockForTest(before)->Words;
+
+        const uint64 keysStamp = clip->GetKeysStamp();
+        ASSERT_TRUE(edit.Apply(*clip));
+        EXPECT_NE(clip->GetKeysStamp(), keysStamp);
+
+        const uint32_t after = store.EnsureClipUploaded(clip->GetGUID(), *clip, skeletonId, 1, *skeleton);
+        EXPECT_NE(after, before);
+        ExpectPackHoldsCPUPose(store, after, *skeleton, *clip);
+        EXPECT_EQ(store.GetClipBlockForTest(before)->Words, oldWords) << "a frame in flight may read the old block";
+
+        // No edit: the same header, and no new block.
+        const size_t usedBytes = store.GetClipUsedBytes();
+        EXPECT_EQ(store.EnsureClipUploaded(clip->GetGUID(), *clip, skeletonId, 1, *skeleton), after);
+        EXPECT_EQ(store.GetClipUsedBytes(), usedBytes);
+    }
+}
+
+// A drag edits a clip each frame. A frame start clears the old blocks once they pass the live block and the floor, and
+// raises the clip generation, so the clip data stays under twice the live block plus the floor.
+TEST(RetargetGPUDataStoreTest, ADragOf200EditsStaysUnderTwiceTheLiveSizePlusTheFloor)
+{
+    const uint32 skeletonId = CreateSyntheticSkeleton();
+    const SkeletonData* skeleton = GERender::SkeletonStore::Instance().Get(skeletonId);
+    ASSERT_NE(skeleton, nullptr);
+    auto clip = MakeShared<AnimationClip>(GUID::Generate(), std::filesystem::path("synthetic://dragged"));
+    clip->SetChannelsAndDurationForTest(StepsAndCurvesChannels(), kCurvesClipDuration);
+    GERender::RetargetGPUDataStore store;
+    uint32_t frame = 0;
+    store.BeginFrame(frame++);
+    uint32_t header = store.EnsureClipUploaded(clip->GetGUID(), *clip, skeletonId, 1, *skeleton);
+    ASSERT_NE(header, GERender::kRetargetInvalidIndex);
+    const size_t liveBytes = store.GetClipUsedBytes();
+    const size_t bound = 2 * liveBytes + GameEngine::Rendering::ImmutableBlockBuffer::kClearFloorBytes;
+    ASSERT_GT(200 * liveBytes, bound) << "premise: 200 packs pass the bound";
+    const uint32_t generation = store.GetClipGeneration();
+
+    for (int edit = 1; edit <= 200; ++edit)
+    {
+        store.BeginFrame(frame++);
+        ASSERT_LE(store.GetClipUsedBytes(), bound) << "edit " << edit;
+        ASSERT_TRUE(clip->SetKeyframeComponentValue(1, kCurvesClipDuration, 1, 0.01f * static_cast<float>(edit)));
+        header = store.EnsureClipUploaded(clip->GetGUID(), *clip, skeletonId, 1, *skeleton);
+        ASSERT_NE(header, GERender::kRetargetInvalidIndex);
+    }
+    EXPECT_GT(store.GetClipGeneration(), generation);
+    ExpectPackHoldsCPUPose(store, header, *skeleton, *clip);
+
+    // After a clear, a frame with no edit keeps the live block and packs nothing.
+    store.BeginFrame(frame++);
+    const size_t usedBytes = store.GetClipUsedBytes();
+    EXPECT_GE(usedBytes, liveBytes);
+    EXPECT_EQ(store.EnsureClipUploaded(clip->GetGUID(), *clip, skeletonId, 1, *skeleton), header);
+    EXPECT_EQ(store.GetClipUsedBytes(), usedBytes);
+}
+
+namespace
+{
+struct ScopedRetargetTestDevice
+{
+    std::unique_ptr<GameEngine::Rendering::IDevice> Device;
+    ~ScopedRetargetTestDevice()
+    {
+        if (Device)
+            Device->Shutdown();
     }
 };
-} // namespace GameEngine::Engine::Renderer
+
+struct ScopedMappedRetargetBuffer
+{
+    GameEngine::Rendering::IDevice* Device = nullptr;
+    GameEngine::Rendering::BufferHandle Buffer{};
+    void* Data = nullptr;
+
+    ScopedMappedRetargetBuffer(GameEngine::Rendering::IDevice& device, GameEngine::Rendering::BufferHandle buffer)
+        : Device(&device), Buffer(buffer), Data(device.MapBuffer(buffer))
+    {}
+
+    ~ScopedMappedRetargetBuffer()
+    {
+        if (Device && Data)
+            Device->UnmapBuffer(Buffer);
+    }
+
+    ScopedMappedRetargetBuffer(const ScopedMappedRetargetBuffer&) = delete;
+    ScopedMappedRetargetBuffer& operator=(const ScopedMappedRetargetBuffer&) = delete;
+};
+
+GERender::GPURetargetCharacterParams MakeDistinctCharacterParams(uint32_t seed)
+{
+    GERender::GPURetargetCharacterParams params{};
+    params.rigPairHeaderIdx = 100u + seed;
+    params.clipHeaderIdx = 200u + seed;
+    params.clipTime = 0.25f * static_cast<float>(seed + 1u);
+    params.paletteOffset = 32u * seed;
+    params.prevClipHeaderIdx = 300u + seed;
+    params.prevClipTime = 0.1f * static_cast<float>(seed);
+    params.blendAlpha = 0.15f * static_cast<float>(seed % 5u);
+    params.paletteJointCount = 16u + seed;
+    return params;
+}
+
+struct CharsBufferRegion
+{
+    GameEngine::Rendering::BufferHandle Buffer{};
+    size_t Offset = 0;
+};
+
+bool RegionsOverlap(const CharsBufferRegion& a, const CharsBufferRegion& b, size_t bytes)
+{
+    if (a.Buffer != b.Buffer)
+        return false;
+    return a.Offset < b.Offset + bytes && b.Offset < a.Offset + bytes;
+}
+
+void ExpectBufferMatchesParams(GameEngine::Rendering::IDevice& device,
+                               const CharsBufferRegion& region,
+                               const GERender::GPURetargetCharacterParams& expected,
+                               const char* label)
+{
+    ScopedMappedRetargetBuffer mapped(device, region.Buffer);
+    ASSERT_NE(mapped.Data, nullptr) << label << ": MapBuffer returned null";
+    GERender::GPURetargetCharacterParams actual{};
+    std::memcpy(&actual, static_cast<const uint8_t*>(mapped.Data) + region.Offset, sizeof(actual));
+    EXPECT_EQ(std::memcmp(&actual, &expected, sizeof(actual)), 0)
+        << label << ": expected rigPairHeaderIdx=" << expected.rigPairHeaderIdx
+        << " clipHeaderIdx=" << expected.clipHeaderIdx
+        << ", got rigPairHeaderIdx=" << actual.rigPairHeaderIdx
+        << " clipHeaderIdx=" << actual.clipHeaderIdx;
+}
+
+std::optional<uint64_t> ReadRetargetGpuDataTrackedBytes()
+{
+    for (const Memory::StatsEntry& entry : Memory::SnapshotStats())
+    {
+        if (entry.Name == "Animation.RetargetGPUData")
+            return entry.Bytes;
+    }
+    return std::nullopt;
+}
+} // namespace
+
+// Consecutive frames must write into non-overlapping (buffer, offset) ranges across the
+// device's frames-in-flight ring so frame N+1 never overwrites an earlier in-flight frame.
+TEST(RetargetGPUDataStoreTest, CharsBufferRingIsolatesConsecutiveFramesAndWrapsCleanly)
+{
+    ScopedRetargetTestDevice testDev{CreateVulkanDeviceFast()};
+    if (!testDev.Device)
+        GTEST_SKIP() << "No GPU device available";
+
+    const uint32_t ringSlots = testDev.Device->GetFramesInFlight();
+    if (ringSlots < 2u)
+        GTEST_SKIP() << "Device uses single-frame pacing";
+
+    const std::optional<uint64_t> trackedBefore = ReadRetargetGpuDataTrackedBytes();
+    ASSERT_TRUE(trackedBefore.has_value()) << "Animation.RetargetGPUData stats record missing";
+
+    GERender::RetargetGPUDataStore store;
+    ASSERT_TRUE(store.Initialize(testDev.Device.get()));
+    const uint64_t initialResident = store.GetResidentBytes();
+    EXPECT_GT(initialResident, 0u);
+    EXPECT_EQ(ReadRetargetGpuDataTrackedBytes().value_or(0), *trackedBefore + initialResident);
+
+    std::vector<CharsBufferRegion> slotRegions(ringSlots);
+    std::vector<GERender::GPURetargetCharacterParams> expectedParams(ringSlots);
+
+    for (uint32_t frame = 0; frame < ringSlots; ++frame)
+    {
+        expectedParams[frame] = MakeDistinctCharacterParams(frame);
+        store.BeginFrame(frame);
+        store.AppendCharacterParams(std::span(&expectedParams[frame], 1));
+        store.FlushIfDirty();
+        slotRegions[frame] = {store.GetCharsBuffer(), store.GetCharsOffset()};
+        ASSERT_TRUE(slotRegions[frame].Buffer.IsValid()) << "frame " << frame << " produced invalid chars buffer";
+    }
+
+    for (uint32_t i = 0; i < ringSlots; ++i)
+    {
+        for (uint32_t j = i + 1u; j < ringSlots; ++j)
+        {
+            EXPECT_FALSE(RegionsOverlap(slotRegions[i], slotRegions[j], sizeof(GERender::GPURetargetCharacterParams)))
+                << "frames " << i << " and " << j << " aliased the same character buffer bytes";
+        }
+        ExpectBufferMatchesParams(*testDev.Device, slotRegions[i], expectedParams[i], "in-flight ring slot");
+    }
+
+    // Frame ringSlots wraps back to slot 0 without disturbing sibling slots.
+    const GERender::GPURetargetCharacterParams wrappedParams = MakeDistinctCharacterParams(ringSlots);
+    store.BeginFrame(ringSlots);
+    store.AppendCharacterParams(std::span(&wrappedParams, 1));
+    store.FlushIfDirty();
+    EXPECT_EQ(store.GetCharsBuffer(), slotRegions[0].Buffer);
+    EXPECT_EQ(store.GetCharsOffset(), slotRegions[0].Offset);
+    EXPECT_EQ(store.GetResidentBytes(), initialResident);
+
+    ExpectBufferMatchesParams(*testDev.Device, slotRegions[0], wrappedParams, "wrapped slot 0");
+    for (uint32_t frame = 1; frame < ringSlots; ++frame)
+        ExpectBufferMatchesParams(*testDev.Device, slotRegions[frame], expectedParams[frame], "untouched sibling slot");
+
+    store.Shutdown();
+    EXPECT_FALSE(store.GetCharsBuffer().IsValid());
+    EXPECT_EQ(store.GetResidentBytes(), 0u);
+    EXPECT_EQ(ReadRetargetGpuDataTrackedBytes().value_or(0), *trackedBefore);
+}
+
+// Wrapped device frame tokens (0, 1, ..., GetFramesInFlight() - 1, 0, ...) rotate across every
+// ring slot without aliasing, and repeating the current token holds the active slot.
+TEST(RetargetGPUDataStoreTest, CharsBufferRingRotatesAllSlotsUnderWrappedDeviceFrameIndex)
+{
+    ScopedRetargetTestDevice testDev{CreateVulkanDeviceFast()};
+    if (!testDev.Device)
+        GTEST_SKIP() << "No GPU device available";
+
+    const uint32_t ringSlots = testDev.Device->GetFramesInFlight();
+    if (ringSlots < 2u)
+        GTEST_SKIP() << "Device uses single-frame pacing";
+
+    GERender::RetargetGPUDataStore store;
+    ASSERT_TRUE(store.Initialize(testDev.Device.get()));
+
+    std::vector<CharsBufferRegion> slotRegions(ringSlots);
+    std::vector<GERender::GPURetargetCharacterParams> expectedParams(ringSlots);
+
+    for (uint32_t frame = 0; frame < ringSlots; ++frame)
+    {
+        const uint32_t wrappedToken = frame % ringSlots;
+        expectedParams[frame] = MakeDistinctCharacterParams(1000u + frame);
+        store.BeginFrame(wrappedToken);
+        store.AppendCharacterParams(std::span(&expectedParams[frame], 1));
+        store.FlushIfDirty();
+        slotRegions[frame] = {store.GetCharsBuffer(), store.GetCharsOffset()};
+        ASSERT_TRUE(slotRegions[frame].Buffer.IsValid());
+    }
+
+    for (uint32_t i = 0; i < ringSlots; ++i)
+    {
+        for (uint32_t j = i + 1u; j < ringSlots; ++j)
+        {
+            EXPECT_FALSE(RegionsOverlap(slotRegions[i], slotRegions[j], sizeof(GERender::GPURetargetCharacterParams)))
+                << "wrapped tokens aliased slots " << i << " and " << j;
+        }
+        ExpectBufferMatchesParams(*testDev.Device, slotRegions[i], expectedParams[i], "wrapped-token slot");
+    }
+
+    // Repeating the current token holds the active slot and leaves sibling slots untouched.
+    const uint32_t repeatedToken = (ringSlots - 1u) % ringSlots;
+    const GERender::GPURetargetCharacterParams sameFrameParams = MakeDistinctCharacterParams(2000u);
+    store.BeginFrame(repeatedToken);
+    store.AppendCharacterParams(std::span(&sameFrameParams, 1));
+    store.FlushIfDirty();
+    EXPECT_EQ(store.GetCharsBuffer(), slotRegions[ringSlots - 1u].Buffer);
+    EXPECT_EQ(store.GetCharsOffset(), slotRegions[ringSlots - 1u].Offset);
+    ExpectBufferMatchesParams(*testDev.Device, slotRegions[0], expectedParams[0], "slot 0 after repeated token");
+
+    // Next wrapped cycle (0, 1, ..., ringSlots - 1) advances cleanly back through the ring.
+    for (uint32_t frame = 0; frame < ringSlots; ++frame)
+    {
+        const GERender::GPURetargetCharacterParams nextParams = MakeDistinctCharacterParams(3000u + frame);
+        store.BeginFrame(frame);
+        store.AppendCharacterParams(std::span(&nextParams, 1));
+        store.FlushIfDirty();
+        EXPECT_EQ(store.GetCharsBuffer(), slotRegions[frame].Buffer);
+        EXPECT_EQ(store.GetCharsOffset(), slotRegions[frame].Offset);
+        ExpectBufferMatchesParams(*testDev.Device, slotRegions[frame], nextParams, "second wrapped cycle slot");
+    }
+
+    store.Shutdown();
+}
+
+// Once every ring slot has warmed up to the steady character count, BeginFrame + AppendCharacterParams +
+// FlushIfDirty must perform zero heap allocations.
+TEST(RetargetGPUDataStoreTest, WarmCharsRingFrameUpdateAndFlushAsksNoMemory)
+{
+    ScopedRetargetTestDevice testDev{CreateVulkanDeviceFast()};
+    if (!testDev.Device)
+        GTEST_SKIP() << "No GPU device available";
+
+    const uint32_t ringSlots = std::max(1u, testDev.Device->GetFramesInFlight());
+    constexpr uint32_t kCharCount = 4u;
+
+    GERender::RetargetGPUDataStore store;
+    ASSERT_TRUE(store.Initialize(testDev.Device.get()));
+
+    std::array<GERender::GPURetargetCharacterParams, kCharCount> chars{};
+    for (uint32_t i = 0; i < kCharCount; ++i)
+        chars[i] = MakeDistinctCharacterParams(i);
+
+    // Warm all ring slots plus CPU mirror capacity.
+    uint32_t frame = 0;
+    for (uint32_t i = 0; i < ringSlots; ++i)
+    {
+        store.BeginFrame(frame++);
+        store.AppendCharacterParams(chars);
+        store.FlushIfDirty();
+    }
+
+    std::uint64_t warmAllocs = 0;
+    {
+        Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        for (uint32_t i = 0; i < ringSlots * 2u; ++i)
+        {
+            store.BeginFrame(frame++);
+            store.AppendCharacterParams(chars);
+            store.FlushIfDirty();
+        }
+        warmAllocs = scope.Count();
+    }
+
+    EXPECT_EQ(warmAllocs, 0u) << "warm chars ring BeginFrame + Append + Flush allocated on the heap";
+    store.Shutdown();
+}
 
 // Once a set of retargeted characters has warmed up (cached rigs, built RetargetNode,
 // sized scratch and output buffers), steady-frame Update calls must not allocate on the heap.
@@ -963,6 +1492,14 @@ TEST_F(HumanoidRetargetSystemTest, WarmUpdateAsksNoMemoryForRetargetedCharacters
 
     const uint32 clipIndex = RegisterSyntheticClip();
     ASSERT_NE(clipIndex, 0u);
+    // The clip names Spine at another index than the target's, so it needs the retarget and does not play directly.
+    {
+        auto clip = GERender::ClipStore::Instance().Get(clipIndex);
+        std::vector<AnimChannel> channels = clip->GetChannels();
+        channels[0].boneIndex = 0;
+        channels[0].targetNameId = HashStringId("Spine");
+        clip->SetChannelsAndDurationForTest(channels, clip->GetDuration());
+    }
 
     ECS::World world(nullptr);
     constexpr uint32 kCharacterCount = 4;
@@ -985,7 +1522,7 @@ TEST_F(HumanoidRetargetSystemTest, WarmUpdateAsksNoMemoryForRetargetedCharacters
         rc.Map.Set(mapGuid);
         rc.SourceClipIndex  = clipIndex;
         rc.SourceSkeletonId = srcSkelId;
-        rc.ClipTimeSeconds  = 0.1f * static_cast<float>(i);
+        rc.ClipAnchorSeconds  = 0.1f * static_cast<float>(i);
         rc.Speed            = 1.0f;
         rc.Loop             = true;
         bundle.Add(rc);

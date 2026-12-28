@@ -3,6 +3,7 @@
 #include "Logger/Logger.h"
 #include "Rendering/Core/Pipeline/PipelineManager.h"
 
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstring>
@@ -239,30 +240,24 @@ void RGPassBuilder::AttachDepth(RGTexture t, const RGAttachmentOps& ops, RGDepth
         RGAttachmentRec{m_Pass, 0, t.Id, kInvalidId, recorded, /*IsDepth=*/true, readOnly, range});
 }
 
-void RGPassBuilder::AttachDepthResolve(RGTexture msaa, RGTexture resolve, const RGAttachmentOps& ops)
-{
-    assert(msaa.IsValid() && resolve.IsValid());
-    assert(ops.Store != RGStoreOp::None && kStoreNoneOnWrittenAttachment);
-    if (!AcceptsAttachment(msaa.Id, TextureUsage::DepthStencil) ||
-        !AcceptsAttachment(resolve.Id, TextureUsage::DepthStencil))
-        return;
-    if (ops.Load == RGLoadOp::Load)
-        m_Frame->m_Graph.Read(m_Pass, msaa.Id, RGAccess::DepthRead);
-    m_Frame->m_Graph.Write(m_Pass, msaa.Id, RGAccess::DepthWrite);
-    m_Frame->m_Graph.Write(m_Pass, resolve.Id, RGAccess::DepthWrite); // resolve store
-    m_Frame->m_Attachments.push_back(RGAttachmentRec{m_Pass, 0, msaa.Id, resolve.Id, ops,
-                                                     /*IsDepth=*/true, /*ReadOnly=*/false,
-                                                     RGRange::All()});
-}
-
 void RGPassBuilder::PreventCulling()
 {
     m_Frame->m_Graph.PreventCulling(m_Pass);
 }
 
-void RGPassBuilder::RecordInSecondary()
+void RGPassBuilder::RequestAsyncCompute()
 {
-    m_Frame->MarkRecordSecondary(m_Pass);
+    m_Frame->m_Graph.RequestAsyncCompute(m_Pass);
+}
+
+void RGPassBuilder::AllowRecordOnWorker(uint32_t draws)
+{
+    m_Frame->MarkRecordOnWorker(m_Pass, draws);
+}
+
+void RGPassBuilder::Idle()
+{
+    m_Frame->MarkIdle(m_Pass);
 }
 
 bool RGPassBuilder::AcceptsAttachment(RGResourceId texture, TextureUsage required)
@@ -519,6 +514,9 @@ void RGFrame::BeginFrame(uint64_t frameIndex)
     {
         for (auto& cl : m_CmdLists)
             cl.reset();
+        for (auto& segments : m_InlineSegments)
+            segments.clear();
+        m_WorkerRecords.clear();
         if (m_PersistentPool)
             m_PersistentPool->DropAllAfterDeviceRebuild();
         if (m_TransientPool)
@@ -543,6 +541,7 @@ void RGFrame::BeginFrame(uint64_t frameIndex)
             m_LastSignaled[q] = 0;
         }
         m_Graph.ResetCrossFrameAccesses();
+        m_Graph.DropCompiledPlans();
         m_DeviceRebuildGen = rebuildGen;
     }
 
@@ -562,6 +561,7 @@ void RGFrame::DiscardRecordedPasses()
     // A subsequent BeginFrame may have cleared declarations while the previous
     // submission still uses node-owned resources. Retirement must join it too.
     WaitForPendingWork();
+    m_Graph.DropCompiledPlans();
     if (m_Graph.PassCount() == 0 && m_Graph.Arena().GetMarker().DestructorCount == 0)
         return;
     ResetRecording();
@@ -571,10 +571,8 @@ void RGFrame::ResetRecording()
 {
     m_Graph.BeginFrame(); // resets the arena → runs last frame's exec-lambda dtors
     m_Exec.clear();
-    m_PassRecordSecondary.clear();
-    // m_Secondary is retired to the device at the end of the prior RecordAndSubmit;
-    // clearing here just releases the now-empty unique_ptr slots.
-    m_Secondary.clear();
+    m_PassRecordsOnWorker.clear();
+    m_PassIdle.clear();
     m_PendingTex.clear();
     m_PendingBuf.clear();
     m_Imports.clear();
@@ -684,7 +682,7 @@ bool RGFrame::IsPersistentBufferImport(RGResourceId id) const
 
 uint64_t RGFrame::PersistentBufferContentKey(RGBuffer b) const
 {
-    if (!b.IsValid() || !IsPersistentBufferImport(b.Id))
+    if (!b.IsValid() || !IsPersistentBufferImport(b.Id) || !HasPhysicalHandle(b.Id))
         return 0;
     return m_PersistentPool->GetBufferContentKey(m_Graph.ResourceName(b.Id));
 }
@@ -841,11 +839,26 @@ RGTexture RGFrame::ImportExternalTexture(const char* name, TextureHandle handle,
 
 RGBuffer RGFrame::ImportExternalBuffer(const char* name, BufferHandle handle, uint64_t sizeBytes)
 {
+    return ImportBuffer(name, handle, sizeBytes, /*orderingProxy=*/false);
+}
+
+RGBuffer RGFrame::ImportOrderingProxy(const char* name, BufferHandle handle)
+{
+    return ImportBuffer(name, handle, /*sizeBytes=*/0, /*orderingProxy=*/true);
+}
+
+RGBuffer RGFrame::ImportBuffer(const char* name, BufferHandle handle, uint64_t sizeBytes, bool orderingProxy)
+{
     if (const ImportRec* existing = FindImport(static_cast<uint64_t>(handle), RGResourceKind::Buffer))
+    {
+        assert(m_Graph.ResourceDesc(existing->Id).OrderingProxy == orderingProxy &&
+               "RenderGraph: a buffer handle imported both as an ordering proxy and as a plain buffer");
         return RGBuffer{existing->Id};
+    }
     RGResourceDesc rd;
     rd.Kind = RGResourceKind::Buffer;
     rd.SizeBytes = sizeBytes;
+    rd.OrderingProxy = orderingProxy;
     rd.Name = name;
     const RGResourceId id = m_Graph.CreateResource(rd);
     // Buffers carry no layout; MarkImported still arms the first-touch
@@ -920,6 +933,38 @@ void RGFrame::ReadCompletedTimelineValues(uint64_t (&outValues)[kQueueCount]) co
     }
 }
 
+bool RGFrame::ReusePlan(bool& outWitness)
+{
+    outWitness = false;
+    m_PlanWitness.Advance();
+    if (!m_Graph.ReuseCompiledPlan(m_PhysicalQueueOf))
+        return false;
+    m_Stats.PlanReuses = 1;
+#ifndef NDEBUG
+    outWitness = m_PlanWitness.TakeWitness(m_PlanWitnessEveryFrame);
+#endif
+    return true;
+}
+
+void RGFrame::KeepOrCheckPlan(bool reused)
+{
+    if (!reused)
+    {
+        m_Graph.KeepCompiledPlan(m_PhysicalQueueOf);
+        m_Stats.RetainedPlanBytes = m_Graph.RetainedPlanBytes();
+        return;
+    }
+    const std::optional<RGPassId> differing = m_Graph.FirstPassDifferingFromMatchedPlan();
+    if (!differing)
+        return;
+    const char* passName = *differing != kInvalidId ? m_Graph.PassName(*differing) : nullptr;
+    Logger::Log::Error("[RenderGraph] a reused compiled plan differs from a full compile of the same declaration, "
+                       "first at pass '{}': the compile reads an input that the declaration does not hold. Declare "
+                       "that input through RGGraph, or make the compile independent of it",
+                       passName ? passName : "<the export barriers or the submissions>");
+    assert(false && "RenderGraph: a reused compiled plan differs from a full compile (see the error log)");
+}
+
 void RGFrame::Execute()
 {
     const size_t passCount = m_Graph.PassCount();
@@ -941,9 +986,16 @@ void RGFrame::Execute()
         return std::chrono::duration<double, std::milli>(RGClock::now() - begin).count();
     };
 
+    // A declaration equal to a kept one reuses its plan; a witness frame compiles it again to check it.
     const auto compileBegin = RGClock::now();
-    m_Graph.Compile();
+    bool witness = false;
+    const bool reused = ReusePlan(witness);
+    const bool compiles = !reused || witness;
+    if (compiles)
+        m_Graph.Compile();
     m_Stats.CompileMs = elapsedMs(compileBegin);
+    m_Stats.CompiledPlans = reused ? 0 : 1;
+    m_Stats.RetainedPlanBytes = m_Graph.RetainedPlanBytes();
 
     if (m_Graph.LivePassCount() == 0)
     {
@@ -985,29 +1037,37 @@ void RGFrame::Execute()
                 SetPhysical(b.Id,
                             static_cast<uint64_t>(m_TransientPool->AcquireBuffer(b.Desc, m_FrameIndex)));
 
-        const auto scheduleBegin = RGClock::now();
-        m_Graph.Schedule();
-        m_Graph.PlaceQueues(m_PhysicalQueueOf);
-        m_Stats.ScheduleMs = elapsedMs(scheduleBegin);
+        if (compiles)
+        {
+            const auto scheduleBegin = RGClock::now();
+            m_Graph.Schedule();
+            m_Graph.PlaceQueues(m_PhysicalQueueOf);
+            m_Stats.ScheduleMs = elapsedMs(scheduleBegin);
 
-        const auto barriersBegin = RGClock::now();
-        m_Graph.GenerateBarriers(m_PhysicalQueueOf);
-        m_Stats.GenerateBarriersMs = elapsedMs(barriersBegin);
+            const auto barriersBegin = RGClock::now();
+            m_Graph.GenerateBarriers(m_PhysicalQueueOf);
+            m_Stats.GenerateBarriersMs = elapsedMs(barriersBegin);
+        }
 
+        // The submission structure is part of the plan. The values below (physicals, completed
+        // timeline values) are bound each frame by BuildSubmissionPlan.
         const auto planBegin = RGClock::now();
-        // An imported physical is the same resource from frame to frame: the plan orders this
-        // frame's accesses to it after earlier frames' accesses on other queues.
-        for (const ImportRec& imp : m_Imports)
-            m_Graph.SetCrossFramePhysical(imp.Id, m_Physical[imp.Id]);
+        if (compiles)
+        {
+            m_Graph.PlanSubmissions(m_PhysicalQueueOf);
+            KeepOrCheckPlan(reused);
+        }
         uint64_t completedValues[kQueueCount];
         ReadCompletedTimelineValues(completedValues);
         m_Graph.SetCompletedTimelineValues(completedValues);
         m_Graph.BuildSubmissionPlan(m_PhysicalQueueOf);
-        m_Stats.BuildSubmissionPlanMs = elapsedMs(planBegin);
+        const auto recordBegin = RGClock::now();
+        m_Stats.BuildSubmissionPlanMs = std::chrono::duration<double, std::milli>(recordBegin - planBegin).count();
 
         // Record real command buffers per submission (barriers → render passes →
         // pass lambdas with ctx.Cmd) and submit with timeline-semaphore sync.
         RecordAndSubmit();
+        m_Stats.RecordAndSubmitMs = elapsedMs(recordBegin);
         // Only a frame that reached submission counts: an abandoned or
         // all-culled frame leaves the count where it was, which is what the
         // declare-side histories compare against.
@@ -1027,7 +1087,8 @@ void RGFrame::Execute()
         // frame late, which is the earliest the physical can change hands.
         for (const ImportRec& imp : m_Imports)
         {
-            if (!imp.PoolBacked || imp.Kind != RGResourceKind::Texture || !m_Graph.IsResourceUsed(imp.Id))
+            if (!imp.PoolBacked || imp.Kind != RGResourceKind::Texture || !m_Graph.IsResourceUsed(imp.Id) ||
+                !HasPhysicalHandle(imp.Id))
                 continue;
             const char* name = m_Graph.ResourceName(imp.Id);
             m_PersistentPool->SetState(name, ToResourceState(m_Graph.FinalLayout(imp.Id)));
@@ -1040,14 +1101,16 @@ void RGFrame::Execute()
         // acquire failure, HDR recheck) never reaches here, so the pool arm
         // survives and the next importer re-schedules the fill.
         for (const RGResourceId id : m_ZeroInitBufferIds)
-            m_PersistentPool->MarkBufferZeroFilled(m_Graph.ResourceName(id));
+            if (HasPhysicalHandle(id))
+                m_PersistentPool->MarkBufferZeroFilled(m_Graph.ResourceName(id));
         for (const ContentKeySlot& slot : m_ContentKeySlots)
-            if (slot.Committed)
+            if (slot.Committed && HasPhysicalHandle(slot.Buffer))
                 m_PersistentPool->SetBufferContentKey(m_Graph.ResourceName(slot.Buffer), slot.Key);
         // Same discharge rule for imported history textures: the arm clears only
         // when the frame that declared the rewrite actually executed.
         for (const RGResourceId id : m_InitializedTextureIds)
-            m_PersistentPool->MarkTextureInitialized(m_Graph.ResourceName(id));
+            if (HasPhysicalHandle(id))
+                m_PersistentPool->MarkTextureInitialized(m_Graph.ResourceName(id));
     }
 
     // Pool maintenance every frame (also when everything culled): transients

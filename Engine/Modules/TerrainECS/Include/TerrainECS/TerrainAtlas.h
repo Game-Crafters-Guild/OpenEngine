@@ -38,11 +38,11 @@ inline constexpr uint32 AtlasSlotStride(uint32 tileRes)
 // endpoint-exact (SampleGridBilinearTexel),
 // so the CPU AtlasHeightSampler and the GLSL fallback stay bit-for-bit locked.
 //
-// At a large world where most tiles are permanently slot-less (her 10240 m = 400 tiles vs ~81 slots),
+// At a large world where most tiles are permanently slot-less (10240 m = 400 tiles vs ~81 slots),
 // this field IS the surface for the majority of the terrain. 64 spread over 20 tiles was ~3 texels/tile —
 // the coarse NORMAL derived from it collapsed toward flat-up, which reads as a tile-shaped flat-shaded
 // trapezoid against a resident neighbour, and the coarse HEIGHT under-fit distant relief (the frontier
-// step / torn-quad amplifier). 128 doubles the axis resolution (the #525-ledgered lever) at negligible
+// step / torn-quad amplifier). 128 doubles the axis resolution at negligible
 // VRAM/rebuild cost: it does NOT make a slot-less tile full-res (the resident-window design bounds that —
 // true whole-terrain-at-altitude detail is the clipmap/paging arc), but it markedly softens both.
 inline constexpr uint32 kAtlasCoarseFieldDim = 128u;
@@ -54,9 +54,9 @@ inline constexpr uint32 kAtlasSlotBytesPerTexel = 12u;
 // VRAM budget the resident-window atlas (all three slot textures, square-padded to slotsPerRow^2)
 // may occupy per terrain. DeriveAtlasSlotCount fits the slot budget to this, so a bigger world gets
 // a bigger resident detail window until the budget caps it and the coarse field carries the rest.
-// The historical fixed 36 slots (~455 MiB at 1025-res tiles) under-covered large terrains (her 10240 m
+// The historical fixed 36 slots (~455 MiB at 1025-res tiles) under-covered large terrains (a 10240 m
 // world is 400 tiles at 512 m) — the resident detail became a small island in a coarse sea. This
-// budget scales the window with the world. The #508 memory lever: raise for more resident detail at
+// budget scales the window with the world. The memory lever: raise for more resident detail at
 // more VRAM, lower to reclaim it. GE_TERRAIN_ATLAS_SLOTS overrides the derived value outright.
 inline constexpr uint64 kAtlasVramBudgetBytes = 1024ull * 1024ull * 1024ull; // 1 GiB
 
@@ -528,5 +528,12 @@ void BuildCoarseFieldU8(uint32 coarseDim, uint32 tilesX, uint32 tilesZ, uint32 c
 void BuildCoarseHeightField(uint32 coarseDim, uint32 tilesX, uint32 tilesZ, float32 fallback,
                             const std::function<CoarseTileSource(int32 tx, int32 tz)>& getTile,
                             std::vector<float32>& out, const float32* baseField = nullptr);
+
+// True when the coarse fields (BuildCoarseHeightField, BuildCoarseFieldU8) of a coarseDim x coarseDim lattice over
+// tilesX x tilesZ tiles of tileRes x tileRes samples read a sample of tile `tile` in the inclusive tile-local rect
+// [minX, maxX] x [minZ, maxZ]. Each coarse texel reads the 2 x 2 samples around its point; a change outside every
+// such sample leaves the coarse fields as they are.
+bool CoarseFieldReadsTileRect(uint32 coarseDim, uint32 tilesX, uint32 tilesZ, uint32 tileRes, TileCoord tile,
+                              int32 minX, int32 minZ, int32 maxX, int32 maxZ);
 
 } // namespace GameEngine::TerrainECS

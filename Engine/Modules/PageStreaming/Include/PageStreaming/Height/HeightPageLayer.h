@@ -30,6 +30,11 @@ PageSampleRect Level0RectReach(std::span<const PageStoreLevel> levels, const Pag
 /// every page of every level that stores a sample the rects reach, once.
 uint64 HeightPageLayerBytesOver(std::span<const PageStoreLevel> levels, std::span<const PageSampleRect> level0Rects);
 
+/// The samples of `level0Rects` as rects that share no sample, to compose and write: one rect for each run of adjacent
+/// level-0 pages along a row of pages that own a sample of the rects, the bounds of those samples. A band of rects
+/// gives the pages it crosses, not its bounding box.
+std::vector<PageSampleRect> PageRunRects(std::span<const PageSampleRect> level0Rects);
+
 /// A level-0 rect of one face of a layer.
 struct PageFaceRect
 {
@@ -111,6 +116,11 @@ public:
     std::vector<HeightPageLayerPage> CopyPages(std::span<const HeightPageLayerPage> keys) const;
     /// Puts `pages` back byte for byte and appends to `changed` the face rects whose samples that changes.
     void RestorePages(std::span<const HeightPageLayerPage> pages, std::vector<PageFaceRect>& changed);
+    /// Adds the writes that changed the pages `before` to `after` (CopyPages of `before`) to the layer as it is now, and
+    /// appends to `changed` the face rects whose samples that changes. The pages are of a layer of the same pyramid.
+    /// Main thread, as WriteLevel0.
+    void AddChange(std::span<const HeightPageLayerPage> before, std::span<const HeightPageLayerPage> after,
+                   std::vector<PageFaceRect>& changed);
 
     /// The face rects whose resident pages a write of `rect` on face `face` changes, for pages that read
     /// `marginSamples` past their owned area: the rect, and on a planet each neighbor face's edge band

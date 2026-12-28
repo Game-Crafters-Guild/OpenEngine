@@ -33,11 +33,13 @@ struct ChangeSet
 //   MarkChanged / MarkChangedBatch  => PAINT-ONLY. The item's content changed
 //     but its identity, index and geometry footprint are unchanged (unless the
 //     view re-measures). The consumer rebinds only the affected pooled cells.
+//     The expandability of a closed tree row is content: its bind reads it.
 //   MarkStructureChanged            => STRUCTURAL. Items were added/removed/
-//     reordered, or an item's expandability changed — anything that alters the
-//     flat row set or the item-index mapping. Bumps a separate StructureVersion
-//     (and the main version, so pull paths wake) without forcing an All
-//     changeset; consumers treat StructureVersion movement as guard-breaking.
+//     reordered, or an expanded item's expandability changed — anything that
+//     alters the flat row set or the item-index mapping. Bumps a separate
+//     StructureVersion (and the main version, so pull paths wake) without
+//     forcing an All changeset; consumers treat StructureVersion movement as
+//     guard-breaking.
 //   MarkAllChanged                  => STRUCTURAL + full repaint. Every item may
 //     have new content; the consumer fully rebinds.
 //
@@ -70,8 +72,8 @@ class ChangeTrackingProviderBase
     }
 
     // Structural mutation that does not require repainting every existing cell's
-    // content (adds/removes/reorders/expandability). Bumps the structure version
-    // so consumers rebuild their window/flat set, and the main version so the
+    // content (see the contract above). Bumps the structure version so
+    // consumers rebuild their window/flat set, and the main version so the
     // per-frame change pump and pull paths wake.
     void MarkStructureChanged()
     {

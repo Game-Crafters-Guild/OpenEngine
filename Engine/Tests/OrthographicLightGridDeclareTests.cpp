@@ -199,9 +199,32 @@ uint32_t ClusterLightCount(const std::vector<uint8_t>& clusterBytes, const Mathe
     return entry[1];
 }
 
+// Check every occupied cluster. Independent groups can discover their hits in a different order.
+void ExpectStrongestLights(const std::vector<uint8_t>& clusters, const std::vector<uint8_t>& indices,
+                           uint32_t firstHit)
+{
+    for (size_t offset = 4 * sizeof(uint32_t); offset + 2 * sizeof(uint32_t) <= clusters.size();
+         offset += 2 * sizeof(uint32_t))
+    {
+        uint32_t entry[2] = {};
+        std::memcpy(entry, clusters.data() + offset, sizeof(entry));
+        if (entry[1] == 0)
+            continue;
+        ASSERT_EQ(entry[1], 32u);
+        ASSERT_LE(static_cast<size_t>(entry[0]) + entry[1], indices.size() / sizeof(uint32_t));
+        for (uint32_t rank = 0; rank < entry[1]; ++rank)
+        {
+            uint32_t index = 0;
+            std::memcpy(&index, indices.data() + (entry[0] + rank) * sizeof(index), sizeof(index));
+            ASSERT_EQ(index, firstHit + rank) << "slot " << entry[0] << ", rank " << rank;
+        }
+    }
+}
+
 // The view's cluster buffer after the cull ran, or empty when the pipeline published none.
 std::vector<uint8_t> ReadClusters(IDevice& device, RenderGraph::RGFrame& frame,
-                                  const RenderPipelineInstance& instance, ViewId viewId)
+                                  const RenderPipelineInstance& instance, ViewId viewId,
+                                  std::optional<uint32_t> firstHit)
 {
     const PipelineFrameResources* resources = instance.FrameResourcesFor(&frame);
     PipelineBufferBindingRG clusters{};
@@ -219,6 +242,14 @@ std::vector<uint8_t> ReadClusters(IDevice& device, RenderGraph::RGFrame& frame,
         device.WaitForIdle();
         return {};
     }
+    std::shared_ptr<RGBufferReadbackTicket> indices;
+    if (firstHit)
+    {
+        const auto found = resources->Buffers.find({viewId, "LightIndexBuffer"});
+        if (found != resources->Buffers.end() && found->second.Graph.IsValid())
+            indices = RequestBufferReadbackRG(&device, frame, found->second.Graph, 0, found->second.Size,
+                                              "LightGrid.Indices");
+    }
     const auto ticket = RequestBufferReadbackRG(&device, frame, clusters.Graph, 0, clusters.Size, "LightGrid.Clusters");
     frame.Execute();
     OnFrameSubmittedReadbacksRG(frame, frame.SubmissionToken());
@@ -229,10 +260,39 @@ std::vector<uint8_t> ReadClusters(IDevice& device, RenderGraph::RGFrame& frame,
         ADD_FAILURE() << "the cluster buffer readback returned no header (" << clusters.Size << " bytes declared)";
         return {};
     }
+    if (firstHit)
+    {
+        BufferReadbackResult lights{};
+        if (!indices || !indices->TryGet(lights))
+        {
+            ADD_FAILURE() << "the light index readback failed";
+            return {};
+        }
+        ExpectStrongestLights(result.bytes, lights.bytes, *firstHit);
+    }
     return result.bytes;
 }
 
-std::optional<ClusterProbe> RunLightGrid(IDevice& device, const Mathematics::Matrix4x4& projection)
+// Starting at the first group with hits, each group has 16 misses, 16 area hits and 32 point hits.
+// A lane can reach the next group before other lanes finish the stronger lights.
+void SubmitCrowdedGrid(RenderServices& rs, ExtractedLight light, uint32_t firstHit)
+{
+    light.range = kRange;
+    for (uint32_t i = 0; i < kMaxClusteredLights; ++i)
+    {
+        light.type = i % 64u < 32u ? Components::LightType::Area : Components::LightType::Point;
+        const bool hits = i >= firstHit && i % 64u >= 16u;
+        light.positionWS = Mathematics::WorldPosition::FromVector3(
+            hits ? kLightPosition : Mathematics::Vector3(1000.0f, 0.0f, 0.0f));
+        light.SortId = i + 1u;
+        light.intensity = static_cast<float>(kMaxClusteredLights - i);
+        rs.SubmitLight(0u, light);
+    }
+    rs.FinalizeWorldLights(0u);
+}
+
+std::optional<ClusterProbe> RunLightGrid(IDevice& device, const Mathematics::Matrix4x4& projection,
+                                         std::optional<uint32_t> firstHit = std::nullopt)
 {
     RenderServices rs;
     EXPECT_TRUE(rs.Initialize(&device));
@@ -281,13 +341,16 @@ std::optional<ClusterProbe> RunLightGrid(IDevice& device, const Mathematics::Mat
         light.range = kLightRange;
         light.intensity = 10.0f;
         light.SortId = 1;
-        rs.SubmitLight(0u, light);
+        if (firstHit)
+            SubmitCrowdedGrid(rs, light, *firstHit);
+        else
+            rs.SubmitLight(0u, light);
 
         const std::vector<ViewTargetsRG> targets{ViewTargetsRG{viewId, color, depth, {}}};
         const std::vector<ViewDesc> views(rs.Views().GetViews().begin(), rs.Views().GetViews().end());
         instance.Declare(frame, targets, views);
 
-        const std::vector<uint8_t> clusters = ReadClusters(device, frame, instance, viewId);
+        const std::vector<uint8_t> clusters = ReadClusters(device, frame, instance, viewId, firstHit);
         if (!clusters.empty())
         {
             const Mathematics::Vector3 underTheLight(kLightPosition.x, 0.0f, kLightPosition.z);
@@ -328,4 +391,23 @@ TEST(OrthographicLightGrid, TheClusterUnderAPointLightListsItInAPerspectiveView)
     ASSERT_TRUE(probe.has_value());
     EXPECT_EQ(probe->LightsUnderTheLight, 1u) << "the cluster under the light does not list it";
     EXPECT_EQ(probe->LightsAtTheFarPoint, 0u) << "a cluster 8 m beyond the light's range lists it";
+}
+
+TEST(OrthographicLightGrid, CrowdedClustersKeepTheStrongestLightsAcrossTheWholeUpload)
+{
+    IDevice* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    const float halfHeight = kOrthographicHeight * 0.5f;
+    const auto projection = Mathematics::MakeOrthographicLH_ZO_ReverseZ(
+        -halfHeight, halfHeight, -halfHeight, halfHeight, kNear, kRange);
+    // The last group alone must fill the cluster even if every earlier group misses.
+    for (const uint32_t firstHit : {16u, kMaxClusteredLights - 48u})
+    {
+        SCOPED_TRACE(firstHit);
+        const auto probe = RunLightGrid(*device, projection, firstHit);
+        ASSERT_TRUE(probe.has_value());
+        ASSERT_EQ(probe->LightsUnderTheLight, 32u);
+        EXPECT_EQ(probe->LightsAtTheFarPoint, 32u);
+    }
 }

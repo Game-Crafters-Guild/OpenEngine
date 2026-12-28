@@ -13,8 +13,8 @@ namespace GameEngine::Rendering
 // level concrete map. Lookup is mutex-free; on miss we fall through to the
 // mutex-locked map and populate the L1 with the result.
 //
-// Invalidation: each L1 entry stores the cache's epoch at insert time; `Clear`,
-// `InvalidateByTag*` and LRU eviction all move the cache to a fresh epoch,
+// Invalidation: each L1 entry stores the cache's epoch at insert time; `ClearConcreteOnly`
+// and LRU eviction both move the cache to a fresh epoch,
 // making old L1 entries fail the validity check on next lookup. A briefly-stale
 // entry would still name a live VkPipeline — this cache never destroys what it
 // evicts, it only forgets the map — so this exists to stop a recycled slot
@@ -194,6 +194,33 @@ bool PipelineCache::TryCopyComputePipeline(ComputePipelineId id, ComputePipeline
     return true;
 }
 
+std::vector<DescriptorSetLayoutDesc> PipelineCache::CopyDescriptorSetLayouts(
+    std::span<const DescriptorSetLayoutId> ids) const
+{
+    std::vector<DescriptorSetLayoutDesc> layouts;
+    layouts.reserve(ids.size());
+    std::scoped_lock lock(m_Mutex);
+    for (const DescriptorSetLayoutId id : ids)
+    {
+        DescriptorSetLayoutDesc& layout = layouts.emplace_back();
+        if (!id.IsValid() || id.Value > m_LayoutEntries.size())
+            continue;
+        const auto& entry = m_LayoutEntries[id.Value - 1];
+        if (entry.Live)
+            layout = entry.Desc;
+    }
+    return layouts;
+}
+
+uint32_t PipelineCache::GetGraphicsPipelineSetLayoutCount(GraphicsPipelineId id) const
+{
+    if (!id.IsValid()) return 0;
+    std::scoped_lock lock(m_Mutex);
+    if (id.Value > m_GraphicsEntries.size()) return 0;
+    const auto& entry = m_GraphicsEntries[id.Value - 1];
+    return entry.Live ? static_cast<uint32_t>(entry.Desc.DescriptorSetLayouts.size()) : 0;
+}
+
 // =====================================================================
 // Pinning
 // =====================================================================
@@ -302,13 +329,6 @@ bool PipelineCache::InsertConcrete(uint64_t combinedKey, const ConcreteInsertInf
     m_Concrete.emplace(combinedKey, std::move(entry));
     m_Inserts.fetch_add(1, std::memory_order_relaxed);
 
-    if (!info.Tags.empty())
-    {
-        m_KeyToTags[combinedKey] = info.Tags;
-        for (uint64_t t : info.Tags)
-            m_TagToKeys[t].insert(combinedKey);
-    }
-
     if (m_Capacity != 0)
         EnforceCapacity_NoLock();
     return true;
@@ -384,10 +404,10 @@ void PipelineCache::EnforceCapacity_NoLock()
         m_CacheEpoch.store(NextCacheEpoch(), std::memory_order_release);
 }
 
-size_t PipelineCache::RemoveKey_NoLock(uint64_t key)
+void PipelineCache::RemoveKey_NoLock(uint64_t key)
 {
     auto it = m_Concrete.find(key);
-    if (it == m_Concrete.end()) return 0;
+    if (it == m_Concrete.end()) return;
 
     DecrementInternRefcount_NoLock(it->second);
 
@@ -396,21 +416,6 @@ size_t PipelineCache::RemoveKey_NoLock(uint64_t key)
 
     m_Concrete.erase(it);
     m_Evictions.fetch_add(1, std::memory_order_relaxed);
-
-    if (auto itkt = m_KeyToTags.find(key); itkt != m_KeyToTags.end())
-    {
-        for (uint64_t t : itkt->second)
-        {
-            if (auto its = m_TagToKeys.find(t); its != m_TagToKeys.end())
-            {
-                its->second.erase(key);
-                if (its->second.empty())
-                    m_TagToKeys.erase(its);
-            }
-        }
-        m_KeyToTags.erase(itkt);
-    }
-    return 1;
 }
 
 void PipelineCache::DecrementInternRefcount_NoLock(const ConcreteEntry& entry)
@@ -466,109 +471,18 @@ void PipelineCache::DecrementInternRefcount_NoLock(const ConcreteEntry& entry)
 }
 
 // =====================================================================
-// Tag-based selective invalidation
-// =====================================================================
-
-size_t PipelineCache::InvalidateByTag(uint64_t tag)
-{
-    std::scoped_lock lock(m_Mutex);
-    const size_t removed = InvalidateByTag_NoLock(tag);
-    if (removed > 0)
-    {
-        m_CacheEpoch.store(NextCacheEpoch(), std::memory_order_release);
-        m_InvalidationEpoch.fetch_add(1, std::memory_order_release);
-    }
-    return removed;
-}
-
-size_t PipelineCache::InvalidateByTags(const std::vector<uint64_t>& tags)
-{
-    std::scoped_lock lock(m_Mutex);
-    size_t total = 0;
-    for (uint64_t tag : tags)
-        total += InvalidateByTag_NoLock(tag);
-    if (total > 0)
-    {
-        m_CacheEpoch.store(NextCacheEpoch(), std::memory_order_release);
-        m_InvalidationEpoch.fetch_add(1, std::memory_order_release);
-    }
-    return total;
-}
-
-size_t PipelineCache::InvalidateByTag_NoLock(uint64_t tag)
-{
-    auto it = m_TagToKeys.find(tag);
-    if (it == m_TagToKeys.end()) return 0;
-    // Snapshot — RemoveKey_NoLock mutates the indices.
-    std::vector<uint64_t> keys(it->second.begin(), it->second.end());
-    size_t removed = 0;
-    for (uint64_t key : keys)
-        removed += RemoveKey_NoLock(key);
-    if (auto it2 = m_TagToKeys.find(tag); it2 != m_TagToKeys.end() && it2->second.empty())
-        m_TagToKeys.erase(it2);
-    return removed;
-}
-
-// =====================================================================
 // Clear / Stats
 // =====================================================================
-
-void PipelineCache::Clear()
-{
-    std::scoped_lock lock(m_Mutex);
-    m_Concrete.clear();
-    m_LruList.clear();
-    m_KeyToTags.clear();
-    m_TagToKeys.clear();
-    // Tombstone every unpinned intern entry so the desc storage can compact
-    // and re-interns of the same content hash get a fresh id. Pinned entries
-    // (e.g. compute pipelines explicitly held by feature code) stay Live so
-    // their ids remain valid across hot-reload Clear()s. Without tombstoning
-    // here, every recompile during a long edit session would leak the old
-    // GraphicsPipelineDesc storage and old reverse-map entries.
-    auto tombstoneUnpinned = [](auto& entries, auto& hashMap)
-    {
-        for (size_t i = 0; i < entries.size(); ++i)
-        {
-            auto& e = entries[i];
-            e.ConcreteRefcount = 0;
-            if (e.Live && !e.Pinned)
-            {
-                e.Live = false;
-                e.Desc = {};
-                // Erase the (hash -> id+1) entry pointing at this index.
-                // Linear hash-map iteration — Clear is rare and tables are
-                // small (hundreds of entries in practice).
-                const uint32_t idValue = static_cast<uint32_t>(i + 1);
-                for (auto hit = hashMap.begin(); hit != hashMap.end(); )
-                {
-                    if (hit->second == idValue)
-                        hit = hashMap.erase(hit);
-                    else
-                        ++hit;
-                }
-            }
-        }
-    };
-    tombstoneUnpinned(m_GraphicsEntries, m_GraphicsHashToId);
-    tombstoneUnpinned(m_ComputeEntries,  m_ComputeHashToId);
-    m_Clears.fetch_add(1, std::memory_order_relaxed);
-    m_CacheEpoch.store(NextCacheEpoch(), std::memory_order_release);
-    m_InvalidationEpoch.fetch_add(1, std::memory_order_release);
-}
 
 void PipelineCache::ClearConcreteOnly()
 {
     std::scoped_lock lock(m_Mutex);
-    // The concrete PipelineHandles are already dead after an in-place device
-    // rebuild — forget them without touching the device (no DestroyPipeline).
+    // Forget concrete entries without DestroyPipeline: after a device rebuild the handles are dead, and the
+    // cache never destroys a live pipeline (see m_CacheEpoch).
     m_Concrete.clear();
     m_LruList.clear();
-    m_KeyToTags.clear();
-    m_TagToKeys.clear();
-    // Zero the intern entries' concrete refcounts (their concrete owners are
-    // gone) but KEEP the descs Live so a lookup miss recompiles from the
-    // retained SPIR-V rather than re-interning a fresh id.
+    // Zero concrete refcounts while keeping interned descs Live so a lookup
+    // miss recompiles from the retained descriptor instead of retiring ids.
     for (auto& e : m_GraphicsEntries)
         e.ConcreteRefcount = 0;
     for (auto& e : m_ComputeEntries)
@@ -638,14 +552,7 @@ PipelineDesc PipelineCache::BuildPipelineDescForGraphics(const GraphicsPipelineD
     if (gd.MeshShader)          out.meshShader          = *gd.MeshShader;
     if (gd.AmplificationShader) out.amplificationShader = *gd.AmplificationShader;
 
-    out.descriptorSetLayouts.reserve(gd.DescriptorSetLayouts.size());
-    for (auto layoutId : gd.DescriptorSetLayouts)
-    {
-        if (const auto* dsl = cache.LookupDescriptorSetLayout(layoutId))
-            out.descriptorSetLayouts.push_back(*dsl);
-        else
-            out.descriptorSetLayouts.emplace_back();
-    }
+    out.descriptorSetLayouts = cache.CopyDescriptorSetLayouts(gd.DescriptorSetLayouts);
 
     out.rasterizationState = gd.Rasterization;
     out.depthStencilState  = gd.DepthStencil;
@@ -694,14 +601,7 @@ PipelineDesc PipelineCache::BuildPipelineDescForCompute(const ComputePipelineDes
 
     if (cd.ComputeShader) out.computeShader = *cd.ComputeShader;
 
-    out.descriptorSetLayouts.reserve(cd.DescriptorSetLayouts.size());
-    for (auto layoutId : cd.DescriptorSetLayouts)
-    {
-        if (const auto* dsl = cache.LookupDescriptorSetLayout(layoutId))
-            out.descriptorSetLayouts.push_back(*dsl);
-        else
-            out.descriptorSetLayouts.emplace_back();
-    }
+    out.descriptorSetLayouts = cache.CopyDescriptorSetLayouts(cd.DescriptorSetLayouts);
 
     out.pushConstantSize       = cd.PushConstants.Size;
     out.pushConstantStagesMask = cd.PushConstants.StageMask;

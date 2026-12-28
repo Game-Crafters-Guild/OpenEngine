@@ -10,6 +10,7 @@
 #include "Terrain/TerrainBrush/TerrainBrushToolStripEntry.h"
 
 #include "Components/Terrain/Terrain.h"
+#include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h"
 #include "UI/Layout/ElementOverrideHelpers.h"
 

@@ -9,9 +9,10 @@ using NUnit.Framework;
 namespace GameEngine.ManagedBindingTests
 {
     /// <summary>
-    /// The generated Physics binding through the real GameEngine.Native: a ray cast, the velocity of a body, and the
-    /// contact events with their subscription rules. The dotnet test host has no frame loop, so BindingTestScene
-    /// (Tests/ScriptBindings) builds the bodies and runs the physics steps, which deliver the events on this thread.
+    /// The generated Physics binding through the real GameEngine.Native: a ray cast, the velocity of a body, the move of
+    /// a character, and the contact events with their subscription rules. The dotnet test host has no frame loop, so
+    /// BindingTestScene (Tests/ScriptBindings) builds the bodies and runs the physics steps, which deliver the events on
+    /// this thread.
     /// </summary>
     [NonParallelizable]
     public class PhysicsBindingTests
@@ -24,6 +25,9 @@ namespace GameEngine.ManagedBindingTests
         [DllImport(kScene, CallingConvention = CallingConvention.Cdecl)]
         private static extern int GE_TestScene_AddBox(float x, float y, float z, float halfX, float halfY, float halfZ,
                                                       BoxKind kind, out ulong entity);
+
+        [DllImport(kScene, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int GE_TestScene_AddCharacter(float x, float y, float z, out ulong entity);
 
         [DllImport(kScene, CallingConvention = CallingConvention.Cdecl)]
         private static extern int GE_TestScene_RetireEntitySlots(uint count);
@@ -197,6 +201,27 @@ namespace GameEngine.ManagedBindingTests
             Assert.That(bodies[0], Is.EqualTo(box));
             box.Physics.SetLinearVelocity(new Vector3(0f, 0f, 3f));
             Assert.That(box.Physics.GetLinearVelocity(), Is.EqualTo(new Vector3(0f, 0f, 3f)));
+        }
+
+        /// <summary>
+        /// The view's SetCharacterPosition moves a character and returns true: a ray down at the new place hits it. On an
+        /// entity with no character controller it returns false.
+        /// </summary>
+        [Test]
+        public void SetCharacterPositionMovesTheCharacterAndRefusesAnEntityWithNoController()
+        {
+            Assert.That(GE_TestScene_AddCharacter(0f, 1f, 0f, out ulong id), Is.EqualTo(0));
+            Entity character = Entity.FromBits(id);
+            var target = new WorldPosition { X = 5.0, Y = 1.0, Z = -3.0 };
+            var above = new WorldPosition { X = 5.0, Y = 10.0, Z = -3.0 };
+            Assert.That(Physics.RayCast(above, -Vector3.UnitY, out _), Is.False, "nothing stands at the place before the move");
+
+            Assert.That(character.Physics.SetCharacterPosition(target), Is.True);
+            Assert.That(Physics.RayCast(above, -Vector3.UnitY, out RayHit hit), Is.True, "the character is not at the place");
+            Assert.That(hit.Entity, Is.EqualTo(character));
+
+            Entity box = AddBox(new Vector3(-5f, 0f, 0f), new Vector3(0.5f, 0.5f, 0.5f), BoxKind.Static);
+            Assert.That(box.Physics.SetCharacterPosition(target), Is.False, "an entity with no controller");
         }
 
         /// <summary>

@@ -46,7 +46,7 @@ if (root)
 
 ## Loading layouts and styles
 
-- File-based: `LoadLayoutFromFile`, `AttachStyleFromFile` (and async variants).
+- File-based: `LoadLayoutFromFile`, `AttachStyleFromFile`.
 - Asset-based: `LoadLayoutFromAsset`, `AttachStyleFromAsset`.
 - Subtree styles: `AttachStyleToSubtreeFromAsset` / `AttachStyleToSubtreeFromAssetPath`.
 
@@ -88,6 +88,9 @@ Selectors supported include tag, `.class`, `#id`, `[attr=value]`, and pseudo-cla
 like `:hover`, `:active`, `:focus`, `:focus-visible`, `:checked`, `:disabled`, and `:enabled`.
 An element that is disabled, or inside a disabled element, matches `:disabled` and takes no
 press, key, or focus. Hover and the mouse wheel still reach it.
+An element with `display: none` on it or on an element that contains it, or with `visibility: hidden`,
+takes no key, text, or focus and loses the focus it holds, while `opacity: 0` and `pointer-events: none`
+leave it focusable.
 
 `:focus-visible` matches keyboard focus only: focus that Tab moved, or that your code moved
 (`UIManager::FocusElement`, `SetFocusById`) while a key event was being dispatched, such as a
@@ -178,6 +181,32 @@ characters where they are drawn, and a selection through the "…" takes the hid
 ```css title="A save path that keeps its file name"
 .save-slot-path { white-space: nowrap; overflow: hidden; text-overflow: ellipsis-middle; }
 ```
+
+### Bidirectional and right-to-left text
+
+Text controls resolve each paragraph's base direction independently from its first strong directional character (like CSS `unicode-bidi: plaintext`). Paragraphs with no strong character default to left-to-right. When `text-align` is unset on an element and its ancestors, block alignment follows the first paragraph's direction, aligning right-to-left blocks to the right edge of the content box. An explicit `text-align` value on the element or on an ancestor overrides that default.
+
+To display Hebrew, Arabic, or other right-to-left scripts, load a font that contains glyphs for those scripts.
+
+A character that the element's font has no glyph for draws a missing-glyph box: a hollow box in the text's color, as tall as a capital letter, standing on the baseline. It takes the width of the font's own missing-glyph glyph and leaves space on each side, so that boxes side by side stay apart. The reader can see that a character is there, and the box looks the same in every font. Characters that are never visible draw nothing: zero-width joiners and non-joiners, variation selectors, the byte order mark, the soft hyphen, directional marks and controls, tabs, line feeds, carriage returns, and line and paragraph separators.
+
+Supported behavior on builds with HarfBuzz:
+
+- Unicode UAX #9 paragraph direction detection, explicit embeddings, overrides, and isolates, including isolating run sequences (X10), implicit level resolution, and visual reordering (L1 and L2).
+- HarfBuzz script shaping, Arabic contextual joining, and glyph-level mirrored brackets within shaped runs.
+- Right-to-left line wrapping, clipping, and `text-overflow: ellipsis` from the right start edge.
+
+Current limits:
+
+- Caret placement, text selection, and pointer hit-testing in text fields follow logical byte order rather than visual bidirectional order.
+- Visual cursor movement (`Home`, `End`, and arrow keys) does not adjust for right-to-left runs.
+- Selection in an ellipsized right-to-left label does not follow visual bidirectional order.
+- UAX #9 N0 paired bracket resolution is not implemented.
+- Soft wrap carries the paragraph's base direction to the next line, not an open embedding or isolate.
+- Multi-paragraph blocks apply one base alignment (from the first paragraph) to the block, and bidirectional reordering does not cross styled span boundaries.
+- `text-align: start` and `text-align: end` resolve as `left` and `right` rather than following paragraph direction.
+- Right-to-left text is ordered and shaped where the font holds the glyphs; the Editor's stock font holds no Hebrew or Arabic glyphs, so those letters draw as missing-glyph boxes.
+- The single-threaded Web build has no HarfBuzz: non-ASCII text is drawn without bidirectional shaping there (threaded Web builds and native builds include HarfBuzz).
 
 ## Declaring layout in C++
 
@@ -342,6 +371,8 @@ if (Ui.FindElement("StartButton") is Ui.Button start)
 ::::
 :::::
 
+In C++, a mouse button event and `kEventButtonClick` have `UIEvent::ClickCount`: 1 for a press, 2 for the second press of a double click, and 0 for a click that no pointer made. A button raises `kEventButtonClick` for each click of the row. When its first click asks a question on the button itself, take the answer only at a count below 2.
+
 ### Pointer button events
 
 Every element raises three events for the mouse buttons. They arrive for every button, on the element under the pointer, and bubble to its ancestors, so a panel hears a press that began on one of its children.
@@ -358,7 +389,7 @@ Each event passes a `Ui.PointerButtonArgs`:
 - `X` and `Y`: the pointer in the element's layout space, the same space as `PointerEntered` and `MouseMoved`. A cancel has no position, and both read -1.
 - `Mods`: the modifier keys held, a `ModifierFlags`.
 
-A press is not a click. A button's `Clicked` fires on release, for the left button or Space and Enter, and only on that button. Use `PointerPressed` to act as soon as a button goes down, or to tell the right button from the left. A control that arms itself on `PointerPressed` acts on `PointerReleased`, and disarms on `PointerCancelled` without acting. A press belongs to the button that began it: until that button comes up, other buttons raise no events.
+A press is not a click. A button's `Clicked` fires when the left button comes up over it, or at the press of Space or Enter while it has the focus. A held key clicks once. Use `PointerPressed` to act as soon as a button goes down, or to tell the right button from the left. A control that arms itself on `PointerPressed` acts on `PointerReleased`, and disarms on `PointerCancelled` without acting. A press belongs to the button that began it: until that button comes up, other buttons raise no events.
 
 ```csharp title="Act on a right click"
 using GameEngine.Scripting;
@@ -429,7 +460,7 @@ if (Ui.FindElement("Volume") is Ui.Slider volume)
 
 using namespace GameEngine;
 
-if (auto* score = dynamic_cast<Label*>(GameUI::FindElementById("Score"_sid)))
+if (Label* score = GameUI::FindElementById<Label>("Score"_sid))
     score->SetText("42");
 ```
 
@@ -446,7 +477,7 @@ if (Ui.FindElement("Score") is Ui.Label score)
 ::::
 :::::
 
-`GameUI::FindElementById` searches every mounted UI document. The root element of a document's layout is the document's container: its classes and its id apply to the container, so a lookup of the root's id finds the container. In C++ an element id is a `StringId`: write an id you know in code as a `"Score"_sid` literal, which is hashed at compile time, and hash an id built at runtime with `HashStringId(name)`. When two documents use the same id, the document owned by the entity with the lowest handle wins, so the result is stable. Handles compare by version first and then by index, so the entity `7:1` comes before `3:2`. To look in one document only, call `FindById` on its root, `GameUI::FindDocumentRoot(handle.Bits())`, where `handle` is the `ECS::EntityHandle` of the document's entity. The optional second argument of `FindElementById` receives the `Bits()` value of the entity whose document matched: `ECS::EntityHandle::FromBits` gives the entity back.
+`GameUI::FindElementById` searches every mounted UI document. With the type of a control, as in `FindElementById<Label>`, it returns that control, or `nullptr` when no element has the id or when the element is of another type. Without a type it returns a `UIElement`. Look the control up at each use and do not keep the pointer: a reload of the document or the end of play can destroy the control. The root element of a document's layout is the document's container: its classes and its id apply to the container, so a lookup of the root's id finds the container. In C++ an element id is a `StringId`: write an id you know in code as a `"Score"_sid` literal, which is hashed at compile time, and hash an id built at runtime with `HashStringId(name)`. When two documents use the same id, the document owned by the entity with the lowest handle wins, so the result is stable. Handles compare by version first and then by index, so the entity `7:1` comes before `3:2`. To look in one document only, call `FindById` on its root, `GameUI::FindDocumentRoot(handle.Bits())`, where `handle` is the `ECS::EntityHandle` of the document's entity. The optional second argument of the call without a type receives the `Bits()` value of the entity whose document matched: `ECS::EntityHandle::FromBits` gives the entity back.
 
 `Ui.FindElement` searches every mounted UI document, or only one when you pass its entity, and returns a wrapper typed from the element's tag, such as `Ui.Button`, `Ui.Label`, [`Ui.ProgressBar`](ui-control-defaults.mdx#the-progress-bar) (its `Value`, `Max` and `Indeterminate`), or [`Ui.MarkdownText`](ui-control-defaults.mdx#markdown-text). Tags without a dedicated wrapper return `Ui.Element`. Elements also take classes from a script (`AddClass`), which is how a HUD shows, hides, and expresses state through its stylesheet.
 
@@ -503,7 +534,7 @@ if (button.TryGetRect(out Rect rect))
 
 ## Finding the element at a point
 
-`GameUI::FindPointerTargetAt` in C++ and `Ui.FindPointerTargetAt` in C# return the element of the game UI that takes the pointer at a point, or null. It is the element that a click at that point would reach: the topmost element there whose `pointer-events` is not `none`. Use it for a point that is not the mouse, such as a gamepad cursor or the point where a ray meets a UI surface in the world. For the mouse, the pointer events above already tell an element that the pointer is on it.
+`GameUI::FindPointerTargetAt` in C++ and `Ui.FindPointerTargetAt` in C# return the element of the game UI that takes the pointer at a point, or null. It is the element that the hover finds there: the topmost element whose `pointer-events` is not `none`. Use it for a point that is not the mouse, such as a gamepad cursor or the point where a ray meets a UI surface in the world. For the mouse, the pointer events above already tell an element that the pointer is on it. To know whether a click at a point goes to the game UI, see [Whether a press goes to the game UI](#whether-a-press-goes-to-the-game-ui).
 
 :::::tabs
 ::::tab[C++]
@@ -540,6 +571,66 @@ if (Ui.FindPointerTargetAt(m_CursorPosition) is Ui.Button button)
 - While a popup, such as an open dropdown, is shown, a point outside it finds nothing.
 - The answer is the deepest element that takes the pointer. When a control's parts take the pointer, the answer can be a part of the control and not the control itself.
 - The call does not move the hover and sends no event.
+
+Call it on the main thread, like the other game UI calls.
+
+## Whether a press goes to the game UI
+
+The game's own input code often has to know whether a press belongs to the game UI: a click on a button of the HUD must not also fire the weapon, and a click on a panel that only decorates the HUD must reach the game. `GameUI::TakesPointerPressAt` in C++ and `Ui.TakesPointerPressAt` in C# tell whether a press at a point goes to the game UI. Ask it before the game acts on a press, or in any frame to change the cursor or to hide a crosshair over the game UI. Give a decorative panel `pointer-events: none`, so that a press on it goes to the game.
+
+:::::tabs
+::::tab[C++]
+
+```cpp title="Fire on a left press that the game UI does not take"
+#include "Engine/GameUI/GameplayUI.h"
+#include "Input/InputScriptApi.h"
+
+namespace Input = GameEngine::Input::Script;
+
+if (!Input::WasMouseButtonPressed(GameEngine::Input::MouseButton::Left) || !Input::IsPointerInWindow())
+    return;
+if (GameEngine::GameUI::TakesPointerPressAt(Input::GetMousePosition()))
+    return; // the press is the game UI's
+FireWeapon();
+```
+
+::::
+::::tab[C#]
+
+```csharp title="Fire on a left press that the game UI does not take"
+using GameEngine.Scripting;
+
+if (!Input.WasMouseButtonPressed(MouseButton.Left) || !Input.IsPointerInWindow())
+    return;
+if (Ui.TakesPointerPressAt(Input.GetMousePosition(), out _))
+    return; // the press is the game UI's
+FireWeapon();
+```
+
+::::
+:::::
+
+- The point is in the units of `Input.GetMousePosition`, from the top-left corner of the play surface, so the mouse position goes in as it is. It is not in UI pixels, as the point of `FindPointerTargetAt` is.
+- The answer follows the rule of the press itself, so it cannot differ from where a press goes:
+  - The topmost element at the point whose `pointer-events` is not `none` receives the press, clipped as it is drawn. A row that a scrolled list cuts takes no press where it is cut.
+  - An element that holds the pointer (`CapturePointer`) receives every press, wherever it lands.
+  - While a popup, such as an open dropdown, is shown, a press outside it only closes the popup. The answer is true, with no receiving element.
+  - A press on a disabled element, or on an element in a disabled container, goes to the first enabled element that contains it. The answer is true when that element is part of a UI document.
+- The answer says where the press goes, not whether that element acts on it.
+- A point over open screen, outside every UI document, goes to the game. A document that fills the screen takes every press unless its root has `pointer-events: none`. Give such a root `pointer-events: none` and the elements that take input `pointer-events: auto`.
+- The receiving element is the optional second parameter: a pointer to an element pointer in C++, an `out Ui.Element?` in C#. It is null when a popup takes the press.
+- In C++, the element pointer is valid for this call only, because a change of the UI tree can destroy the element. Do not keep the pointer: keep the element's id. In C#, you can keep the `Ui.Element`, as you keep the one that `Ui.FindElement` returns.
+- The answer comes from the last layout, the layout that a press at this moment also uses. An element that you remove takes no press from that moment.
+- The answer is false before the host has the play surface, and in a game with no game UI.
+- A press that the game UI acts on, such as a press on a button or a press that closes a popup, does not reach `Input`, in the Player and in the editor's Game View. `Input` does not report its release either: `WasMouseButtonReleased` stays false for that button, because `Input` did not see the button go down. The call is for the presses that do reach `Input`, such as a press on a panel without a handler, and for the cursor between presses.
+- To end a drag that starts on an element of the game UI, use the element's own events, not `Input`:
+  - The element must hold the pointer, so that the release comes to it wherever the pointer is. A button holds it from a left press. Another element takes it on the press: `CapturePointer` in C#, `Capture` on the press event in C++.
+  - End the drag in the handler of the release and in the handler of the cancel: `PointerReleased` and `PointerCancelled` in C#, `kEventMouseUp` and `kEventMouseCancel` (`RegisterEventHandler`) in C++. [Move a window by the pointer's motion](#element-calls-from-a-script) shows the three calls.
+  - The cancel comes in the cases that [Pointer button events](#pointer-button-events) lists, such as when the game's surface stops receiving the pointer.
+  - When the window loses the focus during the press, the element receives a release, not a cancel: the platform reports the held button as released.
+  - A capture that ends before the release sends no cancel. After `ReleasePointer`, the release goes to the element under the pointer. After a capture by another element, it goes to that element.
+  - When your code removes the element during the press, the element receives neither event. End the drag in that code too.
+- The call does not move the hover, sends no event and allocates nothing. Its cost is one pass over the elements of the game UI, as the hover's own hit test.
 
 Call it on the main thread, like the other game UI calls.
 

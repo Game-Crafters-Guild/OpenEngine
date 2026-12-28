@@ -1,5 +1,7 @@
 #include "NativeScripting/UserModuleHandle.h"
 
+#include <algorithm>
+#include <limits>
 #include <utility>
 
 #if defined(_WIN32)
@@ -9,6 +11,11 @@
 #  include <windows.h>
 #else
 #  include <dlfcn.h>
+#  if defined(__APPLE__)
+#    include "MachOLoadCommands.h"
+#  elif defined(__linux__)
+#    include <link.h>
+#  endif
 #endif
 
 namespace GameEngine
@@ -35,6 +42,64 @@ std::string FormatLastWin32Error()
     while (!message.empty() && (message.back() == '\n' || message.back() == '\r' || message.back() == ' '))
         message.pop_back();
     return message;
+}
+} // namespace
+#elif defined(__APPLE__)
+namespace
+{
+// The bytes from the Mach-O header at `base` to the end of the last segment. The loader keeps the distances between the
+// segments, so the range also holds the gaps. For a library file only: a program has __PAGEZERO, and an image of the
+// shared cache has its segments far apart.
+std::uint64_t MappedImageSize(const void* base)
+{
+    const auto* header = static_cast<const mach_header_64*>(base);
+    if (header->magic != MH_MAGIC_64)
+        return 0;
+    std::uint64_t begin = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t end = 0;
+    ForEachLoadCommand(reinterpret_cast<const unsigned char*>(header + 1), header->ncmds, header->sizeofcmds,
+                       [&begin, &end](const load_command& command)
+                       {
+                           if (command.cmd != LC_SEGMENT_64 || command.cmdsize < sizeof(segment_command_64))
+                               return true;
+                           const auto& segment = reinterpret_cast<const segment_command_64&>(command);
+                           begin = (std::min)(begin, segment.vmaddr);
+                           end = (std::max)(end, segment.vmaddr + segment.vmsize);
+                           return true;
+                       });
+    return end > begin ? end - begin : 0;
+}
+} // namespace
+#elif defined(__linux__)
+namespace
+{
+struct ImageSearch
+{
+    std::uint64_t Base = 0;
+    std::uint64_t Size = 0;
+};
+
+// Sets the size when `object` is the image at the searched base: the bytes from that base to the end of the last
+// loaded segment. The loader keeps the distances between the segments, so the range also holds the gaps.
+int MatchImage(dl_phdr_info* object, std::size_t, void* userData)
+{
+    auto& search = *static_cast<ImageSearch*>(userData);
+    std::uint64_t end = 0;
+    bool holdsBase = false;
+    for (int i = 0; i < object->dlpi_phnum; ++i)
+    {
+        const ElfW(Phdr)& segment = object->dlpi_phdr[i];
+        if (segment.p_type != PT_LOAD)
+            continue;
+        const std::uint64_t segmentBegin = object->dlpi_addr + segment.p_vaddr;
+        const std::uint64_t segmentEnd = segmentBegin + segment.p_memsz;
+        holdsBase = holdsBase || (search.Base >= segmentBegin && search.Base < segmentEnd);
+        end = (std::max)(end, segmentEnd);
+    }
+    if (!holdsBase)
+        return 0;
+    search.Size = end - search.Base;
+    return 1;
 }
 } // namespace
 #endif
@@ -103,7 +168,7 @@ std::uint64_t UserModuleHandle::ImageBase() const
     if (!m_Handle)
         return 0;
     Dl_info info{};
-    void* anySymbol = ::dlsym(m_Handle, "GE_UserModule_AbiVersion_v1");
+    void* anySymbol = ::dlsym(m_Handle, "GE_UserModule_Mark");
     if (!anySymbol || !::dladdr(anySymbol, &info))
         return 0;
     return reinterpret_cast<std::uint64_t>(info.dli_fbase);
@@ -123,11 +188,31 @@ std::uint64_t UserModuleHandle::ImageSize() const
     if (nt->Signature != IMAGE_NT_SIGNATURE)
         return 0;
     return nt->OptionalHeader.SizeOfImage;
+#elif defined(__APPLE__)
+    const std::uint64_t base = ImageBase();
+    return base ? MappedImageSize(reinterpret_cast<const void*>(base)) : 0;
+#elif defined(__linux__)
+    ImageSearch search{ImageBase()};
+    if (search.Base)
+        ::dl_iterate_phdr(&MatchImage, &search);
+    return search.Size;
 #else
-    // No portable span query. Native module hot-swapping is a Windows developer
-    // loop today (the editor's build/reload path); elsewhere a zero span
-    // publishes no range, so nothing is ever stamped and behaviour is unchanged.
+    // The web build loads no module at run time (Platform::SupportsDynamicNativeModules).
     return 0;
+#endif
+}
+
+bool UserModuleHandle::IsFileMapped(const std::filesystem::path& path)
+{
+#if defined(_WIN32)
+    // The loader keeps full paths with backslashes; the stamp of a build has slashes.
+    return ::GetModuleHandleW(std::filesystem::path(path).make_preferred().c_str()) != nullptr;
+#else
+    // RTLD_NOLOAD maps nothing; a handle that it gives is one reference more.
+    void* handle = ::dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
+    if (handle)
+        ::dlclose(handle);
+    return handle != nullptr;
 #endif
 }
 

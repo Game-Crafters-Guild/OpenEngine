@@ -14,6 +14,7 @@
 #include "Assets/Parsers/MaterialAssetParser.h"
 #include "Assets/Parsers/LensFlareParsers.h"
 #include "Assets/Parsers/TerrainMaterialLibraryParser.h"
+#include "Particles/Assets/ParticleSheet/ParticleSheetParser.h"
 #include "Particles/Assets/ParticleStackParser.h"
 #include "Assets/Parsers/TimelineAssetParser.h"
 #include "Assets/Parsers/AnimationGraphAssetParser.h"
@@ -131,9 +132,9 @@ static std::vector<std::filesystem::path> SplitPluginDirs(const std::string& s)
 
 static bool IsPluginLibraryFile(const std::filesystem::path& p)
 {
-    const std::string ext = PathToUtf8(p.extension());
+    const std::string ext = LowerCaseExtension(p);
 #ifdef PLATFORM_WINDOWS
-    return ext == ".dll" || ext == ".DLL";
+    return ext == ".dll";
 #elif defined(__APPLE__)
     return ext == ".dylib";
 #else
@@ -363,7 +364,7 @@ std::shared_ptr<AssetParser> ParserRegistry::FindParser(const std::filesystem::p
 std::filesystem::path ParserRegistry::ResolveReadPath(const AssetMetadata& metadata, const AssetManager& assetManager) const
 {
     const auto parser = FindParser(metadata.Path);
-    return parser ? parser->ResolveReadPath(metadata, assetManager) : metadata.Path;
+    return parser ? parser->ResolveReadPath(metadata, assetManager) : metadata.Path.OnDisk();
 }
 
 std::vector<std::shared_ptr<AssetParser>> ParserRegistry::FindParsers(const std::string& extension) const
@@ -517,6 +518,9 @@ void ParserRegistry::RegisterDefaultParsers()
 
     // Register the particle stack parser (.particlestack, JSON or cooked).
     RegisterParser(std::make_shared<Particles::ParticleStackParser>());
+
+    // Register the Particle Sheet parser (.particlesheet JSON).
+    RegisterParser(std::make_shared<Particles::ParticleSheetParser>());
 
     // Register timeline + clipset parsers (.timeline / .clipset JSON,
     // composite multi-track timelines and lane-based clip arrangements).

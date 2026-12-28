@@ -44,8 +44,13 @@
 #include "Components/Terrain/TerrainPlanetRelief.h"
 #include "Components/Transform.h"
 #include "EngineLogCapture.h"
+#include "FileSystem/Content/ContentArchive.h"
+#include "FileSystem/Content/ContentArchiveWriter.h"
+#include "FileSystem/Content/ContentFileReader.h"
+#include "FileSystem/Content/ContentSources.h"
 #include "FileSystem/FileReadQueue.h"
 #include "FileSystem/FileSystem.h"
+#include "FileSystem/ScopedFileLock.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Mathematics/CubeFaces.h"
 #include "Mathematics/VectorOps.h"
@@ -55,10 +60,12 @@
 #include "Terrain/TerrainNoiseFrame.h"
 #include "TerrainECS/PageLevelRule.h"
 #include "TerrainECS/Planet/PlanetSculptDab.h"
+#include "TerrainECS/HeightPageStoreLoader.h"
 #include "TerrainECS/TerrainHeightPageDriver.h"
 #include "TerrainECS/TerrainService.h"
 #include "PageResidency/UploadedPages.h"
 #include "ScopedCurrentPath.h"
+#include "ScopedFileRangeHold.h"
 #include "TestTempDir.h"
 #include "Types/ByteBuffer.h"
 #include "Types/Color.h"
@@ -76,18 +83,21 @@
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <fstream>
 #include <functional>
 #include <future>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numbers>
 #include <optional>
 #include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <tuple>
@@ -802,6 +812,19 @@ TEST_F(PageStoreTest, TruncatedOrForeignFilesAreRefusedWithAReason)
     const std::filesystem::path foreign = m_Dir / "foreign.gepage";
     std::ofstream(foreign, std::ios::binary) << std::string(64, 'x');
     EXPECT_NE(reader.Open(foreign, PageFieldKind::Height).find("not a page store"), std::string::npos);
+
+    const std::filesystem::path tiny = m_Dir / "tiny.gepage";
+    std::ofstream(tiny, std::ios::binary) << "GE";
+    EXPECT_NE(reader.Open(tiny, PageFieldKind::Height).find("shorter than a page store header"), std::string::npos);
+#ifdef _WIN32
+    {
+        // The whole file is there, and another program denies its bytes.
+        const TestUtils::ScopedFileRangeHold hold(foreign, 0, TestUtils::HeldAccess::ReadAndWrite);
+        ASSERT_TRUE(hold.IsHeld());
+        const std::string held = reader.Open(foreign, PageFieldKind::Height);
+        EXPECT_NE(held.find("the page store's header could not be read"), std::string::npos) << held;
+    }
+#endif
 
     // A store of format 1 is refused with the way to cook it again.
     const std::filesystem::path older = m_Dir / "older.gepage";
@@ -2857,7 +2880,8 @@ TEST_F(PageStoreTest, SixteenBitSourcesCookLosslesslyAsNormalizedHeights)
     EXPECT_EQ(reader.Layout().Header.Units, PageHeightUnits::Normalized);
     const std::vector<float32> grid = LevelGrid(reader, 0);
     Terrain::HeightfieldData today;
-    ASSERT_TRUE(today.LoadFromRawUInt16(source, kWidth, kHeight));
+    ASSERT_TRUE(today.LoadFromRawUInt16(
+        {reinterpret_cast<const uint8*>(words.data()), words.size() * sizeof(uint16)}, kWidth, kHeight));
     for (std::size_t i = 0; i < grid.size(); ++i)
         ASSERT_EQ(std::bit_cast<uint32>(grid[i]), std::bit_cast<uint32>(today.GetRawSamples()[i])) << i;
 }
@@ -3121,8 +3145,14 @@ TEST_F(PageStoreTest, TheCacheCooksOnTheReadQueueItIsGiven)
 TEST_F(PageStoreTest, SourcesTheCookerCannotReadAreRefusedWithTheFix)
 {
     HeightCookSource source;
-    EXPECT_NE(ResolveHeightCookSource(m_Dir / "dem.tif", 0, 0, source).find(".r32"), std::string::npos);
-    EXPECT_NE(ResolveHeightCookSource(m_Dir / "dem.tiff", 0, 0, source).find("GeoTIFF"), std::string::npos);
+    const std::string tifError = ResolveHeightCookSource(m_Dir / "dem.tif", 0, 0, source);
+    EXPECT_NE(tifError.find("GeoTIFF"), std::string::npos);
+    EXPECT_NE(tifError.find(".r32"), std::string::npos);
+    EXPECT_NE(tifError.find("Height Scale to 1"), std::string::npos);
+    const std::string tiffError = ResolveHeightCookSource(m_Dir / "dem.tiff", 0, 0, source);
+    EXPECT_NE(tiffError.find("GeoTIFF"), std::string::npos);
+    EXPECT_NE(tiffError.find(".r32"), std::string::npos);
+    EXPECT_NE(tiffError.find("Height Scale to 1"), std::string::npos);
     EXPECT_NE(ResolveHeightCookSource(m_Dir / "dem.exr", 0, 0, source).find("not a heightmap format"),
               std::string::npos);
 
@@ -3407,6 +3437,21 @@ TEST(GeneratedHeightPageProviderTest, LevelZeroIsByteIdenticalToTheTileNoiseFill
     // Three samples per meter: a tile size and spacing with no short binary form, so a sample's
     // position from one global spacing rounds differently from the tile's corner plus its offset.
     ExpectLevelZeroIsTheTileFill(NoiseLattice(1000.1f, -77.7f, 1024.0f / 3.0f, 3, 1));
+}
+
+TEST(GeneratedHeightPageProviderTest, ARepeatNoisePageFillAllocatesNothing)
+{
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    const GeneratedHeightPageProvider provider(NoiseLattice(-1536.5f, 733.25f, 256.0f, 2, 3));
+    std::vector<float32> page(kPageSampleCount);
+    const PageAddress address{0, 0, 1, 1};
+    ASSERT_TRUE(provider.FillPage(address, page));
+    Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+    const bool filled = provider.FillPage(address, page);
+    const uint64 allocations = scope.Count();
+    EXPECT_TRUE(filled);
+    EXPECT_EQ(allocations, 0u);
 }
 
 // A terrain 300 km out gives the lattice of its bake frame: the frame's corner and anchor. Its level 0 is the tile
@@ -4415,7 +4460,7 @@ TEST_F(PageStoreTest, TheCacheFolderKeepsOneCurrentStorePerHeightmapAndSweepsDea
     EXPECT_FALSE(again.Cooked) << "a second terrain on the same heightmap re-cooked it";
 
     // A cook that died left its temporary store; an edit re-keys the heightmap.
-    const std::filesystem::path orphan = first.Store.string() + ".2147483600-1-0.tmp";
+    const std::filesystem::path orphan = first.Store.string() + ".ge-2147483600-1-0.tmp";
     std::ofstream(orphan, std::ios::binary) << "partial";
     WriteR32(source, 300, 260, [](uint32 x, uint32 z) { return Relief(x, z) + (x == 150 && z == 100 ? 1.0f : 0.0f); });
     const HeightStoreCache::Result edited = cache.Ensure(asset, source, 300, 260, nullptr, nullptr);
@@ -4447,6 +4492,835 @@ TEST_F(PageStoreTest, ACookReportsEverySourceRowReadTwice)
     const HeightStoreCache::Result again = cache.Ensure(asset, source, 300, 260, nullptr, nullptr, nullptr, &found);
     ASSERT_FALSE(again.Cooked);
     EXPECT_EQ(found.RowsDone.load(), 260u) << "a found store is identified and not built again";
+}
+
+namespace
+{
+
+// Pauses one FileReadQueue cook at its first band read (inside CookHeightPageStore, after
+// IsCurrentStore), so a concurrent Ensure deterministically overlaps it without wall-clock races.
+struct CookBandPause
+{
+    std::mutex Mutex;
+    std::condition_variable Cv;
+    bool Paused = false;
+    bool Released = false;
+
+    void PauseHere()
+    {
+        std::unique_lock<std::mutex> lock(Mutex);
+        Paused = true;
+        Cv.notify_all();
+        Cv.wait_for(lock, kLoadTimeout, [&] { return Released; });
+    }
+
+    bool WaitUntilPaused()
+    {
+        std::unique_lock<std::mutex> lock(Mutex);
+        return Cv.wait_for(lock, kLoadTimeout, [&] { return Paused; });
+    }
+
+    void Release()
+    {
+        {
+            std::lock_guard<std::mutex> lock(Mutex);
+            Released = true;
+        }
+        Cv.notify_all();
+    }
+};
+
+struct SignalFlag
+{
+    std::mutex Mutex;
+    std::condition_variable Cv;
+    bool Set = false;
+
+    void Signal()
+    {
+        {
+            std::lock_guard<std::mutex> lock(Mutex);
+            Set = true;
+        }
+        Cv.notify_all();
+    }
+
+    bool WaitFor(std::chrono::milliseconds timeout)
+    {
+        std::unique_lock<std::mutex> lock(Mutex);
+        return Cv.wait_for(lock, timeout, [&] { return Set; });
+    }
+};
+
+std::size_t CountHeightStores(const std::filesystem::path& folder)
+{
+    std::size_t count = 0;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(folder, ec))
+        count += entry.path().extension() == ".gepage" ? 1u : 0u;
+    return count;
+}
+
+} // namespace
+
+TEST_F(PageStoreTest, ConcurrentEnsureAcrossInstancesCooksSameAssetOnce)
+{
+    constexpr uint32 kWidth = 300u;
+    constexpr uint32 kHeight = 260u;
+    constexpr uint64 kFileBytes = 4ull * kWidth * kHeight;
+    const std::filesystem::path source = m_Dir / "concurrent.r32";
+    WriteR32(source, kWidth, kHeight, Relief);
+    const std::filesystem::path folder = m_Dir / "TerrainPages";
+    const GUID asset = GUID::Generate();
+
+    JobSystem::WorkStealingThreadPool pool(2);
+    CookBandPause pause;
+    std::atomic<bool> armed{true};
+    std::atomic<bool> secondCancel{false};
+    HeightCookProgress progress1;
+    HeightCookProgress progress2;
+    HeightStoreCache::Result first;
+    HeightStoreCache::Result second;
+    SignalFlag secondStarted;
+    SignalFlag secondDone;
+    {
+        FileSystem::FileReadQueue reads(pool);
+        reads.SetBeforeReadHookForTests([&](const FileSystem::FileRead& read) {
+            if (read.Offset == 0u && read.Bytes < kFileBytes && armed.exchange(false))
+                pause.PauseHere();
+        });
+        std::thread t1([&] {
+            const HeightStoreCache cache(folder);
+            first = cache.Ensure(asset, source, kWidth, kHeight, nullptr, &reads, nullptr, &progress1);
+        });
+        const bool paused = pause.WaitUntilPaused();
+        EXPECT_TRUE(paused);
+        EXPECT_EQ(progress1.RowsTotal.load(), 2ull * kHeight);
+
+        std::thread t2([&] {
+            const HeightStoreCache cache(folder / ".");
+            secondStarted.Signal();
+            second = cache.Ensure(asset, source, kWidth, kHeight, nullptr, nullptr, &secondCancel, &progress2);
+            secondDone.Signal();
+        });
+        EXPECT_TRUE(secondStarted.WaitFor(std::chrono::seconds(5)));
+        EXPECT_FALSE(secondDone.WaitFor(std::chrono::milliseconds(50)))
+            << "second Ensure finished before the first cook released the gate";
+
+        pause.Release();
+        t1.join();
+        const bool secondFinished = secondDone.WaitFor(kLoadTimeout);
+        EXPECT_TRUE(secondFinished) << "waiting Ensure did not finish after the first cook released the gate";
+        if (!secondFinished)
+            secondCancel.store(true);
+        t2.join();
+    }
+    pool.Shutdown();
+
+    ASSERT_EQ(first.Error, "");
+    ASSERT_EQ(second.Error, "");
+    ASSERT_FALSE(first.Store.empty());
+    ASSERT_FALSE(second.Store.empty());
+    EXPECT_EQ(first.Store.filename(), second.Store.filename());
+    std::error_code ec;
+    EXPECT_TRUE(std::filesystem::equivalent(first.Store, second.Store, ec)) << ec.message();
+    EXPECT_TRUE(first.Cooked);
+    EXPECT_FALSE(second.Cooked);
+    PageStoreReader reader;
+    EXPECT_EQ(reader.Open(first.Store, PageFieldKind::Height), "");
+    EXPECT_EQ(CountHeightStores(folder), 1u);
+}
+
+TEST_F(PageStoreTest, ConcurrentEnsureAcrossResolvedFolderAliasesCooksSameAssetOnce)
+{
+    constexpr uint32 kWidth = 300u;
+    constexpr uint32 kHeight = 260u;
+    constexpr uint64 kFileBytes = 4ull * kWidth * kHeight;
+    const std::filesystem::path source = m_Dir / "concurrent_alias.r32";
+    WriteR32(source, kWidth, kHeight, Relief);
+
+    const auto verifyAlias = [&](const std::filesystem::path& primaryFolder, const std::filesystem::path& aliasFolder,
+                                 const char* label) {
+        const GUID asset = GUID::Generate();
+        JobSystem::WorkStealingThreadPool pool(2);
+        CookBandPause pause;
+        std::atomic<bool> armed{true};
+        std::atomic<bool> secondCancel{false};
+        HeightCookProgress progress1;
+        HeightCookProgress progress2;
+        HeightStoreCache::Result first;
+        HeightStoreCache::Result second;
+        SignalFlag secondStarted;
+        SignalFlag secondDone;
+        {
+            FileSystem::FileReadQueue reads(pool);
+            reads.SetBeforeReadHookForTests([&](const FileSystem::FileRead& read) {
+                if (read.Offset == 0u && read.Bytes < kFileBytes && armed.exchange(false))
+                    pause.PauseHere();
+            });
+            std::thread t1([&] {
+                const HeightStoreCache cache(primaryFolder);
+                first = cache.Ensure(asset, source, kWidth, kHeight, nullptr, &reads, nullptr, &progress1);
+            });
+            const bool paused = pause.WaitUntilPaused();
+            EXPECT_TRUE(paused) << label;
+            EXPECT_EQ(progress1.RowsTotal.load(), 2ull * kHeight) << label;
+
+            std::thread t2([&] {
+                const HeightStoreCache cache(aliasFolder);
+                secondStarted.Signal();
+                second = cache.Ensure(asset, source, kWidth, kHeight, nullptr, nullptr, &secondCancel, &progress2);
+                secondDone.Signal();
+            });
+            EXPECT_TRUE(secondStarted.WaitFor(std::chrono::seconds(5))) << label;
+            EXPECT_FALSE(secondDone.WaitFor(std::chrono::milliseconds(50)))
+                << label << ": second Ensure finished before the first cook released the gate";
+
+            pause.Release();
+            t1.join();
+            const bool secondFinished = secondDone.WaitFor(kLoadTimeout);
+            EXPECT_TRUE(secondFinished) << label
+                                        << ": waiting Ensure did not finish after the first cook released the gate";
+            if (!secondFinished)
+                secondCancel.store(true);
+            t2.join();
+        }
+        pool.Shutdown();
+
+        ASSERT_EQ(first.Error, "") << label;
+        ASSERT_EQ(second.Error, "") << label;
+        ASSERT_FALSE(first.Store.empty()) << label;
+        ASSERT_FALSE(second.Store.empty()) << label;
+        EXPECT_EQ(first.Store.filename(), second.Store.filename()) << label;
+        std::error_code ec;
+        EXPECT_TRUE(std::filesystem::equivalent(first.Store, second.Store, ec)) << label << ": " << ec.message();
+        EXPECT_TRUE(first.Cooked) << label;
+        EXPECT_FALSE(second.Cooked) << label;
+        EXPECT_EQ(progress2.RowsDone.load(), kHeight) << label;
+        PageStoreReader reader;
+        EXPECT_EQ(reader.Open(first.Store, PageFieldKind::Height), "") << label;
+        EXPECT_EQ(CountHeightStores(primaryFolder), 1u) << label;
+    };
+
+    bool testedAny = false;
+
+    const std::filesystem::path caseFolder = m_Dir / "TerrainPagesCase";
+    ASSERT_TRUE(std::filesystem::create_directories(caseFolder));
+    const std::filesystem::path altCaseFolder = m_Dir / "terrainpagescase";
+    std::error_code caseEc;
+    if (std::filesystem::equivalent(caseFolder, altCaseFolder, caseEc) && !caseEc)
+    {
+        testedAny = true;
+        verifyAlias(caseFolder, altCaseFolder, "letter-case alias");
+    }
+
+    const std::filesystem::path linkTarget = m_Dir / "TerrainPagesLinkTarget";
+    ASSERT_TRUE(std::filesystem::create_directories(linkTarget));
+    const std::filesystem::path linkFolder = m_Dir / "TerrainPagesLink";
+    std::error_code linkEc;
+    std::filesystem::create_directory_symlink(linkTarget, linkFolder, linkEc);
+    if (!linkEc)
+    {
+        testedAny = true;
+        verifyAlias(linkTarget, linkFolder, "symlink alias");
+        std::error_code removeEc;
+        std::filesystem::remove(linkFolder, removeEc);
+    }
+
+    if (!testedAny)
+        GTEST_SKIP() << "volume keeps letter case and this process cannot make a folder link: " << linkEc.message();
+}
+
+TEST_F(PageStoreTest, ConcurrentEnsureWaitsAndHonorsCancel)
+{
+    constexpr uint32 kWidth = 300u;
+    constexpr uint32 kHeight = 260u;
+    constexpr uint64 kFileBytes = 4ull * kWidth * kHeight;
+    const std::filesystem::path source = m_Dir / "cancel_wait.r32";
+    WriteR32(source, kWidth, kHeight, Relief);
+    const std::filesystem::path folder = m_Dir / "TerrainPages";
+    const GUID asset = GUID::Generate();
+
+    {
+        const std::atomic<bool> preCancel{true};
+        HeightCookProgress preProgress;
+        const HeightStoreCache cache(folder);
+        const HeightStoreCache::Result preCancelled =
+            cache.Ensure(asset, source, kWidth, kHeight, nullptr, nullptr, &preCancel, &preProgress);
+        EXPECT_EQ(preCancelled.Error, "the cook was cancelled");
+        EXPECT_FALSE(preCancelled.Cooked);
+        EXPECT_EQ(preProgress.RowsTotal.load(), 0ull);
+        EXPECT_EQ(CountHeightStores(folder), 0u);
+    }
+
+    JobSystem::WorkStealingThreadPool pool(2);
+    CookBandPause pause;
+    std::atomic<bool> armed{true};
+    std::atomic<bool> cancel2{false};
+    HeightCookProgress progress1;
+    HeightCookProgress progress2;
+    HeightStoreCache::Result first;
+    HeightStoreCache::Result second;
+    SignalFlag secondStarted;
+    SignalFlag secondDone;
+    {
+        FileSystem::FileReadQueue reads(pool);
+        reads.SetBeforeReadHookForTests([&](const FileSystem::FileRead& read) {
+            if (read.Offset == 0u && read.Bytes < kFileBytes && armed.exchange(false))
+                pause.PauseHere();
+        });
+        std::thread t1([&] {
+            const HeightStoreCache cache(folder);
+            first = cache.Ensure(asset, source, kWidth, kHeight, nullptr, &reads, nullptr, &progress1);
+        });
+        const bool paused = pause.WaitUntilPaused();
+        EXPECT_TRUE(paused);
+        EXPECT_GT(progress1.RowsTotal.load(), 0ull);
+
+        std::thread t2([&] {
+            const HeightStoreCache cache(folder / ".");
+            secondStarted.Signal();
+            second = cache.Ensure(asset, source, kWidth, kHeight, nullptr, nullptr, &cancel2, &progress2);
+            secondDone.Signal();
+        });
+        EXPECT_TRUE(secondStarted.WaitFor(std::chrono::seconds(5)));
+        EXPECT_FALSE(secondDone.WaitFor(std::chrono::milliseconds(50)))
+            << "second Ensure did not wait on the in-flight cook";
+        cancel2.store(true);
+        EXPECT_TRUE(secondDone.WaitFor(std::chrono::seconds(5)))
+            << "waiting Ensure did not wake promptly on cancellation";
+
+        pause.Release();
+        t1.join();
+        t2.join();
+    }
+    pool.Shutdown();
+
+    EXPECT_EQ(second.Error, "the cook was cancelled");
+    EXPECT_FALSE(second.Cooked);
+    EXPECT_EQ(progress2.RowsTotal.load(), 0ull);
+    ASSERT_EQ(first.Error, "");
+    EXPECT_TRUE(first.Cooked);
+    PageStoreReader reader;
+    EXPECT_EQ(reader.Open(first.Store, PageFieldKind::Height), "");
+    EXPECT_EQ(CountHeightStores(folder), 1u);
+}
+
+TEST_F(PageStoreTest, CancelledFirstEnsureReleasesCookGateForNextCaller)
+{
+    constexpr uint32 kWidth = 300u;
+    constexpr uint32 kHeight = 260u;
+    constexpr uint64 kFileBytes = 4ull * kWidth * kHeight;
+    const std::filesystem::path source = m_Dir / "cancel_first.r32";
+    WriteR32(source, kWidth, kHeight, Relief);
+    const std::filesystem::path folder = m_Dir / "TerrainPages";
+    const GUID asset = GUID::Generate();
+
+    JobSystem::WorkStealingThreadPool pool(2);
+    CookBandPause pause;
+    std::atomic<bool> armed{true};
+    std::atomic<bool> cancel1{false};
+    std::atomic<bool> secondCancel{false};
+    HeightCookProgress progress1;
+    HeightStoreCache::Result first;
+    HeightStoreCache::Result second;
+    SignalFlag secondStarted;
+    SignalFlag secondDone;
+    {
+        FileSystem::FileReadQueue reads(pool);
+        reads.SetBeforeReadHookForTests([&](const FileSystem::FileRead& read) {
+            if (read.Offset == 0u && read.Bytes < kFileBytes && armed.exchange(false))
+                pause.PauseHere();
+        });
+        std::thread t1([&] {
+            const HeightStoreCache cache(folder);
+            first = cache.Ensure(asset, source, kWidth, kHeight, nullptr, &reads, &cancel1, &progress1);
+        });
+        const bool paused = pause.WaitUntilPaused();
+        EXPECT_TRUE(paused);
+        EXPECT_GT(progress1.RowsDone.load(), 0ull);
+
+        std::thread t2([&] {
+            const HeightStoreCache cache(folder);
+            secondStarted.Signal();
+            second = cache.Ensure(asset, source, kWidth, kHeight, nullptr, nullptr, &secondCancel);
+            secondDone.Signal();
+        });
+        EXPECT_TRUE(secondStarted.WaitFor(std::chrono::seconds(5)));
+        EXPECT_FALSE(secondDone.WaitFor(std::chrono::milliseconds(50)))
+            << "waiting Ensure started before the cancelled cook released the gate";
+
+        cancel1.store(true);
+        pause.Release();
+        t1.join();
+        const bool secondFinished = secondDone.WaitFor(kLoadTimeout);
+        EXPECT_TRUE(secondFinished) << "waiting Ensure did not finish after the cancelled cook released the gate";
+        if (!secondFinished)
+            secondCancel.store(true);
+        t2.join();
+    }
+    pool.Shutdown();
+
+    EXPECT_EQ(first.Error, "the cook was cancelled");
+    EXPECT_FALSE(first.Cooked);
+    ASSERT_EQ(second.Error, "");
+    EXPECT_TRUE(second.Cooked);
+    PageStoreReader reader;
+    EXPECT_EQ(reader.Open(second.Store, PageFieldKind::Height), "");
+    EXPECT_EQ(CountHeightStores(folder), 1u);
+}
+
+TEST_F(PageStoreTest, ConcurrentEnsureForDistinctAssetsBothSucceed)
+{
+    constexpr uint32 kWidth = 300u;
+    constexpr uint32 kHeight = 260u;
+    constexpr uint64 kFileBytes = 4ull * kWidth * kHeight;
+    const std::filesystem::path sourceA = m_Dir / "asset_a.r32";
+    const std::filesystem::path sourceB = m_Dir / "asset_b.r32";
+    WriteR32(sourceA, kWidth, kHeight, Relief);
+    WriteR32(sourceB, kWidth, kHeight, [](uint32 x, uint32 z) { return Relief(x, z) + 10.0f; });
+    const std::filesystem::path folder = m_Dir / "TerrainPages";
+    const GUID assetA = GUID::Generate();
+    const GUID assetB = GUID::Generate();
+
+    JobSystem::WorkStealingThreadPool pool(2);
+    CookBandPause pause;
+    std::atomic<bool> armed{true};
+    std::atomic<bool> secondCancel{false};
+    HeightStoreCache::Result first;
+    HeightStoreCache::Result second;
+    SignalFlag secondDone;
+    {
+        FileSystem::FileReadQueue reads(pool);
+        reads.SetBeforeReadHookForTests([&](const FileSystem::FileRead& read) {
+            if (read.Offset == 0u && read.Bytes < kFileBytes && armed.exchange(false))
+                pause.PauseHere();
+        });
+        std::thread t1([&] {
+            const HeightStoreCache cache(folder);
+            first = cache.Ensure(assetA, sourceA, kWidth, kHeight, nullptr, &reads);
+        });
+        const bool paused = pause.WaitUntilPaused();
+        EXPECT_TRUE(paused);
+
+        std::thread t2([&] {
+            const HeightStoreCache cache(folder);
+            second = cache.Ensure(assetB, sourceB, kWidth, kHeight, nullptr, nullptr, &secondCancel);
+            secondDone.Signal();
+        });
+        const bool secondFinished = secondDone.WaitFor(kLoadTimeout);
+        EXPECT_TRUE(secondFinished) << "cooking a distinct asset blocked on another asset's cook gate";
+        if (!secondFinished)
+            secondCancel.store(true);
+
+        pause.Release();
+        t1.join();
+        t2.join();
+    }
+    pool.Shutdown();
+
+    ASSERT_EQ(first.Error, "");
+    ASSERT_EQ(second.Error, "");
+    EXPECT_TRUE(first.Cooked);
+    EXPECT_TRUE(second.Cooked);
+    EXPECT_NE(first.Store, second.Store);
+    PageStoreReader readerA;
+    PageStoreReader readerB;
+    EXPECT_EQ(readerA.Open(first.Store, PageFieldKind::Height), "");
+    EXPECT_EQ(readerB.Open(second.Store, PageFieldKind::Height), "");
+    EXPECT_EQ(CountHeightStores(folder), 2u);
+}
+
+TEST_F(PageStoreTest, ConcurrentEnsureForSameAssetInDistinctFoldersBothSucceed)
+{
+    constexpr uint32 kWidth = 300u;
+    constexpr uint32 kHeight = 260u;
+    constexpr uint64 kFileBytes = 4ull * kWidth * kHeight;
+    const std::filesystem::path source = m_Dir / "same_asset_two_folders.r32";
+    WriteR32(source, kWidth, kHeight, Relief);
+    const std::filesystem::path folderA = m_Dir / "TerrainPagesA";
+    const std::filesystem::path folderB = m_Dir / "TerrainPagesB";
+    const GUID asset = GUID::Generate();
+
+    JobSystem::WorkStealingThreadPool pool(2);
+    CookBandPause pause;
+    std::atomic<bool> armed{true};
+    std::atomic<bool> secondCancel{false};
+    HeightStoreCache::Result first;
+    HeightStoreCache::Result second;
+    SignalFlag secondDone;
+    {
+        FileSystem::FileReadQueue reads(pool);
+        reads.SetBeforeReadHookForTests([&](const FileSystem::FileRead& read) {
+            if (read.Offset == 0u && read.Bytes < kFileBytes && armed.exchange(false))
+                pause.PauseHere();
+        });
+        std::thread t1([&] {
+            const HeightStoreCache cache(folderA);
+            first = cache.Ensure(asset, source, kWidth, kHeight, nullptr, &reads);
+        });
+        const bool paused = pause.WaitUntilPaused();
+        EXPECT_TRUE(paused);
+
+        std::thread t2([&] {
+            const HeightStoreCache cache(folderB);
+            second = cache.Ensure(asset, source, kWidth, kHeight, nullptr, nullptr, &secondCancel);
+            secondDone.Signal();
+        });
+        const bool secondFinished = secondDone.WaitFor(kLoadTimeout);
+        EXPECT_TRUE(secondFinished)
+            << "cooking the same asset in a distinct cache folder blocked on the first folder's gate";
+        if (!secondFinished)
+            secondCancel.store(true);
+
+        pause.Release();
+        t1.join();
+        t2.join();
+    }
+    pool.Shutdown();
+
+    ASSERT_EQ(first.Error, "");
+    ASSERT_EQ(second.Error, "");
+    EXPECT_TRUE(first.Cooked);
+    EXPECT_TRUE(second.Cooked);
+    EXPECT_NE(first.Store, second.Store);
+    PageStoreReader readerA;
+    PageStoreReader readerB;
+    EXPECT_EQ(readerA.Open(first.Store, PageFieldKind::Height), "");
+    EXPECT_EQ(readerB.Open(second.Store, PageFieldKind::Height), "");
+    EXPECT_EQ(CountHeightStores(folderA), 1u);
+    EXPECT_EQ(CountHeightStores(folderB), 1u);
+}
+
+namespace
+{
+
+size_t CountLogRecordsAtLevel(const std::vector<Logger::LogMessage>& records, Logger::LogLevel level)
+{
+    return static_cast<size_t>(std::count_if(records.begin(), records.end(), [level](const Logger::LogMessage& record) {
+        return record.Level == level;
+    }));
+}
+
+} // namespace
+
+#if !defined(__EMSCRIPTEN__)
+namespace
+{
+
+std::filesystem::path CookLockPath(const std::filesystem::path& folder, const GUID& asset)
+{
+    return folder / (asset.ToString() + ".cook.lock");
+}
+
+size_t CountLogRecords(const std::vector<Logger::LogMessage>& records, Logger::LogLevel level,
+                       std::string_view firstNeedle, std::string_view secondNeedle)
+{
+    return static_cast<size_t>(std::count_if(records.begin(), records.end(), [&](const Logger::LogMessage& record) {
+        return record.Level == level && record.Message.find(firstNeedle) != std::string::npos &&
+               record.Message.find(secondNeedle) != std::string::npos;
+    }));
+}
+
+class LogWaitSignalSink final : public Logger::LogSink
+{
+public:
+    LogWaitSignalSink(std::string needle, SignalFlag* signal)
+        : m_Needle(std::move(needle))
+        , m_Signal(signal)
+    {
+    }
+
+    void Write(const Logger::LogMessage& message) override
+    {
+        if (message.Message.find(m_Needle) != std::string::npos)
+            m_Signal->Signal();
+    }
+
+    void Flush() override {}
+    bool ShouldLog(Logger::LogLevel) const override { return true; }
+    std::string GetName() const override { return "LogWaitSignalSink"; }
+
+private:
+    std::string m_Needle;
+    SignalFlag* m_Signal;
+};
+
+} // namespace
+
+TEST_F(PageStoreTest, EnsureWaitsForCrossProcessCookLockAndReusesPublishedStore)
+{
+    constexpr uint32 kWidth = 300u;
+    constexpr uint32 kHeight = 260u;
+    const std::filesystem::path source = m_Dir / "cross_process_reuse.r32";
+    WriteR32(source, kWidth, kHeight, Relief);
+    const GUID asset = GUID::Generate();
+
+    const HeightStoreCache stagingCache(m_Dir / "PeerStaging");
+    const HeightStoreCache::Result staged = stagingCache.Ensure(asset, source, kWidth, kHeight, nullptr, nullptr);
+    ASSERT_EQ(staged.Error, "");
+    ASSERT_TRUE(staged.Cooked);
+
+    const std::filesystem::path folder = m_Dir / "TerrainPages";
+    ASSERT_TRUE(std::filesystem::create_directories(folder));
+    const std::filesystem::path lockFile = CookLockPath(folder, asset);
+    std::optional<FileSystem::ScopedFileLock> peerLock;
+    peerLock.emplace(lockFile, FileSystem::ScopedFileLock::Mode::Exclusive, false);
+    ASSERT_TRUE(peerLock->IsLocked()) << peerLock->FailureReason();
+
+    const std::string lockPathUtf8 = PathToUtf8(lockFile);
+    std::vector<Logger::LogMessage> records;
+    SignalFlag loggedWait;
+    SignalFlag started;
+    SignalFlag done;
+    HeightStoreCache::Result result;
+    {
+        TestLog::ScopedEngineLogCapture capture(&records, Logger::LogLevel::Info);
+        Logger::Log::AddSink(std::make_unique<LogWaitSignalSink>(lockPathUtf8, &loggedWait));
+        std::thread waiter([&folder, &asset, &source, &started, &done, &result] {
+            const HeightStoreCache cache(folder);
+            started.Signal();
+            result = cache.Ensure(asset, source, kWidth, kHeight, nullptr, nullptr);
+            done.Signal();
+        });
+
+        EXPECT_TRUE(started.WaitFor(std::chrono::seconds(5)));
+        EXPECT_TRUE(loggedWait.WaitFor(kLoadTimeout)) << "Ensure did not log waiting on the cross-process cook lock";
+        EXPECT_FALSE(done.WaitFor(std::chrono::milliseconds(50)))
+            << "Ensure proceeded while another process held the asset cook lock";
+
+        const std::filesystem::path published = folder / staged.Store.filename();
+        std::error_code copyEc;
+        std::filesystem::copy_file(staged.Store, published, std::filesystem::copy_options::overwrite_existing, copyEc);
+        EXPECT_FALSE(copyEc) << copyEc.message();
+
+        peerLock.reset();
+        EXPECT_TRUE(done.WaitFor(kLoadTimeout)) << "Ensure did not resume after the peer released the cook lock";
+        waiter.join();
+    }
+
+    ASSERT_EQ(result.Error, "");
+    EXPECT_FALSE(result.Cooked) << "Ensure re-cooked a store already published by the peer";
+    EXPECT_EQ(result.Store.filename(), staged.Store.filename());
+    PageStoreReader reader;
+    EXPECT_EQ(reader.Open(result.Store, PageFieldKind::Height), "");
+    EXPECT_EQ(CountHeightStores(folder), 1u);
+    std::error_code existsEc;
+    EXPECT_TRUE(std::filesystem::exists(lockFile, existsEc));
+    EXPECT_EQ(CountLogRecords(records, Logger::LogLevel::Info, "another process", lockPathUtf8), 1u);
+    EXPECT_EQ(CountLogRecordsAtLevel(records, Logger::LogLevel::Warning), 0u);
+}
+
+TEST_F(PageStoreTest, EnsureWithCancelWaitsForCrossProcessCookLockAndReusesPublishedStore)
+{
+    constexpr uint32 kWidth = 300u;
+    constexpr uint32 kHeight = 260u;
+    const std::filesystem::path source = m_Dir / "cross_process_cancel_reuse.r32";
+    WriteR32(source, kWidth, kHeight, Relief);
+    const GUID asset = GUID::Generate();
+
+    const HeightStoreCache stagingCache(m_Dir / "PeerStagingCancel");
+    const HeightStoreCache::Result staged = stagingCache.Ensure(asset, source, kWidth, kHeight, nullptr, nullptr);
+    ASSERT_EQ(staged.Error, "");
+    ASSERT_TRUE(staged.Cooked);
+
+    const std::filesystem::path folder = m_Dir / "TerrainPages";
+    ASSERT_TRUE(std::filesystem::create_directories(folder));
+    const std::filesystem::path lockFile = CookLockPath(folder, asset);
+    std::optional<FileSystem::ScopedFileLock> peerLock;
+    peerLock.emplace(lockFile, FileSystem::ScopedFileLock::Mode::Exclusive, false);
+    ASSERT_TRUE(peerLock->IsLocked()) << peerLock->FailureReason();
+
+    const std::string lockPathUtf8 = PathToUtf8(lockFile);
+    std::vector<Logger::LogMessage> records;
+    SignalFlag loggedWait;
+    std::atomic<bool> cancel{false};
+    SignalFlag started;
+    SignalFlag done;
+    HeightStoreCache::Result result;
+    {
+        TestLog::ScopedEngineLogCapture capture(&records, Logger::LogLevel::Info);
+        Logger::Log::AddSink(std::make_unique<LogWaitSignalSink>(lockPathUtf8, &loggedWait));
+        std::thread waiter([&folder, &asset, &source, &cancel, &started, &done, &result] {
+            const HeightStoreCache cache(folder);
+            started.Signal();
+            result = cache.Ensure(asset, source, kWidth, kHeight, nullptr, nullptr, &cancel);
+            done.Signal();
+        });
+
+        EXPECT_TRUE(started.WaitFor(std::chrono::seconds(5)));
+        EXPECT_TRUE(loggedWait.WaitFor(kLoadTimeout))
+            << "cancellable Ensure did not log waiting on the cross-process cook lock";
+        EXPECT_FALSE(done.WaitFor(std::chrono::milliseconds(50)))
+            << "cancellable Ensure proceeded while another process held the asset cook lock";
+
+        const std::filesystem::path published = folder / staged.Store.filename();
+        std::error_code copyEc;
+        std::filesystem::copy_file(staged.Store, published, std::filesystem::copy_options::overwrite_existing, copyEc);
+        EXPECT_FALSE(copyEc) << copyEc.message();
+
+        peerLock.reset();
+        const bool finished = done.WaitFor(kLoadTimeout);
+        EXPECT_TRUE(finished) << "cancellable Ensure did not resume after the peer released the cook lock";
+        if (!finished)
+            cancel.store(true);
+        waiter.join();
+    }
+
+    ASSERT_EQ(result.Error, "");
+    EXPECT_FALSE(result.Cooked) << "cancellable Ensure re-cooked a store already published by the peer";
+    EXPECT_EQ(result.Store.filename(), staged.Store.filename());
+    PageStoreReader reader;
+    EXPECT_EQ(reader.Open(result.Store, PageFieldKind::Height), "");
+    EXPECT_EQ(CountHeightStores(folder), 1u);
+    EXPECT_EQ(CountLogRecords(records, Logger::LogLevel::Info, "another process", lockPathUtf8), 1u);
+    EXPECT_EQ(CountLogRecordsAtLevel(records, Logger::LogLevel::Warning), 0u);
+}
+
+TEST_F(PageStoreTest, EnsureWaitingOnCrossProcessCookLockHonorsCancel)
+{
+    constexpr uint32 kWidth = 300u;
+    constexpr uint32 kHeight = 260u;
+    const std::filesystem::path source = m_Dir / "cross_process_cancel.r32";
+    WriteR32(source, kWidth, kHeight, Relief);
+    const std::filesystem::path folder = m_Dir / "TerrainPages";
+    ASSERT_TRUE(std::filesystem::create_directories(folder));
+    const GUID asset = GUID::Generate();
+
+    std::optional<FileSystem::ScopedFileLock> peerLock;
+    peerLock.emplace(CookLockPath(folder, asset), FileSystem::ScopedFileLock::Mode::Exclusive, false);
+    ASSERT_TRUE(peerLock->IsLocked()) << peerLock->FailureReason();
+
+    std::atomic<bool> cancel{false};
+    HeightCookProgress progress;
+    SignalFlag started;
+    SignalFlag done;
+    HeightStoreCache::Result result;
+    std::thread waiter([&folder, &asset, &source, &cancel, &progress, &started, &done, &result] {
+        const HeightStoreCache cache(folder);
+        started.Signal();
+        result = cache.Ensure(asset, source, kWidth, kHeight, nullptr, nullptr, &cancel, &progress);
+        done.Signal();
+    });
+
+    EXPECT_TRUE(started.WaitFor(std::chrono::seconds(5)));
+    EXPECT_FALSE(done.WaitFor(std::chrono::milliseconds(50)))
+        << "Ensure did not wait on the held cross-process cook lock";
+
+    cancel.store(true);
+    const bool finished = done.WaitFor(std::chrono::seconds(5));
+    EXPECT_TRUE(finished) << "waiting Ensure did not wake promptly on cancellation";
+    if (!finished)
+        peerLock.reset();
+    waiter.join();
+
+    EXPECT_EQ(result.Error, "the cook was cancelled");
+    EXPECT_FALSE(result.Cooked);
+    EXPECT_EQ(progress.RowsTotal.load(), 0ull);
+    EXPECT_EQ(CountHeightStores(folder), 0u);
+}
+
+TEST_F(PageStoreTest, CrossProcessCookLockForOneAssetDoesNotBlockAnotherAsset)
+{
+    constexpr uint32 kWidth = 300u;
+    constexpr uint32 kHeight = 260u;
+    const std::filesystem::path sourceB = m_Dir / "cross_process_other_asset.r32";
+    WriteR32(sourceB, kWidth, kHeight, Relief);
+    const std::filesystem::path folder = m_Dir / "TerrainPages";
+    ASSERT_TRUE(std::filesystem::create_directories(folder));
+    const GUID assetA = GUID::Generate();
+    const GUID assetB = GUID::Generate();
+
+    std::optional<FileSystem::ScopedFileLock> lockA;
+    lockA.emplace(CookLockPath(folder, assetA), FileSystem::ScopedFileLock::Mode::Exclusive, false);
+    ASSERT_TRUE(lockA->IsLocked()) << lockA->FailureReason();
+
+    std::atomic<bool> cancelB{false};
+    SignalFlag done;
+    HeightStoreCache::Result resultB;
+    std::thread cookB([&folder, &assetB, &sourceB, &cancelB, &done, &resultB] {
+        const HeightStoreCache cache(folder);
+        resultB = cache.Ensure(assetB, sourceB, kWidth, kHeight, nullptr, nullptr, &cancelB);
+        done.Signal();
+    });
+
+    const bool finished = done.WaitFor(kLoadTimeout);
+    EXPECT_TRUE(finished) << "cooking assetB blocked on assetA's cross-process cook lock";
+    if (!finished)
+    {
+        cancelB.store(true);
+        lockA.reset();
+    }
+    cookB.join();
+
+    ASSERT_EQ(resultB.Error, "");
+    EXPECT_TRUE(resultB.Cooked);
+    PageStoreReader reader;
+    EXPECT_EQ(reader.Open(resultB.Store, PageFieldKind::Height), "");
+    EXPECT_EQ(CountHeightStores(folder), 1u);
+}
+#endif
+
+TEST_F(PageStoreTest, EnsureDoesNotSpinWhenCookLockCannotBeOpened)
+{
+    constexpr uint32 kWidth = 300u;
+    constexpr uint32 kHeight = 260u;
+    const std::filesystem::path source = m_Dir / "unopenable_lock.r32";
+    WriteR32(source, kWidth, kHeight, Relief);
+    const std::filesystem::path blockedFolder = m_Dir / "not_a_directory";
+    {
+        std::ofstream blocker(blockedFolder, std::ios::binary);
+        blocker << "file";
+    }
+    const GUID asset = GUID::Generate();
+
+    std::vector<Logger::LogMessage> cancelRecords;
+    std::atomic<bool> cancel{false};
+    SignalFlag done;
+    HeightStoreCache::Result result;
+    {
+        TestLog::ScopedEngineLogCapture capture(&cancelRecords, Logger::LogLevel::Info);
+        Logger::Log::Info("cook-lock-capture-live");
+        std::thread worker([&blockedFolder, &asset, &source, &cancel, &done, &result] {
+            const HeightStoreCache cache(blockedFolder);
+            result = cache.Ensure(asset, source, kWidth, kHeight, nullptr, nullptr, &cancel);
+            done.Signal();
+        });
+
+        const bool finished = done.WaitFor(kLoadTimeout);
+        EXPECT_TRUE(finished) << "Ensure spun when the cook lock could not be opened";
+        if (!finished)
+            cancel.store(true);
+        worker.join();
+    }
+
+    EXPECT_FALSE(result.Error.empty());
+    EXPECT_NE(result.Error, "the cook was cancelled");
+    EXPECT_FALSE(result.Cooked);
+
+    std::vector<Logger::LogMessage> blockingRecords;
+    HeightStoreCache::Result blockingResult;
+    {
+        TestLog::ScopedEngineLogCapture capture(&blockingRecords, Logger::LogLevel::Info);
+        Logger::Log::Info("cook-lock-capture-live");
+        const HeightStoreCache cache(blockedFolder);
+        blockingResult = cache.Ensure(asset, source, kWidth, kHeight, nullptr, nullptr);
+    }
+
+    EXPECT_FALSE(blockingResult.Error.empty());
+    EXPECT_FALSE(blockingResult.Cooked);
+
+#if !defined(__EMSCRIPTEN__)
+    const std::string lockName = asset.ToString() + ".cook.lock";
+    EXPECT_EQ(CountLogRecords(cancelRecords, Logger::LogLevel::Warning, "without a cross-process lock", lockName), 1u);
+    EXPECT_EQ(CountLogRecords(blockingRecords, Logger::LogLevel::Warning, "without a cross-process lock", lockName),
+              1u);
+#else
+    EXPECT_GE(CountLogRecordsAtLevel(cancelRecords, Logger::LogLevel::Info), 1u);
+    EXPECT_EQ(CountLogRecordsAtLevel(cancelRecords, Logger::LogLevel::Warning), 0u);
+    EXPECT_GE(CountLogRecordsAtLevel(blockingRecords, Logger::LogLevel::Info), 1u);
+    EXPECT_EQ(CountLogRecordsAtLevel(blockingRecords, Logger::LogLevel::Warning), 0u);
+#endif
 }
 
 // ---- Residency ---------------------------------------------------------------------------------------
@@ -5135,6 +6009,39 @@ TEST(PageResidencyTest, TheTrimDropsTheSamePagesOfEquallyRecentStreamsWhateverOr
     const std::vector<CachedPage> tenFirst = PagesKeptByTheTrim(provider, 10);
     ASSERT_EQ(tenFirst.size(), 7u);
     EXPECT_EQ(tenFirst, PagesKeptByTheTrim(provider, 11)) << "the configure order chose the pages that the trim kept";
+}
+
+// A body falls without its page, and a reader that waits can ask for hundreds of them.
+TEST(PageResidencyTest, TheWindowPagesOfALaterStreamLoadBeforeThePagesOfAWaitingReader)
+{
+    const auto provider = std::make_shared<GeneratedHeightPageProvider>(NoiseLattice(0.0f, 0.0f, 1024.0f, 1, 1));
+    ASSERT_GE(provider->Levels().front().PagesX, 3u);
+    PageResidencyBudget budget;
+    budget.LoadsInFlight = 4; // a quarter of them for the CPU pages: one
+    PageResidencyManager residency(nullptr, budget); // inline loads, drained a frame later
+    residency.ConfigureField(1, 128, 2, 0.0f);
+    residency.Configure(10, 1, PageSource{nullptr, provider});
+    residency.Configure(11, 1, PageSource{nullptr, provider});
+    const uint32 noPinnedLevel = static_cast<uint32>(provider->Levels().size());
+    const std::array<PageAddress, 1> window{PageAddress{0, 0, 0, 0}};
+    const std::array<PageAddress, 2> readers{PageAddress{0, 0, 1, 0}, PageAddress{0, 0, 2, 0}};
+    uint64 frame = 0;
+    const auto update = [&] {
+        residency.RequestCpu(10, noPinnedLevel, {});
+        residency.RequestCpuOnWorkers(10, readers);
+        residency.RequestCpu(11, noPinnedLevel, window);
+        residency.Update(++frame, 1.0f / 60.0f, false);
+    };
+
+    update();
+    update();
+    EXPECT_NE(residency.Bytes(11, window[0]), nullptr) << "a reader's page took the one load";
+    EXPECT_EQ(residency.Bytes(10, readers[1]), nullptr) << "every load ran in one frame: the case is void";
+
+    for (uint32 landed = 0; landed < readers.size(); ++landed)
+        update();
+    for (const PageAddress& page : readers)
+        EXPECT_NE(residency.Bytes(10, page), nullptr) << "the reader's pages wait forever";
 }
 
 TEST(PageResidencyTest, TheSameStreamsCpuWindowPageLoadsFirstWhateverOrderTheStreamsWereConfiguredIn)
@@ -6336,6 +7243,10 @@ TEST_F(PageStoreTest, ATransientReadFailureIsRetried)
     residency.Update(1, 1.0f / 60.0f, false);
     residency.Update(2, 1.0f / 60.0f, false);
     ASSERT_EQ(residency.Bytes(1, top), nullptr) << "the truncated read should have failed";
+    // A reader that waits for the page learns how often it failed and that it is tried again.
+    EXPECT_EQ(residency.LoadProgress(1, top).State, PageLoadState::UnderWay);
+    EXPECT_GE(residency.LoadProgress(1, top).FailedLoads, 1u);
+    EXPECT_EQ(residency.LoadProgress(2, top).State, PageLoadState::Idle) << "there is no such stream";
 
     {
         std::ofstream out(store.Store, std::ios::binary | std::ios::trunc);
@@ -6348,6 +7259,8 @@ TEST_F(PageStoreTest, ATransientReadFailureIsRetried)
     }
     EXPECT_NE(residency.FieldCache(1).SlotOf(CachedPage{1, top}), kNoResidentSlot)
         << "the store is whole again, but the stream marked its top page unloadable for good";
+    EXPECT_EQ(residency.LoadProgress(1, top).State, PageLoadState::OnCpu);
+    EXPECT_EQ(residency.LoadProgress(1, top).FailedLoads, 0u);
 }
 
 // ---- A store read while it is baked ----------------------------------------------------------------
@@ -8070,6 +8983,42 @@ TEST(HeightPageLayerTest, TwoFarWritesHoldOnlyThePagesUnderThem)
     EXPECT_GT(layer.Bytes(), 0u);
 }
 
+// A diagonal chain of small rects, two of them overlapping, splits into runs of the pages that own their samples: each
+// run lies in one row of pages, no two runs share a sample, every sample of the rects is in a run, and the runs span
+// the pages the chain crosses, not the chain's bounds.
+TEST(HeightPageLayerTest, ADiagonalChainOfRectsSplitsIntoRunsOfThePagesItCrosses)
+{
+    constexpr uint32 kSamples = 4097;
+    std::vector<PageSampleRect> chain;
+    for (uint32 step = 0; step < 200; ++step)
+        chain.push_back(PageSampleRect{100u + 19u * step, 90u + 19u * step, 130u + 19u * step, 120u + 19u * step});
+    chain.push_back(PageSampleRect{1000, 1000, 1300, 1010});
+    const std::vector<PageSampleRect> runs = PageRunRects(chain);
+
+    std::vector<uint8> covered(static_cast<std::size_t>(kSamples) * kSamples, 0u);
+    uint64 runSamples = 0;
+    for (const PageSampleRect& run : runs)
+    {
+        EXPECT_EQ(run.MinZ / kPageOwnedSamples, run.MaxZ / kPageOwnedSamples) << "a run spans two rows of pages";
+        runSamples += uint64{run.Width()} * run.Height();
+        for (uint32 z = run.MinZ; z <= run.MaxZ; ++z)
+            for (uint32 x = run.MinX; x <= run.MaxX; ++x)
+                ++covered[static_cast<std::size_t>(z) * kSamples + x];
+    }
+    uint32 shared = 0;
+    for (const uint8 count : covered)
+        shared += count > 1u ? 1u : 0u;
+    EXPECT_EQ(shared, 0u) << "samples in two runs";
+    uint32 missed = 0;
+    for (const PageSampleRect& rect : chain)
+        for (uint32 z = rect.MinZ; z <= rect.MaxZ; ++z)
+            for (uint32 x = rect.MinX; x <= rect.MaxX; ++x)
+                missed += covered[static_cast<std::size_t>(z) * kSamples + x] == 0u ? 1u : 0u;
+    EXPECT_EQ(missed, 0u) << "samples of the rects in no run";
+    // The chain runs from (100, 90) to (3911, 3901): 30 rows of pages, at most a few pages each.
+    EXPECT_LT(runSamples, uint64{30} * 3u * kPageOwnedSamples * kPageOwnedSamples) << "the runs fill the chain's bounds";
+}
+
 // A write one sample in from face 0's side changes the pages of the neighbor face past that side: their
 // apron holds face 0's samples one in (PageCubeSampleAt), their own samples stay zero, and no other face
 // holds a page. RefreshRects names the neighbor's edge band.
@@ -8456,7 +9405,7 @@ TEST(HeightLayerStoreTest, ALayerOfAnotherFormatVersionIsRefusedByItsPathAndVers
 
     std::shared_ptr<HeightPageLayer> loaded;
     const std::string reason = LoadHeightLayer(path, loaded);
-    EXPECT_NE(reason.find(path.string()), std::string::npos) << reason;
+    EXPECT_NE(reason.find(PathToUtf8(path)), std::string::npos) << reason;
     EXPECT_NE(reason.find("format " + std::to_string(kHeightLayerFormatVersion + 1u)), std::string::npos) << reason;
     EXPECT_EQ(loaded, nullptr);
 }
@@ -10245,3 +11194,465 @@ TEST_F(PageStoreTest, ABc5PageEncodesToTheRecordedBytes)
     // The exact-endpoint encode is integer code, so these bytes are the same on every host.
     EXPECT_EQ(Hashing::Fnv1a64(encoded.Bytes.data(), encoded.Bytes.size()), 0x5b29dd37829bbd3cull);
 }
+
+namespace
+{
+
+// Cyrillic + Greek + Hebrew: no single-byte Windows code page holds all three scripts, so under such a code page
+// std::filesystem::path::string() throws std::system_error, while PathToUtf8 returns the exact UTF-8 bytes.
+constexpr std::string_view kMultiScriptFolderUtf8 =
+    "\xD1\x82\xD0\xB5\xD1\x81\xD1\x82_\xCE\xB1\xCE\xB2\xCE\xB3_\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D";
+
+void WriteRawBytes(const std::filesystem::path& file, std::span<const uint8> bytes)
+{
+    std::ofstream out(file, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out.is_open()) << PathToUtf8(file);
+    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    ASSERT_TRUE(out.good()) << PathToUtf8(file);
+}
+
+void WriteSinglePageHeightStore(const std::filesystem::path& path, const PageStoreHeader& header)
+{
+    const PageAddress page{0, 0, 0, 0};
+    std::optional<PageStoreLayout> layout = MakeSparsePageStoreLayout(header, std::span(&page, 1));
+    ASSERT_TRUE(layout.has_value());
+    PageStoreWriter writer;
+    ASSERT_EQ(writer.Create(path, std::move(*layout)), "");
+    EncodedPage encoded;
+    EncodeHeightPage(writer.Layout().Header, 0, std::vector<float32>(kPageSampleCount, 1.0f), 1.0f, 1.0f, encoded);
+    ASSERT_TRUE(writer.WritePage(page, encoded));
+    ASSERT_EQ(writer.Finish(), "");
+}
+
+} // namespace
+
+TEST_F(PageStoreTest, TerrainContainerErrorsFormatMultiScriptUtf8PathsWithoutThrowing)
+{
+    const std::filesystem::path folder = m_Dir / PathFromUtf8(kMultiScriptFolderUtf8);
+    ASSERT_TRUE(std::filesystem::create_directories(folder));
+
+    const std::filesystem::path missingStore = folder / "missing.gepage";
+    const TerrainContainerField missingField{PageFieldKind::Height, missingStore};
+    std::string writeMissing;
+    ASSERT_NO_THROW(writeMissing = WriteTerrainContainer(folder / "out.geterrain", {&missingField, 1}));
+    EXPECT_NE(writeMissing.find(PathToUtf8(missingStore)), std::string::npos) << writeMissing;
+    EXPECT_NE(writeMissing.find(kMultiScriptFolderUtf8), std::string::npos) << writeMissing;
+    EXPECT_NE(writeMissing.find("could not be read"), std::string::npos) << writeMissing;
+
+    const std::filesystem::path dummyStore = folder / "dummy.gepage";
+    const std::array<uint8, 4> dummyBytes{'D', 'A', 'T', 'A'};
+    WriteRawBytes(dummyStore, dummyBytes);
+    const std::filesystem::path notAFolder = folder / "not-a-folder";
+    WriteRawBytes(notAFolder, dummyBytes);
+    const std::filesystem::path blockedTarget = notAFolder / "blocked.geterrain";
+    const TerrainContainerField existingField{PageFieldKind::Height, dummyStore};
+    std::string writeBlocked;
+    ASSERT_NO_THROW(writeBlocked = WriteTerrainContainer(blockedTarget, {&existingField, 1}));
+    EXPECT_NE(writeBlocked.find(PathToUtf8(blockedTarget)), std::string::npos) << writeBlocked;
+    EXPECT_NE(writeBlocked.find(kMultiScriptFolderUtf8), std::string::npos) << writeBlocked;
+    EXPECT_NE(writeBlocked.find("could not be written to"), std::string::npos) << writeBlocked;
+
+    PageStoreReader reader;
+    const std::filesystem::path missingContainer = folder / "missing.geterrain";
+    std::string openMissing;
+    ASSERT_NO_THROW(openMissing = OpenTerrainContainerField(missingContainer, PageFieldKind::Height, reader));
+    EXPECT_NE(openMissing.find(PathToUtf8(missingContainer)), std::string::npos) << openMissing;
+    EXPECT_NE(openMissing.find(kMultiScriptFolderUtf8), std::string::npos) << openMissing;
+    EXPECT_NE(openMissing.find("could not be opened"), std::string::npos) << openMissing;
+
+    const std::filesystem::path truncated = folder / "truncated.geterrain";
+    const std::array<uint8, 4> truncatedBytes{'G', 'E', 'T', 'R'};
+    WriteRawBytes(truncated, truncatedBytes);
+    std::string openTruncated;
+    ASSERT_NO_THROW(openTruncated = OpenTerrainContainerField(truncated, PageFieldKind::Height, reader));
+    EXPECT_NE(openTruncated.find(PathToUtf8(truncated)), std::string::npos) << openTruncated;
+    EXPECT_NE(openTruncated.find(kMultiScriptFolderUtf8), std::string::npos) << openTruncated;
+    EXPECT_NE(openTruncated.find("is truncated"), std::string::npos) << openTruncated;
+
+    const std::filesystem::path invalid = folder / "invalid.geterrain";
+    const std::array<uint8, 12> invalidBytes{'N', 'O', 'P', 'E', 0, 0, 0, 0, 0, 0, 0, 0};
+    WriteRawBytes(invalid, invalidBytes);
+    std::string openInvalid;
+    ASSERT_NO_THROW(openInvalid = OpenTerrainContainerField(invalid, PageFieldKind::Height, reader));
+    EXPECT_NE(openInvalid.find(PathToUtf8(invalid)), std::string::npos) << openInvalid;
+    EXPECT_NE(openInvalid.find(kMultiScriptFolderUtf8), std::string::npos) << openInvalid;
+    EXPECT_NE(openInvalid.find("is not a terrain container"), std::string::npos) << openInvalid;
+
+    const std::filesystem::path validContainer = folder / "height_only.geterrain";
+    ASSERT_EQ(WriteTerrainContainer(validContainer, {&existingField, 1}), "");
+    std::string missingKind;
+    ASSERT_NO_THROW(missingKind = OpenTerrainContainerField(validContainer, PageFieldKind::Splat, reader));
+    EXPECT_NE(missingKind.find(PathToUtf8(validContainer)), std::string::npos) << missingKind;
+    EXPECT_NE(missingKind.find(kMultiScriptFolderUtf8), std::string::npos) << missingKind;
+    EXPECT_NE(missingKind.find("has no splat field"), std::string::npos) << missingKind;
+}
+
+TEST_F(PageStoreTest, HeightLayerStoreErrorsFormatMultiScriptUtf8PathsWithoutThrowing)
+{
+    const std::filesystem::path folder = m_Dir / PathFromUtf8(kMultiScriptFolderUtf8);
+    ASSERT_TRUE(std::filesystem::create_directories(folder));
+
+    const std::vector<PageStoreLevel> levels = BuildPageStoreLevels(257, 257);
+    PageStoreHeader header;
+    header.FaceCount = 1;
+    header.SamplesX = levels[0].SamplesX;
+    header.SamplesZ = levels[0].SamplesZ;
+    std::fill_n(header.StepPerLevel.begin(), levels.size(), kHeightLayerStep);
+
+    header.Units = PageHeightUnits::Absolute;
+    header.Key = kHeightLayerFormatVersion;
+    const std::filesystem::path notALayer = folder / "not_a_layer.gepage";
+    WriteSinglePageHeightStore(notALayer, header);
+    std::shared_ptr<HeightPageLayer> loaded;
+    std::string wrongUnits;
+    ASSERT_NO_THROW(wrongUnits = LoadHeightLayer(notALayer, loaded));
+    EXPECT_NE(wrongUnits.find(PathToUtf8(notALayer)), std::string::npos) << wrongUnits;
+    EXPECT_NE(wrongUnits.find(kMultiScriptFolderUtf8), std::string::npos) << wrongUnits;
+    EXPECT_NE(wrongUnits.find("not a height layer"), std::string::npos) << wrongUnits;
+    EXPECT_EQ(loaded, nullptr);
+
+    header.Units = PageHeightUnits::LayerMeters;
+    header.Key = kHeightLayerFormatVersion + 1u;
+    const std::filesystem::path wrongVersionPath = folder / "wrong_version.gepage";
+    WriteSinglePageHeightStore(wrongVersionPath, header);
+    std::string wrongVersion;
+    ASSERT_NO_THROW(wrongVersion = LoadHeightLayer(wrongVersionPath, loaded));
+    EXPECT_NE(wrongVersion.find(PathToUtf8(wrongVersionPath)), std::string::npos) << wrongVersion;
+    EXPECT_NE(wrongVersion.find(kMultiScriptFolderUtf8), std::string::npos) << wrongVersion;
+    EXPECT_NE(wrongVersion.find("is height layer format"), std::string::npos) << wrongVersion;
+    EXPECT_EQ(loaded, nullptr);
+
+    header.Key = kHeightLayerFormatVersion;
+    header.ReferenceRadius = 100.0;
+    const std::filesystem::path damagedPath = folder / "damaged.gepage";
+    WriteSinglePageHeightStore(damagedPath, header);
+    std::string damaged;
+    ASSERT_NO_THROW(damaged = LoadHeightLayer(damagedPath, loaded));
+    EXPECT_NE(damaged.find(PathToUtf8(damagedPath)), std::string::npos) << damaged;
+    EXPECT_NE(damaged.find(kMultiScriptFolderUtf8), std::string::npos) << damaged;
+    EXPECT_NE(damaged.find("the file is damaged"), std::string::npos) << damaged;
+    EXPECT_EQ(loaded, nullptr);
+}
+
+TEST_F(PageStoreTest, PageStoreReaderErrorsFormatMultiScriptUtf8PathsWithoutThrowing)
+{
+    const std::filesystem::path folder = m_Dir / PathFromUtf8(kMultiScriptFolderUtf8);
+    ASSERT_TRUE(std::filesystem::create_directories(folder));
+
+    PageStoreReader reader;
+    const std::filesystem::path missing = folder / "missing.gepage";
+    std::string openMissing;
+    ASSERT_NO_THROW(openMissing = reader.Open(missing, PageFieldKind::Height));
+    EXPECT_NE(openMissing.find(PathToUtf8(missing)), std::string::npos) << openMissing;
+    EXPECT_NE(openMissing.find(kMultiScriptFolderUtf8), std::string::npos) << openMissing;
+    EXPECT_NE(openMissing.find("could not be opened"), std::string::npos) << openMissing;
+
+    const std::filesystem::path shortStore = folder / "short.gepage";
+    const std::array<uint8, 8> shortBytes{'G', 'E', 'P', 'S', 0, 0, 0, 0};
+    WriteRawBytes(shortStore, shortBytes);
+
+    std::string shortOffset;
+    ASSERT_NO_THROW(shortOffset = reader.Open(shortStore, PageFieldKind::Height, 64u));
+    EXPECT_NE(shortOffset.find(PathToUtf8(shortStore)), std::string::npos) << shortOffset;
+    EXPECT_NE(shortOffset.find(kMultiScriptFolderUtf8), std::string::npos) << shortOffset;
+    EXPECT_NE(shortOffset.find("shorter than its offset"), std::string::npos) << shortOffset;
+
+    std::string truncatedSlice;
+    ASSERT_NO_THROW(truncatedSlice = reader.Open(shortStore, PageFieldKind::Height, 0u, 64u));
+    EXPECT_NE(truncatedSlice.find(PathToUtf8(shortStore)), std::string::npos) << truncatedSlice;
+    EXPECT_NE(truncatedSlice.find(kMultiScriptFolderUtf8), std::string::npos) << truncatedSlice;
+    EXPECT_NE(truncatedSlice.find("is truncated"), std::string::npos) << truncatedSlice;
+
+    std::string badHead;
+    ASSERT_NO_THROW(badHead = reader.Open(shortStore, PageFieldKind::Height));
+    EXPECT_NE(badHead.find("(" + PathToUtf8(shortStore) + ")"), std::string::npos) << badHead;
+    EXPECT_NE(badHead.find(kMultiScriptFolderUtf8), std::string::npos) << badHead;
+}
+
+TEST_F(PageStoreTest, PageStoreAccessErrorsFormatMultiScriptUtf8PathsWithoutThrowing)
+{
+    const std::filesystem::path folder = m_Dir / PathFromUtf8(kMultiScriptFolderUtf8);
+    ASSERT_TRUE(std::filesystem::create_directories(folder));
+
+    PageStoreHeader shape;
+    shape.Format = PageFieldFormat::Rgba8;
+    shape.Filter = PageFieldFilter::WeightsTent;
+    shape.SamplesX = 64u;
+    shape.SamplesZ = 64u;
+
+    PageStoreHeader otherShape = shape;
+    otherShape.SamplesX = 128u;
+    otherShape.SamplesZ = 128u;
+
+    PageStoreAccess access(PageFieldKind::Splat, shape);
+
+    const std::filesystem::path createPath = folder / "create_mismatch.gepage";
+    std::string createMismatch;
+    ASSERT_NO_THROW(createMismatch = access.Create(createPath, MakePageStoreLayout(otherShape)));
+    EXPECT_NE(createMismatch.find(PathToUtf8(createPath)), std::string::npos) << createMismatch;
+    EXPECT_NE(createMismatch.find(kMultiScriptFolderUtf8), std::string::npos) << createMismatch;
+    EXPECT_NE(createMismatch.find("is for another lattice"), std::string::npos) << createMismatch;
+
+    const std::filesystem::path patchPath = folder / "patch_mismatch.gepage";
+    std::string patchMismatch;
+    ASSERT_NO_THROW(patchMismatch = access.OpenForPatch(patchPath, MakePageStoreLayout(otherShape)));
+    EXPECT_NE(patchMismatch.find(PathToUtf8(patchPath)), std::string::npos) << patchMismatch;
+    EXPECT_NE(patchMismatch.find(kMultiScriptFolderUtf8), std::string::npos) << patchMismatch;
+    EXPECT_NE(patchMismatch.find("is for another lattice"), std::string::npos) << patchMismatch;
+
+    const std::filesystem::path otherStore = folder / "other_lattice.gepage";
+    BuildSurfaceStore(otherStore, otherShape.Format, otherShape.Filter, otherShape.SamplesX, otherShape.SamplesZ,
+                      SplatWeights(otherShape.SamplesX, otherShape.SamplesZ));
+    std::string publishMismatch;
+    ASSERT_NO_THROW(publishMismatch = access.Publish(otherStore));
+    EXPECT_NE(publishMismatch.find(PathToUtf8(otherStore)), std::string::npos) << publishMismatch;
+    EXPECT_NE(publishMismatch.find(kMultiScriptFolderUtf8), std::string::npos) << publishMismatch;
+    EXPECT_NE(publishMismatch.find("is for another lattice"), std::string::npos) << publishMismatch;
+
+    const std::filesystem::path activeWrite = folder / "active_write.gepage";
+    ASSERT_EQ(access.Create(activeWrite, MakePageStoreLayout(shape)), "");
+    std::string publishWhileWriting;
+    ASSERT_NO_THROW(publishWhileWriting = access.Publish(otherStore));
+    EXPECT_NE(publishWhileWriting.find(PathToUtf8(activeWrite)), std::string::npos) << publishWhileWriting;
+    EXPECT_NE(publishWhileWriting.find(kMultiScriptFolderUtf8), std::string::npos) << publishWhileWriting;
+    EXPECT_NE(publishWhileWriting.find("is being written: finish it first"), std::string::npos) << publishWhileWriting;
+    access.Close();
+}
+
+namespace
+{
+
+// Packs `files` (each under `root`) into one packed file of the game's content under `root`, removes the loose copies
+// and mounts the packed file; the content is unmounted at the end of the scope.
+class PackedTerrainFiles
+{
+  public:
+    PackedTerrainFiles(const std::filesystem::path& root, std::span<const std::filesystem::path> files,
+                       FileSystem::AddStorage storage)
+    {
+        FileSystem::ContentArchiveWriter writer;
+        for (const std::filesystem::path& file : files)
+            writer.AddFromSource(PathToUtf8(file.lexically_relative(root)), file,
+                                 {{0, std::filesystem::file_size(file)}}, storage);
+        const std::filesystem::path archive = root / FileSystem::kContentArchiveFileName;
+        std::string error;
+        EXPECT_TRUE(writer.Write(archive, error)) << error;
+        for (const std::filesystem::path& file : files)
+            EXPECT_TRUE(std::filesystem::remove(file)) << PathToUtf8(file);
+        FileSystem::ContentSources sources;
+        EXPECT_TRUE(sources.AddArchive(archive, root, error)) << error;
+        FileSystem::MountContent(std::move(sources));
+    }
+    ~PackedTerrainFiles() { FileSystem::MountContent({}); }
+    PackedTerrainFiles(const PackedTerrainFiles&) = delete;
+    PackedTerrainFiles& operator=(const PackedTerrainFiles&) = delete;
+};
+
+// The samples of every present page of `reader`, in index order.
+std::vector<std::vector<float32>> EveryPageSamples(const PageStoreReader& reader)
+{
+    std::vector<std::vector<float32>> pages;
+    for (uint8 level = 0; level < reader.Layout().Levels.size(); ++level)
+        for (uint32 pz = 0; pz < reader.Layout().Levels[level].PagesZ; ++pz)
+            for (uint32 px = 0; px < reader.Layout().Levels[level].PagesX; ++px)
+                if (const PageAddress address{0, level, px, pz}; reader.Layout().FindPresent(address))
+                    pages.push_back(PageSamples(reader, address));
+    return pages;
+}
+
+// The allocations of one read of a page's stored bytes: by the store, on this thread, and on the file read queue, on
+// the read job (which also looks up the path when the read names no packed entry).
+struct PageReadAllocations
+{
+    uint64 Store = ~uint64{0};
+    uint64 Queued = ~uint64{0};
+    bool QueuedGaveFactsText = false; // the queued read's Facts hold an Id
+};
+
+// True when the stored bytes of the page at `entry` meet two parts of a packed file.
+bool PageCrossesAPartEnd(const PageStoreReader& store, const PageIndexEntry& entry)
+{
+    const FileSystem::FileRead read = store.PageRead(entry);
+    constexpr uint64 kPartBytes = FileSystem::ContentFileReader::kPartBytes;
+    return read.Bytes > 0 && read.Offset / kPartBytes != (read.Offset + read.Bytes - 1) / kPartBytes;
+}
+
+// The present page of `store` that lies last in its file, or with `crossesAPartEnd` the last one that meets two parts.
+std::pair<PageAddress, const PageIndexEntry*> FindLastPage(const PageStoreReader& store, bool crossesAPartEnd)
+{
+    PageAddress last{};
+    const PageIndexEntry* lastEntry = nullptr;
+    for (uint8 level = 0; level < store.Layout().Levels.size(); ++level)
+        for (uint32 pz = 0; pz < store.Layout().Levels[level].PagesZ; ++pz)
+            for (uint32 px = 0; px < store.Layout().Levels[level].PagesX; ++px)
+                if (const PageIndexEntry* entry = store.Layout().FindPresent({0, level, px, pz});
+                    entry && (!lastEntry || entry->Offset > lastEntry->Offset) &&
+                    (!crossesAPartEnd || PageCrossesAPartEnd(store, *entry)))
+                {
+                    last = {0, level, px, pz};
+                    lastEntry = entry;
+                }
+    return {last, lastEntry};
+}
+
+// The allocations of a read of the page found by FindLastPage, the least of four reads: a thread's first read of a
+// compressed part makes the thread's buffers.
+PageReadAllocations CountLastPageRead(const PageStoreReader& store, bool crossesAPartEnd = false)
+{
+    const auto [last, lastEntry] = FindLastPage(store, crossesAPartEnd);
+    PageReadAllocations counts;
+    if (!lastEntry)
+    {
+        ADD_FAILURE() << "the store has no such present page";
+        return counts;
+    }
+    EXPECT_GT(lastEntry->Offset, FileSystem::ContentFileReader::kPartBytes) << "the page is in the first part";
+    EXPECT_EQ(PageCrossesAPartEnd(store, *lastEntry), crossesAPartEnd);
+    JobSystem::WorkStealingThreadPool pool(2);
+    {
+        FileSystem::FileReadQueue reads(pool);
+        std::optional<Memory::AllocationCountScope> scope;
+        std::atomic<uint64> queued{0};
+        reads.SetBeforeReadHookForTests([&scope](const FileSystem::FileRead&)
+                                        { scope.emplace(Memory::CountWindow::ThisThread); });
+        reads.SetAfterReadHookForTests([&scope, &queued](const FileSystem::FileRead&, const FileSystem::FileReadResult&)
+                                       { queued.store(scope->Count()); scope.reset(); });
+        for (int i = 0; i < 4; ++i)
+        {
+            ByteBuffer bytes;
+            {
+                const Memory::AllocationCountScope own(Memory::CountWindow::ThisThread);
+                EXPECT_TRUE(store.ReadPageBytes(last, bytes));
+                counts.Store = std::min(counts.Store, own.Count());
+            }
+            const FileSystem::FileRead read = store.PageRead(*lastEntry);
+            FileSystem::FileReadResult result;
+            std::promise<void> ended;
+            std::future<void> done = ended.get_future();
+            reads.Submit({&read, 1}, {&result, 1}, JobSystem::JobPriority::Awaited, nullptr,
+                         [&ended] { ended.set_value(); });
+            done.wait();
+            EXPECT_EQ(result.Status, FileSystem::FileReadStatus::Complete) << result.Error;
+            EXPECT_EQ(result.Bytes.Size(), bytes.Size());
+            counts.Queued = std::min(counts.Queued, queued.load());
+            counts.QueuedGaveFactsText = !result.Facts.Id.empty();
+        }
+    }
+    pool.Shutdown();
+    return counts;
+}
+
+class PackedTerrainTest : public PageStoreTest, public ::testing::WithParamInterface<FileSystem::AddStorage>
+{
+};
+
+} // namespace
+
+// A Player's heightmap container that is only in the packed file: the loader opens its height field, which follows a
+// splat field, and every page reads as from the height store on its own. 1100 x 1100 samples give a height field
+// past the first 1 MiB part, so a page past it reads at its own offset in its part.
+TEST_P(PackedTerrainTest, AHeightContainerOnlyInThePackedFileOpensWithTheSamePages)
+{
+    const std::filesystem::path source = m_Dir / "h.r32";
+    WriteR32(source, 1100, 1100, Relief);
+    const std::filesystem::path store = m_Dir / "h.gepage";
+    ASSERT_EQ(Cook(source, 1100, 1100, store).Error, "");
+    const std::filesystem::path splat = m_Dir / "s.gepage";
+    BuildSurfaceStore(splat, PageFieldFormat::Rgba8, PageFieldFilter::WeightsTent, 300, 270, SplatWeights(300, 270));
+    const GUID asset = GUID::Generate();
+    const std::filesystem::path folder = m_Dir / "Assets" / "Cooked" / "Terrain";
+    const std::filesystem::path container = folder / (asset.ToString() + ".geterrain");
+    const TerrainContainerField fields[] = {{PageFieldKind::Splat, splat}, {PageFieldKind::Height, store}};
+    ASSERT_EQ(WriteTerrainContainer(container, fields), "");
+    // The oracle is the height store on its own, at offset 0 of its file.
+    std::vector<std::vector<float32>> expected;
+    {
+        PageStoreReader own;
+        ASSERT_EQ(own.Open(store, PageFieldKind::Height), "");
+        expected = EveryPageSamples(own);
+    }
+    ASSERT_GT(std::filesystem::file_size(container), 2u * FileSystem::ContentFileReader::kPartBytes);
+
+    const PackedTerrainFiles packed(m_Dir, {&container, 1}, GetParam());
+    TerrainECS::HeightPageStoreLoader loader;
+    loader.SetLocation({.PackagedDirectory = folder});
+    const std::shared_ptr<const PageStoreReader> reader = loader.Store(asset, 1, "Packed");
+    ASSERT_NE(reader, nullptr) << "the loader did not open the container in the packed file";
+    EXPECT_GT(reader->BaseOffset(), 0u) << "the height field is the first of the container";
+    EXPECT_FALSE(loader.NeverOpensStore(asset));
+    EXPECT_EQ(EveryPageSamples(*reader), expected);
+}
+
+// A planet's sculpt that is only in the packed file loads with the authored pages it was saved with.
+TEST_P(PackedTerrainTest, ASculptOnlyInThePackedFileLoadsWithItsAuthoredPages)
+{
+    const std::vector<PageStoreLevel> levels = BuildPageStoreLevels(513, 513);
+    HeightPageLayer layer(kPageStoreMaxFaces, levels);
+    const PageSampleRect nearSide{0, 100, 60, 200};
+    layer.AddAtLevel(1, 0, nearSide, LayerDelta(nearSide, 0.5f));
+    const PageSampleRect otherFace{100, 100, 200, 190};
+    layer.AddAtLevel(4, 1, otherFace, LayerDelta(otherFace, 3.0f));
+    const std::filesystem::path path = m_Dir / "Assets" / "Planet_Zones" / "sculpt.gepage";
+    ASSERT_EQ(SaveHeightLayer(layer, path), "");
+
+    const PackedTerrainFiles packed(m_Dir, {&path, 1}, GetParam());
+    std::shared_ptr<HeightPageLayer> loaded;
+    ASSERT_EQ(LoadHeightLayer(path, loaded), "");
+    ASSERT_NE(loaded, nullptr);
+    ExpectSameAuthoredPages(*loaded, layer);
+}
+
+// A page read from the packed file allocates and looks up no more than the same read from the loose file, by the store
+// and on the file read queue: the store reads into the page's buffer, and the queued read takes the packed entry the
+// store found. The pages lie past the first part of the file, and one of them meets two parts.
+TEST_P(PackedTerrainTest, APageReadFromThePackedFileAllocatesNoMoreThanFromTheLooseFile)
+{
+    const std::filesystem::path source = m_Dir / "h.r32";
+    WriteR32(source, 1100, 1100, Relief);
+    const std::filesystem::path store = m_Dir / "h.gepage";
+    ASSERT_EQ(Cook(source, 1100, 1100, store).Error, "");
+    PageReadAllocations loose;
+    PageReadAllocations looseAcross;
+    {
+        PageStoreReader reader;
+        ASSERT_EQ(reader.Open(store, PageFieldKind::Height), "");
+        ASSERT_NE(FindLastPage(reader, true).second, nullptr) << "no page of the store meets two parts";
+        loose = CountLastPageRead(reader);
+        looseAcross = CountLastPageRead(reader, true);
+    }
+    const std::uintmax_t storeBytes = std::filesystem::file_size(store);
+    const PackedTerrainFiles packed(m_Dir, {&store, 1}, GetParam());
+    // The compressed arm reads compressed parts: a packed file smaller than the store holds at least one.
+    if (GetParam() == FileSystem::AddStorage::WriterDecides)
+        EXPECT_LT(std::filesystem::file_size(m_Dir / FileSystem::kContentArchiveFileName), storeBytes)
+            << "the writer stored every part of the store as is";
+    PageStoreReader reader;
+    ASSERT_EQ(reader.Open(store, PageFieldKind::Height), "");
+    const PageReadAllocations fromPacked = CountLastPageRead(reader);
+    const PageReadAllocations fromPackedAcross = CountLastPageRead(reader, true);
+    RecordProperty("LooseStoreAllocations", std::to_string(loose.Store));
+    RecordProperty("LooseQueuedAllocations", std::to_string(loose.Queued));
+    RecordProperty("PackedStoreAllocations", std::to_string(fromPacked.Store));
+    RecordProperty("PackedQueuedAllocations", std::to_string(fromPacked.Queued));
+    RecordProperty("LooseStoreAllocationsAcrossParts", std::to_string(looseAcross.Store));
+    RecordProperty("LooseQueuedAllocationsAcrossParts", std::to_string(looseAcross.Queued));
+    RecordProperty("PackedStoreAllocationsAcrossParts", std::to_string(fromPackedAcross.Store));
+    RecordProperty("PackedQueuedAllocationsAcrossParts", std::to_string(fromPackedAcross.Queued));
+    // An Id can fit a string's own storage and allocate nothing, so the count alone does not show it is not made.
+    EXPECT_TRUE(loose.QueuedGaveFactsText);
+    EXPECT_FALSE(fromPacked.QueuedGaveFactsText) << "a read that names its packed entry made the facts' text";
+    EXPECT_FALSE(fromPackedAcross.QueuedGaveFactsText) << "a read that names its packed entry made the facts' text";
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    EXPECT_GT(loose.Store, 0u) << "the count scope saw no allocation of the page's buffer";
+    EXPECT_GT(loose.Queued, 0u) << "the count scope saw no allocation of the queued page's buffer";
+    EXPECT_LE(fromPacked.Store, loose.Store);
+    EXPECT_LE(fromPacked.Queued, loose.Queued);
+    EXPECT_LE(fromPackedAcross.Store, looseAcross.Store) << "a read that meets two parts";
+    EXPECT_LE(fromPackedAcross.Queued, looseAcross.Queued) << "a read that meets two parts";
+}
+
+INSTANTIATE_TEST_SUITE_P(StoredAsIsOrCompressed, PackedTerrainTest,
+                         ::testing::Values(FileSystem::AddStorage::AsIs, FileSystem::AddStorage::WriterDecides),
+                         [](const ::testing::TestParamInfo<FileSystem::AddStorage>& info)
+                         { return info.param == FileSystem::AddStorage::AsIs ? "AsIs" : "WriterDecides"; });

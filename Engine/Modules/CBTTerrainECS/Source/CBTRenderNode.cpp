@@ -53,7 +53,8 @@ void EmitCbtForwardDraw(Pipeline::ViewDeclare& d, CBTRenderFeature& feature)
     // The terrain's depth goes into the camera prepass (the draw's head), so GTAO, the screen-space shadows,
     // the light-cull depth bounds and every other reader of the prepass depth see the ground, and the world
     // pass can attach that depth read-only.
-    feature.EmitForwardDraw(rs, d.Frame, d.View.id, passKeywords, /*withPrepassHead=*/true);
+    feature.EmitForwardDraw(rs, d.Frame, d.View.id, passKeywords, /*withPrepassHead=*/true,
+                            /*probeFace=*/false);
 }
 
 // The terrain's shadow on the directional light (TerrainShadowBake): declares this frame's bake
@@ -67,12 +68,8 @@ void DeclareTerrainShadow(Pipeline::ViewDeclare& d, CBTRenderFeature& feature,
     auto& rs = d.Services;
     TerrainShadowBakeInputs inputs = TerrainShadowBake::GeometryOf(params);
     inputs.Source = feature.GetTerrainShadowSource();
-    // The height changes of the source the bake reads: a paged source also changes where a page is
-    // assigned, released or fades, where the update re-evaluates the draw's corners too.
-    const CBTTerrain::CBTClassifyDesc& classify = feature.GetClassify();
-    CBTTerrain::HeightChangeCells changed = classify.TexelCells;
-    if (inputs.Source.IsPaged())
-        changed.Unite(classify.PageCells);
+    inputs.DrawLevelScale = feature.GetDrawLevelScale();
+    const CBTTerrain::HeightChangeCells changed = feature.ChangedHeightCells(inputs.Source);
     inputs.DirtyMinU = changed.Bounds().X;
     inputs.DirtyMinV = changed.Bounds().Y;
     inputs.DirtyMaxU = changed.Bounds().Right();
@@ -104,6 +101,9 @@ void CBTRenderNode::RequestPipelinesAhead(const Pipeline::ViewPipelinesAhead& ah
         return;
     feature->RequestColorPipelines(rs, rs.Views().GetViewDeclaredWorldPassKeywords(ahead.View.id),
                                    ahead.WorldColorTargetsKey());
+    // Without its head, the first live draw writes its own depth, and the world pass then keys the relief depth
+    // unreadable, unlike the paused warm.
+    feature->RequestPrepassHead(rs, ahead.View.id);
 }
 
 void CBTRenderNode::DeclareForView(Pipeline::ViewDeclare& d)
@@ -122,15 +122,9 @@ void CBTRenderNode::DeclareForView(Pipeline::ViewDeclare& d)
     if (d.View.worldPaused)
         return;
 
-    // Game / EditorScene claim CBT.Update and draw. EditorPreview may draw only as
-    // a follower of an update already recorded in THIS graph this frame (bookmark
-    // preview shares the window graph with EditorScene). It must not ClaimUpdate or
-    // BuildFrameParams: those would overwrite the scene camera's classify UBO, and
-    // a solo EditorPreview graph (thumbnails / asset preview) is the device-lost
-    // that closed this gate — draw without a producer, null set-2 vertex fetch.
-    // UtilityCapture stays skipped; an ocean mirror draws the terrain through
-    // CBTRenderFeature's forward emit, as a follower too. Every follower draws the claiming view's
-    // tessellation through its own cull view's stream (CBTRenderFeature::BuildCullViewTable).
+    // Game and EditorScene views claim CBT.Update. An EditorPreview view, and a mirror or a probe face through
+    // the forward emit, only follow an update claimed in this graph: they draw the claiming view's tree and
+    // never claim, because a claim overwrites the claiming camera's classify parameters.
     if (!TerrainECS::TerrainRenderFeature::PurposeDrawsTerrain(d.View.purpose))
         return;
 

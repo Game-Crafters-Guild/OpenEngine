@@ -18,31 +18,6 @@ namespace
 
 constexpr float kLookAtEpsilon = 1.0e-6f;
 
-// Aim quaternion mapping `from` direction to `to` direction (both unit). For
-// near-anti-parallel pairs (dot ~ -1), picks an axis from a fixed table to
-// avoid singularity. Mirrors the GPU shader logic so CPU and GPU agree.
-Mathematics::Quaternion AimQuat(const Mathematics::Vector3& from,
-                                const Mathematics::Vector3& to)
-{
-    using Mathematics::Vector3;
-    const float d = Vector3::Dot(from, to);
-    if (d > 1.0f - kLookAtEpsilon) {
-        return Mathematics::Quaternion::Identity();
-    }
-    if (d < -1.0f + kLookAtEpsilon) {
-        // Pick a perpendicular axis (the world-up cross is degenerate for
-        // pole-on alignment; fall through to world-X then world-Y).
-        Vector3 axis = Vector3::Cross(Vector3(0, 1, 0), from);
-        if (axis.Length() < kLookAtEpsilon)
-            axis = Vector3::Cross(Vector3(1, 0, 0), from);
-        axis = axis.Normalize();
-        return Mathematics::Quaternion::FromAxisAngle(axis, 3.14159265358979f);
-    }
-    Vector3 axis = Vector3::Cross(from, to).Normalize();
-    const float angle = std::acos(d);
-    return Mathematics::Quaternion::FromAxisAngle(axis, angle);
-}
-
 // Find a target-skeleton bone matching the canonical slot. HumanoidRig only
 // stores SOURCE-side mappings; for the target we fall back to bone-name
 // equality with the canonical slot's printable name. Sufficient for the
@@ -158,7 +133,7 @@ void LookAtOp::Execute(const OpExecuteContext& ctx, AnimationPose& outPose)
         if (fwdLen < kLookAtEpsilon) return;
         currentFwd = currentFwd * (1.0f / fwdLen);
 
-        Quaternion deltaWorld = AimQuat(currentFwd, toTarget);
+        Quaternion deltaWorld = RotationBetweenDirections(currentFwd, toTarget);
 
         // newWorldRot = deltaWorld * worldRot. Convert to local relative to
         // the current parent's world rotation. Parent = worldRot * inv(localRot).

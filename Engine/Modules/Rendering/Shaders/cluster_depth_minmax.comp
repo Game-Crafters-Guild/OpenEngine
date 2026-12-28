@@ -13,8 +13,8 @@
 //   - asuint(positive float) preserves IEEE-754 sort order, so atomicMin/Max
 //     on the bit pattern gives correct min/max of the floats.
 //   - A tile that shows sky (a pixel at depth 0.0) reports kTileNoFarBound. A draw
-//     after this copy (a transparent, grass that writes its depth in the colour pass,
-//     an object that occlusion phase B recovers) can stand over that sky at any depth.
+//     after this copy (a transparent, grass that writes its depth in the colour pass) can stand over
+//     that sky at any depth.
 
 // One workgroup per 32x32 screen tile, GE_DEPTH_MINMAX_THREADS x
 // GE_DEPTH_MINMAX_THREADS threads per workgroup, each reading a square block of

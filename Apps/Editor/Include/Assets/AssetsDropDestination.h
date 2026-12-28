@@ -1,5 +1,6 @@
 #pragma once
 
+#include "FileSystem/FileSystem.h"
 #include "UI/Interaction/Types.h"
 
 #include <filesystem>
@@ -34,5 +35,9 @@ AssetsDropDestination FolderTreeDropDestination(AssetsTreeDropRow row, const std
 /// says what is wrong in a sentence; for a file that is in `dest` already it names `dest`.
 UI::Interaction::DropFeedback CanPlaceAssetPathsIn(const AssetPathsDragPayload& payload,
                                                    const std::filesystem::path& dest, bool copy);
+
+/// What a drop makes of a link. A copy is a file of its own, so an edit of the copy leaves the original as it is. A
+/// move takes the link itself.
+FileSystem::Links LinksInDrop(bool copy);
 
 } // namespace GameEngine::Editor

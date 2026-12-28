@@ -66,6 +66,13 @@ void Foldout::SetTitle(const std::string& title)
     MarkDirty(LayoutDirty | VisualDirty);
 }
 
+void Foldout::SetTitleTooltip(const std::string& tooltip)
+{
+    EnsureStructure();
+    if (m_TitleLabel)
+        m_TitleLabel->SetTooltip(tooltip);
+}
+
 void Foldout::SetIconClass(const std::string& iconClass)
 {
     if (!m_IconClass.empty() && m_Icon)
@@ -89,7 +96,7 @@ void Foldout::SetIconClass(const std::string& iconClass)
     MarkDirty(LayoutDirty | VisualDirty);
 }
 
-void Foldout::SetHeaderBadge(const std::string& text, const std::string& tooltip)
+void Foldout::SetHeaderBadge(const std::string& text, const std::string& tooltip, BadgeKind kind)
 {
     EnsureStructure();
     if (!m_Badge)
@@ -104,6 +111,15 @@ void Foldout::SetHeaderBadge(const std::string& text, const std::string& tooltip
     }
     m_Badge->SetText(text);
     m_Badge->SetTooltip(tooltip);
+    m_Badge->RemoveClass("foldout-badge-info");
+    m_Badge->RemoveClass("foldout-badge-success");
+    m_Badge->RemoveClass("foldout-badge-warning");
+    if (kind == BadgeKind::Info)
+        m_Badge->AddClass("foldout-badge-info");
+    else if (kind == BadgeKind::Success)
+        m_Badge->AddClass("foldout-badge-success");
+    else if (kind == BadgeKind::Warning)
+        m_Badge->AddClass("foldout-badge-warning");
     if (text.empty())
     {
         m_Badge->AddClass("hidden");

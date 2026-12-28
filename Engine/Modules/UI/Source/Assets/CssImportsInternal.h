@@ -9,8 +9,8 @@
 
 namespace GameEngine::UI {
 
-/// Absolute, lexically normal, case-folded on Windows; identifies a stylesheet
-/// file for @import cycle detection and stylesheet caches.
+/// Absolute, lexically normal UTF-8 text with '/' separators, ASCII case-folded on Windows;
+/// identifies a stylesheet file for @import cycle detection and stylesheet caches.
 std::string NormalizeStylesheetPathKey(const std::filesystem::path& path);
 
 /// Inlines every @import of @p cssText recursively. Unresolvable, unreadable

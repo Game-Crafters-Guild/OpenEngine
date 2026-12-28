@@ -11,6 +11,7 @@
 #include "Logger/Logger.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "TestTempDir.h"
+#include "Types/PathUtils.h"
 #include <filesystem>
 #include <fstream>
 #include <vector>
@@ -170,7 +171,7 @@ protected:
         scriptsConfig.enableAutoProjectGeneration = false;
         engine->SetScriptsConfig(scriptsConfig);
 
-        std::fprintf(stderr, "[Perf] SetUp: calling Engine::Initialize(assetDirectory=%s)\n", config.AssetDirectory.c_str());
+        std::fprintf(stderr, "[Perf] SetUp: calling Engine::Initialize(assetDirectory=%s)\n", PathToUtf8(config.AssetDirectory).c_str());
         std::fflush(stderr);
         ASSERT_TRUE(engine->Initialize(config)) << "Failed to initialize Engine for performance testing";
         std::fprintf(stderr, "[Perf] SetUp: Engine::Initialize returned\n");

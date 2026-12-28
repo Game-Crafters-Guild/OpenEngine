@@ -20,6 +20,7 @@
 namespace GameEngine::Engine::Renderer
 {
 using ::GameEngine::Rendering::ComputePipelineId;
+using ::GameEngine::Rendering::DescriptorSetDesc;
 using ::GameEngine::Rendering::DescriptorSetLayoutDesc;
 using ::GameEngine::Rendering::GraphicsPipelineId;
 using ::GameEngine::Rendering::RenderingDeviceCapabilities;
@@ -118,7 +119,8 @@ class TemporalAANode final : public IRenderPipelineNode
     // taa_resolve.comp
     ComputePipelineId m_ResolvePipelineId{};
     std::unique_ptr<ShaderMeta> m_ResolveMeta;
-    DescriptorSetLayoutDesc m_ResolveSet0Layout{};
+    // Set 0 of taa_resolve.comp, made where its layout is built, so that a dispatch copies no layout.
+    DescriptorSetDesc m_ResolveSet0{};
 
     // TAAU (render scale < 1): taa_resolve_upscale.comp — a deliberately
     // separate shader so the native path stays byte-identical at scale 1.0 —
@@ -128,7 +130,8 @@ class TemporalAANode final : public IRenderPipelineNode
     // through (downstream display-res consumers bilinear-upscale implicitly).
     ComputePipelineId m_UpscalePipelineId{};
     std::unique_ptr<ShaderMeta> m_UpscaleMeta;
-    DescriptorSetLayoutDesc m_UpscaleSet0Layout{};
+    // Set 0 of taa_resolve_upscale.comp, made where its layout is built.
+    DescriptorSetDesc m_UpscaleSet0{};
     // Shared with the non-temporal crossing (RenderScaleUpscaleNode) so the two
     // paths cannot drift on how display-res depth is reconstituted.
     DepthUpsamplePass m_DepthUpsample;

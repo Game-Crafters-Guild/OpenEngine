@@ -1,9 +1,9 @@
 // What a height-mapped standard material compiles into beyond the march itself: the relief's
 // self-shadow reaching the primary light in both lighting paths, the relief footprint taken at the
-// pixel centre where the device allows it (and a pipeline a validating device accepts), and the
-// Parallax steps debug view.
+// pixel centre where the device allows it (and a pipeline a validating device accepts), the
+// Parallax steps debug view, and the point light shadow slot that every clustered program reads in place.
 //
-// Both are properties of the composed program, so these tests compose and compile the real
+// All are properties of the composed program, so these tests compose and compile the real
 // material through BuildMaterialToShaderPackage and read the fragment SPIR-V. The self-shadow is
 // read by data flow: SurfaceOutput.primaryLightOcclusion exists only in the marching shapes, the
 // surface writes it, and only the lighting reads it, so a fragment that LOADS the member is one
@@ -31,8 +31,10 @@
 #include "Types/StringId.h"
 
 #include "../Modules/Rendering/Tests/ScopedEnvVar.h"
+#include "../Modules/Rendering/Tests/SpirvLocalStructs.h"
 #include "ScopedCompatShaderProfile.h"
 #include "ScopedInterpolationFunctions.h"
+#include "SharedHeadlessDevice.h"
 #include "StagedTestPaths.h"
 
 #include <algorithm>
@@ -319,6 +321,19 @@ TEST_F(ParallaxShadingComposition, TheCompatArmComposesBothLightingPaths)
     ExpectEveryShadingKeyShadowsThePrimaryLight(kSingleLightColour);
 }
 
+// ---- The point light shadow slot ------------------------------------------------------------------
+
+TEST_F(ParallaxShadingComposition, TheClusteredPathReadsAPointShadowSlotInPlace)
+{
+    // The slot holds six face matrices and a pixel takes one by a run-time index. A local copy of the slot
+    // makes the driver keep all six in registers, in every lit program.
+    const MaterialDocument flat = StandardDocument(false);
+    const Rendering::Tests::LocalStructs slots = Rendering::Tests::ReadLocalStructs(
+        Fragment(flat, kClusteredColour, VertexAttributeFlags::StandardMesh), "PointShadowSlot");
+    EXPECT_TRUE(slots.Declared) << "the clustered path has no point shadow slot";
+    EXPECT_EQ(slots.Locals, 0u);
+}
+
 // ---- The relief footprint -----------------------------------------------------------------------
 
 TEST_F(ParallaxShadingComposition, TheFootprintIsTakenAtThePixelCentreWhereSurfaceInputsAreCentroid)
@@ -455,8 +470,8 @@ TEST(ParallaxPipelineOnAValidatingDevice, TheCentroidParallaxColourPipelineDecla
     desc.preferredAPI = GraphicsAPI::Vulkan;
     desc.enableDynamicRendering = true;
     desc.enableDebugLayer = true;
-    std::unique_ptr<IDevice> device = DeviceFactory::CreateDevice(desc);
-    if (!device || !device->Initialize(desc))
+    std::unique_ptr<IDevice> device = CreateTestDevice(desc);
+    if (!device)
         GTEST_SKIP() << "No Vulkan device available";
     if (!device->GetValidationStats().Enabled)
     {
@@ -482,8 +497,8 @@ TEST(ParallaxPipelineOnAMetalDevice, TheCentroidParallaxColourPipelineBuildsWith
     DeviceDesc desc{};
     desc.preferredAPI = GraphicsAPI::Metal;
     desc.enableSwapchain = false;
-    std::unique_ptr<IDevice> device = DeviceFactory::CreateDevice(desc);
-    if (!device || !device->Initialize(desc) || device->GetAPI() != GraphicsAPI::Metal)
+    std::unique_ptr<IDevice> device = CreateTestDevice(desc);
+    if (!device || device->GetAPI() != GraphicsAPI::Metal)
         GTEST_SKIP() << "No Metal device available";
     if (!device->GetCapabilities().supportsInterpolationFunctions)
     {

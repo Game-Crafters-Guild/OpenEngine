@@ -1,6 +1,5 @@
 // The engine module's C ABI as the facade calls it: the contract the WebLibrary target's
-// `extern "C"` exports and its JavaScript binding implement (design: workbench
-// designs/web/web-api.md section 3.1).
+// `extern "C"` exports and its JavaScript binding implement.
 //
 // Shapes:
 // - Entities are the engine's EntityHandle as its 64-bit Bits() value (the index in the low 32
@@ -176,7 +175,7 @@ export interface Abi {
     /**
      * The clip names of the animated model `entity` (the root scene.load returned for a skinned
      * model with clips) as a JSON array of strings in the model's order; null (0) on failure. The
-     * Animator component is not reflected, so animation has these three calls of its own.
+     * Animator component is not reflected, so animation has these four calls of its own.
      */
     ge_animation_clips(entity: EntityId): Ptr;
     /**
@@ -188,6 +187,11 @@ export interface Abi {
     ge_animation_play(entity: EntityId, clipName: Ptr, speed: number): number;
     /** Holds the animated model at its current pose; the next tick applies it. */
     ge_animation_pause(entity: EntityId): number;
+    /**
+     * Writes to `outSeconds` (one float32) the clip time in seconds that the animated model plays
+     * now. Fails when no part of the model plays a clip yet.
+     */
+    ge_animation_time(entity: EntityId, outSeconds: Ptr): number;
 
     /** The live registry as JSON (ReflectionJson), editor-only components left out. */
     ge_reflection_json(): Ptr;
@@ -199,7 +203,7 @@ export interface Abi {
 export type FieldKind =
     | 'Unknown' | 'Bool' | 'Int8' | 'Int16' | 'Int32' | 'Int64' | 'UInt8' | 'UInt16' | 'UInt32' | 'UInt64'
     | 'Float' | 'Double' | 'Vec2' | 'Vec3' | 'Vec4' | 'Quat' | 'Mat4' | 'Color' | 'AssetGuid'
-    | 'EntityHandle' | 'String' | 'Bytes' | 'WorldPosition';
+    | 'EntityHandle' | 'String' | 'Bytes' | 'WorldPosition' | 'Text';
 
 /**
  * ge_reflection_json's document: the live registry. Its components and fields are the ones the

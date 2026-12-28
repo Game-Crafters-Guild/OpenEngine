@@ -3,15 +3,21 @@
 #include "Assets/MaterialAsset.h"
 #include "Core/Application.h"
 #include "Core/Engine.h"
+#include "Editor/DragDropPayloads.h"
 #include "Editor/Materials/MaterialFile.h"
 #include "Editor/Materials/MaterialFileReadQueueForTests.h"
+#include "Engine/Rendering/MaterialCompiler.h"
 #include "FileSystem/FileReadQueue.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Inspectors/MaterialInspector.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Logger/CallbackSink.h"
 #include "Logger/Logger.h"
+#include "Rendering/ShaderGraph/SgTypes.h"
 #include "ScopedFileRangeHold.h"
+#include "ScopedNewFilesDenied.h"
 #include "TestTempDir.h"
+#include "Types/PathUtils.h"
 #include "UI/AssetField.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/Dropdown.h"
@@ -23,6 +29,7 @@
 #include "UI/UIManager.h"
 #include "UI/UiDispatcher.h"
 #include "UIElementSearch.h"
+#include "UndoRedo/History/HistoryValueFormatter.h"
 #include "UndoRedo/UndoRedoService.h"
 
 #include <algorithm>
@@ -38,6 +45,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <variant>
 #include <vector>
 
 #ifndef _WIN32
@@ -121,12 +129,50 @@ UIElement* FindLabeledRow(UIElement& root, const std::string& labelText)
     return nullptr;
 }
 
+// The text beside the swatch of the color row `label`. A press on it opens the picker.
+Label* FindColorText(UIElement& root, const std::string& label)
+{
+    UIElement* row = FindLabeledRow(root, label);
+    UIElement* field = row && row->GetChildren().size() > 1 ? row->GetChildren()[1].get() : nullptr;
+    return field ? FindFirst<Label>(*field) : nullptr;
+}
+
+void PressColorText(UIElement& root, const std::string& label)
+{
+    Label* text = FindColorText(root, label);
+    ASSERT_NE(text, nullptr);
+    UIEvent press{};
+    press.Id = kEventMouseDown;
+    text->DispatchEvent(press);
+}
+
+// 0xFF336699 as the material file holds it.
+void ExpectPickedBaseColor(const std::string& file)
+{
+    const nlohmann::json saved = nlohmann::json::parse(file).at("properties").at("baseColor");
+    ASSERT_EQ(saved.size(), 4u);
+    EXPECT_NEAR(saved[0].get<float>(), 0.2f, 0.001f);
+    EXPECT_NEAR(saved[1].get<float>(), 0.4f, 0.001f);
+    EXPECT_NEAR(saved[2].get<float>(), 0.6f, 0.001f);
+}
+
 AssetField* FindAssetField(UIElement& root, const GUID& value)
 {
     if (auto* field = dynamic_cast<AssetField*>(&root); field && field->GetValue() == value)
         return field;
     for (const auto& child : root.GetChildren())
         if (auto* field = FindAssetField(*child, value))
+            return field;
+    return nullptr;
+}
+
+// The asset field that shows the albedo map `text`, or null.
+AssetField* FindFieldShowing(UIElement& root, const std::string& text)
+{
+    if (auto* field = dynamic_cast<AssetField*>(&root); field && EditorTesting::FindLabel(*field, text))
+        return field;
+    for (const auto& child : root.GetChildren())
+        if (auto* field = FindFieldShowing(*child, text))
             return field;
     return nullptr;
 }
@@ -160,12 +206,13 @@ std::string Replaced(std::string text, const std::string& from, const std::strin
     return text;
 }
 
-// Counts the error lines that hold `needle`. The logger owns the sink; only the callback is
-// unregistered.
+// Counts the lines of `level` (by default errors) that hold `needle`. The logger owns the sink; only the callback
+// is unregistered.
 class ErrorLineCounter
 {
   public:
-    explicit ErrorLineCounter(std::string needle) : m_Needle(std::move(needle))
+    explicit ErrorLineCounter(std::string needle, Logger::LogLevel level = Logger::LogLevel::Error)
+        : m_Needle(std::move(needle)), m_Level(level)
     {
         Logger::Log::Initialize({Logger::LogLevel::Debug, false});
         auto sink = std::make_unique<Logger::CallbackSink>();
@@ -184,11 +231,12 @@ class ErrorLineCounter
   private:
     void Count(const Logger::LogMessage& message)
     {
-        if (message.Level == Logger::LogLevel::Error && message.Message.find(m_Needle) != std::string::npos)
+        if (message.Level == m_Level && message.Message.find(m_Needle) != std::string::npos)
             ++m_Count;
     }
 
     std::string m_Needle;
+    Logger::LogLevel m_Level = Logger::LogLevel::Error;
     Logger::CallbackSink* m_Sink = nullptr;
     std::uint64_t m_CallbackId = 0;
     std::atomic<int> m_Count{0};
@@ -224,6 +272,8 @@ protected:
     {
         m_Root.RemoveAllChildren();
         m_History.Clear();
+        for (const GUID& guid : m_Registered)
+            EngineCore::GetInstance().GetAssetManager().GetRegistry().UnregisterAsset(guid);
         m_Material.reset();
         std::error_code error;
         std::filesystem::permissions(
@@ -238,6 +288,19 @@ protected:
         BuildMaterialInspectorUI(&m_Root, m_Material.get(), {}, {}, &m_History);
     }
 
+    // The project knows the material file at `path` as the asset `guid`.
+    void Register(const std::filesystem::path& path, const GUID& guid)
+    {
+        AssetMetadata metadata{};
+        metadata.Guid = guid;
+        metadata.Type = AssetType::Material;
+        metadata.Name = path.stem().string();
+        metadata.Extension = path.extension().string();
+        metadata.Path = path;
+        ASSERT_TRUE(EngineCore::GetInstance().GetAssetManager().GetRegistry().RegisterAssetMetadata(metadata));
+        m_Registered.push_back(guid);
+    }
+
     void WriteFile(const std::string& text) const
     {
         std::ofstream output(m_Path, std::ios::binary);
@@ -248,6 +311,7 @@ protected:
     void LoadFile(const std::string& text)
     {
         WriteFile(text);
+        const AssetManager::ScopedThreadAssetManager loading(&EngineCore::GetInstance().GetAssetManager());
         (void)m_Material->Reload();
         Build();
     }
@@ -310,6 +374,7 @@ protected:
     }
 
     std::filesystem::path m_Path;
+    std::vector<GUID> m_Registered;
     std::unique_ptr<MaterialAsset> m_Material;
     Editor::UndoRedoService m_History;
     UIElement m_Root;
@@ -561,6 +626,54 @@ TEST_F(MaterialInspectorSaveTests, ChangeOnDiskBeforeTheReloadStays)
 
     EXPECT_EQ(errors.Lines(), 0);
     EXPECT_EQ(ReadFile(), Replaced(newer, "\"roughness\": 0.5", "\"roughness\": 0.25"));
+}
+
+// The save of a material graph writes its value into the text that the file has now, not into the one that is loaded.
+TEST_F(MaterialInspectorSaveTests, AGraphSaveKeepsAChangeOfTheMaterialFileThatIsNotLoaded)
+{
+    const TestUtils::ScopedTempDir folder{TestUtils::MakeUniqueTempDirectory("ge_material_graph_save")};
+    const std::filesystem::path graph = folder.Path() / "Surface.graph";
+    std::ofstream(graph, std::ios::binary) << "{}";
+    std::filesystem::remove(m_Path);
+    m_Path = folder.Path() / "Bark.material";
+    const std::string loaded = Replaced(kAuthoredFile, "\"doubleSided\": true,",
+                                        "\"doubleSided\": true, \"surfaceGraph\": \"Surface.graph\",");
+    WriteFile(loaded);
+    AssetManager assets;
+    ASSERT_TRUE(assets.Initialize(folder.Path()));
+    ASSERT_TRUE(assets.GetRegistry().RegisterAsset(m_Path));
+    const GUID guid = assets.GetRegistry().GetAssetGUID(m_Path);
+    assets.RegisterLoadedAsset(guid, MakeShared<MaterialAsset>(guid, m_Path));
+    ASSERT_EQ(assets.ReloadAssetNow(guid), ReloadOutcome::Reloaded);
+
+    const std::string pulled = Replaced(loaded, "\"specularIor\": 1.45", "\"specularIor\": 1.6");
+    WriteFile(pulled);
+    ShaderGraph::SgGraphProperty roughness;
+    roughness.Name = "Roughness";
+    roughness.Type = "float";
+    roughness.DefaultValue = "0.25";
+    roughness.IsPublic = true;
+    const std::vector<ShaderGraph::SgGraphProperty> properties{roughness};
+    Engine::Renderer::MaterialCompiler compiler(assets);
+    const std::vector<GUID> updated = compiler.SyncMaterialDocumentsFromShaderGraph(
+        graph, &Editor::MaterialRows::WriteMaterialEdit, &properties);
+    EXPECT_EQ(updated, std::vector<GUID>{guid});
+
+    EXPECT_EQ(ReadFile(), Replaced(pulled, "\"roughness\": 0.5", "\"roughness\": 0.25"));
+    assets.Shutdown();
+}
+
+// The project knows the file as this material. A pull changes a value, and the edit of another value keeps it.
+TEST_F(MaterialInspectorSaveTests, AnEditAfterAPullOfTheSameMaterialKeepsBothChanges)
+{
+    ASSERT_NO_FATAL_FAILURE(Register(m_Path, m_Material->GetGUID()));
+    const std::string pulled = Replaced(kAuthoredFile, "\"specularIor\": 1.45", "\"specularIor\": 1.6");
+    WriteFile(pulled);
+
+    CommitRow("Roughness", 0.25f);
+
+    EXPECT_EQ(ReadFile(), Replaced(pulled, "\"roughness\": 0.5", "\"roughness\": 0.25"));
+    EXPECT_EQ(m_History.GetUndoCount(), 1u);
 }
 
 TEST_F(MaterialInspectorSaveTests, KeyChangedOnDiskAndByTheEditTakesTheEdit)
@@ -852,18 +965,16 @@ TEST_F(MaterialInspectorSaveTests, RedoWhoseWriteFailsKeepsTheFileAndTheStepUndo
     EXPECT_EQ(errors.Lines(), 1) << "the failed redo left no error that names the file";
 }
 
-// Another program holds the existing .material, so it can be neither written past its end nor replaced:
-// Convert keeps its bytes, does not show it as the new asset, and logs one error that names it.
-TEST_F(MaterialInspectorSaveTests, ConvertWhoseWriteFailsKeepsTheFileAndShowsNoAsset)
+#endif
+
+// A folder that refuses new files: Convert writes nothing, does not show a new asset, and logs one error that names
+// the file.
+TEST_F(MaterialInspectorSaveTests, ConvertWhoseWriteFailsShowsNoAsset)
 {
     const TestUtils::ScopedTempDir dir{TestUtils::MakeUniqueTempDirectory("ge_material_convert")};
     const std::filesystem::path source = dir.Path() / "imported.mtlx";
     const std::filesystem::path converted = dir.Path() / "imported.material";
-    const std::string existing = "{ \"schemaVersion\": 3 }\n";
-    {
-        std::ofstream(source, std::ios::binary) << kMaterialXFile;
-        std::ofstream(converted, std::ios::binary) << existing;
-    }
+    std::ofstream(source, std::ios::binary) << kMaterialXFile;
     MaterialAsset imported(GUID::Generate(), source);
     ASSERT_TRUE(imported.Load());
     std::vector<std::filesystem::path> shown;
@@ -873,21 +984,221 @@ TEST_F(MaterialInspectorSaveTests, ConvertWhoseWriteFailsKeepsTheFileAndShowsNoA
     Button* convert = FindButton(root, "Convert to .material (editable copy)");
     ASSERT_NE(convert, nullptr) << "the inspector shows no Convert button for the MaterialX material";
     {
-        const TestUtils::ScopedFileRangeHold hold(converted, existing.size());
-        ASSERT_TRUE(hold.IsHeld());
+        const ScopedNewFilesDenied denied(dir.Path());
+        ASSERT_TRUE(denied.IsDenied());
         const ErrorLineCounter errors(converted.filename().string());
 
         SendClick(*convert);
 
-        std::ifstream input(converted, std::ios::binary);
-        EXPECT_EQ(std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()), existing)
-            << "the failed convert changed the file";
+        EXPECT_FALSE(std::filesystem::exists(converted)) << "the failed convert left a file";
         EXPECT_TRUE(shown.empty()) << "the failed convert showed the file as the new asset";
         EXPECT_EQ(errors.Lines(), 1) << "the failed convert left no error that names the file";
     }
     root.RemoveAllChildren();
 }
-#endif
+
+// A .material that a convert made before and the author then edited: a second Convert keeps its bytes, shows it,
+// and says that deleting it gives a fresh copy.
+TEST_F(MaterialInspectorSaveTests, ConvertAgainKeepsTheEditedFileAndShowsIt)
+{
+    const TestUtils::ScopedTempDir dir{TestUtils::MakeUniqueTempDirectory("ge_material_convert_again")};
+    const std::filesystem::path source = dir.Path() / "imported.mtlx";
+    const std::filesystem::path converted = dir.Path() / "imported.material";
+    std::ofstream(source, std::ios::binary) << kMaterialXFile;
+    std::ofstream(converted, std::ios::binary) << kAuthoredFile;
+    MaterialAsset imported(GUID::Generate(), source);
+    ASSERT_TRUE(imported.Load());
+    std::vector<std::filesystem::path> shown;
+    UIElement root;
+    BuildMaterialInspectorUI(&root, &imported, {},
+                             [&shown](const std::filesystem::path& path) { shown.push_back(path); });
+    Button* convert = FindButton(root, "Convert to .material (editable copy)");
+    ASSERT_NE(convert, nullptr) << "the inspector shows no Convert button for the MaterialX material";
+    const ErrorLineCounter notice("Delete it, then convert again", Logger::LogLevel::Warning);
+
+    SendClick(*convert);
+
+    std::ifstream input(converted, std::ios::binary);
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()), kAuthoredFile)
+        << "the convert wrote over the author's file";
+    EXPECT_EQ(shown, std::vector<std::filesystem::path>{converted}) << "the convert did not show the existing file";
+    EXPECT_EQ(notice.Lines(), 1) << "no line says that the file is there and how to get a fresh copy";
+    root.RemoveAllChildren();
+}
+
+// A material whose file names its albedo map by the path only, and the picture at that path in the project.
+class MaterialTexturePathSaveTests : public MaterialInspectorSaveTests
+{
+protected:
+    void SetUp() override
+    {
+        MaterialInspectorSaveTests::SetUp();
+        m_Folder = "PathOnly" + GUID::Generate().ToString();
+        std::filesystem::create_directories(Assets().GetAssetRoot() / m_Folder);
+        std::ofstream(Assets().GetAssetRoot() / m_Folder / "bark.png", std::ios::binary) << "a picture";
+    }
+
+    void TearDown() override
+    {
+        MaterialInspectorSaveTests::TearDown();
+        Assets().GetRegistry().UnregisterAsset(TextureGuid());
+        std::error_code error;
+        std::filesystem::remove_all(Assets().GetAssetRoot() / m_Folder, error);
+    }
+
+    static AssetManager& Assets() { return EngineCore::GetInstance().GetAssetManager(); }
+
+    GUID TextureGuid() const
+    {
+        return Assets().GetRegistry().GetAssetGUID(Assets().GetAssetRoot() / m_Folder / "bark.png");
+    }
+
+    // The authored file with `reference`, JSON text, as its albedo map.
+    static std::string FileWith(const std::string& reference)
+    {
+        return Replaced(kAuthoredFile, std::string("\"") + kAlbedoGuid + "\"", reference);
+    }
+
+    std::string PathOf(const std::string& file) const { return "\"" + m_Folder + "/" + file + "\""; }
+
+    std::string m_Folder;
+};
+
+// The next save of the material writes the GUID beside the path, so a later rename of the picture keeps the
+// reference. The rest of the file stays, and Undo brings back the author's text.
+TEST_F(MaterialTexturePathSaveTests, AnEditOfAnotherValueWritesTheGuidBesideThePath)
+{
+    for (const std::string& reference : {"{ \"path\": " + PathOf("bark.png") + " }", PathOf("bark.png")})
+    {
+        SCOPED_TRACE(reference);
+        const std::string authored = FileWith(reference);
+        LoadFile(authored);
+        ASSERT_FALSE(TextureGuid().IsNull());
+        ASSERT_NE(FindAssetField(m_Root, TextureGuid()), nullptr) << "the slot does not show its texture";
+
+        CommitRow("Roughness", 0.6f);
+
+        const nlohmann::json saved = nlohmann::json::parse(ReadFile());
+        EXPECT_EQ(saved.at("textures").at("albedoMap"),
+                  nlohmann::json({{"guid", TextureGuid().ToString()}, {"path", m_Folder + "/bark.png"}}));
+        nlohmann::json expected = nlohmann::json::parse(authored);
+        expected["properties"]["roughness"] = saved.at("properties").at("roughness");
+        expected["textures"] = saved.at("textures");
+        EXPECT_EQ(saved, expected) << "the save changed another value";
+        EXPECT_EQ(m_Material->GetDocument().textures.at("albedoMap"), TextureGuid().ToString())
+            << "the reload after the save lost the texture";
+
+        m_History.Undo();
+        EXPECT_EQ(ReadFile(), authored);
+        EXPECT_EQ(m_Material->GetDocument().textures.at("albedoMap"), TextureGuid().ToString())
+            << "the reload after the undo lost the texture";
+    }
+}
+
+TEST_F(MaterialTexturePathSaveTests, AnEditOfTheSlotKeepsThePath)
+{
+    for (const std::string& file : {std::string("bark.png"), std::string("lost.png")})
+        for (const std::string& reference : {"{ \"path\": " + PathOf(file) + " }", PathOf(file)})
+        {
+            SCOPED_TRACE(reference);
+            LoadFile(FileWith(reference));
+            MaterialDocument edited = m_Material->GetDocument();
+            edited.textureTransforms["albedoMap"] = {2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 3.0f, 0.0f, 0.0f};
+
+            ASSERT_TRUE(Editor::MaterialRows::WriteMaterialEdit(*m_Material, edited));
+
+            const nlohmann::json saved = nlohmann::json::parse(ReadFile()).at("textures").at("albedoMap");
+            ASSERT_TRUE(saved.is_object()) << saved.dump();
+            EXPECT_EQ(saved.at("path"), m_Folder + "/" + file) << saved.dump();
+            EXPECT_EQ(saved.at("tiling"), nlohmann::json({2.0, 3.0})) << saved.dump();
+            EXPECT_EQ(saved.contains("guid"), file == "bark.png") << saved.dump();
+        }
+}
+
+TEST_F(MaterialTexturePathSaveTests, ANewTextureInTheSlotTakesItsOwnPath)
+{
+    const std::filesystem::path oak = Assets().GetAssetRoot() / m_Folder / "oak.png";
+    std::ofstream(oak, std::ios::binary) << "another picture";
+    LoadFile(FileWith("{ \"path\": " + PathOf("bark.png") + " }"));
+    AssetField* field = FindAssetField(m_Root, TextureGuid());
+    ASSERT_NE(field, nullptr);
+
+    UI::Interaction::DropRequest drop{};
+    drop.payload = UI::Interaction::DragPayload::Create(Editor::AssetPathsDragPayload{{oak}, {}, false});
+    field->PerformDrop(drop);
+    m_History.CommitPendingEdit();
+
+    const std::string oakGuid = Assets().GetRegistry().GetAssetGUID(oak).ToString();
+    EXPECT_EQ(nlohmann::json::parse(ReadFile()).at("textures").at("albedoMap"),
+              nlohmann::json({{"guid", oakGuid}, {"path", m_Folder + "/oak.png"}}));
+    Assets().GetRegistry().UnregisterAsset(GUID(oakGuid));
+}
+
+TEST_F(MaterialTexturePathSaveTests, APathWithoutAFileStaysAndShowsAsMissingUntilItIsCleared)
+{
+    for (const std::string& reference : {"{ \"path\": " + PathOf("lost.png") + " }", PathOf("lost.png")})
+    {
+        SCOPED_TRACE(reference);
+        const std::string authored = FileWith(reference);
+        LoadFile(authored);
+        CommitRow("Roughness", 0.6f);
+        const std::string saved = Replaced(authored, "\"roughness\": 0.5", "\"roughness\": 0.6");
+        EXPECT_EQ(ReadFile(), saved);
+
+        Build();
+        AssetField* field = FindFieldShowing(m_Root, "Missing asset");
+        ASSERT_NE(field, nullptr) << "the slot reads as empty";
+        field->Clear();
+        m_History.CommitPendingEdit();
+        EXPECT_EQ(ReadFile(), Replaced(saved, reference, "null"));
+
+        m_History.Undo();
+        EXPECT_EQ(ReadFile(), saved);
+    }
+}
+
+// The file got another path in a text editor, and the editor has not loaded it yet. The GUID of the old path does
+// not belong beside the new one.
+TEST_F(MaterialTexturePathSaveTests, APathChangedOnDiskTakesNoGuidOfTheOldPath)
+{
+    LoadFile(FileWith("{ \"path\": " + PathOf("bark.png") + " }"));
+    WriteFile(FileWith("{ \"path\": " + PathOf("oak.png") + " }"));
+
+    CommitRow("Roughness", 0.6f);
+
+    EXPECT_EQ(nlohmann::json::parse(ReadFile()).at("textures").at("albedoMap"),
+              nlohmann::json({{"path", m_Folder + "/oak.png"}}));
+}
+
+// The GUID that a save writes beside the path names the same texture, so the step's title and details leave it out.
+TEST_F(MaterialTexturePathSaveTests, TheHistoryNamesOnlyTheEditedValue)
+{
+    LoadFile(FileWith("{ \"path\": " + PathOf("bark.png") + " }"));
+    std::vector<std::uint8_t> before;
+    ASSERT_TRUE(Editor::MaterialRows::ReadMaterialFileSnapshot(m_Path, before));
+    CommitRow("Roughness", 0.6f);
+    std::vector<std::uint8_t> after;
+    ASSERT_TRUE(Editor::MaterialRows::ReadMaterialFileSnapshot(m_Path, after));
+    ASSERT_NE(ReadFile().find(TextureGuid().ToString()), std::string::npos) << "the save wrote no GUID";
+
+    EXPECT_EQ(Editor::HistoryValueFormatter::ChangedMaterialFields(before, after, m_Path),
+              std::vector<std::string>{"Roughness"});
+}
+
+TEST_F(MaterialTexturePathSaveTests, AMaterialXFileKeepsItsTextureAfterAnEdit)
+{
+    const std::filesystem::path path = Assets().GetAssetRoot() / m_Folder / "Imported.mtlx";
+    std::ofstream(path, std::ios::binary) << R"(<materialx version="1.39">
+      <image name="base" type="color3"><input name="file" type="filename" value="bark.png"/></image>
+      <open_pbr_surface name="M" type="surfaceshader">
+        <input name="base_color" type="color3" nodename="base"/>
+      </open_pbr_surface></materialx>)";
+    // The scan of the project registers the picture before a user can edit the material.
+    ASSERT_TRUE(Assets().GetRegistry().RegisterAssetByPath(path.parent_path() / "bark.png").IsOk());
+    MaterialAsset material(GUID::Generate(), path);
+    Editor::MaterialRows::ReloadMaterial(material);
+    EXPECT_EQ(material.GetDocument().textures.at("albedoMap"), TextureGuid().ToString());
+}
 
 // A class a test sets on a control before an action: a rebuild replaces the control, and the new one lacks it.
 constexpr const char* kWatchedClass = "test-watched";
@@ -925,7 +1236,10 @@ protected:
         auto root = std::make_unique<UIElement>();
         UIElement* raw = root.get();
         m_Host->AddChild(std::move(root));
-        BuildMaterialInspectorUI(raw, &material, {}, {}, &m_History, /*inlineEmbed=*/true);
+        BuildMaterialInspectorUI(
+            raw, &material,
+            [this](std::uint32_t, float, ColorPickerCallbacks callbacks) { m_Picker = std::move(callbacks); }, {},
+            &m_History, /*inlineEmbed=*/true);
         return raw;
     }
 
@@ -957,6 +1271,7 @@ protected:
         return *m_Other;
     }
 
+    std::optional<ColorPickerCallbacks> m_Picker;
     std::unique_ptr<UIManager> m_Ui;
     UIElement* m_Host = nullptr;
     UIElement* m_InlineRoot = nullptr;
@@ -1045,6 +1360,57 @@ TEST_F(MaterialInspectorInlineTests, UndoAfterTheInspectorIsGoneRestoresTheFile)
     EXPECT_TRUE(m_Host->GetChildren().empty());
 }
 
+// A person opens the color of the material, selects another object and this one again, and then applies the color.
+TEST_F(MaterialInspectorInlineTests, ApplyAfterAnotherSelectionWritesTheFileAndShowsInTheNextInspector)
+{
+    ASSERT_NO_FATAL_FAILURE(PressColorText(*m_InlineRoot, "Base Color"));
+    ASSERT_TRUE(m_Picker.has_value());
+    // The next inspector is built first: it must not get the memory of the one that goes.
+    UIElement* next = AddInspector(*m_Material);
+    RemoveInspector(m_InlineRoot);
+    m_InlineRoot = next;
+
+    m_Picker->onValueChanging(0xFF336699u, 1.0f);
+    m_Picker->onApply(0xFF336699u, 1.0f);
+    Settle();
+
+    ASSERT_NO_FATAL_FAILURE(ExpectPickedBaseColor(ReadFile()));
+    EXPECT_EQ(FindColorText(*m_InlineRoot, "Base Color")->GetText(), "(0.20, 0.40, 0.60, 1.00)");
+}
+
+// A pick that is not saved leaves no preview behind.
+TEST_F(MaterialInspectorInlineTests, ARefusedPickTakesItsPreviewBack)
+{
+    ASSERT_NO_FATAL_FAILURE(PressColorText(*m_InlineRoot, "Base Color"));
+    ASSERT_TRUE(m_Picker.has_value());
+    const std::string before = FindColorText(*m_InlineRoot, "Base Color")->GetText();
+    m_Material->Unload();
+    m_Picker->onValueChanging(0xFF336699u, 1.0f);
+    ASSERT_EQ(FindColorText(*m_InlineRoot, "Base Color")->GetText(), "(0.20, 0.40, 0.60, 1.00)");
+
+    m_Picker->onApply(0xFF336699u, 1.0f);
+    Settle();
+    EXPECT_EQ(FindColorText(*m_InlineRoot, "Base Color")->GetText(), before);
+    EXPECT_EQ(ReadFile(), kAuthoredFile);
+}
+
+// A color pick builds the inspector again. The next edit in it is still an undo step.
+TEST_F(MaterialInspectorInlineTests, AnEditAfterAColorPickIsAnUndoStep)
+{
+    ASSERT_NO_FATAL_FAILURE(PressColorText(*m_InlineRoot, "Base Color"));
+    ASSERT_TRUE(m_Picker.has_value());
+    m_Picker->onApply(0xFF336699u, 1.0f);
+    Settle();
+    ASSERT_EQ(FindColorText(*m_InlineRoot, "Base Color")->GetText(), "(0.20, 0.40, 0.60, 1.00)");
+    const std::string picked = ReadFile();
+
+    RowDropdown(*m_InlineRoot, "Blend")->SetSelectedValue("Additive");
+    Settle();
+    ASSERT_EQ(m_History.GetUndoCount(), 2u) << "the pick is the first step";
+    m_History.Undo();
+    EXPECT_EQ(ReadFile(), picked);
+}
+
 TEST_F(MaterialInspectorInlineTests, UndoRebuildsOnlyTheInspectorsOfItsMaterial)
 {
     UIElement* other = AddInspector(OtherMaterial());
@@ -1067,8 +1433,7 @@ TEST_F(MaterialInspectorInlineTests, UndoRebuildsOnlyTheInspectorsOfItsMaterial)
     EXPECT_TRUE(otherFieldAfter->HasClass(kWatchedClass)) << "the other material's inspector was rebuilt";
 }
 
-// A material that the asset manager loads from a registered folder: its name keeps the file's spelling
-// while its path, a lookup key, is folded to lower case.
+// A material that the asset manager loads from a registered folder.
 class MaterialStepTitleTests : public ::testing::Test
 {
 protected:
@@ -1116,6 +1481,237 @@ protected:
 
 std::filesystem::path MaterialStepTitleTests::s_Root;
 
+// Another program is halfway through its write of an imported material when the editor reloads it, and the person
+// edits a row meanwhile. The edit must not put a new material file in the place of the import.
+TEST_F(MaterialInspectorSaveTests, AnEditAfterAFailedReloadKeepsAnImportedFile)
+{
+    const TestUtils::ScopedTempDir dir{TestUtils::MakeUniqueTempDirectory("ge_material_failed_reload")};
+    const std::filesystem::path path = dir.Path() / "imported.mtlx";
+    const auto write = [&path](const std::string& text) { std::ofstream(path, std::ios::binary) << text; };
+    write(kMaterialXFile);
+    MaterialAsset imported(GUID::Generate(), path);
+    ASSERT_TRUE(imported.Load());
+    UIElement root;
+    BuildMaterialInspectorUI(&root, &imported, {}, {}, &m_History);
+    UIElement* row = FindRow(root, "Roughness");
+    ASSERT_NE(row, nullptr);
+    auto* roughness = FindFirst<FloatField>(*row);
+    ASSERT_NE(roughness, nullptr);
+
+    const std::string half = std::string(kMaterialXFile).substr(0, 120);
+    write(half);
+    ASSERT_EQ(imported.Reload(), ReloadOutcome::Failed);
+    roughness->SetValueWithoutNotify(0.6f);
+    roughness->NotifyValueChanging();
+    roughness->NotifyValueChanged();
+    m_History.CommitPendingEdit();
+
+    String text;
+    ASSERT_TRUE(ReadFileTextShared(path, text));
+    EXPECT_EQ(std::string(text), half) << "the edit wrote over the import";
+    EXPECT_TRUE(imported.GetDocument().shaderLocked) << "the material lost what it had before the reload";
+    EXPECT_TRUE(imported.GetDocument().properties.contains("baseColor"));
+    root.RemoveAllChildren();
+}
+
+// A merge leaves its conflict markers at the top of a material that has an undo step. Neither the next edit nor Undo
+// takes the merge out of the file. Undo keeps the step, so it works when the file is repaired.
+TEST_F(MaterialInspectorSaveTests, AnEditAndAnUndoAfterAFailedReloadKeepAMergedFile)
+{
+    CommitRow("Roughness", 0.6f);
+    const std::string edited = ReadFile();
+    const std::string merged = "<<<<<<< HEAD\n" + edited;
+    std::ofstream(m_Path, std::ios::binary) << merged;
+    ASSERT_EQ(m_Material->Reload(), ReloadOutcome::Failed);
+
+    CommitRow("Roughness", 0.9f);
+    EXPECT_EQ(ReadFile(), merged);
+    EXPECT_FALSE(m_History.Undo());
+    EXPECT_EQ(ReadFile(), merged);
+
+    std::ofstream(m_Path, std::ios::binary) << edited;
+    ASSERT_EQ(m_Material->Reload(), ReloadOutcome::Reloaded);
+    EXPECT_TRUE(m_History.Undo()) << m_History.GetLastError();
+    EXPECT_EQ(ReadFile(), kAuthoredFile);
+}
+
+// A pull changes the file after an edit, and the editor reads it. The undo asks before it takes the pull away, and the
+// redo after Undo Anyway brings the pull back.
+TEST_F(MaterialInspectorSaveTests, AnUndoAsksBeforeItTakesAPullAway)
+{
+    CommitRow("Roughness", 0.6f);
+    const std::string pulled = Replaced(ReadFile(), "\"specularIor\": 1.45", "\"specularIor\": 1.6");
+    std::ofstream(m_Path, std::ios::binary) << pulled;
+    ASSERT_EQ(m_Material->Reload(), ReloadOutcome::Reloaded);
+
+    EXPECT_FALSE(m_History.Undo());
+    EXPECT_EQ(ReadFile(), pulled);
+    EXPECT_EQ(m_History.GetUndoCount(), 1u);
+    ASSERT_TRUE(m_History.GetRefusal());
+    const Editor::UndoRedoService::ReplayRefusal refusal = *m_History.GetRefusal();
+    EXPECT_NE(refusal.Text.find(m_Path.filename().string()), std::string::npos) << refusal.Text;
+
+    EXPECT_TRUE(m_History.ReplayAnyway(refusal)) << m_History.GetLastError();
+    EXPECT_EQ(ReadFile(), kAuthoredFile);
+    EXPECT_TRUE(m_History.Redo()) << m_History.GetLastError();
+    EXPECT_EQ(ReadFile(), pulled);
+}
+
+// The first tiling cell of the inspector.
+FloatField* FindTilingCell(UIElement& root)
+{
+    if (auto* field = dynamic_cast<FloatField*>(&root); field && field->HasClass("material-tiling-cell"))
+        return field;
+    for (const auto& child : root.GetChildren())
+        if (auto* field = FindTilingCell(*child))
+            return field;
+    return nullptr;
+}
+
+// A person types into a tiling cell while a pull changes the file. The step holds only what the cell wrote, so its undo
+// gives the pull back. A pull with conflict markers takes no edit, so there is no step.
+TEST_F(MaterialInspectorSaveTests, AnUndoOfATilingEditKeepsAPullThatCameWhileItWasOpen)
+{
+    for (const bool isMerge : {false, true})
+    {
+        SCOPED_TRACE(isMerge ? "conflict markers" : "a file that loads");
+        LoadFile(kAuthoredFile);
+        FloatField* cell = FindTilingCell(m_Root);
+        ASSERT_NE(cell, nullptr);
+        cell->SetValueWithoutNotify(2.0f);
+        cell->NotifyValueChanging();
+        const std::string pulled = isMerge ? "<<<<<<< HEAD\n" + std::string(kAuthoredFile)
+                                           : Replaced(kAuthoredFile, "\"roughness\": 0.5", "\"roughness\": 0.7");
+        WriteFile(pulled);
+        cell->NotifyValueChanged();
+        EXPECT_EQ(ReadFile() == pulled, isMerge);
+        EXPECT_EQ(m_History.GetUndoCount(), isMerge ? 0u : 1u);
+        m_History.Undo();
+        EXPECT_EQ(ReadFile(), pulled);
+        m_History.Clear();
+    }
+}
+
+// An unlit material, whose load adds no default values that a save would look for in the file.
+constexpr const char* kUnlitFile = R"({
+    "schemaVersion": 3,
+    "materialName": "Sign",
+    "lightingModel": "Unlit",
+    "properties": { "baseColor": [0.8, 0.9, 1.0, 1.0], "glow": 2.5, "speed": 0.25 }
+}
+)";
+
+// Opens the color picker of `material` by its row, in an inspector that is gone when this returns.
+void OpenColorPickerOf(MaterialAsset& material, std::optional<ColorPickerCallbacks>& picker)
+{
+    UIElement root;
+    BuildMaterialInspectorUI(
+        &root, &material,
+        [&picker](std::uint32_t, float, ColorPickerCallbacks callbacks) { picker = std::move(callbacks); }, {}, nullptr,
+        /*inlineEmbed=*/true);
+    ASSERT_NO_FATAL_FAILURE(PressColorText(root, "Base Color"));
+    ASSERT_TRUE(picker.has_value());
+}
+
+std::string TextOf(const std::filesystem::path& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+// An unload empties the material while its picker is open. A pick must not save the empty material over the file.
+TEST_F(MaterialStepTitleTests, APickerKeepsItsMaterialUntilItClosesAndSavesNoEmptyOne)
+{
+    const std::filesystem::path path = s_Root / "sign.material";
+    std::ofstream(path, std::ios::binary) << kUnlitFile;
+    auto material = std::make_shared<MaterialAsset>(GUID::Generate(), path);
+    ASSERT_TRUE(material->Load());
+    const GUID guid = material->GetGUID();
+    AssetManager& assets = EngineCore::GetInstance().GetAssetManager();
+    assets.RegisterLoadedAsset(guid, material);
+    const WeakPtr<MaterialAsset> alive = material;
+    std::optional<ColorPickerCallbacks> picker;
+    ASSERT_NO_FATAL_FAILURE(OpenColorPickerOf(*material, picker));
+    material.reset();
+    assets.UnloadAsset(guid);
+    ASSERT_EQ(assets.GetAsset(guid), nullptr) << "control";
+    ASSERT_FALSE(alive.expired()) << "the picker edits a material that is gone";
+
+    picker->onApply(0xFF336699u, 1.0f);
+    EXPECT_EQ(TextOf(path), kUnlitFile);
+    picker.reset();
+    EXPECT_TRUE(alive.expired()) << "a closed picker holds the material";
+}
+
+// After an unload another object can hold the material, and the inspector shows that one.
+TEST_F(MaterialStepTitleTests, APickEditsTheObjectThatTheEditorHoldsNow)
+{
+    const std::filesystem::path path = s_Root / "twice.material";
+    std::ofstream(path, std::ios::binary) << kUnlitFile;
+    const GUID guid = GUID::Generate();
+    AssetManager& assets = EngineCore::GetInstance().GetAssetManager();
+    auto first = std::make_shared<MaterialAsset>(guid, path);
+    ASSERT_TRUE(first->Load());
+    assets.RegisterLoadedAsset(guid, first);
+    std::optional<ColorPickerCallbacks> picker;
+    ASSERT_NO_FATAL_FAILURE(OpenColorPickerOf(*first, picker));
+    assets.UnloadAsset(guid);
+    auto second = std::make_shared<MaterialAsset>(guid, path);
+    ASSERT_TRUE(second->Load());
+    assets.RegisterLoadedAsset(guid, second);
+    UIManager ui{nullptr};
+    ui.SetRoot(std::make_unique<UIElement>());
+    BuildMaterialInspectorUI(ui.GetRootElement(), second.get(), {}, {}, nullptr, /*inlineEmbed=*/true);
+
+    picker->onApply(0xFF336699u, 1.0f);
+    ui.GetDispatcher()->Drain();
+    EXPECT_NEAR(std::get<std::vector<float>>(second->GetDocument().properties.at("baseColor")).at(1), 0.4f, 0.001f);
+    EXPECT_EQ(FindColorText(*ui.GetRootElement(), "Base Color")->GetText(), "(0.20, 0.40, 0.60, 1.00)");
+    ASSERT_NO_FATAL_FAILURE(ExpectPickedBaseColor(TextOf(path)));
+    nlohmann::json saved = nlohmann::json::parse(TextOf(path));
+    const nlohmann::json before = nlohmann::json::parse(kUnlitFile);
+    saved["properties"]["baseColor"] = before.at("properties").at("baseColor");
+    EXPECT_EQ(saved, before) << "the pick lost another value of the file";
+    assets.UnloadAsset(guid);
+}
+
+// An imported file has no JSON: an empty material over it would lose the whole import. A reload of a half-written file
+// empties the material too, and a deleted file stays deleted.
+TEST_F(MaterialStepTitleTests, APickLeavesTheFileOfAMaterialThatIsNotLoaded)
+{
+    const std::filesystem::path path = s_Root / "imported.mtlx";
+    const auto write = [&path](const std::string& text) { std::ofstream(path, std::ios::binary) << text; };
+    write(kMaterialXFile);
+    MaterialAsset material(GUID::Generate(), path);
+    ASSERT_TRUE(material.Load());
+    ASSERT_TRUE(material.GetDocument().shaderLocked) << "control: an imported material";
+    std::optional<ColorPickerCallbacks> picker;
+    ASSERT_NO_FATAL_FAILURE(OpenColorPickerOf(material, picker));
+    const ErrorLineCounter warnings("is not saved, because the file is not loaded", Logger::LogLevel::Warning);
+
+    material.Unload();
+    picker->onApply(0xFF336699u, 1.0f);
+    EXPECT_EQ(TextOf(path), kMaterialXFile);
+
+    const std::string half = std::string(kMaterialXFile).substr(0, 120);
+    write(half);
+    ASSERT_FALSE(material.Load());
+    picker->onApply(0xFF336699u, 1.0f);
+    EXPECT_EQ(TextOf(path), half);
+
+    std::error_code error;
+    std::filesystem::remove(path, error);
+    material.Unload();
+    picker->onApply(0xFF336699u, 1.0f);
+    EXPECT_FALSE(std::filesystem::exists(path));
+    EXPECT_EQ(warnings.Lines(), 3);
+
+    write(kMaterialXFile);
+    ASSERT_TRUE(material.Load());
+    picker->onApply(0xFF336699u, 1.0f);
+    EXPECT_NE(TextOf(path), kMaterialXFile) << "control: a loaded material takes the pick";
+}
+
 TEST_F(MaterialStepTitleTests, BlendPickStepIsNamedForTheRowWithTheSpelledName)
 {
     const std::filesystem::path path = s_Root / "Mixed_Case_Paint.material";
@@ -1140,8 +1736,6 @@ TEST_F(MaterialStepTitleTests, BlendPickStepIsNamedForTheRowWithTheSpelledName)
     ASSERT_TRUE(*done) << "the material did not load";
     auto* material = dynamic_cast<MaterialAsset*>(loaded->get());
     ASSERT_NE(material, nullptr);
-    ASSERT_EQ(material->GetName(), "Mixed_Case_Paint");
-    ASSERT_NE(material->GetPath().stem().string(), material->GetName()) << "the name and the stem must differ";
 
     Editor::UndoRedoService history;
     UIElement root;

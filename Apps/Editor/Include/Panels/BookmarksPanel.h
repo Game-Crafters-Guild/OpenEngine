@@ -1,19 +1,22 @@
 #pragma once
 
+#include "Events/Event.h"
 #include "UI/Controls/DockPanel.h"
 #include "UI/Interaction/DropTarget.h"
+#include "EditorChangeNotifications.h"
 #include <memory>
 #include <set>
 #include <string>
 #include <vector>
 #include <functional>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 
 namespace GameEngine {
 
-namespace Editor { class UndoRedoService; }
+namespace Editor { class SceneIdScan; class UndoRedoService; }
 
 // Constants for bookmarks persistence (file name and SettingsStore keys).
 // Single place for names used in SaveBookmarks/LoadBookmarks/SaveRowHeight/LoadRowHeight.
@@ -42,7 +45,7 @@ enum class BookmarkType {
 
 struct Bookmark {
     BookmarkType Type;
-    std::string Reference;  // GUID for assets/scenes, "scenePath|entityId" for entities
+    std::string Reference;  // GUID for assets/scenes, "<scene GUID>|<SceneEntityTag>" for entities
     std::string Name;
     std::string IconPath;   // Relative path to icon or icon class name
     int Order = 0;
@@ -51,6 +54,10 @@ struct Bookmark {
         return Type == other.Type && Reference == other.Reference;
     }
 };
+
+/// The file of the asset that `bookmark` names, or the scene file of the entity that it names, spelled as on the disk.
+/// It follows a rename of the file. Empty when the project has no such asset.
+std::filesystem::path FindBookmarkedFile(const Bookmark& bookmark);
 
 class BookmarksPanel : public DockPanel, public UI::Interaction::IDropTarget {
 public:
@@ -110,10 +117,11 @@ public:
     void HandleAssetDrops(const std::vector<std::filesystem::path>& assetPaths);
     /** Add multiple assets at a specific insert index (first at insertIndex, then insertIndex+1, ...). */
     void HandleAssetDrops(const std::vector<std::filesystem::path>& assetPaths, int insertIndex);
-    void HandleEntityDrop(const std::string& scenePath, const std::string& entityId);
+    // Bookmarks entities of the open scene, the first at insertIndex. A notice names the entities that no saved
+    // scene holds yet; they get no bookmark.
+    void AddEntityBookmarks(const std::vector<ECS::EntityHandle>& entities, size_t insertIndex);
     
-    // Refresh bookmarks (reload from disk and rebuild UI)
-    // Call after asset scanning completes to validate bookmarks against updated registry
+    // Reads the bookmarks of the project from disk and rebuilds the rows, at a start and after a project switch.
     void RefreshBookmarks();
     
     // Override to refresh bookmarks on first layout
@@ -131,27 +139,33 @@ private:
     void RebuildBookmarkRows();
     // RebuildBookmarkRows, then marks the list, its scroll view and the panel for relayout.
     void RebuildRowsAndRelayout();
-    void CreateBookmarkRow(size_t index, UIElement* container);
+    // `openEntities` holds the live entities of the open world that the rows name.
+    void CreateBookmarkRow(size_t index, UIElement* container, const Editor::SceneIdScan& openEntities);
     void SetupDragAndDrop(UIElement* row, UIElement* dragHandle, size_t index);
     void SetupDropHandlers(UIElement* container);
     void SaveBookmarks();
     void LoadBookmarks();
+    // Until the startup scan of the project ends, the list holds bookmarks of assets that the registry does not know.
+    // The end of the scan removes those that it did not find.
+    void ScheduleScanCheck();
+    void CheckScan();
     void SaveRowHeight();
     void LoadRowHeight();
     
     // Navigation helpers
-    void NavigateToAsset(const std::string& guid);
-    void NavigateToScene(const std::string& guid);
-    void NavigateToEntity(const std::string& scenePath, const std::string& entityId);
-    void SelectEntityById(const std::string& entityId);
-    // Selects `entityId` once `drains` deferred drains have run; nothing when the panel is unattached.
-    void SelectEntityAfterDrains(std::string entityId, int drains);
-
-    // Drop handler for hierarchy entity drags
-    void HandleEntityPayloadDrop(const std::vector<std::uint64_t>& treeIds, int insertIndex);
+    // Selects the file of an asset or a scene in the Assets panel.
+    void NavigateToAsset(const Bookmark& bookmark);
+    // Selects the entity. When its scene is not open, asks first, opens the scene, and selects the entity then.
+    void NavigateToEntity(const Bookmark& bookmark);
+    // Selects the entity in the open scene, or shows a notice that it is gone.
+    void SelectBookmarkedEntity(const Bookmark& bookmark);
+    // Ends the wait of m_AwaitedBookmark when a scene opened since the click.
+    void SelectAwaitedEntity();
+    bool IsInOpenScene(const Bookmark& bookmark) const;
+    void SubscribeToWorldStructure(Editor::EditorChangeNotifications* notifications);
     
     // Icon helpers
-    void UpdateBookmarkIcon(UIElement* iconEl, const Bookmark& bookmark);
+    void UpdateBookmarkIcon(UIElement* iconEl, const Bookmark& bookmark, const Editor::SceneIdScan& openEntities);
     std::string GetDefaultIconForType(BookmarkType type) const;
     /** Resolves icon class for a bookmark; for Asset type, looks up metadata to pick script/scene/asset icon. */
     std::string GetDefaultIconForBookmark(const Bookmark& bookmark) const;
@@ -185,8 +199,14 @@ private:
 
     // Confirm dialog for opening a scene when navigating to an entity
     ConfirmActionModal* m_OpenSceneConfirm = nullptr; // not owned (child UIElement)
-    std::filesystem::path m_PendingEntityNavScenePath;
-    std::string m_PendingEntityNavEntityId;
+    // The entity bookmark whose scene was asked for. The open can wait for an answer about unsaved changes, so the
+    // next scene that opens ends the wait: a new World::GetLifecycleResetGeneration.
+    std::optional<Bookmark> m_AwaitedBookmark;
+    std::uint64_t m_AwaitedSinceReset = 0;
+    bool m_ScanCheckScheduled = false;
+    Editor::EditorChangeNotifications* m_ChangeNotifications = nullptr;
+    Editor::EditorChangeNotifications::SubscriptionToken m_StructureToken;
+    EventSubscription m_RepairedSubscription;
     
     // Static callback for adding bookmarks
     static std::function<void(const Bookmark&)> s_OnAddBookmark;

@@ -1,5 +1,7 @@
 #include "Engine/Rendering/PostProcessEffectRegistry.h"
 
+#include "Logger/Logger.h"
+
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -163,6 +165,14 @@ void PostProcessEffectRegistry::Register(const PostProcessEffectDescriptor& desc
 {
     if (descriptor.Type == 0 || descriptor.ComponentName.empty())
         return;
+    if (descriptor.DrawnBy.front().empty() || !descriptor.IsOn)
+    {
+        LOG_ERROR("The post-process effect '{}' is not registered, because its PostProcessEffectDescriptor has no {}. Set "
+                  "DrawnBy to what draws the effect (the type of its pass, a skipWhen name, a push constant or a service "
+                  "texture), and IsOn to a function that says whether an entity has the effect switched on.",
+                  descriptor.ComponentName, descriptor.IsOn ? "DrawnBy" : "IsOn");
+        return;
+    }
     std::lock_guard<std::mutex> lk(RegistryMutex());
     auto& m = Descriptors();
     if (m.find(descriptor.Type) == m.end())

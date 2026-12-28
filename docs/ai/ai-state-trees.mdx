@@ -253,7 +253,7 @@ A program names the tasks, conditions, events and inputs that it uses. The game'
 :::steps
 
 1. Add a C++ source file under the project's `Assets` folder, for example `Assets/Scripts/AI/GuardAiNames.cpp`. The editor builds the C++ files under `Assets` into the project's module, `UserScripts` (see [Native C++ scripting](../scripting/native-cpp-scripting.mdx)). A project with no `.h` or `.cpp` file under `Assets` builds no module, so it provides no names.
-2. Include `GameSDK/AiNames.h` and register each name with its macro, one macro on each line, outside a function, in a `.cpp` file. Do not put a macro in a header: each file that includes the header registers the name again, and the registry refuses each registration after the first.
+2. Include `GameSDK/AiNames.h` and register each name with its macro, outside a function, in a `.cpp` file. Do not put a macro in a header: each file that includes the header registers the name again, and the registry refuses each registration after the first.
 3. Save the file. The editor builds the code and loads it. The editor knows a name only after the code builds and loads: at project open, and after each change of a C++ file. A build that finishes in play mode loads when play ends.
 
 :::

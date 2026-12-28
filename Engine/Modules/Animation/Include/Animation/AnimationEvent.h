@@ -1,9 +1,13 @@
 #pragma once
 
+#include "Types/StringId.h"
+
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -23,11 +27,26 @@ struct AnimationEvent
     Payload Data;
 };
 
-// An event that fired during a frame's animation wave. It holds a copy of the event, so it outlives a reload that
-// replaces the clip or montage whose track held it.
+// An event that fired during a frame's animation wave: a fixed record that asks for no memory. It holds a copy of
+// what it reads, so it outlives a reload that replaces the clip or montage whose track held the event.
 struct FiredEvent
 {
-    AnimationEvent Event;
+    static constexpr size_t kNameCapacity = 64;
+
+    // The event's payload; a text payload is held by its StringId.
+    using Payload = std::variant<std::monostate, float, int32_t, bool, StringId>;
+
+    // The StringId of the whole name.
+    StringId NameId = 0;
+    float Time = 0.0f;
+    // The length of the whole name in bytes.
+    uint32_t NameLength = 0;
+    // The first min(NameLength, kNameCapacity) bytes of the name, with no NUL terminator.
+    std::array<char, kNameCapacity> NameBytes{};
+    Payload Data;
+
+    // The name, cut to its first kNameCapacity bytes.
+    std::string_view GetName() const;
 };
 
 // The events one animator's playback fired during a frame's animation wave, in the order they fired. The wave
@@ -36,8 +55,8 @@ struct FiredEvent
 class AnimationEventCollector
 {
 public:
-    // Empties the collector, forgets what scripts polled and releases the clip playback claim.
-    void Clear();
+    // Starts a wave with no events or polls. A disabled owner refuses clip claims from parts that still play.
+    void Clear(bool allowClipPlayback = true);
     void Add(const AnimationEvent& event);
     const std::vector<FiredEvent>& GetEvents() const;
     bool HasEvents() const;
@@ -47,15 +66,20 @@ public:
     // Marks the first `count` of GetUnpolledEvents() polled; a larger count marks them all.
     void MarkPolled(size_t count);
 
-    // True for the first call after Clear and false after it. An animator's clip playback runs one AnimatorRef per
-    // skinned entity under it, all at the same time; the first to tick in a wave claims the collector and supplies
-    // the events, so each fires once.
-    bool TryClaimClipPlayback();
+    // The first advancing part supplies events unless the previous source ticks the same clip at the same
+    // speed later in the wave. That source replaces only the provisional clip events. The source handle
+    // includes its version. Poll only after all the parts have ticked.
+    bool TryClaimClipPlayback(uint64_t source, uint32_t clipIndex, float speed);
 
 private:
     std::vector<FiredEvent> m_Events;
     size_t m_PolledCount = 0;
-    bool m_ClipPlaybackClaimed = false;
+    size_t m_ClipEventsBegin = 0;
+    uint64_t m_PreferredSource = 0;
+    uint64_t m_ClipSource = 0;
+    uint32_t m_ClipIndex = 0;
+    float m_ClipSpeed = 0.0f;
+    bool m_AllowClipPlayback = true;
 };
 
 // The events of a timeline, in seconds, in time order: a clip's (AnimationClip::GetEventTrack) or a montage's

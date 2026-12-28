@@ -401,6 +401,20 @@ TEST(HumanoidNameMatcherTest, SideSuffixVariantsAllResolve)
     EXPECT_EQ(matcher.Match("R_Forearm"), HumanBone::RightLowerArm);
 }
 
+// The side of a name that is no humanoid bone, such as a socket's bone, reads as Match reads the side of a limb.
+TEST(HumanoidNameMatcherTest, SideOfReadsTheSideTokenOfAnyName)
+{
+    using NameSide = HumanoidNameMatcher::NameSide;
+    EXPECT_EQ(HumanoidNameMatcher::SideOf("hand_R"), NameSide::Right);
+    EXPECT_EQ(HumanoidNameMatcher::SideOf("hand_l"), NameSide::Left);
+    EXPECT_EQ(HumanoidNameMatcher::SideOf("Weapon.L"), NameSide::Left);
+    EXPECT_EQ(HumanoidNameMatcher::SideOf("RightGrip"), NameSide::Right);
+    EXPECT_EQ(HumanoidNameMatcher::SideOf("HandL"), NameSide::Left);
+    EXPECT_EQ(HumanoidNameMatcher::SideOf("Spine"), NameSide::None);
+    EXPECT_EQ(HumanoidNameMatcher::SideOf("Ring"), NameSide::None) << "a letter inside a word is no token";
+    EXPECT_EQ(HumanoidNameMatcher::SideOf("L_Hand_R"), NameSide::None) << "a name that states both sides";
+}
+
 TEST(HumanoidNameMatcherTest, NoMatchReturnsNone)
 {
     HumanoidNameMatcher matcher;

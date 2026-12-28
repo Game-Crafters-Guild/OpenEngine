@@ -93,11 +93,8 @@ void YogaAdapter::SetContentScale(float contentScale) {
     // scale report cannot silently turn the grid off.
     const float factor = std::max(0.01f, contentScale) * kGridStepsPerDevicePx;
     YGConfigRef config = SharedConfig();
-    // Yoga's per-node layout cache is not keyed on the config, so a subtree that
-    // skips re-solving keeps values rounded on whatever grid was in force when
-    // it last ran. Writing only on a real change confines that to the frames
-    // where the content scale actually moves — and those already force a full
-    // relayout (UIManager::Update's contentScaleChanged).
+    // A new factor changes the config's version, so Yoga solves every node again on the next layout.
+    // Write it only on a real change; those frames already force a full relayout (UIManager::Update's contentScaleChanged).
     if (YGConfigGetPointScaleFactor(config) == factor)
         return;
     YGConfigSetPointScaleFactor(config, factor);

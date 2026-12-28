@@ -4,6 +4,7 @@
 
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <cstdlib>
@@ -196,7 +197,7 @@ void AssetDbCache_Sqlite::FinalizeCachedStmts()
     for (sqlite3_stmt** slot : {&m_StmtUpsertAsset, &m_StmtMirrorJournalRecord, &m_StmtEvictPathRow,
                                 &m_StmtUpdateFingerprint, &m_StmtTryGetAsset,
                                 &m_StmtLookupGuidByPath, &m_StmtSetKeyValue,
-                                &m_StmtTryGetFingerprint})
+                                &m_StmtTryGetFingerprint, &m_StmtSetUnpairedSince})
     {
         if (*slot)
         {
@@ -323,6 +324,12 @@ bool AssetDbCache_Sqlite::EnsureSchema(std::string* outError)
     {
         return false;
     }
+    // Additive for the same reason. The rows of an older cache start without the mark, which is 0.
+    if (!HasColumnLocked("assets", "unpaired_since") &&
+        !Exec("ALTER TABLE assets ADD COLUMN unpaired_since INTEGER NOT NULL DEFAULT 0;", outError))
+    {
+        return false;
+    }
 
     // Per-machine scalars that belong to the cache itself rather than to any
     // asset row. Today: session_counter, the unit ghost age is measured in.
@@ -350,6 +357,10 @@ bool AssetDbCache_Sqlite::EnsureSchema(std::string* outError)
     // silently restores the full scan.
     if (!Exec("CREATE INDEX IF NOT EXISTS idx_assets_missing ON assets(guid) WHERE missing<>0;",
               outError))
+        return false;
+
+    // Partial for the same reason: a warm start has no unpaired row. The WHERE stays the one of EnumerateUnpairedFiles.
+    if (!Exec("CREATE INDEX IF NOT EXISTS idx_assets_unpaired ON assets(guid) WHERE unpaired_since<>0;", outError))
         return false;
 
     if (!Exec("CREATE INDEX IF NOT EXISTS idx_deps_dep ON deps(dep_guid);", outError))
@@ -482,18 +493,13 @@ void AssetDbCache_Sqlite::AdvanceSessionCounterLocked()
 
 bool AssetDbCache_Sqlite::StepEvictPathRowLocked(const AssetRecord& record, std::string* outError)
 {
-    // The cache mirrors the authoritative store, so an incoming (guid, path)
-    // pair is newer truth than whatever row currently holds that path. Evict
-    // any row that owns the path under a different guid first — otherwise the
-    // INSERTs below trip UNIQUE(path) (SQLITE_CONSTRAINT) whenever two racing
-    // first-registrations of the same path minted different GUIDs, and inside
-    // UpsertAssetBatch that single failure rolled back the whole transaction
-    // including every other row's fingerprint (the empty-warm-start-snapshot
-    // flake caught by AssetDbHardening.SnapshotInvalidatedWhenIgnoreRulesChange).
+    // The table is newer than the cache, so another row at this path gives the path up: `path` is UNIQUE, and one
+    // refused INSERT rolls a whole batch back. That row keeps its fingerprint. After a crash the cache can have a
+    // rename that the table does not have, and the reconcile finds the renamed file by it.
     if (record.path.empty())
         return true;
 
-    const char* evictSql = "DELETE FROM assets WHERE path = ? AND guid <> ?;";
+    const char* evictSql = "UPDATE assets SET path = NULL WHERE path = ? AND guid <> ?;";
     sqlite3_stmt* evict = GetCachedStmt(m_StmtEvictPathRow, evictSql);
     if (!evict)
     {
@@ -572,6 +578,24 @@ bool AssetDbCache_Sqlite::StepUpdateFingerprintLocked(const GUID& guid,
     else
         sqlite3_bind_null(stmt, 5);
 
+    const bool ok = StepDone(stmt);
+    if (!ok && outError)
+        *outError = SqliteError(m_Db);
+    return ok;
+}
+
+bool AssetDbCache_Sqlite::StepSetUnpairedSinceLocked(const GUID& guid, int64_t session, std::string* outError)
+{
+    sqlite3_stmt* stmt = GetCachedStmt(m_StmtSetUnpairedSince, "UPDATE assets SET unpaired_since=? WHERE guid=?;");
+    if (!stmt)
+    {
+        if (outError)
+            *outError = SqliteError(m_Db);
+        return false;
+    }
+
+    sqlite3_bind_int64(stmt, 1, session);
+    BindText(stmt, 2, guid.ToString());
     const bool ok = StepDone(stmt);
     if (!ok && outError)
         *outError = SqliteError(m_Db);
@@ -657,6 +681,11 @@ bool AssetDbCache_Sqlite::UpsertAssetBatch(const std::vector<AssetUpsertBatchEnt
             ok = false;
             break;
         }
+        if (e.Unpaired && !StepSetUnpairedSinceLocked(e.Record.guid, m_SessionCounter, outError))
+        {
+            ok = false;
+            break;
+        }
         ++applied;
     }
 
@@ -677,13 +706,25 @@ bool AssetDbCache_Sqlite::UpsertAssetBatch(const std::vector<AssetUpsertBatchEnt
 
 bool AssetDbCache_Sqlite::RemoveAsset(const GUID& guid, std::string* outError)
 {
+    return RemoveAssetRows(guid, nullptr, outError);
+}
+
+bool AssetDbCache_Sqlite::RemoveRedirectedAsset(const GUID& guid, const GUID& successor, std::string* outError)
+{
+    return RemoveAssetRows(guid, &successor, outError);
+}
+
+bool AssetDbCache_Sqlite::RemoveAssetRows(const GUID& guid, const GUID* successor, std::string* outError)
+{
     std::lock_guard<std::mutex> lk(m_Mutex);
     if (!m_Db || guid.IsNull())
         return false;
 
-    // Atomic 5-statement cleanup:
-    //   1. DELETE FROM deps WHERE guid=?               — outgoing edges owned by this asset
-    //   2. DELETE FROM deps WHERE dep_guid=?           — incoming edges pointing AT this asset
+    // Atomic cleanup:
+    //   1. DELETE FROM deps WHERE guid=?               — outgoing edges owned by this asset, after
+    //      a successor took them over
+    //   2. DELETE FROM deps WHERE dep_guid=?           — incoming edges pointing AT this asset, unless
+    //      there is a successor: such an edge goes with the next read of its file
     //   3. DELETE FROM kv WHERE guid=?                 — derived kv mirror rows
     //   4. DELETE FROM rename_suggestions WHERE
     //      missing_guid=?                              — advisory pairing about this absentee
@@ -698,7 +739,7 @@ bool AssetDbCache_Sqlite::RemoveAsset(const GUID& guid, std::string* outError)
         return false;
 
     bool ok = true;
-    auto runDelete = [&](const char* sql, auto bindFn) {
+    auto run = [&](const char* sql, auto bindFn) {
         if (!ok)
             return;
         sqlite3_stmt* stmt = nullptr;
@@ -717,16 +758,24 @@ bool AssetDbCache_Sqlite::RemoveAsset(const GUID& guid, std::string* outError)
         sqlite3_finalize(stmt);
     };
 
-    runDelete("DELETE FROM deps WHERE guid=?;",
-              [&](sqlite3_stmt* s) { BindGuidBlob(s, 1, guid); });
-    runDelete("DELETE FROM deps WHERE dep_guid=?;",
-              [&](sqlite3_stmt* s) { BindGuidBlob(s, 1, guid); });
-    runDelete("DELETE FROM kv WHERE guid=?;",
-              [&](sqlite3_stmt* s) { BindText(s, 1, guid.ToString()); });
-    runDelete("DELETE FROM rename_suggestions WHERE missing_guid=?;",
-              [&](sqlite3_stmt* s) { BindText(s, 1, guid.ToString()); });
-    runDelete("DELETE FROM assets WHERE guid=?;",
-              [&](sqlite3_stmt* s) { BindText(s, 1, guid.ToString()); });
+    if (successor)
+    {
+        run("UPDATE OR IGNORE deps SET guid=? WHERE guid=?;",
+            [&](sqlite3_stmt* s)
+            {
+                BindGuidBlob(s, 1, *successor);
+                BindGuidBlob(s, 2, guid);
+            });
+    }
+    else
+    {
+        run("DELETE FROM deps WHERE dep_guid=?;", [&](sqlite3_stmt* s) { BindGuidBlob(s, 1, guid); });
+    }
+    run("DELETE FROM deps WHERE guid=?;", [&](sqlite3_stmt* s) { BindGuidBlob(s, 1, guid); });
+    run("DELETE FROM kv WHERE guid=?;", [&](sqlite3_stmt* s) { BindText(s, 1, guid.ToString()); });
+    run("DELETE FROM rename_suggestions WHERE missing_guid=?;",
+        [&](sqlite3_stmt* s) { BindText(s, 1, guid.ToString()); });
+    run("DELETE FROM assets WHERE guid=?;", [&](sqlite3_stmt* s) { BindText(s, 1, guid.ToString()); });
 
     if (ok)
     {
@@ -906,6 +955,56 @@ std::vector<IAssetDbCache::GhostRow> AssetDbCache_Sqlite::EnumerateGhostRows() c
 
     sqlite3_finalize(stmt);
     return result;
+}
+
+std::vector<IAssetDbCache::UnpairedFile> AssetDbCache_Sqlite::EnumerateUnpairedFiles() const
+{
+    std::vector<UnpairedFile> result;
+
+    std::lock_guard<std::mutex> lk(m_Mutex);
+    if (!m_Db)
+        return result;
+
+    const char* sql =
+        "SELECT guid, path, size, mtime, file_id, content_hash, unpaired_since FROM assets WHERE unpaired_since<>0;";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(m_Db, sql, -1, &stmt, nullptr) != SQLITE_OK)
+        return result;
+
+    while (StepRow(stmt))
+    {
+        UnpairedFile file{};
+        file.Guid = GUID(ColumnText(stmt, 0).c_str());
+        file.CanonicalRel = ColumnText(stmt, 1);
+        file.Size = sqlite3_column_int64(stmt, 2);
+        file.Mtime = sqlite3_column_int64(stmt, 3);
+        file.FileId = ColumnText(stmt, 4);
+        file.ContentHash = ColumnText(stmt, 5);
+        file.UnpairedSinceSession = sqlite3_column_int64(stmt, 6);
+        result.push_back(std::move(file));
+    }
+
+    sqlite3_finalize(stmt);
+    return result;
+}
+
+bool AssetDbCache_Sqlite::MarkFilesPaired(const std::vector<UnpairedFile>& files, std::string* outError)
+{
+    if (files.empty())
+        return true;
+
+    std::lock_guard<std::mutex> lk(m_Mutex);
+    if (!m_Db || !Exec("BEGIN IMMEDIATE TRANSACTION;", outError))
+        return false;
+
+    // The snapshot holds no mark, so this is no mutation that GetMutationCount counts.
+    const bool stepped = std::all_of(files.begin(), files.end(), [&](const UnpairedFile& file) {
+        return StepSetUnpairedSinceLocked(file.Guid, 0, outError);
+    });
+    if (stepped && Exec("COMMIT;", outError))
+        return true;
+    (void)Exec("ROLLBACK;", nullptr);
+    return false;
 }
 
 bool AssetDbCache_Sqlite::UpdateFileFingerprint(const GUID& guid,

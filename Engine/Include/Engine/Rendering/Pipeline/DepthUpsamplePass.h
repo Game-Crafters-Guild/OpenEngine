@@ -5,8 +5,15 @@
 #include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "Rendering/Materials/Shader/ShaderMeta.h"
 
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
+
+namespace GameEngine::Engine::Renderer
+{
+class TextureService;
+}
 
 namespace GameEngine::Engine::Renderer::Pipeline
 {
@@ -34,7 +41,8 @@ public:
     // graph description has more than one sample is read at sample 0 (same extent as the output);
     // its pipeline must have been loaded with `multisampledSource`. Load op is DontCare: the
     // fullscreen triangle covers the whole surface, so previous contents never matter.
-    void Declare(::GameEngine::Rendering::RenderGraph::RGFrame& frame,
+    // The sampler comes from `textures`, which owns it.
+    void Declare(TextureService& textures, ::GameEngine::Rendering::RenderGraph::RGFrame& frame,
                  ::GameEngine::Rendering::RenderGraph::RGTexture internalDepth,
                  ::GameEngine::Rendering::RenderGraph::RGTexture outputDepth, uint32_t outWidth,
                  uint32_t outHeight, const std::string& passName);
@@ -47,6 +55,8 @@ private:
         ::GameEngine::Rendering::GraphicsPipelineId PipelineId{};
         std::unique_ptr<::GameEngine::Rendering::ShaderMeta> Meta;
         ::GameEngine::Rendering::DescriptorSetDesc Set0Desc{};
+        // The set-0 binding of uDepth, resolved when the variant loads. None when the shader does not declare it.
+        std::optional<uint32_t> DepthBinding;
     };
     static bool LoadVariant(::GameEngine::Rendering::IDevice& device, const char* package, const char* debugName,
                             Variant& out);
@@ -54,7 +64,7 @@ private:
     Variant m_SingleSample;
     Variant m_Multisampled;
     // texelFetch in the fragment stage bypasses filtering; the sampler exists
-    // only to satisfy the combined-image-sampler binding.
+    // only to satisfy the combined-image-sampler binding. The texture service owns it.
     ::GameEngine::Rendering::SamplerHandle m_Sampler{};
     bool m_WarnedBindingMismatch = false;
 };

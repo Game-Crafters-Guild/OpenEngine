@@ -567,7 +567,7 @@ TEST(ViewRegistryTests, AHiddenWorldIsHiddenInEveryGameViewThatFollowsItsActiveC
     DeclareGameCameraView(rs.Views(), game, &first);
     rs.Views().SetViewWorldId(game, kWorld);
 
-    rs.Views().SetActiveCameraViewsWorldHidden(kWorld, true);
+    rs.Views().HoldActiveCameraViewsWorld(kWorld, WorldDrawingHold::Hidden);
     EXPECT_TRUE(rs.Views().FindViewDesc(game)->worldHidden);
     EXPECT_NE(rs.Views().FindViewDesc(game)->ActiveRenderLayerMask(), RenderLayerMask::None())
         << "a hidden view draws its world";
@@ -585,9 +585,55 @@ TEST(ViewRegistryTests, AHiddenWorldIsHiddenInEveryGameViewThatFollowsItsActiveC
     rs.Views().SetViewWorldId(other, kWorld + 1);
     EXPECT_FALSE(rs.Views().FindViewDesc(other)->worldHidden) << "a Game View of another world shows its world";
 
-    rs.Views().SetActiveCameraViewsWorldHidden(kWorld, false);
+    rs.Views().HoldActiveCameraViewsWorld(kWorld, WorldDrawingHold::None);
     EXPECT_FALSE(rs.Views().FindViewDesc(game)->worldHidden);
     EXPECT_FALSE(rs.Views().FindViewDesc(later)->worldHidden);
+}
+
+// A world that a load holds paused stays paused in every Game View of the world, whatever camera becomes active and
+// whatever that camera says. At the end of the pause each view takes the value of its camera.
+TEST(ViewRegistryTests, AWorldHeldPausedIsPausedInEveryGameViewThatFollowsItsActiveCamera)
+{
+    constexpr uint64 kWorld = 7;
+    RenderServices rs;
+    const CameraId cam = rs.Views().AllocateCamera("cam");
+    const auto isPaused = [&rs](ViewId view) { return rs.Views().FindViewDesc(view)->worldPaused; };
+    const auto addGameView = [&rs, cam](const Camera& camera, uint64 world)
+    {
+        const ViewId view = rs.Views().AllocateView("Game View", cam, ViewPurpose::Game, ViewParticipation::OnDemand);
+        DeclareGameCameraView(rs.Views(), view, &camera);
+        rs.Views().SetViewWorldId(view, world);
+        return view;
+    };
+    Camera drawing{};
+    Camera pausedByTheGame{};
+    pausedByTheGame.params.WorldDrawingPaused = true;
+    const ViewId game = addGameView(drawing, kWorld);
+    const ViewId scene = rs.Views().AllocateView("Scene View", cam);
+    rs.Views().SetViewWorldId(scene, kWorld);
+
+    rs.Views().HoldActiveCameraViewsWorld(kWorld, WorldDrawingHold::Paused);
+    EXPECT_TRUE(isPaused(game));
+    EXPECT_FALSE(isPaused(scene));
+    DeclareGameCameraView(rs.Views(), game, &drawing);
+    EXPECT_TRUE(isPaused(game)) << "a camera made active during the pause draws the world";
+    rs.Views().SetActiveCameraViewsWorldPaused(kWorld, false);
+    EXPECT_TRUE(isPaused(game)) << "extraction resumed the view from its camera";
+    const ViewId later = addGameView(drawing, kWorld);
+    EXPECT_TRUE(isPaused(later)) << "a view that follows the world later is paused too";
+    EXPECT_FALSE(isPaused(addGameView(drawing, kWorld + 1))) << "a Game View of another world draws its world";
+
+    rs.Views().HoldActiveCameraViewsWorld(kWorld, WorldDrawingHold::Hidden);
+    DeclareGameCameraView(rs.Views(), game, &drawing);
+    EXPECT_FALSE(isPaused(game)) << "a hidden world draws";
+    EXPECT_TRUE(rs.Views().FindViewDesc(game)->worldHidden);
+
+    rs.Views().HoldActiveCameraViewsWorld(kWorld, WorldDrawingHold::None);
+    DeclareGameCameraView(rs.Views(), game, &drawing);
+    DeclareGameCameraView(rs.Views(), later, &pausedByTheGame);
+    EXPECT_FALSE(isPaused(game));
+    EXPECT_FALSE(rs.Views().FindViewDesc(game)->worldHidden);
+    EXPECT_TRUE(isPaused(later)) << "the end of the pause resumed a camera that the game paused";
 }
 
 namespace

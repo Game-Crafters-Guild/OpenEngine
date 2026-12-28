@@ -1,5 +1,6 @@
 #include "Platform/Toolbar.h"
 #include "Platform/ContextMenu.h"
+#include "Platform/WideText.h"
 #include "Platform/Window.h"
 #include "WindowFrame_Win32.h"
 #include "Types/FlatMap.h"
@@ -17,16 +18,6 @@
 
 namespace GameEngine
 {
-
-static std::wstring ToWide(const std::string& s)
-{
-    if (s.empty())
-        return std::wstring();
-    int len = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
-    std::wstring w(len, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], len);
-    return w;
-}
 
 class Win32Toolbar : public INativeToolbar
 {
@@ -50,9 +41,10 @@ class Win32Toolbar : public INativeToolbar
         // menu row would change the client rect each time it appears or empties.
         m_MenuBar = CreateMenu();
 
-        m_PrevProc = reinterpret_cast<WNDPROC>(GetWindowLongPtr(m_Hwnd, GWLP_WNDPROC));
+        // The W calls: a window procedure set with the A form gets typed text in the code page of the system.
+        m_PrevProc = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(m_Hwnd, GWLP_WNDPROC));
         s_Instances.InsertOrAssign(m_Hwnd, this);
-        SetWindowLongPtr(m_Hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&Win32Toolbar::WndProcThunk));
+        SetWindowLongPtrW(m_Hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&Win32Toolbar::WndProcThunk));
         // The custom frame installs now, so the client rect is final before a swapchain reads it.
         // The first title bar layout then changes only the caption height and the menu regions.
         m_Frame.SetLayout(m_Hwnd, m_Frame.GetMetrics(m_Hwnd).Height, {});
@@ -65,7 +57,7 @@ class Win32Toolbar : public INativeToolbar
         if (m_Hwnd && m_PrevProc)
         {
             m_Frame.SetLayout(m_Hwnd, 0, {});
-            SetWindowLongPtr(m_Hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(m_PrevProc));
+            SetWindowLongPtrW(m_Hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(m_PrevProc));
         }
         if (m_MenuBar)
         {
@@ -131,7 +123,7 @@ class Win32Toolbar : public INativeToolbar
         if (!m_MenuBar)
             return 0;
         HMENU hMenu = CreatePopupMenu();
-        AppendMenuW(m_MenuBar, MF_POPUP, reinterpret_cast<UINT_PTR>(hMenu), ToWide(title).c_str());
+        AppendMenuW(m_MenuBar, MF_POPUP, reinterpret_cast<UINT_PTR>(hMenu), Platform::Utf8ToWide(title).c_str());
         uint32_t id = m_NextMenuId++;
         m_Menus.InsertOrAssign(id, hMenu);
         m_TopMenus.push_back({id, title});
@@ -145,7 +137,7 @@ class Win32Toolbar : public INativeToolbar
         if (!parent)
             return 0;
         HMENU child = CreatePopupMenu();
-        AppendMenuW(parent, MF_POPUP, reinterpret_cast<UINT_PTR>(child), ToWide(title).c_str());
+        AppendMenuW(parent, MF_POPUP, reinterpret_cast<UINT_PTR>(child), Platform::Utf8ToWide(title).c_str());
         uint32_t id = m_NextMenuId++;
         m_Menus.InsertOrAssign(id, child);
         m_SubMenuTitles.InsertOrAssign(child, title);
@@ -157,7 +149,7 @@ class Win32Toolbar : public INativeToolbar
         HMENU parent = GetMenuById(parentMenuId);
         if (!parent)
             return;
-        AppendMenuW(parent, MF_STRING, commandId, ToWide(title).c_str());
+        AppendMenuW(parent, MF_STRING, commandId, Platform::Utf8ToWide(title).c_str());
         m_ItemTexts.InsertOrAssign(commandId, ItemText{title, {}});
     }
 
@@ -352,7 +344,7 @@ class Win32Toolbar : public INativeToolbar
     {
         if (Win32Toolbar* const* self = s_Instances.Find(hWnd))
             return (*self)->WndProc(hWnd, msg, wParam, lParam);
-        return DefWindowProc(hWnd, msg, wParam, lParam);
+        return DefWindowProcW(hWnd, msg, wParam, lParam);
     }
 
     LRESULT WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -381,7 +373,7 @@ class Win32Toolbar : public INativeToolbar
                 const wint_t mnemonic = towupper(static_cast<wint_t>(lParam));
                 for (const auto& menu : m_TopMenus)
                 {
-                    const auto title = ToWide(menu.Title);
+                    const auto title = Platform::Utf8ToWide(menu.Title);
                     if (!title.empty() && towupper(title.front()) == mnemonic)
                     {
                         menuId = menu.Id;
@@ -411,7 +403,8 @@ class Win32Toolbar : public INativeToolbar
                 return 0;
             }
         }
-        return m_PrevProc ? CallWindowProc(m_PrevProc, hWnd, msg, wParam, lParam) : DefWindowProc(hWnd, msg, wParam, lParam);
+        return m_PrevProc ? CallWindowProcW(m_PrevProc, hWnd, msg, wParam, lParam)
+                          : DefWindowProcW(hWnd, msg, wParam, lParam);
     }
 
     HWND m_Hwnd = nullptr;

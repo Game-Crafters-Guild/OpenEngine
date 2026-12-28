@@ -9,7 +9,9 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <span>
 #include <thread>
+#include <vector>
 
 using namespace GameEngine;
 
@@ -241,4 +243,109 @@ TEST_F(AssetTransientResidencyTest, ResidencyBelongsToEachLoadedGeneration)
     }
     EXPECT_TRUE(m_Assets->ReleaseTransientAsset(m_Guid));
     EXPECT_FALSE(m_Assets->IsAssetLoaded(m_Guid));
+}
+
+namespace
+{
+// An asset that publishes one part beside it, as a model publishes its rig.
+class PublishingAsset : public Asset
+{
+  public:
+    PublishingAsset(const GUID& guid, AssetType type, const GUID& part)
+        : Asset(guid, type, std::filesystem::path("Synthetic://Publishing")), m_Part(part)
+    {
+        SetState(AssetState::Loaded);
+    }
+    bool Load() override { return true; }
+    bool LoadFromData(std::span<const uint8>) override { return true; }
+    void Unload() override { SetState(AssetState::Unloaded); }
+    Vector<GUID> GetPublishedAssetGuids() const override
+    {
+        if (m_Part.IsNull())
+            return {};
+        return {m_Part};
+    }
+
+  private:
+    GUID m_Part;
+};
+
+// Each AssetUnloaded event in order, with whether its asset was still in the loaded list when it was raised.
+struct UnloadedRecord
+{
+    GUID Guid;
+    AssetType Type = AssetType::Unknown;
+    bool StillListed = false;
+};
+} // namespace
+
+TEST_F(AssetTransientResidencyTest, UnloadAssetUnloadsAndAnnouncesOnTheCallersThread)
+{
+    {
+        auto pinned = Load(AssetResidency::Pinned);
+        ASSERT_TRUE(WaitForLoad(pinned));
+    }
+    bool listedAtEvent = true;
+    const uint32 handle = m_Assets->GetEventDispatcher().AddCallback(
+        [this, &listedAtEvent](const AssetEvent& event)
+        {
+            if (event.EventType == AssetEventType::AssetUnloaded && event.AssetGuid == m_Guid)
+                listedAtEvent = m_Assets->IsAssetLoaded(m_Guid);
+        });
+
+    m_Assets->UnloadAsset(m_Guid);
+    m_Assets->GetEventDispatcher().RemoveCallback(handle);
+
+    EXPECT_FALSE(m_Assets->IsAssetLoaded(m_Guid));
+    EXPECT_EQ(m_UnloadedEvents.load(), 1) << "the event is raised before the call returns";
+    EXPECT_FALSE(listedAtEvent) << "the event is raised after the asset left the list";
+}
+
+TEST_F(AssetTransientResidencyTest, UnloadAnnouncesTheAssetAndEachPublishedPart)
+{
+    const GUID owner = GUID::Generate();
+    const GUID part = GUID::Generate();
+    m_Assets->RegisterLoadedAsset(owner, MakeShared<PublishingAsset>(owner, AssetType::Model, part));
+    const auto partAsset = MakeShared<PublishingAsset>(part, AssetType::HumanoidRig, GUID::Null());
+    m_Assets->RegisterLoadedAsset(part, partAsset);
+    std::vector<UnloadedRecord> records;
+    const uint32 handle = m_Assets->GetEventDispatcher().AddCallback(
+        [this, &records](const AssetEvent& event)
+        {
+            if (event.EventType == AssetEventType::AssetUnloaded)
+                records.push_back({event.AssetGuid, event.Type, m_Assets->IsAssetLoaded(event.AssetGuid)});
+        });
+
+    m_Assets->UnregisterLoadedAsset(owner);
+    m_Assets->GetEventDispatcher().RemoveCallback(handle);
+
+    ASSERT_EQ(records.size(), 2u);
+    EXPECT_EQ(records[0].Guid, owner);
+    EXPECT_EQ(records[0].Type, AssetType::Model);
+    EXPECT_FALSE(records[0].StillListed);
+    EXPECT_EQ(records[1].Guid, part);
+    EXPECT_EQ(records[1].Type, AssetType::HumanoidRig);
+    EXPECT_FALSE(records[1].StillListed);
+    EXPECT_TRUE(partAsset->IsLoaded()) << "a published part stays whole for its holders";
+}
+
+TEST_F(AssetTransientResidencyTest, RetireAnnouncesTheAssetAndKeepsItWhole)
+{
+    const GUID guid = GUID::Generate();
+    const auto retired = MakeShared<PublishingAsset>(guid, AssetType::HumanoidRig, GUID::Null());
+    m_Assets->RegisterLoadedAsset(guid, retired);
+    int events = 0;
+    const uint32 handle = m_Assets->GetEventDispatcher().AddCallback(
+        [guid, &events](const AssetEvent& event)
+        {
+            if (event.EventType == AssetEventType::AssetUnloaded && event.AssetGuid == guid)
+                ++events;
+        });
+
+    m_Assets->RetireLoadedAsset(guid);
+    m_Assets->GetEventDispatcher().RemoveCallback(handle);
+
+    EXPECT_FALSE(m_Assets->IsAssetLoaded(guid));
+    EXPECT_EQ(events, 1);
+    EXPECT_TRUE(retired->IsLoaded());
 }

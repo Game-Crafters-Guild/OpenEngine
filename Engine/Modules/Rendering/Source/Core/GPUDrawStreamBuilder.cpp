@@ -1,5 +1,6 @@
 #include "Rendering/Core/GPUDrawStreamBuilder.h"
 
+#include "RowPassRecorder.h"
 #include "ScatterStatsReadback.h"
 #include "RowPathLimits.h"
 
@@ -58,13 +59,11 @@ ResourceBarrier GPUDrawStreamBuilder::CreateStreamReadyBarrier()
 namespace
 {
 
-// Mirrors VkDrawIndexedIndirectCommand. 5 uint32s = 20 bytes per record.
-constexpr uint32_t kDrawCommandStride = 5 * sizeof(uint32_t);
-
-static_assert(sizeof(GPUDrawStreamBuilder::ScatterSliceStats) == 16u,
-              "draw_command_scatter.comp's ScatterSliceStats without SCATTER_STATS is 16 B");
-static_assert(sizeof(GPUDrawStreamBuilder::ScatterSliceLevelStats) == (1u + kMaxMeshLODs) * sizeof(uint32_t),
-              "draw_command_scatter.comp's SCATTER_STATS members: sizeCulled + instancesPerLevel[kMaxMeshLODs]");
+static_assert(sizeof(GPUDrawStreamBuilder::ScatterSliceStats) == 28u,
+              "draw_command_scatter.comp's ScatterSliceStats without SCATTER_STATS is 28 B");
+static_assert(sizeof(GPUDrawStreamBuilder::ScatterSliceLevelStats) == (4u + 2u * kMaxMeshLODs) * sizeof(uint32_t),
+              "draw_command_scatter.comp's SCATTER_STATS members: sizeCulled, instancesPerLevel, trianglesPerLevel, "
+              "farQuadRows, farQuadTriangles, subTexelCasters");
 static_assert(GPUDrawStreamBuilder::kStatsLevelCount == kMaxMeshLODs);
 
 // Floor for the per-view per-instance history buffers (the dwell band's, and
@@ -82,8 +81,8 @@ constexpr uint32_t kSliceLevelBinding = 14;
 // The binding of the far spheres (GPUFarSphere per instance row).
 constexpr uint32_t kFarSphereBinding = 15;
 
-// The storage-buffer bindings of the group-compact set: draw_stream_group_compact.comp set 0.
-constexpr uint32_t kGroupCompactBindingCount = 5;
+// The storage-buffer bindings of the row-pass set: Includes/draw_stream_row_passes.glsl set 0.
+constexpr uint32_t kRowPassBindingCount = 6;
 
 // The (view, cascade, phase) part of the stream keys of `slice`: MakeStreamKey with zero material and mesh.
 uint64_t SliceStreamKey(const GPUDrawStreamBuilder::SliceRegistration& slice)
@@ -101,6 +100,44 @@ DescriptorWrite StorageBufferWrite(uint32_t binding, BufferHandle buffer, size_t
     write.Offset  = offset;
     write.Range   = bytes;
     return write;
+}
+
+// The buffers that every row pass of a call binds, each from its start to the end of the call's claim.
+struct RowPassBuffers
+{
+    BufferHandle TableRing{};
+    BufferHandle Cursors{};
+    BufferHandle Records{};
+    BufferHandle Indirection{};
+    BufferHandle Stats{};
+    size_t       CursorBytes      = 0;
+    size_t       RecordBytes      = 0;
+    size_t       IndirectionBytes = 0;
+    size_t       StatsBytes       = 0;
+};
+
+// The rows of one batch table with the set that binds it. The set is invalid when the table has no row or the
+// device gives none.
+RowPassTable BindRowPassTable(IDevice& device, const DescriptorSetDesc& setDesc, const RowPassBuffers& buffers,
+                              uint32_t tableOffset, uint32_t rowRunOffset, uint32_t rows, uint32_t runs)
+{
+    RowPassTable table{{}, rows, runs};
+    if (rows == 0u)
+        return table;
+    table.Set = device.CreateDescriptorSet(setDesc);
+    if (!table.Set.IsValid())
+        return table;
+    const std::array<DescriptorWrite, kRowPassBindingCount> writes{
+        StorageBufferWrite(0, buffers.TableRing, tableOffset,
+                           static_cast<size_t>(rows) * sizeof(GPUDrawStreamBuilder::BatchTableEntry)),
+        StorageBufferWrite(1, buffers.TableRing, rowRunOffset, static_cast<size_t>(rows) * 2u * sizeof(uint32_t)),
+        StorageBufferWrite(2, buffers.Cursors, 0, buffers.CursorBytes),
+        StorageBufferWrite(3, buffers.Records, 0, buffers.RecordBytes),
+        StorageBufferWrite(4, buffers.Indirection, 0, buffers.IndirectionBytes),
+        StorageBufferWrite(5, buffers.Stats, 0, buffers.StatsBytes),
+    };
+    device.WriteDescriptorSet(table.Set, writes);
+    return table;
 }
 
 // Writes the level record of each slice `stride` bytes apart. `band` is the dwell band each slice
@@ -125,7 +162,10 @@ void WriteSliceLevelRecords(std::span<const GPUDrawStreamBuilder::SliceRegistrat
         record.densityToRadius             = lod.densityToRadius;
         record.pixelsToCoverage            = lod.pixelsToCoverage;
         record.farTexelWorldSize           = lod.farTexelWorldSize;
-        std::memcpy(block.data() + s * stride, &record, sizeof(record));
+        std::byte* const dst = block.data() + s * stride;
+        std::memcpy(dst, &record, sizeof(record));
+        if (stride > sizeof(record))
+            std::memset(dst + sizeof(record), 0, stride - sizeof(record));
     }
 }
 
@@ -235,13 +275,6 @@ bool GPUDrawStreamBuilder::Initialize()
     if (!m_Device)
         return false;
 
-    // Color-class map upload cadence. Default: re-upload per schedule call so a
-    // later call's binding-8 map matches its freshly-rebuilt table (the map is
-    // NOT frame-invariant — see m_ClassMapRingOffset). "0" restores the buggy
-    // once-per-frame upload to reproduce the scatter tableMiss tripwire.
-    if (const char* e = std::getenv("GE_SCATTER_COLORMAP_PERCALL"))
-        m_ColorMapPerCall = e[0] != '0';
-
     m_LodHysteresisEnabled = LodHysteresisEnabledFromEnv();
 
     // Allocate the shared ordering sentinel up front so consumers (e.g. the
@@ -298,9 +331,7 @@ void GPUDrawStreamBuilder::Shutdown()
         for (const auto& entry : m_PrevLod)
             if (entry.second.buffer.IsValid())
                 m_Device->DestroyBuffer(entry.second.buffer);
-        for (const RetiredBuffer& r : m_RetiredBuffers)
-            if (r.handle.IsValid())
-                m_Device->DestroyBuffer(r.handle);
+        m_RetiredBuffers.DestroyAll(*m_Device);
         for (const auto& [viewId, fade] : m_LodFade)
             if (fade.buffer.IsValid())
                 m_Device->DestroyBuffer(fade.buffer);
@@ -332,6 +363,7 @@ void GPUDrawStreamBuilder::ResetTrackingState()
     m_SharedIndirectionAddress = 0;
     m_RecordCapacity = m_CursorCapacity = m_TableRingBytes = 0;
     m_ArenaRecordCursor = m_ArenaCursorCursor = m_ArenaStatsCursor = m_TableRingCursor = 0;
+    m_ArenaGrowthFailureReported = false;
     // The census described GPU regions that no longer exist, and the gate stats
     // its stamp indexes are about to be dropped too — invalidate rather than
     // leave a stamp that a rebuilt count could eventually match by coincidence.
@@ -339,9 +371,7 @@ void GPUDrawStreamBuilder::ResetTrackingState()
     m_TripwireLatched = false;
     m_StatsSliceOverflowLogged = false;
     m_PendingRecordCapacity = m_PendingCursorCapacity = m_PendingTableRingBytes = 0;
-    m_ClassMapRingOffset = m_ClassMapBytes = 0;
-    m_ClassMapUploaded = false;
-    m_RetiredBuffers.clear();
+    m_RetiredBuffers.Forget();
     // Per-view crossfade history: the handles are dead (destroyed above, or
     // freed wholesale by a device rebuild), so drop them and let the next
     // enabled frame re-create + refill with kLodNoHistory. Losing the history
@@ -367,8 +397,11 @@ void GPUDrawStreamBuilder::ResetTrackingState()
     m_RangeInsertsBeforeEnd        = 0;
     m_SentinelBuffer               = BufferHandle{};
     m_ScatterPipeline              = PipelineHandle{};
-    m_GroupCompactPipeline         = PipelineHandle{};
-    m_GroupCompactFailureLogged    = false;
+    for (RowPassPipeline* pipeline : {&m_RowSumsPipeline, &m_GroupCompactPipeline})
+    {
+        pipeline->Handle        = PipelineHandle{};
+        pipeline->FailureLogged = false;
+    }
     m_ScatterPipelineFailureLogged = false;
     m_ScatterHotMissingLogged      = false;
     m_SentinelFailureLogged        = false;
@@ -416,21 +449,21 @@ void GPUDrawStreamBuilder::ReprovisionAfterDeviceRebuild()
     {
         std::lock_guard<std::mutex> lock(m_ScatterInitMutex);
         m_ScatterPipelineId = {};
-        m_GroupCompactPipelineId = {};
+        m_RowSumsPipeline.Id = {};
+        m_GroupCompactPipeline.Id = {};
     }
     Initialize();
     if (m_RequestsPipelinesAhead)
-        RequestPipelinesAhead(m_RequestsGroupCompact);
+        RequestPipelinesAhead();
 }
 
-void GPUDrawStreamBuilder::RequestPipelinesAhead(bool groupCompact)
+void GPUDrawStreamBuilder::RequestPipelinesAhead()
 {
     m_RequestsPipelinesAhead = true;
-    m_RequestsGroupCompact = groupCompact;
     // A scatter package that the resolver does not find is not asked for: its first use reports it.
     if (m_Device && m_Device->BuildsPipelineRequestsOffCallingThread() &&
         ShaderPackageResolves(ScatterPkgPath(/*compact=*/false, ScatterStatsRequestedFromEnv())))
-        RequestScatterPipelines(groupCompact);
+        RequestScatterPipelines();
 }
 
 // ---- R1.3/R1.4 scatter path ------------------------------------------------
@@ -724,7 +757,7 @@ GPUDrawStreamBuilder::EnsureLodFadeBuffer(uint32_t viewId, uint32_t instanceCoun
     if (!view.buffer.IsValid() || view.bytes < needBytes)
     {
         if (view.buffer.IsValid())
-            RetireBuffer(view.buffer); // may be in flight; freed after kRetireFrameCount
+            m_RetiredBuffers.Retire(view.buffer); // may be in flight; freed after kRetireFrameCount
         BufferDesc d{};
         d.size        = needBytes;
         d.usage       = static_cast<uint32_t>(BufferUsage::Storage)
@@ -805,7 +838,7 @@ GPUDrawStreamBuilder::EnsurePrevLodBuffer(uint32_t viewId, uint32_t instanceCoun
         // refill reads as "no history", so this view pays one frame of the
         // stateless pick and then tracks normally.
         if (view.buffer.IsValid())
-            RetireBuffer(view.buffer);
+            m_RetiredBuffers.Retire(view.buffer);
 
         BufferDesc d{};
         d.size        = needBytes;
@@ -870,7 +903,7 @@ GPUDrawStreamBuilder::EnsureRenderedHistoryBuffers(uint32_t viewId, uint32_t ins
         for (uint32_t i = 0; i < 2u; ++i)
         {
             if (view.buffers[i].IsValid())
-                RetireBuffer(view.buffers[i]);
+                m_RetiredBuffers.Retire(view.buffers[i]);
             BufferDesc d{};
             d.size        = needBytes;
             d.usage       = static_cast<uint32_t>(BufferUsage::Storage | BufferUsage::TransferDst);
@@ -943,7 +976,7 @@ void GPUDrawStreamBuilder::ReleaseRenderedHistory(uint32_t viewId)
         return;
     for (BufferHandle& handle : view->buffers)
         if (handle.IsValid())
-            RetireBuffer(handle);
+            m_RetiredBuffers.Retire(handle);
     m_RenderedHistory.Erase(viewId);
     m_RenderedHistoryViewCount.store(static_cast<uint32_t>(m_RenderedHistory.Size()),
                                      std::memory_order_relaxed);
@@ -954,12 +987,12 @@ void GPUDrawStreamBuilder::ReleaseView(uint32_t viewId)
     ReleaseRenderedHistory(viewId);
     if (const PrevLodView* prevLod = m_PrevLod.Find(viewId))
     {
-        RetireBuffer(prevLod->buffer);
+        m_RetiredBuffers.Retire(prevLod->buffer);
         m_PrevLod.Erase(viewId);
     }
     if (const LodFadeView* fade = m_LodFade.Find(viewId))
     {
-        RetireBuffer(fade->buffer);
+        m_RetiredBuffers.Retire(fade->buffer);
         m_LodFade.Erase(viewId);
     }
 }
@@ -982,7 +1015,7 @@ PipelineHandle GPUDrawStreamBuilder::GetOrCreateScatterPipeline()
 
     // A2.4-P0-R: serialize the one-time lazy init. On guard-refused frames the
     // serial spine (ScheduleUnifiedScatter) never pre-warms this, so record
-    // workers (diagnostics args on skip paths) can otherwise concurrently run the
+    // workers (the draw paths of the depth and colour recorders) can otherwise concurrently run the
     // SPIR-V load + pipeline create and tear the m_Scatter* member writes. Taking
     // the lock unconditionally keeps the valid-check race-free (m_ScatterPipeline
     // is written under this lock); the call is per-pass, not per-draw.
@@ -1017,16 +1050,16 @@ PipelineHandle GPUDrawStreamBuilder::GetOrCreateScatterPipeline()
     return m_ScatterPipeline;
 }
 
-void GPUDrawStreamBuilder::RequestScatterPipelines(bool groupCompact)
+void GPUDrawStreamBuilder::RequestScatterPipelines()
 {
     if (!m_Device)
         return;
     std::lock_guard<std::mutex> lock(m_ScatterInitMutex);
     if (const ComputePipelineId id = InternScatterPipeline(); id.IsValid())
         m_Device->RequestComputePipeline(id);
-    if (!groupCompact)
-        return;
-    if (const ComputePipelineId id = InternGroupCompactPipeline(); id.IsValid())
+    if (const ComputePipelineId id = InternRowPassPipeline(m_RowSumsPipeline); id.IsValid())
+        m_Device->RequestComputePipeline(id);
+    if (const ComputePipelineId id = InternRowPassPipeline(m_GroupCompactPipeline); id.IsValid())
         m_Device->RequestComputePipeline(id);
 }
 
@@ -1090,7 +1123,7 @@ ComputePipelineId GPUDrawStreamBuilder::InternScatterPipelineFromBytes(std::vect
     cd.ComputeShader = std::make_shared<const std::vector<uint8_t>>(std::move(shaderBytes));
     cd.DescriptorSetLayouts.push_back(
         m_Device->InternDescriptorSetLayout(MakeScatterDescriptorSetLayout()));
-    static_assert(sizeof(ScatterPushConstants) == 100,
+    static_assert(sizeof(ScatterPushConstants) == 112,
                   "ScatterPushConstants must match draw_command_scatter.comp's block");
     static_assert(offsetof(ScatterPushConstants, originSectorX) == 72,
                   "ScatterPushConstants.originSectorX must match the originSectorX offset of the shader's block");
@@ -1100,84 +1133,94 @@ ComputePipelineId GPUDrawStreamBuilder::InternScatterPipelineFromBytes(std::vect
     return m_Device->InternComputePipeline(cd);
 }
 
-DescriptorSetLayoutDesc GPUDrawStreamBuilder::MakeGroupCompactDescriptorSetLayout()
+DescriptorSetLayoutDesc GPUDrawStreamBuilder::MakeRowPassDescriptorSetLayout()
 {
-    // 5 SSBO bindings -- match draw_stream_group_compact.comp set 0:
-    //   0: BatchTableBuffer (read)   3: DrawCommandsBuffer (read-write)
-    //   1: RowRunBuffer     (read)   4: IndirectionBuffer  (read-write)
-    //   2: BatchCursorsBuffer (read-write)
+    // 6 SSBO bindings -- match set 0 of the row passes:
+    //   0: BatchTableBuffer (read)          3: DrawCommandsBuffer (read-write)
+    //   1: RowRunBuffer     (read)          4: IndirectionBuffer  (read-write)
+    //   2: BatchCursorsBuffer (read-write)  5: SliceStatsBuffer   (read-write)
+    // draw_stream_row_sums.comp uses 0, 2 and 5; draw_stream_group_compact.comp uses 0 to 4.
     DescriptorSetLayoutDesc layout{};
-    layout.debugName = "GPUDrawGroupCompact_SetLayout";
-    for (uint32_t i = 0; i < kGroupCompactBindingCount; ++i)
+    layout.debugName = "GPUDrawRowPass_SetLayout";
+    for (uint32_t i = 0; i < kRowPassBindingCount; ++i)
     {
         DescriptorBinding b{};
         b.binding      = i;
         b.type         = DescriptorType::StorageBuffer;
         b.count        = 1;
         b.shaderStages = kShaderStageCompute;
+        b.flags        = i < 2u ? kDescriptorBindingReadOnlyStorage : 0u;
         layout.bindings.push_back(b);
     }
     return layout;
 }
 
+PipelineHandle GPUDrawStreamBuilder::GetOrCreateRowSumsPipeline()
+{
+    return GetOrCreateRowPassPipeline(m_RowSumsPipeline);
+}
+
 PipelineHandle GPUDrawStreamBuilder::GetOrCreateGroupCompactPipeline()
+{
+    return GetOrCreateRowPassPipeline(m_GroupCompactPipeline);
+}
+
+PipelineHandle GPUDrawStreamBuilder::GetOrCreateRowPassPipeline(RowPassPipeline& pipeline)
 {
     if (!m_Device)
         return {};
     std::lock_guard<std::mutex> lock(m_ScatterInitMutex);
-    if (m_GroupCompactPipeline.IsValid())
-        return m_GroupCompactPipeline;
-    const ComputePipelineId id = InternGroupCompactPipeline();
+    if (pipeline.Handle.IsValid())
+        return pipeline.Handle;
+    const ComputePipelineId id = InternRowPassPipeline(pipeline);
     if (!id.IsValid())
         return {};
     try
     {
-        m_GroupCompactPipeline = m_Device->GetOrCreateComputePipeline(id);
+        pipeline.Handle = m_Device->GetOrCreateComputePipeline(id);
     }
     catch (const std::exception& e)
     {
-        if (!m_GroupCompactFailureLogged)
+        if (!pipeline.FailureLogged)
         {
-            Logger::Log::Error("[GPUDrawStream] failed to create group-compact pipeline: {}",
-                               e.what());
-            m_GroupCompactFailureLogged = true;
+            Logger::Log::Error("[GPUDrawStream] failed to create pipeline {}: {}", pipeline.DebugName, e.what());
+            pipeline.FailureLogged = true;
         }
-        m_GroupCompactPipeline = PipelineHandle{};
+        pipeline.Handle = PipelineHandle{};
         return {};
     }
-    if (m_GroupCompactPipeline.IsValid())
-        m_GroupCompactFailureLogged = false;
-    return m_GroupCompactPipeline;
+    if (pipeline.Handle.IsValid())
+        pipeline.FailureLogged = false;
+    return pipeline.Handle;
 }
 
-ComputePipelineId GPUDrawStreamBuilder::InternGroupCompactPipeline()
+ComputePipelineId GPUDrawStreamBuilder::InternRowPassPipeline(RowPassPipeline& pipeline)
 {
-    if (m_GroupCompactPipelineId.IsValid())
-        return m_GroupCompactPipelineId;
+    if (pipeline.Id.IsValid())
+        return pipeline.Id;
     std::string loadErr;
     std::vector<uint8_t> shaderBytes =
-        LoadComputeStageBytes("Shaders/draw_stream_group_compact.shaderpkg",
-                              m_Device->PreferredShaderSource(), s_ShaderLoader, &loadErr);
+        LoadComputeStageBytes(pipeline.Package, m_Device->PreferredShaderSource(), s_ShaderLoader, &loadErr);
     if (shaderBytes.empty())
     {
-        if (!m_GroupCompactFailureLogged)
+        if (!pipeline.FailureLogged)
         {
-            Logger::Log::Error("[GPUDrawStream] draw_stream_group_compact.shaderpkg unavailable "
-                               "({}); consolidated scatter dropped until retry", loadErr);
-            m_GroupCompactFailureLogged = true;
+            Logger::Log::Error("[GPUDrawStream] {} unavailable ({}); scatter dropped until retry",
+                               pipeline.Package, loadErr);
+            pipeline.FailureLogged = true;
         }
         return {};
     }
     ComputePipelineDesc cd{};
     cd.ComputeShader = std::make_shared<const std::vector<uint8_t>>(std::move(shaderBytes));
-    cd.DescriptorSetLayouts.push_back(m_Device->InternDescriptorSetLayout(MakeGroupCompactDescriptorSetLayout()));
-    static_assert(sizeof(GroupCompactPushConstants) == 28,
-                  "GroupCompactPushConstants must match draw_stream_group_compact.comp");
-    cd.PushConstants.Size      = sizeof(GroupCompactPushConstants);
+    cd.DescriptorSetLayouts.push_back(m_Device->InternDescriptorSetLayout(MakeRowPassDescriptorSetLayout()));
+    static_assert(sizeof(RowPassPushConstants) == 36,
+                  "RowPassPushConstants must match Includes/draw_stream_row_passes.glsl");
+    cd.PushConstants.Size      = sizeof(RowPassPushConstants);
     cd.PushConstants.StageMask = kShaderStageCompute;
-    cd.DebugName               = "GPUDrawStreamGroupCompact";
-    m_GroupCompactPipelineId   = m_Device->InternComputePipeline(cd);
-    return m_GroupCompactPipelineId;
+    cd.DebugName               = pipeline.DebugName;
+    pipeline.Id                = m_Device->InternComputePipeline(cd);
+    return pipeline.Id;
 }
 
 PipelineHandle GPUDrawStreamBuilder::CreateScatterPipelineForVariant(bool compact, bool stats)
@@ -1201,64 +1244,19 @@ PipelineHandle GPUDrawStreamBuilder::CreateScatterPipelineForVariant(bool compac
 
 namespace
 {
-// Initial arena sizing, and only that — the arena is demand-sized at runtime.
-// A call claims (slices + tail-capable slices) × blocksPerSlice × live
-// instances records, so the multiplier over "slices × instances" is 2 under
-// draw consolidation and up to 4 with a live crossfade; the 110k-instance ×
-// 5-slice bench therefore asks for ~1.3M, not 550k. 1M records = 20 MB records
-// + 4 MB indirection, which is a starting point rather than a budget: a
-// schedule call that outgrows it while the frame has claimed nothing resizes in
-// place and proceeds, and only a mid-frame trip defers to the next frame. Do
-// not treat this constant as a scene-size limit.
+// First sizes for small and medium scenes. A schedule call that outgrows the records, the cursors or the ring
+// grows them before it claims, so these are not scene-size limits.
 constexpr uint32_t kInitialRecordCapacity = 1u << 20;
-constexpr uint32_t kInitialCursorCapacity = 1u << 15;
+constexpr uint32_t kInitialCursorCapacity = 1u << 16; // a row takes a cursor and a row sum
 constexpr uint32_t kTableRingBytes        = 1u << 20;
-constexpr uint32_t kRetireFrameCount      = IDevice::kMaxSupportedFramesInFlight + 1u;
-} // namespace
+constexpr uint32_t kRetireFrameCount      = RetiredBufferQueue::kFrames;
 
-namespace
-{
-constexpr uint32_t kStaticCasterClass  = static_cast<uint32_t>(GPUDrawStreamBuilder::CasterClass::Static);
-constexpr uint32_t kDynamicCasterClass = static_cast<uint32_t>(GPUDrawStreamBuilder::CasterClass::Dynamic);
-
-// Where one scatter call puts the class blocks of the slices that split caster classes.
-// A split slice has no tail, so its static and dynamic cursor halves follow its head half.
-struct CasterClassLayout
-{
-    uint32_t callRecordBase   = 0;
-    uint32_t blockRecords     = 0;
-    uint32_t stagingBlock     = 0;
-    uint32_t drawBlock        = 0;
-    uint32_t cursorHalfStride = 0;
-
-    uint32_t CursorBase(uint32_t sliceCursorBase, uint32_t casterClass) const
-    {
-        return sliceCursorBase + cursorHalfStride * (1u + casterClass);
-    }
-    uint32_t StagingRecordBase(uint32_t classIndex, uint32_t casterClass) const
-    {
-        return callRecordBase + (stagingBlock + 2u * classIndex + casterClass) * blockRecords;
-    }
-    uint32_t DrawRecordBase(uint32_t classIndex, uint32_t casterClass) const
-    {
-        return callRecordBase + (drawBlock + 2u * classIndex + casterClass) * blockRecords;
-    }
-    // The class segment of one row or run. Absent (maxDrawCount 0) for a slice with no class blocks.
-    GPUDrawStreamBuilder::BatchDrawSegment Segment(uint32_t classIndex, uint32_t sliceCursorBase,
-                                                   uint32_t casterClass, uint32_t recordOffset,
-                                                   uint32_t countSlot, uint32_t capacity) const
-    {
-        GPUDrawStreamBuilder::BatchDrawSegment segment{};
-        if (classIndex == GPUDrawStreamBuilder::kNoCasterClassBlock)
-            return segment;
-        segment.cmdByteOffset =
-            static_cast<size_t>(DrawRecordBase(classIndex, casterClass) + recordOffset) * kDrawCommandStride;
-        segment.countByteOffset =
-            static_cast<size_t>(CursorBase(sliceCursorBase, casterClass) + countSlot) * sizeof(uint32_t);
-        segment.maxDrawCount = capacity;
-        return segment;
-    }
-};
+// The fix that the failed-growth error gives for each cause.
+constexpr const char* kGrowthFixFreeMemory =
+    "To fix, free GPU memory: close other programs that use the GPU, or remove renderers from the scene.";
+constexpr const char* kGrowthFixFewerTableUploads =
+    "To fix, upload fewer batch tables in a frame: each scatter call uploads one row for each material and mesh "
+    "batch, so draw fewer views or use fewer material and mesh pairs.";
 } // namespace
 
 namespace
@@ -1276,6 +1274,7 @@ void GPUDrawStreamBuilder::FillTableRuns(std::span<const BatchTableEntry> table,
 {
     out.runs.clear();
     out.rowRun.clear();
+    out.longestRun = 0u;
     if (!groupActive || table.empty())
         return;
     out.rowRun.resize(table.size());
@@ -1290,11 +1289,94 @@ void GPUDrawStreamBuilder::FillTableRuns(std::span<const BatchTableEntry> table,
         if (newRun)
         {
             runStart = r;
-            out.runs.push_back({r, 0u});
+            out.runs.push_back({r, 0u, 0u});
         }
-        out.runs.back().capacity += table[r].capacity;
+        TableRun& run = out.runs.back();
+        run.capacity += table[r].capacity;
+        // RowLive in Includes/draw_stream_row_passes.glsl rounds each row separately.
+        // Two odd rows cannot combine their spare slots into a crossfade pair.
+        run.tailCapacity += TailDrawBound(table[r].capacity);
         out.rowRun[r] = {runStart, static_cast<uint32_t>(out.runs.size() - 1u)};
+        out.longestRun = std::max(out.longestRun, r - runStart + 1u);
     }
+}
+
+namespace
+{
+template <typename T>
+bool KeptEquals(const std::vector<T>& kept, std::span<const T> input)
+{
+    return std::equal(kept.begin(), kept.end(), input.begin(), input.end());
+}
+} // namespace
+
+void GPUDrawStreamBuilder::PrepareBatchTables(const BatchRegistry& registry,
+                                              std::span<const uint8_t> materialDepthClass,
+                                              std::span<const uint32_t> materialColorClass,
+                                              std::span<const uint32_t> meshPoolOrdered,
+                                              std::span<const uint32_t> orderedToGroup, bool groupActive,
+                                              bool colorMergeActive, bool needsShadow)
+{
+    ScatterBatchTables& kept = m_BatchTables;
+    const bool colorCurrent = kept.registryRevision == registry.Revision() &&
+                              KeptEquals(kept.materialColorClass, materialColorClass) &&
+                              KeptEquals(kept.meshPoolOrdered, meshPoolOrdered) &&
+                              KeptEquals(kept.orderedToGroup, orderedToGroup);
+    const bool shadowCurrent =
+        colorCurrent && kept.shadowBuilt && KeptEquals(kept.materialDepthClass, materialDepthClass);
+    if (colorCurrent && (!needsShadow || shadowCurrent))
+        return;
+
+    // The merge maps of the builders take their memory from this scope; the rows go to the kept vectors.
+    Memory::ScratchScope scratch;
+    const size_t tableCapacity = BatchTableCapacity(registry);
+    if (!colorCurrent)
+    {
+        kept.registryRevision = registry.Revision();
+        kept.materialColorClass.assign(materialColorClass.begin(), materialColorClass.end());
+        kept.meshPoolOrdered.assign(meshPoolOrdered.begin(), meshPoolOrdered.end());
+        kept.orderedToGroup.assign(orderedToGroup.begin(), orderedToGroup.end());
+        kept.colorRows.resize(tableCapacity);
+        const size_t colorRowCount =
+            (colorMergeActive ? BuildColorBatchTable(registry, materialColorClass, meshPoolOrdered, kept.colorRows,
+                                                     scratch.Resource(), &kept.colorRecords)
+                              : BuildBatchTable(registry, meshPoolOrdered, kept.colorRows, scratch.Resource(),
+                                                &kept.colorRecords))
+                .size();
+        kept.colorRows.resize(colorRowCount);
+        FillTableRuns(kept.colorRows, orderedToGroup, groupActive, kept.colorRuns);
+        kept.shadowBuilt = false;
+        kept.shadowRows.clear();
+        kept.shadowRecords = 0u;
+        FillTableRuns({}, orderedToGroup, groupActive, kept.shadowRuns);
+    }
+    if (needsShadow && !shadowCurrent)
+    {
+        kept.materialDepthClass.assign(materialDepthClass.begin(), materialDepthClass.end());
+        kept.shadowRows.resize(tableCapacity);
+        const size_t shadowRowCount = BuildShadowBatchTable(registry, materialDepthClass, meshPoolOrdered,
+                                                            kept.shadowRows, scratch.Resource(), &kept.shadowRecords)
+                                          .size();
+        kept.shadowRows.resize(shadowRowCount);
+        FillTableRuns(kept.shadowRows, orderedToGroup, groupActive, kept.shadowRuns);
+        kept.shadowBuilt = true;
+        assert(kept.shadowRecords == kept.colorRecords &&
+               "shadow table Σ capacities must equal color table's (merging only reduces rows)");
+    }
+    ++kept.revision;
+    ++m_BatchTableBuildCount;
+    LogLongestRun();
+}
+
+void GPUDrawStreamBuilder::LogLongestRun()
+{
+    const uint32_t color  = m_BatchTables.colorRuns.longestRun;
+    const uint32_t shadow = m_BatchTables.shadowRuns.longestRun;
+    if (std::max(color, shadow) / 2u < m_LoggedRunRows)
+        return;
+    m_LoggedRunRows = std::max(color, shadow);
+    Logger::Log::Info("[GPUDrawStream] longest draw run: {} of {} color rows, {} of {} shadow rows", color,
+                      m_BatchTables.colorRows.size(), shadow, m_BatchTables.shadowRows.size());
 }
 
 uint64_t ScatterArenaRecordBytes(uint32_t blocks, uint32_t recordsPerBlock)
@@ -1326,25 +1408,16 @@ void GPUDrawStreamBuilder::ReportArenaPastBindingRange(uint32_t rows, uint32_t s
                        FormatGroupedInteger(byteLimit), bound, passNameSuffix ? passNameSuffix : "");
 }
 
-void GPUDrawStreamBuilder::RetireBuffer(BufferHandle handle)
-{
-    if (handle.IsValid())
-        m_RetiredBuffers.push_back({handle, kRetireFrameCount});
-}
-
 void GPUDrawStreamBuilder::RetireOutgrownArenaBuffers()
 {
-    // Drop every buffer a pending capacity has outgrown; the next
-    // EnsureArenaBuffers recreates it at the requested size. Retirement (not
-    // destruction) is what makes this safe while last frame's consumers are
-    // still in flight. Records and indirection always grow as a pair (one uint
-    // per record).
+    // Retires each outgrown buffer; EnsureArenaBuffers makes it again at the pending size. This frame's earlier
+    // passes and the frames in flight keep reading the retired buffer. Records and indirection grow as a pair.
     if (m_PendingRecordCapacity > m_RecordCapacity && m_SharedRecords.IsValid())
     {
         Logger::Log::Info("[GPUDrawStream] growing scatter arena: {} -> {} records",
                           m_RecordCapacity, m_PendingRecordCapacity);
-        RetireBuffer(m_SharedRecords);
-        RetireBuffer(m_SharedIndirection);
+        m_RetiredBuffers.Retire(m_SharedRecords);
+        m_RetiredBuffers.Retire(m_SharedIndirection);
         m_SharedRecords            = BufferHandle{};
         m_SharedIndirection        = BufferHandle{};
         m_SharedIndirectionAddress = 0;
@@ -1354,10 +1427,7 @@ void GPUDrawStreamBuilder::RetireOutgrownArenaBuffers()
     {
         Logger::Log::Info("[GPUDrawStream] growing scatter cursor arena: {} -> {} cursors",
                           m_CursorCapacity, m_PendingCursorCapacity);
-        RetireBuffer(m_SharedCursors);
-        // The readback slots are sized off the cursor capacity, so they grow
-        // with cursors (retire the outgrown ring — an in-flight copy may target it).
-        m_StatsReadback->Retire(kRetireFrameCount);
+        m_RetiredBuffers.Retire(m_SharedCursors);
         m_SharedCursors        = BufferHandle{};
         m_CursorCapacity       = 0;
     }
@@ -1368,7 +1438,7 @@ void GPUDrawStreamBuilder::RetireOutgrownArenaBuffers()
     {
         Logger::Log::Info("[GPUDrawStream] growing scatter table ring: {} -> {} B",
                           m_TableRingBytes, m_PendingTableRingBytes);
-        RetireBuffer(m_TableRing);
+        m_RetiredBuffers.Retire(m_TableRing);
         m_TableRing      = BufferHandle{};
         m_TableRingBytes = 0;
     }
@@ -1427,8 +1497,7 @@ bool GPUDrawStreamBuilder::EnsureArenaBuffers()
         {
             BufferDesc cursors{};
             cursors.size = static_cast<size_t>(cursorCapacity) * sizeof(uint32_t);
-            // TransferSrc lets the end-of-scatter copy mirror the written cursor
-            // range into the frame's readback slot for CPU passed-caster reduction.
+            // TransferSrc: the GPU tests copy draw counts out of the buffer.
             cursors.usage = static_cast<uint32_t>(BufferUsage::Storage)
                           | static_cast<uint32_t>(BufferUsage::Indirect)
                           | static_cast<uint32_t>(BufferUsage::TransferSrc)
@@ -1443,13 +1512,12 @@ bool GPUDrawStreamBuilder::EnsureArenaBuffers()
         {
             BufferDesc stats{};
             stats.size  = StatsRegionBytes();
-            // TransferSrc: the per-slice rows are copied into the host-cached
-            // frame's readback slot at the end of the pass (a direct CPU read of
-            // this Upload buffer does not reflect the shader's atomic writes).
+            // TransferSrc: the pass copies the per-slice rows into the frame's
+            // readback slot at its end.
             stats.usage = static_cast<uint32_t>(BufferUsage::Storage)
                         | static_cast<uint32_t>(BufferUsage::TransferSrc)
                         | static_cast<uint32_t>(BufferUsage::TransferDst);
-            stats.memoryUsage = BufferMemoryUsage::Upload; // device atomic target
+            stats.memoryUsage = BufferMemoryUsage::DeviceLocal; // the target of the shaders' atomics
             stats.debugName   = "GPUDrawStream.ScatterStats";
             m_SharedStats     = m_Device->CreateBuffer(stats);
         }
@@ -1464,7 +1532,9 @@ bool GPUDrawStreamBuilder::EnsureArenaBuffers()
             table.debugName   = "GPUDrawStream.BatchTableRing";
             m_TableRing       = m_Device->CreateBuffer(table);
             m_TableRingBytes  = tableRingBytes;
-            m_TableRingCursor = 0u; // fresh ring — restart the monotonic cursor
+            // A fresh ring holds no upload of this frame.
+            m_TableRingCursor     = 0u;
+            m_TableRingFrameBytes = 0u;
         }
 
         // Never-read stand-in for bindings 10, 12 and 13, so a slice with no
@@ -1483,21 +1553,23 @@ bool GPUDrawStreamBuilder::EnsureArenaBuffers()
             m_HistoryStandIn    = m_Device->CreateBuffer(standIn);
         }
 
-        // Readback slots sized in lockstep with the cursor arena. Recreated by
-        // the cursor-growth path (RetireOutgrownArenaBuffers) whenever cursors grow.
-        m_StatsReadback->Ensure(StatsRowBytes(), m_CursorCapacity);
+        m_StatsReadback->Ensure(StatsRowBytes());
     }
     catch (const std::exception& e)
     {
-        Logger::Log::Error("[GPUDrawStream] arena buffer creation failed: {}", e.what());
+        ReportArenaGrowthFailure(e.what(), kGrowthFixFreeMemory);
         return false;
     }
 
     if (!m_SharedRecords.IsValid() || !m_SharedCursors.IsValid()
         || !m_SharedIndirection.IsValid() || !m_SharedStats.IsValid() || !m_TableRing.IsValid()
         || !m_StatsReadback->IsReady() || !m_HistoryStandIn.IsValid())
+    {
+        ReportArenaGrowthFailure("the device returned no buffer", kGrowthFixFreeMemory);
         return false;
+    }
 
+    m_ArenaGrowthFailureReported = false;
     m_PendingRecordCapacity = 0;
     m_PendingCursorCapacity = 0;
     m_PendingTableRingBytes = 0;
@@ -1511,25 +1583,11 @@ void GPUDrawStreamBuilder::BeginArenaFrame()
         m_ArenaPastBindingReported = false;
     ++m_ArenaFrameStamp;
 
-    for (auto it = m_RetiredBuffers.begin(); it != m_RetiredBuffers.end();)
-    {
-        if (--it->framesLeft == 0u)
-        {
-            if (m_Device && it->handle.IsValid())
-                m_Device->DestroyBuffer(it->handle);
-            it = m_RetiredBuffers.erase(it);
-        }
-        else
-        {
-            ++it;
-        }
-    }
-
-    m_StatsReadback->TickRetired();
+    if (m_Device)
+        m_RetiredBuffers.Tick(*m_Device);
 
     // Close the previous frame's stats record with the recompute count after it (no gate of this frame has run
-    // yet), then reduce the newest completed frame into the reading and return its tripwire counters. Runs before
-    // RetireOutgrownArenaBuffers, which can retire the ring that holds the previous frame's slot.
+    // yet), then reduce the newest completed frame into the reading and return its tripwire counters.
     //
     // Tripwire: a later flush in the frame (phase-B recovery, a view's own scatter call) can change a row of a
     // world that a recorded slice reads after that slice took its table; the slice then drops the draw for one frame
@@ -1569,16 +1627,10 @@ void GPUDrawStreamBuilder::BeginArenaFrame()
         m_TripwireLatched = false; // re-arm once the counters clear
     }
 
-    RetireOutgrownArenaBuffers();
-
     m_ArenaRecordCursor    = 0;
     m_ArenaCursorCursor    = 0;
     m_ArenaStatsCursor     = 0;
-    m_ArenaSkipLogged      = false;
     m_TableRingFrameBytes  = 0;
-    m_ClassMapUploaded     = false;
-    m_ClassMapRingOffset   = 0;
-    m_ClassMapBytes        = 0;
     m_FrameSlices.clear();
     m_ScatterCallListsTaken = 0;
     m_RangeMap.Clear();
@@ -1590,6 +1642,89 @@ void GPUDrawStreamBuilder::OnFrameSubmitted(const RenderGraph::RGFrame& frame,
                                             const IDevice::GpuSyncToken& token)
 {
     m_StatsReadback->OnFrameSubmitted(frame, token);
+}
+
+bool GPUDrawStreamBuilder::HasCulledShadowSlices(const RenderGraph::RGFrame& frame, uint32_t viewId,
+                                                 std::span<const uint32_t> offsets, const BatchRegistry& registry) const
+{
+    if (!m_BatchTables.shadowBuilt || registry.Revision() != m_BatchTables.registryRevision ||
+        offsets.empty() || offsets.size() > kMaxViewsPerCullingDispatch)
+        return false;
+    uint32_t mask = 0;
+    for (size_t i = 0; i < m_ScatterCallListsTaken; ++i)
+    {
+        const ScatterCallLists& call = *m_ScatterCallLists[i];
+        for (const SliceRegistration& slice : call.slices)
+        {
+            if (slice.viewId != viewId || slice.cascadeIndex >= offsets.size() || slice.phase != SlicePhase::A)
+                continue;
+            const uint32_t bit = 1u << slice.cascadeIndex;
+            if ((mask & bit) != 0 || call.scheduledFrame != &frame || call.frameIndex != frame.FrameIndex() ||
+                call.tableRevision != m_BatchTables.revision || slice.table != SliceTable::Shadow ||
+                slice.disableVisibilityCheck ||
+                slice.visibilityOffsetBytes != offsets[slice.cascadeIndex] * sizeof(uint32_t))
+                return false;
+            mask |= bit;
+        }
+    }
+    return mask == (1u << offsets.size()) - 1u;
+}
+
+uint32_t GPUDrawStreamBuilder::ShadowMaterialCapacity(uint32_t materialIndex) const
+{
+    const auto& table = m_BatchTables;
+    if (!table.shadowBuilt || materialIndex >= kSharedDepthDoubleSidedSentinel ||
+        (materialIndex < table.materialDepthClass.size() &&
+         table.materialDepthClass[materialIndex] != static_cast<uint8_t>(MaterialDepthClass::MaterialDependent)))
+        return 0;
+
+    // BuildShadowBatchTable prefix-sums live counts after grouping. Material-dependent
+    // rows remain one contiguous run even with mesh ordering and winding splits.
+    const auto& rows = table.shadowRows;
+    const auto run = std::ranges::equal_range(rows, materialIndex, {}, &BatchTableEntry::materialIndex);
+    if (run.empty())
+        return 0;
+    return run.back().recordOffset + run.back().capacity - run.front().recordOffset;
+}
+
+void GPUDrawStreamBuilder::LimitCascadeScatters(const RenderGraph::RGFrame& frame, uint32_t viewId, uint32_t mask,
+                                               CascadeScatter mode)
+{
+    assert(mask < (1u << kMaxViewsPerCullingDispatch) && "only directional cascades can limit scatter");
+    for (size_t i = 0; i < m_ScatterCallListsTaken; ++i)
+    {
+        ScatterCallLists& call = *m_ScatterCallLists[i];
+        if (call.scheduledFrame != &frame || call.frameIndex != frame.FrameIndex())
+            continue;
+        for (size_t s = 0; s < call.slices.size(); ++s)
+        {
+            const SliceRegistration& slice = call.slices[s];
+            if (slice.table != SliceTable::Shadow || slice.viewId != viewId || slice.cascadeIndex >= 32u ||
+                (mask & (1u << slice.cascadeIndex)) == 0u)
+                continue;
+
+            SuffixElisionGate* gate = m_ElisionGates.Find(call.elisionKey);
+            if (mode == CascadeScatter::HeadsOnly)
+            {
+                // The reuse key predates the draw decision. Populate both classes
+                // on the last dispatch before reuse so a later split can read them.
+                if (gate && gate->Gate.ConsecutiveMatches() < kElisionSettleFrames - 1u)
+                {
+                    call.classIndex[s] = kNoCasterClassBlock;
+                    m_StatsReadback->DropStaticCount(call.statsBase + static_cast<uint32_t>(s));
+                }
+                continue;
+            }
+
+            // A deferred slice clears its cursors and produces no commands.
+            if (gate)
+                gate->Gate.ForceRecompute();
+            if (call.deferred.empty())
+                call.deferred.resize(call.slices.size(), 0u);
+            call.deferred[s] = 1u;
+            m_StatsReadback->DeferSlice(call.statsBase + static_cast<uint32_t>(s));
+        }
+    }
 }
 
 void GPUDrawStreamBuilder::RegisterSlice(const SliceRegistration& slice)
@@ -1639,6 +1774,11 @@ GPUDrawStreamBuilder::ScatterStats GPUDrawStreamBuilder::ReadScatterStats() cons
 const std::vector<GPUDrawStreamBuilder::ShadowArcSliceStat>& GPUDrawStreamBuilder::GetShadowArcStats() const
 {
     return m_StatsReadback->Reading();
+}
+
+std::span<const GPUDrawStreamBuilder::ScatterSliceLevelStats> GPUDrawStreamBuilder::GetShadowArcLevelStats() const
+{
+    return m_StatsReadback->ReadingLevels();
 }
 
 uint32_t GPUDrawStreamBuilder::StatsRowBytes() const
@@ -1703,9 +1843,32 @@ uint32_t GPUDrawStreamBuilder::LookupShadowSurvivors(const std::vector<ShadowArc
     for (const ShadowArcSliceStat& s : stats)
     {
         if (s.viewId == viewId && s.cascadeIndex == cascadeIndex && s.phase == phaseByte)
-            return s.passedCasters;
+            return s.deferred ? kShadowSurvivorsUnknown : s.passedCasters;
     }
     return kShadowSurvivorsUnknown;
+}
+
+uint32_t GPUDrawStreamBuilder::LookupShadowStaticCasters(const std::vector<ShadowArcSliceStat>& stats,
+                                                         uint32_t viewId, uint8_t cascadeIndex)
+{
+    // A deferred phase drew no records, so it adds none. A known count needs one split phase.
+    uint32_t total = kShadowSurvivorsUnknown;
+    for (const ShadowArcSliceStat& s : stats)
+    {
+        if (s.viewId != viewId || s.cascadeIndex != cascadeIndex || s.deferred ||
+            s.staticCasters == kShadowSurvivorsUnknown)
+            continue;
+        total = (total == kShadowSurvivorsUnknown ? 0u : total) + s.staticCasters;
+    }
+    return total;
+}
+
+uint32_t GPUDrawStreamBuilder::NewestShadowStaticCasters(uint32_t viewId, uint8_t cascadeIndex,
+                                                         uint64_t sinceFrame) const
+{
+    if (!m_StatsReadback->HasReading() || m_StatsReadback->ReadingFrame() < sinceFrame)
+        return kShadowSurvivorsUnknown;
+    return LookupShadowStaticCasters(m_StatsReadback->Reading(), viewId, cascadeIndex);
 }
 
 uint32_t GPUDrawStreamBuilder::PreviousFrameShadowSurvivors(uint32_t viewId, uint8_t cascadeIndex,
@@ -1719,40 +1882,80 @@ uint32_t GPUDrawStreamBuilder::PreviousFrameShadowSurvivors(uint32_t viewId, uin
 }
 
 bool GPUDrawStreamBuilder::ArenaExhausted(uint32_t neededRecords, uint32_t neededCursors,
-                                          size_t tableBytes) const
+                                          size_t ringBytes) const
 {
+    // The ring holds kRetireFrameCount frames of uploads, so its cursor never laps a table that the GPU still reads.
     return m_ArenaRecordCursor + neededRecords > m_RecordCapacity
-           || m_ArenaCursorCursor + neededCursors > m_CursorCapacity || tableBytes > m_TableRingBytes;
+           || m_ArenaCursorCursor + neededCursors > m_CursorCapacity
+           || (uint64_t{m_TableRingFrameBytes} + ringBytes) * kRetireFrameCount > m_TableRingBytes;
+}
+
+bool GPUDrawStreamBuilder::GrowArenaFor(uint32_t neededRecords, uint32_t neededCursors, size_t ringBytes,
+                                        uint64_t maxArenaRecords)
+{
+    // Each outgrown buffer asks for its frame total plus half. The claims of this frame stay where they are, so a
+    // buffer that grows mid-frame leaves its first part unused until the next frame.
+    if (m_ArenaRecordCursor + neededRecords > m_RecordCapacity)
+    {
+        const uint64_t need = uint64_t{m_ArenaRecordCursor} + neededRecords;
+        m_PendingRecordCapacity = std::max(
+            m_PendingRecordCapacity, static_cast<uint32_t>(std::min(need + need / 2u, maxArenaRecords)));
+    }
+    if (m_ArenaCursorCursor + neededCursors > m_CursorCapacity)
+    {
+        const uint32_t need = m_ArenaCursorCursor + neededCursors;
+        m_PendingCursorCapacity = std::max(m_PendingCursorCapacity, need + need / 2u);
+    }
+    if ((uint64_t{m_TableRingFrameBytes} + ringBytes) * kRetireFrameCount > m_TableRingBytes)
+    {
+        const uint64_t need = (uint64_t{m_TableRingFrameBytes} + ringBytes) * kRetireFrameCount;
+        m_PendingTableRingBytes = static_cast<uint32_t>(
+            std::min<uint64_t>(std::max<uint64_t>(m_PendingTableRingBytes, need + need / 2u), 0xFFFFFFFFull));
+    }
+    // Growth is the only heap and device request of this path: at a scene load or a large change, once for each
+    // outgrown buffer. A pass declared earlier in this frame keeps its handles, and the retired buffers live
+    // kRetireFrameCount frames, so no reference outlives its buffer.
+    RetireOutgrownArenaBuffers();
+    if (!EnsureArenaBuffers())
+        return false;
+    if (!ArenaExhausted(neededRecords, neededCursors, ringBytes))
+        return true;
+    ReportArenaGrowthFailure("the table ring cannot pass 4 GiB", kGrowthFixFewerTableUploads);
+    return false;
+}
+
+void GPUDrawStreamBuilder::ReportArenaGrowthFailure(const char* cause, const char* fix)
+{
+    if (m_ArenaGrowthFailureReported)
+        return;
+    m_ArenaGrowthFailureReported = true;
+    Logger::Log::Error("[GPUDrawStream] the scatter arena cannot grow to {} records, {} cursors and a {} B table ring "
+                       "({}). The scatter calls that need it draw nothing until it grows. {}",
+                       std::max(m_PendingRecordCapacity, m_RecordCapacity),
+                       std::max(m_PendingCursorCapacity, m_CursorCapacity),
+                       std::max(m_PendingTableRingBytes, m_TableRingBytes), cause, fix);
 }
 
 uint32_t GPUDrawStreamBuilder::UploadToTableRing(void* mapped, size_t align, const void* src, size_t bytes)
 {
     if (!mapped)
         return 0u; // elided call: the ring content is an input to skipped dispatches only
+    const uint32_t offset = ReserveTableRingRange(align, bytes);
+    if (bytes > 0u)
+        std::memcpy(static_cast<uint8_t*>(mapped) + offset, src, bytes);
+    return offset;
+}
+
+uint32_t GPUDrawStreamBuilder::ReserveTableRingRange(size_t align, size_t bytes)
+{
     uint32_t offset = static_cast<uint32_t>((m_TableRingCursor + align - 1u) / align * align);
     if (offset + bytes > m_TableRingBytes)
         offset = 0u; // wrap
     m_TableRingCursor = offset + static_cast<uint32_t>(bytes);
-    if (bytes > 0u)
-        std::memcpy(static_cast<uint8_t*>(mapped) + offset, src, bytes);
-    // The cursor never laps an in-flight region only while one frame's ring bytes times
-    // kRetireFrameCount fit the ring. When they do not, this frame's write stands and the ring
-    // grows at the next BeginArenaFrame, so an in-flight table can be stale for one frame.
+    // Each claim counts its bytes and one alignment, as the schedule guard's bound does.
     m_TableRingFrameBytes += static_cast<uint32_t>(bytes) + static_cast<uint32_t>(align);
-    if (m_TableRingFrameBytes * kRetireFrameCount > m_TableRingBytes)
-    {
-        const uint64_t need = static_cast<uint64_t>(m_TableRingFrameBytes) * kRetireFrameCount;
-        m_PendingTableRingBytes = static_cast<uint32_t>(
-            std::min<uint64_t>(std::max<uint64_t>(m_PendingTableRingBytes, need + need / 2u), 0xFFFFFFFFull));
-        if (!m_ArenaSkipLogged)
-        {
-            Logger::Log::Error("[GPUDrawStream] table ring headroom exceeded ({} B/frame x {} "
-                               "frames > {} B ring) — growing to {} B next frame",
-                               m_TableRingFrameBytes, kRetireFrameCount, m_TableRingBytes,
-                               m_PendingTableRingBytes);
-            m_ArenaSkipLogged = true;
-        }
-    }
+    assert(uint64_t{m_TableRingFrameBytes} * kRetireFrameCount <= m_TableRingBytes &&
+           "the schedule guard grows the ring before an upload that passes its headroom");
     return offset;
 }
 
@@ -1771,6 +1974,8 @@ RenderGraph::RGBuffer GPUDrawStreamBuilder::ScheduleUnifiedScatter(
         m_ScatterCallLists.push_back(std::make_unique<ScatterCallLists>());
     ScatterCallLists& lists = *m_ScatterCallLists[m_ScatterCallListsTaken++];
     const uint64_t listsStamp = m_ArenaFrameStamp;
+    lists.scheduledFrame = nullptr;
+    lists.deferred.clear();
     lists.slices.assign(m_FrameSlices.begin(), m_FrameSlices.end());
     m_FrameSlices.clear();
     const std::vector<SliceRegistration>& slices = lists.slices;
@@ -1784,10 +1989,10 @@ RenderGraph::RGBuffer GPUDrawStreamBuilder::ScheduleUnifiedScatter(
     assert(meshPoolOrdered.empty() == orderedToGroup.empty()
            && "pass both consolidation spans or neither");
     const bool groupActive = !meshPoolOrdered.empty() && !orderedToGroup.empty();
-    // The mesh-major compaction pass is load-bearing under consolidation (the
-    // published draw block is ITS output); a missing package drops the call
+    // The row sums count the records of every slice, and the mesh-major compaction pass is load-bearing
+    // under consolidation (the published draw block is ITS output); a missing package drops the call
     // loudly rather than publishing ranges over never-written records.
-    if (groupActive && !GetOrCreateGroupCompactPipeline().IsValid())
+    if (!GetOrCreateRowSumsPipeline().IsValid() || (groupActive && !GetOrCreateGroupCompactPipeline().IsValid()))
         return {};
     if (!m_SentinelBuffer.IsValid())
     {
@@ -1863,38 +2068,19 @@ RenderGraph::RGBuffer GPUDrawStreamBuilder::ScheduleUnifiedScatter(
     const bool callCrossfadeActive =
         std::any_of(slices.begin(), slices.end(), sliceCrossfades);
 
-    // Both tables live in this scope: they are read only while this call
-    // declares its passes (the ring upload and the elision digest copy them).
-    Memory::ScratchScope scratch;
-    const size_t tableCapacity = BatchTableCapacity(registry);
-    uint32_t colorRecords = 0u;
-    const std::span<BatchTableEntry> colorRows =
-        scratch.AllocateArrayForOverwrite<BatchTableEntry>(tableCapacity);
-    const std::span<const BatchTableEntry> colorTable =
-        colorMergeActive ? BuildColorBatchTable(registry, materialColorClass, meshPoolOrdered,
-                                                colorRows, scratch.Resource(), &colorRecords)
-                         : BuildBatchTable(registry, meshPoolOrdered, colorRows, scratch.Resource(),
-                                           &colorRecords);
+    // The tables are kept between calls and read only while this call declares its passes (the ring upload copies
+    // them). A call with no shadow slice reads no shadow table.
+    PrepareBatchTables(registry, materialDepthClass, materialColorClass, meshPoolOrdered, orderedToGroup, groupActive,
+                       colorMergeActive, anyShadowSlice);
+    const std::span<const BatchTableEntry> colorTable = m_BatchTables.colorRows;
+    const uint32_t colorRecords = m_BatchTables.colorRecords;
     if (colorTable.empty() || colorRecords == 0u)
         return {};
-
-    uint32_t shadowRecords = 0u;
-    std::span<const BatchTableEntry> shadowTable;
-    if (anyShadowSlice)
-    {
-        shadowTable = BuildShadowBatchTable(
-            registry, materialDepthClass, meshPoolOrdered,
-            scratch.AllocateArrayForOverwrite<BatchTableEntry>(tableCapacity), scratch.Resource(),
-            &shadowRecords);
-        assert(shadowRecords == colorRecords
-               && "shadow table Σ capacities must equal color table's (merging only reduces rows)");
-    }
-
-    // The run layouts live in the call's slot, so a warm frame reuses their storage.
-    FillTableRuns(colorTable, orderedToGroup, groupActive, lists.colorRuns);
-    FillTableRuns(shadowTable, orderedToGroup, groupActive, lists.shadowRuns);
-    const TableRunLayout& colorRuns  = lists.colorRuns;
-    const TableRunLayout& shadowRuns = lists.shadowRuns;
+    static const TableRunLayout kNoRuns{};
+    const std::span<const BatchTableEntry> shadowTable =
+        anyShadowSlice ? std::span<const BatchTableEntry>(m_BatchTables.shadowRows) : std::span<const BatchTableEntry>{};
+    const TableRunLayout& colorRuns  = m_BatchTables.colorRuns;
+    const TableRunLayout& shadowRuns = anyShadowSlice ? m_BatchTables.shadowRuns : kNoRuns;
 
     const uint32_t snapshotRecords  = colorRecords;
     const uint32_t colorBatchCount  = static_cast<uint32_t>(colorTable.size());
@@ -1903,11 +2089,12 @@ RenderGraph::RGBuffer GPUDrawStreamBuilder::ScheduleUnifiedScatter(
     // (merging only reduces rows), so this is colorBatchCount; std::max keeps it
     // robust regardless. Under consolidation each half appends its table's
     // per-RUN count slots after the row cursors — the DrawIndexedIndirectCount
-    // counts the compact pass writes (rows keep their scatter cursors for
-    // capacity bounds, passed-caster stats, and the compact pass's live sums).
-    const uint32_t cursorHalfStride = std::max(
-        colorBatchCount + static_cast<uint32_t>(colorRuns.runs.size()),
-        shadowBatchCount + static_cast<uint32_t>(shadowRuns.runs.size()));
+    // counts the compact pass writes. The row sums come last.
+    const uint32_t colorRunCount  = static_cast<uint32_t>(colorRuns.runs.size());
+    const uint32_t shadowRunCount = static_cast<uint32_t>(shadowRuns.runs.size());
+    const uint32_t cursorHalfStride =
+        std::max(colorBatchCount + colorRunCount + RowSumSlots(colorBatchCount),
+                 shadowBatchCount + shadowRunCount + RowSumSlots(shadowBatchCount));
 
     const uint32_t sliceCount    = static_cast<uint32_t>(slices.size());
     // Tail blocks belong to the TAIL-CAPABLE slices, not to every slice. Only a
@@ -1974,81 +2161,27 @@ RenderGraph::RGBuffer GPUDrawStreamBuilder::ScheduleUnifiedScatter(
         align = sizeof(BatchTableEntry);
     const size_t colorTableBytes  = static_cast<size_t>(colorBatchCount) * sizeof(BatchTableEntry);
     const size_t shadowTableBytes = static_cast<size_t>(shadowBatchCount) * sizeof(BatchTableEntry);
-    // Everything this call writes into the ring needs its own aligned slot:
-    // both tables, plus (under consolidation) the ordered mesh-axis map and
-    // the per-row run maps the compact pass reads. Sizing them here keeps the
-    // grow-or-skip guard ahead of the ring-wrap headroom fallback.
+    // Under consolidation the ring also takes the ordered mesh-axis map and the per-row run maps of the compact pass.
     const size_t groupRingBytes =
         !groupActive ? 0u
                      : meshPoolOrdered.size() * sizeof(uint32_t)
                            + (colorRuns.rowRun.size() + shadowRuns.rowRun.size()) * 2u
-                                 * sizeof(uint32_t)
-                           + 3u * align;
+                                 * sizeof(uint32_t);
     // One level record per slice, each at an aligned offset, so each slice binds its own.
     const size_t sliceLevelStride = (sizeof(ScatterSliceLevel) + align - 1u) / align * align;
     const size_t sliceLevelBytes  = static_cast<size_t>(sliceCount) * sliceLevelStride;
-    const size_t combinedTableBytes =
-        colorTableBytes + shadowTableBytes + groupRingBytes + sliceLevelBytes + 3u * align;
+    // Each call makes at most kRingUploadsPerCall claims. ReserveTableRingRange counts the bytes and one
+    // alignment per claim. An elided call claims nothing.
+    constexpr size_t kRingUploadsPerCall = 7u;
+    const size_t classMapBytes = colorMergeActive ? materialColorClass.size() * sizeof(uint32_t) : 0u;
+    const size_t callRingBytes = colorTableBytes + shadowTableBytes + groupRingBytes + sliceLevelBytes + classMapBytes
+                                 + kRingUploadsPerCall * align;
 
-    // Schedule-time arena guard (design §8-A2/M2): resize BEFORE any recording —
-    // the GPU tripwire cannot prevent an out-of-bounds write. Each exhausted
-    // dimension requests its own growth.
-    if (ArenaExhausted(neededRecords, neededCursors, combinedTableBytes))
-    {
-        if (m_ArenaRecordCursor + neededRecords > m_RecordCapacity)
-        {
-            // The growth slack stops at what one binding covers.
-            const uint64_t need = arenaRecords;
-            m_PendingRecordCapacity = std::max(
-                m_PendingRecordCapacity, static_cast<uint32_t>(std::min(need + need / 2u, maxArenaRecords)));
-        }
-        if (m_ArenaCursorCursor + neededCursors > m_CursorCapacity)
-        {
-            const uint32_t need = m_ArenaCursorCursor + neededCursors;
-            m_PendingCursorCapacity = std::max(m_PendingCursorCapacity, need + need / 2u);
-        }
-        if (combinedTableBytes > m_TableRingBytes)
-        {
-            // Size for kRetireFrameCount frames of this call's tables so an
-            // in-flight dispatch is never lapped, +50% slack. Upload memory, cheap.
-            const uint64_t need = static_cast<uint64_t>(combinedTableBytes) * kRetireFrameCount;
-            m_PendingTableRingBytes = static_cast<uint32_t>(
-                std::min<uint64_t>(std::max<uint64_t>(m_PendingTableRingBytes, need + need / 2u),
-                                   0xFFFFFFFFull));
-        }
-        // Grow NOW when this is the frame's first claim. At a zero arena cursor
-        // no call this frame has claimed a range, so no pass of this frame has
-        // been recorded against these buffers and no consumer range references
-        // them — retiring and recreating here is the same operation
-        // BeginArenaFrame performs, one call later. Deferring instead costs the
-        // frame a whole pass: an undersized initial arena would present a frame
-        // with no world geometry, which no growth policy makes acceptable.
-        const bool arenaUntouchedThisFrame =
-            m_ArenaRecordCursor == 0u && m_ArenaCursorCursor == 0u && m_TableRingFrameBytes == 0u;
-        if (arenaUntouchedThisFrame)
-        {
-            RetireOutgrownArenaBuffers();
-            EnsureArenaBuffers();
-        }
-        // A mid-frame trip cannot resize (earlier calls this frame hold the
-        // current buffers in already-recorded passes), and an allocation failure
-        // cannot either: both still skip, loudly, and self-heal next frame.
-        if (ArenaExhausted(neededRecords, neededCursors, combinedTableBytes))
-        {
-            if (!m_ArenaSkipLogged)
-            {
-                Logger::Log::Error("[GPUDrawStream] scatter arena exhausted ({}+{} records of {}, "
-                                   "{}+{} cursors of {}, tables {} of {} B); "
-                                   "skipping '{}' this frame, growing next frame",
-                                   m_ArenaRecordCursor, neededRecords, m_RecordCapacity,
-                                   m_ArenaCursorCursor, neededCursors, m_CursorCapacity,
-                                   combinedTableBytes, m_TableRingBytes,
-                                   passNameSuffix ? passNameSuffix : "");
-                m_ArenaSkipLogged = true;
-            }
-            return {};
-        }
-    }
+    // Schedule-time arena guard (design §8-A2/M2): grow BEFORE this call claims or uploads, at any place in the
+    // frame. The GPU tripwire cannot prevent an out-of-bounds write.
+    if (ArenaExhausted(neededRecords, neededCursors, callRingBytes) && !GrowArenaFor(neededRecords, neededCursors,
+                                                                                      callRingBytes, maxArenaRecords))
+        return {};
 
     // Claim this call's arena ranges.
     const uint32_t callRecordBase = m_ArenaRecordCursor;
@@ -2081,12 +2214,9 @@ RenderGraph::RGBuffer GPUDrawStreamBuilder::ScheduleUnifiedScatter(
     // Deliberate exclusions from the record: per-slot GPUScene buffer handles
     // (they cycle every frame; content identity = ctx.GpuSceneEpoch) and the
     // upload-ring table OFFSETS (inputs to skipped uploads only).
-    // The only lookup of this call; the pass does not capture the gate.
-    SuffixElisionGate& elisionGate =
-        m_ElisionGates.GetOrInsert(Hashing::Fnv1a64(std::string_view(passNameSuffix ? passNameSuffix : "")));
-    if (m_PendingRecordCapacity > m_RecordCapacity || m_PendingCursorCapacity > m_CursorCapacity ||
-        m_PendingTableRingBytes > m_TableRingBytes)
-        elisionGate.Gate.ForceRecompute(); // growth applies next BeginArenaFrame — never skip into it
+    // Keep the key for a late motion plan. The gate can move as other passes register.
+    lists.elisionKey = Hashing::Fnv1a64(std::string_view(passNameSuffix ? passNameSuffix : ""));
+    SuffixElisionGate& elisionGate = m_ElisionGates.GetOrInsert(lists.elisionKey);
     ElisionInputBlob& elisionInputs = elisionGate.Inputs;
     elisionInputs.Clear();
     {
@@ -2145,6 +2275,9 @@ RenderGraph::RGBuffer GPUDrawStreamBuilder::ScheduleUnifiedScatter(
             b.Append(s.lod.cameraPos.x);
             b.Append(s.lod.cameraPos.y);
             b.Append(s.lod.cameraPos.z);
+            b.Append(s.drawPlaneNormal.x);
+            b.Append(s.drawPlaneNormal.y);
+            b.Append(s.drawPlaneNormal.z);
             b.Append(s.lod.originSector.x);
             b.Append(s.lod.originSector.y);
             b.Append(s.lod.originSector.z);
@@ -2167,25 +2300,9 @@ RenderGraph::RGBuffer GPUDrawStreamBuilder::ScheduleUnifiedScatter(
             b.Append(s.lod.lodHysteresisBand);
             b.Append(s.splitsCasterClasses);
         }
-        // Both batch tables + the run maps + the routing maps — the exact
-        // bytes the dispatches would consume (BatchTableEntry is 4×uint32,
-        // padding-free by construction).
-        b.Append(static_cast<uint32_t>(colorTable.size()));
-        b.AppendBytes(colorTable.data(), colorTable.size() * sizeof(BatchTableEntry));
-        b.Append(static_cast<uint32_t>(shadowTable.size()));
-        b.AppendBytes(shadowTable.data(), shadowTable.size() * sizeof(BatchTableEntry));
-        b.Append(static_cast<uint32_t>(colorRuns.rowRun.size()));
-        b.AppendBytes(colorRuns.rowRun.data(),
-                      colorRuns.rowRun.size() * sizeof(uint32_t) * 2u);
-        b.Append(static_cast<uint32_t>(shadowRuns.rowRun.size()));
-        b.AppendBytes(shadowRuns.rowRun.data(),
-                      shadowRuns.rowRun.size() * sizeof(uint32_t) * 2u);
-        b.Append(static_cast<uint32_t>(materialColorClass.size()));
-        b.AppendBytes(materialColorClass.data(), materialColorClass.size() * sizeof(uint32_t));
-        b.Append(static_cast<uint32_t>(meshPoolOrdered.size()));
-        b.AppendBytes(meshPoolOrdered.data(), meshPoolOrdered.size() * sizeof(uint32_t));
-        b.Append(static_cast<uint32_t>(orderedToGroup.size()));
-        b.AppendBytes(orderedToGroup.data(), orderedToGroup.size() * sizeof(uint32_t));
+        // Names both batch tables, their run maps and the class and group maps that built them: the bytes the
+        // dispatches consume. The slices above say which table each slice reads.
+        b.Append(m_BatchTables.revision);
     }
     const RecomputeElisionGate::Decision elide =
         elisionGate.Gate.Evaluate(m_ArenaFrameStamp, elisionInputs,
@@ -2248,13 +2365,9 @@ RenderGraph::RGBuffer GPUDrawStreamBuilder::ScheduleUnifiedScatter(
     }
     // Upload this call's materialColorClass map just ahead of its tables. The map changes when a
     // material registers mid-frame, so binding 8 and the table a slice binds come from one snapshot only
-    // when each call uploads its own map. GE_SCATTER_COLORMAP_PERCALL=0 uploads it once per frame.
-    if (!elide.Skip && colorMergeActive && (m_ColorMapPerCall || !m_ClassMapUploaded))
-    {
-        m_ClassMapBytes      = static_cast<uint32_t>(materialColorClass.size() * sizeof(uint32_t));
-        m_ClassMapRingOffset = UploadToTableRing(mapped, align, materialColorClass.data(), m_ClassMapBytes);
-        m_ClassMapUploaded   = true;
-    }
+    // when each call uploads its own map.
+    const uint32_t classMapRingOffset =
+        colorMergeActive ? UploadToTableRing(mapped, align, materialColorClass.data(), classMapBytes) : 0u;
     // Ordered mesh-axis map (binding 9): uploaded per call for the same reason
     // as the color-class map — the tables above were built through THIS span,
     // so the map a dispatch binds must be the same snapshot (a mid-frame mesh
@@ -2291,9 +2404,8 @@ RenderGraph::RGBuffer GPUDrawStreamBuilder::ScheduleUnifiedScatter(
     // it; shadow/off slices leave it unread but the binding must be valid).
     // Otherwise bind the color table region — a valid, never-read stand-in that
     // avoids any extra upload on the OFF path.
-    const uint32_t classBindOffset = colorMergeActive ? m_ClassMapRingOffset : colorTableOffset;
-    const uint32_t classBindBytes  =
-        colorMergeActive ? m_ClassMapBytes : static_cast<uint32_t>(colorTableBytes);
+    const uint32_t classBindOffset = colorMergeActive ? classMapRingOffset : colorTableOffset;
+    const uint32_t classBindBytes  = static_cast<uint32_t>(colorMergeActive ? classMapBytes : colorTableBytes);
     // Binding-9 (meshPoolGroup) source: the per-call map when consolidation is
     // active, else the color table region as a valid never-read stand-in (the
     // same pattern binding 8 uses on the merge-OFF path).
@@ -2344,8 +2456,8 @@ RenderGraph::RGBuffer GPUDrawStreamBuilder::ScheduleUnifiedScatter(
         const uint32_t tailCursorBase = sliceHasTail ? sliceCursorBase + cursorHalfStride : 0u;
         const uint32_t classIndex = sliceClassIndex[s];
 
-        // Record the per-slice binding so the next BeginArenaFrame can sum this
-        // slice's passed-casters (its cursor entries) and read its triangle row.
+        // Record the per-slice binding so the next BeginArenaFrame can read this
+        // slice's stats row.
         // Overflow slices (past the stats array) get no binding — no attribution.
         if (const uint32_t sliceStatsIndex = callStatsBase + s;
             sliceStatsIndex < kStatsSliceCapacity)
@@ -2355,20 +2467,14 @@ RenderGraph::RGBuffer GPUDrawStreamBuilder::ScheduleUnifiedScatter(
             sb.cascadeIndex = slice.cascadeIndex;
             sb.phase        = static_cast<uint8_t>(slice.phase);
             sb.statsIndex   = sliceStatsIndex;
-            sb.cursorBase   = sliceCursorBase;
-            sb.batchCount   = static_cast<uint32_t>(sliceTable.size());
-            // Fading instances write their pair to the tail, so the head cursors
-            // alone would under-report this slice's records mid-transition. Sum
-            // both halves: passed-casters stays "records this slice emitted",
-            // which is the quantity the measurement harnesses read.
-            sb.tailCursorBase = tailCursorBase;
+            sb.splitsCasterClasses = classIndex != kNoCasterClassBlock;
             m_StatsReadback->AddBinding(sb);
         }
         else if (sliceHasTail)
         {
             // A tail-capable slice with no binding is a hole in the crossfade
-            // census, not just missing attribution: its tail cursors are never
-            // summed, so a live fade in this slice would read as a settled zero
+            // census, not just missing attribution: its tail records are never
+            // counted, so a live fade in this slice would read as a settled zero
             // and elision would freeze its record pair. Make the whole reading
             // honest-unknown instead (ScatterStatsReadback::AddUnobservableTailSlice).
             m_StatsReadback->AddUnobservableTailSlice();
@@ -2398,18 +2504,14 @@ RenderGraph::RGBuffer GPUDrawStreamBuilder::ScheduleUnifiedScatter(
                     slice.phase));
                 range.recordBuffer = m_SharedRecords;
                 range.countBuffer  = m_SharedCursors;
+                range.indirectionAddress = m_SharedIndirectionAddress;
                 BatchDrawSegment head{};
                 head.cmdByteOffset = static_cast<size_t>(sliceRecordBase + first.recordOffset)
                                      * kDrawCommandStride;
                 head.countByteOffset =
                     static_cast<size_t>(sliceCursorBase + rowCount + g) * sizeof(uint32_t);
                 head.maxDrawCount = run.capacity;
-                // The tail block is compacted by a second dispatch of the same
-                // pass, so its run layout — bases, run count slots, dense
-                // packing — mirrors the head's exactly. run.capacity is a safe
-                // bound here (not the paired bound the unconsolidated path
-                // needs): the compact pass writes the count slot itself and
-                // rounds each row's live tail down to an even count.
+                // The tail keeps the head's layout. A zero bound omits the draw.
                 BatchDrawSegment tail{};
                 if (sliceHasTail)
                 {
@@ -2417,7 +2519,7 @@ RenderGraph::RGBuffer GPUDrawStreamBuilder::ScheduleUnifiedScatter(
                                          * kDrawCommandStride;
                     tail.countByteOffset =
                         static_cast<size_t>(tailCursorBase + rowCount + g) * sizeof(uint32_t);
-                    tail.maxDrawCount = run.capacity;
+                    tail.maxDrawCount = run.tailCapacity;
                 }
                 // The compact pass packs each class block into its own runs and count slots.
                 const uint32_t countSlot = rowCount + g;
@@ -2459,6 +2561,7 @@ RenderGraph::RGBuffer GPUDrawStreamBuilder::ScheduleUnifiedScatter(
                     slice.viewId, slice.cascadeIndex, e.materialIndex, realMesh, slice.phase));
                 range.recordBuffer = m_SharedRecords;
                 range.countBuffer  = m_SharedCursors;
+                range.indirectionAddress = m_SharedIndirectionAddress;
                 BatchDrawSegment head{};
                 head.cmdByteOffset = static_cast<size_t>(sliceRecordBase + e.recordOffset)
                                      * kDrawCommandStride;
@@ -2505,25 +2608,31 @@ RenderGraph::RGBuffer GPUDrawStreamBuilder::ScheduleUnifiedScatter(
             m_PublishedSliceKeys.Insert(sliceKey);
     }
 
-    const RenderGraph::RGBuffer ordering =
-        frame.ImportExternalBuffer("DrawStream.Ordering", m_SentinelBuffer);
+    const RenderGraph::RGBuffer ordering = frame.ImportOrderingProxy("DrawStream.Ordering", m_SentinelBuffer);
 
     // Elided call: the published ranges above point into the retained
     // record/cursor regions the last executed identical call wrote (same
     // bases by construction — the bases are part of the gate's record).
-    // Consumers' Read on the ordering sentinel is a plain first-touch import
+    // Consumers' Read on the ordering sentinel is the first touch of its import
     // this frame (no writer): cross-frame memory visibility rides the last
     // executed scatter's global stream-ready barrier + the frame fence.
     if (elide.Skip)
         return ordering;
 
-    // The ranges this call's pass copies into the frame's stats slot.
+    // Only a pass which will write the arena needs the later shadow plan.
+    lists.scheduledFrame = &frame;
+    lists.tableRevision = m_BatchTables.revision;
+    lists.statsBase = callStatsBase;
+    lists.frameIndex = frame.FrameIndex();
+
+    // The rows this call's pass copies into the frame's stats slot.
     const uint32_t callStatsRows =
         callStatsBase < kStatsSliceCapacity
             ? std::min(static_cast<uint32_t>(slices.size()), kStatsSliceCapacity - callStatsBase)
             : 0u;
-    if (statsSlot.IsValid())
-        m_StatsReadback->AddCopy(frame, {callStatsBase, callStatsRows, callCursorBase, neededCursors});
+    const bool copiesStats = statsSlot.IsValid() && callStatsRows != 0u;
+    if (copiesStats)
+        m_StatsReadback->AddCopy(frame, {callStatsBase, callStatsRows});
 
     // Per-camera-view crossfade state, resolved AFTER the elision early-out: an
     // elided call runs no dispatch, so taking a view's pending resets here would
@@ -2622,20 +2731,18 @@ RenderGraph::RGBuffer GPUDrawStreamBuilder::ScheduleUnifiedScatter(
 
     // The level records go to the ring after the bands resolve: a slice that binds the binding-10
     // stand-in must read a band of 0.
-    const std::span<std::byte> sliceLevelBlock = scratch.AllocateArray<std::byte>(sliceLevelBytes);
-    WriteSliceLevelRecords(slices, sliceBand, sliceLevelStride, sliceLevelBlock);
-    const uint32_t sliceLevelOffset =
-        UploadToTableRing(mapped, align, sliceLevelBlock.data(), sliceLevelBlock.size());
+    const uint32_t sliceLevelOffset = ReserveTableRingRange(align, sliceLevelBytes);
+    WriteSliceLevelRecords(slices, sliceBand, sliceLevelStride,
+                           {static_cast<std::byte*>(mapped) + sliceLevelOffset, sliceLevelBytes});
     m_Device->UnmapBuffer(m_TableRing);
 
     frame.AddPass(
         passName, rgPassPhase,
         [&](RenderGraph::RGPassBuilder& p)
         {
-            // Same two-mechanism contract as the per-bucket pass: RAW edges
-            // via visibility + the ordering sentinel; memory visibility for
-            // the graph-undeclared shared buffers via the end-of-exec
-            // stream-ready barrier. The CopyDst write covers the fills.
+            // RAW edges come from visibility and the ordering sentinel; the stream-ready barrier makes the
+            // undeclared shared buffers visible. The CopyDst write puts the fills after the sentinel's global
+            // barrier, so they wait for every earlier read of the shared buffers, including the reads of the previous frame.
             p.Read(visibility);
             p.Read(instanceReadRG);
             if (farSpheres.IsValid())
@@ -2644,9 +2751,10 @@ RenderGraph::RGBuffer GPUDrawStreamBuilder::ScheduleUnifiedScatter(
             p.Write(ordering);
             p.Write(ordering, RenderGraph::RGBufferWrite::CopyDst);
         },
-        [&slices = lists.slices, listsStamp, arenaStamp = &m_ArenaFrameStamp, lateLatch = &m_LateScatterLatched, pipeline = m_ScatterPipeline, records = m_SharedRecords,
+        [&slices = lists.slices, &deferred = lists.deferred, listsStamp,
+         arenaStamp = &m_ArenaFrameStamp, lateLatch = &m_LateScatterLatched, pipeline = m_ScatterPipeline, records = m_SharedRecords,
          cursors = m_SharedCursors, indirection = m_SharedIndirection, statsBuf = m_SharedStats,
-         statsSlot, statsRowBytes = StatsRowBytes(), statsRegionBytes = StatsRegionBytes(),
+         statsSlot, copiesStats, statsRowBytes = StatsRowBytes(), statsRegionBytes = StatsRegionBytes(),
          callStatsRows, tableRing = m_TableRing, colorTableOffset,
          colorTableBytes, colorBatchCount,
          shadowTableOffset, shadowTableBytes, shadowBatchCount, callRecordBase, callCursorBase,
@@ -2656,8 +2764,9 @@ RenderGraph::RGBuffer GPUDrawStreamBuilder::ScheduleUnifiedScatter(
          instanceCount, meshTableCount, neededRecords,
          neededCursors, classBindOffset, classBindBytes, colorMergeActive,
          groupBindOffset, groupBindBytes, groupActive,
-         compactPipeline = m_GroupCompactPipeline, colorRowRunOffset, shadowRowRunOffset,
-         scatterSetDesc = &m_ScatterSetDesc, compactSetDesc = &m_GroupCompactSetDesc,
+         rowSumsPipeline = m_RowSumsPipeline.Handle, compactPipeline = m_GroupCompactPipeline.Handle,
+         colorRowRunOffset, shadowRowRunOffset, colorRunCount, shadowRunCount,
+         scatterSetDesc = &m_ScatterSetDesc, rowPassSetDesc = &m_RowPassSetDesc,
          &sliceFade = lists.fade, frameTimeSeconds,
          visibility, instanceReadRG, farSpheres, instanceStride = (useCompact ? kScatterHotStride : sizeof(GPUInstance)),
          &slicePrevLod = lists.prevLod, sliceLevelOffset, sliceLevelStride,
@@ -2682,16 +2791,10 @@ RenderGraph::RGBuffer GPUDrawStreamBuilder::ScheduleUnifiedScatter(
                     ctx.Cmd->FillBuffer(records, static_cast<size_t>(callRecordBase) * kDrawCommandStride,
                                         static_cast<size_t>(neededRecords) * kDrawCommandStride, 0u);
                 }
-                if (statsSlot.IsValid())
+                if (copiesStats)
                 {
-                    ctx.Cmd->FillBuffer(statsSlot,
-                                        statsRegionBytes + static_cast<size_t>(callCursorBase) * sizeof(uint32_t),
-                                        static_cast<size_t>(neededCursors) * sizeof(uint32_t), 0u);
-                    if (callStatsRows != 0u)
-                    {
-                        ctx.Cmd->FillBuffer(statsSlot, static_cast<size_t>(callStatsBase) * statsRowBytes,
-                                            static_cast<size_t>(callStatsRows) * statsRowBytes, 0u);
-                    }
+                    ctx.Cmd->FillBuffer(statsSlot, static_cast<size_t>(callStatsBase) * statsRowBytes,
+                                        static_cast<size_t>(callStatsRows) * statsRowBytes, 0u);
                 }
             }
             else
@@ -2843,6 +2946,8 @@ RenderGraph::RGBuffer GPUDrawStreamBuilder::ScheduleUnifiedScatter(
                 const uint32_t groupCount = (instanceCount + 63u) / 64u;
                 for (uint32_t s = 0; s < static_cast<uint32_t>(slices.size()); ++s)
                 {
+                    if (!deferred.empty() && deferred[s])
+                        continue;
                     const SliceRegistration& slice = slices[s];
                     const bool sliceIsShadow = slice.table == SliceTable::Shadow;
                     // Shadow slices bind the shadow table + route on the depth
@@ -2938,6 +3043,9 @@ RenderGraph::RGBuffer GPUDrawStreamBuilder::ScheduleUnifiedScatter(
                     pc.cameraPosX      = slice.lod.cameraPos.x;
                     pc.cameraPosY      = slice.lod.cameraPos.y;
                     pc.cameraPosZ      = slice.lod.cameraPos.z;
+                    pc.drawPlaneX      = slice.drawPlaneNormal.x;
+                    pc.drawPlaneY      = slice.drawPlaneNormal.y;
+                    pc.drawPlaneZ      = slice.drawPlaneNormal.z;
                     // Shadow slices always route on the R1.5 depth class; color /
                     // depth-prepass slices route on the color class only when the
                     // merge is active (otherwise raw materialIndex, today's path).
@@ -2993,146 +3101,62 @@ RenderGraph::RGBuffer GPUDrawStreamBuilder::ScheduleUnifiedScatter(
                     if (history.recorded)
                         history.recorded->store(true, std::memory_order_release);
 
-                // Mesh-coherent group compaction (draw consolidation): pack each
-                // slice's live records from its staging block into its draw block,
-                // mesh-major per (class, group, parity) run, and write per-run
-                // counts. One barrier makes every slice's scatter output (records,
-                // cursors) visible; the stream-ready barrier at the end covers the
-                // compact writes for the indirect/vertex consumers.
-                if (groupActive && compactPipeline.IsValid())
-                {
-                    ctx.Cmd->Barrier(ResourceBarrier::CreateMemoryBarrier(
-                        static_cast<uint64_t>(PipelineStageMask::ComputeShader),
-                        static_cast<uint64_t>(PipelineStageMask::ComputeShader),
-                        static_cast<uint64_t>(ResourceAccessMask::ShaderWrite),
-                        static_cast<uint64_t>(ResourceAccessMask::ShaderRead)
-                            | static_cast<uint64_t>(ResourceAccessMask::ShaderWrite)));
+                // The row passes: the row sums count the records of each slice, and under draw consolidation the
+                // compaction packs the live records of each slice from its staging block into its draw block,
+                // mesh-major per (class, group, parity) run, and writes the per-run counts. One barrier makes the
+                // scatter's records, cursors and stats visible to them.
+                ctx.Cmd->Barrier(ResourceBarrier::CreateMemoryBarrier(
+                    static_cast<uint64_t>(PipelineStageMask::ComputeShader),
+                    static_cast<uint64_t>(PipelineStageMask::ComputeShader),
+                    static_cast<uint64_t>(ResourceAccessMask::ShaderWrite),
+                    static_cast<uint64_t>(ResourceAccessMask::ShaderRead)
+                        | static_cast<uint64_t>(ResourceAccessMask::ShaderWrite)));
 
-                    ctx.Cmd->SetPipeline(compactPipeline);
-                    const uint32_t compactGroups = (snapshotRecords + 63u) / 64u;
-                    const uint32_t sliceCount    = static_cast<uint32_t>(slices.size());
-                    for (uint32_t s = 0; s < sliceCount; ++s)
-                    {
-                        const bool sliceIsShadow =
-                            slices[s].table == SliceTable::Shadow;
-                        const uint32_t sliceTableOffset =
-                            sliceIsShadow ? shadowTableOffset : colorTableOffset;
-                        const size_t   sliceTableBytes =
-                            sliceIsShadow ? shadowTableBytes : colorTableBytes;
-                        const uint32_t sliceRowCount =
-                            sliceIsShadow ? shadowBatchCount : colorBatchCount;
-                        const uint32_t sliceRowRunOffset =
-                            sliceIsShadow ? shadowRowRunOffset : colorRowRunOffset;
-                        if (sliceRowCount == 0u || sliceTableBytes == 0u)
-                            continue; // matches the skipped scatter dispatch above
+                const RowPassBuffers rowBuffers{
+                    tableRing,
+                    cursors,
+                    records,
+                    indirection,
+                    statsBuf,
+                    static_cast<size_t>(callCursorBase + neededCursors) * sizeof(uint32_t),
+                    static_cast<size_t>(callRecordBase + neededRecords) * kDrawCommandStride,
+                    static_cast<size_t>(callRecordBase + neededRecords) * sizeof(uint32_t),
+                    statsRegionBytes};
+                RowPassRecorder rowPasses{};
+                rowPasses.Slices       = slices;
+                rowPasses.Deferred     = deferred;
+                rowPasses.TailIndex    = sliceTailIndex;
+                rowPasses.ClassIndex   = sliceClassIndex;
+                rowPasses.CursorOffset = sliceCursorOffset;
+                // Without a group map there is no run map, and the table is its stand-in: only the compaction
+                // reads the map.
+                rowPasses.Tables[static_cast<size_t>(SliceTable::Color)] = BindRowPassTable(
+                    *device, *rowPassSetDesc, rowBuffers, colorTableOffset,
+                    groupActive ? colorRowRunOffset : colorTableOffset, colorBatchCount, colorRunCount);
+                rowPasses.Tables[static_cast<size_t>(SliceTable::Shadow)] = BindRowPassTable(
+                    *device, *rowPassSetDesc, rowBuffers, shadowTableOffset,
+                    groupActive ? shadowRowRunOffset : shadowTableOffset, shadowBatchCount, shadowRunCount);
+                rowPasses.CallCursorBase   = callCursorBase;
+                rowPasses.HeadDrawBlock    = headDrawBlockOffset;
+                rowPasses.TailStagingBlock = tailStagingBlockOffset;
+                rowPasses.TailDrawBlock    = tailDrawBlockOffset;
+                rowPasses.ClassLayout      = classLayout;
+                rowPasses.StatsBase        = callStatsBase;
+                rowPasses.StatsRowWords    = statsRowBytes / static_cast<uint32_t>(sizeof(uint32_t));
+                rowPasses.Record(*ctx.Cmd, rowSumsPipeline, groupActive ? compactPipeline : PipelineHandle{});
 
-                        // ONE descriptor set per slice: every binding below is
-                        // region-invariant (head and tail differ only in push
-                        // constants), and a set-creation failure must skip the
-                        // WHOLE slice — compacting the tail without the head would
-                        // draw only the fading pairs of an otherwise-empty slice.
-                        DescriptorSetHandle setHandle = device->CreateDescriptorSet(*compactSetDesc);
-                        if (!setHandle.IsValid())
-                            continue;
-
-                        const std::array<DescriptorWrite, kGroupCompactBindingCount> writes{
-                            StorageBufferWrite(0, tableRing, sliceTableOffset, sliceTableBytes),
-                            StorageBufferWrite(1, tableRing, sliceRowRunOffset,
-                                               static_cast<size_t>(sliceRowCount) * 2u * sizeof(uint32_t)),
-                            StorageBufferWrite(2, cursors, 0,
-                                               static_cast<size_t>(callCursorBase + neededCursors) * sizeof(uint32_t)),
-                            StorageBufferWrite(3, records, 0,
-                                               static_cast<size_t>(callRecordBase + neededRecords) * kDrawCommandStride),
-                            StorageBufferWrite(4, indirection, 0,
-                                               static_cast<size_t>(callRecordBase + neededRecords) * sizeof(uint32_t)),
-                        };
-                        device->WriteDescriptorSet(setHandle, writes);
-
-                        // The crossfade tail block has the same row layout as the
-                        // head (same table, same recordOffsets, same runs), so it
-                        // compacts with the SAME shader — one more dispatch aimed at
-                        // the tail cursors, tail staging and tail draw block. Its
-                        // records are claimed in pairs, which is the one thing the
-                        // shader has to be told (pairedRecords).
-                        const bool sliceHasTail = sliceTailIndex[s] != kNoTailBlock;
-                        const uint32_t regionCount = sliceHasTail ? 2u : 1u;
-                        for (uint32_t region = 0; region < regionCount; ++region)
-                        {
-                            const bool isTail = region != 0u;
-                            // Head blocks index by slice, tail blocks by the dense
-                            // tail index — the same addressing the claim reserved.
-                            const uint32_t blockIndex = isTail ? sliceTailIndex[s] : s;
-
-                            const uint32_t sliceCursorBase = callCursorBase + sliceCursorOffset[s];
-                            GroupCompactPushConstants cpc{};
-                            cpc.recordCount = snapshotRecords;
-                            cpc.rowCount    = sliceRowCount;
-                            cpc.cursorBase  = isTail ? sliceCursorBase + cursorHalfStride
-                                                     : sliceCursorBase;
-                            cpc.countBase   = cpc.cursorBase + sliceRowCount;
-                            cpc.srcRecordBase =
-                                callRecordBase
-                                + ((isTail ? tailStagingBlockOffset : 0u) + blockIndex)
-                                      * snapshotRecords;
-                            cpc.dstRecordBase =
-                                callRecordBase
-                                + ((isTail ? tailDrawBlockOffset : headDrawBlockOffset) + blockIndex)
-                                      * snapshotRecords;
-                            cpc.pairedRecords = isTail ? 1u : 0u;
-                            ctx.Cmd->SetPushConstants(cpc);
-
-                            ctx.Cmd->BindDescriptorSet(0, setHandle, compactPipeline);
-                            ctx.Cmd->Dispatch(compactGroups, 1, 1);
-                        }
-                        // The class blocks have the head's row layout too: one dispatch per class block.
-                        if (const uint32_t classIndex = sliceClassIndex[s]; classIndex != kNoCasterClassBlock)
-                        {
-                            const uint32_t sliceCursorBase = callCursorBase + sliceCursorOffset[s];
-                            for (const uint32_t casterClass : {kStaticCasterClass, kDynamicCasterClass})
-                            {
-                                GroupCompactPushConstants cpc{};
-                                cpc.recordCount   = snapshotRecords;
-                                cpc.rowCount      = sliceRowCount;
-                                cpc.cursorBase    = classLayout.CursorBase(sliceCursorBase, casterClass);
-                                cpc.countBase     = cpc.cursorBase + sliceRowCount;
-                                cpc.srcRecordBase = classLayout.StagingRecordBase(classIndex, casterClass);
-                                cpc.dstRecordBase = classLayout.DrawRecordBase(classIndex, casterClass);
-                                cpc.pairedRecords = 0u;
-                                ctx.Cmd->SetPushConstants(cpc);
-                                ctx.Cmd->BindDescriptorSet(0, setHandle, compactPipeline);
-                                ctx.Cmd->Dispatch(compactGroups, 1, 1);
-                            }
-                        }
-                    }
-                }
-
-                // Copy this call's written cursor range and stats rows into the
-                // frame's readback slot, at their arena offsets, so a later
-                // BeginArenaFrame sums per-slice passed-casters WITHOUT a GPU atomic
-                // (the cursors ARE the DrawIndexedIndirectCount counts — methodology
-                // F1). The cursor writes are compute; make them visible to the
-                // transfer copy. Scatter-pass timing is excluded from every arc
-                // gate, so this extra barrier + copy never perturbs a gated number;
-                // the copy only reads cursors, so consumers' indirect reads are
-                // unaffected.
-                if (statsSlot.IsValid())
+                // Copy this call's stats rows into the frame's readback slot. The bytes depend on the
+                // slices only: the row sums already added up the cursors of all rows.
+                if (copiesStats)
                 {
                     ctx.Cmd->Barrier(ResourceBarrier::CreateMemoryBarrier(
                         static_cast<uint64_t>(PipelineStageMask::ComputeShader),
                         static_cast<uint64_t>(PipelineStageMask::Transfer),
                         static_cast<uint64_t>(ResourceAccessMask::ShaderWrite),
                         static_cast<uint64_t>(ResourceAccessMask::TransferRead)));
-                    ctx.Cmd->CopyBuffer(cursors, statsSlot,
-                                        static_cast<size_t>(neededCursors) * sizeof(uint32_t),
-                                        static_cast<size_t>(callCursorBase) * sizeof(uint32_t),
-                                        statsRegionBytes + static_cast<size_t>(callCursorBase) * sizeof(uint32_t));
-                    if (callStatsRows != 0u)
-                    {
-                        ctx.Cmd->CopyBuffer(statsBuf, statsSlot,
-                                            static_cast<size_t>(callStatsRows) * statsRowBytes,
-                                            static_cast<size_t>(callStatsBase) * statsRowBytes,
-                                            static_cast<size_t>(callStatsBase) * statsRowBytes);
-                    }
+                    ctx.Cmd->CopyBuffer(statsBuf, statsSlot, static_cast<size_t>(callStatsRows) * statsRowBytes,
+                                        static_cast<size_t>(callStatsBase) * statsRowBytes,
+                                        static_cast<size_t>(callStatsBase) * statsRowBytes);
                 }
             }
 

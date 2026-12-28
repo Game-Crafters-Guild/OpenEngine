@@ -5,9 +5,11 @@
 #include "TerrainECS/TerrainAtlas.h"
 #include "TerrainECS/TerrainPages.h"
 #include "TerrainECS/TerrainService.h"
+#include "TerrainECS/TerrainSizingPlan.h"
 #include "Components/Terrain/Terrain.h"
 #include "Components/Terrain/TerrainPlanetRelief.h"
 #include "Components/Transform.h"
+#include "ECS/ECSTemplates.h"
 #include "ECS/Query.h"
 #include "ECS/World.h"
 #include "Mathematics/Interpolation.h"
@@ -264,6 +266,42 @@ bool SurfaceHeightQuery::FinestPageAt(const Mathematics::WorldPosition& worldPoi
     return true;
 }
 
+bool SurfaceHeightQuery::FinestSourcePageAt(const Mathematics::WorldPosition& worldPoint,
+                                            PageStreaming::PageAddress& out) const
+{
+    if (m_Pages.Empty() || m_Levels.empty())
+        return false;
+    const auto isInSource = [this, &out](const PageStreaming::PageAddress& page)
+    {
+        out = page;
+        return m_Pages.Page(page) != PageStreaming::CpuPageEntry::Absent;
+    };
+    if (IsSpherical())
+    {
+        const Mathematics::Vector3F64 direction = worldPoint.ExactOffsetFrom(m_Sphere.Center);
+        if (!(direction.LengthSquared() > 0.0))
+            return false;
+        const PageStreaming::PageFacePoint point =
+            PageStreaming::EqualAngleFacePointOf(direction, m_Sphere.FaceSamples);
+        for (uint32 level = 0; level < m_Levels.size(); ++level)
+            if (isInSource(LocatePlanetPageTexel(m_Sphere.FaceSamples, point, level).Address))
+                return true;
+        return false;
+    }
+    const float64 offsetX = worldPoint.X - m_Shape.Corner.ExactX();
+    const float64 offsetZ = worldPoint.Z - m_Shape.Corner.ExactZ();
+    if (!ContainsOffset(offsetX, offsetZ))
+        return false;
+    const PagePoint point = PointAtOffset(offsetX, offsetZ);
+    for (uint32 level = 0; level < m_Levels.size(); ++level)
+    {
+        const PageTexel texel = LocatePageTexel(m_Levels, level, point);
+        if (isInSource(PageStreaming::PageAddress{0, static_cast<uint8>(level), texel.PageX, texel.PageZ}))
+            return true;
+    }
+    return false;
+}
+
 bool SurfaceHeightQuery::CollectPageChanges(const SurfaceHeightPageStamp& since,
                                             std::vector<Mathematics::Rect>& out) const
 {
@@ -318,26 +356,13 @@ void SurfaceHeightQuery::HeightRange(float32& outLow, float32& outHigh) const
 {
     outLow = m_Shape.MinHeight;
     outHigh = m_Shape.MaxHeight;
-    FieldHeightRange(true, outLow, outHigh);
-}
-
-void SurfaceHeightQuery::FieldHeightRange(bool scanUntiledField, float32& outLow, float32& outHigh) const
-{
-    if (!m_WholeMap || m_WholeMap->Heightfield.IsEmpty())
-        return;
     // The range the baked field holds, not the nominal [0, 1] band: modifier volumes drive samples
     // outside it and the renderer draws them there.
-    const Terrain::HeightfieldData& field = m_WholeMap->Heightfield;
     float32 minNormalized = 0.0f;
     float32 maxNormalized = 1.0f;
-    if (!m_WholeMap->Quadtree.TryGetGlobalHeightRange(field.GetWidth(), field.GetHeight(), minNormalized,
-                                                      maxNormalized))
-    {
-        if (!scanUntiledField)
-            return;
-        field.GetMinMax(0, 0, static_cast<int32>(field.GetWidth()), static_cast<int32>(field.GetHeight()),
-                        minNormalized, maxNormalized);
-    }
+    if (!m_WholeMap || m_WholeMap->Heightfield.IsEmpty() ||
+        !m_WholeMap->Quadtree.TryGetGlobalHeightRange(minNormalized, maxNormalized))
+        return;
     // The scale orders the two products; the extremes keep a negative scale from inverting the range.
     const float32 a = m_OriginY + minNormalized * m_HeightScale;
     const float32 b = m_OriginY + maxNormalized * m_HeightScale;
@@ -365,7 +390,7 @@ struct SurfaceDistances
 
 // A planet, centered on its entity's exact position, counts by |r - radius| for both distances. A planar terrain
 // covers its footprint: the vertical gap to its height range for both; beside it, Nearest is the distance to its
-// box over its kept height range (no sample is read). With no service only a planet's Nearest counts.
+// box over its height range (no sample is read). With no service only a planet's Nearest counts.
 SurfaceDistances DistancesToSurface(TerrainService* service, const Components::Terrain& terrain,
                                     const Components::WorldTransform& transform, const Mathematics::WorldPosition& point)
 {
@@ -383,19 +408,18 @@ SurfaceDistances DistancesToSurface(TerrainService* service, const Components::T
     if (!service)
         return out;
     const SurfaceHeightQuery query = service->SurfaceQuery(terrain, transform);
+    if (!query.IsValid())
+        return out;
     float32 low = 0.0f;
     float32 high = 0.0f;
+    query.HeightRange(low, high);
     if (query.ContainsXZ(point))
     {
-        query.HeightRange(low, high);
         const float64 y = point.Y;
         out.Covering = static_cast<float32>(std::max({low - y, y - high, 0.0}));
         out.Nearest = out.Covering;
         return out;
     }
-    if (!query.IsValid())
-        return out;
-    query.KeptHeightRange(low, high);
     const float64 originX = query.FootprintOriginX();
     const float64 originZ = query.FootprintOriginZ();
     const Mathematics::WorldBounds box = Mathematics::WorldBounds::FromCorners(
@@ -413,6 +437,17 @@ void KeepNearer(SurfaceHeightTerrain& kept, float64& keptDistance, float64 dista
     keptDistance = distance;
 }
 
+// Whether the footprint of the flat terrain `terrain` meets `area`, a rectangle in meters from `anchor`. The footprint
+// comes from the transform and the size, so a terrain that is not loaded has one.
+bool FootprintMeets(const Components::Terrain& terrain, const Components::WorldTransform& transform,
+                    const Mathematics::WorldPosition& anchor, const Mathematics::Rect& area)
+{
+    const TerrainCorner corner(transform.GetPosition(), terrain.SizeX, terrain.SizeZ);
+    const float64 x = anchor.X + area.X - corner.ExactX();
+    const float64 z = anchor.Z + area.Y - corner.ExactZ();
+    return x + area.Width >= 0.0 && x <= terrain.SizeX && z + area.Height >= 0.0 && z <= terrain.SizeZ;
+}
+
 // Fills a planet's relief component on `found`; a planar terrain has none.
 void AttachRelief(ECS::World& world, SurfaceHeightTerrain& found)
 {
@@ -420,14 +455,21 @@ void AttachRelief(ECS::World& world, SurfaceHeightTerrain& found)
         found.Relief = world.GetComponent<Components::TerrainPlanetRelief>(found.Entity);
 }
 
-} // namespace
-
-void SurfaceHeightQuery::KeptHeightRange(float32& outLow, float32& outHigh) const
+// Whether the heights of `terrain` at `point` still load. Until TransformHierarchySystem has placed a new terrain, it can
+// cover each point.
+bool IsLoadingAt(TerrainService& service, const Components::Terrain& terrain,
+                 const Components::WorldTransform& transform, bool hasTransform, const Mathematics::WorldPosition& point)
 {
-    outLow = m_Shape.MinHeight;
-    outHigh = m_Shape.MaxHeight;
-    FieldHeightRange(false, outLow, outHigh);
+    const bool planar = terrain.Domain == Components::TerrainDomain::Planar;
+    if (planar && IsPlanarTerrainSizeRefused(terrain.SizeX, terrain.SizeZ, terrain.SamplesPerMeter))
+        return false;
+    if (!transform.HoldsPose(hasTransform))
+        return true;
+    return planar && FootprintMeets(terrain, transform, point, Mathematics::Rect{}) &&
+           !service.SurfaceQuery(terrain, transform).IsValid();
 }
+
+} // namespace
 
 PlanetReliefShell PlanetReliefShellOf(float32 radius, const Components::TerrainPlanetRelief& relief)
 {
@@ -465,6 +507,20 @@ float32 AtmosphereHeightMeters(const Components::Terrain& terrain, const Compone
 SurfaceHeightTerrain FindSurfaceHeightTerrain(ECS::World& world, const Mathematics::WorldPosition& point)
 {
     return FindSurfaceTerrainsAt(world, point).Covering;
+}
+
+bool IsLoadingTerrainAt(ECS::World& world, const Mathematics::WorldPosition& point)
+{
+    TerrainService* service = TerrainService::TryGet();
+    if (!service)
+        return false;
+    bool found = false;
+    world.Query<ECS::Read<Components::Terrain>, ECS::Read<Components::WorldTransform>,
+                ECS::Optional<Components::Transform>>()
+        .Each([service, &found, &point](const Components::Terrain& terrain, const Components::WorldTransform& transform,
+                                        const Components::Transform* local)
+              { found = found || IsLoadingAt(*service, terrain, transform, local != nullptr, point); });
+    return found;
 }
 
 SurfaceTerrainsAt FindSurfaceTerrainsAt(ECS::World& world, const Mathematics::WorldPosition& point)
@@ -527,10 +583,30 @@ FinestSurfaceHeightRead SampleFinestSurfaceHeight(ECS::World& world, const Mathe
     return read;
 }
 
-void RequestSurfaceHeightWindow(const Mathematics::WorldPosition& center)
+FinestHeightsState RequestFinestSurfaceHeights(ECS::World& world, const Mathematics::WorldPosition& anchor,
+                                               std::span<const Mathematics::Rect> areas)
 {
-    if (TerrainService* service = TerrainService::TryGet())
-        service->GetTerrainPages().RequestReaderWindow(center);
+    TerrainService* service = TerrainService::TryGet();
+    bool noHeights = false;
+    bool loading = false;
+    world.Query<ECS::Read<Components::Terrain>, ECS::Read<Components::WorldTransform>>().Each(
+        [&](ECS::EntityHandle entity, const Components::Terrain& terrain, const Components::WorldTransform& transform)
+        {
+            if (terrain.Domain != Components::TerrainDomain::Planar)
+                return;
+            const SurfaceHeightQuery query = SurfaceHeightQueryOf({&terrain, &transform, entity});
+            const bool hasHeights = query.HasPageSource() || query.WholeMap();
+            for (const Mathematics::Rect& area : areas)
+            {
+                if (hasHeights)
+                    loading = !service->RequestFinestHeightPages(terrain, anchor, area) || loading;
+                else
+                    noHeights = noHeights || FootprintMeets(terrain, transform, anchor, area);
+            }
+        });
+    if (loading)
+        return FinestHeightsState::Loading;
+    return noHeights ? FinestHeightsState::NoHeights : FinestHeightsState::Ready;
 }
 
 } // namespace GameEngine::TerrainECS

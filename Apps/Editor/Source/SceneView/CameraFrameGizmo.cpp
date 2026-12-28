@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "Core/CpuProfiler.h"
 #include "Engine/Rendering/CameraAspectRatio.h"
 #include "Mathematics/Angle.h"
 #include "Mathematics/Vector3.h"
@@ -74,6 +75,7 @@ void CameraFrameGizmo::SetCamera(bool hasCamera,
 
 void CameraFrameGizmo::Render(GizmoRenderContext& context)
 {
+    GE_CPU_PROFILE_SCOPE("Gizmo.CameraFrame");
     if (!m_HasCamera)
     {
         return;

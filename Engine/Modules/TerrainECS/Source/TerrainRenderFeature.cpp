@@ -86,7 +86,7 @@ TerrainRenderFeature::~TerrainRenderFeature()
             for (const TextureEntry& entry : entries)
                 DestroyTextureEntry(device, entry);
 
-    for (uint32 frameSlot = 0; frameSlot < kMaxFrames; ++frameSlot)
+    for (uint32 frameSlot = 0; frameSlot < kParamsRingSlots; ++frameSlot)
     {
         DestroyIfValid(device, m_TerrainParamsSSBO[frameSlot]);
         DestroyIfValid(device, m_TerrainMaterialTableSSBO[frameSlot]);
@@ -189,7 +189,7 @@ void TerrainRenderFeature::ReleaseTerrainResources(TerrainHandle handle)
     std::lock_guard<std::mutex> lock(m_Mutex);
 
     // Retiring a texture changes what grass would sample as surely as writing to one.
-    m_GrassContentEpoch.fetch_add(1, std::memory_order_release);
+    m_ContentVersion.fetch_add(1, std::memory_order_release);
 
     ReleaseFieldResourcesLocked(TerrainField::GrassControl, handle);
     ReleaseFieldResourcesLocked(TerrainField::Color, handle);
@@ -300,7 +300,7 @@ void TerrainRenderFeature::OnDeviceRebuilt(Rendering::IDevice* device)
     m_UnifiedTextureBytesLive = 0;
     m_UnifiedReprovisionDrainFrame = 0;
 
-    for (uint32 fi = 0; fi < kMaxFrames; ++fi)
+    for (uint32 fi = 0; fi < kParamsRingSlots; ++fi)
     {
         m_TerrainParamsSSBO[fi] = {};
         m_TerrainParamsCapacity[fi] = 0;
@@ -317,12 +317,12 @@ void TerrainRenderFeature::OnDeviceRebuilt(Rendering::IDevice* device)
 
     // What Initialize creates: the samplers, the always-bound material tables, and the wind zero record.
     CreateSamplers(device);
-    for (uint32 fi = 0; fi < kMaxFrames; ++fi)
+    for (uint32 fi = 0; fi < kParamsRingSlots; ++fi)
         EnsureMaterialTableBuffer(fi, Terrain::kTerrainLayerRoleCount);
     m_GrassWindVolumes.Initialize(*device);
 
     // The grass and the CBT renderer key caches on these; the extraction re-uploads on the last.
-    m_GrassContentEpoch.fetch_add(1, std::memory_order_release);
+    m_ContentVersion.fetch_add(1, std::memory_order_release);
     m_TerrainTextureRetireGeneration.fetch_add(1, std::memory_order_release);
     m_DeviceResourceEpoch.fetch_add(1, std::memory_order_release);
 }
@@ -411,7 +411,7 @@ bool TerrainRenderFeature::Initialize(Rendering::IDevice* device)
     // null descriptor (a device fault). The wind volume ring's zero record is made here for the same reason.
     {
         std::lock_guard<std::mutex> lock(m_Mutex);
-        for (uint32 fi = 0; fi < kMaxFrames; ++fi)
+        for (uint32 fi = 0; fi < kParamsRingSlots; ++fi)
             EnsureMaterialTableBuffer(fi, Terrain::kTerrainLayerRoleCount);
         m_GrassWindVolumes.Initialize(*device);
     }
@@ -759,7 +759,7 @@ bool TerrainRenderFeature::EnsureUnifiedEntry(std::vector<TextureEntry>& entries
     m_PendingClears.push_back({entry.Texture, clearValue});
     // Grass placement samples this texture; the epoch is bumped where the copy is QUEUED so a
     // reader consulting it during this frame's declare already sees the change.
-    m_GrassContentEpoch.fetch_add(1, std::memory_order_release);
+    m_ContentVersion.fetch_add(1, std::memory_order_release);
     return true;
 }
 
@@ -775,11 +775,7 @@ bool TerrainRenderFeature::EnsureUnifiedTiledTextures(TerrainHandle handle,
     // FlushDeferredDestroys). The terrain renders flat via the bindless-slot-0 sentinel until then
     // — the same transient a re-provision's clear-to-zero already shows — and the extraction
     // system re-invokes this each frame, so the set allocates the frame the barrier passes.
-    // GE_TERRAIN_NO_VRAM_STAGING disables the barrier (allocate immediately, old + new coexist):
-    // the kill-switch, and the way to measure the un-staged transient peak with this same
-    // instrumentation for the before/after pair.
-    static const bool kNoVramStaging = std::getenv("GE_TERRAIN_NO_VRAM_STAGING") != nullptr;
-    if (!kNoVramStaging && m_UnifiedReprovisionDrainFrame != 0)
+    if (m_UnifiedReprovisionDrainFrame != 0)
     {
         if (m_MonotonicFrame < m_UnifiedReprovisionDrainFrame)
             return false; // old set still quarantined — withhold the new world-sized allocation
@@ -854,7 +850,7 @@ void TerrainRenderFeature::EnsureAtlasHeightTexture(TerrainHandle handle, uint32
     EnsureUnifiedEntry(m_AtlasHeights, handle, atlasDim, atlasDim,
                        static_cast<uint32>(Rendering::TextureFormat::R32_FLOAT),
                        sizeof(float32), "Terrain_AtlasHeight",
-                       /*needsStorage*/ IsGpuHeightBakeEnabled());
+                       /*needsStorage*/ true);
 }
 
 Rendering::TextureViewHandle TerrainRenderFeature::GetAtlasHeightStorageView(TerrainHandle handle) const
@@ -994,7 +990,7 @@ void TerrainRenderFeature::EnsureAtlasSplatTexture(TerrainHandle handle, uint32 
     EnsureUnifiedEntry(m_AtlasSplats, handle, atlasDim, atlasDim,
                        static_cast<uint32>(Rendering::TextureFormat::RGBA8_UNORM),
                        4u, "Terrain_AtlasSplat",
-                       /*needsStorage*/ IsGpuHeightBakeEnabled());
+                       /*needsStorage*/ true);
 }
 
 Rendering::TextureViewHandle TerrainRenderFeature::GetAtlasSplatStorageView(TerrainHandle handle) const
@@ -1040,7 +1036,7 @@ void TerrainRenderFeature::EnsureAtlasNormalTexture(TerrainHandle handle, uint32
     EnsureUnifiedEntry(m_AtlasNormals, handle, atlasDim, atlasDim,
                        static_cast<uint32>(Rendering::TextureFormat::R16G16_FLOAT),
                        4u, "Terrain_AtlasNormal",
-                       /*needsStorage*/ IsGpuHeightBakeEnabled());
+                       /*needsStorage*/ true);
 }
 
 Rendering::TextureViewHandle TerrainRenderFeature::GetAtlasNormalStorageView(TerrainHandle handle) const
@@ -1301,7 +1297,7 @@ void TerrainRenderFeature::ReleaseFieldResourcesLocked(TerrainField field, Terra
         retired = true;
     }
     // Grass samples both fields: the controls at placement, the colour map at the blade root.
-    if (retired) m_GrassContentEpoch.fetch_add(1, std::memory_order_release);
+    if (retired) m_ContentVersion.fetch_add(1, std::memory_order_release);
 }
 
 void TerrainRenderFeature::ReleaseFieldResources(TerrainField field, TerrainHandle handle)
@@ -1509,7 +1505,7 @@ void TerrainRenderFeature::QueueBandUpload(Rendering::TextureHandle texture,
     m_PendingUploads.push_back(pending);
     // Grass placement samples this texture; the epoch is bumped where the copy is QUEUED so a
     // reader consulting it during this frame's declare already sees the change.
-    m_GrassContentEpoch.fetch_add(1, std::memory_order_release);
+    m_ContentVersion.fetch_add(1, std::memory_order_release);
 }
 
 void TerrainRenderFeature::QueueRegionUpload(Rendering::TextureHandle texture,
@@ -1538,7 +1534,7 @@ void TerrainRenderFeature::QueueRegionUpload(Rendering::TextureHandle texture,
     m_PendingUploads.push_back(pending);
     // Grass placement samples this texture; the epoch is bumped where the copy is QUEUED so a
     // reader consulting it during this frame's declare already sees the change.
-    m_GrassContentEpoch.fetch_add(1, std::memory_order_release);
+    m_ContentVersion.fetch_add(1, std::memory_order_release);
 }
 
 Rendering::BufferHandle TerrainRenderFeature::StageUpload(const uint8* srcBytes, size_t bytes,
@@ -1641,10 +1637,11 @@ void TerrainRenderFeature::TryCleanupStaleViews(uint32 frameIndex, Engine::Rende
                                           std::memory_order_relaxed);
 }
 
-void TerrainRenderFeature::SetActiveTerrains(std::vector<TerrainInstanceInfo> terrains)
+std::vector<TerrainInstanceInfo> TerrainRenderFeature::SetActiveTerrains(std::vector<TerrainInstanceInfo> terrains)
 {
     std::lock_guard<std::mutex> lock(m_Mutex);
-    m_ActiveTerrains = std::move(terrains);
+    m_ActiveTerrains.swap(terrains);
+    return terrains;
 }
 
 std::vector<TerrainInstanceInfo> TerrainRenderFeature::GetActiveTerrains() const
@@ -1661,13 +1658,36 @@ std::optional<TerrainInstanceInfo> TerrainRenderFeature::GetDrawnTerrain() const
     return m_ActiveTerrains.front();
 }
 
+bool TerrainRenderFeature::CopyDrawnTerrain(TerrainInstanceInfo& out) const
+{
+    std::lock_guard<std::mutex> lock(m_Mutex);
+    if (m_ActiveTerrains.empty())
+        return false;
+    out = m_ActiveTerrains.front();
+    return true;
+}
+
+bool TerrainRenderFeature::FindActiveTerrainRow(uint32_t terrainIndex, uint32_t& outRow) const
+{
+    std::lock_guard<std::mutex> lock(m_Mutex);
+    for (uint32_t i = 0u; i < static_cast<uint32_t>(m_ActiveTerrains.size()); ++i)
+    {
+        if (m_ActiveTerrains[i].Handle.Index == terrainIndex)
+        {
+            outRow = i;
+            return true;
+        }
+    }
+    return false;
+}
+
 TerrainRenderFeature::ActiveHeightSource TerrainRenderFeature::GetActiveHeightSource() const
 {
     std::lock_guard<std::mutex> lock(m_Mutex);
     if (m_ActiveTerrains.empty())
         return {};
     const TerrainInstanceInfo& terrain = m_ActiveTerrains.front();
-    return {true, terrain.HeightmapTexture, terrain.AtlasBacked, terrain.AtlasHeightTexture};
+    return {true, terrain.HeightmapTexture, terrain.AtlasBacked, terrain.AtlasHeightTexture, terrain.Handle.Index};
 }
 
 bool TerrainRenderFeature::ViewDrawsActiveTerrain(Rendering::RenderLayerMask viewLayers) const
@@ -1745,7 +1765,7 @@ void TerrainRenderFeature::UploadTerrainParamsArray(std::span<const Terrain::Ter
     // END of the tick, so the registrars earlier in the same tick still read the previous value.
     const uint32 extractionFrame = static_cast<uint32>(m_ParamsFrameCounter.Tick(deviceFrameIndex));
     m_ExtractionFrame.store(extractionFrame, std::memory_order_relaxed);
-    const uint32 fi = extractionFrame % kMaxFrames;
+    const uint32 fi = extractionFrame % kParamsRingSlots;
     m_TerrainParamsCount[fi] = count;
     // Kept so a reader can compare the array's CONTENT. The ring slot rotates every frame whether
     // or not anything in it changed, so the slot index says nothing about whether a consumer's
@@ -1824,6 +1844,7 @@ void TerrainRenderFeature::UploadTerrainParamsArray(std::span<const Terrain::Ter
     m_TerrainGrassActiveCount[fi] = activeGrassCount;
     m_TerrainGrassMaxBladeSegments[fi] = activeGrassCount > 0 ? maxBladeSegments : 5u;
     m_TerrainGrassPlacement[fi] = placement;
+    m_TerrainParamsExtractionFrame[fi] = extractionFrame;
     m_LastTerrainParamsSlot.store(fi, std::memory_order_release);
 
     // GE_TERRAIN_GRASS_DEBUG: the authoritative upload — the slot the node then reads via
@@ -1882,7 +1903,7 @@ void TerrainRenderFeature::UploadTerrainParamsArray(std::span<const Terrain::Ter
 }
 
 // ---------------------------------------------------------------------------
-// GPU height bake (slice-1b, GE_TERRAIN_GPU_BAKE)
+// GPU height bake
 // ---------------------------------------------------------------------------
 
 bool TerrainRenderFeature::EnsureGpuBakePipeline()
@@ -1896,9 +1917,8 @@ bool TerrainRenderFeature::EnsureGpuBakePipeline()
         return false;
 
     namespace fs = std::filesystem;
-    const fs::path shaderDir = ApplicationPaths::GetInstallAssetsRoot() / "Shaders" / "CBT";
-    std::error_code ec;
-    if (!fs::exists(shaderDir / "terrain_height_bake.comp", ec))
+    const fs::path shaderDir = ApplicationPaths::FindInstalledShaderFolder("CBT", "terrain_height_bake.comp");
+    if (shaderDir.empty())
     {
         Logger::Log::Warning("TerrainRenderFeature: terrain_height_bake.comp not found — GPU bake disabled");
         return false;
@@ -1999,7 +2019,7 @@ void TerrainRenderFeature::QueueGpuHeightBake(TerrainHandle handle, std::vector<
     // A bake writes the atlas height, normal and splat textures straight from a compute kernel
     // instead of through m_PendingUploads, and grass samples all three. The epoch is bumped where
     // the work is QUEUED so a reader consulting it during this frame's declare already sees it.
-    m_GrassContentEpoch.fetch_add(1, std::memory_order_release);
+    m_ContentVersion.fetch_add(1, std::memory_order_release);
     m_PendingBakes.push_back({handle, std::move(modifiers), std::move(dispatches), settle,
                               splatEligible, std::move(surfaceRules),
                               std::move(surfaceRuleConditions)});

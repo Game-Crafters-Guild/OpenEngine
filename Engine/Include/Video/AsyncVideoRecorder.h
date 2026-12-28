@@ -9,6 +9,11 @@
 #include <string>
 #include <vector>
 
+namespace JobSystem
+{
+class JobChannel;
+} // namespace JobSystem
+
 namespace GameEngine::Video
 {
 
@@ -55,6 +60,8 @@ struct AsyncVideoRecorderStats
     uint64_t EncodedVideoFrames = 0;
     uint64_t SubmittedAudioChunks = 0;
     uint64_t EncodedAudioChunks = 0;
+    // Accepted frames discarded unwritten: the frame whose open or write failed, and each frame
+    // handled after the recording failed. Backpressure never drops a frame: QueueFull leaves it with the caller.
     uint64_t DroppedVideoFrames = 0;
     uint64_t DroppedAudioChunks = 0;
     bool Running = false;
@@ -64,12 +71,17 @@ struct AsyncVideoRecorderStats
     std::string LastError;
 };
 
+// Records a movie. One job on the encode channel writes a recording, from its first item to its finish or cancel, on
+// one thread, in submission order, and waits on the recorder between items: it holds one of the channel's running
+// slots for the whole recording, so on a channel that runs one job a second recording starts writing when the first
+// ends (its submits return QueueFull once its queue is full). The destructor cancels the recording and waits for its
+// job; destroy the recorder before the channel.
 class AsyncVideoRecorder
 {
 public:
     using FinishCallback = std::function<void(bool ok, const std::string& message)>;
 
-    explicit AsyncVideoRecorder(size_t maxQueuedItems = 128);
+    explicit AsyncVideoRecorder(JobSystem::JobChannel& encodeChannel, size_t maxQueuedItems = 128);
     ~AsyncVideoRecorder();
 
     AsyncVideoRecorder(const AsyncVideoRecorder&) = delete;
@@ -95,7 +107,8 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> m_Impl;
+    // Shared with the encode jobs that are queued or running.
+    std::shared_ptr<Impl> m_Impl;
 };
 
 } // namespace GameEngine::Video

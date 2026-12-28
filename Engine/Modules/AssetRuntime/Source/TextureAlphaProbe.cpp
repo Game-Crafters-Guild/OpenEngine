@@ -1,9 +1,10 @@
 #include "Assets/TextureAlphaProbe.h"
+#include "FileSystem/Content/ContentFileReader.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cstring>
-#include <fstream>
 #include <vector>
 
 namespace GameEngine {
@@ -186,14 +187,16 @@ TextureAlphaContent ProbeTextureAlphaFromBytes(const uint8* bytes, size_t size,
 
 TextureAlphaContent ProbeTextureFileAlpha(const std::filesystem::path& path)
 {
-    std::ifstream f(path, std::ios::binary);
-    if (!f)
+    // The game's packed content first, else the disk.
+    FileSystem::ContentFileReader reader(path);
+    if (reader.Size() < 0)
         return TextureAlphaContent::MaybeAlpha;
 
     std::vector<uint8> buffer(kProbeReadLimit);
-    f.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(buffer.size()));
-    const size_t got = static_cast<size_t>(f.gcount());
-    return ProbeTextureAlphaFromBytes(buffer.data(), got, path.extension().string());
+    const int64 got = reader.ReadAt(0, buffer.data(), buffer.size());
+    if (got < 0)
+        return TextureAlphaContent::MaybeAlpha;
+    return ProbeTextureAlphaFromBytes(buffer.data(), static_cast<size_t>(got), PathToNativeUtf8(path.extension()));
 }
 
 } // namespace GameEngine

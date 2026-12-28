@@ -13,7 +13,9 @@
 #include "JobSystem/JobChannel.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Jobs/HotReloadTasks.h"
+#include "Jobs/HotReloadTestHooks.h"
 #include "Jobs/MockHotReloadDependencies.h" // Tests/Jobs
+#include "TestEnvVar.h"
 #include "TestTempDir.h"
 
 #include <chrono>
@@ -59,7 +61,7 @@ TEST(HotReloadPipelineCompileFailure, FailedCompileFailsThePipelineWithTheCompil
     pipeline.SetCompilerFactory([] { return std::make_unique<Tests::MockCompiler>(false, 1); });
     pipeline.SetAssemblyLoaderFactory([] { return std::make_unique<Tests::MockAssemblyLoader>(); });
 
-    auto run = pipeline.ExecuteAsync(assemblyPath.string());
+    auto run = pipeline.ExecuteAsync(assemblyPath);
     ASSERT_EQ(run.wait_for(kRunDeadline), std::future_status::ready) << "the run never finished";
     const HotReloadPipeline::PipelineStats stats = run.get();
 
@@ -94,7 +96,7 @@ TEST(HotReloadPipelineCompileFailure, CompileCancelledByThePoolShutdownReportsCa
     blockerStarted.get_future().wait();
     const size_t registeredBeforeRun = pool.GetTaskDataRegistrySizeForTests();
 
-    auto run = pipeline.ExecuteAsync(assemblyPath.string());
+    auto run = pipeline.ExecuteAsync(assemblyPath);
     const auto queueDeadline = std::chrono::steady_clock::now() + kQueueDeadline;
     while (pool.GetTaskDataRegistrySizeForTests() == registeredBeforeRun && std::chrono::steady_clock::now() < queueDeadline)
     {
@@ -113,4 +115,28 @@ TEST(HotReloadPipelineCompileFailure, CompileCancelledByThePoolShutdownReportsCa
     const HotReloadPipeline::PipelineStats stats = run.get();
     EXPECT_FALSE(stats.success);
     EXPECT_EQ(stats.result, HotReloadResult::Cancelled) << stats.errorMessage;
+}
+
+TEST(HotReloadPipelineCompileFailure, DefaultCompilerSelectionFollowsEnvironmentSwitchRule)
+{
+    {
+        const Testing::ScopedEnvVar unsetSwitch("GE_DISABLE_COMPILE_SERVER", "");
+        ResetLastDefaultCompilerSelection();
+        const CompilationTask task("GameEngine.Scripts.dll");
+        EXPECT_TRUE(WasLastDefaultCompilerServer()) << "unset must keep CompileServer enabled";
+    }
+    for (const char* offValue : {"0", "false", "FALSE", "off", "no"})
+    {
+        const Testing::ScopedEnvVar offSwitch("GE_DISABLE_COMPILE_SERVER", offValue);
+        ResetLastDefaultCompilerSelection();
+        const CompilationTask task("GameEngine.Scripts.dll");
+        EXPECT_TRUE(WasLastDefaultCompilerServer()) << offValue << " must keep CompileServer enabled";
+    }
+    for (const char* onValue : {"1", "true", "TRUE", "on", "yes"})
+    {
+        const Testing::ScopedEnvVar onSwitch("GE_DISABLE_COMPILE_SERVER", onValue);
+        ResetLastDefaultCompilerSelection();
+        const CompilationTask task("GameEngine.Scripts.dll");
+        EXPECT_FALSE(WasLastDefaultCompilerServer()) << onValue << " must disable CompileServer";
+    }
 }

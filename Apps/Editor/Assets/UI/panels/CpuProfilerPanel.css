@@ -1,4 +1,4 @@
-/* CPU Profiler panel — toolbar, frame-time chart, top-scopes list. */
+/* CPU Profiler panel — toolbar, frame-time chart, the call tree with its column header. */
 
 .cpu-profiler-panel {
     display: flex;
@@ -18,22 +18,110 @@
     flex: 0 0 auto;
 }
 
-.cpu-profiler-btn-enable,
 .cpu-profiler-btn-pause {
     flex: 0 0 auto;
     width: 80px;
 }
 
-.cpu-profiler-btn-dump {
+.cpu-profiler-btn-export {
     flex: 0 0 auto;
-    width: 100px;
+    width: 80px;
 }
 
 .cpu-profiler-header {
-    flex: 1 1 auto;
+    flex: 1 1 0;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     font-size: 12px;
     color: var(--ui_color_text_secondary);
     padding-left: 8px;
+}
+
+/* The steps between the slow frames, after the text of the shown frame. */
+.slow-frame-navigator {
+    flex: 0 0 auto;
+}
+
+.slow-frame-navigator-row {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: 2px;
+}
+
+.slow-frame-previous {
+    background-image: url("editor:Icons/arrow-left.svg");
+}
+
+.slow-frame-next {
+    background-image: url("editor:Icons/arrow-right.svg");
+}
+
+.slow-frame-previous:disabled {
+    opacity: 0.3;
+}
+
+.slow-frame-next:disabled {
+    opacity: 0.3;
+}
+
+.slow-frame-position {
+    font-size: 12px;
+    color: var(--ui_color_text_secondary);
+    white-space: nowrap;
+}
+
+/* The chart and, over its top edge, the strip of the marks. The upper part of a mark takes 11 px above the chart, 3 px
+   of them from the gap under the toolbar. */
+.cpu-profiler-chart-area {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    flex: 0 0 auto;
+    margin-top: -3px;
+    padding-top: 11px;
+}
+
+/* 3 px of the strip lie over the chart, above the text of the axis. */
+.cpu-profiler-mark-strip {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 14px;
+}
+
+/* The part of the strip that takes a group of marks. The drawn shape is in it. */
+.cpu-profiler-mark {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    cursor: pointer;
+}
+
+.cpu-profiler-mark-shape {
+    position: absolute;
+    bottom: 0;
+    height: 8px;
+    border-radius: 3px;
+    background-color: var(--ui_color_warning_badge);
+}
+
+/* The slowest frame stands higher than the others. */
+.cpu-profiler-mark-shape-slowest {
+    height: 14px;
+}
+
+/* The pointer is on the part of the strip that takes this shape. */
+.cpu-profiler-mark-shape-hovered {
+    background-color: var(--ui_color_warning_badge_hover);
+    border: 1px solid var(--ui_color_text_bright);
+}
+
+.cpu-profiler-mark-shape-selected {
+    background-color: var(--ui_color_text_bright);
 }
 
 .cpu-profiler-chart {
@@ -45,14 +133,27 @@
     padding: 4px 6px;
 }
 
+/* Left and Right step through the slow frames while the chart has the keyboard. */
+.cpu-profiler-chart:focus-visible {
+    outline: 1px solid var(--ui_color_accent_blue);
+}
+
+/* The header lays out its columns as a tree row does: the same gap, and its right edge at the rows' right edge. */
 .cpu-profiler-list-header {
     display: flex;
     flex-direction: row;
     align-items: center;
-    padding: 6px 8px;
+    gap: var(--ui_spacing_sm);
+    padding: 6px 8px 6px 12px;
     border-bottom-width: 1px;
     border-bottom-color: var(--ui_color_border);
     flex: 0 0 auto;
+}
+
+/* While the rows overflow, the tree's vertical scroll bar takes 18 px of the rows' width: its 12 px slot and its
+   6 px right margin (core.css, .scrollbar.vertical). */
+.cpu-profiler-list-header.cpu-profiler-list-header-scrolls {
+    padding-right: 26px;
 }
 
 .cpu-profiler-sort-header {
@@ -64,83 +165,59 @@
     color: var(--ui_color_accent_blue);
 }
 
-.cpu-profiler-list-header .cpu-profiler-col-total,
-.cpu-profiler-list-header .cpu-profiler-col-self,
-.cpu-profiler-list-header .cpu-profiler-col-count {
-    text-align: left;
-}
-
-.cpu-profiler-rows {
+.cpu-profiler-tree {
     flex: 1 1 auto;
     min-height: 0;
-    overflow-y: auto;
-    overflow-x: hidden;
     background-color: var(--ui_color_bg_grid);
     border-radius: 4px;
 }
 
-.cpu-profiler-rows .scroll-content {
-    display: flex;
-    flex-direction: column;
-    padding: 2px 4px 8px 4px;
-    gap: 1px;
-}
-
-.cpu-profiler-row {
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-    padding: 2px 6px 2px 8px;
-    height: 20px;
-    flex: 0 0 auto;
-    border-left-width: 2px;
-    border-left-color: transparent;
-}
-
-.cpu-profiler-row:hover {
-    background-color: var(--ui_color_bg_hover);
-}
-
-.cpu-profiler-row.selected,
-.cpu-profiler-row.selected:hover {
-    background-color: #2A3340;
-}
-
-.cpu-profiler-row.selected .cpu-profiler-col-name {
-    color: #ffffff;
-}
-
-.cpu-profiler-row.hidden {
-    display: none;
-}
-
+/* The Scope header starts where a top-level row's name starts: after the foldout arrow and the row's gap. */
 .cpu-profiler-col-name {
     flex: 1 1 auto;
-    font-size: 12px;
-    color: var(--ui_color_text_primary);
     min-width: 0;
+    padding-left: 18px;
+    font-size: 12px;
 }
 
+/* A time or count column, in the header and in each row. A row's title has order 3, so a cell comes after it.
+   A time column is as wide as its widest value, "00.000 ms" at 12 px (56.5 px), so the names take the spare width. */
 .cpu-profiler-col-total {
-    width: 90px;
+    flex: 0 0 auto;
+    order: 4;
+    width: 57px;
     text-align: right;
     font-size: 12px;
     color: var(--ui_color_text_secondary);
-    flex: 0 0 auto;
 }
 
 .cpu-profiler-col-self {
-    width: 90px;
+    flex: 0 0 auto;
+    order: 4;
+    width: 57px;
     text-align: right;
     font-size: 12px;
     color: var(--ui_color_text_secondary);
-    flex: 0 0 auto;
 }
 
+/* As wide as its title, "Calls", the widest text of the column. */
 .cpu-profiler-col-count {
-    width: 60px;
+    flex: 0 0 auto;
+    order: 4;
+    width: 36px;
     text-align: right;
     font-size: 12px;
     color: var(--ui_color_text_secondary);
+}
+
+/* A note after a row's name: "in parallel" on a system that ran on a job worker, and what the ECS.Systems row's Self
+   holds. The worker mark keeps its width when the name is cut. */
+.cpu-profiler-row-mark {
     flex: 0 0 auto;
+    order: 4;
+    padding: 0 6px;
+    border-radius: 3px;
+    font-size: 12px;
+    color: var(--ui_color_text_dim);
+    background-color: var(--ui_color_bg_panel);
 }

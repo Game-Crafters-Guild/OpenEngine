@@ -10,6 +10,7 @@
 #include "Types/Color.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <string_view>
@@ -39,7 +40,8 @@ void ReadParam(const Material& material, const MaterialGpuParams& params, std::s
     std::fill_n(out, count, fallback);
     const float* source = nullptr;
     uint32_t components = 0;
-    if (const Rendering::ShaderPropertyTable* declared = material.GetDeclaredProperties())
+    if (const Rendering::ShaderPropertyTable* declared = material.GetDeclaredProperties();
+        declared && declared->HasSurfaceDeclarations)
     {
         const Rendering::ShaderProperty* prop = declared->Find(name);
         if (!prop)
@@ -83,11 +85,10 @@ ColorLinear ReadColorParam(const Material& material, const MaterialGpuParams& pa
 // multiplies that colour, as on the raster surface. It is scene-linear: the
 // authored nits are divided by the reference-white anchor (ComputeDDGIEmissive),
 // matching the raster surface and the hardware lane.
-// The map slots (12 albedo, 15 metallic-roughness, 16 emissive, 18..21 the one
-// shared uv transform)
-// come from the shared DDGIMaterialMapAtlas, which the hardware lane reads
-// through its own table — same atlas, same layers, same uv transform, so
-// textured surfaces agree across lanes too.
+// The map slots (12 albedo, 15 encoded diffuse mean, 16 emissive) come from the
+// shared DDGIMaterialMapAtlas, which the hardware lane reads through its own
+// table. The uv transform (18..21, 26, 27) is the albedo slot's rows, which the
+// hardware lane reads from the material row, so textured surfaces agree too.
 SceneBvh::UberMaterial BakeUberMaterial(const Material* material,
                                         const DDGIMaterialMapAtlas* atlas)
 {
@@ -95,18 +96,25 @@ SceneBvh::UberMaterial BakeUberMaterial(const Material* material,
     if (!material)
         return baked;  // white, non-metal, non-emissive — never fail the sweep over a material
 
+    const std::array<float, 8> uvRows = material->GetTextureTransformRows(TextureSlot::kAlbedo);
+    baked.UvRow0X = uvRows[0];
+    baked.UvRow0Y = uvRows[1];
+    baked.UvRow0Z = uvRows[2];
+    baked.UvRow1X = uvRows[4];
+    baked.UvRow1Y = uvRows[5];
+    baked.UvRow1Z = uvRows[6];
+
+    const DDGIMaterialMapAtlas::MaterialRecord* maps = nullptr;
     if (atlas)
     {
-        const DDGIMaterialMapAtlas::MaterialRecord& maps =
-            atlas->GetRecordForMaterialSlot(material->GetGpuSceneMaterialIndex());
-        baked.AlbedoMapLayer    = maps.AlbedoLayer;
-        baked.MetalnessMapLayer = maps.MetallicLayer;
-        baked.EmissiveMapLayer  = maps.EmissiveLayer;
-        baked.UvRepeatX        = maps.ScaleX;
-        baked.UvRepeatY        = maps.ScaleY;
-        baked.UvOffsetX        = maps.OffsetX;
-        baked.UvOffsetY        = maps.OffsetY;
+        maps = &atlas->GetRecordForMaterialSlot(material->GetGpuSceneMaterialIndex());
+        baked.AlbedoMapLayer     = maps->AlbedoLayer;
+        baked.EncodedDiffuseMean = DDGIMaterialMapAtlas::EncodeMeanDiffuseLayerZ(maps->MeanDiffusePacked);
+        baked.EmissiveMapLayer   = maps->EmissiveLayer;
     }
+    // Glass passes the emitter-proxy shadow walk of the software kernel, as the
+    // hardware lane's TLAS mask passes kInstanceFlagTransmissive.
+    baked.Transmission = IsTransmissiveMaterial(*material) ? 1.0f : 0.0f;
 
     MaterialGpuParams params{};
     const uint32_t copyBytes = std::min<uint32_t>(material->GetCacheSize(), sizeof(params));
@@ -132,6 +140,18 @@ SceneBvh::UberMaterial BakeUberMaterial(const Material* material,
     baked.Opacity           = baseColor.a;
     baked.Metalness         = metallic;
     baked.Roughness         = roughness;
+    // Overflow materials unpack the linear diffuse mean into BaseColor and zero Metalness.
+    // Starts from the CPU seed on frame 0 and refines from GPU readback once complete.
+    if (maps && maps->AlbedoLayer <= DDGIMaterialMapAtlas::kOverflowLayer + 0.5f)
+    {
+        const ColorLinear meanRgb = DDGIMaterialMapAtlas::UnpackMeanDiffuseRgb(maps->MeanDiffusePacked);
+        baked.BaseColorR         = meanRgb.r;
+        baked.BaseColorG         = meanRgb.g;
+        baked.BaseColorB         = meanRgb.b;
+        baked.Metalness          = 0.0f;
+        baked.AlbedoMapLayer     = DDGIMaterialMapAtlas::kNoLayer;
+        baked.EncodedDiffuseMean = DDGIMaterialMapAtlas::kNoLayer;
+    }
     // Authored emission (tint x nits) folded to scene-linear by the reference-
     // white anchor, so the software lane emits exactly what the raster surface
     // shows rather than 203x hotter.

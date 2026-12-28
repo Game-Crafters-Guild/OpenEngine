@@ -114,7 +114,7 @@ TEST_F(WorkStealingThreadPoolTest, ReleaseFinishedTasksReleasesAnIdleWorkersResu
         ASSERT_TRUE(handle.IsCompleted());
     }
     // The pending count drops after the envelope dies on the worker.
-    ASSERT_TRUE(WaitUntil([&pool] { return pool.GetPendingTasksApprox() == 0; }, std::chrono::seconds(2)));
+    ASSERT_TRUE(HoldsBeforeHangGuard([&pool] { return pool.GetPendingTasksApprox() == 0; }));
     EXPECT_EQ(live.load(), 1) << "the worker's batch no longer holds the result; this test lost its premise";
 
     pool.ReleaseFinishedTasks();
@@ -168,7 +168,7 @@ TEST_F(WorkStealingThreadPoolTest, ReleaseFinishedTasksKeepsAPendingTaskTheRegis
     }
     pool.ReleaseFinishedTasks();
     hold.Release();
-    EXPECT_TRUE(WaitUntil([&fired] { return fired.load(); }, std::chrono::seconds(2)))
+    EXPECT_TRUE(HoldsBeforeHangGuard([&fired] { return fired.load(); }))
         << "the release erased a Pending entry; the worker made a fresh TaskData and lost the callback";
 }
 

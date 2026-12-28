@@ -48,13 +48,17 @@ struct TerrainModifierRowText
     std::string InactiveReason;
     /// Why the bake skips the modifier while its switch is on ("Skipped: its spline is off."); empty when it applies.
     std::string SkipReason;
+    /// The wall that the modifier's flatten makes when it is too steep for the terrain, with the fix
+    /// (TerrainECS::DescribeFlattenWall); empty when there is none.
+    std::string WallWarning;
     /// The switch of the modifier's volume or zone.
     bool Enabled = true;
 };
 
 /// A row of the Terrain panel's ListView: the switch, the name, the shape's icon and word, and the effects of one
-/// stack entry. A row that has no effect now is dim, and its tooltip names the shape and the reason. Layout and
-/// style: UI/panels/TerrainPanel/TerrainModifierRow.uxml and .css.
+/// stack entry. A row that has no effect now is dim, and its tooltip names the shape and the reason. A row whose
+/// flatten makes too steep a wall shows a warning mark after the name. Layout and style:
+/// UI/panels/TerrainPanel/TerrainModifierRow.uxml and .css.
 class TerrainModifierRow final : public UIElement
 {
   public:
@@ -68,14 +72,16 @@ class TerrainModifierRow final : public UIElement
     /// binds again to the same modifier asks for no new layout.
     void Show(const TerrainModifierRowText& text);
 
-    /// Hides whole parts as the row gets narrow: the effects first, then the shape's word. The icon and the name stay.
-    /// A part shows only while the name keeps its width beside it, by the widths the row's sheet gives the parts.
+    /// Hides whole parts as the row gets narrow: the effects first, then the shape's word. The icon, the name and the
+    /// wall mark stay. A part shows only while the name cell keeps its width beside it, by the widths the row's sheet
+    /// gives the parts, so every row hides the same parts at one width whether it shows the wall mark or not.
     void OnPostLayout() override;
 
   private:
     EnableDot* m_Switch = nullptr;
     UIElement* m_Content = nullptr;
     Label* m_Name = nullptr;
+    UIElement* m_WallMark = nullptr;
     UIElement* m_ShapeIcon = nullptr;
     Label* m_Shape = nullptr;
     Label* m_Effects = nullptr;

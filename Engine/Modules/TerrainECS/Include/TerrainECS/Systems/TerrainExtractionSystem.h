@@ -3,7 +3,8 @@
 #include "ECS/Systems.h"
 #include "TerrainECS/CoarseTileStandIn.h" // the coarse-patch scratch
 #include "Engine/Rendering/SunGlareRenderFeature.h" // ViewSkyline (per-frame scratch)
-#include "TerrainECS/GrassWindVolumeExtractor.h"
+#include "Rendering/Core/WindVolumeGPU.h"
+#include "TerrainECS/GITerrainBlasPublisher.h"
 #include "TerrainECS/StreamingConfig.h"
 #include "Terrain/Heightfield.h" // HeightfieldData scratch for atlas normal regen
 #include "TerrainECS/TerrainAtlas.h" // kAtlasUpgradeFadeSeconds (device-free, pure)
@@ -104,6 +105,9 @@ public:
     // is already composed is the gate firing repeatedly, which would be a defect.
     uint64 GrassControlSuppressedTicks() const { return m_GrassControlSuppressedTicks; }
 
+    /// The startup multiplier for blade and card placement, also used by the Inspector's range estimate.
+    float32 GrassDensityScale() const { return m_GrassDensityScale; }
+
 private:
     uint64 m_GrassControlSuppressedTicks = 0;
 
@@ -115,22 +119,28 @@ private:
 
     // Puts the extracted terrains and their params in DrawOrderKey order, the drawn terrain first, and
     // logs one line when the drawn terrain or the active count changes while several are active.
-    void PublishInDrawnTerrainOrder(const ECS::World& world, std::span<const uint64> drawOrder,
-                                    std::vector<ECS::EntityHandle>& entities,
-                                    std::vector<TerrainInstanceInfo>& infos,
-                                    std::vector<Terrain::TerrainGPUParams>& params);
+    void PublishInDrawnTerrainOrder(const ECS::World& world);
     ECS::EntityHandle m_LoggedDrawnTerrain{};
     size_t m_LoggedActiveTerrainCount = 0;
-    // PublishInDrawnTerrainOrder's lists: the position of each terrain in draw order, and the rows in that order
-    // before they go back into the update's lists. Kept between updates, so a steady update asks for no memory.
+    bool m_HadWorldTerrains = false;
+    // Sort only the small index entries. Keep the row and tile buffers between updates.
+    struct DrawOrderEntry
+    {
+        uint64 Key;
+        ECS::EntityHandle Entity;
+        size_t Row;
+    };
     struct DrawOrderScratch
     {
-        std::vector<uint32> Positions;
-        std::vector<ECS::EntityHandle> Entities;
+        std::vector<DrawOrderEntry> Order;
         std::vector<TerrainInstanceInfo> Infos;
         std::vector<Terrain::TerrainGPUParams> Params;
+        std::vector<TerrainInstanceInfo> OrderedInfos;
+        std::vector<Terrain::TerrainGPUParams> OrderedParams;
     };
     DrawOrderScratch m_DrawOrderScratch;
+    std::vector<TileCoord> m_SortedCoords;
+
     // Every terrain's four role materials of this update, concatenated, refilled by each update. Kept between
     // updates, so a steady update asks for no memory.
     std::vector<Terrain::TerrainMaterialRecord> m_MaterialTable;
@@ -147,7 +157,7 @@ private:
     FlatMap<uint32, ViewSkylineState> m_ViewSkylines;
     std::vector<uint32> m_RetiredSkylineViews; // reused by the publish
     uint64 m_SkylinePublish = 0;
-    GrassWindVolumeExtractor m_GrassWindVolumes;
+    std::vector<Rendering::WindVolumeGPU> m_GrassWindVolumes;
 
     // Drop every per-terrain tracker (tile streaming state, atlas controller, coarse-build/
     // row-publish/warn state, re-provision debounce) for a retired TiledTerrainHandle index, so a
@@ -176,6 +186,7 @@ private:
     Engine::Renderer::RenderServices* m_RenderServices = nullptr;
     // Shared streaming and camera-cut configuration passed to both CameraTeleportWindow and TileStreamingManager.
     StreamingConfig m_StreamingConfig;
+    float32 m_GrassDensityScale = 1.0f;
     std::unique_ptr<TileStreamingManager> m_StreamingManager;
     std::unique_ptr<TerrainFieldUploader> m_GrassFieldUploader;
     std::unique_ptr<TerrainFieldUploader> m_ColorMapUploader;
@@ -183,6 +194,8 @@ private:
     std::unique_ptr<GroundPoints> m_GroundPoints;
     // Tracks rendered view camera cuts so tile streaming and page residency share one teleport state.
     std::unique_ptr<CameraTeleportWindow> m_CameraTeleport;
+    // Publishes planar terrain height queries and edit dirty rects to GITerrainBlasRings when GI is claimed.
+    GITerrainBlasPublisher m_GiTerrainBlas;
 
     // This system's cursor into each terrain's HeightfieldDirtyLog: the
     // HeightfieldVersion whose data was last uploaded to the GPU. Keyed by
@@ -250,17 +263,6 @@ private:
     // tiles instead of a flat mid-plane (the large-terrain "dissolve into a flat sheet" at altitude).
     Terrain::HeightfieldData m_AtlasCoarseBaseHf;
 
-    // Region-scope a resident-slot content edit to the dab's sub-rect (editing real-time part 2).
-    // GE_TERRAIN_ATLAS_NO_REGION clears it -> every edit takes the whole-slot path (the pre-change
-    // behavior); the before/after measurement lever + runtime kill switch.
-    bool m_AtlasRegionPatch = true;
-    // Region-scope a resident tile's UNIFIED-texture content edit to the dab's sub-rect,
-    // mirroring m_AtlasRegionPatch for the default (non-atlas) tiled path. Pre-fix the
-    // unified path re-uploaded the whole tile (height+splat+normal, ~12 MB @1025^2) and
-    // regenerated the whole-tile normal (~1M texels) per dab — the ~50 ms/dab sculpt
-    // hitch. GE_TERRAIN_UNIFIED_NO_REGION forces the whole-tile path (the before/after
-    // measurement lever + runtime kill switch). Default: region patching ON.
-    bool m_UnifiedRegionPatch = true;
     uint32 m_AtlasSlotOverride = 0; // GE_TERRAIN_ATLAS_SLOTS; 0 = default budget
     // Coarse->slot upgrade crossfade window in seconds (kAtlasUpgradeFadeSeconds). GE_TERRAIN_ATLAS_FADE
     // overrides it; setting it to 0 restores the pre-fade instant swap (before/after + kill switch).

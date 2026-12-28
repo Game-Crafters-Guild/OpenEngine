@@ -3,6 +3,7 @@
 #include "EditorContext.h"
 #include "Graph/NodeColorSettings.h"
 #include "Mathematics/Angle.h"
+#include "Types/PathUtils.h"
 #include "Types/StringId.h"
 #include "Graph/SgGraphModelBridge.h"
 #include "Engine/Rendering/ShaderGraphMaterial.h"
@@ -554,7 +555,7 @@ bool MaterialGraphPreviewHost::WritePreviewAssets(const Graph::Model& model,
     std::filesystem::create_directories(cacheDir, ec);
     if (ec)
     {
-        Logger::Log::Warning("GraphPreview: failed to create '{}'", cacheDir.string());
+        Logger::Log::Warning("GraphPreview: failed to create '{}'", PathToUtf8(cacheDir));
         return false;
     }
 
@@ -573,7 +574,7 @@ bool MaterialGraphPreviewHost::WritePreviewAssets(const Graph::Model& model,
             Logger::Log::Warning("GraphPreview: {}", materializeErrors.front());
         else
             Logger::Log::Warning("GraphPreview: failed to materialize '{}'",
-                                 builtGlslPath.string());
+                                 PathToUtf8(builtGlslPath));
         return false;
     }
 
@@ -591,7 +592,7 @@ bool MaterialGraphPreviewHost::WritePreviewAssets(const Graph::Model& model,
            this is what left the preview sphere a compile behind the node plates,
            which push their values on every sync. */
         MaterialDocument unchangedDoc = BuildPreviewMaterialDocument(preview, graphSourcePath);
-        unchangedDoc.surfaceShader = builtGlslPath.string();
+        unchangedDoc.surfaceShader = PathToUtf8(builtGlslPath);
         Editor::SyncGraphPreviewMaterial(m_Context, matPath, unchangedDoc,
                                          Editor::GraphPreviewCompile::PropertiesOnly,
                                          cacheSource.Alias);
@@ -600,7 +601,7 @@ bool MaterialGraphPreviewHost::WritePreviewAssets(const Graph::Model& model,
 
     if (!ShaderGraph::WriteGraphFileTextIfChanged(builtGlslPath, surfaceSource))
     {
-        Logger::Log::Warning("GraphPreview: failed to write '{}'", builtGlslPath.string());
+        Logger::Log::Warning("GraphPreview: failed to write '{}'", PathToUtf8(builtGlslPath));
         return false;
     }
 
@@ -610,11 +611,11 @@ bool MaterialGraphPreviewHost::WritePreviewAssets(const Graph::Model& model,
     // GraphPreview dir, so a relative "live_preview_built.glsl" resolves to the
     // wrong place, the #include yields no EvaluateSurface, the fragment fails to
     // compile, and the preview falls back to the magenta missing-texture.
-    matDoc.surfaceShader = builtGlslPath.string();
+    matDoc.surfaceShader = PathToUtf8(builtGlslPath);
 
     if (!Editor::WriteGraphPreviewMaterialFile(matPath, matDoc))
     {
-        Logger::Log::Warning("GraphPreview: failed to write '{}'", matPath.string());
+        Logger::Log::Warning("GraphPreview: failed to write '{}'", PathToUtf8(matPath));
         return false;
     }
 
@@ -644,7 +645,7 @@ void MaterialGraphPreviewHost::RefreshMaterialProperties(const Graph::Model& mod
         BuildPreviewMaterialDocument(Editor::MakeMaterialGraphPreviewModel(model), {});
     // Absolute surface path (see WritePreviewAssets) so the synthetic
     // thumbnail-variant build resolves the #include correctly.
-    matDoc.surfaceShader = (m_PreviewMaterialPath.parent_path() / "live_preview_built.glsl").string();
+    matDoc.surfaceShader = PathToUtf8(m_PreviewMaterialPath.parent_path() / "live_preview_built.glsl");
     // Property drags update only runtime constants; touching the cache file here
     // wakes asset hot-reload on every color-picker tick.
 

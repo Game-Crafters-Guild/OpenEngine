@@ -65,12 +65,13 @@ edit into a rebuild of the port and a full rebuild of every tree that
 reconfigures. Keep a port's prose in this file; keep only portfile, manifest,
 patches and build inputs in the port directory.
 
-### glfw3 — Win32 active-window ownership and button coordinates
+### glfw3 — Win32 active-window ownership and button coordinates, Wayland key names and maximized size
 
 This overlay retains the baseline registry's GLFW **3.5.1** source and port
 settings (registry tree `983a9c6ea042da294d61cb405600725dd7c22bbd`) and carries
-two Win32 patches: `0001` for polling's modifier-release repair (below) and
-`0002` for button-event coordinates (after it).
+four patches: `0001` for polling's modifier-release repair on Win32 (below),
+`0002` for Win32 button-event coordinates, `0003` for key names on Wayland and
+`0004` for the size of a maximized window on Wayland (after it).
 
 `AttachThreadInput` shares active-window state between input queues, including
 across processes. `GetActiveWindow()` can then return a foreign HWND whose
@@ -110,6 +111,35 @@ the cursor on Win32. When updating GLFW, rebase or remove the patch if upstream
 reports button positions itself, and keep `GlfwButtonCoordinates.*` and
 `PlatformWindowButtonTests` (`Engine/Modules/Platform/Tests`) green.
 
+**Key names on Wayland (`0003`).** `glfwGetKeyName` reads the keymap that the
+compositor sends with the first events after `glfwInit`, and that it never sends
+when the seat has no keyboard (a tablet, a remote session). GLFW reads it
+without a check, so the program ends with a segmentation fault. The patch
+returns no name, as the X11 side does without its keyboard extension.
+`Platform::PrintedKeyText` relies on it, because the editor writes shortcuts
+into its first panels. Upstream has the report
+([glfw/glfw#2899](https://github.com/glfw/glfw/issues/2899)) and an open pull
+request with the same check. Remove the patch when a release has it, and keep
+`KeyTextsTests.AKeyCanBeAskedForBeforeTheSystemTellsTheLayout`
+(`Engine/Modules/Platform/Tests`) green in a Wayland session without a keyboard,
+where it does not skip.
+
+**Size of a maximized window on Wayland (`0004`).** GNOME and weston leave the
+title bar to the program, and `libdecor` draws it. Its cairo plugin (0.2.5 and
+the main branch) leaves the title bar out of the content size until a commit has
+drawn it. A window that is maximized before that is as much too high as its title
+bar. weston closes the connection for it when the window starts maximized. GNOME
+cuts off the bottom of a maximized window that leaves full screen. The patch asks
+`libdecor` for the size again after the first commit and commits the right one.
+It does nothing when the size was right, and an undecorated window has no title
+bar to count. One case stays wrong, with and without the patch: on GNOME a window
+that is not maximized becomes higher by its title bar each time it leaves full
+screen. The GTK plugin measures right, but `libdecor` refuses it for a program
+that has libpng's symbols, as the Editor and the Player do. No suite covers the
+patch, because it needs a compositor: start the Editor on weston, and on GNOME
+maximize the Player and take it out of full screen. Remove the patch when each
+supported system has a `libdecor` that measures right.
+
 ### ispc and bc7e — the texture cook's BC7 encoder
 
 `bc7e` builds Binomial's `bc7e.ispc` (Apache-2.0) from
@@ -142,7 +172,7 @@ flag and assertions are compiled out, so the Debug and Release libraries encode
 the same bytes (checked on the texture-cook fixtures when the port was added).
 It is built without `--opt=fast-math`, which changes the bytes as well.
 
-### miniaudio � the libvorbis decoding backend
+### miniaudio — the libvorbis decoding backend and the gainer fixes of 0.11.26
 
 The registry port installs `miniaudio.h` only. This overlay keeps the baseline
 registry's **0.11.25** source and also installs miniaudio's
@@ -157,8 +187,57 @@ backend because stb_vorbis 1.22 corrupts the heap or reads through a null
 pointer on malformed comment headers (two of 150 random corruptions of a test
 clip, both with valid page CRCs); libvorbis refused or decoded all 700 cases of
 the same sweep under AddressSanitizer. The two crash files are fixtures of
-`AudioOggVorbisTests`. Remove the overlay when the registry port installs the
-extras.
+`AudioOggVorbisTests`.
+
+**The gainer fixes of 0.11.26 (`0001`).** The patch carries four upstream
+commits of miniaudio 0.11.26 into 0.11.25. After them, the gainer and the
+volume code of the engine node are the same as in 0.11.26.
+
+- `7e5d409c2c09`: `ma_gainer_process_pcm_frames_internal` calculates the
+  frames left to ramp as `t - smoothTimeInFrames` in unsigned arithmetic. Thus
+  every ramp continues through the whole chunk. With one or eight channels the
+  gain goes past its target (by a third for a ramp of 384 frames in a chunk of
+  512) and then jumps back.
+- `8f77205bee04`: the SSE2 and MSVC paths for two and six channels process two
+  frames in each step but add the change of one frame. The ramp goes at half
+  speed and jumps at the end of the chunk.
+- `94b1cc5bc099`: after a ramp of N frames, the plain-gain path starts N
+  samples (not N frames) into the chunk. With two or more channels it writes
+  over the ramp and leaves the end of the chunk unwritten. The first fault
+  hides this one.
+- `8388ba80266f`: `ma_sound_set_volume` writes the volume gainer from the
+  caller's thread while the mix thread uses it. With the patch, the mix thread
+  applies the volume.
+
+The spatializer ramps the distance and pan gains of each spatialized voice
+through this gainer in each block, and `AudioSystem` ramps the volume of each
+voice through it. `AudioGainRampTests` (`Tests/Audio`) fail without the
+patch. Remove the patch when the port moves to 0.11.26 or later, and remove
+the overlay when the registry port also installs the extras.
+
+### yoga — a defined flex basis resolves on every visit (`0006`)
+
+`0006` resolves a length or percent flex basis each time the layout algorithm
+visits the item, so a percent basis follows a container that changes size
+between passes or inside one pass. When the yoga version moves, compare `0006`
+with upstream's condition in `computeFlexBasisForChild`. Remove `0006` only
+when upstream resolves a length or percent basis on every visit in every sizing
+mode, so that
+`PercentFlexBasis.AShrinkingContentSizedContainerTakesItsBasisFromTheWidthItIsLaidOutAt`
+(`Engine/Modules/UI/Tests`) passes without the patch.
+
+### yoga — a warm layout allocates nothing (`0007`)
+
+`0007` keeps the storage of a flex line (the items in flow and their sizes) in
+a scratch that each thread reuses, one for each nesting level of a layout run.
+Stock yoga builds a new vector for each line of each run. When the yoga
+version moves, re-cut `0007` against the new source: every line of a layout
+run must take its storage from the run's scratch, so that the warm relayouts
+of `UILayoutAllocationTests` (`Engine/Modules/UI/Tests`) count 0 allocations.
+
+A patch file that is written in a tree keeps that tree's line ends until a
+fresh checkout, and the port's ABI follows the file's bytes, so the archive in
+the shared binary cache must come from a fresh checkout.
 
 ## macOS-only overlays (`cmake/macos-ports`)
 
@@ -169,11 +248,9 @@ changes only `supports` reinstalls that port on Windows and Linux and makes
 port changed for macOS alone therefore lives in `cmake/macos-ports`, which
 `cmake/Dependencies.cmake` hands to vcpkg for `*-osx` triplets only, through
 the `VCPKG_OVERLAY_PORTS` environment variable that the toolchain's manifest
-install and the installs `install_required_packages()` and
-`verify_dependencies()` run all inherit. Windows and Linux keep the registry
-ports and their installed ABIs. The freshness guard and the configure
-dependencies cover this directory on macOS, so a port edit there bumps
-`port-version` like any other.
+install inherits. Windows and Linux keep the registry ports and their installed
+ABIs. The freshness guard and the configure dependencies cover this directory on
+macOS, so a port edit there bumps `port-version` like any other.
 
 `cmake/steamdeck-ports` is also a platform-only directory, but the Steam Deck
 presets pass it through the toolchain's `VCPKG_OVERLAY_PORTS` cache variable.

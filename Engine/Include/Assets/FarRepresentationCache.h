@@ -176,7 +176,7 @@ inline constexpr uint32 kFarFormSmallestSwitchFrameSize = 32u;
 /// Where a far form takes over from its mesh at the High quality tier, and the frame side it bakes for that.
 struct FarFormSwitch
 {
-    /// The triangles of the coarsest mesh level of each drawn submesh, counted once per node that places it.
+    /// The triangles of the coarsest configured level of each drawn submesh, counted once per node that places it.
     uint64 Triangles = 0;
     /// The diameter in pixels of the projected sphere below which those triangles exceed the High tier's density
     /// budget (LodDensityDiameterPx); 0 when the combination draws no triangle.
@@ -186,8 +186,9 @@ struct FarFormSwitch
     uint32 FrameSize = 0;
 };
 
-/// The switch of the far form of `model` drawn with `combination`. A submesh's coarsest level is the last level
-/// that its GPU chain holds (ResolveMeshLODGeometry).
+/// The switch of the far form of `model` drawn with `combination`. A submesh's coarsest configured level is
+/// the last one before its continuation levels that its GPU chain holds (ResolveMeshLODGeometry): the density budget
+/// does not reach a continuation level.
 FarFormSwitch MeasureFarFormSwitch(const ModelAsset& model, const FarCombination& combination);
 
 /// The extreme LOD0 vertices of each submesh that `combination` draws and that has vertices, in submesh order.

@@ -4,10 +4,7 @@
 #include "VersionControl/EditorVersionControlService.h"
 #include "VersionControl/SceneDiff/SceneDiff.h"
 
-#include <atomic>
-#include <functional>
 #include <memory>
-#include <vector>
 
 namespace GameEngine
 {
@@ -27,7 +24,6 @@ class InspectorVcsController final
     ~InspectorVcsController();
 
     void SetContext(const EditorContext* context);
-    void SetSceneDiffProvider(std::function<std::vector<SceneObjectDiff>()> provider);
     void ApplyDecorations();
 
   private:
@@ -36,11 +32,9 @@ class InspectorVcsController final
     void DetachService();
 
     InspectorPanel& m_Panel;
-    EditorVersionControlService::Subscription m_VcsSubscription;
-    std::function<std::vector<SceneObjectDiff>()> m_SceneDiffProvider;
-    // Requested from the provider's status thread; cancelled before this controller dies so
-    // neither a mid-flight notification nor an already-queued refresh can reach it.
-    UI::UiCoalescedPost m_StatusRefresh;
+    EventSubscription m_AnswersSubscription;
+    // Cancelled before this controller dies, so an already-queued refresh cannot reach it.
+    UI::UiCoalescedPost m_AnswersRefresh;
     std::unique_ptr<INativeContextMenu> m_ContextMenu;
 };
 

@@ -1,6 +1,5 @@
 #include "Sky/SkyEnvironment/SkyEnvironmentCreation.h"
 
-#include "Components/Name.h"
 #include "Components/Rendering/Light.h"
 #include "Components/Rendering/SkyEnvironment.h"
 #include "Components/Transform.h"
@@ -11,7 +10,6 @@
 #include "UndoRedo/GenericEditUndo.h"
 #include "UndoRedo/UndoRedoService.h"
 
-#include <cstring>
 #include <functional>
 #include <memory>
 #include <string>
@@ -40,19 +38,11 @@ ECS::EntityHandle AddSkyEnvironmentEntity(ECS::World& world)
     Components::SkyEnvironment sky{};
     sky.SunLight = FirstDirectionalLight(world);
 
-    const ECS::EntityHandle entity = world.CreateEntity();
-    if (!entity.IsValid())
-        return entity;
-
     Components::Transform transform{};
     transform.SetIdentity();
-    Components::Name name{};
-    std::strncpy(name.value, kSkyEnvironmentEntityName, sizeof(name.value) - 1);
-
-    world.AddComponentImmediate(entity, transform);
-    world.AddComponentImmediate(entity, name);
-    world.AddComponentImmediate(entity, sky);
-    world.AddComponentImmediate(entity, NextHierarchyOrderAtBottom(&world));
+    const ECS::EntityHandle entity = MakeSceneEntity(world, kSkyEnvironmentEntityName, transform);
+    if (entity.IsValid())
+        world.AddComponentImmediate(entity, sky);
     return entity;
 }
 } // namespace

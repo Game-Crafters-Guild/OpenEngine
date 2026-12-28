@@ -122,7 +122,6 @@ The render graph and GPU abstraction. **This is where 80% of low-level work happ
 | `FrameBufferAllocator.h` | Dynamic framebuffer allocation per pass |
 | `GPUCulling.h` | GPU-driven frustum culling pipeline |
 | `GPUScene.h` | GPU scene SSBO — instance transforms, materials, mesh metadata |
-| `HotReloadIntegration.h` | Shader hot-reload plumbing |
 | `Pipeline/PipelineBuilder.h` | Fluent builder for `PipelineDesc` (apply shaderdesc, set shaders, fill formats, build) |
 | `Pipeline/PipelineCache.h` / `IPipelineCache.h` | Pipeline state object (PSO) cache |
 | `Pipeline/PipelineManager.h` | Manages live pipelines |
@@ -198,9 +197,8 @@ The composer-based shader system. Materials are JSON documents that select a sur
 | `MaterialPropertyBinding.h` | Property-to-uniform binding |
 | `MaterialValidation.h` | Validation rules |
 | `MaterialAlphaMode.h` | `enum class MaterialAlphaMode { Opaque, Masked, Blended }` |
-| `ReflectionCache.h` | SPIR-V reflection results cache |
 | `ShaderCapabilityDetector.h` | Detects what features a shader uses (skinning, shadows, etc.) |
-| `ShaderCompileService.h` | glslc/shaderc invocation, error handling |
+| `ShaderCompileService.h` | glslc/shaderc invocation, error handling; `NotifyShaderSourcesChanged` makes the next shader compile read edited source files again |
 | `ShaderComposer.h` | Composes adapter + surface + lighting model into final source. **Stateless string utility** |
 | `ShaderMeta.h` / `ShaderMetaJson.h` / `ShaderMetaValidation.h` | `.shaderdesc` sidecar: descriptor set layouts, push constants, entry points |
 | `ShaderReflection.h` | SPIR-V reflection (descriptor sets, push constants) |
@@ -248,11 +246,11 @@ A shader can use 64-bit integers and 64-bit floats where the device has them: se
 |---|---|
 | `Adapters/` | `adapter_forward.glsl` (forward fragment scaffolding), `adapter_vertex.glsl` (vertex scaffolding with skinning/instancing variants). Surface shaders are spliced into these. |
 | `Includes/` | Shared GLSL inclusions: • `clustered_lighting.glsl` — Forward+ cluster traversal (`GE_AccumulateClusteredLighting`) • `shadow_sampling.glsl` — PCF/PCSS shadow filtering (`GE_SampleShadow`) • `standard_pbr.glsl` — PBR BRDF (`GE_EvaluateStandardPBR`) • `surface_io.glsl`, `vertex_output.glsl`, `instance_io.glsl`, `bone_palette.glsl` |
-| `Surfaces/` | Surface shaders (artist or engine-level): `standard_pbr.glsl`, `standard_pbr_extended.glsl`, `unlit_solid.glsl`, `volumetric_six_axis.glsl` |
+| `Surfaces/` | Surface shaders (artist or engine-level): `standard_pbr.glsl`, `standard_pbr_extended.glsl`, `unlit_solid.glsl`, `particle_surface.glsl` |
 | `Terrain/` | Terrain-specific vertex/surface shaders |
 | `UI/` | UI-specific (SDF, glyph) shaders |
 | `Sources/` | Common bases: `fullscreen_noinput.vert` (3-vertex fullscreen triangle), `solidcolor.frag` |
-| (root) | Pass-specific shaders. Notable ones: `clustered_light_cull.comp`, `shadow_depth_shared.vert` / `shadow_depth_shared_skinned.vert` (depth-only cascade VS, reads BonePaletteAtlas), `bloom_*`, `tonemap.frag`, `evsm_*`, `cas.frag`, `crt.frag`, `frustum_culling.comp`, `draw_command_scatter.comp`, `visibility_compaction.comp`, `depth_reduce.comp`, `sky_*` |
+| (root) | Pass-specific shaders. Notable ones: `clustered_light_cull.comp`, `shadow_depth_shared.vert` / `shadow_depth_shared_skinned.vert` (depth-only VS of the camera prepass and the shadow passes; the skinned one reads BonePaletteAtlas and is built twice, four influences and `SKINNED_8`), `bloom_*`, `tonemap.frag`, `cas.frag`, `crt.frag`, `frustum_culling.comp`, `draw_command_scatter.comp`, `visibility_compaction.comp`, `depth_reduce.comp`, `sky_*` |
 
 ## Engine rendering layer
 
@@ -362,7 +360,6 @@ Render-related ECS systems. These run during the world update. Their outputs fee
 | `RenderExtractionSystem.cpp` | **Extracts ECS state into RenderServices each frame** (lights, draws, view targets) |
 | `RenderGraphBuildSystem.cpp` | **Builds the render graph from the pipeline blueprint** each frame |
 | `AnimationSystem.cpp` | Animation playback |
-| `RigidAnimationSystem.cpp` | Non-skinned animation |
 | `HumanoidRetargetSystem.cpp` | Humanoid retargeting |
 | `SkinningUploadSystem.cpp` | Uploads bone palettes to GPU |
 | `SkyEnvironmentSystem.cpp` | Sky environment updates (sun angle, time of day) |
@@ -377,7 +374,7 @@ The render graph is **immediate-mode**: the whole frame graph is declared fresh 
 - **Barriers**: whole-frame derivation over per-(mip,layer) subresource cells with per-physical-queue reader coverage; **per-pass batched** calls plus a submission-front hoist of first-touch (init/import-sync) barriers. Imports enter at their pool-tracked layout and final layouts write back to the pool.
 - **Submission**: passes partition by **physical** queue (the production default map collapses all logical queues onto one graphics submission; async compute is an explicit opt-in map) with monotonic timeline-semaphore sync.
 
-Design rationale, comparison with other engines' render graphs, and measured claims live in the support repository as “Render Graph Redesign — Immediate-Mode, Arena-Backed, Queue-Aware”. Quick reference: [Render graph quick reference](render-graph.mdx).
+Quick reference: [Render graph quick reference](render-graph.mdx).
 
 ## The data-driven pipeline
 
@@ -565,6 +562,8 @@ Built shaders emit a `.shaderdesc` file alongside the SPIR-V. It contains:
 :::tip[Recommendation]
 
 This metadata enables binding by name via `NamedDescriptorWriter` and `NamedPushConstantWriter`, eliminating fragile hardcoded indices. Use it for any custom pipeline.
+
+A `NamedDescriptorWriter` writes the whole set, storage images included (`AddStorageImage`). When the set declares a binding that no `Add` wrote, `Flush` logs one error that lists those bindings. An `Add` whose name the set does not declare logs an error too. Each error names the shader, the set, the bindings or the name, and the call site, and is logged once for each call site and shader. Debug and DebugFast builds then stop at an assert. An array binding counts as written when one element is written. Pass the reflected name: the instance name of a block that has one, else its block name. For a binding that only some variants declare, call the `TryAdd` form and handle a `false` result. Give a shader's bindings numbers below 64: the writer reports a higher one.
 
 :::
 

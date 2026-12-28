@@ -70,6 +70,13 @@ constexpr std::string_view kTranslationModifier = R"(vec3 ModifyVertex(vec3 posi
 }
 )";
 
+// Moves the vertex by the x of the normal it is handed: the normal of the pose of the endpoint being evaluated.
+constexpr std::string_view kNormalPushModifier = R"(vec3 ModifyVertex(vec3 position, InstanceData inst)
+{
+    return position + vec3(GE_VertexNormal().x, 0.0, 0.0);
+}
+)";
+
 constexpr uint64_t kRingSlotBytes = 65536;
 
 // One run: the influence count, the x step of bone 1 and of the instance transform per frame,
@@ -82,6 +89,8 @@ struct SkinnedModifierCase
     float TransformStepX = 0.0f;
     bool PreviousPose = true;
     uint32_t OtherSkinnedInstances = 0;
+    // Bone 1 shears x by z this much more each frame; the modifier then moves the vertex by its normal's x.
+    float BoneShearStep = 0.0f;
 };
 
 struct MotionTexel
@@ -171,11 +180,12 @@ MotionTexel TexelAt(const ViewReadbackResult& image, uint32_t x, uint32_t y)
 
 // Points the material build of `rs` at `root` and registers there a material with the translation
 // modifier, which is in the deformer lane.
-void RegisterTranslationModifierMaterial(RenderServices& rs, const std::filesystem::path& root, Material*& material)
+void RegisterTranslationModifierMaterial(RenderServices& rs, const std::filesystem::path& root, Material*& material,
+                                         std::string_view modifier = kTranslationModifier)
 {
     const std::filesystem::path shaderDir = TestPaths::StagedRenderingShadersDir();
     ASSERT_TRUE(std::filesystem::exists(shaderDir)) << "staged shader tree not found: " << shaderDir.string();
-    std::ofstream(root / "translation_modifier.glsl", std::ios::binary | std::ios::trunc) << kTranslationModifier;
+    std::ofstream(root / "translation_modifier.glsl", std::ios::binary | std::ios::trunc) << modifier;
     MaterialBuildContext context{};
     context.AdapterShaderDir = shaderDir;
     context.CacheRoot = root / "Shaders";
@@ -204,7 +214,8 @@ void DrawSkinnedModifierMotion(IDevice* device, const SkinnedModifierCase& run, 
     ASSERT_NE(rs.GetGPUScene(), nullptr);
     const TestUtils::ScopedTempDir root(TestUtils::MakeUniqueTempDirectory("ge_skinned_modifier_motion"));
     Material* material = nullptr;
-    ASSERT_NO_FATAL_FAILURE(RegisterTranslationModifierMaterial(rs, root.Path(), material));
+    ASSERT_NO_FATAL_FAILURE(RegisterTranslationModifierMaterial(
+        rs, root.Path(), material, run.BoneShearStep != 0.0f ? kNormalPushModifier : kTranslationModifier));
 
     const Mesh mesh = SkinnedQuad(run.EightInfluences);
     const MeshGPUHandle meshHandle = rs.GetMeshGPURegistry().RegisterSubmesh({GUID::Generate(), 0}, mesh);
@@ -264,10 +275,14 @@ void DrawSkinnedModifierMotion(IDevice* device, const SkinnedModifierCase& run, 
         SkinPaletteAtlas& atlas = rs.GetSkinPaletteAtlas();
         atlas.BeginFrame(rs.GetPerFrameWritePool(), 2u);
         const float step = static_cast<float>(frameIndex);
-        const std::array<Matrix4x4, 2> palette = {Matrix4x4::Identity(),
-                                                  Matrix4x4::Translation(Vector3(run.BoneStepX * step, 0.0f, 0.0f))};
+        std::array<Matrix4x4, 2> bones = {Matrix4x4::Identity(),
+                                          Matrix4x4::Translation(Vector3(run.BoneStepX * step, 0.0f, 0.0f))};
+        bones[1][2][0] = run.BoneShearStep * step; // x += shear * z
+
         static_assert(sizeof(Matrix4x4) == 16u * sizeof(float));
-        const PaletteAllocation pose = atlas.Upload(palette[0].Data(), 2u);
+        SkinPalette palette;
+        palette.Write().assign(bones[0].Data(), bones[0].Data() + bones.size() * 16u);
+        const PaletteAllocation pose = atlas.Upload(1u, palette, 2u);
         ASSERT_TRUE(pose.valid);
         instance.skinPaletteOffset = pose.OffsetInBones();
         ASSERT_NE(instance.skinPaletteOffset, 0u) << "slot 0 is the identity block: no live palette";
@@ -281,9 +296,15 @@ void DrawSkinnedModifierMotion(IDevice* device, const SkinnedModifierCase& run, 
         if (rs.GetGPUScene()->IsDirty())
             rs.GetGPUScene()->FlushGPUBuffers();
         for (const uint32_t other : otherInstances)
-            rs.AddFrameMover(other, meshHandle, instance.skinPaletteOffset, instance.skinPaletteOffset);
-        rs.AddFrameMover(instanceIndex, meshHandle, instance.skinPaletteOffset,
-                         run.PreviousPose ? previousPaletteOffset : RenderServices::kNoPreviousSkinPalette);
+        {
+            const RenderServices::FrameMoverRecord otherMotion[] = {
+                {other, meshHandle, instance.skinPaletteOffset, instance.skinPaletteOffset}};
+            rs.AddFrameMovers(otherMotion);
+        }
+        const RenderServices::FrameMoverRecord drawnMotion[] = {
+            {instanceIndex, meshHandle, instance.skinPaletteOffset,
+             run.PreviousPose ? previousPaletteOffset : RenderServices::kNoPreviousSkinPalette}};
+        rs.AddFrameMovers(drawnMotion);
         previousPaletteOffset = instance.skinPaletteOffset;
 
         const RenderGraph::RGTexture depth = frame.ImportPersistentTexture("SkinnedModifierMotion.Depth", DepthDesc());
@@ -352,6 +373,32 @@ TEST(SkinnedDeformationMotion, ASkinnedMeshWithAVertexModifierWritesTheMotionOfB
         if (HasFatalFailure())
             break;
         EXPECT_NEAR(texel.R, expected.R, kTolerance);
+        EXPECT_NEAR(texel.G, 0.0f, kTolerance);
+    }
+    device->Shutdown();
+}
+
+// Bone 1 shears x by z 0.08 more each frame; each vertex weighs it 0.5, so at shear s the skinned x moves by 0.25 s
+// (z = 0.5) and the posed normal (0, 0, -1) gets x = -0.5 s. The modifier adds that x: the vertex moves -0.25 s, a
+// motion of -0.02 NDC, -0.01 in UV, a frame. An endpoint that reads the other frame's posed normal writes +0.01: the
+// current endpoint with last frame's normal (the adapter's reset before the current ModifyVertex left out), or the
+// previous endpoint with this frame's (ge_PosePreviousModifierFrame left out).
+TEST(SkinnedDeformationMotion, EachEndpointMovesAlongTheNormalOfItsOwnPose)
+{
+    auto device = CreateVulkanDeviceFast();
+    if (!device)
+        GTEST_SKIP() << "No graphics device available";
+    for (const bool eightInfluences : {false, true})
+    {
+        SCOPED_TRACE(eightInfluences ? "eight influences" : "four influences");
+        SkinnedModifierCase run{};
+        run.EightInfluences = eightInfluences;
+        run.BoneShearStep = 0.08f;
+        MotionTexel texel{};
+        DrawSkinnedModifierMotion(device.get(), run, texel);
+        if (HasFatalFailure())
+            break;
+        EXPECT_NEAR(texel.R, -0.01f, kTolerance);
         EXPECT_NEAR(texel.G, 0.0f, kTolerance);
     }
     device->Shutdown();

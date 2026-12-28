@@ -1,4 +1,5 @@
 #include "Video/VideoWriter.h"
+#include "VideoWriterOpenFailure.h"
 
 #include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
@@ -21,6 +22,7 @@ extern "C"
 #include <cstring>
 #include <filesystem>
 #include <format>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -58,9 +60,9 @@ std::string AvErrorToString(int errorCode)
     return text;
 }
 
-bool IsMediaFoundationEncoder(const AVCodec* codec)
+bool IsMediaFoundationEncoder(std::string_view encoderName)
 {
-    return std::string_view(codec->name).ends_with("_mf");
+    return encoderName.ends_with("_mf");
 }
 
 // Encoder implementations tried per codec, in preference order. Selection never
@@ -105,7 +107,7 @@ bool HasPrivateOption(const AVCodecContext* context, const char* name)
 // none, and the caller falls back to a rate target.
 bool ApplyConstantQuality(AVCodecContext* context, const AVCodec* encoder)
 {
-    if (IsMediaFoundationEncoder(encoder))
+    if (IsMediaFoundationEncoder(encoder->name))
     {
         av_opt_set(context->priv_data, "rate_control", "quality", 0);
         av_opt_set_int(context->priv_data, "quality", kMediaFoundationQuality, 0);
@@ -271,6 +273,26 @@ void ApplySampleFadeIn(std::vector<float>& samples,
     }
 }
 } // namespace
+
+std::string DescribeVideoEncoderOpenFailure(std::string_view encoderName,
+                                            VideoCodec codec,
+                                            int openResult,
+                                            bool requireHardwareAcceleration)
+{
+    std::string text = std::format("The {} encoder failed to open ({})", encoderName, AvErrorToString(openResult));
+    if (!IsMediaFoundationEncoder(encoderName) || !requireHardwareAcceleration)
+        return text;
+
+    // The media library returns ENOSYS when it lists or starts no hardware
+    // transform, or when the media framework does not start. Other codes usually
+    // come from a transform that opened and refused the format.
+    if (openResult == AVERROR(ENOSYS))
+        text += std::format(". No hardware {} encoder is available on this machine", ToString(codec));
+    else
+        text += std::format(". A hardware {} encoder on this machine refused this recording", ToString(codec));
+    text += std::format("; pass {}=false to use the software encoder", kRequireHardwareAccelerationOptionName);
+    return text;
+}
 
 struct VideoWriter::Impl
 {
@@ -539,7 +561,7 @@ struct VideoWriter::Impl
         if (formatCtx->oformat->flags & AVFMT_GLOBALHEADER)
             videoCodecCtx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
 
-        if (IsMediaFoundationEncoder(encoder))
+        if (IsMediaFoundationEncoder(encoder->name))
         {
             // hw_encoding=1 restricts Media Foundation to hardware transforms:
             // with no hardware encoder present the open below fails instead of
@@ -558,14 +580,8 @@ struct VideoWriter::Impl
         const int openResult = avcodec_open2(videoCodecCtx, encoder, nullptr);
         if (openResult < 0)
         {
-            lastError = std::string("The ") + encoder->name + " encoder failed to open (" +
-                        AvErrorToString(openResult) + ")";
-            if (IsMediaFoundationEncoder(encoder) && options.requireHardwareAcceleration)
-            {
-                lastError += ". No hardware " + std::string(ToString(options.codec)) +
-                             " encoder is available on this machine; pass "
-                             "requireHardwareAcceleration=false to use the software encoder";
-            }
+            lastError = DescribeVideoEncoderOpenFailure(encoder->name, options.codec, openResult,
+                                                        options.requireHardwareAcceleration);
             return false;
         }
 
@@ -852,8 +868,10 @@ bool VideoWriter::Open(const VideoWriterOptions& options)
         return false;
     };
 
+    // The open below reads the path as UTF-8, so the remove reads it the same way.
     std::error_code removeError;
-    std::filesystem::remove(options.path, removeError);
+    if (const std::optional<std::filesystem::path> moviePath = PathFromUtf8IfValid(options.path))
+        std::filesystem::remove(*moviePath, removeError);
 
     int result = avformat_alloc_output_context2(&m_Impl->formatCtx, nullptr, containerName,
                                                 options.path.c_str());

@@ -22,6 +22,7 @@
 #include "ECS/World.h"
 #include "Editor/Entities/EditorComponentTraits.h"
 #include "Editor/RenderGraphTickRegistry.h"
+#include "Engine/Rendering/FarRepresentation/FarFormRenderFeature.h"
 #include "Engine/Rendering/FarRepresentation/FarPlacementResults.h"
 #include "Engine/Rendering/FarRepresentation/FarRepresentationPlacement.h"
 #include "Engine/Rendering/MaterialSystem.h"
@@ -40,12 +41,14 @@
 #include "FarRepresentation/FarPlacementTracker.h"
 #include "FarRepresentation/FarRepresentationBakeService.h"
 #include "FarRepresentation/FarRepresentationEditorService.h"
+#include "FileSystem/FileSystem.h"
 #include "Inspectors/FarRepresentation/FarForm/FarFormRow.h"
 #include "Inspectors/FarRepresentation/FarForm/FarFormStatusView.h"
 #include "Inspectors/FarRepresentation/FarRepresentationInspectors.h"
 #include "Inspectors/FarRepresentation/ModelImpostor/ModelImpostorList.h"
 #include "InspectorLayoutFixture.h"
 #include "InspectorRegistry.h"
+#include "JobSystem/TaskHandle.h"
 #include "LogCapture.h"
 #include "Mathematics/MatrixOps.h"
 #include "Memory/AllocationCountScope.h"
@@ -56,32 +59,57 @@
 #include "Rendering/Core/RenderGraph/RGUploadRing.h"
 #include "Rendering/Materials/MaterialBuildContext.h"
 #include "Rendering/Materials/MaterialDocument.h"
+#include "SharedEditorEngineTest.h"
 #include "SharedHeadlessDevice.h"
+#include "SplineECS/SplineService.h"
 #include "StagedTestPaths.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 #include "UI/Controls/Button.h"
 #include "UI/UIElement.h"
 #include "UI/UIEvents.h"
 #include "UI/UIManager.h"
 #include "UI/UIPrimitive.h"
+#include "../HangGuard.h"
 #include "../Jobs/HeldWorkers.h"
 #include "../TestTempDir.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <memory>
+#include <mutex>
+#include <new>
 #include <numbers>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
+
+namespace GameEngine::Editor
+{
+struct FarPlacementTrackerTestAccess
+{
+    static JobSystem::TaskHandle SceneReadTask(const FarPlacementTracker& tracker)
+    {
+        return tracker.m_SceneRead ? tracker.m_SceneReadTask : JobSystem::TaskHandle{};
+    }
+
+    static bool HasSceneRead(const FarPlacementTracker& tracker) { return tracker.m_SceneRead != nullptr; }
+};
+} // namespace GameEngine::Editor
 
 namespace
 {
@@ -227,27 +255,81 @@ class FarPlacementTrackerTest : public ::testing::Test
     // tracker, as the world's schedule and the render graph tick run them.
     void Frame()
     {
+        ++m_Frames;
         m_World.ProcessCommands();
         m_World.SwapLifecycleEvents();
         m_Results->Update(m_World);
         m_Tracker->Update(m_World, *m_Results);
     }
 
-    // Frames until the build's count of the limit settles; the count is read on a job.
-    bool SettleBuildCount(const GUID& model)
+    // Waits until `task` reaches a terminal state (Completed, Failed, or Cancelled) or `deadline` passes.
+    // Shared state keeps the completion callbacks safe if the wait times out before the task finishes.
+    static bool WaitForTaskUntil(JobSystem::TaskHandle task, std::chrono::steady_clock::time_point deadline)
     {
-        for (int frame = 0; frame < kMaxSettleFrames; ++frame)
+        if (!task.IsValid() || task.IsDone())
+            return true;
+        struct Signal
         {
+            std::mutex Mutex;
+            std::condition_variable Ready;
+            bool Done = false;
+
+            void Notify()
+            {
+                {
+                    std::lock_guard<std::mutex> lock(Mutex);
+                    Done = true;
+                }
+                Ready.notify_all();
+            }
+        };
+        auto signal = std::make_shared<Signal>();
+        task.OnComplete([signal] { signal->Notify(); });
+        if (task.IsDone())
+            return true;
+        task.OnFailure([signal](const JobSystem::String&) { signal->Notify(); });
+        if (task.IsDone())
+            return true;
+        std::unique_lock<std::mutex> lock(signal->Mutex);
+        return signal->Ready.wait_until(lock, deadline, [&signal, &task] { return signal->Done || task.IsDone(); });
+    }
+
+    // Waits for the tracker's scene-read job to finish, then frames until the counted build ranks apply.
+    // `timeout` bounds the wait only as a guard against a hang.
+    bool SettleBuildCount(const GUID& model, std::chrono::milliseconds timeout = Tests::kHangGuard)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        bool applyPending = true;
+        for (;;)
+        {
+            const JobSystem::TaskHandle task = Editor::FarPlacementTrackerTestAccess::SceneReadTask(*m_Tracker);
+            if (task.IsValid() && !task.IsDone())
+            {
+                if (!WaitForTaskUntil(task, deadline))
+                    return false;
+            }
+            const bool hadSceneRead = Editor::FarPlacementTrackerTestAccess::HasSceneRead(*m_Tracker);
             Frame();
             const Engine::Renderer::FarModelPlacements* placements = m_Results->PlacementsOf(model);
             if (placements && !placements->RankProvisional)
                 return true;
-            std::this_thread::yield();
+            if (Editor::FarPlacementTrackerTestAccess::HasSceneRead(*m_Tracker))
+            {
+                if (std::chrono::steady_clock::now() >= deadline)
+                    return false;
+                applyPending = true;
+                continue;
+            }
+            if (hadSceneRead)
+            {
+                applyPending = true;
+                continue;
+            }
+            if (!applyPending)
+                return false;
+            applyPending = false;
         }
-        return false;
     }
-
-    static constexpr int kMaxSettleFrames = 100000;
 
     // First member: retires the shared device's releases after every other member has released its buffers.
     SharedDeviceReleaseRetirement m_ReleaseRetirement;
@@ -257,6 +339,7 @@ class FarPlacementTrackerTest : public ::testing::Test
     std::unique_ptr<Editor::FarRepresentationBakeService> m_Bake;
     std::unique_ptr<Engine::Renderer::FarPlacementResults> m_Results;
     std::unique_ptr<Editor::FarPlacementTracker> m_Tracker;
+    uint64 m_Frames = 0;
 };
 
 // The model's list and the service's tick read the results that the primary world's schedule shares.
@@ -273,6 +356,122 @@ TEST_F(FarPlacementTrackerTest, TheServiceReadsTheResultsOfThePrimaryWorld)
     primary->SetSingleton(Engine::Renderer::FarPlacementResultsState{m_Results.get()});
     EXPECT_EQ(service.Results(), m_Results.get());
     primary->SetSingleton(Engine::Renderer::FarPlacementResultsState{});
+}
+
+// On an unwind path where RenderServices dies before the editor service registry stops and
+// Release never ran, neither the service nor its baker may read freed RenderServices storage.
+namespace
+{
+struct alignas(Engine::Renderer::RenderServices) PoisonedRenderServicesStorage
+{
+    std::byte Bytes[sizeof(Engine::Renderer::RenderServices)];
+};
+
+// Starts a FarRepresentationEditorService against heap storage holding a live RenderServices,
+// then shuts down, destroys and 0xDD-poisons that RenderServices without running ReleaseAll.
+std::unique_ptr<Editor::FarRepresentationEditorService> StartServiceThenPoisonRenderServices(
+    Rendering::IDevice* device, Editor::RenderGraphTickRegistry& ticks,
+    std::unique_ptr<PoisonedRenderServicesStorage>& storage)
+{
+    storage = std::make_unique<PoisonedRenderServicesStorage>();
+    auto* services = new (storage->Bytes) Engine::Renderer::RenderServices();
+    if (!services->Initialize(device))
+    {
+        services->~RenderServices();
+        return nullptr;
+    }
+    auto service = std::make_unique<Editor::FarRepresentationEditorService>(
+        *services, ticks, EngineCore::GetInstance().GetAssetManager());
+    services->Shutdown();
+    services->~RenderServices();
+    std::memset(storage->Bytes, 0xDD, sizeof(storage->Bytes));
+    return service;
+}
+} // namespace
+
+TEST_F(FarPlacementTrackerTest, TheServiceDestroysCleanlyAfterRenderServicesEndsWithoutRelease)
+{
+    Editor::RenderGraphTickRegistry ticks;
+    std::unique_ptr<PoisonedRenderServicesStorage> storage;
+    auto service = StartServiceThenPoisonRenderServices(m_Device, ticks, storage);
+    ASSERT_NE(service, nullptr);
+    ASSERT_EQ(Editor::FarRepresentationEditorService::Find(), service.get());
+
+    service.reset();
+    EXPECT_EQ(Editor::FarRepresentationEditorService::Find(), nullptr);
+    // The destructor unregistered its tick, so draining ReleaseAll does not call the destroyed service.
+    ticks.ReleaseAll();
+}
+
+// If the tick registry runs ReleaseAll after RenderServices has already been destroyed, Release
+// skips the feature map and tears down the baker without reading freed RenderServices storage.
+TEST_F(FarPlacementTrackerTest, TheServiceReleaseSkipsRenderServicesAfterRenderServicesEnds)
+{
+    Editor::RenderGraphTickRegistry ticks;
+    std::unique_ptr<PoisonedRenderServicesStorage> storage;
+    auto service = StartServiceThenPoisonRenderServices(m_Device, ticks, storage);
+    ASSERT_NE(service, nullptr);
+
+    ticks.ReleaseAll();
+    EXPECT_EQ(service->Bake().Baker(), nullptr);
+    service.reset();
+    EXPECT_EQ(Editor::FarRepresentationEditorService::Find(), nullptr);
+}
+
+// Once RenderServices publishes death through its lifetime token, destroying the service skips
+// unregistering the baker's card submesh without blocking on a poisoned registry lock.
+TEST_F(FarPlacementTrackerTest, TheBakerSkipsUnregisterWhenLifetimeTokenTurnsFalse)
+{
+    Engine::Renderer::RenderServices services;
+    ASSERT_TRUE(services.Initialize(m_Device));
+    const size_t entriesBefore = services.GetMeshGPURegistry().GetEntryCount();
+    Editor::RenderGraphTickRegistry ticks;
+    auto service = std::make_unique<Editor::FarRepresentationEditorService>(
+        services, ticks, EngineCore::GetInstance().GetAssetManager());
+    ASSERT_EQ(services.GetMeshGPURegistry().GetEntryCount(), entriesBefore + 1u);
+
+    const std::shared_ptr<std::atomic<bool>> alive = services.LifetimeToken().lock();
+    ASSERT_NE(alive, nullptr);
+    alive->store(false, std::memory_order_release);
+    service.reset();
+    EXPECT_EQ(services.GetMeshGPURegistry().GetEntryCount(), entriesBefore + 1u);
+
+    alive->store(true, std::memory_order_release);
+    services.Shutdown();
+}
+
+// While RenderServices is still alive, destroying the service still clears FarFormRenderFeature's
+// file locator and unregisters the baker's card submesh.
+TEST_F(FarPlacementTrackerTest, TheServiceClearsItsLocatorAndBakerCardWhileRenderServicesLives)
+{
+    const size_t entriesBefore = m_Services.GetMeshGPURegistry().GetEntryCount();
+    Editor::RenderGraphTickRegistry ticks;
+    struct alignas(Editor::FarRepresentationEditorService) AlignedService
+    {
+        std::byte Bytes[sizeof(Editor::FarRepresentationEditorService)];
+    };
+    auto serviceStorage = std::make_unique<AlignedService>();
+    auto* service = new (serviceStorage->Bytes) Editor::FarRepresentationEditorService(
+        m_Services, ticks, EngineCore::GetInstance().GetAssetManager());
+    EXPECT_EQ(m_Services.GetMeshGPURegistry().GetEntryCount(), entriesBefore + 1u);
+
+    auto* farForms = m_Services.GetFeature<Engine::Renderer::FarFormRenderFeature>();
+    ASSERT_NE(farForms, nullptr);
+
+    service->~FarRepresentationEditorService();
+    std::memset(serviceStorage->Bytes, 0xDD, sizeof(serviceStorage->Bytes));
+    EXPECT_EQ(m_Services.GetMeshGPURegistry().GetEntryCount(), entriesBefore);
+
+    FarPlacementResult admitted{};
+    admitted.Model = GUID::Derive(GUID{}, "far-service-locator-clear/model");
+    admitted.Identity = 1u;
+    admitted.Admitted = true;
+    const std::pair<ECS::EntityHandle, FarPlacementResult> named[] = {{ECS::EntityHandle{}, admitted}};
+    constexpr uint64 kTestWorldId = 0x9327u;
+    farForms->SetNamedFarForms(kTestWorldId, named);
+    farForms->Update(m_Services);
+    farForms->ForgetWorld(kTestWorldId);
+    farForms->Update(m_Services);
 }
 
 // The Always ship rule of one folder of a source, set in the source's asset database and cleared at the end of the
@@ -325,6 +524,7 @@ class FarTreeTrackerTest : public FarPlacementTrackerTest
 
     static void TearDownTestSuite()
     {
+        EditorTesting::UnmountAssetSource("fartreetracker");
         std::error_code error;
         std::filesystem::remove_all(s_Root, error);
     }
@@ -559,7 +759,7 @@ class FarTreeTrackerTest : public FarPlacementTrackerTest
         m_Services.Views().ReleaseCamera(m_Camera);
     }
 
-    // Editor frames, the world's and the bake service's, while `pending` holds and the settle budget lasts.
+    // Editor frames, the world's and the bake service's, while `pending` holds.
     void RunEditorFramesWhile(const std::function<bool()>& pending)
     {
         RunBakeFramesWhile(
@@ -567,8 +767,7 @@ class FarTreeTrackerTest : public FarPlacementTrackerTest
             {
                 Frame();
                 return pending();
-            },
-            kSettleBudget);
+            });
     }
 
     Rendering::CameraId m_Camera = 0;
@@ -583,8 +782,7 @@ class FarTreeTrackerTest : public FarPlacementTrackerTest
             {
                 preparation.Update();
                 return !preparation.IsDone();
-            },
-            kBakeBudget);
+            });
         EXPECT_TRUE(preparation.IsDone()) << preparation.Progress();
         EXPECT_EQ(preparation.FarForms().size(), 1u);
         return preparation.IsDone() && preparation.FarForms().size() == 1u ? preparation.FarForms()[0]
@@ -611,13 +809,25 @@ class FarTreeTrackerTest : public FarPlacementTrackerTest
         m_Bake.reset();
     }
 
+    static std::filesystem::path ResolvedForCompare(const std::filesystem::path& path)
+    {
+        return path.empty()
+                   ? std::filesystem::path{}
+                   : FoldPathCase(NormalizeDirectory(FileSystem::PathAsOnDisk(path)), kResolvedPathLetterCase);
+    }
+
     // True for a folder under the suite's source root or the process's temporary folder, where the test source's
     // cache lives; never a user's data folder.
     static bool IsTemporary(const std::filesystem::path& folder)
     {
-        const std::string path = folder.lexically_normal().generic_string();
-        return path.starts_with(s_Root.lexically_normal().generic_string()) ||
-               path.starts_with(std::filesystem::temp_directory_path().lexically_normal().generic_string());
+        if (folder.empty())
+            return false;
+        const std::filesystem::path resolved = ResolvedForCompare(folder);
+        if (!RelativePathUnderRoot(resolved, ResolvedForCompare(s_Root)).empty())
+            return true;
+        std::error_code error;
+        const std::filesystem::path temporaryRoot = std::filesystem::temp_directory_path(error);
+        return !error && !RelativePathUnderRoot(resolved, ResolvedForCompare(temporaryRoot)).empty();
     }
 
     static std::string Names(const Vector<std::filesystem::path>& files)
@@ -651,25 +861,42 @@ class FarTreeTrackerTest : public FarPlacementTrackerTest
         return *m_Frame;
     }
 
-    // Editor frames that drive the bake service as the far form service's tick does, while `pending` holds and
-    // `budget` lasts.
-    void RunBakeFramesWhile(const std::function<bool()>& pending, std::chrono::seconds budget)
+    // One editor frame that drives the bake service as the far form service's tick does.
+    void RunBakeFrame()
     {
         BakeFrames& frames = Frames();
-        const auto deadline = std::chrono::steady_clock::now() + budget;
-        for (; std::chrono::steady_clock::now() < deadline && pending(); ++frames.Next)
-        {
-            EngineCore::GetInstance().GetAssetManager().Update();
-            m_Services.Textures().FlushPendingUploads();
-            frames.Frame.BeginFrame(frames.Next);
-            m_Services.BeginWorldDrawFrame();
-            m_Services.GetPerFrameWritePool().BeginFrame(static_cast<uint32_t>(frames.Next));
-            m_Services.Materials().FinalizeFrameBuffers();
-            m_Bake->DeclareFrame(frames.Frame);
-            frames.Frame.Execute();
-            Rendering::OnFrameSubmittedReadbacksRG(frames.Frame, frames.Frame.SubmissionToken());
-            m_Device->WaitForIdle();
-        }
+        EngineCore::GetInstance().GetAssetManager().Update();
+        m_Services.Textures().FlushPendingUploads();
+        frames.Frame.BeginFrame(frames.Next);
+        m_Services.BeginWorldDrawFrame();
+        m_Services.GetPerFrameWritePool().BeginFrame(static_cast<uint32_t>(frames.Next));
+        m_Services.Materials().FinalizeFrameBuffers();
+        m_Bake->DeclareFrame(frames.Frame);
+        frames.Frame.Execute();
+        Rendering::OnFrameSubmittedReadbacksRG(frames.Frame, frames.Frame.SubmissionToken());
+        m_Device->WaitForIdle();
+        ++frames.Next;
+    }
+
+    // Bake frames while `pending` holds. A state that does not end fails the test at the hang guard.
+    void RunBakeFramesWhile(const std::function<bool()>& pending)
+    {
+        EXPECT_TRUE(Tests::HoldsBeforeHangGuard(
+            [this, &pending]
+            {
+                if (!pending())
+                    return true;
+                RunBakeFrame();
+                return false;
+            }));
+    }
+
+    // Bake frames for `duration`, in which something that must not happen would happen.
+    void RunBakeFramesFor(std::chrono::seconds duration)
+    {
+        const auto end = std::chrono::steady_clock::now() + duration;
+        while (std::chrono::steady_clock::now() < end)
+            RunBakeFrame();
     }
 
     // Frames until the far form of `combination` is baked or failed.
@@ -680,14 +907,8 @@ class FarTreeTrackerTest : public FarPlacementTrackerTest
             {
                 const FarBakeState state = m_Bake->Summary(m_ModelGuid, combination).State;
                 return state != FarBakeState::Baked && state != FarBakeState::Failed;
-            },
-            kBakeBudget);
+            });
     }
-
-    // A bake compiles the capture variant on a worker, draws every strip and encodes on jobs.
-    static constexpr std::chrono::seconds kBakeBudget{60};
-    // Enough frames for a job that a bake's end starts, and a bound on a wait for something that must not happen.
-    static constexpr std::chrono::seconds kSettleBudget{10};
 
     static std::filesystem::path s_Root;
     std::unique_ptr<BakeFrames> m_Frame;
@@ -752,6 +973,7 @@ TEST_F(FarTreeTrackerTest, AModelRegisteredAfterItsPlacementIsFollowedOnceItsSto
     ASSERT_TRUE(assets.RegisterSource(source));
     Frame();
     EXPECT_NE(m_Results->Find(placed.rootEntity), nullptr);
+    EditorTesting::UnmountAssetSource(kAlias);
 }
 
 // The switch set after a placement was made reaches it on the next frame, with no new mark.
@@ -953,6 +1175,46 @@ TEST_F(FarTreeTrackerTest, TheLimitRanksProvisionallyUntilTheBuildCountSettles)
     EXPECT_TRUE(m_Results->PlacementsOf(m_ModelGuid)->RankProvisional) << "a forgotten project counts again";
 }
 
+// While every worker of the job system is held, settling the build count waits for the scene-read job itself without
+// spinning frames, times out if the job stays held past its guard, and settles once the workers resume.
+TEST_F(FarTreeTrackerTest, SettlingTheBuildCountWaitsForAHeldSceneReadJob)
+{
+    JobSystem::WorkStealingThreadPool& pool = EngineCore::GetInstance().GetJobSystem();
+    if (pool.GetWorkerCount() == 0)
+        GTEST_SKIP() << "the job system has no worker thread to hold";
+
+    for (int index = 0; index < 9; ++index)
+        PlaceTree(Material("bark" + std::to_string(index)), Material("leaves"));
+
+    Tests::HeldWorkers held(pool);
+    Frame();
+    const Engine::Renderer::FarModelPlacements* placements = m_Results->PlacementsOf(m_ModelGuid);
+    ASSERT_NE(placements, nullptr);
+    ASSERT_TRUE(placements->RankProvisional);
+    ASSERT_TRUE(Editor::FarPlacementTrackerTestAccess::HasSceneRead(*m_Tracker));
+    ASSERT_FALSE(Editor::FarPlacementTrackerTestAccess::SceneReadTask(*m_Tracker).IsDone());
+
+    const uint64 framesBeforeTimeout = m_Frames;
+    EXPECT_FALSE(SettleBuildCount(m_ModelGuid, std::chrono::milliseconds(50)))
+        << "a held scene-read job cannot settle before its timeout";
+    EXPECT_EQ(m_Frames, framesBeforeTimeout) << "waiting for a held scene-read job must not spin frames";
+    ASSERT_NE(m_Results->PlacementsOf(m_ModelGuid), nullptr);
+    EXPECT_TRUE(m_Results->PlacementsOf(m_ModelGuid)->RankProvisional);
+
+    std::thread release(
+        [&held]
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            held.Release();
+        });
+    const bool settled = SettleBuildCount(m_ModelGuid);
+    release.join();
+
+    ASSERT_TRUE(settled) << "the count's job never settled after workers resumed";
+    ASSERT_NE(m_Results->PlacementsOf(m_ModelGuid), nullptr);
+    EXPECT_FALSE(m_Results->PlacementsOf(m_ModelGuid)->RankProvisional);
+}
+
 // The build's count of a written scene: each complete placement once, by its combination.
 TEST_F(FarTreeTrackerTest, AWrittenSceneCountsItsPlacementsByCombination)
 {
@@ -1001,6 +1263,28 @@ TEST_F(FarTreeTrackerTest, AWrittenSceneGivesACombinationTheReachOfItsPlacement)
     EXPECT_FLOAT_EQ(counts[0].Reach, 100.0f);
 }
 
+// The count places the scene in a world of its own, which ends with it.
+TEST_F(FarTreeTrackerTest, TheCountOfASceneKeepsNoPointsOfItsSplines)
+{
+    const bool ownsSplines = !SplineECS::SplineService::IsInitialized();
+    if (ownsSplines)
+        SplineECS::SplineService::Initialize();
+    const TestUtils::ScopedTempDir folder{TestUtils::MakeUniqueTempDirectory("far-tree-tracker-test-spline")};
+    const std::filesystem::path scene = folder.Path() / "path.scene";
+    std::ofstream(scene) << "[scene name=\"Path\" version=1]\n[entity id=\"path\"]\n"
+                            "Spline.pointCount = 2\nSpline.point1.position = (4, 0, 0)\n";
+    const Scene::SceneReadResult read = Scene::ReadSceneDocument(scene);
+    EXPECT_TRUE(read);
+
+    const uint32 before = SplineECS::SplineService::Get().GetActiveSplineCount();
+    Vector<Engine::Renderer::FarCombinationCount> counts;
+    Engine::Renderer::CountFarCombinations(read.Document, m_Services.GetMeshGPURegistry(),
+                                           EngineCore::GetInstance().GetAssetManager(), counts);
+    EXPECT_EQ(SplineECS::SplineService::Get().GetActiveSplineCount(), before);
+    if (ownsSplines)
+        SplineECS::SplineService::Shutdown();
+}
+
 // Before a build, the impostors of the built platform's scenes bake: each far form once, with its placements in those
 // scenes only, and with the current file that the cook step packs.
 TEST_F(FarTreeTrackerTest, ABuildBakesTheImpostorsOfTheBuiltScenesWithTheirPlacementsThere)
@@ -1031,8 +1315,7 @@ TEST_F(FarTreeTrackerTest, ABuildBakesTheImpostorsOfTheBuiltScenesWithTheirPlace
         {
             preparation.Update();
             return !preparation.IsDone();
-        },
-        kBakeBudget);
+        });
     ASSERT_TRUE(preparation.IsDone()) << preparation.Progress();
     ASSERT_EQ(preparation.FarForms().size(), 1u);
     const FarFormBuildInput& farForm = preparation.FarForms()[0];
@@ -1079,8 +1362,7 @@ TEST_F(FarTreeTrackerTest, ABuildFailsAModelWithImpostorOnThatDoesNotLoad)
         {
             preparation.Update();
             return !preparation.IsDone();
-        },
-        kSettleBudget);
+        });
     ASSERT_TRUE(preparation.IsDone()) << preparation.Progress();
     ASSERT_EQ(preparation.FarForms().size(), 1u);
     EXPECT_EQ(preparation.FarForms()[0].Model, broken);
@@ -1108,8 +1390,7 @@ TEST_F(FarTreeTrackerTest, ABuildHoldsItsBakeRequestWhileNoPlacementAsksForIt)
         {
             preparation->Update();
             return m_Bake->SummariesOf(m_ModelGuid).empty() && !preparation->IsDone();
-        },
-        kSettleBudget);
+        });
     ASSERT_EQ(m_Bake->SummariesOf(m_ModelGuid).size(), 1u) << preparation->Progress();
 
     m_Bake->KeepOnly({});
@@ -1123,25 +1404,59 @@ TEST_F(FarTreeTrackerTest, ABuildHoldsItsBakeRequestWhileNoPlacementAsksForIt)
 // read only when it ends.
 TEST_F(FarTreeTrackerTest, CancelReturnsWhileTheBuildsReadIsHeld)
 {
-    constexpr std::chrono::seconds kHeldFor{2};
     Editor::RenderGraphTickRegistry ticks;
     auto service = std::make_unique<Editor::FarRepresentationEditorService>(
         m_Services, ticks, EngineCore::GetInstance().GetAssetManager());
     Tests::HeldWorkers held(EngineCore::GetInstance().GetJobSystem());
     service->PrepareBuild({"cancelled.scene"}, nullptr, nullptr);
-    std::thread release(
-        [&held, kHeldFor]
+    // A Cancel that waits for the read returns only after the hang guard let the workers go.
+    std::promise<void> returned;
+    std::atomic<bool> letGo{false};
+    std::thread hangGuard(
+        [&held, &letGo, cancelled = returned.get_future()]
         {
-            std::this_thread::sleep_for(kHeldFor);
+            if (Tests::IsReadyBeforeHangGuard(cancelled))
+                return;
+            letGo.store(true);
             held.Release();
         });
 
-    const auto start = std::chrono::steady_clock::now();
     service->CancelBuildPreparation();
-    const auto took = std::chrono::steady_clock::now() - start;
-    release.join();
-    EXPECT_LT(took, kHeldFor / 2) << "Cancel waited for the read job";
+    returned.set_value();
+    hangGuard.join();
+    EXPECT_FALSE(letGo.load()) << "Cancel waited for the read job";
+    held.Release();
     service.reset();
+}
+
+// The instances of a prefab that does not load have no parts to count, and one warning says so with the fix.
+TEST_F(FarTreeTrackerTest, ABuiltSceneThatLostAPrefabWarnsOfThePlacementsThatAreNotCounted)
+{
+    const TestUtils::ScopedTempDir folder{TestUtils::MakeUniqueTempDirectory("far-tree-tracker-test-lost-prefab")};
+    const std::filesystem::path built = folder.Path() / "built.scene";
+    std::ofstream(built) << "[scene name=\"Built\" version=1]\n[resource id=\"t\" path=\"Gone.prefab\"]\n"
+                            "[prefab id=\"oak\" source=\"t\"]\n[prefab id=\"elm\" source=\"t\"]\n";
+    std::vector<std::string> lines;
+    TestLog::ScopedLogCapture capture(&lines, Logger::LogLevel::Warning);
+    Editor::FarBuildBake preparation(*m_Bake, m_Services, EngineCore::GetInstance().GetAssetManager(),
+                                     {built.generic_string()}, "fartreetracker", s_Root);
+    RunBakeFramesWhile(
+        [&preparation]
+        {
+            preparation.Update();
+            return !preparation.IsDone();
+        });
+    ASSERT_TRUE(preparation.IsDone()) << preparation.Progress();
+    Logger::Log::Flush();
+    EXPECT_EQ(std::count_if(lines.begin(), lines.end(),
+                            [](const std::string& line)
+                            {
+                                return line.find("built.scene' has 2 prefab instances or subscenes that did not load; "
+                                                 "their placements are not counted. Repair the files, then build "
+                                                 "again. The first is 'oak'") !=
+                                       std::string::npos;
+                            }),
+              1);
 }
 
 // A prefab that ships by an Always rule and that no built scene places counts as one placement: the build bakes the far
@@ -1179,8 +1494,7 @@ TEST_F(FarTreeTrackerTest, ABuildBakesTheImpostorOfAnAlwaysShippedPrefabThatNoBu
         {
             preparation.Update();
             return !preparation.IsDone();
-        },
-        kBakeBudget);
+        });
     ASSERT_TRUE(preparation.IsDone()) << preparation.Progress();
     ASSERT_EQ(preparation.FarForms().size(), 1u);
     EXPECT_TRUE(preparation.FarForms()[0].Failure.empty()) << preparation.FarForms()[0].Failure;
@@ -1447,13 +1761,14 @@ TEST_F(FarTreeTrackerTest, BakeNowUnderTheListSendsTheBakeOfAWaitingImpostor)
     Editor::FarRepresentationEditorService service(m_Services, ticks, EngineCore::GetInstance().GetAssetManager());
     Editor::FarRepresentationBakeService& bake = service.Bake();
     bake.Ask(m_ModelGuid, combination);
-    const auto keyedBy = std::chrono::steady_clock::now() + kSettleBudget;
-    while (bake.Summary(m_ModelGuid, combination).State == FarBakeState::Queued &&
-           std::chrono::steady_clock::now() < keyedBy)
-    {
-        bake.DeclareFrame(Frames().Frame);
-        std::this_thread::yield();
-    }
+    ASSERT_TRUE(Tests::HoldsBeforeHangGuard(
+        [this, &bake, &combination]
+        {
+            if (bake.Summary(m_ModelGuid, combination).State != FarBakeState::Queued)
+                return true;
+            bake.DeclareFrame(Frames().Frame);
+            return false;
+        }));
     ASSERT_EQ(bake.Summary(m_ModelGuid, combination).State, FarBakeState::WaitingToBeSeenFar);
 
     UIElement root;
@@ -1491,8 +1806,7 @@ TEST_F(FarTreeTrackerTest, TheQueueStartsTheImpostorWithTheLargestNeedFirst)
     m_Bake->Ask(m_ModelGuid, first);
     m_Bake->Ask(m_ModelGuid, second);
     RunBakeFramesWhile([this, &first, &second]
-                       { return StateOf(first) == FarBakeState::Queued || StateOf(second) == FarBakeState::Queued; },
-                       kSettleBudget);
+                       { return StateOf(first) == FarBakeState::Queued || StateOf(second) == FarBakeState::Queued; });
     ASSERT_EQ(StateOf(first), FarBakeState::WaitingToBeSeenFar);
     ASSERT_EQ(StateOf(second), FarBakeState::WaitingToBeSeenFar);
 
@@ -1501,7 +1815,7 @@ TEST_F(FarTreeTrackerTest, TheQueueStartsTheImpostorWithTheLargestNeedFirst)
     m_Bake->SetNeed(ComputeFarIdentityHash(m_ModelGuid, first), kLowNeed);
     m_Bake->SetNeed(ComputeFarIdentityHash(m_ModelGuid, second), kHighNeed);
     int frames = 0;
-    RunBakeFramesWhile([&frames] { return frames++ == 0; }, kSettleBudget);
+    RunBakeFramesWhile([&frames] { return frames++ == 0; });
     const Engine::Renderer::FarRepresentationBaker& baker = *m_Bake->Baker();
     EXPECT_EQ(baker.GetState(m_ModelGuid, first), FarBakeState::Queued);
     EXPECT_NE(baker.GetState(m_ModelGuid, second), FarBakeState::Queued) << "the larger need starts first";
@@ -1519,8 +1833,7 @@ TEST_F(FarTreeTrackerTest, AFarFormThatEveryViewLeftRanksBehindOneThatAViewSeesN
     m_Bake->Ask(m_ModelGuid, left);
     m_Bake->Ask(m_ModelGuid, seen);
     RunBakeFramesWhile([this, &left, &seen]
-                       { return StateOf(left) == FarBakeState::Queued || StateOf(seen) == FarBakeState::Queued; },
-                       kSettleBudget);
+                       { return StateOf(left) == FarBakeState::Queued || StateOf(seen) == FarBakeState::Queued; });
     ASSERT_EQ(StateOf(left), FarBakeState::WaitingToBeSeenFar);
     ASSERT_EQ(StateOf(seen), FarBakeState::WaitingToBeSeenFar);
 
@@ -1530,7 +1843,7 @@ TEST_F(FarTreeTrackerTest, AFarFormThatEveryViewLeftRanksBehindOneThatAViewSeesN
     m_Bake->SetNeed(ComputeFarIdentityHash(m_ModelGuid, seen), kSeenNeed);
     m_Bake->SetNeed(ComputeFarIdentityHash(m_ModelGuid, left), 0.0f);
     int frames = 0;
-    RunBakeFramesWhile([&frames] { return frames++ == 0; }, kSettleBudget);
+    RunBakeFramesWhile([&frames] { return frames++ == 0; });
     const Engine::Renderer::FarRepresentationBaker& baker = *m_Bake->Baker();
     EXPECT_EQ(baker.GetState(m_ModelGuid, left), FarBakeState::Queued) << "a sent bake stays queued";
     EXPECT_NE(baker.GetState(m_ModelGuid, seen), FarBakeState::Queued) << "the far form that a view sees starts first";
@@ -1547,8 +1860,7 @@ TEST_F(FarTreeTrackerTest, AViewNeedDoesNotRankTheBuildsBakeBehindTheEditorsBake
     m_Bake->AskForBuild(m_ModelGuid, built);
     m_Bake->Ask(m_ModelGuid, viewed);
     RunBakeFramesWhile([this, &built, &viewed]
-                       { return StateOf(built) == FarBakeState::Queued || StateOf(viewed) == FarBakeState::Queued; },
-                       kSettleBudget);
+                       { return StateOf(built) == FarBakeState::Queued || StateOf(viewed) == FarBakeState::Queued; });
     ASSERT_EQ(StateOf(built), FarBakeState::WaitingToBeSeenFar);
     ASSERT_EQ(StateOf(viewed), FarBakeState::WaitingToBeSeenFar);
 
@@ -1558,7 +1870,7 @@ TEST_F(FarTreeTrackerTest, AViewNeedDoesNotRankTheBuildsBakeBehindTheEditorsBake
     m_Bake->SetNeed(ComputeFarIdentityHash(m_ModelGuid, viewed), kViewedNeed);
     m_Bake->SetNeed(ComputeFarIdentityHash(m_ModelGuid, built), kSweptNeed);
     int frames = 0;
-    RunBakeFramesWhile([&frames] { return frames++ == 0; }, kSettleBudget);
+    RunBakeFramesWhile([&frames] { return frames++ == 0; });
     const Engine::Renderer::FarRepresentationBaker& baker = *m_Bake->Baker();
     EXPECT_NE(baker.GetState(m_ModelGuid, built), FarBakeState::Queued) << "the build's bake starts first";
     EXPECT_EQ(baker.GetState(m_ModelGuid, viewed), FarBakeState::Queued);
@@ -1583,8 +1895,7 @@ TEST_F(FarTreeTrackerTest, ABuildDoesNotBakeAnImpostorThatNoPlacementCanSeeFar)
         {
             preparation.Update();
             return !preparation.IsDone();
-        },
-        kSettleBudget);
+        });
     ASSERT_TRUE(preparation.IsDone()) << preparation.Progress();
     ASSERT_EQ(preparation.FarForms().size(), 1u);
     const FarFormBuildInput& farForm = preparation.FarForms()[0];
@@ -1603,7 +1914,7 @@ TEST_F(FarTreeTrackerTest, ABuildMeasuresTheReachInAViewOf60DegreesOver1080Rows)
     ASSERT_TRUE(IsTemporary(EmptiedFarFolder()));
     const FarCombination combination{{bark, bark}};
     m_Bake->Ask(m_ModelGuid, combination);
-    RunBakeFramesWhile([this, &combination] { return StateOf(combination) == FarBakeState::Queued; }, kSettleBudget);
+    RunBakeFramesWhile([this, &combination] { return StateOf(combination) == FarBakeState::Queued; });
     ASSERT_EQ(StateOf(combination), FarBakeState::WaitingToBeSeenFar);
     const Editor::FarFormSummary keyed = m_Bake->Summary(m_ModelGuid, combination);
     ASSERT_GT(keyed.Switch.SizePx, 0.0f);
@@ -1699,7 +2010,7 @@ TEST_F(FarTreeTrackerTest, TwoBakesWithAnEditBetweenLeaveOneFileAndNoPreviewOnDi
     EditTheTree();
     ASSERT_EQ(m_Bake->Summary(m_ModelGuid, combination).State, FarBakeState::Queued);
     ASSERT_TRUE(BakeTree(combination));
-    RunBakeFramesWhile([this, &folder] { return FilesOfTheTree(folder).size() > 1; }, kSettleBudget);
+    RunBakeFramesWhile([this, &folder] { return FilesOfTheTree(folder).size() > 1; });
 
     const Vector<std::filesystem::path> files = FilesOfTheTree(folder);
     ASSERT_EQ(files.size(), 1u) << Names(files);
@@ -1720,7 +2031,7 @@ TEST_F(FarTreeTrackerTest, ASecondRequestThatFailsAtItsKeyKeepsTheFirstFile)
     const std::filesystem::path folder = EmptiedFarFolder();
     ASSERT_TRUE(IsTemporary(folder)) << folder.string();
     ASSERT_TRUE(BakeTree(combination));
-    RunBakeFramesWhile([] { return true; }, std::chrono::seconds(1));
+    RunBakeFramesFor(std::chrono::seconds(1));
     const Vector<std::filesystem::path> first = FilesOfTheTree(folder);
     ASSERT_EQ(first.size(), 1u) << Names(first);
 
@@ -1735,7 +2046,7 @@ TEST_F(FarTreeTrackerTest, ASecondRequestThatFailsAtItsKeyKeepsTheFirstFile)
     EditTheTree();
     RunUntilSettled(combination);
     ASSERT_EQ(m_Bake->Summary(m_ModelGuid, combination).State, FarBakeState::Failed);
-    RunBakeFramesWhile([] { return true; }, std::chrono::seconds(1));
+    RunBakeFramesFor(std::chrono::seconds(1));
     EXPECT_EQ(FilesOfTheTree(folder), first);
 }
 
@@ -1757,8 +2068,7 @@ TEST_F(FarTreeTrackerTest, AnEditUndoneBeforeItsBakeEndsLeavesOnlyTheCurrentFile
     const Engine::Renderer::FarRepresentationBaker& baker = *m_Bake->Baker();
     EditTheTree();
     RunBakeFramesWhile([this, &baker, &combination]
-                       { return baker.GetState(m_ModelGuid, combination) == FarBakeState::Baked; },
-                       kSettleBudget);
+                       { return baker.GetState(m_ModelGuid, combination) == FarBakeState::Baked; });
     ASSERT_NE(baker.GetState(m_ModelGuid, combination), FarBakeState::Baked) << "the baker took the edit's request";
     UndoTheEdit();
     RunUntilSettled(combination);
@@ -1768,9 +2078,8 @@ TEST_F(FarTreeTrackerTest, AnEditUndoneBeforeItsBakeEndsLeavesOnlyTheCurrentFile
         {
             const FarBakeState state = baker.GetState(m_ModelGuid, combination);
             return state != FarBakeState::None && state != FarBakeState::Baked && state != FarBakeState::Failed;
-        },
-        kBakeBudget);
-    RunBakeFramesWhile([this, &folder] { return FilesOfTheTree(folder).size() > 1; }, kSettleBudget);
+        });
+    RunBakeFramesWhile([this, &folder] { return FilesOfTheTree(folder).size() > 1; });
     EXPECT_EQ(FilesOfTheTree(folder), first) << Names(FilesOfTheTree(folder));
 }
 
@@ -1800,7 +2109,7 @@ TEST_F(FarTreeTrackerTest, ARemovalThatWaitsWhileARequestIsSentKeepsTheFileThatT
     UpdateWithAnIdleBaker();
     last.Release();
     others.Release();
-    RunBakeFramesWhile([this, &combination] { return StateOf(combination) == FarBakeState::Queued; }, kSettleBudget);
+    RunBakeFramesWhile([this, &combination] { return StateOf(combination) == FarBakeState::Queued; });
 
     EXPECT_EQ(StateOf(combination), FarBakeState::Baked) << "the request for the first file is a hit";
     EndTheServiceAndItsJobs();
@@ -1833,7 +2142,7 @@ TEST_F(FarTreeTrackerTest, ARemovalThatWaitsWhileItsImpostorIsForgottenKeepsTheF
     m_Bake->Ask(m_ModelGuid, combination);
     last.Release();
     others.Release();
-    RunBakeFramesWhile([this, &combination] { return StateOf(combination) == FarBakeState::Queued; }, kSettleBudget);
+    RunBakeFramesWhile([this, &combination] { return StateOf(combination) == FarBakeState::Queued; });
 
     EXPECT_EQ(StateOf(combination), FarBakeState::Baked) << "the request for the first file is a hit";
     EndTheServiceAndItsJobs();
@@ -1856,8 +2165,7 @@ TEST_F(FarTreeTrackerTest, AnAskedPreviewIsMadeInMemoryFromEachBakedFile)
         << "no preview before the inspector asks";
 
     m_Bake->AskPreview(m_ModelGuid, combination);
-    RunBakeFramesWhile([this, &combination] { return m_Bake->Summary(m_ModelGuid, combination).Preview.Name.empty(); },
-                       kSettleBudget);
+    RunBakeFramesWhile([this, &combination] { return m_Bake->Summary(m_ModelGuid, combination).Preview.Name.empty(); });
     const std::string first = m_Bake->Summary(m_ModelGuid, combination).Preview.Name;
     ASSERT_FALSE(first.empty());
 
@@ -1867,8 +2175,7 @@ TEST_F(FarTreeTrackerTest, AnAskedPreviewIsMadeInMemoryFromEachBakedFile)
     uint64 version = m_Bake->GetVersion();
     bool versionMoved = false;
     RunBakeFramesWhile([this, &combination, &first, &version, &versionMoved]
-                       { return PreviewStays(combination, first, version, versionMoved); },
-                       kBakeBudget);
+                       { return PreviewStays(combination, first, version, versionMoved); });
     const std::string second = m_Bake->Summary(m_ModelGuid, combination).Preview.Name;
     EXPECT_FALSE(second.empty()) << "a frame between the edit and the new preview showed no preview";
     EXPECT_NE(second, first);
@@ -1876,6 +2183,125 @@ TEST_F(FarTreeTrackerTest, AnAskedPreviewIsMadeInMemoryFromEachBakedFile)
     EXPECT_EQ(StateOf(combination), FarBakeState::Baked);
     for (const std::filesystem::path& file : FilesOfTheTree(folder))
         EXPECT_EQ(file.extension(), ".gefar") << file.filename().string();
+}
+
+// The guard accepts folders under the suite's source root or the resolved temporary folder, including folders not yet
+// on disk, and rejects empty paths, the temporary root itself, siblings sharing its name prefix, and parent paths.
+TEST_F(FarTreeTrackerTest, TemporaryFolderGuardAcceptsDescendantsThroughLinksAndRejectsOutsidePaths)
+{
+    std::error_code error;
+    const std::filesystem::path temporaryRoot = std::filesystem::temp_directory_path(error);
+    ASSERT_FALSE(error);
+    const std::filesystem::path canonicalTemporary = NormalizeDirectory(FileSystem::PathAsOnDisk(temporaryRoot));
+    ASSERT_FALSE(canonicalTemporary.empty());
+
+    EXPECT_TRUE(IsTemporary(canonicalTemporary / "missing-far-cache" / "Far"));
+    EXPECT_TRUE(IsTemporary(temporaryRoot / "missing-far-cache" / "Far"));
+    EXPECT_TRUE(IsTemporary(s_Root / "missing-far-cache" / "Far"));
+
+    EXPECT_FALSE(IsTemporary({}));
+    EXPECT_FALSE(IsTemporary(temporaryRoot));
+    EXPECT_FALSE(IsTemporary(canonicalTemporary));
+    EXPECT_FALSE(IsTemporary(canonicalTemporary.parent_path()));
+    EXPECT_FALSE(IsTemporary(PathFromUtf8(PathToUtf8(canonicalTemporary) + "-sibling") / "Far"));
+    EXPECT_FALSE(IsTemporary(temporaryRoot / ".." / "outside"));
+}
+
+// An open project (not a staging root) reads build.globalScenes when a model passes the limit of 8: the tracker
+// settles a non-provisional rank ordered by the shipped scene's placement counts rather than by identity.
+TEST_F(FarTreeTrackerTest, TheLimitRanksByTheShippedSceneCountsOfAnOpenProject)
+{
+    constexpr std::size_t kCombinations = Engine::Renderer::kMaxFarFormsPerModel + 1u;
+    const GUID leaves = Material("leaves");
+    Vector<GUID> barks;
+    Vector<uint64> identities;
+    barks.reserve(kCombinations);
+    identities.reserve(kCombinations);
+    for (std::size_t index = 0; index < kCombinations; ++index)
+    {
+        const GUID bark = Material("bark" + std::to_string(index));
+        barks.push_back(bark);
+        identities.push_back(ComputeFarIdentityHash(m_ModelGuid, FarCombination{{bark, leaves}}));
+    }
+    const std::size_t lowest =
+        static_cast<std::size_t>(std::min_element(identities.begin(), identities.end()) - identities.begin());
+    const std::size_t highest =
+        static_cast<std::size_t>(std::max_element(identities.begin(), identities.end()) - identities.begin());
+    ASSERT_NE(identities[lowest], identities[highest]);
+
+    // Every combination appears once, and every combination except the lowest-identity one appears a second time.
+    // By identity alone (provisionally, or when ProjectRootIsStaging skips build.globalScenes) lowest admits and
+    // highest is refused; by the shipped scene's counts (2 vs 1), highest admits and lowest is the sole refusal.
+    Vector<ECS::EntityHandle> firstRoots;
+    firstRoots.reserve(kCombinations);
+    for (std::size_t index = 0; index < kCombinations; ++index)
+    {
+        firstRoots.push_back(PlaceTree(barks[index], leaves));
+        if (index != lowest)
+            PlaceTree(barks[index], leaves);
+    }
+
+    const TestUtils::ScopedTempDir folder{TestUtils::MakeUniqueTempDirectory("far-tree-tracker-test-shipped-rank")};
+    const std::filesystem::path projectRoot = folder.Path() / "project";
+    const std::filesystem::path settingsPath = projectRoot / ".Editor" / "ProjectSettings.json";
+    const std::filesystem::path scenePath = projectRoot / "Assets" / "Scenes" / "Shipped.scene";
+    std::filesystem::create_directories(settingsPath.parent_path());
+    std::filesystem::create_directories(scenePath.parent_path());
+    ASSERT_TRUE(Scene::WriteSceneFile(m_World, scenePath));
+    {
+        std::ofstream settings(settingsPath, std::ios::binary);
+        settings << R"({ "build.globalScenes": "Scenes/Shipped.scene" })";
+        ASSERT_TRUE(settings.good());
+    }
+
+    EngineCore& engine = EngineCore::GetInstance();
+    const std::filesystem::path previousWorkspace = engine.GetWorkspaceRoot();
+    struct WorkspaceRestorer
+    {
+        std::unique_ptr<Editor::FarPlacementTracker>& Tracker;
+        std::filesystem::path Previous;
+        ~WorkspaceRestorer()
+        {
+            Tracker.reset();
+            if (!Previous.empty())
+                EngineCore::GetInstance().SetWorkspaceRoot(Previous);
+        }
+    } restore{m_Tracker, previousWorkspace};
+    engine.SetWorkspaceRoot(projectRoot);
+    ASSERT_FALSE(engine.IsWorkspaceRootFallback());
+
+    Frame();
+    const Engine::Renderer::FarModelPlacements* provisional = m_Results->PlacementsOf(m_ModelGuid);
+    ASSERT_NE(provisional, nullptr);
+    ASSERT_TRUE(provisional->RankProvisional) << "the count is not read on the first frame";
+    const FarPlacementResult* provisionalLowest = m_Results->Find(firstRoots[lowest]);
+    const FarPlacementResult* provisionalHighest = m_Results->Find(firstRoots[highest]);
+    ASSERT_NE(provisionalLowest, nullptr);
+    ASSERT_NE(provisionalHighest, nullptr);
+    ASSERT_TRUE(provisionalLowest->Admitted);
+    ASSERT_FALSE(provisionalHighest->Admitted);
+    ASSERT_EQ(provisional->Refused.size(), 2u);
+
+    ASSERT_TRUE(SettleBuildCount(m_ModelGuid)) << "the count's job never settled";
+    const Engine::Renderer::FarModelPlacements* settled = m_Results->PlacementsOf(m_ModelGuid);
+    ASSERT_NE(settled, nullptr);
+    EXPECT_FALSE(settled->RankProvisional);
+    const FarPlacementResult* settledLowest = m_Results->Find(firstRoots[lowest]);
+    const FarPlacementResult* settledHighest = m_Results->Find(firstRoots[highest]);
+    ASSERT_NE(settledLowest, nullptr);
+    ASSERT_NE(settledHighest, nullptr);
+    EXPECT_FALSE(settledLowest->RankProvisional);
+    EXPECT_FALSE(settledLowest->Admitted) << "the combination with 1 shipped placement loses to the 8 with 2";
+    EXPECT_TRUE(settledHighest->Admitted)
+        << "the highest-identity combination admits when the shipped scene places it twice";
+    ASSERT_EQ(settled->Refused.size(), 1u);
+    EXPECT_EQ(settled->Refused[0], firstRoots[lowest]);
+    EXPECT_EQ(settled->PlacementsPerFarForm.size(), Engine::Renderer::kMaxFarFormsPerModel);
+    for (const Engine::Renderer::FarFormPlacements& admitted : settled->PlacementsPerFarForm)
+    {
+        EXPECT_NE(admitted.Identity, identities[lowest]);
+        EXPECT_EQ(admitted.Count, 2u);
+    }
 }
 
 // Each impostor's row states the size below which it is used on a line of its own, with each figure kept

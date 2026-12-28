@@ -19,8 +19,16 @@ enum class TerrainBrushMode : uint8_t
 enum class TerrainStrokeSurface : uint8_t
 {
     HandZone,
-    Planet, ///< Takes Raise and Lower only.
+    Planet,         ///< Takes Raise and Lower only.
+    Subscene,       ///< The flat terrain of a subscene where no zone takes the stroke: a press paints nothing.
+    SubscenePlanet, ///< The planet of a subscene that has no sculpt file: a press paints nothing.
 };
+
+/// True for a planet, also for one that takes no stroke.
+constexpr bool IsPlanetSurface(TerrainStrokeSurface surface)
+{
+    return surface == TerrainStrokeSurface::Planet || surface == TerrainStrokeSurface::SubscenePlanet;
+}
 
 /// The Terrain Brush's mode, radius, strength and Paint material, the request for a new hand zone and the pinned
 /// zone. The brush's keys and the brush bar change this one state, so a key press and the bar's control always agree.

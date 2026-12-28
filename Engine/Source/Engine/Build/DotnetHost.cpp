@@ -3,6 +3,7 @@
 #include "Engine/Build/CancellableShellProcess.h"
 #include "Logger/Logger.h"
 #include "NativeScripting/SdkManifest.h"
+#include "Types/PathUtils.h"
 
 namespace GameEngine
 {
@@ -13,8 +14,9 @@ const std::string& DotnetHostCommand()
         const std::filesystem::path resolved = NativeScripting::ResolveDotnetExecutable({});
         if (!resolved.empty())
         {
-            Logger::Log::Debug("[DotnetHost] Using dotnet at {}", resolved.string());
-            return resolved.string();
+            const std::string commandUtf8 = PathToNativeUtf8(resolved);
+            Logger::Log::Debug("[DotnetHost] Using dotnet at {}", commandUtf8);
+            return commandUtf8;
         }
         Logger::Log::Warning(
             "[DotnetHost] dotnet not found via DOTNET_ROOT, PATH, or standard install "

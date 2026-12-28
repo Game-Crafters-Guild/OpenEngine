@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ECS/Systems.h"
+#include "Types/StampedIdSet.h"
 #include "Types/Types.h"
 
 #include <vector>
@@ -23,8 +24,8 @@ public:
 
 private:
     RenderServices* m_RenderServices = nullptr; // non-owning
-    // Reused across frames to avoid per-frame allocation.
-    std::vector<uint32> m_UniqueRuntimeIds;
+    StampedIdSet m_SeenRuntimes;
+    std::vector<uint32> m_Uploads;
 };
 
 } } // namespace GameEngine::Engine::Renderer

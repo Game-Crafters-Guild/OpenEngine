@@ -24,4 +24,6 @@ To change the geometry, register the new triangles and write the new handle into
 
 The generator keeps the handle alive while a collider names it. After it removes the last such collider, it calls `Release`. A released handle never resolves to a later mesh. Both functions are safe to call from any thread.
 
+`Scene::CopyEntitySubtrees` gives a copy no `MeshColliderShape`, because the generator owns the triangles of the original. Register the triangles again for the copy and attach the collider.
+
 `MeshColliderShape` is not saved with the scene. Mark the generated entities with `RuntimeOnlyEntity`, and register the triangles and attach the colliders again from the generator's authored settings after a scene load.

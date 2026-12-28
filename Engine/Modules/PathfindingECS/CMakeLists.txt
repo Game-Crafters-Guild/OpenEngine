@@ -15,7 +15,13 @@ add_library(PathfindingECS OBJECT
     Source/Systems/NavigationSurfaceSystem.cpp
     Source/Systems/NavigationPathfindingSystem.cpp
     Source/Systems/NavigationMovementSystem.cpp
+    Source/Systems/Navigation/NavigationAgentReservations.cpp
+    Source/Systems/Navigation/NavigationCrowdMembership.cpp
     Source/Systems/Navigation/NavigationMakeWay.cpp
+    Source/Systems/Navigation/NavigationMakeWaySearch.cpp
+    Source/Systems/Navigation/NavigationMeshMakeWay.cpp
+    Source/Systems/Navigation/NavigationPassiveMembers.cpp
+    Source/Systems/Navigation/NavigationStandingMakeWay.cpp
     Source/Systems/Navigation/NavigationPoseBlendSystem.cpp
     Source/Systems/Navigation/NavigationStepPosition.cpp
     Source/Systems/NavigationDebugSystem.cpp
@@ -69,7 +75,9 @@ if(BUILD_TESTING)
     find_package(GTest REQUIRED)
     add_executable(PathfindingECSTests
         Tests/NavigationAgentTests.cpp
+        Tests/NavigationAgentCopyTests.cpp
         Tests/NavigationAgentStepTests.cpp
+        Tests/NavigationArrivalTests.cpp
         Tests/NavigationServiceTests.cpp
         Tests/NavSystemIntegrationTests.cpp
         Tests/NavigationComprehensiveTests.cpp
@@ -89,6 +97,9 @@ if(BUILD_TESTING)
         Tests/NavigationSurfaceDirtyTileTests.cpp
         Tests/NavigationGridJobTests.cpp
         Tests/NavigationTerrainLatticeTests.cpp
+        Tests/NavigationPassiveObstacleTests.cpp
+        Tests/NavigationMeshMakeWayTests.cpp
+        Tests/NavigationMeshHeldWayTests.cpp
         ${CMAKE_SOURCE_DIR}/Tests/EngineShutdownTestEnvironment.cpp
     )
     # Test files each declare anonymous-namespace constants (kDeltaTime,
@@ -108,4 +119,12 @@ if(BUILD_TESTING)
     ge_set_output_tests(PathfindingECSTests)
     ge_stage_runtime_dependencies(PathfindingECSTests)
     add_test(NAME PathfindingECSTests COMMAND PathfindingECSTests)
+
+    # NavigationEngineBench: a play step of navigation in an ECS world (NavigationPathfindingSystem and
+    # NavigationMovementSystem with the engine's crowd of 128 places) on the hill patch of NavigationBench. A Release
+    # bench, built only by name; no ctest entry. It links Engine alone, as the suite above does.
+    add_executable(NavigationEngineBench EXCLUDE_FROM_ALL Tests/NavigationEngineBench.cpp)
+    target_link_libraries(NavigationEngineBench PRIVATE Engine GTest::gtest GTest::gtest_main)
+    ge_set_output_tests(NavigationEngineBench)
+    ge_stage_runtime_dependencies(NavigationEngineBench)
 endif()

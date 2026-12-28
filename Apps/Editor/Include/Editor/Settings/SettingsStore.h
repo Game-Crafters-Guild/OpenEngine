@@ -1,24 +1,24 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
 
 #include <nlohmann/json.hpp>
 
+namespace GameEngine
+{
+class EventSubscription;
+}
+
 namespace GameEngine::Editor
 {
-// Simple JSON-backed settings store with atomic writes.
-// Intended for Editor preferences and project settings (Editor-side).
-//
-// Concurrency contract: several editor processes share the global preferences
-// file. Save() re-reads the file under an inter-process lock and writes back
-// only the top-level keys this store changed since Load() (set, or removed),
-// so a store that loaded empty/stale — failed Load, file momentarily absent,
-// long-lived snapshot — cannot wipe keys written by another process. Merging
-// is per top-level key: concurrent edits to different keys both survive;
-// concurrent edits to the same key are last-writer-wins.
+// The settings of one JSON file. Several editors share a file, so Save writes only the top-level keys that this store
+// set or removed since Load, into what the file holds then. For one key, the last writer wins.
+// A file with merge markers, or with text that is no JSON, is never written: SettingsFiles keeps the changes until a
+// person has repaired it.
 class SettingsStore
 {
   public:
@@ -26,17 +26,15 @@ class SettingsStore
 
     const std::filesystem::path& GetFilePath() const { return m_FilePath; }
 
-    // Loads the file if present; otherwise initializes an empty store.
-    // Ensures schemaVersion is present. On failure the store resets to empty
-    // and a later Save() will still preserve whatever is on disk.
+    // Takes the settings of the file; a missing file has none. For a broken file, those from before the break, with
+    // the changes that wait, and then `outError` has the reason. False when nobody knows them: the store then has only
+    // the changes that wait. A list or a group made from them is safe to save, because the value of the repaired file
+    // stays. Who keeps settings in memory loads them again after the repair (SettingsFiles::Repaired).
     bool Load(std::string* outError = nullptr);
 
-    // Merges this store's changes into the current on-disk state and writes
-    // atomically (temp file + rename) under an inter-process lock. Identical
-    // serialized bytes are not rewritten. Fails — without touching the file —
-    // when an existing file cannot be read back (a corrupt/unparseable file is
-    // overwritten as recovery). On success the store reflects the merged
-    // on-disk state, including keys other processes wrote since Load().
+    // Writes the changes since Load with one rename, and takes what the file then holds. Equal bytes are not written.
+    // True also when the changes wait for the repair of a broken file. False, with the file as before, when it cannot
+    // be read or written.
     bool Save(std::string* outError = nullptr);
 
     // Direct JSON access (advanced use).
@@ -63,16 +61,25 @@ class SettingsStore
     void SetSchemaVersion(int v);
 
   private:
+    void NoteLoaded();
+
     std::filesystem::path m_FilePath;
     nlohmann::json m_Json;
-    // On-disk state as of the last successful Load(); Save() diffs m_Json
-    // against this to decide which keys the merge may set or remove.
-    nlohmann::json m_DiskSnapshot;
+    // m_Json after the last Load or Save.
+    nlohmann::json m_LoadedJson;
 };
 
 // High-level conventions (paths only; callers decide whether/when to load/save).
 SettingsStore OpenEditorPreferences();
+// Calls `load` when the editor preferences are right again after a break, with settings that the stores did not have.
+// Each owner that keeps some of them and saves them together needs it: its next save would else put the values from
+// before into the repaired file.
+[[nodiscard]] EventSubscription SubscribePreferencesRepaired(std::function<void()> load);
 SettingsStore OpenProjectSettings(const std::filesystem::path& workspaceRoot);
 SettingsStore OpenUserProjectSettings(const std::filesystem::path& workspaceRoot);
+
+// The settings below `key` ("rendering") of the project; an empty object when there are none. A page reads with this
+// what it writes back, and never the file itself: a broken file has no values, so the page would save its defaults.
+nlohmann::json ReadProjectSettingsGroup(const std::filesystem::path& workspaceRoot, std::string_view key);
 
 } // namespace GameEngine::Editor

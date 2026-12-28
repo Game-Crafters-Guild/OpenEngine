@@ -345,6 +345,8 @@ void BuildPanel::BuildUI()
         auto browseButton = std::make_unique<Button>();
         browseButton->SetText("Browse");
         browseButton->SetTooltip("Choose build output folder");
+        if (!Platform::SupportsFolderPicker(Platform::FolderPurpose::Location))
+            browseButton->Style().Set(Style::Display, DisplayMode::None);
         browseButton->AddClass("build-panel-output-browse-button");
         browseButton->Style()
             .Set(Style::Width, StyleLength::Px(68.0f))
@@ -925,7 +927,7 @@ void BuildPanel::BrowseOutputDirectory()
             initialPath = parent;
     }
 
-    const std::filesystem::path selected = Platform::SelectFolder(initialPath);
+    const std::filesystem::path selected = Platform::SelectFolder(Platform::FolderPurpose::Location, initialPath);
     if (selected.empty())
         return;
 
@@ -991,9 +993,6 @@ BuildSettings BuildPanel::GatherBuildSettings()
     cfg.startupScene = settings.scenes.empty() ? "" : settings.scenes[0];
     cfg.renderPipeline = settings.renderPipelinePath;
 
-    // The executable owns custom application sources only. Gameplay native
-    // sources elsewhere in Assets are built and staged as the user module.
-    settings.userCppSources = GameEngine::CollectCustomPlayerSources(engine.GetResolvedAssetRoot());
     std::error_code ec;
     settings.compileScripts = true;
 
@@ -1100,6 +1099,14 @@ std::string BuildPanel::OnBuildClicked()
 
     BuildSettings settings = GatherBuildSettings();
 
+    // The executable owns custom application sources only. Gameplay native
+    // sources elsewhere in Assets are built and staged as the user module.
+    // A Source folder that cannot be read refuses the build, so no build ships without one of its sources.
+    std::string sourceError;
+    const bool sourcesRead = GameEngine::CollectCustomPlayerSources(
+        EngineCore::GetInstance().GetResolvedAssetRoot(), settings.userCppSources, sourceError);
+    const std::string sourceRefusal = sourcesRead ? std::string() : sourceError;
+
     // A platform with a registered exporter runs it instead of BuildPipeline's
     // native compile-and-package phases.
     Editor::BuildExporterDescriptor exporter;
@@ -1111,11 +1118,14 @@ std::string BuildPanel::OnBuildClicked()
                                                                          : settings.outputDirectory;
     }
 
-    // The panel refuses a build with no scene, and a build while the project's startup scan runs.
-    const std::string message =
-        settings.scenes.empty()
-            ? RefuseBuildWithoutScene(settings.platformName)
-            : Editor::DescribeStartupScanRefusal(EngineCore::GetInstance().GetAssetManager().GetRegistry());
+    // The panel refuses a build with no scene, a build whose Source folder cannot be read,
+    // a build while the project's startup scan runs, and an output folder that the export must not
+    // replace. The last refusal is for a platform with no exporter, and it comes before the impostor bake.
+    std::string message = settings.scenes.empty() ? RefuseBuildWithoutScene(settings.platformName) : sourceRefusal;
+    if (message.empty())
+        message = Editor::DescribeStartupScanRefusal(EngineCore::GetInstance().GetAssetManager().GetRegistry());
+    if (message.empty() && !hasExporter)
+        message = BuildPipeline::DescribeOutputFolderRefusal(settings);
     if (!message.empty())
     {
         Logger::Log::Error("Build: {}", message);
@@ -1167,8 +1177,6 @@ std::string BuildPanel::OnBuildClicked()
     UpdateBuildButtonState();
     ScheduleBuildTimerTick();
 
-    m_Pipeline = std::make_unique<BuildPipeline>(EngineCore::GetInstance().GetNativeScriptManager());
-
     // The impostors of the built scenes bake over editor frames, so the export starts once each baked or failed. An
     // export that does not run BuildPipeline::Execute packs no impostor, so it bakes none and does not wait.
     Editor::FarRepresentationEditorService* farForms = Editor::FarRepresentationEditorService::Find();
@@ -1209,6 +1217,7 @@ void BuildPanel::CancelFarFormPreparation()
 
 void BuildPanel::SubmitExport(BuildSettings settings, Editor::BuildExporterDescriptor exporter, bool hasExporter)
 {
+    m_Pipeline = std::make_unique<BuildPipeline>(EngineCore::GetInstance().GetNativeScriptManager());
     if (!m_ExportChannel)
         m_ExportChannel = std::make_unique<JobSystem::JobChannel>(
             EngineCore::GetInstance().GetJobSystem(), JobSystem::JobChannelDesc{.Name = "Game export", .MaxRunning = 1});

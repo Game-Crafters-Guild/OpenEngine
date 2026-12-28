@@ -3,11 +3,12 @@
 #include "Assets/AssetRegistry.h"
 #include "AssetCore/Asset.h"
 #include "AssetCore/AssetTypes.h"
+#include "FileSystem/Content/ContentSources.h"
 #include "FileSystem/FileReadQueue.h"
+#include "FileSystem/SharedFileRead.h"
 #include "JobSystem/TaskTypes.h"
 #include "Logger/Logger.h"
 #include "Platform/SystemFonts.h"
-#include "Rendering/Common/Utils.h"
 #include "Types/FlatSet.h"
 #include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
@@ -202,17 +203,12 @@ void FontFamilyIndex::Rebuild()
         if (absolutePath.empty())
             continue;
 
-        // The registry can carry registrations whose backing file is gone
-        // (e.g. staged copies persisted from a deleted build tree). Indexing
-        // one poisons its family: the weight matcher happily picks it and the
-        // byte read then fails every retry. Fonts are few and Rebuild is
-        // rare, so an existence probe here is cheap insurance.
-        std::error_code existenceError;
-        if (!std::filesystem::exists(absolutePath, existenceError))
+        // A registration whose file is gone poisons its family: the matcher picks it and every read fails.
+        // The probe asks the mounted content first, then the disk; fonts are few and Rebuild is rare.
+        if (!GameEngine::FileSystem::ContentOrDiskHasFile(absolutePath))
             continue;
 
-        // Family names and traits come from the asset name: the file's stem as it is spelled
-        // on disk. The registry path is a lookup key, lower case on a case-insensitive host.
+        // Family names and traits come from the asset's name: the stem of the file as it is on disk.
         const std::string& stem = metadata.Name;
         std::vector<std::string> families;
         int candidateWeight = 400;
@@ -251,7 +247,7 @@ void FontFamilyIndex::Rebuild()
             candidate.Path = absolutePath;
             candidate.Weight = candidateWeight;
             candidate.Style = candidateStyle;
-            candidate.DebugName = absolutePath.string();
+            candidate.DebugName = PathToNativeUtf8(absolutePath);
 
             m_CandidatesByKey[key].push_back(std::move(candidate));
         }
@@ -317,6 +313,18 @@ bool FontFamilyIndex::TryResolveFontAssetPath(const std::string& family,
     if (outAssetGuid)
         *outAssetGuid = best->Guid;
     return !outAbsPath.empty();
+}
+
+std::vector<GUID> FontFamilyIndex::FindFamilyFaces(const std::string& family) const
+{
+    std::vector<GUID> faces;
+    const auto it = m_CandidatesByKey.find(NormalizeKey(family));
+    if (it == m_CandidatesByKey.end())
+        return faces;
+    faces.reserve(it->second.size());
+    for (const Candidate& candidate : it->second)
+        faces.push_back(candidate.Guid);
+    return faces;
 }
 
 // Shared by the resolver and each read it queued. A read's continuation uses the resolver only while
@@ -468,7 +476,7 @@ static bool TryLocateFamilyFontFile(FontFamilyIndex& index,
             outAbsPath = sf.path;
             outFaceIndex = sf.faceIndex;
             if (outDebugName)
-                *outDebugName = sf.path.string();
+                *outDebugName = PathToNativeUtf8(sf.path);
             return true;
         }
     }
@@ -549,7 +557,7 @@ void FontResolver::ResolveAsync(const std::string& family,
     // If we key in-flight and negative caches by (family, weight, style), we can end up loading
     // the same font bytes under multiple cache keys, which can lead to unstable glyph output in
     // downstream caches. Instead, key by the resolved font file + face index.
-    const std::string resolvedKey = absPath.string() + "|" + std::to_string(faceIndex);
+    const std::string resolvedKey = PathToNativeUtf8(absPath) + "|" + std::to_string(faceIndex);
 
     // Dedupe + negative cache by resolved file.
     {
@@ -640,7 +648,9 @@ void FontResolver::ResolveAsync(const std::string& family,
     res.debugName = debugName.empty() ? PathToUtf8(absPath) : debugName;
     res.faceIndex = (int)faceIndex;
     res.assetGuid = resolvedGuid;
-    res.bytes = Rendering::Utils::ReadFile(absPath.string().c_str());
+    ByteBuffer bytes;
+    if (ReadFileBytesShared(absPath, bytes))
+        res.bytes.assign(bytes.begin(), bytes.end());
     finish(std::move(res));
 }
 

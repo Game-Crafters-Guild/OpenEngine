@@ -11,6 +11,7 @@
 // Explicit imports from the Rendering module (CodingStyle: no namespace-scope using-directives in headers).
 namespace GameEngine::Engine::Renderer
 {
+struct PostProcessSettings;
 using ::GameEngine::Rendering::MaterialKeyword;
 } // namespace GameEngine::Engine::Renderer
 
@@ -40,8 +41,19 @@ class TransmissivePassNode final : public IRenderPipelineNode
 
     bool Initialize(std::string nodeId, std::string nodeJson, std::string* outError) override;
     void DeclareForView(ViewDeclare& d) override;
+    // A paused view records the key that its live frames draw glass with (TransmissivePassKey), for the scene warm.
+    void RequestPipelinesAhead(const ViewPipelinesAhead& ahead) override;
 
   private:
+    // The keywords the glass draws with. `inputs` holds the fog and clouds keywords of what the graph publishes.
+    Rendering::MaterialKeyword GlassKeywords(RenderServices& services, const Rendering::ViewDesc& view,
+                                             Rendering::MaterialKeyword inputs, bool grabReady) const;
+    // True when the glass takes the clouds term if the graph publishes them: only the color of a named "output"
+    // already holds the clouds. A live pass asks for the texture after this: the frame creates what a pass asks for.
+    bool GlassTakesClouds(const PostProcessSettings& settings) const;
+    // Declares the glass pass and its scene-color grab for the view.
+    void DeclareGlass(ViewDeclare& d);
+
     // The depth the late transparents test against when the view's depth cannot share their pass:
     // under MSAA they composite into the resolved 1-sample colour, so sample 0 of each pixel of
     // the multisampled view depth, as it stands when they run, is copied into a 1-sample D32

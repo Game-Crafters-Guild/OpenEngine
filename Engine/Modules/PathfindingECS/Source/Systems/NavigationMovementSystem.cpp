@@ -5,9 +5,12 @@
 #include "Components/Navigation/NavigationAgent.h"
 #include "PathfindingECS/Components/NavigationAgentState.h"
 #include "Components/Navigation/NavigationSurface.h"
+#include "Systems/Navigation/NavigationAgentReservations.h"
+#include "Systems/Navigation/NavigationCrowdMembership.h"
 #include "Systems/Navigation/NavigationMakeWay.h"
+#include "Systems/Navigation/NavigationMeshMakeWay.h"
+#include "Systems/Navigation/NavigationPassiveMembers.h"
 #include "Systems/Navigation/NavigationStepPosition.h"
-#include "PathfindingECS/Systems/NavigationWorldHooks.h"
 #include "Components/Transform.h"
 #include "ECS/Query.h"
 #include "Mathematics/Geometry.h"
@@ -31,7 +34,30 @@ constexpr float32 kReservationLookaheadSeconds = 1.5f;
 // Square meters. An offset of 1e-6 m or less steers as it is.
 constexpr float32 kMinSteerOffsetSquared = 1e-12f;
 
-void AdvanceWaypoints(Components::NavigationAgentState& state, const Pathfinding::PathBuffer& pathBuffer)
+// Ends the agent's order at the end of its path. The path's Status (Complete, or Partial for a path that ends short of
+// the destination) stays, so GetStatus reports Arrived. When a tile could still change at the solve (AskedAtVersion),
+// the order of a Partial path stays open instead: it solves again once a tile has changed since, or none can change.
+void StandAtPathEnd(Components::NavigationAgentState& state)
+{
+    state.Velocity = {};
+    if (state.Status != Pathfinding::PathStatus::Partial || state.AskedAtVersion == 0)
+    {
+        state.HasDestination = false;
+        return;
+    }
+    state.Status = Pathfinding::PathStatus::Pending;
+    state.PathDirty = true;
+    // The crowd agent has no target while it stands: it takes the goal of the next solve as that of a new order.
+    --state.CrowdOrder;
+    // A refresh in the solve queue has the version of a solve that is still to come: the order does not wait for a tile.
+    if (state.ReplanRequested)
+        return;
+    // Nothing is wrong with the order, so no warning is logged for it.
+    state.Reason = state.LoggedReason = Navigation::StatusReason::SurfaceNotBaked;
+}
+
+// Takes the path's next point as the waypoint. False at the end of the path, where the agent stands.
+bool AdvanceWaypoints(Components::NavigationAgentState& state, const Pathfinding::PathBuffer& pathBuffer)
 {
     Pathfinding::PathHandle pathHandle{state.PathIndex, state.PathGeneration};
     uint32 pointCount = pathBuffer.GetPointCount(pathHandle);
@@ -40,16 +66,14 @@ void AdvanceWaypoints(Components::NavigationAgentState& state, const Pathfinding
 
     if (state.CurrentPathPointIndex >= pointCount)
     {
-        // Arrived: the path's Status (Complete, or Partial for a path that
-        // ends short of the destination) stays, so GetStatus reports Arrived.
-        state.HasDestination = false;
-        state.Velocity = {};
-        return;
+        StandAtPathEnd(state);
+        return false;
     }
 
     state.CurrentWaypoint = pathBuffer.GetPoint(pathHandle, state.CurrentPathPointIndex);
     const uint32 nextIdx = state.CurrentPathPointIndex + 1;
     state.NextWaypoint = nextIdx < pointCount ? pathBuffer.GetPoint(pathHandle, nextIdx) : state.CurrentWaypoint;
+    return true;
 }
 
 void ReserveFootprint(Pathfinding::GridMap& gridMap, uint32 cellX, uint32 cellZ,
@@ -71,12 +95,17 @@ void ReserveFootprint(Pathfinding::GridMap& gridMap, uint32 cellX, uint32 cellZ,
     }
 }
 
-void ReserveCellsAlongPath(const Components::NavigationAgent& agent,
+void ReserveCellsAlongPath(ECS::EntityHandle entity, const Components::NavigationAgent& agent,
                            Components::NavigationAgentState& state,
                            Pathfinding::NavigationWorld& navWorld,
                            const Mathematics::WorldPosition& position,
                            float32 currentTime)
 {
+    if (agent.GridBody == Components::NavigationGridBody::NoCells)
+    {
+        ClearOwnNavigationAgentReservations(entity, state);
+        return;
+    }
     Pathfinding::NavMapHandle mapHandle{state.NavMapIndex, state.NavMapGeneration};
     auto* gridMap = navWorld.GetGridMap(mapHandle);
     if (!gridMap)
@@ -84,9 +113,8 @@ void ReserveCellsAlongPath(const Components::NavigationAgent& agent,
 
     // Drop the previous stamp first so cells the agent has left are not
     // taxed for the remaining reservation TTL.
-    if (agent.AgentId != 0)
-        gridMap->ClearReservationsForAgent(agent.AgentId);
-    state.CellReservationOwner = 0;
+    const uint32 agentId = NavigationAgentId(entity);
+    ClearOwnNavigationAgentReservations(entity, state);
 
     Pathfinding::PathHandle pathHandle{state.PathIndex, state.PathGeneration};
     auto& pathBuffer = navWorld.GetPathBuffer();
@@ -102,7 +130,7 @@ void ReserveCellsAlongPath(const Components::NavigationAgent& agent,
     uint32 hereZ = 0;
     const Mathematics::Vector3 here = gridMap->GetSettings().ToLocal(position);
     if (gridMap->LocalToCell(here, hereX, hereZ))
-        ReserveFootprint(*gridMap, hereX, hereZ, agent.AgentId, currentTime, expirationTime, agent.Radius,
+        ReserveFootprint(*gridMap, hereX, hereZ, agentId, currentTime, expirationTime, agent.Radius,
                          Pathfinding::CellStamp::MovingBody);
 
     for (uint32 i = state.CurrentPathPointIndex; i < pointCount && accumulatedDist < lookaheadDist; ++i)
@@ -116,65 +144,29 @@ void ReserveCellsAlongPath(const Components::NavigationAgent& agent,
         uint32 cellZ = 0;
         const Mathematics::Vector3 cell = gridMap->GetSettings().ToLocal(point);
         if (gridMap->LocalToCell(cell, cellX, cellZ))
-            ReserveFootprint(*gridMap, cellX, cellZ, agent.AgentId, currentTime, expirationTime, agent.Radius,
+            ReserveFootprint(*gridMap, cellX, cellZ, agentId, currentTime, expirationTime, agent.Radius,
                              Pathfinding::CellStamp::Lookahead);
     }
 
-    if (agent.AgentId != 0)
-        state.CellReservationOwner = agent.AgentId;
-}
-
-void ReserveStandingCell(const Components::NavigationAgent& agent,
-                         Components::NavigationAgentState& state,
-                         Pathfinding::NavigationWorld& /*navWorld*/,
-                         const Mathematics::WorldPosition& position,
-                         float32 currentTime)
-{
-    StampNavigationAgentOccupancy(agent, state, position, currentTime);
+    state.CellReservationOwner = agentId;
+    state.CellMapIndex = mapHandle.Index;
+    state.CellMapGeneration = mapHandle.Generation;
 }
 
 // Seconds of game time a crowd agent stands held off its goal before it counts as arrived.
 constexpr float32 kCrowdStallArrivalSeconds = 0.25f;
-// Agents one crowd steers. Each mesh surface has its own crowd.
-constexpr uint32 kMaxCrowdAgents = 128;
 
-// The crowd that holds the agent's crowd agent, or null when the agent holds none, that crowd's map
-// is gone or the crowd is shut down or started again. A stale handle names a slot that another agent
-// may now hold.
-Pathfinding::CrowdManager* HeldCrowd(Pathfinding::NavigationWorld& navWorld,
-                                     const Components::NavigationAgentState& state)
-{
-    if (state.CrowdAgentHandle < 0)
-        return nullptr;
-    Pathfinding::CrowdManager* crowd = navWorld.GetCrowd(state.CrowdMap);
-    return crowd && crowd->GetGeneration() == state.CrowdGeneration ? crowd : nullptr;
-}
-
-// True when the agent's last path reached its destination, or the reachable point nearest it.
-bool ReachedPathEnd(const Components::NavigationAgentState& state)
-{
-    return state.Status == Pathfinding::PathStatus::Complete || state.Status == Pathfinding::PathStatus::Partial;
-}
-
-// The end of a crowd agent's path: the destination, or the reachable point nearest it on a Partial
-// path. Before the path is solved the end is the destination.
-Mathematics::WorldPosition CrowdGoal(const Components::NavigationAgentState& state, const Pathfinding::PathBuffer& pathBuffer)
-{
-    const Pathfinding::PathHandle path{state.PathIndex, state.PathGeneration};
-    const uint32 pointCount = pathBuffer.GetPointCount(path);
-    if (pointCount > 0)
-        return pathBuffer.GetPoint(path, pointCount - 1);
-    return state.Destination;
-}
-
-// A crowd agent has arrived once it stands within its stopping distance, across, of its goal; or
-// once the crowd has held it off its goal for kCrowdStallArrivalSeconds (a group ordered to one
-// point forms a pile there). Vertically it may be off by up to its height.
+// A crowd agent whose path is solved has arrived once it stands within its stopping distance, across, of its
+// CrowdGoal (within its height vertically); once it touches the passive member that stands at its goal; or once the
+// crowd has held it off its goal for kCrowdStallArrivalSeconds (a group ordered to one point forms a pile there).
 bool ReachedCrowdGoal(const Components::NavigationAgent& agent, const Components::NavigationAgentState& state,
-                      const Pathfinding::PathBuffer& pathBuffer, const Pathfinding::CrowdManager& crowd,
-                      const Mathematics::WorldPosition& position)
+                      const Pathfinding::CrowdManager& crowd, const Mathematics::WorldPosition& position)
 {
-    const Mathematics::Vector3 toGoal = CrowdGoal(state, pathBuffer) - position;
+    if (!ReachedPathEnd(state))
+        return false;
+    if (crowd.IsAgentAtTargetMember(state.CrowdAgentHandle))
+        return true;
+    const Mathematics::Vector3 toGoal = state.CrowdGoal - position;
     const float32 dx = toGoal.x;
     const float32 dz = toGoal.z;
     if (std::abs(toGoal.y) > agent.Height)
@@ -182,109 +174,6 @@ bool ReachedCrowdGoal(const Components::NavigationAgent& agent, const Components
     if (dx * dx + dz * dz <= agent.StoppingDistance * agent.StoppingDistance)
         return true;
     return crowd.GetAgentHeldOffSeconds(state.CrowdAgentHandle) >= kCrowdStallArrivalSeconds;
-}
-
-// The crowd parameters of the agent's configuration. The query ranges stay 0: the crowd derives
-// them from the radius.
-Pathfinding::CrowdAgentParams CrowdParamsOf(const Components::NavigationAgent& agent)
-{
-    Pathfinding::CrowdAgentParams params;
-    params.Radius = agent.Radius;
-    params.Height = agent.Height;
-    params.MaxSpeed = agent.Speed;
-    params.MaxAcceleration = agent.Acceleration;
-    params.AvoidanceQuality = static_cast<Pathfinding::ObstacleAvoidanceQuality>(agent.AvoidanceQuality);
-    params.SeparationWeight = agent.SeparationWeight;
-    return params;
-}
-
-// True when the crowd agent steers with the configuration's values. The derived query ranges are
-// not compared.
-bool SteersWith(const Pathfinding::CrowdAgentParams& held, const Pathfinding::CrowdAgentParams& wanted)
-{
-    return held.Radius == wanted.Radius && held.Height == wanted.Height && held.MaxSpeed == wanted.MaxSpeed &&
-           held.MaxAcceleration == wanted.MaxAcceleration && held.AvoidanceQuality == wanted.AvoidanceQuality &&
-           held.SeparationWeight == wanted.SeparationWeight;
-}
-
-// Removes the agent's crowd agent from the crowd that holds it; the last agent to leave shuts that
-// crowd down.
-void LeaveCrowd(Pathfinding::NavigationWorld& navWorld, Components::NavigationAgentState& state)
-{
-    navWorld.RemoveCrowdAgent(state.CrowdMap, state.CrowdGeneration, state.CrowdAgentHandle);
-    state.CrowdAgentHandle = -1;
-}
-
-// Adds the agent at `position` to the crowd of its map. A walking agent starts the crowd unless a
-// new-layout bake holds its order back; an arrived agent joins a started crowd only, marked arrived.
-// Without a crowd to join, the state stays as it is.
-void JoinCrowd(Pathfinding::NavigationWorld& navWorld, const Components::NavigationAgent& agent,
-               Components::NavigationAgentState& state, const Mathematics::WorldPosition& position, bool arrived)
-{
-    const Pathfinding::NavMapHandle map{state.NavMapIndex, state.NavMapGeneration};
-    Pathfinding::CrowdManager* crowd = nullptr;
-    if (arrived)
-        crowd = navWorld.GetCrowd(map);
-    else if (!HoldsRequestBack(state.Reason))
-        crowd = navWorld.StartCrowd(map, kMaxCrowdAgents);
-    if (!crowd)
-        return;
-    state.CrowdAgentHandle = crowd->AddAgent(position, CrowdParamsOf(agent));
-    state.CrowdMap = map;
-    state.CrowdGeneration = crowd->GetGeneration();
-    if (state.CrowdAgentHandle < 0)
-        return;
-    crowd->SetAgentTarget(state.CrowdAgentHandle, state.Destination);
-    state.CrowdOrder = state.Order;
-    if (arrived)
-        crowd->MarkAgentArrived(state.CrowdAgentHandle);
-}
-
-// Keeps the agent's crowd agent in `crowd` in step with the agent's configuration and its order.
-// An arrived agent stays in the crowd as a stationary member, so a group's pile keeps its place;
-// ClearDestination, a refused order or a failed one removes it.
-void SteerCrowdAgent(Pathfinding::NavigationWorld& navWorld, const Components::NavigationAgent& agent,
-                     Components::NavigationAgentState& state, Pathfinding::CrowdManager& crowd)
-{
-    if (!state.HasDestination && !ReachedPathEnd(state))
-        return LeaveCrowd(navWorld, state);
-
-    // The configuration is the source of truth: a change of it reaches the crowd agent here. The
-    // crowd update of the step ran first, so the crowd steers with it from the next step.
-    const Pathfinding::CrowdAgentParams params = CrowdParamsOf(agent);
-    if (!SteersWith(crowd.GetAgentParams(state.CrowdAgentHandle), params))
-        crowd.SetAgentParams(state.CrowdAgentHandle, params);
-
-    // A new order: the crowd agent takes its destination. The order number, not PathDirty, tells:
-    // the path solve clears PathDirty earlier in the step.
-    if (state.HasDestination && !state.DestinationUnchecked && state.CrowdOrder != state.Order)
-    {
-        crowd.SetAgentTarget(state.CrowdAgentHandle, state.Destination);
-        state.CrowdOrder = state.Order;
-    }
-}
-
-// Puts a mesh agent at `position` into the crowd of its own map: an agent on another map than its
-// crowd agent's, or whose map is gone, leaves that crowd first. The crowd steers toward the
-// destination once BindNavigationAgents has checked it (moved it onto the ground, or refused it).
-void UpdateCrowdMembership(Pathfinding::NavigationWorld& navWorld, const Components::NavigationAgent& agent,
-                           Components::NavigationAgentState& state, const Mathematics::WorldPosition& position)
-{
-    const Pathfinding::NavMapHandle map{state.NavMapIndex, state.NavMapGeneration};
-    if (state.CrowdAgentHandle >= 0 && state.CrowdMap != map)
-        LeaveCrowd(navWorld, state);
-    if (Pathfinding::CrowdManager* crowd = HeldCrowd(navWorld, state))
-        return SteerCrowdAgent(navWorld, agent, state, *crowd);
-
-    // A crowd shut down or started again holds none of the old agents: a walking agent joins again and
-    // steers, an arrived one joins again at its place. PathDirty stays set: it is the request that
-    // NavigationPathfindingSystem serves, also one the solve budget deferred.
-    const bool steers = state.HasDestination && !state.DestinationUnchecked;
-    const bool rejoinsArrived = state.CrowdAgentHandle >= 0 && !state.HasDestination && ReachedPathEnd(state);
-    if (steers || rejoinsArrived)
-        JoinCrowd(navWorld, agent, state, position, rejoinsArrived);
-    else
-        state.CrowdAgentHandle = -1;
 }
 
 // A peer may already overlap the agent when a spawn, teleport or another
@@ -344,6 +233,13 @@ bool SegmentClearOfWalls(const Pathfinding::GridMap& grid, const Mathematics::Ve
 
 } // anonymous namespace
 
+NavigationMovementSystem::NavigationMovementSystem()
+    : m_PassiveMembers(std::make_unique<NavigationPassiveMembers>())
+{
+}
+
+NavigationMovementSystem::~NavigationMovementSystem() = default;
+
 // Moves each agent's StepPosition and turns its StepYaw (NavigationAgentState) by one simulation
 // step. The Transform and WorldTransform are read only to take an agent's place or facing when it is
 // new or something else moved or turned it; NavigationPoseBlendSystem draws the agent.
@@ -359,6 +255,9 @@ void NavigationMovementSystem::Update(ECS::World& world, float32 deltaTime)
     // Step the crowds first so position/velocity reads below
     // reflect the latest state. Running this after reads would introduce
     // a 1-step lag where agents appear stationary on their first step.
+    // The obstacles without Carve take their places in the crowds before the step, and the agents that take no part leave.
+    ReleaseAgentsThatTakeNoPart(world, *navWorld);
+    m_PassiveMembers->Update(world, *navWorld, deltaTime);
     navWorld->UpdateCrowds(deltaTime);
 
     // Dynamic-obstacle application lives in NavigationSurfaceSystem: dynamic-blocked
@@ -367,7 +266,8 @@ void NavigationMovementSystem::Update(ECS::World& world, float32 deltaTime)
     // map content (Raycast / IsCellBlocked) and writes reservations, after the
     // pathfinding system's solves have finished.
 
-    // Each mesh agent steers in the crowd of its own map.
+    // Each mesh agent steers in the crowd of its own map. An agent that holds no crowd agent stands in
+    // the crowds as a passive member of its own radius.
     world.Query<ECS::Read<Components::NavigationAgent>,
                 ECS::Write<Components::NavigationAgentState>,
                 ECS::Optional<Components::Transform>,
@@ -378,7 +278,9 @@ void NavigationMovementSystem::Update(ECS::World& world, float32 deltaTime)
             const Components::WorldTransform& wt)
         {
             const Mathematics::WorldPosition& step = TakeStepPosition(world, entity, state, transform, wt);
-            UpdateCrowdMembership(*navWorld, agent, state, step);
+            UpdateCrowdMembership(*navWorld, *m_PassiveMembers, entity, agent, state, step);
+            if (state.CrowdAgentHandle < 0)
+                m_PassiveMembers->PlaceStandingAgent(entity, agent, step, deltaTime);
         });
 
     // Move agents along their paths
@@ -392,6 +294,7 @@ void NavigationMovementSystem::Update(ECS::World& world, float32 deltaTime)
             const Components::WorldTransform& wt)
         {
             TakeStepPosition(world, entity, state, transform, wt);
+            const uint32 agentId = NavigationAgentId(entity);
             Pathfinding::CrowdManager* crowd = HeldCrowd(*navWorld, state);
             // The step starts where the last one ended; an agent that does not move holds both.
             state.PreviousStepPosition = state.StepPosition;
@@ -402,14 +305,27 @@ void NavigationMovementSystem::Update(ECS::World& world, float32 deltaTime)
             if (!state.HasDestination)
             {
                 // An arrived crowd agent keeps its place and yields to a push: the crowd moves it. An agent that
-                // the crowd did not move keeps its exact place.
+                // the crowd did not move keeps its exact place. An agent that makes way faces the way it walks;
+                // one that stands keeps its facing when it is pushed.
                 if (crowd && crowd->IsAgentActive(state.CrowdAgentHandle))
                 {
                     if (!crowd->HoldsAgentAt(state.CrowdAgentHandle, state.StepPosition))
                         state.StepPosition = crowd->GetAgentPosition(state.CrowdAgentHandle);
+                    const bool makesWay = MakesWayInCrowd(state);
+                    state.Velocity = makesWay ? crowd->GetAgentVelocity(state.CrowdAgentHandle) : Mathematics::Vector3{};
+                    m_MeshContended = m_MeshContended || makesWay;
                     return;
                 }
-                ReserveStandingCell(agent, state, *navWorld, agentPosition, m_AccumulatedTime);
+                // On a grid, an agent with no order makes way for another agent, then walks back to its cell.
+                if (state.MakeWayFor != 0 || state.MakeWayStage == Components::NavigationMakeWayStage::ToHome)
+                {
+                    m_Contended = true;
+                    StepAside(entity, agent, state, *navWorld, deltaTime, m_AccumulatedTime);
+                    return;
+                }
+                // A walk back leaves the velocity of its last step; an agent that stands turns no more toward it.
+                state.Velocity = {};
+                StampNavigationAgentOccupancy(entity, agent, state, agentPosition, m_AccumulatedTime);
                 return;
             }
 
@@ -423,13 +339,24 @@ void NavigationMovementSystem::Update(ECS::World& world, float32 deltaTime)
                     if (!crowd->HoldsAgentAt(state.CrowdAgentHandle, state.StepPosition))
                         state.StepPosition = crowdPosition;
 
-                    state.Velocity = crowd->GetAgentVelocity(state.CrowdAgentHandle);
-                    if (ReachedCrowdGoal(agent, state, pathBuffer, *crowd, crowdPosition))
+                    // An agent whose order waits at the end of its path keeps its facing, as an arrived one does.
+                    state.Velocity = HoldsRequestBack(state.Reason) ? Mathematics::Vector3{}
+                                                                    : crowd->GetAgentVelocity(state.CrowdAgentHandle);
+                    if (ReachedCrowdGoal(agent, state, *crowd, crowdPosition))
                     {
                         // Arrived: the crowd agent stays in the crowd, stationary.
                         crowd->MarkAgentArrived(state.CrowdAgentHandle);
-                        state.HasDestination = false;
-                        state.Velocity = {};
+                        StandAtPathEnd(state);
+                        state.WaitFor = 0;
+                    }
+                    else if (StandsInCrowd(*crowd, state, m_AccumulatedTime))
+                    {
+                        m_MeshContended = true;
+                    }
+                    else if (crowd->GetAgentStalledSeconds(state.CrowdAgentHandle) == 0.0f)
+                    {
+                        // An agent that comes nearer its goal is held by no body.
+                        state.WaitFor = 0;
                     }
                     return; // crowd handles movement
                 }
@@ -438,7 +365,7 @@ void NavigationMovementSystem::Update(ECS::World& world, float32 deltaTime)
             if (state.MakeWayFor != 0)
             {
                 m_Contended = true;
-                StepAside(agent, state, *navWorld, deltaTime, m_AccumulatedTime);
+                StepAside(entity, agent, state, *navWorld, deltaTime, m_AccumulatedTime);
                 return;
             }
 
@@ -456,7 +383,7 @@ void NavigationMovementSystem::Update(ECS::World& world, float32 deltaTime)
                     state.Velocity = {};
                     state.BlockedBy = state.WaitFor;
                     m_Contended = true;
-                    ReserveStandingCell(agent, state, *navWorld, state.StepPosition, m_AccumulatedTime);
+                    StampNavigationAgentOccupancy(entity, agent, state, state.StepPosition, m_AccumulatedTime);
                     return;
                 }
                 state.WaitFor = 0;
@@ -466,11 +393,12 @@ void NavigationMovementSystem::Update(ECS::World& world, float32 deltaTime)
             if (status != Pathfinding::PathStatus::Complete &&
                 status != Pathfinding::PathStatus::Partial)
             {
-                // No path to follow (queued for a solve, Failed): the agent
-                // stands, so it reports no velocity.
+                // No path to follow (queued for a solve, Failed, or a path a game
+                // retired with Invalid): the agent stands, so it reports no
+                // velocity. A stand stamp drops the lookahead of a retired path.
                 state.Velocity = {};
-                if (status == Pathfinding::PathStatus::Failed)
-                    ReserveStandingCell(agent, state, *navWorld, agentPosition, m_AccumulatedTime);
+                if (status == Pathfinding::PathStatus::Failed || status == Pathfinding::PathStatus::Invalid)
+                    StampNavigationAgentOccupancy(entity, agent, state, agentPosition, m_AccumulatedTime);
                 return;
             }
 
@@ -549,7 +477,7 @@ void NavigationMovementSystem::Update(ECS::World& world, float32 deltaTime)
                     const bool destCell = destOk && cellX == destCx && cellZ == destCz;
                     if (!destCell &&
                         NewCellOccupiedByOther(*proxyGridMap, cellX, cellZ, startFootprint,
-                                               agent.AgentId, m_AccumulatedTime))
+                                               agentId, m_AccumulatedTime))
                     {
                         if (TakeBlockedRetry(state, m_AccumulatedTime))
                             state.PathDirty = true;
@@ -576,7 +504,7 @@ void NavigationMovementSystem::Update(ECS::World& world, float32 deltaTime)
                             else if (!destFoot &&
                                      NewCellOccupiedByOther(*proxyGridMap, static_cast<uint32>(fx),
                                                             static_cast<uint32>(fz), startFootprint,
-                                                            agent.AgentId, m_AccumulatedTime) &&
+                                                            agentId, m_AccumulatedTime) &&
                                      TakeBlockedRetry(state, m_AccumulatedTime))
                                 state.PathDirty = true;
                         }
@@ -593,10 +521,9 @@ void NavigationMovementSystem::Update(ECS::World& world, float32 deltaTime)
             // Check if we have reached the current waypoint (squared distance avoids sqrt)
             if (distSq < stoppingDistSq)
             {
-                AdvanceWaypoints(state, pathBuffer);
-                if (!state.HasDestination)
+                if (!AdvanceWaypoints(state, pathBuffer))
                 {
-                    ReserveStandingCell(agent, state, *navWorld, agentPosition, m_AccumulatedTime);
+                    StampNavigationAgentOccupancy(entity, agent, state, agentPosition, m_AccumulatedTime);
                     return;
                 }
 
@@ -617,7 +544,7 @@ void NavigationMovementSystem::Update(ECS::World& world, float32 deltaTime)
                 proxyGridMap ? proxyGridMap->GetSettings().ToLocal(next) : Mathematics::Vector3();
 
             if (proxyGridMap &&
-                NewPositionOccupiedByOther(*proxyGridMap, gridNext, startFootprint, agent.AgentId,
+                NewPositionOccupiedByOther(*proxyGridMap, gridNext, startFootprint, agentId,
                                            m_AccumulatedTime))
             {
                 uint32 destCx = 0;
@@ -634,14 +561,14 @@ void NavigationMovementSystem::Update(ECS::World& world, float32 deltaTime)
                 // or a holder that has not left within the bound stops it short.
                 const Pathfinding::CellReservation& destHolder = proxyGridMap->GetCellReservation(nextCx, nextCz);
                 const bool destHolderPasses = destCell && destHolder.IsActive(m_AccumulatedTime) &&
-                                              destHolder.AgentId != agent.AgentId && destHolder.Occupancy != 0 &&
+                                              destHolder.AgentId != agentId && destHolder.Occupancy != 0 &&
                                               destHolder.Standing == 0 &&
                                               WaitForDestinationHolder(state, destHolder.AgentId, m_AccumulatedTime);
                 if (destCell && !destHolderPasses)
                 {
                     state.HasDestination = false;
                     state.Velocity = {};
-                    ReserveStandingCell(agent, state, *navWorld, agentPosition, m_AccumulatedTime);
+                    StampNavigationAgentOccupancy(entity, agent, state, agentPosition, m_AccumulatedTime);
                     return;
                 }
                 // The agent keeps its path and stands; ResolveRefusals decides at the end of the step whether
@@ -650,7 +577,7 @@ void NavigationMovementSystem::Update(ECS::World& world, float32 deltaTime)
                 state.BlockedBy = proxyGridMap->GetCellReservation(nextCx, nextCz).AgentId;
                 m_Contended = true;
                 state.Velocity = {};
-                ReserveStandingCell(agent, state, *navWorld, agentPosition, m_AccumulatedTime);
+                StampNavigationAgentOccupancy(entity, agent, state, agentPosition, m_AccumulatedTime);
                 return;
             }
 
@@ -662,11 +589,11 @@ void NavigationMovementSystem::Update(ECS::World& world, float32 deltaTime)
             {
                 if (state.PathDirty)
                 {
-                    ReserveStandingCell(agent, state, *navWorld, next, m_AccumulatedTime);
+                    StampNavigationAgentOccupancy(entity, agent, state, next, m_AccumulatedTime);
                 }
                 else
                 {
-                    ReserveCellsAlongPath(agent, state, *navWorld, next, m_AccumulatedTime);
+                    ReserveCellsAlongPath(entity, agent, state, *navWorld, next, m_AccumulatedTime);
                 }
             }
         });
@@ -676,9 +603,15 @@ void NavigationMovementSystem::Update(ECS::World& world, float32 deltaTime)
         ResolveRefusals(world, *navWorld, deltaTime, m_AccumulatedTime);
         m_Contended = false;
     }
+    if (m_MeshContended)
+    {
+        ResolveMeshMakeWay(world, *navWorld, m_AccumulatedTime);
+        m_MeshContended = false;
+    }
 
     // Each agent turns toward the velocity this step gave it, from its own facing or from the
-    // facing that something else gave it (TakeStepYaw).
+    // facing that something else gave it (TakeStepYaw). An agent back on its home cell after a
+    // make-way turns to the facing it had there (TurnAtHome).
     world.Query<ECS::Read<Components::NavigationAgent>,
                 ECS::Write<Components::NavigationAgentState>,
                 ECS::Optional<Components::Transform>,
@@ -689,7 +622,8 @@ void NavigationMovementSystem::Update(ECS::World& world, float32 deltaTime)
             const Components::WorldTransform& wt)
         {
             TakeStepYaw(world, entity, state, transform, wt);
-            TurnTowardVelocity(agent, state, deltaTime);
+            if (!TurnAtHome(agent, state, deltaTime))
+                TurnTowardVelocity(agent, state, deltaTime);
         });
 
     // Clear expired reservations on all grid maps using the current accumulated time

@@ -79,6 +79,43 @@ vec2 GE_QuadSearchSum(vec2 found, uint lanes)
     return sum;
 }
 
+// Every participating lane supplies (minimum, negative maximum). Ignore swaps from outside this set.
+vec2 GE_QuadDepthBounds(uint lanes, vec2 bounds)
+{
+    uint quadIndex = gl_SubgroupInvocationID & 3u;
+    vec2 fromH = subgroupQuadSwapHorizontal(bounds);
+    vec2 fromV = subgroupQuadSwapVertical(bounds);
+    vec2 fromD = subgroupQuadSwapDiagonal(bounds);
+    if ((lanes & (1u << (quadIndex ^ 1u))) != 0u)
+        bounds = min(bounds, fromH);
+    if ((lanes & (1u << (quadIndex ^ 2u))) != 0u)
+        bounds = min(bounds, fromV);
+    if ((lanes & (1u << (quadIndex ^ 3u))) != 0u)
+        bounds = min(bounds, fromD);
+    return vec2(bounds.x, -bounds.y);
+}
+
+// Float rounding in 64 unit-depth additions and one division changes the mean by less than 4e-6.
+// Pad the depth difference and leave another 0.01% below one texel for the conversion to world units.
+const float kPcssMinimumFilterDepthPad = 2.0e-5;
+const float kPcssMinimumFilterTexelShare = 0.9999;
+
+// True when the shared search can only yield a one-texel filter. The average cannot exceed the
+// largest covered depth apart from rounding. The smallest reference gives the same decision to
+// every lane. The span, angle, texel size and disk coverage belong to their common cascade.
+bool GE_QuadSearchAtMinimum(uint lanes, bool covered, float maxDepth, float refDepth, float depthSpanWorld,
+                            float tanHalfAngle, float worldPerTexel, float capWorld)
+{
+    if (capWorld <= worldPerTexel)
+        return true;
+    if (!covered)
+        return false;
+
+    vec2 bounds = GE_QuadDepthBounds(lanes, vec2(refDepth, -maxDepth));
+    float delta = max(0.0, bounds.y - bounds.x + kPcssMinimumFilterDepthPad);
+    return bounds.y <= 1.0 && delta * depthSpanWorld * tanHalfAngle < kPcssMinimumFilterTexelShare * worldPerTexel;
+}
+
 // The raw depth at a texel of the searched map. Each file that includes this one defines it: the soft shadow filter
 // reads its cascade's map (depthSource), shadow_pcss_probe.comp its depth field.
 float GE_QuadSearchDepth(int depthSource, ivec2 texel);

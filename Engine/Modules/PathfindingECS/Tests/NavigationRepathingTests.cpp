@@ -1,3 +1,4 @@
+#include "NavigationAgentRequests.h"
 #include "PathfindingECS/NavigationService.h"
 #include "Components/Navigation/NavigationAgent.h"
 #include "PathfindingECS/Components/NavigationAgentState.h"
@@ -17,6 +18,8 @@
 #include "Pathfinding/PathfindingTypes.h"
 
 #include <gtest/gtest.h>
+#include <algorithm>
+#include <array>
 #include <cmath>
 
 using namespace GameEngine;
@@ -60,7 +63,6 @@ protected:
         agent.Acceleration = 100.0f;
         agent.StoppingDistance = 0.3f;
         agent.Radius = 0.25f;
-        agent.AgentId = static_cast<uint32>(entity.GetHandle().Bits());
         agent.ReplanInterval = replanInterval;
         entity.Set(agent);
 
@@ -231,6 +233,37 @@ TEST_F(NavigationRepathingTest, ProximityKeepsTheAgentRadiusFromBlockedCells)
     // From (3.5, 7.9) the segment to the route's end passes the cell 0.2 m away: the centre line
     // stays in row 7, the 0.45 m body overlaps row 8.
     EXPECT_TRUE(placeAgentAndStep(3.5f, 7.9f)) << "the body clips the blocked cell without a re-path";
+}
+
+// An agent with no crowd agent, as on a mesh whose crowd is full, stands at the end of a Partial path: its order waits
+// while tiles can still come (AskedAtVersion), and else it is over.
+TEST_F(NavigationRepathingTest, TheOrderOfAPartialPathEndsOnlyWhenNoTileCanCome)
+{
+    const ECS::Entity gridEntity = CreateGrid();
+    const auto* surface = gridEntity.Get<Components::NavigationSurface>();
+    for (const uint64 askedAtVersion : {uint64{0}, uint64{7}})
+    {
+        const float32 lane = askedAtVersion == 0 ? 3.5f : 11.5f;
+        ECS::Entity agent = CreateAgent(1.5f, lane, 10.5f, lane, surface->NavMapIndex, surface->NavMapGeneration, 0.0f);
+        m_World->ProcessCommands();
+        NavigationPathfindingSystem paths;
+        paths.Update(*m_World, kDt);
+        ASSERT_EQ(agent.Get<Components::NavigationAgentState>()->Status, Pathfinding::PathStatus::Complete);
+
+        auto* state = agent.GetForWrite<Components::NavigationAgentState>();
+        state->Status = Pathfinding::PathStatus::Partial;
+        state->AskedAtVersion = askedAtVersion;
+        NavigationMovementSystem movement;
+        constexpr int kSteps = 600; // 10 s for a 9 m walk at 3.5 m/s
+        for (int step = 0; step < kSteps; ++step)
+            movement.Update(*m_World, kDt);
+
+        const Navigation::AgentStatus status = Navigation::GetStatus(*m_World, agent.GetHandle());
+        EXPECT_NEAR(agent.Get<Components::NavigationAgentState>()->StepPosition.X, 10.5, 0.5);
+        EXPECT_EQ(status.State, askedAtVersion == 0 ? Navigation::AgentState::Arrived : Navigation::AgentState::Waiting);
+        EXPECT_EQ(status.Reason, askedAtVersion == 0 ? Navigation::StatusReason::None
+                                                     : Navigation::StatusReason::SurfaceNotBaked);
+    }
 }
 
 // A hex cell centre is sqrt(3)/4 of a cell (0.433 m here) from the row beside
@@ -452,4 +485,36 @@ TEST_F(NavigationRepathingTest, StaggeredReplanTimers)
         }
     }
     EXPECT_FALSE(allSame) << "Replan timers should be staggered across agents";
+}
+
+// Entities made one after the other spread their replan offsets evenly: 256 in a row take at least 219
+// different offsets, and 16 in a row put at most 3 in one eighth of the range.
+TEST(NavigationReplanOffsetTest, EntitiesMadeInARowSpreadEvenly)
+{
+    constexpr uint32 kOffsetCount = 256;
+    constexpr uint32 kFirstIndices = 1024;
+    constexpr uint32 kLongRun = 256;
+    constexpr uint32 kMinDistinctInLongRun = 219;
+    constexpr uint32 kShortRun = 16;
+    constexpr uint32 kMaxPerEighthInShortRun = 3;
+    constexpr uint32 kEighthShift = 5;
+    for (uint32 first = 0; first < kFirstIndices; ++first)
+    {
+        std::array<bool, kOffsetCount> taken{};
+        uint32 distinct = 0;
+        for (uint32 index = first; index < first + kLongRun; ++index)
+        {
+            const uint32 offset = NavigationReplanOffset(index);
+            ASSERT_LT(offset, kOffsetCount);
+            distinct += taken[offset] ? 0u : 1u;
+            taken[offset] = true;
+        }
+        EXPECT_GE(distinct, kMinDistinctInLongRun) << "first index " << first;
+
+        std::array<uint32, 8> perEighth{};
+        for (uint32 index = first; index < first + kShortRun; ++index)
+            ++perEighth[NavigationReplanOffset(index) >> kEighthShift];
+        EXPECT_LE(*std::max_element(perEighth.begin(), perEighth.end()), kMaxPerEighthInShortRun)
+            << "first index " << first;
+    }
 }

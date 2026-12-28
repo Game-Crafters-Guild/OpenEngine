@@ -334,7 +334,7 @@ TEST(RGBarrier, ImportedTextureTransitionsFromTrackedLayout)
     EXPECT_EQ(b->NewLayout, RGImageLayout::ColorAttachment);
 }
 
-// Review fix (1): barrier-less reads must ACCUMULATE into the cell, not
+// Barrier-less reads must ACCUMULATE into the cell, not
 // overwrite it. A second reader at a stage never synchronized against the
 // producer gets an expansion barrier whose source is the WRITER's scope.
 TEST(RGBarrier, SecondReaderAtNewStageGetsExpansionBarrier)
@@ -373,7 +373,7 @@ TEST(RGBarrier, SecondReaderAtNewStageGetsExpansionBarrier)
     EXPECT_TRUE((expansion->SrcAccess & RGAccessMask::ShaderWrite) != 0);
 }
 
-// Review fix (1b): a write after multiple readers must WAR-wait on the UNION of
+// A write after multiple readers must WAR-wait on the UNION of
 // all synchronized reader stages, not just the most recent one.
 TEST(RGBarrier, WriteAfterMultipleReadersWaitsOnAllReaderStages)
 {
@@ -414,7 +414,7 @@ TEST(RGBarrier, WriteAfterMultipleReadersWaitsOnAllReaderStages)
     EXPECT_TRUE((war->SrcStage & RGStage::VertexInput) != 0) << "must wait on reader 2's stage";
 }
 
-// Review fix (2): access mapping is queue-aware — Sampled on a compute queue
+// Access mapping is queue-aware — Sampled on a compute queue
 // must target the compute stage (FragmentShader is an invalid mask there).
 TEST(RGBarrier, ComputeQueueSampledMapsToComputeStage)
 {
@@ -440,7 +440,7 @@ TEST(RGBarrier, ComputeQueueSampledMapsToComputeStage)
         << "FragmentShader is an invalid stage mask on a compute queue";
 }
 
-// Review fix (3): first-use/imported source scope must be BottomOfPipe — a
+// First-use/imported source scope must be BottomOfPipe — a
 // recycled pooled physical may still be touched by a prior in-flight frame, and
 // TopOfPipe creates no execution dependency at all.
 TEST(RGBarrier, FirstUseAndImportedSourceIsBottomOfPipe)
@@ -461,7 +461,7 @@ TEST(RGBarrier, FirstUseAndImportedSourceIsBottomOfPipe)
             << "init/import transitions need an execution dependency on ALL prior work";
 }
 
-// Review fix (5): reads never take queue ownership. Cross-queue reads are
+// Reads never take queue ownership. Cross-queue reads are
 // synchronized by the submission plan's semaphores; the cells must not
 // ping-pong SrcQueue and fabricate ownership-transfer halves.
 TEST(RGBarrier, CrossQueueReadsDoNotPingPongOwnership)
@@ -563,7 +563,7 @@ TEST(RGBarrier, TextureReadLayoutTransitionTakesQueueOwnership)
         << "a graphics consumer would be same-physical -> raw stage kept";
 }
 
-// Review fix (M4): combining DepthRead + Sampled on one texture in one pass must
+// Combining DepthRead + Sampled on one texture in one pass must
 // resolve to the same layout regardless of declaration order (DepthReadOnly is
 // valid for both usages).
 TEST(RGBarrier, SamePassDepthReadPlusSampledIsOrderIndependent)
@@ -601,9 +601,9 @@ TEST(RGBarrier, SamePassDepthReadPlusSampledIsOrderIndependent)
         << "layout must not depend on declaration order";
 }
 
-// Re-review fix (1): read coverage is QUEUE-LOCAL. A graphics reader's stage
-// bits say nothing about the compute queue's timeline — W(C)→R1(G)→R2(C) used
-// to leave R2 with zero barrier AND zero semaphore (same-queue early return).
+// Read coverage is QUEUE-LOCAL. A graphics reader's stage bits say nothing
+// about the compute queue's timeline: a coverage shared by the queues leaves R2 of
+// W(C)→R1(G)→R2(C) with zero barrier AND zero semaphore (same-queue early return).
 TEST(RGBarrier, ReadCoverageIsQueueLocal)
 {
     RGGraph g;
@@ -633,7 +633,7 @@ TEST(RGBarrier, ReadCoverageIsQueueLocal)
         << "the compute reader is NOT covered by the graphics reader's coverage";
 }
 
-// Re-review fix (2): a freshly-created (pool-recycled) BUFFER's first write must
+// A freshly-created (pool-recycled) BUFFER's first write must
 // emit an execution dependency — the transient pool blanket-frees at CPU frame
 // end, so the physical may still be touched by a prior in-flight frame.
 TEST(RGBarrier, RecycledBufferFirstWriteEmitsExecDep)
@@ -652,7 +652,7 @@ TEST(RGBarrier, RecycledBufferFirstWriteEmitsExecDep)
     EXPECT_EQ(g.Barriers()[0].SrcAccess, RGAccessMask::None);
 }
 
-// Re-review fix (5): a read-layout TRANSITION is a producer even though it
+// A read-layout TRANSITION is a producer even though it
 // stores read access bits — a later reader on a NEW queue (uncovered slot) must
 // still chain from it.
 TEST(RGBarrier, NewQueueReaderAfterReadTransitionGetsBarrier)

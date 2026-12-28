@@ -1,7 +1,7 @@
 // DDGIProbeFeature's per-view scaled glossy-reflection resolve
 // (Shaders/ddgi_glossy_resolve.comp): the probe reflection gather evaluated
 // once per resolve pixel instead of once per forward fragment, consumed by
-// Includes/ibl.glsl through ge_ddgiResolveRough/ge_ddgiResolveGlossy when the
+// Includes/ibl.glsl through ge_ddgiResolveRough/Glossy/Irradiance when the
 // C0 volume UBO's uParams2.w is set (GlossyResolveConsumeActive). Split out
 // of DDGIProbeFeature.cpp: this is the feature's only per-VIEW declaration —
 // everything there is view-independent field maintenance.
@@ -9,16 +9,16 @@
 #include "Engine/Rendering/DDGIProbeFeature.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
-#include <string>
 
-#include "Engine/Rendering/Pipeline/Nodes/PipelineNodeUtils.h"  // Pipeline::Nodes::Detail::BindStorageImageByName
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/TextureService.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/NamedDescriptorWriter.h"
 #include "Rendering/Core/PassPhase.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
+#include "Types/StringUtils.h"
 
 namespace GameEngine::Engine::Renderer
 {
@@ -26,6 +26,10 @@ namespace GameEngine::Engine::Renderer
 namespace
 {
 namespace RG = ::GameEngine::Rendering::RenderGraph;
+
+// A pool or pass name of one frame, built on the stack: the graph and the pool copy what they keep.
+constexpr std::size_t kFrameNameCapacity = 128;
+using FrameName = std::array<char, kFrameNameCapacity>;
 
 // Numerator/denominator per Components::DDGIGlossyResolveScale step. Full is
 // 1:1, not "no pass": the forward shader has no gather to fall back to, and a
@@ -98,8 +102,8 @@ bool DDGIProbeFeature::DeclareGlossyResolveForView(
     if (!viewParams.IsValid() || !viewDepth.IsValid() || renderWidth == 0 || renderHeight == 0)
         return false;
     // The kernel reconstructs positions from a sampler2D depth; an MSAA depth
-    // (a pipeline without a DepthResolve node) cannot feed it — the view
-    // keeps the inline per-fragment gather instead.
+    // (a pipeline without a DepthResolve node) cannot feed it. The view's
+    // world pass then has no DDGI keyword and keeps the environment sample.
     if (frame.Graph().ResourceDesc(viewDepth.Id).SampleCount > 1)
         return false;
     if (!LoadKernel("Shaders/ddgi_glossy_resolve.shaderpkg", m_GlossyResolve, "DDGI.GlossyResolve"))
@@ -111,6 +115,11 @@ bool DDGIProbeFeature::DeclareGlossyResolveForView(
     if (!LoadKernel("Shaders/ddgi_glossy_resolve_blur.shaderpkg", m_GlossyResolveBlur,
                     "DDGI.GlossyResolveBlur"))
         return false;
+    if (m_GlossyResolveSet.layout.bindings.empty())
+    {
+        m_GlossyResolveSet = {m_GlossyResolve.Set0Layout, "DDGI.GlossyResolve.Set0", true};
+        m_GlossyResolveBlurSet = {m_GlossyResolveBlur.Set0Layout, "DDGI.GlossyResolveBlur.Set0", true};
+    }
     if (!m_GlossyResolveDepthSampler.IsValid())
         m_GlossyResolveDepthSampler = m_Device->CreateSampler(
             Rendering::SamplerDesc::PointClamp("DDGI.GlossyResolve.DepthSampler"));
@@ -144,27 +153,27 @@ bool DDGIProbeFeature::DeclareGlossyResolveForView(
     td.format = static_cast<uint32_t>(Rendering::TextureFormat::R16G16B16A16_FLOAT);
     td.usage = static_cast<uint32_t>(Rendering::TextureUsage::UnorderedAccess |
                                      Rendering::TextureUsage::ShaderResource);
-    const std::string irrPool = "DDGIGlossyResolve.Irradiance." + std::to_string(viewId);
-    td.debugName = irrPool.c_str();
-    const RG::RGTexture irradiance = frame.ImportPersistentTexture(irrPool.c_str(), td);
+    const FrameName irrPool = FormatFixedName<kFrameNameCapacity>("DDGIGlossyResolve.Irradiance.", viewId);
+    td.debugName = irrPool.data();
+    const RG::RGTexture irradiance = frame.ImportPersistentTexture(irrPool.data(), td);
     // Blurred copies — what the world pass actually samples. The raw gather
     // targets stay private to this file's two passes.
     // The fresh flags say whether the pool kept each buffer's memory. A fresh
     // buffer holds undefined contents (pool memory is never zeroed, and freed
     // memory can hold NaN), so it must never be read as history.
-    const std::string irrBlurPool = "DDGIGlossyResolve.IrradianceBlur." + std::to_string(viewId);
-    td.debugName = irrBlurPool.c_str();
+    const FrameName irrBlurPool = FormatFixedName<kFrameNameCapacity>("DDGIGlossyResolve.IrradianceBlur.", viewId);
+    td.debugName = irrBlurPool.data();
     bool irradianceBlurFresh = false;
-    const RG::RGTexture irradianceBlur = frame.ImportPersistentTexture(irrBlurPool.c_str(), td, &irradianceBlurFresh);
+    const RG::RGTexture irradianceBlur = frame.ImportPersistentTexture(irrBlurPool.data(), td, &irradianceBlurFresh);
     // Second buffer for the irradiance temporal accumulation: each frame reads
     // the previous result (reprojected) from one and writes this frame's into
     // the other, so the reprojected read can never touch a texel another thread
     // wrote this frame. Ping-pong by frame parity.
-    const std::string irrBlurBPool = "DDGIGlossyResolve.IrradianceBlurB." + std::to_string(viewId);
-    td.debugName = irrBlurBPool.c_str();
+    const FrameName irrBlurBPool = FormatFixedName<kFrameNameCapacity>("DDGIGlossyResolve.IrradianceBlurB.", viewId);
+    td.debugName = irrBlurBPool.data();
     bool irradianceBlurBFresh = false;
     const RG::RGTexture irradianceBlurB =
-        frame.ImportPersistentTexture(irrBlurBPool.c_str(), td, &irradianceBlurBFresh);
+        frame.ImportPersistentTexture(irrBlurBPool.data(), td, &irradianceBlurBFresh);
     if (!irradiance.IsValid() || !irradianceBlur.IsValid() || !irradianceBlurB.IsValid())
         return false;
     const bool evenFrame = (frame.FrameIndex() & 1ull) == 0ull;
@@ -190,14 +199,14 @@ bool DDGIProbeFeature::DeclareGlossyResolveForView(
                                      Rendering::TextureUsage::ShaderResource);
     // The fresh flags say whether the pool kept each buffer's memory: a
     // resize or age-out hands back undefined contents under the same name.
-    const std::string normalPool = "DDGIGlossyResolve.Normal." + std::to_string(viewId);
-    nd.debugName = normalPool.c_str();
+    const FrameName normalPool = FormatFixedName<kFrameNameCapacity>("DDGIGlossyResolve.Normal.", viewId);
+    nd.debugName = normalPool.data();
     bool normalAFresh = false;
-    const RG::RGTexture normalA = frame.ImportPersistentTexture(normalPool.c_str(), nd, &normalAFresh);
-    const std::string normalBPool = "DDGIGlossyResolve.NormalB." + std::to_string(viewId);
-    nd.debugName = normalBPool.c_str();
+    const RG::RGTexture normalA = frame.ImportPersistentTexture(normalPool.data(), nd, &normalAFresh);
+    const FrameName normalBPool = FormatFixedName<kFrameNameCapacity>("DDGIGlossyResolve.NormalB.", viewId);
+    nd.debugName = normalBPool.data();
     bool normalBFresh = false;
-    const RG::RGTexture normalB = frame.ImportPersistentTexture(normalBPool.c_str(), nd, &normalBFresh);
+    const RG::RGTexture normalB = frame.ImportPersistentTexture(normalBPool.data(), nd, &normalBFresh);
     if (!normalA.IsValid() || !normalB.IsValid())
         return false;
     const RG::RGTexture normalRead = evenFrame ? normalA : normalB;
@@ -217,18 +226,18 @@ bool DDGIProbeFeature::DeclareGlossyResolveForView(
             td.width = 1;
             td.height = 1;
         }
-        const std::string roughPool = "DDGIGlossyResolve.Rough." + std::to_string(viewId);
-        td.debugName = roughPool.c_str();
-        rough = frame.ImportPersistentTexture(roughPool.c_str(), td);
-        const std::string glossyPool = "DDGIGlossyResolve.Glossy." + std::to_string(viewId);
-        td.debugName = glossyPool.c_str();
-        glossy = frame.ImportPersistentTexture(glossyPool.c_str(), td);
-        const std::string roughBlurPool = "DDGIGlossyResolve.RoughBlur." + std::to_string(viewId);
-        td.debugName = roughBlurPool.c_str();
-        roughBlur = frame.ImportPersistentTexture(roughBlurPool.c_str(), td);
-        const std::string glossyBlurPool = "DDGIGlossyResolve.GlossyBlur." + std::to_string(viewId);
-        td.debugName = glossyBlurPool.c_str();
-        glossyBlur = frame.ImportPersistentTexture(glossyBlurPool.c_str(), td);
+        const FrameName roughPool = FormatFixedName<kFrameNameCapacity>("DDGIGlossyResolve.Rough.", viewId);
+        td.debugName = roughPool.data();
+        rough = frame.ImportPersistentTexture(roughPool.data(), td);
+        const FrameName glossyPool = FormatFixedName<kFrameNameCapacity>("DDGIGlossyResolve.Glossy.", viewId);
+        td.debugName = glossyPool.data();
+        glossy = frame.ImportPersistentTexture(glossyPool.data(), td);
+        const FrameName roughBlurPool = FormatFixedName<kFrameNameCapacity>("DDGIGlossyResolve.RoughBlur.", viewId);
+        td.debugName = roughBlurPool.data();
+        roughBlur = frame.ImportPersistentTexture(roughBlurPool.data(), td);
+        const FrameName glossyBlurPool = FormatFixedName<kFrameNameCapacity>("DDGIGlossyResolve.GlossyBlur.", viewId);
+        td.debugName = glossyBlurPool.data();
+        glossyBlur = frame.ImportPersistentTexture(glossyBlurPool.data(), td);
         if (!rough.IsValid() || !glossy.IsValid() || !roughBlur.IsValid() || !glossyBlur.IsValid())
             return false;
     }
@@ -272,7 +281,7 @@ bool DDGIProbeFeature::DeclareGlossyResolveForView(
     const GatherReadsRG gatherReads = ImportGatherReads(frame);
 
     const Rendering::ComputePipelineId pipelineId = m_GlossyResolve.PipelineId;
-    const Rendering::DescriptorSetLayoutDesc set0Layout = m_GlossyResolve.Set0Layout;
+    const Rendering::DescriptorSetDesc* setDesc = &m_GlossyResolveSet;
     const Rendering::ShaderMeta* meta = m_GlossyResolve.Meta.get();
     const Rendering::SamplerHandle depthSampler = m_GlossyResolveDepthSampler;
     // The static (Fixed/Manual/Physical) scale only: the debug overlay is a
@@ -284,6 +293,7 @@ bool DDGIProbeFeature::DeclareGlossyResolveForView(
         passName, Rendering::PassPhase::kDefault,
         [&](RG::RGPassBuilder& p)
         {
+            p.RequestAsyncCompute();
             p.Read(viewDepth, RG::RGTextureRead::Sampled);
             // Declared reads even when the kernel is told not to sample them
             // (prevNormalValid 0): the descriptor set stays complete and the
@@ -307,7 +317,7 @@ bool DDGIProbeFeature::DeclareGlossyResolveForView(
          viewParamsOffset, viewParamsSize, volumeData,
          volumeDataFine, probeState, probeStateFine, irradianceAtlas, depthAtlas,
          irradianceAtlasFine, depthAtlasFine, roughAtlas, glossyAtlas, roughAtlasFine,
-         glossyAtlasFine, atlasSampler, depthSampler, pipelineId, set0Layout, meta, resolvePush,
+         glossyAtlasFine, atlasSampler, depthSampler, pipelineId, setDesc, meta, resolvePush,
          w, h](RG::RGContext& ctx)
         {
             auto* dev = ctx.GetDevice();
@@ -325,11 +335,7 @@ bool DDGIProbeFeature::DeclareGlossyResolveForView(
                 !prevIrradianceTex.IsValid())
                 return;
 
-            Rendering::DescriptorSetDesc dsDesc{};
-            dsDesc.layout = set0Layout;
-            dsDesc.transient = true;
-            dsDesc.debugName = "DDGI.GlossyResolve.Set0";
-            auto ds = dev->CreateDescriptorSet(dsDesc);
+            auto ds = dev->CreateDescriptorSet(*setDesc);
 
             Rendering::NamedDescriptorWriter wd(dev, ds, *meta, 0);
             wd.AddCombinedImageSampler("uViewDepth", depthTex, depthSampler);
@@ -356,13 +362,10 @@ bool DDGIProbeFeature::DeclareGlossyResolveForView(
             wd.AddCombinedImageSampler("ge_ddgiGlossyAtlas", glossyAtlas, atlasSampler);
             wd.AddCombinedImageSampler("ge_ddgiRoughAtlasFine", roughAtlasFine, atlasSampler);
             wd.AddCombinedImageSampler("ge_ddgiGlossyAtlasFine", glossyAtlasFine, atlasSampler);
+            wd.AddStorageImage("uResolveRough", roughTex);
+            wd.AddStorageImage("uResolveGlossy", glossyTex);
+            wd.AddStorageImage("uResolveIrradiance", irradianceTex);
             wd.Flush();
-            Pipeline::Nodes::Detail::BindStorageImageByName(dev, ds, *meta, "uResolveRough",
-                                                            roughTex);
-            Pipeline::Nodes::Detail::BindStorageImageByName(dev, ds, *meta, "uResolveGlossy",
-                                                            glossyTex);
-            Pipeline::Nodes::Detail::BindStorageImageByName(dev, ds, *meta, "uResolveIrradiance",
-                                                            irradianceTex);
 
             Rendering::PipelineHandle pipe = ctx.GetOrCreatePipelineVariant(pipelineId);
             if (!pipe.IsValid())
@@ -377,16 +380,17 @@ bool DDGIProbeFeature::DeclareGlossyResolveForView(
     // ddgi_glossy_resolve_blur.comp for why the pre-blur exists). One
     // dispatch handles both textures.
     const Rendering::ComputePipelineId blurPipelineId = m_GlossyResolveBlur.PipelineId;
-    const Rendering::DescriptorSetLayoutDesc blurSet0Layout = m_GlossyResolveBlur.Set0Layout;
+    const Rendering::DescriptorSetDesc* blurSetDesc = &m_GlossyResolveBlurSet;
     const Rendering::ShaderMeta* blurMeta = m_GlossyResolveBlur.Meta.get();
     // RGBA16F supports filtering on every backend. Preserve the fractional
     // blur taps and history reprojection; only the depth guide uses point reads.
     const Rendering::SamplerHandle blurSampler = fallbackSampler;
-    const std::string blurPassName = std::string(passName) + "Blur";
+    const FrameName blurPassName = FormatFixedName<kFrameNameCapacity>(passName, "Blur");
     frame.AddComputePass(
-        blurPassName.c_str(), Rendering::PassPhase::kDefault,
+        blurPassName.data(), Rendering::PassPhase::kDefault,
         [&](RG::RGPassBuilder& p)
         {
+            p.RequestAsyncCompute();
             if (separateLobeBindings)
             {
                 p.Read(rough, RG::RGTextureRead::Sampled);
@@ -409,7 +413,7 @@ bool DDGIProbeFeature::DeclareGlossyResolveForView(
         },
         [rough, glossy, irradiance, roughBlur, glossyBlur, irrHistoryRead, irrHistoryWrite,
          viewParams, viewParamsOffset, viewParamsSize, viewDepth, depthSampler,
-         blurPipelineId, blurSet0Layout, blurMeta, blurSampler, lobes, irrHistoryAbsent, w,
+         blurPipelineId, blurSetDesc, blurMeta, blurSampler, lobes, irrHistoryAbsent, w,
          h](RG::RGContext& ctx)
         {
             auto* dev = ctx.GetDevice();
@@ -429,11 +433,7 @@ bool DDGIProbeFeature::DeclareGlossyResolveForView(
                 !historyIn.IsValid() || !irradianceOut.IsValid())
                 return;
 
-            Rendering::DescriptorSetDesc dsDesc{};
-            dsDesc.layout = blurSet0Layout;
-            dsDesc.transient = true;
-            dsDesc.debugName = "DDGI.GlossyResolveBlur.Set0";
-            auto ds = dev->CreateDescriptorSet(dsDesc);
+            auto ds = dev->CreateDescriptorSet(*blurSetDesc);
             Rendering::NamedDescriptorWriter wd(dev, ds, *blurMeta, 0);
             wd.AddCombinedImageSampler("uRoughIn", roughIn, blurSampler);
             wd.AddCombinedImageSampler("uGlossyIn", glossyIn, blurSampler);
@@ -441,13 +441,10 @@ bool DDGIProbeFeature::DeclareGlossyResolveForView(
             wd.AddCombinedImageSampler("uIrradianceIn", irradianceIn, blurSampler);
             wd.AddCombinedImageSampler("uHistoryIrr", historyIn, blurSampler);
             wd.AddUniformBuffer("ViewParams", viewParams, viewParamsOffset, viewParamsSize);
+            wd.AddStorageImage("uRoughOut", roughOut);
+            wd.AddStorageImage("uGlossyOut", glossyOut);
+            wd.AddStorageImage("uIrradianceOut", irradianceOut);
             wd.Flush();
-            Pipeline::Nodes::Detail::BindStorageImageByName(dev, ds, *blurMeta, "uRoughOut",
-                                                            roughOut);
-            Pipeline::Nodes::Detail::BindStorageImageByName(dev, ds, *blurMeta, "uGlossyOut",
-                                                            glossyOut);
-            Pipeline::Nodes::Detail::BindStorageImageByName(dev, ds, *blurMeta, "uIrradianceOut",
-                                                            irradianceOut);
 
             Rendering::PipelineHandle pipe = ctx.GetOrCreatePipelineVariant(blurPipelineId);
             if (!pipe.IsValid())

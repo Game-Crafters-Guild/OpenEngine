@@ -1,6 +1,7 @@
-// The load verdict of the latency budget tests, from given loads and CPU times: no real load is needed. Six tests read
+// The load verdict of the latency budget tests, from given loads and CPU times: no real load is needed. Seven tests read
 // the CPU times of the machine itself; the four sampler tests run the sampler's thread in real time.
 
+#include "../HangGuard.h"
 #include "LatencyBudget.h"
 
 #include "Memory/AllocationCountScope.h"
@@ -397,9 +398,8 @@ TEST(LatencyBudgetWindowsTest, TheRecordNamesTheWidestReadGapOfTheRun)
 
 namespace {
 
-// Far over a thread's start and join on a loaded machine, far under kStopTestWindow.
-constexpr auto kStopBound = std::chrono::seconds(2);
-constexpr auto kStopTestWindow = std::chrono::seconds(10);
+// A sampler that waits out its window to stop passes the hang guard.
+constexpr auto kStopTestWindow = 2 * kHangGuard;
 // Long enough for a new thread to reach its first wait on a loaded machine.
 constexpr auto kStopTestThreadWaits = std::chrono::milliseconds(200);
 // The sampler's window in the real-time tests.
@@ -418,14 +418,14 @@ TEST(LatencyBudgetSamplerTest, ASamplerStopsAtOnceWhenItIsDestroyed)
     {
         const LoadWindowSampler sampler(SampleCpuTimes(), kStopTestWindow);
     }
-    EXPECT_LT(std::chrono::steady_clock::now() - start, kStopBound);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, kHangGuard);
     std::chrono::steady_clock::time_point stop;
     {
         const LoadWindowSampler sampler(SampleCpuTimes(), kStopTestWindow);
         std::this_thread::sleep_for(kStopTestThreadWaits);
         stop = std::chrono::steady_clock::now();
     }
-    EXPECT_LT(std::chrono::steady_clock::now() - stop, kStopBound);
+    EXPECT_LT(std::chrono::steady_clock::now() - stop, kHangGuard);
 }
 
 TEST(LatencyBudgetSamplerTest, ASamplerClosesItsWindowsInRealTime)
@@ -514,6 +514,15 @@ void SpinForWallTime()
 }
 
 } // namespace
+
+// The run ends at once, and the judge waits until its load can be measured.
+TEST(LatencyBudgetMeasureTest, TheJudgeAtTheAssertMeasuresTheLoadOfAShortRun)
+{
+    LatencyBudget budget = DecideLatencyBudget(0.0, false);
+    budget.Start = SampleCpuTimes();
+    const LatencyBudget judged = JudgeLatencyBudgetNow(budget);
+    EXPECT_GE(judged.RunSeconds, kShortestMeasuredSeconds) << judged.Describe();
+}
 
 // Every hardware thread spins for kSpinTime of wall time. The machine counter holds this process's work, and the other
 // processes' load leaves it out: with it, the machine's load over the run cannot pass every hardware thread.

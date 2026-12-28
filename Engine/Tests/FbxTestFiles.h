@@ -4,7 +4,7 @@
 // cube with a chosen axis system, read the way the model loader reads a file. Positions are in meters in the file's
 // right-handed frame: +Y up, the character faces +Z, and its left side is at +X.
 
-#include "MeshWindingSummary.h"
+#include "UnitCubeFaces.h"
 #include "Mathematics/Angle.h"
 #include "Mathematics/Vector3.h"
 #include "Types/Types.h"
@@ -19,6 +19,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace GameEngine::TestFiles
 {
@@ -77,6 +78,78 @@ inline const std::array<FbxHumanoidBone, 22>& FbxHumanoidBones()
     return kBones;
 }
 
+// One chain of leaf bones that a game rig adds: the row of its first bone's parent, its bone count, and the offset of
+// each of its bones from its parent in meters.
+struct FbxLeafChain
+{
+    int Parent;
+    int Length;
+    Mathematics::Vector3 Offset;
+};
+
+// The leaf chains of a game rig: four bones for each finger (metacarpal to tip), a twist bone in each upper and lower
+// limb, two toe chains of two on each foot, and face bones under the head (jaw and tongue, eyes, lids, brows).
+inline std::vector<FbxLeafChain> MakeFbxGameRigLeafChains()
+{
+    using Mathematics::Vector3;
+    constexpr int kLeftHand = 9;
+    constexpr int kRightHand = 13;
+    constexpr int kHead = 5;
+    std::vector<FbxLeafChain> chains;
+    for (const int hand : {kLeftHand, kRightHand})
+    {
+        const float side = hand == kLeftHand ? 1.0f : -1.0f;
+        for (int finger = 0; finger < 5; ++finger)
+            chains.push_back({hand, 4, Vector3(0.025f * side, 0.0f, 0.02f * static_cast<float>(finger - 2))});
+    }
+    for (const int limb : {7, 8, 11, 12})
+        chains.push_back({limb, 1, Vector3(limb < 10 ? 0.1f : -0.1f, 0.0f, 0.0f)});
+    for (const int limb : {14, 15, 18, 19})
+        chains.push_back({limb, 1, Vector3(0.0f, -0.2f, 0.0f)});
+    for (const int toes : {17, 21})
+        for (const float across : {-0.02f, 0.02f})
+            chains.push_back({toes, 2, Vector3(across, 0.0f, 0.02f)});
+    chains.push_back({kHead, 3, Vector3(0.0f, -0.03f, 0.03f)});
+    for (int face = 0; face < 9; ++face)
+        chains.push_back({kHead, 1, Vector3(0.01f * static_cast<float>(face - 4), 0.05f, 0.08f)});
+    return chains;
+}
+
+// The name of each leaf bone: "Aux" and its number, which the humanoid name match maps to no human bone.
+inline std::vector<std::string> MakeFbxGameRigLeafNames(const std::vector<FbxLeafChain>& chains)
+{
+    std::vector<std::string> names;
+    for (const FbxLeafChain& chain : chains)
+        for (int link = 0; link < chain.Length; ++link)
+            names.push_back(std::format("Aux{:02}", names.size()));
+    return names;
+}
+
+// The rows of the leaf bones, from row 22 on: each chain in turn. `names` holds one name for each bone and outlives the
+// rows.
+inline std::vector<FbxHumanoidBone> MakeFbxGameRigLeafBones(const std::vector<FbxLeafChain>& chains,
+                                                            const std::vector<std::string>& names)
+{
+    std::vector<FbxHumanoidBone> bones;
+    for (const FbxLeafChain& chain : chains)
+        for (int link = 0; link < chain.Length; ++link)
+        {
+            const int row = static_cast<int>(FbxHumanoidBones().size() + bones.size());
+            const char* name = names[bones.size()].c_str();
+            bones.push_back({name, name, link == 0 ? chain.Parent : row - 1, chain.Offset, false});
+        }
+    return bones;
+}
+
+// The leaf bones of a game rig: 68 bones after the 22 humanoid bones, 90 in all.
+inline const std::vector<FbxHumanoidBone>& FbxGameRigLeafBones()
+{
+    static const std::vector<FbxLeafChain> kChains = MakeFbxGameRigLeafChains();
+    static const std::vector<std::string> kNames = MakeFbxGameRigLeafNames(kChains);
+    static const std::vector<FbxHumanoidBone> kBones = MakeFbxGameRigLeafBones(kChains, kNames);
+    return kBones;
+}
+
 // How a written humanoid differs from another: its names, its rest pose, its unit and a turn baked into its hip.
 struct FbxHumanoid
 {
@@ -84,6 +157,11 @@ struct FbxHumanoid
     float ArmDropDegrees = 0.0f; // 0 is a T-pose; above 30 the rig import reads an A-pose
     float MetersPerUnit = 0.01f; // 0.01 for centimeters, 1 for meters
     float HipTiltDegrees = 0.0f; // the hip's rest turn about X; the hip's children turn back by the same angle
+    // False: the walk keys its three swings and the stride. True: the walk also turns every bone about each axis in
+    // kFbxDenseWalkKeys keys, as a clip exported at 30 frames a second keys a rig.
+    bool WalkKeysEveryBone = false;
+    // False: the 22 humanoid bones. True: also the leaf chains of a game rig (FbxGameRigLeafBones), 90 bones in all.
+    bool GameRigLeafBones = false;
 };
 
 // The skinned target: clavicle names, T-pose, centimeters, no hip turn.
@@ -97,17 +175,35 @@ inline constexpr float kFbxWalkShoulderSwingDegrees = 40.0f; // LeftShoulder abo
 inline constexpr float kFbxWalkUpperLegSwingDegrees = 30.0f; // LeftUpperLeg about X
 inline constexpr float kFbxWalkSpineSwingDegrees = 15.0f;    // Spine about X
 inline constexpr float kFbxWalkStrideMeters = 0.5f;          // Hips along +Z over the whole walk
+// A walk that keys every bone: the keys of each curve, and the peak turn of each axis that has no swing.
+inline constexpr int kFbxDenseWalkKeys = 31;
+inline constexpr float kFbxDenseWalkTurnDegrees = 5.0f;
+
+// The row of `bone`: the 22 humanoid bones first, then the leaf bones of a game rig.
+inline const FbxHumanoidBone& FbxHumanoidBoneRow(int bone)
+{
+    const std::size_t humanoid = FbxHumanoidBones().size();
+    const auto row = static_cast<std::size_t>(bone);
+    return row < humanoid ? FbxHumanoidBones()[row] : FbxGameRigLeafBones()[row - humanoid];
+}
+
+// The bones that `humanoid` writes.
+inline int FbxHumanoidBoneCount(const FbxHumanoid& humanoid)
+{
+    const std::size_t leaves = humanoid.GameRigLeafBones ? FbxGameRigLeafBones().size() : 0u;
+    return static_cast<int>(FbxHumanoidBones().size() + leaves);
+}
 
 inline const char* FbxHumanoidBoneName(FbxBoneNaming naming, int bone)
 {
-    const FbxHumanoidBone& row = FbxHumanoidBones()[static_cast<std::size_t>(bone)];
+    const FbxHumanoidBone& row = FbxHumanoidBoneRow(bone);
     return naming == FbxBoneNaming::Canonical ? row.CanonicalName : row.ClavicleName;
 }
 
 // The bone's offset from its parent at rest, in meters: an A-pose turns the lower arm and the hand down.
 inline Mathematics::Vector3 FbxHumanoidRestOffset(const FbxHumanoid& humanoid, int bone)
 {
-    const FbxHumanoidBone& row = FbxHumanoidBones()[static_cast<std::size_t>(bone)];
+    const FbxHumanoidBone& row = FbxHumanoidBoneRow(bone);
     if (!row.DropsInAPose)
         return row.Offset;
     const float drop = Mathematics::ToRadians(humanoid.ArmDropDegrees);
@@ -118,7 +214,7 @@ inline Mathematics::Vector3 FbxHumanoidRestOffset(const FbxHumanoid& humanoid, i
 inline Mathematics::Vector3 FbxHumanoidRestPosition(const FbxHumanoid& humanoid, int bone)
 {
     Mathematics::Vector3 position(0.0f, 0.0f, 0.0f);
-    for (int at = bone; at >= 0; at = FbxHumanoidBones()[static_cast<std::size_t>(at)].Parent)
+    for (int at = bone; at >= 0; at = FbxHumanoidBoneRow(at).Parent)
         position = position + FbxHumanoidRestOffset(humanoid, at);
     return position;
 }
@@ -164,7 +260,7 @@ inline float RestTiltDegrees(const FbxHumanoid& humanoid, int bone)
 {
     if (bone == kFbxHips)
         return humanoid.HipTiltDegrees;
-    if (FbxHumanoidBones()[static_cast<std::size_t>(bone)].Parent == kFbxHips)
+    if (FbxHumanoidBoneRow(bone).Parent == kFbxHips)
         return -humanoid.HipTiltDegrees;
     return 0.0f;
 }
@@ -174,7 +270,7 @@ inline float RestTiltDegrees(const FbxHumanoid& humanoid, int bone)
 inline Mathematics::Vector3 LocalTranslation(const FbxHumanoid& humanoid, int bone)
 {
     const Mathematics::Vector3 offset = FbxHumanoidRestOffset(humanoid, bone) * (1.0f / humanoid.MetersPerUnit);
-    if (FbxHumanoidBones()[static_cast<std::size_t>(bone)].Parent != kFbxHips)
+    if (FbxHumanoidBoneRow(bone).Parent != kFbxHips)
         return offset;
     const float turn = Mathematics::ToRadians(-humanoid.HipTiltDegrees);
     return Mathematics::Vector3(offset.x, offset.y * std::cos(turn) - offset.z * std::sin(turn),
@@ -183,7 +279,7 @@ inline Mathematics::Vector3 LocalTranslation(const FbxHumanoid& humanoid, int bo
 
 inline void AppendBones(std::string& objects, std::string& connections, const FbxHumanoid& humanoid)
 {
-    for (int bone = 0; bone < static_cast<int>(FbxHumanoidBones().size()); ++bone)
+    for (int bone = 0; bone < FbxHumanoidBoneCount(humanoid); ++bone)
     {
         const long long model = BoneModelId(bone);
         const Mathematics::Vector3 translation = LocalTranslation(humanoid, bone);
@@ -194,7 +290,7 @@ inline void AppendBones(std::string& objects, std::string& connections, const Fb
                                "\t\t}}\n\t}}\n",
                                model + 1, model, FbxHumanoidBoneName(humanoid.Naming, bone), translation.x, translation.y, translation.z,
                                RestTiltDegrees(humanoid, bone));
-        const int parent = FbxHumanoidBones()[static_cast<std::size_t>(bone)].Parent;
+        const int parent = FbxHumanoidBoneRow(bone).Parent;
         connections += std::format("\tC: \"OO\",{},{}\n\tC: \"OO\",{},{}\n", model, parent < 0 ? 0 : BoneModelId(parent),
                                    model + 1, model);
     }
@@ -210,10 +306,10 @@ inline std::string ListText(const std::string& values, std::size_t count)
 // mesh (at the origin) into that bone: the inverse of the link.
 inline void AppendSkin(std::string& objects, std::string& connections, const FbxHumanoid& humanoid)
 {
-    const auto& bones = FbxHumanoidBones();
+    const int boneCount = FbxHumanoidBoneCount(humanoid);
     std::string vertices;
     std::string polygons;
-    for (int bone = 0; bone < static_cast<int>(bones.size()); ++bone)
+    for (int bone = 0; bone < boneCount; ++bone)
     {
         const Mathematics::Vector3 position = FbxHumanoidRestPosition(humanoid, bone) * (1.0f / humanoid.MetersPerUnit);
         const float side = kTriangleSide / humanoid.MetersPerUnit;
@@ -226,20 +322,21 @@ inline void AppendSkin(std::string& objects, std::string& connections, const Fbx
                            "\t\tPolygonVertexIndex: {}\n\t\tGeometryVersion: 124\n\t}}\n"
                            "\tModel: {}, \"Model::Body\", \"Mesh\" {{\n\t\tVersion: 232\n\t}}\n"
                            "\tDeformer: {}, \"Deformer::Skin\", \"Skin\" {{\n\t\tVersion: 101\n\t}}\n",
-                           kMeshModelId + 1, ListText(vertices, bones.size() * 9u), ListText(polygons, bones.size() * 3u),
+                           kMeshModelId + 1, ListText(vertices, static_cast<std::size_t>(boneCount) * 9u),
+                           ListText(polygons, static_cast<std::size_t>(boneCount) * 3u),
                            kMeshModelId, kSkinId);
     connections += std::format("\tC: \"OO\",{},0\n\tC: \"OO\",{},{}\n\tC: \"OO\",{},{}\n", kMeshModelId,
                                kMeshModelId + 1, kMeshModelId, kSkinId, kMeshModelId + 1);
 
-    for (int bone = 0; bone < static_cast<int>(bones.size()); ++bone)
+    for (int bone = 0; bone < boneCount; ++bone)
     {
-        const bool hasParent = bones[static_cast<std::size_t>(bone)].Parent >= 0;
+        const bool hasParent = FbxHumanoidBoneRow(bone).Parent >= 0;
         std::string indexes = std::format("{},{},{}", 3 * bone, 3 * bone + 1, 3 * bone + 2);
         std::string weights = std::format("1,1,{}", hasParent ? 1.0f - kParentShare : 1.0f);
         std::size_t count = 3;
-        for (int child = 0; child < static_cast<int>(bones.size()); ++child)
+        for (int child = 0; child < boneCount; ++child)
         {
-            if (bones[static_cast<std::size_t>(child)].Parent != bone)
+            if (FbxHumanoidBoneRow(child).Parent != bone)
                 continue;
             indexes += std::format(",{}", 3 * child + 2);
             weights += std::format(",{}", kParentShare);
@@ -264,19 +361,45 @@ inline void AppendSkin(std::string& objects, std::string& connections, const Fbx
     }
 }
 
+// One curve of `keyCount` keys on `axis` of `curveNode`: `times` in ticks and `values`, each a comma-separated list.
+inline void AppendCurveKeys(std::string& objects, std::string& connections, long long& nextId, long long curveNode,
+                            char axis, float rest, int keyCount, const std::string& times, const std::string& values)
+{
+    const long long curve = nextId++;
+    objects += std::format("\tAnimationCurve: {}, \"AnimCurve::\", \"\" {{\n\t\tDefault: {}\n\t\tKeyVer: 4000\n"
+                           "\t\tKeyTime: *{} {{ a: {} }}\n\t\tKeyValueFloat: *{} {{ a: {} }}\n"
+                           "\t\tKeyAttrFlags: *1 {{ a: 24840 }}\n\t\tKeyAttrDataFloat: *4 {{ a: 0,0,0,0 }}\n"
+                           "\t\tKeyAttrRefCount: *1 {{ a: {} }}\n\t}}\n",
+                           curve, rest, keyCount, times, keyCount, values, keyCount);
+    connections += std::format("\tC: \"OP\",{},{}, \"d|{}\"\n", curve, curveNode, axis);
+}
+
 // One curve of three keys: rest at 0, rest + peak at half the walk, and `endValue` at the end.
 inline void AppendCurve(std::string& objects, std::string& connections, long long& nextId, long long curveNode,
                         char axis, float rest, float peak, float endValue)
 {
-    const long long curve = nextId++;
     const long long half = kTicksPerSecond / 2;
     const long long end = static_cast<long long>(kFbxWalkSeconds) * kTicksPerSecond;
-    objects += std::format("\tAnimationCurve: {}, \"AnimCurve::\", \"\" {{\n\t\tDefault: {}\n\t\tKeyVer: 4000\n"
-                           "\t\tKeyTime: *3 {{ a: 0,{},{} }}\n\t\tKeyValueFloat: *3 {{ a: {},{},{} }}\n"
-                           "\t\tKeyAttrFlags: *1 {{ a: 24840 }}\n\t\tKeyAttrDataFloat: *4 {{ a: 0,0,0,0 }}\n"
-                           "\t\tKeyAttrRefCount: *1 {{ a: 3 }}\n\t}}\n",
-                           curve, rest, half, end, rest, rest + peak, endValue);
-    connections += std::format("\tC: \"OP\",{},{}, \"d|{}\"\n", curve, curveNode, axis);
+    AppendCurveKeys(objects, connections, nextId, curveNode, axis, rest, 3, std::format("0,{},{}", half, end),
+                    std::format("{},{},{}", rest, rest + peak, endValue));
+}
+
+// One curve of kFbxDenseWalkKeys keys spaced evenly over the walk: rest + peak * sin(180 degrees * t / length), so rest
+// at the ends and rest + peak at half the walk.
+inline void AppendDenseCurve(std::string& objects, std::string& connections, long long& nextId, long long curveNode,
+                             char axis, float rest, float peak)
+{
+    const long long end = static_cast<long long>(kFbxWalkSeconds) * kTicksPerSecond;
+    std::string times;
+    std::string values;
+    for (int key = 0; key < kFbxDenseWalkKeys; ++key)
+    {
+        const float share = static_cast<float>(key) / static_cast<float>(kFbxDenseWalkKeys - 1);
+        const char* separator = key == 0 ? "" : ",";
+        times += std::format("{}{}", separator, end * key / (kFbxDenseWalkKeys - 1));
+        values += std::format("{}{}", separator, rest + peak * std::sin(Mathematics::ToRadians(180.0f * share)));
+    }
+    AppendCurveKeys(objects, connections, nextId, curveNode, axis, rest, kFbxDenseWalkKeys, times, values);
 }
 
 inline long long AppendCurveNode(std::string& objects, std::string& connections, long long& nextId, int bone,
@@ -314,14 +437,34 @@ inline void AppendWalk(std::string& objects, std::string& connections, const Fbx
     const Swing swings[] = {{kFbxLeftShoulder, 'Z', kFbxWalkShoulderSwingDegrees},
                             {kFbxLeftUpperLeg, 'X', kFbxWalkUpperLegSwingDegrees},
                             {kFbxSpine, 'X', kFbxWalkSpineSwingDegrees}};
-    for (const Swing& swing : swings)
+    if (humanoid.WalkKeysEveryBone)
     {
-        const float rest = RestTiltDegrees(humanoid, swing.Bone);
-        const Mathematics::Vector3 restRotation(rest, 0.0f, 0.0f);
-        const long long node =
-            AppendCurveNode(objects, connections, nextId, swing.Bone, "Lcl Rotation", "R", restRotation);
-        const float axisRest = swing.Axis == 'X' ? rest : 0.0f;
-        AppendCurve(objects, connections, nextId, node, swing.Axis, axisRest, swing.PeakDegrees, axisRest);
+        for (int bone = 0; bone < FbxHumanoidBoneCount(humanoid); ++bone)
+        {
+            const float rest = RestTiltDegrees(humanoid, bone);
+            const long long node = AppendCurveNode(objects, connections, nextId, bone, "Lcl Rotation", "R",
+                                                   Mathematics::Vector3(rest, 0.0f, 0.0f));
+            for (const char axis : {'X', 'Y', 'Z'})
+            {
+                float peak = kFbxDenseWalkTurnDegrees;
+                for (const Swing& swing : swings)
+                    if (swing.Bone == bone && swing.Axis == axis)
+                        peak = swing.PeakDegrees;
+                AppendDenseCurve(objects, connections, nextId, node, axis, axis == 'X' ? rest : 0.0f, peak);
+            }
+        }
+    }
+    else
+    {
+        for (const Swing& swing : swings)
+        {
+            const float rest = RestTiltDegrees(humanoid, swing.Bone);
+            const Mathematics::Vector3 restRotation(rest, 0.0f, 0.0f);
+            const long long node =
+                AppendCurveNode(objects, connections, nextId, swing.Bone, "Lcl Rotation", "R", restRotation);
+            const float axisRest = swing.Axis == 'X' ? rest : 0.0f;
+            AppendCurve(objects, connections, nextId, node, swing.Axis, axisRest, swing.PeakDegrees, axisRest);
+        }
     }
     const Mathematics::Vector3 hips = LocalTranslation(humanoid, kFbxHips);
     const long long hipNode = AppendCurveNode(objects, connections, nextId, kFbxHips, "Lcl Translation", "T", hips);
@@ -360,6 +503,13 @@ inline Vector<uint8> SkinnedHumanoidFbx(const FbxHumanoid& humanoid)
 inline Vector<uint8> WalkingHumanoidFbx(const FbxHumanoid& humanoid)
 {
     return FbxText::Document(humanoid, false, true);
+}
+
+// The humanoid's skeleton, one mesh skinned to every bone, and the stack "Walk": a character that plays a clip of its
+// own rig.
+inline Vector<uint8> SkinnedWalkingHumanoidFbx(const FbxHumanoid& humanoid)
+{
+    return FbxText::Document(humanoid, true, true);
 }
 
 // Six counter-clockwise quad faces of [-1, +1]^3 in right-handed source coordinates with explicit

@@ -21,19 +21,28 @@
 #include <string>
 #include <vector>
 
+#include "Components/Name.h"
 #include "Components/Terrain/Terrain.h"
+#include "Components/Terrain/TerrainModifierBlend.h"
 #include "Components/Terrain/TerrainModifierEffects.h"
 #include "Components/Terrain/TerrainModifierVolume.h"
+#include "Core/Application.h"
+#include "Core/Engine.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h"
 #include "ECS/World.h"
+#include "../TerrainModifierSystemTestAccess.h"
+#include "EditorChangeNotifications.h"
 #include "InspectorRegistry.h"
+#include "Terrain/TerrainModifier/TerrainModifierInspectors.h"
 #include "Terrain/TerrainVolumeNotices.h"
+#include "TerrainECS/FlattenWall/FlattenWall.h"
 #include "TerrainECS/TerrainGpuBake.h"
 #include "TerrainECS/TerrainService.h"
 #include "UI/Controls/InspectorNotice.h"
 #include "UI/Controls/Label.h"
 #include "UI/UIElement.h"
+#include "UndoRedo/UndoRedoService.h"
 
 using GameEngine::Label;
 using GameEngine::UIElement;
@@ -482,4 +491,213 @@ TEST_F(TerrainSlowEditNotice, TheNoticeFollowsANewBakeDecisionWithoutARebuild)
     Decide(Reason::None, m_Volume);
     RunRefresh();
     EXPECT_EQ(WarningCountIn(host), 0u);
+}
+
+namespace
+{
+using GameEngine::TerrainECS::FlattenWall;
+
+// A tiled terrain entity and two flatten volumes, with the Inspector's sections registered. The test writes the
+// terrain's walls as TerrainModifierSystem does (StoreFlattenWalls), which moves the revision on.
+class TerrainFlattenWallNotice : public ::testing::Test
+{
+protected:
+    static void SetUpTestSuite()
+    {
+        GameEngine::EngineCore& engine = GameEngine::EngineCore::GetInstance();
+        if (engine.IsInitialized())
+            return;
+        GameEngine::ApplicationConfig config{};
+        config.AssetDirectory = ".";
+        config.WorkspaceDirectory = ".";
+        config.EnableEditor = true;
+        ASSERT_TRUE(engine.Initialize(config));
+    }
+
+    void SetUp() override
+    {
+        GameEngine::RegisterTerrainModifierInspectors();
+        m_OwnsService = !TerrainECS::TerrainService::IsInitialized();
+        if (m_OwnsService)
+            TerrainECS::TerrainService::Initialize();
+        TerrainECS::TiledTerrainConfig config{};
+        config.WorldSizeX = 1024.0f;
+        config.WorldSizeZ = 1024.0f;
+        m_Handle = TerrainECS::TerrainService::Get().CreateTiledTerrain(config);
+        Components::Terrain terrain{};
+        terrain.TiledTerrainHandle = m_Handle.Index;
+        terrain.TiledTerrainGeneration = m_Handle.Generation;
+        m_World.Create(terrain);
+        m_DeepBed = MakeFlattenCorridor();
+        m_ShallowBed = MakeFlattenCorridor();
+    }
+
+    void TearDown() override
+    {
+        TerrainECS::TerrainService::Get().DestroyTiledTerrain(m_Handle);
+        if (m_OwnsService)
+            TerrainECS::TerrainService::Shutdown();
+    }
+
+    GameEngine::ECS::EntityHandle MakeFlattenCorridor()
+    {
+        Components::TerrainModifierVolume volume{};
+        volume.Shape = Components::TerrainVolumeShape::SplinePath;
+        volume.Falloff = 9.0f;
+        Components::TerrainFlattenEffect flatten{};
+        flatten.Blend = Components::TerrainModifierBlend::Min;
+        return m_World.Create(volume, flatten).GetHandle();
+    }
+
+    // The wall of the fixture's river bed: 346 m deep with a 9 m falloff.
+    static FlattenWall DeepCut(GameEngine::ECS::EntityHandle volume)
+    {
+        FlattenWall wall;
+        wall.Volume = volume;
+        wall.SplineShape = true;
+        wall.DropMeters = 346.0f;
+        wall.RampMeters = 9.0f;
+        wall.SlopeDegrees = 89.0f;
+        wall.GroundMeters = 380.0f;
+        wall.FalloffNeededMeters = 140.0f;
+        return wall;
+    }
+
+    void Measure(std::vector<FlattenWall> walls)
+    {
+        TerrainECS::TerrainModifierSystemTestAccess::StoreFlattenWalls(*TerrainECS::TerrainService::Get().GetTiledTerrainData(m_Handle), std::move(walls));
+    }
+
+    // The Flatten section of `volume`, built under `host` as the Inspector builds it; with `selection`, as it builds
+    // the section of several selected entities whose first is `volume`.
+    void Inspect(UIElement& host, GameEngine::ECS::EntityHandle volume,
+                 std::vector<GameEngine::ECS::EntityHandle> selection = {})
+    {
+        GameEngine::InspectorFn* inspector =
+            GameEngine::InspectorRegistry::Get().TryGetComponentInspector<Components::TerrainFlattenEffect>();
+        ASSERT_NE(inspector, nullptr);
+        GameEngine::InspectorContext ctx;
+        ctx.Parent = &host;
+        ctx.World = &m_World;
+        ctx.Entity = volume;
+        ctx.Entities = std::move(selection);
+        ctx.ChangeNotifications = &m_Notifications;
+        ctx.Undo = &m_Undo;
+        ctx.SimulationRefreshCallbacks = &m_Refresh;
+        (*inspector)(ctx);
+    }
+
+    void RunRefresh()
+    {
+        for (auto& callback : m_Refresh)
+            callback();
+    }
+
+    // The shown notices under `host` that hold the wall's words.
+    static std::size_t WallWarningsIn(const UIElement& host)
+    {
+        std::size_t count = 0;
+        auto visit = [&count](const UIElement& element)
+        {
+            if (dynamic_cast<const GameEngine::EditorUI::InspectorNotice*>(&element) && !element.HasClass("hidden") &&
+                Contains(AllTextIn(element), "cannot draw cleanly"))
+                ++count;
+        };
+        ForEachDescendant(host, visit);
+        return count;
+    }
+
+    World m_World{nullptr};
+    GameEngine::ECS::EntityHandle m_DeepBed{};
+    GameEngine::ECS::EntityHandle m_ShallowBed{};
+    GameEngine::Editor::EditorChangeNotifications m_Notifications;
+    GameEngine::Editor::UndoRedoService m_Undo;
+    std::vector<std::function<void()>> m_Refresh;
+
+private:
+    bool m_OwnsService = false;
+    TerrainECS::TiledTerrainHandle m_Handle{};
+};
+} // namespace
+
+// The Flatten section of a deep cut warns with the wall's numbers and the fix, as a warning; the section of a shallow
+// bed, which the terrain reports no wall for, shows none.
+TEST_F(TerrainFlattenWallNotice, TheFlattenSectionWarnsOfADeepCutAndNotOfAShallowBed)
+{
+    Measure({DeepCut(m_DeepBed)});
+    UIElement deep;
+    Inspect(deep, m_DeepBed);
+    ASSERT_EQ(WallWarningsIn(deep), 1u);
+    std::string expected = GameEngine::TerrainECS::DescribeFlattenWall(DeepCut(m_DeepBed));
+    for (auto& c : expected)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    EXPECT_TRUE(Contains(AllTextIn(deep), expected.c_str())) << AllTextIn(deep);
+    bool warning = false;
+    auto findKind = [&warning](const UIElement& element)
+    {
+        if (dynamic_cast<const GameEngine::EditorUI::InspectorNotice*>(&element) && !element.HasClass("hidden"))
+            warning = warning || element.HasClass("inspector-notice-warning");
+    };
+    ForEachDescendant(deep, findKind);
+    EXPECT_TRUE(warning) << "a wall the terrain cannot draw is a warning";
+
+    UIElement shallow;
+    Inspect(shallow, m_ShallowBed);
+    EXPECT_EQ(WallWarningsIn(shallow), 0u);
+}
+
+// The warning follows each new measure with no rebuild of the Inspector: the user drags the volume's Falloff wide
+// enough, the next measure finds no wall, and the warning goes.
+TEST_F(TerrainFlattenWallNotice, TheWarningFollowsANewMeasureWithoutARebuild)
+{
+    UIElement host;
+    Inspect(host, m_DeepBed);
+    EXPECT_EQ(WallWarningsIn(host), 0u);
+
+    Measure({DeepCut(m_DeepBed)});
+    RunRefresh();
+    EXPECT_EQ(WallWarningsIn(host), 1u) << "the warning waits for a rebuild";
+
+    Measure({});
+    RunRefresh();
+    EXPECT_EQ(WallWarningsIn(host), 0u);
+}
+
+// With several volumes selected, the section edits each of them, so the notice gives each wall on a line of its own
+// after its volume's name: each named Falloff is that volume's own. The first wall is in full, the next by its Falloff.
+TEST_F(TerrainFlattenWallNotice, SeveralSelectedVolumesEachShowTheirOwnWallByName)
+{
+    m_World.AddComponentImmediate(m_DeepBed, Components::MakeName("Deep Bed"));
+    m_World.AddComponentImmediate(m_ShallowBed, Components::MakeName("Shallow Bed"));
+    FlattenWall shallow = DeepCut(m_ShallowBed);
+    shallow.FalloffNeededMeters = 60.0f;
+    Measure({DeepCut(m_DeepBed), shallow});
+    UIElement host;
+    Inspect(host, m_DeepBed, {m_DeepBed, m_ShallowBed});
+    ASSERT_EQ(WallWarningsIn(host), 1u);
+    const std::string text = AllTextIn(host);
+    EXPECT_TRUE(Contains(text, "deep bed: set falloff to 140 m to remove this wall. this corridor cuts 346 m")) << text;
+    EXPECT_TRUE(Contains(text, "\nshallow bed: set falloff to 60 m to remove this wall.\n")) << text;
+    EXPECT_EQ(text.find("cannot draw cleanly"), text.rfind("cannot draw cleanly")) << "the cause is given twice: " << text;
+}
+
+// A selection of many walled volumes names four of them and counts the rest, so the notice stays short.
+TEST_F(TerrainFlattenWallNotice, ASelectionOfManyWalledVolumesNamesFourAndCountsTheRest)
+{
+    std::vector<GameEngine::ECS::EntityHandle> beds{m_DeepBed, m_ShallowBed};
+    while (beds.size() < 6)
+        beds.push_back(MakeFlattenCorridor());
+    std::vector<FlattenWall> walls;
+    for (std::size_t index = 0; index < beds.size(); ++index)
+    {
+        m_World.AddComponentImmediate(beds[index], Components::MakeName("Bed " + std::to_string(index + 1)));
+        walls.push_back(DeepCut(beds[index]));
+    }
+    Measure(std::move(walls));
+    UIElement host;
+    Inspect(host, m_DeepBed, beds);
+    const std::string text = AllTextIn(host);
+    EXPECT_TRUE(Contains(text, "bed 4: set falloff")) << text;
+    EXPECT_FALSE(Contains(text, "bed 5:")) << text;
+    EXPECT_TRUE(Contains(text, "and 2 more selected volumes make walls.")) << text;
 }

@@ -38,20 +38,22 @@ constexpr const char* kColorTooltip =
     "the moon's at night. Turned off, the light keeps the color you give it. Without a custom illuminance "
     "curve the sky always sets the color, because the color is what carries the dimming and the night.";
 constexpr const char* kCustomCurveTooltip =
-    "Off: the sun light's own Intensity is the sun's illuminance with the sun overhead, and the sky dims it "
-    "over the day through the light's color. On: the sky writes the light's Intensity from the curve below, "
-    "in lux over the day, and the color becomes your choice.";
+    "Off: the sun light's own Intensity is the sun's illuminance with the sun overhead on a Crisp day, "
+    "and the sky dims it over the day and for haze through the light's color. On: the sky writes the "
+    "light's Intensity from the Crisp-day curve below, dimmed for hazier presets, and the color becomes "
+    "your choice.";
 constexpr const char* kNoLinkTooltip =
     "No directional light is linked, so there is no light to drive. Set Sun Light to a directional light to use "
     "this.";
 constexpr const char* kNotDrivingTooltip =
     "Link a directional light with no parent in Sun Light and turn on Sky drives sun light to use this.";
 constexpr const char* kCurveTooltip =
-    "The sun's illuminance on a surface facing it, in lux, over the day. The sky writes it into the sun "
-    "light. Below the horizon the moon takes over; set Moonlight for the night.";
+    "The sun's Crisp-day illuminance on a surface facing it, in lux, over the day. The sky dims it for "
+    "hazier presets and writes it into the sun light. Below the horizon the moon takes over; set Moonlight "
+    "for the night.";
 constexpr const char* kReplaceTooltip =
-    "Replace this curve with what the physical model delivers for the current sun path and date, for a "
-    "clear sun of 100 000 lx: the gray line behind the curve. Undo restores your curve.";
+    "Replace this curve with what the physical model delivers on a Crisp day for the current sun path and "
+    "date, for a clear sun of 100 000 lx: the gray line behind the curve. Undo restores your curve.";
 constexpr const char* kMoonlightTooltip =
     "The moon's illuminance on a surface facing it, in lux, with a full moon high in the sky. It sets the "
     "brightness of the sky-driven directional light at night, the moonlit sky and the moon's disk. The "
@@ -92,7 +94,8 @@ struct CurveReference
             return;
         Shown = inputs;
         HasShown = true;
-        Graph->SetReferenceLine(SunDrive::PhysicalCurveSamples(sky, Components::kClearNoonSunIlluminanceLux));
+        Graph->SetReferenceLine(
+            SunDrive::PhysicalCurveSamples(SunDrive::ClearDaySky(sky), Components::kClearNoonSunIlluminanceLux));
         Graph->SetShadedSpans(MoonSpans(sky));
     }
 };

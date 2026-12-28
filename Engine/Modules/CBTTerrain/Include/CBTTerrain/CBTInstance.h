@@ -66,18 +66,15 @@ struct CBTClassifyDesc
     // launches no vertex workgroups. First use always initializes the root geometry.
     uint32_t GateVertexEval = 0u;
 
-    // Near-field force-split occupancy gate A/B (round-8e saturation-deadlock fix). 1 (default) =
-    // under pool pressure, stop force-splitting invisible near-plane/behind-eye grazing geometry so
-    // the pool never pins at 100% and a static-camera edit / TargetPixelError change can re-tessellate;
-    // 0 = the pre-slice unconditional near-plane force-split (the fails-before behavior). CBTUpdateSystem
-    // drives it from GE_CBT_NEARFIELD_GATE so the fix can be A/B'd — and disabled — on the same build.
+    // Near-field force-split occupancy gate. 1 (default) = under pool pressure, stop force-splitting invisible
+    // near-plane/behind-eye grazing geometry, so the pool never pins at 100% and a static-camera edit or
+    // TargetPixelError change can re-tessellate. 0 = split it always: only the drain probe test asks for it.
     uint32_t NearFieldGate = 1u;
 
     // Planar pool-pressure scale. 1 (default) = a planar view whose visible field exceeds the pool
     // has its split/merge thresholds scaled up until the pool holds it with headroom (Kernel_Reset
-    // steps the scale; Kernel_Classify applies it). 0 holds the scale at 1x. This is an A/B arm for
-    // the two oracles that characterise the pinned regime (CBTUpdateSystem drives it from
-    // GE_CBT_POOL_PRESSURE for the same purpose on a live build); it is not a setting.
+    // steps the scale; Kernel_Classify applies it). 0 holds the scale at 1x: only the tests that
+    // characterise the pinned regime ask for it.
     uint32_t PoolPressure = 1u;
 
     // The rest rule (CBTLayout.h kSettle*), set per recorded update by CBTRenderFeature::RestSettle. kSettleMoved keeps
@@ -394,13 +391,14 @@ class CBTInstance
     void DispatchDirect(Rendering::CommandList& cl, CBTKernel kernel,
                         const CBTPushConstants& pc, uint32_t groupsX);
     // `dispatchSlot` selects which uvec3 of the indirect-dispatch buffer supplies the group count:
-    // kDispatchSlotStage for the stage width PrepareIndirect just wrote, kDispatchSlotLive for the
-    // frame's live-set width Reset seeded.
+    // kDispatchSlotStage for the current stage, kDispatchSlotLive for the live set at Reset,
+    // kDispatchSlotModified for the vertices that need evaluation.
     void DispatchIndirectKernel(Rendering::CommandList& cl, CBTKernel kernel,
                                 const CBTPushConstants& pc, uint32_t dispatchSlot);
     void PrepareIndirect(Rendering::CommandList& cl, CBTPushConstants pc, uint32_t counterSlot);
     void RecordDataBarrier(Rendering::CommandList& cl);
-    void RecordReduce(Rendering::CommandList& cl, const CBTPushConstants& pc);
+    void RecordReduce(Rendering::CommandList& cl, const CBTPushConstants& pc,
+                      Rendering::ResourceState nextDispatchUse = Rendering::ResourceState::UnorderedAccess);
     // The planar split: rebuilds the height-range pyramid from this frame's height texture, with the
     // ranges of the chain levels when the chain holds the texture's lattice, level by level: every block
     // when another texture is bound, the chain's ranges came or went, or any height may have changed
@@ -421,12 +419,11 @@ class CBTInstance
                                 const CBTFrameParams& params, CBTPushConstants pc, uint32_t frameCounter,
                                 bool forced, bool edited);
     void EnsureDispatchUAV(Rendering::CommandList& cl);
-    void EnsureDispatchIndirect(Rendering::CommandList& cl);
+    void PublishDispatch(Rendering::CommandList& cl, Rendering::ResourceState nextUse);
 
     Rendering::IDevice* m_Device = nullptr;
     const CBTKernelSet* m_KernelSet = nullptr;
     CBTResources m_Resources;
-    std::vector<Rendering::ResourceBarrier> m_DataBarriers;
     uint32_t m_PoolSize = 0;
     // Tracks the indirect-dispatch buffer state so the UAV<->IndirectArgs
     // transitions around DispatchIndirect derive the right stage/access masks.

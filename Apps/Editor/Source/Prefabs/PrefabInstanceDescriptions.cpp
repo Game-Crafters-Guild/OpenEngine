@@ -5,9 +5,9 @@
 #include "UndoRedo/UndoRedoService.h"
 
 #include "ECS/Component/ComponentFieldRegistry.h"
+#include "ECS/Component/SceneKeys.h"
 #include "ECS/Entity.h"
 #include "Scene/SceneSchemaRegistry.h"
-#include "Types/StringUtils.h"
 
 #include <algorithm>
 #include <memory>
@@ -21,12 +21,6 @@ namespace GameEngine::Editor
 
 // The name of the records command. The step it joins keeps the name of the edit.
 static constexpr const char* kKeepOverridesLabel = "Keep prefab overrides";
-
-static uint64 NewestUndoStep(const UndoRedoService* undo)
-{
-    const std::size_t count = undo ? undo->GetUndoCount() : 0;
-    return count > 0 ? undo->GetUndoEntryIdAt(count - 1) : 0;
-}
 
 const Scene::PrefabInstanceEntity* DescribedPrefabInstance::Find(ECS::EntityHandle entity) const
 {
@@ -98,9 +92,11 @@ void PrefabInstanceDescriptions::Forget(ECS::World& world, ECS::EntityHandle ent
 void PrefabInstanceDescriptions::ResetForWorld(const ECS::World& world)
 {
     const ECS::EntityHandleRun run = world.GetEntityHandleRun();
-    if (m_WorldRun == run)
+    const uint64 namesRevision = ECS::ComponentFieldRegistry::GetNamesRevision();
+    if (m_WorldRun == run && m_NamesRevision == namesRevision)
         return;
     m_WorldRun = run;
+    m_NamesRevision = namesRevision;
     m_Instances.clear();
 }
 
@@ -131,7 +127,7 @@ void PrefabInstanceDescriptions::RecordOverridesBeforeEdit(EditorChangeNotificat
     const bool inCompound = m_Undo && m_Undo->HasOpenCompound();
     const std::optional<uint64> editEntry = m_Undo ? m_Undo->GetAnnouncedEditEntryId() : std::nullopt;
     if (editEntry && !inCompound &&
-        (*editEntry == 0 || *editEntry != NewestUndoStep(m_Undo) || !m_Undo->CanJoinTop()))
+        (*editEntry == 0 || *editEntry != m_Undo->GetNewestStepId() || !m_Undo->CanJoinTop()))
         return;
     const auto found = m_Instances.find(root);
     if (found == m_Instances.end() || !found->second)
@@ -165,17 +161,8 @@ void PrefabInstanceDescriptions::OnWorldStructureChanged(
 
 std::string_view InspectorFieldForSceneKey(ECS::ComponentTypeId typeId, std::string_view key)
 {
-    std::string_view arrayField;
-    for (const ECS::FieldInfo& field : ECS::ComponentFieldRegistry::Get(typeId))
-    {
-        if (EqualsIgnoreCase(key, field.Name))
-            return field.Name;
-        const bool indexFollows = key.size() > field.Name.size() && StartsWithIgnoreCase(key, field.Name) &&
-                                  key[field.Name.size()] >= '0' && key[field.Name.size()] <= '9';
-        if (indexFollows && field.Name.size() > arrayField.size())
-            arrayField = field.Name;
-    }
-    return arrayField.empty() ? key : arrayField;
+    const ECS::FieldInfo* const field = ECS::FieldOfSceneKey(key, ECS::ComponentFieldRegistry::Get(typeId));
+    return field ? field->Name : key;
 }
 
 } // namespace GameEngine::Editor

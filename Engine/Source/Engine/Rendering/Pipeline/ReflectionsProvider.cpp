@@ -75,15 +75,7 @@ Rendering::MaterialKeyword ReflectionsProvider::WorldPassKeyword(ViewDeclare& d)
     const uint32_t colorSamples = d.Frame.Graph().ResourceDesc(colorTarget.Id).SampleCount;
     if (colorSamples != kSliceSampleCount)
     {
-        static bool warnedOnce = false;
-        if (!warnedOnce)
-        {
-            warnedOnce = true;
-            LOG_WARNING("SSSR: view {} renders the world color at {}x MSAA but the SSR G-buffer "
-                        "is single-sample — SSSR is disabled for this view. Disable MSAA or "
-                        "disable SSSR to resolve.",
-                        static_cast<uint32_t>(d.View.id), colorSamples);
-        }
+        d.Services.Spine().UndrawnEffects().ReportMultisampledReflections(colorSamples);
         return Rendering::MaterialKeyword::None;
     }
     return Rendering::MaterialKeyword::SSSRNormalRoughness;
@@ -102,19 +94,72 @@ Rendering::MaterialKeyword ReflectionsProvider::ContributeWorldPassTargets(
 
     const auto settings =
         d.Services.GetEffectivePostProcessSettings(d.View.id, d.View.worldId);
-    if (!settings.IsSSSRActive() && !normalTarget.IsValid())
+    const bool sssrActive = settings.IsSSSRActive();
+    if (!sssrActive && !normalTarget.IsValid())
         return Rendering::MaterialKeyword::None;
 
-    // A consumer-owned normal target wins over the blueprint's: the SSR node,
-    // when active, reads whichever texture the *Written publish names, so both
-    // consumers see the same write.
+    const auto colorTarget = targets.Color.IsValid() ? targets.Color : targets.Resolve;
+    if (!colorTarget.IsValid())
+        return Rendering::MaterialKeyword::None;
+
+    const uint32_t colorSamples = d.Frame.Graph().ResourceDesc(colorTarget.Id).SampleCount;
+
+    // Path 1: multisampled view. SSR stays single-sample; a consumer-owned 1x
+    // normal target resolves from one transient MSAA slice with no specular
+    // targets and no *.Written publishes.
+    if (colorSamples != kSliceSampleCount)
+    {
+        if (sssrActive)
+            d.Services.Spine().UndrawnEffects().ReportMultisampledReflections(colorSamples);
+        if (!normalTarget.IsValid() || d.RenderWidth == 0 || d.RenderHeight == 0 ||
+            d.Frame.Graph().ResourceDesc(normalTarget.Id).SampleCount != kSliceSampleCount)
+            return Rendering::MaterialKeyword::None;
+        Rendering::TextureDesc multisampleDesc{};
+        multisampleDesc.width = d.RenderWidth;
+        multisampleDesc.height = d.RenderHeight;
+        multisampleDesc.mipLevels = 1;
+        multisampleDesc.arrayLayers = 1;
+        multisampleDesc.sampleCount = colorSamples;
+        multisampleDesc.usage = static_cast<uint32_t>(Rendering::TextureUsage::RenderTarget);
+        multisampleDesc.format = static_cast<uint32_t>(Rendering::TextureFormat::R16G16B16A16_FLOAT);
+        multisampleDesc.debugName = "SSSR.NormalRoughness.MS";
+        const auto normalMultisample =
+            d.Frame.CreateTexture(d.PassName("SSSR.NormalRoughness.MS").c_str(), multisampleDesc);
+        if (!normalMultisample.IsValid())
+            return Rendering::MaterialKeyword::None;
+
+        Rendering::RenderGraph::RGAttachmentOps normalAttachmentOps{};
+        normalAttachmentOps.Load = Rendering::RenderGraph::RGLoadOp::Clear;
+        normalAttachmentOps.Store = Rendering::RenderGraph::RGStoreOp::DontCare;
+        // .rg = oct(+Z view normal) = (0.5,0.5); .b = roughness 1; .a = metallic 0.
+        normalAttachmentOps.Clear.Color = ColorLinear(0.5f, 0.5f, 1.0f, 0.0f);
+        targets.AddExtraColor(kNormalRoughnessAttachment, normalMultisample, normalAttachmentOps, normalTarget);
+        return Rendering::MaterialKeyword::NormalRoughness;
+    }
+
+    // Path 2: single-sample view with SSR inactive and a consumer-owned normal
+    // target. Attach only location 1 (Store = Store); omit specular slices and
+    // *.Written signals.
+    if (!sssrActive)
+    {
+        if (d.Frame.Graph().ResourceDesc(normalTarget.Id).SampleCount != kSliceSampleCount)
+            return Rendering::MaterialKeyword::None;
+        Rendering::RenderGraph::RGAttachmentOps normalAttachmentOps{};
+        normalAttachmentOps.Load = Rendering::RenderGraph::RGLoadOp::Clear;
+        normalAttachmentOps.Store = Rendering::RenderGraph::RGStoreOp::Store;
+        normalAttachmentOps.Clear.Color = ColorLinear(0.5f, 0.5f, 1.0f, 0.0f);
+        targets.AddExtraColor(kNormalRoughnessAttachment, normalTarget, normalAttachmentOps);
+        return Rendering::MaterialKeyword::NormalRoughness;
+    }
+
+    // Path 3 — Single-sample view with SSR active: a consumer-owned normal
+    // target wins over the blueprint's so both SSR and DDGI see the same write.
     auto normalRoughness = normalTarget.IsValid() ? normalTarget : blueprintNormalRoughness;
 
     // The SSR G-buffer slices are engine internals: create them here when the
     // blueprint doesn't declare them (older project rendergraphs), so projects
     // never break when the engine grows a target. Published so the SSR node
-    // and later frames resolve the same textures. The specular slices always
-    // ride along: the adapter's variant writes locations 1, 2 AND 3.
+    // and later frames resolve the same textures.
     if (d.RenderWidth > 0 && d.RenderHeight > 0)
     {
         Rendering::TextureDesc gb{};
@@ -151,74 +196,21 @@ Rendering::MaterialKeyword ReflectionsProvider::ContributeWorldPassTargets(
     }
     if (!normalRoughness.IsValid() || !specularWeight.IsValid() || !specularRadiance.IsValid())
         return Rendering::MaterialKeyword::None;
-
-    const auto colorTarget = targets.Color.IsValid() ? targets.Color : targets.Resolve;
-    if (!colorTarget.IsValid())
+    if (d.Frame.Graph().ResourceDesc(normalRoughness.Id).SampleCount != kSliceSampleCount)
         return Rendering::MaterialKeyword::None;
-
-    // The slices are single-sample. A multisampled world pass can still feed a
-    // consumer-owned normal target: the pass renders into a transient slice at
-    // its own sample count and resolves it into the target (Store DontCare —
-    // the multisampled data never leaves tile memory). SSSR keeps its
-    // single-sample contract: with MSAA the *.Written publishes are withheld
-    // and the SSR node stays disabled for the view, as before.
-    const uint32_t colorSamples = d.Frame.Graph().ResourceDesc(colorTarget.Id).SampleCount;
-    const uint32_t sliceSamples = d.Frame.Graph().ResourceDesc(normalRoughness.Id).SampleCount;
-    Rendering::RenderGraph::RGTexture normalResolve{};
-    if (colorSamples != sliceSamples)
-    {
-        if (!normalTarget.IsValid() || d.RenderWidth == 0 || d.RenderHeight == 0)
-        {
-            static bool warnedOnce = false;
-            if (!warnedOnce)
-            {
-                warnedOnce = true;
-                LOG_WARNING("SSSR: view {} renders the world color at {}x MSAA but the SSR "
-                            "G-buffer is {}x — SSSR is disabled for this view. Disable MSAA or "
-                            "disable SSSR to resolve.",
-                            static_cast<uint32_t>(d.View.id), colorSamples, sliceSamples);
-            }
-            return Rendering::MaterialKeyword::None;
-        }
-        Rendering::TextureDesc ms{};
-        ms.width = d.RenderWidth;
-        ms.height = d.RenderHeight;
-        ms.mipLevels = 1;
-        ms.arrayLayers = 1;
-        ms.sampleCount = colorSamples;
-        ms.usage = static_cast<uint32_t>(Rendering::TextureUsage::RenderTarget);
-        ms.format = static_cast<uint32_t>(Rendering::TextureFormat::R16G16B16A16_FLOAT);
-        ms.debugName = "SSSR.NormalRoughness.MS";
-        normalResolve = normalTarget;
-        normalRoughness = d.Frame.CreateTexture(d.PassName("SSSR.NormalRoughness.MS").c_str(), ms);
-        ms.format = static_cast<uint32_t>(Rendering::TextureFormat::R16G16B16A16_FLOAT);
-        ms.debugName = "SSSR.SpecularWeight.MS";
-        specularWeight = d.Frame.CreateTexture(d.PassName("SSSR.SpecularWeight.MS").c_str(), ms);
-        ms.debugName = "SSSR.SpecularRadiance.MS";
-        specularRadiance = d.Frame.CreateTexture(d.PassName("SSSR.SpecularRadiance.MS").c_str(), ms);
-        d.MarkPreExposed(specularRadiance); // the forward pass writes it at the frame's P
-        if (!normalRoughness.IsValid() || !specularWeight.IsValid() || !specularRadiance.IsValid())
-            return Rendering::MaterialKeyword::None;
-    }
-    const bool multisampled = normalResolve.IsValid();
 
     Rendering::RenderGraph::RGAttachmentOps nr{};
     nr.Load = Rendering::RenderGraph::RGLoadOp::Clear;
-    nr.Store = multisampled ? Rendering::RenderGraph::RGStoreOp::DontCare
-                            : Rendering::RenderGraph::RGStoreOp::Store;
+    nr.Store = Rendering::RenderGraph::RGStoreOp::Store;
     // .rg = oct(+Z view normal) = (0.5,0.5); .b = roughness 1 (SSR classify
     // skips it); .a = metallic 0. Sky/untouched pixels stay out of SSR by
     // roughness alone.
     nr.Clear.Color = ColorLinear(0.5f, 0.5f, 1.0f, 0.0f);
-    targets.AddExtraColor(kNormalRoughnessAttachment, normalRoughness, nr, normalResolve);
+    targets.AddExtraColor(kNormalRoughnessAttachment, normalRoughness, nr);
 
-    // Specular MRTs ride the NormalRoughness gate. Their stores are needed
-    // only while SSR runs; a DDGI-only normal consumer discards them.
     Rendering::RenderGraph::RGAttachmentOps al{};
     al.Load = Rendering::RenderGraph::RGLoadOp::Clear;
-    al.Store = (settings.IsSSSRActive() && !multisampled)
-                   ? Rendering::RenderGraph::RGStoreOp::Store
-                   : Rendering::RenderGraph::RGStoreOp::DontCare;
+    al.Store = Rendering::RenderGraph::RGStoreOp::Store;
     al.Clear.Color = ColorLinear(0.0f, 0.0f, 0.0f, 0.0f);
     targets.AddExtraColor(kSpecularWeightAttachment, specularWeight, al);
     targets.AddExtraColor(kSpecularRadianceAttachment, specularRadiance, al);
@@ -227,12 +219,9 @@ Rendering::MaterialKeyword ReflectionsProvider::ContributeWorldPassTargets(
     // single-sample slices are attached (cleared + written) this frame.
     // Mirrors the attach conditions above so the signal can never outrun the
     // data.
-    if (!multisampled)
-    {
-        d.PublishTexture(Names::View::NormalRoughnessWritten, normalRoughness);
-        d.PublishTexture(Names::View::SSRSpecularWeightWritten, specularWeight);
-        d.PublishTexture(Names::View::SSRSpecularRadianceWritten, specularRadiance);
-    }
+    d.PublishTexture(Names::View::NormalRoughnessWritten, normalRoughness);
+    d.PublishTexture(Names::View::SSRSpecularWeightWritten, specularWeight);
+    d.PublishTexture(Names::View::SSRSpecularRadianceWritten, specularRadiance);
     return Rendering::MaterialKeyword::SSSRNormalRoughness;
 }
 

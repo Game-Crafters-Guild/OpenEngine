@@ -4,12 +4,14 @@
 #include "AssetDatabase/AssetRecord.h"
 #include "AssetDatabase/IAssetDbCache.h"
 #include "AssetDatabase/IAssetStore.h"
+#include "FileSystem/FileFacts.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace GameEngine::AssetDatabase
@@ -112,34 +114,13 @@ bool MergeDisplacedStoreRecords(const std::vector<AssetRecord>& displaced,
  *   missing flag rests in the per-machine derived cache — the git-shared
  *   journal holds identity and user-authored metadata only, never per-machine
  *   disk observations; redirects ARE identity movement and are journaled.
- *   New-file candidates are the scan's !hadExisting registrations (never a
- *   disk walk). Requires a non-null cache; with none the pass is skipped
- *   entirely.
+ *   New-file candidates are the unpaired files of the cache (never a disk
+ *   walk). Requires a non-null cache; with none the pass is skipped entirely.
  */
 enum class ReconcileIdentityScheme
 {
     Stored,
     Derived,
-};
-
-/**
- * A file the scan registered that had no store record before this session
- * (the scan's !hadExisting set) — the Derived scheme's rename-candidate side.
- * Carries the fingerprint already computed for the cache batch; the reconcile
- * pass never re-reads the file.
- */
-struct ReconcileScanNewFile
-{
-    /// Derived (path-hash) GUID the file registered under.
-    GUID Guid;
-    /// Canonical path relative to the mount root.
-    std::string CanonicalRel;
-    int64_t Size = 0;
-    int64_t Mtime = 0;
-    /// OS file identity (volume+index / dev+inode); empty when unavailable.
-    std::string FileId;
-    /// Partial/sparse content hash; empty when the compute failed.
-    std::string ContentHash;
 };
 
 /// One Derived-scheme heal: references to From now resolve to To via the
@@ -196,11 +177,24 @@ struct ReconcileGhostRetention
 /// rather than heals.
 inline constexpr const char* kRenameEvidenceTierDirExt = "dir-ext-1:1";
 
+/// A file of a source, by its path in the source.
+struct FileAtPath
+{
+    std::string Path;
+    FileSystem::FileFacts Facts;
+    bool IsWritten = false; // since the last session, so the scan reads the file and saves its facts
+};
+
 /// Counters reported by StartupReconcileAssetDatabase.
 struct ReconcileStats
 {
     /// Records rebound to a new path with GUID preserved (Stored only).
     size_t Moved = 0;
+    /// Those of the moved records whose file the file system itself knows under the new path (Stored only).
+    std::vector<GUID> RenamedFiles;
+    /// Files that no record had in the last session, at the paths of records that had another one (Stored only).
+    /// Without the written ones.
+    std::vector<FileAtPath> ReplacedFiles;
     /// Absentees healed by redirect emission (Derived only).
     size_t Redirected = 0;
     /// Interrupted heals completed: absentees whose redirect landed in a
@@ -229,6 +223,13 @@ struct ReconcileStats
     /// from the dir-mtime gate next session, since a standing ghost is
     /// re-checked every start.
     size_t MissingObserved = 0;
+    /// Records whose file gave no answer, for example below a folder that this
+    /// user cannot enter. They keep the missing flag that they had.
+    std::vector<AssetRecord> WithoutAnswer;
+    /// New files whose match by content or size waits for a run without a gap, and
+    /// files whose earlier path is one of them. The caller keeps their mark, so the
+    /// next run compares them (Derived only).
+    std::unordered_set<GUID> HeldFiles;
     /// Ghosts collected by the retention policy: record, cache row and
     /// derived rows all removed (Derived only, and only when armed).
     size_t GhostsCollected = 0;
@@ -253,7 +254,8 @@ struct ReconcileStats
  * Startup reconciliation pass. For every store record, verifies on-disk
  * existence (dir-mtime-gated: records in directories whose mtime matches the
  * warm-start snapshot are proven-existing with zero syscalls) and maintains
- * the missing flag — set when the file is absent, re-cleared when it returns.
+ * the missing flag — set when the file is absent, re-cleared when it returns,
+ * and left as it is when the file gives no answer.
  * The flag's resting place follows the identity scheme (see
  * ReconcileIdentityScheme).
  *
@@ -268,14 +270,18 @@ struct ReconcileStats
  * this pass journals one on dir+ext evidence.
  * - Stored discovers candidates with a full disk walk (reusing snapshot
  *   fingerprints when (mtime, size, fileId) match the previous session) and
- *   rebinds matches in place, preserving GUIDs.
- * - Derived takes candidates from `scanNewFiles` — the scan's !hadExisting
- *   registrations — and heals matches by redirect: per-key copy-if-absent kv
+ *   rebinds matches in place, preserving GUIDs. A record whose path has
+ *   another file since the snapshot follows its own file, when another path of
+ *   the same extension has it unchanged and no other record stays there.
+ * - Derived takes candidates from `unpairedFiles` — the files that the cache
+ *   lists as unpaired — and heals matches by redirect: per-key copy-if-absent kv
  *   migration onto the new record, then AddRedirect(old→new), then ghost
  *   record removal, in that order so an interruption at any point either
  *   re-matches next startup or is finished by the completion sweep (an
  *   absentee whose redirect already points away gets its removal completed).
- *   Heals are appended to `outHeals` when non-null.
+ *   Heals are appended to `outHeals` when non-null. With `hasGaps`, after a scan
+ *   that could not read a folder or a file, only the file_id heals: the renamed
+ *   file can be in the gap, and a file with its content is then a copy.
  *
  * Finally, both schemes drop rename suggestions whose subject is no longer
  * missing, and the Derived scheme applies `retention` to whatever ghosts
@@ -295,10 +301,17 @@ bool StartupReconcileAssetDatabase(const std::filesystem::path& assetRoot,
                                    ReconcileIdentityScheme scheme,
                                    const std::unordered_map<std::string, SnapshotFingerprint>* snapshotByPath,
                                    const std::unordered_map<std::string, int64_t>* snapshotDirMtimeByPath,
-                                   const std::vector<ReconcileScanNewFile>* scanNewFiles,
+                                   const std::vector<IAssetDbCache::UnpairedFile>* unpairedFiles,
+                                   bool hasGaps,
                                    const ReconcileGhostRetention& retention,
                                    ReconcileStats& outStats,
                                    std::vector<ReconcileHeal>* outHeals,
                                    std::vector<GUID>* outCollectedGhosts);
+
+/// Saves the facts of `files` for the records that have their paths, so that a later start knows a file after a rename.
+/// Call it after the merge of a manifest, which compares with the file that a record had in the last session.
+/// Reads a file only when the merge gave its path to another record.
+void SaveFilesOfRecords(const std::filesystem::path& assetRoot, const IAssetStore& store, IAssetDbCache& cache,
+                        const std::vector<FileAtPath>& files);
 
 } // namespace GameEngine::AssetDatabase

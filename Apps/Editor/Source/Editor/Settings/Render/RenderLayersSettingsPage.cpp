@@ -19,6 +19,12 @@ const std::filesystem::path& WorkspaceRoot()
     return EngineCore::GetInstance().GetWorkspaceRoot();
 }
 
+Rendering::RenderLayerNames LoadNames()
+{
+    return Rendering::RenderLayerNames::ReadFrom(
+        ReadProjectSettingsGroup(WorkspaceRoot(), Rendering::RenderLayerNames::kRenderingKey));
+}
+
 // Writes the names into the project file, keeping every other "rendering" key.
 bool SaveRenderLayerNames(const std::filesystem::path& workspaceRoot, const Rendering::RenderLayerNames& names)
 {
@@ -45,7 +51,7 @@ bool SaveRenderLayerNames(const std::filesystem::path& workspaceRoot, const Rend
 // Names `layer` in the project file and in the running editor, and gives every layer picker the new names.
 void CommitLayerName(uint32 layer, const std::string& name)
 {
-    Rendering::RenderLayerNames names = Rendering::RenderLayerNames::Load(WorkspaceRoot());
+    Rendering::RenderLayerNames names = LoadNames();
     if (names.Authored(layer) == name || !names.Set(layer, name).empty())
         return;
     if (!SaveRenderLayerNames(WorkspaceRoot(), names))
@@ -65,10 +71,11 @@ SettingsFieldDescriptor MakeLayerRow(uint32 layer)
     row.SearchKeywords = "render layer name rename";
     SettingsFieldDescriptor::StringField text;
     text.Placeholder = Rendering::RenderLayerNames::FallbackName(layer);
-    text.Get = [layer]() { return std::string(Rendering::RenderLayerNames::Load(WorkspaceRoot()).Authored(layer)); };
+    text.Get = [layer]()
+    { return std::string(LoadNames().Authored(layer)); };
     text.Set = [layer](const std::string& name) { CommitLayerName(layer, name); };
     text.Validate = [layer](const std::string& name)
-    { return Rendering::RenderLayerNames::Load(WorkspaceRoot()).Refusal(layer, name); };
+    { return LoadNames().Refusal(layer, name); };
     row.Control = std::move(text);
     return row;
 }

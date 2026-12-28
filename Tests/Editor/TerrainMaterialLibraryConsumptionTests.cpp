@@ -311,7 +311,7 @@ TEST_F(TerrainMaterialLibraryConsumption, AReloadedLibraryReplacesTheCachedParse
     // The event the file-watch path raises on the main thread; the cache's invalidator is what
     // must be listening for it.
     engine.GetAssetManager().GetEventDispatcher().DispatchEvent(GameEngine::AssetEvents::AssetReloaded(
-        m_Guid, GameEngine::AssetType::TerrainMaterialLibrary, m_Path.string()));
+        m_Guid, GameEngine::AssetType::TerrainMaterialLibrary, m_Path));
 
     const std::vector<TerrainMaterialEntry>* after = ResolveWithPumping(cache);
     ASSERT_NE(after, nullptr);
@@ -371,7 +371,7 @@ TEST_F(TerrainMaterialLibraryConsumption, AResolveDuringTheReloadWindowDoesNotPo
 
     // The reload event drops the cached parse, exactly as the file-watch path does...
     engine.GetAssetManager().GetEventDispatcher().DispatchEvent(GameEngine::AssetEvents::AssetReloaded(
-        m_Guid, GameEngine::AssetType::TerrainMaterialLibrary, m_Path.string()));
+        m_Guid, GameEngine::AssetType::TerrainMaterialLibrary, m_Path));
     // ...and the resolve lands mid-Reload, payload torn down and not yet rebuilt.
     asset->Unload();
     ASSERT_TRUE(static_cast<TerrainMaterialLibraryAsset*>(asset.get())->GetMaterials().empty());
@@ -471,7 +471,7 @@ TEST_F(TerrainMaterialLibraryConsumption, AReloadRedeclaresTheEditedDocumentsTex
     ASSERT_EQ(engine.GetAssetManager().ReloadAssetNow(m_Guid), GameEngine::ReloadOutcome::Reloaded)
         << "the library was not resident, so this test would prove nothing about reloading";
     engine.GetAssetManager().GetEventDispatcher().DispatchEvent(GameEngine::AssetEvents::AssetReloaded(
-        m_Guid, GameEngine::AssetType::TerrainMaterialLibrary, m_Path.string()));
+        m_Guid, GameEngine::AssetType::TerrainMaterialLibrary, m_Path));
 
     const std::vector<TerrainMaterialEntry>* after = ResolveWithPumping(cache);
     ASSERT_NE(after, nullptr);

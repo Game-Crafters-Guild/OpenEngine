@@ -81,8 +81,8 @@ private:
 
     /// Moves the pages under the index of m_Layout to the end of the store. False on an I/O failure.
     bool MovePagesUnderHead();
-    /// Cuts the moved-aside file to the old store's size and renames it back to m_Existing. False on a failure.
-    bool PutBackKeptStore();
+    /// Cuts the moved-aside file to the old store's size and renames it back to m_Existing. A failure is in the log.
+    void PutBackKeptStore();
     bool WriteAt(uint64 offset, const void* data, std::size_t bytes);
     bool WriteAtLocked(uint64 offset, const void* data, std::size_t bytes);
     bool ReadAt(uint64 offset, void* data, std::size_t bytes);

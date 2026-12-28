@@ -28,14 +28,13 @@ class CreateEmptyParentCommand final : public IEditorCommand
                              EditorChangeNotifications* notifications,
                              ECS::EntityHandle newParent,
                              Components::Name parentName,
-                             std::vector<HierarchyEntityState> before,
-                             std::vector<HierarchyEntityState> after)
+                             HierarchyMoveStates states)
         : m_Name(name)
         , m_World(world)
         , m_Notifications(notifications)
         , m_NewParent(newParent)
         , m_ParentName(parentName)
-        , m_Moves(std::move(name), world, notifications, {}, std::move(before), std::move(after))
+        , m_Moves(std::move(name), world, notifications, {}, std::move(states))
     {
     }
 

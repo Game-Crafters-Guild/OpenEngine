@@ -1,17 +1,25 @@
 #include <gtest/gtest.h>
 
+#include "Input/InputSystem.h"
+#include "Input/KeyCodes.h"
+#include "UI/Controls/ScrollView.h"
 #include "UI/Controls/TreeView.h"
 #include "UI/Interaction/DragDrop/DragDropManager.h"
 #include "UI/Interaction/Payload.h"
 #include "UI/Interaction/Selection.h"
 #include "UI/Parsers/CSSParser.h"
 #include "UI/StyleProperties.h"
+#include "UI/UIEvents.h"
 #include "UI/UIManager.h"
 #include "UIRgTestHarness.h"
+#include "Input/InputSystem.h"
+#include "Input/KeyCodes.h"
 #include "Platform/SystemMetrics.h"
 
 #include <chrono>
+#include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -72,6 +80,35 @@ public:
     TreeId GetChildId(TreeId, int index) const override { return static_cast<TreeId>(index + 2); }
     const char* GetLabel(TreeId id) const override { return id == 1 ? "root" : "leaf"; }
     bool IsExpandable(TreeId id) const override { return id == 1; }
+};
+
+// Items that a test edits: the roots, and each item's children and label.
+class EditableTreeProvider : public TreeChangeTrackingProvider {
+public:
+    std::vector<TreeId> Roots;
+    std::map<TreeId, std::vector<TreeId>> Children;
+    std::map<TreeId, std::string> Labels;
+
+    explicit EditableTreeProvider(int rootCount)
+    {
+        for (int i = 0; i < rootCount; ++i)
+            Roots.push_back(static_cast<TreeId>(i + 1));
+    }
+
+    int GetRootCount() const override { return static_cast<int>(Roots.size()); }
+    TreeId GetRootId(int index) const override { return Roots[static_cast<size_t>(index)]; }
+    int GetChildCount(TreeId parent) const override
+    {
+        const auto children = Children.find(parent);
+        return children != Children.end() ? static_cast<int>(children->second.size()) : 0;
+    }
+    TreeId GetChildId(TreeId parent, int index) const override { return Children.at(parent)[static_cast<size_t>(index)]; }
+    const char* GetLabel(TreeId id) const override
+    {
+        const auto label = Labels.find(id);
+        return label != Labels.end() ? label->second.c_str() : "item";
+    }
+    bool IsExpandable(TreeId id) const override { return GetChildCount(id) > 0; }
 };
 
 // A tree under a manager on the shared headless device, laid out and drawn for a few frames.
@@ -149,6 +186,22 @@ const UIElement* ShowDropPreview(TreeFixture& fixture, const UI::Interaction::Dr
     fixture.Tree->SetDropPreview({true, allowed, hit, {}});
     fixture.Frames(2);
     return fixture.Ui->GetRootElement()->FindById("tree-drop-indicator"_sid);
+}
+
+// The gap before the first item of a tree.
+constexpr UI::Interaction::DropHit kBeforeTheRoot{.TargetId = 1, .Location = UI::Interaction::DropLocation::BeforeItem};
+
+// Moves the fixture's tree to a window of its own, as a docked panel moves, and gives back the window that it left.
+std::unique_ptr<UIManager> MoveTreeToANewWindow(TreeFixture& fixture)
+{
+    std::unique_ptr<UIManager> left = std::move(fixture.Ui);
+    auto root = std::make_unique<UIElement>();
+    root->AddChild(left->GetRootElement()->TakeChild(fixture.Tree));
+    fixture.Ui = std::make_unique<UIManager>(fixture.Device);
+    fixture.Ui->SetLayoutSizeOverride(400, 400);
+    fixture.Ui->SetRoot(std::move(root));
+    fixture.Frames(3);
+    return left;
 }
 
 // Shows the preview of a drop at the top edge (`before`) or the bottom edge of `row`, as the drag
@@ -473,6 +526,54 @@ TEST(TreeViewTests, ABeforeLineStartsAtTheDepthWhereTheDropLands)
     EXPECT_TRUE(refusedLine->HasClass("tree-drop-indicator-refused")) << "a refused drop does not mark its line";
 }
 
+// The drop line is an element of the window's root, and a docked tree can move to another window. The line shows in
+// the window that the tree is in, and none stays in the window that it left.
+TEST(TreeViewTests, TheDropLineShowsInTheWindowThatTheTreeMovedTo)
+{
+    TestTreeProvider provider;
+    TreeFixture fixture;
+    if (!fixture.Build(provider, 200.0f, 200.0f))
+        GTEST_SKIP() << "No device";
+    ASSERT_NE(ShowDropPreview(fixture, kBeforeTheRoot, /*allowed=*/true), nullptr) << "no drop line; the test is vacuous";
+    fixture.Tree->SetDropPreview({});
+
+    const std::unique_ptr<UIManager> firstWindow = MoveTreeToANewWindow(fixture);
+
+    EXPECT_NE(ShowDropPreview(fixture, kBeforeTheRoot, /*allowed=*/true), nullptr);
+    EXPECT_EQ(firstWindow->GetRootElement()->FindById("tree-drop-indicator"_sid), nullptr);
+}
+
+// A window that closes destroys the line of its last drag, so the next drag makes a new one.
+TEST(TreeViewTests, TheDropLineShowsAfterTheWindowThatTheTreeLeftIsClosed)
+{
+    TestTreeProvider provider;
+    TreeFixture fixture;
+    if (!fixture.Build(provider, 200.0f, 200.0f))
+        GTEST_SKIP() << "No device";
+    ASSERT_NE(ShowDropPreview(fixture, kBeforeTheRoot, /*allowed=*/true), nullptr) << "no drop line; the test is vacuous";
+    fixture.Tree->SetDropPreview({});
+
+    MoveTreeToANewWindow(fixture).reset();
+
+    EXPECT_NE(ShowDropPreview(fixture, kBeforeTheRoot, /*allowed=*/true), nullptr);
+}
+
+TEST(TreeViewTests, TheDropLineGoesAwayWithATreeThatIsDestroyedDuringADrag)
+{
+    TestTreeProvider provider;
+    TreeFixture fixture;
+    if (!fixture.Build(provider, 200.0f, 200.0f))
+        GTEST_SKIP() << "No device";
+    const UIElement* line = ShowDropPreview(fixture, kBeforeTheRoot, /*allowed=*/true);
+    ASSERT_NE(line, nullptr);
+    ASSERT_GT(line->GetLayoutHeight(), 0.0f) << "the line does not show; the test is vacuous";
+
+    fixture.Ui->GetRootElement()->RemoveChild(fixture.Tree);
+    fixture.Frames(2);
+
+    EXPECT_EQ(line->GetResolvedStyle().Layout.DisplayMode, DisplayMode::None);
+}
+
 // The bottom edge of an open row is the gap before its first child: the drop lands there, and its line
 // is drawn at the pointer, under the icons of the children. A closed row keeps the gap after it.
 TEST(TreeViewTests, TheBottomEdgeOfAnOpenRowIsTheGapBeforeItsFirstChild)
@@ -664,4 +765,555 @@ TEST(TreeViewTests, TheRowADropLandsOnIsNotDimmedWithTheRowsThatMove)
 
     ui.OnMouseButton(0, false);
     fixture.Frames(2);
+}
+
+// A Dvorak keyboard prints C at the place I, and J at the place C.
+TEST(TreeViewTests, TypingFindsTheRowThatStartsWithThePrintedLetter)
+{
+    TestTreeProvider provider;
+    TreeFixture fixture;
+    if (!fixture.Build(provider, 240.0f, 200.0f))
+        GTEST_SKIP() << "No device";
+    // A tree without a selection model takes no key.
+    UI::Interaction::SelectionModel selection;
+    fixture.Tree->SetSelectionModel(&selection);
+    std::vector<TreeId> chosen;
+    fixture.Tree->SetOnSelectionChanged([&chosen](TreeId id) { chosen.push_back(id); });
+    fixture.Ui->FocusElement(fixture.Tree);
+    fixture.Frames(1);
+    const auto type = [&fixture](Platform::KeyStroke key)
+    {
+        fixture.Ui->OnKey(key, Input::kKeyActionPress, 0);
+        fixture.Ui->OnKey(key, Input::kKeyActionRelease, 0);
+    };
+
+    type({Input::kKeyCode_C, Input::kKeyCode_J});
+    EXPECT_TRUE(chosen.empty()) << "no row starts with J";
+    type({Input::kKeyCode_I, Input::kKeyCode_C});
+    type({Input::kKeyCode_I, Input::kKeyCode_C});
+    EXPECT_EQ(chosen, (std::vector<TreeId>{2, 3})) << "child-a, then child-b";
+}
+
+// A press on a row's foldout gives the tree the keyboard, as a press on the row does: the arrow keys then go on
+// from the selection instead of reaching no control.
+TEST(TreeViewTests, APressOnAFoldoutGivesTheTreeTheKeyboard)
+{
+    TestTreeProvider provider;
+    TreeFixture fixture;
+    if (!fixture.Build(provider, 240.0f, 200.0f))
+        GTEST_SKIP() << "No device";
+    ASSERT_TRUE(fixture.UseRowLayout());
+    TreeView& tree = *fixture.Tree;
+    const UIElement* row = tree.FindBoundRow(2);
+    ASSERT_NE(row, nullptr);
+    const UIElement* foldout = nullptr;
+    for (const auto& child : row->GetChildren())
+    {
+        if (child->HasClass("tree-foldout"))
+            foldout = child.get();
+    }
+    ASSERT_NE(foldout, nullptr);
+    UIManager& ui = *fixture.Ui;
+    ASSERT_FALSE(tree.IsFocusTargetForId(ui.GetFocusedElementId())) << "the tree has the keyboard before the press";
+
+    ui.OnMouseMove(foldout->GetLayoutX() + foldout->GetLayoutWidth() * 0.5f,
+                   foldout->GetLayoutY() + foldout->GetLayoutHeight() * 0.5f);
+    fixture.Frames(1);
+    ui.OnMouseButton(0, true);
+    fixture.Frames(1);
+    ui.OnMouseButton(0, false);
+    fixture.Frames(2);
+
+    EXPECT_TRUE(tree.IsExpanded(2)) << "the press did not reach the foldout; the test is vacuous";
+    EXPECT_TRUE(tree.IsFocusTargetForId(ui.GetFocusedElementId())) << "a press on a foldout leaves no control with the keyboard";
+}
+
+// A click with Ctrl that takes the anchor out leaves none. The range starts at the row of the cursor, not at the top.
+TEST(TreeViewTests, AShiftRangeWithoutAnAnchorStartsAtTheCursor)
+{
+    TestTreeProvider provider;
+    TreeFixture fixture;
+    if (!fixture.Build(provider, 240.0f, 200.0f))
+        GTEST_SKIP() << "No device";
+    UI::Interaction::SelectionModel selection;
+    fixture.Tree->SetSelectionModel(&selection);
+    fixture.Tree->SetExpanded(2, true);
+    fixture.Tree->RefreshFromProvider();
+    fixture.Frames(2);
+    fixture.Ui->FocusElement(fixture.Tree);
+    const auto press = [element = static_cast<UIElement*>(fixture.Tree)](int key, int mods)
+    {
+        UIEvent e{};
+        e.Id = kEventKeyDown;
+        e.Key = key;
+        e.Mods = mods;
+        e.Target = element;
+        e.CurrentTarget = element;
+        element->OnEvent(e);
+    };
+
+    press(Input::kKeyCode_Home, 0);
+    press(Input::kKeyCode_Down, 0);
+    press(Input::kKeyCode_Down, 0);
+    ASSERT_EQ(selection.GetSelection(), std::vector<UI::Interaction::ItemId>{4}) << "the rows are 1, 2, 4, 3";
+    selection.Toggle(4);
+    press(Input::kKeyCode_Down, Input::kModShift);
+    const auto selected = [&selection]
+    {
+        const std::vector<UI::Interaction::ItemId> ids = selection.GetSelection();
+        return std::set<UI::Interaction::ItemId>(ids.begin(), ids.end());
+    };
+    EXPECT_EQ(selected(), (std::set<UI::Interaction::ItemId>{4, 3}));
+
+    press(Input::kKeyCode_Home, 0);
+    selection.Toggle(1);
+    fixture.Frames(1);
+    UIElement* row = fixture.Tree->FindBoundRow(4);
+    ASSERT_NE(row, nullptr);
+    UIEvent click{};
+    click.Id = kEventMouseDown;
+    click.Mods = Input::kModShift;
+    click.Target = row;
+    click.CurrentTarget = row;
+    row->DispatchEvent(click);
+    EXPECT_EQ(selected(), (std::set<UI::Interaction::ItemId>{1, 2, 4})) << "a click starts there too";
+    fixture.Tree->SetSelectionModel(nullptr);
+}
+
+// The ids of the rows the tree holds, from the top.
+std::vector<TreeId> HeldIds(const TreeView& tree)
+{
+    std::vector<TreeId> ids;
+    for (const TreeView::DebugBoundRowInfo& row : tree.DebugGetBoundRows(100))
+        ids.push_back(row.boundId);
+    return ids;
+}
+
+constexpr TreeId kNewItem = 1000;
+
+// A game that spawns in each frame adds and removes items above and between the rows. Only the new item's row is
+// bound; every other row keeps its element and its content and takes its new line, with one layout.
+TEST(TreeViewTests, AStructureChangeBindsOnlyTheRowsThatShowAnotherItem)
+{
+    EditableTreeProvider provider(60);
+    TreeFixture fixture;
+    if (!fixture.Build(provider, 240.0f, 200.0f))
+        GTEST_SKIP() << "No device";
+    std::vector<TreeId> bound;
+    fixture.Tree->SetOnRowBound([&bound](TreeId id, UIElement*) { bound.push_back(id); });
+    fixture.Ui->SetUpdateProfilingEnabled(true);
+    const UIElement* second = fixture.Tree->FindBoundRow(2);
+    ASSERT_NE(second, nullptr);
+    const float rowHeight = fixture.Tree->GetRowHeight();
+    const float secondY = second->GetLayoutY();
+
+    provider.Roots.insert(provider.Roots.begin(), kNewItem);
+    provider.MarkStructureChanged();
+    fixture.Frames(1);
+    UIManager::UpdateProfileFrame frame{};
+    ASSERT_TRUE(fixture.Ui->GetLastUpdateProfileFrame(frame));
+    fixture.Frames(2);
+
+    EXPECT_EQ(bound, std::vector<TreeId>{kNewItem}) << "rows whose item stayed were bound again";
+    EXPECT_EQ(frame.LateRelayoutCount, 0u) << "reasons " << frame.LateRelayoutReasons;
+    EXPECT_EQ(fixture.Tree->FindBoundRow(2), second) << "the item's element went to another item";
+    EXPECT_FLOAT_EQ(second->GetLayoutY(), secondY + rowHeight);
+    std::vector<TreeId> held = HeldIds(*fixture.Tree);
+    ASSERT_GT(held.size(), 5u);
+    held.resize(5);
+    EXPECT_EQ(held, (std::vector<TreeId>{kNewItem, 1, 2, 3, 4}));
+
+    // Two items change their places and one goes: the row that comes into the window is the only one that binds.
+    bound.clear();
+    provider.Roots.erase(provider.Roots.begin());
+    std::swap(provider.Roots[1], provider.Roots[3]);
+    provider.MarkStructureChanged();
+    fixture.Frames(3);
+    EXPECT_LE(bound.size(), 1u);
+    held = HeldIds(*fixture.Tree);
+    held.resize(5);
+    EXPECT_EQ(held, (std::vector<TreeId>{1, 4, 3, 2, 5}));
+    EXPECT_FLOAT_EQ(second->GetLayoutY(), secondY + 2.0f * rowHeight);
+    EXPECT_EQ(fixture.Tree->GetDebugRowLayoutInfo().overlaps, 0);
+
+    // A scroll by some lines gives the rows that left at the top to the lines that came at the bottom.
+    auto* scroll = dynamic_cast<ScrollView*>(fixture.Tree->GetChildren().front().get());
+    ASSERT_NE(scroll, nullptr);
+    scroll->SetScrollY(3.0f * rowHeight);
+    fixture.Frames(2);
+    const UIElement* fifth = fixture.Tree->FindBoundRow(5);
+    bound.clear();
+    provider.Roots.insert(provider.Roots.begin() + 5, kNewItem);
+    provider.MarkStructureChanged();
+    fixture.Frames(3);
+    EXPECT_EQ(bound, std::vector<TreeId>{kNewItem});
+    EXPECT_EQ(fixture.Tree->FindBoundRow(5), fifth);
+    EXPECT_EQ(fixture.Tree->GetDebugRowLayoutInfo().overlaps, 0);
+}
+
+// A row that keeps its content still takes what the view knows of its item: the depth, the foldout and the selection.
+TEST(TreeViewTests, AHeldRowTakesItsDepthItsFoldoutAndItsSelectionWithNoBind)
+{
+    EditableTreeProvider provider(4);
+    provider.Children[1] = {10};
+    TreeFixture fixture;
+    UI::Interaction::SelectionModel selection;
+    if (!fixture.Build(provider, 240.0f, 200.0f))
+        GTEST_SKIP() << "No device";
+    fixture.Tree->SetSelectionModel(&selection);
+    std::vector<TreeId> bound;
+    fixture.Tree->SetOnRowBound([&bound](TreeId id, UIElement*) { bound.push_back(id); });
+    const auto paddingOf = [&fixture](TreeId id)
+    { return fixture.Tree->FindBoundRow(id)->GetResolvedStyle().Layout.Padding.Left; };
+    const UIElement* foldout = fixture.Tree->FindBoundRow(1)->GetChildren().front().get();
+    ASSERT_TRUE(foldout->HasClass("expanded"));
+    ASSERT_FLOAT_EQ(paddingOf(2), paddingOf(1));
+
+    // Item 2 goes below the open item 1, in the place of item 10.
+    provider.Children[1] = {2};
+    provider.Roots = {1, 3, 4};
+    selection.SetSingle(2);
+    provider.MarkStructureChanged();
+    fixture.Frames(2);
+    EXPECT_GT(paddingOf(2), paddingOf(1));
+    EXPECT_TRUE(fixture.Tree->FindBoundRow(2)->HasClass("selected"));
+
+    provider.Children[1].clear();
+    provider.Roots = {1, 2, 3, 4};
+    provider.MarkStructureChanged();
+    fixture.Frames(2);
+    EXPECT_FLOAT_EQ(paddingOf(2), paddingOf(1));
+    EXPECT_TRUE(foldout->HasClass("no-children"));
+    EXPECT_FALSE(foldout->HasClass("expanded"));
+    EXPECT_TRUE(bound.empty()) << "a row that kept its item was bound";
+}
+
+// Rows move under a pointer that rests: the hover goes to the row that is there now, and the drop mark stays with
+// the item that the drop lands on.
+TEST(TreeViewTests, TheHoverFollowsThePointerAndTheDropMarkItsItemWhenRowsMove)
+{
+    EditableTreeProvider provider(20);
+    TreeFixture fixture;
+    if (!fixture.Build(provider, 240.0f, 200.0f))
+        GTEST_SKIP() << "No device";
+    const auto isHovered = [&fixture](TreeId id)
+    {
+        const UIElement* row = fixture.Tree->FindBoundRow(id);
+        for (const UIElement* element = fixture.Ui->GetHoveredElement(); element; element = element->GetParent())
+            if (element == row)
+                return true;
+        return false;
+    };
+    const UIElement* third = fixture.Tree->FindBoundRow(3);
+    fixture.Ui->OnMouseMove(third->GetLayoutX() + third->GetLayoutWidth() * 0.5f,
+                            third->GetLayoutY() + third->GetLayoutHeight() * 0.5f);
+    fixture.Tree->SetDropPreview({true, true, {.TargetId = 3, .Location = UI::Interaction::DropLocation::OnItem}, {}});
+    fixture.Frames(2);
+    ASSERT_TRUE(isHovered(3));
+    ASSERT_TRUE(third->HasClass("drop-onto-valid"));
+
+    provider.Roots.insert(provider.Roots.begin(), kNewItem);
+    provider.MarkStructureChanged();
+    fixture.Frames(1);
+    EXPECT_TRUE(isHovered(2));
+    EXPECT_FALSE(isHovered(3));
+    EXPECT_TRUE(fixture.Tree->FindBoundRow(3)->HasClass("drop-onto-valid"));
+    EXPECT_FALSE(fixture.Tree->FindBoundRow(2)->HasClass("drop-onto-valid"));
+
+    std::erase(provider.Roots, TreeId{3});
+    provider.MarkStructureChanged();
+    fixture.Frames(1);
+    for (const TreeId id : HeldIds(*fixture.Tree))
+        EXPECT_FALSE(fixture.Tree->FindBoundRow(id)->HasClass("drop-onto-valid")) << "item 3 left, item " << id;
+}
+
+// A tree that holds its rows goes with the rows that stay: not with the first item in view when that one goes to
+// another place, and also when a refresh brings the change, as at the end of Play.
+TEST(TreeViewTests, AHeldViewStaysWithTheRowsThatDidNotMoveByThemselves)
+{
+    EditableTreeProvider provider(200);
+    TreeFixture fixture;
+    if (!fixture.Build(provider, 240.0f, 200.0f))
+        GTEST_SKIP() << "No device";
+    fixture.Tree->SetHoldsRowsInView(true);
+    auto* scroll = dynamic_cast<ScrollView*>(fixture.Tree->GetChildren().front().get());
+    ASSERT_NE(scroll, nullptr);
+    scroll->SetScrollY(50.0f * fixture.Tree->GetRowHeight());
+    fixture.Frames(2);
+    constexpr TreeId kStays = 55;
+    const auto yOf = [&fixture](TreeId id)
+    {
+        const UIElement* row = fixture.Tree->FindBoundRow(id);
+        return row ? row->GetLayoutY() : -1.0f;
+    };
+    const float y = yOf(kStays);
+    ASSERT_GT(y, 0.0f);
+    const auto moveFirstInViewTo = [&provider, &fixture](std::ptrdiff_t line)
+    {
+        const TreeId first = HeldIds(*fixture.Tree).front();
+        std::erase(provider.Roots, first);
+        provider.Roots.insert(provider.Roots.begin() + line, first);
+        provider.MarkStructureChanged();
+        fixture.Frames(2);
+    };
+    ASSERT_EQ(HeldIds(*fixture.Tree).front(), 51u);
+
+    moveFirstInViewTo(150);
+    EXPECT_FLOAT_EQ(yOf(kStays), y) << "the first item in view went down";
+    moveFirstInViewTo(0);
+    EXPECT_FLOAT_EQ(yOf(kStays), y) << "the first item in view went to the top";
+
+    provider.Roots.insert(provider.Roots.begin(), {kNewItem, kNewItem + 1, kNewItem + 2});
+    provider.MarkStructureChanged();
+    fixture.Frames(2);
+    EXPECT_FLOAT_EQ(yOf(kStays), y) << "three items came above the view";
+    provider.Roots.erase(provider.Roots.begin(), provider.Roots.begin() + 3);
+    fixture.Tree->RefreshFromProvider();
+    fixture.Frames(2);
+    EXPECT_FLOAT_EQ(yOf(kStays), y) << "they went, with a refresh";
+}
+
+// The horizontal bar of a tree that scrolls sideways, as its host hears of it.
+struct HorizontalBarLog
+{
+    bool Shown = false;
+    int Changes = 0;
+
+    explicit HorizontalBarLog(TreeView& tree)
+    {
+        tree.SetOnHorizontalBarVisibilityChanged(
+            [this](bool shown)
+            {
+                Shown = shown;
+                ++Changes;
+            });
+        tree.SetHorizontalScrollEnabled(true);
+    }
+};
+
+// How often the next frames of `fixture` computed a layout, second layouts of a frame included.
+uint32_t LayoutsInFrames(TreeFixture& fixture, int count)
+{
+    fixture.Ui->SetUpdateProfilingEnabled(true);
+    uint32_t layouts = 0;
+    for (int i = 0; i < count; ++i)
+    {
+        fixture.Frames(1);
+        UIManager::UpdateProfileFrame frame{};
+        EXPECT_TRUE(fixture.Ui->GetLastUpdateProfileFrame(frame));
+        layouts += (frame.SolveReasons != 0u ? 1u : 0u) + frame.LateRelayoutCount;
+    }
+    return layouts;
+}
+
+// A new item wider than the view gets the bar with no other change. A refresh without the item takes the bar away, and
+// so does an empty list.
+TEST(TreeViewTests, ANewWideItemShowsTheHorizontalBar)
+{
+    EditableTreeProvider provider(20);
+    TreeFixture fixture;
+    if (!fixture.Build(provider, 160.0f, 200.0f) || !fixture.UseRowLayout())
+        GTEST_SKIP() << "No device";
+    const HorizontalBarLog bar(*fixture.Tree);
+    fixture.Tree->RefreshFromProvider();
+    fixture.Frames(3);
+    ASSERT_FALSE(bar.Shown) << "the short items fit";
+
+    provider.Labels[kNewItem] = std::string(60, 'w');
+    provider.Roots.insert(provider.Roots.begin(), kNewItem);
+    provider.MarkStructureChanged();
+    fixture.Frames(1);
+    EXPECT_TRUE(bar.Shown) << "the end of the label is out of reach";
+    provider.Roots.erase(provider.Roots.begin());
+    fixture.Tree->RefreshFromProvider();
+    fixture.Frames(3);
+    EXPECT_FALSE(bar.Shown) << "the short items fit";
+
+    provider.Roots.assign(1, kNewItem);
+    provider.MarkStructureChanged();
+    fixture.Frames(1);
+    EXPECT_TRUE(bar.Shown);
+    provider.Roots.clear();
+    provider.MarkStructureChanged();
+    fixture.Frames(3);
+    EXPECT_FALSE(bar.Shown) << "the list is empty";
+}
+
+// A wide row that scrolls into view brings the bar. The bar takes height from the view, so the last row of the window
+// can lose its line to the bar that it brought. The bar comes once all the same, at each height of the view.
+TEST(TreeViewTests, AWideRowThatScrollsIntoViewShowsTheHorizontalBarOnce)
+{
+    EditableTreeProvider provider(60);
+    constexpr int kWideLine = 39;
+    provider.Labels[kWideLine + 1] = std::string(60, 'w');
+    TreeFixture fixture;
+    if (!fixture.Build(provider, 160.0f, 200.0f) || !fixture.UseRowLayout())
+        GTEST_SKIP() << "No device";
+    HorizontalBarLog bar(*fixture.Tree);
+    auto* scroll = dynamic_cast<ScrollView*>(fixture.Tree->GetChildren().front().get());
+    ASSERT_NE(scroll, nullptr);
+    const float rowHeight = fixture.Tree->GetRowHeight();
+    for (int extra = 0; extra < static_cast<int>(rowHeight); ++extra)
+    {
+        SCOPED_TRACE(extra);
+        fixture.Tree->Style().Set(Style::Height, StyleLength::Px(200.0f + static_cast<float>(extra)));
+        scroll->SetScrollY(0.0f);
+        fixture.Tree->RefreshFromProvider();
+        fixture.Frames(3);
+        ASSERT_FALSE(bar.Shown) << "the wide row is below the view";
+        bar.Changes = 0;
+
+        const int windowRows = static_cast<int>(HeldIds(*fixture.Tree).size());
+        scroll->SetScrollY(static_cast<float>(kWideLine + 1 - windowRows) * rowHeight);
+        fixture.Frames(5);
+        EXPECT_TRUE(bar.Shown);
+        EXPECT_EQ(LayoutsInFrames(fixture, 5), 0u);
+        // Each layout measures the rows again. In Play, other changes of the panel ask for one in each frame.
+        for (int i = 0; i < 5; ++i)
+        {
+            fixture.Ui->RequestRelayout();
+            fixture.Frames(1);
+        }
+        EXPECT_EQ(bar.Changes, 1);
+    }
+}
+
+// A game that creates an item in one frame and destroys it in the next, with a label that grows by a letter. The bar
+// comes once, when the label no longer fits: each change of the bar lays the whole panel out again. It stays until the
+// list changes as a whole, and a still list asks for no layout.
+TEST(TreeViewTests, AWideItemThatComesAndGoesShowsTheHorizontalBarOnce)
+{
+    EditableTreeProvider provider(20);
+    TreeFixture fixture;
+    if (!fixture.Build(provider, 160.0f, 200.0f) || !fixture.UseRowLayout())
+        GTEST_SKIP() << "No device";
+    const HorizontalBarLog bar(*fixture.Tree);
+    fixture.Tree->RefreshFromProvider();
+    fixture.Frames(3);
+    fixture.Ui->SetUpdateProfilingEnabled(true);
+    // Gives back how many of the frames had a second layout.
+    const auto comeAndGo = [&provider, &fixture](size_t labelLength, int items)
+    {
+        uint32_t lateLayouts = 0;
+        for (int i = 0; i < 2 * items; ++i)
+        {
+            const TreeId id = kNewItem + static_cast<TreeId>(i / 2);
+            provider.Labels[id] = std::string(labelLength, 'w');
+            if (i % 2 == 0)
+                provider.Roots.insert(provider.Roots.begin(), id);
+            else
+                provider.Roots.erase(provider.Roots.begin());
+            provider.MarkStructureChanged();
+            fixture.Frames(1);
+            UIManager::UpdateProfileFrame frame{};
+            EXPECT_TRUE(fixture.Ui->GetLastUpdateProfileFrame(frame));
+            lateLayouts += frame.LateRelayoutCount;
+        }
+        return lateLayouts;
+    };
+
+    size_t tooWide = 1;
+    while (bar.Changes == 0 && tooWide < 60)
+        comeAndGo(++tooWide, 5);
+    ASSERT_GT(tooWide, 2u);
+    ASSERT_LT(tooWide, 60u) << "no label is too wide for the view";
+    EXPECT_EQ(comeAndGo(tooWide, 10), 0u);
+    fixture.Frames(2);
+    EXPECT_EQ(LayoutsInFrames(fixture, 20), 0u) << "a still list was laid out";
+    EXPECT_TRUE(bar.Shown);
+    EXPECT_EQ(bar.Changes, 1) << "labels of " << tooWide << " letters";
+
+    fixture.Tree->RefreshFromProvider();
+    fixture.Frames(3);
+    EXPECT_FALSE(bar.Shown);
+    EXPECT_EQ(bar.Changes, 2);
+}
+
+// The same in a view that is scrolled down and holds its rows: the tree then scrolls by itself in each such frame.
+TEST(TreeViewTests, AHeldViewShowsTheHorizontalBarOnceWhileWideItemsComeAndGo)
+{
+    EditableTreeProvider provider(60);
+    TreeFixture fixture;
+    if (!fixture.Build(provider, 160.0f, 200.0f) || !fixture.UseRowLayout())
+        GTEST_SKIP() << "No device";
+    const HorizontalBarLog bar(*fixture.Tree);
+    fixture.Tree->SetHoldsRowsInView(true);
+    auto* scroll = dynamic_cast<ScrollView*>(fixture.Tree->GetChildren().front().get());
+    ASSERT_NE(scroll, nullptr);
+    scroll->SetScrollY(20.0f * fixture.Tree->GetRowHeight());
+    fixture.Frames(3);
+    constexpr TreeId kWideItem = kNewItem + 1;
+    provider.Labels[kWideItem] = std::string(60, 'w');
+    const std::vector<TreeId> before = provider.Roots;
+    for (int i = 0; i < 10; ++i)
+    {
+        provider.Roots.insert(provider.Roots.begin() + 23, kWideItem);
+        provider.Roots.insert(provider.Roots.begin(), kNewItem);
+        provider.MarkStructureChanged();
+        fixture.Frames(1);
+        provider.Roots = before;
+        provider.MarkStructureChanged();
+        fixture.Frames(1);
+    }
+    EXPECT_TRUE(bar.Shown);
+    EXPECT_EQ(bar.Changes, 1);
+}
+
+// The provider marks an item whose content changed; the same frame can add items above it.
+TEST(TreeViewTests, AMarkedItemIsBoundInTheFrameOfAStructureChange)
+{
+    EditableTreeProvider provider(20);
+    TreeFixture fixture;
+    if (!fixture.Build(provider, 240.0f, 200.0f))
+        GTEST_SKIP() << "No device";
+    const auto labelOf = [&fixture](TreeId id) { return fixture.Tree->FindBoundRowTitle(id)->GetText(); };
+    ASSERT_EQ(labelOf(3), "item");
+
+    provider.Labels[3] = "renamed";
+    provider.MarkChanged(3);
+    provider.Roots.insert(provider.Roots.begin(), kNewItem);
+    provider.MarkStructureChanged();
+    fixture.Frames(1);
+    EXPECT_EQ(labelOf(3), "renamed");
+
+    // A provider that does not know which items changed marks all of them.
+    provider.Labels[5] = "loaded";
+    provider.MarkAllChanged();
+    fixture.Frames(1);
+    EXPECT_EQ(labelOf(5), "loaded");
+
+    // A refresh asks for every row, with no mark.
+    provider.Labels[4] = "refreshed";
+    fixture.Tree->RefreshFromProvider();
+    fixture.Frames(1);
+    EXPECT_EQ(labelOf(4), "refreshed");
+}
+
+// A press goes to the item that the pressed row shows, also after the row's item changed its line.
+TEST(TreeViewTests, APressOnAMovedRowSelectsTheItemItShows)
+{
+    EditableTreeProvider provider(8);
+    TreeFixture fixture;
+    UI::Interaction::SelectionModel selection;
+    if (!fixture.Build(provider, 240.0f, 200.0f))
+        GTEST_SKIP() << "No device";
+    ASSERT_TRUE(fixture.UseRowLayout());
+    fixture.Tree->SetSelectionModel(&selection);
+    provider.Roots = {8, 7, 6, 5, 4, 3, 2, 1};
+    provider.MarkStructureChanged();
+    fixture.Frames(2);
+
+    for (const TreeId id : {TreeId{8}, TreeId{5}, TreeId{1}})
+    {
+        const UIElement* row = fixture.Tree->FindBoundRow(id);
+        ASSERT_NE(row, nullptr);
+        fixture.Ui->OnMouseMove(row->GetLayoutX() + row->GetLayoutWidth() * 0.5f,
+                                row->GetLayoutY() + row->GetLayoutHeight() * 0.5f);
+        fixture.Frames(1);
+        fixture.Ui->OnMouseButton(0, true);
+        fixture.Frames(1);
+        fixture.Ui->OnMouseButton(0, false);
+        fixture.Frames(1);
+        EXPECT_EQ(selection.GetSelection(), std::vector<UI::Interaction::ItemId>{id});
+    }
 }

@@ -4,6 +4,7 @@
 
 #include "Mathematics/WorldPosition.h"
 #include "Memory/AllocationCountScope.h"
+#include "Memory/ScratchScope.h"
 #include "Memory/Testing/EngineAllocationsCounted.h"
 #include "Types/Fnv1a.h"
 
@@ -21,15 +22,13 @@ namespace GameEngine::PathfindingECS
 
 struct NavigationStaticGeometryTestAccess
 {
-    struct ScopedBoundsTestCounter
+    struct ScopedQueryCounters : NavigationStaticGeometry::QueryCounters
     {
-        uint64 Count = 0;
+        ScopedQueryCounters() { NavigationStaticGeometry::SetQueryCounters(this); }
+        ~ScopedQueryCounters() { NavigationStaticGeometry::SetQueryCounters(nullptr); }
 
-        ScopedBoundsTestCounter() { NavigationStaticGeometry::SetBoundsTestCounter(&Count); }
-        ~ScopedBoundsTestCounter() { NavigationStaticGeometry::SetBoundsTestCounter(nullptr); }
-
-        ScopedBoundsTestCounter(const ScopedBoundsTestCounter&) = delete;
-        ScopedBoundsTestCounter& operator=(const ScopedBoundsTestCounter&) = delete;
+        ScopedQueryCounters(const ScopedQueryCounters&) = delete;
+        ScopedQueryCounters& operator=(const ScopedQueryCounters&) = delete;
     };
 
     static size_t LargeItemCount(const NavigationStaticGeometry& geometry)
@@ -160,6 +159,31 @@ NavigationTriangles MakeTileLattice()
 
 } // namespace
 
+TEST(NavigationTileGeometryTests, TileCullingKeepsCrossingsAndBorderContactsInOrderWithoutChangingTheHeightRange)
+{
+    NavigationTriangles input;
+    input.Vertices = {
+        -4, -9,  3, -3, 0,  4, -2, 8,  1, // left of the tile, both height extremes
+        -2,  0,  1,  3, 0, -2,  3, 0,  3, // crosses with no corner inside
+         2,  0,  1,  3, 0,  1,  3, 0,  2, // touches the right border
+         1,  0,  0,  0, 0,  1,  1, 0,  2, // touches the other three borders
+         0,  0, -1,  1, 0, -3,  0, 0, -2, // below the tile on Z
+    };
+    input.Indices = {0, 1, 2, 3, 4, 5, 4, 5, 7, 6, 7, 8, 5, 1, 0, 11, 10, 9, 12, 13, 14};
+    const auto vertices = input.Vertices;
+    const std::vector<uint32> expected = {3, 4, 5, 6, 7, 8, 11, 10, 9};
+
+    Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+    input.CullOutsideXZ(0.0f, 0.0f, 2.0f, 2.0f);
+    EXPECT_EQ(scope.Count(), 0u);
+    EXPECT_EQ(input.Indices, expected);
+    EXPECT_EQ(input.Vertices, vertices);
+
+    input.CullOutsideXZ(10.0f, 10.0f, 12.0f, 12.0f);
+    EXPECT_TRUE(input.Indices.empty());
+    EXPECT_EQ(input.Vertices, vertices);
+}
+
 // The copy asks for no memory per vertex: once the thread's scratch is warm, the tile's two lists
 // each grow once.
 TEST(NavigationTileGeometryTests, ATileCopyGrowsEachListOnceWhateverItsVertexCount)
@@ -240,15 +264,15 @@ TEST(NavigationTileGeometryTests, PerTileQueriesVisitOnlyOverlappingStaticItems)
 
             NavigationTriangles indexedTriangles;
             {
-                NavigationStaticGeometryTestAccess::ScopedBoundsTestCounter counter;
+                NavigationStaticGeometryTestAccess::ScopedQueryCounters counter;
                 geometry.AppendOverlapping(minX, minZ, maxX, maxZ, indexedTriangles);
-                appendBoundsTests += counter.Count;
+                appendBoundsTests += counter.BoundsTests;
             }
             uint64 indexedHash = 0;
             {
-                NavigationStaticGeometryTestAccess::ScopedBoundsTestCounter counter;
+                NavigationStaticGeometryTestAccess::ScopedQueryCounters counter;
                 indexedHash = geometry.HashOverlapping(minX, minZ, maxX, maxZ);
-                hashBoundsTests += counter.Count;
+                hashBoundsTests += counter.BoundsTests;
             }
 
             NavigationTriangles expectedTriangles;
@@ -265,6 +289,41 @@ TEST(NavigationTileGeometryTests, PerTileQueriesVisitOnlyOverlappingStaticItems)
 
     EXPECT_LE(appendBoundsTests, kMaxIndexedBoundsTests);
     EXPECT_LE(hashBoundsTests, kMaxIndexedBoundsTests);
+}
+
+TEST(NavigationTileGeometryTests, AdjacentTilesReuseOnlyTheSharedPositionsInThisSnapshot)
+{
+    NavigationGeometrySources sources;
+    sources.Meshes = {Copied(MakeQuadMesh(4.0f, 1.0f))};
+    sources.Instances = {MakeInstance(0, {0.0f, 0.0f, 0.0f}), MakeInstance(0, {5.0f, 1.0f, 0.0f})};
+    const auto geometry = BuildNavigationStaticGeometry(sources, {}, nullptr, nullptr);
+
+    NavigationStaticGeometryTestAccess::ScopedQueryCounters counter;
+    const uint64 left = geometry.HashOverlapping(0.0f, 0.0f, 2.0f, 1.0f);
+    EXPECT_EQ(counter.PositionsHashed, 6u);
+    const uint64 right = geometry.HashOverlapping(2.0f, 0.0f, 6.0f, 1.0f);
+    EXPECT_EQ(counter.PositionsHashed, 12u);
+    EXPECT_NE(left, right);
+
+    {
+        Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        const uint64 repeat = geometry.HashOverlapping(2.0f, 0.0f, 6.0f, 1.0f);
+        EXPECT_EQ(scope.Count(), 0u);
+        EXPECT_EQ(repeat, right);
+        EXPECT_EQ(counter.PositionsHashed, 12u);
+    }
+
+    sources.Meshes.front().Triangles.Vertices[1] = 0.125f;
+    const auto changed = BuildNavigationStaticGeometry(sources, {}, nullptr, nullptr);
+    const uint64 updated = changed.HashOverlapping(0.0f, 0.0f, 2.0f, 1.0f);
+    EXPECT_NE(updated, left);
+
+    // A linear scan can use copied item ranges with new triangles.
+    NavigationStaticGeometry linear;
+    linear.Items = geometry.Items;
+    linear.Triangles = changed.Triangles;
+    linear.Bounds = changed.Bounds;
+    EXPECT_EQ(linear.HashOverlapping(0.0f, 0.0f, 2.0f, 1.0f), updated);
 }
 
 // Indexed queries produce bit-for-bit identical geometry and hashes to an unindexed scan across
@@ -364,4 +423,75 @@ TEST(NavigationTileGeometryTests, ACancelledBuildKeepsNoItemAndIndexesNone)
     EXPECT_TRUE(skipped.Triangles.Vertices.empty());
     EXPECT_TRUE(skipped.Triangles.Indices.empty());
     EXPECT_TRUE(skipped.Bounds.IsEmpty());
+}
+
+// CollectOverlappingSolidItems skips the spatial index when no solid volumes exist, returns only
+// overlapping SolidVolume items otherwise, and HashOverlapping hashes solid colliders distinctly
+// from identical-vertex hollow meshes without changing hollow-mesh hashes.
+TEST(NavigationTileGeometryTests, SolidVolumeItemsFilterOverlapsAndHashDistinctlyFromHollowMeshes)
+{
+    NavigationGeometrySources hollowSources;
+    hollowSources.Meshes = {Copied(MakeQuadMesh(4.0f, 4.0f))};
+    hollowSources.Instances = {MakeInstance(0, {0.0f, 0.0f, 0.0f}), MakeInstance(0, {20.0f, 0.0f, 0.0f})};
+    const NavigationStaticGeometry hollowGeometry =
+        BuildNavigationStaticGeometry(hollowSources, Mathematics::WorldPosition{}, nullptr, nullptr);
+    EXPECT_FALSE(hollowGeometry.HasSolidVolumes);
+
+    {
+        NavigationStaticGeometryTestAccess::ScopedQueryCounters counter;
+        Memory::ScratchScope scratch;
+        const auto solid = hollowGeometry.CollectOverlappingSolidItems(-2.0f, -2.0f, 6.0f, 6.0f, scratch);
+        EXPECT_TRUE(solid.empty());
+        EXPECT_EQ(counter.BoundsTests, 0u);
+    }
+
+    NavigationGeometrySources mixedSources = hollowSources;
+    mixedSources.Instances[0].SolidVolume = true;
+    NavigationGeometrySources::Instance farSolid = MakeInstance(0, {40.0f, 0.0f, 0.0f});
+    farSolid.SolidVolume = true;
+    mixedSources.Instances.push_back(farSolid);
+    const NavigationStaticGeometry mixedGeometry =
+        BuildNavigationStaticGeometry(mixedSources, Mathematics::WorldPosition{}, nullptr, nullptr);
+    EXPECT_TRUE(mixedGeometry.HasSolidVolumes);
+
+    // Indexed query returns only the overlapping solid item (index 0), skipping hollow (1) and distant solid (2).
+    {
+        Memory::ScratchScope scratch;
+        const auto solid = mixedGeometry.CollectOverlappingSolidItems(-2.0f, -2.0f, 30.0f, 6.0f, scratch);
+        ASSERT_EQ(solid.size(), 1u);
+        EXPECT_EQ(solid[0], 0u);
+    }
+    {
+        Memory::ScratchScope scratch;
+        const auto solid = mixedGeometry.CollectOverlappingSolidItems(15.0f, -2.0f, 30.0f, 6.0f, scratch);
+        EXPECT_TRUE(solid.empty());
+    }
+    // Unindexed linear fallback matches the indexed query.
+    NavigationStaticGeometry unindexed;
+    unindexed.Triangles = mixedGeometry.Triangles;
+    unindexed.Items = mixedGeometry.Items;
+    unindexed.Bounds = mixedGeometry.Bounds;
+    unindexed.HasSolidVolumes = mixedGeometry.HasSolidVolumes;
+    {
+        Memory::ScratchScope scratch;
+        const auto solid = unindexed.CollectOverlappingSolidItems(-2.0f, -2.0f, 30.0f, 6.0f, scratch);
+        ASSERT_EQ(solid.size(), 1u);
+        EXPECT_EQ(solid[0], 0u);
+    }
+
+    // Hollow item hash is unchanged; solid item hashes distinctly from identical-vertex hollow item.
+    const uint64 hollowLeftHash = hollowGeometry.HashOverlapping(-2.0f, -2.0f, 6.0f, 6.0f);
+    const uint64 solidLeftHash = mixedGeometry.HashOverlapping(-2.0f, -2.0f, 6.0f, 6.0f);
+    EXPECT_NE(solidLeftHash, hollowLeftHash);
+
+    const uint64 hollowRightHash = hollowGeometry.HashOverlapping(18.0f, -2.0f, 26.0f, 6.0f);
+    const uint64 mixedRightHash = mixedGeometry.HashOverlapping(18.0f, -2.0f, 26.0f, 6.0f);
+    EXPECT_EQ(mixedRightHash, hollowRightHash);
+
+    // Repeat hash query hits the cached per-item hash with zero allocations and zero extra position hashing.
+    NavigationStaticGeometryTestAccess::ScopedQueryCounters counter;
+    Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+    EXPECT_EQ(mixedGeometry.HashOverlapping(-2.0f, -2.0f, 6.0f, 6.0f), solidLeftHash);
+    EXPECT_EQ(scope.Count(), 0u);
+    EXPECT_EQ(counter.PositionsHashed, 0u);
 }

@@ -5,6 +5,8 @@
 #include "Editor/Hierarchy/HierarchyEntity/HierarchyEntityDecode.h"
 #include "UndoRedo/BookmarkCommands.h"
 #include "UndoRedo/UndoRedoService.h"
+#include "EditorChangeNotifications.h"
+#include "Editor/Settings/SettingsFiles.h"
 #include "Editor/Settings/SettingsStore.h"
 #include "Editor/EditorPaths.h"
 #include "Core/Engine.h"
@@ -28,6 +30,8 @@
 #include "Assets/Polyhaven/PolyhavenDownloadManager.h"
 #include "Assets/Polyhaven/PolyhavenService.h"
 #include "Panels/HierarchyPanel.h"
+#include "SceneView/SceneViewNoticeOverlay.h"
+#include "VersionControl/Ui/SceneIdScan.h"
 #include "Thumbnails/IThumbnailProvider.h"
 #include "Logger/Logger.h"
 #include "Scene/SceneIO.h"
@@ -39,15 +43,19 @@
 #include "Input/InputSystem.h"
 #include "Panels/ConfirmActionModal.h"
 #include "ECS/ECS.h"
+#include "ECS/ECSTemplates.h"
 #include "Editor/Hierarchy/HierarchyEntity/HierarchyEntityIcon.h"
 #include "Types/ParseNumber.h"
 #include "Types/StringUtils.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
+#include <chrono>
 #include <nlohmann/json.hpp>
 #include <filesystem>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <sstream>
 #include <string_view>
@@ -87,7 +95,78 @@ std::optional<std::size_t> BookmarkRowIndex(std::string_view rowId)
         return std::nullopt;
     return static_cast<std::size_t>(*index);
 }
+
+// The GUID of the bookmarked asset, or of the scene of a bookmarked entity. Null when the Reference holds none.
+GUID ReadBookmarkedAsset(const Bookmark& bookmark)
+{
+    const std::vector<std::string_view> fields = Split(bookmark.Reference, '|');
+    return fields.empty() ? GUID::Null() : GUID(std::string(fields.front()));
+}
+
+// The id that the scene file gives the bookmarked entity (SceneEntityTag), a view into the Reference. Empty for a
+// Reference that names no entity of a scene asset.
+std::string_view ReadBookmarkedEntity(const Bookmark& bookmark)
+{
+    const std::vector<std::string_view> fields = Split(bookmark.Reference, '|');
+    if (bookmark.Type != BookmarkType::Entity || fields.size() < 2 || ReadBookmarkedAsset(bookmark).IsNull())
+        return {};
+    return std::string_view(bookmark.Reference).substr(fields.front().size() + 1);
+}
+
+// How often the panel looks whether the startup scan of the project has ended.
+constexpr std::chrono::milliseconds kScanCheckInterval{250};
+
+// True while the registry can lack a file of the project. Ask this before the lookup: the scan can end between them.
+bool IsProjectScanRunning()
+{
+    return EngineCore::GetInstance().GetAssetManager().GetRegistry().IsStartupScanRunning(kAssetSourceAliasProject);
+}
+
+// True for the bookmark of an asset or a scene that the registry does not know: it is gone, or the startup scan has
+// not read its file yet.
+bool NamesUnknownAsset(const Bookmark& bookmark)
+{
+    if (bookmark.Type == BookmarkType::Entity)
+        return false;
+    const GUID guid = ReadBookmarkedAsset(bookmark);
+    return !guid.IsNull() && !EngineCore::GetInstance().GetAssetManager().GetRegistry().HasAssetMetadata(guid);
+}
+
+// Finds the live entities that have `sceneIds`, in one pass over the open world.
+Editor::SceneIdScan ScanOpenWorld(const std::vector<std::string_view>& sceneIds)
+{
+    Editor::SceneIdScan scan;
+    if (sceneIds.empty())
+        return scan;
+    if (const ECS::World* world = EngineCore::GetInstance().EnsurePrimaryWorld())
+    {
+        scan.Start(*world, sceneIds);
+        scan.Step(*world, std::numeric_limits<std::size_t>::max());
+    }
+    return scan;
+}
+
+// Why entities got no bookmark. `names` is not empty.
+std::string NotBookmarkedText(const std::vector<std::string>& names)
+{
+    const std::string first = "\"" + names.front() + "\"";
+    if (names.size() == 1)
+        return first + " is not in a saved scene yet: save the scene, then add the bookmark again.";
+    const std::string others =
+        names.size() == 2 ? "1 other entity" : std::to_string(names.size() - 1) + " other entities";
+    return first + " and " + others + " are not in a saved scene yet: save the scene, then add their bookmarks again.";
+}
 } // namespace
+
+std::filesystem::path FindBookmarkedFile(const Bookmark& bookmark)
+{
+    const GUID guid = ReadBookmarkedAsset(bookmark);
+    const AssetManager& assets = EngineCore::GetInstance().GetAssetManager();
+    AssetMetadata metadata;
+    if (guid.IsNull() || !assets.GetRegistry().TryGetAssetMetadata(guid, metadata))
+        return {};
+    return metadata.Path;
+}
 
 void BookmarksPanel::SetOnAddBookmark(std::function<void(const Bookmark&)> cb)
 {
@@ -108,6 +187,13 @@ BookmarksPanel::BookmarksPanel()
     // Initialize workspace root tracking (will be set when SetEditorContext is called)
     m_CurrentWorkspaceRoot = std::filesystem::path();
     
+    m_RepairedSubscription = Editor::SettingsFiles::Repaired().Subscribe(
+        [this](const std::filesystem::path& file)
+        {
+            if (file == Editor::GetCurrentEditorProjectPaths().projectEditorRoot / BookmarksKeys::kFileName)
+                RefreshBookmarks();
+        });
+
     // Don't load bookmarks here - wait for SetEditorContext to be called
     // This ensures we load the correct project's bookmarks
     
@@ -117,6 +203,8 @@ BookmarksPanel::BookmarksPanel()
 
 BookmarksPanel::~BookmarksPanel()
 {
+    if (m_ChangeNotifications)
+        m_ChangeNotifications->Unsubscribe(m_StructureToken);
     if (m_SearchBar)
         SettingsPanel::UnregisterSearchBar(m_SearchBar);
 }
@@ -125,6 +213,7 @@ void BookmarksPanel::SetEditorContext(EditorContext* context)
 {
     m_Context = context;
     m_Undo = (context && context->UndoRedo) ? context->UndoRedo : nullptr;
+    SubscribeToWorldStructure(context ? context->ChangeNotifications : nullptr);
     
     // Check if workspace root has changed (project changed)
     auto& engine = EngineCore::GetInstance();
@@ -184,6 +273,26 @@ void BookmarksPanel::SetEditorContext(EditorContext* context)
             RebuildBookmarkRows();
         }
     }
+}
+
+void BookmarksPanel::SubscribeToWorldStructure(Editor::EditorChangeNotifications* notifications)
+{
+    if (notifications == m_ChangeNotifications)
+        return;
+    if (m_ChangeNotifications)
+        m_ChangeNotifications->Unsubscribe(m_StructureToken);
+    m_ChangeNotifications = notifications;
+    m_StructureToken = {};
+    if (!m_ChangeNotifications)
+        return;
+    // The open of a scene ends with this event. The event can come during a change of the world, so the selection
+    // waits for the next drain.
+    m_StructureToken = m_ChangeNotifications->SubscribeWorldStructureChanged(
+        [this](const Editor::EditorChangeNotifications::WorldStructureChangedEvent&)
+        {
+            if (m_AwaitedBookmark)
+                PostAction([this]() { SelectAwaitedEntity(); });
+        });
 }
 
 void BookmarksPanel::OnPostLayout()
@@ -248,7 +357,7 @@ void BookmarksPanel::BuildUI()
             return;
         
         // Check for Control modifier (Ctrl on Windows/Linux, Cmd on Mac uses kModSuper)
-        const bool primaryMod = Input::IsPrimaryShortcutModifier(e.Mods);        
+        const bool primaryMod = Input::IsPrimaryModifierHeld(e.Mods);        
         if (primaryMod && e.ScrollY != 0.0f)
         {
             // Adjust row height (scroll up = increase, scroll down = decrease)
@@ -376,7 +485,7 @@ void BookmarksPanel::BuildUI()
                 dragPayload.GhostIconKind = UI::Interaction::DragGhostIconKind::AssetFile;
                 if (!assetPath.empty())
                 {
-                    const std::string ext = assetPath.extension().string();
+                    const std::string ext = LowerCaseExtension(assetPath);
                     if (ext == ".scene")
                         dragPayload.GhostThumbnailEngineName = "Icons/sceneicon.svg";
                     else if (m_Context->Thumbnails)
@@ -536,6 +645,14 @@ void BookmarksPanel::RebuildBookmarkRows()
         }
     }
     
+    std::vector<std::string_view> entityIds;
+    for (const size_t bookmarkIndex : visibleIndices)
+    {
+        if (const std::string_view id = ReadBookmarkedEntity(m_Bookmarks[bookmarkIndex]); !id.empty())
+            entityIds.push_back(id);
+    }
+    const Editor::SceneIdScan openEntities = ScanOpenWorld(entityIds);
+
     // Create rows for visible bookmarks
     // Note: CreateBookmarkRow uses the bookmark index (not display index) for callbacks
     // Validate indices before creating rows to prevent crashes
@@ -543,7 +660,7 @@ void BookmarksPanel::RebuildBookmarkRows()
     {
         if (bookmarkIndex < m_Bookmarks.size())
         {
-            CreateBookmarkRow(bookmarkIndex, m_ListContainer);
+            CreateBookmarkRow(bookmarkIndex, m_ListContainer, openEntities);
         }
     }
 
@@ -572,7 +689,7 @@ void BookmarksPanel::RebuildBookmarkRows()
     --s_RebuildDepth;
 }
 
-void BookmarksPanel::CreateBookmarkRow(size_t index, UIElement* container)
+void BookmarksPanel::CreateBookmarkRow(size_t index, UIElement* container, const Editor::SceneIdScan& openEntities)
 {
     if (!container)
         return;
@@ -612,7 +729,7 @@ void BookmarksPanel::CreateBookmarkRow(size_t index, UIElement* container)
     // Dynamic icon size needs inline style
     iconEl->Style().Set(Style::Width, StyleLength::Px(iconSize)).Set(Style::Height, StyleLength::Px(iconSize))
         .Set(Style::MinWidth, StyleLength::Px(iconSize)).Set(Style::MinHeight, StyleLength::Px(iconSize));
-    UpdateBookmarkIcon(iconEl.get(), bookmark);
+    UpdateBookmarkIcon(iconEl.get(), bookmark, openEntities);
     
     // Name label - use list-label class for consistent styling (styled via CSS class)
     auto nameLabel = std::make_unique<Label>();
@@ -984,7 +1101,7 @@ void BookmarksPanel::PerformDrop(const UI::Interaction::DropRequest& request)
                               ? static_cast<int>(request.hit.TargetId) + 1
                               : static_cast<int>(request.hit.TargetId);
         insertIndex = std::max(0, std::min(insertIndex, static_cast<int>(m_Bookmarks.size())));
-        HandleEntityPayloadDrop(entPl->treeIds, insertIndex);
+        AddEntityBookmarks(Editor::DecodeHierarchyEntities(request), static_cast<size_t>(insertIndex));
         return;
     }
 
@@ -1059,7 +1176,7 @@ void BookmarksPanel::PerformDrop(const UI::Interaction::DropRequest& request)
             std::filesystem::path thumbPath = PolyhavenService::GetThumbnailPath(item.slug);
             std::error_code ec;
             if (std::filesystem::exists(thumbPath, ec))
-                bookmark.IconPath = thumbPath.string();
+                bookmark.IconPath = PathToUtf8(thumbPath);
 
             AddBookmarkAt(bookmark, static_cast<size_t>(at));
 
@@ -1352,6 +1469,13 @@ void BookmarksPanel::NavigateToBookmark(size_t index)
     
 void BookmarksPanel::NavigateToBookmark(const Bookmark& bookmark)
 {
+    if (IsProjectScanRunning() && !ReadBookmarkedAsset(bookmark).IsNull() && FindBookmarkedFile(bookmark).empty())
+    {
+        Editor::ShowSceneViewNoticeOrDialog("File not read yet",
+                                            "The editor still reads the files of the project: click \"" +
+                                                bookmark.Name + "\" again in a moment.");
+        return;
+    }
     switch (bookmark.Type)
     {
     case BookmarkType::Asset:
@@ -1381,167 +1505,106 @@ void BookmarksPanel::NavigateToBookmark(const Bookmark& bookmark)
                 m_AssetsPanel->NavigateToAndSelectAsset(std::filesystem::path(bookmark.Reference));
         }
         else
-            NavigateToAsset(bookmark.Reference);
+            NavigateToAsset(bookmark);
         break;
     }
     case BookmarkType::Scene:
-        NavigateToScene(bookmark.Reference);
+        NavigateToAsset(bookmark);
         break;
     case BookmarkType::Entity:
-    {
-        size_t sep = bookmark.Reference.find('|');
-        if (sep != std::string::npos)
-        {
-            std::string scenePath = bookmark.Reference.substr(0, sep);
-            std::string entityId = bookmark.Reference.substr(sep + 1);
-            NavigateToEntity(scenePath, entityId);
-        }
+        NavigateToEntity(bookmark);
         break;
     }
-    }
 }
 
-void BookmarksPanel::NavigateToAsset(const std::string& guidStr)
+void BookmarksPanel::NavigateToAsset(const Bookmark& bookmark)
 {
-    if (!m_AssetsPanel || guidStr.empty())
-        return;
-    
-    // Convert GUID string to GUID
-    GUID guid(guidStr);
-    if (guid.IsNull())
-        return;
-    
-    // Get asset path from GUID
-    auto& engine = EngineCore::GetInstance();
-    AssetRegistry& registry = engine.GetAssetManager().GetRegistry();
-    AssetMetadata metadata;
-    if (!registry.TryGetAssetMetadata(guid, metadata))
-        return;
-    
-    if (metadata.Path.empty())
-        return;
-    
-    // Navigate to and select the asset
-    m_AssetsPanel->NavigateToAndSelectAsset(metadata.Path);
+    const std::filesystem::path file = FindBookmarkedFile(bookmark);
+    if (m_AssetsPanel && !file.empty())
+        m_AssetsPanel->NavigateToAndSelectAsset(file);
 }
 
-void BookmarksPanel::NavigateToScene(const std::string& guidStr)
+bool BookmarksPanel::IsInOpenScene(const Bookmark& bookmark) const
 {
-    if (!m_AssetsPanel || guidStr.empty())
-        return;
-    
-    // Convert GUID string to GUID
-    GUID guid(guidStr);
-    if (guid.IsNull())
-        return;
-    
-    // Get scene path from GUID
-    auto& engine = EngineCore::GetInstance();
-    AssetRegistry& registry = engine.GetAssetManager().GetRegistry();
-    AssetMetadata metadata;
-    if (!registry.TryGetAssetMetadata(guid, metadata))
-        return;
-    
-    if (metadata.Path.empty())
-        return;
-    
-    // Navigate to and select the scene (same as asset)
-    m_AssetsPanel->NavigateToAndSelectAsset(metadata.Path);
+    const std::optional<std::filesystem::path> open = m_GetCurrentScenePath ? m_GetCurrentScenePath() : std::nullopt;
+    const std::filesystem::path scene = FindBookmarkedFile(bookmark);
+    std::error_code error;
+    return open && !scene.empty() && (*open == scene || std::filesystem::equivalent(*open, scene, error));
 }
 
-void BookmarksPanel::NavigateToEntity(const std::string& scenePath, const std::string& entityId)
+void BookmarksPanel::NavigateToEntity(const Bookmark& bookmark)
 {
-    if (!m_HierarchyPanel || entityId.empty())
+    if (ReadBookmarkedEntity(bookmark).empty())
         return;
+    m_AwaitedBookmark.reset();
 
-    // If the bookmark has a scene path, check whether it matches the currently loaded scene.
-    if (!scenePath.empty() && m_GetCurrentScenePath && m_OnOpenScene)
+    if (IsInOpenScene(bookmark))
     {
-        auto currentOpt = m_GetCurrentScenePath();
-        bool sameScene = false;
-        if (currentOpt.has_value())
-        {
-            try
-            {
-                sameScene = std::filesystem::equivalent(*currentOpt, std::filesystem::path(scenePath));
-            }
-            catch (...)
-            {
-                sameScene = (currentOpt->string() == scenePath);
-            }
-        }
+        SelectBookmarkedEntity(bookmark);
+        return;
+    }
+    const std::filesystem::path scene = FindBookmarkedFile(bookmark);
+    if (scene.empty())
+    {
+        Editor::ShowSceneViewNoticeOrDialog("Scene not found",
+                                            "The scene of \"" + bookmark.Name +
+                                                "\" is not in the project anymore: remove its bookmark, or put the "
+                                                "scene file back.");
+        return;
+    }
 
-        if (!sameScene)
-        {
-            // Lazily create the confirm modal (child UIElement, not owned by shared_ptr)
-            if (!m_OpenSceneConfirm)
-            {
-                auto modal = std::make_unique<ConfirmActionModal>();
-                m_OpenSceneConfirm = modal.get();
-                AddChild(std::move(modal));
-                m_OpenSceneConfirm->SetOnCancel([this]()
-                {
-                    m_PendingEntityNavScenePath.clear();
-                    m_PendingEntityNavEntityId.clear();
-                });
-            }
-
-            m_PendingEntityNavScenePath = std::filesystem::path(scenePath);
-            m_PendingEntityNavEntityId = entityId;
-
-            m_OpenSceneConfirm->SetOnConfirm([this]()
-            {
-                const std::filesystem::path sp = m_PendingEntityNavScenePath;
-                const std::string eid = m_PendingEntityNavEntityId;
-                m_PendingEntityNavScenePath.clear();
-                m_PendingEntityNavEntityId.clear();
-                if (m_OnOpenScene)
-                {
-                    m_OnOpenScene(sp);
-                    // Two deferred drains later the scene open has settled.
-                    SelectEntityAfterDrains(eid, 2);
-                }
-            });
-
-            const std::string sceneName = std::filesystem::path(scenePath).filename().string();
-            m_OpenSceneConfirm->Show(
-                "Open Scene",
-                "The entity belongs to \"" + sceneName + "\".\nOpen this scene?",
-                "Open Scene");
+    // Lazily create the confirm modal (child UIElement, not owned by shared_ptr)
+    if (!m_OpenSceneConfirm)
+    {
+        auto modal = std::make_unique<ConfirmActionModal>();
+        m_OpenSceneConfirm = modal.get();
+        AddChild(std::move(modal));
+    }
+    m_OpenSceneConfirm->SetOnConfirm([this, bookmark, scene]()
+    {
+        const ECS::World* world = EngineCore::GetInstance().EnsurePrimaryWorld();
+        if (!m_OnOpenScene || !world)
             return;
-        }
-    }
-
-    SelectEntityById(entityId);
+        m_AwaitedBookmark = bookmark;
+        m_AwaitedSinceReset = world->GetLifecycleResetGeneration();
+        m_OnOpenScene(scene);
+    });
+    m_OpenSceneConfirm->Show(
+        "Open Scene",
+        "The entity belongs to \"" + PathToUtf8(scene.filename()) + "\".\nOpen this scene?",
+        "Open Scene");
 }
 
-void BookmarksPanel::SelectEntityAfterDrains(std::string entityId, int drains)
+void BookmarksPanel::SelectAwaitedEntity()
 {
-    if (drains <= 0)
+    const ECS::World* world = EngineCore::GetInstance().EnsurePrimaryWorld();
+    if (!m_AwaitedBookmark || !world || world->GetLifecycleResetGeneration() == m_AwaitedSinceReset)
+        return;
+    const Bookmark bookmark = std::move(*m_AwaitedBookmark);
+    m_AwaitedBookmark.reset();
+    if (IsInOpenScene(bookmark))
+        SelectBookmarkedEntity(bookmark);
+}
+
+void BookmarksPanel::SelectBookmarkedEntity(const Bookmark& bookmark)
+{
+    const std::string_view id = ReadBookmarkedEntity(bookmark);
+    if (id.empty() || !m_HierarchyPanel)
+        return;
+    const ECS::EntityHandle found = ScanOpenWorld({id}).Find(id);
+    if (found.IsValid())
     {
-        SelectEntityById(entityId);
+        m_HierarchyPanel->SelectEntity(found);
         return;
     }
-    PostAction([this, entityId = std::move(entityId), drains] { SelectEntityAfterDrains(entityId, drains - 1); });
+    Editor::ShowSceneViewNoticeOrDialog(
+        "Entity not found",
+        "\"" + bookmark.Name + "\" is not in \"" + PathToUtf8(FindBookmarkedFile(bookmark).filename()) +
+            "\" anymore: remove its bookmark, or bookmark the entity that replaced it.");
 }
 
-void BookmarksPanel::SelectEntityById(const std::string& entityId)
-{
-    if (!m_HierarchyPanel || entityId.empty())
-        return;
-
-    ECS::World* world = EngineCore::GetInstance().EnsurePrimaryWorld();
-    if (!world)
-        return;
-
-    const std::optional<ECS::EntityHandle> entity = ECS::EntityHandle::Parse(entityId);
-    if (!entity || !world->IsValid(*entity))
-        return;
-
-    m_HierarchyPanel->SelectEntity(*entity);
-}
-
-void BookmarksPanel::UpdateBookmarkIcon(UIElement* iconEl, const Bookmark& bookmark)
+void BookmarksPanel::UpdateBookmarkIcon(UIElement* iconEl, const Bookmark& bookmark,
+                                        const Editor::SceneIdScan& openEntities)
 {
     if (!iconEl)
         return;
@@ -1562,7 +1625,7 @@ void BookmarksPanel::UpdateBookmarkIcon(UIElement* iconEl, const Bookmark& bookm
             std::filesystem::path thumbPath = PolyhavenService::GetThumbnailPath(slug);
             std::error_code ec;
             if (std::filesystem::exists(thumbPath, ec))
-                UI::Layout::SetBackgroundPath(*iconEl, thumbPath.string());
+                UI::Layout::SetBackgroundPath(*iconEl, PathToUtf8(thumbPath));
             else
                 iconEl->AddClass(GetDefaultIconForType(bookmark.Type));
             return;
@@ -1716,24 +1779,15 @@ void BookmarksPanel::UpdateBookmarkIcon(UIElement* iconEl, const Bookmark& bookm
         }
     }
     
-    // For entity bookmarks: try to decode the entity and apply hierarchy entity icon classes
-    // so the icon matches what the hierarchy panel shows (e.g. sphere, camera, light, etc.)
+    // An entity of the open scene has the icon of its Hierarchy row. An id can be in more than one scene.
     if (bookmark.Type == BookmarkType::Entity)
     {
-        size_t sep = bookmark.Reference.find('|');
-        if (sep != std::string::npos)
-        {
-            const std::optional<ECS::EntityHandle> handle =
-                ECS::EntityHandle::Parse(std::string_view(bookmark.Reference).substr(sep + 1));
-            ECS::World* world = EngineCore::GetInstance().EnsurePrimaryWorld();
-            if (handle && world && world->IsValid(*handle))
-            {
-                Editor::ApplyHierarchyEntityIconClassesToIcon(world, iconEl, *handle);
-                return;
-            }
-        }
-        // Entity not in current scene — show generic entity icon
-        iconEl->AddClass("bookmark-icon-entity");
+        const ECS::EntityHandle entity = openEntities.Find(ReadBookmarkedEntity(bookmark));
+        if (entity.IsValid() && IsInOpenScene(bookmark))
+            Editor::ApplyHierarchyEntityIconClassesToIcon(EngineCore::GetInstance().EnsurePrimaryWorld(), iconEl,
+                                                          entity);
+        else
+            iconEl->AddClass("bookmark-icon-entity");
         return;
     }
 
@@ -1857,12 +1911,7 @@ void BookmarksPanel::LoadBookmarks()
     auto bookmarksPath = projectPaths.projectEditorRoot / BookmarksKeys::kFileName;
     Editor::SettingsStore store(bookmarksPath);
     
-    std::string err;
-    if (!store.Load(&err))
-    {
-        // No bookmarks file is OK for new projects
-        return;
-    }
+    (void)store.Load(); // a broken file gives the changes that wait for its repair
     
     if (!store.Contains(BookmarksKeys::kBookmarksKey))
         return;
@@ -1874,6 +1923,10 @@ void BookmarksPanel::LoadBookmarks()
             return;
         
         auto& engine = EngineCore::GetInstance();
+        nlohmann::json keptJson = nlohmann::json::array();
+        std::string dropped;
+        const bool scanRuns = IsProjectScanRunning();
+        bool waitsForScan = false;
         
         for (const auto& bmJson : bookmarksJson)
         {
@@ -1883,9 +1936,14 @@ void BookmarksPanel::LoadBookmarks()
             bookmark.Name = bmJson.value("name", "");
             bookmark.IconPath = bmJson.value("iconPath", "");
             bookmark.Order = bmJson.value("order", 0);
+
+            if (bookmark.Type == BookmarkType::Entity && ReadBookmarkedEntity(bookmark).empty())
+            {
+                dropped += (dropped.empty() ? "\"" : ", \"") + bookmark.Name + "\"";
+                continue;
+            }
+            keptJson.push_back(bmJson);
             
-            // Validate bookmark still exists
-            bool isValid = true;
             const bool isOnlineRef = bookmark.Reference.rfind("polyhaven:", 0) == 0;
 
             // Upgrade polyhaven: references to real GUIDs if the asset has been downloaded.
@@ -1908,21 +1966,10 @@ void BookmarksPanel::LoadBookmarks()
                 }
             }
 
-            if (!isOnlineRef && (bookmark.Type == BookmarkType::Asset || bookmark.Type == BookmarkType::Scene))
-            {
-                GUID guid(bookmark.Reference);
-                if (!guid.IsNull())
-                {
-                    AssetRegistry& registry = engine.GetAssetManager().GetRegistry();
-                    AssetMetadata metadata;
-                    if (!registry.TryGetAssetMetadata(guid, metadata))
-                    {
-                        isValid = false;
-                    }
-                }
-            }
-            
-            if (isValid)
+            // During the scan an unknown asset stays in the list, so that a save keeps it in the file.
+            const bool isUnknown = NamesUnknownAsset(bookmark);
+            waitsForScan |= isUnknown && scanRuns;
+            if (!isUnknown || scanRuns)
             {
                 // Skip duplicates (same type + normalized reference); do not allow duplicates
                 const std::string refNorm = NormalizeReferenceForDuplicateCheck(bookmark);
@@ -1946,10 +1993,24 @@ void BookmarksPanel::LoadBookmarks()
             }
         }
         
+        if (!dropped.empty())
+        {
+            Logger::Log::Warning("[BookmarksPanel] Dropped these entity bookmarks, because they do not name an "
+                                 "entity of a saved scene: {}. Bookmark the entities again.",
+                                 dropped);
+            store.SetJson(BookmarksKeys::kBookmarksKey, std::move(keptJson));
+            std::string err;
+            if (!store.Save(&err))
+                Logger::Log::Error("[BookmarksPanel] Failed to save bookmarks: {}", err);
+        }
+
         // After loading, sort by order to ensure correct display order
         // (order 0 = top, higher orders = below)
         std::sort(m_Bookmarks.begin(), m_Bookmarks.end(), 
             [](const Bookmark& a, const Bookmark& b) { return a.Order < b.Order; });
+
+        if (waitsForScan)
+            ScheduleScanCheck();
     }
     catch (const std::exception& e)
     {
@@ -1957,6 +2018,43 @@ void BookmarksPanel::LoadBookmarks()
     }
     
     RebuildBookmarkRows();
+}
+
+void BookmarksPanel::ScheduleScanCheck()
+{
+    UIManager* owner = GetOwnerManager();
+    Scheduler::IScheduler* scheduler = owner ? owner->GetScheduler() : nullptr;
+    if (m_ScanCheckScheduled || !scheduler)
+        return;
+    m_ScanCheckScheduled = true;
+    scheduler->ScheduleAfter(kScanCheckInterval,
+                             [panel = MakeWeakRef(this)]()
+                             {
+                                 if (BookmarksPanel* live = panel.Get())
+                                     live->CheckScan();
+                             });
+}
+
+void BookmarksPanel::CheckScan()
+{
+    m_ScanCheckScheduled = false;
+    // A panel whose floating window closed has no manager.
+    UIManager* owner = GetOwnerManager();
+    if (!owner)
+        return;
+    // A pressed or dragged row is known by its index, so the list keeps its order until the pointer is up.
+    const UI::Interaction::DragDropManager* drag = owner->GetDragDropManager();
+    if (IsProjectScanRunning() || m_DragPending || (drag && drag->IsDragging()))
+    {
+        ScheduleScanCheck();
+        return;
+    }
+    if (std::erase_if(m_Bookmarks, NamesUnknownAsset) > 0)
+    {
+        m_SelectedIndices.clear();
+        m_SelectionAnchor = 0;
+    }
+    RebuildRowsAndRelayout();
 }
 
 void BookmarksPanel::SaveRowHeight()
@@ -1999,12 +2097,7 @@ void BookmarksPanel::LoadRowHeight()
     auto bookmarksPath = projectPaths.projectEditorRoot / BookmarksKeys::kFileName;
     Editor::SettingsStore store(bookmarksPath);
     
-    std::string err;
-    if (!store.Load(&err))
-    {
-        // No bookmarks file is OK, use default
-        return;
-    }
+    (void)store.Load();
     
     double rowHeight = 32.0;
     if (store.TryGetDouble(BookmarksKeys::kRowHeightKey, rowHeight))
@@ -2195,18 +2288,6 @@ void BookmarksPanel::SetupDropHandlers(UIElement* container)
                 e.Stop();
                 return;
             }
-            else if (!g_DragState.scenePath.empty() && !g_DragState.entityId.empty())
-            {
-                std::string scenePath = g_DragState.scenePath;
-                std::string entityId = g_DragState.entityId;
-                g_DragState.active = false;
-                g_DragState.scenePath.clear();
-                g_DragState.entityId.clear();
-                HandleEntityDrop(scenePath, entityId);
-                forceRefresh();
-                e.Stop();
-                return;
-            }
         }
         
         g_DragState.active = false;
@@ -2334,65 +2415,37 @@ void BookmarksPanel::RefreshBookmarks()
     }
 }
 
-void BookmarksPanel::HandleEntityDrop(const std::string& scenePath, const std::string& entityId)
+void BookmarksPanel::AddEntityBookmarks(const std::vector<ECS::EntityHandle>& entities, size_t insertIndex)
 {
-    if (scenePath.empty() || entityId.empty())
+    EngineCore& engine = EngineCore::GetInstance();
+    const ECS::World* world = engine.EnsurePrimaryWorld();
+    if (!world)
         return;
+    const std::optional<std::filesystem::path> scene = m_GetCurrentScenePath ? m_GetCurrentScenePath() : std::nullopt;
+    const GUID sceneGuid = scene ? engine.GetAssetManager().ResolveAssetGuid(*scene) : GUID::Null();
 
-    std::string entityName = entityId;
-    ECS::World* world = EngineCore::GetInstance().EnsurePrimaryWorld();
-    const std::optional<ECS::EntityHandle> handle = ECS::EntityHandle::Parse(entityId);
-    if (world && handle && world->IsValid(*handle))
+    std::vector<std::string> withoutSceneId;
+    for (const ECS::EntityHandle entity : entities)
     {
-        if (const auto* name = world->GetComponent<Components::Name>(*handle))
-            if (!name->View().empty())
-                entityName = std::string(name->View());
-    }
-
-    Bookmark bookmark;
-    bookmark.Type = BookmarkType::Entity;
-    bookmark.Reference = scenePath + "|" + entityId;
-    bookmark.Name = entityName;
-    bookmark.IconPath = "";
-
-    AddBookmark(bookmark);
-}
-
-void BookmarksPanel::HandleEntityPayloadDrop(const std::vector<std::uint64_t>& treeIds, int insertIndex)
-{
-    std::string scenePath;
-    if (m_GetCurrentScenePath)
-    {
-        auto opt = m_GetCurrentScenePath();
-        if (opt.has_value())
-            scenePath = opt->string();
-    }
-
-    ECS::World* world = EngineCore::GetInstance().EnsurePrimaryWorld();
-    int at = (insertIndex >= 0) ? insertIndex : static_cast<int>(m_Bookmarks.size());
-
-    for (size_t i = 0; i < treeIds.size(); ++i)
-    {
-        const ECS::EntityHandle handle = Editor::DecodeHierarchyTreeId(treeIds[i]);
-
-        std::string entityName = "Entity";
-        if (world && world->IsValid(handle))
+        if (!world->IsValid(entity))
+            continue;
+        const auto* name = world->GetComponent<Components::Name>(entity);
+        std::string entityName = name && !name->View().empty() ? std::string(name->View()) : std::string("Entity");
+        const auto* tag = world->GetComponent<Components::SceneEntityTag>(entity);
+        if (sceneGuid.IsNull() || !tag || tag->View().empty())
         {
-            if (auto* n = world->GetComponent<Components::Name>(handle))
-                if (!n->View().empty())
-                    entityName = std::string(n->View());
+            withoutSceneId.push_back(std::move(entityName));
+            continue;
         }
-
-        const std::string entityId = handle.ToString();
 
         Bookmark bookmark;
         bookmark.Type = BookmarkType::Entity;
-        bookmark.Reference = scenePath + "|" + entityId;
-        bookmark.Name = entityName;
-        bookmark.IconPath = "";
-
-        AddBookmarkAt(bookmark, static_cast<size_t>(at + static_cast<int>(i)));
+        bookmark.Reference = sceneGuid.ToString() + "|" + std::string(tag->View());
+        bookmark.Name = std::move(entityName);
+        AddBookmarkAt(bookmark, insertIndex++);
     }
+    if (!withoutSceneId.empty())
+        Editor::ShowSceneViewNoticeOrDialog("Not bookmarked", NotBookmarkedText(withoutSceneId));
 }
 
 } // namespace GameEngine

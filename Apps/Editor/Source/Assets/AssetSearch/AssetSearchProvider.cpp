@@ -154,10 +154,12 @@ std::string AssetSearchProvider::GetPlaceholderText() const
         return "Search " + m_ListNames.All;
     if (!m_PlaceholderText.empty())
         return m_PlaceholderText;
+    // The one type's name qualifies the default: "Search Day Cycle Profile assets...". A picker for
+    // several types, or for Unknown, which has no name, keeps the default.
     if (m_TypeFilter.size() == 1)
     {
-        AssetType type = *m_TypeFilter.begin();
-        return "Search " + AssetTypeToString(type) + "s...";
+        if (const String typeName = AssetTypeDisplayName(*m_TypeFilter.begin()); !typeName.empty())
+            return "Search " + typeName + " assets...";
     }
     return "Search assets...";
 }

@@ -5,63 +5,105 @@ sidebar:
   order: 12
 ---
 
-A scene has one wind. The `SceneWind` component sets it: the direction the air moves to, its speed, its gusts, and up to four layers of wind by height. A script reads the wind at any point in the world and changes it by setting the component.
+New scenes have an entry named **Wind**. Select it to edit its **Wind Volume**. With **Global** on, the volume covers the whole scene at every height. You can also add **Wind Volume** to an entity in a scene that has no wind.
 
-A scene without a `SceneWind` has the default wind: 8 meters per second toward 30 degrees, with moderate gusts. If a scene has more than one `SceneWind`, the one on the entity with the lowest handle applies, and the log names it with a warning. Handles compare by version first and then by index, so the entity `7:1` comes before `3:2`. Remove the others.
+For a sheltered courtyard, add a second Wind Volume. Leave **Global** off, set **Blend Mode** to **Override**, set **Priority** higher than the global wind and set **Speed** to zero. Move and scale its Transform to cover the courtyard. Grass and trees inside the box should be still. Use `Wind.SampleNow` at the same point to check what a game reads.
 
-The engine's grass, trees, water and clouds have their own wind settings. They do not read the scene wind yet.
+## Wind Volume settings
 
-Add Component does not list `SceneWind`. Add it to an entity in the scene file (the lines in [Layers by height](#layers-by-height)) or from a script.
+Local volumes support box, sphere, capsule and cylinder shapes. **Blend Distance** fades their effect outside the boundary. Turning on **Global** hides the shape and boundary controls and keeps their values. It also makes height layers available.
 
-## The SceneWind component
+Volumes apply in ascending priority order. At equal priority, global volumes apply before local zones. Within each group, ties use the saved entity ID in ascending order. New global volumes without IDs follow saved globals. Volumes without IDs in the same group use runtime handle order. Once saved, the assigned IDs determine their order. Give overlapping volumes distinct priorities when order matters. A full-weight global override replaces earlier contributions. Keep a shelter at the same or higher priority than the global wind. When full global overrides tie for the highest priority, the Inspector and log name the winner. Saving can change the winner if a volume needs a new ID. **Weight** controls the share of the change. **Additive** adds a velocity. An additive volume with zero velocity attenuates the incoming wind.
 
-| Field | Unit | Default | What it does |
-|---|---|---|---|
-| `BlowsToward` | degrees | 30 | The direction the air moves to. 0 is +X (east) and 90 is +Z (north). Any angle: it wraps. |
-| `Speed` | meters per second, 0 to 200 | 8 | The steady speed at height 0. 8 is a fresh breeze and 20 is a gale. |
-| `Gustiness` | 0 to 1 | 0.35 | The share of the speed that rises and falls. At 0.35 the wind moves between 65% and 135% of its speed, and averages its speed. |
-| `GustSize` | meters, 1 to 10000 | 70 | The length of the largest gust. |
-| `GustSeed` | none | 3 | Picks the gust pattern. Two scenes with the same seed have the same gusts. |
-| `LayerCount` | 0 to 4 | 0 | The number of layers in use, from the first. |
-| `Layers` | | | Four slots. Each layer has a `Height` in meters (world Y on a flat world, meters above the radius on a planet), a `BlowsToward` and a `Speed` from 0 to 200 meters per second. |
+| Field | Meaning |
+|---|---|
+| `DirectionX`, `DirectionY`, `DirectionZ` | Direction the air travels. The engine normalizes it. A zero vector uses +X. |
+| `Speed` | Meters per second at ground level, from 0 to 200. The Wind entry starts at 8 m/s toward the southwest, about 217° from east. |
+| `Turbulence` | **Gustiness** in the Inspector. At 0.35, a single wind varies from 65% to 135% of its steady speed. |
+| `GustScale` | **Gust Size** in meters, from 1 to 10,000. The Wind entry starts at 20 meters. |
+| `GustFrequency` | At 0.5 gusts move with the air. At 0 they stand still. The Wind entry starts at 1.125, which moves the gust pattern at 18 m/s at the initial wind speed. |
+| `GustSeed` | Chooses the pattern. |
+| `LayerCount`, `Layers` | Up to four height layers for a global volume. Each has a height in meters, direction in degrees and speed in meters per second. |
 
-`BlowsToward` names where the air goes, not where it comes from. A weather report names where the wind comes from, so a north wind of a weather report is a `BlowsToward` of -90.
+## Scenes without a global wind
 
-Each value has one range, the same in the Inspector and in the engine. A value out of its range is replaced by the nearest valid value, and the log gives the field and the range: a speed is 0 to 200 meters per second, a gustiness 0 to 1, a gust size 1 to 10000 meters, and a layer count 0 to 4. A direction wraps into 0 to 360 degrees, so 450 is 90 and -90 is 270. A height and a gust seed take any number. A value that is not a number is replaced: a speed and a layer's values by 0, the other values by their defaults.
+With no Wind Volume, the air is still. If the scene contains only local volumes, the air stays still outside them. Gameplay queries, [terrain grass](../terrain/terrain-grass.mdx#let-grass-follow-the-scene-wind), trees and [ocean waves](../rendering/ocean-surface-detail.mdx#wind-and-wave-size) read the same field. Queries return zero before the first wind update.
+
+Trees use the steady velocity at their position. At 8 m/s a tree with wind enabled has its default sway amplitude. Its **Frequency** and **Scale** control the animation.
+
+## Move wind settings to a Wind Volume
+
+In a project of an older engine, the sea, the grass and the trees each had a wind of their own, and a scene needed no line for it. [The script that converts a project](../assets/prefabs.mdx#converting-an-older-project) lists each scene where they stand still now. With `--add-wind` it adds the object **Wind** to these scenes:
+
+```sh title="List the scenes, then give each one its wind"
+python Tools/Scripts/convert_project.py --dry-run MyGame
+python Tools/Scripts/convert_project.py --add-wind MyGame
+```
+
+The new object has the wind of the sea. In a scene without a sea, it has the wind of the `SceneWind`, else of the grass, else of the trees. The gusts are those of the grass, else those of the `SceneWind`. A scene has one wind now, so the script also prints each wind that was different. A subscene gets no wind of its own: the scene that holds it has it.
+
+A sea with the old speed 0 stays calm, and the script adds no wind to its scene. When this scene has grass or trees, the script names it. Put a Wind Volume with **Global** off and the **Speed** 8 over them: the sea does not read it.
+
+The script does not change a Wind Volume that the scene has. An older engine counted its speed in parts of the usual bend, and today it is in m/s. The script names each such volume. Multiply its **Speed** by 8 in the Inspector, or by 11.3 when it moves only trees. The sea did not read a volume then, and reads each global one now.
+
+To move the settings by hand, do these steps.
+
+**Read the old values in the `.scene` file before you save it.** The loader reports and ignores the old wind fields. Saving removes them from the file. If an older scene has a full-weight global override, keep it and multiply its **Speed** by 8. Otherwise, add one **Wind Volume** and set the following fields. Give it a lower priority than any volumes that should modify it.
+
+For water, keep the scene's global wind if one exists. Otherwise use the former `OceanRenderer.GlobalWindSpeed` and `GlobalWindDirection`, or the spectrum's `WindSpeed` and `WindDirectionDegrees` if there was no renderer. Set **Speed** in m/s and **Direction** to (cos θ, 0, sin θ), converting the old degrees to radians first. For 25° use (0.906308, 0, 0.422618). Move `GlobalWindTurbulence` to `OceanWaveSpectrum.Turbulence` (**FFT Spread**). Update scripts and spectrum assets before removing the old fields. Rebuild baked FFT collision data when the spectrum changes.
+
+A scene without old wind fields can also change without a warning. Local zones, partial overrides and additive volumes now start from still air. To keep the former default for gameplay queries, use a global **Override** with **Weight** 1, **Direction** (0.866025, 0, 0.5) and **Speed** 8. If the grass used a different direction, choose which direction to keep.
+
+| Inspector field | How to transfer the grass settings | Example with the original defaults |
+|---|---|---|
+| **Global**, **Blend Mode**, **Weight** | Cover the scene with a full override. | On, **Override**, 1 |
+| **Direction X**, **Direction Y**, **Direction Z** | Use `cos(a)`, 0, and `sin(a)`. The angle `a` is `TerrainGrass.windDirection` in radians. | −2.5 radians gives (−0.801144, 0, −0.598472). |
+| **Speed (m/s)** | Set this to 8 for the original bend. A volume added from the menu starts at 1. Keep **Wind Strength** on the grass. | 8 |
+| **Gustiness** | Set 0.359322. The old grass settings had no Gustiness field to copy. | 0.359322 (about 0.36) |
+| **Gust Size (m)** | Divide 1 by `windGustScale` in cycles per meter. | 1 / 0.05 = 20 m |
+| **Gust Frequency** | Use `0.5 × windGustSpeed × Gust Size / Speed` with a positive speed. | 0.5 × 0.9 × 20 / 8 = 1.125. The pattern travels at 18 m/s. |
+| **Gust Seed** | Copy `windSeed`. | 3 |
+
+For example, if your grass used `windGustSpeed = 0.65` with the other defaults, use **Gust Frequency** 0.8125 for 13 m/s.
+
+To match a tree, use the horizontal part of `EZTree.wind.strength` in the tree's local axes. Rotate it with the tree to get the world direction. Set **Speed (m/s)** to the vector length times 11.314. For an unrotated tree, (0.5, 0, 0.5) gives 8 m/s toward +X and +Z. A zero vector gives still air. Keep **Enabled**, **Frequency**, and **Scale** on the tree.
+
+Grass and trees now share one wind. The original grass and an unrotated tree faced almost opposite directions. Choose which direction to keep if they differed. Use local volumes for distinct areas. On a planet, the global direction follows the surface.
+
+Remove the old fields from hand-authored files after conversion. C# scripts that use `TerrainGrass.WindDirection`, `WindGustSpeed`, `WindGustScale`, or `WindSeed` produce compiler error CS1061. Edit the Wind Volume instead.
 
 ## Gusts
 
-The wind now at a point is the steady wind times a gust factor:
+Each volume varies its own steady velocity before blending. For one volume the formula is
 
-```text title="The wind now"
-now = steady x (1 + Gustiness x gust)
+```text
+now = steady × (1 + Turbulence × gust)
 ```
 
-The gust is a value from -1 to 1 that rises and falls over the ground in a pattern of gusts up to `GustSize` meters long. Over the ground it averages 0, so the wind now averages the steady wind, and `SampleMean` is the mean of `SampleNow`. On a flat world the pattern moves downwind with the air, so a gust reaches a field, a flag and a sail at the same moment. When the wind turns, the gusts that are there stay where they are and move off in the new direction. The steady wind never changes direction with a gust: a gust only changes the speed.
-
-The gusts move on the engine's animation clock. The clock does not jump after a slow frame, and it runs while the game is paused in the editor.
+The gust varies from −1 to 1. The pattern travels with the [time of the world](./time-and-the-simulation-clock.mdx#pause-and-time-scale): it stops while the game is paused and follows the time scale. Turning the wind changes where gusts go next and keeps the distance they have already traveled.
 
 ## Layers by height
 
 With no layer, the wind is the same at every height. The component's own fields are the wind at height 0, and each layer is the wind at its height. Between two heights the wind is the blend of the two. Below the lowest height and above the highest, that height's wind holds. A layer at height 0 holds at 0 and above. The layers can be in any order in the component.
 
 ```text title="A wind that turns and grows with height"
-SceneWind.BlowsToward = 30
-SceneWind.Speed = 6
-SceneWind.LayerCount = 2
-SceneWind.Layers0.Height = 500
-SceneWind.Layers0.BlowsToward = 60
-SceneWind.Layers0.Speed = 14
-SceneWind.Layers1.Height = 3000
-SceneWind.Layers1.BlowsToward = 75
-SceneWind.Layers1.Speed = 30
+WindVolume.isGlobal = true
+WindVolume.direction = (0.8660254, 0, 0.5)
+WindVolume.speed = 6
+WindVolume.layerCount = 2
+WindVolume.layers0.height = 500
+WindVolume.layers0.blowsToward = 60
+WindVolume.layers0.speed = 14
+WindVolume.layers1.height = 3000
+WindVolume.layers1.blowsToward = 75
+WindVolume.layers1.speed = 30
 ```
 
 A layer with a speed of 0 at the top of the air stops the wind above it.
 
 ## On a planet
 
-On a flat world, the height is the world Y and the wind is level. In a scene with a planet terrain, the wind follows the planet's surface. Up points away from the planet's center, and the height is the distance above the planet's radius. East goes around the planet's axis (the world Y axis), and north goes toward the top pole. A wind toward 0 degrees goes around the planet like a trade wind. The wind gets weaker toward the poles and is 0 at the poles, where east has no direction.
+On a flat world, height is world Y. With a planet terrain, global wind follows the planet's surface. Local volumes use world directions. Up points away from the planet's center, and the height is the distance above the planet's radius. East goes around the planet's axis (the world Y axis), and north goes toward the top pole. A wind toward 0 degrees goes around the planet like a trade wind. Horizontal wind fades to zero at the poles. Vertical wind points along the radius. At the center there is no wind.
 
 On a planet the gust pattern is the flat world's pattern, read at the point's world X and Z and moving in world X and Z. So on a planet the gusts do not follow the steady wind: where the wind blows along a meridian, the pattern moves across it. The gust pattern on a planet is not final.
 
@@ -88,9 +130,9 @@ public static WindSample SampleMean(WorldPosition point);
 
 `SampleNow` gives the wind at a point now, with the gust of this moment, in meters per second in world axes. Use it for what the wind pushes: a sail, a flag, smoke, or a thrown object.
 
-`SampleMean` gives the steady wind at a point, without the gust, and the gustiness there. `WindSample` holds the steady `Velocity` in meters per second and the `Gustiness` from 0 to 1. Use it for what follows the wind slowly: the sound of the wind, a weather display, or the sea.
+`SampleMean` gives the steady wind at a point, without the gust, and the gustiness there. `WindSample` holds the steady `Velocity` in meters per second and the `Gustiness` from 0 to 1. Each contributing wind counts in proportion to its speed after blending. A half shelter halves speed while keeping the same fraction of gusts. Full shelter reports zero. Opposing winds can cancel their steady velocities and still produce gusts. Use the mean for slower changes such as the sound of the wind, a weather display, or the sea.
 
-Call both on the main thread or in a system. The wind is built once at the start of each frame, so two calls in one frame at one point give the same answer.
+Call both on the main thread or in a system. Gameplay reads the field prepared at the start of the frame. Before physics, the engine refreshes the field from the initial world transforms for terrain and vegetation. Changes during physics take effect on the next update. Both stages use the same gust clock.
 
 ```csharp title="Push a sail with the wind"
 Vector3 wind = Wind.SampleNow(boatPosition);
@@ -104,31 +146,39 @@ windLoop.Volume = air.Velocity.Length() / 20f + air.Gustiness * 0.3f;
 
 ## Change the wind from a script
 
-Set the fields of the scene's `SceneWind`. The wind changes from the next frame, for every reader.
+Edit the Wind Volume on the Wind entry. Readers see the changes on the next update.
 
 ```csharp title="Bring in a storm over a minute"
 public partial struct StormSystem : IEntitySystem
 {
-    void Execute(ref SceneWind wind, float deltaTime)
+    void Execute(ref WindVolume wind, float deltaTime)
     {
+        if (!wind.IsGlobal)
+            return;
         wind.Speed = MathF.Min(wind.Speed + deltaTime * 12f / 60f, 20f);
-        wind.Gustiness = MathF.Min(wind.Gustiness + deltaTime * 0.4f / 60f, 0.75f);
+        wind.Turbulence = MathF.Min(wind.Turbulence + deltaTime * 0.4f / 60f, 0.75f);
     }
 }
 ```
 
-In C++, write the component of the entity that holds it:
+In C++, set the direction vector on the global wind.
 
 ```cpp title="Turn the wind to blow toward the harbor"
-world.Query<ECS::Write<Components::SceneWind>>().Each(
-    [](Components::SceneWind& wind) { wind.BlowsToward = 210.0f; });
+world.Query<ECS::Write<Components::WindVolume>>().Each(
+    [](Components::WindVolume& wind)
+    {
+        if (wind.IsGlobal)
+        {
+            wind.DirectionX = -0.8660254f;
+            wind.DirectionY = 0.0f;
+            wind.DirectionZ = -0.5f;
+        }
+    });
 ```
-
-A scene without a `SceneWind` gets one when a script adds the component to an entity.
 
 ## Check the wind at a point
 
-The editor's `sample_wind` tool, which the `ge` command line and the MCP server call, gives the steady wind, the gustiness and the wind now at world points, with the wind that answered. It reads the same wind as `Wind.SampleMean` and `Wind.SampleNow`.
+The editor's `sample_wind` tool, which the `ge` command line and the MCP server call, gives the steady wind, the gustiness and the wind now at world points, along with the base profile. The samples include all the volumes that affect each point. It reads the same wind as `Wind.SampleMean` and `Wind.SampleNow`. `globalTravel` is how far the air of all global volumes has moved at the point's height since the world started, in world meters; local zones do not change it.
 
 ```text title="The wind at two points"
 node mcp/ge.mjs sample_wind --points "[[0, 2, 0], [250, 40, -120]]"

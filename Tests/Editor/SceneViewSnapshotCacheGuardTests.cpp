@@ -28,13 +28,19 @@
 // Source-level invariant, so it reads the source tree (GE_EDITOR_SOURCE_DIR),
 // the same way DebugServerReadPurityTests and PanelDefaultTabIconTests do.
 
+#include "SourceScan.h"
+
 #include <gtest/gtest.h>
 
 #include <filesystem>
-#include <fstream>
 #include <sstream>
 #include <string>
 #include <vector>
+
+using GameEngine::EditorTesting::IsIdentifierCharacter;
+using GameEngine::EditorTesting::LineOfOffset;
+using GameEngine::EditorTesting::ReadSourceFile;
+using GameEngine::EditorTesting::StripCommentsAndLiterals;
 
 namespace
 {
@@ -47,116 +53,6 @@ const char* const kScannedHeaders[] = {
     "Include/SceneView/ViewPresentationSnapshot.h",
     "Include/UI/Controls/Widgets/CameraBookmarksWidget.h",
 };
-
-std::string ReadEditorFile(const std::filesystem::path& path)
-{
-    std::ifstream in(path, std::ios::binary);
-    if (!in)
-        return {};
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    return ss.str();
-}
-
-// Blank comment and literal contents so a member declaration quoted in prose
-// does not read as a declaration. Offsets are preserved so a hit still maps to
-// its real line.
-std::string StripCommentsAndLiterals(const std::string& src)
-{
-    std::string out = src;
-    enum class Scan
-    {
-        Code,
-        LineComment,
-        BlockComment,
-        String,
-        Char
-    };
-    Scan scan = Scan::Code;
-    for (size_t i = 0; i < out.size(); ++i)
-    {
-        const char c = out[i];
-        const char next = (i + 1 < out.size()) ? out[i + 1] : '\0';
-        switch (scan)
-        {
-        case Scan::Code:
-            if (c == '/' && next == '/')
-            {
-                scan = Scan::LineComment;
-                out[i] = out[i + 1] = ' ';
-                ++i;
-            }
-            else if (c == '/' && next == '*')
-            {
-                scan = Scan::BlockComment;
-                out[i] = out[i + 1] = ' ';
-                ++i;
-            }
-            else if (c == '"')
-                scan = Scan::String;
-            else if (c == '\'')
-                scan = Scan::Char;
-            break;
-        case Scan::LineComment:
-            if (c == '\n')
-                scan = Scan::Code;
-            else
-                out[i] = ' ';
-            break;
-        case Scan::BlockComment:
-            if (c == '*' && next == '/')
-            {
-                scan = Scan::Code;
-                out[i] = out[i + 1] = ' ';
-                ++i;
-            }
-            else if (c != '\n')
-                out[i] = ' ';
-            break;
-        case Scan::String:
-            if (c == '\\')
-            {
-                out[i] = ' ';
-                if (i + 1 < out.size() && out[i + 1] != '\n')
-                    out[i + 1] = ' ';
-                ++i;
-            }
-            else if (c == '"')
-                scan = Scan::Code;
-            else if (c != '\n')
-                out[i] = ' ';
-            break;
-        case Scan::Char:
-            if (c == '\\')
-            {
-                out[i] = ' ';
-                if (i + 1 < out.size() && out[i + 1] != '\n')
-                    out[i + 1] = ' ';
-                ++i;
-            }
-            else if (c == '\'')
-                scan = Scan::Code;
-            else if (c != '\n')
-                out[i] = ' ';
-            break;
-        }
-    }
-    return out;
-}
-
-size_t LineOfOffset(const std::string& src, size_t offset)
-{
-    size_t line = 1;
-    for (size_t i = 0; i < offset && i < src.size(); ++i)
-        if (src[i] == '\n')
-            ++line;
-    return line;
-}
-
-bool IsIdentifierChar(char c)
-{
-    return c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
-}
 
 bool IsSpace(char c)
 {
@@ -178,10 +74,10 @@ std::vector<size_t> FindStoredTextureHandles(const std::string& code)
     for (size_t at = code.find(kType); at != std::string::npos; at = code.find(kType, at + 1))
     {
         // Whole token only: `MyTextureHandle` and `TextureHandles` are other names.
-        if (at > 0 && IsIdentifierChar(code[at - 1]))
+        if (at > 0 && IsIdentifierCharacter(code[at - 1]))
             continue;
         size_t cursor = at + typeLength;
-        if (cursor < code.size() && IsIdentifierChar(code[cursor]))
+        if (cursor < code.size() && IsIdentifierCharacter(code[cursor]))
             continue;
 
         // Step over whatever sits between the type and its declarator: a
@@ -192,7 +88,7 @@ std::vector<size_t> FindStoredTextureHandles(const std::string& code)
             ++cursor;
 
         const size_t nameStart = cursor;
-        while (cursor < code.size() && IsIdentifierChar(code[cursor]))
+        while (cursor < code.size() && IsIdentifierCharacter(code[cursor]))
             ++cursor;
         const bool hasDeclarator = cursor > nameStart;
         while (cursor < code.size() && IsSpace(code[cursor]))
@@ -222,7 +118,7 @@ TEST(SceneViewSnapshotCacheGuard, TheSceneViewStoresNoRawTextureHandle)
     for (const char* relative : kScannedHeaders)
     {
         const std::filesystem::path path = editorDir / relative;
-        const std::string raw = ReadEditorFile(path);
+        const std::string raw = ReadSourceFile(path);
         ASSERT_FALSE(raw.empty()) << "could not read " << path.string();
         ++scannedFiles;
 

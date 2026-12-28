@@ -14,7 +14,7 @@ namespace GameEngine
 namespace Animation
 {
 
-// Header-only quaternion helpers used across the retarget pipeline.
+// Header-only quaternion helpers of the retarget pipeline, LookAt and the swing chains.
 // Per Appendix A of the Humanoid Retargeting plan: every slerp / lerp call
 // in the pipeline must apply the antipode flip (negate one operand when the
 // dot product is negative) so that the interpolation always travels the
@@ -69,6 +69,28 @@ inline Mathematics::Quaternion LerpShortNormalized(const Mathematics::Quaternion
 inline Mathematics::Quaternion Inverse(const Mathematics::Quaternion& q)
 {
     return q.Conjugated();
+}
+
+// The smallest turn that takes unit direction `from` to unit direction `to`. For opposite
+// directions the axis is world up crossed with `from`, or world X crossed with `from` when `from` is vertical.
+// The LookAt GPU shader uses the same rule, so CPU and GPU agree.
+inline Mathematics::Quaternion RotationBetweenDirections(const Mathematics::Vector3& from,
+                                                         const Mathematics::Vector3& to)
+{
+    using Mathematics::Vector3;
+    constexpr float kParallelEpsilon = 1.0e-6f;
+    const float d = Vector3::Dot(from, to);
+    if (d > 1.0f - kParallelEpsilon)
+        return Mathematics::Quaternion::Identity();
+    if (d < -1.0f + kParallelEpsilon)
+    {
+        Vector3 axis = Vector3::Cross(Vector3(0, 1, 0), from);
+        if (axis.Length() < kParallelEpsilon)
+            axis = Vector3::Cross(Vector3(1, 0, 0), from);
+        return Mathematics::Quaternion::FromAxisAngle(axis.Normalize(), 3.14159265358979f);
+    }
+    const Vector3 axis = Vector3::Cross(from, to).Normalize();
+    return Mathematics::Quaternion::FromAxisAngle(axis, std::acos(d));
 }
 
 // Angle between two unit quaternions in radians (always non-negative).

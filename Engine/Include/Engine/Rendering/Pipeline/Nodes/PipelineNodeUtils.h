@@ -9,6 +9,7 @@
 
 #include "Logger/Logger.h"
 #include "Rendering/Core/Device.h"
+#include "Types/FlatMap.h"
 #include "Types/InlineVector.h"
 #include "Types/StringUtils.h"
 #include "Rendering/Materials/Shader/ShaderMeta.h"
@@ -30,44 +31,6 @@ inline std::string Set0BindingName(const GameEngine::Rendering::ShaderMeta& meta
         break;
     }
     return "binding#" + std::to_string(binding);
-}
-
-// Bind a storage image (a compute/fullscreen write target) to its reflected
-// set0 binding, resolving the binding index from the shader's reflected name
-// instead of a hard-coded literal.
-//
-// The AO / AutoExposure / DepthResolve node families each declare their
-// storage-image write target with a fixed GLSL name (uDepthResolved, uAO,
-// uAOOut). Resolving the index from reflection keeps the C++ bind in
-// lockstep with a shader-side layout edit, where a hard-coded index would
-// silently write the wrong binding.
-//
-// NamedDescriptorWriter has no storage-image path (DescriptorWriter models only
-// buffers/textures/samplers), and the reflected binding TYPE cannot be trusted
-// for images — ShaderMeta's kStorageImage(4)/kCombinedImageSampler(5) do not
-// line up with DescriptorType's CombinedImageSampler(4)/StorageImage(5) — so the
-// caller-known StorageImage type is written explicitly and only the index comes
-// from reflection.
-//
-// Returns true when the name resolved in set0 and the write was issued.
-inline bool BindStorageImageByName(GameEngine::Rendering::IDevice* device,
-                                   GameEngine::Rendering::DescriptorSetHandle set0,
-                                   const GameEngine::Rendering::ShaderMeta& meta,
-                                   const std::string& name,
-                                   GameEngine::Rendering::TextureHandle image)
-{
-    if (!device || !set0.IsValid() || !image.IsValid())
-        return false;
-    uint32_t binding = 0;
-    GameEngine::Rendering::DescriptorType reflectedType{};
-    if (!GameEngine::Rendering::TryGetSet0BindingByName(meta, name, binding, reflectedType))
-        return false;
-    GameEngine::Rendering::DescriptorSetUpdate u{};
-    u.binding = binding;
-    u.type = GameEngine::Rendering::DescriptorType::StorageImage;
-    u.textures = {image};
-    device->UpdateDescriptorSet(set0, u);
-    return true;
 }
 
 // The set-0 binding named `name` in the shader's reflection, or null.
@@ -130,13 +93,42 @@ constexpr std::size_t kSet0InlineBindings = 32;
 // The set0 binding indices one execute wrote.
 using WrittenSet0Bindings = GameEngine::InlineVector<uint32_t, kSet0InlineBindings>;
 
-// Collects a placeholder write for each binding of `layout` that is not in `writtenBindings`. A binding with no
-// valid placeholder goes to `missing`: a storage image, an acceleration structure, or a kind whose handle is invalid.
+// The black textures that an unwired sampled image of set 0 gets, one for each view dimension that the engine's
+// shaders declare. A view of another dimension is an invalid bind group on WebGPU and an undefined read on Vulkan.
+struct Set0BlackImages
+{
+    GameEngine::Rendering::TextureHandle View2D;
+    GameEngine::Rendering::TextureHandle View2DArray;
+    GameEngine::Rendering::TextureHandle Cube;
+    GameEngine::Rendering::TextureHandle View3D;
+};
+
+// The black image of the view dimension that `binding` declares (imageDim: 2 = 2D, 3 = 3D, 4 = cube). Invalid for a
+// dimension with no stand-in: 1D, a 3D array or a cube array.
+inline GameEngine::Rendering::TextureHandle BlackImageFor(const Set0BlackImages& images,
+                                                          const GameEngine::Rendering::DescriptorBinding& binding)
+{
+    switch (binding.imageDim)
+    {
+    case 2:
+        return binding.imageArrayed ? images.View2DArray : images.View2D;
+    case 3:
+        return binding.imageArrayed ? GameEngine::Rendering::TextureHandle{} : images.View3D;
+    case 4:
+        return binding.imageArrayed ? GameEngine::Rendering::TextureHandle{} : images.Cube;
+    default:
+        return {};
+    }
+}
+
+// Collects a placeholder write for each binding of `layout` that is not in `writtenBindings`. A sampled image gets the
+// black image of its own view dimension. A binding with no valid placeholder goes to `missing`: a storage image, an
+// acceleration structure, or a kind whose handle is invalid.
 inline void CollectSet0PlaceholderWrites(
     const GameEngine::Rendering::DescriptorSetLayoutDesc& layout,
     std::span<const uint32_t> writtenBindings,
     GameEngine::Rendering::BufferHandle defaultBuffer,
-    GameEngine::Rendering::TextureHandle defaultTexture,
+    const Set0BlackImages& blackImages,
     GameEngine::Rendering::SamplerHandle defaultSampler,
     GameEngine::InlineVector<GameEngine::Rendering::DescriptorWrite, kSet0InlineBindings>& writes,
     GameEngine::InlineVector<uint32_t, kSet0InlineBindings>& missing)
@@ -161,13 +153,13 @@ inline void CollectSet0PlaceholderWrites(
             hasPlaceholder = defaultBuffer.IsValid();
             break;
         case DescriptorType::CombinedImageSampler:
-            write.Texture = defaultTexture;
+            write.Texture = BlackImageFor(blackImages, layoutBinding);
             write.Sampler = defaultSampler;
-            hasPlaceholder = defaultTexture.IsValid() && defaultSampler.IsValid();
+            hasPlaceholder = write.Texture.IsValid() && defaultSampler.IsValid();
             break;
         case DescriptorType::Texture:
-            write.Texture = defaultTexture;
-            hasPlaceholder = defaultTexture.IsValid();
+            write.Texture = BlackImageFor(blackImages, layoutBinding);
+            hasPlaceholder = write.Texture.IsValid();
             break;
         case DescriptorType::Sampler:
             write.Sampler = defaultSampler;
@@ -193,58 +185,107 @@ inline void CollectSet0PlaceholderWrites(
     }
 }
 
-// Writes a placeholder into each set-0 binding that the pass did not write, so no draw or dispatch reads an unbound
-// descriptor. A storage image, an acceleration structure or a binding whose placeholder is invalid gets none; the
-// node's one-time warning names it. Returns true when it wrote a placeholder.
-inline bool DefaultFillUnwrittenSet0Bindings(
-    GameEngine::Rendering::IDevice* device,
-    GameEngine::Rendering::DescriptorSetHandle set0,
-    const GameEngine::Rendering::DescriptorSetLayoutDesc& layout,
-    const GameEngine::Rendering::ShaderMeta& meta,
-    std::span<const uint32_t> writtenBindings,
-    GameEngine::Rendering::BufferHandle defaultBuffer,
-    GameEngine::Rendering::TextureHandle defaultTexture,
-    GameEngine::Rendering::SamplerHandle defaultSampler,
-    const std::string& nodeId,
-    bool& loggedOnce)
+// The set-0 writes of one pass, on the stack up to kSet0InlineBindings.
+using Set0Writes = GameEngine::InlineVector<GameEngine::Rendering::DescriptorWrite, kSet0InlineBindings>;
+
+// Adds a placeholder write for each binding of `layout` that `writes` leaves out, so no draw or dispatch reads an
+// unbound descriptor. A storage image, an acceleration structure or a binding whose placeholder is invalid gets none.
+// Warns once through `loggedOnce`, with the names of the bindings that got a placeholder or got none.
+inline void CompleteSet0Writes(const GameEngine::Rendering::DescriptorSetLayoutDesc& layout,
+                               const GameEngine::Rendering::ShaderMeta& meta,
+                               Set0Writes& writes,
+                               GameEngine::Rendering::BufferHandle defaultBuffer,
+                               const Set0BlackImages& blackImages,
+                               GameEngine::Rendering::SamplerHandle defaultSampler,
+                               const std::string& nodeId,
+                               bool& loggedOnce)
 {
     using GameEngine::Rendering::DescriptorWrite;
 
-    if (!device || !set0.IsValid())
-        return false;
-
-    // The writes stay on the stack, and the device update writes its lists into the thread's scratch: a steady fill
-    // allocates nothing on either path.
-    GameEngine::InlineVector<DescriptorWrite, kSet0InlineBindings> writes;
+    WrittenSet0Bindings writtenBindings;
+    for (const DescriptorWrite& write : writes)
+        writtenBindings.PushBack(write.Binding);
+    const std::size_t passWrites = writes.Size();
     GameEngine::InlineVector<uint32_t, kSet0InlineBindings> missingBindings;
-    CollectSet0PlaceholderWrites(layout, writtenBindings, defaultBuffer, defaultTexture, defaultSampler, writes,
+    CollectSet0PlaceholderWrites(layout, writtenBindings, defaultBuffer, blackImages, defaultSampler, writes,
                                  missingBindings);
-    if (!writes.Empty())
-        device->WriteDescriptorSet(set0, writes);
+    if (loggedOnce || (writes.Size() == passWrites && missingBindings.Empty()))
+        return;
 
-    if (!loggedOnce && (!writes.Empty() || !missingBindings.Empty()))
+    loggedOnce = true;
+    const auto bindingName = [&meta](uint32_t binding) { return Set0BindingName(meta, binding); };
+    if (writes.Size() > passWrites)
     {
-        loggedOnce = true;
-        const auto bindingName = [&meta](uint32_t binding) { return Set0BindingName(meta, binding); };
-        if (!writes.Empty())
-        {
-            Logger::Log::Warning(
-                "RenderPipeline node '{}': auto-bound safe defaults for unwired set0 "
-                "bindings [{}] — wire these in the rendergraph to silence this.",
-                nodeId,
-                GameEngine::Join(writes | std::views::transform(&DescriptorWrite::Binding)
-                                     | std::views::transform(bindingName),
-                                 ", "));
-        }
-        if (!missingBindings.Empty())
-        {
-            Logger::Log::Warning(
-                "RenderPipeline node '{}': set0 bindings [{}] are unwired and have no safe "
-                "default (storage-image write targets must be explicitly provided).",
-                nodeId, GameEngine::Join(missingBindings | std::views::transform(bindingName), ", "));
-        }
+        const std::span<const DescriptorWrite> placeholders(writes.begin() + passWrites, writes.end());
+        Logger::Log::Warning("RenderPipeline node '{}': auto-bound safe defaults for unwired set0 "
+                             "bindings [{}] — wire these in the rendergraph to silence this.",
+                             nodeId,
+                             GameEngine::Join(placeholders | std::views::transform(&DescriptorWrite::Binding)
+                                                  | std::views::transform(bindingName),
+                                              ", "));
     }
+    if (!missingBindings.Empty())
+    {
+        Logger::Log::Warning("RenderPipeline node '{}': set0 bindings [{}] are unwired and have no safe "
+                             "default (storage-image write targets must be explicitly provided).",
+                             nodeId, GameEngine::Join(missingBindings | std::views::transform(bindingName), ", "));
+    }
+}
 
-    return !writes.Empty();
+// The set of one pass that holds `writes`. The device keeps the set while the layout and every write stay the same
+// (IDevice::GetOrCreateDescriptorSet), so a still frame makes and writes no set. A buffer of the frame's upload ring
+// moves every frame: with `perFrame`, the set is made from `desc` for this frame only and written in one batch.
+inline GameEngine::Rendering::DescriptorSetHandle Set0ForPass(GameEngine::Rendering::IDevice& device,
+                                                              const GameEngine::Rendering::DescriptorSetDesc& desc,
+                                                              std::span<const GameEngine::Rendering::DescriptorWrite> writes,
+                                                              bool perFrame)
+{
+    if (!perFrame)
+        return device.GetOrCreateDescriptorSet(desc.layout, writes, desc.debugName);
+    const GameEngine::Rendering::DescriptorSetHandle set = device.CreateDescriptorSet(desc);
+    if (set.IsValid() && !writes.empty())
+        device.WriteDescriptorSet(set, writes);
+    return set;
+}
+
+// A set-0 binding of a shader: its index and its type in the set-0 layout.
+struct Set0Slot
+{
+    uint32_t Binding = 0;
+    GameEngine::Rendering::DescriptorType Type = GameEngine::Rendering::DescriptorType::UniformBuffer;
+};
+
+// The named set-0 bindings of a shader. A key views a binding name in the ShaderMeta, so the map must not outlive
+// the meta. A node fills it when it loads its shader, so a pass finds a binding without a scan of the reflection.
+using Set0Slots = GameEngine::FlatMap<std::string_view, Set0Slot>;
+
+// Fills `slots` with each named set-0 binding of `meta`. A binding takes the type that `layout` gives it, or its
+// reflected type when the layout does not hold it.
+inline void ResolveSet0Slots(const GameEngine::Rendering::ShaderMeta& meta,
+                             const GameEngine::Rendering::DescriptorSetLayoutDesc& layout,
+                             Set0Slots& slots)
+{
+    slots.Clear();
+    for (const auto& setMeta : meta.Sets)
+    {
+        if (setMeta.Set != 0)
+            continue;
+        for (const auto& bindingMeta : setMeta.Bindings)
+        {
+            if (bindingMeta.Name.empty())
+                continue;
+            Set0Slot slot{bindingMeta.Binding, static_cast<GameEngine::Rendering::DescriptorType>(bindingMeta.Type)};
+            for (const auto& layoutBinding : layout.bindings)
+            {
+                if (layoutBinding.binding == bindingMeta.Binding)
+                {
+                    slot.Type = layoutBinding.type;
+                    break;
+                }
+            }
+            slots.InsertOrAssign(bindingMeta.Name, slot);
+        }
+        break;
+    }
 }
 } // namespace GameEngine::Engine::Renderer::Pipeline::Nodes::Detail

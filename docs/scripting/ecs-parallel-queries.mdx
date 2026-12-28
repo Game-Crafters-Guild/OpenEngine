@@ -156,6 +156,62 @@ const bool moved = world.Query<ECS::Read<WorldTransform>>().ColumnChangedSince<W
 movedGate.LastRunVersion = entrySample;
 ```
 
+## Writing only what changes
+
+A query with write access marks each chunk it visits as changed, before the callback runs.
+A check inside the callback saves the store, not the mark:
+
+```cpp title="Slow: every visited chunk reads as changed"
+world.Query<ECS::Read<Faction>, ECS::Write<MeshRenderer>>().Each(
+    [](ECS::EntityHandle, const Faction& faction, MeshRenderer& renderer) {
+        const Components::MaterialRef material = MaterialOf(faction);
+        if (renderer.materialAssetGuid != material)  // does not stop the mark
+            renderer.materialAssetGuid = material;
+    });
+```
+
+Every reader that skips unchanged chunks with `Changed<MeshRenderer>` then does its work
+again for every chunk in every frame. The cost shows in that reader, not in the system
+that writes. A callback parameter taken by non-const reference marks the same way.
+
+In a [native game system](native-user-systems.mdx#where-each-hook-runs), `OnUpdate` runs
+before the ECS schedule and `OnPostSimulation` runs exclusively. Both can read first
+and call `GetComponentForWrite` only when the value differs. An engine system can do
+the same when its dependencies order it against every other system that could read
+or write `MeshRenderer` concurrently.
+
+```cpp title="Fast: only a changed entity marks its chunk"
+world.Query<ECS::Read<Faction>, ECS::Read<MeshRenderer>>().Each(
+    [&world](ECS::EntityHandle entity, const Faction& faction, const MeshRenderer& renderer) {
+        const Components::MaterialRef material = MaterialOf(faction);
+        if (renderer.materialAssetGuid != material)
+            world.GetComponentForWrite<MeshRenderer>(entity)->materialAssetGuid = material;
+    });
+```
+
+The writer pays one entity lookup for each changed entity. In return, each
+`Changed<MeshRenderer>` reader skips the chunks that did not change.
+
+For one write outside a query, such as in an event, a command, or an editor action, use
+`World::WriteAndMarkIfDifferent(entity, &T::Field, value)`. It reads the field, compares it
+with `==`, and writes it through `GetComponentForWrite` only on a difference. It returns true
+when it wrote. Do not call it for each entity of a query, because it looks up the entity again.
+
+For a pass that changes most rows, declare `Write<T>` and write through the callback
+parameter. For many sparse changes with exclusive access, write through the mutable
+pointers you already hold and pass the changed handles to `World::StampComponentWriteBatch`
+once before any reader runs.
+
+The ECS system schedule orders systems by named dependencies. Query access alone
+does not order systems. The separate [`ECS::Scheduler` job helper](ecs-scheduler.mdx#conflict-free-scheduling-and-dependencies)
+does read declared access. To use the read example in one of its jobs, add dependencies
+that order the job against every other reader and writer of `MeshRenderer`.
+Neither `GetComponentForWrite` nor `StampComponentWriteBatch` establishes that order.
+
+`get_render_stats` reports `ecsColumnStamps`, the world's running count of chunk marks.
+Read it twice and divide by the frames between. Then do the same for the same frames while
+your system is off. The difference is the marks of your system.
+
 ## Choosing a mode
 
 - Per-entity work that needs the handle, or that branches per entity: `Parallel`.

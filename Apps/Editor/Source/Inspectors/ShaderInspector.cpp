@@ -274,7 +274,7 @@ static void BuildShaderGraphInspector(UIElement* root,
     const std::filesystem::path srcPath = src->GetPath();
 
     // Asset title is shown in the panel's fixed header strip (see ScriptInspector).
-    AddTextBlock(root, srcPath.string(), "inspector-asset-path");
+    InspectorUI::AddAssetPathRow(root, srcPath);
     AddShaderOpenButtons(root, ctx, srcPath, true);
     InspectorUI::AddSourceFileRow(root, srcPath);
 
@@ -401,7 +401,7 @@ static void BuildCompositionShaderInspector(UIElement* root,
 
     const std::filesystem::path srcPath = src->GetPath();
 
-    AddTextBlock(root, srcPath.string(), "inspector-asset-path");
+    InspectorUI::AddAssetPathRow(root, srcPath);
     AddShaderOpenButtons(root, ctx, srcPath, false);
     InspectorUI::AddSourceFileRow(root, srcPath);
 
@@ -442,7 +442,7 @@ static void BuildShaderSourceInspector(UIElement* root, ShaderSourceAsset* src, 
         return;
     }
 
-    AddTextBlock(root, srcPath.string(), "inspector-asset-path");
+    InspectorUI::AddAssetPathRow(root, srcPath);
     AddShaderOpenButtons(root, ctx, srcPath, false);
     InspectorUI::AddSourceFileRow(root, srcPath);
 
@@ -640,7 +640,7 @@ static void BuildShaderSourceInspector(UIElement* root, ShaderSourceAsset* src, 
             if (shown.empty())
             {
                 shown = "No diagnostics provided.\n"
-                        "Source: " + srcPath.string() + "\n"
+                        "Source: " + PathToNativeUtf8(srcPath) + "\n"
                         "Stage: " + stageKey + "\n"
                         "Entry: " + entryPoint + "\n"
                         "Defines: " + definesCsv;
@@ -649,7 +649,7 @@ static void BuildShaderSourceInspector(UIElement* root, ShaderSourceAsset* src, 
         }
         else
         {
-            AddTextBlock(root, "Generated shaderpkg:\n" + cres.shaderPkgPath.string());
+            AddTextBlock(root, "Generated shaderpkg:\n" + PathToNativeUtf8(cres.shaderPkgPath));
             GameEngine::Rendering::ShaderPackage pkg{};
             pkg.version = 1;
             pkg.meta = cres.meta;
@@ -679,7 +679,7 @@ void RegisterShaderInspector()
             header->SetText("Shader Program: " + prog->GetName());
             ctx.Parent->AddChild(std::move(header));
 
-            AddTextBlock(ctx.Parent, prog->GetPath().string());
+            AddTextBlock(ctx.Parent, PathToNativeUtf8(prog->GetPath()));
 
             if (!prog->GetErrors().empty())
             {
@@ -722,7 +722,7 @@ void RegisterShaderInspector()
             header->SetText("Shader: " + base->GetName());
             ctx.Parent->AddChild(std::move(header));
 
-            AddTextBlock(ctx.Parent, base->GetPath().string());
+            AddTextBlock(ctx.Parent, PathToNativeUtf8(base->GetPath()));
         }
     };
 

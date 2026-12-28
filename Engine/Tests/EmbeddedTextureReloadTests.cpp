@@ -1,4 +1,4 @@
-// A model's embedded images decode on jobs and bind at the drain. A hot reload of a model hands its
+// A model's embedded images load on jobs and bind at the drain. A hot reload of a model hands its
 // embedded images to the live materials that sample them before it releases the old textures: no
 // material binds a texture when it is destroyed (issue #3153).
 
@@ -6,7 +6,9 @@
 
 #include "Assets/AssetManager.h"
 #include "Assets/ModelAsset.h"
+#include "Assets/TextureCook.h"
 #include "Assets/TextureCookActivity.h"
+#include "Assets/Textures/EmbeddedTextureUses.h"
 #include "Core/Application.h"
 #include "Core/Engine.h"
 #include "Engine/Rendering/Material.h"
@@ -96,6 +98,8 @@ class EmbeddedTextureReload : public testing::Test
             return;
         if (m_Services)
             m_Services->Shutdown();
+        // After a pipeline build the material system waits on the engine's job pool when it is destroyed.
+        m_Services.reset();
         EngineCore::GetInstance().Shutdown();
         std::filesystem::current_path(m_PreviousDirectory);
         std::error_code error;
@@ -281,10 +285,10 @@ TEST_F(EmbeddedTextureReload, ABindWhoseTextureCooksPastTheStallWindowLogsAWarni
     Material* mat = SpawnMaterial(images);
     ASSERT_NE(mat, nullptr);
     ASSERT_EQ(Textures().PendingMaterialTextureBindCount(), 1u);
-    // The texture service's key of an sRGB embedded image.
-    const GUID texture = GUID::Derive(GUID::Derive(GUID{}, "embedded/" + std::to_string(images[0].ContentHash) + "/" +
-                                                               std::to_string(images[0].Data.Size())),
-                                      "srgb");
+    // The texture service's key of an image that an albedo slot binds.
+    EmbeddedTextureUses albedo;
+    albedo.Usage = TextureCookUsage::Color;
+    const GUID texture = EmbeddedTextureKey(images[0].ContentHash, images[0].Data.Size(), albedo);
     std::vector<Logger::LogMessage> lines;
     {
         const TextureCookActivity::Scope cooking =

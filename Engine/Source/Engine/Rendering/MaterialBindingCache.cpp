@@ -188,9 +188,9 @@ Rendering::DescriptorSetHandle MaterialBindingCache::CreateSetLocked(const Mater
 
 void MaterialBindingCache::ReleaseLocked(Rendering::DescriptorSetHandle set)
 {
-    // Persistent-pool sets are reclaimed when their pool is destroyed, so this
-    // only drops the device's bookkeeping — a set still referenced by a
-    // command buffer in flight stays valid until the pool goes away.
+    // The device defers the release: it frees the pool set (or the descriptor-buffer
+    // bytes) only after every queue is past the last submission, so a command buffer
+    // in flight that binds this set still reads it.
     if (m_Device && set.IsValid())
         m_Device->DestroyDescriptorSet(set);
 }

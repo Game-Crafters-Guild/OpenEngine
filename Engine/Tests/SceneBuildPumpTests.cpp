@@ -18,15 +18,17 @@
 #include "Engine/Rendering/RenderServices.h"
 
 #include "Components/Rendering/MeshRenderer.h"
+#include "Components/Transform.h"
 #include "ECS/World.h"
 #include "ECS/ECSTemplates.h"
 #include "AssetCore/GUID.h"
 #include "Rendering/Core/Device.h"
 #include "SceneLoadTracker/SceneLoadTracker.h"
 #include "SceneLoadTrackerTestAccess.h"
+#include "SplineRecipes/SplineSurfaceConform.h"
 
 #include "HeldAssetImportFixture.h"
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 #include "EngineLogCapture.h"
 
@@ -68,7 +70,7 @@ void SpawnUnresolvedMeshRenderers(ECS::World& world, std::size_t count)
 
 TEST(SceneBuildPumpTest, AZeroBudgetStepTakesExactlyOneItemAndCompletes)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -109,7 +111,7 @@ TEST(SceneBuildPumpTest, AZeroBudgetStepTakesExactlyOneItemAndCompletes)
 
 TEST(SceneBuildPumpTest, EmptyWorldCompletesImmediately)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -131,7 +133,7 @@ TEST(SceneBuildPumpTest, EmptyWorldCompletesImmediately)
 
 TEST(SceneBuildPumpTest, StepBudgetedAlwaysMakesProgress)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -162,7 +164,7 @@ TEST(SceneBuildPumpTest, StepBudgetedAlwaysMakesProgress)
 
 TEST(SceneBuildPumpTest, ActiveFlagTracksBeginAndComplete)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -192,21 +194,42 @@ namespace
 class HeldImportTest : public Testing::HeldAssetImportFixture
 {
   protected:
-    // Steps until the build completes or a deadline; fails when one step took a second or more.
+    // Steps until the build completes.
     void StepUntilComplete(SceneBuildPump& pump, ECS::World& world)
     {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-        while (pump.IsActive() && std::chrono::steady_clock::now() < deadline)
-        {
+        EXPECT_TRUE(Tests::HoldsBeforeHangGuard([this, &pump, &world] {
+            if (!pump.IsActive())
+                return true;
             EngineCore::GetInstance().GetAssetManager().Update();
-            const auto start = std::chrono::steady_clock::now();
             pump.StepBudgeted(world, *m_Services, std::chrono::milliseconds(5));
-            EXPECT_LT(std::chrono::steady_clock::now() - start, Testing::kAFrameThatWaited) << "a step waited";
-        }
+            return false;
+        }));
     }
 };
 
 } // namespace
+
+// A navigation bake asks for the file of a model itself, unless a resolve holds the entity. The editor's build counts
+// as one until it lets go of the entity, by the bind or because another scene opens.
+TEST_F(HeldImportTest, AnEntityThatTheBuildWaitsForIsHeldByAResolve)
+{
+    const GUID modelGuid = RegisterHeldModel(/*fails=*/false);
+    ECS::World world;
+    Components::MeshRenderer renderer{};
+    renderer.modelAssetGuid.Set(modelGuid);
+    const ECS::EntityHandle entity = world.Create<Components::MeshRenderer>(renderer).GetHandle();
+    SceneBuildPump pump;
+    EXPECT_FALSE(IsHeldBySceneResolve(world, entity));
+    pump.Begin(world, *m_Services);
+    EXPECT_TRUE(IsHeldBySceneResolve(world, entity));
+    pump.Reset();
+    EXPECT_FALSE(IsHeldBySceneResolve(world, entity));
+
+    pump.Begin(world, *m_Services);
+    m_Gate.Release();
+    StepUntilComplete(pump, world);
+    EXPECT_FALSE(IsHeldBySceneResolve(world, entity));
+}
 
 // A model still importing does not hold the main thread: a step sets its entity aside and returns
 // at once, and a later step resolves it once the import lands.
@@ -221,9 +244,8 @@ TEST_F(HeldImportTest, AStepDoesNotWaitForAModelStillImporting)
 
     SceneBuildPump pump;
     pump.Begin(world, *m_Services);
-    const auto start = std::chrono::steady_clock::now();
     pump.StepBudgeted(world, *m_Services, std::chrono::milliseconds(0));
-    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(1)) << "the step waited for the import";
+    EXPECT_FALSE(m_Gate.IsReleased()) << "the step waited for the import";
     EXPECT_EQ(pump.ProcessedItems(), 0u);
     EXPECT_TRUE(pump.IsActive());
     ASSERT_TRUE(m_Gate.WaitForEntered(1)) << "the import never reached the held model";
@@ -266,6 +288,34 @@ TEST_F(HeldImportTest, AnEditorBuildHoldsTheReadyQueryUntilItsModelLands)
     EXPECT_TRUE(tracker.IsReadyToShow()) << tracker.Describe();
 }
 
+// Two entities show one model, and a step binds one of them. The other one has no triangles for a conform ray yet,
+// although the model is loaded.
+TEST_F(HeldImportTest, ASplineWaitsForAModelUntilItsEntityIsBound)
+{
+    const GUID modelGuid = RegisterHeldModel(/*fails=*/false);
+    ECS::World world;
+    Components::MeshRenderer renderer{};
+    renderer.modelAssetGuid.Set(modelGuid);
+    for (int index = 0; index < 2; ++index)
+        world.Create(renderer, Components::WorldTransform{});
+    SceneBuildPump pump;
+    pump.Begin(world, *m_Services);
+    EXPECT_EQ(SplineRecipes::CollectPendingConformTargets(world).size(), 2u) << "the model is not loaded";
+
+    AssetManager& assets = EngineCore::GetInstance().GetAssetManager();
+    m_Gate.Release();
+    ASSERT_TRUE(Tests::HoldsBeforeHangGuard([&] {
+        assets.Update();
+        pump.StepBudgeted(world, *m_Services, std::chrono::milliseconds(0));
+        return pump.ProcessedItems() == 1u;
+    }));
+    ASSERT_TRUE(assets.IsAssetLoaded(modelGuid));
+    EXPECT_EQ(SplineRecipes::CollectPendingConformTargets(world).size(), 1u) << "one entity is not bound yet";
+
+    StepUntilComplete(pump, world);
+    EXPECT_TRUE(SplineRecipes::CollectPendingConformTargets(world).empty());
+}
+
 // An import that fails is recorded as a miss once: the entity is processed without a mesh, the
 // failure is reported once, and no step starts a second import or waits for one.
 TEST_F(HeldImportTest, AFailedImportIsRecordedOnceAndNeverWaitedFor)
@@ -282,6 +332,7 @@ TEST_F(HeldImportTest, AFailedImportIsRecordedOnceAndNeverWaitedFor)
     SceneBuildPump pump;
     pump.Begin(world, *m_Services);
     pump.StepBudgeted(world, *m_Services, std::chrono::milliseconds(0));
+    EXPECT_FALSE(m_Gate.IsReleased()) << "the step waited for the import";
     ASSERT_TRUE(m_Gate.WaitForEntered(1)) << "the import never reached the held model";
     m_Gate.Release();
     StepUntilComplete(pump, world);

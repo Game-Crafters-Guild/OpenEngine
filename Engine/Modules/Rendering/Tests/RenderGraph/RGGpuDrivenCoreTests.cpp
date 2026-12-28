@@ -1,8 +1,7 @@
 // Slice 2.7: the GPU-driven core on RGFrame, over the REAL headless device
-// with REAL shaders (rendering_test_shader_paths). T1 pins the exact failure
-// the slice-2 review caught as critical: the RenderGraph arm silently dropping every
-// culling submission. Numbering follows the rg2 slice-2 plan §5 (retired 2026-07-29, in git history); T7 (AllocUpload
-// offsets) is covered by RGUploadRingTests semantics and not repeated here.
+// with REAL shaders (rendering_test_shader_paths). T1 pins that the RenderGraph arm
+// drops no culling submission. The offsets of AllocUpload are covered by
+// RGUploadRingTests and not repeated here.
 
 #include "AllocationCountSkip.h"
 #include "Logger/CallbackSink.h"
@@ -16,8 +15,10 @@
 #include "Rendering/Core/GPUInstanceDepthClass.h"
 #include "Rendering/Core/GPUScene.h"
 #include "Rendering/Core/HzbCullingStrategy.h"
+#include "Rendering/Core/PassPhase.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
+#include "CascadeCommandCounts.h"
 #include "RGPassQuery.h"
 #include "Tests/RenderGraph/RGTestDevice.h"
 #include "Tests/ScopedEnvVar.h"
@@ -34,9 +35,11 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -56,6 +59,7 @@ std::vector<uint8_t> TestShaderLoader(const char* name)
 
 constexpr const char* kScatterPackage = "Shaders/draw_command_scatter.shaderpkg";
 constexpr const char* kScatterStatsPackage = "Shaders/draw_command_scatter_stats.shaderpkg";
+constexpr const char* kRowSumsPackage = "Shaders/draw_stream_row_sums.shaderpkg";
 constexpr const char* kGroupCompactPackage = "Shaders/draw_stream_group_compact.shaderpkg";
 constexpr const char* kScatterPipelineNotCreated =
     "the device did not create the scatter pipeline from its loaded package (the [GPUDrawStream] log line has the reason)";
@@ -77,11 +81,11 @@ constexpr const char* kHarnessNotInitialized =
     return ::testing::AssertionSuccess();
 }
 
-// The builder falls back to one of these two packages for every fetch variant, so
-// with them loaded a scatter pipeline that is not valid has a device cause.
+// The builder falls back to one of the two scatter packages for every fetch variant, and every scatter call runs
+// the row sums, so with them loaded a scatter pipeline that is not valid has a device cause.
 ::testing::AssertionResult ScatterPackagesLoad()
 {
-    return PackagesLoad({kScatterPackage, kScatterStatsPackage});
+    return PackagesLoad({kScatterPackage, kScatterStatsPackage, kRowSumsPackage});
 }
 
 struct FramePools
@@ -259,51 +263,6 @@ TEST(RGGpuDriven, StreamReadyBarrierShapeSurvives)
     EXPECT_TRUE(b.dstAccessMask & static_cast<uint64_t>(ResourceAccessMask::IndirectCommandRead));
 }
 
-// T5 — the RuntimeVisible WAR pin: skinning's Read recorded BEFORE the
-// aggregate's Write keeps skinning first; the reversed recording flips it.
-TEST(RGGpuDriven, RuntimeVisibleWarOrderFollowsRecording)
-{
-    RG_REQUIRE_DEVICE(dev);
-    FramePools pools(dev.get());
-    RGFrame frame(dev.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
-
-    BufferDesc bd;
-    bd.size = 256;
-    bd.usage = static_cast<uint32_t>(BufferUsage::Storage);
-    const BufferHandle rv = dev->CreateBuffer(bd);
-    const BufferHandle atlas = dev->CreateBuffer(bd);
-
-    frame.BeginFrame(0);
-    RGBuffer rvRG = frame.ImportExternalBuffer("RuntimeVisible", rv);
-    RGBuffer atlasRG = frame.ImportExternalBuffer("Atlas", atlas);
-    frame.AddPass("SkinningLike", 0,
-                  [&](RGPassBuilder& p)
-                  {
-                      p.Read(rvRG); // recorded FIRST — WAR
-                      p.Write(atlasRG);
-                  },
-                  [](RGContext&) {});
-    // EARLIER phase on the writer: at equal phase, insertion order alone
-    // would already emit skin first and the assert below would be vacuous.
-    // With phase pulling the aggregate forward, only the WAR edge can keep
-    // it behind the reader — the assert certifies the edge, not the tiebreak.
-    frame.AddPass("AggregateLike", -100, [&](RGPassBuilder& p) { p.Write(rvRG); },
-                  [](RGContext&) {});
-    frame.Execute();
-    dev->WaitForIdle();
-
-    const int skin = PosOf(frame.Graph(), RGQuery::Exact{"SkinningLike"});
-    const int agg = PosOf(frame.Graph(), RGQuery::Exact{"AggregateLike"});
-    ASSERT_GE(skin, 0);
-    ASSERT_GE(agg, 0);
-    EXPECT_LT(skin, agg)
-        << "read-before-write recording = WAR; the write must not hoist past it (even with "
-           "an earlier phase — the edge is hard, phase is a tiebreak)";
-
-    dev->DestroyBuffer(rv);
-    dev->DestroyBuffer(atlas);
-}
-
 // T6 — the D5 decision gate: ONE visibility buffer across frames is only safe
 // if the re-import's first touch carries a cross-frame execution dependency.
 TEST(RGGpuDriven, SingleVisibilityBufferGetsCrossFrameFirstTouchDependency)
@@ -395,12 +354,12 @@ TEST(RGGpuDriven, OcclusionSliceReservationDefersDispatchBehindVisibilityWAR)
     EXPECT_GE(ranges[1].visibilityOffset, ranges[0].visibilityOffset + ranges[0].visibilityCount)
         << "the reserved slice must not alias the phase-A slice";
 
-    // A phase-A consumer of visibility (stands in for the scatter+raster).
+    // Give the reader a later phase than the phase-B write. Only the dependency can keep it first.
     BufferDesc bd;
     bd.size = 256;
     bd.usage = static_cast<uint32_t>(BufferUsage::Storage);
     RGBuffer out = frame.CreateBuffer("Out", bd);
-    frame.AddComputePass("PhaseAReader", 0,
+    frame.AddComputePass("PhaseAReader", PassPhase::kPostProcess,
                          [&](RGPassBuilder& p)
                          {
                              p.Read(pipeline->GetVisibilityRG());
@@ -433,134 +392,6 @@ TEST(RGGpuDriven, OcclusionSliceReservationDefersDispatchBehindVisibilityWAR)
 
     EXPECT_EQ(RGQuery::CountDeclared(frame.Graph(), RGQuery::Exact{"GPUCulling.View9.C253"}), 1u)
         << "repeat ScheduleOcclusionCullPass must no-op (consumed guard)";
-
-    dev->DestroyTexture(hzbTex);
-}
-
-// R3 — the skinning-gate aggregate ordering under two-phase HZB (PR #258).
-// Replicates the owner-frame declaration order exactly: skinning reads
-// RuntimeVisible FIRST (the deliberate 1-frame WAR lag), then phase A (mode-1
-// C252) writes the phase-A slice, a scatter/raster stand-in reads visibility,
-// the deferred phase B (mode-2 C253) rewrites the reserved slice + prevVisible,
-// and finally the union+aggregate epilogue runs. Pins that the visibility union
-// is scheduled AFTER the phase-B rewrite so its RAW read of the shared
-// visibility buffer observes the POST-B recovered slice (frustum ∧ HZB), not the
-// stale phase-A (frustum ∧ prevVisible) generation. Because the union sits at
-// kEarlySetup and phase B at kWorldRender, ONLY the recording-order RAW edge
-// (phase-B write declared before the union read) can hold the union behind
-// phase B — a phase tiebreak alone would hoist the union in front of it. If the
-// union hoisted, the skinning gate would consume an aggregate that drops a
-// just-revealed character for an extra frame, snapping its frozen palette.
-TEST(RGGpuDriven, VisibilityUnionReadsPostPhaseBSliceForHzbView)
-{
-    RG_REQUIRE_DEVICE(dev);
-    ASSERT_TRUE(PackagesLoad({"Shaders/frustum_culling.shaderpkg",
-                              "Shaders/hzb_culling.shaderpkg",
-                              "Shaders/visibility_union.shaderpkg",
-                              "Shaders/runtime_visibility_aggregate.shaderpkg"}));
-    GPUScene::SetCullingShaderLoader(&TestShaderLoader);
-    GPUCullingPipeline::SetHzbCullingShaderLoader(&TestShaderLoader);
-    GPUCullingPipeline::SetVisibilityUnionShaderLoader(&TestShaderLoader);
-    GPUCullingPipeline::SetRuntimeVisibilityShaderLoader(&TestShaderLoader);
-
-    auto scene = GPUSceneFactory::CreateSmallScene(dev.get());
-    // A handful of skinned instances so GetInstanceCount() > 0 (the union and
-    // aggregate both bail on an empty scene) and every published range spans the
-    // full instance set (the union's `visibilityCount >= instanceCount` filter).
-    constexpr uint32_t kInstances = 8;
-    for (uint32_t i = 0; i < kInstances; ++i)
-    {
-        GPUInstance inst{};
-        inst.runtimeId = i + 1u; // non-zero → a gated runtime
-        scene->AddInstance(inst);
-    }
-    ASSERT_EQ(scene->GetInstanceCount(), kInstances);
-
-    auto pipeline = GPUCullingFactory::CreateBalanced(dev.get());
-    FramePools pools(dev.get());
-    RGFrame frame(dev.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
-    frame.BeginFrame(0);
-
-    // Stand-in HZB pyramid for the phase-B (mode 2) dispatch to sample.
-    TextureDesc htd{};
-    htd.width = htd.height = htd.depth = 1u;
-    htd.mipLevels = htd.arrayLayers = htd.sampleCount = 1u;
-    htd.format = static_cast<uint32_t>(TextureFormat::R32_FLOAT);
-    htd.usage = static_cast<uint32_t>(TextureUsage::ShaderResource);
-    htd.debugName = "Test.HZB";
-    TextureHandle hzbTex = dev->CreateTexture(htd);
-    const RGTexture hzb =
-        frame.ImportExternalTexture("Test.HZB", hzbTex, ResourceState::Common,
-                                    TextureFormat::R32_FLOAT, 1u, 1u);
-
-    BufferDesc bd;
-    bd.size = 256;
-    bd.usage = static_cast<uint32_t>(BufferUsage::Storage);
-
-    // 1. Skinning-like consumer: reads RuntimeVisible FIRST (recorded before any
-    //    culling pass — the WAR pin that lags the aggregate a frame).
-    const RGBuffer rv = pipeline->ImportRuntimeVisible(frame);
-    ASSERT_TRUE(rv.IsValid());
-    RGBuffer skinOut = frame.CreateBuffer("SkinOut", bd);
-    frame.AddComputePass("SkinningLike", 0,
-                         [&](RGPassBuilder& p)
-                         {
-                             p.Read(rv);
-                             p.Write(skinOut);
-                         },
-                         [](RGContext&) {});
-
-    // 2. Phase A + phase-B reservation (mode-1 C252 writes the phase-A slice).
-    pipeline->BeginFrame(&frame, scene.get());
-    ViewCullingInput v = MakeView(/*viewId=*/9, kInstances);
-    v.reserveOcclusionSlice = true;
-    pipeline->SubmitView(v);
-    pipeline->EndFrame();
-    ASSERT_TRUE(pipeline->GetVisibilityRG().IsValid());
-
-    // 3. Phase-A scatter/raster stand-in: reads the visibility buffer (the read
-    //    the deferred phase-B write must land behind — WAR).
-    RGBuffer scatterOut = frame.CreateBuffer("ScatterOut", bd);
-    frame.AddComputePass("PhaseAReader", 0,
-                         [&](RGPassBuilder& p)
-                         {
-                             p.Read(pipeline->GetVisibilityRG());
-                             p.Write(scatterOut);
-                         },
-                         [](RGContext&) {});
-
-    // 4. Deferred phase B (mode-2 C253): rewrites the reserved slice + prevVisible.
-    pipeline->ScheduleOcclusionCullPass(frame, scene.get(), 9, hzb, /*hzbMipCount=*/1u);
-
-    // 5-6. Union then aggregate (owner-frame epilogue — the real spine tail).
-    pipeline->ScheduleVisibilityUnion(frame, scene.get());
-    pipeline->ScheduleRuntimeVisibilityAggregate(frame, scene.get());
-
-    frame.MarkOutput(skinOut);
-    frame.MarkOutput(scatterOut);
-    frame.Execute();
-    dev->WaitForIdle();
-
-    const int skinning = PosOf(frame.Graph(), RGQuery::Exact{"SkinningLike"});
-    const int reader = PosOf(frame.Graph(), RGQuery::Exact{"PhaseAReader"});
-    const int phaseB = PosOf(frame.Graph(), RGQuery::Exact{"GPUCulling.View9.C253"});
-    const int unionPos = PosOf(frame.Graph(), RGQuery::Exact{"GPUCulling.VisibilityUnion"});
-    const int aggregate = PosOf(frame.Graph(), RGQuery::Exact{"GPUCulling.RuntimeVisibilityAggregate"});
-
-    ASSERT_GE(phaseB, 0) << "phase-B (mode 2) dispatch missing";
-    ASSERT_GE(unionPos, 0) << "visibility union pass missing";
-    ASSERT_GE(aggregate, 0) << "runtime-visibility aggregate pass missing";
-    ASSERT_GE(skinning, 0);
-    ASSERT_GE(reader, 0);
-
-    EXPECT_LT(reader, phaseB) << "phase-B write must stay behind the phase-A visibility reader (WAR)";
-    EXPECT_LT(phaseB, unionPos)
-        << "the union must read the shared visibility buffer AFTER the phase-B rewrite (RAW) so the "
-           "aggregate reflects the post-B (frustum ∧ HZB) set, not the phase-A (frustum ∧ prevVisible) "
-           "generation";
-    EXPECT_LT(unionPos, aggregate) << "the aggregate consumes the union's AnyViewVisible output (RAW)";
-    EXPECT_LT(skinning, aggregate)
-        << "skinning reads RuntimeVisible before the aggregate rewrites it (deliberate 1-frame WAR lag)";
 
     dev->DestroyTexture(hzbTex);
 }
@@ -865,10 +696,8 @@ TEST(RGGpuDriven, WarmScheduleAllocatesNothingPerPublishedRange)
     ASSERT_EQ(many.ranges, kWarmMaterials);
     RecordProperty("AllocationsOneRange", static_cast<int>(one.scheduleAllocations));
     RecordProperty("AllocationsManyRanges", static_cast<int>(many.scheduleAllocations));
-    // The bound leaves room for the kept input record, which grows to the table bytes on the first
-    // frames. A range map that frees its storage on each frame regrows it on each frame and goes above the bound.
-    constexpr uint64_t kInputRecordGrowth = 5u;
-    EXPECT_LE(many.scheduleAllocations, one.scheduleAllocations + kInputRecordGrowth)
+    // A range map that frees its storage on each frame regrows it on each frame and asks for more than one range does.
+    EXPECT_EQ(many.scheduleAllocations, one.scheduleAllocations)
         << "a warm schedule of " << kWarmMaterials << " ranges allocates " << many.scheduleAllocations
         << " times, one range " << one.scheduleAllocations << " times";
 
@@ -934,8 +763,8 @@ TEST(RGGpuDriven, WarmScatterRecordAllocatesOnlyTheDeviceSetPerSlice)
 
 namespace
 {
-// The draw consolidation spans of one MeshPoolGroupPlan refresh; empty spans turn consolidation off. With
-// consolidation on, the cascade slices use the shadow table, and each frame reads the ranges of `group`.
+// The draw consolidation spans of one MeshPoolGroupPlan refresh; empty spans give the per-mesh tables. With
+// the groups, the cascade slices use the shadow table, and each frame reads the ranges of `group`.
 struct WarmScatterGroups
 {
     std::span<const uint32_t> meshPoolOrdered;
@@ -1057,7 +886,7 @@ TEST(RGGpuDriven, WarmScatterScheduleKeepsItsListsBetweenFrames)
     dev->DestroyBuffer(visPhys);
 }
 
-// With draw consolidation on, which is the engine's default, a warm scatter schedule also keeps the run
+// With draw consolidation, as the engine schedules it, a warm scatter schedule also keeps the run
 // layouts of its color and shadow tables, and each frame publishes the same consolidated ranges.
 TEST(RGGpuDriven, WarmConsolidatedScatterScheduleKeepsItsRunLayoutsBetweenFrames)
 {
@@ -1120,6 +949,241 @@ TEST(RGGpuDriven, WarmConsolidatedScatterScheduleKeepsItsRunLayoutsBetweenFrames
     EXPECT_EQ(backBounds[4], backBounds[3]) << "one slice, frame 4";
     EXPECT_EQ(backBounds[5], backBounds[0]) << "four slices again, frame 5";
 
+    dev->DestroyBuffer(visPhys);
+}
+
+namespace
+{
+// Schedules and executes frame `f` of one color slice and one shadow cascade of view 1 over `registry` with draw
+// consolidation on. Returns {maxDrawCount, cmdByteOffset, countByteOffset} of each published range of the color
+// slice and the cascade, for materials 0..groups.materials-1 and the single-sided depth class, then the range count.
+std::vector<uint32_t> ScheduleColorAndCascadeFrame(GPUDrawStreamBuilder& builder, IDevice& device, RGFrame& frame,
+                                                   GPUScene& scene, BufferHandle visibility, uint32_t f,
+                                                   const BatchRegistry& registry,
+                                                   std::span<const uint8_t> materialDepthClass,
+                                                   const WarmScatterGroups& groups)
+{
+    frame.BeginFrame(f);
+    const RGBuffer vis = frame.ImportExternalBuffer("Vis", visibility);
+    const GPUScene::GPUSceneFrameRG sceneRG = scene.ImportFrameResources(frame);
+    builder.BeginArenaFrame();
+    constexpr std::array<uint8_t, 2> kCascades{GPUDrawStreamBuilder::kCascadeIndexNone, 0u};
+    for (const uint8_t cascade : kCascades)
+    {
+        GPUDrawStreamBuilder::SliceRegistration slice{};
+        slice.viewId                 = 1u;
+        slice.cascadeIndex           = cascade;
+        slice.table                  = cascade == GPUDrawStreamBuilder::kCascadeIndexNone
+                                           ? GPUDrawStreamBuilder::SliceTable::Color
+                                           : GPUDrawStreamBuilder::SliceTable::Shadow;
+        slice.disableVisibilityCheck = true;
+        builder.RegisterSlice(slice);
+    }
+    const RGBuffer ordering = builder.ScheduleUnifiedScatter(
+        frame, "Still", /*rgPassPhase=*/0, vis, sceneRG.Instances, sceneRG.ScatterHot, sceneRG.FarSpheres,
+        sceneRG.Meshes, registry, materialDepthClass, /*materialColorClass=*/{}, groups.meshPoolOrdered,
+        groups.orderedToGroup, 8u, static_cast<uint32_t>(scene.GetMeshes().size()));
+    EXPECT_TRUE(ordering.IsValid()) << "frame " << f << " declared no scatter pass";
+    std::vector<uint32_t> bounds;
+    for (const uint8_t cascade : kCascades)
+        for (uint32_t m = 0; m <= groups.materials; ++m)
+        {
+            const uint32_t material =
+                m < groups.materials ? m : GPUDrawStreamBuilder::kSharedDepthSingleSidedSentinel;
+            const auto even =
+                builder.FindBatchDrawRange(1u, cascade, material, groups.group, GPUDrawStreamBuilder::SlicePhase::A)
+                    .even;
+            bounds.insert(bounds.end(), {even.maxDrawCount, static_cast<uint32_t>(even.cmdByteOffset),
+                                         static_cast<uint32_t>(even.countByteOffset)});
+        }
+    bounds.push_back(static_cast<uint32_t>(builder.GetRangeCount()));
+    frame.MarkOutput(ordering);
+    frame.Execute();
+    builder.OnFrameSubmitted(frame, frame.SubmissionToken());
+    device.WaitForIdle();
+    return bounds;
+}
+
+// The ranges of one frame of a new builder, which builds its batch tables from the inputs given.
+std::vector<uint32_t> FreshScheduleBounds(IDevice& device, GPUScene& scene, BufferHandle visibility,
+                                          const BatchRegistry& registry, std::span<const uint8_t> materialDepthClass,
+                                          const WarmScatterGroups& groups)
+{
+    GPUDrawStreamBuilder fresh(&device);
+    EXPECT_TRUE(fresh.Initialize());
+    FramePools pools(&device);
+    RGFrame frame(&device, &pools.Persistent, &pools.Transient, &pools.Ring);
+    std::vector<uint32_t> bounds =
+        ScheduleColorAndCascadeFrame(fresh, device, frame, scene, visibility, 0u, registry, materialDepthClass, groups);
+    fresh.Shutdown();
+    return bounds;
+}
+} // namespace
+
+// Over 300 frames in which the batch registry and the class maps do not change, the schedule builds its batch tables
+// once and publishes the ranges of a schedule that builds them on that frame. A registry change and a depth class
+// change each build them again, and the ranges follow.
+TEST(RGGpuDriven, AStillRegistryBuildsItsBatchTablesOnce)
+{
+    RG_REQUIRE_DEVICE(dev);
+    GPUScene::SetCullingShaderLoader(&TestShaderLoader);
+    GPUDrawStreamBuilder::SetShaderLoader(&TestShaderLoader);
+    auto scene = GPUSceneFactory::CreateSmallScene(dev.get());
+    ASSERT_TRUE(ScatterPackagesLoad());
+    if (!ScatterPipelineAvailable(*dev))
+        GTEST_SKIP() << kScatterPipelineNotCreated;
+    ASSERT_TRUE(PackagesLoad({kGroupCompactPackage}));
+    {
+        GPUDrawStreamBuilder probe(dev.get());
+        ASSERT_TRUE(probe.Initialize());
+        const bool compactReady = probe.GetOrCreateGroupCompactPipeline().IsValid();
+        probe.Shutdown();
+        if (!compactReady)
+            GTEST_SKIP() << kGroupCompactPipelineNotCreated;
+    }
+    const BufferHandle visPhys = MakeVisibilityStandIn(*dev);
+    ASSERT_TRUE(visPhys.IsValid());
+
+    constexpr uint32_t kMaterials   = 8u;
+    constexpr uint32_t kGroup       = 3u;
+    constexpr uint32_t kStillFrames = 300u;
+    BatchRegistry registry;
+    for (uint32_t m = 0; m < kMaterials; ++m)
+        for (uint32_t mesh = 0; mesh < 2u; ++mesh)
+            registry.OnInstanceAdded(m, mesh, /*mirrored=*/false);
+    const std::vector<uint32_t> meshOrdered{0u, 1u};
+    const std::vector<uint32_t> orderedToGroup{kGroup, kGroup};
+    const WarmScatterGroups groups{meshOrdered, orderedToGroup, kGroup, kMaterials};
+    std::vector<uint8_t> depthClass(kMaterials, static_cast<uint8_t>(MaterialDepthClass::MaterialDependent));
+
+    GPUDrawStreamBuilder kept(dev.get());
+    ASSERT_TRUE(kept.Initialize());
+    FramePools pools(dev.get());
+    RGFrame frame(dev.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+    std::vector<uint32_t> keptBounds;
+    for (uint32_t f = 0; f < kStillFrames; ++f)
+        keptBounds = ScheduleColorAndCascadeFrame(kept, *dev, frame, *scene, visPhys, f, registry, depthClass, groups);
+    const uint64_t stillBuilds = kept.GetBatchTableBuildCount();
+    RecordProperty("BatchTableBuildsOver300StillFrames", static_cast<int>(stillBuilds));
+    EXPECT_EQ(stillBuilds, 1u) << "batch table builds over " << kStillFrames << " still frames";
+
+    std::vector<uint32_t> expected = FreshScheduleBounds(*dev, *scene, visPhys, registry, depthClass, groups);
+    EXPECT_EQ(keptBounds, expected) << "kept tables publish other ranges than built ones";
+
+    registry.OnInstanceAdded(0u, 0u, /*mirrored=*/false);
+    keptBounds = ScheduleColorAndCascadeFrame(kept, *dev, frame, *scene, visPhys, kStillFrames, registry, depthClass, groups);
+    EXPECT_EQ(kept.GetBatchTableBuildCount(), 2u) << "a registry change";
+    expected = FreshScheduleBounds(*dev, *scene, visPhys, registry, depthClass, groups);
+    EXPECT_EQ(keptBounds, expected) << "after a registry change";
+
+    depthClass[1] = static_cast<uint8_t>(MaterialDepthClass::EligibleSingleSided);
+    keptBounds =
+        ScheduleColorAndCascadeFrame(kept, *dev, frame, *scene, visPhys, kStillFrames + 1u, registry, depthClass, groups);
+    EXPECT_EQ(kept.GetBatchTableBuildCount(), 3u) << "a depth class change";
+    expected = FreshScheduleBounds(*dev, *scene, visPhys, registry, depthClass, groups);
+    EXPECT_EQ(keptBounds, expected) << "after a depth class change";
+
+    kept.Shutdown();
+    dev->DestroyBuffer(visPhys);
+}
+
+namespace
+{
+// Frames of ScheduleColorAndCascadeFrame with elision on, over inputs that the test changes in place.
+struct ElidingScatterFrames
+{
+    // More frames than the scatter gate needs to settle (three).
+    static constexpr uint32_t kFramesToSettle = 8u;
+
+    GPUDrawStreamBuilder&    Builder;
+    IDevice&                 Device;
+    RGFrame&                 Frame;
+    GPUScene&                Scene;
+    BufferHandle             Visibility;
+    const BatchRegistry&     Registry;
+    std::span<const uint8_t> DepthClass;
+    const WarmScatterGroups& Groups;
+    uint32_t                 NextFrame = 0u;
+
+    void Run()
+    {
+        ScheduleColorAndCascadeFrame(Builder, Device, Frame, Scene, Visibility, NextFrame++, Registry, DepthClass,
+                                     Groups);
+    }
+
+    void ExpectSettled(const char* when)
+    {
+        const uint64_t skipped = Builder.GetElisionStats().Skipped;
+        for (uint32_t i = 0; i < kFramesToSettle; ++i)
+            Run();
+        EXPECT_GT(Builder.GetElisionStats().Skipped, skipped) << "the scatter did not settle " << when;
+    }
+
+    void ExpectDispatchAfter(const char* change)
+    {
+        const uint64_t skipped    = Builder.GetElisionStats().Skipped;
+        const uint64_t recomputes = Builder.GetScatterRecomputeCount();
+        const uint64_t builds     = Builder.GetBatchTableBuildCount();
+        Run();
+        EXPECT_EQ(Builder.GetBatchTableBuildCount(), builds + 1u) << change << " built no new tables";
+        EXPECT_EQ(Builder.GetElisionStats().Skipped, skipped) << "the frame after " << change << " skipped";
+        EXPECT_EQ(Builder.GetScatterRecomputeCount(), recomputes + 1u) << change;
+    }
+};
+} // namespace
+
+// With elision on and the epochs constant, the scatter settles and skips. A change of the depth class map, and then of
+// the group map, gives new batch tables with the same sizes, so the next frame must dispatch again.
+TEST(RGGpuDriven, ASettledScatterDispatchesAgainWhenItsBatchTablesChange)
+{
+    RG_REQUIRE_DEVICE(dev);
+    GPUScene::SetCullingShaderLoader(&TestShaderLoader);
+    GPUDrawStreamBuilder::SetShaderLoader(&TestShaderLoader);
+    auto scene = GPUSceneFactory::CreateSmallScene(dev.get());
+    ASSERT_TRUE(ScatterPackagesLoad());
+    if (!ScatterPipelineAvailable(*dev))
+        GTEST_SKIP() << kScatterPipelineNotCreated;
+    ASSERT_TRUE(PackagesLoad({kGroupCompactPackage}));
+    {
+        GPUDrawStreamBuilder probe(dev.get());
+        ASSERT_TRUE(probe.Initialize());
+        const bool compactReady = probe.GetOrCreateGroupCompactPipeline().IsValid();
+        probe.Shutdown();
+        if (!compactReady)
+            GTEST_SKIP() << kGroupCompactPipelineNotCreated;
+    }
+    const BufferHandle visPhys = MakeVisibilityStandIn(*dev);
+    ASSERT_TRUE(visPhys.IsValid());
+
+    constexpr uint32_t kMaterials = 8u;
+    constexpr uint32_t kGroup     = 3u;
+    BatchRegistry registry;
+    for (uint32_t m = 0; m < kMaterials; ++m)
+        for (uint32_t mesh = 0; mesh < 2u; ++mesh)
+            registry.OnInstanceAdded(m, mesh, /*mirrored=*/false);
+    const std::vector<uint32_t> meshOrdered{0u, 1u};
+    std::vector<uint32_t> orderedToGroup{kGroup, kGroup + 1u};
+    const WarmScatterGroups groups{meshOrdered, orderedToGroup, kGroup, kMaterials};
+    std::vector<uint8_t> depthClass(kMaterials, static_cast<uint8_t>(MaterialDepthClass::MaterialDependent));
+    depthClass[1] = static_cast<uint8_t>(MaterialDepthClass::EligibleSingleSided);
+
+    GPUDrawStreamBuilder builder(dev.get());
+    ASSERT_TRUE(builder.Initialize());
+    ElisionFrameContext context{};
+    context.AllowElision = true;
+    builder.SetElisionFrameContext(context);
+    FramePools pools(dev.get());
+    RGFrame frame(dev.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+    ElidingScatterFrames frames{builder, *dev, frame, *scene, visPhys, registry, depthClass, groups};
+
+    frames.ExpectSettled("at the start");
+    std::swap(depthClass[1], depthClass[2]);
+    frames.ExpectDispatchAfter("a depth class change");
+    frames.ExpectSettled("after the depth class change");
+    std::swap(orderedToGroup[0], orderedToGroup[1]);
+    frames.ExpectDispatchAfter("a group map change");
+
+    builder.Shutdown();
     dev->DestroyBuffer(visPhys);
 }
 
@@ -1288,29 +1352,19 @@ uint64_t CountDeviceWorkRequests(RGContext& context, const DescriptorSetDesc& se
 }
 } // namespace
 
-// A warm culling frame asks for no memory for the set descriptions of its five dispatches, and their declaration asks
-// for none. Per dispatch, the record asks for no more memory than one transient set, one fill and one memory barrier
-// ask for on the same command list in the same frame.
+// The warm frustum and two HZB dispatches ask for no memory for set descriptions or declaration.
+// The recording allowance per dispatch is one transient set, one fill and one barrier on the same command list.
 TEST(RGGpuDriven, WarmCullingDispatchesAskNoMemoryForTheirSetDescriptions)
 {
     RG_REQUIRE_DEVICE(dev);
-    ASSERT_TRUE(PackagesLoad({"Shaders/frustum_culling.shaderpkg", "Shaders/hzb_culling.shaderpkg",
-                              "Shaders/visibility_union.shaderpkg",
-                              "Shaders/runtime_visibility_aggregate.shaderpkg"}));
+    ASSERT_TRUE(PackagesLoad({"Shaders/frustum_culling.shaderpkg", "Shaders/hzb_culling.shaderpkg"}));
     GPUScene::SetCullingShaderLoader(&TestShaderLoader);
     GPUCullingPipeline::SetHzbCullingShaderLoader(&TestShaderLoader);
-    GPUCullingPipeline::SetVisibilityUnionShaderLoader(&TestShaderLoader);
-    GPUCullingPipeline::SetRuntimeVisibilityShaderLoader(&TestShaderLoader);
     auto scene = GPUSceneFactory::CreateSmallScene(dev.get());
     ASSERT_NE(scene, nullptr);
-    // A runtime id on each instance, so the union and the aggregate dispatch.
     constexpr uint32_t kInstances = 8u;
     for (uint32_t instanceIndex = 0; instanceIndex < kInstances; ++instanceIndex)
-    {
-        GPUInstance instance{};
-        instance.runtimeId = instanceIndex + 1u;
-        scene->AddInstance(instance);
-    }
+        scene->AddInstance(GPUInstance{});
     auto pipeline = GPUCullingFactory::CreateBalanced(dev.get());
     ASSERT_NE(pipeline, nullptr);
     using GameEngine::Memory::AllocationCountScope;
@@ -1339,8 +1393,7 @@ TEST(RGGpuDriven, WarmCullingDispatchesAskNoMemoryForTheirSetDescriptions)
     constexpr uint32_t kFrustumView = 7u;
     constexpr uint32_t kOcclusionView = 9u;
     constexpr const char* kCullingDispatches[] = {"GPUCulling.View7.C255", "GPUCulling.View9.C252",
-                                                  "GPUCulling.View9.C253", "GPUCulling.VisibilityUnion",
-                                                  "GPUCulling.RuntimeVisibilityAggregate"};
+                                                  "GPUCulling.View9.C253"};
     constexpr uint64_t kCullingDispatchCount = std::size(kCullingDispatches);
     // The device keeps the transient sets of each frame slot, so each slot grows its storage in its first frame:
     // the warm-up is the device's frames in flight. The first frame also creates the culling's buffers.
@@ -1381,8 +1434,6 @@ TEST(RGGpuDriven, WarmCullingDispatchesAskNoMemoryForTheirSetDescriptions)
             pipeline->SubmitView(occlusionView);
             pipeline->EndFrame();
             pipeline->ScheduleOcclusionCullPass(frame, scene.get(), kOcclusionView, hzb, /*hzbMipCount=*/1u);
-            pipeline->ScheduleVisibilityUnion(frame, scene.get());
-            pipeline->ScheduleRuntimeVisibilityAggregate(frame, scene.get());
             frameRequests.Declare = declare.Count();
         }
         // The pass that closes the window reads what each culling dispatch writes, so it records after them.
@@ -1391,7 +1442,6 @@ TEST(RGGpuDriven, WarmCullingDispatchesAskNoMemoryForTheirSetDescriptions)
                       [&pipeline, out](RGPassBuilder& builder)
                       {
                           builder.Read(pipeline->GetVisibilityRG());
-                          builder.Read(pipeline->GetRuntimeVisibleRG());
                           builder.Write(out, RGBufferWrite::CopyDst);
                       },
                       [&recordWindow, &frameRequests, &probeSetDesc, out](RGContext& context)
@@ -1559,6 +1609,169 @@ TEST(RGGpuDriven, ScatterPassAfterTheNextArenaFrameLogsTheRuleAndZeroesItsCount)
 
     dev->DestroyBuffer(countRead);
     dev->DestroyBuffer(visPhys);
+}
+
+namespace
+{
+// A stand-in for the phase-B draws: an indirect dispatch reads the phase-B count at the indirect stage, as
+// DrawIndexedIndirectCount reads it. The kernel writes ten words of `Sink` only, at any group count.
+struct PhaseBCountReader
+{
+    PipelineHandle Pipeline{};
+    DescriptorSetHandle Set{};
+    BufferHandle Sink{};
+};
+
+// One frame of the editor's scatter calls for `viewCount` Scene views: the world call, the first view's phase-B
+// call and its consumer. Nothing reads the frame's completion: a read of a timeline value tells the validation
+// layer that the frame finished.
+void SubmitViewScatterFrame(GPUDrawStreamBuilder& builder, RGFrame& frame, const GPUScene& scene,
+                            BufferHandle visibility, const BatchRegistry& registry, const PhaseBCountReader& reader,
+                            uint32_t frameIndex, uint32_t viewCount)
+{
+    frame.BeginFrame(frameIndex);
+    const RGBuffer vis = frame.ImportExternalBuffer("Vis", visibility);
+    const GPUScene::GPUSceneFrameRG sceneRG = scene.ImportFrameResources(frame);
+    builder.BeginArenaFrame();
+    // The registry draws mesh 0 only, in pool group 0. The group map turns the compaction on.
+    constexpr std::array<uint32_t, 1> kMeshPoolOrdered{0u};
+    constexpr std::array<uint32_t, 1> kOrderedToGroup{0u};
+    const auto schedule = [&](const char* suffix)
+    {
+        return builder.ScheduleUnifiedScatter(frame, suffix, /*rgPassPhase=*/0, vis, sceneRG.Instances,
+                                              sceneRG.ScatterHot, sceneRG.FarSpheres, sceneRG.Meshes, registry,
+                                              /*materialDepthClass=*/{}, /*materialColorClass=*/{}, kMeshPoolOrdered,
+                                              kOrderedToGroup, 8u,
+                                              static_cast<uint32_t>(scene.GetMeshes().size()));
+    };
+    GPUDrawStreamBuilder::SliceRegistration slice{};
+    slice.cascadeIndex           = GPUDrawStreamBuilder::kCascadeIndexNone;
+    slice.disableVisibilityCheck = true;
+    for (uint32_t view = 1u; view <= viewCount; ++view)
+    {
+        slice.viewId = view;
+        builder.RegisterSlice(slice);
+    }
+    const RGBuffer ordering = schedule("World");
+    ASSERT_TRUE(ordering.IsValid()) << "frame " << frameIndex << " declared no world scatter";
+    slice.viewId = 1u;
+    slice.phase  = GPUDrawStreamBuilder::SlicePhase::B;
+    builder.RegisterSlice(slice);
+    ASSERT_TRUE(schedule("World.B").IsValid()) << "frame " << frameIndex << " declared no phase-B scatter";
+    const GPUDrawStreamBuilder::BatchDrawRange range = builder.FindBatchDrawRange(
+        1u, GPUDrawStreamBuilder::kCascadeIndexNone, 0u, 0u, GPUDrawStreamBuilder::SlicePhase::B);
+    ASSERT_TRUE(range.even.IsPresent()) << "frame " << frameIndex << " published no phase-B range";
+    const RGBuffer sink = frame.ImportExternalBuffer("PhaseBCountRead.Sink", reader.Sink);
+    frame.AddPass(
+        "PhaseBCountRead", 0,
+        [&](RGPassBuilder& p)
+        {
+            p.Read(ordering, RGBufferRead::Indirect);
+            p.Write(sink);
+        },
+        [countBuffer = range.countBuffer, offset = range.even.countByteOffset, reader](RGContext& ctx)
+        {
+            ctx.Cmd->SetPipeline(reader.Pipeline);
+            ctx.Cmd->BindDescriptorSet(0, reader.Set, reader.Pipeline);
+            ctx.Cmd->DispatchIndirect(countBuffer, offset);
+        });
+    frame.MarkOutput(sink);
+    frame.Execute();
+}
+} // namespace
+
+// A switch from one Scene view to four grows the world call's cursor range over the range that the frame before
+// read with the phase-B stats copy and count read. Both frames are in flight, so only a barrier between them orders
+// those reads before the clear. Each call runs the scatter, the row sums, the compaction and the stats copy.
+// An unsubmitted hazard first proves that synchronization validation runs.
+TEST(RGGpuDriven, AViewCountChangeReusesTheScatterArenaWithoutASynchronizationHazard)
+{
+    const Tests::ScopedEnvVar syncValidation("GE_VK_SYNC_VALIDATION", "1");
+    const Tests::ScopedEnvVar noValidationAssert("GE_VK_VALIDATION_ASSERT", "0");
+    DeviceDesc desc{};
+    desc.preferredAPI           = GraphicsAPI::Vulkan;
+    desc.enableDynamicRendering = true;
+    desc.enableSwapchain        = false;
+    desc.enableDebugLayer       = true;
+    std::unique_ptr<IDevice> dev = DeviceFactory::CreateDevice(desc);
+    if (!dev || !dev->Initialize(desc))
+        GTEST_SKIP() << "no headless device available";
+    if (!dev->GetValidationStats().Enabled)
+        GTEST_SKIP() << "VK_LAYER_KHRONOS_validation is unavailable";
+
+    BufferDesc controlDesc{};
+    controlDesc.size      = 16;
+    controlDesc.usage     = static_cast<uint32_t>(BufferUsage::TransferDst);
+    controlDesc.debugName = "ScatterSyncValidation.PositiveControl";
+    const BufferHandle control = dev->CreateBuffer(controlDesc);
+    ASSERT_TRUE(control.IsValid());
+    dev->ResetValidationStats();
+    {
+        auto cmd = dev->CreateCommandList(IDevice::QueueType::Graphics);
+        ASSERT_TRUE(cmd);
+        cmd->Begin();
+        cmd->FillBuffer(control, 0, controlDesc.size, 0u);
+        cmd->FillBuffer(control, 0, sizeof(uint32_t), 0u);
+        cmd->End();
+    }
+    dev->DestroyBuffer(control);
+    bool controlDetected = false;
+    for (const ValidationVuidStat& entry : dev->GetValidationStats().Vuids)
+        controlDetected |= entry.Vuid == "SYNC-HAZARD-WRITE-AFTER-WRITE";
+    if (!controlDetected)
+        GTEST_SKIP() << "synchronization validation did not detect the unsubmitted positive control";
+    dev->ResetValidationStats();
+
+    GPUScene::SetCullingShaderLoader(&TestShaderLoader);
+    GPUDrawStreamBuilder::SetShaderLoader(&TestShaderLoader);
+    auto scene = GPUSceneFactory::CreateSmallScene(dev.get());
+    ASSERT_TRUE(ScatterPackagesLoad());
+    ASSERT_TRUE(PackagesLoad({kGroupCompactPackage}));
+    if (!ScatterPipelineAvailable(*dev))
+        GTEST_SKIP() << kScatterPipelineNotCreated;
+    const BufferHandle visPhys = MakeVisibilityStandIn(*dev);
+    ASSERT_TRUE(visPhys.IsValid());
+    BatchRegistry registry;
+    registry.OnInstanceAdded(0u, /*meshIndex=*/0u, /*mirrored=*/false);
+
+    PhaseBCountReader reader;
+    reader.Pipeline = Tests::CreateStorageComputePipeline(*dev, "minimal_test.comp.spv", "PhaseBCountRead");
+    ASSERT_TRUE(reader.Pipeline.IsValid()) << "minimal_test.comp.spv did not load or the device refused it";
+    reader.Sink = MakeVisibilityStandIn(*dev);
+    ASSERT_TRUE(reader.Sink.IsValid());
+    DescriptorSetDesc setDesc{};
+    setDesc.layout.bindings.push_back(DescriptorBinding{0u, DescriptorType::StorageBuffer, 1u, kShaderStageCompute});
+    setDesc.debugName = "PhaseBCountRead.Set";
+    reader.Set = dev->CreateDescriptorSet(setDesc);
+    ASSERT_TRUE(reader.Set.IsValid());
+    dev->UpdateStorageBufferBinding(reader.Set, 0u, reader.Sink, 0u, 4096u);
+    {
+        GPUDrawStreamBuilder builder(dev.get());
+        ASSERT_TRUE(builder.Initialize());
+        // One graph for each frame: a graph reads its own timeline before it submits, which retires its last frame.
+        constexpr std::array<uint32_t, 3> kViewCounts{1u, 4u, 1u};
+        std::array<std::optional<FramePools>, kViewCounts.size()> pools;
+        std::array<std::optional<RGFrame>, kViewCounts.size()> frames;
+        for (uint32_t f = 0; f < kViewCounts.size(); ++f)
+        {
+            pools[f].emplace(dev.get());
+            frames[f].emplace(dev.get(), &pools[f]->Persistent, &pools[f]->Transient, &pools[f]->Ring);
+            SubmitViewScatterFrame(builder, *frames[f], *scene, visPhys, registry, reader, f, kViewCounts[f]);
+            RecordProperty("BarriersFrame" + std::to_string(f), static_cast<int>(frames[f]->Stats().BarriersEmitted));
+        }
+        dev->WaitForIdle();
+        builder.Shutdown();
+    }
+    dev->DestroyDescriptorSet(reader.Set);
+    dev->DestroyPipeline(reader.Pipeline);
+    dev->DestroyBuffer(reader.Sink);
+    dev->DestroyBuffer(visPhys);
+
+    const ValidationStats validation = dev->GetValidationStats();
+    EXPECT_EQ(validation.OverflowCount, 0u);
+    for (const ValidationVuidStat& entry : validation.Vuids)
+        EXPECT_NE(entry.Vuid.find("SYNC-HAZARD"), 0u) << entry.Vuid << ": " << entry.FirstMessage;
+    EXPECT_EQ(validation.ErrorCount, 0u);
 }
 
 // A cascade group's slices publish at cascadeIndexBase + c. Default base 0
@@ -2174,8 +2387,8 @@ TEST(RGGpuDriven, ASplitCascadeSlicePublishesClassSegmentsBesideUnchangedHeads)
 // P2 — the shared cascade=None slice: with a non-empty color-class map, the
 // color/depth-prepass slice publishes ONE range per (colorClassId, mesh). The
 // color pass AND the depth prepass both look up by colorClassId, so they
-// resolve the SAME merged range by construction — the shared-slice desync the
-// review flagged (color-only A/B misses it) cannot happen. A stale lookup by a
+// resolve the SAME merged range by construction — a shared-slice desync
+// (color-only A/B misses it) cannot happen. A stale lookup by a
 // merged member's raw materialIndex must find NOTHING, proving the re-key is
 // mandatory and lockstep across both consumers.
 TEST(RGGpuDriven, ColorClassMergePublishesOneSharedRangePerClass)
@@ -2282,19 +2495,27 @@ TEST(RGGpuDriven, GroupedSchedulePublishesOneRangePerPoolGroup)
     RGBuffer vis = frame.ImportExternalBuffer("Vis", visPhys);
     const GPUScene::GPUSceneFrameRG sceneRG = scene->ImportFrameResources(frame);
 
-    // (mat 0, mesh 0) and (mat 0, mesh 1) share pool group 3: ordered ranks
-    // {0, 1}, both mapping to group 3 (the plan's paired spans).
+    // Three meshes of material 0 share pool group 3.
     BatchRegistry registry;
     registry.OnInstanceAdded(0u, 0u, /*mirrored=*/false);
     registry.OnInstanceAdded(0u, 1u, /*mirrored=*/false);
-    const std::vector<uint32_t> meshOrdered{0u, 1u};
-    const std::vector<uint32_t> orderedToGroup{3u, 3u};
+    // Mirrored capacities 3, 1 and 2 hold one pair, none and one pair.
+    // The run must count both pairs even though neither row can hold four draws.
+    for (uint32_t i = 0; i < 3u; ++i)
+        registry.OnInstanceAdded(0u, 0u, /*mirrored=*/true);
+    registry.OnInstanceAdded(0u, 1u, /*mirrored=*/true);
+    registry.OnInstanceAdded(0u, 2u, /*mirrored=*/true);
+    registry.OnInstanceAdded(0u, 2u, /*mirrored=*/true);
+    const std::vector<uint32_t> meshOrdered{0u, 1u, 2u};
+    const std::vector<uint32_t> orderedToGroup{3u, 3u, 3u};
 
     builder->BeginArenaFrame();
     GPUDrawStreamBuilder::SliceRegistration slice{};
     slice.viewId                 = 1u;
     slice.cascadeIndex           = GPUDrawStreamBuilder::kCascadeIndexNone;
     slice.disableVisibilityCheck = true;
+    slice.lod.projection.ScaleY  = 1.0f;
+    slice.lod.crossfadeDuration  = 0.25f;
     builder->RegisterSlice(slice);
 
     RGBuffer ordering = builder->ScheduleUnifiedScatter(
@@ -2304,22 +2525,24 @@ TEST(RGGpuDriven, GroupedSchedulePublishesOneRangePerPoolGroup)
         static_cast<uint32_t>(scene->GetMeshes().size()));
     ASSERT_TRUE(ordering.IsValid());
 
-    // One merged range under (mat 0, group 3), bounding both meshes' instances.
+    // One merged range under (mat 0, group 3), bounding all three meshes.
     const auto merged = builder->FindBatchDrawRange(
         1u, GPUDrawStreamBuilder::kCascadeIndexNone, 0u, 3u,
         GPUDrawStreamBuilder::SlicePhase::A);
     ASSERT_TRUE(merged.IsValid());
     EXPECT_EQ(merged.even.maxDrawCount, 2u);
+    EXPECT_EQ(merged.mirrored.maxDrawCount, 6u);
+    EXPECT_EQ(merged.evenTail.maxDrawCount, 0u) << "two singletons cannot share a crossfade pair";
+    EXPECT_EQ(merged.mirroredTail.maxDrawCount, 4u);
+    EXPECT_EQ(merged.Segments().count, 3u);
 
-    // The per-mesh keys are gone: mesh 0's id (0) and mesh 1's id (1) find
-    // nothing — a stale per-mesh consumer draws nothing rather than
-    // double-consuming the merged region.
-    EXPECT_FALSE(builder->FindBatchDrawRange(1u, GPUDrawStreamBuilder::kCascadeIndexNone, 0u, 0u,
-                                             GPUDrawStreamBuilder::SlicePhase::A)
-                     .IsValid());
-    EXPECT_FALSE(builder->FindBatchDrawRange(1u, GPUDrawStreamBuilder::kCascadeIndexNone, 0u, 1u,
-                                             GPUDrawStreamBuilder::SlicePhase::A)
-                     .IsValid());
+    // Only the group key remains. A stale mesh lookup must not consume the group twice.
+    for (const uint32_t mesh : meshOrdered)
+    {
+        EXPECT_FALSE(builder->FindBatchDrawRange(1u, GPUDrawStreamBuilder::kCascadeIndexNone, 0u, mesh,
+                                                 GPUDrawStreamBuilder::SlicePhase::A)
+                         .IsValid());
+    }
 
     frame.MarkOutput(ordering);
     frame.Execute();
@@ -2919,10 +3142,374 @@ TEST(RGGpuDriven, AnArenaClaimTooLargeForTheInitialCapacityGrowsInsteadOfSkippin
     dev->DestroyBuffer(visPhys);
 }
 
+namespace
+{
+// Three visible instances of one triangle with material 0. Each app frame schedules one color slice of the view
+// in phase A and one in phase B, as the world's two culling generations do. The test's registry, not the scene,
+// sets the records, cursors and table bytes that each call claims.
+class GrowthFrameHarness
+{
+  public:
+    static constexpr uint32_t kViewId    = 1u;
+    static constexpr uint32_t kInstances = 3u;
+
+    explicit GrowthFrameHarness(IDevice& dev)
+        : m_Dev(dev), m_Pools(&dev), m_Frame(&dev, &m_Pools.Persistent, &m_Pools.Transient, &m_Pools.Ring),
+          m_Scene(&dev), m_Builder(&dev)
+    {
+        GPUScene::SetCullingShaderLoader(&TestShaderLoader);
+        GPUDrawStreamBuilder::SetShaderLoader(&TestShaderLoader);
+    }
+
+    ~GrowthFrameHarness()
+    {
+        m_Dev.WaitForIdle();
+        for (const BufferHandle buffer : {m_Visibility, m_Counts[0], m_Counts[1]})
+            if (buffer.IsValid())
+                m_Dev.DestroyBuffer(buffer);
+    }
+
+    bool Initialize()
+    {
+        if (!m_Scene.Initialize(256u, 32u) || !m_Builder.Initialize() || !m_Builder.GetOrCreateScatterPipeline().IsValid())
+            return false;
+        GPUMesh mesh{};
+        mesh.indexCount        = 3u;
+        mesh.vertexCount       = 3u;
+        mesh.lodCount          = 1u;
+        mesh.boundingRadius    = 1.0f;
+        mesh.lodIndexCount[0]  = 3u;
+        mesh.lodIndexOffset[0] = 0u;
+        m_MeshIndex = m_Scene.AddMesh(mesh);
+        for (uint32_t instance = 0; instance < kInstances; ++instance)
+        {
+            GPUInstance row{};
+            row.materialIndex  = 0u;
+            row.meshIndex      = m_MeshIndex;
+            row.boundingRadius = 1.0f;
+            m_Scene.AddInstance(row);
+        }
+        m_Scene.FlushGPUBuffers();
+        BufferDesc visibility;
+        visibility.size        = kInstances * sizeof(uint32_t);
+        visibility.usage       = static_cast<uint32_t>(BufferUsage::Storage);
+        visibility.memoryUsage = BufferMemoryUsage::Upload;
+        m_Visibility = m_Dev.CreateBuffer(visibility);
+        const std::array<uint32_t, kInstances> visible{1u, 1u, 1u};
+        if (m_Visibility.IsValid())
+            m_Dev.UpdateBuffer(m_Visibility, 0, sizeof(visible), visible.data());
+        m_Counts[0] = m_Dev.CreateReadbackBuffer(sizeof(uint32_t), "GrowthFrame.CountA");
+        m_Counts[1] = m_Dev.CreateReadbackBuffer(sizeof(uint32_t), "GrowthFrame.CountB");
+        return m_Visibility.IsValid() && m_Counts[0].IsValid() && m_Counts[1].IsValid();
+    }
+
+    uint32_t MeshIndex() const { return m_MeshIndex; }
+    GPUDrawStreamBuilder& Builder() { return m_Builder; }
+
+    // One app frame over `registry`, with draw consolidation when it has a mesh order and pool groups. Returns the
+    // head draw count of material 0 that each call left after the frame, phase A first; 0 for a call that published
+    // no range.
+    std::array<uint32_t, 2> RunFrame(const BatchRegistry& registry, std::span<const uint32_t> meshPoolOrdered = {},
+                                     std::span<const uint32_t> orderedToGroup = {})
+    {
+        m_Frame.BeginFrame(m_FrameIndex++);
+        const RGBuffer vis = m_Frame.ImportExternalBuffer("Vis", m_Visibility);
+        const GPUScene::GPUSceneFrameRG sceneRG = m_Scene.ImportFrameResources(m_Frame);
+        m_Builder.BeginArenaFrame();
+        std::array<bool, 2> copied{};
+        for (uint32_t p = 0; p < 2u; ++p)
+        {
+            GPUDrawStreamBuilder::SliceRegistration slice{};
+            slice.viewId = kViewId;
+            slice.phase  = p == 0u ? GPUDrawStreamBuilder::SlicePhase::A : GPUDrawStreamBuilder::SlicePhase::B;
+            m_Builder.RegisterSlice(slice);
+            const RGBuffer ordering = m_Builder.ScheduleUnifiedScatter(
+                m_Frame, p == 0u ? "Growth.A" : "Growth.B", /*rgPassPhase=*/0, vis, sceneRG.Instances,
+                sceneRG.ScatterHot, sceneRG.FarSpheres, sceneRG.Meshes, registry, /*materialDepthClass=*/{},
+                /*materialColorClass=*/{}, meshPoolOrdered, orderedToGroup, kInstances,
+                static_cast<uint32_t>(m_Scene.GetMeshes().size()));
+            Ranges[p] = m_Builder.FindBatchDrawRange(kViewId, GPUDrawStreamBuilder::kCascadeIndexNone, 0u, m_MeshIndex,
+                                                     slice.phase);
+            if (ordering.IsValid() && Ranges[p].even.IsPresent())
+            {
+                CopyHeadCount(ordering, Ranges[p], m_Counts[p], p == 0u ? "GrowthFrame.CountA" : "GrowthFrame.CountB");
+                copied[p] = true;
+            }
+        }
+        m_Frame.Execute();
+        m_Builder.OnFrameSubmitted(m_Frame, m_Frame.SubmissionToken());
+        m_Dev.WaitForIdle();
+        std::array<uint32_t, 2> draws{};
+        for (uint32_t p = 0; p < 2u; ++p)
+        {
+            if (!copied[p])
+                continue;
+            const auto* mapped = static_cast<const uint32_t*>(m_Dev.MapBuffer(m_Counts[p]));
+            draws[p] = mapped ? *mapped : 0u;
+            m_Dev.UnmapBuffer(m_Counts[p]);
+        }
+        return draws;
+    }
+
+    // The ranges of material 0 that the last frame's calls published, phase A first.
+    std::array<GPUDrawStreamBuilder::BatchDrawRange, 2> Ranges{};
+
+  private:
+    void CopyHeadCount(RGBuffer ordering, const GPUDrawStreamBuilder::BatchDrawRange& range, BufferHandle destination,
+                       const char* name)
+    {
+        const RGBuffer read = m_Frame.ImportExternalBuffer(name, destination);
+        m_Frame.AddPass(
+            name, 0,
+            [&](RGPassBuilder& p)
+            {
+                p.Read(ordering);
+                p.Write(read, RGBufferWrite::CopyDst);
+            },
+            [countBuffer = range.countBuffer, offset = range.even.countByteOffset, destination](RGContext& ctx)
+            {
+                // The graph does not track the count buffer, so make the scatter's writes visible to the copy.
+                ctx.Cmd->Barrier(ResourceBarrier::CreateMemoryBarrier(
+                    static_cast<uint64_t>(PipelineStageMask::Transfer)
+                        | static_cast<uint64_t>(PipelineStageMask::ComputeShader),
+                    static_cast<uint64_t>(PipelineStageMask::Transfer),
+                    static_cast<uint64_t>(ResourceAccessMask::TransferWrite)
+                        | static_cast<uint64_t>(ResourceAccessMask::ShaderWrite),
+                    static_cast<uint64_t>(ResourceAccessMask::TransferRead)));
+                ctx.Cmd->CopyBuffer(countBuffer, destination, sizeof(uint32_t), offset, 0);
+            });
+        m_Frame.MarkOutput(read);
+    }
+
+    IDevice&             m_Dev;
+    FramePools           m_Pools;
+    RGFrame              m_Frame;
+    GPUScene             m_Scene;
+    GPUDrawStreamBuilder m_Builder;
+    BufferHandle         m_Visibility{};
+    std::array<BufferHandle, 2> m_Counts{};
+    uint32_t             m_MeshIndex  = 0;
+    uint64_t             m_FrameIndex = 0;
+};
+
+// Counts the [GPUDrawStream] error lines and growth lines that the logger writes while it lives.
+class DrawStreamLogCounter
+{
+  public:
+    DrawStreamLogCounter()
+    {
+        Logger::Log::Initialize({});
+        auto sink = std::make_unique<Logger::CallbackSink>();
+        m_Sink = sink.get();
+        m_CallbackId = m_Sink->RegisterCallback(
+            [counts = m_Counts](const Logger::LogMessage& message)
+            {
+                if (message.Message.find("[GPUDrawStream]") == std::string::npos)
+                    return;
+                if (message.Level >= Logger::LogLevel::Error)
+                    counts->Errors.fetch_add(1);
+                else if (message.Level == Logger::LogLevel::Info
+                         && message.Message.find("[GPUDrawStream] growing") != std::string::npos)
+                    counts->Growths.fetch_add(1);
+                else if (message.Level == Logger::LogLevel::Info
+                         && message.Message.find("[GPUDrawStream] longest draw run") != std::string::npos)
+                    counts->LongestRuns.fetch_add(1);
+            });
+        Logger::Log::AddSink(std::move(sink));
+    }
+    ~DrawStreamLogCounter() { m_Sink->UnregisterCallback(m_CallbackId); }
+
+    int Errors() const
+    {
+        Logger::Log::Flush();
+        return m_Counts->Errors.load();
+    }
+    int Growths() const
+    {
+        Logger::Log::Flush();
+        return m_Counts->Growths.load();
+    }
+    int LongestRuns() const
+    {
+        Logger::Log::Flush();
+        return m_Counts->LongestRuns.load();
+    }
+
+  private:
+    struct Counts
+    {
+        std::atomic<int> Errors{0};
+        std::atomic<int> Growths{0};
+        std::atomic<int> LongestRuns{0};
+    };
+    std::shared_ptr<Counts> m_Counts = std::make_shared<Counts>();
+    Logger::CallbackSink*   m_Sink   = nullptr;
+    std::uint64_t           m_CallbackId = 0;
+};
+
+// Material 0 holds `materialZero` instances and materials 1 to `materials` - 1 hold one each, all of one mesh.
+BatchRegistry MakeGrowthRegistry(uint32_t meshIndex, uint32_t materialZero, uint32_t materials)
+{
+    BatchRegistry registry;
+    for (uint32_t i = 0; i < materialZero; ++i)
+        registry.OnInstanceAdded(0u, meshIndex, /*mirrored=*/false);
+    for (uint32_t m = 1; m < materials; ++m)
+        registry.OnInstanceAdded(m, meshIndex, /*mirrored=*/false);
+    return registry;
+}
+} // namespace
+
+// The phase-B call of a frame needs more records than the arena holds after the phase-A call, as a large scene
+// does in its first frame. The arena grows before that call claims, so both calls draw in that frame, and the
+// growth logs one information line and no error.
+TEST(RGGpuDriven, ACallPastTheRecordArenaGrowsItAndEveryCallOfTheFrameDraws)
+{
+    RG_REQUIRE_DEVICE(dev);
+    GrowthFrameHarness h(*dev);
+    ASSERT_TRUE(ScatterPackagesLoad());
+    if (!h.Initialize())
+        GTEST_SKIP() << kHarnessNotInitialized;
+    // One call claims one block of the registry's records: the first fits the first arena, two do not.
+    constexpr uint32_t kRecordsPerCall = 600'000u;
+    static_assert(kRecordsPerCall < (1u << 20) && 2u * kRecordsPerCall > (1u << 20));
+    const BatchRegistry registry = MakeGrowthRegistry(h.MeshIndex(), kRecordsPerCall, 1u);
+    const DrawStreamLogCounter log;
+
+    const std::array<uint32_t, 2> draws = h.RunFrame(registry);
+    EXPECT_EQ(draws[0], GrowthFrameHarness::kInstances) << "the phase-A call draws";
+    EXPECT_EQ(draws[1], GrowthFrameHarness::kInstances) << "the phase-B call draws in the frame that grows the arena";
+    EXPECT_NE(h.Ranges[0].recordBuffer, h.Ranges[1].recordBuffer)
+        << "control: the arena grows between the two calls, so the phase-A call keeps the records it was declared with";
+    if (dev->GetCapabilities().supportsBufferDeviceAddress)
+        EXPECT_NE(h.Ranges[0].indirectionAddress, h.Ranges[1].indirectionAddress)
+            << "each range names the indirection that its own records index";
+    EXPECT_EQ(log.Errors(), 0) << "a growth is not an error";
+    EXPECT_EQ(log.Growths(), 1) << "one information line names the old and the new size";
+}
+
+// A scene whose runs pass one block of the row sums names its longest run once, and again only when the run
+// doubles: a scene that streams its rows in does not fill the log.
+TEST(RGGpuDriven, TheLongestDrawRunIsLoggedOnceForEachDoubling)
+{
+    RG_REQUIRE_DEVICE(dev);
+    GrowthFrameHarness h(*dev);
+    ASSERT_TRUE(ScatterPackagesLoad());
+    ASSERT_TRUE(PackagesLoad({kGroupCompactPackage}));
+    if (!h.Initialize())
+        GTEST_SKIP() << kHarnessNotInitialized;
+    const DrawStreamLogCounter log;
+    // One material over `meshes` meshes of one pool group: one run with a row for each mesh.
+    const auto runOf = [&](uint32_t meshes)
+    {
+        BatchRegistry registry = MakeGrowthRegistry(h.MeshIndex(), GrowthFrameHarness::kInstances, 1u);
+        for (uint32_t mesh = 1; mesh < meshes; ++mesh)
+            registry.OnInstanceAdded(0u, mesh, /*mirrored=*/false);
+        std::vector<uint32_t> ordered(meshes);
+        std::iota(ordered.begin(), ordered.end(), 0u);
+        h.RunFrame(registry, ordered, std::vector<uint32_t>(meshes, 0u));
+        return log.LongestRuns();
+    };
+    EXPECT_EQ(runOf(100u), 0) << "one block of row sums covers the run";
+    EXPECT_EQ(runOf(300u), 1);
+    EXPECT_EQ(runOf(300u), 1) << "the same run again";
+    EXPECT_EQ(runOf(500u), 1);
+    EXPECT_EQ(runOf(600u), 2) << "twice the last logged length";
+}
+
+// The two calls of a frame upload more batch-table bytes than the ring can hold for each frame that the GPU may
+// still read, as a second view does at the start of Play. The ring grows before the second call uploads, so no
+// upload laps a table in flight, and the growth logs one information line and no error.
+TEST(RGGpuDriven, AFramePastTheTableRingHeadroomGrowsTheRingBeforeItsUpload)
+{
+    RG_REQUIRE_DEVICE(dev);
+    GrowthFrameHarness h(*dev);
+    ASSERT_TRUE(ScatterPackagesLoad());
+    if (!h.Initialize())
+        GTEST_SKIP() << kHarnessNotInitialized;
+    // 10,000 rows of 16 B: one call's tables fit the first 1 MiB ring for five frames in flight, two do not.
+    const BatchRegistry registry = MakeGrowthRegistry(h.MeshIndex(), GrowthFrameHarness::kInstances, 10'000u);
+    const DrawStreamLogCounter log;
+
+    const std::array<uint32_t, 2> draws = h.RunFrame(registry);
+    EXPECT_EQ(draws[0], GrowthFrameHarness::kInstances);
+    EXPECT_EQ(draws[1], GrowthFrameHarness::kInstances);
+    EXPECT_EQ(log.Errors(), 0) << "the ring grows before the upload that would lap it, and a growth is not an error";
+    EXPECT_EQ(log.Growths(), 1) << "the ring grows in the frame that needs it, with one information line";
+}
+
+// The cursors grow between the two calls of a frame. The stats slot of the frame does not depend on the cursors, so
+// the reading of that frame has the records of both calls.
+TEST(RGGpuDriven, AFrameWhoseCursorsGrowBetweenItsCallsReadsTheRecordsOfBoth)
+{
+    RG_REQUIRE_DEVICE(dev);
+    GrowthFrameHarness h(*dev);
+    ASSERT_TRUE(ScatterPackagesLoad());
+    if (!h.Initialize())
+        GTEST_SKIP() << kHarnessNotInitialized;
+    // 20,000 rows take a cursor and a row sum each per call: one call fits the first 65,536 entries, two do not.
+    const BatchRegistry registry = MakeGrowthRegistry(h.MeshIndex(), GrowthFrameHarness::kInstances, 20'000u);
+
+    h.RunFrame(registry);
+    ASSERT_NE(h.Ranges[0].countBuffer, h.Ranges[1].countBuffer) << "control: the cursors grow between the two calls";
+    // The next BeginArenaFrame reduces the frame before it.
+    h.RunFrame(registry);
+    const std::vector<GPUDrawStreamBuilder::ShadowArcSliceStat>& reading = h.Builder().GetShadowArcStats();
+    ASSERT_EQ(reading.size(), 2u);
+    for (const GPUDrawStreamBuilder::ShadowArcSliceStat& stat : reading)
+    {
+        EXPECT_EQ(stat.frame, 1u);
+        EXPECT_EQ(stat.passedCasters, GrowthFrameHarness::kInstances) << "phase " << static_cast<uint32_t>(stat.phase);
+    }
+}
+
+#if defined(RENDERING_HAS_VULKAN)
+namespace
+{
+// Keeps the size of the newest stats readback slot.
+class StatsSlotSizeDevice final : public VulkanDevice
+{
+  public:
+    BufferHandle CreateBuffer(const BufferDesc& desc) override
+    {
+        if (desc.debugName && std::string_view(desc.debugName) == "GPUDrawStream.StatsReadback")
+            StatsSlotBytes = desc.size;
+        return VulkanDevice::CreateBuffer(desc);
+    }
+    size_t StatsSlotBytes = 0;
+};
+} // namespace
+
+// A frame copies its stats rows to the CPU, one for each slice, and nothing for a table row: the slot that takes the
+// copy has no room for more, also after the cursors grew for a scene with many rows.
+TEST(RGGpuDriven, TheStatsSlotHoldsTheRowsOfTheSlicesForAnyNumberOfTableRows)
+{
+    DeviceDesc desc{};
+    desc.preferredAPI = GraphicsAPI::Vulkan;
+    desc.enableDynamicRendering = true;
+    StatsSlotSizeDevice dev;
+    if (!dev.Initialize(desc))
+        GTEST_SKIP() << "no headless device available";
+    {
+        GrowthFrameHarness h(dev);
+        ASSERT_TRUE(ScatterPackagesLoad());
+        if (!h.Initialize())
+            GTEST_SKIP() << kHarnessNotInitialized;
+        constexpr size_t kSlotBytes =
+            GPUDrawStreamBuilder::kStatsSliceCapacity * sizeof(GPUDrawStreamBuilder::ScatterSliceStats);
+        for (const uint32_t rows : {1u, 40'000u})
+        {
+            h.RunFrame(MakeGrowthRegistry(h.MeshIndex(), GrowthFrameHarness::kInstances, rows));
+            EXPECT_EQ(dev.StatsSlotBytes, kSlotBytes) << rows << " table rows";
+        }
+    }
+    dev.Shutdown();
+}
+#endif
+
 // The crossfade tail census (GetLiveTailObservation) is what elision suppression
 // lifts on, and a FALSE zero there freezes a record pair permanently. A slice
 // whose stats row falls past kStatsSliceCapacity gets no binding, so the reduce
-// cannot read its tail cursors at all — for a TAIL-CAPABLE slice that must
+// cannot read its tail record count — for a TAIL-CAPABLE slice that must
 // surface as an invalid reading, never as a zero count.
 //
 // Two arms in one test on purpose. The small arm is the control that proves the
@@ -3389,6 +3976,8 @@ class StatsFrameHarness
     {
         m_Dev.ReleaseCompletion();
         m_Dev.WaitForIdle();
+        if (CascadeReadback.IsValid())
+            m_Dev.DestroyBuffer(CascadeReadback);
         if (m_Visibility.IsValid())
             m_Dev.DestroyBuffer(m_Visibility);
     }
@@ -3433,12 +4022,19 @@ class StatsFrameHarness
     // of it can be held. With `seam`, the first instance changes material after
     // the scatter took its registry snapshot, a material no batch had, so the
     // recorded dispatch finds no row for it: one table miss, the snapshot seam.
-    bool RunFrame(uint32_t visible, bool seam = false)
+    bool RunFrame(uint32_t visible, bool seam = false, bool cascades = false, uint32_t mask = 0u,
+                  GPUDrawStreamBuilder::CascadeScatter mode = GPUDrawStreamBuilder::CascadeScatter::Deferred)
     {
         SetVisible(visible);
         m_Builder->BeginArenaFrame();
         m_Scene->FlushGPUBuffers();
-        const RGBuffer ordering = ScheduleViewScatter(m_Frame, m_FrameIndex++, kViewId);
+        const RGBuffer ordering = ScheduleViewScatter(m_Frame, m_FrameIndex++, kViewId, cascades);
+        if (mask)
+        {
+            const GameEngine::Memory::AllocationCountScope count(GameEngine::Memory::CountWindow::ThisThread);
+            m_Builder->LimitCascadeScatters(m_Frame, kViewId, mask, mode);
+            LimitAllocations = count.Count();
+        }
         if (!ordering.IsValid())
             return false;
         if (seam)
@@ -3447,6 +4043,8 @@ class StatsFrameHarness
             m_Scene->UpdateInstance(m_FirstInstanceIndex, m_FirstInstance);
             m_Scene->FlushGPUBuffers();
         }
+        if (CascadeReadback.IsValid())
+            ReadCascadeCounts(ordering);
         Submit(m_Frame, ordering);
         m_Dev.WaitForIdle();
         return true;
@@ -3483,6 +4081,10 @@ class StatsFrameHarness
         return true;
     }
 
+    BufferHandle CascadeReadback{};
+    uint64_t LimitAllocations = 0;
+    uint64_t RecordAllocations = 0;
+
     GPUDrawStreamBuilder& Builder() { return *m_Builder; }
     // The token of the newest frame's submission; holding it reads every later frame as running.
     IDevice::GpuSyncToken SubmissionToken() const { return m_Frame.SubmissionToken(); }
@@ -3505,7 +4107,7 @@ class StatsFrameHarness
         m_Dev.UpdateBuffer(m_Visibility, 0, bits.size() * sizeof(uint32_t), bits.data());
     }
 
-    RGBuffer ScheduleViewScatter(RGFrame& frame, uint64_t frameIndex, uint32_t viewId)
+    RGBuffer ScheduleViewScatter(RGFrame& frame, uint64_t frameIndex, uint32_t viewId, bool cascades = false)
     {
         frame.BeginFrame(frameIndex);
         RGBuffer vis = frame.ImportExternalBuffer("Vis", m_Visibility);
@@ -3514,17 +4116,39 @@ class StatsFrameHarness
         s.viewId = viewId;
         s.table  = GPUDrawStreamBuilder::SliceTable::Color;
         m_Builder->RegisterSlice(s);
+        const uint8_t depthClass[] = {static_cast<uint8_t>(MaterialDepthClass::EligibleSingleSided)};
+        if (cascades)
+        {
+            s.table = GPUDrawStreamBuilder::SliceTable::Shadow;
+            s.splitsCasterClasses = true;
+            for (uint8_t c = 0; c < 2; ++c)
+            {
+                s.cascadeIndex = c;
+                m_Builder->RegisterSlice(s);
+            }
+        }
+        const std::span<const uint8_t> classes = cascades ? std::span<const uint8_t>(depthClass) : std::span<const uint8_t>{};
         return m_Builder->ScheduleUnifiedScatter(
             frame, "StatsFrame", /*rgPassPhase=*/0, vis, sceneRG.Instances, sceneRG.ScatterHot, sceneRG.FarSpheres,
-            sceneRG.Meshes, m_Scene->GetBatchRegistry(), /*materialDepthClass=*/{},
+            sceneRG.Meshes, m_Scene->GetBatchRegistry(), classes,
             /*materialColorClass=*/{}, /*meshPoolOrdered=*/{}, /*orderedToGroup=*/{}, kInstances,
             static_cast<uint32_t>(m_Scene->GetMeshes().size()));
+    }
+
+    void ReadCascadeCounts(RGBuffer ordering)
+    {
+        const auto range = m_Builder->FindBatchDrawRange(kViewId, 1u,
+            GPUDrawStreamBuilder::kSharedDepthSingleSidedSentinel, 0u, GPUDrawStreamBuilder::SlicePhase::A);
+        ASSERT_TRUE(range.even.IsPresent() && range.evenStatic.IsPresent() && range.evenDynamic.IsPresent());
+        GameEngine::Testing::CopyCascadeCommandCounts(m_Frame, ordering, range, CascadeReadback);
     }
 
     void Submit(RGFrame& frame, RGBuffer ordering)
     {
         frame.MarkOutput(ordering);
+        const GameEngine::Memory::AllocationCountScope record(GameEngine::Memory::CountWindow::Process);
         frame.Execute();
+        RecordAllocations = record.Count();
         m_Builder->OnFrameSubmitted(frame, frame.SubmissionToken());
     }
 
@@ -3560,7 +4184,113 @@ uint64_t ReadingFrame(const StatsFrameHarness& harness)
 {
     return harness.Reading().value_or(std::pair<uint64_t, uint32_t>(0u, 0u)).first;
 }
+
+void ExpectCascadeDraw(StatsFrameHarness& harness, HeldCompletionDevice& device, const ElisionFrameContext& context,
+                       bool full, uint32_t classCopies)
+{
+    harness.Builder().SetElisionFrameContext(context);
+    ASSERT_TRUE(harness.RunFrame(3u, false, true, full ? 1u << 1 : 0u,
+                                 GPUDrawStreamBuilder::CascadeScatter::HeadsOnly));
+    if (full)
+        EXPECT_EQ(harness.LimitAllocations, 0u);
+    const auto counts = GameEngine::Testing::CascadeCommandCounts::Read(device, harness.CascadeReadback);
+    ASSERT_TRUE(counts);
+    EXPECT_EQ(counts->Heads, 3u);
+    EXPECT_EQ(counts->Static + counts->Dynamic, classCopies);
+}
 } // namespace
+
+TEST(RGGpuDriven, AFullCascadeSkipsOnlyClassCopiesAndRestoresThemOnTheNextSplit)
+{
+    auto dev = MakeHeldCompletionDevice();
+    if (!dev)
+        GTEST_SKIP() << "no headless device available";
+    StatsFrameHarness h(*dev);
+    ASSERT_TRUE(ScatterPackagesLoad());
+    if (!h.Initialize())
+        GTEST_SKIP() << kHarnessNotInitialized;
+    h.CascadeReadback = dev->CreateReadbackBuffer(sizeof(GameEngine::Testing::CascadeCommandCounts), "CascadeCounts");
+    ASSERT_TRUE(h.CascadeReadback.IsValid());
+    ElisionFrameContext context{};
+    context.AllowElision = true;
+    ExpectCascadeDraw(h, *dev, context, false, 3u);
+    ++context.VisibilityWriteEpoch;
+    ExpectCascadeDraw(h, *dev, context, true, 0u);
+    ExpectCascadeDraw(h, *dev, context, true, 0u);
+    ExpectCascadeDraw(h, *dev, context, false, 3u);
+
+    // Once the inputs settle, the whole scatter must still be skippable. A
+    // switch back to split draws then consumes the retained class records.
+    ++context.VisibilityWriteEpoch;
+    ExpectCascadeDraw(h, *dev, context, true, 0u);
+    for (int i = 0; i < 6; ++i)
+        ASSERT_TRUE(h.RunFrame(3u, false, true, 1u << 1, GPUDrawStreamBuilder::CascadeScatter::HeadsOnly));
+    const uint64_t skipped = h.Builder().GetElisionStats().Skipped;
+    EXPECT_GT(skipped, 0u);
+    ExpectCascadeDraw(h, *dev, context, false, 3u);
+    EXPECT_EQ(h.Builder().GetElisionStats().Skipped, skipped + 1u);
+}
+
+TEST(RGGpuDriven, ADeferredCascadeLeavesItsNeighborAndColorIntactAndScattersAgainOnReturn)
+{
+    auto dev = MakeHeldCompletionDevice();
+    if (!dev)
+        GTEST_SKIP() << "no headless device available";
+    StatsFrameHarness h(*dev);
+    ASSERT_TRUE(ScatterPackagesLoad());
+    if (!h.Initialize())
+        GTEST_SKIP() << kHarnessNotInitialized;
+
+    ElisionFrameContext context{};
+    context.AllowElision = true;
+    h.Builder().SetElisionFrameContext(context);
+    const auto counts = [&]()
+    {
+        std::array<uint32_t, 3> passed{~0u, ~0u, ~0u};
+        for (const auto& row : h.Builder().GetShadowArcStats())
+        {
+            if (row.viewId != StatsFrameHarness::kViewId)
+                continue;
+            if (row.cascadeIndex < 2u)
+                passed[row.cascadeIndex] = row.passedCasters;
+            else if (row.cascadeIndex == GPUDrawStreamBuilder::kCascadeIndexNone)
+                passed[2] = row.passedCasters;
+        }
+        return passed;
+    };
+
+    // Each BeginArenaFrame reads the preceding submission. Defer as identical inputs settle.
+    const std::array<uint32_t, 3> all{3u, 3u, 3u};
+    ASSERT_TRUE(h.RunFrame(3u, false, true));
+    ASSERT_TRUE(h.RunFrame(3u, false, true));
+    EXPECT_EQ(counts(), all);
+    // Execute also counts device and driver work. Report both frames and check the
+    // deferral itself separately after the first call grows its list.
+    RecordProperty("RecordAllocationsAllSlices", static_cast<int>(h.RecordAllocations));
+    ASSERT_TRUE(h.RunFrame(3u, false, true, 1u << 1));
+    ASSERT_TRUE(h.RunFrame(3u, false, true, 1u << 1));
+    EXPECT_EQ(h.LimitAllocations, 0u);
+    RecordProperty("RecordAllocationsWithDeferral", static_cast<int>(h.RecordAllocations));
+    RecordProperty("WarmDeferralAllocations", static_cast<int>(h.LimitAllocations));
+    for (const auto& row : h.Builder().GetShadowArcStats())
+    {
+        if (row.viewId == StatsFrameHarness::kViewId)
+            EXPECT_EQ(row.deferred, row.cascadeIndex == 1u);
+    }
+    ASSERT_TRUE(h.RunFrame(3u, false, true));
+    EXPECT_EQ(counts(), (std::array<uint32_t, 3>{3u, 0u, 3u}));
+    // The depth walk may skip a genuinely empty slice. Deferral measured no visibility.
+    const auto survivors = [&](uint8_t cascade)
+    {
+        return h.Builder().PreviousFrameShadowSurvivors(StatsFrameHarness::kViewId, cascade,
+                                                        GPUDrawStreamBuilder::SlicePhase::A);
+    };
+    EXPECT_EQ(survivors(0u), 3u);
+    EXPECT_EQ(survivors(1u), GPUDrawStreamBuilder::kShadowSurvivorsUnknown);
+    ASSERT_TRUE(h.RunFrame(3u, false, true));
+    EXPECT_EQ(counts(), all);
+    EXPECT_EQ(survivors(1u), 3u);
+}
 
 // The frame number a reading carries is the builder's BeginArenaFrame count of
 // the frame that wrote it: the first RunFrame is frame 1.
@@ -3882,8 +4612,7 @@ TEST(RGGpuDriven, OcclusionStatsCarryTheFrameThatWroteThem)
     dev->Shutdown();
 }
 
-// No cost when nobody reads: until the first ReadOcclusionStats, a phase-B
-// frame declares the passes it declared before the statistics had a readback.
+// The first read enables both the counter reset and the copy from phase B.
 TEST(RGGpuDriven, OcclusionStatsCopyOnlyAfterTheFirstRead)
 {
     ASSERT_TRUE(PackagesLoad({"Shaders/frustum_culling.shaderpkg",
@@ -3900,13 +4629,25 @@ TEST(RGGpuDriven, OcclusionStatsCopyOnlyAfterTheFirstRead)
         RGFrame frame(dev.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
         const TextureHandle hzbTex = MakeStandInHzb(*dev);
 
+        const auto hasStatsReset = [&frame]()
+        {
+            const RGGraph& graph = frame.Graph();
+            const RGPassId phaseB = RGQuery::FindDeclared(graph, RGQuery::Exact{"GPUCulling.View9.C253"});
+            EXPECT_NE(phaseB, kInvalidId);
+            for (const RGAccessRecord& access : graph.Accesses())
+                if (access.Pass == phaseB && access.Access == RGAccess::CopyDst)
+                    return true;
+            return false;
+        };
         std::string unreadNames;
         std::string readNames;
         // The first frame also declares the one-time first touch of prevVisible.
         RunOcclusionFrame(*dev, frame, *pipeline, *scene, hzbTex, 0);
         const size_t unread = RunOcclusionFrame(*dev, frame, *pipeline, *scene, hzbTex, 1, &unreadNames);
+        EXPECT_FALSE(hasStatsReset());
         EXPECT_FALSE(pipeline->ReadOcclusionStats().valid) << "no slot opened before the first read";
         const size_t read = RunOcclusionFrame(*dev, frame, *pipeline, *scene, hzbTex, 2, &readNames);
+        EXPECT_TRUE(hasStatsReset());
         EXPECT_EQ(read, unread + 1u)
             << "the phase-B frame adds exactly its stats copy once a reader exists, and none before. "
             << "Without a reader: " << unreadNames << ". With one: " << readNames;
@@ -3940,15 +4681,41 @@ struct ElidedOcclusionStepResult
     bool WillRunPhaseB = false;
     bool PhaseADeclared = false;
     bool PhaseBDeclared = false;
-    bool UnionDeclared = false;
-    bool AggregateDeclared = false;
     uint64_t VisibilityWriteEpoch = 0;
     uint64_t SkippedCount = 0;
+    // The accesses that the barriers of phase B open for the visibility history (RGAccessMask).
+    uint32_t PhaseBHistoryAccess = RGAccessMask::None;
+    // The instances set in the visibility slice of phase B, with OcclusionStepOptions::SliceReadback.
+    std::optional<uint32_t> PhaseBVisible;
 };
+
+struct OcclusionStepOptions
+{
+    bool SchedulePhaseB = true;
+    // The frustum planes reject every instance, as when the camera looks away from the scene.
+    bool LooksAway = false;
+    // When valid, the step copies the phase-B slice into it: one uint32_t for each instance of the scene.
+    BufferHandle SliceReadback{};
+};
+
+// The accesses (RGAccessMask) that the barriers in front of the pass `passName` open for `resourceName`.
+uint32_t BarrierAccessBefore(const RGGraph& graph, std::string_view passName, std::string_view resourceName)
+{
+    uint32_t access = RGAccessMask::None;
+    for (const RGBarrierBatch& batch : graph.BarrierBatches())
+    {
+        if (batch.Pass == kInvalidId || graph.PassName(batch.Pass) != passName)
+            continue;
+        for (uint32_t index = batch.First; index < batch.First + batch.Count; ++index)
+            if (graph.ResourceName(graph.Barriers()[index].Resource) == resourceName)
+                access |= graph.Barriers()[index].DstAccess;
+    }
+    return access;
+}
 
 ElidedOcclusionStepResult RunElidedOcclusionStep(IDevice& device, RGFrame& frame, GPUCullingPipeline& pipeline,
                                                  GPUScene& scene, TextureHandle hzbTexture, uint32_t mipLevels,
-                                                 uint64_t frameIndex, bool schedulePhaseB = true)
+                                                 uint64_t frameIndex, const OcclusionStepOptions& options = {})
 {
     frame.BeginFrame(frameIndex);
     const RGTexture hzb = frame.ImportExternalTexture("Test.HZB", hzbTexture, ResourceState::Common,
@@ -3960,17 +4727,17 @@ ElidedOcclusionStepResult RunElidedOcclusionStep(IDevice& device, RGFrame& frame
     pipeline.BeginFrame(&frame, &scene);
     ViewCullingInput view = MakeView(/*viewId=*/9, scene.GetInstanceCount());
     view.reserveOcclusionSlice = true;
+    if (options.LooksAway)
+        view.frustumPlanes[0] = Vector4(0.0f, 0.0f, 0.0f, -1.0e6f);
     pipeline.SubmitView(view);
     pipeline.EndFrame();
 
     ElidedOcclusionStepResult result{};
-    if (schedulePhaseB)
+    if (options.SchedulePhaseB)
     {
         result.WillRunPhaseB = pipeline.WillRunOcclusionCullPass(frame, 9, hzb, mipLevels);
         pipeline.ScheduleOcclusionCullPass(frame, &scene, 9, hzb, mipLevels);
     }
-    pipeline.ScheduleVisibilityUnion(frame, &scene);
-    pipeline.ScheduleRuntimeVisibilityAggregate(frame, &scene);
 
     BufferDesc bufferDesc{};
     bufferDesc.size = 256;
@@ -3985,43 +4752,112 @@ ElidedOcclusionStepResult RunElidedOcclusionStep(IDevice& device, RGFrame& frame
                          [](RGContext&) {});
     frame.MarkOutput(out);
 
+    ViewVisibilityRange phaseBSlice{};
+    for (const ViewVisibilityRange& range : pipeline.GetViewVisibilityRanges())
+        if (range.viewId == view.viewId && range.slicePhase == 1u)
+            phaseBSlice = range;
+    if (options.SliceReadback.IsValid())
+    {
+        const RGBuffer visibility = pipeline.GetVisibilityRG();
+        const RGBuffer readback = frame.ImportExternalBuffer("PhaseBSliceReadback", options.SliceReadback);
+        frame.AddPass(
+            "PhaseBSliceReadback", 0,
+            [visibility, readback](RGPassBuilder& builder)
+            {
+                builder.Read(visibility, RGBufferRead::CopySrc);
+                builder.Write(readback, RGBufferWrite::CopyDst);
+            },
+            [visibility, readback, phaseBSlice](RGContext& context)
+            {
+                context.Cmd->CopyBuffer(context.GetBuffer(visibility), context.GetBuffer(readback),
+                                        phaseBSlice.visibilityCount * sizeof(uint32_t),
+                                        phaseBSlice.visibilityOffset * sizeof(uint32_t), 0);
+            });
+        frame.MarkOutput(readback);
+    }
+
     result.CullElided = pipeline.WasElidedThisFrame();
     result.PhaseADeclared = RGQuery::CountDeclared(frame.Graph(), RGQuery::Exact{"GPUCulling.View9.C252"}) == 1u;
     result.PhaseBDeclared = RGQuery::CountDeclared(frame.Graph(), RGQuery::Exact{"GPUCulling.View9.C253"}) == 1u;
-    result.UnionDeclared = RGQuery::CountDeclared(frame.Graph(), RGQuery::Exact{"GPUCulling.VisibilityUnion"}) == 1u;
-    result.AggregateDeclared =
-        RGQuery::CountDeclared(frame.Graph(), RGQuery::Exact{"GPUCulling.RuntimeVisibilityAggregate"}) == 1u;
     result.VisibilityWriteEpoch = pipeline.GetVisibilityWriteEpoch();
     result.SkippedCount = pipeline.GetElisionStats().Skipped;
 
     frame.Execute();
+    result.PhaseBHistoryAccess =
+        BarrierAccessBefore(frame.Graph(), "GPUCulling.View9.C253", "GPUCulling.PrevVisible.V9");
     pipeline.OnFrameSubmitted(frame, frame.SubmissionToken());
     device.WaitForIdle();
+    if (options.SliceReadback.IsValid())
+    {
+        if (const auto* visible = static_cast<const uint32_t*>(device.MapBuffer(options.SliceReadback)))
+        {
+            result.PhaseBVisible = 0u;
+            for (uint32_t instance = 0; instance < phaseBSlice.visibilityCount; ++instance)
+                *result.PhaseBVisible += visible[instance] != 0u ? 1u : 0u;
+            device.UnmapBuffer(options.SliceReadback);
+        }
+    }
     return result;
 }
 } // namespace
 
-// A same-aspect pyramid resize keeps ViewCullingInput byte-identical. Phase B must still wake on
-// that frame, publish updated visibility through the epilogue, force phase A to pick up the new
-// occlusion history on the next frame, and then settle back into elision.
-TEST(RGGpuDriven, PhaseBPyramidResizeAtSamePoseBreaksCullElisionAndResettles)
+// After a camera cut, phase B draws the whole revealed scene in the frame of the cut. A still view then draws it in
+// phase A: the first frame whose cull is elided keeps an empty phase-B slice, so its depth recover draws nothing.
+TEST(RGGpuDriven, TheSliceOfPhaseBIsEmptyInTheFirstElidedFrameAfterACut)
 {
     RG_REQUIRE_DEVICE(device);
-    ASSERT_TRUE(PackagesLoad({"Shaders/frustum_culling.shaderpkg", "Shaders/hzb_culling.shaderpkg",
-                              "Shaders/visibility_union.shaderpkg", "Shaders/runtime_visibility_aggregate.shaderpkg"}));
+    ASSERT_TRUE(PackagesLoad({"Shaders/frustum_culling.shaderpkg", "Shaders/hzb_culling.shaderpkg"}));
     GPUScene::SetCullingShaderLoader(&TestShaderLoader);
     GPUCullingPipeline::SetHzbCullingShaderLoader(&TestShaderLoader);
-    GPUCullingPipeline::SetVisibilityUnionShaderLoader(&TestShaderLoader);
-    GPUCullingPipeline::SetRuntimeVisibilityShaderLoader(&TestShaderLoader);
 
     auto scene = GPUSceneFactory::CreateSmallScene(device.get());
     constexpr uint32_t kInstanceCount = 8u;
     for (uint32_t index = 0; index < kInstanceCount; ++index)
-    {
-        GPUInstance instance{};
-        instance.runtimeId = index + 1u;
-        scene->AddInstance(instance);
-    }
+        scene->AddInstance(GPUInstance{});
+    scene->FlushGPUBuffers();
+
+    auto pipeline = GPUCullingFactory::CreateBalanced(device.get());
+    FramePools pools(device.get());
+    RGFrame frame(device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+    const TextureHandle hzb = MakeStandInHzbSized(*device, 64u, 64u, 7u, "Test.HZB.Cut");
+    const BufferHandle readback = device->CreateReadbackBuffer(kInstanceCount * sizeof(uint32_t), "Test.PhaseBSlice");
+    ASSERT_TRUE(readback.IsValid());
+
+    constexpr uint64_t kMaxSettleFrames = 16u;
+    uint64_t nextFrame = 0u;
+    const OcclusionStepOptions away{.LooksAway = true, .SliceReadback = readback};
+    const OcclusionStepOptions towards{.SliceReadback = readback};
+    ElidedOcclusionStepResult settledAway{};
+    for (uint64_t step = 0; step < kMaxSettleFrames && !settledAway.CullElided; ++step)
+        settledAway = RunElidedOcclusionStep(*device, frame, *pipeline, *scene, hzb, 7u, nextFrame++, away);
+    ASSERT_TRUE(settledAway.CullElided) << "the cull did not settle on the view that sees nothing";
+    ASSERT_EQ(settledAway.PhaseBVisible, 0u);
+
+    ElidedOcclusionStepResult step = RunElidedOcclusionStep(*device, frame, *pipeline, *scene, hzb, 7u, nextFrame++, towards);
+    ASSERT_FALSE(step.CullElided) << "the cut must wake the cull";
+    ASSERT_EQ(step.PhaseBVisible, kInstanceCount) << "phase B draws the revealed scene in the frame of the cut";
+    for (uint64_t settle = 0; settle < kMaxSettleFrames && !step.CullElided; ++settle)
+        step = RunElidedOcclusionStep(*device, frame, *pipeline, *scene, hzb, 7u, nextFrame++, towards);
+    ASSERT_TRUE(step.CullElided) << "the cull did not settle after the cut";
+    EXPECT_EQ(step.PhaseBVisible, 0u) << "the slice that an elided frame keeps must hold no instance to recover";
+
+    device->DestroyBuffer(readback);
+    device->DestroyTexture(hzb);
+}
+
+// A same-aspect pyramid resize keeps ViewCullingInput byte-identical. Phase B must still wake on
+// that frame, refresh the occlusion history for phase A on the next frame and then settle back into elision.
+TEST(RGGpuDriven, PhaseBPyramidResizeAtSamePoseBreaksCullElisionAndResettles)
+{
+    RG_REQUIRE_DEVICE(device);
+    ASSERT_TRUE(PackagesLoad({"Shaders/frustum_culling.shaderpkg", "Shaders/hzb_culling.shaderpkg"}));
+    GPUScene::SetCullingShaderLoader(&TestShaderLoader);
+    GPUCullingPipeline::SetHzbCullingShaderLoader(&TestShaderLoader);
+
+    auto scene = GPUSceneFactory::CreateSmallScene(device.get());
+    constexpr uint32_t kInstanceCount = 8u;
+    for (uint32_t index = 0; index < kInstanceCount; ++index)
+        scene->AddInstance(GPUInstance{});
     scene->FlushGPUBuffers();
 
     auto pipeline = GPUCullingFactory::CreateBalanced(device.get());
@@ -4040,16 +4876,12 @@ TEST(RGGpuDriven, PhaseBPyramidResizeAtSamePoseBreaksCullElisionAndResettles)
     EXPECT_FALSE(settled.WillRunPhaseB);
     EXPECT_FALSE(settled.PhaseADeclared);
     EXPECT_FALSE(settled.PhaseBDeclared);
-    EXPECT_FALSE(settled.UnionDeclared);
-    EXPECT_FALSE(settled.AggregateDeclared);
 
     const ElidedOcclusionStepResult afterResize =
         RunElidedOcclusionStep(*device, frame, *pipeline, *scene, hzbLarge, 8u, nextFrame++);
     EXPECT_FALSE(afterResize.CullElided) << "a resized HZB pyramid must disengage cull elision";
     EXPECT_TRUE(afterResize.WillRunPhaseB) << "pyramid build check must match phase-B wake";
     EXPECT_TRUE(afterResize.PhaseBDeclared) << "phase B must dispatch against the resized pyramid";
-    EXPECT_TRUE(afterResize.UnionDeclared) << "visibility union must publish post-phase-B visibility";
-    EXPECT_TRUE(afterResize.AggregateDeclared) << "runtime visibility aggregate must update after wake";
     EXPECT_GT(afterResize.VisibilityWriteEpoch, settled.VisibilityWriteEpoch);
     EXPECT_EQ(afterResize.SkippedCount, settled.SkippedCount)
         << "a frame woken by a resized pyramid must not count as skipped";
@@ -4073,18 +4905,53 @@ TEST(RGGpuDriven, PhaseBPyramidResizeAtSamePoseBreaksCullElisionAndResettles)
     device->DestroyTexture(hzbSmall);
 }
 
+// Phase B reads the visibility history before it rewrites it. In a frame that skips the cull and wakes phase B alone,
+// no read of phase A comes first, so the barrier of phase B itself opens the last frame's write for a shader read.
+TEST(RGGpuDriven, PhaseBAloneDeclaresItsReadOfTheVisibilityHistory)
+{
+    RG_REQUIRE_DEVICE(device);
+    ASSERT_TRUE(PackagesLoad({"Shaders/frustum_culling.shaderpkg", "Shaders/hzb_culling.shaderpkg"}));
+    GPUScene::SetCullingShaderLoader(&TestShaderLoader);
+    GPUCullingPipeline::SetHzbCullingShaderLoader(&TestShaderLoader);
+
+    auto scene = GPUSceneFactory::CreateSmallScene(device.get());
+    scene->AddInstance(GPUInstance{});
+    scene->FlushGPUBuffers();
+    auto pipeline = GPUCullingFactory::CreateBalanced(device.get());
+    FramePools pools(device.get());
+    RGFrame frame(device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+    const TextureHandle hzbSmall = MakeStandInHzbSized(*device, 64u, 64u, 7u, "Test.HZB.64");
+    const TextureHandle hzbLarge = MakeStandInHzbSized(*device, 128u, 128u, 8u, "Test.HZB.128");
+
+    constexpr uint64_t kMaxSettleFrames = 16u;
+    uint64_t nextFrame = 0u;
+    ElidedOcclusionStepResult settled{};
+    while (nextFrame < kMaxSettleFrames && !settled.CullElided)
+        settled = RunElidedOcclusionStep(*device, frame, *pipeline, *scene, hzbSmall, 7u, nextFrame++);
+    ASSERT_TRUE(settled.CullElided) << "the cull did not settle; the check is void";
+
+    // A pyramid of another size wakes phase B, and the frame's inputs are the same, so phase A stays skipped.
+    const ElidedOcclusionStepResult alone =
+        RunElidedOcclusionStep(*device, frame, *pipeline, *scene, hzbLarge, 8u, nextFrame++);
+    ASSERT_FALSE(alone.PhaseADeclared) << "phase A ran, and its read covers phase B; the check is void";
+    ASSERT_TRUE(alone.PhaseBDeclared) << "phase B did not run; the check is void";
+    EXPECT_TRUE(alone.PhaseBHistoryAccess & RGAccessMask::ShaderWrite);
+    EXPECT_TRUE(alone.PhaseBHistoryAccess & RGAccessMask::ShaderRead)
+        << "phase B reads a history whose last write no barrier made visible to a shader read";
+
+    device->DestroyTexture(hzbLarge);
+    device->DestroyTexture(hzbSmall);
+}
+
 // WillRunOcclusionCullPass and ScheduleOcclusionCullPass share one decision on an elided frame,
 // including when the view has an unrecorded pyramid history or no history yet because the HZB
 // pipeline only became available after EndFrameRG.
 TEST(RGGpuDriven, WillRunOcclusionCullPassAgreesWithScheduleWhenHistoryIsMissingOrUnrecorded)
 {
     RG_REQUIRE_DEVICE(device);
-    ASSERT_TRUE(PackagesLoad({"Shaders/frustum_culling.shaderpkg", "Shaders/hzb_culling.shaderpkg",
-                              "Shaders/visibility_union.shaderpkg", "Shaders/runtime_visibility_aggregate.shaderpkg"}));
+    ASSERT_TRUE(PackagesLoad({"Shaders/frustum_culling.shaderpkg", "Shaders/hzb_culling.shaderpkg"}));
     GPUScene::SetCullingShaderLoader(&TestShaderLoader);
     GPUCullingPipeline::SetHzbCullingShaderLoader(&TestShaderLoader);
-    GPUCullingPipeline::SetVisibilityUnionShaderLoader(&TestShaderLoader);
-    GPUCullingPipeline::SetRuntimeVisibilityShaderLoader(&TestShaderLoader);
 
     struct ScopedHzbLoaderRestore
     {
@@ -4092,9 +4959,7 @@ TEST(RGGpuDriven, WillRunOcclusionCullPassAgreesWithScheduleWhenHistoryIsMissing
     } loaderRestore;
 
     auto scene = GPUSceneFactory::CreateSmallScene(device.get());
-    GPUInstance instance{};
-    instance.runtimeId = 1u;
-    scene->AddInstance(instance);
+    scene->AddInstance(GPUInstance{});
     scene->FlushGPUBuffers();
 
     FramePools pools(device.get());
@@ -4113,13 +4978,12 @@ TEST(RGGpuDriven, WillRunOcclusionCullPassAgreesWithScheduleWhenHistoryIsMissing
         for (uint64_t step = 0; step < kMaxSettleFrames && !settledWithoutPhaseB.CullElided; ++step)
         {
             settledWithoutPhaseB = RunElidedOcclusionStep(*device, frame, *pipeline, *scene, hzbSmall, 7u, nextFrame++,
-                                                          /*schedulePhaseB=*/false);
+                                                          {.SchedulePhaseB = false});
         }
         ASSERT_TRUE(settledWithoutPhaseB.CullElided) << "cull did not settle without phase B";
 
         const ElidedOcclusionStepResult firstPhaseB =
-            RunElidedOcclusionStep(*device, frame, *pipeline, *scene, hzbSmall, 7u, nextFrame++,
-                                   /*schedulePhaseB=*/true);
+            RunElidedOcclusionStep(*device, frame, *pipeline, *scene, hzbSmall, 7u, nextFrame++);
         EXPECT_EQ(firstPhaseB.WillRunPhaseB, firstPhaseB.PhaseBDeclared)
             << "WillRunOcclusionCullPass must agree with ScheduleOcclusionCullPass when pyramid history is unrecorded";
         EXPECT_TRUE(firstPhaseB.WillRunPhaseB);
@@ -4146,7 +5010,7 @@ TEST(RGGpuDriven, WillRunOcclusionCullPassAgreesWithScheduleWhenHistoryIsMissing
         for (uint64_t step = 0; step < kMaxSettleFrames && !settledWithoutHistory.CullElided; ++step)
         {
             settledWithoutHistory = RunElidedOcclusionStep(*device, frame, *pipeline, *scene, hzbSmall, 7u, nextFrame++,
-                                                           /*schedulePhaseB=*/false);
+                                                           {.SchedulePhaseB = false});
         }
         ASSERT_TRUE(settledWithoutHistory.CullElided) << "cull did not settle on frustum fallback";
 

@@ -331,28 +331,34 @@ const ResolvedShadowSettings RenderServices::kDefaultShadowSettings{};
 
 void RenderServices::SetWorldPostProcessSettings(uint64 worldId, const PostProcessSettings& settings)
 {
-    m_WorldPostProcess[worldId] = settings;
+    m_WorldPostProcess.InsertOrAssign(worldId, settings);
 }
 
 const PostProcessSettings& RenderServices::GetWorldPostProcessSettings(uint64 worldId) const
 {
-    const auto it = m_WorldPostProcess.find(worldId);
-    if (it == m_WorldPostProcess.end())
-        return kDefaultPostProcess;
-    return it->second;
+    const PostProcessSettings* const settings = m_WorldPostProcess.Find(worldId);
+    return settings ? *settings : kDefaultPostProcess;
+}
+
+void RenderServices::SetWorldWaterLight(uint64 worldId, const WaterLight& water)
+{
+    m_WorldWaterLights.InsertOrAssign(worldId, water);
+}
+
+void RenderServices::SetWorldWind(uint64 worldId, Mathematics::Vector2 windXZ)
+{
+    m_WorldWinds.InsertOrAssign(worldId, windXZ);
 }
 
 void RenderServices::SetWorldShadowSettings(uint64 worldId, const ResolvedShadowSettings& settings)
 {
-    m_WorldShadowSettings[worldId] = settings;
+    m_WorldShadowSettings.InsertOrAssign(worldId, settings);
 }
 
 const ResolvedShadowSettings& RenderServices::GetWorldShadowSettings(uint64 worldId) const
 {
-    const auto it = m_WorldShadowSettings.find(worldId);
-    if (it == m_WorldShadowSettings.end())
-        return kDefaultShadowSettings;
-    return it->second;
+    const ResolvedShadowSettings* const settings = m_WorldShadowSettings.Find(worldId);
+    return settings ? *settings : kDefaultShadowSettings;
 }
 
 void RenderServices::SetWorldRenderContentDigest(uint64 worldId, uint64 digest)
@@ -366,6 +372,13 @@ uint64 RenderServices::GetWorldRenderContentDigest(uint64 worldId) const
     return digest ? *digest : 0;
 }
 
+uint64_t RenderServices::FeatureContentVersion() const
+{
+    uint64_t version = 0;
+    ForEachFeature([&version](const IRenderFeature& feature) { version += feature.ContentVersion(); });
+    return version;
+}
+
 const PostProcessSettings& RenderServices::GetEffectivePostProcessSettings(Rendering::ViewId viewId, uint64 worldId) const
 {
     // A registry override REPLACES the world settings rather than blending into
@@ -376,9 +389,9 @@ const PostProcessSettings& RenderServices::GetEffectivePostProcessSettings(Rende
     return GetWorldPostProcessSettings(worldId);
 }
 
-void RenderServices::SetWorldVolumetricFogVolumes(uint64 worldId, std::vector<VolumetricFogLocalVolume> volumes)
+void RenderServices::SetWorldVolumetricFogVolumes(uint64 worldId, std::span<const VolumetricFogLocalVolume> volumes)
 {
-    m_WorldVolumetricFogVolumes.InsertOrAssign(worldId, std::move(volumes));
+    m_WorldVolumetricFogVolumes.GetOrInsert(worldId).assign(volumes.begin(), volumes.end());
 }
 
 std::span<const VolumetricFogLocalVolume> RenderServices::GetWorldVolumetricFogVolumes(uint64 worldId) const
@@ -397,7 +410,7 @@ std::span<const VolumetricFogLocalVolume> RenderServices::GetEffectiveVolumetric
     return GetWorldVolumetricFogVolumes(worldId);
 }
 
-void RenderServices::WriteViewLightBuffer(ViewId viewId)
+void RenderServices::WriteViewLightBuffer(ViewId viewId, ViewWaterLight waterLight)
 {
     const ViewDesc* view = m_ViewRegistry.FindViewDesc(viewId);
     if (!view || !m_Device)
@@ -453,6 +466,23 @@ void RenderServices::WriteViewLightBuffer(ViewId viewId)
     ubo.uTimeParams[2] =
         m_ViewTemporalHistory.ResolveDeformationClock(Time::GetCumulativeSeconds()).TimeSeconds;
     ubo.uTimeParams[3] = ubo.uTimeParams[1];
+
+    if (const Mathematics::Vector2* const wind = m_WorldWinds.Find(view->worldId))
+    {
+        ubo.uWind.x = wind->x;
+        ubo.uWind.y = wind->y;
+    }
+    const WaterLight* const water =
+        waterLight == ViewWaterLight::Filtered ? m_WorldWaterLights.Find(view->worldId) : nullptr;
+    if (water)
+    {
+        ubo.uWaterLight = Mathematics::Vector4(water->AttenuationPerMeter, water->SurfaceY);
+        for (uint32 box = 0; box < kMaxWaterLightDryBoxes; ++box)
+        {
+            ubo.uWaterDryMin[box] = Mathematics::Vector4(water->DryBoxes[box].Min, 0.0f);
+            ubo.uWaterDryMax[box] = Mathematics::Vector4(water->DryBoxes[box].Max, 0.0f);
+        }
+    }
 
     void* mapped = m_Device->MapBuffer(buf);
     if (mapped)

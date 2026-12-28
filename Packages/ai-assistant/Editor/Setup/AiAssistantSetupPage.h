@@ -9,7 +9,6 @@
 #include <functional>
 #include <memory>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace JobSystem
@@ -40,14 +39,13 @@ namespace EditorUI
 class SetupStepList;
 }
 
-/// Settings > AI Assistant (AiAssistantSetup/AiAssistantSetupPage.uxml). The checks run on a thread
-/// of their own when the page opens, on Check again and when the setup changes. Find it searches
-/// `searchRoots` as a job of the package's setup channel on `jobs`, never on the UI thread.
+/// Settings > AI Assistant (AiAssistantSetup/AiAssistantSetupPage.uxml). Its checks and Find it run as
+/// jobs of the package's setup channel on `jobs`, never on the UI thread.
 class AiAssistantSetupPage final : public UIElement
 {
 public:
     AiAssistantSetupPage(JobSystem::WorkStealingThreadPool& jobs, CliSessionProvider::SearchRoots searchRoots);
-    /// Cancels a check in flight and waits for its thread; cancels Find it without a wait.
+    /// Cancels a check and Find it without a wait; a key write that a check runs first still ends in its job.
     ~AiAssistantSetupPage() override;
 
 protected:
@@ -90,12 +88,20 @@ private:
     /// An empty search: a note when the configured program passed the last check, else the error.
     void ShowEmptyFind();
 
-    /// Starts a check on the check thread; a `keyWrite` that is not empty runs first on that thread.
+    /// Starts a check as a job that is never dropped; a `keyWrite` that is not empty runs first in it.
     void StartCheck(std::function<Platform::SecretStoreStatus()> keyWrite);
     static void RunCheck(std::shared_ptr<PendingCheck> pending, std::shared_ptr<IAgentProvider> provider,
                          std::string node, uint16_t port);
     /// Stops the check in flight and starts one that writes the key store first.
     void WriteKey(std::function<Platform::SecretStoreStatus()> keyWrite);
+    /// Hands the result of each cancelled check's key write to the key row once the write has ended.
+    void PollWritingChecks();
+    /// A key write of any page is unfinished, or one of this page has not handed its result over.
+    bool KeyWriteOutstanding() const;
+    /// Starts a check, or holds it while KeyWriteOutstanding().
+    void StartOrHoldCheck();
+    /// Starts the held check once no key write is outstanding.
+    void StartHeldCheck();
     /// Hands the end of a key write to the key row; a changed key makes the panel check again.
     void ShowKeyWriteResult(Platform::SecretStoreStatus status);
     void CancelCheck();
@@ -143,11 +149,14 @@ private:
     bool m_LastKeySaved = false;
     bool m_HasStatus = false;
     std::shared_ptr<PendingCheck> m_Pending;
+    /// Cancelled checks whose key write has not handed its result to the row yet.
+    std::vector<std::shared_ptr<PendingCheck>> m_WritingChecks;
+    /// A check waits for a key write (StartOrHoldCheck).
+    bool m_HoldsCheck = false;
     /// How many steps of the running check the list shows.
     size_t m_ShownStepCount = 0;
-    std::thread m_CheckThread;
     JobSystem::WorkStealingThreadPool& m_JobSystem;
-    /// The package's setup channel (SetupJobs), held from the first Find it.
+    /// The package's setup channel (SetupJobs), held from the first check or Find it.
     std::shared_ptr<JobSystem::JobChannel> m_Jobs;
     CliSessionProvider::SearchRoots m_SearchRoots;
     std::shared_ptr<PendingFind> m_Find;

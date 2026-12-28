@@ -1,6 +1,7 @@
 #include "Panels/Animation/AnimationWindowPanel.h"
 #include "Mathematics/Interpolation.h"
 #include "Panels/Animation/CurveReduction.h"
+#include "FileSystem/FileSystem.h"
 #include "FileSystem/SharedFileRead.h"
 #include "EditorPanelIds.h"
 #include "Panels/TimelineBarElement.h"
@@ -16,14 +17,20 @@
 
 #include "Inspectors/InspectorDragHelpers.h"
 #include "Assets/AssetCreation.h"
+#include "Assets/AssetDeletePathGuard.h"
+#include "Assets/AssetPathKey.h"
+#include "Assets/AssetRename.h"
+#include "Assets/SourceAssetSaveFailure.h"
 #include "AssetCore/GUID.h"
 #include "Platform/Shell.h"
+#include "Platform/Trash.h"
 #include "Assets/AnimationClip.h"
 #include "Serialization/JsonRead.h"
 #include "Assets/ClipSetAsset.h"
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
 #include "Scene/AssetManagerSceneResolver.h"
+#include "SceneView/SceneViewNoticeOverlay.h"
 #include "AssetCore/AssetTypes.h"
 #include "Core/Application.h"
 #include "Core/Engine.h"
@@ -37,6 +44,7 @@
 #include "EditorContext.h"
 #include "EditorContextMenu/UIContextMenu.h"
 #include "Platform/ContextMenu.h"
+#include "Platform/KeyStroke.h"
 #include "UI/Assets/UILayoutAsset.h"
 #include "UI/Assets/UIStyleAsset.h"
 #include "UI/StyleProperties.h"
@@ -44,11 +52,14 @@
 #include "Input/KeyCodes.h"
 #include "Logger/Logger.h"
 #include "Thumbnails/ModelThumbnail/ModelThumbnailHandler.h"
+#include "UndoRedo/CreateAssetFileCommand.h"
+#include "UndoRedo/DeleteAssetPathsCommand.h"
 #include "UndoRedo/IEditorCommand.h"
+#include "UndoRedo/RenameAssetCommand.h"
 #include "UndoRedo/SelectionStepCommand.h"
 #include "UndoRedo/UndoRedoService.h"
+#include "UndoRedo/UndoTrash/UndoTrash.h"
 #include "UI/Controls/Button.h"
-#include "UI/Controls/Checkbox.h"
 #include "UI/Controls/CollapsibleInfoCard.h"
 #include "UI/Controls/Dropdown.h"
 #include "UI/Controls/FloatField.h"
@@ -58,11 +69,12 @@
 #include "UI/Controls/Slider.h"
 #include "UI/Controls/TextField.h"
 #include "UI/Controls/TreeView.h"
-#include "UI/Interaction/FocusQueries.h"
+#include "UI/Interaction/InputQueries.h"
 #include "UI/Interaction/Selection.h"
 #include "UI/ToolbarDragDrop.h"
 #include "UI/UIManager.h"
 #include "UI/InspectorSection.h"
+#include "Types/JsonStringText.h"
 #include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
@@ -72,9 +84,11 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
+#include <format>
 #include <functional>
 #include <limits>
+#include <ranges>
+#include <span>
 #include <string>
 
 #if defined(GE_HAVE_UFBX)
@@ -166,17 +180,6 @@ constexpr uint32_t kCmdAnimationColorTagRed    = 0xA712u;
 constexpr uint32_t kCmdAnimationColorTagGreen  = 0xA713u;
 constexpr uint32_t kCmdAnimationColorTagBlue   = 0xA714u;
 
-constexpr uint32_t kCmdPreInfConstant       = 0xA720u;
-constexpr uint32_t kCmdPreInfLinear         = 0xA721u;
-constexpr uint32_t kCmdPreInfCycle          = 0xA722u;
-constexpr uint32_t kCmdPreInfCycleOffset    = 0xA723u;
-constexpr uint32_t kCmdPreInfOscillate      = 0xA724u;
-constexpr uint32_t kCmdPostInfConstant      = 0xA730u;
-constexpr uint32_t kCmdPostInfLinear        = 0xA731u;
-constexpr uint32_t kCmdPostInfCycle         = 0xA732u;
-constexpr uint32_t kCmdPostInfCycleOffset   = 0xA733u;
-constexpr uint32_t kCmdPostInfOscillate     = 0xA734u;
-
 constexpr uint32_t kCmdSequencerDeleteTrack = 0xA740u;
 constexpr uint32_t kCmdSequencerDeleteLane  = 0xA741u;
 constexpr uint32_t kCmdAddTrackProperty   = 0xA750u;
@@ -196,29 +199,6 @@ constexpr uint32_t kCmdTimelineInsertMarker = 0xA761u;
 constexpr uint32_t kCmdTimelineOpenCurveEditor = 0xA762u;
 constexpr uint32_t kCmdTimelineRecomputeLinkedOffsets = 0xA763u;
 constexpr uint32_t kCmdTimelineRemoveKey = 0xA764u;
-
-float ApplyArithmetic(float currentValue, const std::string& text)
-{
-    if (text.empty()) return currentValue;
-    if (text.size() >= 2 && (text[0] == '+' || text[0] == '-' || text[0] == '*' || text[0] == '/'))
-    {
-        try
-        {
-            const float operand = std::stof(text.substr(1));
-            switch (text[0])
-            {
-            case '+': return currentValue + operand;
-            case '-': return currentValue - operand;
-            case '*': return currentValue * operand;
-            case '/': return (std::abs(operand) > 1e-7f) ? currentValue / operand : currentValue;
-            }
-        }
-        catch (...) {}
-        return currentValue;
-    }
-    try { return std::stof(text); }
-    catch (...) { return currentValue; }
-}
 
 struct AnimationTreeNode
 {
@@ -291,49 +271,92 @@ class AnimationChannelTreeProvider final : public TreeChangeTrackingProvider
     FastHashMap<TreeId, size_t> m_IndexById;
 };
 
+bool IsModelFile(const std::filesystem::path& path)
+{
+    return GetAssetTypeFromExtension(LowerCaseExtension(path)) == AssetType::Model;
+}
+
+void ReportFileNotOpened(std::string_view kind, const std::filesystem::path& path, std::string_view reason)
+{
+    Logger::Log::Error("{}: '{}' does not open: {}", kind, PathToUtf8(path), reason);
+    Editor::ShowSceneViewNoticeOrDialog(std::format("{} not opened", kind),
+                                        std::format("\"{}\" does not open: {}", PathToUtf8(path.filename()), reason));
+}
+
+// A typing error in the name of a field looks the same as a field of a newer editor, so the user hears of both.
+void ReportUnknownFields(std::string_view kind, const std::filesystem::path& path, const std::vector<std::string>& fields)
+{
+    const auto describe = [&path](const std::string& places)
+    {
+        return std::format("\"{}\" has fields that this editor does not know: {}. They have no effect, and a save keeps them.",
+                           PathToUtf8(path.filename()), places);
+    };
+    Logger::Log::Warning("{}: {}", kind, describe(Join(fields, ", ")));
+    // A new field of a newer editor can be in each clip, and a notice stays as long as its text needs.
+    constexpr std::size_t kNamedFieldLimit = 5;
+    const auto named = std::span(fields).first(std::min(fields.size(), kNamedFieldLimit));
+    Editor::ShowSceneViewNoticeOrDialog(std::format("{} opened", kind),
+                                        describe(ListFileNames(named, fields.size())));
+}
+
+void ReportModelNotOpened(const std::filesystem::path& path)
+{
+    if (IsModelFile(path))
+        ReportFileNotOpened("Model", path, "it has no animation, or it cannot be read");
+}
+// A move of the playhead. The step is passed over when its window is gone.
 class AnimationSeekCommand final : public Editor::IEditorCommand
 {
   public:
-    using ApplyFn = std::function<void(float)>;
+    using ApplyFn = void (*)(AnimationWindowPanel& panel, float time);
 
-    AnimationSeekCommand(float beforeTime, float afterTime, ApplyFn applyFn)
-        : m_BeforeTime(beforeTime)
+    AnimationSeekCommand(AnimationWindowPanel* panel, float beforeTime, float afterTime, ApplyFn apply)
+        : m_Panel(UIElement::MakeWeakRef(panel))
+        , m_BeforeTime(beforeTime)
         , m_AfterTime(afterTime)
-        , m_ApplyFn(std::move(applyFn))
+        , m_Apply(apply)
     {
     }
 
     const char* GetName() const override { return "Move Playhead"; }
     void Do() override {}
-
-    void Undo() override
-    {
-        if (m_ApplyFn) m_ApplyFn(m_BeforeTime);
-    }
-
-    void Redo() override
-    {
-        if (m_ApplyFn) m_ApplyFn(m_AfterTime);
-    }
+    void Undo() override { TryUndo(); }
+    void Redo() override { TryRedo(); }
+    Editor::ReplayResult TryUndo() override { return Apply(m_BeforeTime); }
+    Editor::ReplayResult TryRedo() override { return Apply(m_AfterTime); }
 
   private:
+    Editor::ReplayResult Apply(float time)
+    {
+        auto* panel = m_Panel.Get();
+        if (!panel)
+            return Editor::ReplayResult::PassedOver;
+        m_Apply(*panel, time);
+        return Editor::ReplayResult::Written;
+    }
+
+    UIElement::WeakRef<AnimationWindowPanel> m_Panel;
     float m_BeforeTime;
     float m_AfterTime;
-    ApplyFn m_ApplyFn;
+    ApplyFn m_Apply;
 };
 
+// An edit of a clip. The step is passed over when its window is gone.
 class AnimationClipSnapshotCommand final : public Editor::IEditorCommand
 {
   public:
     using Snapshot = std::vector<std::uint8_t>;
-    using AppliedFn = std::function<void(AnimationClip*)>;
+    // Shows `clip` in the window after an undo, when `undone`, or a redo.
+    using AppliedFn = std::function<void(AnimationWindowPanel& panel, const AnimationClip& clip, bool undone)>;
 
     AnimationClipSnapshotCommand(std::string name,
+                                 AnimationWindowPanel* panel,
                                  std::shared_ptr<AnimationClip> clip,
                                  Snapshot beforeSnapshot,
                                  Snapshot afterSnapshot,
                                  AppliedFn onApplied)
         : m_Name(std::move(name))
+        , m_Panel(UIElement::MakeWeakRef(panel))
         , m_Clip(std::move(clip))
         , m_BeforeSnapshot(std::move(beforeSnapshot))
         , m_AfterSnapshot(std::move(afterSnapshot))
@@ -342,46 +365,70 @@ class AnimationClipSnapshotCommand final : public Editor::IEditorCommand
     }
 
     const char* GetName() const override { return m_Name.c_str(); }
-
-    void Do() override
-    {
-        // Already applied before being committed to the undo stack.
-    }
-
-    void Undo() override
-    {
-        ApplySnapshot(m_BeforeSnapshot);
-    }
-
-    void Redo() override
-    {
-        ApplySnapshot(m_AfterSnapshot);
-    }
+    void Do() override {} // applied before the commit
+    void Undo() override { TryUndo(); }
+    void Redo() override { TryRedo(); }
+    Editor::ReplayResult TryUndo() override { return Apply(m_BeforeSnapshot, true); }
+    Editor::ReplayResult TryRedo() override { return Apply(m_AfterSnapshot, false); }
+    std::size_t EstimateMemoryBytes() const override { return m_BeforeSnapshot.size() + m_AfterSnapshot.size(); }
 
   private:
-    void ApplySnapshot(const Snapshot& snapshot)
+    Editor::ReplayResult Apply(const Snapshot& snapshot, bool undone)
     {
-        if (!m_Clip)
-            return;
-
-        Vector<uint8> data(snapshot.begin(), snapshot.end());
-        if (!m_Clip->RestoreFromData(data))
-            return;
-
-        if (m_OnApplied)
-            m_OnApplied(m_Clip.get());
+        auto* panel = m_Panel.Get();
+        if (!panel || !m_Clip || !m_Clip->RestoreFromData(Vector<uint8>(snapshot.begin(), snapshot.end())))
+            return Editor::ReplayResult::PassedOver;
+        m_OnApplied(*panel, *m_Clip, undone);
+        return Editor::ReplayResult::Written;
     }
 
     std::string m_Name;
+    UIElement::WeakRef<AnimationWindowPanel> m_Panel;
     std::shared_ptr<AnimationClip> m_Clip;
     Snapshot m_BeforeSnapshot;
     Snapshot m_AfterSnapshot;
     AppliedFn m_OnApplied;
 };
 
+template <typename T>
+std::size_t BytesOf(const std::vector<T>& items)
+{
+    return items.size() * sizeof(T);
+}
+
+std::size_t BytesOf(const std::vector<LaneMarker>& markers)
+{
+    std::size_t bytes = markers.size() * sizeof(LaneMarker);
+    for (const LaneMarker& marker : markers)
+        bytes += marker.keptFields.size();
+    return bytes;
+}
+
+// The bytes of the tracks, lanes, clips, keys, markers and kept fields of `edit`, without the letters of long names.
+std::size_t EstimateBytes(const AnimationWindowPanel::PanelEditSnapshot& edit)
+{
+    std::size_t bytes = sizeof(edit) + BytesOf(edit.MarkerTimes) + BytesOf(edit.CompositeModel.tracks) +
+                        BytesOf(edit.LaneModel.lanes) + edit.LaneModel.keptFields.size();
+    for (const CompositeTrack& track : edit.CompositeModel.tracks)
+    {
+        bytes += BytesOf(track.clips) + BytesOf(track.valueKeys) + BytesOf(track.methodKeys) + BytesOf(track.audioKeys) +
+                 BytesOf(track.animationKeys) + BytesOf(track.markers);
+        for (const CompositeClip& clip : track.clips)
+            bytes += BytesOf(clip.markers);
+    }
+    for (const LaneClipLane& lane : edit.LaneModel.lanes)
+    {
+        bytes += BytesOf(lane.clips) + BytesOf(lane.markers) + lane.keptFields.size();
+        for (const LaneClipInstance& clip : lane.clips)
+            bytes += BytesOf(clip.markers) + clip.keptFields.size();
+    }
+    return bytes;
+}
+
 class AnimationPanelSnapshotCommand final : public Editor::IEditorCommand
 {
   public:
+    // `panel` shows the file that the edit changed.
     AnimationPanelSnapshotCommand(std::string name,
                                   AnimationWindowPanel* panel,
                                   AnimationWindowPanel::PanelEditSnapshot beforeSnapshot,
@@ -389,6 +436,7 @@ class AnimationPanelSnapshotCommand final : public Editor::IEditorCommand
                                   bool mergeable)
         : m_Name(std::move(name))
         , m_Panel(UIElement::MakeWeakRef(panel))
+        , m_FileId(panel->ShownFileId())
         , m_BeforeSnapshot(std::move(beforeSnapshot))
         , m_AfterSnapshot(std::move(afterSnapshot))
         , m_Mergeable(mergeable)
@@ -402,6 +450,7 @@ class AnimationPanelSnapshotCommand final : public Editor::IEditorCommand
     void Redo() override { TryRedo(); }
     Editor::ReplayResult TryUndo() override { return Apply(m_BeforeSnapshot); }
     Editor::ReplayResult TryRedo() override { return Apply(m_AfterSnapshot); }
+    std::size_t EstimateMemoryBytes() const override { return EstimateBytes(m_BeforeSnapshot) + EstimateBytes(m_AfterSnapshot); }
 
     bool IsContinuous() const override { return m_Mergeable; }
 
@@ -411,28 +460,24 @@ class AnimationPanelSnapshotCommand final : public Editor::IEditorCommand
             return false;
         const auto* otherCommand = dynamic_cast<const AnimationPanelSnapshotCommand*>(&other);
         return otherCommand && otherCommand->m_Mergeable && otherCommand->m_Panel.Get() == m_Panel.Get() &&
-               otherCommand->m_Name == m_Name;
+               otherCommand->m_FileId == m_FileId && otherCommand->m_Name == m_Name;
     }
 
     bool MergeWith(const Editor::IEditorCommand& other) override
     {
-        const auto* otherCommand = dynamic_cast<const AnimationPanelSnapshotCommand*>(&other);
-        if (!otherCommand || !m_Mergeable || !otherCommand->m_Mergeable || otherCommand->m_Panel.Get() != m_Panel.Get() ||
-            otherCommand->m_Name != m_Name)
-        {
+        if (!CanMergeWith(other))
             return false;
-        }
 
-        m_AfterSnapshot = otherCommand->m_AfterSnapshot;
+        m_AfterSnapshot = static_cast<const AnimationPanelSnapshotCommand&>(other).m_AfterSnapshot;
         return true;
     }
 
   private:
-    // A closed panel takes no write, and the step is passed over.
+    // A closed panel and a panel that shows another file take no write, and the step is passed over.
     Editor::ReplayResult Apply(const AnimationWindowPanel::PanelEditSnapshot& snapshot)
     {
         auto* panel = m_Panel.Get();
-        if (!panel)
+        if (!panel || panel->ShownFileId() != m_FileId)
             return Editor::ReplayResult::PassedOver;
         panel->ApplyPanelEditSnapshot(snapshot);
         return Editor::ReplayResult::Written;
@@ -440,217 +485,10 @@ class AnimationPanelSnapshotCommand final : public Editor::IEditorCommand
 
     std::string m_Name;
     UIElement::WeakRef<AnimationWindowPanel> m_Panel;
+    uint64 m_FileId;
     AnimationWindowPanel::PanelEditSnapshot m_BeforeSnapshot;
     AnimationWindowPanel::PanelEditSnapshot m_AfterSnapshot;
     bool m_Mergeable = false;
-};
-
-std::vector<std::uint8_t> ReadBinaryFile(const std::filesystem::path& path)
-{
-    ByteBuffer bytes;
-    if (!ReadFileBytesShared(path, bytes))
-        return {};
-    return std::vector<std::uint8_t>(bytes.begin(), bytes.end());
-}
-
-bool WriteBinaryFile(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes)
-{
-    if (path.empty())
-        return false;
-    std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out.is_open())
-        return false;
-    if (!bytes.empty())
-        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    return out.good();
-}
-
-void RegisterAnimationAssetPath(AssetManager* assets, const std::filesystem::path& path)
-{
-    if (!assets || path.empty())
-        return;
-    try
-    {
-        (void)assets->GetRegistry().RegisterAsset(path);
-    }
-    catch (...)
-    {
-    }
-}
-
-void UnregisterAnimationAssetPath(AssetManager* assets, const std::filesystem::path& path)
-{
-    if (!assets || path.empty())
-        return;
-    try
-    {
-        (void)assets->GetRegistry().TryUnregisterAssetByPath(path);
-    }
-    catch (...)
-    {
-    }
-}
-
-void RenameAnimationAssetPathInRegistry(AssetManager* assets,
-                                        const std::filesystem::path& oldPath,
-                                        const std::filesystem::path& newPath)
-{
-    if (!assets || oldPath.empty() || newPath.empty())
-        return;
-    try
-    {
-        if (!assets->GetRegistry().TryRenameAssetPath(oldPath, newPath))
-            (void)assets->GetRegistry().RegisterAsset(newPath);
-    }
-    catch (...)
-    {
-    }
-}
-
-class CopyAnimationAssetFileCommand final : public Editor::IEditorCommand
-{
-  public:
-    CopyAnimationAssetFileCommand(std::filesystem::path source,
-                                  std::filesystem::path destination,
-                                  std::vector<std::uint8_t> bytes,
-                                  AssetManager* assets,
-                                  std::function<void()> onChanged)
-        : m_Source(std::move(source))
-        , m_Destination(std::move(destination))
-        , m_Bytes(std::move(bytes))
-        , m_Assets(assets)
-        , m_OnChanged(std::move(onChanged))
-    {
-    }
-
-    const char* GetName() const override { return "Duplicate Animation Asset"; }
-
-    void Do() override { WriteDestination(); }
-    void Undo() override { RemoveDestination(); }
-    void Redo() override { WriteDestination(); }
-
-  private:
-    void WriteDestination()
-    {
-        if (!WriteBinaryFile(m_Destination, m_Bytes))
-        {
-            Logger::Log::Warning("AnimationWindow: failed to duplicate '{}' to '{}'",
-                                 m_Source.string(), m_Destination.string());
-            return;
-        }
-        RegisterAnimationAssetPath(m_Assets, m_Destination);
-        if (m_OnChanged) m_OnChanged();
-    }
-
-    void RemoveDestination()
-    {
-        std::error_code ec;
-        (void)std::filesystem::remove(m_Destination, ec);
-        UnregisterAnimationAssetPath(m_Assets, m_Destination);
-        if (m_OnChanged) m_OnChanged();
-    }
-
-    std::filesystem::path m_Source;
-    std::filesystem::path m_Destination;
-    std::vector<std::uint8_t> m_Bytes;
-    AssetManager* m_Assets = nullptr;
-    std::function<void()> m_OnChanged;
-};
-
-class RenameAnimationAssetFileCommand final : public Editor::IEditorCommand
-{
-  public:
-    RenameAnimationAssetFileCommand(std::filesystem::path oldPath,
-                                    std::filesystem::path newPath,
-                                    AssetManager* assets,
-                                    std::function<void(const std::filesystem::path&)> onPathChanged)
-        : m_OldPath(std::move(oldPath))
-        , m_NewPath(std::move(newPath))
-        , m_Assets(assets)
-        , m_OnPathChanged(std::move(onPathChanged))
-    {
-    }
-
-    const char* GetName() const override { return "Rename Animation Asset"; }
-
-    void Do() override { Rename(m_OldPath, m_NewPath); }
-    void Undo() override { Rename(m_NewPath, m_OldPath); }
-    void Redo() override { Rename(m_OldPath, m_NewPath); }
-
-  private:
-    void Rename(const std::filesystem::path& from, const std::filesystem::path& to)
-    {
-        if (from.empty() || to.empty() || from == to)
-            return;
-        std::error_code ec;
-        std::filesystem::rename(from, to, ec);
-        if (ec)
-        {
-            Logger::Log::Warning("AnimationWindow: failed to rename '{}' to '{}': {}",
-                                 from.string(), to.string(), ec.message());
-            return;
-        }
-        RenameAnimationAssetPathInRegistry(m_Assets, from, to);
-        if (m_OnPathChanged) m_OnPathChanged(to);
-    }
-
-    std::filesystem::path m_OldPath;
-    std::filesystem::path m_NewPath;
-    AssetManager* m_Assets = nullptr;
-    std::function<void(const std::filesystem::path&)> m_OnPathChanged;
-};
-
-class DeleteAnimationAssetFileCommand final : public Editor::IEditorCommand
-{
-  public:
-    DeleteAnimationAssetFileCommand(std::filesystem::path path,
-                                    std::vector<std::uint8_t> bytes,
-                                    AssetManager* assets,
-                                    std::function<void(bool)> onDeletedChanged)
-        : m_Path(std::move(path))
-        , m_Bytes(std::move(bytes))
-        , m_Assets(assets)
-        , m_OnDeletedChanged(std::move(onDeletedChanged))
-    {
-    }
-
-    const char* GetName() const override { return "Remove Animation Asset"; }
-
-    void Do() override { Remove(); }
-    void Undo() override { Restore(); }
-    void Redo() override { Remove(); }
-
-  private:
-    void Remove()
-    {
-        std::error_code ec;
-        (void)std::filesystem::remove(m_Path, ec);
-        if (ec)
-        {
-            Logger::Log::Warning("AnimationWindow: failed to remove '{}': {}", m_Path.string(), ec.message());
-            return;
-        }
-        UnregisterAnimationAssetPath(m_Assets, m_Path);
-        if (m_OnDeletedChanged) m_OnDeletedChanged(true);
-    }
-
-    void Restore()
-    {
-        if (!WriteBinaryFile(m_Path, m_Bytes))
-        {
-            Logger::Log::Warning("AnimationWindow: failed to restore removed animation asset '{}'", m_Path.string());
-            return;
-        }
-        RegisterAnimationAssetPath(m_Assets, m_Path);
-        if (m_OnDeletedChanged) m_OnDeletedChanged(false);
-    }
-
-    std::filesystem::path m_Path;
-    std::vector<std::uint8_t> m_Bytes;
-    AssetManager* m_Assets = nullptr;
-    std::function<void(bool)> m_OnDeletedChanged;
 };
 
 struct SourceHierarchyNode
@@ -683,7 +521,7 @@ bool BuildHierarchyFromGltf(const std::filesystem::path& path,
         SourceHierarchyNode hierarchyNode;
         hierarchyNode.Key = std::to_string(nodeIndex);
         hierarchyNode.ParentKey = node.parent ? std::to_string(static_cast<size_t>(node.parent - gltf->nodes)) : "";
-        hierarchyNode.Label = node.name ? node.name : ("Node " + std::to_string(nodeIndex));
+        hierarchyNode.Label = node.name ? DecodeJsonStringText(node.name).Text : ("Node " + std::to_string(nodeIndex));
         outData.Nodes.push_back(std::move(hierarchyNode));
     }
 
@@ -1037,6 +875,28 @@ UIElement* RowFromTimelineInspectorLabel(Label* label)
     return nullptr;
 }
 
+// The track, lane, clip or key in `items` with `id`; null when it is gone. A window, a menu or an Inspector row that stays
+// open remembers the id and not the number, because an edit or another file gives the number to another item.
+template <typename TItems>
+auto* FindItemById(TItems& items, const GUID& id)
+{
+    const auto found = std::ranges::find(items, id, &std::ranges::range_value_t<TItems>::id);
+    return found == items.end() ? nullptr : &*found;
+}
+
+// An edit of the clip or key with `id` in the list `items` of a track. It returns false when that item is gone.
+template <typename TItem, typename TSetter>
+auto EditOfItem(std::vector<TItem> CompositeTrack::*items, const GUID& id, TSetter setter)
+{
+    return [items, id, setter = std::move(setter)](CompositeTrack& track, auto... value)
+    {
+        TItem* item = FindItemById(track.*items, id);
+        if (item)
+            setter(*item, value...);
+        return item != nullptr;
+    };
+}
+
 TextField* AddTimelineInspectorText(UIElement* parent,
                                     const std::string& labelText,
                                     const std::string& value,
@@ -1116,28 +976,18 @@ FloatField* AddTimelineInspectorFloat(UIElement* parent,
     return raw;
 }
 
-Checkbox* AddTimelineInspectorCheckbox(UIElement* parent,
-                                       const std::string& labelText,
-                                       bool value,
-                                       Field<bool>::ValueCallback onChanged,
-                                       const char* tooltip = nullptr)
+// A boolean row: the Inspector's shared toggle row, with the switch at the row's end.
+void AddTimelineInspectorToggle(UIElement* parent,
+                                const std::string& labelText,
+                                bool value,
+                                Field<bool>::ValueCallback onChanged,
+                                const char* tooltip = nullptr)
 {
-    Label* label = AddTimelineInspectorRow(parent, labelText, tooltip);
-    UIElement* row = RowFromTimelineInspectorLabel(label);
-    if (!row)
-        return nullptr;
-    auto field = std::make_unique<Checkbox>();
-    Checkbox* raw = field.get();
-    raw->SetChecked(value);
+    if (!parent)
+        return;
+    Toggle* toggle = InspectorDrag::AddToggleRow(parent, labelText, value, std::move(onChanged), tooltip);
     if (tooltip)
-        raw->SetTooltip(tooltip);
-    raw->SetOnValueChanged(std::move(onChanged));
-    if (UIElement* fieldContainer = InspectorUI::AddFieldContainer(row))
-    {
-        fieldContainer->AddClass("inspector-field-toggle");
-        fieldContainer->AddChild(std::move(field));
-    }
-    return raw;
+        toggle->SetTooltip(tooltip);
 }
 
 Dropdown* AddTimelineInspectorDropdown(UIElement* parent,
@@ -1310,18 +1160,6 @@ uint32 AnimChannelComponentCount(const AnimChannel& ch)
     return (ch.path == AnimPath::Rotation) ? 4u : 3u;
 }
 
-float GetKeyComponentValue(const AnimKeyframe& key, AnimPath path, uint32 comp)
-{
-    switch (path)
-    {
-    case AnimPath::Translation: return key.translation[comp];
-    case AnimPath::Rotation:    return key.rotation[comp];
-    case AnimPath::Scale:       return key.scale[comp];
-    case AnimPath::MorphWeight: return key.translation[0];
-    }
-    return 0.0f;
-}
-
 // Catmull-Rom slope with anti-overshoot clamp.
 float ComputeTangentAuto(const AnimChannel& ch, size_t ki, uint32 c)
 {
@@ -1468,6 +1306,7 @@ void AnimationWindowPanel::RefreshLeftPane()
 
 void AnimationWindowPanel::SelectCompositeClip(size_t trackIdx, size_t clipIdx)
 {
+    EndTimelineNumberEdit();
     m_SelectedCompositeTrack = trackIdx;
     m_SelectedCompositeClip = clipIdx;
     m_SelectedTimelineKeyTrack = static_cast<size_t>(-1);
@@ -1749,14 +1588,7 @@ bool AnimationWindowPanel::MoveTimelineTrackInTime(size_t trackIdx, float deltaS
         if (!applyMove())
             return false;
 
-        if (m_ActiveView == ActiveView::TimeComposite && !m_CurrentTimelinePath.empty())
-            m_TimelineDirty = true;
-        else
-            m_Dirty = true;
-
-        UpdateTitle();
-        if (m_UnsavedIndicator)
-            m_UnsavedIndicator->RemoveClass("hidden");
+        MarkShownFileDirty();
         return true;
     }
 
@@ -1771,9 +1603,9 @@ void AnimationWindowPanel::OpenSequencerColorPicker(uint32_t initialArgb,
     // Default an empty swatch to the normal row tint (#373737).
     const uint32_t shown = (initialArgb == 0u) ? kDefaultSequencerRowColorArgb : initialArgb;
     ColorPickerCallbacks cbs;
-    cbs.onApply = [fn = std::move(onApply)](uint32_t argb, float)
+    cbs.onApply = [panel = MakeWeakRef(this), fn = std::move(onApply)](uint32_t argb, float)
     {
-        if (fn)
+        if (panel.Get() && fn)
             fn(argb);
     };
     m_OpenColorPickerWindow(shown, 1.0f, std::move(cbs));
@@ -1811,7 +1643,7 @@ void AnimationWindowPanel::RefreshSequencerSidebar()
                 m_TimeCompositeView->SetModel(m_CompositeModel.get());
                 m_TimeCompositeView->MarkDirty(VisualDirty);
             }
-            m_TimelineDirty = true;
+            MarkChanged(AnimationFile::Timeline);
             RefreshSequencerSidebar();
             return true;
         }, false);
@@ -1833,7 +1665,7 @@ void AnimationWindowPanel::RefreshSequencerSidebar()
                 m_TimeCompositeView->SetModel(m_CompositeModel.get());
                 m_TimeCompositeView->MarkDirty(VisualDirty);
             }
-            m_TimelineDirty = true;
+            MarkChanged(AnimationFile::Timeline);
             RefreshSequencerSidebar();
             return true;
         }, false);
@@ -1895,7 +1727,7 @@ void AnimationWindowPanel::RefreshSequencerSidebar()
                 m_LaneClipEditorView->SetModel(m_LaneClipModel.get());
                 m_LaneClipEditorView->MarkDirty(VisualDirty);
             }
-            m_ClipSetDirty = true;
+            MarkChanged(AnimationFile::ClipSet);
             RefreshSequencerSidebar();
             return true;
         }, false);
@@ -1933,15 +1765,16 @@ void AnimationWindowPanel::RefreshSequencerSidebar()
                 {
                     if (cmd == kCmdTimelineInsertKey)
                     {
-                        (void)InsertTimelineTrackKeyAt(m_ContextMenuSequencerIdx, m_TimelineState.currentTime);
+                        (void)InsertTimelineTrackKeyAt(CompositeTrackNumber(m_ContextMenuTrackId), m_TimelineState.currentTime);
                     }
                     else if (cmd == kCmdTimelineInsertMarker)
                     {
-                        (void)InsertTimelineTrackMarkerAt(m_ContextMenuSequencerIdx, m_TimelineState.currentTime);
+                        (void)InsertTimelineTrackMarkerAt(CompositeTrackNumber(m_ContextMenuTrackId),
+                                                          m_TimelineState.currentTime);
                     }
                     else if (cmd == kCmdSequencerDeleteTrack)
                     {
-                        const size_t idx = m_ContextMenuSequencerIdx;
+                        const size_t idx = CompositeTrackNumber(m_ContextMenuTrackId);
                         (void)ExecutePanelEditWithUndo("Delete Track", [this, idx]()
                         {
                             if (!m_CompositeModel || idx >= m_CompositeModel->tracks.size()) return false;
@@ -1952,12 +1785,7 @@ void AnimationWindowPanel::RefreshSequencerSidebar()
                                 m_TimeCompositeView->ClearSelection();
                                 m_TimeCompositeView->MarkDirty(VisualDirty);
                             }
-                            if (m_SelectedCompositeTrack == idx)
-                            {
-                                m_SelectedCompositeTrack = static_cast<size_t>(-1);
-                                m_SelectedCompositeClip  = static_cast<size_t>(-1);
-                            }
-                            m_TimelineDirty = true;
+                            MarkChanged(AnimationFile::Timeline);
                             RefreshSequencerSidebar();
                             return true;
                         }, false);
@@ -1980,6 +1808,7 @@ void AnimationWindowPanel::RefreshSequencerSidebar()
             if (!m_CompositeModel || trackIdx >= m_CompositeModel->tracks.size())
                 return;
 
+            EndTimelineNumberEdit();
             const auto& clips = m_CompositeModel->tracks[trackIdx].clips;
             if (clips.empty())
             {
@@ -2021,10 +1850,10 @@ void AnimationWindowPanel::RefreshSequencerSidebar()
                 {
                     if (!m_Window || !m_SequencerTrackContextMenu)
                         return;
-                    m_ContextMenuSequencerIdx = trackIdx;
                     if (m_CompositeModel && trackIdx < m_CompositeModel->tracks.size())
                     {
                         const auto& track = m_CompositeModel->tracks[trackIdx];
+                        m_ContextMenuTrackId = track.id;
                         const bool canInsertKey = CompositeTrackTypeUsesValueKeys(track.type) ||
                                                   CompositeTrackTypeUsesMethodKeys(track.type) ||
                                                   CompositeTrackTypeUsesAudioKeys(track.type) ||
@@ -2068,7 +1897,7 @@ void AnimationWindowPanel::RefreshSequencerSidebar()
                                                                          m_CompositeModel->tracks[trackIdx].enabled = enabled;
                                                                          if (m_TimeCompositeView)
                                                                              m_TimeCompositeView->MarkDirty(VisualDirty);
-                                                                         m_TimelineDirty = true;
+                                                                         MarkChanged(AnimationFile::Timeline);
                                                                          return true;
                                                                      },
                                                                      false);
@@ -2127,22 +1956,23 @@ void AnimationWindowPanel::RefreshSequencerSidebar()
                                 "animationwindow-sequencer-meta");
             }
             AddSidebarColorSwatch(contentPtr, track.color,
-                                  [this, trackIdx]()
+                                  [this, trackId = track.id]()
                                   {
-                                      if (!m_CompositeModel || trackIdx >= m_CompositeModel->tracks.size())
+                                      const CompositeTrack* shown = FindCompositeTrack(trackId);
+                                      if (!shown)
                                           return;
-                                      const uint32_t initial = m_CompositeModel->tracks[trackIdx].color;
-                                      OpenSequencerColorPicker(initial, [this, trackIdx](uint32_t argb)
+                                      OpenSequencerColorPicker(shown->color, [this, trackId](uint32_t argb)
                                       {
                                           (void)ExecutePanelEditWithUndo("Set Track Color",
-                                              [this, trackIdx, argb]()
+                                              [this, trackId, argb]()
                                               {
-                                                  if (!m_CompositeModel || trackIdx >= m_CompositeModel->tracks.size())
+                                                  CompositeTrack* colored = FindCompositeTrack(trackId);
+                                                  if (!colored)
                                                       return false;
-                                                  m_CompositeModel->tracks[trackIdx].color = argb;
+                                                  colored->color = argb;
                                                   if (m_TimeCompositeView)
                                                       m_TimeCompositeView->MarkDirty(VisualDirty);
-                                                  m_TimelineDirty = true;
+                                                  MarkChanged(AnimationFile::Timeline);
                                                   return true;
                                               }, false);
                                           RefreshSequencerSidebar();
@@ -2184,10 +2014,11 @@ void AnimationWindowPanel::RefreshSequencerSidebar()
             {
                 if (cmd == kCmdSequencerDeleteLane)
                 {
-                    const size_t idx = m_ContextMenuSequencerIdx;
-                    (void)ExecutePanelEditWithUndo("Delete Lane", [this, idx]()
+                    (void)ExecutePanelEditWithUndo("Delete Lane", [this]()
                     {
-                        if (!m_LaneClipModel || idx >= m_LaneClipModel->lanes.size()) return false;
+                        const LaneClipLane* lane = FindLane(m_ContextMenuLaneId);
+                        if (!lane) return false;
+                        const size_t idx = static_cast<size_t>(lane - m_LaneClipModel->lanes.data());
                         m_LaneClipModel->lanes.erase(m_LaneClipModel->lanes.begin() + static_cast<std::ptrdiff_t>(idx));
                         if (m_LaneClipEditorView)
                         {
@@ -2200,7 +2031,7 @@ void AnimationWindowPanel::RefreshSequencerSidebar()
                             m_SelectedLane     = static_cast<size_t>(-1);
                             m_SelectedLaneClip = static_cast<size_t>(-1);
                         }
-                        m_ClipSetDirty = true;
+                        MarkChanged(AnimationFile::ClipSet);
                         RefreshSequencerSidebar();
                         return true;
                     }, false);
@@ -2224,10 +2055,10 @@ void AnimationWindowPanel::RefreshSequencerSidebar()
         rowPtr->AddClass("animationwindow-sequencer-track-row");
         listPtr->AddChild(std::move(row));
 
-        rowPtr->RegisterEventHandler(kEventMouseDown, [this, laneIdx](UIEvent& e)
+        rowPtr->RegisterEventHandler(kEventMouseDown, [this, laneId = lane.id](UIEvent& e)
         {
             if (e.Button != 1 || !m_Window || !m_SequencerLaneContextMenu) return;
-            m_ContextMenuSequencerIdx = laneIdx;
+            m_ContextMenuLaneId = laneId;
             ShowContextMenuKeepingFocus(m_SequencerLaneContextMenu.get(),
                                         static_cast<int>(e.X), static_cast<int>(e.Y));
             e.Stop();
@@ -2295,22 +2126,23 @@ void AnimationWindowPanel::RefreshSequencerSidebar()
                             "animationwindow-sequencer-value");
         }
         AddSidebarColorSwatch(contentPtr, lane.color,
-                              [this, laneIdx]()
+                              [this, laneId = lane.id]()
                               {
-                                  if (!m_LaneClipModel || laneIdx >= m_LaneClipModel->lanes.size())
+                                  const LaneClipLane* shown = FindLane(laneId);
+                                  if (!shown)
                                       return;
-                                  const uint32_t initial = m_LaneClipModel->lanes[laneIdx].color;
-                                  OpenSequencerColorPicker(initial, [this, laneIdx](uint32_t argb)
+                                  OpenSequencerColorPicker(shown->color, [this, laneId](uint32_t argb)
                                   {
                                       (void)ExecutePanelEditWithUndo("Set Lane Color",
-                                          [this, laneIdx, argb]()
+                                          [this, laneId, argb]()
                                           {
-                                              if (!m_LaneClipModel || laneIdx >= m_LaneClipModel->lanes.size())
+                                              LaneClipLane* colored = FindLane(laneId);
+                                              if (!colored)
                                                   return false;
-                                              m_LaneClipModel->lanes[laneIdx].color = argb;
+                                              colored->color = argb;
                                               if (m_LaneClipEditorView)
                                                   m_LaneClipEditorView->MarkDirty(VisualDirty);
-                                              m_ClipSetDirty = true;
+                                              MarkChanged(AnimationFile::ClipSet);
                                               return true;
                                           }, false);
                                       RefreshSequencerSidebar();
@@ -2322,11 +2154,39 @@ void AnimationWindowPanel::RefreshSequencerSidebar()
         AddSidebarButton(m_SequencerSidebar, "+ Add Lane", false, addLaneAction);
 }
 
+LaneClipLane* AnimationWindowPanel::FindLane(const GUID& id) const
+{
+    return m_LaneClipModel ? FindItemById(m_LaneClipModel->lanes, id) : nullptr;
+}
+
+CompositeTrack* AnimationWindowPanel::FindCompositeTrack(const GUID& id) const
+{
+    return m_CompositeModel ? FindItemById(m_CompositeModel->tracks, id) : nullptr;
+}
+
+size_t AnimationWindowPanel::CompositeTrackNumber(const GUID& id) const
+{
+    const CompositeTrack* track = FindCompositeTrack(id);
+    return track ? static_cast<size_t>(track - m_CompositeModel->tracks.data()) : static_cast<size_t>(-1);
+}
+
+bool AnimationWindowPanel::HasTimelineInspectorItem() const
+{
+    const CompositeTrack* track = FindCompositeTrack(m_TimelineInspectorTrackId);
+    const auto has = [this](const auto& items) { return FindItemById(items, m_TimelineInspectorItemId) != nullptr; };
+    return track && (m_TimelineInspectorItemId.IsNull() || has(track->clips) || has(track->valueKeys) ||
+                     has(track->methodKeys) || has(track->audioKeys) || has(track->animationKeys));
+}
+
 void AnimationWindowPanel::RefreshTimelineInspector()
 {
-    if (!m_OnTimelineInspectorRequested || m_ActiveView != ActiveView::TimeComposite ||
-        !m_CompositeModel || m_CompositeModel->tracks.empty())
+    if (!m_OnTimelineInspectorRequested || m_ActiveView != ActiveView::TimeComposite || !m_CompositeModel)
         return;
+    EndTimelineNumberEdit();
+
+    // Rows whose track, clip or key is gone close, also in a locked Inspector.
+    if (m_TimelineInspectorRows.Get() && !HasTimelineInspectorItem() && m_OnTimelineInspectorClosed)
+        m_OnTimelineInspectorClosed();
 
     const size_t trackIdx = (m_SelectedTimelineKeyTrack < m_CompositeModel->tracks.size())
         ? m_SelectedTimelineKeyTrack
@@ -2349,30 +2209,53 @@ void AnimationWindowPanel::RefreshTimelineInspector()
 
 std::pair<std::function<void(float)>, std::function<void(float)>>
 AnimationWindowPanel::MakeTimelineFloatEditHandlers(const char* undoLabel,
-                                                    std::function<void(float)> applyToModel)
+                                                    std::function<bool(float)> applyToModel)
 {
-    const std::function<void(float)> apply = std::move(applyToModel);
+    const std::function<bool(float)> apply = std::move(applyToModel);
+    const uint64 row = ++m_LastTimelineNumberRow;
 
-    auto preview = [this, undoLabel, apply](float v)
+    auto preview = [this, undoLabel, apply, row](float v)
     {
         if (!apply)
             return;
-        if (!m_PendingPanelUndoActive)
+        const bool begins = m_OpenTimelineNumberRow != row;
+        if (begins)
+        {
             BeginPanelUndoGesture(undoLabel);
-        apply(v);
+            m_OpenTimelineNumberRow = row;
+            m_EndedTimelineNumberRow = 0u;
+            if (m_UndoRedo)
+                m_TimelineNumberGesture = m_UndoRedo->OpenHeldGesture([this]() { EndTimelineNumberEdit(); });
+        }
+        if (!apply(v))
+        {
+            // The item is gone.
+            if (begins)
+                ClearPendingPanelUndoGesture();
+            return;
+        }
+        MarkShownFileDirty();
         if (m_TimeCompositeView)
             m_TimeCompositeView->MarkDirty(VisualDirty);
     };
 
-    auto commit = [this, undoLabel, apply](float v)
+    auto commit = [this, undoLabel, apply, row](float v)
     {
         if (!apply)
             return;
 
-        if (m_PendingPanelUndoActive)
+        if (m_OpenTimelineNumberRow == row)
         {
-            apply(v);
-            CommitPanelUndoGesture();
+            if (!apply(v))
+                ClearPendingPanelUndoGesture();
+            EndTimelineNumberEdit();
+            m_EndedTimelineNumberRow = 0u;
+        }
+        else if (m_EndedTimelineNumberRow == row)
+        {
+            // The field ends its typing after an undo, a save or another selection ended the edit. This number is in the undo
+            // step of that edit already. The next one is a new number.
+            m_EndedTimelineNumberRow = 0u;
         }
         else
         {
@@ -2380,7 +2263,8 @@ AnimationWindowPanel::MakeTimelineFloatEditHandlers(const char* undoLabel,
                 undoLabel,
                 [this, apply, v]()
                 {
-                    apply(v);
+                    if (!apply(v))
+                        return false;
                     if (m_TimeCompositeView)
                         m_TimeCompositeView->MarkDirty(VisualDirty);
                     RefreshSequencerSidebar();
@@ -2392,6 +2276,15 @@ AnimationWindowPanel::MakeTimelineFloatEditHandlers(const char* undoLabel,
     };
 
     return {std::move(preview), std::move(commit)};
+}
+
+void AnimationWindowPanel::EndTimelineNumberEdit()
+{
+    if (m_OpenTimelineNumberRow == 0u)
+        return;
+    m_EndedTimelineNumberRow = std::exchange(m_OpenTimelineNumberRow, 0u);
+    m_TimelineNumberGesture.Close();
+    CommitPanelUndoGesture();
 }
 
 void AnimationWindowPanel::BuildTimelineInspector(UIElement* parent)
@@ -2409,19 +2302,49 @@ void AnimationWindowPanel::BuildTimelineInspector(UIElement* parent)
 
     CompositeTrack& track = m_CompositeModel->tracks[trackIdx];
     UIElement* trackSection = AddTimelineInspectorSection(parent, "Track");
+    m_TimelineInspectorRows = UIElement::MakeWeakRef(trackSection);
+    m_TimelineInspectorTrackId = track.id;
+    m_TimelineInspectorItemId = GUID::Null();
 
-    auto commitTrack = [this, trackIdx](const char* label, auto setter)
+    // `edit` gets the track of the rows and returns false when its clip or key is gone.
+    auto commitItem = [this, trackId = track.id](const char* label, auto edit)
     {
-        (void)ExecutePanelEditWithUndo(label, [this, trackIdx, setter]()
+        (void)ExecutePanelEditWithUndo(label, [this, trackId, edit]()
         {
-            if (!m_CompositeModel || trackIdx >= m_CompositeModel->tracks.size())
+            CompositeTrack* edited = FindCompositeTrack(trackId);
+            if (!edited || !edit(*edited))
                 return false;
-            setter(m_CompositeModel->tracks[trackIdx]);
             if (m_TimeCompositeView) m_TimeCompositeView->MarkDirty(VisualDirty);
             RefreshSequencerSidebar();
             return true;
         }, false);
         RefreshTimelineInspector();
+    };
+    auto commitTrack = [commitItem](const char* label, auto setter)
+    {
+        commitItem(label,
+                   [setter](CompositeTrack& edited)
+                   {
+                       setter(edited);
+                       return true;
+                   });
+    };
+    auto addItemFloat = [this, trackId = track.id](UIElement* section,
+                                                   const char* label,
+                                                   float initial,
+                                                   const char* undoLabel,
+                                                   std::function<bool(CompositeTrack&, float)> edit,
+                                                   float resetValue = 0.0f,
+                                                   const char* fieldTooltip = nullptr,
+                                                   float minValue = 0.0f)
+    {
+        auto handlers = MakeTimelineFloatEditHandlers(undoLabel,
+                                                      [this, trackId, edit = std::move(edit)](float v)
+                                                      {
+                                                          CompositeTrack* edited = FindCompositeTrack(trackId);
+                                                          return edited && edit(*edited, v);
+                                                      });
+        AddTimelineInspectorFloat(section, label, initial, handlers.first, handlers.second, resetValue, fieldTooltip, minValue);
     };
 
     AddTimelineInspectorText(trackSection, "Name", track.name,
@@ -2433,10 +2356,10 @@ void AnimationWindowPanel::BuildTimelineInspector(UIElement* parent)
     AddTimelineInspectorText(trackSection, "Property", track.propertyPath,
         [commitTrack](const std::string& v) { commitTrack("Edit Track Property", [v](CompositeTrack& t) { t.propertyPath = v; }); },
         "Component property path driven by this track.");
-    AddTimelineInspectorCheckbox(trackSection, "Enabled", track.enabled,
+    AddTimelineInspectorToggle(trackSection, "Enabled", track.enabled,
         [commitTrack](const bool& v) { commitTrack("Toggle Track Enabled", [v](CompositeTrack& t) { t.enabled = v; }); },
         "Disable to keep this track from contributing during playback.");
-    AddTimelineInspectorCheckbox(trackSection, "Imported", track.imported,
+    AddTimelineInspectorToggle(trackSection, "Imported", track.imported,
         [commitTrack](const bool& v) { commitTrack("Toggle Track Imported", [v](CompositeTrack& t) { t.imported = v; }); },
         "Marks this track as sourced from imported animation data.");
     AddTimelineInspectorDropdown(trackSection, "Update",
@@ -2455,7 +2378,7 @@ void AnimationWindowPanel::BuildTimelineInspector(UIElement* parent)
             commitTrack("Set Track Interpolation", [v](CompositeTrack& t) { t.interpolation = CompositeTrackInterpolationFromString(v); });
         },
         "Curve interpolation used by value keys.");
-    AddTimelineInspectorCheckbox(trackSection, "Loop Wrap", track.loopWrap,
+    AddTimelineInspectorToggle(trackSection, "Loop Wrap", track.loopWrap,
         [commitTrack](const bool& v) { commitTrack("Toggle Track Loop Wrap", [v](CompositeTrack& t) { t.loopWrap = v; }); },
         "Wrap sampled time around the playback range for looping tracks.");
     if (track.type == CompositeTrackType::Audio)
@@ -2468,25 +2391,26 @@ void AnimationWindowPanel::BuildTimelineInspector(UIElement* parent)
                 commitTrack("Set Audio/Video Sync Mode", [v](CompositeTrack& t) { t.mediaSyncMode = CompositeMediaSyncModeFromString(v); });
             },
             "Lock keeps linked clips exactly aligned. Keep Offset preserves manual offset while syncing.");
-        AddTimelineInspectorCheckbox(trackSection, "Use Blend", track.useBlend,
+        AddTimelineInspectorToggle(trackSection, "Use Blend", track.useBlend,
             [commitTrack](const bool& v) { commitTrack("Toggle Audio Track Blend", [v](CompositeTrack& t) { t.useBlend = v; }); },
             "Blend audio keys instead of hard switching.");
-        AddTimelineInspectorCheckbox(trackSection, "Sync Linked Video", track.syncLinkedVideo,
-            [this, trackIdx, commitTrack](const bool& v)
+        AddTimelineInspectorToggle(trackSection, "Sync Linked Video", track.syncLinkedVideo,
+            [this, trackId = track.id, commitTrack](const bool& v)
             {
-                if (!m_CompositeModel || trackIdx >= m_CompositeModel->tracks.size())
+                const CompositeTrack* audioTrack = FindCompositeTrack(trackId);
+                if (!audioTrack)
                     return;
                 if (v)
                 {
-                    const CompositeTrack& audioTrack = m_CompositeModel->tracks[trackIdx];
-                    if (audioTrack.mediaSyncMode == CompositeMediaSyncMode::KeepOffset)
+                    if (audioTrack->mediaSyncMode == CompositeMediaSyncMode::KeepOffset)
                     {
-                        (void)ExecutePanelEditWithUndo("Enable Audio/Video Sync", [this, trackIdx]()
+                        (void)ExecutePanelEditWithUndo("Enable Audio/Video Sync", [this, trackId]()
                         {
-                            if (!m_CompositeModel || trackIdx >= m_CompositeModel->tracks.size())
+                            CompositeTrack* found = FindCompositeTrack(trackId);
+                            if (!found)
                                 return false;
                             auto& tracks = m_CompositeModel->tracks;
-                            auto& audio = tracks[trackIdx];
+                            auto& audio = *found;
                             audio.syncLinkedVideo = true;
                             for (auto& audioClip : audio.clips)
                             {
@@ -2531,94 +2455,53 @@ void AnimationWindowPanel::BuildTimelineInspector(UIElement* parent)
     {
         if (m_SelectedCompositeClip < track.clips.size())
         {
-            const size_t clipIdx = m_SelectedCompositeClip;
-            CompositeClip& clip = track.clips[clipIdx];
+            CompositeClip& clip = track.clips[m_SelectedCompositeClip];
             UIElement* clipSection = AddTimelineInspectorSection(parent, "Clip");
-            auto commitClip = [this, trackIdx, clipIdx](const char* label, auto setter)
-            {
-                (void)ExecutePanelEditWithUndo(label, [this, trackIdx, clipIdx, setter]()
-                {
-                    if (!m_CompositeModel || trackIdx >= m_CompositeModel->tracks.size())
-                        return false;
-                    auto& clips = m_CompositeModel->tracks[trackIdx].clips;
-                    if (clipIdx >= clips.size())
-                        return false;
-                    setter(clips[clipIdx]);
-                    if (m_TimeCompositeView) m_TimeCompositeView->MarkDirty(VisualDirty);
-                    RefreshSequencerSidebar();
-                    return true;
-                }, false);
-                RefreshTimelineInspector();
-            };
-            auto addClipFloat = [this, trackIdx, clipIdx](UIElement* section,
-                                                          const char* label,
-                                                          float initial,
-                                                          const char* undoLabel,
-                                                          std::function<void(CompositeClip&, float)> mutate,
-                                                          float resetValue = 0.0f,
-                                                          const char* fieldTooltip = nullptr,
-                                                          float minValue = 0.0f)
-            {
-                auto handlers = MakeTimelineFloatEditHandlers(
-                    undoLabel,
-                    [this, trackIdx, clipIdx, mutate](float v)
-                    {
-                        if (!m_CompositeModel || trackIdx >= m_CompositeModel->tracks.size())
-                            return;
-                        auto& clips = m_CompositeModel->tracks[trackIdx].clips;
-                        if (clipIdx >= clips.size())
-                            return;
-                        mutate(clips[clipIdx], v);
-                    });
-                AddTimelineInspectorFloat(section,
-                                          label,
-                                          initial,
-                                          handlers.first,
-                                          handlers.second,
-                                          resetValue,
-                                          fieldTooltip,
-                                          minValue);
-            };
+            m_TimelineInspectorItemId = clip.id;
+            const auto onClip = [clipId = clip.id](auto setter)
+            { return EditOfItem(&CompositeTrack::clips, clipId, std::move(setter)); };
 
             AddTimelineInspectorText(clipSection, "Name", clip.name,
-                [commitClip](const std::string& v) { commitClip("Edit Clip Name", [v](CompositeClip& c) { c.name = v; }); },
+                [commitItem, onClip](const std::string& v)
+                { commitItem("Edit Clip Name", onClip([v](CompositeClip& c) { c.name = v; })); },
                 "Display name for this timeline clip.");
-            addClipFloat(clipSection,
+            addItemFloat(clipSection,
                          "Offset",
                          clip.offsetOnTimeline,
                          "Edit Clip Offset",
-                         [](CompositeClip& c, float v) { c.offsetOnTimeline = std::max(0.0f, v); },
+                         onClip([](CompositeClip& c, float v) { c.offsetOnTimeline = std::max(0.0f, v); }),
                          0.0f,
                          "Clip start time on the destination timeline.");
-            addClipFloat(clipSection,
+            addItemFloat(clipSection,
                          "In",
                          clip.inTime,
                          "Edit Clip In",
-                         [](CompositeClip& c, float v) { c.inTime = std::max(0.0f, std::min(v, c.outTime)); },
+                         onClip([](CompositeClip& c, float v) { c.inTime = std::max(0.0f, std::min(v, c.outTime)); }),
                          0.0f,
                          "Source time where this clip begins.");
-            addClipFloat(clipSection,
+            addItemFloat(clipSection,
                          "Out",
                          clip.outTime,
                          "Edit Clip Out",
-                         [](CompositeClip& c, float v) { c.outTime = std::max(c.inTime, v); },
+                         onClip([](CompositeClip& c, float v) { c.outTime = std::max(c.inTime, v); }),
                          0.0f,
                          "Source time where this clip ends.");
-            AddTimelineInspectorCheckbox(clipSection, "Muted", clip.muted,
-                [commitClip](const bool& v) { commitClip("Toggle Clip Muted", [v](CompositeClip& c) { c.muted = v; }); },
+            AddTimelineInspectorToggle(clipSection, "Muted", clip.muted,
+                [commitItem, onClip](const bool& v)
+                { commitItem("Toggle Clip Muted", onClip([v](CompositeClip& c) { c.muted = v; })); },
                 "Mute this clip without deleting it.");
-            addClipFloat(clipSection,
+            addItemFloat(clipSection,
                          "Fade In",
                          clip.fadeInDuration,
                          "Edit Clip Fade In",
-                         [](CompositeClip& c, float v) { c.fadeInDuration = std::max(0.0f, v); },
+                         onClip([](CompositeClip& c, float v) { c.fadeInDuration = std::max(0.0f, v); }),
                          0.0f,
                          "Seconds used to fade this clip in.");
-            addClipFloat(clipSection,
+            addItemFloat(clipSection,
                          "Fade Out",
                          clip.fadeOutDuration,
                          "Edit Clip Fade Out",
-                         [](CompositeClip& c, float v) { c.fadeOutDuration = std::max(0.0f, v); },
+                         onClip([](CompositeClip& c, float v) { c.fadeOutDuration = std::max(0.0f, v); }),
                          0.0f,
                          "Seconds used to fade this clip out.");
         }
@@ -2626,78 +2509,32 @@ void AnimationWindowPanel::BuildTimelineInspector(UIElement* parent)
     }
 
     UIElement* keySection = AddTimelineInspectorSection(parent, "Key");
-    auto commitKey = [this, trackIdx](const char* label, auto setter)
-    {
-        (void)ExecutePanelEditWithUndo(label, [this, trackIdx, setter]()
-        {
-            if (!m_CompositeModel || trackIdx >= m_CompositeModel->tracks.size())
-                return false;
-            setter(m_CompositeModel->tracks[trackIdx]);
-            if (m_TimeCompositeView) m_TimeCompositeView->MarkDirty(VisualDirty);
-            RefreshSequencerSidebar();
-            return true;
-        }, false);
-        RefreshTimelineInspector();
-    };
-
-    auto addKeyFloat = [this, trackIdx](UIElement* section,
-                                        const char* label,
-                                        float initial,
-                                        const char* undoLabel,
-                                        std::function<void(CompositeTrack&, float)> mutate,
-                                        float resetValue = 0.0f,
-                                        const char* fieldTooltip = nullptr,
-                                        float minValue = 0.0f)
-    {
-        auto handlers = MakeTimelineFloatEditHandlers(
-            undoLabel,
-            [this, trackIdx, mutate](float v)
-            {
-                if (!m_CompositeModel || trackIdx >= m_CompositeModel->tracks.size())
-                    return;
-                mutate(m_CompositeModel->tracks[trackIdx], v);
-            });
-        AddTimelineInspectorFloat(section,
-                                label,
-                                initial,
-                                handlers.first,
-                                handlers.second,
-                                resetValue,
-                                fieldTooltip,
-                                minValue);
-    };
-
     if (CompositeTrackTypeUsesValueKeys(track.type) && m_SelectedTimelineKey < track.valueKeys.size())
     {
         CompositeValueKey& key = track.valueKeys[m_SelectedTimelineKey];
-        const size_t keyIdx = m_SelectedTimelineKey;
-        addKeyFloat(keySection,
+        m_TimelineInspectorItemId = key.id;
+        const auto onKey = [keyId = key.id](auto setter)
+        { return EditOfItem(&CompositeTrack::valueKeys, keyId, std::move(setter)); };
+        addItemFloat(keySection,
                     "Time",
                     key.time,
                     "Edit Value Key Time",
-                    [keyIdx](CompositeTrack& t, float v)
-                    {
-                        if (keyIdx < t.valueKeys.size())
-                            t.valueKeys[keyIdx].time = std::max(0.0f, v);
-                    },
+                    onKey([](CompositeValueKey& k, float v) { k.time = std::max(0.0f, v); }),
                     0.0f,
                     "Key time in seconds.");
         AddTimelineInspectorText(keySection, "Label", key.label,
-            [commitKey, keyIdx](const std::string& v) { commitKey("Edit Value Key Label", [keyIdx, v](CompositeTrack& t) { if (keyIdx < t.valueKeys.size()) t.valueKeys[keyIdx].label = v; }); },
+            [commitItem, onKey](const std::string& v)
+            { commitItem("Edit Value Key Label", onKey([v](CompositeValueKey& k) { k.label = v; })); },
             "Optional label shown for this key.");
         static const char* kComponentLabels[4] = {"Value X", "Value Y", "Value Z", "Value W"};
         for (uint8_t i = 0; i < key.componentCount && i < 4u; ++i)
         {
             const float componentValue = key.value[i];
-            addKeyFloat(keySection,
+            addItemFloat(keySection,
                         kComponentLabels[i],
                         componentValue,
                         "Edit Value Key",
-                        [keyIdx, i](CompositeTrack& t, float v)
-                        {
-                            if (keyIdx < t.valueKeys.size())
-                                t.valueKeys[keyIdx].value[i] = v;
-                        },
+                        onKey([i](CompositeValueKey& k, float v) { k.value[i] = v; }),
                         componentValue,
                         "Animated value component at this key.");
         }
@@ -2706,50 +2543,38 @@ void AnimationWindowPanel::BuildTimelineInspector(UIElement* parent)
             AddTimelineInspectorDropdown(keySection, "Handle Mode",
                 {{"free", "Free"}, {"linear", "Linear"}, {"balanced", "Balanced"}, {"mirrored", "Mirrored"}},
                 CompositeBezierHandleModeToString(key.handleMode),
-                [commitKey, keyIdx](const std::string& v) { commitKey("Edit Bezier Handle Mode", [keyIdx, v](CompositeTrack& t) { if (keyIdx < t.valueKeys.size()) t.valueKeys[keyIdx].handleMode = CompositeBezierHandleModeFromString(v); }); },
+                [commitItem, onKey](const std::string& v)
+                {
+                    commitItem("Edit Bezier Handle Mode",
+                               onKey([v](CompositeValueKey& k) { k.handleMode = CompositeBezierHandleModeFromString(v); }));
+                },
                 "How Bezier in/out handles are constrained.");
-            addKeyFloat(keySection,
+            addItemFloat(keySection,
                         "In X",
                         key.inHandle[0],
                         "Edit Bezier In Handle",
-                        [keyIdx](CompositeTrack& t, float v)
-                        {
-                            if (keyIdx < t.valueKeys.size())
-                                t.valueKeys[keyIdx].inHandle[0] = v;
-                        },
+                        onKey([](CompositeValueKey& k, float v) { k.inHandle[0] = v; }),
                         0.0f,
                         "Incoming Bezier handle time offset.");
-            addKeyFloat(keySection,
+            addItemFloat(keySection,
                         "In Y",
                         key.inHandle[1],
                         "Edit Bezier In Handle",
-                        [keyIdx](CompositeTrack& t, float v)
-                        {
-                            if (keyIdx < t.valueKeys.size())
-                                t.valueKeys[keyIdx].inHandle[1] = v;
-                        },
+                        onKey([](CompositeValueKey& k, float v) { k.inHandle[1] = v; }),
                         0.0f,
                         "Incoming Bezier handle value offset.");
-            addKeyFloat(keySection,
+            addItemFloat(keySection,
                         "Out X",
                         key.outHandle[0],
                         "Edit Bezier Out Handle",
-                        [keyIdx](CompositeTrack& t, float v)
-                        {
-                            if (keyIdx < t.valueKeys.size())
-                                t.valueKeys[keyIdx].outHandle[0] = v;
-                        },
+                        onKey([](CompositeValueKey& k, float v) { k.outHandle[0] = v; }),
                         0.0f,
                         "Outgoing Bezier handle time offset.");
-            addKeyFloat(keySection,
+            addItemFloat(keySection,
                         "Out Y",
                         key.outHandle[1],
                         "Edit Bezier Out Handle",
-                        [keyIdx](CompositeTrack& t, float v)
-                        {
-                            if (keyIdx < t.valueKeys.size())
-                                t.valueKeys[keyIdx].outHandle[1] = v;
-                        },
+                        onKey([](CompositeValueKey& k, float v) { k.outHandle[1] = v; }),
                         0.0f,
                         "Outgoing Bezier handle value offset.");
         }
@@ -2759,26 +2584,30 @@ void AnimationWindowPanel::BuildTimelineInspector(UIElement* parent)
     if (CompositeTrackTypeUsesMethodKeys(track.type) && m_SelectedTimelineKey < track.methodKeys.size())
     {
         CompositeMethodKey& key = track.methodKeys[m_SelectedTimelineKey];
-        const size_t keyIdx = m_SelectedTimelineKey;
-        addKeyFloat(keySection,
+        m_TimelineInspectorItemId = key.id;
+        const auto onKey = [keyId = key.id](auto setter)
+        { return EditOfItem(&CompositeTrack::methodKeys, keyId, std::move(setter)); };
+        addItemFloat(keySection,
                     "Time",
                     key.time,
                     "Edit Method Key Time",
-                    [keyIdx](CompositeTrack& t, float v)
-                    {
-                        if (keyIdx < t.methodKeys.size())
-                            t.methodKeys[keyIdx].time = std::max(0.0f, v);
-                    },
+                    onKey([](CompositeMethodKey& k, float v) { k.time = std::max(0.0f, v); }),
                     0.0f,
                     "Key time in seconds.");
         AddTimelineInspectorText(keySection, track.type == CompositeTrackType::Event ? "Event" : "Method", key.methodName,
-            [commitKey, keyIdx](const std::string& v) { commitKey("Edit Method Name", [keyIdx, v](CompositeTrack& t) { if (keyIdx < t.methodKeys.size()) t.methodKeys[keyIdx].methodName = v; }); },
+            [commitItem, onKey](const std::string& v)
+            { commitItem("Edit Method Name", onKey([v](CompositeMethodKey& k) { k.methodName = v; })); },
             "Event or method name fired by this key.");
         AddTimelineInspectorText(keySection, "Arguments", key.arguments,
-            [commitKey, keyIdx](const std::string& v) { commitKey("Edit Method Arguments", [keyIdx, v](CompositeTrack& t) { if (keyIdx < t.methodKeys.size()) t.methodKeys[keyIdx].arguments = v; }); },
+            [commitItem, onKey](const std::string& v)
+            { commitItem("Edit Method Arguments", onKey([v](CompositeMethodKey& k) { k.arguments = v; })); },
             "Raw comma-separated argument string passed to the callback.");
         AddTimelineInspectorText(keySection, "Typed Args", FormatTypedArguments(key.typedArguments),
-            [commitKey, keyIdx](const std::string& v) { commitKey("Edit Typed Arguments", [keyIdx, v](CompositeTrack& t) { if (keyIdx < t.methodKeys.size()) t.methodKeys[keyIdx].typedArguments = ParseTypedArguments(v); }); },
+            [commitItem, onKey](const std::string& v)
+            {
+                commitItem("Edit Typed Arguments",
+                           onKey([v](CompositeMethodKey& k) { k.typedArguments = ParseTypedArguments(v); }));
+            },
             "Typed arguments in type:value form, separated by commas.");
         return;
     }
@@ -2786,66 +2615,50 @@ void AnimationWindowPanel::BuildTimelineInspector(UIElement* parent)
     if (CompositeTrackTypeUsesAudioKeys(track.type) && m_SelectedTimelineKey < track.audioKeys.size())
     {
         CompositeAudioKey& key = track.audioKeys[m_SelectedTimelineKey];
-        const size_t keyIdx = m_SelectedTimelineKey;
+        m_TimelineInspectorItemId = key.id;
+        const auto onKey = [keyId = key.id](auto setter)
+        { return EditOfItem(&CompositeTrack::audioKeys, keyId, std::move(setter)); };
         AddTimelineInspectorAsset(keySection, "Stream", key.audioGuid, {AssetType::Audio}, &registry,
-            [commitKey, keyIdx](const GUID& v) { commitKey("Edit Audio Stream", [keyIdx, v](CompositeTrack& t) { if (keyIdx < t.audioKeys.size()) t.audioKeys[keyIdx].audioGuid = v; }); },
+            [commitItem, onKey](const GUID& v)
+            { commitItem("Edit Audio Stream", onKey([v](CompositeAudioKey& k) { k.audioGuid = v; })); },
             "Audio asset played by this key.");
         AddTimelineInspectorText(keySection, "Name", key.name,
-            [commitKey, keyIdx](const std::string& v) { commitKey("Edit Audio Key Name", [keyIdx, v](CompositeTrack& t) { if (keyIdx < t.audioKeys.size()) t.audioKeys[keyIdx].name = v; }); },
+            [commitItem, onKey](const std::string& v)
+            { commitItem("Edit Audio Key Name", onKey([v](CompositeAudioKey& k) { k.name = v; })); },
             "Display name for this audio key.");
-        addKeyFloat(keySection,
+        addItemFloat(keySection,
                     "Time",
                     key.time,
                     "Edit Audio Key Time",
-                    [keyIdx](CompositeTrack& t, float v)
-                    {
-                        if (keyIdx < t.audioKeys.size())
-                            t.audioKeys[keyIdx].time = std::max(0.0f, v);
-                    },
+                    onKey([](CompositeAudioKey& k, float v) { k.time = std::max(0.0f, v); }),
                     0.0f,
                     "Key time in seconds.");
-        addKeyFloat(keySection,
+        addItemFloat(keySection,
                     "Start Offset",
                     key.startOffset,
                     "Edit Audio Start Offset",
-                    [keyIdx](CompositeTrack& t, float v)
-                    {
-                        if (keyIdx < t.audioKeys.size())
-                            t.audioKeys[keyIdx].startOffset = std::max(0.0f, v);
-                    },
+                    onKey([](CompositeAudioKey& k, float v) { k.startOffset = std::max(0.0f, v); }),
                     0.0f,
                     "Offset into the audio stream where playback begins.");
-        addKeyFloat(keySection,
+        addItemFloat(keySection,
                     "End Offset",
                     key.endOffset,
                     "Edit Audio End Offset",
-                    [keyIdx](CompositeTrack& t, float v)
-                    {
-                        if (keyIdx < t.audioKeys.size())
-                            t.audioKeys[keyIdx].endOffset = std::max(0.0f, v);
-                    },
+                    onKey([](CompositeAudioKey& k, float v) { k.endOffset = std::max(0.0f, v); }),
                     0.0f,
                     "Offset into the audio stream where playback stops.");
-        addKeyFloat(keySection,
+        addItemFloat(keySection,
                     "Volume dB",
                     key.volumeDb,
                     "Edit Audio Volume",
-                    [keyIdx](CompositeTrack& t, float v)
-                    {
-                        if (keyIdx < t.audioKeys.size())
-                            t.audioKeys[keyIdx].volumeDb = v;
-                    },
+                    onKey([](CompositeAudioKey& k, float v) { k.volumeDb = v; }),
                     0.0f,
                     "Playback gain for this audio key in decibels.");
-        addKeyFloat(keySection,
+        addItemFloat(keySection,
                     "Pitch",
                     key.pitchScale,
                     "Edit Audio Pitch",
-                    [keyIdx](CompositeTrack& t, float v)
-                    {
-                        if (keyIdx < t.audioKeys.size())
-                            t.audioKeys[keyIdx].pitchScale = std::max(0.01f, v);
-                    },
+                    onKey([](CompositeAudioKey& k, float v) { k.pitchScale = std::max(0.01f, v); }),
                     1.0f,
                     "Pitch multiplier for this audio key.",
                     0.01f);
@@ -2855,33 +2668,29 @@ void AnimationWindowPanel::BuildTimelineInspector(UIElement* parent)
     if (CompositeTrackTypeUsesAnimationKeys(track.type) && m_SelectedTimelineKey < track.animationKeys.size())
     {
         CompositeAnimationKey& key = track.animationKeys[m_SelectedTimelineKey];
-        const size_t keyIdx = m_SelectedTimelineKey;
+        m_TimelineInspectorItemId = key.id;
+        const auto onKey = [keyId = key.id](auto setter)
+        { return EditOfItem(&CompositeTrack::animationKeys, keyId, std::move(setter)); };
         AddTimelineInspectorAsset(keySection, "Animation", key.animationGuid, {AssetType::Animation, AssetType::Timeline}, &registry,
-            [commitKey, keyIdx](const GUID& v) { commitKey("Edit Animation Key Asset", [keyIdx, v](CompositeTrack& t) { if (keyIdx < t.animationKeys.size()) t.animationKeys[keyIdx].animationGuid = v; }); },
+            [commitItem, onKey](const GUID& v)
+            { commitItem("Edit Animation Key Asset", onKey([v](CompositeAnimationKey& k) { k.animationGuid = v; })); },
             "Animation or timeline asset triggered by this key.");
         AddTimelineInspectorText(keySection, "Name", key.animationName,
-            [commitKey, keyIdx](const std::string& v) { commitKey("Edit Animation Key Name", [keyIdx, v](CompositeTrack& t) { if (keyIdx < t.animationKeys.size()) t.animationKeys[keyIdx].animationName = v; }); },
+            [commitItem, onKey](const std::string& v)
+            { commitItem("Edit Animation Key Name", onKey([v](CompositeAnimationKey& k) { k.animationName = v; })); },
             "Named animation to play from the assigned asset.");
-        addKeyFloat(keySection,
+        addItemFloat(keySection,
                     "Time",
                     key.time,
                     "Edit Animation Key Time",
-                    [keyIdx](CompositeTrack& t, float v)
-                    {
-                        if (keyIdx < t.animationKeys.size())
-                            t.animationKeys[keyIdx].time = std::max(0.0f, v);
-                    },
+                    onKey([](CompositeAnimationKey& k, float v) { k.time = std::max(0.0f, v); }),
                     0.0f,
                     "Key time in seconds.");
-        addKeyFloat(keySection,
+        addItemFloat(keySection,
                     "Speed",
                     key.speedScale,
                     "Edit Animation Key Speed",
-                    [keyIdx](CompositeTrack& t, float v)
-                    {
-                        if (keyIdx < t.animationKeys.size())
-                            t.animationKeys[keyIdx].speedScale = std::max(0.0f, v);
-                    },
+                    onKey([](CompositeAnimationKey& k, float v) { k.speedScale = std::max(0.0f, v); }),
                     1.0f,
                     "Playback speed multiplier for this animation key.");
     }
@@ -3086,68 +2895,36 @@ void AnimationWindowPanel::SetTangentTypeOnSelectedKeys(AnimTangentType type)
     if (targets.empty())
         return;
 
-    // Check whether any targeted key sits on a non-CubicSpline channel that needs upgrading.
-    const auto& channels = m_CurrentClipAsset->GetChannels();
-    const bool needsSpline = type != AnimTangentType::Linear &&
-        std::any_of(targets.begin(), targets.end(), [&](const std::pair<size_t, float>& p)
-        {
-            return p.first < channels.size() && channels[p.first].interp != AnimInterp::CubicSpline;
-        });
-    const bool isGltfSource = [&]
+    (void)ExecuteClipEditWithUndo("Set Tangent Type", [this, targets, type]()
     {
-        const std::string ext = m_CurrentClipPath.extension().string();
-        return ext == ".gltf" || ext == ".glb";
-    }();
-
-    auto applyEdit = [this, targets, type]()
-    {
-        (void)ExecuteClipEditWithUndo("Set Tangent Type", [this, targets, type]()
+        bool changed = false;
+        FastHashSet<size_t> affectedChannels;
+        for (const auto& [chIdx, t] : targets)
         {
-            bool changed = false;
-            FastHashSet<size_t> affectedChannels;
-            for (const auto& [chIdx, t] : targets)
+            const auto& chs = m_CurrentClipAsset->GetChannels();
+            if (chIdx >= chs.size()) continue;
+            if (chs[chIdx].interp != AnimInterp::CubicSpline)
             {
-                const auto& chs = m_CurrentClipAsset->GetChannels();
-                if (chIdx >= chs.size()) continue;
-                if (chs[chIdx].interp != AnimInterp::CubicSpline)
+                if (type == AnimTangentType::Linear)
                 {
-                    if (type == AnimTangentType::Linear)
-                    {
-                        // Store as per-key segment override — no channel upgrade needed.
-                        changed |= m_CurrentClipAsset->SetKeyframeSegmentInterp(chIdx, t, AnimInterp::Linear);
-                        continue;
-                    }
-                    m_CurrentClipAsset->SetChannelInterpolation(chIdx, AnimInterp::CubicSpline);
+                    // Store as per-key segment override — no channel upgrade needed.
+                    changed |= m_CurrentClipAsset->SetKeyframeSegmentInterp(chIdx, t, AnimInterp::Linear);
+                    continue;
                 }
-                const uint32 compCount = AnimChannelComponentCount(chs[chIdx]);
-                for (uint32 c = 0; c < compCount; ++c)
-                {
-                    changed |= m_CurrentClipAsset->SetKeyframeTangentType(chIdx, t, c, true,  type);
-                    changed |= m_CurrentClipAsset->SetKeyframeTangentType(chIdx, t, c, false, type);
-                }
-                affectedChannels.insert(chIdx);
+                m_CurrentClipAsset->SetChannelInterpolation(chIdx, AnimInterp::CubicSpline);
             }
-            for (size_t ch : affectedChannels)
-                RecomputeAutoTangents(ch);
-            return changed;
-        });
-    };
-
-    if (needsSpline && isGltfSource && m_GltfInterpWarningModal)
-    {
-        m_GltfInterpWarningModal->SetOnConfirm([applyEdit]() { applyEdit(); });
-        m_GltfInterpWarningModal->SetOnCancel({});
-        m_GltfInterpWarningModal->Show(
-            "glTF Interpolation Warning",
-            "glTF does not support per-key interpolation. Applying a spline tangent type will\n"
-            "upgrade the entire channel to Cubic Spline, which cannot be round-tripped back\n"
-            "to glTF. Save as .anim to preserve this change.",
-            "Apply Anyway");
-    }
-    else
-    {
-        applyEdit();
-    }
+            const uint32 compCount = AnimChannelComponentCount(chs[chIdx]);
+            for (uint32 c = 0; c < compCount; ++c)
+            {
+                changed |= m_CurrentClipAsset->SetKeyframeTangentType(chIdx, t, c, true,  type);
+                changed |= m_CurrentClipAsset->SetKeyframeTangentType(chIdx, t, c, false, type);
+            }
+            affectedChannels.insert(chIdx);
+        }
+        for (size_t ch : affectedChannels)
+            RecomputeAutoTangents(ch);
+        return changed;
+    });
 }
 
 void AnimationWindowPanel::OnEvent(UIEvent& e)
@@ -3167,7 +2944,7 @@ void AnimationWindowPanel::OnEvent(UIEvent& e)
         Editor::MatchesCatalogShortcut("Animation", "Save Clip", e.Key, e.Mods) &&
         UI::FocusIsInside(*this))
     {
-        (void)SaveCurrentClip();
+        SaveShownFile();
         // The default chord shares Cmd/Ctrl+Shift+S with the app's Save Scene
         // As; handling it here is what keeps that binding from also firing.
         // Focus is what earns that: the key is offered to a merely-hovered
@@ -3223,28 +3000,7 @@ void AnimationWindowPanel::OnEvent(UIEvent& e)
     if (e.Id == kEventKeyDown && Input::IsPrimaryShortcutModifier(e.Mods) &&
         !(e.Mods & Input::kModShift) && e.Key == Input::kKeyCode_V)
     {
-        if (!m_KeyClipboard.empty() && m_CurrentClipAsset)
-        {
-            const float t = m_TimelineState.currentTime;
-            float anchor = std::numeric_limits<float>::infinity();
-            for (const auto& item : m_KeyClipboard) anchor = std::min(anchor, item.Keyframe.time);
-            if (std::isfinite(anchor))
-            {
-                (void)ExecuteClipEditWithUndo("Paste Animation Keys",
-                    [this, anchor, t]()
-                    {
-                        bool changed = false;
-                        for (const auto& item : m_KeyClipboard)
-                        {
-                            AnimKeyframe keyCopy = item.Keyframe;
-                            keyCopy.time = t + (item.Keyframe.time - anchor);
-                            if (m_CurrentClipAsset->AddKeyframeWithData(static_cast<size_t>(item.Channel), keyCopy))
-                                changed = true;
-                        }
-                        return changed;
-                    });
-            }
-        }
+        PasteKeysAtPlayhead();
         e.Stop();
         return;
     }
@@ -3337,26 +3093,7 @@ void AnimationWindowPanel::OnEvent(UIEvent& e)
         }
         if (Editor::MatchesCatalogShortcut("Animation", "Add Marker", e.Key, e.Mods))
         {
-            (void)ExecutePanelEditWithUndo("Add Animation Marker",
-                                           [this]()
-                                           {
-                                               const float t = std::round(m_TimelineState.currentTime * m_TimelineState.fps) / m_TimelineState.fps;
-            m_MarkerTimes.push_back(t);
-            if (!m_MarkersElement)
-            {
-                UIElement* markersEl = FindById("AnimationWindowTimelineMarkers"_sid);
-                m_MarkersElement = markersEl ? dynamic_cast<TimelineMarkersElement*>(markersEl) : nullptr;
-                if (m_MarkersElement)
-                {
-                    m_MarkersElement->SetTimeRange(m_TimelineState.viewStart, m_TimelineState.viewEnd);
-                    WireMarkersElementCallbacks();
-                }
-            }
-                                               if (m_MarkersElement)
-                m_MarkersElement->SetMarkerTimes(m_MarkerTimes);
-                                               return true;
-                                           },
-                                           false);
+            AddMarkerAtPlayhead();
             e.Stop();
             return;
         }
@@ -3414,7 +3151,7 @@ void AnimationWindowPanel::OnEvent(UIEvent& e)
 
         if (e.Key == Input::kKeyCode_Escape && m_CurveOptionsMode != CurveOptionsMode::None)
         {
-            ExitCurveOptionsMode(false);
+            EndCurveOptions(CurveOptionsEnd::Restore);
             e.Stop();
             return;
         }
@@ -3493,41 +3230,9 @@ void AnimationWindowPanel::OnEvent(UIEvent& e)
         m_CurvesGraphView && m_CurrentClip && m_CurrentClipAsset &&
         (e.Key == Input::kKeyCode_Left || e.Key == Input::kKeyCode_Right))
     {
-        const auto& selRef = m_CurvesGraphView->GetSelectedKeyframes();
-        if (!selRef.empty())
+        if (!m_CurvesGraphView->GetSelectedKeyframes().empty())
         {
-            std::vector<CurvesGraphView::SelectedKey> keys(selRef.begin(), selRef.end());
-            const bool isForward = (e.Key == Input::kKeyCode_Right);
-            const float frameDelta = (isForward ? 1.0f : -1.0f) / m_TimelineState.fps;
-
-            if (!EnsureEditableClip() || !m_CurrentClipAsset) { e.Stop(); return; }
-
-            // Process in order that avoids key-time collisions.
-            std::sort(keys.begin(), keys.end(), [isForward](const auto& a, const auto& b) {
-                return isForward ? a.KeyTime > b.KeyTime : a.KeyTime < b.KeyTime;
-            });
-            (void)ExecuteClipEditWithUndo("Nudge Keyframe Time",
-                [this, keys, frameDelta]() -> bool {
-                    bool changed = false;
-                    for (const auto& sk : keys)
-                    {
-                        if (sk.Channel < 0) continue;
-                        const float newT = std::max(0.0f, sk.KeyTime + frameDelta);
-                        if (m_CurrentClipAsset->SetKeyframeTime(static_cast<size_t>(sk.Channel), sk.KeyTime, newT))
-                        {
-                            RecomputeAutoTangents(static_cast<size_t>(sk.Channel));
-                            changed = true;
-                        }
-                    }
-                    return changed;
-                });
-            if (m_CurvesGraphView)
-            {
-                m_CurvesGraphView->ClearSelection();
-                for (const auto& sk : keys)
-                    if (sk.Channel >= 0)
-                        m_CurvesGraphView->SelectKeyAtTime(sk.Channel, std::max(0.0f, sk.KeyTime + frameDelta));
-            }
+            NudgeSelectedKeys((e.Key == Input::kKeyCode_Right ? 1.0f : -1.0f) / m_TimelineState.fps);
             e.Stop();
             return;
         }
@@ -3762,6 +3467,14 @@ void AnimationWindowPanel::SeedSessionFromSettings()
         if (m_PropertiesTree)
             m_PropertiesTree->RefreshFromProvider();
     });
+    m_KeyboardLayoutChanged = Platform::KeyboardLayoutChanged().Subscribe([this] { UpdateTooltips(); });
+    // The order of the toolbar names the gaps that the user added, and only the panel makes them.
+    m_PreferencesRepaired = Editor::SubscribePreferencesRepaired(
+        [this]
+        {
+            RestoreToolbarLayoutFromPrefs();
+            SetupToolbarDragDrop();
+        });
 }
 
 void AnimationWindowPanel::BindLayoutElements()
@@ -3791,8 +3504,8 @@ void AnimationWindowPanel::ResolveElementPointers()
     m_SequencerSidebar = FindById("AnimationWindowSequencerSidebar"_sid);
     m_StatsBar = FindById("AnimationWindowStatsBar"_sid);
     if (!m_StatsBar && m_Toolbar) m_StatsBar = m_Toolbar->FindById("AnimationWindowStatsBar"_sid);
-    m_StatsTimeField = dynamic_cast<TextField*>(FindById("AnimationWindowStatsTime"_sid));
-    m_StatsValueField = dynamic_cast<TextField*>(FindById("AnimationWindowStatsValue"_sid));
+    m_StatsTimeField = dynamic_cast<FloatField*>(FindById("AnimationWindowStatsTime"_sid));
+    m_StatsValueField = dynamic_cast<FloatField*>(FindById("AnimationWindowStatsValue"_sid));
     // The T: and V: drag labels carry no id; find them by text.
     m_StatsTimeLabel = nullptr;
     m_StatsValueLabel = nullptr;
@@ -3977,6 +3690,7 @@ void AnimationWindowPanel::ConfigureElements()
         {
             if (m_SuppressSelectionUndo) return;
 
+            EndKeyNumberEdit();
             const SelectionSnapshot before = CaptureSelectionSnapshot();
 
             // Tree selection sets the editable scope — drop any dopesheet key selection
@@ -4066,45 +3780,11 @@ void AnimationWindowPanel::ConfigureElements()
                             default: break;
                         }
 
-                        // Pre/Post-Infinity extrapolation
-                        {
-                            const bool isPre  = (cmd >= kCmdPreInfConstant  && cmd <= kCmdPreInfOscillate);
-                            const bool isPost = (cmd >= kCmdPostInfConstant && cmd <= kCmdPostInfOscillate);
-                            if (isPre || isPost)
-                            {
-                                const auto infMode = static_cast<AnimExtrapolation>(isPre
-                                    ? (cmd - kCmdPreInfConstant)
-                                    : (cmd - kCmdPostInfConstant));
-                                const auto bindingIt = m_ChannelBindings.find(m_ContextMenuTreeId);
-                                if (bindingIt == m_ChannelBindings.end()) return;
-                                const int channelIndex = bindingIt->second.first;
-                                if (!EnsureEditableClip() || !m_CurrentClipAsset) return;
-                                const size_t chIdx = static_cast<size_t>(channelIndex);
-                                const AnimExtrapolation existingPre  = (chIdx < m_CurrentClip->GetChannels().size())
-                                    ? m_CurrentClip->GetChannels()[chIdx].preInfinity  : AnimExtrapolation::Constant;
-                                const AnimExtrapolation existingPost = (chIdx < m_CurrentClip->GetChannels().size())
-                                    ? m_CurrentClip->GetChannels()[chIdx].postInfinity : AnimExtrapolation::Constant;
-                                (void)ExecuteClipEditWithUndo(
-                                    isPre ? "Set Pre-Infinity" : "Set Post-Infinity",
-                                    [this, chIdx, isPre, infMode, existingPre, existingPost]()
-                                    {
-                                        m_CurrentClipAsset->SetChannelExtrapolation(
-                                            chIdx,
-                                            isPre ? infMode : existingPre,
-                                            isPre ? existingPost : infMode);
-                                        return true;
-                                    });
-                                return;
-                            }
-                        }
-
                         if (cmd != kCmdAnimationResampleBakedToCurve)
                             return;
                         if (!CanResampleBakedChannelAtTreeId(m_ContextMenuTreeId))
                             return;
 
-                        // Resolve channel before EnsureEditableClip(): that path calls RefreshPropertyTree() and
-                        // replaces TreeIds, so m_ContextMenuTreeId would no longer match m_ChannelBindings.
                         const auto bindingIt = m_ChannelBindings.find(m_ContextMenuTreeId);
                         if (bindingIt == m_ChannelBindings.end())
                             return;
@@ -4130,23 +3810,6 @@ void AnimationWindowPanel::ConfigureElements()
                             st.Enabled = CanResampleBakedChannelAtTreeId(m_ContextMenuTreeId);
                             st.Checked = false;
                         }
-                        const bool isPre  = (cmdId >= kCmdPreInfConstant  && cmdId <= kCmdPreInfOscillate);
-                        const bool isPost = (cmdId >= kCmdPostInfConstant && cmdId <= kCmdPostInfOscillate);
-                        if ((isPre || isPost) && m_CurrentClip)
-                        {
-                            const auto bindingIt = m_ChannelBindings.find(m_ContextMenuTreeId);
-                            if (bindingIt != m_ChannelBindings.end())
-                            {
-                                const size_t chIdx = static_cast<size_t>(bindingIt->second.first);
-                                if (chIdx < m_CurrentClip->GetChannels().size())
-                                {
-                                    const AnimChannel& ch = m_CurrentClip->GetChannels()[chIdx];
-                                    const auto mode = isPre ? ch.preInfinity : ch.postInfinity;
-                                    const uint32_t base = isPre ? kCmdPreInfConstant : kCmdPostInfConstant;
-                                    st.Checked = (cmdId == base + static_cast<uint32_t>(mode));
-                                }
-                            }
-                        }
                         return st;
                     });
             }
@@ -4163,23 +3826,11 @@ void AnimationWindowPanel::ConfigureElements()
                        (currentTag == tag ? MenuItemFlag_Checked : MenuItemFlag_None);
             };
             builder.AddItem("Color Tag", 0, MenuItemFlag_None, 0, EditorIcons::kColorPicker);
-            builder.AddItem("Pre-Infinity", 0, MenuItemFlag_None, 0, EditorIcons::kLoop);
-            builder.AddItem("Post-Infinity", 0, MenuItemFlag_None, 0, EditorIcons::kLoop);
             builder.AddItem("Color Tag/None",   kCmdAnimationColorTagNone,   tagFlag(0u), 0);
             builder.AddItem("Color Tag/Yellow", kCmdAnimationColorTagYellow, tagFlag(1u), 0);
             builder.AddItem("Color Tag/Red",    kCmdAnimationColorTagRed,    tagFlag(2u), 0);
             builder.AddItem("Color Tag/Green",  kCmdAnimationColorTagGreen,  tagFlag(3u), 0);
             builder.AddItem("Color Tag/Blue",   kCmdAnimationColorTagBlue,   tagFlag(4u), 0);
-            builder.AddItem("Pre-Infinity/Constant",     kCmdPreInfConstant,    MenuItemFlag_None, 0, EditorIcons::kSteppedCurve);
-            builder.AddItem("Pre-Infinity/Linear",       kCmdPreInfLinear,      MenuItemFlag_None, 0, EditorIcons::kLinearCurve);
-            builder.AddItem("Pre-Infinity/Cycle",        kCmdPreInfCycle,       MenuItemFlag_None, 0, EditorIcons::kLoop);
-            builder.AddItem("Pre-Infinity/Cycle+Offset", kCmdPreInfCycleOffset, MenuItemFlag_None, 0, EditorIcons::kLoop);
-            builder.AddItem("Pre-Infinity/Oscillate",    kCmdPreInfOscillate,   MenuItemFlag_None, 0, EditorIcons::kLoop);
-            builder.AddItem("Post-Infinity/Constant",     kCmdPostInfConstant,    MenuItemFlag_None, 0, EditorIcons::kSteppedCurve);
-            builder.AddItem("Post-Infinity/Linear",       kCmdPostInfLinear,      MenuItemFlag_None, 0, EditorIcons::kLinearCurve);
-            builder.AddItem("Post-Infinity/Cycle",        kCmdPostInfCycle,       MenuItemFlag_None, 0, EditorIcons::kLoop);
-            builder.AddItem("Post-Infinity/Cycle+Offset", kCmdPostInfCycleOffset, MenuItemFlag_None, 0, EditorIcons::kLoop);
-            builder.AddItem("Post-Infinity/Oscillate",    kCmdPostInfOscillate,   MenuItemFlag_None, 0, EditorIcons::kLoop);
             builder.Build(m_PropertiesTreeContextMenu.get());
             m_PropertiesTreeContextMenu->Show(m_Window, static_cast<int>(x), static_cast<int>(y));
         });
@@ -4229,8 +3880,11 @@ void AnimationWindowPanel::ConfigureElements()
     if (configureRangeStart)
     {
         m_RangeStartField->SetValue(static_cast<int>(std::round(m_TimelineState.rangeStart * m_TimelineState.fps)));
+        // A press on a field and Enter report the shown frame again. The range can end between two frames, so it stays then.
         auto applyRangeStartFrame = [this](const int& frame)
         {
+            if (frame == static_cast<int>(std::round(m_TimelineState.rangeStart * m_TimelineState.fps)))
+                return;
             const float newStart = static_cast<float>(std::max(0, frame)) / m_TimelineState.fps;
             const float minDuration = 1.0f / std::max(1.0f, m_TimelineState.fps);
             m_TimelineState.rangeStart =
@@ -4250,13 +3904,13 @@ void AnimationWindowPanel::ConfigureElements()
         m_RangeEndField->SetValue(static_cast<int>(std::round(m_TimelineState.rangeEnd * m_TimelineState.fps)));
         auto applyRangeEndFrame = [this](const int& frame)
         {
+            if (frame == static_cast<int>(std::round(m_TimelineState.rangeEnd * m_TimelineState.fps)))
+                return;
             const float minDuration = 1.0f / std::max(1.0f, m_TimelineState.fps);
             const float newDuration = static_cast<float>(std::max(1, frame)) / m_TimelineState.fps;
             const float fullEnd = std::max(m_TimelineState.fullStart + minDuration, m_TimelineState.fullEnd);
             m_TimelineState.rangeEnd =
                 std::clamp(newDuration, m_TimelineState.rangeStart + minDuration, fullEnd);
-            if (m_CurrentClipAsset)
-                m_CurrentClipAsset->SetDuration(m_TimelineState.rangeEnd);
             m_TimelineState.currentTime = std::clamp(m_TimelineState.currentTime,
                                                      m_TimelineState.rangeStart, m_TimelineState.rangeEnd);
             m_TimelineState.viewStart = m_TimelineState.rangeStart;
@@ -4279,10 +3933,7 @@ void AnimationWindowPanel::ConfigureElements()
 
     auto seekToTime = [this](float t)
     {
-        t = std::round(t * m_TimelineState.fps) / m_TimelineState.fps;
-        m_TimelineState.currentTime = std::clamp(t, m_TimelineState.viewStart, m_TimelineState.viewEnd);
-        UpdateTimelineRulerAndLabels();
-        UpdateCurrentFrameLabel();
+        MovePlayhead(std::round(t * m_TimelineState.fps) / m_TimelineState.fps);
     };
 
     if (configureDopeSheet)
@@ -4290,44 +3941,13 @@ void AnimationWindowPanel::ConfigureElements()
         m_DopeSheetView->SetTimeRange(m_TimelineState.viewStart, m_TimelineState.viewEnd);
         if (m_PropertiesTree) m_DopeSheetView->SetRowHeight(m_PropertiesTree->GetRowHeight());
         m_DopeSheetView->SetOnSeekToTime(seekToTime);
-        m_DopeSheetView->SetOnSeekBegin([this]()
-        {
-            if (!m_IsSeekActive)
-            {
-                m_IsSeekActive = true;
-                m_SeekBeforeTime = m_TimelineState.currentTime;
-            }
-        });
-        m_DopeSheetView->SetOnSeekEnd([this]()
-        {
-            if (m_IsSeekActive)
-            {
-                m_IsSeekActive = false;
-                const float afterTime = m_TimelineState.currentTime;
-                if (m_UndoRedo && afterTime != m_SeekBeforeTime)
-                {
-                    const float before = m_SeekBeforeTime;
-                    auto cmd = std::make_unique<AnimationSeekCommand>(before, afterTime,
-                        [this](float t)
-                        {
-                            m_TimelineState.currentTime = std::clamp(t, m_TimelineState.viewStart, m_TimelineState.viewEnd);
-                            UpdateTimelineRulerAndLabels();
-                            UpdateCurrentFrameLabel();
-                        });
-                    m_UndoRedo->CommitAlreadyApplied(std::move(cmd));
-                }
-            }
-        });
-        m_DopeSheetView->SetOnEditStarted([this]()
-        {
-            BeginClipUndoGesture("Move Animation Key");
-        });
-        m_DopeSheetView->SetOnEditFinished([this]()
-        {
-            CommitClipUndoGesture();
-        });
+        m_DopeSheetView->SetOnSeekBegin([this]() { BeginSeek(); });
+        m_DopeSheetView->SetOnSeekEnd([this]() { EndSeek(); });
+        m_DopeSheetView->SetOnEditStarted([this]() { StartKeyDrag("Move Animation Key"); });
+        m_DopeSheetView->SetOnEditFinished([this]() { EndKeyDrag(); });
         m_DopeSheetView->SetOnKeyframeSelected([this](int channel, int /*keyIndex*/, float /*time*/)
         {
+            EndKeyNumberEdit();
             m_SelectedChannel = channel;
             if (m_SelectedComponent > 2u && m_CurrentClip &&
                 static_cast<size_t>(channel) < m_CurrentClip->GetChannels().size() &&
@@ -4339,6 +3959,7 @@ void AnimationWindowPanel::ConfigureElements()
         });
         m_DopeSheetView->SetOnSelectionChanged([this]()
         {
+            EndKeyNumberEdit();
             if (!m_SuppressSelectionUndo && !m_DopeSheetView->IsBoxSelecting())
             {
                 const SelectionSnapshot before = m_LastSelectionSnapshot;
@@ -4368,25 +3989,18 @@ void AnimationWindowPanel::ConfigureElements()
         m_CurvesGraphView->SetOnSeekToTime(seekToTime);
         m_CurvesGraphView->SetOnEditStarted([this](CurvesGraphView::EditGesture gesture)
         {
-            // Ensure the clip is editable before the drag starts so that
-            // EnsureEditableClip() inside the per-frame edit callbacks is a
-            // no-op. If it ran mid-drag it would replace the clip pointer,
-            // triggering SetClip() which clears m_DragKeys while the drag
-            // loop is still iterating — causing an OOB vector access.
             EnsureEditableClip();
-            BeginClipUndoGesture(gesture == CurvesGraphView::EditGesture::Tangent
-                                     ? "Edit Animation Tangent"
-                                     : "Edit Animation Curve");
+            StartKeyDrag(gesture == CurvesGraphView::EditGesture::Tangent ? "Edit Animation Tangent" : "Edit Animation Curve");
         });
         m_CurvesGraphView->SetOnEditFinished([this](CurvesGraphView::EditGesture gesture)
         {
-            CommitClipUndoGesture();
-            if (gesture == CurvesGraphView::EditGesture::Retime ||
-                gesture == CurvesGraphView::EditGesture::Lattice)
-                UpdateStatsBar();
+            EndKeyDrag();
+            if (gesture != CurvesGraphView::EditGesture::Lattice)
+                m_CurvesGraphView->RefreshLattice();
         });
         m_CurvesGraphView->SetOnKeyframeSelected([this](int channel, int component, int /*keyIndex*/, float /*time*/)
         {
+            EndKeyNumberEdit();
             const SelectionSnapshot before = m_LastSelectionSnapshot;
             m_SelectedChannel = channel;
             m_SelectedComponent = static_cast<uint32>(std::max(component, 0));
@@ -4399,6 +4013,7 @@ void AnimationWindowPanel::ConfigureElements()
         });
         m_CurvesGraphView->SetOnSelectionChanged([this]()
         {
+            EndKeyNumberEdit();
             // Skip undo push during live box drag; push once when the box is committed on mouse-up.
             if (!m_SuppressSelectionUndo && !m_CurvesGraphView->IsBoxSelecting())
             {
@@ -4412,37 +4027,17 @@ void AnimationWindowPanel::ConfigureElements()
         });
         // Initialize button state after view is set up.
         UpdateInterpolationButtonState();
-        auto isChannelLocked = [this](int channel) -> bool
-        {
-            for (const auto& [treeId, binding] : m_ChannelBindings)
-            {
-                if (static_cast<int>(binding.first) == channel && m_LockedTreeIds.count(treeId))
-                    return true;
-            }
-            return false;
-        };
-
-        m_CurvesGraphView->SetOnKeyframeEdited([this, isChannelLocked](int channel, int component, float currentTime, float newTime, float newValue)
-        {
-            if (isChannelLocked(channel)) return;
-            if (!EnsureEditableClip() || !m_CurrentClipAsset)
-                return;
-            const size_t channelIndex = static_cast<size_t>(channel);
-            if (!m_CurrentClipAsset->SetKeyframeTime(channelIndex, currentTime, newTime))
-                return;
-            (void)m_CurrentClipAsset->SetKeyframeComponentValue(channelIndex, newTime, static_cast<uint32>(std::max(component, 0)), newValue);
-            RecomputeAutoTangents(channelIndex);
-            RefreshEditedClipState();
-            UpdateStatsBar();
-        });
-        m_CurvesGraphView->SetOnTangentEdited([this, isChannelLocked](int channel,
+        m_CurvesGraphView->SetIsChannelLocked([this](int channel) { return m_LockedChannels.contains(channel); });
+        m_CurvesGraphView->SetOnKeysDragged([this](uint32 component, const std::vector<Editor::DraggedKey>& keys)
+                                            { return DragKeys(component, keys); });
+        m_CurvesGraphView->SetOnTangentEdited([this](int channel,
                                                      int component,
                                                      float keyTime,
                                                      bool incoming,
                                                      float tangent,
                                                      float weight)
         {
-            if (isChannelLocked(channel)) return;
+            if (!m_KeyDrag) return;
             if (!EnsureEditableClip() || !m_CurrentClipAsset)
                 return;
 
@@ -4607,37 +4202,6 @@ void AnimationWindowPanel::ConfigureElements()
             ShowContextMenuKeepingFocus(m_KeyframeContextMenu.get(),
                                         static_cast<int>(screenX), static_cast<int>(screenY));
         });
-
-        m_CurvesGraphView->SetIsChannelLocked(isChannelLocked);
-        m_CurvesGraphView->SetOnRetimeApplied([this, isChannelLocked](const std::vector<CurvesGraphView::RetimeChange>& batch)
-        {
-            if (!m_CurrentClipAsset || batch.empty()) return;
-
-            // Batch is pre-sorted by CurvesGraphView so SetKeyframeTime walks
-            // in a direction that doesn't trample siblings mid-loop.
-            FastHashSet<size_t> touched;
-            touched.reserve(batch.size());
-            for (const auto& change : batch)
-            {
-                if (isChannelLocked(change.channel)) continue;
-                const size_t ch = static_cast<size_t>(change.channel);
-                if (m_CurrentClipAsset->SetKeyframeTime(ch, change.originalTime, change.newTime))
-                    touched.insert(ch);
-            }
-            // Recompute the tangents once for each touched channel.
-            for (size_t ch : touched)
-                RecomputeAutoTangents(ch);
-            if (!touched.empty())
-                RefreshEditedClipState();
-        });
-        m_CurvesGraphView->SetOnLatticeEdited([this](int channel, float keyTime, float newValue)
-        {
-            if (!m_CurrentClipAsset) return;
-            (void)m_CurrentClipAsset->SetKeyframeComponentValue(
-                static_cast<size_t>(channel), keyTime, m_SelectedComponent, newValue);
-            RecomputeAutoTangents(static_cast<size_t>(channel));
-            RefreshEditedClipState();
-        });
         m_CurvesGraphView->SetOnInsertKeyAt([this](int channel, float time)
         {
             if (!EnsureEditableClip() || !m_CurrentClipAsset) return;
@@ -4713,6 +4277,7 @@ void AnimationWindowPanel::ConfigureElements()
             if (clipIdx >= track.clips.size())
                 return false;
             CompositeClip duplicate = track.clips[clipIdx];
+            duplicate.id = GUID::Generate();
             duplicate.name += " Copy";
             const size_t insertIdx = clipIdx + 1;
             track.clips.insert(track.clips.begin() + static_cast<std::ptrdiff_t>(insertIdx), std::move(duplicate));
@@ -4723,10 +4288,8 @@ void AnimationWindowPanel::ConfigureElements()
                 m_TimeCompositeView->SetSelectedClip(trackIdx, insertIdx);
                 m_TimeCompositeView->MarkDirty(VisualDirty);
             }
-            m_TimelineDirty = true;
+            MarkChanged(AnimationFile::Timeline);
             UpdateTitle();
-            if (m_UnsavedIndicator)
-                m_UnsavedIndicator->RemoveClass("hidden");
             return true;
         });
         m_TimeCompositeView->SetOnClipDragStarted([this](size_t, size_t)
@@ -4800,10 +4363,8 @@ void AnimationWindowPanel::ConfigureElements()
                                                                 m_TimeCompositeView->MarkDirty(VisualDirty);
                                                             }
                                                             RefreshTimelineInspector();
-                                                            m_TimelineDirty = true;
+                                                            MarkChanged(AnimationFile::Timeline);
                                                             UpdateTitle();
-                                                            if (m_UnsavedIndicator)
-                                                                m_UnsavedIndicator->RemoveClass("hidden");
                                                             return;
                                                         }
                                                         (void)ExecutePanelEditWithUndo("Move Composite Clip",
@@ -4879,10 +4440,8 @@ void AnimationWindowPanel::ConfigureElements()
                     m_TimeCompositeView->MarkDirty(VisualDirty);
                 }
                 RefreshTimelineInspector();
-                m_TimelineDirty = true;
+                MarkChanged(AnimationFile::Timeline);
                 UpdateTitle();
-                if (m_UnsavedIndicator)
-                    m_UnsavedIndicator->RemoveClass("hidden");
                 return;
             }
             (void)ExecutePanelEditWithUndo("Resize Composite Clip",
@@ -4961,10 +4520,8 @@ void AnimationWindowPanel::ConfigureElements()
                     m_TimeCompositeView->MarkDirty(VisualDirty);
                 }
                 RefreshTimelineInspector();
-                m_TimelineDirty = true;
+                MarkChanged(AnimationFile::Timeline);
                 UpdateTitle();
-                if (m_UnsavedIndicator)
-                    m_UnsavedIndicator->RemoveClass("hidden");
                 return;
             }
             (void)ExecutePanelEditWithUndo("Resize Composite Clip Start",
@@ -4999,10 +4556,8 @@ void AnimationWindowPanel::ConfigureElements()
                     m_TimeCompositeView->MarkDirty(VisualDirty);
                 }
                 RefreshTimelineInspector();
-                m_TimelineDirty = true;
+                MarkChanged(AnimationFile::Timeline);
                 UpdateTitle();
-                if (m_UnsavedIndicator)
-                    m_UnsavedIndicator->RemoveClass("hidden");
                 return;
             }
             (void)ExecutePanelEditWithUndo("Set Composite Clip Fade In",
@@ -5037,10 +4592,8 @@ void AnimationWindowPanel::ConfigureElements()
                     m_TimeCompositeView->MarkDirty(VisualDirty);
                 }
                 RefreshTimelineInspector();
-                m_TimelineDirty = true;
+                MarkChanged(AnimationFile::Timeline);
                 UpdateTitle();
-                if (m_UnsavedIndicator)
-                    m_UnsavedIndicator->RemoveClass("hidden");
                 return;
             }
             (void)ExecutePanelEditWithUndo("Set Composite Clip Fade Out",
@@ -5062,7 +4615,7 @@ void AnimationWindowPanel::ConfigureElements()
             if (!m_Window || !m_CompositeModel || trackIdx >= m_CompositeModel->tracks.size())
                 return;
 
-            m_ContextMenuTimelineTrackIdx = trackIdx;
+            m_ContextMenuTrackId = m_CompositeModel->tracks[trackIdx].id;
             m_ContextMenuTimelineTime = std::max(0.0f, time);
             m_SelectedCompositeTrack = trackIdx;
             m_SelectedCompositeClip = static_cast<size_t>(-1);
@@ -5079,17 +4632,17 @@ void AnimationWindowPanel::ConfigureElements()
                 {
                     if (cmd == kCmdTimelineInsertKey)
                     {
-                        (void)InsertTimelineTrackKeyAt(m_ContextMenuTimelineTrackIdx, m_ContextMenuTimelineTime);
+                        (void)InsertTimelineTrackKeyAt(CompositeTrackNumber(m_ContextMenuTrackId), m_ContextMenuTimelineTime);
                     }
                     else if (cmd == kCmdTimelineInsertMarker)
                     {
-                        (void)InsertTimelineTrackMarkerAt(m_ContextMenuTimelineTrackIdx, m_ContextMenuTimelineTime);
+                        (void)InsertTimelineTrackMarkerAt(CompositeTrackNumber(m_ContextMenuTrackId), m_ContextMenuTimelineTime);
                     }
                     else if (cmd == kCmdTimelineOpenCurveEditor)
                     {
-                        if (m_CompositeModel && m_ContextMenuTimelineTrackIdx < m_CompositeModel->tracks.size())
+                        if (FindCompositeTrack(m_ContextMenuTrackId))
                         {
-                            m_SelectedCompositeTrack = m_ContextMenuTimelineTrackIdx;
+                            m_SelectedCompositeTrack = CompositeTrackNumber(m_ContextMenuTrackId);
                             m_SelectedCompositeClip = static_cast<size_t>(-1);
                             m_SelectedTimelineKeyTrack = static_cast<size_t>(-1);
                             m_SelectedTimelineKey = static_cast<size_t>(-1);
@@ -5109,10 +4662,11 @@ void AnimationWindowPanel::ConfigureElements()
                     {
                         (void)ExecutePanelEditWithUndo("Recompute Linked Media Offsets", [this]()
                         {
-                            if (!m_CompositeModel || m_ContextMenuTimelineTrackIdx >= m_CompositeModel->tracks.size())
+                            CompositeTrack* found = FindCompositeTrack(m_ContextMenuTrackId);
+                            if (!found)
                                 return false;
                             auto& tracks = m_CompositeModel->tracks;
-                            auto& audioTrack = tracks[m_ContextMenuTimelineTrackIdx];
+                            auto& audioTrack = *found;
                             if (audioTrack.type != CompositeTrackType::Audio)
                                 return false;
                             for (auto& audioClip : audioTrack.clips)
@@ -5354,6 +4908,7 @@ void AnimationWindowPanel::ConfigureElements()
         });
         m_TimeCompositeView->SetOnTrackKeySelected([this](size_t trackIdx, CompositeTrackType type, size_t keyIdx)
         {
+            EndTimelineNumberEdit();
             m_SelectedCompositeTrack = trackIdx;
             m_SelectedCompositeClip = static_cast<size_t>(-1);
             m_SelectedTimelineKeyTrack = trackIdx;
@@ -5519,10 +5074,8 @@ void AnimationWindowPanel::ConfigureElements()
                 {
                     RefreshSequencerSidebar();
                     RefreshTimelineInspector();
-                    m_TimelineDirty = true;
+                    MarkChanged(AnimationFile::Timeline);
                     UpdateTitle();
-                    if (m_UnsavedIndicator)
-                        m_UnsavedIndicator->RemoveClass("hidden");
                 }
                 return;
             }
@@ -5599,17 +5152,9 @@ void AnimationWindowPanel::ConfigureElements()
 
     if (configureDopeSheet)
     {
-        m_DopeSheetView->SetOnKeyframeTimeChanged([this](int channel, float currentTime, float newTime)
-                                                 {
-                                                     if (!EnsureEditableClip() || !m_CurrentClipAsset)
-                                                         return false;
-                                                     if (m_CurrentClipAsset->SetKeyframeTime(static_cast<size_t>(channel), currentTime, newTime))
-                                                     {
-                                                         RefreshEditedClipState();
-                                                         return true;
-                                                     }
-                                                     return false;
-                                                 });
+        m_DopeSheetView->SetIsChannelLocked([this](int channel) { return m_LockedChannels.contains(channel); });
+        m_DopeSheetView->SetOnKeysDragged([this](const std::vector<Editor::DraggedKey>& keys)
+                                          { return DragKeys(m_SelectedComponent, keys); });
     }
 
     if (configureLaneEditor)
@@ -5725,12 +5270,7 @@ void AnimationWindowPanel::ConfigureElements()
         RefreshLeftPane();
     }
 
-    auto onTimeChange = [this](float t)
-    {
-        m_TimelineState.currentTime = std::clamp(t, m_TimelineState.viewStart, m_TimelineState.viewEnd);
-        UpdateTimelineRulerAndLabels();
-        UpdateCurrentFrameLabel();
-    };
+    auto onTimeChange = [this](float t) { MovePlayhead(t); };
     auto onZoom = [this](float scrollY, float mouseX) { ApplyTimelineZoom(scrollY, mouseX); };
     auto onPan = [this](float deltaTimeSeconds)
     {
@@ -5761,34 +5301,8 @@ void AnimationWindowPanel::ConfigureElements()
         UpdateCurrentFrameLabel();
     };
 
-    auto onScrubBegin = [this]()
-    {
-        if (!m_IsSeekActive)
-        {
-            m_IsSeekActive = true;
-            m_SeekBeforeTime = m_TimelineState.currentTime;
-        }
-    };
-    auto onScrubEnd = [this]()
-    {
-        if (m_IsSeekActive)
-        {
-            m_IsSeekActive = false;
-            const float afterTime = m_TimelineState.currentTime;
-            if (m_UndoRedo && afterTime != m_SeekBeforeTime)
-            {
-                const float before = m_SeekBeforeTime;
-                auto cmd = std::make_unique<AnimationSeekCommand>(before, afterTime,
-                    [this](float t)
-                    {
-                        m_TimelineState.currentTime = std::clamp(t, m_TimelineState.viewStart, m_TimelineState.viewEnd);
-                        UpdateTimelineRulerAndLabels();
-                        UpdateCurrentFrameLabel();
-                    });
-                m_UndoRedo->CommitAlreadyApplied(std::move(cmd));
-            }
-        }
-    };
+    auto onScrubBegin = [this]() { BeginSeek(); };
+    auto onScrubEnd = [this]() { EndSeek(); };
 
     if (configureRuler)
     {
@@ -5829,7 +5343,7 @@ void AnimationWindowPanel::ConfigureElements()
             bool hasVideo = false;
             for (const auto& p : paths)
             {
-                const AssetType assetType = GetAssetTypeFromExtension(GetCompoundExtensionFromPath(p.string()));
+                const AssetType assetType = GetAssetTypeFromExtension(GetCompoundExtensionFromPath(PathToUtf8(p)));
                 if (assetType == AssetType::Video)
                 {
                     hasVideo = true;
@@ -5847,13 +5361,13 @@ void AnimationWindowPanel::ConfigureElements()
                     size_t insertAt = std::min(trackHint, m_CompositeModel->tracks.size());
                     for (const auto& p : paths)
                     {
-                        const AssetType assetType = GetAssetTypeFromExtension(GetCompoundExtensionFromPath(p.string()));
+                        const AssetType assetType = GetAssetTypeFromExtension(GetCompoundExtensionFromPath(PathToUtf8(p)));
                         CompositeTrackType trackType = CompositeTrackType::Animation;
                         if (assetType == AssetType::Audio)
                             trackType = CompositeTrackType::Audio;
                         else if (assetType == AssetType::Video)
                             trackType = CompositeTrackType::Video;
-                        const std::string stem = p.stem().string();
+                        const std::string stem = PathToUtf8(p.stem());
                         if (assetType == AssetType::Audio)
                         {
                             CompositeAudioKey key{};
@@ -5932,6 +5446,7 @@ void AnimationWindowPanel::ConfigureElements()
                             CompositeClip audioClip{};
                             audioClip.name = stem.empty() ? "Audio" : stem + " Audio";
                             audioClip.sourcePath = p;
+                            audioClip.assetType = AssetType::Audio;
                             audioClip.linkedMediaGroupGuid = linkedMediaGroupGuid;
                             audioClip.offsetOnTimeline = timeOffset;
                             audioClip.inTime = 0.0f;
@@ -6061,60 +5576,6 @@ void AnimationWindowPanel::ConfigureElements()
 
     SetupToolbarDragDrop();
     WireToolbarRightClickToggles();
-
-    // Create unsaved-changes modal (once). Attach to the UIManager root so the
-    // backdrop covers the full window, not just the animation panel.
-    if (!m_UnsavedChangesModal)
-    {
-        auto modal = std::make_unique<SaveSceneChangesModal>("animation");
-        m_UnsavedChangesModal = modal.get();
-        UIManager* ui = GetOwnerManager();
-        UIElement* uiRoot = ui ? ui->GetRootElement() : nullptr;
-        if (uiRoot)
-            uiRoot->AddChild(std::move(modal));
-        else
-            AddChild(std::move(modal)); // fallback
-
-        m_UnsavedChangesModal->SetOnSave([this]()
-        {
-            SaveCurrentClip();
-            if (!m_PendingOpenPath.empty())
-            {
-                const auto path = std::move(m_PendingOpenPath);
-                const uint32 idx = m_PendingOpenIndex;
-                m_PendingOpenPath.clear();
-                DoOpenAnimation(path, idx);
-            }
-        });
-        m_UnsavedChangesModal->SetOnDontSave([this]()
-        {
-            if (!m_PendingOpenPath.empty())
-            {
-                const auto path = std::move(m_PendingOpenPath);
-                const uint32 idx = m_PendingOpenIndex;
-                m_PendingOpenPath.clear();
-                DoOpenAnimation(path, idx);
-            }
-        });
-        m_UnsavedChangesModal->SetOnCancel([this]()
-        {
-            m_PendingOpenPath.clear();
-            // Restore dropdown to current selection so it doesn't show the cancelled choice.
-            RefreshClipDropdown();
-        });
-    }
-
-    if (!m_GltfInterpWarningModal)
-    {
-        auto modal = std::make_unique<ConfirmActionModal>();
-        m_GltfInterpWarningModal = modal.get();
-        UIManager* ui = GetOwnerManager();
-        UIElement* uiRoot = ui ? ui->GetRootElement() : nullptr;
-        if (uiRoot)
-            uiRoot->AddChild(std::move(modal));
-        else
-            AddChild(std::move(modal));
-    }
 
     // Create the overwrite confirmation modal (once; re-runnable guard via pointer check).
     if (!m_OverwriteConfirmModal)
@@ -6306,55 +5767,6 @@ uint32 GetComponentCountByPath(AnimPath path)
     return path == AnimPath::Rotation ? 4u : 3u;
 }
 
-// Single-component curve evaluator mirroring the runtime sampler (see EvalCubicHermite
-// in Engine/Source/Engine/Rendering/AnimationSampling.cpp). Operates directly on a
-// keyframe vector so the curve-reduction loop can simulate "what would playback look
-// like if we removed key K" without round-tripping through the asset.
-float EvalKeyframeCurveValue(const std::vector<AnimKeyframe>& keys,
-                             AnimPath path,
-                             AnimInterp baseInterp,
-                             uint32 component,
-                             float time)
-{
-    if (keys.empty()) return 0.0f;
-    if (keys.size() == 1 || time <= keys.front().time)
-        return GetKeyComponentByPath(keys.front(), path, component);
-    if (time >= keys.back().time)
-        return GetKeyComponentByPath(keys.back(), path, component);
-
-    size_t hi = 0;
-    while (hi < keys.size() && keys[hi].time < time) ++hi;
-    const size_t lo = (hi == 0) ? 0 : (hi - 1);
-    if (hi >= keys.size()) hi = keys.size() - 1;
-
-    const AnimKeyframe& k0 = keys[lo];
-    const AnimKeyframe& k1 = keys[hi];
-    const float dt = k1.time - k0.time;
-    if (dt <= 0.0f) return GetKeyComponentByPath(k0, path, component);
-
-    const float alpha = Math::Clamp01((time - k0.time) / dt);
-    const AnimInterp segInterp = k0.hasSegmentInterpOverride ? k0.segmentInterp : baseInterp;
-
-    const float v0 = GetKeyComponentByPath(k0, path, component);
-    const float v1 = GetKeyComponentByPath(k1, path, component);
-
-    if (segInterp == AnimInterp::Step)
-        return v0;
-    if (segInterp == AnimInterp::Linear)
-        return v0 + (v1 - v0) * alpha;
-
-    // CubicSpline — value-only Bezier with the standard [0.05, 0.49] weight clamp.
-    const float c0dt = dt * std::clamp(k0.outWeight[component], 0.05f, 0.49f);
-    const float c1dt = dt * std::clamp(k1.inWeight[component],  0.05f, 0.49f);
-    const float c0 = v0 + k0.outTangent[component] * c0dt;
-    const float c1 = v1 - k1.inTangent[component]  * c1dt;
-    const float u2 = alpha * alpha;
-    const float u3 = u2 * alpha;
-    const float inv = 1.0f - alpha;
-    const float inv2 = inv * inv;
-    const float inv3 = inv2 * inv;
-    return inv3 * v0 + 3.0f * inv2 * alpha * c0 + 3.0f * inv * u2 * c1 + u3 * v1;
-}
 } // namespace
 
 void AnimationWindowPanel::RestoreToolbarGapsFromPrefs()
@@ -6704,6 +6116,25 @@ void AnimationWindowPanel::WireToolbarRightClickToggles()
     });
 }
 
+void AnimationWindowPanel::AddMarkerAtPlayhead()
+{
+    // A marker belongs to the open clip, and a window that shows a timeline or a clip set shows no clip.
+    if (!m_CurrentClip || ShownFile() != AnimationFile::Clip)
+        return;
+
+    (void)ExecutePanelEditWithUndo("Add Animation Marker",
+                                   [this]()
+                                   {
+                                       m_MarkerTimes.push_back(std::round(m_TimelineState.currentTime * m_TimelineState.fps) /
+                                                               m_TimelineState.fps);
+                                       std::ranges::sort(m_MarkerTimes);
+                                       if (m_MarkersElement)
+                                           m_MarkersElement->SetMarkerTimes(m_MarkerTimes);
+                                       return true;
+                                   },
+                                   false);
+}
+
 void AnimationWindowPanel::WireMarkersElementCallbacks()
 {
     if (!m_MarkersElement)
@@ -6749,102 +6180,11 @@ void AnimationWindowPanel::WireAnimationControls()
 {
     if (auto* newBtn = dynamic_cast<Button*>(FindUnwired("AnimationWindowNewAnimation"_sid)))
     {
-        newBtn->RegisterEventHandler(kEventButtonClick, [this](UIEvent&)
-                          {
-                              // Dispatch by active view, mirroring the Open button:
-                              //   TimeComposite → new .timeline   (composite multi-track)
-                              //   ClipEditor    → new .clipset    (lane-based clip arrangement)
-                              //   DopeSheet / Curves → new .anim  (animation clip)
-                              auto& am = EngineCore::GetInstance().GetAssetManager();
-                              const std::filesystem::path assets = am.GetAssetRoot() / "Assets";
-
-                              if (m_ActiveView == ActiveView::TimeComposite)
-                              {
-                                  std::filesystem::path savePath = Platform::SaveFile(
-                                      assets / "NewTimeline.timeline", "Timeline", "*.timeline");
-                                  if (savePath.empty()) return;
-                                  if (savePath.extension() != ".timeline")
-                                      savePath += ".timeline";
-                                  CreateNewTimelineAtPath(savePath);
-                                  return;
-                              }
-                              if (m_ActiveView == ActiveView::ClipEditor)
-                              {
-                                  std::filesystem::path savePath = Platform::SaveFile(
-                                      assets / "NewClipSet.clipset", "Clip Set", "*.clipset");
-                                  if (savePath.empty()) return;
-                                  if (savePath.extension() != ".clipset")
-                                      savePath += ".clipset";
-                                  CreateNewClipSetAtPath(savePath);
-                                  return;
-                              }
-
-                              std::filesystem::path savePath = Platform::SaveFile(
-                                  assets / "NewAnimation.anim", "Animation Asset", "*.anim");
-                              if (savePath.empty()) return;
-                              if (savePath.extension() != ".anim")
-                                  savePath += ".anim";
-                              CreateNewAnimationAtPath(savePath);
-                          });
+        newBtn->RegisterEventHandler(kEventButtonClick, [this](UIEvent&) { CreateNewFile(ShownFile()); });
     }
     if (auto* saveBtn = dynamic_cast<Button*>(FindUnwired("AnimationWindowSave"_sid)))
     {
-        saveBtn->RegisterEventHandler(kEventButtonClick, [this](UIEvent&)
-                            {
-                                auto& am = EngineCore::GetInstance().GetAssetManager();
-                                const std::filesystem::path assets = am.GetAssetRoot() / "Assets";
-
-                                if (m_ActiveView == ActiveView::TimeComposite)
-                                {
-                                    if (m_CurrentTimelinePath.empty())
-                                    {
-                                        std::filesystem::path savePath = Platform::SaveFile(
-                                            assets / "NewTimeline.timeline", "Timeline", "*.timeline");
-                                        if (savePath.empty()) return;
-                                        if (savePath.extension() != ".timeline")
-                                            savePath += ".timeline";
-                                        CreateNewTimelineAtPath(savePath);
-                                        return;
-                                    }
-                                    (void)SaveCurrentTimeline();
-                                    return;
-                                }
-
-                                if (m_ActiveView == ActiveView::ClipEditor)
-                                {
-                                    if (!m_CurrentClipSetAsset)
-                                    {
-                                        std::filesystem::path savePath = Platform::SaveFile(
-                                            assets / "NewClipSet.clipset", "Clip Set", "*.clipset");
-                                        if (savePath.empty()) return;
-                                        if (savePath.extension() != ".clipset")
-                                            savePath += ".clipset";
-                                        CreateNewClipSetAtPath(savePath);
-                                        return;
-                                    }
-                                    (void)SaveCurrentClipSet();
-                                    return;
-                                }
-
-                                if (!m_CurrentClipAsset)
-                                {
-                                    // No clip loaded - trigger "create new" flow same as + button
-                                    std::filesystem::path initialPath = assets / "NewAnimation.anim";
-                                    std::filesystem::path savePath = Platform::SaveFile(
-                                        initialPath,
-                                        "Animation Asset",
-                                        "*.anim");
-                                    if (savePath.empty()) return;
-
-                                    if (savePath.extension() != ".anim")
-                                        savePath += ".anim";
-
-                                    // Native save dialog already confirmed overwrite if file exists
-                                    CreateNewAnimationAtPath(savePath);
-                                    return;
-                                }
-                                (void)SaveCurrentClip();
-                          });
+        saveBtn->RegisterEventHandler(kEventButtonClick, [this](UIEvent&) { SaveShownFile(); });
     }
     if (auto* animMenuBtn = dynamic_cast<Button*>(FindUnwired("AnimationWindowAnimationMenu"_sid)))
     {
@@ -6943,8 +6283,6 @@ void AnimationWindowPanel::WireAnimationControls()
                 kCmdRemove
             };
             const std::filesystem::path inspectPath = GetCurrentMenuAnimationAssetPath();
-            std::error_code ec;
-            const bool hasAssetFile = !inspectPath.empty() && std::filesystem::is_regular_file(inspectPath, ec);
             m_AnimationMenuContextMenu->Clear();
             m_AnimationMenuContextMenu->AddItem(0, "New...", kCmdNew);
             m_AnimationMenuContextMenu->SetItemIcon(kCmdNew, EditorIcons::kPlus);
@@ -6976,9 +6314,16 @@ void AnimationWindowPanel::WireAnimationControls()
             m_AnimationMenuContextMenu->AddItem(0, "Manage Animations...", kCmdManage);
             m_AnimationMenuContextMenu->SetItemIcon(kCmdManage, EditorIcons::kSettings);
             m_AnimationMenuContextMenu->AddSeparator(0);
-            m_AnimationMenuContextMenu->AddItem(0, "Duplicate...", kCmdDuplicate, hasAssetFile ? MenuItemFlag_None : MenuItemFlag_Disabled);
+            const auto addFileCommand = [this](const char* text, int id, FileCommand command)
+            {
+                const std::string refusal = DescribeFileCommandRefusal(command);
+                m_AnimationMenuContextMenu->AddItem(0, text, id,
+                                                    refusal.empty() ? MenuItemFlag_None : MenuItemFlag_Disabled);
+                m_AnimationMenuContextMenu->SetItemTooltip(id, refusal);
+            };
+            addFileCommand("Duplicate...", kCmdDuplicate, FileCommand::Duplicate);
             m_AnimationMenuContextMenu->SetItemIcon(kCmdDuplicate, EditorIcons::kCopy);
-            m_AnimationMenuContextMenu->AddItem(0, "Rename...", kCmdRename, hasAssetFile ? MenuItemFlag_None : MenuItemFlag_Disabled);
+            addFileCommand("Rename...", kCmdRename, FileCommand::Rename);
             m_AnimationMenuContextMenu->SetItemIcon(kCmdRename, EditorIcons::kBrush);
             m_AnimationMenuContextMenu->AddItem(0, "Edit Transitions...", kCmdTransitions);
             m_AnimationMenuContextMenu->SetItemIcon(kCmdTransitions, EditorIcons::kBrush);
@@ -6986,7 +6331,7 @@ void AnimationWindowPanel::WireAnimationControls()
                                                 (!inspectPath.empty() && m_OnRevealInAssetsPanel) ? MenuItemFlag_None : MenuItemFlag_Disabled);
             m_AnimationMenuContextMenu->SetItemIcon(kCmdOpenInspector, EditorIcons::kFolderOpen);
             m_AnimationMenuContextMenu->AddSeparator(0);
-            m_AnimationMenuContextMenu->AddItem(0, "Remove", kCmdRemove, hasAssetFile ? MenuItemFlag_None : MenuItemFlag_Disabled);
+            addFileCommand("Remove", kCmdRemove, FileCommand::Remove);
             m_AnimationMenuContextMenu->SetItemIcon(kCmdRemove, EditorIcons::kTrash);
             const float x = animMenuBtn->GetLayoutX();
             const float y = animMenuBtn->GetLayoutY() + animMenuBtn->GetLayoutHeight();
@@ -7413,29 +6758,6 @@ void AnimationWindowPanel::WireAnimationControls()
             });
     };
 
-    // Helper: extract per-component value from a keyframe.
-    auto keyCompValue = [](const AnimKeyframe& key, AnimPath path, uint32 comp) -> float
-    {
-        if (path == AnimPath::Translation) return comp < 3u ? key.translation[comp] : 0.0f;
-        if (path == AnimPath::Rotation)   return comp < 4u ? key.rotation[comp]    : 0.0f;
-        return comp < 3u ? key.scale[comp] : 0.0f;
-    };
-
-    // Helper: push time+value bounds of a keyframe into running min/max.
-    auto accumKey = [keyCompValue](const AnimKeyframe& key, AnimPath path, uint32 comp,
-                                   float& tMin, float& tMax, float& vMin, float& vMax)
-    {
-        tMin = std::min(tMin, key.time);
-        tMax = std::max(tMax, key.time);
-        const uint32 maxComp = (path == AnimPath::Rotation) ? 4u : 3u;
-        if (comp < maxComp)
-        {
-            const float v = keyCompValue(key, path, comp);
-            vMin = std::min(vMin, v);
-            vMax = std::max(vMax, v);
-        }
-    };
-
     // Helper: apply computed ranges to all views + timeline.
     auto applyFrameRanges = [this](float tMin, float tMax, float vMin, float vMax, bool applyTime, bool applyValue)
     {
@@ -7459,9 +6781,9 @@ void AnimationWindowPanel::WireAnimationControls()
         }
     };
 
-    // Frame All: fit all visible-channel keyframes into view (both axes).
+    // Frame All: fit the keys' times and the drawn values of all visible channels into view.
     if (auto* btn = dynamic_cast<Button*>(FindUnwired("AnimationWindowFrameAll"_sid)))
-        btn->RegisterEventHandler(kEventButtonClick, [this, accumKey, applyFrameRanges](UIEvent&)
+        btn->RegisterEventHandler(kEventButtonClick, [this, applyFrameRanges](UIEvent&)
         {
             if (!m_CurrentClip || m_VisibleChannels.empty()) { FrameAll(); return; }
             const std::vector<AnimChannel>& channels = m_CurrentClip->GetChannels();
@@ -7474,7 +6796,11 @@ void AnimationWindowPanel::WireAnimationControls()
                 if (chIdx < 0 || static_cast<size_t>(chIdx) >= channels.size()) continue;
                 const AnimChannel& ch = channels[static_cast<size_t>(chIdx)];
                 for (const AnimKeyframe& key : ch.keys)
-                    accumKey(key, ch.path, m_SelectedComponent, tMin, tMax, vMin, vMax);
+                {
+                    tMin = std::min(tMin, key.time);
+                    tMax = std::max(tMax, key.time);
+                }
+                CurvesGraphView::ExtendToShownValues(ch, m_SelectedComponent, vMin, vMax);
             }
             if (!std::isfinite(tMin)) { FrameAll(); return; }
             applyFrameRanges(tMin, tMax, vMin, vMax, true, m_ActiveView == ActiveView::Curves);
@@ -7493,7 +6819,7 @@ void AnimationWindowPanel::WireAnimationControls()
     // latches into auto-fit mode so subsequent edits / playback keep the
     // curve framed. Toggling off leaves the current range untouched.
     if (auto* btn = dynamic_cast<Button*>(FindUnwired("AnimationWindowFitHeight"_sid)))
-        btn->RegisterEventHandler(kEventButtonClick, [this, accumKey, applyFrameRanges](UIEvent& e)
+        btn->RegisterEventHandler(kEventButtonClick, [this, applyFrameRanges](UIEvent& e)
         {
             UIElement& self = *e.CurrentTarget;
             m_AutoFitHeight = !m_AutoFitHeight;
@@ -7505,13 +6831,12 @@ void AnimationWindowPanel::WireAnimationControls()
             if (!m_AutoFitHeight) return;
             if (!m_CurvesGraphView || !m_CurrentClip || m_VisibleChannels.empty()) return;
             const std::vector<AnimChannel>& channels = m_CurrentClip->GetChannels();
-            float tDummy = 0.0f, vMin = std::numeric_limits<float>::infinity(), vMax = -std::numeric_limits<float>::infinity();
+            float vMin = std::numeric_limits<float>::infinity();
+            float vMax = -std::numeric_limits<float>::infinity();
             for (int chIdx : m_VisibleChannels)
             {
-                if (chIdx < 0 || static_cast<size_t>(chIdx) >= channels.size()) continue;
-                const AnimChannel& ch = channels[static_cast<size_t>(chIdx)];
-                for (const AnimKeyframe& key : ch.keys)
-                    accumKey(key, ch.path, m_SelectedComponent, tDummy, tDummy, vMin, vMax);
+                if (chIdx >= 0 && static_cast<size_t>(chIdx) < channels.size())
+                    CurvesGraphView::ExtendToShownValues(channels[static_cast<size_t>(chIdx)], m_SelectedComponent, vMin, vMax);
             }
             applyFrameRanges(0, 0, vMin, vMax, false, true);
         });
@@ -7563,17 +6888,7 @@ void AnimationWindowPanel::WireAnimationControls()
     if (auto* btn = dynamic_cast<Button*>(FindUnwired("AnimationWindowAddMarker"_sid)))
         btn->RegisterEventHandler(kEventButtonClick, [this](UIEvent&)
         {
-            (void)ExecutePanelEditWithUndo("Add Animation Marker",
-                                           [this]()
-                                           {
-                                               const float t = std::round(m_TimelineState.currentTime * m_TimelineState.fps) / m_TimelineState.fps;
-                                               m_MarkerTimes.push_back(t);
-                                               std::sort(m_MarkerTimes.begin(), m_MarkerTimes.end());
-                                               if (m_MarkersElement)
-                                                   m_MarkersElement->SetMarkerTimes(m_MarkerTimes);
-                                               return true;
-                                           },
-                                           false);
+            AddMarkerAtPlayhead();
         });
 
     if (auto* btn = dynamic_cast<Button*>(FindUnwired("AnimationWindowCurveLinear"_sid)))
@@ -7738,8 +7053,8 @@ void AnimationWindowPanel::WireAnimationControls()
             // Toggling Lattice on closes any open curve-options mode (Smooth /
             // Simplify / Add Noise) so the options bar isn't asked to render
             // two competing panels at once.
-            if (!isLattice && m_CurveOptionsMode != CurveOptionsMode::None)
-                ExitCurveOptionsMode(false);
+            if (!isLattice)
+                EndCurveOptions(CurveOptionsEnd::Restore);
             m_CurvesGraphView->SetActiveTool(isLattice ? CurvesGraphView::CurveTool::Select : CurvesGraphView::CurveTool::Lattice);
             if (!isLattice) self.AddClass("active"); else self.RemoveClass("active");
             UpdateLatticeOptionsPanel();
@@ -7825,224 +7140,8 @@ void AnimationWindowPanel::WireAnimationControls()
             });
         });
 
-    // Stats bar: commit T/V fields to edit selected keyframe with arithmetic support.
-    if (m_StatsTimeField)
-    {
-        m_StatsTimeField->SetOnCommit([this]()
-        {
-            if (!m_CurvesGraphView) return;
-            const auto& sel = m_CurvesGraphView->GetSelectedKeyframes();
-            if (sel.size() != 1u) return;
-            const int ch = sel[0].Channel;
-            const float oldTime = sel[0].KeyTime;
-            const float newTime = ApplyArithmetic(oldTime, m_StatsTimeField->GetValue());
-            if (std::abs(newTime - oldTime) < 1e-6f) return;
-            if (!EnsureEditableClip() || !m_CurrentClipAsset) return;
-            (void)ExecuteClipEditWithUndo("Edit Keyframe Time",
-                [this, ch, oldTime, newTime]() -> bool
-                {
-                    return m_CurrentClipAsset->SetKeyframeTime(static_cast<size_t>(ch), oldTime, newTime);
-                });
-        });
-        // Live preview: update keyframe position as user types
-        m_StatsTimeField->SetOnValueChanging([this](const std::string& value)
-        {
-            if (!m_CurvesGraphView || !m_CurrentClipAsset) return;
-            const auto& sel = m_CurvesGraphView->GetSelectedKeyframes();
-            if (sel.size() != 1u) return;
-            const int ch = sel[0].Channel;
-            const float oldTime = sel[0].KeyTime;
-            // Parse value directly without arithmetic for live preview
-            float newTime = 0.0f;
-            try { newTime = std::stof(value); } catch (...) { return; }
-            if (std::abs(newTime - oldTime) < 1e-6f) return;
-            // Live update without undo
-            m_CurrentClipAsset->SetKeyframeTime(static_cast<size_t>(ch), oldTime, newTime);
-            // Update CurvesGraphView selection to match the new time
-            m_CurvesGraphView->RestoreSelection({{ch, newTime}}, m_SelectedChannel, m_SelectedComponent);
-            if (m_CurvesGraphView)
-                m_CurvesGraphView->MarkDirty(UIElement::VisualDirty);
-            // Don't call RefreshChannelSelection here - it will call SetSelectedCurve which resets selection
-        });
-        // Drag support on the T: label
-        if (m_WiredElements.ClaimNew(m_StatsTimeLabel))
-        {
-            m_StatsTimeLabel->RegisterEventHandler(kEventMouseDown, [this](UIEvent& e)
-            {
-                if (e.Button != 0) return;
-                if (!m_CurvesGraphView) return;
-                const auto& sel = m_CurvesGraphView->GetSelectedKeyframes();
-                if (sel.size() != 1u) return;
-                if (!EnsureEditableClip() || !m_CurrentClipAsset) return;
-                m_StatsTimeDragging = true;
-                m_StatsDragLastX = e.X;
-                m_StatsDragStartValue = sel[0].KeyTime;
-                BeginClipUndoGesture("Drag Keyframe Time");
-                e.Capture(m_StatsTimeLabel);
-                e.Stop();
-            });
-            m_StatsTimeLabel->RegisterEventHandler(kEventMouseMove, [this](UIEvent& e)
-            {
-                if (!m_StatsTimeDragging || !m_CurvesGraphView || !m_CurrentClipAsset) return;
-                const auto& sel = m_CurvesGraphView->GetSelectedKeyframes();
-                if (sel.size() != 1u) return;
-                const int ch = sel[0].Channel;
-                const float oldTime = m_StatsDragStartValue;
-                const float dx = e.X - m_StatsDragLastX;
-                m_StatsDragLastX = e.X;
-                constexpr float kSensitivity = 0.01f;
-                float newTime = oldTime + dx * kSensitivity;
-                // Apply snapping if enabled
-                if (m_SnapTime && m_TimelineState.fps > 0.0f)
-                    newTime = std::round(newTime * m_TimelineState.fps) / m_TimelineState.fps;
-                // Clamp to visible timerange to prevent key from going off-screen
-                newTime = std::clamp(newTime, m_TimelineState.viewStart, m_TimelineState.viewEnd);
-                // Live update
-                m_CurrentClipAsset->SetKeyframeTime(static_cast<size_t>(ch), oldTime, newTime);
-                // Update drag start value to the new time so subsequent lookups work
-                m_StatsDragStartValue = newTime;
-                // Update CurvesGraphView selection to match the new time
-                m_CurvesGraphView->RestoreSelection({{ch, newTime}}, m_SelectedChannel, m_SelectedComponent);
-                RefreshEditedClipState();
-                // Update the text field in real-time
-                if (m_StatsTimeField)
-                {
-                    char buf[32];
-                    std::snprintf(buf, sizeof(buf), "%.4g", newTime);
-                    m_StatsTimeField->SetValue(std::string(buf));
-                }
-                // Don't call RefreshChannelSelection here - it will call SetSelectedCurve which resets selection
-                e.Stop();
-            });
-            m_StatsTimeLabel->RegisterEventHandler(kEventMouseUp, [this](UIEvent& e)
-            {
-                if (!m_StatsTimeDragging) return;
-                m_StatsTimeDragging = false;
-                // Commit the undo gesture (no per-edit undos needed - we used a gesture)
-                CommitClipUndoGesture();
-                if (m_CurvesGraphView)
-                    m_CurvesGraphView->MarkDirty(UIElement::VisualDirty);
-                e.Stop();
-            });
-        }
-    }
-    if (m_StatsValueField)
-    {
-        m_StatsValueField->SetOnCommit([this]()
-        {
-            if (!m_CurvesGraphView) return;
-            const auto& sel = m_CurvesGraphView->GetSelectedKeyframes();
-            if (sel.size() != 1u) return;
-            const int ch = sel[0].Channel;
-            const float keyTime = sel[0].KeyTime;
-            if (!m_CurrentClip || ch < 0 ||
-                static_cast<size_t>(ch) >= m_CurrentClip->GetChannels().size()) return;
-            const AnimChannel& channel = m_CurrentClip->GetChannels()[static_cast<size_t>(ch)];
-            float oldVal = 0.0f;
-            for (const AnimKeyframe& key : channel.keys)
-                if (std::abs(key.time - keyTime) < 1e-4f)
-                    { oldVal = GetKeyComponentValue(key, channel.path, m_SelectedComponent); break; }
-            const float newVal = ApplyArithmetic(oldVal, m_StatsValueField->GetValue());
-            if (std::abs(newVal - oldVal) < 1e-7f) return;
-            if (!EnsureEditableClip() || !m_CurrentClipAsset) return;
-            (void)ExecuteClipEditWithUndo("Edit Keyframe Value",
-                [this, ch, keyTime, newVal]() -> bool
-                {
-                    return m_CurrentClipAsset->SetKeyframeComponentValue(
-                        static_cast<size_t>(ch), keyTime, m_SelectedComponent, newVal);
-                });
-        });
-        // Live preview: update keyframe value as user types
-        m_StatsValueField->SetOnValueChanging([this](const std::string& value)
-        {
-            if (!m_CurvesGraphView || !m_CurrentClipAsset) return;
-            const auto& sel = m_CurvesGraphView->GetSelectedKeyframes();
-            if (sel.size() != 1u) return;
-            const int ch = sel[0].Channel;
-            const float keyTime = sel[0].KeyTime;
-            // Parse value directly without arithmetic for live preview
-            float newVal = 0.0f;
-            try { newVal = std::stof(value); } catch (...) { return; }
-            // Live update without undo
-            m_CurrentClipAsset->SetKeyframeComponentValue(static_cast<size_t>(ch), keyTime, m_SelectedComponent, newVal);
-            if (m_CurvesGraphView)
-                m_CurvesGraphView->MarkDirty(UIElement::VisualDirty);
-            RefreshChannelSelection();
-        });
-        // Drag support on the V: label
-        if (m_WiredElements.ClaimNew(m_StatsValueLabel))
-        {
-            m_StatsValueLabel->RegisterEventHandler(kEventMouseDown, [this](UIEvent& e)
-            {
-                if (e.Button != 0) return;
-                if (!m_CurvesGraphView) return;
-                const auto& sel = m_CurvesGraphView->GetSelectedKeyframes();
-                if (sel.size() != 1u) return;
-                if (!EnsureEditableClip() || !m_CurrentClipAsset) return;
-                m_StatsValueDragging = true;
-                m_StatsDragLastX = e.X;
-                // Get current value
-                const int ch = sel[0].Channel;
-                const float kt = sel[0].KeyTime;
-                if (m_CurrentClip && ch >= 0 && static_cast<size_t>(ch) < m_CurrentClip->GetChannels().size())
-                {
-                    const AnimChannel& channel = m_CurvesGraphView->GetClip()->GetChannels()[static_cast<size_t>(ch)];
-                    for (const AnimKeyframe& key : channel.keys)
-                        if (std::abs(key.time - kt) < 1e-4f)
-                        {
-                            m_StatsDragStartValue = GetKeyComponentValue(key, channel.path, m_SelectedComponent);
-                            break;
-                        }
-                }
-                BeginClipUndoGesture("Drag Keyframe Value");
-                e.Capture(m_StatsValueLabel);
-                e.Stop();
-            });
-            m_StatsValueLabel->RegisterEventHandler(kEventMouseMove, [this](UIEvent& e)
-            {
-                if (!m_StatsValueDragging || !m_CurvesGraphView || !m_CurrentClipAsset) return;
-                const auto& sel = m_CurvesGraphView->GetSelectedKeyframes();
-                if (sel.size() != 1u) return;
-                const int ch = sel[0].Channel;
-                const float keyTime = sel[0].KeyTime;
-                const float dx = e.X - m_StatsDragLastX;
-                m_StatsDragLastX = e.X;
-                constexpr float kSensitivity = 0.01f;
-                float newVal = m_StatsDragStartValue + dx * kSensitivity;
-                // Apply snapping if enabled
-                if (m_SnapValue)
-                    newVal = std::round(newVal * 10.0f) / 10.0f;
-                // Clamp to visible value range to prevent key from going off-screen
-                float vMin = 0.0f, vMax = 0.0f;
-                m_CurvesGraphView->GetValueRange(vMin, vMax);
-                newVal = std::clamp(newVal, vMin, vMax);
-                // Live update
-                m_CurrentClipAsset->SetKeyframeComponentValue(static_cast<size_t>(ch), keyTime, m_SelectedComponent, newVal);
-                // Update drag start value so next delta is calculated from current position
-                m_StatsDragStartValue = newVal;
-                RefreshEditedClipState();
-                // Update the text field in real-time
-                if (m_StatsValueField)
-                {
-                    char buf[32];
-                    std::snprintf(buf, sizeof(buf), "%.4g", newVal);
-                    m_StatsValueField->SetValue(std::string(buf));
-                }
-                // Don't call RefreshChannelSelection here - it will call SetSelectedCurve which resets selection
-                e.Stop();
-            });
-            m_StatsValueLabel->RegisterEventHandler(kEventMouseUp, [this](UIEvent& e)
-            {
-                if (!m_StatsValueDragging) return;
-                m_StatsValueDragging = false;
-                // Commit the undo gesture (no per-edit undos needed - we used a gesture)
-                CommitClipUndoGesture();
-                if (m_CurvesGraphView)
-                    m_CurvesGraphView->MarkDirty(UIElement::VisualDirty);
-                e.Stop();
-            });
-        }
-    }
+    WireKeyNumber(Editor::KeyNumberEdit::Number::Time, m_StatsTimeField, m_StatsTimeLabel);
+    WireKeyNumber(Editor::KeyNumberEdit::Number::Value, m_StatsValueField, m_StatsValueLabel);
 
     if (auto* fpsField = dynamic_cast<FloatField*>(FindUnwired("AnimationWindowFpsField"_sid)))
     {
@@ -8277,63 +7376,31 @@ void AnimationWindowPanel::WireAnimationControls()
     {
         btn->RegisterEventHandler(kEventButtonClick, [this](UIEvent&)
         {
-            if (m_KeyClipboard.empty() || !m_CurrentClipAsset) return;
-            const float t = m_TimelineState.currentTime;
-            float anchor = std::numeric_limits<float>::infinity();
-            for (const auto& item : m_KeyClipboard) anchor = std::min(anchor, item.Keyframe.time);
-            if (!std::isfinite(anchor)) return;
-            (void)ExecuteClipEditWithUndo("Paste Animation Keys",
-                [this, anchor, t]()
-                {
-                    bool changed = false;
-                    for (const auto& item : m_KeyClipboard)
-                    {
-                        AnimKeyframe keyCopy = item.Keyframe;
-                        keyCopy.time = t + (item.Keyframe.time - anchor);
-                        if (m_CurrentClipAsset->AddKeyframeWithData(static_cast<size_t>(item.Channel), keyCopy))
-                            changed = true;
-                    }
-                    return changed;
-                });
+            PasteKeysAtPlayhead();
         });
     }
     if (auto* btn = dynamic_cast<Button*>(FindUnwired("AnimationWindowOpenAnimation"_sid)))
     {
         btn->RegisterEventHandler(kEventButtonClick, [this](UIEvent&)
         {
-            // Filter the open dialog to whatever asset type the active view
-            // can edit, mirroring the Save button's per-view dispatch:
-            //   TimeComposite → .timeline   (composite multi-track timeline)
-            //   ClipEditor    → .clipset    (lane-based clip arrangement)
-            //   DopeSheet / Curves → .anim / .fbx / .glb / .gltf (animation)
-            auto& am = EngineCore::GetInstance().GetAssetManager();
-            std::filesystem::path initialPath = am.GetAssetRoot() / "Assets";
+            // The dialog offers the kind of file that the active view shows. The open reads the file itself: the asset
+            // manager resolves a .fbx, .glb or .gltf to a model, not to the animation in it.
+            const char* kind = "Animation Files";
+            const char* pattern = "*.anim;*.fbx;*.glb;*.gltf";
             if (m_ActiveView == ActiveView::TimeComposite)
             {
-                std::filesystem::path selected = Platform::SelectFile(initialPath, "Timeline", "*.timeline");
-                if (selected.empty()) return;
-                (void)OpenTimeline(selected);
-                return;
+                kind = "Timeline";
+                pattern = "*.timeline";
             }
-            if (m_ActiveView == ActiveView::ClipEditor)
+            else if (m_ActiveView == ActiveView::ClipEditor)
             {
-                std::filesystem::path selected = Platform::SelectFile(initialPath, "Clip Set", "*.clipset");
-                if (selected.empty()) return;
-                (void)OpenClipSet(selected);
-                return;
+                kind = "Clip Set";
+                pattern = "*.clipset";
             }
-            std::filesystem::path selected = Platform::SelectFile(
-                initialPath,
-                "Animation Files",
-                "*.anim;*.fbx;*.glb;*.gltf");
-            if (selected.empty()) return;
-
-            // Route directly through OpenAnimation. AssetManager.LoadAsset
-            // would resolve .fbx/.glb/.gltf to AssetType::Model and produce
-            // a ModelAsset, which a Model→Animation type filter would
-            // silently reject. OpenAnimation constructs an AnimationClip
-            // directly and works for both .anim and source-file extensions.
-            (void)OpenAnimation(selected, 0u);
+            const std::filesystem::path assets = EngineCore::GetInstance().GetAssetManager().GetAssetRoot();
+            const std::filesystem::path chosen = Platform::SelectFile(assets, kind, pattern);
+            if (!OpenAnimationAssetPath(chosen) && !IsAskingAboutUnsavedChanges())
+                ReportModelNotOpened(chosen);
         });
     }
     if (auto* btn = dynamic_cast<Button*>(FindUnwired("AnimationWindowFolderOpen"_sid)))
@@ -8346,16 +7413,20 @@ void AnimationWindowPanel::WireAnimationControls()
             (void)Platform::OpenPath(dir);
 
             // Also select the file in the assets panel
-            if (m_OnRevealInAssetsPanel)
-                m_OnRevealInAssetsPanel(m_CurrentClipPath);
+            if (m_OnRevealInAssetsPanel && !FileOfClip().empty())
+                m_OnRevealInAssetsPanel(FileOfClip());
         });
     }
 
-    static constexpr struct { const char* id; const char* tip; } kTooltips[] = {
+    UpdateTooltips();
+}
+
+void AnimationWindowPanel::UpdateTooltips()
+{
+    static constexpr struct { const char* id; const char* tip; int key = 0; const char* hint = ""; } kTooltips[] = {
         { "AnimationWindowNewAnimation",       "New Animation Clip" },
         { "AnimationWindowSave",               "Save Animation Clip" },
         { "AnimationWindowAnimationMenu",      "Animation asset tools" },
-        { "AnimationWindowClipDropdown",       "Select animation clip" },
         { "AnimationWindowDopeSheetView",      "Show dope sheet" },
         { "AnimationWindowCurvesView",         "Show curves" },
         { "AnimationWindowUnsavedIndicator",   "Current animation has unsaved changes" },
@@ -8366,7 +7437,7 @@ void AnimationWindowPanel::WireAnimationControls()
         { "AnimationWindowFolderOpen",         "Reveal animation file in explorer" },
         { "AnimationWindowPropertiesSearchField", "Filter animated properties and hierarchy rows" },
         { "AnimationWindowPropertiesTree",     "Animated property hierarchy; select rows to edit curves and keys" },
-        { "AnimationWindowFrameAll",           "Frame all keyframes (A)" },
+        { "AnimationWindowFrameAll",           "Frame all keyframes", Input::kKeyCode_A },
         { "AnimationWindowFrameSelectedCurves","Frame selected keyframes" },
         { "AnimationWindowFitHeight",          "Fit value range to visible curves" },
         { "AnimationWindowShowGrid",           "Toggle grid overlay" },
@@ -8393,23 +7464,23 @@ void AnimationWindowPanel::WireAnimationControls()
         { "AnimationWindowCurvesNormalized",   "Normalized view: scale each curve to −1…1" },
         { "AnimationWindowBufferSnapshot",     "Take buffer snapshot of current curves" },
         { "AnimationWindowSwapBuffer",         "Swap curves with buffer snapshot" },
-        { "AnimationWindowFramePlaybackRange", "Frame view to playback range (P)" },
-        { "AnimationWindowCenterPlayhead",     "Center the current playhead in the view (C)" },
+        { "AnimationWindowFramePlaybackRange", "Frame view to playback range", Input::kKeyCode_P },
+        { "AnimationWindowCenterPlayhead",     "Center the current playhead in the view", Input::kKeyCode_C },
         { "AnimationWindowTimelineZoomSlider", "Zoom timeline around the current view center" },
         { "AnimationWindowToggleKeytool",      "Toggle key insertion on timeline click" },
         { "AnimationWindowSnapModeDropdown",   "Choose whether time snapping uses FPS frames or seconds" },
         { "AnimationWindowDefaultTangentDropdown", "Apply a default tangent mode to selected curve keys" },
-        { "AnimationWindowPreviousKeyframe",   "Go to previous visible keyframe (,)" },
+        { "AnimationWindowPreviousKeyframe",   "Go to previous visible keyframe", Input::kKeyCode_Comma },
         { "AnimationWindowAddKeyframe",        "Insert keyframe at current time" },
-        { "AnimationWindowDuplicateKeyframe",  "Duplicate selected keyframes (D)" },
+        { "AnimationWindowDuplicateKeyframe",  "Duplicate selected keyframes", Input::kKeyCode_D },
         { "AnimationWindowDeleteKeyframe",     "Delete selected keyframes (Delete)" },
-        { "AnimationWindowNextKeyframe",       "Go to next visible keyframe (.)" },
-        { "AnimationWindowAddMarker",          "Add timeline marker at current time" },
+        { "AnimationWindowNextKeyframe",       "Go to next visible keyframe", Input::kKeyCode_Period },
+        { "AnimationWindowAddMarker",          "Add a marker at the playhead", Input::kKeyCode_M, ". A marker is not saved: it goes when another clip opens or this window closes." },
         { "AnimationWindowAddNoise",           "Add random noise to selected channel" },
         { "AnimationWindowEulerFilter",        "Euler filter: fix quaternion sign flips on rotation channel" },
         { "AnimationWindowLattice",            "Lattice deform: reshape selected keys with control points" },
         { "AnimationWindowLoop",               "Toggle loop playback" },
-        { "AnimationWindowSyncPlayhead",       "Scroll timeline to follow the playhead (S)" },
+        { "AnimationWindowSyncPlayhead",       "Scroll timeline to follow the playhead", Input::kKeyCode_S },
         { "AnimationWindowRecord",             "Record mode: auto-insert keys on property change" },
         { "AnimationWindowGoToStart",          "Go to playback range start" },
         { "AnimationWindowPreviousFrame",      "Step one frame backward" },
@@ -8426,8 +7497,8 @@ void AnimationWindowPanel::WireAnimationControls()
         { "AnimationWindowRangeStart",         "Playback range start (frame)" },
         { "AnimationWindowRangeEnd",           "Playback range end (frame)" },
         { "AnimationWindowFpsField",           "Playback frames per second" },
-        { "AnimationWindowStatsTime",          "Selected key time (editable)" },
-        { "AnimationWindowStatsValue",         "Selected key value (editable)" },
+        { "AnimationWindowStatsTime",          "Time of the selected key in seconds. Type a number or a calculation such as 0.5+0.25." },
+        { "AnimationWindowStatsValue",         "Value of the selected key. Type a number or a calculation such as 0.5+0.25." },
         { "AnimationWindowTimelineMarkers",    "Timeline markers; drag markers to adjust timing" },
         { "AnimationWindowTimelineTimeLabels", "Time labels for the visible timeline range" },
         { "AnimationWindowTimelineRuler",      "Scrub and select time on the timeline ruler" },
@@ -8463,7 +7534,7 @@ void AnimationWindowPanel::WireAnimationControls()
     };
     for (const auto& entry : kTooltips)
         if (UIElement* el = FindById(HashStringId(entry.id)))
-            el->SetTooltip(entry.tip);
+            el->SetTooltip(entry.key ? entry.tip + (" (" + Editor::FormatShortcutBinding(entry.key, 0) + ")") + entry.hint : std::string(entry.tip));
 
     if (UIElement* saveButton = FindById("AnimationWindowSave"_sid))
     {
@@ -8614,7 +7685,7 @@ void AnimationWindowPanel::RefreshClipDropdown()
     const std::vector<std::string> names = m_CurrentClipAsset->EnumerateAnimationNames();
     if (names.size() <= 1)
     {
-        const std::string label = names.empty() ? m_CurrentClipPath.stem().string() : names[0];
+        const std::string label = names.empty() ? PathToUtf8(m_CurrentClipPath.stem()) : names[0];
         const std::string displayLabel = ClipDropdownDisplayName(label);
         m_ClipDropdown->SetOptions({{"anim:0", displayLabel}}, 0);
         setClipDropdownTooltip(label, displayLabel);
@@ -8797,37 +7868,15 @@ void AnimationWindowPanel::UpdateStatsBar()
     const int   ch      = dragging ? dragCh   : (*selKeys)[0].Channel;
 
     if (m_StatsTimeField)
-    {
-        char buf[32];
-        std::snprintf(buf, sizeof(buf), "%.4g", keyTime);
-        m_StatsTimeField->SetValue(std::string(buf));
-    }
-
-    if (m_StatsValueField)
-    {
-        if (dragging)
-        {
-            char buf[32];
-            std::snprintf(buf, sizeof(buf), "%.4g", dragValue);
-            m_StatsValueField->SetValue(std::string(buf));
-        }
-        else if (m_CurrentClip && ch >= 0 &&
-                 static_cast<size_t>(ch) < m_CurrentClip->GetChannels().size())
-        {
-            const AnimChannel& channel = m_CurrentClip->GetChannels()[static_cast<size_t>(ch)];
-            for (const AnimKeyframe& key : channel.keys)
-            {
-                if (std::abs(key.time - keyTime) < 1e-4f)
-                {
-                    const float val = GetKeyComponentValue(key, channel.path, m_SelectedComponent);
-                    char buf[32];
-                    std::snprintf(buf, sizeof(buf), "%.4g", val);
-                    m_StatsValueField->SetValue(std::string(buf));
-                    break;
-                }
-            }
-        }
-    }
+        m_StatsTimeField->SetValueWithoutNotify(keyTime);
+    if (!m_StatsValueField)
+        return;
+    if (dragging)
+        m_StatsValueField->SetValueWithoutNotify(dragValue);
+    else if (const auto shown = m_CurrentClip ? Editor::KeyNumberEdit::Find(*m_CurrentClip, Editor::KeyNumberEdit::Number::Value,
+                                                                           ch, m_SelectedComponent, keyTime)
+                                              : std::nullopt)
+        m_StatsValueField->SetValueWithoutNotify(shown->GetStart());
 }
 
 void AnimationWindowPanel::BuildDopeSheetTrackRows()
@@ -9244,17 +8293,7 @@ void AnimationWindowPanel::FrameSelected()
         for (int chIdx : m_VisibleChannels)
         {
             if (chIdx < 0 || static_cast<size_t>(chIdx) >= channels.size()) continue;
-            const AnimChannel& ch = channels[static_cast<size_t>(chIdx)];
-            const uint32 maxComp = (ch.path == AnimPath::Rotation) ? 4u : 3u;
-            for (const AnimKeyframe& key : ch.keys)
-            {
-                if (m_SelectedComponent < maxComp)
-                {
-                    const float v = GetKeyComponentValue(key, ch.path, m_SelectedComponent);
-                    vMin = std::min(vMin, v);
-                    vMax = std::max(vMax, v);
-                }
-            }
+            CurvesGraphView::ExtendToShownValues(channels[static_cast<size_t>(chIdx)], m_SelectedComponent, vMin, vMax);
         }
         if (std::isfinite(vMin) && std::isfinite(vMax))
         {
@@ -9318,17 +8357,7 @@ void AnimationWindowPanel::FrameAll()
         for (int chIdx : m_VisibleChannels)
         {
             if (chIdx < 0 || static_cast<size_t>(chIdx) >= channels.size()) continue;
-            const AnimChannel& ch = channels[static_cast<size_t>(chIdx)];
-            const uint32 maxComp = (ch.path == AnimPath::Rotation) ? 4u : 3u;
-            for (const AnimKeyframe& key : ch.keys)
-            {
-                if (m_SelectedComponent < maxComp)
-                {
-                    const float v = GetKeyComponentValue(key, ch.path, m_SelectedComponent);
-                    vMin = std::min(vMin, v);
-                    vMax = std::max(vMax, v);
-                }
-            }
+            CurvesGraphView::ExtendToShownValues(channels[static_cast<size_t>(chIdx)], m_SelectedComponent, vMin, vMax);
         }
         if (std::isfinite(vMin) && std::isfinite(vMax))
         {
@@ -9410,6 +8439,11 @@ bool AnimationWindowPanel::FrameSelectionBounds()
     return true;
 }
 
+std::filesystem::path AnimationWindowPanel::FileOfClip() const
+{
+    return m_CopyStem.empty() ? m_CurrentClipPath : std::filesystem::path();
+}
+
 std::filesystem::path AnimationWindowPanel::GetCurrentMenuAnimationAssetPath() const
 {
     if (m_ActiveView == ActiveView::TimeComposite)
@@ -9425,7 +8459,7 @@ std::filesystem::path AnimationWindowPanel::GetCurrentMenuAnimationAssetPath() c
             return m_CurrentClipSetAsset->GetPath();
     }
     if (!m_CurrentClipPath.empty())
-        return m_CurrentClipPath;
+        return FileOfClip();
     if (!m_CurrentTimelinePath.empty())
         return m_CurrentTimelinePath;
     if (!m_CurrentClipSetPath.empty())
@@ -9435,28 +8469,69 @@ std::filesystem::path AnimationWindowPanel::GetCurrentMenuAnimationAssetPath() c
     return {};
 }
 
+std::filesystem::path AnimationWindowPanel::ShownName() const
+{
+    const std::filesystem::path file = GetCurrentMenuAnimationAssetPath();
+    return file.empty() ? m_CurrentClipPath : file;
+}
+
+SaveSceneChangesModal& AnimationWindowPanel::UnsavedChangesQuestion()
+{
+    if (SaveSceneChangesModal* question = m_UnsavedChangesQuestion.Get())
+        return *question;
+    auto made = std::make_unique<SaveSceneChangesModal>("animation");
+    SaveSceneChangesModal& question = *made;
+    // A child of the window's root covers the whole window. A panel that no window shows holds the question itself.
+    UIManager* manager = GetOwnerManager();
+    UIElement* root = manager ? manager->GetRootElement() : nullptr;
+    (root ? root : this)->AddChild(std::move(made));
+    m_UnsavedChangesQuestion = UIElement::MakeWeakRef(&question);
+    return question;
+}
+
+bool AnimationWindowPanel::KeepsRefusedFile(const std::filesystem::path& path) const
+{
+    return IsAskingAboutUnsavedChanges() || !IsModelFile(path);
+}
+
 bool AnimationWindowPanel::OpenAnimationAssetPath(const std::filesystem::path& path)
 {
     if (path.empty())
         return false;
 
     const std::string extension = LowerCaseExtension(path);
+    const AnimationFile file = extension == ".timeline"  ? AnimationFile::Timeline
+                               : extension == ".clipset" ? AnimationFile::ClipSet
+                                                         : AnimationFile::Clip;
+    if (AskBeforeReplacing(file, std::format("opening \"{}\"", OnDiskFileName(path)),
+                           [this, path]()
+                           {
+                               if (!DoOpenAnimationAssetPath(path))
+                                   ReportModelNotOpened(path);
+                           }))
+        return false;
+    return DoOpenAnimationAssetPath(path);
+}
+
+bool AnimationWindowPanel::DoOpenAnimationAssetPath(const std::filesystem::path& path)
+{
+    const std::string extension = LowerCaseExtension(path);
     bool opened = false;
     if (extension == ".timeline")
     {
-        opened = OpenTimeline(path);
+        opened = DoOpenTimeline(path);
         if (opened)
             SetActiveView(ActiveView::TimeComposite);
     }
     else if (extension == ".clipset")
     {
-        opened = OpenClipSet(path);
+        opened = DoOpenClipSet(path);
         if (opened)
             SetActiveView(ActiveView::ClipEditor);
     }
     else
     {
-        opened = OpenAnimation(path);
+        opened = DoOpenAnimation(path, 0u);
         if (opened && (m_ActiveView == ActiveView::TimeComposite || m_ActiveView == ActiveView::ClipEditor))
             SetActiveView(ActiveView::DopeSheet);
     }
@@ -9464,7 +8539,6 @@ bool AnimationWindowPanel::OpenAnimationAssetPath(const std::filesystem::path& p
     if (opened)
     {
         RefreshClipDropdown();
-        UpdateTitle();
         if (m_OnRevealInAssetsPanel)
             m_OnRevealInAssetsPanel(path);
     }
@@ -9474,65 +8548,51 @@ bool AnimationWindowPanel::OpenAnimationAssetPath(const std::filesystem::path& p
 bool AnimationWindowPanel::SaveCurrentMenuAnimationAssetIfDirty()
 {
     if (m_ActiveView == ActiveView::TimeComposite)
-        return !m_TimelineDirty || SaveCurrentTimeline();
+        return !HasUnsavedChanges(AnimationFile::Timeline) || SaveCurrentTimeline();
     if (m_ActiveView == ActiveView::ClipEditor)
-        return !m_ClipSetDirty || SaveCurrentClipSet();
-    return !m_Dirty || SaveCurrentClip();
+        return !HasUnsavedChanges(AnimationFile::ClipSet) || SaveCurrentClipSet();
+    return !HasUnsavedChanges(AnimationFile::Clip) || SaveCurrentClip();
 }
 
 void AnimationWindowPanel::DuplicateCurrentAnimationAsset()
 {
+    if (!DescribeFileCommandRefusal(FileCommand::Duplicate).empty())
+        return;
     const std::filesystem::path source = GetCurrentMenuAnimationAssetPath();
-    if (source.empty())
-        return;
-
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(source, ec))
-        return;
     if (!SaveCurrentMenuAnimationAssetIfDirty())
         return;
 
-    const std::vector<std::uint8_t> bytes = ReadBinaryFile(source);
-    const auto sourceSize = std::filesystem::file_size(source, ec);
-    if (bytes.empty() && (!ec && sourceSize > 0))
+    std::string text;
+    if (!ReadFileTextShared(source, text))
+    {
+        Logger::Log::Error("AnimationWindow: '{}' was not duplicated, because it cannot be read. Make sure that you "
+                           "can open it, then try again.",
+                           PathToNativeUtf8(source));
+        Editor::ReportFailedCreate("The copy", source.parent_path());
         return;
+    }
 
-    std::filesystem::path destination = Editor::MakeUniqueFilePath(
-        source.parent_path(),
-        PathToUtf8(source.stem()) + " Copy",
-        PathToUtf8(source.extension()));
-    if (destination.empty())
-        return;
-
+    constexpr const char* kStepName = "Duplicate Animation Asset";
     AssetManager* assets = m_Context ? m_Context->Assets : nullptr;
-    auto onChanged = [this, destination]()
+    const Editor::AssetFileResult copy = Editor::CreateAssetFile(
+        source.parent_path(), PathToUtf8(source.stem()) + " Copy", PathToUtf8(source.extension()),
+        [&text](const std::string&) { return text; }, kStepName, /*undo=*/nullptr, assets);
+    if (copy.path.empty())
     {
-        (void)OpenAnimationAssetPath(destination);
-    };
+        Editor::ReportFailedCreate("The copy", source.parent_path());
+        return;
+    }
     if (m_UndoRedo)
-    {
-        m_UndoRedo->Execute(std::make_unique<CopyAnimationAssetFileCommand>(
-            source, destination, bytes, assets, std::move(onChanged)));
-    }
-    else
-    {
-        if (WriteBinaryFile(destination, bytes))
-        {
-            RegisterAnimationAssetPath(assets, destination);
-            onChanged();
-        }
-    }
+        m_UndoRedo->CommitAlreadyApplied(std::make_unique<Editor::CreateAssetFileCommand>(
+            kStepName, copy.path, assets, MakeReplayFollower(copy.path, source)));
+    (void)OpenAnimationAssetPath(copy.path);
 }
 
 void AnimationWindowPanel::RenameCurrentAnimationAsset()
 {
+    if (!DescribeFileCommandRefusal(FileCommand::Rename).empty())
+        return;
     const std::filesystem::path source = GetCurrentMenuAnimationAssetPath();
-    if (source.empty())
-        return;
-
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(source, ec))
-        return;
 
     if (!m_RenameAnimationModal)
     {
@@ -9546,66 +8606,100 @@ void AnimationWindowPanel::RenameCurrentAnimationAsset()
             AddChild(std::move(modal));
     }
 
-    m_RenameAnimationModal->SetOnCommit([this, source](const std::string& rawName)
-    {
-        std::string name = rawName;
-        const size_t begin = name.find_first_not_of(" \t\r\n");
-        const size_t end = name.find_last_not_of(" \t\r\n");
-        if (begin == std::string::npos)
-            return;
-        name = name.substr(begin, end - begin + 1);
-        std::filesystem::path typed(name);
-        if (typed.has_parent_path())
-            return;
-
-        const std::string extension = source.extension().string();
-        if (LowerCaseExtension(typed) == LowerCaseExtension(source))
-            name = typed.stem().string();
-
-        std::filesystem::path destination = source.parent_path() / (name + extension);
-        destination = destination.lexically_normal();
-        if (destination == source)
-            return;
-        std::error_code existsEc;
-        if (std::filesystem::exists(destination, existsEc))
-            return;
-        if (!SaveCurrentMenuAnimationAssetIfDirty())
-            return;
-
-        AssetManager* assets = m_Context ? m_Context->Assets : nullptr;
-        auto onPathChanged = [this](const std::filesystem::path& path)
-        {
-            (void)OpenAnimationAssetPath(path);
-        };
-        if (m_UndoRedo)
-        {
-            m_UndoRedo->Execute(std::make_unique<RenameAnimationAssetFileCommand>(
-                source, destination, assets, std::move(onPathChanged)));
-        }
-        else
-        {
-            std::error_code ec;
-            std::filesystem::rename(source, destination, ec);
-            if (!ec)
-            {
-                RenameAnimationAssetPathInRegistry(assets, source, destination);
-                onPathChanged(destination);
-            }
-        }
-    });
+    m_RenameAnimationModal->SetOnCommit(
+        [this, source](const std::string& typed) { RenameAnimationAsset(source, typed); });
     m_RenameAnimationModal->SetOnCancel({});
-    m_RenameAnimationModal->Show("Rename Animation Asset", source.stem().string());
+    m_RenameAnimationModal->Show("Rename Animation Asset", Editor::AssetRenameEditableName(source));
+}
+
+void AnimationWindowPanel::RenameAnimationAsset(const std::filesystem::path& source, const std::string& typed)
+{
+    std::string_view name = TrimWhitespaceView(typed);
+    const std::string extension = PathToUtf8(source.extension());
+    if (EndsWithIgnoreCase(name, extension))
+        name.remove_suffix(extension.size());
+    const std::string newName(name);
+    if (newName == Editor::AssetRenameEditableName(source))
+        return;
+    const Editor::AssetRenameValidation validation = Editor::ValidateAssetRename(newName, source);
+    if (!validation.Ok)
+    {
+        Editor::ShowSceneViewNoticeOrDialog(
+            "Not renamed", std::format("\"{}\" was not renamed: {}", PathToUtf8(source.filename()), validation.Reason));
+        return;
+    }
+    if (!SaveCurrentMenuAnimationAssetIfDirty())
+        return;
+
+    Editor::AssetRenamePlan plan = Editor::PlanAssetRename(source, newName);
+    // The step can outlive the panel.
+    auto onRenamed = [panel = UIElement::MakeWeakRef(this), source, destination = plan.To](
+                         const std::filesystem::path& renamedTo)
+    {
+        if (AnimationWindowPanel* open = panel.Get())
+            open->FollowRenamedAnimationAsset(renamedTo == destination ? source : destination, renamedTo);
+    };
+    auto rename = std::make_unique<Editor::RenameAssetCommand>(
+        std::move(plan), m_Context ? m_Context->Assets : nullptr, std::move(onRenamed));
+    if (m_UndoRedo)
+        m_UndoRedo->Execute(std::move(rename));
+    else
+        rename->Do();
+}
+
+// The rename changed no text, so the open file goes on under its new name with its edits and its undo steps, and the
+// window shows what it showed.
+void AnimationWindowPanel::FollowRenamedAnimationAsset(const std::filesystem::path& from,
+                                                       const std::filesystem::path& to)
+{
+    // The undo steps know their file by an id, and it is still the same file.
+    const uint64 id = FileId(from);
+    (void)m_FileIds.Erase(AssetPathKey(from));
+    m_FileIds.InsertOrAssign(AssetPathKey(to), id);
+    for (std::filesystem::path* open : {&m_CurrentClipPath, &m_CurrentTimelinePath, &m_CurrentClipSetPath})
+    {
+        if (*open == from)
+            *open = to;
+    }
+    RefreshClipDropdown();
+    UpdateTitle();
+    if (m_OnRevealInAssetsPanel && GetCurrentMenuAnimationAssetPath() == to)
+        m_OnRevealInAssetsPanel(to);
+}
+
+std::string AnimationWindowPanel::DescribeFileCommandRefusal(FileCommand command) const
+{
+    const std::filesystem::path source = GetCurrentMenuAnimationAssetPath();
+    // The editable copy of a clip of a model has a name before it has a file.
+    const std::filesystem::path& named = source.empty() && !m_CopyStem.empty() ? m_CurrentClipPath : source;
+    if (named.empty())
+        return "No animation file is open.";
+    std::error_code ec;
+    if (source.empty() || !std::filesystem::is_regular_file(source, ec))
+        return std::format("There is no file \"{}\" on the disk. Save it first.", PathToUtf8(named.filename()));
+    // The clip of a model has the path of the model's file.
+    if (source != m_CurrentClipPath || !m_CurrentClipAsset || m_CurrentClipAsset->IsEditable())
+    {
+        if (command != FileCommand::Remove || !m_Context)
+            return {};
+        return FindAssetsToDelete(std::span(&source, 1), m_Context->AssetsRoot).Refusal;
+    }
+
+    const char* whatToDo = "To remove it with the whole model, delete the model in the Assets panel.";
+    if (command == FileCommand::Duplicate)
+        whatToDo = "A copy of that file has the whole model. Save the clip to give it a clip file of its own, which "
+                   "you can duplicate.";
+    else if (command == FileCommand::Rename)
+        whatToDo = "To rename the whole model, rename it in the Assets panel. Save the clip to give it a clip file of "
+                   "its own, which you can rename.";
+    return std::format("This clip belongs to \"{}\". {}", OnDiskFileName(source), whatToDo);
 }
 
 void AnimationWindowPanel::RemoveCurrentAnimationAsset()
 {
+    if (!DescribeFileCommandRefusal(FileCommand::Remove).empty())
+        return;
     const std::filesystem::path source = GetCurrentMenuAnimationAssetPath();
-    if (source.empty())
-        return;
-
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(source, ec))
-        return;
 
     if (!m_RemoveAnimationConfirmModal)
     {
@@ -9619,69 +8713,81 @@ void AnimationWindowPanel::RemoveCurrentAnimationAsset()
             AddChild(std::move(modal));
     }
 
-    m_RemoveAnimationConfirmModal->SetOnConfirm([this, source]()
-    {
-        const std::vector<std::uint8_t> bytes = ReadBinaryFile(source);
-        std::error_code sizeEc;
-        const auto sourceSize = std::filesystem::file_size(source, sizeEc);
-        if (bytes.empty() && (!sizeEc && sourceSize > 0))
-            return;
-
-        auto onDeletedChanged = [this, source](bool deleted)
-        {
-            if (deleted)
-            {
-                if (m_CurrentClipPath == source)
-                {
-                    m_CurrentClipAsset.reset();
-                    m_CurrentClipPath.clear();
-                    m_PreviewModelPath.clear();
-                    ClearDirty();
-                    SetCurrentClip(nullptr);
-                }
-                if (m_CurrentTimelinePath == source)
-                {
-                    m_CurrentTimelinePath.clear();
-                    m_TimelineDirty = false;
-                }
-                if (m_CurrentClipSetPath == source)
-                {
-                    m_CurrentClipSetAsset.reset();
-                    m_CurrentClipSetPath.clear();
-                    m_ClipSetDirty = false;
-                }
-                RefreshClipDropdown();
-                UpdateTitle();
-                ShowAnimationManagerInspector();
-            }
-            else
-            {
-                (void)OpenAnimationAssetPath(source);
-            }
-        };
-
-        AssetManager* assets = m_Context ? m_Context->Assets : nullptr;
-        if (m_UndoRedo)
-        {
-            m_UndoRedo->Execute(std::make_unique<DeleteAnimationAssetFileCommand>(
-                source, bytes, assets, std::move(onDeletedChanged)));
-        }
-        else
-        {
-            std::error_code ec;
-            (void)std::filesystem::remove(source, ec);
-            if (!ec)
-            {
-                UnregisterAnimationAssetPath(assets, source);
-                onDeletedChanged(true);
-            }
-        }
-    });
+    m_RemoveAnimationConfirmModal->SetOnConfirm([this, source]() { RemoveAnimationAsset(source); });
     m_RemoveAnimationConfirmModal->SetOnCancel({});
     m_RemoveAnimationConfirmModal->Show(
         "Remove Animation Asset",
-        "Remove \"" + source.filename().string() + "\" from disk?\nThis can be undone from the editor undo stack.",
+        std::format("Remove \"{}\"?\nUndo brings it back. It also goes to {}, where there is one.{}", OnDiskFileName(source),
+                    Platform::kTrashName, HasUnsavedChanges(source) ? "\nIts unsaved changes are lost." : ""),
         "Remove");
+}
+
+void AnimationWindowPanel::RemoveAnimationAsset(const std::filesystem::path& source)
+{
+    AssetManager* assets = m_Context ? m_Context->Assets : nullptr;
+    auto removal = std::make_unique<Editor::DeleteAssetPathsCommand>(
+        std::vector<std::filesystem::path>{source}, assets,
+        Editor::UndoTrash::NewStepFolder(assets ? assets->GetAssetRoot() : std::filesystem::path()), MakeReplayFollower(source),
+        m_UndoRedo);
+    if (m_UndoRedo)
+        m_UndoRedo->Execute(std::move(removal));
+    else
+        removal->Do();
+}
+
+std::function<void(Editor::ReplayResult)> AnimationWindowPanel::MakeReplayFollower(std::filesystem::path file,
+                                                                                   std::filesystem::path fallback)
+{
+    // The step can outlive the panel. After a refused replay, the file at the path can be the one of another program.
+    return [panel = UIElement::MakeWeakRef(this), file = std::move(file), fallback = std::move(fallback),
+            shownSince = std::optional<std::filesystem::path>()](Editor::ReplayResult result) mutable
+    {
+        AnimationWindowPanel* window = panel.Get();
+        if (window && result != Editor::ReplayResult::Refused)
+            window->FollowReplay(file, fallback, shownSince);
+    };
+}
+
+void AnimationWindowPanel::FollowReplay(const std::filesystem::path& file, const std::filesystem::path& fallback,
+                                        std::optional<std::filesystem::path>& shownSince)
+{
+    std::error_code ec;
+    if (std::filesystem::exists(file, ec))
+    {
+        if (std::exchange(shownSince, std::nullopt) == ShownName())
+            (void)OpenAnimationAssetPath(file);
+        else
+            RefreshClipDropdown();
+        return;
+    }
+
+    if (!CloseAnimationAsset(file))
+    {
+        RefreshClipDropdown();
+        return;
+    }
+    if (!fallback.empty() && ShownName().empty())
+        (void)OpenAnimationAssetPath(fallback);
+    shownSince = ShownName();
+}
+
+bool AnimationWindowPanel::CloseAnimationAsset(const std::filesystem::path& file)
+{
+    const bool isClip = FileOfClip() == file;
+    const bool isTimeline = m_CurrentTimelinePath == file;
+    const bool isClipSet = m_CurrentClipSetPath == file;
+    if (!isClip && !isTimeline && !isClipSet)
+        return false;
+    if (isClip)
+        CloseClip();
+    if (isTimeline)
+        ShowTimeline(std::make_unique<TimeCompositeModel>(), {});
+    if (isClipSet)
+        ShowClipSet(std::make_unique<LaneClipModel>(), nullptr);
+    RefreshClipDropdown();
+    RefreshSequencerSidebar();
+    ShowAnimationManagerInspector();
+    return true;
 }
 
 void AnimationWindowPanel::ShowAnimationManagerInspector()
@@ -9705,7 +8811,7 @@ void AnimationWindowPanel::ShowAnimationManagerInspector()
                 .Set(Style::WhiteSpaceProp, WhiteSpace::Pre);
             parent->AddChild(std::move(label));
         };
-        auto addButton = [parent](const std::string& text, std::function<void()> fn)
+        auto addButton = [parent](const std::string& text, std::function<void()> fn) -> Button&
         {
             auto button = std::make_unique<Button>();
             button->SetText(text);
@@ -9713,7 +8819,9 @@ void AnimationWindowPanel::ShowAnimationManagerInspector()
             {
                 if (fn) fn();
             });
+            Button& added = *button;
             parent->AddChild(std::move(button));
+            return added;
         };
 
         parent->Style()
@@ -9726,15 +8834,22 @@ void AnimationWindowPanel::ShowAnimationManagerInspector()
             .Set(Style::PaddingLeft, StyleLength::Px(8.0f));
 
         addLabel("Asset", 0xFFFFFFFF);
-        addLabel(path.empty() ? "(None)" : path.filename().string());
-        addLabel(path.empty() ? "" : path.string(), 0xFF9C9C9C);
+        addLabel(path.empty() ? "(None)" : PathToUtf8(path.filename()));
+        addLabel(path.empty() ? "" : PathToNativeUtf8(path), 0xFF9C9C9C);
         addButton("New...", [this]()
         {
             if (auto* btn = dynamic_cast<Button*>(FindById("AnimationWindowNewAnimation"_sid)))
                 btn->TriggerClick();
         });
-        addButton("Duplicate...", [this]() { DuplicateCurrentAnimationAsset(); });
-        addButton("Rename...", [this]() { RenameCurrentAnimationAsset(); });
+        const auto addFileCommand = [&](const char* text, FileCommand command, std::function<void()> run)
+        {
+            Button& button = addButton(text, std::move(run));
+            const std::string refusal = DescribeFileCommandRefusal(command);
+            button.SetEnabled(refusal.empty());
+            button.SetTooltip(refusal);
+        };
+        addFileCommand("Duplicate...", FileCommand::Duplicate, [this]() { DuplicateCurrentAnimationAsset(); });
+        addFileCommand("Rename...", FileCommand::Rename, [this]() { RenameCurrentAnimationAsset(); });
         addButton("Edit Transitions...", [this]() { ShowAnimationTransitionsInspector(); });
         addButton("Open in Inspector", [this]()
         {
@@ -9742,7 +8857,7 @@ void AnimationWindowPanel::ShowAnimationManagerInspector()
             if (m_OnRevealInAssetsPanel && !inspectPath.empty())
                 m_OnRevealInAssetsPanel(inspectPath);
         });
-        addButton("Remove", [this]() { RemoveCurrentAnimationAsset(); });
+        addFileCommand("Remove", FileCommand::Remove, [this]() { RemoveCurrentAnimationAsset(); });
     });
 }
 
@@ -9807,78 +8922,119 @@ void AnimationWindowPanel::ShowAnimationTransitionsInspector()
     });
 }
 
-bool AnimationWindowPanel::OpenTimeline(const std::filesystem::path& path)
+namespace
+{
+// Reads the file `path` of a `kind` ("Timeline") into `model` through `load`. After a refusal the user sees the reason.
+template <typename Model>
+bool OpenJsonFile(std::string_view kind, const std::filesystem::path& path, Model& model,
+                  bool (*load)(const nlohmann::json&, Model&, std::string&))
+{
+    std::string text;
+    std::string reason = "the file cannot be read; check that it exists and that no other program holds it open";
+    if (nlohmann::json document; ReadFileTextShared(path, text) && Serialization::ParseJson(text, document, reason) &&
+                                 load(document, model, reason))
+        return true;
+    ReportFileNotOpened(kind, path, reason);
+    return false;
+}
+
+bool LoadTimelineModel(const nlohmann::json& document, TimeCompositeModel& model, std::string& outError)
+{
+    return Editor::LoadCompositeModelFromTimelineDocument(document, model, &outError);
+}
+} // namespace
+
+bool AnimationWindowPanel::DoOpenTimeline(const std::filesystem::path& path)
 {
     if (path.empty())
         return false;
 
-    // The editor reads the file itself: it also edits the editorOnly block, which the run-time
-    // timeline asset does not keep.
-    std::string text;
-    if (!ReadFileTextShared(path, text))
-    {
-        Logger::Log::Error(
-            "Timeline: '{}' does not open: the file cannot be read; check that it exists and that no other program holds it open",
-            path.generic_string());
+    // The editor reads the file itself: it also edits the editorOnly parts, which the run-time timeline asset does not keep.
+    auto model = std::make_unique<TimeCompositeModel>();
+    if (!OpenJsonFile("Timeline", path, *model, LoadTimelineModel))
         return false;
-    }
-    nlohmann::json document;
-    std::string loadError;
-    if (!Serialization::ParseJson(text, document, loadError))
-    {
-        Logger::Log::Error("Timeline: '{}' does not open: {}", path.generic_string(), loadError);
-        return false;
-    }
-
-    if (!m_CompositeModel)
-        m_CompositeModel = std::make_unique<TimeCompositeModel>();
-    if (!Editor::LoadCompositeModelFromTimelineDocument(document, *m_CompositeModel, &loadError))
-    {
-        Logger::Log::Error("Timeline: '{}' does not open: {}", path.generic_string(), loadError);
-        return false;
-    }
-
-    m_CurrentTimelinePath  = path;
-    m_TimelineDirty        = false;
-
-    m_SelectedCompositeTrack = static_cast<size_t>(-1);
-    m_SelectedCompositeClip  = static_cast<size_t>(-1);
-    if (m_TimeCompositeView)
-    {
-        m_TimeCompositeView->ClearSelection();
-        m_TimeCompositeView->SetModel(m_CompositeModel.get());
-        m_TimeCompositeView->MarkDirty(VisualDirty);
-    }
+    ShowTimeline(std::move(model), path);
     return true;
 }
 
-bool AnimationWindowPanel::OpenClipSet(const std::filesystem::path& path)
+void AnimationWindowPanel::ShowTimeline(std::unique_ptr<TimeCompositeModel> model, const std::filesystem::path& path)
+{
+    EndTimelineNumberEdit();
+    if (m_TimeCompositeView)
+    {
+        m_TimeCompositeView->ClearSelection();
+        m_TimeCompositeView->SetModel(model.get());
+        m_TimeCompositeView->MarkDirty(VisualDirty);
+    }
+    // A drag that began in the timeline before ends without an undo step.
+    ClearPendingPanelUndoGesture();
+    m_CompositeModel = std::move(model);
+    m_CurrentTimelinePath = path;
+    m_TimelineId = FileId(path);
+    MarkOpened(AnimationFile::Timeline);
+    m_SelectedCompositeTrack = static_cast<size_t>(-1);
+    m_SelectedCompositeClip = static_cast<size_t>(-1);
+    m_SelectedTimelineKeyTrack = static_cast<size_t>(-1);
+    m_SelectedTimelineKey = static_cast<size_t>(-1);
+    RefreshTimelineInspector();
+    UpdateTitle();
+}
+
+uint64 AnimationWindowPanel::FileId(const std::filesystem::path& path)
+{
+    if (path.empty())
+        return ++m_LastFileId;
+    const std::string key = AssetPathKey(path);
+    if (const uint64* known = m_FileIds.Find(key))
+        return *known;
+    return m_FileIds.InsertOrAssign(key, ++m_LastFileId);
+}
+
+uint64 AnimationWindowPanel::ShownFileId() const
+{
+    switch (ShownFile())
+    {
+    case AnimationFile::Clip:
+        return m_ClipId; // the steps of its markers, which are in no file
+    case AnimationFile::Timeline:
+        return m_TimelineId;
+    case AnimationFile::ClipSet:
+        return m_ClipSetId;
+    }
+    return 0;
+}
+
+bool AnimationWindowPanel::DoOpenClipSet(const std::filesystem::path& path)
 {
     if (path.empty())
         return false;
 
-    auto asset = std::make_shared<ClipSetAsset>(GUID::Null(), path);
-    if (!asset->Load())
+    auto model = std::make_unique<LaneClipModel>();
+    if (!OpenJsonFile("Clip Set", path, *model, DeserializeLaneClipModel))
         return false;
+    if (const std::vector<std::string> unknown = std::exchange(model->unknownFields, {}); !unknown.empty())
+        ReportUnknownFields("Clip Set", path, unknown);
+    ShowClipSet(std::move(model), std::make_shared<ClipSetAsset>(GUID::Null(), path));
+    return true;
+}
 
-    if (!m_LaneClipModel)
-        m_LaneClipModel = std::make_unique<LaneClipModel>();
-    if (!DeserializeLaneClipModel(asset->GetDocument(), *m_LaneClipModel))
-        return false;
-
-    m_CurrentClipSetAsset = asset;
-    m_CurrentClipSetPath  = path;
-    m_ClipSetDirty        = false;
-
-    m_SelectedLane     = static_cast<size_t>(-1);
-    m_SelectedLaneClip = static_cast<size_t>(-1);
+void AnimationWindowPanel::ShowClipSet(std::unique_ptr<LaneClipModel> model, std::shared_ptr<ClipSetAsset> asset)
+{
     if (m_LaneClipEditorView)
     {
         m_LaneClipEditorView->ClearSelection();
-        m_LaneClipEditorView->SetModel(m_LaneClipModel.get());
+        m_LaneClipEditorView->SetModel(model.get());
         m_LaneClipEditorView->MarkDirty(VisualDirty);
     }
-    return true;
+    m_LaneClipModel = std::move(model);
+    m_CurrentClipSetAsset = std::move(asset);
+    m_CurrentClipSetPath =
+        m_CurrentClipSetAsset ? m_CurrentClipSetAsset->GetPath().OnDisk() : std::filesystem::path();
+    m_ClipSetId = FileId(m_CurrentClipSetPath);
+    MarkOpened(AnimationFile::ClipSet);
+    m_SelectedLane = static_cast<size_t>(-1);
+    m_SelectedLaneClip = static_cast<size_t>(-1);
+    UpdateTitle();
 }
 
 bool AnimationWindowPanel::OpenAnimation(const std::filesystem::path& path, uint32 selectedAnimationIndex)
@@ -9886,19 +9042,9 @@ bool AnimationWindowPanel::OpenAnimation(const std::filesystem::path& path, uint
     if (path.empty())
         return false;
 
-    if (m_Dirty && m_CurrentClipAsset && m_UnsavedChangesModal)
-    {
-        m_PendingOpenPath  = path;
-        m_PendingOpenIndex = selectedAnimationIndex;
-        const std::string filename = m_CurrentClipPath.empty()
-            ? "Untitled.anim"
-            : m_CurrentClipPath.filename().string();
-        m_UnsavedChangesModal->Show(
-            "Unsaved Changes",
-            "\"" + filename + "\" has unsaved changes.\nSave before opening a new animation?");
+    if (AskBeforeReplacing(AnimationFile::Clip, std::format("opening \"{}\"", OnDiskFileName(path)),
+                           [this, path, selectedAnimationIndex]() { (void)DoOpenAnimation(path, selectedAnimationIndex); }))
         return false;
-    }
-
     return DoOpenAnimation(path, selectedAnimationIndex);
 }
 
@@ -9911,7 +9057,11 @@ bool AnimationWindowPanel::DoOpenAnimation(const std::filesystem::path& path, ui
     auto clip = std::make_shared<AnimationClip>(GUID::Null(), clipPath);
     clip->SetSelectedAnimationIndex(selectedAnimationIndex);
     if (!clip->Load())
+    {
+        if (!IsModelFile(clipPath)) // the caller speaks for a model
+            ReportFileNotOpened("Animation Clip", clipPath, "it cannot be read; the log has the details");
         return false;
+    }
 
     const std::string clipExtension = LowerCaseExtension(clipPath);
     if (clipExtension != ".anim" && clipExtension != ".animation")
@@ -9926,7 +9076,12 @@ bool AnimationWindowPanel::DoOpenAnimation(const std::filesystem::path& path, ui
         // A lookup through the resolver's const queries: the unknown-file mode has no effect.
         const Scene::AssetManagerSceneResolver lookup(assets, assets.GetAssetRoot(),
                                                       Scene::AssetManagerSceneResolver::UnknownFile::AssignGuid);
-        m_PreviewModelPath = PathFromUtf8(ResolveClipSourceModel(lookup, *clip).path);
+        const AssetReference model = ResolveClipSourceModel(lookup, *clip);
+        m_PreviewModelPath = PathFromUtf8(model.path);
+        // A save then writes the GUID of the model that the clip uses, as the save of a scene does.
+        if (!model.guid.IsNull())
+            clip->SetSource(AssetReference(model.guid, AssetType::Model, clip->GetSourceModel().path),
+                            clip->GetSourceAnimationIndex());
     }
     else
     {
@@ -9953,65 +9108,69 @@ bool AnimationWindowPanel::DoOpenAnimation(const std::filesystem::path& path, ui
     return true;
 }
 
+void AnimationWindowPanel::CloseClip()
+{
+    m_CurrentClipAsset.reset();
+    m_CurrentClipPath.clear();
+    m_PreviewModelPath.clear();
+    ClearDirty();
+    SetCurrentClip(nullptr);
+}
+
 bool AnimationWindowPanel::SaveCurrentClip()
 {
-    if (!m_CurrentClipAsset)
-        return false;
-
-    if (!EnsureEditableClip())
-        return false;
-
-    std::filesystem::path savePath = m_CurrentClipPath;
-    if (savePath.empty())
-        savePath = GetSuggestedEditablePath();
-
-    return SaveClipToPath(savePath);
+    return SaveOpenFile(AnimationFile::Clip);
 }
 
 namespace
 {
-bool WriteJsonFile(const std::filesystem::path& path, const nlohmann::json& doc);
+bool WriteJsonFile(const std::filesystem::path& path, const std::filesystem::path& openFile,
+                   const nlohmann::json& doc, std::string& reason);
 } // namespace
 
 bool AnimationWindowPanel::SaveCurrentTimeline()
 {
-    if (m_CurrentTimelinePath.empty() || !m_CompositeModel)
+    return SaveOpenFile(AnimationFile::Timeline);
+}
+
+bool AnimationWindowPanel::SaveTimelineToPath(const std::filesystem::path& path, std::string& reason)
+{
+    EndTimelineNumberEdit(); // the numbers before and after the save are two steps
+    if (path.empty() || !m_CompositeModel)
         return false;
 
     const nlohmann::json doc = Editor::SaveTimelineDocumentFromCompositeModel(*m_CompositeModel);
-    if (!WriteJsonFile(m_CurrentTimelinePath, doc))
+    if (!WriteJsonFile(path, m_CurrentTimelinePath, doc, reason))
         return false;
+    Editor::NoteSourceAssetSaved(path);
 
-    m_TimelineDirty = false;
-    if (!HasUnsavedChanges())
-        ClearDirty();
-    else
-        UpdateTitle();
+    m_CurrentTimelinePath = path;
+    m_FileIds.InsertOrAssign(AssetPathKey(path), m_TimelineId);
+    MarkSaved(AnimationFile::Timeline);
+    UpdateTitle();
     return true;
 }
 
 bool AnimationWindowPanel::SaveCurrentClipSet()
 {
-    if (!m_CurrentClipSetAsset || !m_LaneClipModel)
+    return SaveOpenFile(AnimationFile::ClipSet);
+}
+
+bool AnimationWindowPanel::SaveClipSetToPath(const std::filesystem::path& path, std::string& reason)
+{
+    if (path.empty() || !m_LaneClipModel)
         return false;
 
-    std::filesystem::path savePath = m_CurrentClipSetPath;
-    if (savePath.empty())
-        savePath = m_CurrentClipSetAsset->GetPath();
-    if (savePath.empty())
+    if (!WriteJsonFile(path, m_CurrentClipSetPath, SerializeLaneClipModel(*m_LaneClipModel), reason))
         return false;
+    Editor::NoteSourceAssetSaved(path);
 
-    const nlohmann::json doc = SerializeLaneClipModel(*m_LaneClipModel);
-    if (!WriteJsonFile(savePath, doc))
-        return false;
-
-    m_CurrentClipSetPath = savePath;
-    m_CurrentClipSetAsset->SetDocument(doc);
-    m_ClipSetDirty = false;
-    if (!HasUnsavedChanges())
-        ClearDirty();
-    else
-        UpdateTitle();
+    if (!m_CurrentClipSetAsset)
+        m_CurrentClipSetAsset = std::make_shared<ClipSetAsset>(GUID::Null(), path);
+    m_CurrentClipSetPath = path;
+    m_FileIds.InsertOrAssign(AssetPathKey(path), m_ClipSetId);
+    MarkSaved(AnimationFile::ClipSet);
+    UpdateTitle();
     return true;
 }
 
@@ -10020,11 +9179,11 @@ void AnimationWindowPanel::UpdateTitle()
     std::string title = GetPanelBaseTitle();
     if (m_PanelKind == PanelKind::Timeline && !m_CurrentTimelinePath.empty())
     {
-        title += ": " + m_CurrentTimelinePath.filename().string();
+        title += ": " + PathToUtf8(m_CurrentTimelinePath.filename());
     }
     else if (m_PanelKind == PanelKind::ClipEditor && !m_CurrentClipSetPath.empty())
     {
-        title += ": " + m_CurrentClipSetPath.filename().string();
+        title += ": " + PathToUtf8(m_CurrentClipSetPath.filename());
     }
     else if (m_PanelKind == PanelKind::ClipEditor && m_CurrentClipSetAsset)
     {
@@ -10032,38 +9191,37 @@ void AnimationWindowPanel::UpdateTitle()
     }
     else if (!m_CurrentClipPath.empty())
     {
-        title += ": " + m_CurrentClipPath.filename().string();
+        title += ": " + PathToUtf8(m_CurrentClipPath.filename());
     }
     else if (m_CurrentClipAsset)
     {
         title += ": Untitled.anim";
     }
 
-    if (HasUnsavedChanges())
+    const bool isUnsaved = HasUnsavedChanges();
+    if (isUnsaved)
         title += " *";
 
     SetTitle(title);
+    if (!m_UnsavedIndicator)
+        return;
+    if (isUnsaved)
+        m_UnsavedIndicator->RemoveClass("hidden");
+    else
+        m_UnsavedIndicator->AddClass("hidden");
 }
 
 void AnimationWindowPanel::MarkDirty()
 {
-    m_Dirty = true;
+    MarkChanged(AnimationFile::Clip);
     UpdateTitle();
-    if (m_UnsavedIndicator)
-        m_UnsavedIndicator->RemoveClass("hidden");
 }
 
 void AnimationWindowPanel::ClearDirty()
 {
-    m_Dirty = false;
+    MarkOpened(AnimationFile::Clip);
+    m_CopyStem.clear(); // a clip without changes has its file, or is no copy
     UpdateTitle();
-    if (m_UnsavedIndicator)
-    {
-        if (HasUnsavedChanges())
-            m_UnsavedIndicator->RemoveClass("hidden");
-        else
-            m_UnsavedIndicator->AddClass("hidden");
-    }
 }
 
 bool AnimationWindowPanel::EnsureEditableClip()
@@ -10071,45 +9229,86 @@ bool AnimationWindowPanel::EnsureEditableClip()
     if (!m_CurrentClipAsset)
         return false;
 
+    EndCurveOptions(CurveOptionsEnd::Keep);
     if (m_CurrentClipAsset->IsEditable())
         return true;
 
     m_NewClip = std::make_shared<AnimationClip>(GUID::Null(), std::filesystem::path());
     m_NewClip->CopyFrom(*m_CurrentClipAsset);
     m_CurrentClipAsset = m_NewClip;
-    m_CurrentClipPath = GetSuggestedEditablePath();
-    SetCurrentClip(m_CurrentClipAsset.get());
-    RefreshPropertyTree();
+    NameEditableCopy();
+    m_CurrentClip = m_NewClip.get();
+    // An edit command calls this between the read of the selected keys and their edit, and a drag calls it in its loop.
+    // The copy has the same channels and keys, so the selection, the shown range, the property rows with their locks and
+    // pins, a running drag and its undo step go on with it.
+    if (m_DopeSheetView)
+        m_DopeSheetView->ContinueWithCopy(m_CurrentClip);
+    if (m_CurvesGraphView)
+        m_CurvesGraphView->ContinueWithCopy(m_CurrentClip);
+    if (m_PendingCurveUndoClip)
+        m_PendingCurveUndoClip = m_NewClip;
     RefreshSequencingModels();
+    UpdatePreviewBinding();
     MarkDirty();
+    // The copy has no file, so it stays unsaved after an undo of its first edit.
+    m_PendingCurveUndoContent = ContentOf(AnimationFile::Clip).Shown;
     return true;
 }
 
-bool AnimationWindowPanel::SaveClipToPath(const std::filesystem::path& path)
+namespace
 {
+// Runs `write`, which writes `path`. `openFile` is the file that the window shows, empty for none. Each other file is
+// registered as a new one, also when a file is there: an asset can still be loaded from a deleted file of that name.
+template <typename Write>
+bool WriteAssetFile(const std::filesystem::path& path, const std::filesystem::path& openFile, const Write& write)
+{
+    std::error_code ec;
+    const bool isNewFile = AssetPathKey(path) != AssetPathKey(openFile) || !std::filesystem::exists(path, ec);
+    if (!write())
+        return false;
+    if (isNewFile)
+        (void)EngineCore::GetInstance().GetAssetManager().RegisterCreatedFile(path);
+    return true;
+}
+} // namespace
+
+bool AnimationWindowPanel::SaveClipToPath(const std::filesystem::path& path, std::string& reason)
+{
+    EndKeyNumberEdit(); // else Enter after the save marks the clip again
     if (!m_CurrentClipAsset || path.empty())
         return false;
 
     std::error_code ec;
     if (!path.parent_path().empty())
         std::filesystem::create_directories(path.parent_path(), ec);
-
-    if (!m_CurrentClipAsset->SaveToPath(path))
+    if (!WriteAssetFile(path, m_CurrentClipPath, [&] { return m_CurrentClipAsset->SaveToPath(path, &reason); }))
         return false;
+    Editor::NoteSourceAssetSaved(path);
 
     m_CurrentClipPath = path;
-    ClearDirty();
+    MarkSaved(AnimationFile::Clip);
+    m_CopyStem.clear();
+    UpdateTitle();
     return true;
 }
 
 namespace
 {
-bool WriteJsonFile(const std::filesystem::path& path, const nlohmann::json& doc)
+// Writes `doc` as the whole of `path`. A new file takes the place of the old one, so a write that fails keeps the old
+// file whole. False then, with the reason in `reason`.
+bool WriteJsonFile(const std::filesystem::path& path, const std::filesystem::path& openFile,
+                   const nlohmann::json& doc, std::string& reason)
 {
-    std::ofstream out(path);
-    if (!out.is_open()) return false;
-    out << doc.dump(2);
-    return out.good();
+    return WriteAssetFile(path, openFile, [&] { return FileSystem::ReplaceFileContents(path, doc.dump(2), &reason); });
+}
+
+// Tells the user that New could not write `path` for `reason`: the window keeps the file that it shows.
+void ReportNewFileNotWritten(std::string_view kind, const std::filesystem::path& path, std::string_view reason)
+{
+    Logger::Log::Error("New {}: cannot write '{}': {}. Make sure that you can write to the folder and to the file, that "
+                       "no other program has the file open and that the drive has free space, then try again.",
+                       kind, PathToUtf8(path), reason);
+    Editor::ReportFailedCreate(kind, path.parent_path());
 }
 } // namespace
 
@@ -10117,24 +9316,15 @@ void AnimationWindowPanel::CreateNewTimelineAtPath(const std::filesystem::path& 
 {
     if (path.empty()) return;
 
-    if (!m_CompositeModel)
-        m_CompositeModel = std::make_unique<TimeCompositeModel>();
-    *m_CompositeModel = TimeCompositeModel{};
-
-    nlohmann::json doc = SerializeTimeCompositeModel(*m_CompositeModel);
-    if (!WriteJsonFile(path, doc)) return;
-
-    m_CurrentTimelinePath  = path;
-    m_TimelineDirty        = false;
-
-    m_SelectedCompositeTrack = static_cast<size_t>(-1);
-    m_SelectedCompositeClip  = static_cast<size_t>(-1);
-    if (m_TimeCompositeView)
+    // The open timeline stays when the new file cannot be written.
+    auto model = std::make_unique<TimeCompositeModel>();
+    if (std::string reason; !WriteJsonFile(path, {}, Editor::SaveTimelineDocumentFromCompositeModel(*model), reason))
     {
-        m_TimeCompositeView->ClearSelection();
-        m_TimeCompositeView->SetModel(m_CompositeModel.get());
-        m_TimeCompositeView->MarkDirty(VisualDirty);
+        ReportNewFileNotWritten("Timeline", path, reason);
+        return;
     }
+
+    ShowTimeline(std::move(model), path);
     RefreshSequencerSidebar();
 }
 
@@ -10142,34 +9332,21 @@ void AnimationWindowPanel::CreateNewClipSetAtPath(const std::filesystem::path& p
 {
     if (path.empty()) return;
 
-    if (!m_LaneClipModel)
-        m_LaneClipModel = std::make_unique<LaneClipModel>();
-    *m_LaneClipModel = LaneClipModel{};
-
-    nlohmann::json doc = SerializeLaneClipModel(*m_LaneClipModel);
-    if (!WriteJsonFile(path, doc)) return;
-
-    auto asset = std::make_shared<ClipSetAsset>(GUID::Null(), path);
-    asset->SetDocument(doc);
-    m_CurrentClipSetAsset = asset;
-    m_CurrentClipSetPath  = path;
-    m_ClipSetDirty        = false;
-
-    m_SelectedLane     = static_cast<size_t>(-1);
-    m_SelectedLaneClip = static_cast<size_t>(-1);
-    if (m_LaneClipEditorView)
+    // The open clip set stays when the new file cannot be written.
+    auto model = std::make_unique<LaneClipModel>();
+    if (std::string reason; !WriteJsonFile(path, {}, SerializeLaneClipModel(*model), reason))
     {
-        m_LaneClipEditorView->ClearSelection();
-        m_LaneClipEditorView->SetModel(m_LaneClipModel.get());
-        m_LaneClipEditorView->MarkDirty(VisualDirty);
+        ReportNewFileNotWritten("Clip Set", path, reason);
+        return;
     }
+
+    ShowClipSet(std::move(model), std::make_shared<ClipSetAsset>(GUID::Null(), path));
     RefreshSequencerSidebar();
 }
 
 void AnimationWindowPanel::CreateNewAnimationAtPath(const std::filesystem::path& path)
 {
-    // Create a new animation clip with the chosen path
-    m_NewClip = std::make_shared<AnimationClip>(GUID::Null(), path);
+    auto clip = std::make_shared<AnimationClip>(GUID::Null(), path);
     AnimKeyframe k0{};
     k0.time = 0.0f;
     k0.rotation[3] = 1.0f;
@@ -10182,12 +9359,20 @@ void AnimationWindowPanel::CreateNewAnimationAtPath(const std::filesystem::path&
     ch.boneIndex = 0;
     ch.path = AnimPath::Translation;
     ch.keys = {k0, k1};
-    m_NewClip->SetChannelsAndDurationForTest({ch}, 1.0f);
+    clip->SetChannelsAndDurationForTest({ch}, 1.0f);
+
+    // The open clip stays when the new file cannot be written.
+    if (std::string reason; !WriteAssetFile(path, {}, [&] { return clip->SaveToPath(path, &reason); }))
+    {
+        ReportNewFileNotWritten("Animation Clip", path, reason);
+        return;
+    }
+    Editor::NoteSourceAssetSaved(path);
+
+    m_NewClip = std::move(clip);
     m_CurrentClipAsset = m_NewClip;
     m_CurrentClipPath = path;
-
-    // Save the file immediately
-    (void)SaveClipToPath(path);
+    ClearDirty();
     m_PreviewModelPath.clear();
     SetCurrentClip(m_CurrentClipAsset.get());
     UpdatePlaybackRangeFromCurrentClip();
@@ -10208,9 +9393,6 @@ void AnimationWindowPanel::RefreshPropertyTree()
     m_TreeNodeChannels.clear();
     m_ComponentLeafIndex.clear();
     m_RowToTreeId.clear();
-    m_LockedTreeIds.clear();
-    m_PinnedTreeIds.clear();
-    m_TreeColorTags.clear();
     m_BoneTreeIds.clear();
 
     TreeId nextId = 1;
@@ -10417,6 +9599,19 @@ void AnimationWindowPanel::RefreshPropertyTree()
         m_TreeNodeChannels[objectRootId] = std::move(objectChannels);
     }
 
+    // With the same properties each row has its id again, so its pin, its color tag and its closed state stay.
+    std::vector<std::pair<TreeId, String>> shape;
+    shape.reserve(nodes.size());
+    for (const AnimationTreeNode& node : nodes)
+        shape.emplace_back(node.ParentId, node.Label);
+    const bool keepsRows = shape == m_PropertyTreeShape;
+    m_PropertyTreeShape = std::move(shape);
+    if (!keepsRows)
+    {
+        m_PinnedTreeIds.clear();
+        m_TreeColorTags.clear();
+    }
+
     if (m_PropertyFilter == PropertyFilter::ChannelsOnly && !nodes.empty())
     {
         // Re-parent every node that has channel bindings (Translation/Rotation/Scale + components)
@@ -10580,10 +9775,18 @@ void AnimationWindowPanel::RefreshPropertyTree()
         nodes = std::move(filtered);
     }
 
+    std::vector<TreeId> shownRows;
+    shownRows.reserve(nodes.size());
+    for (const AnimationTreeNode& node : nodes)
+        shownRows.push_back(node.Id);
+    const bool showsOtherRows = !keepsRows || shownRows != m_ShownPropertyRows;
+    m_ShownPropertyRows = std::move(shownRows);
+
     m_PropertiesTreeProvider = std::make_unique<AnimationChannelTreeProvider>(std::move(nodes));
     m_PropertiesTree->SetDataProvider(m_PropertiesTreeProvider.get());
     m_SuppressDSRowRebuild = true;
-    m_PropertiesTree->ExpandAll();
+    if (showsOtherRows)
+        m_PropertiesTree->ExpandAll();
     m_SuppressDSRowRebuild = false;
     BuildDopeSheetTrackRows();
     if (m_DopeSheetView)
@@ -10616,14 +9819,19 @@ void AnimationWindowPanel::EnsurePropertyTreeRowActions(UIElement* row)
         if (e.Button != 0) return;
         const auto it = m_RowToTreeId.find(row);
         if (it == m_RowToTreeId.end() || it->second == 0) return;
-        const TreeId id = it->second;
-        const bool nowLocked = m_LockedTreeIds.insert(id).second;
-        if (!nowLocked) m_LockedTreeIds.erase(id);
-        for (TreeId selId : GetEffectiveSelection(id))
+        const bool nowLocked = !IsPropertyRowLocked(it->second);
+        for (TreeId selId : GetEffectiveSelection(it->second))
         {
-            if (selId == id) continue;
-            if (nowLocked) m_LockedTreeIds.insert(selId);
-            else           m_LockedTreeIds.erase(selId);
+            const auto channels = m_TreeNodeChannels.find(selId);
+            if (channels == m_TreeNodeChannels.end())
+                continue;
+            for (int channel : channels->second)
+            {
+                if (nowLocked)
+                    m_LockedChannels.insert(channel);
+                else
+                    m_LockedChannels.erase(channel);
+            }
         }
         for (const auto& [rowEl, treeId] : m_RowToTreeId)
             UpdatePropertyTreeRowActionState(treeId, rowEl);
@@ -10737,8 +9945,12 @@ void AnimationWindowPanel::EnsurePropertyTreeRowActions(UIElement* row)
         }
         const uint32 originalArgb = currentArgb;
 
-        auto applyColor = [this, component, channel](uint32_t argb, bool persist)
+        auto applyColor = [this, panel = MakeWeakRef(this), component, channel, clipId = m_ClipId](uint32_t argb,
+                                                                                                                 bool persist)
         {
+            // The window stays open when another clip or another layout comes.
+            if (!panel.Get() || (channel >= 0 && clipId != m_ClipId))
+                return;
             if (channel >= 0)
             {
                 const uint32 key = ((static_cast<uint32>(channel) + 1u) << 8u) | component;
@@ -10791,7 +10003,7 @@ void AnimationWindowPanel::UpdatePropertyTreeRowActionState(TreeId id, UIElement
     }
     if (!actions) return;
 
-    const bool locked = m_LockedTreeIds.count(id) != 0;
+    const bool locked = IsPropertyRowLocked(id);
     const bool pinned = m_PinnedTreeIds.count(id) != 0;
     if (locked) actions->AddClass("any-active"); else actions->RemoveClass("any-active");
 
@@ -11122,11 +10334,40 @@ void AnimationWindowPanel::RefreshChannelSelection(bool syncTreeSelection)
     }
 
     UpdateInterpolationButtonState();
+    UpdateStatsBar();
     ApplyAutoFitHeightIfEnabled();
+}
+
+void AnimationWindowPanel::MovePlayhead(float time)
+{
+    m_TimelineState.currentTime = std::clamp(time, m_TimelineState.viewStart, m_TimelineState.viewEnd);
+    UpdateTimelineRulerAndLabels();
+    UpdateCurrentFrameLabel();
+}
+
+void AnimationWindowPanel::BeginSeek()
+{
+    if (m_IsSeekActive)
+        return;
+    m_IsSeekActive = true;
+    m_SeekBeforeTime = m_TimelineState.currentTime;
+}
+
+void AnimationWindowPanel::EndSeek()
+{
+    if (!m_IsSeekActive)
+        return;
+    m_IsSeekActive = false;
+    if (m_UndoRedo && m_TimelineState.currentTime != m_SeekBeforeTime)
+        m_UndoRedo->CommitAlreadyApplied(std::make_unique<AnimationSeekCommand>(
+            this, m_SeekBeforeTime, m_TimelineState.currentTime,
+            [](AnimationWindowPanel& panel, float time) { panel.MovePlayhead(time); }));
 }
 
 void AnimationWindowPanel::BeginClipUndoGesture(const char* actionName)
 {
+    EndKeyDrag();
+    EndKeyNumberEdit();
     ClearPendingClipUndoGesture();
 
     if (!m_UndoRedo || !m_CurrentClipAsset)
@@ -11138,6 +10379,7 @@ void AnimationWindowPanel::BeginClipUndoGesture(const char* actionName)
 
     m_PendingCurveUndoClip = m_CurrentClipAsset;
     m_PendingCurveUndoBefore.assign(snapshot.begin(), snapshot.end());
+    m_PendingCurveUndoContent = ContentOf(AnimationFile::Clip).Shown;
     m_PendingCurveUndoName = actionName ? actionName : "Edit Animation Curve";
     // Capture the current retime in/out so undo/redo can restore it together
     // with the keyframe times. This is harmless for non-retime gestures —
@@ -11146,10 +10388,11 @@ void AnimationWindowPanel::BeginClipUndoGesture(const char* actionName)
     {
         m_PendingRetimeRegionBefore = m_CurvesGraphView->GetRetimeRegion();
         m_PendingRetimeRegionCaptured = true;
+        m_PendingSelectedKeysBefore = m_CurvesGraphView->GetSelectedKeyframes();
     }
 }
 
-void AnimationWindowPanel::CommitClipUndoGesture()
+void AnimationWindowPanel::CommitClipUndoGesture(std::optional<std::vector<CurvesGraphView::SelectedKey>> selectedKeys)
 {
     if (!m_UndoRedo || !m_PendingCurveUndoClip || m_PendingCurveUndoBefore.empty())
     {
@@ -11170,43 +10413,98 @@ void AnimationWindowPanel::CommitClipUndoGesture()
         const bool regionCaptured = m_PendingRetimeRegionCaptured;
         const CurvesGraphView::RetimeRegionState beforeRegion = m_PendingRetimeRegionBefore;
         CurvesGraphView::RetimeRegionState afterRegion;
+        const std::vector<CurvesGraphView::SelectedKey> beforeKeys = m_PendingSelectedKeysBefore;
+        std::vector<CurvesGraphView::SelectedKey> afterKeys;
         if (regionCaptured && m_CurvesGraphView)
+        {
             afterRegion = m_CurvesGraphView->GetRetimeRegion();
-        const std::vector<std::uint8_t> beforeBytesCopy = m_PendingCurveUndoBefore;
+            afterKeys = selectedKeys ? *std::move(selectedKeys) : m_CurvesGraphView->GetSelectedKeyframes();
+        }
 
         auto cmd = std::make_unique<AnimationClipSnapshotCommand>(
             m_PendingCurveUndoName,
+            this,
             m_PendingCurveUndoClip,
             m_PendingCurveUndoBefore,
             afterBytes,
-            [this, regionCaptured, beforeRegion, afterRegion, beforeBytesCopy](AnimationClip* clip)
+            [regionCaptured, beforeRegion, afterRegion, beforeKeys, afterKeys, before = m_PendingCurveUndoContent,
+             after = ContentOf(AnimationFile::Clip).Shown](AnimationWindowPanel& panel, const AnimationClip& clip, bool undone)
             {
-                if (!clip)
+                if (!panel.RefreshAfterClipStep(clip, undone ? before : after) || !regionCaptured || !panel.m_CurvesGraphView)
                     return;
-                MarkDirty();
-                if (m_CurrentClip == clip)
-                    RefreshDiscreteClipEditState();
-
-                // Restore the retime in/out alongside the keyframe state.
-                // m_OnApplied fires for both Undo() and Redo(); infer which
-                // by comparing the just-restored clip bytes to the captured
-                // before-snapshot — equal means we're at the gesture's
-                // start (Undo) and apply the pre-gesture region.
-                if (regionCaptured && m_CurvesGraphView && m_CurrentClipAsset)
-                {
-                    Vector<uint8> nowBytes;
-                    if (m_CurrentClipAsset->SaveToData(nowBytes))
-                    {
-                        const std::vector<std::uint8_t> now(nowBytes.begin(), nowBytes.end());
-                        const bool isBefore = (now == beforeBytesCopy);
-                        m_CurvesGraphView->SetRetimeRegion(isBefore ? beforeRegion : afterRegion);
-                    }
-                }
+                panel.m_CurvesGraphView->SetRetimeRegion(undone ? beforeRegion : afterRegion);
+                // A selected key is found by its time, so the selection goes to the times of the restored keys.
+                panel.SelectKeysAtTheirNewTimes(undone ? beforeKeys : afterKeys);
+                panel.UpdateStatsBar();
             });
         m_UndoRedo->CommitAlreadyApplied(std::move(cmd));
     }
+    else if (m_PendingCurveUndoClip == m_CurrentClipAsset) // a drag that came back
+    {
+        ContentOf(AnimationFile::Clip).Shown = m_PendingCurveUndoContent;
+        UpdateTitle();
+    }
 
     ClearPendingClipUndoGesture();
+}
+
+void AnimationWindowPanel::StartKeyDrag(const char* actionName)
+{
+    BeginClipUndoGesture(actionName);
+    m_KeyDrag.emplace();
+    if (m_UndoRedo)
+        m_KeyDragGesture = m_UndoRedo->OpenHeldGesture([this]() { EndKeyDrag(); });
+}
+
+bool AnimationWindowPanel::DragKeys(uint32 component, std::vector<Editor::DraggedKey> keys)
+{
+    if (!m_KeyDrag || keys.empty() || !EnsureEditableClip() || !m_CurrentClipAsset)
+        return false;
+    m_KeyDrag->Apply(*m_CurrentClipAsset, component, keys);
+    FastHashSet<int> channels;
+    for (const Editor::DraggedKey& key : keys)
+        if (channels.insert(key.Channel).second)
+            RecomputeAutoTangents(static_cast<size_t>(key.Channel));
+    RefreshEditedClipState();
+    UpdateStatsBar();
+    return true;
+}
+
+void AnimationWindowPanel::EndKeyDrag()
+{
+    if (!m_KeyDrag)
+        return;
+    const std::optional<float> durationBefore = m_KeyDrag->GetStartDuration();
+    m_KeyDrag.reset();
+    m_KeyDragGesture.Close();
+    CommitClipUndoGesture();
+    // The selected keys have other times now. That is no change of the selection, so it makes no undo step.
+    m_LastSelectionSnapshot = CaptureSelectionSnapshot();
+    if (durationBefore)
+        FollowClipDuration(*durationBefore);
+    UpdateStatsBar();
+}
+
+void AnimationWindowPanel::NudgeSelectedKeys(float deltaTime)
+{
+    std::vector<Editor::DraggedKey> keys;
+    std::vector<CurvesGraphView::SelectedKey> selected;
+    for (const CurvesGraphView::SelectedKey& selectedKey : m_CurvesGraphView->GetSelectedKeyframes())
+        if (m_LockedChannels.contains(selectedKey.Channel))
+            selected.push_back(selectedKey);
+        else if (const auto key = Editor::FindKeyToDrag(*m_CurrentClip, selectedKey.Channel, selectedKey.KeyTime, keys))
+            keys.push_back(*key);
+    for (const Editor::DraggedKey& key : keys)
+        deltaTime = std::max(deltaTime, -key.Time);
+    for (Editor::DraggedKey& key : keys)
+    {
+        key.Time += deltaTime;
+        selected.push_back({key.Channel, key.Time});
+    }
+    StartKeyDrag("Nudge Keyframe Time");
+    if (DragKeys(m_SelectedComponent, std::move(keys)))
+        SelectKeysAtTheirNewTimes(std::move(selected));
+    EndKeyDrag();
 }
 
 void AnimationWindowPanel::ClearPendingClipUndoGesture()
@@ -11216,10 +10514,12 @@ void AnimationWindowPanel::ClearPendingClipUndoGesture()
     m_PendingCurveUndoName.clear();
     m_PendingRetimeRegionCaptured = false;
     m_PendingRetimeRegionBefore = {};
+    m_PendingSelectedKeysBefore.clear();
 }
 
 void AnimationWindowPanel::BeginPanelUndoGesture(const char* actionName)
 {
+    EndTimelineNumberEdit();
     ClearPendingPanelUndoGesture();
     if (!m_UndoRedo)
         return;
@@ -11259,40 +10559,82 @@ void AnimationWindowPanel::ClearPendingPanelUndoGesture()
     m_PendingPanelUndoName.clear();
 }
 
+bool AnimationWindowPanel::IsPropertyRowLocked(TreeId id) const
+{
+    const auto channels = m_TreeNodeChannels.find(id);
+    return channels != m_TreeNodeChannels.end() && !channels->second.empty() &&
+           std::ranges::all_of(channels->second, [this](int channel) { return m_LockedChannels.contains(channel); });
+}
+
+std::vector<std::pair<size_t, AnimChannel>> AnimationWindowPanel::CopyLockedChannels() const
+{
+    std::vector<std::pair<size_t, AnimChannel>> locked;
+    if (!m_CurrentClipAsset)
+        return locked;
+    const std::vector<AnimChannel>& channels = m_CurrentClipAsset->GetChannels();
+    for (size_t index = 0; index < channels.size(); ++index)
+        if (m_LockedChannels.contains(static_cast<int>(index)))
+            locked.emplace_back(index, channels[index]);
+    return locked;
+}
+
 bool AnimationWindowPanel::ExecuteClipEditWithUndo(const char* actionName, const std::function<bool()>& applyEdit)
 {
     if (!applyEdit)
         return false;
 
+    EndCurveOptions(CurveOptionsEnd::Keep);
+    EndKeyNumberEdit();
+    EndKeyDrag();
+    const uint64 contentBefore = ContentOf(AnimationFile::Clip).Shown;
     Vector<uint8> beforeSnapshot;
     const bool canUndo = m_UndoRedo && m_CurrentClipAsset && m_CurrentClipAsset->SaveToData(beforeSnapshot);
+    const std::vector<std::pair<size_t, AnimChannel>> lockedChannels = CopyLockedChannels();
+    const float durationBefore = m_CurrentClipAsset ? m_CurrentClipAsset->GetDuration() : 0.0f;
     if (!applyEdit())
         return false;
 
-    RefreshDiscreteClipEditState();
-
-    if (!canUndo || !m_CurrentClipAsset)
-        return true;
-
+    // A command goes over all selected keys. What it did to a locked channel is taken back here, for each command.
+    for (const auto& [index, channel] : lockedChannels)
+    {
+        (void)m_CurrentClipAsset->SetChannelKeys(index, channel.keys);
+        (void)m_CurrentClipAsset->SetChannelInterpolation(index, channel.interp);
+    }
     Vector<uint8> afterSnapshot;
-    if (!m_CurrentClipAsset->SaveToData(afterSnapshot))
+    bool hasAfter = false;
+    const auto isClipAsBefore = [this, &beforeSnapshot, &afterSnapshot, &hasAfter]
+    {
+        hasAfter = m_CurrentClipAsset->SaveToData(afterSnapshot);
+        return hasAfter && std::ranges::equal(beforeSnapshot, afterSnapshot);
+    };
+    if (canUndo && !lockedChannels.empty())
+    {
+        // A command can take every key away, and the time that held the last pose goes with them. The keys alone do not bring it
+        // back.
+        const float durationAfter = m_CurrentClipAsset->GetDuration();
+        m_CurrentClipAsset->SetDuration(durationBefore);
+        if (isClipAsBefore())
+            return false;
+        m_CurrentClipAsset->SetDuration(durationAfter);
+    }
+    if (canUndo && isClipAsBefore())
+        return false;
+
+    RefreshDiscreteClipEditState();
+    if (!hasAfter)
         return true;
 
     const std::vector<std::uint8_t> beforeBytes(beforeSnapshot.begin(), beforeSnapshot.end());
     const std::vector<std::uint8_t> afterBytes(afterSnapshot.begin(), afterSnapshot.end());
-    if (beforeBytes == afterBytes)
-        return true;
-
     auto cmd = std::make_unique<AnimationClipSnapshotCommand>(
         actionName ? actionName : "Edit Animation Clip",
+        this,
         m_CurrentClipAsset,
         beforeBytes,
         afterBytes,
-        [this](AnimationClip* clip)
-        {
-            if (clip && m_CurrentClip == clip)
-                RefreshDiscreteClipEditState();
-        });
+        [before = contentBefore, after = ContentOf(AnimationFile::Clip).Shown](
+            AnimationWindowPanel& panel, const AnimationClip& applied, bool undone)
+        { panel.RefreshAfterClipStep(applied, undone ? before : after); });
     m_UndoRedo->CommitAlreadyApplied(std::move(cmd));
     return true;
 }
@@ -11316,6 +10658,8 @@ AnimationWindowPanel::SelectionSnapshot AnimationWindowPanel::CaptureSelectionSn
 
 void AnimationWindowPanel::ApplySelectionSnapshot(const SelectionSnapshot& s, bool syncTree)
 {
+    EndKeyNumberEdit();
+    m_KeyNumberDrag.reset(); // also before its first move: it holds the number of the key that was selected
     m_SuppressSelectionUndo = true;
 
     if (m_PropertiesTreeSelection)
@@ -11333,7 +10677,6 @@ void AnimationWindowPanel::ApplySelectionSnapshot(const SelectionSnapshot& s, bo
         m_PropertiesTree->SyncSelectionVisuals();
 
     RefreshChannelSelection(false);
-    UpdateStatsBar();
 
     // Update snapshot baseline so the next user action compares against this state.
     m_LastSelectionSnapshot = s;
@@ -11342,7 +10685,8 @@ void AnimationWindowPanel::ApplySelectionSnapshot(const SelectionSnapshot& s, bo
 
 void AnimationWindowPanel::PushSelectionUndo(const SelectionSnapshot& before, const SelectionSnapshot& after)
 {
-    if (!m_UndoRedo) return;
+    // The curve view reports each release of the mouse, also one that selected nothing else.
+    if (!m_UndoRedo || before == after) return;
     // The history row names what is selected after the step: keys first, else rows of the property tree.
     std::string selected;
     if (!after.GraphKeys.empty())
@@ -11364,6 +10708,8 @@ void AnimationWindowPanel::ApplySelectionStep(AnimationWindowPanel& panel, const
 AnimationWindowPanel::PanelEditSnapshot AnimationWindowPanel::CapturePanelEditSnapshot() const
 {
     PanelEditSnapshot snapshot{};
+    if (ShownFile() != AnimationFile::Clip) // else only markers change, and no file has them
+        snapshot.ContentId = ContentOf(ShownFile()).Shown;
     snapshot.MarkerTimes = m_MarkerTimes;
     if (m_CompositeModel)
         snapshot.CompositeModel = *m_CompositeModel;
@@ -11428,16 +10774,42 @@ void AnimationWindowPanel::ApplyPanelEditSnapshot(const PanelEditSnapshot& snaps
     }
     RefreshSequencerSidebar();
     RefreshTimelineInspector();
-    if (m_ActiveView == ActiveView::TimeComposite && !m_CurrentTimelinePath.empty())
-        m_TimelineDirty = true;
-    else if (m_ActiveView == ActiveView::ClipEditor && m_CurrentClipSetAsset)
-        m_ClipSetDirty = true;
-    else
-        m_Dirty = true;
-
+    MarkShownFileDirty();
+    if (snapshot.ContentId == 0)
+        return;
+    ContentOf(ShownFile()).Shown = snapshot.ContentId;
     UpdateTitle();
-    if (m_UnsavedIndicator)
-        m_UnsavedIndicator->RemoveClass("hidden");
+}
+
+void AnimationWindowPanel::FollowMovedTracks(const PanelEditSnapshot& before)
+{
+    if (!m_CompositeModel)
+        return;
+    const std::vector<CompositeTrack>& oldTracks = before.CompositeModel.tracks;
+    const std::vector<CompositeTrack>& tracks = m_CompositeModel->tracks;
+    const auto isSameTrack = [](const CompositeTrack& left, const CompositeTrack& right) { return left.id == right.id; };
+    if (oldTracks.size() <= tracks.size() && std::equal(oldTracks.begin(), oldTracks.end(), tracks.begin(), isSameTrack))
+        return;
+
+    constexpr size_t kNone = static_cast<size_t>(-1);
+    // An edit that selected another track itself keeps its selection.
+    if (m_SelectedCompositeTrack == before.SelectedCompositeTrack && m_SelectedCompositeTrack < oldTracks.size())
+    {
+        const auto found = std::ranges::find(tracks, oldTracks[m_SelectedCompositeTrack].id, &CompositeTrack::id);
+        m_SelectedCompositeTrack = found == tracks.end() ? kNone : static_cast<size_t>(found - tracks.begin());
+        if (m_SelectedCompositeTrack == kNone)
+            m_SelectedCompositeClip = kNone;
+    }
+    m_SelectedTimelineKeyTrack = kNone;
+    m_SelectedTimelineKey = kNone;
+    if (m_TimeCompositeView)
+    {
+        m_TimeCompositeView->ClearSelection();
+        if (m_SelectedCompositeTrack != kNone && m_SelectedCompositeClip != kNone)
+            m_TimeCompositeView->SetSelectedClip(m_SelectedCompositeTrack, m_SelectedCompositeClip);
+    }
+    RefreshSequencerSidebar();
+    RefreshTimelineInspector();
 }
 
 bool AnimationWindowPanel::ExecutePanelEditWithUndo(const char* actionName,
@@ -11447,30 +10819,16 @@ bool AnimationWindowPanel::ExecutePanelEditWithUndo(const char* actionName,
     if (!applyEdit)
         return false;
 
-    auto markEditedViewDirty = [this]()
-    {
-        if (m_ActiveView == ActiveView::TimeComposite && !m_CurrentTimelinePath.empty())
-            m_TimelineDirty = true;
-        else if (m_ActiveView == ActiveView::ClipEditor && m_CurrentClipSetAsset)
-            m_ClipSetDirty = true;
-        else
-            m_Dirty = true;
-
-        UpdateTitle();
-        if (m_UnsavedIndicator)
-            m_UnsavedIndicator->RemoveClass("hidden");
-    };
-
+    EndTimelineNumberEdit();
     const PanelEditSnapshot beforeSnapshot = CapturePanelEditSnapshot();
     if (!applyEdit())
         return false;
 
-    const PanelEditSnapshot afterSnapshot = CapturePanelEditSnapshot();
+    FollowMovedTracks(beforeSnapshot);
+    MarkShownFileDirty();
     if (!m_UndoRedo)
-    {
-        markEditedViewDirty();
         return true;
-    }
+    const PanelEditSnapshot afterSnapshot = CapturePanelEditSnapshot();
 
     auto cmd = std::make_unique<AnimationPanelSnapshotCommand>(
         actionName ? actionName : "Edit Animation Panel",
@@ -11479,12 +10837,12 @@ bool AnimationWindowPanel::ExecutePanelEditWithUndo(const char* actionName,
         afterSnapshot,
         mergeable);
     m_UndoRedo->CommitAlreadyApplied(std::move(cmd));
-    markEditedViewDirty();
     return true;
 }
 
 void AnimationWindowPanel::RefreshDiscreteClipEditState()
 {
+    m_KeyNumberDrag.reset(); // it holds the number that the key had before
     MarkDirty();
     RefreshPropertyTree();
     UpdatePlaybackRangeFromCurrentClip();
@@ -11495,7 +10853,22 @@ void AnimationWindowPanel::RefreshDiscreteClipEditState()
     if (m_DopeSheetView)
         m_DopeSheetView->MarkDirty(VisualDirty);
     if (m_CurvesGraphView)
+    {
+        m_CurvesGraphView->RefreshLattice();
         m_CurvesGraphView->MarkDirty(VisualDirty);
+    }
+}
+
+bool AnimationWindowPanel::RefreshAfterClipStep(const AnimationClip& clip, uint64 contentId)
+{
+    if (m_CurrentClip != &clip)
+        return false;
+    RefreshDiscreteClipEditState();
+    ContentOf(AnimationFile::Clip).Shown = contentId;
+    UpdateTitle();
+    // The refresh can leave another row selected. That is no step, which would throw the redo away.
+    m_LastSelectionSnapshot = CaptureSelectionSnapshot();
+    return true;
 }
 
 void AnimationWindowPanel::RefreshEditedClipState()
@@ -11521,14 +10894,6 @@ void AnimationWindowPanel::RefreshSequencingModels()
         m_CompositeModel = std::make_unique<TimeCompositeModel>();
     if (!m_LaneClipModel)
         m_LaneClipModel = std::make_unique<LaneClipModel>();
-
-    // Only rebuild when no file-backed asset owns the model.
-    // File-backed timelines and clipsets manage their own models via their open/create paths.
-    if (m_CurrentTimelinePath.empty())
-        m_CompositeModel->tracks.clear();
-
-    if (!m_CurrentClipSetAsset)
-        m_LaneClipModel->lanes.clear();
 
     if (m_TimeCompositeView)
     {
@@ -11561,10 +10926,31 @@ void AnimationWindowPanel::RefreshSequencingModels()
     RefreshTimelineInspector();
 }
 
+namespace
+{
+// The end of the range that plays a whole clip.
+float WholeClipRangeEnd(float clipDuration)
+{
+    constexpr float kShortestRange = 0.1f;
+    return std::max(clipDuration, kShortestRange);
+}
+} // namespace
+
+void AnimationWindowPanel::FollowClipDuration(float durationBefore)
+{
+    if (!m_CurrentClip || m_CurrentClip->GetDuration() == durationBefore)
+        return;
+    // The timeline is longer than a short clip, so its end does not say if the range was the whole clip.
+    if (m_TimelineState.rangeStart == 0.0f && m_TimelineState.rangeEnd == WholeClipRangeEnd(durationBefore))
+        UpdatePlaybackRangeFromCurrentClip();
+    else
+        UpdateTimelineRulerAndLabels();
+}
+
 void AnimationWindowPanel::UpdatePlaybackRangeFromCurrentClip()
 {
     m_TimelineState.fullStart = 0.0f;
-    m_TimelineState.fullEnd = std::max(m_CurrentClip ? m_CurrentClip->GetDuration() : 10.0f, 0.1f);
+    m_TimelineState.fullEnd = WholeClipRangeEnd(m_CurrentClip ? m_CurrentClip->GetDuration() : 10.0f);
     m_TimelineState.rangeStart = 0.0f;
     m_TimelineState.rangeEnd = m_TimelineState.fullEnd;
     m_TimelineState.currentTime = std::clamp(m_TimelineState.currentTime, m_TimelineState.rangeStart, m_TimelineState.rangeEnd);
@@ -11821,6 +11207,10 @@ void AnimationWindowPanel::FramePlaybackRange()
 
 void AnimationWindowPanel::InsertKeyAtCurrentTime()
 {
+    // This key belongs to a clip, and a window that shows a timeline or a clip set shows no clip.
+    if (ShownFile() != AnimationFile::Clip)
+        return;
+
     if (!m_CurrentClipAsset)
     {
         m_NewClip = std::make_shared<AnimationClip>(GUID::Null(), std::filesystem::path());
@@ -11997,6 +11387,27 @@ void AnimationWindowPanel::DeleteSelectedTimelineKeys()
                                    false);
 }
 
+void AnimationWindowPanel::PasteKeysAtPlayhead()
+{
+    if (m_KeyClipboard.empty() || !EnsureEditableClip())
+        return;
+    const auto keyTime = [](const ClipboardKeyframe& item) { return item.Keyframe.time; };
+    const float first = std::ranges::min(m_KeyClipboard | std::views::transform(keyTime));
+    (void)ExecuteClipEditWithUndo("Paste Animation Keys",
+                                  [this, first]()
+                                  {
+                                      bool changed = false;
+                                      for (const ClipboardKeyframe& item : m_KeyClipboard)
+                                      {
+                                          AnimKeyframe key = item.Keyframe;
+                                          key.time = m_TimelineState.currentTime + (key.time - first);
+                                          changed |= m_CurrentClipAsset->AddKeyframeWithData(
+                                              static_cast<size_t>(item.Channel), key);
+                                      }
+                                      return changed;
+                                  });
+}
+
 void AnimationWindowPanel::DeleteSelectedKey()
 {
     if (!EnsureEditableClip() || !m_CurrentClipAsset)
@@ -12055,6 +11466,7 @@ void AnimationWindowPanel::DuplicateSelectedStrip()
                                        {
                                            auto& track = m_CompositeModel->tracks[m_SelectedCompositeTrack];
                                            CompositeClip duplicate = track.clips[m_SelectedCompositeClip];
+                                           duplicate.id = GUID::Generate();
                                            duplicate.name += " Copy";
                                            duplicate.offsetOnTimeline += std::max(0.1f, duplicate.outTime - duplicate.inTime);
                                            track.clips.insert(track.clips.begin() + static_cast<std::ptrdiff_t>(m_SelectedCompositeClip + 1), duplicate);
@@ -12067,6 +11479,7 @@ void AnimationWindowPanel::DuplicateSelectedStrip()
                                            return true;
                                        },
                                        false);
+        RefreshSequencerSidebar(); // it counts the clips
         return;
     }
 
@@ -12093,6 +11506,7 @@ void AnimationWindowPanel::DuplicateSelectedStrip()
                                            return true;
                                        },
                                        false);
+        RefreshSequencerSidebar();
     }
 }
 
@@ -12121,9 +11535,11 @@ void AnimationWindowPanel::DeleteSelectedStrip()
                                                    m_TimeCompositeView->SetSelectedClip(m_SelectedCompositeTrack, m_SelectedCompositeClip);
                                                m_TimeCompositeView->MarkDirty(VisualDirty);
                                            }
+                                           RefreshTimelineInspector();
                                            return true;
                                        },
                                        false);
+        RefreshSequencerSidebar(); // it counts the clips
         return;
     }
 
@@ -12153,28 +11569,42 @@ void AnimationWindowPanel::DeleteSelectedStrip()
                                            return true;
                                        },
                                        false);
+        RefreshSequencerSidebar();
     }
 }
 
-std::filesystem::path AnimationWindowPanel::GetSuggestedEditablePath() const
+void AnimationWindowPanel::NameEditableCopy()
 {
-    if (!m_CurrentClipPath.empty())
-    {
-        if (LowerCaseExtension(m_CurrentClipPath) == ".anim")
-            return m_CurrentClipPath;
+    if (m_CurrentClipPath.empty() || LowerCaseExtension(m_CurrentClipPath) == ".anim")
+        return;
 
-        const uint32 animationIndex = m_CurrentClipAsset ? m_CurrentClipAsset->GetSelectedAnimationIndex() : 0u;
-        return m_CurrentClipPath.parent_path() /
-               (m_CurrentClipPath.stem().string() + "_anim_" + std::to_string(animationIndex) + ".anim");
-    }
-
-    return std::filesystem::path("Untitled.anim");
+    const uint32 animationIndex = m_CurrentClipAsset ? m_CurrentClipAsset->GetSelectedAnimationIndex() : 0u;
+    m_CopyStem = PathToUtf8(m_CurrentClipPath.stem()) + "_anim_" + std::to_string(animationIndex);
+    m_CurrentClipPath = Editor::MakeUniqueFilePath(m_CurrentClipPath.parent_path(), m_CopyStem, ".anim");
 }
 
 void AnimationWindowPanel::SetCurrentClip(const AnimationClip* clip)
 {
-    ClearPendingClipUndoGesture();
+    if (m_CurveOptionsClip.get() != clip)
+        EndCurveOptions(CurveOptionsEnd::Forget);
+    if (m_CurrentClip != clip)
+    {
+        m_MarkerTimes.clear();
+        if (m_MarkersElement)
+            m_MarkersElement->SetMarkerTimes({});
+        // The color of one channel belongs to the clip before. The colors of x, y, z and w stay.
+        m_ClipId = FileId({});
+        std::erase_if(m_CurveColorOverrides, [](const auto& color) { return color.first >= kFirstChannelColorKey; });
+        if (m_CurvesGraphView)
+            m_CurvesGraphView->SetChannelColors(m_CurveColorOverrides);
+    }
     m_CurrentClip = clip;
+    // An open edit ends after the change of the pointer, because its clip can be gone.
+    EndKeyNumberEdit();
+    EndKeyDrag();
+    m_LockedChannels.clear();
+    m_PropertyTreeShape.clear();
+    ClearPendingClipUndoGesture();
     if (!m_CurrentClip)
     {
         m_SelectedTreeId = 0;
@@ -12454,9 +11884,9 @@ void AnimationWindowPanel::WireCurveOptions()
         m_SmoothSampleCountField->SetOnValueChanged(onSmoothSampleCount);
     }
 
-    if (m_WiredElements.ClaimNew(m_NoiseConfirmBtn))    m_NoiseConfirmBtn   ->RegisterEventHandler(kEventButtonClick, [this](UIEvent&) { ExitCurveOptionsMode(true); });
-    if (m_WiredElements.ClaimNew(m_SimplifyConfirmBtn)) m_SimplifyConfirmBtn->RegisterEventHandler(kEventButtonClick, [this](UIEvent&) { ExitCurveOptionsMode(true); });
-    if (m_WiredElements.ClaimNew(m_SmoothConfirmBtn))   m_SmoothConfirmBtn  ->RegisterEventHandler(kEventButtonClick, [this](UIEvent&) { ExitCurveOptionsMode(true); });
+    if (m_WiredElements.ClaimNew(m_NoiseConfirmBtn))    m_NoiseConfirmBtn   ->RegisterEventHandler(kEventButtonClick, [this](UIEvent&) { EndCurveOptions(CurveOptionsEnd::Keep); });
+    if (m_WiredElements.ClaimNew(m_SimplifyConfirmBtn)) m_SimplifyConfirmBtn->RegisterEventHandler(kEventButtonClick, [this](UIEvent&) { EndCurveOptions(CurveOptionsEnd::Keep); });
+    if (m_WiredElements.ClaimNew(m_SmoothConfirmBtn))   m_SmoothConfirmBtn  ->RegisterEventHandler(kEventButtonClick, [this](UIEvent&) { EndCurveOptions(CurveOptionsEnd::Keep); });
 
     // Drag-to-scrub on both the dedicated drag labels and the field input
     // boxes themselves (Godot/Blender style). Sensitivity is in value-units
@@ -12570,13 +12000,12 @@ void AnimationWindowPanel::EnterCurveOptionsMode(CurveOptionsMode mode)
     // Click the same icon again → cancel (toggle off).
     if (m_CurveOptionsMode == mode)
     {
-        ExitCurveOptionsMode(false);
+        EndCurveOptions(CurveOptionsEnd::Restore);
         return;
     }
 
     // Switching directly between modes: discard the prior preview first.
-    if (m_CurveOptionsMode != CurveOptionsMode::None)
-        ExitCurveOptionsMode(false);
+    EndCurveOptions(CurveOptionsEnd::Restore);
 
     // Lattice tool and the curve-options modes share the options bar and
     // both operate on the curve view, so they're mutually exclusive — turn
@@ -12595,8 +12024,13 @@ void AnimationWindowPanel::EnterCurveOptionsMode(CurveOptionsMode mode)
     Vector<uint8> snapshot;
     if (!m_CurrentClipAsset->SaveToData(snapshot))
         return;
+    m_CurveOptionsClip = m_CurrentClipAsset;
     m_CurveOptionsBaseline.assign(snapshot.begin(), snapshot.end());
+    m_CurveOptionsContent = ContentOf(AnimationFile::Clip).Shown;
     m_CurveOptionsMode = mode;
+    if (m_UndoRedo)
+        m_CurveOptionsGesture = m_UndoRedo->OpenHeldGesture([this]() { EndCurveOptions(CurveOptionsEnd::Keep); },
+                                                            Editor::GestureHold::OpenTool);
 
     auto setActive = [](UIElement* panel, bool on)
     {
@@ -12622,51 +12056,26 @@ void AnimationWindowPanel::EnterCurveOptionsMode(CurveOptionsMode mode)
     RefreshOptionsPreview();
 }
 
-void AnimationWindowPanel::ExitCurveOptionsMode(bool commit)
+void AnimationWindowPanel::EndCurveOptions(CurveOptionsEnd end)
 {
     if (m_CurveOptionsMode == CurveOptionsMode::None)
         return;
 
-    if (commit)
-    {
-        if (m_UndoRedo && m_CurrentClipAsset && !m_CurveOptionsBaseline.empty())
-        {
-            Vector<uint8> afterSnapshot;
-            if (m_CurrentClipAsset->SaveToData(afterSnapshot))
-            {
-                const std::vector<std::uint8_t> afterBytes(afterSnapshot.begin(), afterSnapshot.end());
-                if (afterBytes != m_CurveOptionsBaseline)
-                {
-                    const char* name =
-                        (m_CurveOptionsMode == CurveOptionsMode::Noise)      ? "Add Curve Noise" :
-                        (m_CurveOptionsMode == CurveOptionsMode::Simplify)   ? "Simplify Animation Curve" :
-                        (m_CurveOptionsMode == CurveOptionsMode::SmoothPeak) ? "Smooth Curve (Peak-Preserving)"
-                                                                             : "Smooth Curve (Low-Pass)";
-                    auto cmd = std::make_unique<AnimationClipSnapshotCommand>(
-                        std::string(name),
-                        m_CurrentClipAsset,
-                        m_CurveOptionsBaseline,
-                        afterBytes,
-                        [this](AnimationClip* clip)
-                        {
-                            if (!clip) return;
-                            MarkDirty();
-                            if (m_CurrentClip == clip) RefreshDiscreteClipEditState();
-                        });
-                    m_UndoRedo->CommitAlreadyApplied(std::move(cmd));
-                    MarkDirty();
-                }
-            }
-        }
-    }
-    else
-    {
+    if (end == CurveOptionsEnd::Restore)
         RestoreOptionsBaseline();
+    const CurveOptionsMode mode = std::exchange(m_CurveOptionsMode, CurveOptionsMode::None);
+    const std::shared_ptr<AnimationClip> clip = std::exchange(m_CurveOptionsClip, nullptr);
+    std::vector<std::uint8_t> before = std::exchange(m_CurveOptionsBaseline, {});
+    m_CurveOptionsGesture.Close();
+    if (end == CurveOptionsEnd::Keep)
+        RecordCurveOptionsStep(clip, std::move(before), mode);
+    else if (end == CurveOptionsEnd::Restore)
+    {
         RefreshEditedClipState();
+        ContentOf(AnimationFile::Clip).Shown = m_CurveOptionsContent;
+        UpdateTitle();
     }
 
-    m_CurveOptionsMode = CurveOptionsMode::None;
-    m_CurveOptionsBaseline.clear();
     // Keep the bar visible if the Lattice tool is still on — its config
     // panel uses the same overlay.
     const bool latticeOn = m_CurvesGraphView &&
@@ -12685,11 +12094,35 @@ void AnimationWindowPanel::ExitCurveOptionsMode(bool commit)
     UpdateCurveOptionsToolbarButtonStates();
 }
 
+void AnimationWindowPanel::RecordCurveOptionsStep(const std::shared_ptr<AnimationClip>& clip,
+                                                  std::vector<std::uint8_t> before, CurveOptionsMode mode)
+{
+    Vector<uint8> afterSnapshot;
+    if (!m_UndoRedo || !clip->SaveToData(afterSnapshot))
+        return;
+    std::vector<std::uint8_t> after(afterSnapshot.begin(), afterSnapshot.end());
+    if (after == before)
+    {
+        ContentOf(AnimationFile::Clip).Shown = m_CurveOptionsContent;
+        UpdateTitle();
+        return;
+    }
+    MarkDirty();
+    const char* name = mode == CurveOptionsMode::Noise        ? "Add Curve Noise"
+                       : mode == CurveOptionsMode::Simplify   ? "Simplify Animation Curve"
+                       : mode == CurveOptionsMode::SmoothPeak ? "Smooth Curve (Peak-Preserving)"
+                                                              : "Smooth Curve (Low-Pass)";
+    m_UndoRedo->CommitAlreadyApplied(std::make_unique<AnimationClipSnapshotCommand>(
+        name, this, clip, std::move(before), std::move(after),
+        [before = m_CurveOptionsContent, after = ContentOf(AnimationFile::Clip).Shown](
+            AnimationWindowPanel& panel, const AnimationClip& applied, bool undone)
+        { panel.RefreshAfterClipStep(applied, undone ? before : after); }));
+}
+
 void AnimationWindowPanel::RestoreOptionsBaseline()
 {
-    if (!m_CurrentClipAsset || m_CurveOptionsBaseline.empty()) return;
-    Vector<uint8> data(m_CurveOptionsBaseline.begin(), m_CurveOptionsBaseline.end());
-    m_CurrentClipAsset->RestoreFromData(data);
+    if (m_CurveOptionsClip)
+        m_CurveOptionsClip->RestoreFromData(Vector<uint8>(m_CurveOptionsBaseline.begin(), m_CurveOptionsBaseline.end()));
 }
 
 void AnimationWindowPanel::RefreshOptionsPreview()
@@ -12735,14 +12168,8 @@ void AnimationWindowPanel::ApplyCurveOptionsOperation()
     {
         auto applyUnlocked = [&](size_t channel, const FastHashSet<float>* filter)
         {
-            for (TreeId id : m_LockedTreeIds)
-            {
-                if (const auto binding = m_ChannelBindings.find(id); binding != m_ChannelBindings.end() &&
-                    static_cast<size_t>(binding->second.first) == channel) return;
-                if (const auto node = m_TreeNodeChannels.find(id); node != m_TreeNodeChannels.end() &&
-                    std::find(node->second.begin(), node->second.end(), static_cast<int>(channel)) != node->second.end()) return;
-            }
-            fn(channel, filter);
+            if (!m_LockedChannels.contains(static_cast<int>(channel)))
+                fn(channel, filter);
         };
         if (hasSel)
             for (const auto& kv : selByChannel)
@@ -12794,20 +12221,10 @@ void AnimationWindowPanel::ApplyCurveOptionsOperation()
             if (chIdx >= channels.size()) return;
             const AnimChannel& ch = channels[chIdx];
             if (ch.keys.size() < 3) return;
-            const uint32 compCount = GetComponentCountByPath(ch.path);
 
             const auto work = ReduceCurveKeys(ch.keys, m_SimplifyTimeTol, tolerance,
-                [&](const auto& original, const auto& candidate, float time) {
-                    float error = 0.0f;
-                    for (uint32 c = 0; c < compCount; ++c)
-                    {
-                        const float difference = std::fabs(
-                            EvalKeyframeCurveValue(original, ch.path, ch.interp, c, time) -
-                            EvalKeyframeCurveValue(candidate, ch.path, ch.interp, c, time));
-                        if (!std::isfinite(difference)) return std::numeric_limits<float>::infinity();
-                        error = std::max(error, difference);
-                    }
-                    return error;
+                [&ch](const auto& original, const auto& candidate, float time) {
+                    return PlaybackKeyError(original, candidate, ch.path, ch.interp, time);
                 }, [&](const AnimKeyframe& key) { return !filter || filter->count(key.time) != 0; });
 
             FastHashSet<float> kept;

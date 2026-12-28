@@ -23,9 +23,9 @@ class TerrainGroundWatch
     /// height, so a lifted camera sees the ground ahead of it and not only the ground under it.
     static constexpr float kMinimumClearance = 2.0f;
 
-    /// True for an edit that can change the ground: a commit, an undo or a redo of a Terrain, a modifier
-    /// volume or an effect of its stack. A preview is not, so a drag does not move the camera. The event
-    /// comes before the live terrain takes the change, so a watch started then reads the old ground.
+    /// True for a commit, an undo or a redo of a Terrain, a modifier volume, an effect of its stack, or a spline: a
+    /// strip or a paving can grade the ground. A preview is not, so a drag does not move the camera. The event comes
+    /// before the live terrain takes the change, so a watch started then reads the old ground.
     static bool IsGroundChange(const EditorChangeNotifications::ComponentChangedEvent& event);
 
     /// True for a committed change of the world's structure: it can add, remove or switch a volume.

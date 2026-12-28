@@ -57,12 +57,9 @@ LidPieces UpFacingPieces(const SplineGeometry::AreaGround& ground)
 void ClaimNearRoad(LidPieces& pieces, const PavingRoadUV& road, uint32 index, float32 reach,
                    std::span<const SplineGeometry::AreaRing> outlines)
 {
-    std::vector<float32> margin(pieces.Points.size());
-    for (size_t p = 0; p < pieces.Points.size(); ++p)
-    {
-        const Vector2 xz(pieces.Points[p].x, pieces.Points[p].z);
-        margin[p] = std::min(LocateOnRoad(road, xz).Inside + reach, OutsideOutlines(outlines, xz));
-    }
+    std::vector<float32> margin = ValuesOfMapping(
+        pieces, kOwnMapping, [&road, reach, outlines](const Vector2& xz)
+        { return std::min(LocateOnRoad(road, xz).Inside + reach, OutsideOutlines(outlines, xz)); });
     CutAlongZero(pieces, margin, kOwnMapping, index);
 }
 

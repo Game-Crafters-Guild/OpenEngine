@@ -27,6 +27,11 @@ TEST(ItemResizeGesture, ATreeFiresOnThePrimaryModifierWheel)
     e.ScrollY = -30.0f;
     view.GetChildren()[0]->DispatchEvent(e);
     EXPECT_EQ(calls, 1);
+
+    // Ctrl with Alt is no shortcut of the keyboard, but the wheel still answers to it.
+    e.Mods = Input::kModControl | Input::kModAlt;
+    view.GetChildren()[0]->DispatchEvent(e);
+    EXPECT_EQ(calls, 2);
 }
 
 TEST(ItemResizeGesture, AHostMatcherReplacesThePrimaryModifierGate)

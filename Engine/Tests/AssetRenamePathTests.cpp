@@ -6,6 +6,8 @@
 
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
+#include "Assets/BinaryAsset.h"
+#include "AssetCore/AssetSave.h"
 #include "AssetCore/GUID.h"
 #include "FileSystem/FileReadQueue.h"
 #include "JobSystem/WorkStealingThreadPool.h"
@@ -13,9 +15,12 @@
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <format>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <thread>
 
 namespace
@@ -32,12 +37,34 @@ std::filesystem::path MakeUniqueTempDir()
 }
 
 // BinaryAsset (.bin) is the simplest device-free registered asset type.
-std::filesystem::path WriteBinaryAsset(const std::filesystem::path& dir, const char* name)
+std::filesystem::path WriteBinaryAsset(const std::filesystem::path& dir, const char* name,
+                                       std::string_view content = "ge-asset-rename-payload")
 {
     const std::filesystem::path path = dir / name;
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    f << "ge-asset-rename-payload";
+    f << content;
     return path;
+}
+
+std::string ContentOf(const Asset& asset)
+{
+    const auto& binary = dynamic_cast<const BinaryAsset&>(asset);
+    return std::string(reinterpret_cast<const char*>(binary.GetData()), static_cast<size_t>(binary.GetDataSize()));
+}
+
+std::string TextOf(const std::filesystem::path& file)
+{
+    std::ifstream stream(file, std::ios::binary);
+    return {std::istreambuf_iterator<char>(stream), {}};
+}
+
+// The file of a humanoid rig whose spine is the bone `bone`. A rig has a save, so it keeps what its file held at the
+// load. A BinaryAsset does not.
+std::filesystem::path WriteRig(const std::filesystem::path& dir, const char* name, std::string_view bone)
+{
+    return WriteBinaryAsset(
+        dir, name,
+        std::format(R"({{"version":1,"boneMap":[{{"canonical":"Spine","sourceBoneName":"{}"}}]}})", bone));
 }
 
 SharedPtr<Asset> LoadSynchronously(AssetManager& assets, const GUID& guid)
@@ -91,6 +118,30 @@ protected:
         m_Assets->WaitForStartupScan("rename");
     }
 
+    // Loads "first.bin", moves its file to "second.bin" and deletes it there. The asset stays loaded, and "first.bin"
+    // gives its GUID again.
+    SharedPtr<Asset> LoadMoveAndDelete()
+    {
+        const std::filesystem::path first = WriteBinaryAsset(m_Dir, "first.bin", "the deleted file");
+        RegisterSource();
+        const SharedPtr<Asset> asset = LoadSynchronously(*m_Assets, m_Assets->ResolveAssetGuid(first, "rename"));
+        const std::filesystem::path second = m_Dir / "second.bin";
+        std::filesystem::rename(first, second);
+        EXPECT_TRUE(m_Assets->RenameAssetPath(first, second));
+        m_Assets->UnregisterAssetPath(second);
+        std::filesystem::remove(second);
+        return asset;
+    }
+
+    // Deletes `first` and gives `second` its name.
+    void ReplaceFirstBySecond(const std::filesystem::path& first, const std::filesystem::path& second)
+    {
+        m_Assets->UnregisterAssetPath(first);
+        std::filesystem::remove(first);
+        std::filesystem::rename(second, first);
+        ASSERT_TRUE(m_Assets->RenameAssetPath(second, first));
+    }
+
     std::filesystem::path m_Dir;
     std::unique_ptr<JobSystem::WorkStealingThreadPool> m_Pool;
     std::unique_ptr<FileSystem::FileReadQueue> m_ReadQueue;
@@ -107,8 +158,6 @@ TEST_F(AssetRenamePathTests, ResidentAssetFollowsItsRenamedFile)
     ASSERT_FALSE(guid.IsNull());
     SharedPtr<Asset> asset = LoadSynchronously(*m_Assets, guid);
     ASSERT_NE(asset, nullptr);
-    // Paths come back in the registry's normalized form (case-folded on
-    // case-insensitive volumes), so compare by identity of the file they name.
     ASSERT_TRUE(std::filesystem::equivalent(asset->GetPath(), oldPath));
 
     const std::filesystem::path newPath = m_Dir / "after.bin";
@@ -118,13 +167,11 @@ TEST_F(AssetRenamePathTests, ResidentAssetFollowsItsRenamedFile)
     EXPECT_EQ(m_Assets->GetRegistry().GetAssetGUID(newPath), guid);
     EXPECT_TRUE(m_Assets->GetRegistry().GetAssetGUID(oldPath).IsNull());
     EXPECT_TRUE(std::filesystem::equivalent(asset->GetPath(), newPath))
-        << "the resident instance must read the moved file on reload; it names " << asset->GetPath();
+        << "the resident instance must read the moved file on reload; it names " << asset->GetPath().Shown();
     EXPECT_EQ(m_Assets->ReloadAssetNow(guid), ReloadOutcome::Reloaded);
 }
 
-// An asset's name is its file's spelling, not the case-folded key its path is (on a
-// case-insensitive volume the path of MixedCase.bin reads mixedcase.bin), and a rename takes the
-// new file's spelling.
+// An asset's name has the letters of its file, and a rename takes those of the new file.
 TEST_F(AssetRenamePathTests, AnAssetsNameKeepsItsFilesSpellingAcrossARename)
 {
     const std::filesystem::path oldPath = WriteBinaryAsset(m_Dir, "MixedCase.bin");
@@ -139,6 +186,21 @@ TEST_F(AssetRenamePathTests, AnAssetsNameKeepsItsFilesSpellingAcrossARename)
     std::filesystem::rename(oldPath, newPath);
     ASSERT_TRUE(m_Assets->RenameAssetPath(oldPath, newPath));
     EXPECT_EQ(asset->GetName(), "RenamedTwice");
+}
+
+// On a volume that ignores case, the registry has one key for both names.
+TEST_F(AssetRenamePathTests, AnAssetsNameFollowsARenameThatChangesOnlyItsCapitals)
+{
+    const std::filesystem::path oldPath = WriteBinaryAsset(m_Dir, "first.bin");
+    RegisterSource();
+    const SharedPtr<Asset> asset = LoadSynchronously(*m_Assets, m_Assets->ResolveAssetGuid(oldPath, "rename"));
+    ASSERT_NE(asset, nullptr);
+
+    const std::filesystem::path newPath = m_Dir / "First.bin";
+    std::filesystem::rename(oldPath, newPath);
+    ASSERT_TRUE(m_Assets->RenameAssetPath(oldPath, newPath));
+    EXPECT_EQ(asset->GetName(), "First");
+    EXPECT_EQ(asset->GetPath().OnDisk().filename(), "First.bin");
 }
 
 TEST_F(AssetRenamePathTests, UnregisteredPathIsRefused)
@@ -172,5 +234,96 @@ TEST_F(AssetRenamePathTests, EveryAssetUnderAMovedFolderKeepsItsGuidAtItsNewPath
     EXPECT_EQ(m_Assets->GetRegistry().GetAssetGUID(newFolder / "Rocks" / "boulder.bin"), nestedGuid);
     EXPECT_TRUE(m_Assets->GetRegistry().GetAssetGUID(oldNested).IsNull());
     EXPECT_TRUE(std::filesystem::equivalent(nested->GetPath(), newFolder / "Rocks" / "boulder.bin"))
-        << "the resident instance still names " << nested->GetPath();
+        << "the resident instance still names " << nested->GetPath().Shown();
+}
+
+// A paste at the first path of a file that was moved and deleted. An edit writes to the path of the asset, so the asset
+// has to have the path of the new file, not the one where the deleted file was.
+TEST_F(AssetRenamePathTests, AFileWrittenAtTheFirstPathOfAMovedAndDeletedOneIsReadFromThere)
+{
+    const SharedPtr<Asset> asset = LoadMoveAndDelete();
+    ASSERT_NE(asset, nullptr);
+    m_Assets->SetHotReloadEnabled(true);
+
+    const std::filesystem::path pasted = m_Dir / "first.bin";
+    {
+        auto write = m_Assets->ExpectWrite(pasted);
+        WriteBinaryAsset(m_Dir, "first.bin", "the pasted file");
+        write.Report(pasted);
+    }
+    m_Assets->Update();
+
+    ASSERT_EQ(m_Assets->GetRegistry().GetAssetGUID(pasted), asset->GetGUID());
+    EXPECT_TRUE(std::filesystem::equivalent(asset->GetPath(), pasted)) << asset->GetPath().Shown();
+    EXPECT_EQ(asset->GetName(), "first");
+    EXPECT_EQ(ContentOf(*asset), "the pasted file");
+}
+
+// The same for a file that the editor makes, while another file has the path where the deleted one was.
+TEST_F(AssetRenamePathTests, AFileCreatedAtTheFirstPathOfAMovedAndDeletedOneIsReadFromThere)
+{
+    const SharedPtr<Asset> asset = LoadMoveAndDelete();
+    ASSERT_NE(asset, nullptr);
+    WriteBinaryAsset(m_Dir, "second.bin", "another file");
+    const std::filesystem::path created = WriteBinaryAsset(m_Dir, "first.bin", "the new file");
+
+    ASSERT_EQ(m_Assets->RegisterCreatedFile(created), asset->GetGUID());
+    EXPECT_TRUE(std::filesystem::equivalent(asset->GetPath(), created)) << asset->GetPath().Shown();
+    EXPECT_EQ(ContentOf(*asset), "the new file");
+}
+
+// An inspector or an undo step can hold the asset of a deleted file, and another file gets the name.
+TEST_F(AssetRenamePathTests, AnAssetOfADeletedFileIsNotSavedOverTheFileThatTookItsName)
+{
+    const std::filesystem::path first = WriteRig(m_Dir, "first.humanoidrig.json", "Deleted");
+    const std::filesystem::path second = WriteRig(m_Dir, "second.humanoidrig.json", "Renamed");
+    const std::string renamed = TextOf(second);
+    RegisterSource();
+    const SharedPtr<Asset> asset = LoadSynchronously(*m_Assets, m_Assets->ResolveAssetGuid(first, "rename"));
+    ASSERT_NE(asset, nullptr);
+    ASSERT_NO_FATAL_FAILURE(ReplaceFirstBySecond(first, second));
+    m_Assets->Update();
+
+    EXPECT_EQ(ReplaceAssetFile(*asset, asset->GetPath(), "{}"), SaveAnswer::FileChanged);
+    EXPECT_EQ(TextOf(first), renamed);
+
+    // The asset holds the file again after a read of it.
+    ASSERT_EQ(asset->Reload(), ReloadOutcome::Reloaded);
+    EXPECT_EQ(ReplaceAssetFile(*asset, asset->GetPath(), "{}"), SaveAnswer::Saved);
+    EXPECT_EQ(TextOf(first), "{}");
+}
+
+// A person can type the name of the file in other letters. Where the disk ignores letter case, that is a save of the
+// asset's own file: it keeps what another program wrote, and the asset knows what it saved.
+TEST_F(AssetRenamePathTests, ASaveToTheNameInOtherLettersIsASaveOfTheAssetsOwnFile)
+{
+    const std::filesystem::path file = WriteRig(m_Dir, "Hero.humanoidrig.json", "Hero");
+    const std::filesystem::path typed = m_Dir / "hero.HumanoidRig.json";
+    if (!std::filesystem::exists(typed))
+        GTEST_SKIP() << "the file system tells letter case apart: two spellings are two files";
+    RegisterSource();
+    const SharedPtr<Asset> asset = LoadSynchronously(*m_Assets, m_Assets->ResolveAssetGuid(file, "rename"));
+    ASSERT_NE(asset, nullptr);
+    EXPECT_EQ(ReplaceAssetFile(*asset, typed, "{}"), SaveAnswer::Saved);
+    EXPECT_EQ(ReplaceAssetFile(*asset, asset->GetPath(), "{ }"), SaveAnswer::Saved)
+        << "the first save was a save of the asset's file";
+
+    std::ofstream(file, std::ios::binary) << "[]";
+    EXPECT_EQ(ReplaceAssetFile(*asset, typed, "{}"), SaveAnswer::FileChanged);
+    EXPECT_EQ(TextOf(file), "[]");
+}
+
+TEST_F(AssetRenamePathTests, AnAssetOfADeletedFileMakesItsFileAgain)
+{
+    const std::filesystem::path first = WriteRig(m_Dir, "first.humanoidrig.json", "Deleted");
+    RegisterSource();
+    const SharedPtr<Asset> asset = LoadSynchronously(*m_Assets, m_Assets->ResolveAssetGuid(first, "rename"));
+    ASSERT_NE(asset, nullptr);
+    m_Assets->UnregisterAssetPath(first);
+    std::filesystem::remove(first);
+
+    EXPECT_EQ(ReplaceAssetFile(*asset, asset->GetPath(), "{}"), SaveAnswer::Saved);
+    EXPECT_EQ(ReplaceAssetFile(*asset, asset->GetPath(), "{ }"), SaveAnswer::Saved)
+        << "the first save made the file of the asset";
+    EXPECT_EQ(TextOf(first), "{ }");
 }

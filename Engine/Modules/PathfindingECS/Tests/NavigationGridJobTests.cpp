@@ -15,14 +15,20 @@
 #include "PathfindingECS/Systems/NavigationWorldHooks.h"
 
 #include "Components/Rendering/MeshRenderer.h"
+#include "Components/Spline/SplineComponent.h"
+#include "Components/Spline/SplineExtrude.h"
+#include "Components/Terrain/GroundStreamingSource.h"
 #include "Core/Application.h"
 #include "Core/Engine.h"
 #include "ECS/Component/ComponentRegistry.h"
+#include "Engine/Rendering/MeshGPURegistry.h"
 #include "Engine/Rendering/PrimitiveGenerator.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Jobs/HeldWorkers.h"
 #include "Pathfinding/GridMap.h"
 #include "Pathfinding/NavigationWorld.h"
+#include "Spline/SplineData.h"
+#include "SplineECS/SplineService.h"
 #include "TerrainECS/TerrainService.h"
 
 #include <gtest/gtest.h>
@@ -31,9 +37,9 @@
 #include <chrono>
 #include <filesystem>
 #include <memory>
-#include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 
 using namespace GameEngine;
@@ -142,53 +148,95 @@ ECS::Entity CreateBoundedSurface(ECS::World& world, Components::NavigationSurfac
     return entity;
 }
 
-// The calls of the bake geometry hook that CountGeometryBuilds installs.
+// The calls of the bake hook at BakeHookPoint::GeometryBuild that CountGeometryBuilds counts.
 std::atomic<uint32> s_GeometryBuilds{0};
 
-void CountGeometryBuilds()
+void CountGeometryBuilds(BakeHookPoint point)
 {
-    s_GeometryBuilds.fetch_add(1, std::memory_order_relaxed);
+    if (point == BakeHookPoint::GeometryBuild)
+        s_GeometryBuilds.fetch_add(1, std::memory_order_relaxed);
 }
 
-// Holds the mesh bake's job at the start of its geometry build (the bake geometry hook) until Release, so a test can
-// cancel the bake while its job builds. Entered is a latch: once the job reached the hook it stays true, however late
-// the test looks. Destruction releases the job, so no worker stays in the hook when a test returns early.
-class GeometryBuildHold
+// The bake hook of a failed geometry build: it throws at BakeHookPoint::GeometryBuild, so that job fails before it
+// builds. The other points run through.
+void ThrowAtGeometryBuild(BakeHookPoint point)
+{
+    if (point == BakeHookPoint::GeometryBuild)
+        throw std::runtime_error("the test's geometry build throws");
+}
+
+// Holds a Background job body at one BakeHookPoint until Release, so a test can cancel the bake while its job is held.
+// Entered is a latch: once the job is held it stays true, however late the test looks. From Release on it counts the
+// chunks that the bake starts. Destruction releases the job, so no worker stays in the hook when a test returns early.
+class BakeHold
 {
   public:
-    GeometryBuildHold()
+    BakeHold(BakeHookPoint point, const JobSystem::WorkStealingThreadPool& pool)
     {
+        s_Point = point;
         s_Entered.store(false);
         s_Released.store(false);
-        SetBakeGeometryHookForTests(&Hold);
+        s_ChunksSinceRelease.store(0);
+        s_Pool = &pool;
+        s_QueuedBeforeTheBake = pool.GetBackgroundQueuedForTests();
+        SetBakeHookForTests(&Hold);
     }
-    ~GeometryBuildHold() { Release(); }
-    GeometryBuildHold(const GeometryBuildHold&) = delete;
-    GeometryBuildHold& operator=(const GeometryBuildHold&) = delete;
+    ~BakeHold()
+    {
+        Release();
+        SetBakeHookForTests(nullptr);
+    }
+    BakeHold(const BakeHold&) = delete;
+    BakeHold& operator=(const BakeHold&) = delete;
 
     // The bound only ends a hang: a latch that was set cannot be missed, however loaded the machine.
-    [[nodiscard]] bool WaitUntilEntered() const
+    [[nodiscard]] testing::AssertionResult WaitUntilEntered() const
     {
-        return Tests::WaitUntil([] { return s_Entered.load(); }, std::chrono::seconds(60));
+        return Tests::HoldsBeforeHangGuard([] { return s_Entered.load(); });
+    }
+
+    // True while more Background jobs wait than before the bake. Only a worker or the pool's shutdown takes a job from
+    // that lane: while every worker but the bake's is held and the bake's thread is in a chunk, they are the helpers of
+    // a pass that split.
+    [[nodiscard]] static bool HelpersAreQueued()
+    {
+        return s_Pool->GetBackgroundQueuedForTests() > s_QueuedBeforeTheBake;
     }
 
     // Lets the held job go on. A job that reaches the hook after this passes straight through.
-    void Release()
-    {
-        SetBakeGeometryHookForTests(nullptr);
-        s_Released.store(true);
-    }
+    void Release() { s_Released.store(true); }
+
+    // The chunks of the static triangle build and of the slope pass that a job started after Release. A chunk that
+    // reads the cancel flag set ends its pass, so a cancelled bake starts at most the one that reads it.
+    [[nodiscard]] static uint32 ChunksSinceRelease() { return s_ChunksSinceRelease.load(); }
 
   private:
-    static void Hold()
+    // The bake hook. It holds only a Background job body at s_Point: the other points, and a static triangle build on
+    // the test's own thread, run through.
+    static void Hold(BakeHookPoint point)
     {
+        const char* job = JobSystem::WorkStealingThreadPool::GetCurrentJobForTests();
+        if (job == nullptr)
+            return;
+        if (s_Released.load())
+        {
+            if (point != BakeHookPoint::GeometryBuild)
+                s_ChunksSinceRelease.fetch_add(1);
+            return;
+        }
+        if (point != s_Point || std::string_view(job) != "Background")
+            return;
         s_Entered.store(true);
         while (!s_Released.load())
             std::this_thread::yield();
     }
 
+    static inline BakeHookPoint s_Point = BakeHookPoint::GeometryBuild;
     static inline std::atomic<bool> s_Entered{false};
     static inline std::atomic<bool> s_Released{false};
+    static inline std::atomic<uint32> s_ChunksSinceRelease{0};
+    static inline const JobSystem::WorkStealingThreadPool* s_Pool = nullptr;
+    static inline uint32 s_QueuedBeforeTheBake = 0;
 };
 
 // An agent on the surface of `surface` at (-2.5, -2.5) with a path to (2.5, -2.5) requested.
@@ -240,7 +288,7 @@ class NavigationGridJobTest : public ::testing::Test
 
     void TearDown() override
     {
-        SetBakeGeometryHookForTests(nullptr);
+        SetBakeHookForTests(nullptr);
         world.reset();
         ECS::ComponentRegistry::Clear();
         NavigationService::Shutdown();
@@ -276,53 +324,32 @@ class NavigationGridJobTest : public ::testing::Test
         return statistics.Normal.Queued + statistics.Awaited.Queued + statistics.Background.Queued;
     }
 
-    // Waits, for at most ten seconds, until no more Background jobs are queued or running than `count` on
+    // Waits, for at most the hang guard, until no more Background jobs are queued or running than `count` on
     // kSettledReads reads in a row, 1 ms apart. The pool counts a job that left its queue and has not started
     // as neither, so one low read does not show that the jobs ended. False on the timeout.
-    [[nodiscard]] bool WaitForBackgroundJobs(uint32 count) const
+    [[nodiscard]] testing::AssertionResult WaitForBackgroundJobs(uint32 count) const
     {
         constexpr uint32 kSettledReads = 20;
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         uint32 settled = 0;
-        while (std::chrono::steady_clock::now() < deadline)
-        {
+        return Tests::HoldsBeforeHangGuard([this, count, &settled] {
             settled = BackgroundJobs() <= count ? settled + 1 : 0;
-            if (settled == kSettledReads)
-                return true;
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        return false;
+            if (settled < kSettledReads)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            return settled == kSettledReads;
+        });
     }
 
-    // Waits, for at most ten seconds, until a Background job runs while more than `queued` Background jobs wait: with
-    // every worker but one held, the bake on that one has split a pass whose helpers cannot start, so the bake's own
-    // thread runs every chunk of the pass. False on the timeout.
-    bool WaitForTheBakeToSplitAPass(uint32 queued) const
+    // Waits, for at most the hang guard, until no Background job runs: the helpers of a split pass may still wait.
+    [[nodiscard]] testing::AssertionResult WaitUntilNoBackgroundJobRuns() const
     {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while (std::chrono::steady_clock::now() < deadline)
-        {
-            const JobSystem::JobSystemStatistics statistics = engine->GetJobSystem().GetStatistics();
-            if (statistics.Background.Running > 0 && statistics.Background.Queued > queued)
-                return true;
-            std::this_thread::yield();
-        }
-        return false;
+        return Tests::HoldsBeforeHangGuard(
+            [this] { return engine->GetJobSystem().GetStatistics().Background.Running == 0; });
     }
 
-    // Waits, for at most ten seconds, until no Background job runs: the helpers of a split pass may still wait.
-    void WaitUntilNoBackgroundJobRuns() const
-    {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while (engine->GetJobSystem().GetStatistics().Background.Running > 0 &&
-               std::chrono::steady_clock::now() < deadline)
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-
-    // Updates until the surface's phase is neither Baking nor Waiting, for at most ten seconds.
+    // Updates until the surface's phase is neither Baking nor Waiting, for at most the hang guard.
     void UpdateUntilSettled(ECS::Entity& entity)
     {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        const auto deadline = std::chrono::steady_clock::now() + Tests::kHangGuard;
         do
         {
             Update();
@@ -333,78 +360,53 @@ class NavigationGridJobTest : public ::testing::Test
         } while (std::chrono::steady_clock::now() < deadline);
     }
 
-    // The pool's Background counts, for a failed wait's message: a missed state, a job that never started and a
-    // pass that never split each leave a different pair.
-    std::string BackgroundCounts(uint32 queued) const
-    {
-        const JobSystem::JobSystemStatistics statistics = engine->GetJobSystem().GetStatistics();
-        return "Background Running " + std::to_string(statistics.Background.Running) + ", Queued " +
-               std::to_string(statistics.Background.Queued) + " (" + std::to_string(queued) + " before the bake)";
-    }
-
-    // Where a cancel lands. FirstSplitPass samples the pool for a split pass, a state that ends with the pass (the
-    // grid bake has no hook); GeometryBuild holds the mesh bake's job in its geometry build, which cannot be missed.
-    enum class CancelPoint
-    {
-        FirstSplitPass,
-        GeometryBuild
-    };
-
-    // With every worker but one held, the bake's own thread runs every chunk of each pass it splits. A bake cancelled
-    // at `cancelPoint` (its surface destroyed, or the system, world and service torn down) leaves the pool within a
-    // quarter of the whole bake. Then shuts the engine down, so a test calls it last.
+    // With every worker but one held, the bake's own thread runs every chunk of each pass it splits. A bake held at
+    // `holdPoint` and cancelled starts no chunk after the one that reads the cancel flag, and its job ends: first
+    // at its surface's removal, then at a teardown. At a chunk point, the held pass must have split. Then shuts the
+    // engine down: call it last.
     template <typename CreateSurface>
-    void ExpectTheBakeToStopWhenCancelled(const CreateSurface& createSurface,
-                                          CancelPoint cancelPoint = CancelPoint::FirstSplitPass)
+    void ExpectTheBakeToStopWhenCancelled(const CreateSurface& createSurface, BakeHookPoint holdPoint)
     {
         JobSystem::WorkStealingThreadPool& pool = engine->GetJobSystem();
         const size_t heldWorkers = pool.GetWorkerCount() - 1;
         auto surface = createSurface();
         const uint32 jobsBefore = BackgroundJobs();
+        // Held at the start of the geometry build, the bake reads the flag in the build's first chunk. Held in a chunk,
+        // it reads the flag in that one.
+        const uint32 chunksAfterTheCancel = holdPoint == BakeHookPoint::GeometryBuild ? 1u : 0u;
 
-        std::chrono::steady_clock::duration wholeBake{};
         {
             Tests::HeldWorkers hold(pool, heldWorkers);
             ASSERT_FALSE(HasFailure()) << "not every worker but one was held";
-            const auto bakeStart = std::chrono::steady_clock::now();
+            BakeHold bakeHold(holdPoint, pool);
+            bakeHold.Release();
             UpdateUntilSettled(surface);
-            wholeBake = std::chrono::steady_clock::now() - bakeStart;
             ASSERT_EQ(Surface(surface).BakePhase, NavigationBakePhase::Baked)
                 << Navigation::FormatBakeStatus(Surface(surface));
+            ASSERT_GT(BakeHold::ChunksSinceRelease(), chunksAfterTheCancel + 1u)
+                << "a bake that nobody cancels starts too few chunks to show that a cancelled one stops";
         }
-        ASSERT_TRUE(WaitForBackgroundJobs(jobsBefore)) << "the Background jobs did not end in ten seconds";
-        const auto wholeBakeMs = std::chrono::duration_cast<std::chrono::milliseconds>(wholeBake).count();
-        RecordProperty("WholeBakeMs", std::to_string(wholeBakeMs));
-
-        std::chrono::steady_clock::duration stopped{};
+        ASSERT_TRUE(WaitForBackgroundJobs(jobsBefore));
         {
             Tests::HeldWorkers hold(pool, heldWorkers);
             ASSERT_FALSE(HasFailure()) << "not every worker but one was held";
-            const uint32 queued = pool.GetStatistics().Background.Queued;
-            std::optional<GeometryBuildHold> geometryHold;
-            if (cancelPoint == CancelPoint::GeometryBuild)
-                geometryHold.emplace();
+            BakeHold bakeHold(holdPoint, pool);
             ASSERT_TRUE(Navigation::RequestBake(*world, surface.GetHandle()));
             Update();
             ASSERT_EQ(Surface(surface).BakePhase, NavigationBakePhase::Baking);
-            ASSERT_TRUE(geometryHold ? geometryHold->WaitUntilEntered() : WaitForTheBakeToSplitAPass(queued))
-                << (geometryHold ? "the bake's job never reached its geometry build; " : "the bake split no pass; ")
-                << BackgroundCounts(queued);
+            ASSERT_TRUE(bakeHold.WaitUntilEntered()) << "the bake's job never reached its cancel point";
+            if (holdPoint != BakeHookPoint::GeometryBuild)
+                EXPECT_TRUE(BakeHold::HelpersAreQueued()) << "the bake's job is held in a pass that did not split";
             world->DestroyEntityImmediate(surface.GetHandle());
-            const auto destroyed = std::chrono::steady_clock::now();
             Update();
             // This update drops the destroyed surface's bake, which sets its cancel flag: the held job may go on.
-            if (geometryHold)
-                geometryHold->Release();
-            WaitUntilNoBackgroundJobRuns();
-            stopped = std::chrono::steady_clock::now() - destroyed;
+            bakeHold.Release();
+            ASSERT_TRUE(WaitUntilNoBackgroundJobRuns());
+            EXPECT_LE(BakeHold::ChunksSinceRelease(), chunksAfterTheCancel)
+                << "the bake went on after its surface was destroyed";
         }
-        ASSERT_TRUE(WaitForBackgroundJobs(jobsBefore)) << "the Background jobs did not end in ten seconds";
-        const auto stoppedMs = std::chrono::duration_cast<std::chrono::milliseconds>(stopped).count();
-        RecordProperty("StoppedAfterMs", std::to_string(stoppedMs));
+        ASSERT_TRUE(WaitForBackgroundJobs(jobsBefore));
         EXPECT_EQ(BackgroundJobs(), jobsBefore);
-        EXPECT_LT(stopped, wholeBake / 4) << "the bake ran " << stoppedMs << " ms after its surface was destroyed; "
-                                          << "the whole bake on one worker takes " << wholeBakeMs << " ms";
 
         surface = createSurface();
         auto local = std::make_unique<NavigationSurfaceSystem>();
@@ -412,33 +414,23 @@ class NavigationGridJobTest : public ::testing::Test
         const bool failedBeforeHold = HasFailure();
         Tests::HeldWorkers hold(pool, heldWorkers);
         ASSERT_EQ(HasFailure(), failedBeforeHold) << "not every worker but one was held";
-        const uint32 queued = pool.GetStatistics().Background.Queued;
-        std::optional<GeometryBuildHold> geometryHold;
-        if (cancelPoint == CancelPoint::GeometryBuild)
-            geometryHold.emplace();
+        BakeHold bakeHold(holdPoint, pool);
         local->Update(*world, kDeltaTime);
         world->ProcessCommands();
         ASSERT_EQ(Surface(surface).BakePhase, NavigationBakePhase::Baking);
-        ASSERT_TRUE(geometryHold ? geometryHold->WaitUntilEntered() : WaitForTheBakeToSplitAPass(queued))
-            << (geometryHold ? "the bake's job never reached its geometry build; " : "the bake split no pass; ")
-            << BackgroundCounts(queued);
-        const auto teardownStart = std::chrono::steady_clock::now();
+        ASSERT_TRUE(bakeHold.WaitUntilEntered()) << "the bake's job never reached its cancel point";
+        if (holdPoint != BakeHookPoint::GeometryBuild)
+            EXPECT_TRUE(BakeHold::HelpersAreQueued()) << "the bake's job is held in a pass that did not split";
         local.reset();
         world.reset();
         ECS::ComponentRegistry::Clear();
         NavigationService::Shutdown();
         // The teardown above drops the bake, which sets its cancel flag: the held job may go on.
-        if (geometryHold)
-            geometryHold->Release();
-        WaitUntilNoBackgroundJobRuns();
-        const auto teardown = std::chrono::steady_clock::now() - teardownStart;
-        // The engine's shutdown time grows with the machine's load, so the measured time ends before it.
+        bakeHold.Release();
+        EXPECT_TRUE(WaitUntilNoBackgroundJobRuns());
+        EXPECT_LE(BakeHold::ChunksSinceRelease(), chunksAfterTheCancel) << "the bake went on after the teardown";
         engine->Shutdown();
         engine.reset();
-        const auto teardownMs = std::chrono::duration_cast<std::chrono::milliseconds>(teardown).count();
-        RecordProperty("TeardownMs", std::to_string(teardownMs));
-        EXPECT_LT(teardown, wholeBake / 4) << "the bake ran " << teardownMs << " ms after the teardown started; the "
-                                           << "whole bake on one worker takes " << wholeBakeMs << " ms";
         NavigationService::Initialize();
     }
 
@@ -566,7 +558,7 @@ TEST_F(NavigationGridJobTest, AMeshBakesTilesDoNotDelayALaterNormalJob)
     // The bake's geometry job ends first, so the held update submits a full update of tiles.
     const uint32 jobsBefore = BackgroundJobs();
     Update();
-    ASSERT_TRUE(WaitForBackgroundJobs(jobsBefore)) << "the Background jobs did not end in ten seconds";
+    ASSERT_TRUE(WaitForBackgroundJobs(jobsBefore));
     std::atomic<int64> waitingAtProbe{-1};
     {
         Tests::HeldWorkers hold(pool);
@@ -639,14 +631,14 @@ TEST_F(NavigationGridJobTest, AMeshBakeWhoseGeometryBuildThrowsFailsAndANewReque
     Testing::CreateFlatTerrain(*world);
     CreateCubeMeshes(*world, 30);
     auto surface = CreateMeshSurfaceBesideTheCubes(*world);
-    SetBakeGeometryHookForTests(+[] { throw std::runtime_error("the test's geometry build throws"); });
+    SetBakeHookForTests(ThrowAtGeometryBuild);
     UpdateUntilSettled(surface);
     EXPECT_EQ(Surface(surface).BakePhase, NavigationBakePhase::Failed) << Navigation::FormatBakeStatus(Surface(surface));
     EXPECT_EQ(Surface(surface).BakeFailure, Components::NavigationBakeFailure::GeometryBuild);
     Update();
     EXPECT_EQ(Surface(surface).BakePhase, NavigationBakePhase::Failed) << Navigation::FormatBakeStatus(Surface(surface));
 
-    SetBakeGeometryHookForTests(nullptr);
+    SetBakeHookForTests(nullptr);
     ASSERT_TRUE(Navigation::RequestBake(*world, surface.GetHandle()));
     UpdateUntilSettled(surface);
     EXPECT_EQ(Surface(surface).BakePhase, NavigationBakePhase::Baked) << Navigation::FormatBakeStatus(Surface(surface));
@@ -783,7 +775,7 @@ TEST_F(NavigationGridJobTest, AMeshBakeWhoseGeometryBuildThrowsKeepsTheOldTiles)
     ASSERT_GT(polygons, 0u);
 
     surface.GetForWrite<NavigationSurface>()->CellSize = 0.25f;
-    SetBakeGeometryHookForTests(+[] { throw std::runtime_error("the test's geometry build throws"); });
+    SetBakeHookForTests(ThrowAtGeometryBuild);
     ASSERT_TRUE(Navigation::RequestBake(*world, surface.GetHandle()));
     UpdateUntilSettled(surface);
     EXPECT_EQ(Surface(surface).BakePhase, NavigationBakePhase::Failed) << Navigation::FormatBakeStatus(Surface(surface));
@@ -821,7 +813,7 @@ TEST_F(NavigationGridJobTest, AFitWhoseBuildThrowsFailsTheBakeAndANewRequestBake
 {
     CreateCubeMeshes(*world, 30);
     auto surface = CreateFittedSurface(*world, Components::NavigationSurfaceMode::Mesh);
-    SetBakeGeometryHookForTests(+[] { throw std::runtime_error("the test's geometry build throws"); });
+    SetBakeHookForTests(ThrowAtGeometryBuild);
     UpdateUntilSettled(surface);
     EXPECT_EQ(Surface(surface).BakePhase, NavigationBakePhase::Failed) << Navigation::FormatBakeStatus(Surface(surface));
     EXPECT_EQ(Surface(surface).BakeFailure, Components::NavigationBakeFailure::GeometryBuild);
@@ -829,7 +821,7 @@ TEST_F(NavigationGridJobTest, AFitWhoseBuildThrowsFailsTheBakeAndANewRequestBake
     Update();
     EXPECT_EQ(Surface(surface).BakePhase, NavigationBakePhase::Failed) << Navigation::FormatBakeStatus(Surface(surface));
 
-    SetBakeGeometryHookForTests(nullptr);
+    SetBakeHookForTests(nullptr);
     ASSERT_TRUE(Navigation::RequestBake(*world, surface.GetHandle()));
     UpdateUntilSettled(surface);
     EXPECT_EQ(Surface(surface).BakePhase, NavigationBakePhase::Baked) << Navigation::FormatBakeStatus(Surface(surface));
@@ -842,7 +834,7 @@ TEST_F(NavigationGridJobTest, ASurfaceDestroyedDuringItsFitCancelsIt)
     CreateCubeMeshes(*world, 3000);
     auto surface = CreateFittedSurface(*world, Components::NavigationSurfaceMode::Mesh);
     s_GeometryBuilds.store(0);
-    SetBakeGeometryHookForTests(CountGeometryBuilds);
+    SetBakeHookForTests(CountGeometryBuilds);
     const uint32 jobsBefore = BackgroundJobs();
     const uint32 queuedBefore = QueuedJobs();
     {
@@ -853,7 +845,7 @@ TEST_F(NavigationGridJobTest, ASurfaceDestroyedDuringItsFitCancelsIt)
         world->DestroyEntityImmediate(surface.GetHandle());
         Update();
     }
-    ASSERT_TRUE(WaitForBackgroundJobs(jobsBefore)) << "the Background jobs did not end in ten seconds";
+    ASSERT_TRUE(WaitForBackgroundJobs(jobsBefore));
     EXPECT_EQ(BackgroundJobs(), jobsBefore);
     EXPECT_EQ(s_GeometryBuilds.load(), 0u) << "the fit of a destroyed surface built its triangles";
 }
@@ -924,7 +916,7 @@ TEST_F(NavigationGridJobTest, AFitThatARequestOutdatedIsDroppedAndTheNewFitStart
         Update();
         EXPECT_EQ(QueuedJobs(), queuedBefore + 1) << "a request started a second fit beside the one in flight";
     }
-    ASSERT_TRUE(WaitForBackgroundJobs(jobsBefore)) << "the Background jobs did not end in ten seconds";
+    ASSERT_TRUE(WaitForBackgroundJobs(jobsBefore));
     {
         Tests::HeldWorkers hold(engine->GetJobSystem());
         ASSERT_FALSE(HasFailure()) << "not every worker was held";
@@ -1105,36 +1097,38 @@ TEST_F(NavigationGridJobTest, QueriesWhileTheGridBakesSeeThePreviousGrid)
     EXPECT_FALSE(Grid(surface)->IsCellBlocked(4, 2));
 }
 
-// Tearing a surface down while its bake's job runs cancels the bake, and the pass it is in stops at its next chunk. The
-// floor alone has too few triangles to split the triangle passes, so the first pass split is the slope pass, one chunk
-// of rows per thread.
+// Tearing a surface down while its bake's job is held at the slope pass's first chunk (SlopeChunk) cancels the bake,
+// and the pass stops at its next chunk. The floor alone has too few triangles to split the passes before it, so the
+// helpers that the split check sees are the slope pass's own: one chunk of rows per thread.
 TEST_F(NavigationGridJobTest, TearingDownWhileTheBakeRunsCancelsIt)
 {
-    ExpectTheBakeToStopWhenCancelled([this] { return CreateLargeGridSurface(*world, 0.05f, 0); });
+    ExpectTheBakeToStopWhenCancelled([this] { return CreateLargeGridSurface(*world, 0.05f, 0); },
+                                     BakeHookPoint::SlopeChunk);
 }
 
-// With terrain inside a grid surface's bounds, the bake's job builds the static triangles itself before its grid
-// passes, splitting the mesh instances over the pool. With 60,000 cube meshes on the terrain that build is the first
-// pass the bake splits, about half of the whole bake: cancelled as it starts, the build stops at its next chunk.
+// With terrain inside a grid surface's bounds, the bake's job first builds the static triangles, split over the pool.
+// With 60,000 cube meshes on the terrain that build is about half of the whole bake. Held at the build's first chunk
+// (StaticTriangleChunk), in a pass that split, and cancelled there, the build stops at its next chunk.
 TEST_F(NavigationGridJobTest, TearingDownWhileTheBakeBuildsItsTrianglesCancelsIt)
 {
     // The engine starts its world services only with its rendering loop; its shutdown stops them.
     TerrainECS::TerrainService::Initialize();
     Testing::CreateFlatTerrain(*world);
     CreateCubeMeshes(*world, 60000);
-    ExpectTheBakeToStopWhenCancelled([this] { return CreateLargeGridSurface(*world, 0.5f, 0); });
+    ExpectTheBakeToStopWhenCancelled([this] { return CreateLargeGridSurface(*world, 0.5f, 0); },
+                                     BakeHookPoint::StaticTriangleChunk);
 }
 
 // A mesh bake on terrain builds its static geometry in its job, splitting the mesh instances over the pool. With
 // 60,000 cube meshes beside the surface that build is nearly the whole bake: cancelled with its job held at the start
-// of the build, it stops at the build's first chunk and leaves no Background job behind.
+// of the build (GeometryBuild), it stops at the build's first chunk and leaves no Background job behind.
 TEST_F(NavigationGridJobTest, TearingDownWhileAMeshBakeBuildsItsGeometryCancelsIt)
 {
     TerrainECS::TerrainService::Initialize();
     Testing::CreateFlatTerrain(*world);
     CreateCubeMeshes(*world, 60000);
     ExpectTheBakeToStopWhenCancelled([this] { return CreateMeshSurfaceBesideTheCubes(*world); },
-                                     CancelPoint::GeometryBuild);
+                                     BakeHookPoint::GeometryBuild);
 }
 
 // A scene replaced while the old world's bake is still queued: the system bakes the new world's
@@ -1155,7 +1149,7 @@ TEST_F(NavigationGridJobTest, AWorldReplacedMidBakePublishesOnlyTheNewWorldsGrid
 
     hold.Release();
     UpdateUntilSettled(surface);
-    ASSERT_TRUE(WaitForBackgroundJobs(jobsBefore)) << "the Background jobs did not end in ten seconds";
+    ASSERT_TRUE(WaitForBackgroundJobs(jobsBefore));
     for (int32 i = 0; i < 5; ++i)
         Update();
     ASSERT_EQ(Surface(surface).BakePhase, NavigationBakePhase::Baked);
@@ -1182,7 +1176,7 @@ TEST_F(NavigationGridJobTest, AMapReleasedMidBakeBakesAgainIntoANewMap)
 
     hold.Release();
     UpdateUntilSettled(surface);
-    ASSERT_TRUE(WaitForBackgroundJobs(jobsBefore)) << "the Background jobs did not end in ten seconds";
+    ASSERT_TRUE(WaitForBackgroundJobs(jobsBefore));
     for (int32 i = 0; i < 3; ++i)
         Update();
     ASSERT_EQ(Surface(surface).BakePhase, NavigationBakePhase::Baked);
@@ -1192,4 +1186,196 @@ TEST_F(NavigationGridJobTest, AMapReleasedMidBakeBakesAgainIntoANewMap)
     EXPECT_FALSE(newMap == oldMap);
     ASSERT_NE(Grid(surface), nullptr);
     EXPECT_EQ(Testing::GridDigest(*Grid(surface)), kBoxFieldDigest);
+}
+
+// In headless mode (EnableRenderingLoop(nullptr)), FindEngineMeshRegistry() resolves the
+// engine-owned CPU-only MeshGPURegistry populated by SplineRecipeSystem, so navigation bakes
+// gather generated spline road triangles without any GPU device or RenderServices.
+TEST_F(NavigationGridJobTest, HeadlessSplineRoadGeometryReachesNavigationSourceCollector)
+{
+    ASSERT_EQ(engine->GetRenderServices(), nullptr);
+    ASSERT_TRUE(engine->EnableRenderingLoop(nullptr));
+    SplineECS::SplineHandle splineHandle{};
+    struct LoopGuard
+    {
+        EngineCore* Engine = nullptr;
+        SplineECS::SplineHandle& Spline;
+        ~LoopGuard()
+        {
+            if (Engine)
+            {
+                if (ECS::World* primary = Engine->GetPrimaryWorld())
+                {
+                    primary->Clear();
+                    primary->ProcessCommands();
+                }
+                if (Spline.IsValid() && SplineECS::SplineService::IsInitialized())
+                    SplineECS::SplineService::Get().DestroySpline(Spline);
+                Engine->DisableRenderingLoop();
+            }
+        }
+    } guard{engine.get(), splineHandle};
+
+    ASSERT_NE(FindEngineMeshRegistry(), nullptr);
+    ECS::World* primaryWorld = engine->GetPrimaryWorld();
+    ASSERT_NE(primaryWorld, nullptr);
+    primaryWorld->Clear();
+    primaryWorld->ProcessCommands();
+
+    auto& splines = SplineECS::SplineService::Get();
+    splineHandle = splines.CreateSpline(Spline::SplineType::Linear, false);
+    auto* data = splines.GetSplineData(splineHandle);
+    data->AddPoint(Mathematics::Vector3(-10.0f, 0.0f, 0.0f), 1.0f);
+    data->AddPoint(Mathematics::Vector3(10.0f, 0.0f, 0.0f), 1.0f);
+    splines.RebuildCache(splineHandle);
+
+    const ECS::EntityHandle road = primaryWorld->CreateEntity();
+    Components::SplineComponent spline{};
+    spline.SplineDataIndex = splineHandle.Index();
+    spline.SplineDataGeneration = splineHandle.Generation();
+    Components::SplineExtrude extrude{};
+    extrude.ConformMode = Components::SplinePlacementConform::None;
+    extrude.Width = 4.0f;
+    primaryWorld->AddComponentImmediate(road, spline);
+    primaryWorld->AddComponentImmediate(road, extrude);
+    primaryWorld->AddComponentImmediate(road, Components::Transform{});
+    primaryWorld->AddComponentImmediate(road, Components::WorldTransform{});
+
+    // A worker makes the road's chunk mesh, which lands some frames after the first one.
+    constexpr int kMostFrames = 2000;
+    NavigationStaticGeometry geometry;
+    for (int frame = 0; frame < kMostFrames && geometry.Items.empty(); ++frame)
+    {
+        engine->StepRenderingLoop(0.3f);
+        primaryWorld->ProcessCommands();
+        geometry =
+            GatherNavigationStaticGeometry(*primaryWorld, FindEngineMeshRegistry(), Mathematics::WorldPosition{});
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_GT(geometry.Items.size(), 0u)
+        << "FindEngineMeshRegistry() must expose headless spline chunk CPU meshes to navigation";
+    EXPECT_GT(geometry.Triangles.Indices.size(), 0u);
+    EXPECT_GT(geometry.Triangles.Vertices.size(), 0u);
+    EXPECT_LE(geometry.Bounds.min.y, geometry.Bounds.max.y);
+    // Spline runs x in [-10, 10] with spline width-channel half-width 1.0 m (z in [-1, 1]).
+    EXPECT_LE(geometry.Bounds.min.x, -9.5f);
+    EXPECT_GE(geometry.Bounds.max.x, 9.5f);
+    EXPECT_LE(geometry.Bounds.min.z, -0.95f);
+    EXPECT_GE(geometry.Bounds.max.z, 0.95f);
+}
+
+// In headless mode (EnableRenderingLoop(nullptr)), a terrain with a GroundStreamingSource bakes a
+// navigable GridMap at the terrain's elevation without any graphics device, cameras, or physics bodies.
+TEST_F(NavigationGridJobTest, HeadlessTerrainWithGroundStreamingSourceBakesNavigableGrid)
+{
+    ASSERT_EQ(engine->GetRenderServices(), nullptr);
+    ASSERT_TRUE(engine->EnableRenderingLoop(nullptr));
+    struct LoopGuard
+    {
+        EngineCore* Engine = nullptr;
+        ~LoopGuard()
+        {
+            if (Engine)
+            {
+                if (ECS::World* primary = Engine->GetPrimaryWorld())
+                {
+                    primary->Clear();
+                    primary->ProcessCommands();
+                }
+                Engine->DisableRenderingLoop();
+            }
+        }
+    } guard{engine.get()};
+
+    ECS::World* primaryWorld = engine->GetPrimaryWorld();
+    ASSERT_NE(primaryWorld, nullptr);
+    primaryWorld->Clear();
+    primaryWorld->ProcessCommands();
+    primaryWorld->SetHeadless(true);
+
+    const ECS::EntityHandle terrainEntity = primaryWorld->CreateEntity();
+    Components::Terrain terrain{};
+    terrain.Domain = Components::TerrainDomain::Planar;
+    terrain.SizeX = 256.0f;
+    terrain.SizeZ = 256.0f;
+    terrain.HeightScale = 64.0f;
+    terrain.SamplesPerMeter = 1.0f;
+    terrain.BaseSource = Components::TerrainBaseSource::Flat;
+    Components::Transform terrainLocal{};
+    terrainLocal.Position.Y = 2.5;
+    Components::WorldTransform terrainWorld{};
+    terrainWorld.Position.Y = 2.5;
+    terrainWorld.Version = 1u;
+    primaryWorld->AddComponentImmediate(terrainEntity, terrain);
+    primaryWorld->AddComponentImmediate(terrainEntity, terrainLocal);
+    primaryWorld->AddComponentImmediate(terrainEntity, terrainWorld);
+
+    const ECS::EntityHandle streamingSource = primaryWorld->CreateEntity();
+    Components::GroundStreamingSource source{};
+    source.Radius = 64.0f;
+    Components::WorldTransform sourceWorld{};
+    sourceWorld.Version = 1u;
+    primaryWorld->AddComponentImmediate(streamingSource, source);
+    primaryWorld->AddComponentImmediate(streamingSource, Components::Transform{});
+    primaryWorld->AddComponentImmediate(streamingSource, sourceWorld);
+
+    ECS::Entity navEntity = primaryWorld->Create();
+    NavigationSurface surface{};
+    surface.Mode = Components::NavigationSurfaceMode::Grid;
+    surface.GridType = Pathfinding::GridType::Square;
+    surface.CellSize = 1.0f;
+    surface.FitBounds = false;
+    surface.Center = {0.0f, 2.5f, 0.0f};
+    surface.Extent = {8.0f, 4.0f, 8.0f};
+    navEntity.Set(surface);
+    primaryWorld->ProcessCommands();
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        engine->StepRenderingLoop(kDeltaTime);
+        primaryWorld->ProcessCommands();
+        const NavigationSurface* current = primaryWorld->GetComponent<NavigationSurface>(navEntity.GetHandle());
+        if (current && (current->BakePhase == NavigationBakePhase::Baked ||
+                        current->BakePhase == NavigationBakePhase::Failed))
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    const Components::Terrain* provisionedTerrain = primaryWorld->GetComponent<Components::Terrain>(terrainEntity);
+    const Components::WorldTransform* provisionedTransform =
+        primaryWorld->GetComponent<Components::WorldTransform>(terrainEntity);
+    ASSERT_NE(provisionedTerrain, nullptr);
+    ASSERT_NE(provisionedTransform, nullptr);
+    EXPECT_EQ(provisionedTerrain->TerrainDataGeneration, 0u)
+        << "headless terrain test must not rely on a pre-allocated single-map heightfield";
+    EXPECT_NE(provisionedTerrain->TiledTerrainGeneration, 0u)
+        << "headless terrain page streaming must publish height pages";
+    EXPECT_TRUE(TerrainECS::TerrainService::Get().SurfaceQuery(*provisionedTerrain, *provisionedTransform).HasPageSource())
+        << "headless terrain surface query must be backed by streamed CPU height pages";
+
+    const NavigationSurface* baked = primaryWorld->GetComponent<NavigationSurface>(navEntity.GetHandle());
+    ASSERT_NE(baked, nullptr);
+    ASSERT_EQ(baked->BakePhase, NavigationBakePhase::Baked) << Navigation::FormatBakeStatus(*baked);
+    EXPECT_GE(baked->BakeVersion, 1u);
+
+    const Pathfinding::GridMap* grid = ResolveNavigationSurfaceGrid(*primaryWorld, *baked);
+    ASSERT_NE(grid, nullptr);
+    struct SolveWindowGuard
+    {
+        const Pathfinding::GridMap* Map = nullptr;
+        ~SolveWindowGuard()
+        {
+            if (Map)
+                Map->ClosePathSolveWindow();
+        }
+    };
+    grid->OpenPathSolveWindow();
+    const SolveWindowGuard windowGuard{grid};
+    const Pathfinding::GridMap::ReadView view = grid->View();
+    const uint32 centerX = view.GetSettings().Width / 2u;
+    const uint32 centerZ = view.GetSettings().Depth / 2u;
+    EXPECT_FALSE(view.IsCellBlocked(centerX, centerZ)) << "headless terrain center cell must be walkable";
+    const float64 cellWorldY = view.GetSettings().Origin.Y + static_cast<float64>(view.GetCellLocalHeight(centerX, centerZ));
+    EXPECT_NEAR(cellWorldY, 2.5, 0.15) << "baked grid height must reflect the headless terrain elevation";
 }

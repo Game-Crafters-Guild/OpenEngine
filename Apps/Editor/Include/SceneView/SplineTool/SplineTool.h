@@ -6,11 +6,14 @@
 #include "UndoRedo/UndoRedoService.h"
 #include "EditorChangeNotifications.h"
 #include "ECS/Entity.h"
+#include "Events/Event.h"
 #include "Mathematics/Vector3.h"
+#include "Scene/SceneTlasReader.h"
 #include "SplineECS/SplineNetwork.h"
 #include "SplineECS/SplineService.h"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -75,8 +78,12 @@ class SplineInteractionState
 public:
     explicit SplineInteractionState(ECS::World& world);
     SplineSelection& Selection();
+    /// Deselects each control and drops the hover.
+    void ClearSelection();
     SplineHover& Hover();
     SplineSnapPreview& SnapPreview();
+    /// Raised after the selected controls changed.
+    Event<>& SelectionChanged() { return m_SelectionChanged; }
     ECS::World& World() const { return m_World; }
 
 private:
@@ -86,6 +93,7 @@ private:
     SplineSelection m_Selection;
     SplineHover m_Hover;
     SplineSnapPreview m_SnapPreview;
+    Event<> m_SelectionChanged;
 };
 
 std::shared_ptr<SplineInteractionState> AcquireSplineInteractionState(ECS::World& world);
@@ -123,10 +131,25 @@ float32 SplineSnapReach(const GizmoRay& ray, const Mathematics::Vector3& worldPo
 // Plane normal for knot/handle wire circles: world +Y in 3D; camera-facing in editor 2D view.
 Mathematics::Vector3 SplineCirclePlaneNormal(const GizmoRenderContext& context, const GizmoPoint& pos);
 
+// The knots, handles and lines of one color that a caller draws together with `Flush`.
+struct SplineControlBatch
+{
+    std::vector<GizmoThickLine> Lines;
+    std::vector<GizmoMarker> Solids; // in the shape that SplineEditorSettings selects
+
+    void Clear()
+    {
+        Lines.clear();
+        Solids.clear();
+    }
+    void FlushSolids(GizmoRenderContext& context, const Color& color) const;
+    void FlushLines(GizmoRenderContext& context, const Color& color) const { context.DrawThickLines(Lines, color); }
+};
+
 // Knot or handle marker in the shape SplineEditorSettings selects: a solid sphere
 // or cube half `radius` in size, or a DrawThickWireCircle ring of `radius` around
-// SplineCirclePlaneNormal(context, pos). With a ringBatch, a ring is appended to it
-// as triangles (AppendThickWireCircleTriangles) for the caller to submit in `color`.
+// SplineCirclePlaneNormal(context, pos). With a batch, the marker is appended to it
+// for the caller to submit in `color`.
 void DrawSplineControlMarker(GizmoRenderContext& context,
                              const GizmoPoint& pos,
                              float32 radius,
@@ -134,7 +157,10 @@ void DrawSplineControlMarker(GizmoRenderContext& context,
                              float32 thickness,
                              bool constantScreen,
                              bool smartDistance,
-                             std::vector<GizmoPoint>* ringBatch);
+                             SplineControlBatch* batch);
+
+// The full width in meters of the marker that DrawSplineControlMarker draws for `radius`.
+float32 SplineControlMarkerWidth(float32 radius);
 
 // Gizmo that renders the active spline-tool stroke preview (stroke-in-progress
 // and/or freshly clicked points that have not yet been committed to an entity).
@@ -203,6 +229,7 @@ public:
     void OnActivated() override;
     void OnDeactivated() override;
     void OnPointerEvent(const ScenePointerEvent& event) override;
+    void OnFrame(std::chrono::steady_clock::time_point now) override;
     bool OnKeyEvent(const SceneKeyEvent& event) override;
     void GatherGizmos(GizmoCollector& collector) override;
     bool DeleteSelection() override { return DeleteSelectedControlPoints(); }
@@ -268,11 +295,12 @@ private:
     // when nothing is selected. Hits behind the ray origin are rejected.
     bool RaycastEditingPlane(const GizmoRay& ray, Mathematics::Vector3& outHit);
 
-    // Casts the ray onto the terrain and the scene meshes. The ray passes through generator output
-    // and takes no box hit. When hitEntity is not null, it receives the entity of the mesh hit
-    // (no entity for the terrain or the fallback plane).
+    // Casts the ray onto the terrain and the scene meshes, through generator output and with no box hit. `hitEntity`,
+    // when not null, receives the entity of the mesh hit, and none for the terrain or the fallback plane. Only with
+    // `mayWait`, for a click, it waits for the scene TLAS: without it a ray gives no hit while the tree updates.
     bool RaycastScene(const GizmoRay& ray,
                       Mathematics::Vector3& outHit,
+                      bool mayWait,
                       ECS::EntityHandle* hitEntity = nullptr);
 
     // Raycast restricted to a single pre-known entity. Used by sticky-mesh
@@ -344,8 +372,9 @@ private:
     void CancelMarquee();
 
     void SyncTransformGizmoTarget();
-    void NotifySplineSelectionChanged(ECS::World* world, ECS::EntityHandle entity);
     void NotifyEditedSplineControls(ECS::World* world, Editor::EditorChangeNotifications::ChangeKind kind);
+    // Records the edit of the held points and reports it for each of their splines.
+    void CommitControlEdit();
     void BeginSelectedControlTransformEdit(const char* editName);
     void ApplySelectedControlTransformDelta(const Mathematics::Vector3& deltaWorld);
     void CommitSelectedControlTransformEdit();
@@ -383,6 +412,8 @@ private:
     // The entity the first sample of the stroke hit: no entity for terrain, the plane or generator output.
     // While StickToMesh is on, the stroke raycasts only this entity. Cleared at stroke start, release and cancel.
     ECS::EntityHandle m_StickyEntity{};
+    // The meshes under the moves of a stroke or a drag.
+    Scene::SceneTlasReader m_SceneMeshes;
 
     // Edit drag state. When non-zero kind, the tool is dragging a knot or
     // bezier handle of the selected spline entity instead of authoring new

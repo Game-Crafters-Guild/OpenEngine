@@ -7,6 +7,25 @@
 
 namespace GameEngine::PhysicsECS
 {
+/// The bodies and colliders the physics systems read in their most recent update, each named by its reader. Each
+/// follows the bodies that move or change, so a scene at rest reads 0 in each but WritebackBodiesChecked.
+struct PhysicsReadCounts
+{
+    /// Bodies awake in the physics world at the last writeback.
+    uint32 AwakeBodies = 0;
+    /// Bodies whose backend pose the last step read to keep their pose before the step.
+    uint32 StepPosesRead = 0;
+    /// Bodies whose backend pose the last writeback read.
+    uint32 WritebackBodiesRead = 0;
+    /// Bodies that the last writeback visited to compare them with the pose that it wrote before. At rest these are
+    /// the bodies with a body or a character among their ancestors, or with a parent that is not in the world yet.
+    uint32 WritebackBodiesChecked = 0;
+    /// Bodies checked for one to build in the last frame: by PhysicsInitSystem's update and by each step after it.
+    uint32 InitBodiesChecked = 0;
+    /// Colliders copied to build a body in the last frame: by PhysicsInitSystem's update and by each step after it.
+    uint32 InitCollidersGathered = 0;
+};
+
 // Simple singleton service for the physics world.
 // This keeps PhysicsECS modular while still providing a globally accessible world instance.
 class PhysicsWorldService
@@ -53,6 +72,15 @@ public:
     static uint32 GetLastKinematicBodiesMoving();
     static void SetLastKinematicBodiesMoving(uint32 count);
 
+    // The bodies and colliders the physics systems read in their most recent update; each system sets its own
+    // fields. Read by editor diagnostics (Monitors "Physics/AwakeBodies", "Physics/StepPosesRead",
+    // "Physics/WritebackBodiesRead", "Physics/WritebackBodiesChecked", "Physics/InitBodiesChecked",
+    // "Physics/InitCollidersGathered"); reset to 0 across world lifetimes.
+    static PhysicsReadCounts GetLastReadCounts();
+    static void SetLastStepPosesRead(uint32 count);
+    static void SetLastWritebackReads(uint32 awakeBodies, uint32 bodiesRead, uint32 bodiesChecked);
+    static void SetLastInitReads(uint32 bodiesChecked, uint32 collidersGathered);
+
 private:
     static std::unique_ptr<Physics::PhysicsWorld> s_World;
     static Physics::PhysicsWorldSettings s_Settings;
@@ -61,6 +89,7 @@ private:
     static uint32 s_LastBodiesComposed;
     static uint32 s_LastCharactersComposed;
     static uint32 s_LastKinematicBodiesMoving;
+    static PhysicsReadCounts s_LastReadCounts;
 };
 
 } // namespace GameEngine::PhysicsECS

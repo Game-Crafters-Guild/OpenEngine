@@ -110,8 +110,9 @@ ScaleBias IntegrateSplitSum(double ndotV, double roughness)
     {
         const double phi = 2.0 * std::numbers::pi * static_cast<double>(i) / kSampleCount;
         const double u = RadicalInverse(i);
-        const double cosTheta = std::sqrt((1.0 - u) / (1.0 + (alpha * alpha - 1.0) * u));
-        const double sinTheta = std::sqrt(std::max(0.0, 1.0 - cosTheta * cosTheta));
+        const double denominator = 1.0 + (alpha * alpha - 1.0) * u;
+        const double cosTheta = std::sqrt((1.0 - u) / denominator);
+        const double sinTheta = std::sqrt(alpha * alpha * u / denominator);
         // The shader's tangent frame for N = +Z is T = (0, -1, 0), B = (1, 0, 0).
         const double hx = std::sin(phi) * sinTheta;
         const double hz = cosTheta;

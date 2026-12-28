@@ -3,14 +3,33 @@
 
 #include "Audio/SpatializerHandedness.h"
 #include "Logger/Logger.h"
-#include "Mathematics/Interpolation.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <utility>
 
 namespace GameEngine::Audio
 {
+
+namespace
+{
+// How fast a meter falls when no higher peak comes: an update of dt seconds keeps
+// 1 - kMeterDecayPerSecond * dt of the level (never below 0).
+constexpr float kMeterDecayPerSecond = 3.0f;
+// A meter level below this reads 0.
+constexpr float kMeterFloor = 0.001f;
+
+// Peak-hold: `level` falls by `decay`, but never below the new `peak`. A steady sound keeps the
+// meter at its peak at any update interval.
+void HoldMeterPeak(float& level, float peak, float decay)
+{
+    level = std::max(peak, level * decay);
+    if (level < kMeterFloor)
+        level = 0.0f;
+}
+} // namespace
 
 const ma_node_vtable AudioSystem::MiniaudioBackend::kBusMeterNodeVtable = {
     &MiniaudioBackend::BusMeterNodeProcess,
@@ -196,7 +215,7 @@ bool AudioSystem::MiniaudioBackend::Initialize(const AudioSystemConfig& config)
         Logger::Log::Warning("Audio: ma_context_init failed (ma_result={} '{}')", (int)ctxResult, ma_result_description(ctxResult));
     }
 
-    // Fallback: engine-owned device (no real-time metering; VU will peak on sound start and decay).
+    // Fallback: engine-owned device. It has no data callback of ours, so the Master meter reads 0.
     // Never under Silent output: the engine-owned device is the system's default playback device.
     if (!m_EngineInitialized && !silent)
     {
@@ -431,47 +450,16 @@ void AudioSystem::MiniaudioBackend::Shutdown()
 
 void AudioSystem::MiniaudioBackend::Update(float dt)
 {
-    const float peak = m_MasterMeterPeak.load(std::memory_order_relaxed);
-    const float decay = 1.0f - 3.0f * dt;
-    const float decayClamp = (decay > 0.0f ? decay : 0.0f);
+    const float decay = std::max(1.0f - kMeterDecayPerSecond * dt, 0.0f);
 
-    // Master bus (0): feed from real-time PCM peak; peak-hold with decay
-    float& masterM = m_BusMeterLevels[0];
-    masterM = (peak > masterM) ? peak : (masterM * decayClamp);
-    if (masterM < 0.001f)
-        masterM = 0.0f;
+    // Master bus (0): the peak of the device output.
+    HoldMeterPeak(m_BusMeterLevels[0], m_MasterMeterPeak.load(std::memory_order_relaxed), decay);
 
-    // Buses 1–5: decay only; AudioSystem sets each channel’s level from master when that bus has playing voices
-    if (m_BusMeterNodesInit)
-    {
-        for (unsigned i = 0; i < kNumChildBuses; ++i)
-        {
-            const float busPeak = m_BusMeterPeaks[i].load(std::memory_order_relaxed);
-            float& m = m_BusMeterLevels[i + 1];
-            m = (busPeak > m) ? busPeak : (m * decayClamp);
-            if (m < 0.001f)
-                m = 0.0f;
-        }
-    }
-    else
-    {
-        for (unsigned i = 1; i < kMaxBuses; ++i)
-        {
-            float& m = m_BusMeterLevels[i];
-            m *= decayClamp;
-            if (m < 0.001f)
-                m = 0.0f;
-        }
-    }
-}
-
-void AudioSystem::MiniaudioBackend::SetBusMeterLevel(AudioBusId bus, float level)
-{
-    const unsigned idx = (bus < static_cast<AudioBusId>(kMaxBuses)) ? static_cast<unsigned>(bus) : 0u;
-    if (idx == 0u)
+    // Buses 1-5: the peak that each bus's meter node measured.
+    if (!m_BusMeterNodesInit)
         return;
-    float v = Math::Clamp01(level);
-    m_BusMeterLevels[idx] = v;  // so this channel tracks master in real time while it has playing voices
+    for (unsigned childBus = 0; childBus < kNumChildBuses; ++childBus)
+        HoldMeterPeak(m_BusMeterLevels[childBus + 1], m_BusMeterPeaks[childBus].load(std::memory_order_relaxed), decay);
 }
 
 void AudioSystem::MiniaudioBackend::OnDeviceDataCallback(ma_device* pDevice, void* pOutput, ma_uint32 frameCount)
@@ -541,6 +529,46 @@ void AudioSystem::MiniaudioBackend::ApplySoundHandedness(ma_sound& sound)
     ma_sound_set_direction(&sound, 0.0f, 0.0f, defaultForwardZ);
 }
 
+std::uint32_t AudioSystem::MiniaudioBackend::ReadChannelGains(const ma_sound& sound, std::span<float> gains)
+{
+    const ma_uint32 channels = ma_node_get_output_channels(&sound, 0);
+    const std::span<float> written = gains.first(std::min<std::size_t>(gains.size(), channels));
+    // The node's time is an atomic that the mix thread raises after each block it mixed. Read
+    // first, it makes the channel gains of that block visible. Before the first block, the sound
+    // is not heard.
+    const bool mixed = ma_sound_get_time_in_pcm_frames(&sound) > 0;
+    if (!mixed || !ma_sound_is_playing(&sound) || ma_sound_at_end(&sound))
+    {
+        std::fill(written.begin(), written.end(), 0.0f);
+        return channels;
+    }
+
+    const float volume = ma_sound_get_volume(&sound);
+    if (ma_sound_is_spatialization_enabled(&sound))
+    {
+        // The spatializer's gainer keeps each channel's distance and pan gain of the last block. The mix
+        // thread writes them with plain aligned 32-bit stores, also during this read: each load gets one
+        // whole value of that block or the next. By the C++ rules this is a data race (TSan reports it).
+        float* const channelGains = sound.engineNode.spatializer.gainer.pNewGains;
+        for (std::size_t channel = 0; channel < written.size(); ++channel)
+            written[channel] = volume * std::atomic_ref<float>(channelGains[channel]).load(std::memory_order_relaxed);
+        return channels;
+    }
+
+    // A 2D voice keeps miniaudio's balance pan (ma_stereo_balance_pcm_frames_f32): on a stereo
+    // output, a pan to one side lowers only the other side. Other channel counts are not panned.
+    constexpr ma_uint32 kStereoChannels = 2;
+    const float pan = ma_sound_get_pan(&sound);
+    for (std::size_t channel = 0; channel < written.size(); ++channel)
+    {
+        float panGain = 1.0f;
+        if (channels == kStereoChannels)
+            panGain = std::min(channel == 0 ? 1.0f - pan : 1.0f + pan, 1.0f);
+        written[channel] = volume * panGain;
+    }
+    return channels;
+}
+
 void AudioSystem::MiniaudioBackend::SetListener(std::uint32_t listenerIndex,
                                                 const Mathematics::Vector3& offsetFromOrigin,
                                                 const ListenerState& state)
@@ -590,10 +618,6 @@ void AudioSystem::MiniaudioBackend::SetBusVolume(AudioBusId bus, float linearVol
     if (v > 1.0f)
         v = 1.0f;
     ma_sound_group_set_volume(group, v);
-    // Placeholder metering: peak the meter so VU bar responds; real metering would come from a tap node
-    const unsigned idx = (bus < static_cast<AudioBusId>(kMaxBuses)) ? static_cast<unsigned>(bus) : 0u;
-    if (v > m_BusMeterLevels[idx])
-        m_BusMeterLevels[idx] = v;
 }
 
 float AudioSystem::MiniaudioBackend::GetBusVolume(AudioBusId bus) const
@@ -617,14 +641,6 @@ float AudioSystem::MiniaudioBackend::GetBusMeterLevel(AudioBusId bus) const
 {
     const unsigned idx = (bus < static_cast<AudioBusId>(kMaxBuses)) ? static_cast<unsigned>(bus) : 0u;
     return m_BusMeterLevels[idx];
-}
-
-void AudioSystem::MiniaudioBackend::PeakBusMeter(AudioBusId bus, float level)
-{
-    const unsigned idx = (bus < static_cast<AudioBusId>(kMaxBuses)) ? static_cast<unsigned>(bus) : 0u;
-    float v = Math::Clamp01(level);
-    if (v > m_BusMeterLevels[idx])
-        m_BusMeterLevels[idx] = v;
 }
 
 float AudioSystem::MiniaudioBackend::GetOutputLatencyMs() const

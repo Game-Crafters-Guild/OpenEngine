@@ -5,12 +5,18 @@
 #include "Platform/Process.h"                     // EnvironmentEdit
 
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
 
 namespace GameEngine
 {
+
+namespace NativeScripting
+{
+class MsvcToolchain;
+}
 
 /// Inputs of the AOT project a ship-optimized build publishes (one assembly for
 /// the project scripts and every runtime package C# module).
@@ -25,6 +31,25 @@ struct NativeAotProjectDesc
 
 /// The text of <kNativeAotProjectName>.csproj for `dotnet publish /p:NativeLib=Shared`.
 std::string GenerateNativeAotCsprojXml(const NativeAotProjectDesc& desc);
+
+/// The compiler environment of a publish, or why there is none.
+struct PublishEnvironment
+{
+    std::optional<std::vector<Platform::EnvironmentEdit>> Edits; ///< none: the publish uses this process's environment
+    std::string Error;                                           ///< not empty: the publish must not start
+};
+
+/// The MSVC environment that `toolchain` captured. While its search runs, calls `onWait` once and waits on this thread
+/// for the end of the search or for `isCanceled`. A search that failed gives an error: ILC's link step
+/// needs the compiler that the search did not name.
+PublishEnvironment WaitForPublishEnvironment(const NativeScripting::MsvcToolchain& toolchain,
+                                             const std::function<bool()>& isCanceled,
+                                             const std::function<void()>& onWait);
+
+/// The intermediate folder of the AOT publish, relative to the project's folder: MSBuild compiles the scripts' IL there.
+/// NativeAotPublishLaunch gives it to MSBuild on the command line, so no variable of the publish's environment
+/// (Platform, for one) moves it.
+std::filesystem::path NativeAotIntermediateFolder();
 
 /// The `dotnet publish` of the AOT project `csproj` into `publishDir`, started by argument list. With
 /// `compilerEnvironment` (on Windows, the captured MSVC environment's edits, even none) the child gets those edits

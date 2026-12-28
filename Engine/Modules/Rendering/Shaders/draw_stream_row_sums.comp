@@ -1,0 +1,68 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Row sums of one slice region of a draw stream (see Includes/draw_stream_row_passes.glsl for the three arrays).
+// One group handles one block of rows, and one thread reads one row cursor:
+//   - the group scans the live counts of its rows in shared memory and writes the row entries;
+//   - it adds the total of its block to the entries of the later blocks of its block group, one per thread, and
+//     to the entries of the later block groups;
+//   - it adds the claims of its rows to the slice's stats row, which the CPU reads back.
+// The scatter pass zeroes the block and group entries before the scatter dispatches, with the row cursors.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in; // kRowsPerSumBlock
+
+#include "Includes/draw_stream_row_passes.glsl"
+
+// The per-slice stats rows of the scatter pass (ScatterSliceStats in draw_command_scatter.comp) as words.
+layout(set = 0, binding = 5, std430) restrict buffer SliceStatsBuffer {
+    uint statsWords[];
+};
+
+const uint kNoRecordSum = 0xFFFFFFFFu; // MUST match GPUDrawStreamBuilder::kNoRecordSum
+
+shared uint s_LiveThrough[kRowsPerSumBlock];
+
+void main() {
+    uint lane   = gl_LocalInvocationID.x;
+    uint block  = gl_WorkGroupID.x;
+    uint row    = block * kRowsPerSumBlock + lane;
+    uint claims = (row < pc.rowCount) ? ReadCursor(pc.cursorBase + row) : 0u;
+    uint live   = (row < pc.rowCount) ? LiveOfClaims(row, claims) : 0u;
+
+    // Each step doubles the span that an entry covers: a lane in the upper half of its span adds the last entry
+    // of the lower half, which this step does not write.
+    s_LiveThrough[lane] = live;
+    for (uint span = 1u; span < kRowsPerSumBlock; span <<= 1u) {
+        memoryBarrierShared();
+        barrier();
+        if ((lane & span) != 0u) {
+            s_LiveThrough[lane] += s_LiveThrough[(lane & ~(span - 1u)) - 1u];
+        }
+    }
+    memoryBarrierShared();
+    barrier();
+
+    if (row < pc.rowCount) {
+        cursors[pc.rowSumBase + row] = s_LiveThrough[lane] - live;
+    }
+
+    uint blockLive = s_LiveThrough[kRowsPerSumBlock - 1u];
+    if (blockLive != 0u) {
+        uint blockGroup = block / kBlocksPerSumGroup;
+        uint laterBlock = blockGroup * kBlocksPerSumGroup + lane;
+        if (laterBlock > block && laterBlock < SumBlockCount()) {
+            atomicAdd(cursors[BlockSumBase() + laterBlock], blockLive);
+        }
+        for (uint later = blockGroup + 1u + lane; later < SumGroupCount(); later += kRowsPerSumBlock) {
+            atomicAdd(cursors[GroupSumBase() + later], blockLive);
+        }
+    }
+    if (pc.recordSumWord != kNoRecordSum) {
+        // The block's live records once, and from a row past its capacity the claims that got no record.
+        uint counted = claims - live + ((lane == 0u) ? blockLive : 0u);
+        if (counted != 0u) {
+            atomicAdd(statsWords[pc.recordSumWord], counted);
+        }
+    }
+    ReportRowReads();
+}

@@ -14,10 +14,10 @@
 #include "Assets/AssetManager.h"
 #include "Assets/AudioAsset.h"
 #include "Audio/AudioSystem.h"
-#include "FileSystem/FileReadQueue.h"
-#include "JobSystem/WorkStealingThreadPool.h"
-#include "TestTempDir.h"
+#include "EngineLogCapture.h"
+#include "Logger/Logger.h"
 
+#include "AudioHeldClipLoad.h"
 #include "AudioSlotVersion.h"
 #include "AudioTestTone.h"
 
@@ -27,11 +27,11 @@
 #include <cstdint>
 #include <limits>
 #include <filesystem>
-#include <fstream>
 #include <functional>
-#include <future>
 #include <memory>
+#include <string>
 #include <thread>
+#include <vector>
 
 using GameEngine::AssetManager;
 using GameEngine::AudioAsset;
@@ -61,10 +61,27 @@ bool UpdateUntil(Audio::AudioSystem& audio, const std::function<bool()>& done)
     return true;
 }
 
+// A loaded asset that cannot fill a clip: a WAV with no frames, under the default load policy.
+std::shared_ptr<AudioAsset> MakeUnfillableAsset(const GUID& guid)
+{
+    auto asset = std::make_shared<AudioAsset>(guid, std::filesystem::path("unfillable-tone.wav"));
+    EXPECT_TRUE(asset->LoadFromData(AudioTestSupport::MakeTestToneWav(/*frameCount=*/0)));
+    return asset;
+}
+
 Audio::PlayOptions LoopingOptions()
 {
     Audio::PlayOptions opts{};
     opts.loop = true;
+    return opts;
+}
+
+Audio::PlayOptions LoopingPlayOptions(float volume, float pitch, float pan)
+{
+    Audio::PlayOptions opts = LoopingOptions();
+    opts.volume = volume;
+    opts.pitch = pitch;
+    opts.pan = pan;
     return opts;
 }
 
@@ -158,6 +175,62 @@ TEST_F(AudioVoiceControlTest, SettersClampOrIgnoreOutOfRangeValues)
     EXPECT_FLOAT_EQ(m_Audio->GetVolume(voice), 0.0f);
     EXPECT_FLOAT_EQ(m_Audio->GetPitch(voice), 1.25f) << "non-positive pitch is ignored";
     EXPECT_FLOAT_EQ(m_Audio->GetPan(voice), 1.0f);
+
+    m_Audio->SetVolume(voice, -0.0f);
+    EXPECT_FLOAT_EQ(m_Audio->GetVolume(voice), 0.0f);
+    EXPECT_FALSE(std::signbit(m_Audio->GetVolume(voice)));
+}
+
+// Starting a voice with PlayOptions follows the same bounds as SetVolume, SetPitch and SetPan:
+// negative volume clamps to 0, non-positive pitch takes the default (1), non-spatialized pan
+// clamps to [-1, 1], spatialized pan stays 0, and non-finite values take their defaults.
+TEST_F(AudioVoiceControlTest, PlayOptionsSanitizeVolumePitchAndPanLikeSetters)
+{
+    constexpr float kNan = std::numeric_limits<float>::quiet_NaN();
+    constexpr float kInfinity = std::numeric_limits<float>::infinity();
+
+    const Audio::AudioEmitterHandle negativeVolume = PlayStarted(LoopingPlayOptions(-1.0f, 1.0f, 0.0f));
+    const Audio::AudioEmitterHandle negativeZeroVolume = PlayStarted(LoopingPlayOptions(-0.0f, 1.0f, 0.0f));
+    const Audio::AudioEmitterHandle zeroVolume = PlayStarted(LoopingPlayOptions(0.0f, 1.0f, 0.0f));
+    const Audio::AudioEmitterHandle halfVolume = PlayStarted(LoopingPlayOptions(0.5f, 1.0f, 0.0f));
+    const Audio::AudioEmitterHandle nanVolume = PlayStarted(LoopingPlayOptions(kNan, 1.0f, 0.0f));
+
+    EXPECT_FLOAT_EQ(m_Audio->GetVolume(negativeVolume), 0.0f);
+    EXPECT_FLOAT_EQ(m_Audio->GetVolume(negativeZeroVolume), 0.0f);
+    EXPECT_FALSE(std::signbit(m_Audio->GetVolume(negativeZeroVolume)));
+    EXPECT_FLOAT_EQ(m_Audio->GetVolume(zeroVolume), 0.0f);
+    EXPECT_FLOAT_EQ(m_Audio->GetVolume(halfVolume), 0.5f);
+    EXPECT_FLOAT_EQ(m_Audio->GetVolume(nanVolume), 1.0f);
+
+    const Audio::AudioEmitterHandle zeroPitch = PlayStarted(LoopingPlayOptions(1.0f, 0.0f, 0.0f));
+    const Audio::AudioEmitterHandle negativePitch = PlayStarted(LoopingPlayOptions(1.0f, -2.0f, 0.0f));
+    const Audio::AudioEmitterHandle halfPitch = PlayStarted(LoopingPlayOptions(1.0f, 0.5f, 0.0f));
+    const Audio::AudioEmitterHandle doublePitch = PlayStarted(LoopingPlayOptions(1.0f, 2.0f, 0.0f));
+    const Audio::AudioEmitterHandle nanPitch = PlayStarted(LoopingPlayOptions(1.0f, kNan, 0.0f));
+    const Audio::AudioEmitterHandle infinitePitch = PlayStarted(LoopingPlayOptions(1.0f, kInfinity, 0.0f));
+
+    EXPECT_FLOAT_EQ(m_Audio->GetPitch(zeroPitch), 1.0f);
+    EXPECT_FLOAT_EQ(m_Audio->GetPitch(negativePitch), 1.0f);
+    EXPECT_FLOAT_EQ(m_Audio->GetPitch(halfPitch), 0.5f);
+    EXPECT_FLOAT_EQ(m_Audio->GetPitch(doublePitch), 2.0f);
+    EXPECT_FLOAT_EQ(m_Audio->GetPitch(nanPitch), 1.0f);
+    EXPECT_FLOAT_EQ(m_Audio->GetPitch(infinitePitch), 1.0f);
+
+    const Audio::AudioEmitterHandle panHigh = PlayStarted(LoopingPlayOptions(1.0f, 1.0f, 3.0f));
+    const Audio::AudioEmitterHandle panLow = PlayStarted(LoopingPlayOptions(1.0f, 1.0f, -3.0f));
+    const Audio::AudioEmitterHandle panNan = PlayStarted(LoopingPlayOptions(1.0f, 1.0f, kNan));
+
+    EXPECT_FLOAT_EQ(m_Audio->GetPan(panHigh), 1.0f);
+    EXPECT_FLOAT_EQ(m_Audio->GetPan(panLow), -1.0f);
+    EXPECT_FLOAT_EQ(m_Audio->GetPan(panNan), 0.0f);
+
+    const Audio::AudioEmitterHandle voice3D =
+        m_Audio->Play3D(m_Clip, 0, GameEngine::Mathematics::WorldPosition{1.0, 0.0, 0.0},
+                        GameEngine::Mathematics::Vector3{}, LoopingPlayOptions(-1.0f, -2.0f, 0.75f));
+    ASSERT_TRUE(m_Audio->IsPlaying(voice3D));
+    EXPECT_FLOAT_EQ(m_Audio->GetVolume(voice3D), 0.0f);
+    EXPECT_FLOAT_EQ(m_Audio->GetPitch(voice3D), 1.0f);
+    EXPECT_FLOAT_EQ(m_Audio->GetPan(voice3D), 0.0f);
 }
 
 // A non-finite volume, pitch or pan would make every sample of the mix non-finite (every
@@ -288,6 +361,100 @@ TEST_F(AudioVoiceControlTest, SoundAtTheVoiceLimitStopsTheOldestSoundThatDoesNot
     EXPECT_TRUE(m_Audio->IsAlive(oldestLoop));
 }
 
+// The voice that a new sound stops at the voice limit is named in one warning, with the limit.
+TEST_F(AudioVoiceControlTest, AVoiceStoppedAtTheVoiceLimitIsLoggedOnceWithItsClipAndTheLimit)
+{
+    constexpr int kVoiceLimit = 32; // the fixture's maxVoices
+    for (int voice = 0; voice < kVoiceLimit; ++voice)
+        PlayStarted(LoopingOptions());
+
+    std::vector<std::string> lines;
+    {
+        GameEngine::TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+        PlayStarted(LoopingOptions());
+        Logger::Log::Flush();
+    }
+    ASSERT_EQ(GameEngine::TestLog::CountLinesContaining(lines, "voice limit"), 1u);
+    const std::string line = GameEngine::TestLog::FirstLineContaining(lines, "voice limit");
+    EXPECT_NE(line.find(m_ClipAsset->GetName()), std::string::npos) << line;
+    EXPECT_NE(line.find(std::to_string(kVoiceLimit)), std::string::npos) << line;
+}
+
+// A play call that returns an invalid handle logs one warning with the reason: audio did not start,
+// or no voice can be taken (a voice limit of 0).
+TEST(AudioPlayRefusal, APlayThatStartsNoVoiceLogsOneLineWithTheReason)
+{
+    std::vector<std::string> lines;
+    GameEngine::TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+    AssetManager assets;
+    Audio::AudioSystem audio(assets);
+    AudioAsset clipAsset(GUID::Generate(), std::filesystem::path("play-refusal-tone.wav"));
+    ASSERT_TRUE(clipAsset.LoadFromData(AudioTestSupport::MakeTestToneWav()));
+
+    EXPECT_FALSE(audio.Play3D(clipAsset.GetGUID(), 0, {}, {}).IsValid());
+    EXPECT_FALSE(audio.Play3D(audio.ResolveClip(clipAsset), 0, {}, {}).IsValid());
+    Logger::Log::Flush();
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(lines, "Play3D failed - AudioSystem not initialized"), 2u);
+
+    Audio::AudioSystemConfig config{};
+    config.maxVoices = 0;
+    config.output = Audio::AudioOutput::Silent;
+    ASSERT_TRUE(audio.Initialize(config));
+    const Audio::AudioClipHandle clip = audio.ResolveClip(clipAsset);
+    EXPECT_FALSE(audio.Play2D(clip).IsValid());
+    EXPECT_FALSE(audio.Play3D(clip, 0, {}, {}).IsValid());
+    EXPECT_FALSE(audio.Play3D(Audio::AudioClipHandle{}, 0, {}, {}).IsValid());
+    Logger::Log::Flush();
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(lines, "Play3D failed - invalid clip handle"), 1u);
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(lines, "Play2D failed - no voice slot (the voice limit is 0)"), 1u);
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(lines, "Play3D failed - no voice slot (the voice limit is 0)"), 1u);
+    audio.Shutdown();
+}
+
+// A streamed clip with no frames gives a looping voice nothing to loop, and the mixer stops it. The
+// voice ends with one warning that names the clip, instead of staying alive and silent.
+TEST_F(AudioVoiceControlTest, ALoopingVoiceWhoseClipHasNoFramesEndsWithAWarning)
+{
+    AudioAsset emptyAsset(GUID::Generate(), std::filesystem::path("empty-stream-tone.wav"));
+    AudioAsset::RuntimeSettings settings{};
+    settings.loadPolicy = GameEngine::AudioLoadPolicy::Stream;
+    ASSERT_TRUE(emptyAsset.LoadFromDataWithRuntimeSettings(
+        GameEngine::ByteBuffer::CopyOf(AudioTestSupport::MakeTestToneWav(/*frameCount=*/0)), settings));
+
+    std::vector<std::string> lines;
+    GameEngine::TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+    const Audio::AudioEmitterHandle voice = m_Audio->Play2D(m_Audio->ResolveClip(emptyAsset), LoopingOptions());
+    ASSERT_TRUE(m_Audio->IsAlive(voice));
+
+    EXPECT_TRUE(UpdateUntil(*m_Audio, [&] { return !m_Audio->IsAlive(voice); }))
+        << "the looping voice stays alive and silent";
+    Logger::Log::Flush();
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(lines, "a looping voice of clip 'empty-stream-tone' ended"), 1u);
+}
+
+// A clip whose asset is loaded but cannot fill it (a WAV with no frames) warns once, not on each
+// update. A new asset for the clip warns once more.
+TEST_F(AudioVoiceControlTest, AClipWhoseAssetCannotFillItWarnsOnceForEachAsset)
+{
+    constexpr int kUpdates = 60;
+    const GUID guid = GUID::Generate();
+    m_Assets->RegisterLoadedAsset(guid, MakeUnfillableAsset(guid));
+    std::vector<std::string> lines;
+    GameEngine::TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+
+    ASSERT_TRUE(m_Audio->ResolveClip(guid).IsValid());
+    for (int update = 0; update < kUpdates; ++update)
+        m_Audio->Update(kDt);
+    Logger::Log::Flush();
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(lines, "FillFromAudioAsset"), 1u);
+
+    m_Assets->RegisterLoadedAsset(guid, MakeUnfillableAsset(guid));
+    for (int update = 0; update < kUpdates; ++update)
+        m_Audio->Update(kDt);
+    Logger::Log::Flush();
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(lines, "FillFromAudioAsset"), 2u);
+}
+
 TEST_F(AudioVoiceControlTest, DestroyedClipStopsOnlyItsOwnVoices)
 {
     ExpectClipEventStopsOnlyItsOwnVoices(GameEngine::AssetEventType::AssetDestroyed);
@@ -362,69 +529,27 @@ class AudioPendingVoiceControlTest : public ::testing::Test
 protected:
     void SetUp() override
     {
-        m_Gate = m_GateOpen.get_future().share();
-        m_JobSystem = std::make_unique<JobSystem::WorkStealingThreadPool>(1);
-        m_JobSystem->Submit([gate = m_Gate] { gate.wait(); });
+        ASSERT_TRUE(m_HeldLoad.Start("audio_pending_voice"));
 
-        m_ReadQueue = std::make_unique<GameEngine::FileSystem::FileReadQueue>(*m_JobSystem);
-        m_Assets = std::make_unique<AssetManager>();
-        ASSERT_TRUE(m_Assets->Initialize(m_ReadQueue.get()));
-
-        m_Audio = std::make_unique<Audio::AudioSystem>(*m_Assets);
+        m_Audio = std::make_unique<Audio::AudioSystem>(m_HeldLoad.Assets());
         Audio::AudioSystemConfig config{};
         config.maxVoices = 32;
         config.output = Audio::AudioOutput::Silent; // voices advance on the null backend; no device
         if (!m_Audio->Initialize(config))
             GTEST_SKIP() << "no audio backend available (miniaudio engine init failed)";
 
-        m_Dir = GameEngine::TestUtils::MakeUniqueTempDirectory("audio_pending_voice");
-        std::filesystem::create_directories(m_Dir);
-        const std::filesystem::path path = m_Dir / "pending-tone.wav";
-        const auto wav = AudioTestSupport::MakeTestToneWav();
-        {
-            std::ofstream file(path, std::ios::binary);
-            file.write(reinterpret_cast<const char*>(wav.data()), static_cast<std::streamsize>(wav.size()));
-        }
-
-        GameEngine::AssetMetadata metadata;
-        metadata.Guid = m_Assets->GetRegistry().GetOrCreateAssetGUID(path);
-        metadata.Path = path;
-        metadata.Name = path.stem().string();
-        metadata.Extension = path.extension().string();
-        metadata.Type = GameEngine::AssetType::Audio;
-        metadata.FileSize = wav.size();
-        metadata.LastModified = std::filesystem::last_write_time(path);
-        m_Assets->GetRegistry().RegisterAssetMetadata(metadata);
-
-        m_Clip = m_Audio->ResolveClip(metadata.Guid);
+        m_Clip = m_Audio->ResolveClip(m_HeldLoad.ClipGuid());
         ASSERT_TRUE(m_Clip.IsValid());
     }
 
     void TearDown() override
     {
-        OpenGate();
+        m_HeldLoad.OpenGate();
         m_Audio.reset();
-        if (m_Assets)
-            m_Assets->Shutdown();
-        m_Assets.reset();
-        m_ReadQueue.reset();
-        if (m_JobSystem)
-            m_JobSystem->Shutdown();
-        m_JobSystem.reset();
-        if (!m_Dir.empty())
-        {
-            std::error_code ec;
-            std::filesystem::remove_all(m_Dir, ec);
-        }
+        m_HeldLoad.Stop();
     }
 
-    void OpenGate()
-    {
-        if (m_GateOpened)
-            return;
-        m_GateOpened = true;
-        m_GateOpen.set_value();
-    }
+    void OpenGate() { m_HeldLoad.OpenGate(); }
 
     Audio::AudioEmitterHandle PlayPending(const Audio::PlayOptions& opts)
     {
@@ -434,14 +559,8 @@ protected:
         return voice;
     }
 
-    std::promise<void> m_GateOpen;
-    std::shared_future<void> m_Gate;
-    bool m_GateOpened = false;
-    std::unique_ptr<JobSystem::WorkStealingThreadPool> m_JobSystem;
-    std::unique_ptr<GameEngine::FileSystem::FileReadQueue> m_ReadQueue;
-    std::unique_ptr<AssetManager> m_Assets;
+    AudioTestSupport::HeldClipLoad m_HeldLoad;
     std::unique_ptr<Audio::AudioSystem> m_Audio;
-    std::filesystem::path m_Dir;
     Audio::AudioClipHandle m_Clip{};
 };
 
@@ -461,6 +580,74 @@ TEST_F(AudioPendingVoiceControlTest, SettersOnPendingVoiceApplyWhenItStarts)
     EXPECT_FLOAT_EQ(m_Audio->GetVolume(voice), 0.3f);
     EXPECT_FLOAT_EQ(m_Audio->GetPitch(voice), 0.8f);
     EXPECT_FLOAT_EQ(m_Audio->GetPan(voice), 0.4f);
+}
+
+TEST_F(AudioPendingVoiceControlTest, PendingVoiceSanitizesPlayOptionsBeforeAndAfterStart)
+{
+    constexpr float kNan = std::numeric_limits<float>::quiet_NaN();
+    constexpr float kInfinity = std::numeric_limits<float>::infinity();
+
+    struct PendingCase
+    {
+        const char* Label;
+        Audio::AudioEmitterHandle Voice;
+        float ExpectedVolume;
+        float ExpectedPitch;
+        float ExpectedPan;
+    };
+
+    const Audio::AudioEmitterHandle pendingNegativeZeroVolume =
+        PlayPending(LoopingPlayOptions(-0.0f, 1.0f, 0.0f));
+
+    const Audio::AudioEmitterHandle pending3D =
+        m_Audio->Play3D(m_Clip, 0, GameEngine::Mathematics::WorldPosition{1.0, 0.0, 0.0},
+                        GameEngine::Mathematics::Vector3{}, LoopingPlayOptions(-1.0f, -2.0f, 0.75f));
+    ASSERT_TRUE(m_Audio->IsAlive(pending3D));
+    ASSERT_FALSE(m_Audio->IsPlaying(pending3D));
+
+    Audio::PlayOptions spatialized2DOpts = LoopingPlayOptions(-1.0f, 0.0f, 0.75f);
+    spatialized2DOpts.spatialized = true;
+    const Audio::AudioEmitterHandle pendingSpatialized2D = PlayPending(spatialized2DOpts);
+
+    const PendingCase cases[] = {
+        {"negative volume", PlayPending(LoopingPlayOptions(-1.0f, 1.0f, 0.0f)), 0.0f, 1.0f, 0.0f},
+        {"negative zero volume", pendingNegativeZeroVolume, 0.0f, 1.0f, 0.0f},
+        {"zero volume", PlayPending(LoopingPlayOptions(0.0f, 1.0f, 0.0f)), 0.0f, 1.0f, 0.0f},
+        {"half volume", PlayPending(LoopingPlayOptions(0.5f, 1.0f, 0.0f)), 0.5f, 1.0f, 0.0f},
+        {"NaN volume", PlayPending(LoopingPlayOptions(kNan, 1.0f, 0.0f)), 1.0f, 1.0f, 0.0f},
+        {"zero pitch", PlayPending(LoopingPlayOptions(1.0f, 0.0f, 0.0f)), 1.0f, 1.0f, 0.0f},
+        {"negative pitch", PlayPending(LoopingPlayOptions(1.0f, -2.0f, 0.0f)), 1.0f, 1.0f, 0.0f},
+        {"half pitch", PlayPending(LoopingPlayOptions(1.0f, 0.5f, 0.0f)), 1.0f, 0.5f, 0.0f},
+        {"double pitch", PlayPending(LoopingPlayOptions(1.0f, 2.0f, 0.0f)), 1.0f, 2.0f, 0.0f},
+        {"NaN pitch", PlayPending(LoopingPlayOptions(1.0f, kNan, 0.0f)), 1.0f, 1.0f, 0.0f},
+        {"+inf pitch", PlayPending(LoopingPlayOptions(1.0f, kInfinity, 0.0f)), 1.0f, 1.0f, 0.0f},
+        {"pan above 1", PlayPending(LoopingPlayOptions(1.0f, 1.0f, 3.0f)), 1.0f, 1.0f, 1.0f},
+        {"pan below -1", PlayPending(LoopingPlayOptions(1.0f, 1.0f, -3.0f)), 1.0f, 1.0f, -1.0f},
+        {"NaN pan", PlayPending(LoopingPlayOptions(1.0f, 1.0f, kNan)), 1.0f, 1.0f, 0.0f},
+        {"3D pending voice", pending3D, 0.0f, 1.0f, 0.0f},
+        {"spatialized 2D pending voice", pendingSpatialized2D, 0.0f, 1.0f, 0.0f},
+    };
+
+    for (const PendingCase& testCase : cases)
+    {
+        SCOPED_TRACE(std::string("pending: ") + testCase.Label);
+        EXPECT_FLOAT_EQ(m_Audio->GetVolume(testCase.Voice), testCase.ExpectedVolume);
+        EXPECT_FLOAT_EQ(m_Audio->GetPitch(testCase.Voice), testCase.ExpectedPitch);
+        EXPECT_FLOAT_EQ(m_Audio->GetPan(testCase.Voice), testCase.ExpectedPan);
+    }
+    EXPECT_FALSE(std::signbit(m_Audio->GetVolume(pendingNegativeZeroVolume)));
+
+    OpenGate();
+    for (const PendingCase& testCase : cases)
+    {
+        SCOPED_TRACE(std::string("started: ") + testCase.Label);
+        ASSERT_TRUE(UpdateUntil(*m_Audio, [this, &testCase] { return m_Audio->IsPlaying(testCase.Voice); }))
+            << "the pending voice never started";
+        EXPECT_FLOAT_EQ(m_Audio->GetVolume(testCase.Voice), testCase.ExpectedVolume);
+        EXPECT_FLOAT_EQ(m_Audio->GetPitch(testCase.Voice), testCase.ExpectedPitch);
+        EXPECT_FLOAT_EQ(m_Audio->GetPan(testCase.Voice), testCase.ExpectedPan);
+    }
+    EXPECT_FALSE(std::signbit(m_Audio->GetVolume(pendingNegativeZeroVolume)));
 }
 
 TEST_F(AudioPendingVoiceControlTest, PausedPendingVoiceStartsOnlyWhenResumed)

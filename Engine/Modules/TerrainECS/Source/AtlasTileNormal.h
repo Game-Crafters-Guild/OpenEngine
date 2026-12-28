@@ -15,9 +15,9 @@ namespace GameEngine::TerrainECS
 struct TerrainTileData;
 struct TiledTerrainData;
 
-/// The Full neighbors a tile's normal reads at its edges, so adjacent atlas slots share
-/// bit-equal boundary normals. A null neighbor is clamped at that edge.
-struct AtlasNormalNeighbors
+/// The Full neighbors a tile's normal reads at its edges, so adjacent atlas slots and adjacent tiles of the
+/// unified map share bit-equal boundary normals. A null neighbor gives a one-sided difference at that edge.
+struct TileNormalNeighbors
 {
     const Terrain::HeightfieldData* Left = nullptr;
     const Terrain::HeightfieldData* Right = nullptr;
@@ -41,16 +41,16 @@ struct AtlasNormalEdgeStrip
 /// The axis neighbors of the tile at `coord` that a normal reads at the shared edge. A neighbor
 /// counts only when it is Full and its heights are `tileRes` wide, so its edge samples align
 /// with the tile's. Up is the tile at Z - 1 and Down the tile at Z + 1.
-AtlasNormalNeighbors FindAtlasNormalNeighbors(const TiledTerrainData& tiled, TileCoord coord, uint32 tileRes);
+TileNormalNeighbors FindTileNormalNeighbors(const TiledTerrainData& tiled, TileCoord coord, uint32 tileRes);
 
-/// Brings a Full tile's persistent normal (`tile.Normalmap`) up to date with its heights for a
-/// whole atlas slot patch. When the normal is the streaming job's for these very heights
-/// (`NormalmapVersion == HeightfieldVersion`, which holds only for a normal made at the component's
+/// Brings a Full tile's persistent normal (`tile.Normalmap`) up to date with its heights and its
+/// neighbors, for a whole atlas slot patch or a whole tile upload to the unified map. When the
+/// normal is the streaming job's for these very heights (`NormalmapVersion == HeightfieldVersion`, which holds only for a normal made at the component's
 /// height scale), only its border ring is regenerated: the interior reads no neighbor.
 /// Otherwise the whole normal is regenerated from the heights. `tileWorldSize` is the tile's
 /// extent in meters.
-void RegenerateAtlasTileNormal(TerrainTileData& tile, float32 tileWorldSize, float32 heightScale,
-                               const AtlasNormalNeighbors& neighbors);
+void RegenerateTileNormal(TerrainTileData& tile, float32 tileWorldSize, float32 heightScale,
+                          const TileNormalNeighbors& neighbors);
 
 /// After the tile at `coord` gets a normal from its Full heights, regenerates the one shared
 /// edge strip of each axis neighbor that is Full, resident in `pool` and has a persistent

@@ -76,6 +76,9 @@ namespace GameEngine.ECS.Internal
         // removal (Scene::DespawnPrefab)
         public nint SpawnPrefab;
         public nint DespawnPrefab;
+
+        // v4.2 fields (1 function pointer): a query that visits what is switched off too
+        public nint CachedQueryIncludeDisabled;
     }
 
     /// <summary>
@@ -85,7 +88,7 @@ namespace GameEngine.ECS.Internal
     internal static class EcsInterfaceTable
     {
         private const uint kAbiMajor = 4;
-        private const uint kAbiMinor = 0;
+        private const uint kAbiMinor = 2;
         private static readonly uint kAbi = (kAbiMajor << 16) | kAbiMinor;
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -112,13 +115,27 @@ namespace GameEngine.ECS.Internal
                 throw new InvalidOperationException($"GE_ECS_GetInterface failed rc={rc}");
 
             var iface = Marshal.PtrToStructure<GE_ECS_Interface_v4>(tablePtr);
-            int csSize = Marshal.SizeOf<GE_ECS_Interface_v4>();
-            // A larger native table is fine: fields are only ever appended.
-            if (iface.sizeBytes < (uint)csSize)
-                throw new InvalidOperationException(
-                    $"ECS ABI struct size mismatch (native={iface.sizeBytes}, managed={csSize}). " +
-                    "Native engine is older than the managed ECS.ABI assembly.");
+            RequireThisTable(iface.sizeBytes, iface.abiVersion);
             return iface;
+        }
+
+        /// <summary>
+        /// Throws when an engine table of `sizeBytes` and `abiVersion` does not start with the functions of this mirror.
+        /// A larger table does: functions are only ever appended. Two tables of one size with different versions have
+        /// another function in the same place.
+        /// </summary>
+        internal static void RequireThisTable(uint sizeBytes, uint abiVersion)
+        {
+            int csSize = Marshal.SizeOf<GE_ECS_Interface_v4>();
+            if (sizeBytes < (uint)csSize)
+                throw new InvalidOperationException(
+                    $"ECS ABI struct size mismatch (native={sizeBytes}, managed={csSize}). " +
+                    "Native engine is older than the managed ECS.ABI assembly.");
+            if (sizeBytes == (uint)csSize && abiVersion != kAbi)
+                throw new InvalidOperationException(
+                    $"The engine library has ECS interface {abiVersion >> 16}.{abiVersion & 0xFFFF}, and GameEngine.ECS.ABI " +
+                    $"was built for {kAbiMajor}.{kAbiMinor}. Build the engine and the managed assemblies from the same " +
+                    "source tree, and then compile the scripts again.");
         }
     }
 }

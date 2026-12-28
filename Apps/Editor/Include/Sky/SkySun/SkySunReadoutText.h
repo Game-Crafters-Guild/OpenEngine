@@ -89,8 +89,8 @@ struct SkySunNow
     // The most the light delivers at full night: the moonlight with the moon at its highest on the
     // path (SkySunPath::FullNightMoonLux).
     float FullNightLux = 0.0f;
-    // False on a path whose sun never rises: the moon rides the sun's circle, so it never rises
-    // there either.
+    // False when the moon, at its own declination on the path, never rises
+    // (SkySunPath::MoonHighestElevationDegrees).
     bool MoonRises = true;
     // The sky's Show Moon is off, and a hidden moon lights nothing.
     bool MoonHidden = false;

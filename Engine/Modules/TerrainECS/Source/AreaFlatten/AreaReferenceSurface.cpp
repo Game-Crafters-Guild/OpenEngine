@@ -1,5 +1,6 @@
 #include "AreaFlatten/AreaReferenceSurface.h"
 
+#include "Core/CpuProfiler.h"
 #include "Mathematics/Geometry.h"
 #include "Mathematics/Interpolation.h"
 #include "Mathematics/Transcendental.h"
@@ -22,17 +23,23 @@ namespace
 
 using Mathematics::Vector2;
 
-// The most samples along either axis. A larger area widens its step instead: the fill is smooth, so
-// a coarser raster of it loses nothing a flatten can show.
-constexpr uint32 kMaxSamplesPerAxis = 512;
-// The samples a raster axis holds past the footprint's extent: one margin sample on each side and
-// the sample that closes the extent.
+// An area longer than this many steps widens its step instead: the fill is smooth, so a coarser raster of
+// it loses nothing a flatten can show. The step grows by whole parts of the spacing, rounded down, so an
+// axis holds at most an eighth more steps than this, and a small change of the area keeps its grid.
+constexpr float64 kLongestAreaSteps = 509.0;
+constexpr float64 kStepParts = 8.0;
+// The samples a raster axis holds past the steps between its first and its last grid line: one margin
+// sample on each side and the sample that closes the extent.
 constexpr uint32 kRasterPadSamples = 3;
 // The solve stops when no sample moves more than this in one sweep, meters.
 constexpr float64 kSolveToleranceMeters = 1.0e-4;
-// The solve's sweep cap, per sample along the larger axis: over-relaxation converges in a small
+// The solve's sweep cap, per step along the rim's larger axis: over-relaxation converges in a small
 // multiple of that count.
 constexpr uint32 kSweepsPerAxisSample = 20;
+// The share of an area that the bends of a walkway take at most.
+constexpr float64 kBendShare = 0.05;
+// The steps past the falloff that still hold a height: one for the bilinear read, one for the sag of the rim's chords.
+constexpr float64 kBesideRimSteps = 2.0;
 // The smallest fraction of a step at which a sample sees the rim. A sample closer than this takes
 // the rim's height through a very large weight, not a division by zero.
 constexpr float64 kMinRimFraction = 1.0e-3;
@@ -42,14 +49,53 @@ constexpr float64 kParallelDenominator = 1.0e-12;
 // edges on both sides of it despite rounding.
 constexpr float64 kCrossingSlack = 1.0e-6;
 
+// More than the rounding of a road's distance: the float spacing of a coordinate 80 km from the frame's origin.
+constexpr float32 kReachSlackMeters = 0.01f;
+
+// A road at an opening and the XZ box of its band and fade. Outside the box the road has no weight.
+struct ReachedOpening
+{
+    const AreaOpening* Opening = nullptr;
+    Mathematics::AABB Reach;
+
+    bool Reaches(float32 worldX, float32 worldZ) const
+    {
+        return worldX >= Reach.min.x && worldX <= Reach.max.x && worldZ >= Reach.min.z && worldZ <= Reach.max.z;
+    }
+};
+
+std::vector<ReachedOpening> ReachOf(std::span<const AreaOpening> openings)
+{
+    std::vector<ReachedOpening> reached;
+    reached.reserve(openings.size());
+    for (const AreaOpening& opening : openings)
+    {
+        const float32 fade = std::max(opening.Falloff, 0.0f) + kReachSlackMeters;
+        Mathematics::AABB reach = Mathematics::AABB::Empty();
+        for (const RoutePolyline& run : opening.Runs)
+        {
+            Mathematics::AABB runBox{};
+            RoutePolylineBoundsXZ(run, fade, runBox.min.x, runBox.min.z, runBox.max.x, runBox.max.z);
+            reach.Expand(runBox);
+        }
+        reached.push_back({&opening, reach});
+    }
+    return reached;
+}
+
 // The rim's height at a point blended toward the targets of the roads whose bands cover it, the
 // same weighted average a flatten pool takes.
-float32 BlendOpenings(std::span<const AreaOpening> openings, float32 worldX, float32 worldZ, float32 rimY)
+float32 BlendOpenings(std::span<const ReachedOpening> openings, float32 worldX, float32 worldZ, float32 rimY,
+                      uint32& roadQueries)
 {
     float32 weightSum = 0.0f;
     float32 targetSum = 0.0f;
-    for (const AreaOpening& opening : openings)
+    for (const ReachedOpening& reached : openings)
     {
+        if (!reached.Reaches(worldX, worldZ))
+            continue;
+        ++roadQueries;
+        const AreaOpening& opening = *reached.Opening;
         RouteSample nearest{};
         nearest.Distance = std::numeric_limits<float32>::infinity();
         for (const RoutePolyline& run : opening.Runs)
@@ -147,6 +193,68 @@ float64 InterpolateBetween(const RimCrossing& low, const RimCrossing& high, floa
     return static_cast<float64>(low.RimY) + static_cast<float64>(fraction) * (high.RimY - low.RimY);
 }
 
+float32 LongestSideXZ(const Mathematics::AABB& box)
+{
+    return std::max(box.max.x - box.min.x, box.max.z - box.min.z);
+}
+
+// The cell of a raster axis that holds a position, and the position's place in the cell, 0 to 1. A position
+// outside the raster takes its nearest end.
+struct RasterCell
+{
+    uint32 First = 0;
+    float32 Fraction = 0.0f;
+};
+
+RasterCell CellOf(float32 position, float64 spacing, float64 firstLine, uint32 samples)
+{
+    const float64 steps = static_cast<float64>(position) / spacing;
+    const float64 line = std::floor(steps);
+    const float64 cell = line - firstLine;
+    if (!(cell >= 0.0))
+        return {0, 0.0f};
+    if (cell >= static_cast<float64>(samples - 1))
+        return {samples - 2, 1.0f};
+    return {static_cast<uint32>(cell), static_cast<float32>(steps - line)};
+}
+
+// For each sample inside the rim, how many samples lie inside side by side with it: `step` 1 counts along the row, the
+// raster's width along the column. The samples on the raster's border are outside, so no run passes the end of a line.
+std::vector<uint32> RunsInside(std::span<const uint8> inside, std::size_t step)
+{
+    std::vector<uint32> runs(inside.size(), 0u);
+    for (std::size_t index = step; index < inside.size(); ++index)
+        runs[index] = inside[index] ? runs[index - step] + 1u : 0u;
+    for (std::size_t index = inside.size() - step; index-- > 0;)
+        if (inside[index] && inside[index + step])
+            runs[index] = runs[index + step];
+    return runs;
+}
+
+// The over-relaxation factor for the shape inside the rim: the optimal one for the rectangle of a sample's two runs. A
+// strip needs a much smaller factor than the square of its length, at any angle to the rows. The samples at a bend have
+// two long runs and set no pace, so the factor leaves out the slowest kBendShare of the samples.
+float64 RelaxationFor(std::span<const uint8> inside, uint32 width)
+{
+    const std::vector<uint32> rowRuns = RunsInside(inside, 1);
+    const std::vector<uint32> columnRuns = RunsInside(inside, width);
+    const auto halfAngleSineSquared = [](uint32 run) {
+        const float32 sine = Math::Sin(0.5f * std::numbers::pi_v<float32> / static_cast<float32>(run + 1u));
+        return sine * sine;
+    };
+    // 1 minus the spectral radius of the Jacobi sweep on each rectangle: (cos(pi / rows) + cos(pi / columns)) / 2.
+    std::vector<float32> gaps;
+    for (std::size_t index = 0; index < inside.size(); ++index)
+        if (inside[index])
+            gaps.push_back(halfAngleSineSquared(rowRuns[index]) + halfAngleSineSquared(columnRuns[index]));
+    if (gaps.empty())
+        return 1.0;
+    const auto slowest = gaps.begin() + static_cast<std::ptrdiff_t>(static_cast<float64>(gaps.size()) * kBendShare);
+    std::nth_element(gaps.begin(), slowest, gaps.end());
+    const float64 gap = *slowest;
+    return 2.0 / (1.0 + std::sqrt(gap * (2.0 - gap)));
+}
+
 // One interior sample's five-point stencil, with each side's arm cut short where the rim crosses it
 // (the Shortley-Weller form): the sample's value is (Fixed + sum Coefficient[k] * neighbor[k]) /
 // Diagonal, where a neighbor past the rim adds to Fixed instead.
@@ -160,6 +268,12 @@ struct InteriorStencil
 };
 
 } // namespace
+
+float64 AreaRasterStep(float64 spacing, float64 longestExtent)
+{
+    const float64 part = spacing / kStepParts;
+    return part * std::max(kStepParts, std::floor(longestExtent / (part * kLongestAreaSteps)));
+}
 
 uint64 AreaReferenceSurface::HashInputs(const AreaSurfaceInputs& inputs)
 {
@@ -177,39 +291,43 @@ uint64 AreaReferenceSurface::HashInputs(const AreaSurfaceInputs& inputs)
         hash = Hashing::Fnv1a64Value(hash, opening.FalloffInward);
         hash = Hashing::Fnv1a64Value(hash, opening.Weight);
     }
-    hash = Hashing::Fnv1a64Value(hash, inputs.MinX);
-    hash = Hashing::Fnv1a64Value(hash, inputs.MinZ);
-    hash = Hashing::Fnv1a64Value(hash, inputs.MaxX);
-    hash = Hashing::Fnv1a64Value(hash, inputs.MaxZ);
+    for (const float32 edge : {inputs.Cover.min.x, inputs.Cover.min.z, inputs.Cover.max.x, inputs.Cover.max.z})
+        hash = Hashing::Fnv1a64Value(hash, edge);
+    hash = Hashing::Fnv1a64Value(hash, inputs.Falloff);
     return Hashing::Fnv1a64Value(hash, inputs.Spacing);
 }
 
 void AreaReferenceSurface::Build(const AreaSurfaceInputs& inputs)
 {
     assert(inputs.Rim.Stations.size() >= 4 && "a closed rim has at least three distinct stations");
-    assert(inputs.MaxX > inputs.MinX && inputs.MaxZ > inputs.MinZ && inputs.Spacing > 0.0f);
+    assert(!inputs.Cover.IsEmpty() && inputs.Spacing > 0.0f);
+    GE_CPU_PROFILE_SCOPE("Terrain.AreaSurface");
     m_InputKey = HashInputs(inputs);
+    m_BuildWork = {};
 
     // The raster: one sample of margin past the footprint on every side, so every sample inside the
     // rim has four neighbors.
-    const float32 extentX = inputs.MaxX - inputs.MinX;
-    const float32 extentZ = inputs.MaxZ - inputs.MinZ;
-    m_Spacing = std::max(inputs.Spacing, std::max(extentX, extentZ) / static_cast<float32>(kMaxSamplesPerAxis - kRasterPadSamples));
-    m_Width = static_cast<uint32>(std::ceil(extentX / m_Spacing)) + kRasterPadSamples;
-    m_Height = static_cast<uint32>(std::ceil(extentZ / m_Spacing)) + kRasterPadSamples;
-    m_OriginX = inputs.MinX - m_Spacing;
-    m_OriginZ = inputs.MinZ - m_Spacing;
+    const Mathematics::AABB& cover = inputs.Cover;
+    m_Spacing = AreaRasterStep(inputs.Spacing, LongestSideXZ(cover));
+    const float64 lowColumn = std::floor(cover.min.x / m_Spacing);
+    const float64 lowRow = std::floor(cover.min.z / m_Spacing);
+    m_Width = static_cast<uint32>(std::ceil(cover.max.x / m_Spacing) - lowColumn) + kRasterPadSamples;
+    m_Height = static_cast<uint32>(std::ceil(cover.max.z / m_Spacing) - lowRow) + kRasterPadSamples;
+    m_FirstColumn = lowColumn - 1.0;
+    m_FirstRow = lowRow - 1.0;
     const std::size_t sampleCount = static_cast<std::size_t>(m_Width) * m_Height;
 
     // The rim as a polygon, its closing station dropped.
     std::vector<Vector2> rimXZ;
     std::vector<float32> rimY;
     const std::size_t rimCount = inputs.Rim.Stations.size() - 1;
+    Mathematics::AABB rim = Mathematics::AABB::Empty();
     rimXZ.reserve(rimCount);
     rimY.reserve(rimCount);
     for (std::size_t stationIndex = 0; stationIndex < rimCount; ++stationIndex)
     {
         const RouteStation& station = inputs.Rim.Stations[stationIndex];
+        rim.Expand(Mathematics::Vector3(station.X, station.Y, station.Z));
         rimXZ.emplace_back(station.X, station.Z);
         rimY.push_back(station.Y);
     }
@@ -222,11 +340,11 @@ void AreaReferenceSurface::Build(const AreaSurfaceInputs& inputs)
     std::vector<RimCrossing> crossings;
     for (uint32 row = 1; row + 1 < m_Height; ++row)
     {
-        CrossingsOfLine(rimXZ, rimY, LineAxis::Row, m_OriginZ + static_cast<float32>(row) * m_Spacing, crossings);
+        CrossingsOfLine(rimXZ, rimY, LineAxis::Row, RowZ(row), crossings);
         std::size_t passed = 0;
         for (uint32 column = 1; column + 1 < m_Width; ++column)
         {
-            const float32 worldX = m_OriginX + static_cast<float32>(column) * m_Spacing;
+            const float32 worldX = ColumnX(column);
             while (passed < crossings.size() && !(worldX < crossings[passed].Position))
                 ++passed;
             if (passed == 0 || (crossings.size() - passed) % 2 == 0)
@@ -238,12 +356,11 @@ void AreaReferenceSurface::Build(const AreaSurfaceInputs& inputs)
     }
     for (uint32 column = 1; column + 1 < m_Width; ++column)
     {
-        CrossingsOfLine(rimXZ, rimY, LineAxis::Column, m_OriginX + static_cast<float32>(column) * m_Spacing,
-                        crossings);
+        CrossingsOfLine(rimXZ, rimY, LineAxis::Column, ColumnX(column), crossings);
         std::size_t passed = 0;
         for (uint32 row = 1; row + 1 < m_Height; ++row)
         {
-            const float32 worldZ = m_OriginZ + static_cast<float32>(row) * m_Spacing;
+            const float32 worldZ = RowZ(row);
             while (passed < crossings.size() && !(worldZ < crossings[passed].Position))
                 ++passed;
             const std::size_t index = static_cast<std::size_t>(row) * m_Width + column;
@@ -253,18 +370,27 @@ void AreaReferenceSurface::Build(const AreaSurfaceInputs& inputs)
         }
     }
 
-    // Outside the rim the surface is the nearest rim height, blended toward the roads.
+    // Outside the rim the surface is the nearest rim height, blended toward the roads. A sample past the falloff has no
+    // weight in any bake and takes the first rim height.
+    const std::vector<ReachedOpening> openings = ReachOf(inputs.Openings);
+    const std::vector<uint8> besideRim = SamplesBesideRim(inputs.Rim, inputs.Falloff);
     for (uint32 row = 0; row < m_Height; ++row)
     {
-        const float32 worldZ = m_OriginZ + static_cast<float32>(row) * m_Spacing;
+        const float32 worldZ = RowZ(row);
         for (uint32 column = 0; column < m_Width; ++column)
         {
             const std::size_t index = static_cast<std::size_t>(row) * m_Width + column;
             if (inside[index])
                 continue;
-            const float32 worldX = m_OriginX + static_cast<float32>(column) * m_Spacing;
+            if (!besideRim[index])
+            {
+                heights[index] = rimY.front();
+                continue;
+            }
+            ++m_BuildWork.RimQueries;
+            const float32 worldX = ColumnX(column);
             const float32 rimHeight = ClosestStationXZ(inputs.Rim, worldX, worldZ).Height;
-            heights[index] = BlendOpenings(inputs.Openings, worldX, worldZ, rimHeight);
+            heights[index] = BlendOpenings(openings, worldX, worldZ, rimHeight, m_BuildWork.RoadQueries);
         }
     }
 
@@ -279,8 +405,7 @@ void AreaReferenceSurface::Build(const AreaSurfaceInputs& inputs)
             const std::size_t index = static_cast<std::size_t>(row) * m_Width + column;
             if (!inside[index])
                 continue;
-            const Vector2 here(m_OriginX + static_cast<float32>(column) * m_Spacing,
-                               m_OriginZ + static_cast<float32>(row) * m_Spacing);
+            const Vector2 here(ColumnX(column), RowZ(row));
             InteriorStencil stencil{};
             stencil.Index = static_cast<uint32>(index);
             float64 arm[4] = {1.0, 1.0, 1.0, 1.0};
@@ -294,8 +419,7 @@ void AreaReferenceSurface::Build(const AreaSurfaceInputs& inputs)
                 stencil.Neighbor[side] = static_cast<uint32>(neighbor);
                 if (inside[neighbor])
                     continue;
-                const Vector2 there(m_OriginX + static_cast<float32>(neighborColumn) * m_Spacing,
-                                    m_OriginZ + static_cast<float32>(neighborRow) * m_Spacing);
+                const Vector2 there(ColumnX(neighborColumn), RowZ(neighborRow));
                 float64 fraction = 1.0;
                 float32 crossingRimY = 0.0f;
                 cut[side] = true;
@@ -303,7 +427,8 @@ void AreaReferenceSurface::Build(const AreaSurfaceInputs& inputs)
                 {
                     arm[side] = std::max(fraction, kMinRimFraction);
                     const Vector2 crossing = Mathematics::Lerp(here, there, static_cast<float32>(fraction));
-                    rimValue[side] = BlendOpenings(inputs.Openings, crossing.x, crossing.y, crossingRimY);
+                    rimValue[side] =
+                        BlendOpenings(openings, crossing.x, crossing.y, crossingRimY, m_BuildWork.RoadQueries);
                 }
                 else
                 {
@@ -326,13 +451,13 @@ void AreaReferenceSurface::Build(const AreaSurfaceInputs& inputs)
         }
     }
 
-    // Successive over-relaxation in a fixed order, with the factor that is optimal for the square
-    // that holds the raster.
-    const uint32 longest = std::max(m_Width, m_Height);
-    const float64 relaxation = 2.0 / (1.0 + Math::Sin(std::numbers::pi / static_cast<float64>(longest)));
+    // Successive over-relaxation in a fixed order. Nothing here comes from the raster: its size must not reach a height.
+    const uint32 longest = static_cast<uint32>(std::ceil(LongestSideXZ(rim) / m_Spacing)) + 2u;
+    const float64 relaxation = RelaxationFor(inside, m_Width);
     const uint32 sweepCap = kSweepsPerAxisSample * longest;
     for (uint32 sweep = 0; sweep < sweepCap; ++sweep)
     {
+        ++m_BuildWork.Sweeps;
         float64 largestMove = 0.0;
         for (const InteriorStencil& stencil : stencils)
         {
@@ -353,20 +478,37 @@ void AreaReferenceSurface::Build(const AreaSurfaceInputs& inputs)
         m_Heights[i] = static_cast<float32>(heights[i]);
 }
 
+std::vector<uint8> AreaReferenceSurface::SamplesBesideRim(const RoutePolyline& rim, float32 falloff) const
+{
+    std::vector<uint8> beside(static_cast<std::size_t>(m_Width) * m_Height, 0);
+    const float32 stepMargin = static_cast<float32>(kBesideRimSteps * m_Spacing);
+    for (std::size_t segment = 0; segment + 1 < rim.Stations.size(); ++segment)
+    {
+        const RouteStation& from = rim.Stations[segment];
+        const RouteStation& to = rim.Stations[segment + 1];
+        const float32 reach = std::max(from.HalfWidth, to.HalfWidth) + falloff + stepMargin;
+        const uint32 firstColumn = CellOf(std::min(from.X, to.X) - reach, m_Spacing, m_FirstColumn, m_Width).First;
+        const uint32 lastColumn = CellOf(std::max(from.X, to.X) + reach, m_Spacing, m_FirstColumn, m_Width).First + 1u;
+        const uint32 firstRow = CellOf(std::min(from.Z, to.Z) - reach, m_Spacing, m_FirstRow, m_Height).First;
+        const uint32 lastRow = CellOf(std::max(from.Z, to.Z) + reach, m_Spacing, m_FirstRow, m_Height).First + 1u;
+        for (uint32 row = firstRow; row <= lastRow; ++row)
+        {
+            const auto line = beside.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(row) * m_Width);
+            std::fill(line + firstColumn, line + lastColumn + 1, uint8{1});
+        }
+    }
+    return beside;
+}
+
 float32 AreaReferenceSurface::Sample(float32 worldX, float32 worldZ) const
 {
     assert(!m_Heights.empty() && "the surface is sampled after it is built");
-    const float32 maxColumn = static_cast<float32>(m_Width - 1);
-    const float32 maxRow = static_cast<float32>(m_Height - 1);
-    const float32 u = std::clamp((worldX - m_OriginX) / m_Spacing, 0.0f, maxColumn);
-    const float32 v = std::clamp((worldZ - m_OriginZ) / m_Spacing, 0.0f, maxRow);
-    const uint32 column = std::min(static_cast<uint32>(u), m_Width - 2);
-    const uint32 row = std::min(static_cast<uint32>(v), m_Height - 2);
-    const float32 tx = u - static_cast<float32>(column);
-    const float32 tz = v - static_cast<float32>(row);
-    const float32* low = &m_Heights[static_cast<std::size_t>(row) * m_Width + column];
+    const RasterCell column = CellOf(worldX, m_Spacing, m_FirstColumn, m_Width);
+    const RasterCell row = CellOf(worldZ, m_Spacing, m_FirstRow, m_Height);
+    const float32* low = &m_Heights[static_cast<std::size_t>(row.First) * m_Width + column.First];
     const float32* high = low + m_Width;
-    return Math::Lerp(Math::Lerp(low[0], low[1], tx), Math::Lerp(high[0], high[1], tx), tz);
+    return Math::Lerp(Math::Lerp(low[0], low[1], column.Fraction), Math::Lerp(high[0], high[1], column.Fraction),
+                      row.Fraction);
 }
 
 } // namespace GameEngine::TerrainECS

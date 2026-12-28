@@ -3,7 +3,9 @@
 #include "Components/Spline/SplineComponent.h"
 #include "Components/Transform.h"
 #include "Mathematics/Matrix4x4.h"
+#include "Mathematics/Rect.h"
 #include "Mathematics/Transcendental.h"
+#include "Mathematics/Vector2.h"
 #include "Spline/SplineData.h"
 #include "Spline/SplineEvaluator.h"
 #include "SplineECS/SplineService.h"
@@ -251,6 +253,182 @@ bool IsPoolableKind(ResolvedEffect::Kind kind)
 bool JoinsPool(ResolvedEffect::Kind kind, Components::TerrainModifierBlend blend)
 {
     return IsPoolableKind(kind) && blend == Components::TerrainModifierBlend::Average;
+}
+
+namespace
+{
+
+// True when the footprint of `mod` is the band along its curve: a resolved spline that fills no closed loop, with a
+// finite falloff.
+bool HasSplineBandFootprint(const ResolvedModifier& mod)
+{
+    if (mod.GlobalScope || mod.Shape != Components::TerrainModifierShape::Spline || !mod.ResolvedSpline ||
+        !mod.ResolvedSpline->IsValid() || !std::isfinite(mod.Falloff))
+        return false;
+    return !(mod.SplineFillInterior && mod.ResolvedSpline->IsEffectivelyClosed());
+}
+
+// Appends the boxes of segment `segment` of `spline`: the curve cut into stretches whose XZ chords are at most `step`,
+// each box the chord's bounds grown by `grow`.
+void AppendSegmentBoxes(const Spline::SplineData& spline, uint32 segment, float32 step, float32 grow,
+                        std::vector<Mathematics::Rect>& boxes)
+{
+    constexpr float32 kFirstPiece = 1.0f / 16.0f;
+    constexpr float32 kSmallestPiece = 1.0f / 1048576.0f;
+    const float32 segments = static_cast<float32>(spline.GetSegmentCount());
+    float32 start = 0.0f;
+    float32 piece = kFirstPiece;
+    Mathematics::Vector3 from = Spline::EvaluatePosition(spline, static_cast<float32>(segment) / segments);
+    while (start < 1.0f)
+    {
+        const float32 end = std::min(start + piece, 1.0f);
+        const Mathematics::Vector3 to = Spline::EvaluatePosition(spline, (static_cast<float32>(segment) + end) / segments);
+        const Mathematics::Vector2 chord(to.x - from.x, to.z - from.z);
+        if (Mathematics::Vector2::Dot(chord, chord) > step * step && piece > kSmallestPiece)
+        {
+            piece *= 0.5f;
+            continue;
+        }
+        boxes.push_back(Mathematics::Rect::FromEdges(std::min(from.x, to.x) - grow, std::min(from.z, to.z) - grow,
+                                                     std::max(from.x, to.x) + grow, std::max(from.z, to.z) + grow));
+        start = end;
+        from = to;
+        piece *= 2.0f;
+    }
+}
+
+} // namespace
+
+bool AppendSplineBandBoxes(const ResolvedModifier& mod, float32 step, std::vector<Mathematics::Rect>& boxes)
+{
+    if (!HasSplineBandFootprint(mod))
+        return false;
+    // The weight is above zero only within the radius and the falloff of a point of the curve (SignedDistanceToSplineXZ);
+    // a segment's radius is a blend of its two points' radii.
+    const Spline::SplineData& spline = *mod.ResolvedSpline;
+    const uint32 points = static_cast<uint32>(spline.Points.size());
+    const float32 falloff = std::max(mod.Falloff, 0.0f);
+    for (uint32 segment = 0; segment < spline.GetSegmentCount(); ++segment)
+    {
+        const uint32 next = spline.IsEffectivelyClosed() ? (segment + 1u) % points : std::min(segment + 1u, points - 1u);
+        const float32 radius = std::max({spline.Points[segment].Radius, spline.Points[next].Radius, 0.0f});
+        AppendSegmentBoxes(spline, segment, step, radius + falloff + step, boxes);
+    }
+    return true;
+}
+
+namespace
+{
+
+// Map a zone payload's texel rect (max exclusive) into a world-space AABB via the zone
+// transform (RectHalfX/Z already fold the transform scale). The payload is width x height texels,
+// each at least 2. The rect's X is world X and its Y is world Z.
+Mathematics::Rect ZoneTexelsWorldRect(const ResolvedModifier& mod, const DirtyRegionLog::Region& texels,
+                                      uint32 width, uint32 height)
+{
+    const float32 invW = 1.0f / static_cast<float32>(width - 1);
+    const float32 invH = 1.0f / static_cast<float32>(height - 1);
+    // Expand the texel rect by one texel (bilinear reach) before mapping to UV.
+    const float32 u0 = Math::Clamp01((texels.MinX - 1) * invW);
+    const float32 u1 = Math::Clamp01(texels.MaxX * invW);
+    const float32 v0 = Math::Clamp01((texels.MinZ - 1) * invH);
+    const float32 v1 = Math::Clamp01(texels.MaxZ * invH);
+
+    // UV -> zone-local (the payload spans [-RectHalf, +RectHalf] in each axis), padded by the falloff as the zone's
+    // bounds are, so an edge dab bakes the whole falloff skirt.
+    const Mathematics::Rect local =
+        Mathematics::Rect::FromEdges((2.0f * u0 - 1.0f) * mod.RectHalfX, (2.0f * v0 - 1.0f) * mod.RectHalfZ,
+                                     (2.0f * u1 - 1.0f) * mod.RectHalfX, (2.0f * v1 - 1.0f) * mod.RectHalfZ)
+            .Inflated(mod.Falloff);
+
+    const Mathematics::YawRotation turn = Mathematics::YawRotation::FromRadians(mod.YawRadians);
+    float32 minX = std::numeric_limits<float32>::max();
+    float32 minZ = std::numeric_limits<float32>::max();
+    float32 maxX = -std::numeric_limits<float32>::max();
+    float32 maxZ = -std::numeric_limits<float32>::max();
+    for (const float32 lx : {local.X, local.Right()})
+        for (const float32 lz : {local.Y, local.Bottom()})
+        {
+            const Mathematics::Vector2 offset = turn.ToWorld(lx, lz);
+            const float32 wx = mod.Position.x + offset.x;
+            const float32 wz = mod.Position.z + offset.y;
+            minX = std::min(minX, wx);
+            minZ = std::min(minZ, wz);
+            maxX = std::max(maxX, wx);
+            maxZ = std::max(maxZ, wz);
+        }
+
+    return Mathematics::Rect::FromEdges(minX, minZ, maxX, maxZ);
+}
+
+// True when the two control points give a band the same course and width. Only a Bezier curve reads the tangents.
+bool ShapesTheBandAlike(const Spline::SplineControlPoint& a, const Spline::SplineControlPoint& b, bool bezier)
+{
+    return Mathematics::SameVector(a.Position, b.Position) && a.Radius == b.Radius &&
+           (!bezier || (Mathematics::SameVector(a.TangentIn, b.TangentIn) &&
+                       Mathematics::SameVector(a.TangentOut, b.TangentOut)));
+}
+
+float32 WidestRadius(const Spline::SplineData& spline)
+{
+    float32 widest = 0.0f;
+    for (const Spline::SplineControlPoint& point : spline.Points)
+        widest = std::max(widest, point.Radius);
+    return widest;
+}
+
+// True when a control point that shapes segment `segment` differs. A segment reads its two ends and, on a Catmull-Rom
+// curve, one point past each.
+bool SegmentChanged(const Spline::SplineData& before, const Spline::SplineData& after, uint32 segment)
+{
+    const int64 points = static_cast<int64>(after.Points.size());
+    const bool bezier = after.Type == Spline::SplineType::CubicBezier;
+    for (int64 point = static_cast<int64>(segment) - 1; point <= static_cast<int64>(segment) + 2; ++point)
+    {
+        const int64 held = after.IsEffectivelyClosed() ? (point + points) % points : std::clamp<int64>(point, 0, points - 1);
+        const auto index = static_cast<std::size_t>(held);
+        if (!ShapesTheBandAlike(before.Points[index], after.Points[index], bezier))
+            return true;
+    }
+    return false;
+}
+
+} // namespace
+
+bool AppendChangedBandBoxes(const ResolvedModifier& before, const ResolvedModifier& after, float32 step,
+                            std::vector<Mathematics::Rect>& beforeBoxes, std::vector<Mathematics::Rect>& afterBoxes)
+{
+    if (!HasSplineBandFootprint(before) || !HasSplineBandFootprint(after))
+        return false;
+    const Spline::SplineData& old = *before.ResolvedSpline;
+    const Spline::SplineData& now = *after.ResolvedSpline;
+    if (old.Points.size() != now.Points.size() || old.Type != now.Type ||
+        old.IsEffectivelyClosed() != now.IsEffectivelyClosed())
+        return false;
+    const float32 falloff = std::max({before.Falloff, after.Falloff, 0.0f});
+    const float32 grow = std::max(WidestRadius(old), WidestRadius(now)) + falloff + step;
+    for (uint32 segment = 0; segment < now.GetSegmentCount(); ++segment)
+        if (SegmentChanged(old, now, segment))
+        {
+            AppendSegmentBoxes(old, segment, step, grow, beforeBoxes);
+            AppendSegmentBoxes(now, segment, step, grow, afterBoxes);
+        }
+    return true;
+}
+
+Mathematics::WorldBounds ZoneTexelsBox(const ResolvedModifier& zone, const DirtyRegionLog::Region& texels, uint32 width,
+                                       uint32 height)
+{
+    const Mathematics::Rect rect = ZoneTexelsWorldRect(zone, texels, width, height);
+    if (zone.ExactPosition.FrameAnchor().X == 0.0 && zone.ExactPosition.FrameAnchor().Z == 0.0)
+        return {{rect.X, 0.0, rect.Y}, {rect.Right(), 0.0, rect.Bottom()}};
+    // The rect is about the zone's 32-bit position. Far out it moves by the rounding of that position and grows by two
+    // 32-bit steps for its own rounding.
+    constexpr float32 inf = std::numeric_limits<float32>::infinity();
+    const float64 shiftX = zone.ExactPosition.X - zone.Position.x;
+    const float64 shiftZ = zone.ExactPosition.Z - zone.Position.z;
+    return {{GrowByTwoSteps(rect.X, -inf) + shiftX, 0.0, GrowByTwoSteps(rect.Y, -inf) + shiftZ},
+            {GrowByTwoSteps(rect.Right(), inf) + shiftX, 0.0, GrowByTwoSteps(rect.Bottom(), inf) + shiftZ}};
 }
 
 } // namespace GameEngine::TerrainECS

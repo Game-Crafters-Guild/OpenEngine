@@ -49,21 +49,91 @@ vec3 GE_SkyViewMarch(vec3 camPos, vec3 rayDir,
         tEnd = min(tEnd, tg0);
     }
 
-    // Steps grow quadratically along the ray (Hillaire 2020's variable sample distribution): short
-    // where the ray leaves the camera through the dense aerosol near the ground, long in the thin air
-    // above. Even steps put a low ray's whole first kilometres of haze into one step.
+    if (tEnd <= tStart)
+        return vec3(0.0);
+
+    // Rising rays keep all 64 quadratic steps anchored at tStart; falling rays from space
+    // split at perigee or ground hit (tSplit); eyes inside the air also add an eye-anchored segment.
     const int kNumSteps = 64;
-    float span = tEnd - tStart;
+    // Share of the inbound span allocated to the eye-anchored segment.
+    const float kEyeSegmentInboundFraction = 0.5;
+    // Relative step-count weight of the eye-anchored segment against perigee and outbound.
+    const float kEyeSegmentStepWeight = 3.0;
+    float tPerigee = dot(planetCenter - camPos, rayDir);
+    float tSplit = clamp(tPerigee, tStart, tEnd);
+    bool eyeInsideAtmosphere = (tStart <= 0.0);
+
+    float spanIn = tSplit - tStart;
+    float spanEye = eyeInsideAtmosphere ? (spanIn * kEyeSegmentInboundFraction) : 0.0;
+    float spanPer = spanIn - spanEye;
+    float spanOut = tEnd - tSplit;
+
+    float wEye = kEyeSegmentStepWeight * sqrt(max(spanEye, 0.0));
+    float wPer = sqrt(max(spanPer, 0.0));
+    float wOut = sqrt(max(spanOut, 0.0));
+    float wSum = wEye + wPer + wOut;
+
+    int nEye = (wSum > 0.0) ? clamp(int(floor(float(kNumSteps) * wEye / wSum + 0.5)), 0, kNumSteps) : 0;
+    int nPer = (wSum > 0.0) ? clamp(int(floor(float(kNumSteps) * wPer / wSum + 0.5)), 0, kNumSteps - nEye) : 0;
+    int nOut = kNumSteps - nEye - nPer;
+
+    if (nOut == 0)
+    {
+        tSplit = tEnd;
+        spanOut = 0.0;
+    }
+    if (nEye == 0 && nPer == 0)
+    {
+        tSplit = tStart;
+        spanEye = 0.0;
+        spanPer = 0.0;
+        spanOut = tEnd - tStart;
+    }
+    else if (nEye == 0)
+    {
+        spanEye = 0.0;
+        spanPer = tSplit - tStart;
+    }
+    else if (nPer == 0)
+    {
+        spanEye = tSplit - tStart;
+        spanPer = 0.0;
+    }
+    else
+    {
+        spanPer = (tSplit - tStart) - spanEye;
+    }
+
+    int nIn = nEye + nPer;
 
     vec3 accumScattering = vec3(0.0);
     vec3 accumTransmittance = vec3(1.0);
 
     for (int i = 0; i < kNumSteps; i++)
     {
-        float u0 = float(i) / float(kNumSteps);
-        float u1 = float(i + 1) / float(kNumSteps);
-        float s0 = tStart + span * u0 * u0;
-        float dt = span * (u1 * u1 - u0 * u0);
+        float s0;
+        float dt;
+        if (i < nEye)
+        {
+            float u0 = float(i) / float(nEye);
+            float u1 = float(i + 1) / float(nEye);
+            s0 = tStart + spanEye * u0 * u0;
+            dt = spanEye * (u1 * u1 - u0 * u0);
+        }
+        else if (i < nIn)
+        {
+            float v0 = float(nIn - i) / float(nPer);
+            float v1 = float(nIn - i - 1) / float(nPer);
+            s0 = tSplit - spanPer * v0 * v0;
+            dt = spanPer * (v0 * v0 - v1 * v1);
+        }
+        else
+        {
+            float u0 = float(i - nIn) / float(nOut);
+            float u1 = float(i - nIn + 1) / float(nOut);
+            s0 = tSplit + spanOut * u0 * u0;
+            dt = spanOut * (u1 * u1 - u0 * u0);
+        }
         float t = s0 + 0.5 * dt;
         vec3 p = camPos + rayDir * t;
         float r = length(p - planetCenter);

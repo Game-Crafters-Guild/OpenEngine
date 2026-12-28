@@ -322,7 +322,6 @@ TEST_F(EntityDestroyNotifications, OtherSameWorldStructuralRequestsAreRejectedBe
     {
         EXPECT_THROW(world.DestroyEntityImmediate(second), std::logic_error);
         EXPECT_THROW(world.DestroyEntityImmediatePreserveHandle(second), std::logic_error);
-        EXPECT_THROW(world.DestroyEntity(second), std::logic_error);
         EXPECT_THROW(world.Clear(), std::logic_error);
         EXPECT_THROW(world.ProcessCommands(), std::logic_error);
         EXPECT_THROW(world.CreateEntity(), std::logic_error);
@@ -376,8 +375,11 @@ TEST_F(EntityDestroyNotifications, StructuralChangeRefusalRefusesWithItsReasonAn
     };
     EXPECT_NO_THROW(world.DestroyEntityImmediate(first));
     removalAction = {};
-    EXPECT_EQ(refused, std::string(kReason) + " | Same-world structural mutation is forbidden during entity removal "
-                                              "notifications");
+    EXPECT_EQ(refused, std::string(kReason) + " | An OnAdd, OnSet or OnRemove hook cannot change its own world at "
+                                              "once: the world is locked while the hook runs. Queue the change with "
+                                              "World::AddComponent, World::RemoveComponent or World::DestroyEntity. "
+                                              "The hook belongs to the component " +
+                           ComponentRegistry::GetHandler(GetComponentTypeId<FirstResource>())->GetTypeName() + ".");
     {
         const StructuralChangeRefusal refusal(world, kReason);
         EXPECT_EQ(world.GetComponent<FirstResource>(second)->Value, 1);
@@ -394,7 +396,7 @@ TEST_F(EntityDestroyNotifications, UncaughtForbiddenRequestDoesNotVetoItsOwner)
     const auto first = Create();
     const auto second = Create();
     removalAction = [&](EntityHandle)
-    { world.DestroyEntity(second); };
+    { world.DestroyEntityImmediate(second); };
     EXPECT_NO_THROW(world.DestroyEntityImmediate(first));
     ExpectRemoved(first, 1);
     EXPECT_TRUE(world.IsValid(second));

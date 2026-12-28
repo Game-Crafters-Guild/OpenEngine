@@ -15,6 +15,7 @@
 #include "NativeScripting/EngineBuildIdentity.h"
 #include "NativeScripting/NativeScriptManager.h"
 #include "Scripting/ScriptsConfig.h"
+#include "Types/PathUtils.h"
 
 #include <gtest/gtest.h>
 #include <windows.h>
@@ -55,8 +56,7 @@ fs::path ExecutableDirectory()
 bool LoadProbe(const fs::path& root, const fs::path& dll)
 {
     Check(ns::WriteBuildCacheRecord(ns::NativeModuleCacheDir(root, ns::EngineBuildConfiguration()) / "build",
-                                    ns::BuildCacheRecord{"ai-names-test", dll.generic_string(), "",
-                                                         ns::EngineBuildIdentity()}),
+                                    ns::BuildCacheRecord{"ai-names-test", GameEngine::PathToUtf8(dll)}),
           "could not write the build record");
     return EngineCore::GetInstance().GetNativeScriptManager()->LoadPrebuiltUserModule(root, kModuleId);
 }

@@ -7,6 +7,7 @@
 
 #include "Rendering/Common/Utils.h"
 #include "Rendering/Core/Device.h"
+#include "Rendering/Core/Pipeline/FramePipelineWork.h"
 #include "Rendering/Core/Pipeline/PipelineCache.h"
 #include "Rendering/Materials/MaterialBuilder.h"
 #include "TestUtils.h"
@@ -15,8 +16,10 @@
 #include <deque>
 #include <functional>
 #include <future>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -88,6 +91,40 @@ ComputePipelineId InternMinimalCompute(IDevice& dev)
     return dev.InternComputePipeline(cd);
 }
 
+// Second graphics shader pair with distinct SPIR-V content for reload-change checks.
+bool InternFullscreenSolid(IDevice& dev, GraphicsPipelineId& outId)
+{
+    std::vector<uint8_t> vs = Utils::LoadShaderFile("fullscreen_noinput.vert.spv");
+    std::vector<uint8_t> fs = Utils::LoadShaderFile("solidcolor.frag.spv");
+    if (vs.empty() || fs.empty())
+        return false;
+
+    GraphicsPipelineDesc gd{};
+    gd.DebugName = "WarmProbeFullscreenSolid";
+    gd.VertexShader = std::make_shared<std::vector<uint8_t>>(std::move(vs));
+    gd.PixelShader = std::make_shared<std::vector<uint8_t>>(std::move(fs));
+    gd.DescriptorSetLayouts = {dev.InternDescriptorSetLayout(DescriptorSetLayoutDesc{})};
+    gd.ColorBlend.attachments.resize(1);
+
+    outId = dev.InternGraphicsPipeline(gd);
+    return outId.IsValid();
+}
+
+// Second compute shader with distinct SPIR-V content for reload-change checks.
+ComputePipelineId InternPushConstantCompute(IDevice& dev)
+{
+    std::vector<uint8_t> cs = Utils::LoadShaderFile("pc_compute.comp.spv");
+    if (cs.empty())
+        return {};
+
+    ComputePipelineDesc cd{};
+    cd.DebugName = "WarmProbePushConstantCompute";
+    cd.ComputeShader = std::make_shared<const std::vector<uint8_t>>(std::move(cs));
+    cd.PushConstants.Size = 64;
+    cd.PushConstants.StageMask = kShaderStageCompute;
+    return dev.InternComputePipeline(cd);
+}
+
 // Stands in for the engine's worker dispatcher: keeps every build job until the
 // test runs it, so "not built on the calling thread" is observable.
 struct HeldBuilds
@@ -97,7 +134,7 @@ struct HeldBuilds
     void Install(IDevice& dev)
     {
         dev.SetPipelineBuildDispatcher(
-            {.Dispatch = [this](std::function<void()> job, PipelineBuildPriority) { Jobs.push_back(std::move(job)); }});
+            {.Dispatch = [this](std::function<void()> job, PipelineBuildPriority, std::string_view) { Jobs.push_back(std::move(job)); }});
     }
     void RunAll()
     {
@@ -109,7 +146,7 @@ struct HeldBuilds
 };
 
 // Stands in for the engine's job workers: one thread runs each Blocking job as
-// it comes, and Load jobs are held until the test takes them. Every thread but
+// it comes, and the other jobs are held until the test takes them. Every thread but
 // that worker may wait for a build.
 class WorkerBuilds
 {
@@ -117,7 +154,7 @@ class WorkerBuilds
     explicit WorkerBuilds(IDevice& dev) : m_Device(dev), m_Worker([this] { RunUntilStopped(); })
     {
         m_Device.SetPipelineBuildDispatcher(
-            {.Dispatch = [this](std::function<void()> job, PipelineBuildPriority priority)
+            {.Dispatch = [this](std::function<void()> job, PipelineBuildPriority priority, std::string_view)
              { Push(std::move(job), priority); },
              .CallerMayWait = [this] { return std::this_thread::get_id() != m_Worker.get_id(); }});
     }
@@ -167,7 +204,7 @@ class WorkerBuilds
     void Push(std::function<void()> job, PipelineBuildPriority priority)
     {
         std::unique_lock lock(m_Mutex);
-        if (priority == PipelineBuildPriority::Load)
+        if (priority != PipelineBuildPriority::Blocking)
         {
             m_LoadJobs.push_back(std::move(job));
             return;
@@ -329,6 +366,108 @@ TEST(PipelineBuildRequest, FirstUseOnAThreadThatMayWaitIsBuiltByAWorker)
     EXPECT_EQ(dev->TryGetWarmGraphicsPipeline(graphicsId, fk), graphics);
 }
 
+TEST(PipelineBuildRequest, AWaitOfTheFrameThreadIsCountedUnderItsPipelinesName)
+{
+    DeviceDesc desc{};
+    auto dev = CreateHeadlessDevice(desc);
+    ASSERT_TRUE(dev) << "headless device unavailable";
+    const ComputePipelineId waited = InternMinimalCompute(*dev);
+    ASSERT_TRUE(waited.IsValid()) << "minimal_test.comp.spv missing";
+    const ComputePipelineId elsewhere = InternPushConstantCompute(*dev);
+    ASSERT_TRUE(elsewhere.IsValid()) << "pc_compute.comp.spv missing";
+    WorkerBuilds workers(*dev);
+    FramePipelineWork::SetFrameThread();
+    const uint64_t before = FramePipelineWork::Read().Builds;
+
+    std::async(std::launch::async, [&] { dev->GetOrCreateComputePipeline(elsewhere); }).wait();
+    ASSERT_EQ(workers.BlockingJobsRun(), 1u) << "positive control: the other thread waited for a build";
+    EXPECT_EQ(FramePipelineWork::Read().Builds, before) << "a wait of another thread was counted";
+
+    ASSERT_TRUE(dev->GetOrCreateComputePipeline(waited).IsValid());
+    const FramePipelineWork::Counts counts = FramePipelineWork::Read();
+    ASSERT_EQ(counts.Builds, before + 1);
+    EXPECT_EQ(counts.RecentBuilds.back().Pipeline, "WarmProbeCompute");
+    EXPECT_EQ(counts.RecentBuilds.back().Pass, "") << "no pass records";
+    EXPECT_EQ(counts.RecentBuilds.back().Kind, FramePipelineWork::BuildKind::Waited);
+
+    ASSERT_TRUE(dev->GetOrCreateComputePipeline(waited).IsValid());
+    EXPECT_EQ(FramePipelineWork::Read().Builds, before + 1) << "a warm pipeline was counted as a wait";
+}
+
+// A job worker that records a pass may not wait, so it builds a miss itself. The frame waits for that worker.
+TEST(PipelineBuildRequest, ABuildThatARecordWorkerRunsItselfIsCountedUnderItsPass)
+{
+    DeviceDesc desc{};
+    auto dev = CreateHeadlessDevice(desc);
+    ASSERT_TRUE(dev) << "headless device unavailable";
+    const ComputePipelineId recorded = InternMinimalCompute(*dev);
+    ASSERT_TRUE(recorded.IsValid()) << "minimal_test.comp.spv missing";
+    const ComputePipelineId elsewhere = InternPushConstantCompute(*dev);
+    ASSERT_TRUE(elsewhere.IsValid()) << "pc_compute.comp.spv missing";
+    WorkerBuilds workers(*dev);
+    const uint64_t before = FramePipelineWork::Read().Builds;
+
+    workers.RunOnWorker([&] { dev->GetOrCreateComputePipeline(elsewhere); });
+    ASSERT_TRUE(dev->TryGetWarmComputePipeline(elsewhere).IsValid()) << "positive control: the worker built it";
+    EXPECT_EQ(FramePipelineWork::Read().Builds, before) << "a build outside a record was counted";
+
+    workers.RunOnWorker(
+        [&]
+        {
+            const FramePipelineWork::PassScope pass("Fog");
+            dev->GetOrCreateComputePipeline(recorded);
+            dev->GetOrCreateComputePipeline(recorded);
+        });
+    const FramePipelineWork::Counts counts = FramePipelineWork::Read();
+    ASSERT_EQ(counts.Builds, before + 1) << "one build, and one warm lookup";
+    EXPECT_EQ(counts.RecentBuilds.back().Pass, "Fog");
+    EXPECT_EQ(counts.RecentBuilds.back().Pipeline, "WarmProbeCompute");
+    EXPECT_EQ(counts.RecentBuilds.back().Kind, FramePipelineWork::BuildKind::RanItself);
+}
+
+// A pipeline that a frame may need is asked for at Background priority: no lookup counts it, so no load waits for
+// it. The first Load request dispatches it again ahead of the queue, and the key still builds once.
+TEST(PipelineBuildRequest, ALoadRequestMovesABackgroundBuildAheadAndThePipelineBuildsOnce)
+{
+    DeviceDesc desc{};
+    auto dev = CreateHeadlessDevice(desc);
+    ASSERT_TRUE(dev) << "headless device unavailable";
+    const ComputePipelineId id = InternMinimalCompute(*dev);
+    ASSERT_TRUE(id.IsValid()) << "minimal_test.comp.spv missing";
+    std::vector<std::function<void()>> jobs;
+    std::vector<PipelineBuildPriority> priorities;
+    std::vector<std::string> names;
+    dev->SetPipelineBuildDispatcher(
+        {.Dispatch = [&](std::function<void()> job, PipelineBuildPriority priority, std::string_view pipeline)
+         {
+             jobs.push_back(std::move(job));
+             priorities.push_back(priority);
+             names.emplace_back(pipeline);
+         }});
+
+    const uint64_t lookups = dev->GetBuildingPipelineLookupCount();
+    EXPECT_EQ(dev->RequestComputePipeline(id, PipelineBuildPriority::Background), PipelineBuildState::Pending);
+    EXPECT_EQ(dev->RequestComputePipeline(id, PipelineBuildPriority::Background), PipelineBuildState::Pending);
+    EXPECT_EQ(dev->GetBuildingPipelineLookupCount(), lookups) << "a request that skips no draw holds ready-to-show";
+    EXPECT_EQ(priorities, std::vector{PipelineBuildPriority::Background});
+
+    EXPECT_EQ(dev->RequestComputePipeline(id), PipelineBuildState::Pending);
+    EXPECT_EQ(dev->RequestComputePipeline(id), PipelineBuildState::Pending);
+    EXPECT_EQ(dev->RequestComputePipeline(id, PipelineBuildPriority::Background), PipelineBuildState::Pending);
+    EXPECT_EQ(dev->GetBuildingPipelineLookupCount(), lookups + 2u);
+    ASSERT_EQ(priorities, (std::vector{PipelineBuildPriority::Background, PipelineBuildPriority::Load}));
+    EXPECT_EQ(names, std::vector<std::string>(2, "WarmProbeCompute"));
+
+    jobs[1]();
+    const PipelineHandle built = dev->TryGetWarmComputePipeline(id);
+    ASSERT_TRUE(built.IsValid()) << "the Load job did not build the pipeline";
+    const uint64_t inserts = dev->GetPipelineCacheStats().Inserts;
+    jobs[0]();
+    EXPECT_EQ(dev->GetPipelineCacheStats().Inserts, inserts) << "the Background job built the pipeline again";
+    EXPECT_EQ(dev->TryGetWarmComputePipeline(id), built);
+    dev->SetPipelineBuildDispatcher({});
+}
+
 TEST(PipelineBuildRequest, FirstUseWaitsForAQueuedBuildAndDoesNotBuildItInline)
 {
     DeviceDesc desc{};
@@ -369,7 +508,7 @@ TEST(PipelineBuildRequest, FirstUseWaitsOutASlowWorkerBuildWhileOtherBuildsEnd)
     std::promise<void> firstBlockingJob;
     std::future<void> blockingJobDispatched = firstBlockingJob.get_future();
     dev->SetPipelineBuildDispatcher({.Dispatch =
-                                         [&](std::function<void()> job, PipelineBuildPriority priority)
+                                         [&](std::function<void()> job, PipelineBuildPriority priority, std::string_view)
                                      {
                                          std::unique_lock lock(mutex);
                                          if (priority == PipelineBuildPriority::Blocking && ++blockingJobs == 1)
@@ -427,6 +566,36 @@ TEST(PipelineBuildRequest, GetOrCreateOnAThreadThatMayNotWaitTakesAQueuedBuildOv
     EXPECT_EQ(dev->TryGetWarmComputePipeline(id), built) << "the queued job built the pipeline a second time";
 }
 
+TEST(PipelineBuildRequest, APipelineThatAnotherThreadBuiltAfterTheLookupIsNotBuiltAgain)
+{
+    DeviceDesc desc{};
+    auto dev = CreateHeadlessDevice(desc);
+    ASSERT_TRUE(dev) << "headless device unavailable";
+    const ComputePipelineId id = InternMinimalCompute(*dev);
+    ASSERT_TRUE(id.IsValid()) << "minimal_test.comp.spv missing";
+    // The device calls CallerMayWait after its lookup missed and before it claims the build. The other thread's
+    // build starts and ends there, as when two record workers use a new pipeline at the same time.
+    std::function<void()> buildOnTheOtherThread;
+    dev->SetPipelineBuildDispatcher({.Dispatch = [](std::function<void()> job, PipelineBuildPriority, std::string_view) { job(); },
+                                     .CallerMayWait =
+                                         [&]
+                                     {
+                                         if (std::function<void()> build = std::exchange(buildOnTheOtherThread, nullptr))
+                                             build();
+                                         return false;
+                                     }});
+    PipelineHandle first{};
+    buildOnTheOtherThread = [&]
+    { first = std::async(std::launch::async, [&] { return dev->GetOrCreateComputePipeline(id); }).get(); };
+
+    const PipelineHandle second = dev->GetOrCreateComputePipeline(id);
+    dev->SetPipelineBuildDispatcher({});
+    ASSERT_TRUE(first.IsValid());
+    // A second build replaces the cached handle: the first pipeline leaks, and a kept draw plan still holds it.
+    EXPECT_EQ(second, first) << "the pipeline was built a second time";
+    EXPECT_EQ(dev->TryGetWarmComputePipeline(id), first);
+}
+
 TEST(PipelineBuildRequest, ALoadBuildQueuedBeforeTheFirstUseWaitsGetsABlockingJob)
 {
     DeviceDesc desc{};
@@ -474,18 +643,16 @@ TEST(PipelineBuildRequest, FailedBuildIsNotRequestedAgainUntilTheCacheIsInvalida
     ASSERT_TRUE(dev) << "headless device unavailable";
     HeldBuilds held;
     held.Install(*dev);
-    const ComputePipelineId id = InternMinimalCompute(*dev);
-    ASSERT_TRUE(id.IsValid()) << "minimal_test.comp.spv missing";
-    // A cleared cache frees the unpinned desc behind the id: its build cannot succeed.
-    dev->GetMutablePipelineCache().Clear();
+    // An id with no interned desc: its build fails on the worker.
+    const ComputePipelineId id{std::numeric_limits<uint32_t>::max()};
 
     ASSERT_EQ(dev->RequestComputePipeline(id), PipelineBuildState::Pending);
     held.RunAll();
     EXPECT_EQ(dev->RequestComputePipeline(id), PipelineBuildState::Failed);
     EXPECT_TRUE(held.Jobs.empty()) << "a failed pipeline was queued again";
 
-    // Hot reload invalidates the cache: what failed may build now, so it is asked for again.
-    dev->GetMutablePipelineCache().Clear();
+    // A device rebuild invalidates the cache: what failed may build now, so it is asked for again.
+    dev->GetMutablePipelineCache().ClearConcreteOnly();
     EXPECT_EQ(dev->RequestComputePipeline(id), PipelineBuildState::Pending);
     EXPECT_EQ(held.Jobs.size(), 1u);
 }
@@ -495,16 +662,14 @@ TEST(PipelineBuildRequest, FailedBuildIsNotBuiltAgainByTheNextFirstUseOnAThreadT
     DeviceDesc desc{};
     auto dev = CreateHeadlessDevice(desc);
     ASSERT_TRUE(dev) << "headless device unavailable";
-    GraphicsPipelineId id{};
-    ASSERT_TRUE(InternTriangle(*dev, id)) << "triangle shaders missing";
+    // An id with no interned desc: its build fails on the worker.
+    const GraphicsPipelineId id{std::numeric_limits<uint32_t>::max()};
     const PipelineFormatKey fk = MakeFormatKey(TextureFormat::BGRA8_UNORM, 1);
-    // A cleared cache frees the unpinned desc behind the id: its build cannot succeed.
-    dev->GetMutablePipelineCache().Clear();
     WorkerBuilds workers(*dev);
 
     ASSERT_FALSE(dev->GetOrCreateGraphicsPipeline(id, fk).IsValid());
     ASSERT_EQ(workers.BlockingJobsRun(), 1u);
-    // Every build attempt of the triangle writes its own failure over this one.
+    // Every build attempt of this id writes its own failure over this one.
     ASSERT_FALSE(dev->GetOrCreateGraphicsPipeline(GraphicsPipelineId{}, fk).IsValid());
     const std::string invalidIdFailure = dev->GetLastGraphicsPipelineFailure();
 
@@ -512,6 +677,37 @@ TEST(PipelineBuildRequest, FailedBuildIsNotBuiltAgainByTheNextFirstUseOnAThreadT
     EXPECT_EQ(workers.BlockingJobsRun(), 1u) << "a worker built the failed pipeline again";
     EXPECT_EQ(dev->GetLastGraphicsPipelineFailure(), invalidIdFailure)
         << "the waiting thread built the failed pipeline again";
+}
+
+// A pass that records on a job worker asks for its pipeline in each frame.
+TEST(PipelineBuildRequest, FailedBuildIsNotBuiltAgainByAThreadThatRunsTheJobs)
+{
+    DeviceDesc desc{};
+    auto dev = CreateHeadlessDevice(desc);
+    ASSERT_TRUE(dev) << "headless device unavailable";
+    // An id with no interned desc: its build fails.
+    const GraphicsPipelineId id{std::numeric_limits<uint32_t>::max()};
+    const PipelineFormatKey fk = MakeFormatKey(TextureFormat::BGRA8_UNORM, 1);
+    WorkerBuilds workers(*dev);
+    const auto buildsOf = [&](auto ask)
+    {
+        const uint64_t before = FramePipelineWork::Read().Builds;
+        workers.RunOnWorker(
+            [&]
+            {
+                const FramePipelineWork::PassScope pass("Fog");
+                ask();
+            });
+        return FramePipelineWork::Read().Builds - before;
+    };
+
+    EXPECT_EQ(buildsOf([&] { EXPECT_FALSE(dev->GetOrCreateGraphicsPipeline(id, fk).IsValid()); }), 1u);
+    EXPECT_EQ(buildsOf([&] { EXPECT_FALSE(dev->GetOrCreateGraphicsPipeline(id, fk).IsValid()); }), 0u)
+        << "the worker built the failed pipeline again";
+
+    // A device rebuild invalidates the cache: what failed may build now.
+    dev->GetMutablePipelineCache().ClearConcreteOnly();
+    EXPECT_EQ(buildsOf([&] { dev->GetOrCreateGraphicsPipeline(id, fk); }), 1u);
 }
 
 TEST(PipelineBuildRequest, BuildDroppedWithoutRunningIsRequestedAgain)
@@ -565,7 +761,7 @@ TEST(PipelineBuildRequest, WorkerBuildOvertakenByAnInvalidationIsBuiltAgainForTh
     // The first job starts after an invalidation, so the cache refuses the pipeline it builds.
     uint32_t jobs = 0;
     dev->SetPipelineBuildDispatcher({.Dispatch =
-                                         [&](std::function<void()> job, PipelineBuildPriority)
+                                         [&](std::function<void()> job, PipelineBuildPriority, std::string_view)
                                      {
                                          if (jobs++ == 0)
                                              dev->GetMutablePipelineCache().ClearConcreteOnly();
@@ -629,4 +825,119 @@ TEST(PipelineBuildRequest, WithoutADispatcherTheBuildRunsInline)
 
     EXPECT_EQ(dev->RequestComputePipeline(id), PipelineBuildState::Warm);
     EXPECT_TRUE(dev->TryGetWarmComputePipeline(id).IsValid());
+}
+
+TEST(PipelineCacheClear, ClearConcreteOnlyKeepsUnpinnedGraphicsAndComputeDescsResolvable)
+{
+    DeviceDesc desc{};
+    auto dev = CreateHeadlessDevice(desc);
+    ASSERT_TRUE(dev) << "headless device unavailable";
+
+    GraphicsPipelineId graphicsId{};
+    ASSERT_TRUE(InternTriangle(*dev, graphicsId)) << "triangle shaders missing";
+    const ComputePipelineId computeId = InternMinimalCompute(*dev);
+    ASSERT_TRUE(computeId.IsValid()) << "minimal_test.comp.spv missing";
+
+    const PipelineFormatKey fk = MakeFormatKey(TextureFormat::BGRA8_UNORM, 1);
+    const PipelineFormatKey otherFk = MakeFormatKey(TextureFormat::R16G16B16A16_FLOAT, 1);
+
+    const PipelineHandle initialGraphics = dev->GetOrCreateGraphicsPipeline(graphicsId, fk);
+    ASSERT_TRUE(initialGraphics.IsValid()) << dev->GetLastGraphicsPipelineFailure();
+    const PipelineHandle initialCompute = dev->GetOrCreateComputePipeline(computeId);
+    ASSERT_TRUE(initialCompute.IsValid());
+    ASSERT_EQ(dev->TryGetWarmGraphicsPipeline(graphicsId, fk), initialGraphics);
+    ASSERT_EQ(dev->TryGetWarmComputePipeline(computeId), initialCompute);
+
+    const uint64_t invalidationEpochBefore = dev->GetPipelineCache().GetInvalidationEpoch();
+    const uint64_t cacheEpochBefore = dev->GetPipelineCache().GetCacheEpoch();
+
+    dev->WaitForIdle();
+    dev->GetMutablePipelineCache().ClearConcreteOnly();
+
+    EXPECT_EQ(dev->GetPipelineCache().GetInvalidationEpoch(), invalidationEpochBefore + 1u);
+    EXPECT_NE(dev->GetPipelineCache().GetCacheEpoch(), cacheEpochBefore);
+    EXPECT_FALSE(dev->TryGetWarmGraphicsPipeline(graphicsId, fk).IsValid());
+    EXPECT_FALSE(dev->TryGetWarmComputePipeline(computeId).IsValid());
+
+    const PipelineHandle rebuiltGraphics = dev->GetOrCreateGraphicsPipeline(graphicsId, fk);
+    EXPECT_TRUE(rebuiltGraphics.IsValid()) << dev->GetLastGraphicsPipelineFailure();
+    EXPECT_EQ(dev->GetLastGraphicsPipelineFailure().find("missing interned"), std::string::npos)
+        << dev->GetLastGraphicsPipelineFailure();
+    EXPECT_EQ(dev->TryGetWarmGraphicsPipeline(graphicsId, fk), rebuiltGraphics);
+
+    EXPECT_EQ(dev->RequestGraphicsPipeline(graphicsId, otherFk), PipelineBuildState::Warm)
+        << dev->GetLastGraphicsPipelineFailure();
+    EXPECT_TRUE(dev->TryGetWarmGraphicsPipeline(graphicsId, otherFk).IsValid());
+
+    const PipelineHandle rebuiltCompute = dev->GetOrCreateComputePipeline(computeId);
+    EXPECT_TRUE(rebuiltCompute.IsValid());
+    EXPECT_EQ(dev->TryGetWarmComputePipeline(computeId), rebuiltCompute);
+    EXPECT_EQ(dev->RequestComputePipeline(computeId), PipelineBuildState::Warm);
+}
+
+// After a clear, unchanged shader content keeps its interned id and other content interns distinct ids
+// and builds fresh pipelines, while the unchanged pipelines still resolve.
+TEST(PipelineCacheClear, AfterAClearUnchangedContentKeepsItsIdAndOtherContentInternsNewIds)
+{
+    DeviceDesc desc{};
+    auto dev = CreateHeadlessDevice(desc);
+    ASSERT_TRUE(dev) << "headless device unavailable";
+
+    GraphicsPipelineId graphicsV1{};
+    ASSERT_TRUE(InternTriangle(*dev, graphicsV1)) << "triangle shaders missing";
+    const ComputePipelineId computeV1 = InternMinimalCompute(*dev);
+    ASSERT_TRUE(computeV1.IsValid()) << "minimal_test.comp.spv missing";
+
+    const PipelineFormatKey fk = MakeFormatKey(TextureFormat::BGRA8_UNORM, 1);
+
+    const PipelineHandle initialGraphics = dev->GetOrCreateGraphicsPipeline(graphicsV1, fk);
+    ASSERT_TRUE(initialGraphics.IsValid()) << dev->GetLastGraphicsPipelineFailure();
+    const PipelineHandle initialCompute = dev->GetOrCreateComputePipeline(computeV1);
+    ASSERT_TRUE(initialCompute.IsValid());
+    ASSERT_EQ(dev->TryGetWarmGraphicsPipeline(graphicsV1, fk), initialGraphics);
+    ASSERT_EQ(dev->TryGetWarmComputePipeline(computeV1), initialCompute);
+
+    const uint64_t invEpochBeforeClear = dev->GetPipelineCache().GetInvalidationEpoch();
+    const uint64_t cacheEpochBeforeClear = dev->GetPipelineCache().GetCacheEpoch();
+
+    dev->WaitForIdle();
+    dev->GetMutablePipelineCache().ClearConcreteOnly();
+
+    EXPECT_EQ(dev->GetPipelineCache().GetInvalidationEpoch(), invEpochBeforeClear + 1u);
+    EXPECT_NE(dev->GetPipelineCache().GetCacheEpoch(), cacheEpochBeforeClear);
+    EXPECT_FALSE(dev->TryGetWarmGraphicsPipeline(graphicsV1, fk).IsValid());
+    EXPECT_FALSE(dev->TryGetWarmComputePipeline(computeV1).IsValid());
+
+    // Re-interning an unchanged shader after a clear reuses its existing interned entry without growing the table.
+    const uint32_t graphicsCountBeforeReintern = dev->GetPipelineCache().GetStats().GraphicsPipelineCount;
+    GraphicsPipelineId graphicsV1Reinterned{};
+    ASSERT_TRUE(InternTriangle(*dev, graphicsV1Reinterned)) << "triangle shaders missing";
+    EXPECT_EQ(graphicsV1Reinterned, graphicsV1);
+    EXPECT_EQ(dev->GetPipelineCache().GetStats().GraphicsPipelineCount, graphicsCountBeforeReintern);
+
+    GraphicsPipelineId graphicsV2{};
+    ASSERT_TRUE(InternFullscreenSolid(*dev, graphicsV2)) << "fullscreen_noinput/solidcolor shaders missing";
+    const ComputePipelineId computeV2 = InternPushConstantCompute(*dev);
+    ASSERT_TRUE(computeV2.IsValid()) << "pc_compute.comp.spv missing";
+
+    EXPECT_NE(graphicsV2, graphicsV1);
+    EXPECT_NE(computeV2, computeV1);
+
+    const PipelineHandle builtV2Graphics = dev->GetOrCreateGraphicsPipeline(graphicsV2, fk);
+    EXPECT_TRUE(builtV2Graphics.IsValid()) << dev->GetLastGraphicsPipelineFailure();
+    EXPECT_EQ(dev->TryGetWarmGraphicsPipeline(graphicsV2, fk), builtV2Graphics);
+
+    const PipelineHandle builtV2Compute = dev->GetOrCreateComputePipeline(computeV2);
+    EXPECT_TRUE(builtV2Compute.IsValid());
+    EXPECT_EQ(dev->TryGetWarmComputePipeline(computeV2), builtV2Compute);
+
+    const PipelineHandle rebuiltV1Graphics = dev->GetOrCreateGraphicsPipeline(graphicsV1, fk);
+    EXPECT_TRUE(rebuiltV1Graphics.IsValid()) << dev->GetLastGraphicsPipelineFailure();
+    EXPECT_EQ(dev->GetLastGraphicsPipelineFailure().find("missing interned"), std::string::npos)
+        << dev->GetLastGraphicsPipelineFailure();
+    EXPECT_EQ(dev->TryGetWarmGraphicsPipeline(graphicsV1, fk), rebuiltV1Graphics);
+
+    const PipelineHandle rebuiltV1Compute = dev->GetOrCreateComputePipeline(computeV1);
+    EXPECT_TRUE(rebuiltV1Compute.IsValid());
+    EXPECT_EQ(dev->TryGetWarmComputePipeline(computeV1), rebuiltV1Compute);
 }

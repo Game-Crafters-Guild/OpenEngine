@@ -32,6 +32,9 @@ public:
     static WindFrame Planet(const Mathematics::WorldPosition& center, float64 radiusMeters);
 
     bool IsPlanet() const { return m_IsPlanet; }
+    /// Planet parameters for readers that evaluate the same local axes outside the CPU query.
+    const Mathematics::WorldPosition& PlanetCenter() const { return m_PlanetCenter; }
+    float64 PlanetRadiusMeters() const { return m_PlanetRadiusMeters; }
     WindLocalAxes AxesAt(const Mathematics::WorldPosition& point) const;
 
 private:

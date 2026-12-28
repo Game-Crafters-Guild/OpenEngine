@@ -51,24 +51,13 @@ enum class ParticleBillboard : uint32
 
 enum class ParticleLightingMode : uint32
 {
-    /// The authored colour and emission relative to the view's exposure: 1 draws as the display's
-    /// white in daylight and at night alike.
+    /// Not lit by the scene: the authored color and emission are what the particle shows, and 1 draws as the
+    /// display's white at every exposure. An Unlit material's Emissive Exposure Weight above 0 makes them
+    /// follow the view's exposure; at weight 1 they are scene light, where 1 is 203 nits.
     Unlit = 0,
-    /// Lit as a uniform volume by the scene's lights and environment; emission is scene light.
+    /// Lit by the scene's lights and environment; emission is scene light. Without a Particle Sheet with light
+    /// maps it is lit the same from every side; with one, its light maps light it from each side.
     Lit = 1,
-    /// Lit from six baked directional response maps, for volumetric smoke and fire.
-    SixWay = 2,
-};
-
-/// How a pair of six-way response maps packs its six directions.
-enum class ParticleSixWayLayout : uint32
-{
-    /// Map A holds +X/+Y/+Z, map B -X/-Y/-Z.
-    SignedAxes = 0,
-    /// Map A holds right/top/back/opacity, map B left/bottom/front/emission.
-    RightTopBackRgba = 1,
-    /// Map A holds top/left/right, map B bottom/back/front.
-    TopLeftRightBottomBackFront = 2,
 };
 
 /// How an emitter's particles draw: material, texture sheet, lighting, orientation, meshes, trails and
@@ -98,22 +87,15 @@ struct ParticleRenderer
     // @ge-tooltip Crossfade between cells; off shows each cell whole, for hand-drawn frames
     bool BlendFrames = true;
 
-    // @ge-tooltip Unlit, lit by the scene's lights, or lit through six baked response maps
+    // @ge-tooltip Unlit, or lit by the scene's lights
     ParticleLightingMode Lighting = ParticleLightingMode::Unlit;
-    // @ge-tooltip First six-way response map; import it as linear data
-    TextureRef SixWayMapA{};
-    // @ge-tooltip Second six-way response map; import it as linear data
-    TextureRef SixWayMapB{};
-    // @ge-tooltip How the two response maps pack the six directions
-    ParticleSixWayLayout SixWayLayout = ParticleSixWayLayout::SignedAxes;
-    // @ge-tooltip Power on the directional response; 1 keeps the maps as baked
-    // @ge-range 0
-    float32 SixWayContrast = 1.0f;
+    // @ge-tooltip The Particle Sheet that gives a Lit particle its texture, grid and light from each side
+    ParticleSheetRef Sheet{};
     // @ge-tooltip Optional RGB emission atlas, played with the texture sheet
     TextureRef EmissionTexture{};
     // @ge-tooltip Color of the particles' own light
     ColorLinear EmissionColor{1.0f, 1.0f, 1.0f, 1.0f};
-    // @ge-tooltip Emission multiplier, 0 emits nothing. Unlit: 1 adds the display's white at any exposure. Lit: scene light, 1 is 203 nits
+    // @ge-tooltip Emission multiplier, 0 emits nothing. Unlit: 1 adds the display's white at any exposure, unless an Unlit material raises its Emissive Exposure Weight. Lit: scene light, 1 is 203 nits
     // @ge-range 0
     float32 EmissionIntensity = 0.0f;
 

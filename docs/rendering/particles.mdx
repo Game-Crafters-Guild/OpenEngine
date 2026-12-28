@@ -1,6 +1,6 @@
 ---
 title: Particles
-description: Particle emitters, the processor stacks they run, and the renderer that draws them, with previewing, sub-emitters, gameplay events, budgets, packaging, and limits.
+description: Particle emitters, the processor stacks they run, and the renderer that draws them, with previewing, targets, sub-emitters, gameplay events, budgets, packaging, and limits.
 ---
 
 A particle effect is three things on an entity: a **Particle Emitter** that decides when and how fast its particles simulate, the **processor stack** asset the emitter runs, which says what the particles do, and an optional **Particle Renderer** that says how they draw. Stacks are assets: one stack can drive any number of emitters, and editing it changes every emitter that runs it. This guide covers the components and the editor. The stack itself, its processors, and its file format are in [Particle processor stacks](particle-processor-stack.mdx).
@@ -14,9 +14,9 @@ A new emitter runs the default stack: particles launched upward in a cone, at a 
 
 :::note
 
-Without a Particle Renderer an emitter draws soft, procedural smoke puffs facing the camera, which is enough to see what a stack does. Add a Particle Renderer to choose the material, texture sheet, lighting, meshes, and trails. Switching the renderer off hides the particles. They keep simulating. Hundreds of overlapping puffs add up: the web seed project's smoke reads as a translucent gray plume with a mid-gray color (0.55), an opacity that peaks at 0.35 and thins as the column rises, and a size that grows along an S-curve, where full white at full opacity would draw an opaque white mass.
+Without a Particle Renderer an emitter draws soft, procedural smoke puffs facing the camera, which is enough to see what a stack does. Add a Particle Renderer to choose the material, texture sheet, lighting, meshes, and trails. Switching the renderer off hides the particles. They keep simulating. Hundreds of overlapping puffs add up: the web seed project's smoke uses a mid-gray color (0.55), an opacity that peaks at 0.35 and thins as the column rises, and a size that grows along an S-curve, where full white at full opacity would draw an opaque mass.
 
-In a scene with a day and a night, set the smoke's **Lighting** to **Lit**. Unlit smoke keeps the same brightness relative to the exposure in daylight and at night, so it does not follow the scene's light. At night it reads pale and glowing. Lit smoke takes the scene's light, as the ground and the sky do.
+An emitter without a Particle Renderer, or with an **Unlit** renderer, draws at constant brightness: a color of 1 draws as the display's white at whatever exposure the view has, in daylight and at night alike, so at night the built-in smoke reads pale and glowing. To make unlit particles follow the exposure, raise the weight in an Unlit material (see [Lighting](#lighting)). For smoke in a scene with a day and a night, set the renderer's **Lighting** to **Lit**: lit smoke takes the scene's light, as the ground and the sky do.
 
 :::
 
@@ -27,13 +27,14 @@ In a scene with a day and a night, set the smoke's **Lighting** to **Lit**. Unli
 | Stack | none | The processor stack asset the particles run. None runs the default stack. |
 | Emitting | on | Off stops new particles; the ones alive keep simulating until they die. |
 | Amount | 8 | The most particles alive at once, at most 4096. |
-| Prewarm Seconds | 0 | Seconds simulated before the effect is first shown, at most 60. The effect appears when its prewarm finishes, spread over the first frames so no frame stalls. |
+| Prewarm Seconds | 0 | Seconds simulated before the effect is first shown, at most 60. The effect appears when its prewarm finishes, spread over the first frames so no frame stalls. Emitters that prewarm together then take their simulation steps in different frames, so each can be up to one step ahead of this time. |
 | Simulation Speed | 1 | Multiplies the simulation clock; 0 freezes the effect. |
 | Dimension | World3D | World2D keeps particles on the emitter's XY plane. |
 | Local Space | off | On, particles move with the emitter; off, they stay where they were born. |
 | Ticks Per Second | 30 | Fixed simulation steps per second, up to 240. At 0 the simulation takes one bounded step per frame, which gives up determinism across frame rates. |
 | Interpolate | on | Draws particles between steps. Off shows each step as it lands: a stepped, hand-animated look. |
 | Seed | 0 | The effect's random sequence. 0 derives one from the entity, so copies differ; any other value makes every emitter with it identical. |
+| Targets | none | Four slots naming the entities that the stack's processors follow (see [Targets](#targets)). |
 | Sub-emitters | none | Four slots naming the emitters the stack's spawn rules send particles to (see below). |
 
 A fixed tick rate makes an effect deterministic: the same seed, stack, transforms, and tick sequence produce the same particles, whatever the frame rate. When a frame takes long the simulation runs at most eight ticks and drops the rest of the time, so a hitch slows the effect down rather than stalling the frame.
@@ -55,6 +56,38 @@ A game writes `Restart` and **Emitting** from C++ and from C#.
 ### Previewing
 
 The top of the emitter's inspector previews the effect in the Scene View: **Restart**, **Pause** (then **Play**), **Step** one tick, and **Preview Time**, which scrubs the effect to a time between 0 and 60 seconds and pauses it there. Scrubbing replays the effect at the emitter's current transform in small chunks over the next frames. It raises no collision events and sends nothing to sub-emitters. The card below the buttons shows the live particle count, the preview time, the simulation cost, and dropped time. The first preview action adds a **ParticlePlayback** component to the entity to carry these commands. It is runtime state and is not saved with the scene.
+
+### Targets
+
+The Attract, Orbit, and Collision processors can work around another entity: sparks fly into a hand, leaves turn around a staff, or a ward stops what touches it. The stack names one of four slots, **Target 1** to **Target 4**. The emitter's Targets section says which entity each slot is. [Anchors](particle-processor-stack.mdx#anchors) describes how a processor uses a slot, [Curves over a distance](particle-processor-stack.mdx#curves-over-a-distance) how a value changes near an entity, and [Recipes](particle-processor-stack.mdx#recipes) has complete effects.
+
+A target needs only a transform. While the slot is empty, or its entity is destroyed or switched off, the processors anchored to the slot do nothing, a distance to it counts as far away, and the other processors continue. The Targets section shows a card that names each such slot. Scene files keep the slots pointing at the entities they name.
+
+Particles follow a moving target in the same way at every frame rate. A target that moves more than the jump bound of the emitter in one frame, or that carries `TransformHistoryCut`, is at its new place for the whole frame. So is another entity that a game puts into the slot. A game sets a slot in the same way as any other field:
+
+:::::tabs
+::::tab[C++]
+
+```cpp title="Send the particles of an emitter to an entity"
+#include "Components/Rendering/Particles.h"
+
+void SendTo(ECS::World& world, ECS::EntityHandle emitter, ECS::EntityHandle hand)
+{
+    world.GetComponentForWrite<Components::ParticleEmitter3D>(emitter)->Targets[0].Entity = hand;
+}
+```
+
+::::
+::::tab[C#]
+
+```csharp title="Send the particles of an emitter to an entity"
+ParticleEmitter3D particles = ComponentType<ParticleEmitter3D>.Get(in world, emitter);
+particles.Targets[0].Entity = hand;
+ComponentType<ParticleEmitter3D>.Set(in world, emitter, in particles);
+```
+
+::::
+:::::
 
 ### Sub-emitters
 
@@ -80,13 +113,13 @@ Every live particle of the emitter runs its game-event rules for that name on th
 
 ### Collision events
 
-The stack's Collision processor bounces particles off a plane or off the physics world. To read the collisions in gameplay code, add **Particle Collision Events** (Add Component, Rendering) to the emitter, or to any one entity for every emitter that has none: its `ParticleCollisionEventsBuffer` holds the frame's first 64 contacts, each with the emitter, the particle, the position, normal, velocity, and whether the particle died. The position is a `WorldPosition`, exact at any distance from the world origin.
+The stack's Collision processor bounces particles off a plane, off the physics world, or off a sphere that can follow an entity. To read the collisions in gameplay code, add **Particle Collision Events** (Add Component, Rendering) to the emitter, or to any one entity for every emitter that has none: its `ParticleCollisionEventsBuffer` holds the frame's first 64 contacts, each with the emitter, the particle, the position, normal, velocity, and whether the particle died. The position is a `WorldPosition`, exact at any distance from the world origin.
 
 ## The renderer
 
-The Particle Renderer's inspector groups its fields by what they change and shows the six-way, emitter-scale and trail rows only when they apply.
+The Particle Renderer's inspector groups its fields by what they change and shows the **Sheet** row and the trail rows only when they apply.
 
-### Material and texture sheet
+### Material and texture
 
 **Material** is optional: a material asset whose properties, textures, and blend the particles use. Its base color multiplies the particle color. The particle shaders and the lighting mode always come from the renderer. The material's own surface shader or graph is not used. The blend comes from the material's **Blend** row under **Render State** in the material inspector, which the `.material` file stores as its `blend` block (see [Blend](material-properties-and-emission.mdx#blend) and [Flames](#flames)). Without a `blend` block, particles blend by straight alpha. Without a material, particles use a neutral material in which the particle color alone sets the color. **Texture** is an RGBA atlas whose cells count left to right, then top to bottom. Every sample stays half a texel inside its cell. Leave gutters between cells if the atlas is viewed small enough to reach lower mip levels.
 
@@ -97,7 +130,7 @@ The Particle Renderer's inspector groups its fields by what they change and show
 | Frame Rate | Playback rate in frames per second. At 0 the sheet plays once over each particle's life. The simulation speed also scales it; a stack can vary it per particle with the Animation Speed and Animation Offset attributes. |
 | Start Frame | The first cell, fractional when blending. |
 | Loop | Loop when playing at a frame rate. |
-| Blend Frames | Crossfade between neighboring cells, including the last-to-first seam when looping. Turn it off for hand-drawn frames that must not blur into each other. |
+| Blend Frames | Crossfade between neighboring cells, including the last-to-first seam when looping. Where the blend multiplies the color by alpha, the color under a cell's transparent parts does not enter the crossfade. Turn it off for hand-drawn frames that must not blur into each other. |
 
 A flame sheet of 16 cells in 4 columns and 4 rows saves as these lines in a scene:
 
@@ -113,17 +146,11 @@ Cells 0 to 3 are the top row, and cell 15 is the bottom-right cell. With **Frame
 
 ### Lighting
 
-**Unlit** draws the authored color relative to the camera's exposure: a color of 1 draws as the display's white at whatever exposure the view has, so unlit smoke authored gray reads gray in daylight and at night alike. **Lit** lights particles as a uniform volume from the scene's lights and environment: directional, point, spot, and area lights, their shadows, and the ambient probe. There is no flat-surface cosine or specular highlight. **SixWay** lights them from six baked directional response maps, which gives smoke and fire volume under moving lights. Assign **Six Way Map A** and **Six Way Map B** and pick how they pack the six directions:
+**Lighting** has two values. **Unlit** takes no light from the scene: a color of 1 draws as the display's white at whatever exposure the view has, so unlit smoke authored gray reads gray in daylight and at night alike. An Unlit material's **Emissive Exposure Weight** sets how far the particle follows the exposure, as it does for a standard surface's emission (see [Emissive exposure weight](material-properties-and-emission.mdx#emissive-exposure-weight)). At 0, the default for unlit particles, the brightness on screen is constant. At 1 the color is scene light, where 1 is the engine's reference white of 203 nits, and it brightens and darkens with the exposure like every light. **Lit** lights particles from the scene's lights and environment: directional, point, spot, and area lights, their shadows, and the ambient light. The ambient light is the ambient probe times the sky's ambient tints, plus the floor of an Ambient Light component, as on an opaque surface. At night the floor lifts lit smoke as it lifts the ground below it. There is no flat-surface cosine or specular highlight.
 
-| Six Way Layout | Map A | Map B | Opacity | Emission mask |
-|---|---|---|---|---|
-| SignedAxes | +X, +Y, +Z | −X, −Y, −Z | Texture alpha | Emission Texture |
-| RightTopBackRgba | right, top, back, opacity | left, bottom, front, emission | Map A alpha | Map B alpha |
-| TopLeftRightBottomBackFront | top, left, right | bottom, back, front | Texture alpha | Emission Texture |
+A **Lit** particle with no [Particle Sheet](#particle-sheet), or with a sheet whose light maps are missing, is lit the same from every side, as a uniform volume. The inspector shows the **Sheet** row under **Lighting** when you choose **Lit**, in the **Material and Texture** section, and says so in one notice under it. Assign a sheet with light maps to light the particle from each side, so smoke and fire show volume under moving lights.
 
-Directions are in the sprite's own basis: right, up, and toward the camera as front. Import the maps as linear data unless the pack says otherwise. The renderer samples the color space the texture asset declares. The maps play on the same grid and frame as the texture sheet. **Six Way Contrast** raises the response to a power, which firms up maps baked with a soft response; 1 keeps them as baked. Until both maps are assigned the particles light as **Lit**, and the inspector says so.
-
-**Emission Color** and **Emission Intensity** make the particles glow with their own light, which shows with scene lights off but does not light other objects. An intensity of 0 emits nothing. On **Unlit** particles the emission is relative to the exposure like the color: an intensity of 1 adds the display's white. On **Lit** and **SixWay** particles it is scene light, where 1 is the engine's reference white of 203 nits, so a glow meant to show in daylight needs an intensity in the hundreds. Without an emission texture the whole particle glows. **Emission Texture** says where it glows: an RGB emissive atlas played with the sheet (for fire inside smoke), which replaces map B's emission alpha when the RGBA layout is used. To light the scene, add a Light, or give the stack a Light processor (see [Flames](#flames)). The renderer reads its fields every frame, so a change in play or from game code applies without a restart.
+**Emission Color** and **Emission Intensity** make the particles glow with their own light, which shows with scene lights off but does not light other objects. An intensity of 0 emits nothing. On an **Unlit** particle an intensity of 1 adds the display's white at every exposure. On a **Lit** particle the emission is scene light: an intensity of 1 is the engine's reference white of 203 nits, so a glow meant to show in daylight needs an intensity in the hundreds. The material's **Emissive Exposure Weight** changes how far the emission follows the exposure in both lighting modes. Without an emission texture the whole particle glows. **Emission Texture** says where it glows: an RGB emissive atlas played with the sheet (for fire inside smoke), which replaces light map B's emission alpha when the sheet's light map channels are Right Top Back RGBA. To light the scene, add a Light, or give the stack a Light processor (see [Flames](#flames)). The renderer reads its fields every frame, so a change in play or from game code applies without a restart.
 
 A scene saves the two fields as these lines:
 
@@ -135,11 +162,67 @@ ParticleRenderer.EmissionIntensity = 4
 
 **Emission Color** takes four numbers in parentheses: red, green, blue, and a fourth value that also multiplies the emission. A line in another form, for example with three numbers, does not load. The field then keeps its default of `(1, 1, 1, 1)`, and the scene's load report gives the reason `expected (x, y, z, w)`.
 
-A particle material does not read the material key `emissiveExposureWeight` (see [Emissive exposure weight](material-properties-and-emission.mdx#emissive-exposure-weight)). Choose the lighting mode instead. **Unlit** emission keeps its brightness at every exposure, as a weight of 0 does. **Lit** and **SixWay** emission follows the exposure, as a weight of 1 does.
+The exposure weight is the material key `emissiveExposureWeight` (the material inspector's **Emissive Exposure Weight**, 0 to 1), the same key that a standard surface reads. It is a value of the material asset that the renderer's **Material** names, not a field of the Particle Renderer: every renderer that draws with one material takes its weight, and a renderer that must keep its own weight draws with its own material. A renderer without a material draws with the built-in material (the procedural smoke, or the renderer's **Texture**): **Unlit**, at constant brightness (weight 0); **Lit**, at weight 1.
+
+- On **Unlit** particles the weight applies to the color and the emission. They read it only from a material whose **Lighting Model** is **Unlit**, and take 0 when that material sets no weight. With a material of another lighting model they stay at 0.
+- On **Lit** particles the weight applies to the emission only. They read it from any material, and take 1 when the material sets no weight.
+
+An unlit effect that must brighten and darken with the scene's exposure, as a real light does, sets the weight to 1 in an Unlit material. A color of 1 is then 203 nits, which a daylight exposure shows dark and a night exposure shows white:
+
+```json title="An unlit particle material that follows the exposure"
+"lightingModel": "Unlit",
+"properties": { "emissiveExposureWeight": 1 }
+```
+
+### Particle Sheet
+
+A Particle Sheet (`.particlesheet`) is an asset that a **Lit** renderer takes its cells and its light from. It holds an optional color texture, two light maps, the light map channels, the contrast, and the grid (columns, rows, and frame count). Assign it in the renderer's **Sheet** row, in the **Material and Texture** section. While a sheet is assigned, its color texture and grid replace the renderer's **Texture**, **Columns**, **Rows**, and **Frame Count**, and the inspector hides those rows. **Frame Rate**, **Start Frame**, **Loop**, and **Blend Frames** stay on the renderer. An **Unlit** renderer does not read the sheet.
+
+A sheet without a color texture keeps the particle's material texture, or the procedural shape when the material has none. With the Right Top Back RGBA layout, the particle takes its shape from light map A's opacity instead. A Lit particle does not draw while its sheet loads.
+
+To make one, select two textures (the light maps) or three (a color texture and the two light maps) in the Assets panel, right-click them, and choose **Create > Particle Sheet from Textures**. The editor writes the sheet next to the first texture. It finds the color texture, the light maps and their channels from the textures' names and from whether they use alpha. Three textures need names that tell both light maps; otherwise the editor makes no sheet, and the log says why. When the names and the alpha fit no channel layout, the sheet takes Signed Axes and the log says so; pick the layout in the sheet's **Light Map Channels** list. The new sheet plays one cell: set its **Columns**, **Rows**, and **Frame Count** to the grid of the textures.
+
+The sheet's inspector edits the textures, the **Light Map Channels**, the **Contrast**, and the grid. Each edit is one undo step that rewrites the file.
+
+The light maps hold the light that reaches each of six directions. The **Light Map Channels** list names each layout by the channels of light maps A and B:
+
+| Light Map Channels | Light map A | Light map B | Opacity | Emission mask |
+|---|---|---|---|---|
+| Signed Axes: A right, top, front; B left, bottom, back | +X, +Y, +Z | −X, −Y, −Z | Color texture alpha | Emission Texture |
+| Right Top Back RGBA: A right, top, back, opacity; B left, bottom, front, emission | right, top, back, opacity | left, bottom, front, emission | Light map A alpha | Light map B alpha |
+| Top Left Right / Bottom Back Front: A top, left, right; B bottom, back, front | top, left, right | bottom, back, front | Color texture alpha | Emission Texture |
+
+Names that tell the layout: `pos` and `neg` for Signed Axes, `RTBA` and `LBFE` for Right Top Back RGBA, `TLR` and `BBF` for Top Left Right / Bottom Back Front. Without such names, light map A with alpha reads as Right Top Back RGBA, and two maps without alpha read as Signed Axes. Top Left Right / Bottom Back Front stores no alpha, so only its names tell it; otherwise pick it in the list.
+
+Directions are in the sprite's own basis: right, up, and toward the camera as front. A sprite seen from behind, such as a **WorldOriented** or **Horizontal** sprite, swaps its front and back responses, so the side toward the viewer reads the front response; right and up stay where they are in the world. **FaceCamera**, **FaceCameraPosition**, and **FaceCameraYAlongVelocity** sprites and trails never show their back. The light maps are data, not color: the renderer reads their stored values as they are. A light map whose **Color Space** is set to sRGB still reads as data, and the Editor warns about it once in the Log; set its **Color Space** to Linear to clear the warning. Store them as linear values; a map stored with an sRGB transfer reads too dark. The light maps play on the same grid and frame as the color texture. **Contrast** raises the response to a power, which firms up maps baked with a soft response; 1 keeps them as baked.
+
+The file is JSON. It names each texture by its asset path or by its GUID, so a script can write a sheet and the scene lines that use it before the textures have GUIDs. `color` names the optional color texture. `packing` holds the light map channels: `SignedAxes`, `RightTopBackRgba`, or `TopLeftRightBottomBackFront`. A `frameCount` of 0 plays every cell:
+
+```json title="Smoke.particlesheet"
+{
+  "source": "Imported",
+  "contrast": 1.0,
+  "imported": {
+    "lightMapA": "Smoke/Smoke_RTBA.png",
+    "lightMapB": "Smoke/Smoke_LBFE.png",
+    "packing": "RightTopBackRgba",
+    "columns": 8,
+    "rows": 8,
+    "frameCount": 64
+  }
+}
+```
+
+```ini title="A lit renderer that uses the sheet"
+ParticleRenderer.Lighting = Lit
+ParticleRenderer.Sheet = [path="Smoke/Smoke.particlesheet"]
+```
+
+The editor also writes `engineVersion`, the version of the engine that saved the sheet. A sheet whose `source` this engine does not know does not load, and the log names the engine version it needs.
 
 ### Flames
 
-A flame must stay brighter than the surfaces its fire lights, at every exposure. Its blend sets what it does to the pixels behind it, and its lighting mode sets what its brightness is relative to.
+A flame must stay brighter than the surfaces its fire lights, at every exposure. Its blend sets what it does to the pixels behind it, and its lighting mode and its material's **Emissive Exposure Weight** set how its brightness follows the exposure.
 
 - **Blend it additively.** Under the default straight-alpha blend, a flame covers what is behind it by its opacity. A flame that is dimmer than the surface behind it then draws as a darker smudge. An additive blend only adds light, so the flame never draws darker than what is behind it. `SrcAlpha` with `One` adds the flame's color times its opacity, so the transparent parts of the particle add nothing. The blend applies in every lighting mode. Set **Blend** to **Additive** under **Render State** in the material's inspector. In the material's `.material` file, that is this block:
 
@@ -147,7 +230,7 @@ A flame must stay brighter than the surfaces its fire lights, at every exposure.
 "blend": { "srcColor": "SrcAlpha", "dstColor": "One" }
 ```
 
-- **Draw it Unlit.** An unlit color is relative to the exposure: a color of 1 adds the exposure's white, in daylight and at night alike. An unlit additive flame therefore adds the same brightness at every exposure. Overlapping particles add up, so start with a low color and opacity and raise them by eye.
+- **Draw it Unlit.** At the default exposure weight of 0 a color of 1 adds the display's white, in daylight and at night alike, so an unlit additive flame adds the same brightness at every exposure. Overlapping particles add up, so start with a low color and opacity and raise them by eye.
 - **Light the surroundings with a Light.** One Light component near the fire, in lumens, gives a steady light that can cast shadows. The stack's Light processor makes each particle a point light, which suits sparks and embers. Its lights cast no shadows, at most 64 draw in a frame across the world, and their sum changes with the particle count. Its **Intensity** is the engine's light unit, where 1 is 203 candela (about 2,550 lumens for a point light), and the particle's color multiplies it.
 
 :::steps
@@ -173,18 +256,20 @@ With the default **Falloff** of the Light, **Physical / Inverse Square**, the sh
 
 Nothing on the screen is brighter than the display's white. If the exposure makes the ground near the fire white, a scene-light flame on it shows white too. The Lights meter does not count point lights, so at night it can expose for the moonlit ground and clip the ground near a fire. See [The two meters](exposure.mdx#the-two-meters).
 
-For smoke, use **Lit** lighting and the default straight-alpha blend, with a gray color below 1 and an opacity well below 1. For fire inside smoke, use **SixWay** with an **Emission Texture**, or two emitters: lit smoke and an unlit additive flame.
+For smoke, use **Lit** lighting and the default straight-alpha blend, with a gray color below 1 and an opacity well below 1. For fire inside smoke, use **Lit** with a [Particle Sheet](#particle-sheet) and an **Emission Texture**, or two emitters: lit smoke and an unlit additive flame.
 
 ### Small bright particles
 
-A spark is a particle of a few centimeters that must show against a bright or a dark scene. Its lighting mode sets what its brightness is relative to:
+A spark is a particle of a few centimeters that must show against a bright or a dark scene. Its lighting mode and its material's **Emissive Exposure Weight** set how its brightness follows the exposure:
 
-- **Unlit**: the color and the emission are relative to the view's exposure (see [Lighting](#lighting)). An unlit spark adds the same brightness at every exposure.
-- **Lit**: the emission is scene light (see [Lighting](#lighting)). The exposure scales it, so the same spark draws dimmer under a daylight exposure than under a night exposure.
+- **Unlit**: at the default weight of 0 the spark adds the same brightness at every exposure. A higher weight in an Unlit material makes its color and emission follow the exposure (see [Lighting](#lighting)).
+- **Lit**: the emission is scene light (see [Lighting](#lighting)). At the default weight of 1 the exposure scales it, so the same spark draws dimmer under a daylight exposure than under a night exposure.
 
 For a spark that must read by day and by night, use **Unlit** lighting and an additive material, as for a [flame](#flames). Set its brightness with the particle color and opacity, or with **Emission Intensity**.
 
-The renderer does not grow a particle to a minimum size on screen. A spark far from the camera can cover one pixel or less. In the engine's ForwardPlus render pipeline, temporal anti-aliasing (TAA) runs after the particles draw. Where TAA cannot show that a pixel is still, it weights each sample by `1 / (1 + L)`, where L is the sample's scene-linear luminance (1 is 203 nits), so a sample much brighter than the pixel's history gets a small share. A spark of one or two pixels can then draw much fainter than its emission, and past a point a higher emission adds little. To see whether TAA dims a spark, compare it with anti-aliasing set to **Off**. A game sets the anti-aliasing mode in the project's **Anti-Aliasing and Render Scale** settings, on each camera, and in the [player settings](../scripting/player-settings.mdx#the-rows).
+A spark far from the camera can be narrower than one pixel. The renderer draws such a particle one pixel wide and scales its light by its true area, so it covers a pixel on every frame and adds the light of its true size. Particles keep their light when narrower than a pixel with the default straight-alpha blend (source **SrcAlpha**, destination **OneMinusSrcAlpha**), an additive blend (source **SrcAlpha** or **One**, destination **One**) and a premultiplied blend (source **One**, destination **OneMinusSrcAlpha**). A particle with any other blend, such as a multiply, draws at its true size and can miss every pixel on a frame.
+
+In the engine's ForwardPlus render pipeline, temporal anti-aliasing (TAA) runs after the particles draw. The particles record the light that they add to each pixel, and TAA works out which share of the pixel's light that is. Where a particle adds light to a pixel, TAA takes that light from the current frame, so a moving spark keeps most of its light. Under TAA a spark of one or two pixels twinkles more than under MSAA, and a spark narrower than a pixel draws as a fainter, softer dot. To see how TAA changes a spark, compare it with anti-aliasing set to **MSAA**. A game sets the anti-aliasing mode in the project's **Anti-Aliasing and Render Scale** settings, on each camera, and in the [player settings](../scripting/player-settings.mdx#the-rows).
 
 ### Orientation and order
 
@@ -192,7 +277,7 @@ The renderer does not grow a particle to a minimum size on screen. A spark far f
 |---|---|
 | FaceCameraPosition (default) | Faces the camera's position rather than its plane, so particles near the screen edges turn toward the viewer. A particle close to the camera covers the part of the view it fills, not the whole width a quad parallel to the camera plane spreads over at a wide field of view: with the camera inside a smoke column this draws about 40 % fewer fragments. |
 | FaceCamera | Faces the camera plane. |
-| WorldOriented | Keeps the emitter's plane; rotate the entity to orient it. Six-way lighting keeps its signed axes from behind. |
+| WorldOriented | Keeps the emitter's plane; rotate the entity to orient it. Seen from behind, a Particle Sheet's light maps swap the front and back responses: the side toward the viewer reads the front one. |
 | LockedToEmitterUp | Turns toward the camera around the emitter's up axis, like a tree sprite. |
 | Horizontal | Lies flat, facing up. |
 | YAlongVelocity | Its up axis follows the velocity in 3D. |
@@ -217,6 +302,8 @@ Assign up to four models to **Meshes** to draw each particle as those meshes (th
 
 When the stack has a Trail processor, the renderer draws each particle's recorded path as a ribbon facing the camera. **Trail Only** hides the particles and keeps the ribbons (tracers, streaks). **Trail Inherit Color** tints a trail with its particle's color instead of white. **Trail Size Affects Width** makes the width follow the particle's size. **Trail Fade Over Length** fades toward both ends rather than over the points' age. **Trail Width Min** and **Max** pick a width multiplier once per trail, **Trail Alpha Peak** is the opacity at its most opaque point, and **Trail Texture Tile** repeats the texture by distance traveled (**Trail Texture Scale U**, **V**) instead of stretching it over the trail.
 
+A trail is only as long as its **Points** allow. Without **Point Spacing** it gets one point in each tick, so it covers at most **Points** less one, divided by **Ticks Per Second**: 16 points at 30 ticks cover half a second. With **Point Spacing** it covers about that distance times **Points**. When the points run out before the **Trail Lifetime** ends, the trail fades out over the points that it has. For a longer trail, raise **Points** or set **Point Spacing**.
+
 ### Visibility
 
 **Render Layers** chooses the views that draw the particles, as for meshes. A scene saves it as layer numbers in brackets, for example `ParticleRenderer.RenderLayers = [0, 2]`. **Thinning Start** and **Thinning End** hide a growing share of the particles between the two distances from the camera in meters, the same particles every frame, and all of them beyond the end. An end distance of 0 turns thinning off, and the inspector says so. Culling and thinning never pause the simulation.
@@ -227,18 +314,22 @@ A second fade applies to every particle fragment, of sprites, meshes and trails 
 
 ## Budgets
 
-An emitter simulates at most its Amount, up to 4096 live particles. A world simulates at most 65,536 by default. Add a **Particle World Settings** component to set a lower **Max Particles** (the lowest wins when there are several). Emitters take their share in entity order, so the same scene always spends its budget the same way. The simulation runs on the CPU, one emitter after another, in the frame's extraction phase. It needs a world transform but no camera or graphics device, so it runs in headless worlds and tests too.
+An emitter simulates at most its Amount, up to 4096 live particles. A world simulates at most 65,536 by default. Add a **Particle World Settings** component to set a lower **Max Particles** (the lowest wins when there are several). Emitters take their share in entity order, so the same scene always spends its budget the same way. The simulation runs on the CPU, in the frame's extraction phase. The emitters simulate on the job workers, several at the same time, and the result does not depend on the number of workers. The main thread prepares the draws of the scene's meshes during that time, and then it takes the emitters that no worker started. When the Amounts of all emitters add up to more than **Max Particles**, one worker simulates the emitters one after another, because the share of each depends on the ones before it. The simulation needs a world transform but no camera or graphics device, so it runs in headless worlds and tests too.
+
+An emitter with no live particle and no emission due costs no simulation step and no draw work: one with **Emitting** off, one whose bursts have all fired and whose particles have died, or one whose rate is 0. Its clock still moves, so a burst fires at its time. A change of its stack, **Emitting** switched on, or a restart wakes it in the same update; particles that another emitter spawns into it wake it in the next update. An emitter whose particles do not change, at a **Simulation Speed** of 0 or paused, draws the particles it built in an earlier frame and does not build them again.
 
 ## Packaging
 
 Stacks are written as JSON in the project so they diff and merge. When a game is built, the build cooks every stack it packages into a compact binary form the Player reads without parsing JSON. A stack that fails to cook fails the build with its path and the reason. Nothing needs setting up.
 
-A browser has no shader compiler, so a web export cooks the particle shader programs ahead of time: for each kind of particle material (lighting mode, six-way layout, texture sheet, and emission texture), the programs the render pipeline draws particles with. Those are the keywords of the pipeline's **Transmissive** node that particles take (ForwardPlus and Shadows, with or without IBL), on a sprite or on a mesh with or without tangents. The engine's own pipelines are covered. A project pipeline whose Transmissive node has other keywords, or a mesh particle whose mesh brings vertex colors, extra UV sets, or skinning, has no cooked program on the web. The emitter then does not draw, and the browser console reports "no cooked program" with the material's name and its defines. To fix it, give the Transmissive node ForwardPlus, Instanced, and Shadows (IBL optional), and use meshes without those extra streams.
+A browser has no shader compiler, so a web export cooks the particle shader programs ahead of time: for each kind of particle material (lighting mode, Particle Sheet light map channels, texture sheet, and emission texture), the programs the render pipeline draws particles with. Those are the keywords of the pipeline's **Transmissive** node that particles take (ForwardPlus and Shadows, with or without IBL), on a sprite or on a mesh with or without tangents. The engine's own pipelines are covered. A project pipeline whose Transmissive node has other keywords, or a mesh particle whose mesh brings vertex colors, extra UV sets, or skinning, has no cooked program on the web. The emitter then does not draw, and the browser console reports "no cooked program" with the material's name and its defines. To fix it, give the Transmissive node ForwardPlus, Instanced, and Shadows (IBL optional), and use meshes without those extra streams.
 
 ## Limits
 
 - **CPU simulation.** Particles simulate on the CPU. There is no GPU simulation path.
 - **Tick-aligned timing.** Processor intervals and age triggers take effect at simulation ticks, so at 30 ticks per second an interval starts within a thirtieth of a second of its time.
 - **Physics collisions** sweep a ray extended by the particle's radius rather than a sphere, and can miss glancing contacts. Without a physics world they find nothing.
+- **The sphere of Collision** can move, and stops each particle on its way. Between two ticks it goes in a straight line, also when its entity turns. A particle that it meets slides along its surface, so one beside its middle stays behind. The sphere gives the particles no speed.
+- **Speed on the sphere.** A particle that a force holds against the sphere loses speed as it slides, also with **Damping** at 0, and more at a low tick rate. **Damping** applies at each tick of contact, as it does on the plane. With **Damping** at 1 and **Bounce** at 0, a particle settles where the sphere met it, and a sphere that moves on goes through it.
 - **Particle lights** are capped at 64 per frame across the world.
 - **No self-shadowing.** Particles receive scene shadows but cast none.

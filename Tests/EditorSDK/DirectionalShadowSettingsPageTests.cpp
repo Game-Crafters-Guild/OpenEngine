@@ -23,10 +23,10 @@ TEST(DirectionalShadowSettingsPageTests, DescribesRenderingSectionThroughSharedF
 
     const auto& dropdown =
         std::get<ed::SettingsFieldDescriptor::DropdownField>(resolution.Control);
-    EXPECT_EQ(dropdown.DefaultValue, "2048 (Default)");
+    EXPECT_EQ(dropdown.DefaultValue, "4096 (Default)");
     EXPECT_EQ(dropdown.Options,
-              (std::vector<std::string>{"1024 (Performance)", "2048 (Default)",
-                                        "4096 (High)", "8192 (Ultra)"}));
+              (std::vector<std::string>{"1024 (Performance)", "2048 (Less Memory)",
+                                        "4096 (Default)", "8192 (Ultra)"}));
     EXPECT_TRUE(static_cast<bool>(dropdown.Get));
     EXPECT_TRUE(static_cast<bool>(dropdown.Set));
 }

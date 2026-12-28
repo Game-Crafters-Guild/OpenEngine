@@ -73,14 +73,6 @@ bool CBTInstance::Initialize(IDevice& device, const CBTKernelSet& kernelSet, uin
     m_PoolSize = poolSize;
     if (!m_Resources.Initialize(device, kernelSet, poolSize))
         return false;
-    m_DataBarriers.reserve(kCBTBindingCount - 1u);
-    for (uint32_t i = 0; i < kCBTBindingCount; ++i)
-    {
-        if (static_cast<CBTBinding>(i) != CBTBinding::IndirectDispatch)
-            m_DataBarriers.push_back(ResourceBarrier::CreateBufferBarrier(
-                m_Resources.GetBuffer(static_cast<CBTBinding>(i)),
-                ResourceState::UnorderedAccess, ResourceState::UnorderedAccess));
-    }
     m_Ready = true;
     return true;
 }
@@ -98,7 +90,6 @@ void CBTInstance::Shutdown()
     m_RootCount = kRootHalfedgeCount;
     m_DrawResourcesInitialized = false;
     m_VerticesInitialized = false;
-    m_DataBarriers.clear();
 }
 
 void CBTInstance::ReprovisionAfterDeviceRebuild()
@@ -114,7 +105,6 @@ void CBTInstance::ReprovisionAfterDeviceRebuild()
     m_RootCount = kRootHalfedgeCount;
     m_DrawResourcesInitialized = false;
     m_VerticesInitialized = false;
-    m_DataBarriers.clear();
 }
 
 bool CBTInstance::InitializeRoots(uint32_t domainMode)
@@ -340,7 +330,8 @@ void CBTInstance::DispatchDirect(CommandList& cl, CBTKernel kernel, const CBTPus
 void CBTInstance::DispatchIndirectKernel(CommandList& cl, CBTKernel kernel,
                                          const CBTPushConstants& pc, uint32_t dispatchSlot)
 {
-    EnsureDispatchIndirect(cl);
+    if (!m_DispatchInIndirectState)
+        PublishDispatch(cl, ResourceState::IndirectArgs);
     PipelineHandle pipe = m_KernelSet->GetPipeline(kernel);
     cl.SetPipeline(pipe);
     cl.BindDescriptorSet(0, m_Resources.GetDescriptorSet(pc.FrameIndex, static_cast<uint32_t>(kernel)), pipe);
@@ -355,34 +346,29 @@ void CBTInstance::PrepareIndirect(CommandList& cl, CBTPushConstants pc, uint32_t
     pc.PassIndex = counterSlot;
     DispatchDirect(cl, CBTKernel::PrepareIndirect, pc, 1);
     // The PrepareIndirect write to the dispatch buffer is ordered against the
-    // following indirect fetch by EnsureDispatchIndirect's UAV->IndirectArgs
+    // following indirect fetch by the UAV->IndirectArgs
     // barrier, so no data barrier is needed here.
 }
 
 void CBTInstance::RecordDataBarrier(CommandList& cl)
 {
-    // UAV->UAV buffer barriers for every buffer except the indirect-dispatch
-    // args (whose UAV<->IndirectArgs transitions are tracked separately). Derives
-    // COMPUTE-write -> COMPUTE-read/write masks in the backend — the proven F1
-    // buffer-barrier path, batched into one pipeline barrier.
-    // Handles and barrier states are stable for the lifetime of these resources. Reuse the batch
-    // instead of allocating and rebuilding it at every dependency in every frame.
-    cl.BarrierBatch(m_DataBarriers);
+    // One barrier covers the storage buffers. The indirect dispatch arguments have separate
+    // transitions. CBTResources rebuilds the batch when a buffer changes.
+    cl.BarrierBatch(m_Resources.GetDataBarriers());
 }
 
-void CBTInstance::RecordReduce(CommandList& cl, const CBTPushConstants& pc)
+void CBTInstance::RecordReduce(CommandList& cl, const CBTPushConstants& pc, ResourceState nextDispatchUse)
 {
-    // Rebuild the OCBT sum tree from the occupancy bitfield: packed-popcount
-    // prepass -> unpack leaves and sum each workgroup's block up to level 11 ->
-    // single-workgroup up-sweep to the root. Root == live count.
-    DispatchDirect(cl, CBTKernel::ReducePrePass, pc,
-                   CeilDiv(CBTLeafPackedWords(m_PoolSize), kComputeWorkgroupSize));
-    RecordDataBarrier(cl);
+    // Count the occupancy bits and build the lower levels. The second
+    // dispatch consumes their sums after the storage barrier.
     DispatchDirect(cl, CBTKernel::ReduceFirstPass, pc,
                    CeilDiv(CBTLeafNodeCount(m_PoolSize), kComputeWorkgroupSize));
     RecordDataBarrier(cl);
     DispatchDirect(cl, CBTKernel::ReduceSecondPass, pc, 1);
     RecordDataBarrier(cl);
+    // Indexation consumes slot 0 indirectly. Setup and region reseeding instead
+    // overwrite it from a compute kernel without an intervening indirect fetch.
+    PublishDispatch(cl, nextDispatchUse);
 }
 
 void CBTInstance::EnsureDispatchUAV(CommandList& cl)
@@ -396,15 +382,11 @@ void CBTInstance::EnsureDispatchUAV(CommandList& cl)
     }
 }
 
-void CBTInstance::EnsureDispatchIndirect(CommandList& cl)
+void CBTInstance::PublishDispatch(CommandList& cl, ResourceState nextUse)
 {
-    if (!m_DispatchInIndirectState)
-    {
-        cl.Barrier(ResourceBarrier::CreateBufferBarrier(
-            m_Resources.GetBuffer(CBTBinding::IndirectDispatch),
-            ResourceState::UnorderedAccess, ResourceState::IndirectArgs));
-        m_DispatchInIndirectState = true;
-    }
+    cl.Barrier(ResourceBarrier::CreateBufferBarrier(m_Resources.GetBuffer(CBTBinding::IndirectDispatch),
+                                                    ResourceState::UnorderedAccess, nextUse));
+    m_DispatchInIndirectState = nextUse == ResourceState::IndirectArgs;
 }
 
 bool CBTInstance::RefreshTerrainSources()
@@ -450,8 +432,7 @@ void CBTInstance::RegionFreeToBase(uint32_t freeSetMask)
     if (!cl)
         return;
     cl->Begin();
-    // The prior update may have left the dispatch buffer in IndirectArgs; the reduces below dispatch
-    // direct, so it is untouched, but keep the state machine consistent for a following update.
+    // The prior update may have left the dispatch buffer in IndirectArgs. Reduction writes slot 0.
     EnsureDispatchUAV(*cl);
     // Order CLEAR's whole-pool writes after the prior frames' UnorderedAccess writes to the same
     // buffers (the InitializeRoots discipline): a pipeline barrier's first synchronization scope
@@ -464,7 +445,7 @@ void CBTInstance::RegionFreeToBase(uint32_t freeSetMask)
     RecordDataBarrier(*cl);
 
     // 2. Rebuild the sum tree so SEED's free-slot decode sees the freed slots (the reference
-    //    Allocate reads a fresh sum-tree snapshot). Same three-kernel reduce as the frame tail.
+    //    Allocate reads a fresh sum-tree snapshot). Same reduction as the frame tail.
     cl->SetMarker("CBT.RegionFreeReduce1");
     RecordReduce(*cl, pc);
 
@@ -552,13 +533,6 @@ void CBTInstance::RecordUpdate(CommandList& cl, const CBTClassifyDesc& classify,
     pc.Settle = classify.Settle;
     pc.Census = classify.Census;
     pc.BehindEye = static_cast<uint32_t>(classify.BehindEye);
-
-    // Indexation and Validate still scan the whole pool (Indexation IS the pointer-cache
-    // that rebuilds the live compact stream every frame; Validate's zombie check must see the
-    // free slots too). Classify and VertexEval dispatch INDIRECT over the live count instead
-    // (arc slice S3 pool-scaling): the idle cost of those two no longer grows with the pool, so
-    // a bigger pool with the same live set keeps today's quiescent floor.
-    const uint32_t poolGroups = CeilDiv(m_PoolSize, kComputeWorkgroupSize);
 
     // The prior frame ended with the dispatch buffer in IndirectArgs (VertexEval's indirect
     // fetch); Reset writes slot 0 (the live-count dispatch for Classify), so transition it back
@@ -669,7 +643,8 @@ void CBTInstance::RecordUpdate(CommandList& cl, const CBTClassifyDesc& classify,
     // 5. Reduce: rebuild the sum tree so the NEXT frame's Reset (FreeCount) and
     //    Allocate (free-slot decode) see the post-update occupancy.
     cl.SetMarker("CBT.Reduce");
-    RecordReduce(cl, pc);
+    EnsureDispatchUAV(cl);
+    RecordReduce(cl, pc, ResourceState::IndirectArgs);
 
     // 6. Indexation FIRST (moved ahead of VertexEval for the S3 pool-scaling slice): it is the
     //    pointer-cache pass — it bins every live bisector into the compact IndicesAll stream (plus
@@ -681,14 +656,13 @@ void CBTInstance::RecordUpdate(CommandList& cl, const CBTClassifyDesc& classify,
     //    and thus reached by VertexEval — the C3 focus-hole invariant (new/deep bisectors get correct
     //    corners before the draw and before next frame's Classify) is preserved.
     cl.SetMarker("CBT.Indexation");
-    DispatchDirect(cl, CBTKernel::BisectorIndexation, pc, poolGroups);
+    // The final reduction set slot 0 to cover every slot through the last occupied block.
+    DispatchIndirectKernel(cl, CBTKernel::BisectorIndexation, pc, kDispatchSlotStage);
     RecordDataBarrier(cl);
     cl.SetMarker("CBT.FinalizeIndirect");
-    // PrepareBisectorIndirect clamps the draw records to bounded, well-formed
-    // VkDrawIndexedIndirectCommands (indexCount <= 3*pool, instanceCount == 1 — a racy/corrupt
-    // count can't walk billions of vertex invocations and TDR) AND rewrites dispatch slot 0 to
-    // ceil(thisFrameLive/64) for the VertexEval dispatch below. Transition the dispatch buffer
-    // back to UAV first (a split/merge indirect dispatch left it in IndirectArgs).
+    // Return the dispatch buffer to UAV after Indexation reads it. PrepareBisectorIndirect
+    // bounds each draw to the index buffer and writes the live and modified workgroup
+    // counts for VertexEval to dispatch slots 0 and 2.
     EnsureDispatchUAV(cl);
     DispatchDirect(cl, CBTKernel::PrepareBisectorIndirect, pc, 1);
     RecordDataBarrier(cl);
@@ -710,13 +684,11 @@ void CBTInstance::RecordUpdate(CommandList& cl, const CBTClassifyDesc& classify,
 
     // 8. Validate — whole-pool debug invariants (link reciprocity / budget / zombie, plus the
     //    coverage half of the compact-stream invariant now that Indexation has rebuilt it). It
-    //    scans the FREE slots too (the zombie check), so it cannot ride the live compact stream; skipping it
-    //    in ship is what keeps the update's one remaining pool-linear per-frame kernel (besides the
-    //    Indexation compaction) out of the idle floor at a bumped pool size. Tests keep it on.
+    //    scans the free tail too, to catch a live HeapID with a clear bit beyond the indexation bound.
     if (m_ValidateEachUpdate)
     {
         cl.SetMarker("CBT.Validate");
-        DispatchDirect(cl, CBTKernel::Validate, pc, poolGroups);
+        DispatchDirect(cl, CBTKernel::Validate, pc, CeilDiv(m_PoolSize, kComputeWorkgroupSize));
         RecordDataBarrier(cl);
     }
 
@@ -1081,11 +1053,9 @@ CBTTessellationStats CBTInstance::ReadTessellationStats()
     st.OffFrustumKeepFloor = sig(kWQOffFrustumKeepFloor);
     st.MergeCandidates = sig(kWQMergeCandidateCounter);
 
-    // The sum-tree root (live bisector count) sits at the heap base, past the packed leaves.
-    const uint32_t rootWord = CBTSumTreeHeapBase(m_PoolSize);
-    const std::vector<uint32_t> sumTree = DebugReadWords(CBTBinding::SumTree, rootWord + 1u);
-    if (rootWord < sumTree.size())
-        st.LiveCount = sumTree[rootWord];
+    const auto sumTree = DebugReadWords(CBTBinding::SumTree, 1u);
+    if (!sumTree.empty())
+        st.LiveCount = sumTree.front();
     return st;
 }
 

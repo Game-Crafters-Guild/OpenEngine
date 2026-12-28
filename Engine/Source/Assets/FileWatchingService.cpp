@@ -465,11 +465,15 @@ void FileWatchingService::OnFileChanged(const FileChangeEvent& event) {
     // subscription's Matches call. Subscriptions match against their
     // cached NormalizedDirectory via MatchesNormalized.
     const std::filesystem::path normalizedEventPath = NormalizeForMatching(event.Path);
+    const std::filesystem::path normalizedOldPath =
+        event.OldPath.empty() ? std::filesystem::path{} : NormalizeForMatching(event.OldPath);
 
     // Snapshot the matching subscriptions under the lock and invoke them
     // outside it, so a callback can subscribe or unsubscribe without deadlock.
     // The snapshot keeps each Subscription alive, not callable: see Active.
     std::vector<std::shared_ptr<Subscription>> matchingSubscriptions;
+    // Subscriptions that match only the old path of a rename. The file went away for them.
+    std::vector<std::shared_ptr<Subscription>> leftSubscriptions;
     {
         std::lock_guard<std::mutex> lock(m_Mutex);
 
@@ -479,24 +483,58 @@ void FileWatchingService::OnFileChanged(const FileChangeEvent& event) {
         }
 
         for (auto& [id, subscription] : m_Subscriptions) {
-            if (subscription->Active && subscription->Pattern.MatchesNormalized(normalizedEventPath)) {
+            if (!subscription->Active) {
+                continue;
+            }
+            if (subscription->Pattern.MatchesNormalized(normalizedEventPath)) {
                 matchingSubscriptions.push_back(subscription);
+            } else if (!normalizedOldPath.empty() && subscription->Pattern.MatchesNormalized(normalizedOldPath)) {
+                leftSubscriptions.push_back(subscription);
             }
         }
 
-        if (matchingSubscriptions.empty()) {
+        if (matchingSubscriptions.empty() && leftSubscriptions.empty()) {
             m_Stats.EventsFiltered++;
             return;
         }
 
-        std::sort(matchingSubscriptions.begin(), matchingSubscriptions.end(),
-                   [](const std::shared_ptr<Subscription>& a, const std::shared_ptr<Subscription>& b) {
-                       return a->Priority > b->Priority;
-                   });
+        const auto byPriority = [](const std::shared_ptr<Subscription>& a, const std::shared_ptr<Subscription>& b) {
+            return a->Priority > b->Priority;
+        };
+        std::sort(matchingSubscriptions.begin(), matchingSubscriptions.end(), byPriority);
+        std::sort(leftSubscriptions.begin(), leftSubscriptions.end(), byPriority);
     }
-    const size_t matchedCount = matchingSubscriptions.size();
+    const size_t matchedCount = matchingSubscriptions.size() + leftSubscriptions.size();
 
-    for (const auto& subscription : matchingSubscriptions) {
+    InvokeSubscriptions(matchingSubscriptions, event);
+    if (!leftSubscriptions.empty()) {
+        // After the rename: one owner can have both kinds of subscription, and it must move the file first.
+        FileChangeEvent departure;
+        departure.Path = event.OldPath;
+        departure.Type = FileChangeType::Deleted;
+        departure.Timestamp = event.Timestamp;
+        InvokeSubscriptions(leftSubscriptions, departure);
+    }
+
+    // Update stats after processing
+    auto endTime = std::chrono::steady_clock::now();
+    auto processingTime = std::chrono::duration_cast<std::chrono::milliseconds>(endTime - startTime);
+    {
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        m_Stats.EventsProcessed++;
+        m_EventProcessingTimes.push_back(processingTime);
+        if (m_EventProcessingTimes.size() > 100) {
+            m_EventProcessingTimes.erase(m_EventProcessingTimes.begin());
+        }
+    }
+
+    Logger::Log::Debug("FileWatchingService: Processed file change event for {} ({} subscriptions, {}ms)",
+                       PathToUtf8(event.Path), matchedCount, processingTime.count());
+}
+
+void FileWatchingService::InvokeSubscriptions(const std::vector<std::shared_ptr<Subscription>>& subscriptions,
+                                              const FileChangeEvent& event) {
+    for (const auto& subscription : subscriptions) {
         // An earlier callback in this loop, or another thread, may have
         // unsubscribed it since the snapshot. Only that subscription is
         // skipped; the rest of the loop still runs.
@@ -530,21 +568,6 @@ void FileWatchingService::OnFileChanged(const FileChangeEvent& event) {
             m_CallbackFinished.notify_all();
         }
     }
-
-    // Update stats after processing
-    auto endTime = std::chrono::steady_clock::now();
-    auto processingTime = std::chrono::duration_cast<std::chrono::milliseconds>(endTime - startTime);
-    {
-        std::lock_guard<std::mutex> lock(m_Mutex);
-        m_Stats.EventsProcessed++;
-        m_EventProcessingTimes.push_back(processingTime);
-        if (m_EventProcessingTimes.size() > 100) {
-            m_EventProcessingTimes.erase(m_EventProcessingTimes.begin());
-        }
-    }
-
-    Logger::Log::Debug("FileWatchingService: Processed file change event for {} ({} subscriptions, {}ms)",
-                       PathToUtf8(event.Path), matchedCount, processingTime.count());
 }
 
 FileWatchingService::DirectoryWatcher* FileWatchingService::GetOrCreateWatcher(

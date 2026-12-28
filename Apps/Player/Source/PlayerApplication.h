@@ -4,11 +4,13 @@
 #include "Engine/Build/GameConfig.h"
 #include "Engine/Rendering/ViewReadbackUtils.h"
 #include "Events/Event.h"
+#include "Platform/WindowGeometry.h"
 #include "PlayerStartupReadiness.h"
 #include "PlayerTextureList.h"
 #include "UI/UITextureSpace.h"
 #if GE_PLAYER_MOVIE_RECORDER
 #include "Video/AsyncVideoRecorder.h"
+#include "Video/MovieFrameQueue.h"
 #endif
 
 #include <chrono>
@@ -18,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -25,6 +28,7 @@ namespace GameEngine {
 
 namespace ECS { class World; }
 namespace Rendering::RenderGraph { struct RGResourceDesc; }
+class PlayerPerfReport;
 class RuntimeFrameReadback;
 class RuntimeHost;
 struct RuntimeHostDesc;
@@ -41,7 +45,13 @@ public:
                       uint64_t quitAfterFrames = 0,
                       bool allowRuntimeHdrToggle = false,
                       std::filesystem::path screenshotPath = {}, std::filesystem::path textureListPath = {},
-                      bool startUnfocused = false);
+                      bool startUnfocused = false,
+                      std::optional<Platform::WindowGeometry> window = std::nullopt,
+                      PlayerPerfReport* perfReport = nullptr
+#if GE_PLAYER_MOVIE_RECORDER
+                      , std::filesystem::path movieErrorPath = {}
+#endif
+                      );
     ~PlayerApplication() override;
 
     bool Initialize() override;
@@ -81,6 +91,12 @@ private:
     // One line per memory heap and one per group of live buffers, so that a log shows where the GPU
     // buffers live. Called when the startup scene is ready and at shutdown, before the device goes.
     void LogBufferResidency(std::string_view moment);
+    // One line: the models, textures and clips in memory with their bytes, the count of materials, and the bytes of
+    // the mesh pools in use and allocated. Called when the startup scene is ready and each time the scene loads that
+    // follow it end.
+    void LogAssetMemory(std::string_view moment);
+    // Once per frame after the start: logs the asset memory in the frame where the scene loader stops loading.
+    void LogAssetMemoryWhenSceneLoadsEnd();
     // One line for the last ended app frame and one per pass: the command slots its indirect-count
     // draws reserved, while the tally runs. Called at shutdown, before the device goes.
     void LogIndirectSlots();
@@ -103,9 +119,12 @@ private:
     void FinishMovieCapture();
     void PollMovieFrames();
     Video::SubmitResult TrySubmitMovieFrame(Video::OwnedVideoFrame& frame);
-    // The recorder's terminal failure text, or "encoder stopped" when none
-    // exists. For the rejected-submit log lines.
-    std::string MovieEncoderFailureReason();
+    // The recorder's raw terminal failure text, or "encoder stopped" when none exists.
+    std::string MovieEncoderRawFailureReason();
+    // Records the first failure cause and writes it to --movie-error-file; later failures do not overwrite it.
+    void RecordMovieFailure(std::string reason);
+    // Records the first failure cause, stops capture, and ends the run with a non-zero exit code.
+    void FailMovieCapture(std::string reason);
     // Capture always records at the source's extent. A requested --movie-width/
     // --movie-height that differs ends the run with an actionable error instead of
     // resampling an already-dithered frame. False means the capture is refused.
@@ -120,6 +139,7 @@ private:
 #endif
 
     GameConfig m_GameConfig;
+    PlayerPerfReport* m_PerfReport;
     // True when C# GameSystems must tick each frame (NativeAOT library staged, or
     // CoreCLR with a loadable script assembly). See PlayerNeedsManagedSystemBridge.
     bool m_TickManagedSystems = false;
@@ -131,8 +151,13 @@ private:
     uint64_t m_QuitAfterFrames = 0;
     // --start-unfocused: the window shows without activation.
     bool m_StartUnfocused = false;
+    // --window: the window's position at creation when HasPosition is set. Its size is in the
+    // application config, which the movie recorder may have clamped.
+    std::optional<Platform::WindowGeometry> m_WindowGeometry;
 #if GE_PLAYER_MOVIE_RECORDER
     std::optional<Video::VideoWriterOptions> m_MovieOptions;
+    std::filesystem::path m_MovieErrorPath;
+    std::string m_MovieFailureReason;
     std::shared_ptr<Video::AsyncVideoRecorder> m_MovieRecorder;
     // Movie-frame readback tickets. The RenderGraph path captures the final
     // rendered output and drains these in order before submitting to the encoder.
@@ -148,8 +173,8 @@ private:
     // before draining new readbacks so frame order is preserved.
     std::optional<Video::OwnedVideoFrame> m_PendingMovieEncodeFrame;
     uint64_t m_MovieFrameLimit = 0;
-    uint64_t m_MovieFramesScheduled = 0;
-    uint64_t m_MovieFramesWritten = 0;
+    // Frames declared, dropped and written; says when the recording ends.
+    Video::MovieFrameQueue m_MovieFrames{0, 0};
     uint32_t m_MovieWarmupFramesRemaining = 0;
     bool m_MovieAudioCaptureArmed = false;
 #endif
@@ -158,11 +183,15 @@ private:
     // shaders are compiled and the C++ OnStart spawn has run), write a PNG, and exit.
     // An unattended way to see what the shipped Player renders.
     std::filesystem::path m_ScreenshotPath;
-    // The startup load's Revealed and Failed handlers.
+    // The startup load's Revealed, Failed and Cancelled handlers.
     std::vector<EventSubscription> m_StartupLoadSubscriptions;
-    bool m_StartupSceneRevealed = false;
-    // Pending from the startup scene's load until the scene is ready: it is revealed and its
-    // spline recipes are settled. The startup line and --screenshot wait for it.
+    // The startup load was revealed or cancelled. A failed one does not set it, because it ends the Player.
+    bool m_StartupLoadEnded = false;
+    // The scene loader was loading in the last frame after the start (LogAssetMemoryWhenSceneLoadsEnd).
+    bool m_SceneLoadRunning = false;
+    // Pending from the startup scene's load until the start has ended: the startup load has ended, the game replaces
+    // no scene, and the spline recipes are settled. The startup line, --screenshot, --texture-list and --perf-report
+    // wait for it.
     PlayerStartupReadiness m_StartupScene;
     bool m_ScreenshotWritten = false;
     uint32_t m_ScreenshotWarmupFrames = 0;

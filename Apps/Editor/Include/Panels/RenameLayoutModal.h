@@ -32,6 +32,8 @@ class RenameLayoutModal final : public UIElement
     UIElement* m_Backdrop = nullptr;
     Label* m_Title = nullptr;
     TextField* m_NameField = nullptr;
+    UIElement* m_CancelButton = nullptr;
+    UIElement* m_RenameButton = nullptr;
 
     bool m_Visible = false;
 

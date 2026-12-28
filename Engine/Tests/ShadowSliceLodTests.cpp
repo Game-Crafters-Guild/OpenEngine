@@ -33,6 +33,7 @@
 #include <cmath>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -124,19 +125,26 @@ uint32_t Total(const LevelCounts& counts)
 // so an arm collects every frame's reading. The scene holds no area or spot light.
 void CollectArm(const GPUDrawStreamBuilder& builder, ViewId view, ArmCounts& arm)
 {
-    for (const GPUDrawStreamBuilder::ShadowArcSliceStat& slice : builder.GetShadowArcStats())
+    const std::vector<GPUDrawStreamBuilder::ShadowArcSliceStat>& slices = builder.GetShadowArcStats();
+    const std::span<const GPUDrawStreamBuilder::ScatterSliceLevelStats> levels = builder.GetShadowArcLevelStats();
+    // A reading from before the stats variant was built has no level counts.
+    if (levels.size() != slices.size())
+        return;
+    for (size_t index = 0; index < slices.size(); ++index)
     {
-        if (slice.viewId != static_cast<uint32_t>(view) || slice.phase != 0u || Total(slice.instancesPerLevel) == 0u)
+        const GPUDrawStreamBuilder::ShadowArcSliceStat& slice = slices[index];
+        const LevelCounts& instancesPerLevel = levels[index].instancesPerLevel;
+        if (slice.viewId != static_cast<uint32_t>(view) || slice.phase != 0u || Total(instancesPerLevel) == 0u)
             continue;
         if (slice.cascadeIndex == GPUDrawStreamBuilder::kCascadeIndexNone)
-            arm.Camera = slice.instancesPerLevel;
+            arm.Camera = instancesPerLevel;
         else if (slice.cascadeIndex < kCascades)
         {
-            arm.Cascades.push_back(slice.instancesPerLevel);
+            arm.Cascades.push_back(instancesPerLevel);
             arm.CascadeIndices.push_back(slice.cascadeIndex);
         }
         else
-            arm.PointFaces.push_back(slice.instancesPerLevel);
+            arm.PointFaces.push_back(instancesPerLevel);
     }
 }
 

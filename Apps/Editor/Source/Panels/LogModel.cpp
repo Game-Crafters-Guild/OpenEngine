@@ -3,12 +3,14 @@
 #include "Logger/LogSink.h"
 #include "Logger/Logger.h"
 #include "ScriptEditor/SourceLocation.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <algorithm>
 #include <iterator>
 #include <optional>
 #include <string_view>
+#include <utility>
 
 namespace GameEngine {
 
@@ -38,6 +40,16 @@ const Logger::BacktraceFrame* FindFirstFrameOutsideLogger(const std::vector<Logg
         return &frame;
     }
     return nullptr;
+}
+
+// The place `line` of `file`, a name that a log entry carries. Such a name can hold any bytes, and one that is not
+// UTF-8 names no file.
+std::optional<LogModel::SourceToOpen> SourceNamed(std::string_view file, int line)
+{
+    std::optional<std::filesystem::path> path = PathFromUtf8IfValid(file);
+    if (!path)
+        return std::nullopt;
+    return LogModel::SourceToOpen{std::move(*path), line};
 }
 
 } // namespace
@@ -311,13 +323,16 @@ std::string LogModel::FormatDetails(const Entry& entry)
 std::optional<LogModel::SourceToOpen> LogModel::FindSourceToOpen(const Entry& entry)
 {
     if (const std::optional<Editor::SourceLocation> named = Editor::FindSourceLocationInLogLine(entry.Text))
-        return SourceToOpen{named->Path.string(), static_cast<int>(named->Line)};
+        return SourceToOpen{named->Path, static_cast<int>(named->Line)};
     if (!entry.SourceFile.empty() && entry.SourceLine > 0)
-        return SourceToOpen{entry.SourceFile, entry.SourceLine};
+    {
+        if (std::optional<SourceToOpen> own = SourceNamed(entry.SourceFile, entry.SourceLine))
+            return own;
+    }
     if (!entry.Backtrace)
         return std::nullopt;
     if (const Logger::BacktraceFrame* frame = FindFirstFrameOutsideLogger(*entry.Backtrace))
-        return SourceToOpen{frame->File, frame->Line};
+        return SourceNamed(frame->File, frame->Line);
     return std::nullopt;
 }
 

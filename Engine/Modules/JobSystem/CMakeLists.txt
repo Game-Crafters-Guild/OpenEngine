@@ -6,6 +6,7 @@ project(JobSystem LANGUAGES CXX)
 # Core Job System source files
 set(JOBSYSTEM_SOURCES
     Source/AvailableProcessors.cpp
+    Source/ProcessorCores.cpp
     Source/WorkStealingThreadPool.cpp
     Source/BlockingThreads.cpp
     Source/ParallelForCore.cpp
@@ -20,9 +21,11 @@ set(JOBSYSTEM_SOURCES
 # Core Job System header files
 set(JOBSYSTEM_HEADERS
     Include/JobSystem/AvailableProcessors.h
+    Include/JobSystem/ProcessorCores.h
     Include/JobSystem/WorkStealingThreadPool.h
     Include/JobSystem/ConcurrentQueue.h
     Include/JobSystem/ParallelForOptions.h
+    Include/JobSystem/SplitParallelFor.h
     Include/JobSystem/JobChannel.h
     Include/JobSystem/JobSystemStatistics.h
     Include/JobSystem/JobCounter.h

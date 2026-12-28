@@ -2,6 +2,7 @@
 
 #include "Mathematics/Vector3.h"
 #include "Rendering/Core/Handle.h"
+#include "Rendering/Sky/SkyAerosol.h"
 #include "Rendering/Sky/SkyPlanet.h"
 #include "Types/Color.h"
 
@@ -185,6 +186,9 @@ struct SkySettings
 
     /// The planet under the atmosphere: the flat scene's planet unless a spherical terrain sets it.
     SkyPlanet planet{};
+    /// The atmosphere's aerosol scattering and absorption model (optical depth at 550 nm, Angstrom
+    /// exponent, and single-scattering albedo). Defaults to CrispDay.
+    SkyAerosol aerosol{};
     /// Meters: the height above the planet's surface of the ground under the main camera, which the
     /// lighting bakes near (SkyLightingBakeAltitude). 0 where no terrain is under the camera.
     float groundAltitudeUnderCamera = 0.0f;

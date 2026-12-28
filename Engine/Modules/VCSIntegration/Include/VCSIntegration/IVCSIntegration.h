@@ -1,6 +1,8 @@
 #pragma once
 
 #include "VCSIntegration/VCSFileStatus.h"
+#include <atomic>
+#include <cstdint>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -37,16 +39,36 @@ struct VCSLockInfo
     bool CanRequest = false;
 };
 
+enum class VCSOperationOutcome : std::uint8_t
+{
+    Succeeded,
+    Failed,
+    Canceled,
+    TimedOut,
+};
+
+// Outcome of a remote VCS operation (Update/Pull, Push).
+struct VCSOperationResult
+{
+    VCSOperationOutcome Outcome = VCSOperationOutcome::Failed;
+    // User-facing cause and fix when the operation did not succeed; empty uses the caller's fallback.
+    std::string Message;
+
+    bool Succeeded() const noexcept { return Outcome == VCSOperationOutcome::Succeeded; }
+};
+
+class VCSStatusPollHost;
+
 // Base interface for version control system integration
 class IVCSIntegration
 {
 public:
     virtual ~IVCSIntegration() = default;
 
-    // Initialize VCS integration (detect repo, start status tracking)
-    // If executable is provided, use it; otherwise auto-detect
-    virtual bool Initialize(const std::filesystem::path& projectRoot, 
-                           const std::filesystem::path& executable = {}) = 0;
+    // Initialize VCS integration (detect repository, start status tracking on
+    // statusPolls). If executable is provided, use it; otherwise auto-detect.
+    virtual bool Initialize(const std::filesystem::path& projectRoot, VCSStatusPollHost& statusPolls,
+                            const std::filesystem::path& executable = {}) = 0;
 
     // Shutdown and cleanup
     virtual void Shutdown() = 0;
@@ -58,12 +80,15 @@ public:
     // Get file status
     virtual VCSFileStatus GetFileStatus(const std::filesystem::path& filePath) = 0;
 
-    // VCS operations
+    // VCS operations. An operation on a path that VCS::ResolveRepositoryPath refuses starts no tool, logs the
+    // warning of VCS::RefusedPathWarning, and returns false. A caller that warns on false warns only for a path
+    // inside the repository, so that one action logs one warning.
     virtual bool Add(const std::filesystem::path& filePath) = 0;
     virtual bool Remove(const std::filesystem::path& filePath) = 0;
     virtual bool Move(const std::filesystem::path& oldPath, const std::filesystem::path& newPath) = 0;
     virtual bool Commit(const std::string& message) = 0;
-    virtual bool Update() = 0;  // Update from remote (git pull / svn update)
+    // Updates from the remote (git pull / svn update / sync), honoring cancelFlag.
+    virtual VCSOperationResult Update(const std::atomic<bool>& cancelFlag) = 0;
     virtual bool Revert(const std::filesystem::path& filePath) = 0;
 
     // File locking. A provider without it answers Unsupported from GetLockInfo,
@@ -77,13 +102,9 @@ public:
     // Check if file is ignored
     virtual bool IsIgnored(const std::filesystem::path& filePath) = 0;
 
-    // Invalidate the status cache and request a poll refresh ASAP, bypassing
-    // the normal polling interval.
-    // - `path` empty: invalidate the whole cache.
-    // - `path` non-empty: invalidate that single entry.
-    // In both cases, wake the background poll thread so the snapshot
-    // repopulates in ~one git-status duration rather than up to one polling
-    // interval. Safe to call from any thread.
+    // Invalidates the status cache (all of it when path is empty, else that one
+    // entry) and wakes the status poll, so the snapshot fills again after the
+    // next tick, not after the polling interval. Safe from any thread.
     virtual void RefreshStatus(const std::filesystem::path& path = {}) = 0;
 
     // Get repository root

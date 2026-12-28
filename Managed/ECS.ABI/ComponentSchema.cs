@@ -1,5 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.Loader;
 
 namespace GameEngine.ECS
 {
@@ -34,14 +37,16 @@ namespace GameEngine.ECS
         Bytes = 21,
         RenderLayerMask = 22,
         WorldPosition = 23,
+        /// <summary>A text of any length in a component of the engine. A C# component cannot have it.</summary>
+        Text = 24,
     }
 
     /// <summary>
     /// One reflected field of a C# component, as emitted by the source generator.
     /// Offset/Size describe the field's byte span within the struct's MANAGED
-    /// (LayoutKind.Sequential) layout — the exact bytes chunk spans and
-    /// Set/GetComponentBytes touch. The generator computes them at build time and
-    /// the native side validates every span against the component size.
+    /// layout — the exact bytes chunk spans and Set/GetComponentBytes touch. The
+    /// generated code reads the offset from the runtime, and the native side
+    /// validates every span against the component size.
     /// </summary>
     public readonly struct ComponentFieldDesc
     {
@@ -68,8 +73,8 @@ namespace GameEngine.ECS
     /// Name-keyed store of generator-emitted component schemas. Filled by each script
     /// assembly's [ModuleInitializer] registration hub; read by Ecs.RegisterBlobComponent
     /// so every blob registration path (generated systems, ComponentType&lt;T&gt;) carries
-    /// its field table across the ABI. Keyed by the dotted registration name (never by
-    /// System.Type) so entries hold no reference into a reloadable AssemblyLoadContext.
+    /// its field table across the ABI. Keyed by the dotted registration name. An entry leaves
+    /// when the context of the assembly that registered it unloads, so it never keeps that context.
     /// </summary>
     internal static class ComponentSchemaCatalog
     {
@@ -78,22 +83,68 @@ namespace GameEngine.ECS
             public readonly uint SizeBytes;
             public readonly ComponentFieldDesc[] Fields;
 
-            public Entry(uint sizeBytes, ComponentFieldDesc[] fields)
+            /// <summary>The context that registered the component; null for one that never unloads.</summary>
+            public readonly AssemblyLoadContext? Owner;
+
+            public Entry(uint sizeBytes, ComponentFieldDesc[] fields, AssemblyLoadContext? owner)
             {
                 SizeBytes = sizeBytes;
                 Fields = fields;
+                Owner = owner;
             }
         }
 
         private static readonly object s_lock = new object();
         private static readonly Dictionary<string, Entry> s_entries = new Dictionary<string, Entry>();
+        private static readonly ConditionalWeakTable<AssemblyLoadContext, object> s_hookedContexts =
+            new ConditionalWeakTable<AssemblyLoadContext, object>();
 
-        /// <summary>Adds or replaces (hot-reload re-registers per assembly load) a schema.</summary>
-        public static void Put(string name, uint sizeBytes, ComponentFieldDesc[] fields)
+        /// <summary>Adds or replaces (hot-reload re-registers per assembly load) the schema that
+        /// <paramref name="assembly"/> registers.</summary>
+        public static void Put(string name, uint sizeBytes, ComponentFieldDesc[] fields, Assembly assembly)
+        {
+            AssemblyLoadContext? owner = AssemblyLoadContext.GetLoadContext(assembly);
+            if (owner != null && !owner.IsCollectible)
+                owner = null;
+            lock (s_lock)
+            {
+                s_entries[name] = new Entry(sizeBytes, fields, owner);
+                if (owner == null || s_hookedContexts.TryGetValue(owner, out _))
+                    return;
+                s_hookedContexts.Add(owner, string.Empty);
+                owner.Unloading += RemoveEntriesOf;
+            }
+        }
+
+        /// <summary>
+        /// Registers each component that does not belong to <paramref name="scripts"/> again. The reload manager
+        /// calls it by name after a script reload: the assembly of a package stays loaded and runs no initializer
+        /// again, and the engine takes a component that a reload does not register for a removed one.
+        /// </summary>
+        internal static void RegisterKeptComponents(AssemblyLoadContext? scripts)
+        {
+            var kept = new List<KeyValuePair<string, Entry>>();
+            lock (s_lock)
+            {
+                foreach (KeyValuePair<string, Entry> entry in s_entries)
+                {
+                    if (scripts == null || !ReferenceEquals(entry.Value.Owner, scripts))
+                        kept.Add(entry);
+                }
+            }
+            foreach (KeyValuePair<string, Entry> entry in kept)
+                Ecs.RegisterInEngine(entry.Key, entry.Value.SizeBytes, entry.Value.Fields);
+        }
+
+        private static void RemoveEntriesOf(AssemblyLoadContext context)
         {
             lock (s_lock)
             {
-                s_entries[name] = new Entry(sizeBytes, fields);
+                foreach (KeyValuePair<string, Entry> entry in s_entries)
+                {
+                    if (ReferenceEquals(entry.Value.Owner, context))
+                        s_entries.Remove(entry.Key);
+                }
             }
         }
 

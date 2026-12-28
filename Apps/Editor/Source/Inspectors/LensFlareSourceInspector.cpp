@@ -3,13 +3,16 @@
 
 #include "InspectorRegistry.h"
 
+#include "AssetCore/AssetSave.h"
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
 #include "Assets/FlareAtlasAsset.h"
 #include "Assets/LensFlareDefinitionAsset.h"
+#include "Assets/SourceAssetSaveFailure.h"
 #include "Components/Rendering/LensFlareSource.h"
 #include "Core/Engine.h"
 #include "Mathematics/Interpolation.h"
+#include "Types/PathUtils.h"
 #include "UI/EditorIcons.h"
 #include "Editor/Assets/AsyncAssetHelpers.h"
 #include "ECS/Entity.h"
@@ -18,7 +21,6 @@
 #include "Inspectors/InspectorComponent/InspectorColorPickerEdit.h"
 #include "Inspectors/InspectorDragHelpers.h"
 #include "Inspectors/InspectorUIHelpers.h"
-#include "Panels/ColorPicker.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/CurveField.h"
 #include "UI/Controls/CurvePresetPicker.h"
@@ -35,18 +37,18 @@
 #include "UI/UIManager.h"
 #include "UI/UIPrimitive.h"
 #include "UI/UITextureRegistry.h"
+#include "UndoRedo/History/HistoryAssetFile.h"
 #include "UndoRedo/UndoRedoService.h"
 
 #include "EditorContextMenu/UIContextMenu.h"
 
 #include <algorithm>
 #include <cstdio>
-#include <fstream>
 #include <functional>
 #include <limits>
 #include <memory>
-#include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -59,65 +61,55 @@ namespace
 using FlareAsset = LensFlareDefinitionAsset;
 using FlareMutation = std::function<void(FlareAsset&)>;
 
-bool CaptureFlareFile(FlareAsset* const& flare, Editor::UndoRedoService::SnapshotTarget::Snapshot& out)
-{
-    if (!flare)
-        return false;
-    GameEngine::ByteBuffer bytes;
-    if (!GameEngine::ReadFileBytesShared(flare->GetPath(), bytes))
-        return false;
-    out.assign(bytes.begin(), bytes.end());
-    return true;
-}
-
-// Writes the file only when its bytes differ, then reloads the asset.
-bool ApplyFlareFile(FlareAsset* const& flare, const Editor::UndoRedoService::SnapshotTarget::Snapshot& snapshot)
-{
-    if (!flare)
-        return false;
-    GameEngine::ByteBuffer current;
-    if (!GameEngine::ReadFileBytesShared(flare->GetPath(), current) ||
-        !std::equal(current.begin(), current.end(), snapshot.begin(), snapshot.end()))
-    {
-        std::ofstream stream(flare->GetPath(), std::ios::binary | std::ios::trunc);
-        if (!stream.is_open())
-            return false;
-        if (!snapshot.empty())
-            stream.write(reinterpret_cast<const char*>(snapshot.data()), static_cast<std::streamsize>(snapshot.size()));
-        stream.close();
-        if (!stream.good())
-            return false;
-    }
-    return flare->Reload() == ReloadOutcome::Reloaded;
-}
+constexpr std::string_view kLensFlareKind = "Lens Flare"; // in the messages of a save
 
 Editor::UndoRedoService::SnapshotTarget MakeFlareSnapshotTarget(FlareAsset* flare)
 {
-    return Editor::UndoRedoService::SnapshotTarget(flare, &CaptureFlareFile, &ApplyFlareFile);
+    if (!flare)
+        return {};
+    return Editor::MakeAssetFileTarget(*flare, EngineCore::GetInstance().TryGetAssetManager());
 }
 
-void CommitFlareChange(FlareAsset* flare,
+// Saves the flare's file, or tells the user why not (TellSourceAssetSave).
+bool SaveFlare(const FlareAsset& flare, Editor::SourceAssetSave save = Editor::SourceAssetSave::Edit)
+{
+    return Editor::TellSourceAssetSave(kLensFlareKind, flare.GetPath(), flare.Save(), save);
+}
+
+// Saves the flare as the one undo step of `edit`. When the save fails, the flare reads its file again.
+bool SaveFlareStep(FlareAsset& flare, Editor::UndoRedoService::InteractiveEdit edit)
+{
+    const bool saved = edit.CommitSave([&flare] { return SaveFlare(flare); });
+    if (!saved)
+        (void)flare.Reload();
+    return saved;
+}
+
+// Keeps an edit open over the previews of a drag: when the drag ends without a save, the flare reads its file again.
+void OpenFlareEdit(Editor::UndoRedoService::InteractiveEdit& edit, FlareAsset* flare, Editor::UndoRedoService* undo,
+                   const std::string& label)
+{
+    if (undo && !edit)
+        edit = undo->BeginInteractiveEdit(label, MakeFlareSnapshotTarget(flare));
+}
+
+// False when the edit is not saved: the flare then holds what it held before, or what its file holds now.
+bool CommitFlareChange(FlareAsset* flare,
                        Editor::UndoRedoService* undo,
                        const std::string& label,
                        const FlareMutation& mutation)
 {
     if (!flare || !mutation)
-        return;
-    if (undo)
+        return false;
+    if (!Editor::MayEditSourceAsset(kLensFlareKind, *flare))
     {
-        auto edit = undo->BeginInteractiveEdit(label, MakeFlareSnapshotTarget(flare));
-        mutation(*flare);
-        if (!flare->Save())
-        {
-            edit.Cancel();
-            (void)flare->Reload();
-            return;
-        }
-        edit.Commit();
-        return;
+        (void)flare->Reload();
+        return false;
     }
+    Editor::UndoRedoService::InteractiveEdit edit;
+    OpenFlareEdit(edit, flare, undo, label);
     mutation(*flare);
-    (void)flare->Save();
+    return SaveFlareStep(*flare, std::move(edit));
 }
 
 // Float rows need a mutation that receives the edited value. Keeping this helper
@@ -133,63 +125,52 @@ void AddFlareFloatValue(UIElement* parent,
                         float minValue = -std::numeric_limits<float>::infinity(),
                         float maxValue = std::numeric_limits<float>::infinity())
 {
-    using OptionalEdit = std::optional<Editor::UndoRedoService::InteractiveEdit>;
-    auto edit = std::make_shared<OptionalEdit>();
+    auto edit = std::make_shared<Editor::UndoRedoService::InteractiveEdit>();
     InspectorDrag::AddFloatRowWithDrag(
         parent, label, value,
         [flare, undo, label, edit, mutation](float v)
         {
             if (!flare)
                 return;
-            if (undo && !edit->has_value())
-                edit->emplace(undo->BeginInteractiveEdit(label, MakeFlareSnapshotTarget(flare)));
+            OpenFlareEdit(*edit, flare, undo, label);
             mutation(*flare, v);
         },
         [flare, undo, label, edit, mutation](float v)
         {
             if (!flare)
                 return;
-            if (edit->has_value())
-            {
-                mutation(*flare, v);
-                if (flare->Save())
-                {
-                    auto finished = std::move(edit->value());
-                    edit->reset();
-                    finished.Commit();
-                }
-                else
-                {
-                    auto failed = std::move(edit->value());
-                    edit->reset();
-                    failed.Cancel();
-                    (void)flare->Reload();
-                }
-                return;
-            }
-            CommitFlareChange(flare, undo, label,
-                              [mutation, v](FlareAsset& asset) { mutation(asset, v); });
+            OpenFlareEdit(*edit, flare, undo, label);
+            mutation(*flare, v);
+            (void)SaveFlareStep(*flare, std::move(*edit));
         },
         defaultValue, tooltip, minValue, maxValue);
 }
 
+// Whether other rows show or hide with the toggle, so that each click needs a new inspector.
+enum class FlareToggle
+{
+    Alone,
+    WithRows,
+};
+
+// `rebuild` also runs when a click is not saved, so that the toggle shows what the flare holds.
 void AddFlareToggle(UIElement* parent,
                     FlareAsset* flare,
                     Editor::UndoRedoService* undo,
                     const std::string& label,
                     bool value,
                     std::function<void(FlareAsset&, bool)> mutation,
-                    const std::function<void()>& rebuild = {},
-                    const char* tooltip = nullptr)
+                    const std::function<void()>& rebuild,
+                    FlareToggle kind = FlareToggle::Alone)
 {
     InspectorDrag::AddToggleRow(parent, label, value,
-        [flare, undo, label, mutation = std::move(mutation), rebuild](bool v)
+        [flare, undo, label, mutation = std::move(mutation), rebuild, kind](bool v)
         {
-            CommitFlareChange(flare, undo, label,
-                              [mutation, v](FlareAsset& asset) { mutation(asset, v); });
-            if (rebuild)
+            const bool isSaved = CommitFlareChange(flare, undo, label,
+                                                   [mutation, v](FlareAsset& asset) { mutation(asset, v); });
+            if (rebuild && (!isSaved || kind == FlareToggle::WithRows))
                 rebuild();
-        }, tooltip);
+        });
 }
 
 constexpr float kFlareElementPreviewSize = 24.0f;
@@ -495,14 +476,14 @@ private:
 void FlareColorToPickerState(const LensFlare::Color& color, uint32_t& outArgb, float& outIntensity)
 {
     const auto state =
-        InspectorUI::HdrColorToPickerState({color.R, color.G, color.B, color.A}, kColorPickerMaxIntensity);
+        InspectorUI::HdrColorToPickerState({color.R, color.G, color.B, color.A}, InspectorUI::kNoMaxIntensity);
     outArgb = state.Argb;
     outIntensity = state.Intensity;
 }
 
 LensFlare::Color PickerStateToFlareColor(uint32_t argb, float intensity)
 {
-    const ColorLinear linear = InspectorUI::PickerStateToHdrColor(argb, intensity, kColorPickerMaxIntensity);
+    const ColorLinear linear = InspectorUI::PickerStateToHdrColor(argb, intensity, InspectorUI::kNoMaxIntensity);
     LensFlare::Color color;
     color.R = linear.r;
     color.G = linear.g;
@@ -665,7 +646,7 @@ void HandleFlareColorPress(FlareAsset* flare, Editor::UndoRedoService* undo, con
     };
     binding.Persist = [flare]
     {
-        return flare->Save();
+        return SaveFlare(*flare, Editor::SourceAssetSave::WindowApply);
     };
     binding.Applied = updateUi;
     openPicker(initialArgb, initialIntensity, InspectorUI::InspectorColorPickerEdit::Bind(std::move(binding)));
@@ -873,7 +854,7 @@ void BuildCurveEditor(UIElement* parent,
     const std::string label = angleCurve ? "Angle Curve" : "Dynamic Edge Curve";
     const std::string changeName = angleCurve ? "Edit Flare Angle Curve"
                                                : "Edit Flare Dynamic Edge Curve";
-    const std::string stateKey = flare->GetPath().string() + (angleCurve ? "#angle" : "#edge");
+    const std::string stateKey = PathToNativeUtf8(flare->GetPath()) + (angleCurve ? "#angle" : "#edge");
     auto expanded = std::make_shared<bool>(FlareCurveExpandedStates()[stateKey]);
 
     UIElement* row = InspectorUI::AddRow(parent);
@@ -910,15 +891,12 @@ void BuildCurveEditor(UIElement* parent,
         .Set(Style::MinWidth, StyleLength::Px(160.0f));
     field->AddChild(std::move(graph));
 
-    using OptionalEdit = std::optional<Editor::UndoRedoService::InteractiveEdit>;
-    auto edit = std::make_shared<OptionalEdit>();
+    auto edit = std::make_shared<Editor::UndoRedoService::InteractiveEdit>();
     const auto preview = [flare, undo, edit, angleCurve, changeName](const std::vector<Math::CurveKey>& raw)
     {
         if (!flare)
             return;
-        if (undo && !edit->has_value())
-            edit->emplace(undo->BeginInteractiveEdit(changeName,
-                                                      MakeFlareSnapshotTarget(flare)));
+        OpenFlareEdit(*edit, flare, undo, changeName);
         StoreFlareEditorKeys(*flare, angleCurve, NormalizeFlareEditorKeys(raw));
     };
     const auto commit = [flare, undo, edit, angleCurve, changeName, graphRaw](
@@ -928,24 +906,9 @@ void BuildCurveEditor(UIElement* parent,
             return;
         const std::vector<Math::CurveKey> keys = NormalizeFlareEditorKeys(raw);
         graphRaw->SetKeys(keys);
-        if (edit->has_value())
-        {
-            StoreFlareEditorKeys(*flare, angleCurve, keys);
-            auto finished = std::move(edit->value());
-            edit->reset();
-            if (flare->Save())
-                finished.Commit();
-            else
-            {
-                finished.Cancel();
-                (void)flare->Reload();
-            }
-            return;
-        }
-        CommitFlareChange(flare, undo, changeName, [angleCurve, keys](FlareAsset& asset)
-        {
-            StoreFlareEditorKeys(asset, angleCurve, keys);
-        });
+        OpenFlareEdit(*edit, flare, undo, changeName);
+        StoreFlareEditorKeys(*flare, angleCurve, keys);
+        (void)SaveFlareStep(*flare, std::move(*edit));
     };
 
     auto readout = std::make_unique<UIElement>();
@@ -1117,30 +1080,30 @@ void BuildGlobalSettings(UIElement* parent,
         [](FlareAsset& a, float v) { a.EditGlobals().GlobalBrightness = std::max(0.0f, v); }, 1.0f,
         "Global brightness multiplier", 0.0f);
     AddFlareToggle(generalContent, flare, undo, "Multiply Scale By Transform", g.MultiplyScaleByTransformScale,
-        [](FlareAsset& a, bool v) { a.EditGlobals().MultiplyScaleByTransformScale = v; });
+        [](FlareAsset& a, bool v) { a.EditGlobals().MultiplyScaleByTransformScale = v; }, rebuild);
     AddFlareColorPickerRow(generalContent, "Global Tint", flare, undo, g.GlobalTint,
         [](FlareAsset& asset) { return &asset.EditGlobals().GlobalTint; }, openPicker,
         "Global HDR tint multiplied into every flare element");
     AddFlareFloatValue(generalContent, flare, undo, "Off Screen Fade Distance", g.OffScreenFadeDist,
         [](FlareAsset& a, float v) { a.EditGlobals().OffScreenFadeDist = std::max(0.0f, v); }, 0.4f, nullptr, 0.0f);
     AddFlareToggle(generalContent, flare, undo, "Never Cull", g.NeverCull,
-        [](FlareAsset& a, bool v) { a.EditGlobals().NeverCull = v; });
+        [](FlareAsset& a, bool v) { a.EditGlobals().NeverCull = v; }, rebuild);
     parent->AddChild(std::move(general));
 
     auto angle = MakeFoldout("Angle Falloff", false);
     UIElement* angleContent = angle->GetContentContainer();
     AddFlareToggle(angleContent, flare, undo, "Use Angle Limit", g.UseAngleLimit,
-        [](FlareAsset& a, bool v) { a.EditGlobals().UseAngleLimit = v; }, rebuild);
+        [](FlareAsset& a, bool v) { a.EditGlobals().UseAngleLimit = v; }, rebuild, FlareToggle::WithRows);
     if (g.UseAngleLimit)
     {
         AddFlareFloatValue(angleContent, flare, undo, "Max Angle", g.MaxAngle,
             [](FlareAsset& a, float v) { a.EditGlobals().MaxAngle = std::clamp(v, 0.0f, 180.0f); }, 90.0f, nullptr, 0.0f, 180.0f);
         AddFlareToggle(angleContent, flare, undo, "Affect Scale", g.UseAngleScale,
-            [](FlareAsset& a, bool v) { a.EditGlobals().UseAngleScale = v; });
+            [](FlareAsset& a, bool v) { a.EditGlobals().UseAngleScale = v; }, rebuild);
         AddFlareToggle(angleContent, flare, undo, "Affect Brightness", g.UseAngleBrightness,
-            [](FlareAsset& a, bool v) { a.EditGlobals().UseAngleBrightness = v; });
+            [](FlareAsset& a, bool v) { a.EditGlobals().UseAngleBrightness = v; }, rebuild);
         AddFlareToggle(angleContent, flare, undo, "Use Curve", g.UseAngleCurve,
-            [](FlareAsset& a, bool v) { a.EditGlobals().UseAngleCurve = v; }, rebuild);
+            [](FlareAsset& a, bool v) { a.EditGlobals().UseAngleCurve = v; }, rebuild, FlareToggle::WithRows);
         if (g.UseAngleCurve)
             BuildCurveEditor(angleContent, flare, undo, true, window);
     }
@@ -1149,22 +1112,22 @@ void BuildGlobalSettings(UIElement* parent,
     auto distance = MakeFoldout("Distance Falloff", false);
     UIElement* distanceContent = distance->GetContentContainer();
     AddFlareToggle(distanceContent, flare, undo, "Use Max Distance", g.UseMaxDistance,
-        [](FlareAsset& a, bool v) { a.EditGlobals().UseMaxDistance = v; }, rebuild);
+        [](FlareAsset& a, bool v) { a.EditGlobals().UseMaxDistance = v; }, rebuild, FlareToggle::WithRows);
     if (g.UseMaxDistance)
     {
         AddFlareFloatValue(distanceContent, flare, undo, "Max Distance", g.MaxDistance,
             [](FlareAsset& a, float v) { a.EditGlobals().MaxDistance = std::max(0.0f, v); }, 150.0f, nullptr, 0.0f);
         AddFlareToggle(distanceContent, flare, undo, "Affect Scale", g.UseDistanceScale,
-            [](FlareAsset& a, bool v) { a.EditGlobals().UseDistanceScale = v; });
+            [](FlareAsset& a, bool v) { a.EditGlobals().UseDistanceScale = v; }, rebuild);
         AddFlareToggle(distanceContent, flare, undo, "Affect Brightness", g.UseDistanceFade,
-            [](FlareAsset& a, bool v) { a.EditGlobals().UseDistanceFade = v; });
+            [](FlareAsset& a, bool v) { a.EditGlobals().UseDistanceFade = v; }, rebuild);
     }
     parent->AddChild(std::move(distance));
 
     auto dynamics = MakeFoldout("Dynamic Boost", false);
     UIElement* dynamicsContent = dynamics->GetContentContainer();
     AddFlareToggle(dynamicsContent, flare, undo, "Use Edge Brightness", g.UseDynamicEdgeBoost,
-        [](FlareAsset& a, bool v) { a.EditGlobals().UseDynamicEdgeBoost = v; }, rebuild);
+        [](FlareAsset& a, bool v) { a.EditGlobals().UseDynamicEdgeBoost = v; }, rebuild, FlareToggle::WithRows);
     if (g.UseDynamicEdgeBoost)
     {
         AddFlareFloatValue(dynamicsContent, flare, undo, "Edge Brightness", g.DynamicEdgeBrightness,
@@ -1175,7 +1138,7 @@ void BuildGlobalSettings(UIElement* parent,
             [](FlareAsset& a, float v) { a.EditGlobals().DynamicEdgeBias = v; }, -0.1f);
     }
     AddFlareToggle(dynamicsContent, flare, undo, "Use Edge Scale", g.UseDynamicEdgeScale,
-        [](FlareAsset& a, bool v) { a.EditGlobals().UseDynamicEdgeScale = v; }, rebuild);
+        [](FlareAsset& a, bool v) { a.EditGlobals().UseDynamicEdgeScale = v; }, rebuild, FlareToggle::WithRows);
     if (g.UseDynamicEdgeScale)
     {
         AddFlareFloatValue(dynamicsContent, flare, undo, "Edge Scale", g.DynamicEdgeScale,
@@ -1188,7 +1151,7 @@ void BuildGlobalSettings(UIElement* parent,
     if (g.UseDynamicEdgeBoost || g.UseDynamicEdgeScale)
         BuildCurveEditor(dynamicsContent, flare, undo, false, window);
     AddFlareToggle(dynamicsContent, flare, undo, "Use Center Boost", g.UseDynamicCenterBoost,
-        [](FlareAsset& a, bool v) { a.EditGlobals().UseDynamicCenterBoost = v; }, rebuild);
+        [](FlareAsset& a, bool v) { a.EditGlobals().UseDynamicCenterBoost = v; }, rebuild, FlareToggle::WithRows);
     if (g.UseDynamicCenterBoost)
     {
         AddFlareFloatValue(dynamicsContent, flare, undo, "Center Brightness", g.DynamicCenterBrightness,
@@ -1208,26 +1171,24 @@ struct FlareVisibilityPaintEdit
     FlareAsset* Flare = nullptr;
     Editor::UndoRedoService* Undo = nullptr;
     std::function<void()> Rebuild;
-    std::optional<Editor::UndoRedoService::InteractiveEdit> Edit;
+    Editor::UndoRedoService::InteractiveEdit Edit;
+    // The elements that this stroke gave the value Visible.
+    std::vector<size_t> Painted;
+    bool Visible = false;
     bool Active = false;
-    bool Dirty = false;
 
     ~FlareVisibilityPaintEdit()
     {
-        End();
+        End(InspectorDrag::DragPaintEnd::ToggleRemoved);
     }
 
     void Begin()
     {
         if (Active)
-            End();
+            End(InspectorDrag::DragPaintEnd::Released);
         Active = true;
-        Dirty = false;
-        if (Undo && Flare)
-        {
-            constexpr const char* label = "Change Flare Element Visibility";
-            Edit.emplace(Undo->BeginInteractiveEdit(label, MakeFlareSnapshotTarget(Flare)));
-        }
+        if (Flare)
+            OpenFlareEdit(Edit, Flare, Undo, "Change Flare Element Visibility");
     }
 
     void Apply(size_t index, bool visible)
@@ -1235,32 +1196,39 @@ struct FlareVisibilityPaintEdit
         if (!Active || !Flare || index >= Flare->EditElements().size())
             return;
         Flare->EditElements()[index].Visible = visible;
-        Dirty = true;
+        Visible = visible;
+        Painted.push_back(index);
     }
 
-    void End()
+    // False after a reload in the middle of the stroke: the flare then holds what another program wrote.
+    bool HoldsPaint() const
+    {
+        const auto& elements = Flare->GetElements();
+        return std::ranges::all_of(Painted, [this, &elements](size_t index)
+                                   { return index < elements.size() && elements[index].Visible == Visible; });
+    }
+
+    void End(InspectorDrag::DragPaintEnd end)
     {
         if (!Active)
             return;
         Active = false;
 
-        const bool saved = !Dirty || (Flare && Flare->Save());
-        if (Edit.has_value())
+        const bool painted = !Painted.empty();
+        bool saved = false;
+        if (painted && HoldsPaint())
         {
-            auto finished = std::move(Edit.value());
-            Edit.reset();
-            if (saved)
-                finished.Commit();
-            else
-                finished.Cancel();
+            saved = SaveFlareStep(*Flare, std::move(Edit));
         }
-        else if (!saved && Flare)
+        else
         {
-            (void)Flare->Reload();
+            Edit.Cancel();
+            // Another action can have ended the edit, and then the cancel does not read the file again.
+            if (painted)
+                (void)Flare->Reload();
         }
-
-        Dirty = false;
-        if (!saved && Rebuild)
+        Painted.clear();
+        if (painted && !saved && end == InspectorDrag::DragPaintEnd::Released && Rebuild)
             Rebuild();
     }
 };
@@ -1287,7 +1255,7 @@ void BuildElementSettings(UIElement* parent,
             toggle.SetTooltip(visible ? "Visible - click or drag to hide"
                                       : "Hidden - click or drag to show");
         },
-        [visibilityEdit]() { visibilityEdit->End(); });
+        [visibilityEdit](InspectorDrag::DragPaintEnd end) { visibilityEdit->End(end); });
 
     for (size_t i = 0; i < elements.size(); ++i)
     {
@@ -1599,9 +1567,11 @@ void BuildElementSettings(UIElement* parent,
         addElementFloat("Anamorphic Y", e.AnamorphicY, &LensFlare::FlareElement::AnamorphicY, 0.0f);
         addElementFloat("Angle", e.Angle, &LensFlare::FlareElement::Angle, 0.0f);
         AddFlareToggle(content, flare, undo, "Use Star Rotation", e.UseStarRotation,
-            [i](FlareAsset& a, bool v) { if (i < a.EditElements().size()) a.EditElements()[i].UseStarRotation = v; });
+            [i](FlareAsset& a, bool v) { if (i < a.EditElements().size()) a.EditElements()[i].UseStarRotation = v; },
+            rebuild);
         AddFlareToggle(content, flare, undo, "Rotate To Flare", e.RotateToFlare,
-            [i](FlareAsset& a, bool v) { if (i < a.EditElements().size()) a.EditElements()[i].RotateToFlare = v; });
+            [i](FlareAsset& a, bool v) { if (i < a.EditElements().size()) a.EditElements()[i].RotateToFlare = v; },
+            rebuild);
         addElementFloat("Rotation Speed", e.RotationSpeed, &LensFlare::FlareElement::RotationSpeed, 0.0f);
 
         AddFlareColorPickerRow(content, "Tint", flare, undo, e.Tint,
@@ -1635,7 +1605,7 @@ void BuildElementSettings(UIElement* parent,
                 {
                     if (i < a.EditElements().size())
                         a.EditElements()[i].*member = v ? 0.0f : LensFlare::kInheritGlobalBoost;
-                }, rebuild);
+                }, rebuild, FlareToggle::WithRows);
             if (overridden)
                 addElementFloat(boost.Label, e.*(boost.Member), boost.Member, 0.0f);
         }
@@ -1667,7 +1637,7 @@ void BuildDefinitionEditor(UIElement* parent,
     AssetManager& assets = EngineCore::GetInstance().GetAssetManager();
     const std::function<void()> rebuild = ctx.RequestInspectorRefresh;
     if (showAssetPath)
-        InspectorUI::AddTextBlock(parent, flare->GetPath().string(), "inspector-asset-path");
+        InspectorUI::AddAssetPathRow(parent, flare->GetPath());
 
     InspectorUI::AddTextBlock(parent, "Flare Setup", "inspector-section-subheader");
     const GUID atlasGuid = ResolveReferenceGuid(assets, *flare, flare->GetAtlasRef());

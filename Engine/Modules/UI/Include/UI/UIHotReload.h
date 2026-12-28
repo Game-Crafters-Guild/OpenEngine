@@ -9,6 +9,7 @@
 
 #include "AssetCore/GUID.h"
 #include "Types/Types.h"
+#include "UI/Internal/StyleBindingIndex.h"
 #include "UI/UIElement.h"
 
 namespace GameEngine
@@ -53,26 +54,22 @@ class UIHotReload final
     // nodes while preserving runtime-added nodes.
     uint64 RegisterLayoutBinding(const GUID& layoutGuid, UIElement* target, LayoutBindMode mode);
 
-    // Apply a specific layout/style reload immediately (UI thread). These are useful
-    // for initial binding/application after registering a binding.
+    // Apply a layout reload immediately (UI thread), for the first application of a new binding.
     void ApplyLayoutNow(const GUID& layoutGuid) { ApplyLayoutReload(layoutGuid); }
-    void ApplyStyleNow(const GUID& styleGuid) { ApplyStyleReload(styleGuid); }
+
+    // Give `target` (null: the whole tree) the current sheets of its styles. An attach calls it
+    // first, so a waiting reload replaces the old sheets in place. The other users of the style
+    // adopt it at the next Pump.
+    void AdoptLoadedStyles(UIElement* target);
 
     // Give the target of a ReconcileChildren binding the layout root's classes and id. This
     // removes the classes and id that the previous layout of the binding gave it.
     // A target without a binding gets no change and a warning.
     void ApplyLayoutRootAttributes(UIElement& target, const UITemplateNode& layoutRoot);
 
-    enum class StyleBindMode : uint8_t
-    {
-        Global = 0, // affects entire UI tree
-        Subtree     // affects only target subtree
-    };
-
-    // Register a UIStyle asset binding. The stylesheet itself is expected to already be attached
-    // (globally or on the element). On AssetReloaded(UIStyle), the binding marks the appropriate
-    // subtree dirty and bumps UIManager's stylesheet-content generation.
-    void RegisterStyleBinding(const GUID& styleGuid, UIElement* target, StyleBindMode mode);
+    // Bind a UIStyle asset to `target` (null: the whole tree), which has the asset's sheets
+    // `cascade` already. A reload of the asset, or of a sheet that it imports, then replaces them.
+    void RegisterStyleBinding(const GUID& styleGuid, UIElement* target, std::vector<StylesheetHandle> cascade);
 
     // Remove the style binding for a specific (styleGuid, target) pair. Used when a
     // subtree's style asset is swapped at runtime so the previous style's binding
@@ -88,10 +85,11 @@ class UIHotReload final
     // Announce a layout this manager reloaded itself so every other UI manager
     // adopts it; this manager applies it directly and drops its own copy.
     void PublishLayoutReload(const GUID& layoutGuid);
-    // Drop layout and subtree style bindings whose target was destroyed, releasing
-    // retained root attributes and stylesheet snapshots.
-    void ReleaseDestroyedSubtreeBindings();
+    // Drop layout bindings whose target was destroyed, with their retained root attributes.
+    void ReleaseDestroyedLayoutBindings();
     void ApplyStyleReload(const GUID& styleGuid);
+    // Replace the sheets of a target by the current ones of its bindings. False when it has them already.
+    bool AdoptLoadedStylesOf(uint64 targetId);
 
     // Track UIStyle @import dependencies so style changes can propagate to importing themes.
     void RefreshStyleImportGraphFor(const GUID& styleGuid);
@@ -143,18 +141,8 @@ class UIHotReload final
     uint64 m_NextBindingId = 1;
     std::vector<LayoutBinding> m_LayoutBindings;
 
-    struct StyleBinding
-    {
-        GUID styleGuid;
-        // Detached dock/pool panels still adopt snapshots; destruction expires the target.
-        UIElement::WeakRef<> target; // empty for Global
-        StyleBindMode mode = StyleBindMode::Global;
-        // Prior snapshots define this binding's slots in the flat attached list
-        // and retain their rules until the target has adopted a new cascade.
-        std::vector<StylesheetHandle> attachedCascade;
-    };
-
-    std::vector<StyleBinding> m_StyleBindings;
+    // Detached dock and pool panels stay in it, so a reload reaches them too.
+    UI::StyleBindingIndex m_StyleBindings;
 
     // importer -> transitive imported guids
     std::unordered_map<GUID, std::vector<GUID>> m_StyleImports;

@@ -55,7 +55,7 @@ class ScreenSpaceShadowPasses
     };
     Rendering::ComputePipelineId m_MatchPipeline{};
     std::unique_ptr<Rendering::ShaderMeta> m_MatchMeta;
-    Rendering::DescriptorSetLayoutDesc m_MatchLayout{};
+    Rendering::DescriptorSetDesc m_MatchSet{{}, "ScreenSpaceShadows.Match.Set0", true};
     // Interns the four pass pipelines and asks the device for them; builds none on the calling thread.
     // The passes take them at record, after the build in flight if it has not landed. False when a
     // pipeline cannot be interned or its build failed: the view then takes no mask.
@@ -81,7 +81,7 @@ class ScreenSpaceShadowPasses
     uint32_t m_ResolveVisibilityBinding = 0;
     uint32_t m_ResolveMaskBinding = 0;
     std::unique_ptr<Rendering::ShaderMeta> m_Meta;
-    Rendering::DescriptorSetLayoutDesc m_Layout{};
+    Rendering::DescriptorSetDesc m_TraceSet{{}, "ScreenSpaceShadows.Set0", true};
     Rendering::SamplerHandle m_Sampler{};
     // Each failure kind logs once, so one kind does not hide the other.
     bool m_WarnedPackageLoadFailure = false;

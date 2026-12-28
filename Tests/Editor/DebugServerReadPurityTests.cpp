@@ -27,15 +27,20 @@
 // Source-level invariant, so it reads the source tree (GE_EDITOR_SOURCE_DIR),
 // the same way PanelDefaultTabIconTests locks its panel-icon defaults.
 
+#include "SourceScan.h"
+
 #include <gtest/gtest.h>
 
-#include <cctype>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <sstream>
 #include <string>
 #include <vector>
+
+using GameEngine::EditorTesting::IsIdentifierCharacter;
+using GameEngine::EditorTesting::LineOfOffset;
+using GameEngine::EditorTesting::ReadSourceFile;
+using GameEngine::EditorTesting::StripCommentsAndLiterals;
 
 namespace
 {
@@ -76,117 +81,6 @@ const DebugServerBannedCall kDebugServerBannedCalls[] = {
 std::filesystem::path DebugServerSourceDir()
 {
     return std::filesystem::path(GE_EDITOR_SOURCE_DIR) / "Source" / "DebugServer";
-}
-
-std::string ReadDebugServerFile(const std::filesystem::path& path)
-{
-    std::ifstream in(path, std::ios::binary);
-    if (!in)
-        return {};
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    return ss.str();
-}
-
-// Blank out comments and literal contents so a banned symbol NAMED in prose
-// (the handler comments say which call they must not make, and why) or in a
-// JSON key does not read as a call. Offsets are preserved so a hit still maps
-// to its real line.
-std::string StripCommentsAndLiterals(const std::string& src)
-{
-    std::string out = src;
-    enum class Scan
-    {
-        Code,
-        LineComment,
-        BlockComment,
-        String,
-        Char
-    };
-    Scan scan = Scan::Code;
-    for (size_t i = 0; i < out.size(); ++i)
-    {
-        const char c = out[i];
-        const char next = (i + 1 < out.size()) ? out[i + 1] : '\0';
-        switch (scan)
-        {
-        case Scan::Code:
-            if (c == '/' && next == '/')
-            {
-                scan = Scan::LineComment;
-                out[i] = out[i + 1] = ' ';
-                ++i;
-            }
-            else if (c == '/' && next == '*')
-            {
-                scan = Scan::BlockComment;
-                out[i] = out[i + 1] = ' ';
-                ++i;
-            }
-            else if (c == '"')
-                scan = Scan::String;
-            else if (c == '\'')
-                scan = Scan::Char;
-            break;
-        case Scan::LineComment:
-            if (c == '\n')
-                scan = Scan::Code;
-            else
-                out[i] = ' ';
-            break;
-        case Scan::BlockComment:
-            if (c == '*' && next == '/')
-            {
-                scan = Scan::Code;
-                out[i] = out[i + 1] = ' ';
-                ++i;
-            }
-            else if (c != '\n')
-                out[i] = ' ';
-            break;
-        case Scan::String:
-            if (c == '\\')
-            {
-                out[i] = ' ';
-                if (i + 1 < out.size() && out[i + 1] != '\n')
-                    out[i + 1] = ' ';
-                ++i;
-            }
-            else if (c == '"')
-                scan = Scan::Code;
-            else if (c != '\n')
-                out[i] = ' ';
-            break;
-        case Scan::Char:
-            if (c == '\\')
-            {
-                out[i] = ' ';
-                if (i + 1 < out.size() && out[i + 1] != '\n')
-                    out[i + 1] = ' ';
-                ++i;
-            }
-            else if (c == '\'')
-                scan = Scan::Code;
-            else if (c != '\n')
-                out[i] = ' ';
-            break;
-        }
-    }
-    return out;
-}
-
-size_t LineOfOffset(const std::string& src, size_t offset)
-{
-    size_t line = 1;
-    for (size_t i = 0; i < offset && i < src.size(); ++i)
-        if (src[i] == '\n')
-            ++line;
-    return line;
-}
-
-bool IsIdentifierCharacter(char c)
-{
-    return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_';
 }
 
 struct BannedCallSite
@@ -234,7 +128,7 @@ TEST(DebugServerReadPurity, NoHandlerReachesForAPerturbingCall)
         if (path.extension() != ".cpp" && path.extension() != ".h")
             continue;
 
-        const std::string raw = ReadDebugServerFile(path);
+        const std::string raw = ReadSourceFile(path);
         ASSERT_FALSE(raw.empty()) << "could not read " << path.string();
         ++scannedFiles;
 

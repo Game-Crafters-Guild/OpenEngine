@@ -7,7 +7,7 @@ foreach(_arg NINJA BUILD_DIR MODULES_FILE EDITOR_SDK_FILE)
     endif()
 endforeach()
 
-# The configure's module list: one "<prebuilt root>|<kind>|<defines>" line per module.
+# The configure's module list: one "<prebuilt root>|<kind>|<module>|<defines>" line per module.
 file(STRINGS "${MODULES_FILE}" _records)
 set(_runtime_roots "")
 set(_editor_roots "")

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Panels/Animation/KeyDrag.h"
+
 #include "UI/UIElement.h"
 #include "UI/UIEvents.h"
 #include <functional>
@@ -22,7 +24,8 @@ public:
     };
 
     using EditGestureFn = std::function<void()>;
-    using KeyframeTimeChangedFn = std::function<bool(int channel, float currentTime, float newTime)>;
+    /// The keys of a running drag of the pointer, all of them at each move. False when the drag is over: the keys stay.
+    using KeysDraggedFn = std::function<bool(const std::vector<Editor::DraggedKey>& keys)>;
     using KeyframeSelectedFn = std::function<void(int channel, int keyIndex, float keyTime)>;
 
     struct TrackRow
@@ -35,6 +38,9 @@ public:
 
     DopeSheetView();
     void SetClip(const Animation::AnimationClip* clip);
+    /// Shows `copy` in the place of the shown clip. The copy has the same channels and keys, so the selection, the range
+    /// and a running drag stay. SetClip() drops them.
+    void ContinueWithCopy(const Animation::AnimationClip* copy);
     void SetTimeRange(float rangeStart, float rangeEnd);
     void SetCurrentTime(float t);
     void SetActiveChannel(int channel);
@@ -46,7 +52,8 @@ public:
     int GetSelectedKeyIndex() const { return m_SelectedKeyIndex; }
     void ClearSelection();
     bool IsBoxSelecting() const { return m_BoxSelecting; }
-    void SetOnKeyframeTimeChanged(KeyframeTimeChangedFn fn) { m_OnKeyframeTimeChanged = std::move(fn); }
+    void SetOnKeysDragged(KeysDraggedFn fn) { m_OnKeysDragged = std::move(fn); }
+    void SetIsChannelLocked(std::function<bool(int channel)> fn) { m_IsChannelLocked = std::move(fn); }
     void SetOnKeyframeSelected(KeyframeSelectedFn fn) { m_OnKeyframeSelected = std::move(fn); }
     void SetOnSelectionChanged(std::function<void()> fn) { m_OnSelectionChanged = std::move(fn); }
     void SetOnSeekToTime(std::function<void(float)> fn) { m_OnSeekToTime = std::move(fn); }
@@ -63,12 +70,13 @@ public:
     void OnGeneratePrimitives(UI::PrimitiveEmitContext& ctx, const ResolvedStyle& style,
                               float x, float y, float w, float h) override;
 private:
-    struct DragKey
-    {
-        int Channel = -1;
-        float CurrentTime = -1.0f;
-        float InitialTime = -1.0f;
-    };
+    bool IsLocked(int channel) const { return m_IsChannelLocked && m_IsChannelLocked(channel); }
+    /// Makes m_DragKeys of the selected keys. A key of a locked channel stays where it is.
+    void TakeSelectionAsDragKeys();
+    /// Moves each key of the drag from its time at the press to the time that `target` gives. The selection follows them.
+    void MoveDragKeys(const std::function<float(float startTime)>& target);
+    /// The latest time that a move of the drag can give a key: a bit after the end of the clip, now or at the press.
+    float GetLatestDragTime() const;
 
     const Animation::AnimationClip* m_Clip = nullptr;
     float m_RangeStart = 0.0f;
@@ -87,6 +95,8 @@ private:
     bool m_PendingEmptyAction = false;
     bool m_BoxSelectModifierDown = false;
     int m_DragChannel = -1;
+    float m_DragStartTime = 0.0f;
+    float m_DragStartDuration = 0.0f;
     float m_DragCurrentTime = 0.0f;
     float m_DragOffsetTime = 0.0f; // time_at_mouse - key_time when drag started (keeps key under cursor)
     float m_EmptyActionStartX = 0.0f;
@@ -98,8 +108,10 @@ private:
     float m_ScaleAnchorTime = 0.0f;
     float m_ScaleInitialDuration = 0.0f;
     std::vector<SelectedKey> m_BoxSelectionSeed;
-    std::vector<DragKey> m_DragKeys;
-    KeyframeTimeChangedFn m_OnKeyframeTimeChanged;
+    std::vector<Editor::DraggedKey> m_DragKeys; // with their times at the press
+    std::vector<SelectedKey> m_LockedDragKeys; // the selected keys that the drag leaves
+    KeysDraggedFn m_OnKeysDragged;
+    std::function<bool(int channel)> m_IsChannelLocked;
     KeyframeSelectedFn m_OnKeyframeSelected;
     std::function<void()> m_OnSelectionChanged;
     std::function<void(float)> m_OnSeekToTime;

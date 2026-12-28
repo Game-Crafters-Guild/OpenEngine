@@ -150,6 +150,22 @@ userSettings.Save();
 ### Atomic saves
 `SettingsStore::Save()` writes to a temp file next to the destination and then renames into place (best-effort atomic replace). This reduces corruption risk on crash/kill during saves.
 
+### A broken settings file
+When a settings file has merge markers, or a slip in its JSON, the editor does not write it. A notice in the Scene View names the file and the line.
+
+1. Click **Open the File**, correct the file and save it.
+2. For merge markers, tell version control that the conflict is resolved, for example with `git add`.
+
+The editor reads the file again by itself and saves the changes that you made in the meantime. A setting to which you gave another value in the file keeps the value of the file, and a notice names it. The editor asks before it closes with a change that still waits.
+
+When the corrected file cannot be written, for example because it is read-only, the changes wait on. Make the file writable, then click **Try Again**.
+
+**Start with Default Settings** makes a new file. The old one stays beside it as `ProjectSettings (Recovered).json`.
+
+`SettingsStore::Load()` gives the settings from before the break, with the changes that wait. It returns false when the editor never read the file and cannot tell them from the merge; the store then has only the changes that wait.
+
+Code that keeps settings in memory and saves them as a group loads them again after a repair. Use `SubscribePreferencesRepaired()` for the editor preferences, and `SettingsFiles::Repaired()` for another file.
+
 ## The OS Documents folder
 
 Header: `Engine/Include/Core/ApplicationPaths.h`

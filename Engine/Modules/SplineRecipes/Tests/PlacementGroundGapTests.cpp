@@ -80,8 +80,7 @@ constexpr float32 kHeightTolerance = 1.0e-3f;
 constexpr float32 kPieceHalfXZ = 1.0f;
 constexpr float32 kPieceHalfY = 0.1f;
 
-// The tilt the route pieces this instrument was built for actually carry: the
-// review measured 19 of 20 pieces between 13 and 50 degrees.
+// The tilt of typical route pieces: most stand between 13 and 50 degrees.
 constexpr float32 kPitchDeg = 30.0f;
 
 constexpr float32 kDegToRad = 3.14159265358979323846f / 180.0f;
@@ -595,7 +594,7 @@ TEST(PlacementGroundGap, YawedPieceProbesOnlyGroundItActuallyCovers)
     }
 }
 
-// The property the review asked to preserve: whatever the orientation, lifting a
+// Whatever the orientation, lifting a
 // piece lifts every gap by exactly the lift, and moves no probe.
 TEST(PlacementGroundGap, LiftingAPieceLiftsEveryGapByTheSameAmount)
 {

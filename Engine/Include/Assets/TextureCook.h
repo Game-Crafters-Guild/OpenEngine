@@ -50,15 +50,9 @@ enum class TextureCookUsage : uint8 {
     Packed        // multi-channel packed data (metallicRoughness / ORM) -> BC7
 };
 
-// Shared material-slot interpretation for renderer binds and offline export.
-// Unknown/custom slots return Auto; colour slots retain the source-format colour default.
-//
-// It is also the one table that decides a slot's colour space: everything that is
-// not Color is linear data (IsLinearTextureSlot). The triplanar normal layers
-// (top/side/bottom) carry tangent-space normals and are gamma-corrupted if they
-// upload as sRGB, which is why they are listed; the three triplanar ALBEDO names
-// hold colour and are deliberately absent from that set. Re-classifying a slot
-// here therefore changes both its compression and its upload format.
+// The cook usage of a material slot, for renderer binds and the export; Auto for an unknown slot.
+// Normal, Mask and Packed slots hold linear data (IsLinearTextureSlot), so a new class here changes
+// both the slot's compression and its upload format. The triplanar albedo names hold color.
 TextureCookUsage TextureCookUsageForMaterialSlot(StringId slotName);
 
 // The name of a slot TextureCookUsageForMaterialSlot classifies, for messages that
@@ -84,10 +78,8 @@ std::optional<TextureCookUsage> WidenTextureCookUsage(TextureCookUsage current, 
 // right for LDR (sRGB) and HDR (linear) sources alike.
 bool IsLinearTextureUsage(TextureCookUsage usage);
 
-// The same question asked of a material slot. It is what the renderer tags a
-// data texture with at bind time, what the export writes into staged package
-// metadata, and what a package's committed colour-space rows are reconciled
-// against.
+// The same question for a material slot. A bind tags a data texture by it and by the surface's
+// `linear` declarations; the export stages only its answer in package metadata.
 bool IsLinearTextureSlot(StringId slotName);
 
 // Per-texture sampler filtering (kTextureFilterMetaKey) overrides the material's
@@ -224,9 +216,9 @@ std::string TextureCookArtifactName(const GUID& guid, uint64 sourceHash,
 // The normal-variance companion's file beside its parent artifact, under the parent's key.
 std::filesystem::path TextureCookVarianceCompanionPath(const std::filesystem::path& parentArtifact);
 
-// Removes the files beside `kept` that it supersedes: the artifacts of the same GUID and output
-// under another source or config, their companions and their temporary files. The artifacts of the
-// GUID's other outputs stay, because one source can cook to more than one output.
+// Removes the files beside `kept`, an artifact that was just written, that it supersedes: every file of the
+// GUID under another source; of the same source and output all artifacts but the last few written, with their
+// companions, and the temporary files.
 void RemoveSupersededTextureCookArtifacts(const std::filesystem::path& kept, const GUID& guid,
                                           TextureCookOutput output);
 

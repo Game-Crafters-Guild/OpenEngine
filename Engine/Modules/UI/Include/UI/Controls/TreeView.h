@@ -10,6 +10,7 @@
 #include "UI/Interaction/Payload.h"
 #include "UI/Interaction/Selection.h"
 #include "UI/Interaction/DropTarget.h"
+#include "UI/TypeAhead.h"
 #include "UI/VirtualizationCoordinator.h"
 #include "Types/FlatSet.h"
 #include "Types/Types.h"
@@ -91,8 +92,7 @@ class TreeView : public UIElement
         m_WindowCore.Reset();
         m_LastViewportW = -1.0f;
         m_LastViewportHPx = -1;
-        m_TypeAheadRepeatKey = -1;
-        m_TypeAheadLastKeyTime = {};
+        m_TypeAhead.Reset();
         MarkDirty(ChildrenDirty | VisualDirty | LayoutDirty);
     }
     void SetSelectionModel(UI::Interaction::ISelectionModel* model) { m_Selection = model; }
@@ -158,6 +158,11 @@ class TreeView : public UIElement
         for (TreeId id : m_Expanded)
             fn(id);
     }
+
+    /// When true, a change of the list leaves the rows in view in their place: the view goes with the shown item that
+    /// moved the least. A view at the top stays at the top, so that a new first item shows. Off, the scroll offset
+    /// stays, as a list that sorts by a changing value needs.
+    void SetHoldsRowsInView(bool v) { m_HoldsRowsInView = v; }
 
     // Convenience: expand all expandable nodes from the current provider and rebuild the UI.
     void ExpandAll();
@@ -293,16 +298,31 @@ class TreeView : public UIElement
     void OnOwnerManagerChanged(UIManager* owner) override;
 
   private:
+    struct RowSlot;
+
     void RebuildFlatList();
-    // id -> index into m_Flat via m_FlatIndexById, or -1. Consistent with m_Flat
-    // because both are only (re)built together in RebuildFlatList.
+    // Appends the row of `id` to m_Flat, and the rows below it while it is open.
+    void AppendFlatRows(TreeId id, int depth);
+    // The index of `id` in m_Flat, or -1. A scan: only a user's gesture and a scrolled list that changed ask.
     int FlatIndexOf(TreeId id) const;
     void EnsureRowPoolSize(int desired);
     void EnsureAttachedRows(int desired);
-    // Returns true when the bind marked the row subtree dirty (binding changed or
-    // this bind is part of a data refresh) so the Host reports a Rebind impact.
+    // Shows the item at `itemIndex` in the slot. A row that already holds the item keeps its content unless it is
+    // stale: it only takes its line, depth, foldout and state. Returns whether the row changed what it shows.
     bool BindRow(int slotIndex, int itemIndex);
+    // Fills the row of `slot` with its item's content: what the provider and the row callback give.
+    void BindRowContent(RowSlot& slot);
+    // Sets the foldout of `slot` from its item: none, closed or open.
+    void UpdateRowFoldout(const RowSlot& slot);
+    // Sets the state of `slot` that changes with no provider mark: selected, moved by a drag, locked.
+    void UpdateRowState(const RowSlot& slot);
     void UnbindRow(int slot);
+    // Every held row takes its content again at its next bind.
+    void MarkHeldRowsStale();
+    // Gives each held row the slot of its item's line in the window, so that the element stays with its item.
+    void MoveHeldRowsToTheirLines(int first, int desired);
+    // How many lines down the shown item that moved the least went since the rows were bound.
+    int LinesTheViewMoved(float scrollY, float viewportHeight) const;
     void DestroyTailSlot();
     void UpdateVirtualization(VirtualizationCoordinator::Reason reason);
     // Enqueues a DataChanged virtualization pass on the owning manager, or runs it now when the
@@ -427,12 +447,16 @@ class TreeView : public UIElement
 
     // Internal scroll + content container
     float MeasureNaturalRowWidth() const;
+    // Measures the rows of the last pass, once they are laid out. True when their width changed.
+    bool UpdateNaturalRowWidth();
 
     ScrollView* m_Scroll = nullptr; // not owned (child)
     bool m_HorizontalScrollEnabled = false;
-    // Last pass that could actually measure rows, so a pass with none does not
-    // read as "the content is narrow".
-    mutable float m_LastNaturalWidth = 0.0f;
+    // The widest row since the list last changed as a whole. Another set of bound rows never narrows it: the horizontal
+    // bar takes height from the view, so the row that brings the bar can lose its line to it.
+    float m_NaturalRowWidth = 0.0f;
+    bool m_HasRowsToMeasure = false;
+    bool m_MeasureStartsAnew = false; // the next measure forgets the width before the change of the whole list
     UIElement* m_Content = nullptr; // not owned (child of m_Scroll viewport)
 
     struct FlatItem
@@ -450,6 +474,7 @@ class TreeView : public UIElement
         TreeId boundId = 0;        // current id bound to this slot
         int boundIndex = -1;       // index into m_Flat
         int boundDepth = 0;
+        bool stale = false; // the item's content may differ from what the row shows
         bool attached = true;
         std::unique_ptr<UIElement> detached; // ownership when not attached to DOM
     };
@@ -463,13 +488,7 @@ class TreeView : public UIElement
     // fixed-height row) and resolves first-visible via FirstFromUniform.
     UI::VirtualWindowCore m_WindowCore;
 
-    // id -> index into m_Flat, rebuilt with m_Flat in RebuildFlatList (kept
-    // consistent because m_Flat is only mutated there). Replaces the O(N) flat
-    // scans behind ScrollToItem, shift-click range, type-ahead, and arrow-key nav.
-    FastHashMap<TreeId, int> m_FlatIndexById;
-
-    // Scratch reused each update to map a Subset changeset's ids to the flat pool
-    // slots currently bound to them (keeps the core id-type-free).
+    // Scratch reused each update: the pool slots whose rows are stale (keeps the core id-type-free).
     std::vector<int> m_ChangedSlotScratch;
 
     // OnPostLayout viewport-coalescing cache (independent of the core's guard):
@@ -486,12 +505,11 @@ class TreeView : public UIElement
     float m_ChildIndentPx = 16.0f;
     float m_IconSizePx = 14.0f;
     int m_Overscan = 4;
+    // A refresh, or an edit of the tree's own options, asks for a new list and new content in every row. A structure
+    // change of the provider does not set it: that pass reads the list again and keeps the content of held rows.
     bool m_FlatDirty = true;
-    // True while UpdateVirtualization rebinds after a data-driven flat-list
-    // rebuild: a row can rebind the same id at the same flat index with
-    // changed underlying content, so BindRow must restyle even when the
-    // binding compare says "unchanged". Re-derived on every virtualization
-    // pass.
+    // True while UpdateVirtualization binds after a change of every item: a stale row can hold
+    // the same id with other content, so its bind restyles the subtree.
     bool m_BindingFromDataRefresh = false;
 
     UI::ModuleOwnedCallback<void(TreeId)> m_OnSelectionChanged{this, kOnSelectionChangedSlot};
@@ -516,7 +534,10 @@ class TreeView : public UIElement
     UI::ModuleOwnedCallback<void(const UI::Interaction::DropRequest&)>
         m_OnPerformDrop{this, kOnPerformDropSlot};
     UI::Interaction::DropPreviewState m_DropPreview{};
-    UIElement* m_DropIndicator = nullptr; // owned by root UI tree (created on demand)
+    // The drop line in `root`, the root of the window that the tree is in. Made on the first call for that window.
+    UIElement& DropIndicatorIn(UIElement& root);
+    void HideDropIndicator();
+    WeakRef<> m_DropIndicator; // a child of the window's root
 
     // Drag source state
     std::function<UI::Interaction::DragPayload(TreeId)> m_DragPayloadBuilder;
@@ -566,6 +587,7 @@ class TreeView : public UIElement
 
     // Options/state
     bool m_ShowRoot = false;
+    bool m_HoldsRowsInView = false;
     FlatSet<TreeId> m_Expanded;
     
     // Drag-to-toggle state for entity icons (enable/disable)
@@ -586,11 +608,10 @@ class TreeView : public UIElement
 
     // Flat-list generation counter: increments whenever we rebuild the flattened
     // item list. Carried in the core guard's StructureGeneration so a flat rebuild
-    // breaks the ring shortcut and forces a full rebind against the new mapping.
+    // breaks the ring shortcut and the core visits every line of the new mapping.
     std::uint64_t m_FlatGeneration = 1;
 
-    std::chrono::steady_clock::time_point m_TypeAheadLastKeyTime{};
-    int m_TypeAheadRepeatKey = -1;
+    UI::TypeAhead m_TypeAhead;
 };
 
 } // namespace GameEngine

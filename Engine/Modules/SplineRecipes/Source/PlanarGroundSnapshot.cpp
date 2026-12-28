@@ -98,36 +98,6 @@ std::vector<AABB> CollectPlanGroundBoxes(const PavingWorld& paved, const PavingG
     return boxes;
 }
 
-// Fetches the level-0 pages under `overlap`, a rectangle in the frame of `anchor`.
-void FetchPagesForOverlap(TerrainECS::TerrainService& terrainService, const Components::Terrain& terrain,
-                          const Mathematics::WorldPosition& anchor, const Rect& overlap, float32 spacingX,
-                          float32 spacingZ)
-{
-    const float32 stepX = std::max(spacingX, static_cast<float32>(PageStreaming::kPageOwnedSamples) * spacingX);
-    const float32 stepZ = std::max(spacingZ, static_cast<float32>(PageStreaming::kPageOwnedSamples) * spacingZ);
-    const float32 maxX = overlap.Right();
-    const float32 maxZ = overlap.Bottom();
-    for (float32 worldZ = overlap.Y;; worldZ += stepZ)
-    {
-        const float32 sampleZ = std::min(worldZ, maxZ);
-        for (float32 worldX = overlap.X;; worldX += stepX)
-        {
-            const float32 sampleX = std::min(worldX, maxX);
-            terrainService.FetchFinestHeightPage(terrain, anchor + Vector3(sampleX, 0.0f, sampleZ));
-            if (sampleX >= maxX)
-                break;
-        }
-        if (sampleZ >= maxZ)
-            break;
-    }
-}
-
-// A world height in the frame whose anchor height is `anchorY`. An anchor at height 0 keeps the 32-bit value.
-float32 FrameHeight(float32 worldHeight, float64 anchorY)
-{
-    return anchorY == 0.0 ? worldHeight : static_cast<float32>(static_cast<float64>(worldHeight) - anchorY);
-}
-
 // One lattice axis in a group's frame. On an axis whose anchor is 0 the corner and the steps are the terrain's
 // 32-bit values, as a 32-bit world reader computes them; else the exact corner minus the anchor in double.
 struct LatticeAxis
@@ -337,14 +307,6 @@ bool CopyTerrainPatches(TerrainECS::TerrainService& terrainService, const Compon
             return false;
         totalSamples += patchSamples;
 
-        if (surface.HasPageSource())
-        {
-            FetchPagesForOverlap(terrainService, terrain, anchor, overlap, spacingX, spacingZ);
-            surface = terrainService.SurfaceQuery(terrain, worldTransform);
-            if (!surface.IsValid())
-                continue;
-        }
-
         PlanarGroundPatch patch;
         patch.TerrainIndex = terrainIndex;
         patch.OriginX = axisX.At(indexMinX);
@@ -375,13 +337,7 @@ bool CopyTerrainPatches(TerrainECS::TerrainService& terrainService, const Compon
 float32 PlanarGroundSnapshot::Sample(const Vector2& xz, float32 ceilingY, float32 fallbackY, ConformMissTally& misses,
                                      bool& outIncomplete) const
 {
-    const float32 rayOriginY = ceilingY + kConformRayLift;
-    const float32 rayMinY = rayOriginY - kConformRayMaxDistance;
-    bool hit = false;
-    float32 bestDistance = kConformRayMaxDistance;
-    float32 bestY = fallbackY;
-    bool bestCoarse = false;
-
+    ConformColumn column(Vector3(xz.x, ceilingY, xz.y));
     for (uint32 terrainIndex = 0; terrainIndex < TerrainFootprints.size(); ++terrainIndex)
     {
         if (!RectContains(TerrainFootprints[terrainIndex], xz))
@@ -396,26 +352,24 @@ float32 PlanarGroundSnapshot::Sample(const Vector2& xz, float32 ceilingY, float3
             if (!TrySamplePatch(patch, xz, heightY, coarse))
                 continue;
             coveredByPatch = true;
-            if (std::isnan(heightY) || heightY > rayOriginY || heightY < rayMinY)
-                break;
-            const float32 distance = rayOriginY - heightY;
-            if (distance < bestDistance)
-            {
-                bestDistance = distance;
-                bestY = heightY;
-                bestCoarse = coarse;
-                hit = true;
-            }
+            column.Add(heightY, coarse);
             break;
         }
         if (!coveredByPatch)
             outIncomplete = true;
     }
 
-    misses.Record(hit, false, Vector3(xz.x, ceilingY, xz.y));
-    if (hit && bestCoarse)
-        ++misses.CoarseHeights;
-    return (hit ? bestY : fallbackY) + kGroundSurfaceLiftMeters;
+    return column.Landing(misses).value_or(fallbackY) + kGroundSurfaceLiftMeters;
+}
+
+bool PlanHeightsLanded(ECS::World& world, const PavingWorld& paved, const PavingGroup& group, const PavingPlan& plan)
+{
+    std::vector<Rect> areas;
+    for (const AABB& box : CollectPlanGroundBoxes(paved, group, plan))
+        if (!box.IsEmpty())
+            areas.push_back(Rect::FromEdges(box.min.x, box.min.z, box.max.x, box.max.z));
+    return TerrainECS::RequestFinestSurfaceHeights(world, group.Anchor, areas) !=
+           TerrainECS::FinestHeightsState::Loading;
 }
 
 bool BuildPlanarGroundSnapshot(ECS::World& world, const PavingWorld& paved, const PavingGroup& group,

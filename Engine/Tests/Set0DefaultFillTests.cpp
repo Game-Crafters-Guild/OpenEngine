@@ -2,7 +2,9 @@
 #include "Engine/Rendering/Pipeline/Nodes/PipelineNodeUtils.h"
 #include "Memory/AllocationCountScope.h"
 #include "Rendering/Core/Device.h"
+#include "Rendering/Materials/MaterialBuilder.h"
 #include "Rendering/Materials/Shader/ShaderMeta.h"
+#include "Rendering/ShaderCache/ShaderPackageIO.h"
 #include "SharedHeadlessDevice.h"
 #include "TestEnvVar.h"
 
@@ -27,8 +29,10 @@ static void PrintTo(const DescriptorWrite& write, std::ostream* out)
 
 using namespace GameEngine::Rendering;
 using GameEngine::Engine::Renderer::Pipeline::Nodes::Detail::CollectSet0PlaceholderWrites;
-using GameEngine::Engine::Renderer::Pipeline::Nodes::Detail::DefaultFillUnwrittenSet0Bindings;
+using GameEngine::Engine::Renderer::Pipeline::Nodes::Detail::CompleteSet0Writes;
 using GameEngine::Engine::Renderer::Pipeline::Nodes::Detail::kSet0InlineBindings;
+using GameEngine::Engine::Renderer::Pipeline::Nodes::Detail::Set0BlackImages;
+using GameEngine::Engine::Renderer::Pipeline::Nodes::Detail::Set0Writes;
 using GameEngine::Engine::Renderer::Pipeline::Nodes::Detail::WrittenSet0Bindings;
 
 namespace
@@ -63,49 +67,38 @@ BufferHandle CreatePlaceholderBuffer(IDevice& device, const char* debugName)
 }
 } // namespace
 
-// The fill skips each binding the pass wrote: a buffer it did not write gets the placeholder, and a
+// Completing the writes skips each binding the pass wrote: a buffer it did not write gets the placeholder, and a
 // storage image it did not write is reported, never defaulted.
 TEST(Set0DefaultFill, OnlyTheBindingsThePassDidNotWriteAreFilledOrReported)
 {
-    SharedDeviceReleaseRetirement retirement;
-    IDevice* device = SharedHeadlessDevice();
-    if (!device)
-        GTEST_SKIP() << "No Vulkan device available";
-
     DescriptorSetLayoutDesc layout{};
     layout.bindings = {ComputeBinding(0, DescriptorType::UniformBuffer),
                        ComputeBinding(3, DescriptorType::StorageImage),
                        ComputeBinding(5, DescriptorType::StorageBuffer)};
-    DescriptorSetDesc setDesc{};
-    setDesc.layout = layout;
-    setDesc.transient = true;
-    setDesc.debugName = "Set0DefaultFill.Set";
-    const DescriptorSetHandle set = device->CreateDescriptorSet(setDesc);
-    ASSERT_TRUE(set.IsValid());
-    const BufferHandle placeholder = CreatePlaceholderBuffer(*device, "Set0DefaultFill.Placeholder");
-    ASSERT_TRUE(placeholder.IsValid());
+    const BufferHandle placeholder{21};
     const ShaderMeta meta{};
 
-    const auto fill = [&](const WrittenSet0Bindings& written, bool& reported)
+    // The number of placeholder writes that completing the pass's writes of `written` adds.
+    const auto placeholders = [&](std::initializer_list<uint32_t> written, bool& reported)
     {
-        return DefaultFillUnwrittenSet0Bindings(device, set, layout, meta, written, placeholder, {}, {},
-                                                "Set0DefaultFill", reported);
+        Set0Writes writes;
+        for (uint32_t binding : written)
+            writes.PushBack({.Binding = binding});
+        CompleteSet0Writes(layout, meta, writes, placeholder, {}, {}, "Set0DefaultFill", reported);
+        return writes.Size() - written.size();
     };
 
     bool reported = false;
-    EXPECT_FALSE(fill(Written({5, 0, 3}), reported));
+    EXPECT_EQ(placeholders({5, 0, 3}, reported), 0u);
     EXPECT_FALSE(reported);
 
     reported = false;
-    EXPECT_TRUE(fill(Written({3, 5}), reported));
+    EXPECT_EQ(placeholders({3, 5}, reported), 1u);
     EXPECT_TRUE(reported);
 
     reported = false;
-    EXPECT_FALSE(fill(Written({0, 5}), reported));
+    EXPECT_EQ(placeholders({0, 5}, reported), 0u);
     EXPECT_TRUE(reported);
-
-    device->DestroyBuffer(placeholder);
-    device->DestroyDescriptorSet(set);
 }
 
 // Each placeholder kind gets a write of its binding, its type and its placeholder handles. A storage image, an
@@ -128,7 +121,7 @@ TEST(Set0DefaultFill, EachPlaceholderKindIsWrittenWithItsHandles)
 
     GameEngine::InlineVector<DescriptorWrite, kSet0InlineBindings> writes;
     GameEngine::InlineVector<uint32_t, kSet0InlineBindings> missing;
-    CollectSet0PlaceholderWrites(layout, written, buffer, texture, sampler, writes, missing);
+    CollectSet0PlaceholderWrites(layout, written, buffer, Set0BlackImages{.View2D = texture}, sampler, writes, missing);
     const std::vector<DescriptorWrite> everyKind = {
         {.Binding = 0, .Type = DescriptorType::UniformBuffer, .Buffer = buffer},
         {.Binding = 1, .Type = DescriptorType::StorageBuffer, .Buffer = buffer},
@@ -140,7 +133,7 @@ TEST(Set0DefaultFill, EachPlaceholderKindIsWrittenWithItsHandles)
 
     writes.Clear();
     missing.Clear();
-    CollectSet0PlaceholderWrites(layout, written, buffer, TextureHandle{}, sampler, writes, missing);
+    CollectSet0PlaceholderWrites(layout, written, buffer, Set0BlackImages{}, sampler, writes, missing);
     const std::vector<DescriptorWrite> noTexture = {
         {.Binding = 0, .Type = DescriptorType::UniformBuffer, .Buffer = buffer},
         {.Binding = 1, .Type = DescriptorType::StorageBuffer, .Buffer = buffer},
@@ -149,12 +142,92 @@ TEST(Set0DefaultFill, EachPlaceholderKindIsWrittenWithItsHandles)
     EXPECT_EQ(std::vector<uint32_t>(missing.begin(), missing.end()), (std::vector<uint32_t>{2, 3, 5, 6}));
 }
 
+// An unwired sampled image gets the black image of the view dimension its layout declares: a view of another
+// dimension is an invalid bind group on WebGPU and an undefined read on Vulkan. A 3D or cube array has none.
+TEST(Set0DefaultFill, EachSampledImageGetsTheBlackImageOfItsViewDimension)
+{
+    const Set0BlackImages black{.View2D = TextureHandle{31}, .View2DArray = TextureHandle{32},
+                                .Cube = TextureHandle{33}, .View3D = TextureHandle{34}};
+    const SamplerHandle sampler{13};
+    const auto image = [](uint32_t binding, uint32_t imageDim, bool arrayed)
+    {
+        DescriptorBinding layoutBinding = ComputeBinding(binding, DescriptorType::CombinedImageSampler);
+        layoutBinding.imageDim = imageDim;
+        layoutBinding.imageArrayed = arrayed;
+        return layoutBinding;
+    };
+    DescriptorSetLayoutDesc layout{};
+    layout.bindings = {image(0, 2, false), image(1, 2, true), image(2, 4, false), image(3, 3, false),
+                       image(4, 4, true)};
+
+    GameEngine::InlineVector<DescriptorWrite, kSet0InlineBindings> writes;
+    GameEngine::InlineVector<uint32_t, kSet0InlineBindings> missing;
+    CollectSet0PlaceholderWrites(layout, Written({}), BufferHandle{11}, black, sampler, writes, missing);
+    const std::vector<DescriptorWrite> byDimension = {
+        {.Binding = 0, .Type = DescriptorType::CombinedImageSampler, .Texture = black.View2D, .Sampler = sampler},
+        {.Binding = 1, .Type = DescriptorType::CombinedImageSampler, .Texture = black.View2DArray, .Sampler = sampler},
+        {.Binding = 2, .Type = DescriptorType::CombinedImageSampler, .Texture = black.Cube, .Sampler = sampler},
+        {.Binding = 3, .Type = DescriptorType::CombinedImageSampler, .Texture = black.View3D, .Sampler = sampler}};
+    EXPECT_EQ(std::vector<DescriptorWrite>(writes.begin(), writes.end()), byDimension);
+    EXPECT_EQ(std::vector<uint32_t>(missing.begin(), missing.end()), (std::vector<uint32_t>{4}));
+}
+
+// The clouds' composite reads the sky light from a cube (uSkyIrradiance). A graph that does not wire it gets the
+// black cube, from the shader's own reflection; its 2D scene color keeps the black 2D image.
+TEST(Set0DefaultFill, TheCloudsCompositeSkyLightLeftOutGetsTheBlackCube)
+{
+    ShaderPackage package{};
+    std::string error;
+    ASSERT_TRUE(LoadShaderPkg("Shaders/volumetric_clouds_composite.shaderpkg", ShaderSourceKind::SpirV, package, &error))
+        << error;
+    const DescriptorSetMeta* set0 = nullptr;
+    for (const DescriptorSetMeta& set : package.meta.Sets)
+    {
+        if (set.Set == 0)
+            set0 = &set;
+    }
+    ASSERT_NE(set0, nullptr);
+    DescriptorSetLayoutDesc layout{};
+    MaterialBuilder::FillSetLayout(*set0, layout);
+
+    const auto bindingOf = [&](std::string_view name)
+    {
+        for (const DescriptorBindingMeta& binding : set0->Bindings)
+        {
+            if (binding.Name == name)
+                return binding.Binding;
+        }
+        ADD_FAILURE() << name << " is not in set 0 of the composite";
+        return ~0u;
+    };
+    const uint32_t skyIrradiance = bindingOf("uSkyIrradiance");
+    const uint32_t sceneColor = bindingOf("uSceneColor");
+
+    const Set0BlackImages black{.View2D = TextureHandle{31}, .View2DArray = TextureHandle{32},
+                                .Cube = TextureHandle{33}, .View3D = TextureHandle{34}};
+    GameEngine::InlineVector<DescriptorWrite, kSet0InlineBindings> writes;
+    GameEngine::InlineVector<uint32_t, kSet0InlineBindings> missing;
+    CollectSet0PlaceholderWrites(layout, Written({}), BufferHandle{11}, black, SamplerHandle{13}, writes, missing);
+    const auto boundTexture = [&](uint32_t binding)
+    {
+        for (const DescriptorWrite& write : writes)
+        {
+            if (write.Binding == binding)
+                return write.Texture;
+        }
+        return TextureHandle{};
+    };
+    EXPECT_EQ(boundTexture(skyIrradiance).id, black.Cube.id) << "a samplerCube slot takes the black cube";
+    EXPECT_EQ(boundTexture(sceneColor).id, black.View2D.id) << "a sampler2D slot keeps the black 2D image";
+}
+
 namespace
 {
 constexpr int kWarmupFills = 1;
 constexpr int kMeasuredFills = 16;
 
-// Fills every placeholder kind on `device` after one fill that logs, and counts this thread's heap allocations.
+// Completes a pass that wrote nothing with every placeholder kind and writes the set, after one completion that logs.
+// Counts this thread's heap allocations.
 void MeasureSteadyFills(IDevice& device, uint64_t& measuredAllocations)
 {
     DescriptorSetLayoutDesc layout{};
@@ -194,7 +267,6 @@ void MeasureSteadyFills(IDevice& device, uint64_t& measuredAllocations)
     const SamplerHandle sampler = device.CreateSampler(SamplerDesc::PointClamp());
     ASSERT_TRUE(sampler.IsValid());
 
-    const WrittenSet0Bindings written{};
     bool reported = false;
     measuredAllocations = 0;
     for (int fill = 0; fill < kWarmupFills + kMeasuredFills; ++fill)
@@ -202,8 +274,11 @@ void MeasureSteadyFills(IDevice& device, uint64_t& measuredAllocations)
         uint64_t allocations = 0;
         {
             GameEngine::Memory::AllocationCountScope count(GameEngine::Memory::CountWindow::ThisThread);
-            EXPECT_TRUE(DefaultFillUnwrittenSet0Bindings(&device, set, layout, meta, written, placeholder, texture,
-                                                         sampler, "Set0DefaultFill", reported));
+            Set0Writes writes;
+            CompleteSet0Writes(layout, meta, writes, placeholder, Set0BlackImages{.View2D = texture}, sampler, "Set0DefaultFill",
+                               reported);
+            EXPECT_FALSE(writes.Empty());
+            device.WriteDescriptorSet(set, writes);
             allocations = count.Count();
         }
         if (fill >= kWarmupFills)
@@ -218,8 +293,8 @@ void MeasureSteadyFills(IDevice& device, uint64_t& measuredAllocations)
 }
 } // namespace
 
-// A pass runs the fill on every frame. On the descriptor-buffer path, a steady fill of every placeholder kind takes
-// nothing from the heap.
+// A pass completes its writes on every frame, and writes a set that binds the upload ring on every frame. On the
+// descriptor-buffer path, a steady fill of every placeholder kind takes nothing from the heap.
 TEST(Set0DefaultFill, ASteadyFillAllocatesNothingOnTheDescriptorBufferPath)
 {
     SharedDeviceReleaseRetirement retirement;

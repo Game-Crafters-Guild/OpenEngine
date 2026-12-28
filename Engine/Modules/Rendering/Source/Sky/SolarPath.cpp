@@ -2,12 +2,16 @@
 
 #include <algorithm>
 #include <cmath>
+#include <numbers>
 
 namespace GameEngine {
 namespace Rendering {
 namespace {
 
-constexpr double kPi = 3.14159265358979323846;
+constexpr double kPi = std::numbers::pi;
+constexpr float kTwoPiFloat = 2.0f * std::numbers::pi_v<float>;
+// The sky goldens pin float pi bit for bit.
+static_assert(std::numbers::pi_v<float> == 3.14159265f);
 constexpr double kDegreesToRadians = kPi / 180.0;
 constexpr double kRadiansToDegrees = 180.0 / kPi;
 constexpr double kTropicalYearDays = 365.2422;
@@ -46,6 +50,18 @@ double MeanAnomaly(double day)
     return 2.0 * kPi * (day - kPerihelionDay) / kTropicalYearDays;
 }
 
+// The sun's ecliptic longitude on `dayOfYear` from the March equinox, in radians: the mean motion
+// plus the equation of center, 2e (sin M(day) - sin M(equinox)). The difference of sines is written
+// as a product so the longitude is exactly zero on the equinox day, whatever the rounding of each sine.
+double SunEclipticLongitudeRadians(int32_t dayOfYear)
+{
+    const double day = static_cast<double>(SanitisedDay(dayOfYear));
+    const double equinox = static_cast<double>(kMarchEquinoxDay);
+    const double meanMotion = 2.0 * kPi * (day - equinox) / kTropicalYearDays;
+    const double midAnomaly = 0.5 * (MeanAnomaly(day) + MeanAnomaly(equinox));
+    return meanMotion + 4.0 * kOrbitalEccentricity * std::cos(midAnomaly) * std::sin(0.5 * meanMotion);
+}
+
 } // namespace
 
 float SanitisedHeadingDegrees(float degrees)
@@ -61,15 +77,7 @@ float SanitisedHeadingDegrees(float degrees)
 
 float SolarDeclinationRadians(int32_t dayOfYear)
 {
-    const double day = static_cast<double>(SanitisedDay(dayOfYear));
-    const double equinox = static_cast<double>(kMarchEquinoxDay);
-    // Ecliptic longitude from the March equinox: the mean motion plus the equation of centre,
-    // 2e (sin M(day) - sin M(equinox)). The difference of sines is written as a product so the
-    // longitude is exactly zero on the equinox day, whatever the rounding of each sine.
-    const double meanMotion = 2.0 * kPi * (day - equinox) / kTropicalYearDays;
-    const double midAnomaly = 0.5 * (MeanAnomaly(day) + MeanAnomaly(equinox));
-    const double longitude =
-        meanMotion + 4.0 * kOrbitalEccentricity * std::cos(midAnomaly) * std::sin(0.5 * meanMotion);
+    const double longitude = SunEclipticLongitudeRadians(dayOfYear);
     return static_cast<float>(std::asin(std::sin(kAxialTiltRadians) * std::sin(longitude)));
 }
 
@@ -79,6 +87,8 @@ SolarPathAngles EarthPathAngles(const SolarSite& site)
     angles.PoleAltitudeRadians = SanitisedAltitudeRadians(site.LatitudeDegrees);
     angles.PoleHeadingRadians = HeadingRadians(site.NorthDegrees);
     angles.DeclinationRadians = static_cast<double>(SolarDeclinationRadians(site.DayOfYear));
+    angles.EclipticTiltRadians = kAxialTiltRadians;
+    angles.SunEclipticLongitudeRadians = SunEclipticLongitudeRadians(site.DayOfYear);
     return angles;
 }
 
@@ -96,6 +106,11 @@ SolarPathAngles CustomPathAngles(float axisAltitudeDegrees, float axisHeadingDeg
     const double declinationDegrees =
         static_cast<double>(noonHeight) + static_cast<double>(SanitisedAltitudeDegrees(axisAltitudeDegrees)) - 90.0;
     angles.DeclinationRadians = std::clamp(declinationDegrees, -90.0, 90.0) * kDegreesToRadians;
+    // No date: Earth's tilt, or the declination's size where larger, with the sun on the half of the
+    // ecliptic where the declination rises, so sin(declination) = sin(tilt) sin(longitude).
+    angles.EclipticTiltRadians = std::max(kAxialTiltRadians, std::abs(angles.DeclinationRadians));
+    angles.SunEclipticLongitudeRadians = std::asin(
+        std::clamp(std::sin(angles.DeclinationRadians) / std::sin(angles.EclipticTiltRadians), -1.0, 1.0));
     return angles;
 }
 
@@ -134,21 +149,35 @@ SolarFrame MakeSolarFrame(const SolarPathAngles& angles)
 
     frame.CosDeclination = static_cast<float>(std::cos(angles.DeclinationRadians));
     frame.SinDeclination = static_cast<float>(std::sin(angles.DeclinationRadians));
+
+    const double cosTilt = std::cos(angles.EclipticTiltRadians);
+    const double cosLongitude = std::cos(angles.SunEclipticLongitudeRadians);
+    const double sinLongitude = std::sin(angles.SunEclipticLongitudeRadians);
+    frame.CosEclipticTilt = static_cast<float>(cosTilt);
+    frame.SinEclipticTilt = static_cast<float>(std::sin(angles.EclipticTiltRadians));
+    frame.CosSunLongitude = static_cast<float>(cosLongitude);
+    frame.SinSunLongitude = static_cast<float>(sinLongitude);
+    // The sun's place on the equator: cos(declination) times the cosine and the sine of the right
+    // ascension is (cos(longitude), cos(tilt) sin(longitude)). A sun on the pole has no right
+    // ascension, and 0 is used there.
+    const double towardEquinox = cosLongitude;
+    const double towardQuarterTurnEast = cosTilt * sinLongitude;
+    const double equatorialLength = std::hypot(towardEquinox, towardQuarterTurnEast);
+    frame.CosSunRightAscension = equatorialLength > 0.0 ? static_cast<float>(towardEquinox / equatorialLength) : 1.0f;
+    frame.SinSunRightAscension =
+        equatorialLength > 0.0 ? static_cast<float>(towardQuarterTurnEast / equatorialLength) : 0.0f;
     return frame;
 }
 
 float SolarHourFromDirection(const SolarFrame& frame, const Mathematics::Vector3& direction)
 {
-    constexpr float kPiFloat = 3.14159265f;
-    constexpr float kTwoPi = 2.0f * kPiFloat;
-
     // direction = cos(delta) (cos(theta) east + sin(theta) meridian) + sin(delta) pole: the
     // equatorial components recover theta, then invert theta = (t - 0.25) * 2 pi.
     const float c = direction[0] * frame.East[0] + direction[1] * frame.East[1] + direction[2] * frame.East[2];
     const float s = direction[0] * frame.Meridian[0] + direction[1] * frame.Meridian[1] +
                     direction[2] * frame.Meridian[2];
     const float theta = std::atan2(s, c); // (-pi, pi]
-    float t = theta / kTwoPi + 0.25f;
+    float t = theta / kTwoPiFloat + 0.25f;
     t = t - std::floor(t); // [0, 1)
     return t * 24.0f;
 }
@@ -164,12 +193,42 @@ float SolarBearingRadians(const SolarFrame& frame, const Mathematics::Vector3& d
 
 float SolarHourAngleRadians(float hours)
 {
-    constexpr float kPiFloat = 3.14159265f;
-    constexpr float kTwoPi = 2.0f * kPiFloat;
-
     float t = hours / 24.0f;
     t = t - std::floor(t);
-    return (t - 0.25f) * kTwoPi;
+    return (t - 0.25f) * kTwoPiFloat;
+}
+
+Mathematics::Vector3 MoonDirection(const SolarFrame& frame, float sunTheta, float moonArcPosition)
+{
+    // The moon's ecliptic longitude is the sun's plus the arc's turn.
+    const float elongation = (moonArcPosition - std::floor(moonArcPosition)) * kTwoPiFloat;
+    const float cosElongation = std::cos(elongation);
+    const float sinElongation = std::sin(elongation);
+    const float cosLongitude = frame.CosSunLongitude * cosElongation - frame.SinSunLongitude * sinElongation;
+    const float sinLongitude = frame.SinSunLongitude * cosElongation + frame.CosSunLongitude * sinElongation;
+
+    // The moon on the celestial sphere, measured from the sun's hour circle: cos(dec) cos(ra - sun ra),
+    // cos(dec) sin(ra - sun ra) and sin(dec).
+    const float quarterTurnEast = frame.CosEclipticTilt * sinLongitude;
+    const float alongSun = cosLongitude * frame.CosSunRightAscension + quarterTurnEast * frame.SinSunRightAscension;
+    const float eastOfSun = quarterTurnEast * frame.CosSunRightAscension - cosLongitude * frame.SinSunRightAscension;
+    const float sinDeclination = frame.SinEclipticTilt * sinLongitude;
+
+    // Theta grows westward with the hours, so a moon east of the sun stands at theta - (ra - sun ra).
+    const float cosTheta = std::cos(sunTheta);
+    const float sinTheta = std::sin(sunTheta);
+    const float towardEast = alongSun * cosTheta + eastOfSun * sinTheta;
+    const float towardMeridian = alongSun * sinTheta - eastOfSun * cosTheta;
+    return Mathematics::Vector3(towardEast * frame.East.x + towardMeridian * frame.Meridian.x + sinDeclination * frame.Pole.x,
+                                towardEast * frame.East.y + towardMeridian * frame.Meridian.y + sinDeclination * frame.Pole.y,
+                                towardEast * frame.East.z + towardMeridian * frame.Meridian.z + sinDeclination * frame.Pole.z);
+}
+
+double MoonDeclinationRadians(const SolarPathAngles& angles, float moonArcPosition)
+{
+    const double cycle = static_cast<double>(moonArcPosition) - std::floor(static_cast<double>(moonArcPosition));
+    const double longitude = angles.SunEclipticLongitudeRadians + 2.0 * kPi * cycle;
+    return std::asin(std::clamp(std::sin(angles.EclipticTiltRadians) * std::sin(longitude), -1.0, 1.0));
 }
 
 Mathematics::Vector3 SolarDirectionAtHour(const SolarFrame& frame, float hours)

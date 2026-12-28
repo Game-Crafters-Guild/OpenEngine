@@ -29,10 +29,19 @@ Then open one scene from `Assets/Scenes/`. The editor opens one scene per proces
 | `forest_one_1000`, `forest_one_10000`, `forest_one_100000` | 1,000 to 100,000 | `tree_v0` only |
 | `forest_mixed_1000`, `forest_mixed_10000`, `forest_mixed_100000` | 1,000 to 100,000 | all seven, picked per tree |
 | `forest_sparse_1000`, `forest_sparse_10000` | 1,000 and 10,000 | `tree_v0` with the sparse leaf texture |
+| `forest_swaying_10000` | 10,000 | `tree_v0` with swaying leaves, under one global Wind Volume at 8 m/s |
 | `forest_one_400000` (StageForestBench400k) | 400,000 | `tree_v0` only |
 
 Trees stand on a 6 m grid centered on the origin, each moved by up to 1.5 m, with a random turn and a
 scale of 0.85 to 1.15. Every scene has one sun with four shadow cascades, a sky and a ground plane.
+
+`forest_swaying_10000` holds the trees of `forest_one_10000` at the same places, and uses the poses of the
+10,000 tree layout. It measures what moving leaves cost the sun's shadow cascades. A material that moves its
+vertices makes its trees dynamic shadow casters, so a cascade that holds them draws again while the camera
+stands still. Compare it with `forest_one_10000` at the same pose. The leaves move by the shader graph
+`Materials/LeavesSwaying.glsl`: a **Wind Sway** node offsets each vertex by 0.01 x its height in the mesh
+(about 0.2 m at the top of the crown) at 1.5 radians per second, along the tree's own X axis. The node does
+not read the Wind Volume, so the leaves move with the volume's speed at 0 too. The bark does not move.
 
 Two more scenes hold content for the size cull and for shadow casters in each cascade:
 
@@ -54,7 +63,8 @@ sees each size times H / 1080; `get_camera` reports the Scene View's height as `
 - `tree_authored`: another tree shape with the same authored levels.
 - `Trees/bark.png` is opaque. `Trees/leaf_dense.png` covers about 60% of its pixels and
   `Trees/leaf_sparse.png` about 13%; `Materials/Leaves.material` and `Materials/LeavesSparse.material`
-  use them with alpha mask and a cutoff of 0.5.
+  use them with alpha mask and a cutoff of 0.5. `Materials/LeavesSwaying.material` draws the dense
+  texture through the graph `Materials/LeavesSwaying.glsl`, with the same mask.
 - Every prefab's root carries the far mark of its model, as a model dragged into a scene does, and
   `AssetDatabase.assetdb` sets **Impostor** on for the seven models, so every tree asks for its impostor.
 - `tree_v0` with `Materials/Leaves.material`, the tree of the `forest_one_*` scenes: its coarsest level

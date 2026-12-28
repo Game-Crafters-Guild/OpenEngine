@@ -13,8 +13,8 @@ using GameEngine.Scripting;
 namespace GameEngine.ManagedInteropTests
 {
     /// <summary>
-    /// Review probes for PR #1083 (adversarial review lane, not part of the branch).
-    /// Each one attacks a property the branch claims but does not arm.
+    /// Properties of the managed UI events and element lifetimes that the other
+    /// suites do not cover.
     /// </summary>
     public class UiReviewProbeTests
     {

@@ -169,6 +169,7 @@ inline void AppendScalar(std::string& out, const FieldInfo& field, std::span<con
         case FieldTypeId::String:
         case FieldTypeId::Unknown:
         case FieldTypeId::Bytes:
+        case FieldTypeId::Text:
         default:                  out += "null"; break;
     }
 }
@@ -240,6 +241,12 @@ inline void AppendFieldValue(std::string& out, const FieldInfo& field, std::span
     if (field.Type == FieldTypeId::String)
     {
         AppendString(out, fieldBytes, field.Size);
+        return;
+    }
+    if (field.Type == FieldTypeId::Text)
+    {
+        const std::string_view text = ReadUnaligned<Memory::ProcessLifetimeText>(fieldBytes).View();
+        AppendString(out, reinterpret_cast<const std::byte*>(text.data()), static_cast<std::uint32_t>(text.size()));
         return;
     }
 

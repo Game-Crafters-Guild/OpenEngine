@@ -89,7 +89,6 @@ ge_check_vcpkg_install_root_not_shared("${_ge_vcpkg_install_root}" "${CMAKE_BINA
 # directory in that state never reads as consistent on its way to the refusal.
 ge_check_vcpkg_install_root_written_here(
     "${_ge_vcpkg_install_root}" "${VCPKG_MANIFEST_DIR}" "${CMAKE_BINARY_DIR}")
-unset(_ge_vcpkg_install_root)
 
 # Report a vcpkg checkout that is not on the recorded commit, and point vcpkg's
 # downloads at the per-user root every tree shares — both before anything runs
@@ -105,11 +104,25 @@ ge_vcpkg_use_shared_downloads_root()
 # afresh there changes every package's ABI. See cmake/VcpkgHostCompiler.cmake.
 ge_vcpkg_hold_host_compilers()
 
+# A configure whose installed packages are current runs without vcpkg, and so without the locks that
+# all trees of one vcpkg checkout share. See cmake/VcpkgInstallStamp.cmake. VCPKG_MANIFEST_INSTALL=OFF
+# also gives a configure without vcpkg: the user provides the packages.
+include(cmake/VcpkgInstallStamp.cmake)
+ge_vcpkg_resume_manifest_install()
+if(DEFINED VCPKG_MANIFEST_INSTALL AND NOT VCPKG_MANIFEST_INSTALL)
+    message(STATUS "vcpkg packages: vcpkg does not run, because VCPKG_MANIFEST_INSTALL is OFF")
+    set(GE_VCPKG_PACKAGES_CURRENT TRUE)
+else()
+    ge_vcpkg_packages_are_current(GE_VCPKG_PACKAGES_CURRENT
+        "${_ge_vcpkg_install_root}" "${VCPKG_MANIFEST_DIR}" "${VCPKG_DIR}" "${VCPKG_EXECUTABLE_PATH}")
+endif()
+
 # Prime a cold vcpkg binary cache from the repo's `vcpkg-cache` release before
-# anything can trigger a vcpkg install (the auto-provision below, or the vcpkg
-# toolchain at project()). Runs on every configure entry point; a warm cache
-# returns after a glob; every failure is non-fatal.
-prime_vcpkg_binary_cache()
+# the vcpkg toolchain installs at project(). Runs on every configure entry point
+# that installs; a warm cache returns after a glob; every failure is non-fatal.
+if(NOT GE_VCPKG_PACKAGES_CURRENT)
+    prime_vcpkg_binary_cache()
+endif()
 
 # Setup dependencies before project declaration so vcpkg toolchain is
 # available for find_package calls. Run setup when the toolchain file is
@@ -137,9 +150,11 @@ unset(_GE_TOOLCHAIN_PATH)
 
 # Resolve the pinned tools before project() loads the vcpkg toolchain, because
 # that toolchain runs its own manifest install with the versions it finds then.
-# A tree that provisioned itself above has already run this; the call is a no-op
-# the second time.
-ge_seed_vcpkg_pinned_tools("${VCPKG_EXECUTABLE_PATH}")
+if(NOT GE_VCPKG_PACKAGES_CURRENT)
+    ge_seed_vcpkg_pinned_tools("${VCPKG_EXECUTABLE_PATH}")
+elseif(VCPKG_MANIFEST_INSTALL OR NOT DEFINED VCPKG_MANIFEST_INSTALL)
+    ge_vcpkg_suspend_manifest_install()
+endif()
 
 # MSVC debug-info format must be decided before project(): CMP0141 is read at
 # language initialization, and under OLD /Zi is baked into the default Debug
@@ -175,6 +190,7 @@ ge_read_engine_version("${CMAKE_CURRENT_SOURCE_DIR}/VERSION" GE_ENGINE_VERSION G
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION")
 
 project(GameEngine VERSION ${GE_ENGINE_VERSION_NUMERIC} LANGUAGES C CXX)
+ge_vcpkg_resume_manifest_install()
 message(STATUS "Engine version: ${GE_ENGINE_VERSION}")
 
 # The version as C++ constants, for the few sources that show or encode it. A
@@ -195,14 +211,16 @@ configure_file("${CMAKE_CURRENT_SOURCE_DIR}/Engine/Include/Core/EngineVersion.h.
 # system tracks: `cmake --build` skips the reconfigure and keeps linking the
 # previously installed library, with no warning at any layer. The glob is
 # CONFIGURE_DEPENDS too, so that *adding* a port is caught and not only editing
-# an existing one.
+# an existing one. The triplets of cmake/triplets decide how each port builds, so
+# they are tracked in the same way. The two manifest files are named here because
+# the toolchain names them only in a configure that installs.
 #
 # Tracking is necessary, not sufficient: a reconfigure installs nothing in a
 # tree with VCPKG_MANIFEST_INSTALL=OFF (e.g. redirected at a shared
-# vcpkg_installed). ge_check_overlay_port_freshness() — called after
-# verify_dependencies(), once every configure-time installer has run — is what
-# hard-fails a configure whose install root predates a port bump.
-set(GE_OVERLAY_PORT_GLOBS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ports/*")
+# vcpkg_installed). ge_check_overlay_port_freshness(), called after project(), is
+# what hard-fails a configure whose install root predates a port bump.
+set(GE_OVERLAY_PORT_GLOBS
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ports/*" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/triplets/*")
 if(GE_VCPKG_MACOS_OVERLAY_PORTS)
     list(APPEND GE_OVERLAY_PORT_GLOBS "${GE_VCPKG_MACOS_OVERLAY_PORTS}/*")
 endif()
@@ -211,6 +229,8 @@ if(GE_OVERLAY_PORT_FILES)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
         ${GE_OVERLAY_PORT_FILES})
 endif()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${VCPKG_MANIFEST_DIR}/vcpkg.json" "${VCPKG_MANIFEST_DIR}/vcpkg-configuration.json")
 
 # Xcode: generate scheme files as part of project generation.
 # Otherwise, Xcode will prompt to "create schemes" repeatedly because the generated
@@ -220,6 +240,7 @@ if(CMAKE_GENERATOR STREQUAL "Xcode")
 endif()
 
 # Shared CMake helpers
+include(cmake/TrackFileList.cmake)
 include(cmake/OutputLayout.cmake)
 include(cmake/StageManagedAssemblies.cmake)
 include(cmake/McpServer.cmake)
@@ -289,6 +310,9 @@ if(NOT MSVC)
     list(APPEND GE_SHARED_COMPILE_DEFINITIONS $<$<CONFIG:Debug>:_DEBUG>)
 endif()
 add_compile_definitions(${GE_SHARED_COMPILE_DEFINITIONS})
+
+# The programs of this tree are built with the engine that they run with (ApplicationConfig::HostInterface).
+add_compile_definitions(GE_NO_HOST_INTERFACE)
 
 # GE_DEV_DIAG: opt-in developer diagnostics (extra logging, phase timings).
 # Active in Debug + DebugFast + RelWithDebInfo; compiled out of Release / MinSizeRel.
@@ -424,41 +448,6 @@ if(EMSCRIPTEN)
     # subdirectory inherits (Engine and UI each call find_package(Ktx), and a
     # per-directory imported target would keep its own copy of the flag), and
     # drop that one entry — the port's other settings stay as they are.
-    # Link contract for a target that mounts OPFS (Platform::Web::
-    # MountPersistentStorage). Two parts that only work together, kept in one
-    # variable so a target cannot pick up one of them:
-    #
-    #  WASMFS   - carries the OPFS backend at all. The legacy JS filesystem has
-    #             no OPFS; without this the link fails on the backend symbol.
-    #
-    # ASYNCIFY is deliberately NOT here. Backend creation spawns its worker from
-    # a pthread, and the proxied file operations block on a worker that runs in
-    # parallel, so nothing on this path needs the main thread to unwind:
-    # WebStorageBrowserSmoke passes its full round-trip with ASYNCIFY unlinked.
-    # A target that needs it needs it for its own reason and asks for it there.
-    #
-    #  DEFAULT_LIBRARY_FUNCS_TO_INCLUDE
-    #           - JS library symbols this build uses but nothing declares a
-    #             dependency on, so the linker would drop them:
-    #             * $stringToUTF8OnStack works around an emscripten 6.0.5 bug --
-    #               libwasmfs_opfs.js calls it when listing a directory but omits
-    #               it from _wasmfs_opfs_get_entries__deps. The listing then
-    #               throws ReferenceError into a bare `catch` that reports EIO,
-    #               and every readdir/opendir/directory_iterator on OPFS fails as
-    #               "I/O error" while open/read/write/stat all work. Upstream
-    #               tests miss it because a larger link pulls the symbol in
-    #               anyway. Force-including a symbol that is already present is a
-    #               no-op, so this stays correct once emscripten fixes the deps.
-    #             * $stringToNewUTF8 is used by EM_ASM blocks that return a JS
-    #               string to C (the host reading its URL). EM_ASM bodies are
-    #               opaque to the dependency scanner, so a use inside one never
-    #               keeps a symbol alive.
-    #             Keep this a single flag: emcc takes the last -s for a given
-    #             setting, so a second DEFAULT_LIBRARY_FUNCS_TO_INCLUDE anywhere
-    #             on a link line silently discards this one.
-    set(GE_WASM_OPFS_LINK_OPTIONS
-        "SHELL:-s WASMFS"
-        [[SHELL:-s DEFAULT_LIBRARY_FUNCS_TO_INCLUDE=$stringToUTF8OnStack,$stringToNewUTF8]])
 
     # Allocator selection, for hunting heap corruption. Empty means the setting
     # is left wherever the link line puts it. "emmalloc-memvalidate" is the same
@@ -602,6 +591,7 @@ if(BUILD_TESTING)
     "${CMAKE_SOURCE_DIR}/Tests/TestTempRoot.cpp" FIRST)
   cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL ge_write_googletest_programs
     "${CMAKE_SOURCE_DIR}/Tests/TestTempRoot.cpp" "${CMAKE_BINARY_DIR}/bin/$<CONFIG>/Tests/GoogleTestPrograms.txt")
+  cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL ge_stage_compile_server_host_for_test_executables)
 endif()
 
 # The allocation counter's hook: every test executable, and the engine's images under
@@ -620,20 +610,39 @@ if(WIN32)
 	include(cmake/TestProcessFaultReport.cmake)
 endif()
 
+# On Windows, paths are UTF-8 text in every program of the build, and in the player that an export compiles.
+if(MSVC)
+	include(cmake/Utf8CodePage.cmake)
+endif()
+
+# GCC: no -Wdangling-else in test executables, where a gtest assertion is often the body of an if without braces.
+include(cmake/TestWarnings.cmake)
+
+# ge_discover_tests: the CTest registration of a GoogleTest program. ctest lists its tests, and the build does not.
+include(cmake/TestDiscovery.cmake)
+
 # ge_windows_export_all_symbols: the export step of the shared libraries that export every symbol.
 include(cmake/WindowsExportAllSymbols.cmake)
 
 # Refuses a target that links Engine and also a module Engine already contains.
 include(cmake/EngineModuleDuplicationCheck.cmake)
 
-# Verify dependencies are working
-verify_dependencies()
+# Found here for every folder below. Test blocks check GTest_FOUND, so a tree without BUILD_TESTING
+# must not find GTest.
+find_package(nlohmann_json CONFIG REQUIRED)
+if(BUILD_TESTING)
+    find_package(GTest CONFIG QUIET)
+    if(NOT GTest_FOUND)
+        message(FATAL_ERROR
+            "BUILD_TESTING=ON needs GTest, and the installed vcpkg packages have none. Add the manifest "
+            "feature 'tests' to VCPKG_MANIFEST_FEATURES, or configure with -DBUILD_TESTING=OFF.")
+    endif()
+endif()
 
-# Overlay-port freshness guard. Must run after verify_dependencies(): both the
-# vcpkg toolchain (inside project(), when VCPKG_MANIFEST_INSTALL=ON) and
-# verify_dependencies() install at configure time, and the guard compares
-# against the post-install state — any earlier and it would fail a good fresh
-# configure. See cmake/OverlayPortGuard.cmake and cmake/ports/README.md.
+# Overlay-port freshness guard. Must run after project(), where the vcpkg toolchain
+# installs: the guard compares against the post-install state — any earlier and it
+# would fail a good fresh configure. See cmake/OverlayPortGuard.cmake and
+# cmake/ports/README.md.
 include(cmake/OverlayPortGuard.cmake)
 ge_check_overlay_port_freshness()
 
@@ -643,6 +652,12 @@ ge_check_overlay_port_freshness()
 # comparison is against the post-install state.
 ge_check_vcpkg_install_set_unchanged(
     "${VCPKG_INSTALLED_DIR}" "${VCPKG_TARGET_TRIPLET}" "${CMAKE_BINARY_DIR}")
+
+# The install ran and both guards accepted its result: the next configure can run without vcpkg.
+if(NOT GE_VCPKG_PACKAGES_CURRENT AND VCPKG_MANIFEST_INSTALL)
+    ge_vcpkg_record_install("${_ge_vcpkg_install_root}")
+endif()
+unset(_ge_vcpkg_install_root)
 
 # Output directories - all build artifacts go to build directory
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
@@ -1139,12 +1154,6 @@ if(ENABLE_TSAN)
 	cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL ge_compile_into_test_executables "${CMAKE_SOURCE_DIR}/Tests/ThreadSanitizerOptions.cpp")
 endif()
 
-# A sanitizer test executable can take more than the 5 s limit to list its tests when the listing runs right
-# after its link, under a loaded build. Sanitizer trees list the tests when ctest runs instead.
-if(ENABLE_ASAN OR ENABLE_TSAN)
-	set(CMAKE_GTEST_DISCOVER_TESTS_DISCOVERY_MODE PRE_TEST)
-endif()
-
 # Clang-Tidy integration (runs during CMake builds if available)
 option(ENABLE_CLANG_TIDY "Run clang-tidy on C++ sources during builds" OFF)
 if(ENABLE_CLANG_TIDY)
@@ -1189,6 +1198,13 @@ endif()
 # The shader compiler, before any engine directory that compiles shaders.
 include(cmake/GlslcCompiler.cmake)
 ge_find_glslc()
+
+# ge_run_custom_commands_side_by_side: for the folders with many shader commands.
+include(cmake/ParallelCustomCommands.cmake)
+
+# zstd is a required library on every platform: FileSystemCore decodes the content archive's compressed parts, and
+# fbtBlend reads the compressed .blend files of Blender 3.0 and later. zstd::libzstd links the triplet's one build.
+find_package(zstd CONFIG REQUIRED)
 
 # Add subdirectories in dependency order
 
@@ -1466,10 +1482,12 @@ endif()
 if(TARGET Editor)
   add_dependencies(Editor MaterialVariantCook ContentArchiveTool)
 endif()
-if(TARGET ShipRulesExportTests AND TARGET MaterialVariantCook)
-  # The suite's exports run MaterialVariantCook from bin/<config>/Tools.
-  add_dependencies(ShipRulesExportTests MaterialVariantCook)
-endif()
+foreach(_ge_export_test ShipRulesExportTests PackagedTextureExportTests)
+  if(TARGET ${_ge_export_test} AND TARGET MaterialVariantCook)
+    # The suite's exports run MaterialVariantCook from bin/<config>/Tools.
+    add_dependencies(${_ge_export_test} MaterialVariantCook)
+  endif()
+endforeach()
 if(TARGET NativeScriptManagerTests AND TARGET MaterialVariantCook)
   # The Web export test starts the export, which finds MaterialVariantCook in bin/<config>/Tools.
   add_dependencies(NativeScriptManagerTests MaterialVariantCook)
@@ -1655,6 +1673,20 @@ if(BUILD_TESTING)
         set_tests_properties(McpBatchStdin PROPERTIES TIMEOUT 600 LABELS "Editor")
     else()
         message(STATUS "node not found - McpBatchStdin test not registered")
+    endif()
+endif()
+
+# A help call of mcp/ge.mjs in a checkout without the npm packages installs nothing.
+# A copy of ge.mjs and a stand-in for npm, so no network and no build.
+if(BUILD_TESTING)
+    find_program(GE_NODE_EXECUTABLE NAMES node node.exe)
+    if(GE_NODE_EXECUTABLE)
+        add_test(NAME McpHelpInstallsNothing
+            COMMAND ${GE_NODE_EXECUTABLE}
+                    ${CMAKE_SOURCE_DIR}/Tests/Mcp/help-installs-nothing-check.mjs)
+        set_tests_properties(McpHelpInstallsNothing PROPERTIES TIMEOUT 120 LABELS "Editor")
+    else()
+        message(STATUS "node not found - McpHelpInstallsNothing test not registered")
     endif()
 endif()
 

@@ -3,10 +3,15 @@
 #include "Mathematics/Interpolation.h"
 #include "Panels/Animation/KeyTimeMatch.h"
 
+#include "Animation/ClipSampling.h"
 #include "Assets/AnimationClip.h"
 #include <cstdio>
 #include <cmath>
 #include <limits>
+#include <numbers>
+#include <optional>
+#include <span>
+#include <glm/glm.hpp>
 #include "Input/InputSystem.h"
 #include "Input/KeyCodes.h"
 #include "UI/Registration/ElementRegistration.h"
@@ -22,23 +27,6 @@ namespace
 {
 constexpr float kSelectionHandleHalfSizePx = 7.5f;
 constexpr float kBoxSelectThresholdSq = 16.0f;
-
-float GetChannelComponentValue(const AnimChannel& channel, const AnimKeyframe& keyframe, uint32 component)
-{
-    switch (channel.path)
-    {
-    case AnimPath::Translation:
-        return keyframe.translation[std::min<uint32>(component, 2u)];
-    case AnimPath::Scale:
-        return keyframe.scale[std::min<uint32>(component, 2u)];
-    case AnimPath::Rotation:
-        return keyframe.rotation[std::min<uint32>(component, 3u)];
-    case AnimPath::MorphWeight:
-        return keyframe.translation[0];
-    }
-
-    return 0.0f;
-}
 
 uint32 GetComponentCount(const AnimChannel& channel)
 {
@@ -67,102 +55,151 @@ uint32 GetComponentColor(uint32 component, bool emphasized)
 // Pinned reference curves are drawn dim and neutral so they read as context
 // rather than as one of the editable component colors.
 const uint32 kPinnedReferenceCurveColor = UI::PackColor(0.55f, 0.55f, 0.55f, 0.65f);
+// The held line outside a channel's keys: the curve's color at 40% alpha, thinner than the curve.
+constexpr uint32 kHeldLineAlpha = 0x66000000u;
+constexpr float kHeldLineThicknessScale = 0.6f;
 
-constexpr float kMinHandleWeight = 0.05f;
-
-float ClampHandleWeight(float weight)
-{
-    return std::max(kMinHandleWeight, weight);
-}
-
+// A key's handle where the curve that plays has its control point (Math::WeightedKeyBezier, a Bezier in value at a
+// linear time): a third of the segment away in time, and slope x weight x segment away in value. Drawing, the hit test
+// and the drag all use this point, so a drag changes the slope only.
 struct TangentHandlePoint
 {
     bool Valid = false;
     float Time = 0.0f;
     float Value = 0.0f;
+    float ValuePerSlope = 0.0f; // the handle's value offset per unit of slope, negative for an incoming handle
 };
 
+TangentHandlePoint GetTangentHandlePoint(const AnimChannel& channel, uint32 component, size_t keyIndex, bool incoming)
+{
+    if (keyIndex >= channel.keys.size() || (incoming ? keyIndex == 0u : keyIndex + 1u >= channel.keys.size()))
+        return {};
+
+    const AnimKeyframe& keyframe = channel.keys[keyIndex];
+    const AnimKeyframe& neighbor = channel.keys[incoming ? keyIndex - 1u : keyIndex + 1u];
+    const float side = incoming ? -1.0f : 1.0f;
+    const float segmentDt = std::max(0.0001f, std::abs(neighbor.time - keyframe.time));
+    const float weight = incoming ? keyframe.inWeight[component] : keyframe.outWeight[component];
+    const float slope = incoming ? keyframe.inTangent[component] : keyframe.outTangent[component];
+    const float valuePerSlope = side * segmentDt * Math::ClampKeyHandleWeight(weight);
+    return {true,
+            keyframe.time + side * segmentDt / 3.0f,
+            GetKeyComponentValue(keyframe, channel.path, component) + slope * valuePerSlope,
+            valuePerSlope};
+}
+
+// A handle dragged to `targetValue` writes the slope that puts it there and keeps the key's weight. The pointer's time
+// does not count: the handle stays a third of the segment away.
 bool ApplyHandlePointToCurve(int channelIndex,
                              const AnimChannel& channel,
                              uint32 component,
                              size_t keyIndex,
                              bool incoming,
-                             float targetTime,
                              float targetValue,
                              const CurvesGraphView::TangentEditedFn& onTangentEdited)
 {
-    if (!onTangentEdited || keyIndex >= channel.keys.size())
-        return false;
-
-    const size_t neighborIndex = incoming ? (keyIndex - 1u) : (keyIndex + 1u);
-    if ((incoming && keyIndex == 0u) || neighborIndex >= channel.keys.size())
+    const TangentHandlePoint handle = GetTangentHandlePoint(channel, component, keyIndex, incoming);
+    if (!onTangentEdited || !handle.Valid)
         return false;
 
     const AnimKeyframe& keyframe = channel.keys[keyIndex];
-    const float keyValue = GetChannelComponentValue(channel, keyframe, component);
-    const float segmentDt = incoming
-        ? std::max(0.0001f, keyframe.time - channel.keys[neighborIndex].time)
-        : std::max(0.0001f, channel.keys[neighborIndex].time - keyframe.time);
-    const float rawHandleDt = incoming ? (keyframe.time - targetTime) : (targetTime - keyframe.time);
-    const float handleDt = std::clamp(rawHandleDt, segmentDt * kMinHandleWeight, segmentDt);
-    const float tangent = incoming
-        ? (keyValue - targetValue) / handleDt
-        : (targetValue - keyValue) / handleDt;
+    const float keyValue = GetKeyComponentValue(keyframe, channel.path, component);
     onTangentEdited(channelIndex,
                     static_cast<int>(component),
                     keyframe.time,
                     incoming,
-                    tangent,
-                    handleDt / segmentDt);
+                    (targetValue - keyValue) / handle.ValuePerSlope,
+                    incoming ? keyframe.inWeight[component] : keyframe.outWeight[component]);
     return true;
 }
 
-TangentHandlePoint GetTangentHandlePoint(const AnimChannel& channel, uint32 component, size_t keyIndex, bool incoming)
+// The view's components of a turn are the key's x, y, z, w.
+float TurnComponent(const glm::quat& rotation, uint32 component)
 {
-    if (keyIndex >= channel.keys.size())
-        return {};
-
-    const AnimKeyframe& keyframe = channel.keys[keyIndex];
-    const float keyValue = GetChannelComponentValue(channel, keyframe, component);
-    if (incoming)
-    {
-        if (keyIndex == 0)
-            return {};
-
-        const float segmentDt = std::max(0.0001f, keyframe.time - channel.keys[keyIndex - 1u].time);
-        const float handleDt = segmentDt * ClampHandleWeight(keyframe.inWeight[component]);
-        return {true, keyframe.time - handleDt, keyValue - keyframe.inTangent[component] * handleDt};
-    }
-
-    if (keyIndex + 1u >= channel.keys.size())
-        return {};
-
-    const float segmentDt = std::max(0.0001f, channel.keys[keyIndex + 1u].time - keyframe.time);
-    const float handleDt = segmentDt * ClampHandleWeight(keyframe.outWeight[component]);
-    return {true, keyframe.time + handleDt, keyValue + keyframe.outTangent[component] * handleDt};
+    return component == 0u ? rotation.x : component == 1u ? rotation.y : component == 2u ? rotation.z : rotation.w;
 }
 
-/// Linear sampler at arbitrary time across a channel's keys (clamped at the
-/// ends). Used to seed lattice control-point values along the actual curve so
-/// the rest lattice rides on the curve and zero-displacement = no change.
-float SampleChannelLinear(const AnimChannel& ch, uint32 comp, float t)
+// A turn's component where the players have it (Animation::SampleBoneKeys) at `u` of the segment that starts at key
+// `first`. At u = 1 it is the value just before the end key: keys of opposite sign end at the negated end key.
+float PlayedTurnComponent(const AnimChannel& channel, size_t first, uint32 component, float u)
 {
-    if (ch.keys.empty()) return 0.0f;
-    if (t <= ch.keys.front().time) return GetChannelComponentValue(ch, ch.keys.front(), comp);
-    if (t >= ch.keys.back().time)  return GetChannelComponentValue(ch, ch.keys.back(),  comp);
-    for (size_t i = 0; i + 1 < ch.keys.size(); ++i)
+    const AnimKeyframe& keyframe0 = channel.keys[first];
+    const AnimKeyframe& keyframe1 = channel.keys[first + 1u];
+    const float time = u >= 1.0f ? std::nextafter(keyframe1.time, keyframe0.time)
+                                 : Math::Lerp(keyframe0.time, keyframe1.time, u);
+    Animation::PoseSampleWorkspace::TRS local{};
+    Animation::SampleBoneKeys(std::span<const AnimKeyframe>(&keyframe0, 2u), AnimPath::Rotation, channel.interp, time,
+                              local);
+    return TurnComponent(local.r, component);
+}
+
+// The pieces that draw `uSpan` of a segment within half a pixel of its value: one for a line, kCurvePieces for a
+// curve. A turn's component between two Linear keys is a sine of the turned angle: its bend is at most the angle
+// squared times the component's size, so a piece of h is off its chord by at most h * h * bend / 8.
+constexpr uint32 kCurvePieces = 64;
+uint32 ShownSegmentPieces(const AnimChannel& channel, size_t first, float uSpan, float pxPerValue, float spanPx)
+{
+    const AnimKeyframe& keyframe0 = channel.keys[first];
+    const AnimKeyframe& keyframe1 = channel.keys[first + 1u];
+    const AnimInterp interp = keyframe0.hasSegmentInterpOverride ? keyframe0.segmentInterp : channel.interp;
+    if (interp == AnimInterp::CubicSpline)
+        return kCurvePieces;
+    if (interp == AnimInterp::Step || channel.path != AnimPath::Rotation)
+        return 1u;
+    const glm::vec4 q0(keyframe0.rotation[0], keyframe0.rotation[1], keyframe0.rotation[2], keyframe0.rotation[3]);
+    const glm::vec4 q1(keyframe1.rotation[0], keyframe1.rotation[1], keyframe1.rotation[2], keyframe1.rotation[3]);
+    // The angle and the size as glm::slerp has them: from the raw dot product, the shorter way.
+    const float angle = std::acos(std::min(1.0f, std::abs(glm::dot(q0, q1))));
+    const float size = std::max(glm::length(q0), glm::length(q1)) / std::cos(0.5f * angle);
+    const float bendPx = angle * angle * size * pxPerValue;
+    const float pieces = std::ceil(uSpan * std::sqrt(bendPx / (8.0f * 0.5f)));
+    const float mostPieces = std::max(1.0f, std::ceil(2.0f * spanPx));
+    return static_cast<uint32>(std::clamp(pieces, 1.0f, std::min(mostPieces, 4096.0f)));
+}
+
+// The value the view draws in the segment that starts at key `first`, at `u` in [0, 1] of the segment's time: the
+// hold for Step, the line for Linear, the players' Bezier for curved keys; for a turn, the players' own sample. The
+// curve drawing and the lattice seed use it.
+float SegmentShownValue(const AnimChannel& channel, size_t first, uint32 component, float u)
+{
+    if (channel.path == AnimPath::Rotation)
+        return PlayedTurnComponent(channel, first, component, u);
+    const AnimKeyframe& keyframe0 = channel.keys[first];
+    const AnimKeyframe& keyframe1 = channel.keys[first + 1u];
+    const float v0 = GetKeyComponentValue(keyframe0, channel.path, component);
+    const float v1 = GetKeyComponentValue(keyframe1, channel.path, component);
+    const AnimInterp interp = keyframe0.hasSegmentInterpOverride ? keyframe0.segmentInterp : channel.interp;
+    if (interp == AnimInterp::Step)
+        return v0;
+    if (interp == AnimInterp::Linear)
+        return Math::Lerp(v0, v1, u);
+    return Math::WeightedKeyBezier(v0, keyframe0.outTangent[component], keyframe0.outWeight[component], v1,
+                                   keyframe1.inTangent[component], keyframe1.inWeight[component],
+                                   std::max(0.0001f, keyframe1.time - keyframe0.time), u);
+}
+
+// The value the view draws at time `t`; before the first key and after the last, that key's value.
+float ShownChannelValue(const AnimChannel& channel, uint32 component, float t)
+{
+    if (channel.keys.empty())
+        return 0.0f;
+    if (channel.path == AnimPath::Rotation && (t <= channel.keys.front().time || t >= channel.keys.back().time))
     {
-        const float t0 = ch.keys[i].time;
-        const float t1 = ch.keys[i + 1].time;
-        if (t >= t0 && t <= t1)
-        {
-            const float u = (t - t0) / std::max(1e-6f, t1 - t0);
-            const float v0 = GetChannelComponentValue(ch, ch.keys[i],     comp);
-            const float v1 = GetChannelComponentValue(ch, ch.keys[i + 1], comp);
-            return v0 + (v1 - v0) * u;
-        }
+        // At and beyond its end keys a turn shows the players' hold, which makes a curved key unit length.
+        Animation::PoseSampleWorkspace::TRS local{};
+        Animation::SampleBoneChannel(channel, t, local);
+        return TurnComponent(local.r, component);
     }
-    return GetChannelComponentValue(ch, ch.keys.back(), comp);
+    if (t <= channel.keys.front().time)
+        return GetKeyComponentValue(channel.keys.front(), channel.path, component);
+    for (size_t i = 0; i + 1u < channel.keys.size(); ++i)
+    {
+        const float t0 = channel.keys[i].time;
+        const float t1 = channel.keys[i + 1u].time;
+        if (t < t1)
+            return SegmentShownValue(channel, i, component, (t - t0) / std::max(1e-6f, t1 - t0));
+    }
+    return GetKeyComponentValue(channel.keys.back(), channel.path, component);
 }
 
 /// Bezier basis evaluation (Bernstein polynomials, De Casteljau algorithm)
@@ -242,117 +279,6 @@ bool ContainsSelection(const std::vector<CurvesGraphView::SelectedKey>& selectio
                        });
 }
 
-// Evaluate channel component value with pre/post infinity extrapolation.
-float EvaluateChannelExtrapolated(const AnimChannel& ch, uint32 comp, float time)
-{
-    if (ch.keys.empty()) return 0.0f;
-
-    const float firstTime = ch.keys.front().time;
-    const float lastTime  = ch.keys.back().time;
-    const float duration  = std::max(1e-6f, lastTime - firstTime);
-    const float firstVal  = GetChannelComponentValue(ch, ch.keys.front(), comp);
-    const float lastVal   = GetChannelComponentValue(ch, ch.keys.back(),  comp);
-
-    auto mapTime = [&](float t, AnimExtrapolation mode) -> float {
-        switch (mode)
-        {
-        case AnimExtrapolation::Constant:  return (t < firstTime) ? firstTime : lastTime;
-        case AnimExtrapolation::Linear:    return t; // handled separately via slope
-        case AnimExtrapolation::Cycle:
-        {
-            const float rel = t - firstTime;
-            const float rem = rel - std::floor(rel / duration) * duration;
-            return firstTime + rem;
-        }
-        case AnimExtrapolation::CycleWithOffset: // offset applied after; map same as Cycle
-        {
-            const float rel = t - firstTime;
-            const float rem = rel - std::floor(rel / duration) * duration;
-            return firstTime + rem;
-        }
-        case AnimExtrapolation::Oscillate:
-        {
-            const float rel = t - firstTime;
-            const float period = 2.0f * duration;
-            float rem = rel - std::floor(rel / period) * period;
-            if (rem > duration) rem = period - rem;
-            return firstTime + rem;
-        }
-        }
-        return t;
-    };
-
-    if (time < firstTime)
-    {
-        if (ch.preInfinity == AnimExtrapolation::Constant)
-            return firstVal;
-        if (ch.preInfinity == AnimExtrapolation::Linear)
-        {
-            const float slope = ch.keys.front().outTangent[comp];
-            return firstVal + slope * (time - firstTime);
-        }
-        const float mappedTime = mapTime(time, ch.preInfinity);
-        // evaluate at mapped time (simplified: just lerp from channel data)
-        if (ch.keys.size() >= 2)
-        {
-            for (size_t i = 0; i + 1 < ch.keys.size(); ++i)
-            {
-                if (mappedTime >= ch.keys[i].time && mappedTime <= ch.keys[i + 1].time)
-                {
-                    const float t0 = ch.keys[i].time, t1 = ch.keys[i + 1].time;
-                    const float u = (mappedTime - t0) / std::max(1e-6f, t1 - t0);
-                    const float v0 = GetChannelComponentValue(ch, ch.keys[i], comp);
-                    const float v1 = GetChannelComponentValue(ch, ch.keys[i + 1], comp);
-                    const float baseVal = v0 + (v1 - v0) * u;
-                    if (ch.preInfinity == AnimExtrapolation::CycleWithOffset)
-                    {
-                        const float cycle = std::floor((time - firstTime) / duration);
-                        return baseVal + cycle * (lastVal - firstVal);
-                    }
-                    return baseVal;
-                }
-            }
-        }
-        return firstVal;
-    }
-
-    if (time > lastTime)
-    {
-        if (ch.postInfinity == AnimExtrapolation::Constant)
-            return lastVal;
-        if (ch.postInfinity == AnimExtrapolation::Linear)
-        {
-            const float slope = ch.keys.back().inTangent[comp];
-            return lastVal + slope * (time - lastTime);
-        }
-        const float mappedTime = mapTime(time, ch.postInfinity);
-        if (ch.keys.size() >= 2)
-        {
-            for (size_t i = 0; i + 1 < ch.keys.size(); ++i)
-            {
-                if (mappedTime >= ch.keys[i].time && mappedTime <= ch.keys[i + 1].time)
-                {
-                    const float t0 = ch.keys[i].time, t1 = ch.keys[i + 1].time;
-                    const float u = (mappedTime - t0) / std::max(1e-6f, t1 - t0);
-                    const float v0 = GetChannelComponentValue(ch, ch.keys[i], comp);
-                    const float v1 = GetChannelComponentValue(ch, ch.keys[i + 1], comp);
-                    const float baseVal = v0 + (v1 - v0) * u;
-                    if (ch.postInfinity == AnimExtrapolation::CycleWithOffset)
-                    {
-                        const float cycle = std::ceil((time - lastTime) / duration);
-                        return baseVal + cycle * (lastVal - firstVal);
-                    }
-                    return baseVal;
-                }
-            }
-        }
-        return lastVal;
-    }
-
-    // Inside range — shouldn't be called, but handle gracefully
-    return GetChannelComponentValue(ch, ch.keys.front(), comp);
-}
-
 int FindKeyIndexForTime(const AnimChannel& channel, float keyTime)
 {
     for (size_t keyIndex = 0; keyIndex < channel.keys.size(); ++keyIndex)
@@ -430,7 +356,7 @@ SelectionBounds ComputeSelectionBounds(const AnimationClip* clip,
 
         for (uint32 comp = compStart; comp < compEnd; ++comp)
         {
-            const float keyValue = GetChannelComponentValue(ch, keyframe, comp);
+            const float keyValue = GetKeyComponentValue(keyframe, ch.path, comp);
             const float py = drawY + drawH - ((keyValue - valueMin) / valueRange) * drawH;
             const float kPad = 4.0f * pixelScale;
             const float left = px - kPad;
@@ -537,7 +463,7 @@ std::vector<CurvesGraphView::SelectedKey> BuildBoxSelection(const AnimationClip*
             bool hit = false;
             for (uint32 c = compStart; c < compEnd && !hit; ++c)
             {
-                const float keyValue = GetChannelComponentValue(ch, keyframe, c);
+                const float keyValue = GetKeyComponentValue(keyframe, ch.path, c);
                 const float py = drawH - ((keyValue - valueMin) / valueRange) * drawH;
                 if (py >= boxTop && py <= boxBottom)
                     hit = true;
@@ -563,7 +489,75 @@ std::vector<CurvesGraphView::SelectedKey> BuildBoxSelection(const AnimationClip*
 
     return selection;
 }
+
+// The u in (0, 1) where a component of a turn between Linear keys is highest or lowest, if the segment holds one. The
+// players' glm::slerp gives x cos(phi) + (z - x cos(angle)) / sin(angle) sin(phi) at phi = u * angle, with z the end
+// key on the start key's side: a sine wave, with one extreme in the segment at most.
+std::optional<float> LinearTurnInnerExtreme(const AnimKeyframe& keyframe0, const AnimKeyframe& keyframe1, uint32 component)
+{
+    double dot = 0.0;
+    for (uint32 i = 0; i < 4u; ++i)
+        dot += static_cast<double>(keyframe0.rotation[i]) * keyframe1.rotation[i];
+    const double cosAngle = std::min(1.0, std::abs(dot));
+    const double angle = std::acos(cosAngle);
+    const double sinAngle = std::sin(angle);
+    if (!(sinAngle > 1e-6))
+        return std::nullopt;
+    const double start = keyframe0.rotation[component];
+    const double end = dot < 0.0 ? -keyframe1.rotation[component] : keyframe1.rotation[component];
+    double phi = std::atan2((end - start * cosAngle) / sinAngle, start);
+    if (phi < 0.0)
+        phi += std::numbers::pi;
+    if (!(phi > 0.0 && phi < angle))
+        return std::nullopt;
+    return static_cast<float>(phi / angle);
+}
 } // namespace
+
+void CurvesGraphView::ExtendToShownValues(const AnimChannel& channel, uint32 component, float& ioMin, float& ioMax)
+{
+    // A morph weight has one curve: the view shows it whichever component is selected.
+    if (channel.path == AnimPath::MorphWeight)
+        component = 0u;
+    if (component >= GetComponentCount(channel) || channel.keys.empty())
+        return;
+    const auto extend = [&ioMin, &ioMax](float value)
+    {
+        ioMin = std::min(ioMin, value);
+        ioMax = std::max(ioMax, value);
+    };
+    for (const AnimKeyframe& keyframe : channel.keys)
+        extend(GetKeyComponentValue(keyframe, channel.path, component));
+
+    // A turn's line can leave its keys at the segment ends: a curved key shows at unit length, and a line to a key of
+    // opposite sign ends at the negated key.
+    const bool turn = channel.path == AnimPath::Rotation;
+    if (turn)
+    {
+        extend(ShownChannelValue(channel, component, channel.keys.front().time));
+        extend(ShownChannelValue(channel, component, channel.keys.back().time));
+    }
+    for (size_t first = 0; first + 1u < channel.keys.size(); ++first)
+    {
+        const AnimKeyframe& keyframe0 = channel.keys[first];
+        const AnimInterp interp = keyframe0.hasSegmentInterpOverride ? keyframe0.segmentInterp : channel.interp;
+        if (interp == AnimInterp::CubicSpline)
+        {
+            // The ends of the pieces that draw the curve: the frame holds the drawn line.
+            for (uint32 piece = 0; piece <= kCurvePieces; ++piece)
+                extend(SegmentShownValue(channel, first, component, static_cast<float>(piece) / kCurvePieces));
+            continue;
+        }
+        if (!turn)
+            continue;
+        extend(SegmentShownValue(channel, first, component, 0.0f));
+        extend(SegmentShownValue(channel, first, component, 1.0f));
+        if (interp != AnimInterp::Linear)
+            continue;
+        if (const std::optional<float> u = LinearTurnInnerExtreme(keyframe0, channel.keys[first + 1u], component))
+            extend(SegmentShownValue(channel, first, component, *u));
+    }
+}
 
 CurvesGraphView::CurvesGraphView()
 {
@@ -580,6 +574,13 @@ void CurvesGraphView::SetClip(const AnimationClip* clip)
         m_SelectedKeyTime = -1.0f;
         m_SelectedKeys.clear();
         m_DragKeys.clear();
+        m_DraggingKey = false;
+        m_DraggingInHandle = false;
+        m_DraggingOutHandle = false;
+        m_RetimeDragging = false;
+        m_RetimePreview.clear();
+        m_LatticeDragIndex = -1;
+        m_LatticeDragKeys.clear();
         m_ScalingSelectionTime = false;
         m_ScalingSelectionValue = false;
         m_ScaleTimeFromRight = false;
@@ -593,6 +594,17 @@ void CurvesGraphView::SetClip(const AnimationClip* clip)
         m_HandleDragThresholdMet = false;
         m_PrimaryHandleDrag = {};
         m_SecondaryHandleDrag = {};
+        // These hold channels, times and values of the clip before.
+        m_BufferValues.clear();
+        m_BufferSnapshotValid = false;
+        m_RetimeDragging = false;
+        m_RetimePreview.clear();
+        m_DrawingCurve = false;
+        m_DrawCurveSamples.clear();
+        m_LatticeActive = false;
+        m_LatticeDragIndex = -1;
+        m_LatticeDragKeys.clear();
+        RefreshLattice();
         MarkDirty(VisualDirty);
     }
     else
@@ -600,6 +612,12 @@ void CurvesGraphView::SetClip(const AnimationClip* clip)
         // Clip hasn't changed - don't clear selection, just refresh visuals.
         MarkDirty(VisualDirty);
     }
+}
+
+void CurvesGraphView::ContinueWithCopy(const AnimationClip* copy)
+{
+    m_Clip = copy;
+    MarkDirty(VisualDirty);
 }
 
 void CurvesGraphView::SetTimeRange(float rangeStart, float rangeEnd)
@@ -703,11 +721,11 @@ void CurvesGraphView::SetCurveViewMode(CurveViewMode mode)
     MarkDirty(VisualDirty);
 }
 
-bool CurvesGraphView::RebuildLatticeFromSelection()
+bool CurvesGraphView::RebuildLattice(const std::vector<SelectedKey>& keys)
 {
     // Mid-drag rebuild would invalidate the captured drag entries — bail.
     if (m_LatticeDragIndex >= 0) return m_LatticeActive;
-    if (!m_Clip || m_SelectedKeys.empty())
+    if (!m_Clip || keys.empty())
     {
         m_LatticeActive = false;
         m_LatticePoints.clear();
@@ -718,7 +736,7 @@ bool CurvesGraphView::RebuildLatticeFromSelection()
     float tMax = -std::numeric_limits<float>::max();
     int   keyCount = 0;
     const AnimChannel* repCh = nullptr;
-    for (const SelectedKey& sk : m_SelectedKeys)
+    for (const SelectedKey& sk : keys)
     {
         if (sk.Channel < 0 || static_cast<size_t>(sk.Channel) >= m_Clip->GetChannels().size()) continue;
         const AnimChannel& ch = m_Clip->GetChannels()[static_cast<size_t>(sk.Channel)];
@@ -748,27 +766,39 @@ bool CurvesGraphView::RebuildLatticeFromSelection()
     {
         const float u = static_cast<float>(ci) / static_cast<float>(n - 1);
         const float t = tMin + span * u;
-        const float v = SampleChannelLinear(*repCh, m_SelectedComponent, t);
+        // The rest lattice sits on the drawn line, so a zero drag leaves every key as it is.
+        const float v = ShownChannelValue(*repCh, m_SelectedComponent, t);
         m_LatticePoints[static_cast<size_t>(ci)] = {t, v, v};
     }
     // Baselines: per selected key, the value at gesture-start so deformation
     // is additive from the rest pose (multi-channel support — each entry
     // carries its own channel and baseline).
     m_LatticeBaselineKeyValues.clear();
-    for (const SelectedKey& sk : m_SelectedKeys)
-    {
-        if (sk.Channel < 0 || static_cast<size_t>(sk.Channel) >= m_Clip->GetChannels().size()) continue;
-        const AnimChannel& ch = m_Clip->GetChannels()[static_cast<size_t>(sk.Channel)];
-        for (const AnimKeyframe& kf : ch.keys)
-            if (KeyTimesMatch(kf.time, sk.KeyTime))
-            {
-                m_LatticeBaselineKeyValues.push_back({sk.Channel, kf.time, GetChannelComponentValue(ch, kf, m_SelectedComponent)});
-                break;
-            }
-    }
+    std::vector<Editor::DraggedKey> taken;
+    for (const SelectedKey& sk : keys)
+        if (const auto key = Editor::FindKeyToDrag(*m_Clip, sk.Channel, sk.KeyTime, taken))
+        {
+            taken.push_back(*key);
+            const AnimChannel& ch = m_Clip->GetChannels()[static_cast<size_t>(key->Channel)];
+            m_LatticeBaselineKeyValues.push_back(
+                {key->Channel, key->Time, GetKeyComponentValue(ch.keys[key->Index], ch.path, m_SelectedComponent)});
+        }
     m_LatticeActive = true;
     MarkDirty(VisualDirty);
     return true;
+}
+
+void CurvesGraphView::RefreshLattice()
+{
+    if (m_ActiveTool != CurveTool::Lattice || m_LatticeDragIndex >= 0)
+        return;
+    std::vector<SelectedKey> keys = m_SelectedKeys;
+    // Without a selection the lattice stays on the keys that it has.
+    if (keys.empty() && m_LatticeActive)
+        for (const LatticeEntry& key : m_LatticeBaselineKeyValues)
+            keys.push_back({key.Channel, key.Time});
+    m_LatticeActive = false;
+    RebuildLattice(keys);
 }
 
 void CurvesGraphView::BumpLatticePointCount(int delta)
@@ -782,12 +812,7 @@ void CurvesGraphView::SetLatticePointCount(int count)
     const int newN = std::clamp(count, 2, 16);
     if (newN == m_LatticePointCount) return;
     m_LatticePointCount = newN;
-    if (m_ActiveTool == CurveTool::Lattice && m_LatticeDragIndex < 0)
-    {
-        // Force a rebuild so the user immediately sees the new CP count.
-        m_LatticeActive = false;
-        RebuildLatticeFromSelection();
-    }
+    RefreshLattice();
     MarkDirty(VisualDirty);
 }
 
@@ -842,14 +867,12 @@ void CurvesGraphView::SetActiveTool(CurveTool tool)
             if (m_OnSelectionChanged) m_OnSelectionChanged();
         }
     }
-    // Activating Lattice with keys already selected should produce the
-    // lattice immediately — without this rebuild, m_LatticeActive stayed
-    // false until the next pointer event landed on the curve view, so the
-    // user only saw the existing selection markers ("I see only selected
-    // points") and dragging produced no deformation because the CPs hadn't
-    // been built yet.
+    // Activating Lattice with keys already selected produces the
+    // lattice immediately: without this rebuild m_LatticeActive stays
+    // false until the next pointer event on the curve view, and a drag
+    // deforms nothing because the CPs do not exist.
     if (tool == CurveTool::Lattice)
-        RebuildLatticeFromSelection();
+        RebuildLattice(m_SelectedKeys);
     MarkDirty(VisualDirty);
 }
 
@@ -866,7 +889,7 @@ void CurvesGraphView::TakeBufferSnapshot()
         m_BufferValues[ci].reserve(ch.keys.size() * numComp);
         for (const AnimKeyframe& key : ch.keys)
             for (uint32 c = 0; c < numComp; ++c)
-                m_BufferValues[ci].push_back(GetChannelComponentValue(ch, key, c));
+                m_BufferValues[ci].push_back(GetKeyComponentValue(key, ch.path, c));
     }
     m_BufferSnapshotValid = !m_BufferValues.empty();
     MarkDirty(VisualDirty);
@@ -939,34 +962,13 @@ void CurvesGraphView::RecomputeValueRange()
         return;
 
     const std::vector<AnimChannel>& channels = m_Clip->GetChannels();
-    bool foundValue = false;
-    float valueMin = 0.0f;
-    float valueMax = 0.0f;
+    float valueMin = std::numeric_limits<float>::infinity();
+    float valueMax = -std::numeric_limits<float>::infinity();
 
     auto expandComponent = [&](int channelIndex, uint32 componentIndex)
     {
-        if (channelIndex < 0 || static_cast<size_t>(channelIndex) >= channels.size())
-            return;
-
-        const AnimChannel& channel = channels[static_cast<size_t>(channelIndex)];
-        if (componentIndex >= GetComponentCount(channel))
-            return;
-
-        for (const AnimKeyframe& keyframe : channel.keys)
-        {
-            const float value = GetChannelComponentValue(channel, keyframe, componentIndex);
-            if (!foundValue)
-            {
-                valueMin = value;
-                valueMax = value;
-                foundValue = true;
-            }
-            else
-            {
-                valueMin = std::min(valueMin, value);
-                valueMax = std::max(valueMax, value);
-            }
-        }
+        if (channelIndex >= 0 && static_cast<size_t>(channelIndex) < channels.size())
+            ExtendToShownValues(channels[static_cast<size_t>(channelIndex)], componentIndex, valueMin, valueMax);
     };
 
     auto expandRange = [&](int channelIndex, bool includeAllComponents)
@@ -999,7 +1001,7 @@ void CurvesGraphView::RecomputeValueRange()
     for (const auto& pin : m_PinnedCurves)
         expandComponent(pin.Channel, pin.Component);
 
-    if (!foundValue)
+    if (!(valueMin <= valueMax))
         return;
 
     const float padding = std::max(0.25f, (valueMax - valueMin) * 0.15f);
@@ -1099,6 +1101,45 @@ void CurvesGraphView::SelectKeyAtTime(int channel, float keyTime)
 float CurvesGraphView::GetSelectedKeyframeTime() const
 {
     return m_SelectedKeyTime;
+}
+
+void CurvesGraphView::TakeSelectionAsDragKeys()
+{
+    m_DragKeys.clear();
+    m_LockedDragKeys.clear();
+    m_DragKeys.reserve(m_SelectedKeys.size());
+    std::vector<Editor::DraggedKey> taken;
+    taken.reserve(m_SelectedKeys.size());
+    for (const SelectedKey& selectedKey : m_SelectedKeys)
+    {
+        if (IsLocked(selectedKey.Channel))
+        {
+            m_LockedDragKeys.push_back(selectedKey);
+            continue;
+        }
+        const auto key = Editor::FindKeyToDrag(*m_Clip, selectedKey.Channel, selectedKey.KeyTime, taken);
+        if (!key)
+            continue;
+        taken.push_back(*key);
+        const AnimChannel& channel = m_Clip->GetChannels()[static_cast<size_t>(key->Channel)];
+        const float value = GetKeyComponentValue(channel.keys[key->Index], channel.path, m_SelectedComponent);
+        m_DragKeys.push_back({key->Channel, key->Index, key->Time, value, key->Time, value});
+    }
+}
+
+void CurvesGraphView::SendDragKeys()
+{
+    std::vector<Editor::DraggedKey> moved;
+    moved.reserve(m_DragKeys.size());
+    for (const KeyDragSnapshot& dragKey : m_DragKeys)
+        moved.push_back({dragKey.Channel, dragKey.Index, dragKey.CurrentTime, dragKey.CurrentValue});
+    if (moved.empty() || !m_OnKeysDragged(m_SelectedComponent, moved))
+        return;
+    m_SelectedKeys.clear();
+    for (const Editor::DraggedKey& key : moved)
+        m_SelectedKeys.push_back({key.Channel, key.Time});
+    m_SelectedKeyTime = m_SelectedKeys.front().KeyTime;
+    m_SelectedKeys.insert(m_SelectedKeys.end(), m_LockedDragKeys.begin(), m_LockedDragKeys.end());
 }
 
 void CurvesGraphView::OnEvent(UIEvent& e)
@@ -1236,7 +1277,6 @@ void CurvesGraphView::OnEvent(UIEvent& e)
         if (selectedKeyIndex >= 0 && static_cast<size_t>(selectedKeyIndex) < channel.keys.size())
         {
             const size_t keyIndex = static_cast<size_t>(selectedKeyIndex);
-            const float pointerTime = m_RangeStart + (clampedLocalX / W) * rangeDuration;
             const float pointerValue = m_ValueMin + (1.0f - Math::Clamp01(localY / H)) * valueRange;
             bool editedHandle = false;
 
@@ -1247,7 +1287,6 @@ void CurvesGraphView::OnEvent(UIEvent& e)
                                                        m_SelectedComponent,
                                                        keyIndex,
                                                        incoming,
-                                                       pointerTime,
                                                        pointerValue,
                                                        m_OnTangentEdited);
 
@@ -1331,7 +1370,7 @@ void CurvesGraphView::OnEvent(UIEvent& e)
             return;
         }
     }
-    if (e.Id == kEventMouseMove && m_DraggingKey && m_OnKeyframeEdited && W > 0.0f && H > 0.0f)
+    if (e.Id == kEventMouseMove && m_DraggingKey && m_OnKeysDragged && W > 0.0f && H > 0.0f)
     {
         if (!m_DragThresholdMet)
         {
@@ -1345,12 +1384,14 @@ void CurvesGraphView::OnEvent(UIEvent& e)
                 return;
             }
             m_DragThresholdMet = true;
+            // Not at the press: a command between the press and this move can give the keys other places.
+            TakeSelectionAsDragKeys();
             // Determine constraint direction based on initial movement when shift is held
             if (m_DragConstrained)
             {
                 m_DragConstrainHorizontal = std::abs(dx) >= std::abs(dy);
             }
-            if (m_OnEditStarted)
+            if (!m_DragKeys.empty() && m_OnEditStarted)
                 m_OnEditStarted(EditGesture::Keyframe);
         }
         float newTime = m_RangeStart + (clampedLocalX / W) * rangeDuration;
@@ -1379,98 +1420,42 @@ void CurvesGraphView::OnEvent(UIEvent& e)
             const float snapStep = ComputeValueSnapStep(valueRange);
             newValue = std::round(newValue / snapStep) * snapStep;
         }
-        const float deltaTime = newTime - m_DragCurrentTime;
-        const float deltaValue = newValue - m_DragCurrentValue;
-        if (std::abs(deltaTime) > 0.0f || std::abs(deltaValue) > 0.0f)
+        if (newTime != m_DragCurrentTime || newValue != m_DragCurrentValue)
         {
-            std::vector<size_t> order(m_DragKeys.size());
-            for (size_t index = 0; index < order.size(); ++index)
-                order[index] = index;
-            std::sort(order.begin(), order.end(),
-                      [this, deltaTime](size_t left, size_t right)
-                      {
-                          return deltaTime >= 0.0f
-                              ? m_DragKeys[left].CurrentTime > m_DragKeys[right].CurrentTime
-                              : m_DragKeys[left].CurrentTime < m_DragKeys[right].CurrentTime;
-                      });
-            for (size_t orderIndex : order)
-            {
-                KeyDragSnapshot& dragKey = m_DragKeys[orderIndex];
-                float targetTime = std::clamp(dragKey.CurrentTime + deltaTime, m_RangeStart, m_RangeEnd);
-                float targetValue = dragKey.CurrentValue + deltaValue;
-                // Apply snapping if enabled
-                if (m_SnapTime)
-                    targetTime = ComputeTimeSnap(targetTime);
-                if (m_SnapValue)
-                {
-                    const float snapStep = ComputeValueSnapStep(valueRange);
-                    targetValue = std::round(targetValue / snapStep) * snapStep;
-                }
-                m_OnKeyframeEdited(dragKey.Channel,
-                                   static_cast<int>(m_SelectedComponent),
-                                   dragKey.CurrentTime,
-                                   targetTime,
-                                   targetValue);
-                dragKey.CurrentTime = targetTime;
-                dragKey.CurrentValue = targetValue;
-            }
-            m_SelectedKeys.clear();
-            m_SelectedKeys.reserve(m_DragKeys.size());
-            for (const KeyDragSnapshot& dragKey : m_DragKeys)
-                m_SelectedKeys.push_back({dragKey.Channel, dragKey.CurrentTime});
             m_DragCurrentTime = newTime;
             m_DragCurrentValue = newValue;
-            if (!m_DragKeys.empty())
-                m_SelectedKeyTime = m_DragKeys.front().CurrentTime;
+            const float snapStep = m_SnapValue ? ComputeValueSnapStep(valueRange) : 0.0f;
+            for (KeyDragSnapshot& dragKey : m_DragKeys)
+            {
+                dragKey.CurrentTime = std::max(0.0f, dragKey.InitialTime + (newTime - m_DragStartTime));
+                dragKey.CurrentValue = dragKey.InitialValue + (newValue - m_DragStartValue);
+                if (m_SnapTime)
+                    dragKey.CurrentTime = ComputeTimeSnap(dragKey.CurrentTime);
+                if (m_SnapValue)
+                    dragKey.CurrentValue = std::round(dragKey.CurrentValue / snapStep) * snapStep;
+            }
+            SendDragKeys();
         }
         MarkDirty(VisualDirty);
         e.Stop();
         return;
     }
-    if (e.Id == kEventMouseMove && m_ScalingSelectionTime && m_OnKeyframeEdited && W > 0.0f && H > 0.0f && m_ScaleInitialDuration > 0.0f)
+    if (e.Id == kEventMouseMove && m_ScalingSelectionTime && m_OnKeysDragged && W > 0.0f && H > 0.0f && m_ScaleInitialDuration > 0.0f)
     {
         const float pointerTime = m_RangeStart + (clampedLocalX / W) * rangeDuration;
         const float rawScale = m_ScaleTimeFromRight
             ? (m_ScaleAnchorTime - pointerTime) / m_ScaleInitialDuration
             : (pointerTime - m_ScaleAnchorTime) / m_ScaleInitialDuration;
         const float scale = std::clamp(rawScale, 0.05f, 20.0f);
-        std::vector<size_t> order(m_DragKeys.size());
-        for (size_t index = 0; index < order.size(); ++index)
-            order[index] = index;
-        std::sort(order.begin(), order.end(),
-                  [this, scale](size_t left, size_t right)
-                  {
-                      return scale >= 1.0f
-                          ? m_DragKeys[left].InitialTime > m_DragKeys[right].InitialTime
-                          : m_DragKeys[left].InitialTime < m_DragKeys[right].InitialTime;
-                  });
-        for (size_t orderIndex : order)
-        {
-            KeyDragSnapshot& dragKey = m_DragKeys[orderIndex];
-            const float targetTime =
-                std::clamp(m_ScaleAnchorTime + (dragKey.InitialTime - m_ScaleAnchorTime) * scale, m_RangeStart, m_RangeEnd);
-            m_OnKeyframeEdited(dragKey.Channel,
-                               static_cast<int>(m_SelectedComponent),
-                               dragKey.CurrentTime,
-                               targetTime,
-                               dragKey.InitialValue);
-            dragKey.CurrentTime = targetTime;
-            dragKey.CurrentValue = dragKey.InitialValue;
-        }
-        m_SelectedKeys.clear();
-        m_SelectedKeys.reserve(m_DragKeys.size());
-        for (const KeyDragSnapshot& dragKey : m_DragKeys)
-            m_SelectedKeys.push_back({dragKey.Channel, dragKey.CurrentTime});
-        if (!m_DragKeys.empty())
-        {
-            m_SelectedKeyTime = m_DragKeys.front().CurrentTime;
-            m_SelectedKeyIndex = -1; // multi-channel; primary index irrelevant during scale
-        }
+        for (KeyDragSnapshot& dragKey : m_DragKeys)
+            dragKey.CurrentTime = std::max(0.0f, m_ScaleAnchorTime + (dragKey.InitialTime - m_ScaleAnchorTime) * scale);
+        SendDragKeys();
+        m_SelectedKeyIndex = -1; // multi-channel; primary index irrelevant during scale
         MarkDirty(VisualDirty);
         e.Stop();
         return;
     }
-    if (e.Id == kEventMouseMove && m_ScalingSelectionValue && m_OnKeyframeEdited && W > 0.0f && H > 0.0f && m_ScaleInitialValueExtent > 0.0f)
+    if (e.Id == kEventMouseMove && m_ScalingSelectionValue && m_OnKeysDragged && W > 0.0f && H > 0.0f && m_ScaleInitialValueExtent > 0.0f)
     {
         const float pointerValue = m_ValueMin + (1.0f - Math::Clamp01(localY / H)) * valueRange;
         const float rawScale = m_ScaleValueFromBottom
@@ -1478,15 +1463,8 @@ void CurvesGraphView::OnEvent(UIEvent& e)
             : (pointerValue - m_ScaleAnchorValue) / m_ScaleInitialValueExtent;
         const float scale = std::clamp(rawScale, 0.05f, 20.0f);
         for (KeyDragSnapshot& dragKey : m_DragKeys)
-        {
-            const float targetValue = m_ScaleAnchorValue + (dragKey.InitialValue - m_ScaleAnchorValue) * scale;
-            m_OnKeyframeEdited(dragKey.Channel,
-                               static_cast<int>(m_SelectedComponent),
-                               dragKey.CurrentTime,
-                               dragKey.CurrentTime,
-                               targetValue);
-            dragKey.CurrentValue = targetValue;
-        }
+            dragKey.CurrentValue = m_ScaleAnchorValue + (dragKey.InitialValue - m_ScaleAnchorValue) * scale;
+        SendDragKeys();
         MarkDirty(VisualDirty);
         e.Stop();
         return;
@@ -1531,8 +1509,6 @@ void CurvesGraphView::OnEvent(UIEvent& e)
         return;
     }
     // Lattice tool: handle in-progress drag independent of selection state.
-    // Runs before the init block so that EnsureEditableClip() in OnEditStarted
-    // (which replaces m_Clip and clears m_SelectedKeys) cannot break a captured drag.
     if (m_ActiveTool == CurveTool::Lattice && m_LatticeDragIndex >= 0 &&
         !m_LatticePoints.empty() && m_Clip && W > 0.0f && H > 0.0f)
     {
@@ -1552,7 +1528,7 @@ void CurvesGraphView::OnEvent(UIEvent& e)
                         std::round(m_LatticePoints[cp].Value / step) * step;
             }
 
-            if (m_OnLatticeEdited && m_LatticePoints.size() >= 2u)
+            if (m_OnKeysDragged && m_LatticePoints.size() >= 2u)
             {
                 const size_t n = m_LatticePoints.size();
                 std::vector<float> times(n);
@@ -1566,20 +1542,12 @@ void CurvesGraphView::OnEvent(UIEvent& e)
                 const float tLast  = times.back();
                 const float span   = std::max(1e-6f, tLast - tFirst);
                 const bool useBezier = (m_LatticeBasis == LatticeBasis::Bezier);
-                for (const auto& entry : m_LatticeDragKeys)
-                {
-                    float d;
-                    if (useBezier)
-                    {
-                        const float u = Math::Clamp01((entry.Time - tFirst) / span);
-                        d = EvaluateBezierBasis(deltas.data(), n, u);
-                    }
-                    else
-                    {
-                        d = EvaluateCatmullRomBasis(times.data(), deltas.data(), n, entry.Time);
-                    }
-                    m_OnLatticeEdited(entry.Channel, entry.Time, entry.BaselineValue + d);
-                }
+                std::vector<Editor::DraggedKey> moved = m_LatticeDragKeys;
+                for (Editor::DraggedKey& key : moved)
+                    *key.Value += useBezier
+                                      ? EvaluateBezierBasis(deltas.data(), n, Math::Clamp01((key.Time - tFirst) / span))
+                                      : EvaluateCatmullRomBasis(times.data(), deltas.data(), n, key.Time);
+                (void)m_OnKeysDragged(m_SelectedComponent, moved);
             }
             MarkDirty(VisualDirty);
             e.Stop();
@@ -1739,7 +1707,7 @@ void CurvesGraphView::OnEvent(UIEvent& e)
             {
                 if (ci < 0 || static_cast<size_t>(ci) >= m_Clip->GetChannels().size())
                     continue;
-                if (m_IsChannelLocked && m_IsChannelLocked(ci))
+                if (IsLocked(ci))
                     continue;
                 const AnimChannel& ch = m_Clip->GetChannels()[static_cast<size_t>(ci)];
                 for (const AnimKeyframe& kf : ch.keys)
@@ -1762,7 +1730,7 @@ void CurvesGraphView::OnEvent(UIEvent& e)
                     if (!eligible) continue;
                     if (restrictToSelection && !isKeySelected(ci, kf.time))
                         continue;
-                    m_RetimePreview.push_back(RetimePreviewEntry{ci, kf.time, kf.time, kf.time});
+                    m_RetimePreview.push_back(RetimePreviewEntry{ci, static_cast<size_t>(&kf - ch.keys.data()), kf.time, kf.time});
                     farthest = std::max(farthest, kf.time - m_RetimePivotTime);
                 }
             }
@@ -1857,6 +1825,7 @@ void CurvesGraphView::OnEvent(UIEvent& e)
             }
             m_RetimeScaleFactor = scale;
 
+            bool moves = false;
             for (RetimePreviewEntry& rc : m_RetimePreview)
             {
                 float nt = rc.originalTime;
@@ -1883,6 +1852,7 @@ void CurvesGraphView::OnEvent(UIEvent& e)
                         break;
                 }
                 if (snapToFrame) nt = ComputeTimeSnap(nt);
+                moves |= nt != rc.newTime;
                 rc.newTime = nt;
             }
 
@@ -1906,34 +1876,15 @@ void CurvesGraphView::OnEvent(UIEvent& e)
                     break;
             }
 
-            // Live commit: push the keys that actually changed since the
-            // previous MouseMove out to the asset so the graph re-paints
-            // with the new positions. Skipped for DefineRegion (no keys move
+            // Live commit, so the graph re-paints with the new positions. Skipped for DefineRegion (no keys move
             // during draw) and when nothing actually changed this frame.
-            if (m_OnRetimeApplied && m_RetimeMode != RetimeMode::DefineRegion)
+            if (moves && m_OnKeysDragged && m_RetimeMode != RetimeMode::DefineRegion)
             {
-                std::vector<RetimeChange> live;
-                live.reserve(m_RetimePreview.size());
+                std::vector<Editor::DraggedKey> moved;
+                moved.reserve(m_RetimePreview.size());
                 for (const RetimePreviewEntry& rc : m_RetimePreview)
-                {
-                    if (std::abs(rc.newTime - rc.liveTime) > 1e-5f)
-                        live.push_back(RetimeChange{rc.channel, rc.liveTime, rc.newTime});
-                }
-                if (!live.empty())
-                {
-                    const bool shiftRight = (dragDelta >= 0.0f);
-                    std::sort(live.begin(), live.end(),
-                              [shiftRight](const RetimeChange& a, const RetimeChange& b) {
-                                  if (a.channel != b.channel) return a.channel < b.channel;
-                                  return shiftRight ? (a.originalTime > b.originalTime)
-                                                    : (a.originalTime < b.originalTime);
-                              });
-                    m_OnRetimeApplied(live);
-                    // Advance liveTime so the next frame's diff is against
-                    // the keyframes' actual current positions.
-                    for (RetimePreviewEntry& rc : m_RetimePreview)
-                        rc.liveTime = rc.newTime;
-                }
+                    moved.push_back({rc.channel, rc.index, rc.newTime, std::nullopt});
+                (void)m_OnKeysDragged(m_SelectedComponent, moved);
             }
 
             MarkDirty(VisualDirty);
@@ -2215,7 +2166,7 @@ void CurvesGraphView::OnEvent(UIEvent& e)
                 }
             }
             if (needsRebuild)
-                RebuildLatticeFromSelection();
+                RebuildLattice(m_SelectedKeys);
         }
 
         // Square half-extent for both hover detection and mouse-down picking.
@@ -2255,13 +2206,17 @@ void CurvesGraphView::OnEvent(UIEvent& e)
                 m_LatticeDragIndex = hit;
                 m_LatticeHoverIndex = hit;
                 m_LatticeAnchorY   = localY;
-                // Snapshot channel+time+baseline before OnEditStarted can replace the clip
-                // (which would clear m_SelectedKeys). The top-level drag handlers use this.
                 // Drag-key snapshot is just a copy of the baseline (which
                 // already carries channel + time + value), so the lattice
                 // can keep deforming the originally captured keys even if
                 // the user has since cleared the selection.
-                m_LatticeDragKeys = m_LatticeBaselineKeyValues;
+                m_LatticeDragKeys.clear();
+                for (const LatticeEntry& entry : m_LatticeBaselineKeyValues)
+                    if (auto key = IsLocked(entry.Channel) ? std::nullopt : Editor::FindKeyToDrag(*m_Clip, entry.Channel, entry.Time, m_LatticeDragKeys))
+                    {
+                        key->Value = entry.BaselineValue;
+                        m_LatticeDragKeys.push_back(*key);
+                    }
                 if (m_OnEditStarted) m_OnEditStarted(EditGesture::Lattice);
                 e.Capture(this);
                 e.Stop();
@@ -2282,36 +2237,17 @@ void CurvesGraphView::OnEvent(UIEvent& e)
     {
         const AnimChannel& channel = m_Clip->GetChannels()[static_cast<size_t>(m_SelectedChannel)];
 
-        // Build m_DragKeys from each selected key's own channel (supports multi-curve selection).
-        auto buildScaleDragKeys = [&]()
-        {
-            m_DragKeys.clear();
-            m_DragKeys.reserve(m_SelectedKeys.size());
-            for (const SelectedKey& selectedKey : m_SelectedKeys)
-            {
-                if (selectedKey.Channel < 0 || static_cast<size_t>(selectedKey.Channel) >= m_Clip->GetChannels().size())
-                    continue;
-                const AnimChannel& dragCh = m_Clip->GetChannels()[static_cast<size_t>(selectedKey.Channel)];
-                const int selectedIndex = FindKeyIndexForTime(dragCh, selectedKey.KeyTime);
-                if (selectedIndex < 0)
-                    continue;
-                const float t = dragCh.keys[static_cast<size_t>(selectedIndex)].time;
-                const float v = GetChannelComponentValue(dragCh, dragCh.keys[static_cast<size_t>(selectedIndex)], m_SelectedComponent);
-                m_DragKeys.push_back({selectedKey.Channel, t, v, t, v});
-            }
-        };
-
         if (selectionBounds.Valid &&
             localX >= selectionBounds.TimeHandleLeft && localX <= selectionBounds.TimeHandleRight &&
             localY >= selectionBounds.TimeHandleTop && localY <= selectionBounds.TimeHandleBottom &&
-            m_OnKeyframeEdited && m_SelectedKeys.size() >= 2u)
+            m_OnKeysDragged && m_SelectedKeys.size() >= 2u)
         {
             m_ScalingSelectionTime = true;
             m_ScalingSelectionValue = false;
             m_ScaleAnchorTime = selectionBounds.MinTime;
             m_ScaleInitialDuration = std::max(0.001f, selectionBounds.MaxTime - selectionBounds.MinTime);
-            buildScaleDragKeys();
-            if (m_OnEditStarted)
+            TakeSelectionAsDragKeys();
+            if (!m_DragKeys.empty() && m_OnEditStarted)
                 m_OnEditStarted(EditGesture::Keyframe);
             e.Capture(this);
             e.Stop();
@@ -2320,15 +2256,15 @@ void CurvesGraphView::OnEvent(UIEvent& e)
         if (selectionBounds.Valid &&
             localX >= selectionBounds.ValueHandleLeft && localX <= selectionBounds.ValueHandleRight &&
             localY >= selectionBounds.ValueHandleTop && localY <= selectionBounds.ValueHandleBottom &&
-            m_OnKeyframeEdited && m_SelectedKeys.size() >= 2u)
+            m_OnKeysDragged && m_SelectedKeys.size() >= 2u)
         {
             m_ScalingSelectionTime = false;
             m_ScalingSelectionValue = true;
             m_ScaleValueFromBottom = false;
             m_ScaleAnchorValue = 0.5f * (selectionBounds.MinValue + selectionBounds.MaxValue);
             m_ScaleInitialValueExtent = std::max(0.001f, selectionBounds.MaxValue - m_ScaleAnchorValue);
-            buildScaleDragKeys();
-            if (m_OnEditStarted)
+            TakeSelectionAsDragKeys();
+            if (!m_DragKeys.empty() && m_OnEditStarted)
                 m_OnEditStarted(EditGesture::Keyframe);
             e.Capture(this);
             e.Stop();
@@ -2337,15 +2273,15 @@ void CurvesGraphView::OnEvent(UIEvent& e)
         if (selectionBounds.Valid &&
             localX >= selectionBounds.LeftTimeHandleLeft && localX <= selectionBounds.LeftTimeHandleRight &&
             localY >= selectionBounds.LeftTimeHandleTop && localY <= selectionBounds.LeftTimeHandleBottom &&
-            m_OnKeyframeEdited && m_SelectedKeys.size() >= 2u)
+            m_OnKeysDragged && m_SelectedKeys.size() >= 2u)
         {
             m_ScalingSelectionTime = true;
             m_ScalingSelectionValue = false;
             m_ScaleTimeFromRight = true;
             m_ScaleAnchorTime = selectionBounds.MaxTime;
             m_ScaleInitialDuration = std::max(0.001f, selectionBounds.MaxTime - selectionBounds.MinTime);
-            buildScaleDragKeys();
-            if (m_OnEditStarted)
+            TakeSelectionAsDragKeys();
+            if (!m_DragKeys.empty() && m_OnEditStarted)
                 m_OnEditStarted(EditGesture::Keyframe);
             e.Capture(this);
             e.Stop();
@@ -2354,15 +2290,15 @@ void CurvesGraphView::OnEvent(UIEvent& e)
         if (selectionBounds.Valid &&
             localX >= selectionBounds.BottomValueHandleLeft && localX <= selectionBounds.BottomValueHandleRight &&
             localY >= selectionBounds.BottomValueHandleTop && localY <= selectionBounds.BottomValueHandleBottom &&
-            m_OnKeyframeEdited && m_SelectedKeys.size() >= 2u)
+            m_OnKeysDragged && m_SelectedKeys.size() >= 2u)
         {
             m_ScalingSelectionTime = false;
             m_ScalingSelectionValue = true;
             m_ScaleValueFromBottom = true;
             m_ScaleAnchorValue = selectionBounds.MaxValue;
             m_ScaleInitialValueExtent = std::max(0.001f, selectionBounds.MaxValue - selectionBounds.MinValue);
-            buildScaleDragKeys();
-            if (m_OnEditStarted)
+            TakeSelectionAsDragKeys();
+            if (!m_DragKeys.empty() && m_OnEditStarted)
                 m_OnEditStarted(EditGesture::Keyframe);
             e.Capture(this);
             e.Stop();
@@ -2389,7 +2325,7 @@ void CurvesGraphView::OnEvent(UIEvent& e)
                 const float px = (testCh.keys[keyIndex].time - m_RangeStart) / rangeDuration * W;
                 for (uint32 c = compStart; c < compEnd; ++c)
                 {
-                    const float keyValue = GetChannelComponentValue(testCh, testCh.keys[keyIndex], c);
+                    const float keyValue = GetKeyComponentValue(testCh.keys[keyIndex], testCh.path, c);
                     const float py = H - ((keyValue - m_ValueMin) / valueRange) * H;
                     const float dx = localX - px;
                     const float dy = localY - py;
@@ -2407,7 +2343,7 @@ void CurvesGraphView::OnEvent(UIEvent& e)
         // Handle hit-test only if no keyframe was hit (keyframes take precedence).
         const int selectedKeyIndex = FindKeyIndexForTime(channel, m_SelectedKeyTime);
         if (hitKeyIndex < 0 && channel.interp == AnimInterp::CubicSpline && selectedKeyIndex >= 0 &&
-            static_cast<size_t>(selectedKeyIndex) < channel.keys.size() && m_OnTangentEdited)
+            static_cast<size_t>(selectedKeyIndex) < channel.keys.size() && m_OnTangentEdited && !IsLocked(m_SelectedChannel))
         {
             constexpr float kHandleHitDistanceSq = 144.0f;
             float bestHandleDistanceSq = kHandleHitDistanceSq;
@@ -2471,25 +2407,7 @@ void CurvesGraphView::OnEvent(UIEvent& e)
             localX >= selectionBounds.ValueHandleLeft && localX <= selectionBounds.ValueHandleRight &&
             localY >= selectionBounds.ValueHandleTop && localY <= selectionBounds.ValueHandleBottom;
 
-        auto buildDragKeysFromSelection = [&]()
-        {
-            m_DragKeys.clear();
-            m_DragKeys.reserve(m_SelectedKeys.size());
-            for (const SelectedKey& selectedKey : m_SelectedKeys)
-            {
-                if (selectedKey.Channel < 0 || static_cast<size_t>(selectedKey.Channel) >= m_Clip->GetChannels().size())
-                    continue;
-                const AnimChannel& dragCh = m_Clip->GetChannels()[static_cast<size_t>(selectedKey.Channel)];
-                const int selectedIndex = FindKeyIndexForTime(dragCh, selectedKey.KeyTime);
-                if (selectedIndex < 0)
-                    continue;
-                const float t = dragCh.keys[static_cast<size_t>(selectedIndex)].time;
-                const float v = GetChannelComponentValue(dragCh, dragCh.keys[static_cast<size_t>(selectedIndex)], m_SelectedComponent);
-                m_DragKeys.push_back({selectedKey.Channel, t, v, t, v});
-            }
-        };
-
-        if (hitKeyIndex < 0 && selectionBounds.Valid && m_OnKeyframeEdited && !m_SelectedKeys.empty() &&
+        if (hitKeyIndex < 0 && selectionBounds.Valid && m_OnKeysDragged && !m_SelectedKeys.empty() &&
             !inTimeScaleZoneCurves && !inValueScaleZoneCurves &&
             localX >= selectionBounds.Left && localX <= selectionBounds.Right &&
             localY >= selectionBounds.Top && localY <= selectionBounds.Bottom)
@@ -2500,21 +2418,20 @@ void CurvesGraphView::OnEvent(UIEvent& e)
             const float pointerValue = m_ValueMin + valueAlpha * valueRange;
             m_SelectedKeyTime = m_SelectedKeys.front().KeyTime;
             m_SelectedKeyIndex = -1;
-            m_DragCurrentTime = pointerTime;
-            m_DragCurrentValue = pointerValue;
+            m_DragStartTime = m_DragCurrentTime = pointerTime;
+            m_DragStartValue = m_DragCurrentValue = pointerValue;
             m_DraggingKey = true;
             m_DragThresholdMet = false;
             m_DragStartLocalX = localX;
             m_DragStartLocalY = localY;
             m_DragConstrained = (e.Mods & Input::kModShift) != 0;
-            buildDragKeysFromSelection();
             e.Capture(this);
             MarkDirty(VisualDirty);
             e.Stop();
             return;
         }
 
-        if (hitKeyIndex >= 0 && m_OnKeyframeEdited)
+        if (hitKeyIndex >= 0 && m_OnKeysDragged)
         {
             const AnimChannel& hitCh = m_Clip->GetChannels()[static_cast<size_t>(hitKeyChannel)];
             const float hitKeyTime = hitCh.keys[static_cast<size_t>(hitKeyIndex)].time;
@@ -2547,16 +2464,13 @@ void CurvesGraphView::OnEvent(UIEvent& e)
             m_SelectedChannel = hitKeyChannel;
             m_SelectedKeyIndex = hitKeyIndex;
             m_SelectedKeyTime = hitKeyTime;
-            m_DragCurrentTime = hitKeyTime;
-            m_DragCurrentValue = GetChannelComponentValue(hitCh,
-                                                         hitCh.keys[static_cast<size_t>(hitKeyIndex)],
-                                                         m_SelectedComponent);
+            m_DragStartTime = m_DragCurrentTime = hitKeyTime;
+            m_DragStartValue = m_DragCurrentValue = GetKeyComponentValue(hitCh.keys[static_cast<size_t>(hitKeyIndex)], hitCh.path, m_SelectedComponent);
             m_DraggingKey = true;
             m_DragThresholdMet = false;
             m_DragStartLocalX = localX;
             m_DragStartLocalY = localY;
             m_DragConstrained = (e.Mods & Input::kModShift) != 0;
-            buildDragKeysFromSelection();
             e.Capture(this);
             if (m_OnKeyframeSelected)
             {
@@ -2576,7 +2490,7 @@ void CurvesGraphView::OnEvent(UIEvent& e)
 
         // Key insertion mode: insert a key at the clicked time on the selected channel
         // and immediately start dragging it
-        if (m_KeyInsertionEnabled && m_OnInsertKeyAt && m_OnKeyframeEdited && m_SelectedChannel >= 0 && m_Clip &&
+        if (m_KeyInsertionEnabled && m_OnInsertKeyAt && m_OnKeysDragged && m_SelectedChannel >= 0 && m_Clip &&
             static_cast<size_t>(m_SelectedChannel) < m_Clip->GetChannels().size())
         {
             // Insert the key
@@ -2588,7 +2502,7 @@ void CurvesGraphView::OnEvent(UIEvent& e)
             if (keyIndex >= 0 && static_cast<size_t>(keyIndex) < channel.keys.size())
             {
                 const float keyTime = channel.keys[static_cast<size_t>(keyIndex)].time;
-                const float keyValue = GetChannelComponentValue(channel, channel.keys[static_cast<size_t>(keyIndex)], m_SelectedComponent);
+                const float keyValue = GetKeyComponentValue(channel.keys[static_cast<size_t>(keyIndex)], channel.path, m_SelectedComponent);
 
                 // Select only this key
                 m_SelectedKeys.clear();
@@ -2603,10 +2517,8 @@ void CurvesGraphView::OnEvent(UIEvent& e)
                     m_OnSelectionChanged();
 
                 // Set up drag state for immediate dragging
-                m_DragKeys.clear();
-                m_DragKeys.push_back({m_SelectedChannel, keyTime, keyValue, keyTime, keyValue});
-                m_DragCurrentTime = keyTime;
-                m_DragCurrentValue = keyValue;
+                m_DragStartTime = m_DragCurrentTime = keyTime;
+                m_DragStartValue = m_DragCurrentValue = keyValue;
                 m_DraggingKey = true;
                 m_DragThresholdMet = false;
                 m_DragStartLocalX = localX;
@@ -2723,7 +2635,7 @@ void CurvesGraphView::OnEvent(UIEvent& e)
                     const float kpx = (key.time - m_RangeStart) / rangeDuration * W;
                     for (uint32 c = compStart; c < compEnd; ++c)
                     {
-                        const float val = GetChannelComponentValue(ch, key, c);
+                        const float val = GetKeyComponentValue(key, ch.path, c);
                         const float kpy = H - (val - m_ValueMin) / vRange * H;
                         const float dx = localX - kpx, dy = localY - kpy;
                         const float dist = dx * dx + dy * dy;
@@ -2770,7 +2682,7 @@ void CurvesGraphView::OnEvent(UIEvent& e)
                 const float px = (hCh.keys[ki].time - m_RangeStart) / rangeDuration * W;
                 for (uint32 c = compStart; c < compEnd; ++c)
                 {
-                    const float kv = GetChannelComponentValue(hCh, hCh.keys[ki], c);
+                    const float kv = GetKeyComponentValue(hCh.keys[ki], hCh.path, c);
                     const float py = H - (kv - m_ValueMin) / valueRange * H;
                     const float dx = localX - px, dy = localY - py;
                     const float dist = dx * dx + dy * dy;
@@ -2851,6 +2763,34 @@ void CurvesGraphView::OnEvent(UIEvent& e)
             MarkDirty(VisualDirty);
         }
     }
+}
+
+float CurvesGraphView::GetShownValueForTest(int channel, uint32 component, float time) const
+{
+    return ShownChannelValue(m_Clip->GetChannels()[static_cast<size_t>(channel)], component, time);
+}
+
+std::vector<CurvesGraphView::HeldLine> CurvesGraphView::GetHeldLinesForTest(int channel, uint32 component) const
+{
+    std::array<HeldLine, 2> lines{};
+    const uint32 count = FindHeldLines(m_Clip->GetChannels()[static_cast<size_t>(channel)], component, lines);
+    return std::vector<HeldLine>(lines.begin(), lines.begin() + count);
+}
+
+uint32 CurvesGraphView::FindHeldLines(const AnimChannel& channel, uint32 component,
+                                      std::array<HeldLine, 2>& outLines) const
+{
+    if (channel.keys.empty())
+        return 0;
+    // To the view's edges, whether the clip loops or not: whatever plays a clip carries its own loop.
+    uint32 count = 0;
+    const float firstKey = std::min(channel.keys.front().time, m_RangeEnd);
+    const float lastKey = std::max(channel.keys.back().time, m_RangeStart);
+    if (m_RangeStart < firstKey)
+        outLines[count++] = {m_RangeStart, firstKey, ShownChannelValue(channel, component, m_RangeStart)};
+    if (lastKey < m_RangeEnd)
+        outLines[count++] = {lastKey, m_RangeEnd, ShownChannelValue(channel, component, m_RangeEnd)};
+    return count;
 }
 
 void CurvesGraphView::OnGeneratePrimitives(UI::PrimitiveEmitContext& ctx,
@@ -2989,7 +2929,6 @@ void CurvesGraphView::OnGeneratePrimitives(UI::PrimitiveEmitContext& ctx,
     const float valMax = m_ValueMax;
     const float valRange = std::max(0.001f, valMax - valMin);
 
-    constexpr uint32_t kCurveSegments = 64;
     const float kCurveThickness = m_CurveLineWidth * cs;
 
     auto timeToPx = [&](float t) -> float {
@@ -3071,7 +3010,7 @@ void CurvesGraphView::OnGeneratePrimitives(UI::PrimitiveEmitContext& ctx,
         for (const AnimKeyframe& k : ch.keys)
             for (uint32 c = 0; c < nc; ++c)
             {
-                const float v = GetChannelComponentValue(ch, k, c);
+                const float v = GetKeyComponentValue(k, ch.path, c);
                 lo = std::min(lo, v); hi = std::max(hi, v);
             }
         if (lo > hi) { lo = -1.0f; hi = 1.0f; }
@@ -3154,7 +3093,7 @@ void CurvesGraphView::OnGeneratePrimitives(UI::PrimitiveEmitContext& ctx,
             for (size_t keyIndex = 0; keyIndex < channel.keys.size(); ++keyIndex)
             {
                 const AnimKeyframe& keyframe = channel.keys[keyIndex];
-                pts.push_back({keyframe.time, GetChannelComponentValue(channel, keyframe, componentIndex), keyIndex});
+                pts.push_back({keyframe.time, GetKeyComponentValue(keyframe, channel.path, componentIndex), keyIndex});
             }
 
             const bool emphasized =
@@ -3197,7 +3136,7 @@ void CurvesGraphView::OnGeneratePrimitives(UI::PrimitiveEmitContext& ctx,
 
         for (size_t i = 0; i + 1 < pts.size(); ++i)
         {
-            float t0 = pts[i].t, v0 = pts[i].v;
+            float t0 = pts[i].t;
             float t1 = pts[i + 1].t, v1 = pts[i + 1].v;
 
             const bool segHighlighted = hasSelRange &&
@@ -3209,103 +3148,55 @@ void CurvesGraphView::OnGeneratePrimitives(UI::PrimitiveEmitContext& ctx,
             const AnimKeyframe& keyframe0 = channel.keys[pts[i].KeyIndex];
             const AnimInterp segInterp = keyframe0.hasSegmentInterpOverride ? keyframe0.segmentInterp : channel.interp;
 
+            const float startPx = timeToPx(t0);
+            const float endPx = timeToPx(t1);
+            if (endPx < x || startPx > x + W)
+                continue;
             if (segInterp == AnimInterp::Step)
             {
-                const float startPx = timeToPx(t0);
-                const float endPx = timeToPx(t1);
-                const float startPy = channelValueToPy(v0);
+                const float holdPy = channelValueToPy(SegmentShownValue(channel, pts[i].KeyIndex, componentIndex, 0.0f));
                 const float endPy = channelValueToPy(v1);
-                ctx.Emit(MakeLine(startPx, startPy, endPx, startPy, segThickness, segColor));
-                ctx.Emit(MakeLine(endPx, startPy, endPx, endPy, 1.2f, segColor));
+                ctx.Emit(MakeLine(startPx, holdPy, endPx, holdPy, segThickness, segColor));
+                ctx.Emit(MakeLine(endPx, holdPy, endPx, endPy, 1.2f, segColor));
                 continue;
             }
 
-            if (segInterp == AnimInterp::Linear || pts.size() < 3)
+            // The shown value across the visible part of the segment, within half a pixel. Time moves linearly
+            // across the segment. A turn ends at its played end; a short upright line joins it to a key of the
+            // other sign.
+            const float spanPx = endPx - startPx;
+            const float uLo = spanPx > 0.0f ? Math::Clamp01((x - startPx) / spanPx) : 0.0f;
+            const float uHi = spanPx > 0.0f ? Math::Clamp01((x + W - startPx) / spanPx) : 1.0f;
+            const float pxPerValue = std::abs(channelValueToPy(1.0f) - channelValueToPy(0.0f));
+            const uint32 pieces =
+                ShownSegmentPieces(channel, pts[i].KeyIndex, uHi - uLo, pxPerValue, (uHi - uLo) * spanPx);
+            float prevPx = timeToPx(Math::Lerp(t0, t1, uLo));
+            float prevPy = channelValueToPy(SegmentShownValue(channel, pts[i].KeyIndex, componentIndex, uLo));
+            for (uint32 piece = 1; piece <= pieces; ++piece)
             {
-                ctx.Emit(MakeLine(timeToPx(t0), channelValueToPy(v0), timeToPx(t1), channelValueToPy(v1), segThickness, segColor));
-                continue;
-            }
-
-                const float dt = std::max(0.0001f, t1 - t0);
-                const AnimKeyframe& keyframe1 = channel.keys[pts[i + 1u].KeyIndex];
-                const float c0dt = dt * ClampHandleWeight(keyframe0.outWeight[componentIndex]);
-                const float c1dt = dt * ClampHandleWeight(keyframe1.inWeight[componentIndex]);
-                const float c0t = t0 + c0dt;
-                const float c0v = v0 + keyframe0.outTangent[componentIndex] * c0dt;
-                const float c1t = t1 - c1dt;
-                const float c1v = v1 - keyframe1.inTangent[componentIndex] * c1dt;
-
-            float prevPx = timeToPx(t0);
-            float prevPy = channelValueToPy(v0);
-            for (uint32_t seg = 1; seg <= kCurveSegments; ++seg)
-            {
-                    const float u = static_cast<float>(seg) / static_cast<float>(kCurveSegments);
-                    const float u2 = u * u;
-                    const float u3 = u2 * u;
-                    const float inv = 1.0f - u;
-                    const float inv2 = inv * inv;
-                    const float inv3 = inv2 * inv;
-                    const float bt = inv3 * t0 + 3.0f * inv2 * u * c0t + 3.0f * inv * u2 * c1t + u3 * t1;
-                    const float bv = inv3 * v0 + 3.0f * inv2 * u * c0v + 3.0f * inv * u2 * c1v + u3 * v1;
-                    const float curPx = timeToPx(bt);
-                    const float curPy = channelValueToPy(bv);
+                const float u = piece == pieces ? uHi : Math::Lerp(uLo, uHi, static_cast<float>(piece) / pieces);
+                const float curPx = timeToPx(Math::Lerp(t0, t1, u));
+                const float curPy = channelValueToPy(SegmentShownValue(channel, pts[i].KeyIndex, componentIndex, u));
                 ctx.Emit(MakeLine(prevPx, prevPy, curPx, curPy, segThickness, segColor));
                 prevPx = curPx;
                 prevPy = curPy;
             }
+            const float keyPy = channelValueToPy(v1);
+            if (uHi >= 1.0f && std::abs(keyPy - prevPy) > 0.5f)
+                ctx.Emit(MakeLine(endPx, prevPy, endPx, keyPy, 1.2f, segColor));
         }
 
-        // Draw pre/post infinity extrapolation tails as dashed lines.
+        // Before its first key and after its last, the channel holds that key: a flat line, quieter than the curve.
         {
-            constexpr uint32 kExtrapSegments = 48;
-            constexpr float kDashOnPx  = 5.0f;
-            constexpr float kDashOffPx = 4.0f;
-
-            auto drawExtrapTail = [&](float tStart, float tEnd)
+            const uint32 heldColor = (curveColor & 0x00FFFFFFu) | kHeldLineAlpha;
+            const float heldThickness = kCurveThickness * kHeldLineThicknessScale;
+            std::array<HeldLine, 2> lines{};
+            const uint32 lineCount = FindHeldLines(channel, componentIndex, lines);
+            for (uint32 lineIndex = 0; lineIndex < lineCount; ++lineIndex)
             {
-                if (tStart >= tEnd) return;
-                const uint32 extrapColor = (curveColor & 0x00FFFFFFu) | 0x66000000u; // 40% alpha
-                const float totalDt = tEnd - tStart;
-                const float dtPerSeg = totalDt / static_cast<float>(kExtrapSegments);
-                float prevPx = timeToPx(tStart);
-                float prevPy = channelValueToPy(EvaluateChannelExtrapolated(channel, componentIndex, tStart));
-                float dashAccum = 0.0f;
-                bool dashOn = true;
-                for (uint32 s = 1; s <= kExtrapSegments; ++s)
-                {
-                    const float t = tStart + dtPerSeg * static_cast<float>(s);
-                    const float curPx = timeToPx(t);
-                    const float curPy = channelValueToPy(EvaluateChannelExtrapolated(channel, componentIndex, t));
-                    const float segLen = std::sqrt((curPx - prevPx) * (curPx - prevPx) + (curPy - prevPy) * (curPy - prevPy));
-                    dashAccum += segLen;
-                    if (dashOn && dashAccum >= kDashOnPx)
-                    {
-                        ctx.Emit(MakeLine(prevPx, prevPy, curPx, curPy, kCurveThickness, extrapColor));
-                        dashAccum -= kDashOnPx;
-                        dashOn = false;
-                    }
-                    else if (!dashOn && dashAccum >= kDashOffPx)
-                    {
-                        dashAccum -= kDashOffPx;
-                        dashOn = true;
-                    }
-                    else if (dashOn)
-                    {
-                        ctx.Emit(MakeLine(prevPx, prevPy, curPx, curPy, kCurveThickness, extrapColor));
-                    }
-                    prevPx = curPx;
-                    prevPy = curPy;
-                }
-            };
-
-            if (!pts.empty())
-            {
-                const float firstKeyTime = pts.front().t;
-                const float lastKeyTime  = pts.back().t;
-                if (channel.preInfinity != AnimExtrapolation::Constant && m_RangeStart < firstKeyTime)
-                    drawExtrapTail(m_RangeStart, firstKeyTime);
-                if (channel.postInfinity != AnimExtrapolation::Constant && m_RangeEnd > lastKeyTime)
-                    drawExtrapTail(lastKeyTime, m_RangeEnd);
+                const HeldLine& line = lines[lineIndex];
+                const float heldPy = channelValueToPy(line.Value);
+                ctx.Emit(MakeLine(timeToPx(line.Start), heldPy, timeToPx(line.End), heldPy, heldThickness, heldColor));
             }
         }
 
@@ -3397,7 +3288,7 @@ void CurvesGraphView::OnGeneratePrimitives(UI::PrimitiveEmitContext& ctx,
                     GetTangentHandlePoint(channel, componentIndex, static_cast<size_t>(selectedKeyIndex), false);
                 const AnimKeyframe& selectedKey = channel.keys[static_cast<size_t>(selectedKeyIndex)];
                 const float keyPx = timeToPx(selectedKey.time);
-                const float keyPy = channelValueToPy(GetChannelComponentValue(channel, selectedKey, componentIndex));
+                const float keyPy = channelValueToPy(GetKeyComponentValue(selectedKey, channel.path, componentIndex));
                 const bool isBroken = (selectedKey.tangentBroken & (1u << componentIndex)) != 0;
                 const uint32 handleLineColor = isBroken
                     ? PackColor(0.95f, 0.80f, 0.20f, 0.45f)
@@ -3740,7 +3631,7 @@ void CurvesGraphView::OnGeneratePrimitives(UI::PrimitiveEmitContext& ctx,
             }
             if (m_RetimeMode == RetimeMode::DefineRegion)
             {
-                std::snprintf(hud, sizeof(hud), "%s  [%.3f → %.3f]  width %.3fs",
+                std::snprintf(hud, sizeof(hud), "%s  [%.3f \xE2\x80\x93 %.3f]  width %.3fs",
                               modeLabel, m_RetimeRegionLeft, m_RetimeRegionRight,
                               m_RetimeRegionRight - m_RetimeRegionLeft);
             }

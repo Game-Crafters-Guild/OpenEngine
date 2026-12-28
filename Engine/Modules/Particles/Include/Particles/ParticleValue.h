@@ -23,7 +23,8 @@ enum class ParticleValueMode : uint8
     CurveRange
 };
 
-/// The quantity a curve is evaluated at. Every driver but Random changes during a particle's life.
+/// The quantity a curve is evaluated at. Every driver but Random changes during a particle's life. Cooked stacks hold
+/// the numbers, so a new driver goes to the end.
 enum class ParticleDriver : uint8
 {
     /// Age divided by lifetime: 0 at birth, 1 at death.
@@ -43,7 +44,15 @@ enum class ParticleDriver : uint8
     Custom0,
     Custom1,
     Custom2,
-    Custom3
+    Custom3,
+    /// World units from the particle to the emitter's origin.
+    DistanceToEmitter,
+    /// World units from the particle to the origin of the entity in a target slot. A slot with no entity reads as the
+    /// end of the input's range, whatever the wrap.
+    DistanceToTarget1,
+    DistanceToTarget2,
+    DistanceToTarget3,
+    DistanceToTarget4
 };
 
 /// How an input outside [Minimum, Maximum] maps into the curve domain [0, 1].

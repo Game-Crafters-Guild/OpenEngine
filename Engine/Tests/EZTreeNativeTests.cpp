@@ -22,8 +22,10 @@
 #include "EZTreeECS/Systems/EZTreeExtractionSystem.h"
 #include "EZTreeECS/Systems/RegisterEZTreeSystems.h"
 #include "PluginAPI/EnginePlugin.h"
+#include "Scene/SceneIO.h"
 #include "Scene/SceneSchemaRegistry.h"
 #include "TemporaryWorkspaceEngineFixture.h"
+#include "TestTempDir.h"
 #include "Types/StringUtils.h"
 
 #include <algorithm>
@@ -31,6 +33,7 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <optional>
 #include <string>
@@ -338,8 +341,10 @@ void AddBaseSchedule(GameEngine::ECS::SystemScheduleBuilder& b)
     b.Add<ScheduleRecorderSystem>("TransformHierarchyLate", SystemPhase::Extraction, 6, {"TransformHierarchy"},
                                   "TransformHierarchyLate");
     b.Add<ScheduleRecorderSystem>("Camera", SystemPhase::Camera, 0, {}, "Camera");
+    b.Add<ScheduleRecorderSystem>("ReflectionProbe", SystemPhase::Camera, 3,
+                                  {"Camera", "TransformHierarchyLate"}, "ReflectionProbe");
     b.Add<ScheduleRecorderSystem>("RenderExtraction", SystemPhase::Extraction, 6,
-                                  {"TransformHierarchyLate"}, "RenderExtraction");
+                                  {"TransformHierarchyLate", "ReflectionProbe"}, "RenderExtraction");
     b.Add<ScheduleRecorderSystem>("RenderGraphBuild", SystemPhase::Render, 0,
                                   {"TransformHierarchy", "Camera", "RenderExtraction"},
                                   "RenderGraphBuild");
@@ -456,6 +461,8 @@ TEST(EZTreeNativeTests, ExtractionIsOrderedAfterTheWritersOfTheStateItReads)
         << "EZTreeExtraction reads WorldTransform no later than the wave that writes it";
     EXPECT_GT(eztree, WaveIndexOf(sm, "TransformHierarchyLate"))
         << "EZTreeExtraction reads the children of moved roots before the late hierarchy pass writes them";
+    EXPECT_GT(eztree, WaveIndexOf(sm, "ReflectionProbe"))
+        << "EZTreeExtraction reads the view list before the probe arms its capture view, so a capture lacks the trees";
 }
 
 TEST(EZTreeNativeTests, ComponentFactoryCreatorIsAddableAndReloadSafe)
@@ -796,7 +803,7 @@ TEST(EZTreeNativeTests, SceneSchemaRefusesInvalidAndOutOfRangeBranchOverrideKeys
     {
         error.clear();
         EXPECT_FALSE(schema->ApplyProperty(world, entity, ctx, unknownKey, "true", &error)) << unknownKey;
-        EXPECT_EQ(error, "Unknown EZTree property") << unknownKey;
+        EXPECT_EQ(error, Scene::UnknownFieldMessage("EZTree", unknownKey)) << unknownKey;
     }
 
     const auto* afterBad = world.GetComponent<Components::EZTree>(entity);
@@ -805,6 +812,30 @@ TEST(EZTreeNativeTests, SceneSchemaRefusesInvalidAndOutOfRangeBranchOverrideKeys
     EXPECT_TRUE(afterBad->Options.branchOverrides[0].enabled);
     EXPECT_EQ(afterBad->Options.branchOverrides[0].branchId, 7u);
     EXPECT_FLOAT_EQ(afterBad->Options.branchOverrides[0].lengthScale, 1.25f);
+}
+
+TEST(EZTreeNativeTests, UnknownWindFieldReportsTheFixAndLeavesOtherTreeSettingsIntact)
+{
+    EZTreeECS::RegisterEZTreeEnginePlugin();
+    Plugins::EnginePluginRegistry::Get().RegisterSceneSchemas();
+    TestUtils::ScopedTempDir directory(TestUtils::MakeUniqueTempDirectory("tree-wind"));
+    const auto path = directory.Path() / "tree.scene";
+    std::ofstream(path) << "[scene name=\"Trees\" version=1]\n[entity id=\"oak\"]\n"
+                           "EZTree.wind.frequency = 1.25\nEZTree.wind.strength = (0.5, 0, 0.5)\n"
+                           "EZTree.wind.scale = 42\n";
+    ECS::World world;
+    const auto result = Scene::ReadSceneInto(world, path);
+    ASSERT_TRUE(result) << result.Error->message;
+    ASSERT_EQ(result.Degradation.skips.size(), 1u);
+    const auto& skip = result.Degradation.skips.front();
+    EXPECT_EQ(skip.message, Scene::UnknownFieldMessage("EZTree", "wind.strength"));
+    EXPECT_FALSE(skip.preserved);
+    ASSERT_TRUE(Scene::WriteSceneFile(world, path));
+    std::ifstream saved(path);
+    const std::string text(std::istreambuf_iterator<char>{saved}, {});
+    EXPECT_NE(text.find("EZTree.wind.frequency = 1.25"), std::string::npos);
+    EXPECT_NE(text.find("EZTree.wind.scale = 42"), std::string::npos);
+    EXPECT_EQ(text.find("wind.strength"), std::string::npos);
 }
 
 TEST(EZTreeNativeTests, SceneSchemaRoundTripsFloatFieldsBitExactly)

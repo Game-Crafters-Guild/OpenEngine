@@ -17,13 +17,6 @@ FreeTypeFace::~FreeTypeFace() {
     if (m_Face) { FT_Done_Face(m_Face); m_Face = nullptr; }
 }
 
-bool FreeTypeFace::NewFace(FT_Library lib, const std::string& path) {
-    if (!lib) return false;
-    if (m_Face) { FT_Done_Face(m_Face); m_Face = nullptr; }
-    FT_Error err = FT_New_Face(lib, path.c_str(), 0, &m_Face);
-    return err == 0 && m_Face != nullptr;
-}
-
 bool FreeTypeFace::NewMemoryFace(FT_Library lib, const unsigned char* data, size_t size) {
     if (!lib || !data || size == 0) return false;
     if (m_Face) { FT_Done_Face(m_Face); m_Face = nullptr; }

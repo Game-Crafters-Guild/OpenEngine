@@ -50,9 +50,19 @@ inline bool IsIdentifierChar(char c)
 
 std::string TrimEnd(std::string_view text);
 
-// True when `word` occurs in `text` delimited by non-identifier characters on both sides
-// (the \bword\b test).
+// The position of the first `word` at or after `from` with no identifier character on either side (the \bword\b
+// test), or npos.
+std::size_t FindWord(std::string_view text, std::string_view word, std::size_t from = 0);
+
+// True when `text` holds `word` as FindWord finds it.
 bool ContainsWord(std::string_view text, std::string_view word);
+
+// Index of the matching '}' for the '{' at openIndex, or npos when text[openIndex, end) does not hold it.
+std::size_t MatchBrace(std::string_view text, std::size_t openIndex, std::size_t end);
+
+// 1-based line number of the character at `index`. The comment stripper keeps line ends, so a position in the stripped
+// text has the same line number in the raw source.
+int LineNumberAt(std::string_view text, std::size_t index);
 
 // Whitespace-separated tokens, empty entries dropped.
 std::vector<std::string> SplitWhitespace(std::string_view text);
@@ -63,6 +73,20 @@ std::vector<std::string> TokenizeDeclarator(std::string_view text);
 
 // ^[A-Za-z_][A-Za-z0-9_]* of the text after leading whitespace, or "".
 std::string FirstToken(std::string_view text);
+
+// The 1-based line of a position in a text. A call counts from the position of the last call, or from the start for an
+// earlier position. The lines of all the declarations of a header, in their order, thus cost one pass over it.
+class LineCounter
+{
+public:
+    explicit LineCounter(std::string_view text) : m_Text(text) {}
+    int LineAt(std::size_t position);
+
+private:
+    std::string_view m_Text;
+    std::size_t m_Position = 0;
+    int m_Line = 1;
+};
 
 // "A::B::C" -> "C"; a text without "::" is returned as is.
 std::string_view LastScopeSegment(std::string_view text);

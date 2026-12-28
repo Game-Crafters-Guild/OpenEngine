@@ -42,6 +42,7 @@ PlayModeChangeReviewModal::PlayModeChangeReviewModal()
         return;
     m_Backdrop = backdrop.get();
     m_Backdrop->SetFocusable(true);
+    m_Backdrop->SetTabIndex(-1);
     m_Backdrop->FindById("pmcr-discard"_sid)
         ->RegisterEventHandler(kEventButtonClick, [this](UIEvent&) { OnDiscardClicked(); });
     m_Backdrop->FindById("pmcr-apply"_sid)

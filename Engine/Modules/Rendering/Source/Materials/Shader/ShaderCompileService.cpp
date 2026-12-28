@@ -2,6 +2,7 @@
 
 #include "Logger/Logger.h"
 #include "Rendering/Core/Device.h"
+#include "Rendering/Core/Pipeline/FramePipelineWork.h"
 #include "Rendering/Common/Utils.h"
 #include "Types/FlatMap.h"
 #include "Types/FormatNumber.h"
@@ -20,6 +21,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <optional>
 #include <ranges>
 #include <string_view>
 
@@ -46,7 +48,32 @@ static std::atomic<bool> g_CompilerAvailable{
     false
 #endif
 };
+
+#if defined(RENDERING_HAS_SHADERC) && RENDERING_HAS_SHADERC
+// Only the current synchronous job can borrow this stack-owned compiler. Restore
+// the previous job if the pool runs another prewarm inline or the build throws.
+struct CompilerBatch
+{
+    CompilerBatch() : Previous(Current) { Current = this; }
+    ~CompilerBatch() { Current = Previous; }
+
+    CompilerBatch(const CompilerBatch&) = delete;
+    CompilerBatch& operator=(const CompilerBatch&) = delete;
+
+    static inline thread_local CompilerBatch* Current = nullptr;
+    CompilerBatch* Previous;
+    std::optional<shaderc::Compiler> Compiler;
+};
+#endif
 } // namespace
+
+void ShaderCompileService::RunCompileBatch(FunctionRef<void()> work)
+{
+#if defined(RENDERING_HAS_SHADERC) && RENDERING_HAS_SHADERC
+    CompilerBatch batch;
+#endif
+    work();
+}
 
 bool ShaderCompileService::IsCompilerAvailable()
 {
@@ -155,6 +182,14 @@ static bool MapStage(const std::string& stageLower, ShaderStageKind& outStage, s
 
 #if defined(RENDERING_HAS_SHADERC) && RENDERING_HAS_SHADERC
 
+// The place in `dir` that the include search reads for `operand`, as UTF-8 text. An operand that is not valid UTF-8
+// names no file, so the text is the folder alone.
+static std::string SearchedIncludePath(const std::filesystem::path& dir,
+                                       const std::optional<std::filesystem::path>& operand)
+{
+    return PathToUtf8(operand ? dir / *operand : dir);
+}
+
 class FileIncluder final : public shaderc::CompileOptions::IncluderInterface
 {
 public:
@@ -180,8 +215,22 @@ public:
         // The same resolution and the same bytes the key's closure walk folded
         // (CollectIncludeClosure), so the program compiled here is the one its key names.
         ShaderSourceCache& cache = ShaderSourceCache::Get();
+        std::string refusal;
         const ShaderSourceCache::ResolutionPtr resolved =
-            cache.Resolve(requestingDir, m_Dirs, m_DirsSignature, operand);
+            cache.ResolveInclude(requestingDir, m_Dirs, m_DirsSignature, operand, &refusal);
+        if (!refusal.empty())
+        {
+            // shaderc reads an empty source name as a failed include, and the content as its message.
+            m_OwnedStrings.emplace_back("'" + std::string(requesting_source ? requesting_source : "<root>") +
+                                        "' names " + refusal);
+            const std::string& message = m_OwnedStrings.back();
+            result->source_name = "";
+            result->source_name_length = 0;
+            result->content = message.c_str();
+            result->content_length = message.size();
+            result->user_data = nullptr;
+            return result;
+        }
         const ShaderSourceCache::EntryPtr entry = resolved ? cache.Read(resolved->Candidate, resolved->Key) : nullptr;
         if (entry)
         {
@@ -203,11 +252,12 @@ public:
         // shaderc reads an empty result as an include that succeeded, so a missing file drops its
         // contents with no error. Log every include that the search cannot find.
         {
+            const std::optional<std::filesystem::path> operandPath = PathFromUtf8IfValid(operand);
             std::vector<std::string> searched;
             if (!requestingDir.empty())
-                searched.push_back(PathToUtf8(requestingDir / operand));
+                searched.push_back(SearchedIncludePath(requestingDir, operandPath));
             for (const auto& dir : m_Dirs)
-                searched.push_back(PathToUtf8(dir / operand));
+                searched.push_back(SearchedIncludePath(dir, operandPath));
             Logger::Log::Error("ShaderCompileService: #include \"{}\" (from '{}') {} — shaderc "
                                "will substitute EMPTY content. Searched: [{}]",
                                operand, requesting_source ? requesting_source : "<root>",
@@ -278,6 +328,7 @@ static ShaderCompileService::SpirvTarget ChooseSpirv(ShaderStageKind k)
 static bool CompileOneStage(const ShaderStageCompileSpec& spec,
                             const ShaderProgramCompileRequest& req,
                             ShaderStageKind stageKind,
+                            std::optional<shaderc::Compiler>& compiler,
                             std::vector<uint32_t>& outWords,
                             std::string& outDiagnostics,
                             FlatMap<std::string, uint64_t>* outIncludeHashes)
@@ -347,7 +398,8 @@ static bool CompileOneStage(const ShaderStageCompileSpec& spec,
                     continue;
                 std::string bytes;
                 std::string depErr;
-                if (!ReadShaderFileText(dep, bytes, &depErr))
+                // Each dependency is a source cache key: UTF-8 text.
+                if (!ReadShaderFileText(PathFromUtf8(dep), bytes, &depErr))
                 {
                     outDiagnostics = "SlangLane: failed hashing module dependency '" + dep +
                                      "': " + depErr;
@@ -359,7 +411,16 @@ static bool CompileOneStage(const ShaderStageCompileSpec& spec,
         return true;
     }
 
-    shaderc::Compiler compiler;
+    if (!compiler)
+    {
+        compiler.emplace();
+        if (!compiler->IsValid())
+        {
+            compiler.reset();
+            outDiagnostics = "Failed to initialize shaderc";
+            return false;
+        }
+    }
     shaderc::CompileOptions options;
     // shaderc needs a target env paired with the SPIR-V version; that pairing is
     // internal toolchain plumbing. The emitted SPIR-V is either consumed directly
@@ -404,9 +465,9 @@ static bool CompileOneStage(const ShaderStageCompileSpec& spec,
     }
 
     shaderc::SpvCompilationResult result =
-        compiler.CompileGlslToSpv(sourceText, sk, PathToUtf8(srcPath).c_str(),
-                                  isHlsl ? spec.entryPoint.c_str() : "main",
-                                  options);
+        compiler->CompileGlslToSpv(sourceText, sk, PathToUtf8(srcPath).c_str(),
+                                   isHlsl ? spec.entryPoint.c_str() : "main",
+                                   options);
 
     outDiagnostics = result.GetErrorMessage();
     if (result.GetCompilationStatus() != shaderc_compilation_status_success)
@@ -479,8 +540,10 @@ bool TryServeCachedProgram(const std::filesystem::path& pkgPath, ShaderSourceKin
         if (inc.path.empty() || closure.covered.contains(inc.path))
             continue;
         // Through the shared source cache: the bytes held since the last announced edit, the same
-        // ones a compile of this program would read now.
-        const ShaderSourceCache::EntryPtr cached = ShaderSourceCache::Get().Read(inc.path, inc.path);
+        // ones a compile of this program would read now. The recorded path is UTF-8 text.
+        const std::optional<std::filesystem::path> recorded = PathFromUtf8IfValid(inc.path);
+        const ShaderSourceCache::EntryPtr cached =
+            recorded ? ShaderSourceCache::Get().Read(*recorded, inc.path) : nullptr;
         if (!cached || cached->Hash != inc.hash64)
             return false;
     }
@@ -490,7 +553,7 @@ bool TryServeCachedProgram(const std::filesystem::path& pkgPath, ShaderSourceKin
     for (const auto& inc : ci.includes)
     {
         if (!inc.path.empty() && !closure.covered.contains(inc.path))
-            out.includeClosurePaths.push_back(inc.path);
+            out.includeClosurePaths.push_back(PathFromUtf8(inc.path));
     }
     out.meta = std::move(pkg.meta);
     out.stageBytes = std::move(pkg.stageBytes);
@@ -652,15 +715,15 @@ bool ShaderCompileService::CompileProgramToCache(const ShaderProgramCompileReque
     // path below (hit, fresh compile, failed compile) leaves the attempted
     // dependency set on the result for the shader-edit invalidation trigger.
     // The "<unreadable>" marker is key-folding detail only — strip it so the
-    // exposed list holds plain paths.
+    // exposed list holds plain paths. Each entry is a source cache key: UTF-8 text.
     out.includeClosurePaths.reserve(closure.paths.size());
     for (const std::string& p : closure.paths)
     {
         static constexpr std::string_view kUnreadable = "<unreadable>";
-        if (p.ends_with(kUnreadable))
-            out.includeClosurePaths.push_back(p.substr(0, p.size() - kUnreadable.size()));
-        else
-            out.includeClosurePaths.push_back(p);
+        std::string_view sourceKey = p;
+        if (sourceKey.ends_with(kUnreadable))
+            sourceKey.remove_suffix(kUnreadable.size());
+        out.includeClosurePaths.push_back(PathFromUtf8(sourceKey));
     }
 
 
@@ -698,13 +761,15 @@ bool ShaderCompileService::CompileProgramToCache(const ShaderProgramCompileReque
         SetCompileError(outError,
                         "ShaderCompileService: no cooked program for '" + req.debugName + "' (" + DescribeStages(req) +
                             ") and this runtime has no shader compiler. Expected " +
-                            (probedRoots.front() / key / "program.shaderpkg").string() +
+                            PathToNativeUtf8(probedRoots.front() / key / "program.shaderpkg") +
                             ". Cook this variant offline (Tools/MaterialVariantCook) and ship the cache root"
                             " with the content, or run on a build that has shaderc.");
         return false;
     }
 
 #if defined(RENDERING_HAS_SHADERC) && RENDERING_HAS_SHADERC
+    const FramePipelineWork::CompileScope compileScope(req.debugName);
+
     // Compile all stages. The compiler emits SPIR-V and nothing else, so this
     // arm ignores `kind`: the package it writes carries SPIR-V chunks only, and
     // a Wgsl-kind caller that lands here has an un-cooked program.
@@ -713,6 +778,10 @@ bool ShaderCompileService::CompileProgramToCache(const ShaderProgramCompileReque
     reflectedStages.reserve(req.stages.size());
     FlatMap<std::string, uint64_t> includeHashes;
 
+    // The last shaderc compiler releases glslang's process tables. Reuse it across
+    // stages and any synchronous batch, with fresh options for each stage.
+    std::optional<shaderc::Compiler> localCompiler;
+    auto& compiler = CompilerBatch::Current ? CompilerBatch::Current->Compiler : localCompiler;
     for (const auto& stageSpec : req.stages)
     {
         const std::string stageKey = ToLowerAscii(stageSpec.stage);
@@ -726,7 +795,7 @@ bool ShaderCompileService::CompileProgramToCache(const ShaderProgramCompileReque
 
         std::vector<uint32_t> words;
         std::string diag;
-        if (!CompileOneStage(stageSpec, req, stageKind, words, diag, &includeHashes))
+        if (!CompileOneStage(stageSpec, req, stageKind, compiler, words, diag, &includeHashes))
         {
             SetCompileError(outError, "Compile failed (" + stageKey + "):\n" + diag);
             return false;
@@ -763,8 +832,9 @@ bool ShaderCompileService::CompileProgramToCache(const ShaderProgramCompileReque
     // (Slang module imports, macro-form includes) into the exposed closure.
     for (const auto& kv : includeHashes)
     {
+        // Each key is a source cache key: UTF-8 text.
         if (!closure.covered.contains(kv.first))
-            out.includeClosurePaths.push_back(kv.first);
+            out.includeClosurePaths.push_back(PathFromUtf8(kv.first));
     }
 
     // Merge and validate metadata
@@ -844,6 +914,11 @@ bool ShaderCompileService::CompileProgramToCache(const ShaderProgramCompileReque
     // so a miss already returned above.
     return false;
 #endif
+}
+
+void NotifyShaderSourcesChanged()
+{
+    ShaderSourceCache::Get().InvalidateAll();
 }
 
 }} // namespace GameEngine::Rendering

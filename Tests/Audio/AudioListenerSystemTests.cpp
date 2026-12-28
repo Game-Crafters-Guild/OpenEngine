@@ -2,6 +2,7 @@
 
 #include "Audio/AudioTypes.h"
 #include "Audio/SpatializerHandedness.h"
+#include "AudioListenerSpace.h"
 #include "Components/Transform.h"
 #include "ECSModules/Audio/Systems/AudioListenerSystem.h"
 #include "Mathematics/Quaternion.h"
@@ -109,18 +110,29 @@ TEST(AudioListener, YawPositiveSendsForwardTowardPlusX)
 // Engine +Z look / +Y up / +X offset must pan to the RIGHT ear under LH.
 TEST(AudioListener, LhLookAtPutsWorldPlusXOnTheRightEar)
 {
-    using GameEngine::Audio::ListenerSpaceX;
+    using AudioTestSupport::ListenerSpaceX;
     using GameEngine::Audio::kMiniaudioListenerLeftHanded;
+    const Vector3 lookZ(0.0f, 0.0f, 1.0f);
+    const Vector3 upY(0.0f, 1.0f, 0.0f);
 
-    const float lh = ListenerSpaceX(0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f, true);
-    const float rh = ListenerSpaceX(0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f, false);
+    const float lh = ListenerSpaceX(lookZ, upY, Vector3(1.0f, 0.0f, 0.0f), true);
+    const float rh = ListenerSpaceX(lookZ, upY, Vector3(1.0f, 0.0f, 0.0f), false);
     EXPECT_GT(lh, 0.0f);
     EXPECT_LT(rh, 0.0f);
-    EXPECT_NEAR(ListenerSpaceX(0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, -1.0f, 0.0f, 0.0f, true),
-                -lh, 1e-5f);
-    EXPECT_NEAR(ListenerSpaceX(0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, true),
-                0.0f, 1e-5f);
+    EXPECT_NEAR(ListenerSpaceX(lookZ, upY, Vector3(-1.0f, 0.0f, 0.0f), true), -lh, 1e-5f);
+    EXPECT_NEAR(ListenerSpaceX(lookZ, upY, Vector3(0.0f, 1.0f, 0.0f), true), 0.0f, 1e-5f);
     // After +Y yaw (look +X), engine right (+X) has gone to world -Z.
-    EXPECT_GT(ListenerSpaceX(1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, -1.0f, true), 0.0f);
+    EXPECT_GT(ListenerSpaceX(Vector3(1.0f, 0.0f, 0.0f), upY, Vector3(0.0f, 0.0f, -1.0f), true), 0.0f);
     EXPECT_TRUE(kMiniaudioListenerLeftHanded);
+}
+
+// When the look is parallel to up, miniaudio's look-at uses world +X as axisX and then negates it
+// for a left-handed listener: world +X goes to the left ear.
+TEST(AudioListener, LookParallelToUpPutsWorldPlusXOnTheLeftEarOfALeftHandedListener)
+{
+    using AudioTestSupport::ListenerSpaceX;
+    const Vector3 upY(0.0f, 1.0f, 0.0f);
+
+    EXPECT_NEAR(ListenerSpaceX(upY, upY, Vector3(1.0f, 0.0f, 0.0f), true), -1.0f, 1e-5f);
+    EXPECT_NEAR(ListenerSpaceX(upY, upY, Vector3(1.0f, 0.0f, 0.0f), false), 1.0f, 1e-5f);
 }

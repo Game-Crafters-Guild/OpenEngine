@@ -1,5 +1,7 @@
 #include "Engine/Build/PlayerSourcePreparation.h"
 
+#include "Types/PathUtils.h"
+
 #include <algorithm>
 #include <fstream>
 #include <iterator>
@@ -10,21 +12,46 @@ namespace GameEngine
 
 namespace fs = std::filesystem;
 
-std::vector<fs::path> CollectCustomPlayerSources(const fs::path& assetRoot)
+bool CollectCustomPlayerSources(const fs::path& assetRoot, std::vector<fs::path>& sources, std::string& error)
 {
-    std::vector<fs::path> sources;
+    sources.clear();
+    error.clear();
     std::error_code ec;
     const fs::path sourceDir = assetRoot / "Source";
-    if (!fs::is_directory(sourceDir, ec))
-        return sources;
-    for (const auto& entry : fs::recursive_directory_iterator(sourceDir))
+    // A missing Source path, or one that is not a folder, holds no sources. Any other failed query is an error,
+    // because the folder can hold the project's own entry point.
+    const fs::file_status sourceStatus = fs::status(sourceDir, ec);
+    if (sourceStatus.type() == fs::file_type::not_found || (!ec && !fs::is_directory(sourceStatus)))
+        return true;
+    // A failed increment ends the iterator and names no path, so `current` keeps the last entry.
+    // When the iterator cannot open a folder, that entry is the folder.
+    fs::path current = sourceDir;
+    fs::recursive_directory_iterator it;
+    if (!ec)
+        it = fs::recursive_directory_iterator(sourceDir, ec);
+    for (const fs::recursive_directory_iterator end; !ec && it != end; it.increment(ec))
     {
-        const auto extension = entry.path().extension();
-        if (entry.is_regular_file() && (extension == ".cpp" || extension == ".h"))
-            sources.push_back(entry.path());
+        current = it->path();
+        // A link to a missing file has the type not_found: it is not a regular file and no error, as for the query
+        // without an error code.
+        const fs::file_status status = it->status(ec);
+        if (ec && status.type() == fs::file_type::not_found)
+            ec.clear();
+        if (ec)
+            break;
+        const auto extension = current.extension();
+        if (fs::is_regular_file(status) && (extension == ".cpp" || extension == ".h"))
+            sources.push_back(current);
+    }
+    if (ec)
+    {
+        sources.clear();
+        error = "The Source folder cannot be read: " + PathToUtf8(current) + " (" + ec.message() +
+                "). Check that the folder can be read, or remove the entry, then build again.";
+        return false;
     }
     std::sort(sources.begin(), sources.end());
-    return sources;
+    return true;
 }
 
 bool PreparePlayerSources(const fs::path& templateDir,
@@ -41,7 +68,7 @@ bool PreparePlayerSources(const fs::path& templateDir,
         bool customApplication = false;
         for (const auto& source : customSources)
         {
-            if (paths.insert(fs::weakly_canonical(source).generic_string()).second)
+            if (paths.insert(PathToUtf8(fs::weakly_canonical(source))).second)
                 sources.push_back(source);
             const auto filename = source.filename();
             customApplication |= filename == "main.cpp" || filename == "PlayerApplication.cpp";
@@ -53,7 +80,7 @@ bool PreparePlayerSources(const fs::path& templateDir,
         std::ifstream manifest(manifestPath);
         if (!manifest)
         {
-            error = "Desktop Player source manifest not found: " + manifestPath.string() +
+            error = "Desktop Player source manifest not found: " + PathToUtf8(manifestPath) +
                     ". Rebuild or install a matching Editor SDK.";
             return false;
         }
@@ -77,20 +104,20 @@ bool PreparePlayerSources(const fs::path& templateDir,
                 });
             if (unsafe || (relative.extension() != ".cpp" && relative.extension() != ".h"))
             {
-                error = "Invalid desktop Player source '" + line + "' in " + manifestPath.string();
+                error = "Invalid desktop Player source '" + line + "' in " + PathToUtf8(manifestPath);
                 return false;
             }
             if (!fs::is_regular_file(templateDir / relative))
             {
-                error = "Desktop Player template source not found: " + (templateDir / relative).string();
+                error = "Desktop Player template source not found: " + PathToUtf8(templateDir / relative);
                 return false;
             }
-            if (templatePaths.insert(relative.generic_string()).second)
+            if (templatePaths.insert(PathToUtf8(relative)).second)
                 templates.push_back(relative);
         }
         if (manifest.bad() || templates.empty())
         {
-            error = "Could not read a nonempty desktop Player source list: " + manifestPath.string();
+            error = "Could not read a nonempty desktop Player source list: " + PathToUtf8(manifestPath);
             return false;
         }
 
@@ -108,7 +135,7 @@ bool PreparePlayerSources(const fs::path& templateDir,
             std::string sourceBytes, destinationBytes;
             if (!readBytes(source, sourceBytes))
             {
-                error = "Failed to read desktop Player template: " + source.string();
+                error = "Failed to read desktop Player template: " + PathToUtf8(source);
                 return false;
             }
             if (!readBytes(destination, destinationBytes) || sourceBytes != destinationBytes)
@@ -116,14 +143,15 @@ bool PreparePlayerSources(const fs::path& templateDir,
                 fs::create_directories(destination.parent_path());
                 fs::copy_file(source, destination, fs::copy_options::overwrite_existing);
             }
-            if (paths.insert(fs::weakly_canonical(destination).generic_string()).second)
+            if (paths.insert(PathToUtf8(fs::weakly_canonical(destination))).second)
                 sources.push_back(destination);
         }
         return true;
     }
     catch (const fs::filesystem_error& e)
     {
-        error = "Failed to prepare desktop Player sources: " + std::string(e.what());
+        error = "Failed to prepare desktop Player sources: " + PathToUtf8(e.path1()) + " (" + e.code().message() +
+                "). Check that this path can be read and written and that its disk has free space, then build again.";
         return false;
     }
 }

@@ -20,6 +20,7 @@ public:
         return std::nullopt;
     }
     std::string_view Id() const override { return "fake-session"; }
+    bool SetupChecked() const override { return false; }
 
     ProviderCapabilities Capabilities() const override
     {

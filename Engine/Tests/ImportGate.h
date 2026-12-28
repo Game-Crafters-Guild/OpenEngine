@@ -1,14 +1,16 @@
 #pragma once
 
 #include "AssetCore/AssetTypes.h"
+#include "HangGuard.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+
+#include <gtest/gtest.h>
 
 #include <atomic>
 #include <chrono>
 #include <future>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -39,6 +41,16 @@ class ImportGate
         return lanes;
     }
 
+    // The type of each held decode, in the order they reached the gate.
+    std::vector<AssetType> DecodeOrder() const
+    {
+        std::lock_guard<std::mutex> lock(m_LanesMutex);
+        std::vector<AssetType> order;
+        for (const auto& [decodedType, lane] : m_DecodeLanes)
+            order.push_back(decodedType);
+        return order;
+    }
+
     void Release()
     {
         if (!m_Released.exchange(true))
@@ -48,16 +60,21 @@ class ImportGate
     bool IsReleased() const { return m_Released.load(std::memory_order_acquire); }
     int Entered() const { return m_Entered.load(std::memory_order_acquire); }
 
-    // True once `count` decodes have reached the gate, within two seconds.
-    bool WaitForEntered(int count) const
+    // True once `count` decodes have reached the gate.
+    testing::AssertionResult WaitForEntered(int count) const
     {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-        while (Entered() < count && std::chrono::steady_clock::now() < deadline)
-            std::this_thread::yield();
-        return Entered() >= count;
+        return Tests::HoldsBeforeHangGuard([this, count] { return Entered() >= count; });
     }
 
-    // Releases the gate after `timeout` unless the test did first.
+    // Opens the gate when the test did not open it within the hang guard, so that a step that waits for a held decode
+    // ends, and the test then sees the gate open. Runs on a thread of its own.
+    void OpenAfterHangGuard()
+    {
+        if (m_Gate.wait_for(Tests::kHangGuard) != std::future_status::ready)
+            Release();
+    }
+
+    // Waits for the release for at most `timeout`. True when the gate is open.
     bool WaitForRelease(std::chrono::seconds timeout) const
     {
         return m_Gate.wait_for(timeout) == std::future_status::ready;

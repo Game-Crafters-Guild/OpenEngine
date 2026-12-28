@@ -143,12 +143,15 @@ float GrassSurface_PagedHeight01(vec2 uv)
     return CBT_PageSample(uv.x, uv.y, 0.0, CBT_SurfPageField(0u));
 }
 
-// The surface pages of terrains[row] at `uv`, for a pixel `footprint` meters across: the terrain
-// fragment's own resolve. Not resolved when the row's surface is not paged.
-CBTSurfacePages GrassSurface_Pages(uint row, TerrainParamsEntry tp, vec2 uv, float footprint)
+// Height can be paged without a surface. Check before computing the footprint from neighboring heights.
+bool GrassSurface_HasPages(uint row)
 {
-    if (row != Surface.PagedTerrainRow || Surface.SurfacePlanes == 0u)
-        return CBT_SurfPagesNone();
+    return GrassSurface_HeightPaged(row) && Surface.SurfacePlanes != 0u;
+}
+
+// For a row with surface pages, use the terrain fragment's own resolve at the root.
+CBTSurfacePages GrassSurface_Pages(TerrainParamsEntry tp, vec2 uv, float footprint)
+{
     return CBT_SurfPagesAt(uv, footprint, tp.WorldSizeX, tp.WorldSizeZ, Surface.SurfacePageBase,
                            Surface.SurfacePlanes);
 }

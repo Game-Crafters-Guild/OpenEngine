@@ -2,10 +2,12 @@
 
 #include "ECS/ModuleRegistration.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -14,11 +16,13 @@ namespace GameEngine
 {
 class IVCSIntegration;
 class ScrollView;
+class VCSStatusPollHost;
 }
 
 namespace GameEngine::Editor
 {
 class EditorModuleRegistries;
+class VcsRemoteOperationRunner;
 
 // Per-provider status-badge display preferences, loaded from the provider's
 // settings. Pure data: the AssetsPanel renders badges identically for every
@@ -79,16 +83,17 @@ struct EditorVcsProviderDescriptor
     // never destroys it — module lifetime is loud no-unload).
     std::function<IVCSIntegration&()> Integration;
 
-    // Full editor bring-up: load the provider's settings, Initialize the
-    // integration for projectRoot, apply configuration, and install
+    // Full editor bring-up: loads the provider's settings, initializes the integration for
+    // projectRoot with its status polls on statusPolls, applies configuration and installs
     // statusChanged as the integration's status callback.
-    std::function<bool(const std::filesystem::path& projectRoot,
+    std::function<bool(const std::filesystem::path& projectRoot, VCSStatusPollHost& statusPolls,
                        std::function<void()> statusChanged)>
         Initialize;
 
-    // Committed/base file content for the internal diff panel. Empty result =
-    // no base version available. Null = provider has no base-content primitive.
-    std::function<std::string(const std::filesystem::path& filePath)> GetBaseContent;
+    // Committed/base file content for the internal diff panel and the scene diff. An empty
+    // string is an empty file in the base. std::nullopt = the base does not hold the file, or
+    // the read failed. Null = provider has no base-content primitive.
+    std::function<std::optional<std::string>(const std::filesystem::path& filePath)> GetBaseContent;
 
     // External-diff fallback when no diff panel is bound (the provider owns
     // its external-tool setting). Optional.
@@ -150,6 +155,11 @@ public:
     void NotifyBadgeSettingsChanged() const;
     void SetBadgeSettingsChangedHandler(std::function<void()> handler);
 
+    // Host-owned runner for asynchronous remote VCS commands (Push, Pull/Update).
+    // Null when no EditorVersionControlService is active.
+    void SetRemoteOperationRunner(VcsRemoteOperationRunner* runner);
+    VcsRemoteOperationRunner* RemoteOperationRunner() const;
+
     // C12 editor-kind unload refusal diagnostics: append a description of
     // every provider attributed to `moduleId` (descriptor callables + the
     // integration are module code and pin its images mapped).
@@ -173,6 +183,7 @@ private:
     std::vector<Entry> m_Providers; // kept in detection order
     RegistrationObserver m_Observer;
     std::function<void()> m_BadgeSettingsChangedHandler;
+    std::atomic<VcsRemoteOperationRunner*> m_RemoteOperationRunner{nullptr};
 };
 
 } // namespace GameEngine::Editor

@@ -3,6 +3,9 @@
 
 #include <gtest/gtest.h>
 
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -126,4 +129,29 @@ TEST(AnimationLibrary, ARefusalQuotesAShortExcerptOfAnUnterminatedString)
     ASSERT_NE(refusal, "");
     EXPECT_LT(refusal.size(), 400u) << refusal.substr(0, 400);
     EXPECT_NE(refusal.find("bytes)"), std::string::npos) << refusal.substr(0, 400);
+}
+
+// A save puts a new file in place of the animation library's file and never writes into the old one, so a save that fails keeps
+// the old file whole. A hard link to the old file keeps its bytes.
+TEST(AnimationLibrary, ASaveReplacesTheFileAndDoesNotWriteIntoIt)
+{
+    const std::filesystem::path folder = std::filesystem::temp_directory_path() / "ge_animation_library_save_replaces";
+    std::error_code ec;
+    std::filesystem::remove_all(folder, ec);
+    std::filesystem::create_directories(folder);
+    const std::filesystem::path file = folder / "Saved.animlib";
+    std::ofstream(file, std::ios::binary) << "{}";
+    std::filesystem::create_hard_link(file, folder / "Saved.link");
+
+    AnimationLibrary asset(GUID(), file);
+    ASSERT_TRUE(asset.Load());
+    ASSERT_TRUE(asset.SaveToPath(file));
+
+    std::ifstream link(folder / "Saved.link", std::ios::binary);
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(link), std::istreambuf_iterator<char>()), "{}");
+    link.close();
+    std::ifstream saved(file, std::ios::binary);
+    EXPECT_NE(std::string(std::istreambuf_iterator<char>(saved), std::istreambuf_iterator<char>()), "{}");
+    saved.close();
+    std::filesystem::remove_all(folder, ec);
 }

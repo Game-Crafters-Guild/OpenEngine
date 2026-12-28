@@ -25,7 +25,6 @@
 
 
 [entity id="physics_settings"]
-HierarchyOrder.order = 0
 Name.value = "Physics Settings"
 PhysicsWorldSettingsComponent.gravity = (0, -9.81, 0)
 PhysicsWorldSettingsComponent.fixedTimeStep = 0.016666668
@@ -49,7 +48,6 @@ PhysicsWorldSettingsComponent.numThreads = -1
 
 
 [entity id="ddgi_test_volume"]
-HierarchyOrder.order = 10
 Name.value = "DDGI Test Volume"
 Transform.position = (1.5122532, 4.4906073, -1.2633386)
 Transform.rotation = (-0, -0, -0, 1)
@@ -90,7 +88,6 @@ DDGIVolume.FineCascadeExtentFraction = 0.35
 
 
 [entity id="directional_light"]
-HierarchyOrder.order = 20
 Light.enabled = true
 Light.type = 0
 Light.intensity = 99595.555
@@ -132,7 +129,6 @@ Transform.scale = (0.99982125, 0.999829, 0.99979883)
 
 
 [entity id="sky_environment"]
-HierarchyOrder.order = 30
 Name.value = "Sky Environment"
 SkyEnvironment.Enabled = true
 SkyEnvironment.TimeOfDayHours = 13.768756
@@ -196,7 +192,6 @@ Camera.autoExposureMinEv = -4
 Camera.autoExposureMaxEv = 18
 Camera.autoExposureSpeedUp = 1
 Camera.autoExposureSpeedDown = 3
-HierarchyOrder.order = 40
 Name.value = "Main Camera"
 Transform.position = (-7.933204, 2.056641, -0.9558595)
 Transform.rotation = (0, -0.6498679, 0, 0.7600472)
@@ -245,7 +240,6 @@ BloomEffect.lensDirtVignetteColorG = 1
 BloomEffect.lensDirtVignetteColorB = 1
 BloomEffect.lensDirtIntensity = 0
 BloomEffect.lensDirtScatter = 0.5
-HierarchyOrder.order = 50
 Name.value = "Post Process Volume"
 PostProcessVolume.enabled = true
 PostProcessVolume.weight = 1
@@ -364,7 +358,6 @@ ContrastAdaptiveSharpenEffect.strength = 0.35
 
 [entity id="plane"]
 Disabled.present = true
-HierarchyOrder.order = 60
 MeshRenderer.meshPrimitive = Plane
 MeshRenderer.material = [guid="9aae4628-ba39-4546-b3c7-55730e59d1ca"]
 MeshRenderer.enabled = true
@@ -418,7 +411,6 @@ Transform.scale = (100, 1, 100)
 
 [entity id="sphere"]
 Disabled.present = true
-HierarchyOrder.order = 70
 MeshRenderer.meshPrimitive = Sphere
 MeshRenderer.material = [path="Materials/NewMaterial1.material" guid="95733180-c8f8-4739-8347-77a4e2b8caf5"]
 MeshRenderer.enabled = true
@@ -471,7 +463,6 @@ Transform.scale = (1, 1, 1)
 
 [entity id="reflection_probe_test_sphere"]
 Disabled.present = true
-HierarchyOrder.order = 80
 MeshRenderer.meshPrimitive = Sphere
 MeshRenderer.material = [guid="61feaec8-7114-499d-93b7-7ac6603b7165"]
 MeshRenderer.enabled = true
@@ -523,7 +514,6 @@ Transform.scale = (1, 1, 1)
 
 
 [entity id="reflection_probe"]
-HierarchyOrder.order = 90
 Name.value = "Reflection Probe"
 Transform.position = (0, 2, 0)
 Transform.rotation = (-0, -0, -0, 1)
@@ -559,26 +549,21 @@ ReflectionProbe.CapturedLayers = all
 
 [entity id="sponza"]
 FarRepresentation.Model = [path="Sponza/glTF/Sponza.gltf" guid="0d33e765-7917-4811-8d49-43a75b7b292b"]
-HierarchyOrder.order = 100
 Name.value = "Sponza"
 Transform.position = (-0.017276287, -0.26558256, -0.4578707)
 Transform.rotation = (-0, -0, -0, 1)
 Transform.scale = (1, 1, 1)
-
-
-
-
-
-
-
-
-
-
-
-
+SkeletonRef.sourceModelGuid = [path="Sponza/glTF/Sponza.gltf" guid="0d33e765-7917-4811-8d49-43a75b7b292b"]
+AnimatorRef.AnchorTime = 0
+AnimatorRef.Speed = 1
+AnimatorRef.BlendAnchor = 0
+AnimatorRef.BlendDuration = 0
+AnimatorRef.SectionStart = 0
+AnimatorRef.SectionEnd = 0
+AnimatorRef.Flags = 1
+AnimatorRef.PrevAnchorTime = 0
 
 [entity id="sponzasubmesh0" parent="sponza"]
-HierarchyOrder.order = 0
 MeshRenderer.meshAsset = [path="Sponza/glTF/Sponza.gltf" guid="0d33e765-7917-4811-8d49-43a75b7b292b"]
 MeshRenderer.enabled = true
 MeshRenderer.renderLayers = [0]
@@ -603,7 +588,6 @@ Transform.scale = (1, 1, 1)
 
 
 [entity id="sponzasubmesh1" parent="sponza"]
-HierarchyOrder.order = 10
 MeshRenderer.meshAsset = [path="Sponza/glTF/Sponza.gltf" guid="0d33e765-7917-4811-8d49-43a75b7b292b"]
 MeshRenderer.meshId = 1
 MeshRenderer.enabled = true
@@ -628,44 +612,7 @@ Transform.scale = (1, 1, 1)
 
 
 
-[entity id="sponzasubmesh2" parent="sponza"]
-HierarchyOrder.order = 20
-MeshRenderer.meshAsset = [path="Sponza/glTF/Sponza.gltf" guid="0d33e765-7917-4811-8d49-43a75b7b292b"]
-MeshRenderer.meshId = 2
-MeshRenderer.enabled = true
-MeshRenderer.renderLayers = [0]
-MeshRenderer.shadowCasting = On
-MeshRenderer.receiveShadows = true
-MeshRenderer.motionVectors = true
-Name.value = "Sponza_submesh2"
-Transform.position = (-0, 0, 0)
-Transform.rotation = (-0, -0, -0, 1)
-Transform.scale = (0.008, 0.008, 0.008)
-AnimatorRef.Time = 0
-AnimatorRef.Speed = 1
-AnimatorRef.BlendTime = 0
-AnimatorRef.BlendDuration = 0
-AnimatorRef.SectionStart = 0
-AnimatorRef.SectionEnd = 0
-AnimatorRef.Flags = 1
-AnimatorRef.PrevTime = 0
-SkeletonRef.skeletonId = 1
-AnimatedNodeRef.nodeIndex = 0
-
-
-
-
-
-
-
-
-
-
-
-
-
 [entity id="sponzasubmesh3" parent="sponza"]
-HierarchyOrder.order = 30
 MeshRenderer.meshAsset = [path="Sponza/glTF/Sponza.gltf" guid="0d33e765-7917-4811-8d49-43a75b7b292b"]
 MeshRenderer.meshId = 3
 MeshRenderer.enabled = true
@@ -691,7 +638,6 @@ Transform.scale = (1, 1, 1)
 
 
 [entity id="sponzasubmesh4" parent="sponza"]
-HierarchyOrder.order = 40
 MeshRenderer.meshAsset = [path="Sponza/glTF/Sponza.gltf" guid="0d33e765-7917-4811-8d49-43a75b7b292b"]
 MeshRenderer.meshId = 4
 MeshRenderer.enabled = true
@@ -717,7 +663,6 @@ Transform.scale = (1, 1, 1)
 
 
 [entity id="sponzasubmesh5" parent="sponza"]
-HierarchyOrder.order = 50
 MeshRenderer.meshAsset = [path="Sponza/glTF/Sponza.gltf" guid="0d33e765-7917-4811-8d49-43a75b7b292b"]
 MeshRenderer.meshId = 5
 MeshRenderer.enabled = true
@@ -743,7 +688,6 @@ Transform.scale = (1, 1, 1)
 
 
 [entity id="sponzasubmesh6" parent="sponza"]
-HierarchyOrder.order = 60
 MeshRenderer.meshAsset = [path="Sponza/glTF/Sponza.gltf" guid="0d33e765-7917-4811-8d49-43a75b7b292b"]
 MeshRenderer.meshId = 6
 MeshRenderer.enabled = true
@@ -769,7 +713,6 @@ Transform.scale = (1, 1, 1)
 
 
 [entity id="sponzasubmesh7" parent="sponza"]
-HierarchyOrder.order = 70
 MeshRenderer.meshAsset = [path="Sponza/glTF/Sponza.gltf" guid="0d33e765-7917-4811-8d49-43a75b7b292b"]
 MeshRenderer.meshId = 7
 MeshRenderer.enabled = true
@@ -795,7 +738,6 @@ Transform.scale = (1, 1, 1)
 
 
 [entity id="sponzasubmesh8" parent="sponza"]
-HierarchyOrder.order = 80
 MeshRenderer.meshAsset = [path="Sponza/glTF/Sponza.gltf" guid="0d33e765-7917-4811-8d49-43a75b7b292b"]
 MeshRenderer.meshId = 8
 MeshRenderer.enabled = true
@@ -821,7 +763,6 @@ Transform.scale = (1, 1, 1)
 
 
 [entity id="sponzasubmesh9" parent="sponza"]
-HierarchyOrder.order = 90
 MeshRenderer.meshAsset = [path="Sponza/glTF/Sponza.gltf" guid="0d33e765-7917-4811-8d49-43a75b7b292b"]
 MeshRenderer.meshId = 9
 MeshRenderer.enabled = true
@@ -847,7 +788,6 @@ Transform.scale = (1, 1, 1)
 
 
 [entity id="sponzasubmesh10" parent="sponza"]
-HierarchyOrder.order = 100
 MeshRenderer.meshAsset = [path="Sponza/glTF/Sponza.gltf" guid="0d33e765-7917-4811-8d49-43a75b7b292b"]
 MeshRenderer.meshId = 10
 MeshRenderer.enabled = true
@@ -873,7 +813,6 @@ Transform.scale = (1, 1, 1)
 
 
 [entity id="sponzasubmesh11" parent="sponza"]
-HierarchyOrder.order = 110
 MeshRenderer.meshAsset = [path="Sponza/glTF/Sponza.gltf" guid="0d33e765-7917-4811-8d49-43a75b7b292b"]
 MeshRenderer.meshId = 11
 MeshRenderer.enabled = true
@@ -898,44 +837,7 @@ Transform.scale = (1, 1, 1)
 
 
 
-[entity id="sponzasubmesh12" parent="sponza"]
-HierarchyOrder.order = 120
-MeshRenderer.meshAsset = [path="Sponza/glTF/Sponza.gltf" guid="0d33e765-7917-4811-8d49-43a75b7b292b"]
-MeshRenderer.meshId = 12
-MeshRenderer.enabled = true
-MeshRenderer.renderLayers = [0]
-MeshRenderer.shadowCasting = On
-MeshRenderer.receiveShadows = true
-MeshRenderer.motionVectors = true
-Name.value = "Sponza_submesh12"
-Transform.position = (-0, 0, 0)
-Transform.rotation = (-0, -0, -0, 1)
-Transform.scale = (0.008, 0.008, 0.008)
-AnimatorRef.Time = 0
-AnimatorRef.Speed = 1
-AnimatorRef.BlendTime = 0
-AnimatorRef.BlendDuration = 0
-AnimatorRef.SectionStart = 0
-AnimatorRef.SectionEnd = 0
-AnimatorRef.Flags = 1
-AnimatorRef.PrevTime = 0
-SkeletonRef.skeletonId = 1
-AnimatedNodeRef.nodeIndex = 0
-
-
-
-
-
-
-
-
-
-
-
-
-
 [entity id="sponzasubmesh13" parent="sponza"]
-HierarchyOrder.order = 130
 MeshRenderer.meshAsset = [path="Sponza/glTF/Sponza.gltf" guid="0d33e765-7917-4811-8d49-43a75b7b292b"]
 MeshRenderer.meshId = 13
 MeshRenderer.enabled = true
@@ -961,7 +863,6 @@ Transform.scale = (1, 1, 1)
 
 
 [entity id="sponzasubmesh14" parent="sponza"]
-HierarchyOrder.order = 140
 MeshRenderer.meshAsset = [path="Sponza/glTF/Sponza.gltf" guid="0d33e765-7917-4811-8d49-43a75b7b292b"]
 MeshRenderer.meshId = 14
 MeshRenderer.enabled = true
@@ -987,7 +888,6 @@ Transform.scale = (1, 1, 1)
 
 
 [entity id="sponzasubmesh15" parent="sponza"]
-HierarchyOrder.order = 150
 MeshRenderer.meshAsset = [path="Sponza/glTF/Sponza.gltf" guid="0d33e765-7917-4811-8d49-43a75b7b292b"]
 MeshRenderer.meshId = 15
 MeshRenderer.enabled = true
@@ -1013,7 +913,6 @@ Transform.scale = (1, 1, 1)
 
 
 [entity id="sponzasubmesh16" parent="sponza"]
-HierarchyOrder.order = 160
 MeshRenderer.meshAsset = [path="Sponza/glTF/Sponza.gltf" guid="0d33e765-7917-4811-8d49-43a75b7b292b"]
 MeshRenderer.meshId = 16
 MeshRenderer.enabled = true
@@ -1039,7 +938,6 @@ Transform.scale = (1, 1, 1)
 
 
 [entity id="sponzasubmesh17" parent="sponza"]
-HierarchyOrder.order = 170
 MeshRenderer.meshAsset = [path="Sponza/glTF/Sponza.gltf" guid="0d33e765-7917-4811-8d49-43a75b7b292b"]
 MeshRenderer.meshId = 17
 MeshRenderer.enabled = true
@@ -1065,7 +963,6 @@ Transform.scale = (1, 1, 1)
 
 
 [entity id="sponzasubmesh18" parent="sponza"]
-HierarchyOrder.order = 180
 MeshRenderer.meshAsset = [path="Sponza/glTF/Sponza.gltf" guid="0d33e765-7917-4811-8d49-43a75b7b292b"]
 MeshRenderer.meshId = 18
 MeshRenderer.enabled = true
@@ -1091,7 +988,6 @@ Transform.scale = (1, 1, 1)
 
 
 [entity id="sponzasubmesh19" parent="sponza"]
-HierarchyOrder.order = 190
 MeshRenderer.meshAsset = [path="Sponza/glTF/Sponza.gltf" guid="0d33e765-7917-4811-8d49-43a75b7b292b"]
 MeshRenderer.meshId = 19
 MeshRenderer.enabled = true
@@ -1117,7 +1013,6 @@ Transform.scale = (1, 1, 1)
 
 
 [entity id="sponzasubmesh20" parent="sponza"]
-HierarchyOrder.order = 200
 MeshRenderer.meshAsset = [path="Sponza/glTF/Sponza.gltf" guid="0d33e765-7917-4811-8d49-43a75b7b292b"]
 MeshRenderer.meshId = 20
 MeshRenderer.enabled = true
@@ -1143,7 +1038,6 @@ Transform.scale = (1, 1, 1)
 
 
 [entity id="sponzasubmesh21" parent="sponza"]
-HierarchyOrder.order = 210
 MeshRenderer.meshAsset = [path="Sponza/glTF/Sponza.gltf" guid="0d33e765-7917-4811-8d49-43a75b7b292b"]
 MeshRenderer.meshId = 21
 MeshRenderer.enabled = true
@@ -1168,44 +1062,7 @@ Transform.scale = (1, 1, 1)
 
 
 
-[entity id="sponzasubmesh22" parent="sponza"]
-HierarchyOrder.order = 220
-MeshRenderer.meshAsset = [path="Sponza/glTF/Sponza.gltf" guid="0d33e765-7917-4811-8d49-43a75b7b292b"]
-MeshRenderer.meshId = 22
-MeshRenderer.enabled = true
-MeshRenderer.renderLayers = [0]
-MeshRenderer.shadowCasting = On
-MeshRenderer.receiveShadows = true
-MeshRenderer.motionVectors = true
-Name.value = "Sponza_submesh22"
-Transform.position = (-0, 0, 0)
-Transform.rotation = (-0, -0, -0, 1)
-Transform.scale = (0.008, 0.008, 0.008)
-AnimatorRef.Time = 0
-AnimatorRef.Speed = 1
-AnimatorRef.BlendTime = 0
-AnimatorRef.BlendDuration = 0
-AnimatorRef.SectionStart = 0
-AnimatorRef.SectionEnd = 0
-AnimatorRef.Flags = 1
-AnimatorRef.PrevTime = 0
-SkeletonRef.skeletonId = 1
-AnimatedNodeRef.nodeIndex = 0
-
-
-
-
-
-
-
-
-
-
-
-
-
 [entity id="sponzasubmesh23" parent="sponza"]
-HierarchyOrder.order = 230
 MeshRenderer.meshAsset = [path="Sponza/glTF/Sponza.gltf" guid="0d33e765-7917-4811-8d49-43a75b7b292b"]
 MeshRenderer.meshId = 23
 MeshRenderer.enabled = true
@@ -1230,8 +1087,104 @@ Transform.scale = (1, 1, 1)
 
 
 
-[entity id="sponzasubmesh24" parent="sponza"]
-HierarchyOrder.order = 240
+[entity id="sponzanode0" parent="sponza"]
+BoneSocket.BoneName = "Node#0"
+BoneSocket.InheritBoneScale = true
+BoneSocket.MadeByModelFactory = true
+Name.value = "Node#0"
+Transform.position = (0, 0, 0)
+Transform.rotation = (-0, -0, -0, 1)
+Transform.scale = (0.008, 0.008, 0.008)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[entity id="sponzasubmesh2" parent="sponzanode0"]
+MeshRenderer.meshAsset = [path="Sponza/glTF/Sponza.gltf" guid="0d33e765-7917-4811-8d49-43a75b7b292b"]
+MeshRenderer.meshId = 2
+MeshRenderer.enabled = true
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+MeshRenderer.motionVectors = true
+Name.value = "Sponza_submesh2"
+Transform.position = (0, 0, 0)
+Transform.rotation = (-0, -0, -0, 1)
+Transform.scale = (1, 1, 1)
+
+
+
+
+
+
+
+
+
+
+
+
+
+[entity id="sponzasubmesh12" parent="sponzanode0"]
+MeshRenderer.meshAsset = [path="Sponza/glTF/Sponza.gltf" guid="0d33e765-7917-4811-8d49-43a75b7b292b"]
+MeshRenderer.meshId = 12
+MeshRenderer.enabled = true
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+MeshRenderer.motionVectors = true
+Name.value = "Sponza_submesh12"
+Transform.position = (0, 0, 0)
+Transform.rotation = (-0, -0, -0, 1)
+Transform.scale = (1, 1, 1)
+
+
+
+
+
+
+
+
+
+
+
+
+
+[entity id="sponzasubmesh22" parent="sponzanode0"]
+MeshRenderer.meshAsset = [path="Sponza/glTF/Sponza.gltf" guid="0d33e765-7917-4811-8d49-43a75b7b292b"]
+MeshRenderer.meshId = 22
+MeshRenderer.enabled = true
+MeshRenderer.renderLayers = [0]
+MeshRenderer.shadowCasting = On
+MeshRenderer.receiveShadows = true
+MeshRenderer.motionVectors = true
+Name.value = "Sponza_submesh22"
+Transform.position = (0, 0, 0)
+Transform.rotation = (-0, -0, -0, 1)
+Transform.scale = (1, 1, 1)
+
+
+
+
+
+
+
+
+
+
+
+
+
+[entity id="sponzasubmesh24" parent="sponzanode0"]
 MeshRenderer.meshAsset = [path="Sponza/glTF/Sponza.gltf" guid="0d33e765-7917-4811-8d49-43a75b7b292b"]
 MeshRenderer.meshId = 24
 MeshRenderer.enabled = true
@@ -1240,80 +1193,14 @@ MeshRenderer.shadowCasting = On
 MeshRenderer.receiveShadows = true
 MeshRenderer.motionVectors = true
 Name.value = "Sponza_submesh24"
-Transform.position = (-0, 0, 0)
+Transform.position = (0, 0, 0)
 Transform.rotation = (-0, -0, -0, 1)
-Transform.scale = (0.008, 0.008, 0.008)
-AnimatorRef.Time = 0
-AnimatorRef.Speed = 1
-AnimatorRef.BlendTime = 0
-AnimatorRef.BlendDuration = 0
-AnimatorRef.SectionStart = 0
-AnimatorRef.SectionEnd = 0
-AnimatorRef.Flags = 1
-AnimatorRef.PrevTime = 0
-SkeletonRef.skeletonId = 1
-AnimatedNodeRef.nodeIndex = 0
+Transform.scale = (1, 1, 1)
 
 
 [hierarchy_ui]
 expanded = "sponza"
 selection = "sponza"
-
-[editor_tilemap]
-width = 24
-height = 16
-tile_size_px = 32
-selected_tile_id = 1
-selected_tileset = 0
-active_layer = 0
-selected_tile_ids = "1"
-
-[editor_tilemap_tileset index=0 name="Meadow" tile_size_px=32]
-[editor_tilemap_tile tileset=0 id=1 name="Grass" color=4283150447 accent_color=4282220614 height=0.15 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=0 id=2 name="Dirt" color=4282740886 accent_color=4281551971 height=0.12 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=0 id=3 name="Water" color=4290347319 accent_color=4287058463 height=0.03 solid=false pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=0 id=4 name="Stone" color=4287925895 accent_color=4285293404 height=0.2 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=0 id=5 name="Tree" color=4282942518 accent_color=4281291042 height=0.62 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=0 id=6 name="Slope" color=4284462507 accent_color=4282548854 height=0.35 solid=true pixel_width=32 pixel_height=32 source_path=""]
-
-[editor_tilemap_tileset index=1 name="Dungeon" tile_size_px=32]
-[editor_tilemap_tile tileset=1 id=1 name="Floor" color=4285160539 accent_color=4282529846 height=0.16 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=1 id=2 name="Wall" color=4287265143 accent_color=4283713605 height=0.75 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=1 id=3 name="Lava" color=4281029592 accent_color=4280495226 height=0.06 solid=false pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=1 id=4 name="Rune" color=4289284717 accent_color=4285937225 height=0.18 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=1 id=5 name="Gate" color=4282403410 accent_color=4280625711 height=0.82 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=1 id=6 name="Pillar" color=4286351504 accent_color=4283323224 height=0.95 solid=true pixel_width=32 pixel_height=32 source_path=""]
-
-[editor_tilemap_tileset index=2 name="City" tile_size_px=32]
-[editor_tilemap_tile tileset=2 id=1 name="Pavement" color=4287202430 accent_color=4284438866 height=0.13 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=2 id=2 name="Road" color=4282596921 accent_color=4280820769 height=0.08 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=2 id=3 name="Curb" color=4288722359 accent_color=4285299323 height=0.22 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=2 id=4 name="Facade" color=4284182444 accent_color=4281811824 height=0.82 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=2 id=5 name="Glass" color=4289500994 accent_color=4286013479 height=0.7 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=2 id=6 name="Roof" color=4284765256 accent_color=4282463275 height=0.55 solid=true pixel_width=32 pixel_height=32 source_path=""]
-
-[editor_tilemap_layer index=0 name="Ground" visible=true locked=false opacity=1 tileset=0]
-
-[editor_tilemap_layer index=1 name="Water" visible=true locked=false opacity=0.72 tileset=0]
-
-[editor_tilemap_layer index=2 name="Objects" visible=true locked=false opacity=1 tileset=0]
-
-[editor_tilemap_layer index=3 name="Collision" visible=false locked=true opacity=0.45 tileset=1]
-
-[editor_tilemap_placed x=3 y=10 tile=1 tileset=0 layer=0 height=0.15]
-[editor_tilemap_placed x=4 y=10 tile=1 tileset=0 layer=0 height=0.15]
-[editor_tilemap_placed x=5 y=10 tile=1 tileset=0 layer=0 height=0.15]
-[editor_tilemap_placed x=6 y=10 tile=1 tileset=0 layer=0 height=0.15]
-[editor_tilemap_placed x=7 y=10 tile=1 tileset=0 layer=0 height=0.15]
-[editor_tilemap_placed x=8 y=10 tile=1 tileset=0 layer=0 height=0.15]
-[editor_tilemap_placed x=9 y=10 tile=3 tileset=0 layer=1 height=0.03]
-[editor_tilemap_placed x=10 y=10 tile=3 tileset=0 layer=1 height=0.03]
-[editor_tilemap_placed x=11 y=10 tile=3 tileset=0 layer=1 height=0.03]
-[editor_tilemap_placed x=12 y=9 tile=4 tileset=0 layer=0 height=0.2]
-[editor_tilemap_placed x=13 y=9 tile=4 tileset=0 layer=0 height=0.2]
-[editor_tilemap_placed x=16 y=8 tile=5 tileset=0 layer=2 height=0.62]
-[editor_tilemap_placed x=17 y=8 tile=5 tileset=0 layer=2 height=0.62]
-[editor_tilemap_placed x=18 y=9 tile=2 tileset=0 layer=0 height=0.12]
 
 [editor_camera]
 pos_x = -2.19944

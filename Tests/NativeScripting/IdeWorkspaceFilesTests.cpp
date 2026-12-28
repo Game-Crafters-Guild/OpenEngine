@@ -152,10 +152,10 @@ TEST(IdeWorkspaceFiles, TheWritesRemoveOnlyTheStaleTemporarySiblingsOfTheirOwnFi
     const fs::path recordDir = root / ".Cache" / "NativeScripts";
     fs::create_directories(recordDir, ec);
     // A writer number that no running process has.
-    const fs::path ownSiblings[] = {root / "CMakeUserPresets.json.2147483600-77-0.tmp",
-                                    recordDir / "CMakeUserPresets.json.written.2147483600-77-0.tmp"};
-    const fs::path longerSiblings[] = {root / "MyCMakeUserPresets.json.2147483600-77-0.tmp",
-                                       recordDir / "MyCMakeUserPresets.json.written.2147483600-77-0.tmp"};
+    const fs::path ownSiblings[] = {root / "CMakeUserPresets.json.ge-2147483600-77-0.tmp",
+                                    recordDir / "CMakeUserPresets.json.written.ge-2147483600-77-0.tmp"};
+    const fs::path longerSiblings[] = {root / "MyCMakeUserPresets.json.ge-2147483600-77-0.tmp",
+                                       recordDir / "MyCMakeUserPresets.json.written.ge-2147483600-77-0.tmp"};
     for (const fs::path& sibling : ownSiblings)
         std::ofstream(sibling, std::ios::binary) << "x";
     for (const fs::path& sibling : longerSiblings)

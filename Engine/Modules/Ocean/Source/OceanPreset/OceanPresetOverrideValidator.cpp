@@ -77,7 +77,7 @@ void OceanPresetOverrideValidator::Validate(ECS::World& world)
 
 bool OceanPresetOverrideValidator::HasChangedSince(ECS::World& world) const
 {
-    if (!m_Primed || !ECS::ChangeFilter::Enabled())
+    if (!m_Primed)
         return true;
     // Adding or removing a binding is an archetype move: the structural version
     // covers it because column stamps cannot.

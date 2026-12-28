@@ -28,6 +28,21 @@ constexpr uint64 kPassTargetBytes = 32ull << 20;
 // Bytes per sample of a capture pass: RGBA8 color, RGBA16F normal and depth, RGBA8 surface, D32 depth.
 constexpr uint64 kSampleBytes = 4u + 8u + 4u + 4u;
 
+// True when `value` of `direction` is lower than the kept `lowest` of `lowestDirection`, or equal at a lower direction.
+bool IsLowerAt(float value, uint32 direction, float lowest, uint32 lowestDirection)
+{
+    return value < lowest || (value == lowest && direction < lowestDirection);
+}
+
+// True when `value` of `direction` has a larger magnitude than the kept `largest` of `largestDirection`, or an equal
+// magnitude at a lower direction.
+bool IsLargerAt(float value, uint32 direction, float largest, uint32 largestDirection)
+{
+    const float magnitude = std::fabs(value);
+    const float largestMagnitude = std::fabs(largest);
+    return magnitude > largestMagnitude || (magnitude == largestMagnitude && direction < largestDirection);
+}
+
 } // namespace
 
 Vector<float> FarMatchLadder(float switchSizePx, const FarMatchLadderSpec& ladder)
@@ -116,34 +131,42 @@ bool FoldFarMatchScore(FarMatchSizeRecord& size, const FarMatchScore& score, uin
         ++size.Unscored;
         return false;
     }
-    if (score.TolerantOverlap < size.TolerantOverlap)
+    if (IsLowerAt(score.TolerantOverlap, direction, size.TolerantOverlap, size.TolerantOverlapDirection))
     {
         size.TolerantOverlap = score.TolerantOverlap;
         size.TolerantOverlapDirection = direction;
     }
-    if (score.Overlap < size.Overlap)
+    if (IsLowerAt(score.Overlap, direction, size.Overlap, size.OverlapDirection))
     {
         size.Overlap = score.Overlap;
         size.OverlapDirection = direction;
     }
     const float luminance = score.LuminanceDifference();
-    if (std::fabs(luminance) > std::fabs(size.Luminance))
+    if (IsLargerAt(luminance, direction, size.Luminance, size.LuminanceDirection))
     {
         size.Luminance = luminance;
         size.LuminanceDirection = direction;
     }
     const float density = score.Density();
-    if (std::fabs(density) > std::fabs(size.Density))
+    if (IsLargerAt(density, direction, size.Density, size.DensityDirection))
     {
         size.Density = density;
         size.DensityDirection = direction;
     }
-    if (score.ThinPartsKept < size.ThinPartsKept)
+    if (IsLowerAt(score.ThinPartsKept, direction, size.ThinPartsKept, size.ThinPartsKeptDirection))
     {
         size.ThinPartsKept = score.ThinPartsKept;
         size.ThinPartsKeptDirection = direction;
     }
     return true;
+}
+
+void FoldFarMatchNormalResponse(FarMatchRecord& record, float response, uint32 direction)
+{
+    if (!IsLargerAt(response, direction, record.NormalResponse, record.NormalResponseDirection))
+        return;
+    record.NormalResponse = response;
+    record.NormalResponseDirection = direction;
 }
 
 } // namespace GameEngine::Engine::Renderer

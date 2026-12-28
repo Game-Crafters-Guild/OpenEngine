@@ -1,6 +1,7 @@
 #include "Editor/Hierarchy/HierarchyReparentRules.h"
 
 #include "Components/RuntimeOnlyEntity.h"
+#include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
 
 namespace GameEngine::Editor

@@ -52,6 +52,45 @@ RenderGraph::RGTexture CurrentCopyOfViewDepth(ViewDeclare& d, RenderGraph::RGTex
     }
     return {};
 }
+
+// Loads the compute package at `path` into `outPipeline`, its reflection `outMeta` and its set-0 layout.
+bool LoadComputeShader(IDevice& device, const char* path, ComputePipelineId& outPipeline,
+                       std::unique_ptr<ShaderMeta>& outMeta, DescriptorSetLayoutDesc& outLayout,
+                       const char* debugName)
+{
+    ShaderPackage pkg{};
+    std::string loadErr;
+    if (!LoadShaderPkg(path, device.PreferredShaderSource(), pkg, &loadErr))
+    {
+        LOG_WARNING("DepthResolveNode: failed to load {}: {}", path, loadErr);
+        return false;
+    }
+    auto itCs = pkg.stageBytes.find("cs");
+    if (itCs == pkg.stageBytes.end() || itCs->second.empty())
+    {
+        LOG_WARNING("DepthResolveNode: {} missing cs stage", path);
+        return false;
+    }
+
+    outMeta = std::make_unique<ShaderMeta>(std::move(pkg.meta));
+
+    ComputePipelineDesc cd{};
+    cd.ComputeShader = std::make_shared<const std::vector<uint8_t>>(std::move(itCs->second));
+    cd.DebugName = debugName;
+
+    outLayout = DescriptorSetLayoutDesc{};
+    const auto patchLayout = [&outLayout](uint32_t setIndex, DescriptorSetLayoutDesc& dsl)
+    {
+        if (setIndex == 0)
+            outLayout = dsl;
+    };
+    std::string err;
+    MaterialHelper::ApplyShaderMetaToComputeDesc(device, *outMeta, cd, MaterialBuilder::MergeMode::Auto, {true, 128},
+                                                 patchLayout, &err);
+
+    outPipeline = device.InternComputePipeline(std::move(cd));
+    return true;
+}
 } // namespace
 
 DepthResolveNode::~DepthResolveNode()
@@ -132,7 +171,7 @@ void DepthResolveNode::DeclareForView(ViewDeclare& d)
     const RenderGraph::RGPass resolvePass =
         DeclareResolvePass(d, d.PassName("DepthResolve").c_str(), depth, resolved, w, h);
     // View.DepthResolved holds the view depth the colour pass depth-tests against, and every depth reader
-    // takes it except the occlusion passes below. Until the non-occluding heads draw, this copy is that depth.
+    // takes it except GTAO and the contact shadows. Until the non-occluding heads draw, this copy is that depth.
     d.PublishTexture(m_OutputKey, resolved);
     if (!resolvePass.IsValid() || m_OutputKey != Names::View::DepthResolved)
         return;
@@ -152,8 +191,7 @@ void DepthResolveNode::DeclareForView(ViewDeclare& d)
     const RenderGraph::RGTexture withHeads = ImportResolveTarget(d, d.ViewName(m_PoolPrefix, ".NonOccludingHeads"), w, h);
     if (!withHeads.IsValid())
         return;
-    if (DeclareResolvePass(d, d.PassName("DepthResolveNonOccludingHeads").c_str(), depth, withHeads, w, h)
-            .IsValid())
+    if (DeclareResolvePass(d, d.PassName("DepthResolveNonOccludingHeads").c_str(), depth, withHeads, w, h).IsValid())
         d.PublishTexture(m_OutputKey, withHeads);
 }
 
@@ -193,9 +231,9 @@ RenderGraph::RGTexture DepthResolveNode::ImportResolveTarget(ViewDeclare& d, con
     td.sampleCount = 1;
     td.format = static_cast<uint32_t>(TextureFormat::R32_FLOAT);
     td.usage = static_cast<uint32_t>(TextureUsage::UnorderedAccess | TextureUsage::ShaderResource);
-    // GENERAL-resident: the HZB compute pass storage-reads this while AO / world /
-    // fog / etc sample it. The GENERAL sampled-descriptor claim (mirrored into
-    // the RG as RGResourceDesc::SampledInGeneralLayout) keeps every sampled read
+    // GENERAL-resident: passes on the graphics queue and on the async compute queue sample this.
+    // The GENERAL sampled-descriptor claim (mirrored into the RG as
+    // RGResourceDesc::SampledInGeneralLayout) keeps every sampled read
     // in GENERAL, stopping the cross-queue layout ping-pong that trips
     // VUID-09600 / VUID-09675 with async compute — sampling from GENERAL is legal.
     td.sampledInGeneralLayout = true;
@@ -211,6 +249,7 @@ RenderGraph::RGPass DepthResolveNode::DeclareResolvePass(ViewDeclare& d, const c
         passName, Rendering::PassPhase::kDefault,
         [&](RenderGraph::RGPassBuilder& p)
         {
+            p.RequestAsyncCompute();
             p.Read(depth, RenderGraph::RGTextureRead::Sampled);
             p.Write(target, RenderGraph::RGTextureWrite::Storage);
         },
@@ -271,54 +310,10 @@ void DepthResolveNode::LoadShaders(IDevice* device)
         return;
     m_LoadAttempted = true;
 
-    auto loadCompute = [&](const char* path,
-                           ComputePipelineId& outPipeline,
-                           std::unique_ptr<ShaderMeta>& outMeta,
-                           DescriptorSetLayoutDesc& outLayout,
-                           const char* debugName) -> bool
-    {
-        ShaderPackage pkg{};
-        std::string loadErr;
-        if (!LoadShaderPkg(path, device->PreferredShaderSource(), pkg, &loadErr))
-        {
-            LOG_WARNING("DepthResolveNode: failed to load {}: {}", path, loadErr);
-            return false;
-        }
-        auto itCs = pkg.stageBytes.find("cs");
-        if (itCs == pkg.stageBytes.end() || itCs->second.empty())
-        {
-            LOG_WARNING("DepthResolveNode: {} missing cs stage", path);
-            return false;
-        }
-
-        outMeta = std::make_unique<ShaderMeta>(std::move(pkg.meta));
-
-        ComputePipelineDesc cd{};
-        cd.ComputeShader = std::make_shared<const std::vector<uint8_t>>(std::move(itCs->second));
-        cd.DebugName = debugName;
-
-        outLayout = DescriptorSetLayoutDesc{};
-        if (outMeta)
-        {
-            auto patchLayout = [&](uint32_t setIndex, DescriptorSetLayoutDesc& dsl) {
-                if (setIndex == 0)
-                    outLayout = dsl;
-            };
-            std::string err;
-            MaterialHelper::ApplyShaderMetaToComputeDesc(
-                *device, *outMeta, cd,
-                MaterialBuilder::MergeMode::Auto,
-                {true, 128}, patchLayout, &err);
-        }
-
-        outPipeline = device->InternComputePipeline(std::move(cd));
-        return true;
-    };
-
-    loadCompute("Shaders/depth_resolve.shaderpkg",
-                m_ResolvePipelineId, m_ResolveMeta, m_ResolveSet0Layout, "DepthResolve_MSAA");
-    loadCompute("Shaders/depth_copy.shaderpkg",
-                m_CopyPipelineId, m_CopyMeta, m_CopySet0Layout, "DepthResolve_Copy");
+    LoadComputeShader(*device, "Shaders/depth_resolve.shaderpkg", m_ResolvePipelineId, m_ResolveMeta,
+                      m_ResolveSet0Layout, "DepthResolve_MSAA");
+    LoadComputeShader(*device, "Shaders/depth_copy.shaderpkg", m_CopyPipelineId, m_CopyMeta, m_CopySet0Layout,
+                      "DepthResolve_Copy");
 
     if (!m_Sampler.IsValid())
     {
@@ -343,6 +338,12 @@ RenderGraph::RGTexture DeclarePostWorldDepth(ViewDeclare& d, DepthResolveNode& r
         return depth;
     resolve.DeclareForView(d);
     return d.ResolveTexture(Names::View::DepthResolvedPostOcean);
+}
+
+RenderGraph::RGTexture ResolveSceneDepth(ViewDeclare& d)
+{
+    const RenderGraph::RGTexture depth = d.ResolveTexture(Names::View::DepthResolvedPostOcean);
+    return depth.IsValid() ? depth : d.ResolveTexture(Names::View::DepthResolved);
 }
 
 } // namespace GameEngine::Engine::Renderer::Pipeline::Nodes

@@ -383,7 +383,7 @@ button.trash-icon,
 }
 
 .settings-row-label {
-    /* Same left/right split as the Inspector label column (37%). */
+    /* A 37% label column; the value takes the rest of the row. */
     flex-grow: 0;
     flex-shrink: 0;
     flex-basis: 37%;
@@ -396,6 +396,7 @@ button.trash-icon,
     color: var(--ui_color_text_dim);
     font-size: 13px; /* matches .inspector-label */
     line-height: 16px;
+    text-align: left;
     white-space: normal;
     overflow-wrap: break-word;
     word-break: normal;
@@ -902,7 +903,7 @@ button.trash-icon,
     overflow: hidden;
 }
 
-/* Wide side-by-side Settings pages keep the Inspector-style 37% split until
+/* Wide side-by-side Settings pages keep the 37% split until
    the label column reaches 225px; values receive all additional width. */
 .settings-content-pane-horizontal .settings-row > .settings-row-label,
 .settings-content-pane-horizontal .shortcut-row > .settings-row-label {
@@ -1096,7 +1097,7 @@ button.trash-icon,
     box-sizing: border-box;
 }
 
-/* Same property split as non-Transform Inspector rows: 37% label and a
+/* The Settings rows' split: a 37% label and a
    shrinkable value column consuming the remaining width. */
 .shortcut-row > .settings-row-label {
     flex: 0 0 37%;

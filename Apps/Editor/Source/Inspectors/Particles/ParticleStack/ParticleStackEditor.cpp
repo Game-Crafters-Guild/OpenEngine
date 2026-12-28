@@ -1,87 +1,40 @@
 #include "Inspectors/Particles/ParticleStack/ParticleStackEditor.h"
 
+#include "AssetCore/AssetSave.h"
 #include "Assets/AssetManager.h"
-#include "FileSystem/SharedFileRead.h"
+#include "Assets/SourceAssetSaveFailure.h"
 #include "Particles/Assets/ParticleStackAsset.h"
+#include "UndoRedo/History/HistoryAssetFile.h"
 
-#include <filesystem>
-#include <fstream>
+#include <algorithm>
 #include <memory>
+#include <string_view>
 #include <utility>
 
 namespace GameEngine::ParticleInspectors
 {
 namespace
 {
-// The stack asset an undo entry edited, resolved when the entry runs: the object the asset manager
-// holds for its GUID now, or, without a manager, the edited object while it still lives. The object
-// the edit was made on may have been released or replaced since.
-struct StackFile
+// Saves the stack's file. A save that fails tells the user, once for a run of failed edits.
+bool SaveStack(const Particles::ParticleStackAsset& asset)
 {
-    AssetManager* Assets = nullptr;
-    GUID Guid;
-    std::filesystem::path Path;
-    Particles::ParticleStackAsset* Edited = nullptr;
-    std::weak_ptr<const void> EditedLives;
-};
-
-// The loaded stack the entry reaches, or null when there is none; `owner` keeps a managed one alive.
-Particles::ParticleStackAsset* LoadedStack(const StackFile& file, std::shared_ptr<Particles::ParticleStackAsset>& owner)
-{
-    if (file.Assets)
-        owner = std::dynamic_pointer_cast<Particles::ParticleStackAsset>(file.Assets->GetAsset(file.Guid));
-    if (owner)
-        return owner.get();
-    return file.EditedLives.expired() ? nullptr : file.Edited;
-}
-
-std::filesystem::path CurrentPath(const StackFile& file)
-{
-    std::shared_ptr<Particles::ParticleStackAsset> owner;
-    const auto* loaded = LoadedStack(file, owner);
-    return loaded ? loaded->GetPath() : file.Path;
-}
-
-bool CaptureStackFile(const StackFile& file, Editor::UndoRedoService::SnapshotTarget::Snapshot& out)
-{
-    ByteBuffer bytes;
-    if (!ReadFileBytesShared(CurrentPath(file), bytes))
-        return false;
-    out.assign(bytes.begin(), bytes.end());
-    return true;
-}
-
-// Writes the snapshot back and reloads the stack if it is loaded; an unloaded stack reads the file
-// when it next loads.
-bool ApplyStackFile(const StackFile& file, const Editor::UndoRedoService::SnapshotTarget::Snapshot& snapshot)
-{
-    std::shared_ptr<Particles::ParticleStackAsset> owner;
-    auto* loaded = LoadedStack(file, owner);
-    std::ofstream out(loaded ? loaded->GetPath() : file.Path, std::ios::binary | std::ios::trunc);
-    if (!out.is_open())
-        return false;
-    out.write(reinterpret_cast<const char*>(snapshot.data()), static_cast<std::streamsize>(snapshot.size()));
-    out.close();
-    return !loaded || loaded->Load();
-}
-
-StackFile EditedStackFile(Particles::ParticleStackAsset& asset, AssetManager* assets)
-{
-    return {assets, asset.GetGUID(), asset.GetPath(), &asset, asset.Liveness()};
-}
-
-// The whole file, captured before an edit and written back on undo; the stack reloads from it.
-Editor::UndoRedoService::SnapshotTarget MakeFileSnapshotTarget(const StackFile& file)
-{
-    return Editor::UndoRedoService::SnapshotTarget(file, &CaptureStackFile, &ApplyStackFile);
+    return Editor::TellSourceAssetSave("Particle Stack", asset.GetPath(), asset.Save(), Editor::SourceAssetSave::Edit);
 }
 } // namespace
 
 ParticleStackEditor::ParticleStackEditor(Particles::ParticleStackAsset& asset, AssetManager* assets,
                                          Editor::UndoRedoService* undo, std::function<void()> requestRefresh)
-    : m_Asset(asset), m_Assets(assets), m_Undo(undo), m_RequestRefresh(std::move(requestRefresh))
+    : m_Asset(asset), m_Kept(assets ? assets->GetAsset(asset.GetGUID()) : nullptr), m_Assets(assets), m_Undo(undo),
+      m_RequestRefresh(std::move(requestRefresh)), m_AssetLives(asset.Liveness())
 {
     Reload();
+}
+
+ParticleStackEditor::~ParticleStackEditor()
+{
+    // The stack can be released before the rows that edit it.
+    if (!m_AssetLives.expired())
+        m_Asset.EndPreview(m_Preview);
 }
 
 void ParticleStackEditor::Reload()
@@ -113,20 +66,13 @@ void ParticleStackEditor::RequestRefresh() const
 
 void ParticleStackEditor::Commit(const std::string& label, const Edit& edit, bool rebuild)
 {
-    if (m_Gesture)
-    {
-        auto document = m_Document;
-        edit(document);
-        const bool applied = Apply(document);
-        FinishPreview();
-        if (rebuild || !applied)
-            RequestRefresh();
-        return;
-    }
-    // Outside a gesture the asset may have moved on (an undo, a reload): start from it.
+    if (label == m_PreviewLabel)
+        CancelPreview();
+    // An undo or a reload may have given the asset another stack: start from it.
     Reload();
     if (!m_Valid)
         return;
+    const Particles::StackDocument before = m_Document;
     auto document = m_Document;
     edit(document);
     std::vector<Particles::StackDiagnostic> diagnostics;
@@ -138,49 +84,37 @@ void ParticleStackEditor::Commit(const std::string& label, const Edit& edit, boo
     }
     Editor::UndoRedoService::InteractiveEdit change;
     if (m_Undo)
-        change = m_Undo->BeginInteractiveEdit(
-            label, MakeFileSnapshotTarget(EditedStackFile(m_Asset, m_Assets)));
-    if (Apply(document) && m_Asset.Save() && change)
-        change.Commit();
-    if (rebuild || !m_Diagnostics.empty())
+        change = m_Undo->BeginInteractiveEdit(label, Editor::MakeAssetFileTarget(m_Asset, m_Assets));
+    const bool applied = Apply(document);
+    const bool saved = applied && change.CommitSave([this, &before]
+    {
+        if (SaveStack(m_Asset))
+            return true;
+        // The edit is not on disk: the stack goes back, and then to what the file holds now when that loads.
+        (void)m_Asset.SetDocument(before);
+        return false;
+    });
+    if (applied && !saved)
+        (void)m_Asset.Reload();
+    if (rebuild || !saved)
         RequestRefresh();
 }
 
 void ParticleStackEditor::Preview(const std::string& label, const Edit& edit)
 {
-    if (!m_Gesture)
-    {
-        Reload();
-        if (!m_Valid)
-            return;
-        if (m_Undo)
-            m_Gesture = m_Undo->BeginInteractiveEdit(
-                label, MakeFileSnapshotTarget(EditedStackFile(m_Asset, m_Assets)));
-    }
-    auto document = m_Document;
-    edit(document);
-    Apply(document);
-}
-
-void ParticleStackEditor::FinishPreview()
-{
-    // Without an undo service there is no gesture; the last preview is still unsaved.
-    if (!m_Asset.Save() || !m_Gesture)
+    CancelPreview();
+    // Commit says why an edit of a refused file is not kept, once for the whole drag.
+    if (!m_Valid || m_Asset.KeptAfterRefusal())
         return;
-    m_Gesture.Commit();
-    m_Gesture = {};
+    m_PreviewLabel = label;
+    m_Preview = m_Asset.ShowPreview(edit);
 }
 
 void ParticleStackEditor::CancelPreview()
 {
-    if (m_Gesture)
-    {
-        // The snapshot writes the file as it was and the asset reloads it.
-        m_Gesture.Cancel();
-        m_Gesture = {};
-    }
-    else
-        m_Asset.Load();
+    m_Asset.EndPreview(m_Preview);
+    m_Preview.reset();
+    m_PreviewLabel.clear();
     Reload();
 }
 

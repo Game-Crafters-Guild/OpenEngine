@@ -55,7 +55,9 @@ static_assert(sizeof(OceanWaterMaterialGPU) == 688);
 static_assert(offsetof(OceanWaterMaterialGPU, Deep) == 160);
 static_assert(offsetof(OceanWaterMaterialGPU, FoamTexture) == 352);
 static_assert(offsetof(OceanWaterMaterialGPU, PatternFrame) == 368);
-OceanWaterMaterialGPU BuildOceanWaterMaterial(const Components::OceanSurface &surface);
+/// A zero texture index keeps the material fallback for that texture.
+OceanWaterMaterialGPU BuildOceanWaterMaterial(const Components::OceanSurface &surface, uint32 foamIndex = 0,
+                                            uint32 normalIndex = 0);
 /// Sorts water materials into the order the surface draw applies them: lowest priority first, equal
 /// priorities by the owning entity's handle, and a full tie in the given order. owners[i] is the
 /// entity of materials[i] before the sort; `order` is scratch storage the call reuses.

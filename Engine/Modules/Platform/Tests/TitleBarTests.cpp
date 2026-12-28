@@ -7,6 +7,7 @@
 #include <cmath>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #define GLFW_INCLUDE_NONE
@@ -110,6 +111,21 @@ TEST_F(TitleBarTests, NeverAttachesANativeMenuRowAndKeepsMenuIdentity)
     EXPECT_EQ(menus[0].Title, "Edit");
     EXPECT_EQ(menus[1].Id, window);
     EXPECT_EQ(menus[1].Title, "Window");
+}
+
+// The letters are outside the common code pages: an l with a stroke, a Cyrillic letter, a Japanese one and an emoji.
+TEST_F(TitleBarTests, ATypedLetterReachesTheWindowUnderTheToolbar)
+{
+    static std::u32string s_Typed;
+    s_Typed.clear();
+    const GLFWcharfun previous = glfwSetCharCallback(
+        m_Window.GetGLFWHandle(), +[](GLFWwindow*, unsigned int letter) { s_Typed.push_back(letter); });
+
+    for (const wchar_t unit : std::wstring_view(L"a\u00DF\u0142\u0416\u65E5\U0001F600"))
+        SendMessageW(m_Handle, WM_CHAR, unit, 1);
+
+    glfwSetCharCallback(m_Window.GetGLFWHandle(), previous);
+    EXPECT_TRUE(s_Typed == U"a\u00DF\u0142\u0416\u65E5\U0001F600") << s_Typed.size() << " letters";
 }
 
 TEST_F(TitleBarTests, HeadingOpensItsMenuThroughTheMenuFactoryUnderTheHeading)

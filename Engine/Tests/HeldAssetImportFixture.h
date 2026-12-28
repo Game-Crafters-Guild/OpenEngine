@@ -2,10 +2,11 @@
 
 // A temp project whose model and material imports wait at a gate the test
 // releases: a cold import still in flight. The engine is started on the
-// project; each held decode waits at the gate (a watchdog releases it after
-// 3 s, so a frame that waits for one ends and fails its timing check) and can
-// be made to fail. Shared by the resolve tests: a fixture per file derives
-// from it so each file keeps its own test suite.
+// project; each held decode waits at the gate and can be made to fail. A frame
+// that waits for one returns only after the watchdog opened the gate at the
+// hang guard, so a closed gate after a frame proves that it did not wait.
+// Shared by the resolve tests: a fixture per file derives from it so each file
+// keeps its own test suite.
 
 #include <gtest/gtest.h>
 
@@ -17,13 +18,13 @@
 #include "ECSModules/Rendering/SkeletonStore.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "EngineTestShaderSetup.h"
+#include "HangGuard.h"
 #include "ImportGate.h"
 #include "Rendering/Common/Utils.h"
 #include "Rendering/Core/Device.h"
+#include "SharedHeadlessDevice.h"
 #include "TemporaryWorkspaceEngineFixture.h"
-#include "TestDeviceHelper.h"
 
-#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -126,15 +127,12 @@ class HeldAssetImportFixture : public TemporaryWorkspaceEngineFixture
         ASSERT_TRUE(Types().TryGetAssetTypeRegistration(AssetType::Material, m_MaterialRegistration));
         Rendering::Utils::SetShaderFileLoader(nullptr);
         Rendering::Utils::SetShaderPathResolver(&Testing::EngineTestShaderPathResolver);
-        m_Watchdog = std::thread([this] {
-            if (!m_Gate.WaitForRelease(std::chrono::seconds(3)))
-                m_Gate.Release();
-        });
-        m_Device = CreateVulkanDeviceFast();
+        m_Device = MakeHeadlessDevice();
         if (!m_Device)
             GTEST_SKIP() << "No Vulkan device available";
         ASSERT_TRUE(m_Services->Initialize(m_Device.get()));
         m_ServicesInitialized = true;
+        m_Watchdog = std::thread([this] { m_Gate.OpenAfterHangGuard(); });
     }
 
     void TearDown() override
@@ -230,13 +228,30 @@ class HeldAssetImportFixture : public TemporaryWorkspaceEngineFixture
     }
 
     // One frame of the engine's per-frame work this test exercises: the asset
-    // manager's main-thread update, then the rendering loop. Returns its wall time.
-    std::chrono::steady_clock::duration StepFrame()
+    // manager's main-thread update, then the rendering loop.
+    void StepFrame()
     {
-        const auto start = std::chrono::steady_clock::now();
         EngineCore::GetInstance().GetAssetManager().Update();
         EngineCore::GetInstance().StepRenderingLoop(1.0f / 60.0f);
-        return std::chrono::steady_clock::now() - start;
+    }
+
+    // One frame while the imports are held. True when it returned with the gate still closed.
+    bool FrameReturnsWhileImportsAreHeld()
+    {
+        StepFrame();
+        return !m_Gate.IsReleased();
+    }
+
+    // Frames until `done` holds.
+    template <typename Done>
+    testing::AssertionResult StepFramesUntil(Done done)
+    {
+        return Tests::HoldsBeforeHangGuard([this, &done] {
+            if (done())
+                return true;
+            StepFrame();
+            return false;
+        });
     }
 
     AssetTypeRegistration m_ModelRegistration;
@@ -250,9 +265,5 @@ class HeldAssetImportFixture : public TemporaryWorkspaceEngineFixture
     std::optional<Engine::Renderer::RenderServices> m_Services{std::in_place};
     bool m_ServicesInitialized = false;
 };
-
-// A frame that waited for an import: the gate's watchdog releases after 3 s,
-// so a frame over this bound waited for a load.
-inline constexpr std::chrono::milliseconds kAFrameThatWaited{1000};
 
 } // namespace GameEngine::Testing

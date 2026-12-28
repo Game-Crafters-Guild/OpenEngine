@@ -17,10 +17,9 @@ struct PhysicsWorldSettingsUpsertResult
 // Ensures the world has exactly-one-authoritative settings component (singleton-style).
 //
 // Behavior:
-// - If 1+ components exist: updates the first one found (if different) and returns it.
+// - If 1+ components exist: updates the one that the Hierarchy lists first (Components::OneOfMany) and returns it.
+//   PhysicsWorldBootstrapSystem reads the same one. The others stay as they are.
 // - If none exist: creates an entity and adds the component (when createIfMissing=true).
-//
-// Note: if multiple exist, this does not delete extras (we just pick the first).
 PhysicsWorldSettingsUpsertResult UpsertPhysicsWorldSettingsComponent(
     ECS::World& world,
     const Physics::PhysicsWorldSettings& settings,

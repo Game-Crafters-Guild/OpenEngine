@@ -93,24 +93,25 @@ void IrradianceReadbackFeature::DeclareRestingCopy(Rendering::IDevice& device,
         "IBL_Irradiance", ibl.GetIrradianceCube(), Rendering::ResourceState::ShaderResource,
         Rendering::TextureFormat::R16G16B16A16_FLOAT, 1, ImageBasedLightingFeature::kNumCaptureFaces);
     DeclareCopy(device, frame, restingCube, ImageBasedLightingFeature::kIrradianceSize, ibl.GetSkyBakeEyeUp(),
-                ibl.GetLastBakedDigest());
+                ibl.GetLastBakedDigest(), /*due=*/true);
 }
 
 void IrradianceReadbackFeature::DeclareCopy(Rendering::IDevice& device,
                                                Rendering::RenderGraph::RGFrame& frame,
                                                Rendering::RenderGraph::RGTexture irradianceCube,
                                                uint32_t cubeSize, const Mathematics::Vector3& up,
-                                               uint64_t bakeDigest)
+                                               uint64_t bakeDigest, bool due)
 {
     namespace RG = Rendering::RenderGraph;
     m_Device = &device;
     if (!m_Ring.IsInitialized() &&
         !m_Ring.Init(&device, ReadbackSlotDesc(), std::max(1u, device.GetFramesInFlight()) + 2u))
         return;
-    const Rendering::BufferHandle slot = m_Ring.BeginWrite(frame, SlotTag{bakeDigest});
-    if (!slot.IsValid())
-        return;
-    m_NeedsCopyWithoutBake = false;
+    const Rendering::BufferHandle slot = due ? m_Ring.BeginWrite(frame, SlotTag{bakeDigest})
+                                             : Rendering::BufferHandle{};
+    const bool copies = slot.IsValid();
+    if (copies)
+        m_NeedsCopyWithoutBake = false;
 
     // The block straddles the up on the face that holds it, so its mean stands for the up to second
     // order. On a flat planet the up is +Y: the center of the +Y face.
@@ -118,16 +119,17 @@ void IrradianceReadbackFeature::DeclareCopy(Rendering::IDevice& device,
     const uint32_t face = at.Face;
     const uint32_t originX = BlockOrigin(at.S, cubeSize);
     const uint32_t originY = BlockOrigin(at.T, cubeSize);
-    RG::RGRange upFace = RG::RGRange::All();
-    upFace.BaseMip = 0;
-    upFace.MipCount = 1;
-    upFace.BaseLayer = face;
-    upFace.LayerCount = 1;
+    // The pass reads mip 0 of every face, so its declaration does not change with the up.
+    RG::RGRange cubeMip0 = RG::RGRange::All();
+    cubeMip0.BaseMip = 0;
+    cubeMip0.MipCount = 1;
     frame.AddPass(
         "IBLGen.IrradianceReadback", Rendering::PassPhase::kEarlySetup,
-        [irradianceCube, upFace](RG::RGPassBuilder& p)
+        [irradianceCube, cubeMip0, copies](RG::RGPassBuilder& p)
         {
-            p.Read(irradianceCube, RG::RGTextureRead::CopySrc, upFace);
+            if (!copies)
+                p.Idle();
+            p.Read(irradianceCube, RG::RGTextureRead::CopySrc, cubeMip0);
             p.PreventCulling();
         },
         [irradianceCube, slot, face, originX, originY](RG::RGContext& ctx)

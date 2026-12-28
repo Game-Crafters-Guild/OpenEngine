@@ -1,6 +1,7 @@
 // Packages P0: manifest parsing, resolver semantics (topo order, priorities,
 // degraded resolution), and end-to-end mounting through AssetManager.
 
+#include "AssetCore/PathNormalization.h"
 #include "AssetCore/SubassetDeriveKeys.h"
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
@@ -22,6 +23,7 @@
 #include "Logger/Logger.h"
 #include "Memory/AllocationCountScope.h"
 #include "Memory/Testing/EngineAllocationsCounted.h"
+#include "NativeScripting/BuildCacheRecord.h" // ToHexDigest
 #include "NativeScripting/EngineBuildIdentity.h"
 #include "NativeScripting/NativeBuildConfig.h"
 #include "TestEnvVar.h"
@@ -139,9 +141,8 @@ size_t CountMountablePackages(const PackageResolution& resolution)
                       [](const ResolvedPackage& pkg) { return !pkg.AssetsDir.empty(); }));
 }
 
-// Resolved paths come back registry-normalized (lowercased on Windows;
-// macOS temp dirs often surface as /var vs /private/var). Compare the
-// canonical spelling, case-insensitively.
+// A root can come through a link (/var is /private/var on macOS) and in other
+// letters than the test gives. Compare the canonical form, without letter case.
 std::string NormalizeForCompare(const fs::path& p)
 {
     std::error_code ec;
@@ -1017,6 +1018,31 @@ TEST(PackageMountE2E, DisabledPackageNotMountedAndOverlappingRootRejected)
     EXPECT_EQ(am.GetSourceRoot("pkg-overlap"), fs::path());
 }
 
+// The project folder holds a Greek and a Hebrew letter, which no single-byte code page holds together.
+// The mount logs the package's root; the package mounts at that root.
+TEST(PackageMountE2E, AnEmbeddedPackageMountsInAProjectFolderWithLettersOutsideTheCodePage)
+{
+    const TestUtils::ScopedTempDir scratch(TestUtils::MakeUniqueTempDirectory("ge_pkg_e2e_code_page"));
+    const fs::path projectRoot = scratch.Path() / PathFromUtf8("\xCE\xA9\xD7\x90");
+    WriteEmbeddedPackage(projectRoot, "pkg-a", "1.0.0");
+    WriteTextFile(projectRoot / "Packages" / "manifest.json", R"({ "dependencies": { "pkg-a": "embedded" } })");
+    fs::create_directories(projectRoot / "Assets");
+
+    AssetManager assetManager;
+    ASSERT_TRUE(assetManager.Initialize(projectRoot / "Assets", nullptr, projectRoot / "AssetDatabase.assetdb",
+                                        projectRoot / ".Cache" / "AssetDatabase"));
+    const PackageResolution resolution = PackageResolver::Resolve(projectRoot);
+    ASSERT_TRUE(resolution.Errors.empty()) << resolution.Errors[0];
+    const std::vector<std::string> mounted = MountResolvedPackages(assetManager, resolution, projectRoot / ".Cache" / "AssetDatabase");
+    ASSERT_EQ(mounted.size(), 1u);
+    EXPECT_EQ(mounted[0], "pkg-a");
+    // UTF-8 text on both sides: gtest prints a path through the code page, which throws for these letters.
+    EXPECT_EQ(PathToUtf8(assetManager.GetSourceRoot("pkg-a")),
+              PathToUtf8(AssetPaths::NormalizeMountRoot(projectRoot / "Packages" / "pkg-a" / "Assets")));
+
+    assetManager.Shutdown();
+}
+
 TEST(PackageMountE2E, OverlappingRootPackageRejectedLoudlyAtMount)
 {
     E2EProject project("ge_pkg_e2e_overlap");
@@ -1391,7 +1417,7 @@ TEST(PackageMountE2E, CollectFromScenesStagesTheAnimatorSourceModel)
 // MountOrder-gated package collection stages nothing of it: the package
 // asset silently vanishes from the manifest ("Copied 1 assets" instead of 2)
 // with no collected entry and no unresolved GUID for the reference nets to
-// attribute — the first failure used to be the native ABI define gate at [70].
+// attribute — the first failure would be the definitions of a native module at [70].
 // The session-mount net must fail validation at PreAssetCopy instead.
 TEST(PackageMountE2E, MidSessionDisabledPackageFailsBuildValidation)
 {
@@ -2069,8 +2095,8 @@ TEST(PackageCodeModules, AnEditorHalfIncludesItsRuntimeHalfAndTheEditorHalvesOfI
               std::vector<std::string>{NormalizeForCompare(base / "Native" / "Include")});
 }
 
-// A listed public folder must be the module's folder or inside it: the digest and the watcher of a
-// dependent cover that folder only. A folder outside it is not used, and one Error names it and the fix.
+// A listed public folder must be the module's folder or inside it: outside it, only a Ninja build of a dependent
+// makes an edit rebuild that dependent. A folder outside it is not used, and one Error names it and the fix.
 TEST(PackageCodeModules, APublicFolderOutsideTheModuleFolderIsRefusedWithTheFix)
 {
     using ML = PackageModuleRecord::ModuleLang;
@@ -2178,7 +2204,7 @@ TEST(PackageCodeModules, GitPackageNativeCacheDirIsHashShortened)
     ASSERT_GT(entry.size(), 60u);
 
     const fs::path cacheRoot = fs::path("X:/cache/PackageCache");
-    const std::string& engineId = NativeScripting::EngineBuildIdentity();
+    const std::string engineId = NativeScripting::ToHexDigest(NativeScripting::EngineInterface());
     const fs::path nativeRoot = PackageCacheDerivedNativeRoot(cacheRoot, entry, engineId);
 
     // Bounded package-scope segment: prefix8 + '-' + 12 hex. Desktop nests a
@@ -2555,6 +2581,83 @@ TEST(PackageRuntimeAssetStaging, SceneReachingOnePackageAssetShipsItAndNotItsSib
 // A package lists under runtimeAssets what its code loads by path for a component.
 // The listed folder ships when a built scene uses that component and not otherwise,
 // and a listed path that matches nothing is reported back for the build to warn about.
+// The package step walks the runtime assets with a collector of its own: a family that a package's runtime sheet
+// names and no face supplies reaches the step, which adds it to the export's warning list.
+TEST(PackageRuntimeAssetStaging, AFamilyARuntimeSheetNamesWithNoFaceIsAWarningForTheStep)
+{
+    E2EProject project("ge_pkg_runtime_font_family");
+
+    WriteTextFile(project.Root / "Packages" / "hud-pack" / "package.json", R"({
+        "name": "hud-pack", "version": "1.0.0",
+        "runtimeAssets": { "Hud": ["UI/"] }
+    })");
+    WriteTextFile(project.Root / "Packages" / "hud-pack" / "Assets" / "UI" / "Hud.css",
+                  ".score { font-family: Missing; }\n");
+    WriteTextFile(project.Root / "Packages" / "manifest.json", R"({
+        "dependencies": { "hud-pack": "embedded" }
+    })");
+
+    ASSERT_TRUE(project.Initialize());
+    auto& am = project.Manager;
+    const PackageResolution res = PackageResolver::Resolve(project.Root);
+    ASSERT_TRUE(res.Errors.empty()) << res.Errors[0];
+    ASSERT_EQ(MountResolvedPackages(am, res, project.Root / ".Cache" / "AssetDatabase").size(), 1u);
+    am.WaitForStartupScan("hud-pack");
+
+    AssetCollector collector(am);
+    AssetManifest manifest;
+    EXPECT_TRUE(collector.CollectPackageRuntimeAssets(res.MountOrder[0], {"Hud"}, manifest).empty());
+    const std::vector<std::string>& warnings = collector.WalkWarnings();
+    ASSERT_EQ(warnings.size(), 1u);
+    EXPECT_NE(warnings[0].find("Font family 'Missing' that hud-pack/UI/Hud.css names"), std::string::npos)
+        << warnings[0];
+}
+
+// The step's walk checks against the export's ship rules: a face under a Never rule leaves the family that a
+// package's runtime sheet names, the other face ships, and the walk records no error.
+TEST(PackageRuntimeAssetStaging, ANeverFaceOfARuntimeSheetsFamilyStaysOutAndTheOtherShips)
+{
+    E2EProject project("ge_pkg_runtime_never_face");
+    WriteTextFile(project.Root / "Packages" / "hud-pack" / "package.json", R"({
+        "name": "hud-pack", "version": "1.0.0",
+        "runtimeAssets": { "Hud": ["UI/"] }
+    })");
+    WriteTextFile(project.Root / "Packages" / "hud-pack" / "Assets" / "UI" / "Hud.css",
+                  ".score { font-family: GameSans; }\n");
+    WriteTextFile(project.Root / "Packages" / "manifest.json", R"({
+        "dependencies": { "hud-pack": "embedded" }
+    })");
+    WriteTextFile(project.Root / "Assets" / "Fonts" / "GameSans-Regular.ttf", "TTFDATA");
+    WriteTextFile(project.Root / "Assets" / "Fonts" / "Old" / "GameSans-Bold.ttf", "TTFDATA");
+
+    ASSERT_TRUE(project.Initialize());
+    auto& am = project.Manager;
+    const PackageResolution res = PackageResolver::Resolve(project.Root);
+    ASSERT_TRUE(res.Errors.empty()) << res.Errors[0];
+    ASSERT_EQ(MountResolvedPackages(am, res, project.Root / ".Cache" / "AssetDatabase").size(), 1u);
+    am.WaitForStartupScan("hud-pack");
+    am.WaitForStartupScan("project");
+    ASSERT_TRUE(am.GetRegistry().SetSourceFolderShipRule("project", "Fonts/Old", "never"));
+
+    const fs::path root = am.GetRegistry().GetAssetRoot();
+    std::vector<std::string> ruleErrors;
+    const ShipRules rules = AssetCollector::LoadShipRules(am.GetRegistry(), "project", root, root, ruleErrors);
+    ASSERT_TRUE(ruleErrors.empty()) << ruleErrors[0];
+
+    AssetCollector collector(am);
+    collector.SetShipRules(rules);
+    AssetManifest manifest;
+    collector.CollectPackageRuntimeAssets(res.MountOrder[0], {"Hud"}, manifest);
+    const GUID regular = am.GetRegistry().GetAssetGUID(root / "Fonts" / "GameSans-Regular.ttf");
+    ASSERT_FALSE(regular.IsNull());
+    EXPECT_NE(manifest.FindByGuid(regular), nullptr) << "control: the family resolves and its regular face ships";
+    EXPECT_TRUE(collector.ShipErrors().empty()) << collector.ShipErrors()[0];
+    EXPECT_TRUE(collector.WalkWarnings().empty()) << collector.WalkWarnings()[0];
+    std::vector<std::string> neverErrors;
+    rules.ReportNeverEntries(manifest, root, "a build step added it.", neverErrors);
+    EXPECT_TRUE(neverErrors.empty()) << neverErrors[0];
+}
+
 TEST(PackageRuntimeAssetStaging, RuntimeAssetsShipOnlyForAComponentTheScenesUse)
 {
     E2EProject project("ge_pkg_runtime_assets_stage");
@@ -2773,6 +2876,29 @@ TEST(PackageRuntimeAssetStaging, ComponentUsedOnlyInAPrefabShipsItsRuntimeAssets
     EXPECT_NE(manifest.FindByGuid(AssetRegistry::DeriveGuidForSourcePath("tree-pack", "Textures/Bark/oak.png")),
               nullptr)
         << "the instanced prefab uses Tree, so the listed folder ships";
+}
+
+// The committed manifest of a package gives the paths of its assets on Windows and macOS.
+TEST(PackageMountE2E, EachAssetOfAnEnginePackageHasTheNameOfItsFile)
+{
+    const fs::path packages = ApplicationPaths::GetExecutableDirectory() / "TestData" / "Packages";
+    E2EProject project("ge_pkg_e2e_file_names");
+    ASSERT_TRUE(project.Initialize());
+    const PackageResolution resolution = PackageResolver::Resolve(project.Root, packages);
+    ASSERT_FALSE(MountResolvedPackages(project.Manager, resolution, project.Root / ".Cache" / "AssetDatabase").empty());
+
+    std::size_t assets = 0;
+    for (const AssetIndexRecord& record : project.Manager.GetRegistry().GetAssetIndexSnapshot())
+    {
+        std::string path;
+        std::string pathOnDisk;
+        if (!AssetPaths::TryMakeCanonicalRelativePath(packages, record.Path, path))
+            continue;
+        ++assets;
+        ASSERT_TRUE(AssetPaths::TryMakeCanonicalRelativePath(packages, record.Path.WithNameOnDisk(), pathOnDisk));
+        EXPECT_EQ(path, pathOnDisk);
+    }
+    EXPECT_GT(assets, 0u);
 }
 
 // ---------------------------------------------------------------------------

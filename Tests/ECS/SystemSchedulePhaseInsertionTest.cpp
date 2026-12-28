@@ -533,7 +533,236 @@ TEST(SystemScheduleRunAfterAllOthers, UnregisteredNameInAPartialScheduleIsSkippe
     EXPECT_EQ(log.size(), 3u);
 }
 
+namespace
+{
+// Records its update as its id and the end of it as "<id>.End".
+class SplitSystem : public RecordingSystem
+{
+public:
+    SplitSystem(std::vector<std::string>* log, const char* id) : RecordingSystem(log, id), m_Log(log) {}
+    void EndUpdate(World&) override { m_Log->push_back(std::string(GetName()) + ".End"); }
+
+private:
+    std::vector<std::string>* m_Log;
+};
+
+class StepSystem : public ISystem
+{
+public:
+    static constexpr SystemCadence Cadence = SystemCadence::Simulation;
+    void Update(World&, float32) override {}
+    const char* GetName() const override { return "Step"; }
+};
+
+// Adds a Simulation system to the manager from inside its first update.
+class AddingSystem : public RecordingSystem
+{
+public:
+    AddingSystem(std::vector<std::string>* log, const char* id, SystemManager* manager)
+        : RecordingSystem(log, id), m_Manager(manager)
+    {
+    }
+    void Update(World& world, float32 deltaTime) override
+    {
+        RecordingSystem::Update(world, deltaTime);
+        if (m_Manager)
+            m_Manager->AddSystem<StepSystem>();
+        m_Manager = nullptr;
+    }
+
+private:
+    SystemManager* m_Manager;
+};
+
+// "Split" ends its update after "Reader". The names of the other systems say what they depend on, or that they
+// depend on no system of the pair.
+void AddSplitSchedule(SystemScheduleBuilder& b, std::vector<std::string>* log)
+{
+    b.Add<SplitSystem>("Split", SystemPhase::Extraction, 0, {"Inputs"}, log, "Split");
+    b.Add<RecordingSystem>("Inputs", SystemPhase::Extraction, 1, {}, log, "Inputs");
+    b.Add<RecordingSystem>("Beside", SystemPhase::Extraction, 1, {"Inputs"}, log, "Beside");
+    b.Add<RecordingSystem>("Reader", SystemPhase::Extraction, 2, {"Split", "Beside"}, log, "Reader");
+    b.EndUpdateAfter("Split", "Reader", {"Beside"});
+}
+} // namespace
+
+// The update of a split system ends when its reader has run. Only the systems named beside it run in between: each
+// other one runs before the start, or after the end when it depends on the split system.
+TEST(SystemScheduleEndUpdateAfter, OnlyTheNamedSystemsRunBeforeTheEnd)
+{
+    World world(nullptr);
+    SystemManager sm;
+    std::vector<std::string> log;
+    SystemScheduleBuilder builder;
+    AddSplitSchedule(builder, &log);
+    builder.Add<RecordingSystem>("OnInputs", SystemPhase::Extraction, 3, {"Inputs"}, &log, "OnInputs");
+    builder.Add<RecordingSystem>("OnBeside", SystemPhase::Extraction, 3, {"Beside"}, &log, "OnBeside");
+    builder.Add<RecordingSystem>("OnSplit", SystemPhase::Extraction, 3, {"Split"}, &log, "OnSplit");
+    builder.Add<RecordingSystem>("OnReader", SystemPhase::Extraction, 3, {"Reader"}, &log, "OnReader");
+    builder.BuildAndRegisterWithWaves(sm);
+    sm.Update(world, 0.016f);
+
+    const std::vector<std::string> expected{"Inputs", "Beside",    "OnInputs", "OnBeside", "Split",
+                                            "Reader", "Split.End", "OnReader", "OnSplit"};
+    EXPECT_EQ(log, expected);
+}
+
+// The call itself orders the reader after the split system, and what depends on the reader after the end.
+TEST(SystemScheduleEndUpdateAfter, TheReaderNeedsNoDependencyOnTheSystem)
+{
+    World world(nullptr);
+    SystemManager sm;
+    std::vector<std::string> log;
+    SystemScheduleBuilder builder;
+    builder.Add<RecordingSystem>("Reader", SystemPhase::Extraction, 0, {}, &log, "Reader");
+    builder.Add<RecordingSystem>("OnReader", SystemPhase::Extraction, 1, {"Reader"}, &log, "OnReader");
+    builder.Add<SplitSystem>("Split", SystemPhase::Extraction, 2, {}, &log, "Split");
+    builder.EndUpdateAfter("Split", "Reader");
+    builder.BuildAndRegisterWithWaves(sm);
+    sm.Update(world, 0.016f);
+    EXPECT_EQ(log, (std::vector<std::string>{"Split", "Reader", "Split.End", "OnReader"}));
+}
+
+// One update has one end: a second call for the same system replaces the first.
+TEST(SystemScheduleEndUpdateAfter, TheLastCallNamesTheReader)
+{
+    World world(nullptr);
+    SystemManager sm;
+    std::vector<std::string> log;
+    SystemScheduleBuilder builder;
+    AddSplitSchedule(builder, &log);
+    builder.Add<RecordingSystem>("Later", SystemPhase::Extraction, 3, {"Reader"}, &log, "Later");
+    builder.EndUpdateAfter("Split", "Later", {"Beside", "Reader"});
+    builder.BuildAndRegisterWithWaves(sm);
+    sm.Update(world, 0.016f);
+    ASSERT_EQ(Count(log, "Split.End"), 1);
+    EXPECT_EQ(log.back(), "Split.End");
+}
+
+// The end comes in every frame, whatever the switch and the rate of the two systems are, so no work stays open.
+TEST(SystemScheduleEndUpdateAfter, TheEndComesInEveryFrame)
+{
+    World world(nullptr);
+    SystemManager sm;
+    std::vector<std::string> log;
+    SystemScheduleBuilder builder;
+    AddSplitSchedule(builder, &log);
+    builder.BuildAndRegisterWithWaves(sm);
+    const auto run = [&](int frames)
+    {
+        log.clear();
+        for (int frame = 0; frame < frames; ++frame)
+            sm.Update(world, 0.016f);
+    };
+
+    ASSERT_TRUE(sm.SetSystemEveryNFramesByName("Split", 2));
+    ASSERT_TRUE(sm.SetSystemEveryNFramesByName("Reader", 3));
+    run(6);
+    EXPECT_EQ(Count(log, "Split"), 3);
+    EXPECT_EQ(Count(log, "Reader"), 2);
+    EXPECT_EQ(Count(log, "Split.End"), 6);
+    ASSERT_TRUE(sm.SetSystemEnabledByName("Reader", false));
+    run(4);
+    EXPECT_EQ(Count(log, "Split"), 2);
+    EXPECT_EQ(Count(log, "Split.End"), 4);
+    ASSERT_TRUE(sm.SetSystemEnabledByName("Split", false));
+    run(4);
+    EXPECT_EQ(Count(log, "Split"), 0);
+    EXPECT_EQ(Count(log, "Split.End"), 4);
+}
+
+// A Simulation system that the reader adds gets a wave before the reader's wave. The update still ends after the reader.
+TEST(SystemScheduleEndUpdateAfter, ASystemThatTheReaderAddsDoesNotMoveTheEnd)
+{
+    World world(nullptr);
+    SystemManager sm;
+    std::vector<std::string> log;
+    SystemScheduleBuilder builder;
+    builder.Add<StepSystem>("FirstStep", SystemPhase::Early);
+    builder.Add<SplitSystem>("Split", SystemPhase::Extraction, 0, {"FirstStep"}, &log, "Split");
+    builder.Add<AddingSystem>("Reader", SystemPhase::Extraction, 1, {"Split"}, &log, "Reader", &sm);
+    builder.EndUpdateAfter("Split", "Reader");
+    builder.BuildAndRegisterWithWaves(sm);
+    const std::vector<std::string> expected{"Split", "Reader", "Split.End"};
+
+    sm.Update(world, 0.016f);
+    ASSERT_GE(log.size(), expected.size());
+    EXPECT_TRUE(std::equal(expected.begin(), expected.end(), log.begin()));
+    log.clear();
+    sm.Update(world, 0.016f);
+    EXPECT_EQ(log, expected);
+}
+
+// Without EndUpdateAfter, in a plan and without one, and for a parallel system, the update ends directly after it.
+TEST(SystemScheduleEndUpdateAfter, AnUpdateThatNoScheduleSplitsEndsDirectlyAfterIt)
+{
+    World world(nullptr);
+    std::vector<std::string> log;
+    const std::vector<std::string> expected{"Split", "Split.End", "Next"};
+
+    SystemManager planned;
+    SystemScheduleBuilder builder;
+    builder.Add<SplitSystem>("Split", SystemPhase::Extraction, 0, {}, &log, "Split");
+    builder.Add<RecordingSystem>("Next", SystemPhase::Extraction, 1, {"Split"}, &log, "Next");
+    builder.BuildAndRegisterWithWaves(planned);
+    planned.Update(world, 0.016f);
+    EXPECT_EQ(log, expected);
+
+    log.clear();
+    SystemManager flat;
+    flat.AddSystem<SplitSystem>(&log, "Split");
+    flat.AddParallelSystem<RecordingSystem>(&log, "Next");
+    flat.Update(world, 0.016f);
+    EXPECT_EQ(log, expected);
+
+    log.clear();
+    SystemManager parallel;
+    parallel.AddParallelSystem<SplitSystem>(&log, "Split");
+    parallel.AddParallelSystem<RecordingSystem>(&log, "Next");
+    parallel.Update(world, 0.016f);
+    EXPECT_EQ(log, expected);
+}
+
 #if !defined(NDEBUG)
+// A system that runs between the two and that the call does not name would see the open work.
+TEST(SystemScheduleEndUpdateAfter, AnUnnamedSystemBetweenTheTwoAsserts)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(
+        {
+            RouteLogsToStderrAndSuppressDialogs();
+            SystemManager sm;
+            std::vector<std::string> log;
+            SystemScheduleBuilder builder;
+            builder.Add<SplitSystem>("Split", SystemPhase::Extraction, 0, {}, &log, "Split");
+            builder.Add<RecordingSystem>("Between", SystemPhase::Extraction, 1, {"Split"}, &log, "Between");
+            builder.Add<RecordingSystem>("Reader", SystemPhase::Extraction, 2, {"Between"}, &log, "Reader");
+            builder.EndUpdateAfter("Split", "Reader");
+            builder.BuildAndRegisterWithWaves(sm);
+        },
+        "'Between' runs after the first and before the second");
+}
+
+// The call orders the reader after the system. A reader that the system depends on would close a cycle, and the systems
+// of a cycle do not run.
+TEST(SystemScheduleEndUpdateAfter, AReaderThatRunsBeforeTheSystemAsserts)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(
+        {
+            RouteLogsToStderrAndSuppressDialogs();
+            SystemManager sm;
+            std::vector<std::string> log;
+            SystemScheduleBuilder builder;
+            builder.Add<RecordingSystem>("Reader", SystemPhase::Extraction, 0, {}, &log, "Reader");
+            builder.Add<RecordingSystem>("Between", SystemPhase::Extraction, 1, {"Reader"}, &log, "Between");
+            builder.Add<SplitSystem>("Split", SystemPhase::Extraction, 2, {"Between"}, &log, "Split");
+            builder.EndUpdateAfter("Split", "Reader");
+            builder.BuildAndRegisterWithWaves(sm);
+        },
+        "the second runs before the first; name a system that runs after it");
+}
+
 // One system per schedule holds the last place: a second claimant would share
 // the wave and run concurrently, so it is refused, naming both.
 TEST(SystemScheduleRunAfterAllOthers, SecondClaimantAssertsNamingBoth)
@@ -564,5 +793,37 @@ TEST(SystemScheduleRunAfterAllOthers, UnregisteredNameAssertsInACompleteSchedule
             builder.BuildAndRegisterWithWaves(sm);
         },
         "'NotRegistered' is ordered after every other system");
+}
+
+// In a complete schedule, a RunAfterAllSimulation name that no system has is a defect too: the ordering would
+// hold nothing.
+TEST(SystemScheduleRunAfterAllSimulation, UnregisteredNameAssertsInACompleteSchedule)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(
+        {
+            RouteLogsToStderrAndSuppressDialogs();
+            SystemManager sm;
+            std::vector<std::string> log;
+            SystemScheduleBuilder builder;
+            AddBaseSchedule(builder, &log);
+            builder.RunAfterAllSimulation("Blnd");
+            builder.BuildAndRegisterWithWaves(sm);
+        },
+        "'Blnd' is ordered after every Simulation system");
+}
+#else
+// Shipping configs compile the assert out: the error is logged and the schedule runs.
+TEST(SystemScheduleRunAfterAllSimulation, UnregisteredNameLeavesTheScheduleRunning)
+{
+    World world(nullptr);
+    SystemManager sm;
+    std::vector<std::string> log;
+    SystemScheduleBuilder builder;
+    AddBaseSchedule(builder, &log);
+    builder.RunAfterAllSimulation("Blnd");
+    builder.BuildAndRegisterWithWaves(sm);
+    sm.Update(world, 0.016f);
+    EXPECT_EQ(log.size(), 3u);
 }
 #endif

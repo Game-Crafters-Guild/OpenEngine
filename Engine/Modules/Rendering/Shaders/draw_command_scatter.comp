@@ -49,6 +49,8 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 // the producer, so it opts into the full layout: it has no variant keyword, and
 // the consumers' keyword is what gates their half.
 #define GE_LOD_FADE_PACKING 1
+#include "Includes/frustum_tests.glsl"
+#include "Includes/cull_pass_membership.glsl"
 #include "Includes/lod_crossfade.glsl"
 #include "Includes/instance_sector.glsl"
 #include "../Include/Rendering/Core/LodSelectConstants.h"
@@ -56,7 +58,7 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 const uint kBatchNotFound = 0xFFFFFFFFu;
 
-// 128-byte std430 layout; field order MUST match GPUScene.h::GPUMesh.
+// 192-byte std430 layout; field order MUST match GPUScene.h::GPUMesh.
 struct GPUMesh {
     vec3  boundingCenter;
     float boundingRadius;
@@ -166,16 +168,23 @@ layout(set = 0, binding = 6, std430) restrict GE_STORAGE_WRITEONLY buffer Indire
 // arena-absolute per-slice statsBase push constant so each (view, cascade)
 // dispatch attributes to its own row; the CPU reads each row from the newest
 // completed frame that wrote it (see GPUDrawStreamBuilder::ScatterSliceStats).
-// MUST match that struct's 16-byte std430 layout, and under SCATTER_STATS
+// MUST match that struct's 28-byte std430 layout, and under SCATTER_STATS
 // GPUDrawStreamBuilder::ScatterSliceLevelStats after it.
 struct ScatterSliceStats {
     uint tableMisses;
     uint overflows;
     uint drawnTriangles;
     uint lodChanges;
+    uint headRecords;   // the record sums: draw_stream_row_sums.comp writes them
+    uint tailRecords;
+    uint staticRecords;
 #ifdef SCATTER_STATS
     uint sizeCulled;
     uint instancesPerLevel[kMaxMeshLODs];
+    uint trianglesPerLevel[kMaxMeshLODs];
+    uint farQuadRows;
+    uint farQuadTriangles;
+    uint subTexelCasters;
 #endif
 };
 layout(set = 0, binding = 7, std430) restrict coherent buffer ScatterStatsBuffer {
@@ -336,14 +345,12 @@ layout(push_constant) uniform PushConstants {
     // meshPoolGroup[] (per-mesh ORDERED ranks — rows stay per-mesh, but one
     // pool group's rows are contiguous so the group-compact pass can merge
     // them into one mesh-major draw region downstream).
-    // 0 == the raw-meshIndex tables: table bytes and the consumer command
-    // sequence match the pre-consolidation path, but this PSO itself is not
-    // that path's PSO — binding 9 and the dead mode-0 branch exist even off.
+    // 0 == the raw-meshIndex tables, which read no binding 9.
     uint  meshGroupMode;
     // Dithered LOD crossfade. Seconds-based so dynamic resolution and a stalled
     // frame leave the perceived duration unchanged.
-    // nowSeconds shares the process-global animation clock the material path
-    // uses, and is differenced against a per-instance start stamp.
+    // nowSeconds is the process-global real clock, which runs while the world is
+    // paused, and is differenced against a per-instance start stamp.
     float nowSeconds;
     float invFadeDuration;   // 1 / duration; 0 when the feature is off
     // The ON signal for this slice: 0 means "emit exactly one record per
@@ -371,6 +378,9 @@ layout(push_constant) uniform PushConstants {
     uint  staticRecordBase;
     uint  dynamicCursorBase;
     uint  dynamicRecordBase;
+    float drawPlaneX;
+    float drawPlaneY;
+    float drawPlaneZ;
 } pc;
 
 // The bounding center of an instance relative to the origin of the slice's origin sector, the frame
@@ -451,7 +461,7 @@ uint ge_FindBatch(uint materialIndex, uint meshIndex) {
 }
 
 // The scan of lod_select.glsl reads one switch point at a time from the mesh
-// row in place: a copy of the whole 128 B row raises register pressure.
+// row in place: a copy of the whole 192 B row raises register pressure.
 float ge_LodSlotThreshold(uint meshIndex, uint level) {
     return meshes[meshIndex].lodThreshold[level];
 }
@@ -691,7 +701,8 @@ void main() {
         return;
     }
 
-    if (pc.disableVisCheck == 0u && visibilityResults[instanceIndex] == 0u) {
+    uint visibility = pc.disableVisCheck != 0u ? 1u : visibilityResults[instanceIndex];
+    if (visibility == 0u) {
         return;
     }
 
@@ -712,7 +723,7 @@ void main() {
     }
 
     // Read only the fields the scatter needs, directly from the buffer. The full
-    // 128 B GPUMesh is never materialised — the batch search below
+    // 192 B GPUMesh is never materialised — the batch search below
     // uses the real meshIndex, LOD selection reads by meshIndex, and the record
     // pulls indexCount/indexOffset/vertexOffset one field at a time.
     if (meshes[meshIndex].indexCount == 0u) {
@@ -822,10 +833,22 @@ void main() {
     uint fadeFromLod;
     uint fadeWeight;
     bool fading = ge_UpdateLodFade(instanceIndex, lod, fadeFromLod, fadeWeight);
-    // The fade code lives above the indirection word's 24-bit instance domain,
-    // so an index that reaches into those bits cannot carry one and pops
-    // instead. Applied BEFORE the claim: dropping the pair afterwards would
-    // leave a claimed slot unwritten inside the drawn count.
+    // Advance the fade before skipping draws outside a secondary view's sampled region.
+    vec3 drawPlane = vec3(pc.drawPlaneX, pc.drawPlaneY, pc.drawPlaneZ);
+    if (any(notEqual(drawPlane, vec3(0.0))) && (instFlags & kInstanceFlagRigidBounds) != 0u) {
+        vec3 eye = vec3(pc.cameraPosX, pc.cameraPosY, pc.cameraPosZ);
+        vec3 delta = ge_InstanceCenterRelativeToOrigin(instanceIndex) - eye;
+        if (dot(drawPlane, delta) < -instances[instanceIndex].boundingRadius * kRigidDrawMargin)
+            visibility = kVisibilityLodOnly;
+    }
+    // The outer band selects a level and advances the fade but claims no head, tail or rendered-history slot.
+    if (visibility == kVisibilityLodOnly) {
+        if (sliceLevel.lodHysteresisBand > 0.0) {
+            prevLod[instanceIndex] = lod;
+        }
+        return;
+    }
+    // Only a 24-bit instance index leaves room for a fade code. Decide before claiming a pair.
     if (instanceIndex > kLodFadeIndexMask) {
         fading = false;
     }
@@ -886,23 +909,41 @@ void main() {
     if (subgroupElect()) {
         atomicAdd(stats.sliceStats[pc.statsBase].drawnTriangles, sliceTriangles);
     }
-    // Instances per level: one count per instance, at its incoming level, so
-    // the levels sum to the instances that claimed a record for a level. A far
-    // or near code counts at no level.
+    // An instance counts once, at its incoming level; a far or near code counts at no level. Triangles count at
+    // each record's level, so the levels sum to drawnTriangles.
+    uint outgoingIndices = (wroteTail && ge_LevelDraws(fadeFromLod)) ? ge_LodIndexCount(meshIndex, fadeFromLod) : 0u;
+    uint incomingIndices = drawnIndices - outgoingIndices;
     for (uint level = 0u; level < kMaxMeshLODs; ++level) {
         uint atLevel = subgroupAdd((lod == level) ? 1u : 0u);
         if (atLevel != 0u && subgroupElect()) {
             atomicAdd(stats.sliceStats[pc.statsBase].instancesPerLevel[level], atLevel);
         }
+        uint trianglesAtLevel = subgroupAdd(((lod == level) ? incomingIndices / 3u : 0u)
+                                            + ((wroteTail && fadeFromLod == level) ? outgoingIndices / 3u : 0u));
+        if (trianglesAtLevel != 0u && subgroupElect()) {
+            atomicAdd(stats.sliceStats[pc.statsBase].trianglesPerLevel[level], trianglesAtLevel);
+        }
+    }
+    // Far quad rows count at their incoming level 0, as the instances do; their triangles count per record.
+    // Both are inside level 0 above, also while a far quad fades out.
+    bool farQuadRow = (meshes[meshIndex].lodFlags & kLodFarQuadBit) != 0u;
+    uint farQuadRows = subgroupAdd((farQuadRow && lod == 0u && drawnIndices != 0u) ? 1u : 0u);
+    uint farQuadTriangles = subgroupAdd(farQuadRow ? drawnIndices / 3u : 0u);
+    if ((farQuadRows | farQuadTriangles) != 0u && subgroupElect()) {
+        atomicAdd(stats.sliceStats[pc.statsBase].farQuadRows, farQuadRows);
+        atomicAdd(stats.sliceStats[pc.statsBase].farQuadTriangles, farQuadTriangles);
+    }
+    // Casters narrower than one texel of the slice's directional cascade. Only such a slice has the texel.
+    bool subTexel = drawnIndices != 0u && sliceLevel.farTexelWorldSize > 0.0
+                    && 2.0 * instances[instanceIndex].boundingRadius < sliceLevel.farTexelWorldSize;
+    uint subTexelCasters = subgroupAdd(subTexel ? 1u : 0u);
+    if (subTexelCasters != 0u && subgroupElect()) {
+        atomicAdd(stats.sliceStats[pc.statsBase].subTexelCasters, subTexelCasters);
     }
 #endif
 
-    // Commit this frame's level as the next frame's history. Only instances that
-    // actually claimed a record, or selected a far or near code, get here, so a
-    // culled or table-missed instance keeps its last DRAWN level — which is the
-    // level a dwell band should resume from when it reappears. `lod` is the
-    // INCOMING level: a crossfading instance's history tracks where it is
-    // heading, so the fade's outgoing record never re-enters selection.
+    // As in the outer band, track the incoming level. A table miss or
+    // failed record claim keeps its previous level.
     if (sliceLevel.lodHysteresisBand > 0.0) {
 #ifdef SCATTER_STATS
         // Thrash instrument: how many instances changed level this frame. The
@@ -918,9 +959,8 @@ void main() {
         prevLod[instanceIndex] = lod;
     }
 
-    // Rendered level and phase history (bindings 12/13). Same commit point and
-    // the same "only instances that claimed a record" rule as the dwell band
-    // above, but two buffers instead of one: the previous frame's entry is
+    // Rendered level and phase history (bindings 12/13) excludes the outer
+    // band, which emitted no records. The previous frame's entry is
     // read from a buffer nothing in this frame writes, and this frame's entry
     // goes to a buffer nothing in this frame reads, so a later dispatch of the
     // same frame (a motion producer) sees exactly the pair the world scatter

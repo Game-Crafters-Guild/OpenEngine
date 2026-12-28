@@ -1,12 +1,17 @@
 #include "Physics/Backend/JoltPhysicsBackend.h"
 
 #include "JoltPoolJobSystem/JoltPoolJobSystem.h"
+#include "SleepersToWake.h"
+#include "CharacterGroundListener.h"
+#include "DynamicCharacterContacts.h"
+#include "JobSystem/ConcurrentQueue.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Logger/Logger.h"
 #include "Mathematics/Interpolation.h"
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -32,6 +37,7 @@
 #include <Jolt/Physics/Collision/ObjectLayer.h>
 #include <Jolt/Physics/Collision/ContactListener.h>
 #include <Jolt/Physics/Collision/RayCast.h>
+#include <Jolt/Physics/Collision/ShapeCast.h>
 #include <Jolt/Physics/Collision/CastResult.h>
 #include <Jolt/Physics/Collision/CollideShape.h>
 
@@ -54,8 +60,6 @@
 #include <Jolt/Physics/Collision/BroadPhase/BroadPhaseQuery.h>
 #include <Jolt/Physics/Body/BodyLock.h>
 
-#include <concurrentqueue/moodycamel/concurrentqueue.h>
-
 #include "GenerationalVector/GenerationalVector.h"
 
 namespace GameEngine::Physics
@@ -70,6 +74,14 @@ constexpr float32 kHeightFieldRangeHeadroom = 0.25f;
 // A grounded character that moves up from the ground faster than this, in m/s, keeps its
 // vertical velocity (a jump). A slower one takes the ground's vertical velocity.
 constexpr float32 kJumpSpeedThreshold = 0.1f;
+// A move of a kinematic body puts the body elsewhere, and takes no character along, when it changes the velocity by more
+// than both of these. The first, in m/s, is a jump of 0.33 m from rest at 60 steps in a second. The second is a multiple
+// of the speed before. A script that moves a body once in each frame gives it up to 3.75 times its speed (0.25 s in four
+// steps), and this must not throw its characters off. So a body with 10 m/s takes them along on a jump of up to 0.5 m.
+constexpr float kPutElsewhereSpeedChange = 20.0f;
+constexpr float kPutElsewhereSpeedRatio = 3.0f;
+// In the air, a character that is slower than asked by more than this, in m/s, has met a wall.
+constexpr float kLostAtWallSpeed = 0.1f;
 
 // Broadphase layers (keep minimal for initial integration).
 namespace BroadPhaseLayers
@@ -258,6 +270,15 @@ Vector3 FromJoltVec3(JPH::Vec3Arg v)
                    static_cast<float32>(v.GetZ()));
 }
 
+Transform FromJoltPose(JPH::RVec3Arg position, JPH::QuatArg rotation)
+{
+    Transform out{};
+    out.position = FromJoltPos(position);
+    out.rotation = Quaternion(static_cast<float32>(rotation.GetW()), static_cast<float32>(rotation.GetX()),
+                              static_cast<float32>(rotation.GetY()), static_cast<float32>(rotation.GetZ()));
+    return out;
+}
+
 // A body that FindBodiesInBox gives: its id, its exact world bounds and whether it is dynamic.
 struct BodyInBox
 {
@@ -365,6 +386,8 @@ struct JoltPhysicsBackend::Impl
                             const JPH::ContactManifold& inManifold,
                             JPH::ContactSettings& ioSettings) override
         {
+            m_Impl.KeepCharacterFromDrivingItsGround(inBody1, inBody2, inManifold, ioSettings);
+            m_Impl.KeepGroundFromPressingCharacter(inBody1, inBody2, inManifold, ioSettings);
             m_Impl.OnContact(inBody1, inBody2, inManifold, ioSettings, RawEventType::ContactAdded);
         }
 
@@ -373,6 +396,8 @@ struct JoltPhysicsBackend::Impl
                                 const JPH::ContactManifold& inManifold,
                                 JPH::ContactSettings& ioSettings) override
         {
+            m_Impl.KeepCharacterFromDrivingItsGround(inBody1, inBody2, inManifold, ioSettings);
+            m_Impl.KeepGroundFromPressingCharacter(inBody1, inBody2, inManifold, ioSettings);
             m_Impl.OnContact(inBody1, inBody2, inManifold, ioSettings, RawEventType::ContactPersisted);
         }
 
@@ -420,22 +445,720 @@ struct JoltPhysicsBackend::Impl
         float32 gravityScale = 1.0f;
         float32 radius = 0.4f;
         JPH::ObjectLayer layer = 2;
+        // The part of the velocity that the ground gives. In the air it stays, until the character lands. The velocity
+        // that callers read and write is without it.
+        JPH::Vec3 carry = JPH::Vec3::sZero();
+        // The body that the character stands on, and in the air the one that it left.
+        JPH::BodyID lastGround;
+        // The value of stepCount at the spawn or the last teleport.
+        uint32 placedAtStep = 0u;
+        // A caller gave a dynamic character a speed away from its ground, and it has not landed since.
+        bool hasJumped = false;
+        // The velocity of a dynamic character before the step.
+        JPH::Vec3 askedVelocity = JPH::Vec3::sZero();
+        // The velocity that gravity gives to a dynamic character in one step.
+        JPH::Vec3 fallOfStep = JPH::Vec3::sZero();
+        // The highest speed up, in m/s, that a dynamic character keeps after the step.
+        float mostUpSpeed = std::numeric_limits<float>::max();
+        // The part of the velocity of its ground that a wall or a roof keeps from a dynamic character. It stays while this
+        // ground is in reach: a ground that crushes the character can be too deep in it to count as ground.
+        JPH::Vec3 carryTakenBySolid = JPH::Vec3::sZero();
+        // The velocities of the ground of a kinematic character before the step.
+        JPH::Vec3 groundLinearBefore = JPH::Vec3::sZero();
+        JPH::Vec3 groundAngularBefore = JPH::Vec3::sZero();
+
+        JPH::CharacterBase* GetCharacter() const
+        {
+            return kinematic ? static_cast<JPH::CharacterBase*>(kinematic.GetPtr()) : dynamicChar.GetPtr();
+        }
+        bool IsOnGround() const
+        {
+            const JPH::CharacterBase* character = GetCharacter();
+            return character && character->GetGroundState() == JPH::CharacterBase::EGroundState::OnGround;
+        }
+        JPH::RVec3 GetPosition() const { return kinematic ? kinematic->GetPosition() : dynamicChar->GetPosition(); }
+        JPH::Vec3 GetVelocityOnGround() const
+        {
+            return (kinematic ? kinematic->GetLinearVelocity() : dynamicChar->GetLinearVelocity()) - carry;
+        }
+        void SetVelocityOnGround(JPH::Vec3Arg velocity)
+        {
+            if (kinematic)
+                kinematic->SetLinearVelocity(velocity + carry);
+            else
+                dynamicChar->SetLinearVelocity(velocity + carry);
+        }
     };
 
-    static void ReleaseCharacterSlot(CharacterSlot& slot)
+    // How a ground moves in one step: the velocity of one point of it, and its turn about the up axis in radians.
+    struct GroundMotion
+    {
+        JPH::Vec3 Velocity = JPH::Vec3::sZero();
+        float Yaw = 0.0f;
+    };
+
+    // The motion of `ground` over one step at the place of the character. A step turns the ground about its center, so
+    // the character goes on an arc. `hasMoved` says that the step of the ground is done, and the character is still at the
+    // place from before it.
+    GroundMotion ComputeGroundMotion(const JPH::BodyID& ground, const CharacterSlot& slot, JPH::Vec3Arg up,
+                                     float deltaTime, bool hasMoved) const
+    {
+        const JPH::BodyInterface& bodyInterface = physicsSystem.GetBodyInterface();
+        GroundMotion motion;
+        JPH::Vec3 turnSpeed;
+        bodyInterface.GetLinearAndAngularVelocity(ground, motion.Velocity, turnSpeed);
+        // A slow ground falls asleep at the end of a step, and has no velocity then. But it moved in this step.
+        if (hasMoved && motion.Velocity == JPH::Vec3::sZero() && turnSpeed == JPH::Vec3::sZero())
+        {
+            motion.Velocity = slot.groundLinearBefore;
+            turnSpeed = slot.groundAngularBefore;
+        }
+        const float speed = turnSpeed.Length();
+        const float angle = speed * deltaTime;
+        if (angle <= 1.0e-7f)
+            return motion;
+        JPH::Vec3 arm(slot.GetPosition() - bodyInterface.GetCenterOfMassPosition(ground));
+        if (hasMoved)
+            arm += motion.Velocity * deltaTime;
+        motion.Velocity += (JPH::Quat::sRotation(turnSpeed / speed, angle) * arm - arm) / deltaTime;
+        motion.Yaw = turnSpeed.Dot(up) * deltaTime;
+        return motion;
+    }
+
+    // One MoveKinematic call: it holds until the next one, or until a call sets the velocity of the body. It can take
+    // several steps.
+    struct KinematicMove
+    {
+        enum class Kind : uint8
+        {
+            None,
+            Motion,
+            PutElsewhere,
+        };
+        // The value of stepCount at the call.
+        uint32 BeganAtStep = 0u;
+        float SpeedBeforeJump = 0.0f;
+        Kind MoveKind = Kind::None;
+    };
+
+    // The body has the velocity of its new move, and these are the ones from before it.
+    void NoteKinematicMove(const JPH::Body& body, JPH::Vec3Arg linearBefore, JPH::Vec3Arg angularBefore)
+    {
+        KinematicMove& move = moveByIndex[body.GetID().GetIndex()];
+        const JPH::AABox bounds = body.GetShape()->GetLocalBounds();
+        const float reach = JPH::Vec3::sMax(bounds.mMin.Abs(), bounds.mMax.Abs()).Length();
+        const auto findSpeed = [reach](JPH::Vec3Arg linear, JPH::Vec3Arg angular)
+        { return linear.Length() + angular.Length() * reach; };
+        const JPH::Vec3 linear = body.GetLinearVelocity();
+        const JPH::Vec3 angular = body.GetAngularVelocity();
+        const float change = findSpeed(linear - linearBefore, angular - angularBefore);
+
+        bool isMotion = false;
+        if (move.MoveKind == KinematicMove::Kind::PutElsewhere)
+        {
+            // The body goes on as before the jump. Or it was no jump but the start of a fast motion, which goes on.
+            const float speed = findSpeed(linear, angular);
+            isMotion = speed - move.SpeedBeforeJump <= FindLargestChangeOfMotion(move.SpeedBeforeJump) ||
+                       change <= std::max(kPutElsewhereSpeedChange, speed);
+        }
+        else
+        {
+            move.SpeedBeforeJump = findSpeed(linearBefore, angularBefore);
+            isMotion = change <= FindLargestChangeOfMotion(move.SpeedBeforeJump);
+        }
+        move.BeganAtStep = stepCount;
+        move.MoveKind = isMotion ? KinematicMove::Kind::Motion : KinematicMove::Kind::PutElsewhere;
+    }
+
+    static float FindLargestChangeOfMotion(float speedBefore)
+    {
+        return std::max(kPutElsewhereSpeedChange, kPutElsewhereSpeedRatio * speedBefore);
+    }
+
+    // A script can put a ground and a character elsewhere together. So the move of the ground that is on its way after a
+    // spawn or a teleport takes the character nowhere.
+    bool TakesCharacterAlong(const JPH::BodyID& ground, const CharacterSlot& slot) const
+    {
+        const KinematicMove& move = moveByIndex[ground.GetIndex()];
+        switch (move.MoveKind)
+        {
+        case KinematicMove::Kind::PutElsewhere:
+            return false;
+        case KinematicMove::Kind::Motion:
+            return move.BeganAtStep > slot.placedAtStep;
+        case KinematicMove::Kind::None:
+            break;
+        }
+        return stepCount > slot.placedAtStep;
+    }
+
+    // Takes the motion of the ground of a character that stands. Returns the yaw of the ground in this step. A ground
+    // that is new, or that is put elsewhere, gives neither way nor speed.
+    float FollowGround(CharacterSlot& slot, float deltaTime, bool hasGroundMoved) const
+    {
+        if (!slot.IsOnGround())
+            return 0.0f;
+        const JPH::CharacterBase& character = *slot.GetCharacter();
+        const JPH::BodyID ground = character.GetGroundBodyID();
+        slot.lastGround = ground;
+        // From a ground that is gone the character keeps the speed, as from one that it left.
+        if (!physicsSystem.GetBodyInterface().IsAdded(ground))
+            return 0.0f;
+        slot.carry = JPH::Vec3::sZero();
+        if (!TakesCharacterAlong(ground, slot))
+            return 0.0f;
+        const GroundMotion motion = ComputeGroundMotion(ground, slot, character.GetUp(), deltaTime, hasGroundMoved);
+        slot.carry = motion.Velocity;
+        return motion.Yaw;
+    }
+
+    // The velocity of the way that a character goes with its ground before its own step, and the part of the velocity of
+    // the ground that this step still makes.
+    struct WayWithGround
+    {
+        JPH::Vec3 Way = JPH::Vec3::sZero();
+        JPH::Vec3 LeftForStep = JPH::Vec3::sZero();
+        // The character goes out from under a ledge, and its ground goes into it meanwhile.
+        bool GoesFromUnder = false;
+        // The rest is for the step because a loose body is in the way. The character cannot go up on it, so it pushes it.
+        bool PushesLooseBody = false;
+    };
+
+    // The first thing in the way of a character.
+    struct SolidInWay
+    {
+        JPH::BodyID Body;
+        // From the thing to the character.
+        JPH::Vec3 Normal = JPH::Vec3::sZero();
+        // How much of the way the character can go. It keeps its padding to the thing.
+        float PartOfWay = 0.0f;
+    };
+
+    // The look goes with the ground. A character that stands begins on its ground, so the cast begins there. In the air this
+    // body can be a wall as any other: a cabin that stops does not keep pace with the character.
+    std::optional<SolidInWay> FindSolidInWay(const CharacterSlot& slot, JPH::Vec3Arg start, JPH::Vec3Arg way, float padding) const
+    {
+        return FindSolidInWay(slot, start, way, padding,
+                              WallsBesideGround(slot.IsOnGround() ? slot.lastGround : JPH::BodyID(), slot.GetPosition(),
+                                                slot.carry,
+                                                slot.dynamicChar ? slot.dynamicChar->GetBodyID() : JPH::BodyID()));
+    }
+
+    // `way` is in meters. The look begins at `start`, an offset from the place of the character, and sees a padding more
+    // than the way.
+    std::optional<SolidInWay> FindSolidInWay(const CharacterSlot& slot, JPH::Vec3Arg start, JPH::Vec3Arg way, float padding,
+                                             const JPH::BodyFilter& bodyFilter) const
+    {
+        const JPH::Shape* const shape = slot.GetCharacter()->GetShape();
+        const JPH::RMat44 centerOfMass = slot.kinematic
+                                             ? slot.kinematic->GetCenterOfMassTransform()
+                                             : slot.dynamicChar->GetWorldTransform().PreTranslated(shape->GetCenterOfMass());
+        const float length = way.Length() + padding;
+        const JPH::Vec3 direction = way.Normalized();
+        // sFromWorldTransform would add the center of mass, half the height of the character, a second time.
+        const JPH::RShapeCast cast(shape, JPH::Vec3::sOne(), centerOfMass.PostTranslated(start), length * direction);
+        // With the true direction of an overlap at the start, the library leaves out a body behind the character.
+        JPH::ShapeCastSettings settings;
+        settings.mReturnDeepestPoint = true;
+        FirstThingInWay solid(direction);
+        physicsSystem.GetNarrowPhaseQuery().CastShape(
+            cast, settings, slot.GetPosition(), solid, physicsSystem.GetDefaultBroadPhaseLayerFilter(slot.layer),
+            physicsSystem.GetDefaultLayerFilter(slot.layer), bodyFilter);
+        if (!solid.HadHit())
+            return std::nullopt;
+        const JPH::Vec3 normal = -solid.mHit.mPenetrationAxis.NormalizedOr(direction);
+        const float intoSolid = -normal.Dot(direction);
+        const float room = solid.mHit.mFraction * length * intoSolid - padding;
+        return SolidInWay{.Body = solid.mHit.mBodyID2,
+                          .Normal = normal,
+                          .PartOfWay = room > 0.0f ? std::min(room / (intoSolid * way.Length()), 1.0f) : 0.0f};
+    }
+
+    // A roof, or a wall that leans over the character. A step up brings the character only nearer to it.
+    static bool LeansOver(const CharacterSlot& slot, const SolidInWay& solid)
+    {
+        // About 6 degrees. The normal of an upright wall goes down only by rounding, and a low one can be a stair.
+        constexpr float kLeastNormalDown = 0.1f;
+        return solid.Normal.Dot(slot.GetCharacter()->GetUp()) < -kLeastNormalDown;
+    }
+
+    // A ramp, or a thing that is not higher than a step.
+    bool CanGoUpOn(const CharacterSlot& slot, const SolidInWay& solid, JPH::Vec3Arg start, JPH::Vec3Arg way, float padding) const
+    {
+        if (LeansOver(slot, solid))
+            return false;
+        const JPH::CharacterBase& character = *slot.GetCharacter();
+        if (!character.IsSlopeTooSteep(solid.Normal))
+            return true;
+        if (slot.maxStepHeight <= 0.0f)
+            return false;
+        // An edge that the round end of the character meets far down counts as walkable, as in the step.
+        const JPH::Vec3 step = static_cast<float>(slot.maxStepHeight) * character.GetUp();
+        const std::optional<SolidInWay> overStep = FindSolidInWay(slot, start + step, way, padding);
+        return !overStep || !character.IsSlopeTooSteep(overStep->Normal);
+    }
+
+    bool IsLoose(const SolidInWay& solid) const
+    {
+        return physicsSystem.GetBodyInterface().GetMotionType(solid.Body) == JPH::EMotionType::Dynamic;
+    }
+
+    // False for all that a step of the character can go up on or push: a ramp, a stair or a loose crate.
+    bool HoldsCharacter(const CharacterSlot& slot, const SolidInWay& solid, JPH::Vec3Arg start, JPH::Vec3Arg way,
+                        float padding) const
+    {
+        return !IsLoose(solid) && !CanGoUpOn(slot, solid, start, way, padding);
+    }
+
+    // Returns the velocity on the surface of the ground that is next to `carry` and does not go into the solid thing. The
+    // normals face the character. Between a solid thing and a ground that nearly face each other there is no such way.
+    static std::optional<JPH::Vec3> KeepOffSolid(JPH::Vec3Arg carry, JPH::Vec3Arg groundNormal, JPH::Vec3Arg solidNormal)
+    {
+        const float intoSolid = -carry.Dot(solidNormal);
+        if (intoSolid <= 0.0f)
+            return carry;
+        const JPH::Vec3 along = solidNormal - solidNormal.Dot(groundNormal) * groundNormal;
+        const float alongSq = along.LengthSq();
+        if (alongSq > 1.0e-6f)
+        {
+            const JPH::Vec3 way = carry + intoSolid / alongSq * along;
+            if (way.LengthSq() <= kMostSpeedUp * kMostSpeedUp * carry.LengthSq())
+                return way;
+        }
+        return std::nullopt;
+    }
+
+    // The solid thing wins, and the ground goes into the character.
+    static JPH::Vec3 StopAtSolid(JPH::Vec3Arg carry, JPH::Vec3Arg solidNormal)
+    {
+        return carry - std::min(carry.Dot(solidNormal), 0.0f) * solidNormal;
+    }
+
+    struct FloorBelow
+    {
+        JPH::Vec3 Normal;
+        // How far the floor is in the feet of the character, in meters.
+        float Depth = 0.0f;
+    };
+
+    // The flattest contact with the ground. The library gives a kinematic character the average of all contacts, and the
+    // edge of a curb would make a slope of a level floor.
+    static FloorBelow FindFloorBelow(const CharacterSlot& slot)
+    {
+        FloorBelow below{.Normal = slot.GetCharacter()->GetGroundNormal()};
+        if (!slot.kinematic)
+            return below;
+        const JPH::Vec3 up = slot.kinematic->GetUp();
+        for (const JPH::CharacterContact& contact : slot.kinematic->GetActiveContacts())
+        {
+            if (!contact.mHadCollision || contact.mMotionTypeB != JPH::EMotionType::Kinematic ||
+                slot.kinematic->IsSlopeTooSteep(contact.mContactNormal))
+                continue;
+            const float normalUp = contact.mContactNormal.Dot(up);
+            below.Depth = std::max(below.Depth, -contact.mDistance * normalUp);
+            if (normalUp > below.Normal.Dot(up))
+                below.Normal = contact.mContactNormal;
+        }
+        return below;
+    }
+
+    // The first wall or rail of the ground, or of all that goes with it, in a way to the side. The floor is already in the
+    // feet of the character, and it goes on up. So the look begins over the floor, and over a curb that is a step.
+    std::optional<SolidInWay> FindPartOfGroundInWay(const CharacterSlot& slot, JPH::Vec3Arg start, JPH::Vec3Arg way,
+                                                    float deltaTime, float padding) const
+    {
+        const JPH::Vec3 up = slot.GetCharacter()->GetUp();
+        const float riseLeft = std::max((slot.carry * deltaTime - start).Dot(up), 0.0f);
+        const float curb = static_cast<float>(std::max(slot.radius, slot.maxStepHeight));
+        const JPH::Vec3 overFloor = start + (FindFloorBelow(slot).Depth + riseLeft + curb) * up;
+        return FindSolidInWay(slot, overFloor, way, padding, PartsOfGround(slot.lastGround, slot.GetPosition(), slot.carry));
+    }
+
+    // The velocity to the side that takes a character out from under a ledge. It is zero under a roof that ends nowhere near,
+    // and when a wall or a rail is in the way. The look goes around the character in rings, so the way is the shortest one,
+    // also in a corner or below a floor of many parts.
+    JPH::Vec3 FindWayFromUnder(const CharacterSlot& slot, JPH::Vec3Arg start, float deltaTime, float padding) const
+    {
+        constexpr int kRings = 4;
+        constexpr int kDirections = 8;
+        const JPH::CharacterBase& character = *slot.GetCharacter();
+        const JPH::Vec3 up = character.GetUp();
+        const float radius = static_cast<float>(slot.radius);
+        const JPH::Vec3 floorNormal = FindFloorBelow(slot).Normal;
+        for (int ring = 1; ring <= kRings; ++ring)
+        {
+            const float way = 0.5f * static_cast<float>(ring) * radius;
+            const float speed = std::min(way / deltaTime, kMostSpeedUp * slot.carry.Length());
+            JPH::Vec3 best = JPH::Vec3::sZero();
+            float leastCover = std::numeric_limits<float>::max();
+            for (int i = 0; i < kDirections; ++i)
+            {
+                const float angle = 2.0f * JPH::JPH_PI * static_cast<float>(i) / static_cast<float>(kDirections);
+                const JPH::Vec3 direction = JPH::Quat::sRotation(up, angle) * up.GetNormalizedPerpendicular();
+                const std::optional<SolidInWay> roof =
+                    FindSolidInWay(slot, start + way * direction, radius * up, padding);
+                const float cover = roof ? -roof->Normal.Dot(up) : 0.0f;
+                // From a place where only its round head is below the edge, the character goes on beside the edge.
+                if (cover >= leastCover ||
+                    (roof && !KeepOffSolid(slot.carry, floorNormal, roof->Normal)))
+                    continue;
+                // The ground is no part of the look up, but its walls and rails are in the way to the side.
+                if (!FindSolidInWay(slot, start, way * direction, padding) &&
+                    !FindPartOfGroundInWay(slot, start, way * direction, deltaTime, padding))
+                {
+                    best = speed * direction;
+                    leastCover = cover;
+                }
+            }
+            if (!best.IsNearZero())
+                return best;
+        }
+        return JPH::Vec3::sZero();
+    }
+
+    // The way of `velocity` from `start` up to the next thing. What does not hold the character there is for the step.
+    WayWithGround FindWayToNext(const CharacterSlot& slot, JPH::Vec3Arg start, JPH::Vec3Arg velocity, float deltaTime,
+                                float padding) const
+    {
+        if (velocity.IsNearZero())
+            return {};
+        const std::optional<SolidInWay> rail = FindPartOfGroundInWay(slot, start, velocity * deltaTime, deltaTime, padding);
+        const JPH::Vec3 upToRail = rail ? rail->PartOfWay * velocity : JPH::Vec3(velocity);
+        if (upToRail.IsNearZero())
+            return {};
+        const JPH::Vec3 whole = upToRail * deltaTime;
+        const std::optional<SolidInWay> next = FindSolidInWay(slot, start, whole, padding);
+        if (!next)
+            return {.Way = upToRail};
+        if (HoldsCharacter(slot, *next, start, whole, padding))
+            return {.Way = next->PartOfWay * upToRail};
+        const JPH::Vec3 up = slot.GetCharacter()->GetUp();
+        return {.LeftForStep = upToRail - upToRail.Dot(up) * up,
+                .PushesLooseBody = IsLoose(*next) && !CanGoUpOn(slot, *next, start, whole, padding)};
+    }
+
+    // The way with the ground when `solid` holds the character: up to it, and then beside it up to the next thing. Below a
+    // ledge with no such way, or in a corner of two ledges, the character goes out from under them. In a corner of walls it
+    // stops.
+    WayWithGround FindWayBesideSolid(const CharacterSlot& slot, const SolidInWay& solid, float deltaTime, float padding) const
+    {
+        constexpr float kLeastPartUp = 0.01f;
+        const JPH::Vec3 toSolid = solid.PartOfWay * slot.carry;
+        const JPH::Vec3 start = toSolid * deltaTime;
+        const JPH::Vec3 left = slot.carry - toSolid;
+        const JPH::Vec3 floorNormal = FindFloorBelow(slot).Normal;
+        const std::optional<JPH::Vec3> onGround = KeepOffSolid(left, floorNormal, solid.Normal);
+        const JPH::Vec3 along = onGround.value_or(StopAtSolid(left, solid.Normal));
+        WayWithGround beside = FindWayToNext(slot, start, along, deltaTime, padding);
+        // The surface of a deck that goes along itself stays at its height, so it presses the character into nothing.
+        const bool isFloorRising = left.Dot(floorNormal) > kLeastPartUp * left.Length();
+        const JPH::Vec3 fromUnder = !onGround || (isFloorRising && beside.Way != along && LeansOver(slot, solid))
+                                        ? FindWayFromUnder(slot, start, deltaTime, padding)
+                                        : JPH::Vec3::sZero();
+        if (!fromUnder.IsNearZero())
+        {
+            beside = FindWayToNext(slot, start, fromUnder, deltaTime, padding);
+            beside.GoesFromUnder = true;
+        }
+        beside.Way += toSolid;
+        return beside;
+    }
+
+    // The bodies step before a kinematic character, so a kinematic ground is already at its new place. The character goes
+    // the whole way with it before its own step. Else it meets the ground at the new place but from its own old place: a
+    // ramp has another height there, and a stair is not where the library looks for it. In the air, the same is true for
+    // all that goes with the ground that the character left: the edge under its feet, or a crate that it jumps onto.
+    // When a wall or a roof is in this way, a character on its ground stays on the surface, and goes on beside the solid
+    // thing. The ground goes on under it.
+    WayWithGround FindWayToGround(const CharacterSlot& slot, float deltaTime) const
+    {
+        const JPH::CharacterVirtual& character = *slot.kinematic;
+        const bool isOnGround = slot.IsOnGround();
+        // A loose ground gives its velocity in the step while the character stands on it. After the character left it, the
+        // way is the same as from a kinematic one: the crate is already ahead, and the step alone would run into it.
+        if (isOnGround && physicsSystem.GetBodyInterface().GetMotionType(slot.lastGround) != JPH::EMotionType::Kinematic)
+            return {.LeftForStep = slot.carry};
+        const JPH::Vec3 up = character.GetUp();
+        // In the air, the step makes a way that only goes up or down, and stops at a roof.
+        if (slot.carry.IsNearZero() || (!isOnGround && slot.carry == slot.carry.Dot(up) * up))
+            return {.LeftForStep = slot.carry};
+
+        const JPH::Vec3 whole = slot.carry * deltaTime;
+        const float padding = isOnGround ? character.GetCharacterPadding() : 0.0f;
+        const std::optional<SolidInWay> solid = FindSolidInWay(slot, JPH::Vec3::sZero(), whole, padding);
+        if (!solid)
+            return {.Way = slot.carry};
+        if (!isOnGround)
+            return {.LeftForStep = slot.carry};
+        // At a wall, the step gets nothing of the velocity of the ground. On a deck that climbs, the character would go up
+        // the slope of the deck with it, and the wall stops only the horizontal part.
+        if (HoldsCharacter(slot, *solid, JPH::Vec3::sZero(), whole, padding))
+            return FindWayBesideSolid(slot, *solid, deltaTime, padding);
+        JPH::Vec3 way = KeepOffSolid(slot.carry, FindFloorBelow(slot).Normal, solid->Normal)
+                            .value_or(StopAtSolid(slot.carry, solid->Normal));
+        if (!way.IsNearZero() && FindSolidInWay(slot, JPH::Vec3::sZero(), way * deltaTime, 0.0f))
+            way = JPH::Vec3::sZero();
+        const JPH::Vec3 left = slot.carry - way;
+        return {.Way = way,
+                .LeftForStep = left - left.Dot(up) * up,
+                .PushesLooseBody = IsLoose(*solid) && !CanGoUpOn(slot, *solid, JPH::Vec3::sZero(), whole, padding)};
+    }
+
+    // A dynamic character makes the way with its ground in the step of the bodies. The step sees a wall only from a short
+    // way before it, so a fast ground would drive the character into the wall. And between a roof and a ground that nearly
+    // face each other, the solver needs more iterations than it has. So here too the ground takes the character only up to
+    // the solid thing, and on beside it.
+    WayWithGround FindCarryBesideSolid(const CharacterSlot& slot, float deltaTime) const
+    {
+        if (!slot.IsOnGround() || slot.carry.IsNearZero() ||
+            physicsSystem.GetBodyInterface().GetMotionType(slot.lastGround) != JPH::EMotionType::Kinematic)
+            return {.Way = slot.carry};
+        const JPH::Vec3 whole = slot.carry * deltaTime;
+        const std::optional<SolidInWay> solid = FindSolidInWay(slot, JPH::Vec3::sZero(), whole, kRestingReach);
+        if (!solid || !HoldsCharacter(slot, *solid, JPH::Vec3::sZero(), whole, kRestingReach))
+            return {.Way = slot.carry};
+        return FindWayBesideSolid(slot, *solid, deltaTime, kRestingReach);
+    }
+
+    // The edge of a ground that runs in under the round end of a dynamic character lifts it. This is no throw, so the
+    // character keeps no more speed up than it asked for, or than the edge has.
+    float FindMostUpSpeed(const CharacterSlot& slot) const
+    {
+        const JPH::Character& character = *slot.dynamicChar;
+        if (character.GetGroundState() != JPH::CharacterBase::EGroundState::OnSteepGround ||
+            physicsSystem.GetBodyInterface().GetMotionType(character.GetGroundBodyID()) != JPH::EMotionType::Kinematic)
+            return std::numeric_limits<float>::max();
+        const JPH::Vec3 up = character.GetUp();
+        return std::max({(slot.askedVelocity + slot.fallOfStep).Dot(up), character.GetGroundVelocity().Dot(up), 0.0f});
+    }
+
+    static void LimitSpeedAlong(JPH::Character& character, JPH::Vec3Arg direction, float mostSpeed)
+    {
+        const float excess = character.GetLinearVelocity().Dot(direction) - mostSpeed;
+        if (excess > 0.0f)
+            character.AddLinearVelocity(-excess * direction);
+    }
+
+    // A ground that goes on at a wall or a roof still pushes the body of a dynamic character. The body gets a speed so that
+    // the character did not ask for. With it, a lift would throw the character through a thin roof.
+    static void LosePushOfGround(CharacterSlot& slot)
+    {
+        LimitSpeedAlong(*slot.dynamicChar, slot.dynamicChar->GetUp(), slot.mostUpSpeed);
+        if (slot.carryTakenBySolid.IsNearZero())
+            return;
+        // A character that goes aside loses the way up and gets one to the side. It keeps no push along either of them.
+        const JPH::Vec3 asked = slot.askedVelocity + slot.fallOfStep;
+        const JPH::Vec3 up = slot.dynamicChar->GetUp();
+        const JPH::Vec3 takenUp = slot.carryTakenBySolid.Dot(up) * up;
+        // When it meets the side of a tile or a curb there, this one throws it up. It gets no more than the speed of the
+        // ground.
+        const float ofGround = (slot.carry + slot.carryTakenBySolid).Dot(up);
+        LimitSpeedAlong(*slot.dynamicChar, up, std::max({asked.Dot(up), ofGround, 0.0f}));
+        for (const JPH::Vec3& taken : {takenUp, slot.carryTakenBySolid - takenUp})
+        {
+            const JPH::Vec3 direction = taken.NormalizedOr(JPH::Vec3::sZero());
+            LimitSpeedAlong(*slot.dynamicChar, direction, std::max(asked.Dot(direction), 0.0f));
+        }
+    }
+
+    // Beside a solid thing, the way of one step on the ground can go up or down faster than the ground does, most of all at
+    // its edge. A dynamic character that leaves the ground there keeps only the speed that the ground has.
+    static void LoseWayBesideSolid(CharacterSlot& slot)
+    {
+        if (slot.IsOnGround() || slot.carryTakenBySolid.IsNearZero())
+            return;
+        const JPH::Vec3 up = slot.dynamicChar->GetUp();
+        const float ofWay = slot.carry.Dot(up);
+        const float ofGround = ofWay + slot.carryTakenBySolid.Dot(up);
+        const JPH::Vec3 excess =
+            (ofWay - std::clamp(ofWay, std::min(ofGround, 0.0f), std::max(ofGround, 0.0f))) * up;
+        slot.carry -= excess;
+        slot.carryTakenBySolid += excess;
+        slot.dynamicChar->AddLinearVelocity(-excess);
+    }
+
+    // False also when the ground is gone from the world.
+    bool IsLastGroundInReach(const CharacterSlot& slot) const
+    {
+        const JPH::Shape* const shape = slot.dynamicChar->GetShape();
+        JPH::CollideShapeSettings settings;
+        settings.mMaxSeparationDistance = DynamicGroundSeparation(slot);
+        JPH::AnyHitCollisionCollector<JPH::CollideShapeCollector> hit;
+        physicsSystem.GetBodyInterface()
+            .GetTransformedShape(slot.lastGround)
+            .CollideShape(shape, JPH::Vec3::sOne(),
+                          slot.dynamicChar->GetWorldTransform().PreTranslated(shape->GetCenterOfMass()), settings,
+                          slot.GetPosition(), hit);
+        return hit.HadHit();
+    }
+
+    // When the ground goes only up or down, or when a wall is in the way, the character has no way to the side.
+    static bool IsWholeWay(JPH::Vec3Arg wayToGround, JPH::Vec3Arg up)
+    {
+        constexpr float kLeastSpeed = 0.001f; // m/s, over the rounding of a way up
+        return (wayToGround - wayToGround.Dot(up) * up).LengthSq() > kLeastSpeed * kLeastSpeed;
+    }
+
+    // In the air, a wall takes the part of the ground's speed that it stops. Else the character would hang on the wall,
+    // and fly on when the wall ends. A wall that moves, such as the front of a train, leaves its own speed.
+    static void LoseCarryAtWall(CharacterSlot& slot, JPH::Vec3Arg askedVelocity, JPH::Vec3Arg velocity)
+    {
+        if (slot.IsOnGround())
+            return;
+        const JPH::Vec3 up = slot.GetCharacter()->GetUp();
+        const JPH::Vec3 difference = askedVelocity - velocity;
+        const JPH::Vec3 lost = difference - difference.Dot(up) * up;
+        if (lost.Length() <= kLostAtWallSpeed || slot.carry.IsNearZero())
+            return;
+        const JPH::Vec3 intoWall =
+            slot.dynamicChar ? FindDirectionIntoWall(*slot.dynamicChar, lost) : lost.Normalized();
+        const float excess = slot.carry.Dot(intoWall) - std::max(velocity.Dot(intoWall), 0.0f);
+        slot.carry -= std::max(excess, 0.0f) * intoWall;
+    }
+
+    // A roof is what would be a floor when turned over. A wall that leans over the character does not end its jump.
+    static bool IsUnderRoof(const JPH::CharacterVirtual& character)
+    {
+        for (const JPH::CharacterContact& contact : character.GetActiveContacts())
+        {
+            if (contact.mHadCollision && !contact.mIsSensorB && !character.IsSlopeTooSteep(-contact.mContactNormal))
+                return true;
+        }
+        return false;
+    }
+
+    // In the air, a roof ends the way up. It takes the speed of the character itself first, and then the speed of the
+    // ground that it left. So a character that jumps in the cabin of a lift keeps the speed of the lift.
+    static void LoseWayUpAtRoof(CharacterSlot& slot, JPH::Vec3Arg askedVelocity, JPH::Vec3Arg velocity,
+                                JPH::Vec3& velocityOnGround)
+    {
+        const JPH::Vec3 up = slot.kinematic->GetUp();
+        const float lost = askedVelocity.Dot(up) - std::max(velocity.Dot(up), 0.0f);
+        if (lost <= 0.0f || slot.IsOnGround() || !IsUnderRoof(*slot.kinematic))
+            return;
+        const float own = std::clamp(velocityOnGround.Dot(up), 0.0f, lost);
+        velocityOnGround -= own * up;
+        slot.carry -= std::clamp(slot.carry.Dot(up), 0.0f, lost - own) * up;
+    }
+
+    // ExtendedUpdate stops each velocity toward a wall that the character touches, and this in the world. A wall that
+    // moves with the character, such as the front of a train, would so take the speed of the train from it.
+    static bool IsAtWallInAir(const CharacterSlot& slot)
+    {
+        const JPH::CharacterBase::EGroundState state = slot.kinematic->GetGroundState();
+        return state != JPH::CharacterBase::EGroundState::OnGround && state != JPH::CharacterBase::EGroundState::InAir;
+    }
+
+    void ReleaseCharacterSlot(CharacterSlot& slot)
     {
         if (slot.dynamicChar)
         {
+            MarkCharacterBody(slot, false);
             slot.dynamicChar->RemoveFromPhysicsSystem();
             slot.dynamicChar = nullptr;
         }
         slot.kinematic = nullptr;
     }
 
+    void MarkCharacterBody(const CharacterSlot& slot, bool isCharacter)
+    {
+        const JPH::BodyID id = slot.dynamicChar->GetBodyID();
+        if (id.IsInvalid())
+            return;
+        isCharacterByIndex[id.GetIndex()] = isCharacter;
+        groundOfCharacterByIndex[id.GetIndex()] = JPH::BodyID();
+        goesFromUnderByIndex[id.GetIndex()] = false;
+    }
+
+    // A contact with more than this part of its normal up is a floor, and not a side.
+    static constexpr float kMinNormalUp = 0.5f;
+
+    // Below a ledge, the ground would press a dynamic character into the ledge, and the friction would hold it there. So
+    // on the way out neither the ground nor another floor that moves gives it a push.
+    void KeepGroundFromPressingCharacter(const JPH::Body& body1, const JPH::Body& body2,
+                                         const JPH::ContactManifold& manifold, JPH::ContactSettings& settings) const
+    {
+        const float normalUp = manifold.mWorldSpaceNormal.GetY(); // from body 1 to body 2
+        if (IsPressedOnWayOut(body1, body2, -normalUp))
+            settings.mInvMassScale1 = settings.mInvInertiaScale1 = 0.0f;
+        else if (IsPressedOnWayOut(body2, body1, normalUp))
+            settings.mInvMassScale2 = settings.mInvInertiaScale2 = 0.0f;
+    }
+
+    bool IsPressedOnWayOut(const JPH::Body& character, const JPH::Body& ground, float normalUp) const
+    {
+        const JPH::uint32 index = character.GetID().GetIndex();
+        return goesFromUnderByIndex[index] && (groundOfCharacterByIndex[index] == ground.GetID() ||
+                                               (ground.IsKinematic() && normalUp > kMinNormalUp));
+    }
+
+    // A dynamic character does not drive the loose body that it stands on. It would: the body gets faster, it takes the
+    // character along, and the character drives it again. So the contact under it has no friction, and a side of the
+    // same body, a rail or a cabin, stops the character but gets no push.
+    void KeepCharacterFromDrivingItsGround(const JPH::Body& body1, const JPH::Body& body2,
+                                           const JPH::ContactManifold& manifold, JPH::ContactSettings& settings) const
+    {
+        if (!body1.IsDynamic() || !body2.IsDynamic())
+            return;
+        const float normalUp = manifold.mWorldSpaceNormal.GetY(); // from body 1 to body 2
+        if (std::abs(normalUp) > kMinNormalUp)
+        {
+            const JPH::Body& upper = normalUp > 0.0f ? body2 : body1;
+            if (isCharacterByIndex[upper.GetID().GetIndex()])
+                settings.mCombinedFriction = 0.0f;
+        }
+        else if (groundOfCharacterByIndex[body1.GetID().GetIndex()] == body2.GetID())
+        {
+            settings.mInvMassScale2 = 0.0f;
+            settings.mInvInertiaScale2 = 0.0f;
+        }
+        else if (groundOfCharacterByIndex[body2.GetID().GetIndex()] == body1.GetID())
+        {
+            settings.mInvMassScale1 = 0.0f;
+            settings.mInvInertiaScale1 = 0.0f;
+        }
+    }
+
+    // The speed at which a velocity takes a character from its ground. A walk up a slope stays on the slope. A walk over
+    // an edge goes along the normal of the edge, but not up.
+    static float FindSpeedFromGround(const CharacterSlot& slot, JPH::Vec3Arg velocityOnGround)
+    {
+        const JPH::CharacterBase& character = *slot.GetCharacter();
+        const float upSpeed = velocityOnGround.Dot(character.GetUp());
+        return slot.IsOnGround() ? std::min(upSpeed, velocityOnGround.Dot(character.GetGroundNormal())) : upSpeed;
+    }
+
+    // How far below a dynamic character its ground can be, in meters. A character that walks down a stair stays on the
+    // ground, and one that jumped has to land first.
+    static float DynamicGroundSeparation(const CharacterSlot& slot)
+    {
+        if (slot.hasJumped)
+            return kRestingReach;
+        return slot.maxStepHeight > 0.0f ? static_cast<float>(slot.maxStepHeight) : 0.1f;
+    }
+
     // Resource tables
     GenerationalVector::GenerationalVector<JPH::ShapeRefC> shapes;
     GenerationalVector::GenerationalVector<JPH::BodyID> bodies;
     GenerationalVector::GenerationalVector<CharacterSlot> characters;
+
+    // The bodies SetBodyTransform moved since GetMovingBodyPoses last cleared the record, one list for each body
+    // mutex. A list changes only under its mutex, and recordedMoveByIndex[i], the id last recorded for body index
+    // i, only under the mutex of body i, so a body is in the record once.
+    std::vector<std::vector<JPH::BodyID>> movedBodiesByMutex;
+    std::vector<JPH::BodyID> recordedMoveByIndex;
+
+    SleepersToWake sleepersToWake;
+
+    // For each body index, true for the body of a dynamic character. It does not change during a step.
+    std::vector<bool> isCharacterByIndex;
+    // For the body of a dynamic character, its CharacterSlot::lastGround. It does not change during a step.
+    std::vector<JPH::BodyID> groundOfCharacterByIndex;
+    std::vector<bool> goesFromUnderByIndex;
+    // For each body index.
+    std::vector<KinematicMove> moveByIndex;
+    // The steps that are done.
+    uint32 stepCount = 0u;
 
     // Creation-time mapping for heightfield shapes. SetHeights expects heights
     // in the shape's local space (creationOffsetY + creationScaleY * rawSample),
@@ -464,20 +1187,46 @@ struct JoltPhysicsBackend::Impl
     // Events
     ContactCallback contactCallback{};
     TriggerCallback triggerCallback{};
-    moodycamel::ConcurrentQueue<RawEvent> rawEvents;
-    std::unordered_map<JPH::SubShapeIDPair, CachedPair> pairCache;
+    // The queue and the map keep the memory of the largest step so far, so a warm step asks for none. A step with more
+    // contacts than each step before it takes more, once. On a job pool, so can a worker that reports more contacts than
+    // before.
+    struct RawEventQueueTraits : JobSystem::QueueAllocationTraits
+    {
+        static constexpr bool RECYCLE_ALLOCATED_BLOCKS = true;
+    };
+    moodycamel::ConcurrentQueue<RawEvent, RawEventQueueTraits> rawEvents;
+    FastHashMap<JPH::SubShapeIDPair, CachedPair> pairCache;
 
     GE_ContactListener contactListener;
+    // For each kinematic character in its turn; see Step.
+    CharacterGroundListener characterGroundListener{physicsSystem};
 
     Impl()
         : contactListener(*this)
     {
-        pairCache.reserve(4096);
+    }
+
+    // Adds the body to the moved-body record. The caller holds the body's write lock.
+    void RecordMovedBody(const JPH::BodyID& id, const JPH::BodyLockInterface& locks)
+    {
+        JPH::BodyID& recorded = recordedMoveByIndex[id.GetIndex()];
+        if (recorded == id)
+            return;
+        recorded = id;
+        const JPH::BodyLockInterface::MutexMask mutexBit = locks.GetMutexMask(&id, 1);
+        movedBodiesByMutex[static_cast<std::size_t>(std::countr_zero(mutexBit))].push_back(id);
     }
 
     bool HasAnyEventCallbacks() const
     {
         return static_cast<bool>(contactCallback) || static_cast<bool>(triggerCallback);
+    }
+
+    // The id of the body, or an invalid id when the handle names no body.
+    JPH::BodyID FindBodyId(BodyHandle body) const
+    {
+        const JPH::BodyID* id = bodies.Get(GenerationalVector::Handle(static_cast<uint64_t>(body.Value())));
+        return id ? *id : JPH::BodyID{};
     }
 
     bool TryMapBodyIdToHandle_MainThread(JPH::BodyID id, BodyHandle& outHandle) const
@@ -569,6 +1318,16 @@ bool JoltPhysicsBackend::Initialize(const PhysicsWorldSettings& settings, JobSys
                                m_Impl->objectVsBroadphase,
                                m_Impl->objectLayerPairs);
 
+    // The moved-body record: one list for each body mutex, and one recorded id for each body index.
+    const JPH::BodyLockInterface::MutexMask allBodies = m_Impl->physicsSystem.GetBodyLockInterface().GetAllBodiesMutexMask();
+    m_Impl->movedBodiesByMutex.resize(static_cast<std::size_t>(std::popcount(allBodies)));
+    m_Impl->recordedMoveByIndex.assign(maxBodies, JPH::BodyID{});
+    m_Impl->sleepersToWake.Reset(maxBodies, BroadPhaseLayers::Dynamic);
+    m_Impl->isCharacterByIndex.assign(maxBodies, false);
+    m_Impl->groundOfCharacterByIndex.assign(maxBodies, JPH::BodyID{});
+    m_Impl->goesFromUnderByIndex.assign(maxBodies, false);
+    m_Impl->moveByIndex.assign(maxBodies, Impl::KinematicMove{});
+
     // Event hooks
     m_Impl->physicsSystem.SetContactListener(&m_Impl->contactListener);
 
@@ -620,7 +1379,7 @@ void JoltPhysicsBackend::Shutdown()
     {
         m_Impl->characters.ForEach([&](GenerationalVector::Handle /*h*/, Impl::CharacterSlot& slot)
                                    {
-                                       Impl::ReleaseCharacterSlot(slot);
+                                       m_Impl->ReleaseCharacterSlot(slot);
                                    });
     }
     m_Impl->characters.Clear();
@@ -671,6 +1430,67 @@ JPH::RefConst<JPH::Shape> MakeCharacterCapsule(float32 radius, float32 height)
     return result.Get();
 }
 
+// The way at a stair when the ground carries the character, such as a ferry that comes to a quay. The ferry carries it only
+// until it touches the quay, so one attempt has to bring the character onto the quay.
+void SetWayOntoQuay(JPH::CharacterVirtual::ExtendedUpdateSettings& settings, float radius)
+{
+    settings.mWalkStairsMinStepForward = std::max(0.02f, radius);
+    settings.mWalkStairsStepForwardTest = std::max(0.15f, radius + 0.05f);
+}
+
+// How far a character goes forward from the face of a stair until its round end meets the edge flat enough to stand on it.
+float FindWayOverEdge(const JPH::CharacterVirtual& character, float radius)
+{
+    constexpr float kMargin = 0.01f; // m
+    const float cosMaxSlope = character.GetCosMaxSlopeAngle();
+    const float sinMaxSlope = std::sqrt(std::max(0.0f, 1.0f - cosMaxSlope * cosMaxSlope));
+    return radius * (1.0f - sinMaxSlope) + character.GetCharacterPadding() + kMargin;
+}
+
+// The direction onto the stair that is most in the way. So a character that walks at a slant to a stair goes straight up on
+// it. A stair that is nearly beside the way does not count.
+JPH::Vec3 FindDirectionOntoStair(const JPH::CharacterVirtual& character, JPH::Vec3Arg direction)
+{
+    constexpr float kCosMostSlant = 0.26f; // 75 degrees
+    const JPH::Vec3 up = character.GetUp();
+    JPH::Vec3 ontoStair = direction;
+    float mostInWay = kCosMostSlant;
+    for (const JPH::CharacterContact& contact : character.GetActiveContacts())
+    {
+        if (!contact.mHadCollision || contact.mWasDiscarded || !character.IsSlopeTooSteep(contact.mSurfaceNormal))
+            continue;
+        const JPH::Vec3 intoStair = contact.mSurfaceNormal.Dot(up) * up - contact.mSurfaceNormal;
+        if (intoStair.IsNearZero())
+            continue;
+        const float inWay = intoStair.Normalized().Dot(direction);
+        if (inWay <= mostInWay)
+            continue;
+        mostInWay = inWay;
+        ontoStair = intoStair.Normalized();
+    }
+    return ontoStair;
+}
+
+// Goes up on the stair that stopped a character. `asked` and `done` are its horizontal ways in this step, in meters. The
+// attempt of the library goes over all that is left at once, so a fast character lands on the edge of the next stair and
+// gets nowhere. This one ends behind the first edge. A slow character gets over the edge in some steps.
+void WalkOntoStair(JPH::CharacterVirtual& character, JPH::Vec3Arg asked, JPH::Vec3Arg done, float radius, JPH::Vec3Arg stepUp,
+                   float deltaTime, const JPH::BroadPhaseLayerFilter& broadPhaseFilter,
+                   const JPH::ObjectLayerFilter& layerFilter, const JPH::BodyFilter& bodyFilter,
+                   const JPH::ShapeFilter& shapeFilter, JPH::TempAllocator& allocator)
+{
+    constexpr float kLeastWay = 1.0e-4f; // m
+    if (asked.Length() < kLeastWay || !character.CanWalkStairs(asked / deltaTime))
+        return;
+    const JPH::Vec3 ontoStair = FindDirectionOntoStair(character, asked.Normalized());
+    const float left = (asked - done).Dot(ontoStair);
+    if (left < kLeastWay)
+        return;
+    const float overEdge = FindWayOverEdge(character, radius);
+    character.WalkStairs(deltaTime, stepUp, std::min(left, overEdge) * ontoStair, overEdge * ontoStair, JPH::Vec3::sZero(),
+                         broadPhaseFilter, layerFilter, bodyFilter, shapeFilter, allocator);
+}
+
 JPH::Quat ToJoltQuat(const Quaternion& rotation)
 {
     const auto& qglm = rotation.GetGLM();
@@ -678,6 +1498,14 @@ JPH::Quat ToJoltQuat(const Quaternion& rotation)
                      static_cast<float>(qglm.y),
                      static_cast<float>(qglm.z),
                      static_cast<float>(qglm.w));
+}
+
+// Turns a character about its up axis. `CharacterType` is JPH::CharacterVirtual or JPH::Character.
+template <typename CharacterType>
+void TurnCharacter(CharacterType& character, float yaw)
+{
+    const JPH::Quat turn = JPH::Quat::sRotation(character.GetUp(), yaw);
+    character.SetRotation((turn * character.GetRotation()).Normalized());
 }
 
 } // namespace
@@ -691,6 +1519,37 @@ void JoltPhysicsBackend::Step(float32 deltaTime, int32 collisionSteps)
 
     if (collisionSteps < 1)
         collisionSteps = 1;
+
+    m_Impl->sleepersToWake.Wake(m_Impl->physicsSystem.GetBodyInterface());
+
+    // A dynamic character is a body of the step itself, so it gets the motion of its ground before the step.
+    m_Impl->characters.ForEach([&](GenerationalVector::Handle /*h*/, Impl::CharacterSlot& slot)
+                               {
+                                   if (slot.kinematic && slot.IsOnGround())
+                                       m_Impl->physicsSystem.GetBodyInterface().GetLinearAndAngularVelocity(
+                                           slot.kinematic->GetGroundBodyID(), slot.groundLinearBefore,
+                                           slot.groundAngularBefore);
+                                   if (!slot.dynamicChar || slot.dynamicChar->GetBodyID().IsInvalid())
+                                       return;
+                                   const JPH::Vec3 oldCarry = slot.carry;
+                                   const float yaw = m_Impl->FollowGround(slot, deltaTime, /*hasGroundMoved=*/false);
+                                   if (yaw != 0.0f)
+                                       TurnCharacter(*slot.dynamicChar, yaw);
+                                   const JPH::Vec3 wholeCarry = slot.carry;
+                                   const auto withGround = m_Impl->FindCarryBesideSolid(slot, deltaTime);
+                                   slot.carry = withGround.Way + withGround.LeftForStep;
+                                   if (slot.IsOnGround())
+                                       slot.carryTakenBySolid = wholeCarry - slot.carry;
+                                   if (slot.carry != oldCarry)
+                                       slot.dynamicChar->AddLinearVelocity(slot.carry - oldCarry);
+                                   slot.askedVelocity = slot.dynamicChar->GetLinearVelocity();
+                                   slot.fallOfStep = static_cast<float>(slot.gravityScale) *
+                                                     static_cast<float>(deltaTime) * m_Impl->physicsSystem.GetGravity();
+                                   slot.mostUpSpeed = m_Impl->FindMostUpSpeed(slot);
+                                   const JPH::uint32 index = slot.dynamicChar->GetBodyID().GetIndex();
+                                   m_Impl->groundOfCharacterByIndex[index] = slot.lastGround;
+                                   m_Impl->goesFromUnderByIndex[index] = withGround.GoesFromUnder;
+                               });
 
     m_Impl->physicsSystem.Update(deltaTime,
                                  collisionSteps,
@@ -709,39 +1568,67 @@ void JoltPhysicsBackend::Step(float32 deltaTime, int32 collisionSteps)
 
                                    if (slot.kinematic)
                                    {
-                                       // On walkable ground the vertical velocity is the ground's and gravity acts
-                                       // only along the ground normal, so the character does not slide down the slope.
-                                       // An upward velocity (a jump) stays and takes the full gravity.
-                                       JPH::Vec3 vel = slot.kinematic->GetLinearVelocity();
+                                       // On walkable ground only an upward velocity (a jump) stays. A character with no
+                                       // velocity of its own takes gravity along up, and the listener ends this fall.
+                                       // Any other takes it along the ground normal, so it does not slide.
+                                       JPH::Vec3 vel = slot.GetVelocityOnGround();
                                        JPH::Vec3 gravityStep = scaledGravity * static_cast<float>(deltaTime);
-                                       if (slot.kinematic->GetGroundState() == JPH::CharacterBase::EGroundState::OnGround)
+                                       bool standsStill = false;
+                                       const float yaw =
+                                           m_Impl->FollowGround(slot, deltaTime, /*hasGroundMoved=*/true);
+                                       if (yaw != 0.0f)
+                                           TurnCharacter(*slot.kinematic, yaw);
+                                       if (slot.IsOnGround())
                                        {
-                                           slot.kinematic->UpdateGroundVelocity();
                                            const JPH::Vec3 up = slot.kinematic->GetUp();
-                                           const float groundVertical = slot.kinematic->GetGroundVelocity().Dot(up);
                                            const float vertical = vel.Dot(up);
-                                           if (vertical - groundVertical < kJumpSpeedThreshold)
+                                           if (vertical < kJumpSpeedThreshold)
                                            {
-                                               vel += (groundVertical - vertical) * up;
-                                               const JPH::Vec3 normal = slot.kinematic->GetGroundNormal();
-                                               gravityStep = gravityStep.Dot(normal) * normal;
+                                               vel -= vertical * up;
+                                               standsStill = vel == JPH::Vec3::sZero();
+                                               const JPH::Vec3 axis =
+                                                   standsStill ? up : slot.kinematic->GetGroundNormal();
+                                               gravityStep = gravityStep.Dot(axis) * axis;
                                            }
                                        }
                                        vel += gravityStep;
-                                       slot.kinematic->SetLinearVelocity(vel);
+                                       const auto [wayToGround, carryLeft, goesFromUnder, pushesLooseBody] =
+                                           m_Impl->FindWayToGround(slot, static_cast<float>(deltaTime));
+                                       const bool isCarriedToStair = !carryLeft.IsNearZero() && !pushesLooseBody;
+                                       const bool hasCarryAtWall =
+                                           !carryLeft.IsNearZero() && Impl::IsAtWallInAir(slot);
+                                       if (hasCarryAtWall)
+                                           vel = slot.kinematic->CancelVelocityTowardsSteepSlopes(vel);
+                                       slot.kinematic->SetLinearVelocity(vel + carryLeft);
+                                       m_Impl->characterGroundListener.SetGround(
+                                           {.Ground = slot.lastGround,
+                                            .VelocityLeft = carryLeft,
+                                            .VelocityOfWay = wayToGround,
+                                            .TurnSpeed = yaw / static_cast<float>(deltaTime) * slot.kinematic->GetUp(),
+                                            .WentWholeWay = Impl::IsWholeWay(wayToGround, slot.kinematic->GetUp()),
+                                            .StandsStill = standsStill,
+                                            .GoesIntoCharacter = Impl::FindFloorBelow(slot).Depth >
+                                                                 CharacterGroundListener::kLeastDepth,
+                                            .IsNewPlace = m_Impl->stepCount == slot.placedAtStep,
+                                            .Seconds = static_cast<float>(deltaTime),
+                                            .MaxStepHeight = static_cast<float>(slot.maxStepHeight),
+                                            .Radius = static_cast<float>(slot.radius)});
+                                       slot.kinematic->SetListener(&m_Impl->characterGroundListener);
+                                       const JPH::RVec3 positionBefore = slot.kinematic->GetPosition();
+                                       const JPH::Vec3 askedVelocity =
+                                           slot.kinematic->GetLinearVelocity() + wayToGround;
+                                       if (!wayToGround.IsNearZero())
+                                           slot.kinematic->SetPosition(positionBefore +
+                                                                       wayToGround * static_cast<float>(deltaTime));
 
                                        JPH::CharacterVirtual::ExtendedUpdateSettings updateSettings;
                                        if (slot.maxStepHeight > 0.0f)
                                        {
                                            const float step = static_cast<float>(slot.maxStepHeight);
-                                           const float radius = static_cast<float>(slot.radius);
-                                           updateSettings.mWalkStairsStepUp = JPH::Vec3(0.0f, step, 0.0f);
+                                           updateSettings.mWalkStairsStepUp =
+                                               isCarriedToStair ? JPH::Vec3(0.0f, step, 0.0f) : JPH::Vec3::sZero();
                                            updateSettings.mStickToFloorStepDown = JPH::Vec3(0.0f, -step, 0.0f);
-                                           // Jolt's defaults (2 cm min forward, 15 cm test) are smaller
-                                           // than a typical capsule radius, so a blocked character never
-                                           // reaches the ledge top in one stairs attempt.
-                                           updateSettings.mWalkStairsMinStepForward = std::max(0.02f, radius);
-                                           updateSettings.mWalkStairsStepForwardTest = std::max(0.15f, radius + 0.05f);
+                                           SetWayOntoQuay(updateSettings, static_cast<float>(slot.radius));
                                        }
                                        else
                                        {
@@ -759,22 +1646,60 @@ void JoltPhysicsBackend::Step(float32 deltaTime, int32 collisionSteps)
                                            updateSettings.mStickToFloorStepDown = -stepDown * up;
                                        }
 
-                                       slot.kinematic->ExtendedUpdate(static_cast<float>(deltaTime),
-                                                                      scaledGravity,
-                                                                      updateSettings,
-                                                                      bpFilter,
-                                                                      olFilter,
-                                                                      bodyFilter,
-                                                                      shapeFilter,
-                                                                      *m_Impl->tempAllocator);
+                                       if (hasCarryAtWall)
+                                           slot.kinematic->Update(static_cast<float>(deltaTime), scaledGravity, bpFilter,
+                                                                  olFilter, bodyFilter, shapeFilter,
+                                                                  *m_Impl->tempAllocator);
+                                       else
+                                           slot.kinematic->ExtendedUpdate(static_cast<float>(deltaTime),
+                                                                          scaledGravity,
+                                                                          updateSettings,
+                                                                          bpFilter,
+                                                                          olFilter,
+                                                                          bodyFilter,
+                                                                          shapeFilter,
+                                                                          *m_Impl->tempAllocator);
+                                       if (slot.maxStepHeight > 0.0f && !isCarriedToStair)
+                                       {
+                                           const JPH::Vec3 up = slot.kinematic->GetUp();
+                                           const JPH::Vec3 asked = vel * static_cast<float>(deltaTime);
+                                           const JPH::Vec3 done = JPH::Vec3(slot.kinematic->GetPosition() - positionBefore) -
+                                                                  wayToGround * static_cast<float>(deltaTime);
+                                           WalkOntoStair(*slot.kinematic, asked - asked.Dot(up) * up, done,
+                                                         static_cast<float>(slot.radius),
+                                                         static_cast<float>(slot.maxStepHeight) * up,
+                                                         static_cast<float>(deltaTime), bpFilter, olFilter, bodyFilter,
+                                                         shapeFilter, *m_Impl->tempAllocator);
+                                       }
+                                       // The listener is for this step only: the library also asks it when a
+                                       // teleport reads the ground at the new place.
+                                       slot.kinematic->SetListener(nullptr);
+                                       // The update cuts the velocity toward a slope that is too steep.
+                                       JPH::Vec3 velocityOnGround = slot.kinematic->GetLinearVelocity() - carryLeft;
+                                       const JPH::Vec3 way(slot.kinematic->GetPosition() - positionBefore);
+                                       Impl::LoseCarryAtWall(slot, askedVelocity, way / static_cast<float>(deltaTime));
+                                       Impl::LoseWayUpAtRoof(slot, askedVelocity, way / static_cast<float>(deltaTime),
+                                                             velocityOnGround);
+                                       slot.SetVelocityOnGround(velocityOnGround);
                                    }
                                    else if (slot.dynamicChar)
                                    {
-                                       const float separation =
-                                           slot.maxStepHeight > 0.0f ? static_cast<float>(slot.maxStepHeight) : 0.1f;
-                                       slot.dynamicChar->PostSimulation(separation);
+                                       Impl::LosePushOfGround(slot);
+                                       const bool wasOnGround = slot.IsOnGround();
+                                       UpdateGroundState(*slot.dynamicChar, Impl::DynamicGroundSeparation(slot));
+                                       if (slot.hasJumped && slot.IsOnGround() &&
+                                           Impl::FindSpeedFromGround(slot, slot.GetVelocityOnGround()) < kJumpSpeedThreshold)
+                                           slot.hasJumped = false;
+                                       Impl::LoseWayBesideSolid(slot);
+                                       // The ground that pushed the character is away, or the character lands.
+                                       if (!slot.carryTakenBySolid.IsNearZero() &&
+                                           (slot.IsOnGround() ? !wasOnGround : !m_Impl->IsLastGroundInReach(slot)))
+                                           slot.carryTakenBySolid = JPH::Vec3::sZero();
+                                       Impl::LoseCarryAtWall(slot, slot.askedVelocity,
+                                                             slot.dynamicChar->GetLinearVelocity());
                                    }
                                });
+    ++m_Impl->stepCount;
 }
 
 void JoltPhysicsBackend::OptimizeBroadphase()
@@ -1164,6 +2089,49 @@ void JoltPhysicsBackend::GetDynamicBodiesInAABB(const WorldBox& worldBox, std::v
     }
 }
 
+uint32 JoltPhysicsBackend::GetMovingBodyPoses(std::vector<BodyPose>& outBodies, MovedBodyRecord record)
+{
+    outBodies.clear();
+    if (!m_Impl || !m_Impl->initialized)
+        return 0;
+    // A body is woken, put to sleep or moved by SetBodyTransform only under its own write lock or inside a step.
+    // With every body mutex locked and no step running, neither the active list nor the record changes. The
+    // write lock of a clear also keeps a move from adding to a list while it is emptied.
+    const JPH::BodyLockInterface& locks = m_Impl->physicsSystem.GetBodyLockInterface();
+    const JPH::BodyLockInterface::MutexMask allBodies = locks.GetAllBodiesMutexMask();
+    const bool clear = record == MovedBodyRecord::Clear;
+    if (clear)
+        locks.LockWrite(allBodies);
+    else
+        locks.LockRead(allBodies);
+    const uint32 count = m_Impl->physicsSystem.GetNumActiveBodies(JPH::EBodyType::RigidBody);
+    const JPH::BodyID* awake = m_Impl->physicsSystem.GetActiveBodiesUnsafe(JPH::EBodyType::RigidBody);
+    for (uint32 index = 0; index < count; ++index)
+    {
+        if (const JPH::Body* body = locks.TryGetBody(awake[index]))
+            outBodies.push_back({body->GetUserData(), FromJoltPose(body->GetPosition(), body->GetRotation())});
+    }
+    const uint32 awakeBodies = static_cast<uint32>(outBodies.size());
+    for (std::vector<JPH::BodyID>& moved : m_Impl->movedBodiesByMutex)
+    {
+        // A body destroyed after its move is not found: its id names an older body of that index.
+        for (const JPH::BodyID& id : moved)
+        {
+            if (const JPH::Body* body = locks.TryGetBody(id))
+                outBodies.push_back({body->GetUserData(), FromJoltPose(body->GetPosition(), body->GetRotation())});
+            if (clear && m_Impl->recordedMoveByIndex[id.GetIndex()] == id)
+                m_Impl->recordedMoveByIndex[id.GetIndex()] = JPH::BodyID{};
+        }
+        if (clear)
+            moved.clear();
+    }
+    if (clear)
+        locks.UnlockWrite(allBodies);
+    else
+        locks.UnlockRead(allBodies);
+    return awakeBodies;
+}
+
 float32 JoltPhysicsBackend::GetContactDistance() const
 {
     if (!m_Impl || !m_Impl->initialized)
@@ -1244,6 +2212,7 @@ BodyHandle JoltPhysicsBackend::CreateBody(const BodySettings& settings)
         return {};
 
     const JPH::BodyID id = body->GetID();
+    m_Impl->moveByIndex[id.GetIndex()] = {};
     const GenerationalVector::Handle h = m_Impl->bodies.Create(id);
 
     // Store reverse mapping for query results (BodyID -> handle)
@@ -1267,6 +2236,7 @@ void JoltPhysicsBackend::DestroyBody(BodyHandle body)
     if (!id)
         return;
 
+    m_Impl->sleepersToWake.NoteSleepersOn(*id, m_Impl->physicsSystem);
     auto& bi = m_Impl->physicsSystem.GetBodyInterface();
     bi.RemoveBody(*id);
     bi.DestroyBody(*id);
@@ -1297,9 +2267,16 @@ Transform JoltPhysicsBackend::GetBodyTransform(BodyHandle body) const
     const JPH::RVec3 p = bi.GetPosition(*id);
     const JPH::Quat q = bi.GetRotation(*id);
 
-    out.position = FromJoltPos(p);
-    out.rotation = Quaternion(static_cast<float32>(q.GetW()), static_cast<float32>(q.GetX()), static_cast<float32>(q.GetY()), static_cast<float32>(q.GetZ()));
-    return out;
+    return FromJoltPose(p, q);
+}
+
+WorldBox JoltPhysicsBackend::GetBodyBounds(BodyHandle body) const
+{
+    if (!m_Impl || !m_Impl->initialized)
+        return {};
+
+    const JPH::BodyLockRead lock(m_Impl->physicsSystem.GetBodyLockInterface(), m_Impl->FindBodyId(body));
+    return lock.Succeeded() ? ExactBodyBounds(lock.GetBody()) : WorldBox{};
 }
 
 void JoltPhysicsBackend::SetBodyTransform(BodyHandle body, const Transform& transform, ActivationMode activation)
@@ -1316,9 +2293,15 @@ void JoltPhysicsBackend::SetBodyTransform(BodyHandle body, const Transform& tran
     const JPH::Quat rot(static_cast<float>(qglm.x), static_cast<float>(qglm.y), static_cast<float>(qglm.z), static_cast<float>(qglm.w));
     const JPH::RVec3 pos = ToJoltPos(transform.position);
 
-    auto& bi = m_Impl->physicsSystem.GetBodyInterface();
     const JPH::EActivation act = (activation == ActivationMode::Activate) ? JPH::EActivation::Activate : JPH::EActivation::DontActivate;
-    bi.SetPositionAndRotation(*id, pos, rot, act);
+    // The body's write lock guards the move, as in the locking body interface, and the body's entry in the
+    // moved-body record. The lock order is the one of the locking SetPositionAndRotation.
+    const JPH::BodyLockInterface& locks = m_Impl->physicsSystem.GetBodyLockInterface();
+    const JPH::BodyLockWrite lock(locks, *id);
+    if (!lock.Succeeded())
+        return;
+    m_Impl->physicsSystem.GetBodyInterfaceNoLock().SetPositionAndRotation(*id, pos, rot, act);
+    m_Impl->RecordMovedBody(*id, locks);
 }
 
 void JoltPhysicsBackend::MoveKinematic(BodyHandle body, const Transform& target, float32 deltaTime)
@@ -1335,7 +2318,14 @@ void JoltPhysicsBackend::MoveKinematic(BodyHandle body, const Transform& target,
     const JPH::Quat rot(static_cast<float>(qglm.x), static_cast<float>(qglm.y), static_cast<float>(qglm.z), static_cast<float>(qglm.w));
     const JPH::RVec3 pos = ToJoltPos(target.position);
 
-    m_Impl->physicsSystem.GetBodyInterface().MoveKinematic(*id, pos, rot, deltaTime);
+    const JPH::BodyLockWrite lock(m_Impl->physicsSystem.GetBodyLockInterface(), *id);
+    if (!lock.Succeeded())
+        return;
+    const JPH::Body& moved = lock.GetBody();
+    const JPH::Vec3 linearBefore = moved.GetLinearVelocity();
+    const JPH::Vec3 angularBefore = moved.GetAngularVelocity();
+    m_Impl->physicsSystem.GetBodyInterfaceNoLock().MoveKinematic(*id, pos, rot, deltaTime);
+    m_Impl->NoteKinematicMove(moved, linearBefore, angularBefore);
 }
 
 Vector3 JoltPhysicsBackend::GetLinearVelocity(BodyHandle body) const
@@ -1386,6 +2376,7 @@ void JoltPhysicsBackend::SetLinearVelocity(BodyHandle body, const Vector3& veloc
 
     auto& bi = m_Impl->physicsSystem.GetBodyInterface();
     bi.SetLinearVelocity(*id, JPH::Vec3(velocity.x, velocity.y, velocity.z));
+    m_Impl->moveByIndex[id->GetIndex()].MoveKind = Impl::KinematicMove::Kind::None;
 }
 
 Vector3 JoltPhysicsBackend::GetAngularVelocity(BodyHandle body) const
@@ -1411,6 +2402,7 @@ void JoltPhysicsBackend::SetAngularVelocity(BodyHandle body, const Vector3& velo
         return;
     auto& bi = m_Impl->physicsSystem.GetBodyInterface();
     bi.SetAngularVelocity(*id, JPH::Vec3(velocity.x, velocity.y, velocity.z));
+    m_Impl->moveByIndex[id->GetIndex()].MoveKind = Impl::KinematicMove::Kind::None;
 }
 
 void JoltPhysicsBackend::AddForce(BodyHandle body, const Vector3& force)
@@ -1513,12 +2505,15 @@ private:
 class QueryBodyFilter final : public JPH::BodyFilter
 {
 public:
-    explicit QueryBodyFilter(bool ignoreSensors) : m_IgnoreSensors(ignoreSensors) {}
+    /// `ignored`: the body of CollisionFilter::ignoredBody, or an invalid id for none.
+    QueryBodyFilter(bool ignoreSensors, JPH::BodyID ignored) : m_Ignored(ignored), m_IgnoreSensors(ignoreSensors) {}
+    bool ShouldCollide(const JPH::BodyID& id) const override { return id != m_Ignored; }
     bool ShouldCollideLocked(const JPH::Body& body) const override
     {
         return !m_IgnoreSensors || !body.IsSensor();
     }
 private:
+    JPH::BodyID m_Ignored;
     bool m_IgnoreSensors;
 };
 
@@ -1606,7 +2601,8 @@ bool JoltPhysicsBackend::RayCast(const RayCastQuery& query, RayCastResult& outRe
     JPH::RayCastResult hit;
     if (!m_Impl->physicsSystem.GetNarrowPhaseQuery().CastRay(ray, hit, QueryBroadPhaseLayerFilter(query.filter),
                                                              QueryLayerFilter(query.filter),
-                                                             QueryBodyFilter(query.filter.ignoreSensors)))
+                                                             QueryBodyFilter(query.filter.ignoreSensors,
+                                                                             m_Impl->FindBodyId(query.filter.ignoredBody))))
         return false;
 
     outResult = m_Impl->RayHit(ray, query.maxDistance, hit);
@@ -1629,7 +2625,8 @@ bool JoltPhysicsBackend::RayCastAll(const RayCastQuery& query, std::vector<RayCa
     m_Impl->physicsSystem.GetNarrowPhaseQuery().CastRay(ray, JPH::RayCastSettings{}, collector,
                                                         QueryBroadPhaseLayerFilter(query.filter),
                                                         QueryLayerFilter(query.filter),
-                                                        QueryBodyFilter(query.filter.ignoreSensors));
+                                                        QueryBodyFilter(query.filter.ignoreSensors,
+                                                                        m_Impl->FindBodyId(query.filter.ignoredBody)));
 
     std::vector<JPH::RayCastResult>& hits = collector.hits;
     std::sort(hits.begin(), hits.end(), IsNearerHit);
@@ -1661,7 +2658,7 @@ bool JoltPhysicsBackend::BoxOverlap(const BoxOverlapQuery& query, std::vector<Ov
 
     ActiveQueryScope queryScope(m_Impl->activeQueryCount);
     const QueryLayerFilter layerFilter(query.filter);
-    const QueryBodyFilter bodyFilter(query.filter.ignoreSensors);
+    const QueryBodyFilter bodyFilter(query.filter.ignoreSensors, m_Impl->FindBodyId(query.filter.ignoredBody));
 
     class OverlapCollector final : public JPH::CollideShapeCollector
     {
@@ -1867,6 +2864,7 @@ CharacterHandle JoltPhysicsBackend::CreateCharacter(const CharacterSettings& set
     slot.gravityScale = settings.gravityScale;
     slot.radius = settings.radius;
     slot.layer = static_cast<JPH::ObjectLayer>(settings.layer);
+    slot.placedAtStep = m_Impl->stepCount;
 
     const JPH::RVec3 pos = ToJoltPos(settings.position);
     const JPH::Quat rot = ToJoltQuat(settings.rotation);
@@ -1884,6 +2882,7 @@ CharacterHandle JoltPhysicsBackend::CreateCharacter(const CharacterSettings& set
         cs.mGravityFactor = static_cast<float>(settings.gravityScale);
         slot.dynamicChar = new JPH::Character(&cs, pos, rot, settings.userData, &m_Impl->physicsSystem);
         slot.dynamicChar->AddToPhysicsSystem(JPH::EActivation::Activate);
+        m_Impl->MarkCharacterBody(slot, true);
     }
     else
     {
@@ -1911,7 +2910,9 @@ void JoltPhysicsBackend::DestroyCharacter(CharacterHandle character)
     Impl::CharacterSlot* slot = m_Impl->characters.Get(h);
     if (!slot)
         return;
-    Impl::ReleaseCharacterSlot(*slot);
+    if (slot->dynamicChar)
+        m_Impl->sleepersToWake.NoteSleepersOn(slot->dynamicChar->GetBodyID(), m_Impl->physicsSystem);
+    m_Impl->ReleaseCharacterSlot(*slot);
     m_Impl->characters.Destroy(h);
 }
 
@@ -1966,11 +2967,45 @@ void JoltPhysicsBackend::SetCharacterPosition(CharacterHandle character, const W
     if (!slot)
         return;
 
+    // The ground state and the contacts are those of the old place until they are found again here, so the
+    // next step does not stand the character on the ground it left.
+    const JPH::Vec3 velocity = slot->GetVelocityOnGround();
+    slot->carry = JPH::Vec3::sZero();
+    slot->carryTakenBySolid = JPH::Vec3::sZero();
+    slot->placedAtStep = m_Impl->stepCount;
+    slot->hasJumped = false;
+    slot->SetVelocityOnGround(velocity);
     const JPH::RVec3 pos = ToJoltPos(position);
     if (slot->kinematic)
+    {
         slot->kinematic->SetPosition(pos);
+        if (m_Impl->tempAllocator)
+            slot->kinematic->RefreshContacts(m_Impl->physicsSystem.GetDefaultBroadPhaseLayerFilter(slot->layer),
+                                             m_Impl->physicsSystem.GetDefaultLayerFilter(slot->layer),
+                                             JPH::BodyFilter{}, JPH::ShapeFilter{}, *m_Impl->tempAllocator);
+    }
     else if (slot->dynamicChar)
+    {
         slot->dynamicChar->SetPosition(pos, JPH::EActivation::Activate);
+        UpdateGroundState(*slot->dynamicChar, Impl::DynamicGroundSeparation(*slot));
+    }
+}
+
+void JoltPhysicsBackend::SetCharacterRotation(CharacterHandle character, const Quaternion& rotation)
+{
+    if (!m_Impl || !m_Impl->initialized)
+        return;
+
+    const auto h = GenerationalVector::Handle(static_cast<uint64_t>(character.Value()));
+    Impl::CharacterSlot* slot = m_Impl->characters.Get(h);
+    if (!slot)
+        return;
+
+    const JPH::Quat rot = ToJoltQuat(rotation);
+    if (slot->kinematic)
+        slot->kinematic->SetRotation(rot);
+    else if (slot->dynamicChar)
+        slot->dynamicChar->SetRotation(rot, JPH::EActivation::Activate);
 }
 
 Vector3 JoltPhysicsBackend::GetCharacterLinearVelocity(CharacterHandle character) const
@@ -1983,11 +3018,7 @@ Vector3 JoltPhysicsBackend::GetCharacterLinearVelocity(CharacterHandle character
     if (!slot)
         return {};
 
-    if (slot->kinematic)
-        return FromJoltVec3(slot->kinematic->GetLinearVelocity());
-    if (slot->dynamicChar)
-        return FromJoltVec3(slot->dynamicChar->GetLinearVelocity());
-    return {};
+    return slot->GetCharacter() ? FromJoltVec3(slot->GetVelocityOnGround()) : Vector3{};
 }
 
 void JoltPhysicsBackend::SetCharacterLinearVelocity(CharacterHandle character, const Vector3& velocity)
@@ -2000,11 +3031,20 @@ void JoltPhysicsBackend::SetCharacterLinearVelocity(CharacterHandle character, c
     if (!slot)
         return;
 
-    const JPH::Vec3 v(velocity.x, velocity.y, velocity.z);
-    if (slot->kinematic)
-        slot->kinematic->SetLinearVelocity(v);
-    else if (slot->dynamicChar)
-        slot->dynamicChar->SetLinearVelocity(v);
+    if (!slot->GetCharacter())
+        return;
+    const JPH::Vec3 newVelocity(velocity.x, velocity.y, velocity.z);
+    const JPH::Vec3 oldVelocity = slot->GetVelocityOnGround();
+    const JPH::Vec3 up = slot->GetCharacter()->GetUp();
+    // A caller that gives the same velocity in each step only gives back what gravity took.
+    const float takenByGravity = -slot->fallOfStep.Dot(up);
+    const float speedBefore = Impl::FindSpeedFromGround(*slot, oldVelocity) + takenByGravity;
+    const float speedGained = Impl::FindSpeedFromGround(*slot, newVelocity) - std::max(speedBefore, 0.0f);
+    // A character that stops or turns on a ramp also goes away from it, with the speed up that it had. This is no jump.
+    const float upSpeedGained = (newVelocity - oldVelocity).Dot(up) - takenByGravity;
+    if (std::min(speedGained, upSpeedGained) > kJumpSpeedThreshold)
+        slot->hasJumped = true;
+    slot->SetVelocityOnGround(newVelocity);
 }
 
 bool JoltPhysicsBackend::IsCharacterGrounded(CharacterHandle character) const
@@ -2014,17 +3054,7 @@ bool JoltPhysicsBackend::IsCharacterGrounded(CharacterHandle character) const
 
     const auto h = GenerationalVector::Handle(static_cast<uint64_t>(character.Value()));
     const Impl::CharacterSlot* slot = m_Impl->characters.Get(h);
-    if (!slot)
-        return false;
-
-    const JPH::CharacterBase* base = nullptr;
-    if (slot->kinematic)
-        base = slot->kinematic.GetPtr();
-    else if (slot->dynamicChar)
-        base = slot->dynamicChar.GetPtr();
-    if (!base)
-        return false;
-    return base->GetGroundState() == JPH::CharacterBase::EGroundState::OnGround;
+    return slot && slot->IsOnGround();
 }
 
 Vector3 JoltPhysicsBackend::GetCharacterGroundNormal(CharacterHandle character) const
@@ -2037,14 +3067,33 @@ Vector3 JoltPhysicsBackend::GetCharacterGroundNormal(CharacterHandle character) 
     if (!slot)
         return Vector3(0.0f, 1.0f, 0.0f);
 
-    const JPH::CharacterBase* base = nullptr;
-    if (slot->kinematic)
-        base = slot->kinematic.GetPtr();
-    else if (slot->dynamicChar)
-        base = slot->dynamicChar.GetPtr();
+    const JPH::CharacterBase* base = slot->GetCharacter();
     if (!base)
         return Vector3(0.0f, 1.0f, 0.0f);
     return FromJoltVec3(base->GetGroundNormal());
+}
+
+Vector3 JoltPhysicsBackend::GetCharacterGroundVelocity(CharacterHandle character) const
+{
+    if (!m_Impl || !m_Impl->initialized)
+        return {};
+
+    const auto h = GenerationalVector::Handle(static_cast<uint64_t>(character.Value()));
+    const Impl::CharacterSlot* slot = m_Impl->characters.Get(h);
+    if (!slot)
+        return {};
+    // On the ground this is the velocity of the ground itself, also at a wall that stops the character.
+    return FromJoltVec3(slot->IsOnGround() ? slot->carry + slot->carryTakenBySolid : slot->carry);
+}
+
+uint64 JoltPhysicsBackend::GetCharacterGroundUserData(CharacterHandle character) const
+{
+    if (!m_Impl || !m_Impl->initialized)
+        return 0u;
+
+    const auto h = GenerationalVector::Handle(static_cast<uint64_t>(character.Value()));
+    const Impl::CharacterSlot* slot = m_Impl->characters.Get(h);
+    return slot && slot->IsOnGround() ? slot->GetCharacter()->GetGroundUserData() : 0u;
 }
 
 } // namespace GameEngine::Physics

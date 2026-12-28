@@ -18,6 +18,7 @@
 #include "TerrainECS/TerrainReprovisionDebounce.h" // SamplesPerMeter/size re-provision settle gate
 #include "TerrainECS/TileStreamingManager.h" // TileStreamingPriority (lever 3 ordering oracle)
 #include "TerrainECS/TerrainRenderFeature.h"
+#include "Engine/Rendering/RenderServices.h" // FeatureContentVersion, the sum a Once reflection probe reads
 #include "TerrainECS/TerrainService.h" // ResetSplatmap
 #include "TerrainECS/TerrainDefaultSurfaceRules.h" // MakeDefaultTerrainSurfaceRules
 #include "TerrainECS/TerrainRuleNoise.h" // SurfaceRuleNoiseSample
@@ -820,7 +821,7 @@ TEST(AtlasSampler, Risk3_CoarseFieldFrontierContinuous_FlatFallbackCracks)
 
 // Large-terrain coarse fallback (the "dissolve into a flat sheet at altitude" fix): an out-of-window
 // tile that never streamed must resolve to the whole-terrain BASE relief (continuous with resident
-// tiles, same deterministic source) rather than a flat 0.5 plane. At her 400-tile / 36-slot scale
+// tiles, same deterministic source) rather than a flat 0.5 plane. At a 400-tile / 36-slot scale
 // only a fraction of tiles ever stream, so the coarse field is almost entirely fallback — the flat
 // 0.5 is exactly what made the far field collapse to a sheet. Oracle: with nothing streamed and a
 // base field supplied, every coarse texel carries the base relief; the SAME build with
@@ -867,7 +868,7 @@ TEST(AtlasSampler, Risk3_CoarseBaseFieldReplacesFlatForUnstreamedTiles)
 }
 
 // Resident-window slot budget scales with the terrain's tile grid, capped by a VRAM budget
-// (DeriveAtlasSlotCount). The historical fixed 36 slots left a large terrain (her 400-tile 10240 m
+// (DeriveAtlasSlotCount). The historical fixed 36 slots left a large terrain (a 400-tile 10240 m
 // world) a small resident detail island in a coarse sea; deriving the budget from the tile count
 // grows the window with the world while the square-padded atlas VRAM stays within the budget.
 TEST(TerrainAtlasSlotBudget, ScalesWithTileGridCappedByVram)
@@ -876,11 +877,11 @@ TEST(TerrainAtlasSlotBudget, ScalesWithTileGridCappedByVram)
     EXPECT_EQ(DeriveAtlasSlotCount(4, 4, /*tileRes*/ 1025, kAtlasVramBudgetBytes), 16u);
     EXPECT_EQ(DeriveAtlasSlotCount(6, 6, 1025, kAtlasVramBudgetBytes), 36u);
 
-    // Her config: 20x20 = 400 tiles at 1025-res. Well past the old fixed 36, never above the tile
+    // A large world: 20x20 = 400 tiles at 1025-res. Well past the old fixed 36, never above the tile
     // count, and the square-padded footprint stays within the budget.
-    const uint32 hers = DeriveAtlasSlotCount(20, 20, 1025, kAtlasVramBudgetBytes);
-    EXPECT_GT(hers, 36u) << "a large terrain must get a bigger resident window than the old fixed 36";
-    EXPECT_LE(hers, 400u) << "never more than the terrain's tile count";
+    const uint32 largeWorldSlots = DeriveAtlasSlotCount(20, 20, 1025, kAtlasVramBudgetBytes);
+    EXPECT_GT(largeWorldSlots, 36u) << "a large terrain must get a bigger resident window than the old fixed 36";
+    EXPECT_LE(largeWorldSlots, 400u) << "never more than the terrain's tile count";
 
     const uint64 slotStride = 1025ull + 2ull * kAtlasApron;
     const uint64 bytesPerSlot = slotStride * slotStride * kAtlasSlotBytesPerTexel;
@@ -890,7 +891,7 @@ TEST(TerrainAtlasSlotBudget, ScalesWithTileGridCappedByVram)
             ++r;
         return static_cast<uint64>(r) * r;
     };
-    EXPECT_LE(squarePadded(hers) * bytesPerSlot, kAtlasVramBudgetBytes)
+    EXPECT_LE(squarePadded(largeWorldSlots) * bytesPerSlot, kAtlasVramBudgetBytes)
         << "square-padded atlas VRAM must stay within the budget (VRAM-honest cap)";
 
     // Monotonic in world size (up to the cap): a bigger world never yields a smaller window.
@@ -2311,8 +2312,8 @@ TEST(GrassSplatBake, GrassIsPluralityWhereSurfaceReadsGrassy)
     // place. Shading and placement must agree.
     //
     // Measured against the SHIPPED DEFAULT RULES over the unbaked base, which is what a new terrain
-    // actually carries — so this asserts the agreement a user actually gets. Terrain shape is the
-    // coordinator's repro: 1536 m with HeightScale-60 relief.
+    // actually carries — so this asserts the agreement a user actually gets. The terrain is
+    // 1536 m wide with HeightScale-60 relief.
     using namespace GameEngine::TerrainECS;
     const uint32 dim = 129;
     const float32 worldSize = 1536.0f;
@@ -2729,8 +2730,8 @@ size_t TurnTileFull(TiledTerrainData& tiled, const AtlasSlotPool& pool, TileCoor
 {
     TerrainTileData& tile = *tiled.Tiles.at(coord);
     tile.LodState = TileLodState::Full;
-    RegenerateAtlasTileNormal(tile, kEdgeTileWorld, kEdgeHeightScale,
-                              FindAtlasNormalNeighbors(tiled, coord, kEdgeTileRes));
+    RegenerateTileNormal(tile, kEdgeTileWorld, kEdgeHeightScale,
+                         FindTileNormalNeighbors(tiled, coord, kEdgeTileRes));
     return RegenerateAtlasNeighborEdgeNormals(tiled, pool, coord, kEdgeTileRes, kEdgeTileWorld, kEdgeHeightScale)
         .Size();
 }
@@ -2861,9 +2862,9 @@ TEST(AtlasRegionPatch, AFreshFullTileWhoseHeightsChangedRegeneratesItsWholeNorma
             tile.WritableHeightfield().SetSample(x, z, tile.Heightfield().GetSample(x, z) + 0.25f);
     tile.MarkFullDirty();
 
-    AtlasNormalNeighbors neighbors;
+    TileNormalNeighbors neighbors;
     neighbors.Right = &right;
-    RegenerateAtlasTileNormal(tile, tileWorld, heightScale, neighbors);
+    RegenerateTileNormal(tile, tileWorld, heightScale, neighbors);
 
     std::vector<uint8> expected;
     uint32 w = 0, h = 0;
@@ -2895,12 +2896,12 @@ TEST(TerrainReprovisionDebounce, HeldValueSettlesAfterExactlySettleFrames)
     TerrainReprovisionDebounce deb{};
     constexpr uint32 kSettle = 4;
     // Tick 0: first observation of the new value -> re-arm, no fire.
-    EXPECT_FALSE(deb.Observe(2.0f, 2048.0f, 2048.0f, kSettle));
+    EXPECT_FALSE(deb.Observe(2.0f, 2048.0f, 2048.0f, std::nullopt, kSettle));
     // Ticks 1..kSettle-1: still holding, accumulating -> no fire yet.
     for (uint32 i = 1; i < kSettle; ++i)
-        EXPECT_FALSE(deb.Observe(2.0f, 2048.0f, 2048.0f, kSettle)) << "fired early at hold " << i;
+        EXPECT_FALSE(deb.Observe(2.0f, 2048.0f, 2048.0f, std::nullopt, kSettle)) << "fired early at hold " << i;
     // Tick kSettle: held long enough -> fire exactly once.
-    EXPECT_TRUE(deb.Observe(2.0f, 2048.0f, 2048.0f, kSettle));
+    EXPECT_TRUE(deb.Observe(2.0f, 2048.0f, 2048.0f, std::nullopt, kSettle));
 }
 
 TEST(TerrainReprovisionDebounce, DragNeverFiresWhileValueKeepsChanging)
@@ -2914,7 +2915,7 @@ TEST(TerrainReprovisionDebounce, DragNeverFiresWhileValueKeepsChanging)
     for (uint32 i = 0; i <= 100; ++i)
     {
         const float32 spm = 1.0f + 0.01f * static_cast<float32>(i); // 1.00 -> 2.00, distinct each tick
-        if (deb.Observe(spm, 2048.0f, 2048.0f, kSettle))
+        if (deb.Observe(spm, 2048.0f, 2048.0f, std::nullopt, kSettle))
             ++fireCount;
     }
     EXPECT_EQ(0u, fireCount) << "a drag with a distinct value each tick must never re-provision";
@@ -2925,7 +2926,7 @@ TEST(TerrainReprovisionDebounce, DragNeverFiresWhileValueKeepsChanging)
     // (the exact settle-tick timing from a clean start is pinned by HeldValueSettles above).
     bool fired = false;
     for (uint32 i = 0; i < kSettle + 4 && !fired; ++i)
-        fired = deb.Observe(2.0f, 2048.0f, 2048.0f, kSettle);
+        fired = deb.Observe(2.0f, 2048.0f, 2048.0f, std::nullopt, kSettle);
     EXPECT_TRUE(fired) << "the settled value must re-provision after it stops changing";
 }
 
@@ -2937,13 +2938,13 @@ TEST(TerrainReprovisionDebounce, ReArmsAfterFiringSoASecondEditStillReprovisions
     TerrainReprovisionDebounce deb{};
     constexpr uint32 kSettle = 2;
     // First edit settles + fires.
-    EXPECT_FALSE(deb.Observe(2.0f, 2048.0f, 2048.0f, kSettle));
-    EXPECT_FALSE(deb.Observe(2.0f, 2048.0f, 2048.0f, kSettle));
-    EXPECT_TRUE(deb.Observe(2.0f, 2048.0f, 2048.0f, kSettle));
+    EXPECT_FALSE(deb.Observe(2.0f, 2048.0f, 2048.0f, std::nullopt, kSettle));
+    EXPECT_FALSE(deb.Observe(2.0f, 2048.0f, 2048.0f, std::nullopt, kSettle));
+    EXPECT_TRUE(deb.Observe(2.0f, 2048.0f, 2048.0f, std::nullopt, kSettle));
     // A DIFFERENT value arrives (second edit) -> must re-arm (no immediate fire on the flip).
-    EXPECT_FALSE(deb.Observe(4.0f, 2048.0f, 2048.0f, kSettle));
-    EXPECT_FALSE(deb.Observe(4.0f, 2048.0f, 2048.0f, kSettle));
-    EXPECT_TRUE(deb.Observe(4.0f, 2048.0f, 2048.0f, kSettle));
+    EXPECT_FALSE(deb.Observe(4.0f, 2048.0f, 2048.0f, std::nullopt, kSettle));
+    EXPECT_FALSE(deb.Observe(4.0f, 2048.0f, 2048.0f, std::nullopt, kSettle));
+    EXPECT_TRUE(deb.Observe(4.0f, 2048.0f, 2048.0f, std::nullopt, kSettle));
 }
 
 TEST(TerrainReprovisionDebounce, SizeChangeAloneAlsoGatesAndSettles)
@@ -2953,15 +2954,15 @@ TEST(TerrainReprovisionDebounce, SizeChangeAloneAlsoGatesAndSettles)
     // re-arms; only when all three hold does it fire.
     TerrainReprovisionDebounce deb{};
     constexpr uint32 kSettle = 3;
-    EXPECT_FALSE(deb.Observe(2.0f, 1000.0f, 2048.0f, kSettle)); // SizeX moving
-    EXPECT_FALSE(deb.Observe(2.0f, 1500.0f, 2048.0f, kSettle)); // still moving -> re-arm
-    EXPECT_FALSE(deb.Observe(2.0f, 2048.0f, 2048.0f, kSettle)); // settled value, hold 0
-    EXPECT_FALSE(deb.Observe(2.0f, 2048.0f, 2048.0f, kSettle)); // hold 1
-    EXPECT_FALSE(deb.Observe(2.0f, 2048.0f, 2048.0f, kSettle)); // hold 2
-    EXPECT_TRUE(deb.Observe(2.0f, 2048.0f, 2048.0f, kSettle));  // hold 3 -> fire
+    EXPECT_FALSE(deb.Observe(2.0f, 1000.0f, 2048.0f, std::nullopt, kSettle)); // SizeX moving
+    EXPECT_FALSE(deb.Observe(2.0f, 1500.0f, 2048.0f, std::nullopt, kSettle)); // still moving -> re-arm
+    EXPECT_FALSE(deb.Observe(2.0f, 2048.0f, 2048.0f, std::nullopt, kSettle)); // settled value, hold 0
+    EXPECT_FALSE(deb.Observe(2.0f, 2048.0f, 2048.0f, std::nullopt, kSettle)); // hold 1
+    EXPECT_FALSE(deb.Observe(2.0f, 2048.0f, 2048.0f, std::nullopt, kSettle)); // hold 2
+    EXPECT_TRUE(deb.Observe(2.0f, 2048.0f, 2048.0f, std::nullopt, kSettle));  // hold 3 -> fire
 }
 
-// Pending-GPU-work-drained oracle (SPM re-provision × GE_TERRAIN_GPU_BAKE): a re-provision
+// Pending-GPU-work-drained oracle (SPM re-provision × GPU height bake): a re-provision
 // retires the terrain's atlas textures and recycles its slot index. Any queued GPU height bake
 // or settle readback for that slot must be dropped with it — a bake left queued would dispatch
 // against whatever terrain reuses the index (FlushPendingBakes matches on Index only → the old
@@ -2989,30 +2990,48 @@ TEST(TerrainReprovisionGpuBake, ReleaseDrainsPendingBakesAndReadbacksForRetiredS
 }
 
 // Grass placement is elided while its inputs hold still, and a heightmap has no CPU-side bytes to
-// compare, so the gate consults a terrain CONTENT EPOCH instead. An atlas-backed terrain never
+// compare, so the gate consults the terrain's content version instead. An atlas-backed terrain never
 // touches the staged-upload queue: a sculpt stroke bakes height, normal and splat straight into the
 // atlas from a compute kernel through QueueGpuHeightBake. A bake that does not bump the epoch
 // leaves the blades standing at their pre-stroke root heights, on the pre-stroke mask, for as long
 // as the stroke lasts. Device-less: both queues are CPU-side.
-TEST(TerrainGrassContentEpoch, AQueuedAtlasBakeBumpsTheEpoch)
+TEST(TerrainContentVersion, AQueuedAtlasBakeMovesTheVersion)
 {
     TerrainRenderFeature feature;
 
     const TerrainHandle terrain{4u, 1u};
-    const uint64 atRest = feature.GetGrassPlacementContentEpoch();
+    const uint64 atRest = feature.ContentVersion();
 
     // A bake with nothing to dispatch queues no write, so it must not claim a content change.
     feature.QueueGpuHeightBake(terrain, {}, {}, /*settle=*/false, false, {}, {});
-    EXPECT_EQ(feature.GetGrassPlacementContentEpoch(), atRest);
+    EXPECT_EQ(feature.ContentVersion(), atRest);
 
     std::vector<GpuHeightBakeDispatch> dispatches(1);
     feature.QueueGpuHeightBake(terrain, {}, dispatches, /*settle=*/false, false, {}, {});
-    const uint64 afterBake = feature.GetGrassPlacementContentEpoch();
+    const uint64 afterBake = feature.ContentVersion();
     EXPECT_GT(afterBake, atRest);
 
     // Control on the instrument itself: a retirement, which has always bumped, still does.
     feature.ReleaseTerrainResources(terrain);
-    EXPECT_GT(feature.GetGrassPlacementContentEpoch(), afterBake);
+    EXPECT_GT(feature.ContentVersion(), afterBake);
+}
+
+// A Once reflection probe re-arms on the sum of the features' content versions, so the terrain feature's
+// edits must reach that sum: a queued bake and a retirement move RenderServices::FeatureContentVersion.
+TEST(TerrainContentVersion, ATerrainEditMovesTheRenderServicesFeatureContentVersion)
+{
+    Engine::Renderer::RenderServices services;
+    TerrainRenderFeature& feature = services.EnsureFeature<TerrainRenderFeature>();
+
+    const TerrainHandle terrain{4u, 1u};
+    const uint64 atRest = services.FeatureContentVersion();
+    std::vector<GpuHeightBakeDispatch> dispatches(1);
+    feature.QueueGpuHeightBake(terrain, {}, dispatches, /*settle=*/false, false, {}, {});
+    const uint64 afterBake = services.FeatureContentVersion();
+    EXPECT_GT(afterBake, atRest) << "a queued sculpt bake moves the sum a Once probe reads";
+
+    feature.ReleaseTerrainResources(terrain);
+    EXPECT_GT(services.FeatureContentVersion(), afterBake) << "a retirement moves the sum a Once probe reads";
 }
 
 // The debug server reports the GPU splat bake's queued work: the tiles of the splat-eligible bakes

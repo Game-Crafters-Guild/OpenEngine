@@ -7,17 +7,22 @@
 #include "Assets/AssetRegistry.h"
 #include "Components/Name.h"
 #include "Components/PrefabInstance.h"
+#include "Components/SceneEntityTag.h"
 #include "Core/Engine.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/Query.h"
 #include "ECS/World.h"
+#include "FileSystem/FileSystem.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
 #include "Scene/PrefabAuthoring.h"
+#include "Types/PathUtils.h"
+#include "Types/Types.h"
+#include "UndoRedo/History/HistoryFileStep.h"
 
 #include <algorithm>
 #include <format>
-#include <fstream>
-#include <iterator>
+#include <string_view>
 #include <system_error>
 #include <utility>
 
@@ -59,6 +64,61 @@ std::optional<std::filesystem::path> FindSceneWrittenSinceThatUses(const GUID& p
     return std::nullopt;
 }
 
+// True when the asset `prefab` has a file, at the path of its create or where the user moved it.
+bool HasFile(const GUID& prefab)
+{
+    AssetMetadata metadata;
+    if (!EngineCore::GetInstance().GetAssetManager().GetRegistry().TryGetAssetMetadata(prefab, metadata))
+        return false;
+    std::filesystem::path extended;
+    std::error_code ec;
+    return std::filesystem::exists(FileSystem::SystemPathOf(metadata.Path, extended), ec);
+}
+
+std::string StepNameOf(ECS::World& world, ECS::EntityHandle root)
+{
+    const auto* name = world.GetComponent<Components::Name>(root);
+    return name && !name->View().empty() ? std::format("Create Prefab {}", name->View()) : "Create Prefab";
+}
+
+// The scene identity and the instance marker that each entity of `members` has now.
+std::vector<Scene::PrefabIdentityBefore> CaptureIdentities(ECS::World& world,
+                                                           const std::vector<Scene::PrefabIdentityBefore>& members)
+{
+    std::vector<Scene::PrefabIdentityBefore> identities;
+    identities.reserve(members.size());
+    for (const Scene::PrefabIdentityBefore& member : members)
+    {
+        Scene::PrefabIdentityBefore& identity = identities.emplace_back();
+        identity.Entity = member.Entity;
+        if (const auto* tag = world.GetComponent<Components::SceneEntityTag>(member.Entity))
+            identity.Tag = *tag;
+        if (const auto* marker = world.GetComponent<Components::PrefabInstance>(member.Entity))
+            identity.Marker = *marker;
+    }
+    return identities;
+}
+
+// Takes the scene id out of each member that another entity has now: a scene save gave it to that entity while the
+// member did not have it. The next save gives the member a new one.
+void DropIdsOfOtherEntities(ECS::World& world, std::vector<Scene::PrefabIdentityBefore>& members)
+{
+    FastHashMap<std::string_view, Scene::PrefabIdentityBefore*> memberOf;
+    for (Scene::PrefabIdentityBefore& member : members)
+        if (member.Tag && !member.Tag->View().empty())
+            memberOf.emplace(member.Tag->View(), &member);
+    std::vector<Scene::PrefabIdentityBefore*> taken;
+    world.Query<ECS::Read<Components::SceneEntityTag>>().IncludeDisabled().Each(
+        [&memberOf, &taken](ECS::EntityHandle entity, const Components::SceneEntityTag& tag)
+        {
+            const auto member = memberOf.find(tag.View());
+            if (member != memberOf.end() && member->second->Entity != entity)
+                taken.push_back(member->second);
+        });
+    for (Scene::PrefabIdentityBefore* member : taken)
+        member->Tag.reset();
+}
+
 } // namespace
 
 std::string CreatePrefabCommand::DescribeReplaceRefusal(ECS::World& world, const std::filesystem::path& prefabFile)
@@ -69,19 +129,17 @@ std::string CreatePrefabCommand::DescribeReplaceRefusal(ECS::World& world, const
     if (instances == 0)
         return {};
     return std::format("{} cannot be replaced while {} {} in this scene {} it. Choose another name.",
-                       prefabFile.filename().string(), instances, instances == 1 ? "instance" : "instances",
+                       PathToNativeUtf8(prefabFile.filename()), instances, instances == 1 ? "instance" : "instances",
                        instances == 1 ? "uses" : "use");
 }
 
 CreatePrefabCommand::CreatePrefabCommand(ConstructionKey, ECS::World& world, EditorChangeNotifications* notifications,
-                                         ECS::EntityHandle root, std::filesystem::path prefabFile)
-    : m_World(world)
+                                         ECS::EntityHandle root, const std::filesystem::path& prefabFile)
+    : m_Name(StepNameOf(world, root))
+    , m_World(world)
     , m_Notifications(notifications)
-    , m_Root(root)
-    , m_PrefabFile(std::move(prefabFile))
+    , m_PrefabFile(prefabFile, &EngineCore::GetInstance().GetAssetManager())
 {
-    const auto* name = world.GetComponent<Components::Name>(root);
-    m_Name = name && !name->View().empty() ? std::format("Create Prefab {}", name->View()) : "Create Prefab";
 }
 
 std::unique_ptr<CreatePrefabCommand> CreatePrefabCommand::Create(ECS::World& world,
@@ -96,107 +154,125 @@ std::unique_ptr<CreatePrefabCommand> CreatePrefabCommand::Create(ECS::World& wor
         return nullptr;
     }
     auto command = std::make_unique<CreatePrefabCommand>(ConstructionKey{}, world, notifications, root, prefabFile);
+    std::filesystem::path extended;
+    const std::filesystem::path& systemFile = FileSystem::SystemPathOf(prefabFile, extended);
     std::error_code ec;
-    if (replace && std::filesystem::exists(prefabFile, ec))
+    if (replace && FileSystem::IsNameTaken(prefabFile))
     {
         if (std::string refusal = DescribeReplaceRefusal(world, prefabFile); !refusal.empty())
         {
             outError = std::move(refusal);
             return nullptr;
         }
-        if (!command->SetReplacedFileAside(outError))
-            return nullptr;
     }
-    Scene::CreatedPrefab created = Scene::CreatePrefab(world, root, prefabFile, outError);
+    Scene::CreatedPrefab created =
+        Scene::CreatePrefab(world, root, prefabFile, outError,
+                            replace ? Scene::ExistingPrefabFile::Replace : Scene::ExistingPrefabFile::Refuse);
     if (created.Prefab.IsNull())
-    {
-        command->WriteReplacedFileBack();
         return nullptr;
-    }
     command->m_Prefab = created.Prefab;
     command->m_MembersBefore = std::move(created.Members);
-    command->m_WrittenAt = std::filesystem::last_write_time(prefabFile, ec);
+    // A root without a scene id keeps the one of the create after an undo. So a scene save gives it to no other entity,
+    // and the redo brings back the instance that the scene file names.
+    if (auto& rootTag = command->m_MembersBefore.front().Tag; !rootTag || rootTag->View().empty())
+        rootTag = *world.GetComponent<Components::SceneEntityTag>(root);
+    command->m_ReplacedText = std::move(created.ReplacedText);
+    if (!command->m_ReplacedText)
+        command->m_File.emplace(command->m_Name, prefabFile, &EngineCore::GetInstance().GetAssetManager());
+    else if (std::string text; ReadFileTextShared(prefabFile, text))
+        command->m_WrittenText = std::move(text);
+    command->m_WrittenAt = std::filesystem::last_write_time(systemFile, ec);
     return command;
 }
 
-bool CreatePrefabCommand::SetReplacedFileAside(std::string& outError)
+ReplayResult CreatePrefabCommand::ExchangeText(std::string_view replay, const std::string& text,
+                                               std::optional<std::string>& kept)
 {
-    std::ifstream in(m_PrefabFile, std::ios::binary);
-    if (!in)
+    m_SkipReason.clear();
+    std::optional<std::string> current; // the exchange keeps it
+    const FileReplay replayOfText{.File = m_PrefabFile, .Step = this, .Expected = kept, .Shown = text};
+    if (const std::optional<ReplayResult> stop = FindWhatStopsAFileReplay(replayOfText, current, m_SkipReason))
+        return *stop;
+    const std::filesystem::path file = m_PrefabFile.Get();
+    std::string reason;
+    if (FileSystem::ExchangeFileText(file, text, kept, reason))
     {
-        outError = std::format("Cannot replace {}: the file cannot be read. Close the program that holds it.",
-                               m_PrefabFile.string());
-        return false;
+        m_PrefabFile.MarkFileRestored();
+        return ReplayResult::Written;
     }
-    std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    in.close();
-    std::error_code ec;
-    if (!std::filesystem::remove(m_PrefabFile, ec))
-    {
-        outError = std::format("Cannot replace {}: the file cannot be removed ({}). Close the program that holds it.",
-                               m_PrefabFile.string(), ec.message());
-        return false;
-    }
-    m_ReplacedBytes = std::move(bytes);
-    return true;
+    const std::string fix =
+        std::format("Make sure that you can read and write the file and its folder and that the disk has free space, "
+                    "then {} again before you close the scene: only the undo history has the prefab that goes there.",
+                    replay);
+    Logger::Log::Error("Prefabs: the {} of {} cannot write {}: {}. {}", replay, m_Name, PathToNativeUtf8(file), reason,
+                       fix);
+    ShowSceneViewNoticeOrDialog(std::format("Create not {}ne", replay),
+                                std::format("The {} cannot write \"{}\" ({}). {}", replay,
+                                            PathToUtf8(file.filename()), reason, fix));
+    return ReplayResult::Refused;
 }
 
-void CreatePrefabCommand::WriteReplacedFileBack() const
+bool CreatePrefabCommand::UndoFile()
 {
-    if (!m_ReplacedBytes)
-        return;
-    std::ofstream out(m_PrefabFile, std::ios::binary);
-    out << *m_ReplacedBytes;
-    if (!out)
-        Logger::Log::Error("Prefabs: cannot write back {}, the file the new prefab replaced. Its contents are lost.",
-                           m_PrefabFile.string());
-}
-
-void CreatePrefabCommand::RemoveFileUnlessASceneUsesIt()
-{
+    if (m_ReplacedText)
+        return ExchangeText("undo", *m_ReplacedText, m_WrittenText) != ReplayResult::Refused;
     if (const std::optional<std::filesystem::path> scene = FindSceneWrittenSinceThatUses(m_Prefab, m_WrittenAt))
     {
-        m_FileKept = true;
+        const std::filesystem::path file = m_PrefabFile.Get();
         Logger::Log::Info("Prefabs: the undo of {} keeps {}, because the saved scene {} uses it.", m_Name,
-                          m_PrefabFile.string(), scene->string());
+                          PathToNativeUtf8(file), PathToNativeUtf8(*scene));
         ShowSceneViewNotice(std::format("{} stays in the project, because the saved scene {} uses it.",
-                                        m_PrefabFile.filename().string(), scene->filename().string()));
-        return;
+                                        PathToNativeUtf8(file.filename()), PathToNativeUtf8(scene->filename())));
+        return true;
     }
-    std::error_code ec;
-    std::filesystem::remove(m_PrefabFile, ec);
+    return m_File->TryUndo() != ReplayResult::Refused;
 }
 
-void CreatePrefabCommand::Undo()
+ReplayResult CreatePrefabCommand::RedoFile()
 {
+    if (m_ReplacedText)
+        return m_WrittenText ? ExchangeText("redo", *m_WrittenText, m_ReplacedText) : ReplayResult::PassedOver;
+    const ReplayResult result = m_File->TryRedo();
+    // The undo deleted no file: a scene uses it, it was gone, or another file had its name.
+    return result == ReplayResult::PassedOver && HasFile(m_Prefab) ? ReplayResult::Written : result;
+}
+
+ReplayResult CreatePrefabCommand::TryUndo()
+{
+    // The file first, because the system can refuse it. Each step after it can run again after a std::bad_alloc.
+    if (!m_IsFileUndone)
+    {
+        std::vector<Scene::PrefabIdentityBefore> members = CaptureIdentities(m_World, m_MembersBefore);
+        if (!UndoFile())
+            return ReplayResult::Refused;
+        m_MembersDone = std::move(members);
+        m_IsFileUndone = true;
+    }
+    DropIdsOfOtherEntities(m_World, m_MembersBefore);
     Scene::RestorePrefabIdentities(m_World, m_MembersBefore);
-    if (m_ReplacedBytes)
-    {
-        std::error_code ec;
-        std::filesystem::remove(m_PrefabFile, ec);
-        WriteReplacedFileBack();
+    if (m_ReplacedText)
         Scene::RebuildPrefab(m_Prefab);
-    }
-    else
-        RemoveFileUnlessASceneUsesIt();
     NotifyWorldStructure(m_Notifications, &m_World);
+    return ReplayResult::Written;
 }
 
-void CreatePrefabCommand::Redo()
+ReplayResult CreatePrefabCommand::TryRedo()
 {
-    std::error_code ec;
-    if (m_ReplacedBytes || m_FileKept)
-        std::filesystem::remove(m_PrefabFile, ec);
-    m_FileKept = false;
-    std::string error;
-    if (Scene::CreatePrefab(m_World, m_Root, m_PrefabFile, error).Prefab.IsNull())
+    if (m_IsFileUndone)
     {
-        Logger::Log::Error("Prefabs: the redo of {} failed: {}", m_Name, error);
-        WriteReplacedFileBack();
+        // A scene save can have given the entities other ids since the undo. The next undo gives those back.
+        std::vector<Scene::PrefabIdentityBefore> members = CaptureIdentities(m_World, m_MembersBefore);
+        if (const ReplayResult result = RedoFile(); result != ReplayResult::Written)
+            return result;
+        m_MembersBefore = std::move(members);
+        m_IsFileUndone = false;
     }
-    else
-        m_WrittenAt = std::filesystem::last_write_time(m_PrefabFile, ec);
+    // Before the entities are an instance again, because a rebuild changes the instances of the prefab, and these must
+    // stay as the user sees them.
+    Scene::RebuildPrefab(m_Prefab);
+    Scene::RestorePrefabIdentities(m_World, m_MembersDone);
     NotifyWorldStructure(m_Notifications, &m_World);
+    return ReplayResult::Written;
 }
 
 } // namespace GameEngine::Editor

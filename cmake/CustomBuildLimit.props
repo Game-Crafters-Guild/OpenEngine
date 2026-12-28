@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A project runs at most twice as many custom commands side by side as the build has jobs (-j, -m): a command is one
+     small process, and a job is a project that can start a compiler for each processor. The limit is never above the
+     number of processors, which MSBuild takes when no limit is set. -->
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!-- MSBuild reads only the nearest Directory.Build.props, and this one would hide a file above it. -->
+  <PropertyGroup>
+    <GeOuterDirectoryBuildProps>$([MSBuild]::GetPathOfFileAbove('Directory.Build.props', '$(MSBuildThisFileDirectory)..'))</GeOuterDirectoryBuildProps>
+  </PropertyGroup>
+  <Import Project="$(GeOuterDirectoryBuildProps)" Condition="'$(GeOuterDirectoryBuildProps)' != ''" />
+  <ItemDefinitionGroup>
+    <CustomBuild>
+      <MaxProcesses>$([System.Math]::Min($([MSBuild]::Multiply($(MSBuildNodeCount), 2)), $([System.Environment]::ProcessorCount)))</MaxProcesses>
+    </CustomBuild>
+  </ItemDefinitionGroup>
+</Project>

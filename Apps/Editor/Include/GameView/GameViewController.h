@@ -54,7 +54,9 @@ class GameViewController
   public:
     // The view rebuilds its HUD host when `notifications` reports a project switch, so the host
     // resolves its font through the new project's mounts. Null notifications: the host is kept.
+    // Movie recordings of the view encode as jobs on `videoEncodeChannel`, which must outlive the view.
     GameViewController(Engine::Renderer::RenderServices* renderServices,
+                       JobSystem::JobChannel& videoEncodeChannel,
                        Editor::EditorChangeNotifications* notifications);
     ~GameViewController();
 

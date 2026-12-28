@@ -252,7 +252,7 @@ struct SplineExtrude
     // answer off Profile and WidthMode, so dropping a road recipe on a spline
     // grades and claims the ground without anyone opening the terrain effects at
     // all. See ResolveGroundAuthority below.
-    // @ge-tooltip What the extrude does to the terrain under it. Auto reads it from the cross-section. A path grades the terrain to its heights. A road grades and owns its ground, so other routes stop at its edge; it also clears its grass and paints the ground Dirt. A filled water region leaves the terrain alone. Owns or Grades adds its terrain effects to this entity, and you can tune their fields. None removes only the effects that this field added, and you can undo it. While the extrude grades, a Flatten or Ground Claim that you delete comes back.
+    // @ge-tooltip What the extrude does to the terrain under it. Auto reads it from the cross-section. A path grades the terrain to its heights. A road grades and owns its ground, so other routes stop at its edge; it also clears its grass and paints the ground Dirt. A filled water region leaves the terrain alone. Owns or Grades adds its terrain effects to this entity, and you can tune their fields. None removes only the effects that this field added, and you can undo it. You cannot remove a Flatten or Ground Claim that this field added while the extrude grades; switch it off with the dot in the header instead.
     SplineGroundAuthority GroundAuthority = SplineGroundAuthority::Auto;
 
     // @ge-tooltip The generated surface casts shadows.

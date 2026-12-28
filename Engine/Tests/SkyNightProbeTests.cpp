@@ -5,9 +5,10 @@
 //      radiance at any drawn size (the illuminance over the real moon's solid angle), so the art's moon
 //      drawn at the real moon's size gives the moonlight back. It is lit on the side that faces the
 //      sun, over the share of its face the phase angle says, and its night side shows earthshine from
-//      the Earth's phase, neutral to bluish. The probe samples the real moon texture, so the
-//      normalisation and the lit share are checked against the art that ships (the art's moon covers
-//      0.889 of the drawn radius).
+//      the Earth's phase, neutral to bluish. On screen each side holds its mean under its own ceiling
+//      over the display key, and the stylistic trim acts after it. The probe samples the real moon
+//      texture, so the normalisation and the lit share are checked against the art that ships (the
+//      art's moon covers 0.889 of the drawn radius).
 //   2. The sky under the disc. The air's in-scatter lies in front of the moon, so the disc does not
 //      hide it; where the disc draws, the sky is the mean of four taps on its rim, weighted by the
 //      disc's cover and the view ray's transmittance. The disc hides the falling stars behind it.
@@ -22,6 +23,7 @@
 
 #include "Components/Rendering/LightPhotometry.h"
 #include "Components/Rendering/SkyEnvironment.h"
+#include "Engine/Rendering/Exposure.h"
 #include "Platform/Shell.h"
 #include "Rendering/Common/Utils.h"
 #include "Rendering/Core/CommandList.h"
@@ -77,6 +79,20 @@ const float kDefaultMoonRadius = 0.026f * Components::SkyEnvironment{}.MoonSize;
 // Earthshine at a full Earth (a new moon) as a fraction of the lit side's radiance
 // (GE_MOON_EARTHSHINE_AT_FULL_EARTH); the Earth's lit fraction scales it.
 constexpr double kEarthshineAtFullEarth = 1.1e-4;
+// The display key and the ceiling on the disc's lit surface on screen (GE_MOON_DISPLAY_KEY, and
+// GE_MOON_DISC_CEILING_STOPS over it), with 1.0 = display white.
+constexpr double kDisplayKey = kAutoExposureMiddleGrey;
+const double kDiscCeiling = kDisplayKey * std::exp2(2.0);
+// How near the tests hold the disc to the ceiling and to its knee, in stops: under half a stop, so a
+// shader ceiling half a stop from kDiscCeiling fails.
+constexpr double kCeilingToleranceStops = 0.25;
+// The exposure a view meters for a dark, moonlit scene, EV100.
+constexpr float kNightEv100 = -1.5f;
+// The shipped full moon's illuminance on the sky's unitless scale.
+const float kShippedFullMoon =
+    Components::LightIntensityToUnitless(Components::kDefaultMoonlightIlluminanceLux, Components::LightUnit::Lux);
+// A texel inside the lit surface: phase mask times the art's alpha, clear of the limb and terminator.
+constexpr double kInsideTheLitSurface = 0.99;
 
 using Vec3 = std::array<double, 3>;
 using Rgb = Vec3;
@@ -233,7 +249,10 @@ class SkyNightProbeTest : public ::testing::Test
         cl->SetPushConstants(pc);
         cl->Dispatch((slots + 63u) / 64u, 1u, 1u);
         cl->End();
-        m_Device->ExecuteCommandLists({cl.get()});
+        // The graphics queue uploads the moon texture: the dispatch on the compute queue waits for it.
+        const IDevice::GpuSyncToken upload = m_Device->LastGraphicsSubmissionToken();
+        EXPECT_TRUE(upload.IsValid());
+        EXPECT_TRUE(m_Device->QueueSubmit(IDevice::QueueType::Compute, {cl.get()}, {{upload.sem, upload.value}}, {}));
         m_Device->WaitForIdle();
 
         std::vector<float> raw(static_cast<size_t>(slots) * 4u);
@@ -249,14 +268,19 @@ class SkyNightProbeTest : public ::testing::Test
         return out;
     }
 
-    // The disc's sums for the sun at `sun` (small-angle: each grid cell spans (2 r / grid)^2 sr).
-    DiscSums Disc(const Vec3& sun, float drawnRadius, float illuminance)
+    // The disc's sums for the sun at `sun` (small-angle: each grid cell spans (2 r / grid)^2 sr), in a
+    // view that applies the exposure `viewExposure` (0: the disc's radiance with no display ceiling),
+    // with the stylistic trim `trimEv` (MoonExposureEV) in stops.
+    DiscSums Disc(const Vec3& sun, float drawnRadius, float illuminance, float viewExposure = 0.0f,
+                  float trimEv = 0.0f)
     {
         ProbePC pc{};
         pc.modeCountRadiusIlluminance[0] = static_cast<float>(kDiscMode);
         pc.modeCountRadiusIlluminance[1] = static_cast<float>(kDiscGrid);
         pc.modeCountRadiusIlluminance[2] = drawnRadius;
         pc.modeCountRadiusIlluminance[3] = illuminance;
+        pc.trimNight[0] = trimEv;
+        pc.trimNight[2] = viewExposure;
         for (int c = 0; c < 3; ++c)
         {
             pc.sunDir[c] = static_cast<float>(sun[c]);
@@ -344,6 +368,168 @@ TEST_F(SkyNightProbeTest, TheDiscHasTheRealMoonsSurfaceBrightnessAtAnyDrawnSize)
         EXPECT_NEAR(delivered[1] / luminance, kDiscColor.g, 0.02 * kDiscColor.g) << "green: the disc's color is the moon's";
         EXPECT_NEAR(delivered[2] / luminance, kDiscColor.b, 0.02 * kDiscColor.b) << "blue: the disc's color is the moon's";
     }
+}
+
+// The shipped full moon in a view exposed for a moonlit night (EV100 -1.5, where the meter puts a dark
+// scene): its lit surface shows at the ceiling, about three quarters of display white, and not some
+// 13 stops over it.
+TEST_F(SkyNightProbeTest, AtANightExposureTheDiscShowsItsSurfaceUnderTheCeiling)
+{
+    const float nightExposure = EvToLinearExposure(kNightEv100);
+    const DiscSums disc = Disc(FullMoonSun(), kDefaultMoonRadius, kShippedFullMoon, nightExposure);
+    double shown = 0.0;
+    double texels = 0.0;
+    for (const Rgba& texel : disc.Texels)
+    {
+        if (texel[3] < kInsideTheLitSurface)
+            continue;
+        shown += Luminance({texel[0], texel[1], texel[2]}) * nightExposure;
+        texels += 1.0;
+    }
+    ASSERT_GT(texels, 0.0) << "no lit texel: the staged art did not load";
+    // The art's albedo pattern averages to 1 over the whole moon and to within a few percent of it
+    // over the texels clear of the limb.
+    EXPECT_LT(shown / texels, 1.05 * kDiscCeiling)
+        << "the lit surface's mean on screen is " << std::log2(shown / texels / kDisplayKey)
+        << " stops over the key";
+    EXPECT_GT(shown / texels, std::exp2(-kCeilingToleranceStops) * kDiscCeiling)
+        << "the ceiling holds the disc toward it, not under it";
+}
+
+// Each side of the disc takes one factor, so the maria and the highlands keep their contrast on the lit
+// side and on the dark side: every texel of a side is the same share of its value with no ceiling.
+TEST_F(SkyNightProbeTest, TheCeilingKeepsTheContrastOfTheMoonsSurface)
+{
+    const Vec3 quarterSun = RotatedToward(kMoon, {0.0, 1.0, 0.0}, 0.5 * std::numbers::pi);
+    const float nightExposure = EvToLinearExposure(kNightEv100);
+    const DiscSums unbounded = Disc(quarterSun, kDefaultMoonRadius, kShippedFullMoon);
+    const DiscSums bounded = Disc(quarterSun, kDefaultMoonRadius, kShippedFullMoon, nightExposure);
+    // A texel off the terminator: the dark side's larger share would move a texel the terminator blends.
+    constexpr double kWhollyLit = 0.9999;
+    double litShare = -1.0;
+    double darkShare = -1.0;
+    for (size_t i = 0; i < unbounded.Texels.size(); ++i)
+    {
+        const double unboundedLuminance = Luminance({unbounded.Texels[i][0], unbounded.Texels[i][1], unbounded.Texels[i][2]});
+        const bool lit = unbounded.Texels[i][3] >= kWhollyLit;
+        const bool dark = unbounded.Texels[i][3] <= 0.0;
+        if (unboundedLuminance <= 0.0 || !(lit || dark))
+            continue;
+        const double texelShare =
+            Luminance({bounded.Texels[i][0], bounded.Texels[i][1], bounded.Texels[i][2]}) / unboundedLuminance;
+        double& share = lit ? litShare : darkShare;
+        if (share < 0.0)
+            share = texelShare;
+        ASSERT_NEAR(texelShare, share, 1e-4 * share)
+            << "texel " << i << " is scaled apart from the rest of its side (" << (lit ? "lit" : "dark") << ")";
+    }
+    ASSERT_GT(litShare, 0.0) << "no lit texel draws: the staged art did not load";
+    ASSERT_GT(darkShare, 0.0) << "no dark texel draws: the staged art did not load";
+    EXPECT_LT(litShare, 1e-3) << "the night exposure is far over the ceiling, so the disc is scaled down";
+}
+
+// At a night exposure the disc is at the ceiling, and MoonExposureEV scales it by its stops in both
+// directions: the trim acts after the ceiling, so it stays the art dial at night.
+TEST_F(SkyNightProbeTest, AtANightExposureMoonExposureScalesTheDiscByItsStops)
+{
+    const float nightExposure = EvToLinearExposure(kNightEv100);
+    const DiscSums atCeiling = Disc(FullMoonSun(), kDefaultMoonRadius, kShippedFullMoon, nightExposure);
+    for (const float trimEv : {-2.0f, 2.0f})
+    {
+        const DiscSums trimmed = Disc(FullMoonSun(), kDefaultMoonRadius, kShippedFullMoon, nightExposure, trimEv);
+        const double expected = std::exp2(trimEv);
+        double drawn = 0.0;
+        for (size_t i = 0; i < atCeiling.Texels.size(); ++i)
+            for (int c = 0; c < 3; ++c)
+            {
+                const double reference = atCeiling.Texels[i][c];
+                if (reference <= 0.0)
+                    continue;
+                drawn += 1.0;
+                ASSERT_NEAR(trimmed.Texels[i][c] / reference, expected, 1e-4 * expected)
+                    << "Moon exposure " << trimEv << ", texel " << i << " channel " << c;
+            }
+        ASSERT_GT(drawn, 0.0) << "no texel draws: the staged art did not load";
+    }
+}
+
+// A thin crescent at a night exposure and at a twilight one: the dark side has its own ceiling, so it
+// shows at 1/32 to 1/8 of the lit side, a faint disc beside the night sky. The real moon's 1e-4 would
+// sit far under that sky. The same texel lit by the mirrored sun gives the lit side.
+TEST_F(SkyNightProbeTest, AtANightExposureACrescentsDarkSideShowsAsAFaintDisc)
+{
+    constexpr double kElongation = 30.0 * std::numbers::pi / 180.0;
+    constexpr float kTwilightEv100 = 3.0f;
+    constexpr double kFaintest = 1.0 / 32.0;
+    constexpr double kBrightest = 1.0 / 8.0;
+    // A crescent whose surface is as bright as the full moon's: the shipped illuminance times the lit share.
+    const float illuminance = static_cast<float>(kShippedFullMoon * 0.5 * (1.0 - std::cos(kElongation)));
+    const Vec3 litSun = RotatedToward(kMoon, {0.0, 1.0, 0.0}, kElongation);
+    const Vec3 darkSun = RotatedToward(kMoon, {0.0, -1.0, 0.0}, kElongation);
+    for (const float ev100 : {kNightEv100, kTwilightEv100})
+    {
+        const float viewExposure = EvToLinearExposure(ev100);
+        const DiscSums lit = Disc(litSun, kDefaultMoonRadius, illuminance, viewExposure);
+        const DiscSums dark = Disc(darkSun, kDefaultMoonRadius, illuminance, viewExposure);
+        int compared = 0;
+        for (size_t i = 0; i < lit.Texels.size(); ++i)
+        {
+            const double litLuminance = Luminance({lit.Texels[i][0], lit.Texels[i][1], lit.Texels[i][2]});
+            if (lit.Texels[i][3] < kInsideTheLitSurface || dark.Texels[i][3] > 0.0 || litLuminance <= 0.0)
+                continue;
+            const double share = Luminance({dark.Texels[i][0], dark.Texels[i][1], dark.Texels[i][2]}) / litLuminance;
+            ASSERT_GE(share, kFaintest) << "EV100 " << ev100 << ", texel " << i << ": the dark side does not show";
+            ASSERT_LE(share, kBrightest) << "EV100 " << ev100 << ", texel " << i << ": the dark side reads as lit";
+            ++compared;
+        }
+        EXPECT_GT(compared, 100) << "EV100 " << ev100 << ": too few texels to compare";
+    }
+}
+
+// At a night exposure the dark side's ceiling acts on its level at a full Earth, so the Earth's phase
+// keeps its share: a quarter's dark side shows at (1 + cos 90) / (1 + cos 30) = 0.536 of a thin
+// crescent's. Both moons have the full moon's surface brightness.
+TEST_F(SkyNightProbeTest, AtANightExposureTheDarkSideKeepsTheEarthsPhase)
+{
+    constexpr std::array<double, 2> kCrescentThenQuarterDegrees = {30.0, 90.0};
+    const float nightExposure = EvToLinearExposure(kNightEv100);
+    const Vec3 nadir = {0.0, -1.0, 0.0};
+    std::array<DiscSums, 2> discs;
+    std::array<double, 2> earthLitFractions{};
+    for (size_t k = 0; k < discs.size(); ++k)
+    {
+        const double elongation = kCrescentThenQuarterDegrees[k] * std::numbers::pi / 180.0;
+        const float illuminance = static_cast<float>(kShippedFullMoon * 0.5 * (1.0 - std::cos(elongation)));
+        discs[k] = Disc(RotatedToward(kMoon, nadir, elongation), kDefaultMoonRadius, illuminance, nightExposure);
+        earthLitFractions[k] = 0.5 * (1.0 + std::cos(elongation));
+    }
+    const double expected = earthLitFractions[1] / earthLitFractions[0];
+    const DiscSums& crescent = discs[0];
+    const DiscSums& quarter = discs[1];
+    int compared = 0;
+    for (size_t i = 0; i < crescent.Texels.size(); ++i)
+    {
+        const double crescentLuminance = Luminance({crescent.Texels[i][0], crescent.Texels[i][1], crescent.Texels[i][2]});
+        if (crescent.Texels[i][3] > 0.0 || quarter.Texels[i][3] > 0.0 || crescentLuminance <= 0.0)
+            continue;
+        const double ratio = Luminance({quarter.Texels[i][0], quarter.Texels[i][1], quarter.Texels[i][2]}) / crescentLuminance;
+        ASSERT_NEAR(ratio, expected, 1e-3) << "texel " << i << ": the quarter's dark side over the crescent's";
+        ++compared;
+    }
+    EXPECT_GT(compared, 100) << "too few texels dark in both moons to compare";
+}
+
+// A view that shows the lit surface a quarter stop under the knee, which is one stop under the ceiling
+// (a bright dusk exposure), draws the disc as it is: the ceiling acts only near it.
+TEST_F(SkyNightProbeTest, UnderTheCeilingTheDiscIsUnchanged)
+{
+    const double litMean = kShippedFullMoon / (std::numbers::pi * kRealMoonRadius * kRealMoonRadius);
+    const float duskExposure = static_cast<float>(0.5 * std::exp2(-kCeilingToleranceStops) * kDiscCeiling / litMean);
+    const DiscSums unbounded = Disc(FullMoonSun(), kDefaultMoonRadius, kShippedFullMoon);
+    const DiscSums shown = Disc(FullMoonSun(), kDefaultMoonRadius, kShippedFullMoon, duskExposure);
+    for (size_t i = 0; i < unbounded.Texels.size(); ++i)
+        for (int c = 0; c < 3; ++c)
+            ASSERT_EQ(shown.Texels[i][c], unbounded.Texels[i][c]) << "texel " << i << " channel " << c;
 }
 
 // A quarter moon is lit on the side that faces the sun, wherever the sun is around it: the lit

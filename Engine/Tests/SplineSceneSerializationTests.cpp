@@ -89,7 +89,7 @@ class SplineSceneSerialization : public testing::Test
 
     ECS::EntityHandle Attach(ECS::World& world, Handle handle)
     {
-        Components::SceneEntityTag tag{"curve"};
+        const Components::SceneEntityTag tag = Components::MakeSceneEntityTag("curve");
         Components::SplineComponent component;
         component.SplineDataIndex = handle.Index();
         component.SplineDataGeneration = handle.Generation();
@@ -253,6 +253,7 @@ TEST_F(SplineSceneSerialization, SaveIsPortableAndReloadOwnsIndependentGeometry)
     for (int i = 0; i < 7; ++i)
         protectedHandles.push_back(Create(100.f + i));
     ECS::World loaded;
+    SplineECS::SplineService::RegisterWorldHooks(loaded);
     ASSERT_TRUE(Load(loaded, path));
     const auto entity = Find(loaded);
     ASSERT_TRUE(entity.IsValid());
@@ -278,6 +279,22 @@ TEST_F(SplineSceneSerialization, SaveIsPortableAndReloadOwnsIndependentGeometry)
     EXPECT_EQ(Portable(original, originalEntity), expected);
     for (const auto handle : protectedHandles)
         EXPECT_TRUE(service.IsValid(handle));
+}
+
+// A load closes the scene that the world has, and the points of that scene go with it.
+TEST_F(SplineSceneSerialization, TenLoadsOfASceneKeepThePointsOfOne)
+{
+    const std::filesystem::path path = directory / "Reload.scene";
+    ASSERT_TRUE(Write(path, "Spline.type = 2\nSpline.pointCount = 2\nSpline.point1.position = (4, 5, 6)\n"));
+    ECS::World world;
+    SplineECS::SplineService::RegisterWorldHooks(world);
+    const uint32 before = SplineECS::SplineService::Get().GetActiveSplineCount();
+    for (int i = 0; i < 10; ++i)
+        ASSERT_TRUE(Load(world, path));
+    EXPECT_EQ(SplineECS::SplineService::Get().GetActiveSplineCount(), before + 1);
+    const Spline::SplineData* data = LoadedSpline(world);
+    ASSERT_NE(data, nullptr);
+    ExpectPosition(*data, 1, 4, 5, 6);
 }
 
 // A wall's corner is derived from its spline's type whenever the component is
@@ -428,12 +445,12 @@ TEST_F(SplineSceneSerialization, ServiceHandleWordsAreTransientInReflection)
 TEST_F(SplineSceneSerialization, NetworkMemberAndOverridesRoundTripWithTheirPartner)
 {
     ECS::World original;
-    const auto square = original.Create(Components::SceneEntityTag{"square"},
+    const auto square = original.Create(Components::MakeSceneEntityTag("square"),
         Components::SplineNetworkMember{Components::SplineNetworkMemberKind::Area}).GetHandle();
     Components::SplineNetworkOverrides overrides;
     overrides.Records[0] = {square, 12.5f, 40.25f, Components::SplineNodeRule::AtGrade};
     overrides.Records[3] = {square, 0.0f, 7.75f, Components::SplineNodeRule::Attach};
-    original.Create(Components::SceneEntityTag{"lane"},
+    original.Create(Components::MakeSceneEntityTag("lane"),
         Components::SplineNetworkMember{Components::SplineNetworkMemberKind::Road}, overrides);
     const auto path = directory / "network.scene";
     ASSERT_TRUE(Scene::WriteSceneFile(original, path));
@@ -442,7 +459,7 @@ TEST_F(SplineSceneSerialization, NetworkMemberAndOverridesRoundTripWithTheirPart
     EXPECT_NE(saved.find("SplineNetworkOverrides."), std::string::npos) << saved;
 
     ECS::World loaded;
-    loaded.Create(Components::SceneEntityTag{"padding"});
+    loaded.Create(Components::MakeSceneEntityTag("padding"));
     ASSERT_TRUE(Load(loaded, path));
     const auto loadedSquare = Find(loaded, "square");
     const auto loadedLane = Find(loaded, "lane");
@@ -476,8 +493,8 @@ TEST_F(SplineSceneSerialization, NetworkMemberAndOverridesRoundTripWithTheirPart
 TEST_F(SplineSceneSerialization, PavingRoundTripsItsFieldsAndMembers)
 {
     ECS::World original;
-    const auto bed = original.Create(Components::SceneEntityTag{"bed"}).GetHandle();
-    const auto lane = original.Create(Components::SceneEntityTag{"lane"},
+    const auto bed = original.Create(Components::MakeSceneEntityTag("bed")).GetHandle();
+    const auto lane = original.Create(Components::MakeSceneEntityTag("lane"),
         Components::SplineNetworkMember{Components::SplineNetworkMemberKind::Road}).GetHandle();
     Components::SplinePaving paved;
     paved.MemberCount = 2;
@@ -496,7 +513,7 @@ TEST_F(SplineSceneSerialization, PavingRoundTripsItsFieldsAndMembers)
     paved.ConformTarget = Components::SplineConformTarget::Scene;
     paved.GroundAuthority = Components::SplineGroundAuthority::None;
     paved.CastShadows = false;
-    original.Create(Components::SceneEntityTag{"square"},
+    original.Create(Components::MakeSceneEntityTag("square"),
         Components::SplineNetworkMember{Components::SplineNetworkMemberKind::Area}, paved);
     const auto path = directory / "paved.scene";
     ASSERT_TRUE(Scene::WriteSceneFile(original, path));
@@ -504,7 +521,7 @@ TEST_F(SplineSceneSerialization, PavingRoundTripsItsFieldsAndMembers)
     EXPECT_NE(saved.find("SplinePaving."), std::string::npos) << saved;
 
     ECS::World loaded;
-    loaded.Create(Components::SceneEntityTag{"padding"});
+    loaded.Create(Components::MakeSceneEntityTag("padding"));
     ASSERT_TRUE(Load(loaded, path));
     const auto loadedSquare = Find(loaded, "square");
     ASSERT_TRUE(loadedSquare.IsValid());
@@ -704,17 +721,25 @@ TEST_F(SplineSceneSerialization, ACountLineAboveThePointLimitStopsTheReadOfTheFi
     ExpectTheReadStopsAt(path, path, 5);
 }
 
-// A prefab file that the scene places, with a count above the limit, stops the read of the scene: the
-// error names the prefab file and its count line.
-TEST_F(SplineSceneSerialization, APrefabSourceAboveThePointLimitStopsTheReadOfTheScene)
+// A prefab file with a count above the limit does not load: the scene that places it opens without the parts, and the
+// load report names the prefab file and its count line.
+TEST_F(SplineSceneSerialization, APrefabSourceAboveThePointLimitLeavesTheInstanceWithoutParts)
 {
-    const auto prefab = directory / "long-curve.prefab";
-    ASSERT_TRUE(WriteText(prefab, "[prefab version=1]\n[entity id=\"root\"]\nSpline.type = 2\n"
-                                  "Spline.pointCount = 932068\n"));
+    ASSERT_TRUE(WriteText(directory / "long-curve.prefab", "[prefab version=1]\n[entity id=\"root\"]\nSpline.type = 2\n"
+                                                           "Spline.pointCount = 932068\n"));
     const auto path = directory / "places-long-curve.scene";
     ASSERT_TRUE(WriteText(path, "[scene name=\"Spline prefab\" version=1]\n"
                                 "[resource id=\"p\" path=\"long-curve.prefab\"]\n[prefab id=\"crate\" source=\"p\"]\n"));
-    ExpectTheReadStopsAt(path, prefab, 4);
+    ECS::World world;
+    const Scene::SceneInstantiateResult result = Scene::ReadSceneInto(world, path, {.ProjectRoot = directory});
+    ASSERT_TRUE(result) << result.Error->message;
+    EXPECT_EQ(LoadedSpline(world), nullptr);
+    ASSERT_EQ(result.Degradation.skips.size(), 1u);
+    const Scene::SceneDegradation::Skip& row = result.Degradation.skips.front();
+    EXPECT_EQ(row.file, path);
+    EXPECT_EQ(row.line, 3);
+    EXPECT_NE(row.message.find(": long-curve.prefab:4: "), std::string::npos) << row.message;
+    EXPECT_NE(row.message.find("Split the curve into two or more spline entities"), std::string::npos) << row.message;
 }
 
 // A changed field of a prefab instance that sets a count above the limit stops the read of the scene.

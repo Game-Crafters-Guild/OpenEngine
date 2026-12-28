@@ -5,6 +5,8 @@
 
 #include "Components/Rendering/PostProcessEffects/HeightFogEffect.h"
 #include "Components/Rendering/PostProcessEffects/HeightFogEffectPresets.h"
+#include "Components/Rendering/SkyEnvironment.h"
+#include "Components/Rendering/SkySunIlluminance.h"
 #include "Editor/Entities/EditorECSHelpers.h"
 
 #include "Inspectors/InspectorComponent/InspectorFogColorRow.h"
@@ -34,6 +36,7 @@ using Components::HeightFogColorMode;
 using Components::HeightFogGradientMode;
 using Components::HeightFogLayerMode;
 using Components::HeightFogPreset;
+using InspectorUI::FogColorKind;
 
 static constexpr EnumEntry<HeightFogPreset> kHeightFogPresets[] = {
     {HeightFogPreset::Custom, "Custom"},
@@ -99,6 +102,14 @@ void AddIndexedFloatRow(
             mutate(u, std::clamp(v, minValue, maxValue));
         },
         dragStep, tooltip, {}, minValue, maxValue);
+}
+
+// The rendered sky advances its hour by itself. A script that moves the sun is not seen here.
+bool DoesSunMove(ECS::World& world)
+{
+    const ECS::EntityHandle sky = Components::SkySunIlluminance::RenderedSky(world);
+    const auto* environment = sky.IsValid() ? world.GetComponent<Components::SkyEnvironment>(sky) : nullptr;
+    return environment && environment->AnimateTimeOfDay;
 }
 
 } // namespace
@@ -177,9 +188,9 @@ void RegisterHeightFogEffectInspector()
 
         AddComponentFloatRowWithDrag<HF>(ctx.Parent, "Smooth Length", effect->SmoothLength, w, e, n,
             undo, "Change Height Fog Smooth Length",
-            [](HF& u, float v) { u.SmoothLength = std::max(v, 0.0001f); u.Preset = HeightFogPreset::Custom; },
-            1.0f, "Near-camera fade-in distance.",
-            {}, 0.0001f, 10000.0f);
+            [](HF& u, float v) { u.SmoothLength = std::max(v, 0.0f); u.Preset = HeightFogPreset::Custom; },
+            1.0f, "Meters over which the fog fades in after Min Distance. 0 starts it at full strength.",
+            {}, 0.0f, 10000.0f);
 
         AddComponentFloatRowWithDrag<HF>(ctx.Parent, "Max Distance", effect->MaxDistance, w, e, n,
             undo, "Change Height Fog Max Distance",
@@ -260,10 +271,11 @@ void RegisterHeightFogEffectInspector()
             effect->ColorMode,
             "Fixed Color uses the colors below. Sky Horizon takes the sky's color at the horizon, so the "
             "haze follows the time of day.");
-        colorModeField->SetOnValueChanged([w, e, n, undo](HeightFogColorMode mode) {
+        const auto setColorMode = [w, e, n, undo](HeightFogColorMode mode) {
             CommitComponentWithUndo<HF>(w, e, n, undo, "Change Height Fog Color Mode",
                 [mode](HF& u) { u.ColorMode = mode; u.Preset = HeightFogPreset::Custom; });
-        });
+        };
+        colorModeField->SetOnValueChanged(setColorMode);
 
         // The sky's horizon radiance already carries the sun's scattering, so the sky mode has no
         // fixed colors and no sun in-scatter to author; a line says where the color comes from.
@@ -275,8 +287,20 @@ void RegisterHeightFogEffectInspector()
         }
         else
         {
-            InspectorUI::InspectorFogColorRow<HF, &HF::Emissive>::Add(
-                ctx.Parent, "Emissive", "Base fog color", ctx,
+            // The Time Of Day looks carry a color for each part of the day, so a fixed color follows the sun with them.
+            if (!effect->UseTimeOfDay && DoesSunMove(*w))
+            {
+                EditorUI::InspectorNotice* notice = InspectorUI::AddNotice(ctx.Parent,
+                    "The sun moves in this scene and a fixed color does not follow it: a fog that fits noon glows at "
+                    "night. Sky Horizon takes the sky's color at each hour.",
+                    EditorUI::InspectorNotice::Kind::Warning);
+                notice->SetAction("Use Sky Horizon", "Set Color Mode to Sky Horizon",
+                    [setColorMode] { setColorMode(HeightFogColorMode::SkyHorizon); });
+            }
+
+            InspectorUI::InspectorFogColorRow<HF, &HF::Emissive, FogColorKind::Light>::Add(
+                ctx.Parent, "Emissive",
+                "The light of the fog where it is opaque: 1.0 is 203 nits. The horizon of a clear day has thousands.", ctx,
                 {0.48f, 0.54f, 0.60f}, "Change Height Fog Emissive");
 
             auto* gradientField = InspectorUI::AddEnumRow(ctx.Parent, "Gradient Mode", kHeightFogGradientModes, effect->GradientMode,
@@ -292,12 +316,12 @@ void RegisterHeightFogEffectInspector()
                 0.05f, "Blend weight between low and high fog colors.",
                 {}, 0.0f, 1.0f);
 
-            InspectorUI::InspectorFogColorRow<HF, &HF::GradientLowColor>::Add(
-                ctx.Parent, "Gradient Low", "Near / low fog tint", ctx,
+            InspectorUI::InspectorFogColorRow<HF, &HF::GradientLowColor, FogColorKind::Light>::Add(
+                ctx.Parent, "Gradient Low", "The light of the near or low fog: 1.0 is 203 nits.", ctx,
                 {0.48f, 0.54f, 0.60f}, "Change Height Fog Gradient Low");
 
-            InspectorUI::InspectorFogColorRow<HF, &HF::GradientHighColor>::Add(
-                ctx.Parent, "Gradient High", "Far / high fog tint", ctx,
+            InspectorUI::InspectorFogColorRow<HF, &HF::GradientHighColor, FogColorKind::Light>::Add(
+                ctx.Parent, "Gradient High", "The light of the far or high fog: 1.0 is 203 nits.", ctx,
                 {0.72f, 0.78f, 0.85f}, "Change Height Fog Gradient High");
 
             InspectorUI::AddTextBlock(ctx.Parent, "Directional Light", "inspector-section-subheader");

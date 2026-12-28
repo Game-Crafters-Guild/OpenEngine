@@ -289,23 +289,19 @@ void UIManager::Update(float deltaTime, bool interactive)
     {
         m_DefaultFontAtlasAttempted = true;
         std::vector<uint8_t> fontBytes;
-        auto tryLoad = [&](const char* p)
+        auto tryLoad = [&](const std::filesystem::path& p)
         {
             if (fontBytes.empty())
                 fontBytes = Utils::ReadFile(p);
         };
 
-        {
-            const std::string stagedFont =
-                (ApplicationPaths::GetInstallAssetsRoot() / "Fonts" / "Roboto-Regular.ttf").string();
-            tryLoad(stagedFont.c_str());
-        }
+        tryLoad(ApplicationPaths::GetInstallAssetsRoot() / "Fonts" / "Roboto-Regular.ttf");
 #if !defined(__APPLE__)
         if (fontBytes.empty())
         {
             Platform::SystemFontFile sf;
             if (Platform::TryResolveSystemFontFile("sans-serif", 400, Platform::SystemFontStyle::Normal, sf))
-                tryLoad(sf.path.string().c_str());
+                tryLoad(sf.path);
         }
 #endif
         if (!fontBytes.empty())
@@ -417,48 +413,41 @@ void UIManager::Update(float deltaTime, bool interactive)
             m_Hovered = nullptr;
             m_HoveredInstanceId = 0;
             m_MouseCaptured = false;
-            m_CaptureElement = nullptr;
             m_CaptureInstanceId = 0;
             m_CaptureId.clear();
         }
-        else if (const uint64_t recoveryTreeGen = m_TreeStructureGeneration.load(std::memory_order_relaxed);
-                 recoveryTreeGen != m_HoverRecoveryTreeGen)
+        else
         {
-            // Instance-id resolution is an O(tree) walk. Cached pointers can
-            // only go stale through a structural change (child add/remove,
-            // Mount target swap), and every structural change bumps
-            // m_TreeStructureGeneration — so the walk is skipped while the
-            // generation holds still.
-            m_HoverRecoveryTreeGen = recoveryTreeGen;
-            if (m_HoveredInstanceId != 0)
+            if (const uint64_t recoveryTreeGen = m_TreeStructureGeneration.load(std::memory_order_relaxed);
+                recoveryTreeGen != m_HoverRecoveryTreeGen)
             {
-                UIElement* h = FindElementByInstanceId(m_HoveredInstanceId);
-                if (h)
+                // FindElementByInstanceId probes m_ElementsByInstanceId and walks ancestors
+                // to the root. Skip hover recovery while m_TreeStructureGeneration holds still.
+                m_HoverRecoveryTreeGen = recoveryTreeGen;
+                if (m_HoveredInstanceId != 0)
                 {
-                    m_Hovered = h;
+                    UIElement* h = FindElementByInstanceId(m_HoveredInstanceId);
+                    if (h)
+                    {
+                        m_Hovered = h;
+                    }
+                    else
+                    {
+                        m_Hovered = nullptr;
+                        m_HoveredInstanceId = 0;
+                    }
                 }
                 else
                 {
                     m_Hovered = nullptr;
-                    m_HoveredInstanceId = 0;
                 }
-            }
-            else
-            {
-                m_Hovered = nullptr;
             }
 
-            if (m_MouseCaptured)
+            if (m_MouseCaptured && !ResolveCaptureHolder())
             {
-                if (UIElement* cap = FindElementByInstanceId(m_CaptureInstanceId))
-                    m_CaptureElement = cap;
-                else
-                {
-                    m_MouseCaptured = false;
-                    m_CaptureElement = nullptr;
-                    m_CaptureInstanceId = 0;
-                    m_CaptureId.clear();
-                }
+                m_MouseCaptured = false;
+                m_CaptureInstanceId = 0;
+                m_CaptureId.clear();
             }
         }
     }
@@ -831,11 +820,6 @@ void UIManager::Update(float deltaTime, bool interactive)
     // Use a recursive lambda (Y-combinator style) instead.
 
     // Containers needed by UpdateContext and layout helper methods, on the frame's scope.
-    //
-    // Stage 7 step 7.1/7.2: nodeIndexByYG / nodeIndexByElement /
-    // nodesByInstanceId all removed. The first two were write-only;
-    // virtualization drain (the only nodesByInstanceId reader) now resolves
-    // via UIManager::FindElementByInstanceId (tree walk).
     std::pmr::vector<ScrollView*> scrollViews{frameScratch};
     std::pmr::vector<LayoutOverridePatchRec> layoutOverrideNodes{frameScratch};
 
@@ -1046,6 +1030,11 @@ void UIManager::Update(float deltaTime, bool interactive)
     if (m_StyleAnalysisGeneration != m_StylesheetContentGeneration || m_StyleAnalysisSheetHash != analysisSheetHash)
         RefreshDynamicStyleAnalysis(analysisSheets, analysisSheetHash);
 
+    // The cascade above resolved this update's style changes: a focused element that is now disabled
+    // or hidden loses focus (TakesKeyboardInput), and NotifyFocusChange sends its FocusOut.
+    if (const UIElement* focused = FindFocusedElement(); focused && !TakesKeyboardInput(*focused))
+        m_FocusId.clear();
+    m_FocusSetBeforeCascade = false;
     NotifyFocusChange();
 
     ctx.focusIdForYoga = m_FocusId;
@@ -1103,7 +1092,6 @@ void UIManager::Update(float deltaTime, bool interactive)
         // rebuild on every idle frame; safe to tighten later by having
         // those setters bump a focus-dirty flag.
         const bool canSkipFocusOrder =
-            m_IndicesAndClipsSkipEnabled &&  // reused as master skip knob
             structureUnchangedSinceLastBuild &&
             !needInitialLayoutSolve &&
             m_FocusOrderPrimed;
@@ -1160,7 +1148,6 @@ void UIManager::Update(float deltaTime, bool interactive)
         m_Hovered = nullptr;
         m_HoveredInstanceId = 0;
         m_MouseCaptured = false;
-        m_CaptureElement = nullptr;
         m_CaptureInstanceId = 0;
         m_CaptureId.clear();
 
@@ -1200,54 +1187,7 @@ void UIManager::Update(float deltaTime, bool interactive)
         // Rebuild tab focus order and hovered element using the rebuilt tree.
         {
             GE_CPU_PROFILE_SCOPE("UIManager.Update.RebuildFocusOrder");
-            m_FocusOrder.clear();
-            struct FocusCandidate
-            {
-                std::string id;
-                int tabIndex;
-                size_t domOrder;
-            };
-            Memory::ScratchScope focusScratch;
-            std::pmr::vector<FocusCandidate> focusCandidatesRebuild{&focusScratch.Resource()};
-            // Tree walk (skipping display:none subtrees) collects focus
-            // candidates in DFS order — domOrder mirrors the legacy
-            // m_Nodes index for stable-sort ties.
-            size_t domOrder = 0;
-            auto walk = [&](auto& self, UIElement* el) -> void {
-                if (!el) return;
-                const ResolvedStyle& rs = el->GetResolvedStyle();
-                if (rs.Layout.DisplayMode == DisplayMode::None)
-                    return;
-                if (!el->IsEnabled())
-                    return;  // disabled: the element and its contents leave the tab order
-                if (rs.Visual.Visible && el->IsFocusable())
-                {
-                    int tabIndex = el->GetTabIndex();
-                    if (tabIndex >= 0)
-                    {
-                        std::string id = el->GetId();
-                        if (id.empty())
-                            id = EnsureElementId(el);
-                        focusCandidatesRebuild.push_back({id, tabIndex, domOrder});
-                    }
-                }
-                ++domOrder;
-                for (const auto& ch : el->GetChildren())
-                    self(self, ch.get());
-                if (el->Kind() == UIElementKind::Mount)
-                    if (UIElement* tgt = static_cast<Mount*>(el)->GetTarget())
-                        self(self, tgt);
-            };
-            walk(walk, rootEl);
-            std::stable_sort(focusCandidatesRebuild.begin(), focusCandidatesRebuild.end(), [](const FocusCandidate& a, const FocusCandidate& b)
-                             {
-                                 const auto rankA = (a.tabIndex > 0) ? 0 : 1;
-                                 const auto rankB = (b.tabIndex > 0) ? 0 : 1;
-                                 if (rankA != rankB) return rankA < rankB;
-                                 if (rankA == 0 && a.tabIndex != b.tabIndex) return a.tabIndex < b.tabIndex;
-                                 return a.domOrder < b.domOrder; });
-            for (const auto& c : focusCandidatesRebuild)
-                m_FocusOrder.push_back(c.id);
+            BuildFocusOrder(ctx);
         }
 
         // Stage 7 step 7.2: RebuildNodeIndices retired. The post-rebuild
@@ -1916,8 +1856,6 @@ void UIManager::UpdateTooltipAndCursor(bool interactive)
             if (UIElement* root = GetRootElement())
                 m_TooltipOverlay->Update(root, m_MouseDown ? nullptr : m_Hovered, m_MouseX, m_MouseY, m_Time);
         }
-        if (m_TooltipOverlay->ConsumeArrowChange())
-            MarkPrimitivesNeedRegen(PrimitiveRegenCause::TooltipArrow);
     }
     else if (m_TooltipOverlay)
     {
@@ -2069,7 +2007,6 @@ bool UIManager::RebuildPendingDockspaces()
     m_Hovered = nullptr;
     m_HoveredInstanceId = 0;
     m_MouseCaptured = false;
-    m_CaptureElement = nullptr;
     m_CaptureInstanceId = 0;
     m_CaptureId.clear();
     return true;

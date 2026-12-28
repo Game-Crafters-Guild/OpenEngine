@@ -34,7 +34,7 @@ void TurnAgent(const Components::WorldTransform* parentWorld, Mathematics::Radia
                Components::WorldTransform& worldTransform)
 {
     const Mathematics::Quaternion facing = Mathematics::Quaternion::FromAxisAngle(Mathematics::Vector3{0.0f, 1.0f, 0.0f}, yaw);
-    const glm::quat& turn = (parentWorld ? WorldRotation(*parentWorld).Conjugated() * facing : facing).GetGLM();
+    const glm::quat turn = (parentWorld ? WorldRotation(*parentWorld).Conjugated() * facing : facing).GetGLM();
     transform.Rotate(turn.x, turn.y, turn.z, turn.w);
     if (!parentWorld)
     {
@@ -53,7 +53,7 @@ void TurnAgent(const Components::WorldTransform* parentWorld, Mathematics::Radia
 // Changed<WorldTransform> consumer.
 void NavigationPoseBlendSystem::Update(ECS::World& world, float32 /*deltaTime*/)
 {
-    const float32 alpha = world.GetSimulationClock().GetAlpha();
+    const float32 alpha = world.IsHeadless() ? 1.0f : world.GetSimulationClock().GetAlpha();
     m_Poses.clear();
     world.Query<ECS::Read<Components::NavigationAgentState>, ECS::Optional<Components::Transform>,
                 ECS::Read<Components::WorldTransform>>()
@@ -63,8 +63,13 @@ void NavigationPoseBlendSystem::Update(ECS::World& world, float32 /*deltaTime*/)
             if (!state.HasStepPosition || FindOutsideMove(world, entity, state, transform, worldTransform))
                 return;
             const Mathematics::WorldPosition pose =
-                Mathematics::WorldPosition::Lerp(state.PreviousStepPosition, state.StepPosition, alpha);
-            const Mathematics::Radians yaw = Mathematics::LerpAngle(state.PreviousStepYaw, state.StepYaw, alpha);
+                (alpha >= 1.0f)
+                    ? state.StepPosition
+                    : Mathematics::WorldPosition::Lerp(state.PreviousStepPosition, state.StepPosition, alpha);
+            const Mathematics::Radians yaw =
+                (alpha >= 1.0f)
+                    ? state.StepYaw
+                    : Mathematics::LerpAngle(state.PreviousStepYaw, state.StepYaw, alpha);
             const bool turns = yaw != state.DrawnYaw && !FindOutsideTurn(world, entity, state, transform, worldTransform);
             if (turns || pose != worldTransform.Position)
                 m_Poses.push_back({entity, pose, yaw, turns});

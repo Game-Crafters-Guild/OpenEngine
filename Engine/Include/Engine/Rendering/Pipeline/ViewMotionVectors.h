@@ -9,6 +9,7 @@
 #include <array>
 #include <compare>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace GameEngine::Rendering
@@ -25,6 +26,13 @@ namespace GameEngine::Engine::Renderer::Pipeline
 // (Shaders/Includes/motion_vector_payload.glsl) and taa_resolve.comp's
 // kMVSentinel; whichever owner clears the target clears to this.
 inline constexpr float kMotionVectorSentinelDelta = 100.0f;
+
+// The format of the motion target that both lanes write.
+inline constexpr Rendering::TextureFormat kMotionVectorFormat = Rendering::TextureFormat::R16G16B16A16_FLOAT;
+
+// The formats the deforming-motion pass records with: the motion target and the view depth, one
+// sample. None for a depth whose format the caller does not know.
+std::optional<Rendering::PipelineFormatKey> DeformationMotionFormatKey(Rendering::TextureFormat depthFormat);
 
 // Shared by SSR and TAA. The first consumer records the movers pass and
 // publishes the texture; subsequent consumers reuse the same frame resource.

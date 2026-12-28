@@ -9,9 +9,17 @@ A planet's center is the position of its entity: move the entity, and the planet
 
 ## Where the sculpt is saved
 
-The sculpt is a planet height layer: a page store file with the `.gepage` extension. The first save of the scene writes it into the folder `<scene name>_Zones` next to the scene file, and each later save writes the same file again. The Terrain's **Height Layer** row, in Terrain Settings, shows the file. The scene stores a reference to it, so keep the file with the scene in version control.
+The sculpt is a planet height layer: a page store file with the `.gepage` extension. The first save of the scene writes it into the folder `<scene name>_Zones` next to the scene file, and each later save writes the same file again. The Terrain's **Height Layer** row, in Terrain Settings, shows the file. The scene stores a reference to it, so keep the file with the scene in version control. A planet that came with a subscene keeps the sculpt file that its own scene names, and the save writes that file after the scene file. If that file cannot be written, the editor says so, and the planet keeps its unsaved strokes until the next save. When a scene has one subscene more than once, the copies share one sculpt file: after a save, each copy shows the saved sculpt.
 
-A planet that has no sculpt has no file. When you remove every change with undo and save, the save deletes the file.
+A planet in a prefab instance shows the sculpt of the prefab. The first save after a stroke on it gives that instance a sculpt file of its own, in the folder `<scene name>_Zones`, so the prefab and its other instances keep their sculpt. The scene stores the new reference as an override of that instance. **Revert** on that override gives the instance the sculpt of the prefab back.
+
+A planet that has no sculpt has no file. When you remove every change and save, the save deletes the file in the scene's `<scene name>_Zones` folder. A file outside that folder can be the sculpt of other scenes too, so the save keeps it and only this scene stops naming it. An undo of that change names the file again; a new stroke saves into a new file in the scene's `<scene name>_Zones` folder. While the scene names a file outside its `<scene name>_Zones` folder, a stroke and a save change the sculpt of every scene that names that file. The Log panel names these scenes when the sculpt gets its first unsaved stroke. A sculpt file that a prefab names is the exception: a stroke and a save give the planet a file of its own.
+
+**Reset Terrain values**, in the menu of the Terrain's header, gives the Terrain the values that it had when the Inspector first showed it. The saved sculpt stays. The material library stays too when the Terrain had none at that time; otherwise the library of that time comes back.
+
+A paste of Terrain values from another planet also keeps the sculpt, and takes the material library of the other planet when that one has a library. A Terrain that you paste as a new component starts without a sculpt, except when you move a planet to another object of the same scene: copy the Terrain and the Planet Relief together, remove both, and paste them there. Save the scene first, because strokes that no save wrote do not move. To copy the sculpt too, duplicate the planet.
+
+When a Terrain changes from Spherical to Planar, by the **Domain** row or by a reset, the scene still names the saved sculpt: change **Domain** back to Spherical, and the sculpt shows again. After a reset, set **Planet Radius** back too: a sculpt shows only in its range of radii.
 
 ## Planet Radius
 

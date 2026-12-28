@@ -1,10 +1,12 @@
 #pragma once
 
+#include "AssetCore/GUID.h"
 #include "ECS/ECS.h" // EntityHandle by value
 
-#include <cstdint>
 #include <filesystem>
+#include <span>
 #include <string>
+#include <vector>
 
 namespace GameEngine
 {
@@ -40,11 +42,25 @@ bool MintTerrainMaterialLibraryFor(ECS::World& world, ECS::EntityHandle entity,
                                    const std::string& baseName, AssetManager& assets,
                                    UndoRedoService* undo);
 
+// A library that MintMissingTerrainMaterialLibraries made and bound.
+struct MintedTerrainMaterialLibrary
+{
+    ECS::EntityHandle Entity;   // the terrain that binds it
+    GUID Guid;                  // its reference
+    std::filesystem::path File; // the new file
+};
+
 // Mint for every terrain in the world that binds no library, writing beside `scenePath`. Returns
-// how many terrains were migrated. Called from the scene save so an unmigrated scene gains its
-// libraries on first save, per the migration plan; a terrain that already binds one is untouched.
-std::uint32_t MintMissingTerrainMaterialLibraries(ECS::World& world,
-                                                  const std::filesystem::path& scenePath,
-                                                  AssetManager& assets);
+// the libraries it made. Called from the scene save so an unmigrated scene gains its
+// libraries on first save, per the migration plan; a terrain that already binds one is untouched. The terrain of a
+// subscene gets its library when its own scene is saved.
+std::vector<MintedTerrainMaterialLibrary> MintMissingTerrainMaterialLibraries(ECS::World& world,
+                                                                              const std::filesystem::path& scenePath,
+                                                                              AssetManager& assets);
+
+// For a save whose scene file was not written: unbinds each library of `minted` from a terrain that still binds it,
+// and deletes its file.
+void ReturnMintedTerrainMaterialLibraries(ECS::World& world, AssetManager& assets,
+                                          std::span<const MintedTerrainMaterialLibrary> minted);
 
 } // namespace GameEngine::Editor

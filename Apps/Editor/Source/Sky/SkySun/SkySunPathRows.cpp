@@ -111,6 +111,7 @@ struct PreviewInputs
     float SunLux = 0.0f;
     Components::SkyScalarDayKeys KeyTimes{};
     Components::SkyVec3DayKeys SunTint{};
+    Rendering::SkyAerosol Aerosol{};
 
     bool operator==(const PreviewInputs& other) const
     {
@@ -123,7 +124,7 @@ struct PreviewInputs
         };
         return Angles.PoleAltitudeRadians == other.Angles.PoleAltitudeRadians &&
                Angles.DeclinationRadians == other.Angles.DeclinationRadians && SunLux == other.SunLux &&
-               sameKeys(KeyTimes, other.KeyTimes) && sameColors(SunTint, other.SunTint);
+               sameKeys(KeyTimes, other.KeyTimes) && sameColors(SunTint, other.SunTint) && Aerosol == other.Aerosol;
     }
 };
 
@@ -134,6 +135,7 @@ PreviewInputs ReadPreviewInputs(ECS::World& world, const Components::SkyEnvironm
     inputs.SunLux = Components::SkySunIlluminance::ClearSunLux(world, sky);
     inputs.KeyTimes = sky.DayKeyTimesHours;
     inputs.SunTint = sky.SunTintKeys;
+    inputs.Aerosol = Rendering::ResolveSkyAerosol(sky.AerosolPreset, sky.AerosolOpticalDepth);
     return inputs;
 }
 

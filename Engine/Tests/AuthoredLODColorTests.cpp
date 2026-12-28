@@ -1,4 +1,10 @@
 #include "Assets/AuthoredLodImport.h"
+#include "Animation/Skeleton/SkeletonData.h"
+#include "Assets/AssetManager.h"
+#include "ECSModules/Rendering/SkeletonStore.h"
+#include "EngineLogCapture.h"
+#include "GltfTestFiles.h"
+#include "TestTempDir.h"
 #include "Components/Rendering/MeshRenderer.h"
 #include "Assets/HlodMeshMerge.h"
 #include "Assets/MeshLODCache.h"
@@ -15,7 +21,12 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
+#include <format>
+#include <string>
+#include <string_view>
+#include <vector>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -87,6 +98,63 @@ Vector<Mesh> Family() {
 }
 
 Mesh ColouredChain() { return Assemble(0, Family())[0]; }
+
+// A skinned level whose joints and weights tell its level and vertex. `influences` is 4 or 8.
+Mesh SkinnedLevel(const String& name, uint32 count, uint32 level, uint32 influences) {
+    Mesh mesh = Level(name, count, level, false);
+    mesh.Skinned = true;
+    for (uint32 i = 0; i < count; ++i) {
+        const float w = 0.01f * static_cast<float>(level * 10u + i);
+        mesh.Joints0.insert(mesh.Joints0.end(), {static_cast<uint16>(100u * level + i), 1u, 2u, 3u});
+        mesh.Weights0.insert(mesh.Weights0.end(), {0.5f - w, 0.25f, 0.125f, 0.125f});
+        if (influences == 8u) {
+            mesh.Joints1.insert(mesh.Joints1.end(), {static_cast<uint16>(200u + i), 5u, 6u, 7u});
+            mesh.Weights1.insert(mesh.Weights1.end(), {w, 0.0f, 0.0f, 0.0f});
+        }
+    }
+    return mesh;
+}
+
+// Body and its two lighter levels. The levels have four influences; the base has `baseInfluences`.
+Vector<Mesh> SkinnedFamily(uint32 baseInfluences) {
+    return {SkinnedLevel("Body", 7, 0, baseInfluences), SkinnedLevel("Body_LOD1", 5, 1, 4u),
+            SkinnedLevel("Body_LOD2", 3, 2, 4u)};
+}
+
+// The route makes one mesh that draws all three levels, each with its own joints and weights.
+void ExpectOneSkinnedChain(uint32 route) {
+    const auto family = SkinnedFamily(4u);
+    const auto meshes = Assemble(route, family);
+    ASSERT_EQ(meshes.size(), 1u);
+    EXPECT_TRUE(meshes[0].HasAuthoredLODs());
+    EXPECT_EQ(meshes[0].LODCount(), 3u);
+    EXPECT_EQ(ResolveMeshLODGeometry(meshes[0]).LevelCount, 3u);
+    EXPECT_EQ(ResolveMeshLODGeometry(meshes[0]).Issue, MeshLODGeometryIssue::None);
+    ASSERT_EQ(meshes[0].ExtraLODStreams.size(), 2u);
+    for (size_t k = 0; k < 2u; ++k) {
+        EXPECT_EQ(meshes[0].ExtraLODStreams[k].Joints0, family[k + 1u].Joints0);
+        EXPECT_EQ(meshes[0].ExtraLODStreams[k].Weights0, family[k + 1u].Weights0);
+    }
+}
+
+// A skeleton whose bones have `names` and the identity as inverse bind.
+Animation::SkeletonData Bones(std::initializer_list<const char*> names) {
+    Animation::SkeletonData skeleton;
+    skeleton.BoneCount = static_cast<uint32>(names.size());
+    skeleton.Parent.assign(names.size(), -1);
+    for (const char* name : names) skeleton.BoneNames.emplace_back(name);
+    for (size_t bone = 0; bone < names.size(); ++bone)
+        for (size_t i = 0; i < 16u; ++i) skeleton.InverseBind.push_back(i % 5u == 0u ? 1.0f : 0.0f);
+    skeleton.BuildBoneNameLookup();
+    return skeleton;
+}
+
+// The mesh that keeps the name Body after the route.
+const Mesh* FindBody(const Vector<Mesh>& meshes) {
+    for (const Mesh& mesh : meshes)
+        if (mesh.Name == "Body") return &mesh;
+    return nullptr;
+}
 
 // A model's only image: one opaque BGRA texel encoded as an uncompressed 32-bit TGA.
 Vector<EmbeddedImage> OneOpaqueTexel()
@@ -195,7 +263,7 @@ TEST_F(AuthoredColourCache, AuthoredPlaceholderPreservesFreshSourceRgbaAndChecks
     Vector<Mesh> original{Assemble(0, source)[0]};
     const LodCacheKey key{ComputeLodSourceHash(reinterpret_cast<const uint8*>(source[2].Color0.data()),
                                              source[2].Color0.size() * sizeof(float)),
-                          ComputeLodConfigHash({}, false, 0)};
+                          ComputeLodConfigHash({}, 0)};
     const auto path = folder / "authored.gelod";
     ASSERT_TRUE(WriteLodCache(path, key, ComputeGeneratedLodHash(original), original));
     auto unchanged = original;
@@ -255,7 +323,7 @@ TEST_F(AuthoredColourCache, GeneratedReplacementClearsPerLevelColours) {
     generated.ExtraLODColor0 = {{0.25f}};
     ModelAsset model(GUID::Generate(), "synthetic://skip.glb");
     model.SetMeshesForTest({generated});
-    model.GenerateLODs({}, false);
+    model.GenerateLODs({});
     EXPECT_TRUE(model.GetMesh(0).ExtraLODColor0.empty());
 }
 
@@ -277,6 +345,23 @@ TEST(AuthoredLODColours, HlodBakesChosenOwnLevelRgbAndAlphaAndSharedLevelBase) {
     mesh.ExtraLODColor0[2].pop_back();
     Hlod::MergeMember bad{}; bad.Source = &mesh; bad.ChosenLod = 3;
     EXPECT_TRUE(Hlod::MergeClusterMembers(std::span(&bad, 1)).Submeshes.empty());
+}
+
+TEST(AuthoredLODColours, HlodBakesTheUv1OfAChosenOwnLevel) {
+    Mesh mesh = Level("Wall", 7, 0, false);
+    mesh.TexCoords1.assign(14u, 0.25f);
+    const Mesh level = Level("Wall_LOD1", 5, 1, false);
+    mesh.ExtraLODVertices = {level.Vertices};
+    mesh.ExtraLODs = {level.Indices};
+    mesh.ExtraLODStreams.resize(1u);
+    mesh.ExtraLODStreams[0].TexCoords1 = {0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f, 0.9f, 1.0f};
+    ASSERT_TRUE(mesh.OwnVertexLODStreamsSupported());
+    Hlod::MergeMember member{};
+    member.Source = &mesh; member.ChosenLod = 1;
+    member.MaterialGuid = GUID::Derive(GUID::Null(), "wall");
+    const auto result = Hlod::MergeClusterMembers(std::span(&member, 1));
+    ASSERT_EQ(result.Submeshes.size(), 1u);
+    EXPECT_EQ(result.Submeshes[0].TexCoords1, mesh.ExtraLODStreams[0].TexCoords1);
 }
 
 TEST(AuthoredLODColours, InferredMaskDemotionIncludesEveryAuthoredAlphaStream) {
@@ -693,4 +778,414 @@ TEST(AuthoredLODOrder, LevelNamesOutrankSwitchDistancesThatContradictThem) {
     const auto distancesOnly = ResolveFbxLodGroupOrder(unnamed, true);
     EXPECT_EQ(distancesOnly.Levels, (Vector<uint32>{0u, 1u, 2u}));
     EXPECT_TRUE(distancesOnly.FromSwitchDistances);
+}
+
+TEST(AuthoredSkinnedLevels, TheNamesRouteKeepsASkinnedChainInOneMesh) { ExpectOneSkinnedChain(0u); }
+
+TEST(AuthoredSkinnedLevels, TheSlotsRouteKeepsASkinnedChainInOneMesh) { ExpectOneSkinnedChain(1u); }
+
+TEST(AuthoredSkinnedLevels, TheMsftLodRouteKeepsASkinnedChainInOneMesh) { ExpectOneSkinnedChain(2u); }
+
+TEST(AuthoredSkinnedLevels, TheFbxLodGroupRouteKeepsASkinnedChainInOneMesh) { ExpectOneSkinnedChain(3u); }
+
+TEST(AuthoredSkinnedLevels, ALevelWithFourInfluencesJoinsABaseWithEight) {
+    const auto meshes = Assemble(0u, SkinnedFamily(8u));
+    ASSERT_EQ(meshes.size(), 1u);
+    EXPECT_TRUE(meshes[0].HasSkinning1());
+    EXPECT_EQ(ResolveMeshLODGeometry(meshes[0]).LevelCount, 3u);
+    ASSERT_EQ(meshes[0].ExtraLODStreams.size(), 2u);
+    EXPECT_EQ(meshes[0].ExtraLODStreams[0].Joints1, Vector<uint16>(20u, uint16(0)));
+    EXPECT_EQ(meshes[0].ExtraLODStreams[0].Weights1, Vector<float>(20u, 0.0f));
+}
+
+TEST(AuthoredSkinnedLevels, ASlotLevelsJointsMoveToTheModelsBonesByName) {
+    const auto model = Bones({"Hips", "Spine", "Head"});
+    Mesh level = SkinnedLevel("Body", 2, 1, 4u);
+    level.Joints0 = {0, 1, 2, 3, 2, 0, 1, 3}; // joint 3 has weight 0 on both vertices
+    level.Weights0 = {0.5f, 0.25f, 0.25f, 0.0f, 0.5f, 0.25f, 0.25f, 0.0f};
+    ASSERT_TRUE(MapJointsByName(level, Bones({"Head", "Hips", "Spine", "Tail"}), model));
+    EXPECT_EQ(level.Joints0, (Vector<uint16>{2, 0, 1, 0, 1, 2, 0, 0}));
+
+    Mesh unknown = SkinnedLevel("Body", 1, 1, 4u);
+    unknown.Joints0 = {3, 0, 0, 0};
+    EXPECT_FALSE(MapJointsByName(unknown, Bones({"Head", "Hips", "Spine", "Tail"}), model));
+
+    auto otherBind = Bones({"Hips", "Spine", "Head"});
+    otherBind.InverseBind[12] = 0.5f; // Hips bound one half unit away
+    Mesh moved = SkinnedLevel("Body", 1, 1, 4u);
+    moved.Joints0 = {0, 1, 2, 2};
+    EXPECT_FALSE(MapJointsByName(moved, otherBind, model));
+
+    auto otherFrame = Bones({"Hips", "Spine", "Head"});
+    otherFrame.MeshRootWorld.Data()[12] = 0.5f; // the slot file's mesh node sits one half unit away
+    Mesh elsewhere = SkinnedLevel("Body", 1, 1, 4u);
+    elsewhere.Joints0 = {0, 1, 2, 2};
+    EXPECT_FALSE(MapJointsByName(elsewhere, otherFrame, model)) << "equal binds in another frame draw elsewhere";
+}
+
+// A glTF skeleton: a bone per node of `nodes`, and a skin that lists the nodes `joints`. A vertex's joint indexes
+// `joints`, and the palette reads that node (PoseToSkinMatrices).
+Animation::SkeletonData SkinOf(std::initializer_list<const char*> nodes, std::initializer_list<uint32> joints) {
+    auto skeleton = Bones(nodes);
+    skeleton.JointNodes.assign(joints);
+    skeleton.SkinJointCount = static_cast<uint32>(skeleton.JointNodes.size());
+    return skeleton;
+}
+
+TEST(AuthoredSkinnedLevels, ASlotLevelsJointsNameTheSameBonesThroughBothJointTables) {
+    const auto model = SkinOf({"Mesh", "Hips", "Spine", "Head"}, {1u, 2u, 3u});  // joints Hips, Spine, Head
+    const auto slot = SkinOf({"Head", "Spine", "Hips", "Mesh"}, {1u, 0u, 2u, 3u}); // joints Spine, Head, Hips, Mesh
+    Mesh level = SkinnedLevel("Body", 1, 1, 4u);
+    level.Joints0 = {0, 1, 2, 3}; // the Mesh joint has weight 0
+    level.Weights0 = {0.5f, 0.25f, 0.25f, 0.0f};
+    const Vector<uint16> before = level.Joints0;
+    ASSERT_TRUE(MapJointsByName(level, slot, model));
+    for (size_t i = 0; i < 3u; ++i)
+        EXPECT_EQ(model.BoneNames[model.JointNodes[level.Joints0[i]]], slot.BoneNames[slot.JointNodes[before[i]]]);
+
+    Mesh weighted = SkinnedLevel("Body", 1, 1, 4u);
+    weighted.Joints0 = {3, 0, 0, 0}; // the Mesh node is a bone of the model but no joint of its skin
+    EXPECT_FALSE(MapJointsByName(weighted, slot, model));
+}
+
+namespace {
+
+// One skinned triangle of a binary glTF: its mesh name, its node, and the joint of the one influence of each vertex.
+struct SkinnedTriangle {
+    std::string_view Name;
+    size_t Node = 0;
+    std::array<uint16, 3> VertexJoints{};
+};
+
+// A binary glTF with one skinned triangle on each node of `meshes`. One skin lists the nodes `joints`, and a last node
+// "Armature" is their common root. Every node stands at the origin and the skin has no inverse binds, so each bone
+// binds at the identity in every file.
+std::string SkinnedTrianglesGlb(std::initializer_list<std::string_view> nodes, std::initializer_list<uint32> joints,
+                                std::initializer_list<SkinnedTriangle> meshes) {
+    std::string bin;
+    for (const Mathematics::Vector3& position : {Mathematics::Vector3(0.0f, 0.0f, 0.0f),
+                                                 Mathematics::Vector3(1.0f, 0.0f, 0.0f),
+                                                 Mathematics::Vector3(0.0f, 1.0f, 0.0f)})
+        TestFiles::AppendVector3Bytes(bin, position);
+    for (size_t vertex = 0; vertex < 3u; ++vertex)
+        for (const float weight : {1.0f, 0.0f, 0.0f, 0.0f})
+            bin.append(reinterpret_cast<const char*>(&weight), sizeof(weight));
+    for (const uint16 index : {uint16{0}, uint16{1}, uint16{2}, uint16{0}}) // the last index pads to 4 bytes
+        TestFiles::AppendUint16Bytes(bin, index);
+    for (const SkinnedTriangle& mesh : meshes)
+        for (const uint16 joint : mesh.VertexJoints)
+            for (const uint16 value : {joint, uint16{0}, uint16{0}, uint16{0}})
+                TestFiles::AppendUint16Bytes(bin, value);
+
+    // Positions 36 bytes, weights 48, indices 6 (and 2 of padding), then the joints of each mesh, 24 bytes each.
+    std::string nodeList, sceneList, jointList, meshList, accessorList, viewList;
+    for (size_t node = 0; node < nodes.size(); ++node) {
+        std::string drawn;
+        for (size_t mesh = 0; mesh < meshes.size(); ++mesh)
+            if (meshes.begin()[mesh].Node == node)
+                drawn = std::format(R"(,"mesh":{},"skin":0)", mesh);
+        nodeList += std::format(R"({{"name":"{}"{}}},)", nodes.begin()[node], drawn);
+        if (std::ranges::find(joints, static_cast<uint32>(node)) == joints.end())
+            sceneList += std::format("{},", node);
+    }
+    for (const uint32 joint : joints)
+        jointList += std::format("{}{}", jointList.empty() ? "" : ",", joint);
+    nodeList += std::format(R"({{"name":"Armature","children":[{}]}})", jointList);
+    sceneList += std::format("{}", nodes.size());
+    for (size_t mesh = 0; mesh < meshes.size(); ++mesh) {
+        const std::string_view separator = mesh == 0 ? "" : ",";
+        meshList += std::format(R"({}{{"name":"{}","primitives":[{{"attributes":)"
+                                R"({{"POSITION":0,"WEIGHTS_0":1,"JOINTS_0":{}}},"indices":2}}]}})",
+                                separator, meshes.begin()[mesh].Name, 3u + mesh);
+        accessorList += std::format(R"(,{{"bufferView":{},"componentType":5123,"count":3,"type":"VEC4"}})", 3u + mesh);
+        viewList += std::format(R"(,{{"buffer":0,"byteOffset":{},"byteLength":24}})", 92u + 24u * mesh);
+    }
+    return TestFiles::BinaryGltf(std::format(
+        R"({{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[{}]}}],"nodes":[{}],)"
+        R"("skins":[{{"joints":[{}]}}],"meshes":[{}],"accessors":[)"
+        R"({{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}},)"
+        R"({{"bufferView":1,"componentType":5126,"count":3,"type":"VEC4"}},)"
+        R"({{"bufferView":2,"componentType":5123,"count":3,"type":"SCALAR"}}{}],"bufferViews":[)"
+        R"({{"buffer":0,"byteOffset":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":48}},)"
+        R"({{"buffer":0,"byteOffset":84,"byteLength":6}}{}],"buffers":[{{"byteLength":{}}}]}})",
+        sceneList, nodeList, jointList, meshList, accessorList, viewList, bin.size()), bin);
+}
+
+// A binary glTF with one skinned triangle "Body" on node `meshNode` of `nodes`.
+std::string SkinnedTriangleGlb(std::initializer_list<std::string_view> nodes, size_t meshNode,
+                               std::initializer_list<uint32> joints, const std::array<uint16, 3>& vertexJoints) {
+    return SkinnedTrianglesGlb(nodes, joints, {{"Body", meshNode, vertexJoints}});
+}
+
+void WriteBytes(const std::filesystem::path& path, const std::string& bytes) {
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream(path, std::ios::binary).write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+}
+
+// The name of the bone that joint `joint` of `skeleton`'s skin reads, or "" when the skin has no such joint.
+std::string BoneOfSkinJoint(const Animation::SkeletonData& skeleton, uint16 joint) {
+    if (joint >= skeleton.JointNodes.size() || skeleton.JointNodes[joint] >= skeleton.BoneNames.size())
+        return {};
+    return skeleton.BoneNames[skeleton.JointNodes[joint]];
+}
+
+size_t LinesWith(const std::vector<std::string>& lines, std::string_view text) {
+    return static_cast<size_t>(std::ranges::count_if(
+        lines, [text](const std::string& line) { return line.find(text) != std::string::npos; }));
+}
+
+} // namespace
+
+// Through the model's load: a skinned slot file lists the same bones in another node order and another joint order,
+// and the level's vertices are weighted to the same bones by name as the base's. A slot file weighted to a bone that
+// the model lacks is left out with one warning, and the model loads without it.
+TEST(AuthoredSkinnedLevels, ALoadedModelsSlotLevelNamesTheSameBonesAsItsBase) {
+    namespace fs = std::filesystem;
+    const TestUtils::ScopedTempDir temporary{TestUtils::MakeUniqueTempDirectory("skinned_lod_slot")};
+    const fs::path root = temporary.Path() / "Assets";
+    // Model: joints Root, Arm, Tip. Each vertex reads one bone: (0,0,0) Root, (1,0,0) Arm, (0,1,0) Tip.
+    const std::string model = SkinnedTriangleGlb({"Body", "Root", "Arm", "Tip"}, 0, {1, 2, 3}, {0, 1, 2});
+    WriteBytes(root / "Models/Hero.glb", model);
+    WriteBytes(root / "Models/Tailed.glb", model);
+    // Slot: nodes Tip, Arm, Root, Body; joints Arm, Tip, Root; the same bone for each vertex.
+    WriteBytes(root / "Models/HeroLow.glb", SkinnedTriangleGlb({"Tip", "Arm", "Root", "Body"}, 3, {1, 0, 2}, {2, 0, 1}));
+    // Slot: the third vertex reads Tail, which the model has not.
+    WriteBytes(root / "Models/TailedLow.glb", SkinnedTriangleGlb({"Root", "Arm", "Tail", "Body"}, 3, {0, 1, 2}, {0, 1, 2}));
+
+    AssetManager assets;
+    ASSERT_TRUE(assets.Initialize(root, nullptr, temporary.Path() / "UserData/AssetDatabase.assetdb",
+                                  temporary.Path() / "UserData/.Cache/AssetDatabase"));
+    assets.WaitForStartupScan();
+    AssetRegistry& registry = assets.GetRegistry();
+    ASSERT_TRUE(SaveLodSlotRef(registry, root / "Models/Hero.glb", 1,
+                               registry.GetAssetGUID(root / "Models/HeroLow.glb"), "Models/HeroLow.glb"));
+    ASSERT_TRUE(SaveLodSlotRef(registry, root / "Models/Tailed.glb", 1,
+                               registry.GetAssetGUID(root / "Models/TailedLow.glb"), "Models/TailedLow.glb"));
+    std::vector<std::string> lines;
+    {
+        AssetManager::ScopedThreadAssetManager context(&assets);
+        ModelAsset hero(registry.GetAssetGUID(root / "Models/Hero.glb"), root / "Models/Hero.glb");
+        ASSERT_TRUE(hero.Load());
+        hero.PostLoad();
+        ASSERT_EQ(hero.GetMeshes().size(), 1u);
+        const Mesh& body = hero.GetMeshes()[0];
+        ASSERT_TRUE(body.IsSkinned());
+        ASSERT_EQ(body.ExtraLODs.size(), 1u) << "the slot level is taken";
+        ASSERT_EQ(body.ExtraLODStreams.size(), 1u);
+        ASSERT_EQ(body.ExtraLODVertices[0].size(), 3u);
+        const MeshLevelStreams& level = body.ExtraLODStreams[0];
+        ASSERT_EQ(level.Joints0.size(), 12u);
+        const Animation::SkeletonData* skeleton =
+            Engine::Renderer::SkeletonStore::Instance().Get(hero.GetSkeletonId());
+        ASSERT_NE(skeleton, nullptr);
+        for (size_t vertex = 0; vertex < 3u; ++vertex) {
+            SCOPED_TRACE(vertex);
+            const Vertex& point = body.ExtraLODVertices[0][vertex];
+            const auto same = std::ranges::find_if(body.Vertices, [&point](const Vertex& base) {
+                return std::memcmp(base.Position, point.Position, sizeof(point.Position)) == 0;
+            });
+            ASSERT_NE(same, body.Vertices.end());
+            const size_t base = static_cast<size_t>(same - body.Vertices.begin());
+            ASSERT_EQ(level.Weights0[vertex * 4u], 1.0f);
+            ASSERT_EQ(body.Weights0[base * 4u], 1.0f);
+            const std::string bone = BoneOfSkinJoint(*skeleton, level.Joints0[vertex * 4u]);
+            EXPECT_FALSE(bone.empty()) << "joint " << level.Joints0[vertex * 4u] << " is no joint of the model's skin";
+            EXPECT_EQ(bone, BoneOfSkinJoint(*skeleton, body.Joints0[base * 4u]));
+        }
+
+        TestLog::ScopedEngineLogCapture capture(&lines);
+        Logger::Log::Info("capture is live");
+        ModelAsset tailed(registry.GetAssetGUID(root / "Models/Tailed.glb"), root / "Models/Tailed.glb");
+        ASSERT_TRUE(tailed.Load());
+        tailed.PostLoad();
+        Logger::Log::Flush();
+        ASSERT_EQ(tailed.GetMeshes().size(), 1u);
+        EXPECT_TRUE(tailed.GetMeshes()[0].IsSkinned());
+        EXPECT_TRUE(tailed.GetMeshes()[0].ExtraLODs.empty()) << "the slot level is left out";
+    }
+    assets.Shutdown();
+    EXPECT_EQ(LinesWith(lines, "capture is live"), 1u);
+    EXPECT_EQ(LinesWith(lines, "AuthoredLOD[Tailed.glb]"), 1u) << testing::PrintToString(lines);
+    EXPECT_EQ(LinesWith(lines, "AuthoredLOD[Tailed.glb]: LOD1 slot mesh 'Body'"), 1u) << testing::PrintToString(lines);
+}
+
+namespace {
+
+// A model file loaded with its LOD1 slot file: the model's meshes, the slot file's own mesh count, and the log lines
+// of the model's load.
+struct LoadedWithSlot {
+    Vector<Mesh> Meshes;
+    size_t SlotFileMeshes = 0;
+    std::vector<std::string> Lines;
+};
+
+// Writes `model` as Models/Model.glb and `slot` as its LOD1 slot file Models/ModelLow.glb, then loads the model.
+void LoadWithLodSlot(const std::string& model, const std::string& slot, LoadedWithSlot& out) {
+    namespace fs = std::filesystem;
+    const TestUtils::ScopedTempDir temporary{TestUtils::MakeUniqueTempDirectory("skinned_lod_slot_meshes")};
+    const fs::path root = temporary.Path() / "Assets";
+    WriteBytes(root / "Models/Model.glb", model);
+    WriteBytes(root / "Models/ModelLow.glb", slot);
+    AssetManager assets;
+    ASSERT_TRUE(assets.Initialize(root, nullptr, temporary.Path() / "UserData/AssetDatabase.assetdb",
+                                  temporary.Path() / "UserData/.Cache/AssetDatabase"));
+    assets.WaitForStartupScan();
+    AssetRegistry& registry = assets.GetRegistry();
+    ASSERT_TRUE(SaveLodSlotRef(registry, root / "Models/Model.glb", 1,
+                               registry.GetAssetGUID(root / "Models/ModelLow.glb"), "Models/ModelLow.glb"));
+    {
+        AssetManager::ScopedThreadAssetManager context(&assets);
+        ModelAsset low(registry.GetAssetGUID(root / "Models/ModelLow.glb"), root / "Models/ModelLow.glb");
+        ASSERT_TRUE(low.Load());
+        out.SlotFileMeshes = low.GetMeshes().size();
+        TestLog::ScopedEngineLogCapture capture(&out.Lines);
+        ModelAsset loaded(registry.GetAssetGUID(root / "Models/Model.glb"), root / "Models/Model.glb");
+        ASSERT_TRUE(loaded.Load());
+        loaded.PostLoad();
+        Logger::Log::Flush();
+        out.Meshes = loaded.GetMeshes();
+    }
+    assets.Shutdown();
+}
+
+// A slot file with two skinned meshes: "Body" is weighted to Tail, which the models have not, so it is left out;
+// "Cape" is weighted to Root and Arm.
+std::string BodyAndCapeSlotGlb() {
+    return SkinnedTrianglesGlb({"Root", "Arm", "Tail", "Body", "Cape"}, {0, 1, 2},
+                               {{"Body", 3, {0, 1, 2}}, {"Cape", 4, {0, 1, 0}}});
+}
+
+} // namespace
+
+// The level of a lone mesh is never the other mesh of a slot file whose match was left out.
+TEST(AuthoredSkinnedLevels, ALoneMeshWhoseSlotMatchIsLeftOutGetsNoLevel) {
+    LoadedWithSlot loaded;
+    ASSERT_NO_FATAL_FAILURE(LoadWithLodSlot(
+        SkinnedTriangleGlb({"Body", "Root", "Arm", "Tip"}, 0, {1, 2, 3}, {0, 1, 2}), BodyAndCapeSlotGlb(), loaded));
+    ASSERT_EQ(loaded.SlotFileMeshes, 2u) << "the slot file keeps two meshes";
+    ASSERT_EQ(loaded.Meshes.size(), 1u);
+    EXPECT_TRUE(loaded.Meshes[0].ExtraLODs.empty()) << "Cape became the level of Body";
+    EXPECT_EQ(LinesWith(loaded.Lines, "AuthoredLOD[Model.glb]"), 1u) << testing::PrintToString(loaded.Lines);
+    EXPECT_EQ(LinesWith(loaded.Lines, "AuthoredLOD[Model.glb]: LOD1 slot mesh 'Body'"), 1u);
+}
+
+// A slot mesh that is left out gives one warning, not a second "no name match" for the mesh it would serve.
+TEST(AuthoredSkinnedLevels, ASlotMeshLeftOutGivesOneWarningAndItsSiblingKeepsItsLevel) {
+    LoadedWithSlot loaded;
+    ASSERT_NO_FATAL_FAILURE(LoadWithLodSlot(
+        SkinnedTrianglesGlb({"Body", "Cape", "Root", "Arm", "Tip"}, {2, 3, 4},
+                            {{"Body", 0, {0, 1, 2}}, {"Cape", 1, {0, 1, 0}}}),
+        BodyAndCapeSlotGlb(), loaded));
+    ASSERT_EQ(loaded.Meshes.size(), 2u);
+    for (const Mesh& mesh : loaded.Meshes)
+        EXPECT_EQ(mesh.ExtraLODs.size(), mesh.Name == "Cape" ? 1u : 0u) << mesh.Name;
+    EXPECT_EQ(LinesWith(loaded.Lines, "AuthoredLOD[Model.glb]"), 1u) << testing::PrintToString(loaded.Lines);
+}
+
+// A slot file of one mesh is the level of a model of one mesh, whatever their names.
+TEST(AuthoredSkinnedLevels, ALoneSlotMeshOfAnotherNameIsTheLevelOfALoneMesh) {
+    LoadedWithSlot loaded;
+    ASSERT_NO_FATAL_FAILURE(LoadWithLodSlot(
+        SkinnedTriangleGlb({"Body", "Root", "Arm", "Tip"}, 0, {1, 2, 3}, {0, 1, 2}),
+        SkinnedTrianglesGlb({"Root", "Arm", "Tip", "BodyLow"}, {0, 1, 2}, {{"BodyLow", 3, {0, 1, 2}}}), loaded));
+    ASSERT_EQ(loaded.SlotFileMeshes, 1u);
+    ASSERT_EQ(loaded.Meshes.size(), 1u);
+    EXPECT_EQ(loaded.Meshes[0].ExtraLODs.size(), 1u);
+    EXPECT_EQ(LinesWith(loaded.Lines, "AuthoredLOD[Model.glb]"), 0u) << testing::PrintToString(loaded.Lines);
+}
+
+TEST(AuthoredSkinnedLevels, TheRayTracingPoseSkinsTheVerticesOfLevelZeroOnly) {
+    MeshGPUEntry entry;
+    entry.coreSubAlloc.Size = 15u * 32u;
+    entry.lodCount = 4u;
+    EXPECT_EQ(entry.LevelZeroVertexCount(32u), 15u); // index-only levels share LOD0's block
+    entry.lodVertexOffset[2] = 7u;
+    entry.lodVertexOffset[3] = 12u;
+    EXPECT_EQ(entry.LevelZeroVertexCount(32u), 7u);
+}
+
+// Stays green before and after the change: a level without the base's streams does not join its chain.
+TEST(AuthoredSkinnedLevels, ALevelWithoutTheBasesInfluencesIsRefused) {
+    for (uint32 route = 0; route < 4u; ++route) for (uint32 bad = 0; bad < 2u; ++bad) {
+        SCOPED_TRACE(route);
+        SCOPED_TRACE(bad);
+        auto family = SkinnedFamily(4u);
+        if (bad == 0u)
+            family[1] = Level("Body_LOD1", 5, 1, false); // no skin under a skinned base
+        else
+            family[1] = SkinnedLevel("Body_LOD1", 5, 1, 8u); // eight influences under four
+        const auto meshes = Assemble(route, std::move(family));
+        const Mesh* body = FindBody(meshes);
+        ASSERT_NE(body, nullptr);
+        EXPECT_EQ(body->LODCount(), 1u);
+        EXPECT_FALSE(body->HasAuthoredLODs());
+    }
+}
+
+TEST(AuthoredSkinnedLevels, TheContentHashCoversTheJointsOfALevel) {
+    auto family = SkinnedFamily(4u);
+    const auto first = Assemble(0u, family);
+    family[1].Joints0[0] = 42u;
+    const auto second = Assemble(0u, family);
+    ASSERT_EQ(first.size(), 1u);
+    ASSERT_EQ(second.size(), 1u);
+    EXPECT_NE(ComputeMeshContentHash(first[0]), ComputeMeshContentHash(second[0]));
+}
+
+// Skinned meshes get generated levels by default. A chain from the file wins: no level replaces it or goes below it.
+TEST(AuthoredSkinnedLevels, ASkinnedChainFromTheFileGetsNoGeneratedLevel) {
+    auto meshes = Assemble(0u, SkinnedFamily(4u));
+    ASSERT_EQ(meshes.size(), 1u);
+    const Mesh assembled = meshes[0];
+    ModelAsset model(GUID::Generate(), "synthetic://character.glb");
+    model.SetMeshesForTest(std::move(meshes));
+    model.GenerateLODs(MeshLODConfig{});
+    const Mesh& chain = model.GetMesh(0);
+    EXPECT_TRUE(chain.HasAuthoredLODs());
+    EXPECT_EQ(chain.LODCount(), 3u);
+    EXPECT_EQ(chain.ContinuationLODCount, 0u);
+    EXPECT_EQ(chain.ConfiguredLODCount(), 3u);
+    ASSERT_EQ(chain.ExtraLODStreams.size(), 2u);
+    for (size_t k = 0; k < 2u; ++k) {
+        EXPECT_EQ(chain.ExtraLODs[k].size(), assembled.ExtraLODs[k].size());
+        EXPECT_EQ(chain.ExtraLODStreams[k].Joints0, assembled.ExtraLODStreams[k].Joints0);
+    }
+}
+
+TEST_F(AuthoredColourGPU, ASkinnedChainUploadsTheJointsAndWeightsOfEachLevelAtItsOffset) {
+    // A mesh before and after the chain: a stream sized from LOD0 reads the next mesh's values.
+    registry.RegisterSubmesh({GUID::Generate(), 0}, SkinnedLevel("before", 11, 3, 8u));
+    const auto family = SkinnedFamily(8u);
+    const auto meshes = Assemble(0u, family);
+    ASSERT_EQ(meshes.size(), 1u);
+    const auto handle = registry.RegisterSubmesh({GUID::Generate(), 0}, meshes[0]);
+    registry.RegisterSubmesh({GUID::Generate(), 0}, SkinnedLevel("after", 13, 4, 8u));
+    ASSERT_TRUE(handle.IsValid());
+    const auto* entry = registry.Find(handle);
+    ASSERT_NE(entry, nullptr);
+    ASSERT_EQ(entry->lodCount, 3u);
+    const auto& row = scene->GetMeshes()[entry->gpuMeshIndex];
+    EXPECT_GT(row.vertexOffset, 0u);
+    EXPECT_EQ(row.lodVertexOffset[1], 7u);
+    EXPECT_EQ(row.lodVertexOffset[2], 12u);
+    MeshGPUEntryBindings bindings{};
+    ASSERT_TRUE(registry.TryGetDrawableBindings(*entry, bindings));
+    ASSERT_TRUE(bindings.jointsVB.IsValid() && bindings.weightsVB.IsValid());
+    ASSERT_TRUE(bindings.joints1VB.IsValid() && bindings.weights1VB.IsValid());
+    for (uint32 level = 0; level < 3u; ++level) {
+        SCOPED_TRACE(level);
+        const Mesh& source = family[level];
+        const size_t start = row.vertexOffset + row.lodVertexOffset[level];
+        const size_t count = source.Vertices.size() * 4u;
+        EXPECT_EQ(Read<uint16_t>(bindings.jointsVB, start * 4u * sizeof(uint16_t), count),
+                  std::vector<uint16_t>(source.Joints0.begin(), source.Joints0.end()));
+        EXPECT_EQ(Read<float>(bindings.weightsVB, start * 4u * sizeof(float), count),
+                  std::vector<float>(source.Weights0.begin(), source.Weights0.end()));
+        // The levels have four influences: their second set has weight 0.
+        const auto weights1 = Read<float>(bindings.weights1VB, start * 4u * sizeof(float), count);
+        if (level == 0u)
+            EXPECT_EQ(weights1, std::vector<float>(source.Weights1.begin(), source.Weights1.end()));
+        else
+            EXPECT_EQ(weights1, std::vector<float>(count, 0.0f));
+    }
 }

@@ -20,6 +20,9 @@ struct VariantRequest
     std::string Name;
     Rendering::MaterialKeyword PassKeywords;
     Rendering::VertexAttributeFlags VertexFlags;
+    // False for a depth head that a target lists among its rows: the contact shadows and the sky light reach only a
+    // colour pass, so ExpandOptionalPassVariants and ExpandSkyLightVariants give it no twin.
+    bool ColorPass = true;
 };
 
 inline std::vector<VariantRequest> SelectVariantRequests(
@@ -84,7 +87,7 @@ inline void ExpandOptionalPassVariants(std::vector<VariantRequest>& rows)
         for (size_t i = 0; i < count; ++i)
         {
             const auto& row = rows[i];
-            if (!Rendering::HasKeyword(row.PassKeywords, option.Required) ||
+            if (!row.ColorPass || !Rendering::HasKeyword(row.PassKeywords, option.Required) ||
                 Rendering::HasKeyword(row.PassKeywords, option.Enabled) ||
                 Rendering::HasKeyword(row.PassKeywords, MaterialKeyword::DepthOnlyFragment))
                 continue;
@@ -142,7 +145,7 @@ inline void ExpandParallaxDepthVariants(std::vector<VariantRequest>& rows, bool 
 // The contact-shadow pass skips it (ScreenSpaceShadowWorldPass).
 inline constexpr Rendering::MaterialKeyword kPerViewKeywordsWithoutSceneColorGrab =
     Rendering::MaterialKeyword::GTAO | Rendering::MaterialKeyword::DDGI |
-    Rendering::MaterialKeyword::ScreenSpaceShadows;
+    Rendering::MaterialKeyword::NormalRoughness | Rendering::MaterialKeyword::ScreenSpaceShadows;
 
 // The transmissive pass's rows of a transmissive material: every forward colour row the pass can
 // draw again with the scene-colour grab bound (SceneColorGrab). Rows carrying a per-view keyword the
@@ -194,6 +197,8 @@ inline void ExpandSkyLightVariants(std::vector<VariantRequest>& rows)
     for (size_t i = 0; i < count; ++i)
     {
         const auto row = rows[i];
+        if (!row.ColorPass)
+            continue;
         for (const MaterialKeyword keywords : SkyLightTwinKeywords(row.PassKeywords))
         {
             if (keywords == row.PassKeywords)
@@ -218,7 +223,7 @@ inline std::string MeshLayoutSuffix(Rendering::VertexAttributeFlags layout)
 }
 
 // A row in each vertex bucket of the mesh table for every world pass key that `reaches` give
-// (ComposeWorldPassViewKeywords on each reached state) and that `rows` do not hold. The table's rows stay.
+// (ComposeWorldPassViewKeywords on each reached state) and that `rows` do not hold. It removes no row.
 inline void AddReachedWorldPassVariants(std::vector<VariantRequest>& rows,
                                         std::span<const Rendering::WorldPassViewReach> reaches)
 {

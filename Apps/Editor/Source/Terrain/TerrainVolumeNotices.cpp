@@ -9,16 +9,20 @@
 // path; without it GetComponent<TerrainStampEffect> is an unresolved external.
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
+#include "Editor/Entities/EntityDisplayName.h"
 #include "InspectorRegistry.h"
 #include "Inspectors/InspectorUIHelpers.h"
+#include "TerrainECS/FlattenWall/FlattenWall.h"
 #include "TerrainECS/TerrainGpuBake.h"
 #include "TerrainECS/TerrainService.h"
 #include "Types/StringUtils.h"
 #include "UI/Controls/InspectorNotice.h"
 
 #include <array>
+#include <format>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -129,8 +133,18 @@ std::string DescribeCpuHeightBake(const TerrainECS::TerrainHeightBakeReport& rep
     return Join(std::array<std::string, 2>{text, others + " the heights on the CPU."}, " ");
 }
 
-// One row's notice and the report revisions it shows. The notice stays in the tree and is hidden
-// while it has no text, so a later bake shows it at this row.
+// Shows `text` on `notice`, or hides the notice while `text` is empty. The notice stays in the tree, so a later
+// result shows it at its row.
+void ShowNoticeText(EditorUI::InspectorNotice& notice, const std::string& text)
+{
+    notice.SetText(text);
+    if (text.empty())
+        notice.AddClass(kHiddenClass);
+    else
+        notice.RemoveClass(kHiddenClass);
+}
+
+// One row's notice and the report revisions it shows.
 struct CpuHeightBakeNoticeFollower
 {
     std::function<ECS::World*()> GetWorld;
@@ -162,11 +176,61 @@ void FollowCpuHeightBake(CpuHeightBakeNoticeFollower& follower, bool force)
         if (!text.empty())
             break;
     }
-    follower.Notice->SetText(text);
-    if (text.empty())
-        follower.Notice->AddClass(kHiddenClass);
-    else
-        follower.Notice->RemoveClass(kHiddenClass);
+    ShowNoticeText(*follower.Notice, text);
+}
+
+// A Flatten section's wall notice, the volumes that the section edits, and the wall revision it shows.
+struct FlattenWallNoticeFollower
+{
+    std::function<ECS::World*()> GetWorld;
+    ECS::World* World = nullptr;
+    std::vector<ECS::EntityHandle> Volumes;
+    EditorUI::InspectorNotice* Notice = nullptr;
+    uint64 ShownRevision = 0;
+};
+
+// The most volumes of a selection that the notice names; the rest are counted.
+constexpr std::size_t kNamedSelectedWalls = 4;
+
+// The walls of the volumes, one line each. With several volumes, each line starts with its volume's name, because an
+// edit of the section changes every volume and each wall names its own Falloff: the first wall in full, the next ones
+// by their Falloff alone, and a count of the rest.
+std::string DescribeFlattenWalls(ECS::World& world, const std::vector<ECS::EntityHandle>& volumes)
+{
+    std::string text;
+    std::size_t walls = 0;
+    for (const ECS::EntityHandle volume : volumes)
+    {
+        const std::optional<TerrainECS::FlattenWall> wall = TerrainECS::FindFlattenWall(world, volume);
+        if (!wall)
+            continue;
+        ++walls;
+        if (walls > kNamedSelectedWalls)
+            continue;
+        if (!text.empty())
+            text += "\n";
+        if (volumes.size() > 1)
+            text += EntityDisplayName(world, volume) + ": ";
+        text += walls == 1 ? TerrainECS::DescribeFlattenWall(*wall) : TerrainECS::DescribeFlattenWallFalloff(*wall);
+    }
+    if (walls == kNamedSelectedWalls + 1)
+        text += "\nAnd 1 more selected volume makes a wall.";
+    else if (walls > kNamedSelectedWalls)
+        text += std::format("\nAnd {} more selected volumes make walls.", walls - kNamedSelectedWalls);
+    return text;
+}
+
+// Reads the volumes' walls again when a terrain took a new measure, and shows, rewrites or hides the notice.
+void FollowFlattenWall(FlattenWallNoticeFollower& follower, bool force)
+{
+    ECS::World* world = follower.GetWorld ? follower.GetWorld() : follower.World;
+    if (!world)
+        return;
+    const uint64 revision = TerrainECS::FlattenWallRevision();
+    if (!force && revision == follower.ShownRevision)
+        return;
+    follower.ShownRevision = revision;
+    ShowNoticeText(*follower.Notice, DescribeFlattenWalls(*world, follower.Volumes));
 }
 
 } // namespace
@@ -181,6 +245,20 @@ void AddCpuHeightBakeNotice(const InspectorContext& ctx, Reason rowCause)
     FollowCpuHeightBake(follower, true);
     if (ctx.SimulationRefreshCallbacks)
         ctx.SimulationRefreshCallbacks->push_back([follower]() mutable { FollowCpuHeightBake(follower, false); });
+}
+
+void AddFlattenWallNotice(const InspectorContext& ctx)
+{
+    if (!ctx.Parent || !ctx.World)
+        return;
+    auto notice = std::make_unique<EditorUI::InspectorNotice>(std::string{}, EditorUI::InspectorNotice::Kind::Warning);
+    FlattenWallNoticeFollower follower{ctx.GetWorld, ctx.World,
+                                       ctx.Entities.size() > 1 ? ctx.Entities : std::vector<ECS::EntityHandle>{ctx.Entity},
+                                       notice.get()};
+    ctx.Parent->AddChild(std::move(notice));
+    FollowFlattenWall(follower, true);
+    if (ctx.SimulationRefreshCallbacks)
+        ctx.SimulationRefreshCallbacks->push_back([follower]() mutable { FollowFlattenWall(follower, false); });
 }
 
 } // namespace GameEngine::Editor

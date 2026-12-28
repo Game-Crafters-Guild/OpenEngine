@@ -15,7 +15,7 @@ struct SkeletonRef {
     static constexpr bool NotToggleable = true;
 
     uint32 skeletonId = 0; // [DoNotSerialize] @ge-readonly process-local shared hierarchy/bind-pose cache; 0 = invalid
-    uint32 runtimeId = 0;  // [DoNotSerialize] @ge-readonly per-session SkeletonStore handle (pose, atlas offset), rebuilt per spawn; 0 = invalid
+    uint32 runtimeId = 0;  // [DoNotSerialize] @ge-readonly per-session SkeletonStore handle (pose; a palette and an atlas offset on a Skin runtime); 0 = no runtime: a still model that draws no skinned mesh, or not resolved yet
     uint64 runtimeGeneration = 0; // [DoNotSerialize] @ge-readonly allocation identity; a recycled numeric slot owns no reference
 
     // Durable reconstruction source. Empty permits explicit, in-memory procedural

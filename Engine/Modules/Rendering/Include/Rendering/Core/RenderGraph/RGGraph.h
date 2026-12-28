@@ -17,12 +17,16 @@
 #include "Types/DisjointSets.h"
 
 #include <cstdint>
+#include <optional>
+#include <span>
 #include <tuple>
 #include <utility>
 #include <vector>
 
 namespace GameEngine::Rendering::RenderGraph
 {
+
+struct RGCompiledPlan;
 
 // Implementation scratch types for barrier generation / scheduling (RGBarriers.cpp,
 // RGSchedule.cpp). At namespace scope only so the graph can own capacity-retained
@@ -67,6 +71,26 @@ struct BarrierGroup
 };
 // Cluster-DAG emission tiebreak: (component phase, component rank, phase, insertion).
 using ClusterKey = std::tuple<int32_t, uint32_t, int32_t, uint32_t>;
+// The submissions of this frame that one submission waits for: the latest one on each physical
+// queue (kInvalidId = none). A submission's signal value rises with its index on its queue, so the
+// latest submission gives the largest wait value.
+struct SubmissionWaitSources
+{
+    uint32_t Producer[kQueueCount] = {kInvalidId, kInvalidId, kInvalidId};
+
+    bool operator==(const SubmissionWaitSources&) const = default;
+};
+// A submission records its use of an import or recycled transient for later frames. WaitsCrossFrame
+// also orders it after conflicting accesses on other queues. A layout change counts as a write.
+struct PlannedAccess
+{
+    uint32_t Submission = kInvalidId;
+    RGResourceId Resource = kInvalidId;
+    bool Writes = false;
+    bool WaitsCrossFrame = false;
+
+    bool operator==(const PlannedAccess&) const = default;
+};
 } // namespace Detail
 
 struct RGResourceDesc
@@ -95,6 +119,10 @@ struct RGResourceDesc
     // (copies) keep their API-required layouts, ordered by the submission
     // plan's RAW/WAR-on-layout edges.
     bool SampledInGeneralLayout = false;
+    // Buffers: an ordering proxy stands for buffers that the graph does not track. The recording
+    // layer emits each of its barriers as a global memory barrier, so that the barrier also orders
+    // and makes visible the accesses to the untracked buffers.
+    bool OrderingProxy = false;
     const char* Name = nullptr;
 };
 
@@ -119,6 +147,8 @@ struct RGAccessRecord
     // A write that replaces every pixel of the resource, so an earlier write is dead unless a pass
     // reads it in between. Set only through RGGraph::WriteEveryPixel.
     bool WritesEveryPixel = false;
+
+    bool operator==(const RGAccessRecord&) const = default;
 };
 
 // A GPU submission: a maximal run of consecutive same-queue passes in the
@@ -144,12 +174,16 @@ struct RGSubmission
     // no per-submission heap.
     RGSemaphoreWait Waits[kQueueCount]{};
     uint32_t WaitCount = 0;
+    // The first pass that asked for the compute queue (RequestAsyncCompute) in a submission of a kept compute
+    // run; kInvalidId in every other submission.
+    RGPassId AsyncComputeRequester = kInvalidId;
 };
 
 class RGGraph
 {
   public:
     RGGraph();
+    ~RGGraph();
 
     // Begin a fresh frame: clear per-frame declarations (capacity retained) and
     // reset the arena. Call before declaring passes/resources.
@@ -167,7 +201,7 @@ class RGGraph
     // Undefined (import-at-tracked-layout; no execute-time staleness).
     void MarkImported(RGResourceId id, RGImageLayout initialLayout);
 
-    // The device handle behind an imported resource, which BuildSubmissionPlan uses to order this
+    // The handle of an import or a pooled transient. BuildSubmissionPlan uses it to order this
     // frame's accesses on one physical queue after earlier frames' conflicting accesses on the
     // others (RGCrossFrameAccesses). A resource without one is not ordered across frames.
     void SetCrossFramePhysical(RGResourceId id, uint64_t physical);
@@ -201,6 +235,9 @@ class RGGraph
     // Force a pass to survive cull even with no consumed output (side effects,
     // queries, debug). Equivalent intent to RDG's PreventCulling.
     void PreventCulling(RGPassId pass);
+    // Asks for the compute queue: the compute pass's GPU work is larger than a queue split costs (a submission
+    // on each side and a semaphore wait). PlaceQueues keeps a compute run on its queue only when a pass asks.
+    void RequestAsyncCompute(RGPassId pass);
     // Removes every access of the pass and its PreventCulling, so Compile culls it (NoConsumer).
     // For a pass whose declaration was refused.
     void DiscardPassDeclarations(RGPassId pass);
@@ -213,9 +250,34 @@ class RGGraph
     void AddOrderingEdge(RGPassId before, RGPassId after);
 
     // ── Compile ─────────────────────────────────────────────────────────────
-    // Ref-count cull. Marks each pass live/culled (+reason) by
-    // backward reachability from external sinks and prevent-cull passes.
+    // Ref-count cull: marks each pass live or culled (with a reason) by backward reachability from
+    // external sinks and prevent-cull passes. It replaces a plan that ReuseCompiledPlan restored.
     void Compile();
+
+    // ── Kept compiled plans ──────────────────────────────────────────────────
+    // Up to kKeptPlanCount kept outputs of Compile, Schedule, PlaceQueues, GenerateBarriers and
+    // PlanSubmissions. A plan holds no physical resource and no timeline value (BuildSubmissionPlan binds them).
+    static constexpr uint32_t kKeptPlanCount = 8;
+    // The kept plans hold CPU arrays only. Above this many bytes, KeepCompiledPlan frees the least
+    // recently used other plans.
+    static constexpr size_t kKeptPlanByteCap = size_t{16} << 20;
+    // The bytes that the kept plans hold (their array capacities), including the storage of
+    // dropped plans, which the next plans reuse.
+    size_t RetainedPlanBytes() const { return m_RetainedPlanBytes; }
+
+    // Restores the kept plan whose declaration and queue map equal this frame's and returns true, else
+    // false. The key only selects a candidate; DeclarationEquals compares every input of the compile
+    // (passes, accesses, descriptors, sinks, import and export layouts, ordering edges).
+    bool ReuseCompiledPlan(const uint8_t physicalOfLogical[kQueueCount]);
+    // Keeps this frame's compiled plan, after PlanSubmissions, in place of the least recently used one.
+    // Plans above kKeptPlanByteCap free their storage, least recently used first.
+    void KeepCompiledPlan(const uint8_t physicalOfLogical[kQueueCount]);
+    // Forgets every kept plan.
+    void DropCompiledPlans();
+    // The DebugFast witness: after a full compile of a frame whose declaration matched a kept plan,
+    // compares the compile with that plan. Empty when they are equal; else the first pass whose
+    // plan differs, or kInvalidId when the difference is outside every pass (the export barriers).
+    std::optional<RGPassId> FirstPassDifferingFromMatchedPlan() const;
 
     // ── Schedule ──────────────────────────────────────────────────────────────
     // Compute dependency levels + an execution order over the LIVE passes.
@@ -238,16 +300,20 @@ class RGGraph
     void Schedule();
 
     // After Schedule, before GenerateBarriers: a compute run keeps its queue only when graphics work it does
-    // not read or feed (layout-change waits included) runs beside it, else the whole run runs on graphics.
+    // not read or feed (layout-change waits included) runs beside it and a pass of the run asks for the queue
+    // (RequestAsyncCompute), else the whole run runs on graphics.
     // A kept run ends the graphics submission before it after its last feeder and the next before its first consumer.
     void PlaceQueues(const uint8_t physicalOfLogical[kQueueCount]);
 
     const std::vector<RGPassId>& ScheduledOrder() const { return m_ScheduledOrder; }
     uint32_t Level(RGPassId p) const { return m_Level[p]; }
     // Hazard-edge successors of p (RAW/WAR/WAW, deduped). Valid after
-    // Schedule() until the next BeginFrame/Schedule. Drives the MCP
-    // dependency listing — no parallel edge structure is retained.
-    const std::vector<RGPassId>& PassSuccessors(RGPassId p) const { return m_ScratchSucc[p]; }
+    // Schedule() or ReuseCompiledPlan() until the next BeginFrame. Drives the
+    // MCP dependency listing.
+    std::span<const RGPassId> PassSuccessors(RGPassId p) const
+    {
+        return {m_Successors.data() + m_SuccessorOffsets[p], m_Successors.data() + m_SuccessorOffsets[p + 1]};
+    }
     // Interned attachment working-set id (kInvalidId = neutral: no attachments,
     // e.g. compute/transfer). Passes with equal id bind the same attachment set.
     uint32_t WorkingSetId(RGPassId p) const { return m_WorkingSetId[p]; }
@@ -293,21 +359,20 @@ class RGGraph
     const std::vector<RGBarrierBatch>& BarrierBatches() const { return m_BarrierBatches; }
     size_t BarrierCount() const { return m_Barriers.size(); }
 
-    // Final image layout of a resource after the whole frame (valid after
-    // GenerateBarriers). Used to write tracked state back to the cross-frame
-    // pool. Debug-asserts subresource layouts are uniform for imported
-    // resources (a heterogeneous final state can't round-trip a name-keyed pool).
+    // Final image layout of a resource after the frame (after GenerateBarriers or ReuseCompiledPlan),
+    // written back to the cross-frame pool. Debug-asserts that an imported resource ends the frame with
+    // one layout in every subresource (a name-keyed pool keeps one state).
     RGImageLayout FinalLayout(RGResourceId r) const;
 
     // ── Submission plan / cross-queue sync ──────────────────────────────────
-    // Partition the scheduled order into per-PHYSICAL-queue submissions and
-    // derive the timeline-semaphore waits implied by cross-queue
-    // producer->consumer dependencies. Requires Schedule() first.
-    // physicalQueueOfLogical remaps RGQueue → the device's real queue: on
-    // devices whose compute/transfer alias the graphics queue (MoltenVK), the
-    // remap collapses adjacent runs into one submission and skips pointless
-    // same-queue semaphores. Default is the identity (3 distinct queues).
+    // Binds this frame's signal values, wait values and cross-frame accesses to the planned submissions,
+    // after PlanSubmissions when ReuseCompiledPlan did not restore them. physicalQueueOfLogical maps
+    // RGQueue to the device's queues; aliased queues (MoltenVK) collapse into one submission.
     void BuildSubmissionPlan(const uint8_t physicalQueueOfLogical[3]);
+    // The part of the submission plan that only the declared graph decides: the
+    // partition, the barrier placement, the submissions each submission waits
+    // for, and the accesses to imported resources. Requires GenerateBarriers.
+    void PlanSubmissions(const uint8_t physicalQueueOfLogical[kQueueCount]);
     void BuildSubmissionPlan()
     {
         static constexpr uint8_t kIdentity[3] = {0, 1, 2};
@@ -324,9 +389,11 @@ class RGGraph
     // there); the recording layer emits each barrier exactly where this says.
     const std::vector<uint32_t>& BarrierSubmissions() const { return m_BarrierSub; }
 
-    // ── Introspection (tests + future MCP) ───────────────────────────────────
+    // ── Introspection (tests and debug port) ───────────────────────────────────
     size_t PassCount() const { return m_Passes.size(); }
     size_t ResourceCount() const { return m_Resources.size(); }
+    // Count only imports, including their export transitions, on a diagnostic request.
+    size_t PlannedImportAccessCount() const;
     bool IsCulled(RGPassId p) const { return m_Passes[p].Culled; }
     RGCullReason CullReason(RGPassId p) const { return m_Passes[p].CullReason; }
     bool IsResourceNeeded(RGResourceId r) const { return m_ResourceNeeded[r]; }
@@ -364,9 +431,12 @@ class RGGraph
     const char* PassName(RGPassId p) const { return m_Passes[p].Desc.Name; }
     const char* ResourceName(RGResourceId r) const { return m_Resources[r].Name; } // arena-copied
     const RGResourceDesc& ResourceDesc(RGResourceId r) const { return m_Resources[r]; }
-    // The declared queue; PassExecutionQueue is the queue the pass runs on after PlaceQueues.
+    // The declared queue. PassExecutionQueue is the logical queue after PlaceQueues, which the barrier layer reads;
+    // the physical queue of the pass's submission runs it.
     RGQueue PassQueue(RGPassId p) const { return m_Passes[p].Desc.Queue; }
     RGQueue PassExecutionQueue(RGPassId p) const { return m_Passes[p].ExecutionQueue; }
+    // True when the pass asked for the compute queue (RequestAsyncCompute).
+    bool PassRequestsAsyncCompute(RGPassId p) const { return m_Passes[p].RequestsAsyncCompute; }
     // The index into Submissions() of the submission that records p (BuildSubmissionPlan); kInvalidId before it.
     uint32_t PassSubmission(RGPassId p) const { return m_Passes[p].Submission; }
     // The index into Submissions() of the submission that signals `wait`; kInvalidId when an earlier frame signals it.
@@ -383,6 +453,7 @@ class RGGraph
     {
         RGPassDesc Desc{};
         bool PreventCull = false;
+        bool RequestsAsyncCompute = false;
         bool Culled = false;
         RGCullReason CullReason = RGCullReason::NotCulled;
         RGQueue ExecutionQueue = RGQueue::Graphics; // set by Schedule and PlaceQueues
@@ -410,6 +481,19 @@ class RGGraph
     std::vector<RGPassRec> m_Passes;
     std::vector<RGAccessRecord> m_Accesses;
     std::vector<std::pair<RGPassId, RGPassId>> m_OrderingEdges; // {before, after}
+    // A hash of every declaration call of this frame, in call order. It selects the kept plan to
+    // compare; it is never the proof of equality (DeclarationEquals).
+    uint64_t m_DeclarationKey = 0;
+
+    // Kept compiled plans (RGCompiledPlan.cpp): kKeptPlanCount entries, made at construction.
+    std::vector<RGCompiledPlan> m_Plans;
+    size_t m_RetainedPlanBytes = 0;
+    uint64_t m_PlanUseClock = 0;            // stamps a plan at each keep and reuse (least recently used out)
+    uint32_t m_MatchedPlan = kInvalidId;    // the kept plan that this frame's declaration matched
+    bool m_SubmissionsPlanned = false;      // PlanSubmissions or ReuseCompiledPlan ran since Compile
+    bool DeclarationEquals(const RGCompiledPlan& plan, const uint8_t physicalOfLogical[kQueueCount]) const;
+    void CaptureCompiledPlan(RGCompiledPlan& plan, const uint8_t physicalOfLogical[kQueueCount]) const;
+    void RestoreCompiledPlan(const RGCompiledPlan& plan);
 
     // Compile scratch / outputs (sized per frame, capacity retained).
     std::vector<uint8_t> m_ResourceNeeded;     // parallel to m_Resources (cull semantics)
@@ -421,15 +505,20 @@ class RGGraph
     std::vector<uint32_t> m_Level;        // longest-path dependency level
     std::vector<uint32_t> m_WorkingSetId; // interned attachment-set id; kInvalidId = neutral
     uint32_t m_WorkingSetTransitions = 0;
+    // Hazard-edge successors per pass (PassSuccessors), flat: pass p owns
+    // m_Successors[m_SuccessorOffsets[p], m_SuccessorOffsets[p + 1]).
+    std::vector<uint32_t> m_SuccessorOffsets;
+    std::vector<RGPassId> m_Successors;
 
     // Cross-queue relocation accounting; both reset at the top of every
-    // BuildSubmissionPlan. See CrossQueueTransitionsConsidered().
+    // PlanSubmissions. See CrossQueueTransitionsConsidered().
     uint32_t m_CrossQueueConsidered = 0;
     uint32_t m_CrossQueueDeclined = 0;
 
     // Barrier outputs.
     std::vector<RGBarrier> m_Barriers;
     std::vector<RGBarrierBatch> m_BarrierBatches;
+    std::vector<RGImageLayout> m_FinalLayouts; // per resource (FinalLayout)
 
     // Per-subresource sync state (one cell per (mip, layer); buffers = 1 cell).
     // WriteStage/WriteAccess = the producer scope (last write or last layout
@@ -488,19 +577,17 @@ class RGGraph
     // overlap in flight, so per-frame values would collide with frame N-1's
     // still-pending signals.
     uint64_t m_QueueTimelineNext[kQueueCount] = {0, 0, 0};
-    // Accesses earlier frames' plans made to imported physicals, by queue; deliberately NOT reset
-    // per frame for the same reason.
+    // Earlier frames can still use the same physical on a different queue.
     RGCrossFrameAccesses m_CrossFrameAccesses;
-    // Adds to `consumer` the waits an access of this plan to an imported physical needs, so it runs
-    // after the conflicting accesses earlier frames made on other queues.
-    void AddCrossFrameWaits(RGSubmission& consumer, RGResourceId resource, bool writes);
-    // Records an access of this plan to an imported physical, made by `submission`, for the next
-    // frames' plans.
-    void RecordCrossFrameAccess(RGResourceId resource, const RGSubmission& submission, bool writes);
+    // Sets this frame's signal values, wait values and cross-frame accesses on the planned
+    // submissions. Reads the physicals (SetCrossFramePhysical) and the completed timeline values.
+    void BindSubmissionValues();
 
     // Submission plan (per frame).
     std::vector<RGSubmission> m_Submissions;
     std::vector<uint32_t> m_BarrierSub; // see BarrierSubmissions()
+    std::vector<Detail::SubmissionWaitSources> m_SubmissionWaits; // parallel to m_Submissions
+    std::vector<Detail::PlannedAccess> m_PlannedAccesses;           // in plan order
 
     // ── Frame scratch (members so capacity persists; cleared, never freed) ──
     // Inner vectors of vector<vector> members are cleared individually — an
@@ -547,6 +634,7 @@ class RGGraph
     // Submission:
     std::vector<uint32_t> m_ScratchSubOfSched;
     std::vector<uint32_t> m_ScratchSubOfPass;
+    std::vector<uint32_t> m_ScratchLastPlannedAccess; // last plan record per resource
     std::vector<uint32_t> m_ScratchSubLastWriter;
     // Parallel to m_ScratchSubLastWriter: the submission of the most-recent read
     // that transitioned a resource's layout (a producer in the barrier layer that
@@ -557,6 +645,7 @@ class RGGraph
     // can consult the already-generated barrier IR to classify read-transitions.
     std::vector<uint32_t> m_ScratchPassBatchOf;
     std::vector<std::vector<uint32_t>> m_SubReadersSince; // capacity retained
+    std::vector<uint64_t> m_ScratchWaitValues; // kQueueCount per submission (BindSubmissionValues)
 
     Memory::Arena m_Arena;
 };

@@ -16,7 +16,9 @@
 #include "Mathematics/Geometry.h"
 #include "Rendering/Common/MatrixUtils.h"
 #include "Scene/SceneIO.h"
+#include "SplineECS/SplineService.h"
 #include "Types/FlatMap.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <utility>
@@ -310,11 +312,12 @@ void CountFarCombinations(const Scene::SceneDocument& document, const Rendering:
                           AssetManager& assets, Vector<FarCombinationCount>& counts)
 {
     ECS::World world;
+    SplineECS::SplineService::RegisterWorldHooks(world);
     const Scene::SceneInstantiateResult placed = Scene::InstantiateSceneDocument(world, document);
     if (!placed)
     {
         Logger::Log::Warning("Impostors: scene '{}' does not load; its placements are not counted",
-                             document.Path.generic_string());
+                             PathToUtf8(document.Path));
         return;
     }
     BindRegisteredParts(world, registry, assets);

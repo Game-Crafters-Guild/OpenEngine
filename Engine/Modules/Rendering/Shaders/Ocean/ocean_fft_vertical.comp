@@ -28,9 +28,20 @@ void main()
 
     const uint coord = uint(id.y);
 
-    sIntH[coord] = imageLoad(uInH, id).xy;
-    sIntX[coord] = imageLoad(uInX, id).xy;
-    sIntZ[coord] = imageLoad(uInZ, id).xy;
+    const int band = id.y - GE_FFT_BAND_BEGIN;
+    if (band >= 0 && band < GE_FFT_BAND_SIZE)
+    {
+        const ivec3 src = ivec3(id.x, band, id.z);
+        sIntH[coord] = imageLoad(uInH, src).xy;
+        sIntX[coord] = imageLoad(uInX, src).xy;
+        sIntZ[coord] = imageLoad(uInZ, src).xy;
+    }
+    else
+    {
+        sIntH[coord] = vec2(0.0);
+        sIntX[coord] = vec2(0.0);
+        sIntZ[coord] = vec2(0.0);
+    }
 
     OceanRunFFT(coord);
 

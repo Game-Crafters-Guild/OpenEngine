@@ -242,7 +242,7 @@ void DayCycleWindow::Build()
 
     if (Label* name = m_ProfileName.Get())
     {
-        // The profile's own name: the asset path comes back case-folded from the registry.
+        // The profile's own name, else the name of its file.
         const std::string profileName = m_Profile ? m_Profile->GetData().Name : std::string();
         name->SetText(!m_Profile ? std::string("none: select one in the asset browser")
                                  : profileName.empty() ? m_Profile->GetPath().stem().string() : profileName);
@@ -264,7 +264,7 @@ void DayCycleWindow::Build()
             AddDayCycleSaveButton(*host, m_Profile, {});
     }
     if (Button* presets = m_PresetsButton.Get())
-        presets->SetText(m_ShowPresets ? "Presets \xE2\x96\xB4" : "Presets \xE2\x96\xBE");
+        presets->SetText(m_ShowPresets ? "Hide presets" : "Show presets");
     if (UIElement* host = m_PresetsHost.Get())
     {
         host->RemoveAllChildren();

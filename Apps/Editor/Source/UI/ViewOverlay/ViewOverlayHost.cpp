@@ -41,15 +41,11 @@ constexpr float kSurfaceSlackPx = 1.0f;
 
 using Mathematics::Rect;
 
-// The width in pixels the layer's column offers: the viewport's width less the layer's left and right insets
-// (ViewOverlayLayer.css). The layer itself lays out only as wide as what it holds.
+// The width in pixels the layer's column offers. The layer's left and right insets (ViewOverlayLayer.css) set its
+// width to the viewport's width less both insets, whatever it holds.
 float ColumnWidth(const UIElement& layer)
 {
-    const UIElement* viewport = layer.GetParent();
-    const LayoutInputs& insets = layer.GetResolvedStyle().Layout;
-    if (!viewport || !insets.PositionLeft.IsPx() || !insets.PositionRight.IsPx())
-        return layer.GetLayoutWidth();
-    return std::max(viewport->GetLayoutWidth() - insets.PositionLeft.Value - insets.PositionRight.Value, 0.0f);
+    return layer.GetLayoutWidth();
 }
 
 // The width in pixels a free place offers: the viewport less its edge insets.

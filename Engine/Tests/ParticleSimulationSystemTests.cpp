@@ -5,6 +5,7 @@
 #include "Assets/AssetManager.h"
 #include "Assets/BinaryAsset.h"
 #include "Components/Transform.h"
+#include "Components/TransformHistoryCut.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/ModuleRegistration.h"
 #include "ECS/SystemScheduling.h"
@@ -16,6 +17,7 @@
 #include "Particles/ParticleStack/ParticleStackDocument.h"
 #include "Particles/Processors/ParticleDragProcessor.h"
 #include "Particles/Systems/ParticleSimulationSystem.h"
+#include "ParticleSimulationTestSupport.h"
 #include "PathfindingECS/Systems/RegisterPathfindingSystems.h"
 #include "PhysicsECS/Systems/RegisterPhysicsSystems.h"
 #include "Types/StringId.h"
@@ -23,15 +25,16 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
 using namespace GameEngine;
 using namespace GameEngine::Components;
+using namespace GameEngine::Testing;
 using GameEngine::Particles::ParticleSimulationSystem;
 
 namespace
@@ -40,33 +43,18 @@ constexpr float kFrame = 1.0f / 30.0f;
 // Seven ticks at 30 per second: long enough for the default stack to emit.
 constexpr float kLongFrame = 0.25f;
 
-// A stack document around the processors of its first phase, in the JSON authoring form.
-std::string StackJson(float lifetime, const std::string& processors)
+// A stack that bursts `count` particles of size `size` once, which live 10 s.
+std::string SizedBurst(uint32 count, float size)
 {
-    return R"({"version":1,"entryPhase":1,"lifetime":)" + std::to_string(lifetime) +
-           R"(,"phases":[{"id":1,"label":"Spawn","processors":[)" + processors + "]}]}";
-}
-
-std::string Burst(uint32 count)
-{
-    return R"({"type":"emitBurst","id":2,"stage":"emission","parameters":{"count":)" + std::to_string(count) + "}}";
-}
-
-std::vector<uint8> Bytes(const std::string& text)
-{
-    return {text.begin(), text.end()};
+    return StackJson(10.0f, Burst(count) + R"(,{"type":"property","id":3,"stage":"birth","parameters":{"target":"size",)"
+                                           R"("operation":"set","value":[{"mode":"constant","value":)" +
+                                               std::to_string(size) + "}]}}");
 }
 
 void WriteText(const std::filesystem::path& file, const std::string& text)
 {
     std::ofstream out(file, std::ios::binary | std::ios::trunc);
     out << text;
-}
-
-std::string SpawnInChild(uint32 count)
-{
-    return R"(,{"type":"event","id":3,"stage":"event","parameters":{"trigger":"birth","action":"emit","subEmitter":"subEmitter1","count":)" +
-           std::to_string(count) + "}}";
 }
 
 // A stack processor of a type a module registers: a copy of drag under `id`.
@@ -117,14 +105,6 @@ class StackFolder
     std::filesystem::path m_Root, m_File;
 };
 
-const Particles::ParticleEmitterState& Emitter(const ParticleSimulationSystem& system, ECS::EntityHandle entity)
-{
-    const auto* state = system.State()->Emitters.Find(entity);
-    if (!state)
-        throw std::out_of_range("no emitter state for entity " + entity.ToString());
-    return **state;
-}
-
 // 300 km from the world origin a 32-bit world position has a step of 31.25 mm.
 constexpr double kFarFromOrigin = 300000.0;
 
@@ -168,82 +148,6 @@ std::string NoiseField(const std::string& algorithm, const std::string& waveleng
 
 constexpr const char* kNoiseFields[] = {"analytic", "gradient"};
 
-class ParticleSimulationSystemTest : public testing::Test
-{
-  protected:
-    AssetManager Assets;
-
-    // Particle state that resolves stacks through the test's asset manager.
-    std::shared_ptr<Particles::ParticleWorldState> NewState()
-    {
-        auto state = std::make_shared<Particles::ParticleWorldState>();
-        state->Assets = &Assets;
-        return state;
-    }
-
-    // A loaded stack asset read from `json`.
-    std::shared_ptr<Particles::ParticleStackAsset> AddStackAsset(const std::string& json)
-    {
-        const GUID guid = GUID::Generate();
-        auto asset = std::make_shared<Particles::ParticleStackAsset>(guid, "test.particlestack");
-        EXPECT_TRUE(asset->LoadFromData(Bytes(json)))
-            << (asset->Diagnostics().empty() ? json : asset->Diagnostics().front().Message);
-        Assets.RegisterLoadedAsset(guid, asset);
-        return asset;
-    }
-
-    GUID AddStack(const std::string& json) { return AddStackAsset(json)->GetGUID(); }
-
-    // Particle state that resolves stacks through `assets` rather than the test's asset manager.
-    static std::shared_ptr<Particles::ParticleWorldState> StateOver(AssetManager& assets)
-    {
-        auto state = std::make_shared<Particles::ParticleWorldState>();
-        state->Assets = &assets;
-        return state;
-    }
-
-    // An emitter running the stack asset `stack`.
-    static ECS::EntityHandle AddEmitterOf(ECS::World& world, const GUID& stack)
-    {
-        const auto entity = world.CreateEntity();
-        ParticleEmitter3D emitter;
-        emitter.Stack.Set(stack);
-        emitter.Amount = 64;
-        world.AddComponentImmediate(entity, emitter);
-        world.AddComponentImmediate(entity, WorldTransform{});
-        return entity;
-    }
-
-    // An emitter bursting `count` particles once, with a fixed seed.
-    ECS::EntityHandle AddEmitter(ECS::World& world, uint32 count = 12, float lifetime = 1.0f,
-                                 const std::string& extraProcessors = {})
-    {
-        const auto entity = world.CreateEntity();
-        ParticleEmitter3D emitter;
-        emitter.Stack.Set(AddStack(StackJson(lifetime, Burst(count) + extraProcessors)));
-        emitter.Amount = count;
-        emitter.Seed = 17;
-        world.AddComponentImmediate(entity, emitter);
-        world.AddComponentImmediate(entity, WorldTransform{});
-        world.AddComponentImmediate(entity, ParticlePlayback{});
-        return entity;
-    }
-
-    // An emitter that emits only what spawn rules send it, in sub-emitter slot 1 of `parent`.
-    ECS::EntityHandle AddChild(ECS::World& world, ECS::EntityHandle parent)
-    {
-        const auto child = world.CreateEntity();
-        ParticleEmitter3D emitter;
-        emitter.Stack.Set(AddStack(StackJson(1.0f, "")));
-        emitter.Amount = 8;
-        emitter.Seed = 5;
-        world.AddComponentImmediate(child, emitter);
-        world.AddComponentImmediate(child, WorldTransform{});
-        world.AddComponentImmediate(child, ParticlePlayback{});
-        world.GetComponentForWrite<ParticleEmitter3D>(parent)->SubEmitters[0].Emitter = child;
-        return child;
-    }
-};
 } // namespace
 
 TEST_F(ParticleSimulationSystemTest, SimulatesWithoutCameraOrGraphicsDevice)
@@ -257,6 +161,71 @@ TEST_F(ParticleSimulationSystemTest, SimulatesWithoutCameraOrGraphicsDevice)
     world.AddComponentImmediate(emitter, ECS::Disabled{});
     system.Update(world, kFrame);
     EXPECT_TRUE(system.State()->Emitters.Empty());
+}
+
+// An emitter whose particles are gone and whose emission has nothing due runs no tick, and it is left out of the
+// emitters that render extraction reads. Its clock still moves.
+TEST_F(ParticleSimulationSystemTest, AnEmitterWithNothingToDoRunsNoTickAndIsNotShown)
+{
+    ECS::World world;
+    const auto spent = AddEmitter(world, 12, 0.1f);
+    const auto live = AddEmitter(world, 12, 10.0f);
+    ParticleSimulationSystem system(NewState());
+    for (int frame = 0; frame < 10; ++frame)
+        system.Update(world, kFrame);
+    ASSERT_EQ(Emitter(system, spent).Simulation.Count(), 0u) << "positive control: the spent emitter's particles died";
+    const double before = world.GetComponent<ParticlePlayback>(spent)->SimulatedTime;
+
+    system.Update(world, kFrame);
+    const auto& state = *system.State();
+    EXPECT_EQ(world.GetComponent<ParticlePlayback>(spent)->SimulatedSteps, 0u);
+    EXPECT_EQ(world.GetComponent<ParticlePlayback>(live)->SimulatedSteps, 1u) << "positive control";
+    EXPECT_EQ(state.EmittersTicked, 1u);
+    ASSERT_EQ(state.Showing.size(), 1u);
+    EXPECT_EQ(state.Showing.front()->Entity, live);
+    EXPECT_NEAR(world.GetComponent<ParticlePlayback>(spent)->SimulatedTime, before + kFrame, 1e-6);
+}
+
+// An emitter that emits all the time moves 2 m in the frame its entity carries TransformHistoryCut: the frame's
+// particles are born where it arrived, not along the move. The next frame, without the tag, is motion again.
+TEST_F(ParticleSimulationSystemTest, AnEmitterUnderAHistoryCutStartsTheFramesParticlesWhereItArrived)
+{
+    constexpr double kDestination = 2.0;
+    constexpr double kTolerance = 0.01;
+    ECS::World world;
+    const auto emitter = world.CreateEntity();
+    ParticleEmitter3D settings;
+    settings.Stack.Set(AddStack(StackJson(
+        5.0f, R"({"type":"emitRate","id":2,"stage":"emission","parameters":{"rate":{"mode":"constant","value":600}}})")));
+    settings.Amount = 256;
+    settings.Seed = 17;
+    world.AddComponentImmediate(emitter, settings);
+    world.AddComponentImmediate(emitter, WorldTransform{});
+    ParticleSimulationSystem system(NewState());
+    system.Update(world, kFrame);
+    EXPECT_FALSE(Emitter(system, emitter).MotionCut);
+    const uint32 before = Emitter(system, emitter).Simulation.Count();
+
+    world.GetComponentForWrite<WorldTransform>(emitter)->Position.X = kDestination;
+    world.AddComponentImmediate(emitter, TransformHistoryCut{});
+    system.Update(world, kFrame);
+    const auto& entry = Emitter(system, emitter);
+    EXPECT_TRUE(entry.MotionCut) << "the simulation did not read the cut";
+    ASSERT_GT(entry.Simulation.Count(), before) << "positive control: the frame emits";
+    // The stack sets no velocity, so a particle of the frame sits where it was born.
+    uint32 awayFromTheDestination = 0;
+    for (uint32 index = before; index < entry.Simulation.Count(); ++index)
+    {
+        const Mathematics::WorldPosition position = ParticleWorldPosition(entry, index);
+        const bool atTheDestination = std::abs(position.X - kDestination) <= kTolerance &&
+                                      std::abs(position.Y) <= kTolerance && std::abs(position.Z) <= kTolerance;
+        awayFromTheDestination += atTheDestination ? 0u : 1u;
+    }
+    EXPECT_EQ(awayFromTheDestination, 0u) << "a particle of the cut frame was born away from where the emitter arrived";
+
+    world.RemoveComponentImmediate<TransformHistoryCut>(emitter);
+    system.Update(world, kFrame);
+    EXPECT_FALSE(Emitter(system, emitter).MotionCut) << "the cut outlived its tag";
 }
 
 TEST_F(ParticleSimulationSystemTest, UnifiedScheduleSharesStateWithExtraction)
@@ -278,6 +247,7 @@ TEST_F(ParticleSimulationSystemTest, UnifiedScheduleSharesStateWithExtraction)
     ECS::World world;
     AddEmitter(world);
     simulation->Update(world, kFrame);
+    simulation->EndUpdate(world);
     EXPECT_EQ(simulation->State()->LiveParticles, 12u);
 }
 
@@ -1214,5 +1184,145 @@ TEST_F(ParticleSimulationSystemTest, ACollisionEvent300KilometersOutReportsTheEx
         EXPECT_NEAR(events.Events[index].Position.X, kFarFromOrigin + 0.0125, 1.0e-3) << "event " << index;
         EXPECT_NEAR(events.Events[index].Position.Y, 605.0, 1.0e-3) << "event " << index;
         EXPECT_NEAR(events.Events[index].Position.Z, kFarFromOrigin + 0.02, 1.0e-3) << "event " << index;
+    }
+}
+
+// The reach that the simulation publishes holds each particle at its previous and current tick, its size, scale,
+// speed and step, and each trail segment's sphere, for a world-space and a local-space emitter away from the
+// origin. Render extraction culls an emitter by it before it reads a particle.
+TEST_F(ParticleSimulationSystemTest, ThePublishedReachHoldsEveryParticleAndTrailSegment)
+{
+    const std::string spreadAndTrail =
+        R"(,{"type":"property","id":3,"stage":"birth","parameters":{"target":"velocity","operation":"set","value":[)"
+        R"({"mode":"range","minimum":-2,"maximum":2},{"mode":"constant","value":3},{"mode":"range","minimum":-1,"maximum":1}]}})"
+        R"(,{"type":"property","id":4,"stage":"birth","parameters":{"target":"size","operation":"set","value":[)"
+        R"({"mode":"range","minimum":0.2,"maximum":0.7}]}})"
+        R"(,{"type":"trail","id":5,"stage":"update","parameters":{"lifetime":5,"points":8}})";
+    ECS::World world;
+    const auto worldSpace = AddEmitter(world, 6, 5.0f, spreadAndTrail);
+    const auto localSpace = AddEmitter(world, 6, 5.0f, spreadAndTrail);
+    world.GetComponentForWrite<WorldTransform>(worldSpace)->Position = Mathematics::WorldPosition{5.0, 2.0, 1.0};
+    world.GetComponentForWrite<WorldTransform>(localSpace)->Position = Mathematics::WorldPosition{-3.0, 1.0, 4.0};
+    world.GetComponentForWrite<ParticleEmitter3D>(localSpace)->LocalSpace = true;
+    ParticleSimulationSystem system(NewState());
+    for (int frame = 0; frame < 6; ++frame)
+        system.Update(world, kFrame);
+
+    for (const auto entity : {worldSpace, localSpace})
+    {
+        const auto& entry = Emitter(system, entity);
+        const auto& reach = entry.Reach;
+        const auto& channels = entry.Simulation.Channels();
+        ASSERT_EQ(channels.Count(), 6u) << "positive control: the burst is alive";
+        const Mathematics::Vector3 emitterPosition{entry.Transform[3][0], entry.Transform[3][1], entry.Transform[3][2]};
+        const Mathematics::Vector3 origin = entry.Emitter.LocalSpace ? Mathematics::Vector3{} : emitterPosition;
+        const auto positions = channels.Positions();
+        const auto previousPositions = channels.Get<Mathematics::Vector3>(Particles::ParticleChannel::PreviousPosition);
+        float farthest = 0.0f;
+        for (uint32 index = 0; index < channels.Count(); ++index)
+        {
+            farthest = std::max({farthest, (positions[index] - origin).Length(), (previousPositions[index] - origin).Length()});
+            EXPECT_LE(std::abs(channels.Sizes()[index]), reach.Size);
+            EXPECT_LE(channels.Velocities()[index].Length(), reach.Speed * (1.0f + 1.0e-6f));
+            EXPECT_LE((positions[index] - previousPositions[index]).Length(), reach.Step * (1.0f + 1.0e-6f));
+        }
+        EXPECT_NEAR(reach.Distance, farthest, farthest * 1.0e-6f) << "the reach is the farthest particle";
+        EXPECT_GT(reach.Speed, 3.0f) << "positive control: the particles move";
+        EXPECT_GE(reach.Scale, 1.0f);
+        const auto& trails = entry.Simulation.Trails();
+        ASSERT_GT(trails.ActiveCount(), 0u) << "positive control: the particles record trails";
+        for (uint32 slot = 0; slot < trails.SlotCount(); ++slot)
+        {
+            if (!trails.IsActive(slot))
+                continue;
+            for (uint32 index = 1; index < trails.PointCount(slot); ++index)
+            {
+                const auto& before = trails.Point(slot, index - 1);
+                const auto& point = trails.Point(slot, index);
+                const Mathematics::Vector3 middle = (before.Position + point.Position) * 0.5f;
+                EXPECT_LE((middle - emitterPosition).Length() + (point.Position - before.Position).Length() * 0.5f,
+                          reach.TrailDistance * (1.0f + 1.0e-6f));
+                EXPECT_LE(point.Size, reach.TrailSize);
+            }
+        }
+    }
+    // A paused world-space emitter that moves leaves its particles where they are; its reach follows its position.
+    world.GetComponentForWrite<ParticleEmitter3D>(worldSpace)->SimulationSpeed = 0.0f;
+    world.GetComponentForWrite<WorldTransform>(worldSpace)->Position = Mathematics::WorldPosition{9.0, 2.0, 1.0};
+    system.Update(world, kFrame);
+    const auto& paused = Emitter(system, worldSpace);
+    const Mathematics::Vector3 movedTo{paused.Transform[3][0], paused.Transform[3][1], paused.Transform[3][2]};
+    const auto pausedPositions = paused.Simulation.Channels().Positions();
+    const auto pausedPrevious = paused.Simulation.Channels().Get<Mathematics::Vector3>(Particles::ParticleChannel::PreviousPosition);
+    float farthestFromMove = 0.0f;
+    for (uint32 index = 0; index < paused.Simulation.Count(); ++index)
+        farthestFromMove = std::max({farthestFromMove, (pausedPositions[index] - movedTo).Length(),
+                                     (pausedPrevious[index] - movedTo).Length()});
+    EXPECT_NEAR(paused.Reach.Distance, farthestFromMove, farthestFromMove * 1.0e-6f);
+}
+
+// A paused preview that seeks back to the same time after a parameter edit shows the edited particles, and the
+// reach holds them. The seek ends in one frame at the same clock and count, at the same place.
+TEST_F(ParticleSimulationSystemTest, ASeekToTheSameTimeAfterAParameterEditMeasuresTheReachAgain)
+{
+    ECS::World world;
+    const auto asset = AddStackAsset(SizedBurst(6, 0.5f));
+    const auto entity = AddEmitterOf(world, asset->GetGUID());
+    world.AddComponentImmediate(entity, ParticlePlayback{});
+    ParticleSimulationSystem system(NewState());
+    auto* playback = world.GetComponentForWrite<ParticlePlayback>(entity);
+    playback->Paused = true;
+    playback->SeekTime = 0.1;
+    ++playback->Seek;
+    system.Update(world, kFrame);
+    ASSERT_FALSE(Emitter(system, entity).PreviewSeek.Pending) << "positive control: the seek ends in one frame";
+    ASSERT_EQ(Emitter(system, entity).Simulation.Count(), 6u);
+    ASSERT_FLOAT_EQ(Emitter(system, entity).Reach.Size, 0.5f);
+
+    ASSERT_TRUE(asset->LoadFromData(Bytes(SizedBurst(6, 2.0f))));
+    system.Update(world, kFrame);
+    ++world.GetComponentForWrite<ParticlePlayback>(entity)->Seek;
+    system.Update(world, kFrame);
+    const auto& entry = Emitter(system, entity);
+    ASSERT_FALSE(entry.PreviewSeek.Pending);
+    ASSERT_FLOAT_EQ(entry.Simulation.Channels().Sizes()[0], 2.0f) << "positive control: the seek runs the edited stack";
+    EXPECT_FLOAT_EQ(entry.Reach.Size, 2.0f);
+}
+
+// A paused emitter and an emitter at simulation speed 0 take no tick. Their simulation revision stays the same,
+// so the system keeps their reach and does not measure it again in the frames that follow.
+TEST_F(ParticleSimulationSystemTest, APausedEmitterKeepsItsReachWithoutANewMeasure)
+{
+    constexpr float kMarker = -1.0f;
+    const std::string rise =
+        R"(,{"type":"property","id":3,"stage":"birth","parameters":{"target":"velocity","operation":"set","value":[)"
+        R"({"mode":"constant","value":0},{"mode":"constant","value":3},{"mode":"constant","value":0}]}})";
+    ECS::World world;
+    const auto paused = AddEmitter(world, 6, 5.0f, rise);
+    const auto stopped = AddEmitter(world, 6, 5.0f, rise);
+    ParticleSimulationSystem system(NewState());
+    for (int frame = 0; frame < 4; ++frame)
+        system.Update(world, kFrame);
+    world.GetComponentForWrite<ParticlePlayback>(paused)->Paused = true;
+    world.GetComponentForWrite<ParticleEmitter3D>(stopped)->SimulationSpeed = 0.0f;
+    system.Update(world, kFrame);
+
+    uint64 revisions[2] = {};
+    const ECS::EntityHandle entities[2] = {paused, stopped};
+    for (int index = 0; index < 2; ++index)
+    {
+        auto& entry = **system.State()->Emitters.Find(entities[index]);
+        ASSERT_EQ(entry.Simulation.Count(), 6u) << "positive control: the burst is alive";
+        ASSERT_GT(entry.Reach.Distance, 0.0f) << "positive control: the reach was measured";
+        entry.Reach.Distance = kMarker;
+        revisions[index] = entry.Simulation.Revision();
+    }
+    for (int frame = 0; frame < 3; ++frame)
+        system.Update(world, kFrame);
+    for (int index = 0; index < 2; ++index)
+    {
+        const auto& entry = Emitter(system, entities[index]);
+        EXPECT_EQ(entry.Simulation.Revision(), revisions[index]) << "emitter " << index;
+        EXPECT_EQ(entry.Reach.Distance, kMarker) << "emitter " << index << ": the reach was measured again";
     }
 }

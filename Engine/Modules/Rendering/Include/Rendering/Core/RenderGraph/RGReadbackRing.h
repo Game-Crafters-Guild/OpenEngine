@@ -130,6 +130,8 @@ class RGReadbackRing
     // (see Init). Callers never need this — RecordResolve covers both shapes —
     // but a test asserting the split happened does.
     bool SlotsAreSplit() const { return !m_WriteBuffers.empty(); }
+    // True while at least one scheduled write has not been consumed, dropped, or retired.
+    bool HasPending() const { return !m_Pending.empty(); }
     uint32_t Count() const { return m_Count; }
     uint64_t SlotBytes() const { return m_SlotBytes; }
 

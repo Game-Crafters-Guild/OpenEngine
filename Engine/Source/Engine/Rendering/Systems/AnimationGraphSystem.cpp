@@ -25,21 +25,25 @@
 #include "Components/Animation/Animator.h"
 #include "Components/Animation/AnimatorRef.h"
 #include "Components/Animation/SkeletonRef.h"
+#include "Components/Hierarchy.h"
+#include "Components/HierarchyQueries.h"
 #include "Components/Transform.h"
 #include "Core/Engine.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
+#include "Physics/PhysicsWorld.h"
+#include "PhysicsECS/PhysicsWorldService.h"
 #include "PhysicsECS/Components/CharacterController.h"
 #include "ECSModules/Rendering/ClipStore.h"
 #include "ECSModules/Rendering/SkeletonStore.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/TimelinePlayback.h"
 #include "Logger/Logger.h"
+#include "Mathematics/MatrixOps.h"
 #include "Types/StringId.h"
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 #include <memory>
 
 namespace GameEngine { namespace Engine::Renderer {
@@ -74,26 +78,69 @@ using Animation::RootMotionDelta;
 using Animation::StateMachineNode;
 using Animation::TwoBoneIKNode;
 
-constexpr float32 kMaxRootMotionSpeed = 20.0f;
-constexpr float32 kMinRootMotionDiscontinuityMeters = 2.0f;
+// Turns the entity by `turn` on its right side and keeps its place and scale.
+void TurnEntity(Transform& transform, const Mathematics::Quaternion& turn)
+{
+    transform = Transform::FromTRS(transform.Position, (transform.GetRotation() * turn).Normalized(),
+                                   transform.GetScale());
+}
 
-void ApplyRootMotion(ECS::World& world, ECS::EntityHandle rootEntity, const RootMotionDelta& delta)
+// Moves the entity by the root motion of a frame of `gameplaySeconds`: the travel at the entity's scale in the facing
+// before the turn, then the turn. With an enabled CharacterController, the travel, its time and the turn wait for the
+// next physics step, and the controller's writeback draws the character's pose on the Transform.
+void ApplyRootMotion(ECS::World& world, ECS::EntityHandle rootEntity, const RootMotionDelta& delta,
+                     float32 gameplaySeconds)
 {
     auto* transform = world.GetComponentForWrite<Transform>(rootEntity);
     if (!transform)
         return;
 
-    Mathematics::Vector3 disp = transform->GetRotation().Rotate(delta.Translation);
+    const bool turns = delta.Rotation.GetGLM() != Mathematics::Quaternion::Identity().GetGLM();
     if (auto* character = world.GetComponentForWrite<CharacterController>(rootEntity);
         character && ECS::Entity(&world, rootEntity).IsEnabled<CharacterController>())
     {
-        character->animationDisplacementX = disp.x;
-        character->animationDisplacementY = disp.y;
-        character->animationDisplacementZ = disp.z;
+        // A pose that changes in no time, as in a paused game, has no velocity to give.
+        if (gameplaySeconds <= 0.0f)
+            return;
+        // The drawn Transform of a character trails its physics pose, so the character travels in the facing of its
+        // physics character with the turn that waits for the next step.
+        const Physics::PhysicsWorld* physics = PhysicsECS::PhysicsWorldService::TryGet();
+        const bool hasCharacter = physics && character->initialized && physics->IsCharacterValid(character->character);
+        Mathematics::Quaternion facing = transform->GetRotation();
+        if (hasCharacter)
+        {
+            facing = physics->GetCharacterTransform(character->character).rotation;
+            if (character->animationTurn != 0.0f)
+                facing = facing * Animation::TurnAboutUp(character->animationTurn);
+        }
+        // The travel is in world meters, so the scale of the entity and its parents scales it on each axis of the
+        // character, as it scales the drawn mesh.
+        Transform drawn;
+        drawn.Basis = Components::ComputeWorldPose(world, rootEntity).Basis;
+        const Mathematics::Vector3 scale = drawn.GetScale();
+        const Mathematics::Vector3 disp = facing.Rotate(Mathematics::Vector3(
+            delta.Translation.x * scale.x, delta.Translation.y * scale.y, delta.Translation.z * scale.z));
+        character->animationDisplacementX += disp.x;
+        character->animationDisplacementY += disp.y;
+        character->animationDisplacementZ += disp.z;
+        character->animationDisplacementSeconds += gameplaySeconds;
         character->hasAnimationDisplacement = true;
+        // Only a frame that turns adds to the turn's seconds, so the turn's last piece arrives at the next step.
+        if (turns && hasCharacter)
+        {
+            character->animationTurn += 2.0f * std::atan2(delta.Rotation.GetGLM().y, delta.Rotation.GetGLM().w);
+            character->animationTurnSeconds += gameplaySeconds;
+        }
+        else if (turns)
+            TurnEntity(*transform, delta.Rotation);
         return;
     }
+    // The basis that draws the mesh, the entity's turn times its own scale, carries the travel. The parents apply their
+    // scale to the Transform's place.
+    const Mathematics::Vector3 disp = transform->Basis.Transform(delta.Translation);
     transform->Translate(disp.x, disp.y, disp.z);
+    if (turns)
+        TurnEntity(*transform, delta.Rotation);
 }
 
 void BindClipPlayers(AnimGraphNode* node, AssetManager& assetManager)
@@ -274,19 +321,38 @@ void ConsumeGraphCommand(Animator& animator)
 
 // Bit-exact: a paused graph re-evaluates the identical pose, and no epsilon
 // may hide a real palette change.
-template <typename Element>
-bool SameBits(const std::vector<Element>& a, const std::vector<Element>& b)
+bool SamePoseBits(const Animation::AnimationPose& first, const Animation::AnimationPose& second)
 {
-    return a.size() == b.size() &&
-           (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(Element)) == 0);
+    using Mathematics::Quaternion;
+    using Mathematics::SameBits;
+    using Mathematics::Vector3;
+    static_assert(sizeof(Vector3) == 3 * sizeof(float32), "pose comparison assumes unpadded vectors");
+    static_assert(sizeof(Quaternion) == 4 * sizeof(float32), "pose comparison assumes unpadded quaternions");
+    return first.BoneCount == second.BoneCount &&
+           std::ranges::equal(first.Positions, second.Positions, SameBits<Vector3>) &&
+           std::ranges::equal(first.Rotations, second.Rotations, SameBits<Quaternion>) &&
+           std::ranges::equal(first.Scales, second.Scales, SameBits<Vector3>);
 }
 
-bool SamePoseBits(const Animation::AnimationPose& a, const Animation::AnimationPose& b)
+// Gives `context` the skeleton with the most bones of `parts`, the subtree of the Animator. The pose has the rows of
+// that skeleton, so a small part of a character, such as its hair, does not take the rows of the body.
+void TargetLargestSkeleton(const ECS::World& world, const std::vector<ECS::EntityHandle>& parts,
+                           const SkeletonStore& skeletons, EvaluationContext& context)
 {
-    static_assert(sizeof(Mathematics::Vector3) == 3 * sizeof(float32), "pose comparison assumes unpadded vectors");
-    static_assert(sizeof(Mathematics::Quaternion) == 4 * sizeof(float32), "pose comparison assumes unpadded quaternions");
-    return a.BoneCount == b.BoneCount && SameBits(a.Positions, b.Positions) &&
-           SameBits(a.Rotations, b.Rotations) && SameBits(a.Scales, b.Scales);
+    for (const ECS::EntityHandle part : parts)
+    {
+        const auto* skeletonRef = world.GetComponent<SkeletonRef>(part);
+        if (!skeletonRef || skeletonRef->skeletonId == 0 || skeletonRef->skeletonId == context.TargetSkeletonId)
+            continue;
+        // The stamp comes first: a write between the two leaves an old stamp, and the clips find their bones again.
+        const uint64 stamp = skeletons.GetSkeletonWriteStamp(skeletonRef->skeletonId);
+        const Animation::SkeletonData* skeleton = skeletons.Get(skeletonRef->skeletonId);
+        if (!skeleton || (context.TargetSkeleton && skeleton->BoneCount <= context.TargetSkeleton->BoneCount))
+            continue;
+        context.TargetSkeleton = skeleton;
+        context.TargetSkeletonId = skeletonRef->skeletonId;
+        context.TargetSkeletonStamp = stamp;
+    }
 }
 
 } // namespace
@@ -303,116 +369,205 @@ bool AnimationGraphSystem::PaletteInputsChanged() const
     return false;
 }
 
-void AnimationGraphSystem::Update(ECS::World& world, float32 deltaTime)
+std::optional<Animation::ParentRest> AnimationGraphSystem::RootRestOf(uint32 skeletonId,
+                                                                      const Animation::SkeletonData& skeleton)
+{
+    const uint64 writeStamp = SkeletonStore::Instance().GetSkeletonWriteStamp(skeletonId);
+    RootRest& cached = m_RootRests[skeletonId];
+    if (cached.WriteStamp != writeStamp)
+    {
+        cached.WriteStamp = writeStamp;
+        cached.Rest = Animation::RestAboveBone(skeleton, 0);
+    }
+    return cached.Rest;
+}
+
+bool AnimationGraphSystem::UpdateAnimator(ECS::World& world, ECS::EntityHandle rootEntity, const Animator& animator,
+                                          float32 deltaTime)
 {
     auto& store = AnimationGraphStore::Instance();
     auto& skStore = SkeletonStore::Instance();
-    m_WrittenRuntimes.clear();
-    m_FramePaletteInputs.clear();
-    m_FramePoseCount = 0;
+    // The row is bound const. Each change goes through `written`, which reports it to the batch stamp after the query.
+    bool wrote = false;
+    const auto written = [&animator, &wrote]() -> Animator& {
+        wrote = true;
+        return const_cast<Animator&>(animator);
+    };
 
-    world.Query<ECS::Write<Animator>>().Each([&](ECS::EntityHandle rootEntity, Animator& animator) {
-        if (!animator.active || animator.source != AnimatorPlaybackSource::Graph)
+    if (!PlaysGraph(&animator))
+    {
+        if (animator.graphRuntimeId != 0)
+            ReleaseGraph(written());
+        return wrote;
+    }
+
+    if (animator.pendingCommand != AnimatorPlaybackCommand::None)
+        ConsumeGraphCommand(written());
+
+    if (animator.source != AnimatorPlaybackSource::Graph)
+        return wrote;
+
+    const GUID requested = animator.graphGuid.ToGuid();
+    if (!requested.IsNull() && requested != animator.graphInstanceGuid)
+    {
+        if (animator.graphRuntimeId != 0)
+            store.Destroy(animator.graphRuntimeId);
+        AssetManager* assets = EngineCore::GetInstance().TryGetAssetManager();
+        written().graphRuntimeId = assets ? InstantiateGraph(requested, *assets) : 0;
+        written().graphInstanceGuid = assets ? requested : GUID::Null();
+    }
+
+    CollectPoseSubtree(world, rootEntity, m_ParentIndex, m_Subtree);
+    LeaveOutOtherCharacters(world, m_Subtree, m_OtherCharacters);
+    for (ECS::EntityHandle entity : m_Subtree)
+    {
+        auto* animRef = world.GetComponent<AnimatorRef>(entity);
+        if (!animRef || animRef->ClipIndex == 0)
+            continue;
+        AnimatorRef updated = *animRef;
+        updated.ClipIndex = 0;
+        updated.ClearBlend();
+        world.AddComponentImmediate(entity, updated);
+    }
+
+    AnimationGraphPlayer* player = store.Get(animator.graphRuntimeId);
+    if (!player && animator.graphRuntimeId != 0 && !requested.IsNull())
+    {
+        // Stale handle (duplicate teardown, generation mismatch). Re-bind.
+        if (AssetManager* assets = EngineCore::GetInstance().TryGetAssetManager())
         {
-            if (animator.graphRuntimeId != 0)
-                ReleaseGraph(animator);
-            return;
-        }
-
-        ConsumeGraphCommand(animator);
-
-        if (animator.source != AnimatorPlaybackSource::Graph)
-            return;
-
-        const GUID requested = animator.graphGuid.ToGuid();
-        if (!requested.IsNull() && requested != animator.graphInstanceGuid)
-        {
-            if (animator.graphRuntimeId != 0)
-                store.Destroy(animator.graphRuntimeId);
-            animator.graphRuntimeId = InstantiateGraph(requested, EngineCore::GetInstance().GetAssetManager());
-            animator.graphInstanceGuid = requested;
-        }
-
-        CollectEntitiesInSubtree(world, rootEntity, m_ParentIndex, m_Subtree);
-        for (ECS::EntityHandle entity : m_Subtree)
-        {
-            auto* animRef = world.GetComponent<AnimatorRef>(entity);
-            if (!animRef || animRef->ClipIndex == 0)
-                continue;
-            AnimatorRef updated = *animRef;
-            updated.ClipIndex = 0;
-            updated.ClearBlend();
-            world.AddComponentImmediate(entity, updated);
-        }
-
-        AnimationGraphPlayer* player = store.Get(animator.graphRuntimeId);
-        if (!player && animator.graphRuntimeId != 0 && !requested.IsNull())
-        {
-            // Stale handle (duplicate teardown, generation mismatch). Re-bind.
-            animator.graphRuntimeId = InstantiateGraph(requested, EngineCore::GetInstance().GetAssetManager());
-            animator.graphInstanceGuid = requested;
+            written().graphRuntimeId = InstantiateGraph(requested, *assets);
+            written().graphInstanceGuid = requested;
             player = store.Get(animator.graphRuntimeId);
         }
-        if (!player)
-            return;
+    }
+    if (!player)
+        return wrote;
 
-        EvaluationContext ctx;
-        ctx.DeltaTime = animator.graphPaused
-            ? 0.0f
-            : std::max(0.0f, deltaTime) * std::max(0.0f, animator.speedScale);
-        ctx.Events = Animation::AnimationEventCollectorStore::Instance().Get(animator.eventCollectorId);
-        for (ECS::EntityHandle entity : m_Subtree)
+    EvaluationContext ctx;
+    ctx.DeltaTime = animator.graphPaused
+        ? 0.0f
+        : std::max(0.0f, deltaTime) * std::max(0.0f, animator.speedScale);
+    ctx.Events = Animation::AnimationEventCollectorStore::Instance().Get(animator.eventCollectorId);
+    if (animator.rootMotionLocal)
+        ctx.RootBone = 0;
+    TargetLargestSkeleton(world, m_Subtree, skStore, ctx);
+    const std::optional<Animation::ParentRest> rootRest = animator.rootMotionLocal && ctx.TargetSkeleton
+                                                              ? RootRestOf(ctx.TargetSkeletonId, *ctx.TargetSkeleton)
+                                                              : std::nullopt;
+    ctx.RootParentRest = rootRest ? &*rootRest : nullptr;
+
+    StringId triggers[Animator::kPendingGraphParamCapacity] = {};
+    const uint32 triggerCount =
+        animator.pendingGraphParamCount != 0 ? ApplyPendingParams(written(), *player, triggers) : 0;
+    player->Evaluate(ctx, m_Pose);
+    for (uint32 i = 0; i < triggerCount; ++i)
+        player->ResetTrigger(triggers[i]);
+
+    if (animator.rootMotionLocal)
+    {
+        const bool hadPrevious = player->RootMotion.HasPrevious();
+        const RootMotionDelta delta = player->RootMotion.Extract(m_Pose, ctx.TargetSkeleton, ctx.RootParentRest);
+        // A clip key that is not a finite number moves nothing, so the entity keeps a valid place and turn.
+        if (!animator.graphPaused && hadPrevious && std::isfinite(delta.Translation.Length()) &&
+            std::isfinite(delta.Rotation.GetGLM().w) && std::isfinite(delta.Rotation.GetGLM().y))
+            ApplyRootMotion(world, rootEntity, delta, deltaTime);
+    }
+
+    const size_t recordsBefore = m_FramePaletteInputs.size();
+    for (ECS::EntityHandle entity : m_Subtree)
+    {
+        auto* animRef = world.GetComponent<AnimatorRef>(entity);
+        auto* sref = world.GetComponent<SkeletonRef>(entity);
+        if (!animRef || !sref || sref->skeletonId == 0 || sref->runtimeId == 0)
+            continue;
+
+        // The meshes of a model share a runtime. The first one writes its palette, and each of them draws with it.
+        if (!m_WrittenRuntimes.contains(sref->runtimeId))
         {
-            auto* sref = world.GetComponent<SkeletonRef>(entity);
-            if (!sref || sref->skeletonId == 0)
-                continue;
-            ctx.TargetSkeleton = skStore.Get(sref->skeletonId);
-            if (ctx.TargetSkeleton)
-                break;
-        }
-
-        StringId triggers[Animator::kPendingGraphParamCapacity] = {};
-        const uint32 triggerCount = ApplyPendingParams(animator, *player, triggers);
-        player->Evaluate(ctx, m_Pose);
-        for (uint32 i = 0; i < triggerCount; ++i)
-            player->ResetTrigger(triggers[i]);
-
-        if (animator.rootMotionLocal)
-        {
-            const bool hadPrevious = player->RootMotion.HasPrevious();
-            const RootMotionDelta delta = player->RootMotion.Extract(m_Pose);
-            const float32 maxLen = std::max(kMinRootMotionDiscontinuityMeters,
-                                            kMaxRootMotionSpeed * ctx.DeltaTime);
-            if (!animator.graphPaused && hadPrevious && delta.Translation.Length() <= maxLen)
-                ApplyRootMotion(world, rootEntity, delta);
-        }
-
-        const size_t recordsBefore = m_FramePaletteInputs.size();
-        for (ECS::EntityHandle entity : m_Subtree)
-        {
-            auto* animRef = world.GetComponent<AnimatorRef>(entity);
-            auto* sref = world.GetComponent<SkeletonRef>(entity);
-            if (!animRef || !sref || sref->skeletonId == 0 || sref->runtimeId == 0)
-                continue;
-
-            if (!m_WrittenRuntimes.insert(sref->runtimeId).second)
-                continue;
-
             const auto* skel = skStore.Get(sref->skeletonId);
             auto* runtime = skStore.GetRuntime(sref->runtimeId);
             if (!skel || !runtime || skel->BoneCount == 0)
                 continue;
 
-            Animation::EmitSkinMatricesFromAnimationPose(*skel, m_Pose, runtime->CompactSkinMatrices, m_Workspace);
+            Animation::EmitSkinMatricesFromAnimationPose(*skel, m_Pose, skStore.WriteRuntimePalette(sref->runtimeId),
+                                                         m_Workspace);
+            CopyWatchedBones(*skel, m_Workspace, *runtime);
             m_FramePaletteInputs.push_back(PaletteInputs{sref->runtimeId, sref->skeletonId, m_FramePoseCount});
+            m_WrittenRuntimes.insert(sref->runtimeId);
         }
-        if (m_FramePaletteInputs.size() != recordsBefore)
+        world.WriteAndMarkIfDifferent(entity, &AnimatorRef::PosedByGraph, true);
+        m_FramePosedParts.push_back(entity);
+    }
+    if (m_FramePaletteInputs.size() != recordsBefore)
+    {
+        if (m_FramePoses.size() == m_FramePoseCount)
+            m_FramePoses.emplace_back();
+        m_FramePoses[m_FramePoseCount++].CopyFrom(m_Pose);
+    }
+    return wrote;
+}
+
+void AnimationGraphSystem::ReleaseLostParts(ECS::World& world)
+{
+    // A part goes off or comes on by a structural change.
+    const std::size_t structuralVersion = world.GetStructuralChangeVersion();
+    const bool posesTheSameParts = m_FramePosedParts == m_LastPosedParts;
+    if (posesTheSameParts && (m_SwitchedOffParts.empty() || structuralVersion == m_StructuralVersion))
+        return;
+    m_StructuralVersion = structuralVersion;
+
+    m_SortedPosedParts.clear();
+    if (posesTheSameParts)
+    {
+        // Each part of the last update is posed again, and no part that was off is.
+        m_LastPosedParts.clear();
+    }
+    else
+    {
+        m_SortedPosedParts = m_FramePosedParts;
+        std::ranges::sort(m_SortedPosedParts);
+    }
+    m_LastPosedParts.insert(m_LastPosedParts.end(), m_SwitchedOffParts.begin(), m_SwitchedOffParts.end());
+    m_SwitchedOffParts.clear();
+    for (const ECS::EntityHandle part : m_LastPosedParts)
+    {
+        if (!world.IsValid(part) || std::ranges::binary_search(m_SortedPosedParts, part))
+            continue;
+        if (!ECS::Entity(&world, part).IsEnabledInHierarchy())
         {
-            if (m_FramePoses.size() == m_FramePoseCount)
-                m_FramePoses.emplace_back();
-            m_FramePoses[m_FramePoseCount++].CopyFrom(m_Pose);
+            m_SwitchedOffParts.push_back(part);
+            continue;
         }
-    });
+        if (!world.WriteAndMarkIfDifferent(part, &AnimatorRef::PosedByGraph, false))
+            continue;
+        const auto* skeletonRef = world.GetComponent<SkeletonRef>(part);
+        if (skeletonRef && !m_WrittenRuntimes.contains(skeletonRef->runtimeId))
+            SkeletonStore::Instance().ShowBindPose(skeletonRef->runtimeId);
+    }
+    m_LastPosedParts.swap(m_FramePosedParts);
+}
+
+void AnimationGraphSystem::Update(ECS::World& world, float32 deltaTime)
+{
+    m_WrittenRuntimes.clear();
+    m_FramePaletteInputs.clear();
+    m_FramePoseCount = 0;
+    m_WrittenChunks.clear();
+    m_FramePosedParts.clear();
+
+    world.Query<ECS::Read<Animator>>().BatchEach(
+        [&](const ECS::EntityHandle* entities, const Animator* animators, size_t count) {
+            bool wrote = false;
+            for (size_t row = 0; row < count; ++row)
+                wrote |= UpdateAnimator(world, entities[row], animators[row], deltaTime);
+            // The stamp marks the whole chunk column, so one entity stands for its chunk.
+            if (wrote)
+                m_WrittenChunks.push_back(entities[0]);
+        });
+    world.StampComponentWriteBatch(m_WrittenChunks.data(), m_WrittenChunks.size(),
+                                   ECS::GetComponentTypeId<Animator>());
+    ReleaseLostParts(world);
 
     // Report palette content only when it can differ from the last update's
     // (m_LastPaletteInputs contract in the header).

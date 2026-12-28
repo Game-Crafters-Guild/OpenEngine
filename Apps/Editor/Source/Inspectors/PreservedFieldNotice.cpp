@@ -3,9 +3,11 @@
 #include "ECS/UnresolvedComponentStore.h"
 #include "ECS/World.h"
 #include "EditorContext.h"
+#include "Scene/SceneIO.h"
 #include "Scene/SceneSchemaRegistry.h"
 #include "UI/Controls/InspectorNotice.h"
 #include "UI/UIElement.h"
+#include "UndoRedo/EntityComponentsEdit.h"
 #include "Types/StringUtils.h"
 
 #include <algorithm>
@@ -36,20 +38,38 @@ const ECS::PreservedField* FindPreservedField(const ECS::World& world, ECS::Enti
     return nullptr;
 }
 
-// Keyed on the handle rather than the PreservedField pointer: discarding rewrites the store's
-// vector, so any pointer into it dies with the erase. The scene changes: the next save writes it
-// without the authored text, so the scene is marked as changed.
-void DiscardPreservedField(ECS::World& world, ECS::EntityHandle entity, ECS::ComponentTypeId typeId,
-                           const std::string& field, const EditorContext* editorContext,
-                           const std::function<void()>& onDiscarded)
+// Drops the kept line of `field` as the step `label` of the history. `field` and `onDiscarded` are copies: the step can
+// destroy the button that has them.
+void DiscardPreservedField(ECS::World& world, ECS::EntityHandle entity, ECS::ComponentTypeId typeId, std::string field,
+                           const std::string& label, const EditorContext* editorContext,
+                           std::function<void()> onDiscarded)
 {
-    if (!world.IsValid(entity))
-        return;
-    world.GetUnresolvedComponents().DiscardField(entity, typeId, field);
-    if (editorContext && editorContext->OnSceneDirty)
-        editorContext->OnSceneDirty();
+    const auto discard = [&]
+    {
+        if (!world.GetUnresolvedComponents().DiscardField(entity, typeId, field))
+            return false;
+        // A reader of the component can also read its kept fields: the component counts as written.
+        world.StampComponentWriteBatch(&entity, 1, typeId);
+        return true;
+    };
+    (void)CommitAnnouncedComponentsEdit(world, entity, editorContext ? editorContext->UndoRedo : nullptr,
+                                        editorContext ? editorContext->ChangeNotifications : nullptr, label,
+                                        {&typeId, 1}, discard);
     if (onDiscarded)
         onDiscarded();
+}
+
+// The text of the notice of a kept link, or of a value that this build cannot read. A named field stands first.
+std::string NoticeText(const ECS::World& world, const ECS::PreservedField& pf, bool nameTheField)
+{
+    if (const std::string link = Scene::DescribeKeptLink(world, pf); !link.empty())
+        return nameTheField ? pf.Field + ": " + link : link;
+    return nameTheField ? "Authored value \"" + pf.RawText + "\" for " + pf.Field +
+                              " could not be read by this build. That field shows what it fell back "
+                              "to; saving writes the authored value back, not that fallback."
+                        : "Authored value \"" + pf.RawText +
+                              "\" could not be read by this build. The field below shows what it fell "
+                              "back to; saving writes the authored value back, not that fallback.";
 }
 
 // The notice itself: what the user authored, that it could not be read, and the one action that
@@ -63,23 +83,16 @@ void EmitNotice(UIElement* parent, ECS::World& world, ECS::EntityHandle entity,
                 const EditorContext* editorContext, const std::function<void()>& onDiscarded)
 {
     // The authored text first: it is the thing the user wrote and cannot see anywhere else.
-    auto notice = std::make_unique<EditorUI::InspectorNotice>(
-        nameTheField ? "Authored value \"" + pf.RawText + "\" for " + pf.Field +
-                           " could not be read by this build. That field shows what it fell back "
-                           "to; saving writes the authored value back, not that fallback."
-                     : "Authored value \"" + pf.RawText +
-                           "\" could not be read by this build. The field below shows what it fell "
-                           "back to; saving writes the authored value back, not that fallback.");
+    auto notice = std::make_unique<EditorUI::InspectorNotice>(NoticeText(world, pf, nameTheField));
 
     ECS::World* worldPtr = &world;
     const std::string authoredField = pf.Field;
     notice->SetAction("Discard preserved value",
-                      "Forget the authored value: the next save writes this field's current value. This cannot "
-                      "be undone",
+                      "Forget the authored value: the next save writes this field's current value.",
                       [worldPtr, entity, typeId, authoredField, editorContext, onDiscarded]()
                       {
-                          DiscardPreservedField(*worldPtr, entity, typeId, authoredField, editorContext,
-                                                onDiscarded);
+                          DiscardPreservedField(*worldPtr, entity, typeId, authoredField, "Discard Preserved Value",
+                                                editorContext, onDiscarded);
                       });
     parent->AddChild(std::move(notice));
 }
@@ -97,11 +110,10 @@ void EmitAwaitedFieldNotice(UIElement* parent, ECS::World& world, ECS::EntityHan
 
     ECS::World* worldPtr = &world;
     const std::string authoredField = pf.Field;
-    notice->SetAction("Remove line",
-                      "Remove this line: the next save writes the scene without it. This cannot be undone",
+    notice->SetAction("Remove line", "Remove this line: the next save writes the scene without it.",
                       [worldPtr, entity, typeId, authoredField, editorContext, onDiscarded]()
                       {
-                          DiscardPreservedField(*worldPtr, entity, typeId, authoredField, editorContext,
+                          DiscardPreservedField(*worldPtr, entity, typeId, authoredField, "Remove Line", editorContext,
                                                 onDiscarded);
                       });
     parent->AddChild(std::move(notice));

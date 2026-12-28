@@ -43,8 +43,8 @@ struct APoseDetectionResult
 };
 
 // True when the rest pose of the source skeleton, viewed via the canonical
-// mapping, has the arms hanging down 30+ degrees from horizontal (Synty-
-// style A-pose). T-pose returns false. The detection walks parent-rest-
+// mapping, has the arms hanging down 30+ degrees from horizontal (an
+// A-pose). T-pose returns false. The detection walks parent-rest-
 // translation chains so the source skeleton must have its hierarchy + rest
 // translations populated.
 APoseDetectionResult DetectAPose(const SkeletonData& skel,

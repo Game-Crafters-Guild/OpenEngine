@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -16,6 +17,7 @@
 namespace GameEngine::Editor
 {
 class EditorModuleRegistries;
+class UndoRedoService;
 
 // What a package module registers to add a native toolbar menu item — the
 // native sibling of the script-driven ScriptMenuRegistry items. Path is a
@@ -47,23 +49,23 @@ struct EditorMenuItemSnapshot
     bool SeparatorBefore = false;
 };
 
-/// What a folder menu item's Action did. It has no default: an Action returns one of the three factories, so an item
+/// What a folder or asset menu item's Action did. It has no default: an Action returns one of the three factories, so an item
 /// cannot report a failed create, or hide one, by leaving a field at its default.
-class EditorDirectoryItemOutcome
+class EditorMenuItemOutcome
 {
   public:
     /// The item wrote `file` in the folder; the Assets panel selects it and starts its rename. An empty `file` is a
     /// failed create, so an item can pass on the path of a create function that returns an empty path on a failure.
-    static EditorDirectoryItemOutcome Created(std::filesystem::path file)
+    static EditorMenuItemOutcome Created(std::filesystem::path file)
     {
         const bool failed = file.empty();
-        return EditorDirectoryItemOutcome(std::move(file), failed);
+        return EditorMenuItemOutcome(std::move(file), failed);
     }
     /// The item did its work and has no file to show, for example because it queued work.
-    static EditorDirectoryItemOutcome NoFile() { return EditorDirectoryItemOutcome({}, false); }
+    static EditorMenuItemOutcome NoFile() { return EditorMenuItemOutcome({}, false); }
     /// The item had to write a file and wrote none. The Assets panel tells the user that the item was not created in
     /// the folder and that the Log has the details; the item logs the cause and the fix as an error.
-    static EditorDirectoryItemOutcome CreateFailed() { return EditorDirectoryItemOutcome({}, true); }
+    static EditorMenuItemOutcome CreateFailed() { return EditorMenuItemOutcome({}, true); }
 
     /// The file to show; empty after NoFile and after a failed create.
     const std::filesystem::path& GetCreatedFile() const { return m_CreatedFile; }
@@ -71,7 +73,7 @@ class EditorDirectoryItemOutcome
     bool IsCreateFailed() const { return m_CreateFailed; }
 
   private:
-    EditorDirectoryItemOutcome(std::filesystem::path createdFile, bool createFailed)
+    EditorMenuItemOutcome(std::filesystem::path createdFile, bool createFailed)
         : m_CreatedFile(std::move(createdFile)), m_CreateFailed(createFailed)
     {
     }
@@ -89,11 +91,33 @@ struct EditorDirectoryMenuItemDescriptor
     // and 50.
     int32_t Priority = 0;
     std::string Icon;
-    std::function<EditorDirectoryItemOutcome(const std::filesystem::path& folder)> Action;
+    std::function<EditorMenuItemOutcome(const std::filesystem::path& folder)> Action;
 };
 
 // Snapshot row the folder context menu consumes; the registry assigns the ids.
 struct EditorDirectoryMenuItemSnapshot
+{
+    uint32_t CommandId = 0;
+    std::string Path;
+    int32_t Priority = 0;
+    std::string Icon;
+};
+
+/// An asset menu item: an item of the Assets panel's context menu on files. Path is its place there ("Item" or
+/// "Submenu/Item"); Icon is an EditorIcons path or empty. The files are the selection, or the file the menu opened on.
+struct EditorAssetMenuItemDescriptor
+{
+    std::string Path;
+    int32_t Priority = 0;
+    std::string Icon;
+    /// Whether the item shows for `files`. It runs on the UI thread each time the menu opens, so it stays cheap.
+    std::function<bool(std::span<const std::filesystem::path> files)> AppliesTo;
+    /// Runs the item on `files`; `undo` is the undo service of the panel that runs it, or null.
+    std::function<EditorMenuItemOutcome(std::span<const std::filesystem::path> files, UndoRedoService* undo)> Action;
+};
+
+// Snapshot row the asset context menu consumes; the registry assigns the ids.
+struct EditorAssetMenuItemSnapshot
 {
     uint32_t CommandId = 0;
     std::string Path;
@@ -152,6 +176,18 @@ public:
         const std::function<void(std::string_view itemPath, const std::filesystem::path& folder)>& reportCreateFailed)
         const;
 
+    // Asset menu items. A same-Path registration replaces forward and keeps its command id, like a folder item.
+    void RegisterAssetMenuItem(EditorAssetMenuItemDescriptor descriptor);
+    // The items whose AppliesTo accepts `files`.
+    std::vector<EditorAssetMenuItemSnapshot> AssetMenuSnapshot(std::span<const std::filesystem::path> files) const;
+    // Runs the asset menu item registered under commandId on `files` with `undo`, and reports its outcome as
+    // TryInvokeDirectoryItem does, with the folder of the first file. False when the id is not an asset menu item.
+    bool TryInvokeAssetItem(
+        uint32_t commandId, std::span<const std::filesystem::path> files, UndoRedoService* undo,
+        const std::function<void(const std::filesystem::path& created)>& revealCreated,
+        const std::function<void(std::string_view itemPath, const std::filesystem::path& folder)>& reportCreateFailed)
+        const;
+
     // Fixed-id commands. A same-id registration replaces forward, like a
     // same-Path menu item. Ids inside the native menu range are rejected
     // loudly: the registry assigns those.
@@ -175,7 +211,7 @@ private:
 
     EditorMenuRegistry() = default;
 
-    /// Drops every toolbar item, folder item and command stamped with `{moduleId, generation}`
+    /// Drops every toolbar item, folder item, asset menu item and command stamped with `{moduleId, generation}`
     /// before an aborted module image is unmapped. Command ids stay reserved in place.
     std::size_t PurgeModuleRegistrations(std::string_view moduleId, std::uint64_t generation);
 
@@ -206,6 +242,14 @@ private:
         ECS::ModuleRegistrationStamp Module;
     };
     std::vector<DirectoryEntry> m_DirectoryItems;
+
+    struct AssetEntry
+    {
+        EditorAssetMenuItemDescriptor Descriptor;
+        uint32_t CommandId = 0;
+        ECS::ModuleRegistrationStamp Module;
+    };
+    std::vector<AssetEntry> m_AssetItems;
 
     struct CommandEntry
     {

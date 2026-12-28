@@ -5,6 +5,7 @@
 #if LOGGER_ENABLE_FILE_LOGGING
 
 #include <atomic>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <string_view>
@@ -44,9 +45,9 @@ struct FileLogLevel
  */
 FileLogLevel ResolveFileLogLevel();
 
-/// Logs the line that names the log file and the level it records, after a
+/// Logs the line that names the log file `file` and the level it records, after a
 /// warning when GE_LOG_FILE_LEVEL names no level. Call it after the sink attaches.
-void AnnounceFileSink(std::string_view announcement, std::string_view filename, const FileLogLevel& level);
+void AnnounceFileSink(std::string_view announcement, const std::filesystem::path& file, const FileLogLevel& level);
 
 /**
  * @brief File output sink - writes log messages to a file with optional rotation.
@@ -56,7 +57,7 @@ class FileSink : public LogSink
 public:
 	struct Config
 	{
-		std::string filename;                  // Output filename
+		std::filesystem::path path;            // Output file; its parent folder is made at the first open
 		bool append = true;                    // Append to existing file if true
 		LogLevel minLevel = LogLevel::Debug;   // Minimum level to output
 		bool includeTimestamp = true;          // Include timestamps in output
@@ -77,7 +78,7 @@ public:
 
 private:
 	Config m_Config;
-	std::string m_CurrentFilename;
+	std::filesystem::path m_Path;
 	std::ofstream m_File;
 	size_t m_CurrentSize;
 	mutable std::mutex m_Mutex;

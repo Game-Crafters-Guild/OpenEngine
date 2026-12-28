@@ -111,6 +111,11 @@ function encodeElement(field: FieldInfo, kind: FieldKind, value: unknown, view: 
     }
 }
 
+/** A kind that a page gets as raw bytes and cannot write. */
+function isOpaque(kind: FieldKind): boolean {
+    return kind === 'Unknown' || kind === 'Bytes' || kind === 'Text';
+}
+
 /** Decodes the field's bytes at `offset` into the value a view returns. */
 export function decodeField(field: FieldInfo, view: DataView, offset: number): unknown {
     if (field.enumByValue) {
@@ -122,7 +127,7 @@ export function decodeField(field: FieldInfo, view: DataView, offset: number): u
         const end = bytes.indexOf(0);
         return new TextDecoder().decode(bytes.slice(0, end < 0 ? bytes.length : end));
     }
-    if (field.kind === 'Unknown' || field.kind === 'Bytes') {
+    if (isOpaque(field.kind)) {
         return new Uint8Array(view.buffer.slice(view.byteOffset + offset, view.byteOffset + offset + field.size));
     }
     if (field.count === 1) return decodeElement(field.kind, view, offset);
@@ -147,7 +152,7 @@ export function encodeField(field: FieldInfo, value: unknown, view: DataView, of
         target.set(bytes);
         return;
     }
-    if (field.kind === 'Unknown' || field.kind === 'Bytes') throw invalidValue(field, value, 'nothing: the field cannot be written from a page');
+    if (isOpaque(field.kind)) throw invalidValue(field, value, 'nothing: the field cannot be written from a page');
     if (field.count === 1) {
         encodeElement(field, field.kind, value, view, offset);
         return;

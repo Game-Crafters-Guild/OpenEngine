@@ -1,7 +1,7 @@
 // A user module that registers a terrain height function. The GE_PROBE_REFUSED build registers
 // another name and fails its Register_v1, so the loader aborts the load and unmaps it.
 #include "GameSDK/TerrainHeightFunction.h"
-#include "NativeScripting/NativeScriptingABI.h"
+#include "NativeScripting/UserModuleMark.inl"
 
 namespace
 {
@@ -45,13 +45,6 @@ constexpr int kRegisterResult = 0;
 
 extern "C"
 {
-GE_USERAPI uint32_t GE_UserModule_AbiVersion_v1() { return GE_USERMODULE_ABI_VERSION; }
-
-GE_USERAPI void GE_UserModule_ToolchainFingerprint_v1(GE_ToolchainFingerprint* out)
-{
-    GE_FillToolchainFingerprint(out);
-}
-
 GE_USERAPI int GE_UserModule_Register_v1(const GE_UserModuleHostApi*) { return kRegisterResult; }
 
 GE_USERAPI void GE_UserModule_Unregister_v1(const GE_UserModuleHostApi*) {}

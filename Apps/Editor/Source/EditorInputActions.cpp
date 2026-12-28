@@ -87,21 +87,8 @@ void RegisterEditorInputActions(Input::InputSystem& input)
     // search) reach the editor ahead of a game running in the Game View. The
     // bare-key actions (G gizmos, F frame selection, Escape discard review)
     // are not reserved: games bind bare keys, so those stay the game's first.
-    Input::ActionDesc toggleGizmos{};
-    toggleGizmos.id = kEditorToggleGizmos;
-    toggleGizmos.isAxis = false;
-    toggleGizmos.bindings.push_back({Input::DeviceType::Keyboard, Input::kKeyCode_G, 1.0f});
-    input.RegisterAction(kEditorGlobalContext, toggleGizmos);
-
-    Input::ActionDesc frameSelection{};
-    frameSelection.id = kEditorFrameSelection;
-    frameSelection.isAxis = false;
-    {
-        Input::ActionBinding b{Input::DeviceType::Keyboard, Input::kKeyCode_F, 1.0f};
-        b.forbiddenMods = Input::kShortcutModifiers;
-        frameSelection.bindings.push_back(b);
-    }
-    input.RegisterAction(kEditorGlobalContext, frameSelection);
+    RegisterExactChordAction(input, kEditorToggleGizmos, Input::kKeyCode_G, 0);
+    RegisterExactChordAction(input, kEditorFrameSelection, Input::kKeyCode_F, 0);
 
     Input::ActionDesc frameAll{};
     frameAll.id = kEditorFrameAll;

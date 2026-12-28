@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Mathematics/Geometry.h"
 #include "TerrainECS/TerrainRoutePolyline.h"
 #include "Types/Types.h"
 
@@ -32,18 +33,23 @@ struct AreaSurfaceInputs
     // The closed rim, world meters, resampled by arc length; its height is the authored spline's Y.
     RoutePolyline Rim;
     std::vector<AreaOpening> Openings;
-    // The world XZ rectangle the surface covers: the area's whole footprint, falloff included.
-    float32 MinX = 0.0f;
-    float32 MinZ = 0.0f;
-    float32 MaxX = 0.0f;
-    float32 MaxZ = 0.0f;
+    // The world XZ rectangle the surface covers: the rim's stations, each grown by its half width and the falloff.
+    // Not the volume's bounds, which hold more than the footprint by an amount that carries no meaning. Its Y says
+    // nothing.
+    Mathematics::AABB Cover;
+    // The volume's falloff, meters: farther outside the rim no bake reads the surface.
+    float32 Falloff = 0.0f;
     // The surface's sample step, meters.
     float32 Spacing = 0.5f;
 };
 
-// The height a flatten on a closed spline area levels toward, as a raster over the area: the harmonic
-// (Laplace) fill of the rim inside it, the nearest rim height outside it. Where a road's band crosses
-// the rim, the rim takes the road's target across the road's full width.
+// The step of the raster of an area, meters: `spacing`, or for an area of more than 509 such steps a step that
+// divides its longer side into 509 to 573.
+float64 AreaRasterStep(float64 spacing, float64 longestExtent);
+
+// The height a flatten on a closed spline area levels toward, as a raster over the area: the harmonic (Laplace) fill of
+// the rim inside it, the nearest rim height outside it up to the falloff. Where a road's band crosses the rim, the rim
+// takes the road's target across the road's full width.
 class AreaReferenceSurface
 {
 public:
@@ -59,15 +65,34 @@ public:
     // The key of the inputs the surface was built from (HashInputs).
     uint64 GetInputKey() const { return m_InputKey; }
 
+    // The work of the build: the sweeps of the solve, and how often a point asked the rim and a road for a height.
+    struct BuildWork
+    {
+        uint32 Sweeps = 0;
+        uint32 RimQueries = 0;
+        uint32 RoadQueries = 0;
+    };
+    const BuildWork& GetBuildWorkForTests() const { return m_BuildWork; }
+
 private:
-    float32 m_OriginX = 0.0f;
-    float32 m_OriginZ = 0.0f;
-    float32 m_Spacing = 1.0f;
+    // 1 for each sample that a bake can read outside `rim`: within its half width and the falloff.
+    std::vector<uint8> SamplesBesideRim(const RoutePolyline& rim, float32 falloff) const;
+
+    // The world X of a column, and the world Z of a row: whole multiples of the step from the origin of the area's
+    // frame, so they have the same bits for every rectangle that holds them.
+    float32 ColumnX(uint32 column) const { return static_cast<float32>((m_FirstColumn + column) * m_Spacing); }
+    float32 RowZ(uint32 row) const { return static_cast<float32>((m_FirstRow + row) * m_Spacing); }
+
+    // The grid lines of column 0 and row 0: whole numbers of steps from the frame's origin.
+    float64 m_FirstColumn = 0.0;
+    float64 m_FirstRow = 0.0;
+    float64 m_Spacing = 1.0;
     uint32 m_Width = 0;
     uint32 m_Height = 0;
-    // World Y per sample, row-major from (m_OriginX, m_OriginZ).
+    // World Y per sample, row-major from column 0 and row 0.
     std::vector<float32> m_Heights;
     uint64 m_InputKey = 0;
+    BuildWork m_BuildWork;
 };
 
 } // namespace GameEngine::TerrainECS

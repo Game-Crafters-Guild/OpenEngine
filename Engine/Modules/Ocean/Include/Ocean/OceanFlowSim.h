@@ -11,6 +11,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 
 namespace GameEngine::Rendering
 {
@@ -96,10 +97,11 @@ public:
     // Per-frame flow-source list. Replaces the prior frame's set.
     void SetSources(const OceanFlowSourceGPU* sources, uint32 count);
     void SetPolygonSources(const OceanFlowPolygonGPU* polygons, uint32 count);
+    // SampleFlow reads `cpuTextures`; a null entry gives the neutral flow of its map.
     void SetFlowMapSources(const OceanFlowMapSourceGPU* sources,
                            const ::GameEngine::Rendering::TextureHandle* textures,
                            uint32 count,
-                           const OceanCpuTextureRG* cpuTextures = nullptr);
+                           const std::shared_ptr<const OceanCpuTextureRG>* cpuTextures = nullptr);
 
     // CPU mirror of the closed-form flow bake. Samples analytic rectangle/polygon
     // flow and texture flow-map pixels with the same closed-form source order as
@@ -134,12 +136,12 @@ private:
     ::GameEngine::Rendering::SamplerHandle m_Sampler; // linear/clamp for surface + foam read
     ::GameEngine::Rendering::TextureHandle m_DummyFlowMapTexture;
     std::array<::GameEngine::Rendering::TextureHandle, kMaxOceanFlowMapSources> m_FlowMapTextures{};
-    std::array<OceanCpuTextureRG, kMaxOceanFlowMapSources> m_FlowMapCpuTextures{};
+    std::array<std::shared_ptr<const OceanCpuTextureRG>, kMaxOceanFlowMapSources> m_FlowMapCpuTextures{};
     bool m_HasSpline = false;
     bool m_DispatchDirty = true;
 
     ::GameEngine::Rendering::ComputePipelineId m_Pipe{};
-    ::GameEngine::Rendering::DescriptorSetLayoutDesc m_Layout;
+    ::GameEngine::Rendering::DescriptorSetDesc m_SetDesc;
 
     OceanFlowParamsGPU m_Params;
 };

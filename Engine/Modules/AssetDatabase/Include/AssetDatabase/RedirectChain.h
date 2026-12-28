@@ -24,13 +24,15 @@ enum class RedirectTargetCheck
 {
     None,           ///< Nothing is required of the chain-final GUID.
     StoreRecord,    ///< The store must hold an AssetRecord for it.
-    ResidentRecord  ///< The caller's resident-record probe must accept it.
+    ResidentRecord, ///< The caller's resident-record probe must accept it.
+    /// The chase stops at the first GUID behind the queried one that the caller's probe accepts: that one is Final.
+    FirstResidentRecord
 };
 
 /// "Is there a live record for this GUID?" answered outside the store — the
-/// asset registry's resident map. Consulted only for
-/// RedirectTargetCheck::ResidentRecord, and then at most once, on the
-/// chain-final GUID, so a probe may cache what it looked up.
+/// asset registry's resident map. RedirectTargetCheck::ResidentRecord asks it at
+/// most once, for the chain-final GUID. FirstResidentRecord asks it for each GUID
+/// behind the queried one, in order, until it accepts one.
 using RedirectResidentProbe = std::function<bool(const GUID&)>;
 
 /// Outcome of following a redirect chain to its end.

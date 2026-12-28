@@ -72,7 +72,6 @@ class MaterialCompiler
         std::filesystem::file_time_type graphSourceMtime{};
         bool hasGraphSourceMtime = false;
 
-        std::string generatedShaderPkgPath;
         std::vector<std::string> errors;
 
         // Present on success.
@@ -118,9 +117,16 @@ class MaterialCompiler
     // the given surface graph file (called when a .graph is saved).
     void NotifySurfaceGraphChanged(const std::filesystem::path& graphPath);
 
-    // Writes public @sg-property values into referencing .material files and reloads assets.
+    // Writes `edited` into the file that `material` was loaded from. The members that both hold alike stay as the file
+    // has them: it can hold a change that is not loaded yet. False, with a line in the log, when the file keeps its
+    // text.
+    using MaterialFileWriter = bool (*)(const MaterialAsset& material, const MaterialDocument& edited);
+
+    // Gives each material that references the graph its public @sg-property values, through `writeEdit`, and reloads
+    // it. A file whose material gets no new value stays as it is. Returns every material that now has the values of the
+    // graph.
     std::vector<GUID> SyncMaterialDocumentsFromShaderGraph(
-        const std::filesystem::path& graphPath,
+        const std::filesystem::path& graphPath, MaterialFileWriter writeEdit,
         const std::vector<ShaderGraph::SgGraphProperty>* propertiesOverride = nullptr);
 
     void PushPublicShaderGraphPropertiesToRuntime(

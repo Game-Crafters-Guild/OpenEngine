@@ -1,0 +1,30 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "Water/water_optics.glsl"
+
+// Evaluates the light that the water's crests let through (WaterCrestSubsurface) for each case the test gives, one
+// case per four rows.
+layout(local_size_x = 1) in;
+layout(std430, set = 0, binding = 0) writeonly buffer CrestSubsurfaceProbeResult
+{
+    vec4 results[]; // rgb = the light through the crests
+};
+layout(std430, set = 0, binding = 1) readonly buffer CrestSubsurfaceProbeInput
+{
+    vec4 rows[]; // per case: rgb = the subsurface color, a = base; rgb = the sun's hue, a = sun gain; rgb = the sky's
+                 // light, a = the sun lobe; rgb = the sun's direct light, a = the shadow
+};
+
+void main()
+{
+    for (int i = 0; i < results.length(); ++i)
+    {
+        vec4 color = rows[i * 4];
+        vec4 sun = rows[i * 4 + 1];
+        vec4 sky = rows[i * 4 + 2];
+        vec4 direct = rows[i * 4 + 3];
+        results[i] =
+            vec4(WaterCrestSubsurface(color.rgb, sun.rgb, color.a, sun.a, sky.a, sky.rgb, direct.rgb, direct.a), 0.0);
+    }
+}

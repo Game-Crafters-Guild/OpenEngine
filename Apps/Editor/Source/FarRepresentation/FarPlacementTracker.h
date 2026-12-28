@@ -55,6 +55,9 @@ class FarPlacementTracker
     void Forget();
 
   private:
+    // Tests wait for the scene-read job in flight (FarRepresentationEditorTests.cpp).
+    friend struct FarPlacementTrackerTestAccess;
+
     // A refusal that the Log reported, so a placement that keeps it is not reported again.
     struct LoggedRefusal
     {

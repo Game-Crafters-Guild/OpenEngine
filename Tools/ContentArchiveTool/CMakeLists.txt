@@ -8,3 +8,5 @@ target_link_libraries(ContentArchiveTool PRIVATE FileSystemCore Logger Types)
 
 # Output layout: bin/<Config>/Tools, beside MaterialVariantCook, where the web export finds it.
 ge_set_output_tools(ContentArchiveTool)
+# The tool runs from that folder: a dynamic triplet's zstd library is copied beside it.
+ge_stage_runtime_dependencies(ContentArchiveTool)

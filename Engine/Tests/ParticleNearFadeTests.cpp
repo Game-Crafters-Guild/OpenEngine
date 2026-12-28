@@ -257,7 +257,7 @@ Quad QuadDrawnWith(const std::optional<MaterialBlendState>& blend, float viewDep
     const Components::ParticleRenderer renderer;
     MaterialDocument source;
     source.blend = blend;
-    const MaterialDocument material = Particles::BuildParticleRenderMaterialDocument(renderer, blend ? &source : nullptr);
+    const MaterialDocument material = Particles::BuildParticleRenderMaterialDocument(renderer, nullptr, blend ? &source : nullptr);
     Quad quad{viewDepth, 1.0f, 0.1f};
     quad.ColorExponent = std::get<float>(material.properties.at("nearFadeColorExponent"));
     return quad;

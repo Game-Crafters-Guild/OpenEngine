@@ -7,7 +7,8 @@ project(SplineRecipes LANGUAGES CXX)
 # the chunk commit, the rebuild gate, the sweep stations and the surface
 # conform. Linked into Engine, so the editor, the Player and a game run one builder.
 add_library(SplineRecipes OBJECT
-    Source/ConformGroundWatch.cpp
+    Source/ConformGround/ConformGroundFeed.cpp
+    Source/Extrude/ExtrudeBuild.cpp
     Source/FenceEmission.cpp
     Source/FenceMiterVariants.cpp
     Source/FencePieceReuse.cpp
@@ -16,6 +17,7 @@ add_library(SplineRecipes OBJECT
     Source/Paving/PavingApproach.cpp
     Source/Paving/PavingApproachGround.cpp
     Source/Paving/PavingAsyncBuild.cpp
+    Source/Paving/PavingInputSignals.cpp
     Source/Paving/PavingLidPieces.cpp
     Source/Paving/PavingMesh.cpp
     Source/Paving/PavingPlan.cpp
@@ -29,6 +31,7 @@ add_library(SplineRecipes OBJECT
     Source/PlanarGroundSnapshot.cpp
     Source/RecipeBuildStates.cpp
     Source/RecipeControllers.cpp
+    Source/Recipe/RecipeMaterials.cpp
     Source/RecipeValidation.cpp
     Source/RoadVerge.cpp
     Source/SplineChunkCommit.cpp
@@ -40,6 +43,7 @@ add_library(SplineRecipes OBJECT
     Source/SplineGroundAuthority.cpp
     Source/SplineGroundEdit.cpp
     Source/SplinePieceMaterial.cpp
+    Source/SplinePieceModelCache.cpp
     Source/SplinePlacementController.cpp
     Source/SplineRebuildGate.cpp
     Source/SplineRecipeSystem.cpp
@@ -49,6 +53,8 @@ add_library(SplineRecipes OBJECT
     Source/SplineWall/SplineWallBuild.cpp
     Source/SplineWall/SplineWallController.cpp
     Source/SplineWall/SplineWallSanitize.cpp
+    Source/TerrainColumns.cpp
+    Source/Wake/RecipeSignals.cpp
 )
 
 target_compile_features(SplineRecipes PUBLIC cxx_std_20)
@@ -104,6 +110,8 @@ if(BUILD_TESTING)
         Tests/SplineRecipeScheduleTests.cpp
         # The build state of each recipe and the scene's settled summary, over a headless device.
         Tests/SplineRecipeBuildStateTests.cpp
+        # Which recipes an update observes: none at rest, and the one that reads an input when the input changes.
+        Tests/RecipeWakeTests.cpp
         # The frame a recipe builds in, over a headless device: far from the origin a path and a fence match their
         # build at the origin, a conformed fence, placement and wall stand on the ground, and inside the band the
         # bytes stay the world build's.
@@ -146,6 +154,9 @@ if(BUILD_TESTING)
         # carving and the strip sweep (SplineGeometry, via Engine.dll) together must
         # sweep every metre of the authored curve.
         Tests/SplineExtrudeCoverageTests.cpp
+        # A road's builds on the workers: the old pieces stand until the new ones land, an edit during a
+        # build is not lost, and the meshes are those that a build in the frame makes.
+        Tests/SplineExtrudeBuildTests.cpp
         # The water fill through its rebuild entry point, against a real terrain: the
         # ROI lands on the terrain's own sample lattice, and EndTaperMetres is
         # IGNORED in FitToBanks (asserted as byte identity, with the floor height
@@ -154,7 +165,7 @@ if(BUILD_TESTING)
         # The refusal warnings themselves: a count and a magnitude locate nothing, so
         # each line has to carry the world position of the sample it is worst at.
         Tests/WaterFillDiagnosticsReportTests.cpp
-        # Where the region STOPS, against the IslandVignette terrain rebuilt from its
+        # Where the region STOPS, against an authored island terrain rebuilt from its
         # own scene: no wet corner may stand above the elevation at which its region
         # would escape, and the region's edge over falling ground is that rim rather
         # than the MaxHalfWidth corridor.

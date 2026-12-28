@@ -18,6 +18,7 @@ The Animation window is a dockable editor panel that provides timeline and anima
 ## Data
 
 - **Current clip** – Set via `AnimationWindowPanel::SetCurrentClip(AnimationClip*)` (e.g. from asset selection). Feeds Dope Sheet and Curves views.
+- **Length of a clip** – A clip ends at its last key. A clip from a model file can end later and hold its last pose until then, for example a face that moves only blend shapes. An edit keeps that end, and only a key past it makes the clip longer.
 - **Timeline state** – `TimelineState` (current time, range start/end, FPS, playing, loop). Panel advances time in `TickTimeline(deltaTime)` when playing; the editor calls this from `EditorApplication::Update`.
 
 ## Layout

@@ -1,10 +1,17 @@
 #include "InspectorRegistry.h"
 
 #include "ECS/Component/ComponentRegistry.h"
+#include "EditorContext.h"
+#include "PlayMode/PlayModeManager.h"
 
 #include <vector>
 
 namespace GameEngine {
+
+bool IsInPlayMode(const InspectorContext& context)
+{
+    return context.EditorCtx && context.EditorCtx->PlayMode && context.EditorCtx->PlayMode->IsPlayingOrPaused();
+}
 
 InspectorRegistry& InspectorRegistry::Get() {
     static InspectorRegistry s_Instance;

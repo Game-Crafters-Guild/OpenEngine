@@ -16,8 +16,8 @@ struct Parent {
     ECS::EntityHandle Entity{}; // the parent entity; the default (invalid handle) = no parent / root
 };
 
-// Optional sibling ordering hint for editor hierarchy (and scene serialization).
-// Entities with lower order appear earlier under the same parent.
+// The place of an entity among its siblings, the lower one first; an entity without it goes last. The Hierarchy and a
+// scene file list them so, and it decides which camera, sky and sea a world uses (Components::OneOfMany).
 struct HierarchyOrder
 {
     // Structure: a sibling position has no off state.

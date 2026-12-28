@@ -38,23 +38,19 @@ TreeRemoval::TreeRemoval(::JobSystem::WorkStealingThreadPool& /*jobSystem*/) {}
 
 TreeRemoval::~TreeRemoval() = default;
 
-// The persistent mount root is the OPFS root, so a path's OPFS-relative form
-// is the path minus the mount. A synchronous std::filesystem::remove_all here
-// would freeze the frame loop behind WASMFS's proxy.
+// The browser removes the tree. A synchronous std::filesystem::remove_all here would freeze the frame loop behind
+// WASMFS's proxy.
 void TreeRemoval::Remove(const std::filesystem::path& root)
 {
     assert(!NoFileIoScope::IsOn() && "TreeRemoval::Remove removes a tree inside a NoFileIoScope mark");
-    const std::filesystem::path mount =
-        std::filesystem::path(Platform::Web::kProjectsMount).lexically_normal();
-    const std::filesystem::path rel = root.lexically_normal().lexically_relative(mount);
-    if (rel.empty() || rel.begin()->string() == "..")
+    const std::string name = Platform::Web::NameInPersistentStorage(root);
+    if (name.empty())
     {
         LOG_WARNING("FileSystem: '{}' is outside persistent storage '{}' and was not removed",
-                    root.string(), mount.string());
+                    root.string(), Platform::Web::kProjectsMount);
         return;
     }
-    const std::string relStr = rel.generic_string();
-    GeWebRemoveOpfsEntry(relStr.c_str());
+    GeWebRemoveOpfsEntry(name.c_str());
 }
 
 } // namespace GameEngine::FileSystem

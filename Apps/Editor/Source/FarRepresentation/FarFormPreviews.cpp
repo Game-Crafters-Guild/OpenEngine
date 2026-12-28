@@ -60,7 +60,8 @@ struct FarFormPreviews::Preview
     uint32 Side = 0;
 };
 
-FarFormPreviews::FarFormPreviews(Engine::Renderer::RenderServices& services) : m_Services(&services)
+FarFormPreviews::FarFormPreviews(Engine::Renderer::RenderServices& services)
+    : m_Services(&services), m_ServicesAlive(services.LifetimeToken())
 {
 }
 
@@ -157,7 +158,7 @@ void FarFormPreviews::Release()
 {
     for (auto& [identity, preview] : m_Previews)
         RetireTexture(*preview);
-    if (m_Services)
+    if (m_Services && Engine::Renderer::RenderServices::IsAlive(m_ServicesAlive) && m_Services->GetDevice())
         for (const Rendering::TextureHandle texture : m_Retired)
             m_Services->Textures().DiscardTextureDeferred(texture);
     m_Retired.clear();

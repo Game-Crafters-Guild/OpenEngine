@@ -5,17 +5,17 @@
 // both the bent normal (rgb) and the
 // visibility (a) while preserving depth edges. Input and output share resolution
 // (the kernel step is one input texel); a separate cheap pass (gtao_upsample.comp)
-// takes the half-res result to full res.
+// takes the sub-res result to full res.
 //
 // This denoise is original engine code; the GTAO buffer it operates on is produced by
 // gtao.comp, a port of SpartanEngine's MIT-licensed ssao.hlsl (see that file's header).
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) uniform sampler2D uAOIn;   // raw GTAO (rgba16f)
+layout(set = 0, binding = 0) uniform sampler2D uAOIn;   // raw GTAO (rgba8)
 layout(set = 0, binding = 1) uniform sampler2D uDepth;  // resolved reverse-Z depth
 layout(set = 0, binding = 3) uniform sampler2D uGuide;
-layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D uAOOut;
+layout(set = 0, binding = 2, rgba8) uniform writeonly image2D uAOOut;
 
 #include "AmbientOcclusion/gtao_denoise_common.glsl"  // depth reconstruction and plane-aware weights
 
@@ -33,14 +33,16 @@ void main()
     float rawC = center.z;
     if (rawC <= 0.0) // sky: copy through (no occlusion)
     {
-        imageStore(uAOOut, pix, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(uAOOut, pix, kGtaoClearEncoded);
         return;
     }
 
     float linC    = GE_LinearizeDepth(rawC);
+    vec3 posC     = GE_GtaoPosition(uv, rawC);
+    vec3 normalC  = GE_GtaoNormal(uDepth, uv, posC);
     vec2 depthUV = GE_GtaoDepthUV(uDepth, uv);
     vec2 depthSlope = GE_GtaoDepthSlope(uDepth, depthUV, rawC);
-    // Guide locations may differ inside their 2x2 source footprints.
+    // Guide locations may differ inside their source footprints.
     vec4  sum     = vec4(0.0);
     float wsum    = 0.0;
 
@@ -55,15 +57,22 @@ void main()
         if (raws <= 0.0)
             continue;
         float predictedRaw = rawC + dot(depthSlope, GE_GtaoDepthUV(uDepth, tapUV) - depthUV);
+        float depthWeight = GE_GtaoDepthWeight(raws, predictedRaw, linC);
+        if (depthWeight <= 0.0)
+            continue;
+        float normalWeight = (x == 0 && y == 0)
+            ? 1.0
+            : GE_GtaoNormalWeight(normalC, GE_GtaoNormal(uDepth, tapUV, GE_GtaoPosition(tapUV, raws)));
+        if (normalWeight <= 0.0)
+            continue;
         float spatial = exp(-0.5 * float(x * x + y * y) / 2.25);
-        float w = spatial * GE_GtaoDepthWeight(raws, predictedRaw, linC);
-        sum  += texelFetch(uAOIn, tap, 0) * w;
+        float w = spatial * depthWeight * normalWeight;
+        sum  += GE_GtaoDecode(texelFetch(uAOIn, tap, 0)) * w;
         wsum += w;
     }
 
-    vec4 result = wsum > 0.0 ? sum / wsum : texelFetch(uAOIn, pix, 0);
-    // Re-normalise the averaged bent normal; keep the (0,0,0) sentinel if it
-    // collapsed (the consumer then falls back to the geometric normal).
+    vec4 result = wsum > 0.0 ? sum / wsum : GE_GtaoDecode(texelFetch(uAOIn, pix, 0));
+    // Re-normalise the averaged bent normal; zero sentinel encodes to (0.5,0.5,0.5).
     result.rgb = dot(result.rgb, result.rgb) > 1e-8 ? normalize(result.rgb) : vec3(0.0);
-    imageStore(uAOOut, pix, result);
+    imageStore(uAOOut, pix, GE_GtaoEncode(result.rgb, result.a));
 }

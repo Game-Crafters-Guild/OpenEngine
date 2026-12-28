@@ -4,19 +4,25 @@
 
 #include <gtest/gtest.h>
 
+#include "Components/AssetRef.h"
 #include "Components/MathReflectionTraits.h"
 #include "ECS/Component/ComponentFactory.h"
 #include "ECS/Component/ComponentFieldRegistry.h"
+#include "ECS/Component/SceneKeys.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h"
 #include "ECS/Reflection.h"
+#include "ECS/UnresolvedComponentStore.h"
 #include "EngineLogCapture.h"
 #include "Logger/Logger.h"
 #include "Mathematics/Vector3.h"
+#include "Scene/FieldSerializerRegistry.h"
 #include "Scene/ReflectionSceneSchema.h"
+#include "Scene/SceneDoc.h"
 #include "Scene/SceneIO.h"
 #include "Scene/SceneSchemaRegistry.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -24,6 +30,8 @@
 #include <iterator>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace GameEngine;
@@ -73,6 +81,84 @@ struct SceneArrayFieldTable
 };
 GE_REFLECT(SceneArrayFieldTable, Entries);
 
+// An asset reference two struct arrays deep.
+struct SceneArrayAssetPart
+{
+    Components::ModelRef Mesh;
+};
+GE_REFLECT(SceneArrayAssetPart, Mesh);
+
+struct SceneArrayAssetRow
+{
+    SceneArrayAssetPart Parts[2];
+};
+GE_REFLECT(SceneArrayAssetRow, Parts);
+
+struct SceneArrayAssetTable
+{
+    SceneArrayAssetRow Rows[2];
+};
+GE_REFLECT(SceneArrayAssetTable, Rows);
+
+// "Pool2" is the key of an element of Pool and the name of another array. "Pool20" is an element of that array.
+struct SceneArrayNumberedPools
+{
+    Components::ModelRef Pool2[2];
+    Components::ModelRef Pool[3];
+};
+GE_REFLECT(SceneArrayNumberedPools, Pool2, Pool);
+
+// "Prop1" is the key of an element of Prop and of a field with one asset.
+struct SceneArrayPoolAndField
+{
+    Components::ModelRef Prop[2];
+    Components::ModelRef Prop1;
+};
+GE_REFLECT(SceneArrayPoolAndField, Prop, Prop1);
+
+// "Spare1" is the key of an element of Spare and of a number.
+struct SceneArrayPoolAndNumber
+{
+    Components::ModelRef Spare[2];
+    float Spare1 = 0.0f;
+};
+GE_REFLECT(SceneArrayPoolAndNumber, Spare, Spare1);
+
+// "Bin2" is the key of an element of Bin and the name of a field that no save writes.
+struct SceneArrayPoolAndOpaque
+{
+    Components::ModelRef Bin[3];
+    SceneArrayOpaqueValue Bin2{};
+};
+GE_REFLECT(SceneArrayPoolAndOpaque, Bin, Bin2);
+
+// Sixteen floats that reflect as a 4x4 matrix, a kind with no scene form.
+struct SceneArrayMatrix
+{
+    float Values[16] = {};
+};
+
+template <>
+struct GameEngine::ECS::FieldTypeTraits<SceneArrayMatrix>
+{
+    static constexpr GameEngine::ECS::FieldTypeId kType = GameEngine::ECS::FieldTypeId::Mat4;
+};
+
+struct SceneArrayPoolAndMatrix
+{
+    Components::ModelRef Bin[3];
+    SceneArrayMatrix Bin2{};
+};
+GE_REFLECT(SceneArrayPoolAndMatrix, Bin, Bin2);
+
+// The registration hides Bin2.
+struct SceneArrayPoolAndHidden
+{
+    Components::ModelRef Bin[3];
+    float Bin2 = 0.0f;
+};
+GE_REFLECT(SceneArrayPoolAndHidden, Bin, Bin2);
+
 namespace
 {
 
@@ -99,6 +185,17 @@ void EnsureProbesRegistered()
         RegisterProbe<SceneArrayOpaqueProbe>("SceneArrayOpaqueProbe", true);
         RegisterProbe<SceneArrayFieldEntry>(nullptr, false);
         RegisterProbe<SceneArrayFieldTable>("SceneArrayFieldTable", true);
+        RegisterProbe<SceneArrayAssetPart>(nullptr, false);
+        RegisterProbe<SceneArrayAssetRow>(nullptr, false);
+        RegisterProbe<SceneArrayAssetTable>("SceneArrayAssetTable", true);
+        RegisterProbe<SceneArrayNumberedPools>("SceneArrayNumberedPools", true);
+        RegisterProbe<SceneArrayPoolAndField>("SceneArrayPoolAndField", true);
+        RegisterProbe<SceneArrayPoolAndNumber>("SceneArrayPoolAndNumber", true);
+        RegisterProbe<SceneArrayPoolAndOpaque>("SceneArrayPoolAndOpaque", true);
+        RegisterProbe<SceneArrayPoolAndMatrix>("SceneArrayPoolAndMatrix", true);
+        RegisterProbe<SceneArrayPoolAndHidden>("SceneArrayPoolAndHidden", true);
+        ECS::ComponentFieldRegistry::SetFieldFlags(ECS::GetComponentTypeId<SceneArrayPoolAndHidden>(), "Bin2",
+                                                   ECS::FieldFlags::Hidden);
         return true;
     }();
     ASSERT_TRUE(registered);
@@ -166,6 +263,53 @@ class SceneArrayField : public testing::Test
             });
         EXPECT_EQ(count, 1);
         return result;
+    }
+
+    // Saves an asset in Bin[2] of the component T, whose scene name is `component`, and loads it again.
+    template <class T>
+    void ExpectBin2RoundTrips(const std::string& component)
+    {
+        SCOPED_TRACE(component);
+        T authored{};
+        authored.Bin[2] = Components::ModelRef(GUID::Generate());
+        const auto path = directory / (component + ".scene");
+        const std::string text = SaveAlone(authored, path);
+        ASSERT_NE(text.find(component + ".Bin2 = "), std::string::npos) << text;
+
+        ECS::World loaded;
+        const Scene::SceneInstantiateResult readResult = Scene::ReadSceneInto(loaded, path);
+        ASSERT_TRUE(readResult) << readResult.Error->message;
+        EXPECT_EQ(OnlyOne<T>(loaded).Bin[2].ToGuid(), authored.Bin[2].ToGuid());
+    }
+
+    // `key` is the line of element 2 of `array`, and no load could read it. It goes with a write to that element.
+    template <class T>
+    void ExpectAWriteEndsTheRefusedLine(Components::ModelRef (T::*array)[3], const std::string& component,
+                                        const std::string& key)
+    {
+        SCOPED_TRACE(component);
+        ECS::World world;
+        const ECS::EntityHandle entity = world.CreateEntity();
+        T value{};
+        (value.*array)[2] = Components::ModelRef(GUID::Generate());
+        world.AddComponentImmediate(entity, value);
+        ECS::PreservedField line;
+        line.Component = component;
+        line.Field = key;
+        line.RawText = "oops";
+        line.TypeId = ECS::GetComponentTypeId<T>();
+        Scene::KeepUnappliedLine(world, entity, line);
+        const auto path = directory / (component + "_refused.scene");
+        ASSERT_TRUE(Scene::WriteSceneFile(world, path));
+        std::string text = ReadText(path);
+        ASSERT_NE(text.find(component + "." + key + " = oops"), std::string::npos) << text;
+
+        const GUID chosen = GUID::Generate();
+        (world.GetComponentForWrite<T>(entity)->*array)[2] = Components::ModelRef(chosen);
+        ASSERT_TRUE(Scene::WriteSceneFile(world, path));
+        text = ReadText(path);
+        EXPECT_NE(text.find(chosen.ToString()), std::string::npos) << text;
+        EXPECT_EQ(text.find("oops"), std::string::npos) << text;
     }
 
     static void ReplaceLine(std::string& text, const std::string& line, const std::string& replacement)
@@ -364,6 +508,126 @@ TEST_F(SceneArrayField, AnArrayInsideAStructArrayElementRoundTrips)
     EXPECT_EQ(actual.Entries[1].Id, 4u);
     EXPECT_EQ(actual.Entries[1].Scale[0], 0.5f);
     EXPECT_EQ(actual.Entries[1].Scale[1], 3.0f);
+}
+
+// The visitor names a reference inside a struct array by the key of its line, so a line with that key and "0" clears it.
+TEST_F(SceneArrayField, AnAssetInsideAStructArrayElementIsVisitedByTheKeyThatClearsIt)
+{
+    const auto type = ECS::GetComponentTypeId<SceneArrayAssetTable>();
+    EXPECT_TRUE(Scene::HoldsAssetField(type));
+    EXPECT_FALSE(Scene::HoldsAssetField(ECS::GetComponentTypeId<SceneArrayFieldTable>()));
+
+    SceneArrayAssetTable table{};
+    const GUID first = GUID::Generate();
+    const GUID second = GUID::Generate();
+    table.Rows[0].Parts[1].Mesh = Components::ModelRef(first);
+    table.Rows[1].Parts[0].Mesh = Components::ModelRef(second);
+    ECS::World world;
+    const ECS::EntityHandle entity = world.CreateEntity();
+    world.AddComponentImmediate(entity, table);
+
+    const Scene::ReflectionSceneSchema schema(type, "SceneArrayAssetTable");
+    std::vector<std::pair<std::string, GUID>> visited;
+    const auto visit = [&visited](const GUID& guid, AssetType assetType, std::string_view, std::string_view key) {
+        EXPECT_EQ(assetType, AssetType::Model);
+        visited.emplace_back(key, guid);
+    };
+    schema.EnumerateAssetReferences(world, entity, visit);
+    EXPECT_EQ(visited, (std::vector<std::pair<std::string, GUID>>{{"Rows0.Parts1.Mesh", first}, {"Rows1.Parts0.Mesh", second}}));
+
+    for (const auto& reference : visited)
+    {
+        std::string error;
+        EXPECT_TRUE(schema.ApplyProperty(world, entity, Scene::SceneReadContext{}, reference.first, "0", &error)) << error;
+    }
+    visited.clear();
+    schema.EnumerateAssetReferences(world, entity, visit);
+    EXPECT_TRUE(visited.empty());
+}
+
+// An array of assets has no line under its own name, so "Pool2" is element 2 of Pool also when an array is named Pool2.
+TEST_F(SceneArrayField, AssetArraysWhoseNamesDifferByANumberRoundTrip)
+{
+    SceneArrayNumberedPools authored{};
+    authored.Pool2[0] = Components::ModelRef(GUID::Generate());
+    authored.Pool2[1] = Components::ModelRef(GUID::Generate());
+    authored.Pool[2] = Components::ModelRef(GUID::Generate());
+    const auto path = directory / "numbered_pools.scene";
+    const std::string text = SaveAlone(authored, path);
+    ASSERT_NE(text.find("SceneArrayNumberedPools.Pool20 = "), std::string::npos) << text;
+    ASSERT_NE(text.find("SceneArrayNumberedPools.Pool2 = "), std::string::npos) << text;
+
+    ECS::World loaded;
+    const Scene::SceneInstantiateResult readResult = Scene::ReadSceneInto(loaded, path);
+    ASSERT_TRUE(readResult) << readResult.Error->message;
+    const auto actual = OnlyOne<SceneArrayNumberedPools>(loaded);
+    EXPECT_EQ(actual.Pool2[0].ToGuid(), authored.Pool2[0].ToGuid());
+    EXPECT_EQ(actual.Pool2[1].ToGuid(), authored.Pool2[1].ToGuid());
+    EXPECT_TRUE(actual.Pool[0].ToGuid().IsNull());
+    EXPECT_EQ(actual.Pool[2].ToGuid(), authored.Pool[2].ToGuid());
+}
+
+// A save writes no line for a field without a scene form or for a hidden one, so the line with its name is of the
+// element.
+TEST_F(SceneArrayField, AnAssetWhoseKeyIsTheNameOfAFieldWithNoLineRoundTrips)
+{
+    ExpectBin2RoundTrips<SceneArrayPoolAndOpaque>("SceneArrayPoolAndOpaque");
+    ExpectBin2RoundTrips<SceneArrayPoolAndMatrix>("SceneArrayPoolAndMatrix");
+    ExpectBin2RoundTrips<SceneArrayPoolAndHidden>("SceneArrayPoolAndHidden");
+}
+
+// The bytes of the field that has the name of the line do not tell of a write to the element.
+TEST_F(SceneArrayField, AWriteToAnElementEndsItsRefusedLineAlsoWhenAFieldHasThatName)
+{
+    ExpectAWriteEndsTheRefusedLine(&SceneArrayNumberedPools::Pool, "SceneArrayNumberedPools", "Pool2");
+    ExpectAWriteEndsTheRefusedLine(&SceneArrayPoolAndOpaque::Bin, "SceneArrayPoolAndOpaque", "Bin2");
+    ExpectAWriteEndsTheRefusedLine(&SceneArrayPoolAndMatrix::Bin, "SceneArrayPoolAndMatrix", "Bin2");
+    ExpectAWriteEndsTheRefusedLine(&SceneArrayPoolAndHidden::Bin, "SceneArrayPoolAndHidden", "Bin2");
+}
+
+// ECS::HasSceneLines names the kinds that have a codec.
+TEST_F(SceneArrayField, AFieldHasALineExactlyWhenItsKindHasACodec)
+{
+    for (int kind = 0; kind <= static_cast<int>(ECS::FieldTypeId::Text); ++kind)
+    {
+        const auto type = static_cast<ECS::FieldTypeId>(kind);
+        const std::uint32_t elementSize = std::max<std::uint32_t>(ECS::FieldElementSize(type), 1);
+        for (const std::uint32_t count : {1u, 2u})
+        {
+            const ECS::FieldInfo field{"Probe", 0, elementSize * count, type};
+            EXPECT_EQ(ECS::HasSceneLines(field), Scene::FieldSerializerRegistry::Resolve(field) != nullptr)
+                << ECS::FieldTypeName(type) << ", elements: " << count;
+        }
+    }
+}
+
+// The name of a field with another type decides against an element, so the asset is not read. The save says so once.
+TEST_F(SceneArrayField, ASaveWarnsOfALineThatIsTheNameOfAnotherField)
+{
+    SceneArrayPoolAndNumber authored{};
+    authored.Spare[1] = Components::ModelRef(GUID::Generate());
+    std::vector<std::string> logLines;
+    {
+        const TestLog::ScopedEngineLogCapture capture(&logLines, Logger::LogLevel::Warning);
+        (void)SaveAlone(authored, directory / "pool_and_number_1.scene");
+        (void)SaveAlone(authored, directory / "pool_and_number_2.scene");
+    }
+    EXPECT_EQ(TestLog::CountLinesContaining(logLines, "'SceneArrayPoolAndNumber.Spare1' for Spare and for Spare1"), 1u);
+}
+
+// One key for an element and for a field with one asset: the load gives the value to neither, and it names both.
+TEST_F(SceneArrayField, AKeyOfAnElementAndOfAFieldIsRefused)
+{
+    const auto type = ECS::GetComponentTypeId<SceneArrayPoolAndField>();
+    const Scene::ReflectionSceneSchema schema(type, "SceneArrayPoolAndField");
+    ECS::World world;
+    const ECS::EntityHandle entity = world.CreateEntity();
+    world.AddComponentImmediate(entity, SceneArrayPoolAndField{});
+    const std::string value = "[guid=\"" + GUID::Generate().ToString() + "\"]";
+    std::string error;
+    EXPECT_FALSE(schema.ApplyProperty(world, entity, Scene::SceneReadContext{}, "Prop1", value, &error));
+    EXPECT_NE(error.find("Prop1 and for Prop[1]"), std::string::npos) << error;
+    EXPECT_TRUE(schema.ApplyProperty(world, entity, Scene::SceneReadContext{}, "Prop0", value, &error)) << error;
 }
 
 } // namespace

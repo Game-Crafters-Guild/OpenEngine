@@ -3,6 +3,8 @@
 #include "Graph/GraphNode/GraphNodeRegistry.h"
 #include "Graph/GraphTypeRegistry.h"
 #include "Graph/GraphValue.h"
+#include "Graph/MaterialGraphCompiler.h"
+#include "Rendering/ShaderGraph/SgTagParser.h"
 
 using namespace GameEngine;
 
@@ -517,4 +519,111 @@ TEST(GraphNodeRegistryTests, LegacySampleTextureAliasIsUncategorizedSoThePalette
 
     for (const std::string& category : registry.GetCategories(Graph::kKindIdMaterial))
         EXPECT_FALSE(category.empty());
+}
+
+TEST(GraphNodeRegistryTests, ReflectedMaterialNodeDefaultsUseTagMetadataAndLeaveHintedPortsImplicit)
+{
+    GraphNodeRegistry& registry = GraphNodeRegistry::Get();
+    registry.EnsureMaterialShaderGraphTypesRegistered();
+
+    const NodeTypeMeta* triMeta = registry.Find(Graph::kKindIdMaterial, "TriplanarSample");
+    ASSERT_NE(triMeta, nullptr);
+
+    const Graph::Node tri = registry.CreateNode(Graph::kKindIdMaterial, "TriplanarSample", "tri", 0.f, 0.f);
+    EXPECT_EQ(tri.Parameters.find("tex"), tri.Parameters.end()) << "texture input must not get a scalar default";
+    EXPECT_EQ(tri.Parameters.find("positionWS"), tri.Parameters.end())
+        << "hint=position input must stay unset so the compiler uses sIn.positionWS instead of vec3(0.0)";
+    const auto tilingIt = tri.Parameters.find("tiling");
+    ASSERT_NE(tilingIt, tri.Parameters.end());
+    EXPECT_TRUE(tilingIt->second.IsFloat());
+    EXPECT_DOUBLE_EQ(tilingIt->second.AsFloat(), 1.0);
+    EXPECT_EQ(tri.Parameters.GetString("weights"), "vec3(0.0, 1.0, 0.0)");
+
+    const Graph::Node sample2d = registry.CreateNode(Graph::kKindIdMaterial, "SampleTexture2D", "s2d", 0.f, 0.f);
+    EXPECT_EQ(sample2d.Parameters.find("uv"), sample2d.Parameters.end())
+        << "hint=uv input must stay unset so the compiler uses sIn.uv0 instead of vec2(0.0)";
+
+    const Graph::Node weightsNode = registry.CreateNode(Graph::kKindIdMaterial, "TriplanarWeights", "tw", 0.f, 0.f);
+    EXPECT_EQ(weightsNode.Parameters.find("normalWS"), weightsNode.Parameters.end());
+    EXPECT_DOUBLE_EQ(weightsNode.Parameters.GetFloat("sharpness"), 4.0);
+    const auto sharpnessRange = FindNodeValueRange(registry.Find(Graph::kKindIdMaterial, "TriplanarWeights"), "sharpness");
+    ASSERT_TRUE(sharpnessRange.has_value());
+    EXPECT_FLOAT_EQ(sharpnessRange->Min, 0.0f);
+    EXPECT_FLOAT_EQ(sharpnessRange->Max, 16.0f);
+
+    const Graph::Node normalStrength = registry.CreateNode(Graph::kKindIdMaterial, "NormalStrength", "ns", 0.f, 0.f);
+    EXPECT_EQ(normalStrength.Parameters.GetString("value"), "vec3(0.0, 0.0, 1.0)");
+    EXPECT_DOUBLE_EQ(normalStrength.Parameters.GetFloat("strength"), 1.0);
+
+    const Graph::Node cubemap = registry.CreateNode(Graph::kKindIdMaterial, "SampleCubemap", "cube", 0.f, 0.f);
+    EXPECT_EQ(cubemap.Parameters.find("tex"), cubemap.Parameters.end());
+    EXPECT_EQ(cubemap.Parameters.find("direction"), cubemap.Parameters.end());
+
+    // End-to-end Editor -> Compiler: adding TriplanarSample via CreateNode and connecting only its texture
+    // must compile to world position, non-zero weights, and tiling 1.0 (not zeroed parameters).
+    Graph::Model model{};
+    model.KindId.assign(Graph::kKindIdMaterial);
+    model.Textures.push_back({"BaseTex", "", "albedo"});
+    model.Nodes.push_back(tri);
+    model.Nodes.push_back(registry.CreateNode(Graph::kKindIdMaterial, "SurfaceOutput", "out", 240.f, 0.f));
+    model.Links.push_back({"l0", "BaseTex", "", "tri", "tex"});
+    model.Links.push_back({"l1", "tri", "rgb", "out", "BaseColor"});
+
+    const auto compiled = MaterialGraphCompiler::Compile(model);
+    ASSERT_TRUE(compiled.success) << (compiled.errors.empty() ? "" : compiled.errors.front().Message);
+    EXPECT_NE(compiled.glslSource.find(
+                  "SG_TriplanarSample(BaseTex, sIn.positionWS, vec3(0.0, 1.0, 0.0), 1.0, _tri_rgb);"),
+              std::string::npos)
+        << compiled.glslSource;
+
+    // Explicit saved-graph parameters override both implicit hints and reflected tag defaults.
+    Graph::Node savedTri = tri;
+    savedTri.Parameters["positionWS"] = Graph::GraphValue("vec3(0.0)");
+    savedTri.Parameters["tiling"] = Graph::GraphValue(2.5f);
+    Graph::Model savedModel = model;
+    savedModel.Nodes[0] = std::move(savedTri);
+
+    const auto savedCompiled = MaterialGraphCompiler::Compile(savedModel);
+    ASSERT_TRUE(savedCompiled.success) << (savedCompiled.errors.empty() ? "" : savedCompiled.errors.front().Message);
+    EXPECT_NE(savedCompiled.glslSource.find(
+                  "SG_TriplanarSample(BaseTex, vec3(0.0), vec3(0.0, 1.0, 0.0), 2.5, _tri_rgb);"),
+              std::string::npos)
+        << savedCompiled.glslSource;
+}
+
+TEST(GraphNodeRegistryTests, ReflectedMaterialNodeCarriesTagRangeWithoutHardcodedOverride)
+{
+    const std::string source =
+        "// @category Custom/Probe\n"
+        "// @sgnode CustomRangeProbe\n"
+        "// @param amount \"Amount\" default=0.5f range=-2.5,7.5\n"
+        "// @param pos \"Position\" hint=position\n"
+        "// @param badRange \"Bad Range\" range=5,1\n"
+        "// @param extraComma \"Extra Comma\" range=0,1,2\n"
+        "float SG_CustomRangeProbe(float amount, vec3 pos, float badRange, float extraComma) { return amount; }\n";
+
+    const ShaderGraph::SgNodeDefinition def =
+        ShaderGraph::ParseHelperNodeFromSource("CustomRangeProbe.glsl", source, "CustomRangeProbe", {});
+    ASSERT_EQ(def.Overloads.size(), 1u);
+
+    constexpr std::string_view kProbeKindId = "reflected_range_probe";
+    GraphNodeRegistry& registry = GraphNodeRegistry::Get();
+    registry.Register(kProbeKindId, GraphNodeRegistry::BuildMaterialNodeMeta(def));
+
+    const NodeTypeMeta* meta = registry.Find(kProbeKindId, "CustomRangeProbe");
+    ASSERT_NE(meta, nullptr);
+
+    const auto amountRange = FindNodeValueRange(meta, "amount");
+    ASSERT_TRUE(amountRange.has_value());
+    EXPECT_FLOAT_EQ(amountRange->Min, -2.5f);
+    EXPECT_FLOAT_EQ(amountRange->Max, 7.5f);
+    EXPECT_FALSE(FindNodeValueRange(meta, "badRange").has_value());
+    EXPECT_FALSE(FindNodeValueRange(meta, "extraComma").has_value());
+
+    const Graph::Node node = registry.CreateNode(kProbeKindId, "CustomRangeProbe", "probe", 0.f, 0.f);
+    const auto amountIt = node.Parameters.find("amount");
+    ASSERT_NE(amountIt, node.Parameters.end());
+    EXPECT_TRUE(amountIt->second.IsFloat());
+    EXPECT_DOUBLE_EQ(amountIt->second.AsFloat(), 0.5);
+    EXPECT_EQ(node.Parameters.find("pos"), node.Parameters.end());
 }

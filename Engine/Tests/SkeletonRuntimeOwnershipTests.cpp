@@ -25,7 +25,7 @@
 #include "Engine/Rendering/RenderWorldHooks.h"
 #include "Rendering/Core/Device.h"
 
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 #include <vector>
 
@@ -130,7 +130,7 @@ TEST_F(SkeletonRuntimeOwnershipTest, NextSpawnDoesNotReceiveASurvivingSiblingsRu
     // character would have.
     auto* pose = store.GetRuntime(sharedRuntime);
     ASSERT_NE(pose, nullptr);
-    pose->CompactSkinMatrices[12] = 7.5f; // translation.x of joint 0
+    pose->CompactSkinMatrices.Write()[12] = 7.5f; // translation.x of joint 0
 
     world.DestroyEntityImmediate(entities[0]);
 
@@ -222,12 +222,13 @@ TEST_F(SkeletonRuntimeOwnershipTest, ResolveSkinnedMeshAnimation_ReKeyReleasesTh
 
 // The same ownership rule through the REAL spawn path. ModelEntityFactory
 // allocates one runtime per model instance and writes it into a SkeletonRef on
-// every skinned submesh, so a two-submesh model must leave two references
-// behind — and deleting one submesh must not free the other's runtime.
+// the container root and on every skinned submesh, so a two-submesh model
+// leaves three references, and deleting a submesh frees no runtime that another
+// SkeletonRef names.
 // Device-gated: the factory registers GPU meshes through RenderServices.
 TEST_F(SkeletonRuntimeOwnershipTest, ModelEntityFactory_TakesOneReferencePerSkeletonRef)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
     GameEngine::Engine::Renderer::RenderServices rs;
@@ -277,16 +278,20 @@ TEST_F(SkeletonRuntimeOwnershipTest, ModelEntityFactory_TakesOneReferencePerSkel
         EXPECT_FALSE(ref->sourceModelGuid.IsNull());
     }
 
-    EXPECT_EQ(store.GetRuntimeRefCount(runtimeId), 2u)
-        << "two SkeletonRefs name this runtime, so it must carry two references "
+    const auto* rootRef = world.GetComponent<SkeletonRef>(result.rootEntity);
+    ASSERT_NE(rootRef, nullptr) << "the container root of a skinned model names its instance";
+    EXPECT_EQ(rootRef->runtimeId, runtimeId);
+    EXPECT_EQ(store.GetRuntimeRefCount(runtimeId), 3u)
+        << "three SkeletonRefs name this runtime, so it must carry three references "
            "(the factory's construction reference must also be gone)";
 
     world.DestroyEntityImmediate(result.submeshEntities[0]);
     EXPECT_NE(store.GetRuntime(runtimeId), nullptr)
         << "deleting one submesh freed the runtime the other submesh still animates from";
-    EXPECT_EQ(store.GetRuntimeRefCount(runtimeId), 1u);
+    EXPECT_EQ(store.GetRuntimeRefCount(runtimeId), 2u);
 
     world.DestroyEntityImmediate(result.submeshEntities[1]);
+    world.DestroyEntityImmediate(result.rootEntity);
     EXPECT_EQ(store.GetRuntime(runtimeId), nullptr)
         << "the last SkeletonRef went away and the runtime leaked";
 

@@ -114,10 +114,14 @@ TerrainProvisioningResult ProvisionTerrainEntity(ECS::World& world, ECS::EntityH
         world.RemoveComponentImmediate<Components::TerrainPlanetRelief>(entity);
 
     // A planar terrain is tiled: the extraction system provisions its tiles, pages and page colliders
-    // on the next tick. A planet below the per-tile cap gets its data now, so it renders at once.
+    // on the next tick. A planet below the per-tile cap gets its data now, so it renders at once; with a
+    // heightmap base that still decodes, the extraction system makes its data once the decode ends.
     if (spherical && !Terrain::TerrainNeedsTiling(config.SizeX, config.SizeZ, config.SamplesPerMeter))
     {
-        if (auto* terrainService = TerrainService::TryGet())
+        auto* terrainService = TerrainService::TryGet();
+        const bool baseDecoded = config.BaseSource != Components::TerrainBaseSource::HeightmapAsset ||
+                                 (terrainService && terrainService->RequestHeightmapAsset(config.TerrainAssetGuid.ToGuid()));
+        if (terrainService && baseDecoded)
         {
             const auto terrainConfig = Terrain::TerrainConfig::FromSamplesPerMeter(
                 config.SizeX, config.SizeZ, config.HeightScale, config.SamplesPerMeter);

@@ -20,6 +20,7 @@
 #include "Rendering/Core/AccelerationStructure.h"
 #include "Engine/Rendering/Material.h"
 #include "Engine/Rendering/MaterialRegistry.h"
+#include "Engine/Rendering/MaterialSsboLayout.h"
 #include "Engine/Rendering/MeshGPURegistry.h"
 #include "Assets/ModelAsset.h"
 #include "Rendering/Materials/MaterialDocument.h"
@@ -35,11 +36,13 @@
 #include <vector>
 
 #include "../Modules/Rendering/Tests/ScopedEnvVar.h"
+#include "DescriptorUpdateRecordingDevice.h"
 #include "TestDeviceHelper.h"
 
 using namespace GameEngine;
 using namespace GameEngine::Rendering;
 using namespace GameEngine::Engine::Renderer;
+using GameEngine::Rendering::Tests::DescriptorUpdateRecordingDevice;
 using GameEngine::Rendering::Tests::ScopedEnvVar;
 
 namespace
@@ -241,11 +244,66 @@ TEST(RenderServicesDeviceRecovery, ReprovisionsRenderServicesOwnedSystems)
     device->NotifyReprovisionComplete();
     EXPECT_EQ(device->GetDeviceHealth(), DeviceHealth::Healthy);
 
+    // (8) The MaterialParams fallback row that the rebuild made holds the texture defaults before any
+    // pack: each frame before the first pack binds it for every draw, and zeros send every slot to element 0.
+    if (rs.Textures().IsBindlessEnabled())
+    {
+        ASSERT_EQ(rs.Materials().GetMaterialSSBOPackCount(), 0u) << "the row is read before any pack";
+        const auto fallback = rs.Materials().PackedMaterialParams();
+        ASSERT_TRUE(fallback.Buffer.IsValid());
+        ASSERT_EQ(fallback.Size, static_cast<size_t>(kMaterialEntryStride)) << "binding 13 holds the fallback row";
+        const auto& textures = rs.Textures();
+        const uint32_t white = textures.DefaultWhiteBindlessIndex();
+        const uint32_t flatNormal = textures.DefaultFlatNormalBindlessIndex();
+        const uint32_t black = textures.DefaultBlackBindlessIndex();
+        const uint32_t expected[8] = {white, flatNormal, white, white, white, flatNormal, white, black};
+        void* mapped = device->MapBuffer(fallback.Buffer);
+        ASSERT_NE(mapped, nullptr) << "the fallback row must be readable to be checked";
+        uint32_t actual[8]{};
+        std::memcpy(actual, static_cast<const uint8_t*>(mapped) + kMaterialParamBytes, sizeof(actual));
+        device->UnmapBuffer(fallback.Buffer);
+        for (uint32_t slot = 0; slot < 8u; ++slot)
+            EXPECT_EQ(actual[slot], expected[slot]) << "fallback row texture slot " << slot << " after the rebuild";
+    }
+
     // The rebuilt + re-provisioned + resumed device frames cleanly (no crash /
     // no second loss — the one-shot injection was consumed at first fire).
     RunDeviceFrame(*device);
     RunDeviceFrame(*device);
     EXPECT_EQ(device->GetDeviceHealth(), DeviceHealth::Healthy);
+
+    rs.Shutdown();
+    device->Shutdown();
+}
+
+// Bindless element 0, the "not set" index that no registration gets, has a texture after the
+// services start and again on the rebuilt device, so a material row that reads index 0 reads a
+// defined descriptor on both descriptor routes.
+TEST(RenderServicesDeviceRecovery, BindlessElementZeroHasATextureAfterStartAndAfterARebuild)
+{
+    const ScopedEnvVar deviceLost("GE_VK_FORCE_DEVICE_LOST", "2");
+    auto device = std::make_unique<DescriptorUpdateRecordingDevice>();
+    if (!device->Initialize(FastVulkanDeviceDesc()))
+        GTEST_SKIP() << "No Vulkan device available";
+    RenderServices rs;
+    ASSERT_TRUE(rs.Initialize(device.get()));
+    const TextureService& textures = rs.Textures();
+    if (!textures.IsBindlessEnabled())
+        GTEST_SKIP() << "the device has no bindless texture array";
+    EXPECT_EQ(device->TextureWriteCount(textures.BindlessTextureSet(), 0, 0, textures.GetDefaultWhiteTexture()), 1u)
+        << "after the services start, element 0 shows the default white texture";
+
+    device->ForgetSent();
+    bool rebuilt = false;
+    for (int i = 0; i < 16 && !rebuilt; ++i)
+    {
+        RunDeviceFrame(*device);
+        rebuilt = device->GetDeviceRebuildGeneration() != 0u;
+    }
+    ASSERT_TRUE(rebuilt) << "injected loss should rebuild the device in place";
+    ASSERT_EQ(device->GetDeviceHealth(), DeviceHealth::Healthy);
+    EXPECT_EQ(device->TextureWriteCount(textures.BindlessTextureSet(), 0, 0, textures.GetDefaultWhiteTexture()), 1u)
+        << "the rebuilt device's bindless set shows the default white texture in element 0";
 
     rs.Shutdown();
     device->Shutdown();
@@ -470,6 +528,69 @@ TEST(RenderServicesDeviceRecovery, ReadbackTicketsAcrossDeviceRebuild)
     device->Shutdown();
 }
 
+// A ticket stamped with a token that carries no completion information can
+// never resolve: TryGet fails it observably (IsConsumed) instead of leaving
+// its holder to poll forever. The control arm stamps the frame's real token.
+TEST(RenderServicesDeviceRecovery, ReadbackTicketWithNoCompletionInformationFailsObservably)
+{
+    auto device = CreateVulkanDeviceFast();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        RenderGraph::RGResourcePool persistent(device.get());
+        RenderGraph::RGTransientPool transient(device.get());
+        RenderGraph::RGUploadRing uploadRing(device.get(), 2, 4096);
+        RenderGraph::RGFrame frame(device.get(), &persistent, &transient, &uploadRing);
+
+        auto runTicketFrame = [&](uint64_t rgFrameIndex, bool realToken)
+            -> std::shared_ptr<Rendering::RGReadbackTicket>
+        {
+            if (!device->BeginFrame())
+                return nullptr;
+            frame.BeginFrame(rgFrameIndex);
+            TextureDesc td{};
+            td.width = 8;
+            td.height = 8;
+            td.format = static_cast<uint32_t>(TextureFormat::RGBA8_UNORM);
+            td.usage = static_cast<uint32_t>(TextureUsage::ShaderResource
+                                             | TextureUsage::RenderTarget);
+            RenderGraph::RGTexture color = frame.CreateTexture("TicketNoToken.Color", td);
+            frame.AddPass(
+                "TicketNoToken.Clear", 0,
+                [&](RenderGraph::RGPassBuilder& p)
+                {
+                    RenderGraph::RGAttachmentOps ops{};
+                    ops.Load = RenderGraph::RGLoadOp::Clear;
+                    p.AttachColor(0, color, ops);
+                },
+                [](RenderGraph::RGContext&) {});
+            frame.MarkOutput(color);
+            auto ticket = Rendering::RequestTextureReadbackRG(device.get(), frame, color, "TicketNoToken");
+            frame.Execute();
+            Rendering::OnFrameSubmittedReadbacksRG(
+                frame, realToken ? frame.SubmissionToken() : IDevice::GpuSyncToken{});
+            device->Present();
+            return ticket;
+        };
+
+        auto control = runTicketFrame(0, true);
+        ASSERT_TRUE(control);
+        device->WaitForIdle();
+        ViewReadbackResult controlRes{};
+        ASSERT_TRUE(control->TryGet(controlRes)) << "control arm: a ticket with a real token must resolve";
+
+        auto noToken = runTicketFrame(1, false);
+        ASSERT_TRUE(noToken);
+        device->WaitForIdle();
+        ASSERT_TRUE(noToken->IsStamped());
+        ViewReadbackResult deadRes{};
+        EXPECT_FALSE(noToken->TryGet(deadRes));
+        EXPECT_TRUE(noToken->IsConsumed())
+            << "a stamped ticket whose token reads Unknown can never resolve and must fail observably";
+    }
+    device->Shutdown();
+}
+
 // Acceleration structures across an in-place rebuild (#2758).
 //
 // Every BLAS and TLAS alive at a loss must be destroyed against the lost device
@@ -511,17 +632,43 @@ TEST(RenderServicesDeviceRecovery, AccelerationStructuresAreReleasedWithTheLostD
     geometry.VertexStrideBytes = 12;
     geometry.MaxVertex = 2;
     geometry.IndexCount = 3;
-    ASSERT_TRUE(backend->CreateBlas(geometry).IsValid());
+    ASSERT_TRUE(backend->CreateBlas(BlasDesc{geometry}).IsValid());
     // And one BLAS the pool owns, built through the pool's own sweep, so the test
     // pins that RenderServices' rebuild reaches the pool and it forgets the BLAS.
     rs.GetMeshGPURegistry().RegisterSubmesh(MeshGPUKey{GUID::Generate(), 0}, MakeTriangleMesh(),
                                             /*retainCpuMesh=*/true);
     sceneAS->BeginFrame();
+    std::vector<SceneAccelerationStructureService::PendingBlasBuild> pendingBuilds;
     std::shared_ptr<SceneAccelerationStructureService::BuildConfirmToken> poolBuild;
-    ASSERT_EQ(sceneAS->CollectPendingBuilds(poolBuild).size(), 1u);
+    sceneAS->CollectPendingBuilds(pendingBuilds, poolBuild);
+    ASSERT_EQ(pendingBuilds.size(), 1u);
+    // Record the real BLAS build + compaction query on the GPU so m_CompactionQueryPool
+    // and an in-flight compaction exist when ReleaseForDeviceRebuild tears down the lost device.
+    {
+        auto cl = device->CreateCommandList(IDevice::QueueType::Graphics);
+        ASSERT_NE(cl, nullptr);
+        cl->Begin();
+        backend->RecordPreBuildBarrier(*cl);
+        backend->RecordBlasBuild(*cl, pendingBuilds[0].Handle, pendingBuilds[0].Geometry);
+        cl->End();
+        std::vector<CommandList*> lists{cl.get()};
+        device->ExecuteCommandLists(lists);
+        device->WaitForIdle();
+    }
     poolBuild->MarkExecuted();
     sceneAS->BeginFrame();
     ASSERT_EQ(sceneAS->GetBlasCount(), 1u);
+    ASSERT_TRUE(backend->HasPendingCompactionWork());
+    {
+        auto cl = device->CreateCommandList(IDevice::QueueType::Graphics);
+        ASSERT_NE(cl, nullptr);
+        cl->Begin();
+        backend->RecordBlasCompactionWork(*cl);
+        cl->End();
+        std::vector<CommandList*> lists{cl.get()};
+        device->ExecuteCommandLists(lists);
+        device->WaitForIdle();
+    }
 
     device->ResetValidationStats();
     bool rebuilt = false;

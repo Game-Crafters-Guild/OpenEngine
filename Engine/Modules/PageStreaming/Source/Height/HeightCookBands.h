@@ -14,6 +14,9 @@ class PagePyramidBuilder;
 // Level-0 rows read per step of the cook: one page row's owned rows.
 constexpr uint32 kCookBandRows = kPageOwnedSamples;
 
+// Error returned when a cook stops on its cancel flag.
+inline constexpr const char* kCookCancelledError = "the cook was cancelled";
+
 // True when `cancel` is set and holds true.
 inline bool Cancelled(const std::atomic<bool>* cancel)
 {

@@ -1,10 +1,10 @@
 #pragma once
 
 #include "AssetCore/Asset.h"
+#include "FileSystem/SharedFileRead.h"
+#include "Serialization/JsonRead.h"
 
 #include <filesystem>
-#include <fstream>
-#include <sstream>
 #include <string>
 
 #include <nlohmann/json.hpp>
@@ -20,13 +20,13 @@ public:
     ClipSetAsset(const GUID& guid, const std::filesystem::path& path)
         : Asset(guid, AssetType::ClipSet, path) {}
 
+    // Reads the game's packed content first, else the disk (ReadFileTextShared).
     bool Load() override
     {
-        std::ifstream file(GetPath());
-        if (!file.is_open()) return false;
-        std::stringstream ss;
-        ss << file.rdbuf();
-        return ParseJson(ss.str());
+        String text;
+        if (!ReadFileTextShared(GetPath(), text))
+            return false;
+        return ParseJson(text);
     }
 
     bool LoadFromData(std::span<const uint8> data) override
@@ -40,21 +40,13 @@ public:
     }
 
     const nlohmann::json& GetDocument() const { return m_Doc; }
-    void SetDocument(nlohmann::json doc) { m_Doc = std::move(doc); }
 
 private:
     bool ParseJson(const std::string& text)
     {
-        try
-        {
-            m_Doc = nlohmann::json::parse(text);
-            return m_Doc.is_object();
-        }
-        catch (const std::exception&)
-        {
-            m_Doc = nlohmann::json{};
-            return false;
-        }
+        // Without an exception: the web build ends at one.
+        std::string error;
+        return Serialization::ParseJson(text, m_Doc, error) && m_Doc.is_object();
     }
 
     nlohmann::json m_Doc;

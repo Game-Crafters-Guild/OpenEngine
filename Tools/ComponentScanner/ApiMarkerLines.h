@@ -57,6 +57,9 @@ namespace ApiMarkerLines
 // The markers, "@ge-script, @ge-script-handle, ...", for a refusal's fix.
 std::string MarkerList();
 
+// True when `word` ("@ge-script") is one of the markers.
+bool IsMarker(std::string_view word);
+
 // The markers of one raw line. A marker comment starts with its markers
 // ("// @ge-script @ge-context"); prose that names a marker further into a comment carries none.
 LineMarkers ReadLine(std::string_view line);

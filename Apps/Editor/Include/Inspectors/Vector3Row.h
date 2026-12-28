@@ -8,9 +8,9 @@
 namespace GameEngine
 {
 
-/// An Inspector row of a caption and a three-axis field. It has the class `inspector-row-stacked` (the field under the
-/// caption) while its width cannot hold the caption by its rule and the field's widest short forms beside it
-/// (RealVector3Field::WidthToShowEveryShortForm). Only the width decides; a long value under 1000 can show cut.
+/// An Inspector row of a caption and a three-axis field. While its width cannot hold the caption and the field's
+/// widest short forms beside it (RealVector3Field::WidthToShowEveryShortForm), it has the class inspector-row-stacked
+/// and is wrapped as an InspectorRow is (SetInspectorRowWrapped). A long value under 1000 can show cut.
 class Vector3Row final : public UIElement
 {
 public:

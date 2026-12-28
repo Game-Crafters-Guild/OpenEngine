@@ -10,12 +10,14 @@
 #include "Engine/Rendering/MeshGPURegistry.h"
 #include "Engine/Rendering/ModelMaterialBridge.h"
 #include "Engine/Rendering/ModelRenderSetup.h"
+#include "FileSystem/FileSystem.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "Mathematics/Geometry.h"
 #include "Mathematics/HalfFloat.h"
 #include "Mathematics/VectorOps.h"
 #include "../Source/Assets/FarRepresentationCacheDetail.h"
 #include "../Source/Engine/Rendering/FarRepresentation/FarFormFinish.h"
+#include "ScopedDeepTempDir.h"
 #include "TestTempDir.h"
 
 #include <gtest/gtest.h>
@@ -389,6 +391,23 @@ TEST(FarFormCache, ATruncatedFileIsRefusedAtEveryLength)
     }
 }
 
+// A far form file in a folder whose path passes the 260 characters of a plain Windows path is written, and each of
+// its three reads reads it.
+TEST(FarFormCache, AFileUnderALongPathIsWrittenAndEachReadReadsIt)
+{
+    const TestUtils::ScopedDeepTempDir dir("ge-far-cache");
+    const FarFormFile written = SampleFile();
+    const fs::path path = dir.Path() / TestUtils::LongRelativeFolder(300) / "far.gefar";
+    ASSERT_TRUE(WriteFarFormFile(path, written));
+
+    FarFormFile read;
+    EXPECT_EQ(ReadFarFormFile(path, written.Model, written.Combination, &written.Key, read), FarFormStatus::Hit);
+    EXPECT_EQ(read.Maps.Map0, written.Maps.Map0);
+    EXPECT_EQ(CheckFarFormFile(path, written.Model, written.Combination, &written.Key).Status, FarFormStatus::Hit);
+    FarMatchRecord match;
+    EXPECT_EQ(ReadFarFormHeader(path, written.Model, written.Combination, &written.Key, match), FarFormStatus::Hit);
+}
+
 // The hit test reads the header alone: a file cut just past its header is a hit for the header read, and its
 // whole read refuses it, so the header read cannot have read a map.
 TEST(FarFormCache, TheHeaderReadReadsNoMap)
@@ -489,7 +508,7 @@ TEST(FarFormCache, ANewFileRemovesOnlyTheFilesOfItsFarFormThatItSupersedes)
                                            ".gefar");
     const fs::path otherCombination = FarFileIn(
         dir.Path(), kModel, ComputeFarIdentityHash(kModel, FarCombination{{kBark, kLeavesSparse}}), 1u, ".gefar");
-    const fs::path temporary = FarFileIn(dir.Path(), kModel, identity, 3u, ".gefar.1-2-0.tmp");
+    const fs::path temporary = FarFileIn(dir.Path(), kModel, identity, 3u, ".gefar.ge-1-2-0.tmp");
     const fs::path otherKind = FarFileIn(dir.Path(), kModel, identity, 1u, ".txt");
     for (const fs::path& file : {superseded, secondModel, otherCombination, temporary, otherKind})
         std::ofstream(file) << "far";
@@ -507,6 +526,26 @@ TEST(FarFormCache, ANewFileRemovesOnlyTheFilesOfItsFarFormThatItSupersedes)
     EXPECT_TRUE(fs::exists(temporary));
     EXPECT_TRUE(fs::exists(otherKind));
     EXPECT_EQ(kept.filename().string().find(FarFormFilePrefix(kModel, identity)), 0u);
+}
+
+// In a folder whose path passes the 260 characters of a plain Windows path, a new file of a far form removes the file
+// that it supersedes.
+TEST(FarFormCache, ANewFileUnderALongPathRemovesTheFileThatItSupersedes)
+{
+    const TestUtils::ScopedDeepTempDir dir("ge-far-cache");
+    const fs::path deep = dir.Path() / TestUtils::LongRelativeFolder(300);
+    const FarFormFile written = SampleFile();
+    const uint64 identity = written.Key.Identity;
+    const fs::path superseded = FarFileIn(deep, written.Model, identity, 1u, ".gefar");
+    const fs::path kept = FarFileIn(deep, written.Model, identity, 2u, ".gefar");
+    ASSERT_TRUE(WriteFarFormFile(superseded, written));
+    ASSERT_TRUE(WriteFarFormFile(kept, written));
+
+    const std::atomic<uint64> generation{1u};
+    RemoveSupersededFarFormFiles(kept, written.Model, identity, generation, 1u);
+    std::error_code ec;
+    EXPECT_FALSE(fs::exists(FileSystem::ExtendedLengthPath(superseded), ec)) << "the superseded file stays";
+    EXPECT_TRUE(fs::exists(FileSystem::ExtendedLengthPath(kept), ec));
 }
 
 // A removal sent for a file that a newer file of the same far form has replaced since removes nothing: the newer file,
@@ -831,6 +870,23 @@ TEST(FarFormSwitch, AnEmptyLevelEndsTheChainTheSwitchCounts)
     Vector<Mesh> meshes;
     meshes.push_back(LevelMesh({300u, 100u, 0u, 10u}));
     EXPECT_EQ(SwitchOf(std::move(meshes), FarCombination{{kBark}}).Triangles, 100u);
+}
+
+// No density need reaches a continuation level, so the budget that the switch stands for is measured at the last
+// configured level: a chain that continues switches where the same chain without its continuation levels does.
+TEST(FarFormSwitch, AContinuationLevelDoesNotMoveTheSwitch)
+{
+    Vector<Mesh> configured;
+    configured.push_back(LevelMesh({15600u, 7800u, 3900u, 1560u}));
+    const FarFormSwitch expected = SwitchOf(std::move(configured), FarCombination{{kBark}});
+
+    Vector<Mesh> continued;
+    continued.push_back(LevelMesh({15600u, 7800u, 3900u, 1560u, 624u, 250u}));
+    continued.back().ContinuationLODCount = 2u;
+    const FarFormSwitch measured = SwitchOf(std::move(continued), FarCombination{{kBark}});
+    EXPECT_EQ(measured.Triangles, 1560u);
+    EXPECT_EQ(measured.SizePx, expected.SizePx);
+    EXPECT_EQ(measured.FrameSize, expected.FrameSize);
 }
 
 // The bench tree's coarsest level, 1,874 triangles, reaches the High tier's budget at 98 px and bakes 128 px views;

@@ -7,18 +7,21 @@
 #include "Components/Animation/AnimatorRef.h"
 #include "Components/Animation/ClipPlaybackState.h"
 #include "Components/Animation/SkeletonRef.h"
-#include "Components/Rendering/MeshRenderer.h"
+#include "Components/Hierarchy.h"
 #include "Core/Engine.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
 #include "AnimatorSourceResolution.h"
+#include "Engine/Rendering/Playback/Playback.h"
 #include "Engine/Rendering/TimelinePlayback.h"
 #include "ECSModules/Rendering/ClipStore.h"
+#include "ECSModules/Rendering/RenderingLoop.h"
 #include "Logger/Logger.h"
 
 #include <algorithm>
 #include <chrono>
 #include <string>
+#include <utility>
 
 namespace GameEngine::Engine::Renderer
 {
@@ -29,7 +32,6 @@ using Components::AnimatorPlaybackCommand;
 using Components::AnimatorPlaybackSource;
 using Components::AnimatorRef;
 using Components::ClipPlaybackState;
-using Components::MeshRenderer;
 using Components::SkeletonRef;
 
 SharedPtr<Asset> TryAcquirePlaybackModel(AssetManager& assetManager, const GUID& guid, bool* sourcePending)
@@ -97,20 +99,6 @@ std::string DescribeClipSource(const Animator& animator)
         return "none recorded";
     return "model " + model.ToString() + " animation "
         + std::to_string(animator.clipSourceAnimationIndex);
-}
-
-GUID FindModelGuidInSubtree(ECS::World& world, const std::vector<ECS::EntityHandle>& subtree)
-{
-    for (ECS::EntityHandle entity : subtree)
-    {
-        const auto* meshRenderer = world.GetComponent<MeshRenderer>(entity);
-        if (!meshRenderer)
-            continue;
-        const GUID modelGuid = meshRenderer->modelAssetGuid.ToGuid();
-        if (!modelGuid.IsNull())
-            return modelGuid;
-    }
-    return GUID::Null();
 }
 
 uint32_t ResolveEmbeddedClipIndex(const Animator& animator,
@@ -186,7 +174,38 @@ uint32_t ResolveAnimatorClipIndexImpl(const Animator& animator,
     return ResolveClipIndex(animator.clipGuid.ToGuid(), assetManager);
 }
 
-void ApplyPlayStateToSubtree(ECS::World& world,
+// The scene can hold an already loaded model for a later binding slice. The skeleton binder skips these
+// entities until the scene releases them.
+bool AwaitsBinding(const ECS::World& world, const std::vector<ECS::EntityHandle>& subtree)
+{
+    auto* loop = EngineCore::GetInstance().GetRenderingLoop();
+    if (!loop)
+        return false;
+    const auto& resolves = loop->GetSceneResolveService();
+    return std::ranges::any_of(subtree, [&](ECS::EntityHandle part) { return resolves.IsResolving(world, part); });
+}
+
+// Only ask when no pose receiver accepted the clip.
+bool TargetIsPending(const ECS::World& world, const std::vector<ECS::EntityHandle>& subtree,
+                     AssetManager& assets, const GUID& model)
+{
+    if (AwaitsBinding(world, subtree))
+        return true;
+    if (model.IsNull())
+        return false;
+    const AssetRequestResult request = assets.GetAssetOrRequestLoad(model);
+    return request.State == AssetRequestState::Loading || (request.Instance && request.Instance->IsLoading());
+}
+
+// Whether `part`, an entity of `root`'s pose subtree, has no other Animator between it and `root`.
+bool IsOwnPart(const ECS::World& world, ECS::EntityHandle root, ECS::EntityHandle part)
+{
+    while (part != root && !world.GetComponent<Animator>(part))
+        part = world.GetComponent<Components::Parent>(part)->Entity;
+    return part == root;
+}
+
+bool ApplyPlayStateToSubtree(ECS::World& world,
                              const std::vector<ECS::EntityHandle>& subtree,
                              uint32_t clipIndex,
                              float timeSeconds,
@@ -198,7 +217,7 @@ void ApplyPlayStateToSubtree(ECS::World& world,
                              float sectionEndSeconds)
 {
     if (clipIndex == 0)
-        return;
+        return false;
 
     uint32_t applied = 0;
     for (ECS::EntityHandle entity : subtree)
@@ -209,9 +228,9 @@ void ApplyPlayStateToSubtree(ECS::World& world,
             continue;
         ++applied;
 
-        AnimatorRef updated = *anim;
-        updated.SetAnimation(clipIndex, blendSeconds);
-        updated.Time = timeSeconds;
+        AnimatorRef updated = Playback::Snapshot(world, entity);
+        Playback::SetAnimation(updated, clipIndex, blendSeconds);
+        updated.AnchorTime = timeSeconds;
         updated.Speed = speedScale;
         updated.SectionStart = sectionStartSeconds;
         updated.SectionEnd = sectionEndSeconds;
@@ -220,38 +239,72 @@ void ApplyPlayStateToSubtree(ECS::World& world,
             updated.Flags |= AnimatorRef::kFlag_Loop;
         if (section)
             updated.Flags |= AnimatorRef::kFlag_Section;
-        world.AddComponentImmediate(entity, updated);
+        if (IsOwnPart(world, subtree.front(), entity))
+            updated.PlaybackSerial |= AnimatorRef::kPlaybackSerial_Decided;
+        Playback::Reanchor(world, entity, updated);
     }
 
-    // A resolved clip with nothing to drive is the silent-bind-pose bug class
-    // (the model loaded as a static mesh — no SkinnedMeshRenderer, so the
-    // resolve step never created AnimatorRef/SkeletonRef). Say so.
-    if (applied == 0)
-    {
-        Logger::Log::Warning(
-            "Animator: clip {} resolved but no entity in the subtree carries "
-            "AnimatorRef+SkeletonRef — the model likely loaded unskinned (bind pose)",
-            clipIndex);
-    }
+    return applied != 0;
 }
 
-void ApplyRestToSubtree(ECS::World& world, const std::vector<ECS::EntityHandle>& subtree)
+// Returns how many parts it put at rest. `serialBits` is kPlaybackSerial_Decided for a command.
+uint32_t ApplyRestToSubtree(ECS::World& world, const std::vector<ECS::EntityHandle>& subtree, uint32 serialBits = 0)
 {
+    uint32_t applied = 0;
     for (ECS::EntityHandle entity : subtree)
     {
         auto* anim = world.GetComponent<AnimatorRef>(entity);
         auto* skel = world.GetComponent<SkeletonRef>(entity);
         if (!anim || !skel)
             continue;
-        AnimatorRef updated = *anim;
-        updated.SetAnimation(0);
+        ++applied;
+        AnimatorRef updated = Playback::Snapshot(world, entity);
+        Playback::SetAnimation(updated, 0);
         updated.Speed = 1.0f;
         updated.SectionStart = 0.0f;
         updated.SectionEnd = 0.0f;
         updated.Flags |= AnimatorRef::kFlag_Paused;
         updated.Flags &= ~AnimatorRef::kFlag_Section;
-        world.AddComponentImmediate(entity, updated);
+        updated.PlaybackSerial |= serialBits;
+        Playback::Reanchor(world, entity, updated);
     }
+    return applied;
+}
+
+// Timeline and graph sources start in their own systems. A start begins at seekTimeSeconds, so it takes the place of a
+// pending Seek.
+bool StartsOnEnter(const Animator& animator)
+{
+    return animator.active && animator.autoPlayOnEnterPlayMode &&
+           animator.source != AnimatorPlaybackSource::Timeline && animator.source != AnimatorPlaybackSource::Graph &&
+           (animator.pendingCommand == AnimatorPlaybackCommand::None ||
+            animator.pendingCommand == AnimatorPlaybackCommand::Seek);
+}
+
+// Whether queries leave out the Animator of `entity`: the entity, one above it or the component is switched off.
+bool IsSwitchedOff(const ECS::World& world, ECS::EntityHandle entity)
+{
+    return world.HasComponent<ECS::Disabled>(entity) || world.HasComponent<ECS::DisabledInHierarchy>(entity) ||
+           world.HasComponent<ECS::ComponentDisabled<Animator>>(entity);
+}
+
+// Whether the start of `root` leaves `part`, a part under a nested Animator, as it is.
+bool IsLeftByTheStart(const ECS::World& world, ECS::EntityHandle root, ECS::EntityHandle part)
+{
+    const auto* playback = world.GetComponent<AnimatorRef>(part);
+    if (playback && (playback->IsDecided() || playback->ClipIndex != 0))
+        return true;
+    for (ECS::EntityHandle entity = part; entity != root;
+         entity = world.GetComponent<Components::Parent>(entity)->Entity)
+    {
+        const auto* nested = world.GetComponent<Animator>(entity);
+        // An Animator component that is switched off takes no command, so its parts play with the outer one.
+        if (nested && nested->active && nested->pendingCommand != AnimatorPlaybackCommand::None &&
+            nested->pendingCommand != AnimatorPlaybackCommand::Seek &&
+            !world.HasComponent<ECS::ComponentDisabled<Animator>>(entity))
+            return true;
+    }
+    return false;
 }
 
 void ApplyClipSpeedToSubtree(ECS::World& world, float32 speed, const std::vector<ECS::EntityHandle>& subtree)
@@ -288,31 +341,34 @@ uint32_t ApplyClipCommandToSubtree(ECS::World& world,
             continue;
         ++applied;
 
-        AnimatorRef updated = *anim;
+        AnimatorRef updated = Playback::Snapshot(world, entity);
         switch (command)
         {
         case AnimatorPlaybackCommand::Pause:
             updated.Flags |= AnimatorRef::kFlag_Paused;
             break;
         case AnimatorPlaybackCommand::Seek:
-            updated.Time = std::max(0.0f, animator.seekTimeSeconds);
+            updated.AnchorTime = std::max(0.0f, animator.seekTimeSeconds);
             updated.Flags &= ~AnimatorRef::kFlag_Paused;
+            // It opens its Animator to a start again, and none that is nested below.
+            if (updated.ClipIndex == 0 && IsOwnPart(world, subtree.front(), entity))
+                updated.PlaybackSerial &= ~AnimatorRef::kPlaybackSerial_Decided;
             break;
         case AnimatorPlaybackCommand::Play:
         case AnimatorPlaybackCommand::PlayWithBlend:
         case AnimatorPlaybackCommand::PlaySection:
         case AnimatorPlaybackCommand::Autoplay:
-            updated.SetAnimation(clipIndex, blendSeconds);
+            Playback::SetAnimation(updated, clipIndex, blendSeconds);
             // Play is a hard cut: the clip that already plays starts again from 0.
             if (command == AnimatorPlaybackCommand::Play)
             {
                 updated.ClearBlend();
-                updated.Time = 0.0f;
+                updated.AnchorTime = 0.0f;
             }
             if (section)
-                updated.Time = animator.sectionStartSeconds;
+                updated.AnchorTime = animator.sectionStartSeconds;
             else if (autoplay)
-                updated.Time = std::max(0.0f, animator.seekTimeSeconds);
+                updated.AnchorTime = std::max(0.0f, animator.seekTimeSeconds);
             updated.Speed = AnimatorPlaybackSpeed(animator);
             updated.SectionStart = animator.sectionStartSeconds;
             updated.SectionEnd = animator.sectionEndSeconds;
@@ -325,7 +381,9 @@ uint32_t ApplyClipCommandToSubtree(ECS::World& world,
         default:
             break;
         }
-        world.AddComponentImmediate(entity, updated);
+        if (autoplay ? IsOwnPart(world, subtree.front(), entity) : command != AnimatorPlaybackCommand::Seek)
+            updated.PlaybackSerial |= AnimatorRef::kPlaybackSerial_Decided;
+        Playback::Reanchor(world, entity, updated);
     }
     return applied;
 }
@@ -345,8 +403,7 @@ uint32_t ResolvePlaybackClipIndex(const GUID& clipGuid,
         return clipIndex;
 
     const auto& registry = assetManager.GetRegistry();
-    AssetMetadata metadata{};
-    if (assetManager.GetAsset(clipGuid) || registry.TryGetAssetMetadata(clipGuid, metadata))
+    if (assetManager.GetAsset(clipGuid) || registry.HasAssetMetadata(clipGuid))
         return ResolveClipIndex(clipGuid, assetManager);
 
     GUID container = sourceModel;
@@ -381,17 +438,41 @@ void BootstrapSceneAnimators(ECS::World& world)
     BootstrapSceneAnimators(world, assetManager);
 }
 
-void StartAnimatorFromSource(ECS::World& world, AssetManager& assetManager, Animator& animator,
-                             const std::vector<ECS::EntityHandle>& subtree)
+// Takes the parts that a start leaves alone out of `subtree`. False when it leaves nothing to start or to wait for.
+static bool LeaveNestedParts(const ECS::World& world, AssetManager& assetManager,
+                             std::vector<ECS::EntityHandle>& subtree)
 {
-    const ResolvedAnimatorPlayback playback =
-        ResolveAnimatorPlayback(animator, FindModelGuidInSubtree(world, subtree), assetManager);
+    if (subtree.empty())
+        return false;
+    const ECS::EntityHandle root = subtree.front();
+    const std::size_t left = std::erase_if(subtree, [&world, root](ECS::EntityHandle part) {
+        return !IsOwnPart(world, root, part) && IsLeftByTheStart(world, root, part);
+    });
+    const auto hasPlayback = [&world](ECS::EntityHandle part) { return world.GetComponent<AnimatorRef>(part) != nullptr; };
+    return left == 0 || std::ranges::any_of(subtree, hasPlayback) ||
+           TargetIsPending(world, subtree, assetManager, FindInstanceModel(world, subtree));
+}
+
+void StartAnimatorFromSource(ECS::World& world, AssetManager& assetManager, Animator& animator,
+                             std::vector<ECS::EntityHandle>& subtree)
+{
+    // All parts of a character begin together. A nested Animator shows whether it has a clip once its parts are bound.
+    if (AwaitsBinding(world, subtree))
+    {
+        animator.pendingCommand = AnimatorPlaybackCommand::Autoplay;
+        return;
+    }
+    if (!LeaveNestedParts(world, assetManager, subtree))
+        return;
+    animator.pendingCommand = AnimatorPlaybackCommand::None;
+    const GUID target = FindInstanceModel(world, subtree);
+    const ResolvedAnimatorPlayback playback = ResolveAnimatorPlayback(animator, target, assetManager);
     if (playback.ClipIndex == 0)
     {
         ApplyRestToSubtree(world, subtree);
         // A source still loading starts once it lands: ProcessClipAnimatorCommands retries it
         // every frame. A container that never leaves loading (a stalled decode) is retried for as
-        // long as playback lasts: each frame, each such Animator collects its subtree, resolves
+        // long as playback lasts: each frame, each such Animator collects its subtree twice, resolves
         // its source again (asset-manager and registry lookups) and rewrites the subtree's rest
         // pose.
         if (playback.SourcePending)
@@ -425,69 +506,139 @@ void StartAnimatorFromSource(ECS::World& world, AssetManager& assetManager, Anim
         return;
     }
 
+    const bool section = animator.sectionEndSeconds > animator.sectionStartSeconds;
+    if (!ApplyPlayStateToSubtree(world, subtree, playback.ClipIndex, playback.TimeSeconds, playback.SpeedScale,
+                                 playback.Loop, animator.blendSeconds, section, animator.sectionStartSeconds,
+                                 animator.sectionEndSeconds))
+    {
+        if (TargetIsPending(world, subtree, assetManager, target))
+            animator.pendingCommand = AnimatorPlaybackCommand::Autoplay;
+        else
+            Logger::Log::Warning(
+                "Animator: clip {} resolved but no entity in the subtree carries "
+                "AnimatorRef+SkeletonRef — the model likely loaded unskinned (bind pose)",
+                playback.ClipIndex);
+        return;
+    }
     Logger::Log::Info("Animator: playing clip index {} ({:.2f} s) from its {} source", playback.ClipIndex,
                       clip->GetDuration(), DescribeSourceKind(animator.source));
-    const bool section = animator.sectionEndSeconds > animator.sectionStartSeconds;
-    ApplyPlayStateToSubtree(world, subtree, playback.ClipIndex, playback.TimeSeconds, playback.SpeedScale,
-                            playback.Loop, animator.blendSeconds, section, animator.sectionStartSeconds,
-                            animator.sectionEndSeconds);
 }
 
-void BootstrapSceneAnimators(ECS::World& world, AssetManager& assetManager)
+// The inner of two nested ones first: its pose subtree is the smaller.
+static void SortInnerFirst(std::vector<SizedPoseRoot>& roots)
 {
+    std::ranges::sort(roots);
+}
+
+// The Animators that a start of `sortedRoots`, or of the whole world, takes, also the ones that are switched off: the
+// inner of two nested ones first.
+static std::vector<ECS::EntityHandle> AnimatorsToStart(ECS::World& world,
+                                                       const std::vector<ECS::EntityHandle>* sortedRoots)
+{
+    std::vector<ECS::EntityHandle> subtree;
+    Components::ParentRelationIndex parentIndex;
+    std::vector<SizedPoseRoot> sized;
+    world.Query<ECS::Read<Animator>>().IncludeDisabled().Each([&](ECS::EntityHandle rootEntity,
+                                                                   const Animator& animator) {
+        if (!StartsOnEnter(animator) || (sortedRoots && !std::ranges::binary_search(*sortedRoots, rootEntity)))
+            return;
+        CollectPoseSubtree(world, rootEntity, parentIndex, subtree);
+        const bool decided = std::ranges::any_of(subtree, [&world, rootEntity](ECS::EntityHandle entity) {
+            const auto* part = world.GetComponent<AnimatorRef>(entity);
+            return part && part->IsDecided() && IsOwnPart(world, rootEntity, entity);
+        });
+        if (!decided)
+            sized.emplace_back(subtree.size(), rootEntity);
+    });
+    SortInnerFirst(sized);
+    std::vector<ECS::EntityHandle> roots;
+    roots.reserve(sized.size());
+    for (const auto& [size, rootEntity] : sized)
+        roots.push_back(rootEntity);
+    return roots;
+}
+
+bool LeaveStartUntilSwitchedOn(ECS::World& world, ECS::EntityHandle animatorEntity)
+{
+    if (!IsSwitchedOff(world, animatorEntity))
+        return false;
+    if (StartsOnEnter(*world.GetComponent<Animator>(animatorEntity)))
+        world.GetComponentForWrite<Animator>(animatorEntity)->pendingCommand = AnimatorPlaybackCommand::Autoplay;
+    return true;
+}
+
+void BootstrapSceneAnimators(ECS::World& world, AssetManager& assetManager,
+                             const std::vector<ECS::EntityHandle>* sortedRoots)
+{
+    std::vector<ECS::EntityHandle> subtree;
+    Components::ParentRelationIndex parentIndex;
     std::vector<ECS::EntityHandle> clipRoots;
-    world.Query<ECS::Write<Animator>>().Each([&](ECS::EntityHandle rootEntity, Animator& animator) {
-        if (!animator.active || !animator.autoPlayOnEnterPlayMode ||
-            animator.pendingCommand != AnimatorPlaybackCommand::None)
-            return;
-        // Timeline and graph sources start in their own systems.
-        if (animator.source == AnimatorPlaybackSource::Timeline ||
-            animator.source == AnimatorPlaybackSource::Graph)
-            return;
-        std::vector<ECS::EntityHandle> subtree;
-        CollectEntitiesInSubtree(world, rootEntity, subtree);
+    for (const ECS::EntityHandle rootEntity : AnimatorsToStart(world, sortedRoots))
+    {
+        if (LeaveStartUntilSwitchedOn(world, rootEntity))
+            continue;
+        CollectPoseSubtree(world, rootEntity, parentIndex, subtree);
+        Animator& animator = *world.GetComponentForWrite<Animator>(rootEntity);
         StartAnimatorFromSource(world, assetManager, animator, subtree);
         if (animator.source == AnimatorPlaybackSource::Clip)
             clipRoots.push_back(rootEntity);
-    });
+    }
     RecordAppliedClipSpeeds(world, clipRoots);
 }
 
-// With no index, the walk groups every Parent edge again: the callers that run once (scripts, the start of play).
-static void CollectCommandSubtree(ECS::World& world,
-                                  ECS::EntityHandle rootEntity,
-                                  Components::ParentRelationIndex* parentIndex,
-                                  std::vector<ECS::EntityHandle>& subtree)
+void QueueSceneAnimatorStarts(ECS::World& world, const std::vector<ECS::EntityHandle>* sortedRoots)
 {
-    if (parentIndex)
-        CollectEntitiesInSubtree(world, rootEntity, *parentIndex, subtree);
-    else
-        CollectEntitiesInSubtree(world, rootEntity, subtree);
+    for (const ECS::EntityHandle rootEntity : AnimatorsToStart(world, sortedRoots))
+        world.GetComponentForWrite<Animator>(rootEntity)->pendingCommand = AnimatorPlaybackCommand::Autoplay;
 }
 
-static void ProcessClipCommands(ECS::World& world,
-                                AssetManager& assetManager,
-                                Components::ParentRelationIndex* parentIndex,
-                                std::vector<ECS::EntityHandle>& subtree)
+void ProcessClipAnimatorCommands(ECS::World& world,
+                                 AssetManager& assetManager,
+                                 Components::ParentRelationIndex& parentIndex,
+                                 ClipCommandScratch& scratch)
 {
-    std::vector<ECS::EntityHandle> playedRoots;
-    world.Query<ECS::Write<Animator>>().Each([&](ECS::EntityHandle rootEntity, Animator& animator) {
-        if (!animator.active || animator.pendingCommand == AnimatorPlaybackCommand::None)
+    std::vector<ECS::EntityHandle>& subtree = scratch.Subtree;
+    scratch.Starts.clear();
+    scratch.Commands.clear();
+    world.Query<ECS::Read<Animator>>().Each([&](ECS::EntityHandle rootEntity, const Animator& pending) {
+        if (!pending.active || pending.pendingCommand == AnimatorPlaybackCommand::None)
             return;
 
-        if (animator.source == AnimatorPlaybackSource::Timeline ||
-            animator.source == AnimatorPlaybackSource::Graph)
+        if (pending.source == AnimatorPlaybackSource::Timeline ||
+            pending.source == AnimatorPlaybackSource::Graph)
             return;
+
+        if (pending.pendingCommand != AnimatorPlaybackCommand::Autoplay)
+        {
+            scratch.Commands.push_back(rootEntity);
+            return;
+        }
+        CollectPoseSubtree(world, rootEntity, parentIndex, subtree);
+        scratch.Starts.emplace_back(subtree.size(), rootEntity);
+    });
+    SortInnerFirst(scratch.Starts);
+
+    std::vector<ECS::EntityHandle> untrackedRoots;
+    const auto apply = [&](ECS::EntityHandle rootEntity) {
+        // Only an animator with a command of its own to take gets the write grant, so the others are not marked changed.
+        Animator& animator = *world.GetComponentForWrite<Animator>(rootEntity);
+
+        // A game takes a start that waits back with autoPlayOnEnterPlayMode.
+        if (animator.pendingCommand == AnimatorPlaybackCommand::Autoplay && !animator.autoPlayOnEnterPlayMode)
+        {
+            animator.pendingCommand = AnimatorPlaybackCommand::None;
+            return;
+        }
 
         if (animator.source != AnimatorPlaybackSource::Clip)
         {
-            // A library or controller start waiting for its clip's container: try again.
+            // Retry a library or controller start while its source loads or its target awaits binding.
             if (animator.pendingCommand == AnimatorPlaybackCommand::Autoplay &&
                 (animator.source == AnimatorPlaybackSource::Library ||
                  animator.source == AnimatorPlaybackSource::Controller))
             {
                 animator.pendingCommand = AnimatorPlaybackCommand::None;
-                CollectCommandSubtree(world, rootEntity, parentIndex, subtree);
+                CollectPoseSubtree(world, rootEntity, parentIndex, subtree);
                 StartAnimatorFromSource(world, assetManager, animator, subtree);
                 return;
             }
@@ -498,17 +649,30 @@ static void ProcessClipCommands(ECS::World& world,
             return;
         }
 
-        CollectCommandSubtree(world, rootEntity, parentIndex, subtree);
+        CollectPoseSubtree(world, rootEntity, parentIndex, subtree);
 
         const AnimatorPlaybackCommand command = animator.pendingCommand;
-        if (command == AnimatorPlaybackCommand::Stop)
+        if (command == AnimatorPlaybackCommand::Autoplay && AwaitsBinding(world, subtree))
+            return;
+        if (command == AnimatorPlaybackCommand::Autoplay && !LeaveNestedParts(world, assetManager, subtree))
         {
-            ApplyRestToSubtree(world, subtree);
+            animator.pendingCommand = AnimatorPlaybackCommand::None;
+            return;
+        }
+        const GUID target = FindInstanceModel(world, subtree);
+        if (command == AnimatorPlaybackCommand::Stop || command == AnimatorPlaybackCommand::Pause)
+        {
+            const uint32_t applied = command == AnimatorPlaybackCommand::Stop
+                                         ? ApplyRestToSubtree(world, subtree, AnimatorRef::kPlaybackSerial_Decided)
+                                         : ApplyClipCommandToSubtree(world, animator, subtree, 0);
+            // Like a Play, it waits for a model that is not bound yet, so that a load's reveal does not start it.
+            if (applied == 0 && TargetIsPending(world, subtree, assetManager, target))
+                return;
             animator.pendingCommand = AnimatorPlaybackCommand::None;
             return;
         }
 
-        if (command == AnimatorPlaybackCommand::Pause || command == AnimatorPlaybackCommand::Seek)
+        if (command == AnimatorPlaybackCommand::Seek)
         {
             ApplyClipCommandToSubtree(world, animator, subtree, 0);
             animator.pendingCommand = AnimatorPlaybackCommand::None;
@@ -516,7 +680,7 @@ static void ProcessClipCommands(ECS::World& world,
         }
 
         bool sourcePending = false;
-        const uint32_t clipIndex = ResolveAnimatorClipIndex(animator, FindModelGuidInSubtree(world, subtree), assetManager, &sourcePending);
+        const uint32_t clipIndex = ResolveAnimatorClipIndex(animator, target, assetManager, &sourcePending);
         if (clipIndex == 0)
         {
             if (sourcePending) return;
@@ -531,15 +695,26 @@ static void ProcessClipCommands(ECS::World& world,
 
         if (ApplyClipCommandToSubtree(world, animator, subtree, clipIndex) == 0)
         {
+            if (TargetIsPending(world, subtree, assetManager, target))
+                return;
             Logger::Log::Warning(
                 "ProcessClipAnimatorCommands: clip {} resolved but no entity in the subtree carries "
                 "AnimatorRef+SkeletonRef — the model likely loaded unskinned (bind pose)",
                 clipIndex);
         }
         animator.pendingCommand = AnimatorPlaybackCommand::None;
-        playedRoots.push_back(rootEntity);
-    });
-    RecordAppliedClipSpeeds(world, playedRoots);
+        // An add can move a parented root, and the index builds again after it: the adds wait for the last subtree.
+        const auto* state = world.GetComponent<ClipPlaybackState>(rootEntity);
+        if (!state)
+            untrackedRoots.push_back(rootEntity);
+        else if (state->appliedSpeedScale != animator.speedScale)
+            world.GetComponentForWrite<ClipPlaybackState>(rootEntity)->appliedSpeedScale = animator.speedScale;
+    };
+    for (const auto& [size, rootEntity] : scratch.Starts)
+        apply(rootEntity);
+    for (const ECS::EntityHandle rootEntity : scratch.Commands)
+        apply(rootEntity);
+    RecordAppliedClipSpeeds(world, untrackedRoots);
 }
 
 void ProcessClipAnimatorCommands(ECS::World& world)
@@ -549,16 +724,9 @@ void ProcessClipAnimatorCommands(ECS::World& world)
 
 void ProcessClipAnimatorCommands(ECS::World& world, AssetManager& assetManager)
 {
-    std::vector<ECS::EntityHandle> subtree;
-    ProcessClipCommands(world, assetManager, nullptr, subtree);
-}
-
-void ProcessClipAnimatorCommands(ECS::World& world,
-                                 AssetManager& assetManager,
-                                 Components::ParentRelationIndex& parentIndex,
-                                 std::vector<ECS::EntityHandle>& subtree)
-{
-    ProcessClipCommands(world, assetManager, &parentIndex, subtree);
+    Components::ParentRelationIndex parentIndex;
+    ClipCommandScratch scratch;
+    ProcessClipAnimatorCommands(world, assetManager, parentIndex, scratch);
 }
 
 void RecordAppliedClipSpeeds(ECS::World& world, const std::vector<ECS::EntityHandle>& roots)
@@ -595,7 +763,7 @@ void ApplyClipAnimatorSpeeds(ECS::World& world, Components::ParentRelationIndex&
     {
         const Animator* animator = world.GetComponent<Animator>(rootEntity);
         const float32 speedScale = animator->speedScale;
-        CollectEntitiesInSubtree(world, rootEntity, parentIndex, scratch.Subtree);
+        CollectPoseSubtree(world, rootEntity, parentIndex, scratch.Subtree);
         ApplyClipSpeedToSubtree(world, AnimatorPlaybackSpeed(*animator), scratch.Subtree);
         world.GetComponentForWrite<ClipPlaybackState>(rootEntity)->appliedSpeedScale = speedScale;
     }

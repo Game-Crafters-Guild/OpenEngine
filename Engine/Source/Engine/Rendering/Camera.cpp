@@ -1,5 +1,6 @@
 #include "Engine/Rendering/Camera.h"
 
+#include "Components/OneOfMany.h"
 #include "Components/Transform.h"
 #include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/ViewRegistry.h"
@@ -92,36 +93,20 @@ Rendering::CameraRanges Camera::ToCameraRanges() const
 
 std::optional<Camera> FindActiveCamera(ECS::World& world)
 {
-    Camera result{};
-    bool found = false;
-
-    auto q = world.Query<ECS::Read<Components::Camera>>();
-    q.Each([&](ECS::EntityHandle e, const Components::Camera& cam)
-    {
-        if (found)
-            return;
-
-        // A WorldTransform that holds no pose yet gives way to the camera's own Transform.
-        const auto* worldXf = world.GetComponent<Components::WorldTransform>(e);
-        const bool hasLocal = world.HasComponent<Components::Transform>(e);
-        if (worldXf && worldXf->HoldsPose(hasLocal))
-        {
-            result.SetPose(worldXf->ToMatrix4x4(Mathematics::Vector3{}), worldXf->GetPosition());
-        }
-        else if (hasLocal)
-        {
-            if (auto* xf = world.GetComponent<Components::Transform>(e))
-            {
-                result.SetPose(xf->ToMatrix4x4(Mathematics::Vector3{}), xf->GetPosition());
-            }
-        }
-        result.params = cam;
-        result.entity = e;
-        found = true;
-    });
-
-    if (!found)
+    const ECS::EntityHandle entity = Components::FindOneOfMany<Components::Camera>(world).Entity();
+    if (!entity.IsValid())
         return std::nullopt;
+
+    Camera result{};
+    result.params = *world.GetComponent<Components::Camera>(entity);
+    result.entity = entity;
+    // A WorldTransform that holds no pose yet gives way to the camera's own Transform.
+    const auto* worldPose = world.GetComponent<Components::WorldTransform>(entity);
+    const auto* localPose = world.GetComponent<Components::Transform>(entity);
+    if (worldPose && worldPose->HoldsPose(localPose != nullptr))
+        result.SetPose(worldPose->ToMatrix4x4(Mathematics::Vector3{}), worldPose->GetPosition());
+    else if (localPose)
+        result.SetPose(localPose->ToMatrix4x4(Mathematics::Vector3{}), localPose->GetPosition());
     return result;
 }
 

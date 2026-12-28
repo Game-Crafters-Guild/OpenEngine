@@ -538,6 +538,26 @@ TEST(CBTHexTiling, SlotWeightIsTheBarycentricOfItsOwnVertex)
     EXPECT_GT(mostNegative, -1e-4) << "a slot weight is negative, so the point is outside its own simplex";
 }
 
+TEST(CBTHexTiling, SharedTapsPairEachRotatedVertexWithItsSharpenedWeight)
+{
+    constexpr float kRotation = 0.73f;
+    for (const vec2 st : {vec2{0.12f, 0.06f}, vec2{-0.28f, 0.19f}, vec2{1.24f, -0.37f}})
+    {
+        const Simplex expected = TraversalSimplex(st);
+        const Shader::CBTHexTaps taps = Shader::CBT_BuildHexTaps(st, kRotation);
+        const vec2 coordinates[] = {taps.First, taps.Second, taps.Third};
+        const float weights[] = {taps.Weight.x, taps.Weight.y, taps.Weight.z};
+        for (int k = 0; k < 3; ++k)
+        {
+            const int slot = TrueColour(expected.V[k]);
+            const vec2 uv = TapUV(st, expected.V[k], kRotation);
+            EXPECT_FLOAT_EQ(coordinates[slot].x, uv.x);
+            EXPECT_FLOAT_EQ(coordinates[slot].y, uv.y);
+            EXPECT_NEAR(weights[slot], std::pow(expected.W[k], kHexExp), 1e-6f);
+        }
+    }
+}
+
 // The consequence, measured: traversal order lets a slot's UV jump O(1) while carrying O(1)
 // weight; colour slotting drives the weighted jump to ~eps^7. The bounds are pre-registered with a
 // margin of more than ten orders of magnitude between the two orders.

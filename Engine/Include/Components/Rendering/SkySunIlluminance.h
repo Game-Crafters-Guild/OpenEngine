@@ -17,6 +17,7 @@ class World;
 // register as one.
 namespace GameEngine::Components
 {
+class OneOfMany;
 struct Light;
 struct SkyEnvironment;
 
@@ -27,9 +28,12 @@ namespace SkySunIlluminance
 // writes its local rotation.
 bool IsDrivableSunLight(const ECS::World& world, ECS::EntityHandle light);
 
-// The sky the sky system renders this frame: the first enabled Sky Environment on an active entity,
-// in the system's own query order. Invalid when there is none, or when an enabled Skybox with an
-// HDRI is present: the system then renders the skybox and no Sky Environment at all.
+// The enabled Skybox with an HDRI that the sky system renders in place of a Sky Environment: the one that the
+// Hierarchy lists first.
+OneOfMany RenderedSkybox(ECS::World& world);
+
+// The sky the sky system renders this frame: the enabled Sky Environment on an active entity that the Hierarchy lists
+// first. Invalid when there is none, or when there is a RenderedSkybox: the system then renders no Sky Environment.
 ECS::EntityHandle RenderedSky(ECS::World& world);
 
 // The light the sky system drives this frame: the rendered sky's linked light while its Time of Day
@@ -50,8 +54,8 @@ ECS::EntityHandle LightSkyWouldDrive(const ECS::World& world, const SkyEnvironme
 ECS::EntityHandle EditableSunLight(const ECS::World& world, const SkyEnvironment& sky);
 
 // The light the sky takes the sun's brightness from: the linked directional light even when a
-// brighter one exists, else the scene's brightest emitting directional light. Invalid when the scene
-// has no sun.
+// brighter one exists, else the scene's brightest emitting directional light, and of two equal ones the
+// one with the lower handle, as the shadows take it. Invalid when the scene has no sun.
 ECS::EntityHandle ResolvedSunLight(ECS::World& world, const SkyEnvironment& sky);
 
 // The light whose direction the sky takes as its sun: the linked directional light while Time of Day

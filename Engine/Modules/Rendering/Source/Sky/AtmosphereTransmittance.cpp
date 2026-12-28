@@ -67,16 +67,22 @@ Mathematics::Vector3 OpticalDepth(const AtmosphereParametersGPU& atmosphere, flo
     return tau;
 }
 
+// Crisp day's zenith optical depth on the flat scene's planet: the calibration point at which an
+// overhead sun delivers a directional light's authored illuminance on the ground unchanged.
+const Mathematics::Vector3& CrispDayZenithOpticalDepth()
+{
+    static const Mathematics::Vector3 kCrispDayZenithTau =
+        OpticalDepth(ScatteringAtmosphere(SkyAerosol::CrispDay()), 1.0f);
+    return kCrispDayZenithTau;
+}
+
 } // namespace
 
-const AtmosphereParametersGPU& ScatteringAtmosphere()
+AtmosphereParametersGPU ScatteringAtmosphere(const SkyAerosol& aerosol)
 {
-    static const AtmosphereParametersGPU atmosphere = [] {
-        AtmosphereParametersGPU atmo{};
-        SkyRenderer::FillDefaultAtmosphere(atmo, SkyPlanet{});
-        return atmo;
-    }();
-    return atmosphere;
+    AtmosphereParametersGPU atmo{};
+    SkyRenderer::FillAtmosphere(atmo, SkyPlanet{}, aerosol);
+    return atmo;
 }
 
 ColorLinear EvaluateGroundLevelSunColor(const AtmosphereParametersGPU& atmosphere,
@@ -86,33 +92,36 @@ ColorLinear EvaluateGroundLevelSunColor(const AtmosphereParametersGPU& atmospher
     const float mu = std::clamp(sourceUpDot, -1.0f, 1.0f);
 
     Mathematics::Vector3 tau = OpticalDepth(atmosphere, mu);
-    const Mathematics::Vector3 zenithTau = OpticalDepth(atmosphere, 1.0f);
+    const Mathematics::Vector3& zenithTau = CrispDayZenithOpticalDepth();
 
     if (mu < 0.0f)
     {
         // A chord through the planet is SHORTER than the grazing path just above it, so the raw
         // integral makes a source get brighter for the first degree after it sets. The extinction
-        // a set source suffers is at least the horizon's, and the chord takes over from there —
+        // a set source suffers is at least the horizon's, and the chord takes over from there --
         // which keeps the whole descent monotonic through the crossing.
         const Mathematics::Vector3 grazingTau = OpticalDepth(atmosphere, 0.0f);
         for (int c = 0; c < 3; ++c)
             tau[c] = std::max(tau[c], grazingTau[c]);
     }
 
-    // Relative to the zenith path, so an overhead source comes through unchanged: a directional
-    // light's authored illuminance is already its GROUND value, and subtracting the overhead
-    // extinction from it a second time would dim every scene's key light by ~10% at noon. What
-    // varies over the day is the EXTRA air mass a lower sun's light travels through.
+    // Relative to CrispDay's zenith path, so an overhead source on a Crisp day comes through
+    // unchanged while heavier aerosol dims and warms even an overhead sun and cleaner air transmits
+    // slightly more of the same fixed top-of-atmosphere beam.
     return ColorLinear(colorAboveAtmosphere.r * std::exp(zenithTau.x - tau.x),
                        colorAboveAtmosphere.g * std::exp(zenithTau.y - tau.y),
                        colorAboveAtmosphere.b * std::exp(zenithTau.z - tau.z));
 }
 
-float SkySourceIlluminanceScale(const AtmosphereParametersGPU& atmosphere)
+float SkySourceIlluminanceScale()
 {
-    const Mathematics::Vector3 zenithTau = OpticalDepth(atmosphere, 1.0f);
-    const ColorLinear zenithTransmittance(std::exp(-zenithTau.x), std::exp(-zenithTau.y), std::exp(-zenithTau.z));
-    return 1.0f / ColorUtils::LinearRec709Luminance(zenithTransmittance);
+    static const float kScale = []() {
+        const Mathematics::Vector3& zenithTau = CrispDayZenithOpticalDepth();
+        const ColorLinear zenithTransmittance(
+            std::exp(-zenithTau.x), std::exp(-zenithTau.y), std::exp(-zenithTau.z));
+        return 1.0f / ColorUtils::LinearRec709Luminance(zenithTransmittance);
+    }();
+    return kScale;
 }
 
 SkyBodyGroundColors EvaluateBodyGroundColors(const AtmosphereParametersGPU& atmosphere,

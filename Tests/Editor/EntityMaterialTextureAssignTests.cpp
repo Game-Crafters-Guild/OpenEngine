@@ -1,4 +1,10 @@
-#include "Editor/Entities/EntityMaterialTextureAssign.h"
+// The undo step of a texture drop on a mesh, in a project of its own. The mesh has no material, so the first drop makes
+// one. A deleted material goes to the system trash, as an editor delete does.
+#include "ScopedNewFilesDenied.h"
+#include "ScopedProjectSource.h"
+
+#include "UndoRedo/History/HistoryReplayScope.h"
+#include "UndoRedo/TextureDropOnMeshCommand.h"
 
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
@@ -7,44 +13,23 @@
 #include "Core/Engine.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
-#include "LogCapture.h"
-#include "Logger/Logger.h"
-#include "ScopedFileRangeHold.h"
 #include "TestTempDir.h"
 
-#include <algorithm>
-#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
-#include <memory>
 #include <string>
-#include <system_error>
-#include <thread>
-#include <vector>
 
 #include <gtest/gtest.h>
 
-using namespace GameEngine;
-
 namespace
 {
-constexpr const char* kSourceAlias = "materialtextureassign";
-constexpr std::chrono::seconds kUnmountTimeout{20};
-constexpr std::chrono::milliseconds kUnmountPollInterval{1};
+using namespace GameEngine;
+using Editor::ReplayResult;
 
-bool SaysTheMaterialIsNotRestored(const std::string& line)
+class TextureDropOnMeshTests : public ::testing::Test
 {
-    return line.find("so the redo did not restore the material that the texture drop made") != std::string::npos &&
-           line.find("then try again") != std::string::npos;
-}
-} // namespace
-
-class EntityMaterialTextureAssignTests : public ::testing::Test
-{
-protected:
-    // A recreate registers and loads the file it wrote, which needs the engine's asset manager. The suite's
-    // folder is an asset source, so a file in it gets a GUID when something registers it.
+  protected:
     static void SetUpTestSuite()
     {
         EngineCore& engine = EngineCore::GetInstance();
@@ -56,109 +41,172 @@ protected:
             config.EnableEditor = true;
             ASSERT_TRUE(engine.Initialize(config));
         }
-
-        s_Root = TestUtils::MakeUniqueTempDirectory("ge_material_texture_assign");
-        // Tests check whether RecreateMaterialFile itself registers files in this folder, so neither
-        // a background startup scan nor a file watcher may register them.
-        AssetSourceDesc source{};
-        source.Alias = kSourceAlias;
-        source.Root = s_Root;
-        source.RequiresScan = false;
-        source.RegisterFileWatcher = false;
-        ASSERT_TRUE(engine.GetAssetManager().RegisterSource(source));
     }
 
-    static void TearDownTestSuite()
+    void SetUp() override
     {
-        EngineCore& engine = EngineCore::GetInstance();
-        if (engine.IsInitialized())
-        {
-            AssetManager& assets = engine.GetAssetManager();
-            struct UnmountState
-            {
-                bool Removed = false;
-                bool Succeeded = false;
-            };
-            auto unmountState = std::make_shared<UnmountState>();
-            if (assets.BeginUnregisterSource(kSourceAlias,
-                                             [unmountState](bool succeeded)
-                                             {
-                                                 unmountState->Succeeded = succeeded;
-                                                 unmountState->Removed = true;
-                                             }))
-            {
-                const auto deadline = std::chrono::steady_clock::now() + kUnmountTimeout;
-                while (!unmountState->Removed && std::chrono::steady_clock::now() < deadline)
-                {
-                    assets.Update();
-                    if (!unmountState->Removed)
-                        std::this_thread::sleep_for(kUnmountPollInterval);
-                }
-                EXPECT_TRUE(unmountState->Removed) << "the test source did not finish unmounting";
-                EXPECT_TRUE(unmountState->Succeeded) << "the test source unmount failed";
-            }
-        }
-        if (!s_Root.empty())
-        {
-            std::error_code removeError;
-            std::filesystem::remove_all(s_Root, removeError);
-            s_Root.clear();
-        }
+        std::filesystem::create_directories(m_Root.Path() / "Assets");
+        ASSERT_NO_FATAL_FAILURE(m_Project.Open(m_Root.Path()));
+        m_World.AddComponentImmediate(m_Mesh, Components::MeshRenderer{});
+
+        m_Drop.Do();
+        m_Material = MeshMaterial();
+        ASSERT_FALSE(m_Material.IsNull()) << "the drop made no material";
+        ASSERT_NE(ReadMaterial().find(m_FirstTexture.ToString()), std::string::npos) << ReadMaterial();
     }
 
-    static AssetRegistry& Registry() { return EngineCore::GetInstance().GetAssetManager().GetRegistry(); }
+    // A material whose file is deleted stays loaded over a change of the project, and the next drop would write to its path.
+    void TearDown() override { EngineCore::GetInstance().GetAssetManager().UnloadAsset(m_Material); }
 
-    static std::filesystem::path s_Root;
+    Editor::TextureDropOnMeshCommand MakeDrop(const GUID& texture)
+    {
+        return {"Drop Texture", &m_World, m_Mesh, texture, "albedoMap", "", [] {}, nullptr};
+    }
+
+    GUID MeshMaterial() const
+    {
+        return m_World.GetComponent<Components::MeshRenderer>(m_Mesh)->materialAssetGuid.ToGuid();
+    }
+
+    std::string ReadMaterial() const
+    {
+        std::ifstream file(m_File, std::ios::binary);
+        return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    }
+
+    void WriteMaterial(const std::string& text) const { std::ofstream(m_File, std::ios::binary) << text; }
+
+    const TestUtils::ScopedTempDir m_Root{TestUtils::MakeUniqueTempDirectory("ge_texture_drop")};
+    const std::filesystem::path m_File = m_Root.Path() / "Assets" / "Materials" / "NewMaterial.material";
+    const GUID m_FirstTexture = GUID::Generate();
+    ECS::World m_World;
+    const ECS::EntityHandle m_Mesh = m_World.CreateEntity();
+    Editor::TextureDropOnMeshCommand m_Drop = MakeDrop(m_FirstTexture);
+    GUID m_Material;
+
+  private:
+    EditorTesting::ScopedProjectSource m_Project;
 };
+} // namespace
 
-std::filesystem::path EntityMaterialTextureAssignTests::s_Root;
-
-#if defined(_WIN32)
-// Another program holds a file at the material's path, so it can be neither written past its end nor
-// replaced: the recreate returns false, the file keeps its bytes and the registry does not take it.
-TEST_F(EntityMaterialTextureAssignTests, RecreateOverAFileAnotherProgramHoldsFailsAndKeepsTheFile)
+// The user edits the material that the drop made, then undoes and redoes the drop. The undo changes nothing until the
+// user agrees. The material then comes back as the user left it, with the same identity.
+TEST_F(TextureDropOnMeshTests, AnUndoKeepsTheEditsOfTheMaterialThatTheDropMade)
 {
-    const std::filesystem::path path = s_Root / "Created.material";
-    const std::string existing = "{}\n";
-    std::ofstream(path, std::ios::binary) << existing;
-    {
-        const TestUtils::ScopedFileRangeHold hold(path, existing.size());
-        ASSERT_TRUE(hold.IsHeld());
+    const std::string edited = ReadMaterial() + "\n";
+    WriteMaterial(edited);
 
-        EXPECT_FALSE(Editor::RecreateMaterialFile(path, "{ \"schemaVersion\": 3, \"materialName\": \"Created\" }\n"));
+    {
+        const Editor::HistoryReplayScope asked({});
+        EXPECT_EQ(m_Drop.TryUndo(), ReplayResult::Refused);
+        EXPECT_EQ(asked.GetStoppingChanges().size(), 1u);
     }
-    std::ifstream input(path, std::ios::binary);
-    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()), existing)
-        << "the failed recreate changed the file";
-    EXPECT_TRUE(Registry().FindRegisteredGuid(path).IsNull()) << "the failed recreate registered the file";
+    EXPECT_EQ(ReadMaterial(), edited);
+    EXPECT_EQ(MeshMaterial(), m_Material);
+
+    const Editor::HistoryReplayScope agreed({.TakesEachChange = true});
+    EXPECT_EQ(m_Drop.TryUndo(), ReplayResult::Written);
+    EXPECT_FALSE(std::filesystem::exists(m_File));
+    EXPECT_TRUE(MeshMaterial().IsNull());
+
+    EXPECT_EQ(m_Drop.TryRedo(), ReplayResult::Written);
+    EXPECT_EQ(ReadMaterial(), edited);
+    EXPECT_EQ(MeshMaterial(), m_Material);
+    EXPECT_EQ(EngineCore::GetInstance().GetAssetManager().GetRegistry().FindRegisteredGuid(m_File), m_Material);
 }
-#endif
 
-// The replay of a texture drop that made a material, after its undo: a folder takes the material's
-// path, so the file cannot be made again. The replay fails, the mesh keeps no material, and the
-// warning says that the material is not restored.
-TEST_F(EntityMaterialTextureAssignTests, AReplayThatCannotWriteTheMaterialItMadeChangesNothing)
+// A texture goes into a slot that the author's file does not name. The undo gives the file its bytes back, so the undo
+// step from before the drop still finds the file as it left it. These are the bytes of before the last redo, also after
+// a pull. When another program changed the file since the drop, the undo clears only the slot.
+TEST_F(TextureDropOnMeshTests, AnUndoOfADropGivesTheMaterialItsBytesBack)
 {
-    ECS::World world;
-    const ECS::EntityHandle entity = world.CreateEntity();
-    world.AddComponentImmediate(entity, Components::MeshRenderer{});
+    const auto withName = [](std::string text, const std::string& name, const std::string& newName)
+    { return text.replace(text.find(name), name.size(), newName); };
+    const std::string authored = "{ \"schemaVersion\": 3,\n    \"materialName\": \"Wall\", \"properties\": { } }\n";
+    WriteMaterial(authored);
+    const GUID texture = GUID::Generate();
+    Editor::TextureDropOnMeshCommand drop("Assign Texture", &m_World, m_Mesh, texture, "normalMap", "", [] {}, nullptr);
 
-    Editor::TextureOnMeshAssignState state{};
-    state.entity = entity;
-    state.slotKey = "albedoMap";
-    state.createdNewMaterial = true;
-    state.newMaterialPath = s_Root / "Taken.material";
-    state.newMaterialJson = "{ \"schemaVersion\": 3, \"materialName\": \"Taken\" }\n";
-    state.newMaterialGuid = GUID::Generate();
-    std::filesystem::create_directories(state.newMaterialPath);
+    drop.Do();
+    const std::string dropped = ReadMaterial();
+    ASSERT_NE(dropped.find(texture.ToString()), std::string::npos) << dropped;
+    EXPECT_EQ(drop.EstimateMemoryBytes(), authored.size());
+    drop.Undo();
+    EXPECT_EQ(ReadMaterial(), authored);
+    drop.Redo();
+    EXPECT_EQ(ReadMaterial(), dropped);
+    drop.Undo();
 
-    std::vector<std::string> warnings;
-    {
-        TestLog::ScopedLogCapture capture(&warnings, Logger::LogLevel::Warning);
-        EXPECT_FALSE(Editor::ReplayTextureOnMeshAssign(world, state));
-    }
-    EXPECT_TRUE(std::any_of(warnings.begin(), warnings.end(), SaysTheMaterialIsNotRestored))
-        << "no warning says that the material is not restored";
-    EXPECT_TRUE(world.GetComponent<Components::MeshRenderer>(entity)->materialAssetGuid.ToGuid().IsNull())
-        << "the failed replay pointed the mesh at a material that has no file";
+    const std::string pulled = withName(authored, "\"Wall\"", "\"Gate\"");
+    WriteMaterial(pulled);
+    drop.Redo();
+    drop.Undo();
+    EXPECT_EQ(ReadMaterial(), pulled);
+
+    drop.Redo();
+    WriteMaterial(withName(ReadMaterial(), "\"Gate\"", "\"Door\""));
+    drop.Undo();
+    EXPECT_NE(ReadMaterial().find("\"Door\""), std::string::npos) << "the undo lost the other change";
+    EXPECT_EQ(ReadMaterial().find(texture.ToString()), std::string::npos);
+}
+
+// Another file takes the material's name while the drop is undone: the redo changes neither that file nor the mesh.
+TEST_F(TextureDropOnMeshTests, ARedoWhoseMaterialCannotComeBackChangesNothing)
+{
+    ASSERT_EQ(m_Drop.TryUndo(), ReplayResult::Written);
+    WriteMaterial("another");
+
+    EXPECT_EQ(m_Drop.TryRedo(), ReplayResult::Refused);
+    EXPECT_EQ(ReadMaterial(), "another");
+    EXPECT_TRUE(MeshMaterial().IsNull()) << "the mesh points at a material that did not come back";
+}
+
+// The user drags the material that the drop made to another folder. The undo deletes it there, and the redo brings it
+// back there and gives it to the mesh again.
+TEST_F(TextureDropOnMeshTests, TheReplaysFindTheMaterialThatTheUserMoved)
+{
+    AssetManager& assets = EngineCore::GetInstance().GetAssetManager();
+    const std::filesystem::path moved = m_Root.Path() / "Assets" / "Moved.material";
+    std::filesystem::rename(m_File, moved);
+    ASSERT_TRUE(assets.RenameAssetPath(m_File, moved));
+
+    EXPECT_EQ(m_Drop.TryUndo(), ReplayResult::Written);
+    EXPECT_FALSE(std::filesystem::exists(moved));
+    EXPECT_TRUE(MeshMaterial().IsNull());
+
+    EXPECT_EQ(m_Drop.TryRedo(), ReplayResult::Written);
+    EXPECT_TRUE(std::filesystem::exists(moved));
+    EXPECT_FALSE(std::filesystem::exists(m_File));
+    AssetMetadata metadata;
+    ASSERT_TRUE(assets.GetRegistry().TryGetAssetMetadata(MeshMaterial(), metadata)) << "the mesh has no material";
+    EXPECT_TRUE(std::filesystem::equivalent(metadata.Path, moved)) << metadata.Path.Shown();
+}
+
+// The system does not delete the material: on Windows another program holds it, elsewhere its folder is not writable.
+TEST_F(TextureDropOnMeshTests, AnUndoThatCannotDeleteTheMaterialKeepsItOnTheMesh)
+{
+    const std::ifstream held(m_File, std::ios::binary);
+    const ScopedNewFilesDenied denied(m_File.parent_path());
+    ASSERT_TRUE(held.is_open() && denied.IsDenied());
+
+    EXPECT_EQ(m_Drop.TryUndo(), ReplayResult::Refused);
+    EXPECT_TRUE(std::filesystem::exists(m_File));
+    EXPECT_EQ(MeshMaterial(), m_Material);
+}
+
+// A drop on a mesh that has a material changes only the slot of that material, and so do its undo and its redo.
+TEST_F(TextureDropOnMeshTests, AReplayOnAMaterialThatTheDropFoundChangesItsSlot)
+{
+    const GUID texture = GUID::Generate();
+    Editor::TextureDropOnMeshCommand second = MakeDrop(texture);
+    second.Do();
+    ASSERT_NE(ReadMaterial().find(texture.ToString()), std::string::npos) << ReadMaterial();
+
+    EXPECT_EQ(second.TryUndo(), ReplayResult::Written);
+    EXPECT_NE(ReadMaterial().find(m_FirstTexture.ToString()), std::string::npos) << ReadMaterial();
+    EXPECT_EQ(MeshMaterial(), m_Material);
+
+    EXPECT_EQ(second.TryRedo(), ReplayResult::Written);
+    EXPECT_NE(ReadMaterial().find(texture.ToString()), std::string::npos) << ReadMaterial();
+    EXPECT_EQ(MeshMaterial(), m_Material);
 }

@@ -1,5 +1,6 @@
 #include "Assets/Parsers/UIStyleAssetParser.h"
 #include "Assets/Parsers/ParserExtractionHelpers.h"
+#include "Types/PathUtils.h"
 
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
@@ -30,13 +31,14 @@ namespace
 // kControlAssetPaths path in that source is a control sheet.
 StyleOrigin CascadeOriginForSheet(const std::filesystem::path& path, const AssetManager& assets)
 {
-    std::filesystem::path root = assets.GetSourceRoot(kAssetSourceAliasEditor);
+    // The registry returns a copy: this parser runs on load workers, where a reference into the source list can dangle.
+    std::filesystem::path root = assets.GetRegistry().GetSourceRoot(kAssetSourceAliasEditor);
     if (root.empty())
         root = assets.GetAssetRoot();
     std::string relative;
     if (!AssetRegistry::TryComputeCanonicalRelativePath(root, path, relative))
         return StyleOrigin::Author;
-    // The registry folds the path's case on Windows.
+    // A package manifest can have the sheet's path in lower case.
     const bool controlSheet =
         std::any_of(UI::kControlAssetPaths.begin(), UI::kControlAssetPaths.end(),
                     [&relative](std::string_view controlPath) { return EqualsIgnoreCase(controlPath, relative); });
@@ -213,11 +215,11 @@ bool UIStyleAssetParser::ExtractDependencies(const GUID& referrer,
     for (const UI::CssImportStatement& statement : imports)
     {
         const std::filesystem::path imported =
-            UI::ResolveCssImportPath(metadata.Path, statement.Target, AssetManager::GetThreadCurrent());
+            UI::ResolveCssImportPath(metadata.Path, statement.Target, sink.SourceRoot(), AssetManager::GetThreadCurrent());
         if (imported.empty())
         {
             Logger::Log::Debug("UIStyleAssetParser: the @import '{}' of '{}' resolves to no file", statement.Target,
-                               metadata.Path.generic_string());
+                               PathToUtf8(metadata.Path));
             continue;
         }
         DepEdge e;
@@ -225,7 +227,7 @@ bool UIStyleAssetParser::ExtractDependencies(const GUID& referrer,
         e.Kind = DepEdgeKind::UIStyleImport;
         e.FieldLocator = "import[" + std::to_string(ordinal) + "]";
         e.Ordinal = ordinal++;
-        e.TargetPath = imported.generic_string();
+        e.TargetPath = PathToUtf8(imported);
         sink.Emit(std::move(e));
     }
 

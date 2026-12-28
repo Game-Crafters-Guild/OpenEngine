@@ -4,6 +4,7 @@
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/ViewRegistry.h"
 #include "Logger/Logger.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <cctype>
@@ -200,7 +201,7 @@ AntiAliasingProjectSettings AntiAliasingProjectSettings::Load(
     if (root.is_discarded() || !root.is_object())
     {
         Logger::Log::Warning("AntiAliasingProjectSettings: '{}' is not readable JSON — using defaults",
-                             settingsPath.generic_string());
+                             PathToUtf8(settingsPath));
         return settings;
     }
 

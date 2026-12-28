@@ -52,7 +52,8 @@ std::string AssistantAttachment::Unavailable()
                "editor, or start it with a free --debug-port.";
     std::error_code error;
     if (!std::filesystem::exists(StagedServerScript(), error))
-        return "The MCP server is not staged with this editor: build the McpServer target.";
+        return "This editor has no tool server in its folder. Only a source build of the editor adds it: build the "
+               "McpServer target with Node.js 20 or later installed.";
     return {};
 }
 

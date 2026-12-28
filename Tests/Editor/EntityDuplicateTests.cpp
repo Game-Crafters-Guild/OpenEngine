@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -7,20 +9,28 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <string>
 #include <vector>
+
+#include <glm/gtc/matrix_transform.hpp>
 
 #include "Editor/Entities/EntityDuplicate.h"
 #include "UndoRedo/DeleteEntitiesCommand.h"
 #include "UndoRedo/DuplicateEntitiesCommand.h"
 #include "UndoRedo/UndoRedoService.h"
+#include "UndoStepAt.h"
 
 #include "Components/Animation/Animator.h"
+#include "Components/Animation/BoneSocket.h"
 #include "Components/Animation/SkeletonRef.h"
+#include "Components/Animation/SwingChain.h"
+#include "Components/Animation/SwingShape.h"
 #include "Components/Hierarchy.h"
 #include "Components/Name.h"
 #include "Components/Rendering/MeshGPUData.h"
 #include "Components/Rendering/MeshRenderer.h"
 #include "Components/Rendering/MorphTargetWeights.h"
+#include "Components/Rendering/SkinnedMeshRenderer.h"
 #include "Components/RuntimeOnlyEntity.h"
 #include "Components/Spline/SplineComponent.h"
 #include "Components/Spline/SplineNetworkMember.h"
@@ -31,6 +41,9 @@
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
 #include "ECSModules/Rendering/SkeletonStore.h"
+#include "ECSModules/Rendering/Systems/BoneSocketResolveSystem.h"
+#include "ECSModules/Rendering/Systems/SwingChainSystem.h"
+#include "Engine/Rendering/Systems/BoneSocketResolutions.h"
 #include "Animation/AnimationEventCollectorStore.h"
 #include "Animation/AnimationGraph/AnimationGraphPlayer.h"
 #include "Animation/AnimationGraph/AnimationGraphStore.h"
@@ -58,6 +71,7 @@
 #include "PhysicsECS/Systems/PhysicsInitSystem.h"
 #include "PhysicsECS/Systems/PhysicsWorldHooks.h"
 #include "PhysicsECS/Systems/PhysicsWritebackSystem.h"
+#include "Scene/PrefabAuthoring.h"
 #include "Scene/SceneIO.h"
 #include "Spline/SplineData.h"
 #include "SplineECS/SplineNetwork.h"
@@ -79,6 +93,7 @@ using GameEngine::ECS::EntityHandle;
 using GameEngine::ECS::World;
 
 using GameEngine::Components::Animator;
+using GameEngine::Components::BoneSocket;
 using GameEngine::Components::BoxColliderShape;
 using GameEngine::Components::CharacterController;
 using GameEngine::Components::MeshGPUData;
@@ -91,10 +106,19 @@ using GameEngine::Components::PhysicsCollider;
 using GameEngine::Components::SkeletonRef;
 using GameEngine::Components::SphereColliderShape;
 using GameEngine::Components::SplineComponent;
+using GameEngine::Components::SwingBindState;
+using GameEngine::Components::SwingChain;
+using GameEngine::Components::SwingChainStatus;
+using GameEngine::Components::SwingShape;
+using GameEngine::Components::SwingShapeStatus;
 using GameEngine::Components::Transform;
 using GameEngine::Components::WorldTransform;
 
+using GameEngine::Engine::Renderer::BoneSocketResolutions;
+using GameEngine::Engine::Renderer::BoneSocketResolveSystem;
+using GameEngine::Engine::Renderer::SkeletonRuntimeKind;
 using GameEngine::Engine::Renderer::SkeletonStore;
+using GameEngine::Engine::Renderer::SwingChainSystem;
 
 using GameEngine::Editor::DeleteEntitiesCommand;
 using GameEngine::Editor::DuplicateEntitiesCommand;
@@ -441,7 +465,7 @@ TEST_F(EntityDuplicateTests, DuplicateUndoRemovesClonesAndKeepsOriginalsIntact)
     svc.CommitAlreadyApplied(std::make_unique<DuplicateEntitiesCommand>(
         "Duplicate Entity", NewEntitiesKind::Duplicated, world, nullptr, dup.Clones,
         std::function<void()>{}, std::function<void()>{}));
-    EXPECT_STREQ(svc.GetUndoNameAt(svc.GetUndoCount() - 1), "Duplicate Entity");
+    EXPECT_STREQ(NewestUndoStep(svc).GetName(), "Duplicate Entity");
     // Committing an already-applied duplication must not mutate the world.
     EXPECT_EQ(CountEntities(*world), 4u);
 
@@ -643,6 +667,33 @@ TEST_F(EntityDuplicateTests, ADuplicateOfANumberedCopyIsNumberedFromItsStem)
     EXPECT_EQ(world->GetComponent<Name>(copyOfLamp.NewRoots.front())->View(), "Lamp (Red) (1)");
 }
 
+// A subscene has no name, and the Hierarchy shows its id.
+TEST_F(EntityDuplicateTests, ADuplicateOfAnObjectWithoutANameHasNoName)
+{
+    World* world = GetWorld();
+    const EntityHandle village = world->CreateEntity();
+    const auto copy = GameEngine::Editor::DuplicateEntitySubtreeRoots(*world, std::vector<EntityHandle>{village});
+    ASSERT_EQ(copy.NewRoots.size(), 1u);
+    EXPECT_FALSE(world->HasComponent<Name>(copy.NewRoots.front()));
+}
+
+// A Name holds 63 bytes. The stem gives way to the number, at the start of a character.
+TEST_F(EntityDuplicateTests, EachDuplicateOfALongNameHasItsOwnNumber)
+{
+    World* world = GetWorld();
+    std::string stem;
+    for (int i = 0; i < 29; ++i)
+        stem += "\xC3\xA9"; // e with an acute accent
+    const EntityHandle door = world->CreateEntity();
+    world->AddComponentImmediate(door, GameEngine::Components::MakeName(stem + "\xC3\xA9\xC3\xA9"));
+    for (const char* number : {" (1)", " (2)"})
+    {
+        const auto copy = GameEngine::Editor::DuplicateEntitySubtreeRoots(*world, std::vector<EntityHandle>{door});
+        ASSERT_EQ(copy.NewRoots.size(), 1u);
+        EXPECT_EQ(world->GetComponent<Name>(copy.NewRoots.front())->View(), stem + number);
+    }
+}
+
 // The matching half of the CollectSubtree filter. Generated children are not captured, so
 // Undo cannot revive them — but they must still be destroyed with their parent, or they sit
 // parented to a dead entity, one hierarchy warning apiece, until the generator's next sweep.
@@ -789,10 +840,10 @@ protected:
 
     // ModelEntityFactory's spawn shape: one runtime, a root and one child
     // naming it, each holding one reference.
-    void SpawnSkinnedInstance()
+    void SpawnSkinnedInstance(SkeletonRuntimeKind kind = SkeletonRuntimeKind::Skin)
     {
         auto& store = SkeletonStore::Instance();
-        m_RuntimeId = store.CreateRuntime(m_SkelId);
+        m_RuntimeId = store.CreateRuntime(m_SkelId, kind);
 
         m_Root = CreateNamedTransformEntity(m_World, "Skinned", Vector3(1.0f, 2.0f, 3.0f));
         m_Child = CreateNamedTransformEntity(m_World, "SkinnedChild", Vector3(0.0f, 1.0f, 0.0f));
@@ -904,7 +955,7 @@ TEST_F(SkinnedEntityDuplicateTests, DuplicateStartsFromTheOriginalPose)
     auto* originalPose = store.GetRuntime(m_RuntimeId);
     ASSERT_NE(originalPose, nullptr);
     ASSERT_GE(originalPose->CompactSkinMatrices.size(), 14u);
-    originalPose->CompactSkinMatrices[13] = 4.25f;
+    originalPose->CompactSkinMatrices.Write()[13] = 4.25f;
 
     const auto clones = DuplicateInstance();
     ASSERT_EQ(clones.size(), 2u);
@@ -918,13 +969,236 @@ TEST_F(SkinnedEntityDuplicateTests, DuplicateStartsFromTheOriginalPose)
         << "the duplicate did not inherit the pose it was duplicated from";
 
     // Independent storage, not an alias: posing one must not move the other.
-    clonePose->CompactSkinMatrices[13] = 9.5f;
+    clonePose->CompactSkinMatrices.Write()[13] = 9.5f;
     EXPECT_FLOAT_EQ(originalPose->CompactSkinMatrices[13], 4.25f);
 
     // Per-frame atlas bookkeeping is NOT inherited — those offsets name slots
     // the atlas owns for the original this frame.
     EXPECT_FALSE(clonePose->PrevAtlasPaletteValid);
     EXPECT_EQ(clonePose->AtlasPaletteOffsetBones, 0u);
+}
+
+// A copy of a model whose runtime holds only a pose gets a runtime of the same kind, with no palette and no watch: the
+// resolve pass owns each watch, and a watch that no resolve pass holds is never released.
+TEST_F(SkinnedEntityDuplicateTests, ACopiedModelKeepsItsRuntimeKindAndTakesNoWatch)
+{
+    auto& store = SkeletonStore::Instance();
+
+    SpawnSkinnedInstance(SkeletonRuntimeKind::Pose);
+    auto* original = store.GetRuntime(m_RuntimeId);
+    ASSERT_NE(original, nullptr);
+    original->WatchedBones = {{1u}};
+    original->WatchedBoneInMesh = {GameEngine::Mathematics::Matrix4x4::Identity()};
+    original->WatchedBoneInMesh[0][3][1] = 2.5f;
+    original->WatchedFrame = 7u;
+    original->WatchedSkeletonId = m_SkelId;
+
+    const auto clones = DuplicateInstance();
+    ASSERT_EQ(clones.size(), 2u);
+    const std::uint32_t cloneRuntime = RuntimeOf(clones[0]);
+    ASSERT_NE(cloneRuntime, 0u);
+    ASSERT_NE(cloneRuntime, m_RuntimeId);
+
+    EXPECT_EQ(store.GetRuntimeKind(cloneRuntime), SkeletonRuntimeKind::Pose);
+    const auto* clone = store.GetRuntime(cloneRuntime);
+    ASSERT_NE(clone, nullptr);
+    EXPECT_TRUE(clone->CompactSkinMatrices.empty()) << "the copy of a Pose runtime holds a palette";
+    EXPECT_TRUE(clone->WatchedBones.empty()) << "the copy holds a watch that no resolve pass releases";
+    EXPECT_TRUE(clone->WatchedBoneInMesh.empty());
+    EXPECT_EQ(clone->WatchedFrame, 0u);
+    EXPECT_EQ(clone->WatchedSkeletonId, 0u);
+}
+
+// A copy of a model with a socket of its own gets its watch from the resolve pass, as the original did.
+TEST_F(SkinnedEntityDuplicateTests, ACopiedModelWithASocketGetsItsWatchFromTheResolvePass)
+{
+    auto& store = SkeletonStore::Instance();
+    auto* skeleton = store.Get(m_SkelId);
+    skeleton->Parent = {-1, 0, 1};
+    skeleton->RestTranslation = {0, 0, 0, 0, 1, 0, 0, 1, 0};
+    skeleton->RestRotation = {0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1};
+    skeleton->RestScale = {1, 1, 1, 1, 1, 1, 1, 1, 1};
+    skeleton->BoneNames = {"Root", "Spine", "Hand"};
+    skeleton->BuildBoneNameLookup();
+    SpawnSkinnedInstance(SkeletonRuntimeKind::Pose);
+    const EntityHandle socket = m_World.CreateEntity();
+    m_World.AddComponentImmediate(socket, Parent{m_Root});
+    BoneSocket hand{};
+    hand.SetBoneName("Hand");
+    m_World.AddComponentImmediate(socket, hand);
+    BoneSocketResolveSystem resolve(std::make_shared<BoneSocketResolutions>());
+    resolve.Update(m_World, 0.0f);
+    ASSERT_EQ(store.GetRuntime(m_RuntimeId)->WatchedBones.size(), 1u) << "premise: the original watches its socket";
+
+    const auto clones = DuplicateInstance();
+    ASSERT_EQ(clones.size(), 3u);
+    const std::uint32_t cloneRuntime = RuntimeOf(clones[0]);
+    ASSERT_NE(cloneRuntime, 0u);
+    ASSERT_NE(cloneRuntime, m_RuntimeId);
+    ASSERT_TRUE(store.GetRuntime(cloneRuntime)->WatchedBones.empty()) << "premise: the copy takes no watch";
+
+    resolve.Update(m_World, 0.0f);
+    const auto& watched = store.GetRuntime(cloneRuntime)->WatchedBones;
+    ASSERT_EQ(watched.size(), 1u) << "the copied socket's bone is not watched on the copy's runtime";
+    EXPECT_EQ(watched[0].Bone, 2u);
+    EXPECT_EQ(store.GetRuntime(m_RuntimeId)->WatchedBones.size(), 1u) << "the copy took the original's watch";
+}
+
+namespace
+{
+
+// What a producer writes for a model whose Spine and Hand hang below Root: every palette row and watched frame, with
+// Root turned by `turn` radians about Z.
+void ProduceHangingPose(std::uint32_t runtimeId, float turn)
+{
+    auto& store = SkeletonStore::Instance();
+    const glm::mat4 root = glm::rotate(glm::mat4(1.0f), turn, glm::vec3(0.0f, 0.0f, 1.0f));
+    const glm::mat4 frames[3] = {root, glm::translate(root, glm::vec3(0.0f, -0.1f, 0.0f)),
+                                 glm::translate(root, glm::vec3(0.0f, -0.2f, 0.0f))};
+    std::vector<float>& rows = *store.WriteRuntimePalette(runtimeId);
+    rows.resize(3u * 16u);
+    for (std::uint32_t bone = 0; bone < 3u; ++bone)
+    {
+        const glm::mat4 row = frames[bone] * glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.1f * bone, 0.0f));
+        std::copy_n(&row[0][0], 16, rows.data() + bone * 16u);
+    }
+    auto& runtime = *store.GetRuntime(runtimeId);
+    for (size_t watched = 0; watched < runtime.WatchedBones.size(); ++watched)
+        runtime.WatchedBoneInMesh[watched] =
+            GameEngine::Mathematics::Matrix4x4(frames[runtime.WatchedBones[watched].Bone]);
+    ++runtime.WatchedFrame;
+}
+
+glm::vec3 WatchedPlaceOf(std::uint32_t runtimeId, std::uint32_t bone)
+{
+    const auto& runtime = *SkeletonStore::Instance().GetRuntime(runtimeId);
+    for (size_t watched = 0; watched < runtime.WatchedBones.size(); ++watched)
+        if (runtime.WatchedBones[watched].Bone == bone)
+            return glm::vec3(runtime.WatchedBoneInMesh[watched].GetGLM()[3]);
+    return glm::vec3(0.0f);
+}
+
+// The fields that the test gives the chain and the shape come back; the resolve state is not saved.
+void ExpectSwingFieldsAndPendingState(World& world, std::uint32_t chainCount)
+{
+    std::uint32_t chains = 0;
+    world.Query<GameEngine::ECS::Read<SwingChain>, GameEngine::ECS::Read<SwingChainStatus>>().Each(
+        [&](const SwingChain& chain, const SwingChainStatus& status) {
+            ++chains;
+            EXPECT_EQ(chain.RootBoneNameView(), "Spine");
+            EXPECT_EQ(chain.LastBoneNameView(), "Hand");
+            EXPECT_EQ(chain.Kind, GameEngine::Animation::SwingKind::Tail);
+            EXPECT_EQ(chain.Weight, 0.75f);
+            EXPECT_EQ(chain.LargestSwingDegrees, 50.0f);
+            EXPECT_EQ(chain.SideGroup, 3u);
+            EXPECT_EQ(status.State, SwingBindState::Pending) << "the state of the chain was saved";
+        });
+    EXPECT_EQ(chains, chainCount);
+    std::uint32_t shapes = 0;
+    world.Query<GameEngine::ECS::Read<SwingShape>, GameEngine::ECS::Read<SwingShapeStatus>>().Each(
+        [&](const SwingShape& shape, const SwingShapeStatus& status) {
+            ++shapes;
+            EXPECT_EQ(shape.BoneNameView(), "Root");
+            EXPECT_EQ(shape.Kind, GameEngine::Animation::BodyShapeKind::Sphere);
+            EXPECT_EQ(shape.Start.x, 0.5f);
+            EXPECT_EQ(shape.RadiusMeters, 0.02f);
+            EXPECT_EQ(status.State, SwingBindState::Pending) << "the state of the shape was saved";
+        });
+    EXPECT_EQ(shapes, chainCount);
+}
+
+} // namespace
+
+// A swing chain and its body shape keep their fields through a scene save and load, a copy and a prefab, and their
+// resolve state is not saved. The copy gets its own runtime, so each model swings on its own.
+TEST_F(SkinnedEntityDuplicateTests, ASwingChainAndItsShapeKeepTheirFieldsAndEachCopySwingsOnItsOwn)
+{
+    auto& store = SkeletonStore::Instance();
+    auto* skeleton = store.Get(m_SkelId);
+    skeleton->Parent = {-1, 0, 1};
+    skeleton->RestTranslation = {0, 0, 0, 0, -0.1f, 0, 0, -0.1f, 0};
+    skeleton->RestRotation = {0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1};
+    skeleton->RestScale = {1, 1, 1, 1, 1, 1, 1, 1, 1};
+    skeleton->InverseBind.assign(3u * 16u, 0.0f);
+    for (std::uint32_t bone = 0; bone < 3u; ++bone)
+    {
+        const glm::mat4 inverseBind = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 0.1f * bone, 0.0f));
+        std::copy_n(&inverseBind[0][0], 16, skeleton->InverseBind.data() + bone * 16u);
+    }
+    skeleton->BoneNames = {"Root", "Spine", "Hand"};
+    skeleton->BuildBoneNameLookup();
+    SpawnSkinnedInstance();
+    m_World.AddComponentImmediate(m_Root, WorldTransform{});
+    const EntityHandle braid = CreateNamedTransformEntity(m_World, "Braid", Vector3());
+    const EntityHandle body = CreateNamedTransformEntity(m_World, "Body", Vector3());
+    m_World.ProcessCommands();
+    SwingChain chain{};
+    chain.SetRootBoneName("Spine");
+    chain.SetLastBoneName("Hand");
+    chain.Kind = GameEngine::Animation::SwingKind::Tail;
+    chain.Weight = 0.75f;
+    chain.LargestSwingDegrees = 50.0f;
+    chain.SideGroup = 3;
+    SwingShape shape{};
+    shape.SetBoneName("Root");
+    shape.Kind = GameEngine::Animation::BodyShapeKind::Sphere;
+    shape.Start = Vector3(0.5f, 0.0f, 0.0f);
+    shape.RadiusMeters = 0.02f;
+    m_World.AddComponentImmediate(braid, Parent{m_Root});
+    m_World.AddComponentImmediate(braid, chain);
+    m_World.AddComponentImmediate(body, Parent{m_Root});
+    m_World.AddComponentImmediate(body, shape);
+
+    const auto clones = DuplicateInstance();
+    ASSERT_EQ(clones.size(), 4u);
+    const std::uint32_t cloneRuntime = RuntimeOf(clones[0]);
+    ASSERT_NE(cloneRuntime, 0u);
+    ASSERT_NE(cloneRuntime, m_RuntimeId);
+
+    // The original's root shakes; the copy's holds still.
+    auto resolutions = std::make_shared<BoneSocketResolutions>();
+    BoneSocketResolveSystem resolve(resolutions);
+    SwingChainSystem swing(resolutions, nullptr);
+    for (int frame = 0; frame < 30; ++frame)
+    {
+        m_World.SwapLifecycleEvents();
+        resolve.Update(m_World, 0.0f);
+        ProduceHangingPose(m_RuntimeId, 0.8f * std::sin(static_cast<float>(frame) * 0.4f));
+        ProduceHangingPose(cloneRuntime, 0.0f);
+        swing.Update(m_World, 1.0f / 60.0f);
+    }
+    std::uint32_t bound = 0;
+    m_World.Query<GameEngine::ECS::Read<SwingChainStatus>>().Each(
+        [&](const SwingChainStatus& status) { bound += status.State == SwingBindState::Bound ? 1u : 0u; });
+    ASSERT_EQ(bound, 2u) << "premise: the chain and its copy are on joints";
+    const glm::mat4 shaken = glm::rotate(glm::mat4(1.0f), 0.8f * std::sin(29.0f * 0.4f), glm::vec3(0.0f, 0.0f, 1.0f));
+    EXPECT_GT(glm::length(WatchedPlaceOf(m_RuntimeId, 2u) - glm::vec3(shaken * glm::vec4(0.0f, -0.2f, 0.0f, 1.0f))),
+              1.0e-3f) << "the original does not swing";
+    EXPECT_LT(glm::length(WatchedPlaceOf(cloneRuntime, 2u) - glm::vec3(0.0f, -0.2f, 0.0f)), 1.0e-5f)
+        << "the copy swings with the original";
+
+    const GameEngine::TestUtils::ScopedTempDir sceneDir{
+        GameEngine::TestUtils::MakeUniqueTempDirectory("GameEngine_SwingChainSave")};
+    const auto scenePath = sceneDir.Path() / "swing.scene";
+    ASSERT_TRUE(GameEngine::Scene::WriteSceneFile(m_World, scenePath, GameEngine::Scene::SceneWriteOptions{}));
+    World loaded;
+    ASSERT_TRUE(GameEngine::Scene::ReadSceneInto(loaded, scenePath, GameEngine::Scene::SceneReadOptions{}));
+    ExpectSwingFieldsAndPendingState(loaded, 2u);
+
+    const std::filesystem::path folder =
+        GameEngine::EngineCore::GetInstance().GetAssetManager().GetAssetRoot() /
+        ("ge_swing_prefab_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(folder);
+    std::string error;
+    const GameEngine::GUID prefab =
+        GameEngine::Scene::CreatePrefab(m_World, clones[0], folder / "Knight.prefab", error).Prefab;
+    ASSERT_FALSE(prefab.IsNull()) << error;
+    World placedWorld;
+    ASSERT_TRUE(GameEngine::Scene::PlacePrefab(placedWorld, prefab, Transform{}, EntityHandle{}).IsValid());
+    placedWorld.ProcessCommands();
+    ExpectSwingFieldsAndPendingState(placedWorld, 1u);
+    std::error_code removeError;
+    std::filesystem::remove_all(folder, removeError);
 }
 
 TEST_F(SkinnedEntityDuplicateTests, DuplicateUndoRedoCyclesKeepTheReferenceCountExact)
@@ -1405,12 +1679,12 @@ TEST_F(PhysicsEntityDuplicateTests, DuplicateArrivesOwningNoBody)
     EXPECT_FALSE(body->initialized) << "the copy claims to be provisioned";
     EXPECT_FALSE(body->body.IsValid()) << "the copy names the original's body";
     EXPECT_FALSE(body->shape.IsValid()) << "the copy names the original's shape";
-    // The other two fields ClearPhysicsBodyRuntimeState resets are gated where a
-    // fixture can actually set them: childShapeCount by
-    // DuplicatingACompoundLeavesTheOriginalsChildShapesAlone (a second collider),
-    // hasPrevPhysicsTransform by DuplicateIsNotBlendedFromTheOriginalsPreviousPose
-    // (a mid-step alpha). Asserting them here would only restate this fixture's
-    // single-sphere, never-stepped starting state.
+    // Two more fields that a copy forgets are gated where a fixture can actually
+    // set them: childShapeCount by DuplicatingACompoundLeavesTheOriginalsChildShapesAlone
+    // (a second collider), hasPrevPhysicsTransform by
+    // DuplicateIsNotBlendedFromTheOriginalsPreviousPose (a mid-step alpha). Asserting
+    // them here would only restate this fixture's single-sphere, never-stepped
+    // starting state.
 
     // Authoring data is not runtime state; clearing the handles must not reset it.
     const auto* originalBody = m_World.GetComponent<PhysicsBody>(original);
@@ -1475,7 +1749,7 @@ TEST_F(PhysicsEntityDuplicateTests, DuplicateGetsItsOwnBodyAndLeavesTheOriginals
 // it. Redo replays "owns nothing" and a fresh body is built beside the stranded
 // one.
 //
-// This fixture's world registers no removal hooks, so ReleaseSnapshotPhysicsBodies
+// This fixture's world registers no removal hooks, so ReleasePhysicsOf
 // is the only thing standing between the clone's body and that leak — which is
 // what this gate is for. RegisterPhysicsWorldHooks would also free it, and
 // DestroyingADuplicateUnderTheRemovalHookSparesTheOriginalsBody covers that
@@ -1554,7 +1828,7 @@ TEST_F(PhysicsEntityDuplicateTests, DuplicateUndoRedoCyclesKeepTheBodyCountExact
 // The ordering is what makes this a different path rather than a restatement of
 // the test above. Ctrl+D commits its undo entry before the clone is provisioned,
 // so the snapshot already says "owns nothing" and only the freeing half of
-// ReleaseSnapshotPhysicsBodies does any work. A plain delete snapshots a LIVE
+// ReleasePhysicsOf does any work. A plain delete snapshots a LIVE
 // body, so the scrubbing half is what decides whether Undo revives an entity that
 // owns nothing — and is re-provisioned — or one that names a body this command
 // just freed.
@@ -1604,7 +1878,7 @@ TEST_F(PhysicsEntityDuplicateTests, DeletingAProvisionedEntityFreesItsBodyAndUnd
 
     // Everything from here down is the opposite failure, not the gate, and it is
     // worth being explicit about which is which. Measured against both halves of
-    // ReleaseSnapshotPhysicsBodies removed in turn, the assertions above redden
+    // ReleasePhysicsOf removed in turn, the assertions above redden
     // and these do not: PhysicsInitSystem rebuilds from authoring data either
     // way, so "the entity ends up simulating" survives the defect. These pin the
     // repair that goes too far — one that frees the body but never re-provisions
@@ -1794,15 +2068,11 @@ TEST_F(PhysicsEntityDuplicateTests, DestroyingADuplicateUnderTheRemovalHookSpare
 
 // MorphTargetWeights.runtimeModelGuid / runtimeMeshGpuHandleId name a mesh
 // MorphTargetSystem baked from ONE entity's weights, registered under a GUID
-// derived from that entity's id. Copied verbatim, the copy reads the source's
-// entry as its own stale one and unregisters it on its first update —
-// MeshGPURegistry is not reference counted, so that one call destroys it.
+// derived from that entity's id, so a duplicate names no mesh and bakes its own.
 //
-// SCOPE: this gate pins the channel's output, which is the input to the guard
-// that fires the unregister. It does NOT drive MorphTargetSystem — that needs a
-// MeshGPURegistry and therefore an IDevice, which EditorTests has no business
-// creating. The registry consequence is established by reading
-// MorphTargetSystem.cpp, not by this test.
+// SCOPE: this gate pins the channel's output. It does NOT drive MorphTargetSystem —
+// that needs a MeshGPURegistry and therefore an IDevice, which EditorTests has no
+// business creating. MorphFollowMaterialTests drives the system with a copied part.
 class MorphEntityDuplicateTests : public SharedEditorEngineTest
 {
 protected:
@@ -1837,8 +2107,6 @@ protected:
         morph.weightCount = 2;
         morph.weights[0] = 0.75f;
         morph.weights[1] = 0.25f;
-        morph.version = 5;
-        morph.appliedVersion = 5;
         morph.sourceMeshId = 3;
         morph.sourceMeshGpuHandleId = 0x1111u;
         FillGuidBytes(morph.sourceModelGuid, 0xA0);
@@ -1872,7 +2140,7 @@ TEST_F(MorphEntityDuplicateTests, DuplicateCarriesNoRuntimeMorphEntry)
     const auto* cloned = m_World.GetComponent<MorphTargetWeights>(clone);
     ASSERT_NE(cloned, nullptr);
     EXPECT_TRUE(GuidBytesAreZero(cloned->runtimeModelGuid))
-        << "the duplicate names the source's baked morph mesh and will unregister it";
+        << "the duplicate names the source's baked morph mesh";
     EXPECT_EQ(cloned->runtimeMeshGpuHandleId, 0u)
         << "the duplicate names the source's morph mesh GPU handle";
 
@@ -2383,6 +2651,8 @@ protected:
             ref.instanceOwner = m_Root;
             m_World.AddComponentImmediate(e, ref);
         }
+        // The submesh draws a skinned mesh, so the instance holds a Skin runtime.
+        m_World.AddComponentImmediate(m_Child, GameEngine::Components::SkinnedMeshRenderer{});
         GameEngine::Engine::Renderer::ResolveSkinnedMeshAnimation(m_World, m_Assets);
         m_RuntimeId = RuntimeOf(m_Child);
     }
@@ -2476,7 +2746,7 @@ using GameEngine::SplineECS::SplineNetwork;
 using GameEngine::SplineECS::SplineNode;
 
 // A junction record names the other member of its junction: a duplicate, a delete and its undo
-// keep every rule on its meeting (CopiedEntityRuntimeRefs::RepairSplineNetworkOverrides).
+// keep every rule on its meeting (World::RedirectEntityReferences).
 class SplineNetworkDuplicateTests : public SharedEditorEngineTest
 {
 protected:
@@ -2641,8 +2911,7 @@ TEST_F(SplineNetworkDuplicateTests, AMemberDeletedThenRestoredKeepsItsRecords)
 }
 
 // A paving's members are byte-copied: a bed duplicated with its square is the copy's member;
-// a square duplicated alone keeps excluding the original bed
-// (CopiedEntityRuntimeRefs::RepairPavingMembers).
+// a square duplicated alone keeps excluding the original bed (World::RedirectEntityReferences).
 TEST_F(SplineNetworkDuplicateTests, APavingDuplicatedWithItsBedExcludesTheCopiedBed)
 {
     const EntityHandle square = AddRoad({{-20.0f, 0.0f, -20.0f}, {20.0f, 0.0f, -20.0f}, {20.0f, 0.0f, 20.0f}});

@@ -34,9 +34,8 @@ const Color kBoundaryColor(1.0f, 0.88f, 0.3f, 1.0f);
 const Color kBoundsColor(0.15f, 0.55f, 1.0f, 0.9f);
 // The outline's width, constant on screen so an exclusion reads at any distance.
 constexpr float kBoundaryThickness = 2.5f;
-// Metres the overlay floats above what it covers: more than the 0.2 m a baked mesh's height may
-// stray from the ground (its detail error at the tallest cell), so the ground does not poke
-// through it.
+// Meters the overlay floats above what it covers: more than the 15 cm that a baked mesh's surface
+// may lie under rough ground between its points, so the ground does not poke through it.
 constexpr float kLift = 0.3f;
 // The most grid cells one frame draws; a larger grid is drawn every n-th cell.
 constexpr uint32 kMaxDrawnCells = 65536;
@@ -162,21 +161,19 @@ void DrawLifted(GizmoRenderContext& context, const LiftedSurface& lifted)
         context.DrawTriangles(worldOrigin, lifted.Fill.data(), lifted.Fill.size(), kWalkableColor);
     if (lifted.Outline.empty())
         return;
-    // The outline's quads face the camera, so they are built every frame; the scratch keeps its
-    // capacity. A context with no camera position draws plain lines.
+    // A context with no camera position draws plain lines.
     if (!context.HasCameraWorldPosition())
     {
         context.DrawColoredLines(worldOrigin, lifted.Outline.data(), lifted.Outline.size() / 2, kBoundaryColor);
         return;
     }
-    static std::vector<GizmoPoint> s_OutlineQuads;
-    s_OutlineQuads.clear();
+    // The scratch keeps its capacity from frame to frame.
+    static std::vector<GizmoThickLine> s_OutlineLines;
+    s_OutlineLines.clear();
     for (size_t i = 0; i + 1 < lifted.Outline.size(); i += 2)
-        AppendThickLineTriangles(context, worldOrigin + lifted.Outline[i], worldOrigin + lifted.Outline[i + 1],
-                                 kBoundaryThickness, /*constantScreenSpaceWidth*/ true,
-                                 /*smartDistanceScaling*/ false, s_OutlineQuads);
-    if (!s_OutlineQuads.empty())
-        context.DrawTriangles(s_OutlineQuads.data(), s_OutlineQuads.size(), kBoundaryColor);
+        AppendThickLine(worldOrigin + lifted.Outline[i], worldOrigin + lifted.Outline[i + 1], kBoundaryThickness,
+                        /*constantScreenSpaceWidth*/ true, /*smartDistanceScaling*/ false, s_OutlineLines);
+    context.DrawThickLines(s_OutlineLines, kBoundaryColor);
 }
 
 void DrawNavigationSurface(GizmoRenderContext& context, const ECS::World& world, ECS::EntityHandle entity)

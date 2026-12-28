@@ -5,8 +5,23 @@
 #include "Rendering/Core/Device.h"
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
 
+#include <utility>
+
 namespace GameEngine
 {
+
+bool LoadShaderPackageStages(const char* path, Rendering::ShaderSourceKind kind, std::vector<uint8_t>& outVs,
+                             std::vector<uint8_t>& outFs, std::string& outError)
+{
+    Rendering::ShaderPackage package{};
+    if (!Rendering::LoadShaderPkg(path, kind, package, &outError))
+        return false;
+    if (const auto vs = package.stageBytes.find("vs"); vs != package.stageBytes.end())
+        outVs = std::move(vs->second);
+    if (const auto fs = package.stageBytes.find("fs"); fs != package.stageBytes.end())
+        outFs = std::move(fs->second);
+    return !outVs.empty() && !outFs.empty();
+}
 
 bool LoadEditorLinesShaderBytes(Rendering::ShaderSourceKind kind,
                                 std::vector<uint8_t>& outVs,
@@ -97,10 +112,8 @@ bool LoadSelectionOutlineShaderBytes(std::vector<uint8_t>& outVs, std::vector<ui
     return !outVs.empty() && !outFs.empty();
 }
 
-// Loads the position-only selection mask draw shader. The vertex shader
-// reads only the position attribute from the standard interleaved core
-// vertex buffer; the fragment shader writes 1.0 into the R8 mask. Used by
-// the per-entity SelectionMask pass that feeds the SelectionOutline composite.
+// The opaque mask reads position and UV0 from the core buffer for branch wind.
+// The fragment shader writes 1.0 into the R8 mask used by the outline composite.
 bool LoadSelectionMaskShaderBytes(std::vector<uint8_t>& outVs, std::vector<uint8_t>& outFs)
 {
     static std::vector<uint8_t> sVs;
@@ -119,23 +132,22 @@ bool LoadSelectionMaskShaderBytes(std::vector<uint8_t>& outVs, std::vector<uint8
     return !outVs.empty() && !outFs.empty();
 }
 
-// Alpha-aware selection mask variant used for card foliage. It samples UV0
-// albedo alpha before writing the mask so outlines follow the visible cutout.
-bool LoadSelectionMaskAlphaShaderBytes(std::vector<uint8_t>& outVs, std::vector<uint8_t>& outFs)
+// The foliage selection mask samples albedo alpha at UV0 so outlines follow the visible cutout.
+// With hasUv1 the vertex stage also reads the leaf seed from UV1.
+bool LoadSelectionMaskAlphaShaderBytes(bool hasUv1, std::vector<uint8_t>& outVs, std::vector<uint8_t>& outFs)
 {
-    static std::vector<uint8_t> sVs;
-    static std::vector<uint8_t> sFs;
-    static bool sTried = false;
-
-    if (!sTried)
+    static const auto fragment = Rendering::Utils::LoadShaderFile("Shaders/selection_mask_alpha.frag.spv");
+    if (hasUv1)
     {
-        sTried = true;
-        sVs = GameEngine::Rendering::Utils::LoadShaderFile("Shaders/selection_mask_alpha.vert.spv");
-        sFs = GameEngine::Rendering::Utils::LoadShaderFile("Shaders/selection_mask_alpha.frag.spv");
+        static const auto leaves = Rendering::Utils::LoadShaderFile("Shaders/selection_mask_alpha_uv1.vert.spv");
+        outVs = leaves;
     }
-
-    outVs = sVs;
-    outFs = sFs;
+    else
+    {
+        static const auto cards = Rendering::Utils::LoadShaderFile("Shaders/selection_mask_alpha.vert.spv");
+        outVs = cards;
+    }
+    outFs = fragment;
     return !outVs.empty() && !outFs.empty();
 }
 

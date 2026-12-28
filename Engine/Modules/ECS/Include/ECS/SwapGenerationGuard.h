@@ -26,8 +26,7 @@
 // Compare-then-assign here would mark windows consumed that such a recovery
 // never covered, and the guard deliberately exposes no seed operation. Keep
 // that consumer's arithmetic at its call site with a comment naming the
-// divergence — the editor Hierarchy panel's incremental-sync cadence guard
-// (HierarchyPanel.cpp, Update()) is the canonical example.
+// divergence.
 //
 // State lives on the consumer object as a member (the image-split rule
 // concerns inline globals and statics, not object members).

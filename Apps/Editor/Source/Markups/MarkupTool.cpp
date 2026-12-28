@@ -1,5 +1,6 @@
 #include "Markups/MarkupTool.h"
 
+#include "Core/CpuProfiler.h"
 #include "Core/Engine.h"
 #include "DebugServer/DebugServerReply.h"
 #include "ECS/ECSTemplates.h"
@@ -246,9 +247,13 @@ void MarkupTool::OnPointerEvent(const SceneTools::ScenePointerEvent& event)
         return;
     }
     const SceneViewDropPoint point = ResolveSceneViewDropPoint(event.Ray, *world);
-    if (event.phase != SceneTools::PointerPhase::Down || event.button != SceneTools::PointerButton::Left ||
-        point.OnPendingMesh)
+    if (event.phase != SceneTools::PointerPhase::Down || event.button != SceneTools::PointerButton::Left)
         return;
+    if (point.OnPendingMesh)
+    {
+        ShowSceneViewNotice(kDropOnPendingMeshNotice);
+        return;
+    }
     PlaceAt(point.Position);
 }
 
@@ -390,6 +395,7 @@ void MarkupTool::GatherGizmos(SceneTools::GizmoCollector& collector)
 
 void MarkupTool::Render(SceneTools::GizmoRenderContext& context)
 {
+    GE_CPU_PROFILE_SCOPE("Gizmo.MarkupTool");
     // The lasso while it is painted, or the clicked knots with the pointer as the next one; both
     // close back to their first point, as the region will.
     std::vector<Vector3> outline = m_Stroke.empty() ? m_Knots : m_Stroke;

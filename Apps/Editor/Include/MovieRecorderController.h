@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Platform/Shell.h"
+
 #include <chrono>
 #include <filesystem>
 #include <functional>
@@ -34,6 +36,15 @@ inline constexpr const char* kOutputPathSet = "movieRecorder.outputPathSet";
 inline constexpr const char* kBitrateKbps = "movieRecorder.bitrateKbps";
 inline constexpr const char* kConstantQuality = "movieRecorder.constantQuality";
 inline constexpr const char* kEncoderMode = "movieRecorder.encoderMode";
+// The encoder mode values in the store, and the labels the panel shows for them.
+inline constexpr const char* kEncoderModeHardware = "hardware";
+inline constexpr const char* kEncoderModeHardwareLabel = "Hardware accel";
+inline constexpr const char* kEncoderModeAllowSoftware = "software-ok";
+inline constexpr const char* kEncoderModeAllowSoftwareLabel = "Allow software";
+// On Windows, a Media Foundation "hardware" encoder can be an integrated GPU's,
+// which refuses frames from system memory at the open, so a new recording does
+// not require hardware.
+inline constexpr const char* kDefaultEncoderMode = kEncoderModeAllowSoftware;
 inline constexpr const char* kRecordAudio = "movieRecorder.recordAudio";
 inline constexpr const char* kFadeIn = "movieRecorder.fadeIn";
 inline constexpr const char* kFadeOut = "movieRecorder.fadeOut";
@@ -97,10 +108,7 @@ public:
     {
         std::string Codec = "h264";
         std::string Hdr = "off"; // off | pq | hlg
-        // software-ok by default: on Windows, Media Foundation "hardware" H264
-        // rejects CPU-staged frames on common machines (D3D-surface-only MFTs),
-        // so hardware-required is an opt-in, not a default.
-        std::string EncoderMode = "software-ok";
+        std::string EncoderMode = MovieRecorderPrefs::kDefaultEncoderMode;
         std::string OutputPath;
         bool OutputPathSet = false;
         int Fps = 60;
@@ -146,7 +154,7 @@ public:
         std::function<void(const std::filesystem::path&, const std::string&)> onPlayVideo);
 
     // Session views. Views must not register or unregister from inside a view
-    // event.
+    // event. A view that registers receives the last status at once.
     void RegisterView(IMovieRecorderView* view);
     void UnregisterView(IMovieRecorderView* view);
     // Session state that fired while no view was registered; a freshly built
@@ -185,6 +193,8 @@ public:
     static std::filesystem::path GetRecordingsDirectory();
 
 private:
+    friend struct MovieRecorderControllerTestAccess;
+
     GameViewController* GetGameView() const { return m_GetGameView ? m_GetGameView() : nullptr; }
     void EmitStatus(const std::string& message, bool warning = false);
     void FireRecordingStarted(const std::filesystem::path& path);
@@ -198,6 +208,10 @@ private:
     bool StopActiveRecording();
     bool StartPlayModeRecording();
     void StartStandaloneRecording(const Settings& settings, const std::filesystem::path& requestedOutput);
+    bool LaunchStandalonePlayer(const std::filesystem::path& player,
+                                const std::vector<std::string>& args,
+                                const std::filesystem::path& output,
+                                const std::filesystem::path& errorFile);
     void ExitPlayModeAfterRecording();
     void PollStandalonePlayerExit();
     void HandleExternalStopDetection();
@@ -225,6 +239,10 @@ private:
     // Session results that fired with no view alive, held for the next view.
     std::optional<std::filesystem::path> m_PendingFinishedRecording;
     bool m_PendingChoosePathPrompt = false;
+    // The last status sent to the views. A page rebuild replaces the view after
+    // a recording ends, and the new view shows this text.
+    std::string m_LastStatus;
+    bool m_LastStatusWarning = false;
     bool m_WasPlayModeActive = false;
     bool m_FixedFrameRateActive = false;
 
@@ -249,8 +267,9 @@ private:
     // suppresses a duplicate stop event from external-stop detection.
     bool m_StopEventFired = false;
     bool m_WasCapturing = false;
-    int m_StandalonePlayerPid = 0;
+    Platform::ChildProcess m_StandalonePlayer;
     std::filesystem::path m_StandalonePlayerOutputPath;
+    std::filesystem::path m_StandalonePlayerErrorPath;
 };
 
 } // namespace Editor

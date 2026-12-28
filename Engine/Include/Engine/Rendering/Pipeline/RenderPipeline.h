@@ -67,6 +67,10 @@ enum class PipelineIssueCode : uint8_t
     // A pass that feeds the depth prepass is listed after it, so the compile declares it above the prepass
     // (a Warning). PipelineCompileReport logs it once per graph.
     DepthPrepassFeederMoved,
+    // A resource reference that no declaration, engine name or pass's publish provides (an Error).
+    UnresolvedResource,
+    // A pass reads a declared resource that no pass writes, so it reads memory nothing wrote (an Error).
+    UnwrittenResource,
 };
 
 // Copies the reflection of shader package `package` into `out` and returns true, or returns false
@@ -205,7 +209,8 @@ class RenderPipelineInstance
     // ── RenderGraph declaration path. Declare walks the blueprint passes in array
     // order (declaration order IS the ordering — no tags, no RunAfterTag) and
     // rebuilds the per-frame blackboard from scratch; per-view nodes run for
-    // each entry in `targets` whose view has a nonzero pipeline mask. ──
+    // each entry in `targets` whose view has a nonzero pipeline mask. Declare
+    // copies `views` first: a node can add or release a view while it runs. ──
     void Declare(Rendering::RenderGraph::RGFrame& frame, std::span<const ViewTargetsRG> targets,
                  std::span<const Rendering::ViewDesc> views, float deltaTimeSeconds = 0.0f);
     // Resolve a pipeline output (e.g. "FinalColor") against the CURRENT
@@ -407,15 +412,24 @@ class RenderPipelineInstance
 
     // Node instances keyed by node id
     FlatMap<std::string, std::unique_ptr<IRenderPipelineNode>> m_Nodes;
+    // The CPU profiler scope of each blueprint pass's declare, "Declare.<node id>", in blueprint order. The names
+    // live for the life of the process: the profiler keeps a frame's rows after a rebuild frees the blueprint.
+    std::vector<const char*> m_NodeDeclareScopes;
 
     // Outputs cached as name -> resourceRef string
     FlatMap<std::string, std::string> m_Outputs;
 
+    // The blueprint index of the first enabled pass that writes a resource, by the resource's name.
+    FlatMap<std::string, size_t> m_FirstWriters;
+    // True when an enabled pass ahead of the blueprint's pass `pass` writes `name`.
+    bool IsWrittenBefore(const std::string& name, size_t pass) const;
+
     // The first enabled WorldRender pass with a node: its own keywords (nullopt = none), whether an
-    // enabled pass ahead of it publishes HeightFogParams, and whether an enabled DepthPrepass runs
-    // ahead of it. A paused view's warm keys read all three.
+    // enabled pass ahead of it publishes HeightFogParams, whether one publishes View.GTAO, and
+    // whether an enabled DepthPrepass runs ahead of it. A paused view's warm keys read all four.
     std::optional<Rendering::MaterialKeyword> m_WorldRenderPassKeywords;
     bool m_HeightFogParamsBeforeWorldRender = false;
+    bool m_GtaoBeforeWorldRender = false;
     bool m_DepthPrepassBeforeWorldRender = false;
 
     // RenderGraph path: the per-frame blackboard (reset at the top of every Declare).
@@ -455,6 +469,9 @@ class RenderPipelineInstance
     // Late declares queued during the current Declare's node loop (cleared
     // with the blackboard at the top of every Declare).
     std::vector<DeferredDeclareFn> m_DeferredDeclares;
+    // The views of the current Declare, copied at its start. Adding or releasing a view moves the view
+    // registry's list but not this copy, so PipelineDeclareContext::Views and view reads stay valid.
+    std::vector<Rendering::ViewDesc> m_DeclareViews;
     // The views the current Declare declares the per-view nodes for (ViewDeclare::DeclaredViews).
     std::vector<Rendering::ViewId> m_DeclaredViews;
     // Per entry of the current Declare's targets: the signature of the target formats and of the passes

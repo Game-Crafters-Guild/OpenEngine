@@ -6,7 +6,9 @@
 
 #include "Engine/Build/NativeAotProject.h"
 #include "Engine/Build/NativeAotPublish.h"
+#include "FakeToolchainSearch.h"
 #include "IdeWorkspaceFiles.h"
+#include "JobSystem/WorkStealingThreadPool.h"
 
 #include "ShippedScriptSources.h"
 
@@ -29,6 +31,10 @@ TEST(NativeAotProject, CarriesTheLiveCompileLanguageSettings)
     EXPECT_NE(xml.find("<AllowUnsafeBlocks>true</AllowUnsafeBlocks>"), std::string::npos) << xml;
     EXPECT_NE(xml.find("<ImplicitUsings>enable</ImplicitUsings>"), std::string::npos) << xml;
     EXPECT_NE(xml.find("<Nullable>enable</Nullable>"), std::string::npos) << xml;
+    // A source generator that threw or did not load fails the export, as it fails the live compile.
+    EXPECT_NE(xml.find("<WarningsAsErrors>$(WarningsAsErrors);CS8032;CS8034;CS8784;CS8785</WarningsAsErrors>"),
+              std::string::npos)
+        << xml;
 }
 
 // A module with no sources has no glob to add: its declared assembly is
@@ -196,5 +202,64 @@ TEST(NativeAotProject, OnlyACapturedCompilerEnvironmentMakesIlcLinkWithTheEnviro
     EXPECT_TRUE(none.Environment.empty());
     EXPECT_EQ(std::count(none.Arguments.begin(), none.Arguments.end(), "/p:IlcUseEnvironmentalTools=true"), 0);
     EXPECT_EQ(none.Arguments, (std::vector<std::string>{"publish", "G.csproj", "-r", std::string(kNativeAotRuntimeIdentifier),
-                                                        "-c", "Release", "/p:NativeLib=Shared", "-o", "publish"}));
+                                                        "-c", "Release", "/p:NativeLib=Shared",
+                                                        "/p:Platform=" + std::string(kNativeAotRuntimeIdentifier.substr(
+                                                                             kNativeAotRuntimeIdentifier.rfind('-') + 1)),
+                                                        "/p:IntermediateOutputPath=" +
+                                                            NativeAotIntermediateFolder().generic_string() + "/",
+                                                        "-o", "publish"}));
+}
+
+// An export that starts during the search for the compiler waits for its end, as a module build does: a publish without
+// the captured environment fails at its link step when the editor runs outside a developer prompt.
+TEST(NativeAotProject, ThePublishWaitsForTheCompilerSearch)
+{
+    using NativeScripting::Testing::FakeToolchainSearch;
+    FakeToolchainSearch search(FakeToolchainSearch::Found(), FakeToolchainSearch::Start::Held);
+    JobSystem::WorkStealingThreadPool pool(1);
+    NativeScripting::MsvcToolchain toolchain;
+    toolchain.WarmAsync(&pool);
+
+    int waits = 0;
+    const PublishEnvironment environment = WaitForPublishEnvironment(
+        toolchain, [] { return false; },
+        [&search, &waits] {
+            ++waits;
+            search.Finish();
+        });
+
+    EXPECT_EQ(waits, 1) << "the export does not say that it waits";
+    EXPECT_TRUE(environment.Edits.has_value()) << "the export did not take the environment that the search found";
+    EXPECT_TRUE(environment.Error.empty()) << environment.Error;
+    WaitForPublishEnvironment(toolchain, [] { return false; }, [&waits] { ++waits; });
+    EXPECT_EQ(waits, 1) << "the export waits for a search that ended";
+    toolchain.JoinWarm();
+}
+
+TEST(NativeAotProject, ACancelEndsTheWaitOfThePublish)
+{
+    using NativeScripting::Testing::FakeToolchainSearch;
+    const FakeToolchainSearch search(FakeToolchainSearch::Found(), FakeToolchainSearch::Start::Held);
+    JobSystem::WorkStealingThreadPool pool(1);
+    NativeScripting::MsvcToolchain toolchain;
+    toolchain.WarmAsync(&pool);
+
+    // Hangs when the cancel does not end the wait.
+    const PublishEnvironment environment = WaitForPublishEnvironment(toolchain, [] { return true; }, [] {});
+
+    EXPECT_FALSE(environment.Edits.has_value());
+    toolchain.JoinWarm();
+}
+
+TEST(NativeAotProject, ACompilerSearchThatFailedFailsThePublish)
+{
+    const NativeScripting::Testing::FakeToolchainSearch search({.Failure = "the reason of the stand-in"});
+    JobSystem::WorkStealingThreadPool pool(1);
+    NativeScripting::MsvcToolchain toolchain;
+    toolchain.WarmAsync(&pool);
+
+    const PublishEnvironment environment = WaitForPublishEnvironment(toolchain, [] { return false; }, [] {});
+
+    EXPECT_NE(environment.Error.find("the reason of the stand-in. Restart the editor"), std::string::npos) << environment.Error;
+    toolchain.JoinWarm();
 }

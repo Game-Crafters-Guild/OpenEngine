@@ -106,6 +106,21 @@ TEST(TerrainGrassPresets, LawnAndSteppeSetTheirPaletteAndBladesOverTheDefaults)
     ExpectSameLook(picked, steppe);
 }
 
+TEST(TerrainGrassPresets, OnlyStylizedBlendsGroundLightingAllTheWayToTheTip)
+{
+    Components::TerrainGrass grass{};
+    EXPECT_FLOAT_EQ(grass.LightBlendHeight, 0.75f);
+    for (const auto& look : kTerrainGrassPresets)
+    {
+        grass.LightBlendHeight = 0.6f;
+        ApplyTerrainGrassPreset(grass, look.Preset);
+        EXPECT_FLOAT_EQ(grass.LightBlendHeight, look.Preset == Components::TerrainGrassPreset::Stylized ? 1.0f : 0.75f);
+        grass.LightBlendHeight = 0.8f;
+        ReconcileTerrainGrassPreset(grass);
+        EXPECT_EQ(grass.Preset, Components::TerrainGrassPreset::Custom);
+    }
+}
+
 // Stylized is short, dense and moss green, with a set root color in place of the automatic one, little
 // color variation, large soft clumps, a small flutter and less light through the blades.
 TEST(TerrainGrassPresets, StylizedIsAnEvenMossGreenFieldInSoftClumps)
@@ -145,7 +160,6 @@ TEST(TerrainGrassPresets, APresetWritesItsLookAndNoSceneDialAndAnEditAwayFromItR
         grass.HueVariation = 0.9f;
         grass.Range = 80.0f;
         grass.MaskThreshold = 0.1f;
-        grass.WindDirection = 1.0f;
         grass.WindStrength = 0.4f;
         grass.DensityFalloff = 3.0f;
         ApplyTerrainGrassPreset(grass, look.Preset);
@@ -153,7 +167,6 @@ TEST(TerrainGrassPresets, APresetWritesItsLookAndNoSceneDialAndAnEditAwayFromItR
         ExpectSameLook(grass, look);
         EXPECT_FLOAT_EQ(grass.Range, 80.0f) << "a preset wrote a scene dial";
         EXPECT_FLOAT_EQ(grass.MaskThreshold, 0.1f) << "a preset wrote a scene dial";
-        EXPECT_FLOAT_EQ(grass.WindDirection, 1.0f) << "a preset wrote a scene dial";
         EXPECT_FLOAT_EQ(grass.WindStrength, 0.4f) << "a preset wrote a scene dial";
         EXPECT_FLOAT_EQ(grass.DensityFalloff, 3.0f) << "a preset wrote a scene dial";
 

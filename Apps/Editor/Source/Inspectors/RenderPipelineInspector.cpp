@@ -1,12 +1,15 @@
 #include "Inspectors/RenderPipelineInspector.h"
-#include "FileSystem/SharedFileRead.h"
+#include "FileSystem/FileSystem.h"
 
 #include "InspectorRegistry.h"
 
+#include "AssetCore/AssetSave.h"
+#include "Assets/AssetManager.h"
+#include "Assets/AssetRegistry.h"
 #include "Assets/RenderPipelineAsset.h"
+#include "Assets/SourceAssetSaveFailure.h"
 
 #include "Core/Engine.h"
-#include "Editor/Assets/AssetRelativePath.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/Pipeline/PipelineResourceNames.h"
 #include "Engine/Rendering/Pipeline/RenderPipelineNodes.h"
@@ -43,15 +46,18 @@
 #include "EditorContextMenu/UIContextMenu.h"
 #include "Platform/ContextMenu.h"
 #include "Types/FlatMap.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
+#include "UndoRedo/History/HistoryAssetFile.h"
 #include "UndoRedo/UndoRedoService.h"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
+#include <exception>
 #include <filesystem>
-#include <fstream>
+#include <format>
 #include <limits>
 #include <sstream>
 #include <string>
@@ -282,21 +288,25 @@ static std::string FormatShaderPkgValidation(const std::string& shaderPkgPathOrN
 
 static void SetActiveRenderPipelineInProjectSettings(const std::filesystem::path& pipelineAssetPath)
 {
+    const AssetManager* assetManager = EngineCore::GetInstance().TryGetAssetManager();
+    if (!assetManager)
+        return;
+
     // Pipeline path is stored as asset-root-relative (e.g. "RenderPipelines/ForwardPlus.rendergraph").
     // IMPORTANT: don't serialize absolute build-output paths (Debug/RelWithDebInfo) into project settings.
-    std::string value =
-        Editor::TryMakeAssetRelativePathString(EngineCore::GetInstance().GetAssetManager(), pipelineAssetPath);
+    std::string value = assetManager->GetRegistry().GetPathInSource(pipelineAssetPath);
+    const std::filesystem::path persistedPath = value.empty() ? pipelineAssetPath : PathFromUtf8(value);
     if (value.empty())
     {
         // Fall back, but keep it visible in logs so it's easier to diagnose.
-        value = pipelineAssetPath.generic_string();
+        value = PathToUtf8(pipelineAssetPath);
         Logger::Log::Warning("RenderPipelineInspector: storing non-relative pipeline path in settings: {}", value);
     }
 
     const auto& workspaceRoot = EngineCore::GetInstance().GetWorkspaceRoot();
     Editor::SettingsStore store = Editor::OpenProjectSettings(workspaceRoot);
     (void)store.Load();
-    if (Editor::PersistActiveRenderPipelinePathToProjectSettings(store, std::filesystem::path(value),
+    if (Editor::PersistActiveRenderPipelinePathToProjectSettings(store, persistedPath,
                                                                  "render-pipeline-inspector"))
     {
         Logger::Log::Info("RenderPipelineInspector: saved active render pipeline: {}", value);
@@ -304,7 +314,7 @@ static void SetActiveRenderPipelineInProjectSettings(const std::filesystem::path
 
     if (auto* rs = EngineCore::GetInstance().GetRenderServices())
     {
-        rs->Spine().SetActiveRenderPipelinePath(std::filesystem::path(value));
+        rs->Spine().SetActiveRenderPipelinePath(persistedPath);
     }
 
     SettingsPanel::NotifyActivePipelineChanged(value);
@@ -437,84 +447,46 @@ static void RequestRebuild(UIElement* root,
         action();
 }
 
-static void SaveJsonToDisk(RenderPipelineAsset* pipe, const nlohmann::json& j)
+// False for a text that a merge left, for example. A pipeline that is JSON and does not load can be repaired here.
+static bool IsJsonObject(const RenderPipelineAsset& pipe)
+{
+    return nlohmann::json::parse(pipe.GetDocument().jsonText, nullptr, false).is_object();
+}
+
+// False when the file is as it was. The user is told, once for a run of failed edits.
+static bool SaveJsonToDisk(RenderPipelineAsset* pipe, const nlohmann::json& j)
 {
     if (!pipe)
-        return;
-    bool wrote = false;
+        return false;
+    SaveResult saved;
     try
     {
-        std::ofstream out(pipe->GetPath(), std::ios::binary);
-        if (!out.is_open())
-            return;
-        out << j.dump(2);
-        wrote = true;
+        saved = ReplaceAssetFile(*pipe, pipe->GetPath(), j.dump(2));
     }
-    catch (...)
+    catch (const std::exception& error)
     {
+        saved = {SaveAnswer::WriteFailed, std::format("{}; the file is as it was", error.what())};
     }
+    const bool wrote =
+        Editor::TellSourceAssetSave("Render Pipeline", pipe->GetPath(), saved, Editor::SourceAssetSave::Edit);
 
-    // Wake the VCS poll; poll-thread cooldown absorbs rapid-fire edits.
+    // Wake the VCS poll; the poller's wake cooldown absorbs rapid-fire edits.
     if (wrote)
     {
         if (auto* vcs = Editor::EditorVcsProviderRegistry::Get().ActiveIntegration())
             vcs->RefreshStatus();
     }
+    return wrote;
 }
 
 static void SaveReloadRebuild(UIElement* root, RenderPipelineAsset* pipe, const nlohmann::json& j)
 {
-    SaveJsonToDisk(pipe, j);
+    (void)SaveJsonToDisk(pipe, j);
     if (pipe)
     {
         (void)pipe->Reload();
     }
     RequestRebuild(root, pipe, s_UndoService);
-}
-
-static bool CaptureRenderPipelineFile(RenderPipelineAsset* const& pipe, Editor::UndoRedoService::SnapshotTarget::Snapshot& outSnapshot)
-{
-    if (!pipe)
-        return false;
-    std::string text = pipe->GetDocument().jsonText;
-    if (text.empty())
-    {
-        GameEngine::String fileText;
-        if (!GameEngine::ReadFileTextShared(pipe->GetPath(), fileText))
-            return false;
-        text = std::move(fileText);
-    }
-    outSnapshot.assign(text.begin(), text.end());
-    return true;
-}
-
-static bool ApplyRenderPipelineFile(RenderPipelineAsset* const& pipe, const Editor::UndoRedoService::SnapshotTarget::Snapshot& snapshot)
-{
-    if (!pipe)
-        return false;
-    try
-    {
-        std::ofstream out(pipe->GetPath(), std::ios::binary);
-        if (!out.is_open())
-            return false;
-        if (!snapshot.empty())
-            out.write(reinterpret_cast<const char*>(snapshot.data()),
-                      static_cast<std::streamsize>(snapshot.size()));
-    }
-    catch (...)
-    {
-        return false;
-    }
-
-    (void)pipe->Reload();
-    if (auto* vcs = Editor::EditorVcsProviderRegistry::Get().ActiveIntegration())
-        vcs->RefreshStatus();
-    return true;
-}
-
-static Editor::UndoRedoService::SnapshotTarget MakeRenderPipelineSnapshotTarget(RenderPipelineAsset* pipe)
-{
-    return Editor::UndoRedoService::SnapshotTarget(pipe, &CaptureRenderPipelineFile, &ApplyRenderPipelineFile);
 }
 
 static void SaveReloadRebuildUndoable(UIElement* root,
@@ -525,14 +497,17 @@ static void SaveReloadRebuildUndoable(UIElement* root,
 {
     if (undo && pipe)
     {
-        Editor::UndoRedoService::InteractiveEdit edit =
-            undo->BeginInteractiveEdit(std::string("Render Pipeline ") + label,
-                                       MakeRenderPipelineSnapshotTarget(pipe));
+        Editor::UndoRedoService::InteractiveEdit edit = undo->BeginInteractiveEdit(
+            std::string("Render Pipeline ") + label,
+            Editor::MakeAssetFileTarget(*pipe, EngineCore::GetInstance().TryGetAssetManager()));
         if (edit)
         {
-            SaveJsonToDisk(pipe, j);
-            (void)pipe->Reload();
-            edit.Commit();
+            (void)edit.CommitSave([pipe, &j]
+            {
+                const bool wrote = SaveJsonToDisk(pipe, j);
+                (void)pipe->Reload();
+                return wrote;
+            });
             RequestRebuild(root, pipe, undo);
             return;
         }
@@ -577,6 +552,14 @@ static std::unique_ptr<UIElement> MakeSettingsRow()
     return row;
 }
 
+// A value cell of a settings row: the Settings value box, in the value column of an Inspector row (inspector.css,
+// .rp-settings-field).
+static void AddSettingsRowFieldClasses(UIElement& cell)
+{
+    cell.AddClass("settings-row-field");
+    cell.AddClass("rp-settings-field");
+}
+
 static void NormalizeRenderPipelineFoldoutContent(Foldout* foldout)
 {
     if (!foldout)
@@ -588,70 +571,6 @@ static void NormalizeRenderPipelineFoldoutContent(Foldout* foldout)
             .Set(Style::PaddingTop, StyleLength::Px(0.0f))
             .Set(Style::PaddingBottom, StyleLength::Px(0.0f));
     }
-}
-
-static void NormalizeRenderPipelineInspectorRows(UIElement* root)
-{
-    if (!root)
-        return;
-
-    float labelWidthPercent = 37.0f;
-    {
-        auto prefs = Editor::OpenEditorPreferences();
-        std::string err;
-        prefs.Load(&err);
-        double stored = labelWidthPercent;
-        if (prefs.TryGetDouble("ui.inspectorLabelWidth", stored))
-            labelWidthPercent = static_cast<float>(std::clamp(stored, 20.0, 60.0));
-    }
-
-    std::function<void(UIElement*)> visit = [&](UIElement* el)
-    {
-        if (!el)
-            return;
-
-        if (el->HasClass("inspector-row"))
-        {
-            el->Style()
-                .Set(Style::FlexWrap, false)
-                .Set(Style::AlignItems, AlignItems::Center);
-
-            for (const auto& child : el->GetChildren())
-            {
-                UIElement* c = child.get();
-                if (!c)
-                    continue;
-
-                if (c->HasClass("inspector-label-cell") || c->HasClass("inspector-label"))
-                {
-                    c->Style()
-                        .Set(Style::FlexGrow, 0.0f)
-                        .Set(Style::FlexShrink, 0.0f)
-                        .Set(Style::FlexBasis, StyleLength::Percent(labelWidthPercent))
-                        .Set(Style::Width, StyleLength::Percent(labelWidthPercent))
-                        .Set(Style::MinWidth, StyleLength::Px(0.0f))
-                        .Set(Style::MaxWidth, StyleLength::Percent(labelWidthPercent));
-                }
-                else if (c->HasClass("inspector-field") || c->HasClass("settings-row-field"))
-                {
-                    c->Style()
-                        .Set(Style::FlexGrow, 1.0f)
-                        .Set(Style::FlexShrink, 1.0f)
-                        .Set(Style::FlexBasis, StyleLength::Px(0.0f))
-                        .Set(Style::Width, StyleLength::Auto())
-                        .Set(Style::MinWidth, StyleLength::Px(0.0f))
-                        .Set(Style::MaxWidth, StyleLength::Auto())
-                        .Set(Style::MarginRight, StyleLength::Px(0.0f))
-                        .Set(Style::AlignSelf, AlignItems::Center);
-                }
-            }
-        }
-
-        for (const auto& child : el->GetChildren())
-            visit(child.get());
-    };
-
-    visit(root);
 }
 
 static std::vector<Dropdown::Option> MakeOptionsFromLabels(const std::vector<std::string>& labels)
@@ -1095,7 +1014,7 @@ static void BuildStringListEditor(UIElement* root,
         {
             auto dd = std::make_unique<Dropdown>();
             auto* ddRaw = dd.get();
-            ddRaw->AddClass("settings-row-field");
+            AddSettingsRowFieldClasses(*ddRaw);
             ddRaw->SetId(idPrefix + "-value-" + std::to_string(i));
             ddRaw->SetOptions(MakeOptionsFromLabels(suggestions), 0);
             ddRaw->SetSelectedValue(v);
@@ -1115,7 +1034,7 @@ static void BuildStringListEditor(UIElement* root,
         else
         {
             auto tf = std::make_unique<TextField>();
-            tf->AddClass("settings-row-field");
+            AddSettingsRowFieldClasses(*tf);
             tf->SetId(idPrefix + "-value-" + std::to_string(i));
             tf->SetValue(v);
             tf->SetOnValueChanged([root, pipe, doc, path, i](const std::string& newV) mutable
@@ -1160,7 +1079,7 @@ static void BuildStringListEditor(UIElement* root,
         auto row = MakeSettingsRow();
         AddRowLabel(row.get(), "");
         auto btn = std::make_unique<Button>();
-        btn->AddClass("settings-row-field");
+        AddSettingsRowFieldClasses(*btn);
         btn->SetId(idPrefix + "-add");
         btn->SetText("Add Entry");
         btn->RegisterEventHandler(kEventButtonClick, [root, pipe, doc, path, suggestions](UIEvent&) mutable
@@ -1189,12 +1108,15 @@ static void BuildRenderPipelineEditorUI(UIElement* root,
     if (!root || !pipe)
         return;
 
+    if (pipe->HasFailed() && !IsJsonObject(*pipe))
+        InspectorUI::AddNotice(root, Editor::kFileDoesNotLoadNotice, EditorUI::InspectorNotice::Kind::Error);
+
     // Persist foldout expansion state across inspector rebuilds (e.g. pass toggles).
     struct FoldoutStateCache
     {
         static std::string Key(const RenderPipelineAsset* p, const std::string& foldoutId)
         {
-            const std::string path = p ? p->GetPath().generic_string() : std::string{};
+            const std::string path = p ? PathToUtf8(p->GetPath()) : std::string{};
             return path + "|" + foldoutId;
         }
 
@@ -1267,26 +1189,25 @@ static void BuildRenderPipelineEditorUI(UIElement* root,
 
     // Active pipeline control (Editor integration)
     {
-        std::string activePath;
-        if (auto* rs = EngineCore::GetInstance().GetRenderServices())
+        std::filesystem::path activePath;
+        if (auto* renderServices = EngineCore::GetInstance().GetRenderServices())
         {
-            activePath = rs->Spine().GetActiveRenderPipelinePath().generic_string();
+            activePath = renderServices->Spine().GetActiveRenderPipelinePath();
         }
 
-        // Compare using resolved absolute paths so both relative ("RenderPipelines/..")
-        // and absolute paths behave consistently across build configs.
-        auto& am = EngineCore::GetInstance().GetAssetManager();
-        const std::string activeAbs = am.ResolveAssetPath(std::filesystem::path(activePath)).generic_string();
-        const std::string thisAbs = pipe->GetPath().generic_string();
-        const bool isActive = (!activeAbs.empty() && activeAbs == thisAbs);
+        // Compare resolved absolute paths so relative and absolute settings match
+        // across build configs. Without an asset manager no pipeline is active.
+        const AssetManager* assetManager = EngineCore::GetInstance().TryGetAssetManager();
+        const AssetPath activeFile(assetManager ? assetManager->ResolveAssetPath(activePath) : std::filesystem::path{});
+        const bool isActive = !activeFile.empty() && activeFile == pipe->GetPath();
 
         auto row = MakeSettingsRow();
         AddRowLabel(row.get(), "Active");
 
         auto btn = std::make_unique<Button>();
-        btn->AddClass("settings-row-field");
+        AddSettingsRowFieldClasses(*btn);
         btn->SetText(isActive ? "Active Pipeline" : "Set Active Pipeline");
-        btn->SetEnabled(!isActive);
+        btn->SetEnabled(!isActive && assetManager != nullptr);
 
         const std::filesystem::path pipelinePath = pipe->GetPath();
         btn->RegisterEventHandler(kEventButtonClick, [pipelinePath](UIEvent&)
@@ -1297,7 +1218,7 @@ static void BuildRenderPipelineEditorUI(UIElement* root,
     }
 
     // Path + basic info — each item on its own label so Yoga measures each line height separately.
-    AddTextBlock(settingsFoldoutPtr, pipe->GetPath().string());
+    AddTextBlock(settingsFoldoutPtr, PathToUtf8(pipe->GetPath()));
     AddFileKeyText(settingsFoldoutPtr, "Schema Version: " + std::to_string(pipe->GetDocument().schemaVersion),
                    "schemaVersion");
 
@@ -1333,7 +1254,7 @@ static void BuildRenderPipelineEditorUI(UIElement* root,
         AddRowLabel(row.get(), "Pipeline Name");
 
         auto field = std::make_unique<TextField>();
-        field->AddClass("settings-row-field");
+        AddSettingsRowFieldClasses(*field);
         field->SetValue(doc.value("pipelineName", pipe->GetName()));
 
         field->SetOnValueChanged([root, pipe, doc](const std::string& v) mutable
@@ -1353,7 +1274,7 @@ static void BuildRenderPipelineEditorUI(UIElement* root,
                     "The resource that holds the view's finished image. " + FileKeyTooltip("outputs.FinalColor"));
 
         auto field = std::make_unique<TextField>();
-        field->AddClass("settings-row-field");
+        AddSettingsRowFieldClasses(*field);
         constexpr const char* kFinalColor = Engine::Renderer::Pipeline::Names::Output::FinalColor;
         std::string out = Engine::Renderer::Pipeline::Names::View::Resolve;
         if (doc.contains("outputs") && doc["outputs"].is_object() && doc["outputs"].contains(kFinalColor) && doc["outputs"][kFinalColor].is_string())
@@ -1398,7 +1319,7 @@ static void BuildRenderPipelineEditorUI(UIElement* root,
         AddRowLabel(row.get(), "");
 
         auto btn = std::make_unique<Button>();
-        btn->AddClass("settings-row-field");
+        AddSettingsRowFieldClasses(*btn);
         btn->SetId("rp-res-add");
         btn->SetText("Add Resource");
         btn->RegisterEventHandler(kEventButtonClick, [root, pipe, doc](UIEvent&) mutable
@@ -1447,7 +1368,7 @@ static void BuildRenderPipelineEditorUI(UIElement* root,
                 auto row = MakeSettingsRow();
                 AddRowLabel(row.get(), "Drag");
                 auto lbl = MakeDraggableRefLabel(resName, "rp-res-" + idRes + "-drag");
-                lbl->AddClass("settings-row-field");
+                AddSettingsRowFieldClasses(*lbl);
                 row->AddChild(std::move(lbl));
                 resFoldoutPtr->AddChild(std::move(row));
             }
@@ -1457,7 +1378,7 @@ static void BuildRenderPipelineEditorUI(UIElement* root,
                 auto row = MakeSettingsRow();
                 AddRowLabel(row.get(), "Name");
                 auto tf = std::make_unique<TextField>();
-                tf->AddClass("settings-row-field");
+                AddSettingsRowFieldClasses(*tf);
                 tf->SetId("rp-res-" + idRes + "-name");
                 tf->SetValue(resName);
                 tf->SetOnValueChanged([root, pipe, doc, oldKey = resName](const std::string& newKey) mutable
@@ -1484,7 +1405,7 @@ static void BuildRenderPipelineEditorUI(UIElement* root,
                 AddRowLabel(row.get(), "Kind", FileKeyTooltip("kind"));
                 auto dd = std::make_unique<Dropdown>();
                 auto* ddRaw = dd.get();
-                ddRaw->AddClass("settings-row-field");
+                AddSettingsRowFieldClasses(*ddRaw);
                 ddRaw->SetId("rp-res-" + idRes + "-kind");
                 ddRaw->SetOptions(MakeOptionsFromLabels(resourceKinds), 0);
                 ddRaw->SetSelectedValue(res.value("kind", "Buffer"));
@@ -1505,7 +1426,7 @@ static void BuildRenderPipelineEditorUI(UIElement* root,
                 AddRowLabel(row.get(), "Scope", FileKeyTooltip("scope"));
                 auto dd = std::make_unique<Dropdown>();
                 auto* ddRaw = dd.get();
-                ddRaw->AddClass("settings-row-field");
+                AddSettingsRowFieldClasses(*ddRaw);
                 ddRaw->SetId("rp-res-" + idRes + "-scope");
                 ddRaw->SetOptions(MakeOptionsFromLabels(resourceScopes), 0);
                 ddRaw->SetSelectedValue(res.value("scope", "PerView"));
@@ -1534,7 +1455,7 @@ static void BuildRenderPipelineEditorUI(UIElement* root,
                 }
 
                 auto f = std::make_unique<IntField>();
-                f->AddClass("settings-row-field");
+                AddSettingsRowFieldClasses(*f);
                 f->SetId("rp-res-" + idRes + "-size-bytes");
                 f->SetValue(bytes);
                 f->SetOnValueChanged([root, pipe, doc, resName](const int& v) mutable
@@ -1563,7 +1484,7 @@ static void BuildRenderPipelineEditorUI(UIElement* root,
                         expr = s["expression"].get<std::string>();
                 }
                 auto tf = std::make_unique<TextField>();
-                tf->AddClass("settings-row-field");
+                AddSettingsRowFieldClasses(*tf);
                 tf->SetId("rp-res-" + idRes + "-size-expr");
                 tf->SetValue(expr);
                 tf->SetOnValueChanged([root, pipe, doc, resName](const std::string& v) mutable
@@ -1612,7 +1533,7 @@ static void BuildRenderPipelineEditorUI(UIElement* root,
                         auto row = MakeSettingsRow();
                         AddRowLabel(row.get(), "Var Key");
                         auto tf = std::make_unique<TextField>();
-                        tf->AddClass("settings-row-field");
+                        AddSettingsRowFieldClasses(*tf);
                         tf->SetId("rp-res-" + idRes + "-size-var-" + idVar + "-key");
                         tf->SetValue(varKey);
                         tf->SetOnValueChanged([root, pipe, doc, resName, oldKey = varKey](const std::string& newKey) mutable
@@ -1644,7 +1565,7 @@ static void BuildRenderPipelineEditorUI(UIElement* root,
                         AddRowLabel(row.get(), "Var Type");
                         auto dd = std::make_unique<Dropdown>();
                         auto* ddRaw = dd.get();
-                        ddRaw->AddClass("settings-row-field");
+                        AddSettingsRowFieldClasses(*ddRaw);
                         ddRaw->SetId("rp-res-" + idRes + "-size-var-" + idVar + "-type");
                         ddRaw->SetOptions(MakeOptionsFromLabels(varTypes), 0);
                         ddRaw->SetSelectedValue(type);
@@ -1674,7 +1595,7 @@ static void BuildRenderPipelineEditorUI(UIElement* root,
                         auto row = MakeSettingsRow();
                         AddRowLabel(row.get(), "Var Value");
                         auto ff = std::make_unique<FloatField>();
-                        ff->AddClass("settings-row-field");
+                        AddSettingsRowFieldClasses(*ff);
                         ff->SetId("rp-res-" + idRes + "-size-var-" + idVar + "-number");
                         ff->SetValue(varVal.get<float>());
                         ff->SetOnValueChanged([root, pipe, doc, resName, varKey](const float& v) mutable
@@ -1697,7 +1618,7 @@ static void BuildRenderPipelineEditorUI(UIElement* root,
                         auto row = MakeSettingsRow();
                         AddRowLabel(row.get(), "Var Value");
                         auto tf = std::make_unique<TextField>();
-                        tf->AddClass("settings-row-field");
+                        AddSettingsRowFieldClasses(*tf);
                         tf->SetId("rp-res-" + idRes + "-size-var-" + idVar + "-string");
                         tf->SetValue(varVal.is_string() ? varVal.get<std::string>() : std::string());
                         tf->SetOnValueChanged([root, pipe, doc, resName, varKey](const std::string& v) mutable
@@ -1721,7 +1642,7 @@ static void BuildRenderPipelineEditorUI(UIElement* root,
                         auto row = MakeSettingsRow();
                         AddRowLabel(row.get(), "");
                         auto btn = std::make_unique<Button>();
-                        btn->AddClass("settings-row-field");
+                        AddSettingsRowFieldClasses(*btn);
                         btn->SetId("rp-res-" + idRes + "-size-var-" + idVar + "-remove");
                         btn->SetText("Remove Var");
                         btn->RegisterEventHandler(kEventButtonClick, [root, pipe, doc, resName, varKey](UIEvent&) mutable
@@ -1747,7 +1668,7 @@ static void BuildRenderPipelineEditorUI(UIElement* root,
                     auto row = MakeSettingsRow();
                     AddRowLabel(row.get(), "");
                     auto btn = std::make_unique<Button>();
-                    btn->AddClass("settings-row-field");
+                    AddSettingsRowFieldClasses(*btn);
                     btn->SetId("rp-res-" + idRes + "-size-vars-add");
                     btn->SetText("Add Var");
                     btn->RegisterEventHandler(kEventButtonClick, [root, pipe, doc, resName](UIEvent&) mutable
@@ -1787,7 +1708,7 @@ static void BuildRenderPipelineEditorUI(UIElement* root,
                 AddRowLabel(row.get(), "Memory Usage", FileKeyTooltip("memoryUsage"));
                 auto dd = std::make_unique<Dropdown>();
                 auto* ddRaw = dd.get();
-                ddRaw->AddClass("settings-row-field");
+                AddSettingsRowFieldClasses(*ddRaw);
                 ddRaw->SetId("rp-res-" + idRes + "-memoryUsage");
                 ddRaw->SetOptions(MakeOptionsFromLabels(memoryUsages), 0);
                 ddRaw->SetSelectedValue(res.value("memoryUsage", "DeviceLocal"));
@@ -1822,7 +1743,7 @@ static void BuildRenderPipelineEditorUI(UIElement* root,
                     auto row = MakeSettingsRow();
                     AddRowLabel(row.get(), "Format", FileKeyTooltip("format"));
                     auto tf = std::make_unique<TextField>();
-                    tf->AddClass("settings-row-field");
+                    AddSettingsRowFieldClasses(*tf);
                     tf->SetId("rp-res-" + idRes + "-format");
                     tf->SetValue(res.value("format", ""));
                     tf->SetOnValueChanged([root, pipe, doc, resName](const std::string& v) mutable
@@ -1865,7 +1786,7 @@ static void BuildRenderPipelineEditorUI(UIElement* root,
                                 "Scale: a fraction of the view size (extent.scale). Absolute: a size in pixels (extent.width, extent.height).");
                             auto dd = std::make_unique<Dropdown>();
                             auto* ddRaw = dd.get();
-                            ddRaw->AddClass("settings-row-field");
+                            AddSettingsRowFieldClasses(*ddRaw);
                             ddRaw->SetId("rp-res-" + idRes + "-extent-mode");
                             ddRaw->SetOptions(MakeOptionsFromLabels({"Scale", "Absolute"}), 0);
                             ddRaw->SetSelectedValue(useAbs ? "Absolute" : "Scale");
@@ -1901,7 +1822,7 @@ static void BuildRenderPipelineEditorUI(UIElement* root,
                             auto rowW = MakeSettingsRow();
                             AddRowLabel(rowW.get(), "Width (px)", FileKeyTooltip("extent.width"));
                             auto iw = std::make_unique<IntField>();
-                            iw->AddClass("settings-row-field");
+                            AddSettingsRowFieldClasses(*iw);
                             iw->SetId("rp-res-" + idRes + "-extent-width");
                             iw->SetValue(w);
                             iw->SetOnValueChanged([root, pipe, doc, resName](const int& v) mutable
@@ -1920,7 +1841,7 @@ static void BuildRenderPipelineEditorUI(UIElement* root,
                             auto rowH = MakeSettingsRow();
                             AddRowLabel(rowH.get(), "Height (px)", FileKeyTooltip("extent.height"));
                             auto ih = std::make_unique<IntField>();
-                            ih->AddClass("settings-row-field");
+                            AddSettingsRowFieldClasses(*ih);
                             ih->SetId("rp-res-" + idRes + "-extent-height");
                             ih->SetValue(h);
                             ih->SetOnValueChanged([root, pipe, doc, resName](const int& v) mutable
@@ -1942,7 +1863,7 @@ static void BuildRenderPipelineEditorUI(UIElement* root,
                             auto rowSX = MakeSettingsRow();
                             AddRowLabel(rowSX.get(), "Scale X", FileKeyTooltip("extent.scale[0]"));
                             auto fx = std::make_unique<FloatField>();
-                            fx->AddClass("settings-row-field");
+                            AddSettingsRowFieldClasses(*fx);
                             fx->SetId("rp-res-" + idRes + "-extent-scale-x");
                             fx->SetValue(sx);
                             fx->SetOnValueChanged([root, pipe, doc, resName](const float& v) mutable
@@ -1964,7 +1885,7 @@ static void BuildRenderPipelineEditorUI(UIElement* root,
                             auto rowSY = MakeSettingsRow();
                             AddRowLabel(rowSY.get(), "Scale Y", FileKeyTooltip("extent.scale[1]"));
                             auto fy = std::make_unique<FloatField>();
-                            fy->AddClass("settings-row-field");
+                            AddSettingsRowFieldClasses(*fy);
                             fy->SetId("rp-res-" + idRes + "-extent-scale-y");
                             fy->SetValue(sy);
                             fy->SetOnValueChanged([root, pipe, doc, resName](const float& v) mutable
@@ -1992,7 +1913,7 @@ static void BuildRenderPipelineEditorUI(UIElement* root,
                 auto row = MakeSettingsRow();
                 AddRowLabel(row.get(), "");
                 auto btn = std::make_unique<Button>();
-                btn->AddClass("settings-row-field");
+                AddSettingsRowFieldClasses(*btn);
                 btn->SetId("rp-res-" + idRes + "-remove");
                 btn->SetText("Remove Resource");
                 btn->RegisterEventHandler(kEventButtonClick, [root, pipe, doc, resName](UIEvent&) mutable
@@ -2566,7 +2487,6 @@ static void BuildRenderPipelineEditorUI(UIElement* root,
         passContainerPtr->AddEntry(i, passFoldoutPtr, "Drag to reorder this pass.");
     }
 
-    NormalizeRenderPipelineInspectorRows(root);
 
     // Render-pipeline assets still contain a few generic JSON editors whose exact
     // keys are only known at runtime. Make their numeric labels behave like the

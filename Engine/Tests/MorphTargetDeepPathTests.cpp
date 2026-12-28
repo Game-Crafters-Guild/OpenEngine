@@ -1,7 +1,7 @@
-// Morph deep-path coverage (fusion T17, S2a review finding 5): the stamp
-// audit's morph entity early-returns on a null model GUID, so the six
+// Morph deep-path coverage: the stamp audit's morph entity early-returns on
+// a null model GUID, so the six
 // value-gated write sites (four meshGpuHandleId assignments + two bounds
-// writes) and their first-write semantics had zero automated coverage. This
+// writes) and their first-write semantics need their own coverage. This
 // harness drives MorphTargetSystem against an in-memory synthesized morph
 // ModelAsset via the resolver seam and locks: first-frame writes happen,
 // idle frames take no grants, weight edits re-register + re-stamp, and the
@@ -31,13 +31,14 @@
 
 #include <filesystem>
 #include <memory>
+#include <string_view>
 #include <vector>
 
 using namespace GameEngine;
 using GameEngine::Engine::Renderer::MorphTargetSystem;
 using GameEngine::Engine::Renderer::RenderServices;
 
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 namespace
 {
@@ -87,11 +88,36 @@ Mesh MakeMorphSourceMesh()
     return m;
 }
 
+// The face of a skinned character: the mesh above with two generated levels.
+Mesh MakeSkinnedFaceWithLevels()
+{
+    Mesh face = MakeMorphSourceMesh();
+    face.Skinned = true;
+    face.Joints0.assign(face.Vertices.size() * 4u, 0u);
+    face.Weights0 = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f};
+    face.Indices = {0, 1, 2, 2, 1, 0, 1, 2, 0};
+    face.ExtraLODs = {{0, 1, 2, 2, 1, 0}, {2, 0, 1}};
+    face.ExtraLODErrors = {0.01f, 0.03f};
+    face.ExtraLODSloppy = {0u, 0u};
+    return face;
+}
+
+// The bytes the index pools handed out. No frame advances in these tests, so a freed range stays counted and each index
+// upload adds its bytes.
+uint64 IndexPoolBytes(const Rendering::MeshGPURegistry& registry)
+{
+    uint64 bytes = 0;
+    for (const Rendering::MeshGPUPoolStats& pool : registry.GetPoolStats())
+        if (std::string_view(pool.Stream).starts_with("IB"))
+            bytes += pool.Allocator.UsedUnits;
+    return bytes;
+}
+
 } // namespace
 
 TEST(MorphTargetDeepPathTests, SynthesizedModelDrivesGatedWritesAndReRegisters)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -138,7 +164,6 @@ TEST(MorphTargetDeepPathTests, SynthesizedModelDrivesGatedWritesAndReRegisters)
     const auto* weights = world.GetComponent<Components::MorphTargetWeights>(e.GetHandle());
     ASSERT_NE(weights, nullptr);
     EXPECT_EQ(weights->weightCount, 1u);
-    EXPECT_EQ(weights->appliedVersion, weights->version);
 
     // Idle frames: the value gates must suppress every grant on the probed
     // columns — this is the deep-path half the stamp audit could not reach.
@@ -152,49 +177,35 @@ TEST(MorphTargetDeepPathTests, SynthesizedModelDrivesGatedWritesAndReRegisters)
 
     // Weight edit: the runtime morphed mesh is registered and assigned.
     if (auto* w = world.GetComponentForWrite<Components::MorphTargetWeights>(e.GetHandle()))
-    {
         w->weights[0] = 1.0f;
-        ++w->version;
-    }
     morphSystem.Update(world, kDt);
     mrRead = world.GetComponent<Components::MeshRenderer>(e.GetHandle());
     ASSERT_NE(mrRead, nullptr);
     EXPECT_NE(mrRead->meshGpuHandleId, 0u);
     EXPECT_NE(mrRead->meshGpuHandleId, sourceHandle)
         << "non-zero weights must swap to the runtime morphed mesh";
-    weights = world.GetComponent<Components::MorphTargetWeights>(e.GetHandle());
-    ASSERT_NE(weights, nullptr);
-    EXPECT_EQ(weights->appliedVersion, weights->version);
-    EXPECT_FLOAT_EQ(weights->appliedWeights[0], 1.0f);
     const uint64 firstRuntimeHandle = mrRead->meshGpuHandleId;
 
-    // Second weight edit: the old runtime mesh is unregistered (this is the
-    // UnregisterSubmesh shape the fusion fast path hears via the registry
-    // notification, E6) and a new morphed mesh takes its place.
+    // Second weight edit: the runtime mesh keeps its handle and takes the new vertices. No row is freed, so the
+    // registry announces nothing, and the write of MeshRenderer leads the extraction to the row.
     const size_t notificationsBefore = unregisterNotifications;
+    const uint64 contentBefore = rs.GetMeshGPURegistry().Find(Rendering::MeshGPUHandle(firstRuntimeHandle))->contentHash;
+    const uint64 editGate = world.GetGlobalSystemVersion();
     if (auto* w = world.GetComponentForWrite<Components::MorphTargetWeights>(e.GetHandle()))
-    {
         w->weights[0] = 0.5f;
-        ++w->version;
-    }
     morphSystem.Update(world, kDt);
-    EXPECT_GT(unregisterNotifications, notificationsBefore)
-        << "re-registering the runtime mesh must announce the freed row";
+    EXPECT_EQ(unregisterNotifications, notificationsBefore);
+    EXPECT_EQ(VisitedSince<Components::MeshRenderer>(world, editGate), 1u);
     mrRead = world.GetComponent<Components::MeshRenderer>(e.GetHandle());
     ASSERT_NE(mrRead, nullptr);
-    EXPECT_NE(mrRead->meshGpuHandleId, 0u);
-    weights = world.GetComponent<Components::MorphTargetWeights>(e.GetHandle());
-    ASSERT_NE(weights, nullptr);
-    EXPECT_FLOAT_EQ(weights->appliedWeights[0], 0.5f);
-    (void)firstRuntimeHandle;
+    EXPECT_EQ(mrRead->meshGpuHandleId, firstRuntimeHandle);
+    EXPECT_NE(rs.GetMeshGPURegistry().Find(Rendering::MeshGPUHandle(firstRuntimeHandle))->contentHash, contentBefore)
+        << "the new weight changed no vertex";
 
     // Weights back to zero: the runtime mesh is dropped and the source
     // handle is re-assigned.
     if (auto* w = world.GetComponentForWrite<Components::MorphTargetWeights>(e.GetHandle()))
-    {
         w->weights[0] = 0.0f;
-        ++w->version;
-    }
     morphSystem.Update(world, kDt);
     mrRead = world.GetComponent<Components::MeshRenderer>(e.GetHandle());
     ASSERT_NE(mrRead, nullptr);
@@ -205,6 +216,136 @@ TEST(MorphTargetDeepPathTests, SynthesizedModelDrivesGatedWritesAndReRegisters)
     EXPECT_EQ(weights->runtimeMeshGpuHandleId, 0u);
 
     token.Reset();
+    rs.Shutdown();
+    device->Shutdown();
+}
+
+// A weight change moves vertices, not triangles: the copy of a skinned face draws the index range of its source mesh at
+// every level, and no weight change sends an index to the GPU.
+TEST(MorphTargetDeepPathTests, AWeightChangeSendsNoIndexToTheGpu)
+{
+    auto device = MakeHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+
+    RenderServices rs;
+    ASSERT_TRUE(rs.Initialize(device.get()));
+    Rendering::MeshGPURegistry& registry = rs.GetMeshGPURegistry();
+
+    const GUID modelGuid = GUID::Generate();
+    ModelAsset model(modelGuid, std::filesystem::path("Synthetic://Face"));
+    model.SetMeshesForTest({MakeSkinnedFaceWithLevels()});
+
+    MorphTargetSystem morphSystem(&rs);
+    morphSystem.SetModelResolverForTest([&](const GUID& guid) { return guid == modelGuid ? &model : nullptr; });
+
+    ECS::World world(nullptr);
+    ECS::Entity e = world.Create();
+    Components::MeshRenderer mr{};
+    mr.modelAssetGuid.Set(modelGuid);
+    e.Set(mr);
+    e.Set(Components::MorphTargetWeights{});
+    world.ProcessCommands();
+    morphSystem.Update(world, kDt);
+
+    const auto drawnEntry = [&]
+    {
+        return registry.Find(Rendering::MeshGPUHandle(
+            world.GetComponent<Components::MeshRenderer>(e.GetHandle())->meshGpuHandleId));
+    };
+    ASSERT_NE(drawnEntry(), nullptr);
+    const Rendering::MeshGPUEntry source = *drawnEntry();
+    ASSERT_EQ(source.lodCount, 3u);
+    const uint64 sourceIndexBytes = IndexPoolBytes(registry);
+    ASSERT_GT(sourceIndexBytes, 0u);
+
+    for (int change = 1; change <= 8; ++change)
+    {
+        auto* weights = world.GetComponentForWrite<Components::MorphTargetWeights>(e.GetHandle());
+        weights->weights[0] = 0.125f * static_cast<float>(change);
+        morphSystem.Update(world, kDt);
+
+        const Rendering::MeshGPUEntry* copy = drawnEntry();
+        ASSERT_NE(copy, nullptr);
+        ASSERT_NE(copy->vertexOffset, source.vertexOffset) << "the copy has vertices of its own";
+        ASSERT_TRUE(registry.IsEntryDrawable(*copy));
+        ASSERT_EQ(copy->lodCount, source.lodCount);
+        for (uint32 level = 0; level < source.lodCount; ++level)
+        {
+            EXPECT_EQ(copy->lodFirstIndex[level], source.lodFirstIndex[level]) << "level " << level;
+            EXPECT_EQ(copy->lodIndexCount[level], source.lodIndexCount[level]) << "level " << level;
+        }
+        EXPECT_EQ(IndexPoolBytes(registry), sourceIndexBytes) << "weight change " << change;
+    }
+
+    rs.Shutdown();
+    device->Shutdown();
+}
+
+// A reload changes the levels of a model while a character holds a blend shape at a constant weight: the character
+// draws the levels that the model has now, still with the shape applied, and a frame without a change makes no copy.
+TEST(MorphTargetDeepPathTests, AHeldBlendShapeFollowsAReloadOfItsModel)
+{
+    auto device = MakeHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+
+    RenderServices rs;
+    ASSERT_TRUE(rs.Initialize(device.get()));
+    Rendering::MeshGPURegistry& registry = rs.GetMeshGPURegistry();
+
+    const Mesh withLevels = MakeSkinnedFaceWithLevels();
+    Mesh withoutLevels = withLevels;
+    withoutLevels.ExtraLODs.clear();
+    withoutLevels.ExtraLODErrors.clear();
+    withoutLevels.ExtraLODSloppy.clear();
+    const GUID modelGuid = GUID::Generate();
+    ModelAsset model(modelGuid, std::filesystem::path("Synthetic://Face"));
+    model.SetMeshesForTest({withLevels});
+
+    MorphTargetSystem morphSystem(&rs);
+    morphSystem.SetModelResolverForTest([&](const GUID& guid) { return guid == modelGuid ? &model : nullptr; });
+
+    ECS::World world(nullptr);
+    ECS::Entity e = world.Create();
+    Components::MeshRenderer mr{};
+    mr.modelAssetGuid.Set(modelGuid);
+    e.Set(mr);
+    Components::MorphTargetWeights held{};
+    held.weights[0] = 0.5f;
+    e.Set(held);
+    world.ProcessCommands();
+    morphSystem.Update(world, kDt);
+
+    const auto checkDrawnCopy = [&](uint32 levels, const char* when)
+    {
+        SCOPED_TRACE(when);
+        const Rendering::MeshGPUEntry* source = registry.FindByKey({modelGuid, 0});
+        const Rendering::MeshGPUEntry* copy = registry.Find(Rendering::MeshGPUHandle(
+            world.GetComponent<Components::MeshRenderer>(e.GetHandle())->meshGpuHandleId));
+        ASSERT_NE(source, nullptr);
+        ASSERT_NE(copy, nullptr);
+        ASSERT_NE(copy->vertexOffset, source->vertexOffset) << "the character draws the mesh without the shape";
+        EXPECT_TRUE(registry.IsEntryDrawable(*copy));
+        ASSERT_EQ(source->lodCount, levels);
+        EXPECT_EQ(copy->lodCount, levels);
+    };
+    checkDrawnCopy(3u, "loaded with levels");
+
+    model.SetMeshesForTest({withoutLevels});
+    ASSERT_EQ(registry.ReloadModelMeshes(modelGuid, model).SubmeshesReuploaded, 1u);
+    morphSystem.Update(world, kDt);
+    checkDrawnCopy(1u, "reloaded without levels");
+
+    model.SetMeshesForTest({withLevels});
+    ASSERT_EQ(registry.ReloadModelMeshes(modelGuid, model).SubmeshesReuploaded, 1u);
+    morphSystem.Update(world, kDt);
+    checkDrawnCopy(3u, "reloaded with levels");
+
+    const uint64 settledContent = registry.GetContentRevision();
+    morphSystem.Update(world, kDt);
+    EXPECT_EQ(registry.GetContentRevision(), settledContent) << "a frame without a change made the copy again";
+
     rs.Shutdown();
     device->Shutdown();
 }

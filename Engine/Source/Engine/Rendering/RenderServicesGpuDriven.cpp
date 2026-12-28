@@ -10,7 +10,7 @@
 
 #include "Core/DebugMetrics.h"
 #include "Core/Time.h"
-#include "ECSModules/Rendering/SkeletonStore.h"
+#include "ECSModules/Rendering/Systems/KeyedWorldSubmissions.h"
 #include "Engine/Rendering/Material.h"
 #include "Engine/Rendering/MaterialBinder.h"
 #include "Engine/Rendering/MaterialCompiler.h"
@@ -114,14 +114,8 @@ ViewSseScales RenderServices::ComputeClassSseScales(Rendering::ViewPurpose purpo
 
 ViewSseScales RenderServices::ComputeSseScalesForBudget(uint32_t viewportH, float budgetPx) const
 {
-    ViewSseScales scales;
-    scales.Default = Rendering::LodSseThresholdToCoverage(viewportH, budgetPx);
-    scales.Tight = Rendering::LodSseThresholdToCoverage(
-        viewportH, budgetPx * m_LODSkinnedBudgetScale);
-    // Mode Off draws LOD0 everywhere, so no budget may coarsen it.
-    if (m_MeshGPURegistry.GetLodSelectionMode() != Rendering::LodSelectionMode::Off)
-        scales.DensityBudget = m_ViewLodPolicy.EffectiveDensityBudget(budgetPx);
-    return scales;
+    return m_ViewLodPolicy.SseScales(m_MeshGPURegistry.GetLodSelectionMode(), viewportH, budgetPx,
+                                     m_LODSkinnedBudgetScale);
 }
 
 void RenderServices::SetLODViewBudgetOverride(
@@ -151,7 +145,7 @@ RenderServices::ScatterGroupMaps RenderServices::MeshPoolGroupMapsForScatter()
     // in agreement even when a mid-frame registration (thumbnail seam) grows
     // the map between calls; the ORDERED ranks renumber freely — each schedule
     // call uploads the span it keyed its tables on (one-snapshot discipline).
-    if (!Rendering::MeshPoolGroupPlan::ConsolidationEnabled() || !m_GpuScene)
+    if (!m_GpuScene)
         return {};
     m_MeshPoolGroups.Refresh(m_MeshGPURegistry,
                              static_cast<uint32_t>(m_GpuScene->GetMeshes().size()));
@@ -165,8 +159,6 @@ std::span<const uint32_t> RenderServices::MeshPoolGroupSpanForDraws() const
     // meshes, so there is nothing to consolidate and the grouping would only
     // hide batches behind a representative key.
     if (m_Profile.IsCompat())
-        return {};
-    if (!Rendering::MeshPoolGroupPlan::ConsolidationEnabled())
         return {};
     return m_MeshPoolGroups.MeshToGroupSpan();
 }
@@ -194,7 +186,7 @@ void RenderServices::BuildWorldBatchKeys()
         m_Profile.IsCompat() ? std::span<const uint32_t>{}
                              : m_MaterialSystem.MaterialColorClassSpan();
     const uint32_t sortViewCount = m_WorldDrawBuilder.BuildBatchKeys(
-        GetMeshGPURegistry(), colorClassMap, m_MaterialSystem.MaterialSSBOGeneration());
+        GetMeshGPURegistry(), colorClassMap, m_MaterialSystem.DrawnStateGeneration());
     m_RenderTimelineStats.SortMs =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sortBegin).count();
     m_RenderTimelineStats.SortViewCount = sortViewCount;
@@ -208,8 +200,12 @@ void RenderServices::BuildWorldBatchKeys()
     if (m_Profile.IsCompat() && m_GpuScene)
     {
         m_CpuDrawStream.Build(m_WorldDrawBuilder, GetMeshGPURegistry(), *m_GpuScene, m_ViewRegistry,
-                              &GameEngine::EngineCore::GetInstance().GetJobSystem());
+                              GameEngine::EngineCore::GetInstance().FindJobSystem());
     }
+
+    // The producers bind the environment cubes by handle, so a finished bake is published before them.
+    if (auto* ibl = GetFeature<ImageBasedLightingFeature>())
+        ibl->PublishFinishedBake();
 
     const uint64_t frameIdx = m_GpuScene ? static_cast<uint64_t>(m_GpuScene->GetFrameIndex()) : 0ull;
     m_WorldDrawListsBuiltFrameIndex = frameIdx;
@@ -217,6 +213,12 @@ void RenderServices::BuildWorldBatchKeys()
     GE_CPU_PROFILE_SCOPE("RenderServices.BuildWorldBatchKeys.EmitProducers");
     EmitProducerForwardCommands();
     EmitProducerDepthCommands();
+}
+
+bool RenderServices::AreWorldDrawListsBuilt() const
+{
+    const uint64_t frameIdx = m_GpuScene ? static_cast<uint64_t>(m_GpuScene->GetFrameIndex()) : 0ull;
+    return m_WorldDrawListsBuiltFrameIndex == frameIdx;
 }
 
 void RenderServices::ScheduleWorldBucketerDispatches(Rendering::RenderGraph::RGFrame& frame)
@@ -249,7 +251,7 @@ void RenderServices::ScheduleWorldBucketerDispatches(Rendering::RenderGraph::RGF
     uint32_t instanceCount = 0;
     {
         GE_CPU_PROFILE_SCOPE("RenderServices.Bucketer.Common");
-        instanceCount = ScheduleWorldBucketerCommon();
+        instanceCount = ScheduleWorldBucketerCommon(frame);
     }
     if (instanceCount == 0u)
         return;
@@ -278,7 +280,11 @@ void RenderServices::ScheduleWorldBucketerDispatches(Rendering::RenderGraph::RGF
     // buffer content this call's dispatches read.
     GE_CPU_PROFILE_SCOPE("RenderServices.Bucketer.UnifiedScatter");
     RefreshScatterElisionContext();
-    const ScatterGroupMaps groupMaps = MeshPoolGroupMapsForScatter();
+    ScatterGroupMaps groupMaps;
+    {
+        GE_CPU_PROFILE_SCOPE("RenderServices.Bucketer.MeshPoolGroups");
+        groupMaps = MeshPoolGroupMapsForScatter();
+    }
     m_FrameRG.DrawStreamOrdering = m_DrawStreamBuilder->ScheduleUnifiedScatter(
         frame, "World", static_cast<int32_t>(Rendering::PassPhase::kEarlySetup),
         m_FrameRG.Visibility, m_FrameRG.SceneInstances, m_FrameRG.SceneScatterHot, m_FrameRG.SceneFarSpheres,
@@ -445,8 +451,9 @@ void RenderServices::RefreshScatterElisionContext()
     m_DrawStreamBuilder->SetElisionFrameContext(ctx);
     // The fade weight is derived from (now - per-instance start), so the clock
     // travels with the elision context rather than inside any per-view struct.
+    // The real clock: the camera of a paused world can start a fade, and the fade must end.
     m_DrawStreamBuilder->SetFrameTimeSeconds(
-        static_cast<float>(Time::GetCumulativeSeconds()));
+        static_cast<float>(Time::GetCumulativeRealSeconds()));
 }
 
 SceneAccelerationStructureService* RenderServices::EnsureSceneAccelerationStructureService()
@@ -518,12 +525,12 @@ void RenderServices::ScheduleRTShadowMask(Rendering::RenderGraph::RGFrame& frame
 uint32_t RenderServices::WorldKeyForView(Rendering::ViewId viewId) const
 {
     const Rendering::ViewDesc* v = m_ViewRegistry.FindViewDesc(viewId);
-    if (!v || v->worldId == 0)
-        return 0u; // untagged or unknown view: match any
-    return Rendering::PackWorldKey16(v->worldId);
+    if (!v)
+        return 0u; // unknown view: match any
+    return Rendering::ViewWorldKey16(v->worldId);
 }
 
-uint32_t RenderServices::ScheduleWorldBucketerCommon()
+uint32_t RenderServices::ScheduleWorldBucketerCommon(Rendering::RenderGraph::RGFrame& frame)
 {
     if (!m_DrawStreamBuilder || !m_GpuScene || !m_GpuCullingPipeline)
         return 0u;
@@ -596,6 +603,9 @@ uint32_t RenderServices::ScheduleWorldBucketerCommon()
         s.visibilityOffsetBytes  = visOffsetBytesForView(viewId, cascadeIdx);
         s.disableVisibilityCheck = !hasVisRangeForCascade(viewId, cascadeIdx);
         s.viewWorldKey           = worldKeyForView(viewId);
+        // A slice with no cull draws every skinned row of its world.
+        if (s.disableVisibilityCheck)
+            RequireEveryPose(frame);
         const Rendering::CameraData& camera = m_ViewRegistry.ResolveCameraData(viewId);
         // A directional cascade's fit this frame: its shadow texel and its frozen eye.
         const ShadowMapRenderFeature* shadowFeature =
@@ -630,12 +640,12 @@ uint32_t RenderServices::ScheduleWorldBucketerCommon()
             ViewLodPolicy::UseFrozenCascadeEye(s.lod, cascadeFit->LodCameraPos[cascadeIdx],
                                                cascadeFit->LodOriginSector[cascadeIdx],
                                                cascadeFit->LodProjection[cascadeIdx]);
-        // The cascade that keeps a static caster layer also writes each caster to the block of its class.
-        if (isShadowBucket && cascadeIdx < kMaxShadowCascades)
+        // A full cascade draw reads only heads. Still let the declare site track the static key
+        // so the first eligible capture has both class ranges.
+        if (cascadeFit)
         {
-            const auto* feature = GetFeature<ShadowMapRenderFeature>();
-            if (const Rendering::ViewDesc* viewDesc = m_ViewRegistry.FindViewDesc(viewId); feature && viewDesc)
-                s.splitsCasterClasses = feature->KeepsStaticCasterLayer(*viewDesc, cascadeIdx);
+            if (const Rendering::ViewDesc* viewDesc = m_ViewRegistry.FindViewDesc(viewId))
+                s.splitsCasterClasses = shadowFeature->NeedsCasterClassRanges(*viewDesc, cascadeIdx);
         }
         m_DrawStreamBuilder->RegisterSlice(s);
     };
@@ -659,9 +669,11 @@ uint32_t RenderServices::ScheduleWorldBucketerCommon()
         // own (mat, mesh) bucketer output.
         if (ViewNeedsShadowCascadePasses(view.id))
         {
+            const auto* shadowFeature = GetFeature<ShadowMapRenderFeature>();
             for (uint8_t c = 0; c < 4u; ++c)
             {
-                if (!hasVisRangeForCascade(view.id, c))
+                if (!hasVisRangeForCascade(view.id, c) ||
+                    (shadowFeature && shadowFeature->IsCascadeCullSkipped(view.id, c)))
                     continue;
                 registerViewBatches(view.id, c);
             }
@@ -713,15 +725,16 @@ uint32_t RenderServices::ScheduleWorldBucketerCommon()
 }
 
 bool RenderServices::ScheduleBucketerDispatchesForView(Rendering::RenderGraph::RGFrame& frame,
-                                                       Rendering::ViewId viewId)
+                                                       Rendering::ViewId viewId,
+                                                       Mathematics::Vector3 drawPlaneNormal)
 {
     const uint8_t cascadeNone[1] = {Rendering::GPUDrawStreamBuilder::kCascadeIndexNone};
-    return ScheduleBucketerDispatchesForViewSlices(frame, viewId, cascadeNone);
+    return ScheduleBucketerDispatchesForViewSlices(frame, viewId, cascadeNone, drawPlaneNormal);
 }
 
 bool RenderServices::ScheduleBucketerDispatchesForViewSlices(
     Rendering::RenderGraph::RGFrame& frame, Rendering::ViewId viewId,
-    std::span<const uint8_t> cascadeIndices)
+    std::span<const uint8_t> cascadeIndices, Mathematics::Vector3 drawPlaneNormal)
 {
     namespace RenderGraph = Rendering::RenderGraph;
     if (cascadeIndices.empty())
@@ -813,6 +826,10 @@ bool RenderServices::ScheduleBucketerDispatchesForViewSlices(
         s.disableVisibilityCheck = !hasVisRangeForCascade(viewId, cascadeIdx);
         s.viewWorldKey           = viewWorldKey;
         s.lod                    = lod;
+        s.drawPlaneNormal        = drawPlaneNormal;
+        // A slice with no cull draws every skinned row of its world.
+        if (s.disableVisibilityCheck)
+            RequireEveryPose(frame);
         m_DrawStreamBuilder->RegisterSlice(s);
     }
 
@@ -918,15 +935,14 @@ bool RenderServices::ScheduleWorldOcclusionRecoverScatterForView(
     s.lod.renderedLevelHistoryRequested = true;
     m_DrawStreamBuilder->RegisterSlice(s);
 
-    // LATE pass phase (after world render): PassPhase is a scheduling tiebreak,
-    // and this scatter must never be pulled ahead of the phase-A raster its HZB
-    // input derives from when the graph edges leave the order free (§5-A1).
+    // The phase of the depth prepass and the world pass: the scatter runs between
+    // them, and the graph's edges order it after the phase-B cull.
     // Context refresh is load-bearing here: a P2 dispatch just advanced the
     // visibility-write epoch, and this phase-B scatter's gate must see it.
     RefreshScatterElisionContext();
     const ScatterGroupMaps groupMaps = MeshPoolGroupMapsForScatter();
     const RenderGraph::RGBuffer ordering = m_DrawStreamBuilder->ScheduleUnifiedScatter(
-        frame, "World.B", static_cast<int32_t>(Rendering::PassPhase::kPostProcess),
+        frame, "World.B", static_cast<int32_t>(Rendering::PassPhase::kWorldRender),
         m_FrameRG.Visibility, sceneRG.Instances, sceneRG.ScatterHot, sceneRG.FarSpheres, sceneRG.Meshes,
         m_GpuScene->GetBatchRegistry(), m_MaterialSystem.MaterialDepthClassSpan(),
         m_MaterialSystem.MaterialColorClassSpan(), groupMaps.MeshOrdered,
@@ -958,7 +974,7 @@ void RenderServices::EnsureAnimComputePass()
         // Spelled relative to the assets root the resolver searches, like every other
         // engine shader request: the bare name resolves nowhere and left this load
         // riding its install-root fallback on every host.
-        const std::string resolved =
+        const std::filesystem::path resolved =
             Rendering::Utils::ResolveShaderPath("Shaders/animation_skinning.comp.spv");
         if (!resolved.empty())
             spirv = Rendering::Utils::ReadFile(resolved);
@@ -966,7 +982,7 @@ void RenderServices::EnsureAnimComputePass()
     if (spirv.empty())
     {
         spirv = Rendering::Utils::ReadFile(
-            (ApplicationPaths::GetInstallAssetsRoot() / "Shaders" / "animation_skinning.comp.spv").string());
+            ApplicationPaths::GetInstallAssetsRoot() / "Shaders" / "animation_skinning.comp.spv");
     }
     if (spirv.empty() && resolverAnswered)
     {
@@ -1027,43 +1043,9 @@ void RenderServices::ScheduleGpuSkinningAndRetarget(Rendering::RenderGraph::RGFr
 
     if (m_AnimComputePass && !m_GPUAnimDataStore.IsDispatchScheduledThisFrame())
     {
-        // Default ON: skinning early-outs for runtimes whose entities are
-        // off-screen in every view (main, thumbnails, shadow cascades — the
-        // union/aggregate passes run unconditionally and cover all slices).
-        // Runtime ids beyond kRuntimeVisibleCapacity bypass the gate and
-        // always animate, so overflow degrades to the pre-gate behavior.
-        // GE_SKINNING_VISIBILITY_GATE=0 is the kill-switch.
-        static const bool kSkinningGateEnabled = []()
-        {
-            if (const char* env = std::getenv("GE_SKINNING_VISIBILITY_GATE"))
-                return env[0] != '0';
-            return true;
-        }();
-        // Spawn-frame guard: the gate consumes the PREVIOUS frame's
-        // visibility aggregate (deliberate WAR lag), so a runtime created
-        // this frame — new or free-list reused — has a stale word. Gating on
-        // it would skip the new instance's skinning while the draw still
-        // samples its reserved (unwritten) palette region: one garbage-pose
-        // frame per spawn. Skin everything on frames that created a runtime.
-        const uint64_t runtimeCreateEpoch = SkeletonStore::Instance().GetRuntimeCreateEpoch();
-        const bool runtimeSpawnedThisFrame = runtimeCreateEpoch != m_LastRuntimeCreateEpoch;
-        m_LastRuntimeCreateEpoch = runtimeCreateEpoch;
-
-        Rendering::RenderGraph::RGBuffer runtimeVis{};
-        if (kSkinningGateEnabled && !runtimeSpawnedThisFrame && m_GpuCullingPipeline)
-        {
-            runtimeVis = m_GpuCullingPipeline->ImportRuntimeVisible(frame);
-            m_FrameRG.RuntimeVisible = runtimeVis;
-            m_AnimComputePass->SetRuntimeVisibility(
-                true, m_GpuCullingPipeline->GetRuntimeVisibleCapacity());
-        }
-        else
-        {
-            // Disarm explicitly: without this the pass would keep gating
-            // across spawn frames or if the culling pipeline goes away.
-            m_AnimComputePass->SetRuntimeVisibility(false, 0);
-        }
-        m_AnimComputePass->Declare(frame, m_FrameRG.SkinPaletteAtlas, runtimeVis);
+        // The pass records at execute, after this frame's culls chose its poses (KeepPosesOfCulledRows),
+        // so a rig that a camera turn exposes in this frame gets its current pose.
+        m_AnimComputePass->Declare(frame, m_FrameRG.SkinPaletteAtlas);
         m_GPUAnimDataStore.MarkDispatchScheduledThisFrame();
     }
 
@@ -1075,6 +1057,17 @@ void RenderServices::ScheduleGpuSkinningAndRetarget(Rendering::RenderGraph::RGFr
         // RenderGraph orders the two atlas writers.
         retargetFeat->BuildPasses(frame, m_FrameRG.SkinPaletteAtlas, /*deltaTime*/ 1.0f / 60.0f);
     }
+}
+
+void RenderServices::RequireEveryPose(Rendering::RenderGraph::RGFrame& frame)
+{
+    if (!m_GPUAnimDataStore.GetPoseChoice().RequireEveryPose() || !m_AnimComputePass)
+        return;
+    const auto atlasBuf = m_SkinPaletteAtlas.GetBuffer();
+    if (!atlasBuf.IsValid())
+        return;
+    // The same physical as the frame's dispatch import, so the graph orders this write before the caller's reads.
+    m_AnimComputePass->DeclareSkipped(frame, frame.ImportExternalBuffer("SkinPaletteAtlas", atlasBuf));
 }
 
 void RenderServices::ScheduleViewCullingDispatches(Rendering::RenderGraph::RGFrame& frame, float deltaTime)
@@ -1225,7 +1218,6 @@ void RenderServices::ScheduleViewCullingDispatches(Rendering::RenderGraph::RGFra
     FeatureCullingContext featCtx{};
     featCtx.Frame = &frame;
     featCtx.CullingPipeline = m_GpuCullingPipeline.get();
-    featCtx.Scene = scene;
     featCtx.Services = this;
     featCtx.Views = &m_ViewRegistry.GetViews();
     featCtx.Cameras = &cameras;
@@ -1235,6 +1227,12 @@ void RenderServices::ScheduleViewCullingDispatches(Rendering::RenderGraph::RGFra
     ForEachFeature([&](IRenderFeature& feature) { feature.OnScheduleCulling(featCtx); });
 
     m_GpuCullingPipeline->EndFrame();
+
+    // The skinning dispatch records later in the frame and writes only the poses that a slice above can draw.
+    // The compatibility profile culls on the CPU, so its dispatch writes every pose.
+    if (!m_Profile.IsCompat())
+        m_GPUAnimDataStore.GetPoseChoice().KeepPosesOfCulledRows(m_GPUAnimDataStore.GetInstances(), *scene,
+                                                                 *m_GpuCullingPipeline);
 
     // Publish the frame-local values the bucketer (and slices 3-4) consume.
     m_FrameRG.For.Stamp(frame);
@@ -1266,7 +1264,7 @@ void RenderServices::BuildWorldBatchKeysForView(Rendering::ViewId viewId)
     {
         m_CpuDrawStream.BuildForView(viewId, m_WorldDrawBuilder, GetMeshGPURegistry(), *m_GpuScene,
                                      m_ViewRegistry,
-                                     &GameEngine::EngineCore::GetInstance().GetJobSystem());
+                                     GameEngine::EngineCore::GetInstance().FindJobSystem());
     }
 
     const uint64_t frameIdx = m_GpuScene ? static_cast<uint64_t>(m_GpuScene->GetFrameIndex()) : 0ull;
@@ -1314,11 +1312,16 @@ void RenderServices::RaiseAnimatedVertexModifierContentSignals(Rendering::ViewId
     }
 }
 
-void RenderServices::SubmitWorldSubmissions(std::span<const WorldSubmissionRecord> records,
-                                            uint64_t setRevision)
+void RenderServices::SubmitWorldSubmissions(std::span<const WorldSubmissionRecord> records)
 {
-    m_WorldDrawBuilder.Submit(records, setRevision);
+    m_WorldDrawBuilder.Submit(records);
     m_WorldSubmissionCountThisFrame.fetch_add(static_cast<uint32_t>(records.size()), std::memory_order_relaxed);
+}
+
+void RenderServices::SubmitWorldSubmissions(KeyedWorldSubmissions& set)
+{
+    m_WorldDrawBuilder.Submit(set);
+    m_WorldSubmissionCountThisFrame.fetch_add(static_cast<uint32_t>(set.Size()), std::memory_order_relaxed);
 }
 
 std::span<const WorldDrawBuilder::BatchKey>

@@ -9,6 +9,9 @@ stores the result in the project's derived cache, so later loads read the cooked
 file. Two settings in the Texture Inspector decide the format: **Compression** and
 **Usage**.
 
+DDS (`.dds`) files do not decode, and the engine does not import them as textures.
+Importing or loading a `.dds` file logs `Texture '<name>' is DDS, which the engine does not decode; convert it to .png, .jpg, .tga, .bmp, .hdr, or .ktx2`.
+
 ## Compression
 
 | Compression | Format | Use |
@@ -41,9 +44,12 @@ again there, once.
 ## The cache
 
 Cooked textures are kept in the project's `.Cache/Tex` folder. Deleting it costs one
-recook of each texture and nothing else. When an update changes the encoder, each
-texture recooks once, the first time it loads after the update: the status bar reads
-"Preparing N textures" meanwhile, and materials show their fallback (white color, flat normals)
+recook of each texture and nothing else. For an image file, the folder keeps the last four
+cooks in each format, so materials with different Alpha Cutoffs can share the image, and a
+setting that you change back costs no cook. A changed image file removes its old cooks. Old
+cooks of an image inside a model file stay until you delete the folder.
+When an update changes the encoder, each texture recooks once, the first time it loads
+after the update: the status bar reads "Preparing N textures" meanwhile, and materials show their fallback (white color, flat normals)
 until their textures are ready.
 
 ## Export
@@ -56,3 +62,22 @@ and Steam Deck) samples these formats, so nothing ships twice. The export reuses
 texture from the project's `.Cache/Tex` when one matches, and puts each texture it
 cooks there too, so the editor does not cook it again. A normal map ships with its variance texture. A cooked texture in a game that
 fails to load is reported in the log with the fix, "rebuild the package": export the game again.
+
+## Images inside a model file
+
+An image that a model file holds (a GLB, or an FBX with embedded textures) cooks the
+same way, into the same `.Cache/Tex` folder, without a texture asset of its own. Its
+usage comes from the material slots of that model that read it: the model's normal
+map cooks to BC5 with its variance texture, its base color to BC7, and an image that
+a Mask material reads as opacity keeps its alpha coverage in its mips, at the lowest
+Alpha Cutoff of those materials. An image that the model reads in more than one way
+(as color, as a normal map, as other data) has one cooked texture for each way, so
+each slot reads it correctly. Models that hold the same image for the same uses
+share one cooked texture.
+
+Until the image is cooked, its material shows the fallback, as for any texture. The
+first open of a scene cooks each image once; later opens read the cooked file. An
+image that does not decode logs one error that names the model and the image, and
+its material keeps the fallback. An exported desktop game ships the cooked images of
+each model it ships and never cooks. A web game, and a device that cannot read BC
+textures, decode the images from the model file.

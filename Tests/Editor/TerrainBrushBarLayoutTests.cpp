@@ -501,6 +501,7 @@ TEST(TerrainBrushBarLayout, ThePlateKeepsClearOfThePanesOtherControlsAtEachHeigh
     constexpr std::array<float, 3> kWidths = {344.0f, 260.0f, 86.0f};
     constexpr std::array<GizmoCorner, 4> kCorners = {GizmoCorner::TopRight, GizmoCorner::TopLeft,
                                                     GizmoCorner::BottomRight, GizmoCorner::BottomLeft};
+    InspectorLayoutTesting::EditorSheets sheets;
     for (const GizmoCorner corner : kCorners)
     {
         for (const bool rulers : {false, true})
@@ -508,6 +509,7 @@ TEST(TerrainBrushBarLayout, ThePlateKeepsClearOfThePanesOtherControlsAtEachHeigh
             for (const bool fps : {false, true})
             {
                 BarInPane pane;
+                pane.Fixture.ReuseSheets = &sheets;
                 if (!pane.Build({true, corner, rulers, fps}))
                     GTEST_SKIP() << pane.Fixture.Diagnostic;
                 UIElement* plate = FindClass(pane.Bar, "terrain-brush-bar");
@@ -897,6 +899,13 @@ TEST(TerrainBrushBarLayout, OnAPlanetTheTargetListShowsPlanetWhole)
         pane.IdleFrame();
     EXPECT_EQ(list->GetHeaderLabel()->GetText(), "Planet");
     EXPECT_GE(list->GetLayoutWidth() + 0.5f, list->WidthForLabel("Planet")) << "the list is narrower than its text";
+
+    // The planet of a subscene that keeps no stroke.
+    pane.Surface = TerrainStrokeSurface::SubscenePlanet;
+    for (int frame = 0; frame < 4; ++frame)
+        pane.IdleFrame();
+    EXPECT_EQ(list->GetHeaderLabel()->GetText(), "Nothing here");
+    EXPECT_GE(list->GetLayoutWidth() + 0.5f, list->WidthForLabel("Nothing here"));
 }
 
 // After a click on the plate the brush keys still reach the view: with the pointer on the plate and with the pointer

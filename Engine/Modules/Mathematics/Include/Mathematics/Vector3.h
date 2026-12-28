@@ -101,5 +101,11 @@ inline Vector3 operator*(float scalar, const Vector3& vec)
     return vec * scalar;
 }
 
+/// True when `a` and `b` hold equal components. The compare is exact: 0 equals -0, and NaN equals nothing.
+inline bool SameVector(const Vector3& a, const Vector3& b)
+{
+    return a.x == b.x && a.y == b.y && a.z == b.z;
+}
+
 } // namespace Mathematics
 } // namespace GameEngine

@@ -1,7 +1,7 @@
-// Adversarial pass over the UI primitive-gen audit findings.
+// Claimed defects of the UI primitive generation.
 //
-// Each test below tries to REFUTE a claim the audit made. A claim that cannot
-// be reproduced here is a hypothesis, not a defect. Nothing derives its
+// Each test below tries to REFUTE one claim. A claim that cannot be reproduced
+// here is a hypothesis, not a defect. Nothing derives its
 // expectation from the code under test: every assertion is grounded either in
 // the CSS the test authored, or in a SECOND consumer of the same value that
 // must agree with the first.
@@ -30,7 +30,7 @@ namespace
 {
 
 // ---------------------------------------------------------------------------
-// CLAIM 1 (two lenses, HIGH): PushClip receives a PHYSICAL rect and CSS-LOGICAL
+// CLAIM 1: PushClip receives a PHYSICAL rect and CSS-LOGICAL
 // radii, so a rounded overflow:hidden container clips with a radius
 // 1/contentScale too small.
 //
@@ -165,7 +165,7 @@ TEST(AdversarialClipRadii, PercentMatchesPaintedCornerAtScaleTwo)
 }
 
 // ---------------------------------------------------------------------------
-// CLAIM 2 (HIGH): `if (w <= 0 || h <= 0) return;` at UIManager_PrimitiveGen.cpp
+// CLAIM 2: `if (w <= 0 || h <= 0) return;` at UIManager_PrimitiveGen.cpp
 // :1589 sits before child recursion, so a zero-size element drops its whole
 // subtree. CSS paints overflowing descendants of a zero-height box.
 //
@@ -207,7 +207,7 @@ TEST(AdversarialZeroSize, ZeroHeightParentStillPaintsOverflowingChild)
 }
 
 // ---------------------------------------------------------------------------
-// CLAIM 3 (two lenses, HIGH; then REFUTED by the Release measurement):
+// CLAIM 3 (REFUTED by a Release measurement):
 // TextArea's two ComputeMetrics overloads key the same line-break cache in two
 // pixel spaces, so at contentScale != 1 they evict each other every frame and
 // the document is re-wrapped and re-shaped continuously.

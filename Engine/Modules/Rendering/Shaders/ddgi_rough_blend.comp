@@ -41,7 +41,7 @@ layout(std140, set = 0, binding = 0) uniform DDGIRoughBlendParams
 
 layout(std430, set = 0, binding = 1) readonly buffer DDGIRayBufferRO
 {
-    vec4 ge_ddgiRays[];  // xyz=radiance, w=hitT (>=0 local hit, -1 true miss)
+    vec4 ge_ddgiRays[];  // xyz=radiance, w=hitT (>=0 front/double-sided hit, -1 sky miss, <=-2 single-sided back-face hit)
 };
 
 layout(std430, set = 0, binding = 2) buffer DDGIRoughState
@@ -95,7 +95,7 @@ void main()
     float weightSum = 0.0;
     for (uint r = 0u; r < raysPerProbe; ++r)
     {
-        vec4 ray = GE_DDGIFiniteRay(ge_ddgiRays[rayBase + r]);
+        vec4 ray = GE_DDGIValidRay(ge_ddgiRays[rayBase + r]);
         vec3 rayDir = GE_DDGIRayDirection(r, raysPerProbe, basis);
         float w = GE_DDGIRoughLobeWeight(max(dot(reflectDir, rayDir), 0.0));
         float coverage = GE_DDGIRayCoverage(ray.w);
@@ -114,9 +114,8 @@ void main()
     // scale (0.7*L at power 8, 0.1*L at power 64) that is not radiance at all
     // and would make the two lobes disagree with each other and with the cube.
     // Dividing by the lobe's own weight sum is exact for constant L at any
-    // power. (This is deliberately NOT ddgi_blend.comp's 4/N constant: that
-    // kernel stores irradiance E/PI for a Lambert consumer, a different
-    // quantity with a different consumer contract.)
+    // power, while keeping uncovered rays in the denominator so coverage dilutes
+    // rather than extrapolates across sky or single-sided back faces.
     float invWeight = 1.0 / max(weightSum, 1.0e-4);
     vec4 newRough = vec4(radianceAcc * invWeight, clamp(coverageAcc * invWeight, 0.0, 1.0));
 

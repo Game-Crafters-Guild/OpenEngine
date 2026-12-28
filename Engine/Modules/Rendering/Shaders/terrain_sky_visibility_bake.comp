@@ -1,0 +1,325 @@
+#version 460
+
+// Terrain sky-visibility horizon bake: parallel chunked upper-hull scan along one compass direction.
+// One workgroup per scanline (256 threads, 2 output samples/thread across 512 texels + 128 apron taps).
+// Updates 16 bits of the R32_UINT layer while preserving the partner direction's 16 bits verbatim.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std140) uniform TerrainSkyVisibilityBakeParams
+{
+    vec4 uOriginAndTexel; // xy = terrainLocalOriginXZ (m), z = texelSize (m), w = heightScale (m)
+    vec4 uTerrainExtent;  // xy = heightSpanXZ (m), zw = casterSizeXZ (m)
+    ivec4 uGridMeta;      // x = storageOriginX, y = storageOriginZ, z = level, w = dirIndex
+    ivec4 uScanMeta;      // x = stepX, y = stepZ, z = lineCount, w = unused
+};
+
+layout(set = 0, binding = 1) uniform sampler2D uHeight;
+layout(set = 0, binding = 2, r32ui) uniform uimage2DArray uHorizonPacked;
+
+const float kNoCaster = -1.0e20;
+const uint kLineSamples = 512u;
+const uint kApronSamples = 128u;
+const uint kTotalSamples = kLineSamples + kApronSamples;
+const uint kChunkCount = 32u;
+const uint kChunkSize = kTotalSamples / kChunkCount;
+
+shared float sAllH[kTotalSamples];
+shared uint sHullIdx[kTotalSamples];
+shared uint sHullCount[kChunkCount];
+shared float sChunkMaxH[kChunkCount];
+shared float sChunkSuffixMax[kChunkCount];
+
+uint GE_TerrainHorizonFetchWord(int tx, int tz, int layer)
+{
+    return 0u;
+}
+
+#include "Includes/terrain_sky_visibility.glsl"
+
+#ifdef GE_TERRAIN_SKY_VIS_PAGED
+#include "CBT/cbt_page.glsl"
+
+layout(std430, set = 0, binding = 3) readonly buffer TerrainSkyVisPageSlot
+{
+    uint uPageSlotWords[];
+};
+
+uint CBT_PageTableWord(uint index)
+{
+    return uPageSlotWords[CBT_PAGE_FADE_OFFSET + uPageSlotWords[4u] + index];
+}
+
+float CBT_PageSlotFade(uint slot)
+{
+    return uintBitsToFloat(uPageSlotWords[CBT_PAGE_FADE_OFFSET + slot]);
+}
+
+void CBT_PageUnresolved()
+{
+}
+
+CBTPageLevel CBT_PageLevelShape(uint level)
+{
+    uint at = CBT_PAGE_HEADER_WORDS + 4u * level;
+    CBTPageLevel shape;
+    shape.FirstEntry = uPageSlotWords[at];
+    shape.PagesX = uPageSlotWords[at + 1u];
+    shape.PagesZ = uPageSlotWords[at + 2u];
+    shape.Pad = 0u;
+    return shape;
+}
+
+float CBT_PageCacheBilinear(float texelX, float texelZ)
+{
+    return textureLod(uHeight, CBT_PageCacheUV(texelX, texelZ, vec2(textureSize(uHeight, 0))), 0.0).r;
+}
+
+CBTPageField PageFieldOfSlot()
+{
+    CBTPageField field;
+    field.Level0SamplesX = uPageSlotWords[0];
+    field.Level0SamplesZ = uPageSlotWords[1];
+    field.LevelCount = uPageSlotWords[2];
+    field.SlotsPerRow = uPageSlotWords[3];
+    field.FloorLevel = uPageSlotWords[5];
+    field.TierCount = uPageSlotWords[6];
+    field.DirectoryOffset = uPageSlotWords[7];
+    field.Pad = 0u;
+    return field;
+}
+
+CBTPageField gPageField;
+
+float SampleHeightLocal(float x, float z)
+{
+    vec2 terrainUV = clamp(vec2(x, z) / uTerrainExtent.xy, 0.0, 1.0);
+    return CBT_PageSample(terrainUV.x, terrainUV.y, 0.0, gPageField) * uOriginAndTexel.w;
+}
+#else
+float SampleHeightLocal(float x, float z)
+{
+    vec2 dim = vec2(textureSize(uHeight, 0));
+    vec2 terrainUV = clamp(vec2(x, z) / uTerrainExtent.xy, 0.0, 1.0);
+    return textureLod(uHeight, (terrainUV * (dim - 1.0) + 0.5) / dim, 0.0).r * uOriginAndTexel.w;
+}
+#endif
+
+// Strictly increasing lattice offset for sample `idx` in [0..639]: 576 dense 1x steps, then 64 quadratic
+// coarse steps reaching 8640 texels (~17.3 km on L0) so distant mountains do not pop at the L0/L1 border.
+int SampleStepOffset(uint idx)
+{
+    if (idx < 576u)
+        return int(idx);
+    int k = int(idx - 576u);
+    return 576 + 2 * k + 2 * k * k;
+}
+
+// Returns vec2(casterHeight, groundHeight) at `sampleStep` steps from `startCell` along `stepDir`.
+vec2 SampleCasterAndGround(ivec2 startCell, ivec2 stepDir, int sampleStep)
+{
+    ivec2 cell = startCell + sampleStep * stepDir;
+    vec2 posLocal = uOriginAndTexel.xy + (vec2(cell) + 0.5) * uOriginAndTexel.z;
+    bool onTerrain = posLocal.x >= 0.0 && posLocal.x <= uTerrainExtent.z &&
+                     posLocal.y >= 0.0 && posLocal.y <= uTerrainExtent.w;
+    if (!onTerrain)
+        return vec2(kNoCaster, 0.0);
+    float h = SampleHeightLocal(posLocal.x, posLocal.y);
+    return vec2(h, h);
+}
+
+// Builds the exact upper convex hull of chunk `chunkIdx` in O(kChunkSize) time (Andrew's monotone chain).
+void BuildChunkUpperHull(uint chunkIdx)
+{
+    uint base = chunkIdx * kChunkSize;
+    uint count = 0u;
+    float maxH = kNoCaster;
+    for (uint k = 0u; k < kChunkSize; ++k)
+    {
+        uint idx = base + k;
+        float hC = sAllH[idx];
+        if (hC <= kNoCaster * 0.5)
+            continue;
+        maxH = max(maxH, hC);
+        float xC = float(SampleStepOffset(idx));
+        while (count >= 2u)
+        {
+            uint idxA = sHullIdx[base + count - 2u];
+            uint idxB = sHullIdx[base + count - 1u];
+            float xA = float(SampleStepOffset(idxA));
+            float xB = float(SampleStepOffset(idxB));
+            float hA = sAllH[idxA];
+            float hB = sAllH[idxB];
+            if ((hB - hA) * (xC - xA) <= (hC - hA) * (xB - xA))
+                --count;
+            else
+                break;
+        }
+        sHullIdx[base + count] = idx;
+        ++count;
+    }
+    sHullCount[chunkIdx] = count;
+    sChunkMaxH[chunkIdx] = maxH;
+    sChunkSuffixMax[chunkIdx] = maxH;
+}
+
+// Exact max elevation slope and occluder distance from sample `i` using chunk upper-hull binary search.
+vec2 ComputeHorizonAt(uint i, float groundH, float stepDist)
+{
+    float posI = float(i);
+    float bestSlopeSteps = 0.0;
+    float bestDistSteps = 0.0;
+
+    uint c0 = i / kChunkSize;
+    uint chunkEnd = (c0 + 1u) * kChunkSize;
+    for (uint j = i + 1u; j < chunkEnd; ++j)
+    {
+        float hj = sAllH[j];
+        if (hj <= kNoCaster * 0.5)
+            continue;
+        float dx = float(SampleStepOffset(j)) - posI;
+        float slope = (hj - groundH) / dx;
+        if (slope > bestSlopeSteps)
+        {
+            bestSlopeSteps = slope;
+            bestDistSteps = dx;
+        }
+    }
+
+    for (uint c = c0 + 1u; c < kChunkCount; ++c)
+    {
+        uint base = c * kChunkSize;
+        float dxStart = float(SampleStepOffset(base)) - posI;
+        if (sChunkSuffixMax[c] - groundH <= bestSlopeSteps * dxStart)
+            break;
+        uint count = sHullCount[c];
+        if (count == 0u || sChunkMaxH[c] - groundH <= bestSlopeSteps * dxStart)
+            continue;
+        uint lo = 0u;
+        uint hi = count - 1u;
+        while (lo < hi)
+        {
+            uint mid = (lo + hi) >> 1u;
+            uint idxA = sHullIdx[base + mid];
+            uint idxB = sHullIdx[base + mid + 1u];
+            float sA = (sAllH[idxA] - groundH) / (float(SampleStepOffset(idxA)) - posI);
+            float sB = (sAllH[idxB] - groundH) / (float(SampleStepOffset(idxB)) - posI);
+            if (sB > sA)
+                lo = mid + 1u;
+            else
+                hi = mid;
+        }
+        uint bestIdx = sHullIdx[base + lo];
+        float dx = float(SampleStepOffset(bestIdx)) - posI;
+        float slope = (sAllH[bestIdx] - groundH) / dx;
+        if (slope > bestSlopeSteps)
+        {
+            bestSlopeSteps = slope;
+            bestDistSteps = dx;
+        }
+    }
+
+    float bestTan = bestSlopeSteps / stepDist;
+    float bestDist = bestSlopeSteps > 0.0 ? (bestDistSteps * stepDist) : kGE_TerrainHorizonMinDist;
+    float sinTheta = bestTan > 0.0 ? (bestTan / sqrt(1.0 + bestTan * bestTan)) : 0.0;
+    return vec2(sinTheta, bestDist);
+}
+
+void StoreHorizonSample(ivec2 cell, uint dirIndex, int layer, uint packed16)
+{
+    int mask = int(kLineSamples) - 1;
+    ivec2 texel = ivec2((uGridMeta.x + cell.x) & mask, (uGridMeta.y + cell.y) & mask);
+    uint prev = imageLoad(uHorizonPacked, ivec3(texel, layer)).r;
+    uint updated = GE_TerrainHorizonUpdateWord(prev, dirIndex, packed16);
+    imageStore(uHorizonPacked, ivec3(texel, layer), uvec4(updated, 0u, 0u, 0u));
+}
+
+void main()
+{
+    int lineIdx = int(gl_WorkGroupID.x);
+    if (lineIdx >= uScanMeta.z)
+        return;
+
+#ifdef GE_TERRAIN_SKY_VIS_PAGED
+    gPageField = PageFieldOfSlot();
+#endif
+
+    int sx = uScanMeta.x;
+    int sz = uScanMeta.y;
+    int res = int(kLineSamples);
+    ivec2 stepDir = ivec2(sx, sz);
+
+    ivec2 startCell = ivec2(0, 0);
+    int outCount = res;
+    if (sx == 0 || sz == 0)
+    {
+        if (sx != 0)
+            startCell = ivec2(sx > 0 ? 0 : (res - 1), lineIdx);
+        else
+            startCell = ivec2(lineIdx, sz > 0 ? 0 : (res - 1));
+    }
+    else
+    {
+        int xEdge = sx > 0 ? 0 : (res - 1);
+        int zEdge = sz > 0 ? 0 : (res - 1);
+        int signedLine = lineIdx - (res - 1);
+        if (signedLine >= 0)
+        {
+            startCell = ivec2(xEdge + sx * signedLine, zEdge);
+            outCount = res - signedLine;
+        }
+        else
+        {
+            startCell = ivec2(xEdge, zEdge + sz * (-signedLine));
+            outCount = res + signedLine;
+        }
+    }
+
+    float stepDist = uOriginAndTexel.z * ((sx != 0 && sz != 0) ? 1.41421356 : 1.0);
+    uint tid = gl_LocalInvocationID.x;
+    uint i0 = tid * 2u;
+    uint i1 = i0 + 1u;
+
+    vec2 cg0 = SampleCasterAndGround(startCell, stepDir, int(i0));
+    vec2 cg1 = SampleCasterAndGround(startCell, stepDir, int(i1));
+    sAllH[i0] = cg0.x;
+    sAllH[i1] = cg1.x;
+
+    if (tid < kApronSamples)
+        sAllH[kLineSamples + tid] = SampleCasterAndGround(startCell, stepDir, SampleStepOffset(kLineSamples + tid)).x;
+    barrier();
+
+    if (tid < kChunkCount)
+        BuildChunkUpperHull(tid);
+    barrier();
+
+    // Hillis-Steele suffix maximum over the 32 chunk height upper bounds.
+    for (uint offset = 1u; offset < kChunkCount; offset <<= 1u)
+    {
+        float merged = kNoCaster;
+        if (tid < kChunkCount)
+        {
+            merged = sChunkSuffixMax[tid];
+            if (tid + offset < kChunkCount)
+                merged = max(merged, sChunkSuffixMax[tid + offset]);
+        }
+        barrier();
+        if (tid < kChunkCount)
+            sChunkSuffixMax[tid] = merged;
+        barrier();
+    }
+
+    uint dirIndex = uint(uGridMeta.w);
+    int layer = uGridMeta.z * 4 + int(dirIndex >> 1u);
+
+    if (int(i0) < outCount)
+    {
+        vec2 h0 = ComputeHorizonAt(i0, cg0.y, stepDist);
+        StoreHorizonSample(startCell + int(i0) * stepDir, dirIndex, layer, GE_TerrainHorizonPack16(h0.x, h0.y));
+    }
+    if (int(i1) < outCount)
+    {
+        vec2 h1 = ComputeHorizonAt(i1, cg1.y, stepDist);
+        StoreHorizonSample(startCell + int(i1) * stepDir, dirIndex, layer, GE_TerrainHorizonPack16(h1.x, h1.y));
+    }
+}

@@ -6,6 +6,7 @@
 #include "Assets/AssetRegistry.h"
 #include "Core/Engine.h"
 #include "Editor/DragDropPayloads.h"
+#include "Types/PathUtils.h"
 #include "UI/Interaction/Payload.h"
 #include "UI/Layout/ElementOverrideHelpers.h"
 #include "UI/UIEvents.h"
@@ -67,7 +68,7 @@ bool MaterialTexturePreviewHost::TryApplyPreview()
         UI::Layout::SetBackgroundPath(*this, "");
         return false;
     }
-    UI::Layout::SetBackgroundPath(*this, metadata.Path.string());
+    UI::Layout::SetBackgroundPath(*this, PathToUtf8(metadata.Path));
     return true;
 }
 

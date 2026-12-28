@@ -4,7 +4,6 @@
 #include "Inspectors/InspectorColorSwatchRow.h"
 #include "Inspectors/InspectorDragHelpers.h"
 #include "Inspectors/Particles/ParticleStack/ParticleStackEditor.h"
-#include "Panels/ColorPicker.h"
 #include "Particles/ParticleParameterAccess.h"
 #include "Types/Color.h"
 #include "UI/Controls/CurveField.h"
@@ -38,6 +37,7 @@ struct FieldBinding
 {
     std::shared_ptr<ParticleStackEditor> Editor;
     uint32 ProcessorId = 0;
+    const ParticleProcessorDescriptor* Descriptor = nullptr;
     ParticleParameter Parameter;
     std::string Label;
     InspectorContext Context;
@@ -45,10 +45,19 @@ struct FieldBinding
 
 using ParameterWrite = std::function<void(void* parameters)>;
 
+// The processor that a row edits, or null. A removed processor can leave its number to one of another type,
+// whose parameters have another layout.
+template <typename Document>
+auto* BoundProcessor(Document& document, uint32 processorId, const ParticleProcessorDescriptor* descriptor)
+{
+    auto* processor = FindProcessor(document, processorId);
+    return processor && processor->Descriptor == descriptor ? processor : nullptr;
+}
+
 const ParticleProcessorInstance* CurrentProcessor(const FieldBinding& binding)
 {
     const auto* document = binding.Editor->Document();
-    return document ? FindProcessor(*document, binding.ProcessorId) : nullptr;
+    return document ? BoundProcessor(*document, binding.ProcessorId, binding.Descriptor) : nullptr;
 }
 
 // Whether a write changes which fields the processor shows (or how a value array is labelled),
@@ -71,11 +80,12 @@ bool ChangesLayout(const ParticleProcessorInstance& processor, const ParameterWr
     return changed;
 }
 
-ParticleStackEditor::Edit ParameterEdit(uint32 processorId, ParameterWrite write)
+ParticleStackEditor::Edit ParameterEdit(const FieldBinding& binding, ParameterWrite write)
 {
-    return [processorId, write = std::move(write)](StackDocument& document)
+    return [id = binding.ProcessorId, descriptor = binding.Descriptor,
+            write = std::move(write)](StackDocument& document)
     {
-        if (auto* processor = FindProcessor(document, processorId))
+        if (auto* processor = BoundProcessor(document, id, descriptor))
             write(processor->Parameters.data());
     };
 }
@@ -86,12 +96,12 @@ void CommitParameter(const FieldBinding& binding, ParameterWrite write, bool for
     if (!processor)
         return;
     const bool rebuild = forceRebuild || ChangesLayout(*processor, write);
-    binding.Editor->Commit("Edit " + binding.Label, ParameterEdit(binding.ProcessorId, std::move(write)), rebuild);
+    binding.Editor->Commit("Edit " + binding.Label, ParameterEdit(binding, std::move(write)), rebuild);
 }
 
 void PreviewParameter(const FieldBinding& binding, ParameterWrite write)
 {
-    binding.Editor->Preview("Edit " + binding.Label, ParameterEdit(binding.ProcessorId, std::move(write)));
+    binding.Editor->Preview("Edit " + binding.Label, ParameterEdit(binding, std::move(write)));
 }
 
 // A bound as the inspector prints it: "0", "0.5", "4096".
@@ -427,7 +437,7 @@ void OpenColorPicker(const FieldBinding& binding, uint32 argb, float intensity, 
     const auto* info = binding.Parameter.Field;
     auto write = [info](uint32 color, float gain)
     {
-        const ColorLinear picked = InspectorUI::PickerStateToHdrColor(color, gain, kColorPickerMaxIntensity);
+        const ColorLinear picked = InspectorUI::PickerStateToHdrColor(color, gain, InspectorUI::kNoMaxIntensity);
         return [info, picked](void* parameters)
         {
             const float channels[4] = {picked.r, picked.g, picked.b, picked.a};
@@ -439,6 +449,7 @@ void OpenColorPicker(const FieldBinding& binding, uint32 argb, float intensity, 
         };
     };
     ColorPickerCallbacks callbacks;
+    callbacks.editsAsset = true;
     callbacks.onValueChanging = [binding, write](uint32 color, float gain)
     { PreviewParameter(binding, write(color, gain)); };
     callbacks.onCancel = [binding]
@@ -458,7 +469,7 @@ void OpenColorPicker(const FieldBinding& binding, uint32 argb, float intensity, 
 void AddColorSwatch(UIElement* parent, const FieldBinding& binding, const ParticleValue* values)
 {
     const ColorLinear color{values[0].Minimum, values[1].Minimum, values[2].Minimum, values[3].Minimum};
-    const auto state = InspectorUI::HdrColorToPickerState(color, kColorPickerMaxIntensity);
+    const auto state = InspectorUI::HdrColorToPickerState(color, InspectorUI::kNoMaxIntensity);
     char alpha[24];
     std::snprintf(alpha, sizeof(alpha), " · Alpha %.2f", color.a);
     auto row = InspectorUI::AddColorSwatchRow(parent, binding.Label, "Pick the color; Apply records one undo step",
@@ -539,7 +550,7 @@ void AddParticleParameterFields(UIElement* parent, const InspectorContext& conte
         const auto& field = *parameter.Presentation;
         if (field.Visible && !field.Visible(parameters))
             return;
-        FieldBinding binding{editor, processor.Id, parameter,
+        FieldBinding binding{editor, processor.Id, processor.Descriptor, parameter,
                              std::string(field.Label.empty() ? field.Name : field.Label), context};
         const auto& info = *parameter.Field;
         switch (parameter.Kind())

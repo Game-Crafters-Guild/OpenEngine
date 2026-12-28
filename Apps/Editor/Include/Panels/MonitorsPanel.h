@@ -104,8 +104,7 @@ class MonitorsPanel : public DockPanel {
     void TogglePause();
     void ResumeFromPause();
 
-    void PushBuiltInSamples();
-    void UpdateHdrStatusLabel();
+    void UpdateMetricsAndHdrStatus();
     void LoadAndAttachPanelStyle();
 
     // UI roots
@@ -159,7 +158,7 @@ class MonitorsPanel : public DockPanel {
     bool m_StyleAttached = false;
     bool m_StyleLoadScheduled = false;
     bool m_SuppressChartLayoutUndo = false;
-    std::string m_LastHdrStatusText;
+    std::string m_HdrStatusText;
     std::unique_ptr<AssetLoadHandle> m_PanelStyleLoadHandle;
     Editor::UndoRedoService* m_Undo = nullptr;
     std::shared_ptr<bool> m_LifetimeToken = std::make_shared<bool>(true);

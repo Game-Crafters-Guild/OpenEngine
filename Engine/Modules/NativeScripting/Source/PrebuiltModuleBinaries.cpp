@@ -1,6 +1,7 @@
 #include "NativeScripting/PrebuiltModuleBinaries.h"
 
-#include "NativeScripting/BuildCacheRecord.h"
+#include "NativeScripting/BuildCacheRecord.h" // ToHexDigest
+#include "NativeScripting/ModuleMark.h"
 #include "Types/Fnv1a.h"
 
 #include <system_error>
@@ -77,12 +78,12 @@ std::string PrebuiltModuleFileName(const std::string& moduleName)
 }
 
 PrebuiltModuleLookup FindPrebuiltModule(const std::filesystem::path& prebuiltRoot,
-                                        const GE_ToolchainFingerprint& hostFingerprint,
+                                        const GE_ModuleMark& host,
                                         const std::string& moduleName,
-                                        const std::string& hostEngineAbiDigest)
+                                        const std::vector<std::string>* packageDefinitions)
 {
     PrebuiltModuleLookup lookup;
-    lookup.PlatformDir = prebuiltRoot / PrebuiltPlatformDirName(hostFingerprint);
+    lookup.PlatformDir = prebuiltRoot / PrebuiltPlatformDirName(host.Toolchain);
 
     std::error_code ec;
     if (!std::filesystem::is_directory(prebuiltRoot, ec))
@@ -117,24 +118,13 @@ PrebuiltModuleLookup FindPrebuiltModule(const std::filesystem::path& prebuiltRoo
         return lookup;
     }
 
-    // Optional engine-ABI marker: when the author pinned the engine identity,
-    // a mismatch means the DLL was built against a different engine build —
-    // do not use it (the source fallback will rebuild against this engine). A
-    // host that cannot identify its engine (empty digest) cannot verify a marker
-    // either; a marker-less prebuilt is still usable, gated by its own handshake.
-    const std::string marker = ReadEngineAbiMarker(lookup.PlatformDir);
-    if (!marker.empty() && hostEngineAbiDigest.empty())
-    {
-        lookup.Reason = "this engine's ABI digest is unavailable (an SDK binary has no readable "
-                        "link stamp), so the prebuilt's engine_abi marker cannot be verified";
+    const ModuleMarkRead read = ReadModuleMark(dll);
+    lookup.Reason = DescribeModuleMarkMismatch(host, read);
+    if (lookup.Reason.empty() && packageDefinitions &&
+        read.Mark->PackageDefinitions != HashPackageDefinitions(*packageDefinitions))
+        lookup.Reason = "it was built with other packages than the ones it depends on now";
+    if (!lookup.Reason.empty())
         return lookup;
-    }
-    if (!marker.empty() && marker != hostEngineAbiDigest)
-    {
-        lookup.Reason = "engine_abi marker mismatch (prebuilt=" + marker +
-                        ", host=" + hostEngineAbiDigest + ")";
-        return lookup;
-    }
 
     lookup.Dll = dll;
     return lookup;

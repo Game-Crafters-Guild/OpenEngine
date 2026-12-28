@@ -40,7 +40,8 @@ void ReleasePartInstance(const Rendering::GPUScene& scene,
     assert(index < scene.GetInstances().size() &&
            "EZTree runtime row index exceeds GPUScene instance count");
     const Rendering::GPUInstance row = scene.GetInstances()[index];
-    changedCasters.push_back(Engine::Renderer::EnclosingCasterSphere(row, row, 1.0f, deformationMargins));
+    changedCasters.push_back(Engine::Renderer::EnclosingCasterSphere(
+        row, row, Engine::Renderer::ShadowCasterChangeSource::Presence, deformationMargins));
     slots[slotCount++] = index;
     index = Rendering::GPUScene::kInvalidInstanceIndex;
 }

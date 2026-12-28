@@ -7,8 +7,11 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <vulkan/vulkan.h>
+
+#include "Types/FunctionRef.h"
 
 namespace GameEngine
 {
@@ -21,6 +24,11 @@ namespace Rendering
 class VulkanPipelineCache
 {
   public:
+    // A scene of about 1,000 models gives about 45 MB of driver data; one file with two builds of it gives
+    // about 60 MB. The limit leaves room for a game several times larger, and bounds the read that a
+    // damaged header asks for.
+    static constexpr uint64_t kDefaultMaxCacheBytes = 256ull * 1024 * 1024;
+
     struct Config
     {
         std::filesystem::path CacheDirectory = "cache/pipelines/";
@@ -30,10 +38,15 @@ class VulkanPipelineCache
         // VkPipelineCache from the file, and Shutdown never writes it.
         bool PersistToDisk = false;
         bool EnableValidation = true;
-        uint32_t MaxCacheSize = 64 * 1024 * 1024;
+        // The largest payload that the save writes and the load accepts, in bytes. The driver data
+        // grows with each session that seeds from the file, so a save above it removes the file.
+        uint64_t MaxCacheSize = kDefaultMaxCacheBytes;
         // The file layout version. A file of another version is discarded, and the next save
         // writes a new one.
         uint32_t CacheVersion = 2;
+        // The device that the cache belongs to. The load refuses a file whose driver header names another
+        // vendor ID, device ID or pipeline cache UUID. Empty: the load does not compare the driver header.
+        std::optional<VkPhysicalDeviceProperties> DeviceProperties;
     };
 
     // Hits are driver-reported only on the graphics path (creation feedback, Vulkan 1.3);
@@ -86,16 +99,34 @@ class VulkanPipelineCache
 
     // Writes the driver's cache data to the file. When the data is the payload that the file
     // held at Initialize or got at the last save, nothing is written and the call succeeds.
+    // An in-memory cache writes nothing and gives false. Other threads may create pipelines
+    // during the save, but no two saves may run at once: IDevice::RequestDiskPipelineCacheSave
+    // queues one at a time, and Shutdown runs after it ended.
     bool SaveCache();
     bool LoadCache();
     void ClearCache();
 
-    const Statistics& GetStatistics() const
+    // What the driver holds for a cache. Bytes is empty when Result is not VK_SUCCESS and when
+    // Size, which the driver reported, is above the limit of the read.
+    struct DriverData
     {
+        VkResult Result = VK_SUCCESS;
+        uint64_t Size = 0;
+        std::vector<uint8_t> Bytes;
+    };
+    // `getData` is vkGetPipelineCacheData of one cache. A pipeline that another thread builds between the
+    // size query and the read makes the data larger, and the driver answers VK_INCOMPLETE: this then asks
+    // again, kMaxDataReads times in all.
+    static constexpr int kMaxDataReads = 4;
+    static DriverData ReadDriverData(FunctionRef<VkResult(size_t* size, void* data)> getData, uint64_t maxBytes);
+
+    // Thread-safe: every read and write of m_Statistics holds m_StatisticsMutex, because pipelines are
+    // created on several threads at once.
+    Statistics GetStatistics() const
+    {
+        std::lock_guard<std::mutex> lock(m_StatisticsMutex);
         return m_Statistics;
     }
-    // Thread-safe: pipelines are created on several threads at once, so the
-    // statistics are updated under m_StatisticsMutex.
     void RecordPipelineCreation(double creationTimeMs, bool wasCached);
     bool IsValid() const
     {
@@ -111,7 +142,7 @@ class VulkanPipelineCache
     Statistics m_Statistics;
     bool m_Initialized = false;
 
-    std::mutex m_StatisticsMutex; // Guards m_Statistics in RecordPipelineCreation
+    mutable std::mutex m_StatisticsMutex; // Guards m_Statistics
 
     static constexpr uint32_t kCacheMagic = 0x56504C43; // "CLPV" in the file's first four bytes
 
@@ -140,15 +171,34 @@ class VulkanPipelineCache
         PayloadIdentity Identity;
     };
 
+    // One read of the file: the cache it holds, or why the file is not used. Both are empty when
+    // there is no file.
+    struct CacheRead
+    {
+        std::optional<LoadedCache> Cache;
+        std::string Refusal;
+    };
+
     // What the file holds, as this object last read or wrote it; empty when the file held no
     // usable cache. SaveCache compares the driver's data with it.
     std::optional<PayloadIdentity> m_PersistedPayload;
 
-    bool CreateCacheDirectory();
-    // Reads and validates the machine-global cache file in one open. Another process can save the
-    // file during the read: every size is checked before an allocation, and any mismatch gives
-    // nullopt (a cold cache), never a throw.
-    std::optional<LoadedCache> LoadCacheData();
+    // The one limit of the save and the load: a payload of at most Config::MaxCacheSize bytes.
+    bool FitsTheLimit(uint64_t bytes) const { return bytes <= m_Config.MaxCacheSize; }
+    // Reads and validates the cache file in one open. Another process can save the file during the
+    // read: every size is checked before an allocation, and any mismatch gives no cache (a cold
+    // cache) and its reason, never a throw.
+    CacheRead LoadCacheData();
+    // Why the driver header at the start of `payload` belongs to another device or driver; empty when it
+    // belongs to Config::DeviceProperties, or when the config names no device.
+    std::string_view DriverHeaderRefusal(const std::vector<uint8_t>& payload) const;
+    // The cache folder as the log names it: the cache folder and the folder above it. The folders above
+    // those are the user's.
+    std::filesystem::path LoggedCacheFolder() const;
+    // The cache file as the log names it: LoggedCacheFolder and the file name.
+    std::string DescribeCacheFile() const;
+    // One line at Initialize: the size that seeds the cache, the reason the file is not used, or no file.
+    void LogCacheRead(const CacheRead& read) const;
 };
 
 class PipelineCreationTimer

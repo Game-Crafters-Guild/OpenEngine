@@ -222,3 +222,43 @@ TEST(NativeBuildLock, ACancelEndsTheEditorsWaitForTheLock)
     std::error_code ec;
     fs::remove_all(config.BuildDir.parent_path(), ec);
 }
+
+#if !defined(_WIN32)
+// Ninja stops its compilers and removes their unfinished files after a cancel. Until its end no other build may start.
+TEST(NativeBuildLock, ACanceledBuildHoldsTheLockUntilItsNinjaEnds)
+{
+    const fs::path root = fs::temp_directory_path() / "ge_build_lock_canceled";
+    GameEngine::ProcessLaunch launch;
+    launch.Executable = GE_TEST_NATIVE_BUILD_LOCK;
+    launch.WorkingDirectory = MakeBuildTree(root);
+    launch.CancelEndsProcessTree = true;
+    // A Ninja that needs a moment for its end.
+    const fs::path ninja = root / "ninja.sh";
+    const fs::path ended = root / "ended";
+    std::ofstream(ninja) << "#!/bin/sh\ntrap 'sleep 0.5; : > \"" << GameEngine::PathToUtf8(ended)
+                         << "\"; exit 1' TERM\necho started\nwhile :; do sleep 0.1; done\n";
+    fs::permissions(ninja, fs::perms::owner_all);
+    launch.Environment.push_back({ns::kNinjaCacheVariable, GameEngine::PathToUtf8(ninja)});
+
+    std::atomic<bool> isStarted{false};
+    std::atomic<bool> cancel{false};
+    GameEngine::ShellProcessResult result;
+    std::thread build([&] {
+        GameEngine::CancellableShellProcess process;
+        result = process.Run(launch, [&cancel] { return cancel.load(); },
+                             [&isStarted](const std::string& line) { isStarted = isStarted || line == "started"; });
+    });
+    const bool ran = WaitUntil([&isStarted] { return isStarted.load(); });
+    cancel = true;
+    const ScopedFileLock nextBuild(root / "active" / ns::kNativeBuildLockFileName);
+    const bool ninjaHadEnded = fs::exists(ended);
+    build.join();
+
+    ASSERT_TRUE(ran) << "the build did not start";
+    EXPECT_TRUE(result.cancelled);
+    EXPECT_TRUE(nextBuild.IsLocked()) << nextBuild.FailureReason();
+    EXPECT_TRUE(ninjaHadEnded) << "the lock was free while the Ninja of the canceled build ran";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+}
+#endif

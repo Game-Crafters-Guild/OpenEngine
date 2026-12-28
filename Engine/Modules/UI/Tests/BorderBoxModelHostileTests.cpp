@@ -116,12 +116,10 @@ TEST(BorderBoxModelHostile, HoverStyleOnlyFlipMovesChildren)
 }
 
 // ---------------------------------------------------------------------------
-// The ConvergePostLayout trailing-edge term under hostile shapes. An auto-sized
-// absolute container is sized by the engine's own post-pass, not by Yoga: it
-// unions its children's committed rects, which are measured from the
-// container's BORDER-box origin, so the trailing border has to be added back
-// alongside the trailing padding. Asymmetric widths are the discriminating
-// case — they fail differently if the leading and trailing edges are confused.
+// The trailing edges of an auto-sized absolute container under hostile shapes.
+// Yoga sizes it to fit its in-flow children, with both borders and both
+// paddings. Asymmetric widths are the discriminating case — they fail
+// differently if the leading and trailing edges are confused.
 //
 // Chrome: asym 140x36, zero border 128x28, declared-width-under-style-none
 // 128x28.
@@ -161,9 +159,8 @@ TEST(BorderBoxModelHostile, AutoSizedAbsoluteHostileShapesMatchChrome)
         FAIL() << fx.Diagnostic();
     }
 
-    // Asymmetric per-edge widths: leading edges (8 left, 2 top) arrive via the
-    // children's Yoga inset, trailing edges (4 right, 6 bottom) via the
-    // post-pass terms. Chrome: 140x36, child at +12,+6.
+    // Asymmetric per-edge widths: leading edges 8 left and 2 top, trailing
+    // edges 4 right and 6 bottom. Chrome: 140x36, child at +12,+6.
     const GameEngine::UIElement* asym = fx.Element("asym");
     const GameEngine::UIElement* ac = fx.Element("ac");
     ASSERT_NE(asym, nullptr);
@@ -190,13 +187,10 @@ TEST(BorderBoxModelHostile, AutoSizedAbsoluteHostileShapesMatchChrome)
     EXPECT_FLOAT_EQ(none->GetLayoutHeight(), 28.0f);
 }
 
-// Nested auto-sized absolutes. NOTE: the engine's post-pass unions ALL
-// children including absolutely-positioned ones (Chrome's shrink-to-fit
-// excludes abs descendants — a pre-existing, deliberate divergence that the
-// dropdown design relies on), so the expectations here are the ENGINE'S own
-// arithmetic, checked for internal consistency: the inner popup gets its
-// trailing border, and the outer's union sees the grown inner rect plus the
-// outer's own trailing border.
+// Nested auto-sized absolutes. An absolute child takes no part in its parent's
+// size, so the outer box holds only its own padding and border. The inner box
+// sits at the outer's padding-box origin and fits its own in-flow child.
+// Chrome: outer 16x16; inner 148x48 at +5,+5; its child at +14,+14.
 namespace
 {
 
@@ -217,7 +211,7 @@ constexpr char kNestCss[] = R"(
 
 } // namespace
 
-TEST(BorderBoxModelHostile, NestedAutoSizedAbsolutesComposeTrailingBorders)
+TEST(BorderBoxModelHostile, NestedAutoSizedAbsolutesFitOnlyTheirInFlowChildren)
 {
     IsolatedUIFixture fx;
     if (!fx.Build(1.0f, kNestXml, kNestCss))
@@ -234,20 +228,17 @@ TEST(BorderBoxModelHostile, NestedAutoSizedAbsolutesComposeTrailingBorders)
     ASSERT_NE(inner, nullptr);
     ASSERT_NE(ic, nullptr);
 
-    // Inner sizes first (post-order): 10+4+120+4+10 x 10+4+20+4+10.
+    // Inner: 10+4+120+4+10 x 10+4+20+4+10, its child inset by border and padding.
     EXPECT_FLOAT_EQ(inner->GetLayoutWidth(), 148.0f);
     EXPECT_FLOAT_EQ(inner->GetLayoutHeight(), 48.0f);
-    // Its child is inset border+padding from ITS border-box origin.
     EXPECT_FLOAT_EQ(ic->GetLayoutX() - inner->GetLayoutX(), 14.0f);
     EXPECT_FLOAT_EQ(ic->GetLayoutY() - inner->GetLayoutY(), 14.0f);
 
-    // Outer union: inner's committed rect (origin = wherever Yoga put the
-    // absolute child, asserted separately below) + outer trailing pad 3 +
-    // trailing border 5.
-    const float innerOffX = inner->GetLayoutX() - outer->GetLayoutX();
-    const float innerOffY = inner->GetLayoutY() - outer->GetLayoutY();
-    EXPECT_FLOAT_EQ(outer->GetLayoutWidth(), innerOffX + 148.0f + 3.0f + 5.0f);
-    EXPECT_FLOAT_EQ(outer->GetLayoutHeight(), innerOffY + 48.0f + 3.0f + 5.0f);
+    // Outer: 5+3+3+5 on each axis; the inner box at its padding-box origin.
+    EXPECT_FLOAT_EQ(outer->GetLayoutWidth(), 16.0f);
+    EXPECT_FLOAT_EQ(outer->GetLayoutHeight(), 16.0f);
+    EXPECT_FLOAT_EQ(inner->GetLayoutX() - outer->GetLayoutX(), 5.0f);
+    EXPECT_FLOAT_EQ(inner->GetLayoutY() - outer->GetLayoutY(), 5.0f);
 }
 
 // Percent padding + border on an auto-sized absolute. Chrome (containing block

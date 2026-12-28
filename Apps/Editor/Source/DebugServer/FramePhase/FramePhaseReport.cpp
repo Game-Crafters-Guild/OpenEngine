@@ -76,10 +76,10 @@ constexpr std::size_t kColumns = kPhases.size() + 1;
 
 // The frame interval no top-level phase covers: the OS event pump
 // (Platform::Window::PollEvents runs between frames, after the previous frame's
-// clock started and before this one's phases), the CPU profiler's frame close and
-// log dump while it is armed (CpuProfiler::BeginFrame, EndFrameAndTryDumpToLog),
-// the loop's own bookkeeping and a frame cap's wait outside SleepMs. Can read
-// slightly negative from clock granularity; reported as measured.
+// clock started and before this one's phases), the CPU profiler's frame close
+// while it is armed (CpuProfiler::BeginFrame), the loop's own bookkeeping and a
+// frame cap's wait outside SleepMs. Can read slightly negative from clock
+// granularity; reported as measured.
 double UnaccountedMs(const Sample& sample)
 {
     const double phases = static_cast<double>(sample.PollMs) + sample.InputMs + sample.AppUpdateMs +
@@ -154,9 +154,9 @@ const EcsFrame* FindEcsFrame(const Sample& sample, std::span<const EcsFrame> ecs
 json DescribeEcs(const EcsFrame& frame, const FramePhaseReportContext& context)
 {
     std::vector<const ECS::SystemWaveTrace::SystemSample*> systems;
-    systems.reserve(frame.SystemCount);
-    for (std::size_t s = 0; s < frame.SystemCount; ++s)
-        systems.push_back(&frame.Systems[s]);
+    systems.reserve(frame.Systems.size());
+    for (const ECS::SystemWaveTrace::SystemSample& sample : frame.Systems)
+        systems.push_back(&sample);
     const std::size_t named = std::min(kSlowestSystems, systems.size());
     std::partial_sort(systems.begin(), systems.begin() + static_cast<std::ptrdiff_t>(named), systems.end(),
                       [](const auto* a, const auto* b) { return a->EndNs - a->BeginNs > b->EndNs - b->BeginNs; });

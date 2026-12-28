@@ -2,7 +2,7 @@
 
 #include "EditorChangeNotifications.h"
 #include "SceneView/MeasureSceneGizmo.h"
-#include "UndoRedo/CreateMeasureEntitiesCommand.h"
+#include "UndoRedo/DuplicateEntitiesCommand.h"
 #include "UndoRedo/SceneViewDropUndoCommand.h"
 #include "UndoRedo/UndoRedoService.h"
 
@@ -13,6 +13,7 @@
 #include "Components/Transform.h"
 #include "Components/TransformDirtyFeed.h"
 #include "ECS/World.h"
+#include "Editor/Hierarchy/HierarchyOrdering.h"
 #include "Types/ColorUtils.h"
 
 #include <memory>
@@ -69,15 +70,12 @@ ECS::EntityHandle SceneViewportEdits::CreateMeasure(const Mathematics::WorldPosi
         return {};
 
     ECS::World& world = m_World;
-    const ECS::EntityHandle root = world.CreateEntity();
-    if (!root.IsValid())
-        return {};
-
     // The center is exact in double; each end is its offset from it in double, so an end composes to its saved
     // point within one rounding of a double.
     const Mathematics::WorldPosition center = start + end.ExactOffsetFrom(start) * 0.5;
-    world.AddComponentImmediate(root, Components::MakeName("Measure"));
-    world.AddComponentImmediate(root, MakeTransform(center));
+    const ECS::EntityHandle root = Editor::MakeSceneEntity(world, "Measure", MakeTransform(center));
+    if (!root.IsValid())
+        return {};
 
     const ECS::EntityHandle startEntity = world.CreateEntity();
     const ECS::EntityHandle endEntity = world.CreateEntity();
@@ -103,8 +101,9 @@ ECS::EntityHandle SceneViewportEdits::CreateMeasure(const Mathematics::WorldPosi
 
     if (m_Binding.Undo)
     {
-        m_Binding.Undo->CommitAlreadyApplied(std::make_unique<Editor::CreateMeasureEntitiesCommand>(
-            &world, m_Binding.Notifications, std::vector<ECS::EntityHandle>{root, startEntity, endEntity}));
+        m_Binding.Undo->CommitAlreadyApplied(std::make_unique<Editor::DuplicateEntitiesCommand>(
+            "Create Measure", Editor::NewEntitiesKind::Created, &world, m_Binding.Notifications,
+            std::vector<ECS::EntityHandle>{root, startEntity, endEntity}, nullptr, nullptr));
     }
     MarkStructureChanged();
     return root;

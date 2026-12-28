@@ -18,10 +18,8 @@ using GameEngine::RebaseRenamedAssetDir;
 namespace
 {
 
-// The shape the asset browser actually sees: AssetRegistry::RegisterSource
-// stores the project root through NormalizeForRegistryKey, so the browser's
-// current directory arrives case-folded, while a file-watch event names the
-// same directory in its on-disk case. The two must still key alike.
+// A project opened by a path in lower case gives the browser its current directory in lower case, while a file-watch
+// event names the same directory in its on-disk case. The two must still key alike.
 constexpr const char* kFoldedRoot = "c:/dev/scratch/player/assets";
 constexpr const char* kOnDiskRoot = "C:/Dev/Scratch/Player/Assets";
 
@@ -45,9 +43,8 @@ TEST(AssetPathKey, FoldedRootAndOnDiskRootShareAKey)
               AssetPathKey(std::filesystem::path(kOnDiskRoot)));
 }
 
-// The regression this key exists for: the registry hands the browser a folded
-// root, the watcher delivers an on-disk-case event path, and the grid only
-// refreshes when the two are recognized as parent and child.
+// The grid only refreshes when the browser's directory and the path of a
+// file-watch event are recognized as parent and child.
 TEST(AssetPathKey, OnDiskCaseEventIsDirectChildOfFoldedRoot)
 {
     EXPECT_TRUE(IsDirectChildOfAssetDir(std::filesystem::path(kFoldedRoot),
@@ -117,11 +114,8 @@ TEST(AssetPathKey, DistinctDirectoriesKeepDistinctKeys)
               AssetPathKey(std::filesystem::path("/proj/Assets/Meshes")));
 }
 
-// Unicode full case folding, not ASCII tolower: the registry folds the German
-// sharp s to "ss", so this key must too. This pins agreement with the registry
-// key and nothing further — a non-ASCII project root does not currently reach
-// the browser intact, because RegisterSource folds the root and then creates
-// the folded directory.
+// Unicode full case folding, not ASCII tolower: the registry's key folds the
+// German sharp s to "ss", so this key must too.
 TEST(AssetPathKey, NonAsciiFoldsTheSameWayTheRegistryFoldsIt)
 {
     const std::filesystem::path sharpS(reinterpret_cast<const char8_t*>(u8"C:/Dev/Stra\u00dfe/Assets"));
@@ -138,8 +132,8 @@ TEST(AssetPathKey, MatchesTheRegistryKeyForAnAbsolutePath)
     EXPECT_EQ(AssetPathKey(path), GameEngine::AssetPaths::NormalizeForRegistryKey(path));
 }
 
-// Renaming the folder the grid is showing: the browsed directory is the
-// folded one the registry handed over, the event names the on-disk case.
+// Renaming the folder the grid is showing: the browsed directory can be in
+// other letters than the path of the event.
 TEST(RebaseRenamedAssetDir, FollowsARenameOfTheBrowsedDirectoryItself)
 {
     const std::filesystem::path browsed = std::filesystem::path(kFoldedRoot) / "materials";
@@ -307,9 +301,8 @@ TEST_F(OnDiskFileNameTests, AnExactlyCasedPathIsReturnedUnchanged)
     EXPECT_EQ(OnDiskFileName(m_Dir / "Rock.glsl"), "Rock.glsl");
 }
 
-// The regression: a registry-resolved path arrives case-folded on a case-insensitive
-// filesystem, and titling a tab from it verbatim disagrees with the asset browser's
-// on-disk-cased path for the same file.
+// A tab for a file that a person or a script names in other letters has the title that the
+// asset browser gives the same file.
 TEST_F(OnDiskFileNameTests, ACaseFoldedPathRecoversTheOnDiskCase)
 {
     Write("Rock.glsl");

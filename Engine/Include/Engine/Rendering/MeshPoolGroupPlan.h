@@ -37,18 +37,20 @@ namespace Rendering
 {
 
 // What Route A of the residency gate left out of the map, scoped so a zero can
-// be read. `SkippedNonResident` is a census of the LAST Refresh only — Refresh
-// rebuilds it and runs up to three times per frame (thumbnail seam, HZB
-// occlusion recovery), so a poll that reads it zero cannot tell "never skipped"
-// from "skipped and was rebuilt". The total is monotonic for the process and is
-// what the steady-state criterion is checked against; `Refreshes` scopes both,
-// because Route A does not run at all with draw consolidation off and a zero
-// from a plan that never refreshed says nothing about the gate.
+// be read. `SkippedNonResident` is a census of the LAST walk only — a walk
+// rebuilds it, so a poll that reads it zero cannot tell "never skipped" from
+// "skipped and was rebuilt". The total counts skips over all walks, is
+// monotonic for the process and is what the steady-state criterion is checked
+// against; `Refreshes` scopes both, because Route A runs only when a view
+// schedules its scatter and a zero from a plan that never refreshed says
+// nothing about the gate. `Walks` counts the Refresh calls that walked the
+// registry: a Refresh whose inputs are unchanged keeps the last walk's result.
 struct MeshPoolGroupResidencyStats
 {
     uint32_t SkippedNonResident      = 0;
     uint64_t SkippedNonResidentTotal = 0;
     uint64_t Refreshes               = 0;
+    uint64_t Walks                   = 0;
 };
 
 class MeshPoolGroupPlan
@@ -64,25 +66,19 @@ class MeshPoolGroupPlan
     /// Real group ids are asserted to stay below it.
     static constexpr uint32_t kAbsentGroup = 0xFFFFFFu;
 
-    /// GE_DRAW_CONSOLIDATION: one DrawIndexedIndirectCount per (pipeline,
-    /// pool group) instead of per (pipeline, mesh). Default ON; "0" selects
-    /// the per-bucket path for A/B and fallback: table bytes and the consumer
-    /// command sequence match pre-consolidation exactly, but the scatter PSO
-    /// still differs (10-binding layout, dead mode-0 branch). Read once per
-    /// process.
-    static bool ConsolidationEnabled();
-
-    /// Rebuild the gpuMeshIndex -> groupId map from the registry's live
+    /// Make the gpuMeshIndex -> groupId map current for the registry's live
     /// entries. `meshTableCount` is GPUScene's mesh-table size (the map is
-    /// indexed by gpuMeshIndex). Existing identities keep their ids; new ones
-    /// append. Call on the render thread at declaration time only — consumers
-    /// read the map during pass record (same single-writer frame discipline as
-    /// the scatter range map).
+    /// indexed by gpuMeshIndex). The plan walks the registry only when an input
+    /// changed since its last walk: the registry, its content and residency
+    /// revisions, or `meshTableCount`; otherwise it keeps that walk's result.
+    /// Existing identities keep their ids; new ones append. Call on the render
+    /// thread at declaration time only — consumers read the map during pass
+    /// record (same single-writer frame discipline as the scatter range map).
     void Refresh(const MeshGPURegistry& registry, uint32_t meshTableCount);
 
     /// gpuMeshIndex -> groupId (kAbsentGroup for rows with no live entry).
     /// Empty until the first Refresh. Read by the draw consumers (range-map
-    /// keys); an empty span is the consolidation-OFF signal throughout.
+    /// keys); an empty span means one draw for each mesh.
     std::span<const uint32_t> MeshToGroupSpan() const { return m_MeshToGroup; }
 
     /// gpuMeshIndex -> ordered mesh axis: dense ranks over the live meshes
@@ -112,17 +108,30 @@ class MeshPoolGroupPlan
     /// Distinct identities ever assigned (monotonic).
     uint32_t GroupCount() const { return static_cast<uint32_t>(m_KeyToGroup.size()); }
 
-    /// Distinct groups among live meshes at the last Refresh — the census
+    /// Distinct groups among live meshes at the last walk — the census
     /// number: the per-(pipeline x pool) draw floor's geometry axis.
     uint32_t LiveGroupCount() const { return m_LiveGroupCount; }
 
     /// Route A's half of the residency gate's observability.
     MeshPoolGroupResidencyStats ResidencyStats() const
     {
-        return {m_SkippedNonResident, m_SkippedNonResidentTotal, m_Refreshes};
+        return {m_SkippedNonResident, m_SkippedNonResidentTotal, m_Refreshes, m_Walks};
     }
 
   private:
+    friend struct MeshPoolGroupPlanTestAccess;
+
+    // Every input of a walk. A Refresh with equal inputs keeps the last walk's result. The
+    // registry pointer is null until the first walk, so the first Refresh always walks.
+    struct WalkInputs
+    {
+        const MeshGPURegistry* Registry          = nullptr;
+        uint64_t               ContentRevision   = 0;
+        uint64_t               ResidencyRevision = 0;
+        uint32_t               MeshTableCount    = 0;
+        bool operator==(const WalkInputs&) const = default;
+    };
+
     // Exact geometry-bind identity (no lossy hashing — a collision would merge
     // draws with different bound buffers). Field order mirrors the bind sites:
     // bucket flags, core + optional stream pools, extra UVs, index pool, index
@@ -139,17 +148,22 @@ class MeshPoolGroupPlan
 
     static PoolIdentity MakeIdentity(const MeshGPUEntry& entry);
 
+    // Rebuilds the maps from every registry entry, in the storage of the last walk.
+    void Walk(const MeshGPURegistry& registry, uint32_t meshTableCount);
+
+    WalkInputs m_WalkedInputs;
     FastHashMap<PoolIdentity, uint32_t, PoolIdentityHash> m_KeyToGroup;
     std::vector<uint32_t> m_MeshToGroup;
     std::vector<uint32_t> m_MeshToOrdered;
     std::vector<uint32_t> m_OrderedToGroup;
-    // Refilled by each Refresh: which groups the live census has seen, and the live (groupId, gpuMeshIndex) pairs.
+    // Refilled by each walk: which groups the live census has seen, and the live (groupId, gpuMeshIndex) pairs.
     std::vector<bool> m_SeenGroups;
     std::vector<std::pair<uint32_t, uint32_t>> m_LiveMeshes;
     uint32_t m_LiveGroupCount          = 0;
     uint32_t m_SkippedNonResident      = 0;
     uint64_t m_SkippedNonResidentTotal = 0;
     uint64_t m_Refreshes               = 0;
+    uint64_t m_Walks                   = 0;
 };
 
 } // namespace Rendering

@@ -72,6 +72,20 @@ TEST(CheckboxTests, GetLabelReturnsChildLabelWithCheckboxText)
     EXPECT_EQ(label->GetText(), "Enable bloom");
 }
 
+TEST(CheckboxTests, AnUnchangedTextLeavesTheLayoutClean)
+{
+    Checkbox checkbox;
+    checkbox.SetText("Enable bloom");
+    checkbox.ClearDirty(UIElement::LayoutDirty | UIElement::VisualDirty);
+
+    checkbox.SetText("Enable bloom");
+    EXPECT_FALSE(checkbox.IsDirty(UIElement::LayoutDirty)) << "an unchanged text dirtied the layout";
+
+    checkbox.SetText("Enable shadows");
+    EXPECT_TRUE(checkbox.IsDirty(UIElement::LayoutDirty)) << "control: a changed text must dirty the layout";
+    EXPECT_EQ(checkbox.GetLabel()->GetText(), "Enable shadows");
+}
+
 TEST(ToggleTests, SpaceKeyTogglesValue)
 {
     Toggle toggle;

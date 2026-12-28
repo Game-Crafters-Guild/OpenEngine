@@ -45,21 +45,20 @@ class IrradianceReadbackFeature final : public IRenderFeature
     IrradianceReadbackFeature();
     ~IrradianceReadbackFeature() override;
 
-    // True while no copy has been declared since the feature was created or the device was
-    // rebuilt: the active source declares one on its next frame even when it does not bake.
-    bool NeedsCopyWithoutBake() const { return m_NeedsCopyWithoutBake; }
-
-    // Declares one copy of the cube as it rests, when NeedsCopyWithoutBake and the cube holds a
-    // bake (its last baked digest is not 0). For a source that is not baking this frame.
+    // Declares one copy of the cube as it rests, when no copy was declared since the feature was created or the
+    // device was rebuilt, and the cube holds a bake (its last baked digest is not 0). For a source that is not
+    // baking this frame.
     void DeclareRestingCopy(Rendering::IDevice& device, Rendering::RenderGraph::RGFrame& frame,
                             const ImageBasedLightingFeature& ibl);
 
     // Declares the copy of `irradianceCube`'s texels at the unit world direction `up` into the next
     // ring slot. `cubeSize` is the cube's face width in texels; `bakeDigest` is the sky input digest
-    // the cube was baked for, carried with the slot.
+    // the cube was baked for, carried with the slot. The pass reads the whole cube, whatever the up.
+    // When `due` is false, or no ring slot is free, the pass is idle (RGPassBuilder::Idle) and takes no
+    // slot: a source that declares one graph over many frames keeps it.
     void DeclareCopy(Rendering::IDevice& device, Rendering::RenderGraph::RGFrame& frame,
                      Rendering::RenderGraph::RGTexture irradianceCube, uint32_t cubeSize,
-                     const Mathematics::Vector3& up, uint64_t bakeDigest);
+                     const Mathematics::Vector3& up, uint64_t bakeDigest, bool due);
 
     void OnFrameSubmittedRG(Rendering::RenderGraph::RGFrame& frame,
                             const Rendering::IDevice::GpuSyncToken& token) override;
@@ -84,6 +83,7 @@ class IrradianceReadbackFeature final : public IRenderFeature
     float m_LastLux = 0.0f;
     uint64_t m_LastBakeDigest = 0;
     bool m_HasReading = false;
+    // True while no copy was declared since the feature was created or the device was rebuilt.
     bool m_NeedsCopyWithoutBake = true;
 };
 

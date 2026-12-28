@@ -1,30 +1,34 @@
 #pragma once
 
-#include "Types/StringUtils.h"
+#include "Platform/SystemFonts.h"
 
-#include <span>
+#include <optional>
 #include <string_view>
 
 namespace GameEngine::Platform
 {
 
-// A CSS generic family and the concrete font a platform ships for it.
-struct GenericFontFamily
+// The concrete font a platform ships for each kind of generic family.
+struct GenericFontFaces
 {
-    std::string_view Generic;
-    std::string_view Concrete;
+    std::string_view SansSerif;
+    std::string_view Serif;
+    std::string_view Monospace;
 };
 
-// Maps a CSS generic family (sans-serif, serif, monospace, ...) to the
-// backend's concrete OS font, so the OS lookup gets a real family name rather
-// than a keyword it resolves to an arbitrary default. Other names pass through.
-inline std::string_view MapGenericFontFamily(std::string_view family, std::span<const GenericFontFamily> table)
+// Maps a CSS generic family (FindGenericFontKind) to the backend's concrete OS font, so
+// the OS lookup gets a real family name rather than a keyword it resolves to an arbitrary
+// default. Other names pass through.
+inline std::string_view MapGenericFontFamily(std::string_view family, const GenericFontFaces& faces)
 {
-    const std::string_view key = TrimWhitespaceView(family);
-    for (const GenericFontFamily& entry : table)
+    const std::optional<GenericFontKind> kind = FindGenericFontKind(family);
+    if (!kind)
+        return family;
+    switch (*kind)
     {
-        if (key.size() == entry.Generic.size() && StartsWithIgnoreCase(key, entry.Generic))
-            return entry.Concrete;
+    case GenericFontKind::SansSerif: return faces.SansSerif;
+    case GenericFontKind::Serif:     return faces.Serif;
+    case GenericFontKind::Monospace: return faces.Monospace;
     }
     return family;
 }

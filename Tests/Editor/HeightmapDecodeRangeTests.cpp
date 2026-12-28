@@ -86,14 +86,24 @@ GUID WriteRawFloatHeightmap(const std::filesystem::path& root, const std::string
     return EngineCore::GetInstance().GetAssetManager().ResolveAssetGuid(path);
 }
 
+// The tiled base of the heightmap `guid` after its decode ends: a raw file decodes off the calling thread,
+// so the base is asked for until it decoded or failed, at most 10 s.
+TerrainECS::TiledTerrainBase DecodedBase(TerrainECS::TerrainService& terrain, const GUID& guid)
+{
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!terrain.ResolveHeightmapAsset(guid) && terrain.GetHeightmapDecodeError(guid).empty() &&
+           std::chrono::steady_clock::now() < end)
+        std::this_thread::yield();
+    return terrain.ResolveTiledTerrainBase(Components::TerrainBaseSource::HeightmapAsset, guid);
+}
+
 TEST_F(HeightmapDecodeRangeTests, ATiledHeightmapBaseCarriesTheRangeOfTheDecodedSamples)
 {
     const GUID guid = WriteRawFloatHeightmap(s_Root, "summits.r32", RampSamples());
     ASSERT_FALSE(guid.IsNull());
 
     auto& terrain = TerrainECS::TerrainService::Get();
-    const TerrainECS::TiledTerrainBase base =
-        terrain.ResolveTiledTerrainBase(Components::TerrainBaseSource::HeightmapAsset, guid);
+    const TerrainECS::TiledTerrainBase base = DecodedBase(terrain, guid);
     ASSERT_NE(base.Heightmap, nullptr) << terrain.GetHeightmapDecodeError(guid);
     EXPECT_EQ(base.NormalizedHeightmapRange.Min, 0.0f);
     EXPECT_EQ(base.NormalizedHeightmapRange.Max, 1200.0f);
@@ -115,8 +125,7 @@ TEST_F(HeightmapDecodeRangeTests, ASampleThatIsNotFiniteIsLeftOutOfTheRange)
         const GUID guid = WriteRawFloatHeightmap(s_Root, name, samples);
         ASSERT_FALSE(guid.IsNull());
 
-        const TerrainECS::TiledTerrainBase base =
-            terrain.ResolveTiledTerrainBase(Components::TerrainBaseSource::HeightmapAsset, guid);
+        const TerrainECS::TiledTerrainBase base = DecodedBase(terrain, guid);
         ASSERT_NE(base.Heightmap, nullptr) << terrain.GetHeightmapDecodeError(guid);
         EXPECT_EQ(base.NormalizedHeightmapRange.Min, 0.0f) << "replaced sample = " << notFinite[caseIndex];
         EXPECT_EQ(base.NormalizedHeightmapRange.Max, 1200.0f) << "replaced sample = " << notFinite[caseIndex];

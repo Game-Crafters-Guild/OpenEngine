@@ -1,6 +1,8 @@
 #pragma once
 
+#include <ostream>
 #include <string>
+#include <vector>
 
 namespace GameEngine::ComponentScanner
 {
@@ -12,5 +14,11 @@ struct SourceWarning
     int Line = 0;
     std::string Message;
 };
+
+inline void ReportWarnings(const std::string& file, const std::vector<SourceWarning>& warnings, std::ostream& err)
+{
+    for (const SourceWarning& warning : warnings)
+        err << "warning: " << file << ":" << warning.Line << ": " << warning.Message << "\n";
+}
 
 } // namespace GameEngine::ComponentScanner

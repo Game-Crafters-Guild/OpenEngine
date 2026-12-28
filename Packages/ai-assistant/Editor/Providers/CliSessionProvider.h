@@ -48,6 +48,8 @@ public:
     static constexpr std::string_view kEditorToolsStep = "Editor tools";
     /// The login step's name (CheckLogin).
     static constexpr std::string_view kLoggedInStep = "Logged in";
+    /// The login step's finding when the program reports no login: the only failure that reads Signed out.
+    static constexpr std::string_view kNotLoggedInFinding = "Signed out.";
 
     /// Runs CheckSetup() until it passes once, then spawns the turn; a failed setup ends
     /// the turn Failed and NotReady with the first failed step's finding and the panel's fix. A turn that
@@ -69,12 +71,14 @@ public:
     std::optional<SetupStep> FindSetupProblemWithoutRunning(
         std::span<const std::filesystem::path> pathFolders) const final;
     /// A CheckSetup() passed since the executable was set: a turn starts without a check.
-    bool SetupChecked() const { return m_Ready.load(std::memory_order_acquire); }
+    bool SetupChecked() const final { return m_Ready.load(std::memory_order_acquire); }
     /// The Editor tools step for `node`: Passed when `refusal` is empty, else a Warning with
     /// `refusal` as its fix, since a turn then runs as a conversation only.
     static SetupStep ToolsStep(const std::string& node, std::string refusal);
     /// The Editor tools step before it runs, as SetupPlan() lists a step.
     static SetupStep PlannedToolsStep();
+    /// On Windows, a `.cmd` or `.bat` script, which the editor does not run; false elsewhere. Reads no file.
+    static bool IsCommandScript(std::string_view executable);
 
     /// The sessions the CLI keeps on disk for WorkingDirectory(), read from its own
     /// files (CliSessionFiles); empty without a working directory. Reads files for as
@@ -203,7 +207,7 @@ protected:
     /// The program to pick in the executable field, by its file name on this platform
     /// ("Claude Code's claude.exe" on Windows).
     virtual std::string ProgramToPick() const = 0;
-    /// Where the program comes from ("install it from claude.com/claude-code").
+    /// Where the program comes from ("install Claude Code from claude.com/claude-code").
     virtual std::string InstallSource() const = 0;
     /// The install as a sentence that names the program ("Install Claude Code from claude.com/claude-code").
     virtual std::string InstallProgramText() const = 0;

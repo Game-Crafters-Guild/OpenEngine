@@ -19,7 +19,7 @@ A query takes its origin or its center as a `Mathematics::WorldPosition` (three 
 
 ## The filter
 
-Every query carries a `CollisionFilter`. `layerMask` names the collision layers the query sees, one bit per layer. Bodies on the other layers are passed through as if they were not there, so a ray aimed at the ground goes through the units standing on it. `ignoreSensors` passes through sensors (trigger bodies). Without it a sensor stops a ray like a solid body.
+Every query carries a `CollisionFilter`. `layerMask` names the collision layers the query sees, one bit per layer. Bodies on the other layers are passed through as if they were not there, so a ray aimed at the ground goes through the units standing on it. `ignoreSensors` passes through sensors (trigger bodies). Without it a sensor stops a ray like a solid body. `ignoredBody` passes through one body: set it to the body that asks when the ray starts inside it. A character has no body handle, so `ignoredBody` cannot name one: start the ray of a character outside its capsule.
 
 ```cpp title="The ground under a point, through units and trigger volumes"
 using namespace GameEngine::Physics;
@@ -42,14 +42,21 @@ if (world.RayCast(query, ground))
 
 ## Wake the bodies in a box
 
-A sleeping body does not notice that a collider under it changed. The engine wakes the bodies itself after a terrain edit or a rebuild of a heightfield collider. After game code changes or removes another collider, wake the bodies around it with `ActivateBodiesInAABB`.
+A sleeping body does not notice that the world around it changed. The engine wakes it in these cases:
+
+- The body it sleeps on goes away or is built again: the entity is destroyed or disabled, its `PhysicsBody` is removed, or code calls `DestroyBody`. The next physics step wakes the bodies that sleep in contact with it. A trigger wakes nothing, and neither does a body on a layer that does not collide with the sleeper.
+- `MoveKinematic` moves the body it sleeps on, which is also how a kinematic body follows its `Transform`.
+- A terrain edit or a rebuild of a heightfield collider changes the ground.
+
+`SetBodyTransform` and `SetCharacterPosition` wake no other body. After game code moves a body in this way, call `ActivateBodiesInAABB` for the place that it left. Make the box a few centimeters larger than the body on each side, because a sleeping body can lie that far from it.
 
 ```cpp title="Physics/PhysicsWorld.h"
 void ActivateBodiesInAABB(const WorldBox& worldBox);
 void GetDynamicBodiesInAABB(const WorldBox& worldBox, std::vector<BodyBounds>& outBodies) const;
+WorldBox GetBodyBounds(BodyHandle body) const;
 ```
 
-A `WorldBox` is an axis-aligned box. Its `Center` is a `Mathematics::WorldPosition`, and its `HalfExtents` is the half size on each axis in meters. `ActivateBodiesInAABB` wakes every dynamic and kinematic body whose bounding box meets the box. `GetDynamicBodiesInAABB` gives the dynamic bodies among them, asleep or awake, each with its bounding box as a `WorldBox`. A bounding box that touches a face of the box meets it.
+A `WorldBox` is an axis-aligned box. Its `Center` is a `Mathematics::WorldPosition`, and its `HalfExtents` is the half size on each axis in meters. `ActivateBodiesInAABB` wakes every dynamic and kinematic body whose bounding box meets the box. `GetDynamicBodiesInAABB` gives the dynamic bodies among them, asleep or awake, each with its bounding box as a `WorldBox`. A bounding box that touches a face of the box meets it. `GetBodyBounds` gives the box of one body.
 
 The test is exact at any distance from the world origin. A body whose bounding box ends 5 mm outside the box stays asleep 300 km out, as it does at the origin.
 

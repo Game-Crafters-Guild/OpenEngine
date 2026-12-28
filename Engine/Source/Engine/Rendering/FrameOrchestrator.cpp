@@ -9,12 +9,15 @@
 #include "Engine/Rendering/RenderServices.h"
 #include "Core/CpuProfiler.h"
 #include "Engine/Rendering/IRenderFeature.h"
+#include "Types/PathUtils.h"
 
 #include "Core/DebugMetrics.h"
 #include "Engine/Rendering/Material.h"
 #include "Engine/Rendering/MaterialBinder.h"
 #include "Engine/Rendering/MaterialCompiler.h"
 #include "Engine/Rendering/ShaderGraphMaterial.h"
+#include "Engine/Rendering/GITerrainBlasRings.h"
+#include "Engine/Rendering/GITraceSceneService.h"
 #include "Engine/Rendering/SceneAccelerationStructureService.h"
 #include "Rendering/Geometry/VertexLayoutBuilder.h"
 #include "Rendering/Materials/MaterialBuildService.h"
@@ -136,6 +139,7 @@ void FrameOrchestrator::Shutdown()
         RemovePipelineInstanceForFrame(m_RGStreams.back().first);
     m_GlobalStagesFrame = nullptr;
     m_ActiveBlueprint.reset();
+    m_UndrawnEffects.Clear();
     m_ActiveRenderPipelineAsset.reset(); // drop the cached asset ref (S3)
     m_StandInAsset.reset();
     m_PipelineCompiler.reset();
@@ -154,7 +158,7 @@ void FrameOrchestrator::BeginAppFrame()
     m_Services->m_FrameRG = {}; // RenderGraph frame-local values die with their frame
     // m_ViewFrameRG keeps its entries across frames: ViewFrameRGFor resets an entry of another frame or of an earlier
     // app frame (the epoch below) and FindViewFrameRGFor reads one as absent; the view-released handler erases it.
-    // New app-frame epoch: stage G (skinning/culling/bucketer/union) re-arms,
+    // New app-frame epoch: stage G (skinning/culling/bucketer) re-arms,
     // and every stream slot's DeclaredEpoch stamp goes stale (per-stream
     // repeat guards re-open without touching the slots).
     ++m_WorldFrameEpoch;
@@ -189,7 +193,7 @@ void FrameOrchestrator::SetActiveRenderPipelinePath(const std::filesystem::path&
     m_ActiveRenderPipelineAsset.reset();
     m_BlueprintRefreshNeeded = true;
 
-    Logger::Log::Info("RenderServices: requested active render pipeline '{}'", m_ActiveRenderPipelinePath.generic_string());
+    Logger::Log::Info("RenderServices: requested active render pipeline '{}'", PathToUtf8(m_ActiveRenderPipelinePath));
 }
 
 PipelineResolveResult FrameOrchestrator::ResolveActiveRenderPipelineNow(const std::filesystem::path& relOrAbsPath)
@@ -207,7 +211,7 @@ PipelineResolveResult FrameOrchestrator::ResolveActiveRenderPipelineNow(const st
         m_BlueprintRefreshNeeded = false;
         return {};
     }
-    const std::string pipeline = "render pipeline '" + m_ActiveRenderPipelinePath.generic_string() + "'";
+    const std::string pipeline = "render pipeline '" + PathToUtf8(m_ActiveRenderPipelinePath) + "'";
     PipelineResolveResult result{PipelineResolveFailure::NotInMount, pipeline + " is in no asset mount"};
     if (!m_ActiveRenderPipelineRejection.empty())
     {
@@ -254,7 +258,20 @@ void FrameOrchestrator::SetActiveRenderPipelineBlueprint(Pipeline::RenderPipelin
     m_ActiveBlueprintIsPartial = false;
     m_RequestedFailureReason.clear();
     m_WaitingForNativeModules = false;
+    ListUndrawnEffects();
     UpdatePipelineStandIn({});
+}
+
+void FrameOrchestrator::ListUndrawnEffects()
+{
+    // A pass that waits for the project's scripts can be the one that draws an effect. The other passes draw already.
+    if (m_ActiveBlueprintIsPartial || !m_Services)
+    {
+        m_UndrawnEffects.Clear(m_ActiveBlueprint->pipelineName);
+        return;
+    }
+    const Rendering::IDevice* const device = m_Services->GetDevice();
+    m_UndrawnEffects.List(*m_ActiveBlueprint, device ? &device->GetCapabilities() : nullptr, *m_Services);
 }
 
 void FrameOrchestrator::InstallReloadInvalidator(AssetEventDispatcher& dispatcher)
@@ -522,7 +539,7 @@ void PipelineCompileReport::RecordCompile(const Pipeline::RenderPipelineBlueprin
     // no panel, and the graph should be fixed where it is authored. Once per graph and move.
     if (!Rejected)
     {
-        const std::string graph = SourcePath.generic_string();
+        const std::string graph = PathToUtf8(SourcePath);
         std::vector<std::string>& loggedMoves = m_LoggedFeederMoves[graph];
         std::vector<std::string> moves;
         for (const auto& issue : Issues)
@@ -554,7 +571,7 @@ void PipelineCompileReport::RecordCompile(const Pipeline::RenderPipelineBlueprin
     {
         if (issue.severity == Pipeline::PipelineIssueSeverity::Error)
             Logger::Log::Error("RenderPipeline '{}' was rejected{}: {}",
-                               SourcePath.generic_string(),
+                               PathToUtf8(SourcePath),
                                FallbackCompile ? " as a fallback" : "",
                                IssueSentence(issue));
     }
@@ -693,7 +710,7 @@ void FrameOrchestrator::EnsureActiveRenderPipelineBlueprint(PipelineRefreshMode 
                         if (reportFailures)
                             Logger::Log::Error(
                                 "RenderPipeline '{}' load is suppressed: {}. Keeping current pipeline.",
-                                path.string(),
+                                PathToNativeUtf8(path),
                                 suppressedReason);
                     }
                     loadSuppressed = true;
@@ -839,7 +856,7 @@ void FrameOrchestrator::EnsureActiveRenderPipelineBlueprint(PipelineRefreshMode 
                             m_LastCompileReport.RecordLoadFailure(path, reason);
                             if (reportFailures)
                                 Logger::Log::Error("RenderPipeline '{}' failed to load ({}); keeping current pipeline.",
-                                                   path.string(), reason);
+                                                   PathToNativeUtf8(path), reason);
                         }
                     }
                     else if (rp && !rp->IsLoaded())
@@ -862,7 +879,7 @@ void FrameOrchestrator::EnsureActiveRenderPipelineBlueprint(PipelineRefreshMode 
                             m_LastCompileReport.RecordLoadFailure(path, reason);
                             if (reportFailures)
                                 Logger::Log::Error("RenderPipeline '{}' failed to load ({}); keeping current pipeline.",
-                                                   path.string(), reason);
+                                                   PathToNativeUtf8(path), reason);
                         }
                     }
                 }
@@ -882,7 +899,7 @@ void FrameOrchestrator::EnsureActiveRenderPipelineBlueprint(PipelineRefreshMode 
                 m_ActiveRenderPipelineLastFailureReason = reason;
                 if (reportFailures)
                     Logger::Log::Critical("RenderPipeline '{}' threw during load/compile: {}. Keeping current pipeline.",
-                                          path.string(),
+                                          PathToNativeUtf8(path),
                                           e.what());
             }
         }
@@ -900,7 +917,7 @@ void FrameOrchestrator::EnsureActiveRenderPipelineBlueprint(PipelineRefreshMode 
                 if (reportFailures)
                     Logger::Log::Critical(
                         "RenderPipeline '{}' threw during load/compile (unknown exception). Keeping current pipeline.",
-                        path.string());
+                        PathToNativeUtf8(path));
             }
         }
     }
@@ -938,13 +955,13 @@ void FrameOrchestrator::EnsureActiveRenderPipelineBlueprint(PipelineRefreshMode 
                 if (!m_RequestedFailureReason.empty())
                     Logger::Log::Info("RenderServices: the engine's '{}' stands in for '{}'; a packaged game has no "
                                       "stand-in and draws nothing in its place.",
-                                      kEngineStandInPath, path.generic_string());
+                                      kEngineStandInPath, PathToUtf8(path));
                 // A request that is only not loaded yet gets this.
                 else if (m_ActiveRenderPipelineHash == 0)
                 {
                     Logger::Log::Warning("RenderServices: requested pipeline '{}' not yet available; the engine's "
                                          "'{}' draws until it loads.",
-                                         path.generic_string(), kEngineStandInPath);
+                                         PathToUtf8(path), kEngineStandInPath);
                 }
             }
         }
@@ -962,7 +979,7 @@ void FrameOrchestrator::EnsureActiveRenderPipelineBlueprint(PipelineRefreshMode 
             m_StandInFailureReason = std::move(standInFailure);
             Logger::Log::Error("RenderServices: the engine's render pipeline '{}' cannot stand in for '{}', so "
                                "nothing is drawn: {}",
-                               kEngineStandInPath, path.generic_string(), m_StandInFailureReason);
+                               kEngineStandInPath, PathToUtf8(path), m_StandInFailureReason);
         }
     }
 
@@ -988,6 +1005,7 @@ void FrameOrchestrator::EnsureActiveRenderPipelineBlueprint(PipelineRefreshMode 
         m_ActiveRenderPipelineIsFallback = applyingFallback;
         m_ActiveBlueprintIsRequested = applyingRequested;
         m_ActiveBlueprintIsPartial = applyingRequested && m_WaitingForNativeModules;
+        ListUndrawnEffects();
     }
 
     // A Startup failure publishes no report: nothing stands in, its caller reports the failure, and a
@@ -1027,7 +1045,7 @@ FrameOrchestrator::StandInCompile FrameOrchestrator::CompileEngineStandIn(Pipeli
         const std::filesystem::path relative(kEngineStandInPath);
         // Only the 'editor' mount holds the stand-in, so a project file of the same name never
         // stands in. A packaged game has no such mount and no stand-in.
-        if (am.GetSourceRoot(kAssetSourceAliasEditor).empty())
+        if (!am.IsSourceMounted(kAssetSourceAliasEditor))
         {
             failure = "A packaged game has no stand-in pipeline.";
             return StandInCompile::NoStandIn;
@@ -1037,7 +1055,7 @@ FrameOrchestrator::StandInCompile FrameOrchestrator::CompileEngineStandIn(Pipeli
         if (absolute.empty() || !std::filesystem::is_regular_file(absolute, ec))
         {
             failure = "The engine's pipeline file is missing (" +
-                      (absolute.empty() ? relative.generic_string() : absolute.generic_string()) + ").";
+                      (absolute.empty() ? PathToUtf8(relative) : PathToUtf8(absolute)) + ").";
             return StandInCompile::Failed;
         }
         GameEngine::GUID guid = am.ResolveAssetGuid(relative, kAssetSourceAliasEditor);
@@ -1045,7 +1063,7 @@ FrameOrchestrator::StandInCompile FrameOrchestrator::CompileEngineStandIn(Pipeli
             guid = am.GetRegistry().GetAssetGUID(absolute);
         if (guid.IsNull())
         {
-            failure = "The asset registry has no entry for the engine's pipeline (" + absolute.generic_string() + ").";
+            failure = "The asset registry has no entry for the engine's pipeline (" + PathToUtf8(absolute) + ").";
             return StandInCompile::Failed;
         }
         if (guid == m_ActiveRenderPipelineLastResolvedGuid)
@@ -1060,7 +1078,7 @@ FrameOrchestrator::StandInCompile FrameOrchestrator::CompileEngineStandIn(Pipeli
         auto pipeline = std::dynamic_pointer_cast<GameEngine::RenderPipelineAsset>(request.Instance);
         if (!pipeline || !pipeline->IsLoaded())
         {
-            failure = "The engine's pipeline file could not be loaded or parsed (" + absolute.generic_string() + ").";
+            failure = "The engine's pipeline file could not be loaded or parsed (" + PathToUtf8(absolute) + ").";
             return StandInCompile::Failed;
         }
         m_StandInAsset = pipeline;
@@ -1124,7 +1142,7 @@ void FrameOrchestrator::UpdatePipelineStandIn(const std::filesystem::path& reque
     if (next.WaitingForModules)
     {
         Logger::Log::Info("RenderPipeline '{}' waits for the project's scripts to build: {}",
-                          next.RequestedPath.generic_string(), next.Reason);
+                          PathToUtf8(next.RequestedPath), next.Reason);
     }
     m_PipelineStandIn = std::move(next);
 }
@@ -1230,13 +1248,15 @@ void FrameOrchestrator::BuildFrameGraph(Rendering::RenderGraph::RGFrame& frame,
         // 0. CPU draw-list build + GPUScene upload — same guards as the old
         //    spine above, shared semantics.
         GE_CPU_PROFILE_SCOPE("RenderServices.BuildFrameGraphRG.GlobalStages");
+        // Both hosts call this after the device's BeginFrame, which waits for the frame
+        // framesInFlight back, so no frame that can read a retired bindless element is still running.
+        m_Services->Textures().RetireBindlessParks();
         if (params.BuildWorldDrawListsIfReady)
         {
             const uint64_t frameIdx = m_Services->GetGPUScene() ? static_cast<uint64_t>(m_Services->GetGPUScene()->GetFrameIndex()) : 0ull;
             const bool extractionBeganThisFrame = (m_Services->m_WorldBeginFrameIndex == frameIdx);
             const bool hasSubmissions = (m_Services->m_WorldSubmissionCountThisFrame.load(std::memory_order_relaxed) > 0u);
-            const bool alreadyBuilt = (m_Services->m_WorldDrawListsBuiltFrameIndex == frameIdx);
-            if (!alreadyBuilt && extractionBeganThisFrame && hasSubmissions)
+            if (!m_Services->AreWorldDrawListsBuilt() && extractionBeganThisFrame && hasSubmissions)
                 m_Services->BuildWorldBatchKeys();
         }
         if (m_Services->GetGPUScene() && m_Services->GetGPUScene()->IsDirty())
@@ -1254,6 +1274,18 @@ void FrameOrchestrator::BuildFrameGraph(Rendering::RenderGraph::RGFrame& frame,
         }
         {
             GE_CPU_PROFILE_SCOPE("RenderServices.BuildFrameGraphRG.Culling");
+            if (m_PipelineCompiler && m_PipelineNodeRegistry)
+            {
+                const bool blueprintChanging =
+                    (m_ActiveRenderPipelineAsset &&
+                     m_ActiveRenderPipelineAsset->GetSourceHash() != m_ActiveRenderPipelineSourceHash) ||
+                    (m_WaitingForNativeModules && !NativeModulesPending()) ||
+                    m_BlueprintRefreshNeeded || m_ActiveRenderPipelineIsFallback ||
+                    !slot->Instance || slot->AppliedBlueprintGen != m_ActiveBlueprintGen;
+                if (blueprintChanging)
+                    if (auto* shadowFeature = m_Services->GetFeature<ShadowMapRenderFeature>())
+                        shadowFeature->RequireCascadeCullNextFrame();
+            }
             m_Services->ScheduleViewCullingDispatches(frame, params.DeltaTime);
         }
         // A2 STEP-0 bucketer bracket: the call-site wrap captures every internal
@@ -1271,7 +1303,27 @@ void FrameOrchestrator::BuildFrameGraph(Rendering::RenderGraph::RGFrame& frame,
         // consumer (the RT shadow mask below, DDGI in the pipeline declare),
         // whether or not any consumer is active this frame.
         if (m_Services->m_SceneAS)
+        {
             m_Services->m_SceneAS->BeginFrame();
+            auto* giTraceScene = m_Services->GetFeature<GITraceSceneService>();
+            if (giTraceScene &&
+                (giTraceScene->HasAnyClaimedViewpoint() || giTraceScene->HasPendingRetiredBuffers()))
+            {
+                giTraceScene->BeginFrame();
+            }
+            if (auto* giTerrainBlas = m_Services->GetFeature<GITerrainBlasRings>())
+            {
+                if (giTraceScene)
+                    giTraceScene->SetTerrainBlasRings(giTerrainBlas);
+                if (giTerrainBlas->HasPublishedTerrainSource() || giTerrainBlas->IsClaimed() ||
+                    giTerrainBlas->HasPendingRetiredBuffers())
+                {
+                    giTerrainBlas->TickPublished(frame);
+                }
+            }
+            // Schedule after both static-pool and terrain BLAS ticks so one pass records the shared compaction queue.
+            m_Services->m_SceneAS->ScheduleCompaction(frame);
+        }
         // RT shadow-mask lane (DirectionalShadowMode::RayTraced, default
         // Cascades — no-op on the shipping path). Owner spine, once per app
         // frame, after the GPUScene flush above so the instance mirror matches
@@ -1325,13 +1377,8 @@ void FrameOrchestrator::BuildFrameGraph(Rendering::RenderGraph::RGFrame& frame,
         if (m_Services->GetDrawStreamBuilder() && ownerScheduledBucketer)
         {
             if (const auto sentinel = m_Services->GetDrawStreamBuilder()->GetSentinelBuffer(); sentinel.IsValid())
-                values.DrawStreamOrdering =
-                    frame.ImportExternalBuffer("DrawStream.Ordering", sentinel);
+                values.DrawStreamOrdering = frame.ImportOrderingProxy("DrawStream.Ordering", sentinel);
         }
-        // RuntimeVisible deliberately stays empty for non-owners (8a):
-        // ImportRuntimeVisible mutates the owner-frame value the aggregate's
-        // dedup re-import depends on, and the field is write-only outside
-        // skinning (Phase6 gate default OFF).
         slot->Values = values;
         // The declare-scope cursor the per-view pass arms read (world/
         // prepass/cascade/area + overlays, all guarded Frame == &frame).
@@ -1387,20 +1434,6 @@ void FrameOrchestrator::BuildFrameGraph(Rendering::RenderGraph::RGFrame& frame,
                 !m_ShaderPkgCacheClosed.load(std::memory_order_relaxed))
                 ClosePreLoadedShaderPackages();
         }
-    }
-
-    // 5-6. Visibility epilogue, OWNER FRAME ONLY (the union/aggregate
-    //      declarations consume the owner's frame-local visibility value;
-    //      GPUCulling's m_FrameRGOwner bails are defense-in-depth behind
-    //      this gate). Kept at the spine tail so the owner's declaration
-    //      order is exactly the pre-8a order: union after every per-view
-    //      culling pass (RAW on the visibility slices); aggregate's Write
-    //      AFTER skinning's declared Read (the WAR pin).
-    if (globalStagesThisCall && m_Services->GetGPUCullingPipeline() && m_Services->GetGPUScene())
-    {
-        GE_CPU_PROFILE_SCOPE("RenderServices.BuildFrameGraphRG.VisibilityEpilogue");
-        m_Services->GetGPUCullingPipeline()->ScheduleVisibilityUnion(frame, m_Services->GetGPUScene());
-        m_Services->GetGPUCullingPipeline()->ScheduleRuntimeVisibilityAggregate(frame, m_Services->GetGPUScene());
     }
 
     // 7. Output policy: mark each active view's FinalColor as an external
@@ -1491,12 +1524,13 @@ const Pipeline::RenderPipelineNodeRegistry* FrameOrchestrator::GetPipelineNodeRe
 }
 
 bool FrameOrchestrator::RegisterPipelineNodeType(const std::string& type,
-                                               std::function<std::unique_ptr<Pipeline::IRenderPipelineNode>()> factory,
-                                               bool perView)
+                                                 std::function<std::unique_ptr<Pipeline::IRenderPipelineNode>()> factory,
+                                                 bool perView, Pipeline::RenderPipelineProgramKind programKind)
 {
     if (!m_PipelineNodeRegistry)
         return false;
-    const bool registered = m_PipelineNodeRegistry->Register(type, std::move(factory), perView);
+    const bool registered = m_PipelineNodeRegistry->Register(type, std::move(factory), perView, /*resourceFields*/ {},
+                                                             /*feedsDepthPrepass*/ false, programKind);
     if (registered && !m_ActiveBlueprintPinned &&
         (m_ActiveRenderPipelineLastCompileHadErrors || m_ActiveBlueprintIsPartial))
     {
@@ -1537,8 +1571,8 @@ void FrameOrchestrator::ReconcileModuleNodeRegistrations(std::string_view module
     for (Rendering::RenderGraph::RGFrame* frame : liveFrames)
         RemovePipelineInstanceForFrame(frame);
     if (!liveFrames.empty())
-        Logger::Log::Info("[RenderPipeline] Module '{}' reload reconcile: {} live pipeline instance(s) "
-                          "torn down for rebuild from the newest factories",
+        Logger::Log::Info("[RenderPipeline] The node types of module '{}' changed: {} live pipeline instance(s) "
+                          "torn down, to be built again from the node types that are registered now",
                           moduleId, liveFrames.size());
 }
 

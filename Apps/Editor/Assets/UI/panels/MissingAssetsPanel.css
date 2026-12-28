@@ -96,6 +96,24 @@
     overflow: hidden;
 }
 
+/* The heading of the second list: the assets that are used only because of their path. */
+.missing-assets-section {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 14px 12px 6px 12px;
+    width: 100%;
+    border-top-width: 1px;
+    border-top-color: var(--ui_color_border);
+}
+
+.missing-assets-hint {
+    width: 100%;
+    font-size: var(--ui_font_size_list);
+    color: var(--ui_color_text_secondary);
+    white-space: normal;
+}
+
 .missing-assets-row-guid {
     font-size: var(--ui_font_size_list);
     color: var(--ui_color_text_disabled);

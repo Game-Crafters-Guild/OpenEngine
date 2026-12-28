@@ -76,6 +76,34 @@ class DescriptorWriter
         m_Writes.PushBack(w);
         return *this;
     }
+    DescriptorWriter& AddCombinedImageSampler(uint32_t binding, TextureViewHandle view, SamplerHandle samp)
+    {
+        PendingWrite w{};
+        w.Type = DescriptorType::CombinedImageSampler;
+        w.Binding = binding;
+        w.TextureView = view;
+        w.Sampler = samp;
+        m_Writes.PushBack(w);
+        return *this;
+    }
+    DescriptorWriter& AddStorageImage(uint32_t binding, TextureHandle tex)
+    {
+        PendingWrite w{};
+        w.Type = DescriptorType::StorageImage;
+        w.Binding = binding;
+        w.Texture = tex;
+        m_Writes.PushBack(w);
+        return *this;
+    }
+    DescriptorWriter& AddStorageImage(uint32_t binding, TextureViewHandle view)
+    {
+        PendingWrite w{};
+        w.Type = DescriptorType::StorageImage;
+        w.Binding = binding;
+        w.TextureView = view;
+        m_Writes.PushBack(w);
+        return *this;
+    }
 
     DescriptorWriter& AddAccelerationStructure(uint32_t binding, TlasSlotHandle tlas)
     {
@@ -168,11 +196,14 @@ class DescriptorWriter
         size_t Offset = 0;
         size_t Size = 0;
         TextureHandle Texture{};
+        // A view write when valid, else Texture is written.
+        TextureViewHandle TextureView{};
         SamplerHandle Sampler{};
         TlasSlotHandle AccelerationStructure{};
     };
-    // A pass writer adds about two writes; a larger one moves to the heap once.
-    static constexpr size_t kInlineWrites = 8;
+    // The largest pass set takes 23 writes (the DDGI hardware trace), so every pass writer stays inline.
+    // A writer with more writes requests memory once for each writer.
+    static constexpr size_t kInlineWrites = 32;
 
     void AddList(DescriptorSetUpdate&& u)
     {
@@ -216,13 +247,19 @@ class DescriptorWriter
             m_Device->UpdateSamplerBinding(m_Set, w.Binding, w.Sampler, w.ArrayElement);
             return;
         case DescriptorType::CombinedImageSampler:
-            m_Device->UpdateCombinedImageSamplerBinding(m_Set, w.Binding, w.Texture, w.Sampler, w.ArrayElement);
+            if (w.TextureView.IsValid())
+                m_Device->UpdateCombinedImageSamplerBinding(m_Set, w.Binding, w.TextureView, w.Sampler, w.ArrayElement);
+            else
+                m_Device->UpdateCombinedImageSamplerBinding(m_Set, w.Binding, w.Texture, w.Sampler, w.ArrayElement);
             return;
         case DescriptorType::AccelerationStructure:
             m_Device->UpdateAccelerationStructureBinding(m_Set, w.Binding, w.AccelerationStructure);
             return;
         case DescriptorType::StorageImage:
-            assert(false && "DescriptorWriter has no single storage image write");
+            if (w.TextureView.IsValid())
+                m_Device->UpdateStorageImageBinding(m_Set, w.Binding, w.TextureView, w.ArrayElement);
+            else
+                m_Device->UpdateStorageImageBinding(m_Set, w.Binding, w.Texture, w.ArrayElement);
             return;
         }
     }

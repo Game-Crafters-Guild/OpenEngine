@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
 #include <deque>
 #include <optional>
 
@@ -8,12 +9,21 @@ namespace GameEngine
 {
 /// The progress bar of one scene load, from the tracker's estimate of the seconds until ready
 /// to show. Before ready, the bar never goes down and never rises more than kSpeedLimit in any
-/// kSpeedWindow. It is 1 from the frame the load is ready. The loader keeps one per load. Main thread.
+/// kSpeedWindow, and it stops at kMostWhileReading until the scene is in the world. It is 1 from the
+/// frame the load is ready. The loader keeps one per load. Main thread.
 class SceneLoadProgress
 {
   public:
     using Clock = std::chrono::steady_clock;
 
+    enum class Stage : uint8_t
+    {
+        Reading, // the scene is not in the world: the estimate does not know the work of its entities
+        Resolving,
+        Ready
+    };
+
+    static constexpr double kMostWhileReading = 0.10;
     static constexpr double kSpeedLimit = 0.10;
     static constexpr Clock::duration kSpeedWindow = std::chrono::milliseconds(250);
     /// The bar shows once the load has run kBarDelay and its estimated total is kBarMinTotal or more.
@@ -22,9 +32,9 @@ class SceneLoadProgress
 
     explicit SceneLoadProgress(Clock::time_point start);
 
-    /// Once per frame. `secondsRemaining` is the tracker's estimate. The first call with `ready`
+    /// Once per frame. `secondsRemaining` is the tracker's estimate. The first call with Stage::Ready
     /// sets the bar to 1, and the calls after it change nothing.
-    void Update(Clock::time_point now, double secondsRemaining, bool ready);
+    void Update(Clock::time_point now, double secondsRemaining, Stage stage);
 
     double Progress() const { return m_Progress; }
     /// True from the frame the bar shows (kBarDelay and kBarMinTotal), and it stays true. Only

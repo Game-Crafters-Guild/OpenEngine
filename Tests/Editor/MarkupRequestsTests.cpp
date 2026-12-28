@@ -30,6 +30,7 @@
 #include "TerrainECS/TerrainService.h"
 #include "UndoRedo/DeleteEntitiesCommand.h"
 #include "UndoRedo/UndoRedoService.h"
+#include "UndoStepAt.h"
 
 #include <gtest/gtest.h>
 
@@ -276,7 +277,7 @@ TEST_F(MarkupRequestsTest, UpdateIsOneUndoStep)
                                                     {"tags", {"Water"}}});
     ASSERT_FALSE(IsRefusal(row)) << row.dump();
     ASSERT_EQ(Undo.GetUndoCount(), steps + 1);
-    EXPECT_STREQ(Undo.GetUndoNameAt(Undo.GetUndoCount() - 1), "Update Mark-up");
+    EXPECT_STREQ(NewestUndoStep(Undo).GetName(), "Update Mark-up");
 
     Undo.Undo();
     const MarkupECS::MarkupNotes* notes = MarkupService::Get().FindNotes(World, lake);
@@ -493,6 +494,20 @@ TEST_F(MarkupRequestsTest, AVolumeConverted300KmOutStoresTheExactPointsTheReques
     }
 }
 
+// A recipe that follows a region's spline reads the splines' edit count first: a new outline moves it.
+TEST_F(MarkupRequestsTest, ANewOutlineOfARegionCountsAsAnEditOfItsSpline)
+{
+    const json outline = json::array({json::array({0.0, 0.0}), json::array({30.0, 0.0}), json::array({15.0, 20.0})});
+    const json region = Editor::CreateMarkup(Context, {{"title", "Field"}, {"kind", "region"}, {"outline", outline}});
+    ASSERT_FALSE(IsRefusal(region)) << region.dump();
+
+    const uint64 edits = SplineECS::SplineService::Get().GetEditEpoch();
+    const json wider = json::array({json::array({0.0, 0.0}), json::array({40.0, 0.0}), json::array({15.0, 20.0})});
+    const json changed = Editor::UpdateMarkup(Context, {{"entityId", region["entityId"]}, {"outline", wider}});
+    ASSERT_FALSE(IsRefusal(changed)) << changed.dump();
+    EXPECT_GT(SplineECS::SplineService::Get().GetEditEpoch(), edits);
+}
+
 // 300 km out markup_get gives a path's points and a region's knots where they stand, within 0.1 mm: the knots
 // read in the frame of the mark-up's anchor (PathFrameKnots, MarkupPlacementFrame).
 TEST_F(MarkupRequestsTest, MarkupsRead300KmOutGiveTheirKnotsWhereTheyStand)
@@ -702,6 +717,26 @@ std::vector<bool> InsideAnswers(const json& answer)
 }
 
 } // namespace
+
+// A stored title holds 63 bytes and ends at the end of a character.
+TEST_F(MarkupRequestsTest, ALongTitleIsCutBetweenCharacters)
+{
+    const std::string accented = "\xC3\xA9"; // e with an acute accent
+    const std::string longest(62, 'F');
+    const std::string lake = Create((longest + accented).c_str());
+    EXPECT_EQ(World.GetComponent<Components::Name>(HandleOf(lake))->View(), longest);
+    const json answer = Editor::UpdateMarkup(Context, {{"entityId", lake}, {"title", "G" + longest.substr(1) + accented}});
+    ASSERT_FALSE(IsRefusal(answer)) << answer.dump();
+    EXPECT_EQ(World.GetComponent<Components::Name>(HandleOf(lake))->View(), "G" + longest.substr(1));
+
+    const json region = Editor::CreateMarkup(Context, {{"title", longest.substr(0, 50) + accented + "Forest"},
+                                                       {"kind", "region"},
+                                                       {"outline", Square(0.0f, 0.0f, 200.0f)},
+                                                       {"exclusions", json::array({Square(80.0f, 80.0f, 40.0f)})}});
+    ASSERT_EQ(region["exclusionIds"].size(), 1u) << region.dump();
+    EXPECT_EQ(World.GetComponent<Components::Name>(HandleOf(region["exclusionIds"][0]))->View(),
+              longest.substr(0, 50) + " exclusion 1");
+}
 
 // The agent's forest with a clearing and the lake cut out, as one undo step: the region is a
 // closed linear spline over the outline, the clearing an Exclude region parented under it,
@@ -1062,7 +1097,7 @@ TEST_F(MarkupRequestsTest, ARegionUpdateIsOneUndoStepAndRedoKeepsItsMembers)
                   {"members", json::array({json{{"entityId", well}, {"mode", "exclude"}}})}});
     ASSERT_FALSE(IsRefusal(converted)) << converted.dump();
     ASSERT_EQ(Undo.GetUndoCount(), steps + 1);
-    EXPECT_STREQ(Undo.GetUndoNameAt(Undo.GetUndoCount() - 1), "Update Mark-up");
+    EXPECT_STREQ(NewestUndoStep(Undo).GetName(), "Update Mark-up");
 
     Undo.Undo();
     EXPECT_EQ(World.GetComponent<Components::MarkupRegion>(entity), nullptr);

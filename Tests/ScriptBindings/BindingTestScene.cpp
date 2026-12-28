@@ -1,16 +1,21 @@
 // A physics scene for the managed binding tests (Managed/BindingTests), which call the generated
 // Physics binding through the real GameEngine.Native in a dotnet test host. That host has no frame
 // loop and no scene file, so these exports build what play mode would: box bodies whose user data is
-// their entity, entities with a PhysicsBody that names them, and the steps. Close does what leaving
+// their entity, entities with a PhysicsBody that names them, a character, and the steps. Close does what leaving
 // play mode does to physics: it shuts the physics world down. LoadRenderLayerNames reads a project's
 // render layer names, as the editor's project open does. The navigation exports make a surface entity
 // and read back what the generated Navigation calls asked of it, bake a grid surface over level ground,
 // place an agent on it and run the frames that solve its path. RetireEntitySlots gives out and takes
-// back slots, so the next entity has a high index and a later version. DispatchTimelineMethod delivers
+// back slots, so the next entity has a high index and a later version. DeriveHierarchyState runs the pass that finds
+// the entities under one that is off. DispatchTimelineMethod delivers
 // a timeline method event, as a playing timeline does. The AI exports add AI entities that run two
 // state-tree programs with fixed GUIDs or a program that a test compiles, read an input and its C# twin, run
 // the AI ticks of the scene world, give a native command that destroys an entity at once, run the AI of a world of
-// its own, and register and retire a native command as the load of a C++ module does.
+// its own, and register and retire a native command as the load of a C++ module does. MountPackedFile mounts a
+// packed file of one or more files at the asset root, as an exported game mounts its content. RegisterPackage
+// registers a package's folder by its alias.
+#include "BindingTestExports.h"
+
 #include "AIECS/AiRegistry.h"
 #include "AIECS/AiScriptTask/AiScriptArgumentBytes.h"
 #include "AIECS/AiSignal.h"
@@ -23,7 +28,15 @@
 #include "AIECS/Components/AiCells/AiCellsSmall.h"
 #include "AIECS/Components/AiEntityParameters.h"
 #include "AssetCore/GUID.h"
+#include "Assets/AudioAsset.h"
+#include "Audio/AudioSystem.h"
+#include "AudioOutputProbe.h"
+#include "AudioTestTone.h"
+#include "Assets/AssetManager.h"
 #include "Core/Engine.h"
+#include "FileSystem/Content/ContentArchiveWriter.h"
+#include "FileSystem/Content/ContentSources.h"
+#include "ECS/DisabledInHierarchySystem.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/ModuleRegistration.h"
 #include "ECS/SimulationClock.h"
@@ -34,9 +47,11 @@
 #include "Engine/Settings/PlayerSettingsHost.h"
 #include "Input/InputSystem.h"
 #include "Physics/PhysicsWorld.h"
+#include "PhysicsECS/Components/CharacterController.h"
 #include "PhysicsECS/Components/PhysicsBody.h"
 #include "PhysicsECS/PhysicsEntityEventCallbacks.h"
 #include "PhysicsECS/PhysicsWorldService.h"
+#include "PhysicsECS/Systems/CharacterControllerSystem.h"
 #include "Components/Transform.h"
 #include "Components/Navigation/NavigationAgent.h"
 #include "Components/Navigation/NavigationSurface.h"
@@ -49,6 +64,7 @@
 #include "Scripting/ScriptingABI.h"
 #include "Types/FlatMap.h"
 #include "Types/PathUtils.h"
+#include "Types/StringUtils.h"
 
 #include <algorithm>
 #include <chrono>
@@ -65,23 +81,11 @@
 #include <utility>
 #include <vector>
 
-#if defined(_WIN32)
-#define GE_TEST_SCENE_EXPORT extern "C" __declspec(dllexport)
-#else
-#define GE_TEST_SCENE_EXPORT extern "C" __attribute__((visibility("default")))
-#endif
-
 using namespace GameEngine;
+using GameEngine::BindingTests::SceneWorld;
 
 namespace
 {
-
-// The scene world: the engine's primary world, which the generated Physics thunks read.
-ECS::World* SceneWorld()
-{
-    EngineCore& engine = EngineCore::GetInstance();
-    return engine.IsInitialized() ? engine.EnsurePrimaryWorld() : nullptr;
-}
 
 // The longest time a grid bake of the scene can take before the bake export reports a failure.
 constexpr std::chrono::seconds kBakeTimeout{10};
@@ -140,6 +144,33 @@ GE_TEST_SCENE_EXPORT int GE_TestScene_AddBox(float x, float y, float z, float ha
     return 0;
 }
 
+/// Adds a character with the dynamic motor at (x, y, z), with its entity in the scene world, and makes its
+/// character as the controller system does in play mode. 0 on success.
+GE_TEST_SCENE_EXPORT int GE_TestScene_AddCharacter(float x, float y, float z, GE_ECS_Entity* outEntity)
+{
+    ECS::World* world = SceneWorld();
+    if (world == nullptr || PhysicsECS::PhysicsWorldService::TryGet() == nullptr || outEntity == nullptr)
+        return -1;
+
+    const ECS::EntityHandle entity = world->CreateEntity();
+    Components::Transform transform{};
+    transform.Position = Mathematics::WorldPosition{x, y, z};
+    world->AddComponentImmediate(entity, transform);
+    Components::WorldTransform worldTransform{};
+    worldTransform.Position = transform.Position;
+    world->AddComponentImmediate(entity, worldTransform);
+    Components::CharacterController controller{};
+    controller.motor = Physics::CharacterMotor::Dynamic;
+    world->AddComponentImmediate(entity, controller);
+
+    PhysicsECS::CharacterControllerSystem characters;
+    characters.Update(*world, 1.0f / 60.0f);
+    if (!world->GetComponent<Components::CharacterController>(entity)->initialized)
+        return -1;
+    *outEntity = static_cast<GE_ECS_Entity>(entity.Bits());
+    return 0;
+}
+
 /// Creates `count` entities in the scene world and destroys them in the order of creation. The free list is a stack,
 /// so the next entity takes the slot with the highest index, at version 2. 0 on success.
 GE_TEST_SCENE_EXPORT int GE_TestScene_RetireEntitySlots(uint32_t count)
@@ -154,6 +185,49 @@ GE_TEST_SCENE_EXPORT int GE_TestScene_RetireEntitySlots(uint32_t count)
     return 0;
 }
 
+/// Writes a packed file at `archivePath` (UTF-8) that holds `size` bytes at each path of `entries` (UTF-8 paths under
+/// the asset root, separated by '\n'), and mounts it alone at the asset root, as an exported game mounts its content.
+/// A null `archivePath` unmounts. 0 on success, -1 before the engine runs or when the write or the mount fails.
+GE_TEST_SCENE_EXPORT int GE_TestScene_MountPackedFile(const char* archivePath, const char* entries,
+                                                      const uint8_t* bytes, int32_t size)
+{
+    if (archivePath == nullptr)
+    {
+        FileSystem::MountContent({});
+        return 0;
+    }
+    AssetManager* assetManager = EngineCore::GetInstance().TryGetAssetManager();
+    if (assetManager == nullptr || entries == nullptr || size < 0 || (bytes == nullptr && size > 0))
+        return -1;
+    FileSystem::ContentArchiveWriter writer;
+    const std::string_view paths = entries;
+    for (const std::string_view entry : Split(paths, '\n'))
+        writer.Add(std::string(entry), {std::vector<std::uint8_t>(bytes, bytes + size)});
+    std::string error;
+    const std::filesystem::path archive = PathFromUtf8(archivePath);
+    FileSystem::ContentSources sources;
+    if (!writer.Write(archive, error) || !sources.AddArchive(archive, assetManager->GetAssetRoot(), error))
+        return -1;
+    FileSystem::MountContent(std::move(sources));
+    return 0;
+}
+
+/// Registers the folder `root` (UTF-8) as a package of the alias `alias`, as the editor registers a project's
+/// package; a null `root` begins to retire the package. 0 on success, -1 before the engine runs or on a refusal.
+GE_TEST_SCENE_EXPORT int GE_TestScene_RegisterPackage(const char* alias, const char* root)
+{
+    AssetManager* assetManager = EngineCore::GetInstance().TryGetAssetManager();
+    if (assetManager == nullptr || alias == nullptr)
+        return -1;
+    if (root == nullptr)
+        return assetManager->BeginUnregisterSource(alias) ? 0 : -1;
+    AssetSourceDesc source;
+    source.Alias = alias;
+    source.Root = PathFromUtf8(root);
+    source.RequiresScan = false;
+    return assetManager->RegisterSource(source) ? 0 : -1;
+}
+
 /// Delivers one timeline method event named `methodName` (UTF-8) for `entity`, as a playing timeline does, to the
 /// managed listener and the native callbacks. 0 on success.
 GE_TEST_SCENE_EXPORT int GE_TestScene_DispatchTimelineMethod(GE_ECS_Entity entity, const char* methodName)
@@ -164,6 +238,17 @@ GE_TEST_SCENE_EXPORT int GE_TestScene_DispatchTimelineMethod(GE_ECS_Entity entit
     Animation::TimelineMethodEvent event{};
     event.MethodName = methodName;
     Engine::Renderer::DispatchTimelineMethodEvents(*world, ECS::EntityHandle::FromBits(entity), {event});
+    return 0;
+}
+
+/// Runs the frame's hierarchy pass on the scene world: each entity under one that is off is then off in the hierarchy.
+/// 0 on success.
+GE_TEST_SCENE_EXPORT int GE_TestScene_DeriveHierarchyState()
+{
+    ECS::World* world = SceneWorld();
+    if (world == nullptr)
+        return -1;
+    ECS::DisabledInHierarchySystem{}.Update(*world, 0.0f);
     return 0;
 }
 
@@ -960,4 +1045,127 @@ GE_TEST_SCENE_EXPORT int GE_TestScene_RegisterAiModuleCommand(const char* comman
 GE_TEST_SCENE_EXPORT int GE_TestScene_RetireAiModule()
 {
     return AIECS::AiRegistry::Get().RetireModuleLoad(kAiTestModule, 1) ? 0 : -1;
+}
+
+namespace
+{
+
+constexpr std::uint16_t kAudioBusCount = 6u;
+constexpr std::chrono::seconds kAudioBlockTimeout{3};
+constexpr float kAudioMeterReleaseDt = 1.0f;
+
+Audio::AudioSystem* ReadyAudioSystem()
+{
+    EngineCore& engine = EngineCore::GetInstance();
+    if (!engine.IsInitialized())
+        return nullptr;
+    Audio::AudioSystem* audio = engine.GetAudioSystem();
+    return (audio != nullptr && audio->IsInitialized()) ? audio : nullptr;
+}
+
+} // namespace
+
+/// Stops all active voices, restores unity bus volumes, clears master and script mute, and places listener 0 at the origin.
+/// 0 on success, -1 when the audio system is unavailable.
+GE_TEST_SCENE_EXPORT int GE_TestScene_ResetAudio()
+{
+    Audio::AudioSystem* audio = ReadyAudioSystem();
+    if (audio == nullptr)
+        return -1;
+    audio->SetOutputCaptureCallback(nullptr);
+    audio->StopAllVoices();
+    for (std::uint16_t busIndex = 0; busIndex < kAudioBusCount; ++busIndex)
+        audio->SetBusVolume(busIndex, 1.0f);
+    audio->SetMasterMuted(false);
+    audio->SetScriptMuted(false);
+    audio->SetListener(0, 0, Audio::ListenerState{});
+    audio->Update(kAudioMeterReleaseDt);
+    return 0;
+}
+
+/// Synthesizes an in-memory 16-bit 8 kHz WAV tone and caches it in AudioSystem under `guidText`. 0 on success.
+GE_TEST_SCENE_EXPORT int GE_TestScene_RegisterAudioTestTone(const char* guidText, std::uint32_t frameCount)
+{
+    Audio::AudioSystem* audio = ReadyAudioSystem();
+    if (audio == nullptr || guidText == nullptr || frameCount == 0u)
+        return -1;
+    const GUID clipGuid(guidText);
+    if (clipGuid.IsNull())
+        return -1;
+    auto asset = std::make_shared<AudioAsset>(clipGuid, std::filesystem::path("binding-test-tone.wav"));
+    if (!asset->LoadFromData(AudioTestSupport::MakeTestToneWav(frameCount)))
+        return -1;
+    return audio->ResolveClip(*asset).IsValid() ? 0 : -1;
+}
+
+/// Moves listener 0 to world position (`x`, `y`, `z`) facing +Z with +Y up. 0 on success.
+GE_TEST_SCENE_EXPORT int GE_TestScene_SetAudioListener(double x, double y, double z)
+{
+    Audio::AudioSystem* audio = ReadyAudioSystem();
+    if (audio == nullptr)
+        return -1;
+    Audio::ListenerState state{};
+    state.Position = Mathematics::WorldPosition{x, y, z};
+    audio->SetListener(0, 0, state);
+    return 0;
+}
+
+/// Sets native host master mute (AudioSystem::SetMasterMuted, representing the editor Audio Enabled flag). 0 on success.
+GE_TEST_SCENE_EXPORT int GE_TestScene_SetNativeAudioMasterMuted(int muted)
+{
+    Audio::AudioSystem* audio = ReadyAudioSystem();
+    if (audio == nullptr)
+        return -1;
+    audio->SetMasterMuted(muted != 0);
+    return 0;
+}
+
+/// Reads native host master mute (AudioSystem::IsMasterMuted) into `outMuted` (0 or 1). 0 on success.
+GE_TEST_SCENE_EXPORT int GE_TestScene_IsNativeAudioMasterMuted(int* outMuted)
+{
+    Audio::AudioSystem* audio = ReadyAudioSystem();
+    if (audio == nullptr || outMuted == nullptr)
+        return -1;
+    *outMuted = audio->IsMasterMuted() ? 1 : 0;
+    return 0;
+}
+
+/// Installs a temporary output probe, discards `settleBlocks`, then measures the capture peak and Master meter peak
+/// over `measureBlocks` silent-backend audio callbacks. 0 on success.
+GE_TEST_SCENE_EXPORT int GE_TestScene_MeasureAudioPeak(int settleBlocks, int measureBlocks, float* outCapturePeak,
+                                                       float* outMasterMeterPeak)
+{
+    Audio::AudioSystem* audio = ReadyAudioSystem();
+    if (audio == nullptr || outCapturePeak == nullptr || outMasterMeterPeak == nullptr || settleBlocks < 0 ||
+        measureBlocks <= 0)
+        return -1;
+
+    auto probe = std::make_shared<AudioTestSupport::OutputProbe>();
+    audio->SetOutputCaptureCallback(
+        [probe](const float* samples, std::uint32_t frames, std::uint32_t channels, std::uint32_t)
+        { probe->OnBlock(samples, frames, channels); });
+
+    bool ok = settleBlocks == 0 || probe->WaitForBlocks(static_cast<std::uint64_t>(settleBlocks), kAudioBlockTimeout);
+    float loudestMasterMeter = 0.0f;
+    if (ok)
+    {
+        probe->ResetPeaks();
+        for (int blockIndex = 0; blockIndex < measureBlocks; ++blockIndex)
+        {
+            if (!probe->WaitForBlocks(1, kAudioBlockTimeout))
+            {
+                ok = false;
+                break;
+            }
+            audio->Update(kAudioMeterReleaseDt);
+            loudestMasterMeter = std::max(loudestMasterMeter, audio->GetBusMeterLevel(0));
+        }
+    }
+
+    audio->SetOutputCaptureCallback(nullptr);
+    if (!ok)
+        return -1;
+    *outCapturePeak = probe->MaxPeak.load(std::memory_order_relaxed);
+    *outMasterMeterPeak = loudestMasterMeter;
+    return 0;
 }

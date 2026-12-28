@@ -81,7 +81,7 @@ struct OpStackEntry
 };
 
 // RetargetMap: pairs the humanoid rigs of a source model and a target model,
-// with chain settings and an op stack.
+// with chain settings and an op stack. A character finds its map by the two models, so no asset reference names it.
 class RetargetMap : public ::GameEngine::Asset
 {
   public:
@@ -96,6 +96,8 @@ class RetargetMap : public ::GameEngine::Asset
 
     bool SaveToData(Vector<uint8>& outData) const;
     bool SaveToPath(const std::filesystem::path& path) const;
+    // Writes the own file (ReplaceAssetFile). It logs nothing: the caller tells the answer.
+    [[nodiscard]] SaveResult Save() const;
 
     // Builds the default map that pairs the humanoid chains present on both rigs. The map is loaded.
     static std::shared_ptr<RetargetMap> BuildDefault(const ::GameEngine::GUID& guid,
@@ -124,12 +126,20 @@ class RetargetMap : public ::GameEngine::Asset
         return m_SourceModelRef.IsNull() || m_TargetModelRef.IsNull();
     }
 
+    // A number that no other map object or load of this process has. A packed copy of the map names it.
+    uint64 BuildStamp() const { return m_BuildStamp; }
+
+    // True when both maps pair the same models with the same chains and ops.
+    bool SameContent(const RetargetMap& other) const { return SerializeJson() == other.SerializeJson(); }
+
   private:
+    static uint64 NextBuildStamp();
     bool ParseJson(const std::string& text);
     // Logs that the file is not loaded and why and fails the asset; returns false.
     bool Refuse(std::string_view reason);
     std::string SerializeJson() const;
 
+    uint64 m_BuildStamp = NextBuildStamp();
     int32 m_Version = 0;
     ::GameEngine::GUID m_SourceModelRef;
     ::GameEngine::GUID m_TargetModelRef;

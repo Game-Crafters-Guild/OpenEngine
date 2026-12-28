@@ -1,6 +1,7 @@
 #include "UI/Parsers/XMLParser.h"
-#include "Rendering/Common/Utils.h"
+#include "FileSystem/SharedFileRead.h"
 #include "UI/Registration/ElementRegistration.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 #include "UI/Internal/AttributeAccess.h"
 #include "Logger/Logger.h"
@@ -9,8 +10,7 @@
     #include <pugixml.hpp>
 #endif
 
-#include <fstream>
-#include <sstream>
+#include <filesystem>
 #include <unordered_map>
 #include <unordered_set>
 #include <algorithm>
@@ -244,14 +244,12 @@ bool XMLParser::ParseLayoutFromString(const std::string& xmlText,
 #endif
 }
 
-bool XMLParser::ParseLayoutFromFile(const std::string& path,
+bool XMLParser::ParseLayoutFromFile(const std::filesystem::path& path,
                                     std::unique_ptr<UIElement>& outRoot) {
-    // Read all
-    std::ifstream in(path);
-    if (!in) return false;
-    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    in.close();
-    return ParseLayoutFromString(text, outRoot, path);
+    std::string text;
+    if (!ReadFileTextShared(path, text))
+        return false;
+    return ParseLayoutFromString(text, outRoot, PathToUtf8(path));
 }
 
 bool XMLParser::ParseLayoutTemplateFromString(const std::string& xmlText,
@@ -285,15 +283,13 @@ bool XMLParser::ParseLayoutTemplateFromString(const std::string& xmlText,
 #endif
 }
 
-bool XMLParser::ParseLayoutTemplateFromFile(const std::string& path,
+bool XMLParser::ParseLayoutTemplateFromFile(const std::filesystem::path& path,
                                             std::unique_ptr<UITemplateNode>& outRoot)
 {
-    std::ifstream in(path);
-    if (!in)
+    std::string text;
+    if (!ReadFileTextShared(path, text))
         return false;
-    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    in.close();
-    return ParseLayoutTemplateFromString(text, outRoot, path);
+    return ParseLayoutTemplateFromString(text, outRoot, PathToUtf8(path));
 }
 
 }} // namespace GameEngine::UIParsing

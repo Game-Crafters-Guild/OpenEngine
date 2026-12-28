@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Numerics;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -70,13 +71,19 @@ namespace GameEngine.ECS
         /// and the next RegisterBlobComponent call carries it across. Returns the type id,
         /// or 0 when the native engine is unavailable.
         /// </summary>
+        [MethodImpl(MethodImplOptions.NoInlining)] // the calling assembly is the one that declares the component
         public static ulong RegisterComponentSchema(string name, uint sizeBytes, ComponentFieldDesc[] fields)
         {
             if (string.IsNullOrEmpty(name) || sizeBytes == 0 || fields == null)
                 return 0;
 
-            ComponentSchemaCatalog.Put(name, sizeBytes, fields);
+            ComponentSchemaCatalog.Put(name, sizeBytes, fields, Assembly.GetCallingAssembly());
+            return RegisterInEngine(name, sizeBytes, fields);
+        }
 
+        /// <summary>The engine's half of <see cref="RegisterComponentSchema"/>, with the same result.</summary>
+        internal static ulong RegisterInEngine(string name, uint sizeBytes, ComponentFieldDesc[] fields)
+        {
             try
             {
                 int rc = Native.TryRegisterBlobComponentWithSchema(name, sizeBytes, fields, out var typeId);
@@ -313,13 +320,13 @@ namespace GameEngine.ECS
         /// <summary>
         /// Destroys an entity. Deferred, mirroring native <c>World::DestroyEntity</c>:
         /// the destroy is queued on the world's command buffer and applied at the next
-        /// flush (end of the system tick), so <see cref="IsEntityValid"/> keeps
-        /// returning true until then.
+        /// flush (after the C# systems of the frame, or at the end of the step), so
+        /// <see cref="IsEntityValid"/> keeps returning true until then.
         /// </summary>
         /// <remarks>
         /// Inside a system, prefer <c>EntityCommands.DestroyEntity</c> — it queues into
-        /// the same deferred stream that is flushed after all systems complete. Native
-        /// falls back to immediate destruction only when the command buffer is full and
+        /// the same deferred stream, which is flushed at the same point. Native falls back
+        /// to immediate destruction only when the command buffer is full and
         /// structural-change deferral is not active.
         /// </remarks>
         public void DestroyEntity(Entity entity)
@@ -374,7 +381,8 @@ namespace GameEngine.ECS
             }
         }
 
-        /// <summary>Gets an arbitrary component (identified by ComponentTypeId) as raw bytes.</summary>
+        /// <summary>Gets an arbitrary component (identified by ComponentTypeId) as raw bytes. They are valid in this
+        /// process only: a component of the engine can hold an address.</summary>
         public byte[] GetComponentBytes(Entity entity, ulong componentTypeId)
         {
             if (m_handle == 0) throw new InvalidOperationException("World handle is invalid");
@@ -402,6 +410,28 @@ namespace GameEngine.ECS
             if (m_handle == 0) throw new InvalidOperationException("World handle is invalid");
             return Internal.ChunkQueryNative.HasComponent(m_handle, entity, componentTypeId);
         }
+
+        /// <summary>
+        /// The switch of the entity itself: false when the entity is switched off. It stays true for an entity that is
+        /// on under one that is off: <see cref="IsEnabledInHierarchy"/> asks for both.
+        /// <c>EntityCommands.SetEnabled</c> is queued, so the answer changes after the C# systems of the frame or
+        /// the step.
+        /// </summary>
+        /// <exception cref="InvalidOperationException">
+        /// The entity is <see cref="Entity.None"/> or was destroyed. The text names the fix.
+        /// </exception>
+        public bool IsEnabled(Entity entity) => !HasComponent(entity, Internal.EnableStateTags.Disabled);
+
+        /// <summary>
+        /// False when the entity is switched off, or is under an entity that is off. The systems skip such an entity.
+        /// An entity under one that was just switched gives the new answer after the hierarchy pass of the next frame
+        /// or step.
+        /// </summary>
+        /// <exception cref="InvalidOperationException">
+        /// The entity is <see cref="Entity.None"/> or was destroyed. The text names the fix.
+        /// </exception>
+        public bool IsEnabledInHierarchy(Entity entity) =>
+            IsEnabled(entity) && !HasComponent(entity, Internal.EnableStateTags.DisabledInHierarchy);
 
         /// <summary>
         /// False when component T is switched off on the entity (<c>EntityCommands.SetEnabled&lt;T&gt;</c>).

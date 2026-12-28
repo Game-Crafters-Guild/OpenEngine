@@ -62,7 +62,6 @@ uint32_t BuildAndGetCascadeShared(IDevice* dev, bool withTarget,
     }
 
     UIManager ui(dev);
-    ui.SetSubtreeSkipEnabled(true);
     ui.SetUpdateProfilingEnabled(true);
     ui.SetRoot(std::move(root));
 

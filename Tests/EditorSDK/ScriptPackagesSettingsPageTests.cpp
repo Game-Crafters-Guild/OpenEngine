@@ -155,6 +155,19 @@ TEST_F(ScriptPackagesSettingsPageTest, RemovalRewritesTheFile)
     EXPECT_EQ(RowIds(list), (std::vector<std::string>{"Newtonsoft.Json"}));
 }
 
+// A rewrite puts a new file in place of the project file and never writes into the old one, so a write that fails keeps
+// the old project file whole. A hard link to the old file keeps its bytes.
+TEST_F(ScriptPackagesSettingsPageTest, RemovalReplacesTheFileAndDoesNotWriteIntoIt)
+{
+    const std::string before = ProjectText();
+    fs::create_hard_link(m_Project, m_Root / "GameEngine.Scripts.link");
+    ed::ScriptPackagesList list(m_Project);
+    list.RemovePackage("Humanizer.Core");
+    EXPECT_EQ(ProjectText().find("Humanizer.Core"), std::string::npos) << ProjectText();
+    std::ifstream link(m_Root / "GameEngine.Scripts.link", std::ios::binary);
+    EXPECT_EQ(std::string((std::istreambuf_iterator<char>(link)), std::istreambuf_iterator<char>()), before);
+}
+
 TEST_F(ScriptPackagesSettingsPageTest, RemovalTheFileRefusesKeepsTheRow)
 {
     ed::ScriptPackagesList list(m_Project);

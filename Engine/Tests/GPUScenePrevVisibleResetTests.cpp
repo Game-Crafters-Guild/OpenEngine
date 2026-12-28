@@ -20,7 +20,7 @@
 #include "Rendering/Core/GPUScene.h"
 #include "Rendering/Core/PrevVisibleResetTracker.h"
 
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 #include <algorithm>
 #include <utility>
@@ -97,7 +97,7 @@ TEST(PrevVisibleResetRunsUnit, UnsortedWithDuplicatesSortsDedupsAndMerges)
 
 // ---- Per-view pending tracker (pure, no device) ----------------------------
 //
-// The tracker fixes the review MUST-FIX: the once-per-frame drain fans recycled
+// The once-per-frame drain fans recycled
 // slots into EVERY tracked view's pending set, and a view flushes only its own
 // set when it next schedules phase A — so a view idle for a frame still applies
 // the resets it missed when it returns, instead of losing them at the drain.
@@ -205,7 +205,7 @@ class GPUScenePrevVisibleResetTest : public ::testing::Test
   protected:
     void SetUp() override
     {
-        m_Device = CreateVulkanDeviceFast();
+        m_Device = MakeHeadlessDevice();
         if (!m_Device)
             GTEST_SKIP() << "No Vulkan device available";
         m_Scene = std::make_unique<GPUScene>(m_Device.get());

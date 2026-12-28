@@ -242,6 +242,7 @@ void TextArea::SetValueWithoutNotify(const std::string& value)
 
 void TextArea::ApplyHostWrite(const std::string& value, bool notify)
 {
+    MarkTextCommitted();
     if (!UI::Detail::ApplyHostTextWrite(*this, value, notify, m_CaretIndex, m_SelectionStart, m_SelectionEnd))
         return;
     m_ExtraCursors.clear();
@@ -254,6 +255,7 @@ void TextArea::WriteEditedValue(const std::string& value)
 {
     if (m_Value == value)
         return;
+    m_HasTypedText = true;
     BaseField::SetValue(value);
     OnTextValueChanged();
 }
@@ -554,7 +556,7 @@ void TextArea::OnPointerDown(float mouseX, float mouseY,
     if (UIManager* owner = GetOwnerManager())
         mods = owner->GetModifierKeys();
     const bool shift = (mods & Input::kModShift) != 0;
-    const bool primaryMod = Input::IsPrimaryShortcutModifier(mods);
+    const bool primaryMod = Input::IsPrimaryModifierHeld(mods);
     const bool altMod = (mods & Input::kModAlt) != 0;
     // VSCode adds a cursor on Alt+Click (all platforms) or on Ctrl/Cmd+Click.
     const bool addCursor = (primaryMod || altMod) && !shift;
@@ -965,6 +967,7 @@ bool TextArea::OnKey(int key, int mods, UI::IPlatformApi* platform) {
             // The char the key sends after it is the submit's too. Copied first: the submit
             // may destroy this area.
             m_SwallowNextNewlineChar = true;
+            MarkTextCommitted();
             const std::function<void()> submit = m_OnSubmit;
             submit();
             return true;
@@ -1202,6 +1205,10 @@ void TextArea::OnFocusChanged(bool focused) {
             m_CaretIndex = (int)GetValue().size();
             m_SelectionStart = m_SelectionEnd = -1;
         }
+    }
+    else if (!m_OnSubmit)
+    {
+        MarkTextCommitted();
     }
     // Intentionally keep selection when unfocused so it survives scrolling (e.g. scrollbar) and
     // remains visible as inactive highlighting until the user edits or selects elsewhere.

@@ -1,6 +1,6 @@
 ---
 title: Shadow casting
-description: Choose whether a mesh casts a shadow, and draw only the shadow of a mesh with Shadows Only.
+description: Choose whether a mesh casts a shadow, draw only the shadow of a mesh with Shadows Only, set the size and projection of the sun's shadow map, and know what the Ray Traced sun shadow mode casts.
 ---
 
 The Mesh Renderer's **Shadow Casting** row chooses whether the mesh is drawn and whether it casts a shadow. It has three modes:
@@ -30,6 +30,73 @@ A Shadows Only mesh is never merged into an HLOD proxy, because a proxy is drawn
 :::caution
 At HLOD distance the building's HLOD proxy casts a shadow whatever its members' modes are, so a building set to **Off** casts again at distance, beside its Shadows Only box.
 :::
+
+## Sun shadow map settings
+
+In **Cascades** mode, the sun's shadow comes from a shadow map in cascades. The first cascade covers the ground near the camera. Each next cascade covers a longer range with the same number of texels, so its shadows are less sharp.
+
+| Setting | Where you set it | Default | What it does |
+|---|---|---|---|
+| **Shadow Resolution** | **Project Settings → Rendering → Directional Shadows** | 4096 | The width and height of each cascade, in texels: 1024, 2048, 4096 or 8192. |
+| **Stable Projection** | **Project Settings → Rendering → Directional Shadows** | Off | How each cascade is fitted to the view (see below). Off is the **Close** projection. |
+| Cascade count | `"cascades"` of the ShadowMap node in the render pipeline | 4 | The number of cascades, 1 to 4. The sun uses the smaller of this count and the light's **Cascade Count**. |
+| **Max Shadow Distance** | **Shadow Settings** effect on a post-process volume | 200 | How far from the camera the sun casts shadows, in meters. A shorter distance puts the same texels on less ground, so the shadows are sharper. |
+| **Distance Fade Fraction** | **Shadow Settings** effect | 0.1 | The part of the range, at its far end, where the shadows fade out. |
+| **Split Lambda** | **Shadow Settings** effect | 0.75 | Where the cascades split the range: 0 splits it into equal parts, 1 gives the near cascades much less ground and so sharper shadows. |
+
+The two project settings size the GPU memory of the shadow map, so they are the same for the whole project. The Editor and a built game both use them: an export copies them into the game's `game.config`. The settings of the **Shadow Settings** effect can change from one volume to the next. Without a **Shadow Settings** effect, the ShadowMap node's own `maxShadowDistance` and `splitLambda` apply.
+
+When a render pipeline loads, the **Log** shows one line with the size in use, the memory that each view allocates for it, and where the size comes from, for example: "Shadows: the sun's shadow map is 4096 x 4096 texels for each of 4 cascades (512 MiB for each view: the cascades and a copy of their still casters), the default, because the project does not set rendering.directionalShadowResolution. Change it in Project Settings > Rendering > Directional Shadows > Shadow Resolution."
+
+A stored value that the Editor or a built game cannot use gets one warning in the **Log** that names the file, the key and the value: a size that is not a whole number, or a projection other than `"close"` or `"stable"`, falls back to the default; a whole number between two sizes reads as the nearer size. The size line then says that the default applies because the stored value could not be read.
+
+### Memory
+
+Each view (the **Game** view, the **Scene** view, and each other camera view) has its own shadow map. Each texel takes 4 bytes.
+
+| Shadow Resolution | One cascade | Four cascades |
+|---|---|---|
+| 1024 | 4 MiB | 16 MiB |
+| 2048 | 16 MiB | 64 MiB |
+| 4096 | 64 MiB | 256 MiB |
+| 8192 | 256 MiB | 1,024 MiB |
+
+Up to 4096, each view can also keep a copy of its cascades with only the shadow casters that do not move, so that a cascade draws again only its moving casters. This copy doubles the memory in the table. A view that draws only on demand, such as the Editor's **Scene** view, keeps no copy. At 8192 there is no copy, and each cascade that updates draws all its casters again. A scene with glass or other see-through shadow casters adds a color map of the same size as the shadow map.
+
+At 4096, the default, a view of a built game that keeps the copy uses 512 MiB for the sun's shadow map: 384 MiB more than at 2048. In the Editor, the **Scene** view uses about 224 MiB more texture memory at 4096 than at 2048: the cascades and a smaller map that the soft shadow filter reads.
+
+Set **Shadow Resolution** to 2048 for a project that needs less GPU memory, for example a game for GPUs with little memory or with many camera views. Near the camera, the edges of shadows are then less sharp: one texel covers twice the width on the ground. If the GPU does not allocate the sun's shadow map of a view, or one of the maps beside it, the **Log** shows one error that names the map and the smaller setting. Without the shadow map, that view draws no sun shadow; without the color map of see-through casters, their shadows have no color; without the depth pyramid, the soft shadow filter runs without it. A lower **Shadow Resolution** takes effect at once. At 1024 there is no lower step: close other programs that use GPU memory. The shadow then comes back by itself.
+
+### Close and Stable projection
+
+**Close**, the default, fits each cascade tightly to the surfaces that the camera sees. The shadows are as sharp as the cascade allows, but the fit changes when the camera moves or turns. Each change moves the texels on the ground, so the edges of shadows can shimmer.
+
+**Stable** fits each cascade to a sphere around its part of the view and holds the texels at fixed places on the ground. When the camera moves or turns, the edges of shadows stay still. The sphere is larger than the tight fit, so the shadows near the camera are less sharp. How much less depends on the scene and the camera: it is most for a camera near the ground that looks along it. A higher **Shadow Resolution** or **Split Lambda** gives back detail.
+
+**Stable** holds the shadows still only against the camera. When the sun turns, for example in a day cycle, the texels turn with the sun in both projections, and the edges of shadows move and can shimmer.
+
+### Spot, point and area light shadows
+
+The ShadowMap node's `"punctualResolution"` (2048 by default) sets the size of the spot, point and area light shadow maps. It does not change the sun's shadow map. A ShadowMap node with a `"resolution"` key gets a warning in the **Log** when the pipeline loads, because that key sizes no shadow map. Set the sun's size in **Project Settings → Rendering → Directional Shadows → Shadow Resolution**, and rename the key to `"punctualResolution"` to size the other lights' maps.
+
+## Ray traced sun shadows
+
+The **Shadow Settings** effect on a post-process volume has a **Mode** row. **Cascades**, the default, draws the sun's shadow from shadow maps. **Ray Traced** traces a ray toward the sun from every pixel that the camera sees. It needs a GPU that supports ray queries. On other GPUs, the mode stays Cascades.
+
+In Ray Traced mode:
+
+- Every mesh with **Shadow Casting** set to **On** or **Shadows Only** on a render layer that the camera draws casts, also when the mesh is outside the camera's view. A mesh on a layer that the camera does not draw casts no shadow for that camera, as in Cascades mode. This holds for up to seven groups of shadow-casting meshes in a scene, where a group is the meshes with the same render layers and the same state of the Scene View eye. Past seven, the groups with the fewest meshes cast in every camera, and the log shows a warning.
+- A mesh that the Scene View eye in the **Hierarchy** hides casts no shadow in the Scene View, and keeps its shadow in the Game View, as in Cascades mode.
+- Skinned meshes, such as characters, cast no sun shadow.
+- A mesh with a cutout material, such as leaves, casts a solid shadow.
+- A mesh that a vertex modifier moves, such as foliage in wind, casts the shadow of its rest shape.
+- A mesh that was just loaded casts after its ray-tracing structure is built, a few frames after it appears.
+- Transparent surfaces receive the cascade shadow.
+- The terrain casts through its own shadow map, as in Cascades mode.
+- Shadows reach to **Max Shadow Distance** from the camera and fade out over **Distance Fade Fraction**, as in Cascades mode.
+- The light's **Angular Diameter** sets how soft the edges are. **Ray Traced Quality** chooses **Performance** (one ray for each pixel) or **Quality** (four rays for each pixel).
+
+When you change **Mode** while the scene runs, the picture keeps the earlier mode's shadows for a few seconds, until the shaders of the new mode are compiled. The log says when this starts and when every surface shows the new mode, and the debug port's `get_render_stats` reports `variantCacheCounts.drawsOnEarlierShadingVariant`: wait until it is 0 before you compare pictures of the two modes. A shader or pipeline that does not build keeps its surfaces on the earlier mode, and the count stays above 0: the log names the pipeline and its error. So give the wait a time limit, and read the log when the limit passes.
 
 ## Shadow casting in a scene file
 

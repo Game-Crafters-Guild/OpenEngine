@@ -18,6 +18,8 @@
 #include <iostream>
 
 #ifdef _WIN32
+#include "Platform/WideText.h"
+
 #include <windows.h>
 #endif
 
@@ -110,40 +112,6 @@ void LogTestMessage(const std::string& message)
 	// --output-on-failure), or when the test binary is run directly.
 	std::cout << "[EditorIoL] " << message << std::endl;
 }
-
-	// Helper to log wide Windows command lines as UTF-8 without relying on
-	// lossy wchar_t -> char narrowing conversions that trigger warnings.
-	std::string WideToUtf8(const std::wstring& value)
-	{
-		if (value.empty())
-		{
-			return {};
-		}
-
-		int sizeNeeded = WideCharToMultiByte(CP_UTF8,
-		                                    0,
-		                                    value.data(),
-		                                    static_cast<int>(value.size()),
-		                                    nullptr,
-		                                    0,
-		                                    nullptr,
-		                                    nullptr);
-		if (sizeNeeded <= 0)
-		{
-			return {};
-		}
-
-		std::string result(static_cast<size_t>(sizeNeeded), '\0');
-		WideCharToMultiByte(CP_UTF8,
-		                   0,
-		                   value.data(),
-		                   static_cast<int>(value.size()),
-		                   result.data(),
-		                   sizeNeeded,
-		                   nullptr,
-		                   nullptr);
-		return result;
-	}
 
 bool WaitForMarkerInFile(const std::filesystem::path& logPath,
                          const std::string& marker,
@@ -389,7 +357,7 @@ TEST(EditorIoL, WindowsEditorHotReload)
     PROCESS_INFORMATION pi{};
 
 		std::wstring cmdLine = L"\"" + editorPath.wstring() + L"\" -logfile \"" + editorLog.wstring() + L"\"";
-		LogTestMessage("Launching Editor process: " + WideToUtf8(cmdLine));
+		LogTestMessage("Launching Editor process: " + GameEngine::Platform::WideToUtf8(cmdLine));
 
     BOOL created = CreateProcessW(
         nullptr,
@@ -539,7 +507,7 @@ namespace SpeedTest {
     std::wstring cmdLine = L"\"" + editorPath.wstring()
         + L"\" --project \"" + testProjectDir.wstring()
         + L"\" -logfile \"" + editorLog.wstring() + L"\"";
-    LogTestMessage("Launching: " + WideToUtf8(cmdLine));
+    LogTestMessage("Launching: " + GameEngine::Platform::WideToUtf8(cmdLine));
 
     BOOL created = CreateProcessW(
         nullptr, cmdLine.data(), nullptr, nullptr, FALSE, 0, nullptr,

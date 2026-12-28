@@ -342,8 +342,7 @@ void MaskField::OnEvent(UIEvent& event)
     if (event.Id == kEventFocusOut)
         ClosePopup();
 
-    if (event.Id == kEventKeyDown && IsEnabled() &&
-        (event.Key == Input::kKeyCode_Space || event.Key == Input::kKeyCode_Enter))
+    if (event.Id == kEventKeyDown && IsEnabled() && Input::IsActivationKey(event.Key))
     {
         if (IsPopupOpen())
             ClosePopup();

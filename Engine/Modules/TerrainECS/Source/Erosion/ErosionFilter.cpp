@@ -52,6 +52,16 @@ constexpr float32 kSlopeReference = 2.0f;
 // ErosionStrength 1 is a strong carve rather than an unusable one.
 constexpr float32 kErosionAmplitudeScale = 0.35f;
 
+// Width, in |sin| of a gully's wave, of the finer octaves' fade on its ridges and creases. A wider fade removes
+// more fine gullies. A narrower one makes the finer octave's ramp to 0 steeper: at a tenth of this width the
+// ramp rises 0.2 of the noise amplitude in 25 cm and reads as a wall.
+constexpr float32 kEdgeFadeWidth = 0.3f;
+
+// Above this edge rounding the fade widens smoothly to the whole wave at rounding 1. Near rounding 1 the finer
+// gullies cross a coarser ridge with no crease of their own, so a narrow fade's own V-shaped crease is the only one
+// there, and a 1 m lattice draws it as a thin beaded line.
+constexpr float32 kEdgeFadeWideningStart = 0.5f;
+
 constexpr float32 kMinStripeMagnitude = 1e-6f;
 constexpr float32 kMinGradientLength = 1e-8f;
 
@@ -194,6 +204,8 @@ float32 ErodedFBMNoise2D(const Noise::NoiseFramePoint2D& point, float32 frequenc
 
     const float32 detail = params.Detail > 0.0f ? params.Detail : 1.0f;
     const float32 rounding = Math::Clamp01(params.EdgeRounding);
+    const float32 edgeFadeWidth =
+        Math::Lerp(kEdgeFadeWidth, 1.0f, Math::SmoothStep(kEdgeFadeWideningStart, 1.0f, rounding));
 
     float32 flowGX = base.DValueDX;
     float32 flowGZ = base.DValueDZ;
@@ -237,7 +249,10 @@ float32 ErodedFBMNoise2D(const Noise::NoiseFramePoint2D& point, float32 frequenc
         flowGX += gullyGrad * axisX;
         flowGZ += gullyGrad * axisZ;
 
-        combiMask = PowInv(combiMask, detail) * slopeMask * altitudeFade;
+        // Upstream's mask contribution: the finer octaves fade to 0 on this gully's ridges and creases. The sign
+        // above turns their direction at once there, so without the fade their height has a step.
+        const float32 edgeMask = EaseOut(std::abs(waveSin) / edgeFadeWidth);
+        combiMask = PowInv(combiMask, detail) * edgeMask * slopeMask * altitudeFade;
         eAmp *= kErosionPersistence;
         eFreq *= kErosionLacunarity;
     }

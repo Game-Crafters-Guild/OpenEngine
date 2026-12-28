@@ -2,13 +2,13 @@
 <materialx version="1.39" colorspace="lin_rec709">
   <nodegraph name="NG_oak">
     <image name="base_tex" type="color3">
-      <input name="file" type="filename" value="../../../Textures/EZTree/bark/oak_color_1k.jpg" colorspace="srgb_texture"/>
+      <input name="file" type="filename" value="oak_color_1k.jpg" colorspace="srgb_texture"/>
     </image>
     <image name="rough_tex" type="float">
-      <input name="file" type="filename" value="../../../Textures/EZTree/bark/oak_roughness_1k.jpg"/>
+      <input name="file" type="filename" value="oak_roughness_1k.jpg"/>
     </image>
     <image name="nrm_tex" type="vector3">
-      <input name="file" type="filename" value="../../../Textures/EZTree/bark/oak_normal_1k.jpg"/>
+      <input name="file" type="filename" value="oak_normal_1k.jpg"/>
     </image>
     <normalmap name="nrm" type="vector3">
       <input name="in" type="vector3" nodename="nrm_tex"/>

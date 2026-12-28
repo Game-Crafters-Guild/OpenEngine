@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "ECSModules/Rendering/Systems/RecentlyChangedCasters.h"
+#include "Engine/Rendering/ShadowCasterChanges.h"
 #include "Rendering/Core/GPUInstanceDepthClass.h"
 #include "Rendering/Core/GPUScene.h"
 
@@ -64,18 +65,35 @@ struct Casters
         EXPECT_EQ(joined, joins.size() - before);
     }
 
-    // Writes `row` to `slot` as the extraction writes a row: the mark, the rule, then the write.
+    // Writes `row` to `slot` as the extraction writes a row with no change outside the row: the mark, the rule,
+    // then the write.
     void Write(uint32 slot, GPUInstance row, RowWrite write)
     {
         if (slot >= rows.size())
             rows.resize(slot + 1u, ReleasedRow());
-        const bool changed = RecentlyChangedCasters::MarkChanged(row);
-        rule.TrackWrite(slot, changed, write == RowWrite::Add ? row : rows[slot], write);
+        const GPUInstance* previous = write == RowWrite::Add ? nullptr : &rows[slot];
+        const bool changed = RecentlyChangedCasters::MarkChanged(row, previous);
+        const GPUInstance& before = previous ? *previous : row;
+        rule.TrackWrite(slot, changed, before, SameCasterRow(before, row), write);
         rows[slot] = row;
     }
 
+    // The row of `slot` as the extraction computes it again: without the recent flag.
+    GPUInstance ComputedRow(uint32 slot) const
+    {
+        GPUInstance row = rows[slot];
+        row.flags &= ~kInstanceFlagShadowDynamic;
+        return row;
+    }
+
     void Add(uint32 slot) { Write(slot, StillCaster(kWorldA), RowWrite::Add); }
-    void Move(uint32 slot) { Write(slot, rows[slot], RowWrite::Update); }
+    void Move(uint32 slot)
+    {
+        GPUInstance moved = ComputedRow(slot);
+        moved.boundingCenter.x += 1.0f;
+        Write(slot, moved, RowWrite::Update);
+    }
+    void WriteAgain(uint32 slot) { Write(slot, ComputedRow(slot), RowWrite::Update); }
 
     void RunTo(uint32 target)
     {
@@ -108,6 +126,65 @@ TEST(RecentlyChangedCasters, StillCastersJoinTogetherOnceAnInterval)
     EXPECT_EQ(c.joins, (Joins{{512u, 0u}, {512u, 1u}, {512u, 2u}, {1024u, 3u}}));
     for (const GPUInstance& row : c.rows)
         EXPECT_EQ(row.flags & kInstanceFlagShadowDynamic, 0u);
+}
+
+TEST(RecentlyChangedCasters, ACasterWrittenAgainUnchangedOnEveryRunJoinsAfterItsRecentFramesAndStays)
+{
+    Casters c;
+    c.Begin();
+    c.Add(0u);
+    c.End();
+    while (c.run < 1100u)
+    {
+        c.Begin();
+        c.WriteAgain(0u);
+        c.End();
+    }
+    // The writes change no caster input: they do not start the recent frames again, and the joined caster
+    // stays static.
+    EXPECT_EQ(c.joins, (Joins{{512u, 0u}}));
+    EXPECT_EQ(c.rows[0].flags & kInstanceFlagShadowDynamic, 0u);
+}
+
+TEST(RecentlyChangedCasters, AJoinedCasterWrittenAgainUnchangedKeepsItsBackoff)
+{
+    Casters c;
+    c.Begin();
+    c.Add(0u);
+    c.End();
+    while (c.run < 5200u)
+    {
+        const std::size_t before = c.joins.size();
+        c.Begin();
+        c.End();
+        if (c.joins.size() == before)
+            continue;
+        c.Begin();
+        c.WriteAgain(0u);
+        c.End();
+        c.Begin();
+        c.Move(0u);
+        c.End();
+    }
+    // The same joins as a caster that leaves one run after each join: the unchanged write keeps the join state.
+    EXPECT_EQ(c.joins, (Joins{{512u, 0u}, {1024u, 0u}, {2048u, 0u}, {3584u, 0u}, {5120u, 0u}}));
+}
+
+TEST(RecentlyChangedCasters, ACasterThatStopsBeingDynamicByItselfWaitsAndJoins)
+{
+    Casters c;
+    GPUInstance swaying = StillCaster(kWorldA);
+    swaying.flags |= kInstanceFlagShadowDynamic; // a deforming caster carries the flag in its computed flags
+    c.Begin();
+    c.Write(0u, swaying, RowWrite::Add);
+    c.End();
+    c.RunTo(99u);
+    // Its deformation stops: the computed row is static, and every other caster input stays.
+    c.Begin();
+    c.Write(0u, StillCaster(kWorldA), RowWrite::Update);
+    c.End();
+    c.RunTo(1100u);
+    EXPECT_EQ(c.joins, (Joins{{512u, 0u}}));
 }
 
 TEST(RecentlyChangedCasters, ACasterThatLeavesSoonAfterEachJoinDoublesItsRecentFramesUpToTheCap)
@@ -230,4 +307,24 @@ TEST(RecentlyChangedCasters, ANewCasterInAWaitingSlotStartsWithoutTheBackoffOfTh
     c.End();
     c.RunTo(1100u);
     EXPECT_EQ(c.joins, (Joins{{512u, 0u}, {1024u, 0u}}));
+}
+
+TEST(RecentlyChangedCasters, ANewCasterInAWaitingSlotWaitsItsOwnRecentFrames)
+{
+    Casters c;
+    c.Begin();
+    c.Add(0u);
+    c.End();
+    c.RunTo(512u);
+    c.Begin();
+    c.Move(0u); // waits from run 513
+    c.End();
+    c.RunTo(600u);
+    c.rows[0].meshIndex = kReleasedMesh;
+    c.RunTo(949u);
+    c.Begin();
+    c.Add(0u); // still for 74 runs at the join of run 1024: too few
+    c.End();
+    c.RunTo(1600u);
+    EXPECT_EQ(c.joins, (Joins{{512u, 0u}, {1536u, 0u}}));
 }

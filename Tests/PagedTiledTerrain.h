@@ -1,9 +1,8 @@
 #pragma once
 
 // A tiled noise terrain whose height pages stream as a test requests them: the generated provider
-// over its tile lattice, the state of a tiled terrain the extraction pages. Shared by the picking
-// tests (ScenePickTerrainInclusionTests), the navigation bake tests
-// (NavigationSurfacePagedTerrainTests) and the ocean depth bake tests (OceanDepthCacheBakerTests).
+// over its tile lattice, the state of a tiled terrain the extraction pages. Shared by the test trees
+// of the engine, its modules and the editor.
 
 #include "TerrainECS/PageLevelRule.h"
 #include "TerrainECS/SurfaceHeightQuery.h"
@@ -13,6 +12,9 @@
 #include "Components/Terrain/Terrain.h"
 #include "Components/Transform.h"
 #include "PageStreaming/GeneratedHeightPageProvider.h"
+#include "PageStreaming/PageStore/PageStoreFormat.h"
+
+#include <gtest/gtest.h>
 
 #include <algorithm>
 #include <chrono>
@@ -90,20 +92,28 @@ inline PagedTiledTerrain CreatePagedTiledTerrain(TerrainService& service, float3
     return paged;
 }
 
+// Frame `frame` of the terrain's height pages with one camera at `camera`: it starts the loads that the cameras and the
+// readers asked for, and lands those that are done.
+inline void StreamOneFrame(TerrainService& service, const PagedTiledTerrain& paged, const Mathematics::Vector3& camera,
+                           uint64 frame)
+{
+    const Mathematics::WorldPosition eye = Mathematics::WorldPosition::FromVector3(camera);
+    service.GetTerrainPages().Request(paged.Request, {&eye, 1},
+                                      MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f));
+    service.GetTerrainPages().Update(frame, 1.0f / 60.0f, false, 2);
+}
+
 // Frames of the terrain's height pages with one camera at `camera`, until the level-0 page under the
 // camera is on the CPU (it may land on a job a few frames later). False when it never does.
 inline bool StreamPagesUntilTheCameraPageLands(TerrainService& service, const PagedTiledTerrain& paged,
                                                const Mathematics::Vector3& camera)
 {
     constexpr uint64 kFramesToSettle = 2000;
-    TerrainPages& pages = service.GetTerrainPages();
-    const PageLevelView view = MakePageLevelView(kPageLevelReferenceRows, 1.0f, 11.0f);
     const Mathematics::WorldPosition eye = Mathematics::WorldPosition::FromVector3(camera);
-    pages.Update(1, 1.0f / 60.0f, false, 2);
+    service.GetTerrainPages().Update(1, 1.0f / 60.0f, false, 2);
     for (uint64 frame = 2; frame < kFramesToSettle; ++frame)
     {
-        pages.Request(paged.Request, {&eye, 1}, view);
-        pages.Update(frame, 1.0f / 60.0f, false, 2);
+        StreamOneFrame(service, paged, camera, frame);
         SurfaceHeightSample sample;
         if (service.SurfaceQuery(paged.Component, Components::WorldTransform{})
                 .SampleHeight(eye, SurfaceHeightPolicy::RequireFinest, sample))
@@ -111,6 +121,49 @@ inline bool StreamPagesUntilTheCameraPageLands(TerrainService& service, const Pa
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     return false;
+}
+
+// True when the terrain's CPU window has pages and the level-0 heights of each are on the CPU, sampled
+// at the page's center with the terrain at the origin.
+inline bool CpuWindowIsFinest(TerrainService& service, const PagedTiledTerrain& paged)
+{
+    constexpr float32 kPageMeters = static_cast<float32>(PageStreaming::kPageOwnedSamples);
+    const SurfaceHeightQuery query = service.SurfaceQuery(paged.Component, Components::WorldTransform{});
+    const std::span<const PageStreaming::PageAddress> window = service.FinestWindowPages(paged.Component);
+    if (window.empty())
+        return false;
+    for (const PageStreaming::PageAddress& page : window)
+    {
+        const Mathematics::Vector3 center(
+            paged.Request.Shape.Corner.Float32X() + (static_cast<float32>(page.X) + 0.5f) * kPageMeters, 0.0f,
+            paged.Request.Shape.Corner.Float32Z() + (static_cast<float32>(page.Z) + 0.5f) * kPageMeters);
+        SurfaceHeightSample sample;
+        if (!query.SampleHeight(Mathematics::WorldPosition::FromVector3(center), SurfaceHeightPolicy::RequireFinest,
+                                sample))
+            return false;
+    }
+    return true;
+}
+
+// Frames of the terrain's height pages with one camera at `camera`, until every page of the CPU window
+// is on the CPU at level 0. The window pages land on jobs: a frame yields to them and does not sleep.
+// Fails after kFramesToLand frames.
+inline ::testing::AssertionResult StreamPagesUntilTheWindowLands(TerrainService& service,
+                                                                 const PagedTiledTerrain& paged,
+                                                                 const Mathematics::Vector3& camera)
+{
+    constexpr uint64 kFramesToLand = 200000;
+    service.GetTerrainPages().Update(1, 1.0f / 60.0f, false, 2);
+    for (uint64 frame = 2; frame < kFramesToLand; ++frame)
+    {
+        StreamOneFrame(service, paged, camera, frame);
+        if (CpuWindowIsFinest(service, paged))
+            return ::testing::AssertionSuccess();
+        std::this_thread::yield();
+    }
+    return ::testing::AssertionFailure() << "the CPU window (" << service.FinestWindowPages(paged.Component).size()
+                                         << " pages) is not all on the CPU at level 0 after " << kFramesToLand
+                                         << " frames";
 }
 
 // Level-0 pages from this terrain-local X on have no heights: the store gives no finest page there.

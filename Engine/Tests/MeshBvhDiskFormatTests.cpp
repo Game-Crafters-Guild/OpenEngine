@@ -405,7 +405,7 @@ TEST_F(MeshBvhDiskFormatTest, APersistRemovesTheStagedFileOfAWriterThatIsNoLonge
     const fs::path entry = SubmeshZeroFile(CacheRoot, guid);
     ASSERT_TRUE(fs::create_directories(entry.parent_path()));
     fs::path orphan = entry;
-    orphan += ".2147483600-77-0.tmp"; // no process has this id
+    orphan += ".ge-2147483600-77-0.tmp"; // no process has this id
     std::ofstream(orphan, std::ios::binary) << "x";
 
     ASSERT_TRUE(PersistBvh(CacheRoot, guid, 0, ComputeGeometryHash(view), bvh));

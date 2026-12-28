@@ -31,6 +31,7 @@ class MetalSwapchain
     bool Resize(MetalDevice& device, uint32_t width, uint32_t height);
     // CAMetalLayer.displaySyncEnabled is live-settable; no swapchain rebuild.
     void SetDisplaySync(bool enabled);
+    bool IsDisplaySynced() const;
     // scRGB EDR output: fp16 drawables in extended linear sRGB. SDR restores
     // BGRA8. Caller drains GPU work first (the slot format changes).
     void SetScRGBOutput(MetalDevice& device, bool enabled);

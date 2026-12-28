@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace GameEngine::Editor {
 
@@ -32,20 +33,21 @@ struct SteamDeckDockerBuildInputs
     std::string GameName;
 };
 
-/// The package's desktop entry. The install script (deploy-steamdeck.sh) replaces __APP_NAME__ and __INSTALL_DIR__ on
-/// the Deck by the Desktop Entry rules, so the game name is escaped in one place. Version= is the version of the
-/// Desktop Entry Specification, not of the game or the engine.
-inline constexpr std::string_view kSteamDeckDesktopEntry = "[Desktop Entry]\n"
-                                                           "Type=Application\n"
-                                                           "Version=1.0\n"
-                                                           "Name=__APP_NAME__\n"
-                                                           "Comment=Open Engine Player\n"
-                                                           "Exec=\"__INSTALL_DIR__/__APP_NAME__\"\n"
-                                                           "Path=__INSTALL_DIR__\n"
-                                                           "Icon=__INSTALL_DIR__/icon.png\n"
-                                                           "Terminal=false\n"
-                                                           "Categories=Game;\n"
-                                                           "StartupWMClass=Player\n";
+/// The package's desktop entry, which runs the package's launcher `launcherFileName`. The install script
+/// (deploy-steamdeck.sh) takes the launcher from the Exec= line, and replaces __APP_NAME__ and __INSTALL_DIR__ on the
+/// Deck by the Desktop Entry rules. Version= is the version of the Desktop Entry Specification.
+std::string SteamDeckDesktopEntry(std::string_view launcherFileName);
+
+/// The file name of the package's launcher: FileSafeGameName(gameName), then " game", " game 2", ... after it while
+/// the name is one of `packageEntries` without regard to ASCII letter case.
+std::string SteamDeckLauncherFileName(std::string_view gameName, const std::vector<std::string>& packageEntries);
+
+/// Writes the desktop entry and the launcher of the package in `packageDirectory`, and returns the launcher's file
+/// name (SteamDeckLauncherFileName), or an empty name with the reason logged. A file of the package whose whole
+/// content is the launcher's script is an earlier launcher: it is removed, so a package made from an earlier package
+/// keeps one launcher with the same name.
+std::string WriteSteamDeckDesktopEntryAndLauncher(const std::filesystem::path& packageDirectory,
+                                                  std::string_view gameName);
 
 // The Steam Deck export's tool starts. Each word (a path, a game name, a host) is one argument, and no shell parses
 // it. `childPath` is the PATH the tool gets (PathWithPackageManagerFolders).

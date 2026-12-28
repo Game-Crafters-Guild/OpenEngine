@@ -1,7 +1,6 @@
 #include "Inspectors/SplineRecipe/Paving/SplinePavingInspector.h"
 
 #include "Editor/Entities/EntityDisplayName.h"
-#include "EditorContext.h"
 #include "InspectorRegistry.h"
 #include "Inspectors/DefaultComponentInspector.h"
 #include "Inspectors/InspectorComponent/InspectorComponentRowHelpers.h"
@@ -10,7 +9,6 @@
 #include "Inspectors/Spline/SplineInspector.h"
 #include "Inspectors/SplineRecipe/Paving/SplinePavingSettingRows.h"
 #include "Inspectors/SplineRecipe/SplineRecipeStateNotice.h"
-#include "PlayMode/PlayModeManager.h"
 #include "UI/Controls/EntityMemberList/EntityMemberList.h"
 #include "UI/Controls/Foldout.h"
 #include "UI/Controls/SplineJunctionList/SplineJunctionList.h"
@@ -276,11 +274,6 @@ UIElement* AddListSection(const InspectorContext& context, std::string_view key,
     Foldout* section = InspectorUI::AddComponentSection(context.Parent, key, title);
     section->GetHeader()->SetTooltip(tooltip);
     return section->GetContentContainer();
-}
-
-bool IsInPlayMode(const InspectorContext& ctx)
-{
-    return ctx.EditorCtx && ctx.EditorCtx->PlayMode && ctx.EditorCtx->PlayMode->IsPlayingOrPaused();
 }
 
 // The members (the splines the paving leaves out), every closed spline whose bounds overlap the
@@ -559,7 +552,7 @@ void ShowRoadsNotPaved(const InspectorContext& ctx, const PavingStatus* status)
                                 "The heights differ where they meet: the notice states the fix");
 }
 
-// The status the inspector shows, and the request that rebuilds it.
+// The status the section shows, and the request that rebuilds the section.
 struct PavingStatusFollower
 {
     ECS::EntityHandle Entity{};
@@ -569,7 +562,7 @@ struct PavingStatusFollower
 };
 
 // The recipe system replaces the status at each rebuild. A status that differs from the shown one
-// rebuilds the inspector, so the rows, the junctions and the badge show the same rebuild.
+// rebuilds the section, so the rows, the junctions and the badge show the same rebuild.
 void FollowPavingStatus(PavingStatusFollower& follower)
 {
     if (follower.RefreshRequested)
@@ -584,10 +577,10 @@ void FollowPavingStatus(PavingStatusFollower& follower)
 
 void AddPavingStatusFollower(const InspectorContext& context, const PavingStatus* status)
 {
-    if (!context.SimulationRefreshCallbacks || !context.RequestInspectorRefresh)
+    if (!context.SimulationRefreshCallbacks || !context.RequestSectionRefresh)
         return;
     PavingStatusFollower follower{context.Entity, status ? std::optional<PavingStatus>(*status) : std::nullopt,
-                                  context.RequestInspectorRefresh};
+                                  context.RequestSectionRefresh};
     context.SimulationRefreshCallbacks->push_back([follower]() mutable { FollowPavingStatus(follower); });
 }
 

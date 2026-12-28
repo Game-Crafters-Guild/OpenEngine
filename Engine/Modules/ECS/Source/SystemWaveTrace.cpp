@@ -26,6 +26,17 @@ uint64 BeginSignpostId()
     return os_signpost_enabled(log) ? os_signpost_id_generate(log) : 0;
 }
 #endif
+
+// `requested` cut in proportion until kFrameCapacity frames of it fit kRingByteBudget.
+SystemWaveTrace::FrameCapacity FitRingBudget(SystemWaveTrace::FrameCapacity requested)
+{
+    constexpr uint64 kFrameBudget = SystemWaveTrace::kRingByteBudget / SystemWaveTrace::kFrameCapacity;
+    const uint64 frameBytes = requested.Waves * sizeof(SystemWaveTrace::WaveSample) +
+                              requested.Systems * sizeof(SystemWaveTrace::SystemSample);
+    if (frameBytes <= kFrameBudget)
+        return requested;
+    return {requested.Waves * kFrameBudget / frameBytes, requested.Systems * kFrameBudget / frameBytes};
+}
 } // namespace
 
 uint64 SystemWaveTrace::NowNs()
@@ -44,52 +55,91 @@ void SystemWaveTrace::SetEnabled(bool enable)
         return;
     if (enable)
     {
-        if (!m_Frames)
-            m_Frames = std::make_unique<Frame[]>(kFrameCapacity);
-        m_FramesRecorded = 0;
-        m_ClearPending = false;
+#if GE_DEBUG_INSTRUMENTATION
+        if (!m_StampAuditLogs)
+            m_StampAuditLogs = std::make_unique<std::unique_ptr<StampAuditLog>[]>(kMaxAuditedSlots);
+#endif
+        m_ResetPending = true;
     }
     m_Enabled.store(enable, std::memory_order_relaxed);
 }
 
 void SystemWaveTrace::Clear()
 {
-    m_ClearPending = true;
+    m_ResetPending = true;
 }
 
 uint64 SystemWaveTrace::GetFramesRecorded() const
 {
-    return m_ClearPending ? 0 : m_FramesRecorded;
+    return m_ResetPending ? 0 : m_FramesRecorded;
 }
 
-void SystemWaveTrace::CopyFrames(std::vector<Frame>& out, size_t maxFrames) const
+void SystemWaveTrace::CopyFrames(FrameSet& out, size_t maxFrames) const
 {
-    out.clear();
-    if (!m_Frames || m_ClearPending)
+    out.Frames.clear();
+    out.Waves.clear();
+    out.Systems.clear();
+    if (m_ResetPending)
         return;
     const uint64 available = std::min<uint64>(m_FramesRecorded, kFrameCapacity);
     const uint64 count = std::min<uint64>(available, maxFrames);
-    out.reserve(static_cast<size_t>(count));
-    for (uint64 index = m_FramesRecorded - count; index < m_FramesRecorded; ++index)
-        out.push_back(m_Frames[index % kFrameCapacity]);
+    const uint64 first = m_FramesRecorded - count;
+    size_t waves = 0;
+    size_t systems = 0;
+    for (uint64 index = first; index < m_FramesRecorded; ++index)
+    {
+        const Frame& frame = m_Frames[index % kFrameCapacity];
+        waves += frame.Waves.size();
+        systems += frame.Systems.size();
+    }
+    // Reserved first, so that the spans below stay valid.
+    out.Frames.reserve(static_cast<size_t>(count));
+    out.Waves.reserve(waves);
+    out.Systems.reserve(systems);
+    for (uint64 index = first; index < m_FramesRecorded; ++index)
+    {
+        const Frame& source = m_Frames[index % kFrameCapacity];
+        Frame& copy = out.Frames.emplace_back(source);
+        const size_t firstWave = out.Waves.size();
+        const size_t firstSystem = out.Systems.size();
+        out.Waves.insert(out.Waves.end(), source.Waves.begin(), source.Waves.end());
+        out.Systems.insert(out.Systems.end(), source.Systems.begin(), source.Systems.end());
+        copy.Waves = std::span<WaveSample>(out.Waves.data() + firstWave, source.Waves.size());
+        copy.Systems = std::span<SystemSample>(out.Systems.data() + firstSystem, source.Systems.size());
+    }
 }
 
-SystemWaveTrace::Frame& SystemWaveTrace::BeginFrame(uint64 publishedJobs)
+void SystemWaveTrace::Reset(FrameCapacity capacity)
 {
-    if (m_ClearPending)
-    {
-        m_FramesRecorded = 0;
-        m_ClearPending = false;
-    }
-    Frame& frame = m_Frames[m_FramesRecorded % kFrameCapacity];
+    m_Capacity = capacity;
+    m_Frames.resize(kFrameCapacity);
+    m_Waves.resize(static_cast<size_t>(kFrameCapacity * capacity.Waves));
+    m_Systems.resize(static_cast<size_t>(kFrameCapacity * capacity.Systems));
+    m_FramesRecorded = 0;
+    m_CutToBudget = false;
+    m_ResetPending = false;
+#if GE_DEBUG_INSTRUMENTATION
+    ResetStampAuditReports();
+#endif
+}
+
+SystemWaveTrace::Frame& SystemWaveTrace::BeginFrame(uint64 publishedJobs, FrameCapacity capacity)
+{
+    const FrameCapacity fitted = FitRingBudget(capacity);
+    // A raised step cap gives a larger capacity: the ring grows, and its frames are dropped.
+    if (m_ResetPending || fitted.Waves > m_Capacity.Waves || fitted.Systems > m_Capacity.Systems)
+        Reset(fitted);
+    m_CutToBudget = m_CutToBudget || fitted.Waves < capacity.Waves || fitted.Systems < capacity.Systems;
+    const size_t ringSlot = static_cast<size_t>(m_FramesRecorded % kFrameCapacity);
+    Frame& frame = m_Frames[ringSlot];
     frame.Index = m_FramesRecorded;
     frame.PublishedAtBegin = publishedJobs;
     frame.PublishedAtEnd = publishedJobs;
     frame.WaveForkPublishes = 0;
-    frame.WaveCount = 0;
-    frame.SystemCount = 0;
     frame.DroppedWaves = 0;
     frame.DroppedSystems = 0;
+    frame.Waves = std::span<WaveSample>(m_Waves.data() + ringSlot * static_cast<size_t>(m_Capacity.Waves), 0);
+    frame.Systems = std::span<SystemSample>(m_Systems.data() + ringSlot * static_cast<size_t>(m_Capacity.Systems), 0);
     frame.BeginNs = NowNs();
     frame.EndNs = frame.BeginNs;
     return frame;
@@ -99,28 +149,25 @@ void SystemWaveTrace::EndFrame(Frame& frame, uint64 publishedJobs)
 {
     frame.EndNs = NowNs();
     frame.PublishedAtEnd = publishedJobs;
-    if (m_ClearPending)
-    {
-        // The system set changed during this frame: its slots may name a
-        // different system now, so the frame is dropped with the rest.
-        m_FramesRecorded = 0;
-        m_ClearPending = false;
-        return;
-    }
-    ++m_FramesRecorded;
+    // A clear during this frame: its slots may name a different system now, so the
+    // frame is dropped with the rest when the next frame resets the ring.
+    if (!m_ResetPending)
+        ++m_FramesRecorded;
 }
 
-SystemWaveTrace::WaveSample* SystemWaveTrace::BeginWave(Frame& frame, uint32 planWave)
+SystemWaveTrace::WaveSample* SystemWaveTrace::BeginWave(Frame& frame, uint32 planWave, uint32 systemCount)
 {
-    if (frame.WaveCount >= kMaxWavesPerFrame)
+    if (frame.Waves.size() >= m_Capacity.Waves)
     {
         ++frame.DroppedWaves;
+        frame.DroppedSystems += systemCount;
         return nullptr;
     }
-    WaveSample& wave = frame.Waves[frame.WaveCount++];
+    frame.Waves = std::span<WaveSample>(frame.Waves.data(), frame.Waves.size() + 1);
+    WaveSample& wave = frame.Waves.back();
     wave = WaveSample{};
     wave.PlanWave = planWave;
-    wave.FirstSystem = frame.SystemCount;
+    wave.FirstSystem = static_cast<uint32>(frame.Systems.size());
 #if defined(__APPLE__)
     m_WaveSignpost = BeginSignpostId();
     if (m_WaveSignpost != 0)
@@ -133,29 +180,49 @@ SystemWaveTrace::WaveSample* SystemWaveTrace::BeginWave(Frame& frame, uint32 pla
 void SystemWaveTrace::EndWave(Frame& frame, WaveSample& wave)
 {
     wave.EndNs = NowNs();
-    wave.SystemCount = static_cast<uint16>(frame.SystemCount - wave.FirstSystem);
+    wave.SystemCount = static_cast<uint32>(frame.Systems.size()) - wave.FirstSystem;
 #if defined(__APPLE__)
     if (m_WaveSignpost != 0)
         os_signpost_interval_end(SignpostLog(), m_WaveSignpost, "Wave", "%u systems, %u forks",
-                                 static_cast<uint32>(wave.SystemCount), static_cast<uint32>(wave.Forks));
+                                 wave.SystemCount, static_cast<uint32>(wave.Forks));
     m_WaveSignpost = 0;
 #endif
 }
 
-uint16 SystemWaveTrace::AddSystem(Frame& frame, const WaveSample& wave, uint32 slot)
+SystemWaveTrace::SystemSample* SystemWaveTrace::AddSystem(Frame& frame, const WaveSample& wave, uint32 slot)
 {
-    if (frame.SystemCount >= kMaxSystemsPerFrame)
+    if (frame.Systems.size() >= m_Capacity.Systems)
     {
         ++frame.DroppedSystems;
-        return kNoSample;
+        return nullptr;
     }
-    const uint16 index = frame.SystemCount++;
-    SystemSample& sample = frame.Systems[index];
+    frame.Systems = std::span<SystemSample>(frame.Systems.data(), frame.Systems.size() + 1);
+    SystemSample& sample = frame.Systems.back();
     sample = SystemSample{};
     sample.Slot = slot;
-    sample.Wave = static_cast<uint16>(&wave - frame.Waves);
-    return index;
+    sample.Wave = static_cast<uint32>(&wave - frame.Waves.data());
+#if GE_DEBUG_INSTRUMENTATION
+    if (slot < kMaxAuditedSlots && !m_StampAuditLogs[slot])
+        m_StampAuditLogs[slot] = std::make_unique<StampAuditLog>();
+#endif
+    return &sample;
 }
+
+#if GE_DEBUG_INSTRUMENTATION
+StampAuditLog* SystemWaveTrace::GetStampAuditLog(uint32 slot) const
+{
+    return m_StampAuditLogs && slot < kMaxAuditedSlots ? m_StampAuditLogs[slot].get() : nullptr;
+}
+
+void SystemWaveTrace::ResetStampAuditReports()
+{
+    for (size_t slot = 0; slot < kMaxAuditedSlots; ++slot)
+    {
+        if (m_StampAuditLogs[slot])
+            m_StampAuditLogs[slot]->ResetReports();
+    }
+}
+#endif
 
 SystemWaveTrace::BodyInterval::BodyInterval([[maybe_unused]] const char* systemName)
 {

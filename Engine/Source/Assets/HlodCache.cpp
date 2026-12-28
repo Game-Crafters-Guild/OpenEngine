@@ -7,16 +7,9 @@
 
 #include <cmath>
 #include <cstring>
-#include <fstream>
+#include <ostream>
 #include <system_error>
 #include <type_traits>
-
-// meshopt version pinned by the vcpkg manifest (member LODs the proxy bakes were
-// meshopt-generated), injected by CMake so a bump invalidates stale cooks — the
-// .gelod F7 discipline. Falls back to a sentinel if the build did not wire it.
-#ifndef GE_MESHOPT_VERSION
-#define GE_MESHOPT_VERSION "unpinned"
-#endif
 
 namespace GameEngine {
 namespace Hlod {
@@ -198,9 +191,10 @@ uint64 ComputeHlodConfigHash(const GridConfig& config, uint8 fbxGeometryVersion,
     h = Hashing::Fnv1a64Value(h, config.VbBudgetBytes);
     h = Hashing::Fnv1a64Value(h, bakerVersion);
     h = Hashing::Fnv1a64Value(h, fbxGeometryVersion);
-    // The proxy merges each member's coarsest COOKED LOD, so a .gelod cook-
+    // The proxy merges each member's coarsest configured COOKED LOD, so a .gelod cook-
     // semantics bump must invalidate .gehlod bakes built from the old cooks.
     h = Hashing::Fnv1a64Value(h, lodGeneratorVersion);
+    // The library that generated the members' levels, from cmake/MeshoptimizerPackage.cmake.
     const char* meshoptVersion = GE_MESHOPT_VERSION;
     h = Hashing::Fnv1a64(meshoptVersion, std::strlen(meshoptVersion), h);
     return h;
@@ -314,6 +308,36 @@ bool ReadMember(const char* data, std::size_t size, std::size_t& cursor, BakedMe
            ReadScalar(data, size, cursor, out.RenderLayers.Bits);
 }
 
+// The cache file's bytes: the header, then each cluster with its members and proxy submeshes.
+void WriteHlodCacheBytes(std::ostream& stream, const HlodBakedScene& scene) {
+    WriteScalar(stream, kHlodCacheMagic);
+    WriteScalar(stream, kHlodCacheFormatVersion);
+    WriteScalar(stream, scene.Key.SourceHash);
+    WriteScalar(stream, scene.Key.ConfigHash);
+    WriteScalar(stream, scene.CellSize);
+    WriteWorldPosition(stream, scene.GridOrigin);
+    WriteScalar(stream, static_cast<uint32>(scene.Clusters.size()));
+
+    for (const BakedCluster& cluster : scene.Clusters) {
+        WriteScalar(stream, cluster.Cell.X);
+        WriteScalar(stream, cluster.Cell.Y);
+        WriteScalar(stream, cluster.Cell.Z);
+        WriteVector3Int(stream, cluster.AnchorSector);
+        WriteVector3(stream, cluster.SphereCenter);
+        WriteScalar(stream, cluster.SphereRadius);
+        WriteVector3(stream, cluster.BoundsMin);
+        WriteVector3(stream, cluster.BoundsMax);
+        WriteScalar(stream, cluster.ClusterSourceHash);
+        WriteScalar(stream, cluster.RenderLayers.Bits);
+        WriteScalar(stream, static_cast<uint32>(cluster.Members.size()));
+        for (const BakedMemberRef& member : cluster.Members)
+            WriteMember(stream, member);
+        WriteScalar(stream, static_cast<uint32>(cluster.Submeshes.size()));
+        for (const BakedSubmesh& submesh : cluster.Submeshes)
+            WriteSubmesh(stream, submesh);
+    }
+}
+
 } // namespace
 
 bool WriteHlodCache(const std::filesystem::path& file, const HlodBakedScene& scene) {
@@ -323,50 +347,11 @@ bool WriteHlodCache(const std::filesystem::path& file, const HlodBakedScene& sce
     std::error_code fileError;
     const std::filesystem::path parent = file.parent_path();
     if (!parent.empty())
-        std::filesystem::create_directories(parent, fileError);
+        std::filesystem::create_directories(FileSystem::ExtendedLengthPath(parent), fileError);
 
-    const std::filesystem::path temporary = FileSystem::MakeTemporarySiblingPath(file);
-    {
-        std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
-        if (!stream)
-            return false;
-
-        WriteScalar(stream, kHlodCacheMagic);
-        WriteScalar(stream, kHlodCacheFormatVersion);
-        WriteScalar(stream, scene.Key.SourceHash);
-        WriteScalar(stream, scene.Key.ConfigHash);
-        WriteScalar(stream, scene.CellSize);
-        WriteWorldPosition(stream, scene.GridOrigin);
-        WriteScalar(stream, static_cast<uint32>(scene.Clusters.size()));
-
-        for (const BakedCluster& cluster : scene.Clusters) {
-            WriteScalar(stream, cluster.Cell.X);
-            WriteScalar(stream, cluster.Cell.Y);
-            WriteScalar(stream, cluster.Cell.Z);
-            WriteVector3Int(stream, cluster.AnchorSector);
-            WriteVector3(stream, cluster.SphereCenter);
-            WriteScalar(stream, cluster.SphereRadius);
-            WriteVector3(stream, cluster.BoundsMin);
-            WriteVector3(stream, cluster.BoundsMax);
-            WriteScalar(stream, cluster.ClusterSourceHash);
-            WriteScalar(stream, cluster.RenderLayers.Bits);
-            WriteScalar(stream, static_cast<uint32>(cluster.Members.size()));
-            for (const BakedMemberRef& member : cluster.Members)
-                WriteMember(stream, member);
-            WriteScalar(stream, static_cast<uint32>(cluster.Submeshes.size()));
-            for (const BakedSubmesh& submesh : cluster.Submeshes)
-                WriteSubmesh(stream, submesh);
-        }
-
-        stream.flush();
-        if (!stream.good()) {
-            stream.close();
-            std::filesystem::remove(temporary, fileError);
-            return false;
-        }
-    }
-
-    return FileSystem::PublishFile(temporary, file);
+    // A partial write never replaces the cache.
+    return FileSystem::ReplaceFileContents(file,
+                                           [&scene](std::ostream& stream) { WriteHlodCacheBytes(stream, scene); });
 }
 
 HlodCacheStatus ReadHlodCache(const std::filesystem::path& file,

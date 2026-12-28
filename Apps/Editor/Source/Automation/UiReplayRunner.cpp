@@ -6,6 +6,7 @@
 #include "Mathematics/Interpolation.h"
 #include "Types/Fnv1a.h"
 #include "Types/FormatNumber.h"
+#include "Types/PathUtils.h"
 #include "Panels/LogView.h"
 #include "UI/UIManager.h"
 #include "UI/UIElement.h"
@@ -195,7 +196,7 @@ bool UiReplayRunner::Initialize(const Config& cfg, std::string* outError)
     if (!m_Out.is_open())
     {
         if (outError)
-            *outError = "UiReplayRunner: failed to open output log: " + m_Cfg.outputJsonlPath.string();
+            *outError = "UiReplayRunner: failed to open output log: " + PathToUtf8(m_Cfg.outputJsonlPath);
         return false;
     }
 
@@ -204,15 +205,15 @@ bool UiReplayRunner::Initialize(const Config& cfg, std::string* outError)
     Logger::Log::Info("UIReplay: enabled scenario='{}' events={} out='{}' exitAfterFrames={}",
                       m_ScenarioName,
                       (int)m_Events.size(),
-                      m_Cfg.outputJsonlPath.string(),
+                      PathToUtf8(m_Cfg.outputJsonlPath),
                       (unsigned long long)m_Cfg.exitAfterFrames);
 
     // Header record
     json hdr;
     hdr["kind"] = "ui_replay_begin";
     hdr["scenario"] = m_ScenarioName;
-    hdr["scenarioPath"] = m_Cfg.scenarioPath.string();
-    hdr["output"] = m_Cfg.outputJsonlPath.string();
+    hdr["scenarioPath"] = PathToUtf8(m_Cfg.scenarioPath);
+    hdr["output"] = PathToUtf8(m_Cfg.outputJsonlPath);
     hdr["exitAfterFrames"] = m_Cfg.exitAfterFrames;
     WriteJsonl(hdr);
 
@@ -248,7 +249,7 @@ bool UiReplayRunner::LoadScenario(const std::filesystem::path& p, std::string* o
     if (!in.is_open())
     {
         if (outError)
-            *outError = "UiReplayRunner: failed to open scenario: " + p.string();
+            *outError = "UiReplayRunner: failed to open scenario: " + PathToUtf8(p);
         return false;
     }
 
@@ -259,11 +260,11 @@ bool UiReplayRunner::LoadScenario(const std::filesystem::path& p, std::string* o
     if (root.is_discarded())
     {
         if (outError)
-            *outError = "UiReplayRunner: scenario JSON parse error (invalid JSON): " + p.string();
+            *outError = "UiReplayRunner: scenario JSON parse error (invalid JSON): " + PathToUtf8(p);
         return false;
     }
 
-    m_ScenarioName = root.value("name", p.filename().string());
+    m_ScenarioName = root.value("name", PathToUtf8(p.filename()));
     m_MinFrames = root.value("minFrames", 0ull);
     m_Events.clear();
     m_NextEventIndex = 0;
@@ -2854,12 +2855,11 @@ void UiReplayRunner::ConsumePixelRgb(const std::uint8_t* data, std::uint32_t wid
         // File will be written next to the jsonl log, and name is derived from the log stem.
         try
         {
-            const std::filesystem::path outDir = m_Cfg.outputJsonlPath.parent_path();
-            const std::string stem = m_Cfg.outputJsonlPath.stem().string();
-            const std::filesystem::path ppmPath =
-                outDir / (stem + ".frame" + std::to_string(meta.Frame) + ".x" + std::to_string(meta.SrcX) + ".y" +
-                          std::to_string(meta.SrcY) + ".w" + std::to_string(width) + ".h" +
-                          std::to_string(height) + ".ppm");
+            std::filesystem::path ppmName = m_Cfg.outputJsonlPath.stem();
+            ppmName += ".frame" + std::to_string(meta.Frame) + ".x" + std::to_string(meta.SrcX) + ".y" +
+                       std::to_string(meta.SrcY) + ".w" + std::to_string(width) + ".h" + std::to_string(height) +
+                       ".ppm";
+            const std::filesystem::path ppmPath = m_Cfg.outputJsonlPath.parent_path() / ppmName;
 
             std::ofstream ppm(ppmPath, std::ios::binary);
             if (ppm.is_open())
@@ -2871,7 +2871,7 @@ void UiReplayRunner::ConsumePixelRgb(const std::uint8_t* data, std::uint32_t wid
                     ppm.write(reinterpret_cast<const char*>(row), (std::streamsize)((size_t)width * 3ull));
                 }
             }
-            ppmPathStr = ppmPath.string();
+            ppmPathStr = PathToUtf8(ppmPath);
         }
         catch (...)
         {

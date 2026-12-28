@@ -39,6 +39,9 @@ class IncludeGraph
     // itself is left out. `lines` are its raw lines, so a component header is not read twice.
     std::vector<const IncludedHeader*> Closure(const std::filesystem::path& file, const std::vector<std::string>& lines);
 
+    // Each header that a closure read, sorted by path.
+    std::vector<const IncludedHeader*> ReadHeaders() const;
+
   private:
     struct Node
     {

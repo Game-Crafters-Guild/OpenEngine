@@ -115,7 +115,10 @@ bool ReconcileFencePieces(ECS::World& world, ECS::EntityHandle parent,
         const FencePieceEntity& kept = pieces[index];
         if (auto* t = world.GetComponentForWrite<Components::Transform>(kept.Entity))
             SplineLayout::WriteParentLocalPose(*t, invPlacerFrame, *emission.Pose, emission.Axis, emission.LengthScale);
-        if (kept.Signature != emission.Signature)
+        // The signature names the mesh only.
+        const auto* keptRenderer = world.GetComponent<Components::MeshRenderer>(kept.Entity);
+        if (kept.Signature != emission.Signature || !keptRenderer ||
+            keptRenderer->materialAssetGuid != emission.Source->Renderer.materialAssetGuid)
         {
             world.AddComponentImmediate(kept.Entity, emission.Source->Renderer);
             world.AddComponentImmediate(kept.Entity, emission.Source->Bounds);

@@ -87,7 +87,9 @@ void IBLGenNode::ScheduleBrdfLutBake(RenderGraph::RGFrame& frame, IDevice& devic
     // content is discardable). Dedup-by-handle fuses with the world-pass import.
     const RenderGraph::RGTexture lut = frame.ImportExternalTexture(
         "IBL_BrdfLut", feature.GetBrdfLut(), ResourceState::Common, TextureFormat{}, 1, 1);
-    frame.AddComputePass(
+    // A graphics-queue pass, because that queue also uploads the LUT's seed (CreateBrdfLut): nothing waits
+    // for the upload, so only the order of one queue puts the bake after it.
+    frame.AddPass(
         "IBLGen.BrdfLut", PassPhase::kEarlySetup,
         [lut](RenderGraph::RGPassBuilder& p) {
             p.Write(lut, RenderGraph::RGTextureWrite::Storage);
@@ -116,14 +118,9 @@ void IBLGenNode::ScheduleBrdfLutBake(RenderGraph::RGFrame& frame, IDevice& devic
             cl->Dispatch(g, g, 1);
             feat->MarkBrdfLutBaked();
         });
-    // Resting-state contract: the bake leaves the LUT GENERAL on the compute
-    // queue; the export contract restores ShaderReadOnly at frame end (the
-    // sentinel transition records on the queue that last touched the LUT, with
-    // derived submission edges), so the resting state every later import
-    // declares (ResourceState::ShaderResource, RenderServicesWorldPass) is
-    // TRUE. The graph-authoritative oldLayout rule records import claims
-    // verbatim: a false claim parks the image in GENERAL under sampling
-    // (VUID-09600 startup storm).
+    // The bake leaves the LUT in GENERAL, and this export moves it to ShaderReadOnly at the end of the frame.
+    // Every later import (RenderServicesWorldPass) declares that state, and the graph takes an import's state
+    // without a check: a wrong one leaves the image in GENERAL under sampling (VUID-09600).
     frame.MarkOutput(lut, RenderGraph::RGImageLayout::ShaderReadOnly);
 }
 

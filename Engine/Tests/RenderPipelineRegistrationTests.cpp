@@ -352,6 +352,16 @@ class PipelineRegistrationTest : public testing::Test
         return TestLog::CountLinesContaining(messages, "RenderPipeline '");
     }
 
+    // The lines that the pipeline itself logged: each begins with its name. A line of another
+    // system can hold the same word in a path, for example in the name of the temporary folder.
+    static size_t PipelineLines(const std::vector<std::string>& lines)
+    {
+        size_t count = 0;
+        for (const std::string& line : lines)
+            count += line.starts_with("RenderPipeline") || line.starts_with("[RenderPipeline]");
+        return count;
+    }
+
     // Writes `text` as an asset-relative file under the project's Assets.
     void WriteAsset(const char* relativePath, const char* text)
     {
@@ -380,6 +390,7 @@ TEST_F(PipelineRegistrationTest, ALoadingRequestKeepsTheLastGoodPipelineDrawing)
     EXPECT_FALSE(gate.IsReleased()) << "the frame waited for the pipeline's load";
     ASSERT_TRUE(gate.WaitForEntered(1));
     Frame();
+    ASSERT_NE(services->Spine().ActiveBlueprint(), nullptr);
     EXPECT_EQ(services->Spine().ActiveBlueprint()->pipelineName, "LastGood");
     EXPECT_EQ(services->Spine().ActiveBlueprintGen(), lastGood) << "a frame applied a pipeline during the load";
     EXPECT_FALSE(services->Spine().ActivePipelineStandIn().IsActive());
@@ -389,6 +400,7 @@ TEST_F(PipelineRegistrationTest, ALoadingRequestKeepsTheLastGoodPipelineDrawing)
     gate.Release();
     DrainLoads();
     Frame();
+    ASSERT_NE(services->Spine().ActiveBlueprint(), nullptr);
     EXPECT_EQ(services->Spine().ActiveBlueprint()->pipelineName, "Replacement");
     const uint64_t replaced = services->Spine().ActiveBlueprintGen();
     Frame();
@@ -459,6 +471,7 @@ TEST_F(PipelineRegistrationTest, DefaultPathRecoversAfterFirstModuleRegistration
     services->Spine().ReconcileModuleNodeRegistrations("LateProjectModule", 1);
     Build();
     EXPECT_FALSE(services->Spine().LastCompileReport().Rejected);
+    ASSERT_NE(services->Spine().ActiveBlueprint(), nullptr);
     EXPECT_EQ(services->Spine().ActiveBlueprint()->pipelineName, "AuthoredLatePipeline");
     EXPECT_EQ(services->Spine().LastCompileReport().SourceHash, sourceHash);
     EXPECT_EQ(fs::last_write_time(pipelineFile), time);
@@ -493,6 +506,7 @@ TEST_F(PipelineRegistrationTest, ResolvedAfterModuleRegistrationIsActiveBeforeTh
     EXPECT_EQ(services->Spine().ActiveBlueprint()->pipelineName, "GamePipeline");
     const auto generation = services->Spine().ActiveBlueprintGen();
     Build();
+    ASSERT_NE(services->Spine().ActiveBlueprint(), nullptr);
     EXPECT_EQ(services->Spine().ActiveBlueprint()->pipelineName, "GamePipeline");
     EXPECT_EQ(services->Spine().ActiveBlueprintGen(), generation);
 }
@@ -627,6 +641,19 @@ TEST_F(PipelineRegistrationTest, StillInvalidRetriesOnceAndRejectedRegistrations
     EXPECT_EQ(counters.Constructed, 2u);
 }
 
+// A project's module gives its type the program kind through the spine, so the compiler checks the program
+// its passes name. Red when RegisterPipelineNodeType does not pass the kind to the registry.
+TEST_F(PipelineRegistrationTest, ATypeRegisteredThroughTheSpineKeepsItsProgramKind)
+{
+    ASSERT_TRUE(services->Spine().RegisterPipelineNodeType(
+        "LateCompute", [this]
+        { return std::make_unique<LateNode>(counters); }, true,
+        RenderPipelineProgramKind::Compute));
+    const RenderPipelineNodeTypeInfo* info = services->Spine().GetPipelineNodeRegistry()->Find("LateCompute");
+    ASSERT_NE(info, nullptr);
+    EXPECT_EQ(info->ProgramKind, RenderPipelineProgramKind::Compute);
+}
+
 TEST_F(PipelineRegistrationTest, SuccessfulRegistrationsCoalesceAndPinnedBlueprintKeepsOwnership)
 {
     Write(R"({"id":"A","type":"LateA"},{"id":"B","type":"LateB"})");
@@ -655,6 +682,7 @@ TEST_F(PipelineRegistrationTest, SuccessfulRegistrationsCoalesceAndPinnedBluepri
     ASSERT_TRUE(Register("AfterPin"));
     Build();
     Build();
+    ASSERT_NE(services->Spine().ActiveBlueprint(), nullptr);
     EXPECT_EQ(services->Spine().ActiveBlueprint()->pipelineName, "ProgrammaticOwner");
     EXPECT_EQ(services->Spine().ActiveBlueprintGen(), generation);
     EXPECT_EQ(Rejections(), 2u);
@@ -666,6 +694,7 @@ TEST_F(PipelineRegistrationTest, RetainsLastGoodUntilMissingTypeArrivesAndUsesTh
     Write(R"({"id":"Ready","type":"Ready"})", "LastGood");
     Build();
     ASSERT_FALSE(services->Spine().LastCompileReport().Rejected);
+    ASSERT_NE(services->Spine().ActiveBlueprint(), nullptr);
     ASSERT_EQ(services->Spine().ActiveBlueprint()->pipelineName, "LastGood");
     const auto goodGeneration = services->Spine().ActiveBlueprintGen();
 
@@ -677,6 +706,7 @@ TEST_F(PipelineRegistrationTest, RetainsLastGoodUntilMissingTypeArrivesAndUsesTh
     const auto resident = assets.GetAsset(guid);
     Build();
     ASSERT_TRUE(services->Spine().LastCompileReport().Rejected);
+    ASSERT_NE(services->Spine().ActiveBlueprint(), nullptr);
     EXPECT_EQ(services->Spine().ActiveBlueprint()->pipelineName, "LastGood");
     EXPECT_EQ(services->Spine().ActiveBlueprintGen(), goodGeneration);
     const auto rejectedHash = services->Spine().LastCompileReport().SourceHash;
@@ -687,6 +717,7 @@ TEST_F(PipelineRegistrationTest, RetainsLastGoodUntilMissingTypeArrivesAndUsesTh
     ASSERT_TRUE(Register("Late"));
     Build();
     EXPECT_FALSE(services->Spine().LastCompileReport().Rejected);
+    ASSERT_NE(services->Spine().ActiveBlueprint(), nullptr);
     EXPECT_EQ(services->Spine().ActiveBlueprint()->pipelineName, "Replacement");
     EXPECT_EQ(services->Spine().LastCompileReport().SourceHash, rejectedHash);
     EXPECT_EQ(assets.GetAsset(guid).get(), resident.get());
@@ -727,6 +758,7 @@ TEST_F(PipelineRegistrationTest, ARefusedPipelineReportsTheStandInDrawingInItsPl
     ECS::ClearActiveRegistrationModule();
     services->Spine().ReconcileModuleNodeRegistrations("LateProjectModule", 1);
     Build();
+    ASSERT_NE(services->Spine().ActiveBlueprint(), nullptr);
     EXPECT_EQ(services->Spine().ActiveBlueprint()->pipelineName, "AuthoredLatePipeline");
     EXPECT_FALSE(services->Spine().ActivePipelineStandIn().IsActive());
     EXPECT_GT(services->Spine().ActivePipelineStandIn().Generation, generation);
@@ -811,7 +843,7 @@ TEST_F(PipelineRegistrationTest, AScriptPassWaitsWhileTheRestOfThePipelineDraws)
         allProblems += line + "\n";
     // The fixture's world logs warnings of its own (no staged adapter shaders, no world id); the
     // pipeline must log none.
-    EXPECT_EQ(TestLog::CountLinesContaining(problems, "RenderPipeline"), 0u)
+    EXPECT_EQ(PipelineLines(problems), 0u)
         << "the wait logged a pipeline warning or error:\n" << allProblems;
     EXPECT_EQ(TestLog::CountLinesContaining(problems, "ForwardPlus.rendergraph"), 0u)
         << "the wait logged a warning or error about the request:\n" << allProblems;
@@ -1025,6 +1057,7 @@ TEST_F(PipelineRegistrationTest, AnEditedStandInIsCompiledAgain)
     const auto guid = assets.ResolveAssetGuid("RenderPipelines/ForwardPlus.rendergraph", kAssetSourceAliasEditor);
     ASSERT_EQ(assets.ReloadAssetNow(guid), ReloadOutcome::Reloaded);
     Build();
+    ASSERT_NE(services->Spine().ActiveBlueprint(), nullptr);
     EXPECT_EQ(services->Spine().ActiveBlueprint()->pipelineName, "EngineStandInEdited");
     EXPECT_EQ(services->Spine().ActiveBlueprintGen(), generation + 1);
 }
@@ -1042,6 +1075,7 @@ TEST_F(PipelineRegistrationTest, AStandInDrawingForARefusedRequestCompilesNothin
     for (int step = 0; step < 10; ++step)
         Build();
     EXPECT_EQ(services->Spine().LastCompileReport().Compiles, compiles) << "an unchanged frame compiled a pipeline";
+    ASSERT_NE(services->Spine().ActiveBlueprint(), nullptr);
     EXPECT_EQ(services->Spine().ActiveBlueprint()->pipelineName, "EngineStandIn");
 }
 

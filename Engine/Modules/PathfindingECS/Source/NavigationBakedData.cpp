@@ -65,12 +65,16 @@ Pathfinding::NavSurfaceData MakeNavigationBakedData(const NavigationSurface& sur
     return data;
 }
 
+bool NavigationBakedDataMatchesSettings(const Pathfinding::NavSurfaceData& data, const NavigationSurface& surface)
+{
+    return data.BakeSettingsHash == BakeSettingsHash(surface) && data.Profiles.size() == 1 &&
+           data.Profiles[0].SettingsHash == ProfileSettingsHash(surface) && data.Profiles[0].Charts.size() == 1;
+}
+
 bool NavigationBakedDataMatches(const Pathfinding::NavSurfaceData& data, const NavigationSurface& surface,
                                 const Pathfinding::NavMeshChart& chart)
 {
-    return data.BakeSettingsHash == BakeSettingsHash(surface) && data.Profiles.size() == 1 &&
-           data.Profiles[0].SettingsHash == ProfileSettingsHash(surface) && data.Profiles[0].Charts.size() == 1 &&
-           data.Profiles[0].Charts[0].Chart == chart;
+    return NavigationBakedDataMatchesSettings(data, surface) && data.Profiles[0].Charts[0].Chart == chart;
 }
 
 } // namespace GameEngine::PathfindingECS

@@ -6,6 +6,7 @@
 #include "Scene/SceneValue.h"
 #include "Serialization/JsonRead.h"
 #include "Types/ParseNumber.h"
+#include "Types/PathUtils.h"
 
 #include <nlohmann/json.hpp>
 
@@ -360,7 +361,7 @@ bool DayCycleProfile::Load()
     ByteBuffer bytes;
     if (!ReadFileBytesShared(GetPath(), bytes))
     {
-        Logger::Log::Error("Day Cycle profile '{}' could not be read", GetPath().string());
+        Logger::Log::Error("Day Cycle profile '{}' could not be read", PathToNativeUtf8(GetPath()));
         SetState(AssetState::Failed);
         return false;
     }
@@ -408,7 +409,7 @@ std::shared_ptr<const DayCycleProfileData> DayCycleProfile::ParseBytes(std::span
     if (!ParseDayCycleProfile(std::string_view(reinterpret_cast<const char*>(data.data()), data.size()), *parsed,
                               error))
     {
-        Logger::Log::Error("Day Cycle profile '{}' was not loaded: {}", GetPath().string(), error);
+        Logger::Log::Error("Day Cycle profile '{}' was not loaded: {}", PathToNativeUtf8(GetPath()), error);
         return nullptr;
     }
     return parsed;

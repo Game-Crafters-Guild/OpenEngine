@@ -343,7 +343,8 @@ TEST(PlanetPageRequester, AWedgePastTheSlotsIsRequestedALevelCoarserEverywhereUn
     requester.Configure(P600(slots, relief), PageRequestArea::Wedge);
     const PageRequestCamera camera = P600LandingEye(kEditorViewAspect, relief);
     std::vector<PageStreaming::PageWant> wants;
-    const PageSlotFit fit = requester.BuildWithinSlots(std::span(&camera, 1), SurfaceView(), slots, wants);
+    PageSlotFit fit;
+    ASSERT_TRUE(requester.BuildWithinSlots(std::span(&camera, 1), SurfaceView(), slots, wants, fit));
     const uint32 passes = fit.Passes;
     RecordProperty("passes", static_cast<int>(passes));
     RecordProperty("requested", static_cast<int>(wants.size()));
@@ -372,10 +373,11 @@ TEST(PlanetPageRequester, TheDesktopSurfaceSlotsHoldTheP600LandingWedge)
     RecordProperty("requested_16x9", static_cast<int>(wants.size()));
     EXPECT_LE(wants.size(), slots);
     const PageRequestCamera editor = P600LandingEye(kEditorViewAspect, relief);
-    const uint32 passes = requester.BuildWithinSlots(std::span(&editor, 1), SurfaceView(), slots, wants).Passes;
+    PageSlotFit fit;
+    ASSERT_TRUE(requester.BuildWithinSlots(std::span(&editor, 1), SurfaceView(), slots, wants, fit));
     RecordProperty("requested_editor", static_cast<int>(wants.size()));
-    RecordProperty("passes_editor", static_cast<int>(passes));
-    EXPECT_LE(passes, 1u);
+    RecordProperty("passes_editor", static_cast<int>(fit.Passes));
+    EXPECT_LE(fit.Passes, 1u);
 }
 
 // The desktop planet slots and the P-600 wants of three views are pinned: the landing eye in a 16:9 view
@@ -465,4 +467,68 @@ TEST(PlanetPageRequester, AReconfiguredRequesterRequestsWhatAFreshOneRequests)
         EXPECT_EQ(wants[i].Address, expected[i].Address);
         EXPECT_EQ(wants[i].Distance, expected[i].Distance);
     }
+}
+
+// A parked camera's request is walked once: the build after it visits no page and writes nothing. Each
+// input of the walk is part of the stamp: the cameras, the view, the slots and the configuration.
+TEST(PlanetPageRequester, AParkedCameraWalksItsRequestOnce)
+{
+    const Components::TerrainPlanetRelief relief{60.0f, 6.0f, 4u};
+    const PlanetPageRequestTerrain planet = Planet(2000.0, 0.5f, relief);
+    const Mathematics::WorldPosition eye = Mathematics::WorldPosition::FromVector3(At(Unit(1, 0, 0), 2100.0));
+    std::vector<PageRequestCamera> cameras{PageRequestCamera{eye, {0.0f, 0.0f, 1.0f}, 0.6f, true}};
+    PlanetPageRequester requester;
+    requester.Configure(planet, PageRequestArea::Wedge);
+    std::vector<PageStreaming::PageWant> wants;
+    PageSlotFit fit;
+    ASSERT_TRUE(requester.BuildWithinSlots(cameras, SurfaceView(), 128u, wants, fit));
+    ASSERT_GE(fit.Passes, 1u) << "the pose must pass the slots for the fit to act";
+
+    const uint64 walked = requester.PagesWalked();
+    EXPECT_GT(walked, 0u);
+    std::vector<PageStreaming::PageWant> again;
+    PageSlotFit againFit;
+    EXPECT_FALSE(requester.BuildWithinSlots(cameras, SurfaceView(), 128u, again, againFit));
+    EXPECT_EQ(requester.PagesWalked(), walked) << "a parked camera walked the pyramid again";
+    EXPECT_TRUE(again.empty()) << "a skipped build wrote its output";
+    EXPECT_EQ(againFit.FullDetailPages, 0u) << "a skipped build wrote its fit";
+
+    EXPECT_TRUE(requester.BuildWithinSlots(cameras, SurfaceView(), 256u, again, againFit)) << "other slots";
+    EXPECT_TRUE(requester.Build(cameras, SurfaceView(), again)) << "no slot limit";
+    EXPECT_FALSE(requester.Build(cameras, SurfaceView(), again));
+    cameras[0].Forward = {0.0f, 1.0f, 0.0f};
+    EXPECT_TRUE(requester.Build(cameras, SurfaceView(), again)) << "the camera turned";
+    cameras.push_back(DiscCamera(At(Unit(0, 1, 0), 2100.0)));
+    EXPECT_TRUE(requester.Build(cameras, SurfaceView(), again)) << "a second camera";
+    EXPECT_TRUE(requester.Build(cameras, ModelView(), again)) << "another view";
+    requester.Configure(planet, PageRequestArea::Wedge);
+    EXPECT_TRUE(requester.Build(cameras, ModelView(), again)) << "configured again";
+}
+
+// A camera that drifts by ten centimeters a frame: the request that stands in each frame is the one that a
+// fresh requester walks there, so a small move is never held back until it is large.
+TEST(PlanetPageRequester, ASlowDriftKeepsTheRequestThatAFreshOneWalks)
+{
+    constexpr uint32 kFrames = 400u;
+    constexpr float32 kStepMeters = 0.1f;
+    const Components::TerrainPlanetRelief relief{60.0f, 6.0f, 4u};
+    const PlanetPageRequestTerrain planet = Planet(2000.0, 0.5f, relief);
+    PlanetPageRequester drifting;
+    drifting.Configure(planet, PageRequestArea::Disc);
+    PlanetPageRequester fresh;
+    std::vector<PageStreaming::PageWant> standing;
+    std::vector<PageStreaming::PageWant> first;
+    std::vector<PageStreaming::PageWant> expected;
+    for (uint32 frame = 0; frame < kFrames; ++frame)
+    {
+        const PageRequestCamera camera =
+            DiscCamera(Mathematics::Vector3(2100.0f, static_cast<float32>(frame) * kStepMeters, 0.0f));
+        drifting.Build(std::span(&camera, 1), ModelView(), standing);
+        fresh.Configure(planet, PageRequestArea::Disc);
+        ASSERT_TRUE(fresh.Build(std::span(&camera, 1), ModelView(), expected));
+        ASSERT_EQ(standing, expected) << "frame " << frame;
+        if (frame == 0)
+            first = expected;
+    }
+    EXPECT_NE(Keys(first), Keys(standing)) << "the drift must change the wanted pages for the check to mean anything";
 }

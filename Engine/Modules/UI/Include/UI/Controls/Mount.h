@@ -238,11 +238,10 @@ private:
     void SetTargetToNullDueToDestruction()
     {
         m_Target = nullptr;
-        // The destroyed target (or a descendant) may be cached as the
-        // manager's hover/capture element. Hover recovery revalidates those
-        // pointers only when the structure generation moves — an externally
-        // owned target dying with no RemoveChild in its chain must bump it,
-        // or the stale pointer survives until the next structural change.
+        // The destroyed target (or a descendant) may be the manager's cached
+        // hover element. Hover recovery revalidates it only when the structure
+        // generation moves, so an externally owned target that dies with no
+        // RemoveChild in its chain must bump it.
         if (UIManager* owner = GetOwnerManager())
             UIManagerNotifyTreeStructureChanged(owner);
     }

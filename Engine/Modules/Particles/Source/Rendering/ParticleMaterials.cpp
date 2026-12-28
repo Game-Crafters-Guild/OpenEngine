@@ -5,6 +5,7 @@
 #include "Components/Rendering/ParticleRenderer.h"
 #include "Engine/Rendering/PackageShaderDirs.h"
 #include "GPUFogParticles/GPUFogParticlesMaterial.h"
+#include "Particles/Assets/ParticleSheet/ParticleSheetDocument.h"
 #include "Rendering/Materials/MaterialBlend/MaterialBlendComposite.h"
 #include "Rendering/Materials/Shader/ShaderComposer.h"
 
@@ -40,6 +41,24 @@ MaterialDocument ProceduralSmokeMaterial()
     doc.properties[std::string(GPUFogParticles::kEdgeSoftness)] = kEdgeSoftness;
     return doc;
 }
+
+// Whether an unlit particle takes the exposure weight of `source`. Only an Unlit material's weight counts: the load
+// fills 1 into every StandardPBR material, so there the value does not show that an author chose it.
+bool AuthorsUnlitExposureWeight(const MaterialDocument* source)
+{
+    return source && source->lightingModel == Rendering::LightingModel::kUnlitName &&
+           source->properties.contains("emissiveExposureWeight");
+}
+
+// Whether the blend scales a particle's color by its alpha: source factor SrcAlpha, as in straight alpha and in
+// SrcAlpha / One. Min and Max take no factor.
+bool BlendScalesColorByAlpha(const std::optional<MaterialBlendState>& authored)
+{
+    const MaterialBlendState blend = authored.value_or(MaterialBlendState{});
+    return blend.SrcColorFactor == MaterialBlendFactor::SrcAlpha && blend.ColorOp != MaterialBlendOp::Min &&
+           blend.ColorOp != MaterialBlendOp::Max;
+}
+
 // The power of the near fade a particle's colour and emission take beyond what the alpha already gives
 // them (GE_ParticleNearFadeColorScale). The alpha always carries the fade once.
 // - Add, destination OneMinusSrcAlpha: the sprite hides what is behind it by its faded alpha, so its
@@ -62,6 +81,27 @@ float NearFadeColorExponent(const std::optional<MaterialBlendState>& authored)
     case BlendComposite::AdditivePremultiplied:
         return 2.0f;
     case BlendComposite::Over:
+    case BlendComposite::AdditiveOther:
+    case BlendComposite::Multiply:
+    case BlendComposite::Other:
+        break;
+    }
+    return 0.0f;
+}
+
+// How the vertex stage keeps the light of a sprite it draws one pixel wide (GE_ParticleHeldSize): 1 where the alpha
+// carries the light (straight alpha, SrcAlpha / One), 2 where the colour also does (premultiplied, One / One), 0 for
+// every other blend: a multiply or a min darkens what is behind it by its colour, not by its area.
+float SubpixelHold(const std::optional<MaterialBlendState>& authored)
+{
+    switch (ClassifyBlendComposite(authored))
+    {
+    case BlendComposite::Over:
+    case BlendComposite::AdditiveStraight:
+        return 1.0f;
+    case BlendComposite::PremultipliedOver:
+    case BlendComposite::AdditivePremultiplied:
+        return 2.0f;
     case BlendComposite::AdditiveOther:
     case BlendComposite::Multiply:
     case BlendComposite::Other:
@@ -101,12 +141,25 @@ std::vector<std::string> ParticleSurfaceTextureKeys(const AssetManager& assets)
     return cached.Keys;
 }
 
-MaterialDocument BuildParticleRenderMaterialDocument(const Components::ParticleRenderer& renderer,
-                                                     const MaterialDocument* source,
+Components::ParticleRenderer WithParticleSheetCells(const Components::ParticleRenderer& renderer,
+                                                    const ParticleSheet* sheet)
+{
+    Components::ParticleRenderer cells = renderer;
+    if (!sheet || renderer.Lighting != Components::ParticleLightingMode::Lit)
+        return cells;
+    cells.Texture.Set(sheet->Color);
+    cells.Columns = sheet->Columns;
+    cells.Rows = sheet->Rows;
+    cells.FrameCount = sheet->FrameCount;
+    return cells;
+}
+
+MaterialDocument BuildParticleRenderMaterialDocument(const Components::ParticleRenderer& authored,
+                                                     const ParticleSheet* sheet, const MaterialDocument* source,
                                                      std::span<const std::string> surfaceTextureKeys)
 {
     using Components::ParticleLightingMode;
-    using Components::ParticleSixWayLayout;
+    const Components::ParticleRenderer renderer = WithParticleSheetCells(authored, sheet);
     MaterialDocument doc = source ? *source : ProceduralSmokeMaterial();
     doc.surfaceShaderGuid.clear();
     doc.vertexModifierGuid.clear();
@@ -121,6 +174,8 @@ MaterialDocument BuildParticleRenderMaterialDocument(const Components::ParticleR
                       { return std::ranges::find(surfaceTextureKeys, texture.first) == surfaceTextureKeys.end(); });
     const bool lit = renderer.Lighting != ParticleLightingMode::Unlit;
     doc.lightingModel = lit ? "StandardPBR" : "Unlit";
+    if (!lit && !AuthorsUnlitExposureWeight(source))
+        doc.properties["emissiveExposureWeight"] = kDefaultUnlitParticleExposureWeight;
     doc.alphaMode = MaterialAlphaMode::Blend;
     doc.doubleSided = true;
     doc.keywords = {"PARTICLE_BUFFER"};
@@ -132,17 +187,17 @@ MaterialDocument BuildParticleRenderMaterialDocument(const Components::ParticleR
         doc.keywords.push_back("PARTICLE_TEXTURE");
     if (lit)
         doc.keywords.push_back("PARTICLE_LIT");
-    const bool sixWay = renderer.Lighting == ParticleLightingMode::SixWay && !renderer.SixWayMapA.IsNull() &&
-                        !renderer.SixWayMapB.IsNull();
-    if (sixWay)
+    // The sheet's light maps light the particle from each side; without both it is lit the same from every side.
+    const bool lightMaps = lit && sheet && sheet->HasLightMaps();
+    if (lightMaps)
     {
         doc.keywords.push_back("SIX_WAY");
-        if (renderer.SixWayLayout == ParticleSixWayLayout::RightTopBackRgba)
+        if (sheet->Packing == ParticleSheetPacking::RightTopBackRgba)
             doc.keywords.push_back("SIX_WAY_RGBA");
-        else if (renderer.SixWayLayout == ParticleSixWayLayout::TopLeftRightBottomBackFront)
+        else if (sheet->Packing == ParticleSheetPacking::TopLeftRightBottomBackFront)
             doc.keywords.push_back("SIX_WAY_TOP_LEFT_RIGHT_BOTTOM_BACK_FRONT");
-        doc.textures["positiveAxesMap"] = renderer.SixWayMapA.ToGuid().ToString();
-        doc.textures["negativeAxesMap"] = renderer.SixWayMapB.ToGuid().ToString();
+        doc.textures["positiveAxesMap"] = sheet->LightMapA.ToString();
+        doc.textures["negativeAxesMap"] = sheet->LightMapB.ToString();
     }
     if (!renderer.EmissionTexture.IsNull())
     {
@@ -153,9 +208,9 @@ MaterialDocument BuildParticleRenderMaterialDocument(const Components::ParticleR
                                                          renderer.EmissionColor.b, renderer.EmissionColor.a};
     doc.properties["emissionIntensity"] = std::max(renderer.EmissionIntensity, 0.0f);
     doc.properties["trailTextureTile"] = renderer.TrailTextureTile ? 1.0f : 0.0f;
-    doc.properties["sixWayStrength"] = renderer.SixWayContrast;
-    const uint32 columns = std::clamp(renderer.Columns, 1u, 256u);
-    const uint32 rows = std::clamp(renderer.Rows, 1u, 256u);
+    doc.properties["sixWayStrength"] = lightMaps ? sheet->Contrast : 1.0f;
+    const uint32 columns = std::clamp(renderer.Columns, 1u, kMaxParticleSheetGridCells);
+    const uint32 rows = std::clamp(renderer.Rows, 1u, kMaxParticleSheetGridCells);
     const uint32 cells = columns * rows;
     const uint32 frames = renderer.FrameCount ? std::min(cells, renderer.FrameCount) : cells;
     doc.properties["sheetColumns"] = static_cast<float>(columns);
@@ -168,27 +223,29 @@ MaterialDocument BuildParticleRenderMaterialDocument(const Components::ParticleR
     // Under the default straight-alpha blend a fragment of opacity 0 changes nothing, so the surface
     // discards it unshaded; an authored blend (additive, premultiplied) can draw at opacity 0.
     doc.properties["straightAlphaBlend"] = !doc.blend || *doc.blend == MaterialBlendState{} ? 1.0f : 0.0f;
+    doc.properties["alphaScalesColor"] = BlendScalesColorByAlpha(doc.blend) ? 1.0f : 0.0f;
     doc.properties["nearFadeColorExponent"] = NearFadeColorExponent(doc.blend);
+    doc.properties["subpixelHold"] = SubpixelHold(doc.blend);
     return doc;
 }
 
 std::vector<MaterialDocument> ParticleRenderMaterialShapes()
 {
     using Components::ParticleLightingMode;
-    using Components::ParticleSixWayLayout;
     // A program depends on which maps are assigned, never on which asset they name.
     const GUID placeholder = GUID::Derive(GUID::Null(), "engine/particles/material-shape-placeholder");
+    // Unlit, Lit, and Lit with a sheet's light maps in each packing.
     struct Lighting
     {
         ParticleLightingMode Mode;
-        ParticleSixWayLayout Layout;
+        std::optional<ParticleSheetPacking> LightMaps;
     };
     constexpr std::array<Lighting, 5> kLightings = {{
-        {ParticleLightingMode::Unlit, ParticleSixWayLayout::SignedAxes},
-        {ParticleLightingMode::Lit, ParticleSixWayLayout::SignedAxes},
-        {ParticleLightingMode::SixWay, ParticleSixWayLayout::SignedAxes},
-        {ParticleLightingMode::SixWay, ParticleSixWayLayout::RightTopBackRgba},
-        {ParticleLightingMode::SixWay, ParticleSixWayLayout::TopLeftRightBottomBackFront},
+        {ParticleLightingMode::Unlit, std::nullopt},
+        {ParticleLightingMode::Lit, std::nullopt},
+        {ParticleLightingMode::Lit, ParticleSheetPacking::SignedAxes},
+        {ParticleLightingMode::Lit, ParticleSheetPacking::RightTopBackRgba},
+        {ParticleLightingMode::Lit, ParticleSheetPacking::TopLeftRightBottomBackFront},
     }};
     std::vector<MaterialDocument> shapes;
     for (const Lighting& lighting : kLightings)
@@ -197,17 +254,22 @@ std::vector<MaterialDocument> ParticleRenderMaterialShapes()
             {
                 Components::ParticleRenderer renderer;
                 renderer.Lighting = lighting.Mode;
-                renderer.SixWayLayout = lighting.Layout;
-                if (lighting.Mode == ParticleLightingMode::SixWay)
+                ParticleSheet sheet;
+                if (lighting.LightMaps)
                 {
-                    renderer.SixWayMapA.Set(placeholder);
-                    renderer.SixWayMapB.Set(placeholder);
+                    sheet.Packing = *lighting.LightMaps;
+                    sheet.LightMapA = placeholder;
+                    sheet.LightMapB = placeholder;
                 }
                 if (texture)
+                {
                     renderer.Texture.Set(placeholder);
+                    sheet.Color = placeholder;
+                }
                 if (emission)
                     renderer.EmissionTexture.Set(placeholder);
-                shapes.push_back(BuildParticleRenderMaterialDocument(renderer, nullptr));
+                shapes.push_back(
+                    BuildParticleRenderMaterialDocument(renderer, lighting.LightMaps ? &sheet : nullptr, nullptr));
             }
     return shapes;
 }
@@ -225,7 +287,9 @@ std::span<const ParticleRenderVariant> ParticleRenderVariants()
     constexpr MaterialKeyword kForwardIblBothFogs = kForwardIblFog | MaterialKeyword::VolumetricFog;
     // Each of those, and none, with the volumetric clouds in front of a sprite beyond them.
     constexpr MaterialKeyword kClouds = MaterialKeyword::VolumetricClouds;
-    static constexpr std::array<ParticleRenderVariant, 19> kVariants = {{
+    // Each forward row again with the reactive mask, which the pass writes in a view that resolves with TAA.
+    constexpr MaterialKeyword kReactive = MaterialKeyword::ReactiveMask;
+    static constexpr std::array<ParticleRenderVariant, 37> kVariants = {{
         {"base", MaterialKeyword::None, VertexAttributeFlags::StandardMesh},
         {"forward-color", kForward, VertexAttributeFlags::StandardMesh},
         {"forward-color+tangent", kForward, VertexAttributeFlags::StandardMeshWithTangent},
@@ -246,6 +310,34 @@ std::span<const ParticleRenderVariant> ParticleRenderVariants()
          VertexAttributeFlags::StandardMeshWithTangent},
         {"forward-color-ibl-fog-vfog-clouds", kForwardIblBothFogs | kClouds, VertexAttributeFlags::StandardMesh},
         {"forward-color-ibl-fog-vfog-clouds+tangent", kForwardIblBothFogs | kClouds,
+         VertexAttributeFlags::StandardMeshWithTangent},
+        {"forward-color-reactive", kForward | kReactive, VertexAttributeFlags::StandardMesh},
+        {"forward-color-reactive+tangent", kForward | kReactive, VertexAttributeFlags::StandardMeshWithTangent},
+        {"forward-color-ibl-reactive", kForwardIbl | kReactive, VertexAttributeFlags::StandardMesh},
+        {"forward-color-ibl-reactive+tangent", kForwardIbl | kReactive, VertexAttributeFlags::StandardMeshWithTangent},
+        {"forward-color-ibl-fog-reactive", kForwardIblFog | kReactive, VertexAttributeFlags::StandardMesh},
+        {"forward-color-ibl-fog-reactive+tangent", kForwardIblFog | kReactive,
+         VertexAttributeFlags::StandardMeshWithTangent},
+        {"forward-color-ibl-vfog-reactive", kForwardIblVolumetric | kReactive, VertexAttributeFlags::StandardMesh},
+        {"forward-color-ibl-vfog-reactive+tangent", kForwardIblVolumetric | kReactive,
+         VertexAttributeFlags::StandardMeshWithTangent},
+        {"forward-color-ibl-fog-vfog-reactive", kForwardIblBothFogs | kReactive, VertexAttributeFlags::StandardMesh},
+        {"forward-color-ibl-fog-vfog-reactive+tangent", kForwardIblBothFogs | kReactive,
+         VertexAttributeFlags::StandardMeshWithTangent},
+        {"forward-color-ibl-clouds-reactive", kForwardIbl | kClouds | kReactive, VertexAttributeFlags::StandardMesh},
+        {"forward-color-ibl-clouds-reactive+tangent", kForwardIbl | kClouds | kReactive,
+         VertexAttributeFlags::StandardMeshWithTangent},
+        {"forward-color-ibl-fog-clouds-reactive", kForwardIblFog | kClouds | kReactive,
+         VertexAttributeFlags::StandardMesh},
+        {"forward-color-ibl-fog-clouds-reactive+tangent", kForwardIblFog | kClouds | kReactive,
+         VertexAttributeFlags::StandardMeshWithTangent},
+        {"forward-color-ibl-vfog-clouds-reactive", kForwardIblVolumetric | kClouds | kReactive,
+         VertexAttributeFlags::StandardMesh},
+        {"forward-color-ibl-vfog-clouds-reactive+tangent", kForwardIblVolumetric | kClouds | kReactive,
+         VertexAttributeFlags::StandardMeshWithTangent},
+        {"forward-color-ibl-fog-vfog-clouds-reactive", kForwardIblBothFogs | kClouds | kReactive,
+         VertexAttributeFlags::StandardMesh},
+        {"forward-color-ibl-fog-vfog-clouds-reactive+tangent", kForwardIblBothFogs | kClouds | kReactive,
          VertexAttributeFlags::StandardMeshWithTangent},
     }};
     return kVariants;

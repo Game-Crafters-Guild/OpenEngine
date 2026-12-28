@@ -5,6 +5,7 @@
 #include "Assets/ModelAsset.h"
 #include "Components/Rendering/LocalBounds.h"
 #include "Components/Rendering/MeshRenderer.h"
+#include "Components/RuntimeOnlyEntity.h"
 #include "Components/Transform.h"
 #include "Core/CpuProfiler.h"
 #include "Core/Engine.h"
@@ -15,7 +16,6 @@
 #include "Engine/Rendering/MeshGPURegistry.h"
 #include "Engine/Rendering/ModelRenderSetup.h"
 #include "Engine/Rendering/PrimitiveGenerator.h"
-#include "Engine/Rendering/RenderServices.h"
 #include "Mathematics/Geometry.h"
 #include "Mathematics/Matrix4x4.h"
 #include "Mathematics/MatrixOps.h"
@@ -84,12 +84,12 @@ const Mesh* ResolveCpuMesh(const GUID& guid,
 
 const Mesh* ResolveRegisteredCpuMesh(const Components::MeshRenderer& mr, PickableKind& outKind)
 {
-    auto* renderServices = EngineCore::GetInstance().GetRenderServices();
-    if (!renderServices)
+    const Rendering::MeshGPURegistry* meshRegistry = EngineCore::GetInstance().GetMeshRegistry();
+    if (!meshRegistry)
         return nullptr;
 
     const Rendering::MeshGPUEntry* entry =
-        Engine::Renderer::FindRendererMeshEntry(renderServices->GetMeshGPURegistry(), mr);
+        Engine::Renderer::FindRendererMeshEntry(*meshRegistry, mr);
     if (!entry || !entry->cpuMesh)
         return nullptr;
 
@@ -160,7 +160,7 @@ Vector3 ComputeAabbHitNormal(const Mathematics::AABB& box, const Vector3& point)
 }
 
 // `box` is the entity's box in the frame of the ray's origin.
-bool FillBoundsFallbackHit(const WorldRay& ray,
+void FillBoundsFallbackHit(const WorldRay& ray,
                            GameEngine::ECS::EntityHandle entity,
                            const Mathematics::AABB& box,
                            float32 boxEntry,
@@ -179,17 +179,17 @@ bool FillBoundsFallbackHit(const WorldRay& ray,
     outHit.Point         = ray.Origin + hitFromOrigin;
     outHit.WorldNormal   = ComputeAabbHitNormal(box, hitFromOrigin);
     outHit.Distance      = boxEntry;
-    return true;
 }
 
-// Inner narrow-phase test for a single entity. AABB cull, fetch CPU mesh,
-// transform the ray to local space, run BVH or brute-force per-triangle.
-// Returns true and fills outHit on hit. maxT bounds the ray length.
+// Narrow-phase test of one entity: AABB cull, then the CPU mesh in local space by BVH or by each triangle. True and
+// outHit filled on a hit; maxT bounds the ray length. isRecordedBox: bounds is the box that
+// SceneTlas::SetRecordedBounds holds for a model that still loads.
 bool TestEntityHit(const WorldRay& ray,
                    GameEngine::ECS::EntityHandle entity,
                    const Components::WorldTransform& worldXf,
                    const Components::MeshRenderer& mr,
                    const Components::LocalBounds* bounds,
+                   bool isRecordedBox,
                    const PickOptions& options,
                    float32 maxT,
                    PickHit& outHit)
@@ -211,7 +211,7 @@ bool TestEntityHit(const WorldRay& ray,
     if (!Mathematics::IntersectRayAABB(rayFromItsOrigin, box, boxTMin, boxTMax))
         return false;
     const float32 boxEntry = (boxTMin >= 0.0f) ? boxTMin : 0.0f;
-    if (boxEntry >= maxT)
+    if (boxEntry > maxT)
         return false;
 
     PickableKind kind = PickableKind::Mesh;
@@ -223,9 +223,12 @@ bool TestEntityHit(const WorldRay& ray,
         meshPtr = ResolveRegisteredCpuMesh(mr, kind);
     if (!meshPtr || meshPtr->Indices.empty() || meshPtr->Vertices.empty())
     {
-        return options.IncludeBoundsFallback
-            ? FillBoundsFallbackHit(ray, entity, box, boxEntry, outHit)
-            : false;
+        // A recorded box around the ray's origin would hide each mesh inside it. IntersectRayAABB gives 0 there.
+        if (!options.IncludeBoundsFallback || (isRecordedBox && boxTMin <= 0.0f))
+            return false;
+        FillBoundsFallbackHit(ray, entity, box, boxEntry, outHit);
+        outHit.MeshBvhPending = isRecordedBox;
+        return true;
     }
     if (kind == PickableKind::Primitive && !options.IncludePrimitives)
         return false;
@@ -279,7 +282,7 @@ bool TestEntityHit(const WorldRay& ray,
         view.Indices      = meshPtr->Indices.data();
         hit = MeshPicking::RayMesh(view, localOrigin, localDir, raw);
     }
-    if (!hit || raw.Distance >= maxT)
+    if (!hit || raw.Distance > maxT)
         return false;
 
     outHit.Kind          = kind;
@@ -291,6 +294,18 @@ bool TestEntityHit(const WorldRay& ray,
     outHit.WorldNormal   = ComputeWorldNormal(*meshPtr, raw.TriangleIndex, rayToLocal);
     outHit.Distance      = raw.Distance;
     return true;
+}
+
+// Whether the ray passes through `entity` as generated output (PickOptions::IncludeGenerated).
+bool IsLeftOutAsGenerated(const ECS::World& world, ECS::EntityHandle entity, const PickOptions& options)
+{
+    return !options.IncludeGenerated && world.HasComponent<Components::RuntimeOnlyEntity>(entity);
+}
+
+// Whether `bounds`, from SceneTlas::RayBounds, is a recorded box: a bound entity has LocalBounds of its own.
+bool IsRecordedBox(const ECS::World& world, ECS::EntityHandle entity, const Components::LocalBounds* bounds)
+{
+    return bounds && !world.HasComponent<Components::LocalBounds>(entity);
 }
 
 bool IsSkipped(GameEngine::ECS::World& world, GameEngine::ECS::EntityHandle entity,
@@ -311,10 +326,11 @@ bool RaycastSingleEntity(const WorldRay& ray,
         return false;
     const auto* worldXf = world.GetComponent<Components::WorldTransform>(entity);
     const auto* mr      = world.GetComponent<Components::MeshRenderer>(entity);
-    const auto* bounds  = world.GetComponent<Components::LocalBounds>(entity);
-    if (!worldXf || !mr || IsSkipped(world, entity, host))
+    const auto* bounds  = GetSceneTlas(world).RayBounds(world, entity);
+    if (!worldXf || !mr || IsSkipped(world, entity, host) || IsLeftOutAsGenerated(world, entity, options))
         return false;
-    return TestEntityHit(ray, entity, *worldXf, *mr, bounds, options, maxT, outHit);
+    return TestEntityHit(ray, entity, *worldXf, *mr, bounds, IsRecordedBox(world, entity, bounds), options, maxT,
+                         outHit);
 }
 
 bool IsIgnored(ECS::EntityHandle entity, const PickOptions& options)
@@ -337,7 +353,7 @@ bool RaycastExtraMesh(const WorldRay& ray,
                       PickHit& outHit)
 {
     if (!world.IsValid(mesh.Entity) || !options.LayerMask.Intersects(mesh.RenderLayers) ||
-        !mesh.Mesh.IsValid() || IsIgnored(mesh.Entity, options))
+        !mesh.Mesh.IsValid() || IsIgnored(mesh.Entity, options) || IsLeftOutAsGenerated(world, mesh.Entity, options))
         return false;
     const auto* worldXf = world.GetComponent<Components::WorldTransform>(mesh.Entity);
     if (!worldXf)
@@ -349,7 +365,7 @@ bool RaycastExtraMesh(const WorldRay& ray,
     synthetic.RenderLayers = mesh.RenderLayers;
     synthetic.modelAssetGuid.Set(mesh.ModelAsset);
 
-    return TestEntityHit(ray, mesh.Entity, *worldXf, synthetic, bounds, options, maxT, outHit);
+    return TestEntityHit(ray, mesh.Entity, *worldXf, synthetic, bounds, /*isRecordedBox=*/false, options, maxT, outHit);
 }
 
 // Restricted-entity variant over the extra meshes: the first entry for the entity that hits.
@@ -449,21 +465,25 @@ TraverseRayOptions MakeTraverseOptions(const PickOptions& options, float32 maxDi
 }
 
 // Tests the renderer of one TLAS leaf. False for an entity with no world transform or renderer and
-// for one the options skip; else TestEntityHit at the leaf's world transform.
+// for one the options or the host skip; else TestEntityHit at the leaf's world transform.
 bool TestTlasLeaf(const WorldRay& ray,
                   GameEngine::ECS::World& world,
+                  const SceneTlas& tlas,
                   const TlasInstance& instance,
                   const PickOptions& options,
                   const HostRaycastInputs& host,
                   float32 maxT,
                   PickHit& outHit)
 {
+    if (IsLeftOutAsGenerated(world, instance.Entity, options))
+        return false;
     const auto* worldTransform = world.GetComponent<Components::WorldTransform>(instance.Entity);
     const auto* renderer       = world.GetComponent<Components::MeshRenderer>(instance.Entity);
     if (!worldTransform || !renderer || IsSkipped(world, instance.Entity, host))
         return false;
-    const auto* bounds = world.GetComponent<Components::LocalBounds>(instance.Entity);
-    return TestEntityHit(ray, instance.Entity, *worldTransform, *renderer, bounds, options, maxT, outHit);
+    const auto* bounds = tlas.RayBounds(world, instance.Entity);
+    return TestEntityHit(ray, instance.Entity, *worldTransform, *renderer, bounds,
+                         IsRecordedBox(world, instance.Entity, bounds), options, maxT, outHit);
 }
 
 // Relative tolerance under which a mesh hit and a terrain hit count as one distance: 1 mm at
@@ -478,17 +498,23 @@ bool TerrainInFront(float32 terrainDistance, float32 meshDistance)
 }
 
 // The nearest hit so far, and the nearest box entry of a mesh that gave no hit because its BVH
-// is pending, which matters only when nothing nearer was hit.
+// is pending, which matters only when nothing nearer was hit. BestT is the ray's farthest distance until a hit.
 struct NearestHit
 {
     float32 BestT = 0.0f;
-    float32 NearestPendingT = std::numeric_limits<float32>::max();
+    float32 NearestPendingT = std::numeric_limits<float32>::infinity();
     PickResult Result{};
+
+    // Whether a hit at `t` would be the answer. The farthest distance itself counts, and of two hits at one
+    // distance the first stays.
+    bool Improves(float32 t) const { return Result.Hit ? t < BestT : t <= BestT; }
 
     void Consider(bool hit, const PickHit& candidate)
     {
         if (hit)
         {
+            if (!Improves(candidate.Distance))
+                return;
             BestT       = candidate.Distance;
             Result.Hit  = true;
             Result.Best = candidate;
@@ -499,7 +525,7 @@ struct NearestHit
 
     PickResult Finish()
     {
-        Result.MeshBvhPending = NearestPendingT < BestT;
+        Result.MeshBvhPending = Improves(NearestPendingT);
         return Result;
     }
 };
@@ -541,17 +567,17 @@ PickResult RaycastSceneForHost(const Mathematics::WorldRay& ray,
     {
         auto& tlas = GetSceneTlas(world);
         if (options.WaitForSceneTlas)
-            tlas.WaitCurrent(world); // blocks only when something changed since the last request
+            tlas.WaitCurrent(world); // blocks after a change, or for one pending cost rebuild
 
         // Leaves come in entry-t order, measured from the ray's exact origin as the hit distances
-        // are. Once the next leaf's entry t exceeds the best confirmed hit, no further leaf can
-        // yield a closer hit.
-        auto considerLeaf = [&ray, &world, &options, &host, &nearest](
+        // are. Once a hit at the next leaf's entry t is no better than the best one, no further leaf can
+        // yield a better hit.
+        auto considerLeaf = [&ray, &world, &tlas, &options, &host, &nearest](
                                 const TlasInstance& instance, float32 tEnter, float32 /*tExit*/) -> bool {
-            if (tEnter >= nearest.BestT)
+            if (!nearest.Improves(tEnter))
                 return false;
             PickHit hit;
-            const bool hitLeaf = TestTlasLeaf(ray, world, instance, options, host, nearest.BestT, hit);
+            const bool hitLeaf = TestTlasLeaf(ray, world, tlas, instance, options, host, nearest.BestT, hit);
             nearest.Consider(hitLeaf, hit);
             return true;
         };
@@ -570,9 +596,8 @@ PickResult RaycastSceneForHost(const Mathematics::WorldRay& ray,
     if (options.IncludeTerrain)
     {
         TerrainPickHit terrainHit;
-        if (RaycastTerrain(ray, world, nearest.BestT, terrainHit) &&
-            (nearest.Result.Hit ? TerrainInFront(terrainHit.Distance, nearest.BestT)
-                                : terrainHit.Distance < nearest.BestT))
+        if (RaycastTerrain(ray, world, nearest.BestT, options.TerrainHeights, terrainHit) &&
+            (!nearest.Result.Hit || TerrainInFront(terrainHit.Distance, nearest.BestT)))
         {
             nearest.BestT = terrainHit.Distance;
             nearest.Result.Hit  = true;
@@ -607,10 +632,10 @@ bool RaycastSceneAllForHost(const Mathematics::WorldRay& ray,
             tlas.WaitCurrent(world);
 
         // Every leaf is visited: the walk collects all hits along the ray.
-        auto collectLeaf = [&ray, &world, &options, &host, &outHits, &meshPending, maxT](
+        auto collectLeaf = [&ray, &world, &tlas, &options, &host, &outHits, &meshPending, maxT](
                                const TlasInstance& instance, float32 /*tEnter*/, float32 /*tExit*/) -> bool {
             PickHit hit;
-            if (TestTlasLeaf(ray, world, instance, options, host, maxT, hit))
+            if (TestTlasLeaf(ray, world, tlas, instance, options, host, maxT, hit))
                 outHits.push_back(hit);
             else
                 meshPending |= hit.MeshBvhPending;
@@ -641,7 +666,7 @@ bool RaycastSceneAllForHost(const Mathematics::WorldRay& ray,
     if (options.IncludeTerrain)
     {
         TerrainPickHit terrainHit;
-        if (RaycastTerrain(ray, world, maxT, terrainHit))
+        if (RaycastTerrain(ray, world, maxT, options.TerrainHeights, terrainHit))
         {
             const auto firstBehind = std::find_if(outHits.begin(), outHits.end(),
                                                   [&terrainHit](const PickHit& hit) {

@@ -3389,7 +3389,7 @@ void GraphCanvas::RegisterEventHandlers()
                     //   Cmd/Ctrl  (primary mod):   toggle
                     //   Shift / Shift+primary:     toggle (range N/A → falls
                     //                              back to toggle).
-                    const bool primaryMod = Input::IsPrimaryShortcutModifier(ev.Mods);
+                    const bool primaryMod = Input::IsPrimaryModifierHeld(ev.Mods);
                     const bool shift      = (ev.Mods & Input::kModShift) != 0;
                     if (primaryMod || shift)
                     {
@@ -3438,7 +3438,7 @@ void GraphCanvas::RegisterEventHandlers()
                         //   Cmd/Ctrl held    → remove hits from the base selection
                         //   No modifier      → replace base with hits
                         {
-                            const bool primaryMod = Input::IsPrimaryShortcutModifier(ev.Mods);
+                            const bool primaryMod = Input::IsPrimaryModifierHeld(ev.Mods);
                             const bool shift      = (ev.Mods & Input::kModShift) != 0;
                             if (primaryMod)
                                 self->m_MarqueeComposeMode = 2;

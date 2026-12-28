@@ -3,6 +3,7 @@
 #include <cstdint>
 
 #include "Editor/Settings/SettingsStore.h"
+#include "Events/Event.h"
 
 namespace GameEngine
 {
@@ -419,6 +420,8 @@ private:
     bool     m_DrapeToSurface = true;
     float    m_ConformMaxSegmentLength = 0.5f;
     bool     m_StickToMesh = true;
+
+    EventSubscription m_PreferencesRepaired = SubscribePreferencesRepaired([this] { Load(); });
 };
 
 } // namespace Editor

@@ -249,19 +249,39 @@ void PageResidencyManager::RequestCpu(uint32 stream, uint32 firstPinnedLevel, st
                 for (uint32 x = 0; x < levels[level].PagesX; ++x)
                     state.CpuPinnedPending.push_back(PageAddress{0, static_cast<uint8>(level), x, z});
     }
-    // Each page once, at its first place.
+    state.CpuWindow.assign(windowPages.begin(), windowPages.end());
+    DropRepeatedWindowPages(state.CpuWindow);
+    state.CpuWindowSyncPages = state.CpuWindow.size();
+}
+
+void PageResidencyManager::RequestCpuOnWorkers(uint32 stream, std::span<const PageAddress> pages)
+{
+    if (pages.empty())
+        return;
+    const std::unique_ptr<Stream>* found = m_Streams.Find(stream);
+    assert(found != nullptr && (*found)->HasCpuDirectory && "RequestCpuOnWorkers before the stream's RequestCpu");
+    if (found == nullptr || !(*found)->HasCpuDirectory)
+        return;
+    std::vector<PageAddress>& window = (*found)->CpuWindow;
+    window.insert(window.end(), pages.begin(), pages.end());
+    DropRepeatedWindowPages(window);
+}
+
+void PageResidencyManager::DropRepeatedWindowPages(std::vector<PageAddress>& window)
+{
     m_CpuOrder.clear();
-    for (uint32 place = 0; place < windowPages.size(); ++place)
-        m_CpuOrder.emplace_back(PageKey(windowPages[place]), place);
+    for (uint32 place = 0; place < window.size(); ++place)
+        m_CpuOrder.emplace_back(PageKey(window[place]), place);
     std::sort(m_CpuOrder.begin(), m_CpuOrder.end());
     m_CpuFirst.clear();
     for (std::size_t index = 0; index < m_CpuOrder.size(); ++index)
         if (index == 0 || m_CpuOrder[index].first != m_CpuOrder[index - 1].first)
             m_CpuFirst.push_back(m_CpuOrder[index].second);
     std::sort(m_CpuFirst.begin(), m_CpuFirst.end());
-    state.CpuWindow.clear();
-    for (uint32 place : m_CpuFirst)
-        state.CpuWindow.push_back(windowPages[place]);
+    // A first place is never before its new place, so the pages move down in order.
+    for (std::size_t kept = 0; kept < m_CpuFirst.size(); ++kept)
+        window[kept] = window[m_CpuFirst[kept]];
+    window.resize(m_CpuFirst.size());
 }
 
 CpuPageDirectory PageResidencyManager::CpuPages(uint32 stream) const
@@ -328,6 +348,22 @@ const PageCache* PageResidencyManager::FindFieldCache(uint32 field) const
 {
     const auto it = m_Fields.find(field);
     return it == m_Fields.end() ? nullptr : &it->second;
+}
+
+PageLoadProgress PageResidencyManager::LoadProgress(uint32 stream, const PageAddress& address) const
+{
+    const std::unique_ptr<Stream>* found = m_Streams.Find(stream);
+    if (found == nullptr)
+        return {};
+    const Stream& pages = **found;
+    if (pages.Loaded.Contains(address))
+        return {PageLoadState::OnCpu};
+    if (pages.Absent.contains(address))
+        return {PageLoadState::Absent};
+    if (const auto failure = pages.Failures.find(address); failure != pages.Failures.end())
+        return {PageLoadState::UnderWay, failure->second.Attempts};
+    // A page that waits behind the loads of other pages has its turn while any load runs.
+    return {m_InFlightCount != 0u ? PageLoadState::UnderWay : PageLoadState::Idle};
 }
 
 const std::vector<uint8>* PageResidencyManager::Bytes(uint32 stream, const PageAddress& address) const
@@ -530,7 +566,7 @@ void PageResidencyManager::FetchCpuNow(uint64 frameIndex, std::chrono::steady_cl
             if (LoadedPage* page = stream.Loaded.Find(address))
                 page->LastWantedFrame = frameIndex;
         if (FaceCountOf(stream.Source) == 1u)
-            longest = std::max(longest, stream.CpuWindow.size());
+            longest = std::max(longest, stream.CpuWindowSyncPages);
     }
     // Planar streams take turns in stream order, one window page each, under the deadline: a fetch starts
     // only when the last fetch's cost still ends under it. A planet's window pages load on workers; its
@@ -541,7 +577,7 @@ void PageResidencyManager::FetchCpuNow(uint64 frameIndex, std::chrono::steady_cl
         for (auto& [id, state] : m_Streams)
         {
             Stream& stream = *state;
-            if (rank >= stream.CpuWindow.size() || FaceCountOf(stream.Source) != 1u ||
+            if (rank >= stream.CpuWindowSyncPages || FaceCountOf(stream.Source) != 1u ||
                 !NeedsLoad(stream, stream.CpuWindow[rank], frameIndex))
                 continue;
             const std::chrono::steady_clock::time_point now = m_Clock();
@@ -555,23 +591,42 @@ void PageResidencyManager::FetchCpuNow(uint64 frameIndex, std::chrono::steady_cl
         }
 }
 
-void PageResidencyManager::StartCpuLoads(uint64 frameIndex, bool pinned)
+bool PageResidencyManager::StartCpuLoads(uint32 streamId, Stream& stream, std::span<const PageAddress> pages,
+                                         uint64 frameIndex)
 {
     const uint32 share = std::max(1u, m_Budget.LoadsInFlight / 4u);
+    for (const PageAddress& address : pages)
+    {
+        if (m_CpuInFlightCount >= share || m_InFlightCount >= m_Budget.LoadsInFlight)
+            return false;
+        if (NeedsLoad(stream, address, frameIndex))
+            StartLoad(streamId, stream, address, true);
+    }
+    return true;
+}
+
+void PageResidencyManager::StartCpuWindowLoads(uint64 frameIndex)
+{
+    // A reader can ask for hundreds of pages, and a body waits for its page: the cameras and bodies of every stream
+    // go first.
+    for (auto& [id, state] : m_Streams)
+        if (!StartCpuLoads(id, *state, std::span(state->CpuWindow).first(state->CpuWindowSyncPages), frameIndex))
+            return;
+    for (auto& [id, state] : m_Streams)
+        if (!StartCpuLoads(id, *state, std::span(state->CpuWindow).subspan(state->CpuWindowSyncPages), frameIndex))
+            return;
+}
+
+void PageResidencyManager::StartCpuPinnedLoads(uint64 frameIndex)
+{
     for (auto& [id, state] : m_Streams)
     {
         Stream& stream = *state;
-        if (pinned)
-            std::erase_if(stream.CpuPinnedPending, [&stream](const PageAddress& address) {
-                return stream.Loaded.Contains(address) || stream.Absent.count(address) != 0;
-            });
-        for (const PageAddress& address : pinned ? stream.CpuPinnedPending : stream.CpuWindow)
-        {
-            if (m_CpuInFlightCount >= share || m_InFlightCount >= m_Budget.LoadsInFlight)
-                return;
-            if (NeedsLoad(stream, address, frameIndex))
-                StartLoad(id, stream, address, true);
-        }
+        std::erase_if(stream.CpuPinnedPending, [&stream](const PageAddress& address) {
+            return stream.Loaded.Contains(address) || stream.Absent.count(address) != 0;
+        });
+        if (!StartCpuLoads(id, stream, stream.CpuPinnedPending, frameIndex))
+            return;
     }
 }
 
@@ -1142,9 +1197,9 @@ void PageResidencyManager::Update(uint64 frameIndex, float32 deltaSeconds, bool 
     DrainCompletions(frameIndex);
     FetchCpuNow(frameIndex, start);
     RebuildCandidates(lastFrame);
-    StartCpuLoads(frameIndex, false);
+    StartCpuWindowLoads(frameIndex);
     StartLoads(frameIndex);
-    StartCpuLoads(frameIndex, true);
+    StartCpuPinnedLoads(frameIndex);
     AssignLoaded(frameIndex, deltaSeconds, teleport);
     ListUploadedPlanePages();
     TrimCpuPages(frameIndex);
@@ -1152,7 +1207,9 @@ void PageResidencyManager::Update(uint64 frameIndex, float32 deltaSeconds, bool 
     {
         // Each frame states its windows; the ones this Update kept stay readable until the next.
         state->KeptCpuWindow.swap(state->CpuWindow);
+        state->KeptCpuWindow.resize(state->CpuWindowSyncPages);
         state->CpuWindow.clear();
+        state->CpuWindowSyncPages = 0;
     }
     for (const auto& [field, cache] : m_Fields)
         m_Visits += cache.PageVisitsThisFrame();

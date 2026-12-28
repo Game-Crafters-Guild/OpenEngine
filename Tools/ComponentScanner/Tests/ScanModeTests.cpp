@@ -35,6 +35,23 @@ std::string Utf8Text(const fs::path& path)
     return std::string(text.begin(), text.end());
 }
 
+// The path as the scanner prints it: UTF-8 with '/' on every platform.
+std::string PathText(const fs::path& path)
+{
+    const std::u8string text = path.generic_u8string();
+    return std::string(text.begin(), text.end());
+}
+
+// A committed output of the fixture. "{components}" in it is the scanned root, which the #line directives name.
+std::string ExpectedFile(const char* name)
+{
+    constexpr std::string_view kComponents = "{components}";
+    std::string expected = ReadFile(kFixture / "Expected" / name);
+    for (std::size_t at = expected.find(kComponents); at != std::string::npos; at = expected.find(kComponents))
+        expected.replace(at, kComponents.size(), PathText(kFixture / "Components"));
+    return expected;
+}
+
 } // namespace
 
 TEST(ScanMode, DetectBaseRegistersInheritorsRelativeToTheScannedRoot)
@@ -47,9 +64,12 @@ TEST(ScanMode, DetectBaseRegistersInheritorsRelativeToTheScannedRoot)
     const int exitCode = GameEngine::ComponentScanner::Run({"--in", (kFixture / "Components").string(), "--out", outPath.string(), "--detect-base", "ComponentBase"}, out, err);
 
     EXPECT_EQ(0, exitCode) << err.str();
-    EXPECT_EQ(ReadFile(kFixture / "Expected" / "UserComponentReflection.gen.cpp"), ReadFile(outPath));
-    EXPECT_NE(std::string::npos, out.str().find("ComponentScanner.summary reflected=2 skipped=0 sourcewarnings=1"));
-    EXPECT_NE(std::string::npos, err.str().find("warning: 'Stray' inherits ComponentBase in"));
+    EXPECT_EQ(ExpectedFile("UserComponentReflection.gen.cpp"), ReadFile(outPath));
+    EXPECT_NE(std::string::npos, out.str().find("ComponentScanner.summary reflected=2 skipped=0 elements=0"));
+    EXPECT_EQ("warning: " + PathText(kFixture / "Components" / "Stray.cpp") +
+                  ":1: the component 'Stray' is not registered, because the scanner registers a component from a header only. "
+                  "Fix: move it to a header (.h or .hpp), or register it in this file with GE_REGISTER_COMPONENT.\n",
+              err.str());
 }
 
 TEST(ScanMode, DetectSystemBaseEmitsTheSystemRegistrationUnit)
@@ -62,8 +82,8 @@ TEST(ScanMode, DetectSystemBaseEmitsTheSystemRegistrationUnit)
     const int exitCode = GameEngine::ComponentScanner::Run({"--in", (kFixture / "Components").string(), "--out", outPath.string(), "--detect-system-base", "SystemBase"}, out, err);
 
     EXPECT_EQ(0, exitCode) << err.str();
-    EXPECT_EQ(ReadFile(kFixture / "Expected" / "UserSystemRegistration.gen.cpp"), ReadFile(outPath));
-    EXPECT_NE(std::string::npos, out.str().find("ComponentScanner.summary systems=2"));
+    EXPECT_EQ(ExpectedFile("UserSystemRegistration.gen.cpp"), ReadFile(outPath));
+    EXPECT_NE(std::string::npos, out.str().find("ComponentScanner.summary systems=3"));
 }
 
 TEST(ScanMode, BadUsageIsReportedWithExitCodeTwo)
@@ -105,9 +125,8 @@ TEST(ScanMode, ScansARootWhosePathIsNotAscii)
     EXPECT_TRUE(fs::exists(root.parent_path() / "Out.gen.cpp"));
 }
 
-// A game's own component with an AssetRef<...> field reflects; any other templated field still
-// skips its struct with the reason.
-TEST(ScanMode, DetectBaseReflectsAnAssetRefFieldAndSkipsOtherTemplates)
+// A game's own component with an AssetRef<...> field reflects, and one with another template does not.
+TEST(ScanMode, DetectBaseReflectsAnAssetRefFieldAndRefusesOtherTemplates)
 {
     GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ComponentScannerAssetRef"));
     const fs::path root = scratch.Path() / "Components";
@@ -122,10 +141,145 @@ TEST(ScanMode, DetectBaseReflectsAnAssetRefFieldAndSkipsOtherTemplates)
     const int exitCode = GameEngine::ComponentScanner::Run(
         {"--in", Utf8Text(root), "--out", Utf8Text(outPath), "--detect-base", "ComponentBase"}, out, err);
 
+    EXPECT_EQ(1, exitCode) << err.str();
+    EXPECT_NE(std::string::npos, err.str().find("Pickup.h:2: the component 'Stack' is not registered, because it has the field "
+                                                "'Top', which is a template.")) << err.str();
+    EXPECT_EQ(std::string::npos, err.str().find("Pickup.h:1:")) << err.str();
+}
+
+// The compiler counts the members of a component. Its error is on the line of each member that the scan cannot read, also of one
+// in a base, or on the line of the component when the scan read each member that it saw.
+TEST(ScanMode, TheGeneratedFileCountsTheMembersOfEachComponent)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ComponentScannerCount"));
+    const fs::path root = scratch.Path() / "Components";
+    fs::create_directories(root);
+    std::ofstream(root / "Base.h", std::ios::binary) << "struct Hinged : ECS::ComponentBase\n{\n    FIELD(float, Angle);\n};\n";
+    std::ofstream(root / "Door.h", std::ios::binary) << "struct Door : Hinged\n{\n    float Mass;\n    union { int A; float B; };\n};\n"
+                                                        "struct Gate : ECS::ComponentBase { int First; int Last; };\n"
+                                                        "// @ge-tag\n"
+                                                        "struct Locked : ECS::ComponentBase {};\n";
+    const fs::path outPath = scratch.Path() / "Out.gen.cpp";
+    std::ostringstream out;
+    std::ostringstream err;
+
+    const int exitCode = GameEngine::ComponentScanner::Run(
+        {"--in", Utf8Text(root), "--out", Utf8Text(outPath), "--detect-base", "ComponentBase"}, out, err);
+
     EXPECT_EQ(0, exitCode) << err.str();
-    EXPECT_NE(std::string::npos, out.str().find("ComponentScanner.summary reflected=1 skipped=1")) << out.str();
-    EXPECT_NE(std::string::npos, ReadFile(outPath).find("GE_REGISTER_COMPONENT_FIELD(Pickup, Sound)"));
-    EXPECT_NE(std::string::npos, out.str().find("Stack [Pickup.h] -- field 'Top' type 'Handle<int>' is templated")) << out.str();
+    const std::string generated = ReadFile(outPath);
+    const std::string door = "#line 4 \"" + PathText(root / "Door.h") + "\"\n";
+    const std::string hinged = "#line 3 \"" + PathText(root / "Base.h") + "\"\n";
+    const std::string gate = "#line 6 \"" + PathText(root / "Door.h") + "\"\n";
+    const std::string locked = "#line 8 \"" + PathText(root / "Door.h") + "\"\n";
+    const auto check = [](const std::string& members, const std::string& component) {
+        const std::string function = "ge_write_each_member_as_a_type_and_a_name_without_a_macro_or_an_if";
+        return "template <class ge_component> auto " + function + "(ge_component* ge_value) { [[maybe_unused]] auto& [" + members +
+               "] = *ge_value; } using ge_checked = decltype(" + function + "(static_cast<::" + component + "*>(nullptr)));\n";
+    };
+    EXPECT_NE(std::string::npos, generated.find(door + check("ge_member_0", "Door"))) << generated;
+    EXPECT_NE(std::string::npos, generated.find(hinged + check("ge_member_0", "Door"))) << generated;
+    EXPECT_NE(std::string::npos, generated.find(gate + check("ge_member_0, ge_member_1", "Gate"))) << generated;
+    EXPECT_NE(std::string::npos, generated.find(locked + "static_assert(::std::is_empty_v<::Locked>, ")) << generated;
+}
+
+// The compiler stops at the member. A message that asks for a `@ge-tag` line would have the user hide a member that is lost.
+TEST(ScanMode, AComponentWithOnlyAMemberThatTheScannerCannotReadIsCounted)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ComponentScannerUnread"));
+    const fs::path root = scratch.Path() / "Components";
+    fs::create_directories(root);
+    std::ofstream(root / "Door.h", std::ios::binary) << "struct Door : ECS::ComponentBase\n{\n    struct { int A; } Place;\n};\n";
+    const fs::path outPath = scratch.Path() / "Out.gen.cpp";
+    std::ostringstream out;
+    std::ostringstream err;
+
+    const int exitCode = GameEngine::ComponentScanner::Run(
+        {"--in", Utf8Text(root), "--out", Utf8Text(outPath), "--detect-base", "ComponentBase"}, out, err);
+
+    EXPECT_EQ(0, exitCode) << err.str();
+    EXPECT_EQ("", err.str());
+    const std::string place = "#line 3 \"" + PathText(root / "Door.h") + "\"\n";
+    EXPECT_NE(std::string::npos, ReadFile(outPath).find(place + "static_assert(::std::is_empty_v<::Door>, "));
+}
+
+// A component that is not registered is in no scene, so a type that it cannot have stops the build. A registration by hand lists
+// the fields that a scene saves.
+TEST(ScanMode, AComponentWithAFieldThatItCannotHaveIsAnErrorUnlessItIsRegisteredByHand)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ComponentScannerRefused"));
+    const fs::path root = scratch.Path() / "Components";
+    fs::create_directories(root);
+    const std::string health = "struct Health : ECS::ComponentBase\n{\n    float Current = 1.0f;\n    explicit Health(float value) : Current{value} {}\n"
+                               "    Widget* Cache = nullptr;\n};\n";
+    const fs::path outPath = scratch.Path() / "Out.gen.cpp";
+    std::ostringstream out;
+    std::ostringstream err;
+    const std::vector<std::string> arguments = {"--in", Utf8Text(root), "--out", Utf8Text(outPath), "--detect-base", "ComponentBase"};
+
+    std::ofstream(root / "Health.h", std::ios::binary) << "#pragma once\n" << health;
+    EXPECT_EQ(1, GameEngine::ComponentScanner::Run(arguments, out, err));
+    EXPECT_EQ("error: " + PathText(root / "Health.h") + ":2: the component 'Health' is not registered, because it has the field "
+              "'Cache', which is a pointer. Fix: register the component with GE_REGISTER_COMPONENT and leave the field out "
+              "of its list, or remove the field. A component that no scene saves needs no ECS::ComponentBase.\nThe headers have errors; nothing was written.\n",
+              err.str());
+    EXPECT_FALSE(fs::exists(outPath));
+
+    err.str("");
+    std::ofstream(root / "Health.h", std::ios::binary) << "#pragma once\n" << health << "GE_REGISTER_COMPONENT(Health, Current);\n";
+    EXPECT_EQ(0, GameEngine::ComponentScanner::Run(arguments, out, err));
+    EXPECT_EQ("", err.str());
+}
+
+// GE_REGISTER_COMPONENT does not compile for a struct with a container or a reference, so the error does not offer it for them.
+TEST(ScanMode, TheFixOfARefusedFieldFitsItsType)
+{
+    struct Case
+    {
+        const char* Field;
+        const char* Message;
+    };
+    constexpr Case kCases[] = {
+        {"std::vector<Door*> Doors;", "it has the field 'Doors', which is a template. Fix: use a type that is copied as bytes, such as `char"},
+        {"std::string Title;", "it has the field 'Title', which is a type of the standard library. Fix: use a type that is copied"},
+        {"std::vector<int>* Kinds;", "it has the field 'Kinds', which is a pointer. Fix: register the component"},
+        {"int& Total;", "it has the field 'Total', which is a reference. Fix: remove the field, or use an ECS::EntityHandle"},
+        {"HANDLE_ID Id;", "it has the word 'HANDLE_ID' in capitals, which can be a macro that declares fields. Fix: write the fields"},
+    };
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ComponentScannerFixes"));
+    const fs::path root = scratch.Path() / "Components";
+    fs::create_directories(root);
+    for (const Case& refused : kCases)
+    {
+        std::ofstream(root / "Hall.h", std::ios::binary) << "struct Hall : ECS::ComponentBase { int First; " << refused.Field << " };\n";
+        std::ostringstream out;
+        std::ostringstream err;
+
+        const int exitCode = GameEngine::ComponentScanner::Run(
+            {"--in", Utf8Text(root), "--out", Utf8Text(scratch.Path() / "Out.gen.cpp"), "--detect-base", "ComponentBase"}, out, err);
+
+        EXPECT_EQ(1, exitCode) << refused.Field;
+        EXPECT_NE(std::string::npos, err.str().find(refused.Message)) << err.str();
+    }
+}
+
+// An empty struct has a message of its own, so the report does not count it as skipped.
+TEST(ScanMode, DetectBaseDoesNotCountAnEmptyStructAsSkipped)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ComponentScannerEmpty"));
+    const fs::path root = scratch.Path() / "Components";
+    fs::create_directories(root);
+    std::ofstream(root / "Door.h", std::ios::binary) << "struct Open : ECS::ComponentBase {};\n"
+                                                        "// @ge-tag\n"
+                                                        "struct Locked : ECS::ComponentBase {};\n";
+    std::ostringstream out;
+    std::ostringstream err;
+
+    const int exitCode = GameEngine::ComponentScanner::Run(
+        {"--in", Utf8Text(root), "--out", Utf8Text(scratch.Path() / "Out.gen.cpp"), "--detect-base", "ComponentBase"}, out, err);
+
+    EXPECT_EQ(0, exitCode) << err.str();
+    EXPECT_NE(std::string::npos, out.str().find("ComponentScanner.summary reflected=1 skipped=0")) << out.str();
 }
 
 // A game's component naming an enum the game declares in a header outside the scanned folder, under
@@ -155,34 +309,9 @@ TEST(ScanMode, DetectBaseResolvesAnEnumFromAnIncludedHeaderUnderAnIncludeRoot)
     EXPECT_NE(std::string::npos, generated.find("GE_REFLECT_ENUM_FIELD(Allegiance, Side, Faction)")) << generated;
 }
 
-// A marker warning in an included enum header names that header and its line, not the component header.
-TEST(ScanMode, MarkerWarningInAnIncludedHeaderNamesThatHeaderAndLine)
-{
-    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ComponentScannerEnumWarn"));
-    const fs::path root = scratch.Path() / "Components";
-    const fs::path includeRoot = scratch.Path() / "Include";
-    fs::create_directories(root);
-    fs::create_directories(includeRoot / "Shared");
-    std::ofstream(includeRoot / "Shared" / "Faction.h", std::ios::binary)
-        << "#pragma once\nnamespace Game { enum class Faction : uint8 {\n    Neutral = 0, ///< @ge-label Nobody\n"
-           "    Raiders = 2 }; }\n";
-    std::ofstream(root / "Allegiance.h", std::ios::binary)
-        << "#include \"Shared/Faction.h\"\nstruct Allegiance : ECS::ComponentBase { Game::Faction Side = Game::Faction::Neutral; };\n";
-    const fs::path outPath = scratch.Path() / "Out.gen.cpp";
-    std::ostringstream out;
-    std::ostringstream err;
-
-    const int exitCode = GameEngine::ComponentScanner::Run({"--in", Utf8Text(root), "--enum-include-root", Utf8Text(includeRoot),
-                                                            "--out", Utf8Text(outPath), "--detect-base", "ComponentBase"},
-                                                           out, err);
-
-    EXPECT_EQ(0, exitCode) << err.str();
-    EXPECT_NE(std::string::npos, err.str().find("Faction.h:3: a marker in a documentation comment")) << err.str();
-}
-
 // A struct that a field of another component holds (one value, an array, or a chain of `using`
-// aliases) is an element: it registers with no Add Component creator and is typed NoAdd, with no
-// marker. The owner may be a skipped component (here one with a field-injection macro).
+// aliases) is an element: it registers with no Add Component creator and as a part of others, and is typed NoAdd,
+// with no marker. The owner may be a skipped component (here one with a field-injection macro).
 TEST(ScanMode, AStructAComponentFieldHoldsIsNotAddable)
 {
     GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ComponentScannerElement"));
@@ -213,9 +342,15 @@ TEST(ScanMode, AStructAComponentFieldHoldsIsNotAddable)
     ASSERT_EQ(0, exitCode) << err.str();
     EXPECT_NE(std::string::npos, out.str().find("ComponentScanner.summary reflected=5 skipped=1")) << out.str();
     const std::string generated = ReadFile(outPath);
+    const std::string heldMark = "GE_REFLECT_COMPONENT_HELD_BY_OTHERS(GameEngine::Components::";
     for (const char* element : {"DayKeys", "Stop", "Rule", "Gate"})
+    {
         EXPECT_NE(std::string::npos, generated.find(std::string("GE_REGISTER_COMPONENT_END_NO_ADD(GameEngine::Components::") + element + ")"))
             << element << "\n" << generated;
+        EXPECT_NE(std::string::npos, generated.find(heldMark + element + ");"))
+            << element << "\n" << generated;
+    }
+    EXPECT_EQ(std::string::npos, generated.find(heldMark + "Route)")) << generated;
     EXPECT_NE(std::string::npos, generated.find("GE_REGISTER_COMPONENT_END(GameEngine::Components::Route)")) << generated;
     const std::string dts = ReadFile(dtsPath);
     EXPECT_NE(std::string::npos, dts.find("export declare const Stop: ComponentType<Stop> & NoAdd;")) << dts;
@@ -268,7 +403,7 @@ TEST(ScanMode, DetectBaseRegistersAHeldComponentAsNotAddable)
         {"--in", Utf8Text(root), "--out", Utf8Text(outPath), "--detect-base", "ComponentBase"}, out, err);
 
     ASSERT_EQ(0, exitCode) << err.str();
-    EXPECT_NE(std::string::npos, out.str().find("ComponentScanner.summary reflected=2 skipped=0 sourcewarnings=0 elements=1"))
+    EXPECT_NE(std::string::npos, out.str().find("ComponentScanner.summary reflected=2 skipped=0 elements=1"))
         << out.str();
     const std::string generated = ReadFile(outPath);
     EXPECT_NE(std::string::npos, generated.find("GE_REGISTER_COMPONENT_END_NO_ADD(EnemyHealth)")) << generated;

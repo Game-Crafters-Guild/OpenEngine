@@ -14,6 +14,7 @@
 #include "Components/Spline/SplinePlacement.h"
 #include "Components/Spline/SplineWall.h"
 #include "Components/Terrain/Terrain.h"
+#include "Components/Terrain/TerrainPlanetRelief.h"
 #include "Components/Transform.h"
 #include "Core/Application.h"
 #include "Core/Engine.h"
@@ -34,6 +35,7 @@
 #include "SplineRecipes/RecipeBuildStates.h"
 #include "SplineRecipes/RecipeControllers.h"
 #include "SplineRecipes/SplineSurfaceConform.h"
+#include "SplineSurfaceConformInternal.h"
 #include "TerrainECS/TerrainService.h"
 #include "Types/Fnv1a.h"
 
@@ -230,7 +232,7 @@ protected:
 
     ECS::World m_World;
     Engine::Renderer::RenderServices m_RenderServices;
-    RecipeControllers m_Controllers;
+    RecipeControllers m_Controllers{m_RenderServices.GetMeshGPURegistry()};
     bool m_OwnsSplines = false;
     bool m_OwnsTerrain = false;
 };
@@ -488,6 +490,39 @@ TEST_F(SplineRecipeFrameTests, AFarTerrainMovedByTenMillimetersChangesTheConform
     m_World.GetComponentForWrite<Components::WorldTransform>(terrain)->Position.X = 300000.010;
     EXPECT_NE(ConformSurfaceRevision(m_World, nullptr, UnboundedConformRun()), before)
         << "a 10 mm move of a far terrain left the digest of the ground equal";
+}
+
+// A conform ray from a run 700 m above a planet's ground meets the planet, so the planet's move is a change of the
+// ground under the run. A planet that no ray of the run can reach is not.
+TEST_F(SplineRecipeFrameTests, APlanetThatMovesUnderAHighRunChangesTheRunsTerrainSet)
+{
+    Components::Terrain planet{};
+    planet.Domain = Components::TerrainDomain::Spherical;
+    planet.PlanetRadius = 2000.0f;
+    planet.HeightScale = 0.0f;
+    const ECS::EntityHandle entity = m_World.CreateEntity();
+    m_World.AddComponentImmediate(entity, planet);
+    Components::WorldTransform transform{};
+    transform.Position = WorldPosition{0.0, -2700.0, 0.0};
+    m_World.AddComponentImmediate(entity, transform);
+    const Mathematics::AABB reach{Vector3(-10.0f, 0.0f, -10.0f), Vector3(10.0f, 0.0f, 10.0f)};
+    const uint64 before = ConformTerrainSetRevision(m_World, nullptr, reach);
+    m_World.GetComponentForWrite<Components::WorldTransform>(entity)->Position.X = 50.0;
+    EXPECT_NE(ConformTerrainSetRevision(m_World, nullptr, reach), before) << "the run does not see its planet move";
+
+    m_World.GetComponentForWrite<Components::WorldTransform>(entity)->Position.Y = -5000.0;
+    const uint64 away = ConformTerrainSetRevision(m_World, nullptr, reach);
+    m_World.GetComponentForWrite<Components::WorldTransform>(entity)->Position.X = 100.0;
+    EXPECT_EQ(ConformTerrainSetRevision(m_World, nullptr, reach), away) << "a planet out of reach changed the ground";
+
+    // The same planet with relief as high as the gap: a run can stand on a mountain of it.
+    Components::TerrainPlanetRelief relief{};
+    relief.Amplitude = 1500.0f;
+    m_World.AddComponentImmediate(entity, relief);
+    const uint64 underMountains = ConformTerrainSetRevision(m_World, nullptr, reach);
+    m_World.GetComponentForWrite<Components::WorldTransform>(entity)->Position.X = 150.0;
+    EXPECT_NE(ConformTerrainSetRevision(m_World, nullptr, reach), underMountains)
+        << "a run in reach of a planet's mountains does not see it move";
 }
 
 // With no terrain the digest of the ground is the planet layer version folded once into 0: the

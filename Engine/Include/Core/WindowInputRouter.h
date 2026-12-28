@@ -14,6 +14,7 @@ class IRawInputSink;
 namespace Platform
 {
 class Window;
+struct KeyStroke;
 }
 
 struct WindowInputRouterConfig
@@ -59,12 +60,17 @@ struct WindowInputRouterConfig
         // Its stages then hear each key and character before chrome, so chrome's own use of a
         // key, such as Tab focus traversal, gets only what the game leaves.
         bool holdsKeyboard = false;
+        // True while the pointer is over the surface, and while the surface holds the pointer for a press
+        // (the editor: GameViewPanel::IsUnderPointer). Gameplay gets a press and the wheel only then, and
+        // every release. A locked pointer is not asked. Null means always: the window is the surface.
+        std::function<bool()> isUnderPointer;
     };
 
     Platform::Window* window = nullptr;
     std::function<UIManager*()> getUi;
     std::function<Input::InputSystem*()> getInput;
     std::function<bool(float dx, float dy)> onScrollPre;
+    // The host's shortcuts. `key` is the code of Input::ShortcutKey: the printed key with Ctrl or Command.
     std::function<bool(int key, int action, int mods)> onKeyPre;
     std::function<void(int button, bool pressed)> onMouseButtonPost;
     // A pointer grab held outside this chain. While it answers true the cursor
@@ -98,7 +104,9 @@ class WindowInputRouter
     // sink; a modified key otherwise
     // follows the same claim rules as a bare one. Releases are never consumed
     // and reach every sink, so a consumed press can never leave a key stuck down.
-    static void RouteKey(const WindowInputRouterConfig& config, int key, int action, int mods);
+    // Every stage gets the key's place and what the layout prints there: the UI stages hear shortcuts by the printed
+    // key, and the input sinks keep their held keys by place.
+    static void RouteKey(const WindowInputRouterConfig& config, const Platform::KeyStroke& key, int action, int mods);
     // The character half of a keystroke, walking the same stages and gated on
     // the same consumption answer as RouteKey so text typed into one UI is not
     // also delivered to the next one or to the game. Returns whether a stage

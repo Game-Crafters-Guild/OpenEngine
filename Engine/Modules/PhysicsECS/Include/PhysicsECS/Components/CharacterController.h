@@ -2,6 +2,8 @@
 
 #include "PhysicsECS/Components/PhysicsWritebackRecord.h"
 
+#include "Components/StandsOn.h"
+#include "ECS/RequiredComponents.h"
 #include "Physics/PhysicsTypes.h"
 #include "Types/Types.h"
 
@@ -28,9 +30,9 @@ struct CharacterController
     float32 mass = 80.0f;
     float32 gravityScale = 1.0f;
 
-    // Gameplay wish: XZ replaced every tick; Y > 0 is consumed as a jump.
-    // Used as Speed for Graph params, and as motor velocity unless animation
-    // stamped a displacement this tick.
+    // Gameplay wish, relative to the ground: XZ replaced every tick; Y > 0 is consumed as a jump.
+    // Used as Speed for Graph params, and as motor velocity while no animation
+    // displacement is pending.
     float32 desiredVelocityX = 0.0f;
     float32 desiredVelocityY = 0.0f;
     float32 desiredVelocityZ = 0.0f;
@@ -45,17 +47,38 @@ struct CharacterController
     float32 groundNormalZ = 0.0f;
     bool refusedBecausePhysicsBody = false;
 
-    // Animation root-motion displacement this tick, already rotated by the
-    // entity's Transform. Applied as XZ velocity = delta / dt, then cleared.
+    // Pending animation root motion: the sum of the frames since the last step, already scaled by the entity's
+    // world scale and rotated by the character's facing in each frame, and the gameplay seconds of the same frames.
+    // The steps of a frame move the character at XZ velocity = displacement / seconds, and the last of them clears it.
     float32 animationDisplacementX = 0.0f;
     float32 animationDisplacementY = 0.0f;
     float32 animationDisplacementZ = 0.0f;
+    float32 animationDisplacementSeconds = 0.0f;
     bool hasAnimationDisplacement = false;
+    // The pending turn about up, in radians, on the character's right side, and the gameplay seconds of the frames that
+    // gave it. A step of dt turns the character by turn * dt / seconds, or by all of it when seconds <= dt, and keeps
+    // the rest of both. It turns after the step keeps the pose that the writeback blends from.
+    float32 animationTurn = 0.0f;
+    float32 animationTurnSeconds = 0.0f;
+
+    // The character's pose before the last step, which PhysicsStepSystem stores. The writeback
+    // blends from it to the current pose by the clock's alpha. Runtime, not serialized.
+    Physics::Transform PreviousPhysicsTransform{};
+    bool HasPreviousPhysicsTransform = false;
 
     // What CharacterControllerWritebackSystem last wrote, so a character whose pose has not changed
     // is skipped. Runtime, not serialized.
     PhysicsWritebackRecord WritebackRecord{};
 };
+
+inline void ClearAnimationDisplacement(CharacterController& c)
+{
+    c.animationDisplacementX = 0.0f;
+    c.animationDisplacementY = 0.0f;
+    c.animationDisplacementZ = 0.0f;
+    c.animationDisplacementSeconds = 0.0f;
+    c.hasAnimationDisplacement = false;
+}
 
 inline void ClearCharacterControllerRuntimeState(CharacterController& c)
 {
@@ -66,11 +89,18 @@ inline void ClearCharacterControllerRuntimeState(CharacterController& c)
     c.groundNormalY = 1.0f;
     c.groundNormalZ = 0.0f;
     c.refusedBecausePhysicsBody = false;
-    c.animationDisplacementX = 0.0f;
-    c.animationDisplacementY = 0.0f;
-    c.animationDisplacementZ = 0.0f;
-    c.hasAnimationDisplacement = false;
-    c.WritebackRecord.Valid = false;
+    ClearAnimationDisplacement(c);
+    c.animationTurn = 0.0f;
+    c.animationTurnSeconds = 0.0f;
+    c.HasPreviousPhysicsTransform = false;
+    c.WritebackRecord = {};
 }
 
 } // namespace GameEngine::Components
+
+// A character holds its StandsOn from creation, so the physics step writes the ground in place.
+template <>
+struct GameEngine::ECS::Detail::RequiredComponents<GameEngine::Components::CharacterController>
+{
+    using type = TypeList<GameEngine::Components::StandsOn>;
+};

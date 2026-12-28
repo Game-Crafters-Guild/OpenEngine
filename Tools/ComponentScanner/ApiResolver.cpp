@@ -1,5 +1,6 @@
 #include "ApiResolver.h"
 
+#include "ApiMarkerLines.h"
 #include "Lexical.h"
 #include "NumberFormat.h"
 #include "ReflectedModel.h"
@@ -340,6 +341,7 @@ std::optional<ApiField> ApiResolver::ReadField(const ModuleDraft& module, const 
 
     ApiField result;
     result.Name = field.Name;
+    result.Doc = ApiMarkerLines::DocAbove(header.Lines, field.DeclLine);
     result.Type = *type;
     if (!ReadFieldDefault(module, record, field, result))
         return std::nullopt;

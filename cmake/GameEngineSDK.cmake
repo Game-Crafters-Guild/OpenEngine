@@ -103,6 +103,27 @@ function(_ge_sdk_collect_source_include_dirs out_var)
     set(${out_var} "${_dirs}" PARENT_SCOPE)
 endfunction()
 
+# EngineInterface.h and what its build wrote (EngineInterface.cmake). It is in no mirrored folder: the staging itself
+# decides which numbers the SDK gets.
+set(_GE_SDK_ENGINE_INTERFACE_DIR "${CMAKE_BINARY_DIR}/engine-interface")
+
+# One of the two steps around the mirrors of the SDK's headers (StageEngineInterface.cmake).
+function(_ge_sdk_stage_engine_interface host_target sdk_output_dir step)
+    add_custom_command(TARGET ${host_target} POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" "-DSTEP=${step}" "-DINTERFACE_DIR=${_GE_SDK_ENGINE_INTERFACE_DIR}"
+            "-DSTAGED=${sdk_output_dir}/generated-include/EngineInterface.h"
+            "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/stage-stamps/sdk-headers/${host_target}/$<CONFIG>/engine-interface"
+            -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/StageEngineInterface.cmake"
+        VERBATIM)
+endfunction()
+
+# The folders that the SDK's include/ mirrors: the public headers of every module, and the GameSDK umbrella.
+function(_ge_sdk_public_header_roots out_var)
+    _ge_sdk_collect_source_include_dirs(_roots)
+    list(APPEND _roots "${CMAKE_SOURCE_DIR}/Engine/Modules/NativeScripting/GameSDK/Include")
+    set(${out_var} "${_roots}" PARENT_SCOPE)
+endfunction()
+
 # Generate GameEngineConfig.cmake at configure time.
 function(_ge_sdk_generate_config output_path)
     # The PUBLIC compile definitions of the engine modules and the definitions every engine-header
@@ -438,6 +459,18 @@ target_link_libraries(GameEngine::Engine INTERFACE ${_platform_libs})
 
 # Compile definitions from engine build
 ${_def_lines}
+# Ninja and Make compare file times, and the headers of an installed engine can be older than the objects that were
+# compiled for the engine before it. This definition in each command compiles them all again. In the folder where the
+# engine build stages the SDK the times are right, and only the sources that include a changed header compile.
+file(STRINGS \"\${_GE_SDK_DIR}/nativescripting/manifest.txt\" _ge_staged_at REGEX \"^sdkfolder=\")
+file(STRINGS \"\${_GE_SDK_DIR}/generated-include/EngineInterface.h\" _ge_interface REGEX \"GE_ENGINE_INTERFACE\")
+if(NOT _ge_interface MATCHES \"0x([0-9a-f]+)ull\")
+    message(FATAL_ERROR \"GameEngine SDK: '\${_GE_SDK_DIR}/generated-include/EngineInterface.h' does not say the engine version. Build the Editor to its end, then configure again.\")
+endif()
+set(_ge_interface \"\${CMAKE_MATCH_1}\")
+if(NOT _ge_staged_at STREQUAL \"sdkfolder=\${_GE_SDK_DIR}\")
+    target_compile_definitions(GameEngine::Engine INTERFACE GE_INSTALLED_ENGINE=\${_ge_interface})
+endif()
 # The engine's debug-tripwire switch, resolved from the staged configuration above.
 target_compile_definitions(GameEngine::Engine INTERFACE GE_DEBUG_INSTRUMENTATION=\${_GE_DEBUG_INSTRUMENTATION})
 # _DEBUG as the engine's own build sets it, resolved from the staged configuration above.
@@ -480,6 +513,24 @@ function(_ge_sdk_stage_header_mirror host_target destination)
         VERBATIM)
 endfunction()
 
+# Stage the headers of the vcpkg libraries, which the engine's public headers include.
+# vcpkg writes its status file when it installs or removes a package. With Ninja and Make, the
+# host then links and stages again, also when headers only went away. A Visual Studio host
+# stages with its next link.
+function(_ge_sdk_stage_library_headers host_target destination vcpkg_installed_dir triplet)
+    set(_stage_script "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/StageSdkLibraryHeaders.cmake")
+    set(_prune_script "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/PruneStagedMirrorOrphans.cmake")
+    set(_status_file "${vcpkg_installed_dir}/vcpkg/status")
+    set_property(TARGET ${host_target} APPEND PROPERTY LINK_DEPENDS
+        "${_status_file}" "${_stage_script}" "${_prune_script}")
+    add_custom_command(TARGET ${host_target} POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" "-DSRC=${vcpkg_installed_dir}/${triplet}/include" "-DDST=${destination}"
+            "-DMANIFEST_DIR=${CMAKE_CURRENT_BINARY_DIR}/stage-stamps/sdk-headers/${host_target}/$<CONFIG>/mirror-manifests"
+            "-DSTATUS_FILE=${_status_file}" -P "${_stage_script}"
+        COMMENT "Staging library headers to SDK"
+        VERBATIM)
+endfunction()
+
 # Main staging function — adds post-build commands to copy headers, libs, and templates.
 function(ge_stage_engine_sdk host_target sdk_output_dir)
     if(NOT TARGET ${host_target})
@@ -491,7 +542,7 @@ function(ge_stage_engine_sdk host_target sdk_output_dir)
     _ge_sdk_generate_config("${_config_path}")
 
     # Collect include directories at configure time
-    _ge_sdk_collect_source_include_dirs(_sdk_include_dirs)
+    _ge_sdk_public_header_roots(_sdk_include_dirs)
 
     set(_ge_sdk_vcpkg_installed_dir "")
     if(DEFINED VCPKG_INSTALLED_DIR)
@@ -531,17 +582,7 @@ function(ge_stage_engine_sdk host_target sdk_output_dir)
     # Editor-kind package modules link, plus the staged editor headers. The
     # import lib itself is picked up by the lib/$<CONFIG> glob-stage below;
     # include-editor is staged further down.
-    # enginebinary / editorbinary name the shared libraries whose link stamps are
-    # the engine-ABI digest's identity inputs. On Windows the running config's DLLs
-    # sit beside the host executable, the SDK's parent; elsewhere the linker file
-    # in lib/<config> is the shared library itself.
-    if(WIN32)
-        set(_ge_sdk_engine_binary "../$<TARGET_FILE_NAME:Engine>")
-        set(_ge_sdk_editor_binary "../$<TARGET_FILE_NAME:EditorSDK>")
-    else()
-        set(_ge_sdk_engine_binary "lib/$<CONFIG>/$<TARGET_FILE_NAME:Engine>")
-        set(_ge_sdk_editor_binary "lib/$<CONFIG>/$<TARGET_FILE_NAME:EditorSDK>")
-    endif()
+    # sdkfolder is where this build stages the SDK. An SDK in another place is an installed engine.
     # The build machine's dotnet, for the C# steps of game packaging; a scripting-disabled
     # build has none and packages without C#.
     set(_ge_sdk_dotnet_line "")
@@ -558,7 +599,6 @@ function(ge_stage_engine_sdk host_target sdk_output_dir)
     if(TARGET EditorSDK)
         set(_ge_sdk_editor_lines
 "editorimportlib=lib/$<CONFIG>/$<TARGET_LINKER_FILE_NAME:EditorSDK>
-editorbinary=${_ge_sdk_editor_binary}
 editorincludes=include-editor
 ")
     endif()
@@ -571,7 +611,8 @@ editorincludes=include-editor
 config=$<CONFIG>
 includedir=include
 importlib=lib/$<CONFIG>/$<TARGET_LINKER_FILE_NAME:Engine>
-enginebinary=${_ge_sdk_engine_binary}
+interface=generated-include/EngineInterface.h
+sdkfolder=${sdk_output_dir}
 sdkentry=nativescripting/UserModuleEntry.cpp
 stampscript=nativescripting/StampNativeModule.cmake
 buildlock=nativescripting/$<TARGET_FILE_NAME:NativeBuildLock>
@@ -593,10 +634,12 @@ ${_ge_sdk_dotnet_line}${_ge_sdk_macos_line}${_ge_sdk_editor_lines}")
         VERBATIM
     )
 
+    # The SDK holds EngineInterface.h only while its headers are the ones that the numbers stand for. A module that
+    # compiles between the two steps does not find it.
+    _ge_sdk_stage_engine_interface(${host_target} "${sdk_output_dir}" begin)
+
     # Public module headers and the GameSDK umbrella share include/. Editor-only
     # headers have a separate mirror, invisible to Runtime-kind module builds.
-    list(APPEND _sdk_include_dirs
-        "${CMAKE_SOURCE_DIR}/Engine/Modules/NativeScripting/GameSDK/Include")
     _ge_sdk_stage_header_mirror(${host_target} "${sdk_output_dir}/include" ${_sdk_include_dirs})
     if(TARGET EditorSDK)
         _ge_sdk_stage_header_mirror(${host_target} "${sdk_output_dir}/include-editor"
@@ -750,6 +793,16 @@ endforeach()
         VERBATIM
     )
 
+    # The code page of a compiled player (GeneratedCMakeLists.txt.in).
+    if(MSVC)
+        add_custom_command(TARGET ${host_target} POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${GE_UTF8_CODE_PAGE_MANIFEST}"
+                "${sdk_output_dir}/cmake/Utf8CodePage.manifest"
+            VERBATIM
+        )
+    endif()
+
     # nethost import library — staged so the shipped config references it SDK-relative
     # instead of the build machine's dotnet packs directory.
     if(DEFINED NETHOST_LIBRARY AND EXISTS "${NETHOST_LIBRARY}")
@@ -885,45 +938,10 @@ endif()
     # can still compile native C++ user scripts. The manifest and GameEngineConfig.cmake name
     # them SDK-relative (_GE_SDK_ENGINE_INCLUDE_DIRS). Engine .a libs are NOT needed —
     # libEngine.dylib is self-contained — so only headers are staged.
-    set(_ge_vcpkg_include "")
-    if(DEFINED VCPKG_INSTALLED_DIR AND DEFINED VCPKG_TARGET_TRIPLET AND
-       IS_DIRECTORY "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/include")
-        set(_ge_vcpkg_include "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/include")
-    else()
-        file(GLOB _ge_vcpkg_inc_candidates "${CMAKE_BINARY_DIR}/vcpkg_installed/*/include")
-        foreach(_cand IN LISTS _ge_vcpkg_inc_candidates)
-            if(IS_DIRECTORY "${_cand}")
-                set(_ge_vcpkg_include "${_cand}")
-                break()
-            endif()
-        endforeach()
-    endif()
-
-    if(_ge_vcpkg_include)
-        # One-time copy (the vcpkg include tree is large and rarely changes); delete
-        # <sdk>/vcpkg-include to force a refresh.
-        set(_ge_vcpkg_stage_script "${CMAKE_BINARY_DIR}/cmake/StageSDKVcpkgInclude.cmake")
-        file(WRITE "${_ge_vcpkg_stage_script}" "\
-if(IS_DIRECTORY \"\${SRC}\")
-    if(NOT IS_DIRECTORY \"\${DST}\")
-        execute_process(COMMAND \"\${CMAKE_COMMAND}\" -E copy_directory \"\${SRC}\" \"\${DST}\")
-    endif()
-    # Drop GL/SPIR-V header dirs whose version-like subdirs (e.g. GLES/1.0) make a
-    # `codesign --deep` of the enclosing .app fail (\"bundle format unrecognized\").
-    # They are not part of the engine's public C++ API.
-    foreach(_trap GLES GLSC spirv)
-        file(REMOVE_RECURSE \"\${DST}/\${_trap}\")
-    endforeach()
-endif()
-")
-        add_custom_command(TARGET ${host_target} POST_BUILD
-            COMMAND ${CMAKE_COMMAND}
-                -DSRC=${_ge_vcpkg_include}
-                -DDST=${sdk_output_dir}/vcpkg-include
-                -P ${_ge_vcpkg_stage_script}
-            COMMENT "Staging vcpkg headers to SDK (one-time)"
-            VERBATIM
-        )
+    set(_ge_sdk_vcpkg_tree "${_ge_sdk_vcpkg_installed_dir}/${_ge_sdk_vcpkg_triplet}")
+    if(IS_DIRECTORY "${_ge_sdk_vcpkg_tree}/include")
+        _ge_sdk_stage_library_headers(${host_target} "${sdk_output_dir}/vcpkg-include"
+            "${_ge_sdk_vcpkg_installed_dir}" "${_ge_sdk_vcpkg_triplet}")
     endif()
 
     # The generated headers, the generated-include folder of _GE_SDK_ENGINE_INCLUDE_DIRS.
@@ -931,4 +949,6 @@ endif()
         _ge_sdk_stage_header_mirror(${host_target} "${sdk_output_dir}/generated-include"
             "${CMAKE_BINARY_DIR}/generated")
     endif()
+    # After the last mirror.
+    _ge_sdk_stage_engine_interface(${host_target} "${sdk_output_dir}" end)
 endfunction()

@@ -306,10 +306,10 @@ private:
 };
 } // namespace
 
-// The owner's report (#3008): a glowing label in a fixed-height row had its glow
-// cut flat by its own overflow clip. The clip grows by the effect's reach, for
-// text that fits and for text an ellipsis ends inside the box; plain text keeps
-// the padding box exactly, so every element without an effect is unchanged.
+// The overflow clip of a glowing label in a fixed-height row does not cut its
+// glow flat. The clip grows by the effect's reach, for text that fits and for
+// text an ellipsis ends inside the box; plain text keeps the padding box
+// exactly, so every element without an effect is unchanged.
 TEST(TextEffects, OwnClipGrowsByTheEffectReachWhileTheTextFits)
 {
     UITesting::IsolatedUIFixture fixture;

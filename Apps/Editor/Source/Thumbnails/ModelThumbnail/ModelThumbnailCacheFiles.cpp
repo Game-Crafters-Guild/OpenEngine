@@ -4,6 +4,7 @@
 #include "Thumbnails/ModelThumbnail/ModelThumbnailHandler.h"
 
 #include "Engine/Rendering/ShaderGraphMaterial.h"
+#include "Types/PathUtils.h"
 
 #include <string_view>
 #include <system_error>
@@ -61,7 +62,7 @@ size_t ModelThumbnailHandler::RemoveStaleModelCacheFiles(const std::filesystem::
     for (auto it = std::filesystem::directory_iterator(cacheRoot, ec); !ec && it != std::filesystem::end(it);
          it.increment(ec))
     {
-        const std::string name = it->path().filename().string();
+        const std::string name = PathToNativeUtf8(it->path().filename());
         if (!name.starts_with(kModelCacheFileFamily) || name.starts_with(kModelCacheFilePrefix))
             continue;
         std::error_code removeError;

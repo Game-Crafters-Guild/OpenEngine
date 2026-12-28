@@ -1,9 +1,11 @@
 // The per-frame counts of the atlas patch (TerrainAtlasPatchCounts), from the extraction system that streams a tiled
 // terrain into the resident-window atlas on a device of each graphics interface: the slot packs by kind, their upload
 // staging and the coarse field rebuilds. Also what follows a Height Scale edit: the packs, the normals, and the height
-// changes that an applied normal does not publish, in the atlas and the unified texture set. The same extraction on the
-// same device pins the surface page requests of a paged terrain in a frame that no view with a set camera renders.
+// changes that an applied normal does not publish, in the atlas and the unified texture set. The uploads of streamed
+// tiles into the unified texture set, a few tiles a frame. The same extraction on the same device pins the surface page
+// requests of a paged terrain in a frame that no view with a set camera renders.
 
+#include "TerrainECS/CoarseTileStandIn.h"
 #include "TerrainECS/HeightPageStoreLoader.h"
 #include "TerrainECS/Systems/TerrainExtractionSystem.h"
 #include "TerrainECS/TerrainAtlas.h"
@@ -24,16 +26,25 @@
 
 #include "CBTTerrain/CBTLayout.h"
 #include "CBTTerrain/HeightChangeSets.h"
+#include "ChangedRowsSince.h"
+#include "Components/Name.h"
 #include "Components/Terrain/Terrain.h"
+#include "Components/Terrain/TerrainGrass.h"
 #include "Components/Terrain/TerrainPlanetRelief.h"
 #include "Components/Transform.h"
 #include "Core/Application.h"
 #include "Core/Engine.h"
+#include "Components/Rendering/WindVolume.h"
+#include "Engine/Rendering/WindFieldPublisher.h"
+#include "ECS/ECSTemplates.h"
 #include "ECS/Query.h"
 #include "ECS/World.h"
 #include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "HangGuard.h"
+#include "Jobs/HeldWorkers.h"
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "Mathematics/HalfFloat.h"
 #include "Mathematics/MatrixOps.h"
 #include "Memory/AllocationCountScope.h"
 #include "Memory/Testing/EngineAllocationsCounted.h"
@@ -56,6 +67,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <array>
 #include <cstring>
 #include <filesystem>
 #include <initializer_list>
@@ -64,6 +77,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -78,8 +92,6 @@ constexpr float32 kTileWorld = 1024.0f;
 constexpr uint32 kTilesInRow = 9;
 // Four such tiles in a row fit one texture: the terrain renders through the unified texture set.
 constexpr uint32 kUnifiedTilesInRow = 4;
-// A tile streams in a few frames on a worker; the cap only ends a run that never settles.
-constexpr uint32 kMaxFrames = 4000;
 // Frames with no slot pack in a row before the window counts as settled.
 constexpr uint32 kSettledFrames = 30;
 // The writes of a Height Scale drag, one a frame, and the remade normals that the streaming takes a frame.
@@ -112,13 +124,13 @@ void ExpectStagingMatchesThePacks(const TerrainAtlasPatchCounts& counts, uint64 
     }
 }
 
-// Updates `extraction` until the atlas of `tiled` packs no slot for kSettledFrames frames in a row after a Full pack,
-// at most kMaxFrames frames. False when the window never settles.
+// Updates `extraction` until the atlas of `tiled` packs no slot for kSettledFrames frames in a row after a Full pack.
+// False when the window never settles.
 bool SettleTheAtlas(TerrainExtractionSystem& extraction, ECS::World& world, const TiledTerrainData& tiled)
 {
     uint32 quietFrames = 0;
     bool fullPacked = false;
-    for (uint32 frame = 0; frame < kMaxFrames; ++frame)
+    for (Tests::StandstillGuard guard; guard.GoesOn();)
     {
         extraction.Update(world, 1.0f / 60.0f);
         const TerrainAtlasPatchCounts& counts = tiled.AtlasPatchCounts;
@@ -133,14 +145,14 @@ bool SettleTheAtlas(TerrainExtractionSystem& extraction, ECS::World& world, cons
 }
 
 // Updates `extraction` until no tile of `tiled` waits for an upload or for its Full maps, and at
-// least `minFull` Full tiles stay stable for kSettledFrames frames in a row, at most kMaxFrames
-// frames. Returns the settled Full tile count, or 0 on timeout.
+// least `minFull` Full tiles stay stable for kSettledFrames frames in a row. Returns the settled Full
+// tile count, or 0 when the tiles never settle.
 uint32 SettleTheTiles(TerrainExtractionSystem& extraction, ECS::World& world, const TiledTerrainData& tiled,
                       uint32 minFull = 1u)
 {
     uint32 quietFrames = 0;
     uint32 lastFull = 0;
-    for (uint32 frame = 0; frame < kMaxFrames; ++frame)
+    for (Tests::StandstillGuard guard; guard.GoesOn(lastFull);)
     {
         extraction.Update(world, 1.0f / 60.0f);
         uint32 full = 0;
@@ -270,6 +282,17 @@ bool HoldsEveryWantedPage(const PageStreamCounts& stream)
     return wantsAny;
 }
 
+// The pages of `stream` that its loads made and that its levels hold: it changes when a page arrives.
+uint64 ArrivedPages(const std::optional<PageStreamCounts>& stream)
+{
+    if (!stream)
+        return 0;
+    uint64 arrived = stream->PagesProduced;
+    for (const PageLevelCounts& level : stream->Levels)
+        arrived += level.Resident;
+    return arrived;
+}
+
 // `kept` wants and holds on every level what `last` wanted and held.
 void ExpectTheSameRequest(const PageStreamCounts& last, const PageStreamCounts& kept)
 {
@@ -365,13 +388,13 @@ protected:
             });
     }
 
-    // A Flat terrain of `tilesInRow` tiles at `heightScale` in `world`, provisioned by one update of `extraction`.
+    // A Flat terrain of `tilesInRow` by `rows` tiles at `heightScale` in `world`, provisioned by one update of `extraction`.
     static ECS::EntityHandle AddFlatTerrain(ECS::World& world, TerrainExtractionSystem& extraction,
-                                            float32 heightScale, uint32 tilesInRow)
+                                            float32 heightScale, uint32 tilesInRow, uint32 rows = 1u)
     {
         Components::Terrain terrain;
         terrain.SizeX = kTileWorld * static_cast<float32>(tilesInRow);
-        terrain.SizeZ = kTileWorld;
+        terrain.SizeZ = kTileWorld * static_cast<float32>(rows);
         terrain.SamplesPerMeter = 1.0f;
         terrain.HeightScale = heightScale;
         terrain.BaseSource = Components::TerrainBaseSource::Flat;
@@ -474,7 +497,7 @@ protected:
     {
         auto& pool = EngineCore::GetInstance().GetJobSystem();
         uint32 quietFrames = 0;
-        for (uint32 frame = 0; frame < kMaxFrames; ++frame)
+        for (Tests::StandstillGuard guard; guard.GoesOn();)
         {
             RenderFrame({view}, deltaTime);
             uint32 resident = 0;
@@ -493,19 +516,19 @@ protected:
     }
 
     // Renders frames with `view` armed until the surface stream holds every page it wants for kSettledSurfaceFrames
-    // frames in a row, at most `maxFrames` frames. Updates `modifiers` before each frame when not null; empty when it
-    // never settles.
+    // frames in a row. Updates `modifiers` before each frame when not null; empty when it never settles.
     std::optional<PageStreamCounts> SettleSurfaceStream(Rendering::ViewId view,
-                                                        TerrainModifierSystem* modifiers = nullptr,
-                                                        uint32 maxFrames = kMaxFrames)
+                                                        TerrainModifierSystem* modifiers = nullptr)
     {
         uint32 settled = 0;
-        for (uint32 frame = 0; frame < maxFrames && settled < kSettledSurfaceFrames; ++frame)
+        std::optional<PageStreamCounts> stream;
+        Tests::StandstillGuard guard;
+        while (settled < kSettledSurfaceFrames && guard.GoesOn(ArrivedPages(stream)))
         {
             if (modifiers)
                 modifiers->Update(m_World, 1.0f / 60.0f);
             RenderFrame({view});
-            const std::optional<PageStreamCounts> stream = SurfaceStream();
+            stream = SurfaceStream();
             settled = stream && HoldsEveryWantedPage(*stream) ? settled + 1u : 0u;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
@@ -517,10 +540,12 @@ protected:
     bool SettleHeightStream(Rendering::ViewId view)
     {
         uint32 settled = 0;
-        for (uint32 frame = 0; frame < kMaxFrames && settled < kSettledSurfaceFrames; ++frame)
+        std::optional<PageStreamCounts> stream;
+        Tests::StandstillGuard guard;
+        while (settled < kSettledSurfaceFrames && guard.GoesOn(ArrivedPages(stream)))
         {
             RenderFrame({view});
-            const std::optional<PageStreamCounts> stream = HeightStream();
+            stream = HeightStream();
             settled = stream && HoldsEveryWantedPage(*stream) ? settled + 1u : 0u;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
@@ -539,9 +564,10 @@ protected:
             return false;
         const PageStreaming::PageCache& cache =
             TerrainService::Get().GetTerrainPages().Residency().FieldCache(kHeightPageField);
+        Tests::StandstillGuard guard;
         for (uint32 frame = 0; frame < kHoldDrainFrames || cache.Counts().Releasing != 0u; ++frame)
         {
-            if (frame >= kMaxFrames)
+            if (!guard.GoesOn(cache.Counts().Releasing))
                 return false;
             RenderFrame({view});
         }
@@ -584,7 +610,7 @@ TEST_P(TerrainAtlasPatchCountsTest, EachFrameCountsItsSlotPacksAndTheirStaging)
     uint32 fullPacks = 0;
     uint32 quietFrames = 0;
     uint32 frame = 0;
-    for (; frame < kMaxFrames && quietFrames < kSettledFrames; ++frame)
+    for (Tests::StandstillGuard guard; guard.GoesOn() && quietFrames < kSettledFrames; ++frame)
     {
         m_Extraction->Update(m_World, 1.0f / 60.0f);
         const TerrainAtlasPatchCounts& counts = tiled.AtlasPatchCounts;
@@ -596,7 +622,7 @@ TEST_P(TerrainAtlasPatchCountsTest, EachFrameCountsItsSlotPacksAndTheirStaging)
         quietFrames = packed || fullPacks == 0 ? 0 : quietFrames + 1;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    ASSERT_LT(frame, kMaxFrames) << "the window never settled";
+    ASSERT_EQ(quietFrames, kSettledFrames) << "the window never settled";
     EXPECT_GT(coarsePacks, 0u) << "no tile was packed from its coarse stand-in";
     EXPECT_EQ(coarseSplatsFromStandIn, coarsePacks) << "a coarse pack did not take the stand-in's splat exactly once";
     EXPECT_GT(fullPacks, 0u) << "no tile was packed from its Full maps";
@@ -619,6 +645,32 @@ TEST_P(TerrainAtlasPatchCountsTest, EachFrameCountsItsSlotPacksAndTheirStaging)
     EXPECT_EQ(paint.SplatOnlyPacks, 1u);
     EXPECT_EQ(paint.CoarsePacks + paint.FullPacks, 0u);
     ExpectStagingMatchesThePacks(paint, slotStride, frame);
+}
+
+// The parts of an extraction have a CPU profiler row each: the parts of a terrain once for each terrain, through the
+// atlas and through the unified texture set, and the others once a frame. Each terrain uploads its color map, and one
+// with grass its grass control too.
+TEST_P(TerrainAtlasPatchCountsTest, AnExtractionHasAProfilerRowForEachPart)
+{
+    AddFlatTerrain(m_World, *m_Extraction, Components::Terrain{}.HeightScale, kTilesInRow);
+    const ECS::EntityHandle unified =
+        AddFlatTerrain(m_World, *m_Extraction, Components::Terrain{}.HeightScale, kUnifiedTilesInRow);
+    m_World.AddComponentImmediate(unified, Components::TerrainGrass{});
+
+    TerrainTests::BeginProfiledFrame();
+    m_Extraction->Update(m_World, 1.0f / 60.0f);
+    const TerrainTests::ProfiledFrame frame = TerrainTests::EndProfiledFrame();
+    const auto calls = [&frame](std::string_view name)
+    {
+        const Profiling::CpuProfiler::Sample* scope = TerrainTests::FindScope(frame, name);
+        return scope ? scope->count : 0u;
+    };
+    EXPECT_EQ(calls("Terrain.SurfaceRules"), 1u);
+    EXPECT_EQ(calls("Terrain.GroundPoints"), 1u);
+    EXPECT_EQ(calls("Terrain.Publish"), 1u);
+    EXPECT_EQ(calls("Terrain.Materials"), 2u);
+    EXPECT_EQ(calls("Terrain.GrassParams"), 2u);
+    EXPECT_EQ(calls("Terrain.FieldUpload"), 3u);
 }
 
 // A Height Scale drag on a noise terrain with no modifier packs no tile while it writes. One more write after the first
@@ -674,13 +726,12 @@ TEST_P(TerrainAtlasPatchCountsTest, AHeightScaleDragPacksEachResidentTileOnceAft
     }
     // The drag goes on once the first remade normals are taken: the jobs in flight and the results that wait are
     // of a value that is gone, and none of them may reach a tile.
-    uint32 frame = 0;
-    for (; frame < kMaxFrames && edited->AtlasPatchCounts.FullPacks == 0; ++frame)
+    for (Tests::StandstillGuard guard; guard.GoesOn() && edited->AtlasPatchCounts.FullPacks == 0;)
     {
         m_Extraction->Update(m_World, 1.0f / 60.0f);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    ASSERT_LT(frame, kMaxFrames) << "no remade normal was taken after the drag";
+    ASSERT_GT(edited->AtlasPatchCounts.FullPacks, 0u) << "no remade normal was taken after the drag";
     ASSERT_LT(edited->AtlasPatchCounts.FullPacks, resident) << "every tile was taken in one frame";
     m_World.GetComponentForWrite<Components::Terrain>(m_Entity)->HeightScale = kEditedScale;
     m_Extraction->Update(m_World, 1.0f / 60.0f);
@@ -688,10 +739,10 @@ TEST_P(TerrainAtlasPatchCountsTest, AHeightScaleDragPacksEachResidentTileOnceAft
 
     uint32 packedAfterTheDrag = 0;
     uint32 quietFrames = 0;
-    frame = 0;
+    uint32 frame = 0;
     // The remake jobs run on workers, so frames with no pack can come between two packs: the quiet frames count only
     // after every resident tile is packed, and show that no tile is packed twice.
-    for (; frame < kMaxFrames && quietFrames < kSettledFrames; ++frame)
+    for (Tests::StandstillGuard guard; guard.GoesOn(packedAfterTheDrag) && quietFrames < kSettledFrames; ++frame)
     {
         m_Extraction->Update(m_World, 1.0f / 60.0f);
         const uint32 packs = edited->AtlasPatchCounts.FullPacks + edited->AtlasPatchCounts.CoarsePacks;
@@ -700,8 +751,9 @@ TEST_P(TerrainAtlasPatchCountsTest, AHeightScaleDragPacksEachResidentTileOnceAft
         quietFrames = packs > 0 || packedAfterTheDrag < resident ? 0 : quietFrames + 1;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    ASSERT_LT(frame, kMaxFrames) << "the window never settled after the drag: " << packedAfterTheDrag << " of "
-                                 << resident << " resident tiles packed";
+    ASSERT_EQ(quietFrames, kSettledFrames)
+        << "the window never settled after the drag: " << packedAfterTheDrag << " of " << resident
+        << " resident tiles packed";
     EXPECT_EQ(packedAfterTheDrag, resident) << "a resident tile was not packed exactly once after the drag";
     terrain = m_World.GetComponent<Components::Terrain>(m_Entity);
     ASSERT_EQ(terrain->TiledTerrainHandle, provisioned.Index) << "the edit made the tile set again";
@@ -749,7 +801,8 @@ TEST_P(TerrainAtlasPatchCountsTest, AnAppliedNormalPublishesNoHeightChange)
     m_Extraction->Update(m_World, 1.0f / 60.0f);
     m_Feature->TakeHeightChanges(source, changes, version);
     uint32 packed = 0;
-    for (uint32 frame = 0; frame < kMaxFrames && packed < residency.ResidentCount; ++frame)
+    Tests::StandstillGuard guard;
+    for (uint32 frame = 0; guard.GoesOn(packed) && packed < residency.ResidentCount; ++frame)
     {
         m_Extraction->Update(m_World, 1.0f / 60.0f);
         const uint32 packs = tiled.AtlasPatchCounts.FullPacks + tiled.AtlasPatchCounts.CoarsePacks;
@@ -788,7 +841,8 @@ TEST_P(TerrainAtlasPatchCountsTest, AnAppliedNormalOfTheUnifiedTexturePublishesN
     m_Extraction->Update(m_World, 1.0f / 60.0f);
     m_Feature->TakeHeightChanges(source, changes, version);
     uint32 applied = 0;
-    for (uint32 frame = 0; frame < kMaxFrames && applied < full; ++frame)
+    Tests::StandstillGuard guard;
+    for (uint32 frame = 0; guard.GoesOn(applied) && applied < full; ++frame)
     {
         m_Extraction->Update(m_World, 1.0f / 60.0f);
         const uint32 applies = tiled->NormalRemakeCounts.NormalsApplied;
@@ -807,6 +861,89 @@ TEST_P(TerrainAtlasPatchCountsTest, AnAppliedNormalOfTheUnifiedTexturePublishesN
     edited->MarkFullDirty();
     m_Extraction->Update(m_World, 1.0f / 60.0f);
     EXPECT_TRUE(m_Feature->TakeHeightChanges(source, changes, version)) << "a height edit published no height change";
+}
+
+namespace
+{
+// A valley along X whose floor sits `kValleyOffset` samples before the edge of tiles 0 and 1: a parabola near the
+// floor, its tangent past it, so the slope at the shared edge is small against the curvature. There a one-sided
+// difference is 1/8 off the central one and half the central one is 1/2 off.
+constexpr float32 kValleyOffset = 4.0f;
+constexpr float32 kValleyHalfWidth = 16.0f;
+constexpr float32 kValleyCurvature = 1e-5f; // normalized height per sample squared
+
+float32 ValleyHeight(float32 latticeX, float32 floorX)
+{
+    const float32 d = std::abs(latticeX - floorX);
+    const float32 rise = d <= kValleyHalfWidth ? d * d : 2.0f * kValleyHalfWidth * d - kValleyHalfWidth * kValleyHalfWidth;
+    return 0.5f + kValleyCurvature * rise;
+}
+
+// The float16 slope component `component` (0 is dh/dx) of texel (x, z) in an R16G16_FLOAT normal map `width` wide.
+float32 StoredSlope(const std::vector<uint8>& normalmap, uint32 width, uint32 x, uint32 z, uint32 component)
+{
+    uint16 half = 0;
+    std::memcpy(&half, &normalmap[(static_cast<std::size_t>(z) * width + x) * 4u + component * 2u], sizeof(half));
+    return Mathematics::HalfToFloat(half);
+}
+} // namespace
+
+// Two Full tiles of the unified texture set share their edge texel. Each tile's copy holds the central difference
+// across both tiles' heights, as an interior texel does: not half of it (a side clamped to the edge sample) and not a
+// one-sided difference. The half slope drew a line where a steep face crossed the edge.
+TEST_P(TerrainAtlasPatchCountsTest, TheSharedEdgeTexelOfTwoUnifiedTilesHoldsTheSlopeAcrossBoth)
+{
+    m_Entity = AddFlatTerrain(m_World, *m_Extraction, Components::Terrain{}.HeightScale, kUnifiedTilesInRow);
+    const TiledTerrainData* tiled = TiledTerrainOf(m_World, m_Entity);
+    ASSERT_NE(tiled, nullptr);
+    ASSERT_FALSE(TiledRenderExtentUsesAtlas(ComputeTiledRenderExtent(tiled->Config)));
+    ASSERT_GT(SettleTheTiles(*m_Extraction, m_World, *tiled, 2u), 1u) << "the tiles never settled";
+    const auto leftIt = tiled->Tiles.find(TileCoord{0, 0});
+    const auto rightIt = tiled->Tiles.find(TileCoord{1, 0});
+    ASSERT_TRUE(leftIt != tiled->Tiles.end() && rightIt != tiled->Tiles.end());
+    TerrainTileData& left = *leftIt->second;
+    TerrainTileData& right = *rightIt->second;
+    ASSERT_EQ(left.LodState, TileLodState::Full);
+    ASSERT_EQ(right.LodState, TileLodState::Full);
+
+    const uint32 res = left.Heightfield().GetWidth();
+    const uint32 last = res - 1u;
+    const float32 floorX = static_cast<float32>(last) - kValleyOffset;
+    for (TerrainTileData* tile : {&left, &right})
+    {
+        const uint32 firstX = tile == &left ? 0u : last;
+        for (uint32 z = 0; z < res; ++z)
+            for (uint32 x = 0; x < res; ++x)
+                tile->WritableHeightfield().SetSample(x, z, ValleyHeight(static_cast<float32>(firstX + x), floorX));
+        // No modifier system runs here: the tile ends its arrival bake as the modifier bake does, so the upload
+        // sends the splat and the normal with the heights.
+        tile->MarkModifiersApplied();
+        tile->MarkFullDirty();
+        tile->MarkSplatChanged();
+    }
+    // The upload takes the edit within a few frames: its normal is then current for the heights.
+    const auto uploaded = [](const TerrainTileData& tile)
+    { return !tile.HeightfieldDirty && !tile.SplatmapDirty && tile.NormalmapVersion == tile.HeightfieldVersion; };
+    for (Tests::StandstillGuard guard; guard.GoesOn() && !(uploaded(left) && uploaded(right));)
+    {
+        m_Extraction->Update(m_World, 1.0f / 60.0f);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(uploaded(left) && uploaded(right)) << "the edit was never uploaded";
+
+    const float32 heightScale = m_World.GetComponent<Components::Terrain>(m_Entity)->HeightScale;
+    const float32 spacing = kTileWorld / static_cast<float32>(last);
+    const uint32 z = res / 2u;
+    const float32 across =
+        (right.Heightfield().GetSample(1u, z) - left.Heightfield().GetSample(last - 1u, z)) * heightScale / (2.0f * spacing);
+    const float32 oneSided =
+        (left.Heightfield().GetSample(last, z) - left.Heightfield().GetSample(last - 1u, z)) * heightScale / spacing;
+    ASSERT_GT(std::abs(across - oneSided), 0.1f * std::abs(across)) << "the valley does not tell the differences apart";
+    // A float16 holds 11 significant bits: 2e-3 of the slope bounds its rounding.
+    EXPECT_NEAR(StoredSlope(left.Normalmap, res, last, z, 0u), across, 2e-3f * std::abs(across))
+        << "the left tile's copy of the shared edge texel";
+    EXPECT_NEAR(StoredSlope(right.Normalmap, res, 0u, z, 0u), across, 2e-3f * std::abs(across))
+        << "the right tile's copy of the shared edge texel";
 }
 
 // A paged terrain keeps its surface stream through a frame that no view renders: the stream still wants and holds
@@ -873,8 +1010,6 @@ TEST_P(TerrainAtlasPatchCountsTest, AddReliefOnAStripTerrainStartsItsSurfaceStre
     if (!DeviceReadsPages())
         GTEST_SKIP() << "the narrow CBT arm reads no surface pages";
 
-    const TerrainTests::ScopedGpuBakeOverride gpuBakeOn(1);
-
     HeightPageStoreLocation cache;
     cache.CacheDirectory = m_Workspace->Path() / "SurfaceCache";
     TerrainService::Get().SetHeightPageStoreLocation(cache);
@@ -913,8 +1048,7 @@ TEST_P(TerrainAtlasPatchCountsTest, AddReliefOnAStripTerrainStartsItsSurfaceStre
     ASSERT_TRUE(SpawnGeneratedNoiseVolume(m_World).IsValid());
     m_World.SwapLifecycleEvents();
 
-    constexpr uint32 kAfterReliefFrames = 300;
-    const std::optional<PageStreamCounts> afterStream = SettleSurfaceStream(scene, &modifiers, kAfterReliefFrames);
+    const std::optional<PageStreamCounts> afterStream = SettleSurfaceStream(scene, &modifiers);
     const Components::Terrain* afterComponent = m_World.GetComponent<Components::Terrain>(m_Entity);
     ASSERT_NE(afterComponent, nullptr);
     const TiledTerrainHandle afterHandle{afterComponent->TiledTerrainHandle, afterComponent->TiledTerrainGeneration};
@@ -958,7 +1092,8 @@ TEST_P(TerrainAtlasPatchCountsTest, APlanarTerrainBelowTheMinimumSampleDensityPr
 
     constexpr uint32 kMinimumSettleRun = 3u * (kReprovisionSettleFrames + 1u);
     bool fullTileResident = false;
-    for (uint32 frame = 0; frame < kMaxFrames && (frame < kMinimumSettleRun || !fullTileResident); ++frame)
+    Tests::StandstillGuard guard;
+    for (uint32 frame = 0; guard.GoesOn() && (frame < kMinimumSettleRun || !fullTileResident); ++frame)
     {
         m_Extraction->Update(m_World, 1.0f / 60.0f);
         auto command = m_Device->CreateCommandList(Rendering::IDevice::QueueType::Graphics);
@@ -1467,10 +1602,6 @@ constexpr bool kStandardLibraryRequestsExact = false;
 constexpr bool kStandardLibraryRequestsExact = true;
 #endif
 
-// The requests of one steady update of one unified tiled terrain: the terrain query's lists of params, render
-// infos, entities and draw-order keys, and its list of tile coordinates for the unified upload, one request each.
-constexpr uint64 kSteadyTerrainQueryRequests = 5;
-
 // One frame as RenderFrame runs it with `view` armed: the requests of the extraction update alone, on this thread.
 uint64 ExtractionRequestsOfAFrame(Engine::Renderer::RenderServices& services, TerrainExtractionSystem& extraction,
                                   ECS::World& world, Rendering::ViewId view)
@@ -1533,9 +1664,28 @@ TerrainHandle GlobalHandleOf(const TiledTerrainData& tiled)
     return TerrainHandle{tiled.GlobalGpuHandleIndex, tiled.GlobalGpuHandleGeneration};
 }
 
-// A steady update of a paged terrain keeps its material table, its draw order and the lists of paged terrains of
-// its page publish: it asks only for the lists of its terrain query.
-TEST_P(TerrainAtlasPatchCountsTest, ASteadyUpdateOfAPagedTerrainAsksOnlyForTheListsOfItsTerrainQuery)
+TEST_P(TerrainAtlasPatchCountsTest, TheGrassRowPublishesTheReciprocalOfTheDefaultAndEditedLightBlendHeight)
+{
+    const auto entity = AddFlatTerrain(m_World, *m_Extraction, 100.0f, 2u);
+    m_World.AddComponentImmediate(entity, Components::TerrainGrass{});
+    m_Extraction->Update(m_World, 1.0f / 60.0f);
+
+    Terrain::TerrainGPUParams row;
+    const PublishedTerrains initial = ReadPublishedTerrains(*m_Feature);
+    ASSERT_EQ(initial.Params.size(), sizeof(row));
+    std::memcpy(&row, initial.Params.data(), sizeof(row));
+    EXPECT_FLOAT_EQ(row.GrassInvLightBlendHeight, 1.0f / 0.75f);
+
+    m_World.GetComponentForWrite<Components::TerrainGrass>(entity)->LightBlendHeight = 0.4f;
+    m_Extraction->Update(m_World, 1.0f / 60.0f);
+    const PublishedTerrains edited = ReadPublishedTerrains(*m_Feature);
+    ASSERT_EQ(edited.Params.size(), sizeof(row));
+    std::memcpy(&row, edited.Params.data(), sizeof(row));
+    EXPECT_FLOAT_EQ(row.GrassInvLightBlendHeight, 2.5f);
+}
+
+// A settled paged terrain drawn from its unified texture needs no heap storage for the next extraction.
+TEST_P(TerrainAtlasPatchCountsTest, ASteadyUpdateOfAPagedTerrainAsksForNoMemory)
 {
     if (!kStandardLibraryRequestsExact)
         GTEST_SKIP() << "a debug standard library asks for memory for each container in this build";
@@ -1554,7 +1704,8 @@ TEST_P(TerrainAtlasPatchCountsTest, ASteadyUpdateOfAPagedTerrainAsksOnlyForTheLi
 
     uint64 steady = 0;
     uint32 repeats = 0;
-    for (uint32 frame = 0; frame < kMaxFrames && repeats < kSettledFrames; ++frame)
+    Tests::StandstillGuard guard;
+    for (uint32 frame = 0; guard.GoesOn() && repeats < kSettledFrames; ++frame)
     {
         const uint64 requests = ExtractionRequestsOfAFrame(*m_Services, *m_Extraction, m_World, scene);
         repeats = frame > 0 && requests == steady ? repeats + 1u : 0u;
@@ -1563,7 +1714,75 @@ TEST_P(TerrainAtlasPatchCountsTest, ASteadyUpdateOfAPagedTerrainAsksOnlyForTheLi
     }
     ASSERT_EQ(repeats, kSettledFrames) << "the requests of an update never became steady";
     ASSERT_FALSE(tiled->Tiles.empty()) << "no tile streamed in";
-    EXPECT_EQ(ExtractionRequestsOfAFrame(*m_Services, *m_Extraction, m_World, scene), kSteadyTerrainQueryRequests);
+    EXPECT_EQ(steady, 0u);
+    EXPECT_EQ(ExtractionRequestsOfAFrame(*m_Services, *m_Extraction, m_World, scene), 0u);
+}
+
+// The extraction writes a Terrain only to place it in the draw order and to give it its handles. A frame leaves a
+// settled terrain unmarked; a new terrain, in an archetype and so a chunk of its own, is marked in the frame that
+// provisions it, and a Changed<Terrain> reader sees only its row after that frame.
+TEST_P(TerrainAtlasPatchCountsTest, AFrameMarksOnlyTheTerrainItProvisions)
+{
+    AddFlatTerrain(m_World, *m_Extraction, 100.0f, 2u);
+    m_Extraction->Update(m_World, 1.0f / 60.0f);
+    uint64 gate = m_World.GetGlobalSystemVersion();
+    m_Extraction->Update(m_World, 1.0f / 60.0f);
+    EXPECT_TRUE(TestUtils::RowsChangedSince<Components::Terrain>(m_World, gate).empty())
+        << "a frame with one settled terrain";
+
+    Components::Terrain terrain;
+    terrain.SizeX = kTileWorld * 2.0f;
+    terrain.SizeZ = kTileWorld;
+    terrain.SamplesPerMeter = 1.0f;
+    terrain.HeightScale = 200.0f;
+    terrain.BaseSource = Components::TerrainBaseSource::Flat;
+    const ECS::EntityHandle added = m_World.CreateEntity();
+    m_World.AddComponentImmediate(added, terrain);
+    m_World.AddComponentImmediate(added, Components::WorldTransform{});
+    m_World.AddComponentImmediate(added, Components::MakeName("added"));
+    gate = m_World.GetGlobalSystemVersion();
+    m_Extraction->Update(m_World, 1.0f / 60.0f);
+    EXPECT_EQ(TestUtils::RowsChangedSince<Components::Terrain>(m_World, gate), std::vector<ECS::EntityHandle>{added});
+    EXPECT_NE(TiledTerrainOf(m_World, added), nullptr) << "the frame provisions the new terrain";
+}
+
+// Terrain order changes the response row. The volume owns the one shared gust pattern.
+TEST_P(TerrainAtlasPatchCountsTest, ReorderingTerrainsKeepsOneGustAndEachTerrainsResponse)
+{
+    const auto a = AddFlatTerrain(m_World, *m_Extraction, 100.0f, 2u);
+    const auto b = AddFlatTerrain(m_World, *m_Extraction, 200.0f, 2u);
+    Components::TerrainGrass grass{};
+    grass.WindStrength = 0.25f;
+    m_World.AddComponentImmediate(a, grass);
+    grass.WindStrength = 0.75f;
+    m_World.AddComponentImmediate(b, grass);
+    Components::WindVolume wind{};
+    wind.IsGlobal = true;
+    wind.DirectionX = 1.0f;
+    wind.DirectionZ = 0.0f;
+    wind.Speed = 8.0f;
+    wind.GustScale = 20.0f;
+    const auto source = m_World.CreateEntity();
+    m_World.AddComponentImmediate(source, wind);
+    Engine::Renderer::WindFieldPublisher publisher;
+    publisher.Update(m_World, {}, 0.0);
+    m_Extraction->Update(m_World, 1.0f / 60.0f);
+
+    m_World.GetComponentForWrite<Components::Terrain>(a)->DrawOrderFrame =
+        m_World.GetComponent<Components::Terrain>(b)->DrawOrderFrame + 1u;
+    publisher.Update(m_World, {}, 0.125);
+    m_Extraction->Update(m_World, 1.0f / 60.0f);
+
+    const PublishedTerrains result = ReadPublishedTerrains(*m_Feature);
+    std::array<Terrain::TerrainGPUParams, 2> rows;
+    ASSERT_EQ(result.Params.size(), sizeof(rows));
+    std::memcpy(rows.data(), result.Params.data(), sizeof(rows));
+    ASSERT_EQ(rows[0].HeightScale, 200.0f);
+    EXPECT_FLOAT_EQ(rows[0].GrassWindStrength, 0.75f);
+    EXPECT_FLOAT_EQ(rows[1].GrassWindStrength, 0.25f);
+    const auto scene = m_Feature->GrassWindVolumes().SceneWind(m_Feature->GetLastTerrainParamsSlot());
+    EXPECT_FLOAT_EQ(scene.TravelX, 0.05f);
+    EXPECT_FLOAT_EQ(scene.TravelZ, 0.0f);
 }
 
 // A terrain removed between two updates leaves no entry: with two terrains, and then with one, an update publishes
@@ -1584,6 +1803,12 @@ TEST_P(TerrainAtlasPatchCountsTest, ATerrainRemovedBetweenUpdatesLeavesNoEntryIn
         m_World.GetComponent<Components::Terrain>(removed)->DrawOrderFrame + 1u;
     ASSERT_GT(SettleTheTiles(*m_Extraction, m_World, *staysTiled), 0u) << "the tiles never settled";
     ASSERT_GT(SettleTheTiles(*m_Extraction, m_World, *removedTiled), 0u) << "the tiles never settled";
+    if (kStandardLibraryRequestsExact && Memory::Testing::kEngineAllocationsCounted)
+    {
+        const Memory::AllocationCountScope requests(Memory::CountWindow::ThisThread);
+        m_Extraction->Update(m_World, 1.0f / 60.0f);
+        EXPECT_EQ(requests.Count(), 0u) << "two settled terrains in reverse draw order";
+    }
     {
         SCOPED_TRACE("two terrains");
         const PublishedTerrains two = ExpectThePublishOfAFreshExtraction(*m_Services, *m_Feature, *m_Extraction, m_World);
@@ -1604,6 +1829,375 @@ TEST_P(TerrainAtlasPatchCountsTest, ATerrainRemovedBetweenUpdatesLeavesNoEntryIn
         const PublishedTerrains one = ExpectThePublishOfAFreshExtraction(*m_Services, *m_Feature, *m_Extraction, m_World);
         EXPECT_EQ(one.Handles, std::vector<TerrainHandle>{stayingHandle});
     }
+}
+
+// Runs every upload the feature queued, in order, and reads back `texture`, one of its unified textures (4 bytes a texel).
+std::vector<uint8> ReadUnifiedTexture(Rendering::IDevice& device, TerrainRenderFeature& feature,
+                                      Rendering::TextureHandle texture, uint32 width, uint32 height)
+{
+    const std::size_t bytes = static_cast<std::size_t>(width) * height * 4u;
+    const Rendering::BufferHandle readback = device.CreateReadbackBuffer(bytes);
+    if (!texture.IsValid() || !readback.IsValid())
+        return {};
+    auto commands = device.CreateCommandList(Rendering::IDevice::QueueType::Graphics);
+    commands->Begin();
+    feature.FlushPendingUploads(commands.get());
+    commands->CopyTextureSubresourceToBuffer(texture, 0, 0, readback, width, height, 0, 0, 0, 0);
+    commands->Barrier(Rendering::ResourceBarrier::CreateTextureBarrier(texture, Rendering::ResourceState::CopySource,
+                                                                       Rendering::ResourceState::ShaderResource));
+    commands->End();
+    device.ExecuteCommandLists({commands.get()});
+    device.FinalizeFrame();
+    device.WaitForIdle();
+    const auto* mapped = static_cast<const uint8*>(device.MapBuffer(readback));
+    std::vector<uint8> texels;
+    if (mapped)
+        texels.assign(mapped, mapped + bytes);
+    device.UnmapBuffer(readback);
+    device.DestroyBuffer(readback);
+    return texels;
+}
+
+// The texels of tile `coord`'s region of a unified splat `unifiedWidth` texels wide that differ from the tile's splat.
+uint32 TexelsUnlikeTheTileSplat(const std::vector<uint8>& unified, uint32 unifiedWidth, const TerrainTileData& tile,
+                                uint32 tileInterior)
+{
+    const uint32 dstX = static_cast<uint32>(tile.Coord.X) * tileInterior;
+    const uint32 dstZ = static_cast<uint32>(tile.Coord.Z) * tileInterior;
+    uint32 unlike = 0;
+    for (uint32 z = 0; z < tile.SplatmapHeight; ++z)
+        for (uint32 x = 0; x < tile.SplatmapWidth; ++x)
+        {
+            const uint8* own = tile.Splatmap.data() + (static_cast<std::size_t>(z) * tile.SplatmapWidth + x) * 4u;
+            const uint8* uploaded =
+                unified.data() + (static_cast<std::size_t>(dstZ + z) * unifiedWidth + dstX + x) * 4u;
+            unlike += std::memcmp(own, uploaded, 4u) == 0 ? 0u : 1u;
+        }
+    return unlike;
+}
+
+// Sets the splat of the inclusive tile-local rect [x0, x1] x [z0, z1] of `tile` to layer `layer` alone.
+void PaintSplatRect(TerrainTileData& tile, uint32 layer, uint32 x0, uint32 z0, uint32 x1, uint32 z1)
+{
+    for (uint32 z = z0; z <= z1; ++z)
+        for (uint32 x = x0; x <= x1; ++x)
+        {
+            uint8* texel = tile.Splatmap.data() + (static_cast<std::size_t>(z) * tile.SplatmapWidth + x) * 4u;
+            std::memset(texel, 0, 4u);
+            texel[layer] = 255u;
+        }
+}
+
+// Raises the heights of the inclusive tile-local rect [x0, x1] x [z0, z1] of `tile` by 1 cm and records the edit.
+void RaiseTileHeights(TerrainTileData& tile, uint32 x0, uint32 z0, uint32 x1, uint32 z1)
+{
+    Terrain::HeightfieldData& heights = tile.WritableHeightfield();
+    for (uint32 z = z0; z <= z1; ++z)
+        for (uint32 x = x0; x <= x1; ++x)
+            heights.SetSample(x, z, heights.GetSample(x, z) + 0.01f);
+    tile.MarkRegionDirty(static_cast<int32>(x0), static_cast<int32>(z0), static_cast<int32>(x1) + 1,
+                         static_cast<int32>(z1) + 1);
+}
+
+// A Full tile of `tiled` after the end of its arrival bake, which the modifier system marks when it runs: the tile
+// then shows its own splat, and its uploads take the edit paths. One update of `extraction` uploads that splat.
+// Null when `tiled` has no Full tile.
+TerrainTileData* AFullTileWithItsModifiersApplied(TerrainExtractionSystem& extraction, ECS::World& world,
+                                                  const TiledTerrainData& tiled)
+{
+    TerrainTileData* full = nullptr;
+    for (const auto& [coord, tile] : tiled.Tiles)
+        if (tile && tile->LodState == TileLodState::Full)
+        {
+            tile->MarkModifiersApplied();
+            full = tile.get();
+        }
+    extraction.Update(world, 1.0f / 60.0f);
+    return full;
+}
+
+// The material rules finish after the coarse heights reach the GPU. The Full tile at (1,1)
+// owns both shared edges and the corner it shares only diagonally with (0,0).
+TEST_P(TerrainAtlasPatchCountsTest, ACoarseMaterialUpdateUploadsOnlyItsOwnSplatTexels)
+{
+    m_Entity = AddFlatTerrain(m_World, *m_Extraction, Components::Terrain{}.HeightScale, 2u, 2u);
+    const TiledTerrainData* tiled = TiledTerrainOf(m_World, m_Entity);
+    ASSERT_NE(tiled, nullptr);
+    ASSERT_EQ(SettleTheTiles(*m_Extraction, m_World, *tiled, 4u), 4u);
+    ASSERT_NE(AFullTileWithItsModifiersApplied(*m_Extraction, m_World, *tiled), nullptr);
+    const auto* terrain = m_World.GetComponent<Components::Terrain>(m_Entity);
+    const TiledTerrainHandle handle{terrain->TiledTerrainHandle, terrain->TiledTerrainGeneration};
+    const TiledRenderExtent extent = ComputeTiledRenderExtent(tiled->Config);
+    const uint32 edge = extent.TileInteriorX;
+    ASSERT_EQ(edge, extent.TileInteriorZ);
+    TerrainTileData& full = *tiled->Tiles.at(TileCoord{1, 1});
+    PaintSplatRect(full, 3u, 0, 0, 1, 1);
+    full.MarkSplatChanged();
+
+    constexpr uint32 kSide = 17;
+    constexpr TileCoord kCoarse[] = {{0, 0}, {1, 0}, {0, 1}};
+    for (TileCoord coord : kCoarse)
+    {
+        Terrain::HeightfieldData heights;
+        heights.Resize(kSide, kSide, 0.0f);
+        TerrainService::Get().SetTileHeightfield(handle, coord, std::move(heights), 0.0f, 0.0f);
+        TerrainService::Get().SetTileMaps(handle, coord, std::vector<uint8>(kSide * kSide * 4u), kSide, kSide, {}, 0, 0);
+    }
+    {
+        Tests::HeldWorkers held(EngineCore::GetInstance().GetJobSystem());
+        m_Extraction->Update(m_World, 1.0f / 60.0f);
+        for (TileCoord coord : kCoarse)
+        {
+            TerrainTileData& tile = *tiled->Tiles.at(coord);
+            ASSERT_EQ(tile.LodState, TileLodState::Coarse);
+            ASSERT_FALSE(tile.HeightfieldDirty);
+            ASSERT_FALSE(tile.SplatmapDirty);
+            PaintSplatRect(tile, 2u, 0, 0, kSide - 1, kSide - 1);
+            tile.MarkSplatChanged();
+        }
+        const auto before = m_Feature->GetStagingTotals();
+        m_Extraction->Update(m_World, 1.0f / 60.0f);
+        const uint64 side = edge + 1u;
+        const uint64 texels = (side * side - 1u) + 2u * side * edge;
+        EXPECT_EQ(m_Feature->GetStagingTotals().BytesStaged - before.BytesStaged, texels * 4u);
+        for (TileCoord coord : kCoarse)
+            EXPECT_FALSE(tiled->Tiles.at(coord)->SplatmapDirty);
+    }
+
+    const auto pixels = ReadUnifiedTexture(*m_Device, *m_Feature, m_Feature->GetSplatmapTexture(GlobalHandleOf(*tiled)),
+                                           extent.UnifiedWidth, extent.UnifiedHeight);
+    ASSERT_FALSE(pixels.empty());
+    const auto weight = [&](uint32 x, uint32 z, uint32 layer)
+    { return pixels[(static_cast<size_t>(z) * extent.UnifiedWidth + x) * 4u + layer]; };
+    EXPECT_EQ(weight(edge, edge, 3), 255u);
+    EXPECT_EQ(weight(edge + 1, edge, 3), 255u);
+    EXPECT_EQ(weight(edge, edge + 1, 3), 255u);
+    EXPECT_EQ(weight(edge - 1, edge, 2), 255u);
+    EXPECT_EQ(weight(edge, edge - 1, 2), 255u);
+}
+
+// The heights the unified texture of `tiled` shows for the tiles it holds: each Coarse tile's stand-in, then each Full
+// tile, which owns the samples it shares with a Coarse one. A texel of no resident tile is NaN.
+std::vector<float32> HeightsOfTheResidentTiles(const TiledTerrainData& tiled, const TiledRenderExtent& extent)
+{
+    std::vector<float32> heights(static_cast<std::size_t>(extent.UnifiedWidth) * extent.UnifiedHeight,
+                                 std::numeric_limits<float32>::quiet_NaN());
+    const uint32 side = extent.TileInteriorX + 1u;
+    for (const TileLodState lod : {TileLodState::Coarse, TileLodState::Full})
+        for (const auto& [coord, tile] : tiled.Tiles)
+        {
+            if (!tile || tile->LodState != lod)
+                continue;
+            CoarseTileStandIn standIn;
+            if (lod == TileLodState::Coarse)
+                BuildCoarseTileStandIn(tile->Heightfield(), side, tiled.Config.TileWorldSize, tiled.Config.HeightScale,
+                                       standIn);
+            const float32* rows = (lod == TileLodState::Coarse ? standIn.Heights : tile->Heightfield()).GetRawSamples();
+            for (uint32 z = 0; z < side; ++z)
+                std::copy_n(rows + static_cast<std::size_t>(z) * side, side,
+                            heights.begin() + (static_cast<std::size_t>(coord.Z) * extent.TileInteriorZ + z) *
+                                                  extent.UnifiedWidth +
+                                static_cast<std::size_t>(coord.X) * extent.TileInteriorX);
+        }
+    return heights;
+}
+
+// Four tiles of a terrain with relief finish together, first Coarse and then Full. No frame uploads more than the
+// maps of StreamingConfig::TilesIntegratedPerFrame tiles, and no tile that arrived waits for its upload. In the frame
+// that shows two Full tiles next to two whose Full result waits, the texture holds the ground of all four, with the
+// Full tile's samples where the two levels meet: no hole and no crack. In the end it holds the four Full tiles.
+TEST_P(TerrainAtlasPatchCountsTest, AFrameUploadsAFewStreamedTilesAndShowsTheGroundOfTheOnesThatWait)
+{
+    constexpr uint32 kSide = 2;
+    constexpr uint32 kTiles = kSide * kSide;
+    const StreamingConfig config = TerrainTests::StreamingConfigBoundByTilesOnly();
+    ASSERT_LT(config.TilesIntegratedPerFrame, kTiles);
+    m_Extraction = std::make_unique<TerrainExtractionSystem>(m_Services.get(), config);
+    // Relief of 2 m texels, which a Coarse tile's 8 m samples do not hold.
+    constexpr uint32 kReliefSamples = 1025;
+    Terrain::HeightfieldData relief(kReliefSamples, kReliefSamples);
+    relief.FillRegionWithNoise(4.0f, 1.0f, 0, 0, kReliefSamples - 1, kReliefSamples - 1, 5, 42);
+    const GUID reliefGuid = GUID::Generate();
+    TerrainService::Get().SeedDecodedHeightmapForTests(reliefGuid, relief);
+    Components::Terrain terrain;
+    terrain.SizeX = static_cast<float32>(kSide) * kTileWorld;
+    terrain.SizeZ = static_cast<float32>(kSide) * kTileWorld;
+    terrain.SamplesPerMeter = 1.0f;
+    terrain.BaseSource = Components::TerrainBaseSource::HeightmapAsset;
+    terrain.TerrainAssetGuid.Set(reliefGuid);
+    m_Entity = m_World.CreateEntity();
+    m_World.AddComponentImmediate(m_Entity, terrain);
+    m_World.AddComponentImmediate(m_Entity, Components::WorldTransform{});
+
+    JobSystem::WorkStealingThreadPool& pool = EngineCore::GetInstance().GetJobSystem();
+    const TiledTerrainData* tiled = nullptr;
+    uint32 framesOfTwoLevels = 0;
+    // Each tile arrives twice; a frame more for the provision and each dispatch.
+    for (uint32 frame = 0; frame < 4u * kTiles && (!tiled || CountTilesAtLod(*tiled, TileLodState::Full) < kTiles); ++frame)
+    {
+        SCOPED_TRACE(frame);
+        ASSERT_TRUE(Tests::HoldsBeforeHangGuard([&pool] { return pool.GetPendingTasksApprox() == 0u; }));
+        const uint64 before = m_Feature->GetStagingTotals().BytesStaged;
+        m_Extraction->Update(m_World, 1.0f / 60.0f);
+        tiled = TiledTerrainOf(m_World, m_Entity);
+        ASSERT_NE(tiled, nullptr);
+        const TiledRenderExtent extent = ComputeTiledRenderExtent(tiled->Config);
+        ASSERT_FALSE(TiledRenderExtentUsesAtlas(extent));
+
+        // Height (R32F), splat (RGBA8) and normal (R16G16F) of a whole tile.
+        const uint64 tileBytes = 3ull * (extent.TileInteriorX + 1ull) * (extent.TileInteriorZ + 1ull) * 4ull;
+        EXPECT_LE(m_Feature->GetStagingTotals().BytesStaged - before, config.TilesIntegratedPerFrame * tileBytes);
+        for (const auto& [coord, tile] : tiled->Tiles)
+            EXPECT_FALSE(tile->HeightfieldDirty) << "tile (" << coord.X << "," << coord.Z << ") waits for its upload";
+
+        const uint32 full = CountTilesAtLod(*tiled, TileLodState::Full);
+        const bool twoLevels =
+            full > 0u && full < kTiles && CountTilesAtLod(*tiled, TileLodState::Coarse) == kTiles - full;
+        framesOfTwoLevels += twoLevels ? 1u : 0u;
+        if (!twoLevels && full < kTiles)
+            continue;
+        const std::vector<uint8> texels =
+            ReadUnifiedTexture(*m_Device, *m_Feature, m_Feature->GetHeightmapTexture(GlobalHandleOf(*tiled)),
+                               extent.UnifiedWidth, extent.UnifiedHeight);
+        const std::vector<float32> expected = HeightsOfTheResidentTiles(*tiled, extent);
+        ASSERT_EQ(texels.size(), expected.size() * sizeof(float32)) << "the unified heights were not read back";
+        EXPECT_EQ(std::memcmp(texels.data(), expected.data(), texels.size()), 0)
+            << full << " Full tiles: the texture does not hold the ground of the resident tiles";
+    }
+    EXPECT_GT(framesOfTwoLevels, 0u) << "no frame showed a Full tile next to one that waits";
+    ASSERT_NE(tiled, nullptr);
+    EXPECT_EQ(CountTilesAtLod(*tiled, TileLodState::Full), kTiles) << "a tile never arrived";
+}
+
+// A paint of 17 x 17 splat texels on a 4 km terrain of the unified texture set uploads those texels, not the whole
+// splat and normal of the tile, and the texture then holds the tile's splat.
+TEST_P(TerrainAtlasPatchCountsTest, APaintOfTheUnifiedTextureUploadsItsSplatRectOnly)
+{
+    m_Entity = AddFlatTerrain(m_World, *m_Extraction, Components::Terrain{}.HeightScale, kUnifiedTilesInRow);
+    const TiledTerrainData* tiled = TiledTerrainOf(m_World, m_Entity);
+    ASSERT_NE(tiled, nullptr);
+    const TiledRenderExtent extent = ComputeTiledRenderExtent(tiled->Config);
+    ASSERT_FALSE(TiledRenderExtentUsesAtlas(extent));
+    ASSERT_GT(SettleTheTiles(*m_Extraction, m_World, *tiled), 0u) << "the tiles never settled";
+    TerrainTileData* painted = AFullTileWithItsModifiersApplied(*m_Extraction, m_World, *tiled);
+    ASSERT_NE(painted, nullptr);
+    ASSERT_EQ(painted->SplatmapWidth, 1025u);
+
+    constexpr uint32 kPaintSide = 17;
+    PaintSplatRect(*painted, 1, 300, 400, 300 + kPaintSide - 1, 400 + kPaintSide - 1);
+    const BakeBandRegion stroke{300, 400, 300 + kPaintSide - 1, 400 + kPaintSide - 1};
+    painted->MarkSplatChanged({&stroke, 1});
+    const TerrainRenderFeature::StagingTotals before = m_Feature->GetStagingTotals();
+    m_Extraction->Update(m_World, 1.0f / 60.0f);
+    const uint64 staged = m_Feature->GetStagingTotals().BytesStaged - before.BytesStaged;
+    EXPECT_EQ(staged, static_cast<uint64>(kPaintSide) * kPaintSide * 4u)
+        << "the paint staged " << staged << " bytes; the whole splat and normal of the tile are "
+        << 2ull * 1025u * 1025u * 4u;
+
+    const TerrainHandle source{tiled->GlobalGpuHandleIndex, tiled->GlobalGpuHandleGeneration};
+    const std::vector<uint8> unified =
+        ReadUnifiedTexture(*m_Device, *m_Feature, m_Feature->GetSplatmapTexture(source), extent.UnifiedWidth,
+                           extent.UnifiedHeight);
+    ASSERT_FALSE(unified.empty()) << "the unified splat was not read back";
+    EXPECT_EQ(TexelsUnlikeTheTileSplat(unified, extent.UnifiedWidth, *painted, extent.TileInteriorX), 0u);
+}
+
+// A height edit uploads the whole splat rect that the tile records as changed, also where that rect reaches past the
+// height rect's upload pad (the splat bake's pad is wider at a spacing finer than 1 m): the texture then holds the
+// tile's splat.
+TEST_P(TerrainAtlasPatchCountsTest, AHeightEditUploadsTheSplatRectsTheTileRecords)
+{
+    m_Entity = AddFlatTerrain(m_World, *m_Extraction, Components::Terrain{}.HeightScale, kUnifiedTilesInRow);
+    const TiledTerrainData* tiled = TiledTerrainOf(m_World, m_Entity);
+    ASSERT_NE(tiled, nullptr);
+    const TiledRenderExtent extent = ComputeTiledRenderExtent(tiled->Config);
+    ASSERT_FALSE(TiledRenderExtentUsesAtlas(extent));
+    ASSERT_GT(SettleTheTiles(*m_Extraction, m_World, *tiled), 0u) << "the tiles never settled";
+    TerrainTileData* edited = AFullTileWithItsModifiersApplied(*m_Extraction, m_World, *tiled);
+    ASSERT_NE(edited, nullptr);
+
+    // The heights change over [300, 309]; the recorded splat rect reaches 4 samples past them on each side, 2 past
+    // the height upload's pad.
+    constexpr uint32 kHeightMin = 300, kHeightMax = 309, kSplatPad = 4;
+    RaiseTileHeights(*edited, kHeightMin, kHeightMin, kHeightMax, kHeightMax);
+    PaintSplatRect(*edited, 2, kHeightMin - kSplatPad, kHeightMin - kSplatPad, kHeightMax + kSplatPad,
+                   kHeightMax + kSplatPad);
+    constexpr int32 kSplatMin = kHeightMin - kSplatPad, kSplatMax = kHeightMax + kSplatPad;
+    // A second rect far from the heights, recorded first: the upload takes the bounds of all rects.
+    constexpr uint32 kFarMin = 40, kFarMax = 60;
+    PaintSplatRect(*edited, 2, kFarMin, kFarMin, kFarMax, kFarMax);
+    const BakeBandRegion recorded[] = {{kFarMin, kFarMin, kFarMax, kFarMax}, {kSplatMin, kSplatMin, kSplatMax, kSplatMax}};
+    edited->MarkSplatChanged(recorded);
+    m_Extraction->Update(m_World, 1.0f / 60.0f);
+
+    const TerrainHandle source{tiled->GlobalGpuHandleIndex, tiled->GlobalGpuHandleGeneration};
+    const std::vector<uint8> unified =
+        ReadUnifiedTexture(*m_Device, *m_Feature, m_Feature->GetSplatmapTexture(source), extent.UnifiedWidth,
+                           extent.UnifiedHeight);
+    ASSERT_FALSE(unified.empty()) << "the unified splat was not read back";
+    EXPECT_EQ(TexelsUnlikeTheTileSplat(unified, extent.UnifiedWidth, *edited, extent.TileInteriorX), 0u)
+        << "splat texels of the recorded rects past the height upload's pad are not on the GPU";
+}
+
+// The coarse fields of an atlas terrain (128 x 128 texels) read a sample of a tile every few samples. Ten frames that
+// each patch a slot only between the samples the coarse fields read rebuild them in none of the frames; an edit over a
+// sample they read rebuilds them once.
+TEST_P(TerrainAtlasPatchCountsTest, ASlotPatchRebuildsTheCoarseFieldsOnlyWhenTheyReadWhatChanged)
+{
+    const TiledTerrainData& tiled = AddAtlasTerrain();
+    ASSERT_TRUE(SettleTheAtlas(*m_Extraction, m_World, tiled)) << "the window never settled";
+    AtlasResidencySnapshot residency;
+    ASSERT_TRUE(m_Extraction->TryGetAtlasResidency(
+        m_World.GetComponent<Components::Terrain>(m_Entity)->TiledTerrainHandle, residency));
+    ASSERT_EQ(residency.ResidentCount, CountTilesAtLod(tiled, TileLodState::Full))
+        << "a Full tile has no slot, so its edit does not patch a slot";
+    TerrainTileData* edited = AFullTileWithItsModifiersApplied(*m_Extraction, m_World, tiled);
+    ASSERT_NE(edited, nullptr);
+    const uint32 tileRes = edited->Heightfield().GetWidth();
+
+    // The tile columns the coarse fields read: the two samples around each coarse texel's point.
+    std::vector<int32> readColumns;
+    for (uint32 texel = 0; texel < kAtlasCoarseFieldDim; ++texel)
+    {
+        const float32 position = static_cast<float32>(texel) / static_cast<float32>(kAtlasCoarseFieldDim - 1)
+            * static_cast<float32>(kTilesInRow);
+        if (static_cast<int32>(position) != edited->Coord.X)
+            continue;
+        const int32 column = static_cast<int32>((position - static_cast<float32>(edited->Coord.X))
+                                                * static_cast<float32>(tileRes - 1));
+        readColumns.push_back(column);
+        readColumns.push_back(column + 1);
+    }
+    std::sort(readColumns.begin(), readColumns.end());
+    ASSERT_GE(readColumns.size(), 4u);
+    // The widest gap between two read columns, and the middle of it.
+    int32 gapStart = 0, gapEnd = 0;
+    for (std::size_t next = 1; next < readColumns.size(); ++next)
+        if (readColumns[next] - readColumns[next - 1] > gapEnd - gapStart)
+        {
+            gapStart = readColumns[next - 1];
+            gapEnd = readColumns[next];
+        }
+    const int32 middle = (gapStart + gapEnd) / 2;
+    ASSERT_GT(gapEnd - gapStart, 24) << "the coarse fields read the tile too densely for the test";
+
+    constexpr uint32 kEditFrames = 10;
+    uint32 rebuilds = 0;
+    for (uint32 frame = 0; frame < kEditFrames; ++frame)
+    {
+        RaiseTileHeights(*edited, static_cast<uint32>(middle - 2), 500, static_cast<uint32>(middle + 2), 504);
+        m_Extraction->Update(m_World, 1.0f / 60.0f);
+        EXPECT_EQ(tiled.AtlasPatchCounts.FullPacks + tiled.AtlasPatchCounts.CoarsePacks, 0u)
+            << "frame " << frame << " packed a whole slot";
+        EXPECT_GT(tiled.AtlasPatchCounts.BytesStaged, 0u) << "frame " << frame << " patched no slot";
+        rebuilds += tiled.AtlasPatchCounts.CoarseFieldRebuilds;
+    }
+    EXPECT_EQ(rebuilds, 0u) << "edits between the samples the coarse fields read rebuilt them";
+
+    const uint32 readColumn = static_cast<uint32>(readColumns.front());
+    RaiseTileHeights(*edited, readColumn, 500, readColumn, 504);
+    m_Extraction->Update(m_World, 1.0f / 60.0f);
+    EXPECT_EQ(tiled.AtlasPatchCounts.CoarseFieldRebuilds, 1u) << "an edit of a sample the coarse fields read";
 }
 
 } // namespace

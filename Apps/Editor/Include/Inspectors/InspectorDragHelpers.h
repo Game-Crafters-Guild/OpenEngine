@@ -76,16 +76,7 @@ inline constexpr float kInspectorDragThresholdPx = Vector3Field::kLabelDragThres
 // 60px with the field's side padding fits seven glyphs ("12.558"); at 50px a
 // typical value overflowed and edit mode's caret scroll made the text jump.
 inline constexpr float kInspectorSliderValueFieldWidthPx = 60.0f;
-// A percent field holds its widest value, "100 %": the digits, the suffix and the box's padding.
-// InspectorPercentRowLayoutTests measures them in its fixture's font, which is wider than the
-// editor's value font.
-inline constexpr float kInspectorPercentValueFieldWidthPx = 76.0f;
 inline constexpr float kInspectorSliderValueRightInsetPx = 0.0f;
-// A slider that shares its row with a value field may shrink further than a
-// lone slider: inside a group foldout's indent the pair otherwise overflows
-// the row and the field clips at the panel edge. The field keeps its fixed
-// width — the number must stay readable; the track gives.
-inline constexpr float kInspectorSliderWithValueMinWidthPx = 48.0f;
 inline constexpr float kInspectorSliderTrackPaddingPx = 7.0f;
 inline constexpr float kInspectorSliderMinWidthPx = 80.0f;
 inline constexpr float kInspectorWideSliderMinWidthPx = 120.0f;
@@ -263,6 +254,14 @@ inline void MarkLabelDraggable(Label* label)
 // The begin/end callbacks let callers coalesce the whole gesture into one undo step.
 class ToggleDragPaintGroup;
 
+// Why a stroke over the toggles ended.
+enum class DragPaintEnd
+{
+    Released,
+    // The pressed toggle goes, because its inspector is built again or closed: the end must not ask for a new one.
+    ToggleRemoved,
+};
+
 class DragPaintToggle final : public ToggleBase
 {
 public:
@@ -287,7 +286,7 @@ public:
     using ItemId = DragPaintToggle::ItemId;
     using BeginGestureFn = std::function<void(bool)>;
     using ApplyFn = std::function<void(ItemId, bool, ToggleBase&)>;
-    using EndGestureFn = std::function<void()>;
+    using EndGestureFn = std::function<void(DragPaintEnd)>;
 
     ToggleDragPaintGroup(BeginGestureFn beginGesture, ApplyFn apply, EndGestureFn endGesture)
         : m_BeginGesture(std::move(beginGesture))
@@ -310,7 +309,7 @@ public:
         if (!toggle)
             return;
         if (m_Dragging && m_Source == toggle)
-            FinishGesture();
+            FinishGesture(DragPaintEnd::ToggleRemoved);
         std::erase_if(m_Items, [toggle](const Item& item) { return item.Toggle == toggle; });
     }
 
@@ -325,7 +324,7 @@ public:
         if (e.Id == kEventMouseDown && e.Button == 0)
         {
             if (m_Dragging)
-                FinishGesture();
+                FinishGesture(DragPaintEnd::Released);
 
             m_Dragging = true;
             m_Source = &source;
@@ -343,7 +342,7 @@ public:
         {
             if (UIManager* ui = source.GetOwnerManager(); ui && !ui->IsMouseDown())
             {
-                FinishGesture(e.X, e.Y);
+                FinishGesture(DragPaintEnd::Released, e.X, e.Y);
                 return;
             }
 
@@ -362,13 +361,12 @@ public:
 
         if (e.Id == kEventMouseUp && e.Button == 0 && m_Dragging)
         {
-            FinishGesture(e.X, e.Y);
+            FinishGesture(DragPaintEnd::Released, e.X, e.Y);
             e.Stop();
             return;
         }
 
-        if (e.Id == kEventKeyDown &&
-            (e.Key == Input::kKeyCode_Space || e.Key == Input::kKeyCode_Enter))
+        if (e.Id == kEventKeyDown && Input::IsActivationKey(e.Key))
         {
             const bool targetValue = !source.GetValue();
             if (m_BeginGesture)
@@ -377,7 +375,7 @@ public:
             m_Applied.clear();
             ApplyItem(itemId);
             if (m_EndGesture)
-                m_EndGesture();
+                m_EndGesture(DragPaintEnd::Released);
             m_Applied.clear();
             source.RemoveClass(kHoverPreviewSuppressedClass);
             e.Stop();
@@ -419,7 +417,7 @@ private:
             m_Apply(itemId, m_TargetValue, *it->Toggle);
     }
 
-    void FinishGesture(float pointerX = std::numeric_limits<float>::quiet_NaN(),
+    void FinishGesture(DragPaintEnd end, float pointerX = std::numeric_limits<float>::quiet_NaN(),
                        float pointerY = std::numeric_limits<float>::quiet_NaN())
     {
         if (!m_Dragging)
@@ -428,7 +426,7 @@ private:
         m_Dragging = false;
         m_Source = nullptr;
         if (m_EndGesture)
-            m_EndGesture();
+            m_EndGesture(end);
         m_Applied.clear();
 
         const bool hasPointer = !std::isnan(pointerX) && !std::isnan(pointerY);
@@ -941,6 +939,10 @@ inline RealField* AddFloatRowWithDrag(UIElement* parent, const std::string& labe
     Label* label = InspectorUI::AddLabel(row, labelText, tooltip);
     UIElement* fieldContainer = InspectorUI::AddFieldContainer(row);
     RealField* field = InspectorUI::AddFloat<RealField>(fieldContainer, initial);
+    // Clamp the preview inside the field so typing the leading zero in 0.5 keeps the text intact.
+    if (std::isfinite(minValue) || std::isfinite(maxValue))
+        field->SetValueRange(minValue, maxValue);
+
     // Copy before forwarding: SetupLabelDragFloat needs its own live copies.
     // std::forward would move the lambdas into the field, leaving the originals in a
     // moved-from state (e.g. null shared_ptr captures) for the drag callbacks.
@@ -1006,19 +1008,24 @@ inline IntField* AddIntRowWithDrag(UIElement* parent, const std::string& labelTe
     return field;
 }
 
-// Create a row with a label and Toggle (drag label right = on, left = off)
+// Create a row with a label and Toggle (drag label right = on, left = off). The row never stacks: the switch sits at
+// its end, and a label longer than the row wraps beside it (inspector.css, .inspector-toggle-row). A label drag sets
+// the toggle's value, which calls `onChanged` once.
 template <typename ChangedFn>
 inline Toggle* AddToggleRow(UIElement* parent, const std::string& labelText,
                             bool initial, ChangedFn&& onChanged, const char* tooltip = nullptr)
 {
     UIElement* row = InspectorUI::AddRow(parent);
+    row->AddClass("inspector-toggle-row");
     Label* label = InspectorUI::AddLabel(row, labelText, tooltip);
+    label->AddClass("inspector-toggle-row");
+    label->GetParent()->AddClass("inspector-toggle-row");
     UIElement* fieldContainer = InspectorUI::AddFieldContainer(row);
-    fieldContainer->AddClass("inspector-field-toggle");  /* so CSS can align toggle left/center/right */
+    fieldContainer->AddClass("inspector-field-toggle");
+    fieldContainer->AddClass("inspector-toggle-row");
     Toggle* toggle = InspectorUI::AddToggle(fieldContainer, initial);
     toggle->SetOnValueChanged(std::forward<ChangedFn>(onChanged));
-    SetupLabelDragToggle(label, toggle,
-        [toggle, onChanged]() { onChanged(toggle->GetValue()); });
+    SetupLabelDragToggle(label, toggle);
     return toggle;
 }
 
@@ -1060,9 +1067,7 @@ inline void ApplySliderWithValueContainerStyle(
         .Set(Style::MarginRight, StyleLength::Px(rightInsetPx));
 }
 
-inline void ApplySliderFloatValueFieldStyle(
-    FloatField* valueField,
-    float widthPx = kInspectorSliderValueFieldWidthPx)
+inline void ApplySliderFloatValueFieldStyle(FloatField* valueField)
 {
     if (!valueField)
         return;
@@ -1070,25 +1075,9 @@ inline void ApplySliderFloatValueFieldStyle(
     valueField->AddClass("inspector-float-field");
     valueField->AddClass("inspector-slider-value-field");
     valueField->Style()
-        .Set(Style::Width, StyleLength::Px(widthPx))
-        .Set(Style::MinWidth, StyleLength::Px(widthPx))
-        .Set(Style::MaxWidth, StyleLength::Px(widthPx))
-        .Set(Style::FlexShrink, 0.0f);
-}
-
-inline void ApplySliderIntValueFieldStyle(
-    IntField* valueField,
-    float widthPx = kInspectorSliderValueFieldWidthPx)
-{
-    if (!valueField)
-        return;
-
-    valueField->AddClass("inspector-int-field");
-    valueField->AddClass("inspector-slider-value-field");
-    valueField->Style()
-        .Set(Style::Width, StyleLength::Px(widthPx))
-        .Set(Style::MinWidth, StyleLength::Px(widthPx))
-        .Set(Style::MaxWidth, StyleLength::Px(widthPx))
+        .Set(Style::Width, StyleLength::Px(kInspectorSliderValueFieldWidthPx))
+        .Set(Style::MinWidth, StyleLength::Px(kInspectorSliderValueFieldWidthPx))
+        .Set(Style::MaxWidth, StyleLength::Px(kInspectorSliderValueFieldWidthPx))
         .Set(Style::FlexShrink, 0.0f);
 }
 
@@ -1110,6 +1099,67 @@ struct SliderWithIntValueRow
     IntField* ValueField = nullptr;
 };
 
+// The value column of a slider row (inspector.css, .inspector-slider-row): its sheet sizes the slider, the number
+// box and its unit, and drops the slider when it has less than 40 px of track.
+inline UIElement* AddSliderRowField(UIElement* row)
+{
+    UIElement* field = InspectorUI::AddFieldContainer(row);
+    field->AddClass("inspector-slider-with-value");
+    field->AddClass("inspector-slider-row");
+    return field;
+}
+
+// The slider of a slider row, sized by the row's sheet. It is no Tab stop: the number box beside it is the
+// keyboard path to the same value, and the row can wrap the slider out of view.
+inline Slider* AddSliderRowSlider(UIElement* field, float initial, float min, float max, float step,
+                                  bool showValueBubble)
+{
+    auto slider = std::make_unique<Slider>();
+    Slider* raw = slider.get();
+    raw->AddClass("property-slider");
+    raw->AddClass("inspector-slider-row-slider");
+    raw->SetTabIndex(-1);
+    ApplyInspectorSliderTrackInset(raw);
+    raw->SetMin(min);
+    raw->SetMax(max);
+    raw->SetStep(step);
+    raw->SetShowValueBubble(showValueBubble);
+    raw->SetValueWithoutNotify(initial);
+    field->AddChild(std::move(slider));
+    return raw;
+}
+
+// The number box of a slider row, sized by the row's sheet.
+inline FloatField* AddSliderRowNumber(UIElement* sliderRow, float initial)
+{
+    FloatField* number = InspectorUI::AddFloat(sliderRow, initial);
+    number->AddClass("inspector-float-field");
+    number->AddClass("inspector-slider-value-field");
+    number->AddClass("inspector-slider-row-number");
+    return number;
+}
+
+// A slider row that follows another control in a value column (the Sky's animate toggle, Root Fade's low value).
+// The caller gives the value column the class of its shape, so that the column's minimum holds the whole row
+// (inspector.css, .inspector-toggle-slider-field, .inspector-range-slider-field).
+inline UIElement* AddNestedSliderRow(UIElement* field)
+{
+    auto row = std::make_unique<UIElement>();
+    UIElement* raw = row.get();
+    raw->AddClass("inspector-slider-with-value");
+    raw->AddClass("inspector-slider-row");
+    field->AddChild(std::move(row));
+    return raw;
+}
+
+// A slider row whose number box holds a unit or a percent sign: the box is wider, and so is its value column's
+// minimum, so the row stacks until its slider fits (inspector.css, .inspector-slider-row-suffixed).
+inline void UseSuffixedSliderRowNumber(const SliderWithFloatValueRow& row)
+{
+    row.FieldContainer->AddClass("inspector-slider-row-suffixed");
+    row.ValueField->AddClass("inspector-slider-row-suffixed");
+}
+
 inline SliderWithFloatValueRow AddSliderWithFloatValueRow(
     UIElement* parent,
     const std::string& labelText,
@@ -1117,28 +1167,19 @@ inline SliderWithFloatValueRow AddSliderWithFloatValueRow(
     float min,
     float max,
     const char* tooltip = nullptr,
-    bool showValueBubble = false,
-    float rightInsetPx = kInspectorSliderValueRightInsetPx)
+    bool showValueBubble = false)
 {
     SliderWithFloatValueRow result;
     result.Row = InspectorUI::AddRow(parent);
     result.Label = InspectorUI::AddLabel(result.Row, labelText, tooltip);
-    result.FieldContainer = InspectorUI::AddFieldContainer(result.Row);
-    ApplySliderWithValueContainerStyle(result.FieldContainer, rightInsetPx);
-
-    result.Slider = AddInspectorSlider(result.FieldContainer, initial, min, max, 0.0f, showValueBubble,
-                                       kInspectorSliderWithValueMinWidthPx);
-
-    auto valueField = std::make_unique<FloatField>();
-    valueField->SetValue(initial);
-    ApplySliderFloatValueFieldStyle(valueField.get());
-    result.ValueField = valueField.get();
-    result.FieldContainer->AddChild(std::move(valueField));
+    result.FieldContainer = AddSliderRowField(result.Row);
+    result.Slider = AddSliderRowSlider(result.FieldContainer, initial, min, max, 0.0f, showValueBubble);
+    result.ValueField = AddSliderRowNumber(result.FieldContainer, initial);
     return result;
 }
 
 // Create a row with a label, a horizontal Slider (track, thumb, value bubble), the value in an
-// editable field and, when `unit` is set, the unit after it, for a float with a known
+// editable field and, when `unit` is set, the unit after the value in the field, for a float with a known
 // [min, max] range. The slider and the field stay in step: a drag fires onChanging (preview) and
 // its release onChanged (commit) with the slider's value; a typed value is clamped to the range,
 // moves the slider and fires onChanged once. A caller that sets the value from outside sets both
@@ -1153,10 +1194,9 @@ inline SliderWithFloatValueRow AddFloatSliderRow(UIElement* parent, const std::s
         AddSliderWithFloatValueRow(parent, labelText, initial, minValue, maxValue, tooltip, /*showValueBubble=*/true);
     if (unit)
     {
-        auto unitLabel = std::make_unique<Label>();
-        unitLabel->AddClass("inspector-slider-unit");
-        unitLabel->SetText(unit);
-        row.FieldContainer->AddChild(std::move(unitLabel));
+        row.ValueField->SetSuffix(unit);
+        row.ValueField->SetSuffixAlignment(SuffixAlignment::AfterText);
+        UseSuffixedSliderRowNumber(row);
     }
     Slider* slider = row.Slider;
     FloatField* field = row.ValueField;
@@ -1185,29 +1225,18 @@ inline SliderWithIntValueRow AddSliderWithIntValueRow(
     int min,
     int max,
     const char* tooltip = nullptr,
-    bool showValueBubble = false,
-    float rightInsetPx = kInspectorSliderValueRightInsetPx)
+    bool showValueBubble = false)
 {
     SliderWithIntValueRow result;
     result.Row = InspectorUI::AddRow(parent);
     result.Label = InspectorUI::AddLabel(result.Row, labelText, tooltip);
-    result.FieldContainer = InspectorUI::AddFieldContainer(result.Row);
-    ApplySliderWithValueContainerStyle(result.FieldContainer, rightInsetPx);
-
-    result.Slider = AddInspectorSlider(
-        result.FieldContainer,
-        static_cast<float>(initial),
-        static_cast<float>(min),
-        static_cast<float>(max),
-        1.0f,
-        showValueBubble,
-        kInspectorSliderWithValueMinWidthPx);
-
-    auto valueField = std::make_unique<IntField>();
-    valueField->SetValue(initial);
-    ApplySliderIntValueFieldStyle(valueField.get());
-    result.ValueField = valueField.get();
-    result.FieldContainer->AddChild(std::move(valueField));
+    result.FieldContainer = AddSliderRowField(result.Row);
+    result.Slider = AddSliderRowSlider(result.FieldContainer, static_cast<float>(initial), static_cast<float>(min),
+                                       static_cast<float>(max), 1.0f, showValueBubble);
+    result.ValueField = InspectorUI::AddInt(result.FieldContainer, initial);
+    result.ValueField->AddClass("inspector-int-field");
+    result.ValueField->AddClass("inspector-slider-value-field");
+    result.ValueField->AddClass("inspector-slider-row-number");
     return result;
 }
 
@@ -1333,8 +1362,7 @@ inline void SetupDragForRow(UIElement* row)
             [intField]() { intField->NotifyValueChanged(); },
             intField->GetValue());  // double-click resets to current/default value
     } else if (label && toggle) {
-        SetupLabelDragToggle(label, toggle,
-            [toggle]() { toggle->NotifyValueChanged(); });
+        SetupLabelDragToggle(label, toggle);
     }
 }
 

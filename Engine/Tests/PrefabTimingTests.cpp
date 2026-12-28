@@ -167,13 +167,13 @@ std::vector<ECS::EntityHandle> CreateTemplateInWorld(ECS::World& world)
     return entities;
 }
 
-// One instance as the H2a baseline makes it: a CloneEntity per template entity, then a Parent set
+// One instance as the H2a baseline makes it: a CloneEntityBytes per template entity, then a Parent set
 // on each clone (the root's to no parent).
 void CloneInstance(ECS::World& world, const std::vector<ECS::EntityHandle>& prefab, std::vector<ECS::EntityHandle>& clones)
 {
     clones.clear();
     for (const ECS::EntityHandle source : prefab)
-        clones.push_back(world.CloneEntity(source));
+        clones.push_back(world.CloneEntityBytes(source));
     for (std::size_t index = 0; index < clones.size(); ++index)
     {
         const ECS::EntityHandle parent = index == 0 ? ECS::EntityHandle{} : clones[static_cast<std::size_t>(ParentIndex(static_cast<int>(index)))];
@@ -346,7 +346,7 @@ TEST_F(PrefabTimingTests, DISABLED_H2aBurstSpawn)
     }
 }
 
-// H2a, the baseline: the same burst as CloneEntity calls from a template in the target world.
+// H2a, the baseline: the same burst as CloneEntityBytes calls from a template in the target world.
 TEST_F(PrefabTimingTests, DISABLED_H2aBurstClone)
 {
     ECS::World warmUp;
@@ -433,7 +433,7 @@ TEST_F(PrefabTimingTests, DISABLED_H5LibraryMemory)
     const auto readResult = Load(world, Write("Library.scene", scene), false);
     ASSERT_TRUE(readResult) << readResult.Error->message;
 
-    const Scene::PrefabLibrary& library = *EngineCore::GetInstance().TryGetPrefabLibrary();
+    Scene::PrefabLibrary& library = *EngineCore::GetInstance().TryGetPrefabLibrary();
     ASSERT_EQ(library.GetResidentCount(), static_cast<std::size_t>(kH5Prefabs));
     std::size_t chunks = 0;
     const std::vector<ECS::Archetype*> archetypes = library.GetWorld().GetAllArchetypes();

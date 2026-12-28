@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -45,10 +46,11 @@ bool NameGltfDecodeFiles(std::span<const uint8> bytes, const std::filesystem::pa
     const std::string fullPath = PathToUtf8(path);
     for (cgltf_size index = 0; index < document->buffers_count; ++index) {
         const cgltf_buffer& buffer = document->buffers[index];
-        const std::string file = ExternalGltfBufferPath(buffer, fullPath);
-        if (file.empty())
+        // A path that is not UTF-8 names no file; the decode refuses the model.
+        const std::optional<std::string> file = ExternalGltfBufferPath(buffer, fullPath);
+        if (!file || file->empty())
             continue;
-        std::filesystem::path bufferPath = NamedBufferPath(file);
+        std::filesystem::path bufferPath = NamedBufferPath(*file);
         const std::optional<bool> inside = scope.ContainsWithoutDisk(bufferPath);
         if (!inside)
             return false;
@@ -64,7 +66,11 @@ bool NameGltfDecodeFiles(std::span<const uint8> bytes, const std::filesystem::pa
         const cgltf_image& image = document->images[index];
         if (image.buffer_view || !image.uri || image.uri[0] == '\0' || IsDataUri(image.uri))
             continue;
-        std::filesystem::path imagePath = ExternalGltfImageFile(path, image.uri);
+        // A path that is not UTF-8 names no file; the decode refuses it.
+        const std::optional<std::string> uriText = GltfUriText(image.uri);
+        if (!uriText)
+            continue;
+        std::filesystem::path imagePath = ExternalGltfImageFile(path, *uriText);
         if (imagePath.empty())
             continue;
         // The load does not read an image outside the project, so the step does not read it either.

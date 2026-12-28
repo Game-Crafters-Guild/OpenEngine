@@ -12,6 +12,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 
 namespace GameEngine::Tests
 {
@@ -31,12 +32,6 @@ constexpr double kSkipAboveLoad = 0.9;
 // A widened budget allows two runnable threads on each hardware thread.
 constexpr double kWidenedBudgetFactor = 2.0;
 
-// The sleep backstop of the lost-wakeup stresses. A task whose wakeup is lost
-// waits for a sleeper's backstop.
-constexpr uint32_t kStressBackstopUs = 500000;
-// A stress sample at or above this line is a lost wakeup at any machine load.
-// A lost wakeup waits for a sleeper's backstop; a delay from a loaded scheduler stays under the line.
-constexpr double kLostWakeupLineUs = 0.9 * kStressBackstopUs;
 // A stress sample above this line fails on a quiet machine; the load verdict scales it.
 constexpr double kStressLatencyLineUs = 100000.0;
 
@@ -61,7 +56,7 @@ struct LatencyBudget
     // Set by JudgeLatencyBudget: the other processes' load over the run, in the unit of LoadBeforeRun.
     double OtherProcessesLoad = 0.0;
     bool IsOtherProcessesLoadMeasured = false;
-    // Set by JudgeLatencyBudget: the wall time from Start to the judge.
+    // Set by JudgeLatencyBudget: the wall time from Start to the judge, with the wait after a short run.
     double RunSeconds = 0.0;
     // Set by JudgeLatencyBudget: the other processes' highest load over one window of the run, the second of the run
     // where that window starts, and the windows measured.
@@ -203,9 +198,13 @@ inline LatencyBudget JudgeLatencyBudget(const LatencyBudget& atStart, LoadWindow
     return judged;
 }
 
-// JudgeLatencyBudget at this moment: call it where the run ends. A budget without a sampler judges one window.
+// JudgeLatencyBudget at this moment: call it where the run ends. A budget without a sampler judges one window. After a
+// run under kShortestMeasuredSeconds it waits until that time, so the load during the run also decides.
 inline LatencyBudget JudgeLatencyBudgetNow(const LatencyBudget& atStart)
 {
+    constexpr std::chrono::duration<double> kShortestMeasured(kShortestMeasuredSeconds);
+    std::this_thread::sleep_until(atStart.Start.WallTime +
+                                  std::chrono::duration_cast<std::chrono::steady_clock::duration>(kShortestMeasured));
     // The windows are read before the sample that closes the last one.
     const LoadWindows windows = atStart.Sampler ? atStart.Sampler->Read() : LoadWindows{.OpenStart = atStart.Start};
     return JudgeLatencyBudget(atStart, windows, SampleCpuTimes(), HardwareThreads());

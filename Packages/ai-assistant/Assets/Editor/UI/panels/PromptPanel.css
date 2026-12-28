@@ -26,13 +26,6 @@
 	flex-wrap: wrap;
 }
 
-/* The connection dropdown: its full label at rest, narrower in a narrow panel. */
-.prompt-panel-task {
-	width: 176px;
-	min-width: 48px;
-	flex-shrink: 1;
-}
-
 .prompt-panel-body {
 	display: flex;
 	flex-direction: column;
@@ -835,8 +828,8 @@
 	flex-shrink: 0;
 }
 
-/* The connection's setup is not ready: the editor's warning notice (InspectorNotice) with the
-   failed step's finding and Set up..., just above the prompt. */
+/* The provider's setup is not ready: the editor's warning notice (InspectorNotice) with the
+   failed step's finding, Open settings and Check setup, just above the prompt. */
 .prompt-panel-setup-notice {
 	display: flex;
 	flex-direction: column;
@@ -882,7 +875,7 @@
 	min-height: 0;
 }
 
-/* Mode, Session…, connection and Send, right of the field; below it in a narrow panel. */
+/* Mode, Session…, the provider button and Send, right of the field; below it in a narrow panel. */
 .prompt-panel-input-controls {
 	display: flex;
 	flex-direction: row;
@@ -1212,15 +1205,13 @@
 	margin-right: 4px;
 }
 
-/* The model control: the Session control's shape. Its width is set from the longest
-   text it can show (AgentModelPopover::SizeButton), so it follows the panel's width,
-   never its text. In a narrow row it gives way after the mode control (.prompt-panel-mode)
-   and faster than the connection, down to 56 px; its text drops "(latest)" before it is
-   cut, and its tooltip holds the whole text. */
-#PromptModelButton {
+/* The provider button: the Session control's shape. ProviderButton.cpp sets its width from its widest
+   text; in a narrow row it gives way after the mode control, down to 120 px. Selected by id: the
+   shared .button rule outranks a class rule here. */
+#PromptProviderButton {
 	align-self: center;
 	flex-shrink: 4;
-	min-width: 56px;
+	min-width: 120px;
 	height: 28px;
 	min-height: 28px;
 	max-height: 28px;
@@ -1228,66 +1219,9 @@
 	margin-right: 4px;
 }
 
-/* The model popover (AgentModelPopover.uxml): a zero-size anchor at the panel's origin
-   that gives the popover a coordinate space (a full-size box would count every press
-   in the panel as inside it), and the panel placed in it above the model button. */
-.agent-model-popover {
-	position: absolute;
-	left: 0;
-	top: 0;
-	width: 0;
-	height: 0;
-	pointer-events: none;
-}
-
-/* AgentModelPopover.cpp's kPanelWidthEstimatePx until the first layout. */
-.agent-model-popover-panel {
-	position: absolute;
-	width: 300px;
-	pointer-events: auto;
-}
-
-/* The model popover's rows: the theme's popover rows with a label column
-   narrow enough for "Model" and "Effort", the dropdown and the slider taking the rest,
-   and the effort's label in a column as wide as "Extra high". */
-.agent-model-row-label {
-	width: 48px;
-}
-
-.agent-model-dropdown {
-	flex-grow: 1;
-	min-width: 0;
-}
-
-.agent-model-effort-value {
-	width: 64px;
-	font-size: var(--ui_font_size_small);
-}
-
-/* The effort slider's two ends named under its track. */
-.agent-model-effort-ends {
-	flex-direction: row;
-	justify-content: space-between;
-}
-
-.agent-model-header {
-	margin-top: 0;
-}
-
-.agent-model-caption {
-	font-size: var(--ui_font_size_small);
-	color: var(--ui_color_text_dim);
-}
-
-/* The mode control: wide enough for its longest label, "Ask before every edit", on one
-   line at rest and in its list (the list takes the control's width), as wide as the
-   connection dropdown. On the controls' own line in a narrow panel it gives way first,
-   down to the longest label it offers now (PromptPanel::FitModeControl), then to its
-   compact labels ("Read", "Chat"); then the model button gives way faster than the
-   connection, down to 56 and 48 px, while Session… and Send keep their width; a row too
-   narrow for those minimums lets the mode go down to 48 px. Send, the primary action, stays in the pane down to a 300 px pane (Session… 82,
-   the model button 56, Send 24 and its 8 px margin, four 4 px gaps, 2 x 48, the pane's
-   16 px padding and the row's 2 px border). */
+/* The mode control: as wide as "Ask before every edit". In a narrow panel it gives way first
+   (PromptPanel::FitModeControl), then the provider button; Send stays in a pane down to 312 px
+   (Session… 82, provider 120, Send 24 + 8, three 4 px gaps, mode 48, padding 16, border 2). */
 .prompt-panel-mode {
 	width: 176px;
 	min-width: 48px;
@@ -1303,14 +1237,6 @@
 	white-space: nowrap;
 	overflow: hidden;
 	text-overflow: ellipsis;
-}
-
-/* The connection's name (AgentConnectionDropdown) keeps its start and its end: the end, "(Subscription)"
-   or "(API key)", tells two connections of one assistant apart. */
-.agent-connection-label {
-	white-space: nowrap;
-	overflow: hidden;
-	text-overflow: ellipsis-middle;
 }
 
 .prompt-panel-input-task-header {

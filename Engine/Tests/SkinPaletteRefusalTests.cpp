@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include "Assets/ModelAsset.h"
 #include "Components/Animation/SkeletonRef.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h"
@@ -15,7 +16,10 @@
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/SkinPaletteAtlas.h"
 #include "EngineLogCapture.h"
+#include "GltfTestFiles.h"
 #include "Logger/Logger.h"
+#include "Memory/AllocationCountScope.h"
+#include "Memory/Testing/EngineAllocationsCounted.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
 
@@ -27,7 +31,7 @@ using namespace GameEngine;
 using namespace GameEngine::Engine::Renderer;
 using namespace GameEngine::Rendering;
 
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 namespace
 {
@@ -43,6 +47,23 @@ constexpr size_t kIdentityBlockBytes =
 constexpr size_t kOnePaletteBytes =
     static_cast<size_t>(kTestJointCount)
     * BonePaletteLayout::kFloatsPerBone * sizeof(float);
+
+// One matrix for each test joint with the diagonal (2, 3, 4): no other palette of these tests has its rows.
+SkinPalette MakeMarkerPalette()
+{
+    SkinPalette palette;
+    std::vector<float>& matrices = palette.Write();
+    matrices.assign(kTestJointCount * 16u, 0.0f);
+    for (uint32_t bone = 0; bone < kTestJointCount; ++bone)
+    {
+        const size_t base = static_cast<size_t>(bone) * 16u;
+        matrices[base + 0] = 2.0f;
+        matrices[base + 5] = 3.0f;
+        matrices[base + 10] = 4.0f;
+        matrices[base + 15] = 1.0f;
+    }
+    return palette;
+}
 } // namespace
 
 class SkinPaletteRefusalTest : public ::testing::Test
@@ -50,7 +71,7 @@ class SkinPaletteRefusalTest : public ::testing::Test
   protected:
     void SetUp() override
     {
-        m_Device = CreateVulkanDeviceFast();
+        m_Device = MakeHeadlessDevice();
         if (!m_Device)
             GTEST_SKIP() << "No Vulkan device available";
         ASSERT_TRUE(m_RenderServices.Initialize(m_Device.get()));
@@ -148,17 +169,7 @@ TEST_F(SkinPaletteRefusalTest, IdentityBlockOwnsAtlasSlotZero)
 
     // A caller palette that is emphatically NOT identity, so the readback below
     // cannot pass by reading this instead of the reserved block.
-    std::vector<float> palette(kTestJointCount * 16u, 0.0f);
-    for (uint32_t bone = 0; bone < kTestJointCount; ++bone)
-    {
-        const size_t base = static_cast<size_t>(bone) * 16u;
-        palette[base + 0] = 2.0f;
-        palette[base + 5] = 3.0f;
-        palette[base + 10] = 4.0f;
-        palette[base + 15] = 1.0f;
-    }
-
-    const PaletteAllocation alloc = atlas.Upload(palette.data(), kTestJointCount);
+    const PaletteAllocation alloc = atlas.Upload(MakeRuntime(), MakeMarkerPalette(), kTestJointCount);
     ASSERT_TRUE(alloc.valid);
     EXPECT_EQ(alloc.OffsetInBones(), SkinPaletteAtlas::kIdentityBoneCount)
         << "the frame's first caller allocation must land ABOVE the reserved "
@@ -190,62 +201,167 @@ TEST_F(SkinPaletteRefusalTest, IdentityBlockOwnsAtlasSlotZero)
            "instance pointed at slot 0 would not render bind pose";
 }
 
+TEST_F(SkinPaletteRefusalTest, MorePartsOnWarmRuntimesNeedNoMoreUploadStorage)
+{
+    ECS::World world(nullptr);
+    SkinningUploadSystem upload(&m_RenderServices);
+    auto& gpu = m_RenderServices.GetGPUAnimationDataStore();
+    auto& store = SkeletonStore::Instance();
+    const uint32 a = MakeRuntime();
+    const uint32 b = MakeRuntime();
+    const uint32 computed = MakeRuntime();
+    ASSERT_NE(a, 0u);
+    ASSERT_NE(b, 0u);
+    ASSERT_NE(computed, 0u);
+
+    const auto addPart = [&](uint32 id) { world.Create().Set(Components::SkeletonRef{m_SkeletonId, id}); };
+    const uint32 first = std::min(a, b);
+    const uint32 second = std::max(a, b);
+    addPart(second);
+    addPart(computed);
+    addPart(first);
+    world.ProcessCommands();
+    const auto run = [&](uint32 frame, bool useCompute)
+    {
+        BeginPaletteFrame(frame);
+        gpu.BeginFrame(frame);
+        if (useCompute)
+            gpu.MarkGPUHandled(computed);
+        Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        upload.Update(world, kDt);
+        return scope.Count();
+    };
+    run(0, true);
+    for (int part = 0; part < 8; ++part)
+    {
+        addPart(second);
+        addPart(computed);
+        addPart(first);
+    }
+    world.ProcessCommands();
+    const auto requests = run(1, true);
+    EXPECT_EQ(store.GetRuntime(first)->AtlasPaletteOffsetBones, SkinPaletteAtlas::kIdentityBoneCount);
+    EXPECT_EQ(store.GetRuntime(second)->AtlasPaletteOffsetBones, SkinPaletteAtlas::kIdentityBoneCount + kTestJointCount);
+    EXPECT_FALSE(store.GetRuntime(computed)->AtlasPaletteWrittenThisFrame);
+
+    // A runtime marked by compute last frame can need a CPU upload this frame.
+    const auto fallbackRequests = run(2, false);
+    EXPECT_TRUE(store.GetRuntime(computed)->AtlasPaletteWrittenThisFrame);
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    EXPECT_EQ(requests, 0u);
+    EXPECT_EQ(fallbackRequests, 0u);
+}
+
+// The palettes of a scene at rest stay in the ring: the system publishes each one and writes none. A producer's write
+// and a return to the bind pose are writes.
+TEST_F(SkinPaletteRefusalTest, ASceneAtRestWritesNoPalette)
+{
+    ECS::World world(nullptr);
+    SkinningUploadSystem upload(&m_RenderServices);
+    SkeletonStore& store = SkeletonStore::Instance();
+    const SkinPaletteAtlas& atlas = m_RenderServices.GetSkinPaletteAtlas();
+    constexpr uint32_t kBodies = 8;
+    uint32_t body = 0;
+    for (uint32_t i = 0; i < kBodies; ++i)
+    {
+        body = MakeRuntime();
+        ASSERT_NE(body, 0u);
+        world.Create().Set(Components::SkeletonRef{m_SkeletonId, body});
+    }
+    world.ProcessCommands();
+
+    const uint32_t ringDepth = m_Device->GetFrameRingDepth();
+    uint32_t frameIndex = 0;
+    const auto writtenInOneTurn = [&]
+    {
+        std::vector<uint32_t> written;
+        for (uint32_t slot = 0; slot < ringDepth; ++slot)
+        {
+            BeginPaletteFrame(frameIndex++);
+            upload.Update(world, kDt);
+            EXPECT_EQ(atlas.GetCurrentFrameTotalBones(), kBodies * kTestJointCount);
+            written.push_back(atlas.GetCurrentFrameWrittenBones());
+        }
+        return written;
+    };
+    const auto each = [&](uint32_t bones) { return std::vector<uint32_t>(ringDepth, bones); };
+    const auto firstDiagonal = [&]
+    {
+        const auto* rows = static_cast<const float*>(m_Device->MapBuffer(atlas.GetBuffer()));
+        const size_t offsetInBones = store.GetRuntime(body)->AtlasPaletteOffsetBones;
+        return rows[offsetInBones * BonePaletteLayout::kFloatsPerBone];
+    };
+
+    EXPECT_EQ(writtenInOneTurn(), each(SkinPaletteAtlas::kIdentityBoneCount + kBodies * kTestJointCount));
+    EXPECT_EQ(writtenInOneTurn(), each(0));
+
+    *store.WriteRuntimePalette(body) = MakeMarkerPalette();
+    EXPECT_EQ(writtenInOneTurn(), each(kTestJointCount));
+    EXPECT_EQ(firstDiagonal(), 2.0f);
+
+    store.ShowBindPose(body);
+    EXPECT_EQ(writtenInOneTurn(), each(kTestJointCount));
+    EXPECT_EQ(firstDiagonal(), 1.0f);
+    EXPECT_EQ(writtenInOneTurn(), each(0));
+}
+
 // A producer whose upload is refused must retire the runtime's offset to the
 // identity block. Leaving it stale points the entity at the slot the atlas has
-// just handed to the newcomer that displaced it.
+// since handed to the runtime that took it.
 TEST_F(SkinPaletteRefusalTest, RefusedUploadRetiresOffsetToIdentityBlock)
 {
     // Room for the identity block and exactly one caller palette.
     SetBonePaletteCapacity(1);
 
-    const uint32_t runtimeA = MakeRuntime();
-    const uint32_t runtimeB = MakeRuntime();
-    ASSERT_NE(runtimeA, 0u);
-    ASSERT_NE(runtimeB, 0u);
-    ASSERT_NE(runtimeA, runtimeB);
-
-    // SkinningUploadSystem walks runtime ids ascending, so the lower id wins the
-    // single slot. Which id that is depends on the store's free list, not on the
-    // order these were created in.
-    const uint32_t winner = (std::min)(runtimeA, runtimeB);
-    const uint32_t displaced = (std::max)(runtimeA, runtimeB);
+    const uint32_t returning = MakeRuntime();
+    const uint32_t taker = MakeRuntime();
+    ASSERT_NE(returning, 0u);
+    ASSERT_NE(taker, 0u);
+    ASSERT_NE(returning, taker);
 
     ECS::World world(nullptr);
     SkinningUploadSystem uploadSystem(&m_RenderServices);
     SkeletonStore& store = SkeletonStore::Instance();
 
-    // Frame 1: only one character in the scene, so it settles on the slot.
-    ECS::Entity displacedEntity = world.Create();
-    displacedEntity.Set(Components::SkeletonRef{m_SkeletonId, displaced});
+    // Frame 0: only one character in the scene, so it settles on the slot.
+    ECS::Entity returningEntity = world.Create();
+    returningEntity.Set(Components::SkeletonRef{m_SkeletonId, returning});
     world.ProcessCommands();
-
     BeginPaletteFrame(0);
     uploadSystem.Update(world, kDt);
-
-    ASSERT_NE(store.GetRuntime(displaced), nullptr);
-    const uint32_t settledOffset = store.GetRuntime(displaced)->AtlasPaletteOffsetBones;
+    const uint32_t settledOffset = store.GetRuntime(returning)->AtlasPaletteOffsetBones;
     ASSERT_EQ(settledOffset, SkinPaletteAtlas::kIdentityBoneCount)
         << "premise: with room for one palette, the only character in the scene "
            "gets the slot immediately above the identity block";
 
-    // Frame 2: a second character enters. It sorts first and takes the one slot,
-    // so the settled character's upload is refused.
-    ECS::Entity winnerEntity = world.Create();
-    winnerEntity.Set(Components::SkeletonRef{m_SkeletonId, winner});
+    // Frames 1 and 2: the character leaves and another enters. The slot frees at frame 2's start, and the other
+    // character takes it.
+    returningEntity.Set(Components::SkeletonRef{m_SkeletonId, 0u});
+    ECS::Entity takerEntity = world.Create();
+    takerEntity.Set(Components::SkeletonRef{m_SkeletonId, taker});
     world.ProcessCommands();
+    for (uint32_t frameIndex = 1; frameIndex < 3u; ++frameIndex)
+    {
+        BeginPaletteFrame(frameIndex);
+        uploadSystem.Update(world, kDt);
+    }
+    ASSERT_EQ(store.GetRuntime(taker)->AtlasPaletteOffsetBones, settledOffset)
+        << "premise: the other character took the one slot";
+    ASSERT_EQ(store.GetRuntime(returning)->AtlasPaletteOffsetBones, settledOffset)
+        << "premise: the character that left still names its last slot";
 
-    BeginPaletteFrame(1);
+    // Frame 3: the character returns, and its upload is refused.
+    returningEntity.Set(Components::SkeletonRef{m_SkeletonId, returning});
+    world.ProcessCommands();
+    BeginPaletteFrame(3);
     uploadSystem.Update(world, kDt);
 
-    ASSERT_NE(store.GetRuntime(winner), nullptr);
-    ASSERT_EQ(store.GetRuntime(winner)->AtlasPaletteOffsetBones, settledOffset)
-        << "premise: the newcomer took the one slot";
-
-    ASSERT_NE(store.GetRuntime(displaced), nullptr);
-    EXPECT_NE(store.GetRuntime(displaced)->AtlasPaletteOffsetBones, settledOffset)
+    EXPECT_EQ(store.GetRuntime(taker)->AtlasPaletteOffsetBones, settledOffset);
+    EXPECT_NE(store.GetRuntime(returning)->AtlasPaletteOffsetBones, settledOffset)
         << "the refused character kept the offset the atlas has since handed to "
            "another runtime — it would be skinned with that runtime's bones";
-    EXPECT_EQ(store.GetRuntime(displaced)->AtlasPaletteOffsetBones,
+    EXPECT_EQ(store.GetRuntime(returning)->AtlasPaletteOffsetBones,
               SkinPaletteAtlas::kIdentityPaletteOffsetBones)
         << "a refused allocation must retire the offset to the identity block so "
            "the frame renders bind pose";
@@ -345,17 +461,8 @@ TEST_F(SkinPaletteRefusalTest, RuntimesCreatedAfterTheFrameReserveAreNeverRefuse
     BeginPaletteFrame(0);
     const size_t reservedBones = store.GetLivePaletteBoneCount();
 
-    // A palette written before the growth: diagonal (2, 3, 4), packed to 3 rows.
-    std::vector<float> marker(kTestJointCount * 16u, 0.0f);
-    for (uint32_t bone = 0; bone < kTestJointCount; ++bone)
-    {
-        const size_t base = static_cast<size_t>(bone) * 16u;
-        marker[base + 0] = 2.0f;
-        marker[base + 5] = 3.0f;
-        marker[base + 10] = 4.0f;
-        marker[base + 15] = 1.0f;
-    }
-    const PaletteAllocation markerAlloc = atlas.Upload(marker.data(), kTestJointCount);
+    // A palette written before the growth.
+    const PaletteAllocation markerAlloc = atlas.Upload(MakeRuntime(), MakeMarkerPalette(), kTestJointCount);
     ASSERT_TRUE(markerAlloc.valid);
 
     // 400 x 64 bones x 48 B = 1.17 MiB, all created after the reserve.
@@ -443,4 +550,115 @@ TEST_F(SkinPaletteRefusalTest, MultipleRefusedRuntimesAcrossFramesLogOneAtlasWar
                    record.Message.find("SkinPaletteAtlas:") != std::string::npos;
         }));
     EXPECT_EQ(atlasWarnings, 1u);
+}
+
+// A static skinned entity has no animation system rewriting its palette; reloading its model with
+// more or fewer joints must resize live runtimes so SkinningUploadSystem uploads valid identity rows.
+TEST_F(SkinPaletteRefusalTest, HotReloadGrowingJointCountResizesLiveRuntimePaletteForSkinningUpload)
+{
+    constexpr uint32 kInitialJoints = 4u;
+    constexpr uint32 kAdoptedJoints = 12u;
+    constexpr uint32 kInPlaceJoints = 6u;
+    constexpr size_t kFloatsPerMatrix = 16u;
+
+    const GUID modelGuid = GUID::Generate();
+    ModelAsset liveModel(modelGuid, std::filesystem::path("synthetic://reload_skin.gltf"));
+    ASSERT_TRUE(liveModel.LoadFromData(TestFiles::FlatSkinnedGltfBytes(kInitialJoints)));
+    const uint32 skeletonId = liveModel.GetSkeletonId();
+    ASSERT_NE(skeletonId, 0u);
+
+    SkeletonStore& store = SkeletonStore::Instance();
+    const SkeletonData* initialSkeleton = store.Get(skeletonId);
+    ASSERT_NE(initialSkeleton, nullptr);
+    ASSERT_EQ(initialSkeleton->SkinJointCount, kInitialJoints);
+
+    const uint32 runtimeId = MakeRuntime(skeletonId);
+    ASSERT_NE(runtimeId, 0u);
+    SkeletonRuntimeState* runtime = store.GetRuntime(runtimeId);
+    ASSERT_NE(runtime, nullptr);
+    ASSERT_EQ(runtime->CompactSkinMatrices.size(), kInitialJoints * kFloatsPerMatrix);
+
+    ECS::World world(nullptr);
+    world.Create().Set(Components::SkeletonRef{skeletonId, runtimeId});
+    world.ProcessCommands();
+    SkinningUploadSystem uploadSystem(&m_RenderServices);
+
+    BeginPaletteFrame(0);
+    uploadSystem.Update(world, kDt);
+    ASSERT_GE(runtime->AtlasPaletteOffsetBones, SkinPaletteAtlas::kIdentityBoneCount);
+    ASSERT_TRUE(runtime->AtlasPaletteWrittenThisFrame);
+
+    // Async reload adopts a staged model with more joints into the live skeleton slot.
+    ModelAsset stagedModel(modelGuid, std::filesystem::path("synthetic://reload_skin.gltf"));
+    ASSERT_TRUE(stagedModel.LoadFromData(TestFiles::FlatSkinnedGltfBytes(kAdoptedJoints)));
+    ASSERT_TRUE(liveModel.AdoptReload(stagedModel));
+    EXPECT_EQ(liveModel.GetSkeletonId(), skeletonId);
+
+    ASSERT_EQ(runtime->CompactSkinMatrices.size(), kAdoptedJoints * kFloatsPerMatrix)
+        << "AdoptReload must resize live runtime palettes to match the reloaded joint count";
+    EXPECT_FALSE(runtime->PrevAtlasPaletteValid);
+    EXPECT_FALSE(runtime->AtlasPaletteWrittenThisFrame);
+
+    BeginPaletteFrame(1);
+    EXPECT_FALSE(runtime->PrevAtlasPaletteValid)
+        << "rolling after reload must not report stale previous-frame history";
+    uploadSystem.Update(world, kDt);
+    const uint32 adoptedOffset = runtime->AtlasPaletteOffsetBones;
+    ASSERT_GE(adoptedOffset, SkinPaletteAtlas::kIdentityBoneCount);
+    (void)ExecutePaletteGrowthCopies();
+
+    const auto* atlasRows = static_cast<const float*>(
+        m_Device->MapBuffer(m_RenderServices.GetSkinPaletteAtlas().GetBuffer()));
+    ASSERT_NE(atlasRows, nullptr);
+    static constexpr float kIdentityRows[BonePaletteLayout::kFloatsPerBone] = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f};
+    for (uint32 joint = 0u; joint < kAdoptedJoints; ++joint)
+    {
+        const float* boneRows = atlasRows +
+            static_cast<size_t>(adoptedOffset + joint) * BonePaletteLayout::kFloatsPerBone;
+        EXPECT_TRUE(std::equal(kIdentityRows, kIdentityRows + BonePaletteLayout::kFloatsPerBone, boneRows))
+            << "uploaded bone " << joint << " after AdoptReload is not identity";
+    }
+
+    // In-place Unload + LoadFromData refills the live slot directly and must also sync live runtimes.
+    liveModel.Unload();
+    ASSERT_TRUE(liveModel.LoadFromData(TestFiles::FlatSkinnedGltfBytes(kInPlaceJoints)));
+    EXPECT_EQ(liveModel.GetSkeletonId(), skeletonId);
+    ASSERT_EQ(runtime->CompactSkinMatrices.size(), kInPlaceJoints * kFloatsPerMatrix)
+        << "in-place reload must resize live runtime palettes to match the reloaded joint count";
+    EXPECT_FALSE(runtime->PrevAtlasPaletteValid);
+    EXPECT_FALSE(runtime->AtlasPaletteWrittenThisFrame);
+
+    BeginPaletteFrame(2);
+    uploadSystem.Update(world, kDt);
+    EXPECT_GE(runtime->AtlasPaletteOffsetBones, SkinPaletteAtlas::kIdentityBoneCount);
+}
+
+// Defense-in-depth: an undersized CompactSkinMatrices vector retires to the identity block.
+TEST_F(SkinPaletteRefusalTest, UndersizedRuntimePaletteRetiresToIdentityBlockInsteadOfOverreading)
+{
+    SetBonePaletteCapacity(2);
+
+    const uint32 runtimeId = MakeRuntime();
+    ASSERT_NE(runtimeId, 0u);
+    SkeletonRuntimeState* runtime = SkeletonStore::Instance().GetRuntime(runtimeId);
+    ASSERT_NE(runtime, nullptr);
+
+    ECS::World world(nullptr);
+    world.Create().Set(Components::SkeletonRef{m_SkeletonId, runtimeId});
+    world.ProcessCommands();
+    SkinningUploadSystem uploadSystem(&m_RenderServices);
+
+    BeginPaletteFrame(0);
+    uploadSystem.Update(world, kDt);
+    ASSERT_GE(runtime->AtlasPaletteOffsetBones, SkinPaletteAtlas::kIdentityBoneCount);
+
+    runtime->CompactSkinMatrices.Write().resize(16u);
+    BeginPaletteFrame(1);
+    uploadSystem.Update(world, kDt);
+
+    EXPECT_EQ(runtime->AtlasPaletteOffsetBones, SkinPaletteAtlas::kIdentityPaletteOffsetBones)
+        << "an undersized runtime palette must retire to the identity block instead of uploading out of bounds";
 }

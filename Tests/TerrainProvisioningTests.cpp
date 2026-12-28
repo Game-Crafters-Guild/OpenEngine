@@ -1439,7 +1439,7 @@ TEST(TerrainSurfaceRulesSchema, OnlyLiveRowsAreSerialized)
 
 TEST(TerrainSurfaceRulesSchema, AnOverCapRuleCountIsRejectedLoudly)
 {
-    // Her decision was a loud overflow error, never a silent drop. A clamp here
+    // An overflow is a loud error, never a silent drop. A clamp here
     // would load a rule set that bakes a terrain looking nearly right.
     World w;
     const auto e = w.CreateEntity();

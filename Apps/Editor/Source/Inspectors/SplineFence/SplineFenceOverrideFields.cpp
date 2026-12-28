@@ -30,7 +30,7 @@ std::string MeshName(const Components::ModelRef& model)
     {
         if (!metadata.Name.empty())
             return metadata.Name;
-        return metadata.Path.stem().string();
+        return metadata.Path.OnDisk().stem().string();
     }
     return model.ToGuid().ToString();
 }

@@ -35,4 +35,9 @@ export class AnimationViewImpl implements AnimationView {
         this.m_AssertAlive();
         this.m_Bridge.check(this.m_Bridge.abi.ge_animation_pause(this.m_Entity), 'entity.animation.pause()');
     }
+
+    get time(): number {
+        this.m_AssertAlive();
+        return this.m_Bridge.animationTime(this.m_Entity);
+    }
 }

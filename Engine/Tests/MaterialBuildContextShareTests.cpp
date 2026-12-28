@@ -20,7 +20,7 @@
 #include "Rendering/Materials/MaterialDocument.h"
 #include "StagedTestPaths.h"
 #include "TemporaryWorkspaceEngineFixture.h"
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -71,7 +71,7 @@ class MaterialBuildContextShareTest : public Testing::TemporaryWorkspaceEngineFi
         m_Shaders = TestPaths::StagedRenderingShadersDir();
         if (!std::filesystem::exists(m_Shaders))
             GTEST_SKIP() << "Staged shader directory not found: " << m_Shaders.string();
-        m_Device = CreateVulkanDeviceFast();
+        m_Device = MakeHeadlessDevice();
         if (!m_Device)
             GTEST_SKIP() << "No Vulkan device available";
         m_Renderer = std::make_unique<RenderServices>();

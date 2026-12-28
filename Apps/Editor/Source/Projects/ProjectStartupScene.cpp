@@ -1,8 +1,12 @@
 #include "Projects/ProjectStartupScene.h"
 
+#include "AssetDatabase/AssetStore_TextJsonl.h"
+#include "Core/Application.h"
 #include "Editor/Settings/SettingsStore.h"
 #include "Engine/Build/GameConfig.h"
+#include "FileSystem/MarkedCopy.h"
 #include "Logger/Logger.h"
+#include "Platform/UnfinishedCopyMarker.h"
 #include "Scene/SceneBackupRecovery.h"
 #include "Types/PathUtils.h"
 
@@ -27,6 +31,33 @@ fs::path CanonicalPath(const fs::path& path)
 
 } // namespace
 
+std::string DescribeUnopenableProject(const std::filesystem::path& project)
+{
+    switch (FileSystem::ReadCopyMarker(project))
+    {
+    case FileSystem::CopyMarker::Whole:
+        return std::format("\"{}\" is a copy that did not finish, so files of the project can be missing. If another tab "
+                           "imports it now, wait for that tab. Else delete it in the project picker, delete the file "
+                           "\"{}\" from the source folder when it is there, then import the project again. The web "
+                           "editor copies its sample project again when the page loads.",
+                           PathToNativeUtf8(project), Platform::kUnfinishedCopyMarker);
+    case FileSystem::CopyMarker::Unreadable:
+        return std::format("\"{}\" does not open, because the editor cannot read \"{}\" in it and cannot tell if the "
+                           "copy of this project finished. Nothing was changed. In the web editor, load the page "
+                           "again. If this notice stays, the browser does not give the file any more: delete the "
+                           "project in the project picker, which deletes all its files. The web editor copies its "
+                           "sample project again when the page loads. On the desktop, make sure that you can read the "
+                           "folder. If you know that the project is whole, delete the file.",
+                           PathToNativeUtf8(project), Platform::kUnfinishedCopyMarker);
+    case FileSystem::CopyMarker::None:
+        break;
+    }
+    const std::filesystem::path table = project / kDefaultAssetDatabaseFile;
+    if (AssetDatabase::AssetStore_TextJsonl::IsFileOfNewerVersion(table))
+        return AssetDatabase::AssetStore_TextJsonl::DescribeNewerVersion(table);
+    return {};
+}
+
 std::string DescribeNestedProjectStartupScene(const SettingsStore& settings)
 {
     const nlohmann::json& json = settings.Json();
@@ -35,7 +66,7 @@ std::string DescribeNestedProjectStartupScene(const SettingsStore& settings)
         return {};
     return std::format("'{}' names the startup scene in a nested \"project\": {{ \"startupScene\" }} object, "
                        "which the editor does not read; use the top-level key \"{}\"",
-                       settings.GetFilePath().string(), kProjectStartupSceneKey);
+                       PathToNativeUtf8(settings.GetFilePath()), kProjectStartupSceneKey);
 }
 
 std::string ReadProjectStartupScene(const SettingsStore& settings)
@@ -54,14 +85,14 @@ std::optional<fs::path> ResolveNamedScene(const fs::path& assetsRoot, const std:
     if (assetRelative.empty())
         return std::nullopt;
     const fs::path canonicalAssetsRoot = CanonicalPath(assetsRoot);
-    const fs::path named(assetRelative);
+    const fs::path named = PathFromUtf8IfValid(assetRelative).value_or(fs::path());
     const fs::path absolute = CanonicalPath(canonicalAssetsRoot / named);
     std::error_code ec;
-    if (named.is_absolute() || RelativePathUnderRoot(absolute, canonicalAssetsRoot).empty() ||
+    if (named.empty() || named.is_absolute() || RelativePathUnderRoot(absolute, canonicalAssetsRoot).empty() ||
         !IsSceneFilePath(absolute) || !fs::is_regular_file(absolute, ec))
     {
         Logger::Log::Warning("Editor: the project's {} '{}' is not a scene file under '{}'; skipping it",
-                             source, assetRelative, canonicalAssetsRoot.string());
+                             source, assetRelative, PathToNativeUtf8(canonicalAssetsRoot));
         return std::nullopt;
     }
     return absolute;
@@ -102,7 +133,7 @@ std::string FindNewProjectStartupScene(const fs::path& projectRoot)
     {
         const GameConfig config = LoadGameConfig(gameConfigPath);
         if (ResolveNamedScene(assetsRoot, config.startupScene, "game.config startupScene"))
-            return fs::path(config.startupScene).generic_string();
+            return PathToUtf8(PathFromUtf8(config.startupScene));
     }
 
     fs::path onlyScene;
@@ -115,7 +146,7 @@ std::string FindNewProjectStartupScene(const fs::path& projectRoot)
         onlyScene = it->path();
     }
     return onlyScene.empty() ? std::string{}
-                             : RelativePathUnderRoot(CanonicalPath(onlyScene), assetsRoot).generic_string();
+                             : PathToUtf8(RelativePathUnderRoot(CanonicalPath(onlyScene), assetsRoot));
 }
 
 } // namespace GameEngine::Editor

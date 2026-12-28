@@ -1,4 +1,8 @@
 #include "ECSModules/Rendering/SkeletonStore.h"
+#include "Animation/PoseToSkinMatrices.h"
+#include "Engine/Rendering/SkinPaletteAtlas.h"
+
+#include <algorithm>
 #include <cassert>
 
 // SkeletonData methods now live in
@@ -7,7 +11,62 @@
 
 namespace GameEngine { namespace Engine { namespace Renderer {
 
+namespace
+{
+constexpr size_t kFloatsPerMatrix = 16u;
+
+uint32 EffectiveJointCount(const SkeletonData& skeleton)
+{
+    return (skeleton.SkinJointCount > 0u) ? skeleton.SkinJointCount : skeleton.BoneCount;
+}
+
+void AssertOutsideSystemTick(const std::atomic<uint32>& activeSystemTicks)
+{
+    (void)activeSystemTicks;
+    assert(activeSystemTicks.load(std::memory_order_acquire) == 0u &&
+           "SkeletonStore: a live skeleton must not change while a system tick is in progress");
+}
+
+void InitIdentityPalette(SkeletonRuntimeState& state, uint32 jointCount)
+{
+    std::vector<float>& matrices = state.CompactSkinMatrices.Write();
+    matrices.assign(static_cast<size_t>(jointCount) * kFloatsPerMatrix, 0.0f);
+    for (uint32 jointIndex = 0u; jointIndex < jointCount; ++jointIndex)
+    {
+        const size_t base = static_cast<size_t>(jointIndex) * kFloatsPerMatrix;
+        matrices[base + 0] = 1.0f;
+        matrices[base + 5] = 1.0f;
+        matrices[base + 10] = 1.0f;
+        matrices[base + 15] = 1.0f;
+    }
+    state.AtlasPaletteOffsetBones = 0u;
+}
+
+// The watched bones are indices of one skeleton's bones; the resolve pass watches the bones again on a new skeleton.
+void ClearWatch(SkeletonRuntimeState& state)
+{
+    state.WatchedBones.clear();
+    state.WatchedBoneInMesh.clear();
+    state.WatchedFrame = 0;
+    state.WatchedSkeletonId = 0;
+    state.WatchedSpace = {};
+}
+} // namespace
+
 // --- SkeletonStore ---
+
+SkeletonStore::SystemTickScope::SystemTickScope(SkeletonStore& store)
+    : m_Store(store)
+{
+    m_Store.m_ActiveSystemTicks.fetch_add(1u, std::memory_order_acq_rel);
+}
+
+SkeletonStore::SystemTickScope::~SystemTickScope()
+{
+    const uint32 previousCount = m_Store.m_ActiveSystemTicks.fetch_sub(1u, std::memory_order_acq_rel);
+    (void)previousCount;
+    assert(previousCount > 0u && "SkeletonStore::SystemTickScope underflow");
+}
 
 SkeletonStore& SkeletonStore::Instance() {
     static SkeletonStore g_instance;
@@ -19,28 +78,100 @@ uint32 SkeletonStore::CreateSkeleton(uint32 boneCount) {
     SkeletonData data{};
     data.BoneCount = boneCount;
     data.Parent.resize(boneCount, -1);
-    data.BindPose.resize(static_cast<size_t>(boneCount) * 16, 0.0f);
-    data.InverseBind.resize(static_cast<size_t>(boneCount) * 16, 0.0f);
+    data.BindPose.resize(static_cast<size_t>(boneCount) * kFloatsPerMatrix, 0.0f);
+    data.InverseBind.resize(static_cast<size_t>(boneCount) * kFloatsPerMatrix, 0.0f);
+    if (!m_FreeSkeletonIds.empty())
+    {
+        // No reader names a free id. The stamp moves on, so a cache never takes it for an earlier skeleton.
+        const uint32 skeletonId = m_FreeSkeletonIds.back();
+        m_FreeSkeletonIds.pop_back();
+        SkeletonEntry& entry = *FindSkeletonEntry(skeletonId);
+        entry.Data = std::move(data);
+        entry.WriteStamp.fetch_add(1u, std::memory_order_release);
+        return skeletonId;
+    }
     m_Skeletons.EmplaceBack(std::move(data));
     return static_cast<uint32>(m_Skeletons.Size());
 }
 
+uint32 SkeletonStore::KeepModelSkeleton(const GUID& model, uint32 parsedSkeletonId)
+{
+    if (model.IsNull() || parsedSkeletonId == 0u)
+        return parsedSkeletonId;
+
+    std::lock_guard lock(m_WriteMutex);
+    const auto it = m_ModelSkeletons.find(model);
+    const SkeletonEntry* parsedEntry = FindSkeletonEntry(parsedSkeletonId);
+    if (it == m_ModelSkeletons.end() || parsedEntry == nullptr)
+        return parsedSkeletonId;
+
+    // Nothing writes a kept skeleton that no object owns, so this reads it safely.
+    for (ModelSkeleton& kept : it->second)
+    {
+        const SkeletonEntry* keptEntry = FindSkeletonEntry(kept.SkeletonId);
+        if (!kept.Owned && keptEntry != nullptr && keptEntry->Data == parsedEntry->Data)
+        {
+            kept.Owned = true;
+            m_FreeSkeletonIds.push_back(parsedSkeletonId);
+            return kept.SkeletonId;
+        }
+    }
+    return parsedSkeletonId;
+}
+
+void SkeletonStore::ReleaseModelSkeleton(const GUID& model, uint32 skeletonId)
+{
+    if (model.IsNull() || skeletonId == 0u)
+        return;
+
+    std::lock_guard lock(m_WriteMutex);
+    std::vector<ModelSkeleton>& keptSkeletons = m_ModelSkeletons[model];
+    const auto kept = std::ranges::find(keptSkeletons, skeletonId, &ModelSkeleton::SkeletonId);
+    if (kept != keptSkeletons.end())
+        kept->Owned = false;
+    else
+        keptSkeletons.push_back({skeletonId, false});
+}
+
+bool SkeletonStore::ReturnUnseenSkeleton(const GUID& model, uint32 skeletonId)
+{
+    std::lock_guard lock(m_WriteMutex);
+    if (FindSkeletonEntry(skeletonId) == nullptr)
+        return false;
+    // A staged copy can take a kept skeleton: entities of an object that ended can name it.
+    const auto it = m_ModelSkeletons.find(model);
+    if (it != m_ModelSkeletons.end()
+        && std::ranges::find(it->second, skeletonId, &ModelSkeleton::SkeletonId) != it->second.end())
+        return false;
+    m_FreeSkeletonIds.push_back(skeletonId);
+    return true;
+}
+
+// A create that uses an id again writes only an entry that no reader names.
 // Lock-free readers: safe on any thread beside a create. GrowOnlyVector::At is null past the last
 // append and otherwise names a fully constructed entry. Id 0 names nothing.
 
+SkeletonStore::SkeletonEntry* SkeletonStore::FindSkeletonEntry(uint32 skeletonId) {
+    return skeletonId == 0u ? nullptr : m_Skeletons.At(static_cast<size_t>(skeletonId - 1u));
+}
+
+const SkeletonStore::SkeletonEntry* SkeletonStore::FindSkeletonEntry(uint32 skeletonId) const {
+    return skeletonId == 0u ? nullptr : m_Skeletons.At(static_cast<size_t>(skeletonId - 1u));
+}
+
 SkeletonData* SkeletonStore::Get(uint32 skeletonId) {
-    SkeletonEntry* entry = skeletonId == 0 ? nullptr : m_Skeletons.At(static_cast<size_t>(skeletonId - 1));
+    SkeletonEntry* entry = FindSkeletonEntry(skeletonId);
     return entry ? &entry->Data : nullptr;
 }
 
 const SkeletonData* SkeletonStore::Get(uint32 skeletonId) const {
-    const SkeletonEntry* entry = skeletonId == 0 ? nullptr : m_Skeletons.At(static_cast<size_t>(skeletonId - 1));
+    const SkeletonEntry* entry = FindSkeletonEntry(skeletonId);
     return entry ? &entry->Data : nullptr;
 }
 
 uint64 SkeletonStore::GetSkeletonWriteStamp(uint32 skeletonId) const {
-    const SkeletonEntry* entry = skeletonId == 0 ? nullptr : m_Skeletons.At(static_cast<size_t>(skeletonId - 1));
-    return entry ? entry->WriteStamp.load(std::memory_order_acquire) : 0;
+    const SkeletonEntry* entry = FindSkeletonEntry(skeletonId);
+    return entry ? entry->WriteStamp.load(std::memory_order_acquire) : 0u;
 }
 
 uint32 SkeletonStore::GetCount() const {
@@ -49,41 +180,81 @@ uint32 SkeletonStore::GetCount() const {
 
 void SkeletonStore::EnsureSizes(uint32 skeletonId, uint32 boneCount) {
     std::lock_guard lock(m_WriteMutex);
-    SkeletonEntry* entry = skeletonId == 0 ? nullptr : m_Skeletons.At(static_cast<size_t>(skeletonId - 1));
+    SkeletonEntry* entry = FindSkeletonEntry(skeletonId);
     if (entry == nullptr) return;
-    SkeletonData& sk = entry->Data;
-    if (sk.BoneCount != boneCount) {
-        sk.BoneCount = boneCount;
-        sk.Parent.resize(boneCount, -1);
-        sk.BindPose.resize(static_cast<size_t>(boneCount) * 16, 0.0f);
-        sk.InverseBind.resize(static_cast<size_t>(boneCount) * 16, 0.0f);
-        entry->WriteStamp.fetch_add(1, std::memory_order_release);
+    AssertOutsideSystemTick(m_ActiveSystemTicks);
+    SkeletonData& skeleton = entry->Data;
+    if (skeleton.BoneCount != boneCount) {
+        skeleton.BoneCount = boneCount;
+        skeleton.Parent.resize(boneCount, -1);
+        skeleton.BindPose.resize(static_cast<size_t>(boneCount) * kFloatsPerMatrix, 0.0f);
+        skeleton.InverseBind.resize(static_cast<size_t>(boneCount) * kFloatsPerMatrix, 0.0f);
+        entry->WriteStamp.fetch_add(1u, std::memory_order_release);
     }
 }
 
+void SkeletonStore::FinishSkeletonWriteLocked(uint32 skeletonId, SkeletonEntry& entry)
+{
+    const uint32 jointCount = EffectiveJointCount(entry.Data);
+    const size_t runtimeCount = m_Runtimes.Size();
+    for (size_t slotIndex = 0u; slotIndex < runtimeCount; ++slotIndex)
+    {
+        RuntimeEntry& runtimeEntry = *m_Runtimes.At(slotIndex);
+        if (runtimeEntry.SkeletonId.load(std::memory_order_relaxed) != skeletonId)
+            continue;
+
+        const bool hasPalette = runtimeEntry.Kind.load(std::memory_order_relaxed) == SkeletonRuntimeKind::Skin;
+        if (hasPalette && jointCount > 0u)
+        {
+            InitIdentityPalette(runtimeEntry.State, jointCount);
+        }
+        else
+        {
+            runtimeEntry.State.CompactSkinMatrices.Write().clear();
+            runtimeEntry.State.AtlasPaletteOffsetBones = 0u;
+        }
+        runtimeEntry.State.PrevAtlasPaletteOffsetBones = 0u;
+        runtimeEntry.State.PrevAtlasPaletteValid = false;
+        runtimeEntry.State.AtlasPaletteWrittenThisFrame = false;
+        ClearWatch(runtimeEntry.State);
+    }
+    entry.WriteStamp.fetch_add(1u, std::memory_order_release);
+    m_PaletteBonesEpoch.fetch_add(1u, std::memory_order_release);
+}
+
+bool SkeletonStore::ReplaceSkeleton(uint32 destinationSkeletonId, uint32 sourceSkeletonId)
+{
+    if (destinationSkeletonId == 0u || sourceSkeletonId == 0u || destinationSkeletonId == sourceSkeletonId)
+        return false;
+
+    std::lock_guard lock(m_WriteMutex);
+    SkeletonEntry* destination = FindSkeletonEntry(destinationSkeletonId);
+    const SkeletonEntry* source = FindSkeletonEntry(sourceSkeletonId);
+    if (destination == nullptr || source == nullptr)
+        return false;
+
+    AssertOutsideSystemTick(m_ActiveSystemTicks);
+    destination->Data = source->Data;
+    FinishSkeletonWriteLocked(destinationSkeletonId, *destination);
+    return true;
+}
+
 void SkeletonStore::SkeletonWritten(uint32 skeletonId) {
-    if (SkeletonEntry* entry = skeletonId == 0 ? nullptr : m_Skeletons.At(static_cast<size_t>(skeletonId - 1)))
-        entry->WriteStamp.fetch_add(1, std::memory_order_release);
-    m_PaletteBonesEpoch.fetch_add(1, std::memory_order_release);
+    if (skeletonId == 0u)
+        return;
+
+    std::lock_guard lock(m_WriteMutex);
+    SkeletonEntry* entry = FindSkeletonEntry(skeletonId);
+    if (entry == nullptr)
+        return;
+
+    AssertOutsideSystemTick(m_ActiveSystemTicks);
+    FinishSkeletonWriteLocked(skeletonId, *entry);
 }
 
 // --- Per-instance runtime ---
 
-static void InitIdentityPalette(SkeletonRuntimeState& state, uint32 jointCount)
-{
-    state.CompactSkinMatrices.assign(static_cast<size_t>(jointCount) * 16, 0.0f);
-    for (uint32 i = 0; i < jointCount; ++i)
-    {
-        const size_t base = static_cast<size_t>(i) * 16;
-        state.CompactSkinMatrices[base + 0] = 1.0f;
-        state.CompactSkinMatrices[base + 5] = 1.0f;
-        state.CompactSkinMatrices[base + 10] = 1.0f;
-        state.CompactSkinMatrices[base + 15] = 1.0f;
-    }
-    state.AtlasPaletteOffsetBones = 0;
-}
-
-uint32 SkeletonStore::CreateRuntime(uint32 skeletonId)
+uint32 SkeletonStore::CreateRuntime(uint32 skeletonId, SkeletonRuntimeKind kind)
 {
     std::lock_guard lock(m_WriteMutex);
 
@@ -93,7 +264,7 @@ uint32 SkeletonStore::CreateRuntime(uint32 skeletonId)
     const uint64 generation = m_RuntimeCreateEpoch.fetch_add(1, std::memory_order_relaxed) + 1;
     m_PaletteBonesEpoch.fetch_add(1, std::memory_order_release);
 
-    const uint32 jointCount = (skel->SkinJointCount > 0) ? skel->SkinJointCount : skel->BoneCount;
+    const uint32 jointCount = EffectiveJointCount(*skel);
 
     // A freed slot or a new one. Either is free (SkeletonId 0) until the release-store below.
     uint32 runtimeId = 0;
@@ -108,10 +279,21 @@ uint32 SkeletonStore::CreateRuntime(uint32 skeletonId)
         m_FreeRuntimeIds.pop_back();
     }
     auto& entry = *m_Runtimes.At(static_cast<size_t>(runtimeId - 1));
-    if (jointCount > 0)
+    if (kind == SkeletonRuntimeKind::Pose)
+    {
+        entry.State.CompactSkinMatrices.Write().clear();
+        entry.State.AtlasPaletteOffsetBones = 0u;
+    }
+    else if (jointCount > 0)
+    {
         InitIdentityPalette(entry.State, jointCount);
+    }
     entry.State.Source = {};
+    // A reused slot starts with no watch: the resolve pass watches the bones of the new runtime.
+    ClearWatch(entry.State);
+    entry.State.NoClipReported = false;
     entry.Generation.store(generation, std::memory_order_release);
+    entry.Kind.store(kind, std::memory_order_relaxed);
     entry.RefCount.store(1, std::memory_order_relaxed);
     // Publish SkeletonId AFTER state is initialized so readers see valid data.
     entry.SkeletonId.store(skeletonId, std::memory_order_release);
@@ -143,6 +325,22 @@ uint32 SkeletonStore::GetRuntimeSkeletonId(uint32 runtimeId) const
     return entry == nullptr ? 0 : entry->SkeletonId.load(std::memory_order_acquire);
 }
 
+SkeletonRuntimeKind SkeletonStore::GetRuntimeKind(uint32 runtimeId) const
+{
+    if (runtimeId == 0) return SkeletonRuntimeKind::Skin;
+    const auto* entry = m_Runtimes.At(static_cast<size_t>(runtimeId - 1));
+    if (entry == nullptr || entry->SkeletonId.load(std::memory_order_acquire) == 0) return SkeletonRuntimeKind::Skin;
+    return entry->Kind.load(std::memory_order_relaxed);
+}
+
+std::vector<float>* SkeletonStore::WriteRuntimePalette(uint32 runtimeId)
+{
+    SkeletonRuntimeState* runtime = GetRuntime(runtimeId);
+    if (!runtime || GetRuntimeKind(runtimeId) != SkeletonRuntimeKind::Skin)
+        return nullptr;
+    return &runtime->CompactSkinMatrices.Write();
+}
+
 size_t SkeletonStore::GetRuntimeHighWaterMark() const
 {
     return m_Runtimes.Size();
@@ -158,9 +356,10 @@ size_t SkeletonStore::GetLivePaletteBoneCount()
     const size_t count = m_Runtimes.Size();
     for (size_t i = 0; i < count; ++i)
     {
-        const SkeletonData* skeleton = Get(m_Runtimes.At(i)->SkeletonId.load(std::memory_order_acquire));
-        if (skeleton)
-            bones += (skeleton->SkinJointCount > 0) ? skeleton->SkinJointCount : skeleton->BoneCount;
+        const RuntimeEntry& entry = *m_Runtimes.At(i);
+        const SkeletonData* skeleton = Get(entry.SkeletonId.load(std::memory_order_acquire));
+        if (skeleton && entry.Kind.load(std::memory_order_relaxed) == SkeletonRuntimeKind::Skin)
+            bones += EffectiveJointCount(*skeleton);
     }
     m_SummedPaletteBonesEpoch = epoch;
     m_SummedPaletteBones = bones;
@@ -236,8 +435,9 @@ void SkeletonStore::ReclaimRetiredRuntimes()
         auto* entry = m_Runtimes.At(static_cast<size_t>(runtimeId - 1));
         if (entry == nullptr)
             continue;
-        entry->State.CompactSkinMatrices.clear();
-        entry->State.CompactSkinMatrices.shrink_to_fit();
+        std::vector<float>& matrices = entry->State.CompactSkinMatrices.Write();
+        matrices.clear();
+        matrices.shrink_to_fit();
         entry->State.AtlasPaletteOffsetBones = 0;
         // A recycled slot must not hand its next occupant this one's pose history.
         entry->State.PrevAtlasPaletteOffsetBones = 0;
@@ -266,6 +466,57 @@ void SkeletonStore::RollPaletteOffsets()
         state.PrevAtlasPaletteOffsetBones = state.AtlasPaletteOffsetBones;
         state.AtlasPaletteWrittenThisFrame = false;
     }
+}
+
+void SkeletonStore::ShowBindPose(uint32 runtimeId)
+{
+    const SkeletonData* skeleton = Get(GetRuntimeSkeletonId(runtimeId));
+    SkeletonRuntimeState* runtime = GetRuntime(runtimeId);
+    if (!skeleton || !runtime)
+        return;
+    if (GetRuntimeKind(runtimeId) == SkeletonRuntimeKind::Skin)
+    {
+        const uint32 jointCount = EffectiveJointCount(*skeleton);
+        if (jointCount > 0)
+            InitIdentityPalette(*runtime, jointCount);
+        // A runtime that the GPU poses gets no upload of the identity palette, so the identity block is published here.
+        runtime->SetAtlasPaletteOffset(SkinPaletteAtlas::kIdentityPaletteOffsetBones);
+    }
+
+    // The watched bones are indices of the skeleton that the resolve pass watched them on.
+    const SkeletonData* watchedSkeleton = Get(runtime->WatchedSkeletonId);
+    if (!watchedSkeleton || runtime->WatchedBones.empty())
+        return;
+    std::vector<uint32> bones;
+    bones.reserve(runtime->WatchedBones.size());
+    for (const WatchedBone& watched : runtime->WatchedBones)
+        bones.push_back(watched.Bone);
+    Animation::PoseSampleWorkspace workspace;
+    std::vector<float> restWorld;
+    // A Pose runtime draws no skin, so its bones sit at their rest frames.
+    if (GetRuntimeKind(runtimeId) == SkeletonRuntimeKind::Pose)
+        Animation::RestFramesOf(*watchedSkeleton, bones, workspace, restWorld, runtime->WatchedBoneInMesh);
+    else
+        Animation::BindFramesOf(*watchedSkeleton, bones, workspace, restWorld, runtime->WatchedBoneInMesh);
+    runtime->WatchedFrame = 0;
+}
+
+void CopyWatchedBones(const SkeletonData& skeleton,
+                      const Animation::PoseSampleWorkspace& workspace,
+                      SkeletonRuntimeState& runtime)
+{
+    if (runtime.WatchedBones.empty())
+        return;
+    // The same operands and the same order as BuildPoseToSkinMatrices, so the product with InverseBind is the palette row.
+    const glm::mat4 meshRootInverse = glm::inverse(skeleton.MeshRootWorld.GetGLM());
+    const size_t count = std::min(runtime.WatchedBones.size(), runtime.WatchedBoneInMesh.size());
+    for (size_t i = 0; i < count; ++i)
+    {
+        const uint32 bone = runtime.WatchedBones[i].Bone;
+        if (bone < workspace.World.size())
+            runtime.WatchedBoneInMesh[i] = Mathematics::Matrix4x4(meshRootInverse * workspace.World[bone]);
+    }
+    ++runtime.WatchedFrame;
 }
 
 }}} // namespace GameEngine::Engine::Renderer

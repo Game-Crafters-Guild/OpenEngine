@@ -12,6 +12,7 @@
 #include "Inspectors/InspectorDragHelpers.h"
 #include "Inspectors/InspectorUIHelpers.h"
 #include "Mathematics/Interpolation.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 #include "UI/Controls/CurveField.h"
 #include "UI/Controls/EnumField.h"
@@ -546,7 +547,7 @@ void RegisterBloomEffectInspector()
         lensDirtField->SetMetadataFilter([](const AssetIndexRecord& meta)
         {
             return ContainsIgnoreCase(meta.Name, "dirt") ||
-                   ContainsIgnoreCase(meta.Path.generic_string(), "dirt");
+                   ContainsIgnoreCase(PathToUtf8(meta.Path), "dirt");
         });
 
         AddComponentFloatRowWithDrag<Bloom>(lensDirtControlsRaw, "Lens Dirt Spread",

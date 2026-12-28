@@ -8,7 +8,7 @@
 # - GE_RUNTIME_DEPS_DEST_DIR  : destination directory to copy dependencies into
 # - GE_RUNTIME_DEPS_SEARCH_DIRS (optional): additional search directories (CMake list)
 # - GE_RUNTIME_DEPS_VERBOSE (optional): ON/OFF
-# - GE_RUNTIME_DEPS_LOCK_DIR  : build-folder directory that holds the per-destination lock files
+# - GE_STAGED_STATE_DIR       : build-folder directory that holds the per-destination locks and records
 
 if(NOT DEFINED GE_RUNTIME_DEPS_EXECUTABLE OR GE_RUNTIME_DEPS_EXECUTABLE STREQUAL "")
   message(FATAL_ERROR "StageRuntimeDependencies: GE_RUNTIME_DEPS_EXECUTABLE must be set")
@@ -24,23 +24,13 @@ endif()
 
 file(MAKE_DIRECTORY "${GE_RUNTIME_DEPS_DEST_DIR}")
 
-# Only one step stages into a destination at a time, from before the scan to the last copy: a copy removes
-# the staged file before it writes the new one, so a parallel step can find it missing or half written.
-# The lock file is in the build folder, not in the destination; the lock is released when its process exits.
-if(NOT DEFINED GE_RUNTIME_DEPS_LOCK_DIR OR GE_RUNTIME_DEPS_LOCK_DIR STREQUAL "")
-  message(FATAL_ERROR "StageRuntimeDependencies: GE_RUNTIME_DEPS_LOCK_DIR must be set")
-endif()
-file(REAL_PATH "${GE_RUNTIME_DEPS_DEST_DIR}" _ge_lock_dest_real)
-string(SHA1 _ge_lock_key "${_ge_lock_dest_real}")
-set(_ge_lock_file "${GE_RUNTIME_DEPS_LOCK_DIR}/ge_stage_runtime_deps_${_ge_lock_key}.lock")
-file(LOCK "${_ge_lock_file}" GUARD PROCESS RESULT_VARIABLE _ge_lock_rc)
-if(NOT _ge_lock_rc EQUAL 0)
-  message(FATAL_ERROR
-      "StageRuntimeDependencies: cannot lock '${_ge_lock_file}' to stage into "
-      "'${GE_RUNTIME_DEPS_DEST_DIR}' (${_ge_lock_rc}).")
+if(NOT DEFINED GE_STAGED_STATE_DIR OR GE_STAGED_STATE_DIR STREQUAL "")
+  message(FATAL_ERROR "StageRuntimeDependencies: GE_STAGED_STATE_DIR must be set")
 endif()
 
+# The destination stays locked from before the scan to the last copy.
 include("${CMAKE_CURRENT_LIST_DIR}/GeStagedCopy.cmake")
+ge_staged_begin("${GE_RUNTIME_DEPS_DEST_DIR}" "${GE_STAGED_STATE_DIR}" "StageRuntimeDependencies")
 ge_staged_copy_cleanup("${GE_RUNTIME_DEPS_DEST_DIR}")
 
 # glibc is an inseparable part of the target Linux system. Staging only the
@@ -114,7 +104,10 @@ foreach(_ge_pre_staged IN LISTS _ge_pre_refresh_staged)
     if(_ge_pre_dir_real STREQUAL _ge_pre_refresh_dest_real)
       continue()
     endif()
-    ge_staged_copy("${_ge_pre_dir}/${_ge_pre_name}" "${GE_RUNTIME_DEPS_DEST_DIR}" "StageRuntimeDependencies")
+    # The linker can write a library at this moment that this module does not import; its staged copy stays.
+    # The build links an imported library first, and the copy after the scan stops the build if it cannot read one.
+    ge_staged_copy("${_ge_pre_dir}/${_ge_pre_name}" "${GE_RUNTIME_DEPS_DEST_DIR}" "StageRuntimeDependencies"
+        KEEP_WHILE_SOURCE_IS_IN_USE)
     break()
   endforeach()
 endforeach()
@@ -185,13 +178,130 @@ endif()
 set(_ge_resolved "")
 set(_ge_unresolved "")
 
+# The scan result is kept per executable with what the scan read: this script, the executable, the
+# library names in each search folder and each resolved dependency. A step reuses it only when all match.
+set(_ge_scan_script "${CMAKE_CURRENT_LIST_FILE}")
+file(REAL_PATH "${GE_RUNTIME_DEPS_EXECUTABLE}" _ge_scan_exe_real)
+string(SHA1 _ge_scan_key "${_ge_scan_exe_real}")
+set(_ge_scan_record "${GE_STAGED_STATE_DIR}/ge_staged_scan_${_ge_scan_key}.record")
+file(REAL_PATH "${GE_RUNTIME_DEPS_DEST_DIR}" _ge_scan_dest_real)
+
+# Sets <out> to the record lines of the script, the executable and each folder's library names.
+function(_ge_scan_input_lines _out)
+  ge_staged_stat("${_ge_scan_script}" _script_stat)
+  ge_staged_stat("${GE_RUNTIME_DEPS_EXECUTABLE}" _exe_stat)
+  set(_lines "script|${_ge_scan_script}|${_script_stat}" "exe|${GE_RUNTIME_DEPS_EXECUTABLE}|${_exe_stat}")
+  get_filename_component(_exe_dir "${GE_RUNTIME_DEPS_EXECUTABLE}" DIRECTORY)
+  set(_dirs "${_exe_dir}" "${GE_RUNTIME_DEPS_DEST_DIR}" ${_ge_search_dirs})
+  list(REMOVE_DUPLICATES _dirs)
+  foreach(_dir IN LISTS _dirs)
+    set(_names "")
+    if(IS_DIRECTORY "${_dir}")
+      file(GLOB _names RELATIVE "${_dir}" "${_dir}/*.dll" "${_dir}/*.dylib" "${_dir}/*.so" "${_dir}/*.so.*")
+      list(SORT _names)
+    endif()
+    list(JOIN _names "/" _joined)
+    list(APPEND _lines "dir|${_dir}|${_joined}")
+  endforeach()
+  set(${_out} "${_lines}" PARENT_SCOPE)
+endfunction()
+
+# Adds the names of <paths> to the destination's line in the list <lines-var>: the
+# copies after a scan put those names there, and the next step lists them.
+function(_ge_scan_add_dest_names _lines_var _paths)
+  set(_added "")
+  foreach(_path IN LISTS _paths)
+    get_filename_component(_name "${_path}" NAME)
+    list(APPEND _added "${_name}")
+  endforeach()
+  set(_lines "")
+  foreach(_line IN LISTS ${_lines_var})
+    if(_line MATCHES "^dir\\|(.*)\\|([^|]*)$")
+      set(_dir "${CMAKE_MATCH_1}")
+      string(REPLACE "/" ";" _names "${CMAKE_MATCH_2}")
+      # REAL_PATH warns on a folder that does not exist; the destination always exists.
+      if(IS_DIRECTORY "${_dir}")
+        file(REAL_PATH "${_dir}" _dir_real)
+        if(_dir_real STREQUAL _ge_scan_dest_real)
+          list(APPEND _names ${_added})
+          list(REMOVE_DUPLICATES _names)
+          list(SORT _names)
+          list(JOIN _names "/" _joined)
+          set(_line "dir|${_dir}|${_joined}")
+        endif()
+      endif()
+    endif()
+    list(APPEND _lines "${_line}")
+  endforeach()
+  set(${_lines_var} "${_lines}" PARENT_SCOPE)
+endfunction()
+
+# Sets <out> to a record line for each resolved dependency with its size and write time now.
+function(_ge_scan_resolved_lines _paths _out)
+  set(_lines "")
+  foreach(_path IN LISTS _paths)
+    ge_staged_stat("${_path}" _stat)
+    if(NOT _stat)
+      set(_stat "missing")
+    endif()
+    list(APPEND _lines "resolved|${_path}|${_stat}")
+  endforeach()
+  set(${_out} "${_lines}" PARENT_SCOPE)
+endfunction()
+
+# Sets _ge_scan_hit, and on a hit _ge_scan_resolved and _ge_scan_unresolved, from the record.
+# A missing record, a record that is cut short, or any line that differs from now is a miss.
+function(_ge_scan_read_record)
+  set(_ge_scan_hit FALSE PARENT_SCOPE)
+  if(NOT EXISTS "${_ge_scan_record}")
+    return()
+  endif()
+  file(STRINGS "${_ge_scan_record}" _record ENCODING UTF-8)
+  list(POP_BACK _record _trailer)
+  list(LENGTH _record _count)
+  if(NOT _trailer STREQUAL "end|${_count}")
+    return()
+  endif()
+  set(_inputs "")
+  set(_resolved_lines "")
+  set(_resolved "")
+  set(_unresolved "")
+  foreach(_line IN LISTS _record)
+    if(_line MATCHES "^resolved\\|(.*)\\|([^|]*\\|[^|]*|missing)$")
+      list(APPEND _resolved_lines "${_line}")
+      list(APPEND _resolved "${CMAKE_MATCH_1}")
+    elseif(_line MATCHES "^unresolved\\|(.*)$")
+      list(APPEND _unresolved "${CMAKE_MATCH_1}")
+    else()
+      list(APPEND _inputs "${_line}")
+    endif()
+  endforeach()
+  _ge_scan_input_lines(_now_inputs)
+  _ge_scan_add_dest_names(_now_inputs "${_resolved}")
+  _ge_scan_resolved_lines("${_resolved}" _now_resolved_lines)
+  if(_now_inputs STREQUAL _inputs AND _now_resolved_lines STREQUAL _resolved_lines)
+    set(_ge_scan_hit TRUE PARENT_SCOPE)
+    set(_ge_scan_resolved "${_resolved}" PARENT_SCOPE)
+    set(_ge_scan_unresolved "${_unresolved}" PARENT_SCOPE)
+  endif()
+endfunction()
+
+_ge_scan_read_record()
+if(NOT _ge_scan_hit)
+  # The folders are listed before the scan: a library that appears during the scan fails the next match.
+  _ge_scan_input_lines(_ge_scan_inputs)
+endif()
+
 function(_ge_stage_from_get_runtime_deps _mode_or_libs)
   set(_resolved "")
   set(_unresolved "")
   set(_conf_prefix "_ge_conflicts")
   unset(${_conf_prefix}_FILENAMES)
 
-  if(_mode_or_libs STREQUAL "EXECUTABLE")
+  if(_mode_or_libs STREQUAL "EXECUTABLE" AND _ge_scan_hit)
+    set(_resolved "${_ge_scan_resolved}")
+    set(_unresolved "${_ge_scan_unresolved}")
+  elseif(_mode_or_libs STREQUAL "EXECUTABLE")
     file(GET_RUNTIME_DEPENDENCIES
         EXECUTABLES "${GE_RUNTIME_DEPS_EXECUTABLE}"
         DIRECTORIES ${_ge_search_dirs}
@@ -290,6 +400,12 @@ function(_ge_stage_from_get_runtime_deps _mode_or_libs)
     endforeach()
   endif()
 
+  # The dependencies are measured right after the scan read them, before a copy can replace one.
+  if(_mode_or_libs STREQUAL "EXECUTABLE" AND NOT _ge_scan_hit)
+    _ge_scan_resolved_lines("${_resolved}" _resolved_lines)
+    set(_ge_scan_resolved_lines "${_resolved_lines}" PARENT_SCOPE)
+  endif()
+
   foreach(_dep IN LISTS _resolved)
     if(EXISTS "${_dep}")
       get_filename_component(_dep_name "${_dep}" NAME)
@@ -333,6 +449,8 @@ endfunction()
 
 # First pass: scan the executable itself.
 _ge_stage_from_get_runtime_deps("EXECUTABLE")
+set(_ge_scan_first_resolved "${_ge_resolved}")
+set(_ge_scan_first_unresolved "${_ge_unresolved}")
 
 # Second pass (macOS): some bundles rely on @rpath deps but only expose an rpath to
 # Contents/Frameworks. In that case `file(GET_RUNTIME_DEPENDENCIES)` cannot resolve
@@ -404,3 +522,17 @@ if(_ge_unresolved)
   # Keep this as a warning (not fatal) so builds remain productive.
   message(WARNING "StageRuntimeDependencies: unresolved deps for '${GE_RUNTIME_DEPS_EXECUTABLE}': ${_ge_unresolved}")
 endif()
+
+if(NOT _ge_scan_hit)
+  _ge_scan_add_dest_names(_ge_scan_inputs "${_ge_scan_first_resolved}")
+  set(_ge_scan_lines ${_ge_scan_inputs} ${_ge_scan_resolved_lines})
+  foreach(_ge_scan_name IN LISTS _ge_scan_first_unresolved)
+    list(APPEND _ge_scan_lines "unresolved|${_ge_scan_name}")
+  endforeach()
+  list(LENGTH _ge_scan_lines _ge_scan_count)
+  list(JOIN _ge_scan_lines "\n" _ge_scan_content)
+  ge_staged_replace_file("${_ge_scan_record}" "${_ge_scan_content}\nend|${_ge_scan_count}\n"
+      "The next staging step scans '${GE_RUNTIME_DEPS_EXECUTABLE}' again.")
+endif()
+
+ge_staged_end("${GE_RUNTIME_DEPS_DEST_DIR}")

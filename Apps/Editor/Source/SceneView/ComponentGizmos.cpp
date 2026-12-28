@@ -1,5 +1,6 @@
 #include "SceneView/ComponentGizmos.h"
 
+#include "Core/CpuProfiler.h"
 #include "Core/Engine.h"
 #include "ECS/Entity.h"
 #include "SceneView/ComponentGizmoRegistry.h"
@@ -21,6 +22,7 @@ void ComponentGizmos::SetHovered(ECS::EntityHandle entity)
 
 void ComponentGizmos::Render(GizmoRenderContext& context)
 {
+    GE_CPU_PROFILE_SCOPE("Gizmo.Components");
     if (m_SelectedEntities.empty() && !m_HoveredEntity.IsValid())
         return;
     const ECS::World* world = context.GetWorld();

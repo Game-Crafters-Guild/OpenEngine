@@ -2,11 +2,16 @@
 
 #include "AssetCore/PathNormalization.h"
 #include "Assets/AssetManager.h"
+#include "Assets/AssetRegistry.h"
 #include "Assets/MaterialAsset.h"
 #include "Assets/MeshLODGeometry.h"
+#include "Assets/MaskDemotion.h"
 #include "Assets/ModelAsset.h"
+#include "Assets/TextureAlphaFacts.h"
 #include "Assets/Packages/PackageMounts.h"
 #include "Assets/Packages/PackageResolver.h"
+#include "CBTTerrainECS/CBTRenderFeature.h"
+#include "CBTTerrainECS/CBTTerrainMaterial.h"
 #include "Engine/Build/CancellableShellProcess.h"
 #include "Engine/Build/MaterialVariantCookTool.h"
 #include "Engine/Rendering/MaterialPrewarmVariants.h"
@@ -15,6 +20,7 @@
 #include "Engine/Rendering/MaterialShaderPackageBuilder.h"
 #include "Engine/Rendering/PackageShaderDirs.h"
 #include "Engine/Rendering/ShaderGraphMaterial.h"
+#include "Engine/Rendering/TextureService.h"
 #include "Particles/Rendering/ParticleMaterials.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/RendererProfile.h"
@@ -33,21 +39,26 @@
 #include "Types/PathUtils.h"
 #include "MeshVariantTable.h"
 #include "Ocean/OceanPlanarReflection.h"
+#include "Ocean/OceanSurfaceMaterial.h"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <optional>
 #include <memory>
 #include <regex>
 #include <set>
+#include <span>
 #include <string>
 #include <system_error>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace
@@ -190,7 +201,7 @@ void WriteProjectSurfaceMaterial(const fs::path& assets, const std::string& name
 }
 
 // Each cooked variant of `material` with its package, from the cook's "  ok   <material> [<variant>]
-// -> <package>" lines.
+// -> <package>" lines. The package is UTF-8 text.
 std::vector<std::pair<std::string, fs::path>> CookedPackages(const std::string& output, const std::string& material)
 {
     std::vector<std::pair<std::string, fs::path>> packages;
@@ -205,10 +216,27 @@ std::vector<std::pair<std::string, fs::path>> CookedPackages(const std::string& 
         if (arrowAt == std::string::npos || arrowAt > lineEnd)
             break;
         packages.emplace_back(output.substr(variantStart, arrowAt - variantStart),
-                              fs::path(output.substr(arrowAt + arrow.size(), lineEnd - arrowAt - arrow.size())));
+                              GameEngine::PathFromUtf8(std::string_view(output).substr(
+                                  arrowAt + arrow.size(), lineEnd - arrowAt - arrow.size())));
         position = lineEnd;
     }
     return packages;
+}
+
+// The pass keywords in the name of a cooked row that the cook named by its key: the hex of a prewarm row
+// ("prewarm-0x...") and the decimal of a reached world pass row ("world-pass-..."). Empty for a table row.
+std::optional<GameEngine::Rendering::MaterialKeyword> KeyNamedRowKeywords(std::string_view variant)
+{
+    constexpr std::pair<std::string_view, int> kPrefixes[] = {{"prewarm-0x", 16}, {"world-pass-", 10}};
+    for (const auto& [prefix, base] : kPrefixes)
+    {
+        uint64_t value = 0;
+        const char* end = variant.data() + variant.size();
+        if (variant.starts_with(prefix) &&
+            std::from_chars(variant.data() + prefix.size(), end, value, base).ec == std::errc())
+            return static_cast<GameEngine::Rendering::MaterialKeyword>(value);
+    }
+    return std::nullopt;
 }
 
 // The capability interpolateAtOffset needs (gated on sampleRateShading).
@@ -356,7 +384,7 @@ std::vector<GameEngine::Rendering::ShaderVariantKey> EntityDepthHeadKeys(const G
                 const VertexAttributeFlags depthLayout = StrippedDepthVertexFlags(colorLayout);
                 const DepthSegmentPipelineChoice head = ChooseDepthHeadPipeline(
                     kEntityDepthPassKeywords, pass, alphaMode == GameEngine::MaterialAlphaMode::Mask,
-                    /*vertexModified=*/false, DepthPassOffersSharedDepth(pass, depthLayout, false),
+                    /*vertexModified=*/false, DepthPassOffersSharedDepth(pass, false),
                     WritesReliefDepth(base.materialKeywords),
                     GameEngine::Rendering::HasKeyword(base.materialKeywords, MaterialKeyword::SurfaceShadesAlongRay));
                 const VertexAttributeFlags drawn =
@@ -372,8 +400,9 @@ std::vector<GameEngine::Rendering::ShaderVariantKey> EntityDepthHeadKeys(const G
 }
 
 // Every key a draw of `document` on a mesh of layout `meshLayout` asks for: the colour pass and its crossfade tail under each
-// ColourWorldPasses entry and each world pass that `reaches` reach, and the material's own depth heads of the camera prepass
-// and the shadow cascade (a head on the shared depth pipeline asks for none).
+// world pass that `reaches` reach and the two the Player's prewarm asks for before a graph is applied (every
+// ColourWorldPasses entry when `reaches` is empty), and the material's own depth heads of the camera prepass and the shadow
+// cascade (a head on the shared depth pipeline asks for none).
 std::vector<GameEngine::Rendering::ShaderVariantKey> MeshDrawKeys(
     const GameEngine::MaterialDocument& document, GameEngine::Rendering::VertexAttributeFlags meshLayout,
     std::span<const GameEngine::Rendering::WorldPassViewReach> reaches)
@@ -381,7 +410,8 @@ std::vector<GameEngine::Rendering::ShaderVariantKey> MeshDrawKeys(
     using namespace GameEngine::Engine::Renderer;
     using GameEngine::Rendering::MaterialKeyword;
     using GameEngine::Rendering::VertexAttributeFlags;
-    std::vector<MaterialKeyword> worldPasses = ColourWorldPasses();
+    std::vector<MaterialKeyword> worldPasses =
+        reaches.empty() ? ColourWorldPasses() : std::vector<MaterialKeyword>{kWebWorldPass, kForwardPlusWorldPass};
     for (const GameEngine::Rendering::WorldPassViewReach& reach : reaches)
         for (const GameEngine::Rendering::WorldPassViewState& state : GameEngine::Rendering::ReachedWorldPassViewStates(reach))
         {
@@ -415,7 +445,7 @@ std::vector<GameEngine::Rendering::ShaderVariantKey> MeshDrawKeys(
             continue;
         const DepthSegmentPipelineChoice head =
             ChooseDepthHeadPipeline(kEntityDepthPassKeywords, pass, alphaMode == GameEngine::MaterialAlphaMode::Mask, false,
-                                    DepthPassOffersSharedDepth(pass, StrippedDepthVertexFlags(colourLayout), false),
+                                    DepthPassOffersSharedDepth(pass, false),
                                     WritesReliefDepth(base.materialKeywords),
                                     GameEngine::Rendering::HasKeyword(base.materialKeywords,
                                                                       MaterialKeyword::SurfaceShadesAlongRay));
@@ -508,8 +538,8 @@ void ExpectServedFromBundle(const GameEngine::MaterialDocument& document, const 
             << name << " keywords 0x" << std::hex << static_cast<uint64_t>(key.materialKeywords) << " layout 0x"
             << static_cast<uint32_t>(key.vertexFlags) << std::dec
             << " was not cooked: " << (served.errors.empty() ? std::string{} : served.errors.front());
-        EXPECT_EQ(fs::path(served.generatedShaderPkgPath).parent_path().parent_path(), bundle)
-            << name << " was served from " << served.generatedShaderPkgPath << ", not from the bundle";
+        EXPECT_EQ(served.generatedShaderPkgPath.parent_path().parent_path(), bundle)
+            << name << " was served from " << PathToUtf8(served.generatedShaderPkgPath) << ", not from the bundle";
     }
 }
 
@@ -580,8 +610,8 @@ TEST(MaterialVariantCookIntegration, CommittedGraphSamplesCookAndVerifyWithoutAC
     EXPECT_EQ(materializedSamples, 2u);
 }
 
-// Compiling variants concurrently records their packages and failures exactly as compiling them one
-// at a time does: the record holds the rows in the serial order whatever order the builds finish in.
+// A cook with eight workers records its packages and failures in the order of a cook with one, whatever order the
+// builds finish in. The cook with one worker gives that order only, so it reuses the programs of the other cook.
 TEST(MaterialVariantCookIntegration, ConcurrentCookReportsEveryVariantInTheSerialOrder)
 {
     GameEngine::TestUtils::ScopedTempDir serial{
@@ -592,15 +622,19 @@ TEST(MaterialVariantCookIntegration, ConcurrentCookReportsEveryVariantInTheSeria
     ASSERT_NO_FATAL_FAILURE(WriteLobeMaterials(serial.Path()));
     fs::copy(serial.Path(), concurrent.Path(), fs::copy_options::recursive);
 
-    const auto serialCook = Cook(serial.Path(), false, {"--particle-row", "base", "--jobs", "1"});
-    ASSERT_NO_FATAL_FAILURE(CheckCook(serialCook));
+    const fs::path concurrentCache = concurrent.Path() / ".Cache" / "Shaders";
     const auto concurrentCook = Cook(concurrent.Path(), false, {"--particle-row", "base", "--jobs", "8"});
     ASSERT_NO_FATAL_FAILURE(CheckCook(concurrentCook));
+    const auto serialCook = Cook(serial.Path(), false,
+                                 {"--particle-row", "base", "--jobs", "1", "--reuse-cache", concurrentCache.string()});
+    ASSERT_NO_FATAL_FAILURE(CheckCook(serialCook));
+    EXPECT_EQ(SummaryCount(serialCook.output, "reused from"), SummaryCount(serialCook.output, "cooked from"))
+        << "the concurrent cook compiled every variant, so the serial cook may compile none\n" << serialCook.output;
 
     // Each cook records packages under its own cache; the key directories must match.
     const std::vector<std::string> expected = RecordRows(serial.Path() / ".Cache" / "Shaders");
     ASSERT_GT(expected.size(), 1u) << serialCook.output;
-    EXPECT_EQ(RecordRows(concurrent.Path() / ".Cache" / "Shaders"), expected);
+    EXPECT_EQ(RecordRows(concurrentCache), expected);
 }
 
 // A program the editor already compiled is the same program under the same key: a cook given the
@@ -637,10 +671,8 @@ TEST(MaterialVariantCookIntegration, ACookReusesWhatTheEditorCacheHolds)
     EXPECT_TRUE(std::ranges::equal(PackageWriteTimes(editorCache), before)) << "the cook wrote to the editor's cache";
 }
 
-// The export reads the result lines and the summary from this output. The verify pass logs a line
-// per program just before the summary: every logged line is written before the summary, so no log
-// line follows it. A desktop cook without --reuse-cache prints a single summary line, which is
-// therefore the last line of its output.
+// The tool prints each verification stage. The desktop cook without
+// --reuse-cache ends with its summary, after the progress and the last logger message.
 TEST(MaterialVariantCookIntegration, NoLogLineFollowsTheCookSummary)
 {
     GameEngine::TestUtils::ScopedTempDir project{
@@ -650,6 +682,14 @@ TEST(MaterialVariantCookIntegration, NoLogLineFollowsTheCookSummary)
     ASSERT_FALSE(result.cancelled) << result.output;
     ASSERT_EQ(result.exitCode, 0) << result.output;
     const std::string& output = result.output;
+    const auto variants = output.find("verify: material variants 0/");
+    const auto compute = output.find("verify: compute programs ");
+    const auto index = output.find("verify: program index ");
+    const auto complete = output.find("verify: every cooked variant resolves with no compiler");
+    ASSERT_NE(complete, std::string::npos);
+    EXPECT_LT(variants, compute);
+    EXPECT_LT(compute, index);
+    EXPECT_LT(index, complete);
     const std::string tail = output.substr(output.size() - std::min<std::size_t>(output.size(), 4096));
     ASSERT_TRUE(output.ends_with('\n')) << "the output ends mid-line:\n" << tail;
     const std::size_t lastLineEnd = output.find_last_not_of("\r\n") + 1;
@@ -661,7 +701,9 @@ TEST(MaterialVariantCookIntegration, NoLogLineFollowsTheCookSummary)
 }
 
 // The export reads the world passes the shipped graph and scenes reach (ReadWorldPassViewReach), and the cook
-// cooks a lit material's rows for a state the declared table lacks only when the scenes reach it.
+// cooks a lit material's rows for a state the declared table lacks only when the scenes reach it. Of the table it
+// keeps the base and depth rows and the world passes the Player's prewarm asks for before a graph is applied
+// (kForwardColor, kForwardColorIbl): no row of a state that no scene reaches.
 TEST(MaterialVariantCookIntegration, TheCookCooksTheWorldPassStatesTheExportReachesAndNoOther)
 {
     using GameEngine::Rendering::MaterialKeyword;
@@ -693,6 +735,24 @@ TEST(MaterialVariantCookIntegration, TheCookCooksTheWorldPassStatesTheExportReac
         ASSERT_EQ(result.exitCode, 0) << result.output;
         RecordProperty(reached ? "CookedWithReach" : "CookedWithoutReach",
                        static_cast<int>(SummaryCount(result.output, "cooked")));
+        const MaterialKeyword unreached =
+            MaterialKeyword::DDGI | MaterialKeyword::GTAO |
+            (reached ? MaterialKeyword::None : MaterialKeyword::SSSRNormalRoughness | MaterialKeyword::HeightFog);
+        std::size_t keptTableRows = 0;
+        for (const auto& [variant, package] : CookedPackages(result.output, "ClearCoat"))
+        {
+            if (const auto keywords = KeyNamedRowKeywords(variant))
+                EXPECT_TRUE((*keywords & unreached) == MaterialKeyword::None) << variant << ": no scene reaches it";
+            for (const auto& row : GameEngine::Tools::MaterialCook::kMeshVariants)
+            {
+                const bool colour = GameEngine::Rendering::HasKeyword(row.PassKeywords, MaterialKeyword::ForwardPlus);
+                const bool prewarmed = row.PassKeywords == kWebWorldPass || row.PassKeywords == kForwardPlusWorldPass;
+                if (colour && !prewarmed && variant.starts_with(row.Name))
+                    ADD_FAILURE() << variant << " comes from the table's row " << row.Name << ": no scene reaches it";
+                keptTableRows += colour && prewarmed && variant == row.Name;
+            }
+        }
+        EXPECT_EQ(keptTableRows, 8u) << "the cook dropped a world pass the Player's prewarm asks for";
         std::size_t reachedRows = 0;
         std::uintmax_t reachedBytes = 0;
         for (const auto& [variant, package] : CookedPackages(result.output, "ClearCoat"))
@@ -714,47 +774,18 @@ TEST(MaterialVariantCookIntegration, TheCookCooksTheWorldPassStatesTheExportReac
     }
 }
 
-// The material build hands paths on as code page text, so the tool refuses a project under a folder whose name
-// the system code page cannot spell, with the fix, before it builds a row. Where the code page spells it, it cooks.
-TEST(MaterialVariantCookIntegration, AProjectUnderAFolderOutsideTheCodePageCooksOrIsRefusedWithTheFix)
+// The material build hands paths on as path::string() text. The tool has UTF-8 as its code page
+// (cmake/Utf8CodePage.cmake), so a project in a folder with letters outside the code page of the system cooks.
+TEST(MaterialVariantCookIntegration, AProjectUnderAFolderOutsideTheCodePageCooks)
 {
     GameEngine::TestUtils::ScopedTempDir root{GameEngine::TestUtils::MakeUniqueTempDirectory("material_cook_code_page")};
     const fs::path project = root.Path() / GameEngine::PathFromUtf8("\xE6\x97\xA5\xE6\x9C\xAC");
     ASSERT_NO_FATAL_FAILURE(WriteLobeMaterials(project));
-    bool codePageSpellsTheFolder = true;
-    try
-    {
-        static_cast<void>(project.string());
-    }
-    catch (const std::system_error&)
-    {
-        codePageSpellsTheFolder = false;
-    }
-    RecordProperty("CodePageSpellsTheFolder", codePageSpellsTheFolder ? "yes" : "no");
 
     const auto result = Cook(project, false, {"--particle-row", "base"});
     ASSERT_FALSE(result.cancelled) << result.output;
-    if (codePageSpellsTheFolder)
-    {
-        EXPECT_EQ(result.exitCode, 0) << result.output;
-        EXPECT_GT(SummaryCount(result.output, "cooked"), 0) << result.output;
-        return;
-    }
-    EXPECT_EQ(result.exitCode, 2) << result.output;
-    EXPECT_NE(result.output.find("move it to a folder whose names use only characters of the code page"),
-              std::string::npos) << result.output;
-    EXPECT_EQ(result.output.find("usage: MaterialVariantCook"), std::string::npos) << result.output;
-    EXPECT_EQ(result.output.find("  ok   "), std::string::npos) << result.output;
-
-    // A relative --project is refused under the absolute path that it stands for, so the line shows the folder.
-    const fs::path workingFolder = fs::current_path();
-    fs::current_path(project);
-    const auto relative = Cook(project, false, {"--particle-row", "base", "--project", "Assets"});
-    fs::current_path(workingFolder);
-    ASSERT_FALSE(relative.cancelled) << relative.output;
-    EXPECT_EQ(relative.exitCode, 2) << relative.output;
-    EXPECT_NE(relative.output.find("--project "), std::string::npos) << relative.output;
-    EXPECT_NE(relative.output.find("\xE6\x97\xA5\xE6\x9C\xAC"), std::string::npos) << relative.output;
+    EXPECT_EQ(result.exitCode, 0) << result.output;
+    EXPECT_GT(SummaryCount(result.output, "cooked"), 0) << result.output;
 }
 
 // A material that does not load is a failure of the record, so the export's warning names it.
@@ -788,7 +819,8 @@ TEST(MaterialVariantCookIntegration, AMaterialThatDoesNotLoadIsAFailureOfTheReco
 }
 
 // A failed variant of a material with a non-ASCII file name is a UTF-8 row, so the record keeps the
-// packages of the other materials.
+// packages of the other materials. The row names the material's path, and the export's warning gives the
+// compiler's message with the file and line.
 TEST(MaterialVariantCookIntegration, AFailedVariantOfANonAsciiMaterialKeepsTheRecordReadable)
 {
     GameEngine::TestUtils::ScopedTempDir project{
@@ -808,16 +840,98 @@ TEST(MaterialVariantCookIntegration, AFailedVariantOfANonAsciiMaterialKeepsTheRe
     ASSERT_FALSE(result.cancelled) << result.output;
     EXPECT_EQ(result.exitCode, 1) << result.output;
 
-    const std::optional<GameEngine::MaterialCookRecord> record =
-        GameEngine::ReadMaterialCookRecord(project.Path() / ".Cache/Shaders");
+    const fs::path cache = project.Path() / ".Cache/Shaders";
+    const std::optional<GameEngine::MaterialCookRecord> record = GameEngine::ReadMaterialCookRecord(cache);
     ASSERT_TRUE(record) << result.output;
     EXPECT_FALSE(record->Packages.empty()) << "the other materials cook";
     ASSERT_FALSE(record->Failures.empty()) << result.output;
     for (const GameEngine::MaterialCookFailure& failure : record->Failures)
     {
-        EXPECT_EQ(failure.Material, name) << failure.Reason;
+        EXPECT_EQ(GameEngine::PathFromUtf8(failure.Material).filename(), GameEngine::PathFromUtf8(name + ".material"))
+            << failure.Material;
         EXPECT_FALSE(failure.Variant.empty()) << failure.Reason;
     }
+
+    EXPECT_NE(record->Failures.front().Reason.find("Defines:"), std::string::npos) << "the head the warning cuts off";
+    const GameEngine::MaterialCookOutcome outcome =
+        GameEngine::ReadMaterialCookOutcome(cache, result.exitCode, result.output);
+    const std::string line = "\n  " + record->Failures.front().Material + " [";
+    const std::size_t at = outcome.Warning.find(line);
+    ASSERT_NE(at, std::string::npos) << outcome.Warning;
+    const std::size_t start = at + line.size();
+    const std::string listed = outcome.Warning.substr(start, outcome.Warning.find('\n', start) - start);
+    EXPECT_NE(listed.find("broken.glsl:1: error"), std::string::npos) << outcome.Warning;
+    EXPECT_EQ(listed.find("Defines:"), std::string::npos) << outcome.Warning;
+}
+
+// A cook into a shader cache in a folder with letters outside the code page records each package under that
+// folder, and its program index serves every key that the runtime prewarms for the cooked material.
+TEST(MaterialVariantCookIntegration, ACookIntoACacheFolderOutsideTheCodePageRecordsAndIndexesItsPrograms)
+{
+    using namespace GameEngine;
+    TestUtils::ScopedTempDir project{TestUtils::MakeUniqueTempDirectory("material_cook_cache_text")};
+    const fs::path assets = project.Path() / "Assets";
+    ASSERT_NO_FATAL_FAILURE(WriteProjectSurfaceMaterial(assets, "Shipped"));
+    // Greek and Hebrew letters: no code page holds both.
+    const fs::path cache = project.Path() / PathFromUtf8("Cache-\xCE\xB1\xCE\xB2\xD7\x91\xD7\x92") / "Shaders";
+    const ShellProcessResult result = Cook(project.Path(), false, {"--particle-row", "base", "--cache", PathToUtf8(cache)});
+    ASSERT_FALSE(result.cancelled) << result.output;
+    ASSERT_EQ(result.exitCode, 0) << result.output;
+
+    const std::optional<MaterialCookRecord> record = ReadMaterialCookRecord(cache);
+    ASSERT_TRUE(record) << result.output;
+    ASSERT_FALSE(record->Packages.empty()) << result.output;
+    for (const fs::path& package : record->Packages)
+        EXPECT_TRUE(fs::is_regular_file(package) && !RelativePathUnderRoot(package, cache).empty())
+            << PathToUtf8(package) << " is not a program in the cache";
+
+    const ScopedRestoredCompileInputs restoredInputs;
+    const ScopedDesktopCompileInputs desktopInputs;
+    const fs::path fixtures = TestPaths::StagedRoot();
+    Rendering::MaterialBuildContext context;
+    context.AdapterShaderDir = fixtures / "Engine/Modules/Rendering/Shaders";
+    context.PackageShaderDirs = {fixtures / "Engine/Modules/GPUFogParticles/Shaders",
+                                 TestPaths::ExecutableDirectory() / "Fixtures/MaterialVariantCook/PackageShaders"};
+    context.ProjectRoots = {assets};
+    context.AssetSourceRoots.push_back({"project", assets});
+    context.ReadOnlyCacheRoots = {cache};
+    context.CacheRoot = project.Path() / "UserData/.Cache/Shaders";
+    std::string reason;
+    const auto index = Rendering::ShaderProgramIndex::Load(cache / Rendering::kShaderProgramIndexFileName, context, &reason);
+    ASSERT_NE(index, nullptr) << reason;
+    context.ProgramIndex = index;
+
+    const fs::path materialPath = assets / "Materials/Shipped.material";
+    MaterialAsset asset(GUID::Generate(), materialPath);
+    ASSERT_TRUE(asset.Load()) << PathToUtf8(materialPath);
+    const auto keys = RuntimePrewarmKeys(asset.GetDocument(), materialPath, context);
+    ASSERT_FALSE(keys.empty());
+    {
+        ScopedCookOnlyRuntime cookOnly;
+        ExpectServedFromBundle(asset.GetDocument(), materialPath, "Shipped", keys, context, cache);
+    }
+    EXPECT_EQ(index->GetCounts().Hits, keys.size()) << "the program index does not serve every key";
+
+    // That cache is also a cache to reuse, for a cook into a second such folder.
+    const fs::path exportCache = project.Path() / PathFromUtf8("Export-\xCE\xB3\xCE\xB4\xD7\x93\xD7\x94") / "Shaders";
+    const ShellProcessResult reuse = Cook(project.Path(), false,
+                                          {"--particle-row", "base", "--cache", PathToUtf8(exportCache),
+                                           "--reuse-cache", PathToUtf8(cache)});
+    ASSERT_FALSE(reuse.cancelled) << reuse.output;
+    ASSERT_EQ(reuse.exitCode, 0) << reuse.output;
+    EXPECT_GT(SummaryCount(reuse.output, "reused from"), 0) << reuse.output;
+}
+
+// A graph material names its generated surface in the cache as UTF-8 text. So the graph materials cook into a
+// cache folder with Greek and Hebrew letters on every host, also where the code page cannot spell the folder.
+TEST(MaterialVariantCookIntegration, GraphMaterialsCookIntoACacheFolderOutsideTheCodePage)
+{
+    using namespace GameEngine;
+    TestUtils::ScopedTempDir project{TestUtils::MakeUniqueTempDirectory("material_cook_graph_cache_text")};
+    ASSERT_NO_FATAL_FAILURE(CopyGraphSamples(project.Path()));
+    const fs::path cache = project.Path() / PathFromUtf8("Cache-\xCE\xB1\xCE\xB2\xD7\x91\xD7\x92") / "Shaders";
+    const ShellProcessResult result = Cook(project.Path(), false, {"--particle-row", "base", "--cache", PathToUtf8(cache)});
+    CheckCook(result);
 }
 
 TEST(MaterialVariantCookIntegration, RelocatedGraphSamplesReuseEveryCookedPackage)
@@ -1151,6 +1265,155 @@ TEST(MaterialVariantCookIntegration, TheProgramIndexServesACookedMaterialUnderTh
     EXPECT_EQ(index->GetCounts().Misses, 1u);
 }
 
+// An 8 by 8 TGA: 24 bits a pixel with no alpha channel, or 32 bits with one texel of alpha 0, under any cutoff.
+std::string MaskTestTga(bool withAlpha)
+{
+    constexpr char kSide = 8;
+    std::string bytes(18, '\0');
+    bytes[2] = 2;
+    bytes[12] = kSide;
+    bytes[14] = kSide;
+    bytes[16] = static_cast<char>(withAlpha ? 32 : 24);
+    bytes[17] = static_cast<char>(withAlpha ? 0x28 : 0x20);
+    for (int texel = 0; texel != kSide * kSide; ++texel)
+    {
+        bytes += {static_cast<char>(180), static_cast<char>(120), static_cast<char>(80)};
+        if (withAlpha)
+            bytes += static_cast<char>(texel == 9 ? 0 : 255);
+    }
+    return bytes;
+}
+
+// A Mask material that the Player may draw as Opaque, its albedo named by GUID and path as the editor saves it.
+void WriteMaskMaterial(const fs::path& assets, const std::string& name, const GameEngine::MaterialCookTexture& albedo)
+{
+    std::ofstream(assets / "Materials" / (name + ".material")) << R"({
+  "schemaVersion": 3,
+  "materialName": ")" << name << R"(",
+  "lightingModel": "StandardPBR",
+  "surfaceShader": "Surfaces/standard_pbr.glsl",
+  "ignoreVertexColor": true,
+  "alphaMode": "Mask",
+  "properties": {"baseColor": [1.0, 1.0, 1.0, 1.0], "alphaCutoff": 0.5},
+  "textures": {"albedoMap": {"guid": ")" << albedo.Guid << R"(", "path": ")"
+                                                         << GameEngine::PathToUtf8(albedo.Path.lexically_relative(assets))
+                                                         << R"("}}
+})";
+}
+
+// An export cooks a Mask material in the alpha mode the Player draws it in. The cook reads the staged sources before
+// the texture cook; the Player reads the record that the texture cook writes, with the source gone. A Mask material on
+// a picture with no alpha channel draws as Opaque, one on a picture with a cutout keeps Mask, and the bundle serves both.
+TEST(MaterialVariantCookIntegration, TheBundleServesAMaskMaterialInTheAlphaModeThePlayerDrawsItIn)
+{
+    using namespace GameEngine;
+    TestUtils::ScopedTempDir project{TestUtils::MakeUniqueTempDirectory("material_mask_demotion")};
+    const fs::path fixtures = TestPaths::StagedRoot();
+    const fs::path stagedAssets = project.Path() / "Game.app/Contents/Resources/Assets";
+    fs::create_directories(stagedAssets / "Textures");
+    fs::create_directories(stagedAssets / "Materials");
+    const std::vector<MaterialCookTexture> textures = {
+        {"6f1c2d3e-5a4b-4c3d-8e2f-1a0b9c8d7e01", stagedAssets / "Textures/Opaque.tga"},
+        {"6f1c2d3e-5a4b-4c3d-8e2f-1a0b9c8d7e02", stagedAssets / "Textures/Cutout.tga"},
+        {"6f1c2d3e-5a4b-4c3d-8e2f-1a0b9c8d7e03", stagedAssets / "Textures/Unlisted.tga"}};
+    std::ofstream(textures[0].Path, std::ios::binary) << MaskTestTga(false);
+    std::ofstream(textures[1].Path, std::ios::binary) << MaskTestTga(true);
+    std::ofstream(textures[2].Path, std::ios::binary) << MaskTestTga(false);
+    WriteMaskMaterial(stagedAssets, "OnOpaque", textures[0]);
+    WriteMaskMaterial(stagedAssets, "OnCutout", textures[1]);
+    // The cook's texture list leaves this albedo out: the cook has no facts, and the Player reads a record that demotes.
+    WriteMaskMaterial(stagedAssets, "OnUnlisted", textures[2]);
+    fs::copy(fixtures / "Engine/Modules/Rendering/Shaders", stagedAssets / "Shaders", fs::copy_options::recursive);
+    DesktopMaterialCookInputs inputs = ExportMaterialCookInputs(stagedAssets.parent_path(), project.Path(), {});
+    inputs.PackageShaderDirs.push_back(fixtures / "Engine/Modules/GPUFogParticles/Shaders");
+    inputs.PackageShaderDirs.push_back(TestPaths::ExecutableDirectory() / "Fixtures/MaterialVariantCook/PackageShaders");
+    inputs.Textures = project.Path() / ".Build/material-cook-textures.txt";
+    std::string error;
+    ASSERT_TRUE(WriteMaterialCookTextures(inputs.Textures, std::span(textures).first(2), error)) << error;
+    const fs::path tool = TestPaths::ExecutableDirectory().parent_path() / "Tools" / GE_MATERIAL_VARIANT_COOK_FILENAME;
+    const ShellProcessResult result =
+        RunProcessCaptured(tool.string(), DesktopMaterialCookArguments(inputs), std::chrono::minutes(45));
+    ASSERT_FALSE(result.cancelled) << result.output;
+    ASSERT_EQ(result.exitCode, 0) << result.output;
+    const fs::path bundle = stagedAssets.parent_path() / ".Cache/Shaders";
+    const std::optional<MaterialCookRecord> record = ReadMaterialCookRecord(inputs.Cache);
+    ASSERT_TRUE(record) << result.output;
+    ASSERT_TRUE(StageCookedShaderPackages(record->Packages, inputs.Cache, bundle, error)) << error;
+
+    // The texture cook's record as a session value (this registry has no store to write), then no source: the
+    // Player reads the record alone.
+    AssetRegistry player;
+    ASSERT_TRUE(player.Initialize());
+    for (const MaterialCookTexture& texture : textures)
+    {
+        AssetMetadata metadata;
+        metadata.Guid = GUID(texture.Guid);
+        metadata.Type = AssetType::Texture;
+        metadata.Path = texture.Path;
+        metadata.Name = PathToUtf8(texture.Path.stem());
+        ASSERT_TRUE(player.RegisterAssetMetadata(metadata));
+        std::ifstream file(texture.Path, std::ios::binary);
+        const std::string bytes{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+        file.close();
+        if (const auto alpha = TextureAlphaMetaValue(reinterpret_cast<const uint8*>(bytes.data()), bytes.size(), ".tga"))
+            player.SetSessionMetaValue(metadata.Guid, kTexturePackagedAlphaMetaKey, *alpha);
+        ASSERT_TRUE(fs::remove(texture.Path));
+    }
+
+    const ScopedRestoredCompileInputs restoredInputs;
+    const ScopedDesktopCompileInputs desktopInputs;
+    Rendering::MaterialBuildContext context;
+    context.AdapterShaderDir = stagedAssets / "Shaders";
+    context.PackageShaderDirs = inputs.PackageShaderDirs;
+    context.ProjectRoots = {stagedAssets};
+    context.AssetSourceRoots.push_back({"project", stagedAssets});
+    context.ReadOnlyCacheRoots = {bundle};
+    context.CacheRoot = project.Path() / "UserData/.Cache/Shaders";
+    std::string reason;
+    const auto index =
+        Rendering::ShaderProgramIndex::Load(bundle / Rendering::kShaderProgramIndexFileName, context, &reason);
+    ASSERT_NE(index, nullptr) << reason;
+    context.ProgramIndex = index;
+
+    std::size_t servedKeys = 0;
+    {
+        ScopedCookOnlyRuntime cookOnly;
+        for (const auto& [name, drawsOpaque] :
+             {std::pair{"OnOpaque", true}, std::pair{"OnCutout", false}, std::pair{"OnUnlisted", true}})
+        {
+            const fs::path materialPath = stagedAssets / "Materials" / (std::string(name) + ".material");
+            MaterialAsset asset(GUID::Generate(), materialPath);
+            ASSERT_TRUE(asset.Load()) << materialPath;
+            MaterialDocument document = asset.GetDocument();
+            const MaskDemotion demotion = MaskDemotionOf(document, [&]() -> std::optional<TextureAlphaFacts> {
+                const GUID guid = Engine::Renderer::TextureService::ResolveTextureRefGuid(
+                    player, document.textures.at("albedoMap"), std::string());
+                AssetMetadata metadata;
+                if (guid.IsNull() || !player.TryGetAssetMetadata(guid, metadata))
+                    return std::nullopt;
+                return ReadTextureAlphaFacts(player, metadata.Path);
+            });
+            ASSERT_EQ(demotion != MaskDemotion::Kept, drawsOpaque) << name;
+            if (drawsOpaque)
+                document.alphaMode = MaterialAlphaMode::Opaque;
+            const auto keys = RuntimePrewarmKeys(document, materialPath, context);
+            ASSERT_FALSE(keys.empty()) << name;
+            EXPECT_EQ(std::any_of(keys.begin(), keys.end(),
+                                  [](const Rendering::ShaderVariantKey& key) {
+                                      return Rendering::HasKeyword(key.materialKeywords,
+                                                                   Rendering::MaterialKeyword::AlphaTest);
+                                  }),
+                      !drawsOpaque)
+                << name;
+            ExpectServedFromBundle(document, materialPath, name, keys, context, bundle);
+            servedKeys += keys.size();
+        }
+    }
+    EXPECT_EQ(index->GetCounts().Misses, 0u);
+    EXPECT_EQ(index->GetCounts().Hits, servedKeys);
+    player.Shutdown();
+}
+
 // A desktop export cooks with DesktopMaterialCookArguments into its own cache and ships the packages
 // the cook names in the bundle's read-only shader cache (StageCookedShaderPackages). A packaged game then
 // serves every program it asks for from that bundle, without a compiler and without writing to its own
@@ -1176,6 +1439,13 @@ TEST(MaterialVariantCookIntegration, AnExportedBundleServesEveryKeyTheRuntimePre
     inputs.PackageShaderDirs = {fixtures / "Engine/Modules/GPUFogParticles/Shaders",
                                 TestPaths::ExecutableDirectory() / "Fixtures/MaterialVariantCook/PackageShaders"};
     inputs.Cache = project.Path() / ".Build/MaterialVariantCook";
+    // An imported material with a lobe, as the export writes its set (WriteImportedMaterialTargets).
+    MaterialDocument sheen = MaterialDocument::CreateDefaultPBR("ImportedSheen");
+    sheen.properties["enableSheen"] = true;
+    std::string importedError;
+    inputs.ImportedMaterials =
+        WriteImportedMaterialTargets(project.Path() / ".Build/imported-materials", std::span(&sheen, 1), importedError);
+    ASSERT_FALSE(inputs.ImportedMaterials.empty()) << importedError;
     const fs::path tool = TestPaths::ExecutableDirectory().parent_path() / "Tools" / GE_MATERIAL_VARIANT_COOK_FILENAME;
     const ShellProcessResult result =
         RunProcessCaptured(tool.string(), DesktopMaterialCookArguments(inputs), std::chrono::minutes(45));
@@ -1233,16 +1503,22 @@ TEST(MaterialVariantCookIntegration, AnExportedBundleServesEveryKeyTheRuntimePre
             })) << "the runtime registers the graph as rigid";
             ExpectServedFromBundle(asset.GetDocument(), materialPath, "GraphSway", keys, context, bundle);
         }
-        // An imported model's materials compose as the default PBR family, and a mesh with a COLOR_0 stream
-        // draws every colour-pass key of theirs, crossfade tails included, with the stream bound
-        // (BoundStreamVertexFlags). The blended stand-in cooks only the rows its own table declares.
+        // An imported model's materials compose as the default PBR family, or as the set of their lobes, and a
+        // mesh with a COLOR_0 stream draws every color-pass key of theirs, crossfade tails included, with the
+        // stream bound (BoundStreamVertexFlags). The blended stand-in cooks only the rows its own table declares.
+        std::vector<std::pair<MaterialDocument, std::string>> importedMaterials;
         for (const auto& imported : Tools::MaterialCook::kImportedMeshMaterialTargets)
         {
             if (!imported.Rows.empty())
                 continue;
             MaterialDocument document = MaterialDocument::CreateDefaultPBR(imported.DocumentName);
             document.alphaMode = imported.AlphaMode;
-            const fs::path materialPath = project.Path() / "Assets/Models" / imported.File;
+            importedMaterials.emplace_back(std::move(document), imported.File);
+        }
+        importedMaterials.emplace_back(sheen, "imported_sheen.material");
+        for (const auto& [document, file] : importedMaterials)
+        {
+            const fs::path materialPath = project.Path() / "Assets/Models" / file;
             auto keys = RuntimePrewarmKeys(document, materialPath, context);
             for (std::size_t i = 0, count = keys.size(); i < count; ++i)
             {
@@ -1255,8 +1531,7 @@ TEST(MaterialVariantCookIntegration, AnExportedBundleServesEveryKeyTheRuntimePre
                 keys.push_back(coloured);
                 ++vertexColourKeys;
             }
-            ExpectServedFromBundle(document, materialPath, ImportedMeshMaterialName(imported.AlphaMode), keys, context,
-                                   bundle);
+            ExpectServedFromBundle(document, materialPath, ImportedMeshMaterialName(document), keys, context, bundle);
         }
     }
     EXPECT_GT(grabKeys, 0u) << "the glass asks for no scene-colour grab variant, so the test checks none";
@@ -1266,6 +1541,36 @@ TEST(MaterialVariantCookIntegration, AnExportedBundleServesEveryKeyTheRuntimePre
         for (const auto& entry : fs::recursive_directory_iterator(userCache))
             userPackages += entry.path().extension() == ".shaderpkg";
     EXPECT_EQ(userPackages, 0u) << "a program served from the bundle was written to the user cache";
+}
+
+// A blended imported material with transmission draws opaque (DeriveRenderedAlphaMode), so its set cooks the rows of
+// an opaque one. A web cook keeps only these declared rows; the desktop prewarm adds the rest as "prewarm-" rows.
+TEST(MaterialVariantCookIntegration, ABlendedImportedSetWithTransmissionCooksTheRowsOfAnOpaqueOne)
+{
+    using namespace GameEngine;
+    TestUtils::ScopedTempDir project{TestUtils::MakeUniqueTempDirectory("imported_glass_rows")};
+    fs::create_directories(project.Path() / "Assets");
+    std::vector<MaterialDocument> glass(2, MaterialDocument::CreateDefaultPBR("ImportedGlass"));
+    for (MaterialDocument& document : glass)
+        document.properties["enableTransmission"] = true;
+    glass[1].alphaMode = MaterialAlphaMode::Blend;
+    std::string error;
+    const fs::path sets = WriteImportedMaterialTargets(project.Path() / "sets", glass, error);
+    ASSERT_FALSE(sets.empty()) << error;
+    const ShellProcessResult result = Cook(project.Path(), false, {"--imported-materials", PathToUtf8(sets)});
+    ASSERT_FALSE(result.cancelled) << result.output;
+    ASSERT_EQ(result.exitCode, 0) << result.output;
+
+    std::vector<std::set<std::string>> declared(glass.size());
+    for (std::size_t i = 0; i < glass.size(); ++i)
+    {
+        ASSERT_NE(ImportedMeshMaterialName(glass[i]), ImportedMeshMaterialName(glass[0].alphaMode));
+        for (const auto& [variant, path] : CookedPackages(result.output, ImportedMeshMaterialName(glass[i])))
+            if (!variant.starts_with("prewarm-"))
+                declared[i].insert(variant);
+    }
+    ASSERT_TRUE(declared[0].contains("forward-color")) << result.output;
+    EXPECT_EQ(declared[1], declared[0]);
 }
 
 namespace
@@ -1350,7 +1655,8 @@ PlanarReflectionKeyCounts AskPlanarReflectionKeys(const GameEngine::MaterialDocu
 
 // The ocean's planar mirror draws a world pass of its own, without ForwardPlus, Shadows or a prepass. An export whose
 // scenes hold an ocean says so in its reach, and its bundle serves every key the mirror asks for, crossfade tails and
-// a vertex-colored layout of the export's pairs included. Without an ocean the cook makes none of them.
+// a vertex-colored layout of the export's pairs included. Without an ocean the cook makes none of them. The bundle
+// also serves the sea's surface: the open program and the one that a hole needs, for every set of pass keywords.
 TEST(MaterialVariantCookIntegration, AnExportedBundleWithAnOceanServesEveryKeyOfThePlanarMirror)
 {
     using namespace GameEngine;
@@ -1430,6 +1736,26 @@ TEST(MaterialVariantCookIntegration, AnExportedBundleWithAnOceanServesEveryKeyOf
             if (imported.AlphaMode == MaterialAlphaMode::Opaque)
                 pairLayoutMirror += AskPlanarReflectionKeys(document, modelPath, name, reaches,
                                                             std::span(&kVertexColorLayout, 1), ocean, context, bundle);
+        }
+        if (ocean)
+        {
+            std::vector<Rendering::ShaderVariantKey> surfaceKeys;
+            for (std::size_t set = 0; set < Ocean::kOceanSurfacePassKeywordSetCount; ++set)
+            {
+                const Rendering::MaterialKeyword passKeywords = Ocean::OceanSurfacePassKeywordSet(set);
+                // A pass takes at most one sky light keyword.
+                if (Rendering::HasKeyword(passKeywords, Rendering::MaterialKeyword::SkyLightSphere) &&
+                    Rendering::HasKeyword(passKeywords, Rendering::MaterialKeyword::SkyLightFlatHeight))
+                    continue;
+                surfaceKeys.push_back({.materialKeywords = Ocean::OceanSurfaceMaterialKeywords(false) | passKeywords});
+            }
+            for (const Ocean::OceanSurfaceProgram program :
+                 {Ocean::OceanSurfaceProgram::Open, Ocean::OceanSurfaceProgram::Clipped})
+            {
+                const MaterialDocument surface = Ocean::BuildOceanSurfaceMaterialDocument(program);
+                ExpectServedFromBundle(surface, context.CacheRoot / "Synthetic/ocean.material", surface.materialName,
+                                       surfaceKeys, context, bundle);
+            }
         }
         ASSERT_GT(mirror.Asked, 0u) << "the mirror asks for no key, so the test checks none";
         ASSERT_GT(pairLayoutMirror.Asked, 0u) << "the mirror asks for no key on the paired layout";
@@ -1668,6 +1994,106 @@ TEST(MaterialVariantCookIntegration, AnExportedBundleServesTheTerrainGrassProgra
         EXPECT_EQ(served.shaderPkgPath.parent_path().parent_path(), bundle)
             << program.ShaderFile << " was served from " << served.shaderPkgPath << ", not from the bundle";
     }
+}
+
+namespace
+{
+// Every key the CBT terrain's draws ask for, built from the feature's own keyword functions over the registered key
+// (the document's keywords, the procedural clamp and CBTTerrainMaterialKeywords): the colour draw under each shipped
+// world pass, in each view state of its reach (CBTTerrainReaches) and under each sky light; the camera prepass head under
+// each world pass and with none recorded; and the probe face draw, which adds no pass keyword.
+// Each shipped world pass with every effect a project can turn on in its views. Only an IBL pass takes a DDGI volume.
+std::vector<GameEngine::Rendering::WorldPassViewReach> CBTTerrainReaches()
+{
+    std::vector<GameEngine::Rendering::WorldPassViewReach> reaches;
+    for (const GameEngine::Rendering::MaterialKeyword worldPass : {kForwardPlusWorldPass, kWebWorldPass})
+        reaches.push_back({.PassKeywords = worldPass, .AmbientOcclusion = true, .HeightFog = true,
+                           .Reflections = true,
+                           .DDGI = GameEngine::Rendering::HasKeyword(worldPass, GameEngine::Rendering::MaterialKeyword::IBL)});
+    return reaches;
+}
+
+std::vector<GameEngine::Rendering::ShaderVariantKey> CBTTerrainDrawKeys(const GameEngine::MaterialDocument& document)
+{
+    using namespace GameEngine;
+    using Rendering::MaterialKeyword;
+    const Rendering::ShaderVariantKey registered = Engine::Renderer::DeriveBaseVariantKey(document);
+    std::vector<Rendering::ShaderVariantKey> keys;
+    const auto add = [&](MaterialKeyword materialKeywords, MaterialKeyword passKeywords) {
+        Rendering::ShaderVariantKey key = registered;
+        key.materialKeywords |= materialKeywords | passKeywords;
+        Rendering::ApplyCustomVertexShaderClamp(key);
+        if (std::find(keys.begin(), keys.end(), key) == keys.end())
+            keys.push_back(key);
+    };
+    const MaterialKeyword terrain = CBTTerrainECS::CBTTerrainMaterialKeywords();
+    for (const Rendering::WorldPassViewReach& reach : CBTTerrainReaches())
+    {
+        for (Rendering::WorldPassViewState state : Rendering::ReachedWorldPassViewStates(reach))
+            for (const MaterialKeyword skyLight :
+                 {MaterialKeyword::None, MaterialKeyword::SkyLightSphere, MaterialKeyword::SkyLightFlatHeight})
+            {
+                state.SkyLight = skyLight;
+                const MaterialKeyword color = CBTTerrainECS::CBTRenderFeature::ComposeColorKeywords(
+                    Rendering::ComposeWorldPassViewKeywords(reach.PassKeywords, state), MaterialKeyword::None,
+                    std::nullopt);
+                add(terrain, Rendering::NarrowColorPassKeywords(registered.materialKeywords | terrain, color));
+            }
+        add(terrain, CBTTerrainECS::CBTTerrainPrepassHeadKeywords(reach.PassKeywords));
+    }
+    add(terrain, CBTTerrainECS::CBTTerrainPrepassHeadKeywords(std::nullopt));
+    add(CBTTerrainECS::CBTTerrainProbeFaceMaterialKeywords(), MaterialKeyword::None);
+    return keys;
+}
+} // namespace
+
+// The CBT terrain registers its material at run time, so only the cook's own terrain rows ship its programs. A desktop
+// bundle serves every key its draws ask for without a compiler: the colour draw, the camera prepass head and the probe
+// face.
+TEST(MaterialVariantCookIntegration, AnExportedBundleServesEveryKeyOfTheTerrainDraws)
+{
+    using namespace GameEngine;
+    TestUtils::ScopedTempDir project{TestUtils::MakeUniqueTempDirectory("material_terrain_cook")};
+    fs::create_directories(project.Path() / "Assets");
+    const fs::path fixtures = TestPaths::StagedRoot();
+    DesktopMaterialCookInputs inputs;
+    inputs.ProjectAssets = project.Path() / "Assets";
+    inputs.EngineShaders = fixtures / "Engine/Modules/Rendering/Shaders";
+    inputs.PackageShaderDirs = {fixtures / "Engine/Modules/GPUFogParticles/Shaders",
+                                TestPaths::ExecutableDirectory() / "Fixtures/MaterialVariantCook/PackageShaders"};
+    inputs.Cache = project.Path() / ".Build/MaterialVariantCook";
+    inputs.WorldPassReach = project.Path() / ".Build/world-pass-reach.txt";
+    std::string reachError;
+    ASSERT_TRUE(WriteWorldPassViewReach(inputs.WorldPassReach, CBTTerrainReaches(), reachError)) << reachError;
+    std::vector<std::string> arguments = DesktopMaterialCookArguments(inputs);
+    arguments.insert(arguments.end(), {"--particle-row", "base"});
+    const fs::path tool = TestPaths::ExecutableDirectory().parent_path() / "Tools" / GE_MATERIAL_VARIANT_COOK_FILENAME;
+    const ShellProcessResult result = RunProcessCaptured(tool.string(), arguments, std::chrono::minutes(45));
+    ASSERT_FALSE(result.cancelled) << result.output;
+    ASSERT_EQ(result.exitCode, 0) << result.output;
+
+    const std::optional<MaterialCookRecord> record = ReadMaterialCookRecord(inputs.Cache);
+    ASSERT_TRUE(record) << result.output;
+    const fs::path bundle = project.Path() / "Game.app/Contents/Resources/.Cache/Shaders";
+    std::string stageError;
+    ASSERT_TRUE(StageCookedShaderPackages(record->Packages, inputs.Cache, bundle, stageError)) << stageError;
+
+    Rendering::MaterialBuildContext context;
+    context.AdapterShaderDir = inputs.EngineShaders;
+    context.PackageShaderDirs = inputs.PackageShaderDirs;
+    context.ReadOnlyCacheRoots = {bundle};
+    context.CacheRoot = project.Path() / "UserData/.Cache/Shaders";
+    const fs::path materialPath = context.CacheRoot / "Synthetic" / "cbt_terrain.material";
+    fs::create_directories(materialPath.parent_path());
+    ScopedDesktopCompileInputs desktopInputs;
+    ScopedCookOnlyRuntime cookOnly;
+
+    const MaterialDocument document = CBTTerrainECS::BuildCBTTerrainMaterialDocument();
+    const std::vector<Rendering::ShaderVariantKey> keys = CBTTerrainDrawKeys(document);
+    EXPECT_TRUE(std::any_of(keys.begin(), keys.end(), [](const Rendering::ShaderVariantKey& key) {
+        return Rendering::HasKeyword(key.materialKeywords, Rendering::MaterialKeyword::Instanced);
+    })) << "no terrain draw asks for an instanced head, so the test checks none";
+    ExpectServedFromBundle(document, materialPath, "CBTTerrain/Default", keys, context, bundle);
 }
 
 TEST(MaterialVariantCookIntegration, CommittedGraphSamplesCookValidatedWebPackages)

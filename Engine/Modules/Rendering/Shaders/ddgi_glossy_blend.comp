@@ -44,7 +44,7 @@ layout(std140, set = 0, binding = 0) uniform DDGIGlossyBlendParams
 
 layout(std430, set = 0, binding = 1) readonly buffer DDGIRayBufferRO
 {
-    vec4 ge_ddgiRays[];  // xyz=radiance, w=hitT (>=0 local hit, -1 true miss)
+    vec4 ge_ddgiRays[];  // xyz=radiance, w=hitT (>=0 front/double-sided hit, -1 sky miss, <=-2 single-sided back-face hit)
 };
 
 // Unnormalized numerator: rgb = sum(radiance * lobeWeight * coverage),
@@ -91,7 +91,7 @@ void main()
     float weightSum = 0.0;
     for (uint r = 0u; r < raysPerProbe; ++r)
     {
-        vec4 ray = GE_DDGIFiniteRay(ge_ddgiRays[rayBase + r]);
+        vec4 ray = GE_DDGIValidRay(ge_ddgiRays[rayBase + r]);
         vec3 rayDir = GE_DDGIRayDirection(r, raysPerProbe, basis);
         float w = GE_DDGIGlossyLobeWeight(max(dot(reflectDir, rayDir), 0.0));
         float coverage = GE_DDGIRayCoverage(ray.w);

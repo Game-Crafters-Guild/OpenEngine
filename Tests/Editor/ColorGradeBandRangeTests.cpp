@@ -6,6 +6,7 @@
 #include "UIElementSearch.h"
 
 #include "Components/Rendering/PostProcessEffects/ColorGradeEffect.h"
+#include "Components/Transform.h"
 #include "Core/Engine.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
@@ -85,14 +86,13 @@ protected:
         grade.ShadowsEnd = kShadowsEnd;
         grade.HighlightsStart = kHighlightsStart;
         grade.HighlightsEnd = kHighlightsEnd;
-        Entity = World.Create(grade).GetHandle();
+        Entity = World.Create(Components::Transform{}, grade).GetHandle();
         InspectorContext context{};
         context.Parent = &Root;
         context.World = &World;
         context.Entity = Entity;
         context.Undo = &Undo;
-        const auto typeId = World.GetEntityArchetype(Entity)->GetSignature().GetComponents()[0];
-        InspectorFn* inspector = InspectorRegistry::Get().TryGetComponentInspector(typeId);
+        InspectorFn* inspector = InspectorRegistry::Get().TryGetComponentInspector<Grade>();
         ASSERT_NE(inspector, nullptr);
         (*inspector)(context);
     }

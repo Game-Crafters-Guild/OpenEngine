@@ -20,38 +20,32 @@ public:
     // Set the atlas buffer handle for the current frame (called before compile).
     void SetAtlasBuffer(GameEngine::Rendering::BufferHandle atlas) { m_AtlasBuffer = atlas; }
 
-    // Phase 6-iii: runtime-visibility gate config. When enabled and Declare()
-    // receives a valid runtimeVisible buffer, the skinning compute shader
-    // early-outs for runtimes whose entities are all off-screen.
-    // `runtimeVisibleCap` is the buffer capacity in element units (uint32s),
-    // bounds-checked inside the shader against AnimInstance.runtimeId.
-    void SetRuntimeVisibility(bool gateEnabled, uint32_t runtimeVisibleCap)
-    {
-        m_GateEnabled       = gateEnabled;
-        m_RuntimeVisibleCap = runtimeVisibleCap;
-    }
-
-    // The declared Read(runtimeVisible) — recorded BEFORE the aggregate's Write —
-    // is the WAR edge that pins skinning-before-aggregate. Invalid runtimeVisible ⇒
-    // ungated dispatch.
     void Declare(GameEngine::Rendering::RenderGraph::RGFrame& frame,
-                 GameEngine::Rendering::RenderGraph::RGBuffer atlas,
-                 GameEngine::Rendering::RenderGraph::RGBuffer runtimeVisible);
+                 GameEngine::Rendering::RenderGraph::RGBuffer atlas);
+    // Declares one dispatch of the records that this frame's dispatch left out (FlushSkippedInstances), for a
+    // reader of every pose that declares after the frame's dispatch ran.
+    void DeclareSkipped(GameEngine::Rendering::RenderGraph::RGFrame& frame,
+                        GameEngine::Rendering::RenderGraph::RGBuffer atlas);
 
 private:
-    // Dispatch recording: binds the data store + atlas + optional
-    // runtime-visibility gate and dispatches one group per instance.
+    friend struct AnimationComputePassTestAccess;
+
+    // Dispatch one group for every instance written this frame.
     void RecordDispatch(GameEngine::Rendering::IDevice* dev,
                         GameEngine::Rendering::CommandList* cl,
-                        GameEngine::Rendering::BufferHandle atlasBuf,
-                        GameEngine::Rendering::BufferHandle runtimeVisBuf);
+                        GameEngine::Rendering::BufferHandle atlasBuf);
+    // Dispatch one group for every record that the frame's dispatch left out.
+    void RecordSkippedDispatch(GameEngine::Rendering::IDevice* dev,
+                               GameEngine::Rendering::CommandList* cl,
+                               GameEngine::Rendering::BufferHandle atlasBuf);
+    // Binds the store's tables, the `instanceCount` records at the instance ring offset and the atlas, and
+    // dispatches one group per record.
+    void RecordRecords(GameEngine::Rendering::IDevice* dev,
+                       GameEngine::Rendering::CommandList* cl,
+                       GameEngine::Rendering::BufferHandle atlasBuf, uint32_t instanceCount);
     std::vector<uint8_t> m_ComputeShader;
     GPUAnimationDataStore* m_DataStore = nullptr;
     GameEngine::Rendering::BufferHandle m_AtlasBuffer;
-
-    // Phase 6-iii: visibility-gate state.
-    bool     m_GateEnabled       = false;
-    uint32_t m_RuntimeVisibleCap = 0;
 
     GameEngine::Rendering::ComputePipelineId m_PipelineId{};
 };

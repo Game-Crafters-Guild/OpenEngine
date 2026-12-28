@@ -1,85 +1,123 @@
 #include "UI/Controls/PopoverArrow.h"
 
-#include "UI/ResolvedStyle.h"
+#include "UI/Internal/LayoutAccess.h"
 #include "UI/StyleProperties.h"
 #include "UI/UIPrimitive.h"
-#include "../BubblePaint.h"
+
+#include <algorithm>
+#include <cmath>
 
 namespace GameEngine
 {
 
+namespace
+{
+
+// Logical px within which the arrow's laid-out box counts as placed.
+constexpr float kPlacedTolerancePx = 0.001f;
+
+// The class that turns the arrow's shape to `side` (defaults.css); up has none.
+const char* SideClass(UI::ArrowDirection side)
+{
+    switch (side)
+    {
+    case UI::ArrowDirection::Down:
+        return "popover-arrow-down";
+    case UI::ArrowDirection::Left:
+        return "popover-arrow-left";
+    case UI::ArrowDirection::Right:
+        return "popover-arrow-right";
+    case UI::ArrowDirection::Up:
+    default:
+        return nullptr;
+    }
+}
+
+} // namespace
+
 PopoverArrow::PopoverArrow()
 {
     AddClass("popover-arrow");
-    Style().Set(Style::PointerEvents, false);
 }
 
 void PopoverArrow::SetSide(UI::ArrowDirection side)
 {
     if (m_Side == side)
         return;
+    if (const char* previous = SideClass(m_Side))
+        RemoveClass(previous);
     m_Side = side;
-    MarkDirty(VisualDirty);
+    if (const char* next = SideClass(m_Side))
+        AddClass(next);
 }
 
-void PopoverArrow::OnGeneratePrimitives(UI::PrimitiveEmitContext& ctx, const ResolvedStyle& /*style*/,
-                                        float x, float y, float W, float H)
+void PopoverArrow::SetSize(Mathematics::Vector2 size)
 {
-    const UIElement* bubble = GetParent();
-    if (!bubble || W <= 0.0f || H <= 0.0f)
-        return;
+    m_HasSize = true;
+    m_Size = size;
+    Style().Set(Style::Width, StyleLength::Px(size.x)).Set(Style::Height, StyleLength::Px(size.y));
+}
 
-    // The bubble's rect in this element's physical px: the offset between the two layout
-    // rects does not depend on scrolling or on where the tree is drawn.
-    const float cs = ctx.ContentScale;
-    const float bubbleX = x + (bubble->GetLayoutX() - GetLayoutX()) * cs;
-    const float bubbleY = y + (bubble->GetLayoutY() - GetLayoutY()) * cs;
-    const float bubbleW = bubble->GetLayoutWidth() * cs;
-    const float bubbleH = bubble->GetLayoutHeight() * cs;
+Mathematics::Vector2 PopoverArrow::BoxSize() const
+{
+    return m_HasSize ? m_Size : Mathematics::Vector2{GetLayoutWidth(), GetLayoutHeight()};
+}
 
-    const ResolvedStyle& bubbleStyle = bubble->GetResolvedStyle();
-    const Box4& borders = bubbleStyle.Layout.BorderWidth;
-    UI::PointerArrow arrow;
-    arrow.Direction = m_Side;
-    float border = 0.0f;
+Mathematics::Vector2 PopoverArrow::PointingCorner(const UIElement& popup) const
+{
+    const Mathematics::Vector2 size = BoxSize();
+    const float width = popup.GetLayoutWidth();
+    const float height = popup.GetLayoutHeight();
+    const bool alongX = m_Side == UI::ArrowDirection::Up || m_Side == UI::ArrowDirection::Down;
+    const float along = std::clamp(m_PointAt, 0.0f, std::max(0.0f, alongX ? width : height));
     switch (m_Side)
     {
     case UI::ArrowDirection::Down:
-        arrow.Tip = {x + W * 0.5f, y + H};
-        arrow.Height = arrow.Tip.y - (bubbleY + bubbleH);
-        arrow.BaseWidth = W;
-        border = borders.Bottom;
-        break;
+        return {along - size.x * 0.5f, height};
     case UI::ArrowDirection::Left:
-        arrow.Tip = {x, y + H * 0.5f};
-        arrow.Height = bubbleX - arrow.Tip.x;
-        arrow.BaseWidth = H;
-        border = borders.Left;
-        break;
+        return {-size.x, along - size.y * 0.5f};
     case UI::ArrowDirection::Right:
-        arrow.Tip = {x + W, y + H * 0.5f};
-        arrow.Height = arrow.Tip.x - (bubbleX + bubbleW);
-        arrow.BaseWidth = H;
-        border = borders.Right;
-        break;
+        return {width, along - size.y * 0.5f};
     case UI::ArrowDirection::Up:
     default:
-        arrow.Tip = {x + W * 0.5f, y};
-        arrow.Height = bubbleY - arrow.Tip.y;
-        arrow.BaseWidth = W;
-        border = borders.Top;
-        break;
+        return {along - size.x * 0.5f, -size.y};
     }
-    arrow.FillColor = UI::PackFromARGB(bubbleStyle.Visual.BackgroundColor);
-    if (bubbleStyle.Visual.BorderStyle != BorderStyle::None)
-    {
-        arrow.BorderColor = UI::PackFromARGB(BorderSideColor(bubbleStyle.Visual.BorderColor, UI::ArrowEdge(arrow.Direction)));
-        arrow.BorderWidth = border * cs;
-    }
+}
 
-    const UI::PointerArrowPrimitives triangles = UI::MakePointerArrow(arrow);
-    for (uint32_t i = 0; i < triangles.Count; ++i)
-        ctx.Emit(triangles.Triangles[i]);
+void PopoverArrow::SetOffset(Mathematics::Vector2 offset)
+{
+    m_Offset = offset;
+    Style().Set(Style::PositionLeft, StyleLength::Px(offset.x)).Set(Style::PositionTop, StyleLength::Px(offset.y));
+}
+
+void PopoverArrow::PointAt(float along)
+{
+    m_HasPointAt = true;
+    m_PointAt = along;
+    Style().Set(Style::Position, PositionType::Absolute);
+    const UIElement* popup = GetParent();
+    if (!popup)
+        return;
+    const Mathematics::Vector2 corner = PointingCorner(*popup);
+    SetOffset(corner - m_Origin);
+    const Mathematics::Vector2 size = BoxSize();
+    UILayoutAccess::SetLastLayoutRect(*this, popup->GetLayoutX() + corner.x, popup->GetLayoutY() + corner.y, size.x,
+                                      size.y);
+}
+
+void PopoverArrow::OnPostLayout()
+{
+    const UIElement* popup = GetParent();
+    if (!m_HasPointAt || !popup)
+        return;
+    // The layout places an absolute child from the popup's padding box, or from its border box when the
+    // child's offsets and size are all set by code: the place it gave the offsets tells which.
+    const Mathematics::Vector2 placed{GetLayoutX() - popup->GetLayoutX(), GetLayoutY() - popup->GetLayoutY()};
+    m_Origin = placed - m_Offset;
+    const Mathematics::Vector2 error = PointingCorner(*popup) - placed;
+    if (std::abs(error.x) <= kPlacedTolerancePx && std::abs(error.y) <= kPlacedTolerancePx)
+        return;
+    SetOffset(m_Offset + error);
 }
 
 } // namespace GameEngine

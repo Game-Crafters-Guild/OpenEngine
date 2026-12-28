@@ -1,4 +1,5 @@
-// The default inspector's float64 row: a DoubleField that shows, commits and drags the exact double.
+// Bounded Inspector rows preserve partial input. The default Inspector's float64 row
+// also shows, commits and drags the exact double.
 // Built in process over a live World, as in InspectorLabelRowTests.
 
 #include <gtest/gtest.h>
@@ -15,6 +16,7 @@
 #include "ECS/World.h"
 #include "Input/KeyCodes.h"
 #include "UI/Controls/DoubleField.h"
+#include "UI/Controls/FloatField.h"
 #include "UI/Controls/Label.h"
 #include "UI/Controls/TextField.h"
 #include "UI/UIElement.h"
@@ -22,6 +24,7 @@
 #include "UIElementSearch.h"
 #include "UndoRedo/UndoRedoService.h"
 
+#include <limits>
 #include <string>
 
 using namespace GameEngine;
@@ -98,7 +101,49 @@ class InspectorDoubleRowTest : public ::testing::Test
     Label* label = nullptr;
 };
 
+template <typename Field>
+void ExpectDecimalInBoundedRow(typename Field::ValueType maximum)
+{
+    using Value = typename Field::ValueType;
+    UIElement parent{"div"};
+    Value preview = 0;
+    Value committed = 0;
+    Field* field = InspectorDrag::AddFloatRowWithDrag<Field>(
+        &parent, "Scale", Value{1}, [&preview](Value v) { preview = v; },
+        [&committed](Value v) { committed = v; }, Value{1}, nullptr, Value{0.25}, maximum);
+    field->OnFocusChanged(true);
+    TextInput* input = FindFirst<TextInput>(*field);
+    ASSERT_NE(input, nullptr);
+    input->SetValue("");
+    input->OnChar('0');
+    EXPECT_EQ(input->GetValue(), "0");
+    EXPECT_EQ(preview, Value{0.25});
+    input->OnChar('.');
+    input->OnChar('5');
+    EXPECT_EQ(input->GetValue(), "0.5");
+    EXPECT_EQ(preview, Value{0.5});
+    EXPECT_EQ(committed, Value{0});
+    input->OnKey(Input::kKeyCode_Enter, 0, nullptr);
+    EXPECT_EQ(committed, Value{0.5});
+    EXPECT_EQ(field->GetValue(), Value{0.5});
+}
+
 } // namespace
+
+TEST(InspectorBoundedRowTest, AFloatKeepsTheLeadingZeroWhileThePreviewStaysInRange)
+{
+    ExpectDecimalInBoundedRow<FloatField>(2.0f);
+}
+
+TEST(InspectorBoundedRowTest, ADoubleKeepsTheLeadingZeroWhileThePreviewStaysInRange)
+{
+    ExpectDecimalInBoundedRow<DoubleField>(2.0);
+}
+
+TEST(InspectorBoundedRowTest, AMinimumAloneKeepsTheLeadingZero)
+{
+    ExpectDecimalInBoundedRow<FloatField>(std::numeric_limits<float>::infinity());
+}
 
 // The unfocused text needs a layout pass to choose its form, so the test reads the editing form.
 TEST_F(InspectorDoubleRowTest, TheRowShowsTheExactDouble)

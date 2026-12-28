@@ -9,7 +9,7 @@
 float SG_FloatConstant(float value) { return value; }
 
 // @sgnode Vec2Constant
-// @display "Vec2"
+// @display "Vector2"
 // @param x "X" default=0
 // @param y "Y" default=0
 // @out value Value
@@ -17,7 +17,7 @@ float SG_FloatConstant(float value) { return value; }
 vec2 SG_Vec2Constant(float x, float y) { return vec2(x, y); }
 
 // @sgnode Vec3Constant
-// @display "Vec3"
+// @display "Vector3"
 // @param x "X" default=0
 // @param y "Y" default=0
 // @param z "Z" default=0
@@ -26,7 +26,7 @@ vec2 SG_Vec2Constant(float x, float y) { return vec2(x, y); }
 vec3 SG_Vec3Constant(float x, float y, float z) { return vec3(x, y, z); }
 
 // @sgnode Vec4Constant
-// @display "Vec4"
+// @display "Vector4"
 // @param x "X" default=0
 // @param y "Y" default=0
 // @param z "Z" default=0

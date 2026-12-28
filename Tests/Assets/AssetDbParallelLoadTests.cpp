@@ -78,8 +78,8 @@ TEST(AssetDbParallelLoad, ALargeStoreLoadsTheSameRecordsOnThePool)
     EXPECT_EQ(first.path, "Textures/moved.png");
 }
 
-// The re-read is a load of the whole file on the saving thread, under the
-// cross-process lock: past the threshold it publishes its parse to the pool
+// The re-read of a file that a peer wrote is a load of the whole file on the
+// saving thread, under the cross-process lock: past the threshold it publishes its parse to the pool
 // (the census's cumulative global pushes grow during the save).
 TEST(AssetDbParallelLoad, ACrossProcessStoreReReadsALargeFileOnThePool)
 {
@@ -110,6 +110,14 @@ TEST(AssetDbParallelLoad, ACrossProcessStoreReReadsALargeFileOnThePool)
     added.path = "Textures/added.png";
     added.typeId = "Texture";
     ASSERT_TRUE(store.UpsertAsset(added, &err)) << err;
+    {
+        AssetStore_TextJsonl peer(nullptr);
+        ASSERT_TRUE(peer.LoadFromFile(dbFile, &err)) << err;
+        added.guid = GUID::Generate();
+        added.path = "Textures/peer.png";
+        ASSERT_TRUE(peer.UpsertAsset(added, &err)) << err;
+        ASSERT_TRUE(peer.SaveToFile(dbFile, &err)) << err;
+    }
     const auto before = pool.GetStatistics();
     ASSERT_TRUE(store.SaveToFile(dbFile, &err, StoreSaveWait::WaitForPeers)) << err;
     const auto after = pool.GetStatistics();
@@ -117,7 +125,7 @@ TEST(AssetDbParallelLoad, ACrossProcessStoreReReadsALargeFileOnThePool)
 
     AssetStore_TextJsonl reloaded(nullptr);
     ASSERT_TRUE(reloaded.LoadFromFile(dbFile, &err)) << err;
-    EXPECT_EQ(reloaded.CountAssets(), static_cast<size_t>(kRecords) + 1);
+    EXPECT_EQ(reloaded.CountAssets(), static_cast<size_t>(kRecords) + 2);
 }
 
 TEST(AssetDbParallelLoad, ALargeSnapshotLoadsTheSameRecordsOnThePool)

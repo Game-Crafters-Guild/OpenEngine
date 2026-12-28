@@ -46,6 +46,13 @@ bool BuildDeformationMotionParams(const DeformationMotionEndpoint& endpoint,
     out.JitterUv[1] = -0.5f * raster.NdcJitterY;
     out.JitterUv[2] = 0.0f;
     out.JitterUv[3] = 0.0f;
+    // The previous eye in the current render origin's frame: one subtraction in double, rounded once.
+    const Mathematics::Vector3 previousEye =
+        CameraEye(previousCamera) - Mathematics::WorldPosition::FromSector(raster.RenderOriginSector, {});
+    out.PrevEyeRel[0] = previousEye.x;
+    out.PrevEyeRel[1] = previousEye.y;
+    out.PrevEyeRel[2] = previousEye.z;
+    out.PrevEyeRel[3] = 0.0f;
     return true;
 }
 

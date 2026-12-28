@@ -4,7 +4,7 @@
 #include <gtest/gtest.h>
 
 #if defined(_WIN32)
-#include "ProgramLaunch_Win32.h"
+#include "Program/ProgramLaunch_Win32.h"
 #include "Platform/Process.h"
 #include "TestTempDir.h"
 #include "Types/PathUtils.h"

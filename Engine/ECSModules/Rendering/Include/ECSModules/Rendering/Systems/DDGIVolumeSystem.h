@@ -28,8 +28,8 @@ public:
     const char* GetName() const override { return "DDGIVolumeSystem"; }
     void Update(ECS::World& world, float32 deltaTime) override;
 
-    // Pure extraction: scan the world for the first enabled DDGIVolume
-    // (first-wins) and resolve it (component + WorldTransform position) into
+    // Pure extraction: resolves the world's DDGIVolume (of several, the one that
+    // the Hierarchy lists first; component + WorldTransform position) into
     // the GPU-facing snapshot, stamped with world.GetWorldId() for
     // DDGIProbeFeature's NEE light lookup (RenderServices::GetWorldLights).
     // Returns a disabled default when none is present. Split out so it is

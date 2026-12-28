@@ -5,25 +5,77 @@
 #include <algorithm>
 #include <cmath>
 #include <format>
+#include <iterator>
 
 namespace GameEngine::Editor
 {
 
-FrameSequenceRecording::FrameSequenceRecording(uint32_t maxFrames, FrameFileFormat format, double frameRate)
-    : m_MaxFrames(maxFrames), m_Format(format), m_FrameIntervalMs(frameRate > 0.0 ? 1000.0 / frameRate : 0.0)
+FrameSequenceRecording::FrameSequenceRecording(uint32_t maxFrames, FrameFileFormat format, double frameRate,
+                                               bool fixedStep)
+    : m_MaxFrames(maxFrames), m_Format(format), m_FixedStep(fixedStep),
+      m_FrameIntervalMs(frameRate > 0.0 ? 1000.0 / frameRate : 0.0)
 {
     m_Frames.reserve(std::min(maxFrames, kFrameRecordingDefaultMaxFrames));
 }
 
-std::optional<uint32_t> FrameSequenceRecording::OnFramePresented(uint64_t renderFrameIndex, double msSinceStart)
+bool FrameSequenceRecording::WantsFrame(uint64_t simulationStep) const
 {
+    return IsCapturing() && (!m_FixedStep || simulationStep > TicksTaken());
+}
+
+void FrameSequenceRecording::Tick(uint64_t simulationStep, bool primaryRendered, FunctionRef<void()> collect,
+                                  FunctionRef<void()> capture, FunctionRef<bool()> waitForBacklog)
+{
+    collect();
+    const auto wantsFrame = [&] { return primaryRendered && WantsFrame(simulationStep); };
+    while (m_FixedStep && wantsFrame() && !HasFreeSlot())
+    {
+        if (!waitForBacklog())
+        {
+            m_Error = std::format("Simulation step {} waited {} s for a free slot with {} readbacks and {} encodes in "
+                                  "flight. The recording ended at step {}.",
+                                  simulationStep, kFrameRecordingBacklogTimeout.count(), m_ReadbacksInFlight,
+                                  m_EncodesInFlight, TicksTaken());
+            Stop();
+            return;
+        }
+        collect();
+    }
+    if (wantsFrame())
+        capture();
+    OnMissingTarget(simulationStep);
+}
+
+bool FrameSequenceRecording::HasFreeSlot() const
+{
+    return m_ReadbacksInFlight < kFrameRecordingMaxReadbacks && m_EncodesInFlight < kFrameRecordingMaxEncodes;
+}
+
+void FrameSequenceRecording::OnMissingTarget(uint64_t simulationStep)
+{
+    if (!m_FixedStep || !IsCapturing() || simulationStep <= TicksTaken())
+        return;
+    const auto missing = static_cast<uint32_t>(std::min<uint64_t>(simulationStep, m_MaxFrames)) - TicksTaken();
+    m_Missing += missing;
+    m_Dropped += missing;
+}
+
+std::optional<uint32_t> FrameSequenceRecording::OnFramePresented(uint64_t renderFrameIndex, double msSinceStart,
+                                                                 uint64_t simulationStep, double animationSeconds)
+{
+    if (m_FixedStep)
+    {
+        if (simulationStep <= TicksTaken())
+            return std::nullopt;
+        OnMissingTarget(simulationStep - 1);
+    }
     if (!IsCapturing())
         return std::nullopt;
     ++m_Presented;
     if (!m_FirstPresentedMs)
         m_FirstPresentedMs = msSinceStart;
     m_LastPresentedMs = msSinceStart;
-    if (m_FrameIntervalMs > 0.0)
+    if (!m_FixedStep && m_FrameIntervalMs > 0.0)
     {
         if (msSinceStart < m_NextTickMs)
         {
@@ -33,13 +85,16 @@ std::optional<uint32_t> FrameSequenceRecording::OnFramePresented(uint64_t render
         // The next tick follows this frame's time, so a late frame never makes the next ones bunch up.
         m_NextTickMs = (std::floor(msSinceStart / m_FrameIntervalMs) + 1.0) * m_FrameIntervalMs;
     }
-    if (m_ReadbacksInFlight >= kFrameRecordingMaxReadbacks || m_EncodesInFlight >= kFrameRecordingMaxEncodes)
+    if (!HasFreeSlot())
     {
         ++m_Dropped;
         return std::nullopt;
     }
     ++m_ReadbacksInFlight;
-    m_Frames.push_back(CapturedFrame{.RenderFrameIndex = renderFrameIndex, .MsSinceStart = msSinceStart});
+    m_Frames.push_back(CapturedFrame{.RenderFrameIndex = renderFrameIndex,
+                                     .MsSinceStart = msSinceStart,
+                                     .SimulationStep = simulationStep,
+                                     .AnimationSeconds = animationSeconds});
     return static_cast<uint32_t>(m_Frames.size() - 1);
 }
 
@@ -84,7 +139,7 @@ bool FrameSequenceRecording::IsCapturing() const
 {
     // The cap counts the frames the clock takes, dropped ones included, so maxFrames / frameRate
     // is the recording's length and a recording that drops still ends on time.
-    return !m_Stopped && m_Presented - m_Skipped < m_MaxFrames;
+    return !m_Stopped && TicksTaken() < m_MaxFrames;
 }
 
 bool FrameSequenceRecording::IsDrained() const
@@ -105,7 +160,10 @@ bool FrameSequenceRecording::TakeDropNoticeDue(double msNow)
 
 double FrameSequenceRecording::PresentCapFps() const
 {
-    return IsCapturing() && m_FrameIntervalMs > 0.0 ? kFrameRecordingPresentsPerTick * 1000.0 / m_FrameIntervalMs : 0.0;
+    if (!IsCapturing() || m_FrameIntervalMs <= 0.0)
+        return 0.0;
+    const double presentsPerTick = m_FixedStep ? 1.0 : kFrameRecordingPresentsPerTick;
+    return presentsPerTick * 1000.0 / m_FrameIntervalMs;
 }
 
 FrameSequenceRecording::Summary FrameSequenceRecording::GetSummary() const
@@ -127,7 +185,11 @@ FrameSequenceRecording::Summary FrameSequenceRecording::GetSummary() const
 std::string FrameSequenceRecording::BuildListing() const
 {
     constexpr int kMsDecimals = 3;
-    std::string listing = "index,renderFrame,msSinceStart,deltaMs,width,height,file\n";
+    constexpr int kSecondsDecimals = 9;
+    std::string listing = "index,renderFrame,msSinceStart,deltaMs,width,height,file";
+    if (m_FixedStep)
+        listing += ",simulationStep,animationSeconds";
+    listing += '\n';
     std::optional<double> previousMs;
     for (uint32_t index = 0; index < m_Frames.size(); ++index)
     {
@@ -138,10 +200,18 @@ std::string FrameSequenceRecording::BuildListing() const
         previousMs = frame.MsSinceStart;
         listing += std::to_string(index) + ',' + std::to_string(frame.RenderFrameIndex) + ',' +
                    FormatFixed(frame.MsSinceStart, kMsDecimals) + ',' + FormatFixed(deltaMs, kMsDecimals) + ',' +
-                   std::to_string(frame.Width) + ',' + std::to_string(frame.Height) + ',' + FrameFileName(index) +
-                   '\n';
+                   std::to_string(frame.Width) + ',' + std::to_string(frame.Height) + ',' + FrameFileName(index);
+        if (m_FixedStep)
+            std::format_to(std::back_inserter(listing), ",{},{}", frame.SimulationStep,
+                           FormatFixed(frame.AnimationSeconds, kSecondsDecimals));
+        listing += '\n';
     }
     return listing;
+}
+
+bool FrameSequenceRecording::WriteListing(FunctionRef<bool(const std::string&)> write) const
+{
+    return m_Error.empty() && write(BuildListing());
 }
 
 std::string FrameSequenceRecording::FrameFileName(uint32_t index) const

@@ -13,26 +13,15 @@
 #include "Types/FunctionRef.h"
 #include "Types/Types.h"
 
+namespace GameEngine::Components { struct LocalBounds; }
 namespace GameEngine::ECS { class World; }
-namespace GameEngine::Mathematics { struct WorldPosition; struct WorldRay; }
+namespace GameEngine::Mathematics { struct Vector3Int; struct WorldPosition; struct WorldRay; }
 namespace JobSystem { class WorkStealingThreadPool; }
 
 namespace GameEngine::Scene::Internal { struct SceneTlasImpl; }
 
 namespace GameEngine::Scene
 {
-
-// Execution policy for the SyncEntities refit leaf phase (refit S2).
-// Parallel forks the per-candidate loop over the JobSystem pool (chunk-
-// local dirty lists merged in chunk-index order — byte-identical output);
-// it degrades to the serial loop below the auto-serial threshold or when
-// no pool is reachable. Serial pins the S1 loop unconditionally — the
-// GE_TLAS_PARALLEL_REFIT=0 kill-switch path.
-enum class RefitExecution : uint8
-{
-    Serial,
-    Parallel,
-};
 
 /// CPU spatial index over the boxes of a world's renderables: one BVH per world sector, each in its
 /// sector's frame, so a query keeps its precision at any distance from the world origin. It is current
@@ -94,9 +83,15 @@ public:
     uint32 InstanceCount() const;
     uint32 NodeCount() const;
     bool   IsEmpty() const;
-    /// Goes up on every reconcile, on every refit that moves a leaf and on
-    /// Clear. Two equal reads mean the tree did not change between them. Lock-free.
+    /// Goes up on every reconcile, on every refit that moves a leaf, changes its model or meets the bind of it, and on
+    /// Clear. Two equal reads mean that every query and every ray through the tree answers the same between them. A
+    /// cost rebuild leaves it. No two trees of a process have the same version. Lock-free.
     uint64 Version() const;
+
+    /// Whether a mesh that meets `box`, in meters from `anchor`, arrived, left, moved, bound, or changed its model or
+    /// its render layers after `version`, a Version read before. Walks no tree: a reader of one place asks it first. True
+    /// also when the tree no longer holds every change since `version`, and for a version of another tree.
+    bool HasChangedIn(const Mathematics::WorldPosition& anchor, const Mathematics::AABB& box, uint64 version) const;
 
     // ---- Bringing the tree current (main thread, between frames) --------
 
@@ -107,78 +102,83 @@ public:
     };
 
     /// Starts the work that brings the tree current with `world`, never waits, and reports Ready when
-    /// the tree answers for `world` now, else Updating. A refit that moves an entity into a sector it has
-    /// no replica in, or across the oversize limit, is followed by a reconcile before Ready.
+    /// the tree answers for `world` now, else Updating. A written transform, box or render layer changes
+    /// only its own leaves. A change in the number of renderables, or a renderable that the tree does not
+    /// hold, makes the work reconcile every renderable; other structural changes cost what a write costs.
+    /// A request that finds no change rebuilds one sector whose tree cost stayed over its bound, if one
+    /// did, and reports Updating while that work runs on the job system.
     Readiness RequestCurrent(GameEngine::ECS::World& world);
 
-    /// Finishes the last request without looking for new changes: Updating
-    /// while its work is in flight (or while the reconcile that follows a
-    /// sector crossing runs), Ready once the tree answers for that request's
-    /// snapshot. For a caller resolving a query it deferred until the work it
-    /// waited for is done; calling RequestCurrent instead would start new work
-    /// whenever anything kept moving, and the query would never resolve.
+    /// Finishes the last request, or makes the first one, and looks for no new changes: Updating while its work (or
+    /// the reconcile after a failed refit) runs, Ready once the tree answers for its snapshot. For a deferred query:
+    /// RequestCurrent would start new work while anything moves, and the query would never resolve.
     Readiness CheckRequest(GameEngine::ECS::World& world);
+
+    /// World::GetGlobalSystemVersion as the last request read the world. When the tree is ready it answers for every
+    /// write up to this version.
+    uint64 SnapshotVersion() const;
 
     /// RequestCurrent, then joins its work until the tree is ready: runs it on
     /// the calling thread when no worker has started it, else waits for it.
     /// For callers that need an answer inside the same call (placement and
-    /// drape tools); blocks only when something changed since the last
-    /// request.
+    /// drape tools); blocks when something changed since the last request, or
+    /// for one cost rebuild that a request with no change runs.
     void WaitCurrent(GameEngine::ECS::World& world);
+
+    /// Gives the tree the box of an entity that has no LocalBounds because its model still loads: the size of its mesh,
+    /// recorded when the model was last in memory. Only this tree and its rays know the box: to every reader of
+    /// LocalBounds the entity has none until its model binds. The next request puts the box in the tree.
+    void SetRecordedBounds(const GameEngine::ECS::World& world, GameEngine::ECS::EntityHandle entity,
+                           const Mathematics::BoundingBox& box);
+    void DropRecordedBounds(GameEngine::ECS::EntityHandle entity);
+
+    /// What a ray tests `entity` by: its LocalBounds, else its recorded box, else null for the default 1 m box.
+    /// Valid until the next SetRecordedBounds or structural change.
+    const Components::LocalBounds* RayBounds(const GameEngine::ECS::World& world,
+                                             GameEngine::ECS::EntityHandle entity) const;
 
     // ---- Building blocks (also the test seams) --------------------------
 
-    // NeedsReconcile: a refitted box overlaps a sector where its entity has no replica, or crosses the
-    // limit of 64 sectors. Only a reconcile adds replicas or moves an entity into or out of the
-    // oversize list.
+    // NeedsReconcile: a candidate is not in the tree, or a parallel refit chunk failed, so the tree can
+    // be partly refit; a reconcile makes it whole. A refit moves an entity between sectors, or into or
+    // out of the oversize list, itself.
     struct SyncResult
     {
         bool NeedsReconcile = false;
     };
 
-    // Process-wide default execution policy for SyncEntities: latched once
-    // from GE_TLAS_PARALLEL_REFIT (ON unless "0", the house kill-switch
-    // idiom) at first use, so a mid-run env change cannot split behavior.
-    // RequestCurrent's refit uses it, and so do direct-API callers (tests), letting the whole suite run under either
-    // state via the env var (review A5).
-    static RefitExecution DefaultRefitExecution();
-
-    // Refit of the given candidate entities, reading their components from
-    // `world` now: the same per-leaf refit body RequestCurrent's job runs on
-    // its snapshot. The CachedXfVersion compare remains the correctness
-    // authority: duplicate entries, dead entities, and non-TLAS entities are
-    // all tolerated and skipped (the candidates are deduped internally).
-    // Structural changes stay on the reconcile path.
+    // Refits the given candidates, reading their components from world now, with the body that
+    // RequestCurrent's job runs. The compare of version, box and render layers decides; duplicates and
+    // dead entities are skipped. A renderable that is not in the tree is left out and sets NeedsReconcile;
+    // an empty tree reads no candidate and sets nothing.
     //
-    // S2: under RefitExecution::Parallel the leaf phase forks over a
+    // S2: the leaf phase forks over a
     // JobSystem pool — the world's own if wired (World::GetJobSystem() is
     // authoritative; null = deliberately serial), else `fallbackPool`, a
     // direct-API/bench seam for injecting a pool into an unwired world
     // (SceneTlas itself stays Engine-free). Output is byte-identical to
-    // Serial: chunks are
+    // the serial loop: chunks are
     // contiguous ranges of the deduped candidate array and chunk-local
     // dirty lists merge in chunk-index order, so per-sector dirty order
     // reproduces the serial visit order exactly; the internal-node pass
-    // (RefitDirty) is serial in both modes. Degrades to the serial loop
+    // (RefitDirty) is always serial. Degrades to the serial loop
     // below the auto-serial threshold or without a pool.
     SyncResult SyncEntities(GameEngine::ECS::World& world,
                             std::span<const GameEngine::ECS::EntityHandle> entities,
-                            RefitExecution execution = DefaultRefitExecution(),
                             JobSystem::WorkStealingThreadPool* fallbackPool = nullptr);
 
     // Validation-only scan (debug shadow validator, §5.1): counts leaves
     // whose live WorldTransform.Version differs from CachedXfVersion. After
-    // a complete feed-driven refit this must be zero — a nonzero count means
-    // a producer bumped Version without emitting a feed entry (the
-    // frozen-leaf bug class the feed's kill switch exists for).
+    // a complete refit this must be zero. A nonzero count means a writer bumped
+    // Version without a write grant, so the Changed<WorldTransform> filter that
+    // selects the refit candidates did not see the write.
     uint32 CountStaleLeavesForValidation(GameEngine::ECS::World& world) const;
 
     // Bounded variant of the shadow-validator scan (refit-arc rider S0):
     // visits at most `budget` leaves per call, resuming from the rotating
     // `cursor` so successive firings cover the whole scene round-robin.
-    // The full O(leaves) scan was a ~20-35 ms DebugFast hitch at 110k
-    // leaves on every 256th feed frame; a bounded window keeps the
-    // protection default-on at ~1 ms per firing. The cursor is a sampling
+    // RequestCurrent fires it in debug builds on every 64th request that
+    // finds no moved renderable. The cursor is a sampling
     // heuristic, not an exact bookmark — sector-map iteration order can
     // shift across reconciles, which only reshuffles WHICH window a leaf
     // lands in, never whether it is eventually visited.
@@ -208,16 +208,44 @@ public:
     // reconciles run (SyncFromRecords calls, RequestCurrent's included).
     uint64 GetRefitLeafCountForTesting() const;
     uint64 GetReconcileCountForTesting() const;
+    // Test/diagnostic: sectors rebuilt since construction because their tree cost grew past its bound.
+    uint64 GetCostRebuildCountForTesting() const;
+    // Test seam: the state of one sector. KeptInnerArea is the sum that the cost bound reads, and
+    // WalkedInnerArea a fresh sum over the inner nodes that the sector's root reaches.
+    struct SectorForTesting
+    {
+        bool    Present = false;  // the sector is in the map, a kept empty sector included
+        uint64  Rows = 0u;
+        uint64  LeafCapacity = 0u;
+        float64 KeptInnerArea = 0.0;
+        float64 WalkedInnerArea = 0.0;
+    };
+    SectorForTesting GetSectorForTesting(const Mathematics::Vector3Int& sector) const;
+    // Test/diagnostic: records that the reconcile body routed into sectors since construction.
+    uint64 GetRoutedRecordCountForTesting() const;
+    // Test seam: records that RequestCurrent gathered from the world for a reconcile since
+    // construction. Main thread only.
+    uint64 GetGatheredRecordCountForTesting() const;
     // Test/diagnostic: leaves in every sector (an entity has one per sector
     // replica, so this can exceed InstanceCount).
     uint64 GetLeafCountForTesting() const;
+    // Test seam: the recorded boxes that the tree holds, and the changes of them that the next request reads.
+    // Main thread only.
+    struct RecordedBoundsForTesting
+    {
+        std::size_t Boxes = 0;
+        std::size_t WaitingChanges = 0;
+    };
+    RecordedBoundsForTesting GetRecordedBoundsForTesting() const;
     // Test seam: whether RequestCurrent's work is still running.
     bool IsWorkInFlightForTesting() const;
     // Test seam: RequestCurrent calls since construction, its own retries and WaitCurrent's
     // included. Main thread only.
     uint64 GetRequestCountForTesting() const;
-    // Test seam: how many sectors the calling thread's last ray traversal tested.
+    // Test seams: how many sectors, and how many sector tree nodes, the calling thread's last ray
+    // traversal tested.
     uint32 GetSectorsVisitedByLastRayForTesting() const;
+    uint32 GetNodesVisitedByLastRayForTesting() const;
 
     // Test/diagnostic: number of SyncEntities calls that actually forked.
     // Lets tests assert the poll lane, overflow frames, and below-threshold
@@ -230,15 +258,22 @@ public:
     void SnapshotTreeForTesting(std::vector<uint8>& out) const;
 
 private:
+    friend struct SceneTlasTestAccess;
+    friend class SceneTlasReader;
+
     // The refit core shared by SyncEntities and RequestCurrent's job: the
     // caller holds the unique lock and has filled the impl's candidate and
     // resolved-component scratch in matching order. A non-null pool forks
     // the leaf phase.
     SyncResult RefitResolvedCandidates(JobSystem::WorkStealingThreadPool* pool);
+    // Only the initial request can start an idle cost rebuild. A retry checks the work just
+    // joined or the refit just run inline.
+    Readiness Request(GameEngine::ECS::World& world, bool initialRequest);
     // RequestCurrent's refit job: the refit core over the kick's snapshot.
     void RefitFromSnapshot();
     // The work RequestCurrent chose: the reconcile from the gathered records,
-    // or the refit from the moved renderables' snapshot.
+    // the refit from the moved renderables' snapshot, or the cost rebuild of a
+    // request that found no change.
     void RunRequestedWork();
     // Publishes RunRequestedWork as a pool task that later requests poll.
     // False without a pool, or when the pool is shutting down and refuses
@@ -248,7 +283,7 @@ private:
     // calling thread when no worker has started it, else waits for it.
     void JoinRequestedWork();
 
-    // Defined in Source/TlasInternal.h. Public free functions (Detail::*)
+    // Defined in Source/SceneTlas/TlasInternal.h. Public free functions (Detail::*)
     // operate on it. The unique_ptr is destroyed in SceneTlas.cpp where
     // SceneTlasImpl is complete.
     std::unique_ptr<Internal::SceneTlasImpl> m_Impl;

@@ -44,7 +44,7 @@ void PrintTo(const ControlLayout& control, std::ostream* stream)
     *stream << control.Name;
 }
 
-const std::array<ControlLayout, 51> kControlLayouts = {{
+const std::array<ControlLayout, 55> kControlLayouts = {{
     {"ConfirmActionModal",
      "UI/controls/ConfirmActionModal/ConfirmActionModal.uxml",
      {"confirm-action-window", "confirm-action-title", "confirm-action-scroll", "confirm-action-content",
@@ -70,6 +70,9 @@ const std::array<ControlLayout, 51> kControlLayouts = {{
      {"play-entry-title", "play-entry-message", "play-entry-activity", "play-entry-progress",
       "play-entry-button"}},
     {"TransientNotice", "UI/controls/TransientNotice/TransientNotice.uxml", {"TransientNoticeText"}},
+    {"SlowFrameNavigator",
+     "UI/panels/CpuProfiler/SlowFrameNavigator.uxml",
+     {"slow-frame-previous", "slow-frame-position", "slow-frame-next"}},
     {"LogPanel",
      "UI/panels/LogPanel/LogPanel.uxml",
      {"LogFilterError", "LogFilterWarning", "LogFilterInfo", "LogFilterDebug", "LogChannels", "LogClear",
@@ -82,6 +85,14 @@ const std::array<ControlLayout, 51> kControlLayouts = {{
     {"CameraCustomAspectModal",
      "UI/controls/CameraCustomAspectModal/CameraCustomAspectModal.uxml",
      {"camera-aspect-width", "camera-aspect-height", "camera-aspect-cancel", "camera-aspect-apply"}},
+    {"ShortcutConflictModal",
+     "UI/controls/SettingsDialogs/ShortcutConflictModal.uxml",
+     {"shortcut-conflict-title", "shortcut-conflict-message", "shortcut-conflict-cancel", "shortcut-conflict-swap",
+      "shortcut-conflict-add", "shortcut-conflict-reassign"}},
+    {"SettingsImportModal",
+     "UI/controls/SettingsDialogs/SettingsImportModal.uxml",
+     {"settings-import-groups", "settings-import-cancel", "settings-import-confirm"}},
+    {"SettingsImportRow", "UI/controls/SettingsDialogs/SettingsImportRow.uxml", {}},
     {"PlayModeChangeReviewModal",
      "UI/controls/PlayModeChangeReviewModal/PlayModeChangeReviewModal.uxml",
      {"pmcr-scroll", "pmcr-discard", "pmcr-apply"}},
@@ -157,9 +168,9 @@ const std::array<ControlLayout, 51> kControlLayouts = {{
      "UI/controls/ProjectPicker/ProjectPickerImportView.uxml",
      {"import-project-view", "import-header", "import-title", "import-back", "import-folder-tab", "import-archive-tab",
       "import-git-tab", "import-folder-panel", "import-folder-drop", "import-folder-browse", "import-reference-option",
-      "import-archive-panel", "import-archive-drop", "import-archive-browse", "import-git-panel",
-      "import-git-url-field", "import-git-requirement", "import-destination-row", "import-destination-field",
-      "import-destination-browse", "import-error"}},
+      "import-reference-label", "import-copy-option", "import-archive-panel", "import-archive-drop",
+      "import-archive-browse", "import-git-panel", "import-git-url-field", "import-git-requirement",
+      "import-destination-row", "import-destination-field", "import-destination-browse", "import-error"}},
     {"ProjectPickerNewProjectActions",
      "UI/controls/ProjectPicker/ProjectPickerNewProjectActions.uxml",
      {"new-project-actions", "new-project-cancel", "create-project-button"}},
@@ -327,7 +338,7 @@ TEST(LoadControlLayoutCache, AnEditedFileLoadsItsNewTextAfterItsAssetEvent)
         const std::array<std::string_view, 1> editIds = {id};
         std::ofstream(layout, std::ios::binary) << "<UIElement><Label id=\"" << id << "\" text=\"Edit\"/></UIElement>";
         engine.GetAssetManager().GetEventDispatcher().DispatchEvent(
-            AssetEvent(edit, GUID::Null(), AssetType::UILayout, layout.string()));
+            AssetEvent(edit, GUID::Null(), AssetType::UILayout, layout));
         EXPECT_NE(Editor::ControlLayoutLoader::Load(layoutPath.c_str(), editIds), nullptr) << static_cast<int>(edit);
     }
     std::error_code ignored;
@@ -351,7 +362,7 @@ TEST(LoadControlLayoutCache, AnEditAfterTheDispatcherDropsItsCallbacksLoadsTheNe
     dispatcher.Clear();
     ASSERT_NE(Editor::ControlLayoutLoader::Load(layoutPath.c_str(), kFirstIds), nullptr);
     std::ofstream(layout, std::ios::binary) << R"(<UIElement><Label id="edit-text" text="Edit"/></UIElement>)";
-    dispatcher.DispatchEvent(AssetEvent(AssetEventType::AssetModified, GUID::Null(), AssetType::UILayout, layout.string()));
+    dispatcher.DispatchEvent(AssetEvent(AssetEventType::AssetModified, GUID::Null(), AssetType::UILayout, layout));
     EXPECT_NE(Editor::ControlLayoutLoader::Load(layoutPath.c_str(), kEditIds), nullptr);
     std::error_code ignored;
     std::filesystem::remove_all(folder, ignored);
@@ -371,7 +382,7 @@ TEST(LoadControlLayoutCache, AnEditPendingWhenTheDispatcherDropsItsCallbacksLoad
     ASSERT_NE(Editor::ControlLayoutLoader::Load(layoutPath.c_str(), kFirstIds), nullptr);
 
     std::ofstream(layout, std::ios::binary) << R"(<UIElement><Label id="edit-text" text="Edit"/></UIElement>)";
-    dispatcher.DispatchEvent(AssetEvent(AssetEventType::AssetModified, GUID::Null(), AssetType::UILayout, layout.string()));
+    dispatcher.DispatchEvent(AssetEvent(AssetEventType::AssetModified, GUID::Null(), AssetType::UILayout, layout));
     dispatcher.Clear();
     EXPECT_NE(Editor::ControlLayoutLoader::Load(layoutPath.c_str(), kEditIds), nullptr);
     std::error_code ignored;

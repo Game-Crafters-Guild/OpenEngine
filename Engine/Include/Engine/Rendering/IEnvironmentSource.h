@@ -151,6 +151,11 @@ class IEnvironmentSource
     // The per-point scale of the sky light on a spherical planet. The default is no scale.
     virtual EnvironmentSkyLightScale SkyLightScale() const { return {}; }
 
+    /// Publishes a finished bake: every reader binds its cubes from now on. Call it only before the app frame's draws
+    /// are emitted (see RenderServices::AreWorldDrawListsBuilt), so all readers of a frame see one environment.
+    /// Without a finished bake it does nothing. A source that bakes whole inside ScheduleBake needs none.
+    virtual void PublishFinishedBake(ImageBasedLightingFeature& /*feature*/) {}
+
     // Schedule the GPU work that fills the feature's capture cube for this frame.
     // Invoked by the IBL generation node only when the digest changed or on first
     // use; the feature then convolves the capture cube into the IBLSet.

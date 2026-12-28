@@ -1,6 +1,6 @@
 // Point and spot lights and their shadows 141 km from the origin, through the production upload nodes, shadow
 // declaration and clustered_lighting.glsl (Shaders/clustered_lighting_probe.comp), against the same scene near
-// the origin. Part of RenderPipelineDeclareTests.
+// the origin; and what the water above a wall takes of the directional lights. Part of RenderPipelineDeclareTests.
 #include "Engine/Rendering/FeatureDeclareContext.h"
 #include "Engine/Rendering/Pipeline/Nodes/EngineNodeTypes.h"
 #include "Engine/Rendering/Pipeline/PipelineFrameResources.h"
@@ -71,8 +71,6 @@ constexpr uint64_t kRingBytesPerFrame = 256 * 1024;
 // The probe's light grid: one tile wider than any screen, one depth slice, one cluster.
 constexpr uint32_t kOneTile = 1u << 16;
 constexpr uint32_t kLightsPerCluster = 64;
-// The adapter's LightUBO: a mat4, five vec4 and two vec4[3], 240 B.
-constexpr size_t kLightUboFloats = 60;
 constexpr const char* kLightingProbe = "clustered_lighting_probe.comp.spv";
 constexpr const char* kViewDepthProbe = "view_depth_probe.comp.spv";
 
@@ -204,10 +202,10 @@ struct ProbeRun
 
 // Dispatches the probe `shader` over `samples` with the view parameters and the light buffer the production
 // nodes wrote for `camera` and `lights`, and with `passCamera` as the camera that draws the pass (Cam). Every
-// light sits in the one cluster.
+// light sits in the one cluster. `lightBlock` is the adapter's light block: by default no directional light and no water.
 std::optional<ProbeRun> RunProbe(IDevice& device, const char* shader, const CameraData& camera,
                                  const CameraData& passCamera, const std::vector<ExtractedLight>& lights,
-                                 const std::vector<ProbeSample>& samples)
+                                 const std::vector<ProbeSample>& samples, const ForwardLightUBO& lightBlock = {})
 {
     const std::string spvPath = std::string(ENGINE_TEST_BUILD_DIR) + "/Shaders/" + shader;
     std::ifstream file(spvPath, std::ios::binary);
@@ -272,7 +270,6 @@ std::optional<ProbeRun> RunProbe(IDevice& device, const char* shader, const Came
             for (uint32_t i = 0; i < lightCount; ++i)
                 indices[i] = i;
             const std::array<uint32_t, 4> clusterParams{kOneTile, kOneTile, 1u, kLightsPerCluster};
-            const std::array<float, kLightUboFloats> noDirectionalLight{};
             std::vector<Mathematics::Vector4> zeros(samples.size());
 
             DescriptorSetLayoutDesc layout{};
@@ -291,7 +288,7 @@ std::optional<ProbeRun> RunProbe(IDevice& device, const char* shader, const Came
             const BufferHandle indexBuffer = HostBuffer(device, owned, indices.data(), indices.size() * sizeof(uint32_t));
             const BufferHandle clusterBuffer = HostBuffer(device, owned, clusters.data(), sizeof(clusters));
             const BufferHandle paramsBuffer = HostBuffer(device, owned, clusterParams.data(), sizeof(clusterParams));
-            const BufferHandle lightUbo = HostBuffer(device, owned, noDirectionalLight.data(), sizeof(noDirectionalLight));
+            const BufferHandle lightUbo = HostBuffer(device, owned, &lightBlock, sizeof(lightBlock));
             const BufferHandle cameraUbo = HostBuffer(device, owned, &passCamera, sizeof(CameraData));
             const BufferHandle sampleBuffer =
                 HostBuffer(device, owned, samples.data(), samples.size() * sizeof(ProbeSample));
@@ -303,7 +300,7 @@ std::optional<ProbeRun> RunProbe(IDevice& device, const char* shader, const Came
             device.UpdateBufferBinding(set, 5, cameraUbo, 0, sizeof(CameraData));
             device.UpdateStorageBufferBinding(set, 4, lightBuffer->Buffer, lightBuffer->Offset,
                                               lightBuffer->Size);
-            device.UpdateBufferBinding(set, 6, lightUbo, 0, sizeof(noDirectionalLight));
+            device.UpdateBufferBinding(set, 6, lightUbo, 0, sizeof(lightBlock));
             device.UpdateBufferBinding(set, 7, viewParams->Buffer, viewParams->Offset,
                                        viewParams->Size);
             device.UpdateStorageBufferBinding(set, 10, sampleBuffer, 0, samples.size() * sizeof(ProbeSample));
@@ -702,5 +699,88 @@ TEST(LocalLightRelativeFrame, AFarPointShadowCullsItsFacesAndMeasuresItsCoverage
         RecordProperty("farCoverageRelativeError", std::to_string(std::abs(coverage - nearCoverage) / nearCoverage));
         EXPECT_EQ(info.faceMask, nearMask);
         EXPECT_NEAR(coverage, nearCoverage, 1e-3f * nearCoverage);
+    }
+}
+
+namespace
+{
+// The wall of the scene under a sea whose surface stands at kSeaY: 9.5 to 11.5 m of water over its points.
+constexpr float kSeaY = 12.0f;
+const Vector3 kSeaAttenuation{0.30f, 0.05f, 0.03f};
+// The directions toward the sun and toward a second directional light; both light the wall, which faces -Z.
+const Vector3 kTowardSun{0.0f, 0.5f, -0.8660254f};
+const Vector3 kTowardSecond{0.6f, 0.8f, 0.0f};
+
+ForwardLightUBO DirectionalBlock(bool sun, bool second, bool water)
+{
+    ForwardLightUBO block{};
+    const Vector3 towardSecond = (kTowardSecond + Vector3{0.0f, 0.0f, -0.5f}).Normalize();
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        block.uLightDirWorld[axis] = -kTowardSun[axis];
+        block.uLightColorWorld[axis] = 1.0f;
+        block.uSecondaryDirs[0][axis] = -towardSecond[axis];
+        block.uSecondaryColors[0][axis] = 2.0f;
+    }
+    block.uLightDirWorld[3] = sun ? 3.0f : 0.0f;
+    block.uSecondaryCount[0] = second ? 1.0f : 0.0f;
+    if (water)
+        block.uWaterLight = Mathematics::Vector4(kSeaAttenuation, kSeaY);
+    return block;
+}
+
+// The share of a directional light left at world height `y` under the sea: Snell's way through the water above.
+double SunShareAt(double y, double towardLightUp, float attenuation)
+{
+    const double sine = std::sqrt(1.0 - towardLightUp * towardLightUp) / 1.333;
+    return std::exp(-attenuation * (kSeaY - y) / std::sqrt(1.0 - sine * sine));
+}
+} // namespace
+
+// The water over a wall takes its share of every directional light, by the depth of each point and per channel, far
+// from the origin as near it. A lamp beside the wall lost nothing at the surface: it lights the wall to the bit.
+TEST(ClusteredWaterLight, TheWaterFiltersTheDirectionalLightsAndLeavesTheLamps)
+{
+    IDevice* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    for (const WorldPosition& base : {kNearBase, kFarBase})
+    {
+        const CameraData camera = CameraAt(base + kEye);
+        const std::vector<WorldPosition> points = WallPoints(base);
+        const std::vector<ProbeSample> samples = ProbeSamples(points);
+        const auto light = [&](const std::vector<ExtractedLight>& lamps, const ForwardLightUBO& block)
+        { return RunProbe(*device, kLightingProbe, camera, camera, lamps, samples, block); };
+
+        const double secondUp = (kTowardSecond + Vector3{0.0f, 0.0f, -0.5f}).Normalize().y;
+        for (const bool sun : {true, false})
+        {
+            SCOPED_TRACE(::testing::Message() << (sun ? "the sun" : "the second light") << " at x = " << base.X);
+            // The light list holds a lamp of no intensity: the probe binds no empty buffer.
+            std::vector<ExtractedLight> dark = SceneLights(base, 0);
+            for (ExtractedLight& lamp : dark)
+                lamp.intensity = 0.0f;
+            const auto dry = light(dark, DirectionalBlock(sun, !sun, false));
+            const auto wet = light(dark, DirectionalBlock(sun, !sun, true));
+            ASSERT_TRUE(dry.has_value() && wet.has_value());
+            for (size_t i = 0; i < points.size(); ++i)
+            {
+                for (int channel = 0; channel < 3; ++channel)
+                {
+                    ASSERT_GT(dry->Results[i][channel], 0.0f) << "the light reaches the dry wall";
+                    const double expected =
+                        SunShareAt(points[i].Y, sun ? kTowardSun.y : secondUp, kSeaAttenuation[channel]);
+                    EXPECT_NEAR(wet->Results[i][channel] / dry->Results[i][channel], expected, 2.0e-3 * expected)
+                        << "point " << i << ", channel " << channel;
+                }
+            }
+        }
+
+        const auto dryLamps = light(SceneLights(base, 0), DirectionalBlock(false, false, false));
+        const auto wetLamps = light(SceneLights(base, 0), DirectionalBlock(false, false, true));
+        ASSERT_TRUE(dryLamps.has_value() && wetLamps.has_value());
+        for (size_t i = 0; i < points.size(); ++i)
+            for (int channel = 0; channel < 3; ++channel)
+                EXPECT_EQ(wetLamps->Results[i][channel], dryLamps->Results[i][channel]) << "a lamp loses no light";
     }
 }

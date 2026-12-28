@@ -2,6 +2,7 @@
 
 #include "AgentSessionState.h"
 #include "Providers/ApiKeyStore.h"
+#include "SetupJobs.h"
 
 #include "Logger/Logger.h"
 #include "Types/StringUtils.h"
@@ -113,7 +114,8 @@ void AiAssistantApiKeyRow::ShowSaved(bool saved)
 // Paste inserts the clipboard as it is, so the spaces and line breaks around the key are removed.
 void AiAssistantApiKeyRow::Save()
 {
-    if (m_Writing != Writing::None)
+    // No write starts while one is unfinished, of this row or of any page (Enter reaches Save too).
+    if (!WritesIdle())
         return;
     const std::string_view key = TrimWhitespaceView(m_Field->GetValue());
     if (HasHiddenCharacter(key))
@@ -136,21 +138,40 @@ void AiAssistantApiKeyRow::Save()
         return;
     }
     KeyWrite write = [keys = AgentSessionState::Get().ApiKeys(), value = std::string(key)] {
-        return keys.Save(value);
+        const Platform::SecretStoreStatus status = keys.Save(value);
+        AgentSessionState::Get().ForgetApiKeyCheck();
+        return status;
     };
     m_Field->SetValue("");
     m_Writing = Writing::Save;
-    SyncButtons();
     m_RunWrite(std::move(write));
+    SyncButtons();
 }
 
 void AiAssistantApiKeyRow::Remove()
 {
-    if (m_Writing != Writing::None)
+    if (!WritesIdle())
         return;
     m_Writing = Writing::Remove;
+    m_RunWrite([keys = AgentSessionState::Get().ApiKeys()] {
+        const Platform::SecretStoreStatus status = keys.Remove();
+        AgentSessionState::Get().ForgetApiKeyCheck();
+        return status;
+    });
     SyncButtons();
-    m_RunWrite([keys = AgentSessionState::Get().ApiKeys()] { return keys.Remove(); });
+}
+
+// The package count ends when the write returns; the row's own write ends when the page hands its
+// result over, which can come a refresh later.
+bool AiAssistantApiKeyRow::WritesIdle() const
+{
+    return m_Writing == Writing::None && SetupJobs::UnfinishedKeyWrites() == 0;
+}
+
+void AiAssistantApiKeyRow::FollowKeyWrites()
+{
+    if ((SetupJobs::UnfinishedKeyWrites() == 0) != m_WritesIdle)
+        SyncButtons();
 }
 
 void AiAssistantApiKeyRow::ShowWriteResult(Platform::SecretStoreStatus status)
@@ -192,7 +213,8 @@ void AiAssistantApiKeyRow::SyncButtons()
 {
     const bool hasStore = !m_StoreName.empty();
     const bool empty = m_Field->GetValue().empty();
-    const bool idle = m_Writing == Writing::None;
+    m_WritesIdle = SetupJobs::UnfinishedKeyWrites() == 0;
+    const bool idle = WritesIdle();
     m_Save->SetEnabled(hasStore && idle && !empty);
     m_Remove->SetEnabled(hasStore && idle && m_Saved);
     m_Field->SetPlaceholder(!hasStore ? "" : m_Saved ? kSavedPlaceholder : kEmptyPlaceholder);

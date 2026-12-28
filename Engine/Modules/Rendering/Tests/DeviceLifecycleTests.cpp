@@ -1,4 +1,5 @@
-// The two ways a device ends, each measured for retention.
+// The two ways a device ends, each measured for retention, and each checked to wait for the threads that
+// were created during the device's lifetime.
 //
 // Repeated headless device create/destroy cycles must not grow the process: test
 // harnesses across the tree build one IDevice per fixture, so anything a cycle
@@ -12,18 +13,25 @@
 // back when the device is destroyed. The thresholds below are set under one
 // device's worth so a single retained device fails either test.
 
+#include "Logger/Logger.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
+#include "LogCapture.h"
 #include "ScopedEnvVar.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
+#include <initializer_list>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(_WIN32)
@@ -311,3 +319,168 @@ TEST(DeviceLifecycle, RepeatedRebuildsDoNotGrowProcess)
 
     dev->Shutdown();
 }
+
+#if defined(_WIN32)
+
+// Both ways a device ends wait for the threads that were created during its lifetime: a graphics driver creates
+// threads while it creates a device, and on a loaded machine such a thread can first run seconds later. A
+// thread that this test creates suspended stands in for it.
+namespace
+{
+
+using Clock = std::chrono::steady_clock;
+
+// Longer than a headless teardown takes (0.1 s, and over 2 s on a loaded machine), so a teardown that does not wait
+// ends before the release. Under the device's 10 s bound, so a teardown that waits ends after it.
+constexpr std::chrono::seconds kReleaseDelay{5};
+// The forced loss's frame; the stand-in thread is created before it.
+constexpr const char* kLossFrame = "3";
+constexpr int kMaxFramesToRebuild = 32;
+
+DWORD WINAPI DoNothing(LPVOID)
+{
+    return 0;
+}
+
+// Resumes `thread` after kReleaseDelay and stores the time just before the resume.
+void ReleaseLater(HANDLE thread, std::atomic<Clock::rep>& resumedAt)
+{
+    std::this_thread::sleep_for(kReleaseDelay);
+    resumedAt.store(Clock::now().time_since_epoch().count());
+    ::ResumeThread(thread);
+}
+
+// A line of the test's own: a capture that holds it is live.
+constexpr const char* kCaptureLiveLine = "DeviceLifecycle: the log capture is live";
+
+bool LineHoldsEveryPart(const std::string& line, std::initializer_list<std::string> parts)
+{
+    for (const std::string& part : parts)
+    {
+        if (line.find(part) == std::string::npos)
+            return false;
+    }
+    return true;
+}
+
+// True when one line of `lines` holds every part of `parts`.
+bool HasLineWith(const std::vector<std::string>& lines, std::initializer_list<std::string> parts)
+{
+    return std::any_of(lines.begin(), lines.end(),
+                       [parts](const std::string& line) { return LineHoldsEveryPart(line, parts); });
+}
+
+} // namespace
+
+TEST(DeviceLifecycle, ShutdownWaitsForAThreadOfTheDevicesLifetimeThatHasNotRun)
+{
+    auto dev = MakeProbeDevice();
+    if (!dev)
+        GTEST_SKIP() << "no Vulkan device";
+    HANDLE late = ::CreateThread(nullptr, 0, DoNothing, nullptr, CREATE_SUSPENDED, nullptr);
+    ASSERT_NE(late, nullptr);
+    std::atomic<Clock::rep> resumedAt{0};
+    std::thread releaser(ReleaseLater, late, std::ref(resumedAt));
+
+    std::vector<std::string> lines;
+    Clock::rep shutDownAt = 0;
+    {
+        GameEngine::TestLog::ScopedLogCapture capture(&lines, Logger::LogLevel::Info);
+        Logger::Log::Info("{}", kCaptureLiveLine);
+        dev->Shutdown();
+        shutDownAt = Clock::now().time_since_epoch().count();
+        Logger::Log::Flush();
+    }
+
+    releaser.join();
+    ::WaitForSingleObject(late, INFINITE);
+    ::CloseHandle(late);
+    EXPECT_GE(shutDownAt, resumedAt.load()) << "the device was destroyed while a thread of its lifetime had not run";
+    ASSERT_TRUE(HasLineWith(lines, {kCaptureLiveLine})) << "the log capture saw nothing";
+    EXPECT_TRUE(
+        HasLineWith(lines, {"VulkanDevice: waited ", "threads that were created during this device's lifetime"}))
+        << "the teardown did not state that it waited";
+}
+
+// The warning at the bound names the thread that has not run, so that a later crash on that thread can be read
+// against it.
+TEST(DeviceLifecycle, ShutdownWarnsWithTheThreadIdWhenAThreadOfTheDevicesLifetimeHasNotRunAtTheBound)
+{
+    auto dev = MakeProbeDevice();
+    if (!dev)
+        GTEST_SKIP() << "no Vulkan device";
+    DWORD stuckId = 0;
+    HANDLE stuck = ::CreateThread(nullptr, 0, DoNothing, nullptr, CREATE_SUSPENDED, &stuckId);
+    ASSERT_NE(stuck, nullptr);
+
+    std::vector<std::string> lines;
+    {
+        GameEngine::TestLog::ScopedLogCapture capture(&lines, Logger::LogLevel::Info);
+        Logger::Log::Info("{}", kCaptureLiveLine);
+        dev->Shutdown();
+        Logger::Log::Flush();
+    }
+
+    ::ResumeThread(stuck);
+    ::WaitForSingleObject(stuck, INFINITE);
+    ::CloseHandle(stuck);
+    ASSERT_TRUE(HasLineWith(lines, {kCaptureLiveLine})) << "the log capture saw nothing";
+    EXPECT_TRUE(HasLineWith(lines, {"have not run after 10 s", std::to_string(stuckId), "crash in the graphics driver"}))
+        << "the teardown did not warn with the thread that had not run";
+}
+
+TEST(DeviceLifecycle, RebuildWaitsForAThreadOfTheLostDevicesLifetimeThatHasNotRun)
+{
+    // Parsed once, at Initialize — must be set before the device is created.
+    ScopedEnvVar forcedLoss("GE_VK_FORCE_DEVICE_LOST", kLossFrame);
+    auto dev = MakeProbeDevice();
+    if (!dev)
+        GTEST_SKIP() << "no Vulkan device";
+    HANDLE late = ::CreateThread(nullptr, 0, DoNothing, nullptr, CREATE_SUSPENDED, nullptr);
+    ASSERT_NE(late, nullptr);
+    std::atomic<Clock::rep> resumedAt{0};
+    std::thread releaser(ReleaseLater, late, std::ref(resumedAt));
+
+    for (int frame = 0; frame < kMaxFramesToRebuild && dev->GetDeviceRebuildGeneration() == 0; ++frame)
+        RunFrame(*dev);
+    const Clock::rep rebuiltAt = Clock::now().time_since_epoch().count();
+
+    releaser.join();
+    ::WaitForSingleObject(late, INFINITE);
+    ::CloseHandle(late);
+    ASSERT_EQ(dev->GetDeviceRebuildGeneration(), 1ull)
+        << "the injected loss did not complete a rebuild (health " << DeviceHealthToString(dev->GetDeviceHealth())
+        << ") — device recovery must be enabled (GE_DEVICE_RECOVERY unset or non-zero)";
+    EXPECT_GE(rebuiltAt, resumedAt.load()) << "the lost device was destroyed while a thread of its lifetime had not run";
+    dev->Shutdown();
+}
+
+// The rebuilt device's lifetime starts at the rebuild: its teardown waits for a thread created after the rebuild.
+TEST(DeviceLifecycle, ShutdownAfterARebuildWaitsForAThreadOfTheRebuiltDevicesLifetimeThatHasNotRun)
+{
+    // Parsed once, at Initialize — must be set before the device is created.
+    ScopedEnvVar forcedLoss("GE_VK_FORCE_DEVICE_LOST", kLossFrame);
+    auto dev = MakeProbeDevice();
+    if (!dev)
+        GTEST_SKIP() << "no Vulkan device";
+    for (int frame = 0; frame < kMaxFramesToRebuild && dev->GetDeviceRebuildGeneration() == 0; ++frame)
+        RunFrame(*dev);
+    ASSERT_EQ(dev->GetDeviceRebuildGeneration(), 1ull)
+        << "the injected loss did not complete a rebuild (health " << DeviceHealthToString(dev->GetDeviceHealth())
+        << ") — device recovery must be enabled (GE_DEVICE_RECOVERY unset or non-zero)";
+    HANDLE late = ::CreateThread(nullptr, 0, DoNothing, nullptr, CREATE_SUSPENDED, nullptr);
+    ASSERT_NE(late, nullptr);
+    std::atomic<Clock::rep> resumedAt{0};
+    std::thread releaser(ReleaseLater, late, std::ref(resumedAt));
+
+    dev->Shutdown();
+    const Clock::rep shutDownAt = Clock::now().time_since_epoch().count();
+
+    releaser.join();
+    ::WaitForSingleObject(late, INFINITE);
+    ::CloseHandle(late);
+    EXPECT_GE(shutDownAt, resumedAt.load())
+        << "the rebuilt device was destroyed while a thread of its lifetime had not run";
+}
+
+#endif

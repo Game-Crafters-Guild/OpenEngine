@@ -9,9 +9,15 @@
 #include "Core/Engine.h"
 #include "Engine/Rendering/MaterialCompiler.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "FileSystem/FileIdentity.h"
+#include "FileSystem/FileSystem.h"
 #include "Logger/Logger.h"
+#include "SceneView/SceneViewNoticeOverlay.h"
+#include "Types/PathUtils.h"
 
+#include <format>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 
@@ -23,36 +29,77 @@ namespace
 
 bool IsMaterialPath(const std::filesystem::path& path)
 {
-    return GetAssetTypeFromExtension(path.extension().string()) == AssetType::Material;
+    return GetAssetTypeFromExtension(PathToUtf8(path.extension())) == AssetType::Material;
 }
 
-// std::filesystem::rename silently replaces an existing destination (POSIX
-// rename), so a file at the target name — e.g. created externally before an
-// undo — would be destroyed. Refuse instead, mirroring
-// ValidateAssetRename's sibling-collision check; equivalent() keeps
-// case-only renames of the same file working on case-insensitive filesystems.
-bool DestinationOccupied(const std::filesystem::path& from, const std::filesystem::path& to)
+bool IsMove(const std::filesystem::path& from, const std::filesystem::path& to)
 {
-    if (from.empty() || to.empty() || from == to)
+    return from.parent_path() != to.parent_path();
+}
+
+// Tells the user why `from` keeps its name or its folder, and what to do.
+void ShowNotRenamed(const std::filesystem::path& from, const std::filesystem::path& to, std::string_view reasonAndFix)
+{
+    const bool isMove = IsMove(from, to);
+    const char* done = isMove ? "moved" : "renamed";
+    Logger::Log::Error("Assets: '{}' was not {} to '{}', {}", PathToNativeUtf8(from), done, PathToNativeUtf8(to),
+                       reasonAndFix);
+    const std::filesystem::path shownTo = isMove ? to.parent_path().filename() : to.filename();
+    ShowSceneViewNoticeOrDialog(isMove ? "Not moved" : "Not renamed",
+                                std::format("\"{}\" was not {} to \"{}\", {}", PathToUtf8(from.filename()), done,
+                                            PathToUtf8(shownTo), reasonAndFix));
+}
+
+// The fix in the notice is not a rename or a move in the editor: that is an undo step of its own, and the next undo
+// would take it back.
+void ShowTaken(const std::filesystem::path& from, const std::filesystem::path& to, std::string_view taken,
+               std::string_view again)
+{
+    ShowNotRenamed(from, to, std::format("because {}. Use the file manager of your system to move the file or folder "
+                                         "that has it to another folder, then {} again.",
+                                         taken, again));
+}
+
+void ShowNameTaken(const std::filesystem::path& from, const std::filesystem::path& to, std::string_view again)
+{
+    ShowTaken(from, to,
+              IsMove(from, to) ? std::format("the name \"{}\" is taken there", PathToUtf8(to.filename()))
+                               : std::string("that name is taken"),
+              again);
+}
+
+// A file beside its twin is no asset, so that case is refused as a taken name is.
+bool DestinationOccupied(const AssetManager* assets, const std::filesystem::path& from,
+                         const std::filesystem::path& to, std::string_view again)
+{
+    if (FileSystem::RenameWouldReplace(from, to))
+        ShowNameTaken(from, to, again);
+    else if (const AssetPath twin = assets ? assets->GetRegistry().FindUsedTwin(to) : AssetPath();
+             !twin.empty() && !FileSystem::IsSameItem(twin, from))
+        ShowTaken(from, to, std::format("\"{}\" counts as the same name", PathToUtf8(twin.OnDisk().filename())), again);
+    else
         return false;
-    std::error_code ec;
-    if (!std::filesystem::exists(to, ec) || std::filesystem::equivalent(from, to, ec))
-        return false;
-    Logger::Log::Warning("RenameAssetCommand: refusing to rename '{}' to '{}': the destination "
-                         "already exists",
-                         from.string(), to.string());
     return true;
 }
 
-bool MoveOnDisk(const std::filesystem::path& from, const std::filesystem::path& to)
+bool MoveOnDisk(const std::filesystem::path& from, const std::filesystem::path& to, std::string_view again)
 {
-    std::error_code ec;
-    std::filesystem::rename(from, to, ec);
-    if (!ec)
-        return true;
-    Logger::Log::Warning("RenameAssetCommand: failed to rename '{}' to '{}': {}", from.string(), to.string(),
-                         ec.message());
-    return false;
+    const std::error_code ec = FileSystem::RenameToFreeName(from, to);
+    if (ec == std::errc::file_exists)
+        ShowNameTaken(from, to, again);
+    else if (ec)
+        ShowNotRenamed(from, to, std::format("because the system does not {} it ({}). Make sure that no other program "
+                                             "has it open and that you can write to {}, then {} again.",
+                                             IsMove(from, to) ? "move" : "rename", FileSystem::SystemReason(ec),
+                                             IsMove(from, to) ? "the two folders" : "its folder", again));
+    return !ec;
+}
+
+// An item that cannot be looked at counts as there, so the rename fails and names the cause. A link is an item also
+// when its target is missing.
+bool IsThere(const std::filesystem::path& path)
+{
+    return !path.empty() && FileSystem::IsNameTaken(path);
 }
 
 } // namespace
@@ -63,25 +110,49 @@ RenameAssetCommand::RenameAssetCommand(AssetRenamePlan plan,
     : m_Plan(std::move(plan)), m_Assets(assets), m_OnRenamed(std::move(onRenamed))
 {
     std::error_code ec;
-    if (std::filesystem::is_directory(m_Plan.From, ec))
+    if (FileSystem::IsLink(m_Plan.From))
+        m_Name = "Rename Link";
+    else if (std::filesystem::is_directory(m_Plan.From, ec))
         m_Name = "Rename Folder";
 }
 
-void RenameAssetCommand::Do()
+ReplayResult RenameAssetCommand::TryRedo()
 {
-    Apply(m_Plan.From, m_Plan.To, m_Plan.CompanionFrom, m_Plan.CompanionTo);
+    const std::string_view first = IsMove(m_Plan.From, m_Plan.To) ? "move it" : "rename";
+    const std::string_view again = std::exchange(m_HasRun, true) ? "redo" : first;
+    if (m_IsRenamed) // Play Mode's Apply runs Do a second time
+        return ReplayResult::PassedOver;
+    const ReplayResult result = Apply(m_Plan.From, m_Plan.To, m_Plan.CompanionFrom, m_Plan.CompanionTo,
+                                      Direction::Forward, again);
+    m_IsRenamed = result == ReplayResult::Written;
+    return result;
 }
 
-void RenameAssetCommand::Undo()
+ReplayResult RenameAssetCommand::TryUndo()
 {
-    Apply(m_Plan.To, m_Plan.From, m_Plan.CompanionTo, m_Plan.CompanionFrom);
+    if (!m_IsRenamed)
+        return ReplayResult::PassedOver;
+    const ReplayResult result = Apply(m_Plan.To, m_Plan.From, m_Plan.CompanionTo, m_Plan.CompanionFrom,
+                                      Direction::Back, "undo");
+    m_IsRenamed = result != ReplayResult::Written;
+    return result;
 }
 
-void RenameAssetCommand::Apply(const std::filesystem::path& from,
-                                   const std::filesystem::path& to,
-                                   const std::filesystem::path& companionFrom,
-                                   const std::filesystem::path& companionTo)
+ReplayResult RenameAssetCommand::Apply(const std::filesystem::path& from,
+                                       const std::filesystem::path& to,
+                                       const std::filesystem::path& companionFrom,
+                                       const std::filesystem::path& companionTo,
+                                       Direction direction,
+                                       std::string_view again)
 {
+    if (!IsThere(from))
+    {
+        Logger::Log::Warning("Assets: '{}' is not there, so it does not get the name '{}'.", PathToNativeUtf8(from),
+                             PathToNativeUtf8(to));
+        return ReplayResult::PassedOver;
+    }
+    const bool hasCompanion = IsThere(companionFrom);
+
     // Shader-error entries are keyed by the registry's canonical absolute path,
     // which a plan path from the browser need not match (it can be
     // project-relative). Resolved before the rename — afterwards the registry
@@ -90,71 +161,87 @@ void RenameAssetCommand::Apply(const std::filesystem::path& from,
     const std::filesystem::path companionFromRegistryPath =
         ResolveRegistryAssetPath(m_Assets, companionFrom);
 
-    // Pre-flight both destinations before renaming either: refusing only the
-    // companion's rename after the primary's succeeded would half-apply the
-    // pair — a renamed shader whose material still sits at the old stem with a
-    // broken surfaceShader reference.
-    if (DestinationOccupied(from, to) || DestinationOccupied(companionFrom, companionTo))
-        return;
+    // The pair is renamed whole or not at all: a renamed shader whose material
+    // still sits at the old stem has a broken surfaceShader reference. So both
+    // names are looked at before the shader moves.
+    if (DestinationOccupied(m_Assets, from, to, again))
+        return ReplayResult::Refused;
+    if (hasCompanion && DestinationOccupied(m_Assets, companionFrom, companionTo, again))
+        return ReplayResult::Refused;
+    if (!RenameOne(from, to, again))
+        return ReplayResult::Refused;
+    const bool isCompanionRenamed = hasCompanion && RenameOne(companionFrom, companionTo, again);
+    if (hasCompanion && !isCompanionRenamed && RenameOne(to, from, again))
+        return ReplayResult::Refused;
 
-    if (!RenameOne(from, to))
-        return;
     std::error_code ec;
     if (std::filesystem::is_directory(to, ec))
     {
         if (m_OnRenamed)
             m_OnRenamed(to);
-        return;
+        return ReplayResult::Written;
     }
     PurgeShaderErrors(fromRegistryPath);
 
-    if (IsMaterialPath(to) && RewriteMaterialName(to, from.stem().string(), to.stem().string()))
+    const auto renameMaterial = [&from, &to]
+    { return RewriteMaterialName(to, PathToUtf8(from.stem()), PathToUtf8(to.stem())); };
+    if (IsMaterialPath(to) && RewriteMaterial(to, m_MaterialChange, direction, renameMaterial))
         ReloadMaterial(to);
 
-    if (!companionFrom.empty() && RenameOne(companionFrom, companionTo))
+    if (isCompanionRenamed)
     {
         PurgeShaderErrors(companionFromRegistryPath);
-        const bool referenceRewritten =
-            RewriteMaterialShaderReferences(companionTo, from.filename().string(), to.filename().string());
-        const bool nameRewritten =
-            RewriteMaterialName(companionTo, companionFrom.stem().string(), companionTo.stem().string());
-        if (referenceRewritten || nameRewritten)
+        if (FileSystem::IsLink(companionTo) && !FileSystem::IsLink(to))
+            Logger::Log::Warning("'{}' is a link, so its material was not changed and still names the shader '{}'. "
+                                 "Select the renamed shader in the material.",
+                                 PathToNativeUtf8(companionTo), PathToUtf8(from.filename()));
+        const auto renameCompanion = [&]
+        {
+            const bool referenceRewritten =
+                RewriteMaterialShaderReferences(companionTo, PathToUtf8(from.filename()), PathToUtf8(to.filename()));
+            const bool nameRewritten =
+                RewriteMaterialName(companionTo, PathToUtf8(companionFrom.stem()), PathToUtf8(companionTo.stem()));
+            return referenceRewritten || nameRewritten;
+        };
+        if (RewriteMaterial(companionTo, m_CompanionChange, direction, renameCompanion))
             ReloadMaterial(companionTo);
     }
 
     if (m_OnRenamed)
         m_OnRenamed(to);
+    return ReplayResult::Written;
 }
 
-bool RenameAssetCommand::RenameOne(const std::filesystem::path& from, const std::filesystem::path& to)
+bool RenameAssetCommand::RewriteMaterial(const std::filesystem::path& material, SourceFileChange& change,
+                                         Direction direction, const std::function<bool()>& rewrite)
 {
-    if (from.empty() || to.empty() || from == to)
-        return false;
+    if (direction == Direction::Forward)
+        return change.Record(material, rewrite);
+    // A link can take the place of the material after the rename. The bytes behind it belong to another material.
+    return (!FileSystem::IsLink(material) && change.Undo(material)) || rewrite();
+}
 
-    // Re-checked here (Apply pre-flighted both pair members) so a destination
-    // that appeared between pre-flight and rename is still refused.
-    if (DestinationOccupied(from, to))
-        return false;
-
+bool RenameAssetCommand::RenameOne(const std::filesystem::path& from, const std::filesystem::path& to,
+                                   std::string_view again)
+{
     if (!m_Assets)
-        return MoveOnDisk(from, to);
+        return MoveOnDisk(from, to, again);
 
     // Announced before the move, so the watcher's notice of it is this move arriving and is dropped:
     // the call below applies the move, and the report sends its change notice.
     ExpectedAssetWrite move = m_Assets->ExpectWritesUnder(to);
-    if (!MoveOnDisk(from, to))
+    if (!MoveOnDisk(from, to, again))
         return false;
 
     // A folder keeps the GUIDs of the assets under it; a folder with no registered asset has
-    // nothing to rebind.
+    // nothing to rebind. A link without its target has nothing either.
     std::error_code ec;
-    if (!m_Assets->RenameAssetPath(from, to) && !std::filesystem::is_directory(to, ec))
+    if (!m_Assets->RenameAssetPath(from, to) && std::filesystem::is_regular_file(to, ec))
     {
         // Not a registered asset (or it crossed a source root): rebind by path so
         // the new name is at least known to the registry.
-        AssetRegistry& registry = m_Assets->GetRegistry();
-        (void)registry.TryUnregisterAssetByPath(from);
-        (void)registry.RegisterAsset(to);
+        (void)m_Assets->GetRegistry().TryUnregisterAssetByPath(from);
+        (void)m_Assets->RegisterCreatedFile(to);
     }
     move.Report(to);
     return true;

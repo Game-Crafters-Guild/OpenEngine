@@ -74,21 +74,28 @@ struct MaterialBuildContext
     std::vector<std::filesystem::path> IncludeDirs;
 };
 
+// The deepest of `context`'s AssetSourceRoots that holds `file`, or null when none holds it. Sources that share one
+// root spelling tie, and the one listed first wins. The root match ignores case. `pathUnderRoot`, when given, gets the
+// path of `file` under that root.
+const MaterialBuildContext::AssetSourceRoot* FindDeepestAssetSource(const std::filesystem::path& file,
+                                                                    const MaterialBuildContext& context,
+                                                                    std::string* pathUnderRoot = nullptr);
+
 // The material at `materialPath` in the asset system's derived-identity spelling,
 // "<alias>/<path under the root>", taken from the deepest of `context`'s AssetSourceRoots that
 // holds it. Sources sharing one root spelling tie and the one listed first wins; AssetSourceRoots
 // lists sources in mount priority order, so a Player development run that mounts the project and
 // the editor at one folder names it "project", as the cook does. Moving the tree keeps the
 // identity; a project material and a package material with the same relative path get two.
-// The root match ignores case, so a case-folded path from the asset registry matches the root on
-// disk. The path under the root keeps the spelling of `materialPath`.
+// The root match ignores case, so a path in other letters than the root still matches. The path under the root
+// keeps the spelling of `materialPath`.
 // Empty when no mounted source holds the material (a synthetic stand-in path).
 std::filesystem::path MaterialSourceIdentity(const std::filesystem::path& materialPath,
                                              const MaterialBuildContext& context);
 
 // MaterialSourceIdentity in the asset registry's identity form (AssetPaths::NormalizeForRegistryKey:
-// NFC and Unicode case folding). The registry gives a case-folded path on a case-insensitive file system and a
-// cook gives the on-disk spelling; both give this one key. Empty when no mounted source holds the material.
+// NFC and Unicode case folding), so each spelling of one path gives one key. Empty when no mounted source holds
+// the material.
 std::string MaterialSourceIdentityKey(const std::filesystem::path& materialPath, const MaterialBuildContext& context);
 
 // A shader source file the build reads, named the same wherever the trees sit: "engine/<path under

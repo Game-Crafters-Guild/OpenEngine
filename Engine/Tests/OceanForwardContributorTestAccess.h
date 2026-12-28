@@ -1,6 +1,7 @@
 #pragma once
 
-// Test-only seam onto the per-view draw scratch and the fallback cascade of OceanForwardContributor.
+// Test-only seam onto the surface gate, the per-view draw scratch and the fallback cascade of
+// OceanForwardContributor.
 // Friended by OceanForwardContributor.
 
 #include "Ocean/OceanForwardContributor.h"
@@ -18,6 +19,11 @@ struct OceanForwardContributorTestAccess
     static bool HasScratch(const OceanForwardContributor& contributor, Rendering::ViewId view)
     {
         return contributor.m_Scratch.Contains(view);
+    }
+    // True when the surface draws into the view: the gates of a surface build that hold without a frame.
+    static bool DrawsSurfaceInto(const OceanForwardContributor& contributor, Rendering::ViewId view)
+    {
+        return contributor.DrawsSurfaceInto(view);
     }
     // Makes the fallback cascade pair as a surface build does and returns its texture; invalid on failure.
     static Rendering::TextureHandle MakeFallbackCascade(OceanForwardContributor& contributor, Rendering::IDevice& device)

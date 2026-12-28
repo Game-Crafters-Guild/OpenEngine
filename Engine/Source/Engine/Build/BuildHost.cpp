@@ -1,5 +1,9 @@
 #include "Engine/Build/BuildHost.h"
 
+#include "Core/ApplicationPaths.h"
+
+#include <utility>
+
 namespace GameEngine {
 
 BuildHost CurrentBuildHost()
@@ -27,11 +31,21 @@ bool BuildHostCompilesTarget(BuildHost host, std::string_view platformName)
     return false;
 }
 
+std::string FileSafeGameName(std::string_view gameName)
+{
+    // The sanitizer keeps leading dots, so they go first: ".con" must reach its device check as "con".
+    const std::size_t start = gameName.find_first_not_of(". ");
+    if (start == std::string_view::npos)
+        return "Game";
+    return ApplicationPaths::SanitizeForFolderName(gameName.substr(start));
+}
+
 ExecutableFiles TargetExecutableFiles(std::string_view platformName, std::string_view baseName)
 {
+    std::string name = FileSafeGameName(baseName);
     if (platformName == "Windows")
-        return {std::string(baseName) + ".exe", std::string(baseName) + ".pdb"};
-    return {std::string(baseName), {}};
+        return {name + ".exe", name + ".pdb"};
+    return {std::move(name), {}};
 }
 
 std::string_view UnsupportedBuildTargetMessage(BuildHost host)

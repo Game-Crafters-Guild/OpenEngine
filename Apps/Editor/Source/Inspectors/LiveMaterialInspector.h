@@ -20,7 +20,8 @@ class UndoRedoService;
 
 /// A built material inspector, known by its material. BuildMaterialInspectorUI adds one, hidden, to
 /// the inspector it builds; it is listed under its material for as long as that build lives. Undo
-/// and redo of a material step rebuild every listed inspector of the material.
+/// and redo of a material step rebuild every listed inspector of the material, and an edit rebuilds the
+/// one that it was made in, or every one when that is gone (a color pick).
 class LiveMaterialInspector final : public UIElement
 {
   public:
@@ -43,9 +44,12 @@ class LiveMaterialInspector final : public UIElement
     LiveMaterialInspector(const LiveMaterialInspector&) = delete;
     LiveMaterialInspector& operator=(const LiveMaterialInspector&) = delete;
 
-    /// Posts the rebuild of every listed inspector of `material`. UI thread: an
-    /// inspector destroyed before the post is drained is skipped.
-    static void RebuildAll(const MaterialAsset* material);
+    /// Posts the rebuild of the listed inspector `only` for `material`, or of every listed inspector of
+    /// `material` when `only` is null. Each keeps what it was built with, such as its undo service. UI
+    /// thread: an inspector destroyed before the post is drained is skipped.
+    static void RebuildAll(MaterialAsset* material, const UIElement* only = nullptr);
+    /// The undo service that the listed inspector `inspector` was built with, or null.
+    static Editor::UndoRedoService* UndoOf(const UIElement* inspector);
 
   private:
     MaterialAsset* m_Material = nullptr;

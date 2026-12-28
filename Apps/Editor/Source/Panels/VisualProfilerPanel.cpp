@@ -432,7 +432,7 @@ void VisualProfilerPanel::ConfigureProfilerTable()
     m_Table->SetSortIndicator(KeyForMode(m_Mode), SortDirection::Descending);
 
     // Selection highlight + keyboard: stable name-hash ids keep the selection across
-    // re-sort / scrub. Up/Down navigates; Ctrl/Cmd+C copies the row as TSV.
+    // re-sort / scrub. Ctrl/Cmd+C copies the row as TSV.
     ListView& body = m_Table->Body();
     body.SetSelectionModel(&m_PassSelection);
     body.SetFocusable(true);
@@ -453,22 +453,7 @@ void VisualProfilerPanel::ConfigureProfilerTable()
                     platform->SetClipboardText(text.c_str());
             }
             e.Stop();
-            return;
         }
-
-        if (e.Mods != 0 || (e.Key != Input::kKeyCode_Up && e.Key != Input::kKeyCode_Down))
-            return;
-        ListView& b = m_Table->Body();
-        const int count = b.GetItemCount();
-        if (count <= 0)
-            return;
-        int index = b.GetSelectedIndex();
-        if (index < 0)
-            index = 0;
-        index += (e.Key == Input::kKeyCode_Up) ? -1 : 1;
-        index = std::clamp(index, 0, count - 1);
-        b.SetSelectedIndexKeyboard(index, /*extendRange*/ false, /*scrollIntoView*/ true);
-        e.Stop();
     });
 }
 

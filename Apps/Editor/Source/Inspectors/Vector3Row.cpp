@@ -1,5 +1,6 @@
 #include "Inspectors/Vector3Row.h"
 
+#include "Inspectors/InspectorRow.h"
 #include "UI/ResolvedStyle.h"
 
 #include <algorithm>
@@ -44,6 +45,8 @@ void Vector3Row::OnPostLayout()
         AddClass("inspector-row-stacked");
     else
         RemoveClass("inspector-row-stacked");
+    // A stacked caption reads as the label of a wrapped row (InspectorRow).
+    SetInspectorRowWrapped(*this, m_Caption, stacked);
 }
 
 float Vector3Row::CaptionWidthBeside(float rowWidth) const

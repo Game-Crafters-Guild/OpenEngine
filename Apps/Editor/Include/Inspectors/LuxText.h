@@ -10,4 +10,7 @@ namespace GameEngine
 // spaces are non-breaking, so a wrapped sentence never splits a figure or parts it from its unit.
 std::string FormatLux(float lux);
 
+// A luminance as the inspectors show it, with the figures of FormatLux: "5.2 nits", "2 440 nits".
+std::string FormatNits(float nits);
+
 } // namespace GameEngine

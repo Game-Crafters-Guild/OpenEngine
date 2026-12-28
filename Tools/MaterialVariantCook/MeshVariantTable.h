@@ -24,7 +24,10 @@ using Rendering::VertexAttributeFlags;
 // table is a claim about which views a cooked build supports — not a proof. A
 // view that turns on a keyword outside it (ray-traced shadows, say) asks for a
 // variant no cook produced, and the runtime says so by name rather than drawing
-// wrong. Widen the table when the shipped pipeline grows a pass. A desktop cook
+// wrong. Widen the table when the shipped pipeline grows a pass. With the
+// export's world pass reach, a mesh material cooks the reached states in place
+// of this table's world passes, except kForwardColor and kForwardColorIbl
+// (VariantsFor). A desktop cook
 // also adds, for a material the runtime prewarms, every key that prewarm asks
 // for (MaterialPrewarmVariantKeys: the LOD-crossfade tails, the asset preview
 // and the depth heads) under every world pass this table declares, so a view
@@ -64,8 +67,10 @@ constexpr MaterialKeyword kForwardColorIblGtao =
 constexpr MaterialKeyword kForwardColorIblGtaoSssr =
     kForwardColorIblSssr | MaterialKeyword::GTAO;
 constexpr MaterialKeyword kForwardColorIblDdgi = kForwardColorIbl | MaterialKeyword::DDGI;
+constexpr MaterialKeyword kForwardColorIblDdgiNormal = kForwardColorIblDdgi | MaterialKeyword::NormalRoughness;
 constexpr MaterialKeyword kForwardColorIblDdgiSssr = kForwardColorIblSssr | MaterialKeyword::DDGI;
 constexpr MaterialKeyword kForwardColorIblDdgiGtao = kForwardColorIblGtao | MaterialKeyword::DDGI;
+constexpr MaterialKeyword kForwardColorIblDdgiGtaoNormal = kForwardColorIblDdgiGtao | MaterialKeyword::NormalRoughness;
 constexpr MaterialKeyword kForwardColorIblDdgiGtaoSssr = kForwardColorIblGtaoSssr | MaterialKeyword::DDGI;
 // The height fog is evaluated in every surface's own shader, so a view whose height fog is active
 // re-keys its colour pass with the HeightFog keyword, as an AO volume does with GTAO.
@@ -112,6 +117,10 @@ inline const VariantRequest kMeshVariants[] = {
     {"forward-color-ibl-ddgi+tangent", kForwardColorIblDdgi, VertexAttributeFlags::StandardMeshWithTangent},
     {"forward-color-ibl-ddgi+skin", kForwardColorIblDdgi, VertexAttributeFlags::SkinnedMesh},
     {"forward-color-ibl-ddgi+skin+tangent", kForwardColorIblDdgi, VertexAttributeFlags::SkinnedMeshWithTangent},
+    {"forward-color-ibl-ddgi-normal", kForwardColorIblDdgiNormal, VertexAttributeFlags::StandardMesh},
+    {"forward-color-ibl-ddgi-normal+tangent", kForwardColorIblDdgiNormal, VertexAttributeFlags::StandardMeshWithTangent},
+    {"forward-color-ibl-ddgi-normal+skin", kForwardColorIblDdgiNormal, VertexAttributeFlags::SkinnedMesh},
+    {"forward-color-ibl-ddgi-normal+skin+tangent", kForwardColorIblDdgiNormal, VertexAttributeFlags::SkinnedMeshWithTangent},
     {"forward-color-ibl-ddgi-sssr", kForwardColorIblDdgiSssr, VertexAttributeFlags::StandardMesh},
     {"forward-color-ibl-ddgi-sssr+tangent", kForwardColorIblDdgiSssr, VertexAttributeFlags::StandardMeshWithTangent},
     {"forward-color-ibl-ddgi-sssr+skin", kForwardColorIblDdgiSssr, VertexAttributeFlags::SkinnedMesh},
@@ -120,6 +129,10 @@ inline const VariantRequest kMeshVariants[] = {
     {"forward-color-ibl-ddgi-gtao+tangent", kForwardColorIblDdgiGtao, VertexAttributeFlags::StandardMeshWithTangent},
     {"forward-color-ibl-ddgi-gtao+skin", kForwardColorIblDdgiGtao, VertexAttributeFlags::SkinnedMesh},
     {"forward-color-ibl-ddgi-gtao+skin+tangent", kForwardColorIblDdgiGtao, VertexAttributeFlags::SkinnedMeshWithTangent},
+    {"forward-color-ibl-ddgi-gtao-normal", kForwardColorIblDdgiGtaoNormal, VertexAttributeFlags::StandardMesh},
+    {"forward-color-ibl-ddgi-gtao-normal+tangent", kForwardColorIblDdgiGtaoNormal, VertexAttributeFlags::StandardMeshWithTangent},
+    {"forward-color-ibl-ddgi-gtao-normal+skin", kForwardColorIblDdgiGtaoNormal, VertexAttributeFlags::SkinnedMesh},
+    {"forward-color-ibl-ddgi-gtao-normal+skin+tangent", kForwardColorIblDdgiGtaoNormal, VertexAttributeFlags::SkinnedMeshWithTangent},
     {"forward-color-ibl-ddgi-gtao-sssr", kForwardColorIblDdgiGtaoSssr, VertexAttributeFlags::StandardMesh},
     {"forward-color-ibl-ddgi-gtao-sssr+tangent", kForwardColorIblDdgiGtaoSssr, VertexAttributeFlags::StandardMeshWithTangent},
     {"forward-color-ibl-ddgi-gtao-sssr+skin", kForwardColorIblDdgiGtaoSssr, VertexAttributeFlags::SkinnedMesh},
@@ -146,10 +159,10 @@ inline const VariantRequest kMeshVariants[] = {
 
 // The variants an alpha-blended mesh material is asked for: the keyword-less base variant its
 // registration prewarms (without it the material never gets a base pipeline, and so never draws),
-// the world pass the web draws it in (IBL; IBL with DDGI; and IBL with DDGI and SSSR's
-// normal-roughness output, which a view lit by a DDGI volume asks for), the fogged world passes (alone,
-// and with an AO volume) and depth, across the four vertex buckets material prewarm covers. Narrower
-// than kMeshVariants.
+// the world pass the web draws it in (IBL; IBL with DDGI; IBL with DDGI and NormalRoughness for
+// DDGI shading-normal history without SSR; and IBL with DDGI and SSSRNormalRoughness when SSR is
+// active), the fogged world passes (alone, and with an AO volume) and depth, across the four vertex
+// buckets material prewarm covers. Narrower than kMeshVariants.
 inline const VariantRequest kBlendMeshVariants[] = {
     {"base", MaterialKeyword::None, VertexAttributeFlags::StandardMesh},
     {"forward-color-ibl", kForwardColorIbl, VertexAttributeFlags::StandardMesh},
@@ -160,6 +173,10 @@ inline const VariantRequest kBlendMeshVariants[] = {
     {"forward-color-ibl-ddgi+tangent", kForwardColorIblDdgi, VertexAttributeFlags::StandardMeshWithTangent},
     {"forward-color-ibl-ddgi+skin", kForwardColorIblDdgi, VertexAttributeFlags::SkinnedMesh},
     {"forward-color-ibl-ddgi+skin+tangent", kForwardColorIblDdgi, VertexAttributeFlags::SkinnedMeshWithTangent},
+    {"forward-color-ibl-ddgi-normal", kForwardColorIblDdgiNormal, VertexAttributeFlags::StandardMesh},
+    {"forward-color-ibl-ddgi-normal+tangent", kForwardColorIblDdgiNormal, VertexAttributeFlags::StandardMeshWithTangent},
+    {"forward-color-ibl-ddgi-normal+skin", kForwardColorIblDdgiNormal, VertexAttributeFlags::SkinnedMesh},
+    {"forward-color-ibl-ddgi-normal+skin+tangent", kForwardColorIblDdgiNormal, VertexAttributeFlags::SkinnedMeshWithTangent},
     {"forward-color-ibl-ddgi-sssr", kForwardColorIblDdgiSssr, VertexAttributeFlags::StandardMesh},
     {"forward-color-ibl-ddgi-sssr+tangent", kForwardColorIblDdgiSssr, VertexAttributeFlags::StandardMeshWithTangent},
     {"forward-color-ibl-ddgi-sssr+skin", kForwardColorIblDdgiSssr, VertexAttributeFlags::SkinnedMesh},
@@ -180,11 +197,12 @@ inline const VariantRequest kBlendMeshVariants[] = {
 
 // The standard-PBR targets that stand in for imported mesh materials, one per alpha mode a glTF
 // material carries. An imported material is embedded in its model, so no .material file exists for
-// the scan to find; its composed source (and therefore its variant key) depends only on the surface
-// and the alpha mode's define, not on its textures or values, so one target per mode cooks for all
-// of them: `Rows`, or every kMeshVariants row when empty. Without a mode's target a cooked-only
-// runtime has no program for any material in that mode: an alpha-blended glTF material draws
-// nothing on the web.
+// the scan to find. Its variant key depends on the surface, the alpha mode's define and the material
+// keywords its lobes turn on, not on its textures or values. A stand-in cooks every imported material
+// without a lobe in its mode: `Rows`, or every kMeshVariants row when empty. A material with a lobe
+// cooks from the document the export writes for its set (--imported-materials), with the rows of the
+// mode it draws in (DeriveRenderedAlphaMode).
+// Without a target a cooked-only runtime has no program for the material: it draws nothing on the web.
 struct ImportedMeshMaterialTarget
 {
     const char* File;

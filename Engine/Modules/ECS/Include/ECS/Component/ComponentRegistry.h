@@ -13,12 +13,14 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <typeinfo>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 // Forward declaration to avoid circular dependency
@@ -32,7 +34,8 @@ namespace ECS {
 namespace GameEngine {
 namespace ECS {
 
-// Component registration system for automatic component management with handler support
+// Thread rule: FindByName runs on any thread, also while the main thread registers or purges.
+// Every other call runs on the main thread and takes no lock on reads.
 class ComponentRegistry {
 public:
     struct ComponentInfo {
@@ -120,8 +123,13 @@ private:
     // support. When Engine.lib is linked into both an EXE and a DLL, the DLL's
     // accessors can be redirected to the host's maps via SetExternalRegistryState().
     static std::unordered_map<ComponentTypeId, ComponentInfo>& GetComponents();
+    static std::mutex& GetComponentsMutex();
     static std::unordered_map<std::string, ComponentTypeId>& GetNameToTypeId();
     static std::unordered_map<ComponentTypeId, std::unique_ptr<IComponentHandler>>& GetHandlers();
+
+    // True when the module load that registers now replaces `existing`: a registration of an older load of the same
+    // module, or one that code outside a load made after a purge took the type from that module.
+    static bool ActiveLoadReplaces(const ComponentInfo& existing);
 
 public:
     // Cross-module state sharing: returns opaque pointers to the module-local maps.
@@ -164,13 +172,13 @@ public:
         // Debug to match the successful-registration log level.
         //
         // Exception (C12): a re-registration from a NEWER load generation of the
-        // owning module replaces the handler. Its virtuals live in ECS, but its
-        // reflection table views belong to the registering image and must be
-        // replaced before the superseded module may be unmapped.
+        // owning module replaces the handler (ActiveLoadReplaces). Its virtuals
+        // live in ECS, but its reflection table views belong to the registering
+        // image and must be replaced before the superseded module may be unmapped.
         const ModuleRegistrationStamp& active = GetActiveRegistrationModule();
         std::vector<ComponentTypeId> required = RegisterRequirements<T>();
         if (auto existing = GetComponents().find(typeId); existing != GetComponents().end()) {
-            if (!active.Supersedes(existing->second.Module)) {
+            if (!ActiveLoadReplaces(existing->second)) {
                 Logger::Log::Debug("[ECS] Component '{}' already registered, skipping", name);
                 return;
             }
@@ -197,7 +205,10 @@ public:
         info.Required = std::move(required);
         RecordDeclaredFlags<T>(info);
 
-        GetComponents()[typeId] = info;
+        {
+            std::lock_guard<std::mutex> lock(GetComponentsMutex());
+            GetComponents().emplace(typeId, std::move(info));
+        }
         GetNameToTypeId()[name] = typeId;
 
         // Create and register the handler for automatic component operations
@@ -282,12 +293,20 @@ public:
     // false if the id isn't registered.
     static bool UnregisterComponentForTests(ComponentTypeId typeId);
 
-    // C12 load-abort purge: drop every registration stamped with exactly
+    // C12 module purge: drop every registration stamped with exactly
     // {moduleId, generation}. Called (via the loader's purge fan-out) when a
-    // module DLL is about to be unmapped after a failed load handshake — its
-    // registrars already ran, and their reflection tables belong to the image.
-    // Returns the number of registrations dropped.
+    // module DLL is about to be unmapped, after a failed load handshake or at a
+    // project switch — its registrars already ran, and their reflection tables
+    // belong to the image. Code that stays loaded can register a dropped type
+    // again; the next load of the module takes it over (ActiveLoadReplaces).
+    // Call it before ComponentFieldRegistry::PurgeModuleFieldTables: it reads the
+    // [DoNotSerialize] marks. Returns the number of registrations dropped.
     static std::size_t PurgeModuleComponents(std::string_view moduleId, std::uint64_t generation);
+
+    // The registration that PurgeModuleComponents dropped for `typeId`, or null when there is none, it was marked
+    // [DoNotSerialize] or it is an enable-state tag. Null also when the type is registered again by a module or with a
+    // field table. A world can hold components of such a type, and a file written now would lose their values.
+    static const ComponentInfo* GetPurgedComponentInfo(ComponentTypeId typeId);
 
     // C12 unload quiesce ledger: registrations still attributed to an OLDER
     // generation of `moduleId` (a type the newest load stopped registering).
@@ -301,11 +320,10 @@ public:
     // without an engine restart. False for an engine type and for an unregistered id.
     static bool IsOwnedByReloadableModule(ComponentTypeId typeId);
 
-    // Update a registered (blob) component's recorded size after a hot-reload changed its
-    // layout. Updates ComponentInfo.Size and the BlobComponentHandler's size. Returns false
-    // if the id isn't registered. The caller (World::MigrateComponentLayout) must also resize
-    // the archetype columns that already hold the component so size and stride agree.
-    static bool UpdateBlobComponentSize(ComponentTypeId typeId, std::size_t newSize);
+    // Records a component's changed layout from the bytes of its new default value: its size, and its
+    // RequirementDefault when another type requires it. False when the id isn't registered. The caller
+    // (World::MigrateComponentLayout) must also resize the archetype columns that hold the component.
+    static bool UpdateComponentLayout(ComponentTypeId typeId, std::span<const std::uint8_t> newDefaults);
 
 
 
@@ -321,12 +339,7 @@ public:
     }
 
     // Clear all registered components (for testing)
-    static void Clear() {
-        GetComponents().clear();
-        GetNameToTypeId().clear();
-        GetHandlers().clear();
-        Logger::Log::Debug("[ECS] Component registry cleared");
-    }
+    static void Clear();
 
 private:
     // Module typed components join the hot-reload migration set STRUCTURALLY:

@@ -19,36 +19,34 @@
 #include "Engine/Rendering/RenderServices.h"
 #include "Logger/Logger.h"
 #include "Mathematics/Matrix4x4.h"
+#include "Extrude/ExtrudeBuild.h"
+#include "JobSystem/TaskHandle.h"
+#include "JobSystem/WorkStealingThreadPool.h"
+#include "Mathematics/Rect.h"
 #include "Paving/PavingRoadUV.h"
-#include "Scene/SceneTlas.h"
 #include "SplineLayout/CenterlineSampling.h"
-#include "SplineRecipes/GeneratedSplineMesh.h"
+#include "SplineRecipes/Paving/PavedRoads.h"
 #include "SplineRecipes/Paving/PavingRoadTrim.h"
-#include "SplineLayout/PieceEntity.h"
 #include "SplineRecipes/SplineFillRebuild.h"
 #include "SplineRecipes/SplineChunkCommit.h"
-#include "SplineRecipes/SplineChunkSlots.h"
 #include "SplineRecipes/RecipeValidation.h"
 #include "SplineRecipes/SplineExtrudeSanitize.h"
 #include "SplineRecipes/SplineSurfaceConform.h"
-#include "SplineRecipes/SplineSweepStations.h"
 #include "SplineRecipes/RecipeBuildStates.h"
-#include "RoadVerge.h"
 #include "SplineSurfaceConformInternal.h"
 #include "SplineLayout/TileLayout.h"
 #include "Rendering/Materials/MaterialDocument.h"
 #include "Spline/SplineData.h"
-#include "Spline/SplineEvaluator.h"
-#include "Spline/SplineUtility.h"
 #include "SplineECS/SplineService.h"
-#include "SplineGeometry/SplineEndTaper.h"
+#include "SplineGeometry/SplineProfile.h"
 #include "SplineGeometry/SplineStripBuilder.h"
-#include "TerrainECS/TerrainModifierSystem.h"
-#include "Types/Fnv1a.h"
+#include "TerrainECS/SurfaceHeightQuery.h"
 
 #include <algorithm>
 #include <cmath>
+#include <memory>
 #include <optional>
+#include <span>
 #include <string>
 
 namespace GameEngine::SplineRecipes
@@ -59,19 +57,10 @@ namespace
 using Mathematics::Vector3;
 namespace SG = GameEngine::SplineGeometry;
 
-// Chunk length in world metres. Chunking is what sets culling granularity for a
-// long run, and it is what makes an incremental rebuild possible later without
-// reshaping the keys. Chunks share their boundary station, so the two meshes
-// meet on identical rings and there is no crack between them.
-constexpr float32 kChunkLengthMetres = 50.0f;
-
-// Ceiling on chunks per recipe, so a hostile spline cannot mint meshes without
-// bound. At the chunk length above this is a 10 km run.
-constexpr uint32 kMaxChunks = 200;
-
 GUID DefaultExtrudeMaterialGuid()
 {
-    return GUID::Derive(GUID::Null(), "engine/material/spline-extrude-default");
+    static const GUID kGuid = GUID::Derive(GUID::Null(), "engine/material/spline-extrude-default");
+    return kGuid;
 }
 
 // The key space a recipe's chunk meshes re-register under, one key per chunk
@@ -87,32 +76,6 @@ GUID ChunkKeySpace(ECS::EntityHandle entity)
 GUID VergeKeySpace(ECS::EntityHandle entity)
 {
     return GUID::Derive(GUID::Null(), "engine/mesh/spline-extrude-verge/" + entity.ToString());
-}
-
-Rendering::MeshGPURegistry* MeshRegistryOf(Engine::Renderer::RenderServices* renderServices)
-{
-    return renderServices ? &renderServices->GetMeshGPURegistry() : nullptr;
-}
-
-SG::SplineProfile BuildRecipeProfile(const Components::SplineExtrude& recipe)
-{
-    SG::SplineProfileParams params;
-    switch (recipe.Profile)
-    {
-    case Components::SplineExtrudeProfile::Crown:
-        params.Shape = SG::SplineProfileShape::Crown;
-        break;
-    case Components::SplineExtrudeProfile::Bevel:
-        params.Shape = SG::SplineProfileShape::Bevel;
-        break;
-    }
-    params.Width = recipe.Width;
-    params.EdgeDrop = recipe.EdgeDrop;
-    params.EdgeInset = recipe.EdgeInset;
-    params.CrownRise = recipe.CrownRise;
-    params.ShoulderWidth = recipe.ShoulderWidth;
-    params.ShoulderDrop = recipe.ShoulderDrop;
-    return SG::BuildProfile(params);
 }
 
 // The reason a build that made no chunk gives. A fill names why it found no water.
@@ -154,15 +117,11 @@ Components::SplineExtrude VergeLook(Components::SplineExtrude recipe)
     return recipe;
 }
 
-// Whether one end of a verge stretch gets a cap: the end of a run, and not on an Open edge the
-// paving's curb reaches. On a closed road a run end on no Open edge is the loop's seam.
-bool CapsVergeEnd(bool runEnd, bool closedRoad, const TrimmedRunEdge* edge)
+// The arc length that paved regions take over on `road`. Empty when none does.
+std::span<const PavingRoadTrim> TrimsOf(const PavingRoadTrims& roadTrims, ECS::EntityHandle road)
 {
-    if (!runEnd)
-        return false;
-    if (edge && edge->Open)
-        return !edge->Curbed;
-    return !closedRoad;
+    const std::vector<PavingRoadTrim>* trims = roadTrims.Find(road);
+    return trims ? std::span<const PavingRoadTrim>(*trims) : std::span<const PavingRoadTrim>();
 }
 
 // A conformed road's strip sits the ground lift above the ground, level with the paving it meets.
@@ -173,27 +132,143 @@ bool LiftsOffTheGround(const ECS::World& world, ECS::EntityHandle entity, const 
            member->Kind == Components::SplineNetworkMemberKind::Road;
 }
 
-SG::SplineProfileScale MapWidthScale(Components::SplineExtrudeWidthScale mode)
+// The surface term of the observation of `recipe`: the ground revision, with the digest of the meshes under the run for
+// a recipe that lands on them.
+uint64 SurfaceTerm(const Components::SplineExtrude& recipe, uint64 sceneDigest, uint64 groundRevision)
 {
-    switch (mode)
-    {
-    case Components::SplineExtrudeWidthScale::Uniform:
-        return SG::SplineProfileScale::Uniform;
-    case Components::SplineExtrudeWidthScale::None:
-        return SG::SplineProfileScale::None;
-    case Components::SplineExtrudeWidthScale::LateralOnly:
-        break;
-    }
-    return SG::SplineProfileScale::LateralOnly;
-}
-
-// The surface revision of a Scene conform: the ground revision with the digest of the meshes under the run.
-uint64 WithSceneDigest(uint64 sceneDigest, uint64 groundRevision)
-{
-    return Hashing::Fnv1a64(&sceneDigest, sizeof(sceneDigest), groundRevision);
+    if (LandsOnSceneMeshes(recipe))
+        groundRevision = WithSceneDigest(sceneDigest, groundRevision);
+    return ObservedSurfaceRevision(Components::ReadsSurface(recipe), groundRevision);
 }
 
 } // namespace
+
+// The paved regions as the strip of one road follows them.
+struct RoadRegions
+{
+    std::span<const PavingRoadTrim> Trims; // the arc length that the sweep leaves out
+    // False while the region is planned or built: the trims that come are not known.
+    bool TrimsKnown = true;
+    // False until the region lands: the strip lands in the same update.
+    bool MayLand = true;
+    bool WaitsForPickingData = false;
+};
+
+// One build of a recipe between its start and its landing.
+struct SplineExtrudeController::BuildUnderWay
+{
+    // The step that comes next, or that Job runs.
+    enum class Step : uint8
+    {
+        Centerline,
+        Ground,
+        Meshes,
+        Landing,
+    };
+
+    std::shared_ptr<ExtrudeBuild> Work;
+    JobSystem::TaskHandle Job; // valid while a worker has Work, and after its step threw
+    Step Next = Step::Centerline;
+    // The inputs that the build was started from, and the ground that it read.
+    ObservedState Observed;
+    uint64 GroundRevision = 0;
+    uint64 SceneDigest = 0;
+    // The models near the run that had not loaded when the rays were cast.
+    std::vector<PendingConformTarget> LoadingModels;
+    // The areas under the run whose heights the build reads (RunGroundAreas).
+    std::vector<Mathematics::Rect> GroundAreas;
+    // The world version at which the build came due: its rays need a tree of the scene's meshes that is not older.
+    uint64 DueVersion = 0;
+
+    // Runs `step` and moves on to the step after it: on a worker of `pool`, behind the frame's own jobs, else on
+    // this thread. Returns whether a worker has it.
+    bool Run(void (*step)(ExtrudeBuild&), JobSystem::WorkStealingThreadPool* pool)
+    {
+        if (pool && !pool->IsInlineMode())
+        {
+            Job = pool->Submit([work = Work, step] { step(*work); }, JobSystem::JobPriority::Background);
+            if (Job.IsValid() && !Job.IsCancelled())
+                return true;
+            Job = {}; // the pool shuts down
+        }
+        step(*Work);
+        MoveOn();
+        return false;
+    }
+
+    // Whether a worker still has the build. Takes it back from a worker that finished; a step that did not run, because
+    // the pool shut down, comes again. A job that failed stays (FailBuild).
+    bool IsRunning()
+    {
+        if (!Job.IsValid() || Job.HasFailed())
+            return false;
+        if (!Job.IsDone())
+            return true;
+        if (Job.IsCompleted())
+            MoveOn();
+        Job = {};
+        return false;
+    }
+
+    // The build is not wanted any more: a worker that has it stops at the next chunk.
+    void Abandon()
+    {
+        Work->Abandoned.store(true, std::memory_order_relaxed);
+        if (Job.IsValid())
+            Job.Cancel();
+    }
+
+    // Tells `ground` what the build read. Pages that landed while the workers made the meshes do not build them again.
+    void RecordGround(ConformGroundWatch& ground, uint64 groundRevision)
+    {
+        if (Next <= Step::Ground)
+            return;
+        ground.RecordBuild(Work->Misses);
+        if (ground.StandsSince(GroundRevision))
+            Observed.SurfaceRevision = SurfaceTerm(Work->Recipe, SceneDigest, groundRevision);
+    }
+
+private:
+    void MoveOn() { Next = static_cast<Step>(static_cast<uint8>(Next) + 1u); }
+};
+
+struct SplineExtrudeController::UpdateContext
+{
+    ECS::World& World;
+    Engine::Renderer::RenderServices* RenderServices;
+    Rendering::MeshGPURegistry& MeshRegistry;
+    SplineECS::SplineService& Splines;
+    const PavedRoads& Roads;
+    RecipeBuildStates& States;
+    RecipeSignals& Signals;
+    float32 DeltaSeconds = 0.0f;
+    bool WorldDirty = false; // a chunk was spawned or destroyed
+
+    void SetState(ECS::EntityHandle recipe, BuildState state, std::string_view reason = {})
+    {
+        States.Set(RecipeKind::Extrude, recipe, state, reason);
+    }
+};
+
+namespace
+{
+
+RoadRegions RegionsOf(const PavedRoads& roads, ECS::EntityHandle road)
+{
+    RoadRegions regions;
+    regions.WaitsForPickingData = std::ranges::binary_search(roads.Held, road);
+    const bool pending = std::ranges::binary_search(roads.Pending, road);
+    regions.MayLand = !regions.WaitsForPickingData && !pending;
+    const bool offered = pending && roads.Offered;
+    regions.TrimsKnown = regions.MayLand || (offered && !regions.WaitsForPickingData);
+    regions.Trims = TrimsOf(offered ? *roads.Offered : roads.Trims, road);
+    return regions;
+}
+
+} // namespace
+
+SplineExtrudeController::SplineExtrudeController() = default;
+SplineExtrudeController::~SplineExtrudeController() = default;
 
 SplineExtrudeController::Candidate SplineExtrudeController::MakeCandidate(ECS::World& world, ECS::EntityHandle entity,
                                                                           const Components::SplineComponent& spline, const Components::SplineExtrude& recipe,
@@ -213,14 +288,11 @@ SplineExtrudeController::Candidate SplineExtrudeController::MakeCandidate(ECS::W
     return candidate;
 }
 
-void SplineExtrudeController::Update(ECS::World& world,
-                                     Engine::Renderer::RenderServices& renderServices,
-                                     float32 deltaSeconds,
-                                     RecipeBuildStates& states,
-                                     const PavingRoadTrims& roadTrims,
-                                     std::span<const ECS::EntityHandle> heldRoads,
-                                     std::span<const ECS::EntityHandle> pendingRoads)
+void SplineExtrudeController::Update(ECS::World& world, Engine::Renderer::RenderServices* renderServices,
+                                     Rendering::MeshGPURegistry& meshRegistry, float32 deltaSeconds,
+                                     RecipeBuildStates& states, RecipeSignals& signals, const PavedRoads& roads)
 {
+    m_OfferedStripsReady = false;
     auto* splineService = SplineECS::SplineService::TryGet();
     if (!splineService)
         return;
@@ -232,183 +304,172 @@ void SplineExtrudeController::Update(ECS::World& world,
     if (resetGeneration != m_LastWorldResetGeneration)
     {
         m_LastWorldResetGeneration = resetGeneration;
-        DropStateAfterWorldReset(&renderServices);
+        DropStateAfterWorldReset(&meshRegistry);
     }
 
-    ++m_VisitStamp;
     m_PendingTargetsCollected = false;
 
-    std::vector<Candidate> candidates;
-    world.Query<ECS::Read<Components::SplineComponent>,
-                ECS::Read<Components::SplineExtrude>,
-                ECS::Read<Components::WorldTransform>>()
-        .Each([&candidates, &world](ECS::EntityHandle e, const Components::SplineComponent& spline, const Components::SplineExtrude& recipe,
-                  const Components::WorldTransform& xf)
-              { candidates.push_back(MakeCandidate(world, e, spline, recipe, xf)); });
-
-    bool worldDirty = false;
-
-    const TerrainECS::TerrainModifierSystem* modifierSystem = ResolveTerrainModifierSystem();
-    // The ground stamp of this frame, read on the first recipe that reads the ground.
-    std::optional<uint64> groundStamp;
-    // One request of the scene TLAS per frame, shared by every candidate that conforms to the scene.
-    const bool anyConformsToScene =
-        std::any_of(candidates.begin(), candidates.end(), [](const Candidate& c)
-                    { return c.Recipe.ConformMode != Components::SplinePlacementConform::None &&
-                             c.Recipe.ConformTarget == Components::SplineConformTarget::Scene; });
-    Scene::SceneTlas* sceneTlas = anyConformsToScene ? &Scene::GetSceneTlas(world) : nullptr;
-    if (sceneTlas)
-        sceneTlas->RequestCurrent(world);
-
-    for (const Candidate& candidate : candidates)
+    if (m_Materials.Update(renderServices))
+        WakeAll();
+    UpdateContext context{world, renderServices, meshRegistry, *splineService, roads, states, signals, deltaSeconds};
+    const auto retire = [&context](ECS::EntityHandle recipe, ExtrudeState& state)
     {
-        ExtrudeState& state = m_States.GetOrInsert(candidate.Entity);
-        state.VisitStamp = m_VisitStamp;
-
-        if (candidate.RetiredProfile)
+        context.WorldDirty |= RetireChunks(context.World, &context.MeshRegistry, state);
+        context.States.Erase(RecipeKind::Extrude, recipe);
+    };
+    const bool membersWritten = MembersWritten(world);
+    const bool trimsMoved = std::exchange(m_RoadTrimsVersion, roads.TrimsVersion) != roads.TrimsVersion;
+    const bool offerMoved = std::exchange(m_OfferVersion, roads.OfferVersion) != roads.OfferVersion;
+    const std::span<const ECS::EntityHandle> due = m_Wakes.CollectDue(
+        world, *splineService, m_States, signals, retire,
+        [&world](const ExtrudeState& state)
+        { return state.Chunks.ChunksAlive(world) && state.VergeChunks.ChunksAlive(world); },
+        membersWritten || trimsMoved || offerMoved,
+        [&world, &roads](ECS::EntityHandle recipe, const ExtrudeState& state)
         {
-            worldDirty |= RetireChunks(world, &renderServices.GetMeshGPURegistry(), state);
-            state.Gate.MarkUnbuilt();
-            const auto* entityName = world.GetComponent<Components::Name>(candidate.Entity);
-            ReportRecipeValidation({RetiredWallProfileValidation()},
-                                   entityName ? entityName->View() : std::string_view(),
-                                   candidate.Entity, state.LoggedValidation);
-            states.Set(candidate.Entity, BuildState::Failed, RetiredWallProfileValidation());
-            continue;
-        }
-
-        ObservedState current;
-        current.Spline = ObserveSpline(*splineService, candidate.SplineDataIndex,
-                                       candidate.SplineDataGeneration, candidate.Anchor,
-                                       candidate.FrameMatrix);
-        current.Recipe = WithoutLook(candidate.Recipe);
-        current.LiftsOffTheGround = LiftsOffTheGround(world, candidate.Entity, candidate.Recipe);
-        const ExtrudeLook look{candidate.Recipe.Material, candidate.Recipe.VergeMaterial, candidate.Recipe.CastShadows,
-                               candidate.Recipe.ReceiveShadows};
-        // Fitting rings to the banks reads the ground whatever ConformMode says,
-        // so this recipe's ground-reader predicate is ReadsSurface, not "conforms".
-        const bool readsSurface = Components::ReadsSurface(candidate.Recipe);
-        if (const std::vector<PavingRoadTrim>* trims = roadTrims.Find(candidate.Entity))
-            current.Trims = *trims;
-
-        if (!current.Spline.Valid)
-        {
-            worldDirty |= RetireChunks(world, &renderServices.GetMeshGPURegistry(), state);
-            state.Gate.MarkUnbuilt();
-            states.Set(candidate.Entity, BuildState::Failed, kSplineTooShortReason);
-            continue;
-        }
-
-        // Only the terrains near this run can hold its first build or move its ground. A Scene
-        // conform also reads the meshes under the run, so they join its surface term.
-        const Mathematics::AABB runBounds =
-            readsSurface ? RunFrameBounds(*splineService, candidate.SplineDataIndex,
-                                          candidate.SplineDataGeneration, candidate.FrameMatrix)
-                         : Mathematics::AABB::Empty();
-        if (readsSurface && !groundStamp)
-            groundStamp = ConformSurfaceRevision(world, modifierSystem, UnboundedConformRun());
-        const Mathematics::AABB groundReach =
-            WorldReachOf(candidate.Anchor, GroundReach(runBounds, ExtrudeGroundReach(candidate.Recipe)));
-        current.SurfaceRevision = ObservedSurfaceRevision(
-            readsSurface, readsSurface ? state.Ground.Revision(world, modifierSystem, groundReach, *groundStamp) : 0u);
-        const ConformSurfaceReadiness surfaceReadiness =
-            readsSurface ? ConformSurfaceState(world, WorldReachOf(candidate.Anchor, runBounds))
-                         : ConformSurfaceReadiness::NoSurface;
-        const bool sceneConform = candidate.Recipe.ConformMode != Components::SplinePlacementConform::None &&
-                                  candidate.Recipe.ConformTarget == Components::SplineConformTarget::Scene;
-        if (sceneConform)
-        {
-            RefreshSceneConformDigest(world, *sceneTlas, candidate.Anchor, runBounds, state.SceneDigest);
-            current.SurfaceRevision = WithSceneDigest(state.SceneDigest.Value, current.SurfaceRevision);
-        }
-        bool releaseWaitingChunks = false;
-        if (!state.Models.Bounds.empty())
-        {
-            state.Models.HeldSeconds += deltaSeconds;
-            releaseWaitingChunks = ChunkModelHoldReleases(state.Models, PendingTargets(world));
-        }
-        // A region that rebuilt this update moved the trims: the strip follows now, not after a settle.
-        const bool trimsMoved = state.Gate.AppliedOnce() && current.Trims != state.AppliedTrims;
-        if (!releaseWaitingChunks && !trimsMoved &&
-            !state.Gate.ShouldRebuild(current, state.Chunks.ChunksAlive(world) && state.VergeChunks.ChunksAlive(world),
-                                      surfaceReadiness, readsSurface,
-                                      deltaSeconds, candidate.Entity))
-        {
-            if (state.Gate.AppliedOnce() && !(look == state.AppliedLook))
-            {
-                state.Chunks.Rebind(world, ChunkRenderer(renderServices, candidate.Recipe),
-                                    candidate.Recipe.CastShadows);
-                state.VergeChunks.Rebind(world, ChunkRenderer(renderServices, VergeLook(candidate.Recipe)),
-                                         candidate.Recipe.CastShadows);
-                state.AppliedLook = look;
-            }
-            const BuildState waiting = StateWhileGateWaits(state.Gate, current);
-            if (waiting == BuildState::Built && !state.Models.Bounds.empty())
-                states.Set(candidate.Entity, BuildState::Held, state.Models.HeldReason);
-            else if (waiting == BuildState::Built && !state.Models.FailedReason.empty())
-                states.Set(candidate.Entity, BuildState::Failed, state.Models.FailedReason);
-            else
-                states.Set(candidate.Entity, waiting,
-                           waiting == BuildState::Held    ? kHeldForTerrainReason
-                           : waiting == BuildState::Built ? state.EmptyReason
-                                                          : std::string_view());
-            continue;
-        }
-
-        // The region this road enters holds for picking data or has a paving build in flight: the strip
-        // keeps its pieces and its trims until the region builds, so both change in one update.
-        if (std::binary_search(heldRoads.begin(), heldRoads.end(), candidate.Entity))
-        {
-            states.Set(candidate.Entity, BuildState::Held, kHeldForPickingDataReason);
-            continue;
-        }
-        if (std::binary_search(pendingRoads.begin(), pendingRoads.end(), candidate.Entity))
-        {
-            states.Set(candidate.Entity, BuildState::Pending);
-            continue;
-        }
-
-        state.Hold.Held = false;
-
-        if (Rebuild(world, renderServices, candidate, current.Trims, state))
-            worldDirty = true;
-
-        if (!state.Hold.Held)
-        {
-            // The build fetched pages and recorded what it read: the built revision is the ground after the build.
-            if (readsSurface)
-            {
-                groundStamp = ConformSurfaceRevision(world, modifierSystem, UnboundedConformRun());
-                current.SurfaceRevision = ObservedSurfaceRevision(
-                    true, state.Ground.Revision(world, modifierSystem, groundReach, *groundStamp));
-                if (sceneConform)
-                    current.SurfaceRevision = WithSceneDigest(state.SceneDigest.Value, current.SurfaceRevision);
-            }
-            state.Gate.MarkBuilt(current);
-            state.AppliedTrims = current.Trims;
-            state.EmptyReason = state.Chunks.HasChunks() ? std::string_view()
-                                                         : EmptyBuildReason(candidate.Recipe, state.LastFillOutcome);
-        }
-        if (state.Hold.Held)
-            states.Set(candidate.Entity, BuildState::Held, kHeldForPickingDataReason);
-        else if (!state.Models.Bounds.empty())
-            states.Set(candidate.Entity, BuildState::Held, state.Models.HeldReason);
-        else if (!state.Models.FailedReason.empty())
-            states.Set(candidate.Entity, BuildState::Failed, state.Models.FailedReason);
-        else
-            states.Set(candidate.Entity, BuildState::Built, state.EmptyReason);
+            const Components::SplineExtrude& seen = state.Gate.LastSeen().Recipe;
+            return !std::ranges::equal(RegionsOf(roads, recipe).Trims, state.AppliedTrims) ||
+                   LiftsOffTheGround(world, recipe, seen) != state.Gate.LastSeen().LiftsOffTheGround;
+        });
+    m_OfferedStripsReady = true;
+    for (const ECS::EntityHandle entity : due)
+    {
+        Candidate candidate = MakeCandidate(world, entity, *world.GetComponent<Components::SplineComponent>(entity),
+                                            *world.GetComponent<Components::SplineExtrude>(entity),
+                                            *world.GetComponent<Components::WorldTransform>(entity));
+        // A missing material turns into the built-in one here, so the look changes and the chunks rebind.
+        candidate.Recipe.Material =
+            m_Materials.Bindable(renderServices, candidate.Recipe.Material, DefaultExtrudeMaterialGuid());
+        candidate.Recipe.VergeMaterial =
+            m_Materials.Bindable(renderServices, candidate.Recipe.VergeMaterial, DefaultExtrudeMaterialGuid());
+        ExtrudeState& state = *m_States.Find(entity);
+        if (!UpdateRecipe(context, candidate, state))
+            m_Wakes.KeepAwake(entity);
+        // A build that has all its steps has the offered trims (AdvanceBuild).
+        if (state.Build && state.Build->Next != BuildUnderWay::Step::Landing &&
+            std::ranges::binary_search(roads.Pending, entity))
+            m_OfferedStripsReady = false;
     }
 
-    m_States.EraseIf([this, &world, &renderServices, &worldDirty](ECS::EntityHandle, ExtrudeState& state)
-    {
-        if (state.VisitStamp == m_VisitStamp)
-            return false;
-        worldDirty |= RetireChunks(world, &renderServices.GetMeshGPURegistry(), state);
-        return true;
-    });
-
-    if (worldDirty)
+    if (context.WorldDirty)
         world.ProcessCommands();
+}
+
+bool SplineExtrudeController::MembersWritten(ECS::World& world)
+{
+    const uint64 entryVersion = world.GetGlobalSystemVersion();
+    const bool written = world.Query<ECS::Read<Components::SplineExtrude>, ECS::Read<Components::SplineNetworkMember>>()
+                             .ColumnChangedSince<Components::SplineNetworkMember>(m_MemberGate);
+    m_MemberGate.LastRunVersion = entryVersion;
+    return written;
+}
+
+bool SplineExtrudeController::UpdateRecipe(UpdateContext& context, const Candidate& candidate, ExtrudeState& state)
+{
+    ECS::World& world = context.World;
+    RecipeSignals& signals = context.Signals;
+    if (candidate.RetiredProfile)
+    {
+        context.WorldDirty |= RetireChunks(world, &context.MeshRegistry, state);
+        state.Gate.MarkUnbuilt();
+        const auto* entityName = world.GetComponent<Components::Name>(candidate.Entity);
+        ReportRecipeValidation({RetiredWallProfileValidation()},
+                               entityName ? entityName->View() : std::string_view(),
+                               candidate.Entity, state.LoggedValidation);
+        m_Wakes.Audit(candidate.Entity, /*changed*/ false, "Spline Extrude", signals);
+        m_Wakes.SetReads(state, /*ground*/ false, /*sceneMeshes*/ false);
+        context.SetState(candidate.Entity, BuildState::Failed, RetiredWallProfileValidation());
+        return true;
+    }
+
+    ObservedState current;
+    current.Spline = ObserveSpline(context.Splines, candidate.SplineDataIndex,
+                                   candidate.SplineDataGeneration, candidate.Anchor,
+                                   candidate.FrameMatrix);
+    current.Recipe = WithoutLook(candidate.Recipe);
+    current.LiftsOffTheGround = LiftsOffTheGround(world, candidate.Entity, candidate.Recipe);
+
+    if (!current.Spline.Valid)
+    {
+        m_Wakes.Audit(candidate.Entity, !(current == state.Gate.LastSeen()), "Spline Extrude", signals);
+        m_Wakes.SetReads(state, /*ground*/ false, /*sceneMeshes*/ false);
+        context.WorldDirty |= RetireChunks(world, &context.MeshRegistry, state);
+        state.Gate.MarkUnbuilt(current);
+        context.SetState(candidate.Entity, BuildState::Failed, kSplineTooShortReason);
+        return true;
+    }
+
+    // Fitting rings to the banks reads the ground whatever ConformMode says,
+    // so this recipe's ground-reader predicate is ReadsSurface, not "conforms".
+    const bool readsSurface = Components::ReadsSurface(candidate.Recipe);
+    // Only the terrains near this run can hold its first build or move its ground. A Scene
+    // conform also reads the meshes under the run, so they join its surface term.
+    const Mathematics::AABB runBounds =
+        readsSurface ? RunFrameBounds(context.Splines, candidate.SplineDataIndex,
+                                      candidate.SplineDataGeneration, candidate.FrameMatrix)
+                     : Mathematics::AABB::Empty();
+    const Mathematics::AABB groundReach =
+        WorldReachOf(candidate.Anchor, GroundReach(runBounds, ExtrudeGroundReach(candidate.Recipe)));
+    const uint64 groundRevision =
+        readsSurface ? signals.Ground().Revision(world, state.Ground, groundReach, ConformGroundTerms::HeightsAndBakes)
+                     : 0u;
+    const ConformSurfaceReadiness surfaceReadiness =
+        readsSurface ? ConformSurfaceState(world, WorldReachOf(candidate.Anchor, runBounds))
+                     : ConformSurfaceReadiness::NoSurface;
+    const bool sceneConform = LandsOnSceneMeshes(candidate.Recipe);
+    // With no tree in this update the digest stands, and the recipe comes back for it.
+    const bool meshesRead =
+        !sceneConform || signals.ReadMeshesUnder(candidate.Anchor, runBounds, state.SceneDigest);
+    current.SurfaceRevision = SurfaceTerm(candidate.Recipe, state.SceneDigest.Value, groundRevision);
+    bool releaseWaitingChunks = false;
+    if (!state.Models.Bounds.empty())
+    {
+        state.Models.HeldSeconds += context.DeltaSeconds;
+        releaseWaitingChunks = ChunkModelHoldReleases(state.Models, PendingTargets(world));
+    }
+    const RoadRegions regions = RegionsOf(context.Roads, candidate.Entity);
+    // A region that changed the trims takes its strip along: the strip follows now, not after a settle.
+    const bool trimsMoved = state.Gate.AppliedOnce() && !std::ranges::equal(regions.Trims, state.AppliedTrims);
+    const bool chunksAlive = state.Chunks.ChunksAlive(world) && state.VergeChunks.ChunksAlive(world);
+    m_Wakes.SetReads(state, readsSurface, sceneConform);
+    // While a build runs, the gate does not follow the inputs.
+    m_Wakes.Audit(candidate.Entity,
+                  !state.Build && (!chunksAlive || trimsMoved || !(current == state.Gate.LastSeen()) ||
+                                   !(LookOf(candidate.Recipe) == state.AppliedLook)),
+                  "Spline Extrude", signals);
+    if (state.Gate.AppliedOnce() && !(LookOf(candidate.Recipe) == state.AppliedLook))
+        Rebind(context, candidate.Recipe, state);
+
+    if (!state.Build)
+    {
+        if (!releaseWaitingChunks && !trimsMoved &&
+            !state.Gate.ShouldRebuild(current, chunksAlive, surfaceReadiness, readsSurface, context.DeltaSeconds,
+                                      candidate.Entity))
+        {
+            const BuildState waiting = StateWhileGateWaits(state.Gate, current);
+            // The heights load on workers, also while the gate waits.
+            if (waiting != BuildState::Built && readsSurface)
+                (void)RunHeightsLanded(world, context.Splines, candidate.SplineDataIndex,
+                                       candidate.SplineDataGeneration, candidate.Anchor, candidate.FrameMatrix,
+                                       ExtrudeGroundReach(candidate.Recipe));
+            if (waiting == BuildState::Built)
+                SetBuiltState(context, candidate.Entity, state);
+            else
+                context.SetState(candidate.Entity, waiting,
+                                 waiting == BuildState::Held ? kHeldForTerrainReason : std::string_view());
+            state.Hold = {};
+            return waiting == BuildState::Built && state.Models.Bounds.empty() && meshesRead;
+        }
+        if (regions.WaitsForPickingData)
+        {
+            context.SetState(candidate.Entity, BuildState::Held, kHeldForPickingDataReason);
+            return false;
+        }
+        StartBuild(context, candidate, current, state);
+    }
+    AdvanceBuild(context, candidate, regions, current, groundRevision, state);
+    // One more observation tells whether the build itself changed an input.
+    return false;
 }
 
 std::span<const PendingConformTarget> SplineExtrudeController::PendingTargets(ECS::World& world)
@@ -421,63 +482,59 @@ std::span<const PendingConformTarget> SplineExtrudeController::PendingTargets(EC
     return m_PendingTargets;
 }
 
-void SplineExtrudeController::DropStateAfterWorldReset(
-    Engine::Renderer::RenderServices* renderServices)
+void SplineExtrudeController::DropStateAfterWorldReset(Rendering::MeshGPURegistry* meshRegistry)
 {
     for (auto& [entity, state] : m_States)
     {
-        state.Chunks.DropAfterWorldReset(MeshRegistryOf(renderServices));
-        state.VergeChunks.DropAfterWorldReset(MeshRegistryOf(renderServices));
+        state.Chunks.DropAfterWorldReset(meshRegistry);
+        state.VergeChunks.DropAfterWorldReset(meshRegistry);
+        if (state.Build)
+            state.Build->Abandon();
     }
     m_States.Clear();
+    m_Wakes.Reset();
+    m_MemberGate = {};
 }
 
-void SplineExtrudeController::Shutdown(ECS::World& world,
-                                       Engine::Renderer::RenderServices* renderServices)
+void SplineExtrudeController::Shutdown(ECS::World& world, Rendering::MeshGPURegistry* meshRegistry)
 {
     bool worldDirty = false;
     for (auto& [entity, state] : m_States)
-        worldDirty |= RetireChunks(world, MeshRegistryOf(renderServices), state);
+        worldDirty |= RetireChunks(world, meshRegistry, state);
     m_States.Clear();
+    m_Wakes.Reset();
+    m_MemberGate = {};
+    m_DefaultMaterialRegistered = false;
+    m_Materials.Clear();
     if (worldDirty)
         world.ProcessCommands();
 }
 
-bool SplineExtrudeController::Rebuild(ECS::World& world,
-                                      Engine::Renderer::RenderServices& renderServices,
-                                      const Candidate& candidate, std::span<const PavingRoadTrim> trims,
-                                      ExtrudeState& state)
+void SplineExtrudeController::StartBuild(UpdateContext& context, const Candidate& candidate,
+                                         const ObservedState& observed, ExtrudeState& state)
 {
-    auto* splineService = SplineECS::SplineService::TryGet();
-    const SplineECS::SplineHandle handle(candidate.SplineDataIndex,
-                                         candidate.SplineDataGeneration);
+    state.Build = std::make_unique<BuildUnderWay>();
+    BuildUnderWay& build = *state.Build;
+    build.Observed = observed;
+    build.DueVersion = context.World.GetGlobalSystemVersion();
+    build.Work = std::make_shared<ExtrudeBuild>();
+    ExtrudeBuild& work = *build.Work;
+    work.Entity = candidate.Entity;
+    work.Recipe = candidate.Recipe;
+    work.Anchor = candidate.Anchor;
+    work.FrameMatrix = candidate.FrameMatrix;
+    work.LiftsOffTheGround = observed.LiftsOffTheGround;
 
     // Self-heal a stale arc-length LUT (a points writer that forgot RebuildCache).
-    if (const auto* dirtyData = splineService->GetSplineData(handle); dirtyData && dirtyData->Dirty)
-        splineService->RebuildCache(handle);
+    const SplineECS::SplineHandle handle(candidate.SplineDataIndex, candidate.SplineDataGeneration);
+    if (const auto* stale = context.Splines.GetSplineData(handle); stale && stale->Dirty)
+        context.Splines.RebuildCache(handle);
+    if (const auto* data = context.Splines.GetSplineData(handle))
+        work.Spline = *data;
+    if (Components::ReadsSurface(work.Recipe))
+        build.GroundAreas = RunGroundAreas(work.Spline, work.FrameMatrix, ExtrudeGroundReach(work.Recipe));
 
-    const Spline::SplineData* data = splineService->GetSplineData(handle);
-    if (!data || !data->IsValid() || data->TotalArcLength <= 0.0f)
-        return RetireChunks(world, &renderServices.GetMeshGPURegistry(), state);
-
-    const Components::SplineExtrude& recipe = candidate.Recipe;
-    const SG::SplineProfile profile = BuildRecipeProfile(recipe);
-    if (!profile.IsValid())
-        return RetireChunks(world, &renderServices.GetMeshGPURegistry(), state);
-
-    const Mathematics::Matrix4x4& placerFrame = candidate.FrameMatrix;
-    const Vector3 frameOrigin = placerFrame.TransformPoint(Vector3(0.0f, 0.0f, 0.0f));
-    const float32 axisScale = SplineLayout::LargestAxisScale(placerFrame);
-
-    // Geometry is generated in the PLACER'S LOCAL SPACE so a chunk entity can be
-    // a child carrying an identity transform: the hierarchy system then makes
-    // its world transform exactly the placer's, and the vertices land where they
-    // were conformed. Building in world space instead would need the placer's
-    // transform decomposed out of every chunk pose.
-    const Mathematics::Matrix4x4 invPlacerFrame = SplineLayout::InvertPlacerWorld(candidate.FrameMatrix);
-
-    const float32 localArcLength = data->TotalArcLength;
-    const float32 worldArcLength = SplineLayout::WorldCenterlineLength(localArcLength, placerFrame);
+    const float32 worldArcLength = SplineLayout::WorldCenterlineLength(work.Spline.TotalArcLength, work.FrameMatrix);
     const bool overCenterlineBudget = worldArcLength > SplineLayout::kMaxCenterlineLengthMetres;
     if (overCenterlineBudget && !state.CenterlineBudgetLogged)
     {
@@ -489,259 +546,198 @@ bool SplineExtrudeController::Rebuild(ECS::World& world,
             SplineLayout::kCenterlineStepMetres);
     }
     state.CenterlineBudgetLogged = overCenterlineBudget;
+}
 
-    const bool fitToBanks =
-        recipe.WidthMode == Components::SplineExtrudeWidthMode::FitToBanks;
-    const SweepShape shape = SweepShapeForExtrude();
-    const SweepSamples samples =
-        SampleSweepCenterline(*data, SplineLayout::CenterlineSampleCount(worldArcLength), placerFrame, shape);
-    if (samples.Frames.size() < 2u)
-        return RetireChunks(world, &renderServices.GetMeshGPURegistry(), state);
-
-    const std::vector<ECS::EntityHandle> ignore = CollectConformRayIgnoreList(world);
-    ConformMissTally conformMisses;
-    const bool conform = recipe.ConformMode != Components::SplinePlacementConform::None;
-    const Vector3 worldUp(0.0f, 1.0f, 0.0f);
-
-    // ---- Draped centerline, in the build frame (world axes, so "down" is unambiguous) ----
-    std::vector<SplineLayout::CenterSample> center;
-    center.reserve(samples.Frames.size());
-    for (size_t i = 0; i < samples.Frames.size(); ++i)
+void SplineExtrudeController::AdvanceBuild(UpdateContext& context, const Candidate& candidate,
+                                           const RoadRegions& regions, const ObservedState& observed,
+                                           uint64 groundRevision, ExtrudeState& state)
+{
+    using Step = BuildUnderWay::Step;
+    BuildUnderWay& build = *state.Build;
+    JobSystem::WorkStealingThreadPool* workers = context.World.GetJobSystem();
+    const bool running = build.IsRunning();
+    if (build.Job.HasFailed())
     {
-        const Spline::SplineFrame& frame = samples.Frames[i];
-        Vector3 pos = placerFrame.TransformPoint(frame.Position);
-        const Vector3 worldTangent = SplineLayout::NormalizedOrFallback(
-            placerFrame.TransformPoint(frame.Forward) - frameOrigin, Vector3(0.0f, 0.0f, 1.0f));
-        const Vector3 travel = SplineLayout::NormalizedOrFallback(Vector3(worldTangent.x, 0.0f, worldTangent.z),
-                                                    Vector3(0.0f, 0.0f, 1.0f));
-        if (recipe.LateralOffset != 0.0f)
-        {
-            // Cross(worldUp, travel) is the RIGHT of travel in this LH +Y-up
-            // engine — the same convention the placement recipes use, so a
-            // generated ribbon and a placed path agree about sides.
-            const Vector3 right = SplineLayout::NormalizedOrFallback(Vector3::Cross(worldUp, travel), Vector3(1.0f, 0.0f, 0.0f));
-            pos = pos + right * recipe.LateralOffset;
-        }
-
-        SplineLayout::CenterSample sample;
-        sample.Pos = pos;
-        sample.Normal = worldUp;
-        // An inserted sample casts no ray: DrapeInsertedSamples below gives it
-        // the drape of the probed samples either side.
-        if (conform && samples.Probed[i])
-        {
-            Vector3 hit;
-            Vector3 hitNormal = worldUp;
-            if (ConformRayDown(world, candidate.Anchor, pos, ignore, hit, &hitNormal, &conformMisses,
-                               recipe.ConformTarget))
-            {
-                sample.Pos.y = hit.y;
-                sample.Normal = hitNormal;
-            }
-            else
-                sample.SurfaceValid = false; // keep an unmeasured sample out of the length
-        }
-        center.push_back(sample);
+        FailBuild(context, candidate, regions, observed, groundRevision, state);
+        return;
     }
-    if (conform)
-        DrapeInsertedSamples(samples, placerFrame, center);
-    SplineLayout::HoldSurfaceAcrossGaps(center);
-    if (HoldForPendingBvh(conformMisses, candidate.Entity, state.Hold))
-        return false;
-    ReportConformMisses(conformMisses, candidate.Entity, state.LoggedConformMisses);
-    state.Ground.RecordBuild(conformMisses);
+    // The heights and the tree of the scene's meshes load while a worker samples the centerline.
+    const bool isGroundReady = build.Next > Step::Ground || IsGroundReady(context, candidate.Entity, state);
+    if (running)
+        return;
 
-    const bool lifts = LiftsOffTheGround(world, candidate.Entity, recipe);
-    const float32 lift = recipe.VerticalOffset + (lifts ? kGroundSurfaceLiftMeters : 0.0f);
-    for (SplineLayout::CenterSample& sample : center)
-        sample.Pos.y += lift;
-
-    // ---- Stations: one per draped sample, walked by true 3-D length ----
-    //
-    // FitToBanks does not sweep a cross-section at all: it floods the region the
-    // water occupies over the terrain. It needs its stations in the build frame
-    // (world axes about the anchor), where it lays the terrain lattice, so the two
-    // modes take two station streams off the same draped centreline.
-    SweepStationStream stream =
-        BuildSweepStations(*data, samples, center, invPlacerFrame, profile.NominalHalfWidth,
-                           MapWidthScale(recipe.WidthScale), fitToBanks, shape);
-    std::vector<SG::SplineStripStation>& stations = stream.Local;
-    const std::vector<float32>& worldDistance = stream.WorldDistance;
-
-    // ---- FitToBanks: flood the region, mesh it, and leave ----
-    //
-    // Structurally separate rather than a variation on the sweep: this path has
-    // no profile, no half-width and no end taper. EndTaperMetres is IGNORED here
-    // by design — a region's end is already the rim of the bowl its bed was
-    // carved into, and pinching it to a point would put back the very mismatch
-    // the fill exists to remove.
-    if (fitToBanks)
+    if (build.Next == Step::Centerline && build.Run(&SampleExtrudeCenterline, workers))
+        return;
+    ExtrudeBuild& work = *build.Work;
+    if (build.Next == Step::Ground)
     {
-        state.Models = {};
-        const WaterFillRun fill = BuildWaterFillRun(world, candidate.Anchor, stream.Frame, recipe,
-                                                    candidate.FrameMatrix, ResolveTerrainModifierSystem());
-        ReportWaterFillDiagnostics(fill, candidate.Entity, state.LastFillDiagnostics,
-                                   state.LastFillOutcome);
-        const bool vergeRetired = state.VergeChunks.Retire(world, &renderServices.GetMeshGPURegistry());
-        return CommitChunkMeshes(world, renderServices, candidate, state, fill.Chunks) || vergeRetired;
+        if (!isGroundReady)
+            return;
+        ReadExtrudeGround(context.World, work);
+        if (HoldForPendingBvh(work.Misses, candidate.Entity, state.Hold))
+        {
+            context.SetState(candidate.Entity, BuildState::Held, kHeldForPickingDataReason);
+            return;
+        }
+        state.Ground.BeginBuild();
+        build.Observed.SurfaceRevision = observed.SurfaceRevision;
+        build.GroundRevision = groundRevision;
+        build.SceneDigest = state.SceneDigest.Value;
+        if (LandsOnSceneMeshes(work.Recipe))
+        {
+            const std::span<const PendingConformTarget> loading = PendingTargets(context.World);
+            build.LoadingModels.assign(loading.begin(), loading.end());
+        }
+        build.Next = Step::Meshes;
     }
 
-    // The ends stop somewhere whatever sized the rings, so the taper runs after
-    // the width mode has committed its half-widths. TaperMetres is walked
-    // against the stations' WORLD distances; the drop moves a LOCAL position, so
-    // it is the profile's own EdgeDrop rather than a world metre count.
-    SG::SplineEndTaperParams taperParams;
-    taperParams.TaperMetres = std::max(0.0f, recipe.EndTaperMetres);
-    taperParams.HeightDrop = std::max(0.0f, recipe.EdgeDrop);
-    taperParams.ClosedLoop = data->IsEffectivelyClosed();
-    SG::ApplyEndTaper(stations, taperParams);
-
-    SG::SplineStripParams stripParams;
-    stripParams.WidthScale = MapWidthScale(recipe.WidthScale);
-    stripParams.TilesPerMetreU = recipe.TilesPerMetreU;
-    // V is measured on the LOCAL cross-section; scaling by the placer's
-    // LARGEST axis scale keeps it world metres like U. Under a non-uniform
-    // placer scale this over-tiles edges that run along the smaller axes — the
-    // same accepted degradation as the frame mapping above.
-    stripParams.TilesPerMetreV = recipe.TilesPerMetreV * axisScale;
-    // Stations carry GLOBAL run distances, and chunks share their boundary
-    // stations: one U origin for the whole run is what makes the shared ring
-    // get the same U from both sides.
-    stripParams.UOriginMetres = worldDistance.front();
-    // A closed loop's whole-tile snap is computed ONCE over the full run and
-    // pre-multiplied into the density. The builder's own SnapUForClosedLoop
-    // stays off: it rounds against the span it is given, which per chunk would
-    // drift the density and leave a partial tile at the loop seam.
-    if (data->IsEffectivelyClosed() && std::isfinite(stripParams.TilesPerMetreU) &&
-        stripParams.TilesPerMetreU > 0.0f)
+    if (regions.WaitsForPickingData)
+        context.SetState(candidate.Entity, BuildState::Held, kHeldForPickingDataReason);
+    else
+        context.SetState(candidate.Entity, BuildState::Pending);
+    if (!regions.TrimsKnown)
+        return;
+    // The regions can offer other trims than those that the meshes were swept with.
+    if (build.Next == Step::Landing && !std::ranges::equal(work.Trims, regions.Trims))
+        build.Next = Step::Meshes;
+    if (build.Next == Step::Meshes)
     {
-        const float32 runLength = worldDistance.back() - worldDistance.front();
-        if (runLength > 0.0f)
+        work.Trims.assign(regions.Trims.begin(), regions.Trims.end());
+        if (work.Recipe.WidthMode == Components::SplineExtrudeWidthMode::FitToBanks)
         {
-            const float32 wholeTiles =
-                std::max(1.0f, std::round(runLength * stripParams.TilesPerMetreU));
-            stripParams.TilesPerMetreU = wholeTiles / runLength;
+            FillExtrudeBanks(context.World, ResolveTerrainModifierSystem(), work);
+            build.Next = Step::Landing;
+        }
+        else if (build.Run(&SweepExtrudeMeshes, workers))
+            return;
+    }
+    if (regions.MayLand)
+        LandBuild(context, candidate, observed, groundRevision, state);
+}
+
+bool SplineExtrudeController::IsGroundReady(UpdateContext& context, ECS::EntityHandle entity, ExtrudeState& state)
+{
+    BuildUnderWay& build = *state.Build;
+    const bool heightsLanded = build.GroundAreas.empty() ||
+                               TerrainECS::RequestFinestSurfaceHeights(context.World, build.Work->Anchor, build.GroundAreas) !=
+                                   TerrainECS::FinestHeightsState::Loading;
+    bool waitsForMeshes = false;
+    if (LandsOnSceneMeshes(build.Work->Recipe))
+    {
+        state.Hold.MeshesSince = build.DueVersion;
+        waitsForMeshes = context.Signals.HoldForMeshes(state.Hold);
+    }
+    if (!heightsLanded)
+        context.SetState(entity, BuildState::Held, kHeldForGroundHeightsReason);
+    else if (waitsForMeshes)
+        ReportMeshWait(context.States, RecipeKind::Extrude, entity, state.Hold);
+    else
+        context.SetState(entity, BuildState::Pending);
+    return heightsLanded && !waitsForMeshes;
+}
+
+void SplineExtrudeController::FailBuild(UpdateContext& context, const Candidate& candidate, const RoadRegions& regions,
+                                        const ObservedState& observed, uint64 groundRevision, ExtrudeState& state)
+{
+    const std::unique_ptr<BuildUnderWay> build = std::move(state.Build);
+    Logger::Log::Error("SplineExtrude: the build of entity {} stopped with an error: {}. The pieces that it has stay. Change "
+                       "its spline or a field to build it again.",
+                       candidate.Entity.ToString(), build->Job.GetErrorMessage());
+    build->RecordGround(state.Ground, groundRevision);
+    state.Models = {}; // a chunk that waited for a model waits no longer
+    // The region that offers these trims does not wait for this strip.
+    state.AppliedTrims.assign(regions.Trims.begin(), regions.Trims.end());
+    state.LastBuildFailed = true;
+    EndBuild(context, candidate.Entity, observed, build->Observed, state);
+}
+
+void SplineExtrudeController::LandBuild(UpdateContext& context, const Candidate& candidate,
+                                        const ObservedState& observed, uint64 groundRevision, ExtrudeState& state)
+{
+    const std::unique_ptr<BuildUnderWay> build = std::move(state.Build);
+    ExtrudeBuild& work = *build->Work;
+    ReportConformMisses(work.Misses, candidate.Entity, state.LoggedConformMisses);
+    if (work.Fill)
+        ReportWaterFillDiagnostics(*work.Fill, candidate.Entity, state.LastFillDiagnostics, state.LastFillOutcome);
+    build->RecordGround(state.Ground, groundRevision);
+
+    // A chunk that waits for a model near it lands empty.
+    if (LandsOnSceneMeshes(work.Recipe) && !work.Swept.empty())
+    {
+        const std::vector<bool> waits = HoldChunksForPendingModels(
+            work.Swept, work.ChunkRanges, build->LoadingModels, work.Anchor, candidate.Entity, state.Models);
+        for (size_t chunk = 0; chunk < waits.size(); ++chunk)
+        {
+            if (!waits[chunk])
+                continue;
+            work.Strips[chunk] = {};
+            if (chunk < work.Verges.size())
+                work.Verges[chunk] = {};
         }
     }
-
-    // ---- Paved regions: the strip runs around the arc length they take over ----
-    std::span<const SG::SplineStripStation> sweptStations = stations;
-    std::span<const SplineLayout::CenterSample> sweptCenter = center;
-    TrimmedSweepStations trimmed;
-    std::vector<SplineLayout::CenterSample> trimmedCenter;
-    const bool trimming = !trims.empty() && samples.LocalDistance.size() == stations.size();
-    if (trimming)
-    {
-        const float32 arcScale = Spline::ArcLengthScale(placerFrame);
-        std::vector<float32> roadDistance;
-        roadDistance.reserve(samples.LocalDistance.size());
-        for (const float32 local : samples.LocalDistance)
-            roadDistance.push_back(local * arcScale);
-        const float32 loopMeters = data->IsEffectivelyClosed() ? localArcLength * arcScale : 0.0f;
-        trimmed = TrimSweepStations(stations, roadDistance, loopMeters, trims, candidate.Anchor, invPlacerFrame);
-        for (const uint32 source : trimmed.Source)
-            trimmedCenter.push_back(center[source]);
-        sweptStations = trimmed.Stations;
-        sweptCenter = trimmedCenter;
-    }
-
-    // ---- Chunking: one mesh per ~50 m of run, never across a paved region ----
-    std::vector<std::pair<uint32, uint32>> chunkRanges;
-    // Per chunk, its run's index into trimmed.Runs; the whole run when not trimming.
-    std::vector<uint32> chunkRuns;
-    if (!trimming)
-    {
-        chunkRanges = CarveChunkRanges(worldDistance, kChunkLengthMetres, kMaxChunks);
-        chunkRuns.assign(chunkRanges.size(), 0u);
-    }
-    for (uint32 run = 0; run < trimmed.Runs.size(); ++run)
-    {
-        const auto [first, last] = trimmed.Runs[run];
-        std::vector<float32> runDistance;
-        for (uint32 i = first; i <= last; ++i)
-            runDistance.push_back(trimmed.Stations[i].Distance);
-        for (const auto& [low, high] : CarveChunkRanges(runDistance, kChunkLengthMetres, kMaxChunks))
-        {
-            chunkRanges.emplace_back(first + low, first + high);
-            chunkRuns.push_back(run);
-        }
-    }
-    if (chunkRanges.empty())
-        return RetireChunks(world, &renderServices.GetMeshGPURegistry(), state);
-
-    // A chunk that waits for a model near it builds empty. Only a Scene conform reads models.
-    std::vector<bool> waits(chunkRanges.size(), false);
-    if (conform && recipe.ConformTarget == Components::SplineConformTarget::Scene)
-        waits = HoldChunksForPendingModels(sweptCenter, chunkRanges, PendingTargets(world), candidate.Anchor,
-                                           candidate.Entity, state.Models);
     else
         state.Models = {};
 
-    // Build every chunk's geometry first: the slot plan needs to know which
-    // stretches of the run produced nothing.
-    std::vector<SG::SplineStripMesh> strips(chunkRanges.size());
-    for (uint32 c = 0; c < chunkRanges.size(); ++c)
-    {
-        if (waits[c])
-            continue;
-        const auto [firstStation, lastStation] = chunkRanges[c];
-        const std::span<const SG::SplineStripStation> span = sweptStations.subspan(firstStation,
-                                                                                   lastStation - firstStation + 1u);
-        strips[c] = SG::BuildSplineStrip(profile, span, stripParams);
-    }
+    const Components::SplineExtrude& recipe = candidate.Recipe;
+    context.WorldDirty |= state.Chunks.CommitSlots(context.World, context.MeshRegistry, candidate.Entity,
+                                                   ChunkKeySpace(candidate.Entity), work.Strips,
+                                                   ChunkRenderer(context.RenderServices, recipe), recipe.CastShadows);
+    context.WorldDirty |= state.VergeChunks.CommitSlots(
+        context.World, context.MeshRegistry, candidate.Entity, VergeKeySpace(candidate.Entity), work.Verges,
+        ChunkRenderer(context.RenderServices, VergeLook(recipe)), recipe.CastShadows);
+    state.AppliedLook = LookOf(recipe);
+    state.AppliedTrims = std::move(work.Trims);
+    state.LastBuildFailed = false;
+    state.EmptyReason =
+        state.Chunks.HasChunks() ? std::string_view() : EmptyBuildReason(work.Recipe, state.LastFillOutcome);
+    EndBuild(context, candidate.Entity, observed, build->Observed, state);
+}
 
-    if (!Components::BuildsVerge(recipe))
-    {
-        const bool vergeRetired = state.VergeChunks.Retire(world, &renderServices.GetMeshGPURegistry());
-        return CommitChunkMeshes(world, renderServices, candidate, state, strips) || vergeRetired;
-    }
+void SplineExtrudeController::EndBuild(UpdateContext& context, ECS::EntityHandle entity, const ObservedState& observed,
+                                       const ObservedState& builtFrom, ExtrudeState& state)
+{
+    state.Gate.MarkBuilt(builtFrom);
+    if (observed == builtFrom)
+        SetBuiltState(context, entity, state);
+    else
+        context.SetState(entity, BuildState::Pending);
+}
 
-    // The verge follows each chunk of the strip; a chunk end inside a run is welded to the next chunk.
-    const bool closedRoad = data->IsEffectivelyClosed();
-    std::vector<SG::SplineStripMesh> verges(chunkRanges.size());
-    for (uint32 c = 0; c < chunkRanges.size(); ++c)
-    {
-        if (waits[c])
-            continue;
-        const auto [firstStation, lastStation] = chunkRanges[c];
-        const auto [runFirst, runLast] =
-            trimming ? trimmed.Runs[chunkRuns[c]] : std::pair<uint32, uint32>(0u, static_cast<uint32>(stations.size()) - 1u);
-        const TrimmedRunEdge* startEdge =
-            trimming && firstStation == runFirst ? &trimmed.RunEdges[chunkRuns[c]].first : nullptr;
-        const TrimmedRunEdge* endEdge =
-            trimming && lastStation == runLast ? &trimmed.RunEdges[chunkRuns[c]].second : nullptr;
-        const RoadVergeEnd start{CapsVergeEnd(firstStation == runFirst, closedRoad, startEdge), startEdge};
-        const RoadVergeEnd end{CapsVergeEnd(lastStation == runLast, closedRoad, endEdge), endEdge};
-        verges[c] = BuildRoadVerge(recipe, sweptStations.subspan(firstStation, lastStation - firstStation + 1u), start,
-                                   end, worldDistance.front());
-    }
-    const bool stripDirty = CommitChunkMeshes(world, renderServices, candidate, state, strips);
-    return CommitVergeMeshes(world, renderServices, candidate, state, verges) || stripDirty;
+void SplineExtrudeController::SetBuiltState(UpdateContext& context, ECS::EntityHandle entity, const ExtrudeState& state)
+{
+    if (state.LastBuildFailed)
+        context.SetState(entity, BuildState::Failed, kBuildStepFailedReason);
+    else if (!state.Models.Bounds.empty())
+        context.SetState(entity, BuildState::Held, state.Models.HeldReason);
+    else if (!state.Models.FailedReason.empty())
+        context.SetState(entity, BuildState::Failed, state.Models.FailedReason);
+    else
+        context.SetState(entity, BuildState::Built, state.EmptyReason);
+}
+
+void SplineExtrudeController::Rebind(UpdateContext& context, const Components::SplineExtrude& recipe,
+                                     ExtrudeState& state)
+{
+    state.Chunks.Rebind(context.World, ChunkRenderer(context.RenderServices, recipe), recipe.CastShadows);
+    state.VergeChunks.Rebind(context.World, ChunkRenderer(context.RenderServices, VergeLook(recipe)),
+                             recipe.CastShadows);
+    state.AppliedLook = LookOf(recipe);
 }
 
 bool SplineExtrudeController::RetireChunks(ECS::World& world, Rendering::MeshGPURegistry* registry,
                                            ExtrudeState& state)
 {
+    if (state.Build)
+        state.Build->Abandon();
+    state.Build.reset();
     const bool strip = state.Chunks.Retire(world, registry);
     const bool verge = state.VergeChunks.Retire(world, registry);
     return strip || verge;
 }
 
-bool SplineExtrudeController::CommitVergeMeshes(ECS::World& world, Engine::Renderer::RenderServices& renderServices,
-                                                const Candidate& candidate, ExtrudeState& state,
-                                                const std::vector<SG::SplineStripMesh>& vergeMeshes)
+SplineExtrudeController::ExtrudeLook SplineExtrudeController::LookOf(const Components::SplineExtrude& recipe)
 {
-    std::vector<Mesh> meshes(vergeMeshes.size());
-    for (size_t c = 0; c < vergeMeshes.size(); ++c)
-    {
-        if (vergeMeshes[c].IsValid())
-            meshes[c] = ToEngineMesh(vergeMeshes[c], "SplineExtrude_" + candidate.Entity.ToString() + "_Verge_" +
-                                                         std::to_string(c));
-    }
-    return state.VergeChunks.CommitSlots(world, renderServices.GetMeshGPURegistry(), candidate.Entity,
-                                         VergeKeySpace(candidate.Entity), meshes,
-                                         ChunkRenderer(renderServices, VergeLook(candidate.Recipe)),
-                                         candidate.Recipe.CastShadows);
+    return {recipe.Material, recipe.VergeMaterial, recipe.CastShadows, recipe.ReceiveShadows};
 }
 
 float32 SplineExtrudeController::StripTopHalfWidth(const Components::SplineExtrude& authored, float32 stationHalfWidth)
@@ -749,7 +745,7 @@ float32 SplineExtrudeController::StripTopHalfWidth(const Components::SplineExtru
     const Components::SplineExtrude recipe = SanitizeExtrudeRecipe(authored);
     if (recipe.WidthMode == Components::SplineExtrudeWidthMode::FitToBanks)
         return stationHalfWidth;
-    const SG::SplineProfile profile = BuildRecipeProfile(recipe);
+    const SG::SplineProfile profile = BuildExtrudeProfile(recipe);
     // The walkable surface of every preset is at y = 0 and above; the edge drop and the shoulders are below it.
     float32 top = 0.0f;
     for (const SG::SplineProfilePoint& point : profile.Points)
@@ -771,7 +767,7 @@ std::optional<PavingCapUV> StripCapUV(const Components::SplineExtrude& authored,
     const Components::SplineExtrude recipe = SanitizeExtrudeRecipe(authored);
     if (recipe.WidthMode == Components::SplineExtrudeWidthMode::FitToBanks)
         return std::nullopt;
-    const SG::SplineProfile profile = BuildRecipeProfile(recipe);
+    const SG::SplineProfile profile = BuildExtrudeProfile(recipe);
     if (!profile.IsValid() || profile.Closed)
         return std::nullopt;
     const float32 axisScale = SplineLayout::LargestAxisScale(placerFrame);
@@ -819,26 +815,23 @@ std::optional<PavingCapUV> StripCapUV(const Components::SplineExtrude& authored,
     return uv;
 }
 
-Components::MeshRenderer SplineExtrudeController::ChunkRenderer(Engine::Renderer::RenderServices& renderServices,
+Components::MeshRenderer SplineExtrudeController::ChunkRenderer(Engine::Renderer::RenderServices* renderServices,
                                                                 const Components::SplineExtrude& recipe)
 {
-    // Mint a default material once, so dropping the recipe on a spline renders
-    // something on the first try rather than nothing.
-    if (!m_DefaultMaterialRegistered &&
-        !renderServices.Materials().Registry().Find(DefaultExtrudeMaterialGuid()))
+    if (renderServices)
     {
-        MaterialDocument doc = MaterialDocument::CreateDefaultPBR("Spline Extrude");
-        renderServices.RegisterAndPrewarmMaterial(DefaultExtrudeMaterialGuid(), doc);
+        // Mint a default material once, so dropping the recipe on a spline renders
+        // something on the first try rather than nothing.
+        if (!m_DefaultMaterialRegistered &&
+            !renderServices->Materials().Registry().Find(DefaultExtrudeMaterialGuid()))
+        {
+            MaterialDocument doc = MaterialDocument::CreateDefaultPBR("Spline Extrude");
+            renderServices->RegisterAndPrewarmMaterial(DefaultExtrudeMaterialGuid(), doc);
+        }
+        m_DefaultMaterialRegistered = true;
     }
-    m_DefaultMaterialRegistered = true;
-
-    // Null and unrenderable recipe materials both take the minted default:
-    // binding an unregistered GUID would not retexture the chunks, it would
-    // freeze them at their last registered material (SplinePieceMaterial.h).
-    const bool overrideRenderable =
-        EnsureOverrideMaterialRegistered(renderServices, recipe.Material, m_OverrideMaterials);
     Components::MaterialRef material = recipe.Material;
-    if (!overrideRenderable)
+    if (material.IsNull())
         material.Set(DefaultExtrudeMaterialGuid());
 
     Components::MeshRenderer renderer{};
@@ -851,35 +844,6 @@ Components::MeshRenderer SplineExtrudeController::ChunkRenderer(Engine::Renderer
     renderer.motionVectors = false;
 
     return renderer;
-}
-
-template <typename MeshT>
-bool SplineExtrudeController::CommitChunkMeshes(ECS::World& world,
-                                                Engine::Renderer::RenderServices& renderServices,
-                                                const Candidate& candidate, ExtrudeState& state,
-                                                const std::vector<MeshT>& chunkMeshes)
-{
-    const Components::SplineExtrude& recipe = candidate.Recipe;
-    if (chunkMeshes.empty())
-        return RetireChunks(world, &renderServices.GetMeshGPURegistry(), state);
-
-    const Components::MeshRenderer renderer = ChunkRenderer(renderServices, recipe);
-    state.AppliedLook = {recipe.Material, recipe.VergeMaterial, recipe.CastShadows, recipe.ReceiveShadows};
-
-    // An invalid chunk stays an empty mesh: its slot is a hole.
-    std::vector<Mesh> meshes(chunkMeshes.size());
-    for (size_t c = 0; c < chunkMeshes.size(); ++c)
-    {
-        if (chunkMeshes[c].IsValid())
-        {
-            meshes[c] = ToEngineMesh(chunkMeshes[c], "SplineExtrude_" +
-                                                         candidate.Entity.ToString() + "_" +
-                                                         std::to_string(c));
-        }
-    }
-    return state.Chunks.CommitSlots(world, renderServices.GetMeshGPURegistry(), candidate.Entity,
-                                    ChunkKeySpace(candidate.Entity), meshes, renderer,
-                                    recipe.CastShadows);
 }
 
 } // namespace GameEngine::SplineRecipes

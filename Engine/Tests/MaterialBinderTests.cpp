@@ -20,6 +20,7 @@
 #include "AssetCore/GUID.h"
 #include "Engine/Rendering/DepthDrawRecorder.h"
 #include "Engine/Rendering/DrawBindings.h"
+#include "Engine/Rendering/FrameSlotKeywords.h"
 #include "Engine/Rendering/Material.h"
 #include "Engine/Rendering/MaterialBinder.h"
 #include "Engine/Rendering/PassBindingContext.h"
@@ -35,7 +36,7 @@
 #include "Types/StringId.h"
 
 #include "EngineLogCapture.h"
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 using namespace GameEngine;
 using namespace GameEngine::Rendering;
@@ -107,7 +108,7 @@ PassBindingContext MakeEmptyPassContext()
 
 TEST(MaterialBinderTests, BuildSetForBinding_PerDrawScopeIsUncached)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -156,7 +157,7 @@ TEST(MaterialBinderTests, BuildSetForBinding_PerDrawScopeIsUncached)
 
 TEST(MaterialBinderTests, BindlessTextureSet_ShortCircuitsToGlobalSet)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -186,7 +187,7 @@ TEST(MaterialBinderTests, BindlessTextureSet_ShortCircuitsToGlobalSet)
 
     Material mat = Material::TestFactory::Create(GUID::Generate(), "Bindless", 16u);
     Material::TestFactory::SetShaderMeta(mat, meta);
-    // The short-circuit is driven by the set's shape (IsBindlessTextureSet) +
+    // The short-circuit is driven by the set's class (DescriptorSetClass) +
     // TextureService::IsBindlessEnabled, not by any material variant keyword.
 
     auto& binder = rs.Materials().Binder();
@@ -197,8 +198,96 @@ TEST(MaterialBinderTests, BindlessTextureSet_ShortCircuitsToGlobalSet)
     EXPECT_EQ(h, globalBindless)
         << "Bindless texture set must short-circuit to the engine's global set";
 
+    // A finalized set carries its class, so a bind reads no binding name: another name changes nothing.
+    FinalizeSetLayout(meta->Sets[0]);
+    meta->Sets[0].Bindings[0].Name = "NoTextureSetOfTheEngine";
+    EXPECT_EQ(binder.BuildSetForBinding(pass, mat, 1, draw), globalBindless)
+        << "a bind of a finalized set must not compare the names of its bindings";
+
     rs.Shutdown();
     device->Shutdown();
+}
+
+// -- Test ---------------------------------------------------------------------
+// The compatibility profile's texture set (binding 0 named ge_MaterialTextures0) binds the set that TextureService
+// holds for the material. The binder builds none from the reflected bindings.
+
+TEST(MaterialBinderTests, MaterialTextureSet_BindsTheSetOfTheMaterial)
+{
+    DeviceDesc desc{};
+    desc.preferredAPI                  = GraphicsAPI::Vulkan;
+    desc.enableDynamicRendering        = true;
+    desc.forceDisableBindlessResources = true;
+    auto device = CreateTestDevice(desc);
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+
+    RenderServices rs;
+    ASSERT_TRUE(rs.Initialize(device.get()));
+    ASSERT_FALSE(rs.Textures().IsBindlessEnabled());
+
+    auto meta = std::make_shared<ShaderMeta>();
+    DescriptorSetMeta s{};
+    s.Set = 1;
+    DescriptorBindingMeta b{};
+    b.Binding    = 0;
+    b.Name       = "ge_MaterialTextures0";
+    b.Type       = ShaderMetaBindingType::kSampledImage;
+    b.StagesMask = ShaderMetaStage::kFragment;
+    s.Bindings.push_back(b);
+    FinalizeSetLayout(s);
+    meta->Sets.push_back(s);
+
+    Material mat = Material::TestFactory::Create(GUID::Generate(), "Compat", 16u);
+    Material::TestFactory::SetShaderMeta(mat, meta);
+
+    const auto materialSet = rs.Textures().MaterialTextureSet(mat);
+    ASSERT_TRUE(materialSet.IsValid());
+    auto pass = MakeEmptyPassContext();
+    EXPECT_EQ(rs.Materials().Binder().BuildSetForBinding(pass, mat, 1, DrawBindings{}), materialSet);
+
+    rs.Shutdown();
+    device->Shutdown();
+}
+
+// -- Test ---------------------------------------------------------------------
+// FinalizeSetLayout stores which texture set of the engine a reflected set stands for: binding 0 decides, by its
+// name and its image type, at any place in the list.
+
+TEST(MaterialBinderTests, FinalizeSetLayoutStoresTheClassOfTheSet)
+{
+    struct Case
+    {
+        std::vector<DescriptorBindingMeta> Bindings;
+        DescriptorSetClass Expected;
+    };
+    const auto binding = [](uint32_t index, const char* name, uint32_t type) {
+        DescriptorBindingMeta meta{};
+        meta.Binding = index;
+        meta.Name = name;
+        meta.Type = type;
+        return meta;
+    };
+    using namespace ShaderMetaBindingType;
+    const Case cases[] = {
+        {{binding(0, "ge_BindlessTextures", kSampledImage)}, DescriptorSetClass::BindlessTextures},
+        {{binding(0, "ge_BindlessTextures", kCombinedImageSampler)}, DescriptorSetClass::BindlessTextures},
+        {{binding(1, "ge_BindlessSamplers", kSampler), binding(0, "ge_BindlessTextures", kSampledImage)},
+         DescriptorSetClass::BindlessTextures},
+        {{binding(0, "ge_MaterialTextures0", kSampledImage), binding(64, "ge_MaterialSampler0", kSampler)},
+         DescriptorSetClass::MaterialTextures},
+        {{binding(1, "ge_BindlessTextures", kSampledImage)}, DescriptorSetClass::Reflected},
+        {{binding(0, "ge_BindlessTextures", kStorageBuffer)}, DescriptorSetClass::Reflected},
+        {{binding(0, "Cam", kUniformBuffer), binding(1, "ShadowMap", kSampledImage)}, DescriptorSetClass::Reflected},
+    };
+    for (const Case& expected : cases)
+    {
+        DescriptorSetMeta set{};
+        set.Bindings = expected.Bindings;
+        FinalizeSetLayout(set);
+        EXPECT_EQ(set.Class, expected.Expected)
+            << set.Bindings[0].Name << " at binding " << set.Bindings[0].Binding << ", type " << set.Bindings[0].Type;
+    }
 }
 
 // -- Test ---------------------------------------------------------------------
@@ -207,7 +296,7 @@ TEST(MaterialBinderTests, BindlessTextureSet_ShortCircuitsToGlobalSet)
 
 TEST(MaterialBinderTests, NameDriven_DrawBindingsShadowsPassResources)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -288,7 +377,7 @@ DescriptorSetHandle BuildDepthPassCamSet(MaterialBinder& binder, const Material&
 // (two types at one slice), the second spot shadow pass with the first one's.
 TEST(MaterialBinderTests, PerPassCache_DistinguishesByInstanceIndex)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -365,7 +454,7 @@ TEST(MaterialBinderTests, DepthPassInstanceIndex_EachTypeAndSliceHasItsOwnKey)
 // device's set cache serves the same set again, not a new set every frame.
 TEST(MaterialBinderTests, PerPassSet_RepeatsAtTheFrameRingDepth)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -455,7 +544,7 @@ static std::shared_ptr<ShaderMeta> MakeBufferSetMeta(uint32_t type, std::initial
 // ring slot, the bind of a frame uses again what the earlier frames built and requests no memory.
 TEST(MaterialBinderTests, PerPassSet_ASteadyBindRequestsNoMemory)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -515,7 +604,7 @@ TEST(MaterialBinderTests, PerPassSet_ASteadyBindRequestsNoMemory)
 // another material with more bindings gets the set of its own layout, the one the device caches.
 TEST(MaterialBinderTests, PerPassSet_ABindAfterAnotherMaterialGetsTheSetOfItsOwnLayout)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -572,7 +661,7 @@ TEST(MaterialBinderTests, PerPassSet_ABindAfterAnotherMaterialGetsTheSetOfItsOwn
 // binding types, bound one after the other, each get the set of their own layout.
 TEST(MaterialBinderTests, PerPassSet_ABindAfterALayoutOfOtherTypesGetsTheSetOfItsOwnLayout)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -635,7 +724,7 @@ TEST(MaterialBinderTests, PerPassSet_ABindAfterALayoutOfOtherTypesGetsTheSetOfIt
 
 TEST(MaterialBinderTests, PerPassL1_DoesNotServeADeadBindersHandle)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -705,7 +794,7 @@ TEST(MaterialBinderTests, PerPassL1_DoesNotServeADeadBindersHandle)
 // fetch fault -> device lost. When a provider exists, the flag stays false.
 TEST(MaterialBinderTests, BuildSetForBindingFromMeta_FlagsUnresolvableStaticBuffer)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -762,7 +851,7 @@ TEST(MaterialBinderTests, BuildSetForBindingFromMeta_FlagsUnresolvableStaticBuff
 // past the width of the warn-once mask.
 TEST(MaterialBinderTests, BuildSetForBindingFromMeta_LogsASkipAtAHighBindingOnce)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -842,7 +931,7 @@ DescriptorBindingMeta ImageBinding(const char* name, bool depth, bool arrayed, b
 
 TEST(MaterialBinderTests, SlotDefault_HasTheSlotsShape)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -896,7 +985,7 @@ TEST(MaterialBinderTests, SlotDefault_HasTheSlotsShape)
 // buffers: the set flags unresolvable so the draw is skipped, the same rule as an unbound buffer.
 TEST(MaterialBinderTests, BuildSetForBindingFromMeta_FlagsAnUnresolvedSlotWithNoDefaultShape)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -928,6 +1017,77 @@ TEST(MaterialBinderTests, BuildSetForBindingFromMeta_FlagsAnUnresolvedSlotWithNo
         binder.BuildSetForBindingFromMeta(pass, mat, setMeta, draw, &unresolvable);
         EXPECT_FALSE(unresolvable) << "a depth-array slot binds its default";
     }
+
+    rs.Shutdown();
+    device->Shutdown();
+}
+
+// -- Unfilled frame slots -------------------------------------------------------
+// A set-0 frame slot of kFrameSlotKeywords on a pass without the slot's keyword is left out on purpose: a
+// quiet Debug line. With the keyword, or for any other slot, the provider failed: a Warning.
+
+TEST(MaterialBinderTests, ClassifyUnresolvedFrameSlot_IsExpectedOnlyForATableSlotWithoutItsKeyword)
+{
+    const StringId irradiance = HashStringId("ge_irradianceCube");
+    EXPECT_EQ(ClassifyUnresolvedFrameSlot(0, irradiance, MaterialKeyword::None), UnresolvedSlotCase::Expected);
+    EXPECT_EQ(ClassifyUnresolvedFrameSlot(0, irradiance, MaterialKeyword::IBL), UnresolvedSlotCase::Failed);
+    EXPECT_EQ(ClassifyUnresolvedFrameSlot(2, irradiance, MaterialKeyword::None), UnresolvedSlotCase::Failed);
+    EXPECT_EQ(ClassifyUnresolvedFrameSlot(0, HashStringId("ge_notAFrameSlot"), MaterialKeyword::None),
+              UnresolvedSlotCase::Failed);
+}
+
+TEST(MaterialBinderTests, BuildSetForBindingFromMeta_QuietFrameSlotDoesNotHideAFailedProvider)
+{
+    auto device = MakeHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+
+    RenderServices rs;
+    ASSERT_TRUE(rs.Initialize(device.get()));
+    auto& binder = rs.Materials().Binder();
+    Material mat = Material::TestFactory::Create(GUID::Generate(), "QuietFrameSlot", 16u);
+    Material::TestFactory::SetShaderMeta(mat, std::make_shared<ShaderMeta>());
+
+    // Binding 41 of set 0 is used by no other test of this suite, so no earlier report holds its bits.
+    DescriptorSetMeta setMeta{};
+    setMeta.Set = 0;
+    DescriptorBindingMeta shadowSlot = ImageBinding("ge_shadowMapArray", true, true, false);
+    shadowSlot.Binding = 41;
+    setMeta.Bindings.push_back(shadowSlot);
+
+    const auto countLines = [](const std::vector<Logger::LogMessage>& lines, Logger::LogLevel level)
+    {
+        return std::count_if(lines.begin(), lines.end(), [level](const Logger::LogMessage& line)
+                             { return line.Level == level && line.Message.find("binding=41 ") != std::string::npos; });
+    };
+    const auto bindWith = [&](MaterialKeyword passKeywords)
+    {
+        auto pass = MakeEmptyPassContext();
+        pass.PassKeywords = passKeywords;
+        DrawBindings draw{};
+        bool unresolvable = false;
+        binder.BuildSetForBindingFromMeta(pass, mat, setMeta, draw, &unresolvable);
+        EXPECT_FALSE(unresolvable) << "the slot binds its default";
+        Logger::Log::Flush();
+    };
+
+    // One capture spans the three steps, so the zero of step 3 is read from a sink that step 2 showed live.
+    std::vector<Logger::LogMessage> lines;
+    GameEngine::TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Debug);
+
+    bindWith(MaterialKeyword::None);
+    EXPECT_EQ(countLines(lines, Logger::LogLevel::Debug), 1) << "a pass without Shadows leaves the slot out on purpose";
+    EXPECT_EQ(countLines(lines, Logger::LogLevel::Warning), 0);
+    const bool namesTheMaterial = std::any_of(lines.begin(), lines.end(), [](const Logger::LogMessage& line)
+                                              { return line.Message.find("material 'QuietFrameSlot'") != std::string::npos; });
+    EXPECT_TRUE(namesTheMaterial);
+
+    bindWith(MaterialKeyword::Shadows);
+    EXPECT_EQ(countLines(lines, Logger::LogLevel::Warning), 1)
+        << "the quiet report of step 1 must not take the report of a failed shadow provider";
+
+    bindWith(MaterialKeyword::Shadows | MaterialKeyword::GTAO);
+    EXPECT_EQ(countLines(lines, Logger::LogLevel::Warning), 1) << "a failed provider warns once";
 
     rs.Shutdown();
     device->Shutdown();
@@ -965,7 +1125,7 @@ PassBindingContext MakePopulatedPassContext()
 
 TEST(MaterialBinderTests, InvalidateStickyBinds_FirstDiffPreservesLowerSetsClearsHigher)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -1010,7 +1170,7 @@ TEST(MaterialBinderTests, InvalidateStickyBinds_FirstDiffPreservesLowerSetsClear
 
 TEST(MaterialBinderTests, InvalidateStickyBinds_AllLayoutsMatchPreservesEverySet)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -1043,7 +1203,7 @@ TEST(MaterialBinderTests, InvalidateStickyBinds_AllLayoutsMatchPreservesEverySet
 
 TEST(MaterialBinderTests, InvalidateStickyBinds_FirstSlotDiffersClearsAllSets)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -1076,7 +1236,7 @@ TEST(MaterialBinderTests, InvalidateStickyBinds_FirstSlotDiffersClearsAllSets)
 
 TEST(MaterialBinderTests, InvalidateStickyBinds_EmptyLayoutsConservativelyClearsAll)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -1116,7 +1276,7 @@ TEST(MaterialBinderTests, InvalidateStickyBinds_EmptyLayoutsConservativelyClears
 
 TEST(MaterialBinderTests, VariantCacheEviction_ConcurrentEnqueueAccumulates)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
@@ -1168,7 +1328,7 @@ TEST(MaterialBinderTests, VariantCacheEviction_ConcurrentEnqueueAccumulates)
 
 TEST(MaterialBinderTests, VariantCacheEviction_BeginWorldDrawFrameDrainsQueue)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 

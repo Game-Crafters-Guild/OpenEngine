@@ -37,19 +37,20 @@ On level ground the blurred band is `2 × r / sin(elevation)` wide, where `r = d
 
 ## What it costs
 
-The shadow is computed once into a map laid along the sun's direction, and every lit pixel reads it once. The map is recomputed only when it has to be:
+The shadow is computed once into a map laid along the sun's direction, and every lit pixel reads it once. A terrain pixel near enough to read the map reads it four more times to find walls, and four more on a wall. The map is recomputed only when it has to be:
 
-- **A still sun:** never. The terrain's shadow costs one texture read per lit pixel.
+- **A still sun:** never. The terrain's shadow costs one texture read per lit pixel of other surfaces; a terrain pixel near enough to read the map makes five, and nine on a wall; a far terrain pixel reads the prefiltered shadow once.
 - **An animated day** (the animate toggle beside `Sky Environment → Time of Day`): whenever the sun has moved, which is most frames. The recomputation takes a fraction of a millisecond on a desktop GPU for a 4 km terrain at one sample per meter, and less for smaller terrains.
 - **Sculpting:** only the part of the map that the edited area can shadow.
 
-The map takes four bytes per sample (the shadow's height and the distance to what casts it): under 3 MiB for a 600 m terrain at one sample per meter, and at most 64 MiB for the largest terrains, whose map uses a slightly coarser sample than their height data.
+The maps take eight bytes per sample (the shadow's height, the distance to what casts it, and the ground's height): under 3 MiB for a 600 m terrain at one sample per meter, and at most 128 MiB for the largest terrains, whose map uses a slightly coarser sample than their height data.
 
 ## Limits
 
 :::caution[Not yet]
 
 - **The edge's resolution.** The map has one sample per height-data cell (slightly coarser on the largest terrains), so a shadow starts up to one sample behind the ridge crest that casts it.
+- **Walls.** On ground that rises faster than the map's sample can hold (a cliff face steeper than about 60 degrees across one sample), the `Cascades` mode takes the shadow at the face's own height, so the shadow's edge on the face is a line with no step. Where the map's samples hold the ground that casts the shadow, the edge's height on the face is within about one map sample times the tangent of the sun's elevation of the true edge. On a test terrain with 1 m samples, the largest measured error is 0.45 m under a 30-degree sun and 1.85 m under a 65-degree sun. On real terrain the error can be much larger, because the map holds the casting ground only at its own samples. A narrow crest between samples casts too low a shadow, so part of a face that the crest shades stays lit, and the foot of a face can stay dark where the heights say that it is lit. On a cut wall about 50 m tall on an 8 km terrain (2.83 m samples) under a 37-degree sun, dark teeth rise up to 17 m from the wall's foot, and 9 to 16 percent of the sun-facing face is lit where the heights cast a shadow. The `Ray traced` mode keeps the map's shadow on such a face, a comb of teeth one map sample wide.
 - **Streamed (atlas-backed) terrains and planets** cast no terrain shadow yet.
 - **One terrain.** With several terrains active, the one the terrain renderer draws casts.
 - **The compatibility renderer profile** (web) has no terrain shadow.

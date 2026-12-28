@@ -557,14 +557,14 @@ void RegisterLoreVcsProvider()
                std::filesystem::is_directory(projectRoot / ".urc", ec);
     };
     descriptor.Integration = []() -> IVCSIntegration& { return LoreIntegration::GetInstance(); };
-    descriptor.Initialize = [](const std::filesystem::path& projectRoot,
+    descriptor.Initialize = [](const std::filesystem::path& projectRoot, VCSStatusPollHost& statusPolls,
                                std::function<void()> statusChanged) {
         auto& lore = LoreIntegration::GetInstance();
         LoreSettings settings;
         (void)settings.Load();
 
         const std::filesystem::path exe = settings.GetLoreExecutable();
-        const bool ok = exe.empty() ? lore.Initialize(projectRoot) : lore.Initialize(projectRoot, exe);
+        const bool ok = lore.Initialize(projectRoot, statusPolls, exe);
         if (!ok)
             return false;
 
@@ -572,8 +572,12 @@ void RegisterLoreVcsProvider()
         lore.SetStatusChangedCallback(std::move(statusChanged));
         return true;
     };
-    descriptor.GetBaseContent = [](const std::filesystem::path& filePath) -> std::string {
-        return LoreIntegration::GetInstance().ReadCommittedContent(filePath);
+    descriptor.GetBaseContent = [](const std::filesystem::path& filePath) -> std::optional<std::string> {
+        // ReadCommittedContent gives an empty string for a failed read and for no base alike.
+        std::string content = LoreIntegration::GetInstance().ReadCommittedContent(filePath);
+        if (content.empty())
+            return std::nullopt;
+        return content;
     };
     descriptor.OpenExternalDiff = [](const std::filesystem::path& filePath) {
         auto& lore = LoreIntegration::GetInstance();

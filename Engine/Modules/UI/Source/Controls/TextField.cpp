@@ -17,6 +17,7 @@
 
 #include "Logger/Logger.h"
 #include "UI/Internal/AttributeAccess.h"
+#include "../TextShapeCache.h"
 #include "../UIManager/UIManager_Internal.h"
 
 #include <algorithm>
@@ -130,10 +131,11 @@ TextInput::PointerGeometry TextInput::BuildPointerGeometry(const ResolvedStyle& 
     const ContentBox cb =
         ComputeContentBox(x, y, W, H, style.Layout.Padding, style.Layout.BorderWidth, 1.0f);
 
+    const TextAlign align = EffectiveTextAlign(style.Visual, measure.metrics.isRightToLeft);
     float xBase = cb.X;
-    if (style.Visual.TextAlign == TextAlign::Center)
+    if (align == TextAlign::Center)
         xBase = cb.X + (cb.W - textWidth) * 0.5f;
-    else if (style.Visual.TextAlign == TextAlign::Right)
+    else if (align == TextAlign::Right)
         xBase = cb.X + cb.W - textWidth;
 
     // Overflowing content is left-anchored and scrolled — the anchor rule

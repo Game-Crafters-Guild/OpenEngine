@@ -28,8 +28,9 @@ class AssetManager;
 //     (plain dev package)      |  <alias>/<rel>    |  persisted to pkg .assetdb
 //   Embedded, manifest         | STORED (manifest  | DERIVED FALLBACK
 //     (published/extracted;    |  merged into pkg  |  <alias>/<rel> + advisory
-//     MUTABLE stored identity) |  .assetdb, wins   |  Info advising republish;
-//                              |  conflicts)       |  persisted to pkg .assetdb
+//     MUTABLE stored identity) |  .assetdb: a file |  Info advising republish;
+//                              |  renamed there    |  persisted to pkg .assetdb
+//                              |  keeps its GUID)  |
 //   Engine, manifest           | STORED (manifest  | REJECTED (IsImmutable) —
 //     (MakeEnginePackageMount) |  IS the store)    |  republish to add files
 //   Engine, no manifest        | derived, scanned  | derived, not persisted

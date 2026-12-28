@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "DebugServer/SceneDegradedReport.h"
+#include "Types/PathUtils.h"
 
 #include <cstddef>
 #include <optional>
@@ -92,19 +93,23 @@ TEST(SceneDegradedReport, RowsComeFromTheOutstandingRecordNotTheLoadTimeOne)
         << "the retired row is gone from the list, not merely re-flagged";
 }
 
-// droppedCount is the never-preserved subset of the outstanding record: what a save drops now.
-TEST(SceneDegradedReport, DroppedCountTracksTheNeverPreservedRows)
+// droppedCount is what a save drops now: the outstanding rows whose text is not preserved, without the rows of a prefab
+// file, which a save of the scene does not write.
+TEST(SceneDegradedReport, DroppedCountTracksTheNeverPreservedRowsOfTheScene)
 {
-    const SceneLoadDegraded atLoad =
-        MakeRecord({MakeSkip("Light", "type", true), MakeSkip("Ghost", "field", false)});
-    const SceneLoadDegraded outstanding = MakeRecord({MakeSkip("Ghost", "field", false)});
+    SceneDegradation::Skip ofTheScene = MakeSkip("Ghost", "field", false);
+    ofTheScene.file = "C:/scenes/degraded.scene";
+    SceneDegradation::Skip ofAPrefab = ofTheScene;
+    ofAPrefab.file = "C:/prefabs/Lamp.PREFAB";
+    const SceneLoadDegraded atLoad = MakeRecord({MakeSkip("Light", "type", true), ofTheScene, ofAPrefab});
+    const SceneLoadDegraded outstanding = MakeRecord({ofTheScene, ofAPrefab});
 
     const nlohmann::json r = BuildSceneDegradedReport(atLoad, outstanding, 0);
 
     EXPECT_EQ(r["droppedCount"], 1u);
-    EXPECT_EQ(r["loadTimeCount"], 2u);
-    EXPECT_EQ(r["outstandingCount"], 1u);
-    ASSERT_EQ(r["skips"].size(), 1u);
+    EXPECT_EQ(r["loadTimeCount"], 3u);
+    EXPECT_EQ(r["outstandingCount"], 2u);
+    ASSERT_EQ(r["skips"].size(), 2u);
     EXPECT_EQ(r["skips"][0]["preserved"], false);
 }
 
@@ -158,4 +163,20 @@ TEST(SceneDegradedReport, DroppedCountFollowsTheOutstandingRecord)
 
     EXPECT_EQ(r["droppedCount"], 0u);
     EXPECT_EQ(r["loadTimeCount"], 2u);
+}
+
+// A scene and an included file in a folder whose name holds a Greek and a Hebrew letter: the reply names both in UTF-8.
+TEST(SceneDegradedReport, PathsWithLettersOutsideTheCodePageAreUtf8)
+{
+    const std::string scene = "C:/scenes/\xCE\xA9\xD7\x90/degraded.scene";
+    SceneDegradation::Skip skip = MakeSkip("Light", "type", true);
+    skip.file = GameEngine::PathFromUtf8(scene);
+    SceneLoadDegraded atLoad = MakeRecord({skip});
+    atLoad.DocumentPath = GameEngine::PathFromUtf8(scene);
+
+    nlohmann::json r;
+    ASSERT_NO_THROW(r = BuildSceneDegradedReport(atLoad, atLoad, 0));
+    EXPECT_EQ(r["path"], scene);
+    ASSERT_EQ(r["skips"].size(), 1u);
+    EXPECT_EQ(r["skips"][0]["file"], scene);
 }

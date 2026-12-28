@@ -16,8 +16,8 @@
 
 #include "AssetCore/GUID.h"
 #include "Assets/ModelAsset.h"
-#include "Components/Animation/AnimatedNodeRef.h"
 #include "Components/Animation/Animator.h"
+#include "Components/Animation/BoneSocket.h"
 #include "Components/Animation/SkeletonRef.h"
 #include "Components/Hierarchy.h"
 #include "Components/Name.h"
@@ -29,7 +29,7 @@
 #include "Engine/Rendering/RenderServices.h"
 #include "Rendering/Core/Device.h"
 
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 #include <cstring>
 #include <string>
@@ -55,6 +55,19 @@ GameEngine::ImportedSceneNodeData MakeNode(const char* name,
     node.Transform[12] = worldX;      // column-major: [12] = translation.x
     node.LocalTransform[12] = localX;
     return node;
+}
+
+// A skeleton of `boneCount` nodes named "Node0", "Node1" and so on, so each node has a key.
+uint32_t MakeKeyedSkeleton(uint32_t boneCount)
+{
+    auto& store = GameEngine::Engine::Renderer::SkeletonStore::Instance();
+    const uint32_t skeletonId = store.CreateSkeleton(boneCount);
+    auto* skeleton = store.Get(skeletonId);
+    skeleton->BoneNames.clear();
+    for (uint32_t bone = 0; bone < boneCount; ++bone)
+        skeleton->BoneNames.push_back("Node" + std::to_string(bone));
+    skeleton->BuildBoneNameLookup();
+    return skeletonId;
 }
 
 std::unordered_map<std::string, GameEngine::ECS::EntityHandle> CollectByName(GameEngine::ECS::World& world)
@@ -111,14 +124,14 @@ TEST(ModelEntityFactoryHelperNodes, ChildListedBeforeParentAttachesToParentWithL
 }
 
 // A parent index absent from importedNodes IS a bone: the node roots under the
-// container with its world transform and gets the animation-follow components.
+// container with its world transform and follows its node through a factory socket.
 TEST(ModelEntityFactoryHelperNodes, BoneParentedNodeRootsWithWorldTransform)
 {
     GameEngine::Engine::Renderer::RenderServices rs;
     GameEngine::ECS::World world;
 
     GameEngine::ModelAsset model(GameEngine::GUID::Generate(), "helpers.fbx");
-    model.SetSkeletonIdForTest(kTestSkeletonId);
+    model.SetSkeletonIdForTest(MakeKeyedSkeleton(6));
     model.SetSceneNodesForTest([] {
         GameEngine::Vector<GameEngine::ImportedSceneNodeData> nodes;
         nodes.push_back(MakeNode("Socket", 5, 99, kChildWorldX, kChildLocalX));
@@ -142,13 +155,11 @@ TEST(ModelEntityFactoryHelperNodes, BoneParentedNodeRootsWithWorldTransform)
     EXPECT_FLOAT_EQ((xf->GetPosition() - GameEngine::Mathematics::WorldPosition{}).x, kChildWorldX)
         << "a bone-parented node must carry its world transform";
 
-    const auto* skeletonRef = world.GetComponent<GameEngine::Components::SkeletonRef>(socket);
-    ASSERT_NE(skeletonRef, nullptr) << "a bone-parented node must follow the skeleton";
-    EXPECT_EQ(skeletonRef->skeletonId, kTestSkeletonId);
-
-    const auto* nodeRef = world.GetComponent<GameEngine::Components::AnimatedNodeRef>(socket);
-    ASSERT_NE(nodeRef, nullptr);
-    EXPECT_EQ(nodeRef->nodeIndex, 5u);
+    const auto* boneSocket = world.GetComponent<GameEngine::Components::BoneSocket>(socket);
+    ASSERT_NE(boneSocket, nullptr) << "a bone-parented node must follow the skeleton";
+    EXPECT_EQ(boneSocket->BoneNameView(), "Node5");
+    EXPECT_TRUE(boneSocket->InheritBoneScale);
+    EXPECT_EQ(world.GetComponent<GameEngine::Components::SkeletonRef>(socket), nullptr);
 }
 
 // One mesh whose node turns it 90 degrees about X (the Damaged Helmet's +X-up
@@ -156,7 +167,7 @@ TEST(ModelEntityFactoryHelperNodes, BoneParentedNodeRootsWithWorldTransform)
 // carries the node's turn, so a game turning the root turns the whole model.
 TEST(ModelEntityFactoryRoot, ASoleMeshTurnedByItsNodeSitsBelowAnIdentityRoot)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
     GameEngine::Engine::Renderer::RenderServices rs;
@@ -211,7 +222,7 @@ TEST(ModelEntityFactoryRoot, ASoleMeshTurnedByItsNodeSitsBelowAnIdentityRoot)
 // container root, which takes the model's one Animator; the mesh entity takes none.
 TEST(ModelEntityFactoryRoot, AContainerRootTakesTheOnlyAnimator)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
     GameEngine::Engine::Renderer::RenderServices rs;
@@ -256,21 +267,19 @@ TEST(ModelEntityFactoryRoot, AContainerRootTakesTheOnlyAnimator)
     device->Shutdown();
 }
 
-// One rigid mesh on an animated node at an identity rest pose: the clip drives the
-// mesh entity's Transform through its AnimatedNodeRef, so that entity sits below a
-// container root that the clip never writes.
+// One rigid mesh on an animated node at an identity rest pose: the node's carrier
+// follows the node's pose and the mesh sits under it, below a container root that
+// the pose never writes.
 TEST(ModelEntityFactoryRoot, ASoleMeshOnAnAnimatedNodeSitsBelowTheRoot)
 {
-    auto device = CreateVulkanDeviceFast();
+    auto device = MakeHeadlessDevice();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
     GameEngine::Engine::Renderer::RenderServices rs;
     ASSERT_TRUE(rs.Initialize(device.get()));
     GameEngine::ECS::World world;
 
-    auto& store = GameEngine::Engine::Renderer::SkeletonStore::Instance();
-    const uint32_t skeletonId = store.CreateSkeleton(1);
-    ASSERT_NE(store.Get(skeletonId), nullptr);
+    const uint32_t skeletonId = MakeKeyedSkeleton(1);
 
     GameEngine::ModelAsset model(GameEngine::GUID::Generate(), "spinner.gltf");
     model.SetMeshesForTest([] {
@@ -290,9 +299,14 @@ TEST(ModelEntityFactoryRoot, ASoleMeshOnAnAnimatedNodeSitsBelowTheRoot)
     ASSERT_TRUE(result.rootEntity.IsValid());
     ASSERT_EQ(result.submeshEntities.size(), 1u);
     const auto mesh = result.submeshEntities[0];
-    ASSERT_NE(mesh, result.rootEntity) << "the clip would write the transform a game sets";
-    EXPECT_EQ(world.GetComponent<GameEngine::Components::AnimatedNodeRef>(result.rootEntity), nullptr);
-    EXPECT_NE(world.GetComponent<GameEngine::Components::AnimatedNodeRef>(mesh), nullptr);
+    ASSERT_NE(mesh, result.rootEntity) << "the pose would write the transform a game sets";
+    const auto* parent = world.GetComponent<GameEngine::Components::Parent>(mesh);
+    ASSERT_NE(parent, nullptr);
+    ASSERT_NE(world.GetComponent<GameEngine::Components::BoneSocket>(parent->Entity), nullptr)
+        << "the mesh does not sit under its node's carrier";
+    const auto* carrierParent = world.GetComponent<GameEngine::Components::Parent>(parent->Entity);
+    ASSERT_NE(carrierParent, nullptr);
+    EXPECT_EQ(carrierParent->Entity, result.rootEntity);
 
     device->Shutdown();
 }

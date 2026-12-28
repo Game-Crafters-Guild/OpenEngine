@@ -38,7 +38,7 @@ namespace GameEngine::Engine::Renderer::Pipeline::Nodes
 // The chain traces View.DepthResolvedPostOcean, the view depth after its last
 // writer, and marches the nearest-surface pyramid (View.SSRHiZ) this node builds
 // from that same depth, so the march and the hit test see the same surfaces (the
-// water and the phase-B recover among them).
+// water among them).
 class ScreenSpaceReflectionsNode final : public IRenderPipelineNode
 {
   public:
@@ -89,7 +89,8 @@ class ScreenSpaceReflectionsNode final : public IRenderPipelineNode
     {
         Rendering::ComputePipelineId Pipeline{};
         std::unique_ptr<Rendering::ShaderMeta> Meta;
-        Rendering::DescriptorSetLayoutDesc Set0Layout{};
+        // The per-dispatch transient set, made once at load: a set made from it copies no layout.
+        Rendering::DescriptorSetDesc Set0{};
     };
 
     struct ViewHistory
@@ -106,8 +107,7 @@ class ScreenSpaceReflectionsNode final : public IRenderPipelineNode
     // Declares the SSSR chain for the view; false when the view renders without it this frame.
     bool DeclareChain(ViewDeclare& d);
     void LoadShaders(Rendering::IDevice* device);
-    Rendering::DescriptorSetHandle NewSet(Rendering::IDevice* device, Program program,
-                                           const char* debugName) const;
+    Rendering::DescriptorSetHandle NewSet(Rendering::IDevice* device, Program program) const;
     Rendering::PipelineHandle BeginProgram(Rendering::RenderGraph::RGContext& ctx,
                                             Program program,
                                             Rendering::DescriptorSetHandle set,

@@ -39,6 +39,8 @@
 
 #include <vulkan/vulkan.h>
 
+#include "Source/Vulkan/VulkanDriverModulePin.h"
+
 namespace
 {
 
@@ -98,6 +100,7 @@ TEST(Aces2PipelineStats, TierTablesDoNotSpillToScratchMemory)
     VkInstance instance = VK_NULL_HANDLE;
     if (vkCreateInstance(&ici, nullptr, &instance) != VK_SUCCESS)
         GTEST_SKIP() << "no Vulkan instance on this machine";
+    GameEngine::Rendering::PinVulkanDriverModules();
 
     uint32_t gpuCount = 0;
     vkEnumeratePhysicalDevices(instance, &gpuCount, nullptr);

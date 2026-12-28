@@ -81,15 +81,12 @@ public:
     // which is what they resolve to today.
     static constexpr uint64_t kMaxSourcePixels = 4096ull * 4096ull;
 
-    // Cache file name for a source path, keyed on the path alone. Validity is
+    // Cache file name for a source path, keyed on the path's generic UTF-8 text alone. Validity is
     // decided by timestamp at request time, not by the name.
     static std::string MakeCacheFileName(const std::filesystem::path& assetPath);
 
-    // True when the engine's CPU image decoder (Image::Decode8, stb_image)
-    // can produce an RGBA8 payload for this extension AND the asset registry
-    // routes that extension here. Container formats that decode to GPU blocks
-    // (.ktx/.ktx2/.dds) and vector sources (.svg) are excluded: those keep
-    // ThumbnailService's raw-source fallback.
+    // True when Image::Decode8 produces RGBA8 for this extension and the registry routes it here.
+    // GPU containers (.ktx/.ktx2) and vector sources (.svg) keep ThumbnailService's raw fallback.
     static bool IsDecodableSourceExtension(const std::filesystem::path& assetPath);
 
     // Number of full source decodes begun since process start. A cache hit, a

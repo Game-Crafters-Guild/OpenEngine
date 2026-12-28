@@ -1,6 +1,7 @@
 #include "Rendering/Common/Frustum.h"
 
 #include <cmath>
+#include <limits>
 #include <glm/gtc/matrix_access.hpp>
 
 namespace GameEngine { namespace Rendering {
@@ -72,6 +73,22 @@ bool TestSphereFrustum(const Vector3& center, float radius, const Vector4* plane
     }
 
     return true;
+}
+
+bool SphereOutsidePlanes(const Vector3& center, float radius, std::span<const Vector4> planes)
+{
+    // The roundoff of a plane distance, in units of its summed term sizes.
+    constexpr float kRoundoffPerTerm = 32.0f * std::numeric_limits<float>::epsilon();
+    for (const Vector4& plane : planes)
+    {
+        const float x = plane.x * center.x;
+        const float y = plane.y * center.y;
+        const float z = plane.z * center.z;
+        const float termSizes = std::abs(x) + std::abs(y) + std::abs(z) + std::abs(plane.w) + radius;
+        if (x + y + z + plane.w < -(radius + kRoundoffPerTerm * termSizes))
+            return true;
+    }
+    return false;
 }
 
 bool TestAabbFrustum(const Vector3& boxMin, const Vector3& boxMax, const Vector4* planes)

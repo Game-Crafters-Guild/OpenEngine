@@ -16,6 +16,7 @@
 #include "Mathematics/Vector3.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Materials/MaterialDocument.h"
+#include "Rendering/Materials/Shader/ShaderComposer.h"
 #include "TestDeviceHelper.h"
 
 #include <memory>
@@ -117,7 +118,6 @@ TEST_F(DDGIMaterialSweepGate, TheMapAtlasDoesNotSweepAStillRegistry)
     atlas.Refresh();
     EXPECT_GE(atlas.GetRecordForMaterialSlot(movedSlot).AlbedoLayer, 0.0f)
         << "a stamped edit must sweep again";
-    EXPECT_EQ(atlas.GetRecordForMaterialSlot(movedSlot).ScaleX, 2.0f);
 
     Material::TestFactory::SetGpuSceneMaterialIndex(*mat, slot);
 }
@@ -179,9 +179,9 @@ TEST_F(DDGIMaterialSweepGate, EveryEditTheTablesReadMovesTheStampAndReplaysDoNot
     mat->MarkTextureAwaited(kEmissiveMap);
     EXPECT_TRUE(StampMoved()) << "a wait on a slot that holds no texture";
 
-    mat->SetTextureSlotMap({{"emissiveMap", 0}});
+    mat->SetTextureSlotMap({.DeclaredSlots = {{"emissiveMap", 0}}});
     EXPECT_TRUE(StampMoved()) << "a slot map that moves a name to another ordinal";
-    mat->SetTextureSlotMap({{"emissiveMap", 0}});
+    mat->SetTextureSlotMap({.DeclaredSlots = {{"emissiveMap", 0}}});
     EXPECT_FALSE(StampMoved()) << "re-installing the same slot map";
 
     const GUID second = GUID::Generate();

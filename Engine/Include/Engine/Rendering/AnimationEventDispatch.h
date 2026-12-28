@@ -2,11 +2,14 @@
 
 #include "Animation/AnimationEvent.h"
 
+#include <cstdint>
 #include <span>
 
 namespace GameEngine::Components
 {
 struct Animator;
+struct AnimatorRef;
+struct Parent;
 }
 
 namespace GameEngine::ECS
@@ -26,9 +29,24 @@ namespace GameEngine::Engine::Renderer
 /// fills a collector (AnimationEventCollectorStore takes no lock).
 std::span<const Animation::FiredEvent> GetFiredEvents(const Components::Animator& animator);
 
-/// The collector the clip playback of `entity`'s AnimatorRef fires into this wave: that of the nearest Animator at or
-/// above `entity`, when no other AnimatorRef under that Animator has claimed it this wave
-/// (AnimationEventCollector::TryClaimClipPlayback); null otherwise, and when that Animator has no collector yet.
-Animation::AnimationEventCollector* ClaimClipPlaybackEvents(const ECS::World& world, ECS::EntityHandle entity);
+/// Returns the nearest Animator's collector if the playing part should supply events for this clip.
+/// A returning sibling yields if the previous source ticks the same clip at the same speed later in the wave.
+Animation::AnimationEventCollector* ClaimClipPlaybackEvents(const ECS::World& world, ECS::EntityHandle entity,
+                                                           const Components::AnimatorRef& part);
+
+/// One per runtime during a single AnimationSystem collection. The query already has the part's
+/// Animator and Parent. Siblings can share the parent walk, but each clock still makes its own claim.
+class ClipEventOwnerCache
+{
+public:
+    /// Pass the optional Animator and Parent from this part's row. Returns null if the part cannot claim the event stream.
+    Animation::AnimationEventCollector* Claim(const ECS::World& world, ECS::EntityHandle entity,
+                                              const Components::AnimatorRef& part, const Components::Animator* animator,
+                                              const Components::Parent* parent);
+
+private:
+    uint64_t m_Parent = 0;
+    uint64_t m_Collector = 0;
+};
 
 } // namespace GameEngine::Engine::Renderer

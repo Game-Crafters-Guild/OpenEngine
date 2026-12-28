@@ -5,7 +5,12 @@
 #include "PhysicsECS/Components/PhysicsBody.h"
 #include "PhysicsECS/PhysicsEntityEventCallbacks.h"
 #include "PhysicsECS/PhysicsWorldService.h"
+#include "Systems/PhysicsPoseWriteback.h"
 
+#include "Components/Hierarchy.h"
+#include "Components/Transform.h"
+#include "Components/TransformDirtyFeed.h"
+#include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
 #include "Logger/Logger.h"
 #include "Mathematics/Ray.h"
@@ -14,6 +19,8 @@
 
 #include <limits>
 #include <mutex>
+#include <optional>
+#include <utility>
 #include <vector>
 
 namespace GameEngine::PhysicsECS::Script
@@ -38,6 +45,24 @@ BodyRef FindBody(const ECS::World& world, ECS::EntityHandle entity)
     return BodyRef{physics, body->body};
 }
 
+// True the first time `key` is seen in the current physics world, so a warning logs once per key and world. Each key
+// type keeps its own set, which a new physics world clears.
+template <class Key>
+bool IsFirstInPhysicsWorld(const Key& key)
+{
+    static std::mutex s_Mutex;
+    static FlatSet<Key> s_Seen;
+    static std::uint64_t s_Generation = 0;
+    std::lock_guard<std::mutex> lock(s_Mutex);
+    const std::uint64_t generation = PhysicsWorldService::GetWorldGeneration();
+    if (generation != s_Generation)
+    {
+        s_Seen.Clear();
+        s_Generation = generation;
+    }
+    return s_Seen.Insert(key);
+}
+
 // True when the entity's body is kinematic, read from the KinematicBody tag, the same signal the physics step
 // moves by. A kinematic body follows its Transform, so a script velocity on it is ignored. The first ignored
 // call for an entity in a physics world logs a warning with the fix; later calls are silent.
@@ -45,21 +70,60 @@ bool IgnoresScriptVelocity(const ECS::World& world, ECS::EntityHandle entity)
 {
     if (!world.HasComponent<Components::KinematicBody>(entity))
         return false;
-    static std::mutex s_WarnedMutex;
-    static FlatSet<ECS::EntityHandle> s_Warned;
-    static std::uint64_t s_WarnedGeneration = 0;
-    std::lock_guard<std::mutex> lock(s_WarnedMutex);
-    const std::uint64_t generation = PhysicsWorldService::GetWorldGeneration();
-    if (generation != s_WarnedGeneration)
-    {
-        s_Warned.Clear();
-        s_WarnedGeneration = generation;
-    }
-    if (s_Warned.Insert(entity))
+    if (IsFirstInPhysicsWorld(entity))
         Logger::Log::Warning("[PhysicsECS] Entity {} has a kinematic body, which follows its Transform, so the "
                              "script velocity is ignored. Move the Transform instead.",
                              entity.ToString());
     return true;
+}
+
+// Why SetCharacterPosition refuses a call in play mode. Each is a mistake in the game's call.
+enum class MoveRefusal : std::uint8_t
+{
+    NoController,
+    NoTransform,
+    PhysicsBody,
+    Parent,
+    PositionOutOfRange,
+};
+
+// What is wrong with a refused move, and the fix.
+const char* MoveRefusalText(MoveRefusal refusal)
+{
+    switch (refusal)
+    {
+    case MoveRefusal::NoController:
+        return "it has no CharacterController. Add a CharacterController, or move the entity through its Transform.";
+    case MoveRefusal::NoTransform:
+        return "it has no Transform. Add a Transform to the entity.";
+    case MoveRefusal::PhysicsBody:
+        return "it also has a PhysicsBody, which owns its pose. Remove the PhysicsBody from the character.";
+    case MoveRefusal::Parent:
+        return "it has a Parent, and a character under a parent is not supported. Move the character to the "
+               "scene root.";
+    case MoveRefusal::PositionOutOfRange:
+        return "the position is NaN, infinite or more than about 2.2e12 m from the world origin on an axis. Give a "
+               "position inside that range.";
+    }
+    return "";
+}
+
+// The reason SetCharacterPosition refuses to move the entity to `position`, or none when the move can run.
+// A character with a Parent is refused: the character controller supports scene-root characters only.
+std::optional<MoveRefusal> FindMoveRefusal(const ECS::World& world, ECS::EntityHandle entity,
+                                           const Mathematics::WorldPosition& position)
+{
+    if (!world.HasComponent<Components::CharacterController>(entity))
+        return MoveRefusal::NoController;
+    if (!world.HasComponent<Components::Transform>(entity) || !world.HasComponent<Components::WorldTransform>(entity))
+        return MoveRefusal::NoTransform;
+    if (world.HasComponent<Components::PhysicsBody>(entity))
+        return MoveRefusal::PhysicsBody;
+    if (world.HasComponent<Components::Parent>(entity))
+        return MoveRefusal::Parent;
+    if (!position.IsInSectorRange())
+        return MoveRefusal::PositionOutOfRange;
+    return std::nullopt;
 }
 
 // The query of a ray from origin along direction, or false for the inputs TryNormalizeRayCast refuses.
@@ -231,10 +295,59 @@ void SetDesiredVelocity(ECS::World& world, ECS::EntityHandle entity, Mathematics
     controller->desiredVelocityZ = velocity.z;
 }
 
+Mathematics::Vector3 GetGroundVelocity(ECS::World& world, ECS::EntityHandle entity)
+{
+    const Physics::PhysicsWorld* physics = PhysicsWorldService::TryGet();
+    const auto* controller = world.GetComponent<Components::CharacterController>(entity);
+    if (physics == nullptr || controller == nullptr)
+        return Mathematics::Vector3(0.0f, 0.0f, 0.0f);
+    return physics->GetCharacterGroundVelocity(controller->character);
+}
+
 bool IsGrounded(ECS::World& world, ECS::EntityHandle entity)
 {
     const Components::CharacterController* controller = world.GetComponent<Components::CharacterController>(entity);
     return controller != nullptr && controller->grounded;
+}
+
+bool SetCharacterPosition(ECS::World& world, ECS::EntityHandle entity, Mathematics::WorldPosition position)
+{
+    Physics::PhysicsWorld* physics = PhysicsWorldService::TryGet();
+    if (physics == nullptr)
+        return false;
+    if (const std::optional<MoveRefusal> refusal = FindMoveRefusal(world, entity, position))
+    {
+        if (IsFirstInPhysicsWorld(std::pair{entity, *refusal}))
+            Logger::Log::Warning("[PhysicsECS] SetCharacterPosition does not move entity {}: {}", entity.ToString(),
+                                 MoveRefusalText(*refusal));
+        return false;
+    }
+
+    Components::CharacterController& controller = *world.GetComponentForWrite<Components::CharacterController>(entity);
+    Components::Transform& transform = *world.GetComponentForWrite<Components::Transform>(entity);
+    Components::WorldTransform& worldTransform = *world.GetComponentForWrite<Components::WorldTransform>(entity);
+    // A live character moves also when its controller waits to be made again (an Inspector edit in play): the
+    // controller system makes the new character at the live character's pose.
+    if (!physics->IsCharacterValid(controller.character))
+    {
+        // No live character: the controller system makes it at the WorldTransform.
+        transform.Position = position;
+        worldTransform.Position = position;
+        Components::BumpWorldTransform(world, entity, worldTransform);
+        return true;
+    }
+
+    physics->SetCharacterPosition(controller.character, position);
+    physics->SetCharacterLinearVelocity(controller.character, Mathematics::Vector3(0.0f, 0.0f, 0.0f));
+    WriteCharacterGround(*physics, controller);
+    world.WriteAndMarkIfDifferent(entity, &Components::StandsOn::Ground, FindCharacterGround(*physics, controller));
+    const Physics::Transform pose = physics->GetCharacterTransform(controller.character);
+    WritePhysicsPose(world, entity, pose, nullptr, 1.0f, transform, worldTransform,
+                     controller.WritebackRecord, /*parent=*/nullptr);
+    // The move is a jump: a frame with no step draws the new place, not a blend from the old one.
+    controller.PreviousPhysicsTransform = pose;
+    controller.HasPreviousPhysicsTransform = true;
+    return true;
 }
 
 SubscriptionId SubscribeContactBegin(ECS::EntityHandle scope, ScriptCallback<ContactEvent> callback)

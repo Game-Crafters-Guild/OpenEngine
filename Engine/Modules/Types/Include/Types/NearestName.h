@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace GameEngine
@@ -46,6 +47,30 @@ inline size_t LevenshteinCapped(std::string_view a, std::string_view b, size_t c
     return prev[m];
 }
 
+/// Every candidate at the smallest distance from `target` within `maxDistance`, in range order; empty when nothing is
+/// close enough. More than one is a tie that the distance cannot break: a caller that acts on one name must not pick.
+template <typename Range>
+std::vector<std::string> NearestNames(std::string_view target, const Range& candidates,
+                                      size_t maxDistance = kNearestNameMaxDistance)
+{
+    std::vector<std::string> nearest;
+    size_t nearestDistance = maxDistance + 1;
+    for (const auto& candidate : candidates)
+    {
+        const std::string_view candidateName(candidate);
+        const size_t distance = LevenshteinCapped(target, candidateName, maxDistance);
+        if (distance > maxDistance || distance > nearestDistance)
+            continue;
+        if (distance < nearestDistance)
+        {
+            nearest.clear();
+            nearestDistance = distance;
+        }
+        nearest.emplace_back(candidateName);
+    }
+    return nearest;
+}
+
 /// The candidate closest to `target` within `maxDistance`, or an empty string
 /// when nothing is close enough. Ties resolve to the first candidate in range
 /// order, so the caller controls determinism by ordering its candidates.
@@ -53,19 +78,8 @@ template <typename Range>
 std::string NearestName(std::string_view target, const Range& candidates,
                         size_t maxDistance = kNearestNameMaxDistance)
 {
-    std::string best;
-    size_t bestDist = maxDistance + 1;
-    for (const auto& candidate : candidates)
-    {
-        const std::string_view sv(candidate);
-        const size_t d = LevenshteinCapped(target, sv, maxDistance);
-        if (d < bestDist)
-        {
-            bestDist = d;
-            best.assign(sv);
-        }
-    }
-    return bestDist <= maxDistance ? best : std::string();
+    std::vector<std::string> nearest = NearestNames(target, candidates, maxDistance);
+    return nearest.empty() ? std::string() : std::move(nearest.front());
 }
 
 /// " (did you mean 'X'?)" for the nearest candidate, or "" when none is close.

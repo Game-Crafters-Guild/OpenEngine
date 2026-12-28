@@ -50,7 +50,7 @@ constexpr std::array<std::string_view, 5> kPlacementFields = {"ConformMode", "Co
                                                               "VerticalOffset", "GroundAuthority"};
 constexpr std::array<std::string_view, 2> kShadowFields = {"CastShadows", "ReceiveShadows"};
 
-// The values that decide which rows show and which are active. A change of any rebuilds the inspector.
+// The values that decide which rows show and which are active. A change of any rebuilds the section.
 struct RowLayout
 {
     SplineExtrudeWidthMode WidthMode = SplineExtrudeWidthMode::Channel;
@@ -70,7 +70,7 @@ void AddLayoutFollower(const InspectorContext& context, RowLayout built)
     if (!context.SimulationRefreshCallbacks)
         return;
     context.SimulationRefreshCallbacks->push_back(
-        [world = context.World, entity = context.Entity, refresh = context.RequestInspectorRefresh, built,
+        [world = context.World, entity = context.Entity, refresh = context.RequestSectionRefresh, built,
          requested = false]() mutable
         {
             const auto* recipe = world->GetComponent<SplineExtrude>(entity);

@@ -9,6 +9,7 @@
 #include "Engine/Build/FarFormExport.h"
 #include "Types/Types.h"
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -84,6 +85,7 @@ class FarRepresentationEditorService final : public IEditorService
 
     RenderGraphTickRegistry& m_Ticks;
     Engine::Renderer::RenderServices& m_Services;
+    std::weak_ptr<std::atomic<bool>> m_ServicesAlive;
     AssetManager& m_Assets;
     std::unique_ptr<FarRepresentationBakeService> m_Bake;
     std::unique_ptr<FarPlacementTracker> m_Placements;

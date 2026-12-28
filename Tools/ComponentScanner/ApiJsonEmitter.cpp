@@ -165,6 +165,8 @@ void WriteRecord(JsonWriter& w, const ApiModule& module, const ApiRecord& record
     {
         w.StartObject();
         w.String("name", field.Name);
+        if (!field.Doc.empty())
+            w.String("doc", field.Doc);
         WriteType(w, field.Type);
         w.Number("offset", static_cast<std::int64_t>(field.Offset));
         if (field.Default.size() == 1)

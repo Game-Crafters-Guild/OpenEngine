@@ -18,6 +18,7 @@
 #include "Rendering/Sky/SkyRenderer.h"
 #include "Rendering/Sky/SkySettings.h"
 #include "Rendering/Sky/SkyViewLutAltitude.h"
+#include "Rendering/Sky/SunGlareConstants.h"
 
 #include <algorithm>
 #include <cmath>
@@ -37,14 +38,8 @@ using namespace ::GameEngine::Rendering;
 namespace
 {
 
-// Radius of the disc the visibility terms sample, in units of the sun's angular radius: the
-// screen probe's ring and the cascade term's taps, so both fade over the same sweep of the sun.
-// The ring must not reach much past the disc: at three radii the taps on the occluded side leave
-// the sum while the disc is still fully hidden, which showed up as a bright blob sitting on a
-// hillside with no sun in it. Just over one radius keeps the probe asking about the sun rather
-// than its surroundings, and the fade still spans the disc's own width because the taps are
-// area-distributed inside it.
-constexpr float kProbeRadiusInSunRadii = 1.4f;
+// Radius of the disc the visibility terms sample, in units of the sun's angular radius (SunGlareConstants.h).
+constexpr float kProbeRadiusInSunRadii = static_cast<float>(GE_SUN_GLARE_PROBE_RADIUS_IN_SUN_RADII);
 
 
 
@@ -80,8 +75,8 @@ RenderGraph::RGBuffer DeclareCastersPass(ViewDeclare& d, const SunGlareRenderFea
         return casters;
 
     const ComputePipelineId pipe = feature.GetCastersPipelineId();
-    // The feature outlives the frame, so the pass reads its layout in place.
-    const DescriptorSetLayoutDesc* layout = &feature.GetCastersLayout();
+    // The feature outlives the frame, so the pass borrows the set description.
+    const DescriptorSetDesc* setDesc = &feature.GetCastersSetDesc();
     const SamplerHandle shadowSampler = feature.GetShadowSampler();
     const uint32_t shadowArrayBinding = feature.GetCastersShadowArrayBinding();
     const uint32_t shadowDataBinding = feature.GetCastersShadowDataBinding();
@@ -95,7 +90,7 @@ RenderGraph::RGBuffer DeclareCastersPass(ViewDeclare& d, const SunGlareRenderFea
                 p.Read(shadowData.Graph, RenderGraph::RGBufferRead::Uniform);
             p.Write(casters, RenderGraph::RGBufferWrite::Storage);
         },
-        [pipe, layout, shadowSampler, shadowArray, shadowData, casters, shadowArrayBinding,
+        [pipe, setDesc, shadowSampler, shadowArray, shadowData, casters, shadowArrayBinding,
          shadowDataBinding, outputBinding, pc](RenderGraph::RGContext& ctx)
         {
             auto* dev = ctx.GetDevice();
@@ -111,11 +106,7 @@ RenderGraph::RGBuffer DeclareCastersPass(ViewDeclare& d, const SunGlareRenderFea
             const BufferHandle castersPhys = ctx.GetBuffer(casters);
             if (!pso.IsValid() || !shadowPhys.IsValid() || !castersPhys.IsValid())
                 return;
-            DescriptorSetDesc dsDesc{};
-            dsDesc.layout = *layout;
-            dsDesc.debugName = "SunGlare.Casters.DS";
-            dsDesc.transient = true;
-            auto ds = dev->CreateDescriptorSet(dsDesc);
+            auto ds = dev->CreateDescriptorSet(*setDesc);
             dev->UpdateCombinedImageSamplerBinding(ds, shadowArrayBinding, shadowPhys, shadowSampler);
             dev->UpdateBufferBinding(ds, shadowDataBinding, shadowData.Buffer,
                                      static_cast<size_t>(shadowData.Offset),
@@ -146,9 +137,6 @@ std::optional<SunGlareGate> SettingsGate(RenderServices& rs, const Rendering::Vi
         return SunGlareGate::NoSunDisc;
     if (Math::Clamp01(sky.nightSkyBlend) >= kNightFadeCutoff)
         return SunGlareGate::NightFade;
-    if (!skyFeat->GetRenderer().IsTransmittanceComputed())
-        return SunGlareGate::NoTransmittance;
-
     const CameraData* camera = rs.Views().FindCameraData(view.cameraId);
     if (!camera)
         return SunGlareGate::NoCamera;
@@ -160,6 +148,10 @@ std::optional<SunGlareGate> SettingsGate(RenderServices& rs, const Rendering::Vi
     // (3,3) element is 0 when it divides by w and 1 when it does not.
     if (std::fabs(camera->proj[3][3]) > 0.5f)
         return SunGlareGate::Orthographic;
+
+    // Last: the sky's first record in a live frame opens this gate, so a request ahead can read past it.
+    if (!skyFeat->GetRenderer().IsTransmittanceComputed())
+        return SunGlareGate::NoTransmittance;
     return std::nullopt;
 }
 
@@ -189,17 +181,24 @@ bool SunGlareRenderNode::Initialize(std::string nodeId, std::string nodeJson,
 
 void SunGlareRenderNode::RequestPipelinesAhead(const ViewPipelinesAhead& ahead)
 {
-    // The glare draw's variant and key as the declare picks them, behind the settings gates. The
-    // feature exists once a declare passed them. The casters pass also needs the frame's shadow
-    // cascades, which a request cannot read, so its pipeline is not asked for.
-    auto* feature = ahead.Services.GetFeature<SunGlareRenderFeature>();
-    if (!feature || !feature->IsInitialized() || SettingsGate(ahead.Services, ahead.View))
+    // The glare draw's variant and key as the declare picks them, behind the settings gates. A paused view
+    // whose sky has not computed its transmittance cannot tell whether its sky record will.
+    const std::optional<SunGlareGate> gate = SettingsGate(ahead.Services, ahead.View);
+    if (gate && !(ahead.View.worldPaused && *gate == SunGlareGate::NoTransmittance))
         return;
-    const GraphicsPipelineId pipe = feature->GetPipelineId(ahead.DepthSampleCount());
-    if (!pipe.IsValid())
+    const PipelineNeed need = gate ? PipelineNeed::NotKnown : PipelineNeed::Needed;
+    auto& feature = ahead.Services.EnsureFeature<SunGlareRenderFeature>();
+    if (!feature.IsInitialized() && !feature.Initialize(ahead.Services.GetDevice()))
         return;
     if (const std::optional<Rendering::PipelineFormatKey> key = ahead.SingleColorTargetKey(m_OutputRef))
-        ahead.Services.GetDevice()->RequestGraphicsPipeline(pipe, *key);
+        ahead.RequestGraphics(feature.GetPipelineId(ahead.DepthSampleCount()), *key, need);
+    // The casters pass reads the frame's cascades: a live view knows whether it drew them.
+    if (!ahead.PublishesBuffer(Names::Res::ShadowData))
+        return;
+    const bool drawsCascades = ahead.Services.ViewNeedsShadowCascadePasses(ahead.View.id);
+    ahead.RequestCompute(feature.GetCastersPipelineId(), ahead.View.worldPaused ? PipelineNeed::NotKnown
+                                                         : drawsCascades        ? need
+                                                                                : PipelineNeed::NotNeeded);
 }
 
 void SunGlareRenderNode::DeclareForView(ViewDeclare& d)
@@ -263,9 +262,7 @@ SunGlareGate SunGlareRenderNode::DeclareGlare(ViewDeclare& d, SunGlareRenderFeat
     if (!depth.IsValid())
         depth = d.ResolveTexture(Names::View::Depth);
 
-    const RenderGraph::RGTexture trans = d.Frame.ImportExternalTexture(
-        "Sky_Transmittance_LUT", renderer.GetTransmittanceLutTexture(),
-        Rendering::ResourceState::ShaderResource);
+    const RenderGraph::RGTexture trans = renderer.ImportTransmittanceLut(d.Frame);
     if (!trans.IsValid())
         return SunGlareGate::NoTransmittance;
 
@@ -304,7 +301,7 @@ SunGlareGate SunGlareRenderNode::DeclareGlare(ViewDeclare& d, SunGlareRenderFeat
     // observer's normalised altitude, with the shell's radii in Horizon. All are one value per
     // frame, so the shader takes them as scalars and does the single tap in its vertex stage.
     Rendering::AtmosphereParametersGPU atmo{};
-    Rendering::SkyRenderer::FillDefaultAtmosphere(atmo, sky.planet);
+    Rendering::SkyRenderer::FillAtmosphere(atmo, sky.planet, sky.aerosol);
     const Rendering::SkyPlanetEye eye = Rendering::ResolveSkyPlanetEye(CameraEye(*camera), sky.planet);
     pc.Params[1] = std::clamp(Mathematics::Vector3::Dot(sunDir, eye.Up), -1.0f, 1.0f);
     pc.Params[2] = Math::Clamp01(eye.Altitude / std::max(sky.planet.AtmosphereHeight, 1e-3f));
@@ -378,7 +375,7 @@ SunGlareGate SunGlareRenderNode::DeclareGlare(ViewDeclare& d, SunGlareRenderFeat
     const GraphicsPipelineId pipe = feature.GetPipelineId(depthSamples);
     if (!pipe.IsValid())
         return SunGlareGate::NoPipeline;
-    const DescriptorSetLayoutDesc* layout = &feature.GetLayout(depthSamples);
+    const DescriptorSetDesc* setDesc = &feature.GetSetDesc(depthSamples);
     const SamplerHandle sampler = feature.GetSampler();
     const uint32_t transBinding = feature.GetTransmittanceBinding();
     const uint32_t depthBinding = feature.GetDepthBinding();
@@ -398,9 +395,10 @@ SunGlareGate SunGlareRenderNode::DeclareGlare(ViewDeclare& d, SunGlareRenderFeat
             ops.Load = RenderGraph::RGLoadOp::Load; // additive over the scene
             ops.Store = RenderGraph::RGStoreOp::Store;
             p.AttachColor(0, target, ops);
-            p.Read(trans, RenderGraph::RGTextureRead::Sampled);
+            // The vertex stage samples both textures: the sun's color and the occlusion probe.
+            p.Read(trans, RenderGraph::RGTextureRead::SampledVertex);
             if (depth.IsValid())
-                p.Read(depth, RenderGraph::RGTextureRead::Sampled);
+                p.Read(depth, RenderGraph::RGTextureRead::SampledVertex);
             // A blueprint buffer backed by upload memory dissolves into AllocUpload and
             // carries no graph id: the binding is valid while the edge is not. Declaring an
             // invalid edge asserts, so gate on the graph handle the way every other
@@ -411,7 +409,7 @@ SunGlareGate SunGlareRenderNode::DeclareGlare(ViewDeclare& d, SunGlareRenderFeat
                 p.Read(casters, RenderGraph::RGBufferRead::Storage);
             p.Read(exposure.Graph, RenderGraph::RGBufferRead::Storage);
         },
-        [pipe, layout, sampler, pc, trans, depth, viewParams, casters, vpX, vpY, vpW, vpH,
+        [pipe, setDesc, sampler, pc, trans, depth, viewParams, casters, vpX, vpY, vpW, vpH,
          transBinding, depthBinding, viewParamsBinding, castersBinding, exposureBinding,
          exposure](RenderGraph::RGContext& ctx)
         {
@@ -432,11 +430,7 @@ SunGlareGate SunGlareRenderNode::DeclareGlare(ViewDeclare& d, SunGlareRenderFeat
             // pipeline: the multisampled variant is selected from a VALID depth attachment.
             const TextureHandle depthPhys = depth.IsValid() ? ctx.GetTexture(depth) : TextureHandle{};
 
-            DescriptorSetDesc dsDesc{};
-            dsDesc.layout = *layout;
-            dsDesc.debugName = "SunGlare.DS";
-            dsDesc.transient = true;
-            auto ds = dev->CreateDescriptorSet(dsDesc);
+            auto ds = dev->CreateDescriptorSet(*setDesc);
             dev->UpdateCombinedImageSamplerBinding(ds, transBinding, transPhys, sampler);
             dev->UpdateCombinedImageSamplerBinding(
                 ds, depthBinding, depthPhys.IsValid() ? depthPhys : transPhys, sampler);

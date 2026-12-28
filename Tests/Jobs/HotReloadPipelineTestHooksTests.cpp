@@ -112,7 +112,7 @@ TEST(HotReloadPipelineTestHooks, ServerSuccessButNoPayloadFailsPipeline)
     JobSystem::JobChannel compiles(pool, JobSystem::JobChannelDesc{.Name = "Script compiles", .MaxRunning = 1});
     HotReloadPipeline pipeline(pool, compiles);
 
-    auto future = pipeline.ExecuteAsync(assemblyPath.string());
+    auto future = pipeline.ExecuteAsync(assemblyPath);
     ASSERT_EQ(future.wait_for(std::chrono::seconds(10)), std::future_status::ready)
         << "Pipeline did not complete in time";
     const HotReloadPipeline::PipelineStats stats = future.get();
@@ -152,7 +152,7 @@ TEST(HotReloadPipelineTestHooks, ServerConnectFailsTriggersPipelineFailure) {
     JobSystem::JobChannel compiles(*pool, JobSystem::JobChannelDesc{.Name = "Script compiles", .MaxRunning = 1});
     HotReloadPipeline pipeline(*pool, compiles);
 
-    auto fut = pipeline.ExecuteAsync(asmPath.string());
+    auto fut = pipeline.ExecuteAsync(asmPath);
     auto status = fut.wait_for(std::chrono::seconds(10));
     ASSERT_EQ(status, std::future_status::ready) << "Pipeline did not complete in time";
     auto stats = fut.get();
@@ -208,7 +208,7 @@ TEST(HotReloadPipelineTestHooks, ChangedFilesHookIncludedInRequest)
     JobSystem::JobChannel compiles(*pool, JobSystem::JobChannelDesc{.Name = "Script compiles", .MaxRunning = 1});
     HotReloadPipeline pipeline(*pool, compiles);
 
-    auto fut = pipeline.ExecuteAsync(asmPath.string());
+    auto fut = pipeline.ExecuteAsync(asmPath);
     auto status = fut.wait_for(std::chrono::seconds(10));
     ASSERT_EQ(status, std::future_status::ready) << "Pipeline did not complete in time";
     (void)fut.get();
@@ -239,6 +239,53 @@ TEST(HotReloadPipelineTestHooks, ChangedFilesHookIncludedInRequest)
 #else
     GTEST_SKIP() << "Windows-only in this environment";
 #endif
+}
+
+// The request names the project folder and its source files in UTF-8. The folder holds a Greek and a Hebrew letter,
+// which no single-byte code page holds together: on Windows, a path's text made through the code page throws for them.
+TEST(HotReloadPipelineTestHooks, RequestNamesAProjectFolderOutsideTheCodePageInUtf8)
+{
+    const GameEngine::TestUtils::ScopedTempDir root(
+        GameEngine::TestUtils::MakeUniqueTempDirectory("GE_Pipeline_Seam_Utf8Root"));
+    const std::string folderName = "\xCE\xA9\xD7\x90";
+    const std::filesystem::path ws = root.Path() / PathFromUtf8(folderName);
+    std::filesystem::create_directories(ws);
+    const std::filesystem::path sourcePath = ws / PathFromUtf8(folderName + ".cs");
+    {
+        std::ofstream f(sourcePath);
+        f << "public static class Utf8Folder { }";
+    }
+    const std::filesystem::path asmPath = WorkspaceAssemblyPath(ws);
+    {
+        std::ofstream f(asmPath);
+    }
+
+    ResetLastDefaultCompilerSelection();
+    const GameEngine::Testing::ScopedEnvVar serverOn("GE_DISABLE_COMPILE_SERVER", "0");
+
+    GameEngine::Tests::ScopedHotReloadTestHooks hookGuard;
+    std::string lastRequest;
+    SetOnCompileServerJsonBuiltForTests([&](const std::string& s) { lastRequest = s; });
+    const auto compileRequests = InstallCountingFakeTransport();
+
+    auto pool = std::make_shared<JobSystem::WorkStealingThreadPool>(4);
+    JobSystem::JobChannel compiles(*pool, JobSystem::JobChannelDesc{.Name = "Script compiles", .MaxRunning = 1});
+    HotReloadPipeline pipeline(*pool, compiles);
+
+    auto fut = pipeline.ExecuteAsync(asmPath);
+    ASSERT_EQ(fut.wait_for(std::chrono::seconds(10)), std::future_status::ready) << "Pipeline did not complete in time";
+    (void)fut.get();
+    EXPECT_EQ(compileRequests->load(), 1) << "The compile request must reach the fake transport";
+    EXPECT_TRUE(WasLastDefaultCompilerServer()) << "Expected CompileServerCompiler to be selected";
+
+    ASSERT_FALSE(lastRequest.empty()) << "The pipeline built no compile-server request";
+    const nlohmann::json j = nlohmann::json::parse(lastRequest);
+    EXPECT_TRUE(j["ProjectRoot"].get<std::string>().ends_with("/" + folderName)) << j["ProjectRoot"];
+    const std::string fileTail = "/" + folderName + "/" + folderName + ".cs";
+    const std::vector<std::string> allFiles = j["AllFiles"].get<std::vector<std::string>>();
+    EXPECT_TRUE(std::any_of(allFiles.begin(), allFiles.end(),
+                            [&](const std::string& file) { return file.ends_with(fileTail); }))
+        << "AllFiles does not name " << fileTail;
 }
 
 
@@ -286,7 +333,7 @@ TEST(HotReloadPipelineTestHooks, CsprojChangeForcesFullAndAffectsList)
     JobSystem::JobChannel compiles(*pool, JobSystem::JobChannelDesc{.Name = "Script compiles", .MaxRunning = 1});
     HotReloadPipeline pipeline(*pool, compiles);
 
-    auto fut = pipeline.ExecuteAsync(asmPath.string());
+    auto fut = pipeline.ExecuteAsync(asmPath);
     auto status = fut.wait_for(std::chrono::seconds(10));
     ASSERT_EQ(status, std::future_status::ready);
     (void)fut.get();
@@ -349,7 +396,7 @@ TEST(HotReloadPipelineTestHooks, ChangedFilesDefaultsAffectsListAndIncremental)
     JobSystem::JobChannel compiles(*pool, JobSystem::JobChannelDesc{.Name = "Script compiles", .MaxRunning = 1});
     HotReloadPipeline pipeline(*pool, compiles);
 
-    auto fut = pipeline.ExecuteAsync(asmPath.string());
+    auto fut = pipeline.ExecuteAsync(asmPath);
     auto status = fut.wait_for(std::chrono::seconds(10));
     ASSERT_EQ(status, std::future_status::ready);
     (void)fut.get();
@@ -410,7 +457,7 @@ TEST(HotReloadPipelineTestHooks, AffectedFilesInferenceAddsGeneratedAndCsproj)
     JobSystem::JobChannel compiles(*pool, JobSystem::JobChannelDesc{.Name = "Script compiles", .MaxRunning = 1});
     HotReloadPipeline pipeline(*pool, compiles);
 
-    auto fut = pipeline.ExecuteAsync(asmPath.string());
+    auto fut = pipeline.ExecuteAsync(asmPath);
     auto status = fut.wait_for(std::chrono::seconds(10));
     // Reset before any skip/assert exit so the inference mode can't leak into
     // later tests' request shapes.
@@ -634,14 +681,14 @@ TEST(HotReloadPipelineSupersede, QueuedRunIsSupersededWithoutEverCompiling) {
         HotReloadPipeline pipeline(*pool, compiles);
         ConfigureMockStages(pipeline, log, 0);
 
-        auto futA = pipeline.ExecuteAsync(pathA.string());
+        auto futA = pipeline.ExecuteAsync(pathA);
         // ExecuteAsync queued run A's compile. The channel's slot is held, so
         // the compile can only wait in the channel, and the supersede below
         // deterministically hits the queued case.
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
 
         const auto supersedeStart = std::chrono::steady_clock::now();
-        auto futB = pipeline.ExecuteAsync(pathB.string());
+        auto futB = pipeline.ExecuteAsync(pathB);
         supersedeLatencyMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                  std::chrono::steady_clock::now() - supersedeStart)
                                  .count();
@@ -713,14 +760,14 @@ TEST(HotReloadPipelineSupersede, SupersededRunningCompileNeverWritesStaleDll) {
         // Real CompileServerCompiler (default) for stage 1; hermetic mock loader for stages 2-4.
         pipeline.SetAssemblyLoaderFactory([] { return std::make_unique<GameEngine::Tests::MockAssemblyLoader>(); });
 
-        auto futA = pipeline.ExecuteAsync(asmPath.string());
+        auto futA = pipeline.ExecuteAsync(asmPath);
         ASSERT_TRUE(WaitForCompileRequest(*staleGate, std::chrono::seconds(10)))
             << "stale compile never reached the server round-trip";
 
         // Supersede while stage 1 is Running: Cancel() loses the F12
         // arbitration, the stale compile keeps running, and only the pre-write
         // token check keeps its output off the disk.
-        auto futB = pipeline.ExecuteAsync(asmPath.string());
+        auto futB = pipeline.ExecuteAsync(asmPath);
 
         ASSERT_EQ(futA.wait_for(std::chrono::seconds(15)), std::future_status::ready);
         auto statsA = futA.get();
@@ -770,7 +817,7 @@ TEST(HotReloadPipelineSupersede, RapidFireSupersedeLastWinsAndNothingHangs) {
         std::vector<std::future<HotReloadPipeline::PipelineStats>> futures;
         for (int i = 0; i < kSubmissions; ++i) {
             const auto t0 = std::chrono::steady_clock::now();
-            futures.push_back(pipeline.ExecuteAsync(paths[static_cast<size_t>(i)].string()));
+            futures.push_back(pipeline.ExecuteAsync(paths[static_cast<size_t>(i)]));
             handoverMs.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(
                                      std::chrono::steady_clock::now() - t0)
                                      .count());
@@ -825,9 +872,9 @@ TEST(HotReloadPipelineSupersede, SupersedeRacingShutdownDoesNotStrand) {
         HotReloadPipeline pipeline(*pool, compiles);
         ConfigureMockStages(pipeline, log, 50);
 
-        auto futA = pipeline.ExecuteAsync(pathA.string());
+        auto futA = pipeline.ExecuteAsync(pathA);
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        auto futB = pipeline.ExecuteAsync(pathB.string()); // supersede
+        auto futB = pipeline.ExecuteAsync(pathB); // supersede
         pool->Shutdown();                                  // race the superseding run's freshly submitted stages
 
         // Termination is the contract: F13 cancels queued handle tasks and the

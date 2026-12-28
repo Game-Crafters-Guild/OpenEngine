@@ -5,6 +5,10 @@ project(AssetRuntime LANGUAGES CXX)
 set(ASSETRUNTIME_SOURCES
     Source/AssetManager.cpp
     Source/AssetRegistry.cpp
+    Source/AssetRegistryJoinedRows.cpp
+    Source/AssetSource/AssetSourceFolderTimes.cpp
+    Source/AssetSource/AssetSourceStoreFile.cpp
+    Source/UnsavedStoreChanges.cpp
     Source/AssetDependencyExtractor.cpp
     Source/ParserRegistry.cpp
     Source/Material/MaterialAsset.cpp
@@ -19,6 +23,7 @@ set(ASSETRUNTIME_SOURCES
     Source/FileWatchingService.cpp
     Source/ExpectedWriteLedger.cpp
     Source/ExpectedAssetWrite.cpp
+    Source/ReferencesFoundByPath.cpp
     Source/AssetIOService.cpp
     Source/AssetTasks.cpp
     Source/AsyncRegistryTasks.cpp

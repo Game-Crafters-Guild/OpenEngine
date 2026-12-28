@@ -4,6 +4,7 @@
 // RenderServices class; shared file-scope helpers live in RenderServicesDetail.h.
 #include "Engine/Rendering/RenderServices.h"
 #include "Core/CpuProfiler.h"
+#include "Engine/Rendering/DepthDrawPlanCache.h"
 #include "Engine/Rendering/DepthDrawRecorder.h"
 #include "Engine/Rendering/Pipeline/DeformationMotionProducer.h"
 #include "Engine/Rendering/Pipeline/ViewMotionVectors.h"
@@ -40,6 +41,7 @@
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/DeviceFormatting.h"
 #include "Rendering/Core/Pipeline/PipelineTypes.h"
+#include "Rendering/Core/RenderGraph/RGRealize.h"
 #include "Rendering/Camera/CameraDerivation.h"
 #include "Rendering/Core/CullingStrategy.h"
 #include "Rendering/Core/FrustumCullingStrategy.h"
@@ -358,13 +360,7 @@ Rendering::RenderGraph::RGTexture RenderServices::ImportShadowMapArrayRG(
     // destroy-order exposure for already-registered bindless views remains;
     // closing it needs a pool release-notification and is tracked as its own
     // slice, not worked around here.
-    Rendering::TextureDesc td{};
-    td.width = cfg.Resolution;
-    td.height = cfg.Resolution;
-    td.depth = 1;
-    td.mipLevels = 1;
-    td.arrayLayers = cfg.NumCascades;
-    td.format = static_cast<uint32_t>(Rendering::TextureFormat::D32_FLOAT);
+    Rendering::TextureDesc td = feature->CascadeLayersDesc(cfg.NumCascades);
     td.usage = static_cast<uint32_t>(Rendering::TextureUsage::DepthStencil)
              | static_cast<uint32_t>(Rendering::TextureUsage::ShaderResource);
     // Each kept cascade's layer is copied to and from its static layer. The desc states it, so the
@@ -375,16 +371,27 @@ Rendering::RenderGraph::RGTexture RenderServices::ImportShadowMapArrayRG(
                                                          Rendering::TextureUsage::TransferDst);
     if (keepsStaticLayer)
         td.usage |= transferUsage;
-    td.sampleCount = 1;
     td.flags = Rendering::TextureCreateFlags::ForceArrayView;
-    const std::string name =
-        "ShadowMapArray.View" + std::to_string(static_cast<uint32_t>(viewId));
-    td.debugName = name.c_str();
+    char name[32]; // Prefix, up to ten decimal digits and a terminator.
+    *std::format_to_n(name, sizeof(name) - 1, "ShadowMapArray.View{}", static_cast<uint32_t>(viewId)).out = '\0';
+    td.debugName = name;
 
-    vfr.ShadowMapArray = frame.ImportPersistentTexture(name.c_str(), td);
-    if (vfr.ShadowMapArray.IsValid())
-        feature->AdoptPooledShadowMap(viewId, frame.PhysicalTexture(vfr.ShadowMapArray), *this,
-                                      frame);
+    vfr.ShadowMapArray = frame.ImportPersistentTexture(name, td);
+    if (!vfr.ShadowMapArray.IsValid())
+        return vfr.ShadowMapArray;
+    // A pool that the device refused holds no physical. The view then has no array: no cascade draws, and the
+    // world pass binds the lit fallback.
+    const Rendering::TextureHandle physical = frame.PhysicalTexture(vfr.ShadowMapArray);
+    if (!physical.IsValid())
+    {
+        const uint64_t arrayBytes = Rendering::RenderGraph::EstimateBytes(td);
+        feature->ReportSunShadowTextureNotAllocated(viewId, ShadowMapRenderFeature::SunShadowTexture::CascadeArray,
+                                                    cfg.Resolution, keepsStaticLayer ? 2u * arrayBytes : arrayBytes);
+        vfr.ShadowMapArray = {};
+        vfr.CascadeArrayOwed = false;
+        return {};
+    }
+    feature->AdoptPooledShadowMap(viewId, physical, *this, frame);
     return vfr.ShadowMapArray;
 }
 
@@ -412,13 +419,20 @@ Rendering::RenderGraph::RGTexture RenderServices::ImportTransmittanceShadowArray
     td.format = static_cast<uint32_t>(Rendering::TextureFormat::RGBA8_UNORM);
     td.usage = static_cast<uint32_t>(Rendering::TextureUsage::RenderTarget)
              | static_cast<uint32_t>(Rendering::TextureUsage::ShaderResource);
-    td.sampleCount = 1;
     td.flags = Rendering::TextureCreateFlags::ForceArrayView;
     char name[32]; // Stack buffer: no heap allocation per frame.
     *std::format_to_n(name, sizeof(name) - 1, "GlassShadowTint.View{}", static_cast<uint32_t>(viewId)).out = '\0';
     td.debugName = name;
 
     vfr.TransmittanceShadowArray = frame.ImportPersistentTexture(name, td);
+    // A pool that the device refused holds no physical. The view then has no color map: no tint pass draws, and the
+    // world pass binds the white fallback.
+    if (vfr.TransmittanceShadowArray.IsValid() && !frame.PhysicalTexture(vfr.TransmittanceShadowArray).IsValid())
+    {
+        feature->ReportSunShadowTextureNotAllocated(viewId, ShadowMapRenderFeature::SunShadowTexture::SeeThroughTint,
+                                                    cfg.Resolution, Rendering::RenderGraph::EstimateBytes(td));
+        vfr.TransmittanceShadowArray = {};
+    }
     return vfr.TransmittanceShadowArray;
 }
 
@@ -683,7 +697,13 @@ DepthDrawServices RenderServices::MakeDepthDrawServices()
         m_WorldDrawBuilder, m_ViewRegistry, m_GpuScene.get(), m_MeshGPURegistry,
         m_DrawStreamBuilder.get(), m_MaterialSystem, m_Device, m_CullMode, m_FrontFace,
         MeshPoolGroupSpanForDraws(), &DepthUnderDraw(),
-        m_Profile.IsCompat() ? &m_CpuDrawStream : nullptr};
+        m_Profile.IsCompat() ? &m_CpuDrawStream : nullptr, m_DepthDrawPlans.get(),
+        m_MeshPoolGroups.ResidencyStats().Walks};
+}
+
+DepthDrawPlanCache& RenderServices::DepthDrawPlans()
+{
+    return *m_DepthDrawPlans;
 }
 
 DepthUnderDrawTracker& RenderServices::DepthUnderDraw()
@@ -724,6 +744,15 @@ Rendering::RenderGraph::RGPass RenderServices::AddWorldNonOccludingDepthPrepassF
     if (pass.IsValid())
         m_ViewRegistry.PerView(viewId).NonOccludingPrepassDeclared = true;
     return pass;
+}
+
+Rendering::RenderGraph::RGPass RenderServices::AddNonOccludingHeadsToPyramidDepthForView(
+    Rendering::RenderGraph::RGFrame& frame, ViewId viewId,
+    Rendering::RenderGraph::RGTexture depthCopy)
+{
+    // clearDepthValue is unused: the pass LOADS the copy.
+    return AddWorldDepthPrepassImpl(frame, viewId, depthCopy, 0.0f, Rendering::GPUDrawStreamBuilder::SlicePhase::A,
+                                    PrepassHeads::NonOccluding);
 }
 
 Rendering::RenderGraph::RGPass RenderServices::AddWorldDepthRecoverPassForView(
@@ -837,6 +866,17 @@ Rendering::RenderGraph::RGPass RenderServices::AddDeformationMotionPassForView(
             // The skinned draws read this frame's palette: the read orders the skinning before them.
             if (m_FrameRG.For.IsFor(frame) && m_FrameRG.SkinPaletteAtlas.IsValid())
                 p.Read(m_FrameRG.SkinPaletteAtlas);
+            // Phase A draws the forward producers' motion heads, which read the buffers their compute
+            // wrote this frame, as their colour draws do.
+            if (phase == Rendering::GPUDrawStreamBuilder::SlicePhase::A &&
+                HasDepthCommands(viewId, DepthPassType::DeformationMotion))
+            {
+                for (const auto& bufferRead : m_ViewRegistry.PerView(viewId).ForwardSampledBufferRG)
+                {
+                    if (bufferRead.For.IsFor(frame) && bufferRead.Buffer.IsValid())
+                        p.Read(bufferRead.Buffer, bufferRead.Access);
+                }
+            }
         },
         [this, params = std::move(params)](RenderGraph::RGContext& ctx) mutable
         { RecordDepthOnlyPass(ctx, std::move(params), MakeDepthDrawServices()); });
@@ -867,17 +907,13 @@ Rendering::RenderGraph::RGPass RenderServices::AddWorldDepthPrepassImpl(
     if (!view)
         return {};
 
-    // Phase A precedes the phase-A world pass (it clears; the world loads and
-    // depth-tests) — declaring it after the world would silently derive WAR
-    // and lose clear suppression, so the tripwire fires. Phase B is the HZB
-    // recover pass: it LEGITIMATELY follows the phase-A world raster (its HZB
-    // input derives from that depth), so the same tripwire must not fire for
-    // it. The phase-B misorder guard (vs the phase-B world color pass) lands
-    // with the P2 color double-record.
-    if (!isRecover && ViewFrameRGFor(frame, viewId).WorldDeclared)
+    // Both phases precede the world pass, which loads their depth and tests
+    // against it. A prepass declared after the world would silently derive WAR
+    // and lose clear suppression, so the tripwire fires.
+    if (ViewFrameRGFor(frame, viewId).WorldDeclared)
         Logger::Log::Error(
             "[RenderGraph] AddWorldDepthPrepassForView(view {}): the world pass already declared — a "
-            "later prepass derives WAR (the world depth-tests frame N−1) and loses clear "
+            "later prepass derives WAR (the world depth-tests frame N-1) and loses clear "
             "suppression; declare producers BEFORE the world pass",
             viewId);
 
@@ -885,6 +921,8 @@ Rendering::RenderGraph::RGPass RenderServices::AddWorldDepthPrepassImpl(
     nameVariant.Kind = WorldPassNameKind::DepthPrepass;
     nameVariant.IsRecover = isRecover;
     nameVariant.IsNonOccluding = isNonOccluding;
+    nameVariant.IsPyramidDepth =
+        isNonOccluding && ViewFrameRGFor(frame, viewId).DepthPrepassDepth.Id != depth.Id; // the pyramid's copy
     const std::string& passName = WorldPassName(*view, nameVariant);
 
     DepthOnlyPassParamsRG params{};
@@ -894,6 +932,7 @@ Rendering::RenderGraph::RGPass RenderServices::AddWorldDepthPrepassImpl(
     params.Heads = isNonOccluding ? PrepassHeads::NonOccluding : PrepassHeads::Occluding;
     params.DepthBiasEnable = false;
     params.RasterizationSamples = 0;
+    params.PlanSlot = DepthDrawPlans().AcquireSlot(params);
     const ViewLetterbox letterbox = m_ViewRegistry.GetViewLetterbox(viewId);
     if (letterbox.active)
     {
@@ -922,13 +961,14 @@ Rendering::RenderGraph::RGPass RenderServices::AddWorldDepthPrepassImpl(
     params.Resources = BuildPassResourcesRG(frame, viewId, Rendering::MaterialKeyword::None,
                                             nullptr, cam.Buffer, cam.Offset);
 
+    const uint32_t drawCount = DepthPassDrawCount(params, MakeDepthDrawServices());
     const RenderGraph::RGPass pass = frame.AddPass(
         passName.c_str(), Rendering::PassPhase::kWorldRender,
         [&](RenderGraph::RGPassBuilder& p)
         {
-            // A2.4-P0-R: the depth prepass exec is self-contained (own
-            // viewport/scissor + per-draw binds) — eligible for secondary record.
-            p.RecordInSecondary();
+            // The depth prepass exec sets its own viewport, scissor and per-draw binds, so it may
+            // record on a job worker.
+            p.AllowRecordOnWorker(drawCount);
             // The skin palette and the draw-stream ordering feed the entity batches only. The
             // non-occluding prepass draws none, and its heads bind neither, so it declares neither
             // read (each would add a graph edge from the skinning or the scatter into it).

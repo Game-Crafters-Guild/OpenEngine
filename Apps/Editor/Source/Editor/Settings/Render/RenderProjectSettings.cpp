@@ -2,16 +2,18 @@
 
 #include "Editor/Settings/DynamicResolutionProjectSettings.h"
 #include "Editor/Settings/SettingsStore.h"
+#include "Engine/Build/GameConfig.h"
 #include "Engine/Rendering/AntiAliasingProjectSettings.h"
+#include "Engine/Rendering/DirectionalShadowProjectSettings.h"
 #include "Engine/Rendering/LodProjectSettings.h"
 #include "Engine/Rendering/RenderLayerNames.h"
 #include "Inspectors/RenderLayers/RenderLayerField.h"
 #include "Engine/Rendering/AntiAliasing.h"
 #include "Engine/Rendering/DynamicResolutionController.h"
 #include "Engine/Rendering/RenderServices.h"
-#include "Engine/Rendering/ShadowMapRenderFeature.h"
 #include "Engine/Settings/PlayerSettingsHost.h"
 #include "Logger/Logger.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <algorithm>
@@ -34,66 +36,6 @@ const nlohmann::json& FindRenderingSettings(const SettingsStore& store)
 
     static const nlohmann::json kEmptyRendering = nlohmann::json::object();
     return kEmptyRendering;
-}
-
-uint32_t NormalizeDirectionalShadowResolution(uint32_t requested)
-{
-    static constexpr uint32_t kTiers[] = {1024u, 2048u, 4096u, 8192u};
-    uint32_t snapped = kTiers[0];
-    uint32_t bestDistance = requested > snapped ? requested - snapped : snapped - requested;
-    for (uint32_t tier : kTiers)
-    {
-        const uint32_t distance = requested > tier ? requested - tier : tier - requested;
-        if (distance < bestDistance)
-        {
-            snapped = tier;
-            bestDistance = distance;
-        }
-    }
-    return snapped;
-}
-
-uint32_t LoadDirectionalShadowResolutionValue(const nlohmann::json& rendering)
-{
-    uint32_t requested = kDefaultDirectionalShadowResolution;
-    const auto it = rendering.find("directionalShadowResolution");
-    try
-    {
-        if (it != rendering.end() && it->is_number_unsigned())
-            requested = it->get<uint32_t>();
-        else if (it != rendering.end() && it->is_number_integer())
-            requested = static_cast<uint32_t>(std::max(0, it->get<int>()));
-        else if (it != rendering.end() && it->is_string())
-            requested = static_cast<uint32_t>(std::stoul(it->get<std::string>()));
-    }
-    catch (...)
-    {
-        requested = kDefaultDirectionalShadowResolution;
-    }
-
-    return NormalizeDirectionalShadowResolution(requested);
-}
-
-// Stored as a string so the file stays readable and a future third mode does
-// not have to reinterpret a bool.
-bool LoadDirectionalShadowStableProjectionValue(const nlohmann::json& rendering)
-{
-    const auto it = rendering.find("directionalShadowProjection");
-    if (it != rendering.end() && it->is_string())
-    {
-        try
-        {
-            const std::string mode = it->get<std::string>();
-            if (mode == "close")
-                return false;
-            if (mode == "stable")
-                return true;
-        }
-        catch (...)
-        {
-        }
-    }
-    return kDefaultDirectionalShadowStableProjection;
 }
 
 // The one value rendering.aaMode could carry that named a per-frame device
@@ -129,6 +71,27 @@ bool CarriesRetiredAutoToken(const SettingsStore& store)
                 value.end());
     value = ToLowerAscii(value);
     return value == kRetiredAutoAAModeSettingValue;
+}
+
+// Names an unusable stored sun shadow setting once for each read of the project file. Each window's apply reads
+// the same store without a warning.
+void ReportUnusableDirectionalShadowSettings(const SettingsStore& store)
+{
+    (void)Rendering::DirectionalShadowProjectSettings::ReadFrom(FindRenderingSettings(store), store.GetFilePath());
+}
+
+// Loads the settings of a project that opens. One that never chose an anti-aliasing mode gets one in its file. A broken
+// file can hold a choice, so it gets none.
+SettingsStore LoadAndRepairSettings(const std::filesystem::path& projectRoot,
+                                    Engine::Renderer::AntiAliasingDeviceCaps caps)
+{
+    SettingsStore store = OpenProjectSettings(projectRoot);
+    std::string error;
+    (void)store.Load(&error);
+    if (error.empty())
+        (void)MaterializeDefaultAntiAliasing(store, caps);
+    ReportUnusableDirectionalShadowSettings(store);
+    return store;
 }
 
 } // namespace
@@ -172,7 +135,7 @@ bool MaterializeDefaultAntiAliasing(SettingsStore& store,
     {
         Logger::Log::Error(
             "Editor: could not write the project's anti-aliasing default to '{}': {}",
-            store.GetFilePath().string(), error.empty() ? "unknown error" : error);
+            PathToUtf8(store.GetFilePath()), error.empty() ? "unknown error" : error);
         return false;
     }
 
@@ -181,7 +144,7 @@ bool MaterializeDefaultAntiAliasing(SettingsStore& store,
         Logger::Log::Warning(
             "Editor: project '{}' stored an unusable MSAA sample count {}; rewrote it as {}x. "
             "The count is a concrete stored setting from now on and travels with the project.",
-            store.GetFilePath().string(), *storedCount, settings.MsaaSamples);
+            PathToUtf8(store.GetFilePath()), *storedCount, settings.MsaaSamples);
         return true;
     }
 
@@ -192,36 +155,41 @@ bool MaterializeDefaultAntiAliasing(SettingsStore& store,
             "Editor: project '{}' carried the retired anti-aliasing mode 'auto'; rewrote it as "
             "{} for this device ({}x MSAA max). The mode is a concrete stored setting from now "
             "on and travels with the project.",
-            store.GetFilePath().string(), chosen, caps.MaxMsaaSamples);
+            PathToUtf8(store.GetFilePath()), chosen, caps.MaxMsaaSamples);
     else
         Logger::Log::Info(
             "Editor: project '{}' had never chosen an anti-aliasing mode; wrote {} for this "
             "device ({}x MSAA max).",
-            store.GetFilePath().string(), chosen, caps.MaxMsaaSamples);
+            PathToUtf8(store.GetFilePath()), chosen, caps.MaxMsaaSamples);
     return true;
 }
 
 uint32_t GetDirectionalShadowResolution(const SettingsStore& store)
 {
-    return LoadDirectionalShadowResolutionValue(FindRenderingSettings(store));
+    using Rendering::DirectionalShadowProjectSettings;
+    return DirectionalShadowProjectSettings::ReadFrom(FindRenderingSettings(store), {}).EffectiveResolution();
 }
 
 void SetDirectionalShadowResolution(SettingsStore& store, uint32_t resolution)
 {
     nlohmann::json rendering = FindRenderingSettings(store);
-    rendering["directionalShadowResolution"] = NormalizeDirectionalShadowResolution(resolution);
+    auto settings = Rendering::DirectionalShadowProjectSettings::ReadFrom(rendering, {});
+    settings.Resolution = Rendering::DirectionalShadowProjectSettings::NearestResolutionStep(resolution);
+    settings.WriteTo(rendering);
     store.SetJson("rendering", rendering);
 }
 
 bool GetDirectionalShadowStableProjection(const SettingsStore& store)
 {
-    return LoadDirectionalShadowStableProjectionValue(FindRenderingSettings(store));
+    return Rendering::DirectionalShadowProjectSettings::ReadFrom(FindRenderingSettings(store), {}).StableProjection;
 }
 
 void SetDirectionalShadowStableProjection(SettingsStore& store, bool stable)
 {
     nlohmann::json rendering = FindRenderingSettings(store);
-    rendering["directionalShadowProjection"] = stable ? "stable" : "close";
+    auto settings = Rendering::DirectionalShadowProjectSettings::ReadFrom(rendering, {});
+    settings.StableProjection = stable;
+    settings.WriteTo(rendering);
     store.SetJson("rendering", rendering);
 }
 
@@ -230,15 +198,7 @@ void ApplyProjectRenderSettings(Engine::Renderer::RenderServices& renderServices
 {
     const nlohmann::json& rendering = FindRenderingSettings(store);
 
-    {
-        auto& shadowFeature =
-            renderServices.EnsureFeature<Engine::Renderer::ShadowMapRenderFeature>();
-        shadowFeature.SetProjectResolutionOverride(LoadDirectionalShadowResolutionValue(rendering));
-        shadowFeature.SetShadowProjection(
-            LoadDirectionalShadowStableProjectionValue(rendering)
-                ? Engine::Renderer::ShadowProjection::Stable
-                : Engine::Renderer::ShadowProjection::Close);
-    }
+    Rendering::DirectionalShadowProjectSettings::ReadFrom(rendering, {}).ApplyTo(renderServices);
 
     // AA + render scale, from the struct that owns their serialized shape —
     // including which env overrides outrank it and how far each one reaches,
@@ -255,6 +215,11 @@ void ApplyProjectRenderSettings(Engine::Renderer::RenderServices& renderServices
 
     Rendering::LodProjectSettings::ReadFrom(rendering, store.GetFilePath()).ApplyTo(renderServices);
 
+    // No project key holds these limits, but a game can lower them in Play.
+    const Settings::PlayerQualitySettings engineDefaults{};
+    renderServices.SetReflectionsLimit(engineDefaults.ReflectionsLimit);
+    renderServices.SetAmbientOcclusionLimit(engineDefaults.AmbientOcclusionLimit);
+
     // The render layer names are one table for the process, not per RenderServices, so every window's
     // apply sets the same names.
     Rendering::SetRenderLayerNames(Rendering::RenderLayerNames::ReadFrom(rendering));
@@ -262,7 +227,7 @@ void ApplyProjectRenderSettings(Engine::Renderer::RenderServices& renderServices
 
     Logger::Log::Info(
         "Editor: applied project render settings from '{}': MSAA {} sample(s), AA mode {}",
-        store.GetFilePath().string(), renderServices.GetDefaultMSAASampleCount(),
+        PathToUtf8(store.GetFilePath()), renderServices.GetDefaultMSAASampleCount(),
         static_cast<uint32_t>(renderServices.GetDefaultAntiAliasingMode()));
 }
 
@@ -309,13 +274,7 @@ bool SaveProjectAntiAliasingSettings(const std::filesystem::path& workspaceRoot,
 void ApplyProjectRenderSettings(Engine::Renderer::RenderServices& renderServices,
                                 const std::filesystem::path& projectRoot)
 {
-    SettingsStore store = OpenProjectSettings(projectRoot);
-    std::string error;
-    (void)store.Load(&error);
-    // Reading the project's own file is the moment its settings are
-    // materialized, so this is where a project that has never chosen an
-    // anti-aliasing mode gets one written. A no-op for every project that has.
-    (void)MaterializeDefaultAntiAliasing(store, renderServices.GetAntiAliasingDeviceCaps());
+    const SettingsStore store = LoadAndRepairSettings(projectRoot, renderServices.GetAntiAliasingDeviceCaps());
     ApplyProjectRenderSettings(renderServices, store);
 }
 
@@ -328,22 +287,23 @@ void ApplyProjectRenderSettingsToWindows(
     if (renderers.empty() || renderers.front() == nullptr)
         return;
     Engine::Renderer::RenderServices& mainRenderServices = *renderers.front();
-    SettingsStore store = OpenProjectSettings(projectRoot);
-    std::string error;
-    (void)store.Load(&error);
     // Every window's device is the same GPU, so the main one answers for all of them.
     const Engine::Renderer::AntiAliasingDeviceCaps caps =
         mainRenderServices.GetAntiAliasingDeviceCaps();
-    (void)MaterializeDefaultAntiAliasing(store, caps);
+    const SettingsStore store = LoadAndRepairSettings(projectRoot, caps);
     for (Engine::Renderer::RenderServices* renderServices : renderers)
         ApplyProjectRenderSettings(*renderServices, store);
 
-    // The editor has no game window: the display values keep their defaults and are not applied.
+    // The editor has no game window: the display values are not applied. VSync still reads as the exported
+    // game starts with it.
+    Settings::PlayerDisplaySettings shippedDisplay;
+    if (bool vsync = false; store.TryGetBool(kProjectWindowVsyncKey, vsync))
+        shippedDisplay.VerticalSync = vsync;
     Settings::PlayerSettingsHost::SetShippedValues(
         playerSettings,
         Settings::PlayerSettingsHost::QualityFromProjectSettings(
             GetAntiAliasingSettings(store), mainRenderServices.GetLODErrorBudgetPx(), caps),
-        {}, caps);
+        shippedDisplay, caps);
     Settings::PlayerSettingsHost::SetTargets(
         playerSettings, [windowRenderers = std::move(windowRenderers)]
         { return Settings::PlayerSettingsTargets{windowRenderers()}; });

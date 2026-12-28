@@ -17,13 +17,19 @@
 // Every compile is a job of the manager's "Script compiles" channel (cap 1): a
 // reload parked in its compile holds no compute worker, and two compiles of the
 // project never meet at the compile server's pipe.
+// A failed reload leaves an error that refuses Play. The error names the source
+// file, and it ends when the manager binds another project.
+// A compile writes a generated scripts project only when its text changes.
 
 #include <gtest/gtest.h>
 
 #include "Assets/FileWatchingService.h"
 #include "Assets/Packages/PackageCodeModules.h"
+#include "Core/ApplicationPaths.h"
 #include "EngineLogCapture.h" // Engine/Tests
+#include "HangGuard.h"        // Tests/
 #include "JobSystem/WorkStealingThreadPool.h"
+#include "Jobs/CompileServerClient.h"
 #include "Jobs/CompileServerTestDoubles.h" // Tests/Jobs
 #include "Jobs/CompileServerVersion.h"
 #include "Jobs/HotReloadTestHooks.h"
@@ -31,6 +37,8 @@
 #include "Jobs/ScopedHotReloadTestHooks.h" // Tests/Jobs
 #include "Scripting/PathResolver.h"
 #include "Scripting/ScriptManager.h"
+#include "TestTempDir.h"                   // Tests/
+#include "Types/PathUtils.h"
 #include "WatchedFileEvents.h"             // Tests/
 
 #include <algorithm>
@@ -59,6 +67,8 @@ constexpr auto kReloadFinishTimeout = 30s;
 // until the gate opens, so the probe cannot pass by luck.
 constexpr auto kShutdownBlockedProbe = 300ms;
 constexpr auto kPollInterval = 10ms;
+// Longer than the step of the clock that stamps a written file.
+constexpr auto kFileTimeStep = 50ms;
 // A watched root at rest: time for in-flight arming events to land, then a
 // window that must see none.
 constexpr auto kRestSettle = 500ms;
@@ -191,9 +201,13 @@ bool WaitForFlag(const std::atomic<bool>& flag, std::chrono::milliseconds timeou
 // initial build on the compile channel; that build may probe on a worker inside the capture.
 TEST(ScriptManagerStartup, InitializeRunsNoDotnetProbeOnTheCallingThread)
 {
-    // No scripts project: the queued initial build stops after the probe and compiles nothing.
+    // The build at open probes for `dotnet` before its first compile, which this server refuses.
     const std::filesystem::path workspace = PrepareWorkspace("StartupProbe");
-    std::filesystem::remove(workspace / "Scripts" / "GameEngine.Scripts.csproj");
+    WriteText(workspace / "Scripts" / "Ball.cs", "public class Ball {}");
+    Tests::ScopedHotReloadTestHooks hookGuard;
+    auto openGate = std::make_shared<CompileGate>();
+    openGate->Release();
+    InstallGatedTransport(openGate);
     ScriptsConfig config = MakeSyncHotReloadConfig(workspace, /*enableHotReload=*/false);
     config.disableClr = false;
     config.deferInitialLoad = true;
@@ -247,7 +261,7 @@ TEST(ScriptManagerSyncHotReload, ChangeEventReturnsWhileTheReloadCompiles)
         kAfterScriptManagerPriority);
     ServiceWatchingScope watching;
     CompileGateReleaser releaser{gate};
-    ASSERT_TRUE(TestUtils::WaitUntilWatchingIsArmed(scriptsRoot)) << "The watcher never delivered an event";
+    ASSERT_TRUE(::TestUtils::WaitUntilWatchingIsArmed(scriptsRoot)) << "The watcher never delivered an event";
 
     WriteText(changedScript, "public static class Changed { }\n");
 
@@ -290,7 +304,7 @@ TEST(ScriptManagerPackageModuleWatch, EditInAnEmbeddedModuleRootStartsAReload)
 
     ServiceWatchingScope watching;
     CompileGateReleaser releaser{gate};
-    ASSERT_TRUE(TestUtils::WaitUntilWatchingIsArmed(moduleRoot)) << "The watcher never delivered an event";
+    ASSERT_TRUE(::TestUtils::WaitUntilWatchingIsArmed(moduleRoot)) << "The watcher never delivered an event";
 
     // At rest the root costs no events: the arming sentinel's removal settles,
     // then nothing arrives until the edit.
@@ -346,7 +360,7 @@ TEST(ScriptManagerPackageModuleWatch, GitPackageModuleRootIsNotWatched)
 
     ServiceWatchingScope watching;
     CompileGateReleaser releaser{gate};
-    ASSERT_TRUE(TestUtils::WaitUntilWatchingIsArmed(moduleRoot)) << "The watcher never delivered an event";
+    ASSERT_TRUE(::TestUtils::WaitUntilWatchingIsArmed(moduleRoot)) << "The watcher never delivered an event";
     WriteText(cachedScript, "public static class Cached { public static int Value = 1; }\n");
 
     ASSERT_TRUE(WaitForFlag(*edited, kEventDispatchTimeout)) << "The edit was never delivered, so it proves nothing";
@@ -408,7 +422,7 @@ TEST(ScriptManagerSyncHotReload, FirstReloadRunsAndShutdownJoinsIt)
     ASSERT_TRUE(manager.Initialize(MakeSyncHotReloadConfig(workspace, /*enableHotReload=*/false), pool));
 
     std::future<HotReloadPipeline::PipelineStats> reload =
-        manager.RecompileAndReloadAsync((workspace / "ScriptAssemblies" / ScriptingPaths::kScriptsAssemblyFileName).string());
+        manager.RecompileAndReloadAsync(workspace / "ScriptAssemblies" / ScriptingPaths::kScriptsAssemblyFileName);
     ASSERT_TRUE(gate->WaitUntilEntered(kCompileStartTimeout)) << "The first sync reload never ran";
 
     // This test holds the reload's future, so only Shutdown's task-handle wait can join it.
@@ -428,7 +442,7 @@ TEST(ScriptManagerSyncHotReload, FirstReloadRunsAndShutdownJoinsIt)
 TEST(ScriptManagerSyncHotReload, ReloadRequestedDuringShutdownIsRefused)
 {
     const std::filesystem::path workspace = PrepareWorkspace("DuringShutdown");
-    const std::string assemblyPath = (workspace / "ScriptAssemblies" / ScriptingPaths::kScriptsAssemblyFileName).string();
+    const std::filesystem::path assemblyPath = workspace / "ScriptAssemblies" / ScriptingPaths::kScriptsAssemblyFileName;
 
     auto gate = std::make_shared<CompileGate>();
     Tests::ScopedHotReloadTestHooks hookGuard;
@@ -465,7 +479,7 @@ TEST(ScriptManagerSyncHotReload, ReloadRequestedDuringShutdownIsRefused)
 TEST(ScriptManagerAsyncHotReload, ReloadRequestedDuringShutdownIsRefused)
 {
     const std::filesystem::path workspace = PrepareWorkspace("AsyncDuringShutdown");
-    const std::string assemblyPath = (workspace / "ScriptAssemblies" / ScriptingPaths::kScriptsAssemblyFileName).string();
+    const std::filesystem::path assemblyPath = workspace / "ScriptAssemblies" / ScriptingPaths::kScriptsAssemblyFileName;
 
     auto gate = std::make_shared<CompileGate>();
     Tests::ScopedHotReloadTestHooks hookGuard;
@@ -624,7 +638,7 @@ TEST(ScriptCompilesChannel, SyncReloadParkedInItsCompileHoldsNoComputeWorker)
     ASSERT_TRUE(manager.Initialize(MakeSyncHotReloadConfig(workspace, /*enableHotReload=*/false), pool));
 
     std::future<HotReloadPipeline::PipelineStats> reload =
-        manager.RecompileAndReloadAsync((workspace / "ScriptAssemblies" / ScriptingPaths::kScriptsAssemblyFileName).string());
+        manager.RecompileAndReloadAsync(workspace / "ScriptAssemblies" / ScriptingPaths::kScriptsAssemblyFileName);
     ASSERT_TRUE(gate->WaitUntilEntered(kCompileStartTimeout)) << "The sync reload never reached its compile";
     EXPECT_TRUE(ComputeJobCompletes(pool)) << "The reload parked in its compile holds the only compute worker";
 
@@ -651,7 +665,7 @@ TEST(ScriptCompilesChannel, ACompileRunFromOutsideWaitsBehindALiveCompile)
     ASSERT_TRUE(manager.Initialize(MakeSyncHotReloadConfig(workspace, /*enableHotReload=*/false), pool));
 
     std::future<HotReloadPipeline::PipelineStats> reload =
-        manager.RecompileAndReloadAsync((workspace / "ScriptAssemblies" / ScriptingPaths::kScriptsAssemblyFileName).string());
+        manager.RecompileAndReloadAsync(workspace / "ScriptAssemblies" / ScriptingPaths::kScriptsAssemblyFileName);
     ASSERT_TRUE(gate->WaitUntilEntered(kCompileStartTimeout)) << "The sync reload never reached its compile";
 
     std::atomic<bool> outsideRan{false};
@@ -726,7 +740,7 @@ TEST(ScriptCompilesChannel, ACompileRunFromOutsideDuringShutdownIsRefused)
     ASSERT_TRUE(manager.Initialize(MakeSyncHotReloadConfig(workspace, /*enableHotReload=*/true), pool));
 
     std::future<HotReloadPipeline::PipelineStats> heldReload =
-        manager.RecompileAndReloadAsync((workspace / "ScriptAssemblies" / ScriptingPaths::kScriptsAssemblyFileName).string());
+        manager.RecompileAndReloadAsync(workspace / "ScriptAssemblies" / ScriptingPaths::kScriptsAssemblyFileName);
     ASSERT_TRUE(gate->WaitUntilEntered(kCompileStartTimeout)) << "The sync reload never reached its compile";
 
     const uint32 subscriptionsBeforeShutdown = FileWatchingService::GetInstance().GetStats().TotalSubscriptions;
@@ -755,13 +769,11 @@ TEST(ScriptCompilesChannel, ACompileRunFromOutsideDuringShutdownIsRefused)
 // refused for the whole of its connect budget and fails ("CompileServer attempt
 // failed"); on Windows a client past that budget can launch a second host. The
 // injected transport never launches a host, so the test asserts the clients'
-// outcome at the pipe. (The design names the deferred initial build as the
-// first compile; that build runs only with a live CLR, ScriptManager::Initialize,
-// and is a Submit to the same channel as the sync reload.)
+// outcome at the pipe.
 TEST(ScriptCompilesChannel, TwoCompilesOfOneProjectNeverMeetAtThePipe)
 {
     const std::filesystem::path workspace = PrepareWorkspace("TwoCompilesOneProject");
-    const std::string assemblyPath = (workspace / "ScriptAssemblies" / ScriptingPaths::kScriptsAssemblyFileName).string();
+    const std::filesystem::path assemblyPath = workspace / "ScriptAssemblies" / ScriptingPaths::kScriptsAssemblyFileName;
 
     auto host = std::make_shared<OneConnectionHost>();
     Tests::ScopedHotReloadTestHooks hookGuard;
@@ -789,4 +801,618 @@ TEST(ScriptCompilesChannel, TwoCompilesOfOneProjectNeverMeetAtThePipe)
     EXPECT_GE(host->CompileRequests, 2) << "Both compiles are served";
     EXPECT_GE(host->EditorCompileRequests, 1) << "No editor assembly compile was refused, so its bytes landed beside the tests";
     EXPECT_NE(pipelineStats.result, HotReloadResult::CompilationFailed) << pipelineStats.errorMessage;
+}
+
+namespace
+{
+struct ExpectedProjectPaths
+{
+    std::filesystem::path AssembliesA;
+    std::filesystem::path AssembliesB;
+    std::filesystem::path AssemblyFileA;
+    std::filesystem::path AssemblyFileB;
+    std::filesystem::path ScriptsA;
+    std::filesystem::path ScriptsB;
+    std::filesystem::path GeneratedProjectA;
+    std::filesystem::path GeneratedProjectB;
+};
+
+void ReadProjectPathsUntilStopped(const ScriptManager& manager,
+                                  const ExpectedProjectPaths& expected,
+                                  std::atomic<int>& readyReaders,
+                                  const std::atomic<bool>& stop,
+                                  std::atomic<uint64>& readsCompleted,
+                                  std::atomic<uint64>& invalidReads)
+{
+    readyReaders.fetch_add(1, std::memory_order_release);
+    uint64 localReads = 0;
+    uint64 localInvalid = 0;
+    while (!stop.load(std::memory_order_acquire))
+    {
+        const std::filesystem::path assemblies = manager.GetAssembliesDirectory();
+        if (assemblies != expected.AssembliesA && assemblies != expected.AssembliesB)
+            ++localInvalid;
+
+        const std::filesystem::path assemblyFile = manager.GetScriptsAssemblyPath();
+        if (assemblyFile != expected.AssemblyFileA && assemblyFile != expected.AssemblyFileB)
+            ++localInvalid;
+
+        const std::filesystem::path scripts = manager.GetScriptsDirectory();
+        if (scripts != expected.ScriptsA && scripts != expected.ScriptsB)
+            ++localInvalid;
+
+        const std::filesystem::path generatedProject = manager.GeneratedProjectPath();
+        if (generatedProject != expected.GeneratedProjectA && generatedProject != expected.GeneratedProjectB)
+            ++localInvalid;
+
+        ++localReads;
+    }
+    readsCompleted.fetch_add(localReads, std::memory_order_relaxed);
+    invalidReads.fetch_add(localInvalid, std::memory_order_relaxed);
+}
+} // namespace
+
+namespace
+{
+// A compile server that answers each compile with one C# error.
+class CompileErrorTransport : public IHotReloadTransport
+{
+  public:
+    CompileErrorTransport(const std::filesystem::path& source, const std::string& message)
+        : m_Response("{\"Success\":false,\"Errors\":[{\"Code\":\"CS1002\",\"FileUtf8\":\"" + PathToUtf8(source) +
+                     "\",\"Line\":12,\"Column\":5,\"MessageUtf8\":\"" + message + "\"}]}")
+    {
+    }
+
+    bool Connect() override { return true; }
+    bool SendRequest(const std::string& requestJson, std::string& outResponse) override
+    {
+        outResponse = requestJson == "__version__"
+                          ? std::string("{\"Version\":\"") + kExpectedCompileServerVersion + "\"}"
+                          : m_Response;
+        return true;
+    }
+    void Close() override {}
+
+  private:
+    std::string m_Response;
+};
+
+void InstallCompileErrorTransport(const std::filesystem::path& source, const std::string& message)
+{
+    SetCompileServerTransportFactoryForTests([source, message](const std::string&) -> std::unique_ptr<IHotReloadTransport> {
+        return std::make_unique<CompileErrorTransport>(source, message);
+    });
+}
+
+bool WaitUntilReloadEnds(const ScriptManager& manager)
+{
+    return Tests::WaitUntil([&manager] { return !manager.IsAsyncHotReloadInProgress(); }, kReloadFinishTimeout);
+}
+
+bool WaitUntilTheScriptsFailed(const ScriptManager& manager)
+{
+    return Tests::WaitUntil(
+        [&manager] { return manager.GetScriptAssemblyStatus().State == ScriptAssemblyState::Failed; }, kReloadFinishTimeout);
+}
+} // namespace
+
+// The editor asks for the reload each frame, so it has read the error before the project changes. A reload that
+// failed after the last frame is read by the project change itself.
+TEST(ScriptManagerRebind, AScriptErrorOfTheOldProjectEndsWithTheProjectChange)
+{
+    for (const bool readBeforeTheChange : {true, false})
+    {
+        SCOPED_TRACE(readBeforeTheChange ? "the error was read before the change" : "the change reads the error");
+        const std::filesystem::path oldProject = PrepareWorkspace("ErrorOldProject");
+        const std::filesystem::path newProject = PrepareWorkspace("ErrorNewProject");
+        Tests::ScopedHotReloadTestHooks hookGuard;
+        InstallCompileErrorTransport(oldProject / "Scripts" / "Ball.cs", "; expected");
+        JobSystem::WorkStealingThreadPool pool(kPoolWorkerCount);
+        ScriptManager manager;
+        ASSERT_TRUE(manager.Initialize(MakeSyncHotReloadConfig(oldProject, /*enableHotReload=*/false), pool));
+        manager.SetAsyncHotReloadEnabled(true);
+        ASSERT_TRUE(manager.ReloadScriptAssemblies());
+        if (readBeforeTheChange)
+        {
+            ASSERT_TRUE(WaitUntilReloadEnds(manager));
+            ASSERT_FALSE(manager.GetLastAsyncHotReloadError().empty()) << "The failed reload left no error";
+        }
+        else
+        {
+            ASSERT_TRUE(WaitUntilTheScriptsFailed(manager));
+        }
+
+        ASSERT_TRUE(manager.RebindProjectScripts(MakeSyncHotReloadConfig(newProject, /*enableHotReload=*/false)));
+
+        ASSERT_TRUE(WaitUntilReloadEnds(manager));
+        EXPECT_EQ(manager.GetLastAsyncHotReloadError(), "") << "The error of the old project refuses Play in the new one";
+    }
+}
+
+// A reload with async hot reload off cannot be cancelled, so the reload of the old project can fail after the change.
+TEST(ScriptManagerRebind, AReloadOfTheOldProjectThatFailsAfterTheChangeLeavesNoError)
+{
+    const std::filesystem::path oldProject = PrepareWorkspace("LateErrorOldProject");
+    const std::filesystem::path newProject = PrepareWorkspace("LateErrorNewProject");
+    auto gate = std::make_shared<CompileGate>();
+    Tests::ScopedHotReloadTestHooks hookGuard;
+    InstallGatedTransport(gate);
+    JobSystem::WorkStealingThreadPool pool(kPoolWorkerCount);
+    ScriptManager manager;
+    ASSERT_TRUE(manager.Initialize(MakeSyncHotReloadConfig(oldProject, /*enableHotReload=*/true), pool));
+    ServiceWatchingScope watching;
+    CompileGateReleaser releaser{gate};
+    ASSERT_TRUE(::TestUtils::WaitUntilWatchingIsArmed(oldProject / "Scripts")) << "The watcher never delivered an event";
+    WriteText(oldProject / "Scripts" / "Changed.cs", "public static class Changed { }\n");
+    ASSERT_TRUE(gate->WaitUntilEntered(kCompileStartTimeout)) << "The change never reached a compile";
+
+    ASSERT_TRUE(manager.RebindProjectScripts(MakeSyncHotReloadConfig(newProject, /*enableHotReload=*/true)));
+    gate->Release();
+    ASSERT_TRUE(manager.RunCompile([] {})) << "It waits behind the reload in the compile channel";
+
+    ASSERT_TRUE(WaitUntilReloadEnds(manager));
+    EXPECT_EQ(manager.GetLastAsyncHotReloadError(), "") << "The error of the old project refuses Play in the new one";
+}
+
+// The refusal of Play shows the first line of the error.
+TEST(ScriptManagerReloadError, TheFirstLineNamesTheSourceFileInTheProject)
+{
+    const std::filesystem::path workspace = PrepareWorkspace("ErrorNamesTheFile");
+    Tests::ScopedHotReloadTestHooks hookGuard;
+    InstallCompileErrorTransport(workspace / "Scripts" / "Ball.cs", "; expected");
+    JobSystem::WorkStealingThreadPool pool(kPoolWorkerCount);
+    ScriptManager manager;
+    ASSERT_TRUE(manager.Initialize(MakeSyncHotReloadConfig(workspace, /*enableHotReload=*/false), pool));
+    manager.SetAsyncHotReloadEnabled(true);
+    const int fallbacks = CompileServerClient::GetCompileServerFallbackCount();
+
+    ASSERT_TRUE(manager.ReloadScriptAssemblies());
+    ASSERT_TRUE(WaitUntilReloadEnds(manager));
+
+    const std::string error = manager.GetLastAsyncHotReloadError();
+    EXPECT_EQ(error.substr(0, error.find('\n')), "Scripts/Ball.cs(12,5): error CS1002: ; expected");
+    EXPECT_EQ(CompileServerClient::GetCompileServerFallbackCount(), fallbacks) << "A server that answered counts as lost";
+}
+
+// The text of a compile error can hold any word of the user's source.
+TEST(ScriptManagerReloadError, AnErrorAboutANameThatSaysSupersededIsAFailure)
+{
+    const std::filesystem::path workspace = PrepareWorkspace("ErrorSaysSuperseded");
+    Tests::ScopedHotReloadTestHooks hookGuard;
+    InstallCompileErrorTransport(workspace / "Scripts" / "Order.cs", "The name 'superseded' does not exist");
+    JobSystem::WorkStealingThreadPool pool(kPoolWorkerCount);
+    ScriptManager manager;
+    ASSERT_TRUE(manager.Initialize(MakeSyncHotReloadConfig(workspace, /*enableHotReload=*/false), pool));
+
+    EXPECT_FALSE(manager.RecompileAndReload());
+
+    EXPECT_EQ(manager.GetScriptAssemblyStatus().State, ScriptAssemblyState::Failed);
+}
+
+// The file lies beside the program. A project folder that contains the program watches it, so each write of it starts
+// a reload, and that reload writes it again. This test writes no time stamp of its own: a program that runs beside it
+// from the same folder can watch the file too.
+TEST(ScriptManagerGeneratedProject, ACompileDoesNotWriteAProjectThatIsCurrent)
+{
+    const std::filesystem::path workspace = PrepareWorkspace("GeneratedProjectIsCurrent");
+    const std::filesystem::path moduleRoot = workspace / "Packages" / "current-pack";
+    std::filesystem::create_directories(moduleRoot);
+    WriteText(moduleRoot / "Existing.cs", "public static class Existing { }\n");
+    PackageCodeModule module;
+    module.PackageName = "current-pack";
+    module.AssemblyName = "CurrentPack";
+    module.RootDir = moduleRoot;
+    module.PackageRootDir = moduleRoot;
+    const std::filesystem::path editorProject = ApplicationPaths::GetExecutableDirectory() / "GameEngine.Editor.csproj";
+    const std::filesystem::path packageProject = moduleRoot / ".Cache" / "ScriptProjects" / "CurrentPack.csproj";
+    Tests::ScopedHotReloadTestHooks hookGuard;
+    InstallCompileErrorTransport(workspace / "Scripts" / "Ball.cs", "; expected");
+    JobSystem::WorkStealingThreadPool pool(kPoolWorkerCount);
+    ScriptManager manager;
+    ASSERT_TRUE(manager.Initialize(MakeSyncHotReloadConfig(workspace, /*enableHotReload=*/false), pool));
+    manager.SetPackageCodeModules({module}, {});
+    EXPECT_FALSE(manager.RecompileAndReload());
+    ASSERT_TRUE(std::filesystem::exists(editorProject));
+    ASSERT_TRUE(std::filesystem::exists(packageProject));
+    const std::filesystem::file_time_type editorWritten = std::filesystem::last_write_time(editorProject);
+    const std::filesystem::file_time_type packageWritten = std::filesystem::last_write_time(packageProject);
+
+    std::this_thread::sleep_for(kFileTimeStep);
+    EXPECT_FALSE(manager.RecompileAndReload());
+
+    EXPECT_EQ(std::filesystem::last_write_time(editorProject), editorWritten) << "The compile wrote the editor project again";
+    EXPECT_EQ(std::filesystem::last_write_time(packageProject), packageWritten) << "The compile wrote the package project again";
+}
+
+// Concurrent project path reads must never observe a torn path or a cross-binding
+// mix while RebindProjectScripts replaces all four paths on the main thread.
+TEST(ScriptManagerRebind, ProjectPathsStayConsistentAcrossConcurrentRebinds)
+{
+    constexpr int kReaderCount = 3;
+    constexpr int kRebindIterations = 121;
+
+    const GameEngine::TestUtils::ScopedTempDir tempDir(
+        GameEngine::TestUtils::MakeUniqueTempDirectory("GE_SM_Rebind"));
+    const std::filesystem::path& root = tempDir.Path();
+
+    // Distinct heap-allocated lengths (while staying well within Windows MAX_PATH) so
+    // path reassignment reallocates storage, and an empty generatedProjectRoot on A vs
+    // explicit on B so GeneratedProjectPath mixes them unless both update atomically.
+    const std::filesystem::path workspaceA = root / "proj_a";
+    const std::filesystem::path workspaceB = root / "proj_beta_heap_allocated_workspace";
+
+    ScriptsConfig configA{};
+    configA.workspaceRoot = workspaceA;
+    configA.scriptsRoot = workspaceA / "Assets" / "Scripts";
+    configA.assembliesRoot = workspaceA / "Assemblies";
+    configA.generatedProjectRoot.clear();
+    configA.disableClr = true;
+    configA.enableHotReload = false;
+    configA.enableAsyncHotReload = false;
+    configA.enableAutoProjectGeneration = false;
+
+    ScriptsConfig configB = configA;
+    configB.workspaceRoot = workspaceB;
+    configB.scriptsRoot = workspaceB / "Assets" / "Scripts_Long";
+    configB.assembliesRoot = workspaceB / "Lib" / "Assemblies_Long";
+    configB.generatedProjectRoot = workspaceB / "Gen" / "Project_Long";
+
+    std::error_code ec;
+    std::filesystem::create_directories(configA.scriptsRoot, ec);
+    ASSERT_FALSE(ec);
+    std::filesystem::create_directories(configA.assembliesRoot, ec);
+    ASSERT_FALSE(ec);
+    std::filesystem::create_directories(configB.scriptsRoot, ec);
+    ASSERT_FALSE(ec);
+    std::filesystem::create_directories(configB.assembliesRoot, ec);
+    ASSERT_FALSE(ec);
+    std::filesystem::create_directories(configB.generatedProjectRoot, ec);
+    ASSERT_FALSE(ec);
+
+    const ExpectedProjectPaths expected{
+        configA.assembliesRoot,
+        configB.assembliesRoot,
+        configA.assembliesRoot / ScriptingPaths::kScriptsAssemblyFileName,
+        configB.assembliesRoot / ScriptingPaths::kScriptsAssemblyFileName,
+        configA.scriptsRoot,
+        configB.scriptsRoot,
+        ScriptManager::GeneratedProjectPathFor(configA.workspaceRoot),
+        ScriptManager::GeneratedProjectPathFor(configB.generatedProjectRoot),
+    };
+
+    JobSystem::WorkStealingThreadPool pool(kPoolWorkerCount);
+    ScriptManager manager;
+    ASSERT_TRUE(manager.Initialize(configA, pool));
+
+    std::atomic<int> readyReaders{0};
+    std::atomic<bool> stop{false};
+    std::atomic<uint64> readsCompleted{0};
+    std::atomic<uint64> invalidReads{0};
+
+    std::vector<JobSystem::TaskHandle> readers;
+    readers.reserve(kReaderCount);
+    for (int reader = 0; reader < kReaderCount; ++reader)
+    {
+        readers.push_back(pool.Submit([&manager, &expected, &readyReaders, &stop, &readsCompleted, &invalidReads] {
+            ReadProjectPathsUntilStopped(manager, expected, readyReaders, stop, readsCompleted, invalidReads);
+        }));
+    }
+
+    while (readyReaders.load(std::memory_order_acquire) < kReaderCount)
+        std::this_thread::yield();
+
+    bool allRebindsSucceeded = true;
+    for (int iteration = 0; iteration < kRebindIterations; ++iteration)
+    {
+        const ScriptsConfig& target = (iteration % 2 == 0) ? configB : configA;
+        if (!manager.RebindProjectScripts(target))
+        {
+            allRebindsSucceeded = false;
+            break;
+        }
+    }
+
+    stop.store(true, std::memory_order_release);
+    for (JobSystem::TaskHandle& reader : readers)
+        reader.Wait();
+
+    ASSERT_TRUE(allRebindsSucceeded);
+
+    EXPECT_GT(readsCompleted.load(std::memory_order_relaxed), 0u);
+    EXPECT_EQ(invalidReads.load(std::memory_order_relaxed), 0u)
+        << "A concurrent reader observed a torn or cross-binding project path";
+    EXPECT_EQ(manager.GetAssembliesDirectory(), expected.AssembliesB);
+    EXPECT_EQ(manager.GetScriptsAssemblyPath(), expected.AssemblyFileB);
+    EXPECT_EQ(manager.GetScriptsDirectory(), expected.ScriptsB);
+    EXPECT_EQ(manager.GeneratedProjectPath(), expected.GeneratedProjectB);
+
+    manager.Shutdown();
+}
+
+namespace
+{
+// The editor's rules for an open: the scripts load, and what must compile compiles in the background.
+ScriptsConfig MakeOpenConfig(const std::filesystem::path& workspace)
+{
+    ScriptsConfig config = MakeSyncHotReloadConfig(workspace, /*enableHotReload=*/false);
+    config.disableClr = false;
+    config.enableAsyncHotReload = true;
+    config.deferInitialLoad = true;
+    return config;
+}
+
+// The requests for the project's scripts, in their order.
+class ScriptRequests
+{
+  public:
+    void Add(const std::string& requestJson)
+    {
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        m_Requests.push_back(requestJson);
+    }
+    std::vector<std::string> All() const
+    {
+        std::lock_guard<std::mutex> lock(m_Mutex);
+        return m_Requests;
+    }
+
+  private:
+    mutable std::mutex m_Mutex;
+    std::vector<std::string> m_Requests;
+};
+
+// A compile server that builds the project's scripts: the answer holds the bytes "MZ".
+class BuiltAssemblyTransport : public IHotReloadTransport
+{
+  public:
+    explicit BuiltAssemblyTransport(std::shared_ptr<ScriptRequests> requests) : m_Requests(std::move(requests)) {}
+    bool Connect() override { return true; }
+    bool SendRequest(const std::string& requestJson, std::string& outResponse) override
+    {
+        if (requestJson == "__version__")
+            outResponse = std::string("{\"Version\":\"") + kExpectedCompileServerVersion + "\"}";
+        else if (requestJson.find(kEditorAssemblyNameField) != std::string::npos)
+            outResponse = "{\"Success\":false}"; // Other suites reference the editor assembly: write nothing.
+        else
+        {
+            m_Requests->Add(requestJson);
+            outResponse = "{\"Success\":true,\"AssemblyBytes\":\"TVo=\"}";
+        }
+        return true;
+    }
+    void Close() override {}
+
+  private:
+    std::shared_ptr<ScriptRequests> m_Requests;
+};
+
+std::shared_ptr<ScriptRequests> InstallBuiltAssemblyTransport()
+{
+    auto requests = std::make_shared<ScriptRequests>();
+    SetCompileServerTransportFactoryForTests([requests](const std::string&) -> std::unique_ptr<IHotReloadTransport> {
+        return std::make_unique<BuiltAssemblyTransport>(requests);
+    });
+    return requests;
+}
+
+// A workspace with one script and one package that has no code: the package only gives the scripts its define.
+std::filesystem::path PrepareWorkspaceWithPackage(const std::string& name, const std::string& package)
+{
+    const std::filesystem::path workspace = PrepareWorkspace(name);
+    WriteText(workspace / "Scripts" / "Ball.cs", "public class Ball {}");
+    std::filesystem::create_directories(workspace / "Packages" / package);
+    WriteText(workspace / "Packages" / "manifest.json", "{\"dependencies\": {\"" + package + "\": \"embedded\"}}");
+    WriteText(workspace / "Packages" / package / "package.json",
+              "{\"name\": \"" + package + "\", \"version\": \"1.0.0\"}");
+    return workspace;
+}
+} // namespace
+
+// A folder in the place of the assembly stands for a file that another program holds.
+TEST(ScriptManagerOpen, ABuildThatCannotWriteItsAssemblyFailsAndIsNotRecorded)
+{
+    const std::filesystem::path workspace = PrepareWorkspace("AssemblyNotWritten");
+    const std::filesystem::path assembly = workspace / "ScriptAssemblies" / "GameEngine.Scripts.dll";
+    const std::filesystem::path record = workspace / "ScriptAssemblies" / "GameEngine.Scripts.inputs";
+    Tests::ScopedHotReloadTestHooks hookGuard;
+    (void)InstallBuiltAssemblyTransport();
+    JobSystem::WorkStealingThreadPool pool(kPoolWorkerCount);
+    ScriptManager manager;
+    ASSERT_TRUE(manager.Initialize(MakeSyncHotReloadConfig(workspace, /*enableHotReload=*/false), pool));
+    std::filesystem::remove_all(assembly);
+    std::filesystem::remove(record);
+
+    ASSERT_TRUE(std::filesystem::create_directories(assembly));
+    const ScriptCompilationResult blocked = manager.CompileScripts(nullptr);
+    EXPECT_FALSE(blocked.success);
+    EXPECT_NE(blocked.errorMessage.find("cannot write"), std::string::npos) << blocked.errorMessage;
+    EXPECT_FALSE(std::filesystem::exists(record));
+
+    ASSERT_TRUE(std::filesystem::remove(assembly));
+    const ScriptCompilationResult written = manager.CompileScripts(nullptr);
+    EXPECT_TRUE(written.success) << written.errorMessage;
+    EXPECT_TRUE(std::filesystem::exists(record)) << "The next open compiles again";
+}
+
+// Play asks IsAsyncHotReloadInProgress and GetLastAsyncHotReloadError. The first build of a project answers both.
+TEST(ScriptManagerOpen, TheFirstBuildHoldsPlayAndItsErrorRefusesIt)
+{
+    const std::filesystem::path workspace = PrepareWorkspace("FirstBuild");
+    const std::filesystem::path source = workspace / "Scripts" / "Ball.cs";
+    WriteText(source, "public class Ball {");
+    Tests::ScopedHotReloadTestHooks hookGuard;
+    auto gate = std::make_shared<CompileGate>();
+    SetCompileServerTransportFactoryForTests([gate, source](const std::string&) -> std::unique_ptr<IHotReloadTransport> {
+        gate->Enter();
+        return std::make_unique<CompileErrorTransport>(source, "} expected");
+    });
+    JobSystem::WorkStealingThreadPool pool(kPoolWorkerCount);
+    ScriptManager manager;
+    CompileGateReleaser releaser{gate};
+    ASSERT_TRUE(manager.Initialize(MakeOpenConfig(workspace), pool));
+
+    ASSERT_TRUE(gate->WaitUntilEntered(kCompileStartTimeout)) << "The open compiled nothing";
+    EXPECT_TRUE(manager.IsAsyncHotReloadInProgress()) << "Play would start without the scripts of the project";
+    EXPECT_EQ(manager.GetScriptAssemblyStatus().State, ScriptAssemblyState::Building);
+    gate->Release();
+    ASSERT_TRUE(WaitUntilReloadEnds(manager));
+
+    const std::string error = manager.GetLastAsyncHotReloadError();
+    EXPECT_EQ(error.substr(0, error.find('\n')), "Scripts/Ball.cs(12,5): error CS1002: } expected");
+    EXPECT_EQ(manager.GetScriptAssemblyStatus().State, ScriptAssemblyState::Failed);
+}
+
+// Such a project needs no .NET SDK, so the open must not even ask for one.
+TEST(ScriptManagerOpen, AProjectWithoutScriptsCompilesNothing)
+{
+    const std::filesystem::path workspace = PrepareWorkspace("NoScripts");
+    Tests::ScopedHotReloadTestHooks hookGuard;
+    std::atomic<int> connections{0};
+    SetCompileServerTransportFactoryForTests([&connections](const std::string&) -> std::unique_ptr<IHotReloadTransport> {
+        connections.fetch_add(1);
+        return std::make_unique<Tests::RefusingTransport>();
+    });
+    JobSystem::WorkStealingThreadPool pool(kPoolWorkerCount);
+    ScriptManager manager;
+    ASSERT_TRUE(manager.Initialize(MakeOpenConfig(workspace), pool));
+
+    ASSERT_TRUE(WaitUntilReloadEnds(manager));
+    EXPECT_EQ(connections.load(), 0);
+    EXPECT_EQ(manager.GetLastAsyncHotReloadError(), "");
+    EXPECT_EQ(manager.GetScriptAssemblyStatus(), (ScriptAssemblyStatus{ScriptAssemblyState::Loaded, 0}));
+}
+
+// A host without background reloads, as most test programs are, waits for the build at open.
+TEST(ScriptManagerOpen, ASynchronousOpenOfAProjectWithoutScriptsCompilesNothing)
+{
+    const std::filesystem::path workspace = PrepareWorkspace("NoScriptsSync");
+    Tests::ScopedHotReloadTestHooks hookGuard;
+    const std::shared_ptr<ScriptRequests> requests = InstallBuiltAssemblyTransport();
+    JobSystem::WorkStealingThreadPool pool(kPoolWorkerCount);
+    ScriptManager manager;
+    ScriptsConfig config = MakeOpenConfig(workspace);
+    config.enableAsyncHotReload = false;
+    config.deferInitialLoad = false;
+    ASSERT_TRUE(manager.Initialize(config, pool));
+
+    EXPECT_EQ(requests->All().size(), 0u);
+    EXPECT_EQ(manager.GetScriptAssemblyStatus(), (ScriptAssemblyStatus{ScriptAssemblyState::Loaded, 0}));
+}
+
+// The pump runs [InitializeOnLoad] on the main thread. The reload pipeline loads the first script of such a project, and
+// it does not start the bridge that registers the pump.
+TEST(ScriptManagerOpen, AProjectWithoutScriptsHasTheMainThreadPumpForItsFirstOne)
+{
+    const std::filesystem::path workspace = PrepareWorkspace("NoScriptsBridge");
+    Tests::ScopedHotReloadTestHooks hookGuard;
+    (void)InstallBuiltAssemblyTransport();
+    JobSystem::WorkStealingThreadPool pool(kPoolWorkerCount);
+    ScriptManager manager;
+    std::vector<std::string> log;
+    {
+        TestLog::ScopedEngineLogCapture capture(&log, Logger::LogLevel::Info);
+        ASSERT_TRUE(manager.Initialize(MakeOpenConfig(workspace), pool));
+        Logger::Log::Flush();
+    }
+    EXPECT_EQ(TestLog::CountLinesContaining(log, "managed main-thread pump registered"), 1u);
+}
+
+// The editor mounts the packages after the open, and asks for no reload when they have no C#. So the build at open must
+// know their defines itself.
+TEST(ScriptManagerOpen, TheBuildHasTheDefinesOfThePackagesOfItsProject)
+{
+    const std::filesystem::path ocean = PrepareWorkspaceWithPackage("DefinesOcean", "ocean-pack");
+    const std::filesystem::path reef = PrepareWorkspaceWithPackage("DefinesReef", "reef-pack");
+    Tests::ScopedHotReloadTestHooks hookGuard;
+    const std::shared_ptr<ScriptRequests> requests = InstallBuiltAssemblyTransport();
+    JobSystem::WorkStealingThreadPool pool(kPoolWorkerCount);
+    ScriptManager manager;
+    ASSERT_TRUE(manager.Initialize(MakeOpenConfig(ocean), pool));
+    ASSERT_TRUE(WaitUntilReloadEnds(manager));
+    ASSERT_TRUE(manager.RebindProjectScripts(MakeOpenConfig(reef)));
+    ASSERT_TRUE(WaitUntilReloadEnds(manager));
+
+    const std::vector<std::string> built = requests->All();
+    ASSERT_EQ(built.size(), 2u);
+    EXPECT_NE(built[0].find("GE_PACKAGE_OCEAN_PACK"), std::string::npos) << built[0];
+    EXPECT_NE(built[1].find("GE_PACKAGE_REEF_PACK"), std::string::npos) << built[1];
+    EXPECT_EQ(built[1].find("GE_PACKAGE_OCEAN_PACK"), std::string::npos) << "a package of the project before";
+}
+
+// The Play window shows this text. A cold disk can hold the comparison for a second.
+TEST(ScriptManagerOpen, TheStatusSaysThatTheOpenChecksUntilItCompiles)
+{
+    const std::filesystem::path first = PrepareWorkspace("StatusFirst");
+    const std::filesystem::path second = PrepareWorkspace("StatusSecond");
+    WriteText(second / "Scripts" / "Ball.cs", "public class Ball {}");
+    Tests::ScopedHotReloadTestHooks hookGuard;
+    auto compile = std::make_shared<CompileGate>();
+    InstallGatedTransport(compile);
+    JobSystem::WorkStealingThreadPool pool(kPoolWorkerCount);
+    ScriptManager manager;
+    CompileGateReleaser compileReleaser{compile};
+    ASSERT_TRUE(manager.Initialize(MakeOpenConfig(first), pool));
+    ASSERT_TRUE(WaitUntilReloadEnds(manager));
+
+    // The job before it in the channel stands for the walk of a cold disk.
+    auto before = std::make_shared<CompileGate>();
+    const std::future<bool> job =
+        std::async(std::launch::async, [&manager, before] { return manager.RunCompile([before] { before->Enter(); }); });
+    CompileGateReleaser beforeReleaser{before};
+    ASSERT_TRUE(before->WaitUntilEntered(kCompileStartTimeout));
+    ASSERT_TRUE(manager.RebindProjectScripts(MakeOpenConfig(second)));
+    EXPECT_EQ(manager.GetAsyncHotReloadStatus(), "Checking for changed scripts...");
+
+    before->Release();
+    ASSERT_TRUE(compile->WaitUntilEntered(kCompileStartTimeout)) << "The open compiled nothing";
+    EXPECT_TRUE(manager.GetAsyncHotReloadStatus().starts_with("Compiling scripts...")) << manager.GetAsyncHotReloadStatus();
+}
+
+// The open left such a project without an assembly. Its first script must still compile when it is saved.
+TEST(ScriptManagerOpen, TheFirstScriptOfAnOpenProjectCompiles)
+{
+    const std::filesystem::path workspace = PrepareWorkspace("FirstScript");
+    auto gate = std::make_shared<CompileGate>();
+    Tests::ScopedHotReloadTestHooks hookGuard;
+    InstallGatedTransport(gate);
+    JobSystem::WorkStealingThreadPool pool(kPoolWorkerCount);
+    ScriptManager manager;
+    ScriptsConfig config = MakeOpenConfig(workspace);
+    config.enableHotReload = true;
+    ASSERT_TRUE(manager.Initialize(config, pool));
+    ServiceWatchingScope watching;
+    CompileGateReleaser releaser{gate};
+    ASSERT_TRUE(::TestUtils::WaitUntilWatchingIsArmed(workspace / "Scripts")) << "The watcher never delivered an event";
+    std::this_thread::sleep_for(kRestSettle);
+    ASSERT_FALSE(gate->WaitUntilEntered(0ms)) << "The open compiled without a script";
+
+    WriteText(workspace / "Scripts" / "Ball.cs", "public class Ball {}");
+    EXPECT_TRUE(gate->WaitUntilEntered(kCompileStartTimeout)) << "The saved script started no compile";
+}
+
+// The editor mounts a project's packages after the open and then asks for a reload, because the first build did not
+// see their C# modules.
+TEST(ScriptManagerOpen, AReloadRequestDuringTheFirstBuildReplacesIt)
+{
+    const std::filesystem::path workspace = PrepareWorkspace("ReloadDuringOpen");
+    WriteText(workspace / "Scripts" / "Ball.cs", "public class Ball {}");
+    Tests::ScopedHotReloadTestHooks hookGuard;
+    auto gate = std::make_shared<CompileGate>();
+    InstallGatedTransport(gate);
+    JobSystem::WorkStealingThreadPool pool(kPoolWorkerCount);
+    ScriptManager manager;
+    CompileGateReleaser releaser{gate};
+    ASSERT_TRUE(manager.Initialize(MakeOpenConfig(workspace), pool));
+    ASSERT_TRUE(gate->WaitUntilEntered(kCompileStartTimeout)) << "The open compiled nothing";
+
+    std::vector<std::string> log;
+    {
+        TestLog::ScopedEngineLogCapture capture(&log, Logger::LogLevel::Info);
+        EXPECT_TRUE(manager.ReloadScriptAssemblies()) << "The request of the package mount was dropped";
+        gate->Release();
+        ASSERT_TRUE(WaitUntilReloadEnds(manager));
+        Logger::Log::Flush();
+    }
+    EXPECT_GE(TestLog::CountLinesContaining(log, "Compiling project: "), 1u) << "Nothing compiled after the request";
 }

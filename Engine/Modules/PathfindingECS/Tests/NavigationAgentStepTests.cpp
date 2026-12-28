@@ -12,8 +12,10 @@
 #include "PathfindingECS/Systems/NavigationPathfindingSystem.h"
 #include "PathfindingECS/Systems/NavigationWorldHooks.h"
 #include "PathfindingECS/Systems/RegisterPathfindingSystems.h"
+#include "Systems/Navigation/NavigationAgentReservations.h"
 
 #include "Components/Hierarchy.h"
+#include "Components/HierarchyQueries.h"
 #include "Components/Transform.h"
 #include "Components/TransformDirtyFeed.h"
 #include "ECSModules/Rendering/Systems/RegisterRenderingSystems.h"
@@ -23,9 +25,11 @@
 #include "ECS/Systems.h"
 #include "ECS/World.h"
 #include "Mathematics/Angle.h"
+#include "PhysicsECS/Components/PhysicsBody.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -77,6 +81,14 @@ private:
     std::vector<uint64>* m_Ticks;
 };
 
+// Where a TransformOnlyMover puts the Transform of its agent.
+struct AgentMove
+{
+    Mathematics::WorldPosition Place{4.5, 0.0, 10.5};
+    // Calls CutTransformHistory after the write.
+    bool IsCut = false;
+};
+
 // A game's simulation system ordered after the movement: at one tick it moves an agent by its
 // Transform only, as game code does.
 class TransformOnlyMover : public ECS::ISystem
@@ -84,8 +96,8 @@ class TransformOnlyMover : public ECS::ISystem
 public:
     static constexpr ECS::SystemCadence Cadence = ECS::SystemCadence::Simulation;
 
-    TransformOnlyMover(ECS::EntityHandle agent, uint64 tick, Mathematics::WorldPosition place)
-        : m_Agent(agent), m_Tick(tick), m_Place(place)
+    TransformOnlyMover(ECS::EntityHandle agent, uint64 tick, const AgentMove& move)
+        : m_Agent(agent), m_Tick(tick), m_Move(move)
     {
     }
 
@@ -95,13 +107,35 @@ public:
         if (world.GetSimulationClock().GetTick() != m_Tick)
             return;
         if (auto* transform = world.GetComponentForWrite<Components::Transform>(m_Agent))
-            transform->Position = m_Place;
+            transform->Position = m_Move.Place;
+        if (m_Move.IsCut)
+            Components::CutTransformHistory(world, m_Agent);
     }
 
 private:
     ECS::EntityHandle m_Agent;
     uint64 m_Tick;
-    Mathematics::WorldPosition m_Place;
+    AgentMove m_Move;
+};
+
+// A game's simulation system that moves a root 2 cm along +X through its Transform at each step.
+class RootStepMover : public ECS::ISystem
+{
+public:
+    static constexpr ECS::SystemCadence Cadence = ECS::SystemCadence::Simulation;
+
+    explicit RootStepMover(ECS::EntityHandle root) : m_Root(root) {}
+
+    const char* GetName() const override { return "RootStepMover"; }
+    void Update(ECS::World& world, float32) override
+    {
+        if (auto* transform = world.GetComponentForWrite<Components::Transform>(m_Root))
+            transform->Position.X += kStepMeters;
+    }
+
+private:
+    static constexpr float64 kStepMeters = 0.02;
+    ECS::EntityHandle m_Root;
 };
 
 // A direct writer that moves a root after the hierarchy, as the physics writeback does: 1 cm up in each frame.
@@ -145,7 +179,7 @@ public:
         auto* worldTransform = world.GetComponentForWrite<Components::WorldTransform>(m_Root);
         if (!transform || !worldTransform)
             return;
-        const glm::quat& turn =
+        const glm::quat turn =
             Mathematics::Quaternion::FromAxisAngle(Mathematics::Vector3{0.0f, 1.0f, 0.0f}, kTurn).GetGLM();
         transform->Rotate(turn.x, turn.y, turn.z, turn.w);
         worldTransform->Basis = transform->Basis;
@@ -195,7 +229,7 @@ protected:
     // `runHierarchy` is true.
     void Schedule(const std::vector<ECS::EntityHandle>* probedAgents = nullptr, std::vector<uint64>* ticks = nullptr,
                   const ECS::EntityHandle* transformMovedAgent = nullptr, const ECS::EntityHandle* childAgent = nullptr,
-                  bool runHierarchy = false)
+                  bool runHierarchy = false, const AgentMove& move = {})
     {
         systems = std::make_unique<ECS::SystemManager>();
         ECS::SystemScheduleBuilder builder;
@@ -212,8 +246,7 @@ protected:
                                          {"NavigationPathfindingSystem"}, probedAgents, ticks);
         if (transformMovedAgent)
             builder.Add<TransformOnlyMover>("TransformOnlyMover", ECS::SystemPhase::Early, 35,
-                                            {"NavigationMovementSystem"}, *transformMovedAgent, uint64{40},
-                                            Mathematics::WorldPosition{4.5, 0.0, 10.5});
+                                            {"NavigationMovementSystem"}, *transformMovedAgent, uint64{40}, move);
         builder.BuildAndRegisterWithWaves(*systems);
     }
 
@@ -501,10 +534,7 @@ TEST_F(NavigationAgentStepTest, AnOrderedAgentWalksOnlyWhilePlayOnlySystemsRun)
 TEST_F(NavigationAgentStepTest, TheReservationDrawingShowsAWalkersCellsInPlayAfterTimeInEditMode)
 {
     auto walker = OrderAnAgentAlongX();
-    // Only a walker with an id stamps the cells it holds.
-    const uint32 walkerId = static_cast<uint32>(walker.GetHandle().Bits());
-    walker.GetForWrite<Components::NavigationAgent>()->AgentId = walkerId;
-    world->ProcessCommands();
+    const uint32 walkerId = NavigationAgentId(walker.GetHandle());
     ScheduleWithTheDebugDrawing();
     Components::NavigationDebugSettings settings{};
     settings.ShowReservations = true;
@@ -636,6 +666,60 @@ TEST_F(NavigationAgentStepTest, AnAgentMovedByItsTransformStepsToTheSamePlaceAtE
         EXPECT_EQ(steps[index], steps[0]) << rates[index] << " fps steps the walker to another place";
 }
 
+// A step puts a walking agent, or its parent, 9 m away and calls CutTransformHistory: the next frame draws the agent
+// there, no frame draws it on the way, and it walks on from there. Only the WorldTransform of an agent with a parent
+// tells navigation of the move.
+TEST_F(NavigationAgentStepTest, AnAgentThatAStepPutsElsewhereWithACutIsThereInTheNextFrame)
+{
+    struct Case
+    {
+        const char* Name;
+        bool HasParent = false;
+        bool HasBody = false;
+        bool MovesParent = false;
+    };
+    for (const Case& test : {Case{"a root"}, Case{"a child", true}, Case{"a child with a body", true, true},
+                             Case{"a child whose parent is put elsewhere", true, false, true}})
+    {
+        for (const float32 rate : kFrameRates)
+        {
+            SCOPED_TRACE(::testing::Message() << test.Name << ", " << rate << " fps");
+            RestartWorld();
+            auto agent = OrderAnAgentAlongX();
+            AgentMove move{.IsCut = true};
+            ECS::EntityHandle moved = agent.GetHandle();
+            if (test.HasParent)
+            {
+                auto parent = CreateRootAt({10.0, 0.0, 0.0});
+                agent.GetForWrite<Components::Transform>()->Position.X -= 10.0;
+                agent.Set(Components::Parent{parent.GetHandle()});
+                move.Place.X -= 10.0;
+                if (test.MovesParent)
+                {
+                    moved = parent.GetHandle();
+                    move.Place = {10.0, 0.0, 9.0};
+                }
+            }
+            if (test.HasBody)
+                agent.Set(Components::PhysicsBody{.motionType = Physics::MotionType::Kinematic});
+            world->ProcessCommands();
+            Schedule(nullptr, nullptr, &moved, nullptr, false, move);
+            // The walker heads back to its path at 3.5 m/s, so 5 steps take it less than 0.3 m from z 10.5.
+            for (uint64 tick = 0; tick < 45;)
+            {
+                RunFrame(rate);
+                tick = world->GetSimulationClock().GetTick();
+                const float64 z = agent.Get<Components::WorldTransform>()->Position.Z;
+                if (tick < 40)
+                    EXPECT_LT(z, 2.0) << "step " << tick;
+                else
+                    EXPECT_GT(z, 10.0) << "step " << tick;
+            }
+            EXPECT_GT(agent.Get<Components::NavigationAgentState>()->StepPosition.Z, 10.0) << "it walks elsewhere";
+        }
+    }
+}
+
 // A child walker's Transform is local to its parent, so only its WorldTransform says where it is.
 TEST_F(NavigationAgentStepTest, AChildAgentKeepsItsWorldPlace)
 {
@@ -705,6 +789,42 @@ TEST_F(NavigationAgentStepTest, AChildWalkerUnderARootMovedInTheSameFrameIsDrawn
     ScheduleWithARootWriter<RootLifter>(root.GetHandle());
     RunFor(60.0f, 0.5f);
     ExpectDrawnAtItsPlace(walker);
+}
+
+// A child agent under a root that a simulation system moves takes its place from its composed WorldTransform
+// at each step. That pose is the one of the steps, not one drawn between two steps, so the same ticks give the
+// same place at every frame rate.
+TEST_F(NavigationAgentStepTest, AChildAgentUnderARootThatAStepMovesTakesTheSamePlaceAtEveryFrameRate)
+{
+    const float32 rates[] = {60.0f, 240.0f};
+    std::vector<Mathematics::WorldPosition> places;
+    for (const float32 rate : rates)
+    {
+        RestartWorld();
+        Testing::CreateFlatGridSurface(*world, 16, 16, 1.0f);
+        auto root = CreateRootAt({4.0, 0.0, 0.0});
+        auto child = CreateAgent(1.5f, 1.5f);
+        child.Set(Components::Parent{root.GetHandle()});
+        world->ProcessCommands();
+
+        systems = std::make_unique<ECS::SystemManager>();
+        ECS::SystemScheduleBuilder builder;
+        Engine::Renderer::AddTransformHierarchyToSchedule(builder, {});
+        builder.Add<RootStepMover>("RootStepMover", ECS::SystemPhase::Early, 0, {"TransformHierarchy"},
+                                   root.GetHandle());
+        builder.Add<StandInSystem>("PhysicsWriteback", ECS::SystemPhase::Extraction, 7, {});
+        builder.Add<StandInSystem>("NavigationSurfaceSystem", ECS::SystemPhase::Early, 10,
+                                   {"TransformHierarchy", "PhysicsWriteback"});
+        builder.Add<StandInSystem>("NavigationDebugSystem", ECS::SystemPhase::Render, 5, {});
+        AddPathfindingSystemsToSchedule(builder);
+        builder.BuildAndRegisterWithWaves(*systems);
+        // 1 s is 60 steps.
+        RunFor(rate, 1.0f);
+        EXPECT_EQ(world->GetSimulationClock().GetTick(), 60u) << rate << " fps";
+        places.push_back(child.Get<Components::NavigationAgentState>()->StepPosition);
+    }
+    EXPECT_GT(places[0].X, 6.0) << "the child agent did not follow its root";
+    EXPECT_EQ(places[1], places[0]) << "240 fps puts the child agent at another place";
 }
 
 // A walker two deep: under a middle entity under a root that a direct writer moves after the hierarchy. The
@@ -802,6 +922,27 @@ TEST_F(NavigationAgentStepTest, AnAgentThatWalksAlongXOnAMeshFacesX)
     const Mathematics::Vector3 forward = DrawnForward(agent);
     EXPECT_GT(forward.x, kOneDegreeCosine) << "the agent faces (" << forward.x << ", " << forward.z << ")";
     EXPECT_LT(std::abs(forward.z), kOneDegreeSine);
+}
+
+// The ground is a plane at height 0: on each frame of its walk the agent is drawn at that height, in its
+// Transform and in its WorldTransform, and not at the top of a cell of the mesh above the ground.
+TEST_F(NavigationAgentStepTest, AnAgentThatWalksOnAMeshIsDrawnAtTheGroundsHeight)
+{
+    Testing::CreateFlatMeshSurface(*world, 16.0f);
+    auto agent = CreateAgent(-6.0f, 0.0f);
+    ASSERT_TRUE(Navigation::SetDestination(*world, agent.GetHandle(), {6.0f, 0.0f, 0.0f}));
+    Schedule();
+    constexpr float64 kMillimeter = 1.0e-3;
+    float64 farthest = 0.0;
+    for (int32 frame = 0; frame < 120; ++frame)
+    {
+        RunFrame(60.0f);
+        farthest = std::max({farthest, std::abs(DrawnPosition(agent).Y),
+                             std::abs(agent.Get<Components::WorldTransform>()->Position.Y)});
+    }
+    ASSERT_GE(agent.Get<Components::NavigationAgentState>()->CrowdAgentHandle, 0) << "the agent does not walk with the crowd";
+    ASSERT_GT(DrawnPosition(agent).X, -5.0) << "the agent did not walk";
+    EXPECT_LE(farthest, kMillimeter) << "the agent was drawn " << farthest << " m from the ground";
 }
 
 // At 90 degrees per second, a quarter turn takes 60 steps of 1/60 s: each step turns 1.5 degrees at most.
@@ -1006,4 +1147,75 @@ TEST_F(NavigationAgentStepTest, AGameTurnBetweenStepsOfAWalkingAgentIsWhereTheNe
     const float32 fromFaced = Mathematics::SignedAngleDifference(Mathematics::ToRadians(180.0f), state->StepYaw);
     EXPECT_LE(std::abs(fromFaced), maxStepTurn + kYawRounding)
         << "the step turned from " << state->StepYaw << " rad, not from the game's facing";
+}
+
+// The game takes the NavigationAgent of a character away, for example for a talk. The character is still drawn, and an
+// animation reads its Velocity. This one is in the middle of a turn and holds no cell.
+TEST_F(NavigationAgentStepTest, AWalkerWhoseNavigationAgentIsOffOrGoneStandsStillInEachPicture)
+{
+    for (const bool isRemoved : {false, true})
+    {
+        SCOPED_TRACE(isRemoved);
+        RestartWorld();
+        auto agent = OrderAnAgentAlongX();
+        SetTurnSpeed(agent, 90.0f);
+        agent.GetForWrite<Components::NavigationAgent>()->GridBody = Components::NavigationGridBody::NoCells;
+        Schedule();
+        RunFor(144.0f, 0.5f);
+        const auto* walking = agent.Get<Components::NavigationAgentState>();
+        ASSERT_GT(walking->Velocity.Length(), 1.0f);
+        ASSERT_NE(walking->StepYaw, walking->PreviousStepYaw) << "setup: it does not turn";
+        ASSERT_EQ(walking->CellReservationOwner, 0u) << "setup: it holds a cell";
+        if (isRemoved)
+            world->RemoveComponentImmediate<Components::NavigationAgent>(agent.GetHandle());
+        else
+            agent.SetEnabled<Components::NavigationAgent>(false);
+        RunFor(144.0f, 0.1f);
+
+        const Mathematics::WorldPosition place = DrawnPosition(agent);
+        const Mathematics::Vector3 facing = DrawnForward(agent);
+        for (int frame = 0; frame < 144; ++frame)
+        {
+            RunFrame(144.0f);
+            ASSERT_EQ(DrawnPosition(agent), place) << "it trembles in picture " << frame;
+            ASSERT_EQ((DrawnForward(agent) - facing).Length(), 0.0f) << "its facing swings in picture " << frame;
+        }
+        EXPECT_EQ(agent.Get<Components::NavigationAgentState>()->Velocity.Length(), 0.0f);
+        EXPECT_NEAR(place.X, Testing::SimulatedPosition(agent).X, 1.0e-6) << "it stands at another place than its last step";
+    }
+}
+
+// On a headless world, NavigationPoseBlendSystem publishes the exact current-step position
+// (alpha = 1.0f) even when the simulation clock holds a partial-step alpha, without mutating
+// SimulationClock::GetAlpha().
+TEST_F(NavigationAgentStepTest, HeadlessWorldPublishesUnblendedCurrentStepPoseWithoutAlteringClockAlpha)
+{
+    auto visualAgent = OrderAnAgentAlongX();
+    Schedule();
+    // Run one full fixed step (1/60 s), then a half-step (0.5/60 s) so alpha == 0.5f.
+    systems->Update(*world, 1.0f / 60.0f);
+    systems->Update(*world, 0.5f / 60.0f);
+    ASSERT_NEAR(world->GetSimulationClock().GetAlpha(), 0.5f, 1e-4f);
+    const auto* visualState = visualAgent.Get<Components::NavigationAgentState>();
+    ASSERT_NE(visualState, nullptr);
+    ASSERT_TRUE(visualState->HasStepPosition);
+    ASSERT_GT(visualState->StepPosition.X - visualState->PreviousStepPosition.X, 1e-4);
+    const float64 visualDrawnX = DrawnPosition(visualAgent).X;
+    const float64 visualExpectedMid =
+        0.5 * (visualState->PreviousStepPosition.X + visualState->StepPosition.X);
+    EXPECT_NEAR(visualDrawnX, visualExpectedMid, 1e-4) << "visual world blends at clock alpha";
+
+    RestartWorld();
+    world->SetHeadless(true);
+    auto headlessAgent = OrderAnAgentAlongX();
+    Schedule();
+    systems->Update(*world, 1.0f / 60.0f);
+    systems->Update(*world, 0.5f / 60.0f);
+    EXPECT_NEAR(world->GetSimulationClock().GetAlpha(), 0.5f, 1e-4f)
+        << "SimulationClock::GetAlpha() itself must stay unaltered on headless worlds";
+    const auto* headlessState = headlessAgent.Get<Components::NavigationAgentState>();
+    ASSERT_NE(headlessState, nullptr);
+    ASSERT_TRUE(headlessState->HasStepPosition);
+    EXPECT_DOUBLE_EQ(DrawnPosition(headlessAgent).X, headlessState->StepPosition.X)
+        << "headless NavigationPoseBlendSystem must publish exact StepPosition (alpha = 1.0f)";
 }

@@ -5,7 +5,9 @@
 #include <miniaudio.h>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <mutex>
+#include <span>
 
 namespace GameEngine::Audio
 {
@@ -36,6 +38,10 @@ public:
     void ApplyListenerHandedness();
     static void ApplySoundHandedness(ma_sound& sound);
 
+    /** The gain on each output channel at which `sound` plays now (AudioSystem::GetVoiceChannelGains).
+     *  Writes at most gains.size() values and returns the output channel count. Main thread. */
+    static std::uint32_t ReadChannelGains(const ma_sound& sound, std::span<float> gains);
+
     ma_engine* GetEngine() { return &m_Engine; }
     ma_sound_group* GetBusGroup(AudioBusId bus);
 
@@ -46,10 +52,6 @@ public:
     void SetOutputMuted(bool muted);
     /** Buffer latency in ms (period frames / sample rate). 0 when device not initialized. */
     float GetOutputLatencyMs() const;
-    /** Set bus meter level (e.g. from AudioSystem when that bus has playing voices). */
-    void SetBusMeterLevel(AudioBusId bus, float level);
-    /** Peak the bus meter (e.g. when a sound starts) for VU display. */
-    void PeakBusMeter(AudioBusId bus, float level);
 
     /** Called from device data callback (audio thread): update master meter peak from mixed PCM. */
     void OnDeviceDataCallback(ma_device* pDevice, void* pOutput, ma_uint32 frameCount);

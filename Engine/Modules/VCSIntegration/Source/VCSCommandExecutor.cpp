@@ -1,26 +1,38 @@
 #include "VCSIntegration/VCSCommandExecutor.h"
+#include "VCSIntegration/VCSOperationHelpers.h"
+
+#include "ScopedActivePollStopFlag.h"
+#include "ScopedRemoteCommandScope.h"
 
 #include "Logger/Logger.h"
 #include "Platform/Capabilities.h"
 #include "Platform/Process.h"
 #include "Types/PathUtils.h"
 
-#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
+#include "Platform/ProcessTree.h"
+#include "Platform/WideText.h"
 #include "Types/FlatSet.h"
 
 #include <mutex>
 #include <windows.h>
 #else
+#include "Platform/ProgramStart.h"
+
 #include <cerrno>
 #include <poll.h>
+#include <signal.h>
 #include <sys/wait.h>
+#include <system_error>
 #include <unistd.h>
 #endif
 
@@ -31,6 +43,8 @@ namespace
 
 using Result = VCSCommandExecutor::Result;
 using Environment = VCSCommandExecutor::Environment;
+using StopReason = VCSCommandExecutor::StopReason;
+using Clock = std::chrono::steady_clock;
 
 // The overrides as environment edits, each setting its variable.
 std::vector<Platform::EnvironmentEdit> ToEnvironmentEdits(const Environment& overrides)
@@ -43,6 +57,93 @@ std::vector<Platform::EnvironmentEdit> ToEnvironmentEdits(const Environment& ove
 }
 
 constexpr const char* kInvalidEnvironmentName = "An environment variable name is empty or contains '='";
+constexpr const char* kCancelledError = "Version control command was cancelled";
+constexpr std::chrono::milliseconds kPostExitDrainGrace{500};
+
+struct CancelFlags
+{
+    const std::atomic<bool>* Caller = nullptr;
+    const std::atomic<bool>* ActivePoll = nullptr;
+    const std::atomic<bool>* ActiveRemote = nullptr;
+
+    bool IsCancelled() const noexcept
+    {
+        return (Caller != nullptr && Caller->load(std::memory_order_acquire)) ||
+               (ActivePoll != nullptr && ActivePoll->load(std::memory_order_acquire)) ||
+               (ActiveRemote != nullptr && ActiveRemote->load(std::memory_order_acquire));
+    }
+};
+
+std::optional<std::chrono::milliseconds> EffectiveTimeout(
+    std::optional<std::chrono::milliseconds> timeout) noexcept
+{
+    if (!timeout || *timeout <= std::chrono::milliseconds::zero())
+        return std::nullopt;
+    return timeout;
+}
+
+std::string FormatCommandLabel(const std::filesystem::path& executable,
+                               const std::vector<std::string>& args)
+{
+    std::string label = PathToUtf8(executable.stem());
+    if (label.empty())
+        label = PathToUtf8(executable.filename());
+    if (label.empty())
+        label = PathToUtf8(executable);
+
+    // Prefer the first non-option argument so leading global flags such as
+    // --no-optional-locks or --no-pager do not obscure the subcommand.
+    std::string_view subcommand;
+    for (const std::string& arg : args)
+    {
+        if (!arg.empty() && arg.front() != '-')
+        {
+            subcommand = arg;
+            break;
+        }
+    }
+    if (subcommand.empty() && !args.empty() && !args.front().empty())
+        subcommand = args.front();
+
+    if (!subcommand.empty())
+    {
+        label.push_back(' ');
+        label.append(subcommand);
+    }
+    return label;
+}
+
+std::string BuildStopErrorMessage(const std::string& capturedError,
+                                  StopReason reason,
+                                  std::string_view commandLabel,
+                                  std::optional<std::chrono::milliseconds> timeout)
+{
+    std::string suffix;
+    if (reason == StopReason::Cancelled)
+    {
+        suffix = kCancelledError;
+    }
+    else
+    {
+        const std::string duration = timeout ? VCS::FormatTimeoutDuration(*timeout) : std::string("0 ms");
+        suffix = "'" + std::string(commandLabel) + "' did not finish in " + duration +
+                 " and was stopped. The status shown can be out of date. Run the command in a terminal to see what "
+                 "it waits for.";
+    }
+    if (capturedError.empty())
+        return suffix;
+    return capturedError + "\n" + suffix;
+}
+
+Result MakeCancelledResult()
+{
+    Result result;
+    result.success = false;
+    result.stopReason = StopReason::Cancelled;
+    result.exitCode = -1;
+    result.error = kCancelledError;
+    return result;
+}
 
 #ifdef _WIN32
 // The CreateProcessW command line: the quoted executable, then the arguments.
@@ -53,8 +154,8 @@ ProcessCommand BuildCommandLine(const std::filesystem::path& executable, const s
     return std::wstring(L"\"") + executable.wstring() + L"\" " + arguments;
 }
 
-// Each byte of an argument becomes one unit, so an ASCII argument arrives as written and a byte from 0x80 up does
-// not; then the argument is quoted for CommandLineToArgvW. The arguments are joined by spaces.
+// Each argument is decoded from UTF-8 to UTF-16, then quoted for CommandLineToArgvW. The arguments are joined by
+// spaces.
 std::wstring JoinQuotedArguments(const std::vector<std::string>& args)
 {
     std::wstring joined;
@@ -62,7 +163,7 @@ std::wstring JoinQuotedArguments(const std::vector<std::string>& args)
     {
         if (!joined.empty())
             joined += L" ";
-        joined += Platform::QuoteWindowsArgument(std::wstring(argument.begin(), argument.end()));
+        joined += Platform::QuoteWindowsArgument(Platform::Utf8ToWide(argument));
     }
     return joined;
 }
@@ -119,23 +220,86 @@ void WarnOnceAboutRefusal(const std::filesystem::path& executable, const std::st
     Logger::Log::Warning("VCS: {}", error);
 }
 
-constexpr DWORD kPipeReadBufferSize = 4096;
+// What the child can write before it waits for this process, which looks into the pipe once per poll interval. The
+// system's default of 4 KB makes a child with a large output (a big scene at HEAD) wait thousands of times.
+constexpr DWORD kPipeCapacity = 1024 * 1024;
 constexpr DWORD kPipePollIntervalMs = 10;
+constexpr DWORD kTerminateWaitMs = 5000;
+
+class ScopedHandle
+{
+public:
+    ScopedHandle() = default;
+    explicit ScopedHandle(HANDLE handle) noexcept : m_Handle(handle) {}
+    ~ScopedHandle() noexcept { Reset(); }
+
+    ScopedHandle(const ScopedHandle&) = delete;
+    ScopedHandle& operator=(const ScopedHandle&) = delete;
+
+    HANDLE Get() const noexcept { return m_Handle; }
+    HANDLE* Put() noexcept
+    {
+        Reset();
+        return &m_Handle;
+    }
+
+    void Reset() noexcept
+    {
+        if (m_Handle != nullptr && m_Handle != INVALID_HANDLE_VALUE)
+            ::CloseHandle(m_Handle);
+        m_Handle = nullptr;
+    }
+
+private:
+    HANDLE m_Handle = nullptr;
+};
+
+// One anonymous pipe between this process and the child. Both ends start
+// non-inheritable and only the child's write end is marked inheritable.
+struct WindowsChildPipe
+{
+    ScopedHandle Read;
+    ScopedHandle Write;
+
+    bool Create()
+    {
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = FALSE;
+        if (!::CreatePipe(Read.Put(), Write.Put(), &sa, kPipeCapacity))
+            return false;
+        if (!::SetHandleInformation(Write.Get(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))
+        {
+            Close();
+            return false;
+        }
+        return true;
+    }
+
+    void Close() noexcept
+    {
+        Read.Reset();
+        Write.Reset();
+    }
+};
 
 // Appends what the pipe holds right now to sink without blocking. Returns
 // false when the pipe is empty or closed.
 bool ReadAvailable(HANDLE pipe, std::string& sink)
 {
+    if (pipe == nullptr)
+        return false;
     DWORD available = 0;
-    if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr) || available == 0)
+    if (!::PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr) || available == 0)
         return false;
 
-    char buffer[kPipeReadBufferSize];
+    const size_t start = sink.size();
+    sink.resize(start + available);
     DWORD bytesRead = 0;
-    if (!ReadFile(pipe, buffer, std::min(available, kPipeReadBufferSize), &bytesRead, nullptr) || bytesRead == 0)
-        return false;
-    sink.append(buffer, bytesRead);
-    return true;
+    if (!::ReadFile(pipe, sink.data() + start, available, &bytesRead, nullptr))
+        bytesRead = 0;
+    sink.resize(start + bytesRead);
+    return bytesRead > 0;
 }
 
 // Returns true when either pipe produced data.
@@ -146,40 +310,129 @@ bool ReadAvailablePipes(HANDLE outPipe, HANDLE errPipe, std::string& output, std
     return readOutput || readError;
 }
 
+// Ends `process` and, when `tree` holds it, all that it started.
+void TerminateWindowsProcessTree(Platform::ProcessTree& tree, HANDLE process)
+{
+    tree.Terminate();
+    ::TerminateProcess(process, 1);
+}
+
 #else
-// The argv handed to execve; the first entry is the program that runs.
+// The program's argv; the first entry is the program that runs.
 using ProcessCommand = std::vector<std::string>;
 
 constexpr size_t kPipeReadBufferSize = 4096;
-constexpr int kPipePollTimeoutMs = 100;
+constexpr int kPipePollIntervalMs = 10;
 
-// Appends one read of fd to sink. Returns false at end of file or on error.
-bool ReadInto(int fd, std::string& sink)
+class ScopedFd
+{
+public:
+    ScopedFd() = default;
+    explicit ScopedFd(int fd) noexcept : m_Fd(fd) {}
+    ~ScopedFd() noexcept { Reset(); }
+
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+    ScopedFd(ScopedFd&& other) noexcept : m_Fd(std::exchange(other.m_Fd, -1)) {}
+    ScopedFd& operator=(ScopedFd&& other) noexcept
+    {
+        if (this != &other)
+            Reset(std::exchange(other.m_Fd, -1));
+        return *this;
+    }
+
+    int Get() const noexcept { return m_Fd; }
+    bool IsValid() const noexcept { return m_Fd >= 0; }
+
+    void Reset(int replacement = -1) noexcept
+    {
+        if (m_Fd >= 0)
+            ::close(m_Fd);
+        m_Fd = replacement;
+    }
+
+private:
+    int m_Fd = -1;
+};
+
+struct PosixPipe
+{
+    ScopedFd Read;
+    ScopedFd Write;
+
+    bool Create()
+    {
+        int fds[2] = {-1, -1};
+        if (!Platform::CreateProgramPipe(fds))
+            return false;
+        Read.Reset(fds[0]);
+        Write.Reset(fds[1]);
+        return true;
+    }
+};
+
+// Appends one read of fd to sink. Clears open at end of file or on error.
+bool ReadInto(int fd, bool& open, std::string& sink)
 {
     char buffer[kPipeReadBufferSize];
-    const ssize_t bytesRead = read(fd, buffer, sizeof(buffer));
-    if (bytesRead <= 0)
-        return false;
-    sink.append(buffer, static_cast<size_t>(bytesRead));
-    return true;
+    ssize_t bytesRead = 0;
+    do
+    {
+        bytesRead = ::read(fd, buffer, sizeof(buffer));
+    } while (bytesRead < 0 && errno == EINTR);
+    if (bytesRead > 0)
+    {
+        sink.append(buffer, static_cast<size_t>(bytesRead));
+        return true;
+    }
+    open = false;
+    return false;
 }
 
-// Waits up to timeoutMs for either pipe to become readable and reads what
+// Waits up to timeoutMs for either open pipe to become readable and reads what
 // arrived. Returns true when either pipe produced data. poll(), not select():
 // select() is undefined for descriptors at or above FD_SETSIZE, which a
 // long-running editor process can reach.
-bool ReadAvailablePipes(int outFd, int errFd, std::string& output, std::string& errorOutput, int timeoutMs)
+bool ReadAvailablePipes(int outFd, bool& outOpen, int errFd, bool& errOpen,
+                        std::string& output, std::string& errorOutput, int timeoutMs)
 {
-    pollfd fds[] = {{outFd, POLLIN, 0}, {errFd, POLLIN, 0}};
-    if (poll(fds, 2, timeoutMs) <= 0)
+    pollfd fds[2] = {
+        {outOpen ? outFd : -1, POLLIN, 0},
+        {errOpen ? errFd : -1, POLLIN, 0},
+    };
+    int ready = 0;
+    do
+    {
+        ready = ::poll(fds, 2, timeoutMs);
+    } while (ready < 0 && errno == EINTR && timeoutMs == 0);
+    if (ready <= 0)
         return false;
 
     bool readAny = false;
-    if (fds[0].revents & (POLLIN | POLLHUP))
-        readAny = ReadInto(outFd, output) || readAny;
-    if (fds[1].revents & (POLLIN | POLLHUP))
-        readAny = ReadInto(errFd, errorOutput) || readAny;
+    if (outOpen)
+    {
+        if (fds[0].revents & POLLNVAL)
+            outOpen = false;
+        else if (fds[0].revents & (POLLIN | POLLHUP | POLLERR))
+            readAny = ReadInto(outFd, outOpen, output) || readAny;
+    }
+    if (errOpen)
+    {
+        if (fds[1].revents & POLLNVAL)
+            errOpen = false;
+        else if (fds[1].revents & (POLLIN | POLLHUP | POLLERR))
+            readAny = ReadInto(errFd, errOpen, errorOutput) || readAny;
+    }
     return readAny;
+}
+
+void ReapPosixChild(pid_t pid, int& status) noexcept
+{
+    pid_t reaped = 0;
+    do
+    {
+        reaped = ::waitpid(pid, &status, 0);
+    } while (reaped < 0 && errno == EINTR);
 }
 
 #endif
@@ -187,8 +440,11 @@ bool ReadAvailablePipes(int outFd, int errFd, std::string& output, std::string& 
 Result RunProcess(const std::filesystem::path& executable,
                   const std::filesystem::path& workingDir,
                   const ProcessCommand& command,
+                  std::string_view commandLabel,
                   bool captureOutput,
-                  const Environment& environment);
+                  const Environment& environment,
+                  std::optional<std::chrono::milliseconds> effectiveTimeout,
+                  const CancelFlags& cancelFlags);
 
 } // namespace
 
@@ -197,8 +453,38 @@ VCSCommandExecutor::Result VCSCommandExecutor::Execute(
     const std::filesystem::path& workingDir,
     const std::vector<std::string>& args,
     bool captureOutput,
-    const Environment& environment)
+    const Environment& environment,
+    std::optional<std::chrono::milliseconds> timeout,
+    const std::atomic<bool>* cancelFlag)
 {
+    const CancelFlags cancelFlags{
+        cancelFlag,
+        ScopedActivePollStopFlag::Current(),
+        ScopedRemoteCommandScope::CurrentCancelFlag(),
+    };
+    if (cancelFlags.IsCancelled())
+    {
+        ScopedRemoteCommandScope::RecordStop(StopReason::Cancelled, std::nullopt);
+        return MakeCancelledResult();
+    }
+
+    std::optional<std::chrono::milliseconds> effectiveTimeout = EffectiveTimeout(timeout);
+    if (!effectiveTimeout)
+        effectiveTimeout = EffectiveTimeout(ScopedRemoteCommandScope::CurrentDefaultTimeout());
+    const std::string commandLabel = FormatCommandLabel(executable, args);
+
+    // A command line, and each argv entry, ends at its first NUL byte, so such an argument cannot reach the child whole.
+    for (std::size_t index = 0; index < args.size(); ++index)
+    {
+        if (args[index].find('\0') == std::string::npos)
+            continue;
+        Result refused;
+        refused.error = "'" + commandLabel + "' did not start: argument " + std::to_string(index + 1) +
+                        " holds a NUL byte, which a command line cannot carry. Remove the byte from the argument.";
+        return refused;
+    }
+
+    Result result;
 #ifdef _WIN32
     ProgramToStart program = FindProgramToStart(executable);
     if (!program.Error.empty())
@@ -208,15 +494,23 @@ VCSCommandExecutor::Result VCSCommandExecutor::Execute(
         refused.error = std::move(program.Error);
         return refused;
     }
-    return RunProcess(program.Program, workingDir, BuildCommandLine(program.Program, JoinQuotedArguments(args)),
-                      captureOutput, environment);
+    result = RunProcess(program.Program, workingDir, BuildCommandLine(program.Program, JoinQuotedArguments(args)),
+                        commandLabel, captureOutput, environment, effectiveTimeout, cancelFlags);
 #else
     ProcessCommand argv;
     argv.reserve(args.size() + 1);
     argv.push_back(executable.string());
     argv.insert(argv.end(), args.begin(), args.end());
-    return RunProcess(executable, workingDir, argv, captureOutput, environment);
+    result = RunProcess(executable, workingDir, argv, commandLabel, captureOutput, environment, effectiveTimeout,
+                        cancelFlags);
 #endif
+    if (result.stopReason != StopReason::None)
+    {
+        ScopedRemoteCommandScope::RecordStop(
+            result.stopReason,
+            result.stopReason == StopReason::TimedOut ? effectiveTimeout : std::nullopt);
+    }
+    return result;
 }
 
 namespace
@@ -225,8 +519,11 @@ namespace
 Result RunProcess(const std::filesystem::path& executable,
                   const std::filesystem::path& workingDir,
                   const ProcessCommand& command,
+                  std::string_view commandLabel,
                   bool captureOutput,
-                  const Environment& environment)
+                  const Environment& environment,
+                  std::optional<std::chrono::milliseconds> effectiveTimeout,
+                  const CancelFlags& cancelFlags)
 {
     Result result;
 
@@ -273,124 +570,231 @@ Result RunProcess(const std::filesystem::path& executable,
         return result;
     }
 
-    HANDLE hChildStdOutRd = nullptr;
-    HANDLE hChildStdOutWr = nullptr;
-    HANDLE hChildStdErrRd = nullptr;
-    HANDLE hChildStdErrWr = nullptr;
-
-    SECURITY_ATTRIBUTES saAttr;
-    saAttr.nLength = sizeof(SECURITY_ATTRIBUTES);
-    saAttr.bInheritHandle = TRUE;
-    saAttr.lpSecurityDescriptor = nullptr;
-
+    WindowsChildPipe stdoutPipe;
+    WindowsChildPipe stderrPipe;
     if (captureOutput)
     {
-        if (!CreatePipe(&hChildStdOutRd, &hChildStdOutWr, &saAttr, 0) ||
-            !CreatePipe(&hChildStdErrRd, &hChildStdErrWr, &saAttr, 0))
+        if (!stdoutPipe.Create() || !stderrPipe.Create())
         {
             result.success = false;
             result.error = "Failed to create pipes";
             return result;
         }
+    }
 
-        if (!SetHandleInformation(hChildStdOutRd, HANDLE_FLAG_INHERIT, 0) ||
-            !SetHandleInformation(hChildStdErrRd, HANDLE_FLAG_INHERIT, 0))
+    // Restrict handle inheritance to only this child's stdout and stderr write ends
+    // so concurrent VCS commands on other threads never inherit each other's pipes.
+    STARTUPINFOEXW startupInfoEx{};
+    startupInfoEx.StartupInfo.cb = sizeof(STARTUPINFOW);
+    SIZE_T attrSize = 0;
+    std::vector<unsigned char> attrStorage;
+    LPPROC_THREAD_ATTRIBUTE_LIST attrList = nullptr;
+    bool attrInited = false;
+    bool extended = false;
+    HANDLE inheritHandles[2] = {nullptr, nullptr};
+
+    if (captureOutput)
+    {
+        startupInfoEx.StartupInfo.hStdOutput = stdoutPipe.Write.Get();
+        startupInfoEx.StartupInfo.hStdError = stderrPipe.Write.Get();
+        startupInfoEx.StartupInfo.hStdInput = nullptr;
+        startupInfoEx.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+
+        ::InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
+        if (attrSize != 0)
         {
-            CloseHandle(hChildStdOutRd);
-            CloseHandle(hChildStdOutWr);
-            CloseHandle(hChildStdErrRd);
-            CloseHandle(hChildStdErrWr);
-            result.success = false;
-            result.error = "Failed to set handle information";
-            return result;
+            attrStorage.resize(attrSize);
+            attrList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrStorage.data());
+            attrInited = ::InitializeProcThreadAttributeList(attrList, 1, 0, &attrSize) != 0;
+            if (attrInited)
+            {
+                inheritHandles[0] = stdoutPipe.Write.Get();
+                inheritHandles[1] = stderrPipe.Write.Get();
+                extended = ::UpdateProcThreadAttribute(attrList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                                       inheritHandles, sizeof(inheritHandles),
+                                                       nullptr, nullptr) != 0;
+            }
+        }
+        if (extended)
+        {
+            startupInfoEx.StartupInfo.cb = sizeof(STARTUPINFOEXW);
+            startupInfoEx.lpAttributeList = attrList;
         }
     }
 
-    PROCESS_INFORMATION piProcInfo;
-    STARTUPINFOW siStartInfo;
-    ZeroMemory(&piProcInfo, sizeof(PROCESS_INFORMATION));
-    ZeroMemory(&siStartInfo, sizeof(STARTUPINFOW));
-
-    siStartInfo.cb = sizeof(STARTUPINFOW);
-    if (captureOutput)
+    if (cancelFlags.IsCancelled())
     {
-        siStartInfo.hStdError = hChildStdErrWr;
-        siStartInfo.hStdOutput = hChildStdOutWr;
-        siStartInfo.dwFlags |= STARTF_USESTDHANDLES;
+        if (attrInited)
+            ::DeleteProcThreadAttributeList(attrList);
+        return MakeCancelledResult();
     }
 
     // CREATE_NO_WINDOW: a console VCS binary spawned from the GUI editor would
     // otherwise flash a console window on every status poll.
-    BOOL success = CreateProcessW(
+    const DWORD creationFlags = CREATE_NO_WINDOW | CREATE_SUSPENDED |
+                                (extended ? EXTENDED_STARTUPINFO_PRESENT : 0u) |
+                                (environmentBlock->empty() ? 0u : CREATE_UNICODE_ENVIRONMENT);
+
+    PROCESS_INFORMATION piProcInfo{};
+    const BOOL created = ::CreateProcessW(
         nullptr,
         wCommand.data(),
         nullptr,
         nullptr,
         captureOutput ? TRUE : FALSE,
-        CREATE_NO_WINDOW | (environmentBlock->empty() ? 0 : CREATE_UNICODE_ENVIRONMENT),
+        creationFlags,
         environmentBlock->empty() ? nullptr : environmentBlock->data(),
         wWorkingDir.c_str(),
-        &siStartInfo,
+        &startupInfoEx.StartupInfo,
         &piProcInfo);
+    const DWORD createError = created != 0 ? 0u : ::GetLastError();
 
-    if (captureOutput)
-    {
-        CloseHandle(hChildStdOutWr);
-        CloseHandle(hChildStdErrWr);
-    }
+    if (attrInited)
+        ::DeleteProcThreadAttributeList(attrList);
 
-    if (!success)
+    stdoutPipe.Write.Reset();
+    stderrPipe.Write.Reset();
+
+    if (!created)
     {
         result.success = false;
-        result.error = "Failed to create process: " + std::to_string(GetLastError());
-        if (captureOutput)
-        {
-            CloseHandle(hChildStdOutRd);
-            CloseHandle(hChildStdErrRd);
-        }
+        result.error = "Failed to create process: " + std::to_string(createError);
         return result;
     }
 
+    ScopedHandle childProcess(piProcInfo.hProcess);
+    ScopedHandle childThread(piProcInfo.hThread);
+
+    // Held before its first instruction, so a cancellation, a timeout or an editor crash ends the VCS program and all
+    // that it starts. When the system refuses the hold, a stop ends the program alone.
+    Platform::ProcessTree tree;
+    (void)tree.Hold(childProcess.Get());
+    const bool cancelledBeforeStart = cancelFlags.IsCancelled();
+    if (!cancelledBeforeStart && ::ResumeThread(childThread.Get()) == static_cast<DWORD>(-1))
+    {
+        const DWORD resumeError = ::GetLastError();
+        childThread.Reset();
+        TerminateWindowsProcessTree(tree, childProcess.Get());
+        stdoutPipe.Read.Reset();
+        stderrPipe.Read.Reset();
+        ::WaitForSingleObject(childProcess.Get(), kTerminateWaitMs);
+        result.success = false;
+        result.exitCode = -1;
+        result.error = "Failed to resume process: " + std::to_string(resumeError);
+        return result;
+    }
+    childThread.Reset();
+
     std::string output;
     std::string errorOutput;
+    const std::optional<Clock::time_point> deadline =
+        effectiveTimeout ? std::optional<Clock::time_point>(Clock::now() + *effectiveTimeout) : std::nullopt;
+    StopReason stopReason = cancelledBeforeStart ? StopReason::Cancelled : StopReason::None;
+    bool childExited = false;
+    DWORD waitError = 0;
+
+    while (stopReason == StopReason::None)
+    {
+        if (cancelFlags.IsCancelled())
+        {
+            stopReason = StopReason::Cancelled;
+            break;
+        }
+
+        // The one deadline check. Every pass reaches it, also a pass after a read, so a child that keeps the pipes
+        // full is stopped at the deadline.
+        if (deadline && Clock::now() >= *deadline)
+        {
+            if (::WaitForSingleObject(childProcess.Get(), 0) == WAIT_OBJECT_0)
+                childExited = true;
+            else
+                stopReason = StopReason::TimedOut;
+            break;
+        }
+
+        // Poll both pipes without blocking: a blocking read on stdout while the child
+        // fills the stderr pipe would deadlock both processes.
+        if (captureOutput && ReadAvailablePipes(stdoutPipe.Read.Get(), stderrPipe.Read.Get(), output, errorOutput))
+            continue;
+
+        DWORD waitMs = kPipePollIntervalMs;
+        if (deadline)
+        {
+            const auto remainingMs =
+                std::chrono::duration_cast<std::chrono::milliseconds>(*deadline - Clock::now()).count();
+            if (remainingMs <= 0)
+                waitMs = 1;
+            else if (remainingMs < static_cast<long long>(waitMs))
+                waitMs = static_cast<DWORD>(remainingMs);
+        }
+
+        const DWORD waitResult = ::WaitForSingleObject(childProcess.Get(), waitMs);
+        if (waitResult == WAIT_OBJECT_0)
+        {
+            childExited = true;
+            break;
+        }
+        if (waitResult != WAIT_TIMEOUT)
+        {
+            waitError = ::GetLastError();
+            break;
+        }
+    }
+
+    if (stopReason != StopReason::None)
+    {
+        TerminateWindowsProcessTree(tree, childProcess.Get());
+        stdoutPipe.Read.Reset();
+        stderrPipe.Read.Reset();
+        ::WaitForSingleObject(childProcess.Get(), kTerminateWaitMs);
+        result.success = false;
+        result.exitCode = -1;
+        result.stopReason = stopReason;
+        result.output = std::move(output);
+        result.error = BuildStopErrorMessage(errorOutput, stopReason, commandLabel, effectiveTimeout);
+        return result;
+    }
+
+    if (!childExited)
+    {
+        TerminateWindowsProcessTree(tree, childProcess.Get());
+        stdoutPipe.Read.Reset();
+        stderrPipe.Read.Reset();
+        ::WaitForSingleObject(childProcess.Get(), kTerminateWaitMs);
+        result.success = false;
+        result.exitCode = -1;
+        result.output = std::move(output);
+        result.error = "Failed to wait for process: " + std::to_string(waitError);
+        return result;
+    }
 
     if (captureOutput)
     {
-        // Both pipes are polled without blocking: a blocking read on stdout
-        // while the child fills the stderr pipe (git progress output) would
-        // deadlock both processes.
-        while (WaitForSingleObject(piProcInfo.hProcess, 0) == WAIT_TIMEOUT)
-        {
-            if (!ReadAvailablePipes(hChildStdOutRd, hChildStdErrRd, output, errorOutput))
-                Sleep(kPipePollIntervalMs);
-        }
-        // What the child wrote just before it exited is still in the pipes.
-        while (ReadAvailablePipes(hChildStdOutRd, hChildStdErrRd, output, errorOutput))
+        // What the child wrote just before it exited is still buffered in the pipes.
+        // Stop draining early if cancelled, but report the child's actual exit.
+        const Clock::time_point drainDeadline = Clock::now() + kPostExitDrainGrace;
+        while (!cancelFlags.IsCancelled() && Clock::now() < drainDeadline &&
+               ReadAvailablePipes(stdoutPipe.Read.Get(), stderrPipe.Read.Get(), output, errorOutput))
         {
         }
-
-        CloseHandle(hChildStdOutRd);
-        CloseHandle(hChildStdErrRd);
+        stdoutPipe.Read.Reset();
+        stderrPipe.Read.Reset();
     }
 
-    WaitForSingleObject(piProcInfo.hProcess, INFINITE);
     DWORD exitCode = 0;
-    result.exitCode = GetExitCodeProcess(piProcInfo.hProcess, &exitCode) ? static_cast<int>(exitCode) : -1;
-
-    CloseHandle(piProcInfo.hProcess);
-    CloseHandle(piProcInfo.hThread);
-
+    result.exitCode = ::GetExitCodeProcess(childProcess.Get(), &exitCode) != 0 ? static_cast<int>(exitCode) : -1;
     result.success = (result.exitCode == 0);
-    result.output = output;
+    result.stopReason = StopReason::None;
+    result.output = std::move(output);
     if (!errorOutput.empty())
-    {
-        result.error = errorOutput;
-    }
+        result.error = std::move(errorOutput);
+
+    // A helper that the program leaves behind (git's fsmonitor daemon) goes on, as on macOS and Linux.
+    tree.Release();
 
 #else
     // Unix/Linux/macOS implementation
-    // Built before fork(), and before the pipes so a refusal leaks nothing.
-    const std::optional<std::vector<std::string>> environmentEntries =
+    std::optional<std::vector<std::string>> environmentEntries =
         Platform::BuildChildEnvironment(ToEnvironmentEdits(environment));
     if (!environmentEntries)
     {
@@ -398,10 +802,12 @@ Result RunProcess(const std::filesystem::path& executable,
         result.error = kInvalidEnvironmentName;
         return result;
     }
-    int pipeOut[2], pipeErr[2];
+
+    PosixPipe stdoutPipe;
+    PosixPipe stderrPipe;
     if (captureOutput)
     {
-        if (pipe(pipeOut) == -1 || pipe(pipeErr) == -1)
+        if (!stdoutPipe.Create() || !stderrPipe.Create())
         {
             result.success = false;
             result.error = "Failed to create pipes";
@@ -409,111 +815,133 @@ Result RunProcess(const std::filesystem::path& executable,
         }
     }
 
-    // Everything the child needs is built before fork(): only async-signal-safe
-    // calls are valid between fork() and exec in a multithreaded process.
-    std::vector<char*> argv;
-    argv.reserve(command.size() + 1);
-    for (const std::string& arg : command)
-        argv.push_back(const_cast<char*>(arg.c_str()));
-    argv.push_back(nullptr);
-    const std::string workingDirString = wd.string();
-    std::vector<char*> envp;
-    envp.reserve(environmentEntries->size() + 1);
-    for (const std::string& entry : *environmentEntries)
-        envp.push_back(const_cast<char*>(entry.c_str()));
-    envp.push_back(nullptr);
+    if (cancelFlags.IsCancelled())
+        return MakeCancelledResult();
 
-    pid_t pid = fork();
-    if (pid == -1)
+    // Its own process group, so a timeout or a cancel ends the command and every process that it started.
+    const Platform::StartedProgram child =
+        Platform::StartProgram({.Program = command.front(),
+                                .Arguments = command,
+                                .Environment = std::move(*environmentEntries),
+                                .WorkingDirectory = wd.string(),
+                                .Stdout = captureOutput ? stdoutPipe.Write.Get() : Platform::kInheritedStream,
+                                .Stderr = captureOutput ? stderrPipe.Write.Get() : Platform::kInheritedStream,
+                                .Group = Platform::ProgramGroup::Own});
+    if (child.Error != 0)
     {
         result.success = false;
-        result.error = "Failed to fork process";
-        if (captureOutput)
-        {
-            close(pipeOut[0]);
-            close(pipeOut[1]);
-            close(pipeErr[0]);
-            close(pipeErr[1]);
-        }
+        // One line, because a caller shows only the first line of an error.
+        result.error = "Could not start '" + command.front() + "' in '" + wd.string() +
+                       "': " + std::generic_category().message(child.Error) +
+                       ". Check that this account may run the file and open the folder, or set the full path of the "
+                       "tool in the version control settings.";
         return result;
     }
+    const pid_t pid = child.Id;
 
-    if (pid == 0)
+    stdoutPipe.Write.Reset();
+    stderrPipe.Write.Reset();
+
+    std::string output;
+    std::string errorOutput;
+    const std::optional<Clock::time_point> deadline =
+        effectiveTimeout ? std::optional<Clock::time_point>(Clock::now() + *effectiveTimeout) : std::nullopt;
+    StopReason stopReason = StopReason::None;
+    int status = 0;
+    pid_t waited = 0;
+    bool stdoutOpen = captureOutput;
+    bool stderrOpen = captureOutput;
+    PosixPipe idleWaitPipe;
+
+    for (;;)
     {
-        // Child process
-        if (captureOutput)
+        if (cancelFlags.IsCancelled())
         {
-            close(pipeOut[0]);
-            close(pipeErr[0]);
-            dup2(pipeOut[1], STDOUT_FILENO);
-            dup2(pipeErr[1], STDERR_FILENO);
-            close(pipeOut[1]);
-            close(pipeErr[1]);
+            stopReason = StopReason::Cancelled;
+            break;
         }
 
-        if (chdir(workingDirString.c_str()) != 0)
-        {
-            _exit(1);
-        }
+        waited = ::waitpid(pid, &status, WNOHANG);
+        if (waited < 0 && errno == EINTR)
+            continue;
+        if (waited != 0)
+            break;
 
-        execve(argv[0], argv.data(), envp.data());
-        _exit(1);
-    }
-    else
-    {
-        // Parent process
-        if (captureOutput)
+        int waitMs = kPipePollIntervalMs;
+        if (deadline)
         {
-            close(pipeOut[1]);
-            close(pipeErr[1]);
-        }
-
-        std::string output;
-        std::string errorOutput;
-
-        if (captureOutput)
-        {
-            int status = 0;
-            pid_t waited = 0;
-            while (true)
+            const Clock::time_point now = Clock::now();
+            if (now >= *deadline)
             {
-                waited = waitpid(pid, &status, WNOHANG);
-                if (waited == -1 && errno == EINTR)
-                    continue;
-                if (waited != 0)
-                    break;
-                ReadAvailablePipes(pipeOut[0], pipeErr[0], output, errorOutput, kPipePollTimeoutMs);
+                stopReason = StopReason::TimedOut;
+                break;
             }
-            // What the child wrote just before it exited is still in the pipes.
-            while (ReadAvailablePipes(pipeOut[0], pipeErr[0], output, errorOutput, 0))
-            {
-            }
-            result.exitCode = (waited == pid && WIFEXITED(status)) ? WEXITSTATUS(status) : -1;
 
-            close(pipeOut[0]);
-            close(pipeErr[0]);
+            const auto remainingMs =
+                std::chrono::duration_cast<std::chrono::milliseconds>(*deadline - now).count();
+            if (remainingMs <= 0)
+                waitMs = 1;
+            else if (remainingMs < static_cast<long long>(waitMs))
+                waitMs = static_cast<int>(remainingMs);
+        }
+
+        if (captureOutput && (stdoutOpen || stderrOpen))
+        {
+            ReadAvailablePipes(stdoutPipe.Read.Get(), stdoutOpen, stderrPipe.Read.Get(), stderrOpen,
+                               output, errorOutput, waitMs);
         }
         else
         {
-            int status;
-            waitpid(pid, &status, 0);
-            if (WIFEXITED(status))
+            // Poll a parent-owned pipe whose write end stays open so poll() sleeps
+            // cleanly for waitMs without busy-spinning when no child output pipe is open.
+            if (!idleWaitPipe.Read.IsValid())
+                idleWaitPipe.Create();
+            if (idleWaitPipe.Read.IsValid())
             {
-                result.exitCode = WEXITSTATUS(status);
+                pollfd waitFd{idleWaitPipe.Read.Get(), POLLIN, 0};
+                ::poll(&waitFd, 1, waitMs);
             }
             else
             {
-                result.exitCode = -1;
+                ::poll(nullptr, 0, waitMs);
             }
         }
-
-        result.success = (result.exitCode == 0);
-        result.output = output;
-        if (!errorOutput.empty())
-        {
-            result.error = errorOutput;
-        }
     }
+
+    if (stopReason != StopReason::None)
+    {
+        Platform::SignalProcessGroup(pid, SIGKILL);
+        stdoutPipe.Read.Reset();
+        stderrPipe.Read.Reset();
+        ReapPosixChild(pid, status);
+        result.success = false;
+        result.exitCode = -1;
+        result.stopReason = stopReason;
+        result.output = std::move(output);
+        result.error = BuildStopErrorMessage(errorOutput, stopReason, commandLabel, effectiveTimeout);
+        return result;
+    }
+
+    if (captureOutput)
+    {
+        // What the child wrote just before it exited is still buffered in the pipes.
+        // Stop draining early if cancelled, but report the child's actual exit.
+        const Clock::time_point drainDeadline = Clock::now() + kPostExitDrainGrace;
+        while (!cancelFlags.IsCancelled() && Clock::now() < drainDeadline && (stdoutOpen || stderrOpen) &&
+               ReadAvailablePipes(stdoutPipe.Read.Get(), stdoutOpen, stderrPipe.Read.Get(), stderrOpen,
+                                  output, errorOutput, 0))
+        {
+        }
+        stdoutPipe.Read.Reset();
+        stderrPipe.Read.Reset();
+    }
+
+    result.exitCode = (waited == pid && WIFEXITED(status)) ? WEXITSTATUS(status) : -1;
+    result.success = (result.exitCode == 0);
+    result.stopReason = StopReason::None;
+    result.output = std::move(output);
+    if (!errorOutput.empty())
+        result.error = std::move(errorOutput);
 #endif // _WIN32
 
     return result;

@@ -1,0 +1,236 @@
+[scene name="WaterLakeLookdev" version=1]
+; A lake in a basin on a plateau, about 14 m above the sea, under a fixed low sun.
+; The lake is a Fit To Banks spline extrude with the Lake material; its level is the spline's height.
+; The guide docs/rendering/water-lake-in-a-basin.mdx explains the steps and the settings.
+; A rock under the water and a post through the waterline show the refraction and the contact foam; a 1.8 m figure
+; on the north shore gives the scale; a 10 m block on the south bank shows the reflection of the far shore when the
+; lake's reflection probe (off by default) is on.
+
+[entity id="sun"]
+Name.value = "Sun"
+Light.enabled = true
+Light.type = 0
+Light.color = (1, 0.97, 0.92)
+Light.intensity = 70000
+Light.intensityUnit = Lux
+Light.castsShadows = true
+Transform.rotation = (0.9848, 0, 0, 0.1736)
+
+[entity id="sky"]
+Name.value = "Daylight sky"
+SkyEnvironment.Enabled = true
+SkyEnvironment.Mode = 1
+SkyEnvironment.GradientSkyTopColor = (0.16, 0.29, 0.48)
+SkyEnvironment.GradientSkyHorizonColor = (0.48, 0.58, 0.66)
+SkyEnvironment.GradientSkyBottomColor = (0.10, 0.13, 0.15)
+SkyEnvironment.GradientSkyIntensity = 32000
+SkyEnvironment.AnimateTimeOfDay = false
+SkyEnvironment.AutoSunMoon = false
+SkyEnvironment.TimeOfDayDrivesSunLight = false
+SkyEnvironment.SunLight = "sun"
+SkyEnvironment.IblIntensity = 1
+SkyEnvironment.ShowSun = true
+
+[entity id="camera"]
+Name.value = "Main Camera"
+Camera.enabled = true
+Camera.perspective = true
+Camera.fovY = 60
+Camera.nearZ = 0.05
+Camera.farZ = 3000
+Camera.exposureControl = 1
+Camera.manualExposureEV = 14.6
+Transform.position = (0, 25, -90)
+Transform.rotation = (0.075, 0, 0, 0.99718)
+
+[entity id="post"]
+PostProcessVolume.enabled = true
+PostProcessVolume.weight = 1
+PostProcessVolume.isGlobal = true
+PostProcessVolume.look = Neutral
+Transform.position = (0, 0, 0)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="terrain"]
+Name.value = "Plateau terrain"
+Terrain.terrainAssetType = 0
+Terrain.baseSource = 2
+Terrain.enabled = true
+Terrain.sizeX = 512
+Terrain.sizeZ = 512
+Terrain.heightScale = 60
+Terrain.samplesPerMeter = 2
+Terrain.domain = 0
+Terrain.targetPixelError = 4
+Terrain.castShadows = true
+Terrain.receiveShadows = true
+Transform.position = (0, 0, 0)
+Transform.rotation = (-0, -0, -0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="plateau"]
+Name.value = "Plateau"
+TerrainHeightOffsetEffect.stackOrder = 0
+TerrainHeightOffsetEffect.enabled = true
+TerrainHeightOffsetEffect.offset = 20
+TerrainHeightOffsetEffect.blend = 1
+TerrainHeightOffsetEffect.blendSmoothing = 5
+TerrainModifierVolume.shape = 1
+TerrainModifierVolume.radius = 130
+TerrainModifierVolume.falloff = 70
+TerrainModifierVolume.falloffInward = 0
+TerrainModifierVolume.weight = 1
+TerrainModifierVolume.priority = 1
+TerrainModifierVolume.enabled = true
+Transform.position = (0, 0, 0)
+Transform.rotation = (-0, -0, -0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="basin"]
+Name.value = "Basin"
+TerrainHeightOffsetEffect.stackOrder = 0
+TerrainHeightOffsetEffect.enabled = true
+TerrainHeightOffsetEffect.offset = -12
+TerrainHeightOffsetEffect.blend = 1
+TerrainHeightOffsetEffect.blendSmoothing = 5
+TerrainModifierVolume.shape = 1
+TerrainModifierVolume.radius = 35
+TerrainModifierVolume.falloff = 45
+TerrainModifierVolume.falloffInward = 0
+TerrainModifierVolume.weight = 1
+TerrainModifierVolume.priority = 2
+TerrainModifierVolume.enabled = true
+Transform.position = (0, 0, 0)
+Transform.rotation = (-0, -0, -0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="relief"]
+Name.value = "Relief Noise"
+TerrainModifierVolume.shape = 1
+TerrainModifierVolume.radius = 210
+TerrainModifierVolume.falloff = 40
+TerrainModifierVolume.falloffInward = 0
+TerrainModifierVolume.weight = 1
+TerrainModifierVolume.priority = 5
+TerrainModifierVolume.enabled = true
+TerrainNoiseEffect.stackOrder = 0
+TerrainNoiseEffect.enabled = true
+TerrainNoiseEffect.blend = 1
+TerrainNoiseEffect.featureSize = 42.666668
+TerrainNoiseEffect.amplitude = 1.5
+TerrainNoiseEffect.octaves = 3
+TerrainNoiseEffect.seed = 3391
+TerrainNoiseEffect.lacunarity = 2
+TerrainNoiseEffect.persistence = 0.45
+TerrainNoiseEffect.blendSmoothing = 5
+TerrainNoiseEffect.erosionStrength = 0.25
+TerrainNoiseEffect.erosionOctaves = 3
+TerrainNoiseEffect.erosionFrequency = 2.5
+TerrainNoiseEffect.erosionDetail = 0.6
+TerrainNoiseEffect.erosionGullyWeight = 0.3
+TerrainNoiseEffect.erosionEdgeRounding = 0.5
+TerrainNoiseEffect.erosionFade = 0.5
+Transform.position = (0, 0, 0)
+Transform.rotation = (-0, -0, -0, 1)
+Transform.scale = (1, 1, 1)
+
+[entity id="wind"]
+Name.value = "Wind"
+Transform.position = (0, 0, 0)
+WindVolume.isGlobal = true
+WindVolume.direction = (0.8660254, 0, 0.5)
+WindVolume.speed = 8
+WindVolume.gustSeed = 3
+
+[entity id="sea"]
+Name.value = "Sea"
+Transform.position = (0, 2, 0)
+OceanSurface.Enabled = true
+OceanRenderer.Enabled = true
+
+[entity id="lake"]
+Name.value = "Lake fill"
+Spline.enabled = true
+Spline.defaultRadius = 4
+Spline.type = 0
+Spline.closed = false
+Spline.pointCount = 2
+Spline.point0.position = (-12, 16, 0)
+Spline.point0.rotation = (0, 0, 0)
+Spline.point0.scale = (1, 1, 1)
+Spline.point0.radius = 4
+Spline.point0.roll = 0
+Spline.point0.tangentIn = (0, 0, 0)
+Spline.point0.tangentOut = (0, 0, 0)
+Spline.point1.position = (12, 16, 0)
+Spline.point1.rotation = (0, 0, 0)
+Spline.point1.scale = (1, 1, 1)
+Spline.point1.radius = 4
+Spline.point1.roll = 0
+Spline.point1.tangentIn = (0, 0, 0)
+Spline.point1.tangentOut = (0, 0, 0)
+Transform.position = (0, 0, 0)
+Transform.rotation = (-0, -0, -0, 1)
+Transform.scale = (1, 1, 1)
+SplineExtrude.Profile = Bevel
+SplineExtrude.WidthMode = FitToBanks
+SplineExtrude.MaxHalfWidth = 70
+SplineExtrude.EdgeDrop = 0.3
+SplineExtrude.ConformMode = None
+SplineExtrude.VerticalOffset = 0
+SplineExtrude.Material = [path="Materials/Water/Lake.material"]
+SplineExtrude.CastShadows = false
+SplineExtrude.ReceiveShadows = true
+
+[entity id="rock_shore"]
+Name.value = "Shore rock"
+Transform.position = (3, 15.4, 57)
+Transform.scale = (2.5, 2, 2.5)
+MeshRenderer.meshPrimitive = Sphere
+MeshRenderer.material = [path="Examples/Materials/Ocean/rock.material"]
+
+[entity id="rock_under"]
+Name.value = "Submerged rock"
+Transform.position = (-6, 13.6, 53)
+Transform.scale = (3, 3, 3)
+MeshRenderer.meshPrimitive = Sphere
+MeshRenderer.material = [path="Examples/Materials/Ocean/rock.material"]
+
+[entity id="waterline_post"]
+Name.value = "Waterline post"
+Transform.position = (-1, 15, 50)
+Transform.scale = (0.25, 6.5, 0.25)
+MeshRenderer.meshPrimitive = Cube
+MeshRenderer.material = [path="Examples/Materials/Ocean/rock.material"]
+
+[entity id="scale_figure"]
+Name.value = "Scale figure, 1.8 m"
+Transform.position = (-8, 17.17, 60)
+Transform.scale = (0.5, 0.9, 0.5)
+MeshRenderer.meshPrimitive = Capsule
+MeshRenderer.material = [path="Examples/Materials/Lookdev/checker_light.material"]
+
+[entity id="far_block"]
+Name.value = "Far bank block, 10 m"
+Transform.position = (0, 21.2, -62)
+Transform.scale = (4, 10, 4)
+MeshRenderer.meshPrimitive = Cube
+MeshRenderer.material = [path="Examples/Materials/Ocean/rock.material"]
+
+[entity id="lake_probe"]
+Name.value = "Lake reflection probe"
+ReflectionProbe.Enabled = false
+ReflectionProbe.BoxProjection = false
+ReflectionProbe.BlendDistance = 4
+ReflectionProbe.Priority = 1
+ReflectionProbe.Intensity = 1
+ReflectionProbe.ExposureEV = 0
+ReflectionProbe.RotationDegrees = 0
+ReflectionProbe.IblLowerHemisphereDarkness = 0
+ReflectionProbe.CaptureResolution = 512
+ReflectionProbe.UpdateMode = Once
+ReflectionProbe.CapturedLayers = all
+Transform.position = (0, 19, 0)
+Transform.rotation = (0, 0, 0, 1)
+Transform.scale = (240, 60, 240)

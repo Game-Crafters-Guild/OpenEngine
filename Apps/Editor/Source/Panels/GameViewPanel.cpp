@@ -80,6 +80,21 @@ bool GameViewPanel::HoldsKeyboard() const
     return !ui->IsMouseCaptured() || ui->GetCaptureId() == viewport->GetId();
 }
 
+bool GameViewPanel::IsUnderPointer() const
+{
+    const UIElement* viewport = m_PointerViewport.Get();
+    const UIManager* ui = viewport ? viewport->GetOwnerManager() : nullptr;
+    if (!ui)
+        return false;
+    if (ui->IsMouseCaptured())
+        return ViewportHoldsPointer(*viewport);
+    const Mathematics::Vector2 pointer = ui->GetMousePosition();
+    const UIElement* element = ui->FindPointerTargetAt(pointer.x, pointer.y);
+    while (element && element != viewport)
+        element = element->GetParent();
+    return element != nullptr;
+}
+
 void GameViewPanel::ClearViewportPointerHandlers()
 {
     if (auto* viewport = m_PointerViewport.Get())

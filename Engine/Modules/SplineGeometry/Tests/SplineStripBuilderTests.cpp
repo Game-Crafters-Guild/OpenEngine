@@ -606,17 +606,16 @@ TEST(SplineStrip, TheStripFollowsAGroundStepWithinTolerance)
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance contrasts: the three rigid-tile failure classes reported against
-// the placed footpath. Each is a defect the strip cannot have, and each is
+// Acceptance contrasts: three failure classes of rigid tiles on a
+// slope. Each is a defect the strip cannot have, and each is
 // asserted on the run that produces it -- a 45-degree descent, steeper than the
 // 35-degree tilt ceiling that trades floating for burial.
 // ---------------------------------------------------------------------------
 
 TEST(SplineStrip, OnASteepDescentNoPartOfTheStripBuriesItselfInTheGround)
 {
-    // Reported: "the path ... half buried in the terrain" where the slope goes
-    // down. A rigid tile pinned flatter than the ground drives its downhill end
-    // under the surface; a strip has no tile ends to drive under anything.
+    // A rigid tile pinned flatter than the ground drives its downhill end under
+    // the surface; a strip has no tile ends to drive under anything.
     const auto slope = [](float32, float32 z) { return -z; }; // 45 degrees down
     const SplineProfile profile = FlatRibbon(2.5f);
     const auto stations = DrapedStations(slope, 0.0f, 30.0f, 61u, 1.25f);
@@ -644,7 +643,6 @@ TEST(SplineStrip, OnASteepDescentNoPartOfTheStripBuriesItselfInTheGround)
 
 TEST(SplineStrip, TheStripNeverDoublesBackOnItselfSoNoTwoPartsOverlap)
 {
-    // Reported: path pieces "overlap each other incorrectly" on the descent.
     // Rigid tiles overlap when their footprint exceeds the spacing the draped
     // walk gives them; consecutive rings cannot overlap because they share the
     // vertices between them.
@@ -669,10 +667,9 @@ TEST(SplineStrip, TheStripNeverDoublesBackOnItselfSoNoTwoPartsOverlap)
 
 TEST(SplineStrip, AdjacentSectionsDoNotLeanOppositeWaysOnBumpyGround)
 {
-    // Reported: "some footpaths tilted into the air on one side. I suspect some
-    // footpaths behind it are tilted the opposite direction." That seesaw is
-    // per-tile normal sampling: each tile independently reads the surface under
-    // its own centre, so a ripple alternates their lean.
+    // Tiles that lean opposite ways in turn are per-tile normal sampling: each
+    // tile independently reads the surface under its own centre, so a ripple
+    // alternates their lean.
     //
     // What this asserts is the STATION PRODUCER plus the sweep, not the sweep
     // alone: frames derived from a shared polyline cannot alternate, because

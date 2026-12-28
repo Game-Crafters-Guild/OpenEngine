@@ -34,10 +34,14 @@ inline constexpr std::string_view kEntityIdLabelPrefix = "Entity ";
 /// The entity as editor text shows it: kEntityIdLabelPrefix and the handle text, for example "Entity 5123:1".
 std::string EntityIdLabel(ECS::EntityHandle entity);
 
-/// A registered component type name as editor text shows it when no label names the type: the
-/// name after its last "::" or "." qualifier, read as words by IdentifierToWords.
-/// "GameEngine::Components::AnimatedSprite2D" reads "Animated Sprite 2D" and a script
-/// component's "MyGame.Combat.HealthPool" reads "Health Pool".
-std::string ComponentTypeNameAsWords(std::string_view registeredTypeName);
+/// The name of a component in a scene file as editor text shows it, read as words by IdentifierToWords. A component
+/// that shares its short name has its full name in the file: "HealthPool" reads "Health Pool", and
+/// "Combat::HealthPool" reads "Health Pool (Combat)".
+std::string ComponentNameInFileAsWords(std::string_view nameInFile);
+
+/// The component as editor text shows it when no title names its type: its type name as words, and its namespace too
+/// when it shares the short name, as ComponentNameInFileAsWords does. A type whose module is not loaded keeps the name
+/// of its last registration. Empty for a type that was never registered. Main thread only.
+std::string ComponentTypeAsWords(ECS::ComponentTypeId typeId);
 
 } // namespace GameEngine::Editor

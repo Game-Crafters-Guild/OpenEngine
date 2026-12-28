@@ -28,6 +28,7 @@ public:
                                  uint32 sizeX, uint32 sizeZ) override;
     void ActivateBodiesInAABB(const WorldBox& worldBox) override;
     void GetDynamicBodiesInAABB(const WorldBox& worldBox, std::vector<BodyBounds>& outBodies) const override;
+    uint32 GetMovingBodyPoses(std::vector<BodyPose>& outBodies, MovedBodyRecord record) override;
     float32 GetContactDistance() const override;
 
     BodyHandle CreateBody(const BodySettings& settings) override;
@@ -35,6 +36,7 @@ public:
     bool IsBodyValid(BodyHandle body) const override;
 
     Transform GetBodyTransform(BodyHandle body) const override;
+    WorldBox GetBodyBounds(BodyHandle body) const override;
     void SetBodyTransform(BodyHandle body, const Transform& transform, ActivationMode activation) override;
     void MoveKinematic(BodyHandle body, const Transform& target, float32 deltaTime) override;
 
@@ -56,12 +58,15 @@ public:
 
     Transform GetCharacterTransform(CharacterHandle character) const override;
     void SetCharacterPosition(CharacterHandle character, const WorldPosition& position) override;
+    void SetCharacterRotation(CharacterHandle character, const Quaternion& rotation) override;
 
     Vector3 GetCharacterLinearVelocity(CharacterHandle character) const override;
     void SetCharacterLinearVelocity(CharacterHandle character, const Vector3& velocity) override;
 
     bool IsCharacterGrounded(CharacterHandle character) const override;
     Vector3 GetCharacterGroundNormal(CharacterHandle character) const override;
+    Vector3 GetCharacterGroundVelocity(CharacterHandle character) const override;
+    uint64 GetCharacterGroundUserData(CharacterHandle character) const override;
 
     bool RayCast(const RayCastQuery& query, RayCastResult& outResult) const override;
     bool RayCastAll(const RayCastQuery& query, std::vector<RayCastResult>& outResults, uint32 maxResults) const override;

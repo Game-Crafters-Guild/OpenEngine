@@ -15,9 +15,9 @@ enum class CloneResult : std::uint8_t
 {
     /// Every entity of the plan was created.
     Created,
-    /// The plan does not describe the source as it is now (it was built from another world, or a planned entity
-    /// died or changed archetype): build a new plan with World::PlanClone. Also returned when the source is this
-    /// world: use World::CloneEntity.
+    /// The plan does not describe the source as it is now (it was built from another world, a planned entity died
+    /// or changed archetype, or a component's layout changed): build a new plan with World::PlanClone. Also
+    /// returned when the source is this world: use Scene::CopyEntitySubtrees.
     StalePlan,
     /// The entities do not fit under the entity limit of this world (World::DescribeEntityLimit).
     NoRoom,
@@ -37,9 +37,10 @@ enum class CloneResult : std::uint8_t
  * entry of the entity it names.
  *
  * A plan describes its entities as they were when it was built: their
- * archetypes and the entities their fields name. Build a new plan after
- * changing either; a clone through a plan whose entity died or changed
- * archetype is refused.
+ * archetypes, the byte layouts of their components and the entities their
+ * fields name. Build a new plan after changing one of them; a clone through a
+ * plan whose entity died or changed archetype, or that is older than a layout
+ * migration of its world (World::MigrateComponentLayout), is refused.
  */
 class ClonePlan
 {
@@ -71,7 +72,9 @@ class ClonePlan
         std::uint32_t TargetPosition = kNoPosition;
     };
 
-    std::uint64_t m_SourceWorldId = 0;
+    std::uint64_t m_SourceWorldId = 0; // 0 while the plan is not complete
+    // The source world's layout migration count when the plan was built: the offsets are right while it is equal.
+    std::uint64_t m_SourceLayoutMigrations = 0;
     std::vector<EntityHandle> m_Sources;
     // The sources in EntityRemap's grouped order: m_GroupedSources[i] is the source of grouped target i.
     std::vector<EntityHandle> m_GroupedSources;

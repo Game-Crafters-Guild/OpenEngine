@@ -194,7 +194,7 @@ void ExportModelMaterials(const std::filesystem::path&, const GUID&, const std::
                           ECS::World&, AssetManager&)
 {
 }
-void AppendUnorderedRootsToHierarchyEnd(ECS::World&, std::span<const ECS::EntityHandle>) {}
+void GivePlacesToNewRows(ECS::World&, std::span<const ECS::EntityHandle>) {}
 PrefabService::PrefabService(AssetManager& assets)
     : m_Assets(assets)
 {
@@ -212,6 +212,7 @@ SceneViewDropPoint ResolveSceneViewDropPoint(const Mathematics::WorldRay&, ECS::
     return {};
 }
 void PlaceDroppedRoot(ECS::World&, ECS::EntityHandle, const Mathematics::WorldPosition&) {}
+void DestroyDroppedModel(ECS::World&, ECS::EntityHandle) {}
 SceneViewDropMesh PickSceneViewDropMesh(const Mathematics::WorldRay&, ECS::World&, std::span<const ECS::EntityHandle>)
 {
     return {};
@@ -240,12 +241,11 @@ bool AssignTextureToEntityMaterialSlot(ECS::World&, ECS::EntityHandle, const GUI
     return false;
 }
 void SetEntityMaterialPointer(ECS::World&, ECS::EntityHandle, const GUID&) {}
-void RemoveCreatedMaterialFile(const GUID&, const std::filesystem::path&) {}
-bool RewriteMaterialTextureSlot(const GUID&, std::string_view, std::string_view)
+bool RestoreMaterialTextureSlot(const TextureOnMeshAssignState&)
 {
     return false;
 }
-bool ReplayTextureOnMeshAssign(ECS::World&, const TextureOnMeshAssignState&)
+bool ReplayMaterialTextureSlot(TextureOnMeshAssignState&)
 {
     return false;
 }

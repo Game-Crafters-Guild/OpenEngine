@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -73,11 +74,14 @@ std::string ParseRawHeightmapSampleCount(std::string_view key, const std::option
 // The grid the settings declare (zero where unset), or the reason a present setting cannot be read.
 std::string ResolveDeclaredRawHeightmapLayout(const RawHeightmapSettings& settings, RawHeightmapLayout& out);
 
-// Decode the raw heightmap at `path` (.r16 or .r32, by extension) into `out` on the grid
-// ResolveRawHeightmapLayout gives it. .r32 samples are used as they are (meters when the terrain's
-// Height Scale is 1); .r16 samples are normalized to [0, 1]. Returns an empty string on success,
-// else the reason, worded as the fix (`out` is left empty).
-std::string DecodeRawHeightmap(const std::filesystem::path& path, uint32 declaredWidth,
+// The size of one sample of the raw heightmap at `path`, by its extension: 2 bytes for .r16, 4 for
+// .r32, and 0 for a file that is not a raw heightmap.
+std::size_t RawHeightmapBytesPerSample(const std::filesystem::path& path);
+
+// Decodes `bytes`, all of a .r16 or .r32 file (`bytesPerSample` from RawHeightmapBytesPerSample), into `out` on the grid
+// that ResolveRawHeightmapLayout gives. .r32 samples stay as they are; .r16 samples map to [0, 1].
+// Returns an empty string on success, else the reason worded as the fix (`out` is then empty).
+std::string DecodeRawHeightmap(std::span<const uint8> bytes, std::size_t bytesPerSample, uint32 declaredWidth,
                                uint32 declaredHeight, Terrain::HeightfieldData& out);
 
 } // namespace GameEngine::TerrainECS

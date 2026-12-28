@@ -1,22 +1,30 @@
+#include "ClipboardPlatform.h"
+#include "Panels/CompletionPopup.h"
 #include "Panels/SaveSceneChangesModal.h"
 #include "Panels/Script/ScriptEditorPanel.h"
 #include "Panels/Script/ScriptHistoryDocument.h"
 #include "Panels/Script/ScriptTextArea.h"
 #include "Panels/Script/ScriptTextEditCommand.h"
 #include "RobotoTestFont.h"
+#include "SceneViewNoticeRecorder.h"
 #include "ScopedEditorUserDataRoot.h"
 #include "TestTempDir.h"
 #include "UndoRedo/UndoRedoService.h"
 
 #include "FileSystem/SharedFileRead.h"
+#include "Input/InputSystem.h"
+#include "Input/KeyCodes.h"
+#include "Platform/Capabilities.h"
 #include "Types/StringId.h"
 #include "UI/Controls/ScrollView.h"
 #include "UI/Internal/LayoutAccess.h"
 #include "UI/UIManager.h"
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -104,10 +112,12 @@ protected:
         ASSERT_TRUE(file.good());
     }
 
-    std::string ReadDisk() const
+    std::string ReadDisk() const { return ReadScript(m_Path); }
+
+    static std::string ReadScript(const std::filesystem::path& path)
     {
         String text;
-        EXPECT_TRUE(ReadFileTextShared(m_Path, text));
+        EXPECT_TRUE(ReadFileTextShared(path, text));
         return text;
     }
 
@@ -121,7 +131,7 @@ protected:
 
     SaveSceneChangesModal* ConflictModal() const
     {
-        return dynamic_cast<SaveSceneChangesModal*>(m_Panel->FindById(HashStringId("ScriptDiskConflictModal")));
+        return dynamic_cast<SaveSceneChangesModal*>(m_Panel->FindById(HashStringId("ChangedFileQuestion")));
     }
 
     ScrollView* PanelScrollView() const
@@ -155,6 +165,31 @@ protected:
         document->Changed().Invoke();
     }
 
+    // Shows a completion list with `entry` for the word that the text starts with, and takes the entry with Tab.
+    void AcceptCompletion(const std::string& entry)
+    {
+        CompletionPopup* popup = FindCompletionPopup(*m_Panel);
+        ASSERT_NE(popup, nullptr);
+        popup->Show({entry}, 0.0f, 0.0f, 12.0f, 20.0f);
+        UIEvent tab;
+        tab.Id = kEventKeyDown;
+        tab.Key = Input::kKeyCode_Tab;
+        m_TextArea->OnEvent(tab);
+        ASSERT_FALSE(popup->IsVisible());
+    }
+
+    static CompletionPopup* FindCompletionPopup(UIElement& element)
+    {
+        if (auto* popup = dynamic_cast<CompletionPopup*>(&element))
+            return popup;
+        for (const auto& child : element.GetChildren())
+        {
+            if (CompletionPopup* popup = FindCompletionPopup(*child))
+                return popup;
+        }
+        return nullptr;
+    }
+
     std::filesystem::path m_Root;
     std::filesystem::path m_Path;
     std::unique_ptr<ScopedEditorUserDataRoot> m_Preferences;
@@ -177,6 +212,20 @@ TEST_F(ScriptDocumentDiskTest, ReopeningASavedScriptLoadsExternalTextAndSavePres
     EXPECT_FALSE(m_Document->IsDirty());
     ASSERT_TRUE(m_Panel->SaveScript());
     EXPECT_EQ(ReadDisk(), "external");
+}
+
+// A save puts a new file in place of the script's file and never writes into the old one, so a save that fails keeps
+// the old script whole. A hard link to the old file keeps its bytes.
+TEST_F(ScriptDocumentDiskTest, ASaveReplacesTheScriptFileAndDoesNotWriteIntoIt)
+{
+    const std::filesystem::path link = m_Root / "script.link";
+    std::filesystem::create_hard_link(m_Path, link);
+    EditLocal();
+    ASSERT_TRUE(m_Panel->SaveScript());
+    EXPECT_NE(ReadDisk(), "original");
+    String linked;
+    ASSERT_TRUE(ReadFileTextShared(link, linked));
+    EXPECT_EQ(std::string(linked), "original");
 }
 
 TEST_F(ScriptDocumentDiskTest, CancellingAConflictingSavePreservesBothVersions)
@@ -205,11 +254,48 @@ TEST_F(ScriptDocumentDiskTest, ReopeningADirtyScriptAllowsReloadingTheDiskVersio
     EXPECT_TRUE(m_Document->HasDiskConflict());
     ASSERT_FALSE(m_Panel->SaveScript());
     ASSERT_NE(ConflictModal(), nullptr);
-    ConflictModal()->ChooseDontSave();
+    const auto written = std::filesystem::last_write_time(m_Path) - std::chrono::hours(1);
+    std::filesystem::last_write_time(m_Path, written);
+    ConflictModal()->ChooseSave();
     EXPECT_EQ(m_TextArea->GetValue(), "external");
     EXPECT_EQ(ReadDisk(), "external");
+    EXPECT_EQ(std::filesystem::last_write_time(m_Path), written) << "the reload wrote the file";
     EXPECT_FALSE(m_Document->IsDirty());
     EXPECT_FALSE(m_Document->HasDiskConflict());
+}
+
+// Another program holds or deletes the file between the question and the answer.
+TEST_F(ScriptDocumentDiskTest, AReloadOfAFileThatDoesNotReadSaysThat)
+{
+    EditLocal();
+    WriteDisk("external");
+    ASSERT_FALSE(m_Panel->SaveScript());
+    ASSERT_NE(ConflictModal(), nullptr);
+    std::filesystem::remove(m_Path);
+    TestStubs::SceneViewNoticeCount() = 0;
+
+    ConflictModal()->ChooseSave();
+    EXPECT_EQ(m_TextArea->GetValue(), "local");
+    EXPECT_EQ(TestStubs::SceneViewNoticeCount(), 1u);
+    EXPECT_NE(TestStubs::LastSceneViewNotice().find("cannot be read now"), std::string::npos)
+        << TestStubs::LastSceneViewNotice();
+}
+
+TEST_F(ScriptDocumentDiskTest, AQuitNamesAScriptWhoseReloadFails)
+{
+    EditLocal();
+    WriteDisk("external");
+    std::vector<std::vector<std::string>> ends;
+    m_Panel->SaveUnsavedDocuments(m_Panel.get(), [&ends](std::vector<std::string> notInTheirFiles)
+                                  { ends.push_back(std::move(notInTheirFiles)); });
+    ASSERT_NE(ConflictModal(), nullptr);
+    std::filesystem::remove(m_Path);
+
+    ConflictModal()->ChooseSave();
+    ASSERT_EQ(ends.size(), 1u);
+    ASSERT_EQ(ends.front().size(), 1u);
+    EXPECT_NE(ends.front().front().find("script.txt' was not saved"), std::string::npos) << ends.front().front();
+    EXPECT_EQ(m_TextArea->GetValue(), "local");
 }
 
 TEST_F(ScriptDocumentDiskTest, ConfirmedOverwriteSavesLocalText)
@@ -218,11 +304,21 @@ TEST_F(ScriptDocumentDiskTest, ConfirmedOverwriteSavesLocalText)
     WriteDisk("external");
     ASSERT_FALSE(m_Panel->SaveScript());
     ASSERT_NE(ConflictModal(), nullptr);
-    ConflictModal()->ChooseSave();
+    ConflictModal()->ChooseDontSave();
     EXPECT_EQ(ReadDisk(), "local");
     EXPECT_FALSE(m_Document->IsDirty());
     EXPECT_FALSE(m_Document->HasDiskConflict());
     EXPECT_FALSE(ConflictModal()->IsVisible());
+}
+
+TEST_F(ScriptDocumentDiskTest, OtherLineEndsInTheFileAskNothing)
+{
+    WriteDisk("one\ntwo\n");
+    ASSERT_TRUE(m_Panel->OpenScript(m_Path));
+    EditLocal();
+    WriteDisk("one\r\ntwo\r\n");
+    EXPECT_TRUE(m_Panel->SaveScript());
+    EXPECT_EQ(ReadDisk(), "local");
 }
 
 TEST_F(ScriptDocumentDiskTest, AnotherDiskChangeWhileThePromptIsOpenRequiresNewConfirmation)
@@ -232,10 +328,10 @@ TEST_F(ScriptDocumentDiskTest, AnotherDiskChangeWhileThePromptIsOpenRequiresNewC
     ASSERT_FALSE(m_Panel->SaveScript());
     ASSERT_NE(ConflictModal(), nullptr);
     WriteDisk("newer external");
-    ConflictModal()->ChooseSave();
+    ConflictModal()->ChooseDontSave();
     EXPECT_EQ(ReadDisk(), "newer external");
     ASSERT_TRUE(ConflictModal()->IsVisible());
-    ConflictModal()->ChooseSave();
+    ConflictModal()->ChooseDontSave();
     EXPECT_EQ(ReadDisk(), "local");
 }
 
@@ -251,7 +347,7 @@ TEST_F(ScriptDocumentDiskTest, AConflictPromptCannotSaveADifferentOpenScript)
         file << "other";
     }
     ASSERT_TRUE(m_Panel->OpenScript(otherPath));
-    ConflictModal()->ChooseSave();
+    ConflictModal()->ChooseDontSave();
     EXPECT_EQ(ReadDisk(), "external");
     EXPECT_EQ(m_TextArea->GetValue(), "other");
 }
@@ -261,22 +357,166 @@ TEST_F(ScriptDocumentDiskTest, QuitWaitsForAConflictingSaveToBeConfirmed)
     EditLocal();
     WriteDisk("external");
     bool proceeded = false;
-    m_Panel->PromptSaveBeforeQuit([&proceeded] { proceeded = true; });
-    SaveSceneChangesModal* quitModal = nullptr;
-    for (const auto& child : m_Panel->GetChildren())
-        if (auto* modal = dynamic_cast<SaveSceneChangesModal*>(child.get()))
-            quitModal = modal;
-    ASSERT_NE(quitModal, nullptr);
-    quitModal->ChooseSave();
+    m_Panel->SaveUnsavedDocuments(m_Panel.get(), [&proceeded](std::vector<std::string>) { proceeded = true; });
     EXPECT_FALSE(proceeded);
     EXPECT_EQ(ReadDisk(), "external");
     ASSERT_NE(ConflictModal(), nullptr);
-    ConflictModal()->ChooseSave();
+    ConflictModal()->ChooseDontSave();
     EXPECT_TRUE(proceeded);
     EXPECT_EQ(ReadDisk(), "local");
 }
 
-TEST_F(ScriptDocumentDiskTest, ClosingThePanelDetachesItsWindowLevelConflictPrompt)
+TEST_F(ScriptDocumentDiskTest, ASaveWritesAScriptWhoseFileIsGone)
+{
+    EditLocal();
+    std::filesystem::remove(m_Path);
+    EXPECT_TRUE(m_Panel->SaveScript());
+    EXPECT_EQ(ReadDisk(), "local");
+}
+
+// A folder at the path of the script gives no text to compare. A file at the path of its folder leaves no place for it.
+TEST_F(ScriptDocumentDiskTest, ASaveThatStopsBeforeItsWriteSaysWhatTheFileHoldsNow)
+{
+    const std::filesystem::path folder = m_Root / "Scripts";
+    std::filesystem::create_directory(folder);
+    const std::shared_ptr<ScriptHistoryDocument> document = OpenCustomScript("Scripts/Spin.txt", "original");
+    CommitScriptEdit(document, "local");
+    std::filesystem::remove(document->GetPath());
+    std::filesystem::create_directory(document->GetPath());
+    std::string& notice = Editor::TestStubs::LastSceneViewNotice();
+    notice.clear();
+
+    EXPECT_FALSE(m_Panel->SaveScript());
+    EXPECT_NE(notice.find("could not be read, so the save cannot compare it; the file is as it was."), std::string::npos)
+        << notice;
+
+    std::filesystem::remove_all(folder);
+    { std::ofstream file(folder, std::ios::binary); }
+    EXPECT_FALSE(m_Panel->SaveScript());
+    EXPECT_NE(notice.find("its folder could not be made: "), std::string::npos) << notice;
+    EXPECT_NE(notice.find("; no file was written."), std::string::npos) << notice;
+}
+
+// The control holds the text that the user sees, so its text is what the document and a saved file have to hold.
+TEST_F(ScriptDocumentDiskTest, EachWayToChangeTheTextReachesTheDocumentAndTheSavedFile)
+{
+    const std::filesystem::path path = m_Root / "Door.cs";
+    const auto door =
+        OpenCustomScript("Door.cs", "public class Door : EntityBehaviour\n{\n    public float Speed = 1.5f;\n}\n");
+    const int primary = Platform::PrimaryShortcutModifierIsCommand() ? Input::kModSuper : Input::kModControl;
+    EditorTesting::ClipboardPlatform clipboard;
+    const auto press = [&](int key, int modifiers = 0) { ASSERT_TRUE(m_TextArea->OnKey(key, modifiers, &clipboard)); };
+
+    const struct
+    {
+        const char* Name;
+        std::function<void()> Change;
+    } ways[] = {
+        {"a field in the Inspector", [&] { ASSERT_TRUE(m_Panel->UpdateVariableValue("Speed", "2.5f")); }},
+        {"a letter",
+         [&]
+         {
+             m_TextArea->SetSelection(0, 0);
+             ASSERT_TRUE(m_TextArea->OnChar('S'));
+         }},
+        {"an entry of the completion list", [&] { AcceptCompletion("String"); }},
+        {"undo", [&] { m_History.Undo(); }},
+        {"redo", [&] { m_History.Redo(); }},
+        {"Enter", [&] { press(Input::kKeyCode_Enter); }},
+        {"Backspace", [&] { press(Input::kKeyCode_Backspace); }},
+        {"Delete", [&] { press(Input::kKeyCode_Delete); }},
+        {"cut",
+         [&]
+         {
+             m_TextArea->SetSelection(0, 3);
+             press(Input::kKeyCode_X, primary);
+         }},
+        {"paste", [&] { press(Input::kKeyCode_V, primary); }},
+        {"another program, and the script opens again",
+         [&]
+         {
+             std::ofstream(path, std::ios::binary | std::ios::trunc) << "of another program";
+             ASSERT_TRUE(m_Panel->OpenScript(path));
+         }},
+        {"a letter, and another script is shown in between",
+         [&]
+         {
+             ASSERT_TRUE(m_TextArea->OnChar('S'));
+             const std::string typed = m_TextArea->GetValue();
+             ASSERT_TRUE(m_Panel->OpenScript(m_Path));
+             ASSERT_TRUE(m_Panel->OpenScript(path));
+             ASSERT_EQ(m_TextArea->GetValue(), typed);
+         }},
+    };
+    for (const auto& way : ways)
+    {
+        SCOPED_TRACE(way.Name);
+        const std::string before = m_TextArea->GetValue();
+        ASSERT_NO_FATAL_FAILURE(way.Change());
+        const std::string shown = m_TextArea->GetValue();
+        ASSERT_NE(shown, before);
+        EXPECT_EQ(door->GetText(), shown);
+        EXPECT_EQ(m_Panel->UnsavedDocumentNames().empty(), ReadScript(path) == shown);
+        ASSERT_TRUE(m_Panel->SaveScript());
+        EXPECT_EQ(ReadScript(path), shown);
+        EXPECT_TRUE(m_Panel->UnsavedDocumentNames().empty());
+    }
+}
+
+// SetValue writes into the control and reports nothing. The panel must not lose the text of a code path like that.
+TEST_F(ScriptDocumentDiskTest, ATextThatNobodyReportedToThePanelIsNotLost)
+{
+    m_TextArea->SetValue("first");
+    EXPECT_EQ(m_Panel->UnsavedDocumentNames(), std::vector<std::string>{"script.txt"});
+    ASSERT_NE(OpenCustomScript("other.txt", "other"), nullptr);
+    EXPECT_EQ(m_Panel->UnsavedDocumentNames(), std::vector<std::string>{"script.txt"});
+    ASSERT_TRUE(m_Panel->OpenScript(m_Path));
+    EXPECT_EQ(m_TextArea->GetValue(), "first");
+
+    m_TextArea->SetValue("second");
+    ASSERT_TRUE(m_Panel->SaveScript());
+    EXPECT_EQ(ReadDisk(), "second");
+
+    m_TextArea->SetValue("third");
+    bool saved = false;
+    m_Panel->SaveUnsavedDocuments(m_Panel.get(),
+                                  [&saved](std::vector<std::string> notSaved) { saved = notSaved.empty(); });
+    EXPECT_TRUE(saved);
+    EXPECT_EQ(ReadDisk(), "third");
+
+    m_TextArea->SetValue("fourth");
+    m_Panel->DiscardUnsavedDocuments();
+    EXPECT_EQ(m_TextArea->GetValue(), "third") << "the answer Don't Save leaves unsaved text behind";
+    EXPECT_TRUE(m_Panel->UnsavedDocumentNames().empty());
+}
+
+// The Inspector shows the fields of a script and edits its text.
+TEST_F(ScriptDocumentDiskTest, AnInspectorEditOfAFieldIsUnsavedTextOfTheScript)
+{
+    const std::string before = "public class Door : EntityBehaviour\n{\n    public float Speed = 1.5f;\n}\n";
+    const std::string after = "public class Door : EntityBehaviour\n{\n    public float Speed = 2.5f;\n}\n";
+    const auto door = OpenCustomScript("Door.cs", before);
+    ASSERT_TRUE(m_Panel->UpdateVariableValue("Speed", "2.5f"));
+    ASSERT_EQ(m_TextArea->GetValue(), after);
+
+    ASSERT_TRUE(m_Panel->OpenScript(m_Path));
+    ASSERT_TRUE(m_Panel->OpenScript(m_Root / "Door.cs"));
+    EXPECT_EQ(m_TextArea->GetValue(), after) << "another script was shown in between, and the edit is gone";
+    ASSERT_TRUE(m_Panel->SaveScript());
+    EXPECT_EQ(m_TextArea->GetValue(), after);
+}
+
+TEST_F(ScriptDocumentDiskTest, ThePanelTakesNoTextBeforeAScriptIsOpen)
+{
+    ScriptEditorPanel empty;
+    auto* text = dynamic_cast<ScriptTextArea*>(empty.FindById(HashStringId("ScriptEditorTextArea")));
+    ASSERT_NE(text, nullptr);
+    EXPECT_TRUE(text->IsReadOnly()) << "no save could keep the text";
+    ASSERT_TRUE(empty.OpenScript(m_Path));
+    EXPECT_FALSE(text->IsReadOnly());
+}
+
+TEST_F(ScriptDocumentDiskTest, ClosingThePanelEndsItsQuestionInTheWindow)
 {
     EditLocal();
     WriteDisk("external");
@@ -288,15 +528,13 @@ TEST_F(ScriptDocumentDiskTest, ClosingThePanelDetachesItsWindowLevelConflictProm
     manager.SetRoot(std::move(root));
     ASSERT_EQ(panel->GetOwnerManager(), &manager);
     ASSERT_FALSE(panel->SaveScript());
-    auto* modal = dynamic_cast<SaveSceneChangesModal*>(rootElement->FindById(HashStringId("ScriptDiskConflictModal")));
+    auto* modal = dynamic_cast<SaveSceneChangesModal*>(rootElement->FindById(HashStringId("ChangedFileQuestion")));
     ASSERT_NE(modal, nullptr);
-    const auto weakModal = UIElement::MakeWeakRef(modal);
     rootElement->RemoveChild(panel);
     EXPECT_FALSE(modal->IsVisible());
-    modal->ChooseSave();
+    modal->ChooseDontSave();
     EXPECT_EQ(ReadDisk(), "external");
     manager.DrainDeferredActionsOnce();
-    EXPECT_EQ(weakModal.Get(), nullptr);
 }
 
 TEST_F(ScriptDocumentDiskTest, OpeningAScriptPlacesCaretAtStartAndResetsScroll)

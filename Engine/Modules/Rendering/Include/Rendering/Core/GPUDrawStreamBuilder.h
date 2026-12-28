@@ -22,6 +22,7 @@
 #include "Rendering/Core/PrevVisibleResetTracker.h"
 #include "Rendering/Core/RecomputeElision.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
+#include "Rendering/Core/RetiredBufferQueue.h"
 #include "Types/FlatMap.h"
 #include "Types/FlatSet.h"
 
@@ -77,10 +78,10 @@ class GPUDrawStreamBuilder
     /// scatter pipeline all rebuild lazily on the next schedule.
     void ReprovisionAfterDeviceRebuild();
 
-    /// Asks the device now, and again after each device rebuild, for the scatter pipeline and, when
-    /// `groupCompact`, the group compaction, so that the first scattered frame does not wait on their
-    /// builds. Asks nothing on a device that builds a request on the calling thread.
-    void RequestPipelinesAhead(bool groupCompact);
+    /// Asks the device now, and again after each device rebuild, for the scatter, row-sums and
+    /// group-compaction pipelines, so that the first scattered frame does not wait on their builds.
+    /// Asks nothing on a device that builds a request on the calling thread.
+    void RequestPipelinesAhead();
 
     /// Sentinel value for `cascadeIndex` meaning "this stream is not a shadow
     /// cascade — main view, depth prepass, color, etc.". Real cascades use
@@ -156,6 +157,9 @@ class GPUDrawStreamBuilder
     /// to subsequent indirect/vertex reads. The two-mechanism split is what
     /// keeps the shared buffers graph-UNDECLARED (O(1) declarations per
     /// pass); consumers do NOT emit barriers for these buffers themselves.
+    /// Import the sentinel with RGFrame::ImportOrderingProxy: its barriers are
+    /// then global, so a scatter's fills wait for the copies and count reads
+    /// of the shared buffers that earlier frames made.
     BufferHandle GetSentinelBuffer() const { return m_SentinelBuffer; }
 
     // The level inputs of one slice: the scatter picks each instance's level by its coverage.
@@ -335,8 +339,7 @@ class GPUDrawStreamBuilder
     /// axis: non-empty remaps every row's mesh field to its pool-group id and
     /// merges rows that collapse — one region per (classKey, group) instead of
     /// per (classKey, mesh). Σ capacities is invariant either way. An empty
-    /// span is the consolidation-OFF signal: today's per-mesh table,
-    /// bit-for-bit. Pure; no GPU work.
+    /// span gives the per-mesh table. Pure; no GPU work.
     static std::span<BatchTableEntry> BuildBatchTable(const BatchRegistry& registry,
                                                       std::span<const uint32_t> meshPoolGroup,
                                                       std::span<BatchTableEntry> table,
@@ -498,7 +501,7 @@ class GPUDrawStreamBuilder
         // the binding-9 pool-group map (grouped tables). 0 = per-mesh tables.
         uint32_t meshGroupMode;
         // Dithered LOD crossfade (see ViewLODParams). nowSeconds is the
-        // process-global animation clock; invFadeDuration is 1/duration.
+        // process-global real clock (Time::GetCumulativeRealSeconds); invFadeDuration is 1/duration.
         float    nowSeconds;
         float    invFadeDuration;
         // Non-zero when this slice has a TAIL region — the shader's ON test, and
@@ -527,6 +530,9 @@ class GPUDrawStreamBuilder
         uint32_t staticRecordBase;
         uint32_t dynamicCursorBase;
         uint32_t dynamicRecordBase;
+        float    drawPlaneX;
+        float    drawPlaneY;
+        float    drawPlaneZ;
     };
     static_assert(sizeof(ScatterPushConstants) <= 128,
                   "128 bytes is Vulkan's guaranteed maxPushConstantsSize: a new field needs a device limit check");
@@ -538,9 +544,22 @@ class GPUDrawStreamBuilder
     /// schedule path share one definition.
     static DescriptorSetLayoutDesc MakeScatterDescriptorSetLayout();
 
-    /// Push constants for draw_stream_group_compact.comp (mesh-coherent group
-    /// compaction). Field order MUST match the shader's block (28 B).
-    struct GroupCompactPushConstants
+    /// The row sums that draw_stream_row_sums.comp writes and the group compaction reads: rows in one block, and
+    /// blocks in one group. MUST match Shaders/Includes/draw_stream_row_passes.glsl, which describes the sums.
+    static constexpr uint32_t kRowsPerSumBlock   = 128u;
+    static constexpr uint32_t kBlocksPerSumGroup = 128u;
+
+    /// The cursor-arena entries of the row sums of one region of `rowCount` rows.
+    static constexpr uint32_t RowSumSlots(uint32_t rowCount)
+    {
+        const uint32_t blocks = (rowCount + kRowsPerSumBlock - 1u) / kRowsPerSumBlock;
+        return rowCount + blocks + (blocks + kBlocksPerSumGroup - 1u) / kBlocksPerSumGroup;
+    }
+
+    /// Push constants of the two row passes: draw_stream_row_sums.comp and draw_stream_group_compact.comp
+    /// (mesh-coherent group compaction). Field order MUST match the block in
+    /// Shaders/Includes/draw_stream_row_passes.glsl (36 B).
+    struct RowPassPushConstants
     {
         uint32_t recordCount;    // slice capacity domain (snapshotRecords)
         uint32_t rowCount;       // slice table rows
@@ -553,29 +572,33 @@ class GPUDrawStreamBuilder
         // whose tail filled would compact one unwritten slot into the draw
         // block. 0 for the head block, where claims are single.
         uint32_t pairedRecords;
+        uint32_t rowSumBase;     // arena-absolute base of the region's row sums
+        uint32_t recordSumWord;  // word of the stats buffer that counts the region's claims, or kNoRecordSum
     };
+    /// A region whose claims no stats row counts. MUST match draw_stream_row_sums.comp.
+    static constexpr uint32_t kNoRecordSum = 0xFFFFFFFFu;
 
-    /// Descriptor set layout for the group-compact pipeline (5 storage
-    /// buffers: batch table, row-run map, cursors, records, indirection).
-    static DescriptorSetLayoutDesc MakeGroupCompactDescriptorSetLayout();
+    /// Descriptor set layout of both row-pass pipelines (6 storage
+    /// buffers: batch table, row-run map, cursors, records, indirection, stats).
+    static DescriptorSetLayoutDesc MakeRowPassDescriptorSetLayout();
 
-    /// Lazily create the group-compact pipeline
-    /// (Shaders/draw_stream_group_compact.shaderpkg via the shared loader).
-    /// Required whenever consolidation is active — a consolidated schedule
-    /// call with no compact pipeline is dropped loudly (same staging-gap
+    /// Lazily create the pipelines of the row passes (Shaders/draw_stream_row_sums.shaderpkg and
+    /// Shaders/draw_stream_group_compact.shaderpkg via the shared loader).
+    /// Every schedule call requires the row sums, which also count the records of each slice, and a
+    /// consolidated one the group compaction — a call without one is dropped loudly (same staging-gap
     /// semantics as a missing scatter package). Exposed for the GPU tests.
+    PipelineHandle GetOrCreateRowSumsPipeline();
     PipelineHandle GetOrCreateGroupCompactPipeline();
 
     /// Asks the device (IDevice::RequestComputePipeline) for the scatter
-    /// pipeline, and for the group-compact pipeline when `groupCompact` (draw
-    /// consolidation is active), without building them on this thread.
-    void RequestScatterPipelines(bool groupCompact);
+    /// and row-sums pipelines and for the group-compact pipeline, without building them on this thread.
+    void RequestScatterPipelines();
 
     // ---- Per-slice scatter scheduling: arena + range map --------------------
     //
     //   1. BeginArenaFrame() ONCE per app frame (owner spine, global-stages
     //      gate) — resets the arena cursor and the range map, ticks retired
-    //      buffers, applies pending growth.
+    //      buffers.
     //   2. RegisterSlice(...) per (view, cascade-slice) — C entries per call
     //      instead of one per (view, cascade, material, mesh).
     //   3. ScheduleUnifiedScatter(...) — snapshots the registry NOW (the
@@ -586,6 +609,8 @@ class GPUDrawStreamBuilder
     //      RG pass (fills → per-slice dispatches → stream-ready barrier), and
     //      publishes (view, cascade, mat, mesh) → BatchDrawRange entries.
     //      Later calls in the same frame (thumbnail seam, GameView) APPEND.
+    //      A call that does not fit grows the arena and the ring before it
+    //      claims; the earlier calls keep the buffers that they were given.
     //
     // Consumers swap FindSlot for FindBatchDrawRange and issue
     // DrawIndexedIndirectCount at the returned offsets with
@@ -607,13 +632,31 @@ class GPUDrawStreamBuilder
         // A shadow slice that also writes each head record to a static or a dynamic block, by the
         // instance's kInstanceFlagShadowDynamic bit. A kept cascade draws one block or the other.
         bool     splitsCasterClasses  = false;
+        // Unit inward normal of an optional plane through this view's eye. Zero keeps the whole view.
+        Mathematics::Vector3 drawPlaneNormal{};
     };
 
     void BeginArenaFrame();
     /// Render thread, after each frame's submission: the stats slot that frame wrote takes its token.
     void OnFrameSubmitted(const RenderGraph::RGFrame& frame, const IDevice::GpuSyncToken& token);
     void RegisterSlice(const SliceRegistration& slice);
+
+    /// A deferred cascade keeps depth and tint. A full draw reads only the head commands.
+    /// The dispatch before idle reuse still writes both classes for the next split draw.
+    /// Limit the scheduled scatter during declaration, before the graph records it.
+    enum class CascadeScatter { Deferred, HeadsOnly };
+    void LimitCascadeScatters(const RenderGraph::RGFrame& frame, uint32_t viewId, uint32_t mask,
+                              CascadeScatter mode);
     size_t GetPendingSliceCount() const { return m_FrameSlices.size(); }
+
+    /// True only for the current arena's shadow table and a visibility-tested phase A
+    /// slice at every supplied offset. The offsets are in uint32_t visibility words.
+    bool HasCulledShadowSlices(const RenderGraph::RGFrame& frame, uint32_t viewId,
+                               std::span<const uint32_t> offsets, const BatchRegistry& registry) const;
+
+    /// Live GPU rows across both parities and every mesh of this material. Zero also
+    /// means unknown or shared depth routing. Call only after HasCulledShadowSlices.
+    uint32_t ShadowMaterialCapacity(uint32_t materialIndex) const;
 
     // `materialDepthClass` (indexed by materialIndex, MaterialDepthClass
     // values) drives the shadow batch table + the per-slice search mode. The
@@ -641,14 +684,14 @@ class GPUDrawStreamBuilder
     // decision of a row whose mesh row carries far terms. Invalid in a scene that draws no far form: binding 15 then
     // takes binding 1's buffer, which no row reads there.
     // `meshPoolOrdered` + `orderedToGroup` (MeshPoolGroupPlan's ordered mesh
-    // axis and its rank->group inverse) are the draw-consolidation switch:
+    // axis and its rank->group inverse) give the draw consolidation:
     // non-empty keys BOTH tables' mesh axis on the per-mesh ORDERED ranks
     // (group members contiguous), uploads the map to the ring per call (same
     // one-snapshot discipline as materialColorClass), scatters into per-mesh
     // staging rows, mesh-major-compacts each (class, group, parity) run into
     // the draw block, and publishes ONE range per run keyed by GROUP id —
     // consumers look up by group id on the same signal. Empty = the per-mesh
-    // path, byte-identical to pre-consolidation. Pass both spans or neither.
+    // tables. Pass both spans or neither.
     RenderGraph::RGBuffer ScheduleUnifiedScatter(RenderGraph::RGFrame& frame,
                                                  const char* passNameSuffix,
                                                  int32_t rgPassPhase,
@@ -703,6 +746,9 @@ class GPUDrawStreamBuilder
     {
         BufferHandle recordBuffer{};   // shared records (Indirect)
         BufferHandle countBuffer{};    // shared cursors (Indirect)
+        // Device address of the indirection that these records index (firstInstance is arena-global); 0 without
+        // buffer device addresses. Each range names its own buffers: the arena can grow between two calls of a frame.
+        uint64_t     indirectionAddress = 0;
         // Parity-0 (non-mirrored) rows — the only ones on mirror-free scenes.
         BatchDrawSegment even{};
         BatchDrawSegment evenTail{};
@@ -765,14 +811,11 @@ class GPUDrawStreamBuilder
         /// instance, which is nearly all of them — keep the early-Z the
         /// `discard` would forfeit.
         ///
-        /// COST CONTRACT. A tail region exists on every frame the feature is
-        /// enabled, its GPU-written count simply being 0 at rest, so AT REST
-        /// each pass still records one extra indirect draw plus one extra
-        /// pipeline bind per present tail — per batch row (a row IS a winding
-        /// parity) whose capacity is >= 2, since TailDrawBound rounds a
-        /// capacity-1 row's tail away. Those draws rasterize nothing, so no
-        /// fragment shader runs for them in either pass. Only with the feature
-        /// OFF does the issued segment set match the pre-feature one.
+        /// COST CONTRACT. With crossfades enabled, each row with room for a
+        /// pair has a tail. Consolidation issues one tail per winding run if
+        /// any row in the run can hold a pair. Two singletons cannot share one.
+        /// At rest each present tail still costs an indirect draw and a pipeline
+        /// bind per pass, but its zero GPU count rasterizes nothing.
         ///
         /// Publication keys on the duration, never on live fades, which is what
         /// puts the tail variant's compile REQUEST on a batch's first enabled
@@ -859,13 +902,8 @@ class GPUDrawStreamBuilder
     bool HasPublishedRangesForPhase(uint32_t viewId, uint8_t cascadeIndex,
                                     SlicePhase phase) const;
 
-    /// BDA of the shared indirection buffer — constant across all batches and
-    /// slices (records carry arena-global firstInstance).
-    uint64_t GetSharedIndirectionAddress() const { return m_SharedIndirectionAddress; }
-
-    /// Shared indirection buffer handle (diagnostics/readback). A batch's
-    /// region starts at element (range.cmdByteOffset / 20) — one uint per
-    /// draw record.
+    /// The current arena's indirection buffer (diagnostics/readback), one uint per draw record from element
+    /// range.cmdByteOffset / 20. A range that a call published before a growth in the same frame does not index it.
     BufferHandle GetSharedIndirectionBuffer() const { return m_SharedIndirection; }
 
     size_t GetRangeCount() const { return m_RangeMap.Size(); }
@@ -886,13 +924,12 @@ class GPUDrawStreamBuilder
     };
     ScatterStats ReadScatterStats() const;
 
-    /// Per-slice scatter counters (P0 shadow-arc instrumentation). 16-byte
+    /// Per-slice scatter counters (P0 shadow-arc instrumentation). 28-byte
     /// std430; MUST match draw_command_scatter.comp's ScatterSliceStats. The
     /// scatter atomic-accumulates one row per (view, cascade) slice, indexed by
     /// the arena-absolute statsBase push constant; the CPU reads each row from
     /// the newest completed frame that wrote it. drawnTriangles is the
-    /// subgroup-reduced LOD triangle count (passed-casters are derived
-    /// separately from the cursor buffer). In the SCATTER_STATS variant a
+    /// subgroup-reduced LOD triangle count. In the SCATTER_STATS variant a
     /// ScatterSliceLevelStats follows in the same row.
     struct ScatterSliceStats
     {
@@ -907,10 +944,15 @@ class GPUDrawStreamBuilder
         // a reader that samples less often than once per frame skips frames;
         // oscillation measurements need a LEVEL readout (drawnTriangles).
         uint32_t lodChanges     = 0;
+        // The records that the slice claimed in its head rows, its crossfade tail rows and its static caster class
+        // rows; 0 for a region that the slice does not have. draw_stream_row_sums.comp adds up the row cursors.
+        uint32_t headRecords    = 0;
+        uint32_t tailRecords    = 0;
+        uint32_t staticRecords  = 0;
     };
 
     /// Level-of-detail slots counted per slice; equal to kMaxMeshLODs (GPUScene.h).
-    static constexpr uint32_t kStatsLevelCount = 4u;
+    static constexpr uint32_t kStatsLevelCount = 8u;
 
     /// The rest of a stats row in the SCATTER_STATS variant, directly after its
     /// ScatterSliceStats. MUST match the SCATTER_STATS members of
@@ -922,14 +964,23 @@ class GPUDrawStreamBuilder
         // Instances that claimed a record, by the level they draw. A crossfading
         // instance counts once, at its incoming level.
         std::array<uint32_t, kStatsLevelCount> instancesPerLevel{};
+        // Triangles by the level of each record: the levels add up to drawnTriangles. The two records of a
+        // crossfade pair count at their own levels.
+        std::array<uint32_t, kStatsLevelCount> trianglesPerLevel{};
+        // Far quad rows (GE_LOD_FAR_QUAD_BIT) that drew at their incoming level 0, and the triangles of every far
+        // quad record. Both are part of level 0 above: level 0 less farQuadRows is the level 0 of mesh parts.
+        uint32_t farQuadRows      = 0;
+        uint32_t farQuadTriangles = 0;
+        // Instances that drew with a bounding sphere narrower than one texel of the slice's directional cascade
+        // (2 x radius < farTexelWorldSize). 0 in a slice with no cascade texel.
+        uint32_t subTexelCasters = 0;
     };
 
     /// Per-slice shadow-arc instrumentation result, reduced in BeginArenaFrame
     /// from the newest app frame whose scatter output the GPU has completed.
-    /// `frame` is that frame's BeginArenaFrame count. `passedCasters` is Σ of
-    /// this slice's cursor entries (the DrawIndexedIndirectCount counts — no
-    /// extra GPU atomic); `drawnTriangles` is the subgroup-reduced per-slice
-    /// triangle count.
+    /// `frame` is that frame's BeginArenaFrame count. `passedCasters` is the
+    /// slice's head and tail records; `drawnTriangles` is the
+    /// subgroup-reduced per-slice triangle count.
     struct ShadowArcSliceStat
     {
         uint32_t viewId         = 0;
@@ -945,16 +996,21 @@ class GPUDrawStreamBuilder
         // Instances that changed LOD this frame (dwell-band thrash instrument).
         // SCATTER_STATS-gated, and zero unless the slice carries a band.
         uint32_t lodChanges     = 0;
-        // SCATTER_STATS-gated (zero otherwise); see ScatterSliceLevelStats.
-        uint32_t sizeCulled     = 0;
-        std::array<uint32_t, kStatsLevelCount> instancesPerLevel{};
         // The BeginArenaFrame count of the frame these counts describe.
         uint64_t frame          = 0;
+        // No dispatch means zero records, but gives no evidence that the layer is empty.
+        bool     deferred       = false;
+        // The static-class records of a slice that split its casters by class, also counted in passedCasters.
+        // kShadowSurvivorsUnknown when the dispatch did not split.
+        uint32_t staticCasters  = kShadowSurvivorsUnknown;
     };
     /// Per-slice counts from the newest app frame whose scatter the GPU has
     /// completed. A newer completed frame replaces the reading in
     /// BeginArenaFrame; nothing else does. Empty until the first frame completes.
     const std::vector<ShadowArcSliceStat>& GetShadowArcStats() const;
+    /// The SCATTER_STATS counts of each slice of GetShadowArcStats, at the same index. Empty while the stats
+    /// variant is off, so the off path keeps no copy of them.
+    std::span<const ScatterSliceLevelStats> GetShadowArcLevelStats() const;
 
     /// Sentinel for PreviousFrameShadowSurvivors: no per-slice stat exists for
     /// the queried (view, cascade, phase) — the slice wasn't scheduled last
@@ -963,12 +1019,12 @@ class GPUDrawStreamBuilder
     static constexpr uint32_t kShadowSurvivorsUnknown = 0xFFFFFFFFu;
 
     /// A prior frame's passed-caster (survivor) count for one shadow depth slice
-    /// (view, cascade/face, phase), from the cursor readback reduced in
+    /// (view, cascade/face, phase), from the stats readback reduced in
     /// BeginArenaFrame — no GPU->CPU stall on the frame path. Only a reading of
     /// the PREVIOUS app frame counts: an older reading describes a different
     /// frame's slices, so while the previous frame's GPU work is still in flight
     /// every slice is unknown. Returns kShadowSurvivorsUnknown when the slice
-    /// has no stat. This is the M2a
+    /// has no stat or was deferred. This is the M2a
     /// batch-walk early-out signal: a zero here means the GPU cull emptied the
     /// slice, so its depth pass can skip the whole PSO/descriptor/draw walk.
     uint32_t PreviousFrameShadowSurvivors(uint32_t viewId, uint8_t cascadeIndex,
@@ -979,6 +1035,16 @@ class GPUDrawStreamBuilder
     /// testable without a device. Returns kShadowSurvivorsUnknown when absent.
     static uint32_t LookupShadowSurvivors(const std::vector<ShadowArcSliceStat>& stats,
                                           uint32_t viewId, uint8_t cascadeIndex, SlicePhase phase);
+
+    /// The static-class records of one directional cascade, both phases, in the newest completed scatter
+    /// frame at or after `sinceFrame` (a FrameStamp value). kShadowSurvivorsUnknown when that frame did not
+    /// split the cascade by class, or when no such frame has completed.
+    uint32_t NewestShadowStaticCasters(uint32_t viewId, uint8_t cascadeIndex, uint64_t sinceFrame) const;
+    /// The body of NewestShadowStaticCasters over a reduced-stats span.
+    static uint32_t LookupShadowStaticCasters(const std::vector<ShadowArcSliceStat>& stats, uint32_t viewId,
+                                              uint8_t cascadeIndex);
+    /// The scatter frame that this app frame schedules: the frame of its stats.
+    uint64_t FrameStamp() const { return m_ArenaFrameStamp; }
 
     /// The command slots each pass's indirect-count draws reserve per app frame. Off until a reader asks.
     IndirectSlotStats&       IndirectSlots() { return m_IndirectSlots; }
@@ -1011,6 +1077,10 @@ class GPUDrawStreamBuilder
     /// lets a suppression window close instead of re-arming itself.
     uint64_t GetScatterRecomputeCount() const;
 
+    /// Batch table builds since creation: a schedule call builds its tables only when the batch registry, a class map
+    /// or the draw consolidation maps changed since the last build. A still scene reads a constant value.
+    uint64_t GetBatchTableBuildCount() const { return m_BatchTableBuildCount; }
+
     static ResourceBarrier CreateStreamReadyBarrier();
 
     // ── Idle recompute elision (frame-attribution lever #2) ──
@@ -1018,8 +1088,8 @@ class GPUDrawStreamBuilder
     // upload generation, culling visibility-write generation) + the resolved
     // kill-switch immediately before EACH ScheduleUnifiedScatter call site.
     // Per pass-name-suffix ("World", "World.B", "View%u"), the call
-    // byte-records its complete dispatch input set (slices, both batch
-    // tables, class/group maps, arena bases, physical identities, epochs);
+    // byte-records its complete dispatch input set (slices, the revision of
+    // its batch tables and class/group maps, arena bases, physical identities, epochs);
     // when the record has been identical for kElisionSettleFrames consecutive
     // frames the RG pass (fills → dispatches → compact → readback copy) is
     // skipped: the shared records/cursors already hold exactly what a re-run
@@ -1075,15 +1145,21 @@ class GPUDrawStreamBuilder
   private:
     IDevice*       m_Device   = nullptr;
     PipelineHandle m_ScatterPipeline;
-    // Mesh-coherent group compaction (draw consolidation). Lazy like the
-    // scatter pipeline, guarded by the same init mutex.
-    PipelineHandle m_GroupCompactPipeline;
-    bool           m_GroupCompactFailureLogged = false;
-    // The transient set descriptions of each scatter and group-compact dispatch.
+    // A row-pass pipeline. Lazy like the scatter pipeline, guarded by the same init mutex.
+    struct RowPassPipeline
+    {
+        const char*       Package;
+        const char*       DebugName;
+        ComputePipelineId Id{};
+        PipelineHandle    Handle{};
+        bool              FailureLogged = false;
+    };
+    RowPassPipeline m_RowSumsPipeline{"Shaders/draw_stream_row_sums.shaderpkg", "GPUDrawStreamRowSums"};
+    RowPassPipeline m_GroupCompactPipeline{"Shaders/draw_stream_group_compact.shaderpkg", "GPUDrawStreamGroupCompact"};
+    // The transient set descriptions of each scatter dispatch and of each batch table of the row passes.
     // They are built once, so a dispatch does not rebuild the layout on the heap.
     const DescriptorSetDesc m_ScatterSetDesc{MakeScatterDescriptorSetLayout(), "GPUDrawScatter_DS0", true};
-    const DescriptorSetDesc m_GroupCompactSetDesc{MakeGroupCompactDescriptorSetLayout(),
-                                                  "GPUDrawGroupCompact_DS0", true};
+    const DescriptorSetDesc m_RowPassSetDesc{MakeRowPassDescriptorSetLayout(), "GPUDrawRowPass_DS0", true};
     // Serializes GetOrCreateScatterPipeline's lazy init: on guard-refused frames
     // the spine doesn't pre-warm it, so record workers (A2.4-P0-R) can race the
     // one-time SPIR-V load + pipeline create + fallback-log member writes.
@@ -1123,27 +1199,32 @@ class GPUDrawStreamBuilder
     // variant axes. Invalid while the shader is missing. Call with
     // m_ScatterInitMutex held.
     ComputePipelineId InternScatterPipeline();
-    ComputePipelineId InternGroupCompactPipeline();
+    PipelineHandle GetOrCreateRowPassPipeline(RowPassPipeline& pipeline);
+    ComputePipelineId InternRowPassPipeline(RowPassPipeline& pipeline); // with m_ScatterInitMutex held
     ComputePipelineId m_ScatterPipelineId{};
-    ComputePipelineId m_GroupCompactPipelineId{};
 
     BufferHandle m_SentinelBuffer{};
 
     // ---- Scatter arena state ----
     bool EnsureArenaBuffers();
-    void RetireBuffer(BufferHandle handle);
-    // Drop every arena buffer a pending capacity has outgrown so the next
-    // EnsureArenaBuffers recreates it larger. Sound only where no pass of the
-    // CURRENT frame has been recorded against those buffers: BeginArenaFrame,
-    // and a schedule call that trips the guard before claiming anything.
+    // Retires each arena buffer that a pending capacity outgrew. Earlier passes and ranges keep their handles,
+    // and a retired buffer lives kRetireFrameCount frames.
     void RetireOutgrownArenaBuffers();
-    // True when this frame's arena cannot take a call's records, cursors or table bytes.
-    bool ArenaExhausted(uint32_t neededRecords, uint32_t neededCursors, size_t tableBytes) const;
+    // True when this frame's arena cannot take a call's records and cursors, or the ring cannot take its upload
+    // bytes on top of this frame's for every frame in flight.
+    bool ArenaExhausted(uint32_t neededRecords, uint32_t neededCursors, size_t ringBytes) const;
+    // Grows each outgrown buffer to fit this frame's claims and the call's. False, with one error line, when the
+    // device refuses the memory or the ring passes 4 GiB.
+    bool GrowArenaFor(uint32_t neededRecords, uint32_t neededCursors, size_t ringBytes, uint64_t maxArenaRecords);
+    // Logs the first failed growth of an episode, with its cause and the fix.
+    void ReportArenaGrowthFailure(const char* cause, const char* fix);
     // The most records the arena holds: what one storage binding of the record buffer covers, and 32-bit indices.
     uint64_t MaxArenaRecords() const;
     // Logs the first call of an episode whose records pass MaxArenaRecords: the rows, the slices and the bytes.
     void ReportArenaPastBindingRange(uint32_t rows, uint32_t slices, uint64_t requiredBytes, uint64_t byteLimit,
                                      const char* passNameSuffix);
+    // Claims one aligned range, including any wrap, and accounts for it against the frame budget.
+    uint32_t ReserveTableRingRange(size_t align, size_t bytes);
     // Copies `bytes` into the mapped table ring at the next `align` boundary and returns the offset.
     // A null `mapped` (an elided call) copies nothing and returns 0.
     uint32_t UploadToTableRing(void* mapped, size_t align, const void* src, size_t bytes);
@@ -1157,12 +1238,11 @@ class GPUDrawStreamBuilder
     BatchDrawRange& GetOrInsertRange(uint64_t key);
 
     BufferHandle m_SharedRecords{};      // indexed indirect draw commands, Indirect
-    BufferHandle m_SharedCursors{};      // uint[], Indirect (the count buffer)
+    BufferHandle m_SharedCursors{};      // uint[], Indirect (the count buffer); also the row sums
     BufferHandle m_SharedIndirection{};  // uint[], BDA
-    BufferHandle m_SharedStats{};        // stats rows (StatsRowBytes each), host-visible
+    BufferHandle m_SharedStats{};        // stats rows (StatsRowBytes each)
     BufferHandle m_TableRing{};          // BatchTableEntry[], host-visible ring
-    // Stats rows and cursors on their way to the CPU; cursors give passed-casters
-    // without a GPU atomic.
+    // Stats rows on their way to the CPU.
     std::unique_ptr<ScatterStatsReadback> m_StatsReadback;
 
     // ---- LOD dwell-band history (binding 10) ----
@@ -1286,7 +1366,6 @@ class GPUDrawStreamBuilder
     bool m_LodHysteresisEnabled = true;
     // Set by RequestPipelinesAhead; ReprovisionAfterDeviceRebuild asks again.
     bool m_RequestsPipelinesAhead = false;
-    bool m_RequestsGroupCompact = false;
     uint64_t     m_SharedIndirectionAddress = 0;
     uint32_t     m_RecordCapacity   = 0;  // records
     uint32_t     m_CursorCapacity   = 0;  // uints
@@ -1296,24 +1375,12 @@ class GPUDrawStreamBuilder
     uint32_t     m_ArenaStatsCursor  = 0; // per-slice stats rows claimed this frame
     uint32_t     m_TableRingCursor   = 0; // bytes; monotonic, wraps at capacity
     uint32_t     m_TableRingFrameBytes = 0; // this frame's ring bytes, for the headroom check
-    // The materialColorClass map in the table ring, as the current call uploaded it. With
-    // m_ColorMapPerCall off (GE_SCATTER_COLORMAP_PERCALL=0) only the frame's first call uploads it,
-    // and m_ClassMapUploaded latches that upload.
-    uint32_t     m_ClassMapRingOffset = 0;
-    uint32_t     m_ClassMapBytes      = 0;
-    bool         m_ClassMapUploaded   = false;
-    // GE_SCATTER_COLORMAP_PERCALL (default on = fixed). Read once in Initialize.
-    bool         m_ColorMapPerCall    = true;
-    uint32_t     m_PendingRecordCapacity = 0; // grow requests applied next BeginArenaFrame
+    // The sizes that a growth asks for. Nonzero only while a growth failed: the next schedule call tries again.
+    uint32_t     m_PendingRecordCapacity = 0;
     uint32_t     m_PendingCursorCapacity = 0;
-    // Parity ~2x's the per-frame table bytes on mirror-heavy scenes; without a
-    // growth path the fixed ring would wedge (drop-every-frame) once a call's
-    // two tables exceed it. Symmetric with records/cursors: requested when the
-    // per-call fit check or the frames-in-flight headroom guard trips, applied
-    // (retire + recreate larger) next BeginArenaFrame. Table ring is cheap
-    // host-visible Upload memory, so growth is low-risk.
     uint32_t     m_PendingTableRingBytes = 0;
-    bool         m_ArenaSkipLogged       = false;
+    // True after a growth failed, until the arena buffers exist again: one error line per episode.
+    bool         m_ArenaGrowthFailureReported = false;
     // True after a call's records passed what one binding covers, until a frame in which no call did:
     // one error line per episode. The frame stamp of the last such call; none at start.
     bool         m_ArenaPastBindingReported = false;
@@ -1416,29 +1483,64 @@ class GPUDrawStreamBuilder
     };
     LodFadeBinding EnsureLodFadeBuffer(uint32_t viewId, uint32_t instanceCount);
 
-    // Draw consolidation: the first row and the capacity of one run (see FillTableRuns).
+    // Draw consolidation: the first row and the head and tail bounds of one run (see FillTableRuns).
     struct TableRun
     {
         uint32_t startRow;
-        uint32_t capacity; // the sum of the member rows' capacities, which is the range's maxDrawCount
+        uint32_t capacity;     // Sum of row capacities for the head.
+        uint32_t tailCapacity; // Sum of whole-pair bounds for the tail.
     };
     struct TableRunLayout
     {
         std::vector<TableRun>                runs;
         std::vector<std::array<uint32_t, 2>> rowRun; // per row: {runStart, runIndex}
+        uint32_t                             longestRun = 0; // rows
     };
     // A run is consecutive table rows with one material, parity and pool group, and one published range.
-    // `rowRun` drives the GPU compact pass. Both stay empty when `groupActive` is false.
+    // `rowRun` drives the GPU row passes. Both stay empty when `groupActive` is false.
     static void FillTableRuns(std::span<const BatchTableEntry> table, std::span<const uint32_t> orderedToGroup,
                               bool groupActive, TableRunLayout& out);
 
-    // The per-slice lists and the table run layouts of one ScheduleUnifiedScatter call. Its pass reads the
-    // lists by reference, so a slot is given again only after the next BeginArenaFrame, and a warm frame
-    // reuses its storage.
+    // The batch tables and run layouts of the last build, with the inputs that built them. A schedule call with the
+    // same inputs reads them, so a still scene builds no table. The schedule reads them only while it declares.
+    struct ScatterBatchTables
+    {
+        uint64_t                     registryRevision = 0; // BatchRegistry::Revision; 0 before the first build
+        std::vector<uint32_t>        materialColorClass;
+        std::vector<uint32_t>        meshPoolOrdered;
+        std::vector<uint32_t>        orderedToGroup;
+        std::vector<BatchTableEntry> colorRows;
+        uint32_t                     colorRecords = 0;
+        TableRunLayout               colorRuns; // empty without a group map
+        bool                         shadowBuilt = false; // the shadow table matches the inputs above
+        std::vector<uint8_t>         materialDepthClass;
+        std::vector<BatchTableEntry> shadowRows;
+        uint32_t                     shadowRecords = 0;
+        TableRunLayout               shadowRuns; // empty without a group map
+        // Moves on each build. The elision record holds it in place of the table and map bytes.
+        uint64_t                     revision = 0;
+    };
+    // Builds the color table, and the shadow table when `needsShadow`, only when an input differs from the last build.
+    void PrepareBatchTables(const BatchRegistry& registry, std::span<const uint8_t> materialDepthClass,
+                            std::span<const uint32_t> materialColorClass, std::span<const uint32_t> meshPoolOrdered,
+                            std::span<const uint32_t> orderedToGroup, bool groupActive, bool colorMergeActive,
+                            bool needsShadow);
+    // Logs the rows of the longest run when they fill one block of the row sums, and again at each doubling.
+    void LogLongestRun();
+    uint32_t m_LoggedRunRows = kRowsPerSumBlock / 2u; // the last logged length, or half of the first one to log
+    ScatterBatchTables m_BatchTables;
+    uint64_t           m_BatchTableBuildCount = 0;
+
+    // The per-slice lists of one ScheduleUnifiedScatter call. Its pass reads the lists by reference, so a slot is
+    // given again only after the next BeginArenaFrame, and a warm frame reuses its storage.
     struct ScatterCallLists
     {
-        TableRunLayout                      colorRuns;  // empty when draw consolidation is off
-        TableRunLayout                      shadowRuns; // empty when draw consolidation is off
+        const RenderGraph::RGFrame*         scheduledFrame = nullptr;
+        uint64_t                            frameIndex = 0;
+        uint64_t                            tableRevision = 0;
+        uint64_t                            elisionKey = 0;
+        uint32_t                            statsBase = 0;
+        std::vector<uint8_t>                deferred;
         std::vector<SliceRegistration>      slices;
         std::vector<uint32_t>               tailIndex;
         std::vector<uint32_t>               classIndex;
@@ -1451,12 +1553,7 @@ class GPUDrawStreamBuilder
     std::vector<std::unique_ptr<ScatterCallLists>> m_ScatterCallLists; // unique_ptr: passes keep the address
     size_t m_ScatterCallListsTaken = 0; // slots given since BeginArenaFrame
 
-    struct RetiredBuffer
-    {
-        BufferHandle handle{};
-        uint32_t     framesLeft = 0;
-    };
-    std::vector<RetiredBuffer> m_RetiredBuffers;
+    RetiredBufferQueue m_RetiredBuffers;
 
     static ShaderLoaderFunc s_ShaderLoader;
 };

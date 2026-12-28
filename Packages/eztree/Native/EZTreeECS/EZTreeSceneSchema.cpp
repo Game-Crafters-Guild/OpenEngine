@@ -146,10 +146,9 @@ class EZTreeSchema final : public Scene::ISceneComponentSchema
 {
 public:
     std::string_view GetComponentName() const override { return "EZTree"; }
-
-    bool IsPresent(const ECS::World& world, ECS::EntityHandle entity) const override
+    ECS::ComponentTypeId GetOwnedComponentType() const override
     {
-        return world.GetComponent<Components::EZTree>(entity) != nullptr;
+        return ECS::GetComponentTypeId<Components::EZTree>();
     }
 
     void Serialize(const ECS::World& world,
@@ -211,7 +210,6 @@ public:
         outLines.push_back("EZTree.trellis.visible = " + B(o.trellis.visible));
         outLines.push_back("EZTree.trellis.color = " + std::to_string(o.trellis.color));
         outLines.push_back("EZTree.wind.enabled = " + B(o.wind.enabled));
-        outLines.push_back("EZTree.wind.strength = " + FormatFloat3(o.wind.strength.x, o.wind.strength.y, o.wind.strength.z));
         outLines.push_back("EZTree.wind.frequency = " + Scene::FormatFloat(o.wind.frequency));
         outLines.push_back("EZTree.wind.scale = " + Scene::FormatFloat(o.wind.scale));
         outLines.push_back("EZTree.branchOverrides.count = " + std::to_string(o.branchOverrideCount));
@@ -318,7 +316,6 @@ public:
         else if (property == "trellis.visible") ok = ParseBool(value, o.trellis.visible, outError);
         else if (property == "trellis.color") ok = Scene::ParseInteger(value, o.trellis.color, outError);
         else if (property == "wind.enabled") ok = ParseBool(value, o.wind.enabled, outError);
-        else if (property == "wind.strength") ok = ParseVec3(value, o.wind.strength, outError);
         else if (property == "wind.frequency") ok = Scene::ParseFloat(value, o.wind.frequency, outError);
         else if (property == "wind.scale") ok = Scene::ParseFloat(value, o.wind.scale, outError);
         else if (property == "branchoverrides.count") { ok = Scene::ParseInteger(value, o.branchOverrideCount, outError); o.branchOverrideCount = std::min<uint32>(o.branchOverrideCount, static_cast<uint32>(o.branchOverrides.size())); }
@@ -339,7 +336,7 @@ public:
             if (dot == std::string_view::npos)
             {
                 if (outError)
-                    *outError = "Unknown EZTree property";
+                    *outError = Scene::UnknownFieldMessage(GetComponentName(), property);
                 return false;
             }
             uint32 ovIdx = 0;
@@ -363,7 +360,7 @@ public:
             else
             {
                 if (outError)
-                    *outError = "Unknown EZTree property";
+                    *outError = Scene::UnknownFieldMessage(GetComponentName(), property);
                 return false;
             }
         }
@@ -374,7 +371,7 @@ public:
         else
         {
             if (outError)
-                *outError = "Unknown EZTree property";
+                *outError = Scene::UnknownFieldMessage(GetComponentName(), property);
             return false;
         }
 

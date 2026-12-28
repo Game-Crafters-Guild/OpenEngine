@@ -46,10 +46,13 @@ console, the centre pixel and a screenshot. The cases and the rule each exercise
             page too, panel closed); each listed sample model loads through the picker (the model
             changes, no validation error); a local .glb opens through the file input (set over CDP,
             no desktop input); F shows the frame-rate readout; the slider sets the time of day; in the
-            GI preview (?gi=1), at a pinned exposure, turning global illumination on lifts the local
-            model's lower flank above the noise floor, darkens neither its contact band nor a
-            crease, and with the floor switched off lights it as a page whose floor was never
-            created does.
+            GI preview (?gi=1), at a pinned exposure, with the turntable off, any clip held at time 0
+            and global illumination on: with the probes'
+            sky term off the floor lifts the local model's lower flank above the noise floor (a
+            floor that reflects the sun adds light where misses are black), with the sky on the
+            floor (albedo 0.2) does not lift it (below the horizon a miss reads the sky's baked
+            ground, albedo 0.27 in full sun, which returns more than the floor), and with the floor
+            switched off every region is lit as in a page whose floor was never created.
   instancing-*  the instancing page, served as the viewer is: without ?turntable=1 it has no
             turning switch, its copies stay at rest and its panel does not mention turning; with
             the flag, the slider's top, 100,000 copies, read back as entities that carry a
@@ -59,6 +62,9 @@ console, the centre pixel and a screenshot. The cases and the rule each exercise
             it keeps a 400 x 300 CSS size and an 800 x 600 drawing buffer for 60 frames. Hidden
             at Engine.create, the create is refused naming why, and once shown the canvas keeps
             its 400 x 300 attribute size.
+
+Every case whose engine starts also fails on a WebGPU validation error or a render error line on its console
+("shader not found": the runtime asked for a shader the pack does not hold).
 
 Exit 0 when every case matches its expectation. Builds on browser_gate.py's Chrome driver.
 """
@@ -107,6 +113,24 @@ def MissingPrograms(lines: list[str]) -> list[str]:
     """The console lines naming a material variant the pack lacks, the crossfade warm-ups aside."""
     return [line for line in lines
             if kMissingProgramMarker in line and kCrossfadeWarmupDefine not in line]
+
+
+# A render error the page draws on through, with no validation error: the runtime asked for a
+# shader the pack does not hold. One such line fails the case. The marker matches the shader
+# loader's Error ("LoadShaderFile(...): shader not found") and the grass placement Warning ("placement
+# compute shader not found"): both mean that the package lacks a shader that the case asks for.
+kRenderErrorMarkers = ("shader not found",)
+kTerminalColour = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def RenderErrorFailures(lines: list[str]) -> list[str]:
+    """One failure that counts the console's render error lines and quotes the first; none when
+    the console has none."""
+    errors = [line for line in lines if any(marker in line for marker in kRenderErrorMarkers)]
+    if not errors:
+        return []
+    return [f"{len(errors)} render error lines on the console, the first: "
+            f"{kTerminalColour.sub('', errors[0]).strip()}"]
 
 # The page each case loads: the facade from FACADE, the engine on the canvas, the model from
 # MODEL; the outcome lands in window.__gate and on the console.
@@ -308,6 +332,7 @@ def RunCase(cdp: browser_gate.Cdp, case: Case, url: str, seconds: float, out: Pa
             failures.append(f"{len(validation)} WebGPU validation errors")
         if missing:
             failures.append(f"{len(missing)} materials without a cooked program")
+        failures += RenderErrorFailures(lines)
         if not centre or max(centre) == 0:
             failures.append(f"centre pixel {centre} is black")
     return {"case": case.name, "rule": case.rule, "url": url, "outcome": outcome,
@@ -451,6 +476,73 @@ kHoldPose = """(() => {
     const turn = document.querySelector('.panel [name=turn]');
     if (turn && turn.checked) { turn.checked = false; turn.dispatchEvent(new Event('change')); }
 })()"""
+# Sets the Animation speed slider to 0 before loading a model so animation.show(clips) starts
+# its first clip at speed 0 (clipTime 0) on both GI arms.
+kSetClipSpeedZero = """(() => {
+    const section = document.querySelector('.panel [name=animation]');
+    const speed = document.querySelector('.panel [name=speed]');
+    if (!section || !speed) return { error: 'missing Animation panel controls' };
+    speed.value = '0';
+    speed.dispatchEvent(new Event('input'));
+    const raw = String(speed.value ?? '').trim();
+    const numeric = raw === '' ? null : Number(raw);
+    return { speed: Number.isFinite(numeric) ? numeric : null,
+             rate: document.querySelector('.panel [name=rate]')?.value ?? null };
+})()"""
+# Reads the shown model's Animation controls after load: an error when missing,
+# { hasClip: false } when disabled (a model without clips), or the active clip and speed.
+kReadClipHold = """(() => {
+    const section = document.querySelector('.panel [name=animation]');
+    const speed = document.querySelector('.panel [name=speed]');
+    if (!section || !speed) return { error: 'missing Animation panel controls' };
+    if (section.disabled || speed.disabled) return { hasClip: false };
+    const raw = String(speed.value ?? '').trim();
+    const numeric = raw === '' ? null : Number(raw);
+    return { hasClip: true, clip: document.querySelector('.panel [name=clip]')?.value ?? null,
+             speed: Number.isFinite(numeric) ? numeric : null,
+             rate: document.querySelector('.panel [name=rate]')?.value ?? null };
+})()"""
+# Seconds between the two clip-time reads that confirm the clip stays held before GI captures.
+kClipHoldSeconds = 0.5
+
+
+def ConfirmClipHeld(cdp: browser_gate.Cdp, speedReply: object) -> tuple[dict, list[str]]:
+    """Confirms the shown model's clip started at speed 0 (set before load by kSetClipSpeedZero)
+    and holds its clip time across kClipHoldSeconds. A model without clips returns state 'no-clip'
+    with no failures."""
+    reply = Evaluate(cdp, kReadClipHold)
+    if not isinstance(reply, dict) or reply.get("error"):
+        detail = reply.get("error") if isinstance(reply, dict) else repr(reply)
+        return {"state": "error", "clip": None, "clipTime": None}, [
+            f"could not read the Animation panel to pause the clip: {detail}"]
+    if not reply.get("hasClip"):
+        return {"state": "no-clip", "clip": None, "clipTime": None}, []
+    first = Evaluate(cdp, kAnimationPose)
+    cdp.Pump(kClipHoldSeconds)
+    second = Evaluate(cdp, kAnimationPose)
+    times = [pose.get("clipTime") if isinstance(pose, dict) else None for pose in (first, second)]
+    clip = (second.get("clip") if isinstance(second, dict) else None) or reply.get("clip")
+    title = second.get("title") if isinstance(second, dict) else None
+    failures = []
+    if not isinstance(speedReply, dict) or speedReply.get("error"):
+        detail = speedReply.get("error") if isinstance(speedReply, dict) else repr(speedReply)
+        failures.append(f"could not set animation speed to 0 before load: {detail}")
+    elif isinstance(speedReply.get("speed"), bool) or speedReply.get("speed") != 0:
+        failures.append(f"setting animation speed to 0 before load did not take effect (read {speedReply.get('speed')!r})")
+    speed = reply.get("speed")
+    if isinstance(speed, bool) or speed != 0 or reply.get("rate") != "0.00×":
+        failures.append(f"the Animation panel did not hold speed at 0 after load (speed {speed!r}, rate {reply.get('rate')!r})")
+    if any(not isinstance(value, (int, float)) or isinstance(value, bool) for value in times):
+        timeError = next((pose.get("timeError") for pose in (first, second)
+                          if isinstance(pose, dict) and pose.get("timeError")), None)
+        detail = f" ({timeError})" if timeError else ""
+        failures.append(f"the paused clip time could not be read: {times}{detail}")
+    elif times[0] != times[1]:
+        failures.append(f"the clip time moved while paused: {times}")
+    return {"state": "paused" if not failures else "not-paused", "clip": clip, "speed": speed,
+            "clipTime": times[1], "clipTimes": times, "title": title}, failures
+
+
 # The pose a capture was taken at: the orbit (target, distance, camera position and rotation in
 # degrees), the model's rotation, the time of day, the exposure compensation, the viewport and the device pixel ratio.
 kReadPose = """(() => {
@@ -510,6 +602,7 @@ def ViewerStep(cdp: browser_gate.Cdp, name: str, rule: str, act, check: str, exp
         failures.append(f"{len(validation)} WebGPU validation errors")
     if missing:
         failures.append(f"{len(missing)} materials without a cooked program")
+    failures += RenderErrorFailures(lines)
     recordedPose = Evaluate(cdp, pose)
     failures += [f"the page threw: {exception}" for exception in kPageExceptions]
     del kPageExceptions[:]
@@ -524,7 +617,8 @@ def ViewerStep(cdp: browser_gate.Cdp, name: str, rule: str, act, check: str, exp
 # projected radius (the bounding sphere's image) about the model's box centre on screen (GiRegions
 # fills in kCentrePixel). Sized for the gate's local model (the Duck) at the held pose:
 #   lowerFlank   the flank under the target, which the camera looks down at;
-#   contactBand  the belly where the model meets the floor;
+#   contactBand  the belly where the model meets the floor, and the floor beside it (about a quarter
+#                of its pixels: backdrop in a page without the floor);
 #   crease       the fold under the head.
 kGiRegions = """(async () => {
     const { Camera } = await import('@game-crafters-guild/openengine-web');
@@ -558,11 +652,25 @@ kSetCheck = """(() => { const box = document.querySelector('.panel [name=NAME]')
 kGiSettleSeconds = 15.0
 # Frames between the two captures of one state: their difference is that state's noise.
 kGiNoiseFrames = 60
-# GI must lift the lower flank by at least this many luma levels, and by three noise floors.
+# With the probes' sky term off, the floor must lift the lower flank by at least this many luma
+# levels, and by three noise floors.
 kGiMinLumaDelta = 2.0
-# Two arms that must agree (the floor switched off against a floor never created; GI on against
-# off where GI must not darken) may differ by this many luma levels, or three noise floors.
+# Two arms that must agree (the floor switched off against a floor never created), or one that must
+# not exceed another, may differ by this many luma levels, or three noise floors.
 kGiLumaTolerance = 1.0
+# The floor's albedo (examples/model-viewer/floor.glb, the Floor material's baseColorFactor). The
+# sky-on arm holds only for a floor darker than the sky's baked ground (SkyEnvironment GroundAlbedo x
+# GroundBrightness, 0.27 by default): at the held pose a floor hit returns about 17, the ground about 30.
+kGiFloorAlbedo = 0.2
+# The GI step's states, each captured twice: GI on in a page whose floor was never created, with
+# the sky term and without it; and in the page: the floor on, the floor off, the floor on again
+# without the sky term.
+kGiStates = ("never-on", "never-nosky", "on", "floor-off", "nosky")
+# Sets the GI volume's sky term (DDGIVolume.skyIntensity: the scale of the sky a probe ray returns
+# on a miss) on the page's volume.
+kSetGiSky = """(async () => { const { DDGIVolume } = await import('@game-crafters-guild/openengine-web');
+    const gi = globalThis.viewer.stage.gi; if (!gi) return 'no volume';
+    gi.set(DDGIVolume, { skyIntensity: VALUE }); return 'ok'; })()"""
 # The GI cases' exposure: the camera's own default manual EV100, so no arm moves the meter.
 kGiExposureEv = 15.4
 kPinExposure = f"""(async () => {{ const {{ Camera }} = await import('@game-crafters-guild/openengine-web');
@@ -606,18 +714,27 @@ def RegionLuma(cdp: browser_gate.Cdp, shot: str, box: list[int]) -> float:
     return Evaluate(cdp, kRegionLuma.replace("BOX", json.dumps(box)).replace("PNG_BASE64", shot))
 
 
-def OpenGiPreview(cdp: browser_gate.Cdp, url: str, localModel: Path, seconds: float) -> str:
-    """Opens the viewer with its GI preview (?gi=1), the turntable off, the local model shown at the
-    pinned exposure, and the page's frames counted. Returns the status the page ended on."""
+def OpenGiPreview(cdp: browser_gate.Cdp, url: str, localModel: Path, seconds: float) -> dict:
+    """Opens the viewer with its GI preview (?gi=1), the turntable off, animation speed at 0 so the
+    local model starts any clip at time 0 and holds it, at the pinned exposure, with the page's
+    frames counted. Returns the status, the clip state and any open or clip-hold failures."""
     Navigate(cdp, "Page.navigate", url=f"{url}?gi=1")
     WaitFor(cdp, "typeof globalThis.viewer", "object", seconds)
     Evaluate(cdp, kHoldPose)
     WaitFor(cdp, kStatus, f"Showing {kDefaultModel}", seconds)
+    speedReply = Evaluate(cdp, kSetClipSpeedZero)
     SetLocalFile(cdp, localModel)
     status = WaitFor(cdp, kStatus, f"Showing {kLocalModelName}", seconds)
+    failures = []
+    if status == f"Showing {kLocalModelName}":
+        clip, clipFailures = ConfirmClipHeld(cdp, speedReply)
+        failures += clipFailures
+    else:
+        clip = {"state": "unknown", "clip": None, "clipTime": None}
+        failures.append(f"the local model was not shown before a GI capture (the page read {status!r})")
     Evaluate(cdp, kPinExposure)
     Evaluate(cdp, kCountFrames)
-    return status
+    return {"status": status, "clip": clip, "failures": failures}
 
 
 def CaptureGi(cdp: browser_gate.Cdp, label: str, shots: dict, frames: dict) -> None:
@@ -642,36 +759,98 @@ def ReopenViewer(cdp: browser_gate.Cdp, url: str, seconds: float) -> None:
     WaitFor(cdp, kStatus, f"Showing {kDefaultModel}", seconds)
 
 
+def FloorAlbedo(url: str) -> list[float] | None:
+    """The base color factor of the Floor material in floor.glb beside the viewer page at `url`, or
+    None when the file cannot be read or holds no Floor material."""
+    try:
+        with urllib.request.urlopen(url.rsplit("/", 1)[0] + "/floor.glb", timeout=30) as reply:
+            data = reply.read()
+        jsonLength = int.from_bytes(data[12:16], "little")
+        materials = json.loads(data[20:20 + jsonLength]).get("materials", [])
+    except (OSError, ValueError):
+        return None
+    floor = next((material for material in materials if material.get("name") == "Floor"), None)
+    return floor["pbrMetallicRoughness"].get("baseColorFactor", [1.0] * 4)[:3] if floor else None
+
+
+def GiLumaFailures(luma: dict[str, dict[str, float]]) -> tuple[list[str], list[str]]:
+    """The GI step's rule on the region lumas of its states (kGiStates, each `<state>-1` and
+    `<state>-2`). Returns the failures and one summary line per region. A region's noise floor is
+    the largest difference within a pair.
+
+    With the probes' sky term off a miss returns black, so a floor that reflects the sun can only
+    add light: the floor must lift the lower flank. With the sky on, a miss below the horizon reads
+    the sky's baked ground (SkyEnvironment GroundAlbedo x GroundBrightness, 0.27 by default, in full
+    sun, with no shadow of the model). A floor of albedo kGiFloorAlbedo returns less light than that
+    ground: the floor must not lift the lower flank. The sky-on arm catches a floor hit that returns
+    more than about twice its right light (interpolated from albedo 0.2 and 1.0 at the held pose);
+    the sky-off arm catches a floor that returns almost no light.
+
+    GI off is no reference: the page's sky has no ground darkening, so GI off reads the same cube
+    as a probe miss, the baked ground below the horizon, and a floor darker than that ground
+    darkens a correct GI frame against GI off."""
+    failures = []
+    summary = []
+    for region, values in luma.items():
+        if not all(isinstance(values.get(f"{state}-{shot}"), (int, float)) for state in kGiStates for shot in (1, 2)):
+            failures.append(f"the {region}'s luma could not be read: {values!r}")
+            continue
+        noise = max(abs(values[f"{state}-2"] - values[f"{state}-1"]) for state in kGiStates)
+        tolerance = max(kGiLumaTolerance, 3.0 * noise)
+        withSky = values["on-2"] - values["never-on-2"]
+        withoutSky = values["nosky-2"] - values["never-nosky-2"]
+        floorOff = values["floor-off-2"] - values["never-on-2"]
+        if region == "lowerFlank" and not withoutSky > max(kGiMinLumaDelta, 3.0 * noise):
+            failures.append(f"with the probes' sky term off the floor moved the lower flank by {withoutSky:+.2f} luma "
+                            f"levels (noise floor {noise:.2f}); a floor that reflects the sun must lift it")
+        if region == "lowerFlank" and withSky > tolerance:
+            failures.append(f"with the sky on the floor lifted the lower flank by {withSky:+.2f} luma levels (noise "
+                            f"floor {noise:.2f}); a floor of albedo {kGiFloorAlbedo} returns less light than the "
+                            "sky's baked ground it hides (SkyEnvironment GroundAlbedo x GroundBrightness, 0.27 by "
+                            "default), so a lift means a floor hit returns too much")
+        if abs(floorOff) > tolerance:
+            failures.append(f"with the floor switched off the {region} is {floorOff:+.2f} luma levels from the page whose "
+                            f"floor was never created (noise floor {noise:.2f})")
+        summary.append(f"{region}: floor minus never created {withSky:+.2f} with the sky, {withoutSky:+.2f} without "
+                       f"it; floor off {floorOff:+.2f}; noise {noise:.2f}")
+    return failures, summary
+
+
 def GiStep(cdp: browser_gate.Cdp, url: str, localModel: Path, seconds: float, out: Path) -> dict:
-    """The GI preview (?gi=1) at a pinned exposure, the turntable off, on the gate's local model.
-    The control: GI on in a page whose floor was never created. The page: GI off, GI on with the
-    floor, then the floor switched off. Each state is captured twice kGiNoiseFrames frames apart;
-    a region's noise floor is the largest difference within a pair. GI on must lift the lower
-    flank above it, must not darken the contact band or the crease, and with the floor switched
-    off must light every region as the page whose floor was never created does."""
+    """The GI preview (?gi=1) at a pinned exposure, the turntable off, any clip held at time 0, GI
+    on, on the gate's local model. The control: a page whose floor was never created, with the
+    probes' sky term and without it. The page: the floor on, the floor switched off, the floor on
+    again without the sky term. Each state is captured twice kGiNoiseFrames frames apart;
+    GiLumaFailures holds the rule."""
     name = "viewer-gi"
     first = len(cdp.events)
     shots: dict[str, str] = {}
     frames: dict[str, int] = {}
     script = cdp.Send("Page.addScriptToEvaluateOnNewDocument", source=kFloorNeverCreated)["result"]["identifier"]
-    statuses = [OpenGiPreview(cdp, url, localModel, seconds)]
+    controlOpen = OpenGiPreview(cdp, url, localModel, seconds)
     cdp.Send("Page.removeScriptToEvaluateOnNewDocument", identifier=script)
     controlRegions = Evaluate(cdp, GiRegions())
     SetCheck(cdp, "gi", True)
     cdp.Pump(kGiSettleSeconds)
-    CaptureGiPair(cdp, "never-floor-on", shots, frames)
-    statuses.append(OpenGiPreview(cdp, url, localModel, seconds))
+    CaptureGiPair(cdp, "never-on", shots, frames)
+    skyReplies = [Evaluate(cdp, kSetGiSky.replace("VALUE", "0"))]
+    cdp.Pump(kGiSettleSeconds)
+    CaptureGiPair(cdp, "never-nosky", shots, frames)
+    controlEndPose = Evaluate(cdp, kAnimationPose)
+    pageOpen = OpenGiPreview(cdp, url, localModel, seconds)
     regions = Evaluate(cdp, GiRegions())
-    SetCheck(cdp, "gi", False)
-    cdp.Pump(3.0)
-    CaptureGiPair(cdp, "off", shots, frames)
     SetCheck(cdp, "gi", True)
     cdp.Pump(kGiSettleSeconds)
     CaptureGiPair(cdp, "on", shots, frames)
-    pose = Evaluate(cdp, kReadPose)
+    pose = Evaluate(cdp, kAnimationPose)
     SetCheck(cdp, "floor", False)
     cdp.Pump(kGiSettleSeconds)
     CaptureGiPair(cdp, "floor-off", shots, frames)
+    SetCheck(cdp, "floor", True)
+    skyReplies.append(Evaluate(cdp, kSetGiSky.replace("VALUE", "0")))
+    cdp.Pump(kGiSettleSeconds)
+    CaptureGiPair(cdp, "nosky", shots, frames)
+    pageEndPose = Evaluate(cdp, kAnimationPose)
     build = PageBuild(cdp)
     for label, shot in shots.items():
         (out / f"{name}-{label}.png").write_bytes(base64.b64decode(shot))
@@ -679,44 +858,65 @@ def GiStep(cdp: browser_gate.Cdp, url: str, localModel: Path, seconds: float, ou
     (out / f"{name}.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
     validation = [line for line in lines if any(marker in line for marker in kErrorMarkers)]
     missing = MissingPrograms(lines)
-    failures = [f"the local model was not shown before a GI capture (the page read {status!r})"
-                for status in statuses if status != f"Showing {kLocalModelName}"]
+    clips = {"control": dict(controlOpen["clip"]), "page": dict(pageOpen["clip"])}
+    failures = [f"{arm}: {failure}" for arm, opened in (("control", controlOpen), ("page", pageOpen))
+                for failure in opened["failures"]]
+    for arm, checks in (("control", (("never-nosky", controlEndPose),)),
+                        ("page", (("on", pose), ("nosky", pageEndPose)))):
+        if clips[arm]["state"] != "paused":
+            continue
+        expectedTime = clips[arm]["clipTime"]
+        for label, checkPose in checks:
+            capturedTime = checkPose.get("clipTime") if isinstance(checkPose, dict) else None
+            if capturedTime != expectedTime:
+                clips[arm]["state"] = "not-paused"
+                clips[arm]["clipTime"] = capturedTime
+                clips[arm]["clipTimes"] = [*clips[arm].get("clipTimes", []), capturedTime]
+                failures.append(f"{arm}: the clip time moved during the GI captures (after {label}): "
+                                f"[{expectedTime!r}, {capturedTime!r}]")
+                break
+    clipStates = (clips["control"]["state"], clips["page"]["state"])
+    if "no-clip" in clipStates and any(state in ("paused", "not-paused") for state in clipStates):
+        failures.append("the control and the page did not agree on whether the model has a clip: "
+                        f"control {clipStates[0]!r}, page {clipStates[1]!r}")
+    elif clipStates == ("paused", "paused"):
+        if clips["control"]["clip"] != clips["page"]["clip"]:
+            failures.append("the control and the page paused different clips: "
+                            f"[{clips['control']['clip']!r}, {clips['page']['clip']!r}]")
+        controlTime, pageTime = clips["control"]["clipTime"], clips["page"]["clipTime"]
+        if controlTime != pageTime:
+            failures.append("the control and the page paused the clip at different times: "
+                            f"[{controlTime!r}, {pageTime!r}]")
+    if isinstance(pose, dict):
+        pose = {**pose, "clipState": clips["page"]["state"]}
     if not isinstance(regions, dict) or regions != controlRegions:
         failures.append(f"the regions differ between the control and the page: {controlRegions!r} vs {regions!r}")
     regions = regions if isinstance(regions, dict) else {}
     luma = {region: {label: RegionLuma(cdp, shot, box) for label, shot in shots.items()}
             for region, box in regions.items()}
     ladder = Evaluate(cdp, kPixelLadder.replace("A_BASE64", shots["floor-off-2"])
-                      .replace("B_BASE64", shots["never-floor-on-2"]))
-    summary = []
-    for region, values in luma.items():
-        if not all(isinstance(value, (int, float)) for value in values.values()):
-            failures.append(f"the {region}'s luma could not be read: {values!r}")
-            continue
-        noise = max(abs(values[f"{state}-2"] - values[f"{state}-1"]) for state in ("off", "on", "floor-off", "never-floor-on"))
-        tolerance = max(kGiLumaTolerance, 3.0 * noise)
-        lift = values["on-2"] - values["off-2"]
-        floorOff = values["floor-off-2"] - values["never-floor-on-2"]
-        if region == "lowerFlank" and not lift > max(kGiMinLumaDelta, 3.0 * noise):
-            failures.append(f"GI moved the lower flank by {lift:+.2f} luma levels; the noise floor is {noise:.2f}")
-        if region != "lowerFlank" and lift < -tolerance:
-            failures.append(f"GI darkened the {region} by {lift:+.2f} luma levels (noise floor {noise:.2f})")
-        if abs(floorOff) > tolerance:
-            failures.append(f"with the floor switched off the {region} is {floorOff:+.2f} luma levels from the page whose "
-                            f"floor was never created (noise floor {noise:.2f})")
-        summary.append(f"{region}: off {values['off-2']:.2f}, on {values['on-2']:.2f} ({lift:+.2f}); floor off "
-                       f"{values['floor-off-2']:.2f}, never created {values['never-floor-on-2']:.2f}; noise {noise:.2f}")
+                      .replace("B_BASE64", shots["never-on-2"]))
+    ruleFailures, summary = GiLumaFailures(luma)
+    failures += ruleFailures
+    failures += [f"the probes' sky term could not be set (the page read {reply!r})" for reply in skyReplies if reply != "ok"]
+    albedo = FloorAlbedo(url)
+    if albedo is None or any(abs(channel - kGiFloorAlbedo) > 0.005 for channel in albedo):
+        failures.append(f"the page's floor has albedo {albedo!r}; the sky-on bound holds for {kGiFloorAlbedo}: "
+                        "measure a floor hit against the sky's baked ground again and set kGiFloorAlbedo")
     if validation:
         failures.append(f"{len(validation)} WebGPU validation errors")
     if missing:
         failures.append(f"{len(missing)} materials without a cooked program")
+    failures += RenderErrorFailures(lines)
     ReopenViewer(cdp, url, seconds)
     return {"case": name,
-            "rule": f"at EV100 {kGiExposureEv}, GI lifts the lower flank above the noise floor, does not darken the "
-                    "contact band or the crease, and a switched-off floor lights the model as a floor never created does",
+            "rule": f"at EV100 {kGiExposureEv} with GI on, the floor (albedo {kGiFloorAlbedo}) lifts the lower flank "
+                    "above the noise floor when the probes' sky term is off, does not lift it when the sky is on, and a "
+                    "switched-off floor lights the model as a floor never created does",
             "outcome": "; ".join(summary) + f"; floor off vs never created, canvas pixels over 1/4/8/16 levels: {ladder}",
             "validationErrors": len(validation), "regions": regions, "luma": luma, "frames": frames,
-            "pixelLadder": ladder, "exposureEv100": kGiExposureEv,
+            "pixelLadder": ladder, "exposureEv100": kGiExposureEv, "floorAlbedo": albedo,
+            "clip": clips,
             "build": build, "pose": pose, "pass": not failures, "failures": failures}
 
 
@@ -1424,21 +1624,17 @@ kDemoPose = """(() => {
              target: xyz(d?.controls.target), distance: d && Math.round(d.controls.distance * 1000) / 1000,
              viewport: [innerWidth, innerHeight], devicePixelRatio };
 })()"""
-# The pose of an animation capture: the clip and speed the panel set, the panel's title, the clip
-# time of the model or the first part under it that carries one (AnimatorRef, reflected; a model
-# with one skinned mesh carries it on its root) or why it could not be read, and kReadPose's orbit,
+# The pose of an animation capture: the panel's clip, speed and title; the clip time that the engine computes now
+# (entity.animation.time; null for a model without clips) or why it could not be read; and kReadPose's orbit,
 # camera, model rotation, time of day, exposure compensation and viewport.
 kAnimationPose = """(() => {
     const v = globalThis.viewer; const c = v?.engine.scene.camera.transform; const m = v?.model();
     const xyz = (p) => p && [p.x, p.y, p.z].map((n) => Math.round(n * 1000) / 1000);
-    let time = null, timeError = null;
-    try {
-        for (const queue = [m]; queue.length && time === null;) {
-            const part = queue.shift();
-            time = part.get({ name: 'AnimatorRef' })?.time ?? null;
-            queue.push(...part.transform.children);
-        }
-    } catch (error) { timeError = String(error?.message ?? error); }
+    let time = null, timeError = null, clips = [];
+    try { clips = m.animation.clips; } catch { /* a model without clips */ }
+    if (clips.length) {
+        try { time = m.animation.time; } catch (error) { timeError = String(error?.message ?? error); }
+    }
     return { clip: document.querySelector('.panel [name=clip]').value,
              speed: Number(document.querySelector('.panel [name=speed]').value), clipTime: time, timeError,
              title: document.querySelector('.panel summary').textContent.trim(),
@@ -1846,6 +2042,7 @@ def AnimationMotion(cdp: browser_gate.Cdp, seconds: float, out: Path) -> dict:
         failures.append(f"the clip time moved while paused: {times['paused']}")
     if validation:
         failures.append(f"{len(validation)} WebGPU validation errors")
+    failures += RenderErrorFailures(lines)
     failures += [f"the page threw: {exception}" for exception in kPageExceptions]
     del kPageExceptions[:]
     return {"case": "viewer-animation-motion",
@@ -1948,6 +2145,7 @@ def RunCanvasSizing(cdp: browser_gate.Cdp, origins: Origins, pageRoot: Path, sec
         validation = [line for line in lines if any(marker in line for marker in kErrorMarkers)]
         if validation:
             failures.append(f"{len(validation)} WebGPU validation errors")
+        failures += RenderErrorFailures(lines)
         failures += [f"the page threw: {exception}" for exception in kPageExceptions]
         del kPageExceptions[:]
         results.append({"case": name, "rule": rule, "outcome": sizes[-1] if sizes else None,

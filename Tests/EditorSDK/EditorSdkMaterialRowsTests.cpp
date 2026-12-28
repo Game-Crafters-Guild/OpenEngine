@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <string>
+#include <variant>
 #include <vector>
 
 using namespace GameEngine;
@@ -115,20 +116,6 @@ TEST(MaterialRowsVisibility, LobeScalarsGateOnTheirEnableToggle)
     EXPECT_FALSE(Rows::IsPropertyVisible("clearCoat", doc));
 }
 
-TEST(MaterialRowsVisibility, SixAxisBlockNeedsUnlitVolumetricSurface)
-{
-    MaterialDocument doc = LitDoc(MaterialAlphaMode::Opaque);
-    doc.surfaceShader = "Shaders/Surface/volumetric_six_axis.glsl";
-    // Volumetric six-axis is an unlit-only surface; the block stays hidden on a
-    // lit document even with the surface shader set.
-    EXPECT_FALSE(Rows::IsPropertyVisible("sixAxisScatter", doc));
-
-    doc.lightingModel = "Unlit";
-    EXPECT_TRUE(Rows::IsPropertyVisible("sixAxisScatter", doc));
-    // It also displaces the PBR scalars it replaces.
-    EXPECT_FALSE(Rows::IsPropertyVisible("roughness", doc));
-}
-
 // ---------------------------------------------------------------------------
 // Texture slot visibility
 // ---------------------------------------------------------------------------
@@ -158,17 +145,6 @@ TEST(MaterialRowsTextures, ShadingMapsHiddenWhereNothingSamplesThem)
     // albedoMap stays: the alpha channel still feeds the alpha test.
     EXPECT_TRUE(Rows::IsTextureVisible("albedoMap", unlit, kLadderSurfaceTextures));
     EXPECT_TRUE(Rows::IsTextureVisible("albedoMap", shadowOnly, kLadderSurfaceTextures));
-}
-
-TEST(MaterialRowsTextures, VolumetricSixAxisRestoresItsSampledMaps)
-{
-    MaterialDocument doc = LitDoc(MaterialAlphaMode::Opaque);
-    doc.lightingModel = "Unlit";
-    doc.surfaceShader = "Shaders/Surface/volumetric_six_axis.glsl";
-    // The six-axis surface samples both itself, so they come back on an unlit
-    // document that would otherwise hide them.
-    EXPECT_TRUE(Rows::IsTextureVisible("normalMap", doc, kLadderSurfaceTextures));
-    EXPECT_TRUE(Rows::IsTextureVisible("metallicRoughnessMap", doc, kLadderSurfaceTextures));
 }
 
 TEST(MaterialRowsTextures, HeightRowOnlyWhereTheSurfaceDeclaresAHeightSlot)
@@ -334,4 +310,26 @@ TEST(MaterialRowsLightingModel, MatchIsCaseInsensitive)
     EXPECT_FALSE(Rows::IsLightingModelUnlit("StandardPBR"));
     EXPECT_FALSE(Rows::IsLightingModelShadowOnly("StandardPBR"));
     EXPECT_FALSE(Rows::IsLightingModelUnlit(""));
+}
+
+// A pick of Unlit drops the standard surface's filled weight of 1, so an unlit particle with that material keeps one
+// screen brightness. A weight that an author set stays through a pick in both directions.
+TEST(MaterialRowsLightingModel, APickKeepsOnlyAnAuthoredExposureWeight)
+{
+    MaterialDocument doc = MaterialDocument::CreateDefaultPBR("Flame");
+    EXPECT_EQ(Rows::DefaultEmissiveExposureWeight(doc), kDefaultEmissiveExposureWeight);
+
+    Rows::SetLightingModel(doc, "Unlit");
+    EXPECT_EQ(doc.lightingModel, "Unlit");
+    EXPECT_FALSE(doc.properties.contains("emissiveExposureWeight"));
+    EXPECT_EQ(Rows::DefaultEmissiveExposureWeight(doc), 0.0f);
+
+    Rows::SetLightingModel(doc, "StandardPBR");
+    EXPECT_EQ(std::get<float>(doc.properties.at("emissiveExposureWeight")), kDefaultEmissiveExposureWeight);
+
+    doc.properties["emissiveExposureWeight"] = 0.25f;
+    Rows::SetLightingModel(doc, "Unlit");
+    EXPECT_EQ(std::get<float>(doc.properties.at("emissiveExposureWeight")), 0.25f);
+    Rows::SetLightingModel(doc, "StandardPBR");
+    EXPECT_EQ(std::get<float>(doc.properties.at("emissiveExposureWeight")), 0.25f);
 }

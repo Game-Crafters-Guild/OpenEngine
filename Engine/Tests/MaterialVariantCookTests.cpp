@@ -14,6 +14,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -29,6 +30,7 @@
 #include "AssetCore/GUID.h"
 #include "Components/Rendering/ParticleRenderer.h"
 #include "GPUFogParticles/GPUFogParticlesMaterial.h"
+#include "Particles/Assets/ParticleSheet/ParticleSheetDocument.h"
 #include "Particles/Rendering/ParticleMaterials.h"
 #include "EZTreeECS/EZTreeRuntimeMaterials.h"
 #include "Engine/Build/CancellableShellProcess.h"
@@ -42,6 +44,7 @@
 #include "Rendering/Materials/MaterialBuildService.h"
 #include "Rendering/Materials/MaterialDocument.h"
 #include "Rendering/Materials/Shader/ShaderCompileService.h"
+#include "Rendering/Materials/Shader/ShaderComposer.h"
 #include "Rendering/Materials/Shader/ShaderProfileDefines.h"
 #include "Rendering/Materials/Shader/ShaderVariantKey.h"
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
@@ -50,6 +53,7 @@
 #include "Types/FlatMap.h"
 #include "Types/PathUtils.h"
 
+#include "EngineLogCapture.h"
 #include "ScopedCompatShaderProfile.h"
 #include "StagedTestPaths.h"
 #include "TestEnvVar.h"
@@ -163,6 +167,19 @@ MaterialDocument MakeDocument()
 constexpr MaterialKeyword kColorVariant =
     MaterialKeyword::Instanced | MaterialKeyword::ForwardPlus | MaterialKeyword::Shadows;
 constexpr MaterialKeyword kDepthVariant = MaterialKeyword::Instanced;
+
+// One depth-variant build of a project at `root` whose surface is generated under its cache root and
+// referenced by its absolute UTF-8 path, as a graph material writes it.
+MaterialBuildResult BuildWithASurfaceUnderTheCacheRoot(const fs::path& root, const fs::path& engineShaderDir)
+{
+    const CookedProject project = MakeProject(root, engineShaderDir);
+    const fs::path surface = project.Context.CacheRoot / "Generated" / "probe_surface.glsl";
+    WriteTextFile(surface, kProbeSurface);
+    MaterialDocument doc = MakeDocument();
+    doc.surfaceShader = PathToUtf8(surface);
+    return BuildMaterialToShaderPackage(doc, project.MaterialPath, "cook_probe", project.Context,
+                                        ShaderSourceKind::SpirV, kDepthVariant, VertexAttributeFlags::StandardMesh);
+}
 
 } // namespace
 
@@ -286,7 +303,7 @@ std::vector<ShaderProgramIndex::Entry> IndexEntries(const std::vector<MaterialBu
     std::vector<ShaderProgramIndex::Entry> entries;
     for (const MaterialBuildResult& build : builds)
         entries.push_back({build.programIndexKey,
-                           fs::path(build.generatedShaderPkgPath).lexically_relative(cacheRoot).generic_string(),
+                           PathToUtf8(build.generatedShaderPkgPath.lexically_relative(cacheRoot)),
                            build.programIndexDeviceInputs});
     return entries;
 }
@@ -350,7 +367,7 @@ TEST_F(MaterialVariantCook, ProgramIndexFindsEachCookedVariantAndRefusesAStaleIn
     ASSERT_NE(index, nullptr) << reason;
     for (const MaterialBuildResult& build : builds)
         EXPECT_EQ(index->Find(build.programIndexKey).lexically_normal(),
-                  fs::path(build.generatedShaderPkgPath).lexically_normal());
+                  build.generatedShaderPkgPath.lexically_normal());
     EXPECT_TRUE(index->Find(builds[0].programIndexKey ^ 1u).empty());
 
     // Keys made for another SPIR-V target name other programs: that index is not used.
@@ -374,6 +391,45 @@ TEST_F(MaterialVariantCook, ProgramIndexFindsEachCookedVariantAndRefusesAStaleIn
     }
     EXPECT_EQ(ShaderProgramIndex::Load(indexPath, project.Context, &reason), nullptr);
     EXPECT_NE(reason.find("version"), std::string::npos) << reason;
+}
+
+// A surface generated under a cache root in a folder named "Café" keys the program index by its path
+// under that root, so a project that moves keeps the key. The code page spells this name, but the
+// reference is UTF-8 text. This test is red only on a machine whose code page is not UTF-8.
+TEST_F(MaterialVariantCook, ASurfaceUnderACacheRootInAFolderTheCodePageSpellsKeysByItsPathUnderTheRoot)
+{
+    TempTree first("ge_variant_cook_cafe_a");
+    TempTree second("ge_variant_cook_cafe_b");
+    const fs::path folder = PathFromUtf8("Caf\xC3\xA9");
+    const MaterialBuildResult atFirst = BuildWithASurfaceUnderTheCacheRoot(first.Root / folder, m_EngineShaderDir);
+    const MaterialBuildResult atSecond = BuildWithASurfaceUnderTheCacheRoot(second.Root / folder, m_EngineShaderDir);
+    ASSERT_TRUE(atFirst.success) << FirstError(atFirst);
+    ASSERT_TRUE(atSecond.success) << FirstError(atSecond);
+    EXPECT_EQ(atSecond.programIndexKey, atFirst.programIndexKey);
+}
+
+// A surface that a material names below its own folder, in a folder named "Café", is included by the
+// authored text, also when a deeper include root holds the file. The code page spells this name, but
+// the reference is UTF-8 text. This test is red only on a machine whose code page is not UTF-8.
+TEST_F(MaterialVariantCook, ASurfaceInAFolderTheCodePageSpellsIsIncludedByItsAuthoredText)
+{
+    TempTree tree("ge_variant_cook_cafe_include");
+    CookedProject project = MakeProject(tree.Root, m_EngineShaderDir);
+    const fs::path materialDir = project.MaterialPath.parent_path();
+    const std::string reference = "Caf\xC3\xA9/probe_surface.glsl";
+    WriteTextFile(materialDir / PathFromUtf8(reference), kProbeSurface);
+    project.Context.PackageShaderDirs.push_back(materialDir / PathFromUtf8("Caf\xC3\xA9"));
+    MaterialDocument doc = MakeDocument();
+    doc.surfaceShader = reference;
+    ShaderVariantKey key{};
+    key.vertexFlags = VertexAttributeFlags::StandardMesh;
+    key.materialKeywords = kDepthVariant;
+
+    std::vector<std::string> errors;
+    const ComposedShaderSource composed = ShaderComposer::Compose(doc, key, materialDir, project.Context, &errors);
+    ASSERT_TRUE(errors.empty()) << errors.front();
+    EXPECT_NE(composed.fragmentSource.find("#include \"" + reference + "\""), std::string::npos)
+        << composed.fragmentSource.substr(0, 4096);
 }
 
 TEST_F(MaterialVariantCook, IndexedVariantResolvesWithoutComposing)
@@ -663,6 +719,42 @@ TEST_F(MaterialVariantCook, AnIndexedVariantWhosePackageIsGoneCountsAsAMiss)
     EXPECT_EQ(shipped.Context.ProgramIndex->GetCounts().Misses, 1u);
 }
 
+// A variant the export did not ship is named with its pass and the fix once, at its first miss; a repeat of the
+// same variant adds no such line.
+TEST_F(MaterialVariantCook, AVariantTheExportDidNotShipIsNamedOnceWithTheFix)
+{
+    TempTree cookDir("ge_program_index_unshipped_cook");
+    TempTree shipDir("ge_program_index_unshipped_ship");
+    CookedProject cooked = MakeProject(cookDir.Root, m_EngineShaderDir);
+    cooked.Context.AssetSourceRoots = {{"project", cooked.Root}};
+    std::vector<MaterialBuildResult> builds;
+    builds.push_back(Build(cooked, kColorVariant));
+    ASSERT_TRUE(builds[0].success) << FirstError(builds[0]);
+    std::string error;
+    ASSERT_TRUE(WriteProgramIndex(cooked, builds, error)) << error;
+    std::string reason;
+    CookedProject shipped = ShipCookedProject(cooked, shipDir.Root, m_EngineShaderDir);
+    shipped.Context.ProgramIndex = LoadShippedIndex(shipped, reason);
+    ASSERT_NE(shipped.Context.ProgramIndex, nullptr) << reason;
+
+    std::vector<std::string> lines;
+    {
+        GameEngine::TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+        for (int repeat = 0; repeat < 3; ++repeat)
+            ASSERT_TRUE(Build(shipped, kDepthVariant).success);
+        ASSERT_TRUE(Build(shipped, kColorVariant).success);
+    }
+    const auto named = std::ranges::count_if(lines, [](const std::string& line) {
+        return line.find("the export did not ship this program") != std::string::npos;
+    });
+    ASSERT_EQ(named, 1) << "lines: " << lines.size();
+    const std::string& line = *std::ranges::find_if(lines, [](const std::string& line) {
+        return line.find("the export did not ship this program") != std::string::npos;
+    });
+    EXPECT_NE(line.find("'cook_probe' (pass keywords GE_INSTANCED)"), std::string::npos) << line;
+    EXPECT_NE(line.find("name the effect's component in a shipped scene, prefab or script"), std::string::npos) << line;
+}
+
 // --- Web profile -----------------------------------------------------------
 //
 // A browser ingests no SPIR-V, so a cooked variant that only carries SPIR-V is
@@ -698,7 +790,7 @@ bool ReportsAnAbsentToolchainProgram(const std::string& output)
 // path::string() gives bytes that are not its UTF-8 form, or throws.
 constexpr const char8_t* kFolderOutsideAscii = u8"Ordner-ä";
 
-// A cook request whose files all lie under `root`, for a cook that stops before it starts the interpreter.
+// A cook request with scratch files and output under `root` for interpreter tests.
 GameEngine::Tools::WebWgslCookRequest MakeCookRequestUnder(const fs::path& root)
 {
     GameEngine::Tools::WebWgslCookRequest request{};
@@ -727,6 +819,30 @@ TEST(WebWgslCookInterpreter, TheResolvedInterpreterExistsAndRuns)
     std::ofstream(script) << "raise SystemExit(0)\n";
     const ShellProcessResult run = RunProcessCaptured(PathToUtf8(python), {PathToUtf8(script)});
     EXPECT_EQ(run.exitCode, 0) << PathToUtf8(python) << " did not run " << PathToUtf8(script) << ":\n" << run.output;
+}
+
+TEST(WebWgslCookInterpreter, OneInvocationGetsBothSourcesAndReportsARejectedFragment)
+{
+    TempTree dir("ge_cook_shader_pair");
+    auto request = MakeCookRequestUnder(dir.Root);
+    request.DebugName = "pair";
+    request.VertexSource = "vertex";
+    request.FragmentSource = "fragment";
+    request.ShaderCookScript = dir.Root / "reject.py";
+    std::ofstream(request.ShaderCookScript) << R"(from pathlib import Path
+import sys
+vertex, fragment = map(Path, sys.argv[-2:])
+assert vertex.read_text() == "vertex"
+assert fragment.read_text() == "fragment"
+vertex.with_suffix(".wgsl").write_text("accepted")
+sys.exit("rejected " + fragment.name)
+)";
+
+    std::string error;
+    EXPECT_FALSE(GameEngine::Tools::CookWebWgslIntoPackage(request, error));
+    EXPECT_NE(error.find("rejected pair_fs.frag"), std::string::npos) << error;
+    EXPECT_TRUE(fs::exists(request.ScratchDir / "pair_vs.wgsl"));
+    EXPECT_FALSE(fs::exists(request.PackagePath));
 }
 
 // Without an interpreter the cook stops before it starts anything, and its error states the fix.
@@ -859,7 +975,7 @@ TEST_F(WebMaterialVariantCook, CompatVariantsTranslateToWgslAndServeWithoutAComp
             // carry it.
             ShaderPackage pkg{};
             std::string loadError;
-            ASSERT_TRUE(LoadShaderPkg(served.generatedShaderPkgPath, ShaderSourceKind::Wgsl, pkg,
+            ASSERT_TRUE(LoadShaderPkg(served.generatedShaderPkgPath.string(), ShaderSourceKind::Wgsl, pkg,
                                       &loadError))
                 << loadError;
             ASSERT_EQ(pkg.wgslStages.count("vs"), 1u);
@@ -1065,10 +1181,8 @@ TEST_F(MaterialVariantCook, FogMaterialCookHitsEditorStagedModuleRoot)
 // root makes intern hash the same file. Extra IncludeDirs (the editor's
 // asset root) must not fork the key either — that is the cook vs runtime
 // include-root shape.
-// Extraction registers each emitter's material from BuildParticleRenderMaterialDocument; the
-// variant cook cooks ParticleRenderMaterialShapes. An emitter's own values, textures and source
-// material change no program, so the cooked shape with its lighting, layout and maps serves it on a
-// runtime with no shader compiler.
+// The variant cook cooks ParticleRenderMaterialShapes; an emitter's own values, textures and source material change
+// no program, so a cooked shape serves each emitter's material on a runtime with no shader compiler.
 TEST_F(MaterialVariantCook, ParticleShapeServesAnEmittersOwnMaterial)
 {
     TempTree dir("ge_variant_cook_particles");
@@ -1079,16 +1193,17 @@ TEST_F(MaterialVariantCook, ParticleShapeServesAnEmittersOwnMaterial)
     fs::create_directories(materialPath.parent_path());
 
     Components::ParticleRenderer renderer;
-    renderer.Lighting = Components::ParticleLightingMode::SixWay;
-    renderer.SixWayLayout = Components::ParticleSixWayLayout::TopLeftRightBottomBackFront;
-    renderer.SixWayMapA.Set(GUID::Generate());
-    renderer.SixWayMapB.Set(GUID::Generate());
-    renderer.Texture.Set(GUID::Generate());
-    renderer.Columns = 4;
-    renderer.Rows = 4;
+    renderer.Lighting = Components::ParticleLightingMode::Lit;
     renderer.EmissionIntensity = 3.0f;
+    Particles::ParticleSheet sheet;
+    sheet.Packing = Particles::ParticleSheetPacking::TopLeftRightBottomBackFront;
+    sheet.LightMapA = GUID::Generate();
+    sheet.LightMapB = GUID::Generate();
+    sheet.Color = GUID::Generate();
+    sheet.Columns = 4;
+    sheet.Rows = 4;
     const MaterialDocument source = GPUFogParticles::CreateLargeFogMaterial();
-    const MaterialDocument emitterMaterial = Particles::BuildParticleRenderMaterialDocument(renderer, &source);
+    const MaterialDocument emitterMaterial = Particles::BuildParticleRenderMaterialDocument(renderer, &sheet, &source);
 
     // Every shape the cook writes compiles.
     const std::vector<MaterialDocument> shapes = Particles::ParticleRenderMaterialShapes();
@@ -1212,7 +1327,7 @@ TEST_F(MaterialVariantCook, UnlitParticlesReadTheViewsExposure)
     Components::ParticleRenderer unlit;
     unlit.Lighting = Components::ParticleLightingMode::Unlit;
     const MaterialBuildResult unlitProgram =
-        BuildMaterialToShaderPackage(Particles::BuildParticleRenderMaterialDocument(unlit, nullptr), materialPath,
+        BuildMaterialToShaderPackage(Particles::BuildParticleRenderMaterialDocument(unlit, nullptr, nullptr), materialPath,
                                      "unlit particles", context, ShaderSourceKind::SpirV, kColorVariant,
                                      VertexAttributeFlags::StandardMesh);
     ASSERT_TRUE(unlitProgram.success) << (unlitProgram.errors.empty() ? std::string{} : unlitProgram.errors.front());
@@ -1233,7 +1348,7 @@ TEST_F(MaterialVariantCook, UnlitParticlesReadTheViewsExposure)
     Components::ParticleRenderer lit;
     lit.Lighting = Components::ParticleLightingMode::Lit;
     const MaterialBuildResult litProgram =
-        BuildMaterialToShaderPackage(Particles::BuildParticleRenderMaterialDocument(lit, nullptr), materialPath,
+        BuildMaterialToShaderPackage(Particles::BuildParticleRenderMaterialDocument(lit, nullptr, nullptr), materialPath,
                                      "lit particles", context, ShaderSourceKind::SpirV, kColorVariant,
                                      VertexAttributeFlags::StandardMesh);
     ASSERT_TRUE(litProgram.success) << (litProgram.errors.empty() ? std::string{} : litProgram.errors.front());
@@ -1259,7 +1374,7 @@ TEST_F(MaterialVariantCook, ParticlesWithoutATextureFetchNoSheet)
     const auto fragmentSamples = [&](const Components::ParticleRenderer& renderer, const char* name)
     {
         const MaterialBuildResult program =
-            BuildMaterialToShaderPackage(Particles::BuildParticleRenderMaterialDocument(renderer, nullptr), materialPath,
+            BuildMaterialToShaderPackage(Particles::BuildParticleRenderMaterialDocument(renderer, nullptr, nullptr), materialPath,
                                          name, context, ShaderSourceKind::SpirV, kColorVariant,
                                          VertexAttributeFlags::StandardMesh);
         EXPECT_TRUE(program.success) << (program.errors.empty() ? std::string{} : program.errors.front());

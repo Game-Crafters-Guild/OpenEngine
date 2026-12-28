@@ -61,7 +61,7 @@ void RunUpdate(IDevice& device, CBTInstance& instance, uint32_t frameIndex)
     device.WaitForIdle();
 }
 
-// An unsignaled host event keeps a real update pending independently of GPU speed.
+// A Vulkan host event or Metal timeline semaphore keeps a real update pending independently of GPU speed.
 // The bounded host release also makes a mistakenly restored device drain fail its
 // counter assertion instead of hanging the suite.
 class PendingUpdate
@@ -76,31 +76,54 @@ class PendingUpdate
             m_ReleaseThread.request_stop();
             m_ReleaseThread.join();
         }
-        if (m_Event != VK_NULL_HANDLE)
-        {
+        else if (m_Event != VK_NULL_HANDLE || m_Gate.IsValid())
             Release();
+        if (m_Token.IsValid())
             m_Device.WaitGpuSyncToken(m_Token);
+        if (m_Event != VK_NULL_HANDLE)
             vkDestroyEvent(NativeDevice(), m_Event, nullptr);
-        }
+        if (m_Gate.IsValid())
+            m_Device.DestroySemaphore(m_Gate);
     }
 
     bool Submit(CBTInstance& instance, uint32_t frameIndex)
     {
-        VkEventCreateInfo info{};
-        info.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO;
-        if (vkCreateEvent(NativeDevice(), &info, nullptr, &m_Event) != VK_SUCCESS)
+        if (m_Device.GetAPI() == GraphicsAPI::Vulkan)
+        {
+            VkEventCreateInfo info{};
+            info.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO;
+            if (vkCreateEvent(NativeDevice(), &info, nullptr, &m_Event) != VK_SUCCESS)
+                return false;
+        }
+        else if (m_Device.GetAPI() == GraphicsAPI::Metal)
+        {
+            m_Gate = m_Device.CreateTimelineSemaphore(0);
+            if (!m_Gate.IsValid())
+                return false;
+        }
+        else
             return false;
+
         m_Commands = m_Device.CreateCommandList(IDevice::QueueType::Graphics);
         if (!m_Commands)
             return false;
         m_Commands->Begin();
-        const auto native = static_cast<VulkanCommandList&>(*m_Commands).GetVkCommandBuffer();
-        vkCmdWaitEvents(native, 1, &m_Event, VK_PIPELINE_STAGE_HOST_BIT,
-                        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, nullptr, 0, nullptr, 0, nullptr);
+        if (m_Event != VK_NULL_HANDLE)
+        {
+            const auto native = static_cast<VulkanCommandList&>(*m_Commands).GetVkCommandBuffer();
+            vkCmdWaitEvents(native, 1, &m_Event, VK_PIPELINE_STAGE_HOST_BIT,
+                            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, nullptr, 0, nullptr, 0, nullptr);
+        }
         instance.RecordUpdate(*m_Commands, CBTInertClassify(), CBTIdentityFrameParams(), frameIndex);
         instance.RecordReadback(*m_Commands);
         m_Commands->End();
-        m_Device.ExecuteCommandLists({m_Commands.get()});
+        if (m_Gate.IsValid())
+        {
+            if (!m_Device.QueueSubmit(IDevice::QueueType::Graphics, {m_Commands.get()}, {{m_Gate, 1}}, {}))
+                return false;
+        }
+        else
+            m_Device.ExecuteCommandLists({m_Commands.get()});
         m_Token = m_Device.LastGraphicsSubmissionToken();
         return m_Token.IsValid();
     }
@@ -115,7 +138,18 @@ class PendingUpdate
   private:
     VkDevice NativeDevice() const { return static_cast<VulkanDevice&>(m_Device).GetVkDevice(); }
 
-    void Release() { EXPECT_EQ(vkSetEvent(NativeDevice(), m_Event), VK_SUCCESS); }
+    void Release()
+    {
+        if (m_Gate.IsValid())
+        {
+            // The graphics queue is blocked on this wait. Signal from the independent compute queue.
+            EXPECT_TRUE(m_Device.QueueSubmit(IDevice::QueueType::Compute, {}, {}, {{m_Gate, 1}}));
+        }
+        else
+        {
+            EXPECT_EQ(vkSetEvent(NativeDevice(), m_Event), VK_SUCCESS);
+        }
+    }
 
     void ReleaseWhenDue(std::stop_token stop)
     {
@@ -131,6 +165,7 @@ class PendingUpdate
 
     IDevice& m_Device;
     VkEvent m_Event = VK_NULL_HANDLE;
+    SemaphoreHandle m_Gate{};
     std::unique_ptr<CommandList> m_Commands;
     IDevice::GpuSyncToken m_Token;
     std::jthread m_ReleaseThread;
@@ -170,8 +205,7 @@ std::vector<uint32_t> ReadIdentityIndices(IDevice& device, CBTInstance& instance
 
 uint32_t ReadSumTreeRoot(CBTInstance& instance)
 {
-    const uint32_t rootWord = CBTSumTreeHeapBase(kDefaultBisectorPoolSize);
-    return instance.DebugReadWords(CBTBinding::SumTree, 1u, rootWord).front();
+    return instance.DebugReadWords(CBTBinding::SumTree, 1u).front();
 }
 
 uint64_t ReadHeapId(const std::vector<uint32_t>& words, uint32_t slot)

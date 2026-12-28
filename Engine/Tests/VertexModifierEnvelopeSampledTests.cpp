@@ -25,7 +25,7 @@
 #include "Rendering/Materials/Shader/ShaderCompileService.h"
 #include "Rendering/Materials/Shader/ShaderPropertyTable.h"
 
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 #include <gtest/gtest.h>
 
@@ -160,7 +160,7 @@ SampledBound SampleEzTreeWind(const std::string& modifierText)
         out.SkipReason = "no shader compiler in this build";
         return out;
     }
-    std::unique_ptr<IDevice> device = CreateVulkanDeviceFast();
+    std::unique_ptr<IDevice> device = MakeHeadlessDevice();
     if (!device)
     {
         out.SkipReason = "no Vulkan device available";
@@ -170,6 +170,7 @@ SampledBound SampleEzTreeWind(const std::string& modifierText)
     ShaderProgramCompileRequest req{};
     req.debugName = "EzTreeWindSampledBound";
     req.baseDirectory = kRepoRoot / "Packages" / "eztree" / "Assets" / "Shaders";
+    req.includeDirs = {kRepoRoot / "Engine/Modules/Rendering/Shaders"};
     req.cacheRoot = fs::temp_directory_path() / "ge_modifier_envelope_sampled_cache";
     ShaderStageCompileSpec cs{};
     cs.stage = "cs";

@@ -7,6 +7,7 @@
 
 #include "Terrain/Planet/PlanetSculptStrokeCommand.h"
 #include "UndoRedo/UndoRedoService.h"
+#include "UndoStepAt.h"
 
 #include "PageStreaming/Height/HeightPageLayer.h"
 #include "PageStreaming/PageStore/PageStoreFormat.h"
@@ -92,7 +93,7 @@ protected:
             return false;
         std::vector<HeightPageLayerPage> after = svc.CopyPlanetSculptPages(kPlanet, before);
         undo.CommitAlreadyApplied(
-            std::make_unique<PlanetSculptStrokeCommand>(&svc, kPlanet, std::move(before), std::move(after)));
+            std::make_unique<PlanetSculptStrokeCommand>(&svc, nullptr, kPlanet, std::move(before), std::move(after)));
         return true;
     }
 
@@ -117,7 +118,7 @@ TEST_F(PlanetSculptStrokeCommandTests, StrokeUndoRedoRestoresTheComposedPagesByt
         const std::size_t entries = undo.GetUndoCount();
         ASSERT_TRUE(Stroke(undo, {{0.0f, 1.0f, 0.0f}, {0.05f, 1.0f, 0.0f}, {0.1f, 1.0f, 0.05f}}, radius, -1.5f));
         EXPECT_EQ(undo.GetUndoCount(), entries + 1u) << "one stroke of three dabs is one undo entry";
-        EXPECT_STREQ(undo.GetUndoNameAt(undo.GetUndoCount() - 1), "Planet Sculpt Stroke");
+        EXPECT_STREQ(NewestUndoStep(undo).GetName(), "Planet Sculpt Stroke");
         const ComposedPages after = Compose(svc, m_FaceSamples);
         ASSERT_NE(after, before) << "the stroke changes the layer";
 
@@ -128,6 +129,41 @@ TEST_F(PlanetSculptStrokeCommandTests, StrokeUndoRedoRestoresTheComposedPagesByt
         undo.Undo();
     }
     EXPECT_EQ(Compose(svc, m_FaceSamples), pre);
+}
+
+// Do adds the stroke to the sculpt as it is now, not to the one the brush wrote: the pages equal those of the same
+// strokes made with the brush, and undo gives back the sculpt from before Do.
+TEST_F(PlanetSculptStrokeCommandTests, DoAddsTheStrokeToTheSculptAsItIsNow)
+{
+    TerrainService& svc = TerrainService::Get();
+    const std::initializer_list<Mathematics::Vector3> centers = {{0.0f, 1.0f, 0.0f}, {0.1f, 1.0f, 0.05f}};
+    for (const float32 radius : {kSmallBrush, kLargeBrush})
+    {
+        svc.ResetPlanetSculpt();
+        UndoRedoService undo;
+        ASSERT_TRUE(Stroke(undo, {{0.05f, 1.0f, 0.0f}}, radius, 2.0f));
+        const ComposedPages under = Compose(svc, m_FaceSamples);
+        ASSERT_TRUE(Stroke(undo, centers, radius, -1.5f));
+        const ComposedPages both = Compose(svc, m_FaceSamples);
+
+        svc.ResetPlanetSculpt();
+        svc.BeginPlanetSculptStroke(kPlanet, m_FaceSamples);
+        for (const Mathematics::Vector3& center : centers)
+            svc.ApplyPlanetSculptDab(kPlanet, m_FaceSamples, PlanetSculptDab(center, radius, -1.5f));
+        std::vector<HeightPageLayerPage> before = svc.TakePlanetSculptStroke(kPlanet);
+        std::vector<HeightPageLayerPage> after = svc.CopyPlanetSculptPages(kPlanet, before);
+        auto stroke = std::make_unique<PlanetSculptStrokeCommand>(&svc, nullptr, kPlanet, std::move(before), std::move(after));
+
+        svc.ResetPlanetSculpt();
+        UndoRedoService now;
+        ASSERT_TRUE(Stroke(now, {{0.05f, 1.0f, 0.0f}}, radius, 2.0f));
+        now.Execute(std::move(stroke));
+        EXPECT_EQ(Compose(svc, m_FaceSamples), both) << "radius " << radius;
+        now.Undo();
+        EXPECT_EQ(Compose(svc, m_FaceSamples), under) << "undo at radius " << radius;
+        now.Redo();
+        EXPECT_EQ(Compose(svc, m_FaceSamples), both) << "redo at radius " << radius;
+    }
 }
 
 // Undo and redo each give the layer a new version and name the faces they change, so the height
@@ -182,7 +218,7 @@ TEST_F(PlanetSculptStrokeCommandTests, EstimateMemoryBytesTracksCapturedPagesAnd
         svc.ApplyPlanetSculptDab(kPlanet, m_FaceSamples, PlanetSculptDab({0.0f, 1.0f, 0.0f}, kSmallBrush, amplitude));
         std::vector<HeightPageLayerPage> before = svc.TakePlanetSculptStroke(kPlanet);
         std::vector<HeightPageLayerPage> after = svc.CopyPlanetSculptPages(kPlanet, before);
-        return PlanetSculptStrokeCommand(&svc, kPlanet, std::move(before), std::move(after));
+        return PlanetSculptStrokeCommand(&svc, nullptr, kPlanet, std::move(before), std::move(after));
     };
 
     const PlanetSculptStrokeCommand firstStroke = captureStroke(2.0f);
@@ -202,7 +238,7 @@ TEST_F(PlanetSculptStrokeCommandTests, EstimateMemoryBytesTracksCapturedPagesAnd
     const UndoRedoService::NodeId thirdId = budgetedUndo.GetCurrentNodeId();
 
     ASSERT_EQ(budgetedUndo.GetUndoCount(), 1u);
-    EXPECT_EQ(budgetedUndo.GetUndoEntryIdAt(0), thirdId);
+    EXPECT_EQ(budgetedUndo.GetUndoPath().at(0), thirdId);
     EXPECT_EQ(budgetedUndo.FindHistoryNode(firstId), nullptr);
     EXPECT_EQ(budgetedUndo.FindHistoryNode(secondId), nullptr);
 }

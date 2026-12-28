@@ -1,0 +1,38 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "Includes/water_light.glsl"
+
+// Evaluates the share of the sun's and the sky's light that reaches a point under water (water_light.glsl) for each
+// case the test gives, one case per ten rows.
+layout(local_size_x = 1) in;
+layout(std430, set = 0, binding = 0) writeonly buffer WaterLightProbeResult
+{
+    vec4 results[]; // per case: rgb = the sun's share, a = the water above; rgb = the sky's share
+};
+layout(std430, set = 0, binding = 1) readonly buffer WaterLightProbeInput
+{
+    // Per case: rgb = the attenuation, a = the surface's world Y; xyz = the point, w = the height of the direction
+    // toward the light; the four lower and the four upper corners of the dry boxes.
+    vec4 rows[];
+};
+
+void main()
+{
+    for (int i = 0; i < results.length() / 2; ++i)
+    {
+        int row = i * 10;
+        vec4 water = rows[row];
+        vec4 point = rows[row + 1];
+        vec4 dryMin[GE_WATER_LIGHT_DRY_BOXES];
+        vec4 dryMax[GE_WATER_LIGHT_DRY_BOXES];
+        for (int box = 0; box < GE_WATER_LIGHT_DRY_BOXES; ++box)
+        {
+            dryMin[box] = rows[row + 2 + box];
+            dryMax[box] = rows[row + 6 + box];
+        }
+        GE_WaterLight light = GE_WaterLight(water.rgb, GE_WaterDepthAbove(point.xyz, water.a, dryMin, dryMax));
+        results[i * 2] = vec4(GE_WaterSunShare(light, point.w), light.depth);
+        results[i * 2 + 1] = vec4(GE_WaterSkyShare(light), 0.0);
+    }
+}

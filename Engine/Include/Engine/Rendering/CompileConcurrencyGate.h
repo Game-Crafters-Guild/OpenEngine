@@ -15,25 +15,31 @@
 // deliberately does NOT block a worker to enforce the cap (that would convert
 // compile oversubscription into worker-pool occupancy by sleepers and starve
 // extraction of worker lanes). Instead it admits up to `cap` tasks to the pool
-// and holds the remainder in a CPU-side pending queue, draining it as running
+// and holds the remainder in CPU-side pending queues, draining them as running
 // tasks finish. No worker ever sleeps waiting for a slot, and the submitting
 // (main) thread never blocks — Submit returns immediately whether the task ran
 // now or was queued.
 //
+// A freed slot goes to the oldest waiting Normal shader compile, then to the oldest waiting Normal
+// pipeline build, then to Background work. A compile comes before its own pipeline's build, and a
+// waiting build is passed over at most kMaxBuildPassOvers times in a row. Background work never takes
+// the last free slot, so Normal work that comes later starts at once. A gate of one slot is the exception.
+//
 // Owned by MaterialSystem; every MaterialSystem::SubmitTrackedPrewarm call
 // routes through it. That covers the cold-load background shaderc work — variant
-// prewarm, base compile, and the publish-gate variant-miss warm-up. It does NOT
-// cover MaterialCompiler::RequestCompile (the editor material-inspector preview
-// build), which compiles straight through BuildMaterialToShaderPackage by
-// design: that path is user-paced and low-volume, not a cold-load burst.
+// prewarm, base compile, and the publish-gate variant-miss warm-up — and the device's
+// Load pipeline builds. It does NOT cover MaterialCompiler::RequestCompile (the editor
+// material-inspector preview build), which compiles straight through
+// BuildMaterialToShaderPackage by design: that path is user-paced and low-volume,
+// not a cold-load burst.
 
 #include "JobSystem/TaskTypes.h"
 
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <mutex>
+#include <vector>
 
 namespace GameEngine
 {
@@ -45,6 +51,13 @@ namespace Engine::Renderer
 // stay free for the frame's fork-join. A workerCount of 0 (no pool) skips the pool bound.
 uint32_t ComputeShaderCompileConcurrencyCap(size_t workerCount);
 
+// What a gated task does. A shader compile comes before the pipeline build that uses its result.
+enum class CompileGateWork : uint8_t
+{
+    ShaderCompile,
+    PipelineBuild,
+};
+
 class CompileConcurrencyGate
 {
   public:
@@ -52,20 +65,22 @@ class CompileConcurrencyGate
     // gate keeps it for queued work, so bulk warm-up stays on the Background lane when it is dispatched.
     using DispatchFn = std::function<void(std::function<void()>, JobSystem::JobPriority)>;
 
-    CompileConcurrencyGate(uint32_t cap, DispatchFn dispatch)
-        : m_Cap(cap == 0 ? 1 : cap), m_Dispatch(std::move(dispatch))
-    {
-    }
+    // The most waiting shader compiles that the gate admits in a row while a pipeline build waits.
+    // While both kinds wait, builds get at least 1 of every kMaxBuildPassOvers + 1 freed slots.
+    static constexpr uint32_t kMaxBuildPassOvers = 8;
+
+    // Reserves the slot table for `cap` running tasks and storage for the pending queues.
+    CompileConcurrencyGate(uint32_t cap, DispatchFn dispatch);
 
     // Admit `work` if fewer than `cap` tasks are running, else hold it in the
-    // pending queue for its lane. Admitted work is dispatched via the injected
-    // executor and, on completion, frees its slot and pumps the next pending
-    // task (Normal lane first, as the pool). Awaited work has a waiting thread: it takes
+    // pending queue for its lane and kind. Admitted work is dispatched via the injected
+    // executor and, on completion, frees its slot and admits the next pending
+    // task in the order above. Awaited work has a waiting thread: it takes
     // no slot and goes to the executor at once. Never runs `work` inline on the calling
     // thread. If the dispatch executor throws while admitting (task-envelope
-    // allocation failure), the reserved slot is released, any concurrently
+    // allocation failure), `work` is destroyed, the reserved slot is released, any concurrently
     // stranded pending job is pumped, and the exception propagates.
-    void Submit(std::function<void()> work, JobSystem::JobPriority priority);
+    void Submit(std::function<void()> work, JobSystem::JobPriority priority, CompileGateWork kind);
 
     // Shutdown: destroys every queued task unrun, outside the lock, so its guards release their
     // accounting. A later Submit destroys its work unrun. Running tasks finish and admit nothing.
@@ -76,7 +91,7 @@ class CompileConcurrencyGate
     uint32_t Running() const
     {
         std::lock_guard lock(m_Mutex);
-        return m_Running;
+        return m_Cap - static_cast<uint32_t>(m_FreeSlots.size());
     }
     // Peak concurrent running count observed — the invariant the stress test
     // asserts (never exceeds Cap()).
@@ -88,28 +103,52 @@ class CompileConcurrencyGate
     size_t PendingCount() const
     {
         std::lock_guard lock(m_Mutex);
-        return m_PendingBackground.size() + m_PendingNormal.size();
+        return m_PendingCompiles.Size() + m_PendingBuilds.Size() + m_PendingBackground.Size();
     }
 
   private:
-    // Wrap `work` so its completion releases the slot and pumps the queue, then
-    // hand it to the dispatch executor. May throw if the executor throws.
-    void DispatchTracked(std::function<void()> work, JobSystem::JobPriority priority);
-    // Called from a dispatched task's completion: release one slot and promote
-    // the next pending job (if any). noexcept — runs from a destructor context.
-    void OnJobFinished() noexcept;
+    // First in, first out. A drained queue keeps its storage; a push into full storage first
+    // moves the waiting tasks to the front, and grows the storage only when every element waits.
+    struct PendingQueue
+    {
+        std::vector<std::function<void()>> Tasks; // [Head, size) wait, oldest first
+        size_t Head = 0;
+
+        bool Empty() const { return Head == Tasks.size(); }
+        size_t Size() const { return Tasks.size() - Head; }
+        void Push(std::function<void()> work);
+        std::function<void()> Pop();
+    };
+
+    // Under m_Mutex: whether Background work may take one of `freeSlots` slots and leave one to later Normal work.
+    // A gate of one slot has none to leave.
+    bool AdmitsBackgroundLocked(size_t freeSlots) const { return freeSlots > (m_Cap > 1 ? 1u : 0u); }
+    // Under m_Mutex: moves the next pending task into `next` in the gate's order. False when none may run.
+    bool PopNextLocked(std::function<void()>& next, JobSystem::JobPriority& priority);
+    // Hand the task in `slot` to the dispatch executor. May throw if the executor throws.
+    void DispatchSlot(uint32_t slot, JobSystem::JobPriority priority);
+    // The pool runs this for an admitted task: runs the task in `slot`, then OnJobFinished.
+    void RunSlot(uint32_t slot);
+    // Called when the task of `slot` finished: admit the next pending task into
+    // `slot`, or free it. noexcept — runs from a destructor context.
+    void OnJobFinished(uint32_t slot) noexcept;
 
     const uint32_t m_Cap;
     DispatchFn m_Dispatch;
+    // One entry per slot: the admitted task until its pool job takes it. Only the slot's owner
+    // touches an entry, so it is read and written outside the lock.
+    std::vector<std::function<void()>> m_RunningWork;
 
     mutable std::mutex m_Mutex;
-    uint32_t m_Running = 0;
+    std::vector<uint32_t> m_FreeSlots; // capacity m_Cap
     uint32_t m_HighWater = 0;
-    // Two lanes in the pool's order: Normal holds the compiles and pipeline builds a load or a
-    // frame waits on, Background holds bulk project warm-up. OnJobFinished drains Normal first,
-    // so a slot does not go to Background work while Normal work waits in the gate.
-    std::deque<std::function<void()>> m_PendingBackground;
-    std::deque<std::function<void()>> m_PendingNormal;
+    // Normal shader compiles, Normal pipeline builds, and Background work (the bulk project
+    // warm-up, admitted last as in the pool).
+    PendingQueue m_PendingCompiles;
+    PendingQueue m_PendingBuilds;
+    PendingQueue m_PendingBackground;
+    // Compiles admitted in a row while a build waits; 0 after a build is admitted.
+    uint32_t m_BuildPassOvers = 0;
     // Set by Close: Submit destroys its work instead of queueing or admitting it.
     bool m_Closed = false;
 };

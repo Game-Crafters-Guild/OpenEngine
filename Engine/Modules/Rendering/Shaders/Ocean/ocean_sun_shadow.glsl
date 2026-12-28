@@ -5,9 +5,15 @@
 // declares the ShadowData prefix block (shadowVP[4], shadowSplits, shadowParams)
 // and `shadowMap` as a sampler2DArrayShadow. Reverse-Z: the receiver bias in
 // shadowParams.x is added to the NDC depth, and the comparison is GreaterOrEqual.
-float OceanSunVisibility(vec3 world)
+#include "Includes/shadow_cascade_blend.glsl"
+
+// `linearDepth` is the view depth of `world` (world units). The cascade is the one that view depth selects
+// (GE_ShadowCascadeAtDepth). A point outside its box (outside the view, or behind the depth buffer) reads the next
+// cascade whose box holds it. A point in no box is lit.
+float OceanSunVisibility(vec3 world, float linearDepth)
 {
-    for (int c = 0; c < clamp(int(shadowParams.z), 0, 4); ++c)
+    int count = clamp(int(shadowParams.z), 0, 4);
+    for (int c = max(GE_ShadowCascadeAtDepth(linearDepth, shadowSplits, count), 0); c < count; ++c)
     {
         vec4 clip = shadowVP[c] * vec4(world, 1);
         vec3 ndc = clip.xyz / max(abs(clip.w), 1e-6);

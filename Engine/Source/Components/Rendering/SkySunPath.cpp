@@ -81,8 +81,10 @@ float PhysicalSunIlluminanceLux(const SkyEnvironment& sky, float sunElevationDeg
 {
     const ColorLinear sunTint = SampleSkyColorKeyframeCurve(hours, sky.DayKeyTimesHours, sky.SunTintKeys);
 
-    const ColorLinear ground = Rendering::EvaluateGroundLevelSunColor(Rendering::ScatteringAtmosphere(), sunTint,
-                                                                      std::sin(sunElevationDegrees * kDegreesToRadians));
+    const Rendering::AtmosphereParametersGPU atmo = Rendering::ScatteringAtmosphere(
+        Rendering::ResolveSkyAerosol(sky.AerosolPreset, sky.AerosolOpticalDepth));
+    const ColorLinear ground =
+        Rendering::EvaluateGroundLevelSunColor(atmo, sunTint, std::sin(sunElevationDegrees * kDegreesToRadians));
     return sunLux * ColorUtils::LinearRec709Luminance(ground);
 }
 
@@ -95,7 +97,10 @@ float DrivenMoonBlend(const SkyEnvironment& sky, float sunElevationDegrees)
 
 float MoonHighestElevationDegrees(const SkyEnvironment& sky)
 {
-    return Rendering::SolarNoonElevationDegrees(PathAngles(sky));
+    // The moon's daily circle is the sun's path with the moon's declination.
+    Rendering::SolarPathAngles moonCircle = PathAngles(sky);
+    moonCircle.DeclinationRadians = Rendering::MoonDeclinationRadians(moonCircle, SkySunDrive::SanitisedMoonArcPosition(sky.MoonArcPosition));
+    return Rendering::SolarNoonElevationDegrees(moonCircle);
 }
 
 float FullNightMoonLux(const SkyEnvironment& sky)
@@ -114,9 +119,18 @@ float DrivenSunShareLux(const SkyEnvironment& sky, float sunElevationDegrees, fl
     // by the blend times the moon's scale (SkyEnvironmentSystem's drive, an energy blend), so the
     // sun's share is its own term alone.
     const float moonBlend = DrivenMoonBlend(sky, sunElevationDegrees);
-    const float sunLux = sky.SunIlluminanceSource == SkySunIlluminanceSource::Curve
-                             ? SkySunDrive::CurveIlluminanceLux(sky.SunIlluminanceCurve, hours)
-                             : PhysicalSunIlluminanceLux(sky, sunElevationDegrees, lightLux, hours);
+    float sunLux = 0.0f;
+    if (sky.SunIlluminanceSource == SkySunIlluminanceSource::Curve)
+    {
+        const ColorLinear sunTint = SampleSkyColorKeyframeCurve(hours, sky.DayKeyTimesHours, sky.SunTintKeys);
+        const float sunUpDot = std::sin(sunElevationDegrees * kDegreesToRadians);
+        sunLux = SkySunDrive::CurveIlluminanceLux(sky.SunIlluminanceCurve, hours) *
+                 SkySunDrive::CurveAerosolAttenuation(sky, sunTint, sunUpDot);
+    }
+    else
+    {
+        sunLux = PhysicalSunIlluminanceLux(sky, sunElevationDegrees, lightLux, hours);
+    }
     return (1.0f - moonBlend) * sunLux;
 }
 

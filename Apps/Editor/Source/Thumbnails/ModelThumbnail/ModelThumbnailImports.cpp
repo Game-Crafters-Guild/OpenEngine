@@ -4,14 +4,17 @@
 #include "Thumbnails/ModelThumbnail/ModelThumbnailHandler.h"
 
 #include "Assets/AssetManager.h"
+#include "Assets/AssetRegistry.h"
 #include "Assets/ModelAsset.h"
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
 
 namespace GameEngine
 {
 
+// GE_THUMBNAIL_CACHE_IMPORTS_BEGIN
 std::shared_ptr<ModelAsset> ModelThumbnailHandler::AcquireSlotModel(Slot& slot, const GUID& guid)
 {
     if (!slot.modelImport.valid())
@@ -41,7 +44,26 @@ bool ModelThumbnailHandler::IsSlotModelImporting(const Slot& slot)
            slot.modelImport.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
 }
 
-// GE_THUMBNAIL_CACHE_IMPORTS_BEGIN
+void ModelThumbnailHandler::RetryFailedImports(std::span<const GUID> changedFiles)
+{
+    const AssetRegistry& registry = m_AssetManager->GetRegistry();
+    for (auto& [windowId, ws] : m_Windows)
+    {
+        for (Slot& slot : ws.slots)
+        {
+            const bool importFailed =
+                slot.modelImport.valid() && !IsSlotModelImporting(slot) && !slot.modelImport.get();
+            if (!importFailed)
+                continue;
+            const GUID file = registry.ResolveRecordGuid(slot.guid);
+            if (std::ranges::find(changedFiles, file) == changedFiles.end())
+                continue;
+            slot.modelImport = {};
+            EnqueuePending(ws, slot.guid, slot.listStaticThumb);
+        }
+    }
+}
+
 bool ModelThumbnailHandler::ReleaseSlotModel(Slot& slot)
 {
     return ReleaseModelImport(slot.guid, slot.modelImport);

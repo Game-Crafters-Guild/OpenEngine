@@ -4,7 +4,7 @@
 #include "Editor/Assets/ElementThumbnails.h"
 #include "EditorContextMenu/EditorContextMenu.h"
 #include "EditorPanelIds.h"
-#include "Panels/AssetViewPanel.h"
+#include "Panels/AssetView/AssetViewPanel.h"
 #include "Thumbnails/IThumbnailProvider.h"
 #include "UI/UIElement.h"
 

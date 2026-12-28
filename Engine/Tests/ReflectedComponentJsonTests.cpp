@@ -203,8 +203,9 @@ TEST(ReflectedComponentJson, OpaqueFieldSelfDescribes)
         for (const ECS::FieldInfo& f : fields)
         {
             // Opaque == no element size and no resolved struct-array layout. String has element
-            // size 1 and resolved struct arrays emit JSON arrays of objects.
-            if (ECS::FieldElementSize(f.Type) != 0)
+            // size 1 and resolved struct arrays emit JSON arrays of objects. A Text field has no element
+            // size either and dumps as its text.
+            if (ECS::FieldElementSize(f.Type) != 0 || f.Type == ECS::FieldTypeId::Text)
                 continue;
             ECS::StructArrayLayout structLayout;
             if (ECS::ComponentFieldRegistry::ResolveStructArray(f, structLayout))

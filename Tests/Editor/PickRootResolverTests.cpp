@@ -7,6 +7,7 @@
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
 #include "Editor/Entities/EditorComponentTraits.h"
+#include "Engine/Rendering/PrimitiveGenerator.h"
 #include "Scene/SceneRaycast.h"
 
 #include <gtest/gtest.h>
@@ -44,6 +45,16 @@ protected:
         World.AddComponentImmediate(entity, Components::MeshRenderer{});
         if (generated)
             World.AddComponentImmediate(entity, Components::RuntimeOnlyEntity{});
+        return entity;
+    }
+
+    ECS::EntityHandle CreateShape(const GUID& shape, ECS::EntityHandle parent)
+    {
+        const auto entity = World.CreateEntity();
+        World.AddComponentImmediate(entity, Components::Parent{parent});
+        Components::MeshRenderer renderer;
+        renderer.modelAssetGuid = Components::ModelRef(shape);
+        World.AddComponentImmediate(entity, renderer);
         return entity;
     }
 
@@ -109,6 +120,20 @@ TEST_F(PickRootResolverTest, RuntimeModelPiecesOutsideAClimbRootKeepTheirOwnCand
     std::vector<ECS::EntityHandle> candidates;
     BuildPickCandidates(World, hits, false, candidates);
     EXPECT_EQ(candidates, (std::vector<ECS::EntityHandle>{group, piece}));
+}
+
+// Two shapes that name the same built-in mesh are two objects, unlike two pieces of one model.
+TEST_F(PickRootResolverTest, ABuiltInShapeIsItsOwnRootInAGroupAndUnderTheSameShape)
+{
+    using Engine::Renderer::PrimitiveGenerator;
+    const auto group = World.CreateEntity();
+    const auto sphere = CreateShape(PrimitiveGenerator::SphereGuid(), group);
+    CreateShape(PrimitiveGenerator::SphereGuid(), group);
+    EXPECT_EQ(ResolvePickRoot(World, sphere), sphere);
+
+    const auto cube = CreateShape(PrimitiveGenerator::CubeGuid(), World.CreateEntity());
+    const auto childCube = CreateShape(PrimitiveGenerator::CubeGuid(), cube);
+    EXPECT_EQ(ResolvePickRoot(World, childCube), childCube);
 }
 
 } // namespace GameEngine::Editor::Picking

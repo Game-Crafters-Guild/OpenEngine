@@ -15,6 +15,9 @@ namespace GameEngine::Components
 /// Child emitters one emitter can spawn into; a stack's spawn rules name them by slot.
 inline constexpr uint32 ParticleMaxSubEmitters = 4u;
 
+/// Entities the processors of one emitter can follow; a stack's processors name them by slot.
+inline constexpr uint32 ParticleMaxTargets = 4u;
+
 enum class ParticleEmitterDimension : uint32
 {
     /// Particles stay on the emitter's XY plane.
@@ -27,6 +30,13 @@ struct ParticleSubEmitter
 {
     // @ge-tooltip The emitter a spawn rule naming this slot spawns its particles in
     ECS::EntityHandle Emitter{};
+};
+
+/// One target slot of a ParticleEmitter3D.
+struct ParticleTarget
+{
+    // @ge-tooltip The entity a processor anchored to this slot follows
+    ECS::EntityHandle Entity{};
 };
 
 /// A particle emitter: when and how fast its simulation runs. What the particles do is the processor
@@ -59,6 +69,8 @@ struct ParticleEmitter3D
     uint32 Seed = 0u;
     // @ge-tooltip Child emitters the stack's spawn rules name by slot
     ParticleSubEmitter SubEmitters[ParticleMaxSubEmitters]{};
+    // @ge-tooltip Entities the stack's processors follow, named by slot: what they pull toward, turn around or end at
+    ParticleTarget Targets[ParticleMaxTargets]{};
 };
 
 /// Most named events a ParticlePlayback holds until the emitter's next update.

@@ -64,7 +64,7 @@ EnvironmentInitResult InitializeWithEnvironment(Audio::AudioOutput configured,
         Logger::Log::Flush();
         EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(result.Lines, kCaptureProbe), 1u)
             << "the log capture is not receiving Info-level engine lines";
-        result.Lines.clear();
+        capture.Clear();
 
         AssetManager assets;
         Audio::AudioSystem audio(assets);
@@ -132,6 +132,20 @@ protected:
         return true;
     }
 
+    // Waits, with no update, until `frames` more frames are mixed; false on timeout.
+    bool WaitForCapturedFrames(std::uint64_t frames) const
+    {
+        const std::uint64_t target = m_CapturedFrames.load(std::memory_order_relaxed) + frames;
+        const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+        while (m_CapturedFrames.load(std::memory_order_relaxed) < target)
+        {
+            if (std::chrono::steady_clock::now() > deadline)
+                return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return true;
+    }
+
     // Declared before m_LogCapture so the sink tears down before the vector it writes into.
     std::vector<std::string> m_LogLines;
     std::optional<GameEngine::TestLog::ScopedEngineLogCapture> m_LogCapture;
@@ -191,6 +205,69 @@ TEST_F(SilentAudioOutputTest, MixesOnTheNullBackendAndTheMeterReadsTheSignal)
 
     EXPECT_TRUE(UpdateUntil([this] { return m_Audio->GetBusMeterLevel(0) > 0.0f; }))
         << "the master meter never saw the mixed signal";
+    m_Audio->Stop(voice);
+}
+
+// Only the mixed signal moves a bus meter: a bus volume change and the start of a voice of a silent
+// clip leave the meters at 0. The tone on the same bus then raises its meter.
+TEST_F(SilentAudioOutputTest, ABusMeterReadsOnlyTheSignalOfItsBus)
+{
+    constexpr Audio::AudioBusId kMasterBus = 0;
+    constexpr Audio::AudioBusId kSfxBus = 2;
+    constexpr std::uint64_t kSilentFrames = 4096;
+    m_Audio->SetBusVolume(kSfxBus, 0.7f);
+    m_Audio->SetBusVolume(kMasterBus, 0.9f);
+    EXPECT_EQ(m_Audio->GetBusMeterLevel(kSfxBus), 0.0f) << "a bus volume change raised the bus meter";
+    EXPECT_EQ(m_Audio->GetBusMeterLevel(kMasterBus), 0.0f) << "a bus volume change raised the master meter";
+
+    auto silentAsset = std::make_shared<AudioAsset>(GUID::Generate(), std::filesystem::path("audio-output-silence.wav"));
+    ASSERT_TRUE(silentAsset->LoadFromData(
+        AudioTestSupport::MakeTestToneWav(AudioTestSupport::kTestToneFrames, /*channelCount=*/1, std::int16_t{0})));
+    Audio::PlayOptions options{};
+    options.loop = true;
+    options.bus = kSfxBus;
+    const Audio::AudioEmitterHandle silentVoice = m_Audio->Play2D(m_Audio->ResolveClip(*silentAsset), options);
+    ASSERT_TRUE(m_Audio->IsPlaying(silentVoice));
+    EXPECT_EQ(m_Audio->GetBusMeterLevel(kSfxBus), 0.0f) << "the start of a silent voice raised the bus meter";
+
+    const std::uint64_t silentUntil = m_CapturedFrames.load(std::memory_order_relaxed) + kSilentFrames;
+    ASSERT_TRUE(UpdateUntil([this, silentUntil] { return m_CapturedFrames.load(std::memory_order_relaxed) > silentUntil; }));
+    EXPECT_EQ(m_Audio->GetBusMeterLevel(kSfxBus), 0.0f) << "the bus meter rose with only silence on its bus";
+    EXPECT_EQ(m_Audio->GetBusMeterLevel(kMasterBus), 0.0f) << "the master meter rose with only silence in the mix";
+
+    const Audio::AudioEmitterHandle toneVoice = m_Audio->Play2D(m_ClipHandle, options);
+    ASSERT_TRUE(toneVoice.IsValid());
+    EXPECT_TRUE(UpdateUntil([this] { return m_Audio->GetBusMeterLevel(kSfxBus) > 0.0f; }))
+        << "the bus meter never saw the tone on its bus";
+}
+
+// A frame of a second or more lets a meter fall all the way, but a sound that still plays at the
+// same peak must keep the meter at that peak: an equal peak holds the meter as a higher one does.
+TEST_F(SilentAudioOutputTest, ASteadySoundKeepsItsMetersUpAcrossLongFrames)
+{
+    constexpr Audio::AudioBusId kMasterBus = 0;
+    constexpr Audio::AudioBusId kSfxBus = 2;
+    constexpr float kLongFrameSeconds = 1.0f;
+    constexpr int kLongFrames = 6;
+    constexpr std::uint64_t kBlockFrames = 512;
+    auto steadyAsset = std::make_shared<AudioAsset>(GUID::Generate(), std::filesystem::path("audio-output-steady.wav"));
+    ASSERT_TRUE(steadyAsset->LoadFromData(
+        AudioTestSupport::MakeTestToneWav(AudioTestSupport::kTestToneFrames, /*channelCount=*/1, std::int16_t{8192})));
+    Audio::PlayOptions options{};
+    options.loop = true;
+    options.bus = kSfxBus;
+    const Audio::AudioEmitterHandle voice = m_Audio->Play2D(m_Audio->ResolveClip(*steadyAsset), options);
+    ASSERT_TRUE(m_Audio->IsPlaying(voice));
+    ASSERT_TRUE(UpdateUntil([this] { return m_Audio->GetBusMeterLevel(kSfxBus) > 0.0f; }));
+
+    for (int frame = 0; frame < kLongFrames; ++frame)
+    {
+        SCOPED_TRACE("long frame " + std::to_string(frame));
+        ASSERT_TRUE(WaitForCapturedFrames(kBlockFrames));
+        m_Audio->Update(kLongFrameSeconds);
+        EXPECT_GT(m_Audio->GetBusMeterLevel(kSfxBus), 0.0f) << "the bus meter fell to 0 while its sound played";
+        EXPECT_GT(m_Audio->GetBusMeterLevel(kMasterBus), 0.0f) << "the master meter fell to 0 while a sound played";
+    }
     m_Audio->Stop(voice);
 }
 

@@ -1,8 +1,12 @@
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
 
+#include "FileSystem/Content/ContentSources.h"
 #include "FileSystem/FileSystem.h"
+#include "FileSystem/SharedFileRead.h"
 #include "Rendering/Common/Utils.h"
 #include "Rendering/Core/Device.h"
+#include "Types/ByteBuffer.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 #include "Rendering/Materials/Shader/ShaderMetaJson.h"
 #include "Rendering/ShaderCache/ShaderMetaBinary.h"
@@ -173,27 +177,24 @@ ShaderPackageReadResult ParseShaderPkgFromBytes(const std::vector<uint8_t>& byte
     return ShaderPackageReadResult::Read;
 }
 
-std::string ResolveShaderPkgPath(const std::string& pathOrName)
+std::filesystem::path ResolveShaderPkgPath(const std::string& pathOrName)
 {
     namespace fs = std::filesystem;
     if (pathOrName.empty())
         return {};
 
-    std::error_code ec;
     fs::path in(pathOrName);
 
     // Absolute paths bypass the resolver entirely.
     if (in.is_absolute())
     {
-        if (fs::exists(in, ec))
-            return in.string();
-        ec.clear();
-
+        if (FileSystem::ContentOrDiskHasFile(in))
+            return in;
         if (in.extension().empty())
         {
             in.replace_extension(".shaderpkg");
-            if (fs::exists(in, ec))
-                return in.string();
+            if (FileSystem::ContentOrDiskHasFile(in))
+                return in;
         }
         return {};
     }
@@ -209,15 +210,12 @@ std::string ResolveShaderPkgPath(const std::string& pathOrName)
     // returns empty: the fallback must not invent new resolution behavior in production.
     if (!Utils::HasShaderPathResolver())
     {
-        if (fs::exists(in, ec))
-            return in.string();
+        if (FileSystem::ContentOrDiskHasFile(in))
+            return in;
         return {};
     }
 
-    const std::string resolved = Utils::ResolveShaderPath(in.string().c_str());
-    if (!resolved.empty())
-        return resolved;
-    return {};
+    return Utils::ResolveShaderPath(in.string().c_str());
 }
 
 ShaderPackageRebuildActionFunc GetShaderPackageRebuildAction()
@@ -253,7 +251,7 @@ bool LoadShaderPkg(const std::string& pathOrName,
                    ShaderPackage& out,
                    std::string* outError)
 {
-    const std::string resolved = ResolveShaderPkgPath(pathOrName);
+    const std::filesystem::path resolved = ResolveShaderPkgPath(pathOrName);
     if (resolved.empty())
     {
         if (outError)
@@ -265,15 +263,44 @@ bool LoadShaderPkg(const std::string& pathOrName,
     if (fileBytes.empty())
     {
         if (outError)
-            *outError = "Failed to read shaderpkg: " + resolved;
+            *outError = "Failed to read shaderpkg: " + PathToUtf8(resolved);
         return false;
     }
     std::string reason;
     const ShaderPackageReadResult result = ParseShaderPkgFromBytes(fileBytes, kind, out, &reason);
     if (result == ShaderPackageReadResult::Read)
+    {
+        out.meta.SourceName = pathOrName;
         return true;
+    }
     if (outError)
         *outError = DescribeReadFailure(std::move(reason), result, pathOrName.c_str());
+    return false;
+}
+
+bool LoadShaderPkgFile(const std::filesystem::path& path,
+                       ShaderSourceKind kind,
+                       ShaderPackage& out,
+                       std::string* outError)
+{
+    const std::string pathText = PathToUtf8(path);
+    ByteBuffer fileBytes;
+    if (!ReadFileBytesShared(path, fileBytes))
+    {
+        if (outError)
+            *outError = "Failed to read shaderpkg: " + pathText;
+        return false;
+    }
+    std::string reason;
+    const ShaderPackageReadResult result =
+        ParseShaderPkgFromBytes(std::vector<uint8_t>(fileBytes.begin(), fileBytes.end()), kind, out, &reason);
+    if (result == ShaderPackageReadResult::Read)
+    {
+        out.meta.SourceName = pathText;
+        return true;
+    }
+    if (outError)
+        *outError = DescribeReadFailure(std::move(reason), result, pathText.c_str());
     return false;
 }
 
@@ -359,13 +386,13 @@ bool SaveShaderPkg(const std::filesystem::path& outPath,
     // concurrent compiles target the same destination. FileSystem owns the
     // temporary name and publication; readers validate the complete container
     // before consuming any payload.
-    const fs::path tmp = FileSystem::MakeTemporarySiblingPath(outPath);
+    const fs::path temporaryPath = FileSystem::MakeTemporarySiblingPath(outPath);
 
-    std::ofstream out(tmp, std::ios::binary);
+    std::ofstream out(temporaryPath, std::ios::binary);
     if (!out.is_open())
     {
         if (outError)
-            *outError = "Failed to open shaderpkg for write: " + tmp.string();
+            *outError = "Failed to open shaderpkg for write: " + PathToNativeUtf8(temporaryPath);
         return false;
     }
 
@@ -376,12 +403,12 @@ bool SaveShaderPkg(const std::filesystem::path& outPath,
     if (!out.good())
     {
         if (outError)
-            *outError = "Failed writing shaderpkg: " + tmp.string();
+            *outError = "Failed writing shaderpkg: " + PathToNativeUtf8(temporaryPath);
         return false;
     }
     out.close();
 
-    if (!FileSystem::PublishFile(tmp, outPath))
+    if (!FileSystem::PublishFile(temporaryPath, outPath))
     {
         // Content-derived keys mean any existing same-key file is a
         // content-equivalent winner written by a concurrent caller. On Windows
@@ -392,7 +419,7 @@ bool SaveShaderPkg(const std::filesystem::path& outPath,
         if (fs::exists(outPath, ec) && !ec)
             return true;
         if (outError)
-            *outError = "Failed to finalize shaderpkg: " + outPath.string();
+            *outError = "Failed to finalize shaderpkg: " + PathToNativeUtf8(outPath);
         return false;
     }
 

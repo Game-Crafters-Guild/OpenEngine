@@ -32,9 +32,15 @@ const Mathematics::WorldPosition* FindOutsideMove(ECS::World& world, ECS::Entity
                                                   const Components::Transform* transform,
                                                   const Components::WorldTransform& worldTransform);
 
-// The agent's StepPosition, or the place of an outside move (FindOutsideMove), or its WorldTransform
-// position when it has no step position. A taken place becomes both step positions and the drawn
-// one, so no blend comes from the old place.
+// Where the agent stands for its next step, with no write: the place of an outside move (FindOutsideMove),
+// its WorldTransform position when it has no step position, else a reference to its StepPosition.
+const Mathematics::WorldPosition& FindStepPosition(ECS::World& world, ECS::EntityHandle entity,
+                                                   const Components::NavigationAgentState& state,
+                                                   const Components::Transform* transform,
+                                                   const Components::WorldTransform& worldTransform);
+
+// The place that FindStepPosition gives. A place that does not come from the StepPosition becomes both step
+// positions and the drawn one, so no blend comes from the old place.
 const Mathematics::WorldPosition& TakeStepPosition(ECS::World& world, ECS::EntityHandle entity,
                                                    Components::NavigationAgentState& state,
                                                    const Components::Transform* transform,
@@ -58,5 +64,11 @@ void TakeStepYaw(ECS::World& world, ECS::EntityHandle entity, Components::Naviga
 // in PreviousStepYaw.
 void TurnTowardVelocity(const Components::NavigationAgent& agent, Components::NavigationAgentState& state,
                         float32 deltaTime);
+
+// Turns StepYaw toward `yaw` (radians about +Y) by at most the agent's TurnSpeed for one step of `deltaTime`
+// seconds. True once the agent faces `yaw`, and at once when TurnSpeed is 0: navigation does not turn it. The
+// step before is kept in PreviousStepYaw.
+bool TurnTowardYaw(const Components::NavigationAgent& agent, Components::NavigationAgentState& state, float32 yaw,
+                   float32 deltaTime);
 
 } // namespace GameEngine::PathfindingECS

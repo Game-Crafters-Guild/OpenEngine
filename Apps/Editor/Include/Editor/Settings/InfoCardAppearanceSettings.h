@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "Events/Event.h"
 #include "UI/UIManagerRef.h"
 
 namespace GameEngine
@@ -61,6 +62,7 @@ private:
     bool m_ShadowEnabled = kDefaultShadowEnabled;
     bool m_CardsVisible = kDefaultCardsVisible;
     std::vector<UIManagerRef> m_TrackedManagers;
+    EventSubscription m_PreferencesRepaired;
 };
 
 void RegisterInfoCardAppearanceSettingsCategory();

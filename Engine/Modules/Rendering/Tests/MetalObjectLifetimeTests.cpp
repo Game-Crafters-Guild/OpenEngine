@@ -3,12 +3,16 @@
 
 #include <gtest/gtest.h>
 
+#include "Memory/AllocationCountScope.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/Device.h"
+#include "Rendering/Core/QueryPool.h"
 #include "Rendering/Utils/TextureUploadHelpers.h"
 
 #include "../Source/Metal/MetalCommandList.h"
 #include "../Source/Metal/MetalDevice.h"
+#include "../Source/Metal/MetalIndirectCommandArena.h"
+#include "../Source/Metal/MetalIndirectCount/MetalIndirectCountResources.h"
 #include "MetalTestDevice.h"
 
 #include <objc/runtime.h>
@@ -179,6 +183,7 @@ using BlitEncoderRecorder = ResultRecorder<1>;
 using ComputeEncoderRecorder = ResultRecorder<2>;
 using RenderEncoderRecorder = ResultRecorder<3, id>;
 using AccelerationStructureEncoderRecorder = ResultRecorder<4>;
+using AccelerationStructureDescriptorEncoderRecorder = ResultRecorder<5, id>;
 
 // The class of the command buffers that the queue makes.
 Class CommandBufferClass(MTL::CommandQueue* queue)
@@ -255,6 +260,42 @@ TextureHandle CreateRenderTarget(IDevice& device, uint32_t width, uint32_t mipLe
     return device.CreateTexture(desc);
 }
 
+// A second command buffer can grow its arena while the first is still queued.
+TEST(MetalCommandBufferLifetime, IndirectArenasHaveIndependentResidencySets)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    auto& metal = static_cast<MetalDevice&>(*device);
+    auto resources = metal.GetIndirectCountResources();
+    ASSERT_NE(resources, nullptr);
+    auto* first = resources->AcquireArena();
+    ASSERT_NE(first, nullptr);
+    first->ReserveCommands(1);
+    ASSERT_NE(first->AllocateCommands(1).CommandBuffer, nullptr);
+    // Only the second arena needs a new set. Reusing either arena must reuse its set.
+    ResultRecorder<6, id, id*> sets(object_getClass(reinterpret_cast<id>(metal.GetMTLDevice())),
+                                    "newResidencySetWithDescriptor:error:");
+    ASSERT_TRUE(sets.IsInstalled());
+    auto* second = resources->AcquireArena();
+    ASSERT_NE(second, nullptr);
+    second->ReserveCommands(1);
+    ASSERT_NE(second->AllocateCommands(1).CommandBuffer, nullptr);
+    resources->ReleaseArena(second);
+    auto* reused = resources->AcquireArena();
+    ASSERT_NE(reused, nullptr);
+    ASSERT_NE(reused->AllocateUpload(256).Buffer, nullptr);
+    resources->ReleaseArena(reused);
+    resources->ReleaseArena(first);
+    sets.Stop();
+    EXPECT_EQ(sets.RecordedCount(), 1u);
+    resources.reset();
+    device->Shutdown();
+    EXPECT_EQ(sets.LiveCountAfter(kReleaseTimeout), 0u);
+}
+
 // The path of a CPU texture in a game's update: each upload records and submits one command list.
 TEST(MetalCommandBufferLifetime, UploadsOutsideAFrameFreeTheirCommandBuffers)
 {
@@ -269,6 +310,8 @@ TEST(MetalCommandBufferLifetime, UploadsOutsideAFrameFreeTheirCommandBuffers)
     const std::vector<uint8_t> pixels(kTextureDim * kTextureDim * kTexelBytes, 0x7F);
 
     constexpr size_t kUploads = 8;
+    TextureUploadCommands commands;
+    const CommandList* firstRecorder = nullptr;
     CommandBufferRecorder recorder(metal.GetQueue(IDevice::QueueType::Graphics));
     ASSERT_TRUE(recorder.IsInstalled());
     for (size_t uploadIndex = 0; uploadIndex < kUploads; ++uploadIndex)
@@ -276,7 +319,18 @@ TEST(MetalCommandBufferLifetime, UploadsOutsideAFrameFreeTheirCommandBuffers)
         const TextureUploadEntry upload{texture, pixels.data(), kTextureDim, kTextureDim, 1,
                                         kTextureDim * kTexelBytes, 0,
                                         uploadIndex == 0 ? ResourceState::Undefined : ResourceState::ShaderResource};
-        ASSERT_TRUE(UploadTexturesBatched(device.get(), &upload, 1, "CommandBufferLifetime"));
+        // Exercise both the one-shot path and a run of uploads with one reusable recorder.
+        ASSERT_TRUE(UploadTexturesBatched(device.get(), &upload, 1, "CommandBufferLifetime",
+                                          uploadIndex == 0 ? nullptr : &commands));
+        if (uploadIndex == 1)
+            firstRecorder = commands.Recorder.get();
+        if (uploadIndex > 0)
+        {
+            EXPECT_NE(firstRecorder, nullptr);
+            EXPECT_EQ(commands.Recorder.get(), firstRecorder);
+            EXPECT_TRUE(commands.Lists.empty());
+            EXPECT_GE(commands.Lists.capacity(), 1u);
+        }
     }
     recorder.Stop();
     device->WaitForIdle();
@@ -284,6 +338,112 @@ TEST(MetalCommandBufferLifetime, UploadsOutsideAFrameFreeTheirCommandBuffers)
     EXPECT_EQ(recorder.RecordedCount(), kUploads);
     EXPECT_EQ(recorder.LiveCountAfter(kReleaseTimeout), 0u) << "completed upload command buffers are still alive";
     device->DestroyTexture(texture);
+    device->Shutdown();
+}
+
+TEST(MetalCommandBufferLifetime, RetiringOneUploadPerFrameAllocatesNothing)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+        GTEST_SKIP() << "Metal backend unavailable";
+
+    const uint32_t warm = device->GetFramesInFlight();
+    for (uint32_t frame = 0; frame < warm + 3u; ++frame)
+    {
+        ASSERT_TRUE(device->BeginFrame());
+        const BufferHandle staging = device->CreateUploadBuffer(256u, "Stage");
+        ASSERT_TRUE(staging.IsValid());
+        // The driver can allocate while creating the buffer. Count only its deferred retirement.
+        const GameEngine::Memory::AllocationCountScope scope(GameEngine::Memory::CountWindow::ThisThread);
+        device->DestroyBuffer(staging);
+        const uint64_t requests = scope.Count();
+        device->FinalizeFrame();
+        if (frame >= warm)
+            EXPECT_EQ(requests, 0u) << "frame " << frame;
+    }
+    device->WaitForIdle();
+    device->Shutdown();
+}
+
+// More retirements than a release list holds inline. The lists grow in the first frames and keep that storage.
+constexpr size_t kRetiredPerFrame = 20;
+
+TEST(MetalCommandBufferLifetime, RetiringTwentyBuffersPerFrameAllocatesNothingOnceWarm)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+        GTEST_SKIP() << "Metal backend unavailable";
+
+    // One list more than slots goes around: the drain's own list starts inline in the first slot that is drained.
+    const uint32_t warm = device->GetFramesInFlight() + 1u;
+    std::array<BufferHandle, kRetiredPerFrame> staging{};
+    for (uint32_t frame = 0; frame < warm * 3u; ++frame)
+    {
+        ASSERT_TRUE(device->BeginFrame());
+        for (BufferHandle& buffer : staging)
+        {
+            buffer = device->CreateUploadBuffer(256u, "Stage");
+            ASSERT_TRUE(buffer.IsValid());
+        }
+        // The driver can allocate while creating the buffers. Count their retirement, then the frame end that drains.
+        const GameEngine::Memory::AllocationCountScope retireScope(GameEngine::Memory::CountWindow::ThisThread);
+        for (const BufferHandle buffer : staging)
+            device->DestroyBuffer(buffer);
+        const uint64_t retireRequests = retireScope.Count();
+        const GameEngine::Memory::AllocationCountScope frameEndScope(GameEngine::Memory::CountWindow::ThisThread);
+        device->FinalizeFrame();
+        const uint64_t frameEndRequests = frameEndScope.Count();
+        if (frame >= warm)
+        {
+            EXPECT_EQ(retireRequests, 0u) << "frame " << frame;
+            EXPECT_EQ(frameEndRequests, 0u) << "frame " << frame;
+        }
+    }
+    device->WaitForIdle();
+    device->Shutdown();
+}
+
+// The test keeps its own reference to each buffer, so a count shows when the device drops its own, and how often.
+TEST(MetalCommandBufferLifetime, TwentyBuffersRetiredInAFrameAreReleasedOnceWhenTheirSlotIsRecycled)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+        GTEST_SKIP() << "Metal backend unavailable";
+    auto& metal = static_cast<MetalDevice&>(*device);
+    const uint32_t framesInFlight = device->GetFramesInFlight();
+
+    for (uint32_t round = 0; round < 2u; ++round)
+    {
+        std::array<MTL::Buffer*, kRetiredPerFrame> objects{};
+        std::array<NS::UInteger, kRetiredPerFrame> withDevice{};
+        ASSERT_TRUE(device->BeginFrame());
+        for (size_t i = 0; i < kRetiredPerFrame; ++i)
+        {
+            const BufferHandle buffer = device->CreateUploadBuffer(256u, "Stage");
+            ASSERT_TRUE(buffer.IsValid());
+            objects[i] = metal.GetMetalBuffer(buffer)->buffer;
+            ASSERT_NE(objects[i], nullptr);
+            objects[i]->retain();
+            withDevice[i] = objects[i]->retainCount();
+            device->DestroyBuffer(buffer);
+        }
+        device->FinalizeFrame();
+        for (size_t i = 0; i < kRetiredPerFrame; ++i)
+            EXPECT_EQ(objects[i]->retainCount(), withDevice[i]) << "round " << round << ", buffer " << i
+                                                                << " released before its slot was recycled";
+
+        // Every slot is recycled once within GetFramesInFlight() frame ends, and twice within twice as many.
+        for (uint32_t frame = 0; frame < framesInFlight * 2u; ++frame)
+        {
+            ASSERT_TRUE(device->BeginFrame());
+            device->FinalizeFrame();
+        }
+        for (size_t i = 0; i < kRetiredPerFrame; ++i)
+        {
+            EXPECT_EQ(objects[i]->retainCount(), withDevice[i] - 1) << "round " << round << ", buffer " << i;
+            objects[i]->release();
+        }
+    }
     device->Shutdown();
 }
 
@@ -387,6 +547,50 @@ TEST(MetalCommandBufferLifetime, AnAccelerationStructureEncoderOpenedOutsideAFra
 
     EXPECT_EQ(encoders.RecordedCount(), 1u);
     EXPECT_EQ(encoders.LiveCountAfter(kReleaseTimeout), 0u) << "the acceleration-structure encoder is still alive";
+    device->Shutdown();
+}
+
+// An AS encoder opened while timestamp profiling is active uses a descriptor attachment and is also freed.
+TEST(MetalCommandBufferLifetime, ATimestampedAccelerationStructureEncoderOpenedOutsideAFrameIsFreed)
+{
+    auto device = CreateHeadlessMetalDevice();
+    if (!device)
+    {
+        GTEST_SKIP() << "Metal backend unavailable";
+    }
+    if (device->GetAccelerationStructureBackend() == nullptr)
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "the device has no ray query support";
+    }
+    IQueryPool* pool = device->GetQueryPool();
+    if (pool == nullptr || !pool->IsValid())
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "device has no timestamp query pool";
+    }
+    pool->BeginFrame(device->GetFrameIndex());
+
+    auto& metal = static_cast<MetalDevice&>(*device);
+    AccelerationStructureDescriptorEncoderRecorder encoders(
+        CommandBufferClass(metal.GetQueue(IDevice::QueueType::Graphics)),
+        "accelerationStructureCommandEncoderWithDescriptor:");
+    ASSERT_TRUE(encoders.IsInstalled());
+    const std::unique_ptr<CommandList> list = device->CreateCommandList(IDevice::QueueType::Graphics);
+    list->Begin();
+    const uint32_t beginQuery = pool->WriteTimestamp(list.get(), TimestampPoint::SpanBegin);
+    EXPECT_NE(static_cast<MetalCommandList&>(*list).EnsureAccelerationStructureEncoder(), nullptr);
+    const uint32_t endQuery = pool->WriteTimestamp(list.get(), TimestampPoint::SpanEnd);
+    EXPECT_NE(beginQuery, UINT32_MAX);
+    EXPECT_NE(endQuery, UINT32_MAX);
+    list->End();
+    device->ExecuteCommandLists({list.get()});
+    encoders.Stop();
+    device->WaitForIdle();
+
+    EXPECT_EQ(encoders.RecordedCount(), 1u);
+    EXPECT_EQ(encoders.LiveCountAfter(kReleaseTimeout), 0u)
+        << "the timestamped acceleration-structure encoder is still alive";
     device->Shutdown();
 }
 

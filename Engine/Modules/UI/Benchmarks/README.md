@@ -11,9 +11,7 @@ cmake --preset vs2026-x64-local -DBUILD_TESTING=ON -DBUILD_BENCHMARKS=ON
 cmake --build --preset vs2026-x64-local --config Release --target UILayoutBenchmark -j 12
 ```
 
-Use the repository's workbench build and timing-lock wrappers when available. Fresh
-worktrees also need the shared toolchain and their own vcpkg root as described in
-`AGENTS.md`. No new dependencies are needed beyond the existing test/benchmark feature.
+No new dependencies are needed beyond the existing test/benchmark feature.
 
 The executable is staged at
 `build/vs2026-x64-local/bin/Release/Benchmarks/UILayoutBenchmark.exe` with its runtime DLLs.
@@ -64,9 +62,9 @@ iteration counts, timing distributions, node throughput, and population counters
 
 Build the two arms in separate worktrees with the same Release settings.
 
-Take the shared timing lock before measuring. Run the exact filtered case in fresh
+Measure on a quiet machine, with no build beside it. Run the exact filtered case in fresh
 processes: unregistering entries does not shrink hash-table capacity. First run A/A to
-establish noise, then alternate A/B and B/A on a quiet machine. Use at least nine
+establish noise, then alternate A/B and B/A. Use at least nine
 repetitions and compare medians and spread; an effect inside the A/A spread is inconclusive.
 
 ```powershell

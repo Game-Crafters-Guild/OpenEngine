@@ -245,9 +245,9 @@ TEST_F(TerrainZoneStrokeCommandTests, UndoByteBudgetCapsRetainedTerrainZoneStrok
     }
 
     ASSERT_EQ(undo.GetUndoCount(), kMaxRetainedStrokes);
-    EXPECT_EQ(undo.GetUndoEntryIdAt(0), strokeIds[7]);
-    EXPECT_EQ(undo.GetUndoEntryIdAt(1), strokeIds[8]);
-    EXPECT_EQ(undo.GetUndoEntryIdAt(2), strokeIds[9]);
+    EXPECT_EQ(undo.GetUndoPath().at(0), strokeIds[7]);
+    EXPECT_EQ(undo.GetUndoPath().at(1), strokeIds[8]);
+    EXPECT_EQ(undo.GetUndoPath().at(2), strokeIds[9]);
 
     while (undo.CanUndo())
         undo.Undo();

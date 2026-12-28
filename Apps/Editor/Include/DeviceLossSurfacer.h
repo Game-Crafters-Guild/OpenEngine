@@ -44,7 +44,7 @@ class DeviceLossSurfacer
     // Wired by the editor to its own facilities. All run on the main thread from Poll().
     struct Actions
     {
-        std::function<void()> SaveAll;        // best-effort save of the open scene
+        std::function<std::string()> SaveAll; // saves all work; what the user has to read before an exit, else empty
         std::function<void()> RestartAndExit; // relaunch the editor process, then quit
         std::function<void()> ExitApp;        // quit without relaunch
     };
@@ -84,11 +84,27 @@ class DeviceLossSurfacer
         std::atomic<int> Choice{0};
     };
 
+    enum class Exit
+    {
+        None,
+        Restart,
+        Close,
+    };
+
+    // Presents the dialog on a detached thread; a later Poll() reads the answer from m_PendingChoice. Where the system
+    // has no such dialog, `defaultButton` is the answer at once.
+    void Present(std::string title, std::string message, std::vector<std::string> buttons, int defaultButton);
+    void ApplyChoice(int choice, const Actions& actions);
+    // Exits when all work is saved as the user expects; else shows the text of the save and asks what to do next.
+    void SaveAllAndExit(Exit exit, const Actions& actions);
+    static void RunExit(Exit exit, const Actions& actions);
+
     ChoicePresenter m_Presenter;
     bool m_ToastActive = false;
     std::string m_SavedTitle; // window title captured just before the toast replaced it
     bool m_FailedHandled = false; // one prompt per Failed episode; re-armed on Healthy
     std::shared_ptr<PendingChoice> m_PendingChoice; // non-null while a prompt is open
+    Exit m_ExitAfterSave = Exit::None; // the exit that waits for the prompt with the text of the save
     std::chrono::steady_clock::time_point m_RecoveringSince{}; // first unhealthy of the episode
     std::chrono::steady_clock::time_point m_LastUnhealthy{};   // most recent unhealthy poll
     const char* m_ActiveMessage = nullptr; // toast text for the current episode

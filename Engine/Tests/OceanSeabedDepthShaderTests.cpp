@@ -27,9 +27,10 @@ namespace
 constexpr uint32_t kOceanParamsSet = 2;
 constexpr uint32_t kOceanParamsBinding = 1;
 
-// The probe reads one seabed-depth texel, so the cascade texture is the
-// smallest the sampler accepts; every texel carries the same depth.
+// Share the array between samplers. The seabed reads layer zero. A distinct constant per
+// displacement layer makes a missing or extra band visible in the sum.
 constexpr uint32_t kProbeCascadeExtent = 2;
+constexpr uint32_t kProbeLayers = 4;
 constexpr float kProbeSeabedDepthMeters = 2.75f;
 // OceanSampleSeabedDepth's feature-unavailable return (ocean_common.glsl).
 constexpr float kSeabedDepthUnavailableMeters = 1.0e6f;
@@ -145,7 +146,7 @@ TEST(OceanSeabedDepthShaderLayout, ReflectedTypesAndOffsetsMatchUploadedParamete
     EXPECT_EQ(*waves->ArrayStride, sizeof(OceanParamsGPU{}.Waves[0]));
 
     // The surface's scalar lanes 3 and 4 (the roughness and indices the water's light lobe reads,
-    // the sky and planar strengths and their padding) sit at the CPU field of the same name. Two
+    // the sky and planar strengths, the global FFT layer limit and the pad) match the CPU offsets. Two
     // members of one size swapped on one side keep the walk above whole; this catches the swap.
     const std::vector<std::pair<std::string, size_t>> namedOffsets = {
         {"uRoughness", offsetof(OceanParamsGPU, Roughness)},
@@ -154,7 +155,7 @@ TEST(OceanSeabedDepthShaderLayout, ReflectedTypesAndOffsetsMatchUploadedParamete
         {"uPlanarReflections", offsetof(OceanParamsGPU, PlanarReflections)},
         {"uSkyDirectionality", offsetof(OceanParamsGPU, SkyDirectionality)},
         {"uPlanarReflectionStrength", offsetof(OceanParamsGPU, PlanarReflectionStrength)},
-        {"uSurfacePad0", offsetof(OceanParamsGPU, _SurfacePad0)},
+        {"uFFTLayersToSum", offsetof(OceanParamsGPU, FFTLayersToSum)},
         {"uSurfacePad1", offsetof(OceanParamsGPU, _SurfacePad1)},
         {"uDetailRipplePhase", offsetof(OceanParamsGPU, DetailRipplePhase)},
         {"uMaterialEdgePhase", offsetof(OceanParamsGPU, MaterialEdgePhase)},
@@ -180,6 +181,7 @@ TEST(OceanSeabedDepthShaderLayout, ReflectedTypesAndOffsetsMatchUploadedParamete
         offsetof(OceanParamsGPU, WaveMode),
         offsetof(OceanParamsGPU, FFTCascadeCount),
         offsetof(OceanParamsGPU, PlanarReflections),
+        offsetof(OceanParamsGPU, FFTLayersToSum),
         offsetof(OceanParamsGPU, RefractionAvailable),
         offsetof(OceanParamsGPU, RefractionDepthMatched),
         offsetof(OceanParamsGPU, SeabedDepthAvailable),
@@ -214,7 +216,7 @@ TEST(OceanSeabedDepthShaderLayout, ReflectedTypesAndOffsetsMatchUploadedParamete
     EXPECT_EQ(declaredUnsigned, expectedUnsigned);
 }
 
-TEST_F(OceanSeabedDepthShaderTest, UploadedUintFlagControlsProductionDepthSample)
+TEST_F(OceanSeabedDepthShaderTest, UploadedParametersControlDepthAndDisplacementSamples)
 {
     const auto bytes = LoadProbe();
     ASSERT_FALSE(bytes.empty());
@@ -229,6 +231,7 @@ TEST_F(OceanSeabedDepthShaderTest, UploadedUintFlagControlsProductionDepthSample
     };
     outputLayout.bindings = {binding(0, DescriptorType::StorageBuffer)};
     oceanLayout.bindings = {binding(1, DescriptorType::StorageBuffer),
+                           binding(2, DescriptorType::CombinedImageSampler),
                            binding(4, DescriptorType::UniformBuffer),
                            binding(6, DescriptorType::CombinedImageSampler)};
     ComputePipelineDesc pipelineDesc{};
@@ -240,29 +243,36 @@ TEST_F(OceanSeabedDepthShaderTest, UploadedUintFlagControlsProductionDepthSample
 
     TextureDesc textureDesc{};
     textureDesc.width = textureDesc.height = kProbeCascadeExtent;
-    textureDesc.depth = textureDesc.mipLevels = textureDesc.arrayLayers = textureDesc.sampleCount = 1;
+    textureDesc.depth = textureDesc.mipLevels = textureDesc.sampleCount = 1;
+    textureDesc.arrayLayers = kProbeLayers;
     textureDesc.format = static_cast<uint32_t>(TextureFormat::R32_FLOAT);
     textureDesc.usage = static_cast<uint32_t>(TextureUsage::ShaderResource | TextureUsage::TransferDst);
     m_Texture = m_Device->CreateTexture(textureDesc);
     ASSERT_TRUE(m_Texture.IsValid());
     TextureViewDesc viewDesc{};
     viewDesc.viewType = TextureViewType::View2DArray;
-    viewDesc.levelCount = viewDesc.layerCount = 1;
+    viewDesc.levelCount = 1;
+    viewDesc.layerCount = kProbeLayers;
     m_View = m_Device->CreateTextureView(m_Texture, viewDesc);
     ASSERT_TRUE(m_View.IsValid());
     m_Sampler = m_Device->CreateSampler(SamplerDesc::MaterialLinearClamp("SeabedProbe"));
     ASSERT_TRUE(m_Sampler.IsValid());
-    constexpr std::array<float, kProbeCascadeExtent * kProbeCascadeExtent> depths{
-        kProbeSeabedDepthMeters, kProbeSeabedDepthMeters, kProbeSeabedDepthMeters,
-        kProbeSeabedDepthMeters};
+    constexpr size_t kLayerTexels = kProbeCascadeExtent * kProbeCascadeExtent;
+    constexpr std::array<float, kProbeLayers> kLayerValues{kProbeSeabedDepthMeters, 1.0f, 2.0f, 4.0f};
+    std::array<float, kProbeLayers * kLayerTexels> depths{};
+    for (uint32_t layer = 0; layer < kProbeLayers; ++layer)
+        std::fill_n(depths.data() + layer * kLayerTexels, kLayerTexels, kLayerValues[layer]);
     const auto upload = MakeBuffer(sizeof(depths), BufferUsage::TransferSrc, depths.data());
     ASSERT_TRUE(upload.IsValid());
     auto copy = m_Device->CreateCommandList(IDevice::QueueType::Graphics);
     copy->Begin();
-    copy->Barrier(ResourceBarrier::CreateTextureBarrier(m_Texture, ResourceState::Undefined, ResourceState::CopyDest));
-    copy->CopyBufferToTextureSubresource(upload, m_Texture, 0, 0, kProbeCascadeExtent,
-                                         kProbeCascadeExtent);
-    copy->Barrier(ResourceBarrier::CreateTextureBarrier(m_Texture, ResourceState::CopyDest, ResourceState::ShaderResource));
+    copy->Barrier(ResourceBarrier::CreateTextureBarrier(m_Texture, ResourceState::Undefined,
+                                                         ResourceState::CopyDest, 0, 1, 0, kProbeLayers));
+    for (uint32_t layer = 0; layer < kProbeLayers; ++layer)
+        copy->CopyBufferToTextureSubresource(upload, m_Texture, 0, layer, kProbeCascadeExtent,
+                                             kProbeCascadeExtent, layer * kLayerTexels * sizeof(float));
+    copy->Barrier(ResourceBarrier::CreateTextureBarrier(m_Texture, ResourceState::CopyDest,
+                                                         ResourceState::ShaderResource, 0, 1, 0, kProbeLayers));
     copy->End();
     m_Device->ExecuteCommandLists({copy.get()});
     m_Device->WaitForIdle();
@@ -270,6 +280,7 @@ TEST_F(OceanSeabedDepthShaderTest, UploadedUintFlagControlsProductionDepthSample
     // Write the real CPU structure, never a test-specific packed mirror. The
     // adjacent fields and tail prove that repairing the type did not move data.
     OceanParamsGPU params{};
+    params.FFTCascadeCount = kProbeLayers;
     params.DepthFogFalloffMode = 2.0f;
     params.CausticsScale = 3.25f;
     params.Waves[0].Amplitude = 7.5f;
@@ -278,7 +289,7 @@ TEST_F(OceanSeabedDepthShaderTest, UploadedUintFlagControlsProductionDepthSample
     cascade.CascadeOriginScale[0][2] = 1.0f;
     const auto paramsBuffer = MakeBuffer(sizeof(params), BufferUsage::Storage, &params);
     const auto cascadeBuffer = MakeBuffer(sizeof(cascades), BufferUsage::Uniform, &cascades);
-    const std::array<float, 4> poison{-17, -17, -17, -17};
+    const std::array<float, 8> poison{-17, -17, -17, -17, -17, -17, -17, -17};
     const auto outputBuffer = MakeBuffer(sizeof(poison), BufferUsage::Storage, poison.data());
     ASSERT_TRUE(paramsBuffer.IsValid());
     ASSERT_TRUE(cascadeBuffer.IsValid());
@@ -293,17 +304,28 @@ TEST_F(OceanSeabedDepthShaderTest, UploadedUintFlagControlsProductionDepthSample
     m_Device->UpdateStorageBufferBinding(outputSet, 0, outputBuffer, 0, sizeof(poison));
     m_Device->UpdateStorageBufferBinding(oceanSet, 1, paramsBuffer, 0, sizeof(params));
     m_Device->UpdateBufferBinding(oceanSet, 4, cascadeBuffer, 0, sizeof(cascades));
+    m_Device->UpdateCombinedImageSamplerBinding(oceanSet, 2, m_View, m_Sampler);
     m_Device->UpdateCombinedImageSamplerBinding(oceanSet, 6, m_View, m_Sampler);
 
-    struct Case { uint32_t available; uint32_t lodCount; float expected; };
-    for (const Case test : {Case{0, 1, kSeabedDepthUnavailableMeters},
-                            Case{1, 1, kProbeSeabedDepthMeters},
-                            Case{0, 1, kSeabedDepthUnavailableMeters},
-                            Case{1, 0, kSeabedDepthUnavailableMeters}})
+    struct Case
     {
-        SCOPED_TRACE(::testing::Message() << "available=" << test.available << " lodCount=" << test.lodCount);
-        params.SeabedDepthAvailable = test.available;
-        cascade.LodCount = test.lodCount;
+        uint32_t Available;
+        uint32_t LodCount;
+        float ExpectedDepth;
+        uint32_t ActiveLayers;
+        float AllBands;
+        float AboveQuarterMeter;
+    };
+    for (const Case test : {Case{0, 1, kSeabedDepthUnavailableMeters, 0, 0.0f, 0.0f},
+                            Case{1, 1, kProbeSeabedDepthMeters, 2, 3.75f, 0.0f},
+                            Case{0, 1, kSeabedDepthUnavailableMeters, 3, 5.75f, 2.0f},
+                            Case{1, 0, kSeabedDepthUnavailableMeters, 4, 9.75f, 6.0f}})
+    {
+        SCOPED_TRACE(::testing::Message() << "available=" << test.Available << " lodCount=" << test.LodCount
+                                          << " activeLayers=" << test.ActiveLayers);
+        params.SeabedDepthAvailable = test.Available;
+        params.FFTLayersToSum = test.ActiveLayers;
+        cascade.LodCount = test.LodCount;
         m_Device->UpdateBuffer(paramsBuffer, 0, sizeof(params), &params);
         m_Device->UpdateBuffer(cascadeBuffer, 0, sizeof(cascades), &cascades);
         m_Device->UpdateBuffer(outputBuffer, 0, sizeof(poison), poison.data());
@@ -316,14 +338,20 @@ TEST_F(OceanSeabedDepthShaderTest, UploadedUintFlagControlsProductionDepthSample
         command->End();
         m_Device->ExecuteCommandLists({command.get()});
         m_Device->WaitForIdle();
-        std::array<float, 4> result{};
+        std::array<float, 8> result{};
         void* mapped = m_Device->MapBuffer(outputBuffer);
         ASSERT_NE(mapped, nullptr);
         std::memcpy(result.data(), mapped, sizeof(result));
         m_Device->UnmapBuffer(outputBuffer);
-        EXPECT_FLOAT_EQ(result[0], test.expected);
+        EXPECT_FLOAT_EQ(result[0], test.ExpectedDepth);
         EXPECT_FLOAT_EQ(result[1], params.DepthFogFalloffMode);
         EXPECT_FLOAT_EQ(result[2], params.CausticsScale);
         EXPECT_FLOAT_EQ(result[3], params.Waves[0].Amplitude);
+
+        // Wavelengths 0.125, 0.25, 0.5 and 4 m. Only the last physical layer has the long tail.
+        EXPECT_FLOAT_EQ(result[4], 2.0f);
+        EXPECT_FLOAT_EQ(result[5], test.AllBands);
+        EXPECT_FLOAT_EQ(result[6], test.AboveQuarterMeter);
+        EXPECT_FLOAT_EQ(result[7], test.ActiveLayers == kProbeLayers ? kLayerValues.back() : 0.0f);
     }
 }

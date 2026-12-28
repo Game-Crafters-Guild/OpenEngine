@@ -62,13 +62,13 @@ void TerrainBrushSettings::SetPaintLayer(uint32_t layer)
 
 void TerrainBrushSettings::KeepToSurface(TerrainStrokeSurface surface)
 {
-    if (surface == TerrainStrokeSurface::Planet && m_Mode == TerrainBrushMode::Paint)
+    if (IsPlanetSurface(surface) && m_Mode == TerrainBrushMode::Paint)
         SetMode(TerrainBrushMode::Raise);
 }
 
 bool TerrainBrushSettings::ApplyKey(uint32_t keyCode, TerrainStrokeSurface surface)
 {
-    if (keyCode == static_cast<uint32_t>(kPaintKey) && surface == TerrainStrokeSurface::Planet)
+    if (keyCode == static_cast<uint32_t>(kPaintKey) && IsPlanetSurface(surface))
         return false;
     switch (keyCode)
     {

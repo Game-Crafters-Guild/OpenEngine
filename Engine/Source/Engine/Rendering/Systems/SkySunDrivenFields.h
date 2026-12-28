@@ -4,6 +4,7 @@
 // driven field lister reads (Scene/DrivenFields.h), so the two cannot name different fields.
 
 #include "ECS/ECS.h"
+#include "Mathematics/Matrix3x3.h"
 #include "Mathematics/Vector3.h"
 #include "Scene/DrivenFields.h"
 #include "Types/Color.h"
@@ -29,8 +30,14 @@ struct SkySunDriveWrite
     float32 Intensity = 0.0f;                          // In the light's own unit.
     // False on the first frame of a drive: the direction is written even when it is right.
     bool HoldDirection = true;
-    ColorLinear WrittenColor{1.0f, 1.0f, 1.0f}; // The color the light holds after the write.
-    float32 WrittenIntensity = 0.0f;           // The Intensity the light holds after the write.
+    // The target and the light's basis after the last direction write: a frame whose target and basis equal them,
+    // bit for bit, writes no direction.
+    Mathematics::Vector3 PreviousTowardSun{0.0f, 0.0f, 0.0f};
+    Mathematics::Matrix3x3 PreviousBasis{};
+    ColorLinear WrittenColor{1.0f, 1.0f, 1.0f};             // The color the light holds after the write.
+    float32 WrittenIntensity = 0.0f;                       // The Intensity the light holds after the write.
+    Mathematics::Vector3 WrittenTowardSun{0.0f, 0.0f, 0.0f}; // The target of the last direction write.
+    Mathematics::Matrix3x3 WrittenBasis{};                   // The light's basis after the last direction write.
 };
 
 // One field of the sun light that the sky drives: its bit of SkySunIlluminance::FieldsSkyDrives, its component and

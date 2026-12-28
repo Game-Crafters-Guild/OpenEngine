@@ -1,9 +1,11 @@
 #include "Animation/TimelineSerializer.h"
 
 #include "Animation/AnimationTimeline.h"
+#include "AssetCore/GuidJson.h"
 #include "Mathematics/Vector2.h"
 #include "Serialization/JsonRead.h"
 #include "Types/NearestName.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 
 #include <algorithm>
@@ -32,9 +34,10 @@ constexpr size_t kMaxComponentCount = 4;
 constexpr size_t kHandleComponentCount = 2;
 
 constexpr std::array<std::string_view, 4> kRootFields = {"schemaVersion", "assetType", "tracks", "editorOnly"};
-constexpr std::array<std::string_view, 17> kTrackFields = {
+// An editorOnly object holds what only the editor reads. The run time does not look into it.
+constexpr std::array<std::string_view, 18> kTrackFields = {
     "type", "name", "targetPath", "propertyPath", "color", "enabled", "imported", "updateMode", "interpolation",
-    "loopWrap", "useBlend", "markers", "clips", "valueKeys", "methodKeys", "audioKeys", "animationKeys"};
+    "loopWrap", "useBlend", "markers", "clips", "valueKeys", "methodKeys", "audioKeys", "animationKeys", "editorOnly"};
 constexpr std::array<std::string_view, 2> kMarkerFields = {"time", "name"};
 constexpr std::array<std::string_view, 7> kValueKeyFields = {
     "time", "value", "componentCount", "label", "inHandle", "outHandle", "handleMode"};
@@ -44,9 +47,9 @@ constexpr std::array<std::string_view, 8> kAudioKeyFields = {
     "time", "audioGuid", "sourcePath", "name", "startOffset", "endOffset", "volumeDb", "pitchScale"};
 constexpr std::array<std::string_view, 5> kAnimationKeyFields = {
     "time", "animationName", "animationGuid", "sourcePath", "speedScale"};
-constexpr std::array<std::string_view, 11> kClipFields = {
+constexpr std::array<std::string_view, 12> kClipFields = {
     "clipGuid", "assetType", "name", "sourcePath", "offsetOnTimeline", "inTime", "outTime", "muted",
-    "fadeInDuration", "fadeOutDuration", "markers"};
+    "fadeInDuration", "fadeOutDuration", "markers", "editorOnly"};
 
 constexpr std::array<TimelineTrackType, 10> kTrackTypes = {
     TimelineTrackType::Animation, TimelineTrackType::Audio, TimelineTrackType::Property,
@@ -96,23 +99,6 @@ std::string ObjectName(std::string_view context)
     return context.empty() ? std::string("the file's JSON") : std::format("'{}'", context);
 }
 
-// Refuses a field of `object` that `allowed` does not name.
-template <size_t Count>
-void RefuseUnknownFields(TimelineLoad& load, const json& object, const std::array<std::string_view, Count>& allowed,
-                         std::string_view context, std::string_view kind)
-{
-    for (const auto& item : object.items())
-    {
-        const std::string& key = item.key();
-        if (std::find(allowed.begin(), allowed.end(), key) != allowed.end())
-            continue;
-        const std::string where = context.empty() ? std::string() : " in " + ObjectName(context);
-        load.Refuse(std::format("{}{} is not a field of {}{}; the fields are: {}", Quoted(key), where, kind,
-                                NearestNameSuffix(key, allowed), Join(allowed, ", ")));
-        return;
-    }
-}
-
 // True when `value` is a JSON object; refuses it otherwise.
 bool RequireObject(TimelineLoad& load, const json& value, std::string_view context, std::string_view kind)
 {
@@ -152,16 +138,9 @@ void ReadChoice(TimelineLoad& load, const json& object, std::string_view key,
     out = std::move(value);
 }
 
-// Reads `value`, named `name` after `context`, as a number. True or false is refused: the field
-// reader takes it as 1 or 0.
-std::optional<float64> ReadNumber(TimelineLoad& load, const json& value, std::string_view context,
-                                  std::string_view name)
+// Reads `value`, named `name` after the field reader's context, as a number.
+std::optional<float64> ReadNumber(TimelineLoad& load, const json& value, std::string_view name)
 {
-    if (value.is_boolean())
-    {
-        load.Refuse(std::format("{} is true or false; write it as a number", FieldName(context, name)));
-        return std::nullopt;
-    }
     float64 number = 0.0;
     load.Fields.ReadValue(value, name, number);
     if (load.Fields.Refused())
@@ -174,7 +153,7 @@ std::optional<float64> ReadNumber(TimelineLoad& load, const json& value, std::st
 void ReadFloat(TimelineLoad& load, const json& value, std::string_view context, std::string_view name,
                float32& out)
 {
-    const std::optional<float64> number = ReadNumber(load, value, context, name);
+    const std::optional<float64> number = ReadNumber(load, value, name);
     if (!number)
         return;
     constexpr float32 kLargest = std::numeric_limits<float32>::max();
@@ -214,21 +193,6 @@ float32 ReadTime(TimelineLoad& load, const json& object, std::string_view contex
     return time;
 }
 
-// Reads a GUID text. An empty text and the null GUID's own text give the null GUID; any other
-// text that does not parse is refused.
-GUID ReadGuid(TimelineLoad& load, const json& object, std::string_view key, std::string_view context)
-{
-    std::string text;
-    load.Fields.Read(object, key, text);
-    if (text.empty())
-        return GUID();
-    const GUID guid(text);
-    if (guid.IsNull() && text != GUID::Null().ToString())
-        load.Refuse(std::format("{} is {}; write it as xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx", FieldName(context, key),
-                                Quoted(text)));
-    return guid;
-}
-
 // Reads the array field `key` of numbers into `out`; refuses an array of another size or a
 // non-number. Returns how many numbers it read.
 template <size_t Capacity>
@@ -253,7 +217,7 @@ TimelineMarker LoadMarker(TimelineLoad& load, const json& doc, std::string_view 
     if (!RequireObject(load, doc, context, "a marker"))
         return marker;
     load.Fields.SetContext(std::string(context));
-    RefuseUnknownFields(load, doc, kMarkerFields, context, "a marker");
+    load.Fields.RefuseUnknownFields(doc, kMarkerFields, "a marker");
     marker.Time = ReadTime(load, doc, context);
     load.Fields.Read(doc, "name", marker.Name);
     return marker;
@@ -292,7 +256,7 @@ TimelineValueKey LoadValueKey(TimelineLoad& load, const json& doc, TimelineTrack
     if (!RequireObject(load, doc, context, "a key"))
         return key;
     load.Fields.SetContext(std::string(context));
-    RefuseUnknownFields(load, doc, kValueKeyFields, context, "a value key");
+    load.Fields.RefuseUnknownFields(doc, kValueKeyFields, "a value key");
     key.Time = ReadTime(load, doc, context);
     key.ComponentCount = TimelineTrackTypeComponentCount(trackType);
     load.Fields.Read(doc, "label", key.Label);
@@ -321,7 +285,7 @@ TimelineValueKey LoadValueKey(TimelineLoad& load, const json& doc, TimelineTrack
     }
     if (const auto countField = doc.find("componentCount"); countField != doc.end())
     {
-        const std::optional<float64> count = ReadNumber(load, *countField, context, "componentCount");
+        const std::optional<float64> count = ReadNumber(load, *countField, "componentCount");
         if (!count)
             return key;
         if (*count < 1.0 || *count > static_cast<float64>(kMaxComponentCount) || *count != std::floor(*count))
@@ -376,7 +340,7 @@ TimelineMethodKey LoadMethodKey(TimelineLoad& load, const json& doc, std::string
     if (!RequireObject(load, doc, context, "a key"))
         return key;
     load.Fields.SetContext(std::string(context));
-    RefuseUnknownFields(load, doc, kMethodKeyFields, context, "a method key");
+    load.Fields.RefuseUnknownFields(doc, kMethodKeyFields, "a method key");
     key.Time = ReadTime(load, doc, context);
     load.Fields.Read(doc, "methodName", key.MethodName);
     load.Fields.Read(doc, "arguments", key.Arguments);
@@ -387,8 +351,8 @@ TimelineMethodKey LoadMethodKey(TimelineLoad& load, const json& doc, std::string
         const json& argumentJson = (*arguments)[index];
         if (!RequireObject(load, argumentJson, argumentContext, "{\"type\": ..., \"value\": ...}"))
             break;
-        RefuseUnknownFields(load, argumentJson, kMethodArgumentFields, argumentContext, "an argument");
         load.Fields.SetContext(argumentContext);
+        load.Fields.RefuseUnknownFields(argumentJson, kMethodArgumentFields, "an argument");
         TimelineMethodArgument argument;
         load.Fields.Read(argumentJson, "type", argument.Type);
         load.Fields.Read(argumentJson, "value", argument.Value);
@@ -420,12 +384,12 @@ TimelineAudioKey LoadAudioKey(TimelineLoad& load, const json& doc, std::string_v
     if (!RequireObject(load, doc, context, "a key"))
         return key;
     load.Fields.SetContext(std::string(context));
-    RefuseUnknownFields(load, doc, kAudioKeyFields, context, "an audio key");
+    load.Fields.RefuseUnknownFields(doc, kAudioKeyFields, "an audio key");
     key.Time = ReadTime(load, doc, context);
-    key.AudioGuid = ReadGuid(load, doc, "audioGuid", context);
+    key.AudioGuid = ReadGuid(load.Fields, doc, "audioGuid");
     std::string sourcePath;
     load.Fields.Read(doc, "sourcePath", sourcePath);
-    key.SourcePath = sourcePath;
+    key.SourcePath = PathFromUtf8(sourcePath);
     load.Fields.Read(doc, "name", key.Name);
     ReadFloatField(load, doc, "startOffset", context, key.StartOffset);
     ReadFloatField(load, doc, "endOffset", context, key.EndOffset);
@@ -441,7 +405,7 @@ json SaveAudioKey(const TimelineAudioKey& key)
     return json{
         {"time", key.Time},
         {"audioGuid", key.AudioGuid.ToString()},
-        {"sourcePath", key.SourcePath.string()},
+        {"sourcePath", PathToNativeUtf8(key.SourcePath)},
         {"name", key.Name},
         {"startOffset", key.StartOffset},
         {"endOffset", key.EndOffset},
@@ -456,13 +420,13 @@ TimelineAnimationKey LoadAnimationKey(TimelineLoad& load, const json& doc, std::
     if (!RequireObject(load, doc, context, "a key"))
         return key;
     load.Fields.SetContext(std::string(context));
-    RefuseUnknownFields(load, doc, kAnimationKeyFields, context, "an animation key");
+    load.Fields.RefuseUnknownFields(doc, kAnimationKeyFields, "an animation key");
     key.Time = ReadTime(load, doc, context);
     load.Fields.Read(doc, "animationName", key.AnimationName);
-    key.AnimationGuid = ReadGuid(load, doc, "animationGuid", context);
+    key.AnimationGuid = ReadGuid(load.Fields, doc, "animationGuid");
     std::string sourcePath;
     load.Fields.Read(doc, "sourcePath", sourcePath);
-    key.SourcePath = sourcePath;
+    key.SourcePath = PathFromUtf8(sourcePath);
     ReadFloatField(load, doc, "speedScale", context, key.SpeedScale);
     return key;
 }
@@ -473,7 +437,7 @@ json SaveAnimationKey(const TimelineAnimationKey& key)
         {"time", key.Time},
         {"animationName", key.AnimationName},
         {"animationGuid", key.AnimationGuid.ToString()},
-        {"sourcePath", key.SourcePath.string()},
+        {"sourcePath", PathToNativeUtf8(key.SourcePath)},
         {"speedScale", key.SpeedScale}
     };
 }
@@ -484,11 +448,11 @@ TimelineClip LoadClip(TimelineLoad& load, const json& doc, std::string_view cont
     if (!RequireObject(load, doc, context, "a clip"))
         return clip;
     load.Fields.SetContext(std::string(context));
-    RefuseUnknownFields(load, doc, kClipFields, context, "a clip");
+    load.Fields.RefuseUnknownFields(doc, kClipFields, "a clip");
     load.Fields.Read(doc, "name", clip.Name);
     std::string sourcePath;
     load.Fields.Read(doc, "sourcePath", sourcePath);
-    clip.SourcePath = sourcePath;
+    clip.SourcePath = PathFromUtf8(sourcePath);
     ReadFloatField(load, doc, "offsetOnTimeline", context, clip.OffsetOnTimeline);
     RefuseNegativeTime(load, context, "offsetOnTimeline", clip.OffsetOnTimeline);
     ReadFloatField(load, doc, "inTime", context, clip.InTime);
@@ -499,7 +463,7 @@ TimelineClip LoadClip(TimelineLoad& load, const json& doc, std::string_view cont
     ReadFloatField(load, doc, "fadeOutDuration", context, clip.FadeOutDuration);
     clip.FadeInDuration = std::max(0.0f, clip.FadeInDuration);
     clip.FadeOutDuration = std::max(0.0f, clip.FadeOutDuration);
-    clip.ClipGuid = ReadGuid(load, doc, "clipGuid", context);
+    clip.ClipGuid = ReadGuid(load.Fields, doc, "clipGuid");
     std::string assetType = "Animation";
     ReadChoice(load, doc, "assetType", kClipAssetTypes, context, assetType);
     clip.ClipAssetType = AssetTypeFromString(assetType);
@@ -513,7 +477,7 @@ json SaveClip(const TimelineClip& clip)
     doc["clipGuid"] = clip.ClipGuid.ToString();
     doc["assetType"] = AssetTypeToString(clip.ClipAssetType);
     doc["name"] = clip.Name;
-    doc["sourcePath"] = clip.SourcePath.string();
+    doc["sourcePath"] = PathToNativeUtf8(clip.SourcePath);
     doc["offsetOnTimeline"] = clip.OffsetOnTimeline;
     doc["inTime"] = clip.InTime;
     doc["outTime"] = clip.OutTime;
@@ -580,13 +544,13 @@ TimelineTrack LoadTrack(TimelineLoad& load, const json& trackJson, size_t index)
     load.Fields.Read(trackJson, "name", track.Name);
     if (!load.Refused())
         load.Where = std::format("track {} {}: ", index, Quoted(track.Name));
-    RefuseUnknownFields(load, trackJson, kTrackFields, "", "a track");
+    load.Fields.RefuseUnknownFields(trackJson, kTrackFields, "a track");
     track.Type = ReadTrackType(load, trackJson);
     load.Fields.Read(trackJson, "targetPath", track.TargetPath);
     load.Fields.Read(trackJson, "propertyPath", track.PropertyPath);
     if (const auto colorField = trackJson.find("color"); colorField != trackJson.end())
     {
-        const std::optional<float64> color = ReadNumber(load, *colorField, "", "color");
+        const std::optional<float64> color = ReadNumber(load, *colorField, "color");
         if (color && (*color < 0.0 || *color > std::numeric_limits<uint32>::max() || *color != std::floor(*color)))
             load.Refuse(std::format("'color' is {}; write it as a 32-bit ARGB number", colorField->dump()));
         else if (color)
@@ -634,10 +598,10 @@ bool LoadTimelineFromJson(const nlohmann::json& doc, Timeline& outTimeline, std:
     Timeline timeline;
     if (RequireObject(load, doc, "", "an object holding a \"tracks\" array"))
     {
-        RefuseUnknownFields(load, doc, kRootFields, "", "a timeline");
+        load.Fields.RefuseUnknownFields(doc, kRootFields, "a timeline");
         if (const auto version = doc.find("schemaVersion"); version != doc.end())
         {
-            const std::optional<float64> schemaVersion = ReadNumber(load, *version, "", "schemaVersion");
+            const std::optional<float64> schemaVersion = ReadNumber(load, *version, "schemaVersion");
             if (schemaVersion && *schemaVersion != static_cast<float64>(kTimelineSchemaVersion))
                 load.Refuse(std::format("'schemaVersion' is {}; write it as {}", version->dump(), kTimelineSchemaVersion));
         }
@@ -696,7 +660,7 @@ nlohmann::json SaveTimelineToJson(const Timeline& timeline)
             case TimelineTrackInterpolation::Linear: default: trackJson["interpolation"] = "linear"; break;
         }
         trackJson["loopWrap"] = track.LoopWrap;
-        if (track.Type == TimelineTrackType::Audio)
+        if (track.Type == TimelineTrackType::Audio || !track.UseBlend)
             trackJson["useBlend"] = track.UseBlend;
 
         json markers = json::array();

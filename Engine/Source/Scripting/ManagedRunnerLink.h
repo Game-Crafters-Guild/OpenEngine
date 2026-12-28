@@ -14,10 +14,12 @@ class ManagedRunnerLink
 {
 public:
     using InitializeFn = int (*)(uint64_t worldHandle);
-    using TickFn = int (*)(float deltaTime);
+    using TickFrameFn = int (*)(float gameplayDeltaTime, float realDeltaTime);
+    using TickSimulationFn = int (*)(uint64_t tick, double fixedDeltaSeconds);
     using ShutdownFn = int (*)();
-    /// Sets the three exports and returns true, or returns false and sets none.
-    using ResolveFn = bool (*)(InitializeFn& initialize, TickFn& tick, ShutdownFn& shutdown);
+    /// Sets the four required exports and returns true, or returns false and sets none.
+    using ResolveFn = bool (*)(InitializeFn& initialize, TickFrameFn& tickFrame,
+                               TickSimulationFn& tickSimulation, ShutdownFn& shutdown);
 
     explicit ManagedRunnerLink(ManagedRunnerOwner owner);
     /// Resolves through these in place of the NativeAOT library and the CoreCLR host.
@@ -27,18 +29,23 @@ public:
     ManagedRunnerLink(const ManagedRunnerLink&) = delete;
     ManagedRunnerLink& operator=(const ManagedRunnerLink&) = delete;
 
-    /// Runs the C# systems once with `deltaSeconds`. Does nothing after a failed resolve or start.
-    void Tick(ECS::World& world, float32 deltaSeconds);
+    /// Runs the C# frame systems once with distinct scaled gameplay and unscaled real-time deltas.
+    void Tick(ECS::World& world, float32 gameplayDeltaSeconds, float32 realDeltaSeconds);
 
-    /// Lets the next Tick try a failed resolve or start again.
+    /// Runs the C# simulation systems for the current step of the world's SimulationClock.
+    /// Does nothing after a failed resolve or start.
+    void TickSimulation(ECS::World& world);
+
+    /// Lets the next Tick or TickSimulation try a failed resolve or start again.
     void RetryAfterFailure() { m_Failed = false; }
 
 private:
     ManagedRunnerOwner m_Owner;
-    ResolveFn m_LoadNativeAOT;
-    ResolveFn m_ResolveCoreClr;
+    ResolveFn m_LoadNativeAOT = nullptr;
+    ResolveFn m_ResolveCoreClr = nullptr;
     InitializeFn m_Initialize = nullptr;
-    TickFn m_Tick = nullptr;
+    TickFrameFn m_TickFrame = nullptr;
+    TickSimulationFn m_TickSimulation = nullptr;
     ShutdownFn m_Shutdown = nullptr;
     bool m_Started = false;
     bool m_Failed = false;
@@ -46,8 +53,11 @@ private:
     bool m_LoggedFirstTick = false;
 
     void EnsureResolved();
-    static bool TryLoadNativeAOT(InitializeFn& initialize, TickFn& tick, ShutdownFn& shutdown);
-    static bool ResolveCoreClr(InitializeFn& initialize, TickFn& tick, ShutdownFn& shutdown);
+    bool EnsureStarted(ECS::World& world);
+    static bool TryLoadNativeAOT(InitializeFn& initialize, TickFrameFn& tickFrame,
+                                 TickSimulationFn& tickSimulation, ShutdownFn& shutdown);
+    static bool ResolveCoreClr(InitializeFn& initialize, TickFrameFn& tickFrame,
+                               TickSimulationFn& tickSimulation, ShutdownFn& shutdown);
 };
 
 } // namespace GameEngine

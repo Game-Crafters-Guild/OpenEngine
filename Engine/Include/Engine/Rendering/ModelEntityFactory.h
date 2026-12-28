@@ -10,6 +10,8 @@
 //   - Single-submesh models: one entity with MeshRenderer
 //   - Multi-submesh models: parent entity + child entities per submesh
 //   - Skinned models: SkinnedMeshRenderer + SkeletonRef + optional AnimatorRef
+//   - Models with animated nodes: one carrier entity per node, with a BoneSocket
+//     that names the node; the node's rigid parts are its children
 //   - Material registration: ImportedMaterialData -> MaterialDocument -> MaterialRegistry
 //   - GPU mesh registration: ModelAsset meshes -> MeshGPURegistry
 //
@@ -44,7 +46,8 @@ struct ModelEntityResult
     // The root entity; its Transform starts at identity, places the model and
     // is never written by the model's animation. For a single rigid submesh
     // drawn once, on an unanimated node at identity, this IS the renderable
-    // entity; otherwise it is the parent with Transform only. Either way it
+    // entity; otherwise it is the parent of the model's entities, and it holds
+    // the model's SkeletonRef when the model has a skeleton. Either way it
     // carries the far mark of the model (Components::FarRepresentation).
     ECS::EntityHandle rootEntity;
 

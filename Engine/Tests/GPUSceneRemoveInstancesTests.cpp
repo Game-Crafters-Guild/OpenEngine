@@ -12,7 +12,7 @@
 #include "Rendering/Core/GPUInstanceDepthClass.h"
 #include "Rendering/Core/GPUScene.h"
 
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 #include <algorithm>
 #include <chrono>
@@ -48,7 +48,7 @@ class GPUSceneRemoveInstancesTest : public ::testing::Test
   protected:
     void SetUp() override
     {
-        m_Device = CreateVulkanDeviceFast();
+        m_Device = MakeHeadlessDevice();
         if (!m_Device)
             GTEST_SKIP() << "No Vulkan device available";
     }
@@ -344,26 +344,27 @@ TEST_F(GPUSceneRemoveInstancesTest, ReleasedRowsOfTheLast1024ReleasesAreReadOlde
         row.flags = kInstanceFlagCastsShadows | (i << 16u);
         row.boundingRadius = 1.0f + static_cast<float>(i);
         row.boundingCenter = Vector3(static_cast<float>(i), 2.0f, 3.0f);
+        row.materialIndex = 2u + i;
+        row.skinPaletteOffset = 64u * i;
         const uint32_t slot = scene->AddInstance(row);
         released.push_back(scene->GetInstances()[slot]);
         scene->RemoveInstance(slot);
     }
     uint32_t visits = 0;
-    const auto countVisit = [&visits](const GPUScene::ReleasedInstance&) { ++visits; };
+    const auto countVisit = [&visits](const GPUInstance&) { ++visits; };
     EXPECT_FALSE(scene->ForEachReleasedInstanceSince(firstCursor, countVisit));
     EXPECT_EQ(visits, 0u);
 
     const uint64_t end = scene->GetReleasedSlotCount();
-    std::vector<GPUScene::ReleasedInstance> seen;
-    EXPECT_TRUE(scene->ForEachReleasedInstanceSince(
-        end - kRetainedReleases, [&seen](const GPUScene::ReleasedInstance& row) { seen.push_back(row); }));
+    std::vector<GPUInstance> seen;
+    EXPECT_TRUE(scene->ForEachReleasedInstanceSince(end - kRetainedReleases,
+                                                    [&seen](const GPUInstance& row) { seen.push_back(row); }));
     ASSERT_EQ(seen.size(), kRetainedReleases);
     uint32_t mismatched = 0;
     for (uint32_t i = 0; i < kRetainedReleases; ++i)
     {
-        const GPUInstance& row = released[i + 1u]; // release 0 is out of the ring
-        if (seen[i].Flags != row.flags || seen[i].BoundingRadius != row.boundingRadius ||
-            seen[i].BoundingCenter.x != row.boundingCenter.x)
+        // Release 0 is out of the ring. A released row keeps every field, its skin and its material too.
+        if (std::memcmp(&seen[i], &released[i + 1u], sizeof(GPUInstance)) != 0)
             ++mismatched;
     }
     EXPECT_EQ(mismatched, 0u);

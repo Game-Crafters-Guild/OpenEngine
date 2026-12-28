@@ -17,9 +17,11 @@
 
 #include <nlohmann/json.hpp>
 
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
 
 namespace GameEngine::Engine::Renderer::Pipeline::Nodes
 {
@@ -224,7 +226,9 @@ void TemporalFxaaNode::DeclareForView(ViewDeclare& d)
     }
 
     // ── Resources ──────────────────────────────────────────────────────────
-    const std::string base = "FXAA.View" + std::to_string(static_cast<uint32_t>(d.View.id));
+    // "FXAA.View<id>.<Target>": the view keeps each name after its first use.
+    constexpr std::string_view kNamePrefix = "FXAA.View";
+    constexpr std::array<std::string_view, 2> kHistoryPlane = {".History0", ".History1"};
 
     TextureDesc rgbaDesc{};
     rgbaDesc.width = w;
@@ -244,7 +248,7 @@ void TemporalFxaaNode::DeclareForView(ViewDeclare& d)
     outDesc.persistent = true;
     outDesc.debugName = "FXAA.Output";
     const RenderGraph::RGTexture outColor =
-        d.Frame.ImportPersistentTexture((base + ".Output").c_str(), outDesc);
+        d.Frame.ImportPersistentTexture(d.ViewName(kNamePrefix, ".Output").c_str(), outDesc);
     if (!outColor.IsValid())
         return;
 
@@ -257,14 +261,14 @@ void TemporalFxaaNode::DeclareForView(ViewDeclare& d)
     {
         TextureDesc fxaaDesc = rgbaDesc;
         fxaaDesc.debugName = "FXAA.Edge";
-        fxaaTex = d.Frame.CreateTexture((base + ".Edge").c_str(), fxaaDesc);
+        fxaaTex = d.Frame.CreateTexture(d.ViewName(kNamePrefix, ".Edge").c_str(), fxaaDesc);
 
         // Ping-pong history (persistent): rgb = sharpened LDR, a = raster depth.
         TextureDesc historyDesc = rgbaDesc;
         historyDesc.persistent = true;
         historyDesc.debugName = "FXAA.History";
-        const std::string writeName = base + ".History" + std::to_string(parity);
-        const std::string readName = base + ".History" + std::to_string(parity ^ 1u);
+        const std::string& writeName = d.ViewName(kNamePrefix, kHistoryPlane[parity]);
+        const std::string& readName = d.ViewName(kNamePrefix, kHistoryPlane[parity ^ 1u]);
         historyWrite = d.Frame.ImportPersistentTexture(writeName.c_str(), historyDesc);
         bool historyReadFresh = false;
         historyRead =
@@ -282,6 +286,7 @@ void TemporalFxaaNode::DeclareForView(ViewDeclare& d)
         d.PassName("FXAA").c_str(), Rendering::PassPhase::kDefault,
         [&](RenderGraph::RGPassBuilder& p)
         {
+            p.RequestAsyncCompute();
             p.Read(input, RenderGraph::RGTextureRead::Sampled);
             p.Write(fxaaTex, RenderGraph::RGTextureWrite::Storage);
         },
@@ -302,10 +307,10 @@ void TemporalFxaaNode::DeclareForView(ViewDeclare& d)
             dsDesc.transient = true;
             dsDesc.debugName = "FXAA.Set0";
             auto ds = dev->CreateDescriptorSet(dsDesc);
-            dev->UpdateStorageImageBinding(ds, 0, outTex);
             {
                 NamedDescriptorWriter wd(dev, ds, *meta, 0);
-                if (!wd.TryAddCombinedImageSampler("uSceneColor", inputTex, m_LinearClampSampler))
+                if (!wd.TryAddStorageImage("uOutColor", outTex) ||
+                    !wd.TryAddCombinedImageSampler("uSceneColor", inputTex, m_LinearClampSampler))
                 {
                     if (!m_WarnedBindingMismatch)
                     {
@@ -401,11 +406,11 @@ void TemporalFxaaNode::DeclareForView(ViewDeclare& d)
             dsDesc.transient = true;
             dsDesc.debugName = "FXAAResolve.Set0";
             auto ds = dev->CreateDescriptorSet(dsDesc);
-            dev->UpdateStorageImageBinding(ds, 0, histW);
-            dev->UpdateStorageImageBinding(ds, 1, outTex);
             {
                 NamedDescriptorWriter wd(dev, ds, *m_ResolveMeta, 0);
                 bool ok = true;
+                ok &= wd.TryAddStorageImage("uOutHistory", histW);
+                ok &= wd.TryAddStorageImage("uOutColor", outTex);
                 ok &= wd.TryAddCombinedImageSampler("uCurrent", curTex, m_LinearClampSampler);
                 ok &= wd.TryAddCombinedImageSampler("uDepth", depthTex, m_LinearClampSampler);
                 ok &= wd.TryAddCombinedImageSampler("uHistory", histR, m_LinearClampSampler);

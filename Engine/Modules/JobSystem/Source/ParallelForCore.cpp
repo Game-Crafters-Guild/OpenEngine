@@ -44,7 +44,11 @@
 // caller returns only once the count is zero after its close: a helper
 // running after the caller returned touches only the block, which its own
 // reference keeps alive.
+//
+// SplitParallelFor is the same run with the caller's two halves apart: Start is
+// ForkRun, and Join is the caller's claims, the close and the wait.
 
+#include "JobSystem/SplitParallelFor.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 
 #include "ForkSchedulingClassRun.h"
@@ -52,6 +56,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <chrono>
 #include <cstdio>
 #include <exception>
@@ -69,25 +74,9 @@ static_assert(__cpp_lib_atomic_wait >= 201907L, "ParallelFor parks on std::atomi
 namespace JobSystem
 {
 
-namespace
-{
-
-constexpr size_t kClosed = size_t{1} << (sizeof(size_t) * 8 - 1);
-
-#if GE_DEBUG_INSTRUMENTATION
-std::atomic<void (*)(WorkStealingThreadPool::ClaimHelperPoint)> g_ClaimHelperHook{nullptr};
-std::atomic<uint64> g_ClaimCallerParks{0};
-
-void CallClaimHelperHook(WorkStealingThreadPool::ClaimHelperPoint point)
-{
-    if (auto hook = g_ClaimHelperHook.load(std::memory_order_acquire))
-        hook(point);
-}
-#endif
-
 // One ParallelFor call. Lives in a slab; freed by whoever drops the last
 // reference (the caller after its join, or a helper that ran late).
-struct RunBlock
+struct Detail::ParallelForBlock
 {
     std::atomic<size_t> Claim{0};
     std::atomic<uint32> InProgress{0};
@@ -111,8 +100,27 @@ struct RunBlock
     bool FrameJoined = false;
 #endif
 };
-static_assert(sizeof(RunBlock) <= kTaskSlabSize, "a ParallelFor run block fits one task slab");
-static_assert(alignof(RunBlock) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__, "a task slab is default-aligned");
+static_assert(sizeof(Detail::ParallelForBlock) <= kTaskSlabSize, "a ParallelFor run block fits one task slab");
+static_assert(alignof(Detail::ParallelForBlock) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__,
+              "a task slab is default-aligned");
+
+namespace
+{
+
+using RunBlock = Detail::ParallelForBlock;
+
+constexpr size_t kClosed = size_t{1} << (sizeof(size_t) * 8 - 1);
+
+#if GE_DEBUG_INSTRUMENTATION
+std::atomic<void (*)(WorkStealingThreadPool::ClaimHelperPoint)> g_ClaimHelperHook{nullptr};
+std::atomic<uint64> g_ClaimCallerParks{0};
+
+void CallClaimHelperHook(WorkStealingThreadPool::ClaimHelperPoint point)
+{
+    if (auto hook = g_ClaimHelperHook.load(std::memory_order_acquire))
+        hook(point);
+}
+#endif
 
 RunBlock* CreateRunBlock()
 {
@@ -329,12 +337,12 @@ class ClaimHelper
 };
 
 // The caller's join: wait until no unit is in progress. Called after the
-// caller closed the run.
-void WaitForUnitsInProgress(RunBlock& block)
+// caller closed the run. Returns whether a unit was in progress.
+bool WaitForUnitsInProgress(RunBlock& block)
 {
     uint32 inProgress = block.InProgress.load(std::memory_order_seq_cst);
     if (inProgress == 0)
-        return;
+        return false;
 #if GE_DEBUG_INSTRUMENTATION
     g_ClaimCallerParks.fetch_add(1, std::memory_order_relaxed);
 #endif
@@ -345,7 +353,7 @@ void WaitForUnitsInProgress(RunBlock& block)
             block.InProgress.wait(inProgress, std::memory_order_seq_cst);
             inProgress = block.InProgress.load(std::memory_order_seq_cst);
         } while (inProgress != 0);
-        return;
+        return true;
     }
 
     // A thread that must service worker requests (the browser main thread):
@@ -376,6 +384,14 @@ void WaitForUnitsInProgress(RunBlock& block)
             std::fflush(stderr);
         }
     }
+    return true;
+}
+
+// Closes the run and waits for its units in progress. Returns whether there was one.
+bool CloseAndJoin(RunBlock& block)
+{
+    block.Claim.fetch_or(kClosed, std::memory_order_seq_cst);
+    return WaitForUnitsInProgress(block);
 }
 
 // Publishes helpers until the run's KeepQueued count is queued, at most one
@@ -406,11 +422,11 @@ void KeepHelpersQueued(RunBlock& block, std::atomic<uint32>& unstarted,
 }
 
 // The caller's claims, Stop polled before each and, with KeepQueued, the
-// queued helpers topped up after it.
-void RunCallerUnits(RunBlock& block, const std::function<bool()>* stop, std::atomic<uint32>& unstarted,
-                    size_t (*reserve)(std::atomic<uint32>&, size_t, size_t), size_t budget)
+// queued helpers topped up after it. Returns how many units the caller ran.
+size_t RunCallerUnits(RunBlock& block, const std::function<bool()>* stop, std::atomic<uint32>& unstarted,
+                      size_t (*reserve)(std::atomic<uint32>&, size_t, size_t), size_t budget)
 {
-    for (;;)
+    for (size_t ran = 0;; ++ran)
     {
         if (stop != nullptr && *stop)
         {
@@ -422,12 +438,12 @@ void RunCallerUnits(RunBlock& block, const std::function<bool()>* stop, std::ato
             catch (...)
             {
                 RecordExceptionAndStop(block);
-                return;
+                return ran;
             }
             if (stopRequested)
             {
                 StopRun(block);
-                return;
+                return ran;
             }
         }
         if (block.KeepQueued != nullptr)
@@ -439,12 +455,12 @@ void RunCallerUnits(RunBlock& block, const std::function<bool()>* stop, std::ato
             catch (...)
             {
                 RecordExceptionAndStop(block);
-                return;
+                return ran;
             }
         }
         const size_t unit = block.Claim.fetch_add(1, std::memory_order_seq_cst);
         if (!IsOpenWithUnitsLeft(unit, block.UnitCount))
-            return;
+            return ran;
         RunUnit(block, unit);
     }
 }
@@ -455,11 +471,7 @@ class CloseAndJoinOnExit
 {
   public:
     explicit CloseAndJoinOnExit(RunBlock& block) : m_Block(block) {}
-    ~CloseAndJoinOnExit()
-    {
-        m_Block.Claim.fetch_or(kClosed, std::memory_order_seq_cst);
-        WaitForUnitsInProgress(m_Block);
-    }
+    ~CloseAndJoinOnExit() { CloseAndJoin(m_Block); }
 
     CloseAndJoinOnExit(const CloseAndJoinOnExit&) = delete;
     CloseAndJoinOnExit& operator=(const CloseAndJoinOnExit&) = delete;
@@ -468,8 +480,8 @@ class CloseAndJoinOnExit
     RunBlock& m_Block;
 };
 
-// The caller's reference to its block, dropped on every exit, a throw from
-// the publish included. Declared before the join, so it is dropped after it.
+// The caller's reference to its block, dropped on every exit. Declared before
+// the join, so it is dropped after it.
 class CallerReference
 {
   public:
@@ -498,6 +510,13 @@ bool RunEveryUnitOnTheCaller(bool (*invoke)(void* body, size_t unit), void* body
     return true;
 }
 
+// Throws the first exception of a joined run again.
+void RethrowFirst(RunBlock& block)
+{
+    if (block.HasException.load(std::memory_order_acquire))
+        std::rethrow_exception(std::exchange(block.Exception, nullptr));
+}
+
 } // namespace
 
 #if GE_DEBUG_INSTRUMENTATION
@@ -512,6 +531,69 @@ uint64 WorkStealingThreadPool::GetClaimCallerParksForTests()
 }
 #endif
 
+Detail::ParallelForBlock* WorkStealingThreadPool::ForkRun(WorkStealingThreadPool& pool,
+                                                          bool (*invoke)(void* body, size_t unit), void* body,
+                                                          size_t unitCount, size_t mostHelpers,
+                                                          const ParallelForOptions& options)
+{
+    const bool mayPublish = !pool.m_InlineMode && !pool.IsShuttingDown() && mostHelpers > 0;
+    const std::function<size_t()>* keepQueued =
+        (mayPublish && options.HelpersToKeepQueued != nullptr && *options.HelpersToKeepQueued)
+            ? options.HelpersToKeepQueued
+            : nullptr;
+    const size_t asked = options.Helpers == ParallelForOptions::kAllWorkers ? pool.GetWorkerCount() : options.Helpers;
+    const size_t wanted = mayPublish ? std::min({asked, mostHelpers, kStackBatch}) : 0;
+    // Helpers take the forking body's class; a Background ask demotes them.
+    const JobPriority helperClass =
+        options.HelperPriority == JobPriority::Background ? JobPriority::Background : CallerContext().Class;
+    std::atomic<uint32>& unstarted = pool.m_Counters.UnstartedForkTasks[static_cast<size_t>(helperClass)];
+    const size_t budget = kMaxUnstartedForkTasksPerWorker * pool.GetWorkerCount();
+    const size_t helpers = wanted == 0 ? 0 : ReserveForkTasks(unstarted, wanted, budget);
+    // A run that may publish helpers later needs its block even with none now.
+    if (helpers == 0 && keepQueued == nullptr)
+        return nullptr;
+
+    RunBlock* block = CreateRunBlock();
+    block->UnitCount = unitCount;
+    block->Invoke = invoke;
+    block->Body = body;
+    block->Admission = options.Admission;
+    block->KeepQueued = keepQueued;
+    block->Queued.store(static_cast<uint32>(helpers), std::memory_order_relaxed);
+    block->Pool = &pool;
+    block->HelperClass = helperClass;
+    block->ForkSchedulingClass = GameEngine::Platform::GetCurrentThreadSchedulingClass();
+#if GE_DEBUG_INSTRUMENTATION
+    block->FrameJoined = GameEngine::Memory::Detail::IsFrameJoined();
+#endif
+    // The caller's reference and one per helper, counted before any helper
+    // can run and drop its own.
+    block->References.store(static_cast<uint32>(helpers + 1), std::memory_order_relaxed);
+    if (helpers == 0)
+        return block;
+    try
+    {
+        ClaimHelper staging[kStackBatch];
+        for (size_t i = 0; i < helpers; ++i)
+            staging[i] = ClaimHelper(block, &unstarted);
+        pool.EnqueueWorkBatch(staging, helpers, block->HelperClass);
+    }
+    catch (...)
+    {
+        CloseAndJoin(*block);
+        DropReference(block);
+        throw;
+    }
+    return block;
+}
+
+size_t WorkStealingThreadPool::RunCallerSide(Detail::ParallelForBlock& block, const std::function<bool()>* stop)
+{
+    std::atomic<uint32>& unstarted = block.Pool->m_Counters.UnstartedForkTasks[static_cast<size_t>(block.HelperClass)];
+    return RunCallerUnits(block, stop, unstarted, &ReserveForkTasks,
+                          kMaxUnstartedForkTasksPerWorker * block.Pool->GetWorkerCount());
+}
+
 bool WorkStealingThreadPool::RunParallelFor(WorkStealingThreadPool* pool, bool (*invoke)(void* body, size_t unit),
                                             void* body, size_t unitCount, const ParallelForOptions& options)
 {
@@ -522,61 +604,86 @@ bool WorkStealingThreadPool::RunParallelFor(WorkStealingThreadPool* pool, bool (
     // context (Normal outside a body). Without it IsExecutingJob() inside a
     // unit would depend on which thread claimed the unit.
     const JobBodyScope callerUnits(CallerContext());
-    if (pool == nullptr)
+    RunBlock* const block =
+        pool == nullptr ? nullptr : ForkRun(*pool, invoke, body, unitCount, unitCount - 1, options);
+    if (block == nullptr)
         return RunEveryUnitOnTheCaller(invoke, body, unitCount, options.Stop);
 
-    const bool mayPublish = !pool->m_InlineMode && !pool->IsShuttingDown() && unitCount > 1;
-    const std::function<size_t()>* keepQueued =
-        (mayPublish && options.HelpersToKeepQueued != nullptr && *options.HelpersToKeepQueued)
-            ? options.HelpersToKeepQueued
-            : nullptr;
-    const size_t asked = options.Helpers == ParallelForOptions::kAllWorkers ? pool->GetWorkerCount() : options.Helpers;
-    const size_t wanted = mayPublish ? std::min({asked, unitCount - 1, kStackBatch}) : 0;
-    // Helpers take the forking body's class; a Background ask demotes them.
-    const JobPriority helperClass =
-        options.HelperPriority == JobPriority::Background ? JobPriority::Background : CallerContext().Class;
-    std::atomic<uint32>& unstarted = pool->m_Counters.UnstartedForkTasks[static_cast<size_t>(helperClass)];
-    const size_t budget = kMaxUnstartedForkTasksPerWorker * pool->GetWorkerCount();
-    const size_t helpers = wanted == 0 ? 0 : ReserveForkTasks(unstarted, wanted, budget);
-    // A run that may publish helpers later needs its block even with none now.
-    if (helpers == 0 && keepQueued == nullptr)
-        return RunEveryUnitOnTheCaller(invoke, body, unitCount, options.Stop);
-
-    RunBlock* block = CreateRunBlock();
-    block->UnitCount = unitCount;
-    block->Invoke = invoke;
-    block->Body = body;
-    block->Admission = options.Admission;
-    block->KeepQueued = keepQueued;
-    block->Queued.store(static_cast<uint32>(helpers), std::memory_order_relaxed);
-    block->Pool = pool;
-    block->HelperClass = helperClass;
-    block->ForkSchedulingClass = GameEngine::Platform::GetCurrentThreadSchedulingClass();
-#if GE_DEBUG_INSTRUMENTATION
-    block->FrameJoined = GameEngine::Memory::Detail::IsFrameJoined();
-#endif
-    // The caller's reference and one per helper, counted before any helper
-    // can run and drop its own.
-    block->References.store(static_cast<uint32>(helpers + 1), std::memory_order_relaxed);
     const CallerReference reference(block);
-
     {
         const CloseAndJoinOnExit join(*block);
-        if (helpers > 0)
-        {
-            ClaimHelper staging[kStackBatch];
-            for (size_t i = 0; i < helpers; ++i)
-                staging[i] = ClaimHelper(block, &unstarted);
-            pool->EnqueueWorkBatch(staging, helpers, block->HelperClass);
-        }
-        RunCallerUnits(*block, options.Stop, unstarted, &ReserveForkTasks, budget);
+        RunCallerSide(*block, options.Stop);
     }
-
     const bool stopped = block->Stopped.load(std::memory_order_relaxed);
-    std::exception_ptr thrown = block->HasException.load(std::memory_order_acquire) ? block->Exception : nullptr;
-    if (thrown)
-        std::rethrow_exception(thrown);
+    RethrowFirst(*block);
     return !stopped;
+}
+
+SplitParallelFor::~SplitParallelFor()
+{
+    Cancel();
+}
+
+void SplitParallelFor::StartRun(WorkStealingThreadPool* pool, bool (*invoke)(void* body, size_t unit), void* body,
+                                size_t unitCount, size_t helpers)
+{
+    assert(!IsPending() && "SplitParallelFor: join or cancel the pending run before the next Start");
+    ParallelForOptions options;
+    options.Helpers = helpers;
+    m_Block = pool == nullptr ? nullptr
+                              : WorkStealingThreadPool::ForkRun(*pool, invoke, body, unitCount, unitCount, options);
+    m_Invoke = invoke;
+    m_Body = body;
+    m_UnitCount = unitCount;
+#if GE_DEBUG_INSTRUMENTATION
+    // The frame advance asserts that the frame ended every run it started.
+    m_FrameJoined = GameEngine::Memory::Detail::IsFrameJoined();
+    if (m_FrameJoined)
+        GameEngine::Memory::Detail::AddOutstandingJoinedRun();
+#endif
+}
+
+Detail::ParallelForBlock* SplitParallelFor::EndRun()
+{
+#if GE_DEBUG_INSTRUMENTATION
+    if (std::exchange(m_FrameJoined, false))
+        GameEngine::Memory::Detail::RemoveOutstandingJoinedRun();
+#endif
+    m_Invoke = nullptr;
+    return std::exchange(m_Block, nullptr);
+}
+
+SplitParallelFor::JoinReport SplitParallelFor::Join()
+{
+    JoinReport report;
+    if (!IsPending())
+        return report;
+    // The caller's units are job bodies too, as in RunParallelFor.
+    const WorkStealingThreadPool::JobBodyScope callerUnits(WorkStealingThreadPool::CallerContext());
+    const auto invoke = m_Invoke;
+    RunBlock* const block = EndRun();
+    if (block == nullptr)
+    {
+        report.UnitsOnCaller = m_UnitCount;
+        RunEveryUnitOnTheCaller(invoke, m_Body, m_UnitCount, nullptr);
+        return report;
+    }
+    const CallerReference reference(block);
+    report.UnitsOnCaller = WorkStealingThreadPool::RunCallerSide(*block, nullptr);
+    report.Waited = CloseAndJoin(*block);
+    RethrowFirst(*block);
+    return report;
+}
+
+void SplitParallelFor::Cancel()
+{
+    if (!IsPending())
+        return;
+    RunBlock* const block = EndRun();
+    if (block == nullptr)
+        return;
+    CloseAndJoin(*block);
+    DropReference(block);
 }
 
 } // namespace JobSystem

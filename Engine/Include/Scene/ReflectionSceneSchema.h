@@ -15,23 +15,62 @@
 #include "Scene/SceneSchemaRegistry.h"  // ISceneComponentSchema
 
 #include <cstddef>
+#include <cstdint>
 #include <span>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
+
+namespace GameEngine::ECS
+{
+struct ComponentLayoutChange;
+struct FieldInfo;
+} // namespace GameEngine::ECS
 
 namespace GameEngine::Scene
 {
 
+// One field line of a component without the name of the component: "Speed" or "Table1.Count", and its value.
+struct FieldLine
+{
+    std::string Key;
+    std::string Value;
+
+    bool operator==(const FieldLine&) const = default;
+};
+
+// Whether a field of the component or struct `typeId`, or of an element of one of its struct arrays, is an entity: its
+// line names the entity by the id that the save gives it.
+bool HoldsEntityField(ECS::ComponentTypeId typeId);
+
+// Whether ReflectionSceneSchema::EnumerateAssetReferences can visit a reference in the component or struct `typeId`.
+bool HoldsAssetField(ECS::ComponentTypeId typeId);
+
+// Whether a load can give the line `key` of the component `typeId` to a field that is not named `name`.
+bool ReadsAsAnotherField(ECS::ComponentTypeId typeId, std::string_view key, std::string_view name);
+
+// Appends the lines that a save before the reload writes for `field`, one of change.OldFields. `bytes` are those of a
+// `component` that still has the old layout. Reads the tables in `change`: the registry has the new ones.
+void WriteReplacedFieldLines(const ECS::ComponentLayoutChange& change, std::string_view component,
+                             const ECS::FieldInfo& field, std::span<const std::uint8_t> bytes,
+                             const SceneWriteContext& ctx, std::vector<FieldLine>& out);
+
 class ReflectionSceneSchema final : public ISceneComponentSchema
 {
   public:
-    // `simpleName` is the unqualified component name written to files (e.g. "Jumpable"); it must
-    // resolve back via ComponentFieldRegistry::FindByName on load.
-    ReflectionSceneSchema(ECS::ComponentTypeId typeId, std::string simpleName);
+    // `name` is the name of the component in files, "Jumpable" or "Combat::Health". SceneSchemaRegistry::Find must
+    // lead it back to `typeId` at a load.
+    ReflectionSceneSchema(ECS::ComponentTypeId typeId, std::string name);
 
     std::string_view GetComponentName() const override { return m_Name; }
-    bool IsPresent(const ECS::World& world, ECS::EntityHandle entity) const override;
+    // The type that this schema serializes, so IsPresent reads that type. The engine makes this schema on demand and
+    // does not register it; a test that registers it claims the type (SceneSchemaRegistry::Register).
+    ECS::ComponentTypeId GetOwnedComponentType() const override { return m_TypeId; }
+    // False for a type that holds an entity field: its line names the entity by the id that the save gives it.
+    bool LinesFollowComponentBytes() const override;
+    // By the asset type of the field.
+    bool IsSavedInSettings(const ECS::World& world, ECS::EntityHandle entity, std::string_view property) const override;
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, const SceneWriteContext& ctx,
                    std::vector<std::string>& outLines) const override;
     bool ApplyProperty(ECS::World& world, ECS::EntityHandle entity, const SceneReadContext& ctx,
@@ -41,8 +80,8 @@ class ReflectionSceneSchema final : public ISceneComponentSchema
                          std::string* outError, std::size_t* outFailedIndex) const override;
     bool AddDefault(ECS::World& world, ECS::EntityHandle entity, std::string* outError) const override;
     bool Remove(ECS::World& world, ECS::EntityHandle entity) const override;
-    // Every non-null asset reference field (AssetRef<T> and arrays of them), named by the key its
-    // scene line uses ("Texture", "Meshes2"), so ApplyProperty clears it.
+    // Every non-null asset reference field (AssetRef<T>, arrays of them and the ones inside struct arrays), named by
+    // the key its scene line uses ("Texture", "Meshes2", "Parts3.Mesh"), so ApplyProperty clears it.
     void EnumerateAssetReferences(const ECS::World& world, ECS::EntityHandle entity,
                                   const AssetRefVisitor& visitor) const override;
 

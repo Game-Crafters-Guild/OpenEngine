@@ -4,9 +4,6 @@
 #include "Platform/Capabilities.h"
 
 #ifdef _WIN32
-// Winsock fd_set holds 64 sockets by default; listen + wake + kMaxClients(64)
-// exceeds that and FD_SET silently drops the overflow. Must precede winsock2.h.
-#define FD_SETSIZE 130
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
@@ -14,6 +11,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
+#include <poll.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <cerrno>
@@ -37,14 +35,27 @@ using SocketType = SOCKET;
 static constexpr SocketType kInvalidSock = INVALID_SOCKET;
 static inline int SocketClose(SocketType s) { return closesocket(s); }
 static inline bool SocketError(int result) { return result == SOCKET_ERROR; }
+using PollEntry = WSAPOLLFD;
+// Normal data only: on Winsock POLLIN also reports out-of-band data, which a blocking recv does not return.
+static constexpr short kPollReadable = POLLRDNORM;
+static inline int PollSockets(PollEntry* entries, size_t count, int timeoutMs)
+{
+    return WSAPoll(entries, static_cast<ULONG>(count), timeoutMs);
+}
 #else
 using SocketType = int;
 static constexpr SocketType kInvalidSock = -1;
 static inline int SocketClose(SocketType s) { return ::close(s); }
 static inline bool SocketError(int result) { return result < 0; }
+using PollEntry = pollfd;
+static constexpr short kPollReadable = POLLIN;
+static inline int PollSockets(PollEntry* entries, size_t count, int timeoutMs)
+{
+    return ::poll(entries, static_cast<nfds_t>(count), timeoutMs);
+}
 #endif
 
-static constexpr int kSelectTimeoutMs = 50;
+static constexpr int kPollTimeoutMs = 50;
 static constexpr int kRecvBufferSize = 4096;
 static constexpr int kWakeDrainBufferSize = 16;
 // Parallel automation (the integration harness fires concurrent IPC calls,
@@ -52,9 +63,6 @@ static constexpr int kWakeDrainBufferSize = 16;
 // a small cap. A rejected connect surfaces as an opaque ECONNRESET that
 // callers misread as an editor crash, so keep this comfortably high.
 static constexpr int kMaxClients = 64;
-// listen + wake + kMaxClients sockets must fit the fd_set or FD_SET silently
-// drops the overflow (the FD_SETSIZE define at the top of this file).
-static_assert(kMaxClients + 2 <= FD_SETSIZE, "raise FD_SETSIZE alongside kMaxClients");
 static constexpr auto kStartupTimeout = std::chrono::seconds(2);
 
 // The refusal for a request whose handler threw. It is also logged: only the caller reads the reply.
@@ -62,6 +70,26 @@ static nlohmann::json RefuseThrownRequest(const std::string& method, const std::
 {
     LOG_ERROR("EditorDebugServer: {} failed: {}", method, refusal);
     return Editor::RefuseRequest(refusal);
+}
+
+// One poll of a deferred response. A poll that throws answers its request with the refusal that a
+// throwing handler gets, so a deferred request fails as its first half would.
+static bool PollDeferred(const EditorDebugServer::DeferredPollFn& poll, const std::string& method,
+                         nlohmann::json& result)
+{
+    try
+    {
+        return poll(result);
+    }
+    catch (const std::exception& e)
+    {
+        result = RefuseThrownRequest(method, std::string("Handler exception: ") + e.what());
+    }
+    catch (...)
+    {
+        result = RefuseThrownRequest(method, "Handler threw a non-standard exception");
+    }
+    return true;
 }
 
 static inline int LastSocketError()
@@ -73,11 +101,8 @@ static inline int LastSocketError()
 #endif
 }
 
-// select() has been observed failing in long-running editor sessions,
-// which previously killed the network thread silently (the listener
-// vanished while the editor kept running). Append the failure to a
-// side-file so the evidence survives even if the process later dies
-// before its buffered stdout log flushes.
+// A failed wait must leave evidence: the editor keeps running without its debug server. The failure goes
+// to a side-file, which survives a process that dies before its buffered stdout log flushes.
 static void AppendServerDiag(const char* what, int err, size_t clientCount)
 {
     // Anchored to the exe, not the cwd — the editor may be launched from
@@ -93,10 +118,10 @@ static void AppendServerDiag(const char* what, int err, size_t clientCount)
     }
 }
 
-// A persistent select() failure must not pin a core or flood the log/diag
+// A persistent poll failure must not pin a core or flood the log/diag
 // file: report the first few occurrences, then recover quietly with a
 // backoff each iteration.
-static constexpr int kMaxSelectFailureReports = 8;
+static constexpr int kMaxPollFailureReports = 8;
 
 static void SetSocketNonBlocking(SocketType sock)
 {
@@ -108,11 +133,9 @@ static void SetSocketNonBlocking(SocketType sock)
 #endif
 }
 
-// Loopback UDP socket the network thread parks in its select() set. Responses
-// are produced on the main thread while the network thread sleeps in select()
-// with no inbound traffic (the client is waiting on us), so without a wake the
-// response sits queued until the poll timeout expires — a flat latency tax on
-// every request. A one-byte datagram to this socket wakes select() instantly.
+// Loopback UDP socket that the network thread polls with the others. A response that the main thread
+// queues while the poll waits goes out only at the poll timeout; a one-byte datagram to this socket
+// ends the poll at once.
 static SocketType CreateWakeSocket(uint16_t& outPort)
 {
     outPort = 0;
@@ -275,6 +298,8 @@ bool EditorDebugServer::Start(uint16_t port)
     m_WakePending.store(false, std::memory_order_relaxed);
 
     m_Running.store(true, std::memory_order_relaxed);
+    // A thread of its own, not a job: the poll loop runs until Stop(). The port and the Network
+    // handlers answer on this thread, so they answer while the main thread or the job system stalls.
     m_NetworkThread = std::thread(&EditorDebugServer::NetworkThreadFunc, this, port);
 
     bool started = false;
@@ -356,7 +381,7 @@ void EditorDebugServer::FlushPendingRequests()
     {
         const Editor::DebugRequestGateContext context{it->method, it->clientId, nullptr, it->requestId, m_Undo};
         nlohmann::json result;
-        if (it->poll(result))
+        if (PollDeferred(it->poll, it->method, result))
         {
             if (std::string* line = Editor::SerializedReplyLine(result))
             {
@@ -468,7 +493,7 @@ void EditorDebugServer::SignalStartupComplete(bool succeeded)
 }
 
 // ---------------------------------------------------------------------------
-// Network thread: single select() loop over listen socket + all clients
+// Network thread: single poll loop over listen socket + all clients
 // ---------------------------------------------------------------------------
 
 struct ClientState
@@ -476,6 +501,7 @@ struct ClientState
     SocketType socket = kInvalidSock;
     uint32_t id = 0;
     std::string recvBuffer;
+    bool readable = false; // what this round's poll said of the socket
 };
 
 void EditorDebugServer::NetworkThreadFunc(uint16_t port)
@@ -548,60 +574,54 @@ try
     uint16_t wakePort = 0;
     SocketType wakeSock = CreateWakeSocket(wakePort);
     if (wakeSock == kInvalidSock)
-        LOG_WARNING("EditorDebugServer: wake socket unavailable — responses flush on the {}ms poll", kSelectTimeoutMs);
+        LOG_WARNING("EditorDebugServer: wake socket unavailable — responses flush on the {}ms poll", kPollTimeoutMs);
     m_WakePort.store(wakePort, std::memory_order_relaxed);
 
     SignalStartupComplete(true);
 
     std::vector<ClientState> clients;
+    std::vector<PollEntry> pollEntries; // the listen socket, the clients in order, the wake socket
+    pollEntries.reserve(kMaxClients + 2);
     uint32_t nextClientId = 1;
-    int consecutiveSelectFailures = 0;
+    int consecutivePollFailures = 0;
     char recvBuf[kRecvBufferSize];
 
     while (!m_ShutdownRequested.load(std::memory_order_relaxed))
     {
-        // Build fd_set: listen socket + wake socket + all client sockets.
-        fd_set readSet;
-        FD_ZERO(&readSet);
-        FD_SET(listenSock, &readSet);
-        int nfds = static_cast<int>(listenSock) + 1;
+        // poll() takes a socket of any descriptor number. The numbers count every file that the process
+        // holds, and an editor with a large project holds more than an fd_set has room for.
+        pollEntries.clear();
+        pollEntries.push_back({listenSock, kPollReadable, 0});
+        for (const auto& c : clients)
+            pollEntries.push_back({c.socket, kPollReadable, 0});
         if (wakeSock != kInvalidSock)
-        {
-            FD_SET(wakeSock, &readSet);
-            if (static_cast<int>(wakeSock) + 1 > nfds)
-                nfds = static_cast<int>(wakeSock) + 1;
-        }
-        for (auto& c : clients)
-        {
-            FD_SET(c.socket, &readSet);
-            if (static_cast<int>(c.socket) + 1 > nfds)
-                nfds = static_cast<int>(c.socket) + 1;
-        }
+            pollEntries.push_back({wakeSock, kPollReadable, 0});
 
-        timeval timeout{};
-        timeout.tv_sec = 0;
-        timeout.tv_usec = kSelectTimeoutMs * 1000;
-
-        int selectResult = select(nfds, &readSet, nullptr, nullptr, &timeout);
-        if (SocketError(selectResult))
+        const int pollResult = PollSockets(pollEntries.data(), pollEntries.size(), kPollTimeoutMs);
+        const bool listenReadable = pollResult > 0 && pollEntries.front().revents != 0;
+        const bool wakeReadable = pollResult > 0 && wakeSock != kInvalidSock && pollEntries.back().revents != 0;
+        for (size_t i = 0; i < clients.size(); ++i)
+            clients[i].readable = pollResult > 0 && pollEntries[i + 1].revents != 0;
+        // poll() reports a closed socket by entry, not as a failure. A closed client fails its recv below.
+        const bool ownSocketClosed = (listenReadable && (pollEntries.front().revents & POLLNVAL) != 0) ||
+                                     (wakeReadable && (pollEntries.back().revents & POLLNVAL) != 0);
+        if (SocketError(pollResult) || ownSocketClosed)
         {
-            const int err = LastSocketError();
+            const int err = SocketError(pollResult) ? LastSocketError() : 0;
 #ifndef _WIN32
             // EINTR is routine under profilers/timers/debuggers — retry
             // without touching clients.
             if (err == EINTR)
                 continue;
 #endif
-            // A dying client socket (or an external component interfering with
-            // the process's socket state) can fail select(). Breaking here used
-            // to silently kill the server for the rest of the session — instead
-            // drop all clients, revive the listener if needed, and keep serving.
-            ++consecutiveSelectFailures;
-            if (consecutiveSelectFailures <= kMaxSelectFailureReports)
+            // An external component can interfere with the process's socket state.
+            // Drop all clients, revive the listener if needed, and keep serving.
+            ++consecutivePollFailures;
+            if (consecutivePollFailures <= kMaxPollFailureReports)
             {
-                LOG_ERROR("EditorDebugServer: select failed (err={}, clients={}, streak={}) — resetting clients",
-                          err, clients.size(), consecutiveSelectFailures);
-                AppendServerDiag("select-failed", err, clients.size());
+                LOG_ERROR("EditorDebugServer: poll failed (err={}, clients={}, streak={}) — resetting clients",
+                          err, clients.size(), consecutivePollFailures);
+                AppendServerDiag("poll-failed", err, clients.size());
             }
 
             for (auto& c : clients)
@@ -639,24 +659,24 @@ try
                     AppendServerDiag("listen-unrecoverable", reviveErr, 0);
                     break;
                 }
-                LOG_WARNING("EditorDebugServer: listen socket recreated after select failure");
+                LOG_WARNING("EditorDebugServer: listen socket recreated after poll failure");
                 AppendServerDiag("listen-recreated", 0, 0);
             }
-            // The wake socket may equally be the fd that poisoned select() —
+            // The wake socket may equally be the one that failed —
             // rebuild it too so a recovered server keeps its low-latency path.
             if (wakeSock != kInvalidSock)
                 SocketClose(wakeSock);
             wakeSock = CreateWakeSocket(wakePort);
             m_WakePort.store(wakePort, std::memory_order_relaxed);
-            // select() returns immediately on error (the timeout is not
+            // The poll returns immediately on error (the timeout is not
             // consumed) — without this a persistent failure spins the thread.
-            std::this_thread::sleep_for(std::chrono::milliseconds(kSelectTimeoutMs));
+            std::this_thread::sleep_for(std::chrono::milliseconds(kPollTimeoutMs));
             continue;
         }
-        consecutiveSelectFailures = 0;
+        consecutivePollFailures = 0;
 
-        // Drain wake datagrams — their only job was to interrupt select().
-        if (wakeSock != kInvalidSock && selectResult > 0 && FD_ISSET(wakeSock, &readSet))
+        // Drain wake datagrams — their only job was to end the poll.
+        if (wakeReadable)
         {
             char drainBuf[kWakeDrainBufferSize];
             while (recv(wakeSock, drainBuf, sizeof(drainBuf), 0) > 0)
@@ -669,7 +689,7 @@ try
         m_WakePending.store(false, std::memory_order_relaxed);
 
         // Accept new connections.
-        if (selectResult > 0 && FD_ISSET(listenSock, &readSet))
+        if (listenReadable)
         {
             SocketType newSock = accept(listenSock, nullptr, nullptr);
             if (newSock != kInvalidSock)
@@ -705,7 +725,7 @@ try
         for (size_t i = 0; i < clients.size(); )
         {
             auto& c = clients[i];
-            if (selectResult > 0 && FD_ISSET(c.socket, &readSet))
+            if (c.readable)
             {
                 auto bytesRead = recv(c.socket, recvBuf, kRecvBufferSize, 0);
                 if (bytesRead <= 0)
@@ -922,7 +942,7 @@ void EditorDebugServer::WakeNetworkThread()
     const uint16_t wakePort = m_WakePort.load(std::memory_order_relaxed);
     const intptr_t sendSock = m_WakeSendSocket.load(std::memory_order_relaxed);
     if (wakePort == 0 || sendSock < 0)
-        return; // Wake path unavailable — the 50ms select() poll picks it up.
+        return; // Wake path unavailable — the 50ms poll picks it up.
 
     // Coalesce bursts (FlushPendingRequests can emit many responses per
     // frame): one in-flight datagram flushes the whole queue. The network
@@ -953,8 +973,31 @@ void EditorDebugServer::EnqueueRenderCallback(RenderCallback cb)
     m_RenderCallbacks.push_back({std::move(cb)});
 }
 
-void EditorDebugServer::RunRenderCallbacks()
+void EditorDebugServer::SetPrimaryFrameCallbacks(std::function<bool()> wantsComposite, std::function<void(bool)> onFrame)
 {
+    m_WantsComposite = std::move(wantsComposite);
+    m_OnPrimaryFrame = std::move(onFrame);
+}
+
+bool EditorDebugServer::WantsComposite(bool primary) const
+{
+    return !m_RenderCallbacks.empty() || (primary && !m_PrimaryRendered && m_WantsComposite && m_WantsComposite());
+}
+
+void EditorDebugServer::EndFrame()
+{
+    if (!m_PrimaryRendered && m_OnPrimaryFrame)
+        m_OnPrimaryFrame(false);
+    m_PrimaryRendered = false;
+}
+
+void EditorDebugServer::RunRenderCallbacks(bool primary)
+{
+    if (primary && !m_PrimaryRendered && m_OnPrimaryFrame)
+    {
+        m_PrimaryRendered = true;
+        m_OnPrimaryFrame(true);
+    }
     if (m_RenderCallbacks.empty())
         return;
 

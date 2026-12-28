@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <numbers>
 #include <vector>
 
@@ -15,6 +16,8 @@ using namespace GameEngine;
 
 namespace
 {
+
+constexpr Wind::WindSettings kBreeze{.BlowsTowardDegrees = 30.0f, .SpeedMetersPerSecond = 8.0f, .Gustiness = 0.35f};
 
 void ExpectVectorNear(const Mathematics::Vector3& actual, const Mathematics::Vector3& expected, float tolerance)
 {
@@ -52,15 +55,23 @@ std::vector<float> NowOverSteadyOnAGrid(const Wind::WindQuery& query)
 
 } // namespace
 
-TEST(WindQuery, TheDefaultIsEightMetersPerSecondTowardThirtyDegreesEverywhere)
+TEST(WindQuery, AUniformProfileKeepsItsHeadingAndSpeed)
+{
+    const Wind::WindQuery query(kBreeze, {}, {});
+    const auto mean = query.SampleMean({-5.0e4, 900.0, 1.0e5});
+    ExpectVectorNear(mean.Velocity, FlatWind(30.0f, 8.0f), 1.0e-5f);
+    EXPECT_FLOAT_EQ(mean.Gustiness, 0.35f);
+}
+
+TEST(WindQuery, AnEmptyProfileIsCalmAtEveryHeight)
 {
     const Wind::WindQuery query;
     for (const Mathematics::WorldPosition& point :
          {Mathematics::WorldPosition{}, Mathematics::WorldPosition{-5.0e4, 900.0, 1.0e5}})
     {
         const Wind::WindSample mean = query.SampleMean(point);
-        ExpectVectorNear(mean.Velocity, FlatWind(30.0f, 8.0f), 1.0e-5f);
-        EXPECT_FLOAT_EQ(mean.Gustiness, 0.35f);
+        ExpectVectorNear(mean.Velocity, {}, 0.0f);
+        EXPECT_FLOAT_EQ(mean.Gustiness, 0.0f);
     }
 }
 
@@ -123,7 +134,7 @@ TEST(WindQuery, ALayerAtHeightZeroHoldsAtZeroAndAbove)
 // The wind now rises and falls about the steady wind along its direction, inside 1 -/+ Gustiness of it.
 TEST(WindQuery, TheWindNowStaysInTheGustinessBandAlongTheSteadyWind)
 {
-    const Wind::WindQuery query(Wind::WindSettings{}, Wind::WindFrame(), {350.0, 0.0, -120.0});
+    const Wind::WindQuery query(kBreeze, Wind::WindFrame(), {350.0, 0.0, -120.0});
     const float gustiness = query.Settings().Gustiness;
     for (const float factor : NowOverSteadyOnAGrid(query))
     {
@@ -136,7 +147,7 @@ TEST(WindQuery, TheWindNowStaysInTheGustinessBandAlongTheSteadyWind)
 // and its gusts reach both ends of the Gustiness band.
 TEST(WindQuery, TheWindNowAveragesTheSteadyWindAndReachesBothEndsOfTheBand)
 {
-    const Wind::WindQuery query(Wind::WindSettings{}, Wind::WindFrame(), {350.0, 0.0, -120.0});
+    const Wind::WindQuery query(kBreeze, Wind::WindFrame(), {350.0, 0.0, -120.0});
     const float gustiness = query.Settings().Gustiness;
     const std::vector<float> factors = NowOverSteadyOnAGrid(query);
     float sum = 0.0f;
@@ -160,4 +171,46 @@ TEST(WindQuery, OnAPlanetTheWindFollowsTheSurfaceAndIsStillAtThePoles)
     ExpectVectorNear(query.SampleMean({5010.0, -5000.0, 0.0}).Velocity, {0.0f, 6.0f, 0.0f}, 1.0e-4f);
     ExpectVectorNear(query.SampleMean({0.0, 0.0, 0.0}).Velocity, {0.0f, 0.0f, 0.0f}, 0.0f);
     ExpectVectorNear(query.SampleNow({0.0, -10000.0, 0.0}), {0.0f, 0.0f, 0.0f}, 0.0f);
+}
+
+TEST(WindQuery, VerticalWindHasNoDirectionAtThePlanetCenter)
+{
+    Wind::WindSettings settings{};
+    settings.SpeedMetersPerSecond = 0.0f;
+    settings.VerticalSpeed = 4.0f;
+    const Wind::WindQuery query(settings, Wind::WindFrame::Planet({}, 5000.0), {});
+    ExpectVectorNear(query.SampleMean({}).Velocity, {}, 0.0f);
+    ExpectVectorNear(query.SampleMean({5000.0, 0.0, 0.0}).Velocity, {4.0f, 0.0f, 0.0f}, 1e-5f);
+}
+
+TEST(WindQuery, SampleMeanAtHeightMatchesSampleMeanInLocalAxes)
+{
+    Wind::WindSettings settings{};
+    settings.BlowsTowardDegrees = 15.0f;
+    settings.SpeedMetersPerSecond = 8.3f;
+    settings.VerticalSpeed = 1.5f;
+    settings.Gustiness = 0.45f;
+    settings.Layers[0] = {-50.0f, 200.0f, 6.0f, -0.5f};
+    settings.Layers[1] = {100.0f, 125.0f, 19.1f, 0.25f};
+    settings.Layers[2] = {300.0f, 270.0f, 12.0f, 0.0f};
+    settings.LayerCount = 3;
+
+    const Wind::WindQuery flatQuery(settings, Wind::WindFrame(), {});
+    for (const float height : {-100.0f, -50.0f, -25.0f, 0.0f, 50.0f, 100.0f, 200.0f, 300.0f, 500.0f})
+    {
+        const Wind::WindSample atHeight = flatQuery.SampleMeanAtHeight(height);
+        const Wind::WindSample atPoint = flatQuery.SampleMean({0.0, static_cast<double>(height), 0.0});
+        ExpectVectorNear(atHeight.Velocity, atPoint.Velocity, 1.0e-5f);
+        EXPECT_FLOAT_EQ(atHeight.Gustiness, atPoint.Gustiness);
+    }
+
+    // On a planet, SampleMeanAtHeight still reports local East / Up / North independent of poles.
+    const Wind::WindQuery planetQuery(settings, Wind::WindFrame::Planet({0.0, -5000.0, 0.0}, 5000.0), {});
+    const Wind::WindSample highLocal = planetQuery.SampleMeanAtHeight(100.0f);
+    ExpectVectorNear(highLocal.Velocity, {FlatWind(125.0f, 19.1f).x, 0.25f, FlatWind(125.0f, 19.1f).z}, 1.0e-4f);
+    EXPECT_FLOAT_EQ(highLocal.Gustiness, 0.45f);
+
+    // NaN height clamps to the lowest layer safely.
+    const Wind::WindSample nanSample = flatQuery.SampleMeanAtHeight(std::numeric_limits<float>::quiet_NaN());
+    ExpectVectorNear(nanSample.Velocity, flatQuery.SampleMeanAtHeight(-50.0f).Velocity, 1.0e-5f);
 }

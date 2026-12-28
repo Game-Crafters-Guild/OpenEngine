@@ -87,6 +87,10 @@ public:
     void SetValue(const GUID& guid);
     const GUID& GetValue() const { return m_Value; }
 
+    /// Shows that the owner's reference names \p path and that no asset is there. The value stays null, and
+    /// the clear button removes the reference. SetValue ends this state.
+    void SetMissingPath(std::string path);
+
     /// Clear the current value to null GUID.
     void Clear();
 
@@ -138,6 +142,8 @@ private:
     std::filesystem::path m_ResolvedPath;
     // The registry name of the current value; empty when the value resolves to no asset.
     std::string m_ResolvedName;
+    // The path of SetMissingPath; empty in every other state.
+    std::string m_MissingPath;
 
     // Asset-specific chrome (raw pointers; owned by the UIElement children vector).
     UIElement* m_Icon = nullptr;

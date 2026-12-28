@@ -72,6 +72,8 @@ class PrefabInstanceDescriptions final
     void Forget(ECS::World& world, ECS::EntityHandle entity);
 
   private:
+    // Drops every description when `world` is another world, or when a module load can have changed the name of a
+    // component in a file, by which an override names its component.
     void ResetForWorld(const ECS::World& world);
     void OnComponentChanged(EditorChangeNotifications& notifications,
                             const EditorChangeNotifications::ComponentChangedEvent& change);
@@ -82,6 +84,7 @@ class PrefabInstanceDescriptions final
     void OnWorldStructureChanged(const EditorChangeNotifications::WorldStructureChangedEvent& change);
 
     ECS::EntityHandleRun m_WorldRun;
+    uint64 m_NamesRevision = 0; // ComponentFieldRegistry::GetNamesRevision of the descriptions
     // Root -> its description; null for an instance whose prefab is not resident.
     FastHashMap<ECS::EntityHandle, std::unique_ptr<DescribedPrefabInstance>, ECS::EntityHandleHash> m_Instances;
     Components::ParentRelationIndex m_ParentIndex;
@@ -107,8 +110,8 @@ void ApplyPrefabOverridesAsOneStep(ECS::World& world, std::span<const Scene::Pre
                                    UndoRedoService* undo, EditorChangeNotifications* notifications,
                                    const std::string& undoName);
 
-/// Gives each entity of `targets` the prefab's value of its override, as one undo step named `undoName`. A refusal
-/// shows a notice.
+/// Gives each entity of `targets` the prefab's value of its override, as one undo step named `undoName`. An override
+/// that is refused stays, a notice says why, and the others go back.
 void RevertPrefabOverridesAsOneStep(ECS::World& world, std::span<const Scene::PrefabOverrideTarget> targets,
                                     UndoRedoService* undo, EditorChangeNotifications* notifications,
                                     const std::string& undoName);

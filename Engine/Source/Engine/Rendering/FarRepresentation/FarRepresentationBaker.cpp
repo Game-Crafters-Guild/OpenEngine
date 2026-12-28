@@ -31,6 +31,7 @@
 #include "Mathematics/MatrixOps.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <atomic>
@@ -345,7 +346,7 @@ FarLevelReference FarLevelReferenceOf(const RenderServices& services)
 }
 
 FarRepresentationBaker::FarRepresentationBaker(RenderServices& services, TextureCookWorkers* workers)
-    : m_Services(services), m_Workers(workers), m_Card(GUID::Generate())
+    : m_Services(services), m_ServicesAlive(services.LifetimeToken()), m_Workers(workers), m_Card(GUID::Generate())
 {
     m_Services.GetMeshGPURegistry().RegisterSubmesh({m_Card, 0u}, PrimitiveGenerator::GeneratePlaneSpriteUv());
 }
@@ -361,11 +362,14 @@ FarRepresentationBaker::~FarRepresentationBaker()
             m_Active->WriteTask.Wait();
         m_Active.reset();
     }
-    m_Services.GetMeshGPURegistry().UnregisterSubmesh({m_Card, 0u});
-    if (m_ViewId != 0)
-        m_Services.Views().ReleaseView(m_ViewId);
-    if (m_CameraId != 0)
-        m_Services.Views().ReleaseCamera(m_CameraId);
+    if (RenderServices::IsAlive(m_ServicesAlive))
+    {
+        m_Services.GetMeshGPURegistry().UnregisterSubmesh({m_Card, 0u});
+        if (m_ViewId != 0)
+            m_Services.Views().ReleaseView(m_ViewId);
+        if (m_CameraId != 0)
+            m_Services.Views().ReleaseCamera(m_CameraId);
+    }
 }
 
 FarRepresentationBaker::Entry* FarRepresentationBaker::FindEntry(uint64 identity)
@@ -690,7 +694,7 @@ void FarRepresentationBaker::CompleteWrite()
     FarBakeJob& job = *m_Active;
     if (!job.WriteOk)
     {
-        Fail(std::format("cannot write '{}'", job.Request.Output.generic_string()));
+        Fail(std::format("cannot write '{}'", PathToUtf8(job.Request.Output)));
         return;
     }
     Entry* entry = FindEntry(job.Identity);

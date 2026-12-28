@@ -48,7 +48,7 @@ void ApiDraftReader::ReadModules(const fs::path& modulesDir, const std::vector<f
         ReadModule(moduleDir);
 
     for (const fs::path& searchDir : searchDirs)
-        for (const fs::path& file : ListFiles(searchDir, AnyFile))
+        for (const fs::path& file : ListFiles(searchDir, AnyFile, {}))
             RefuseStrayMarkers(file, "a script marker outside a module's script API header",
                                "move the declaration to a module's Include/<Module>/<Module>ScriptApi.h");
 }
@@ -95,7 +95,7 @@ void ApiDraftReader::ReadModule(const fs::path& moduleDir)
     FlatSet<std::string> apiHeaderPaths;
     for (const fs::path& header : apiHeaders)
         apiHeaderPaths.Insert(Utf8(FullPath(header)));
-    for (const fs::path& file : ListFiles(includeDir, AnyFile))
+    for (const fs::path& file : ListFiles(includeDir, AnyFile, {}))
         if (!apiHeaderPaths.Contains(Utf8(FullPath(file))))
             RefuseStrayMarkers(file, "a script marker outside a " + moduleName + " script API header",
                                "move the declaration to Include/" + moduleName + "/" + moduleName + std::string(kApiHeaderSuffix) +

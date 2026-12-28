@@ -4,9 +4,10 @@
 // functions of Includes/moon_disc.glsl and Includes/sky_composite.glsl and composes nothing itself.
 //
 // Mode 0, the moon disc: for the world-space sun and moon directions, invocation i of a count x count
-// grid over the drawn disc (moon UV space) writes GE_MoonDiscRadiance on the real moon texture's tap
-// (xyz) and the phase mask times the art's alpha (w). The two invocations after the grid write the
-// disc's frame from GE_MoonDiscFrame (right, then up), so the test can place the lit side on the sky.
+// grid over the drawn disc (moon UV space) writes GE_MoonDiscRadiance on the real moon texture's tap,
+// for a view that applies the exposure trimNight.z (xyz), and the phase mask times the art's alpha (w).
+// The two invocations after the grid write the disc's frame from GE_MoonDiscFrame (right, then up), so
+// the test can place the lit side on the sky.
 // Mode 1, the night glow: invocation i writes GE_ApplySkyGroundAndNight for a view direction at
 // elevation 90 x i / (count - 1) degrees, on the open sky (no stylized ground).
 // Mode 2, the sky under the disk, a fixed table: slots 0 to 3 write the four
@@ -28,7 +29,7 @@ layout(set = 0, binding = 1) buffer ProbeOut { vec4 result[]; } uOut;
 layout(push_constant) uniform ProbePC
 {
     vec4 modeCountRadiusIlluminance; // x mode, y count, z drawn angular radius (rad), w illuminance
-    vec4 trimNight;                  // x trim EV, y nightAmount
+    vec4 trimNight;                  // x trim EV, y nightAmount, z view exposure (0: no ceiling acts)
     vec4 sunDir;                     // world space, unit
     vec4 moonDir;                    // world space, unit
     vec4 skyColor;                   // mode 1: the LUT's sky under the glow
@@ -67,7 +68,7 @@ void main()
         vec4 albedo = textureLod(uMoonTexture, moonUv, 0.0);
         vec3 sunInDisc = GE_MoonSunInDiscFrame(normalize(pc.sunDir.xyz), moonDir, discRight, discUp);
         vec3 radiance = GE_MoonDiscRadiance(albedo, moonUv, length(p), sunInDisc,
-                                            pc.modeCountRadiusIlluminance.w, pc.trimNight.x);
+                                            pc.modeCountRadiusIlluminance.w, pc.trimNight.x, pc.trimNight.z);
         uOut.result[i] = vec4(radiance, GE_MoonPhaseMask(moonUv, sunInDisc) * albedo.a);
         return;
     }

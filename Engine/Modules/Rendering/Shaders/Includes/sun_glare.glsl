@@ -56,8 +56,8 @@
 #define GE_SUN_GLARE_FRACTION 0.01
 
 // SceneColor is RGBA16F. Anything above 65504 stores as +Inf, and an Inf reaches NaN
-// downstream: bloom's Karis prefilter weights a tap by 1/(1 + brightness), so Inf * 0 = NaN
-// (bloom_threshold.frag), and TAA's neighbourhood clamp does the same.
+// downstream: TAA's neighbourhood clamp turns it into NaN. The bloom bright pass
+// (bloom_threshold.comp) clamps its input to 65000 first.
 //
 // The glare is ADDED to a target that already holds the sun disc, and the disc's own storage
 // bound is half the format. So this is half of what the disc leaves: a quarter of the format
@@ -312,12 +312,8 @@ float GE_SunGlareCascadeLit(sampler2DArrayShadow shadowArray, int cascadeIdx, ve
     return inside ? lit : 1.0;
 }
 
-// Distance bins along the beam, in meters from the eye toward the sun: edges 0, 0.25, 1, 4,
-// 16, 64 and 256, and a last bin that runs to the cascade's near plane. Four to one per bin,
-// so the lateral distance a bin assumes is within a factor of two of any occluder in it.
-#define GE_SUN_GLARE_CASCADE_BINS 7
-#define GE_SUN_GLARE_CASCADE_FIRST_EDGE 0.25
-#define GE_SUN_GLARE_CASCADE_BIN_RATIO 4.0
+// The distance bins along the beam (GE_SUN_GLARE_CASCADE_*), which the sun cascades' caster cull also reads.
+#include "Includes/sun_glare_constants.glsl"
 
 // What every tap of one cascade shares: the eye and the beam's directions in the cascade's
 // clip space (the projection is linear in the world position, so each lookup position is a

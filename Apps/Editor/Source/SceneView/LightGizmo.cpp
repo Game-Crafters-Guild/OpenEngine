@@ -4,18 +4,23 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
-#include <optional>
+#include <cstdint>
+#include <span>
+#include <vector>
 
-#include "Core/Engine.h"
+#include "Components/Rendering/Light.h"
+#include "Components/Transform.h"
+#include "Core/CpuProfiler.h"
 #include "ECS/Components.h"
 #include "ECS/ECS.h"
 #include "ECS/Query.h"
-#include "Components/Rendering/Light.h"
-#include "Components/Transform.h"
 #include "Editor/Settings/SceneViewSettings.h"
 #include "Mathematics/Interpolation.h"
 #include "Mathematics/Vector2.h"
 #include "Mathematics/Vector3.h"
+#include "Mathematics/VectorOps.h"
+#include "SceneView/Gizmos/GizmoLineShape.h"
+#include "SceneView/Gizmos/GizmoUnitCircle.h"
 #include "Types/Color.h"
 
 namespace GameEngine::Editor::SceneTools
@@ -30,382 +35,225 @@ using GameEngine::Mathematics::Vector3;
 namespace
 {
 
-constexpr float kPi      = 3.14159265358979323846f;
-constexpr float kTwoPi   = 6.28318530717958647693f;
-constexpr int   kRingSegments = 32;
+constexpr int kRingSegments = 32;
+// The lengths of the aim arrows, in icon radii.
+constexpr float kDirectionalArrowLength = 6.0f;
+constexpr float kAreaArrowLength = 3.0f;
 
-float ComputeIconScale(const GizmoPoint& pos, const GizmoPoint& camPos, const GizmoRenderContext& context)
+const Vector3 kUnitX(1.0f, 0.0f, 0.0f);
+const Vector3 kUnitY(0.0f, 1.0f, 0.0f);
+const Vector3 kUnitZ(0.0f, 0.0f, 1.0f);
+
+void AppendLine(std::vector<Vector3>& lines, const Vector3& from, const Vector3& to)
 {
-    const float orthoH = (context.HasOrthoHeight() && context.GetOrthoHeight() > 0.0f) ? context.GetOrthoHeight() : 0.0f;
-    return ComputeGizmoIconWorldRadius(pos - camPos, orthoH);
+    lines.push_back(from);
+    lines.push_back(to);
 }
 
-// Unit `side` and `perp` axes perpendicular to `dir`, seeded from world up
-// (world X when `dir` is near vertical).
-void BuildPerpendicularBasis(const Vector3& dir, Vector3& side, Vector3& perp)
+// Appends the open path through `points` in the xy plane.
+void AppendPath(std::vector<Vector3>& lines, std::span<const Vector2> points)
 {
-    const Vector3 seed = (std::fabs(Vector3::Dot(dir, Vector3(0.0f, 1.0f, 0.0f))) > 0.95f)
-                             ? Vector3(1.0f, 0.0f, 0.0f)
-                             : Vector3(0.0f, 1.0f, 0.0f);
-    side = Vector3::Cross(dir, seed).NormalizeOrZero();
-    perp = Vector3::Cross(dir, side).NormalizeOrZero();
+    for (std::size_t i = 1; i < points.size(); ++i)
+        AppendLine(lines, Vector3(points[i - 1].x, points[i - 1].y, 0.0f), Vector3(points[i].x, points[i].y, 0.0f));
 }
 
-// A point of the point-light icon: `iconPoint` in icon units on the camera-facing plane at `position`, scaled by `radius`.
-GizmoPoint BulbPoint(const GizmoPoint& position, const Vector3& right, const Vector3& up, float radius, const Vector2& iconPoint)
+// Appends an arrow from the origin to `length` along +z: the shaft and a head of four lines.
+void AppendArrow(std::vector<Vector3>& lines, float length)
 {
-    return position + right * iconPoint.x * radius + up * iconPoint.y * radius;
-}
-
-// One line of the point-light icon, from `from` to `to` in icon units.
-void AddBulbSegment(GizmoLineBatch& batch, const GizmoPoint& position, const Vector3& right, const Vector3& up, float radius,
-                    const Vector2& from, const Vector2& to)
-{
-    batch.AddLine(BulbPoint(position, right, up, radius, from), BulbPoint(position, right, up, radius, to));
-}
-
-// A point on the circle of `radius` around `center` in the (side, perpendicular) plane, at `angle` radians from `side`.
-GizmoPoint RimPoint(const GizmoPoint& center, const Vector3& side, const Vector3& perpendicular, float radius, float angle)
-{
-    const float cosine = std::cos(angle);
-    const float sine = std::sin(angle);
-    return center + side * cosine * radius + perpendicular * sine * radius;
-}
-
-// The point at `x` meters along `right` and `y` meters along `up` from `center`.
-GizmoPoint PlanePoint(const GizmoPoint& center, const Vector3& right, const Vector3& up, float x, float y)
-{
-    return center + right * x + up * y;
-}
-
-// Sun-style billboard icon: a center disc made of a small ring + 8 short
-// rays radiating outward. Drawn in the camera-facing (right, up) plane at
-// `pos` with overall radius `r`. ~32 lines total, all batched into a
-// single DrawColoredLines submission via GizmoLineBatch.
-void DrawDirectionalIcon(GizmoRenderContext& context,
-                         const GizmoPoint& pos,
-                         const Vector3& right, const Vector3& up,
-                         float r,
-                         const Color& color,
-                         float thickness)
-{
-    constexpr int kRayCount = 8;
-    GizmoLineBatch batch(context, color, thickness);
-
-    DrawCircleInto(batch, pos, right, r * 0.45f, up, r * 0.45f, 24);
-
-    const float inner = r * 0.55f;
-    const float outer = r * 1.0f;
-    for (int i = 0; i < kRayCount; ++i)
-    {
-        const float a = (static_cast<float>(i) / static_cast<float>(kRayCount)) * kTwoPi;
-        const float ca = std::cos(a);
-        const float sa = std::sin(a);
-        const Vector3 dir = right * ca + up * sa;
-        batch.AddLine(pos + dir * inner, pos + dir * outer);
-    }
-}
-
-// Bulb-style billboard icon for point lights: an Edison-bulb silhouette
-// (round glass top tapering into a narrow neck) with zig-zag screw threads
-// and a base contact, drawn in the camera-facing plane. 21 lines total
-// batched via GizmoLineBatch into one DrawColoredLines submission.
-void DrawPointIcon(GizmoRenderContext& context,
-                   const GizmoPoint& pos,
-                   const Vector3& right, const Vector3& up,
-                   float r,
-                   const Color& color,
-                   float thickness)
-{
-    // Bulb + neck silhouette (clockwise from the top). Round glass top
-    // (y~0.95..0.40) narrowing into a short neck (y~0.05..-0.45) so the
-    // contour reads as a screw-base bulb rather than just a circle on a stick.
-    static const std::array<Vector2, 16> kSilhouette = {{
-        {  0.00f,  0.95f },
-        {  0.28f,  0.88f },
-        {  0.46f,  0.66f },
-        {  0.50f,  0.40f },
-        {  0.42f,  0.18f },
-        {  0.30f,  0.05f },
-        {  0.20f, -0.05f },
-        {  0.20f, -0.45f },
-        { -0.20f, -0.45f },
-        { -0.20f, -0.05f },
-        { -0.30f,  0.05f },
-        { -0.42f,  0.18f },
-        { -0.50f,  0.40f },
-        { -0.46f,  0.66f },
-        { -0.28f,  0.88f },
-        {  0.00f,  0.95f }
-    }};
-
-    // Screw threads: zig-zag down from the neck bottom.
-    static const std::array<Vector2, 5> kThreads = {{
-        {  0.20f, -0.45f },
-        { -0.20f, -0.55f },
-        {  0.20f, -0.65f },
-        { -0.20f, -0.75f },
-        {  0.20f, -0.85f }
-    }};
-
-    // Inner highlight: a small filament-style horizontal stroke inside the
-    // glass to differentiate from a plain ring at low icon sizes.
-    static const std::array<Vector2, 2> kFilament = {{ { -0.18f, 0.45f }, { 0.18f, 0.45f } }};
-
-    // Base contact stub at the bottom.
-    static const std::array<Vector2, 2> kBaseContact = {{ { -0.12f, -0.95f }, { 0.12f, -0.95f } }};
-
-    GizmoLineBatch batch(context, color, thickness);
-
-    for (std::size_t i = 0; i + 1 < kSilhouette.size(); ++i)
-        AddBulbSegment(batch, pos, right, up, r, kSilhouette[i], kSilhouette[i + 1]);
-
-    AddBulbSegment(batch, pos, right, up, r, kFilament[0], kFilament[1]);
-
-    for (std::size_t i = 0; i + 1 < kThreads.size(); ++i)
-        AddBulbSegment(batch, pos, right, up, r, kThreads[i], kThreads[i + 1]);
-
-    AddBulbSegment(batch, pos, right, up, r, kBaseContact[0], kBaseContact[1]);
-}
-
-// 3-D flashlight icon for spot lights. The flashlight body is oriented in
-// world space along `dir` so it instantly communicates the light's aim.
-// The lens disc sits at `pos` (the apex), and the body extends behind it.
-// The separate DrawWireConeOpen call in Render() shows the emission cone.
-void DrawSpotIcon3D(GizmoRenderContext& context,
-                    const GizmoPoint& pos,
-                    const Vector3& dir,
-                    float r,
-                    const Color& color,
-                    float thickness)
-{
-    // Orthonormal basis perpendicular to the light direction.
-    Vector3 side;
-    Vector3 perp;
-    BuildPerpendicularBasis(dir, side, perp);
-
-    const float kHeadRadius = r * 0.42f;
-    const float kHeadLen    = r * 0.32f;
-    const float kBodyRadius = r * 0.22f;
-    const float kBodyLen    = r * 1.40f;
-    const float kTaper      = r * 0.12f;
-
-    // Ring centres at increasing distance behind pos (opposite to dir).
-    const GizmoPoint headBackCenter = pos - dir * kHeadLen;
-    const GizmoPoint taperEndCenter = pos - dir * (kHeadLen + kTaper);
-    const GizmoPoint bodyEndCenter  = pos - dir * (kHeadLen + kTaper + kBodyLen);
-
-    // ~77 lines total (4 rings + 12 longitudinal + glint), all sharing color
-    // and thickness — single batched submission.
-    GizmoLineBatch batch(context, color, thickness);
-
-    // Lens cap ring (at pos, facing along dir).
-    DrawCircleInto(batch, pos,           side, kHeadRadius, perp, kHeadRadius, 16);
-    // Bezel ring (back of flared head).
-    DrawCircleInto(batch, headBackCenter, side, kHeadRadius, perp, kHeadRadius, 16);
-    // Body start ring (after short taper).
-    DrawCircleInto(batch, taperEndCenter, side, kBodyRadius, perp, kBodyRadius, 12);
-    // End cap ring.
-    DrawCircleInto(batch, bodyEndCenter,  side, kBodyRadius, perp, kBodyRadius, 12);
-
-    // Four longitudinal lines along the head cylinder.
-    for (int i = 0; i < 4; ++i)
-    {
-        const float a = (static_cast<float>(i) / 4.0f) * kTwoPi;
-        batch.AddLine(RimPoint(pos, side, perp, kHeadRadius, a), RimPoint(headBackCenter, side, perp, kHeadRadius, a));
-    }
-
-    // Four taper lines from head bezel to body.
-    for (int i = 0; i < 4; ++i)
-    {
-        const float a = (static_cast<float>(i) / 4.0f) * kTwoPi;
-        batch.AddLine(RimPoint(headBackCenter, side, perp, kHeadRadius, a), RimPoint(taperEndCenter, side, perp, kBodyRadius, a));
-    }
-
-    // Four longitudinal lines along the body cylinder.
-    for (int i = 0; i < 4; ++i)
-    {
-        const float a = (static_cast<float>(i) / 4.0f) * kTwoPi;
-        batch.AddLine(RimPoint(taperEndCenter, side, perp, kBodyRadius, a), RimPoint(bodyEndCenter, side, perp, kBodyRadius, a));
-    }
-
-    // Glint line inside the lens face so it still reads as "light" when small.
-    batch.AddLine(RimPoint(pos, side, perp, kHeadRadius * 0.35f, kPi * 0.25f),
-                  RimPoint(pos, side, perp, kHeadRadius * 0.35f, -kPi * 0.75f));
-}
-
-void DrawDirectionArrow(GizmoRenderContext& context,
-                        const GizmoPoint& origin,
-                        const Vector3& dir,
-                        float length,
-                        const Vector3& right, const Vector3& up,
-                        const Color& color,
-                        float thickness);
-
-// Area emitter gizmo: a world-oriented rectangle in the light's local XY
-// plane, plus a center normal arrow along the emitted-light direction (+Z).
-void DrawAreaIcon3D(GizmoRenderContext& context,
-                    const GizmoPoint& pos,
-                    const Vector3& dir,
-                    const Vector3& planeRight,
-                    const Vector3& planeUp,
-                    float width,
-                    float height,
-                    float fallbackRadius,
-                    const Color& color,
-                    float thickness)
-{
-    const Vector3 right = planeRight.NormalizeOrZero();
-    const Vector3 up = planeUp.NormalizeOrZero();
-
-    const float minSize = std::max(fallbackRadius * 1.75f, 0.001f);
-    const float halfW = std::max(width, minSize) * 0.5f;
-    const float halfH = std::max(height, minSize) * 0.5f;
-
-    const GizmoPoint c0 = PlanePoint(pos, right, up, -halfW, -halfH);
-    const GizmoPoint c1 = PlanePoint(pos, right, up,  halfW, -halfH);
-    const GizmoPoint c2 = PlanePoint(pos, right, up,  halfW,  halfH);
-    const GizmoPoint c3 = PlanePoint(pos, right, up, -halfW,  halfH);
-
-    GizmoLineBatch batch(context, color, thickness);
-    batch.AddLine(c0, c1);
-    batch.AddLine(c1, c2);
-    batch.AddLine(c2, c3);
-    batch.AddLine(c3, c0);
-
-    batch.AddLine(pos - right * halfW, pos + right * halfW);
-    batch.AddLine(pos - up * halfH, pos + up * halfH);
-
-    const GizmoPoint tickCenter = pos + dir * fallbackRadius * 0.25f;
-    const Vector3 tickRight = right * fallbackRadius * 0.28f;
-    const Vector3 tickUp = up * fallbackRadius * 0.28f;
-    batch.AddLine(tickCenter - tickRight, tickCenter + tickRight);
-    batch.AddLine(tickCenter - tickUp, tickCenter + tickUp);
-    batch.Flush();
-
-    DrawDirectionArrow(context, pos, dir, fallbackRadius * 3.0f, right, up, color, thickness);
-}
-
-// Ambient indicator: a 3-D half-sun. Flat horizon ring in the world XZ
-// plane, four dome arcs rising to a crown, and rays fanning outward at 45°
-// above the ring plus one straight-up crown ray. Always upright in world
-// space (Y+ up), communicating "omnidirectional sky / hemisphere light".
-void DrawAmbientIcon(GizmoRenderContext& context,
-                     const GizmoPoint& pos,
-                     const Vector3& /*right*/, const Vector3& /*up*/,
-                     float r,
-                     const Color& color,
-                     float thickness)
-{
-    constexpr int kArcCount = 4;
-    constexpr int kArcSegs  = 18;
-    constexpr int kRayCount = 8;
-
-    // ~108 lines: horizon (28) + 4 arcs (72) + 8 rays + crown ray = 109.
-    GizmoLineBatch batch(context, color, thickness);
-
-    // Horizon ring — full circle in the XZ plane.
-    const Vector3 kAxisX(1.0f, 0.0f, 0.0f);
-    const Vector3 kAxisZ(0.0f, 0.0f, 1.0f);
-    DrawCircleInto(batch, pos, kAxisX, r, kAxisZ, r, 28);
-
-    // Four great-circle arcs spanning the upper hemisphere, spaced 45° apart
-    // in azimuth. Each arc goes from one horizon edge, arches up through the
-    // crown, and comes back down to the opposite horizon edge.
-    for (int arc = 0; arc < kArcCount; ++arc)
-    {
-        const float phi = (static_cast<float>(arc) / kArcCount) * kPi;
-        const float cp = std::cos(phi);
-        const float sp = std::sin(phi);
-        // Horizontal axis (cp, 0, sp) of this arc's great-circle plane.
-        std::optional<GizmoPoint> prev;
-        for (int s = 0; s <= kArcSegs; ++s)
-        {
-            const float t  = (static_cast<float>(s) / kArcSegs) * kPi;
-            // cos(t): -1→0→1 sweeps across the diameter.
-            // sin(t):  0→1→0 gives the arch height.
-            const GizmoPoint p = pos + Vector3(cp * std::cos(t) * r, std::sin(t) * r, sp * std::cos(t) * r);
-            if (prev)
-                batch.AddLine(*prev, p);
-            prev = p;
-        }
-    }
-
-    // Eight rays fanning outward at 45° elevation — one per octant around the
-    // dome. Each ray starts just beyond the dome surface and extends outward.
-    constexpr float kElevation = kPi * 0.25f;   // 45° above horizon
-    const float ce = std::cos(kElevation);
-    const float se = std::sin(kElevation);
-    for (int i = 0; i < kRayCount; ++i)
-    {
-        const float phi = (static_cast<float>(i) / kRayCount) * kTwoPi;
-        const float cp  = std::cos(phi);
-        const float sp  = std::sin(phi);
-        const Vector3 d(cp * ce, se, sp * ce);
-        batch.AddLine(pos + d * r, pos + d * r * 1.40f);
-    }
-
-    // Crown ray — straight up from the top of the dome.
-    batch.AddLine(pos + Vector3(0.0f, r, 0.0f), pos + Vector3(0.0f, r * 1.40f, 0.0f));
-}
-
-// Arrow along `dir` of `length` world units, with a small chevron head built
-// from two short side lines in the camera-facing plane. 5 lines batched.
-void DrawDirectionArrow(GizmoRenderContext& context,
-                        const GizmoPoint& origin,
-                        const Vector3& dir,
-                        float length,
-                        const Vector3& right, const Vector3& up,
-                        const Color& color,
-                        float thickness)
-{
-    GizmoLineBatch batch(context, color, thickness);
-
-    const GizmoPoint tip = origin + dir * length;
-    batch.AddLine(origin, tip);
-
-    const float headLen = length * 0.18f;
+    const Vector3 tip = kUnitZ * length;
+    const Vector3 headBase = kUnitZ * (length - length * 0.18f);
     const float headWidth = length * 0.08f;
-    const GizmoPoint back = tip - dir * headLen;
-    batch.AddLine(tip, back - right * headWidth);
-    batch.AddLine(tip, back + right * headWidth);
-    batch.AddLine(tip, back - up * headWidth);
-    batch.AddLine(tip, back + up * headWidth);
+    AppendLine(lines, Vector3(), tip);
+    for (const Vector3& side : {kUnitX * -headWidth, kUnitX * headWidth, kUnitY * -headWidth, kUnitY * headWidth})
+        AppendLine(lines, tip, headBase + side);
 }
 
-// Wire cone with apex at `apex` opening along `dir` to a base circle of
-// radius `baseRadius` at distance `length`. Drawn as the base ring plus
-// 4 rim spokes from apex to the base.
-void DrawWireConeOpen(GizmoRenderContext& context,
-                      const GizmoPoint& apex,
-                      const Vector3& dir,
-                      float length,
-                      float baseRadius,
-                      const Color& color,
-                      float thickness)
+// A directional light's icon in the xy plane, a sun: a ring and eight rays. The unit is the icon radius.
+std::vector<Vector3> SunIconLines()
 {
-    if (length <= 0.0f || baseRadius <= 0.0f)
-        return;
+    constexpr int kRayCount = 8;
+    std::vector<Vector3> lines;
+    AppendEllipseLines(lines, Vector3(), kUnitX * 0.45f, kUnitY * 0.45f, 24);
+    for (const Vector2& ray : UnitCircle(kRayCount).first(kRayCount))
+        AppendLine(lines, Vector3(ray.x, ray.y, 0.0f) * 0.55f, Vector3(ray.x, ray.y, 0.0f));
+    return lines;
+}
 
-    // Build an orthonormal basis perpendicular to dir.
-    Vector3 side;
-    Vector3 other;
-    BuildPerpendicularBasis(dir, side, other);
+// A point light's icon in the xy plane, an Edison bulb. The unit is the icon radius.
+std::vector<Vector3> BulbIconLines()
+{
+    // The glass and the neck, clockwise from the top. The glass narrows into the neck, so the contour reads as a
+    // bulb with a screw base and not as a circle on a stick.
+    const std::array<Vector2, 16> silhouette = {{{0.00f, 0.95f},
+                                                 {0.28f, 0.88f},
+                                                 {0.46f, 0.66f},
+                                                 {0.50f, 0.40f},
+                                                 {0.42f, 0.18f},
+                                                 {0.30f, 0.05f},
+                                                 {0.20f, -0.05f},
+                                                 {0.20f, -0.45f},
+                                                 {-0.20f, -0.45f},
+                                                 {-0.20f, -0.05f},
+                                                 {-0.30f, 0.05f},
+                                                 {-0.42f, 0.18f},
+                                                 {-0.50f, 0.40f},
+                                                 {-0.46f, 0.66f},
+                                                 {-0.28f, 0.88f},
+                                                 {0.00f, 0.95f}}};
+    // The filament tells the bulb from a plain ring at a small icon size.
+    const std::array<Vector2, 2> filament = {{{-0.18f, 0.45f}, {0.18f, 0.45f}}};
+    const std::array<Vector2, 5> threads = {
+        {{0.20f, -0.45f}, {-0.20f, -0.55f}, {0.20f, -0.65f}, {-0.20f, -0.75f}, {0.20f, -0.85f}}};
+    const std::array<Vector2, 2> baseContact = {{{-0.12f, -0.95f}, {0.12f, -0.95f}}};
 
-    const GizmoPoint baseCenter = apex + dir * length;
+    std::vector<Vector3> lines;
+    AppendPath(lines, silhouette);
+    AppendPath(lines, filament);
+    AppendPath(lines, threads);
+    AppendPath(lines, baseContact);
+    return lines;
+}
 
-    constexpr int kSpokes = 4;
-    GizmoLineBatch batch(context, color, thickness);
+// Appends four lines along z between the circles of `fromRadius` at `fromZ` and `toRadius` at `toZ`.
+void AppendTubeLines(std::vector<Vector3>& lines, float fromRadius, float fromZ, float toRadius, float toZ)
+{
+    for (const Vector3& side : {kUnitX, kUnitY, kUnitX * -1.0f, kUnitY * -1.0f})
+        AppendLine(lines, side * fromRadius + kUnitZ * fromZ, side * toRadius + kUnitZ * toZ);
+}
 
-    DrawCircleInto(batch, baseCenter, side, baseRadius, other, baseRadius, kRingSegments);
+// A spot light's icon, a flashlight that shines along +z: the lens is at the light and the body behind it, so the icon
+// shows the light's aim. The unit is the icon radius.
+std::vector<Vector3> FlashlightIconLines()
+{
+    constexpr float kHeadRadius = 0.42f;
+    constexpr float kBodyRadius = 0.22f;
+    constexpr float kBezelZ = -0.32f;
+    constexpr float kBodyStartZ = kBezelZ - 0.12f;
+    constexpr float kBodyEndZ = kBodyStartZ - 1.40f;
+    // Half of the glint line across the lens: it keeps the icon legible as a light at a small size.
+    constexpr float kGlintX = kHeadRadius * 0.35f * 0.70710678f;
 
-    for (int i = 0; i < kSpokes; ++i)
+    std::vector<Vector3> lines;
+    AppendEllipseLines(lines, Vector3(), kUnitX * kHeadRadius, kUnitY * kHeadRadius, 16);
+    AppendEllipseLines(lines, kUnitZ * kBezelZ, kUnitX * kHeadRadius, kUnitY * kHeadRadius, 16);
+    AppendEllipseLines(lines, kUnitZ * kBodyStartZ, kUnitX * kBodyRadius, kUnitY * kBodyRadius, 12);
+    AppendEllipseLines(lines, kUnitZ * kBodyEndZ, kUnitX * kBodyRadius, kUnitY * kBodyRadius, 12);
+    AppendTubeLines(lines, kHeadRadius, 0.0f, kHeadRadius, kBezelZ);
+    AppendTubeLines(lines, kHeadRadius, kBezelZ, kBodyRadius, kBodyStartZ);
+    AppendTubeLines(lines, kBodyRadius, kBodyStartZ, kBodyRadius, kBodyEndZ);
+    AppendLine(lines, Vector3(kGlintX, kGlintX, 0.0f), Vector3(-kGlintX, -kGlintX, 0.0f));
+    return lines;
+}
+
+// An ambient light's icon, a half sun that stands upright in the world: a horizon ring in the xz plane, four arcs over
+// it, eight rays 45 degrees above the ring and one straight up. The unit is the icon radius.
+std::vector<Vector3> HalfSunIconLines()
+{
+    constexpr std::size_t kArcCount = 4;
+    constexpr std::size_t kArcSegments = 18;
+    constexpr float kRayReach = 1.40f;
+    constexpr float kDiagonal = 0.70710678f; // the sine and the cosine of 45 degrees
+
+    std::vector<Vector3> lines;
+    AppendEllipseLines(lines, Vector3(), kUnitX, kUnitZ, 28);
+    // Eight compass points: opposite points share an arc, and each has a ray.
+    const std::span<const Vector2> compass = UnitCircle(2 * static_cast<int>(kArcCount)).first(2u * kArcCount);
+    const std::span<const Vector2> halfCircle = UnitCircle(2 * static_cast<int>(kArcSegments)).first(kArcSegments + 1u);
+    for (const Vector2& across : compass.first(kArcCount))
+        for (std::size_t i = 1; i < halfCircle.size(); ++i)
+            AppendLine(lines,
+                       Vector3(across.x * halfCircle[i - 1].x, halfCircle[i - 1].y, across.y * halfCircle[i - 1].x),
+                       Vector3(across.x * halfCircle[i].x, halfCircle[i].y, across.y * halfCircle[i].x));
+    for (const Vector2& outward : compass)
     {
-        const float a = (static_cast<float>(i) / static_cast<float>(kSpokes)) * kTwoPi;
-        const float ca = std::cos(a);
-        const float sa = std::sin(a);
-        batch.AddLine(apex, baseCenter + side * ca * baseRadius + other * sa * baseRadius);
+        const Vector3 ray(outward.x * kDiagonal, kDiagonal, outward.y * kDiagonal);
+        AppendLine(lines, ray, ray * kRayReach);
     }
+    AppendLine(lines, kUnitY, kUnitY * kRayReach);
+    return lines;
+}
+
+// An area light's emitter in the xy plane: its rectangle and the two lines through its center. The unit is half of the
+// width in x and half of the height in y.
+std::vector<Vector3> AreaEmitterLines()
+{
+    std::vector<Vector3> lines;
+    const std::array<Vector2, 5> outline = {
+        {{-1.0f, -1.0f}, {1.0f, -1.0f}, {1.0f, 1.0f}, {-1.0f, 1.0f}, {-1.0f, -1.0f}}};
+    AppendPath(lines, outline);
+    AppendLine(lines, kUnitX * -1.0f, kUnitX);
+    AppendLine(lines, kUnitY * -1.0f, kUnitY);
+    return lines;
+}
+
+// An area light's aim along +z: an arrow and a small cross near its start. The unit is the icon radius.
+std::vector<Vector3> AreaAimLines()
+{
+    constexpr float kCrossZ = 0.25f;
+    constexpr float kCrossHalfWidth = 0.28f;
+    std::vector<Vector3> lines;
+    for (const Vector3& side : {kUnitX * kCrossHalfWidth, kUnitY * kCrossHalfWidth})
+        AppendLine(lines, kUnitZ * kCrossZ - side, kUnitZ * kCrossZ + side);
+    AppendArrow(lines, kAreaArrowLength);
+    return lines;
+}
+
+// A directional light's aim along +z. The unit is the icon radius.
+std::vector<Vector3> DirectionalAimLines()
+{
+    std::vector<Vector3> lines;
+    AppendArrow(lines, kDirectionalArrowLength);
+    return lines;
+}
+
+// Three rings of radius 1 around the origin, one in each axis plane.
+std::vector<Vector3> RangeSphereLines()
+{
+    std::vector<Vector3> lines;
+    AppendEllipseLines(lines, Vector3(), kUnitX, kUnitY, kRingSegments);
+    AppendEllipseLines(lines, Vector3(), kUnitY, kUnitZ, kRingSegments);
+    AppendEllipseLines(lines, Vector3(), kUnitZ, kUnitX, kRingSegments);
+    return lines;
+}
+
+// A cone with its apex at the origin: the base ring of radius 1 at z = 1 and four lines from the apex to it.
+std::vector<Vector3> RangeConeLines()
+{
+    std::vector<Vector3> lines;
+    AppendEllipseLines(lines, kUnitZ, kUnitX, kUnitY, kRingSegments);
+    AppendTubeLines(lines, 0.0f, 0.0f, 1.0f, 1.0f);
+    return lines;
+}
+
+// The shapes of the light gizmos, each built on the first drawn frame. The faint ranges lie under every icon.
+struct LightShapes
+{
+    static constexpr std::int32_t kIconLayer = 1;
+
+    GizmoLineShape RangeSphere{RangeSphereLines()};
+    GizmoLineShape RangeCone{RangeConeLines()};
+    GizmoLineShape SunIcon{SunIconLines(), kIconLayer};
+    GizmoLineShape BulbIcon{BulbIconLines(), kIconLayer};
+    GizmoLineShape FlashlightIcon{FlashlightIconLines(), kIconLayer};
+    GizmoLineShape HalfSunIcon{HalfSunIconLines(), kIconLayer};
+    GizmoLineShape AreaEmitter{AreaEmitterLines(), kIconLayer};
+    GizmoLineShape AreaAim{AreaAimLines(), kIconLayer};
+    GizmoLineShape DirectionalAim{DirectionalAimLines(), kIconLayer};
+};
+
+const LightShapes& Shapes()
+{
+    static const LightShapes shapes;
+    return shapes;
+}
+
+// Unit `side` and `perpendicular` axes perpendicular to `direction`, seeded from world up (world X when `direction` is
+// near vertical).
+void BuildPerpendicularBasis(const Vector3& direction, Vector3& side, Vector3& perpendicular)
+{
+    const Vector3 seed = std::fabs(Vector3::Dot(direction, kUnitY)) > 0.95f ? kUnitX : kUnitY;
+    side = Vector3::Cross(direction, seed).NormalizeOrZero();
+    perpendicular = Vector3::Cross(direction, side).NormalizeOrZero();
 }
 
 // Map a raw light color to a vivid icon color: normalize so the brightest
@@ -426,6 +274,154 @@ Color IconColorFromLight(const float src[3], float alpha)
                  alpha);
 }
 
+// Which light types draw their range or aim only while the light is selected (Scene View settings).
+struct DetailSettings
+{
+    bool DirectionalOnlyOnSelection = false;
+    bool PointOnlyOnSelection = false;
+    bool SpotOnlyOnSelection = false;
+};
+
+// One light of the pass, placed in the drawn frame.
+struct PlacedLight
+{
+    const Light& Source;
+    const WorldTransform& Transform;
+    GizmoPoint Position;
+    Vector3 Direction;     // unit, the way the light shines
+    float IconRadius = 0.0f; // meters
+    bool Selected = false;
+    bool Emphasized = false; // selected or hovered
+};
+
+// Draws a spot light's cone of half angle `angle` (radians) out to its range.
+void DrawRangeCone(GizmoRenderContext& context, const PlacedLight& light, const Vector3& side,
+                   const Vector3& perpendicular, float angle, const Color& color)
+{
+    const float range = light.Source.Range;
+    const float baseRadius = range * std::tan(angle);
+    context.DrawLineShape(Shapes().RangeCone, light.Position, side * baseRadius, perpendicular * baseRadius,
+                          light.Direction * range, color);
+}
+
+void DrawSpotLight(GizmoRenderContext& context, const PlacedLight& light, const DetailSettings& details,
+                   const Color& iconColor, const Color& volumeColor)
+{
+    Vector3 side;
+    Vector3 perpendicular;
+    BuildPerpendicularBasis(light.Direction, side, perpendicular);
+    const float radius = light.IconRadius;
+    context.DrawLineShape(Shapes().FlashlightIcon, light.Position, side * radius, perpendicular * radius,
+                          light.Direction * radius, iconColor);
+
+    if ((details.SpotOnlyOnSelection && !light.Selected) || light.Source.Range <= 0.0f)
+        return;
+    constexpr float kSmallestAngle = 0.001f;
+    const float outerAngle =
+        std::clamp(light.Source.OuterAngle, kSmallestAngle, Mathematics::Pi * 0.5f - kSmallestAngle);
+    // The outer cone is a desaturated blue-grey, so it reads as the falloff's edge and not as the hot center.
+    DrawRangeCone(context, light, side, perpendicular, outerAngle, Color(0.55f, 0.65f, 0.80f, volumeColor.a));
+    // The inner cone, the full-intensity beam, keeps the light's own color.
+    if (light.Source.InnerAngle > 0.0f && light.Source.InnerAngle < light.Source.OuterAngle)
+        DrawRangeCone(context, light, side, perpendicular,
+                      std::clamp(light.Source.InnerAngle, kSmallestAngle, outerAngle), volumeColor);
+}
+
+void DrawAreaLight(GizmoRenderContext& context, const PlacedLight& light, const Color& color)
+{
+    const Vector3 right = Vector3(light.Transform.Basis[0]).NormalizeOrZero();
+    const Vector3 up = Vector3(light.Transform.Basis[1]).NormalizeOrZero();
+    const float radius = light.IconRadius;
+    // A far or small emitter still draws a rectangle that the eye can find.
+    const float smallestSize = std::max(radius * 1.75f, 0.001f);
+    const float halfWidth = std::max(light.Source.AreaWidth, smallestSize) * 0.5f;
+    const float halfHeight = std::max(light.Source.AreaHeight, smallestSize) * 0.5f;
+    context.DrawLineShape(Shapes().AreaEmitter, light.Position, right * halfWidth, up * halfHeight, Vector3(), color);
+    context.DrawLineShape(Shapes().AreaAim, light.Position, right * radius, up * radius, light.Direction * radius,
+                          color);
+}
+
+// Draws the light's icon, and its aim or its range where the settings and the selection show them.
+void DrawLight(GizmoRenderContext& context, const PlacedLight& light, const Vector3& cameraFromLight,
+               const DetailSettings& details)
+{
+    const float iconAlpha = light.Emphasized ? 1.0f : 0.85f;
+    const float volumeAlpha = light.Emphasized ? 0.9f : 0.35f;
+    const Color iconColor = IconColorFromLight(light.Source.Color, iconAlpha);
+    const Color volumeColor = IconColorFromLight(light.Source.Color, volumeAlpha);
+    const float radius = light.IconRadius;
+
+    switch (light.Source.Type)
+    {
+        case LightType::Directional:
+        {
+            Vector3 right;
+            Vector3 up;
+            BuildBillboardBasis(cameraFromLight, right, up);
+            context.DrawLineShape(Shapes().SunIcon, light.Position, right * radius, up * radius, Vector3(), iconColor);
+            if (!details.DirectionalOnlyOnSelection || light.Selected)
+                context.DrawLineShape(Shapes().DirectionalAim, light.Position, right * radius, up * radius,
+                                      light.Direction * radius, volumeColor);
+            break;
+        }
+        case LightType::Point:
+        {
+            // The bulb lies within its icon radius, so a light that fails this test needs no billboard axes.
+            if (context.IsInView(light.Position, radius))
+            {
+                Vector3 right;
+                Vector3 up;
+                BuildBillboardBasis(cameraFromLight, right, up);
+                context.DrawLineShape(Shapes().BulbIcon, light.Position, right * radius, up * radius, Vector3(),
+                                      iconColor);
+            }
+            const float range = light.Source.Range;
+            if ((!details.PointOnlyOnSelection || light.Selected) && range > 0.0f)
+                context.DrawLineShape(Shapes().RangeSphere, light.Position, kUnitX * range, kUnitY * range,
+                                      kUnitZ * range, volumeColor);
+            break;
+        }
+        case LightType::Spot:
+            DrawSpotLight(context, light, details, iconColor, volumeColor);
+            break;
+        case LightType::Area:
+            DrawAreaLight(context, light, iconColor);
+            break;
+        case LightType::Ambient:
+        default:
+            context.DrawLineShape(Shapes().HalfSunIcon, light.Position, kUnitX * radius, kUnitY * radius,
+                                  kUnitZ * radius, iconColor);
+            break;
+    }
+}
+
+// What one Render pass reads once for every light.
+struct LightPass
+{
+    GizmoPoint Camera;
+    float OrthoHeight = 0.0f; // 0 for a perspective view
+    DetailSettings Details;
+    std::span<const ECS::EntityHandle> Selected;
+    ECS::EntityHandle Hovered{};
+};
+
+// Places the light in the drawn frame and draws it.
+void DrawLightOf(GizmoRenderContext& context, const LightPass& pass, ECS::EntityHandle entity, const Light& light,
+                 const WorldTransform& transform)
+{
+    const GizmoPoint position = context.ToDrawFrame(transform.GetPosition());
+    const Vector3 lightFromCamera = position - pass.Camera;
+    const bool selected = std::find(pass.Selected.begin(), pass.Selected.end(), entity) != pass.Selected.end();
+    const PlacedLight placed{.Source = light,
+                             .Transform = transform,
+                             .Position = position,
+                             .Direction = Vector3(transform.Basis[2]).NormalizeOrZero(),
+                             .IconRadius = ComputeGizmoIconWorldRadius(lightFromCamera, pass.OrthoHeight),
+                             .Selected = selected,
+                             .Emphasized = selected || (pass.Hovered.IsValid() && entity == pass.Hovered)};
+    DrawLight(context, placed, lightFromCamera * -1.0f, pass.Details);
+}
+
 } // namespace
 
 void LightGizmo::SetSelection(const std::vector<GameEngine::ECS::EntityHandle>& entities)
@@ -440,6 +436,7 @@ void LightGizmo::SetHovered(GameEngine::ECS::EntityHandle entity)
 
 void LightGizmo::Render(GizmoRenderContext& context)
 {
+    GE_CPU_PROFILE_SCOPE("Gizmo.Lights");
     GameEngine::ECS::World* world = context.GetWorld();
     if (!world)
         return;
@@ -447,110 +444,18 @@ void LightGizmo::Render(GizmoRenderContext& context)
     const Mathematics::WorldPosition* eye = context.GetCameraWorldPosition();
     if (!eye)
         return;
-    const GizmoPoint camPos = context.ToDrawFrame(*eye);
-    const auto& sceneViewSettings = GameEngine::Editor::SceneViewSettings::Get();
-    const bool directionalDetailsOnlyOnSelection = sceneViewSettings.GetDirectionalLightGizmoDetailsOnlyOnSelection();
-    const bool pointDetailsOnlyOnSelection = sceneViewSettings.GetPointLightGizmoDetailsOnlyOnSelection();
-    const bool spotDetailsOnlyOnSelection = sceneViewSettings.GetSpotLightGizmoDetailsOnlyOnSelection();
-
-    world->Query<
-             GameEngine::ECS::Read<Light>,
-             GameEngine::ECS::Read<WorldTransform>>()
-        .Each([&](GameEngine::ECS::EntityHandle e,
-                  const Light& light,
-                  const WorldTransform& xf)
-              {
-                  const bool isHovered  = m_HoveredEntity.IsValid() && e == m_HoveredEntity;
-                  const bool isSelected = std::find(m_SelectedEntities.begin(),
-                                                    m_SelectedEntities.end(), e)
-                                          != m_SelectedEntities.end();
-                  const bool emphasize = isSelected || isHovered;
-
-                  const GizmoPoint pos = context.ToDrawFrame(xf.GetPosition());
-
-                  // Shine along entity forward (+Z column).
-                  const Vector3 dir = Vector3(xf.Basis[2]).NormalizeOrZero();
-
-                  Vector3 right;
-                  Vector3 up;
-                  BuildBillboardBasis(camPos - pos, right, up);
-
-                  const float iconR = ComputeIconScale(pos, camPos, context);
-
-                  const float iconAlpha   = emphasize ? 1.0f : 0.85f;
-                  const float volumeAlpha = emphasize ? 0.9f : 0.35f;
-                  const float iconThick   = emphasize ? 2.0f : 1.5f;
-                  const float volumeThick = emphasize ? 1.5f : 1.0f;
-
-                  const Color iconColor = IconColorFromLight(light.Color, iconAlpha);
-                  const Color volumeColor = IconColorFromLight(light.Color, volumeAlpha);
-
-                  switch (light.Type)
-                  {
-                      case LightType::Directional:
-                      {
-                          DrawDirectionalIcon(context, pos, right, up, iconR, iconColor, iconThick);
-                          if (!directionalDetailsOnlyOnSelection || isSelected)
-                          {
-                              const float arrowLen = iconR * 6.0f;
-                              DrawDirectionArrow(context, pos, dir, arrowLen, right, up,
-                                                 volumeColor, volumeThick);
-                          }
-                          break;
-                      }
-                      case LightType::Point:
-                      {
-                          DrawPointIcon(context, pos, right, up, iconR, iconColor, iconThick);
-                          if ((!pointDetailsOnlyOnSelection || isSelected) && light.Range > 0.0f)
-                              context.DrawWireSphere(pos, light.Range, volumeColor, volumeThick);
-                          break;
-                      }
-                      case LightType::Spot:
-                      {
-                          // 3-D flashlight icon oriented in world space along
-                          // the light direction — no billboard basis needed.
-                          DrawSpotIcon3D(context, pos, dir, iconR, iconColor, iconThick);
-                          if ((!spotDetailsOnlyOnSelection || isSelected) && light.Range > 0.0f)
-                          {
-                              const float outerAngle = std::clamp(light.OuterAngle, 0.001f, kPi * 0.5f - 0.001f);
-                              const float outerRadius = light.Range * std::tan(outerAngle);
-
-                              // Outer cone: desaturated blue-grey so it reads
-                              // as "falloff edge" rather than the hot center.
-                              const Color outerConeColor(0.55f, 0.65f, 0.80f, volumeAlpha);
-
-                              DrawWireConeOpen(context, pos, dir, light.Range, outerRadius,
-                                               outerConeColor, volumeThick);
-
-                              if (light.InnerAngle > 0.0f && light.InnerAngle < light.OuterAngle)
-                              {
-                                  const float innerAngle = std::clamp(light.InnerAngle, 0.001f, outerAngle);
-                                  const float innerRadius = light.Range * std::tan(innerAngle);
-                                  // Inner cone keeps the light's own color —
-                                  // this is the full-intensity beam area.
-                                  DrawWireConeOpen(context, pos, dir, light.Range, innerRadius,
-                                                   volumeColor, volumeThick);
-                              }
-                          }
-                          break;
-                      }
-                      case LightType::Area:
-                      {
-                          const Vector3 planeRight(xf.Basis[0]);
-                          const Vector3 planeUp(xf.Basis[1]);
-                          DrawAreaIcon3D(context, pos, dir, planeRight, planeUp,
-                                         light.AreaWidth, light.AreaHeight,
-                                         iconR, iconColor, iconThick);
-                          break;
-                      }
-                      case LightType::Ambient:
-                      default:
-                      {
-                          DrawAmbientIcon(context, pos, right, up, iconR, iconColor, iconThick);
-                          break;
-                      }
-                  }
-              });
+    const auto& settings = GameEngine::Editor::SceneViewSettings::Get();
+    const LightPass pass{
+        .Camera = context.ToDrawFrame(*eye),
+        .OrthoHeight = context.HasOrthoHeight() ? std::max(context.GetOrthoHeight(), 0.0f) : 0.0f,
+        .Details = {.DirectionalOnlyOnSelection = settings.GetDirectionalLightGizmoDetailsOnlyOnSelection(),
+                    .PointOnlyOnSelection = settings.GetPointLightGizmoDetailsOnlyOnSelection(),
+                    .SpotOnlyOnSelection = settings.GetSpotLightGizmoDetailsOnlyOnSelection()},
+        .Selected = m_SelectedEntities,
+        .Hovered = m_HoveredEntity};
+    world->Query<GameEngine::ECS::Read<Light>, GameEngine::ECS::Read<WorldTransform>>().Each(
+        [&](GameEngine::ECS::EntityHandle entity, const Light& light, const WorldTransform& transform)
+        { DrawLightOf(context, pass, entity, light, transform); });
 }
 
 } // namespace GameEngine::Editor::SceneTools

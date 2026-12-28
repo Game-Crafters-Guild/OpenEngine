@@ -1,7 +1,7 @@
 #pragma once
 
 // The Physics script API: ray casts and box overlaps against the physics world, the velocity and the impulses of an
-// entity's PhysicsBody, the input of its CharacterController, and its contact and trigger events.
+// entity's PhysicsBody, the input and the place of its CharacterController, and its contact and trigger events.
 // Every marked declaration is generated into the C# binding (Physics, and entity.Physics); a native
 // script calls the same functions. Distances are in meters, velocities in meters per second, impulses
 // in newton seconds; +Y is up.
@@ -126,18 +126,32 @@ void AddImpulse(ECS::World& world, ECS::EntityHandle entity, Mathematics::Vector
 void AddImpulseAtPosition(ECS::World& world, ECS::EntityHandle entity, Mathematics::Vector3 impulse,
                           Mathematics::WorldPosition position);
 
-/// The velocity the entity's CharacterController moves at: X and Z replace the motion every physics
-/// step, and a Y above 0 is a jump at that speed. Zero for an entity with no CharacterController.
+/// The velocity the entity's CharacterController moves at, along the axes of the world: X and Z replace the motion
+/// every physics step, and a Y above 0 is a jump at that speed. The physics step adds the motion of the ground under
+/// the character, and in the air the speed of the ground that it left. Zero for an entity with no CharacterController.
 // @ge-script @ge-context
 Mathematics::Vector3 GetDesiredVelocity(ECS::World& world, ECS::EntityHandle entity);
 
-/// Sets the velocity the entity's CharacterController moves at.
+/// Sets the velocity the entity's CharacterController moves at. Do not add the velocity of the ground: the physics
+/// step does it.
 // @ge-script @ge-context
 void SetDesiredVelocity(ECS::World& world, ECS::EntityHandle entity, Mathematics::Vector3 velocity);
+
+/// The velocity that the ground gives the entity's character, at its feet. In the air, the velocity of the ground that
+/// it left, less the part that a wall stopped. Add it to the velocity of a thing that the character throws. Zero for an
+/// entity with no CharacterController, and outside play mode.
+// @ge-script @ge-context
+Mathematics::Vector3 GetGroundVelocity(ECS::World& world, ECS::EntityHandle entity);
 
 /// True while the entity's CharacterController stands on ground.
 // @ge-script @ge-context
 bool IsGrounded(ECS::World& world, ECS::EntityHandle entity);
+
+/// Moves the entity's character at once to position, the bottom of its capsule: it stops, finds its ground there, and
+/// the Transform holds the place on return. Main thread only. Returns false, with no change, outside play mode, for an
+/// entity without a CharacterController or Transform, with a PhysicsBody or a Parent, or for a NaN or far position.
+// @ge-script @ge-context
+bool SetCharacterPosition(ECS::World& world, ECS::EntityHandle entity, Mathematics::WorldPosition position);
 
 /// Calls the handler when a solid body of the entity starts to touch another.
 // @ge-script-event PhysicsStep

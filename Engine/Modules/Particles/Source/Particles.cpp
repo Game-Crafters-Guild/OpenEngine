@@ -2,6 +2,7 @@
 
 #include "Components/Rendering/ParticleRenderer.h"
 #include "Mathematics/Interpolation.h"
+#include "Particles/Assets/ParticleSheet/ParticleSheetDocument.h"
 #include "Particles/ParticleFlipbook.h"
 
 #include <algorithm>
@@ -25,7 +26,8 @@ using namespace Components;
 
 float FlipbookFrame(const ParticleRenderer& renderer, float age, float lifetime, float speed, float offset)
 {
-    const uint32 cells = std::clamp(renderer.Columns, 1u, 256u) * std::clamp(renderer.Rows, 1u, 256u);
+    const uint32 cells = std::clamp(renderer.Columns, 1u, kMaxParticleSheetGridCells) *
+                         std::clamp(renderer.Rows, 1u, kMaxParticleSheetGridCells);
     const uint32 frames = renderer.FrameCount ? std::min(cells, renderer.FrameCount) : cells;
     // Once over the lifetime occupies [0, frames) so the last cell is shown before death; scaling by
     // frames - 1 would reach that cell only at death.

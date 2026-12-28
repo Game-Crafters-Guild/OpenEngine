@@ -77,7 +77,7 @@ PageStreaming::PageStoreHeader MakeSurfaceStoreHeader(const TiledTerrainConfig& 
 std::filesystem::path SurfaceSamplesCachePath(const std::filesystem::path& store)
 {
     std::filesystem::path cache = store;
-    cache.replace_extension(".samples" + store.extension().string());
+    cache.replace_extension(".samples" + PathToNativeUtf8(store.extension()));
     return cache;
 }
 

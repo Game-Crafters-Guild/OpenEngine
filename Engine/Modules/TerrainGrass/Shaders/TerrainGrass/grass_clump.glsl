@@ -9,10 +9,8 @@
 // code into the instance's Flags word, the vertex stage forwards it through custom0, and the
 // surface reads it back. One file owns that bit layout so the three cannot disagree.
 //
-// DETERMINISM: every value here is a pure function of (worldX, worldZ, clumpSize, seed). Nothing
-// reads gl_InstanceIndex, a slot, a frame counter or the camera — the compacted instance slot a
-// blade lands in is reallocated by a subgroup atomicAdd every frame, so anything derived from it
-// re-rolls per frame and reads as field-wide jitter on a static camera.
+// A clump depends only on the world position, clump size and seed. Basing any draw on the
+// instance index would change a blade when the camera moves the placement window.
 
 #ifndef GRASS_CLUMP_GLSL
 #define GRASS_CLUMP_GLSL
@@ -93,6 +91,7 @@ GrassClumpSample GrassSampleClump(vec2 worldXZ, float clumpSize, uint seed)
     uint clumpSeed = seed ^ kGrassClumpSeedSalt;
 
     GrassClumpSample best;
+    uint bestHash = 0u;
     best.Center = vec2(0.0);
     best.ColorRand = 0.0;
     best.HeightRand = 0.0;
@@ -118,17 +117,19 @@ GrassClumpSample GrassSampleClump(vec2 worldXZ, float clumpSize, uint seed)
             if (distanceSq < bestDistanceSq)
             {
                 bestDistanceSq = distanceSq;
-                uint h2 = GrassHashNext(h1);
-                uint h3 = GrassHashNext(h2);
-                uint h4 = GrassHashNext(h3);
+                bestHash = h1;
                 best.Center = (vec2(float(cellX), float(cellZ)) + vec2(jitterX, jitterZ)) * size;
-                best.ColorRand = GrassHashToUnit(h2);
-                best.HeightRand = GrassHashToUnit(h3);
-                best.FacingRand = GrassHashToUnit(h4);
-                best.DistanceCells = sqrt(distanceSq);
             }
         }
     }
+    // Derive the tuft attributes once, after the nearest site is known.
+    uint h2 = GrassHashNext(bestHash);
+    uint h3 = GrassHashNext(h2);
+    uint h4 = GrassHashNext(h3);
+    best.ColorRand = GrassHashToUnit(h2);
+    best.HeightRand = GrassHashToUnit(h3);
+    best.FacingRand = GrassHashToUnit(h4);
+    best.DistanceCells = sqrt(bestDistanceSq);
     return best;
 }
 

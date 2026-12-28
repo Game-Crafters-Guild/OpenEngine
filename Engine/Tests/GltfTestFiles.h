@@ -10,6 +10,7 @@
 #include <format>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace GameEngine::TestFiles
 {
@@ -92,6 +93,44 @@ inline std::string ClipGlb(size_t keyCount, float framesPerSecond, std::string_v
         std::to_string(translationBytes) + R"(}],"buffers":[{"byteLength":)" +
         std::to_string(timeBytes + translationBytes) + R"(}]})";
     return BinaryGltf(json, bin);
+}
+
+// Minimal glTF 2.0 JSON holding one triangle mesh and one flat skin with `jointCount` joints (jointCount >= 1).
+inline std::vector<uint8_t> FlatSkinnedGltfBytes(uint32_t jointCount)
+{
+    std::string json;
+    json.reserve(512u + static_cast<size_t>(jointCount) * 32u);
+    json += R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0,1]}],"nodes":[{"name":"Mesh","mesh":0,"skin":0},{"name":"Joint0")";
+    if (jointCount > 1u)
+    {
+        json += R"(,"children":[)";
+        for (uint32_t child = 1u; child < jointCount; ++child)
+        {
+            if (child > 1u)
+                json += ',';
+            json += std::to_string(1u + child);
+        }
+        json += ']';
+    }
+    json += '}';
+    for (uint32_t joint = 1u; joint < jointCount; ++joint)
+    {
+        json += R"(,{"name":"Joint)";
+        json += std::to_string(joint);
+        json += R"("})";
+    }
+    json += R"(],"skins":[{"joints":[)";
+    for (uint32_t joint = 0u; joint < jointCount; ++joint)
+    {
+        if (joint > 0u)
+            json += ',';
+        json += std::to_string(1u + joint);
+    }
+    json += R"(]}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],)";
+    json += R"("accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,1]}],)";
+    json += R"("bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36}],)";
+    json += R"("buffers":[{"byteLength":36,"uri":"data:application/octet-stream;base64,AACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/"}]})";
+    return std::vector<uint8_t>(json.begin(), json.end());
 }
 
 } // namespace GameEngine::TestFiles

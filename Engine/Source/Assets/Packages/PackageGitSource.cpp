@@ -2,10 +2,14 @@
 
 #include "Assets/Packages/PackageResolver.h"
 #include "Logger/Logger.h"
+#include "Platform/Environment.h"
 #include "Types/FormatNumber.h"
+#include "Types/PathUtils.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
 
 namespace GameEngine
 {
@@ -90,10 +94,12 @@ bool TryParseGitPackageSpec(const std::string& name,
             outError = "package '" + name + "': git spec '" + spec + "' has an empty &path= value";
             return false;
         }
-        if (subdir.find("..") != std::string_view::npos)
+        // On Windows a drive letter or a leading backslash replaces the checkout folder. Both characters are refused
+        // anywhere in the path.
+        if (subdir.find("..") != std::string_view::npos || subdir.find_first_of(":\\") != std::string_view::npos)
         {
             outError = "package '" + name + "': git spec '" + spec +
-                       "' path must stay inside the repository ('..' rejected)";
+                       "' path must stay inside the repository ('..', ':' and '\\' rejected)";
             return false;
         }
     }
@@ -115,6 +121,12 @@ bool TryParseGitPackageSpec(const std::string& name,
         outError = "package '" + name + "': git spec '" + spec + "' contains whitespace";
         return false;
     }
+    if (const std::string_view why = GitRefRefusal(ref); !why.empty())
+    {
+        outError = "package '" + name + "': git spec '" + spec + "' has ref '" + std::string(ref) +
+                   "', which " + std::string(why);
+        return false;
+    }
 
     out.Url = std::string(url);
     out.Ref = std::string(ref);
@@ -122,14 +134,48 @@ bool TryParseGitPackageSpec(const std::string& name,
     return true;
 }
 
+std::string_view GitRefRefusal(std::string_view ref)
+{
+    if (ref.empty())
+        return "is empty";
+    if (ref.front() == '-')
+        return "starts with '-', so git reads it as an option";
+    for (const char c : ref)
+    {
+        const auto byte = static_cast<unsigned char>(c);
+        if (byte < 0x20 || byte == 0x7F)
+            return "contains a control character";
+        if (std::string_view(" ~^:?*[\\").find(c) != std::string_view::npos)
+            return "contains a character that no git ref has (space ~ ^ : ? * [ \\)";
+    }
+    if (ref.find("..") != std::string_view::npos)
+        return "contains '..'";
+    if (ref.find("@{") != std::string_view::npos || ref == "@")
+        return "contains '@{' or is '@'";
+    if (ref.front() == '/' || ref.back() == '/' || ref.find("//") != std::string_view::npos)
+        return "has an empty part between slashes";
+    if (ref.back() == '.')
+        return "ends with '.'";
+    size_t start = 0;
+    while (start <= ref.size())
+    {
+        const size_t slash = std::min(ref.find('/', start), ref.size());
+        const std::string_view part = ref.substr(start, slash - start);
+        if (part.starts_with('.') || part.ends_with(".lock"))
+            return "has a part that starts with '.' or ends with '.lock'";
+        start = slash + 1;
+    }
+    return {};
+}
+
 std::filesystem::path GlobalPackageCacheRoot()
 {
-    if (const char* overrideDir = std::getenv("GE_PACKAGE_CACHE_DIR"); overrideDir && *overrideDir)
-        return std::filesystem::path(overrideDir);
+    if (const std::optional<std::filesystem::path> overrideDir = Platform::EnvironmentPath("GE_PACKAGE_CACHE_DIR"))
+        return *overrideDir;
 
 #if defined(_WIN32)
-    if (const char* localAppData = std::getenv("LOCALAPPDATA"); localAppData && *localAppData)
-        return std::filesystem::path(localAppData) / "GameEngine" / "PackageCache";
+    if (const std::optional<std::filesystem::path> localAppData = Platform::EnvironmentPath("LOCALAPPDATA"))
+        return *localAppData / "GameEngine" / "PackageCache";
     // LOCALAPPDATA is set on every interactive Windows session; a service-like
     // context without it falls back to a temp-rooted cache rather than failing.
     return std::filesystem::temp_directory_path() / "GameEngine" / "PackageCache";
@@ -157,7 +203,7 @@ std::string PackageCacheEntryName(std::string_view packageName,
 
 std::filesystem::path PackageCacheDerivedNativeRoot(const std::filesystem::path& cacheRoot,
                                                     std::string_view entryName,
-                                                    std::string_view engineBuildId)
+                                                    std::string_view engineVersion)
 {
     std::filesystem::path nativeRoot = cacheRoot;
     std::string packageIdentity(entryName);
@@ -174,10 +220,10 @@ std::filesystem::path PackageCacheDerivedNativeRoot(const std::filesystem::path&
         return {};
     }
     nativeRoot /= "GameEngine";
-    packageIdentity = cacheRoot.lexically_normal().generic_string() + '/' + packageIdentity;
+    packageIdentity = PathToUtf8(cacheRoot.lexically_normal()) + '/' + packageIdentity;
 #endif
     // Each package owns a separate retention scope, even when names share the
-    // readable prefix. The generation beneath it identifies the Engine binary.
+    // readable prefix. The generation beneath it identifies the engine version.
     std::string shortName(entryName.substr(0, kDerivedNativePrefixLength));
     shortName += '-';
     shortName += ShortHash(Fnv1a(packageIdentity));
@@ -186,10 +232,9 @@ std::filesystem::path PackageCacheDerivedNativeRoot(const std::filesystem::path&
     // Browser stays on its established, no-lock derived-data layout.
     return nativeRoot / ".derived" / shortName;
 #else
-    // A generation remains isolated by the exact running Engine binary. A
-    // dedicated segment avoids conflating this build identity with the package
-    // scope while adding only thirteen characters to the deep CMake path.
-    const std::string generation = ShortHash(Fnv1a(engineBuildId));
+    // A segment of its own keeps the engine version apart from the package scope
+    // and adds only thirteen characters to the deep CMake path.
+    const std::string generation = ShortHash(Fnv1a(engineVersion));
     return nativeRoot / ".native" / shortName / generation;
 #endif
 }

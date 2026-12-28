@@ -27,7 +27,7 @@ SurfaceOutput EvaluateSurface(SurfaceInput sIn)
 
 The full `SurfaceInput` / `SurfaceOutput` field lists live in `Engine/Modules/Rendering/Shaders/Includes/surface_io.glsl`: the input carries UVs, world position/normal/tangent, view direction, vertex color, per-slot UV transforms. The output carries the complete OpenPBR surface (base/metallic/roughness/normal/emissive/opacity plus coat, sheen, fuzz, anisotropy, subsurface, transmission, thin-film lanes). Start from `DefaultSurfaceOutput()` and write only what you use.
 
-A surface that writes no normal shades with the mesh normal: `DefaultSurfaceOutput()` starts `normalWS`, `coatNormalWS` and `bentNormalWS` from the interpolated normal of the fragment (`sIn.normalWS`). Write `o.normalWS` only when the surface changes the normal, for example from a normal map.
+A surface that writes no normal shades with the mesh normal: `DefaultSurfaceOutput()` starts `normalWS`, `geometricNormalWS`, `coatNormalWS`, and `bentNormalWS` from the interpolated normal of the fragment (`sIn.normalWS`). A surface that computes its macro normal in the fragment stage (such as terrain, water, and grass) sets `o.geometricNormalWS` to that normal for directional shadow bias, while a normal map writes only `o.normalWS`.
 
 :::caution[Rules]
 No `#version`, no `layout(...)` declarations, no descriptor bindings: the adapter owns those. Read material parameters through the properties you declare (`Props.<name>`, §4). A surface that declares none reads the material row `Mat` directly. Helper functions are fine. The file is included into the adapter as-is.
@@ -47,6 +47,8 @@ Declare the textures your surface samples with `@texture` comment tags at the to
 // @texture albedoMap    srgb
 // @texture dissolveMask linear
 ```
+
+The word after the name says what the texture holds. `linear` marks data, such as a mask or a lookup table: the engine reads its stored values as they are, whatever color space the texture's import settings show. With `srgb` or no word, the texture keeps the color space of its import settings, except under a normal, mask or packed slot name, which reads as data.
 
 **Well-known names** keep their canonical slot and are sampled directly by name, `texture(albedoMap, uv)`:
 
@@ -126,6 +128,7 @@ A vertex modifier that moves vertices declares the largest distance it can move 
 ```
 
 - The first value is a distance in meters in the mesh's local space, at any time, on any instance. Culling widens each instance's bounding sphere by this distance times the instance's largest axis scale.
+- Camera culling relies on the declared distance. If a modifier moves a vertex farther, part of the mesh can disappear at the edge of the screen.
 - `scaledBy=` names a property the displacement grows with. The distance is multiplied by the absolute value of a `float` property, or by the length of the first three components of a vector property.
 - A modifier with no declaration culls on its mesh bounds alone. For a modifier that moves positions, `vec3 ModifyVertex(vec3 position, InstanceData inst)`, the log and the material inspector's **Deformation Envelope** row (the row below **Deformation** in the Advanced Shader section) say so; hover its value for the message. A modifier that writes the whole vertex output belongs to a draw path that culls its own geometry, so neither reports it. A declaration that is negative, not a number, declared twice, or scaled by a `bool`, `int` or `enum` property or by a property the shader does not declare is refused with the fix in the message, and culling uses the mesh bounds alone. The shader still compiles.
 - When the envelope of a modifier that moves positions comes to exactly 0 m (a declared `0`, or a `scaledBy=` property at 0), the engine draws the material as still: an opaque material's shadows draw without the modifier, and the material writes no motion vectors for the modifier. At that value the modifier must return the input position unchanged. Nothing checks this: a modifier that still moves vertices at 0 m draws correctly on screen, but its shadows stay at the rest pose.
@@ -134,6 +137,8 @@ A vertex modifier that moves vertices declares the largest distance it can move 
 ### Motion vectors of a vertex modifier
 
 A material whose `vec3 ModifyVertex(vec3 position, InstanceData inst)` moves vertices writes motion vectors that follow the moved vertices, so TAA and screen-space reflections track them. The engine runs the modifier for this frame and for the previous frame. Each run gets its own `inst.modelMatrix` and its own deformation time: `inst.deformationTimeSeconds` and `inst.deformationScrollSeconds`. Animate a modifier with these two fields. Everything else the modifier reads takes this frame's value in both runs: `Light.uTimeParams`, material properties. A modifier that animates with `Light.uTimeParams` writes no motion for that animation.
+
+Three functions tell a modifier about the run it is in. `GE_IsPreviousMotionEndpoint()` returns `true` in the previous frame's run and `false` in this frame's run and outside the motion pass. `GE_EndpointCameraEyeRel()` returns the camera position of the run's frame, relative to the render origin: a surface that turns to face the camera reads it, so each run faces its own camera. Add `GE_RenderOriginWorld()` to it to get the camera's world position. A modifier that cannot form the previous frame's position calls `GE_RefusePreviousMotionEndpoint()` in that run. The vertex then writes no motion, and its pixels reproject from the camera alone for that frame.
 
 On a skinned mesh, each run gets that frame's skin pose, so the motion vectors carry the animation and the modifier together. On the first frame of an animation there is no previous pose, and the vectors carry only the modifier and the transform. Under the compatibility profile, a view writes the skin's and the transform's motion, but not the modifier's. A letterboxed view writes no exact motion: its pixels reproject from the camera alone.
 
@@ -158,8 +163,8 @@ Nothing yet cross-checks that a material keyword is consumed by the surface (or 
 
 | Input | What it is |
 |---|---|
-| `Light.uTimeParams.x` | Elapsed time, seconds: pulses, sines, flipbooks |
-| `Light.uTimeParams.y` | Bounded scroll clock: UV panners (keeps precision on long sessions) |
+| `Light.uTimeParams.x` | Elapsed time of the world, seconds: pulses, sines, flipbooks. It stops while the game is paused and follows the time scale |
+| `Light.uTimeParams.y` | The same time in a bounded range: UV panners (keeps precision on long sessions) |
 | `sIn.vertexColor` | Vertex color (white when the mesh has none) |
 | `GE_DecodeTangentNormal(s)` | Normal-map decode (handles BC5 two-channel payloads) |
 | `GE_EMISSION_PAPERWHITE_NITS` | 203: emission is physical: `o.emissive` of 1.0 == 203 nits on screen. Author luminous surfaces in nits via a scale param, not display-referred guesses. |
@@ -188,9 +193,24 @@ Nothing yet cross-checks that a material keyword is consumed by the surface (or 
 }
 ```
 
-The editor writes GUID references alongside paths when you assign assets through the inspector. Hand-authored paths self-heal into GUIDs. `alphaMode` owns blending: the shader just writes `o.opacity` (`Mask` discards below the adapter's `alphaCutoff` property; declare it in your surface to expose the slider; `Blend` composites it by the material's [blend](material-properties-and-emission.mdx#blend)). A key no declaration owns is stored but never reaches the shader. The inspector lists it with the nearest declared name.
+The editor writes GUID references alongside paths when you assign assets through the inspector. A texture that you name by its path only, as above, works too. The path starts at the `Assets` folder of the project, or of the package that holds the material. The next edit of the material in the inspector writes the GUID beside the path, so the reference survives a rename of the texture. When no texture is at the path, the slot keeps its default, the Console names the material and the path, and the inspector shows **Missing asset** in the slot. The path stays in the file until you choose a texture or clear the slot.
+
+`alphaMode` owns blending: the shader just writes `o.opacity` (`Mask` discards below the adapter's `alphaCutoff` property; declare it in your surface to expose the slider; `Blend` composites it by the material's [blend](material-properties-and-emission.mdx#blend)). A key no declaration owns is stored but never reaches the shader. The inspector lists it with the nearest declared name.
 
 `specularIor`, `transmissionWeight` and `transmissionColor` work the same way: declare one in your surface (for example `// @property float transmissionWeight default=0 range=0,1`) and `DefaultSurfaceOutput()` starts from the material's value, which your surface can still overwrite per pixel. A surface that declares other properties but not this one uses the default (IOR 1.5, no transmission). When the material file sets a different value, the inspector names the value in one warning line ("1 value in this material is not used by its shader: `specularIor`."); its tooltip gives the value the shader uses in its place. Two buttons follow: **Remove Unused Values** takes the values out of the material file and changes nothing else in it (Undo brings them back), and **Copy Shader Lines** copies the declaration lines to paste into your surface file. The transmission keys are named only on a material with transmission on, and `alphaCutoff` only on a material with `alphaMode` `Mask`. A surface that declares no properties reads these values from the material row.
+
+### Light through a thin surface
+
+Set `"enableDiffuseTransmission": true` in the material's `properties` and write two more fields in your surface:
+
+```glsl
+#ifdef GE_DIFFUSE_TRANSMISSION_ENABLED
+    o.diffuseTransmission = 0.3;              // the share of the diffuse light that leaves through the far face
+    o.diffuseTransmissionAlbedo = o.baseColor; // the color of that light: a leaf's own texture
+#endif
+```
+
+The near face keeps the rest of the light, and the far face is lit through the shadow of the light like any other surface. The fields exist only with the switch on, so keep the `#ifdef`. The built-in `standard_pbr` surface does not write them: there the switch changes nothing.
 
 ## 8 · The iteration loop
 
@@ -207,7 +227,7 @@ sequenceDiagram
   GPU-->>U: new pixels
 ```
 
-Materials referencing your file recompile automatically on save: the file watcher's shader-source event invalidates every cached shader built from the file and recompiles the registered materials that use it (surface *and* vertex-modifier references; matched by filename). A failed compile keeps the *last good* shader on screen (your mesh never disappears mid-edit), and the failure lands in the **Shader Errors** panel (§9). Any shader edit clears the whole pipeline cache, so a big scene rebuilds more pipelines than the edit needs. The editor keeps every shader source it has read in memory and reads it again only after a reported shader edit. An edit the watcher does not report (network drives, tools that bypass change notifications, package folders) is not seen, even by materials built after it, until the next reported shader edit, a press of the material inspector's **Recompile Shader** button, or an editor restart. The button reads every shader source again and recompiles the materials that use the material's surface (the default surface when the material sets none).
+Materials referencing your file recompile automatically on save: the file watcher's shader-source event invalidates every cached shader built from the file and recompiles the registered materials that use it (surface *and* vertex-modifier references; matched by filename). A failed compile keeps the *last good* shader on screen (your mesh never disappears mid-edit), and the failure lands in the **Shader Errors** panel (§9). Only the pipelines of those materials are rebuilt; every other pipeline in the scene stays as it is. The editor keeps every shader source it has read in memory and reads it again only after a reported shader edit. An edit the watcher does not report (network drives, tools that bypass change notifications, package folders) is not seen, even by materials built after it, until the next reported shader edit, a press of the material inspector's **Recompile Shader** button, or an editor restart. The button reads every shader source again and recompiles the materials that use the material's surface (the default surface when the material sets none).
 
 **What "automatically" covers.** Two things match, and between them they reach every file a compile reads:
 

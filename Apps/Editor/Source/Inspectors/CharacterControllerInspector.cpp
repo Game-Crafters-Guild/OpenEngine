@@ -144,13 +144,13 @@ class CharacterControllerInspectorSection final : public UIElement
 
 
         {
-            UIElement* row = InspectorPhysicsUI::AddRow(this);
-            InspectorPhysicsUI::AddLabel(
+            UIElement* row = InspectorUI::AddRow(this);
+            InspectorUI::AddLabel(
                 row,
                 "Motor",
                 "0 = Kinematic (slides/steps; not in the physics broadphase, so raycasts miss). 1 = Dynamic (rigid body, hittable, can be pushed).");
-            UIElement* field = InspectorPhysicsUI::AddFieldContainer(row);
-            m_Motor = InspectorPhysicsUI::AddInt(field, static_cast<int>(c->motor));
+            UIElement* field = InspectorUI::AddFieldContainer(row);
+            m_Motor = InspectorUI::AddInt(field, static_cast<int>(c->motor));
             m_Motor->SetOnValueChanging([this](int v) { OnMotorChanging(v); });
             m_Motor->SetOnValueChanged([this](int v) { OnMotorChanged(v); });
             InspectorPhysicsUI::CancelEditOnEscape(*m_Motor, m_Undo, m_ActiveEdit);
@@ -222,10 +222,10 @@ class CharacterControllerInspectorSection final : public UIElement
     template <typename ChangingFn, typename ChangedFn>
     void AddFloatRow(const std::string& label, float initial, FloatField*& outField, ChangingFn&& onChanging, ChangedFn&& onChanged, const char* tooltip = nullptr)
     {
-        UIElement* row = InspectorPhysicsUI::AddRow(this);
-        InspectorPhysicsUI::AddLabel(row, label, tooltip);
-        UIElement* field = InspectorPhysicsUI::AddFieldContainer(row);
-        outField = InspectorPhysicsUI::AddFloat(field, initial);
+        UIElement* row = InspectorUI::AddRow(this);
+        InspectorUI::AddLabel(row, label, tooltip);
+        UIElement* field = InspectorUI::AddFieldContainer(row);
+        outField = InspectorUI::AddFloat(field, initial);
         outField->SetOnValueChanging(std::forward<ChangingFn>(onChanging));
         outField->SetOnValueChanged(std::forward<ChangedFn>(onChanged));
         InspectorPhysicsUI::CancelEditOnEscape(*outField, m_Undo, m_ActiveEdit);

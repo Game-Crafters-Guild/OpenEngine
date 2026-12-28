@@ -8,6 +8,7 @@
 #include "Rendering/Core/Pipeline/PipelineTypes.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "Rendering/Core/ReverseZ.h"
+#include "../ShapeJoin/ShapeGroupPainter.h"
 #include "../UIOpaqueInteriors.h"
 #include "UI/CaretBlink.h"
 #include "UI/UIFrameBufferRing.h"
@@ -162,6 +163,7 @@ bool UIManager::RenderRG(RenderGraph::RGFrame& frame, RenderGraph::RGTexture tar
     const BufferHandle clipBuf      = m_SdfClipRing ? m_SdfClipRing->GetBuffer() : BufferHandle{};
     const BufferHandle drawOrderBuf = m_SdfDrawOrderRing ? m_SdfDrawOrderRing->GetBuffer() : BufferHandle{};
     const BufferHandle transformBuf = m_SdfTransformRing ? m_SdfTransformRing->GetBuffer() : BufferHandle{};
+    const BufferHandle shapePartBuf = m_SdfShapePartRing ? m_SdfShapePartRing->GetBuffer() : BufferHandle{};
 
     const bool uploadsOk = fd.UploadsOk;
 
@@ -264,6 +266,9 @@ bool UIManager::RenderRG(RenderGraph::RGFrame& frame, RenderGraph::RGTexture tar
             if (transformBuf.IsValid())
                 p.Read(frame.ImportExternalBuffer("UISdfTransforms", transformBuf),
                        RenderGraph::RGBufferRead::Storage);
+            if (shapePartBuf.IsValid())
+                p.Read(frame.ImportExternalBuffer("UISdfShapeParts", shapePartBuf),
+                       RenderGraph::RGBufferRead::Storage);
 
             // One sampled read per resolved deferred binding — this IS the
             // barrier that orders the producers (scene/game pipelines) before
@@ -273,7 +278,7 @@ bool UIManager::RenderRG(RenderGraph::RGFrame& frame, RenderGraph::RGTexture tar
                 p.Read(RenderGraph::RGTexture{m_SdfResolvedRGBindings[resolvedStart + index].TexId},
                        RenderGraph::RGTextureRead::Sampled);
         },
-        [this, resolvedStart, resolvedCount, resolvedFrame, primBuf, clipBuf, drawOrderBuf, transformBuf, uploadsOk,
+        [this, resolvedStart, resolvedCount, resolvedFrame, primBuf, clipBuf, drawOrderBuf, transformBuf, shapePartBuf, uploadsOk,
          outputEncoding, subpixelActive, blendEncoded, textCoverage, opaqueBuf, opaqueCount,
          opaquePrePass = opaqueDepth.IsValid()](RenderGraph::RGContext& ctx)
         {
@@ -385,7 +390,7 @@ bool UIManager::RenderRG(RenderGraph::RGFrame& frame, RenderGraph::RGTexture tar
                        ? std::clamp(hdrState.staticMetadata.minMasteringLuminance,
                                     kHdrUiBlackLiftMinNits, kHdrUiBlackLiftMaxNits)
                        : 0.0f);
-            if (!primBuf.IsValid() || !drawOrderBuf.IsValid() || !transformBuf.IsValid())
+            if (!primBuf.IsValid() || !drawOrderBuf.IsValid() || !transformBuf.IsValid() || !shapePartBuf.IsValid())
                 return;
 
             if (opaquePrePass)
@@ -394,11 +399,7 @@ bool UIManager::RenderRG(RenderGraph::RGFrame& frame, RenderGraph::RGTexture tar
                 ctx.Cmd->SetPipeline(pipeline);
             }
 
-            DescriptorSetDesc dsDesc{};
-            dsDesc.layout = m_SdfSsboSetLayout;
-            dsDesc.debugName = "UISdf_SSBO_Set";
-            dsDesc.transient = true;
-            DescriptorSetHandle ssboSet = m_Device->CreateDescriptorSet(dsDesc);
+            DescriptorSetHandle ssboSet = m_Device->CreateDescriptorSet(m_SdfSsboSetDesc);
             if (!ssboSet.IsValid())
                 return;
 
@@ -423,6 +424,10 @@ bool UIManager::RenderRG(RenderGraph::RGFrame& frame, RenderGraph::RGTexture tar
                 std::max<size_t>(1, m_TransformAllocator.GetTotalSlots()) * sizeof(UI::UITransformSlot);
             const size_t transformOffset = m_SdfTransformRing->GetFrameOffset(frameIdx);
             m_Device->UpdateStorageBufferBinding(ssboSet, 3, transformBuf, transformOffset, transformBytes);
+
+            const size_t shapePartBytes = m_ShapeGroupPainter->SlotCount() * sizeof(UI::ShapePartRecord);
+            const size_t shapePartOffset = m_SdfShapePartRing->GetFrameOffset(frameIdx);
+            m_Device->UpdateStorageBufferBinding(ssboSet, 4, shapePartBuf, shapePartOffset, shapePartBytes);
 
             ctx.Cmd->BindDescriptorSet(0, ssboSet, pipeline);
 
@@ -489,11 +494,7 @@ void UIManager::RecordSdfOpaquePrePass(RenderGraph::RGContext& ctx, const SdfPus
     if (!pipeline.IsValid())
         return;
 
-    DescriptorSetDesc dsDesc{};
-    dsDesc.layout = m_SdfOpaqueSetLayout;
-    dsDesc.debugName = "UISdf_Opaque_Set";
-    dsDesc.transient = true;
-    const DescriptorSetHandle opaqueSet = m_Device->CreateDescriptorSet(dsDesc);
+    const DescriptorSetHandle opaqueSet = m_Device->CreateDescriptorSet(m_SdfOpaqueSetDesc);
     if (!opaqueSet.IsValid())
         return;
     m_Device->UpdateStorageBufferBinding(opaqueSet, 0, opaqueBuf,

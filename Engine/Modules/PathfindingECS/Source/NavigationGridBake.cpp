@@ -486,6 +486,7 @@ std::unique_ptr<Pathfinding::GridMap> BakeNavigationGrid(NavigationGridBakeInput
     const bool steepMarked = JobSystem::ParallelFor(
         pool, grid->GetSettings().Depth,
         [&grid = *grid, &ground, &hasGround, &obstructed, &steep, &cancelled](size_t begin, size_t end) {
+            CallBakeHookForTests(BakeHookPoint::SlopeChunk);
             if (cancelled.load(std::memory_order_relaxed))
                 return false;
             MarkSteepRows(grid, ground, hasGround, obstructed, static_cast<uint32>(begin), static_cast<uint32>(end),

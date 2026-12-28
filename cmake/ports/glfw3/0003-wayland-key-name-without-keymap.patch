@@ -1,0 +1,15 @@
+diff --git a/src/wl_window.c b/src/wl_window.c
+--- a/src/wl_window.c
++++ b/src/wl_window.c
+@@ -2980,6 +2980,11 @@
+ 
+ const char* _glfwGetScancodeNameWayland(int scancode)
+ {
++    // The compositor sends the keymap with the first events, and never when
++    // the seat has no keyboard. Until then no key has a name.
++    if (!_glfw.wl.xkb.state)
++        return NULL;
++
+     if (scancode < 0 || scancode > 255)
+     {
+         _glfwInputError(GLFW_INVALID_VALUE,

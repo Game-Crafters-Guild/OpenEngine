@@ -238,7 +238,7 @@ TEST(TileLayout, CornerPivotedMeshIsFootprintCenteredAndBaseLifted)
 //
 // Tile stations come from the 3D length of the draped polyline, so a sample
 // that kept its authored altitude because no ray hit anything is measured as
-// length. The reviewed case: a 40 m centerline authored 20 m above flat ground,
+// length. The case: a 40 m centerline authored 20 m above flat ground,
 // dense-sampled at the controller's pinned step (82 samples), draped to y = 0
 // everywhere except one interior miss. That one spike measures 79.02 m and
 // doubles the tile count.
@@ -1024,7 +1024,7 @@ TEST(TileLayout, TiltCeilingBoundsTheFrameStepBetweenAdjacentStations)
         EXPECT_LE(AngleDegrees(poses[i].Up, poses[i - 1].Up), 71.0f) << "up step at station " << i;
         EXPECT_LE(AngleDegrees(poses[i].Right, poses[i - 1].Right), 71.0f)
             << "right step at station " << i;
-        // The property the brief named: adjacent right-vectors never reverse.
+        // Adjacent right-vectors never reverse.
         EXPECT_GT(V3::Dot(poses[i].Right, poses[i - 1].Right), 0.0f)
             << "right reversed between stations " << i - 1 << " and " << i;
     }

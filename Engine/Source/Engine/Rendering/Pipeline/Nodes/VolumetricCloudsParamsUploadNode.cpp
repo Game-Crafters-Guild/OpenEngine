@@ -1,11 +1,16 @@
 #include "Engine/Rendering/Pipeline/Nodes/VolumetricCloudsParamsUploadNode.h"
 
 #include "Engine/Rendering/FogSunLightingResolver.h"
+#include "Engine/Rendering/IEnvironmentSource.h"
+#include "Engine/Rendering/ImageBasedLightingFeature.h"
+#include "Engine/Rendering/Pipeline/Nodes/DepthResolveNode.h"
+#include "Engine/Rendering/Pipeline/PipelineResourceNames.h"
 #include "Engine/Rendering/Pipeline/RenderPipeline.h"
 #include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/VolumetricCloudsParamsUBO.h"
 
+#include <algorithm>
 #include <nlohmann/json.hpp>
 
 namespace GameEngine::Engine::Renderer::Pipeline::Nodes
@@ -23,6 +28,10 @@ bool VolumetricCloudsParamsUploadNode::Initialize(std::string nodeId, std::strin
         auto j = nlohmann::json::parse(m_Json);
         if (j.is_object() && j.contains("buffer") && j["buffer"].is_string())
             m_BufferRef = j["buffer"].get<std::string>();
+        if (j.is_object() && j.contains("skyIrradiance") && j["skyIrradiance"].is_string())
+            m_SkyIrradianceRef = j["skyIrradiance"].get<std::string>();
+        if (j.is_object() && j.contains("sceneDepth") && j["sceneDepth"].is_string())
+            m_SceneDepthRef = j["sceneDepth"].get<std::string>();
     }
     catch (const std::exception& e)
     {
@@ -69,6 +78,41 @@ void VolumetricCloudsParamsUploadNode::DeclareForView(ViewDeclare& d)
     ubo.sunColorG = sun.Color.g;
     ubo.sunColorB = sun.Color.b;
     ubo.sunIntensity = sun.Intensity;
+
+    ubo.marchPhase = static_cast<float>(d.Frame.FrameIndex() & 3u);
+
+    // The sky's light on the clouds: the irradiance cube of the view's image-based light, which the sky bakes. The
+    // composite binds a cube in any case, so a view without one gets a black cube and no sky light.
+    auto* ibl = d.Services.GetFeature<ImageBasedLightingFeature>();
+    const bool hasSkyLight = ibl && ibl->IsInitialized() && ibl->GetIrradianceCube().IsValid();
+    ubo.skyLighting *= hasSkyLight ? std::max(ibl->GetIblIntensity(), 0.0f) : 0.0f;
+    if (hasSkyLight)
+    {
+        const Mathematics::Vector3 up = ibl->GetSkyBakeEyeUp();
+        ubo.iblUp[0] = up.x;
+        ubo.iblUp[1] = up.y;
+        ubo.iblUp[2] = up.z;
+    }
+    if (!m_SkyIrradianceRef.empty())
+    {
+        const RenderGraph::RGTexture cube =
+            hasSkyLight ? d.Frame.ImportExternalTexture("IBL_Irradiance", ibl->GetIrradianceCube(),
+                                                        ResourceState::ShaderResource, TextureFormat::R16G16B16A16_FLOAT,
+                                                        1, ImageBasedLightingFeature::kNumCaptureFaces)
+                        : d.Frame.ImportExternalTexture("Clouds_NoSkyIrradiance",
+                                                        d.Services.Textures().GetDefaultBlackCubeTexture(),
+                                                        ResourceState::ShaderResource);
+        if (cube.IsValid())
+            d.PublishTexture(m_SkyIrradianceRef, cube);
+    }
+
+    if (!m_SceneDepthRef.empty())
+    {
+        // Seen from under water, the surface stands in front of the clouds. The view's resolved depth lacks it.
+        const RenderGraph::RGTexture depth = ResolveSceneDepth(d);
+        if (depth.IsValid())
+            d.PublishTexture(m_SceneDepthRef, depth);
+    }
 
     *alloc.Ptr = ubo;
     d.PublishBuffer(m_BufferRef,

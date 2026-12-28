@@ -67,6 +67,13 @@ class AiEntityParametersSceneSchema final : public Scene::ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "AiEntityParameters"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::AiEntityParameters>();
+    }
+
+    // A value line can name an entity.
+    bool LinesFollowComponentBytes() const override { return false; }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, const Scene::SceneWriteContext& ctx,
                    std::vector<std::string>& outLines) const override

@@ -17,6 +17,7 @@
 #include "Input/InputSystem.h"
 #include "Input/KeyCodes.h"
 #include "InspectorLayoutFixture.h"
+#include "Inspectors/InspectorUIHelpers.h"
 #include "Panels/ConfirmActionModal.h"
 #include "Panels/SaveSceneChangesModal.h"
 #include "Panels/Scribe/ScribeDocument.h"
@@ -37,7 +38,9 @@
 #include "UI/UiDispatcher.h"
 #include "UI/UIManager.h"
 #include "UndoRedo/UndoRedoService.h"
+#include "UnsavedDocuments/UnsavedDocumentOwner.h"
 #include "ScopedNewFilesDenied.h"
+#include "ScopedReadOnlyFile.h"
 #include "SettingsPanelStub.h"
 #include "StagedTestPaths.h"
 #include "TestTempDir.h"
@@ -107,6 +110,13 @@ std::string CanonicalProgram(const char* program)
     EXPECT_TRUE(AIECS::ParseAiStateTreeSource(program, source, error)) << error;
     EXPECT_TRUE(AIECS::WriteAiStateTree(source, text, error)) << error;
     return text;
+}
+
+// The Guard program of another person, in which the state Patrol has another name.
+std::string PulledProgram(const std::string& patrol)
+{
+    std::string program = kGuardProgram;
+    return CanonicalProgram(program.replace(program.find("Patrol"), 6, patrol).c_str());
 }
 
 std::vector<const Row*> RowsOfKind(const std::vector<Row>& rows, Row::Kind kind)
@@ -536,7 +546,7 @@ TEST_F(ScribePanelTests, ASavedRenameChangesOnlyTheNameInTheFile)
     document->RenameState(1, "Wander");
     EXPECT_TRUE(document->IsDirty());
     std::string error;
-    ASSERT_TRUE(document->Save(error)) << error;
+    ASSERT_EQ(document->Save(error), DocumentSave::Saved) << error;
 
     std::string expected = before;
     const size_t at = expected.find("\"Patrol\"");
@@ -544,6 +554,60 @@ TEST_F(ScribePanelTests, ASavedRenameChangesOnlyTheNameInTheFile)
     expected.replace(at, 8, "\"Wander\"");
     EXPECT_EQ(ReadText(File), expected);
     EXPECT_FALSE(document->IsDirty());
+}
+
+// The question before a quit names the unsaved program. A save that fails gives the reason and keeps the edits. Another
+// project without a save closes the program.
+TEST_F(ScribePanelTests, TheQuestionBeforeAQuitIsForTheProgramToo)
+{
+    Names.RegisterCondition(&TestNothing, "SeesEnemy");
+    ScribeWorkspace workspace(&Undo, &Names);
+    workspace.Open(File);
+    ASSERT_NE(workspace.GetDocument(), nullptr) << workspace.GetOpenError();
+    EXPECT_TRUE(NamesOfAllUnsavedDocuments().empty());
+    workspace.GetDocument()->RenameState(1, "Wander");
+    EXPECT_EQ(NamesOfAllUnsavedDocuments(), std::vector<std::string>{"Guard.scribe"});
+
+    UIElement root;
+    std::vector<std::string> notSaved;
+    const auto save = [&]
+    { SaveAllUnsavedDocuments(&root, [&](std::vector<std::string> texts) { notSaved = std::move(texts); }); };
+    {
+        const TestUtils::ScopedReadOnlyFile readOnly(File);
+        save();
+    }
+    ASSERT_EQ(notSaved.size(), 1u);
+    EXPECT_NE(notSaved.front().find("'Guard.scribe' was not saved"), std::string::npos) << notSaved.front();
+    EXPECT_TRUE(workspace.GetDocument()->IsDirty());
+
+    save();
+    EXPECT_TRUE(notSaved.empty());
+    EXPECT_NE(ReadText(File).find("\"Wander\""), std::string::npos);
+    EXPECT_TRUE(NamesOfAllUnsavedDocuments().empty());
+
+    workspace.GetDocument()->RenameState(1, "Lost");
+    DiscardAllUnsavedDocuments();
+    EXPECT_EQ(workspace.GetDocument(), nullptr);
+    EXPECT_EQ(ReadText(File).find("\"Lost\""), std::string::npos);
+}
+
+// A save puts a new file in place of the program's file and never writes into the old one, so a save that fails keeps
+// the old program whole. A hard link to the old file keeps its bytes.
+TEST_F(ScribePanelTests, ASaveReplacesTheProgramFileAndDoesNotWriteIntoIt)
+{
+    Names.RegisterCondition(&TestNothing, "SeesEnemy");
+    const std::string before = ReadText(File);
+    const std::filesystem::path link = Directory / "Guard.link";
+    std::filesystem::create_hard_link(File, link);
+    const std::shared_ptr<ScribeDocument> document = Open();
+    ASSERT_NE(document, nullptr);
+
+    document->RenameState(1, "Wander");
+    std::string error;
+    ASSERT_EQ(document->Save(error), DocumentSave::Saved) << error;
+
+    EXPECT_EQ(ReadText(link), before);
+    EXPECT_NE(ReadText(File), before);
 }
 
 TEST_F(ScribePanelTests, ARefusalShowsOnTheRowItNamesAndClearsWhenTheEditFixesIt)
@@ -663,7 +727,7 @@ TEST_F(ScribePanelTests, ASignalRowShowsItsIdAndTheDocumentWritesItBackUnchanged
     EXPECT_FALSE(document->IsDirty()) << "an event edit leaves a signal row as it is";
     document->RenameState(1, "Wait");
     std::string error;
-    ASSERT_TRUE(document->Save(error)) << error;
+    ASSERT_EQ(document->Save(error), DocumentSave::Saved) << error;
     std::string expected = program;
     const size_t at = expected.find("\"Idle\"");
     ASSERT_NE(at, std::string::npos) << program;
@@ -694,6 +758,83 @@ TEST_F(ScribePanelTests, UndoRestoresTheEditedFieldAndRedoAppliesItAgain)
     EXPECT_TRUE(document->IsDirty());
 }
 
+// A pull changed the file of a program with an unsaved edit. The save writes nothing until the user gives up the text that
+// the question is about; a newer text asks again.
+TEST_F(ScribePanelTests, ASaveAsksBeforeItReplacesAProgramThatChangedOnDisk)
+{
+    const std::shared_ptr<ScribeDocument> document = Open();
+    ASSERT_NE(document, nullptr);
+    document->RenameState(2, "Hunt");
+    std::string error;
+    for (const char* name : {"Stand", "Sleep"})
+    {
+        const std::string pulled = PulledProgram(name);
+        std::ofstream(File, std::ios::binary | std::ios::trunc) << pulled;
+        EXPECT_EQ(document->Save(error), DocumentSave::ChangedOnDisk) << name;
+        EXPECT_EQ(ReadText(File), pulled);
+        EXPECT_TRUE(document->IsDirty());
+        document->AcceptDiskChange();
+    }
+    EXPECT_EQ(document->Save(error), DocumentSave::Saved) << error;
+    EXPECT_NE(ReadText(File).find("Hunt"), std::string::npos) << ReadText(File);
+}
+
+TEST_F(ScribePanelTests, TheQuestionAboutAChangedProgramCanTakeTheTextOfTheFile)
+{
+    const std::shared_ptr<ScribeDocument> document = Open();
+    ASSERT_NE(document, nullptr);
+    document->RenameState(2, "Hunt");
+    const std::string pulled = PulledProgram("Stand");
+    std::ofstream(File, std::ios::binary | std::ios::trunc) << pulled;
+    UIElement window;
+    int saves = 0;
+    int cancels = 0;
+    const auto save = [&]
+    {
+        SaveProgramOrAsk(document, window, [&](const std::string& error) { ++saves; EXPECT_EQ(error, ""); },
+                         [&] { ++cancels; });
+        return dynamic_cast<SaveSceneChangesModal*>(window.FindById(HashStringId("ChangedFileQuestion")));
+    };
+
+    SaveSceneChangesModal* question = save();
+    ASSERT_NE(question, nullptr);
+    question->ChooseCancel();
+    EXPECT_EQ(cancels, 1);
+    EXPECT_EQ(document->GetSource().States[2].Name, "Hunt");
+    ASSERT_EQ(save(), question);
+    question->ChooseSave();
+    EXPECT_EQ(saves, 1);
+    EXPECT_EQ(document->GetSource().States[1].Name, "Stand");
+    EXPECT_FALSE(document->IsDirty());
+    EXPECT_EQ(ReadText(File), pulled);
+}
+
+// The program is saved, and a pull brings another one, which the document takes. An undo of the edit from before does not
+// put the old program back, so a save changes no byte.
+TEST_F(ScribePanelTests, AnUndoKeepsTheProgramThatCameFromOutsideUntilTheUserGivesItUp)
+{
+    const std::shared_ptr<ScribeDocument> document = Open();
+    ASSERT_NE(document, nullptr);
+    document->RenameState(2, "Hunt");
+    std::string error;
+    ASSERT_EQ(document->Save(error), DocumentSave::Saved) << error;
+    const std::string pulled = PulledProgram("Stand");
+    std::ofstream(File, std::ios::binary | std::ios::trunc) << pulled;
+    ASSERT_TRUE(document->Reload(error)) << error;
+
+    EXPECT_FALSE(Undo.Undo());
+    EXPECT_EQ(document->GetSource().States[1].Name, "Stand");
+    EXPECT_EQ(document->Save(error), DocumentSave::Saved) << error;
+    EXPECT_EQ(ReadText(File), pulled);
+    ASSERT_TRUE(Undo.GetRefusal().has_value());
+    EXPECT_NE(Undo.GetLastError().find("Guard.scribe"), std::string::npos) << Undo.GetLastError();
+
+    EXPECT_TRUE(Undo.ReplayAnyway(*Undo.GetRefusal()));
+    EXPECT_EQ(document->GetSource().States[1].Name, "Patrol");
+    EXPECT_TRUE(Undo.Redo());
+    EXPECT_EQ(document->GetSource().States[1].Name, "Stand");
+}
+
 // Add Child State adds the last child of the root as one undo step. Its id is one that no state has and no transition
 // goes to: the transition to 4, which no state has, stays refused and does not go to the new state. Save writes the
 // writer's text of the program with the new state.
@@ -717,7 +858,7 @@ TEST_F(ScribePanelTests, AddChildStateTakesAnIdThatNoStateOrTransitionUsesAsOneU
     EXPECT_FALSE(transitions[0]->Refusal.empty()) << "the transition to 4 goes to a state";
 
     std::string error;
-    ASSERT_TRUE(document->Save(error)) << error;
+    ASSERT_EQ(document->Save(error), DocumentSave::Saved) << error;
     EXPECT_EQ(ReadText(File), CanonicalProgram(R"({ "root": { "id": 1, "name": "Guard",
   "children": [ { "id": 2, "name": "Patrol", "tasks": ["Walk"], "transitions": [ { "to": 4, "on": "timeout", "ticks": 5 } ] },
   { "id": 3, "name": "Chase", "tasks": ["Walk"] }, { "id": 5, "name": "New State" } ] } })"));
@@ -1024,6 +1165,89 @@ TEST_F(ScribePanelLayoutTests, TheSaveOfTheOpenPromptAsksToConfirmARefusedProgra
     EXPECT_TRUE(shown->IsDirty());
 }
 
+// The file of the shown program changes while an open waits for the save of its edits. The save asks about the file, the
+// open prompt stays away from that question, and its Cancel ends the open.
+TEST_F(ScribePanelLayoutTests, AnOpenWaitsWhileItsSaveAsksAboutAChangedFile)
+{
+    const std::filesystem::path other = Directory / "Other.scribe";
+    std::filesystem::copy_file(File, other);
+    const std::shared_ptr<ScribeWorkspace> workspace = std::make_shared<ScribeWorkspace>(&Undo, &Names);
+    workspace->Open(File);
+    const std::shared_ptr<ScribeDocument> shown = workspace->GetDocument();
+    ASSERT_NE(shown, nullptr);
+    ASSERT_FALSE(shown->GetRefusals().empty()) << "the program must be refused for this test";
+    shown->RenameState(2, "Hunt");
+    workspace->Open(other);
+    UIManager manager{nullptr, &Assets()};
+    manager.SetRoot(std::make_unique<UIElement>());
+    UIElement* root = manager.GetRootElement();
+    std::unique_ptr<ScribePanel> owned = std::make_unique<ScribePanel>(workspace);
+    ScribePanel* panel = owned.get();
+    root->AddChild(std::move(owned));
+
+    panel->Refresh();
+    SaveSceneChangesModal* openPrompt = FindChildOfType<SaveSceneChangesModal>(*root);
+    ASSERT_NE(openPrompt, nullptr) << "no prompt for the open over unsaved edits";
+    const std::string pulled = PulledProgram("Stand");
+    std::ofstream(File, std::ios::binary | std::ios::trunc) << pulled;
+    openPrompt->ChooseSave();
+    ConfirmActionModal* saveConfirm = FindChildOfType<ConfirmActionModal>(*root);
+    ASSERT_NE(saveConfirm, nullptr);
+    saveConfirm->ChooseConfirm();
+    auto* question = dynamic_cast<SaveSceneChangesModal*>(root->FindById(HashStringId("ChangedFileQuestion")));
+    ASSERT_TRUE(question && question->IsVisible());
+    panel->Refresh();
+    EXPECT_FALSE(openPrompt->IsVisible()) << "the open prompt showed again over the question";
+    EXPECT_EQ(workspace->GetPendingOpen(), other);
+
+    question->ChooseCancel();
+    panel->Refresh();
+    EXPECT_FALSE(openPrompt->IsVisible());
+    EXPECT_TRUE(workspace->GetPendingOpen().empty()) << "the cancel kept the open waiting";
+    EXPECT_EQ(workspace->GetDocument(), shown);
+    EXPECT_TRUE(shown->IsDirty());
+    EXPECT_EQ(ReadText(File), pulled);
+}
+
+TEST_F(ScribePanelLayoutTests, TheRefusedSaveConfirmationIgnoresEnterAndNumPadEnter)
+{
+    const std::shared_ptr<ScribeWorkspace> workspace = std::make_shared<ScribeWorkspace>(&Undo, &Names);
+    workspace->Open(File);
+    const std::shared_ptr<ScribeDocument> shown = workspace->GetDocument();
+    ASSERT_NE(shown, nullptr);
+    ASSERT_FALSE(shown->GetRefusals().empty()) << "the program must be refused for this test";
+    shown->RenameState(2, "Hunt");
+    workspace->Open(File);
+    UIManager manager{nullptr, &Assets()};
+    manager.SetRoot(std::make_unique<UIElement>());
+    UIElement* root = manager.GetRootElement();
+    std::unique_ptr<ScribePanel> owned = std::make_unique<ScribePanel>(workspace);
+    ScribePanel* panel = owned.get();
+    root->AddChild(std::move(owned));
+
+    panel->Refresh();
+    SaveSceneChangesModal* openPrompt = FindChildOfType<SaveSceneChangesModal>(*root);
+    ASSERT_NE(openPrompt, nullptr);
+    openPrompt->ChooseSave();
+    ConfirmActionModal* saveConfirm = FindChildOfType<ConfirmActionModal>(*root);
+    ASSERT_NE(saveConfirm, nullptr);
+    ASSERT_TRUE(saveConfirm->IsVisible());
+    manager.DrainDeferredActionsOnce();
+
+    EXPECT_TRUE(manager.OnKey(Input::kKeyCode_Enter, Input::kKeyActionPress, 0));
+    EXPECT_TRUE(saveConfirm->IsVisible());
+    EXPECT_TRUE(shown->IsDirty());
+
+    EXPECT_TRUE(manager.OnKey(Input::kKeyCode_NumPadEnter, Input::kKeyActionPress, 0));
+    EXPECT_TRUE(saveConfirm->IsVisible());
+    EXPECT_TRUE(shown->IsDirty());
+
+    EXPECT_TRUE(manager.OnKey(Input::kKeyCode_Escape, Input::kKeyActionPress, 0));
+    EXPECT_FALSE(saveConfirm->IsVisible());
+    EXPECT_TRUE(workspace->GetPendingOpen().empty());
+    EXPECT_TRUE(shown->IsDirty());
+}
+
 // The open prompt's buttons have ids of their own: a lookup by id finds the button of the shown prompt, not the
 // button of the scene editor's hidden prompt earlier in the window.
 TEST_F(ScribePanelLayoutTests, TheOpenPromptButtonsHaveIdsOfTheirOwn)
@@ -1195,7 +1419,7 @@ TEST_F(ScribePanelTests, ASavedRangeEditChangesOnlyThatFieldInTheFile)
 
     document->SetConsiderationRange(1, 0, 0.0f, 8.0f, ScribeDocument::Phase::Commit);
     std::string error;
-    ASSERT_TRUE(document->Save(error)) << error;
+    ASSERT_EQ(document->Save(error), DocumentSave::Saved) << error;
 
     std::string expected = before;
     const std::string key = "\"max\": ";
@@ -1396,7 +1620,7 @@ TEST_F(ScribePanelTests, RemoveAndAddConsiderationKeepTheLaterOptionAndUndoResto
     Undo.Undo();
     Undo.Undo();
     std::string error;
-    ASSERT_TRUE(document->Save(error)) << error;
+    ASSERT_EQ(document->Save(error), DocumentSave::Saved) << error;
     EXPECT_EQ(ReadText(File), before);
 }
 
@@ -2836,17 +3060,17 @@ InspectorRowCells ReadInspectorRowCells(const UIElement& row)
 } // namespace
 
 // In a narrow Scribe panel, every field row and action row in #ScribeDetailsFields stays on one horizontal line and
-// shares the 37 % label and remaining-width field columns. Squeezing past the row's gap still keeps each row on one
+// shares the label column and the remaining-width field column. Squeezing past the row's gap still keeps each row on one
 // line instead of wrapping the field underneath its label.
 TEST_F(ScribePanelLayoutTests, DetailsRowsStayOnOneLineAndShareColumnsAtNarrowWidth)
 {
     constexpr uint32_t kNarrowWidthPx = 250;
-    // After .scribe-panel-root's 8 px horizontal padding, inner width is 12 px: 37 % label + 8 px gap exceeds 12 px,
+    // After .scribe-panel-root's 8 px horizontal padding, inner width is 12 px: 45 % label + 8 px gap exceeds 12 px,
     // so flex-wrap: wrap drops every field onto a second line while flex-wrap: nowrap keeps one line.
     constexpr uint32_t kSqueezedWidthPx = 28;
     constexpr uint32_t kPanelHeightPx = 600;
     constexpr int kResizeSettleFrames = 3;
-    constexpr float kExpectedLabelFraction = 0.37f;
+    constexpr float kExpectedLabelFraction = InspectorUI::kDefaultInspectorLabelWidthPercent * 0.01f;
     constexpr float kTolerancePx = 0.5f;
 
     const std::shared_ptr<ScribeWorkspace> workspace = std::make_shared<ScribeWorkspace>(&Undo, &Names);
@@ -2901,7 +3125,7 @@ TEST_F(ScribePanelLayoutTests, DetailsRowsStayOnOneLineAndShareColumnsAtNarrowWi
         EXPECT_GE(fieldCell->GetLayoutX(), labelCell->GetLayoutX() + labelCell->GetLayoutWidth() - kTolerancePx)
             << "details field wrapped under label cell";
         EXPECT_NEAR(labelCell->GetLayoutWidth(), child->GetLayoutWidth() * kExpectedLabelFraction, kTolerancePx)
-            << "details label cell is not 37 % of row width";
+            << "details label cell does not take the label share of the row";
         const float labelCenter = labelCell->GetLayoutY() + labelCell->GetLayoutHeight() * 0.5f;
         const float fieldCenter = fieldCell->GetLayoutY() + fieldCell->GetLayoutHeight() * 0.5f;
         EXPECT_NEAR(fieldCenter, labelCenter, kTolerancePx) << "details label and field are not vertically centered";

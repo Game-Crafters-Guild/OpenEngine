@@ -7,6 +7,50 @@
 
 namespace GameEngine::Terrain
 {
+namespace
+{
+
+// An inclusive run of finest nodes along one axis.
+struct NodeRun
+{
+    uint32 First = 0;
+    uint32 Last = 0;
+};
+
+uint32 SamplesPerNode(uint32 fieldSamples, uint32 nodes)
+{
+    return std::max(1u, (fieldSamples - 1u) / nodes);
+}
+
+// The samples of one finest node along one axis.
+struct SampleRun
+{
+    int32 Start = 0;
+    int32 Size = 0; // past the field for the last nodes: GetMinMax ends at its edge
+};
+
+SampleRun SamplesOf(uint32 node, uint32 fieldSamples, uint32 nodes)
+{
+    const uint32 samplesPerNode = SamplesPerNode(fieldSamples, nodes);
+    return {static_cast<int32>(std::min(node * samplesPerNode, fieldSamples - 1u)),
+            static_cast<int32>(node + 1u == nodes ? fieldSamples : samplesPerNode + 1u)};
+}
+
+// The nodes that read a sample of [minSample, maxSample]. Neighbors share their edge samples, so the run is one node
+// wider on each side.
+NodeRun NodesOver(int32 minSample, int32 maxSample, uint32 fieldSamples, uint32 nodes)
+{
+    const auto samplesPerNode = static_cast<int32>(SamplesPerNode(fieldSamples, nodes));
+    const int32 last = static_cast<int32>(nodes) - 1;
+    const int32 low = std::max(0, minSample);
+    const int32 high = std::max(low, maxSample);
+    // Every node past the field reads its last sample.
+    const bool readsLastSample = high >= static_cast<int32>(fieldSamples) - 1;
+    return {static_cast<uint32>(std::clamp(low / samplesPerNode - 1, 0, last)),
+            static_cast<uint32>(readsLastSample ? last : std::min(high / samplesPerNode + 1, last))};
+}
+
+} // namespace
 
 uint32 CDLODQuadtree::GetNodesPerAxisAtLevel(uint32 level) const
 {
@@ -47,14 +91,12 @@ void CDLODQuadtree::AllocateLevels(uint32 numLevels)
     m_Nodes.assign(totalNodes, Node{0.0f, 0.0f});
 }
 
-void CDLODQuadtree::SetNodeMinMax(uint32 level, uint32 x, uint32 z,
-                                   float32 minHeight, float32 maxHeight)
+void CDLODQuadtree::ReadFinestNode(const HeightfieldData& heightfield, uint32 x, uint32 z)
 {
-    assert(level < m_NumLevels);
-    assert(x < m_LevelSizes[level] && z < m_LevelSizes[level]);
-    const uint32 idx = m_LevelOffsets[level] + z * m_LevelSizes[level] + x;
-    m_Nodes[idx].MinHeight = minHeight;
-    m_Nodes[idx].MaxHeight = maxHeight;
+    const SampleRun runX = SamplesOf(x, heightfield.GetWidth(), m_LevelSizes[0]);
+    const SampleRun runZ = SamplesOf(z, heightfield.GetHeight(), m_LevelSizes[0]);
+    Node& node = m_Nodes[GetNodeIndex(0, x, z)];
+    heightfield.GetMinMax(runX.Start, runZ.Start, runX.Size, runZ.Size, node.MinHeight, node.MaxHeight);
 }
 
 void CDLODQuadtree::BuildCoarseLevelsFromChildren()
@@ -102,56 +144,21 @@ void CDLODQuadtree::PatchRegion(const HeightfieldData& heightfield,
     if (m_Nodes.empty() || m_NumLevels == 0)
         return; // not built; the caller must Build() first
 
-    const uint32 finestNodes = m_LevelSizes[0];
-    const uint32 samplesPerNodeX = std::max(1u, (heightfield.GetWidth() - 1) / finestNodes);
-    const uint32 samplesPerNodeZ = std::max(1u, (heightfield.GetHeight() - 1) / finestNodes);
-
-    minSampleX = std::max(0, minSampleX);
-    minSampleZ = std::max(0, minSampleZ);
-    maxSampleX = std::max(minSampleX, maxSampleX);
-    maxSampleZ = std::max(minSampleZ, maxSampleZ);
-
-    // A finest node covers samples [n*spn, n*spn+spn] inclusive, so it shares
-    // its edge samples with the adjacent node — an edit on a node boundary also
-    // moves the neighbour's min/max. Expand the node span by one on each side;
-    // re-scanning an unchanged node just recomputes the same value (idempotent).
-    const int32 last = static_cast<int32>(finestNodes) - 1;
-    const int32 nodeMinX = std::clamp(minSampleX / static_cast<int32>(samplesPerNodeX) - 1, 0, last);
-    const int32 nodeMinZ = std::clamp(minSampleZ / static_cast<int32>(samplesPerNodeZ) - 1, 0, last);
-    const int32 nodeMaxX = std::clamp(maxSampleX / static_cast<int32>(samplesPerNodeX) + 1, 0, last);
-    const int32 nodeMaxZ = std::clamp(maxSampleZ / static_cast<int32>(samplesPerNodeZ) + 1, 0, last);
-
-    for (int32 nz = nodeMinZ; nz <= nodeMaxZ; ++nz)
+    const NodeRun nodesX = NodesOver(minSampleX, maxSampleX, heightfield.GetWidth(), m_LevelSizes[0]);
+    const NodeRun nodesZ = NodesOver(minSampleZ, maxSampleZ, heightfield.GetHeight(), m_LevelSizes[0]);
+    for (uint32 z = nodesZ.First; z <= nodesZ.Last; ++z)
     {
-        for (int32 nx = nodeMinX; nx <= nodeMaxX; ++nx)
-        {
-            float32 minH, maxH;
-            heightfield.GetMinMax(nx * static_cast<int32>(samplesPerNodeX),
-                                  nz * static_cast<int32>(samplesPerNodeZ),
-                                  static_cast<int32>(samplesPerNodeX + 1),
-                                  static_cast<int32>(samplesPerNodeZ + 1),
-                                  minH, maxH);
-            SetNodeMinMax(0, static_cast<uint32>(nx), static_cast<uint32>(nz), minH, maxH);
-        }
+        for (uint32 x = nodesX.First; x <= nodesX.Last; ++x)
+            ReadFinestNode(heightfield, x, z);
     }
-
     BuildCoarseLevelsFromChildren();
 }
 
-bool CDLODQuadtree::TryGetGlobalHeightRange(uint32 heightfieldWidth, uint32 heightfieldHeight,
-                                            float32& outMin, float32& outMax) const
+bool CDLODQuadtree::TryGetGlobalHeightRange(float32& outMin, float32& outMax) const
 {
-    if (m_Nodes.empty() || m_NumLevels == 0 || heightfieldWidth < 2 || heightfieldHeight < 2)
+    if (m_Nodes.empty())
         return false;
-
-    const uint32 finestNodes = m_LevelSizes[0];
-    const uint32 samplesPerNodeX = std::max(1u, (heightfieldWidth - 1) / finestNodes);
-    const uint32 samplesPerNodeZ = std::max(1u, (heightfieldHeight - 1) / finestNodes);
-    if (finestNodes * samplesPerNodeX != heightfieldWidth - 1 ||
-        finestNodes * samplesPerNodeZ != heightfieldHeight - 1)
-        return false; // finest level doesn't tile the field exactly -> root omits edge samples
-
-    // Level (m_NumLevels - 1) is the single-node root covering the whole field.
+    // The last level is the root alone.
     const Node& root = m_Nodes[m_LevelOffsets[m_NumLevels - 1]];
     outMin = root.MinHeight;
     outMax = root.MaxHeight;
@@ -161,41 +168,12 @@ bool CDLODQuadtree::TryGetGlobalHeightRange(uint32 heightfieldWidth, uint32 heig
 void CDLODQuadtree::Build(const HeightfieldData& heightfield, uint32 numLevels)
 {
     AllocateLevels(numLevels);
-
-    // Build finest level from heightfield
+    for (uint32 z = 0; z < m_LevelSizes[0]; ++z)
     {
-        const uint32 finestNodes = m_LevelSizes[0];
-        const uint32 samplesPerNodeX = std::max(1u, (heightfield.GetWidth() - 1) / finestNodes);
-        const uint32 samplesPerNodeZ = std::max(1u, (heightfield.GetHeight() - 1) / finestNodes);
-        BuildLevel(heightfield, 0, samplesPerNodeX, samplesPerNodeZ);
+        for (uint32 x = 0; x < m_LevelSizes[0]; ++x)
+            ReadFinestNode(heightfield, x, z);
     }
-
     BuildCoarseLevelsFromChildren();
-}
-
-void CDLODQuadtree::BuildLevel(const HeightfieldData& heightfield, uint32 level,
-                                uint32 samplesPerNodeX, uint32 samplesPerNodeZ)
-{
-    const uint32 nodesPerAxis = m_LevelSizes[level];
-
-    for (uint32 z = 0; z < nodesPerAxis; ++z)
-    {
-        for (uint32 x = 0; x < nodesPerAxis; ++x)
-        {
-            const int32 startX = static_cast<int32>(x * samplesPerNodeX);
-            const int32 startZ = static_cast<int32>(z * samplesPerNodeZ);
-
-            float32 minH, maxH;
-            heightfield.GetMinMax(startX, startZ,
-                                  static_cast<int32>(samplesPerNodeX + 1),
-                                  static_cast<int32>(samplesPerNodeZ + 1),
-                                  minH, maxH);
-
-            const uint32 idx = m_LevelOffsets[level] + z * nodesPerAxis + x;
-            m_Nodes[idx].MinHeight = minH;
-            m_Nodes[idx].MaxHeight = maxH;
-        }
-    }
 }
 
 } // namespace GameEngine::Terrain

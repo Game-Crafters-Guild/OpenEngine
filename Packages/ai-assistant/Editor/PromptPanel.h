@@ -1,7 +1,9 @@
 #pragma once
 
 #include "AgentConversationController.h"
+#include "AgentSetupWatch.h"
 #include "AssistantActionLedger.h"
+#include "ProviderButton/ProviderButtonState.h"
 
 #include "Platform/SpeechInput.h"
 #include "UI/AssetBoundDockPanel.h"
@@ -17,12 +19,9 @@
 namespace GameEngine
 {
 
-class AgentConnectionDropdown;
 class AgentConversationController;
 class AgentConversationRow;
-class AgentModelPopover;
 class AgentSetupNotice;
-class AgentSetupWatch;
 class AgentSessionPicker;
 class MarkupTokenPicker;
 class Button;
@@ -32,6 +31,8 @@ class ScrollView;
 class PromptFileStrip;
 class PromptMicButton;
 class PromptTextArea;
+class ProviderButton;
+class ProviderMenu;
 namespace EditorUI
 {
 class ItemSizeSlider;
@@ -43,10 +44,9 @@ struct ConversationMessage;
 struct UIEvent;
 class UIElement;
 
-/// The AI Assistant panel: the view of one conversation. The conversation and its
-/// turns belong to an AgentConversationController; the panel sends what the user
-/// types, shows one AgentConversationRow per message and follows the connection
-/// chosen in settings.
+/// The AI Assistant panel: the view of one conversation, which an AgentConversationController owns.
+/// It sends what the user types, shows one AgentConversationRow per message and follows the chosen
+/// provider.
 class PromptPanel final : public Editor::AssetBoundDockPanel
 {
 public:
@@ -57,6 +57,10 @@ public:
 
 private:
     void OnLayoutBound() override;
+    /// m_Controller and m_SetupWatch, made on first use: a host without the engine's job system can still
+    /// make the panel.
+    AgentConversationController& Controller();
+    AgentSetupWatch& SetupWatch();
 
     void SubmitPrompt();
     void StopTurns();
@@ -64,6 +68,12 @@ private:
     void ClearSession();
     void OnSessionChosen(const AgentSessionChoice& choice);
     void FollowProvider(const std::string& providerId);
+    /// The provider button, its menu and the status line follow the chosen provider's state
+    /// (m_ProviderState); they are rebuilt only when what decides it changed.
+    void RefreshProviderButton();
+    /// Check setup in the menu and the notice: the program, its login and the editor's tools, or
+    /// the key's request, with a program installed since found.
+    void CheckSetup();
     void SyncModeControl();
     void FitModeControl();
     /// Gives m_ModeDropdown m_ModeOptions with their whole or compact labels (m_ModeCompact),
@@ -76,7 +86,7 @@ private:
     void TakePrefill();
     void AnswerCall(uint64_t requestId, AssistantAnswer answer);
     bool FocusWaitingAnswer();
-    AgentConversationRowModel RowModelAt(size_t messageIndex) const;
+    AgentConversationRowModel RowModelAt(size_t messageIndex);
     void UpdateConversation();
     void SyncRows();
     void RemoveRows();
@@ -112,15 +122,30 @@ private:
     void UpdateHistoryNarrow();
     void ApplyPromptInputPaneHeight(float heightPx);
 
+    /// Read through Controller().
     std::unique_ptr<AgentConversationController> m_Controller;
-    /// The connection's setup, checked when the panel opens and when it changes.
+    /// The provider's setup, looked at when the panel opens and when it changes. Read through SetupWatch().
     std::unique_ptr<AgentSetupWatch> m_SetupWatch;
-    /// The notice above the prompt; UpdateStatus() shows it from m_SetupWatch's state.
+    /// The notice above the prompt; UpdateStatus() shows it from SetupWatch()'s state.
     std::unique_ptr<AgentSetupNotice> m_SetupNotice;
 
-    Dropdown* m_ProviderDropdown = nullptr;
-    std::unique_ptr<AgentConnectionDropdown> m_Connections;
-    // What the conversation's assistant may do; hidden for a connection without tools.
+    ProviderButton* m_ProviderButton = nullptr;
+    // The provider button's menu, a child of the panel.
+    ProviderMenu* m_ProviderMenu = nullptr;
+    // What decides the chosen provider's state, as m_ProviderState last showed it.
+    struct ProviderStateKey
+    {
+        std::string ProviderId;
+        AgentSetupWatch::State Setup = AgentSetupWatch::State::Checking;
+        AgentSetupWatch::ProblemKind Problem = AgentSetupWatch::ProblemKind::None;
+        std::string ProblemText;
+        std::string ActingRefusal;
+        bool ActingCheckRunning = false;
+        uint64_t ModelGeneration = UINT64_MAX;
+    };
+    ProviderStateKey m_ProviderStateKey;
+    ProviderStateView m_ProviderState;
+    // What the conversation's assistant may do; hidden for a provider without tools.
     Dropdown* m_ModeDropdown = nullptr;
     // The connection can call the editor's tools (ProviderCapabilities::CanActWithTools).
     bool m_ProviderActs = false;
@@ -143,9 +168,6 @@ private:
     // change the user did not make.
     bool m_SyncingModeControl = false;
     Button* m_SessionButton = nullptr;
-    Button* m_ModelButton = nullptr;
-    // The model control's popover, a child of the panel; it owns the button's behavior.
-    AgentModelPopover* m_ModelPopover = nullptr;
     std::unique_ptr<AgentSessionPicker> m_SessionPicker;
     std::unique_ptr<MarkupTokenPicker> m_MarkupPicker;
     // The first row of a conversation that continues a chosen session; hidden otherwise.

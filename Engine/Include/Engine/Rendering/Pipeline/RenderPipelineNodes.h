@@ -2,6 +2,7 @@
 
 #include "ECS/ModuleRegistration.h"
 #include "Engine/Rendering/Pipeline/PipelineFrameResources.h"
+#include "Rendering/Camera/CameraTypes.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "Types/FlatMap.h"
 
@@ -14,12 +15,6 @@
 #include <string_view>
 #include <utility>
 #include <vector>
-
-namespace GameEngine::Rendering
-{
-struct ViewDesc;
-using ViewId = uint32_t;
-} // namespace GameEngine::Rendering
 
 // Explicit imports from the Rendering module (CodingStyle: no namespace-scope using-directives in headers).
 namespace GameEngine::Engine::Renderer
@@ -47,6 +42,7 @@ struct PipelineDeclareContext
 {
     Engine::Renderer::RenderServices& Services;
     Rendering::RenderGraph::RGFrame& Frame;
+    // The pipeline's copy of the frame's views: an add or a release of a view does not move it.
     std::span<const Rendering::ViewDesc> Views;
     float DeltaTimeSeconds = 0.0f;
 };
@@ -65,7 +61,9 @@ struct ViewDeclare
     }
 
     Rendering::RenderGraph::RGFrame& Frame;
-    const Rendering::ViewDesc& View; // clear config, camera, letterbox, mask
+    // Copy of the declaring view: clear config, camera, layer mask, and world id.
+    // ViewDeclare owns this copy, so adding or releasing a view in ViewRegistry leaves View valid.
+    const Rendering::ViewDesc View;
     Engine::Renderer::RenderServices& Services;
     const char* NodeId = "";
 
@@ -151,6 +149,15 @@ struct ViewDeclare
     uint32_t m_NodeIdx = 0;
 };
 
+// What a node knows ahead of the record about a pipeline of the view's next frames.
+enum class PipelineNeed : uint8_t
+{
+    NotNeeded, // The view's state rules the pass out.
+    NotKnown,  // The frame decides, for example by its cascades. The request holds no load: a frame that needs
+               // the pipeline before its build ends waits for it.
+    Needed,    // The pass runs, or one of the variants that are asked for together does.
+};
+
 // The scope of IRenderPipelineNode::RequestPipelinesAhead: one view, paused (ViewDesc::worldPaused)
 // or live. Built fresh per view for each request.
 struct ViewPipelinesAhead
@@ -178,12 +185,17 @@ struct ViewPipelinesAhead
     // The sample count of the view's depth target as the live frame declares it (View.Depth); 1 without one.
     uint32_t DepthSampleCount() const;
 
-    // True when the view's live frame published or materialized the buffer `name` in its declare. Always
-    // false for a paused view: its hook runs before its nodes declare.
+    // Asks the device for the pipeline at the priority of `need`: a needed one holds a load, one that is
+    // not known to be needed builds behind all load work. An invalid id asks for nothing.
+    void RequestGraphics(Rendering::GraphicsPipelineId id, const Rendering::PipelineFormatKey& key,
+                         PipelineNeed need) const;
+    void RequestCompute(Rendering::ComputePipelineId id, PipelineNeed need) const;
+
+    // True when the view's live frame published or materialized the buffer `name` in its declare. For a
+    // paused view, whose hook runs before its nodes declare: when a pass ahead of the node's writes it.
     bool PublishesBuffer(std::string_view name) const;
 
-    // True when the view's live frame published or materialized the texture `name` in its declare. Always
-    // false for a paused view: its hook runs before its nodes declare.
+    // PublishesBuffer for the texture `name`.
     bool PublishesTexture(std::string_view name) const;
 
     // Asks for the pipeline of the MSAA colour resolve (Rendering::Passes::AddMsaaColorResolvePassRG) at
@@ -202,6 +214,8 @@ struct ViewPipelinesAhead
     const Rendering::RenderGraph::RGFrame& m_Frame;
     const ViewTargetsRG& m_Targets;
     const RenderPipelineInstance& m_Instance;
+    // The blueprint index of the pass whose node is asked.
+    size_t m_Pass = 0;
 };
 
 // Base interface for pipeline nodes (pass generators).
@@ -282,6 +296,17 @@ struct RenderPipelineNodeResourceFields
     std::vector<RenderPipelineWriteAccessKeys> WriteAccessKeys;
 };
 
+// The kind of program a node type draws or dispatches with when a pass names it in "shaderPkg".
+enum class RenderPipelineProgramKind : uint8_t
+{
+    // The compiler checks no program for the type, also when a pass of a project type names one.
+    None,
+    // A program with a vertex stage and a fragment stage.
+    VertexAndFragment,
+    // A program with a compute stage.
+    Compute,
+};
+
 struct RenderPipelineNodeTypeInfo
 {
     std::string type;
@@ -295,6 +320,9 @@ struct RenderPipelineNodeTypeInfo
     // Warning when it moves one), since the prepass declares its reads of
     // those buffers when it is declared.
     bool FeedsDepthPrepass = false;
+    // The kind of program a pass of the type names in its "shaderPkg". Not None: the pass must name one,
+    // and the compiler refuses a program that does not have the stages of this kind.
+    RenderPipelineProgramKind ProgramKind = RenderPipelineProgramKind::None;
     // Owning module + load generation (C12, ECS/ModuleRegistration.h): empty
     // for engine/static registrations. The factory callable's code lives in the
     // owning module's image, so the reload reconcile / abort purge / unload
@@ -311,7 +339,8 @@ class RenderPipelineNodeRegistry
     // replaces the entry in place so the factory comes from the newest mapped
     // image.
     bool Register(const std::string& type, RenderPipelineNodeFactory factory, bool perView,
-                  RenderPipelineNodeResourceFields resourceFields = {}, bool feedsDepthPrepass = false);
+                  RenderPipelineNodeResourceFields resourceFields = {}, bool feedsDepthPrepass = false,
+                  RenderPipelineProgramKind programKind = RenderPipelineProgramKind::None);
     // The pointer stays valid until the next Register, RetireSupersededModuleNodes or PurgeModuleNodes.
     const RenderPipelineNodeTypeInfo* Find(const std::string& type) const;
     std::vector<std::string> GetRegisteredTypes() const;
@@ -322,8 +351,8 @@ class RenderPipelineNodeRegistry
     // Register). Returns the number retired.
     std::size_t RetireSupersededModuleNodes(std::string_view moduleId, std::uint64_t currentGeneration);
 
-    // C12 load-abort purge: drop entries stamped with exactly
-    // {moduleId, generation} before the aborted image is unmapped. An entry a
+    // C12 module purge: drop entries stamped with exactly
+    // {moduleId, generation}, for an aborted load or a module that leaves. An entry a
     // failed load re-owned from an older generation is dropped too (drop over
     // dangle — same trade-off as the component registry's abort purge).
     std::size_t PurgeModuleNodes(std::string_view moduleId, std::uint64_t generation);

@@ -12,6 +12,7 @@
 
 #include "Ocean/ocean_cascade_common.glsl"
 
+// Keep 8x8x1 in sync with OceanFoamSim. The square tile uses its first 32 lanes for its four edges.
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 const int GE_OCEAN_MAX_FOAM_INPUTS = 8;
@@ -197,33 +198,56 @@ vec3 FoamShapeDisplacement(vec2 worldXZ, uint count, vec2 origin, float texel, u
     return d;
 }
 
+// Each 8x8 group needs the horizontal displacement at its centers and one
+// row or column beyond each side. Central differences never read the corners.
+const int GE_FOAM_TILE = int(gl_WorkGroupSize.x);
+shared vec2 sDisplacement[GE_FOAM_TILE + 2][GE_FOAM_TILE + 2];
+
 void main()
 {
     const ivec3 id = ivec3(gl_GlobalInvocationID);
-    if (uint(id.x) >= uResolution || uint(id.y) >= uResolution || uint(id.z) >= uLodCount)
-        return;
-
-    const vec4 layer = uCascadeOriginScale[id.z];
+    // The WGSL translation cannot prove the layer test uniform. Keep every
+    // lane through the barrier, without sampling an out-of-range layer.
+    const bool hasLayer = gl_WorkGroupID.z < uLodCount;
+    const vec4 layer = uCascadeOriginScale[hasLayer ? id.z : 0];
     const vec2 origin = layer.xy;
     const float texel = layer.z;
     const uint lod = uint(id.z);
 
     const vec2 worldXZ = OceanCascadeTexelToWorld(id.xy, origin, texel);
 
-    // Jacobian of the horizontal FFT displacement via central differences. The
-    // sampling epsilon is one foam texel — the smallest stable world step at
-    // this LOD. (1 + dDx/dx)(1 + dDz/dz) - (dDx/dz)(dDz/dx): folds (< 1) mark
-    // pinching / breaking crests.
-    const float e = texel;
-    const float inv2e = 1.0 / (2.0 * e);
-    vec3 dL = FoamShapeDisplacement(worldXZ - vec2(e, 0.0), uFFTCascadeCount, origin, texel, lod);
-    vec3 dR = FoamShapeDisplacement(worldXZ + vec2(e, 0.0), uFFTCascadeCount, origin, texel, lod);
-    vec3 dD = FoamShapeDisplacement(worldXZ - vec2(0.0, e), uFFTCascadeCount, origin, texel, lod);
-    vec3 dU = FoamShapeDisplacement(worldXZ + vec2(0.0, e), uFFTCascadeCount, origin, texel, lod);
+    const ivec2 local = ivec2(gl_LocalInvocationID.xy) + 1;
+    if (hasLayer)
+        sDisplacement[local.y][local.x] = FoamShapeDisplacement(worldXZ, uFFTCascadeCount, origin, texel, lod).xz;
+
+    // The first 32 lanes fill the four sides, including samples just outside
+    // the cascade. Leave wrapping and clamping to the source samplers.
+    const int lane = int(gl_LocalInvocationIndex);
+    if (hasLayer && lane < 4 * GE_FOAM_TILE)
+    {
+        const int side = lane / GE_FOAM_TILE;
+        const int along = 1 + lane % GE_FOAM_TILE;
+        const int border = (side & 1) == 0 ? 0 : GE_FOAM_TILE + 1;
+        const ivec2 edge = side < 2 ? ivec2(along, border) : ivec2(border, along);
+        const vec2 edgeXZ = OceanCascadeTexelToWorld(id.xy + edge - local, origin, texel);
+        sDisplacement[edge.y][edge.x] = FoamShapeDisplacement(edgeXZ, uFFTCascadeCount, origin, texel, lod).xz;
+    }
+    barrier();
+
+    // Even a lane beyond the last output texel may supply a neighbor above.
+    if (!hasLayer || uint(id.x) >= uResolution || uint(id.y) >= uResolution)
+        return;
+
+    // Horizontal displacement Jacobian, with one foam texel per step.
+    const float inv2e = 1.0 / (2.0 * texel);
+    const vec2 dL = sDisplacement[local.y][local.x - 1];
+    const vec2 dR = sDisplacement[local.y][local.x + 1];
+    const vec2 dD = sDisplacement[local.y - 1][local.x];
+    const vec2 dU = sDisplacement[local.y + 1][local.x];
     float dDxdx = (dR.x - dL.x) * inv2e;
-    float dDzdz = (dU.z - dD.z) * inv2e;
+    float dDzdz = (dU.y - dD.y) * inv2e;
     float dDxdz = (dU.x - dD.x) * inv2e;
-    float dDzdx = (dR.z - dL.z) * inv2e;
+    float dDzdx = (dR.y - dL.y) * inv2e;
     float jacobian = (1.0 + dDxdx) * (1.0 + dDzdz) - dDxdz * dDzdx;
 
     // Advect the previous foam in world space, then map that previous-world point

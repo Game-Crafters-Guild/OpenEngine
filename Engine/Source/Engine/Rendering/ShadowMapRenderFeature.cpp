@@ -1,5 +1,7 @@
 #include "Engine/Rendering/ShadowMapRenderFeature.h"
 #include "Engine/Rendering/CameraUtils.h"
+#include "Engine/Rendering/DepthDrawRecorder.h"
+#include "Engine/Rendering/DirectionalShadowProjectSettings.h"
 #include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/ViewLodPolicy.h"
@@ -12,16 +14,22 @@
 #include "Rendering/Core/GPUScene.h"
 #include "Rendering/Core/RendererProfile.h"
 #include "Rendering/Materials/Shader/ShaderProfileDefines.h"
+#include "Rendering/Sky/SkySettings.h"
+#include "Rendering/Sky/SunGlareConstants.h"
+#include "Mathematics/Interpolation.h"
 #include "Mathematics/MatrixOps.h"
 #include "Mathematics/Vector4.h"
 #include "Mathematics/WorldPosition.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <format>
 #include <limits>
+#include <string>
 
 #include <glm/gtc/matrix_access.hpp>
 
@@ -33,6 +41,7 @@ using namespace ::GameEngine::Rendering;
 
 using Mathematics::AABB;
 using Mathematics::Matrix4x4;
+using Mathematics::Vector2;
 using Mathematics::Vector3;
 using Mathematics::Vector3Int;
 using Mathematics::Vector4;
@@ -51,11 +60,10 @@ static constexpr float kCascadeOverlapFraction = 0.2f;
 // The receivers' cascade blend band as a fraction of the cascade's own depth
 // range, mirrored from kCascadeBlendFraction in shadow_cascade_blend.glsl: a
 // fragment this close before a split also samples the next cascade, so that
-// cascade must hold it. Bounded by the overlap above, which is a fraction of
-// the NEXT cascade's range: a band reaching past what the next cascade's box
-// holds reads lit there (CascadeReceiverFit.BoxesHoldTheAirInFrontOfTheReceivers
-// fails from 0.2 at the shallow orthographic strategy camera). No world-unit
-// floor: a band longer than the cascade makes the finer cascade never win.
+// cascade must hold it: the next cascade's slice starts no later than the band
+// (ComputeCascades), also where the band is longer than the slice overlap. No
+// world-unit floor: a band longer than the cascade makes the finer cascade
+// never win.
 static constexpr float kCascadeBlendFraction = 0.175f;
 
 // How far a shadow lookup reaches around its receiver, in texels of the
@@ -71,9 +79,19 @@ static constexpr float kReceiverFilterReachTexels = 35.0f;
 // takes (a walking unit covers centimetres) and the gap between the reduce's
 // one-in-four samples.
 static constexpr float kReceiverMotionAllowanceWorld = 0.5f;
+// The sun glare reads every cascade along the eye's column, out to the side by SunGlareColumnReachWorld (3.3 m). The
+// bound rounds it up.
+static constexpr float kSunGlareColumnReachWorld = 4.0f;
+static_assert(kSunGlareColumnReachWorld >= SunGlareColumnReachWorld(kSunAngularRadiusRad),
+              "the sun glare reads past the column that each cascade's caster outline holds");
+// A cascade narrower than this half extent (world units) keeps its side planes: its NDC is not usable.
+static constexpr float kMinCullHalfExtent = 1.0e-4f;
+// SDSM depth steps (SdsmDepthStep at the range end) that a view with one air-only cascade needs its nearest surface
+// inside the range end before it fits four again, when the fade band is narrower. A wobble of one step cannot cross it.
+static constexpr float kAirOnlyReturnSteps = 2.0f;
 
 // ── Cascade ortho-extent snap (rotation stability) ──
-// Cascade 0 uses tighter guard/snap bands to spend more of its fixed 2048²
+// Cascade 0 uses tighter guard/snap bands to spend more of its fixed-size
 // map on nearby receivers. Far cascades retain the wider stability budget.
 // One lookup feeds both the refit and frozen-fit reuse paths so their coverage
 // and shrink decisions cannot drift apart.
@@ -130,6 +148,13 @@ bool IsCasterReductionEnabled()
     return s_Enabled;
 }
 
+// The step (world units) of the grid that a stabilized SDSM depth near `depth` lies on: a power of two that keeps ten
+// fractional bits within each distance octave (0.125 m from 128 m to 256 m).
+float SdsmDepthStep(float depth)
+{
+    return std::ldexp(1.0f, std::ilogb(depth) - 10);
+}
+
 // Extract the 8 corners of a frustum defined by the inverse view-projection matrix.
 // NDC corners in LH [1,0] reverse-Z depth: z=1 near, z=0 far.
 void ExtractFrustumCornersWS(const Matrix4x4& invViewProj, Vector3 outCorners[8])
@@ -170,17 +195,52 @@ Matrix4x4 MakeLightViewAtEye(const Matrix4x4& rotOnly, double eyeX, double eyeY,
     return view;
 }
 
-// Snap a light VP's clip-space translation to the shadow texel grid. The grid is
-// anchored to whatever frame the VP's eye was expressed in, so a static receiver
-// keeps sampling the same sub-texel position while the camera translates within
-// that frame — the invariant that makes a fit step invisible rather than swim.
-void SnapClipTranslationToTexels(Matrix4x4& lightVP, uint32_t resolution)
+// The light-space x and y of a world-frame point under a rotation-only light matrix, in double.
+void LightSpaceXY(const Matrix4x4& lightRot, const Mathematics::Vector3F64& p, double& x, double& y)
 {
-    // A power of two, so multiplying the rounded quotient back is exact in fp32.
-    const float clipTexelSize = 2.0f / static_cast<float>(resolution);
-    float* data = lightVP.Data();
-    data[12] = std::round(data[12] / clipTexelSize) * clipTexelSize;
-    data[13] = std::round(data[13] / clipTexelSize) * clipTexelSize;
+    x = lightRot[0][0] * p.X + lightRot[1][0] * p.Y + lightRot[2][0] * p.Z;
+    y = lightRot[0][1] * p.X + lightRot[1][1] * p.Y + lightRot[2][1] * p.Z;
+}
+
+// A point of the texel grid (ShadowMapRenderFeature::TexelGridAnchor: light-space x and y equal to the phase modulo
+// the texel) within half a texel of the eye, render-origin-relative, in double: an fp32 rounding of it would move the
+// grid by a fraction of a texel from frame to frame.
+Mathematics::Vector3F64 TexelGridPointNearEye(const Matrix4x4& lightRot, double phaseX, double phaseY,
+                                              const Mathematics::Vector3F64& eye,
+                                              const Mathematics::Vector3F64& origin, double texelWorldSize)
+{
+    double eyeX = 0.0;
+    double eyeY = 0.0;
+    LightSpaceXY(lightRot, eye, eyeX, eyeY);
+    // The offsets nearest to zero: Wrap gives [0, texel), so it runs half a texel ahead.
+    const double halfTexel = 0.5 * texelWorldSize;
+    const double dx = Math::Wrap(phaseX - eyeX + halfTexel, texelWorldSize) - halfTexel;
+    const double dy = Math::Wrap(phaseY - eyeY + halfTexel, texelWorldSize) - halfTexel;
+    const Matrix4x4& r = lightRot;
+    // The light's x and y axes in the world frame are the first two rows of the rotation.
+    return Mathematics::Vector3F64(eye.X - origin.X + dx * r[0][0] + dy * r[0][1],
+                                   eye.Y - origin.Y + dx * r[1][0] + dy * r[1][1],
+                                   eye.Z - origin.Z + dx * r[2][0] + dy * r[2][1]);
+}
+
+// The shift of a light VP's clip translation that puts `gridPointRel`, a point of the texel grid relative to the
+// VP's frame, on a texel edge. The VP's world-frame twin takes the same shift.
+void ClipShiftToTexelGrid(const Matrix4x4& lightVP, uint32_t resolution, const Mathematics::Vector3F64& gridPointRel,
+                          double& shiftX, double& shiftY)
+{
+    const double clipTexelSize = 2.0 / static_cast<double>(resolution);
+    const float* d = lightVP.Data();
+    const double x = d[0] * gridPointRel.X + d[4] * gridPointRel.Y + d[8] * gridPointRel.Z + d[12];
+    const double y = d[1] * gridPointRel.X + d[5] * gridPointRel.Y + d[9] * gridPointRel.Z + d[13];
+    shiftX = std::round(x / clipTexelSize) * clipTexelSize - x;
+    shiftY = std::round(y / clipTexelSize) * clipTexelSize - y;
+}
+
+void ShiftClipTranslation(Matrix4x4& lightVP, double shiftX, double shiftY)
+{
+    float* d = lightVP.Data();
+    d[12] = static_cast<float>(static_cast<double>(d[12]) + shiftX);
+    d[13] = static_cast<float>(static_cast<double>(d[13]) + shiftY);
 }
 
 // Up vector of the cascade light basis: world up, or world forward when the
@@ -199,6 +259,13 @@ Vector4 LightSpaceBoxToNdc(const AABB& box, float centerXLS, float centerYLS, fl
     const float invHalf = 1.0f / std::max(halfExtent, 1e-6f);
     return Vector4{(box.min.x - centerXLS) * invHalf, (box.min.y - centerYLS) * invHalf,
                    (box.max.x - centerXLS) * invHalf, (box.max.y - centerYLS) * invHalf};
+}
+
+// The light-NDC XY of `point` through the orthographic `lightVP`.
+Vector2 LightNdcXY(const Matrix4x4& lightVP, const Vector3& point)
+{
+    const Vector4 clip = lightVP.Transform(Vector4{point.x, point.y, point.z, 1.0f});
+    return Vector2{clip.x / clip.w, clip.y / clip.w};
 }
 
 } // namespace
@@ -239,6 +306,10 @@ ShadowMapRenderFeature::ShadowMapRenderFeature()
     // refit baseline (the A/B lane and kill switch).
     if (const char* freeze = std::getenv("GE_SHADOW_FIT_FREEZE"))
         m_FitFreezeEnabled = std::strcmp(freeze, "0") != 0;
+    if (const char* outlineCull = std::getenv("GE_SHADOW_OUTLINE_CULL"))
+        m_CasterOutlineCullEnabled = std::strcmp(outlineCull, "0") != 0;
+    if (const char* staticLayer = std::getenv("GE_SHADOW_STATIC_LAYER"))
+        m_KeepStaticCasterLayers = std::strcmp(staticLayer, "0") != 0;
 }
 
 ShadowMapRenderFeature::~ShadowMapRenderFeature()
@@ -272,8 +343,6 @@ bool ShadowMapRenderFeature::Initialize(Rendering::IDevice* device, const Cascad
 
     m_Device = device;
     m_Config = config;
-    if (m_ProjectResolutionOverride.has_value())
-        m_Config.Resolution = *m_ProjectResolutionOverride;
     m_Config.NumCascades = std::min(config.NumCascades, kMaxShadowCascades);
     // A kept layer needs the layer copy; the class ranges exist only on the GPU-driven path.
     const auto& caps = device->GetCapabilities();
@@ -301,23 +370,11 @@ void ShadowMapRenderFeature::SetResolution(uint32_t resolution)
     m_PrevSnappedHalfExtent.clear();
 }
 
-void ShadowMapRenderFeature::SetProjectResolutionOverride(uint32_t resolution)
+void ShadowMapRenderFeature::ApplyProjectSettings(const Rendering::DirectionalShadowProjectSettings& settings)
 {
-    static constexpr uint32_t kTiers[] = {1024u, 2048u, 4096u, 8192u};
-    uint32_t snapped = kTiers[0];
-    uint32_t bestDistance = resolution > snapped ? resolution - snapped : snapped - resolution;
-    for (uint32_t tier : kTiers)
-    {
-        const uint32_t distance = resolution > tier ? resolution - tier : tier - resolution;
-        if (distance < bestDistance)
-        {
-            snapped = tier;
-            bestDistance = distance;
-        }
-    }
-
-    m_ProjectResolutionOverride = snapped;
-    SetResolution(snapped);
+    m_ResolutionSource = settings.SizeSource();
+    SetResolution(Rendering::DirectionalShadowProjectSettings::NearestResolutionStep(settings.EffectiveResolution()));
+    SetShadowProjection(settings.StableProjection ? ShadowProjection::Stable : ShadowProjection::Close);
 }
 
 void ShadowMapRenderFeature::OnDeviceRebuilt(Rendering::IDevice* device)
@@ -332,6 +389,8 @@ void ShadowMapRenderFeature::OnDeviceRebuilt(Rendering::IDevice* device)
     // Declare re-allocates them, and drop the stale bindless refs (the bindless set
     // was recreated by slice 3a). None of these clears touches the device.
     m_ShadowMapByView.clear();
+    m_SkippedCullCascadeMaskByView.Clear();
+    m_RequireCullNextFrame = false;
     m_PoolOwnedShadowMapViews.clear();
     m_MsmMomentsByView.clear();
     m_CachedFrameData.clear();
@@ -349,6 +408,8 @@ void ShadowMapRenderFeature::OnDeviceRebuilt(Rendering::IDevice* device)
     // sampler) is dropped alongside, or its one-shot load would never rebuild
     // them.
     m_PyramidBindlessByView.clear();
+    // The clouds' maps too: a slot of the old bindless set must not serve a new map that has the old handle.
+    m_CloudShadows.clear();
     m_MinMaxPyramid.OnDeviceRebuilt();
     m_CascadeShadowCache.Reset();
     // Retained cascade layers died with the device; the motion round-robin
@@ -457,9 +518,8 @@ ShadowMapRenderFeature::SDSMBounds ShadowMapRenderFeature::ResolveSDSMBounds(
         // far plane. Quantize linear distance instead. Power-of-two steps
         // preserve ten fractional bits within each distance octave, bounding
         // the padding to 1/1024 of that distance without temporal convergence.
-        const auto quantum = [](float depth) { return std::ldexp(1.0f, std::ilogb(depth) - 10); };
-        const float nearQuantum = quantum(bounds.nearDepth);
-        const float farQuantum = quantum(bounds.farDepth);
+        const float nearQuantum = SdsmDepthStep(bounds.nearDepth);
+        const float farQuantum = SdsmDepthStep(bounds.farDepth);
         bounds.nearDepth = std::max(nearPlane, std::floor(bounds.nearDepth / nearQuantum) * nearQuantum);
         bounds.farDepth = std::min(farPlane, std::ceil(bounds.farDepth / farQuantum) * farQuantum);
     }
@@ -688,6 +748,22 @@ float ShadowMapRenderFeature::Cascade0SliceStart(const ShadowReceiverMeasurement
     return std::clamp(receivers->NearDepth - motion, nearPlane, std::max(split0, nearPlane));
 }
 
+bool ShadowMapRenderFeature::NoSurfaceInShadowRange(const SDSMBounds* sdsmBounds, float farPlane,
+                                                    bool heldAirOnly) const
+{
+    // Close only, as the SDSM split tightening: Stable and WorldTexel keep splits that do not follow the depth buffer.
+    if (!sdsmBounds || !sdsmBounds->valid || m_Config.Projection != ShadowProjection::Close)
+        return false;
+    const float rangeEnd = std::min(farPlane, m_Config.MaxShadowDistance);
+    if (sdsmBounds->nearDepth >= rangeEnd)
+        return true;
+    // Jitter and moving foliage make the measured depth wobble by SDSM steps. A surface inside the fade band is
+    // partly faded, and the one cascade still holds it (NarrowFitToReceivers takes receivers up to the range end).
+    const float fadeBand = std::max(m_Config.DistanceFadeFraction, 0.0f) * m_Config.MaxShadowDistance;
+    const float returnMargin = std::max(fadeBand, kAirOnlyReturnSteps * SdsmDepthStep(rangeEnd));
+    return heldAirOnly && sdsmBounds->nearDepth > rangeEnd - returnMargin;
+}
+
 CascadeFrameData ShadowMapRenderFeature::ComputeCascades(
     const Rendering::CameraData& camera, float nearPlane, float farPlane,
     const Vector3& lightDir, const SDSMBounds* sdsmBounds,
@@ -721,8 +797,21 @@ CascadeFrameData ShadowMapRenderFeature::ComputeCascades(
                                             std::min(farPlane, m_Config.MaxShadowDistance),
                                             tanHalfY, aspect);
 
-    ComputeSplits(nearPlane, farPlane, tanHalfY, aspect, worldTexelBase, result.SplitDistances,
-                  sdsmBounds);
+    // With no measured surface inside the shadow range, every surface takes the faded term. Only the air in
+    // front of the camera and the eye read a cascade, so one cascade from the near plane to the range end serves.
+    const CascadeFrameData* lastFrame = GetCachedFrameData(viewId);
+    const bool airOnly = NoSurfaceInShadowRange(sdsmBounds, farPlane, lastFrame && lastFrame->AirOnly);
+    result.AirOnly = airOnly;
+    if (airOnly)
+    {
+        result.NumCascades = 1;
+        result.SplitDistances[0] = std::min(farPlane, m_Config.MaxShadowDistance);
+    }
+    else
+    {
+        ComputeSplits(nearPlane, farPlane, tanHalfY, aspect, worldTexelBase, result.SplitDistances,
+                      sdsmBounds);
+    }
 
     // Camera-relative rendering: the whole cascade fit runs in the
     // render-origin-relative frame, against the same origin the world pass uses.
@@ -764,11 +853,12 @@ CascadeFrameData ShadowMapRenderFeature::ComputeCascades(
     const float frustumRange = farPlane - nearPlane;
     const bool freeze = m_FitFreezeEnabled;
     const Vector3 ldNorm = lightDir.Normalize();
+    result.LightDirection = ldNorm;
     const Mathematics::WorldPosition eye = CameraEye(camera);
     ShadowReceiverMeasurement::Context currentCamera{};
     SetShadowReceiverCamera(camera, IsOrthographicProjectionLH_ZO(camera.proj), currentCamera);
     const float cascade0Start =
-        Cascade0SliceStart(receivers, nearPlane, result.SplitDistances[0], currentCamera);
+        airOnly ? nearPlane : Cascade0SliceStart(receivers, nearPlane, result.SplitDistances[0], currentCamera);
     // The receivers each cascade's box narrows to. A measurement taken under
     // another light direction or render origin (the sun moves, the readback
     // lands frames later) is carried into this frame's light space.
@@ -783,7 +873,17 @@ CascadeFrameData ShadowMapRenderFeature::ComputeCascades(
     // The eye, render-origin-relative: the sun glare looks the cascades up there, and the GPU LOD
     // selection of a cascade slice reads it with the sector.
     const Vector3 eyeRel = CameraEyeRelativeToOrigin(camera);
-    for (uint32_t c = 0; c < m_Config.NumCascades; ++c)
+    const TexelGridAnchor grid = AnchorTexelGrid(viewId, lightRot, eye, result.RenderOriginSector);
+    // Each cascade's casters are culled to the outline of what its readers can sample, with caster reduction. A depth
+    // that the motion deferral may hold also serves the readers of the next frames: the outline holds the camera
+    // extrapolated by its last step. A deferral longer than the outline's poses keeps every caster.
+    const uint32_t servedFrames = MotionServedFrames();
+    const bool tracksOutline = IsCasterReductionEnabled() && m_CasterOutlineCullEnabled &&
+                               servedFrames < CascadeCasterOutline::kMaxReaderPoses;
+    const Matrix4x4 cameraStepRel = FindCameraStep(viewId);
+    const CameraReaderFrustum readers =
+        MakeCameraReaderFrustum(camera, invViewProjRel, FindEyeReaderSquare(viewId));
+    for (uint32_t c = 0; c < result.NumCascades; ++c)
     {
         float cascadeNear = ((c == 0 ? cascade0Start : result.SplitDistances[c - 1]) - nearPlane) /
                             frustumRange;
@@ -794,6 +894,15 @@ CascadeFrameData ShadowMapRenderFeature::ComputeCascades(
         float overlap = sliceRange * kCascadeOverlapFraction;
         cascadeNear = std::max(0.0f, cascadeNear - overlap);
         cascadeFar = std::min(1.0f, cascadeFar + overlap);
+        // Every lookup in the blend band before the split also reads this cascade, so the slice starts no later than
+        // that band. The band can be longer than the overlap: cascade 0's band is a fraction of its depth from the eye.
+        if (c > 0)
+        {
+            float readerNear = 0.0f;
+            float readerFar = 0.0f;
+            CascadeReaderDepthRange(result, c, readerNear, readerFar);
+            cascadeNear = std::max(0.0f, std::min(cascadeNear, (readerNear - nearPlane) / frustumRange));
+        }
 
         // Interpolate frustum corners for this cascade's slice.
         Vector3 cascadeCornersRel[8];
@@ -828,8 +937,9 @@ CascadeFrameData ShadowMapRenderFeature::ComputeCascades(
             HoldAirInFrontOfCascade0(*measured, cascade0Start, currentCamera, measuredToCurrentPtr,
                                      fromNear, bounds);
         }
+        // The air-only cascade is also the last one: like every last cascade, it narrows to its receivers.
         const bool receiverFit =
-            measured && c > 0 &&
+            measured && (c > 0 || airOnly) &&
             NarrowFitToReceivers(*measured, result, c, currentCamera, measuredToCurrentPtr, bounds);
         if (!receiverFit)
         {
@@ -864,7 +974,15 @@ CascadeFrameData ShadowMapRenderFeature::ComputeCascades(
 
         const float sliceFarDist = result.SplitDistances[c];
         CascadeFit fit;
-        if (frozen && frozen->Valid &&
+        // A frozen fit serves any number of frames, which no camera extrapolation bounds: only a record with every
+        // caster is reused. One step of the sun makes such a record. A sun that turns in successive frames makes records
+        // with an outline, and the cascade refits once when that sun stops.
+        const bool sunMoved = frozen && frozen->Valid &&
+                              std::memcmp(&frozen->LightDir, &ldNorm, 3 * sizeof(float)) != 0;
+        const bool sunKeepsTurning = sunMoved && frozen->SunTurned;
+        if (frozen)
+            frozen->SunTurned = sunMoved;
+        if (frozen && frozen->Valid && frozen->Outline.EdgeCount == 0 &&
             CanReuseFrozenCascadeFit(*frozen, bounds, ldNorm, eye, c, m_Config.Resolution,
                                      result.RenderOriginSector, footprintApplies,
                                      m_Config.Projection))
@@ -876,7 +994,7 @@ CascadeFrameData ShadowMapRenderFeature::ComputeCascades(
             const CascadeFitTuning tuning = GetCascadeFitTuning(c);
             fit = ComputeCascadeLightVP(bounds, lightDir, m_Config.Resolution, viewId, c,
                                         result.RenderOriginSector, worldTexelBase,
-                                        freeze ? tuning.FreezeGuardBandFraction : 0.0f);
+                                        freeze ? tuning.FreezeGuardBandFraction : 0.0f, grid);
             if (frozen)
             {
                 frozen->Fit = fit;
@@ -892,6 +1010,11 @@ CascadeFrameData ShadowMapRenderFeature::ComputeCascades(
                 // cull tightens to while this record is reused.
                 frozen->Footprint = LightSpaceBoxToNdc(bounds.CasterBox, fit.CenterXLS, fit.CenterYLS,
                                                        fit.OrthoHalfExtent);
+                // The next frame may reuse the record unless the sun keeps turning: it keeps every caster.
+                frozen->Outline = tracksOutline && sunKeepsTurning
+                                      ? BuildCasterOutline(readers, cameraStepRel, servedFrames, result, c, fit,
+                                                           footprintApplies ? &frozen->Footprint : nullptr)
+                                      : CascadeCasterOutline{};
                 frozen->Valid = true;
             }
         }
@@ -906,6 +1029,7 @@ CascadeFrameData ShadowMapRenderFeature::ComputeCascades(
         {
             result.CullCameraViewProj[c] = frozen->CullCameraViewProj;
             result.CasterFootprint[c] = frozen->Footprint;
+            result.CasterOutline[c] = frozen->Outline;
             result.LodCameraPos[c] = frozen->LodCameraPos;
             result.LodOriginSector[c] = frozen->Sector;
             result.LodProjection[c] = frozen->LodProjection;
@@ -915,6 +1039,10 @@ CascadeFrameData ShadowMapRenderFeature::ComputeCascades(
             result.CullCameraViewProj[c] = camera.viewProjRel;
             result.CasterFootprint[c] =
                 LightSpaceBoxToNdc(bounds.CasterBox, fit.CenterXLS, fit.CenterYLS, fit.OrthoHalfExtent);
+            result.CasterOutline[c] =
+                tracksOutline ? BuildCasterOutline(readers, cameraStepRel, servedFrames, result, c, fit,
+                                                   footprintApplies ? &result.CasterFootprint[c] : nullptr)
+                              : CascadeCasterOutline{};
             result.LodCameraPos[c] = eyeRel;
             result.LodOriginSector[c] = result.RenderOriginSector;
             result.LodProjection[c] = ViewLodPolicy::Projection(camera);
@@ -923,6 +1051,39 @@ CascadeFrameData ShadowMapRenderFeature::ComputeCascades(
     }
 
     return result;
+}
+
+ShadowMapRenderFeature::TexelGridAnchor ShadowMapRenderFeature::AnchorTexelGrid(
+    Rendering::ViewId viewId, const Matrix4x4& lightRot, const Mathematics::WorldPosition& eye,
+    const Vector3Int& originSector)
+{
+    TexelGridPhase& phase = m_TexelGridPhaseByView.GetOrInsert(viewId);
+    const Mathematics::Vector3F64 eyeWorld = eye.ExactOffsetFrom(Mathematics::WorldPosition{});
+    // A turn of the light carries the phase by the eye's own light-space move, so the grid point at the eye stays
+    // where it was on the light's axes: the grid turns about the eye. Bit-equal rotations carry nothing.
+    if (phase.Valid && std::memcmp(phase.LightRot.Data(), lightRot.Data(), 16 * sizeof(float)) != 0)
+    {
+        double nowX = 0.0;
+        double nowY = 0.0;
+        double thenX = 0.0;
+        double thenY = 0.0;
+        LightSpaceXY(lightRot, eyeWorld, nowX, nowY);
+        LightSpaceXY(phase.LightRot, eyeWorld, thenX, thenY);
+        phase.PhaseX += nowX - thenX;
+        phase.PhaseY += nowY - thenY;
+    }
+    phase.LightRot = lightRot;
+    phase.Valid = true;
+
+    TexelGridAnchor grid{};
+    grid.LightRot = lightRot;
+    grid.PhaseX = phase.PhaseX;
+    grid.PhaseY = phase.PhaseY;
+    grid.Eye = eyeWorld;
+    grid.Origin = Mathematics::Vector3F64(static_cast<double>(originSector.x) * Mathematics::kWorldSectorSize,
+                                          static_cast<double>(originSector.y) * Mathematics::kWorldSectorSize,
+                                          static_cast<double>(originSector.z) * Mathematics::kWorldSectorSize);
+    return grid;
 }
 
 bool ShadowMapRenderFeature::CanReuseFrozenCascadeFit(
@@ -1102,6 +1263,202 @@ float ShadowMapRenderFeature::CascadeBlendBand(const CascadeFrameData& frame, ui
     return (frame.SplitDistances[cascadeIndex] - start) * kCascadeBlendFraction;
 }
 
+ShadowMapRenderFeature::CameraReaderFrustum ShadowMapRenderFeature::MakeCameraReaderFrustum(
+    const Rendering::CameraData& camera, const Matrix4x4& invViewProjRel, const CascadeEyeReaderSquare* square)
+{
+    CameraReaderFrustum readers{};
+    ExtractFrustumCornersWS(invViewProjRel, readers.CornersRel);
+    ExtractNearFarLH_ZO(camera.proj, readers.NearPlane, readers.FarPlane);
+    readers.EyeRel = CameraEyeRelativeToOrigin(camera);
+    if (square != nullptr && square->HalfExtentWorld > 0.0f)
+    {
+        readers.SquareHalfExtent = square->HalfExtentWorld;
+        readers.SquareHeight = square->Height;
+    }
+    return readers;
+}
+
+void ShadowMapRenderFeature::SetEyeReaderSquares(std::span<const CascadeEyeReaderSquare> squares)
+{
+    m_EyeReaderSquares.assign(squares.begin(), squares.end());
+}
+
+const CascadeEyeReaderSquare* ShadowMapRenderFeature::FindEyeReaderSquare(
+    Rendering::ViewId viewId) const
+{
+    const auto it = std::find_if(m_EyeReaderSquares.begin(), m_EyeReaderSquares.end(),
+                                 [viewId](const CascadeEyeReaderSquare& square) { return square.View == viewId; });
+    return it != m_EyeReaderSquares.end() ? &*it : nullptr;
+}
+
+ShadowMapRenderFeature::CameraReaderFrustum ShadowMapRenderFeature::MoveCameraReaderFrustum(
+    const CameraReaderFrustum& readers, const Matrix4x4& motionRel)
+{
+    CameraReaderFrustum moved = readers;
+    for (Vector3& corner : moved.CornersRel)
+        corner = motionRel.TransformPoint(corner);
+    moved.EyeRel = motionRel.TransformPoint(readers.EyeRel);
+    return moved;
+}
+
+uint32_t ShadowMapRenderFeature::MotionServedFrames() const
+{
+    return m_MotionCap != 0 ? m_MotionMaxAge : 0u;
+}
+
+Matrix4x4 ShadowMapRenderFeature::FindCameraStep(Rendering::ViewId viewId) const
+{
+    const auto it = m_ViewFits.find(viewId);
+    return it != m_ViewFits.end() ? it->second.CameraStepRel : Matrix4x4::Identity();
+}
+
+void ShadowMapRenderFeature::CascadeReaderDepthRange(const CascadeFrameData& frame, uint32_t c, float& depthLo,
+                                                     float& depthHi)
+{
+    const uint32_t last = frame.NumCascades - 1;
+    depthLo = c > 0 ? frame.SplitDistances[c - 1] - CascadeBlendBand(frame, c - 1) : 0.0f;
+    depthHi = c == last ? frame.MaxShadowDistance : frame.SplitDistances[c];
+}
+
+uint32_t ShadowMapRenderFeature::CascadeReaderPointsNdc(
+    const CameraReaderFrustum& readers, float depthLo, float depthHi, const Matrix4x4& lightVPRel,
+    float orthoHalfExtent, std::span<Vector2, CascadeCasterOutline::kMaxPosePoints> out)
+{
+    // A fragment between two view depths lies inside the frustum between them, whose corners are on the frustum's
+    // edges. No fragment lies past the near or the far plane.
+    const float range = readers.FarPlane - readers.NearPlane;
+    const float tLo = range > 0.0f ? Math::Clamp01((depthLo - readers.NearPlane) / range) : 0.0f;
+    const float tHi = range > 0.0f ? Math::Clamp01((depthHi - readers.NearPlane) / range) : 1.0f;
+    uint32_t count = 0;
+    for (int i = 0; i < 4; ++i)
+    {
+        const Vector3& nearCorner = readers.CornersRel[i];
+        const Vector3 edge = readers.CornersRel[i + 4] - nearCorner;
+        out[count++] = LightNdcXY(lightVPRel, nearCorner + edge * tLo);
+        out[count++] = LightNdcXY(lightVPRel, nearCorner + edge * tHi);
+    }
+    // A sun glare column outside the cascade reads it as clear (GE_SunGlareCascadeLit).
+    const Vector2 eye = LightNdcXY(lightVPRel, readers.EyeRel);
+    const float column = kSunGlareColumnReachWorld / orthoHalfExtent;
+    if (eye.x - column <= 1.0f && eye.x + column >= -1.0f && eye.y - column <= 1.0f && eye.y + column >= -1.0f)
+    {
+        out[count++] = Vector2{eye.x - column, eye.y - column};
+        out[count++] = Vector2{eye.x + column, eye.y - column};
+        out[count++] = Vector2{eye.x + column, eye.y + column};
+        out[count++] = Vector2{eye.x - column, eye.y + column};
+    }
+    // The declared square, horizontal at its height around the eye, where it overlaps the cascade.
+    if (readers.SquareHalfExtent > 0.0f)
+    {
+        const float half = readers.SquareHalfExtent;
+        const Vector3 center{readers.EyeRel.x, readers.SquareHeight, readers.EyeRel.z};
+        const std::array<Vector2, 4> corners{LightNdcXY(lightVPRel, center + Vector3{-half, 0.0f, -half}),
+                                             LightNdcXY(lightVPRel, center + Vector3{half, 0.0f, -half}),
+                                             LightNdcXY(lightVPRel, center + Vector3{half, 0.0f, half}),
+                                             LightNdcXY(lightVPRel, center + Vector3{-half, 0.0f, half})};
+        Vector2 low = corners[0];
+        Vector2 high = corners[0];
+        for (const Vector2& corner : corners)
+        {
+            low = Vector2{std::min(low.x, corner.x), std::min(low.y, corner.y)};
+            high = Vector2{std::max(high.x, corner.x), std::max(high.y, corner.y)};
+        }
+        if (low.x <= 1.0f && high.x >= -1.0f && low.y <= 1.0f && high.y >= -1.0f)
+        {
+            for (const Vector2& corner : corners)
+                out[count++] = corner;
+        }
+    }
+    return count;
+}
+
+CascadeCasterOutline ShadowMapRenderFeature::BuildCasterOutline(const CameraReaderFrustum& readers,
+                                                                const Matrix4x4& cameraStepRel, uint32_t servedFrames,
+                                                                const CascadeFrameData& frame, uint32_t c,
+                                                                const CascadeFit& fit,
+                                                                const Vector4* footprintNdc) const
+{
+    assert(servedFrames < CascadeCasterOutline::kMaxReaderPoses);
+    const float halfExtent = fit.OrthoHalfExtent;
+    if (!(halfExtent > kMinCullHalfExtent))
+        return {};
+    const float driftNdc = m_FitFreezeEnabled ? kFreezeFootprintDriftFraction : 0.0f;
+    // The rectangle that the footprint planes keep (TightenCascadeSidePlanes), else the cascade's box.
+    Vector4 rect{-1.0f, -1.0f, 1.0f, 1.0f};
+    if (footprintNdc != nullptr)
+    {
+        const Vector4 widened{std::max(-1.0f, footprintNdc->x - driftNdc), std::max(-1.0f, footprintNdc->y - driftNdc),
+                              std::min(1.0f, footprintNdc->z + driftNdc), std::min(1.0f, footprintNdc->w + driftNdc)};
+        if (widened.x < widened.z && widened.y < widened.w)
+            rect = widened;
+    }
+    float depthLo = 0.0f;
+    float depthHi = 0.0f;
+    CascadeReaderDepthRange(frame, c, depthLo, depthHi);
+    // The pose that draws, then each served frame's pose at the camera's last step: constant velocity.
+    std::array<Vector2, CascadeCasterOutline::kMaxReaderPoints> points{};
+    uint32_t count = 0;
+    CameraReaderFrustum pose = readers;
+    for (uint32_t frameAhead = 0; frameAhead <= servedFrames; ++frameAhead)
+    {
+        if (frameAhead > 0)
+            pose = MoveCameraReaderFrustum(pose, cameraStepRel);
+        // At most kMaxPosePoints per pose, so each pose's points fit after the poses before it.
+        const std::span<Vector2, CascadeCasterOutline::kMaxPosePoints> posePoints(points.data() + count,
+                                                                                 CascadeCasterOutline::kMaxPosePoints);
+        count += CascadeReaderPointsNdc(pose, depthLo, depthHi, fit.VPRel, halfExtent, posePoints);
+    }
+    // A frozen fit is never reused with an outline, so the reader edges need no drift band.
+    return BuildCascadeCasterOutline(std::span(points).first(count), ReceiverReachWorld(halfExtent) / halfExtent, rect);
+}
+
+namespace
+{
+
+// How far outside a reader edge of a held outline a place that this frame reads may lie, in light NDC: float rounding
+// of the matrices that map it.
+constexpr float kHeldOutlineToleranceNdc = 1.0e-4f;
+
+} // namespace
+
+bool ShadowMapRenderFeature::HeldOutlineServesReaders(const CascadeCasterOutline& held, const Matrix4x4& heldVPRel,
+                                                      float heldHalfExtent, const CameraReaderFrustum& readers,
+                                                      const CascadeFrameData& frame, uint32_t c) const
+{
+    if (held.EdgeCount == 0)
+        return true;
+    if (!(heldHalfExtent > kMinCullHalfExtent))
+        return false;
+    // The places that this frame's readers sample, with a lookup's reach, in the held depth. A place outside the held
+    // map reads lit whatever the cull drew, so only the part inside the map is tested.
+    float depthLo = 0.0f;
+    float depthHi = 0.0f;
+    CascadeReaderDepthRange(frame, c, depthLo, depthHi);
+    std::array<Vector2, CascadeCasterOutline::kMaxPosePoints> points{};
+    const uint32_t count = CascadeReaderPointsNdc(readers, depthLo, depthHi, heldVPRel, heldHalfExtent, points);
+    return CascadeCasterOutlineHolds(held, std::span(points).first(count),
+                                     ReceiverReachWorld(heldHalfExtent) / heldHalfExtent,
+                                     Vector4{-1.0f, -1.0f, 1.0f, 1.0f}, kHeldOutlineToleranceNdc);
+}
+
+bool ShadowMapRenderFeature::RetainedLayersServeReaders(const CascadeContentFit& depth, const CascadeContentFit* tint,
+                                                        const CascadeFrameData& frame, uint32_t c,
+                                                        const CameraReaderFrustum& readers) const
+{
+    // The tint twin keeps the depth layer's fit (the pair defers only in lockstep), so both outlines read through it.
+    // An outline drawn relative to another render origin is not compared: the layer draws.
+    const bool sameOrigin = depth.Sector == frame.RenderOriginSector;
+    for (const CascadeContentFit* layer : {&depth, tint})
+    {
+        if (layer == nullptr || !layer->Valid || layer->CasterOutline.EdgeCount == 0)
+            continue;
+        if (!sameOrigin || !HeldOutlineServesReaders(layer->CasterOutline, depth.LightVPRel, depth.OrthoHalfExtent,
+                                                     readers, frame, c))
+            return false;
+    }
+    return true;
+}
+
 bool ShadowMapRenderFeature::NarrowFitToReceivers(const ShadowReceiverMeasurement& measured,
                                                   const CascadeFrameData& frame,
                                                   uint32_t cascadeIndex,
@@ -1109,15 +1466,9 @@ bool ShadowMapRenderFeature::NarrowFitToReceivers(const ShadowReceiverMeasuremen
                                                   const Matrix4x4* measuredToCurrent,
                                                   CascadeFitBounds& bounds) const
 {
-    // The view depths whose fragments sample this cascade, as the shader selects
-    // them: its own range, plus the blend band at the end of the previous
-    // cascade (cascade 0 from the camera, the last one to the shadow distance).
-    const uint32_t last = frame.NumCascades - 1;
     float depthLo = 0.0f;
-    if (cascadeIndex > 0)
-        depthLo = frame.SplitDistances[cascadeIndex - 1] - CascadeBlendBand(frame, cascadeIndex - 1);
-    const float depthHi =
-        cascadeIndex == last ? m_Config.MaxShadowDistance : frame.SplitDistances[cascadeIndex];
+    float depthHi = 0.0f;
+    CascadeReaderDepthRange(frame, cascadeIndex, depthLo, depthHi);
     // Depths the reduce did not bin (the shadow distance grew since it
     // measured) hold receivers it never saw.
     if (depthHi > measured.Measured.BinFar * (1.0f + 1e-4f))
@@ -1157,12 +1508,11 @@ void ShadowMapRenderFeature::HoldAirInFrontOfCascade0(const ShadowReceiverMeasur
 ShadowMapRenderFeature::CascadeFit ShadowMapRenderFeature::ComputeCascadeLightVP(
     const CascadeFitBounds& bounds, const Vector3& lightDir,
     uint32_t resolution, Rendering::ViewId viewId, uint32_t cascadeIdx,
-    const Vector3Int& originSector, float worldTexelBase, float guardBandFraction)
+    const Vector3Int& originSector, float worldTexelBase, float guardBandFraction, const TexelGridAnchor& grid)
 {
     // Build the light view matrix orientation. lightDir points from light
     // toward scene; the shadow camera looks down +ld in light space.
     const Vector3 ld = lightDir.Normalize();
-    const Vector3 up = CascadeLightUp(ld);
 
     // `bounds` is what the box must hold, in light space (rotation-only, light
     // at the origin): a tight 2D AABB for the ortho extents and a Z range for
@@ -1273,8 +1623,8 @@ ShadowMapRenderFeature::CascadeFit ShadowMapRenderFeature::ComputeCascadeLightVP
     const float maxZSnapped =
         std::ceil((maxLS.z + halfExtent * guardBandFraction) / zQuantum) * zQuantum;
 
-    // Frustum-slice center in light space. Snap to the light-space texel
-    // grid to prevent sub-texel translation drift (shadow edge crawling).
+    // Frustum-slice center in light space. Snap to the view's texel grid
+    // (TexelGridAnchor) to prevent sub-texel translation drift (shadow edge crawling).
     // Under Stable the centre is the SPHERE centre, not the AABB midpoint: the
     // extent is the sphere radius, and containment only holds if the box is
     // centred on the point that radius was measured from.
@@ -1287,8 +1637,13 @@ ShadowMapRenderFeature::CascadeFit ShadowMapRenderFeature::ComputeCascadeLightVP
     float centerYLS = useSphereCentre ? sphereCenterYLS : (minLS.y + maxLS.y) * 0.5f;
     float centerZLS = (minZSnapped + maxZSnapped) * 0.5f;
     const float texelWorldSize = (2.0f * halfExtent) / static_cast<float>(resolution);
-    centerXLS = std::round(centerXLS / texelWorldSize) * texelWorldSize;
-    centerYLS = std::round(centerYLS / texelWorldSize) * texelWorldSize;
+    const Mathematics::Vector3F64 gridPointRel =
+        TexelGridPointNearEye(grid.LightRot, grid.PhaseX, grid.PhaseY, grid.Eye, grid.Origin, texelWorldSize);
+    const Vector3 gridPointLS = lightRot.TransformPoint(Vector3{static_cast<float>(gridPointRel.X),
+                                                                static_cast<float>(gridPointRel.Y),
+                                                                static_cast<float>(gridPointRel.Z)});
+    centerXLS = gridPointLS.x + std::round((centerXLS - gridPointLS.x) / texelWorldSize) * texelWorldSize;
+    centerYLS = gridPointLS.y + std::round((centerYLS - gridPointLS.y) / texelWorldSize) * texelWorldSize;
 
     // Convert the snapped light-space center back to the render-origin-relative
     // frame so we can place the shadow camera there.
@@ -1313,42 +1668,24 @@ ShadowMapRenderFeature::CascadeFit ShadowMapRenderFeature::ComputeCascadeLightVP
     Matrix4x4 lightProj = Mathematics::MakeOrthographicLH_ZO_ReverseZ(
         -halfExtent, halfExtent, -halfExtent, halfExtent, 0.0f, depthRange);
 
-    const bool originActive = originSector != Vector3Int{};
-    Matrix4x4 lightVP;
-    Matrix4x4 lightVPRel;
-    if (originActive)
+    // The relative VP is what the depth pass and the receivers use: its eye is local and its rotation is lightRot,
+    // so a light that does not turn keeps the rows and the grid point on a texel edge. The world VP only feeds the
+    // coarse scene-bounds cull (its translation carries ULP(|eye|)); in sector (0,0,0) it is a bit copy.
+    Matrix4x4 lightVPRel = lightProj * MakeLightViewAtEye(lightRot, lightPosRel.x, lightPosRel.y, lightPosRel.z);
+    Matrix4x4 lightVP = lightVPRel;
+    if (originSector != Vector3Int{})
     {
-        // Two VPs from one fit, differing only in which frame their eye is
-        // expressed in.
-        //
-        // The RELATIVE one is the fit's real output: its eye is local, so its
-        // clip translation resolves the texel grid exactly, and both the depth
-        // pass (caster raster) and ge_shadowVP (receiver sampling) consume it —
-        // their agreement is exact by construction.
-        //
-        // The WORLD one exists for the coarse cascade-against-scene-bounds test
-        // in OnScheduleCulling, which works on world geometry. Its translation
-        // column inherits ULP(|eye|), 0.5 m at Earth radius, far above a shadow
-        // texel: the caster planes and the receivers use the relative one.
         const double originX = static_cast<double>(originSector.x) * Mathematics::kWorldSectorSize;
         const double originY = static_cast<double>(originSector.y) * Mathematics::kWorldSectorSize;
         const double originZ = static_cast<double>(originSector.z) * Mathematics::kWorldSectorSize;
-        lightVPRel = lightProj * MakeLightViewAtEye(lightRot, lightPosRel.x, lightPosRel.y,
-                                                   lightPosRel.z);
-        lightVP = lightProj * MakeLightViewAtEye(lightRot, lightPosRel.x + originX,
-                                                 lightPosRel.y + originY,
+        lightVP = lightProj * MakeLightViewAtEye(lightRot, lightPosRel.x + originX, lightPosRel.y + originY,
                                                  lightPosRel.z + originZ);
-        SnapClipTranslationToTexels(lightVPRel, resolution);
-        SnapClipTranslationToTexels(lightVP, resolution);
     }
-    else
-    {
-        // Sector (0,0,0): the relative frame is world space, so LightVPRel is a bit copy of LightVP.
-        const Matrix4x4 lightView = Mathematics::MakeLookAtLH(lightPosRel, lightPosRel + ld, up);
-        lightVP = lightProj * lightView;
-        SnapClipTranslationToTexels(lightVP, resolution);
-        lightVPRel = lightVP;
-    }
+    double shiftX = 0.0;
+    double shiftY = 0.0;
+    ClipShiftToTexelGrid(lightVPRel, resolution, gridPointRel, shiftX, shiftY);
+    ShiftClipTranslation(lightVPRel, shiftX, shiftY);
+    ShiftClipTranslation(lightVP, shiftX, shiftY);
 
     CascadeFit fit{lightVP, lightVPRel, halfExtent, depthRange};
     // Light-space internals for the fit-freeze coverage test, in the SAME
@@ -1416,6 +1753,16 @@ float ShadowMapRenderFeature::PcssWidestKernelTexels(Rendering::ViewId viewId,
             widest = std::max(widest, capWorld / worldPerTexel);
     }
     return widest;
+}
+
+float ShadowMapRenderFeature::ResolveTemporalNoisePhase(const RenderServices& rs,
+                                                        Rendering::ViewId viewId,
+                                                        uint32_t frameIndex)
+{
+    constexpr uint32_t kTemporalNoisePhaseMask = 63u; // Mod 64 preserves fp32 fract precision.
+    const auto* antiAliasing = rs.Views().FindViewAntiAliasing(viewId);
+    const bool taaActive = antiAliasing && antiAliasing->Enabled && antiAliasing->Mode == AntiAliasingMode::TAA;
+    return taaActive ? static_cast<float>(frameIndex & kTemporalNoisePhaseMask) : 0.0f;
 }
 
 ShadowFilterQuality ShadowMapRenderFeature::ResolveRequestedFilterQuality(
@@ -1622,7 +1969,7 @@ void ShadowMapRenderFeature::BuildShadowDataGPU(const CascadeFrameData& cascadeF
         }
     }
 
-    out.shadowDebug[2] = static_cast<float>(frameIndex);
+    out.shadowDebug[2] = ResolveTemporalNoisePhase(rs, viewId, frameIndex);
     out.shadowDebug[3] = static_cast<float>(quality);
 
     out.shadowPcss[0] = GetPoissonSoftness();
@@ -1641,6 +1988,7 @@ void ShadowMapRenderFeature::BuildShadowDataGPU(const CascadeFrameData& cascadeF
     out.shadowFilterParams[3] = 0.0f;
 
     WriteTerrainShadowMap(viewId, rs, rgFrame.FrameIndex(), out);
+    WriteCloudShadowMap(viewId, rs, rgFrame.FrameIndex(), out);
 }
 
 ShadowMapRenderFeature::PublishedTerrainShadow& ShadowMapRenderFeature::TerrainShadowEntry(ViewId viewId)
@@ -1674,6 +2022,66 @@ void ShadowMapRenderFeature::AttachShadowDataUpload(ViewId viewId, uint64_t fram
     PublishedTerrainShadow& entry = TerrainShadowEntry(viewId);
     entry.Upload = upload;
     entry.UploadStamp = frameStamp;
+    ForgetStaleCloudShadow(viewId, frameStamp, rs);
+}
+
+void ShadowMapRenderFeature::PublishCloudShadowMap(ViewId viewId, uint64_t frameStamp, const CloudShadowMap& map,
+                                                   RenderServices& rs)
+{
+    TrackViewReleases(rs);
+    auto entry = std::ranges::find(m_CloudShadows, viewId, &PublishedCloudShadow::View);
+    if (entry != m_CloudShadows.end() && entry->Map.Texture != map.Texture)
+    {
+        // The slot goes before the texture it names: the pool may hand the same handle id out again.
+        rs.Textures().InvalidateBindless(entry->Map.Texture);
+        m_CloudShadows.erase(entry);
+        entry = m_CloudShadows.end();
+    }
+    if (entry == m_CloudShadows.end())
+    {
+        const uint32_t index = rs.Textures().GetBindlessIndex(map.Texture);
+        if (index == 0u)
+            return;
+        entry = m_CloudShadows.insert(m_CloudShadows.end(), PublishedCloudShadow{.View = viewId, .BindlessIndex = index});
+    }
+    entry->MapStamp = frameStamp;
+    entry->Map = map;
+    // ShadowData already built for this frame: write the words into it now.
+    if (const PublishedTerrainShadow& upload = TerrainShadowEntry(viewId);
+        upload.Upload && upload.UploadStamp == frameStamp)
+        WriteCloudShadowMap(viewId, rs, frameStamp, *upload.Upload);
+}
+
+void ShadowMapRenderFeature::ForgetStaleCloudShadow(ViewId viewId, uint64_t frameStamp, RenderServices& rs)
+{
+    const auto entry = std::ranges::find(m_CloudShadows, viewId, &PublishedCloudShadow::View);
+    if (entry == m_CloudShadows.end() || entry->MapStamp + 1 >= frameStamp)
+        return;
+    rs.Textures().InvalidateBindless(entry->Map.Texture);
+    m_CloudShadows.erase(entry);
+}
+
+const CloudShadowMap* ShadowMapRenderFeature::FindCloudShadowMap(ViewId viewId, uint64_t frameStamp) const
+{
+    const auto entry = std::ranges::find(m_CloudShadows, viewId, &PublishedCloudShadow::View);
+    return entry != m_CloudShadows.end() && entry->MapStamp == frameStamp ? &entry->Map : nullptr;
+}
+
+void ShadowMapRenderFeature::WriteCloudShadowMap(ViewId viewId, RenderServices& rs, uint64_t frameStamp,
+                                                 ShadowDataGPU& out) const
+{
+    const auto entry = std::ranges::find(m_CloudShadows, viewId, &PublishedCloudShadow::View);
+    if (entry == m_CloudShadows.end() || entry->MapStamp != frameStamp)
+        return;
+    const CloudShadowMap& map = entry->Map;
+    const CloudShadowProjection& projection = map.Projection;
+    // The receivers shade in the render-origin-relative frame, so the map's place is rebased the same way, in double.
+    const Mathematics::Vector3 center = ViewRelativePoint(rs.Views().ResolveCameraData(viewId), projection.Center);
+    out.cloudShadowPlane = Mathematics::Vector4(projection.ShearX, projection.ShearZ, center.y,
+                                                1.0f / std::max(map.LayerThickness, 1.0f));
+    out.cloudShadowMap = Mathematics::Vector4(center.x, center.z, 1.0f / projection.Span, map.Strength);
+    out.cloudShadowSource[0] = entry->BindlessIndex;
+    out.cloudShadowSource[1] = kCloudShadowMapSide;
 }
 
 void ShadowMapRenderFeature::TrackViewReleases(RenderServices& rs)
@@ -1708,7 +2116,14 @@ void ShadowMapRenderFeature::ReleaseView(ViewId viewId, RenderServices& rs)
             rings->DestroyView(m_Device, viewId);
 
     m_StaticCasterLayerByView.Erase(viewId);
+    m_SkippedCullCascadeMaskByView.Erase(viewId);
     std::erase_if(m_TerrainShadows, [viewId](const PublishedTerrainShadow& entry) { return entry.View == viewId; });
+    if (const auto cloud = std::ranges::find(m_CloudShadows, viewId, &PublishedCloudShadow::View);
+        cloud != m_CloudShadows.end())
+    {
+        rs.Textures().InvalidateBindless(cloud->Map.Texture);
+        m_CloudShadows.erase(cloud);
+    }
     m_PointShadowDeclareState.erase(viewId);
     m_MinMaxPyramid.ReleaseView(viewId);
     m_CachedFrameData.erase(viewId);
@@ -1719,6 +2134,7 @@ void ShadowMapRenderFeature::ReleaseView(ViewId viewId, RenderServices& rs)
     m_MotionScheduler.ReleaseView(viewId);
     m_CascadeCacheLogCounter.erase(viewId);
     m_PrevSnappedHalfExtent.erase(viewId);
+    m_TexelGridPhaseByView.Erase(viewId);
     m_SDSMBoundsByView.erase(viewId);
     m_ShadowReceiversByView.erase(viewId);
     m_ViewFits.erase(viewId);
@@ -1799,6 +2215,7 @@ void ShadowMapRenderFeature::AdoptPooledShadowMap(Rendering::ViewId viewId,
         // keeps serving this handle. Skipping this would expire the entry after
         // its first frame and silently drop every view's shadows.
         it->second.AdoptedFor.Stamp(frame);
+        it->second.Resolution = m_Config.Resolution;
         return;
     }
 
@@ -1823,12 +2240,7 @@ void ShadowMapRenderFeature::AdoptPooledShadowMap(Rendering::ViewId viewId,
         // records must not skip against a fresh Undefined image. (The tint
         // array can realloc on the same config-change frames; clearing the
         // whole view covers both slot families.)
-        m_CascadeShadowCache.InvalidateView(viewId);
-        // Same for the motion round-robin: no content fits to sample or defer
-        // against — the fresh image renders (FirstRender) and reseeds.
-        m_CascadeContentFit.erase(viewId);
-        m_TintContentFit.erase(viewId);
-        m_MotionPlanByView.erase(viewId);
+        ForgetRetainedCascadeContent(viewId);
     }
 
     if (physical.IsValid())
@@ -1836,6 +2248,7 @@ void ShadowMapRenderFeature::AdoptPooledShadowMap(Rendering::ViewId viewId,
         AdoptedShadowMap& adopted = m_ShadowMapByView[viewId];
         adopted.Physical = physical;
         adopted.AdoptedFor.Stamp(frame);
+        adopted.Resolution = m_Config.Resolution;
         m_PoolOwnedShadowMapViews.insert(viewId);
     }
     else if (it != m_ShadowMapByView.end())
@@ -1949,7 +2362,26 @@ Rendering::TextureDesc ShadowMapRenderFeature::MsmMomentsDesc() const
 
 void ShadowMapRenderFeature::CacheFrameData(Rendering::ViewId viewId, const CascadeFrameData& data)
 {
+    // A cascade that the view stops drawing keeps old content in its layer. When the count changes, the first
+    // frame of the new count draws every cascade, and no cascade defers against content of the old layout.
+    const auto it = m_CachedFrameData.find(viewId);
+    if (it != m_CachedFrameData.end() && it->second.NumCascades != data.NumCascades)
+        ForgetRetainedCascadeContent(viewId);
     m_CachedFrameData[viewId] = data;
+}
+
+void ShadowMapRenderFeature::ForgetRetainedCascadeContent(Rendering::ViewId viewId)
+{
+    // The cache records go: the next render of each slot is FirstRender, a correctness class that never defers.
+    m_CascadeShadowCache.InvalidateView(viewId);
+    // The content fits and the motion plan reset in place, so a count change in the frame loop allocates nothing.
+    // Every reader takes a fit that is not Valid, or a plan of another frame stamp, as absent.
+    if (const auto it = m_CascadeContentFit.find(viewId); it != m_CascadeContentFit.end())
+        it->second = {};
+    if (const auto it = m_TintContentFit.find(viewId); it != m_TintContentFit.end())
+        it->second = {};
+    if (const auto it = m_MotionPlanByView.find(viewId); it != m_MotionPlanByView.end())
+        it->second = MotionFramePlan{};
 }
 
 const CascadeFrameData* ShadowMapRenderFeature::GetCachedFrameData(Rendering::ViewId viewId) const
@@ -1968,12 +2400,88 @@ void ShadowMapRenderFeature::SetKeepStaticCasterLayersForTests(bool enabled)
     m_CascadeShadowCache.DropStaticLayers(CascadeCacheDirtyCause::ConfigChanged);
 }
 
-bool ShadowMapRenderFeature::ViewKeepsStaticCasterLayer(const Rendering::ViewDesc& view) const
+bool ShadowMapRenderFeature::KeepsStaticCasterLayers() const
 {
     return m_KeepStaticCasterLayers && m_DeviceKeepsStaticCasterLayers &&
-           m_Config.Resolution <= kMaxStaticCasterLayerResolution &&
-           view.purpose != Rendering::ViewPurpose::UtilityCapture &&
+           m_Config.Resolution <= kMaxStaticCasterLayerResolution;
+}
+
+bool ShadowMapRenderFeature::ViewKeepsStaticCasterLayer(const Rendering::ViewDesc& view) const
+{
+    return KeepsStaticCasterLayers() && view.purpose != Rendering::ViewPurpose::UtilityCapture &&
            view.participation != Rendering::ViewParticipation::OnDemand;
+}
+
+Rendering::TextureDesc ShadowMapRenderFeature::CascadeLayersDesc(uint32_t layers) const
+{
+    Rendering::TextureDesc desc{};
+    desc.width = m_Config.Resolution;
+    desc.height = m_Config.Resolution;
+    desc.depth = 1;
+    desc.mipLevels = 1;
+    desc.arrayLayers = layers;
+    desc.format = static_cast<uint32_t>(kCascadeDepthFormat);
+    desc.sampleCount = 1;
+    return desc;
+}
+
+uint64_t ShadowMapRenderFeature::SunShadowMapBytesPerView() const
+{
+    const Rendering::TextureDesc desc = CascadeLayersDesc(m_Config.NumCascades);
+    const uint64_t arrayBytes = static_cast<uint64_t>(desc.width) * desc.height * desc.arrayLayers *
+                                Rendering::BytesPerPixel(static_cast<Rendering::TextureFormat>(desc.format));
+    return KeepsStaticCasterLayers() ? 2u * arrayBytes : arrayBytes;
+}
+
+namespace
+{
+// What the error names, and what the view does without it.
+struct NotAllocatedText
+{
+    const char* Texture;
+    const char* Consequence;
+};
+
+NotAllocatedText NotAllocatedTextFor(ShadowMapRenderFeature::SunShadowTexture texture)
+{
+    using Texture = ShadowMapRenderFeature::SunShadowTexture;
+    switch (texture)
+    {
+        case Texture::StillCasterCopy:
+            return {"the copy of still shadow casters", "each cascade of that view draws all its casters again"};
+        case Texture::SeeThroughTint:
+            return {"the color map of see-through shadow casters", "their shadows in that view have no color"};
+        case Texture::MinMaxPyramid:
+            return {"the depth pyramid of the soft shadow filter", "the filter of that view runs without it"};
+        case Texture::CascadeArray: break;
+    }
+    return {"the sun's shadow map", "that view draws no sun shadow"};
+}
+} // namespace
+
+void ShadowMapRenderFeature::ReportSunShadowTextureNotAllocated(Rendering::ViewId viewId, SunShadowTexture texture,
+                                                                uint32_t resolution, uint64_t bytes)
+{
+    using Settings = Rendering::DirectionalShadowProjectSettings;
+    uint32_t& reported = m_NotAllocatedReportedResolution[static_cast<std::size_t>(texture)];
+    if (reported == resolution)
+        return;
+    reported = resolution;
+
+    uint32_t smallerStep = 0;
+    for (const uint32_t step : Settings::kResolutionSteps)
+        if (step < resolution)
+            smallerStep = step;
+    // The pool asks the device for a refused texture again in each frame, so it comes back once there is memory.
+    const std::string fix =
+        smallerStep != 0
+            ? std::format("Set Shadow Resolution to {} in {}.", smallerStep, Settings::kSettingsPath)
+            : std::string("Close other programs that use GPU memory. The shadow then comes back by itself.");
+    const NotAllocatedText text = NotAllocatedTextFor(texture);
+    constexpr uint64_t kBytesPerMiB = 1024ull * 1024ull;
+    Logger::Log::Error("Shadows: the GPU did not allocate {} of view {} ({} MiB, at a Shadow Resolution of {}), so {}. {}",
+                       text.Texture, static_cast<uint32_t>(viewId), bytes / kBytesPerMiB, resolution, text.Consequence,
+                       fix);
 }
 
 bool ShadowMapRenderFeature::KeepsStaticCasterLayer(const Rendering::ViewDesc& view, uint32_t cascadeIndex) const
@@ -1982,6 +2490,13 @@ bool ShadowMapRenderFeature::KeepsStaticCasterLayer(const Rendering::ViewDesc& v
         return false;
     const CascadeFrameData* frameData = GetCachedFrameData(view.id);
     return frameData && cascadeIndex < frameData->NumCascades;
+}
+
+bool ShadowMapRenderFeature::NeedsCasterClassRanges(const Rendering::ViewDesc& view, uint32_t cascadeIndex) const
+{
+    return KeepsStaticCasterLayer(view, cascadeIndex) &&
+           m_CascadeShadowCache.MayUseStaticLayer(static_cast<uint32_t>(view.id),
+                                                  CascadeShadowCache::kDepthSlotBase + cascadeIndex);
 }
 
 const ShadowMapRenderFeature::PcssBindlessIndices*
@@ -2071,12 +2586,12 @@ ShadowMapRenderFeature::EnsurePyramidBindlessTextures(
     // One Texture2D per cascade layer, spanning EVERY mip level. mipCount = 0 is
     // "all remaining": the early-out picks a level by penumbra radius and reads
     // it with texelFetch(.., lod), which a single-level view cannot serve. The
-    // loop is bounded by the pyramid's own layer count, not the view's cascade
-    // count — a view built past the last layer fails to create and would silently
-    // fall back to the whole-array view.
+    // loop covers the texture's array layers, so a later frame that draws more
+    // cascades into the same texture finds each index. A view built past the
+    // last layer fails to create and would silently fall back to the whole-array view.
     PyramidBindlessIndices entry{};
     entry.Physical = pyramid.Physical;
-    for (uint32_t c = 0; c < pyramid.Layers && c < kMaxShadowCascades; ++c)
+    for (uint32_t c = 0; c < pyramid.ArrayLayers && c < kMaxShadowCascades; ++c)
     {
         Rendering::BindlessTextureDesc desc{};
         desc.textureHandle = pyramid.Physical;
@@ -2092,44 +2607,6 @@ ShadowMapRenderFeature::EnsurePyramidBindlessTextures(
 
     auto [insIt, inserted] = m_PyramidBindlessByView.emplace(viewId, entry);
     return &insIt->second;
-}
-
-void ShadowMapRenderFeature::ComputeCascadeWorldAABB(
-    const Mathematics::Matrix4x4& lightVP,
-    Mathematics::Vector3& outMin,
-    Mathematics::Vector3& outMax)
-{
-    // Reverse-Z NDC corners: near plane is z=1, far is z=0; XY is the
-    // canonical [-1,1] square. 8 corners of the ortho box in NDC.
-    static const Mathematics::Vector4 ndcCorners[8] = {
-        Mathematics::Vector4{-1.0f, -1.0f, 1.0f, 1.0f},
-        Mathematics::Vector4{ 1.0f, -1.0f, 1.0f, 1.0f},
-        Mathematics::Vector4{ 1.0f,  1.0f, 1.0f, 1.0f},
-        Mathematics::Vector4{-1.0f,  1.0f, 1.0f, 1.0f},
-        Mathematics::Vector4{-1.0f, -1.0f, 0.0f, 1.0f},
-        Mathematics::Vector4{ 1.0f, -1.0f, 0.0f, 1.0f},
-        Mathematics::Vector4{ 1.0f,  1.0f, 0.0f, 1.0f},
-        Mathematics::Vector4{-1.0f,  1.0f, 0.0f, 1.0f},
-    };
-
-    const Mathematics::Matrix4x4 invVP = Mathematics::Inverse(lightVP);
-    const float kInf = std::numeric_limits<float>::infinity();
-    outMin = Mathematics::Vector3{ kInf,  kInf,  kInf};
-    outMax = Mathematics::Vector3{-kInf, -kInf, -kInf};
-    for (const Mathematics::Vector4& ndc : ndcCorners)
-    {
-        const Mathematics::Vector4 w = invVP.Transform(ndc);
-        if (std::fabs(w.w) < 1e-12f)
-            continue;
-        const float invW = 1.0f / w.w;
-        const Mathematics::Vector3 p{w.x * invW, w.y * invW, w.z * invW};
-        outMin.x = std::min(outMin.x, p.x);
-        outMin.y = std::min(outMin.y, p.y);
-        outMin.z = std::min(outMin.z, p.z);
-        outMax.x = std::max(outMax.x, p.x);
-        outMax.y = std::max(outMax.y, p.y);
-        outMax.z = std::max(outMax.z, p.z);
-    }
 }
 
 bool ShadowMapRenderFeature::AABBsIntersect(
@@ -2151,10 +2628,10 @@ void ShadowMapRenderFeature::ComputeExtendedSliceCornersWS(
     Vector3 fullCorners[8];
     ExtractFrustumCornersWS(invViewProj, fullCorners);
 
-    // Mirror ComputeCascades' slice interpolation exactly (the corners the
-    // cascade was actually fit to). Fractions are normalized against the full
-    // camera range; cascade 0's near fraction collapses to 0 when the caller
-    // passes nearPlane as sliceNearDist.
+    // Mirror ComputeCascades' slice interpolation, without its earlier start for
+    // a long blend band. Fractions are normalized against the full camera range;
+    // cascade 0's near fraction collapses to 0 when the caller passes nearPlane
+    // as sliceNearDist.
     const float frustumRange = std::max(farPlane - nearPlane, 1e-4f);
     float cascadeNear = (sliceNearDist - nearPlane) / frustumRange;
     float cascadeFar = (sliceFarDist - nearPlane) / frustumRange;
@@ -2206,7 +2683,7 @@ void ShadowMapRenderFeature::TightenCascadeSidePlanes(const Matrix4x4& lightVP,
     // units on both axes for the square ortho), then intersect with the
     // existing ortho extent so the tightened planes are never looser than the
     // original [-1, 1] side planes (can only cull more, never break near/far).
-    if (!(orthoHalfExtent > 1e-4f))
+    if (!(orthoHalfExtent > kMinCullHalfExtent))
         return;
     const float slackNdc = slackWorld / orthoHalfExtent;
     xMin = std::max(-1.0f, xMin - slackNdc); xMax = std::min(1.0f, xMax + slackNdc);
@@ -2239,14 +2716,117 @@ void ShadowMapRenderFeature::TightenCascadeSidePlanes(const Matrix4x4& lightVP,
     // extent and the light back-extension are unchanged.
 }
 
+void ShadowMapRenderFeature::ComposeCascadeCasterCullPlanes(const CascadeFrameData& frame, uint32_t c,
+                                                            bool outlineCulls, bool footprintCulls,
+                                                            float freezeDriftWorld, Vector4 planes[6])
+{
+    BuildCascadeCasterCullPlanes(frame.LightVPRel[c], planes);
+    // The outline is cut to the footprint already. It takes the side planes and the retired near plane's slot.
+    if (outlineCulls && frame.CasterOutline[c].EdgeCount != 0)
+    {
+        WriteCascadeCasterOutlinePlanes(frame.CasterOutline[c], frame.LightVPRel[c], planes);
+        return;
+    }
+    if (footprintCulls && frame.CasterFootprintApplies[c])
+        TightenCascadeSidePlanes(frame.LightVPRel[c], frame.CasterFootprint[c], frame.OrthoHalfExtent[c],
+                                 freezeDriftWorld, planes);
+}
+
+void ShadowMapRenderFeature::ComposeScheduledCasterCullPlanes(const CascadeFrameData& frame, uint32_t c,
+                                                              bool outlineCulls, bool fitFreeze, Vector4 planes[6])
+{
+    // The footprint's slack covers the drift the fit freeze allows.
+    const float freezeDrift = fitFreeze ? kFreezeFootprintDriftFraction * frame.OrthoHalfExtent[c] : 0.0f;
+    ComposeCascadeCasterCullPlanes(frame, c, outlineCulls, IsCasterReductionEnabled(), freezeDrift, planes);
+}
+
+void ShadowMapRenderFeature::SetShowThumbnails(bool show)
+{
+    // A cascade drawn under its reader outline holds only the casters that its readers sample. The thumbnails show
+    // the whole map, so every cascade draws again, with the outline off.
+    if (show && !m_ShowThumbnails)
+    {
+        for (const auto& [viewId, fit] : m_ViewFits)
+            m_CascadeShadowCache.InvalidateView(static_cast<uint32_t>(viewId));
+    }
+    m_ShowThumbnails = show;
+}
+
+namespace
+{
+
+// Returns true when the slice overlaps sceneBoundsRel in both world space and 3D light space.
+bool SliceOverlapsSceneBounds(const Matrix4x4& lightRot,
+                              const Vector3 cornersRel[8],
+                              const ShadowMapRenderFeature::SceneBoundsRel* sceneBoundsRel)
+{
+    if (sceneBoundsRel == nullptr ||
+        sceneBoundsRel->Min.x > sceneBoundsRel->Max.x ||
+        sceneBoundsRel->Min.y > sceneBoundsRel->Max.y ||
+        sceneBoundsRel->Min.z > sceneBoundsRel->Max.z)
+    {
+        return false;
+    }
+
+    Vector3 sliceMinWorld = cornersRel[0];
+    Vector3 sliceMaxWorld = cornersRel[0];
+    for (int cornerIndex = 1; cornerIndex < 8; ++cornerIndex)
+    {
+        const Vector3& corner = cornersRel[cornerIndex];
+        sliceMinWorld.x = std::min(sliceMinWorld.x, corner.x);
+        sliceMinWorld.y = std::min(sliceMinWorld.y, corner.y);
+        sliceMinWorld.z = std::min(sliceMinWorld.z, corner.z);
+        sliceMaxWorld.x = std::max(sliceMaxWorld.x, corner.x);
+        sliceMaxWorld.y = std::max(sliceMaxWorld.y, corner.y);
+        sliceMaxWorld.z = std::max(sliceMaxWorld.z, corner.z);
+    }
+    if (!ShadowMapRenderFeature::AABBsIntersect(sliceMinWorld, sliceMaxWorld, sceneBoundsRel->Min,
+                                                sceneBoundsRel->Max))
+    {
+        return false;
+    }
+
+    Vector3 sliceMinLS{std::numeric_limits<float>::max(), std::numeric_limits<float>::max(),
+                       std::numeric_limits<float>::max()};
+    Vector3 sliceMaxLS{std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest(),
+                       std::numeric_limits<float>::lowest()};
+    Vector3 sceneMinLS = sliceMinLS;
+    Vector3 sceneMaxLS = sliceMaxLS;
+    for (int cornerIndex = 0; cornerIndex < 8; ++cornerIndex)
+    {
+        const Vector3& sliceCorner = cornersRel[cornerIndex];
+        const Vector4 sliceLS = lightRot.Transform(Vector4{sliceCorner.x, sliceCorner.y, sliceCorner.z, 1.0f});
+        sliceMinLS.x = std::min(sliceMinLS.x, sliceLS.x);
+        sliceMaxLS.x = std::max(sliceMaxLS.x, sliceLS.x);
+        sliceMinLS.y = std::min(sliceMinLS.y, sliceLS.y);
+        sliceMaxLS.y = std::max(sliceMaxLS.y, sliceLS.y);
+        sliceMinLS.z = std::min(sliceMinLS.z, sliceLS.z);
+        sliceMaxLS.z = std::max(sliceMaxLS.z, sliceLS.z);
+
+        const Vector3 sceneCorner{
+            (cornerIndex & 1) ? sceneBoundsRel->Max.x : sceneBoundsRel->Min.x,
+            (cornerIndex & 2) ? sceneBoundsRel->Max.y : sceneBoundsRel->Min.y,
+            (cornerIndex & 4) ? sceneBoundsRel->Max.z : sceneBoundsRel->Min.z};
+        const Vector4 sceneLS = lightRot.Transform(Vector4{sceneCorner.x, sceneCorner.y, sceneCorner.z, 1.0f});
+        sceneMinLS.x = std::min(sceneMinLS.x, sceneLS.x);
+        sceneMaxLS.x = std::max(sceneMaxLS.x, sceneLS.x);
+        sceneMinLS.y = std::min(sceneMinLS.y, sceneLS.y);
+        sceneMaxLS.y = std::max(sceneMaxLS.y, sceneLS.y);
+        sceneMinLS.z = std::min(sceneMinLS.z, sceneLS.z);
+        sceneMaxLS.z = std::max(sceneMaxLS.z, sceneLS.z);
+    }
+
+    // Full 3D light-space overlap keeps upstream-only and downstream-only boxes from clamping slice corners.
+    return ShadowMapRenderFeature::AABBsIntersect(sliceMinLS, sliceMaxLS, sceneMinLS, sceneMaxLS);
+}
+
+} // namespace
+
 void ShadowMapRenderFeature::ComputeClampedLightSpaceSphere(
     const Matrix4x4& lightRot, const Vector3 cornersRel[8], const SceneBoundsRel* sceneBoundsRel,
     float& outRadius, float& outCenterXLS, float& outCenterYLS)
 {
-    const bool clamp = sceneBoundsRel != nullptr &&
-                       sceneBoundsRel->Min.x <= sceneBoundsRel->Max.x &&
-                       sceneBoundsRel->Min.y <= sceneBoundsRel->Max.y &&
-                       sceneBoundsRel->Min.z <= sceneBoundsRel->Max.z;
+    const bool clamp = SliceOverlapsSceneBounds(lightRot, cornersRel, sceneBoundsRel);
 
     Vector3 ls[8];
     Vector3 centre{0.0f, 0.0f, 0.0f};
@@ -2282,6 +2862,11 @@ void ShadowMapRenderFeature::ComputeClampedLightSpaceSphere(
         const float dz = p.z - centre.z;
         r2 = std::max(r2, dx * dx + dy * dy + dz * dz);
     }
+    if (clamp && r2 <= 0.0f)
+    {
+        ComputeClampedLightSpaceSphere(lightRot, cornersRel, nullptr, outRadius, outCenterXLS, outCenterYLS);
+        return;
+    }
     outRadius = std::sqrt(r2);
     outCenterXLS = centre.x;
     outCenterYLS = centre.y;
@@ -2291,12 +2876,8 @@ void ShadowMapRenderFeature::ComputeClampedLightSpaceBounds(
     const Matrix4x4& lightRot, const Vector3 cornersRel[8], const SceneBoundsRel* sceneBoundsRel,
     Vector3& outMinLS, Vector3& outMaxLS)
 {
-    // A degenerate scene box would clamp every corner onto a point, so treat it
-    // as "no bounds" rather than over-tightening. Never under-covers.
-    const bool clamp = sceneBoundsRel != nullptr &&
-                       sceneBoundsRel->Min.x <= sceneBoundsRel->Max.x &&
-                       sceneBoundsRel->Min.y <= sceneBoundsRel->Max.y &&
-                       sceneBoundsRel->Min.z <= sceneBoundsRel->Max.z;
+    // A degenerate or disjoint scene box skips clamping so empty slices never snap onto distant casters.
+    const bool clamp = SliceOverlapsSceneBounds(lightRot, cornersRel, sceneBoundsRel);
 
     outMinLS = Vector3{std::numeric_limits<float>::max(), std::numeric_limits<float>::max(),
                        std::numeric_limits<float>::max()};
@@ -2321,26 +2902,41 @@ void ShadowMapRenderFeature::ComputeClampedLightSpaceBounds(
         outMinLS.y = std::min(outMinLS.y, ls.y); outMaxLS.y = std::max(outMaxLS.y, ls.y);
         outMinLS.z = std::min(outMinLS.z, ls.z); outMaxLS.z = std::max(outMaxLS.z, ls.z);
     }
+    if (clamp && std::max(outMaxLS.x - outMinLS.x, outMaxLS.y - outMinLS.y) <= 0.0f)
+        ComputeClampedLightSpaceBounds(lightRot, cornersRel, nullptr, outMinLS, outMaxLS);
+}
+
+bool ShadowMapRenderFeature::IsCascadeCullSkipped(Rendering::ViewId viewId,
+                                                  uint32_t cascadeIndex) const
+{
+    if (cascadeIndex >= kMaxShadowCascades)
+        return false;
+    const uint8_t* mask = m_SkippedCullCascadeMaskByView.Find(viewId);
+    return mask != nullptr && ((*mask & static_cast<uint8_t>(1u << cascadeIndex)) != 0u);
+}
+
+bool ShadowMapRenderFeature::ShouldSkipCachedCascadeCull(
+    const CascadeShadowCache& cache, Rendering::ViewId viewId, uint32_t cascadeIndex,
+    const CascadeRenderInputs& depthIn, DepthUnderDrawKind pendingUnderDraw,
+    bool cacheEnabled, bool verifyStaticLayers, bool hasRecentPhysical,
+    bool hasTransmissiveCasters)
+{
+    if (!cacheEnabled || verifyStaticLayers || !hasRecentPhysical || hasTransmissiveCasters ||
+        cascadeIndex >= kMaxShadowCascades)
+        return false;
+    return cache.PeekCause(viewId, CascadeShadowCache::kDepthSlotBase + cascadeIndex, depthIn,
+                           pendingUnderDraw) == CascadeCacheDirtyCause::Cached;
 }
 
 void ShadowMapRenderFeature::OnScheduleCulling(const FeatureCullingContext& ctx)
 {
+    m_SkippedCullCascadeMaskByView.Clear();
     if (ctx.CullingPipeline == nullptr || ctx.Views == nullptr || ctx.Cameras == nullptr)
         return;
+    const bool forceCullThisFrame = m_RequireCullNextFrame;
+    m_RequireCullNextFrame = false;
 
-    // Snapshot the scene's world-space AABB once per frame. Cascades whose
-    // light-space frustum doesn't overlap any live geometry are represented
-    // by degenerate frustum planes so every sphere test fails and the
-    // slice ends up all-zero — equivalent to the old "skip this dispatch"
-    // path but inside the fused cascade-group dispatch.
-    Mathematics::Vector3 sceneMin{}, sceneMax{};
-    const bool hasSceneBounds =
-        ctx.Scene != nullptr && ctx.Scene->GetInstancesWorldBounds(sceneMin, sceneMax);
-
-    // Caster-set reduction (default ON; GE_SHADOW_CASTER_REDUCTION=0 is the
-    // kill switch). Read once so the branch is stable for the process lifetime;
-    // the =0 lane leaves the planes verbatim.
-    const bool casterReduction = IsCasterReductionEnabled();
+    const bool outlineCulls = CasterOutlineCulls();
 
     auto findCamera = [ctx](Rendering::CameraId id) -> const Rendering::CameraInfo*
     {
@@ -2402,37 +2998,61 @@ void ShadowMapRenderFeature::OnScheduleCulling(const FeatureCullingContext& ctx)
         constexpr float kDegenerateW = -1.0e38f;
         const Mathematics::Vector4 kDegeneratePlane{1.0f, 0.0f, 0.0f, kDegenerateW};
 
+        const bool cacheEnabled = IsStaticShadowCacheEnabled();
+        const uint32_t shadowResolution = GetConfig().Resolution;
+        uint64_t adoptedPhysical = 0u;
+        bool hasRecentPhysical = false;
+        bool hasTransmissiveCasters = false;
+        bool hasContributorCommands = false;
+        if (ctx.Services != nullptr && m_Initialized && cacheEnabled && !m_VerifyStaticCasterLayers &&
+            !forceCullThisFrame && ctx.Frame != nullptr)
+        {
+            if (const auto adoptedIt = m_ShadowMapByView.find(view.id);
+                adoptedIt != m_ShadowMapByView.end() && adoptedIt->second.Physical.IsValid() &&
+                adoptedIt->second.Resolution == shadowResolution &&
+                adoptedIt->second.AdoptedFor.Frame == ctx.Frame &&
+                ctx.Frame->FrameIndex() >= adoptedIt->second.AdoptedFor.FrameIndex &&
+                (ctx.Frame->FrameIndex() - adoptedIt->second.AdoptedFor.FrameIndex) <= 1u)
+            {
+                adoptedPhysical = static_cast<uint64_t>(adoptedIt->second.Physical);
+                hasRecentPhysical = true;
+            }
+            hasTransmissiveCasters = ctx.Services->HasTransmissiveCasterInView(view.id);
+            hasContributorCommands = ctx.Services->HasDepthCommands(view.id, DepthPassType::ShadowCascade);
+        }
+
+        uint8_t skippedCachedMask = 0u;
         bool anyLiveCascade = false;
         for (uint32_t c = 0; c < group.cascadeCount; ++c)
         {
             bool cascadeLive = true;
-            if (hasSceneBounds)
+
+            if (hasRecentPhysical && !hasTransmissiveCasters && ctx.Services != nullptr)
             {
-                Mathematics::Vector3 cascadeMin{}, cascadeMax{};
-                ComputeCascadeWorldAABB(frameData->LightVP[c], cascadeMin, cascadeMax);
-                cascadeLive = AABBsIntersect(sceneMin, sceneMax, cascadeMin, cascadeMax);
+                const uint32_t slot = CascadeShadowCache::kDepthSlotBase + c;
+                const CascadeRenderInputs depthIn = BuildCascadeCacheInputs(
+                    *ctx.Services, view.id, *frameData, c, adoptedPhysical, shadowResolution,
+                    hasContributorCommands, m_FitFreezeEnabled, outlineCulls, m_CascadeShadowCache, slot);
+                const DepthUnderDrawKind pendingUnderDraw = ctx.Services->DepthUnderDraw().Peek(
+                    static_cast<uint32_t>(view.id), static_cast<uint8_t>(DepthPassType::ShadowCascade), c);
+                if (ShouldSkipCachedCascadeCull(m_CascadeShadowCache, view.id, c, depthIn, pendingUnderDraw,
+                                                cacheEnabled, m_VerifyStaticCasterLayers, hasRecentPhysical,
+                                                hasTransmissiveCasters))
+                {
+                    cascadeLive = false;
+                    skippedCachedMask |= static_cast<uint8_t>(1u << c);
+                }
             }
 
             group.lightVP[c] = frameData->LightVPRel[c];
 
             if (cascadeLive)
             {
+                // The casters inside the cascade's reader outline, or inside its caster footprint
+                // (CascadeFrameData::CasterFootprint): both are in light NDC, so they apply to LightVPRel as it is.
+                // Far (plane 5) is the fit's own.
                 Mathematics::Vector4 planes[6]{};
-                BuildCascadeCasterCullPlanes(frameData->LightVPRel[c], planes);
-
-                // Tighten the four side planes to the cascade's caster footprint
-                // (CascadeFrameData::CasterFootprint): the receivers it was fitted
-                // to hold, in light NDC, so it applies to LightVPRel as it is. Far
-                // (plane 5) is the fit's own; near (plane 4) was retired above. The
-                // slack covers the footprint drift the fit freeze allows.
-                if (casterReduction && frameData->CasterFootprintApplies[c])
-                {
-                    const float freezeDrift =
-                        m_FitFreezeEnabled ? kFreezeFootprintDriftFraction * frameData->OrthoHalfExtent[c]
-                                           : 0.0f;
-                    TightenCascadeSidePlanes(frameData->LightVPRel[c], frameData->CasterFootprint[c],
-                                             frameData->OrthoHalfExtent[c], freezeDrift, planes);
-                }
+                ComposeScheduledCasterCullPlanes(*frameData, c, outlineCulls, m_FitFreezeEnabled, planes);
 
                 for (int p = 0; p < 6; ++p)
                     group.frustumPlanes[c][p] = planes[p];
@@ -2445,8 +3065,10 @@ void ShadowMapRenderFeature::OnScheduleCulling(const FeatureCullingContext& ctx)
             }
         }
 
-        // If EVERY cascade is empty, skip the group entirely — there is no
-        // slice the bucketer / depth pass could meaningfully consume.
+        if (skippedCachedMask != 0u)
+            m_SkippedCullCascadeMaskByView.GetOrInsert(view.id) = skippedCachedMask;
+
+        // If every cascade is Cached, skip the group dispatch entirely.
         if (!anyLiveCascade)
             continue;
 

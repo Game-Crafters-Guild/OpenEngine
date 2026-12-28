@@ -16,7 +16,9 @@
 #include "Editor/Assets/EditorAssetActions.h"
 #include "Editor/Registries/EditorMenuRegistry.h"
 #include "Editor/Vcs/EditorVcsProviderRegistry.h"
+#include "Editor/Vcs/VcsRemoteOperationRunner.h"
 #include "VCSIntegration/IVCSIntegration.h"
+#include "VCSIntegration/VCSPathKey.h"
 #include "Editor/Settings/SettingsStore.h"
 #include "Editor/Shortcuts/EditorShortcuts.h"
 #include "Panels/SettingsPanel.h"
@@ -25,7 +27,10 @@
 #include "UI/EditorTags.h"
 #include "UI/EditorIcons.h"
 
+#include <atomic>
 #include <string>
+#include <string_view>
+#include <utility>
 
 namespace GameEngine
 {
@@ -107,53 +112,32 @@ void AppendProviderMenuItems(ContextMenuBuilder& builder,
     }
 }
 
-
-static bool TryMakeAssetRelativePath(const std::filesystem::path& absPath,
-                                     std::filesystem::path& outRel)
+void DispatchVcsUpdate()
 {
-    outRel.clear();
-    if (absPath.empty())
-        return false;
+    Editor::EditorVcsProviderDescriptor provider;
+    if (!Editor::EditorVcsProviderRegistry::Get().TryGetActiveProvider(provider) ||
+        !provider.Integration().IsRepository())
+        return;
 
-    auto& eng = EngineCore::GetInstance();
-    auto& am = eng.GetAssetManager();
-
-    std::error_code ec;
-    const std::filesystem::path absNorm = std::filesystem::weakly_canonical(absPath, ec).lexically_normal();
-    if (ec)
-        return false;
-
-    auto tryRoot = [&](const std::filesystem::path& rootAbs) -> bool
-    {
-        ec.clear();
-        const std::filesystem::path rootNorm = std::filesystem::weakly_canonical(rootAbs, ec).lexically_normal();
-        if (ec || rootNorm.empty())
-            return false;
-        // path is under root?
-        const auto rel = absNorm.lexically_relative(rootNorm);
-        const std::string relStr = rel.generic_string();
-        if (rel.empty() || relStr.rfind("..", 0) == 0)
-            return false;
-        outRel = rel.lexically_normal();
-        return !outRel.empty();
-    };
-
-    if (tryRoot(am.GetAssetRoot()))
-        return true;
-    for (const auto& source : am.GetRegisteredSources())
-    {
-        if (tryRoot(source.Root))
-            return true;
-    }
-    return false;
+    const std::string actionLabel =
+        provider.UpdateActionLabel.empty() ? std::string("Update") : provider.UpdateActionLabel;
+    Editor::VcsRemoteOperationRequest request;
+    request.ProviderName = provider.DisplayName;
+    request.ActionLabel = actionLabel;
+    request.ProgressLabel = Editor::VcsProgressLabelForAction(actionLabel);
+    request.FallbackFailureMessage = provider.DisplayName + ": " + actionLabel +
+                                     " failed. Check the remote connection and repository status, then try again.";
+    IVCSIntegration* const vcs = &provider.Integration();
+    request.Execute = [vcs](const std::atomic<bool>& cancelFlag) { return vcs->Update(cancelFlag); };
+    (void)Editor::RunVcsRemoteOperation(std::move(request));
 }
 
 static void SetActiveRenderPipelineFromAbsolutePath(const std::filesystem::path& absPath)
 {
-    std::filesystem::path rel;
-    if (!TryMakeAssetRelativePath(absPath, rel))
+    const std::string rel = EngineCore::GetInstance().GetAssetManager().GetRegistry().GetPathInSource(absPath);
+    if (rel.empty())
     {
-        Logger::Log::Warning("RenderPipeline: could not resolve asset-relative path for '{}'", absPath.string());
+        Logger::Log::Warning("RenderPipeline: could not resolve asset-relative path for '{}'", PathToUtf8(absPath));
         return;
     }
 
@@ -169,15 +153,15 @@ static void SetActiveRenderPipelineFromAbsolutePath(const std::filesystem::path&
     auto& r = root["rendering"];
     if (!r.is_object())
         r = nlohmann::json::object();
-    r["activeRenderPipeline"] = rel.generic_string();
+    r["activeRenderPipeline"] = rel;
     (void)store.Save(&err);
 
     if (auto* rs = EngineCore::GetInstance().GetRenderServices())
     {
-        rs->Spine().SetActiveRenderPipelinePath(rel);
+        rs->Spine().SetActiveRenderPipelinePath(PathFromUtf8(rel));
     }
 
-    SettingsPanel::NotifyActivePipelineChanged(rel.generic_string());
+    SettingsPanel::NotifyActivePipelineChanged(rel);
 }
 } // namespace
 
@@ -467,7 +451,7 @@ void EditorContextMenu::EnsureMenu()
                                               m.guid.ToString(),
                                               AssetTypeToString(m.type),
                                               m.dependentCount,
-                                              m.lastKnownPath.string());
+                                              PathToUtf8(m.lastKnownPath));
                         }
                     }
                 }
@@ -516,11 +500,19 @@ void EditorContextMenu::EnsureMenu()
             {
                 try
                 {
-                    auto* vcs = Editor::EditorVcsProviderRegistry::Get().ActiveIntegration();
-                    if (vcs && vcs->IsRepository())
+                    Editor::EditorVcsProviderDescriptor provider;
+                    if (Editor::EditorVcsProviderRegistry::Get().TryGetActiveProvider(provider) &&
+                        provider.Integration().IsRepository())
                     {
-                        vcs->Add(path);
-                        Logger::Log::Info("VCS: Added {}", path.string());
+                        IVCSIntegration& vcs = provider.Integration();
+                        // The provider warns for a path outside the repository; a second warning would repeat it.
+                        if (vcs.Add(path))
+                            Logger::Log::Info("VCS: Added {}", PathToUtf8(path));
+                        else if (VCS::ResolveRepositoryPath(path, vcs.GetRepositoryRoot()).Refusal ==
+                                 VCS::RepositoryPathRefusal::None)
+                            Logger::Log::Warning("{}: Add failed for {}. Check that the file is not ignored, then try "
+                                                 "again.",
+                                                 provider.DisplayName, PathToUtf8(path));
                     }
                 }
                 catch (...)
@@ -539,11 +531,19 @@ void EditorContextMenu::EnsureMenu()
                     // Fallback: directly revert without undo support
                     try
                     {
-                        auto* vcs = Editor::EditorVcsProviderRegistry::Get().ActiveIntegration();
-                        if (vcs && vcs->IsRepository())
+                        Editor::EditorVcsProviderDescriptor provider;
+                        if (Editor::EditorVcsProviderRegistry::Get().TryGetActiveProvider(provider) &&
+                            provider.Integration().IsRepository())
                         {
-                            vcs->Revert(path);
-                            Logger::Log::Info("VCS: Reverted {}", path.string());
+                            IVCSIntegration& vcs = provider.Integration();
+                            // The provider warns for a path outside the repository; a second warning would repeat it.
+                            if (vcs.Revert(path))
+                                Logger::Log::Info("VCS: Reverted {}", PathToUtf8(path));
+                            else if (VCS::ResolveRepositoryPath(path, vcs.GetRepositoryRoot()).Refusal ==
+                                     VCS::RepositoryPathRefusal::None)
+                                Logger::Log::Warning("{}: Revert failed for {}. Check that the file is tracked and "
+                                                     "that the version control tool runs.",
+                                                     provider.DisplayName, PathToUtf8(path));
                         }
                     }
                     catch (...)
@@ -570,16 +570,7 @@ void EditorContextMenu::EnsureMenu()
             {
                 try
                 {
-                    Editor::EditorVcsProviderDescriptor provider;
-                    if (Editor::EditorVcsProviderRegistry::Get().TryGetActiveProvider(provider) &&
-                        provider.Integration().IsRepository())
-                    {
-                        provider.Integration().Update();
-                        Logger::Log::Info("{}: {} completed", provider.DisplayName,
-                                          provider.UpdateActionLabel.empty()
-                                              ? std::string("Update")
-                                              : provider.UpdateActionLabel);
-                    }
+                    DispatchVcsUpdate();
                 }
                 catch (...)
                 {
@@ -657,6 +648,9 @@ void EditorContextMenu::EnsureMenu()
 	            }
 	            // Items other modules registered for folders.
 	            if (m_IsDirectory && m_OnRunDirectoryItem && m_OnRunDirectoryItem(cmd, path))
+	                break;
+	            // Items other modules registered for files.
+	            if (!m_IsDirectory && m_OnRunAssetItem && m_OnRunAssetItem(cmd, SelectedFiles()))
 	                break;
 	            // Script-driven context menu items (Editor-managed snapshot)
 	            {
@@ -813,6 +807,14 @@ void EditorContextMenu::ShowAssetMenu(const std::filesystem::path& assetPath,
         }
 
         AppendProviderMenuItems(builder, activeProvider, isDirectory);
+    }
+
+    // Items other modules register for the selected files.
+    if (!isDirectory)
+    {
+        const std::vector<std::filesystem::path> files = SelectedFiles();
+        for (const Editor::EditorAssetMenuItemSnapshot& item : Editor::EditorMenuRegistry::Get().AssetMenuSnapshot(files))
+            builder.AddItem(item.Path, item.CommandId, MenuItemFlag_None, item.Priority, item.Icon);
     }
 
     // Append script items targeting Assets item context menu
@@ -1066,7 +1068,7 @@ void EditorContextMenu::ShowInFileManager(const std::filesystem::path& path)
             resolvedPath = std::filesystem::absolute(path, ec);
             if (ec)
             {
-                Logger::Log::Warning("Editor: Failed to resolve path '{}': {}", path.string(), ec.message());
+                Logger::Log::Warning("Editor: Failed to resolve path '{}': {}", PathToUtf8(path), ec.message());
                 return;
             }
         }
@@ -1079,7 +1081,7 @@ void EditorContextMenu::ShowInFileManager(const std::filesystem::path& path)
     if (!std::filesystem::exists(resolvedPath, ec))
     {
         Logger::Log::Warning("Editor: Path does not exist: {} (original: {})", 
-                            resolvedPath.string(), path.string());
+                            PathToUtf8(resolvedPath), PathToUtf8(path));
         return;
     }
 
@@ -1087,13 +1089,13 @@ void EditorContextMenu::ShowInFileManager(const std::filesystem::path& path)
     const bool success = Platform::ShowInFileManager(resolvedPath);
     if (!success)
     {
-        Logger::Log::Warning("Editor: Platform::ShowInFileManager failed for: {}", resolvedPath.string());
+        Logger::Log::Warning("Editor: Platform::ShowInFileManager failed for: {}", PathToUtf8(resolvedPath));
     }
 }
 
 void EditorContextMenu::CopyPathToClipboard(const std::filesystem::path& path)
 {
-    std::string utf8 = path.string();
+    std::string utf8 = PathToNativeUtf8(path);
     if (utf8.empty())
     {
         return;
@@ -1142,6 +1144,16 @@ void EditorContextMenu::SetOnRunDirectoryItem(std::function<bool(uint32_t, const
     m_OnRunDirectoryItem = std::move(callback);
 }
 
+void EditorContextMenu::SetOnRunAssetItem(std::function<bool(uint32_t, std::span<const std::filesystem::path>)> callback)
+{
+    m_OnRunAssetItem = std::move(callback);
+}
+
+std::vector<std::filesystem::path> EditorContextMenu::SelectedFiles() const
+{
+    return m_PathsForBookmarks.empty() ? std::vector<std::filesystem::path>{m_AssetPath} : m_PathsForBookmarks;
+}
+
 void EditorContextMenu::ShowSmartFolderMenu(float x, float y,
                                              const std::function<void(SmartFolderAction)>& onAction)
 {
@@ -1188,11 +1200,13 @@ void EditorContextMenu::ShowPhantomAssetMenu(const std::filesystem::path& displa
     m_Menu->Clear();
 
     ContextMenuBuilder builder;
-    const std::string label = std::string("Missing: ") + displayPath.filename().string();
+    const std::string label = std::string("Missing: ") + PathToUtf8(displayPath.filename());
     builder.AddItem(label, 0, MenuItemFlag_Disabled, -100, EditorIcons::kInfo)
-        .AddItem("---", 0)
-        .AddItem("Remove reference from scene", kCmdPhantomRemoveFromScene, MenuItemFlag_None, 0, EditorIcons::kTrash)
-        .AddItem("Copy GUID", kCmdPhantomCopyGuid, MenuItemFlag_None, 0, EditorIcons::kCopy);
+        .AddItem("---", 0);
+    if (onRemoveFromScene)
+        builder.AddItem("Remove reference from scene", kCmdPhantomRemoveFromScene, MenuItemFlag_None, 0,
+                        EditorIcons::kTrash);
+    builder.AddItem("Copy GUID", kCmdPhantomCopyGuid, MenuItemFlag_None, 0, EditorIcons::kCopy);
 
     builder.Build(m_Menu.get());
     m_Menu->Show(m_Window, static_cast<int>(x), static_cast<int>(y));

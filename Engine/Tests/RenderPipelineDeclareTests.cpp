@@ -1,4 +1,5 @@
 #include "Core/CpuProfiler.h"
+#include "Core/Time.h"
 #include "ScopedPipelineFrame.h"
 #include "EngineLogCapture.h"
 #include "WorldOnlyPipeline.h"
@@ -6,8 +7,10 @@
 #include "../Modules/Rendering/Tests/ScopedEnvVar.h"
 #include <gtest/gtest.h>
 
+#include "Mathematics/Angle.h"
 #include "Mathematics/Interpolation.h"
 #include "Mathematics/MatrixOps.h"
+#include "Mathematics/Geometry.h"
 #include "Mathematics/WorldPosition.h"
 #include "Mathematics/Vector3F64.h"
 #include "Types/Fnv1a.h"
@@ -16,14 +19,21 @@
 #include "Source/Materials/Shader/SpirvInstructions.h"
 #include "Types/FlatMap.h"
 #include "Types/FlatSet.h"
+#include "Types/StringUtils.h"
 #include "Engine/Rendering/ExposureReadbackFeature.h"
 #include "Engine/Rendering/DDGIProbeFeature.h"
+#include "Engine/Rendering/GITraceSceneService.h"
+#include "Engine/Rendering/GIWorldRadianceCache.h"
+#include "GITraceSceneTestAccess.h"
+#include "GIWorldRadianceCacheTestAccess.h"
+#include "Engine/Rendering/DirectionalShadowProjectSettings.h"
 #include "Engine/Rendering/FogSunLightingResolver.h"
 #include "Engine/Rendering/SceneAccelerationStructureService.h"
 #include "Engine/Rendering/RTShadowMaskService.h"
 #include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/ScreenSpaceShadows/ScreenSpaceShadowPasses.h"
 #include "Engine/Rendering/ShadowMapRenderFeature.h"
+#include "Engine/Rendering/SkyEnvironmentSource.h"
 #include "Engine/Rendering/SkyRenderFeature.h"
 #include "ECSModules/Rendering/Systems/RenderExtractionSystem.h"
 #include "ECS/World.h"
@@ -33,6 +43,7 @@
 #include "Components/Rendering/PostProcessEffects/ShadowSettingsEffect.h"
 #include "ForwardDrainOrder.h"
 #include "RenderServicesDetail.h"
+#include "Rendering/Camera/CameraDerivation.h"
 #include "Rendering/Core/CullingStrategy.h"
 #include "Rendering/Core/GPUCulling.h"
 #include "Rendering/Core/HzbCullingStrategy.h"
@@ -48,6 +59,7 @@
 #include "Engine/Rendering/Pipeline/Nodes/DepthPrepassNode.h"
 #include "Engine/Rendering/Pipeline/Nodes/DepthResolveNode.h"
 #include "Engine/Rendering/Pipeline/Nodes/FullscreenShaderNode.h"
+#include "Engine/Rendering/Pipeline/Nodes/IBLGenNode.h"
 #include "Engine/Rendering/Pipeline/Nodes/HZBBuildNode.h"
 #include "Engine/Rendering/Pipeline/Nodes/FidelityFXDofNode.h"
 #include "Engine/Rendering/Pipeline/Nodes/ScreenSpaceReflectionsNode.h"
@@ -80,6 +92,8 @@
 #include "Rendering/Core/BarrierMapping.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/RenderGraph/RGBarrier.h"
+#include "RayQueryTestDevice.h"
+#include "RayQueryTestHarness.h"
 #include "RGPassQuery.h"
 #include "ScopedScriptingFreeEngine.h"
 #include "SharedHeadlessDevice.h"
@@ -89,6 +103,9 @@
 #include "TestTempDir.h"
 #include "HeldPipelineBuilds.h"
 #include "SceneDrawWarm.h"
+#include "Components/Rendering/WindVolume.h"
+#include "WindECS/Systems/SceneWindSystem.h"
+#include "Engine/Rendering/WindFieldPublisher.h"
 #include "Components/Terrain/TerrainGrass.h"
 #include "ECS/Component/ComponentFieldRegistry.h"
 #include "TerrainECS/TerrainGrass/TerrainGrassAlpha.h"
@@ -96,6 +113,7 @@
 #include "Rendering/Materials/MaterialBuildContext.h"
 #include "Rendering/Materials/MaterialKeywordDerivation.h"
 #include "Noise/FractalNoise.h"
+#include "Noise/Gradient/SimplexNoise2D.h"
 #include "Terrain/Heightfield.h"
 #include "TerrainECS/TerrainUploadNode.h"
 #include "Logger/Logger.h"
@@ -120,7 +138,10 @@
 #include "TerrainGrassRootsReadback.h" // TerrainGrass/Source
 #include "CBTTerrainECS/CBTRenderFeature.h"
 #include "CBTTerrainECS/CBTTerrainMaterial.h"
+#include "Ocean/OceanAnchor.h"
+#include "Ocean/OceanClipSim.h"
 #include "Ocean/OceanPlanarReflection.h"
+#include "Ocean/OceanRenderFeature.h"
 #include "Ocean/Systems/RegisterOceanSystems.h"
 #include "Rendering/Core/DrawProducerRegistry.h"
 #include "Rendering/Core/SamplerManager.h"
@@ -131,6 +152,7 @@
 #include "Mathematics/VectorOps.h"
 #include "Mathematics/HalfFloat.h"
 #include "CBTTerrain/TerrainShadowGrid.h"
+#include "CBTTerrainECS/TerrainShadowFieldLit.h"
 #include "CBTTerrainECS/Systems/RegisterCBTSystems.h"
 #include "Components/Terrain/Terrain.h"
 #include "Terrain/TerrainTypes.h"
@@ -139,6 +161,7 @@
 #include "Engine/Rendering/Pipeline/Nodes/TemporalAANode.h"
 #include "SssrShaderSource.h"
 #include "Engine/Rendering/Pipeline/Nodes/TemporalFxaaNode.h"
+#include "Engine/Rendering/Pipeline/Nodes/TransmissivePassNode.h"
 #include "Engine/Rendering/Pipeline/Nodes/SmaaNode.h"
 #include "Engine/Rendering/Pipeline/Nodes/ViewParamsUploadNode.h"
 #include "Engine/Rendering/Pipeline/Nodes/WorldRenderNode.h"
@@ -148,7 +171,6 @@
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/WorldDrawTypes.h"
 #include "Engine/Rendering/Material.h"
-#include "Engine/Rendering/MeshPoolGroupPlan.h"
 #include "Engine/Rendering/ViewReadbackUtils.h"
 #include "Assets/RenderPipelineAsset.h"
 #include "Assets/ModelAsset.h" // Mesh/Vertex — the tint-activation test registers a resident mesh
@@ -187,6 +209,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
@@ -242,7 +265,8 @@ TextureDesc DepthTargetDesc(uint32_t samples = 1)
 {
     TextureDesc d = ColorTargetDesc(samples);
     d.format = static_cast<uint32_t>(TextureFormat::D32_FLOAT);
-    d.usage = static_cast<uint32_t>(TextureUsage::DepthStencil | TextureUsage::ShaderResource);
+    d.usage = static_cast<uint32_t>(TextureUsage::DepthStencil | TextureUsage::ShaderResource |
+                                    TextureUsage::TransferSrc); // the occlusion pyramid copies the view depth
     return d;
 }
 
@@ -637,9 +661,9 @@ class LateDepthProbeNode final : public IRenderPipelineNode
 // them is not on the list.
 bool IsOccluderDepthReader(const PrepassOrderDecl& decl, const std::string& pass)
 {
-    static constexpr const char* kGtaoPasses[] = {"GTAOPrepare",   "GTAODepthMip1", "GTAODepthMip2", "GTAODepthMip3",
-                                                  "GTAODepthMip4", "GTAODepthMip5", "GTAO",          "GTAOBlur",
-                                                  "GTAOTemporal",  "GTAOUpsample"};
+    static constexpr const char* kGtaoPasses[] = {"GTAOPrepare",  "GTAODepthMip1", "GTAODepthMip2",
+                                                  "GTAODepthMip3", "GTAODepthMip4", "GTAO",
+                                                  "GTAOBlur",     "GTAOTemporal",  "GTAOUpsample"};
     for (const char* gtao : kGtaoPasses)
         if (pass == decl.AmbientOcclusionPassPrefix + gtao)
             return true;
@@ -949,10 +973,19 @@ TEST(RenderPipelineDeclareTests, AWarmFrameFindsAndPublishesNamesWithoutAllocati
         RenderGraph::RGTexture color = frame.ImportPersistentTexture("LN.Color", ColorTargetDesc());
         RenderGraph::RGTexture depth = frame.ImportPersistentTexture("LN.Depth", DepthTargetDesc());
         LongNameProbeNode::s_Published = frame.ImportPersistentTexture("LN.Published", ColorTargetDesc());
-        const std::vector<ViewTargetsRG> targets = {ViewTargetsRG{7u, color, depth, {}}};
-        const std::vector<Rendering::ViewDesc> views = {MakeViewDesc(7u, 1u)};
+        const auto msaaColor = frame.ImportPersistentTexture("LN.MsaaColor", SampledMsaaColorDesc());
+        const auto msaaDepth = frame.ImportPersistentTexture("LN.MsaaDepth", DepthTargetDesc(4));
+        const auto resolve = frame.ImportPersistentTexture("LN.Resolve", ColorTargetDesc());
+        PostProcessSettings settings{};
+        settings.BloomIntensity = 1.0f;
+        rs.SetWorldPostProcessSettings(1u, settings);
+        auto bloomView = MakeViewDesc(8u, 1u);
+        bloomView.worldId = 1u;
+        const std::vector<ViewTargetsRG> targets = {{7u, color, depth, {}}, {8u, msaaColor, msaaDepth, resolve}};
+        const std::vector<Rendering::ViewDesc> views = {MakeViewDesc(7u, 1u), bloomView};
 
         instance.Declare(frame, targets, views); // the first frame builds the nodes and the table
+        ASSERT_TRUE(frame.FindTexture("Pipeline.View8.BloomSampleDelta").IsValid());
 
         const Memory::AllocationCountScope declare(Memory::CountWindow::ThisThread);
         instance.Declare(frame, targets, views);
@@ -1616,8 +1649,10 @@ RenderGraph::RGTexture ViewColorReaderNode::s_Resolved{};
 
 // Declares a pipeline of one running fullscreen stage that copies the probe's texture into View.Color, for
 // four frames. Returns the memory requests of each frame's Declare. Each frame checks that the stage ran:
-// View.Color then names the stage's output, not its input (a stitched stage asks no memory).
-std::vector<uint64_t> CountRunningStageDeclares(const char* stageType, const std::string& stageJson)
+// View.Color then names the stage's output, not its input (a stitched stage asks no memory). `resources` are
+// the blueprint's resources, such as a buffer the stage binds.
+std::vector<uint64_t> CountRunningStageDeclares(const char* stageType, const std::string& stageJson,
+                                                const std::vector<RenderPipelineBlueprint::Resource>& resources = {})
 {
     std::vector<uint64_t> requests;
     auto* device = SharedHeadlessDevice();
@@ -1650,6 +1685,7 @@ std::vector<uint64_t> CountRunningStageDeclares(const char* stageType, const std
     RenderPipelineBlueprint::Pass reader = MakePass("Reader");
     reader.type = "ViewColorReader";
     bp.passes.push_back(reader);
+    bp.resources = resources;
     RenderPipelineInstance instance(rs, registry);
     instance.SetBlueprint(bp);
 
@@ -1723,6 +1759,28 @@ TEST(RenderPipelineDeclareTests, ATemporalStageDeclaresItsHistoryWithoutAllocati
         EXPECT_EQ(requests[frameIndex], 0u) << "frame " << frameIndex << ": a warm Declare";
 }
 
+// A running fullscreen stage of the common shape (an input, a buffer and a push constant) asks no memory from the
+// second frame on: its per-declare binding lists hold the engine's largest nodes inline, and its execute closure
+// lives in the frame's arena.
+TEST(RenderPipelineDeclareTests, AWarmFullscreenStageWithABufferAndAPushConstantDeclaresWithoutAllocating)
+{
+    if (!SharedHeadlessDevice())
+        GTEST_SKIP() << "No Vulkan device available";
+    const std::string json = std::string(R"({"id":"Copy","type":"FullscreenShader","inputs":{"uTex":")") +
+                             LongNameProbeNode::kTexture + R"("},)"
+                             R"("buffers":{"uABufferBindingLongerThanAnyInlineString":"StageParams"},)"
+                             R"("pushConstants":{"aPushConstantLongerThanAnyInlineString":1.5},)"
+                             R"("output":"View.Color","shaderPkg":"Shaders/copy.shaderpkg"})";
+    const std::vector<uint64_t> requests = CountRunningStageDeclares(
+        "FullscreenShader", json,
+        {{"StageParams", R"({"kind":"buffer","scope":"perView","size":{"bytes":16},"usage":["storage"]})"}});
+    ASSERT_EQ(requests.size(), 4u);
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    for (size_t frameIndex = 1; frameIndex < requests.size(); ++frameIndex)
+        EXPECT_EQ(requests[frameIndex], 0u) << "frame " << frameIndex << ": a warm Declare";
+}
+
 // This executable's hook counts a request that this executable makes on this thread. Requests that
 // Engine.dll makes are counted only where Memory::Testing::kEngineAllocationsCounted is true.
 TEST(RenderPipelineDeclareTests, TheAllocationCounterSeesARequestOnThisThread)
@@ -1742,7 +1800,7 @@ TEST(RenderPipelineDeclareTests, APausedViewFromBootRequestsTheNodePipelinesOfIt
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
     // The shared device keeps the pipelines of earlier tests. This test counts its own builds.
-    device->GetMutablePipelineCache().Clear();
+    device->GetMutablePipelineCache().ClearConcreteOnly();
     {
         RenderServices rs;
         ASSERT_TRUE(rs.Initialize(device));
@@ -2174,15 +2232,22 @@ class PipelineResourceParseTest : public ::testing::Test
 
     uint32_t TakeParseCount(const char* label)
     {
+        const uint32_t count = TakeScopeCount("RenderPipeline.ParseResource");
+        RecordProperty(label, static_cast<int>(count));
+        return count;
+    }
+
+    // Ends the profiler frame and returns how many times it entered `scope`.
+    static uint32_t TakeScopeCount(std::string_view scope)
+    {
         auto& profiler = Profiling::CpuProfiler::Get();
         profiler.BeginFrame();
         std::vector<std::pair<std::string_view, Profiling::CpuProfiler::Sample>> samples;
         profiler.CopyFrameSamples(samples);
         uint32_t count = 0;
         for (const auto& [name, sample] : samples)
-            if (name == "RenderPipeline.ParseResource")
+            if (name == scope)
                 count += sample.count;
-        RecordProperty(label, static_cast<int>(count));
         return count;
     }
 
@@ -2291,6 +2356,50 @@ TEST_F(PipelineResourceParseTest, ParsesOnceAcrossViewsAndFramesAndInvalidatesOn
         absoluteWidth = 19;
         declare(5, 64);
         EXPECT_EQ(TakeParseCount("readded_frame_parses"), 0u);
+    }
+}
+
+// Each node's declare of a frame, for the frame and for each of its views, is one CPU profiler row named
+// "Declare.<node id>", also after a new blueprint renames the node.
+TEST_F(PipelineResourceParseTest, EachNodesDeclareIsOneProfilerRowNamedByItsId)
+{
+    auto* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        RenderServices services;
+        RenderPipelineNodeRegistry registry;
+        ASSERT_TRUE(registry.Register(
+            "DeclareProbe", [] { return std::make_unique<DeclareProbeNode>(); }, true));
+        RenderPipelineBlueprint blueprint;
+        blueprint.pipelineName = "DeclareScopes";
+        blueprint.passes = {MakePass("first"), MakePass("second")};
+        RenderPipelineInstance instance(services, registry);
+        instance.SetBlueprint(blueprint);
+        FramePools pools(device);
+        auto declare = [&](uint64_t frameIndex)
+        {
+            RenderGraph::RGFrame frame(device, &pools.Persistent, &pools.Transient, &pools.Ring);
+            frame.BeginFrame(frameIndex);
+            const auto color = frame.ImportPersistentTexture("DeclareScopes.Color", ColorTargetDesc());
+            const std::vector<ViewTargetsRG> targets = {ViewTargetsRG{7u, color, {}, {}}};
+            const std::vector<ViewDesc> views{MakeViewDesc(7u, 1u)};
+            std::vector<DeclareProbeNode::Call> calls;
+            DeclareProbeNode::s_Calls = &calls;
+            instance.Declare(frame, targets, views);
+            DeclareProbeNode::s_Calls = nullptr;
+            device->WaitForIdle();
+        };
+        TakeScopeCount({});
+        declare(0);
+        EXPECT_EQ(TakeScopeCount("Declare.first"), 1u);
+        declare(1);
+        EXPECT_EQ(TakeScopeCount("Declare.second"), 1u);
+
+        blueprint.passes = {MakePass("renamed")};
+        instance.SetBlueprint(blueprint);
+        declare(2);
+        EXPECT_EQ(TakeScopeCount("Declare.renamed"), 1u);
     }
 }
 
@@ -3162,13 +3271,17 @@ TEST(RenderPipelineDeclareTests, AMovingShadowsOnlyInstanceIsNotAViewMover)
     const uint32_t drawnIndex = rs.GetGPUScene()->AddInstance(drawn);
 
     rs.BeginWorldDrawFrame();
-    rs.AddFrameMover(proxyIndex, MeshGPUHandle{}, 0u, RenderServices::kNoPreviousSkinPalette);
+    const RenderServices::FrameMoverRecord proxyMotion[] = {
+        {proxyIndex, MeshGPUHandle{}, 0u, RenderServices::kNoPreviousSkinPalette}};
+    rs.AddFrameMovers(proxyMotion);
     EXPECT_FALSE(Pipeline::ViewMotionVectors::ViewHasMovers(rs, view, kWorld))
         << "the proxy has no pixels to move";
     EXPECT_FALSE(Pipeline::ViewMotionVectors::ViewHasMovers(rs, view, 0u));
     EXPECT_FALSE(Pipeline::ViewMotionVectors::DrawsMover(proxy, 0u, false));
 
-    rs.AddFrameMover(drawnIndex, MeshGPUHandle{}, 0u, RenderServices::kNoPreviousSkinPalette);
+    const RenderServices::FrameMoverRecord drawnMotion[] = {
+        {drawnIndex, MeshGPUHandle{}, 0u, RenderServices::kNoPreviousSkinPalette}};
+    rs.AddFrameMovers(drawnMotion);
     EXPECT_TRUE(Pipeline::ViewMotionVectors::ViewHasMovers(rs, view, kWorld));
 
     rs.Shutdown();
@@ -3407,7 +3520,9 @@ TEST(RenderPipelineDeclareTests, AMovingEditorHiddenInstanceIsAMoverOutsideTheSc
     const uint32_t hiddenIndex = rs.GetGPUScene()->AddInstance(hidden);
 
     rs.BeginWorldDrawFrame();
-    rs.AddFrameMover(hiddenIndex, MeshGPUHandle{}, 0u, RenderServices::kNoPreviousSkinPalette);
+    const RenderServices::FrameMoverRecord hiddenMotion[] = {
+        {hiddenIndex, MeshGPUHandle{}, 0u, RenderServices::kNoPreviousSkinPalette}};
+    rs.AddFrameMovers(hiddenMotion);
     EXPECT_FALSE(Pipeline::ViewMotionVectors::ViewHasMovers(rs, sceneView, 0u))
         << "the Scene View does not draw it";
     EXPECT_TRUE(Pipeline::ViewMotionVectors::ViewHasMovers(rs, gameView, 0u)) << "the Game View draws it";
@@ -3675,11 +3790,13 @@ void DrawSkinnedMoverMotion(const SkinnedMoverMotionCase& mover, MotionVectorTex
             {
                 ASSERT_TRUE(atlas.HasPreviousFrame()) << "frame 1 must see frame 0's palette";
             }
-            const auto palette = current ? TwoBonePalette(0.0f, mover.CurrentBoneOneX)
-                                         : TwoBonePalette(mover.PreviousBoneZeroX, mover.PreviousBoneOneX);
+            const auto bones = current ? TwoBonePalette(0.0f, mover.CurrentBoneOneX)
+                                       : TwoBonePalette(mover.PreviousBoneZeroX, mover.PreviousBoneOneX);
             // The atlas reads contiguous column-major floats, one 4x4 per bone.
             static_assert(sizeof(Matrix4x4) == 16u * sizeof(float));
-            const PaletteAllocation pose = atlas.Upload(palette[0].Data(), 2u);
+            SkinPalette palette;
+            palette.Write().assign(bones[0].Data(), bones[0].Data() + bones.size() * 16u);
+            const PaletteAllocation pose = atlas.Upload(1u, palette, 2u);
             ASSERT_TRUE(pose.valid);
             instance.skinPaletteOffset = pose.OffsetInBones();
             ASSERT_NE(instance.skinPaletteOffset, 0u) << "slot 0 is the identity block: no live palette";
@@ -3690,7 +3807,9 @@ void DrawSkinnedMoverMotion(const SkinnedMoverMotionCase& mover, MotionVectorTex
             rs.Materials().FinalizeFrameBuffers();
             if (rs.GetGPUScene()->IsDirty())
                 rs.GetGPUScene()->FlushGPUBuffers();
-            rs.AddFrameMover(instanceIndex, meshHandle, instance.skinPaletteOffset, previousPaletteOffset);
+            const RenderServices::FrameMoverRecord posed[] = {
+                {instanceIndex, meshHandle, instance.skinPaletteOffset, previousPaletteOffset}};
+            rs.AddFrameMovers(posed);
             previousPaletteOffset = instance.skinPaletteOffset;
 
             const RenderGraph::RGTexture depth = frame.ImportPersistentTexture("SkinnedMoverMotion.Depth", depthDesc);
@@ -4025,6 +4144,53 @@ TEST(RenderPipelineDeclareTests, ViewParamsUploadCarriesTheJitterPhaseOnlyUnderA
         EXPECT_EQ(DeclareAndReadJitterPhase(rs, instance, frame, *device, viewId, frameIndex++), 0.0f) << "AA state dropped";
 
         device->WaitForIdle();
+        rs.Shutdown();
+    }
+}
+
+// ge_mipBiasParams.z is how far a sample lies from the pixel's centre, from the sample count of the view's depth: the
+// relief's depth keeps under every sample's own by it. A single-sampled view uploads exactly 0.
+TEST(RenderPipelineDeclareTests, ViewParamsUploadCarriesTheSampleReachOnlyForAMultisampledDepth)
+{
+    auto* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        RenderServices rs;
+        ASSERT_TRUE(rs.Initialize(device));
+        const ViewId viewId = AllocatePhaseView(rs);
+
+        RenderPipelineNodeRegistry registry;
+        ASSERT_TRUE(registry.Register(
+            "ViewParamsUpload", [] { return std::make_unique<Nodes::ViewParamsUploadNode>(); }, true));
+        RenderPipelineInstance instance(rs, registry);
+        instance.SetBlueprint(ViewParamsUploadBlueprint());
+
+        FramePools pools(device);
+        RenderGraph::RGFrame frame(device, &pools.Persistent, &pools.Transient, &pools.Ring);
+        uint64_t frameIndex = 0;
+        for (const uint32_t samples : {1u, 4u, 1u})
+        {
+            SCOPED_TRACE(samples);
+            frame.BeginFrame(frameIndex++);
+            auto colorDesc = ColorTargetDesc();
+            auto depthDesc = DepthTargetDesc();
+            colorDesc.sampleCount = samples;
+            depthDesc.sampleCount = samples;
+            const std::string suffix = std::to_string(samples);
+            const RenderGraph::RGTexture color = frame.ImportPersistentTexture(("SR.Color" + suffix).c_str(), colorDesc);
+            const RenderGraph::RGTexture depth = frame.ImportPersistentTexture(("SR.Depth" + suffix).c_str(), depthDesc);
+            rs.BeginWorldDrawFrame();
+            const std::vector<ViewTargetsRG> targets = {ViewTargetsRG{viewId, color, depth, {}}};
+            const std::vector<Rendering::ViewDesc> views(rs.Views().GetViews().begin(), rs.Views().GetViews().end());
+            instance.Declare(frame, targets, views);
+            ViewParamsUBO uploaded{};
+            ASSERT_TRUE(ReadBackViewParams(instance, frame, *device, viewId, uploaded));
+            EXPECT_EQ(uploaded.ge_mipBiasParams[2], samples > 1u ? 0.375f : 0.0f);
+            frame.MarkOutput(color);
+            frame.Execute();
+            device->WaitForIdle();
+        }
         rs.Shutdown();
     }
 }
@@ -5629,6 +5795,11 @@ TEST(RenderPipelineDeclareTests, ShadowMapSceneFitCarriesTheRangeAcrossFrames)
     }
 }
 
+namespace
+{
+std::vector<uint8_t> StagedCullingShaderLoader(const char* name);
+} // namespace
+
 // #1014 — the glass-tint cascade activates on transmissive CASTER presence, not on
 // a transmissive material merely being visible to the camera. A non-casting glass
 // instance is dropped by the shadow cull (InstanceInPass in frustum_culling.comp), so a tint
@@ -5644,23 +5815,22 @@ TEST(RenderPipelineDeclareTests, GlassTintDeclaresOnlyForTransmissiveCasters)
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
 
-    // Declares one CSM pipeline frame with a single transmissive submission and
-    // returns how many GlassTint passes the graph scheduled.
-    auto tintPassCountForCaster = [&device](bool transmissiveCastsShadows) -> uint32_t
+    ASSERT_FALSE(StagedCullingShaderLoader("Shaders/frustum_culling.shaderpkg").empty());
+    bool exercisedGpuCascades = false;
+    auto tintPassCountForCaster = [device, &exercisedGpuCascades](bool transmissiveCastsShadows) -> uint32_t
     {
         RenderServices rs;
         EXPECT_TRUE(rs.Initialize(device));
+        Rendering::GPUScene::SetCullingShaderLoader(&StagedCullingShaderLoader);
+        constexpr uint64_t kWorld = 1u;
         const CameraId camId = rs.Views().AllocateCamera("TintCam");
         CameraData cd{};
-        cd.proj[0][0] = 1.0f;
-        cd.proj[1][1] = 1.0f;
-        cd.proj[2][2] = 0.001f;
-        cd.proj[2][3] = 1.0f;
-        cd.proj[3][2] = 0.1f;
+        cd.proj = Mathematics::MakePerspectiveLH_ZO_ReverseZ(1.0472f, 1.0f, 0.1f, 1000.0f);
         cd.view = Mathematics::Matrix4x4::Identity();
-        cd.viewProj = Mathematics::Matrix4x4::Identity();
+        cd.viewProj = cd.proj * cd.view;
         rs.Views().SetCameraData(camId, ::GameEngine::Tests::TestCameraWithEye(cd), kTestCameraRanges);
         const ViewId viewId = rs.Views().AllocateView("TintView", camId);
+        rs.Views().SetViewWorldId(viewId, kWorld);
         rs.Views().SetViewRenderLayerMask(viewId, GameEngine::Rendering::RenderLayerMask::Default());
         Rendering::ViewClearConfig clear{};
         clear.clearColor = true;
@@ -5713,7 +5883,7 @@ TEST(RenderPipelineDeclareTests, GlassTintDeclaresOnlyForTransmissiveCasters)
             p.type = "ShadowMap";
             p.enabled = true;
             p.perView = true;
-            p.passJson = R"({"id":"CSM","type":"ShadowMap","buffer":"ShadowData"})";
+            p.passJson = R"({"id":"CSM","type":"ShadowMap","buffer":"ShadowData","cascades":2})";
             bp.passes.push_back(p);
         }
         {
@@ -5763,7 +5933,7 @@ TEST(RenderPipelineDeclareTests, GlassTintDeclaresOnlyForTransmissiveCasters)
         sun.castsLight = 1;
         sun.directionWS[1] = -1.0f;
         sun.cascadeCount = 2;
-        rs.SubmitLight(0u, sun);
+        rs.SubmitLight(kWorld, sun);
 
         const std::vector<ViewTargetsRG> targets = {ViewTargetsRG{viewId, color, depth, {}}};
         const std::vector<Rendering::ViewDesc> views(rs.Views().GetViews().begin(),
@@ -5798,6 +5968,86 @@ TEST(RenderPipelineDeclareTests, GlassTintDeclaresOnlyForTransmissiveCasters)
             << "depth cascades must declare in both arms; scheduled: " << scheduled;
 
         depHandle.Reset();
+        if (transmissiveCastsShadows && !rs.GetProfile().IsCompat())
+        {
+            // Move the sun with the two-cascade motion budget. The first distant frame
+            // clears each layer. The next has a new fit and the same empty tint.
+            Rendering::GPUInstance row{};
+            row.transform = Mathematics::Matrix4x4::Identity();
+            row.boundingRadius = 1.0f;
+            row.boundingCenter = {4000.0f, 0.0f, 5.0f};
+            row.meshIndex = rs.GetMeshGPURegistry().Find(meshHandle)->gpuMeshIndex;
+            row.materialIndex = glass.GetGpuSceneMaterialIndex();
+            row.flags = Rendering::kInstanceFlagCastsShadows | Rendering::kInstanceFlagDepthMaterialDependent |
+                        (Rendering::PackWorldKey16(kWorld) << 16u);
+            row.renderLayerMask = 1u;
+            rec.instanceIndex = rs.GetGPUScene()->AddInstance(row);
+            // Keep both cascade volumes live while the glass moves outside them.
+            auto other = row;
+            other.boundingCenter.x = 0.0f;
+            other.boundingRadius = 250.0f;
+            other.materialIndex = 2u;
+            const uint32_t otherSlot = rs.GetGPUScene()->AddInstance(other);
+            for (uint32_t tick = 1; tick <= 8; ++tick)
+            {
+                frame.BeginFrame(tick);
+                color = frame.ImportPersistentTexture("Tint.Color", ColorTargetDesc());
+                depth = frame.ImportPersistentTexture("Tint.Depth", DepthTargetDesc());
+                rs.BeginWorldDrawFrame();
+                rs.GetPerFrameWritePool().BeginFrame(tick);
+                // A second, unsubmitted row of the same material can draw even
+                // without the transmission bit. Duplicating a slot cannot cover it.
+                if (tick == 3 || tick == 4)
+                {
+                    other.materialIndex = tick == 3 ? row.materialIndex : 2u;
+                    rs.GetGPUScene()->UpdateInstance(otherSlot, other);
+                }
+                // Bring the glass back in, clear the layer again, then cull with the glass inside.
+                if (tick == 6 || tick == 8)
+                {
+                    auto inside = row;
+                    inside.boundingCenter.x = 0.0f;
+                    inside.boundingRadius = other.boundingRadius;
+                    rs.GetGPUScene()->UpdateInstance(rec.instanceIndex, inside);
+                }
+                else if (tick == 7)
+                    rs.GetGPUScene()->UpdateInstance(rec.instanceIndex, row);
+                const std::array submissions{rec, rec};
+                rs.SubmitWorldSubmissions(submissions);
+                rs.BuildWorldBatchKeys();
+                sun.directionWS[0] = 0.3f * static_cast<float>(tick);
+                rs.SubmitLight(kWorld, sun);
+                rs.Materials().FinalizeFrameBuffers();
+                if (rs.GetGPUScene()->IsDirty())
+                    rs.GetGPUScene()->FlushGPUBuffers();
+                rs.ScheduleGpuSkinningAndRetarget(frame);
+                rs.ScheduleViewCullingDispatches(frame, 1.0f / 60.0f);
+                rs.ScheduleWorldBucketerDispatches(frame);
+                // A later CPU edit cannot prove that the glass was outside when the GPU culled it.
+                if (tick == 8)
+                    rs.GetGPUScene()->UpdateInstance(rec.instanceIndex, row);
+                // The first declaration supplies the authored fit. The moving frames must use
+                // both GPU shadow slices, even when neither needs a tint pass.
+                uint32_t cascadeMask = 0;
+                for (const auto& range : rs.GetGPUCullingPipeline()->GetViewVisibilityRanges())
+                    if (range.viewId == viewId && range.slicePhase == 0 && range.cascadeIndex < 2 &&
+                        range.visibilityCount == rs.GetGPUScene()->GetInstanceCount())
+                        cascadeMask |= 1u << range.cascadeIndex;
+                EXPECT_EQ(cascadeMask, 3u) << "frame " << tick;
+                EXPECT_NE(rs.GetGPUScene()->CullingPipelineValidityMask() & (1u << 2), 0u);
+                exercisedGpuCascades = true;
+                const std::vector<ViewTargetsRG> movedTargets = {ViewTargetsRG{viewId, color, depth, {}}};
+                instance.Declare(frame, movedTargets, views);
+                EXPECT_EQ(RGQuery::CountDeclared(frame.Graph(), RGQuery::Family{"Cascade"}), 2u)
+                    << "depth control, frame " << tick;
+                const bool retained = tick == 2 || tick == 5;
+                EXPECT_EQ(RGQuery::CountDeclared(frame.Graph(), RGQuery::Family{"GlassTint"}), retained ? 0u : 2u)
+                    << "moving sun, frame " << tick;
+                frame.MarkOutput(color);
+                frame.Execute();
+                device->WaitForIdle();
+            }
+        }
         rs.Shutdown();
         return tintCount;
     };
@@ -5806,6 +6056,8 @@ TEST(RenderPipelineDeclareTests, GlassTintDeclaresOnlyForTransmissiveCasters)
         << "transmissive material with no shadow-casting instance must declare no tint cascade";
     EXPECT_EQ(tintPassCountForCaster(true), 2u)
         << "a transmissive caster must still get one tint pass per rendered cascade";
+    if (!exercisedGpuCascades)
+        GTEST_SKIP() << "GPU shadow culling requires a non-compatibility renderer";
 }
 
 // 5d — the SDSM reduce declares only with shadow casters this frame (the old
@@ -5954,13 +6206,14 @@ TEST(RenderPipelineDeclareTests, SdsmReduceDeclaresOnlyWithCastersOverAnyDepthSa
 
 namespace
 {
-// Declares a test-owned SDSM reduce for each view as ShadowMapNode does, and keeps the heap requests of that
-// call alone.
+// Count the requests of the SDSM reduce, including its late declaration after the node loop.
 struct ShadowReceiverReduceProbeNode final : IRenderPipelineNode
 {
     static Nodes::ShadowReceiverReduce* s_Reduce;
     static CameraData s_Camera;
     static uint64_t s_Requests;
+    inline static ViewId s_ReleaseAfterRequest = 0;
+    std::optional<Memory::AllocationCountScope> m_Deferred;
 
     const char* GetTypeName() const override { return "ShadowReceiverReduceProbe"; }
     bool Initialize(std::string, std::string, std::string*) override { return true; }
@@ -5969,10 +6222,24 @@ struct ShadowReceiverReduceProbeNode final : IRenderPipelineNode
         auto& feature = d.Services.EnsureFeature<ShadowMapRenderFeature>();
         if (!feature.IsInitialized())
             ASSERT_TRUE(feature.Initialize(d.Services.GetDevice(), CascadedShadowConfig{}));
+        // Bracket just the callbacks queued by the reduce, even when it elides and queues none.
+        d.DeferDeclare([this](RenderGraph::RGFrame&, RenderPipelineInstance&)
+                       { m_Deferred.emplace(Memory::CountWindow::ThisThread); });
         const Memory::AllocationCountScope reduce(Memory::CountWindow::ThisThread);
         s_Reduce->DeclareForView(d, feature, s_Camera, 0.1f, 100.0f, false, Mathematics::Vector3{0.0f, -1.0f, 0.0f},
                                  100.0f);
-        s_Requests = reduce.Count();
+        s_Requests = ~0ull;
+        d.DeferDeclare(
+            [this, immediate = reduce.Count()](RenderGraph::RGFrame&, RenderPipelineInstance&)
+            {
+                s_Requests = immediate + m_Deferred->Count();
+                m_Deferred.reset();
+            });
+        if (s_ReleaseAfterRequest != 0 && d.View.id == s_ReleaseAfterRequest)
+        {
+            s_ReleaseAfterRequest = 0;
+            EXPECT_TRUE(d.Services.Views().ReleaseView(d.View.id));
+        }
     }
 };
 Nodes::ShadowReceiverReduce* ShadowReceiverReduceProbeNode::s_Reduce = nullptr;
@@ -6070,9 +6337,8 @@ struct ShadowReceiverReduceTestAccess
 };
 } // namespace GameEngine::Engine::Renderer::Pipeline::Nodes
 
-// A reduce that idle elision skips asks for no memory: it refills the one input record it keeps. The decisions stay:
-// the reduce settles, wakes when the camera moves and settles again.
-TEST(RenderPipelineDeclareTests, AnElidedSdsmReduceAsksForNoMemory)
+// A warm reduce requests no heap storage, including when a camera move wakes it after idle elision.
+TEST(RenderPipelineDeclareTests, AWarmSdsmReduceAsksForNoMemoryWhetherActiveOrElided)
 {
     auto* device = SharedHeadlessDevice();
     if (!device)
@@ -6102,6 +6368,14 @@ TEST(RenderPipelineDeclareTests, AnElidedSdsmReduceAsksForNoMemory)
                 ShadowReceiverReduceProbeNode::s_Camera.proj[3][2] = 0.2f; // the camera moves
             declared.push_back(DeclareShadowReceiverReduceFrame(rs, instance, frame, *device, index, {viewId}));
             requests.push_back(ShadowReceiverReduceProbeNode::s_Requests);
+            // Consume completed results as the view fit does. Otherwise unread slots accumulate in the ring.
+            if (declared.back() != 0u)
+            {
+                auto* feature = rs.GetFeature<ShadowMapRenderFeature>();
+                ASSERT_NE(feature, nullptr);
+                ShadowReceiverReadback readback{};
+                EXPECT_TRUE(feature->TryResolveSdsmRG(viewId, readback));
+            }
         }
         ShadowReceiverReduceProbeNode::s_Reduce = nullptr;
         rs.Shutdown();
@@ -6114,21 +6388,16 @@ TEST(RenderPipelineDeclareTests, AnElidedSdsmReduceAsksForNoMemory)
     // The pattern holds while the readback results in the record stay constant: here the depth is only cleared.
     const uint32_t settleFrames = Nodes::ShadowReceiverReduceTestAccess::kSettleFrames;
     std::vector<uint32_t> decisions;
-    std::vector<uint64_t> elidedRequests;
     for (size_t i = 0; i < declared.size(); ++i)
-    {
         decisions.push_back(i % kPhaseFrames < settleFrames ? 1u : 0u);
-        if (declared[i] == 0)
-            elidedRequests.push_back(requests[i]);
-    }
     ASSERT_EQ(declared, decisions) << "the reduce declared or elided as the gate decides; " << trace;
     if (!Memory::Testing::kEngineAllocationsCounted)
         GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
-    EXPECT_EQ(elidedRequests, std::vector<uint64_t>(elidedRequests.size(), 0u))
-        << "requests of each elided reduce declare; " << trace;
+    for (size_t i = 1; i < requests.size(); ++i)
+        EXPECT_EQ(requests[i], 0u) << "frame " << i << ", " << trace;
 }
 
-// A released view leaves no elision gate in the reduce, and the other view keeps its own.
+// Releasing a view cancels its queued reduction and erases its gate. The other view still measures depth.
 TEST(RenderPipelineDeclareTests, AReleasedViewLeavesNoSdsmElisionGate)
 {
     auto* device = SharedHeadlessDevice();
@@ -6155,7 +6424,27 @@ TEST(RenderPipelineDeclareTests, AReleasedViewLeavesNoSdsmElisionGate)
     ShadowReceiverReduceProbeNode::s_Reduce = nullptr;
     ASSERT_TRUE(ShadowReceiverReduceTestAccess::HasElisionGate(reduce, released)) << "positive control";
     ASSERT_TRUE(ShadowReceiverReduceTestAccess::HasElisionGate(reduce, kept)) << "positive control";
-    ASSERT_TRUE(rs.Views().ReleaseView(released));
+
+    // Drain both first-frame results so only a new measurement can resolve below.
+    auto* feature = rs.GetFeature<ShadowMapRenderFeature>();
+    ASSERT_NE(feature, nullptr);
+    ShadowReceiverReadback readback{};
+    ASSERT_TRUE(feature->TryResolveSdsmRG(released, readback));
+    ASSERT_TRUE(feature->TryResolveSdsmRG(kept, readback));
+
+    // Release the view after the node queued its request but before the pipeline declares the pass.
+    const std::string name = "Pipeline.ShadowReceiverReduceProbe.Reduce.View" +
+                             std::to_string(static_cast<uint32_t>(released)) + ".DepthReduce";
+    ASSERT_EQ(RGQuery::CountDeclared(frame.Graph(), RGQuery::Exact{name}), 1u);
+    ShadowReceiverReduceProbeNode::s_Reduce = &reduce;
+    ShadowReceiverReduceProbeNode::s_ReleaseAfterRequest = released;
+    EXPECT_EQ(DeclareShadowReceiverReduceFrame(rs, instance, frame, *device, 1, {released, kept}), 1u);
+    ShadowReceiverReduceProbeNode::s_ReleaseAfterRequest = 0;
+    ShadowReceiverReduceProbeNode::s_Reduce = nullptr;
+    EXPECT_EQ(rs.Views().FindViewDesc(released), nullptr);
+    EXPECT_EQ(RGQuery::CountDeclared(frame.Graph(), RGQuery::Exact{name}), 0u);
+    EXPECT_FALSE(feature->TryResolveSdsmRG(released, readback)) << "the deferred request queued a new readback";
+    EXPECT_TRUE(feature->TryResolveSdsmRG(kept, readback));
     EXPECT_FALSE(ShadowReceiverReduceTestAccess::HasElisionGate(reduce, released))
         << "the released view keeps its gate";
     EXPECT_TRUE(ShadowReceiverReduceTestAccess::HasElisionGate(reduce, kept)) << "the other view lost its gate";
@@ -6645,6 +6934,7 @@ TEST(RenderPipelineDeclareTests, ShadowVolumeFiltersRestoreBaseAndFollowViewWorl
 
         auto& feature = rs.EnsureFeature<ShadowMapRenderFeature>();
         feature.SetFilterQuality(Q::Grid3x3);
+        feature.SetResolution(128u);
         auto depthEmitter = rs.RegisterDepthEmit(
             [](DepthEmitContext& ctx, DepthPassType type)
             {
@@ -6663,7 +6953,7 @@ TEST(RenderPipelineDeclareTests, ShadowVolumeFiltersRestoreBaseAndFollowViewWorl
         shadows.id = "Shadows";
         shadows.type = "ShadowMap";
         shadows.enabled = shadows.perView = true;
-        shadows.passJson = R"({"id":"Shadows","type":"ShadowMap","cascades":2,"resolution":128,"momentsResolution":512,"buffer":"ShadowData"})";
+        shadows.passJson = R"({"id":"Shadows","type":"ShadowMap","cascades":2,"momentsResolution":512,"buffer":"ShadowData"})";
         blueprint.passes.push_back(shadows);
         RenderPipelineBlueprint::Pass worldPass;
         worldPass.id = "World";
@@ -7529,9 +7819,7 @@ TEST(RenderPipelineDeclareTests, SpineIsIdempotentPerFrameAndMarksOutput)
         clear.clearDepth = true;
         rs.Views().SetViewTargets(viewId, 0, 0, 0, clear);
 
-        // One GPUScene instance so the GPU-driven stages (culling → bucketer
-        // → union/aggregate) don't all vacuously early-out at instanceCount
-        // 0 — those are exactly the stages without per-stage repeat guards.
+        // Keep culling and the bucketer active to exercise the repeat guard.
         ASSERT_NE(rs.GetGPUScene(), nullptr);
         Rendering::GPUInstance inst{};
         inst.boundingRadius = 1.0f;
@@ -7563,10 +7851,7 @@ TEST(RenderPipelineDeclareTests, SpineIsIdempotentPerFrameAndMarksOutput)
         EXPECT_TRUE(frame.Graph().IsExternal(color.Id))
             << "BuildFrameGraph must MarkOutput the view's FinalColor";
 
-        // Second spine call in the same frame: the whole-spine guard makes it
-        // a no-op — zero new passes (the bucketer/union/aggregate stages have
-        // no per-stage guards; only the top-of-spine early-return protects
-        // them from declaring duplicate dispatches).
+        // Only the guard at the start of the spine prevents a duplicate bucketer dispatch.
         rs.Spine().BuildFrameGraph(frame, params);
         EXPECT_EQ(frame.Graph().PassCount(), passesAfterFirst)
             << "the spine must be idempotent per frame";
@@ -8002,7 +8287,7 @@ std::vector<uint8_t> StagedCullingShaderLoader(const char* name)
 } // namespace
 
 // Slice-8a — two frame streams in ONE app frame. Stage G (skinning, culling,
-// bucketer, visibility union/aggregate) declares ONCE into the first stream
+// bucketer) declares ONCE into the first stream
 // that calls BuildFrameGraph (the "owner"); the second stream re-imports the
 // shared physicals and runs the pipeline declare on its OWN instance and
 // blackboard. Pre-8a a single shared instance meant B's declare re-aimed the
@@ -8913,6 +9198,15 @@ struct SssrGateRig
     bool KeepsFrameStream = false;
     // With temporal AA at more than one sample, the blueprint leaves the DepthResolve node out.
     bool OmitsDepthResolve = false;
+    // When set before Init, the blueprint has the late transparent pass after World, and every declared frame
+    // emits one late forward command to View, as a particle does.
+    bool DrawsLateTransparent = false;
+    // When set before Init, each declare begins a device frame and each execute presents it, then idles the device
+    // as every execute does. A running frame does not idle, so its BeginFrame retires what this one finds drained.
+    bool BeginsDeviceFrames = false;
+    // The declare's view targets and view list, kept across frames so that a warm declare reuses their storage.
+    std::vector<ViewTargetsRG> DeclareTargets;
+    std::vector<Rendering::ViewDesc> DeclareViews;
 
     bool Init(Rendering::IDevice* device, uint32_t samples, uint32_t samplesB = 0,
               bool letterboxed = false, bool temporalAA = false)
@@ -8964,6 +9258,9 @@ struct SssrGateRig
         if (!Registry.Register(
                 "DepthResolve", [] { return std::make_unique<Nodes::DepthResolveNode>(); }, true))
             return false;
+        if (!Registry.Register(
+                "TransmissiveRender", [] { return std::make_unique<Nodes::TransmissivePassNode>(); }, true))
+            return false;
         if (temporalAA)
             Services.Views().SetViewAntiAliasing(View, true, AntiAliasingMode::TAA, 8u);
 
@@ -8986,6 +9283,9 @@ struct SssrGateRig
         // DepthResolve node before its readers.
         if (temporalAA && samples > 1 && !OmitsDepthResolve)
             addPass("DepthResolve", "DepthResolve", R"({"id":"DepthResolve","type":"DepthResolve"})");
+        if (DrawsLateTransparent)
+            addPass("Late", "TransmissiveRender",
+                    R"({"id":"Late","type":"TransmissiveRender","draws":["lateTransparents"]})");
         addPass("Sssr", "ScreenSpaceReflections",
                 R"({"id":"Sssr","type":"ScreenSpaceReflections","input":"SceneColor","output":"HDRSSSR"})");
         if (temporalAA)
@@ -9022,6 +9322,8 @@ struct SssrGateRig
         if (Frame == nullptr || (Deforming == nullptr && !KeepsFrameStream))
             Frame = std::make_unique<RenderGraph::RGFrame>(device, &Pools->Persistent,
                                                            &Pools->Transient, &Pools->Ring);
+        if (BeginsDeviceFrames)
+            EXPECT_TRUE(device->BeginFrame()) << "frame " << frameIndex;
         Frame->BeginFrame(frameIndex);
 
         const RenderGraph::RGTexture color =
@@ -9040,6 +9342,9 @@ struct SssrGateRig
             Services.SubmitWorldSubmissions(std::span<const WorldSubmissionRecord>(&rec, 1u));
         }
         Services.BuildWorldBatchKeys();
+        // Declaration never inspects a late command's payload; one in the stream declares the late pass.
+        if (DrawsLateTransparent)
+            Services.EmitLateForwardCommand(View, DrawCommand{});
         if (Deforming != nullptr)
         {
             Services.ScheduleGpuSkinningAndRetarget(*Frame);
@@ -9047,18 +9352,18 @@ struct SssrGateRig
             Services.ScheduleWorldBucketerDispatches(*Frame);
         }
 
-        std::vector<ViewTargetsRG> targets = {ViewTargetsRG{View, color, depth, {}}};
+        DeclareTargets.clear();
+        DeclareTargets.push_back(ViewTargetsRG{View, color, depth, {}});
         if (ViewB != 0)
         {
             const RenderGraph::RGTexture colorB =
                 Frame->ImportPersistentTexture("SssrGate.ColorB", ColorTargetDesc(SamplesB));
             const RenderGraph::RGTexture depthB =
                 Frame->ImportPersistentTexture("SssrGate.DepthB", DepthTargetDesc(SamplesB));
-            targets.push_back(ViewTargetsRG{ViewB, colorB, depthB, {}});
+            DeclareTargets.push_back(ViewTargetsRG{ViewB, colorB, depthB, {}});
         }
-        const std::vector<Rendering::ViewDesc> views(Services.Views().GetViews().begin(),
-                                                     Services.Views().GetViews().end());
-        Instance->Declare(*Frame, targets, views);
+        DeclareViews.assign(Services.Views().GetViews().begin(), Services.Views().GetViews().end());
+        Instance->Declare(*Frame, DeclareTargets, DeclareViews);
     }
 
     RenderGraph::RGTexture Tex(const char* name) const { return TexFor(View, name); }
@@ -9092,6 +9397,8 @@ struct SssrGateRig
                 Frame->MarkOutput(outB);
         }
         Frame->Execute();
+        if (BeginsDeviceFrames)
+            device->Present();
         device->WaitForIdle();
     }
 
@@ -9120,6 +9427,10 @@ struct SssrGateRig
     void Finish(Rendering::IDevice* device)
     {
         ExecuteFrame(device);
+        // A presented frame leaves no frame acquired. The next user of the shared device writes frame-slotted
+        // buffers as the device's first frame does, so the rig leaves a frame begun.
+        if (BeginsDeviceFrames)
+            EXPECT_TRUE(device->BeginFrame());
         Services.Shutdown();
     }
 
@@ -9338,6 +9649,166 @@ TEST(RenderPipelineDeclareTests, SssrTraceFrameHoldsWhileTheViewIsStill)
     rig.NextFrame(device, ++frameIndex);
     EXPECT_NE(rig.Reflections->TraceFrameIndex(rig.View), moved) << "a mover in view advances it";
     rig.Finish(device);
+}
+
+namespace
+{
+// The counts of a test's warm frames, comma-separated, for a test property.
+std::string JoinedCounts(const std::vector<uint64_t>& counts)
+{
+    return Join(counts | std::views::transform([](uint64_t count) { return std::to_string(count); }), ",");
+}
+
+// The operator new calls of every thread in each counted frame's execute and in the next frame's declare of `rig`,
+// and the most of each over the counted frames.
+struct FrameRequests
+{
+    std::vector<uint64_t> ExecuteFrames;
+    std::vector<uint64_t> DeclareFrames;
+    uint64_t Execute = 0;
+    uint64_t Declare = 0;
+};
+// Counts `frames` frames of `rig` after `warmFrames` warm ones. Set the rig's BeginsDeviceFrames before its Init.
+FrameRequests HighestFrameRequests(SssrGateRig& rig, Rendering::IDevice* device, uint64_t& frameIndex,
+                                   uint32_t warmFrames, uint32_t frames)
+{
+    for (uint32_t i = 0; i < warmFrames; ++i)
+        rig.NextFrame(device, ++frameIndex);
+    FrameRequests highest;
+    highest.ExecuteFrames.reserve(frames);
+    highest.DeclareFrames.reserve(frames);
+    for (uint32_t i = 0; i < frames; ++i)
+    {
+        {
+            const Memory::AllocationCountScope execute(Memory::CountWindow::Process);
+            rig.ExecuteFrame(device);
+            highest.ExecuteFrames.push_back(execute.Count());
+        }
+        const Memory::AllocationCountScope declare(Memory::CountWindow::Process);
+        rig.DeclareFrame(device, ++frameIndex);
+        highest.DeclareFrames.push_back(declare.Count());
+    }
+    highest.Execute = std::ranges::max(highest.ExecuteFrames);
+    highest.Declare = std::ranges::max(highest.DeclareFrames);
+    return highest;
+}
+
+// Records the per-frame and highest counts of `requests` under `prefix`.
+void RecordFrameRequests(const std::string& prefix, const FrameRequests& requests)
+{
+    testing::Test::RecordProperty(prefix + "ExecuteFrames", JoinedCounts(requests.ExecuteFrames));
+    testing::Test::RecordProperty(prefix + "DeclareFrames", JoinedCounts(requests.DeclareFrames));
+    testing::Test::RecordProperty(prefix + "Execute", std::to_string(requests.Execute));
+    testing::Test::RecordProperty(prefix + "Declare", std::to_string(requests.Declare));
+}
+} // namespace
+
+// The SSSR chain (its temporal resolve writes 11 bindings, its composite 9, through descriptor writers) requests
+// no memory in a warm frame, its trace pyramid and its exposure history import included: in every counted frame,
+// its execute and its declare ask for no more than the same frame without it, and that frame asks for none.
+TEST(RenderPipelineDeclareTests, SssrChainAddsNoRequestToAWarmFrame)
+{
+    auto* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    constexpr uint32_t kWarmFrames = 4;
+    constexpr uint32_t kCountedFrames = 4;
+    SssrGateRig rig;
+    rig.BeginsDeviceFrames = true;
+    ASSERT_TRUE(rig.Init(device, 1));
+    rig.KeepsFrameStream = true;
+    uint64_t frameIndex = 0;
+    rig.SetReflectionsActive(true);
+    const FrameRequests withChain = HighestFrameRequests(rig, device, frameIndex, kWarmFrames, kCountedFrames);
+    rig.SetReflectionsActive(false);
+    const FrameRequests withoutChain = HighestFrameRequests(rig, device, frameIndex, kWarmFrames, kCountedFrames);
+    rig.Finish(device);
+    RecordFrameRequests("withChain", withChain);
+    RecordFrameRequests("withoutChain", withoutChain);
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    EXPECT_EQ(withoutChain.Execute, 0u) << "a warm frame's execute requests memory";
+    EXPECT_EQ(withoutChain.Declare, 0u) << "a warm frame's declare requests memory";
+    EXPECT_EQ(withChain.Execute, withoutChain.Execute) << "the SSSR chain requests memory in a warm frame's execute";
+    EXPECT_EQ(withChain.Declare, withoutChain.Declare)
+        << "the SSSR chain requests memory in a warm frame's declare";
+}
+
+namespace
+{
+// True when the last frame that `rig` declared holds a resource named `name`.
+bool DeclaresResourceNamed(const SssrGateRig& rig, std::string_view name)
+{
+    const auto& graph = rig.Frame->Graph();
+    for (uint32_t r = 0; r < graph.ResourceCount(); ++r)
+        if (graph.ResourceName(r) && name == graph.ResourceName(r))
+            return true;
+    return false;
+}
+} // namespace
+
+namespace
+{
+// True when the last frame that `rig` declared has the temporal AA resolve read the view's reactive mask.
+bool ResolveReadsReactiveMask(const SssrGateRig& rig)
+{
+    const RenderGraph::RGTexture mask = rig.Tex(Names::View::ReactiveMask);
+    if (!mask.IsValid())
+        return false;
+    for (const auto pass : RGQuery::DeclaredIds(rig.Frame->Graph(), RGQuery::Family{"TAAResolve"}))
+        if (rig.Frame->Graph().HasReadAccess(pass, mask.Id))
+            return true;
+    return false;
+}
+} // namespace
+
+// The temporal AA resolve requests no memory in a warm frame, its per-view history and output names and the
+// reactive mask of the late transparent pass included: in every counted frame, its execute and its declare ask
+// for no more than the same frame without it, and that frame asks for none.
+TEST(RenderPipelineDeclareTests, TemporalAAResolveAddsNoRequestToAWarmFrame)
+{
+    auto* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    constexpr uint32_t kWarmFrames = 4;
+    constexpr uint32_t kCountedFrames = 4;
+    SssrGateRig rig;
+    rig.BeginsDeviceFrames = true;
+    rig.DrawsLateTransparent = true;
+    ASSERT_TRUE(rig.Init(device, 1, 0, /*letterboxed=*/false, /*temporalAA=*/true));
+    rig.KeepsFrameStream = true;
+    rig.SetReflectionsActive(false);
+    const std::string historyName = "TAA.View" + std::to_string(static_cast<uint32_t>(rig.View)) + ".History0";
+    uint64_t frameIndex = 0;
+    // The rig's first frame runs the SSSR chain, and two device events that request memory follow its stop: the
+    // transient pool evicts the chain's idle textures at about frame 10 (RGTransientPool::EvictIdle), and the device
+    // destroys its cached descriptor sets at about frame 16 (DescriptorSetCache's kFramesKeptAfterLastUse). The
+    // first arm warms past both; the second arm ends before a resource of the first arm goes.
+    constexpr uint32_t kFirstArmWarmFrames = 16;
+    rig.Services.Views().SetViewAntiAliasing(rig.View, false, AntiAliasingMode::TAA, 8u);
+    const FrameRequests withoutResolve =
+        HighestFrameRequests(rig, device, frameIndex, kFirstArmWarmFrames, kCountedFrames);
+    const bool declaredWithoutResolve = DeclaresResourceNamed(rig, historyName);
+    const bool maskWithoutResolve = rig.Tex(Names::View::ReactiveMask).IsValid();
+    rig.Services.Views().SetViewAntiAliasing(rig.View, true, AntiAliasingMode::TAA, 8u);
+    const FrameRequests withResolve = HighestFrameRequests(rig, device, frameIndex, kWarmFrames, kCountedFrames);
+    const bool declaredWithResolve = DeclaresResourceNamed(rig, historyName);
+    const bool resolveReadsMask = ResolveReadsReactiveMask(rig);
+    rig.Finish(device);
+    EXPECT_TRUE(declaredWithResolve) << historyName << " is not declared: the resolve did not run";
+    EXPECT_FALSE(declaredWithoutResolve) << historyName << " is declared with temporal AA off";
+    EXPECT_TRUE(resolveReadsMask) << "the resolve does not read the late transparent pass's reactive mask";
+    EXPECT_FALSE(maskWithoutResolve) << "the late transparent pass writes a reactive mask with temporal AA off";
+    RecordFrameRequests("withResolve", withResolve);
+    RecordFrameRequests("withoutResolve", withoutResolve);
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    EXPECT_EQ(withoutResolve.Execute, 0u) << "a warm frame's execute requests memory";
+    EXPECT_EQ(withoutResolve.Declare, 0u) << "a warm frame's declare requests memory";
+    EXPECT_EQ(withResolve.Execute, withoutResolve.Execute)
+        << "the temporal AA resolve requests memory in a warm frame's execute";
+    EXPECT_EQ(withResolve.Declare, withoutResolve.Declare)
+        << "the temporal AA resolve requests memory in a warm frame's declare";
 }
 
 // The history the SSSR chain writes in frame 0 (its only history plane), and the history the next
@@ -9559,8 +10030,9 @@ TEST(RenderPipelineDeclareTests, TemporalAADropsItsHistoryAfterAFrameWithoutTheR
 namespace
 {
 // The history mode (uTaa.params2.w) of the native TAA resolve block that the node uploaded this
-// frame for a `width` x `height` view, found in the upload ring below a probe allocation.
-// Empty unless exactly one aligned block carries that extent and valid mode fields.
+// frame for a `width` x `height` view: the nearest aligned block below a probe allocation that
+// carries that extent and valid mode fields. The resolve is the declare's last upload. Bytes further
+// back that an allocation did not write can hold a stale block of an earlier ring on the same memory.
 std::optional<float> UploadedTaaHistoryClipMode(RenderGraph::RGUploadRing& ring, float width, float height)
 {
     // Float offsets in the block: the extent follows the two matrices, then Params0, Params1, Params2.
@@ -9571,7 +10043,6 @@ std::optional<float> UploadedTaaHistoryClipMode(RenderGraph::RGUploadRing& ring,
     const RenderGraph::RGUploadRing::Alloc probe = ring.Allocate(sizeof(float), kUploadAlignment);
     if (!probe.Valid())
         return std::nullopt;
-    std::optional<float> found;
     for (uint64_t back = kUploadAlignment; back <= probe.Offset; back += kUploadAlignment)
     {
         const auto* block = reinterpret_cast<const float*>(static_cast<const uint8_t*>(probe.Ptr) - back);
@@ -9581,13 +10052,10 @@ std::optional<float> UploadedTaaHistoryClipMode(RenderGraph::RGUploadRing& ring,
         const float clipMode = block[kParams2 + 3];
         const bool modeFields = (historyValid == 0.0f || historyValid == 1.0f) &&
                                 (clipMode == -1.0f || clipMode == 0.0f || clipMode == 1.0f);
-        if (!taaExtent || !modeFields)
-            continue;
-        if (found.has_value())
-            return std::nullopt;
-        found = clipMode;
+        if (taaExtent && modeFields)
+            return clipMode;
     }
-    return found;
+    return std::nullopt;
 }
 } // namespace
 
@@ -12508,6 +12976,187 @@ TEST(RenderPipelineDeclareTests, ComputeNodeOnASampler2DMSBindingReadsAMultisamp
     f.Down();
 }
 
+namespace
+{
+// What one declared frame of a single ComputeShader node "Reader" did: its passes, whether it asks for the
+// compute queue, and the warnings of the frame.
+struct ComputeNodeFrame
+{
+    uint32_t Passes = 0;
+    bool AsksForComputeQueue = false;
+    std::vector<std::string> Warnings;
+};
+
+// Declares one ComputeShader node "Reader" of the JSON fields `fields` whose target texture is `targetTexture`, on
+// 4-sample color and depth targets. The graph holds the r32f texture uDepthResolved of the JSON extent `targetExtent`.
+ComputeNodeFrame DeclareComputeNode(FxChainFixture& f, const std::string& fields, const std::string& targetExtent,
+                                    const std::string& targetTexture = "uDepthResolved")
+{
+    RenderPipelineBlueprint bp;
+    bp.pipelineName = "ComputeNodeTest";
+    bp.passes.push_back(FxChainFixture::WorldPass());
+    RenderPipelineBlueprint::Pass reader;
+    reader.id = "Reader";
+    reader.type = "ComputeShader";
+    reader.enabled = true;
+    reader.perView = true;
+    reader.passJson =
+        R"({"id":"Reader","type":"ComputeShader","targetTexture":")" + targetTexture + R"(",)" + fields + "}";
+    bp.passes.push_back(reader);
+    bp.resources.push_back({"uDepthResolved", R"({"kind":"texture","scope":"perView","format":"r32f","extent":)" +
+                                                  targetExtent + R"(,"usage":["storage","shaderResource"]})"});
+    bp.outputs.push_back({"FinalColor", "View.Color"});
+
+    RenderPipelineInstance instance(*f.Rs, f.Registry);
+    instance.SetBlueprint(bp);
+    FramePools pools(f.Device);
+    RenderGraph::RGFrame frame(f.Device, &pools.Persistent, &pools.Transient, &pools.Ring);
+    const std::vector<Rendering::ViewDesc> views(f.Rs->Views().GetViews().begin(), f.Rs->Views().GetViews().end());
+    frame.BeginFrame(0);
+    const RenderGraph::RGTexture color = frame.ImportPersistentTexture("CN.ColorMS", ColorTargetDesc(4));
+    const RenderGraph::RGTexture depth = frame.ImportPersistentTexture("CN.DepthMS", DepthTargetDesc(4));
+    f.Rs->BeginWorldDrawFrame();
+    f.Rs->BuildWorldBatchKeys();
+    const std::vector<ViewTargetsRG> targets = {ViewTargetsRG{f.View, color, depth, {}}};
+    ComputeNodeFrame result;
+    {
+        GameEngine::TestLog::ScopedEngineLogCapture capture(&result.Warnings, Logger::LogLevel::Warning);
+        instance.Declare(frame, targets, views);
+        Logger::Log::Flush();
+    }
+    for (size_t p = 0; p < frame.Graph().PassCount(); ++p)
+    {
+        const auto pass = static_cast<RenderGraph::RGPassId>(p);
+        if (std::string_view(frame.Graph().PassName(pass)).find("Reader") == std::string_view::npos)
+            continue;
+        ++result.Passes;
+        result.AsksForComputeQueue = frame.Graph().PassRequestsAsyncCompute(pass);
+    }
+    frame.MarkOutput(color);
+    frame.Execute();
+    f.Device->WaitForIdle();
+    return result;
+}
+
+// depth_resolve.comp over View.Depth with the dispatch `dispatch`, into a target of the JSON extent `targetExtent`.
+ComputeNodeFrame DeclareDepthResolve(FxChainFixture& f, const std::string& dispatch, const std::string& targetExtent)
+{
+    return DeclareComputeNode(
+        f,
+        R"("shaderPkg":"Shaders/depth_resolve.shaderpkg","inputs":{"uDepthMS":"View.Depth"},"inputUsages":{"uDepthMS":"Sampled"},"dispatch":)" +
+            dispatch,
+        targetExtent);
+}
+} // namespace
+
+// A ComputeShader node whose dispatch is one workgroup does not ask for the compute queue, so the render graph
+// records it on the graphics queue. A dispatch of more workgroups asks, unless the node sets "asyncCompute": false.
+TEST(RenderPipelineDeclareTests, ComputeNodeAsksForTheComputeQueueUnlessItsDispatchIsOneWorkgroup)
+{
+    FxChainFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    ASSERT_TRUE(f.Registry.Register(
+        "ComputeShader", [] { return std::make_unique<Nodes::ComputeShaderNode>(); }, true));
+
+    const ComputeNodeFrame one = DeclareDepthResolve(f, R"({"x":1,"y":1})", R"({"scale":[1,1]})");
+    ASSERT_EQ(one.Passes, 1u) << "the one-workgroup node declares";
+    EXPECT_FALSE(one.AsksForComputeQueue);
+    const ComputeNodeFrame two = DeclareDepthResolve(f, R"({"x":2,"y":1})", R"({"scale":[1,1]})");
+    ASSERT_EQ(two.Passes, 1u) << "the two-workgroup node declares";
+    EXPECT_TRUE(two.AsksForComputeQueue);
+    const ComputeNodeFrame onGraphics = DeclareComputeNode(
+        f,
+        R"("shaderPkg":"Shaders/depth_resolve.shaderpkg","inputs":{"uDepthMS":"View.Depth"},"inputUsages":{"uDepthMS":"Sampled"},"dispatch":{"x":2,"y":1},"asyncCompute":false)",
+        R"({"scale":[1,1]})");
+    ASSERT_EQ(onGraphics.Passes, 1u) << "the two-workgroup node with asyncCompute false declares";
+    EXPECT_FALSE(onGraphics.AsksForComputeQueue);
+    f.Down();
+}
+
+// A ComputeShader node accepts "asyncCompute" true and false, and refuses any other JSON value with the fix.
+TEST(RenderPipelineDeclareTests, ComputeNodeRefusesAnAsyncComputeThatIsNotABoolean)
+{
+    const std::string fields = R"({"id":"Reader","type":"ComputeShader","shaderPkg":"Shaders/depth_resolve.shaderpkg",)";
+    for (const char* value : {"true", "false", R"("false")", "0"})
+    {
+        const bool boolean = value[0] == 't' || value[0] == 'f';
+        Nodes::ComputeShaderNode node;
+        std::string error;
+        EXPECT_EQ(node.Initialize("Reader", fields + R"("asyncCompute":)" + value + "}", &error), boolean) << value;
+        const bool namesTheFix = error.find("'asyncCompute' must be true or false") != std::string::npos;
+        EXPECT_EQ(namesTheFix, !boolean) << value << ": " << error;
+    }
+}
+
+// A dispatch expression reads the extent of the node's target texture as targetWidth and targetHeight: over an
+// 8x8 target "targetWidth / 8" by "targetHeight / 8" is one workgroup, and one more texel on either axis is two.
+TEST(RenderPipelineDeclareTests, ComputeNodeDispatchReadsItsTargetExtent)
+{
+    FxChainFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    ASSERT_TRUE(f.Registry.Register(
+        "ComputeShader", [] { return std::make_unique<Nodes::ComputeShaderNode>(); }, true));
+    const std::string dispatch = R"({"x":"targetWidth / 8","y":"targetHeight / 8"})";
+
+    const ComputeNodeFrame fits = DeclareDepthResolve(f, dispatch, R"({"width":8,"height":8})");
+    ASSERT_EQ(fits.Passes, 1u);
+    EXPECT_FALSE(fits.AsksForComputeQueue) << "an 8x8 target is one workgroup";
+    EXPECT_TRUE(fits.Warnings.empty()) << fits.Warnings.front();
+    for (const char* extent : {R"({"width":9,"height":8})", R"({"width":8,"height":9})"})
+    {
+        const ComputeNodeFrame wider = DeclareDepthResolve(f, dispatch, extent);
+        ASSERT_EQ(wider.Passes, 1u) << extent;
+        EXPECT_TRUE(wider.AsksForComputeQueue) << extent << " is two workgroups";
+        EXPECT_TRUE(wider.Warnings.empty()) << extent << ": " << wider.Warnings.front();
+    }
+    f.Down();
+}
+
+// An input listed in optionalInputs whose ref does not resolve binds the engine's black texture and the dispatch
+// declares with no warning. The same input without optionalInputs refuses the dispatch with a warning.
+TEST(RenderPipelineDeclareTests, ComputeNodeBindsAnUnresolvedOptionalInputToBlack)
+{
+    FxChainFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    ASSERT_TRUE(f.Registry.Register(
+        "ComputeShader", [] { return std::make_unique<Nodes::ComputeShaderNode>(); }, true));
+    const std::string copy =
+        R"("shaderPkg":"Shaders/depth_copy.shaderpkg","inputs":{"uDepth":"View.NoSuchTexture"},"dispatch":{"x":"targetWidth / 8","y":"targetHeight / 8"})";
+
+    const ComputeNodeFrame optional =
+        DeclareComputeNode(f, copy + R"(,"optionalInputs":["uDepth"])", R"({"scale":[1,1]})");
+    EXPECT_EQ(optional.Passes, 1u) << "the optional input binds black and the dispatch declares";
+    EXPECT_TRUE(optional.Warnings.empty()) << optional.Warnings.front();
+
+    const ComputeNodeFrame required = DeclareComputeNode(f, copy, R"({"scale":[1,1]})");
+    EXPECT_EQ(required.Passes, 0u) << "a required input that does not resolve refuses the dispatch";
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(required.Warnings, "uDepth"), 1u);
+    f.Down();
+}
+
+// A dispatch expression that reads targetWidth on a node whose target texture does not resolve fails with a warning
+// that names the fix.
+TEST(RenderPipelineDeclareTests, ComputeNodeDispatchOverAnUnresolvedTargetWarnsWithTheFix)
+{
+    FxChainFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    ASSERT_TRUE(f.Registry.Register(
+        "ComputeShader", [] { return std::make_unique<Nodes::ComputeShaderNode>(); }, true));
+    const ComputeNodeFrame frame = DeclareComputeNode(
+        f,
+        R"("shaderPkg":"Shaders/depth_resolve.shaderpkg","inputs":{"uDepthMS":"View.Depth"},"inputUsages":{"uDepthMS":"Sampled"},"dispatch":{"x":"targetWidth / 8","y":"targetHeight / 8"})",
+        R"({"scale":[1,1]})", "View.NoSuchTexture");
+    EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(
+                  frame.Warnings, "targetWidth and targetHeight need a resolved targetTexture"),
+              1u)
+        << (frame.Warnings.empty() ? std::string("no warning") : frame.Warnings.front());
+    f.Down();
+}
+
 // A FullscreenShader node whose shader reads its input as a sampler2DMS (depth_copy_sample0.frag's uDepth) draws on
 // a multisampled depth: the stage declares and does not stitch. On a one-sample depth the stage declines with one
 // warning and the chain threads through.
@@ -12779,7 +13428,16 @@ TEST(RenderPipelineDeclareTests, SkipWhenDeclaresOnMismatchAndStitchesOnMatch)
 
 namespace
 {
-// One declared frame of the shipped bloom and scattering passes, copied verbatim
+// Registers the node types the shipped bloom passes use beyond FxChainFixture's.
+bool RegisterShippedBloomNodes(FxChainFixture& f)
+{
+    return f.Registry.Register(
+               "ViewParamsUpload", [] { return std::make_unique<Nodes::ViewParamsUploadNode>(); }, true) &&
+           f.Registry.Register(
+               "ComputeShader", [] { return std::make_unique<Nodes::ComputeShaderNode>(); }, true);
+}
+
+// One declared frame of the shipped bloom and scattering passes, copied verbatim with their node types
 // from Engine/Assets/RenderPipelines/ForwardPlus.rendergraph and fed by a world pass that
 // stands in for HDRUpscaled.
 struct ShippedBloomFrame
@@ -12787,6 +13445,11 @@ struct ShippedBloomFrame
     bool ShadersStaged = true;
     std::vector<std::string> DeclaredNodes;       // bloom-family node ids that declared a pass
     std::vector<std::string> CombineSampledNames; // last segment of each texture BloomCombine samples
+    // "<node> <texture> <width>x<height>" for each storage image a bright pass (BloomThreshold,
+    // ScatteringThreshold) writes; the texture is the last segment of its name.
+    std::vector<std::string> BrightPassStorageWrites;
+    std::vector<std::string> BrightPassesAskingForComputeQueue;
+    std::vector<std::string> Warnings; // the warnings of the declare
 };
 
 bool IsBloomFamilyNode(const std::string& id)
@@ -12828,7 +13491,9 @@ ShippedBloomFrame DeclareShippedBloomFrame(FxChainFixture& f, const PostProcessS
             continue;
         if (Rendering::Utils::ResolveShaderPath(pass.at("shaderPkg").get<std::string>().c_str()).empty())
             result.ShadersStaged = false;
-        bp.passes.push_back(FxChainFixture::FxPass(id.c_str(), pass.dump()));
+        RenderPipelineBlueprint::Pass shipped = FxChainFixture::FxPass(id.c_str(), pass.dump());
+        shipped.type = pass.at("type").get<std::string>();
+        bp.passes.push_back(shipped);
         bloomNodes.push_back(id);
     }
     for (const auto& [name, resource] : graph.at("resources").items())
@@ -12851,17 +13516,36 @@ ShippedBloomFrame DeclareShippedBloomFrame(FxChainFixture& f, const PostProcessS
     const std::vector<ViewTargetsRG> targets = {ViewTargetsRG{f.View, color, depth, {}}};
     const std::vector<Rendering::ViewDesc> views(f.Rs->Views().GetViews().begin(),
                                                  f.Rs->Views().GetViews().end());
-    instance.Declare(frame, targets, views);
+    {
+        GameEngine::TestLog::ScopedEngineLogCapture capture(&result.Warnings, Logger::LogLevel::Warning);
+        instance.Declare(frame, targets, views);
+        Logger::Log::Flush();
+    }
 
     const RenderGraph::RGGraph& g = frame.Graph();
     for (size_t p = 0; p < g.PassCount(); ++p)
     {
-        const std::string_view passName = g.PassName(static_cast<RenderGraph::RGPassId>(p));
+        const auto pass = static_cast<RenderGraph::RGPassId>(p);
+        const std::string_view passName = g.PassName(pass);
         for (const std::string& node : bloomNodes)
         {
             if (!RGQuery::Matches(passName, RGQuery::Family{node}))
                 continue;
             result.DeclaredNodes.push_back(node);
+            if (node == "BloomThreshold" || node == "ScatteringThreshold")
+            {
+                if (g.PassRequestsAsyncCompute(pass))
+                    result.BrightPassesAskingForComputeQueue.push_back(node);
+                for (const RenderGraph::RGAccessRecord& access : g.Accesses())
+                {
+                    if (access.Pass != p || access.Access != RenderGraph::RGAccess::StorageWrite)
+                        continue;
+                    const RenderGraph::RGResourceDesc& desc = g.ResourceDesc(access.Resource);
+                    result.BrightPassStorageWrites.push_back(node + " " + LastNameSegment(g.ResourceName(access.Resource)) +
+                                                             " " + std::to_string(desc.Width) + "x" +
+                                                             std::to_string(desc.Height));
+                }
+            }
             if (node != "BloomCombine")
                 continue;
             for (const RenderGraph::RGAccessRecord& access : g.Accesses())
@@ -12904,8 +13588,7 @@ TEST(RenderPipelineDeclareTests, DisabledBloomDeclaresNoBloomPassWithDepthVeilOn
     FxChainFixture f;
     if (!f.Up())
         GTEST_SKIP() << "No Vulkan device available";
-    ASSERT_TRUE(f.Registry.Register(
-        "ViewParamsUpload", [] { return std::make_unique<Nodes::ViewParamsUploadNode>(); }, true));
+    ASSERT_TRUE(RegisterShippedBloomNodes(f));
     {
         PostProcessSettings settings{};
         settings.BloomIntensity = 0.45f;
@@ -12942,8 +13625,7 @@ TEST(RenderPipelineDeclareTests, ScatteringDeclaresAndFeedsCombineOnlyAboveOneTh
     FxChainFixture f;
     if (!f.Up())
         GTEST_SKIP() << "No Vulkan device available";
-    ASSERT_TRUE(f.Registry.Register(
-        "ViewParamsUpload", [] { return std::make_unique<Nodes::ViewParamsUploadNode>(); }, true));
+    ASSERT_TRUE(RegisterShippedBloomNodes(f));
     {
         PostProcessSettings settings{};
         settings.BloomIntensity = 0.45f;
@@ -12979,6 +13661,32 @@ TEST(RenderPipelineDeclareTests, ScatteringDeclaresAndFeedsCombineOnlyAboveOneTh
         settings.BloomScatteringAmount = 0.9f * kGateEpsilon;
         const ShippedBloomFrame unconsumed = DeclareShippedBloomFrame(f, settings);
         EXPECT_TRUE(unconsumed.DeclaredNodes.empty()) << Joined(unconsumed.DeclaredNodes);
+    }
+    f.Down();
+}
+
+// The shipped bright passes are compute dispatches that write BloomA and ScatteringA as storage images at
+// half the 64x64 view, on the graphics queue. Their unresolved MSAA sample delta binds black: the
+// frame declares them with no warning.
+TEST(RenderPipelineDeclareTests, ShippedBrightPassesDispatchOverHalfExtentStorageTargets)
+{
+    FxChainFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    ASSERT_TRUE(RegisterShippedBloomNodes(f));
+    {
+        PostProcessSettings settings{};
+        settings.BloomIntensity = 0.45f;
+        settings.BloomScatteringAmount = 0.3f;
+        settings.BloomDepthVeilEnabled = 1;
+        const ShippedBloomFrame frame = DeclareShippedBloomFrame(f, settings);
+        if (!frame.ShadersStaged)
+            GTEST_SKIP() << "bloom shader packages are not staged (build CompileShaderPkgs)";
+        EXPECT_TRUE(frame.Warnings.empty()) << Joined(frame.Warnings);
+        EXPECT_EQ(frame.BrightPassStorageWrites,
+                  (std::vector<std::string>{"BloomThreshold BloomA 32x32", "ScatteringThreshold ScatteringA 32x32"}));
+        EXPECT_TRUE(frame.BrightPassesAskingForComputeQueue.empty())
+            << "each bright pass stays on the graphics queue: " << Joined(frame.BrightPassesAskingForComputeQueue);
     }
     f.Down();
 }
@@ -13099,6 +13807,39 @@ TEST(RenderPipelineDeclareTests, SkipWhenWithoutPassthroughInputPublishesNothing
     f.Down();
 }
 
+namespace
+{
+// View.Color through the physical depth of field to FinalColor.
+RenderPipelineBlueprint PhysicalDofBlueprint()
+{
+    RenderPipelineBlueprint bp;
+    bp.pipelineName = "PhysicalDofDebugTest";
+    RenderPipelineBlueprint::Pass viewParams;
+    viewParams.id = "ViewParams";
+    viewParams.type = "ViewParamsUpload";
+    viewParams.enabled = true;
+    viewParams.perView = true;
+    viewParams.passJson = R"({"id":"ViewParams","type":"ViewParamsUpload","buffer":"ViewParams"})";
+    bp.passes.push_back(viewParams);
+
+    RenderPipelineBlueprint::Pass dof;
+    dof.id = "PhysicalDoF";
+    dof.type = "FidelityFXDepthOfField";
+    dof.enabled = true;
+    dof.perView = true;
+    dof.passJson = R"({"id":"PhysicalDoF","type":"FidelityFXDepthOfField","input":"View.Color","depth":"View.Depth","exposureBuffer":"ExposureHistory","output":"HDRPhysicalDoF"})";
+    bp.passes.push_back(dof);
+    bp.resources.push_back(
+        {"ExposureHistory",
+         R"({"kind":"buffer","scope":"perView","memoryUsage":"deviceLocal","usage":["storage"],"size":{"bytes":16},"zeroOnCreate":true})"});
+    bp.resources.push_back(
+        {"HDRPhysicalDoF",
+         R"({"kind":"texture","scope":"perView","format":"r16g16b16a16_float","extent":{"scale":[1,1]},"usage":["unorderedAccess","shaderResource"]})"});
+    bp.outputs.push_back({"FinalColor", "HDRPhysicalDoF"});
+    return bp;
+}
+} // namespace
+
 TEST(RenderPipelineDeclareTests, PhysicalDofFollowsPackageAvailabilityAtZeroIntensity)
 {
     FxChainFixture f;
@@ -13114,33 +13855,8 @@ TEST(RenderPipelineDeclareTests, PhysicalDofFollowsPackageAvailabilityAtZeroInte
         ASSERT_TRUE(f.Registry.Register(
             "FidelityFXDepthOfField", [] { return std::make_unique<Nodes::FidelityFXDofNode>(); }, true));
 
-        RenderPipelineBlueprint bp;
-        bp.pipelineName = "PhysicalDofDebugTest";
-        RenderPipelineBlueprint::Pass viewParams;
-        viewParams.id = "ViewParams";
-        viewParams.type = "ViewParamsUpload";
-        viewParams.enabled = true;
-        viewParams.perView = true;
-        viewParams.passJson = R"({"id":"ViewParams","type":"ViewParamsUpload","buffer":"ViewParams"})";
-        bp.passes.push_back(viewParams);
-
-        RenderPipelineBlueprint::Pass dof;
-        dof.id = "PhysicalDoF";
-        dof.type = "FidelityFXDepthOfField";
-        dof.enabled = true;
-        dof.perView = true;
-        dof.passJson = R"({"id":"PhysicalDoF","type":"FidelityFXDepthOfField","input":"View.Color","depth":"View.Depth","exposureBuffer":"ExposureHistory","output":"HDRPhysicalDoF"})";
-        bp.passes.push_back(dof);
-        bp.resources.push_back(
-            {"ExposureHistory",
-             R"({"kind":"buffer","scope":"perView","memoryUsage":"deviceLocal","usage":["storage"],"size":{"bytes":16},"zeroOnCreate":true})"});
-        bp.resources.push_back(
-            {"HDRPhysicalDoF",
-             R"({"kind":"texture","scope":"perView","format":"r16g16b16a16_float","extent":{"scale":[1,1]},"usage":["unorderedAccess","shaderResource"]})"});
-        bp.outputs.push_back({"FinalColor", "HDRPhysicalDoF"});
-
         RenderPipelineInstance instance(*f.Rs, f.Registry);
-        instance.SetBlueprint(bp);
+        instance.SetBlueprint(PhysicalDofBlueprint());
         FramePools pools(f.Device);
 
         PostProcessSettings settings{};
@@ -13187,6 +13903,66 @@ TEST(RenderPipelineDeclareTests, PhysicalDofFollowsPackageAvailabilityAtZeroInte
         frame.MarkOutput(disabledColor);
         frame.Execute();
         f.Device->WaitForIdle();
+    }
+    f.Down();
+}
+
+// A new camera has 60 degrees, f/16 and a focus of 10 m: its lens blurs nothing that a person sees.
+TEST(RenderPipelineDeclareTests, PhysicalDofSaysOnceThatTheLensOfAGameViewBlursTooLittleToSee)
+{
+    FxChainFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        f.Rs->SetPackageAvailabilityQuery([](std::string_view) { return true; });
+        ASSERT_TRUE(f.Registry.Register(
+            "ViewParamsUpload", [] { return std::make_unique<Nodes::ViewParamsUploadNode>(); }, true));
+        ASSERT_TRUE(f.Registry.Register(
+            "FidelityFXDepthOfField", [] { return std::make_unique<Nodes::FidelityFXDofNode>(); }, true));
+        RenderPipelineInstance instance(*f.Rs, f.Registry);
+        instance.SetBlueprint(PhysicalDofBlueprint());
+        FramePools pools(f.Device);
+        RenderGraph::RGFrame frame(f.Device, &pools.Persistent, &pools.Transient, &pools.Ring);
+        TextureDesc colorDesc = ColorTargetDesc();
+        colorDesc.format = static_cast<uint32_t>(TextureFormat::R16G16B16A16_FLOAT);
+        colorDesc.usage |= static_cast<uint32_t>(TextureUsage::ShaderResource);
+        std::vector<std::string> log;
+        const TestLog::ScopedEngineLogCapture capture(&log, Logger::LogLevel::Warning);
+        uint64_t frameIndex = 0;
+        // The lines on the lens after one more frame of a view for `purpose` with `settings`.
+        const auto linesAfterFrame = [&](Rendering::ViewPurpose purpose, const PostProcessSettings& settings)
+        {
+            f.Rs->Views().SetViewPostProcessOverride(f.View, settings);
+            frame.BeginFrame(frameIndex++);
+            const std::vector<ViewTargetsRG> targets = {
+                ViewTargetsRG{f.View, frame.ImportPersistentTexture("Dof.Color", colorDesc),
+                              frame.ImportPersistentTexture("Dof.Depth", DepthTargetDesc()), {}}};
+            std::vector<Rendering::ViewDesc> views(f.Rs->Views().GetViews().begin(), f.Rs->Views().GetViews().end());
+            for (Rendering::ViewDesc& view : views)
+                view.purpose = purpose;
+            instance.Declare(frame, targets, views);
+            EXPECT_EQ(RGQuery::CountDeclared(frame.Graph(), RGQuery::Family{"PhysicalDoF"}), 5u);
+            frame.MarkOutput(instance.GetOutputRG(f.View, "FinalColor"));
+            frame.Execute();
+            f.Device->WaitForIdle();
+            Logger::Log::Flush();
+            return std::ranges::count_if(log, [](const std::string& line)
+                                         { return line.find("blurs too little to see") != std::string::npos; });
+        };
+
+        PostProcessSettings newCamera{};
+        newCamera.DofIntensity = 1.0f;
+        PostProcessSettings portrait = newCamera;
+        portrait.DofFocalLengthMm = 54.0f;
+        portrait.DofAperture = 2.8f;
+        PostProcessSettings onlyTheFocusOverlay = newCamera;
+        onlyTheFocusOverlay.DofIntensity = 0.0f;
+        onlyTheFocusOverlay.DofDebugMode = 1;
+        EXPECT_EQ(linesAfterFrame(Rendering::ViewPurpose::Game, portrait), 0);
+        EXPECT_EQ(linesAfterFrame(Rendering::ViewPurpose::Game, onlyTheFocusOverlay), 0) << "the effect is off";
+        EXPECT_EQ(linesAfterFrame(Rendering::ViewPurpose::EditorScene, newCamera), 0) << "this view has no camera to set";
+        EXPECT_EQ(linesAfterFrame(Rendering::ViewPurpose::Game, newCamera), 1);
+        EXPECT_EQ(linesAfterFrame(Rendering::ViewPurpose::Game, newCamera), 1);
     }
     f.Down();
 }
@@ -13572,6 +14348,140 @@ TEST(RenderPipelineDeclareTests, FogPublishesItsVolumeForThePassesDrawnAfterItsC
     f.Down();
 }
 
+// Temporal reprojection operates on un-integrated (radiance, extinction) before spatial
+// filtering and ray integration, so Composite and post-composite forward passes always
+// consume the freshly integrated volume.
+TEST(RenderPipelineDeclareTests, FogTemporalRunsBeforeFilterAndIntegrateAndCompositeReadsIntegrate)
+{
+    FogFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        RenderGraph::RGResourceId publishedFogId = RenderGraph::kInvalidId;
+        struct PublishedFogIdProbe final : IRenderPipelineNode
+        {
+            RenderGraph::RGResourceId* OutId = nullptr;
+            explicit PublishedFogIdProbe(RenderGraph::RGResourceId* outId) : OutId(outId) {}
+            const char* GetTypeName() const override { return "PublishedFogIdProbe"; }
+            bool Initialize(std::string, std::string, std::string*) override { return true; }
+            void DeclareForView(ViewDeclare& d) override
+            {
+                if (OutId)
+                    *OutId = d.ResolveTexture(Names::Res::VolumetricFog).Id;
+            }
+        };
+        ASSERT_TRUE(f.Registry.Register(
+            "PublishedFogIdProbe",
+            [&] { return std::make_unique<PublishedFogIdProbe>(&publishedFogId); }, true));
+
+        RenderPipelineBlueprint bp = f.MakeBlueprint();
+        RenderPipelineBlueprint::Pass probe;
+        probe.id = "AfterFog";
+        probe.type = "PublishedFogIdProbe";
+        probe.enabled = true;
+        probe.perView = true;
+        probe.passJson = R"({"id":"AfterFog","type":"PublishedFogIdProbe"})";
+        bp.passes.push_back(probe);
+
+        RenderPipelineInstance instance(*f.Rs, f.Registry);
+        instance.SetBlueprint(bp);
+        FramePools pools(f.Device);
+
+        f.SetFog(/*enabled=*/true, /*temporal=*/true);
+
+        RenderGraph::RGFrame frame(f.Device, &pools.Persistent, &pools.Transient, &pools.Ring);
+        frame.BeginFrame(0);
+        RenderGraph::RGTexture color = frame.ImportPersistentTexture("FOrder.Color", ColorTargetDesc());
+        RenderGraph::RGTexture depth = frame.ImportPersistentTexture("FOrder.Depth", DepthTargetDesc());
+        f.Rs->BeginWorldDrawFrame();
+        f.Rs->BuildWorldBatchKeys();
+        const std::vector<ViewTargetsRG> targets = {ViewTargetsRG{f.View, color, depth, {}}};
+        const std::vector<Rendering::ViewDesc> views(f.Rs->Views().GetViews().begin(),
+                                                     f.Rs->Views().GetViews().end());
+        instance.Declare(frame, targets, views);
+
+        const RenderGraph::RGGraph& g = frame.Graph();
+        if (FogFixture::CountFogPasses(g) == 0)
+        {
+            frame.MarkOutput(color);
+            frame.Execute();
+            f.Device->WaitForIdle();
+            f.Down();
+            GTEST_SKIP() << "fog chain did not declare (headless decline)";
+        }
+
+        auto findFogPass = [&](const char* family) -> RenderGraph::RGPassId
+        {
+            for (RenderGraph::RGPassId p = 0; p < g.PassCount(); ++p)
+            {
+                const char* nm = g.PassName(p);
+                if (nm && RGQuery::Matches(nm, RGQuery::Subtree{"VolumetricFog"}) &&
+                    RGQuery::Matches(nm, RGQuery::Family{family}))
+                    return p;
+            }
+            return RenderGraph::kInvalidId;
+        };
+        auto findResourceBySuffix = [&](const char* suffix) -> RenderGraph::RGResourceId
+        {
+            for (size_t r = 0; r < g.ResourceCount(); ++r)
+            {
+                const char* nm = g.ResourceName(static_cast<RenderGraph::RGResourceId>(r));
+                if (nm && std::string_view(nm).ends_with(suffix))
+                    return static_cast<RenderGraph::RGResourceId>(r);
+            }
+            return RenderGraph::kInvalidId;
+        };
+
+        const auto lightingPass = findFogPass("Lighting");
+        const auto temporalPass = findFogPass("Temporal");
+        const auto filterPass = findFogPass("Filter");
+        const auto integratePass = findFogPass("Integrate");
+        const auto compositePass = findFogPass("Composite");
+        ASSERT_NE(lightingPass, RenderGraph::kInvalidId);
+        ASSERT_NE(temporalPass, RenderGraph::kInvalidId);
+        ASSERT_NE(filterPass, RenderGraph::kInvalidId);
+        ASSERT_NE(integratePass, RenderGraph::kInvalidId);
+        ASSERT_NE(compositePass, RenderGraph::kInvalidId);
+
+        EXPECT_LT(lightingPass, temporalPass);
+        EXPECT_LT(temporalPass, filterPass);
+        EXPECT_LT(filterPass, integratePass);
+        EXPECT_LT(integratePass, compositePass);
+
+        const auto lightingRes = findResourceBySuffix(".Lighting");
+        const auto historyWriteRes = FogFixture::HistoryId(g, 0);
+        const auto historyReadRes = FogFixture::HistoryId(g, 1);
+        const auto filteredRes = findResourceBySuffix(".Filtered");
+        const auto integratedRes = findResourceBySuffix(".Integrated");
+        ASSERT_NE(lightingRes, RenderGraph::kInvalidId);
+        ASSERT_NE(historyWriteRes, RenderGraph::kInvalidId);
+        ASSERT_NE(historyReadRes, RenderGraph::kInvalidId);
+        ASSERT_NE(filteredRes, RenderGraph::kInvalidId);
+        ASSERT_NE(integratedRes, RenderGraph::kInvalidId);
+
+        EXPECT_TRUE(g.HasReadAccess(temporalPass, lightingRes));
+        EXPECT_TRUE(g.HasReadAccess(temporalPass, historyReadRes));
+        EXPECT_TRUE(g.HasWriteAccess(temporalPass, historyWriteRes));
+        EXPECT_FALSE(g.HasReadAccess(temporalPass, integratedRes));
+
+        EXPECT_TRUE(g.HasReadAccess(filterPass, historyWriteRes));
+        EXPECT_FALSE(g.HasReadAccess(filterPass, lightingRes));
+        EXPECT_TRUE(g.HasWriteAccess(filterPass, filteredRes));
+
+        EXPECT_TRUE(g.HasReadAccess(integratePass, filteredRes));
+        EXPECT_TRUE(g.HasWriteAccess(integratePass, integratedRes));
+
+        EXPECT_TRUE(g.HasReadAccess(compositePass, integratedRes));
+        EXPECT_FALSE(g.HasReadAccess(compositePass, historyWriteRes));
+        EXPECT_EQ(publishedFogId, integratedRes);
+
+        frame.MarkOutput(color);
+        frame.Execute();
+        f.Device->WaitForIdle();
+    }
+    f.Down();
+}
+
 // Every fog pass but Composite records a DISPATCH, so every texture it samples
 // must be declared with a compute-scoped read. RGTextureRead::Sampled resolves
 // to the FRAGMENT stage on a graphics-queue pass, which is the stage the
@@ -13862,14 +14772,16 @@ struct TerrainFixture
     // Grass placement is camera-relative and frustum-culled at cell granularity, so a placement
     // test must supply a REAL projection: the fixture's default identity view-projection is a unit
     // box around the world origin and rejects every cell of a terrain-scale window. 60 deg vertical
-    // FOV, reverse-Z LH, far past any range these tests author.
-    void SetCameraLookingAt(const Mathematics::Vector3& eye, const Mathematics::Vector3& target)
+    // FOV, reverse-Z LH, far past any range these tests author. `aspect` is width over height: a test that
+    // measures widths in pixels gives the aspect of its target, so that a pixel is square.
+    void SetCameraLookingAt(const Mathematics::Vector3& eye, const Mathematics::Vector3& target,
+                            float aspect = 16.0f / 9.0f)
     {
         CameraData cd{};
         const Mathematics::Matrix4x4 view =
             Mathematics::MakeLookAtLH(eye, target, Mathematics::Vector3(0.0f, 1.0f, 0.0f));
         const Mathematics::Matrix4x4 proj =
-            Mathematics::MakePerspectiveLH_ZO_ReverseZ(1.0471976f, 16.0f / 9.0f, 0.1f, 8000.0f);
+            Mathematics::MakePerspectiveLH_ZO_ReverseZ(1.0471976f, aspect, 0.1f, 8000.0f);
         const Mathematics::Matrix4x4 viewProj = proj * view;
         cd.view = view;
         cd.proj = proj;
@@ -15049,9 +15961,9 @@ bool GrassBladeIsEmpty(const GrassWindFrameReadback& frame, uint32 slot)
 
 bool GrassWindRecordIsAllWord(const TerrainGrass::GrassBladeWindGPU& record, uint32 word)
 {
-    uint32 words[4];
-    std::memcpy(words, &record, sizeof(words));
-    return words[0] == word && words[1] == word && words[2] == word && words[3] == word;
+    std::array<uint32, sizeof(TerrainGrass::GrassBladeWindGPU) / sizeof(uint32)> words{};
+    std::memcpy(words.data(), &record, sizeof(record));
+    return std::all_of(words.begin(), words.end(), [word](uint32 w) { return w == word; });
 }
 
 // The idle-view test's frame sequence: the next graph frame and terrain-row frame, and the frames that drew.
@@ -15102,6 +16014,417 @@ bool RunGrassIdleViewFrame(TerrainFixture& f, TerrainECS::TerrainRenderFeature& 
 bool ArmGrassMaterialCompile(TerrainFixture& f);
 } // namespace
 
+// Compare the GPU at the actual root sites with the same world-space
+// gusts a script samples. A full calm volume wins even during a gust.
+TEST(RenderPipelineDeclareTests, GrassFollowsTheSceneGustAtEachRootUntilACalmVolumeSheltersIt)
+{
+    TerrainFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        auto& terrain = f.Rs->EnsureFeature<TerrainECS::TerrainRenderFeature>();
+        EXPECT_TRUE(terrain.Initialize(f.Device));
+        LookDownAtFlatGrassCentre(f);
+        const ViewId v = f.AddView("GrassSceneWindView", 1u);
+        EXPECT_TRUE(f.Registry.Register(
+            "TerrainGrass", [] { return std::make_unique<TerrainGrass::TerrainGrassRenderNode>(); }, true));
+        EXPECT_TRUE(f.Registry.Register(
+            "WorldRender", [] { return std::make_unique<Nodes::WorldRenderNode>(); }, true));
+        RenderPipelineInstance instance(*f.Rs, f.Registry);
+        instance.SetBlueprint(GrassAndWorldBlueprint("GrassSceneWindTest"));
+        FramePools pools(f.Device);
+        RenderGraph::RGFrame frame(f.Device, &pools.Persistent, &pools.Transient, &pools.Ring);
+
+        Terrain::TerrainGPUParams params = FlatGrassParams(1.0f);
+        params.GrassWindStrength = kGrassWindKernelStrength;
+        params.GrassWindRestingLean = 0.0f;
+        params.GrassWindFlutterAmount = 0.0f;
+        constexpr size_t kStride = TerrainGrass::kGrassBladeInstanceBytes / sizeof(float32);
+        Rendering::WindVolumeGPU calm{};
+        calm.CenterShape.w = -1.0f;
+        calm.VelocityWeight.w = 1.0f;
+        calm.Mode.x = 1.0f;
+        calm.Gust.z = 20.0f;
+        Rendering::WindVolumeGPU half = calm;
+        half.VelocityWeight.w = 0.5f;
+        Rendering::WindVolumeGPU vertical = calm;
+        vertical.Mode.x = 0.0f;
+        vertical.VelocityWeight.y = 1.0f;
+        const Rendering::WindVolumeGPU overlap[] = {half, half};
+        Rendering::WindVolumeGPU crosswind = calm;
+        crosswind.Mode.x = 0.0f;
+        crosswind.VelocityWeight.z = 0.25f;
+        enum class Field { Flat, Layered, Planet, LocalOnly, Combined };
+        struct Case
+        {
+            float32 Gustiness;
+            std::span<const Rendering::WindVolumeGPU> Volumes;
+            float32 SceneShare;
+            Field Setup = Field::Flat;
+        };
+        const Case cases[] = {
+            {0.0f, {}, 1.0f}, {0.8f, {}, 1.0f}, {0.8f, {&calm, 1u}, 0.0f}, {0.8f, {}, 1.0f},
+            {0.0f, {&half, 1u}, 0.5f}, {0.8f, {&vertical, 1u}, 1.0f}, {0.8f, overlap, 0.25f},
+            {0.0f, {&crosswind, 1u}, 1.0f, Field::LocalOnly},
+            {0.8f, {&crosswind, 1u}, 1.0f, Field::Combined},
+            {0.8f, {}, 1.0f, Field::Planet}, {0.8f, {}, 1.0f, Field::Layered},
+        };
+        // Air velocity follows the query. Even without flutter the moving crosswind
+        // turns the blade, preserving the length of its displacement.
+        const auto deflected = [](Mathematics::Vector2 bend, const float32* blade, float32 size,
+                                  float32 seed, Mathematics::Vector2 travel)
+        {
+            const auto site = Mathematics::Vector2(blade[0], blade[1]) * (1.0f / size);
+            const auto at = site * 1.7f - travel * 0.85f + Mathematics::Vector2(-31.0f, 23.0f)
+                          + Mathematics::Vector2(seed * 31.7f, seed * -17.3f);
+            const float32 cross = 0.55f * Noise::SimplexNoise2D(at.x, at.y);
+            return (bend + Mathematics::Vector2(-bend.y, bend.x) * cross) / std::sqrt(1.0f + cross * cross);
+        };
+        std::vector<TerrainGrass::GrassBladeWindGPU> localOnly;
+        for (uint32 index = 0; index < std::size(cases); ++index)
+        {
+            SCOPED_TRACE(index);
+            const auto& test = cases[index];
+            Wind::WindSettings settings{};
+            settings.Gustiness = test.Gustiness;
+            settings.BlowsTowardDegrees = 0.0f;
+            settings.SpeedMetersPerSecond = test.Setup == Field::LocalOnly ? 0.0f : 8.0f;
+            Wind::WindFrame windFrame;
+            if (test.Setup == Field::Planet)
+            {
+                // A planet elsewhere in a flat grass scene defines the axes for the whole world.
+                // East is mostly -X here. North has a substantial vertical component.
+                windFrame = Wind::WindFrame::Planet({512.0, 600.0, -288.0}, 1000.0);
+                settings.BlowsTowardDegrees = 35.0f;
+            }
+            if (test.Setup == Field::Layered)
+            {
+                params.WorldOriginY = 4.0f;
+                settings.LayerCount = 4u;
+                settings.Layers = {{{8.0f, 90.0f, 4.0f}, {-5.0f, 0.0f, 2.0f},
+                                    {0.0f, 180.0f, 2.0f}, {12.0f, 0.0f, 5.0f}}};
+            }
+            const Wind::WindQuery wind(settings, windFrame, Mathematics::Vector3F64(80.0, 0.0, 30.0));
+            const auto scene = GrassSceneWind::FromQuery(wind);
+            UploadTerrainRow(terrain, params, GameEngine::Terrain::kDefaultTerrainMaterials,
+                             GameEngine::Terrain::kTerrainLayerRoleCount, index);
+            terrain.GrassWindVolumes().Upload(*f.Device, terrain.GetLastTerrainParamsSlot(),
+                                               test.Volumes.data(), static_cast<uint32>(test.Volumes.size()), scene);
+            const auto r = RunGrassWindFrameOverSentinel(f, instance, frame, v, index);
+            ASSERT_TRUE(r.Failure.empty()) << r.Failure;
+            if (test.Setup == Field::LocalOnly)
+                localOnly = r.Records;
+            if (test.Setup == Field::Combined)
+                ASSERT_EQ(localOnly.size(), r.Records.size());
+            uint32 samples = 0;
+            uint32 following = 0;
+            uint32 gusts = 0;
+            for (uint32 slot = 0; slot < r.Records.size(); ++slot)
+            {
+                if (!GrassSlotIsDrawn(r.Args, slot) || GrassBladeIsEmpty(r, slot))
+                    continue;
+                const float32* blade = r.Blades.data() + static_cast<size_t>(slot) * kStride;
+                const Mathematics::WorldPosition point{blade[0], blade[2], blade[1]};
+                const auto velocity = Mathematics::GroundPoint(wind.SampleNow(point));
+                const float32 response = test.SceneShare * kGrassWindKernelStrength / 8.0f;
+                auto expected = deflected(velocity * (response * 0.45f * Wind::kMeanStrength), blade,
+                                          settings.GustSizeMeters, settings.GustSeed, wind.GustTravel());
+                auto mean = Mathematics::GroundPoint(wind.SampleMean(point).Velocity) * response;
+                if (std::abs(expected.Length() - mean.Length() * 0.45f * 0.590f) > 0.01f)
+                    ++gusts;
+                ++samples;
+                if (test.Setup == Field::Combined || test.Setup == Field::LocalOnly)
+                {
+                    // Freeze local motion. Adding it to the scene should keep both contributions.
+                    const auto& local = localOnly[slot];
+                    expected = expected + Mathematics::Vector2(local.LeanX, local.LeanZ);
+                    mean.y += crosswind.VelocityWeight.z * kGrassWindKernelStrength / 8.0f;
+                    if (local.LeanZ <= 0.0f)
+                        continue;
+                }
+                const auto& actual = r.Records[slot];
+                if (std::abs(actual.LeanX - expected.x) < 0.001f && std::abs(actual.LeanZ - expected.y) < 0.001f &&
+                    std::abs(actual.Gate - mean.Length()) < 1.0e-5f)
+                    ++following;
+            }
+            RecordProperty("roots" + std::to_string(index), samples);
+            RecordProperty("following" + std::to_string(index), following);
+            ASSERT_GT(samples, 100u);
+            EXPECT_GE(following * 100u, samples * 99u) << following << " of " << samples << " roots follow the scene";
+            if (test.SceneShare > 0.0f && test.Gustiness > 0.0f)
+                EXPECT_GT(gusts, samples / 10u) << "the query must contain gusts";
+        }
+
+        // A weighted global stays in the volume buffer until full weight promotes it to the profile.
+        // The response and the tint must remain continuous at both ends of the blend.
+        params.WorldOriginY = 0.0f;
+        uint32 sequence = static_cast<uint32>(std::size(cases));
+        const auto render = [&](Rendering::WindVolumeGPU volume, GrassSceneWind scene) {
+            const uint32 index = sequence++;
+            UploadTerrainRow(terrain, params, GameEngine::Terrain::kDefaultTerrainMaterials,
+                             GameEngine::Terrain::kTerrainLayerRoleCount, index);
+            terrain.GrassWindVolumes().Upload(*f.Device, terrain.GetLastTerrainParamsSlot(), &volume, 1u, scene);
+            return RunGrassWindFrameOverSentinel(f, instance, frame, v, index);
+        };
+        Wind::WindSettings steady{};
+        steady.SpeedMetersPerSecond = 8.0f;
+        steady.BlowsTowardDegrees = 0.0f;
+        steady.Gustiness = 0.0f;
+        const auto profile = GrassSceneWind::FromQuery(Wind::WindQuery(steady, {}, {}));
+        auto global = calm;
+        global.Gust.z = steady.GustSizeMeters;
+        global.Mode.w = steady.GustSeed;
+        global.VelocityWeight = Mathematics::Vector4(8.0f, 0.0f, 0.0f, 0.99999f);
+        auto edge = global;
+        edge.CenterShape.w = 0.0f;
+        edge.AxisXExtent = Mathematics::Vector4(1.0f, 0.0f, 0.0f, 2048.0f);
+        edge.AxisYExtent = Mathematics::Vector4(0.0f, 1.0f, 0.0f, 2048.0f);
+        edge.AxisZExtent = Mathematics::Vector4(0.0f, 0.0f, 1.0f, 2048.0f);
+        edge.VelocityWeight.w = 0.00001f;
+        // No profile or overlay means no bend, gust or tint. A moving profile
+        // must still use the same two travel axes as a gameplay query.
+        Wind::WindSettings breeze{.SpeedMetersPerSecond = 8.0f, .Gustiness = 1.0f, .GustSizeMeters = 20.0f,
+                                  .GustSeed = 19.0f};
+        const Wind::WindQuery traveling(breeze, {}, Mathematics::Vector3F64(25.0, 0.0, -15.0));
+        const auto moving = render({}, GrassSceneWind::FromQuery(traveling));
+        const auto stillAir = render({}, GrassSceneWind{});
+        const auto atEdge = render(edge, GrassSceneWind{});
+        const auto weighted = render(global, GrassSceneWind{});
+        const auto full = render({}, profile);
+        ASSERT_TRUE(stillAir.Failure.empty() && atEdge.Failure.empty() && weighted.Failure.empty() &&
+                    full.Failure.empty());
+        const size_t count = full.Records.size();
+        ASSERT_TRUE(moving.Failure.empty());
+        ASSERT_EQ(moving.Records.size(), count);
+        ASSERT_EQ(stillAir.Records.size(), count);
+        ASSERT_EQ(atEdge.Records.size(), count);
+        ASSERT_EQ(weighted.Records.size(), count);
+        uint32 checked = 0;
+        // Use the same bend tolerance on either side of promotion. The overlay
+        // and the base evaluate the same noise through separate shader paths.
+        constexpr float kBendTolerance = 0.0001f;
+        uint32 movingInStillAir = 0;
+        uint32 followingTravel = 0;
+        uint32 edgeJumps = 0;
+        uint32 bendJumps = 0;
+        for (uint32 slot = 0; slot < count; ++slot)
+        {
+            if (!GrassSlotIsDrawn(full.Args, slot) || GrassBladeIsEmpty(full, slot))
+                continue;
+            ++checked;
+            const auto gust = [slot](const auto& r) { return static_cast<int>(r.Records[slot].GustAndRestDir & 2047u); };
+            const auto& record = stillAir.Records[slot];
+            if (record.LeanX != 0.0f || record.LeanZ != 0.0f || record.Gate != 0.0f || gust(stillAir) != 0)
+                ++movingInStillAir;
+            const float32* blade = moving.Blades.data() + static_cast<size_t>(slot) * kStride;
+            const float factor = traveling.GustFactor({blade[0], blade[2], blade[1]});
+            const float gpu = static_cast<float>(gust(moving)) / 2047.0f;
+            if (std::abs(gpu - std::min(1.0f, Wind::kMeanStrength * factor)) < 0.005f)
+                ++followingTravel;
+            if (atEdge.Records[slot].Gate > kBendTolerance ||
+                std::hypot(atEdge.Records[slot].LeanX, atEdge.Records[slot].LeanZ) > kBendTolerance)
+                ++edgeJumps;
+            if (std::abs(weighted.Records[slot].LeanX - full.Records[slot].LeanX) > kBendTolerance ||
+                std::abs(weighted.Records[slot].LeanZ - full.Records[slot].LeanZ) > kBendTolerance ||
+                std::abs(weighted.Records[slot].Gate - full.Records[slot].Gate) > kBendTolerance)
+                ++bendJumps;
+        }
+        EXPECT_GT(checked, 100u);
+        EXPECT_EQ(movingInStillAir, 0u);
+        RecordProperty("profileTravelMatches", followingTravel);
+        RecordProperty("profileTravelRoots", checked);
+        EXPECT_GE(followingTravel * 100u, checked * 99u);
+        EXPECT_EQ(edgeJumps, 0u);
+        EXPECT_EQ(bendJumps, 0u);
+
+        // A partial global stays in the overlay buffer. Both height knots must survive packing,
+        // including the one below ground. The blade and gameplay read the same world position.
+        for (bool planet : {false, true})
+        {
+            ECS::World world;
+            Components::WindVolume base;
+            base.IsGlobal = true;
+            base.Speed = 0.0f;
+            world.AddComponentImmediate(world.CreateEntity(), base);
+            Components::WindVolume layer;
+            layer.IsGlobal = true;
+            layer.Weight = 0.5f;
+            layer.Priority = 1;
+            layer.LayerCount = 2;
+            layer.Layers[0] = {-500.0f, 160.0f, 6.0f};
+            layer.Layers[1] = {8.0f, 45.0f, 3.0f};
+            world.AddComponentImmediate(world.CreateEntity(), layer);
+            params.WorldOriginY = 4.0f;
+            const auto axes = planet ? Wind::WindFrame::Planet({512.0, 600.0, -288.0}, 1000.0) : Wind::WindFrame{};
+            Engine::Renderer::WindFieldPublisher publisher;
+            publisher.Update(world, axes, 0.0);
+            const auto field = Engine::Renderer::WindField::Read(world);
+            std::vector<Rendering::WindVolumeGPU> overlays;
+            field.ExtractOverlays({}, overlays);
+            ASSERT_EQ(overlays.size(), 1u);
+            const auto result = render(overlays.front(), GrassSceneWind::FromQuery(field.Profile()));
+            ASSERT_TRUE(result.Failure.empty()) << result.Failure;
+            uint32 matches = 0;
+            uint32 roots = 0;
+            for (uint32 slot = 0; slot < result.Records.size(); ++slot)
+            {
+                if (!GrassSlotIsDrawn(result.Args, slot) || GrassBladeIsEmpty(result, slot))
+                    continue;
+                const auto* blade = result.Blades.data() + static_cast<size_t>(slot) * kStride;
+                const auto velocity = field.SampleNow({blade[0], blade[2], blade[1]});
+                const auto bend = deflected(Mathematics::GroundPoint(velocity) *
+                                                (kGrassWindKernelStrength / 8.0f * 0.45f * Wind::kMeanStrength),
+                                            blade, layer.GustScale, layer.GustSeed, {});
+                const auto& actual = result.Records[slot];
+                ++roots;
+                if (std::abs(actual.LeanX - bend.x) < 0.001f && std::abs(actual.LeanZ - bend.y) < 0.001f)
+                    ++matches;
+            }
+            ASSERT_GT(roots, 100u);
+            RecordProperty(planet ? "planetLayerMatches" : "flatLayerMatches", matches);
+            EXPECT_GE(matches * 100u, roots * 99u) << matches << " of " << roots << ", planet " << planet;
+        }
+
+        // Promoting an override to the base profile must preserve the whole
+        // response including travel, seeded flutter and the resting direction.
+        params.WorldOriginY = 0.0f;
+        params.GrassWindRestingLean = 0.12f;
+        params.GrassWindFlutterAmount = 0.16f;
+        params.GrassWindFlutterSpeed = 0.0f;
+        breeze.Gustiness = Wind::kStrengthHalfRange / Wind::kMeanStrength;
+        const auto sceneWind = GrassSceneWind::FromQuery(Wind::WindQuery(breeze, {}, {25.0, 0.0, -15.0}));
+        auto unpromoted = global;
+        unpromoted.VelocityWeight.w = 1.0f;
+        unpromoted.Gust.x = breeze.Gustiness;
+        unpromoted.Gust.z = breeze.GustSizeMeters;
+        unpromoted.Mode = Mathematics::Vector4(1.0f, sceneWind.TravelX, sceneWind.TravelZ, breeze.GustSeed);
+        const auto reference = render(unpromoted, GrassSceneWind{});
+        const auto authored = render({}, sceneWind);
+        ASSERT_TRUE(reference.Failure.empty() && authored.Failure.empty());
+        ASSERT_EQ(reference.Records.size(), authored.Records.size());
+        float maxLeanDelta = 0.0f;
+        float maxGateDelta = 0.0f;
+        int maxGustDelta = 0;
+        uint32 drawn = 0;
+        for (uint32 slot = 0; slot < reference.Records.size(); ++slot)
+        {
+            if (!GrassSlotIsDrawn(reference.Args, slot) || GrassBladeIsEmpty(reference, slot))
+                continue;
+            ++drawn;
+            const auto& a = reference.Records[slot];
+            const auto& b = authored.Records[slot];
+            const auto gust = [](const auto& record) { return static_cast<int>(record.GustAndRestDir & 2047u); };
+            maxLeanDelta = std::max(maxLeanDelta, std::hypot(a.LeanX - b.LeanX, a.LeanZ - b.LeanZ));
+            maxGustDelta = std::max(maxGustDelta, std::abs(gust(a) - gust(b)));
+            maxGateDelta = std::max(maxGateDelta, std::abs(a.Gate - b.Gate));
+            ASSERT_TRUE(std::isfinite(a.LeanX) && std::isfinite(a.LeanZ) &&
+                        std::isfinite(b.LeanX) && std::isfinite(b.LeanZ));
+        }
+        ASSERT_GT(drawn, 100u);
+        RecordProperty("promotedMotionRoots", drawn);
+        RecordProperty("maxLeanDelta", std::to_string(maxLeanDelta));
+        RecordProperty("maxGustDelta", maxGustDelta);
+        RecordProperty("maxGateDelta", std::to_string(maxGateDelta));
+        EXPECT_LE(maxLeanDelta, kBendTolerance);
+        EXPECT_LE(maxGustDelta, 1);
+        EXPECT_EQ(maxGateDelta, 0.0f);
+
+        // A wind with no horizontal velocity preserves the still pose.
+        // Moving the flutter control just off zero must not snap the bend sideways.
+        params.GrassWindStrength = 0.0f;
+        const auto still = render({}, GrassSceneWind{});
+        params.GrassWindStrength = kGrassWindKernelStrength;
+        steady.SpeedMetersPerSecond = 0.0f;
+        const auto stopped = render({}, GrassSceneWind::FromQuery(Wind::WindQuery(steady, {}, {})));
+        params.GrassWindFlutterAmount = 0.0f;
+        const auto quiet = render({}, profile);
+        params.GrassWindFlutterAmount = 0.000001f;
+        const auto barely = render({}, profile);
+
+        // Isolate the resting pose. Halfway out of calm the heading should have
+        // the same influence as an ordinary breeze at half weight over still air.
+        params.GrassWindStrength = 0.0f;
+        steady.SpeedMetersPerSecond = 0.25f;
+        const auto halfway = render({}, GrassSceneWind::FromQuery(Wind::WindQuery(steady, {}, {})));
+        steady.SpeedMetersPerSecond = 0.5f;
+        const auto lightBreeze = render({}, GrassSceneWind::FromQuery(Wind::WindQuery(steady, {}, {})));
+        const auto fullBreeze = render({}, profile);
+        auto overlay = global;
+        overlay.VelocityWeight.w = 0.5f;
+        const auto halfWeight = render(overlay, GrassSceneWind{});
+        overlay.VelocityWeight.x = 0.0f;
+        const auto calmOverlay = render(overlay, profile);
+
+        // Cross the exact opposite heading while two equally weighted winds cancel.
+        // The resting lean should approach zero from either side.
+        auto opposing = overlay;
+        opposing.VelocityWeight = Mathematics::Vector4(-8.0f, 0.0f, 0.0001f, 0.5f);
+        const auto left = render(opposing, profile);
+        opposing.VelocityWeight.z = -0.0001f;
+        const auto right = render(opposing, profile);
+        opposing.VelocityWeight.z = 0.0f;
+        const auto cancelled = render(opposing, profile);
+
+        const auto expectContinuous = [&](const GrassWindFrameReadback& a, const GrassWindFrameReadback& b,
+                                          bool expectRest = false)
+        {
+            ASSERT_TRUE(a.Failure.empty()) << a.Failure;
+            ASSERT_TRUE(b.Failure.empty()) << b.Failure;
+            ASSERT_EQ(a.Records.size(), b.Records.size());
+            uint32 compared = 0;
+            float32 worst = 0.0f;
+            for (uint32 slot = 0; slot < a.Records.size(); ++slot)
+            {
+                if (!GrassSlotIsDrawn(a.Args, slot) || GrassBladeIsEmpty(a, slot))
+                    continue;
+                const auto& x = a.Records[slot];
+                const auto& y = b.Records[slot];
+                const float32 change = std::hypot(x.LeanX - y.LeanX, x.LeanZ - y.LeanZ);
+                ASSERT_TRUE(std::isfinite(change));
+                if (expectRest)
+                    ASSERT_LT(std::hypot(x.LeanX, x.LeanZ), 0.00001f);
+                worst = std::max(worst, change);
+                ++compared;
+            }
+            ASSERT_GT(compared, 100u);
+            EXPECT_LT(worst, 0.00001f);
+        };
+        expectContinuous(still, stopped);
+        expectContinuous(lightBreeze, fullBreeze);
+        expectContinuous(halfway, halfWeight);
+        expectContinuous(quiet, barely);
+        expectContinuous(cancelled, left, true);
+        expectContinuous(cancelled, right);
+
+        // Turn through eight headings including the one opposite the still pose.
+        params.GrassWindFlutterAmount = 0.16f;
+        steady.SpeedMetersPerSecond = 0.000001f;
+        for (int heading = 0; heading < 8; ++heading)
+        {
+            SCOPED_TRACE(heading);
+            const float32 angle = -2.5f + Mathematics::ToRadians(45.0f * static_cast<float32>(heading));
+            steady.BlowsTowardDegrees = Mathematics::ToDegrees(angle);
+            const auto trace = GrassSceneWind::FromQuery(Wind::WindQuery(steady, {}, {}));
+            params.GrassWindStrength = kGrassWindKernelStrength;
+            expectContinuous(stopped, render({}, trace));
+            params.GrassWindStrength = 0.0f;
+            overlay.VelocityWeight.x = std::cos(angle) * steady.SpeedMetersPerSecond;
+            overlay.VelocityWeight.z = std::sin(angle) * steady.SpeedMetersPerSecond;
+            expectContinuous(calmOverlay, render(overlay, profile));
+        }
+    }
+    f.Down();
+}
+
+namespace
+{
+GrassSceneWind WindAcrossTheView()
+{
+    const Wind::WindSettings wind{.SpeedMetersPerSecond = 8.0f, .Gustiness = 1.0f, .GustSizeMeters = 20.0f};
+    return GrassSceneWind::FromQuery(Wind::WindQuery(wind, {}, {}));
+}
+} // namespace
+
 // The Wind pass runs the kernel once per slot of the two draw ranges. It writes the record of every blade in
 // them and no other record. New records are zero before their first frame, so a frame whose wind does not run
 // cannot draw a record that nothing wrote.
@@ -15126,14 +16449,17 @@ TEST(RenderPipelineDeclareTests, GrassWindKernelWritesTheRecordOfEveryDrawnBlade
 
         Terrain::TerrainGPUParams params = FlatGrassParams(1.0f);
         params.GrassWindStrength = kGrassWindKernelStrength; // inside [0, 1], so the gate is the strength
-        // Frame 0 is the first frame of the records: they are zeroed before the kernel runs. Every later frame
-        // repeats frame 0's inputs, and the last one's placement is elided: its wind runs over the dispatch
-        // command of an earlier plan. A record that the kernel does not write keeps the sentinel.
+        // A record the kernel misses keeps the sentinel (zero on the first frame). The final
+        // frame changes only the wind. It must use the earlier placement and write the new gate.
         const uint32 frameCount = 2u * Rendering::IDevice::kMaxSupportedFramesInFlight + 1u;
         for (uint32 frameIndex = 0; frameIndex < frameCount; ++frameIndex)
         {
+            if (frameIndex + 1u == frameCount)
+                params.GrassWindStrength = 0.25f;
             UploadTerrainRow(terrain, params, GameEngine::Terrain::kDefaultTerrainMaterials,
                              GameEngine::Terrain::kTerrainLayerRoleCount, frameIndex);
+            terrain.GrassWindVolumes().Upload(*f.Device, terrain.GetLastTerrainParamsSlot(), nullptr, 0u,
+                                               WindAcrossTheView());
             const GrassWindFrameReadback r = RunGrassWindFrameOverSentinel(f, instance, frame, v, frameIndex);
             ASSERT_TRUE(r.Failure.empty()) << "frame " << frameIndex << ": " << r.Failure;
             if (frameIndex == 0u)
@@ -15141,9 +16467,7 @@ TEST(RenderPipelineDeclareTests, GrassWindKernelWritesTheRecordOfEveryDrawnBlade
                 EXPECT_TRUE(r.Placed) << "control: the first frame places no blade";
             }
             if (frameIndex + 1u == frameCount)
-            {
-                EXPECT_FALSE(r.Placed) << "control: the last frame repeats a settled visit, so its placement is elided";
-            }
+                EXPECT_FALSE(r.Placed) << "only the wind changed in a settled slot";
             EXPECT_GT(r.Args.Draws[0].InstanceCount, 0u) << "control: frame " << frameIndex << " draws no LOD 0 blade";
             EXPECT_GT(r.Args.Draws[1].InstanceCount, 0u) << "control: frame " << frameIndex << " draws no LOD 1 blade";
             const uint32 unwrittenWord = frameIndex == 0u ? 0u : kGrassWindSentinel;
@@ -15157,8 +16481,9 @@ TEST(RenderPipelineDeclareTests, GrassWindKernelWritesTheRecordOfEveryDrawnBlade
                 if (GrassSlotIsDrawn(r.Args, slot) && !GrassBladeIsEmpty(r, slot))
                 {
                     ++drawn;
-                    if (record.Gate != kGrassWindKernelStrength || !std::isfinite(record.LeanX) ||
-                        !std::isfinite(record.LeanZ))
+                    if (record.Gate != params.GrassWindStrength || !std::isfinite(record.LeanX) ||
+                        !std::isfinite(record.LeanZ) || !std::isfinite(record.PrevLeanX) ||
+                        !std::isfinite(record.PrevLeanZ))
                         wrongDrawn.push_back(slot);
                     continue;
                 }
@@ -15221,6 +16546,17 @@ TEST(RenderPipelineDeclareTests, GrassWindDispatchBindsInitializedZeroWindVolume
         EXPECT_EQ(terrain.GrassWindVolumes().Buffer(slot), terrain.GrassWindVolumes().Buffer(otherSlot));
         EXPECT_TRUE(terrain.GrassWindVolumes().Buffer(slot).IsValid());
         EXPECT_EQ(terrain.GrassWindVolumes().Count(slot), 0u);
+
+        // Reuse a populated slot after the last local zone leaves. Its old
+        // data must no longer be bound. Empty slots share the initial zero.
+        auto& ring = terrain.GrassWindVolumes();
+        const Rendering::WindVolumeGPU volume{};
+        ring.Upload(*f.Device, slot, &volume, 1u, GrassSceneWind{});
+        ASSERT_EQ(ring.Count(slot), 1u);
+        EXPECT_NE(ring.Buffer(slot), ring.Buffer(otherSlot));
+        ring.Upload(*f.Device, slot, nullptr, 0u, GrassSceneWind{});
+        EXPECT_EQ(ring.Count(slot), 0u);
+        EXPECT_EQ(ring.Buffer(slot), ring.Buffer(otherSlot));
 
         if (f.Device->GetValidationStats().Enabled)
         {
@@ -15326,7 +16662,7 @@ struct PausedViewBuilds
     // The probed compute pipelines that are not built after the pause.
     std::vector<std::string> ColdAfterPause;
     // Live from boot: the requests held at the first declare, the compute pipelines built from them, and
-    // the waits of both frames that found no build asked ahead.
+    // the waits across all frames that found no build asked ahead.
     size_t HeldAtDeclare = 0;
     std::vector<std::string> BuiltAtDeclare;
     // The requests held at the second declare, run before its record: a node whose first declare
@@ -15621,7 +16957,8 @@ struct PausedNodePass
 // the default frustum strategy instead, and `EmptyScene` leaves the GPU scene without the triangle.
 // `ProbedComputePipelines` names the compute pipelines whose state after the pause the run reports.
 // `RenderScale` is the view's own render scale. With `LiveFromBoot` the view draws its world from the
-// first frame, and with `PausesAfterLive` too, a third frame pauses it.
+// first frame, and with `PausesAfterLive` too, a third frame pauses it. With `PausesTwoFrames` a second paused
+// frame comes before the live one: a view asks before its frame initializes a node's feature.
 struct PausedNodeViewSetup
 {
     std::vector<std::pair<std::string, std::string>> Resources;
@@ -15632,6 +16969,8 @@ struct PausedNodeViewSetup
     uint32_t Height = 64;
     std::optional<PostProcessSettings> PostProcess;
     bool SubmitLight = false;
+    // The submitted light casts shadows.
+    bool SunCastsShadows = false;
     bool OcclusionCull = false;
     bool FrustumStrategy = false;
     bool EmptyScene = false;
@@ -15639,12 +16978,15 @@ struct PausedNodeViewSetup
     std::optional<float> RenderScale;
     bool LiveFromBoot = false;
     bool PausesAfterLive = false;
+    bool PausesTwoFrames = false;
     // Removes the dispatcher of the material system, so the device builds each request on the calling thread.
     bool BuildsOnCallingThread = false;
     // View textures (by ref) that the frame keeps as outputs, so the graph keeps the passes that write them.
     std::vector<std::string> OutputRefs;
     // The sky the view's world shows, with a camera for its draw.
     std::optional<Rendering::SkySettings> Sky;
+    // Change a live sky on the third frame, after the initial pipeline requests have completed.
+    bool EnableHeightCorrectionAfterLive = false;
     // The view clears its colour and depth targets.
     bool ClearsTargets = true;
 };
@@ -15720,13 +17062,9 @@ struct PausedOcclusionScene
         rs.ScheduleWorldBucketerDispatches(frame);
     }
 
-    // The spine's visibility epilogue after the pipeline declare. The pyramid is a frame output, so
-    // the graph keeps its build passes.
-    static void ScheduleVisibilityEpilogue(RenderServices& rs, ViewId viewId, RenderGraph::RGFrame& frame,
-                                           const RenderPipelineInstance& instance)
+    // Keep the pyramid build passes even without a downstream draw.
+    static void MarkPyramidOutput(ViewId viewId, RenderGraph::RGFrame& frame, const RenderPipelineInstance& instance)
     {
-        rs.GetGPUCullingPipeline()->ScheduleVisibilityUnion(frame, rs.GetGPUScene());
-        rs.GetGPUCullingPipeline()->ScheduleRuntimeVisibilityAggregate(frame, rs.GetGPUScene());
         const auto* resources = instance.FrameResourcesFor(&frame);
         if (!resources)
             return;
@@ -15817,6 +17155,7 @@ PausedViewBuilds DeclarePausedNodeView(IDevice* device, const PausedNodeViewSetu
             ExtractedLight sun{};
             sun.type = GameEngine::Components::LightType::Directional;
             sun.castsLight = 1;
+            sun.castsShadows = setup.SunCastsShadows ? 1 : 0;
             sun.directionWS[1] = -1.0f;
             rs.SubmitLight(0u, sun);
             rs.FinalizeWorldLights(0u);
@@ -15840,7 +17179,7 @@ PausedViewBuilds DeclarePausedNodeView(IDevice* device, const PausedNodeViewSetu
         else if (dispatcher && frameIndex == 1)
             builds.HeldAtSecondDeclare = dispatcher->RunAll();
         if (setup.OcclusionCull)
-            PausedOcclusionScene::ScheduleVisibilityEpilogue(rs, viewId, frame, instance);
+            PausedOcclusionScene::MarkPyramidOutput(viewId, frame, instance);
         if (const auto* resources = instance.FrameResourcesFor(&frame))
             for (const std::string& ref : setup.OutputRefs)
                 if (const auto it = resources->Textures.find({viewId, ref});
@@ -15859,19 +17198,29 @@ PausedViewBuilds DeclarePausedNodeView(IDevice* device, const PausedNodeViewSetu
     };
     const uint64_t atBoot = device->GetPipelineCacheStats().Inserts;
     const size_t warmComputeAtBoot = HeldPipelineBuilds::WarmComputePipelineNames(*device).size();
-    const uint64_t afterPause = declareFrame(0);
+    uint64_t nextFrame = 0;
+    uint64_t afterPause = declareFrame(nextFrame++);
+    if (setup.PausesTwoFrames)
+        afterPause = declareFrame(nextFrame++);
     builds.PausedComputeBuilds = HeldPipelineBuilds::WarmComputePipelineNames(*device).size() - warmComputeAtBoot;
     for (const std::string& name : setup.ProbedComputePipelines)
         if (!IsComputePipelineWarm(*device, name))
             builds.ColdAfterPause.push_back(name);
     rs.Views().SetViewWorldPaused(viewId, false);
-    const uint64_t afterLive = declareFrame(1);
+    const uint64_t afterLive = declareFrame(nextFrame++);
     builds.Paused = afterPause - atBoot;
     builds.FirstLiveFrame = afterLive - afterPause;
-    if (setup.PausesAfterLive)
+    if (setup.Sky && setup.EnableHeightCorrectionAfterLive)
+    {
+        Rendering::SkySettings corrected = *setup.Sky;
+        corrected.iblHeightCorrection = true;
+        rs.EnsureFeature<SkyRenderFeature>().SetSettings(corrected, Rendering::SkySunState{});
+        declareFrame(nextFrame++);
+    }
+    else if (setup.PausesAfterLive)
     {
         rs.Views().SetViewWorldPaused(viewId, true);
-        builds.PausedAfterLive = declareFrame(2) - afterLive;
+        builds.PausedAfterLive = declareFrame(nextFrame++) - afterLive;
     }
     rs.Shutdown();
     return builds;
@@ -16160,12 +17509,10 @@ TEST(RenderPipelineDeclareTests, APausedOcclusionViewRequestsTheHzbBuildOfItsFir
     EXPECT_EQ(wide->FirstLiveFrame, 0u);
 }
 
-// A paused occlusion view asks for the pipelines of its culls: the HZB cull of both phases and the
-// visibility union and aggregate build during the pause.
+// A paused occlusion view builds the HZB pipeline for both phases during the pause.
 TEST(RenderPipelineDeclareTests, APausedOcclusionViewRequestsTheCullPipelinesOfItsFirstLiveFrame)
 {
-    const std::optional<PausedViewBuilds> builds = RunPausedOcclusionView(
-        {"GPUCulling_HzbCulling", "GPUCulling_VisibilityUnion", "GPUCulling_RuntimeVisibility"});
+    const std::optional<PausedViewBuilds> builds = RunPausedOcclusionView({"GPUCulling_HzbCulling"});
     if (!builds)
         GTEST_SKIP() << "No Vulkan device available";
     EXPECT_TRUE(builds->ColdAfterPause.empty()) << "not built in the pause: " << Joined(builds->ColdAfterPause);
@@ -16186,14 +17533,24 @@ struct OcclusionFrameWork
     uint32_t PyramidMipLevels = 0;
     uint32_t DepthResolvedSamples = 0; // of the texture under View.DepthResolved; 0 = none
     uint32_t DepthResolvedFormat = 0;
+    // The passes that write the farthest-sample target, and whether the pyramid build reads it.
+    uint32_t FarthestSampleWriters = 0;
+    bool PyramidReadsFarthestSample = false;
+    // The copies of the view depth that hold the non-occluding heads for the pyramid, and the passes that draw them.
+    uint32_t PyramidHeadsCopies = 0;
+    uint32_t PyramidHeadsDraws = 0;
+    // The texels of the pyramid's mip 0 that OcclusionViewFrames::PyramidReadWidth asks for, row by row.
+    std::vector<float> PyramidMip0;
 };
 
 // The shipped blueprint's occlusion nodes (HZB build, phase-B cull, recover scatter); `reflections` adds
 // ForwardPlus's view parameters, world and reflections, `renderScaleSplit` a split, `depthResolve` a
-// DepthResolve node before the HZB build, and `depthResolveOutput` that node's publish name.
+// DepthResolve node after the recover, `depthResolveOutput` that node's publish name, and `nearestPyramid`
+// an HZBBuild node that reduces View.DepthResolved to the nearest depth.
 RenderPipelineBlueprint OcclusionViewBlueprint(bool reflections, bool renderScaleSplit = false,
                                                bool depthResolve = false, uint32_t prepassDepthSamples = 0u,
-                                               const char* depthResolveOutput = nullptr)
+                                               const char* depthResolveOutput = nullptr,
+                                               bool nearestPyramid = false)
 {
     RenderPipelineBlueprint bp;
     bp.pipelineName = "PyramidRest";
@@ -16219,6 +17576,8 @@ RenderPipelineBlueprint OcclusionViewBlueprint(bool reflections, bool renderScal
                  R"(,"extent":{"scale":[1,1]},"usage":["depthStencil","shaderResource"]})"});
         addPass("DepthPrepass", "DepthPrepass", R"({"id":"DepthPrepass","type":"DepthPrepass","depth":"PrepassDepth"})");
     }
+    for (const char* type : {"HZBBuild", "OcclusionCullP2", "ScatterB"})
+        addPass(type, type, std::string(R"({"id":")") + type + R"(","type":")" + type + R"("})");
     if (reflections)
     {
         addPass("ViewParams", "ViewParamsUpload", R"({"id":"ViewParams","type":"ViewParamsUpload"})");
@@ -16234,8 +17593,8 @@ RenderPipelineBlueprint OcclusionViewBlueprint(bool reflections, bool renderScal
     }
     else if (depthResolve)
         addPass("DepthResolve", "DepthResolve", R"({"id":"DepthResolve","type":"DepthResolve"})");
-    for (const char* type : {"HZBBuild", "OcclusionCullP2", "ScatterB"})
-        addPass(type, type, std::string(R"({"id":")") + type + R"(","type":")" + type + R"("})");
+    if (nearestPyramid)
+        addPass("NearestHiZ", "HZBBuild", R"({"id":"NearestHiZ","type":"HZBBuild","reduce":"nearest"})");
     if (renderScaleSplit)
     {
         bp.worldColorResolveTargetRef = "SceneColor";
@@ -16275,7 +17634,7 @@ RenderPipelineBlueprint OcclusionViewBlueprint(bool reflections, bool renderScal
 }
 
 // One occlusion view on the nodes of OcclusionViewBlueprint, declared and executed one frame at a
-// time through the frame spine's culling steps, the pipeline and the visibility epilogue.
+// time through the frame spine's culling steps and the pipeline.
 struct OcclusionViewFrames
 {
     IDevice* Device = nullptr;
@@ -16294,6 +17653,15 @@ struct OcclusionViewFrames
     bool DepthResolve = false; // the blueprint runs a DepthResolve node (OcclusionViewBlueprint)
     bool PrepassDepth = false; // the blueprint runs a DepthPrepass node into its own depth at Samples
     const char* DepthResolveOutput = nullptr; // the DepthResolve node's output; null: View.DepthResolved
+    bool NearestPyramid = false; // the blueprint runs a nearest-depth HZBBuild node, a reader of View.DepthResolved
+    bool CameraPrepass = false; // a DepthPrepass node draws into the view depth first
+    bool FrustumOnly = false;   // the view culls by frustum alone: it reserves no phase-B slice
+    TextureHandle OutsideDepth{}; // with a handle, the view depth is an outside import of this new texture
+    // Emits the frame's depth draws after BuildWorldBatchKeys, which clears the view's prepass streams.
+    std::function<void(RenderServices&, ViewId)> EmitDraws;
+    // With a width, each frame reads back that many texels of the first PyramidReadHeight rows of mip 0.
+    uint32_t PyramidReadWidth = 0u;
+    uint32_t PyramidReadHeight = 1u;
 
     // With `reflections`, screen-space reflections are active for the view, as in SssrGateRig.
     bool Init(IDevice& device, bool reflections, bool renderScaleSplit = false)
@@ -16308,19 +17676,31 @@ struct OcclusionViewFrames
         clear.clearColor = true;
         clear.clearDepth = true;
         Rs.Views().SetViewTargets(View, 0, 0, 0, clear);
-        if (reflections)
+        // The nearest-depth pyramid also builds only for a view with active reflections.
+        if (reflections || NearestPyramid)
         {
             PostProcessSettings reflectionsOn{};
             reflectionsOn.SSSRIntensity = 1.0f;
             Rs.Views().SetViewPostProcessOverride(View, reflectionsOn);
-            Rs.EnsureFeature<ImageBasedLightingFeature>().Initialize(Device);
         }
-        Scene.Set(Rs, Camera, View, /*frustumStrategy=*/false, /*empty=*/false);
+        if (reflections)
+            Rs.EnsureFeature<ImageBasedLightingFeature>().Initialize(Device);
+        Scene.Set(Rs, Camera, View, FrustumOnly, /*empty=*/false);
         Nodes::RegisterEngineNodeTypes(Registry);
         Instance = std::make_unique<RenderPipelineInstance>(Rs, Registry);
-        Instance->SetBlueprint(
-            OcclusionViewBlueprint(reflections, renderScaleSplit, DepthResolve, PrepassDepth ? Samples : 0u,
-                                   DepthResolveOutput));
+        RenderPipelineBlueprint blueprint = OcclusionViewBlueprint(reflections, renderScaleSplit, DepthResolve,
+                                                                   PrepassDepth ? Samples : 0u, DepthResolveOutput,
+                                                                   NearestPyramid);
+        if (CameraPrepass)
+        {
+            RenderPipelineBlueprint::Pass prepass;
+            prepass.id = "CameraPrepass";
+            prepass.type = "DepthPrepass";
+            prepass.perView = true;
+            prepass.passJson = R"({"id":"CameraPrepass","type":"DepthPrepass","clearDepthValue":0.0})";
+            blueprint.passes.insert(blueprint.passes.begin(), prepass);
+        }
+        Instance->SetBlueprint(blueprint);
         Pools = std::make_unique<FramePools>(Device);
         Frame = std::make_unique<RenderGraph::RGFrame>(Device, &Pools->Persistent, &Pools->Transient, &Pools->Ring);
         return true;
@@ -16337,13 +17717,19 @@ struct OcclusionViewFrames
         depthDesc.width = TargetWidth;
         depthDesc.height = TargetHeight;
         const RenderGraph::RGTexture color = Frame->ImportPersistentTexture("OVF.Color", colorDesc);
-        const RenderGraph::RGTexture depth = Frame->ImportPersistentTexture("OVF.Depth", depthDesc);
+        const RenderGraph::RGTexture depth =
+            OutsideDepth.IsValid() ? Frame->ImportExternalTexture("OVF.OutsideDepth", OutsideDepth,
+                                                                  Rendering::ResourceState::Undefined)
+                                   : Frame->ImportPersistentTexture("OVF.Depth", depthDesc);
         Rs.BeginWorldDrawFrame();
         Scene.ScheduleCullingAndScatter(Rs, View, *Frame);
+        if (EmitDraws)
+            EmitDraws(Rs, View);
         const std::vector<ViewTargetsRG> targets = {ViewTargetsRG{View, color, depth, {}}};
         const std::vector<Rendering::ViewDesc> views(Rs.Views().GetViews().begin(), Rs.Views().GetViews().end());
         Instance->Declare(*Frame, targets, views);
-        PausedOcclusionScene::ScheduleVisibilityEpilogue(Rs, View, *Frame, *Instance);
+        PausedOcclusionScene::MarkPyramidOutput(View, *Frame, *Instance);
+        std::shared_ptr<Rendering::RGReadbackTicket> pyramidTicket;
 
         OcclusionFrameWork work{};
         work.CullElided = Rs.GetGPUCullingPipeline()->WasElidedThisFrame();
@@ -16352,6 +17738,7 @@ struct OcclusionViewFrames
         work.PyramidBuilt = RGQuery::CountDeclared(graph, RGQuery::Family{"HZBBuild"}) != 0u;
         work.ReflectionPyramidBuilt = RGQuery::CountDeclared(graph, RGQuery::Family{"SSRHiZ"}) != 0u;
         work.PhaseBCull = RGQuery::CountDeclared(graph, RGQuery::Exact{phaseBCull}) == 1u;
+        CountPyramidHeadsPasses(graph, work);
         if (const auto* resources = Instance->FrameResourcesFor(Frame.get()))
         {
             const auto hzbIt = resources->Textures.find({View, "View.HZB"});
@@ -16361,6 +17748,10 @@ struct OcclusionViewFrames
                 work.PyramidWidth = hzbDesc.Width;
                 work.PyramidHeight = hzbDesc.Height;
                 work.PyramidMipLevels = hzbDesc.MipLevels;
+                if (PyramidReadWidth > 0u && work.PyramidBuilt)
+                    pyramidTicket = Rendering::RequestTextureSubresourceReadbackRG(
+                        Device, *Frame, hzbIt->second, 0u, 0u, 0u, 0u, PyramidReadWidth, PyramidReadHeight,
+                        "OVF.PyramidMip0");
             }
             const auto depthIt = resources->Textures.find({View, "View.DepthResolved"});
             if (depthIt != resources->Textures.end() && depthIt->second.IsValid())
@@ -16370,10 +17761,44 @@ struct OcclusionViewFrames
                 work.DepthResolvedFormat = depthResolvedDesc.Format;
             }
         }
+        CountFarthestSampleAccesses(graph, work);
         Frame->MarkOutput(color);
         Frame->Execute();
+        Rendering::OnFrameSubmittedReadbacksRG(*Frame, Frame->SubmissionToken());
         Device->WaitForIdle();
+        Rendering::ViewReadbackResult pyramid{};
+        if (pyramidTicket && pyramidTicket->TryGet(pyramid) && pyramid.format == TextureFormat::R32_FLOAT)
+        {
+            work.PyramidMip0.resize(pyramid.pixels.size() / sizeof(float));
+            std::memcpy(work.PyramidMip0.data(), pyramid.pixels.data(), work.PyramidMip0.size() * sizeof(float));
+        }
         return work;
+    }
+
+    // The farthest-sample target by its pool name: every pass that writes it, and whether a pyramid
+    // build pass reads it.
+    static void CountFarthestSampleAccesses(const RenderGraph::RGGraph& graph, OcclusionFrameWork& work)
+    {
+        for (const RenderGraph::RGAccessRecord& a : graph.Accesses())
+        {
+            const char* name = graph.ResourceName(a.Resource);
+            if (!name || !std::string_view(name).ends_with(".FarthestSample"))
+                continue;
+            if (RenderGraph::IsWrite(a.Access))
+                ++work.FarthestSampleWriters;
+            else if (std::string_view(graph.PassName(a.Pass)).find("HZBBuild") != std::string_view::npos)
+                work.PyramidReadsFarthestSample = true;
+        }
+    }
+
+    static void CountPyramidHeadsPasses(const RenderGraph::RGGraph& graph, OcclusionFrameWork& work)
+    {
+        for (RenderGraph::RGPassId pass = 0; pass < graph.PassCount(); ++pass)
+        {
+            const std::string_view name = graph.PassName(pass);
+            work.PyramidHeadsCopies += name.find("HZBBuild.HeadsDepth") != std::string_view::npos ? 1u : 0u;
+            work.PyramidHeadsDraws += name.ends_with("NonOccludingInPyramid") ? 1u : 0u;
+        }
     }
 
     // Steps until the cull elides and returns that frame. Every frame builds the pyramid exactly
@@ -16441,10 +17866,8 @@ TEST(RenderPipelineDeclareTests, TheOcclusionPyramidIsBuiltInExactlyTheFramesWho
 namespace
 {
 // Builds the occlusion pyramid of a WxH view with a D32 depth at `samples` under the validation layer,
-// and expects no layer message and no sampler left when the pipeline goes. The pyramid reads the
-// one-sample View.DepthResolved; at more than one sample only a DepthResolve node publishes it.
-void ExpectTheOcclusionPyramidBuildIsValid(uint32_t width, uint32_t height, uint32_t samples = 1u,
-                                           bool depthResolve = false)
+// and expects no layer message and no sampler left when the pipeline goes.
+void ExpectTheOcclusionPyramidBuildIsValid(uint32_t width, uint32_t height, uint32_t samples = 1u)
 {
     // Count every message of the build instead of stopping the process at the first one. The engine reads the switch
     // once, at the first message of the process that would trap, and keeps that value: when that read falls inside
@@ -16466,14 +17889,10 @@ void ExpectTheOcclusionPyramidBuildIsValid(uint32_t width, uint32_t height, uint
         frames.TargetWidth = width;
         frames.TargetHeight = height;
         frames.Samples = samples;
-        frames.DepthResolve = depthResolve;
         ASSERT_TRUE(frames.Init(*device, /*reflections=*/false));
         const OcclusionFrameWork first = frames.Step();
-        const bool oneSampleDepth = samples == 1u || depthResolve;
-        EXPECT_EQ(first.PyramidBuilt, oneSampleDepth);
-        EXPECT_EQ(first.DepthResolvedSamples, oneSampleDepth ? 1u : 0u);
-        if (oneSampleDepth)
-            EXPECT_EQ(first.PyramidWidth, width);
+        EXPECT_TRUE(first.PyramidBuilt);
+        EXPECT_EQ(first.PyramidWidth, width);
         device->WaitForIdle();
         frames.Rs.Shutdown();
     }
@@ -16504,17 +17923,10 @@ TEST(RenderPipelineDeclareTests, ThePerMipChainPyramidBuildReadsTheDepthWithoutV
     ExpectTheOcclusionPyramidBuildIsValid(4352u, 64u);
 }
 
-// A view at four samples builds its pyramid from the R32F resolve of its depth.
+// A view at four samples builds its pyramid from its own copy of the multisampled depth, with no DepthResolve node.
 TEST(RenderPipelineDeclareTests, TheMultisampledPyramidBuildReadsTheDepthWithoutValidationMessages)
 {
-    ExpectTheOcclusionPyramidBuildIsValid(64u, 64u, 4u, /*depthResolve=*/true);
-}
-
-// A view at four samples with no DepthResolve node skips the pyramid: the build never samples the
-// multisampled depth.
-TEST(RenderPipelineDeclareTests, AMultisampledViewWithoutADepthResolveSkipsThePyramidWithoutValidationMessages)
-{
-    ExpectTheOcclusionPyramidBuildIsValid(64u, 64u, 4u, /*depthResolve=*/false);
+    ExpectTheOcclusionPyramidBuildIsValid(64u, 64u, 4u);
 }
 
 // On a multisampled view, View.DepthResolved holds only the DepthResolve node's one-sample R32F copy.
@@ -16526,11 +17938,12 @@ TEST(RenderPipelineDeclareTests, AMultisampledViewPublishesTheResolvedDepthOnlyF
     const std::unique_ptr<IDevice> device = CreateVulkanDeviceFast();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
-    constexpr const char* kWarning = "has no View.DepthResolved when 'HZBBuild' reads it";
+    constexpr const char* kWarning = "has no View.DepthResolved when 'NearestHiZ' reads it";
     {
         std::vector<std::string> log;
         OcclusionViewFrames frames;
         frames.Samples = 4u;
+        frames.NearestPyramid = true;
         ASSERT_TRUE(frames.Init(*device, /*reflections=*/false));
         OcclusionFrameWork first{};
         OcclusionFrameWork second{};
@@ -16541,7 +17954,7 @@ TEST(RenderPipelineDeclareTests, AMultisampledViewPublishesTheResolvedDepthOnlyF
         }
         EXPECT_EQ(first.DepthResolvedSamples, 0u) << "the multisampled depth is never published as resolved";
         EXPECT_EQ(second.DepthResolvedSamples, 0u);
-        EXPECT_FALSE(first.PyramidBuilt);
+        EXPECT_FALSE(first.ReflectionPyramidBuilt);
         EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(log, kWarning), 1u) << "one warning across frames";
         const std::string warning = GameEngine::TestLog::FirstLineContaining(log, kWarning);
         EXPECT_NE(warning.find("RenderPipeline 'PyramidRest': view " + std::to_string(static_cast<uint32_t>(frames.View)) +
@@ -16556,6 +17969,7 @@ TEST(RenderPipelineDeclareTests, AMultisampledViewPublishesTheResolvedDepthOnlyF
         OcclusionViewFrames frames;
         frames.Samples = 4u;
         frames.DepthResolve = true;
+        frames.NearestPyramid = true;
         ASSERT_TRUE(frames.Init(*device, /*reflections=*/false));
         OcclusionFrameWork first{};
         {
@@ -16564,7 +17978,7 @@ TEST(RenderPipelineDeclareTests, AMultisampledViewPublishesTheResolvedDepthOnlyF
         }
         EXPECT_EQ(first.DepthResolvedSamples, 1u);
         EXPECT_EQ(first.DepthResolvedFormat, static_cast<uint32_t>(TextureFormat::R32_FLOAT));
-        EXPECT_TRUE(first.PyramidBuilt);
+        EXPECT_TRUE(first.ReflectionPyramidBuilt);
         EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(log, kWarning), 0u);
         frames.Rs.Shutdown();
     }
@@ -16572,17 +17986,18 @@ TEST(RenderPipelineDeclareTests, AMultisampledViewPublishesTheResolvedDepthOnlyF
         OcclusionViewFrames frames;
         frames.Samples = 4u;
         frames.PrepassDepth = true;
+        frames.NearestPyramid = true;
         ASSERT_TRUE(frames.Init(*device, /*reflections=*/false));
         const OcclusionFrameWork first = frames.Step();
         EXPECT_EQ(first.DepthResolvedSamples, 0u) << "a four-sample prepass depth is never published as resolved";
-        EXPECT_FALSE(first.PyramidBuilt);
+        EXPECT_FALSE(first.ReflectionPyramidBuilt);
         frames.Rs.Shutdown();
     }
     device->WaitForIdle();
 }
 
 // A DepthResolve node that publishes its copy under another name leaves View.DepthResolved empty on a
-// multisampled view: the pyramid build finds nothing and warns, as with no node at all.
+// multisampled view: the nearest-depth pyramid finds nothing and warns, as with no node at all.
 TEST(RenderPipelineDeclareTests, ADepthResolveNodeThatPublishesUnderAnotherNameLeavesTheReadersWarned)
 {
     const std::unique_ptr<IDevice> device = CreateVulkanDeviceFast();
@@ -16594,6 +18009,7 @@ TEST(RenderPipelineDeclareTests, ADepthResolveNodeThatPublishesUnderAnotherNameL
         frames.Samples = 4u;
         frames.DepthResolve = true;
         frames.DepthResolveOutput = "Renamed.DepthCopy";
+        frames.NearestPyramid = true;
         ASSERT_TRUE(frames.Init(*device, /*reflections=*/false));
         OcclusionFrameWork first{};
         {
@@ -16601,9 +18017,434 @@ TEST(RenderPipelineDeclareTests, ADepthResolveNodeThatPublishesUnderAnotherNameL
             first = frames.Step();
         }
         EXPECT_EQ(first.DepthResolvedSamples, 0u);
-        EXPECT_FALSE(first.PyramidBuilt);
-        EXPECT_EQ(GameEngine::TestLog::CountLinesContaining(log, "has no View.DepthResolved when 'HZBBuild' reads it"),
-                  1u);
+        EXPECT_FALSE(first.ReflectionPyramidBuilt);
+        EXPECT_EQ(
+            GameEngine::TestLog::CountLinesContaining(log, "has no View.DepthResolved when 'NearestHiZ' reads it"),
+            1u);
+        frames.Rs.Shutdown();
+    }
+    device->WaitForIdle();
+}
+
+namespace
+{
+// The samples that a seed draw covers in each pixel of an even column. A seed draw covers every sample
+// of each pixel in an odd column.
+enum class EvenColumnSamples
+{
+    Every,
+    OnlyTheFirst,
+    AllButTheLast,
+};
+
+const char* EvenColumnSamplesName(EvenColumnSamples samples)
+{
+    switch (samples)
+    {
+    case EvenColumnSamples::Every:
+        return "every sample";
+    case EvenColumnSamples::OnlyTheFirst:
+        return "only the first sample";
+    case EvenColumnSamples::AllButTheLast:
+        return "all samples but the last";
+    }
+    return "";
+}
+
+// Depth-only draws of a full-screen triangle at one reverse-Z depth, for the camera prepass
+// (EmitDepthCommand) or as a non-occluding prepass head (EmitForwardCommand).
+struct DepthSeedDraws
+{
+    IDevice* Device = nullptr;
+    Rendering::BufferHandle Indices{};
+    Rendering::ShaderMeta NoBindings{};
+    std::string Why;
+
+    bool Create(IDevice& device)
+    {
+        Device = &device;
+        if (!ShaderCompileService::IsCompilerAvailable())
+        {
+            Why = "no shader compiler in this build";
+            return false;
+        }
+        Rendering::BufferDesc ib{};
+        ib.size = 3u * sizeof(uint32_t);
+        ib.usage = static_cast<uint32_t>(Rendering::BufferUsage::Index);
+        ib.memoryUsage = Rendering::BufferMemoryUsage::Upload;
+        Indices = device.CreateBuffer(ib);
+        void* mapped = Indices.IsValid() ? device.MapBuffer(Indices) : nullptr;
+        if (!mapped)
+        {
+            Why = "no index buffer";
+            return false;
+        }
+        const uint32_t triangle[] = {0u, 1u, 2u};
+        std::memcpy(mapped, triangle, sizeof(triangle));
+        device.UnmapBuffer(Indices);
+        return true;
+    }
+
+    // An invalid draw (no pipeline) when the compile fails; Why says why. `samples` is the view's sample count.
+    DrawCommand Draw(float depth, EvenColumnSamples evenColumns, uint32_t samples)
+    {
+        namespace fs = std::filesystem;
+        const fs::path root = fs::temp_directory_path() / ("ge_depth_seed_" + GUID::Generate().ToString());
+        ShaderProgramCompileRequest req{};
+        req.debugName = "DepthSeed";
+        req.baseDirectory = root;
+        req.cacheRoot = root / ".Cache" / "Shaders";
+        ShaderStageCompileSpec vs{};
+        vs.stage = "vs";
+        vs.sourcePath = root / "depth_seed.vert";
+        vs.inlineSource = "#version 450\nvoid main()\n{\n"
+                          "    const vec2 p[3] = vec2[3](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));\n"
+                          "    gl_Position = vec4(p[gl_VertexIndex], " + std::to_string(depth) + ", 1.0);\n}\n";
+        ShaderStageCompileSpec fsSpec{};
+        fsSpec.stage = "fs";
+        fsSpec.sourcePath = root / "depth_seed.frag";
+        const std::string evenColumnMask = evenColumns == EvenColumnSamples::OnlyTheFirst
+                                               ? std::string("1")
+                                               : "~(1 << " + std::to_string(samples - 1u) + ")";
+        fsSpec.inlineSource = "#version 450\nvoid main()\n{\n";
+        if (evenColumns != EvenColumnSamples::Every)
+            fsSpec.inlineSource += "    gl_SampleMask[0] = (int(gl_FragCoord.x) & 1) == 0 ? " + evenColumnMask + " : -1;\n";
+        fsSpec.inlineSource += "}\n";
+        req.stages = {vs, fsSpec};
+        ShaderProgramCompileResult result{};
+        std::string error;
+        const bool compiled = ShaderCompileService::CompileProgramToCache(req, ShaderSourceKind::SpirV, result, &error) &&
+                              result.stageBytes.count("vs") && result.stageBytes.count("fs");
+        std::error_code ec;
+        fs::remove_all(root, ec);
+        if (!compiled)
+        {
+            Why = "seed compile failed: " + error;
+            return {};
+        }
+        Rendering::GraphicsPipelineDesc gd{};
+        gd.VertexShader = std::make_shared<const std::vector<uint8_t>>(result.stageBytes.at("vs"));
+        gd.PixelShader = std::make_shared<const std::vector<uint8_t>>(result.stageBytes.at("fs"));
+        gd.Rasterization.cullMode = CullModeFlagBits::None;
+        gd.DepthStencil.depthTestEnable = true;
+        gd.DepthStencil.depthWriteEnable = true;
+        gd.DepthStencil.depthCompareOp = CompareOp::GreaterOrEqual;
+        Rendering::DynamicStateInfo dynamic{};
+        dynamic.states = {Rendering::DynamicState::Viewport, Rendering::DynamicState::Scissor};
+        gd.DynamicState = dynamic;
+        gd.DebugName = "DepthSeed";
+        DrawCommand draw{};
+        draw.InternedPipeline = Device->InternGraphicsPipeline(gd);
+        draw.PipelineMeta = &NoBindings;
+        draw.Geometry.AltGeom.IB = Indices;
+        draw.IndexCount = 3u;
+        return draw;
+    }
+
+    void Destroy()
+    {
+        if (Indices.IsValid())
+            Device->DestroyBuffer(Indices);
+        Indices = {};
+    }
+};
+
+// The occlusion pyramid's mip 0 of a `samples`-sample view, `width` x 64, after one frame. Without
+// `heads`, the camera prepass draws depth 0.5 on the `seeded` samples of the even columns. With `heads`,
+// the camera prepass draws 0.25 on every sample and a non-occluding head draws 0.75 on the `seeded`
+// samples of the even columns. Returns the first two texels of row 0 (an even and an odd column); empty
+// with `skip` set when the device cannot run the case.
+std::vector<float> PyramidTexelsOverSeededSamples(IDevice& device, uint32_t width, uint32_t samples, bool heads,
+                                                  EvenColumnSamples seeded, std::string& skip)
+{
+    DepthSeedDraws seeds;
+    if (!seeds.Create(device))
+    {
+        skip = seeds.Why;
+        seeds.Destroy();
+        return {};
+    }
+    const DrawCommand occluder =
+        seeds.Draw(heads ? 0.25f : 0.5f, heads ? EvenColumnSamples::Every : seeded, samples);
+    const DrawCommand head = heads ? seeds.Draw(0.75f, seeded, samples) : DrawCommand{};
+    if (!occluder.InternedPipeline.IsValid() || (heads && !head.InternedPipeline.IsValid()))
+    {
+        skip = seeds.Why;
+        seeds.Destroy();
+        return {};
+    }
+    std::vector<float> texels;
+    {
+        OcclusionViewFrames frames;
+        frames.TargetWidth = width;
+        frames.Samples = samples;
+        frames.DepthResolve = true;
+        frames.CameraPrepass = true;
+        frames.PyramidReadWidth = 2u;
+        frames.EmitDraws = [&occluder, &head, heads](RenderServices& rs, ViewId view)
+        {
+            rs.EmitDepthCommand(view, DepthPassType::Prepass, occluder);
+            if (heads)
+                rs.EmitForwardCommand(view, DrawCommand{}, ForwardDrawDepth::PrepassNonOccluding, &head);
+        };
+        if (frames.Init(device, /*reflections=*/false))
+        {
+            const OcclusionFrameWork first = frames.Step();
+            EXPECT_TRUE(first.PyramidBuilt);
+            texels = first.PyramidMip0;
+        }
+        else
+            ADD_FAILURE() << "the occlusion view did not initialize";
+        frames.Rs.Shutdown();
+    }
+    device.WaitForIdle();
+    seeds.Destroy();
+    return texels;
+}
+
+// Expects the pyramid's mip 0 of every sample count and both builds over the seeded depth. A one-sample view has no
+// other samples to see through, so only `heads` runs at 1x.
+void ExpectThePyramidHoldsTheFarthestSample(bool heads, float evenColumn, float oddColumn)
+{
+    const std::unique_ptr<IDevice> device = CreateVulkanDeviceFast();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    const uint32_t maxSamples = device->GetCapabilities().maxMSAASamples;
+    std::vector<std::string> notRun;
+    for (const uint32_t samples : {1u, 2u, 4u, 8u})
+    {
+        if (samples == 1u && !heads)
+            continue;
+        if (samples > maxSamples)
+        {
+            notRun.push_back(std::to_string(samples) + "x (the device stops at " + std::to_string(maxSamples) + "x)");
+            continue;
+        }
+        // 64 wide builds in the two-dispatch path, 4352 wide in the per-mip chain.
+        for (const uint32_t width : {64u, 4352u})
+        {
+            for (const EvenColumnSamples seeded : {EvenColumnSamples::OnlyTheFirst, EvenColumnSamples::AllButTheLast})
+            {
+                SCOPED_TRACE(std::to_string(samples) + "x, " + std::to_string(width) + " wide, seeded on " +
+                             EvenColumnSamplesName(seeded));
+                std::string skip;
+                const std::vector<float> texels =
+                    PyramidTexelsOverSeededSamples(*device, width, samples, heads, seeded, skip);
+                if (!skip.empty())
+                {
+                    device->Shutdown();
+                    GTEST_SKIP() << skip;
+                }
+                ASSERT_EQ(texels.size(), 2u) << "the pyramid's mip 0 was not read back";
+                // At 1x the first sample is the whole pixel, and all but the last sample is no sample.
+                const bool evenIsCovered = samples == 1u && seeded == EvenColumnSamples::OnlyTheFirst;
+                EXPECT_FLOAT_EQ(texels[0], evenIsCovered ? oddColumn : evenColumn)
+                    << "an even column: the depth seen through its other samples";
+                EXPECT_FLOAT_EQ(texels[1], oddColumn) << "an odd column: every sample holds the seeded depth";
+            }
+        }
+    }
+    device->Shutdown();
+    if (!notRun.empty())
+        GTEST_SKIP() << "not run at " << notRun.front();
+}
+
+// The phase-B occlusion statistics of one frame of a 4x orthographic view. The prepass draws depth 0.5 (z 500.05)
+// on the `seeded` samples of the even columns and on every sample of the odd columns, in front of a sphere of
+// radius 1 at z 800 at the view's center. Empty, with `skip` set, when the device cannot run the case.
+std::optional<GPUCullingPipeline::OcclusionStats> OcclusionStatsBehindSeededSamples(IDevice& device,
+                                                                                      EvenColumnSamples seeded,
+                                                                                      std::string& skip)
+{
+    constexpr uint32_t kSamples = 4u;
+    constexpr float kHalfExtent = 10.0f;
+    DepthSeedDraws seeds;
+    const DrawCommand occluder = seeds.Create(device) ? seeds.Draw(0.5f, seeded, kSamples) : DrawCommand{};
+    if (!occluder.InternedPipeline.IsValid())
+    {
+        skip = seeds.Why;
+        seeds.Destroy();
+        return std::nullopt;
+    }
+    std::optional<GPUCullingPipeline::OcclusionStats> stats;
+    {
+        OcclusionViewFrames frames;
+        frames.Samples = kSamples;
+        frames.DepthResolve = true;
+        frames.CameraPrepass = true;
+        frames.EmitDraws = [&occluder](RenderServices& rs, ViewId view)
+        { rs.EmitDepthCommand(view, DepthPassType::Prepass, occluder); };
+        if (frames.Init(device, /*reflections=*/false))
+        {
+            CameraData camera{};
+            camera.view = Mathematics::Matrix4x4::Identity();
+            camera.proj = Mathematics::MakeOrthographicLH_ZO_ReverseZ(-kHalfExtent, kHalfExtent, -kHalfExtent,
+                                                                      kHalfExtent, kTestCameraRanges.Near,
+                                                                      kTestCameraRanges.CullingRange);
+            camera.viewProj = camera.proj;
+            frames.Rs.Views().SetCameraData(frames.Camera, ::GameEngine::Tests::TestCameraWithEye(camera),
+                                            kTestCameraRanges);
+            GPUScene& scene = *frames.Rs.GetGPUScene();
+            GPUInstance sphere = scene.GetInstances().front();
+            sphere.boundingCenter = Mathematics::Vector3(0.0f, 0.0f, 800.0f);
+            sphere.boundingRadius = 1.0f;
+            scene.UpdateInstance(0u, sphere);
+            GPUCullingPipeline& culling = *frames.Rs.GetGPUCullingPipeline();
+            culling.ReadOcclusionStats(); // the first read starts the copies
+            EXPECT_TRUE(frames.Step().PhaseBCull);
+            culling.OnFrameSubmitted(*frames.Frame, frames.Frame->SubmissionToken());
+            const GPUCullingPipeline::OcclusionStatsReading reading = culling.ReadOcclusionStats();
+            if (reading.valid)
+                stats = reading.stats;
+        }
+        else
+            ADD_FAILURE() << "the occlusion view did not initialize";
+        frames.Rs.Shutdown();
+    }
+    device.WaitForIdle();
+    seeds.Destroy();
+    return stats;
+}
+} // namespace
+
+// A surface that leaves out a sample of a pixel (the last one, or all but the first) shows what is behind
+// it there. The occlusion pyramid's mip 0 holds the farthest sample of each pixel (reverse-Z: the
+// minimum), so the phase-B cull never hides a thing the frame shows through the uncovered samples.
+TEST(RenderPipelineDeclareTests, TheOcclusionPyramidOfAMultisampledViewHoldsTheFarthestSampleOfEachPixel)
+{
+    ExpectThePyramidHoldsTheFarthestSample(/*heads=*/false, /*evenColumn=*/0.0f, /*oddColumn=*/0.5f);
+}
+
+// The pyramid holds the non-occluding heads (grass), as at one sample: its source is a copy that has them.
+// A nearer head that leaves out a sample leaves the occluder's depth there, so that pixel holds the
+// occluder's depth; a head on every sample holds the head's depth.
+TEST(RenderPipelineDeclareTests, TheOcclusionPyramidHoldsTheFarthestSampleOverTheNonOccludingHeads)
+{
+    ExpectThePyramidHoldsTheFarthestSample(/*heads=*/true, /*evenColumn=*/0.25f, /*oddColumn=*/0.75f);
+}
+
+// The copy of the view depth that holds the heads exists only for the pyramid. A frame that builds none (the
+// cull is elided) and a view that draws no heads declare no copy and no second draw of the heads.
+TEST(RenderPipelineDeclareTests, OnlyAFrameThatBuildsThePyramidCopiesTheViewDepthForTheHeads)
+{
+    const std::unique_ptr<IDevice> device = CreateVulkanDeviceFast();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    for (const bool drawsHeads : {false, true})
+    {
+        SCOPED_TRACE(testing::Message() << "heads " << drawsHeads);
+        const DrawCommand head{};
+        OcclusionViewFrames frames;
+        frames.DepthResolve = true;
+        frames.CameraPrepass = true;
+        frames.EmitDraws = [&head, drawsHeads](RenderServices& rs, ViewId view)
+        {
+            if (drawsHeads)
+                rs.EmitForwardCommand(view, DrawCommand{}, ForwardDrawDepth::PrepassNonOccluding, &head);
+        };
+        ASSERT_TRUE(frames.Init(*device, /*reflections=*/false));
+        const OcclusionFrameWork first = frames.Step();
+        EXPECT_TRUE(first.PyramidBuilt);
+        EXPECT_EQ(first.PyramidHeadsCopies, drawsHeads ? 1u : 0u);
+        EXPECT_EQ(first.PyramidHeadsDraws, drawsHeads ? 1u : 0u);
+        const OcclusionFrameWork elided = frames.StepUntilTheCullElides("still camera");
+        EXPECT_EQ(elided.PyramidHeadsCopies, 0u);
+        EXPECT_EQ(elided.PyramidHeadsDraws, 0u);
+        frames.Rs.Shutdown();
+    }
+    device->WaitForIdle();
+}
+
+// The graph does not know the usage of an outside import, so a view depth that a host imports that way counts as
+// copyable: the pyramid takes its copy and draws the heads on it.
+TEST(RenderPipelineDeclareTests, ThePyramidCopiesAViewDepthOfUnknownUsageForTheHeads)
+{
+    const std::unique_ptr<IDevice> device = CreateVulkanDeviceFast();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    OcclusionViewFrames frames;
+    TextureDesc depthDesc = DepthTargetDesc();
+    depthDesc.width = frames.TargetWidth;
+    depthDesc.height = frames.TargetHeight;
+    frames.OutsideDepth = device->CreateTexture(depthDesc);
+    ASSERT_TRUE(frames.OutsideDepth.IsValid());
+    frames.DepthResolve = true;
+    frames.CameraPrepass = true;
+    const DrawCommand head{};
+    frames.EmitDraws = [&head](RenderServices& rs, ViewId view)
+    { rs.EmitForwardCommand(view, DrawCommand{}, ForwardDrawDepth::PrepassNonOccluding, &head); };
+    ASSERT_TRUE(frames.Init(*device, /*reflections=*/false));
+    const OcclusionFrameWork work = frames.Step();
+    EXPECT_TRUE(work.PyramidBuilt);
+    EXPECT_EQ(work.PyramidHeadsCopies, 1u);
+    EXPECT_EQ(work.PyramidHeadsDraws, 1u);
+    frames.Rs.Shutdown();
+    device->WaitForIdle();
+    device->DestroyTexture(frames.OutsideDepth);
+}
+
+// A thin occluder that covers one sample of each pixel leaves the other samples of the pixel in view. The
+// phase-B cull of a 4x view keeps a sphere behind such an occluder, and culls it behind one on every sample.
+TEST(RenderPipelineDeclareTests, ThePhaseBCullOfAMultisampledViewKeepsWhatShowsThroughTheOtherSamples)
+{
+    const std::unique_ptr<IDevice> device = CreateVulkanDeviceFast();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    if (device->GetCapabilities().maxMSAASamples < 4u)
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "the device stops below 4x";
+    }
+    struct Case
+    {
+        EvenColumnSamples Seeded;
+        uint32_t HzbCulled;
+    };
+    for (const Case c : {Case{EvenColumnSamples::OnlyTheFirst, 0u}, Case{EvenColumnSamples::Every, 1u}})
+    {
+        SCOPED_TRACE(std::string("even columns seeded on ") + EvenColumnSamplesName(c.Seeded));
+        std::string skip;
+        const std::optional<GPUCullingPipeline::OcclusionStats> stats =
+            OcclusionStatsBehindSeededSamples(*device, c.Seeded, skip);
+        if (!skip.empty())
+        {
+            device->Shutdown();
+            GTEST_SKIP() << skip;
+        }
+        ASSERT_TRUE(stats.has_value()) << "the phase-B statistics of the frame were not read back";
+        EXPECT_EQ(stats->frustumPassed, 1u) << "the sphere lies in the frustum";
+        EXPECT_EQ(stats->hzbCulled, c.HzbCulled);
+    }
+    device->Shutdown();
+}
+
+// The farthest-sample target exists only for a multisampled view that builds the occlusion pyramid. A
+// single-sample view and a multisampled view that culls by frustum alone declare and write none.
+TEST(RenderPipelineDeclareTests, OnlyAMultisampledOcclusionViewDeclaresTheFarthestSampleTarget)
+{
+    const std::unique_ptr<IDevice> device = CreateVulkanDeviceFast();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    struct Case
+    {
+        const char* Name;
+        uint32_t Samples;
+        bool FrustumOnly;
+        bool Declares;
+    };
+    for (const Case& c : {Case{"one sample, occlusion", 1u, false, false}, Case{"4x, frustum only", 4u, true, false},
+                          Case{"4x, occlusion", 4u, false, true}})
+    {
+        SCOPED_TRACE(c.Name);
+        OcclusionViewFrames frames;
+        frames.Samples = c.Samples;
+        frames.DepthResolve = true;
+        frames.FrustumOnly = c.FrustumOnly;
+        ASSERT_TRUE(frames.Init(*device, /*reflections=*/false));
+        const OcclusionFrameWork first = frames.Step();
+        EXPECT_EQ(first.PyramidBuilt, !c.FrustumOnly);
+        EXPECT_EQ(first.FarthestSampleWriters, c.Declares ? 1u : 0u);
+        EXPECT_EQ(first.PyramidReadsFarthestSample, c.Declares);
         frames.Rs.Shutdown();
     }
     device->WaitForIdle();
@@ -16999,130 +18840,161 @@ TEST(RenderPipelineDeclareTests, EngineOwnedPipelinesAtFourSamplesLeaveNoReaderO
     device->Shutdown();
 }
 
-// The recover pass draws with the keywords of the world pass, so its shader also writes the screen-space
-// reflection slices. It attaches the slices that the world pass wrote, loaded and stored: each output has
-// its target, and the slices keep what the world pass wrote.
-TEST(RenderPipelineDeclareTests, TheRecoverPassAttachesTheReflectionSlicesOfTheWorldPass)
+// The depth of an occlusion view is complete before anything measures it: in the engine's pipelines that cull by
+// occlusion, each pass that reads a copy of the view depth, or the view depth itself, comes after the depth
+// recover of phase B. Only the build of the occlusion pyramid reads the depth before it: phase B culls against it.
+// The non-occluding heads (grass) join the view depth after the recover, and each reader of View.DepthResolved comes
+// after both. The pyramid takes the heads from its own copy.
+TEST(RenderPipelineDeclareTests, EveryReaderOfAnOcclusionViewsDepthComesAfterItsDepthRecover)
 {
     const std::unique_ptr<IDevice> device = CreateVulkanDeviceFast();
     if (!device)
         GTEST_SKIP() << "No Vulkan device available";
     {
-        OcclusionViewFrames frames;
-        ASSERT_TRUE(frames.Init(*device, /*reflections=*/true));
-        frames.Step();
+        RenderServices services;
+        ASSERT_TRUE(services.Initialize(device.get()));
+        const CameraId camera = services.Views().AllocateCamera("DepthOrderCam");
+        const ViewId view = services.Views().AllocateView("DepthOrderView", camera);
+        services.Views().SetViewRenderLayerMask(view, GameEngine::Rendering::RenderLayerMask::Default());
+        Rendering::ViewClearConfig clearConfig{};
+        clearConfig.clearColor = true;
+        clearConfig.clearDepth = true;
+        services.Views().SetViewTargets(view, 0, 0, 0, clearConfig);
+        PausedOcclusionScene scene;
+        scene.Set(services, camera, view, /*frustumStrategy=*/false, /*empty=*/false);
+        // The contact shadows decline an orthographic camera.
+        CameraData perspective{};
+        perspective.view = Mathematics::Matrix4x4::Identity();
+        perspective.proj = Mathematics::MakePerspectiveLH_ZO_ReverseZ(1.0471976f, 1.0f, 0.1f, 200.0f);
+        perspective.viewProj = perspective.proj;
+        perspective.viewProjRel = perspective.viewProj;
+        services.Views().SetCameraData(camera, ::GameEngine::Tests::TestCameraWithEye(perspective), {0.1f, 200.0f});
+        // Ambient occlusion and the contact shadows also measure the depth.
+        PostProcessSettings ambientOcclusion{};
+        ambientOcclusion.AOIntensity = 1.0f;
+        services.Views().SetViewPostProcessOverride(view, ambientOcclusion);
+        ExtractedLight sun{};
+        sun.type = GameEngine::Components::LightType::Directional;
+        sun.castsShadows = 1;
+        sun.castsLight = 1;
+        sun.directionWS[0] = 0.48f; // down and across the view, so the light projects onto the screen
+        sun.directionWS[1] = -0.6f;
+        sun.directionWS[2] = 0.64f;
+        ResolvedShadowSettings contactShadows{};
+        contactShadows.HasOverride = true;
+        contactShadows.ScreenSpaceShadows = true;
 
-        const std::string worldPass =
-            "RenderEntities[PyramidRestView#" + std::to_string(static_cast<uint32_t>(frames.View)) + "]";
-        const std::string recoverPass = worldPass + "B";
-        constexpr uint32_t kColorSlots = 4u;
-        std::array<const RenderGraph::RGAttachmentRec*, kColorSlots> world{};
-        std::array<const RenderGraph::RGAttachmentRec*, kColorSlots> recover{};
-        const RenderGraph::RGGraph& graph = frames.Frame->Graph();
-        for (const RenderGraph::RGAttachmentRec& rec : frames.Frame->Attachments())
+        RenderPipelineNodeRegistry registry;
+        Nodes::RegisterEngineNodeTypes(registry);
+        TerrainECS::RegisterTerrainPipelineNodes(registry);
+        CBTTerrainECS::RegisterCBTPipelineNodes(registry);
+        TerrainGrass::RegisterTerrainGrassPipelineNodes(registry);
+        Ocean::RegisterOceanPipelineNodes(registry);
+        FramePools pools(device.get());
+        RenderPipelineCompiler compiler;
+        uint64_t nextFrameIndex = 0u;
+        const std::string prepassName =
+            "DepthPrepass[DepthOrderView#" + std::to_string(static_cast<uint32_t>(view)) + "]";
+
+        for (const char* fileName : {"ForwardPlus.rendergraph", "ForwardPlus_DebugOverlay.rendergraph"})
         {
-            if (rec.IsDepth || rec.Slot >= kColorSlots)
-                continue;
-            const std::string_view pass = graph.PassName(rec.Pass);
-            if (pass == worldPass)
-                world[rec.Slot] = &rec;
-            else if (pass == recoverPass)
-                recover[rec.Slot] = &rec;
-        }
-        ASSERT_NE(recover[0], nullptr) << "the view declared no recover pass";
-        for (uint32_t slot = 1u; slot < kColorSlots; ++slot)
-        {
-            ASSERT_NE(world[slot], nullptr) << "the world pass writes no reflection slice at location " << slot;
-            ASSERT_NE(recover[slot], nullptr) << "the recover pass has no target for its output at location " << slot;
-            EXPECT_EQ(recover[slot]->Tex, world[slot]->Tex) << "location " << slot;
-            EXPECT_EQ(recover[slot]->Ops.Load, RenderGraph::RGLoadOp::Load)
-                << "location " << slot << ": the recover pass must keep what the world pass wrote";
-            EXPECT_EQ(recover[slot]->Ops.Store, RenderGraph::RGStoreOp::Store) << "location " << slot;
-        }
-        frames.Rs.Shutdown();
-    }
-    device->Shutdown();
-}
+            const std::filesystem::path path =
+                std::filesystem::path(GE_RENDERER_REPO_ROOT) / "Engine/Assets/RenderPipelines" / fileName;
+            std::ifstream stream(path, std::ios::binary);
+            ASSERT_TRUE(stream.is_open()) << path;
+            std::ostringstream buffer;
+            buffer << stream.rdbuf();
+            const std::string jsonText = buffer.str();
+            RenderPipelineAsset asset(GUID::Null(), path);
+            ASSERT_TRUE(asset.LoadFromData(Vector<uint8>(jsonText.begin(), jsonText.end())));
+            const RenderPipelineBlueprint blueprint = compiler.Compile(asset, registry);
+            ASSERT_FALSE(blueprint.HasErrors()) << path;
+            RenderPipelineInstance instance(services, registry);
+            instance.SetBlueprint(blueprint);
 
-// With MSAA and a DDGI shading-normal target, the world pass draws the reflection slices multisampled,
-// resolves the normal slice into the DDGI target and discards the slices. The recover pass attaches the
-// same slices, discarded, and resolves nothing: a second resolve would overwrite the shading normal from
-// samples that the recover pass did not load.
-TEST(RenderPipelineDeclareTests, TheRecoverPassKeepsTheSlicesThatTheWorldPassDiscardedDiscarded)
-{
-    const std::unique_ptr<IDevice> device = CreateVulkanDeviceFast();
-    if (!device)
-        GTEST_SKIP() << "No Vulkan device available";
-    {
-        OcclusionViewFrames frames;
-        ASSERT_TRUE(frames.Init(*device, /*reflections=*/false));
-        RenderGraph::RGFrame& frame = *frames.Frame;
-        frame.BeginFrame(frames.NextFrameIndex++);
-        constexpr uint32_t kSamples = 4u;
-        RenderServices::WorldPassTargetsRG targets{};
-        targets.Color = frame.ImportPersistentTexture("MsaaDdgi.Color", ColorTargetDesc(kSamples));
-        targets.Depth = frame.ImportPersistentTexture("MsaaDdgi.Depth", DepthTargetDesc(kSamples));
-        targets.Resolve = frame.ImportPersistentTexture("MsaaDdgi.Resolve", ColorTargetDesc());
-        frames.Rs.BeginWorldDrawFrame();
-        frames.Scene.ScheduleCullingAndScatter(frames.Rs, frames.View, frame);
-
-        // The slices as ReflectionsProvider::ContributeWorldPassTargets attaches them for this setup.
-        TextureDesc normalDesc = ColorTargetDesc();
-        normalDesc.format = static_cast<uint32_t>(TextureFormat::R16G16B16A16_FLOAT);
-        TextureDesc sliceDesc = normalDesc;
-        sliceDesc.sampleCount = kSamples;
-        const RenderGraph::RGTexture shadingNormal = frame.ImportPersistentTexture("MsaaDdgi.Normal", normalDesc);
-        RenderGraph::RGAttachmentOps discard{};
-        discard.Load = RenderGraph::RGLoadOp::Clear;
-        discard.Store = RenderGraph::RGStoreOp::DontCare;
-        RenderServices::WorldPassTargetsRG worldTargets = targets;
-        worldTargets.AddExtraColor(1u, frame.CreateTexture("MsaaDdgi.NormalRoughness", sliceDesc), discard,
-                                   shadingNormal);
-        worldTargets.AddExtraColor(2u, frame.CreateTexture("MsaaDdgi.SpecularWeight", sliceDesc), discard);
-        worldTargets.AddExtraColor(3u, frame.CreateTexture("MsaaDdgi.SpecularRadiance", sliceDesc), discard);
-        const Rendering::MaterialKeyword keywords = Rendering::MaterialKeyword::SSSRNormalRoughness;
-        const auto world = frames.Rs.AddWorldPassForView(frame, frames.View, worldTargets, keywords);
-        const auto recover = frames.Rs.AddWorldColorRecoverPassForView(frame, frames.View, targets, keywords,
-                                                                       RenderServices::WorldPassDrawScope::All);
-        ASSERT_TRUE(world.Pass.IsValid());
-        ASSERT_TRUE(recover.Pass.IsValid()) << "the view declared no recover pass";
-
-        uint32_t resolves = 0u;
-        uint32_t recoverSlices = 0u;
-        for (const RenderGraph::RGAttachmentRec& rec : frame.Attachments())
-        {
-            if (rec.IsDepth || rec.Slot == 0u || (rec.Pass != world.Pass.Id && rec.Pass != recover.Pass.Id))
-                continue;
-            const uint32_t location = rec.Slot;
-            ASSERT_LE(location, worldTargets.ExtraColorCount);
-            EXPECT_EQ(rec.Tex, worldTargets.ExtraColor[location - 1u].Texture.Id) << "location " << location;
-            if (rec.Resolve != RenderGraph::kInvalidId)
+            for (const auto& [samples, drawsHeads] : {std::pair{1, false}, {1, true}, {4, false}, {4, true}})
             {
-                ++resolves;
-                EXPECT_EQ(rec.Pass, world.Pass.Id) << "location " << location << ": the recover pass resolves";
-                EXPECT_EQ(rec.Resolve, shadingNormal.Id) << "location " << location;
+                SCOPED_TRACE(testing::Message() << fileName << " at " << samples << "x, heads " << drawsHeads);
+                RenderGraph::RGFrame frame(device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+                frame.BeginFrame(nextFrameIndex++);
+                const bool multisampled = samples > 1;
+                const RenderGraph::RGTexture color =
+                    multisampled ? frame.ImportPersistentTexture("DepthOrder.MsaaColor", SampledMsaaColorDesc())
+                                 : frame.ImportPersistentTexture("DepthOrder.Color", ColorTargetDesc());
+                const RenderGraph::RGTexture depth = frame.ImportPersistentTexture(
+                    multisampled ? "DepthOrder.MsaaDepth" : "DepthOrder.Depth", DepthTargetDesc(samples));
+                const RenderGraph::RGTexture resolve =
+                    multisampled ? frame.ImportPersistentTexture("DepthOrder.Resolve", ColorTargetDesc())
+                                 : RenderGraph::RGTexture{};
+                services.BeginWorldDrawFrame();
+                scene.ScheduleCullingAndScatter(services, view, frame);
+                const DrawCommand head{};
+                if (drawsHeads)
+                    services.EmitForwardCommand(view, DrawCommand{}, ForwardDrawDepth::PrepassNonOccluding, &head);
+                services.SubmitLight(0u, sun);
+                services.SetWorldShadowSettings(0u, contactShadows);
+                const std::vector<ViewTargetsRG> targets = {ViewTargetsRG{view, color, depth, resolve}};
+                const std::vector<Rendering::ViewDesc> views(services.Views().GetViews().begin(),
+                                                             services.Views().GetViews().end());
+                instance.Declare(frame, targets, views); // not executed
+
+                const RenderGraph::RGGraph& graph = frame.Graph();
+                const RenderGraph::RGPassId recover = RGQuery::FindDeclared(graph, RGQuery::Exact{prepassName + "B"});
+                ASSERT_NE(recover, RenderGraph::kInvalidId) << "the view declared no depth recover";
+                const RenderGraph::RGPassId heads =
+                    RGQuery::FindDeclared(graph, RGQuery::Exact{prepassName + "NonOccluding"});
+                ASSERT_EQ(heads != RenderGraph::kInvalidId, drawsHeads);
+                const auto* resources = instance.FrameResourcesFor(&frame);
+                ASSERT_NE(resources, nullptr);
+                const auto sceneDepth = resources->Textures.find({view, Names::View::DepthResolved});
+                ASSERT_NE(sceneDepth, resources->Textures.end());
+                if (drawsHeads)
+                    EXPECT_GT(heads, recover) << "the copy without the heads misses the recovered surfaces";
+                uint32_t readersAfter = 0u;
+                bool ambientOcclusionReads = false;
+                bool contactShadowsRead = false;
+                for (const RenderGraph::RGAccessRecord& access : graph.Accesses())
+                {
+                    // A pass that attaches the depth tests against it and measures nothing.
+                    if (RenderGraph::IsWrite(access.Access) || access.Access == RenderGraph::RGAccess::DepthRead)
+                        continue;
+                    const char* resourceName = graph.ResourceName(access.Resource);
+                    const bool isDepthCopy =
+                        resourceName && std::string_view(resourceName).starts_with("Pipeline.DepthResolved.View");
+                    if (access.Resource != depth.Id && !isDepthCopy)
+                        continue;
+                    const std::string_view passName = graph.PassName(access.Pass);
+                    if (passName.find("HZBBuild") != std::string_view::npos)
+                        continue; // the pyramid is an input of the recover
+                    ambientOcclusionReads = ambientOcclusionReads || passName.find("GTAO") != std::string_view::npos;
+                    contactShadowsRead =
+                        contactShadowsRead || passName.find("ScreenSpaceShadow") != std::string_view::npos;
+                    if (drawsHeads && access.Resource == sceneDepth->second.Id)
+                        EXPECT_GT(access.Pass, heads) << passName << " reads View.DepthResolved without the heads";
+                    EXPECT_GT(access.Pass, recover)
+                        << passName << " reads " << (resourceName ? resourceName : "the view depth")
+                        << " before the depth recover of phase B wrote the depth";
+                    readersAfter += access.Pass > recover ? 1u : 0u;
+                }
+                EXPECT_GE(readersAfter, 2u) << "the pipeline has too few depth readers to judge the order";
+                // The contact shadows take one-sample depth, which a multisampled view has through its resolve.
+                // The debug overlay pipeline runs neither.
+                const bool runsBoth = std::string_view(fileName) == "ForwardPlus.rendergraph";
+                EXPECT_EQ(ambientOcclusionReads, runsBoth) << "the order of ambient occlusion is not judged";
+                EXPECT_EQ(contactShadowsRead, runsBoth) << "the order of the contact shadows is not judged";
             }
-            if (rec.Pass != recover.Pass.Id)
-                continue;
-            ++recoverSlices;
-            EXPECT_EQ(rec.Ops.Load, RenderGraph::RGLoadOp::DontCare) << "location " << location;
-            EXPECT_EQ(rec.Ops.Store, RenderGraph::RGStoreOp::DontCare) << "location " << location;
         }
-        EXPECT_EQ(recoverSlices, 3u) << "the recover pass attaches each slice of the world pass";
-        EXPECT_EQ(resolves, 1u) << "only the world pass resolves the normal slice";
-        frames.Rs.Shutdown();
+        services.Shutdown();
     }
     device->Shutdown();
 }
 
-// A paused occlusion view asks for the draw-stream scatter of its first live frame, and for the group
-// compaction when draw consolidation is on.
+// A paused occlusion view asks for the draw-stream scatter, the row sums and the group compaction of its first live
+// frame.
 TEST(RenderPipelineDeclareTests, APausedOcclusionViewRequestsTheScatterPipelinesOfItsFirstLiveFrame)
 {
-    std::vector<std::string> probed = {"GPUDrawStreamScatter"};
-    if (Rendering::MeshPoolGroupPlan::ConsolidationEnabled())
-        probed.push_back("GPUDrawStreamGroupCompact");
-    const std::optional<PausedViewBuilds> builds = RunPausedOcclusionView(std::move(probed));
+    const std::optional<PausedViewBuilds> builds =
+        RunPausedOcclusionView({"GPUDrawStreamScatter", "GPUDrawStreamRowSums", "GPUDrawStreamGroupCompact"});
     if (!builds)
         GTEST_SKIP() << "No Vulkan device available";
     EXPECT_TRUE(builds->ColdAfterPause.empty()) << "not built in the pause: " << Joined(builds->ColdAfterPause);
@@ -17134,7 +19006,8 @@ TEST(RenderPipelineDeclareTests, APausedOcclusionViewRequestsTheScatterPipelines
 // waits on one.
 TEST(RenderPipelineDeclareTests, ALiveOcclusionViewAsksForItsPyramidCullAndScatterPipelinesBeforeTheirFirstRecord)
 {
-    std::vector<std::string> probed = {"HZBBuild|HZBBuildSPD", "GPUCulling_HzbCulling", "GPUDrawStreamScatter"};
+    std::vector<std::string> probed = {"HZBBuild|HZBBuildSPD", "GPUCulling_HzbCulling", "GPUDrawStreamScatter",
+                                       "GPUDrawStreamRowSums"};
     const std::optional<PausedViewBuilds> builds =
         RunPausedOcclusionView(probed, /*frustumStrategy=*/false, 64u, /*emptyScene=*/false, /*liveFromBoot=*/true);
     if (!builds)
@@ -17198,8 +19071,8 @@ TEST(RenderPipelineDeclareTests, ALiveViewWithAutoExposureAsksForItsMeteringPipe
     EXPECT_EQ(builds->Blocking, 0u) << "a record waited on a pipeline that was not asked for";
 }
 
-// A live view under an atmosphere sky: the declare asks for the four LUT pipelines and the sky draw's
-// pipeline, so no record waits on one. A view with no sky asks for nothing.
+// Even a flat sky prepares the irradiance pipeline so enabling height correction in a live
+// view never waits for its first build. A view with no sky asks for nothing.
 TEST(RenderPipelineDeclareTests, ALiveViewWithASkyAsksForItsLutAndDrawPipelinesBeforeTheirFirstRecord)
 {
     PausedNodeViewSetup setup;
@@ -17211,18 +19084,26 @@ TEST(RenderPipelineDeclareTests, ALiveViewWithASkyAsksForItsLutAndDrawPipelinesB
         GTEST_SKIP() << "No Vulkan device available";
     EXPECT_EQ(noSky->HeldAtDeclare, 0u) << "a view with no sky asks for no pipeline";
     setup.Sky = Rendering::SkySettings{};
+    setup.EnableHeightCorrectionAfterLive = true;
+    const std::optional<PausedViewBuilds> flat = RunPausedNodeView(setup);
+    ASSERT_TRUE(flat);
+    EXPECT_GE(flat->HeldAtDeclare, 5u) << "the flat sky prepares all four LUT pipelines and the draw";
+    EXPECT_EQ(flat->Blocking, 0u) << "enabling height correction in a live view waited for a pipeline";
+
+    setup.EnableHeightCorrectionAfterLive = false;
+    setup.Sky->iblHeightCorrection = true;
     const std::optional<PausedViewBuilds> builds = RunPausedNodeView(setup);
     ASSERT_TRUE(builds);
-    RecordProperty("BlockingBuildsNotAskedAhead", static_cast<int>(builds->Blocking));
+    RecordProperty("BlockingBuildsNotAskedAhead", static_cast<int>(flat->Blocking + builds->Blocking));
     EXPECT_GE(builds->HeldAtDeclare, 5u) << "the declare asks for the four LUT pipelines and the draw's pipeline";
     EXPECT_EQ(builds->Blocking, 0u) << "a record waited on a pipeline that was not asked for";
 }
 
 // A live sky view with its height fog on: the declare asks for the draw variant that the record picks,
 // the plain draw when the view's graph publishes no fog parameters and the fog draw when it does. A
-// paused 4x view asks before its nodes publish the fog parameters, so it asks for no draw. On a device
-// that builds a request on the calling thread, its paused frame builds only the LUT pipelines that its
-// frame declare dispatches.
+// 4x view that pauses after its live frames asks for the draw that they recorded. On a device that builds
+// a request on the calling thread, the paused frame builds only the LUT pipelines that its frame declare
+// dispatches.
 TEST(RenderPipelineDeclareTests, ALiveSkyViewWithHeightFogAsksForTheDrawVariantItsRecordPicks)
 {
     PausedNodeViewSetup setup;
@@ -17258,6 +19139,66 @@ TEST(RenderPipelineDeclareTests, ALiveSkyViewWithHeightFogAsksForTheDrawVariantI
     ASSERT_TRUE(pausedInline);
     EXPECT_EQ(pausedInline->Paused, pausedInline->PausedComputeBuilds)
         << "the paused frame built a draw pipeline on the calling thread";
+}
+
+// A paused sky view with its height fog on asks for each pipeline of its first live frame: the mean of the sky
+// horizon that the fog takes its color from, and the fog draw when a pass ahead of the sky writes the fog
+// parameters, the plain draw when none does.
+TEST(RenderPipelineDeclareTests, APausedSkyViewAsksForTheDrawVariantOfItsFirstLiveFrame)
+{
+    PostProcessSettings fog{};
+    fog.HeightFogIntensity = 1.0f;
+    fog.HeightFogDensity = 0.5f;
+    ASSERT_TRUE(fog.IsHeightFogActive());
+    const PausedNodePass params{"Params", "ViewParamsUpload", R"({"buffer":"ViewParams"})"};
+    const PausedNodePass fogParams{"Fog", "HeightFogParamsUpload", R"({"id":"Fog","type":"HeightFogParamsUpload"})"};
+    const PausedNodePass sky{"Sky", "SkyRender", R"({"id":"Sky","type":"SkyRender","output":"View.Color"})"};
+    for (const std::vector<PausedNodePass>& passes : {std::vector{params, sky}, std::vector{params, fogParams, sky}})
+    {
+        SCOPED_TRACE(passes.size() == 2u ? "no fog parameters" : "fog parameters ahead of the sky");
+        PausedNodeViewSetup setup;
+        setup.Sky = Rendering::SkySettings{};
+        setup.PostProcess = fog;
+        setup.Passes = passes;
+        const std::optional<PausedViewBuilds> builds = RunPausedNodeView(setup);
+        if (!builds)
+            GTEST_SKIP() << "No Vulkan device available";
+        EXPECT_EQ(builds->FirstLiveFrame, 0u) << "the pause left sky pipelines to the first live frame";
+    }
+}
+
+// A paused view with a sun that casts shadows does not know whether its cascades draw. It asks for the compute
+// pipelines that read them: the receiver reduction, the PCSS pyramid and the glare's casters. It also asks for
+// the glare draw, which waits for the transmittance of the first sky record. Without shadows, only for the draw.
+TEST(RenderPipelineDeclareTests, APausedViewBuildsThePipelinesThatReadTheCascadesOfAShadowCastingSun)
+{
+    PausedNodeViewSetup setup;
+    setup.PausesTwoFrames = true;
+    setup.SubmitLight = true;
+    setup.Sky = Rendering::SkySettings{};
+    setup.Resources.push_back(
+        {"HDRFogGlow",
+         R"({"preExposed":true,"kind":"texture","scope":"perView","format":"R16G16B16A16_FLOAT","extent":{"scale":[1,1]},"usage":["renderTarget","shaderResource"]})"});
+    setup.Passes.push_back({"Params", "ViewParamsUpload", R"({"buffer":"ViewParams"})"});
+    setup.Passes.push_back({"Shadows", "ShadowMap", R"({"id":"Shadows","type":"ShadowMap","cascades":2})"});
+    setup.Passes.push_back({"Sky", "SkyRender", R"({"id":"Sky","type":"SkyRender","output":"View.Color"})"});
+    setup.ProbedComputePipelines = {"SDSM_DepthReduce", "ShadowMinMaxPyramid"};
+    const std::optional<PausedViewBuilds> withoutGlare = RunPausedNodeView(setup);
+    if (!withoutGlare)
+        GTEST_SKIP() << "No Vulkan device available";
+    EXPECT_EQ(withoutGlare->ColdAfterPause.size(), 2u) << "a sun without shadows asks for no cascade reader";
+
+    setup.Passes.push_back({"SunGlare", "SunGlare", R"({"id":"SunGlare","type":"SunGlare","output":"HDRFogGlow"})"});
+    const std::optional<PausedViewBuilds> withGlare = RunPausedNodeView(setup);
+    ASSERT_TRUE(withGlare);
+    EXPECT_GT(withGlare->Paused, withoutGlare->Paused) << "the pause did not build the glare draw";
+
+    setup.SunCastsShadows = true;
+    setup.ProbedComputePipelines.push_back("SunGlare.Casters");
+    const std::optional<PausedViewBuilds> withShadows = RunPausedNodeView(setup);
+    ASSERT_TRUE(withShadows);
+    EXPECT_TRUE(withShadows->ColdAfterPause.empty())
+        << "not built in the pause: " << Joined(withShadows->ColdAfterPause);
 }
 
 // A live view with sun glare into the forward pipeline's glow target: the glare declares first in the
@@ -17361,7 +19302,7 @@ TEST(RenderPipelineDeclareTests, ALiveMsaaViewAsksForItsColorResolvePipelineBefo
     EXPECT_EQ(noWorldPass->HeldAtDeclare, 0u) << "a world pass that adds no pass asks for no resolve pipeline";
 }
 
-// What the spine's culling, bucketer and visibility epilogue of one app frame waited on.
+// Builds that the spine's culling and bucketer waited on during one app frame.
 struct SpineFrameWaits
 {
     uint32_t Blocking = 0;
@@ -17389,7 +19330,7 @@ struct ColdSpineView
     }
 
     // One app frame: the begin, the extraction (the scene's first instance on the first frame), then the
-    // spine's culling, bucketer and visibility epilogue. Counts the builds that they waited on.
+    // spine's culling and bucketer. Counts the builds that they waited on.
     SpineFrameWaits RunFrame(IDevice& device, HeldPipelineBuilds& held, uint64_t frameIndex)
     {
         FramePools pools(&device);
@@ -17400,8 +19341,6 @@ struct ColdSpineView
             Occlusion.Fill(Services);
         const std::set<std::string> warmBefore = HeldPipelineBuilds::WarmComputePipelineNames(device);
         Occlusion.ScheduleCullingAndScatter(Services, View, frame);
-        Services.GetGPUCullingPipeline()->ScheduleVisibilityUnion(frame, Services.GetGPUScene());
-        Services.GetGPUCullingPipeline()->ScheduleRuntimeVisibilityAggregate(frame, Services.GetGPUScene());
         SpineFrameWaits waits{};
         waits.Blocking = held.TakeBlockingCount();
         waits.Asked = held.Jobs.size();
@@ -17476,7 +19415,7 @@ TEST(RenderPipelineDeclareTests, ASetUpThatFindsNoShaderPackageLogsNoMissingSpin
 }
 
 // A frustum view's first frame on a new RenderServices whose scene the frame's own extraction fills
-// (a process's first drawn frame): the spine finds its culls, scatter and visibility pipelines built.
+// (a process's first drawn frame). Only the cull and scatter pipelines are needed.
 TEST(RenderPipelineDeclareTests, TheFirstFrameOfAColdSceneWaitsOnNoSpinePipeline)
 {
     const std::unique_ptr<IDevice> device = CreateVulkanDeviceFast();
@@ -17490,8 +19429,7 @@ TEST(RenderPipelineDeclareTests, TheFirstFrameOfAColdSceneWaitsOnNoSpinePipeline
         RecordProperty("BlockingBuildsNotAskedAhead", static_cast<int>(waits.Blocking));
         EXPECT_EQ(waits.Blocking, 0u) << "the spine built: " << Joined(waits.Built);
         const std::set<std::string> warm = HeldPipelineBuilds::WarmComputePipelineNames(*device);
-        for (const char* name : {"GPUCullingPipeline.kViewCount1", "GPUDrawStreamScatter", "GPUCulling_VisibilityUnion",
-                                 "GPUCulling_RuntimeVisibility"})
+        for (const char* name : {"GPUCullingPipeline.kViewCount1", "GPUDrawStreamScatter"})
             EXPECT_TRUE(warm.contains(name)) << name << " is not built";
         EXPECT_FALSE(warm.contains("GPUCullingPipeline.kViewCount2"))
             << "a scene with no reflection probe asks for the two-view cull";
@@ -17839,6 +19777,204 @@ std::span<const DrawCommand> PumpGrassForwardCommands(TerrainFixture& f,
     return {};
 }
 } // namespace
+
+// A ribbon ends in a point. A textured card needs both triangles of the last quad, even when
+// it shares the draws with ribbons. After an edit the commands and indirect records must agree.
+TEST(RenderPipelineDeclareTests, GrassOmitsTheLastTriangleOnlyWhenEveryBladeTapers)
+{
+    TerrainFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        auto& terrain = f.Rs->EnsureFeature<TerrainECS::TerrainRenderFeature>();
+        EXPECT_TRUE(terrain.Initialize(f.Device));
+        LookDownAtFlatGrassCentre(f);
+        const ViewId view = f.AddView("GrassTipView", 1u);
+        TerrainGrass::RegisterTerrainGrassPipelineNodes(f.Registry);
+        if (!ArmGrassMaterialCompile(f))
+            GTEST_SKIP() << "staged shader sources unavailable";
+        RenderPipelineInstance instance(*f.Rs, f.Registry);
+        instance.SetBlueprint(GrassBlueprint("GrassTipTest"));
+        FramePools pools(f.Device);
+        RenderGraph::RGFrame frame(f.Device, &pools.Persistent, &pools.Transient, &pools.Ring);
+
+        Terrain::TerrainGPUParams rows[] = {FlatGrassParams(1.0f), FlatGrassParams(1.0f)};
+        rows[1].WorldOriginX = rows[0].WorldSizeX;
+        TerrainECS::TerrainInstanceInfo infos[2]{};
+        terrain.UploadTerrainParamsArray(rows, infos, Terrain::kDefaultTerrainMaterials, 0u);
+        ASSERT_EQ(PumpGrassForwardCommands(f, instance, view, 64u).size(), 2u);
+        auto* grass = f.Rs->GetFeature<TerrainGrass::TerrainGrassRenderFeature>();
+        ASSERT_NE(grass, nullptr);
+
+        uint32 i = 64u;
+        const auto check = [&](uint32 segments, bool mixed)
+        {
+            rows[0].GrassBladeSegments = segments;
+            rows[1].GrassEnabled = Terrain::kTerrainGrassBitEnabled
+                | (mixed ? Terrain::kTerrainGrassBitTextureCard : 0u);
+            terrain.UploadTerrainParamsArray(rows, infos, Terrain::kDefaultTerrainMaterials, i);
+            const auto color = DeclareGrassViewFrame(f, instance, frame, view, i);
+            const auto args = GrassWorldReadArgs(*f.Rs, frame, view);
+            TerrainGrass::GrassIndirectBlockGPU block{};
+            const auto ticket = Rendering::RequestBufferReadbackRG(f.Device, frame, args, 0u, sizeof(block), "Tip.Args");
+            ExecuteGrassViewFrame(f, frame, color);
+            ASSERT_TRUE(CopyResolvedReadback(ticket, &block, sizeof(block)));
+            EXPECT_GT(block.AcceptedBlades, 0u);
+            EXPECT_EQ(block.Draws[0].IndexCount, segments * 6u - (mixed ? 0u : 3u));
+            EXPECT_EQ(block.Draws[1].IndexCount, mixed ? 12u : 9u);
+            EXPECT_EQ(block.Draws[1].FirstIndex, segments * 6u) << "the shared index buffer stays whole";
+            const auto draws = f.Rs->GetForwardCommands(view);
+            ASSERT_EQ(draws.size(), 2u);
+            for (const auto& draw : draws)
+            {
+                const auto lod = draw.IndirectCommandOffset / sizeof(TerrainGrass::GrassIndirectDrawGPU);
+                ASSERT_LT(lod, TerrainGrass::kGrassLodCount);
+                const auto& argsDraw = block.Draws[lod];
+                EXPECT_EQ(draw.Geometry.AltGeom.VB, grass->GetBladeVB());
+                EXPECT_EQ(draw.Geometry.AltGeom.IB, grass->GetBladeIB());
+                EXPECT_EQ(draw.IndexCount, argsDraw.IndexCount);
+                EXPECT_EQ(draw.FirstIndex, argsDraw.FirstIndex);
+                EXPECT_EQ(draw.VertexOffset, argsDraw.VertexOffset);
+            }
+            ++i;
+        };
+        check(5u, false);
+        check(5u, true);
+        check(5u, false);
+        check(9u, false);
+        check(5u, false);
+    }
+    f.Down();
+}
+
+namespace
+{
+// The environment cubes that a draw binds by name.
+struct BoundEnvironmentCubes
+{
+    Rendering::TextureHandle Prefilter;
+    Rendering::TextureHandle Irradiance;
+    bool operator==(const BoundEnvironmentCubes&) const = default;
+};
+
+BoundEnvironmentCubes EnvironmentCubesOf(const DrawCommand& draw)
+{
+    BoundEnvironmentCubes cubes;
+    for (const DrawBindings::TextureEntry& entry : draw.Bindings.Textures)
+    {
+        if (entry.Name == HashStringId("ge_prefilterCube"))
+            cubes.Prefilter = entry.Texture;
+        else if (entry.Name == HashStringId("ge_irradianceCube"))
+            cubes.Irradiance = entry.Texture;
+    }
+    return cubes;
+}
+
+// True when the world's color pass declares a read of `texture`.
+bool WorldPassReads(const RenderGraph::RGFrame& frame, Rendering::TextureHandle texture)
+{
+    const RenderGraph::RGGraph& graph = frame.Graph();
+    for (const RenderGraph::RGAccessRecord& access : graph.Accesses())
+    {
+        const char* pass = graph.PassName(access.Pass);
+        if (pass && std::string_view(pass).starts_with("RenderEntities[") &&
+            graph.HasReadAccess(access.Pass, access.Resource) &&
+            frame.PhysicalTexture(RenderGraph::RGTexture{access.Resource}) == texture)
+            return true;
+    }
+    return false;
+}
+
+void SetSunElevation(RenderServices& services, float degrees)
+{
+    const float radians = Mathematics::ToRadians(degrees);
+    Rendering::SkySettings settings{};
+    settings.scatteringSunDir = Mathematics::Vector3(std::cos(radians), std::sin(radians), 0.2f).Normalize();
+    services.EnsureFeature<SkyRenderFeature>().SetSettings(settings, Rendering::SkySunState{});
+}
+} // namespace
+
+// The grass binds the environment cubes when the draw lists are built, the ocean and the world pass when the frame
+// graph is declared. A sky bake that publishes its cubes between the two would leave two skies in one frame, and the
+// grass would read a cube that the world pass declares no read of.
+TEST(RenderPipelineDeclareTests, GrassOceanAndWorldPassUseTheSameEnvironmentCubesInEveryFrameOfABake)
+{
+    TerrainFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        auto& terrain = f.Rs->EnsureFeature<TerrainECS::TerrainRenderFeature>();
+        ASSERT_TRUE(terrain.Initialize(f.Device));
+        ASSERT_TRUE(f.Rs->EnsureFeature<SkyRenderFeature>().Initialize(f.Device));
+        auto& ocean = f.Rs->EnsureFeature<::GameEngine::Ocean::OceanRenderFeature>();
+        ASSERT_TRUE(ocean.Initialize(f.Device));
+        ocean.SetHasOcean(true);
+        LookDownAtFlatGrassCentre(f);
+        const ViewId view = f.AddView("CubePublishView", 1u);
+        TerrainGrass::RegisterTerrainGrassPipelineNodes(f.Registry);
+        EXPECT_TRUE(f.Registry.Register("IBLGen", [] { return std::make_unique<Nodes::IBLGenNode>(); }, false));
+        EXPECT_TRUE(f.Registry.Register("WorldRender", [] { return std::make_unique<Nodes::WorldRenderNode>(); }, true));
+        if (!ArmGrassMaterialCompile(f))
+            GTEST_SKIP() << "staged shader sources unavailable";
+
+        RenderPipelineBlueprint blueprint = GrassAndWorldBlueprint("CubePublishTest");
+        blueprint.passes.back().passJson = R"({"id":"WorldRender","type":"WorldRender","keywords":["IBL"]})";
+        RenderPipelineBlueprint::Pass bake;
+        bake.id = "IBLGen";
+        bake.type = "IBLGen";
+        bake.enabled = true;
+        bake.passJson = R"({"id":"IBLGen","type":"IBLGen"})";
+        blueprint.passes.insert(blueprint.passes.begin(), bake);
+        RenderPipelineInstance instance(*f.Rs, f.Registry);
+        instance.SetBlueprint(blueprint);
+        FramePools pools(f.Device);
+        RenderGraph::RGFrame frame(f.Device, &pools.Persistent, &pools.Transient, &pools.Ring);
+
+        // One frame of the view. Empty until the grass and the ocean both draw.
+        uint32 frameIndex = 0;
+        const auto runFrame = [&]() -> std::optional<BoundEnvironmentCubes>
+        {
+            UploadTerrainRow(terrain, FlatGrassParams(1.0f), GameEngine::Terrain::kDefaultTerrainMaterials,
+                             GameEngine::Terrain::kTerrainLayerRoleCount, frameIndex);
+            const RenderGraph::RGTexture color = DeclareGrassViewFrame(f, instance, frame, view, frameIndex);
+            const std::span<const DrawCommand> grass = f.Rs->GetForwardCommands(view);
+            DrawCommand water{};
+            const bool waterDraws = ocean.BuildSurfaceCommandForView(*f.Rs, frame, view, frameIndex,
+                                                                     Rendering::MaterialKeyword::IBL, std::nullopt, water);
+            std::optional<BoundEnvironmentCubes> bound;
+            if (waterDraws && !grass.empty())
+            {
+                bound = EnvironmentCubesOf(grass.front());
+                EXPECT_TRUE(bound->Prefilter.IsValid() && bound->Irradiance.IsValid()) << "the grass binds no cube";
+                EXPECT_EQ(EnvironmentCubesOf(water), *bound)
+                    << "frame " << frameIndex << ": the grass and the ocean show two skies";
+                EXPECT_TRUE(WorldPassReads(frame, bound->Prefilter))
+                    << "frame " << frameIndex << ": the grass samples a prefilter cube that no declared read covers";
+                EXPECT_TRUE(WorldPassReads(frame, bound->Irradiance))
+                    << "frame " << frameIndex << ": the grass samples an irradiance cube that no declared read covers";
+            }
+            ExecuteGrassViewFrame(f, frame, color);
+            ++frameIndex;
+            return bound;
+        };
+
+        constexpr uint32 kMaxWarmFrames = 64u;
+        SetSunElevation(*f.Rs, 30.0f);
+        const auto& ibl = f.Rs->EnsureFeature<ImageBasedLightingFeature>();
+        std::optional<BoundEnvironmentCubes> old;
+        while (frameIndex < kMaxWarmFrames && !(old && ibl.GetBakeCount() > 0u))
+            old = runFrame();
+        ASSERT_TRUE(old && ibl.GetBakeCount() > 0u) << "the grass, the ocean or the first bake did not come up";
+
+        SetSunElevation(*f.Rs, 45.0f);
+        std::optional<BoundEnvironmentCubes> latest;
+        for (uint32 i = 0; i < SkyEnvironmentSource::kSpreadBakeFrames + 2u; ++i)
+            latest = runFrame();
+        ASSERT_TRUE(latest);
+        EXPECT_NE(latest->Prefilter, old->Prefilter) << "no bake was published; the check is void";
+    }
+    f.Down();
+}
 
 // The Blend band-order contract: blended grass writes no depth and composites in draw order, so
 // the FAR band (LOD 1, indirect record at offset sizeof-one-record) must be emitted BEFORE the
@@ -18497,6 +20633,81 @@ TEST(RenderPipelineDeclareTests, APausedViewFromBootWarmsTheTerrainMaterialAndCo
     f.Down();
 }
 
+// A view paused from boot over an active CBT terrain, with a camera prepass, warms the terrain's prepass head.
+// From its first live frame the terrain draws that head, the world pass keys the relief depth as the paused warm
+// did, and no frame builds a pipeline or compiles a variant.
+TEST(RenderPipelineDeclareTests, APausedTerrainViewDrawsItsPrepassHeadAndKeysThePausedReliefDepthFromItsFirstLiveFrame)
+{
+    TerrainFixture f;
+    if (!f.Up(TerrainFixtureDevice::Own))
+        GTEST_SKIP() << "No GPU device available";
+    {
+        auto& terrain = f.Rs->EnsureFeature<TerrainECS::TerrainRenderFeature>();
+        const ViewId v = f.AddView("PausedCbtPrepassView", 1u);
+        if (!ActivateCbtTerrain(f, terrain))
+        {
+            f.Down();
+            GTEST_SKIP() << "staged shader sources or CBT kernels unavailable";
+        }
+        const uint32 dim = 33u;
+        const std::vector<float32> heights(static_cast<size_t>(dim) * dim, 0.5f);
+        terrain.UploadHeightmap(TerrainECS::TerrainHandle{3u, 1u}, heights.data(), dim, dim);
+        const RenderPipelineBlueprint bp = CompileTestBlueprint(f, R"json({
+          "schemaVersion": 2, "pipelineName": "PausedCbtPrepass",
+          "passes": [
+            { "id": "Upload", "type": "TerrainUpload" },
+            { "id": "Prepass", "type": "DepthPrepass", "clearDepthValue": 0.0 },
+            { "id": "Terrain", "type": "CBTRender" },
+            { "id": "World", "type": "WorldRender", "keywords": ["ForwardPlus", "Instanced", "Shadows", "IBL"] }
+          ],
+          "outputs": { "FinalColor": "View.Resolve" }
+        })json", "paused_cbt_prepass.rendergraph");
+        EXPECT_FALSE(bp.HasErrors());
+        RenderPipelineInstance instance(*f.Rs, f.Registry);
+        instance.SetBlueprint(bp);
+        f.Rs->Views().SetViewWorldPaused(v, true);
+        FramePools pools(f.Device);
+        RenderGraph::RGFrame frame(f.Device, &pools.Persistent, &pools.Transient, &pools.Ring);
+        PipelineVariantCache& variants = f.Rs->Materials().Variants();
+
+        // EXPECT (not ASSERT) from here: an early return would skip f.Down().
+        constexpr uint32 kPausedFrameCap = 48u;
+        constexpr int kQuietFrames = 3;
+        constexpr uint32 kLiveFrames = 4u;
+        uint32 frameIndex = 0;
+        int quiet = 0;
+        uint64_t inserts = 0;
+        for (; frameIndex < kPausedFrameCap && quiet < kQuietFrames; ++frameIndex)
+        {
+            UploadCbtTerrainParams(terrain, frameIndex);
+            const uint64_t after = RunPausedWarmFrame(f, instance, frame, v, frameIndex, "PCBTP.Color", "PCBTP.Depth");
+            const bool idle = after == inserts && variants.PendingVariantCompileCount() == 0 &&
+                              !variants.HasAnyPipelineBuildsInFlight();
+            quiet = idle ? quiet + 1 : 0;
+            inserts = after;
+        }
+        EXPECT_EQ(quiet, kQuietFrames) << "the paused warm did not settle in " << kPausedFrameCap << " frames";
+        const ReliefDepthSource pausedKey = f.Rs->Views().GetViewWorldReliefDepthSource(v);
+        EXPECT_EQ(pausedKey, ReliefDepthSource::PrepassReadable);
+        const size_t variantsAfterPause = variants.InstancedCount();
+
+        f.Rs->Views().SetViewWorldPaused(v, false);
+        for (uint32 live = 0; live < kLiveFrames; ++live, ++frameIndex)
+        {
+            UploadCbtTerrainParams(terrain, frameIndex);
+            (void)RunPausedWarmFrame(f, instance, frame, v, frameIndex, "PCBTP.Color", "PCBTP.Depth");
+            EXPECT_EQ(f.Rs->GetDepthCommands(v, DepthPassType::Prepass).size(), 1u)
+                << "live frame " << live << " drew no terrain head into the prepass";
+            EXPECT_EQ(f.Rs->Views().GetViewWorldReliefDepthSource(v), pausedKey)
+                << "live frame " << live << " keyed the relief depth unlike the paused warm";
+        }
+        EXPECT_EQ(f.Device->GetPipelineCacheStats().Inserts, inserts) << "a live frame built a pipeline";
+        EXPECT_FALSE(variants.HasAnyPipelineBuildsInFlight()) << "a live frame requested a pipeline build";
+        EXPECT_EQ(variants.InstancedCount(), variantsAfterPause) << "a live frame compiled a colour variant";
+    }
+    f.Down();
+}
+
 // Without an active CBT terrain the paused view registers no terrain material and warms no colour variant.
 TEST(RenderPipelineDeclareTests, APausedViewWarmsNoTerrainMaterialWhenTerrainIsInactive)
 {
@@ -19114,7 +21325,9 @@ void DeclareCbtMirrorFrame(TerrainFixture& f, RenderPipelineInstance& instance, 
         ViewDeclare declare(frame, *view, *f.Rs, "Ocean");
         declare.RenderWidth = kCbtMirrorRenderExtent;
         declare.RenderHeight = kCbtMirrorRenderExtent;
-        out.Mirrored = planar->DeclareForView(declare, kCbtMirrorSeaLevel, 0.5f);
+        ::GameEngine::Ocean::OceanParamsGPU params{};
+        params.SeaLevel = kCbtMirrorSeaLevel;
+        out.Mirrored = planar->DeclareForView(declare, params, ::GameEngine::Ocean::OceanClipSim{}, {}, 0.5f);
     }
     frame.MarkOutput(color);
     frame.Execute();
@@ -19300,6 +21513,516 @@ TEST(RenderPipelineDeclareTests, AMirrorMadeAfterTheClaimDrawsEveryLeafWithoutAW
 
 namespace
 {
+// The name SceneReflectionProbeEnvironmentSource gives its capture view. A face's world pass is
+// "RenderEntities[<name>#<view id>].Slice<n>".
+constexpr std::string_view kCbtProbeCaptureViewName = "Scene Reflection Probe";
+constexpr uint32 kCbtProbeBakeFrames = 16u;
+
+// One frame of a pipeline that can bake a reflection probe, as the frame declared it.
+struct CbtProbeFrame
+{
+    std::vector<DrawCommand> ViewDraws;            // the terrain's draws in the pipeline's view
+    std::vector<DrawCommand> ProbeDraws;           // the terrain's draws in the probe view (the last face's emit)
+    std::vector<std::string> ProbeFacePasses;      // the probe's face world passes
+    std::vector<std::string> FacesReadingAllLeaves; // of those, the passes that declare a read of CBT.IndicesAll
+    // ForwardLightUBO::uWaterLight in the light buffer of the probe's view. The probe's world has water.
+    Mathematics::Vector4 ProbeWaterLight{-1.0f, -1.0f, -1.0f, -1.0f};
+    uint32 FrameIndex = 0;                          // the frame that declared this
+};
+
+ViewId FindCbtProbeCaptureView(const RenderServices& rs)
+{
+    for (const Rendering::ViewDesc& view : rs.Views().GetViews())
+        if (view.debugName != nullptr && view.debugName == kCbtProbeCaptureViewName)
+            return view.id;
+    return ViewId{};
+}
+
+// Registers IBLGen and makes a Once reflection probe the IBL feature's environment source, as
+// ReflectionProbeSystem does for the probe that holds the camera. A `maxDistance` of 0 keeps the probe's reach.
+void InstallCbtTestProbe(TerrainFixture& f, float maxDistance = 0.0f)
+{
+    EXPECT_TRUE(f.Registry.Register("IBLGen", [] { return std::make_unique<Nodes::IBLGenNode>(); }, false));
+    auto& ibl = f.Rs->EnsureFeature<ImageBasedLightingFeature>();
+    EXPECT_TRUE(ibl.Initialize(f.Device));
+    auto probe = std::make_unique<SceneReflectionProbeEnvironmentSource>(*f.Rs);
+    SceneReflectionProbeEnvironmentDesc desc{};
+    desc.SourceKey = 1;
+    desc.MaxDistance = maxDistance;
+    desc.UpdateMode = SceneReflectionProbeUpdateMode::Once;
+    probe->SetProbe(desc);
+    ibl.SetEnvironmentSource(std::move(probe));
+}
+
+// Declares and runs frame `frameIndex` of `instance` for view `v`, and reads what the probe's faces declared.
+CbtProbeFrame DeclareCbtProbeFrame(TerrainFixture& f, RenderPipelineInstance& instance, ViewId v,
+                                   TerrainECS::TerrainRenderFeature& terrain, uint32 frameIndex)
+{
+    UploadCbtTerrainParams(terrain, frameIndex);
+    FramePools pools(f.Device);
+    RenderGraph::RGFrame frame(f.Device, &pools.Persistent, &pools.Transient, &pools.Ring);
+    frame.BeginFrame(frameIndex);
+    const RenderGraph::RGTexture color = frame.ImportPersistentTexture("CbtR.Color", ColorTargetDesc());
+    const RenderGraph::RGTexture depth = frame.ImportPersistentTexture("CbtR.Depth", DepthTargetDesc());
+    f.Rs->BeginWorldDrawFrame();
+    // The probe captures world 0 (SceneReflectionProbeEnvironmentDesc::WorldId).
+    WaterLight sea{};
+    sea.AttenuationPerMeter = Vector3(0.3f, 0.1f, 0.12f);
+    f.Rs->SetWorldWaterLight(0u, sea);
+    f.Rs->BuildWorldBatchKeys();
+    f.Rs->ScheduleViewCullingDispatches(frame, 1.0f / 60.0f);
+    const std::vector<ViewTargetsRG> targets = {ViewTargetsRG{v, color, depth, {}}};
+    const std::vector<Rendering::ViewDesc> views(f.Rs->Views().GetViews().begin(), f.Rs->Views().GetViews().end());
+    instance.Declare(frame, targets, views);
+    frame.MarkOutput(color);
+    frame.Execute();
+    f.Device->WaitForIdle();
+
+    CbtProbeFrame out{};
+    out.FrameIndex = frameIndex;
+    out.ViewDraws = TerrainForwardDraws(*f.Rs, v);
+    const ViewId probeView = FindCbtProbeCaptureView(*f.Rs);
+    if (probeView == ViewId{})
+        return out;
+    out.ProbeDraws = TerrainForwardDraws(*f.Rs, probeView);
+    // The probe's view has no light buffer until the frame that bakes its faces.
+    const auto* probe = f.Rs->Views().FindPerView(probeView);
+    const Rendering::BufferHandle probeLight = probe ? probe->CurrentLightBuffer() : Rendering::BufferHandle{};
+    if (const void* mapped = probeLight.IsValid() ? f.Device->MapBuffer(probeLight) : nullptr)
+    {
+        std::memcpy(&out.ProbeWaterLight, static_cast<const char*>(mapped) + offsetof(ForwardLightUBO, uWaterLight),
+                    sizeof(out.ProbeWaterLight));
+        f.Device->UnmapBuffer(probeLight);
+    }
+    const std::string facePrefix = "RenderEntities[" + std::string(kCbtProbeCaptureViewName) + "#";
+    const RenderGraph::RGGraph& graph = frame.Graph();
+    for (RenderGraph::RGPassId pass = 0; pass < graph.PassCount(); ++pass)
+    {
+        const char* passName = graph.PassName(pass);
+        if (passName != nullptr && std::string_view(passName).starts_with(facePrefix))
+            out.ProbeFacePasses.emplace_back(passName);
+    }
+    for (const RenderGraph::RGAccessRecord& access : graph.Accesses())
+    {
+        const char* passName = graph.PassName(access.Pass);
+        const char* resourceName = graph.ResourceName(access.Resource);
+        if (passName == nullptr || resourceName == nullptr || !std::string_view(passName).starts_with(facePrefix) ||
+            !std::string_view(resourceName).starts_with("CBT.IndicesAll"))
+            continue;
+        const std::string face(passName);
+        if (std::find(out.FacesReadingAllLeaves.begin(), out.FacesReadingAllLeaves.end(), face) ==
+            out.FacesReadingAllLeaves.end())
+            out.FacesReadingAllLeaves.push_back(face);
+    }
+    return out;
+}
+
+// Drives frames of `instance` until the probe declared its faces, and returns that frame.
+CbtProbeFrame PumpCbtProbeBake(TerrainFixture& f, RenderPipelineInstance& instance, ViewId v,
+                               TerrainECS::TerrainRenderFeature& terrain, uint32 firstFrame)
+{
+    CbtProbeFrame out{};
+    for (uint32 i = 0; i < kCbtProbeBakeFrames && out.ProbeFacePasses.empty(); ++i)
+        out = DeclareCbtProbeFrame(f, instance, v, terrain, firstFrame + i);
+    return out;
+}
+} // namespace
+
+// A reflection probe that bakes in the graph whose view claimed the terrain's update draws that view's CBT tree in
+// each of its six faces. A probe face is in no cull-view table, so it draws the ALL record over the ALL stream
+// and the view's vertex cache, and each face's world pass declares its read of the ALL stream. IBLGen is listed
+// after CBTRender, as in the shipped pipelines, so the bake declares after the claim.
+TEST(RenderPipelineDeclareTests, AReflectionProbeBakedInTheClaimingGraphDrawsTheCbtTerrainInEachFace)
+{
+    TerrainFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        auto& terrain = f.Rs->EnsureFeature<TerrainECS::TerrainRenderFeature>();
+        const ViewId v = f.AddView("CbtProbeView", 1u);
+        if (!ActivateCbtTerrain(f, terrain))
+        {
+            f.Down();
+            GTEST_SKIP() << "staged shader sources or CBT kernels unavailable";
+        }
+        RenderPipelineInstance warmup(*f.Rs, f.Registry);
+        warmup.SetBlueprint(CompileTestBlueprint(f, R"json({
+          "schemaVersion": 2, "pipelineName": "CbtProbeWarmup",
+          "passes": [
+            { "id": "Upload", "type": "TerrainUpload" },
+            { "id": "Terrain", "type": "CBTRender" }
+          ]
+        })json", "cbt_probe_warmup.rendergraph"));
+
+        // EXPECT (not ASSERT) from here: an early return would skip f.Down() and leak the terrain
+        // service singleton into the next fixture in this process.
+        CbtMirrorFrame warm{};
+        uint32 frameIndex = 0;
+        for (; frameIndex < 96u && warm.ViewDraws.empty(); ++frameIndex)
+            DeclareCbtMirrorFrame(f, warmup, v, terrain, nullptr, frameIndex, warm);
+        EXPECT_EQ(warm.ViewDraws.size(), 1u) << "the view draws the terrain before the probe exists";
+
+        InstallCbtTestProbe(f);
+        const RenderPipelineBlueprint bp = CompileTestBlueprint(f, R"json({
+          "schemaVersion": 2, "pipelineName": "CbtProbeTest",
+          "passes": [
+            { "id": "Upload", "type": "TerrainUpload" },
+            { "id": "Terrain", "type": "CBTRender" },
+            { "id": "IBL", "type": "IBLGen" }
+          ]
+        })json", "cbt_probe.rendergraph");
+        EXPECT_FALSE(bp.HasErrors());
+        EXPECT_TRUE(bp.passes.size() == 3u && bp.passes[1].type == "CBTRender" && bp.passes[2].type == "IBLGen")
+            << "the bake declares after the terrain's claim";
+        RenderPipelineInstance instance(*f.Rs, f.Registry);
+        instance.SetBlueprint(bp);
+
+        const CbtProbeFrame decl = PumpCbtProbeBake(f, instance, v, terrain, frameIndex);
+        EXPECT_EQ(decl.ProbeFacePasses.size(), 6u) << "the Once probe's first bake declares its six faces";
+        EXPECT_EQ(decl.FacesReadingAllLeaves.size(), 6u)
+            << "each face's world pass declares its read of CBT.Update's ALL stream";
+        EXPECT_EQ(decl.ViewDraws.size(), 1u) << "the view draws the terrain";
+        // A surface that reads the cube takes the share of its own depth, so the cube holds unfiltered light.
+        EXPECT_EQ(decl.ProbeWaterLight.x, 0.0f) << "the capture's light is filtered once more where a surface reads it";
+        EXPECT_EQ(decl.ProbeDraws.size(), 2u) << "the probe face draws the terrain, then its far terrain";
+        if (decl.ViewDraws.size() == 1u && decl.ProbeDraws.size() == 2u)
+        {
+            const DrawCommand& view = decl.ViewDraws[0];
+            const DrawCommand& probe = decl.ProbeDraws[0];
+            EXPECT_EQ(probe.IndirectCommandBuffer, view.IndirectCommandBuffer);
+            EXPECT_EQ(probe.IndirectCommandOffset, CBTTerrain::kDrawStreamAll * CBTTerrain::kIndirectDrawStrideBytes)
+                << "the probe face draws the ALL record";
+            auto* cbt = f.Rs->GetFeature<CBTTerrainECS::CBTRenderFeature>();
+            const DrawBindings::BufferEntry* stream = FindBufferBinding(probe, "gIdxVis");
+            EXPECT_TRUE(cbt != nullptr && stream != nullptr &&
+                        stream->Buffer == cbt->GetInstance().GetResources().GetBuffer(CBTTerrain::CBTBinding::IndicesAll))
+                << "the probe face reads the ALL stream";
+            const DrawBindings::BufferEntry* viewVertex = FindBufferBinding(view, "gVertex");
+            const DrawBindings::BufferEntry* probeVertex = FindBufferBinding(probe, "gVertex");
+            EXPECT_TRUE(viewVertex != nullptr && probeVertex != nullptr && viewVertex->Buffer == probeVertex->Buffer)
+                << "the probe face reads the view's vertex cache";
+            EXPECT_EQ(probe.PassKeywords, MaterialKeyword::None)
+                << "the probe face's draw takes its keywords from the face's world pass alone";
+            // A variant ORs its material's keywords into the pass keywords. The face's world pass binds no
+            // environment cubes, cluster lists or shadow maps, so the terrain's face variant must not ask for them:
+            // like a mesh in the face, it then takes the flat ambient term of the face's light buffer.
+            const MaterialKeyword faceMaterialKeywords =
+                probe.Material != nullptr ? probe.Material->GetVariantKey().materialKeywords : MaterialKeyword::IBL;
+            EXPECT_FALSE(HasKeyword(faceMaterialKeywords, MaterialKeyword::IBL))
+                << "the probe face's terrain variant asks for image-based light";
+            EXPECT_FALSE(HasKeyword(faceMaterialKeywords, MaterialKeyword::ForwardPlus))
+                << "the probe face's terrain variant asks for Forward+ cluster lists";
+            EXPECT_FALSE(HasKeyword(faceMaterialKeywords, MaterialKeyword::Shadows))
+                << "the probe face's terrain variant asks for shadow maps";
+            EXPECT_TRUE(view.Material != nullptr &&
+                        HasKeyword(view.Material->GetVariantKey().materialKeywords, MaterialKeyword::IBL))
+                << "the view's terrain keeps its lit Forward+ material";
+        }
+    }
+    f.Down();
+}
+
+namespace
+{
+// The draw-level block that `draw` binds as gCbtDrawLevel, read from its host-visible buffer.
+std::optional<CBTTerrain::CBTDrawLevelParams> ReadCbtDrawLevel(IDevice& device, const DrawCommand& draw)
+{
+    const DrawBindings::BufferEntry* entry = FindBufferBinding(draw, "gCbtDrawLevel");
+    if (entry == nullptr || entry->Range != sizeof(CBTTerrain::CBTDrawLevelParams))
+        return std::nullopt;
+    const auto* mapped = static_cast<const uint8_t*>(device.MapBuffer(entry->Buffer));
+    if (mapped == nullptr)
+        return std::nullopt;
+    CBTTerrain::CBTDrawLevelParams level{};
+    std::memcpy(&level, mapped + entry->Offset, sizeof(level));
+    device.UnmapBuffer(entry->Buffer);
+    return level;
+}
+
+// The draw-level block of a probe bake's far terrain draw: the second of its two terrain draws.
+std::optional<CBTTerrain::CBTDrawLevelParams> ReadCbtProbeFarDrawLevel(IDevice& device, const CbtProbeFrame& bake)
+{
+    if (bake.ProbeDraws.size() != 2u)
+        return std::nullopt;
+    return ReadCbtDrawLevel(device, bake.ProbeDraws[1]);
+}
+} // namespace
+
+// A probe face draws the terrain past the probe's Max Distance, to the horizon: after the face's own terrain draw,
+// a second draw of the same leaves writes a clip depth with no far plane, in every bake. The face camera is the one it
+// was: every mesh of the face is still culled and cut at Max Distance.
+TEST(RenderPipelineDeclareTests, AReflectionProbeFaceDrawsTheTerrainPastMaxDistanceAndKeepsItsCameraForMeshes)
+{
+    TerrainFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        auto& terrain = f.Rs->EnsureFeature<TerrainECS::TerrainRenderFeature>();
+        const ViewId v = f.AddView("CbtProbeReachView", 1u);
+        if (!ActivateCbtTerrain(f, terrain))
+        {
+            f.Down();
+            GTEST_SKIP() << "staged shader sources or CBT kernels unavailable";
+        }
+        RenderPipelineInstance warmup(*f.Rs, f.Registry);
+        warmup.SetBlueprint(CompileTestBlueprint(f, R"json({
+          "schemaVersion": 2, "pipelineName": "CbtProbeReachWarmup",
+          "passes": [
+            { "id": "Upload", "type": "TerrainUpload" },
+            { "id": "Terrain", "type": "CBTRender" }
+          ]
+        })json", "cbt_probe_reach_warmup.rendergraph"));
+
+        // EXPECT (not ASSERT) from here: an early return would skip f.Down() and leak the terrain
+        // service singleton into the next fixture in this process.
+        CbtMirrorFrame warm{};
+        uint32 frameIndex = 0;
+        for (; frameIndex < 96u && warm.ViewDraws.empty(); ++frameIndex)
+            DeclareCbtMirrorFrame(f, warmup, v, terrain, nullptr, frameIndex, warm);
+        EXPECT_EQ(warm.ViewDraws.size(), 1u) << "the view draws the terrain before the probe exists";
+
+        constexpr float kMaxDistance = 25.0f;
+        InstallCbtTestProbe(f, kMaxDistance);
+        RenderPipelineInstance instance(*f.Rs, f.Registry);
+        instance.SetBlueprint(CompileTestBlueprint(f, R"json({
+          "schemaVersion": 2, "pipelineName": "CbtProbeReachTest",
+          "passes": [
+            { "id": "Upload", "type": "TerrainUpload" },
+            { "id": "Terrain", "type": "CBTRender" },
+            { "id": "IBL", "type": "IBLGen" }
+          ]
+        })json", "cbt_probe_reach.rendergraph"));
+
+        const CbtProbeFrame decl = PumpCbtProbeBake(f, instance, v, terrain, frameIndex);
+        EXPECT_EQ(decl.ProbeFacePasses.size(), 6u) << "the Once probe's first bake declares its six faces";
+        EXPECT_EQ(decl.ProbeDraws.size(), 2u) << "the probe face draws the terrain, then its far terrain";
+        const ViewId probeView = FindCbtProbeCaptureView(*f.Rs);
+        EXPECT_NE(probeView, ViewId{}) << "the probe allocated its capture view";
+        if (decl.ProbeDraws.size() == 2u && probeView != ViewId{})
+        {
+            const DrawCommand& face = decl.ProbeDraws[0];
+            const DrawCommand& farTerrain = decl.ProbeDraws[1];
+            EXPECT_EQ(farTerrain.Material, face.Material) << "the far draw is the face's terrain draw";
+            EXPECT_EQ(farTerrain.IndirectCommandBuffer, face.IndirectCommandBuffer);
+            EXPECT_EQ(farTerrain.IndirectCommandOffset, face.IndirectCommandOffset) << "the same ALL record";
+            const float nearPlane = f.Rs->Views().ResolveCameraRanges(probeView).Near;
+            const std::optional<CBTTerrain::CBTDrawLevelParams> faceLevel = ReadCbtDrawLevel(*f.Device, face);
+            const std::optional<CBTTerrain::CBTDrawLevelParams> farLevel = ReadCbtDrawLevel(*f.Device, farTerrain);
+            EXPECT_TRUE(faceLevel.has_value() && farLevel.has_value()) << "both draws bind a draw-level block";
+            if (faceLevel && farLevel)
+            {
+                EXPECT_EQ(faceLevel->FarDraw.x, 0.0f) << "the face's own terrain draw keeps its far plane";
+                EXPECT_GT(farLevel->FarDraw.x, 0.0f) << "the far terrain draw has no far plane";
+                EXPECT_EQ(farLevel->FarDraw.y, 0.0f) << "with no water the far terrain draw keeps all the ground";
+                EXPECT_LT(farLevel->FarDraw.x, nearPlane)
+                    << "the far terrain's depth is under the depth of every draw nearer than the face's far plane";
+                // A face draw at view depth z is under the far terrain only for z > R - (FarDraw.x / near) x (R - near).
+                const float frontZone = farLevel->FarDraw.x / nearPlane * (kMaxDistance - nearPlane);
+                EXPECT_LT(frontZone, 1.0e-3f) << "a mesh shows far terrain in front of it only in its last millimeter "
+                                                 "short of Max Distance";
+                EXPECT_EQ(0, std::memcmp(&*faceLevel, &*farLevel, offsetof(CBTTerrain::CBTDrawLevelParams, FarDraw)))
+                    << "the far draw takes the frame's level rule";
+            }
+
+            // The face camera that the face's world pass uploads, and that its culls read, still ends at Max Distance.
+            ViewRegistry& views = f.Rs->Views();
+            EXPECT_EQ(views.ResolveCameraRanges(probeView).CullingRange, kMaxDistance);
+            const CameraData culling = views.ResolveCameraData(probeView);
+            const CameraData raster = views.ResolveJitteredCameraData(probeView, frameIndex, 256u, 256u);
+            EXPECT_EQ(0, std::memcmp(&raster, &culling, sizeof(CameraData))) << "the face rasterizes its own camera";
+            const Mathematics::Vector3 eye = CameraEyeRelativeToOrigin(culling);
+            const Mathematics::Vector3 forward =
+                DeriveCameraData(culling, views.ResolveCameraRanges(probeView)).Forward;
+            const Mathematics::Vector3 pastMaxDistance = eye + forward * (4.0f * kMaxDistance);
+            const Mathematics::Vector4 clip = raster.viewProjRel.Transform(
+                Mathematics::Vector4(pastMaxDistance.x, pastMaxDistance.y, pastMaxDistance.z, 1.0f));
+            EXPECT_LT(clip.z, 0.0f) << "a mesh past Max Distance is cut at the face's far plane";
+            Vector4 planes[6];
+            ExtractFrustumPlanes(culling.viewProjRel, planes);
+            EXPECT_FALSE(TestSphereFrustum(pastMaxDistance, 1.0f, planes)) << "a mesh past Max Distance is culled";
+        }
+
+        // The probe bakes again (a Once probe's convergence bakes): that frame fills the far draw's block again. The
+        // far draw's bindings are the feature's own list, so the first bake's block is copied before the next frame.
+        const DrawBindings::BufferEntry* firstFarEntry =
+            decl.ProbeDraws.size() == 2u ? FindBufferBinding(decl.ProbeDraws[1], "gCbtDrawLevel") : nullptr;
+        const std::optional<DrawBindings::BufferEntry> firstFarBlock =
+            firstFarEntry != nullptr ? std::optional(*firstFarEntry) : std::nullopt;
+        const CbtProbeFrame next = PumpCbtProbeBake(f, instance, v, terrain, decl.FrameIndex + 1u);
+        EXPECT_EQ(next.ProbeFacePasses.size(), 6u) << "the Once probe bakes again to converge";
+        EXPECT_EQ(next.ProbeDraws.size(), 2u) << "the next bake draws the terrain, then its far terrain";
+        if (firstFarBlock && next.ProbeDraws.size() == 2u)
+        {
+            const DrawBindings::BufferEntry* nextFarEntry = FindBufferBinding(next.ProbeDraws[1], "gCbtDrawLevel");
+            EXPECT_TRUE(nextFarEntry != nullptr && (nextFarEntry->Buffer != firstFarBlock->Buffer ||
+                                                    nextFarEntry->Offset != firstFarBlock->Offset))
+                << "the next bake's far draw binds a block of its own frame, not the first bake's";
+            const std::optional<CBTTerrain::CBTDrawLevelParams> faceLevel =
+                ReadCbtDrawLevel(*f.Device, next.ProbeDraws[0]);
+            const std::optional<CBTTerrain::CBTDrawLevelParams> farLevel =
+                ReadCbtDrawLevel(*f.Device, next.ProbeDraws[1]);
+            EXPECT_TRUE(faceLevel.has_value() && farLevel.has_value()) << "both draws of the next bake bind a block";
+            if (faceLevel && farLevel)
+            {
+                EXPECT_GT(farLevel->FarDraw.x, 0.0f) << "the next bake's far terrain draw has no far plane";
+                EXPECT_EQ(0, std::memcmp(&*faceLevel, &*farLevel, offsetof(CBTTerrain::CBTDrawLevelParams, FarDraw)))
+                    << "the next bake's far draw takes that frame's level rule";
+            }
+        }
+    }
+    f.Down();
+}
+
+// A probe face draws no ocean and cuts a water mesh at its far plane, so the far terrain draw clips the ground
+// under the water's surface: past the reach the cube keeps the sky's floor, not a dry seabed where the sea is. The
+// clip height is an ocean's sea level, else the terrain's own; the face's own terrain draw keeps its seabed.
+TEST(RenderPipelineDeclareTests, AReflectionProbeFaceFarTerrainDrawClipsTheGroundUnderTheWater)
+{
+    TerrainFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        auto& terrain = f.Rs->EnsureFeature<TerrainECS::TerrainRenderFeature>();
+        const ViewId v = f.AddView("CbtProbeWaterView", 1u);
+        if (!ActivateCbtTerrain(f, terrain))
+        {
+            f.Down();
+            GTEST_SKIP() << "staged shader sources or CBT kernels unavailable";
+        }
+        // The terrain's authored water surface, as a scene with a water mesh plane gives it.
+        constexpr float kSeaLevel = 20.0f;
+        f.Rs->EnsureFeature<CBTTerrainECS::CBTRenderFeature>().SetActive(
+            true, CBTTerrain::CBTClassifyDesc{}, 8.0f, kSeaLevel, CBTTerrainECS::CBTRenderFeature::DomainConfig{}, 0u);
+        RenderPipelineInstance warmup(*f.Rs, f.Registry);
+        warmup.SetBlueprint(CompileTestBlueprint(f, R"json({
+          "schemaVersion": 2, "pipelineName": "CbtProbeWaterWarmup",
+          "passes": [
+            { "id": "Upload", "type": "TerrainUpload" },
+            { "id": "Terrain", "type": "CBTRender" }
+          ]
+        })json", "cbt_probe_water_warmup.rendergraph"));
+
+        // EXPECT (not ASSERT) from here: an early return would skip f.Down() and leak the terrain
+        // service singleton into the next fixture in this process.
+        CbtMirrorFrame warm{};
+        uint32 frameIndex = 0;
+        for (; frameIndex < 96u && warm.ViewDraws.empty(); ++frameIndex)
+            DeclareCbtMirrorFrame(f, warmup, v, terrain, nullptr, frameIndex, warm);
+        EXPECT_EQ(warm.ViewDraws.size(), 1u) << "the view draws the terrain before the probe exists";
+
+        InstallCbtTestProbe(f, 25.0f);
+        RenderPipelineInstance instance(*f.Rs, f.Registry);
+        instance.SetBlueprint(CompileTestBlueprint(f, R"json({
+          "schemaVersion": 2, "pipelineName": "CbtProbeWaterTest",
+          "passes": [
+            { "id": "Upload", "type": "TerrainUpload" },
+            { "id": "Terrain", "type": "CBTRender" },
+            { "id": "IBL", "type": "IBLGen" }
+          ]
+        })json", "cbt_probe_water.rendergraph"));
+
+        const CbtProbeFrame decl = PumpCbtProbeBake(f, instance, v, terrain, frameIndex);
+        EXPECT_EQ(decl.ProbeFacePasses.size(), 6u) << "the Once probe's first bake declares its six faces";
+        if (!f.Rs->GetProfile().UseClipDistance)
+        {
+            EXPECT_EQ(decl.ProbeDraws.size(), 1u) << "without clip distances the face draws no far terrain over water";
+        }
+        else
+        {
+            EXPECT_EQ(decl.ProbeDraws.size(), 2u) << "the probe face draws the terrain, then its far terrain";
+            if (decl.ProbeDraws.size() == 2u)
+            {
+                const std::optional<CBTTerrain::CBTDrawLevelParams> faceLevel =
+                    ReadCbtDrawLevel(*f.Device, decl.ProbeDraws[0]);
+                const std::optional<CBTTerrain::CBTDrawLevelParams> farLevel =
+                    ReadCbtDrawLevel(*f.Device, decl.ProbeDraws[1]);
+                EXPECT_TRUE(faceLevel.has_value() && farLevel.has_value()) << "both draws bind a draw-level block";
+                if (faceLevel && farLevel)
+                {
+                    EXPECT_EQ(faceLevel->FarDraw.y, 0.0f) << "the face's own terrain draw keeps its seabed";
+                    EXPECT_GT(farLevel->FarDraw.x, 0.0f) << "the far terrain draw has no far plane";
+                    EXPECT_EQ(farLevel->FarDraw.y, 1.0f) << "the far terrain draw clips the ground under the water";
+                    EXPECT_EQ(farLevel->FarDraw.z, kSeaLevel) << "at the water's surface";
+                }
+            }
+
+            // An ocean at a sea level of its own: the far draw clips at the ocean's surface, not the terrain's.
+            constexpr float kOceanSeaLevel = 12.0f;
+            auto& ocean = f.Rs->EnsureFeature<::GameEngine::Ocean::OceanRenderFeature>();
+            ::GameEngine::Ocean::OceanParamsGPU oceanParams = ocean.GetParams();
+            oceanParams.SeaLevel = kOceanSeaLevel;
+            ocean.SetParams(oceanParams);
+            ocean.SetHasOcean(true);
+            const CbtProbeFrame oceanBake = PumpCbtProbeBake(f, instance, v, terrain, decl.FrameIndex + 1u);
+            const std::optional<CBTTerrain::CBTDrawLevelParams> oceanLevel =
+                ReadCbtProbeFarDrawLevel(*f.Device, oceanBake);
+            EXPECT_TRUE(oceanLevel.has_value()) << "the bake with an ocean draws the far terrain";
+            EXPECT_TRUE(oceanLevel && oceanLevel->FarDraw.y == 1.0f && oceanLevel->FarDraw.z == kOceanSeaLevel)
+                << "the far terrain draw clips the ground under the ocean's surface";
+
+            // A switched-off ocean draws no water: the terrain's own sea level is the clip height again.
+            ocean.SetHasOcean(false);
+            const CbtProbeFrame offBake = PumpCbtProbeBake(f, instance, v, terrain, oceanBake.FrameIndex + 1u);
+            const std::optional<CBTTerrain::CBTDrawLevelParams> offLevel = ReadCbtProbeFarDrawLevel(*f.Device, offBake);
+            EXPECT_TRUE(offLevel && offLevel->FarDraw.y == 1.0f && offLevel->FarDraw.z == kSeaLevel)
+                << "with the ocean switched off the far terrain draw clips at the terrain's sea level";
+        }
+    }
+    f.Down();
+}
+
+// The CBT update runs once per frame, in the graph that claims it. A probe that bakes in a graph that did not
+// claim this frame's update (another window's pipeline) draws no terrain, because the draw would read buffers
+// that no pass of that graph produced.
+TEST(RenderPipelineDeclareTests, AReflectionProbeBakedInAGraphThatDidNotClaimTheUpdateDrawsNoCbtTerrain)
+{
+    TerrainFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        auto& terrain = f.Rs->EnsureFeature<TerrainECS::TerrainRenderFeature>();
+        const ViewId v = f.AddView("CbtOtherGraphProbeView", 1u);
+        if (!ActivateCbtTerrain(f, terrain))
+        {
+            f.Down();
+            GTEST_SKIP() << "staged shader sources or CBT kernels unavailable";
+        }
+        RenderPipelineInstance claiming(*f.Rs, f.Registry);
+        claiming.SetBlueprint(CompileTestBlueprint(f, R"json({
+          "schemaVersion": 2, "pipelineName": "CbtProbeClaiming",
+          "passes": [
+            { "id": "Upload", "type": "TerrainUpload" },
+            { "id": "Terrain", "type": "CBTRender" }
+          ]
+        })json", "cbt_probe_claiming.rendergraph"));
+
+        // EXPECT (not ASSERT) from here: an early return would skip f.Down() and leak the terrain
+        // service singleton into the next fixture in this process.
+        CbtMirrorFrame warm{};
+        uint32 frameIndex = 0;
+        for (; frameIndex < 96u && warm.ViewDraws.empty(); ++frameIndex)
+            DeclareCbtMirrorFrame(f, claiming, v, terrain, nullptr, frameIndex, warm);
+        EXPECT_EQ(warm.ViewDraws.size(), 1u) << "the claiming graph draws the terrain";
+
+        InstallCbtTestProbe(f);
+        RenderPipelineInstance other(*f.Rs, f.Registry);
+        other.SetBlueprint(CompileTestBlueprint(f, R"json({
+          "schemaVersion": 2, "pipelineName": "CbtProbeOtherGraph",
+          "passes": [
+            { "id": "IBL", "type": "IBLGen" }
+          ]
+        })json", "cbt_probe_other.rendergraph"));
+
+        const CbtProbeFrame decl = PumpCbtProbeBake(f, other, v, terrain, frameIndex);
+        EXPECT_EQ(decl.ProbeFacePasses.size(), 6u) << "the probe bakes its six faces (without a bake the check is void)";
+        EXPECT_TRUE(decl.ProbeDraws.empty()) << "the probe draws no terrain in a graph that did not claim the update";
+        EXPECT_TRUE(decl.FacesReadingAllLeaves.empty());
+    }
+    f.Down();
+}
+
+namespace
+{
 // Debug names of the derived views of the cull-view cap test (the view registry holds the names by pointer).
 constexpr std::array<const char*, CBTTerrain::kCBTMaxCullViews> kCbtCapDerivedViewNames = {
     "CbtCapDerived0", "CbtCapDerived1", "CbtCapDerived2", "CbtCapDerived3"};
@@ -19354,32 +22077,34 @@ TEST(RenderPipelineDeclareTests, ADerivedViewPastTheCullViewTableDrawsEveryLeaf)
         // service singleton into the next fixture in this process.
         std::vector<std::vector<DrawCommand>> derivedDraws(derived.size());
         std::vector<std::string> warnings;
-        GameEngine::TestLog::ScopedEngineLogCapture capture(&warnings, Logger::LogLevel::Warning);
-        for (uint32 i = 0; i < 96u; ++i)
         {
-            UploadCbtTerrainParams(terrain, i);
-            FramePools pools(f.Device);
-            RenderGraph::RGFrame frame(f.Device, &pools.Persistent, &pools.Transient, &pools.Ring);
-            frame.BeginFrame(i);
-            const RenderGraph::RGTexture color = frame.ImportPersistentTexture("CbtCap.Color", ColorTargetDesc());
-            const RenderGraph::RGTexture depth = frame.ImportPersistentTexture("CbtCap.Depth", DepthTargetDesc());
-            f.Rs->BeginWorldDrawFrame();
-            f.Rs->BuildWorldBatchKeys();
-            f.Rs->ScheduleViewCullingDispatches(frame, 1.0f / 60.0f);
-            const std::vector<ViewTargetsRG> targets = {ViewTargetsRG{v, color, depth, {}}};
-            const std::vector<Rendering::ViewDesc> views(f.Rs->Views().GetViews().begin(),
-                                                         f.Rs->Views().GetViews().end());
-            instance.Declare(frame, targets, views);
-            for (const ViewId id : derived)
-                f.Rs->EmitProducerForwardCommandsForView(id, ForwardEmitPurpose::PlanarReflection);
-            frame.MarkOutput(color);
-            frame.Execute();
-            f.Device->WaitForIdle();
-            if (TerrainForwardDraws(*f.Rs, v).empty())
-                continue;
-            for (size_t k = 0; k < derived.size(); ++k)
-                derivedDraws[k] = TerrainForwardDraws(*f.Rs, derived[k]);
-            break;
+            GameEngine::TestLog::ScopedEngineLogCapture capture(&warnings, Logger::LogLevel::Warning);
+            for (uint32 i = 0; i < 96u; ++i)
+            {
+                UploadCbtTerrainParams(terrain, i);
+                FramePools pools(f.Device);
+                RenderGraph::RGFrame frame(f.Device, &pools.Persistent, &pools.Transient, &pools.Ring);
+                frame.BeginFrame(i);
+                const RenderGraph::RGTexture color = frame.ImportPersistentTexture("CbtCap.Color", ColorTargetDesc());
+                const RenderGraph::RGTexture depth = frame.ImportPersistentTexture("CbtCap.Depth", DepthTargetDesc());
+                f.Rs->BeginWorldDrawFrame();
+                f.Rs->BuildWorldBatchKeys();
+                f.Rs->ScheduleViewCullingDispatches(frame, 1.0f / 60.0f);
+                const std::vector<ViewTargetsRG> targets = {ViewTargetsRG{v, color, depth, {}}};
+                const std::vector<Rendering::ViewDesc> views(f.Rs->Views().GetViews().begin(),
+                                                             f.Rs->Views().GetViews().end());
+                instance.Declare(frame, targets, views);
+                for (const ViewId id : derived)
+                    f.Rs->EmitProducerForwardCommandsForView(id, ForwardEmitPurpose::PlanarReflection);
+                frame.MarkOutput(color);
+                frame.Execute();
+                f.Device->WaitForIdle();
+                if (TerrainForwardDraws(*f.Rs, v).empty())
+                    continue;
+                for (size_t k = 0; k < derived.size(); ++k)
+                    derivedDraws[k] = TerrainForwardDraws(*f.Rs, derived[k]);
+                break;
+            }
         }
 
         auto* cbt = f.Rs->GetFeature<CBTTerrainECS::CBTRenderFeature>();
@@ -19413,6 +22138,95 @@ TEST(RenderPipelineDeclareTests, ADerivedViewPastTheCullViewTableDrawsEveryLeaf)
         EXPECT_TRUE(std::any_of(warnings.begin(), warnings.end(), [](const std::string& line)
                                 { return line.find(kCbtCapDerivedViewNames.back()) != std::string::npos; }))
             << "the warning names the view";
+    }
+    f.Down();
+}
+
+// A reflection probe face is never in the cull-view table, so it draws every leaf whatever the table holds. With
+// the table full, its draw logs no warning: closing a view gives a probe face no culling, so the user has
+// nothing to change.
+TEST(RenderPipelineDeclareTests, AProbeFaceBesideAFullCullViewTableDrawsEveryLeafWithoutAWarning)
+{
+    TerrainFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        auto& terrain = f.Rs->EnsureFeature<TerrainECS::TerrainRenderFeature>();
+        const ViewId v = f.AddView("CbtFullTableProbeView", 1u);
+        if (!ActivateCbtTerrain(f, terrain))
+        {
+            f.Down();
+            GTEST_SKIP() << "staged shader sources or CBT kernels unavailable";
+        }
+        RenderPipelineInstance instance(*f.Rs, f.Registry);
+        instance.SetBlueprint(CompileTestBlueprint(f, R"json({
+          "schemaVersion": 2, "pipelineName": "CbtFullTableProbeTest",
+          "passes": [
+            { "id": "Upload", "type": "TerrainUpload" },
+            { "id": "Terrain", "type": "CBTRender" }
+          ]
+        })json", "cbt_full_table_probe.rendergraph"));
+
+        // Derived views that fill the table, and a probe face, which is never a candidate.
+        std::vector<ViewId> derived;
+        for (const char* name : kCbtCapDerivedViewNames)
+        {
+            const ViewId id = f.Rs->Views().AllocateView(name, f.Cam, Rendering::ViewPurpose::UtilityCapture);
+            f.Rs->Views().SetViewActiveRenderPipeline(id, false);
+            f.Rs->Views().SetViewRenderLayerMask(id, Rendering::RenderLayerMask{1u});
+            derived.push_back(id);
+        }
+        const ViewId probeFace =
+            f.Rs->Views().AllocateView(kCbtProbeCaptureViewName.data(), f.Cam, Rendering::ViewPurpose::UtilityCapture);
+        f.Rs->Views().SetViewActiveRenderPipeline(probeFace, false);
+        f.Rs->Views().SetViewRenderLayerMask(probeFace, Rendering::RenderLayerMask{1u});
+        const ScopedSubscription derivedCullViews = f.Rs->Views().RegisterDerivedCullViews(
+            [v, &derived](const Rendering::ViewDesc& source, const Rendering::CameraData& camera,
+                          std::vector<ViewRegistry::DerivedCullView>& out)
+            {
+                if (source.id == v)
+                    for (const ViewId id : derived)
+                        out.push_back({id, camera});
+            });
+
+        // EXPECT (not ASSERT) from here: an early return would skip f.Down() and leak the terrain
+        // service singleton into the next fixture in this process.
+        std::vector<DrawCommand> probeDraws;
+        std::vector<std::string> warnings;
+        GameEngine::TestLog::ScopedEngineLogCapture capture(&warnings, Logger::LogLevel::Warning);
+        for (uint32 i = 0; i < 96u && probeDraws.empty(); ++i)
+        {
+            UploadCbtTerrainParams(terrain, i);
+            FramePools pools(f.Device);
+            RenderGraph::RGFrame frame(f.Device, &pools.Persistent, &pools.Transient, &pools.Ring);
+            frame.BeginFrame(i);
+            const RenderGraph::RGTexture color = frame.ImportPersistentTexture("CbtFtp.Color", ColorTargetDesc());
+            const RenderGraph::RGTexture depth = frame.ImportPersistentTexture("CbtFtp.Depth", DepthTargetDesc());
+            f.Rs->BeginWorldDrawFrame();
+            f.Rs->BuildWorldBatchKeys();
+            f.Rs->ScheduleViewCullingDispatches(frame, 1.0f / 60.0f);
+            const std::vector<ViewTargetsRG> targets = {ViewTargetsRG{v, color, depth, {}}};
+            const std::vector<Rendering::ViewDesc> views(f.Rs->Views().GetViews().begin(),
+                                                         f.Rs->Views().GetViews().end());
+            instance.Declare(frame, targets, views);
+            f.Rs->EmitProducerForwardCommandsForView(probeFace, ForwardEmitPurpose::ReflectionProbeCapture);
+            frame.MarkOutput(color);
+            frame.Execute();
+            f.Device->WaitForIdle();
+            probeDraws = TerrainForwardDraws(*f.Rs, probeFace);
+        }
+
+        auto* cbt = f.Rs->GetFeature<CBTTerrainECS::CBTRenderFeature>();
+        EXPECT_TRUE(cbt != nullptr && cbt->GetCullViews().size() == CBTTerrain::kCBTMaxCullViews)
+            << "the cull-view table is full, or the no-warning check proves nothing";
+        EXPECT_EQ(probeDraws.size(), 2u) << "the probe face draws the terrain, then its far terrain";
+        if (probeDraws.size() == 2u)
+            EXPECT_EQ(probeDraws[0].IndirectCommandOffset, CBTTerrain::kDrawStreamAll * CBTTerrain::kIndirectDrawStrideBytes)
+                << "the probe face draws the ALL record";
+        Logger::Log::Flush();
+        const auto unlistedWarnings = std::count_if(warnings.begin(), warnings.end(), [](const std::string& line)
+                                                    { return line.find("without culling") != std::string::npos; });
+        EXPECT_EQ(unlistedWarnings, 0) << "the probe face logs no warning beside a full table";
     }
     f.Down();
 }
@@ -19586,7 +22400,8 @@ TEST(RenderPipelineDeclareTests, CbtTerrainDeclaresNothingUntilItsKernelPipeline
         // Stands in for the engine's worker dispatcher, in place of the inline one the headless
         // material system installs.
         std::vector<std::function<void()>> heldBuilds;
-        f.Device->SetPipelineBuildDispatcher({.Dispatch = [&heldBuilds](std::function<void()> build, GameEngine::Rendering::PipelineBuildPriority)
+        f.Device->SetPipelineBuildDispatcher({.Dispatch = [&heldBuilds](std::function<void()> build, GameEngine::Rendering::PipelineBuildPriority,
+                                                                       std::string_view)
                                              { heldBuilds.push_back(std::move(build)); }});
         auto& terrain = f.Rs->EnsureFeature<TerrainECS::TerrainRenderFeature>();
         const ViewId v = f.AddView("CbtPendingView", 1u);
@@ -20038,17 +22853,15 @@ TEST(RenderPipelineDeclareTests, TerrainReleaseRetiresTheAtlasHeightStorageView)
     if (!f.Up())
         GTEST_SKIP() << "No Vulkan device available";
     {
-        TerrainECS::SetGpuHeightBakeEnabledForTests(1);
         auto& terrain = f.Rs->EnsureFeature<TerrainECS::TerrainRenderFeature>();
         EXPECT_TRUE(terrain.Initialize(f.Device));
         const TerrainECS::TerrainHandle h{4u, 1u};
         terrain.EnsureAtlasHeightTexture(h, 64u);
         EXPECT_TRUE(terrain.GetAtlasHeightStorageView(h).IsValid())
-            << "with the GPU bake on, the atlas height texture carries a storage view";
+            << "the atlas height texture carries no storage view for the GPU height bake";
         terrain.ReleaseTerrainResources(h);
         EXPECT_FALSE(terrain.GetAtlasHeightStorageView(h).IsValid())
             << "the released atlas height texture's storage view stayed on the entry";
-        TerrainECS::SetGpuHeightBakeEnabledForTests(-1);
     }
     f.Down();
 }
@@ -20271,6 +23084,71 @@ TEST(RenderPipelineDeclareTests, CbtTreeRestartsOnlyWhenTheTerrainItDrawsIsRetir
         terrain.ReleaseTerrainResources(TerrainECS::TerrainHandle{3u, 1u});
         EXPECT_NE(RenderCbtTreeFrame(f, instance, v, terrain, frame, frameIndex++), settled)
             << "the drawn terrain's retire left the tree it grew on that terrain";
+    }
+    f.Down();
+}
+
+// The CBT tree splits and merges for the camera every frame the camera moves. That writes no terrain texture
+// and commits no page, so the feature content version a Once reflection probe reads stays where it is: a
+// camera move moves only the dynamic depth epoch, which a Once probe ignores.
+TEST(RenderPipelineDeclareTests, CbtTessellationForAMovingCameraKeepsTheFeatureContentVersion)
+{
+    TerrainFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        auto& terrain = f.Rs->EnsureFeature<TerrainECS::TerrainRenderFeature>();
+        const ViewId v = f.AddView("CbtContentVersionView", 1u);
+        if (!ActivateCbtTerrain(f, terrain))
+        {
+            f.Down();
+            GTEST_SKIP() << "staged shader sources or CBT kernels unavailable";
+        }
+        // The screen-space metric the editor runs, so the tree follows the camera.
+        auto& cbt = f.Rs->EnsureFeature<CBTTerrainECS::CBTRenderFeature>();
+        CBTTerrain::CBTClassifyDesc screenSpace{};
+        screenSpace.Mode = CBTTerrain::kClassifyScreenSpace;
+        screenSpace.TargetDepth = 18u;
+        cbt.SetActive(true, screenSpace, 8.0f, Components::kNoTerrainSeaLevel,
+                      CBTTerrainECS::CBTRenderFeature::DomainConfig{}, 0u);
+        RenderPipelineInstance instance(*f.Rs, f.Registry);
+        instance.SetBlueprint(CompileTestBlueprint(f, R"json({
+          "schemaVersion": 2, "pipelineName": "CbtContentVersionTest",
+          "passes": [ { "id": "Terrain", "type": "CBTRender" } ]
+        })json", "cbt_content_version.rendergraph"));
+
+        // EXPECT (not ASSERT) from here: an early return would skip f.Down().
+        FramePools pools(f.Device);
+        RenderGraph::RGFrame frame(f.Device, &pools.Persistent, &pools.Transient, &pools.Ring);
+        constexpr uint32 kMaxFramesPerPose = 120u;
+        uint32 frameIndex = 0;
+        uint32 settled = 0;
+        bool atRest = false;
+        for (uint32 poseFrame = 0; poseFrame < kMaxFramesPerPose && !atRest; ++poseFrame, ++frameIndex)
+        {
+            settled = RenderCbtTreeFrame(f, instance, v, terrain, frame, frameIndex);
+            atRest = frameIndex > CBTTerrainECS::CBTTreeSeed::kRestartSettleFrames && !cbt.WritesDynamicDepth();
+        }
+        EXPECT_TRUE(atRest) << "the tree never came to rest at the first pose";
+        const uint64_t versionAtRest = f.Rs->FeatureContentVersion();
+
+        // Down near the ground at the other side of the terrain: the tree refines there and coarsens elsewhere.
+        f.SetCameraLookingAt(Mathematics::Vector3(96.0f, 6.0f, 96.0f), Mathematics::Vector3(400.0f, 0.0f, 400.0f));
+        uint32 moved = settled;
+        uint32 framesRetessellating = 0;
+        uint32 framesVersionMoved = 0;
+        atRest = false;
+        for (uint32 poseFrame = 0; poseFrame < kMaxFramesPerPose && !atRest; ++poseFrame, ++frameIndex)
+        {
+            moved = RenderCbtTreeFrame(f, instance, v, terrain, frame, frameIndex);
+            atRest = !cbt.WritesDynamicDepth();
+            framesRetessellating += atRest ? 0u : 1u;
+            framesVersionMoved += f.Rs->FeatureContentVersion() != versionAtRest ? 1u : 0u;
+        }
+        EXPECT_TRUE(atRest) << "the tree never came to rest at the second pose";
+        EXPECT_GT(framesRetessellating, 0u) << "the camera move ran no update, so the check proves nothing";
+        EXPECT_NE(moved, settled) << "the camera move did not change the tree, so the check proves nothing";
+        EXPECT_EQ(framesVersionMoved, 0u) << "the tessellation for the camera moved the feature content version";
     }
     f.Down();
 }
@@ -20567,7 +23445,6 @@ Terrain::TerrainGPUParams StillGrassParams(uint32 grassBits, uint32 albedoBindle
     params.GrassRange = 60.0f;
     params.GrassWindStrength = 0.0f;
     params.GrassWindFlutterAmount = 0.0f;
-    params.GrassWindGustScale = 0.0f;
     params.GrassAlbedoBindless = albedoBindless;
     return params;
 }
@@ -21081,6 +23958,970 @@ TEST(RenderPipelineDeclareTests, DitheredGrassPrepassDepthIsTheDepthItsColourDra
     ExpectGrassPrepassDepthIsTheColourDepth(
         "dither", GameEngine::Terrain::kTerrainGrassBitEnabled | GameEngine::Terrain::kTerrainGrassBitAlphaNeeded,
         /*bladeTexture=*/true);
+}
+
+namespace
+{
+// Declares the view's motion target after the colour pass, as the temporal resolve does.
+class MotionTargetProbeNode final : public IRenderPipelineNode
+{
+  public:
+    const char* GetTypeName() const override { return "MotionTargetProbe"; }
+    bool Initialize(std::string, std::string, std::string*) override { return true; }
+    void DeclareForView(ViewDeclare& d) override { (void)m_MotionVectors.Declare(d); }
+
+  private:
+    Pipeline::ViewMotionVectors m_MotionVectors;
+};
+
+// One frame of grass with its motion target: the view depth (reverse-Z, 0 where no blade) and the payload
+// (rg = viewport-UV delta, b = previous depth, a = 1 where a vector is written), one entry per pixel.
+struct GrassMotionFrame
+{
+    std::vector<float> Depth;
+    std::vector<Mathematics::Vector4> Motion;
+    size_t MotionHeads = 0;
+    bool ProducerDeclared = false;
+    // The draw records of the frame, one per LOD (InstanceCount: the slots each LOD draws).
+    TerrainGrass::GrassIndirectBlockGPU Args{};
+};
+
+// One frame through `frame`, the one frame stream of the run: the view's temporal history pairs a frame with
+// the previous frame of the same stream. The view's targets are `targetSize` pixels square. `windVolumes` go
+// into the params element of the frame, as the extraction puts them; none leaves the element's zero record.
+GrassMotionFrame RenderGrassMotionFrame(TerrainFixture& f, RenderPipelineInstance& instance, RenderGraph::RGFrame& frame,
+                                        ViewId v, TerrainECS::TerrainRenderFeature& terrain,
+                                        const Terrain::TerrainGPUParams& params, uint32 frameIndex, uint32 targetSize,
+                                        std::span<const Rendering::WindVolumeGPU> windVolumes, GrassSceneWind sceneWind)
+{
+    GrassMotionFrame out{};
+    UploadTerrainRow(terrain, params, GameEngine::Terrain::kDefaultTerrainMaterials,
+                     GameEngine::Terrain::kTerrainLayerRoleCount, frameIndex);
+    if (!windVolumes.empty() || sceneWind.GustScale > 0.0f)
+        terrain.GrassWindVolumes().Upload(*f.Device, terrain.GetLastTerrainParamsSlot(), windVolumes.data(),
+                                          static_cast<uint32>(windVolumes.size()), sceneWind);
+    frame.BeginFrame(frameIndex);
+    TextureDesc colorDesc = ColorTargetDesc();
+    colorDesc.width = colorDesc.height = targetSize;
+    TextureDesc depthDesc = DepthTargetDesc();
+    depthDesc.width = depthDesc.height = targetSize;
+    depthDesc.usage |= static_cast<uint32_t>(TextureUsage::TransferSrc);
+    const RenderGraph::RGTexture color = frame.ImportPersistentTexture("GrassMotion.Color", colorDesc);
+    const RenderGraph::RGTexture depth = frame.ImportPersistentTexture("GrassMotion.Depth", depthDesc);
+    f.Rs->BeginWorldDrawFrame();
+    f.Rs->BuildWorldBatchKeys();
+    const std::vector<ViewTargetsRG> targets = {ViewTargetsRG{v, color, depth, {}}};
+    const std::vector<Rendering::ViewDesc> views(f.Rs->Views().GetViews().begin(), f.Rs->Views().GetViews().end());
+    instance.Declare(frame, targets, views);
+    const auto depthTicket = Rendering::RequestTextureReadbackRG(f.Device, frame, depth, "GrassMotion.Depth");
+    std::shared_ptr<Rendering::RGReadbackTicket> motionTicket;
+    if (const auto* resources = instance.FrameResourcesFor(&frame))
+    {
+        const auto motion = resources->Textures.find({v, Names::View::MotionVectors});
+        if (motion != resources->Textures.end())
+            motionTicket = Rendering::RequestTextureReadbackRG(f.Device, frame, motion->second, "GrassMotion.Motion");
+    }
+    out.ProducerDeclared = RGQuery::CountDeclared(frame.Graph(), RGQuery::Family{"DeformationMotion"}) != 0;
+    out.MotionHeads = f.Rs->GetDepthCommands(v, DepthPassType::DeformationMotion).size();
+    std::shared_ptr<Rendering::RGBufferReadbackTicket> argsTicket;
+    if (const RenderGraph::RGBuffer argsRG = GrassWorldReadArgs(*f.Rs, frame, v); argsRG.IsValid())
+        argsTicket = Rendering::RequestBufferReadbackRG(
+            f.Device, frame, argsRG, 0u, sizeof(TerrainGrass::GrassIndirectBlockGPU), "GrassMotion.Args");
+    frame.MarkOutput(color);
+    frame.Execute();
+    Rendering::OnFrameSubmittedReadbacksRG(frame, frame.SubmissionToken());
+    f.Device->WaitForIdle();
+    if (argsTicket)
+        CopyResolvedReadback(argsTicket, &out.Args, sizeof(out.Args));
+
+    Rendering::ViewReadbackResult depthResult{};
+    if (depthTicket && depthTicket->TryGet(depthResult) && depthResult.format == TextureFormat::D32_FLOAT)
+    {
+        out.Depth.resize(depthResult.pixels.size() / sizeof(float));
+        std::memcpy(out.Depth.data(), depthResult.pixels.data(), out.Depth.size() * sizeof(float));
+    }
+    Rendering::ViewReadbackResult motionResult{};
+    if (motionTicket && motionTicket->TryGet(motionResult) && motionResult.format == TextureFormat::R16G16B16A16_FLOAT)
+    {
+        out.Motion.resize(motionResult.pixels.size() / (4u * sizeof(uint16_t)));
+        for (size_t pixel = 0; pixel < out.Motion.size(); ++pixel)
+        {
+            uint16_t bits[4];
+            std::memcpy(bits, motionResult.pixels.data() + pixel * sizeof(bits), sizeof(bits));
+            out.Motion[pixel] =
+                Mathematics::Vector4(Mathematics::HalfToFloat(bits[0]), Mathematics::HalfToFloat(bits[1]),
+                                     Mathematics::HalfToFloat(bits[2]), Mathematics::HalfToFloat(bits[3]));
+        }
+    }
+    return out;
+}
+
+// The tolerance of a vector that must be zero, in viewport UV: 0.0064 pixels at a 64-pixel width.
+constexpr float kStillGrassMotionUv = 1e-4f;
+// A blade pixel's previous depth (the payload's b) matches the previous frame's depth when they differ by at most
+// this share of b.
+constexpr float kGrassPreviousDepthShare = 0.02f;
+// The multiples of each written vector that a tally follows back into the previous frame: the vector itself and a
+// vector 10 percent too short and 10 percent too long.
+constexpr std::array<float, 3> kGrassVectorScales = {0.9f, 1.0f, 1.1f};
+constexpr size_t kGrassVectorScaleOne = 1u;
+static_assert(kGrassVectorScales[kGrassVectorScaleOne] == 1.0f);
+
+// What the motion target says about the blades of one frame, measured against the frame before it.
+struct GrassMotionTally
+{
+    size_t Blades = 0;   // pixels with a blade's depth this frame
+    size_t Written = 0;  // of those, pixels with a written vector (a = 1)
+    size_t Moving = 0;   // of the written, vectors of at least the tally's moving length
+    size_t Long = 0;     // of the moving, vectors of at least the tally's long length
+    // Per scale of kGrassVectorScales: the moving pixels, and the long ones, whose previous depth is found in the
+    // previous frame within one pixel of where the scaled vector points.
+    std::array<size_t, kGrassVectorScales.size()> Matched{};
+    std::array<size_t, kGrassVectorScales.size()> MatchedLong{};
+    float LargestUv = 0.0f;
+};
+
+// The side of a square frame from its pixel count.
+uint32 GrassMotionFrameSize(const GrassMotionFrame& frame)
+{
+    return static_cast<uint32>(std::lround(std::sqrt(static_cast<double>(frame.Depth.size()))));
+}
+
+// True when the previous frame holds the depth `previousDepth` at the pixel under viewport UV `uv` or at one of its
+// eight neighbours.
+bool GrassPreviousDepthNear(const std::vector<float>& previous, uint32 size, Mathematics::Vector2 uv,
+                            float previousDepth)
+{
+    const int cx = static_cast<int>(std::floor(uv.x * static_cast<float>(size)));
+    const int cy = static_cast<int>(std::floor(uv.y * static_cast<float>(size)));
+    for (int y = cy - 1; y <= cy + 1; ++y)
+    {
+        for (int x = cx - 1; x <= cx + 1; ++x)
+        {
+            if (x < 0 || y < 0 || x >= static_cast<int>(size) || y >= static_cast<int>(size))
+                continue;
+            const float depth = previous[static_cast<size_t>(y) * size + static_cast<size_t>(x)];
+            if (depth != 0.0f && std::abs(depth - previousDepth) <= kGrassPreviousDepthShare * previousDepth)
+                return true;
+        }
+    }
+    return false;
+}
+
+// `movingPixels` and `longPixels` are vector lengths in pixels.
+GrassMotionTally TallyGrassMotion(const GrassMotionFrame& current, const GrassMotionFrame& previous, float movingPixels,
+                                  float longPixels)
+{
+    GrassMotionTally tally{};
+    const uint32 size = GrassMotionFrameSize(current);
+    const float sizeF = static_cast<float>(size);
+    for (size_t pixel = 0; pixel < std::min(current.Depth.size(), current.Motion.size()); ++pixel)
+    {
+        if (current.Depth[pixel] == 0.0f)
+            continue;
+        ++tally.Blades;
+        const Mathematics::Vector4& payload = current.Motion[pixel];
+        if (payload.w != 1.0f)
+            continue;
+        ++tally.Written;
+        const float length = std::sqrt(payload.x * payload.x + payload.y * payload.y);
+        tally.LargestUv = std::max(tally.LargestUv, length);
+        if (length * sizeF < movingPixels)
+            continue;
+        ++tally.Moving;
+        const bool isLong = length * sizeF >= longPixels;
+        tally.Long += isLong ? 1u : 0u;
+        const Mathematics::Vector2 uv((static_cast<float>(pixel % size) + 0.5f) / sizeF,
+                                      (static_cast<float>(pixel / size) + 0.5f) / sizeF);
+        for (size_t scaleIndex = 0; scaleIndex < kGrassVectorScales.size(); ++scaleIndex)
+        {
+            const float vectorScale = kGrassVectorScales[scaleIndex];
+            const Mathematics::Vector2 delta(vectorScale * payload.x, vectorScale * payload.y);
+            const bool matched = GrassPreviousDepthNear(previous.Depth, size, uv - delta, payload.z);
+            tally.Matched[scaleIndex] += matched ? 1u : 0u;
+            tally.MatchedLong[scaleIndex] += matched && isLong ? 1u : 0u;
+        }
+    }
+    return tally;
+}
+
+void RecordGrassMotionTally(const GrassMotionTally& tally)
+{
+    ::testing::Test::RecordProperty("bladePixels", static_cast<int>(tally.Blades));
+    ::testing::Test::RecordProperty("written", static_cast<int>(tally.Written));
+    ::testing::Test::RecordProperty("moving", static_cast<int>(tally.Moving));
+    ::testing::Test::RecordProperty("long", static_cast<int>(tally.Long));
+    for (size_t scaleIndex = 0; scaleIndex < kGrassVectorScales.size(); ++scaleIndex)
+    {
+        const std::string scale = std::to_string(std::lround(kGrassVectorScales[scaleIndex] * 100.0f));
+        ::testing::Test::RecordProperty("matchedAtScalePercent" + scale, static_cast<int>(tally.Matched[scaleIndex]));
+        ::testing::Test::RecordProperty("matchedLongAtScalePercent" + scale,
+                                        static_cast<int>(tally.MatchedLong[scaleIndex]));
+    }
+}
+
+// One run of grass with its motion target: the terrain row, the view's square target size, the animation clock's
+// step per frame, the eye and the point it looks at, and how many frames to draw after the deforming-motion pass
+// has drawn the blades' motion heads on two frames in a row.
+struct GrassMotionRun
+{
+    Terrain::TerrainGPUParams Params{};
+    uint32 TargetSize = 64u;
+    float StepSeconds = 0.25f;
+    float GustsPerSecond = 0.0f;
+    Mathematics::Vector3 Eye{768.0f, 2.5f, 760.0f};
+    Mathematics::Vector3 Target{768.0f, 0.0f, 765.0f};
+    float Aspect = 16.0f / 9.0f;
+    uint32 FramesAfterSettled = 0;
+    // Binds UploadSteppedAlphaBladeTexture as the blade albedo, so the dithered mode removes part of every blade.
+    bool SteppedAlphaBlades = false;
+    // The wind volumes every frame's params element holds.
+    std::vector<Rendering::WindVolumeGPU> WindVolumes;
+    GrassSceneWind Scene{};
+};
+
+// Draws `run` until the deforming-motion pass has drawn the blades' motion heads on two frames in a row, then
+// `run.FramesAfterSettled` more. Returns those frames, oldest first: the settled pair and the frames after it.
+// `beforeFrame(fixture, terrain, n)` runs before each frame after the pair, with n counted from 0; it may move the
+// camera or change the terrain row, the wind volumes or the clock step it is handed.
+std::vector<GrassMotionFrame> RenderGrassMotionRun(
+    GrassMotionRun run, std::string& skip,
+    const std::function<void(TerrainFixture&, TerrainECS::TerrainRenderFeature&, uint32, GrassMotionRun&)>& beforeFrame =
+        {})
+{
+    std::vector<GrassMotionFrame> frames;
+    TerrainFixture f;
+    if (!f.Up())
+    {
+        skip = "No Vulkan device available";
+        return frames;
+    }
+    {
+        auto& terrain = f.Rs->EnsureFeature<TerrainECS::TerrainRenderFeature>();
+        const ViewId v = f.AddView("GrassMotionView", 1u);
+        EXPECT_TRUE(f.Registry.Register(
+            "MotionTargetProbe", [] { return std::make_unique<MotionTargetProbeNode>(); }, true));
+        if (!ActivateStillGrass(f, terrain))
+            skip = "staged shader sources not found";
+        f.SetCameraLookingAt(run.Eye, run.Target, run.Aspect);
+        TextureHandle bladeTexture{};
+        if (skip.empty() && run.SteppedAlphaBlades)
+        {
+            std::string why;
+            run.Params.GrassAlbedoBindless = UploadSteppedAlphaBladeTexture(f, bladeTexture, &why);
+            if (run.Params.GrassAlbedoBindless == 0u)
+                skip = "no bindless blade texture on this device: " + why;
+        }
+        const RenderPipelineBlueprint blueprint = CompileTestBlueprint(f, R"json({
+          "schemaVersion": 2, "pipelineName": "GrassMotion",
+          "passes": [
+            { "id": "Upload", "type": "TerrainUpload" },
+            { "id": "Grass", "type": "TerrainGrass" },
+            { "id": "Prepass", "type": "DepthPrepass", "clearDepthValue": 0.0 },
+            { "id": "World", "type": "WorldRender", "keywords": ["ForwardPlus", "Instanced", "Shadows", "IBL"] },
+            { "id": "Motion", "type": "MotionTargetProbe" }
+          ]
+        })json", "grass_motion.rendergraph");
+        EXPECT_FALSE(blueprint.HasErrors());
+        RenderPipelineInstance instance(*f.Rs, f.Registry);
+        instance.SetBlueprint(blueprint);
+        FramePools pools(f.Device);
+        RenderGraph::RGFrame frame(f.Device, &pools.Persistent, &pools.Transient, &pools.Ring);
+        // EXPECT (not ASSERT) from here: an early return would skip f.Down().
+        GrassMotionFrame previous{};
+        bool settled = false;
+        uint32 frameIndex = 0;
+        for (; skip.empty() && frameIndex < 192u && !settled; ++frameIndex)
+        {
+            GameEngine::Time::Detail::SetFrameDeltaTime(run.StepSeconds);
+            GameEngine::Time::Detail::AdvanceAnimationClock(1.0);
+            // As in WindFieldPublisher, the first publication starts at zero travel.
+            if (frameIndex > 0u)
+                run.Scene.TravelX += run.GustsPerSecond * run.StepSeconds;
+            GrassMotionFrame next =
+                RenderGrassMotionFrame(f, instance, frame, v, terrain, run.Params, frameIndex, run.TargetSize,
+                                       run.WindVolumes, run.Scene);
+            settled = previous.ProducerDeclared && previous.MotionHeads > 0u && next.ProducerDeclared &&
+                      next.MotionHeads > 0u && !next.Motion.empty() && !next.Depth.empty();
+            if (settled)
+            {
+                frames.push_back(std::move(previous));
+                frames.push_back(std::move(next));
+            }
+            else
+                previous = std::move(next);
+        }
+        for (uint32 after = 0; settled && after < run.FramesAfterSettled; ++after, ++frameIndex)
+        {
+            if (beforeFrame)
+                beforeFrame(f, terrain, after, run);
+            GameEngine::Time::Detail::SetFrameDeltaTime(run.StepSeconds);
+            GameEngine::Time::Detail::AdvanceAnimationClock(1.0);
+            run.Scene.TravelX += run.GustsPerSecond * run.StepSeconds;
+            frames.push_back(RenderGrassMotionFrame(f, instance, frame, v, terrain, run.Params, frameIndex,
+                                                    run.TargetSize, run.WindVolumes, run.Scene));
+        }
+        GameEngine::Time::Detail::SetFrameDeltaTime(0.0f);
+        if (skip.empty())
+            EXPECT_TRUE(settled) << "the deforming-motion pass never drew the grass's motion heads on two frames in a row";
+        if (bladeTexture.IsValid())
+            f.Device->DestroyTexture(bladeTexture);
+    }
+    f.Down();
+    return frames;
+}
+
+// Opaque grass in wind across the view: the wind blows along world +X, the view looks along +Z.
+Terrain::TerrainGPUParams WindAcrossTheViewGrassParams(float density)
+{
+    Terrain::TerrainGPUParams params = StillGrassParams(GameEngine::Terrain::kTerrainGrassBitEnabled, 0u);
+    params.GrassDensity = density;
+    params.GrassBladeWidth = 0.05f;
+    params.GrassWindStrength = 1.0f;
+    params.GrassWindFlutterAmount = 1.0f;
+    params.GrassWindFlutterSpeed = 2.0f;
+    return params;
+}
+} // namespace
+
+namespace
+{
+// The blade geometry a meadow draws: the ribbon blade at LOD 0 and at LOD 1, and the textured card (Dither, a
+// soft-alpha texture).
+enum class GrassBladePath
+{
+    Lod0Ribbon,
+    Lod1Ribbon,
+    TexturedCard,
+};
+
+// Swaying grass of `path`, seen from low and close in a 256-pixel view: a few narrow blades or small cards that
+// seldom overlap, the wind across the view, the camera still and the animation clock stepping 0.25 s a frame.
+GrassMotionRun SwayingGrassRun(GrassBladePath path)
+{
+    GrassMotionRun run{};
+    run.Params = WindAcrossTheViewGrassParams(0.4f);
+    run.Scene = WindAcrossTheView();
+    run.Scene.Gustiness = Wind::kStrengthHalfRange / Wind::kMeanStrength;
+    run.GustsPerSecond = 1.0f;
+    run.TargetSize = 256u;
+    run.Eye = Mathematics::Vector3(768.0f, 0.9f, 760.0f);
+    run.Target = Mathematics::Vector3(768.0f, 0.45f, 764.0f);
+    if (path == GrassBladePath::Lod1Ribbon)
+    {
+        // LOD 1 starts at kGrassLod1RadiusFraction of the range, 1.44 m: the raised camera sees the ground from
+        // 1.7 m on, so every blade in view is past it.
+        run.Params.GrassRange = 8.0f;
+        run.Params.GrassDensity = 6.0f;
+        run.Params.GrassBladeHeight = 1.2f;
+        run.Eye = Mathematics::Vector3(768.0f, 1.5f, 760.0f);
+        run.Target = Mathematics::Vector3(768.0f, 0.3f, 766.0f);
+    }
+    else if (path == GrassBladePath::TexturedCard)
+    {
+        run.Params.GrassEnabled |=
+            GameEngine::Terrain::kTerrainGrassBitTextureCard | GameEngine::Terrain::kTerrainGrassBitAlphaNeeded;
+        run.Params.GrassTextureCardsPerSquareMeter = 0.4f;
+        run.Params.GrassTextureSize = 0.5f;
+        run.SteppedAlphaBlades = true;
+    }
+    return run;
+}
+
+// Swaying grass of `path` writes the motion of its sway, at its size. Every blade pixel has a written vector (at
+// least 99 percent of them, an edge pixel may round apart). The vector is the screen-space difference of the
+// blade's two positions: at least 90 percent of the pixels that move by a pixel or more find the payload's previous
+// depth (kGrassPreviousDepthShare) in the previous frame within one pixel of where the vector points. Of the pixels
+// that move 8 pixels or more, the vector 10 percent too short and the vector 10 percent too long each find it at
+// least 20 points less often than the vector itself. A textured card is held by the match rule alone: it is a flat
+// face at nearly constant depth, riddled by its dither, so a vector 10 percent off still finds its depth (238 and 241
+// of 249 long pixels against 247). `skip` is set when the device cannot run it.
+void ExpectSwayingGrassWritesTheMotionOfItsSwayAtItsSize(GrassBladePath path, std::string& skip)
+{
+    const std::vector<GrassMotionFrame> frames = RenderGrassMotionRun(SwayingGrassRun(path), skip);
+    if (!skip.empty())
+        return;
+    ASSERT_EQ(frames.size(), 2u);
+    const TerrainGrass::GrassIndirectBlockGPU& args = frames[1].Args;
+    ::testing::Test::RecordProperty("lod0Slots", static_cast<int>(args.Draws[0].InstanceCount));
+    ::testing::Test::RecordProperty("lod1Slots", static_cast<int>(args.Draws[1].InstanceCount));
+    if (path == GrassBladePath::Lod1Ribbon)
+    {
+        EXPECT_EQ(args.Draws[0].InstanceCount, 0u) << "the view draws LOD 0 blades";
+        ASSERT_GT(args.Draws[1].InstanceCount, 0u) << "the view draws no LOD 1 blade";
+    }
+    else
+        ASSERT_GT(args.Draws[0].InstanceCount, 0u) << "the view draws no LOD 0 blade";
+    const GrassMotionTally tally = TallyGrassMotion(frames[1], frames[0], 1.0f, 8.0f);
+    RecordGrassMotionTally(tally);
+    ASSERT_GT(tally.Blades, frames[1].Depth.size() / 100) << "the blades cover one percent of the view";
+    EXPECT_GE(tally.Written * 100u, tally.Blades * 99u)
+        << tally.Written << " of " << tally.Blades << " blade pixels carry a written vector";
+    ASSERT_GE(tally.Long, 30u) << "too few pixels move 8 pixels or more to judge the vector's size";
+    const size_t matched = tally.Matched[kGrassVectorScaleOne];
+    EXPECT_GE(matched * 100u, tally.Moving * 90u)
+        << matched << " of " << tally.Moving << " moving pixels find the blade's previous depth where the vector points";
+    if (path == GrassBladePath::TexturedCard)
+        return;
+    const size_t matchedLong = tally.MatchedLong[kGrassVectorScaleOne];
+    for (size_t scaleIndex = 0; scaleIndex < kGrassVectorScales.size(); ++scaleIndex)
+    {
+        if (scaleIndex == kGrassVectorScaleOne)
+            continue;
+        EXPECT_GE(matchedLong * 100u, tally.MatchedLong[scaleIndex] * 100u + tally.Long * 20u)
+            << "of " << tally.Long << " long vectors, the vector finds the previous depth " << matchedLong
+            << " times and the vector times " << kGrassVectorScales[scaleIndex] << " "
+            << tally.MatchedLong[scaleIndex] << " times";
+    }
+}
+} // namespace
+
+TEST(RenderPipelineDeclareTests, SwayingGrassWritesTheMotionOfItsSwayAtItsSize)
+{
+    std::string skip;
+    ExpectSwayingGrassWritesTheMotionOfItsSwayAtItsSize(GrassBladePath::Lod0Ribbon, skip);
+    if (!skip.empty())
+        GTEST_SKIP() << skip;
+}
+
+TEST(RenderPipelineDeclareTests, SwayingLod1GrassWritesTheMotionOfItsSwayAtItsSize)
+{
+    std::string skip;
+    ExpectSwayingGrassWritesTheMotionOfItsSwayAtItsSize(GrassBladePath::Lod1Ribbon, skip);
+    if (!skip.empty())
+        GTEST_SKIP() << skip;
+}
+
+TEST(RenderPipelineDeclareTests, SwayingTexturedCardsWriteTheMotionOfTheirSwayAtTheirSize)
+{
+    std::string skip;
+    ExpectSwayingGrassWritesTheMotionOfItsSwayAtItsSize(GrassBladePath::TexturedCard, skip);
+    if (!skip.empty())
+        GTEST_SKIP() << skip;
+}
+
+// Grass at rest under a still camera writes a vector of zero, not the sentinel: no wind, the animation clock
+// stepping 0.25 s a frame. Every blade pixel (at least 99 percent) is written and no vector is longer than
+// kStillGrassMotionUv.
+TEST(RenderPipelineDeclareTests, GrassAtRestUnderAStillCameraWritesZeroMotion)
+{
+    GrassMotionRun run{};
+    run.Params = StillGrassParams(GameEngine::Terrain::kTerrainGrassBitEnabled, 0u);
+    std::string skip;
+    const std::vector<GrassMotionFrame> frames = RenderGrassMotionRun(run, skip);
+    if (!skip.empty())
+        GTEST_SKIP() << skip;
+    ASSERT_EQ(frames.size(), 2u);
+    const GrassMotionTally tally = TallyGrassMotion(frames[1], frames[0], 0.0f, 0.0f);
+    RecordGrassMotionTally(tally);
+    ASSERT_GT(tally.Blades, frames[1].Depth.size() / 8) << "the blades cover the view";
+    EXPECT_GE(tally.Written * 100u, tally.Blades * 99u)
+        << tally.Written << " of " << tally.Blades << " blade pixels carry a written vector";
+    EXPECT_LE(tally.LargestUv, kStillGrassMotionUv) << "a blade at rest moved";
+}
+
+namespace
+{
+// The view-projection TerrainFixture::SetCameraLookingAt gives a camera at `eye` looking at `target`.
+Mathematics::Matrix4x4 GrassFixtureViewProjection(const Mathematics::Vector3& eye, const Mathematics::Vector3& target,
+                                                  float aspect)
+{
+    const Mathematics::Matrix4x4 view = Mathematics::MakeLookAtLH(eye, target, Mathematics::Vector3(0.0f, 1.0f, 0.0f));
+    return Mathematics::MakePerspectiveLH_ZO_ReverseZ(1.0471976f, aspect, 0.1f, 8000.0f) * view;
+}
+
+// The viewport UV of the center of pixel `index` in a square target `size` pixels wide.
+Mathematics::Vector2 GrassPixelUv(size_t index, uint32 size)
+{
+    const float sizeF = static_cast<float>(size);
+    return Mathematics::Vector2((static_cast<float>(index % size) + 0.5f) / sizeF,
+                                (static_cast<float>(index / size) + 0.5f) / sizeF);
+}
+
+// The world point under viewport `uv` at reverse-Z `depth`, through the inverse of the frame's view-projection.
+Mathematics::Vector3 GrassPixelWorldPoint(const Mathematics::Matrix4x4& inverseViewProj, const Mathematics::Vector2& uv,
+                                          float depth)
+{
+    const Mathematics::Vector4 world =
+        inverseViewProj.Transform(Mathematics::Vector4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, depth, 1.0f));
+    return Mathematics::Vector3(world.x / world.w, world.y / world.w, world.z / world.w);
+}
+
+// The viewport UV that `viewProj` projects the world point `point` to.
+Mathematics::Vector2 GrassProjectedUv(const Mathematics::Matrix4x4& viewProj, const Mathematics::Vector3& point)
+{
+    const Mathematics::Vector4 clip = viewProj.Transform(Mathematics::Vector4(point.x, point.y, point.z, 1.0f));
+    return Mathematics::Vector2(clip.x / clip.w * 0.5f + 0.5f, 0.5f - clip.y / clip.w * 0.5f);
+}
+
+// For a still blade of fixed width, depth reconstructs its world point.
+// Reproject that point to check the motion of both wide leaves and thin
+// leaves at the expansion cap in both frames.
+void CheckStillGrassCameraMotion(float width, const Mathematics::Vector3& step, bool capped)
+{
+    GrassMotionRun run{};
+    run.Params = StillGrassParams(GameEngine::Terrain::kTerrainGrassBitEnabled, 0u);
+    run.Params.GrassDensity = capped ? 12.0f : 2.0f;
+    run.Params.GrassBladeWidth = width;
+    if (capped)
+        run.Aspect = 1.0f;
+    run.TargetSize = 256u;
+    run.Eye = Mathematics::Vector3(768.0f, 1.2f, 750.0f);
+    run.Target = Mathematics::Vector3(768.0f, 0.6f, 760.0f);
+    run.FramesAfterSettled = 1u;
+    const Mathematics::Matrix4x4 previousViewProj = GrassFixtureViewProjection(run.Eye, run.Target, run.Aspect);
+    const Mathematics::Matrix4x4 currentViewProj =
+        GrassFixtureViewProjection(run.Eye + step, run.Target + step, run.Aspect);
+    std::string skip;
+    const std::vector<GrassMotionFrame> frames = RenderGrassMotionRun(
+        run, skip,
+        [step](TerrainFixture& f, TerrainECS::TerrainRenderFeature&, uint32, GrassMotionRun& r)
+        { f.SetCameraLookingAt(r.Eye + step, r.Target + step, r.Aspect); });
+    if (!skip.empty())
+        GTEST_SKIP() << skip;
+    ASSERT_EQ(frames.size(), 3u);
+    const GrassMotionFrame& frame = frames[2];
+    const uint32 size = GrassMotionFrameSize(frame);
+    const float sizeF = static_cast<float>(size);
+    const Mathematics::Matrix4x4 inverseViewProj = Mathematics::Inverse(currentViewProj);
+    size_t blades = 0;
+    size_t written = 0;
+    size_t agreeing = 0;
+    float largestPixels = 0.0f;
+    for (size_t pixel = 0; pixel < frame.Depth.size(); ++pixel)
+    {
+        if (frame.Depth[pixel] == 0.0f)
+            continue;
+        const Mathematics::Vector2 uv = GrassPixelUv(pixel, size);
+        const Mathematics::Vector3 point = GrassPixelWorldPoint(inverseViewProj, uv, frame.Depth[pixel]);
+        // A 3 mm blade at this distance reaches the expansion cap
+        // from both cameras, even when it faces them squarely.
+        if (capped && (point.z - run.Eye.z < 6.0f || point.z - run.Eye.z > 10.0f))
+            continue;
+        ++blades;
+        const Mathematics::Vector4& payload = frame.Motion[pixel];
+        if (payload.w != 1.0f)
+            continue;
+        ++written;
+        const Mathematics::Vector2 expected = uv - GrassProjectedUv(previousViewProj, point);
+        largestPixels = std::max(largestPixels, std::abs(expected.x) * sizeF);
+        const float errorPixels =
+            std::max(std::abs(payload.x - expected.x), std::abs(payload.y - expected.y)) * sizeF;
+        // The motion target stores half floats. In this 256-pixel view
+        // a step doubles from 1/64 to 1/32 pixel at 32 pixels of motion.
+        // Allow two steps for storage and reprojection, with a 1/32 pixel minimum.
+        const float motionPixels = std::max(std::abs(expected.x), std::abs(expected.y)) * sizeF;
+        const float tolerance = capped ? (motionPixels < 32.0f ? 1.0f / 32.0f : 1.0f / 16.0f) : 0.25f;
+        agreeing += errorPixels <= tolerance ? 1u : 0u;
+    }
+    ::testing::Test::RecordProperty("bladePixels", static_cast<int>(blades));
+    ::testing::Test::RecordProperty("written", static_cast<int>(written));
+    ::testing::Test::RecordProperty("agreeing", static_cast<int>(agreeing));
+    ASSERT_GT(blades, capped ? 100u : frame.Depth.size() / 100) << "too few blade pixels to judge";
+    ASSERT_GT(largestPixels, 2.0f) << "the camera's move moves the blades too little to judge";
+    EXPECT_GE(written * 100u, blades * 99u) << written << " of " << blades << " blade pixels carry a written vector";
+    EXPECT_GE(agreeing * 100u, written * 95u)
+        << agreeing << " of " << written << " vectors match the camera motion within tolerance";
+}
+
+} // namespace
+
+TEST(RenderPipelineDeclareTests, StillGrassUnderAMovingCameraWritesTheCameraMotionOfEachBladePixel)
+{
+    CheckStillGrassCameraMotion(0.3f, Mathematics::Vector3(0.15f, 0.0f, 0.15f), false);
+}
+
+// Moving away cannot shrink the previous endpoint of a blade at the expansion cap.
+TEST(RenderPipelineDeclareTests, GrassAtTheWidthCapKeepsItsWidthAsTheCameraPullsBack)
+{
+    CheckStillGrassCameraMotion(0.003f, Mathematics::Vector3(0.0f, 0.0f, -3.0f), true);
+}
+
+// Still blades held to the pixel-width floor keep that width at both endpoints under an approaching camera. The
+// blades are 1.5 cm wide, so beyond 2.2 m in a square 256-pixel view the floor widens them to 1.5 pixels. The
+// view's aspect is the target's, so the floor's pixels are the target's pixels. The camera moves 2 m toward the
+// blades. Each horizontal run of 2 to 4 written blade pixels at 3 to 7 m is mapped back by its vectors; at the
+// previous endpoint the floor holds the same pixel width, so the mapped span equals the run's span (median ratio
+// 0.85 to 1.15). A previous endpoint that keeps this frame's floor in meters maps each run to the span its meters
+// cover from 2 m farther away, a ratio of about 0.6 to 0.8.
+TEST(RenderPipelineDeclareTests, FlooredGrassUnderAnApproachingCameraKeepsItsPixelWidthAtThePreviousEndpoint)
+{
+    GrassMotionRun run{};
+    run.Params = StillGrassParams(GameEngine::Terrain::kTerrainGrassBitEnabled, 0u);
+    run.Params.GrassDensity = 2.0f;
+    run.Params.GrassBladeWidth = 0.015f;
+    run.TargetSize = 256u;
+    run.Eye = Mathematics::Vector3(768.0f, 1.0f, 751.0f);
+    run.Target = Mathematics::Vector3(768.0f, 0.4f, 758.0f);
+    run.Aspect = 1.0f;
+    run.FramesAfterSettled = 1u;
+    const Mathematics::Vector3 step(0.0f, 0.0f, 2.0f);
+    const Mathematics::Vector3 currentEye = run.Eye + step;
+    const Mathematics::Matrix4x4 currentViewProj =
+        GrassFixtureViewProjection(currentEye, run.Target + step, run.Aspect);
+    std::string skip;
+    const std::vector<GrassMotionFrame> frames = RenderGrassMotionRun(
+        run, skip,
+        [step](TerrainFixture& f, TerrainECS::TerrainRenderFeature&, uint32, GrassMotionRun& r)
+        { f.SetCameraLookingAt(r.Eye + step, r.Target + step, r.Aspect); });
+    if (!skip.empty())
+        GTEST_SKIP() << skip;
+    ASSERT_EQ(frames.size(), 3u);
+    const GrassMotionFrame& frame = frames[2];
+    const uint32 size = GrassMotionFrameSize(frame);
+    const float sizeF = static_cast<float>(size);
+    const Mathematics::Matrix4x4 inverseViewProj = Mathematics::Inverse(currentViewProj);
+    const auto writtenOnBlade = [&frame](size_t pixel)
+    { return frame.Depth[pixel] != 0.0f && frame.Motion[pixel].w == 1.0f; };
+    std::vector<float> ratios;
+    for (uint32 y = 0; y < size; ++y)
+    {
+        uint32 x = 0;
+        while (x < size)
+        {
+            const size_t first = static_cast<size_t>(y) * size + x;
+            if (!writtenOnBlade(first))
+            {
+                ++x;
+                continue;
+            }
+            uint32 length = 1;
+            while (x + length < size && writtenOnBlade(first + length))
+                ++length;
+            x += length;
+            if (length < 2u || length > 4u)
+                continue;
+            const size_t last = first + length - 1u;
+            const Mathematics::Vector3 point = GrassPixelWorldPoint(inverseViewProj, GrassPixelUv(first, size),
+                                                                    frame.Depth[first]);
+            const float distance = std::hypot(point.x - currentEye.x, point.z - currentEye.z);
+            if (distance < 3.0f || distance > 7.0f)
+                continue;
+            const float mappedSpan = ((GrassPixelUv(last, size).x - frame.Motion[last].x) -
+                                      (GrassPixelUv(first, size).x - frame.Motion[first].x)) *
+                                     sizeF;
+            ratios.push_back(mappedSpan / static_cast<float>(length - 1u));
+        }
+    }
+    ASSERT_GE(ratios.size(), 30u) << "too few floored blade runs at 3 to 7 m to judge";
+    std::nth_element(ratios.begin(), ratios.begin() + ratios.size() / 2, ratios.end());
+    const float median = ratios[ratios.size() / 2];
+    ::testing::Test::RecordProperty("runs", static_cast<int>(ratios.size()));
+    ::testing::Test::RecordProperty("medianRatioPermille", static_cast<int>(median * 1000.0f));
+    EXPECT_GE(median, 0.85f) << "a run's span at the previous endpoint over its span now, median of " << ratios.size();
+    EXPECT_LE(median, 1.15f) << "a run's span at the previous endpoint over its span now, median of " << ratios.size();
+}
+
+namespace
+{
+// A box of override wind 2 m wide along x, 20 m along z and 10 m high, centered at `centerX` on the field in
+// front of the test camera: inside it the blades lean along +x, outside they stand.
+Rendering::WindVolumeGPU GrassWindBoxAt(float centerX)
+{
+    Rendering::WindVolumeGPU volume{};
+    volume.CenterShape = Mathematics::Vector4(centerX, 0.0f, 765.0f, 0.0f);
+    volume.AxisXExtent = Mathematics::Vector4(1.0f, 0.0f, 0.0f, 1.0f);
+    volume.AxisYExtent = Mathematics::Vector4(0.0f, 1.0f, 0.0f, 5.0f);
+    volume.AxisZExtent = Mathematics::Vector4(0.0f, 0.0f, 1.0f, 10.0f);
+    volume.VelocityWeight = Mathematics::Vector4(3.0f, 0.0f, 0.0f, 1.0f);
+    volume.Gust = Mathematics::Vector4(0.0f, 1.0f, 20.0f, 0.0f);
+    volume.Mode = Mathematics::Vector4(1.0f, 0.0f, 0.0f, 0.0f);
+    return volume;
+}
+} // namespace
+
+// A wind volume that moves between two frames gives a full vector on the blades it bends. The terrain has no wind
+// and the clock holds still, so only the volume bends blades. After the settled pair the box moves 1 m along +x:
+// the blades it leaves stand up and the blades it reaches lean over. Those blades move (at least 30 pixels by a
+// pixel or more), every blade pixel has a written vector (at least 99 percent), and at least 90 percent of the
+// moving pixels find the payload's previous depth in the previous frame within one pixel of where the vector
+// points. A previous lean that took this frame's volumes would write zero on every blade.
+TEST(RenderPipelineDeclareTests, AMovingWindVolumeGivesAFullVectorOnTheBladesItBends)
+{
+    GrassMotionRun run{};
+    run.Params = StillGrassParams(GameEngine::Terrain::kTerrainGrassBitEnabled, 0u);
+    run.Params.GrassDensity = 0.4f;
+    run.Params.GrassBladeWidth = 0.05f;
+    run.TargetSize = 256u;
+    run.StepSeconds = 0.0f;
+    run.Eye = Mathematics::Vector3(768.0f, 0.9f, 760.0f);
+    run.Target = Mathematics::Vector3(768.0f, 0.45f, 764.0f);
+    run.WindVolumes = {GrassWindBoxAt(767.5f)};
+    run.FramesAfterSettled = 1u;
+    std::string skip;
+    const std::vector<GrassMotionFrame> frames = RenderGrassMotionRun(
+        run, skip,
+        [](TerrainFixture&, TerrainECS::TerrainRenderFeature&, uint32, GrassMotionRun& r)
+        { r.WindVolumes = {GrassWindBoxAt(768.5f)}; });
+    if (!skip.empty())
+        GTEST_SKIP() << skip;
+    ASSERT_EQ(frames.size(), 3u);
+    const GrassMotionTally tally = TallyGrassMotion(frames[2], frames[1], 1.0f, 8.0f);
+    RecordGrassMotionTally(tally);
+    ASSERT_GT(tally.Blades, frames[2].Depth.size() / 100) << "the blades cover one percent of the view";
+    EXPECT_GE(tally.Written * 100u, tally.Blades * 99u)
+        << tally.Written << " of " << tally.Blades << " blade pixels carry a written vector";
+    ASSERT_GE(tally.Moving, 30u) << "too few pixels move a pixel or more: the volume's move bends no blade";
+    const size_t matched = tally.Matched[kGrassVectorScaleOne];
+    EXPECT_GE(matched * 100u, tally.Moving * 90u)
+        << matched << " of " << tally.Moving << " moving pixels find the blade's previous depth where the vector points";
+}
+
+// Under a stationary camera with a frozen clock, only the wind edit moves
+// the blades. Check their vectors against the depth in the preceding frame.
+namespace
+{
+void CheckGrassWindStep(bool sceneGust)
+{
+    GrassMotionRun run{};
+    run.Params = WindAcrossTheViewGrassParams(0.4f);
+    run.Scene = WindAcrossTheView();
+    run.TargetSize = 256u;
+    run.StepSeconds = 0.0f;
+    run.Eye = Mathematics::Vector3(768.0f, 0.9f, 760.0f);
+    run.Target = Mathematics::Vector3(768.0f, 0.45f, 764.0f);
+    run.FramesAfterSettled = 1u;
+    std::string skip;
+    const std::vector<GrassMotionFrame> frames = RenderGrassMotionRun(
+        run, skip,
+        [sceneGust](TerrainFixture&, TerrainECS::TerrainRenderFeature&, uint32, GrassMotionRun& r)
+        {
+            if (sceneGust)
+                r.Scene.TravelX = 0.7f;
+            else
+                r.Params.GrassWindStrength = 0.2f;
+        });
+    if (!skip.empty())
+        GTEST_SKIP() << skip;
+    ASSERT_EQ(frames.size(), 3u);
+    const GrassMotionTally tally = TallyGrassMotion(frames[2], frames[1], 1.0f, 8.0f);
+    RecordGrassMotionTally(tally);
+    ASSERT_GT(tally.Blades, frames[2].Depth.size() / 100) << "the blades cover one percent of the view";
+    EXPECT_GE(tally.Written * 100u, tally.Blades * 99u)
+        << tally.Written << " of " << tally.Blades << " blade pixels carry a written vector";
+    ASSERT_GE(tally.Moving, 30u) << "too few pixels move a pixel or more: the wind step bends no blade";
+    const size_t matched = tally.Matched[kGrassVectorScaleOne];
+    EXPECT_GE(matched * 100u, tally.Moving * 90u)
+        << matched << " of " << tally.Moving << " moving pixels find the blade's previous depth where the vector points";
+}
+
+} // namespace
+
+TEST(RenderPipelineDeclareTests, AStepOfTheWindStrengthGivesAFullVectorOnTheBlades)
+{
+    CheckGrassWindStep(false);
+}
+
+TEST(RenderPipelineDeclareTests, SceneGustTravelUsesThePreviousFieldForMotion)
+{
+    CheckGrassWindStep(true);
+}
+
+// A height edit under the grass refuses the vector for the frame it lands in. The grass stands still under a still
+// camera, so every frame writes zero motion (GrassAtRestUnderAStillCameraWritesZeroMotion). After the settled pair a
+// heightmap upload bumps the terrain content epoch (an upload of another terrain: the epoch is terrain-wide). On
+// that frame no blade pixel carries a written vector: the previous blade stood on the old ground. On the next frame
+// every blade pixel (at least 99 percent) carries one again.
+TEST(RenderPipelineDeclareTests, AHeightEditUnderTheGrassRefusesTheVectorForOneFrame)
+{
+    GrassMotionRun run{};
+    run.Params = StillGrassParams(GameEngine::Terrain::kTerrainGrassBitEnabled, 0u);
+    run.FramesAfterSettled = 2u;
+    std::string skip;
+    uint64 epochBefore = 0;
+    uint64 epochAfter = 0;
+    const std::vector<GrassMotionFrame> frames = RenderGrassMotionRun(
+        run, skip,
+        [&epochBefore, &epochAfter](TerrainFixture&, TerrainECS::TerrainRenderFeature& terrain, uint32 after,
+                                    GrassMotionRun&)
+        {
+            if (after != 0u)
+                return;
+            constexpr uint32 kDim = 65u;
+            const std::vector<float32> heights(static_cast<size_t>(kDim) * kDim, 0.25f);
+            epochBefore = terrain.ContentVersion();
+            terrain.UploadHeightmap(TerrainECS::TerrainHandle{7u, 1u}, heights.data(), kDim, kDim);
+            epochAfter = terrain.ContentVersion();
+        });
+    if (!skip.empty())
+        GTEST_SKIP() << skip;
+    ASSERT_EQ(frames.size(), 4u);
+    ASSERT_GT(epochAfter, epochBefore) << "the upload did not move the terrain content epoch";
+    const GrassMotionTally settled = TallyGrassMotion(frames[1], frames[0], 0.0f, 0.0f);
+    const GrassMotionTally edited = TallyGrassMotion(frames[2], frames[1], 0.0f, 0.0f);
+    const GrassMotionTally after = TallyGrassMotion(frames[3], frames[2], 0.0f, 0.0f);
+    ::testing::Test::RecordProperty("writtenSettled", static_cast<int>(settled.Written));
+    ::testing::Test::RecordProperty("writtenEdited", static_cast<int>(edited.Written));
+    ::testing::Test::RecordProperty("writtenAfter", static_cast<int>(after.Written));
+    ASSERT_GT(edited.Blades, frames[2].Depth.size() / 100) << "the blades cover one percent of the view";
+    ASSERT_GE(settled.Written * 100u, settled.Blades * 99u) << "the settled frame writes the grass's motion";
+    EXPECT_EQ(edited.Written, 0u) << edited.Written << " of " << edited.Blades
+                                  << " blade pixels carry a vector on the frame of the height edit";
+    EXPECT_GE(after.Written * 100u, after.Blades * 99u)
+        << after.Written << " of " << after.Blades << " blade pixels carry a vector on the frame after the edit";
+}
+
+namespace
+{
+// The pipeline of CountGrassBladesWithAPreviousLean: no pass reads the view's motion vectors, the motion-vector
+// probe reads them, or the probe reads them on a letterboxed view (the deforming-motion pass refuses that view).
+enum class GrassLeanReader
+{
+    None,
+    Probe,
+    ProbeLetterboxed,
+};
+
+// Draws four frames of swaying grass, the clock stepping 0.25 s a frame, through a pipeline with `reader`, and
+// counts on the last frame the drawn blades whose previous lean differs from their lean: the blades for which the
+// wind kernel resolved the previous endpoint. `drawn` is every drawn blade of that frame.
+uint32 CountGrassBladesWithAPreviousLean(GrassLeanReader reader, uint32& drawn, std::string& skip)
+{
+    uint32 resolved = 0;
+    drawn = 0;
+    TerrainFixture f;
+    if (!f.Up())
+    {
+        skip = "No Vulkan device available";
+        return 0;
+    }
+    {
+        auto& terrain = f.Rs->EnsureFeature<TerrainECS::TerrainRenderFeature>();
+        const ViewId v = f.AddView("GrassPreviousLeanView", 1u);
+        EXPECT_TRUE(f.Registry.Register(
+            "MotionTargetProbe", [] { return std::make_unique<MotionTargetProbeNode>(); }, true));
+        if (!ActivateStillGrass(f, terrain))
+            skip = "staged shader sources not found";
+        f.SetCameraLookingAt(Mathematics::Vector3(768.0f, 0.9f, 760.0f), Mathematics::Vector3(768.0f, 0.45f, 764.0f));
+        if (reader == GrassLeanReader::ProbeLetterboxed)
+        {
+            constexpr float kBandAspect = 2.0f;
+            const TextureDesc target = ColorTargetDesc();
+            f.Rs->Views().SetViewLetterbox(v, ComputeLetterboxRect(target.width, target.height, kBandAspect));
+        }
+        const std::string probe = reader == GrassLeanReader::None
+                                      ? ""
+                                      : R"json(, { "id": "Motion", "type": "MotionTargetProbe" })json";
+        const RenderPipelineBlueprint blueprint = CompileTestBlueprint(f, R"json({
+          "schemaVersion": 2, "pipelineName": "GrassPreviousLean",
+          "passes": [
+            { "id": "Upload", "type": "TerrainUpload" },
+            { "id": "Grass", "type": "TerrainGrass" },
+            { "id": "Prepass", "type": "DepthPrepass", "clearDepthValue": 0.0 },
+            { "id": "World", "type": "WorldRender", "keywords": ["ForwardPlus", "Instanced", "Shadows", "IBL"] })json" +
+            probe + R"json(
+          ]
+        })json", "grass_previous_lean.rendergraph");
+        EXPECT_FALSE(blueprint.HasErrors());
+        RenderPipelineInstance instance(*f.Rs, f.Registry);
+        instance.SetBlueprint(blueprint);
+        FramePools pools(f.Device);
+        RenderGraph::RGFrame frame(f.Device, &pools.Persistent, &pools.Transient, &pools.Ring);
+        const Terrain::TerrainGPUParams params = WindAcrossTheViewGrassParams(0.4f);
+        constexpr uint32 kFrames = 4u;
+        for (uint32 frameIndex = 0; skip.empty() && frameIndex < kFrames; ++frameIndex)
+        {
+            GameEngine::Time::Detail::SetFrameDeltaTime(0.25f);
+            GameEngine::Time::Detail::AdvanceAnimationClock(1.0);
+            UploadTerrainRow(terrain, params, GameEngine::Terrain::kDefaultTerrainMaterials,
+                             GameEngine::Terrain::kTerrainLayerRoleCount, frameIndex);
+            terrain.GrassWindVolumes().Upload(*f.Device, terrain.GetLastTerrainParamsSlot(), nullptr, 0u,
+                                               WindAcrossTheView());
+            const GrassWindFrameReadback r = RunGrassWindFrameOverSentinel(f, instance, frame, v, frameIndex);
+            EXPECT_TRUE(r.Failure.empty()) << "frame " << frameIndex << ": " << r.Failure;
+            if (frameIndex + 1u < kFrames || !r.Failure.empty())
+                continue;
+            for (uint32 slot = 0; slot < r.Records.size(); ++slot)
+            {
+                if (!GrassSlotIsDrawn(r.Args, slot) || GrassBladeIsEmpty(r, slot))
+                    continue;
+                ++drawn;
+                const TerrainGrass::GrassBladeWindGPU& record = r.Records[slot];
+                resolved += record.PrevLeanX != record.LeanX || record.PrevLeanZ != record.LeanZ ? 1u : 0u;
+            }
+        }
+        GameEngine::Time::Detail::SetFrameDeltaTime(0.0f);
+    }
+    f.Down();
+    return resolved;
+}
+} // namespace
+
+// The wind kernel resolves the previous lean only for a view whose previous rendered frame drew the deforming-motion
+// pass. The test counts the drawn blades whose previous lean differs from their lean on the fourth frame of swaying
+// grass. With no reader of the motion vectors none does, so each blade costs the kernel what it cost before the
+// motion head (one wind-field sample, one pass over the volumes). A letterboxed view with the motion-vector probe
+// gets only the sentinel (the deforming-motion pass refuses it), so none does either. With the probe on a full view,
+// more than half do (the control: the clock moves and the wind sways every blade).
+TEST(RenderPipelineDeclareTests, TheWindKernelResolvesThePreviousLeanOnlyForAViewWithAMotionReader)
+{
+    std::string skip;
+    uint32 drawnWithoutReader = 0;
+    const uint32 withoutReader = CountGrassBladesWithAPreviousLean(GrassLeanReader::None, drawnWithoutReader, skip);
+    if (!skip.empty())
+        GTEST_SKIP() << skip;
+    uint32 drawnLetterboxed = 0;
+    const uint32 letterboxed =
+        CountGrassBladesWithAPreviousLean(GrassLeanReader::ProbeLetterboxed, drawnLetterboxed, skip);
+    if (!skip.empty())
+        GTEST_SKIP() << skip;
+    uint32 drawnWithReader = 0;
+    const uint32 withReader = CountGrassBladesWithAPreviousLean(GrassLeanReader::Probe, drawnWithReader, skip);
+    if (!skip.empty())
+        GTEST_SKIP() << skip;
+    ::testing::Test::RecordProperty("drawnWithoutReader", static_cast<int>(drawnWithoutReader));
+    ::testing::Test::RecordProperty("previousLeansWithoutReader", static_cast<int>(withoutReader));
+    ::testing::Test::RecordProperty("drawnLetterboxed", static_cast<int>(drawnLetterboxed));
+    ::testing::Test::RecordProperty("previousLeansLetterboxed", static_cast<int>(letterboxed));
+    ::testing::Test::RecordProperty("drawnWithReader", static_cast<int>(drawnWithReader));
+    ::testing::Test::RecordProperty("previousLeansWithReader", static_cast<int>(withReader));
+    ASSERT_GT(drawnWithoutReader, 0u) << "control: the view with no reader draws no blade";
+    ASSERT_GT(drawnLetterboxed, 0u) << "control: the letterboxed view draws no blade";
+    ASSERT_GT(drawnWithReader, 0u) << "control: the view with the reader draws no blade";
+    EXPECT_EQ(withoutReader, 0u) << withoutReader << " of " << drawnWithoutReader
+                                 << " blades resolve a previous lean in a view that no pass reads motion from";
+    EXPECT_EQ(letterboxed, 0u) << letterboxed << " of " << drawnLetterboxed
+                               << " blades resolve a previous lean in a letterboxed view, which gets only the sentinel";
+    EXPECT_GT(withReader * 2u, drawnWithReader)
+        << "control: only " << withReader << " of " << drawnWithReader
+        << " blades resolve a previous lean with a reader";
+}
+
+// Dithered grass writes motion only where its colour draw keeps the blade. The screen-door discard removes part of
+// every blade (UploadSteppedAlphaBladeTexture); the motion head runs the same discard, so the pixels with a written
+// vector are exactly the pixels with a blade's depth. A head that skipped the discard would write a vector on every
+// hole, over the cleared depth behind.
+TEST(RenderPipelineDeclareTests, DitheredGrassWritesMotionOnlyWhereItsColourDrawKeepsTheBlade)
+{
+    GrassMotionRun run{};
+    run.Params = StillGrassParams(
+        GameEngine::Terrain::kTerrainGrassBitEnabled | GameEngine::Terrain::kTerrainGrassBitAlphaNeeded, 0u);
+    run.SteppedAlphaBlades = true;
+    std::string skip;
+    const std::vector<GrassMotionFrame> frames = RenderGrassMotionRun(run, skip);
+    if (!skip.empty())
+        GTEST_SKIP() << skip;
+    ASSERT_EQ(frames.size(), 2u);
+    const GrassMotionFrame& frame = frames[1];
+    ASSERT_EQ(frame.Depth.size(), frame.Motion.size());
+    size_t blades = 0;
+    size_t writtenOnBlades = 0;
+    size_t writtenOnHoles = 0;
+    for (size_t pixel = 0; pixel < frame.Depth.size(); ++pixel)
+    {
+        const bool blade = frame.Depth[pixel] != 0.0f;
+        const bool written = frame.Motion[pixel].w == 1.0f;
+        blades += blade ? 1u : 0u;
+        writtenOnBlades += blade && written ? 1u : 0u;
+        writtenOnHoles += !blade && written ? 1u : 0u;
+    }
+    ::testing::Test::RecordProperty("bladePixels", static_cast<int>(blades));
+    ::testing::Test::RecordProperty("writtenOnBlades", static_cast<int>(writtenOnBlades));
+    ::testing::Test::RecordProperty("writtenOnHoles", static_cast<int>(writtenOnHoles));
+    ASSERT_GT(blades, frame.Depth.size() / 8) << "the blades cover the view";
+    ASSERT_LT(blades, frame.Depth.size()) << "the screen door leaves no hole";
+    EXPECT_EQ(writtenOnBlades, blades) << "blade pixels without a written vector";
+    EXPECT_EQ(writtenOnHoles, 0u) << "pixels the colour draw discards carry a written vector";
 }
 
 // Grass under GTAO and the contact shadows (#2311). The blades receive neither pass (their colour draw is
@@ -21816,7 +25657,7 @@ TEST(RenderPipelineDeclareTests, GrassPlacementIndirectSeedsHaveNoSynchronizatio
     f.Down();
 }
 
-// grass-on-atlas follow-up (coordinator step 1): drive the compact with the REAL production-baked
+// Drive the compact with the REAL production-baked
 // tiled splat, bound to the terrain params, and read back the instance count. If the compact places
 // a nonzero count with the actual grass-dominant procedural splat, the compact's sampling + mask
 // gate are correct on tiled content, so a runtime tiled-grass absence is upstream (the tiled params
@@ -22072,8 +25913,8 @@ TEST(RenderPipelineDeclareTests, GrassPlacesWithRealBakedTiledSplat)
 // Payload-honest root oracle (#508 lesson): a nonzero placed count says nothing about WHERE the
 // blades sit. Read back the first N blade transforms and assert each root is ON the terrain surface —
 // XZ inside the terrain domain and RootY within tolerance of the CPU-sampled height at that XZ. This
-// pins the "blades placed but rendered at wrong world positions / floating arcs" class the reviewer
-// saw, which a count-only oracle cannot catch.
+// pins the "blades placed but rendered at wrong world positions / floating arcs"
+// class, which a count-only oracle cannot catch.
 namespace
 {
 // What the real classify, plan and emit kernels place on a FLAT terrain with nothing bound: no
@@ -22085,6 +25926,7 @@ struct FlatGrassPlacement
 {
     std::vector<float32> SiteXZ; // accepted blades inside the window, flat X,Z pairs
     std::vector<float32> Height; // each of those blades' BladeHeight, in the same order
+    uint32 Capacity = 0;
     uint32 PlacedSlots = 0;      // both LODs, from the indirect records
     uint32 Lod0Slots = 0;        // of those, LOD 0's: the first entries of Instances
     uint32 AcceptedBlades = 0;   // the placement's own tally of accepted blades
@@ -22159,7 +26001,6 @@ FlatGrassPlacement PlaceFlatGrassForCamera(TerrainFixture& f, const Terrain::Ter
 
     constexpr uint32 kArgsBytes = 64u;
     uint32 lodCount[2] = {0u, 0u};
-    uint32 capacity = 0u;
     for (uint32 frameIdx = 0; frameIdx < 2; ++frameIdx)
     {
         UploadTerrainRow(terrain, params, GameEngine::Terrain::kDefaultTerrainMaterials,
@@ -22194,7 +26035,7 @@ FlatGrassPlacement PlaceFlatGrassForCamera(TerrainFixture& f, const Terrain::Ter
                                                              lodCount[0] * kGrassInstanceBytes, "GFlatLod0");
             if (lodCount[1] > 0u)
                 lodT[1] = Rendering::RequestBufferReadbackRG(
-                    f.Device, frame, instRG, (capacity - lodCount[1]) * kGrassInstanceBytes,
+                    f.Device, frame, instRG, (out.Capacity - lodCount[1]) * kGrassInstanceBytes,
                     lodCount[1] * kGrassInstanceBytes, "GFlatLod1");
         }
         frame.MarkOutput(color);
@@ -22211,7 +26052,7 @@ FlatGrassPlacement PlaceFlatGrassForCamera(TerrainFixture& f, const Terrain::Ter
         const uint32* words = reinterpret_cast<const uint32*>(args.bytes.data());
         lodCount[0] = words[1]; // DrawIndexedIndirectCommand::InstanceCount, LOD 0
         lodCount[1] = words[6]; // the same field of the LOD 1 record, 20 B later
-        capacity = words[14];   // Args.Capacity, after the two records and five counters
+        out.Capacity = words[14];   // Args.Capacity, after the two records and five counters
         out.PlacedSlots = lodCount[0] + lodCount[1];
         out.Lod0Slots = lodCount[0];
         out.CandidatesConsidered = words[10]; // Args.CandidatesConsidered, the first counter after the records
@@ -22479,6 +26320,83 @@ struct TerrainGrassRenderFeatureTestAccess
     {
         TerrainGrassRenderFeature::ViewPlacementScratch* scratch = grass.m_PlacementScratch.Find(viewId);
         return scratch ? &scratch->Frames[slot].Place : nullptr;
+    }
+
+    // One device object the grass keeps across frames and whether it holds a handle. A pipeline also says whether the
+    // device reports it live; a buffer has no such query, so the dropped-write check reads the buffers a frame binds.
+    // Slot is the frame slot of a placement buffer, kNoSlot for the others.
+    static constexpr uint32 kNoSlot = ~0u;
+    struct HeldObject
+    {
+        std::string Name;
+        uint32 Slot = kNoSlot;
+        bool Held = false;
+        bool IsPipeline = false;
+        bool PipelineAlive = false;
+    };
+
+    // Adds the buffer `handle` to `out`. Slot is its frame slot, kNoSlot for a buffer that is not per frame.
+    static void AddBuffer(std::vector<HeldObject>& out, std::string name, uint32 slot, BufferHandle handle)
+    {
+        out.push_back({std::move(name), slot, handle.IsValid(), false, false});
+    }
+
+    // Adds the pipeline `handle` to `out`, with whether `device` reports it live.
+    static void AddPipeline(std::vector<HeldObject>& out, const Rendering::IDevice& device, std::string name,
+                            PipelineHandle handle)
+    {
+        out.push_back({std::move(name), kNoSlot, handle.IsValid(), true, device.IsPipelineAlive(handle)});
+    }
+
+    // Every device object the grass keeps across frames, by name.
+    static std::vector<HeldObject> HeldDeviceObjects(const TerrainGrassRenderFeature& grass,
+                                                     const Rendering::IDevice& device)
+    {
+        std::vector<HeldObject> out;
+        AddBuffer(out, "blade vertices", kNoSlot, grass.m_BladeVB);
+        AddBuffer(out, "blade indices", kNoSlot, grass.m_BladeIB);
+        for (uint32 i = 0; i < TerrainGrassRenderFeature::kMaxFrames; ++i)
+            AddBuffer(out, "surface params " + std::to_string(i), kNoSlot, grass.m_SurfaceParamsUBO[i]);
+        AddBuffer(out, "default page table", kNoSlot, grass.m_DefaultPageTable);
+        AddPipeline(out, device, "classify pipeline", grass.m_ClassifyPipeline);
+        AddPipeline(out, device, "plan pipeline", grass.m_PlanPipeline);
+        AddPipeline(out, device, "place pipeline", grass.m_ComputePipeline);
+        AddPipeline(out, device, "wind pipeline", grass.m_WindPipeline);
+        for (const auto& [viewId, scratch] : grass.m_PlacementScratch)
+        {
+            for (uint32 slot = 0; slot < TerrainGrassRenderFeature::kMaxFrames; ++slot)
+            {
+                const TerrainGrassRenderFeature::PlacementBuffers& b = scratch.Frames[slot];
+                const std::string at = " of view " + std::to_string(static_cast<uint32>(viewId)) + " slot "
+                                       + std::to_string(slot);
+                AddBuffer(out, "instances" + at, slot, b.Instances);
+                AddBuffer(out, "blade wind" + at, slot, b.BladeWind);
+                AddBuffer(out, "indirect args" + at, slot, b.IndirectArgs);
+                AddBuffer(out, "indirect count" + at, slot, b.IndirectCount);
+                AddBuffer(out, "place params" + at, slot, b.PlaceParamsUBO);
+                AddBuffer(out, "draw params" + at, slot, b.DrawParamsUBO);
+                AddBuffer(out, "wind params" + at, slot, b.WindParamsUBO);
+                AddBuffer(out, "cell plan" + at, slot, b.CellPlan);
+            }
+        }
+        return out;
+    }
+
+    // The frame slots of `viewId` that remember an earlier placement: seeded indirect constants or a gate visit.
+    static uint32 SlotsRememberingAPlacement(const TerrainGrassRenderFeature& grass, ViewId viewId)
+    {
+        const TerrainGrassRenderFeature::ViewPlacementScratch* scratch = grass.m_PlacementScratch.Find(viewId);
+        uint32 count = 0;
+        for (uint32 slot = 0; scratch && slot < TerrainGrassRenderFeature::kMaxFrames; ++slot)
+            count += scratch->Frames[slot].SeededConstants.Written || scratch->Frames[slot].VisitStamp != 0u ? 1u : 0u;
+        return count;
+    }
+
+    // Whether frame slot `slot` of `viewId` holds seeded indirect constants.
+    static bool SlotIsSeeded(const TerrainGrassRenderFeature& grass, ViewId viewId, uint32 slot)
+    {
+        const TerrainGrassRenderFeature::ViewPlacementScratch* scratch = grass.m_PlacementScratch.Find(viewId);
+        return scratch && scratch->Frames[slot].SeededConstants.Written;
     }
 };
 } // namespace GameEngine::TerrainGrass
@@ -22837,10 +26755,11 @@ TEST(RenderPipelineDeclareTests, GrassRangeFitCountsTheHeightBandAndPlacementCul
     ASSERT_TRUE(up.Failure.empty()) << up.Failure;
     ASSERT_TRUE(down.Failure.empty()) << down.Failure;
     EXPECT_GT(down.FittedRangeScale, 0.0f) << "a range fits the pool";
-    EXPECT_LT(down.FittedRangeScale, 1.0f) << "the pool binds the range in this field";
+    EXPECT_LT(down.FittedRangeScale, 0.99f) << "the dense field needs a shorter range to fit the pool";
     EXPECT_EQ(up.FittedRangeScale, down.FittedRangeScale)
         << "the fit counts the band, so the ground out of view does not lengthen the field";
     EXPECT_GT(down.PlacedSlots, 0u) << "range scale " << down.FittedRangeScale;
+    EXPECT_LE(down.PlacedSlots, down.Capacity);
     EXPECT_EQ(up.PlacedSlots, 0u) << "no cell's ground is in the view pitched up";
     EXPECT_EQ(up.CellsCounted, down.CellsCounted);
     EXPECT_GT(up.CellsCounted, 0u);
@@ -22939,8 +26858,13 @@ TEST(RenderPipelineDeclareTests, GrassRootsSitOnTerrainSurface)
         const uint32 dim = 65;
         Terrain::HeightfieldData hf(dim, dim, 0.0f);
         hf.FillWithNoise(2.5f, 60.0f, 4, 7);
-        uint32 sw = 0, sh = 0;
-        std::vector<uint8> splat = BakeDefaultRulesSplat(hf, 1536.0f, 60.0f, sw, sh);
+        // Keep live and rejected slots in the same readback, independent of the default material rules.
+        std::vector<uint8> splat(static_cast<size_t>(dim) * dim * 4u, 0u);
+        for (size_t i = 0; i < splat.size(); i += 4u)
+        {
+            splat[i] = 140u;
+            splat[i + 1u] = 115u;
+        }
         float32 minH = 0, maxH = 0;
         hf.GetMinMax(0, 0, static_cast<int32>(dim), static_cast<int32>(dim), minH, maxH);
         const float32 range = std::max(maxH - minH, 1e-3f);
@@ -22985,16 +26909,15 @@ TEST(RenderPipelineDeclareTests, GrassRootsSitOnTerrainSurface)
         params.GrassEnabled = 1u;
         params.GrassMaskThreshold = 0.02f;
         params.GrassDensity = 1.0f;      // 1 blade/m2 at the camera
-        // A long range widens the LOD 0 disc (it starts at 0.18 * range), so the readback — which
-        // reads LOD 0's slice of the instance buffer — sees a wide swath of ground rather than the
-        // few cells directly under the camera, whose splat may legitimately carry no grass.
+        // Widen the LOD 0 disc so the readback covers a range of elevations.
         params.GrassRange = 2000.0f;
 
-        const uint32 kSampleCount = 8u;
+        // The draw count includes rejected slots. Read enough of the slice to check live roots.
+        constexpr uint32 kSampleCount = 256u;
         uint32 placed = 0;
         uint32 splatIdx = 0;
         uint32 heightIdx = 0;
-        std::vector<float32> roots; // flat WorldX,WorldZ,RootY per blade
+        std::vector<TerrainGrass::GrassBladeInstanceGPU> blades;
         for (uint32 frameIdx = 0; frameIdx < 2; ++frameIdx)
         {
             // A bindless slot is withheld until the texture's first whole-texture copy has been
@@ -23043,13 +26966,8 @@ TEST(RenderPipelineDeclareTests, GrassRootsSitOnTerrainSurface)
                 Rendering::BufferReadbackResult res{};
                 if (instT->TryGet(res) && res.bytes.size() >= kGrassInstanceBytes * kSampleCount)
                 {
-                    const float32* fp = reinterpret_cast<const float32*>(res.bytes.data());
-                    for (uint32 i = 0; i < kSampleCount; ++i)
-                    {
-                        roots.push_back(fp[i * kGrassInstanceFloats + 0]); // WorldX
-                        roots.push_back(fp[i * kGrassInstanceFloats + 1]); // WorldZ
-                        roots.push_back(fp[i * kGrassInstanceFloats + 2]); // RootY
-                    }
+                    blades.resize(kSampleCount);
+                    std::memcpy(blades.data(), res.bytes.data(), blades.size() * sizeof(blades[0]));
                 }
             }
         }
@@ -23058,17 +26976,11 @@ TEST(RenderPipelineDeclareTests, GrassRootsSitOnTerrainSurface)
         // The oracle compares RootY against the sampled heightfield, so an unpublished heightmap
         // slot would make every root land on WorldOriginY and read as a placement bug.
         ASSERT_NE(heightIdx, 0u) << "heightmap bindless registration failed";
-        ASSERT_GT(placed, 0u) << "compact placed 0 — cannot check roots";
-        ASSERT_FALSE(roots.empty()) << "instance readback failed";
+        ASSERT_GT(placed, 0u) << "the plan handed out no slots";
+        ASSERT_FALSE(blades.empty()) << "instance readback failed";
 
-        const uint32 checkN = std::min<uint32>(kSampleCount, placed);
-        const float32 tol = kHeightScale * 0.15f; // ~9 m: catches buried/floating, absorbs float-precision diffs
-        // Sample the uploaded normalized heightmap the way the GPU does — texel-centered bilinear with
-        // clamp-to-edge — not the heightfield's grid-convention SampleBilinear. The compact appends placed
-        // blades in a nondeterministic order, so the read-back sample can land entirely against the domain
-        // edge; there the two conventions diverge by more than a texel and the GPU (which snaps to the edge
-        // texel, the true surface the terrain also renders) is correct. Comparing against the same sampling
-        // removes that false negative.
+        constexpr float32 tol = 0.25f; // Allow for hardware texture filtering precision.
+        // Match the GPU's texel-centered bilinear sampling with clamp-to-edge.
         auto sampleHeightTex = [&](float32 u, float32 vv) -> float32
         {
             const float32 fx = Math::Clamp01(u) * static_cast<float32>(dim) - 0.5f;
@@ -23086,35 +26998,34 @@ TEST(RenderPipelineDeclareTests, GrassRootsSitOnTerrainSurface)
         };
         uint32 checked = 0;
         constexpr float32 kEdgeMargin = 0.03f; // one+ texel of a 65-sample field
-        for (uint32 i = 0; i < checkN; ++i)
+        for (uint32 i = 0; i < std::min(placed, kSampleCount); ++i)
         {
-            const float32 wx = roots[i * 3 + 0];
-            const float32 wz = roots[i * 3 + 1];
-            const float32 rootY = roots[i * 3 + 2];
+            const auto& blade = blades[i];
+            if (blade.BladeHeight <= 0.0f && blade.BladeWidth <= 0.0f)
+                continue;
+            const float32 wx = blade.WorldX;
+            const float32 wz = blade.WorldZ;
+            const float32 rootY = blade.RootY;
             const float32 u = wx / kWorldSize;
             const float32 vv = wz / kWorldSize;
             // XZ must land inside the terrain domain — arcs spilling outside are a placement-domain bug.
             EXPECT_GE(u, -0.001f); EXPECT_LE(u, 1.001f);
             EXPECT_GE(vv, -0.001f); EXPECT_LE(vv, 1.001f);
-            // Every blade must sit within the terrain height band. This is the append-order-robust check:
-            // the compact appends placed blades nondeterministically, so the read-back sample can be any
-            // region, but a root parked at altitude (the collapse this oracle guards) always falls outside
-            // [WorldOriginY, WorldOriginY + HeightScale].
             EXPECT_GE(rootY, kWorldOriginY - tol) << "blade " << i << " sank below the terrain: RootY=" << rootY;
             EXPECT_LE(rootY, kWorldOriginY + kHeightScale + tol)
                 << "blade " << i << " floats above the terrain: RootY=" << rootY << " at uv(" << u << "," << vv << ")";
-            ++checked;
             // Interior blades additionally match the sampled surface tightly. The extreme edge strip samples
             // the heightmap's clamp/border height, which the grid-space expected cannot reproduce, so blades
             // within a texel of the border are band-checked only.
             if (u < kEdgeMargin || u > 1.0f - kEdgeMargin || vv < kEdgeMargin || vv > 1.0f - kEdgeMargin)
                 continue;
+            ++checked;
             const float32 expectedRootY = kWorldOriginY + sampleHeightTex(u, vv) * kHeightScale;
             EXPECT_NEAR(rootY, expectedRootY, tol)
                 << "blade " << i << " root off the surface: RootY=" << rootY
                 << " expected~" << expectedRootY << " at uv(" << u << "," << vv << ")";
         }
-        EXPECT_GT(checked, 0u);
+        EXPECT_GE(checked, 8u) << "too few live interior blades to check their roots";
     }
     f.Down();
 }
@@ -23929,11 +27840,9 @@ TEST(RenderPipelineDeclareTests, WorldForwardDispatchFinishesBothOpaqueSourcesBe
 
 // Phase B is the HZB occlusion-recovery slice for GPU-cullable entity batches.
 // Explicit contributors are not in that scatter stream: terrain, grass, ocean,
-// and fog already rendered in phase A. A forward command by itself must therefore
-// not keep the recover world pass alive (which used to draw the whole terrain twice),
-// whether it writes its own depth or its head went into the prepass. The recover
-// prepass draws no contributor head either: the heads are phase A's
-// (ContributorDepthCommands, the selection the depth recorder draws).
+// and fog render once in the world pass. The recover prepass draws no contributor
+// head: the heads are phase A's (ContributorDepthCommands, the selection the depth
+// recorder draws).
 TEST(RenderPipelineDeclareTests, HzbRecoverDoesNotRedrawForwardContributors)
 {
     auto* device = SharedHeadlessDevice();
@@ -23945,17 +27854,6 @@ TEST(RenderPipelineDeclareTests, HzbRecoverDoesNotRedrawForwardContributors)
 
         const CameraId camId = rs.Views().AllocateCamera("RecoverForwardCam");
         const ViewId viewId = rs.Views().AllocateView("RecoverForwardView", camId);
-        Rendering::ViewClearConfig clear{};
-        rs.Views().SetViewTargets(viewId, 0, 0, 0, clear);
-
-        FramePools pools(device);
-        RenderGraph::RGFrame frame(device, &pools.Persistent, &pools.Transient, &pools.Ring);
-        frame.BeginFrame(0);
-        const RenderGraph::RGTexture color =
-            frame.ImportPersistentTexture("RecoverForward.Color", ColorTargetDesc());
-        const RenderGraph::RGTexture depth =
-            frame.ImportPersistentTexture("RecoverForward.Depth", DepthTargetDesc());
-
         rs.BeginWorldDrawFrame();
         rs.BuildWorldBatchKeys();
         // One contributor that writes its own depth and one whose head went into the prepass (#2433).
@@ -23963,22 +27861,49 @@ TEST(RenderPipelineDeclareTests, HzbRecoverDoesNotRedrawForwardContributors)
         const DrawCommand head{};
         rs.EmitForwardCommand(viewId, DrawCommand{}, ForwardDrawDepth::Prepass, &head);
 
-        RenderServices::WorldPassTargetsRG targets{};
-        targets.Color = color;
-        targets.Depth = depth;
-        const auto recover = rs.AddWorldColorRecoverPassForView(
-            frame, viewId, targets, Rendering::MaterialKeyword::None,
-            RenderServices::WorldPassDrawScope::All);
-        EXPECT_FALSE(recover.Pass.IsValid())
-            << "forward-only terrain-style contributors belong to phase A, not HZB recovery";
+        using Phase = Rendering::GPUDrawStreamBuilder::SlicePhase;
+        EXPECT_EQ(ContributorDepthCommands(rs.Views(), viewId, DepthPassType::Prepass, Phase::A, std::nullopt).size(), 1u)
+            << "the phase-A prepass draws the head";
+        EXPECT_TRUE(ContributorDepthCommands(rs.Views(), viewId, DepthPassType::Prepass, Phase::B, std::nullopt).empty())
+            << "the recover prepass must not draw the head again";
+        EXPECT_TRUE(ContributorDepthCommands(rs.Views(), viewId, DepthPassType::DeformationMotion, Phase::A, std::nullopt)
+                        .empty())
+            << "a forward draw emitted without a motion head adds nothing to the deforming-motion pass";
+
+        rs.Shutdown();
+    }
+}
+
+// A kept cascade draws its static casters in one pass and its dynamic casters in another. A contributor is not a static
+// caster: the dynamic pass draws it in each frame, and the static layer never holds its depth.
+TEST(RenderPipelineDeclareTests, AKeptCascadeDrawsItsContributorsWithTheDynamicCastersOnly)
+{
+    auto* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        RenderServices rs;
+        ASSERT_TRUE(rs.Initialize(device));
+        const CameraId camId = rs.Views().AllocateCamera("KeptContributorCam");
+        const ViewId viewId = rs.Views().AllocateView("KeptContributorView", camId);
+        rs.BeginWorldDrawFrame();
+        rs.EmitDepthCommand(viewId, DepthPassType::ShadowCascade, DrawCommand{});
 
         using Phase = Rendering::GPUDrawStreamBuilder::SlicePhase;
-        EXPECT_EQ(ContributorDepthCommands(rs.Views(), viewId, DepthPassType::Prepass, Phase::A).size(), 1u)
-            << "the phase-A prepass draws the head";
-        EXPECT_TRUE(ContributorDepthCommands(rs.Views(), viewId, DepthPassType::Prepass, Phase::B).empty())
-            << "the recover prepass must not draw the head again";
-        EXPECT_TRUE(ContributorDepthCommands(rs.Views(), viewId, DepthPassType::DeformationMotion, Phase::A).empty())
-            << "the deforming-motion pass has no motion variant for a contributor";
+        using CasterClass = Rendering::GPUDrawStreamBuilder::CasterClass;
+        EXPECT_EQ(ContributorDepthCommands(rs.Views(), viewId, DepthPassType::ShadowCascade, Phase::A, std::nullopt)
+                      .size(),
+                  1u)
+            << "a full cascade draws the contributor";
+        EXPECT_EQ(
+            ContributorDepthCommands(rs.Views(), viewId, DepthPassType::ShadowCascade, Phase::A, CasterClass::Dynamic)
+                .size(),
+            1u)
+            << "the dynamic pass draws the contributor over the static layer";
+        EXPECT_TRUE(
+            ContributorDepthCommands(rs.Views(), viewId, DepthPassType::ShadowCascade, Phase::A, CasterClass::Static)
+                .empty())
+            << "the static pass draws no contributor, so a capture never keeps its depth";
 
         rs.Shutdown();
     }
@@ -24112,12 +28037,6 @@ constexpr GrassFloatTwin kGrassFloatTwins[] = {
      &Components::TerrainGrass::RandomScale, &Terrain::TerrainGPUParams::GrassRandomScale},
     {"MaskThreshold", "GrassMaskThreshold",
      &Components::TerrainGrass::MaskThreshold, &Terrain::TerrainGPUParams::GrassMaskThreshold},
-    {"WindDirection", "GrassWindDirection",
-     &Components::TerrainGrass::WindDirection, &Terrain::TerrainGPUParams::GrassWindDirection},
-    {"WindGustSpeed", "GrassWindGustSpeed",
-     &Components::TerrainGrass::WindGustSpeed, &Terrain::TerrainGPUParams::GrassWindGustSpeed},
-    {"WindGustScale", "GrassWindGustScale",
-     &Components::TerrainGrass::WindGustScale, &Terrain::TerrainGPUParams::GrassWindGustScale},
     {"WindStrength", "GrassWindStrength",
      &Components::TerrainGrass::WindStrength, &Terrain::TerrainGPUParams::GrassWindStrength},
     {"WindRestingLean", "GrassWindRestingLean",
@@ -24128,8 +28047,6 @@ constexpr GrassFloatTwin kGrassFloatTwins[] = {
     {"WindFlutterSpeed", "GrassWindFlutterSpeed",
      &Components::TerrainGrass::WindFlutterSpeed,
      &Terrain::TerrainGPUParams::GrassWindFlutterSpeed},
-    {"WindSeed", "GrassWindSeed",
-     &Components::TerrainGrass::WindSeed, &Terrain::TerrainGPUParams::GrassWindSeed},
     {"Brightness", "GrassBrightness",
      &Components::TerrainGrass::Brightness, &Terrain::TerrainGPUParams::GrassBrightness},
     {"RandomBrightness", "GrassRandomBrightness",
@@ -24185,7 +28102,8 @@ constexpr GrassUintTwin kGrassUintTwins[] = {
 // GroundDarkening and SoilColor are the bake's: they write the terrain's colour map on the CPU and
 // reach no shader of their own. FarThinning is a value for the view: the placement plan takes the
 // lowest over the grass terrains (GrassPlaceParamsGPU::FloorThinning[1]), not a per-terrain field.
-constexpr size_t kGrassFieldsWithoutAScalarTwin = 12;
+// LightBlendHeight uploads as its reciprocal.
+constexpr size_t kGrassFieldsWithoutAScalarTwin = 13;
 } // namespace
 
 // Every authored default and its GPU twin are the same number. A drift here is invisible at runtime
@@ -24194,6 +28112,7 @@ TEST(RenderPipelineDeclareTests, GrassGpuParamDefaultsMatchTheComponent)
 {
     const Components::TerrainGrass authored{};
     const Terrain::TerrainGPUParams gpu{};
+    EXPECT_FLOAT_EQ(gpu.GrassInvLightBlendHeight, 1.0f / authored.LightBlendHeight);
 
     for (const GrassFloatTwin& twin : kGrassFloatTwins)
         EXPECT_FLOAT_EQ(gpu.*twin.Gpu, authored.*twin.Authored)
@@ -24263,8 +28182,8 @@ TEST(RenderPipelineDeclareTests, EveryGrassFieldIsTwinnedOrDeliberatelyNot)
 
 // Range gate: density falls to zero at GrassRange metres from the camera, so Range is the hard
 // visibility radius. A km-scale terrain is framed from hundreds of metres away, so a range shorter
-// than the framing distance places NOTHING while the whole terrain is on screen — the "tiled grass
-// invisible" report. With the camera parked 300 m from the grass, a 180 m range places zero and the
+// than the framing distance places NOTHING while the whole terrain is on
+// screen. With the camera parked 300 m from the grass, a 180 m range places zero and the
 // 500 m default places a band. This locks the default against a regression to a too-short radius.
 TEST(RenderPipelineDeclareTests, GrassRangePlacesAtTerrainFramingDistance)
 {
@@ -24502,7 +28421,7 @@ TEST(RenderPipelineDeclareTests, SubresourceReadbackOfAComputeWrittenTextureCopi
                static_cast<uint32_t>(TextureUsage::TransferDst);
     const auto src = frame.CreateTexture("CrossQueueReadback.Src", td);
     ASSERT_TRUE(src.IsValid());
-    // A compute pass keeps its queue only when a graphics pass it does not feed runs beside it.
+    // A compute pass keeps its queue only when it asks for it and a graphics pass it does not feed runs beside it.
     TextureDesc besideDesc = td;
     besideDesc.usage = static_cast<uint32_t>(TextureUsage::RenderTarget);
     const auto beside = frame.CreateTexture("CrossQueueReadback.Beside", besideDesc);
@@ -24518,7 +28437,11 @@ TEST(RenderPipelineDeclareTests, SubresourceReadbackOfAComputeWrittenTextureCopi
     frame.MarkOutput(beside);
     frame.AddComputePass(
         "CrossQueueReadback.Fill", static_cast<int32_t>(PassPhase::kWorldRender),
-        [&](RenderGraph::RGPassBuilder& p) { p.Write(src, RenderGraph::RGTextureWrite::CopyDst); },
+        [&](RenderGraph::RGPassBuilder& p)
+        {
+            p.Write(src, RenderGraph::RGTextureWrite::CopyDst);
+            p.RequestAsyncCompute();
+        },
         [src](RenderGraph::RGContext& ctx)
         {
             const ColorLinear color(0.25f, 0.5f, 0.75f, 1.0f);
@@ -25011,8 +28934,8 @@ TEST(RenderPipelineDeclareTests, ThumbnailShapedViewChainsWorldTonemapEncode)
             << "no batch keys => the bucketer twin declares nothing";
 
         // A frame incarnation the spine never stamped must be REFUSED — the
-        // caller defers the render instead of baking a blank slot (review
-        // finding: the bucketer twin requires spine-published frame-locals).
+        // caller defers the render instead of baking a blank slot (the
+        // bucketer twin requires spine-published frame-locals).
         {
             RenderGraph::RGFrame noSpine(device, &pools.Persistent, &pools.Transient, &pools.Ring);
             noSpine.BeginFrame(7);
@@ -25103,7 +29026,7 @@ TEST(RenderPipelineDeclareTests, ThumbnailShapedViewChainsWorldTonemapEncode)
 // declares ONE finalize pass reading src (Sampled) and attaching dst at color
 // slot 0 with DontCare/Store; src==dst declines without declaring anything.
 // Executing the frame also exercises the real pipeline-variant + draw path
-// (the valid-id happy path the slice-5 review flagged as uncovered).
+// (the valid-id happy path).
 TEST(RenderPipelineDeclareTests, TonemapPassRGDeclaresReadAttachAndDeclinesSelfTarget)
 {
     auto* device = SharedHeadlessDevice();
@@ -25320,7 +29243,7 @@ TEST(RenderPipelineDeclareTests, ActivePipelineHotReloadRecompilesOffPollAndRelo
             R"({"schemaVersion":2,"pipelineName":"S3HotReloadV3","passes":[{"id":"World","type":"WorldRender","enabled":true}],"outputs":{"FinalColor":"View.Resolve"}})");
         ASSERT_EQ(am.ReloadAssetNow(guid), ReloadOutcome::Reloaded);
         am.GetEventDispatcher().DispatchEvent(
-            AssetEvents::AssetReloaded(guid, AssetType::RenderPipeline, pipeFile.string()));
+            AssetEvents::AssetReloaded(guid, AssetType::RenderPipeline, pipeFile));
         buildOnce();
         EXPECT_GT(rs.Spine().ActiveBlueprintGen(), genV2)
             << "AssetReloaded for the active guid drives the recompile";
@@ -25459,52 +29382,13 @@ namespace
 {
 using namespace GameEngine::TerrainECS;
 
-// IEEE 754 float16 -> float32 (mirror of Ocean's HalfToFloat / the inverse of
-// TerrainService.cpp FloatToHalf). Used to unpack the RG16F normal atlas readback.
-float HalfToFloatOracle(uint16_t h)
-{
-    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
-    uint32_t exp = (h >> 10) & 0x1Fu;
-    uint32_t man = h & 0x3FFu;
-    uint32_t f;
-    if (exp == 0u)
-    {
-        if (man == 0u)
-        {
-            f = sign; // +/- zero
-        }
-        else
-        {
-            exp = 1u; // subnormal: normalize into a float32 exponent
-            while ((man & 0x400u) == 0u)
-            {
-                man <<= 1;
-                --exp;
-            }
-            man &= 0x3FFu;
-            f = sign | ((exp + 112u) << 23) | (man << 13);
-        }
-    }
-    else if (exp == 0x1Fu)
-    {
-        f = sign | 0x7F800000u | (man << 13); // inf / nan
-    }
-    else
-    {
-        f = sign | ((exp + 112u) << 23) | (man << 13); // 15->127 bias diff = 112
-    }
-    float out;
-    std::memcpy(&out, &f, sizeof(out));
-    return out;
-}
-
 // One height+normal bake's readback: the R32F height atlas plus the raw RG16F normal
-// atlas (nx, nz interleaved, one uint16 pair per texel). Raw halves are kept so the
+// atlas (the slope dh/dx, dh/dz interleaved, one uint16 pair per texel). Raw halves are kept so the
 // boundary oracle can assert bit-equality on the exact stored bit patterns.
 struct NormalBakeResult
 {
     std::vector<float> Height;        // kAtlasDim^2, R32F
-    std::vector<uint16_t> NormalHalf; // kAtlasDim^2 * 2, RG16F (nx, nz)
+    std::vector<uint16_t> NormalHalf; // kAtlasDim^2 * 2, RG16F (dh/dx, dh/dz)
 };
 
 // One height+splat bake's readback: the R32F height atlas plus the raw RGBA8 splat atlas
@@ -27080,9 +30964,8 @@ TEST(TerrainGpuHeightBake, UnionBlendFlattenMatchesCpuReferenceWithinEpsilon)
 // Bakes the height atlas then runs the KERNEL_NORMAL pass over it (ordered by the same
 // height-write -> normal-read memory barrier the live FlushPendingBakes uses), and pins
 // the packed RG16F normal atlas to:
-//   * NormalMatchesCpuDerivationWithinEpsilon — the exact GenerateNormalmapRegionFromHeightfield
-//     derivation (ComputeNormalWithNeighbor) over the GPU-baked heights, within the RG16F
-//     quantization epsilon;
+//   * NormalMatchesCpuDerivationWithinEpsilon — the slope GenerateNormalmapRegionFromHeightfield stores
+//     (ComputeSlopeWithNeighbor) over the GPU-baked heights, within the RG16F quantization epsilon;
 //   * SharedEdgeNormalsBitEqualAcrossAdjacentTiles — two real, divergent adjacent tiles bake
 //     shared-edge normals that are bit-equal texel-for-texel (the world-eval apron seam contract;
 //     edge-duplication would diverge here — the #508 lesson);
@@ -27127,8 +31010,8 @@ TEST(TerrainGpuNormalBake, NormalMatchesCpuDerivationWithinEpsilon)
     const auto push = HeightBakeHarness::FullTilePush(originX, originZ, tileSize, heightScale, 1u);
     const NormalBakeResult r = h.BakeHeightAndNormal(push, {m});
 
-    // Rebuild a CPU heightfield from the GPU-baked heights, then derive normals with the exact
-    // ComputeNormalWithNeighbor math GenerateNormalmapRegionFromHeightfield runs. Feeding the GPU
+    // Rebuild a CPU heightfield from the GPU-baked heights, then derive the slopes with the exact
+    // ComputeSlopeWithNeighbor math GenerateNormalmapRegionFromHeightfield runs. Feeding the GPU
     // heights in isolates the NORMAL kernel (central-diff + RG16F pack) from the height-noise ULP
     // slop already bounded by the height oracles; the epsilon is then just RG16F quantization.
     GameEngine::Terrain::HeightfieldData hf(HeightBakeHarness::kTileRes, HeightBakeHarness::kTileRes);
@@ -27149,25 +31032,24 @@ TEST(TerrainGpuNormalBake, NormalMatchesCpuDerivationWithinEpsilon)
     {
         for (uint32_t x = 1; x + 1 < HeightBakeHarness::kTileRes; ++x)
         {
-            const auto n = hf.ComputeNormalWithNeighbor(static_cast<int32_t>(x), static_cast<int32_t>(z),
-                                                        spacing, spacing, nullptr, nullptr, nullptr, nullptr);
+            const auto slope = hf.ComputeSlopeWithNeighbor(static_cast<int32_t>(x), static_cast<int32_t>(z),
+                                                           spacing, spacing, nullptr, nullptr, nullptr, nullptr);
             const size_t idx = HeightBakeHarness::InteriorIndex(x, z);
-            const float gpuNx = HalfToFloatOracle(r.NormalHalf[idx * 2u + 0u]);
-            const float gpuNz = HalfToFloatOracle(r.NormalHalf[idx * 2u + 1u]);
-            maxErr = std::max(maxErr, std::abs(static_cast<double>(gpuNx) - n.x));
-            maxErr = std::max(maxErr, std::abs(static_cast<double>(gpuNz) - n.z));
-            maxComponent = std::max({maxComponent, std::abs(static_cast<double>(gpuNx)),
-                                     std::abs(static_cast<double>(gpuNz))});
+            const double gpuX = Mathematics::HalfToFloat(r.NormalHalf[idx * 2u + 0u]);
+            const double gpuZ = Mathematics::HalfToFloat(r.NormalHalf[idx * 2u + 1u]);
+            // A float16 rounds relative to the value: the error is measured against max(1, |slope|).
+            maxErr = std::max(maxErr, std::abs(gpuX - slope.x) / std::max(1.0, std::abs(static_cast<double>(slope.x))));
+            maxErr = std::max(maxErr, std::abs(gpuZ - slope.y) / std::max(1.0, std::abs(static_cast<double>(slope.y))));
+            maxComponent = std::max({maxComponent, std::abs(gpuX), std::abs(gpuZ)});
         }
     }
 
     // Teeth: the field must actually have relief, else parity is vacuous.
     EXPECT_GT(maxComponent, 0.05) << "normal field is near-flat; parity check would be vacuous";
 
-    // RG16F carries 10 explicit mantissa bits: a normal component of magnitude <= 1 round-trips
-    // with <= 2^-11 (~4.9e-4) half-ULP error; fp32 gradient/normalize ordering (GPU rsqrt is
-    // Vulkan-spec <= 2 ULP) adds a negligible ~1e-6. 1.5e-3 (~3x the worst-case half-ULP) bounds it.
-    EXPECT_LT(maxErr, 1.5e-3) << "GPU normal diverged from CPU derivation beyond RG16F epsilon (max="
+    // RG16F carries 10 explicit mantissa bits: a slope round-trips with <= 2^-11 (~4.9e-4) of
+    // max(1, |slope|); the fp32 difference ordering adds ~1e-6. 1.5e-3 (~3x the half-ULP) bounds it.
+    EXPECT_LT(maxErr, 1.5e-3) << "GPU slope diverged from the CPU derivation beyond RG16F epsilon (max="
                               << maxErr << ")";
     GTEST_LOG_(INFO) << "TerrainGpuNormalBake parity: max component error=" << maxErr
                      << ", max |component|=" << maxComponent;
@@ -27259,7 +31141,7 @@ TEST(TerrainGpuNormalBake, SharedEdgeNormalsBitEqualAcrossAdjacentTiles)
         ASSERT_EQ(aNz, bNz) << "shared-edge normal.z not bit-equal at z=" << z;
         edgeMinNx = std::min(edgeMinNx, aNx);
         edgeMaxNx = std::max(edgeMaxNx, aNx);
-        if (std::abs(HalfToFloatOracle(aNx)) > 0.02f)
+        if (std::abs(Mathematics::HalfToFloat(aNx)) > 0.02f)
             sawVariation = true;
     }
 
@@ -29092,7 +32974,7 @@ TEST(RenderPipelineDeclareTests, WorldPassDeclaresGtaoAndSceneGrabReads)
         RenderGraph::RGFrame frame(device, &pools.Persistent, &pools.Transient, &pools.Ring);
 
         auto gtaoDesc = ColorTargetDesc();
-        gtaoDesc.format = static_cast<uint32_t>(TextureFormat::R16G16B16A16_FLOAT);
+        gtaoDesc.format = static_cast<uint32_t>(TextureFormat::RGBA8_UNORM);
         gtaoDesc.usage = static_cast<uint32_t>(TextureUsage::UnorderedAccess | TextureUsage::ShaderResource);
         auto grabDesc = ColorTargetDesc();
         grabDesc.usage = static_cast<uint32_t>(TextureUsage::RenderTarget | TextureUsage::ShaderResource);
@@ -29133,8 +33015,8 @@ TEST(RenderPipelineDeclareTests, WorldPassDeclaresGtaoAndSceneGrabReads)
                 << "SceneColorGrab keyword + valid target must declare the sampled read";
         }
 
-        // Frame 1: entity world pass, keywords OFF -> no reads (matches the
-        // binding gate: no ge_gtao / ge_sceneColor binding, no edge needed).
+        // Frame 1: entity world pass, keywords OFF -> no reads: ge_gtao binds the
+        // default (0,0,0,1) texture and ge_sceneColor is not bound, so no edge is needed.
         {
             const FrameSetup s = beginFrame(1);
             const auto r =
@@ -29498,7 +33380,7 @@ TEST(RenderPipelineDeclareTests, HzbMipViewsOfAResizedViewOutliveTheFrameThatRep
 // is pinned structurally: the pass declares the read, and the barrier the graph
 // derives from it is compute-write -> fragment-read.
 //
-// BOTH world arms are pinned. AddWorldPassImpl draws the entity batches;
+// BOTH world arms are pinned. AddWorldPassForView draws the entity batches;
 // AddForwardCommandPassForView drains contributor commands (ocean, transmissive,
 // sorted transparents) through the same adapter_forward include and therefore
 // the same early-out. The two carry identical code, which is exactly why a test
@@ -29675,7 +33557,7 @@ TEST(RenderPipelineDeclareTests, BothWorldArmsReadThePcssPyramidSoTheReductionOr
                    "memory dependency between them";
         };
 
-        // Arm 1 — the entity world pass (AddWorldPassImpl).
+        // Arm 1 — the entity world pass (AddWorldPassForView).
         frame.BeginFrame(0);
         RenderGraph::RGTexture color =
             frame.ImportPersistentTexture("PyrEdge.Color", ColorTargetDesc());
@@ -29788,6 +33670,29 @@ TEST(RenderPipelineDeclareTests, PcssCascadeLightSizeIsTheFrameTangentOnEveryCas
     rs.Shutdown();
 }
 
+// The level-zero 4x4 footprint should take four unfiltered quad reads.
+// The next test checks their values, including empty texels and array layers.
+TEST(RenderPipelineDeclareTests, ShadowMinMaxPyramidGathersFourDepthQuads)
+{
+    Rendering::ShaderPackage pkg{};
+    std::string error;
+    ASSERT_TRUE(Rendering::LoadShaderPkg("Shaders/shadow_minmax_reduce.shaderpkg",
+                                         Rendering::ShaderSourceKind::SpirV, pkg, &error)) << error;
+    const auto cs = pkg.stageBytes.find("cs");
+    ASSERT_NE(cs, pkg.stageBytes.end());
+    const auto words = Rendering::ReadSpirvWords(cs->second);
+    ASSERT_TRUE(words.has_value());
+
+    uint32_t gathers = 0;
+    ASSERT_TRUE(Rendering::ForEachSpirvInstruction(*words, [&gathers](uint32_t opcode, std::span<const uint32_t>) {
+        constexpr uint32_t kOpImageGather = 96;
+        if (opcode == kOpImageGather)
+            ++gathers;
+        return true;
+    }));
+    EXPECT_EQ(gathers, 4u);
+}
+
 // Read back the actual batched reductions: a dispatch-count assertion alone
 // cannot detect missing layers, cross-layer reads or dropped clear-depth texels.
 TEST(RenderPipelineDeclareTests, ShadowMinMaxPyramidBatchesLayersWithExactDepthBounds)
@@ -29811,10 +33716,18 @@ TEST(RenderPipelineDeclareTests, ShadowMinMaxPyramidBatchesLayersWithExactDepthB
         constexpr uint32_t kResolution = 64;
         constexpr uint32_t kSourceLayers = 4;
         constexpr size_t kLayerTexels = kResolution * kResolution;
-        // Exercise every layer, shrink below the depth array's layer count,
-        // force a single-layer array view, then grow the pooled image again.
-        const uint32_t activeCounts[] = {4, 2, 1, 4};
-        for (uint32_t frameIndex = 0; frameIndex < std::size(activeCounts); ++frameIndex)
+        // Exercise every layer, reduce fewer layers than the depth array has,
+        // down to one, then all of them again in the same pooled image.
+        // After that, refresh alternating layers, then just the last one. Upload
+        // different sentinel depth even to untouched layers so an accidental rewrite shows up.
+        constexpr struct
+        {
+            uint32_t Layers;
+            uint32_t UpdatedMask;
+        } cases[] = {{4, 0b1111}, {2, 0b01}, {1, 0b1}, {4, 0b1000},
+                     {4, 0b0101}, {4, 0b1010}, {4, 0b1000}};
+        std::vector<float> expected(kLayerTexels * kSourceLayers);
+        for (uint32_t frameIndex = 0; frameIndex < std::size(cases); ++frameIndex)
         {
             SCOPED_TRACE(frameIndex);
             frame.BeginFrame(frameIndex);
@@ -29828,8 +33741,9 @@ TEST(RenderPipelineDeclareTests, ShadowMinMaxPyramidBatchesLayersWithExactDepthB
             depthDesc.format = static_cast<uint32_t>(TextureFormat::R32_FLOAT);
             depthDesc.flags = TextureCreateFlags::ForceArrayView;
             depthDesc.usage = static_cast<uint32_t>(TextureUsage::ShaderResource |
-                                                   TextureUsage::TransferDst);
-            const auto depth = frame.CreateTexture("PyramidOracle.Depth", depthDesc);
+                                                   TextureUsage::TransferDst |
+                                                   TextureUsage::TransferSrc);
+            const auto depth = frame.ImportPersistentTexture("PyramidOracle.Depth", depthDesc);
             ASSERT_TRUE(depth.IsValid());
 
             std::vector<float> source(kLayerTexels * kSourceLayers);
@@ -29862,7 +33776,12 @@ TEST(RenderPipelineDeclareTests, ShadowMinMaxPyramidBatchesLayersWithExactDepthB
                             upload.Offset + layer * kLayerTexels * sizeof(float));
                 });
 
-            const uint32_t activeLayers = activeCounts[frameIndex];
+            const auto [activeLayers, updatedMask] = cases[frameIndex];
+            const bool resized = frameIndex == 0u || cases[frameIndex - 1].Layers != activeLayers;
+            for (uint32_t layer = 0; layer < activeLayers; ++layer)
+                if (resized || (updatedMask & (1u << layer)) != 0u)
+                    std::copy_n(source.data() + layer * kLayerTexels, kLayerTexels,
+                                expected.data() + layer * kLayerTexels);
             const size_t passesBefore = frame.Graph().PassCount();
             // A kernel this wide needs every level the 16-texel base can hold.
             constexpr float kKernelTexels = 60.0f;
@@ -29870,7 +33789,7 @@ TEST(RenderPipelineDeclareTests, ShadowMinMaxPyramidBatchesLayersWithExactDepthB
                 kResolution >> ShadowMinMaxPyramid::kBaseDownshift,
                 kKernelTexels + ShadowMinMaxPyramid::kQueryMarginTexels);
             const auto pyramid =
-                feature.Declare(frame, rs, 1u, depth, kResolution, activeLayers, kKernelTexels, true);
+                feature.Declare(frame, rs, 1u, depth, kResolution, activeLayers, kKernelTexels, true, {updatedMask});
             ASSERT_TRUE(pyramid.IsValid()) << "shadow_minmax_reduce.shaderpkg must be staged";
             EXPECT_EQ(frame.Graph().PassCount() - passesBefore, expectedLevels)
                 << "one pass per mip, independent of the active cascade count";
@@ -29930,7 +33849,7 @@ TEST(RenderPipelineDeclareTests, ShadowMinMaxPyramidBatchesLayersWithExactDepthB
                             for (uint32_t sy = y * footprint; sy < (y + 1u) * footprint; ++sy)
                                 for (uint32_t sx = x * footprint; sx < (x + 1u) * footprint; ++sx)
                                 {
-                                    const float d = source[layer * kLayerTexels + sy * kResolution + sx];
+                                    const float d = expected[layer * kLayerTexels + sy * kResolution + sx];
                                     lo = std::min(lo, d);
                                     hi = std::max(hi, d);
                                 }
@@ -29975,11 +33894,11 @@ TEST(RenderPipelineDeclareTests, ShadowMinMaxPyramidReadsAbsentAfterADeclineInTh
         const auto depth = frame.CreateTexture("PyramidDecline.Depth", depthDesc);
         ASSERT_TRUE(depth.IsValid());
 
-        ASSERT_TRUE(feature.Declare(frame, rs, 1u, depth, 64, 4, 60.0f, true).IsValid())
+        ASSERT_TRUE(feature.Declare(frame, rs, 1u, depth, 64, 4, 60.0f, true, {}).IsValid())
             << "shadow_minmax_reduce.shaderpkg must be staged";
         ASSERT_GT(feature.StateFor(1u, frame).Levels, 0);
 
-        EXPECT_FALSE(feature.Declare(frame, rs, 1u, depth, 64, 4, 60.0f, false).IsValid());
+        EXPECT_FALSE(feature.Declare(frame, rs, 1u, depth, 64, 4, 60.0f, false, {}).IsValid());
         EXPECT_EQ(feature.StateFor(1u, frame).Levels, 0)
             << "a decline reads as the pyramid of the earlier declare in the same frame";
         rs.Shutdown();
@@ -30048,11 +33967,64 @@ TEST(RenderPipelineDeclareTests, ShadowMinMaxPyramidNamesEachLevelPassForItsLeve
             const auto depth = CreatePyramidDepth(frame);
             ASSERT_TRUE(depth.IsValid());
             const size_t passesBefore = frame.Graph().PassCount();
-            const auto pyramid = feature.Declare(frame, rs, 1u, depth, 64, 4, kKernelTexels[frameIndex], true);
+            const auto pyramid = feature.Declare(frame, rs, 1u, depth, 64, 4, kKernelTexels[frameIndex], true, {});
             ASSERT_TRUE(pyramid.IsValid()) << "shadow_minmax_reduce.shaderpkg must be staged";
             EXPECT_EQ(PassNamesFrom(frame, passesBefore), PyramidLevelPassNames(1u, levels[frameIndex]));
             EXPECT_STREQ(frame.Graph().ResourceName(pyramid.Id), "ShadowMinMaxPyramid.View1");
         }
+        rs.Shutdown();
+    }
+}
+
+// The pyramid's texture follows neither the drawn cascade count nor the kernel, so a change of either keeps it. Each
+// frame reduces only the drawn layers and the levels that the kernel needs.
+TEST(RenderPipelineDeclareTests, ShadowMinMaxPyramidKeepsItsTextureWhenTheDrawnCascadesOrTheKernelChange)
+{
+    auto* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        RenderServices rs;
+        ASSERT_TRUE(rs.Initialize(device));
+        ShadowMinMaxPyramid feature;
+        FramePools pools(device);
+        RenderGraph::RGFrame frame(device, &pools.Persistent, &pools.Transient, &pools.Ring);
+        constexpr uint32_t kDepthLayers = 4u;
+        constexpr uint32_t kBaseExtent = 64u >> ShadowMinMaxPyramid::kBaseDownshift;
+        constexpr uint32_t kFullChain = 5u; // 16, 8, 4, 2 and 1 texels.
+        constexpr struct
+        {
+            uint32_t Layers;
+            float KernelTexels;
+        } kCases[] = {{4u, 60.0f}, {1u, 60.0f}, {1u, 6.0f}, {4u, 6.0f}, {2u, 60.0f}};
+        TextureHandle firstPhysical{};
+        for (uint32_t frameIndex = 0; frameIndex < std::size(kCases); ++frameIndex)
+        {
+            SCOPED_TRACE(frameIndex);
+            const auto [layers, kernelTexels] = kCases[frameIndex];
+            frame.BeginFrame(frameIndex);
+            const auto depth = CreatePyramidDepth(frame);
+            ASSERT_TRUE(depth.IsValid());
+            const size_t passesBefore = frame.Graph().PassCount();
+            const auto pyramid = feature.Declare(frame, rs, 1u, depth, 64, layers, kernelTexels, true, {});
+            ASSERT_TRUE(pyramid.IsValid()) << "shadow_minmax_reduce.shaderpkg must be staged";
+            const uint32_t levels = ShadowMinMaxPyramid::LevelsForQuery(
+                kBaseExtent, kernelTexels + ShadowMinMaxPyramid::kQueryMarginTexels);
+            EXPECT_EQ(frame.Graph().PassCount() - passesBefore, levels) << "one pass per level that the kernel needs";
+            const auto& desc = frame.Graph().ResourceDesc(pyramid.Id);
+            EXPECT_EQ(desc.MipLevels, kFullChain);
+            EXPECT_EQ(desc.ArrayLayers, kDepthLayers);
+            const auto state = feature.StateFor(1u, frame);
+            EXPECT_EQ(state.Levels, static_cast<int>(levels));
+            EXPECT_EQ(state.Layers, layers);
+            EXPECT_EQ(state.ArrayLayers, kDepthLayers);
+            if (frameIndex == 0u)
+                firstPhysical = state.Physical;
+            EXPECT_EQ(state.Physical, firstPhysical) << "the pyramid was allocated again";
+        }
+        ASSERT_LT(ShadowMinMaxPyramid::LevelsForQuery(kBaseExtent, 6.0f + ShadowMinMaxPyramid::kQueryMarginTexels),
+                  kFullChain)
+            << "the small kernel must need fewer levels than the texture has, or the test shows nothing";
         rs.Shutdown();
     }
 }
@@ -30076,9 +34048,9 @@ TEST(RenderPipelineDeclareTests, ShadowMinMaxPyramidKeepsAViewsNamesWhenAnotherV
         frame.BeginFrame(0);
         const auto firstDepth = CreatePyramidDepth(frame);
         ASSERT_TRUE(firstDepth.IsValid());
-        ASSERT_TRUE(feature.Declare(frame, rs, 20u, firstDepth, 64, 4, 60.0f, true).IsValid())
+        ASSERT_TRUE(feature.Declare(frame, rs, 20u, firstDepth, 64, 4, 60.0f, true, {}).IsValid())
             << "shadow_minmax_reduce.shaderpkg must be staged";
-        ASSERT_TRUE(feature.Declare(frame, rs, 9u, firstDepth, 64, 4, 60.0f, true).IsValid());
+        ASSERT_TRUE(feature.Declare(frame, rs, 9u, firstDepth, 64, 4, 60.0f, true, {}).IsValid());
         feature.ReleaseView(20u);
 
         const uint32_t levels = ShadowMinMaxPyramid::LevelsForQuery(
@@ -30099,7 +34071,7 @@ TEST(RenderPipelineDeclareTests, ShadowMinMaxPyramidKeepsAViewsNamesWhenAnotherV
             {
                 SCOPED_TRACE(view.View);
                 const size_t passesBefore = frame.Graph().PassCount();
-                const auto pyramid = feature.Declare(frame, rs, view.View, depth, 64, view.Layers, 60.0f, true);
+                const auto pyramid = feature.Declare(frame, rs, view.View, depth, 64, view.Layers, 60.0f, true, {});
                 ASSERT_TRUE(pyramid.IsValid());
                 EXPECT_EQ(PassNamesFrom(frame, passesBefore), PyramidLevelPassNames(view.View, levels));
                 EXPECT_EQ(std::string(frame.Graph().ResourceName(pyramid.Id)),
@@ -30116,9 +34088,8 @@ TEST(RenderPipelineDeclareTests, ShadowMinMaxPyramidKeepsAViewsNamesWhenAnotherV
     }
 }
 
-// The gate is structural: ineffective PCSS or the runtime toggle declares no
-// pyramid passes. Enabled frames declare four levels with all active cascades
-// batched into Z; publishing independently pins the light's active layer count.
+// Only effective PCSS declares the pyramid. Each level batches the changed layers into Z.
+// Publishing independently pins the light's active layer count even when no depth changes.
 TEST(RenderPipelineDeclareTests, ShadowMinMaxPyramidDeclaresAndPublishesOnlyForEffectivePcss)
 {
     auto* device = SharedHeadlessDevice();
@@ -30143,13 +34114,6 @@ TEST(RenderPipelineDeclareTests, ShadowMinMaxPyramidDeclaresAndPublishesOnlyForE
         clear.clearColor = true;
         clear.clearDepth = true;
         rs.Views().SetViewTargets(viewId, 0, 0, 0, clear);
-
-        auto depHandle = rs.RegisterDepthEmit(
-            [&](DepthEmitContext& ctx, DepthPassType passType)
-            {
-                if (ctx.ViewId == viewId && passType == DepthPassType::ShadowCascade)
-                    ctx.Services->EmitDepthCommand(ctx.ViewId, passType, DrawCommand{});
-            });
 
         RenderPipelineNodeRegistry registry;
         ASSERT_TRUE(registry.Register(
@@ -30194,15 +34158,27 @@ TEST(RenderPipelineDeclareTests, ShadowMinMaxPyramidDeclaresAndPublishesOnlyForE
         const std::vector<Rendering::ViewDesc> views(rs.Views().GetViews().begin(),
                                                      rs.Views().GetViews().end());
 
-        auto countPyramidPasses = [&]() -> uint32_t
+        // A submitted caster keeps cascades active without forcing a redraw on every frame
+        // as a depth contributor would. The caster census precedes material filtering.
+        WorldSubmissionRecord caster{};
+        caster.viewId = viewId;
+        caster.flags = kSubmissionFlagCastShadows;
+        caster.renderLayerMask = Rendering::RenderLayerMask::Default();
+        auto declareSun = [&]()
         {
-            uint32_t n = 0;
-            for (size_t p = 0; p < frame.Graph().PassCount(); ++p)
-                if (std::string(frame.Graph().PassName(static_cast<RenderGraph::RGPassId>(p)))
-                        .find("ShadowMinMaxPyramid") != std::string::npos)
-                    ++n;
-            return n;
+            const auto color = frame.ImportPersistentTexture("Pyr.Color", ColorTargetDesc());
+            const auto depth = frame.ImportPersistentTexture("Pyr.Depth", DepthTargetDesc());
+            rs.BeginWorldDrawFrame();
+            rs.SubmitWorldSubmissions(std::span<const WorldSubmissionRecord>(&caster, 1u));
+            rs.BuildWorldBatchKeys();
+            rs.SubmitLight(views.front().worldId, sun);
+            const std::vector<ViewTargetsRG> targets = {ViewTargetsRG{viewId, color, depth, {}}};
+            instance.Declare(frame, targets, views);
+            frame.MarkOutput(color);
+            return RGQuery::CountDeclared(frame.Graph(), RGQuery::Family{"Cascade"});
         };
+        auto countPyramidPasses = [&]()
+        { return RGQuery::CountDeclared(frame.Graph(), RGQuery::Family{"ShadowMinMaxPyramid"}); };
 
         ShadowMapRenderFeature* feature = nullptr;
 
@@ -30236,13 +34212,7 @@ TEST(RenderPipelineDeclareTests, ShadowMinMaxPyramidDeclaresAndPublishesOnlyForE
 
         // Frame 0 — PCSS is the default filter quality, so this is the ON arm.
         frame.BeginFrame(0);
-        RenderGraph::RGTexture color = frame.ImportPersistentTexture("Pyr.Color", ColorTargetDesc());
-        RenderGraph::RGTexture depth = frame.ImportPersistentTexture("Pyr.Depth", DepthTargetDesc());
-        rs.BeginWorldDrawFrame();
-        rs.BuildWorldBatchKeys();
-        rs.SubmitLight(0u, sun);
-        const std::vector<ViewTargetsRG> targets = {ViewTargetsRG{viewId, color, depth, {}}};
-        instance.Declare(frame, targets, views);
+        declareSun();
         if (!frame.Graph().PassCount())
             GTEST_SKIP() << "shadow shaders unavailable in this environment";
 
@@ -30270,7 +34240,6 @@ TEST(RenderPipelineDeclareTests, ShadowMinMaxPyramidDeclaresAndPublishesOnlyForE
             }
             EXPECT_EQ(feature->HasPyramidBindlessForTesting(viewId), pcssEffective);
         }
-        frame.MarkOutput(color);
         frame.Execute();
         device->WaitForIdle();
 
@@ -30279,13 +34248,7 @@ TEST(RenderPipelineDeclareTests, ShadowMinMaxPyramidDeclaresAndPublishesOnlyForE
         // Frame 1 — the OFF arm. Unconditional: no device prerequisite to
         // satisfy, and this is the direction the A/B's validity rests on.
         frame.BeginFrame(1);
-        color = frame.ImportPersistentTexture("Pyr.Color", ColorTargetDesc());
-        depth = frame.ImportPersistentTexture("Pyr.Depth", DepthTargetDesc());
-        rs.BeginWorldDrawFrame();
-        rs.BuildWorldBatchKeys();
-        rs.SubmitLight(0u, sun);
-        const std::vector<ViewTargetsRG> targets1 = {ViewTargetsRG{viewId, color, depth, {}}};
-        instance.Declare(frame, targets1, views);
+        declareSun();
         ASSERT_GT(frame.Graph().PassCount(), 0u)
             << "the pipeline must still declare, or zero pyramid passes proves nothing";
         EXPECT_EQ(countPyramidPasses(), 0u)
@@ -30301,7 +34264,6 @@ TEST(RenderPipelineDeclareTests, ShadowMinMaxPyramidDeclaresAndPublishesOnlyForE
             EXPECT_FALSE(feature->HasPyramidBindlessForTesting(viewId))
                 << "a non-PCSS frame must release the pyramid's bindless slots";
         }
-        frame.MarkOutput(color);
         frame.Execute();
         device->WaitForIdle();
 
@@ -30313,13 +34275,7 @@ TEST(RenderPipelineDeclareTests, ShadowMinMaxPyramidDeclaresAndPublishesOnlyForE
         feature->SetFilterQuality(ShadowFilterQuality::PCSS);
         sun.cascadeCount = 2;
         frame.BeginFrame(2);
-        color = frame.ImportPersistentTexture("Pyr.Color", ColorTargetDesc());
-        depth = frame.ImportPersistentTexture("Pyr.Depth", DepthTargetDesc());
-        rs.BeginWorldDrawFrame();
-        rs.BuildWorldBatchKeys();
-        rs.SubmitLight(0u, sun);
-        const std::vector<ViewTargetsRG> targets2 = {ViewTargetsRG{viewId, color, depth, {}}};
-        instance.Declare(frame, targets2, views);
+        declareSun();
         {
             const auto* fd = feature->GetCachedFrameData(viewId);
             ASSERT_NE(fd, nullptr);
@@ -30327,10 +34283,9 @@ TEST(RenderPipelineDeclareTests, ShadowMinMaxPyramidDeclaresAndPublishesOnlyForE
         }
         EXPECT_EQ(static_cast<float>(countPyramidPasses()), pcssEffective ? ExpectedPyramidLevels(*feature, viewId) : 0.0f)
             << "the widest kernel's levels with only the light's 2 rendered cascades in each dispatch";
-        // The publish follows the same bound. Cascades 2-3 have no pyramid LAYER
-        // this frame, so they keep the sentinel even though PCSS is live — and
-        // the shrink reallocated the pooled pyramid, which is the release path
-        // (old physical -> InvalidateBindless -> re-register) running for real.
+        // The publish follows the same bound. Cascades 2-3 have no reduced pyramid
+        // layer this frame, so they keep the sentinel even though PCSS is live.
+        // Frame 1 released the slots, so this frame registers them again.
         {
             const ShadowDataGPU published = publishedShadowData();
             for (uint32_t c = 0; c < kMaxShadowCascades; ++c)
@@ -30343,11 +34298,59 @@ TEST(RenderPipelineDeclareTests, ShadowMinMaxPyramidDeclaresAndPublishesOnlyForE
             // Re-registered after frame 1 released them.
             EXPECT_EQ(feature->HasPyramidBindlessForTesting(viewId), pcssEffective);
         }
-        frame.MarkOutput(color);
         frame.Execute();
         device->WaitForIdle();
 
-        depHandle.Reset();
+        // Keep both layers and the same kernel. Only a depth update should wake the pyramid.
+        if (pcssEffective)
+        {
+            frame.SetProfilingEnabled(true);
+            const auto levels = static_cast<uint32_t>(ExpectedPyramidLevels(*feature, viewId));
+            ASSERT_GT(levels, 0u);
+            uint64_t index = 3;
+            bool cached = false;
+            constexpr uint32_t kMaxSettleFrames = 24;
+            for (uint32_t step = 0; step < kMaxSettleFrames && !cached; ++step)
+            {
+                frame.BeginFrame(index++);
+                cached = declareSun() == 0u;
+                if (cached)
+                {
+                    EXPECT_EQ(countPyramidPasses(), 0u);
+                    expectPyramidPublished(publishedShadowData(), 0u);
+                }
+                frame.Execute();
+                device->WaitForIdle();
+            }
+            ASSERT_TRUE(cached) << "both depth cascades must settle before the caster changes";
+
+            // BeginFrame resolves the previous headless submission's skipped rows.
+            frame.BeginFrame(index);
+            if (frame.ProfilingEnabled())
+            {
+                const auto profile = frame.LastFrameProfiling();
+                EXPECT_EQ(profile.ResolveStats.Frame, index - 1);
+                std::vector<std::string> cachedLevels;
+                uint32_t cachedDepth = 0;
+                for (const auto& row : profile.Skipped)
+                {
+                    if (row.State != RenderGraph::RGFrame::RGSkippedPassState::Cached)
+                        continue;
+                    if (RGQuery::Matches(row.Name, RGQuery::Family{"Cascade"}))
+                        ++cachedDepth;
+                    if (std::string_view(row.Name).starts_with("ShadowMinMaxPyramid.Level"))
+                        cachedLevels.emplace_back(row.Name);
+                }
+                EXPECT_EQ(cachedDepth, 2u);
+                EXPECT_EQ(cachedLevels, PyramidLevelPassNames(viewId, levels));
+            }
+            rs.NotifyShadowCasterContentChanged(views.front().worldId, {}, ShadowCasterChangeScope::Unbounded);
+            EXPECT_EQ(declareSun(), 2u);
+            EXPECT_EQ(countPyramidPasses(), levels) << "a changed caster invalidates the cached pyramid";
+            frame.Execute();
+            device->WaitForIdle();
+        }
+
         rs.Shutdown();
     }
 }
@@ -30419,6 +34422,64 @@ TEST(RenderPipelineDeclareTests, FogEmissionGridIsAllocatedOnlyForAVolumeThatCha
     const uint32_t ignored = emissionWidth({disabled});
     EXPECT_EQ(ignored, 1u) << "a disabled volume must not allocate the grid";
     f.Rs->SetWorldVolumetricFogVolumes(0u, {});
+}
+
+// The fog node keeps the storage of its local volume list across frames, and the fog keeps its resource and pass
+// names for each view. From the third frame on, a Declare with a local fog volume asks the heap for nothing. The
+// second frame can still make one first-use request.
+TEST(RenderPipelineDeclareTests, AWarmFogDeclareWithALocalVolumeAsksTheHeapForNothing)
+{
+    FogFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    struct Shutdown
+    {
+        FogFixture& Fixture;
+        ~Shutdown() { Fixture.Down(); }
+    } shutdown{f};
+
+    VolumetricFogLocalVolume volume{};
+    volume.enabled = true;
+    volume.density = 0.5f;
+    f.SetFog(true, false);
+    RenderPipelineInstance instance(*f.Rs, f.Registry);
+    instance.SetBlueprint(f.MakeBlueprint());
+    FramePools pools(f.Device);
+    RenderGraph::RGFrame frame(f.Device, &pools.Persistent, &pools.Transient, &pools.Ring);
+    std::vector<uint64_t> requests;
+    for (uint64_t frameIndex = 0; frameIndex < 6; ++frameIndex)
+    {
+        frame.BeginFrame(frameIndex);
+        const auto color = frame.ImportPersistentTexture("FogWarm.Color", ColorTargetDesc());
+        const auto depth = frame.ImportPersistentTexture("FogWarm.Depth", DepthTargetDesc());
+        // The frame start empties the world's list; extraction then publishes it again.
+        f.Rs->BeginWorldDrawFrame();
+        f.Rs->SetWorldVolumetricFogVolumes(0u, {&volume, 1u});
+        const std::vector<ViewTargetsRG> targets{ViewTargetsRG{f.View, color, depth, {}}};
+        const std::vector<Rendering::ViewDesc> views(f.Rs->Views().GetViews().begin(),
+                                                     f.Rs->Views().GetViews().end());
+        {
+            // Every node declares on this thread.
+            const Memory::AllocationCountScope declare(Memory::CountWindow::ThisThread);
+            instance.Declare(frame, targets, views);
+            requests.push_back(declare.Count());
+        }
+        EXPECT_GT(FogFixture::CountFogPasses(frame.Graph()), 0u) << "frame " << frameIndex << ": the fog declares";
+        frame.MarkOutput(color);
+        frame.Execute();
+        f.Device->WaitForIdle();
+    }
+
+    auto* feature = f.Rs->GetFeature<VolumetricFogRenderer>();
+    ASSERT_NE(feature, nullptr);
+    const auto& localVolumes = feature->GetSettings(f.View).localVolumes;
+    ASSERT_EQ(localVolumes.size(), 1u) << "the fog reads the local volume";
+    EXPECT_FLOAT_EQ(localVolumes[0].density, volume.density);
+    RecordProperty("SecondFrameRequests", static_cast<int>(requests[1]));
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    for (size_t frameIndex = 2; frameIndex < requests.size(); ++frameIndex)
+        EXPECT_EQ(requests[frameIndex], 0u) << "frame " << frameIndex << ": a warm Declare";
 }
 
 namespace
@@ -31028,6 +35089,91 @@ TEST(RenderPipelineDeclareTests, DdgiInactiveLobesRespectStorageAliasingCapabili
         rs.Shutdown();
     }
     device->Shutdown();
+}
+
+// The DDGI glossy resolve and its blur (19 and 9 bindings through descriptor writers) request no memory in a warm
+// frame: on every thread, over their declare and the frame's execute, the most requests of any warm frame with them
+// are those of the same frame with one empty compute pass in their place, and that frame requests none. Each frame
+// begins and presents a device frame, then idles the device.
+TEST(RenderPipelineDeclareTests, DdgiGlossyResolveAddsNoRequestToAWarmFrame)
+{
+    auto* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    constexpr uint64_t kFrames = 10;
+    // The first frames build the pipelines, the pools and the history.
+    constexpr uint64_t kWarmFrames = 6;
+    std::vector<uint64_t> withPassesFrames;
+    std::vector<uint64_t> withoutPassesFrames;
+    withPassesFrames.reserve(kFrames - kWarmFrames);
+    withoutPassesFrames.reserve(kFrames - kWarmFrames);
+    {
+        RenderServices rs;
+        ASSERT_TRUE(rs.Initialize(device));
+        {
+            DDGIProbeFeature feature;
+            ASSERT_TRUE(feature.Initialize(device, nullptr, rs.GetGPUScene(), &rs.GetMeshGPURegistry(),
+                                           &rs.Materials()));
+            DDGIVolumeDesc volume{};
+            volume.Enabled = true;
+            volume.EnableGlossy = false;
+            volume.GlossyResolveScale = Components::DDGIGlossyResolveScale::Half;
+            feature.SetActiveVolume(volume);
+            FramePools pools(device);
+            RenderGraph::RGFrame frame(device, &pools.Persistent, &pools.Transient, &pools.Ring);
+            uint64_t index = 0;
+            for (const bool declarePasses : {true, false})
+            {
+                std::vector<uint64_t>& warmFrames = declarePasses ? withPassesFrames : withoutPassesFrames;
+                for (uint64_t counted = 0; counted < kFrames; ++counted, ++index)
+                {
+                    ASSERT_TRUE(device->BeginFrame()) << "frame " << index;
+                    frame.BeginFrame(index);
+                    const auto depth = frame.ImportPersistentTexture("DDGI.Warm.Depth", DepthTargetDesc());
+                    auto params = frame.AllocUpload<ViewParamsUBO>();
+                    ASSERT_TRUE(params.Valid());
+                    *params.Ptr = {};
+                    RenderGraph::RGTexture rough, glossy, irradiance, normal;
+                    const Memory::AllocationCountScope declareAndExecute(Memory::CountWindow::Process);
+                    if (declarePasses)
+                    {
+                        // A passing assertion requests no memory.
+                        ASSERT_TRUE(feature.DeclareGlossyResolveForView(
+                            frame, rs, params.Buffer, params.Offset, sizeof(ViewParamsUBO), depth, 64, 64, 42, 1.0f,
+                            "DDGI.Warm.Resolve", rough, glossy, irradiance, normal))
+                            << "frame " << index;
+                    }
+                    else
+                    {
+                        frame.AddComputePass("DDGI.Warm.EmptyCompute", PassPhase::kDefault,
+                                             [](RenderGraph::RGPassBuilder& p) { p.PreventCulling(); },
+                                             [](RenderGraph::RGContext&) {});
+                    }
+                    frame.MarkOutput(declarePasses ? irradiance : depth);
+                    frame.Execute();
+                    if (counted >= kWarmFrames)
+                        warmFrames.push_back(declareAndExecute.Count());
+                    device->Present();
+                    device->WaitForIdle();
+                }
+            }
+        }
+        // A presented frame leaves no frame acquired: the next user of the shared device expects one begun.
+        EXPECT_TRUE(device->BeginFrame());
+        rs.Shutdown();
+    }
+    if (HasFatalFailure())
+        return;
+    const uint64_t withPasses = std::ranges::max(withPassesFrames);
+    const uint64_t withoutPasses = std::ranges::max(withoutPassesFrames);
+    RecordProperty("withPassesFrames", JoinedCounts(withPassesFrames));
+    RecordProperty("withoutPassesFrames", JoinedCounts(withoutPassesFrames));
+    RecordProperty("withPasses", std::to_string(withPasses));
+    RecordProperty("withoutPasses", std::to_string(withoutPasses));
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    EXPECT_EQ(withoutPasses, 0u) << "a warm frame that records and submits a compute pass requests memory";
+    EXPECT_EQ(withPasses, withoutPasses) << "the glossy resolve or its blur requests memory in a warm frame";
 }
 
 // The resolve blur blends each frame into a ping-pong irradiance history. A
@@ -31684,23 +35830,6 @@ TEST(RenderPipelineDeclareTests, SceneAsEmptyGeometryPublishesBindableZeroRows)
 
 namespace
 {
-// Vulkan where it reaches ray query, else Metal (Apple Silicon); null when no
-// backend on this machine has an acceleration-structure backend. Each caller owns
-// the device it gets: two callers force a device loss, which the device reads
-// when it is created, and the Metal device is not the shared Vulkan one.
-std::unique_ptr<IDevice> CreateRayQueryDevice()
-{
-    if (auto vulkan = CreateVulkanDeviceFast(); vulkan && vulkan->GetCapabilities().supportsRayQuery)
-        return vulkan;
-    DeviceDesc desc{};
-    desc.preferredAPI = GraphicsAPI::Metal;
-    auto metal = DeviceFactory::CreateDevice(desc);
-    if (metal && metal->Initialize(desc) && metal->GetAPI() == GraphicsAPI::Metal &&
-        metal->GetCapabilities().supportsRayQuery)
-        return metal;
-    return nullptr;
-}
-
 // One static triangle in the mesh registry: the pool's sweep creates exactly
 // one BLAS candidate for it. A retained CPU mesh survives a device rebuild
 // (re-uploaded in place); without it the rebuild tombstones the entry.
@@ -31746,10 +35875,39 @@ SceneAsGeometryRow ReadSceneAsGeometryRow(IDevice* device, Rendering::BufferHand
 // Marks every pending BLAS build executed, as a frame's consumer does, and begins the frame that confirms them.
 void ConfirmSceneAsBuilds(SceneAccelerationStructureService& scene)
 {
+    std::vector<SceneAccelerationStructureService::PendingBlasBuild> builds;
     std::shared_ptr<SceneAccelerationStructureService::BuildConfirmToken> token;
-    if (!scene.CollectPendingBuilds(token).empty() && token)
+    scene.CollectPendingBuilds(builds, token);
+    if (!builds.empty() && token)
         token->MarkExecuted();
     scene.BeginFrame();
+}
+
+// Builds every pending BLAS on the GPU and begins the frame that confirms them, so the
+// first TLAS of a consumer already holds the meshes. Returns the count of built BLASes.
+size_t BuildPendingSceneAsBlases(IDevice& device, SceneAccelerationStructureService& scene)
+{
+    // The pool sweeps only while a channel is claimed.
+    const TlasSlotHandle channel = scene.AcquireTlasChannel("Test.SceneAs.Prebuild");
+    scene.BeginFrame();
+    std::vector<SceneAccelerationStructureService::PendingBlasBuild> builds;
+    std::shared_ptr<SceneAccelerationStructureService::BuildConfirmToken> token;
+    scene.CollectPendingBuilds(builds, token);
+    if (!builds.empty() && token)
+    {
+        auto cmd = device.CreateCommandList(IDevice::QueueType::Graphics);
+        cmd->Begin();
+        scene.GetBackend()->RecordPreBuildBarrier(*cmd);
+        for (const auto& build : builds)
+            scene.GetBackend()->RecordBlasBuild(*cmd, build.Handle, build.Geometry);
+        cmd->End();
+        device.ExecuteCommandLists({cmd.get()});
+        device.WaitForIdle();
+        token->MarkExecuted();
+    }
+    scene.BeginFrame();
+    scene.ReleaseTlasChannel(channel);
+    return builds.size();
 }
 
 // Mirrors kUnclaimedFramesBeforePurge in SceneAccelerationStructureService.cpp.
@@ -31908,7 +36066,8 @@ ViewId SetupSceneWarmTestView(RenderServices& renderServices, const std::filesys
 
 // For a view that runs a camera prepass, SceneDrawWarm compiles and requests the concrete pipeline
 // of a Mask material's prepass head before its first draw, using ChooseEntityDepthHead's layout and
-// keywords. An unmodified opaque material in the same scene compiles no per-material prepass variant.
+// keywords. An unmodified opaque material in the same scene compiles no per-material prepass variant: the scene
+// warm requests the shared depth pipelines of its prepass and of the cascades of a sun that casts shadows.
 TEST(RenderPipelineDeclareTests, SceneWarmWarmsAMaskMaterialsPrepassHeadBeforeFirstDrawAndSkipsOpaque)
 {
     namespace fs = std::filesystem;
@@ -31981,6 +36140,13 @@ TEST(RenderPipelineDeclareTests, SceneWarmWarmsAMaskMaterialsPrepassHeadBeforeFi
         PipelineVariantCache& variants = renderServices.Materials().Variants();
         {
             HeldPipelineBuilds held(*device);
+            ExtractedLight sun{};
+            sun.type = GameEngine::Components::LightType::Directional;
+            sun.castsLight = 1;
+            sun.castsShadows = 1;
+            sun.directionWS[1] = -1.0f;
+            renderServices.SubmitLight(1u, sun);
+            renderServices.FinalizeWorldLights(1u);
             frame.BeginFrame(1);
             renderServices.BeginWorldDrawFrame();
             EXPECT_EQ(warm.PendingCount(), 0u);
@@ -32008,6 +36174,23 @@ TEST(RenderPipelineDeclareTests, SceneWarmWarmsAMaskMaterialsPrepassHeadBeforeFi
             EXPECT_TRUE(PrepassDrawsMaskHead(*maskMaterial, *entry, bindings, prepassFormats,
                                              renderServices.GetFrontFace(), variants))
                 << "PrepassDrawsMaskHead must report ready before the first draw";
+
+            // The shared pipelines, at the raster state of DepthOnlyPassParamsRG: the cascades bias and clamp.
+            for (const DepthPassType passType : {DepthPassType::Prepass, DepthPassType::ShadowCascade})
+            {
+                const bool cascade = passType == DepthPassType::ShadowCascade;
+                const EntityDepthHead opaqueHead = ChooseEntityDepthHead(
+                    *opaqueMaterial, *entry, bindings, passType, kEntityDepthPassKeywords, /*cpuDrawStream=*/false);
+                ASSERT_TRUE(opaqueHead.Choice.UseSharedDepth);
+                const GraphicsPipelineId shared = variants.GetSharedDepthPipelineId(
+                    opaqueHead.DepthVertexFlags, entry->topology, Rendering::CullModeFlagBits::Back, cascade, cascade,
+                    renderServices.GetFrontFace());
+                const PipelineFormatKey formats =
+                    cascade ? *CameraPrepassFormatKey(TextureFormat::D32_FLOAT, 1u) : prepassFormats;
+                EXPECT_TRUE(device->TryGetWarmGraphicsPipeline(shared, formats).IsValid())
+                    << "the scene warm did not request the shared depth pipeline of the "
+                    << (cascade ? "cascades" : "prepass");
+            }
         }
 
         // First actual draw of the Mask entity: both prepass and world pass must hit the warmed pipelines
@@ -32770,6 +36953,271 @@ TEST(RenderPipelineDeclareTests, ColdServeOfAPendingPipelineLogsStillBuildingAnd
     }
 }
 
+// A colour draw whose variant still compiles is skipped with no device pipeline lookup: the variant cache
+// counts it as unserved (auto exposure reads the count). Once the variant draws, a frame adds nothing.
+TEST(RenderPipelineDeclareTests, AColourDrawWhoseVariantStillCompilesCountsAsUnservedUntilItDraws)
+{
+    namespace fs = std::filesystem;
+    auto* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    const fs::path adapterDir = GameEngine::TestPaths::StagedRenderingShadersDir();
+    if (!fs::exists(adapterDir / "Adapters"))
+        GTEST_SKIP() << "staged shader sources not found: " << adapterDir.string();
+    {
+        RenderServices rs;
+        ASSERT_TRUE(rs.Initialize(device));
+        const CameraId camId = rs.Views().AllocateCamera("UnservedCam");
+        const ViewId viewId = rs.Views().AllocateView("UnservedView", camId);
+        rs.Views().SetViewRenderLayerMask(viewId, GameEngine::Rendering::RenderLayerMask::Default());
+        Rendering::ViewClearConfig clear{};
+        clear.clearColor = true;
+        clear.clearDepth = true;
+        clear.clearDepthValue = 0.0f;
+        rs.Views().SetViewTargets(viewId, 0, 0, 0, clear);
+        Rendering::MaterialBuildContext mbc{};
+        mbc.AdapterShaderDir = adapterDir;
+        mbc.CacheRoot = fs::temp_directory_path() / "ge_unserved_variant_cache";
+        mbc.IncludeDirs = {adapterDir};
+        rs.Materials().SetMaterialBuildContext(mbc);
+
+        MaterialDocument doc{};
+        doc.materialName = "UnservedVariantProbe";
+        doc.lightingModel = "StandardPBR";
+        doc.surfaceShader = "Surfaces/standard_pbr.glsl";
+        const Material* material = rs.Materials().RegisterMaterialFromDocument(GUID::Generate(), doc);
+        ASSERT_NE(material, nullptr);
+        DrawCommand draw{};
+        draw.Material = material;
+        draw.Geometry.Mesh = RegisterTestTriangle(rs, /*retainCpuMesh=*/false);
+        draw.IndexCount = 3;
+
+        const PipelineVariantCache& variants = rs.Materials().Variants();
+        FramePools pools(device);
+        RenderGraph::RGFrame frame(device, &pools.Persistent, &pools.Transient, &pools.Ring);
+        uint64_t frameIndex = 0;
+        const uint64_t beforeFirstFrame = variants.GetUnservedColorServeCount();
+        const uint64_t lookupsBeforeFirstFrame = device->GetBuildingPipelineLookupCount();
+        RecordWorldFrame(*device, rs, frame, viewId, frameIndex++, &draw);
+        EXPECT_GT(variants.GetUnservedColorServeCount(), beforeFirstFrame)
+            << "the first frame skipped the draw while its variant compiles";
+        EXPECT_EQ(device->GetBuildingPipelineLookupCount(), lookupsBeforeFirstFrame)
+            << "the skipped draw looked up a device pipeline";
+
+        constexpr uint64_t kMaxFrames = 8;
+        bool drewWithoutSkip = false;
+        while (frameIndex < kMaxFrames && !drewWithoutSkip)
+        {
+            rs.Materials().FlushAsyncMaterialCompiles();
+            const uint64_t beforeFrame = variants.GetUnservedColorServeCount();
+            RecordWorldFrame(*device, rs, frame, viewId, frameIndex++, &draw);
+            drewWithoutSkip = variants.GetUnservedColorServeCount() == beforeFrame;
+        }
+        EXPECT_TRUE(drewWithoutSkip) << "every frame skipped the draw";
+        rs.Shutdown();
+    }
+}
+
+namespace
+{
+// One frame of the active pipeline for `viewId` with `submissions`, into MSAA targets of `samples` and a
+// single-sample resolve, as the Player's host imports them.
+void RecordShippedPipelineFrame(IDevice& device, RenderServices& rs, RenderGraph::RGFrame& frame, ViewId viewId,
+                                uint32_t samples, std::span<const WorldSubmissionRecord> submissions,
+                                uint64_t frameIndex)
+{
+    rs.BeginWorldDrawFrame();
+    rs.GetPerFrameWritePool().BeginFrame(static_cast<uint32_t>(frameIndex));
+    rs.SubmitWorldSubmissions(submissions);
+    rs.BuildWorldBatchKeys();
+    rs.Materials().FinalizeFrameBuffers();
+    if (rs.GetGPUScene()->IsDirty())
+        rs.GetGPUScene()->FlushGPUBuffers();
+    frame.BeginFrame(frameIndex);
+    TextureDesc colorDesc = ColorTargetDesc(samples);
+    colorDesc.format = static_cast<uint32_t>(TextureFormat::R16G16B16A16_FLOAT);
+    TextureDesc depthDesc = DepthTargetDesc(samples);
+    depthDesc.format = static_cast<uint32_t>(device.GetCapabilities().preferredDepthAndStencilFormat);
+    TextureDesc resolveDesc = colorDesc;
+    resolveDesc.sampleCount = 1;
+    const ViewTargetsRG viewTargets{viewId, frame.ImportPersistentTexture("FirstLive.Color", colorDesc),
+                                    frame.ImportPersistentTexture("FirstLive.Depth", depthDesc),
+                                    frame.ImportPersistentTexture("FirstLive.Resolve", resolveDesc)};
+    RenderServices::FrameGraphBuildParamsRG buildParams{};
+    buildParams.ViewTargets = std::span<const ViewTargetsRG>(&viewTargets, 1u);
+    rs.Spine().BuildFrameGraph(frame, buildParams);
+    frame.MarkOutput(viewTargets.Color);
+    frame.Execute();
+    device.WaitForIdle();
+    rs.Materials().FlushAsyncMaterialCompiles();
+}
+
+struct FirstLiveFramesCase
+{
+    const char* Name = "";
+    // The effects that each pass takes differently: the ambient occlusion only the world pass, the clouds only the
+    // glass, the height fog each pass. So no two passes draw with the same keywords.
+    bool TermsOfEachPass = false;
+    // The builds of a glass: one, and one without the clouds for a view that switches them off (WarmTwinsOfColorKey).
+    ptrdiff_t GlassBuilds = 1;
+};
+
+PostProcessSettings FirstLiveFramesSettings(const FirstLiveFramesCase& test)
+{
+    PostProcessSettings settings{};
+    if (!test.TermsOfEachPass)
+        return settings;
+    settings.AOIntensity = 1.0f;
+    settings.HeightFogIntensity = 1.0f;
+    settings.HeightFogDensity = 0.02f;
+    settings.CloudsRadius = 4000.0f;
+    settings.CloudsThickness = 1000.0f;
+    settings.CloudsDensityMultiplier = 1.0f;
+    return settings;
+}
+
+class FirstLiveFramesTest : public ::testing::TestWithParam<FirstLiveFramesCase>
+{
+};
+} // namespace
+
+// A paused view of the shipped default pipeline warms one entity of each material class until nothing builds.
+// Then its first live frames request no pipeline build, wait for none and look up none that still builds: for each
+// class the paused warm asked for the pipeline of the pass that draws it (world, transmissive, sorted
+// transparent), and for the prepass head of the Mask entity.
+TEST_P(FirstLiveFramesTest, BuildNoPipelineAfterAPausedWarm)
+{
+    namespace fs = std::filesystem;
+    auto* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    constexpr uint32_t kSamples = 4;
+    constexpr int kPausedFrameCap = 60;
+    constexpr int kQuietFrames = 3;
+    constexpr int kLiveFrames = 4;
+    device->GetMutablePipelineCache().ClearConcreteOnly();
+    RenderServices rs;
+    ASSERT_TRUE(rs.Initialize(device));
+    {
+        RenderPipelineNodeRegistry* registry = rs.Spine().GetPipelineNodeRegistry();
+        ASSERT_NE(registry, nullptr);
+        TerrainECS::RegisterTerrainPipelineNodes(*registry);
+        CBTTerrainECS::RegisterCBTPipelineNodes(*registry);
+        TerrainGrass::RegisterTerrainGrassPipelineNodes(*registry);
+        Ocean::RegisterOceanPipelineNodes(*registry);
+        const fs::path path = fs::path(GE_RENDERER_REPO_ROOT) / "Engine/Assets/RenderPipelines/ForwardPlus.rendergraph";
+        std::ifstream in(path, std::ios::binary);
+        const Vector<uint8> bytes{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+        RenderPipelineAsset asset(GUID::Null(), path);
+        ASSERT_TRUE(asset.LoadFromData(bytes));
+        RenderPipelineCompiler compiler;
+        RenderPipelineBlueprint blueprint = compiler.Compile(asset, *registry);
+        ASSERT_FALSE(blueprint.HasErrors());
+        rs.Spine().SetActiveRenderPipelineBlueprint(std::move(blueprint));
+
+        const ViewId viewId = SetupSceneWarmTestView(rs, GameEngine::TestPaths::StagedRenderingShadersDir(),
+                                                     fs::temp_directory_path() / "ge_first_live_frames",
+                                                     "FirstLiveFrames");
+        rs.Views().SetViewPostProcessOverride(viewId, FirstLiveFramesSettings(GetParam()));
+        const MeshGPUHandle mesh = RegisterTestTriangleWithTangentAndColor(rs);
+        const MeshGPUEntry* entry = rs.GetMeshGPURegistry().Find(mesh);
+        ASSERT_NE(entry, nullptr);
+        std::vector<GUID> guids;
+        std::vector<WorldSubmissionRecord> submissions;
+        struct MaterialClass
+        {
+            const char* Name;
+            MaterialAlphaMode AlphaMode;
+            bool Transmissive;
+        };
+        constexpr std::array<MaterialClass, 4> kClasses{{{"FirstLiveOpaque", MaterialAlphaMode::Opaque, false},
+                                                         {"FirstLiveMask", MaterialAlphaMode::Mask, false},
+                                                         {"FirstLiveGlass", MaterialAlphaMode::Opaque, true},
+                                                         {"FirstLiveBlend", MaterialAlphaMode::Blend, false}}};
+        for (const MaterialClass& materialClass : kClasses)
+        {
+            MaterialDocument doc{};
+            doc.materialName = materialClass.Name;
+            doc.lightingModel = "StandardPBR";
+            doc.surfaceShader = "Surfaces/standard_pbr.glsl";
+            doc.alphaMode = materialClass.AlphaMode;
+            doc.properties["enableTransmission"] = materialClass.Transmissive;
+            const GUID guid = GUID::Generate();
+            Material* material = rs.Materials().RegisterMaterialFromDocument(guid, doc);
+            ASSERT_NE(material, nullptr);
+            guids.push_back(guid);
+            GPUInstance instance{};
+            instance.transform = Mathematics::Matrix4x4::Identity();
+            instance.prevTransform = Mathematics::Matrix4x4::Identity();
+            instance.normalMatrixCol0 = Mathematics::Vector3(1.0f, 0.0f, 0.0f);
+            instance.normalMatrixCol1 = Mathematics::Vector4(0.0f, 1.0f, 0.0f, 0.0f);
+            instance.normalMatrixCol2 = Mathematics::Vector4(0.0f, 0.0f, 1.0f, 0.0f);
+            instance.renderLayerMask = 1u;
+            instance.meshIndex = entry->gpuMeshIndex;
+            instance.materialIndex = material->GetGpuSceneMaterialIndex();
+            instance.flags =
+                DepthClassInstanceFlagBits(rs.Materials().GetMaterialDepthClass(material->GetGpuSceneMaterialIndex())) |
+                (PackWorldKey16(1u) << 16);
+            instance.boundingRadius = 2.0f;
+            const uint32_t instanceIndex = rs.GetGPUScene()->AddInstance(instance);
+            submissions.push_back(
+                WorldSubmissionRecord{viewId, mesh, material, instanceIndex, RenderLayerMask::Default(), 0u});
+        }
+
+        FramePools pools(device);
+        RenderGraph::RGFrame frame(device, &pools.Persistent, &pools.Transient, &pools.Ring);
+        GameEngine::Testing::ScopedPipelineFrame registration(rs.Spine(), frame);
+        GameEngine::Testing::HeldPipelineBuilds held(*device,
+                                                     GameEngine::Testing::HeldPipelineBuilds::BlockingBuilds::RunAndCount);
+        uint64_t frameIndex = 1;
+        SceneDrawWarm& warm = rs.Materials().SceneWarm();
+        PipelineVariantCache& variants = rs.Materials().Variants();
+        rs.Views().SetViewWorldPaused(viewId, true);
+        for (const GUID& guid : guids)
+            warm.Note(mesh, guid);
+        int quiet = 0;
+        for (int paused = 0; paused < kPausedFrameCap && quiet < kQuietFrames; ++paused)
+        {
+            RecordShippedPipelineFrame(*device, rs, frame, viewId, kSamples, submissions, frameIndex++);
+            const size_t ran = held.RunAll();
+            const bool idle = ran == 0 && warm.PendingCount() == 0 && variants.PendingVariantCompileCount() == 0 &&
+                              !variants.HasAnyPipelineBuildsInFlight();
+            quiet = idle ? quiet + 1 : 0;
+        }
+        ASSERT_EQ(quiet, kQuietFrames) << "the paused warm did not settle in " << kPausedFrameCap << " frames";
+
+        rs.Views().SetViewWorldPaused(viewId, false);
+        const uint64_t lookupsBeforeLive = device->GetBuildingPipelineLookupCount();
+        const uint64_t unservedBeforeLive = variants.GetUnservedColorServeCount();
+        const std::vector<std::string> pausedBuilds = held.TakeDispatchedNames();
+        for (const MaterialClass& materialClass : kClasses)
+            EXPECT_TRUE(!materialClass.Transmissive ||
+                        std::ranges::count(pausedBuilds, materialClass.Name) == GetParam().GlassBuilds)
+                << materialClass.Name << " is drawn by one pass, so its pipelines are " << GetParam().GlassBuilds
+                << ": " << ::testing::PrintToString(pausedBuilds);
+        for (int live = 0; live < kLiveFrames; ++live)
+        {
+            RecordShippedPipelineFrame(*device, rs, frame, viewId, kSamples, submissions, frameIndex++);
+            held.RunAll();
+        }
+        const std::vector<std::string> lateBuilds = held.TakeDispatchedNames();
+        EXPECT_TRUE(lateBuilds.empty()) << "live frames built pipelines that the paused warm did not ask for: "
+                                        << ::testing::PrintToString(lateBuilds);
+        EXPECT_EQ(device->GetBuildingPipelineLookupCount(), lookupsBeforeLive)
+            << "a live frame looked up a pipeline that still builds";
+        EXPECT_EQ(variants.GetUnservedColorServeCount(), unservedBeforeLive) << "a live frame skipped a draw";
+    }
+    device->WaitForIdle();
+    rs.Shutdown();
+}
+
+INSTANTIATE_TEST_SUITE_P(RenderPipelineDeclareTests, FirstLiveFramesTest,
+                         ::testing::Values(FirstLiveFramesCase{.Name = "NoEffect"},
+                                           FirstLiveFramesCase{
+                                               .Name = "TermsOfEachPass", .TermsOfEachPass = true, .GlassBuilds = 2}),
+                         [](const ::testing::TestParamInfo<FirstLiveFramesCase>& info)
+                         { return std::string(info.param.Name); });
+
 // A cascade (re)allocation clears its probe state with a compute pass recorded
 // before the views. The resolve reads both cascades' buffers, and only a
 // declared read orders it after each clear: without one the resolve could read the uncleared
@@ -33198,6 +37646,181 @@ TEST(RenderPipelineDeclareTests, WorldPassDeclaresDdgiGatherReads)
     device->Shutdown();
 }
 
+namespace
+{
+// Shuts the render services down on every way out, after the objects declared below it.
+struct ScopedRenderServicesShutdown
+{
+    RenderServices& Services;
+    bool Active = false;
+    ~ScopedRenderServicesShutdown()
+    {
+        if (Active)
+            Services.Shutdown();
+    }
+};
+
+constexpr std::array<const char*, 3> kDdgiResolveNames = {Names::View::DDGIResolveRough,
+                                                          Names::View::DDGIResolveGlossy,
+                                                          Names::View::DDGIResolveIrradiance};
+} // namespace
+
+namespace
+{
+// What the world pass of a DDGI view declared in one frame.
+struct DdgiWorldPassFrame
+{
+    bool ResolveOn = false;  // the volume block says that the resolve is on
+    bool DdgiKeyword = false; // the world pass has the DDGI keyword
+    uint32_t ResolveReads = 0; // the resolve targets of the view that the world pass reads
+    bool PausedDdgiKeyword = false; // a paused frame after it records the DDGI keyword for the view
+};
+
+// One frame of the WorldRender node for a view at `samples` with a converged DDGI volume, in a pipeline
+// with no DepthResolve node. Another view's resolve loaded the resolve kernels, so the flag is on.
+void DeclareDdgiWorldPassFrame(IDevice& device, uint32_t samples, DdgiWorldPassFrame& out)
+{
+    RenderServices rs;
+    ScopedRenderServicesShutdown shutdownServices{rs};
+    ASSERT_TRUE(rs.Initialize(&device));
+    shutdownServices.Active = true;
+
+    const CameraId cameraId = rs.Views().AllocateCamera("DdgiNoResolveCam");
+    const ViewId viewId = rs.Views().AllocateView("DdgiNoResolveView", cameraId);
+    rs.Views().SetViewRenderLayerMask(viewId, GameEngine::Rendering::RenderLayerMask::Default());
+    Rendering::ViewClearConfig clear{};
+    clear.clearColor = true;
+    clear.clearDepth = true;
+    clear.clearDepthValue = ReverseZ::kClearFar;
+    rs.Views().SetViewTargets(viewId, 0, 0, 0, clear);
+    ASSERT_TRUE(rs.EnsureFeature<ImageBasedLightingFeature>().Initialize(&device));
+    auto* sceneAcceleration = rs.EnsureSceneAccelerationStructureService();
+    ASSERT_NE(sceneAcceleration, nullptr);
+    auto& ddgi = rs.EnsureFeature<DDGIProbeFeature>();
+    ASSERT_TRUE(ddgi.Initialize(&device, sceneAcceleration, rs.GetGPUScene(), &rs.GetMeshGPURegistry(),
+                                &rs.Materials()));
+    DDGIVolumeDesc volume{};
+    volume.Enabled = true;
+    volume.EnableGlossy = true;
+    ddgi.SetActiveVolume(volume);
+    rs.Views().SetViewWorldId(viewId, volume.WorldId);
+
+    RenderPipelineBlueprint blueprint;
+    blueprint.pipelineName = "DdgiNoResolve";
+    RenderPipelineBlueprint::Pass probes;
+    probes.id = "DDGIGen";
+    probes.type = "DDGIGen";
+    probes.passJson = R"({"id":"DDGIGen","type":"DDGIGen"})";
+    blueprint.passes.push_back(probes);
+    RenderPipelineBlueprint::Pass viewParams;
+    viewParams.id = "ViewParams";
+    viewParams.type = "ViewParamsUpload";
+    viewParams.perView = true;
+    viewParams.passJson = R"({"id":"ViewParams","type":"ViewParamsUpload"})";
+    blueprint.passes.push_back(viewParams);
+    RenderPipelineBlueprint::Pass world;
+    world.id = "World";
+    world.type = "WorldRender";
+    world.perView = true;
+    world.passJson = R"({"id":"World","type":"WorldRender","keywords":["IBL"]})";
+    blueprint.passes.push_back(world);
+    blueprint.outputs.push_back({"FinalColor", "View.Resolve"});
+    RenderPipelineNodeRegistry registry;
+    Nodes::RegisterEngineNodeTypes(registry);
+    RenderPipelineInstance instance(rs, registry);
+    instance.SetBlueprint(blueprint);
+
+    FramePools pools(&device);
+    RenderGraph::RGFrame frame(&device, &pools.Persistent, &pools.Transient, &pools.Ring);
+    frame.BeginFrame(0);
+    sceneAcceleration->BeginFrame();
+    // A one-sample view elsewhere declares its resolve and loads the kernels.
+    auto params = frame.AllocUpload<ViewParamsUBO>();
+    ASSERT_TRUE(params.Valid());
+    *params.Ptr = {};
+    RenderGraph::RGTexture rough, glossy, irradiance, normal;
+    const RenderGraph::RGTexture otherDepth = frame.ImportPersistentTexture("DdgiNoResolve.OtherDepth",
+                                                                            DepthTargetDesc());
+    (void)ddgi.DeclareGlossyResolveForView(frame, rs, params.Buffer, params.Offset, sizeof(ViewParamsUBO), otherDepth,
+                                           64, 64, 99u, 1.0f, "DdgiNoResolve.OtherResolve", rough, glossy, irradiance,
+                                           normal);
+    out.ResolveOn = ddgi.GlossyResolveConsumeActive();
+
+    const RenderGraph::RGTexture color = frame.ImportPersistentTexture("DdgiNoResolve.Color", ColorTargetDesc(samples));
+    const RenderGraph::RGTexture depth = frame.ImportPersistentTexture("DdgiNoResolve.Depth", DepthTargetDesc(samples));
+    const RenderGraph::RGTexture resolve = samples > 1u
+                                               ? frame.ImportPersistentTexture("DdgiNoResolve.Resolve", ColorTargetDesc())
+                                               : RenderGraph::RGTexture{};
+    rs.BeginWorldDrawFrame();
+    rs.BuildWorldBatchKeys();
+    const std::vector<ViewTargetsRG> targets = {ViewTargetsRG{viewId, color, depth, resolve}};
+    const std::vector<Rendering::ViewDesc> views(rs.Views().GetViews().begin(), rs.Views().GetViews().end());
+    instance.Declare(frame, targets, views);
+
+    const std::optional<Rendering::MaterialKeyword> keywords = rs.GetWorldPassKeywords(viewId);
+    out.DdgiKeyword = keywords && Rendering::HasKeyword(*keywords, Rendering::MaterialKeyword::DDGI);
+    const RenderGraph::RGGraph& graph = frame.Graph();
+    const RenderGraph::RGPassId worldPass = RGQuery::FindDeclared(
+        graph,
+        RGQuery::Exact{"RenderEntities[DdgiNoResolveView#" + std::to_string(static_cast<uint32_t>(viewId)) + "]"});
+    ASSERT_NE(worldPass, RenderGraph::kInvalidId) << "the world pass did not declare";
+    const auto* frameResources = instance.FrameResourcesFor(&frame);
+    ASSERT_NE(frameResources, nullptr);
+    for (const char* name : kDdgiResolveNames)
+    {
+        const auto it = frameResources->Textures.find({viewId, name});
+        if (it != frameResources->Textures.end() && it->second.IsValid() &&
+            RGQuery::ReadsSampled(graph, worldPass, it->second.Id))
+            ++out.ResolveReads;
+    }
+
+    // A paused frame of the view that drew records the keywords that the scene warms read.
+    rs.Views().SetViewWorldPaused(viewId, true);
+    frame.BeginFrame(1);
+    sceneAcceleration->BeginFrame();
+    rs.BeginWorldDrawFrame();
+    const RenderGraph::RGTexture pausedColor =
+        frame.ImportPersistentTexture("DdgiNoResolve.Color", ColorTargetDesc(samples));
+    const RenderGraph::RGTexture pausedDepth =
+        frame.ImportPersistentTexture("DdgiNoResolve.Depth", DepthTargetDesc(samples));
+    const RenderGraph::RGTexture pausedResolve =
+        samples > 1u ? frame.ImportPersistentTexture("DdgiNoResolve.Resolve", ColorTargetDesc())
+                     : RenderGraph::RGTexture{};
+    const std::vector<ViewTargetsRG> pausedTargets = {ViewTargetsRG{viewId, pausedColor, pausedDepth, pausedResolve}};
+    const std::vector<Rendering::ViewDesc> pausedViews(rs.Views().GetViews().begin(), rs.Views().GetViews().end());
+    instance.Declare(frame, pausedTargets, pausedViews);
+    const std::optional<Rendering::MaterialKeyword> paused = rs.Views().GetViewDeclaredWorldPassKeywords(viewId);
+    ASSERT_TRUE(paused.has_value()) << "the paused frame recorded no keywords";
+    out.PausedDdgiKeyword = Rendering::HasKeyword(*paused, Rendering::MaterialKeyword::DDGI);
+}
+} // namespace
+
+// A world pass without the DDGI resolve of its view has no DDGI keyword: the volume block says that the resolve
+// is on, so such a pass reads black probe light. A multisampled view with no DepthResolve node has no resolve,
+// and a paused frame keeps the answer of the view's last world pass.
+TEST(RenderPipelineDeclareTests, AWorldPassWithoutTheDdgiResolveDoesNotTakeTheDdgiKeyword)
+{
+    auto device = CreateRayQueryDevice();
+    if (!device)
+        GTEST_SKIP() << "No device with ray query and an acceleration-structure backend";
+    DdgiWorldPassFrame oneSample;
+    ASSERT_NO_FATAL_FAILURE(DeclareDdgiWorldPassFrame(*device, 1u, oneSample));
+    ASSERT_TRUE(oneSample.ResolveOn) << "the volume block does not say that the resolve is on";
+    ASSERT_TRUE(oneSample.DdgiKeyword) << "the one-sample view does not take the DDGI keyword";
+    EXPECT_EQ(oneSample.ResolveReads, 3u) << "the one-sample world pass does not read its resolve";
+    EXPECT_TRUE(oneSample.PausedDdgiKeyword) << "a paused frame drops the DDGI keyword of the one-sample view";
+
+    DdgiWorldPassFrame multisampled;
+    ASSERT_NO_FATAL_FAILURE(DeclareDdgiWorldPassFrame(*device, 4u, multisampled));
+    ASSERT_TRUE(multisampled.ResolveOn) << "the volume block does not say that the resolve is on";
+    EXPECT_EQ(multisampled.ResolveReads, 0u) << "the multisampled view declared a resolve";
+    EXPECT_FALSE(multisampled.DdgiKeyword)
+        << "the multisampled world pass has the DDGI keyword with no resolve, so it reads black probe light";
+    EXPECT_FALSE(multisampled.PausedDdgiKeyword)
+        << "a paused frame gives the DDGI keyword back to a view whose world pass dropped it";
+    device->Shutdown();
+}
+
 // The default pipeline's DDGI node swept the registry every frame even with no
 // DDGI volume, so every static mesh held BLAS storage that nothing ever built.
 // The pool now sweeps only while a consumer holds a channel.
@@ -33357,17 +37980,21 @@ TEST(RenderPipelineDeclareTests, SceneAsPendingBuildIsClaimedOncePerFrame)
             RegisterTestTriangle(rs, false);
             scene.BeginFrame();
 
+            std::vector<SceneAccelerationStructureService::PendingBlasBuild> builds;
             std::shared_ptr<SceneAccelerationStructureService::BuildConfirmToken> first;
             std::shared_ptr<SceneAccelerationStructureService::BuildConfirmToken> second;
-            EXPECT_EQ(scene.CollectPendingBuilds(first).size(), 1u);
-            EXPECT_TRUE(scene.CollectPendingBuilds(second).empty())
+            scene.CollectPendingBuilds(builds, first);
+            EXPECT_EQ(builds.size(), 1u);
+            scene.CollectPendingBuilds(builds, second);
+            EXPECT_TRUE(builds.empty())
                 << "the second consumer claimed a build the first already records";
             EXPECT_EQ(second, nullptr);
 
             // An unconfirmed build is offered again on the next frame.
             scene.BeginFrame();
             std::shared_ptr<SceneAccelerationStructureService::BuildConfirmToken> retry;
-            EXPECT_EQ(scene.CollectPendingBuilds(retry).size(), 1u);
+            scene.CollectPendingBuilds(builds, retry);
+            EXPECT_EQ(builds.size(), 1u);
             ASSERT_NE(retry, nullptr);
             retry->MarkExecuted();
             scene.BeginFrame();
@@ -33405,8 +38032,10 @@ TEST(RenderPipelineDeclareTests, SceneAsForgetsItsBlasMapOnADeviceRebuild)
             const TlasSlotHandle channel = scene.AcquireTlasChannel("Test.Rebuild");
             RegisterTestTriangle(rs, true);
             scene.BeginFrame();
+            std::vector<SceneAccelerationStructureService::PendingBlasBuild> builds;
             std::shared_ptr<SceneAccelerationStructureService::BuildConfirmToken> token;
-            ASSERT_EQ(scene.CollectPendingBuilds(token).size(), 1u);
+            scene.CollectPendingBuilds(builds, token);
+            ASSERT_EQ(builds.size(), 1u);
             token->MarkExecuted();
             scene.BeginFrame();
             ASSERT_EQ(scene.GetBlasCount(), 1u);
@@ -33417,7 +38046,8 @@ TEST(RenderPipelineDeclareTests, SceneAsForgetsItsBlasMapOnADeviceRebuild)
             EXPECT_EQ(scene.GetBlasCount(), 0u) << "the pool kept BLAS handles from the lost device";
             scene.BeginFrame();
             std::shared_ptr<SceneAccelerationStructureService::BuildConfirmToken> rebuild;
-            EXPECT_EQ(scene.CollectPendingBuilds(rebuild).size(), 1u) << "the cold rebuild was not offered";
+            scene.CollectPendingBuilds(builds, rebuild);
+            EXPECT_EQ(builds.size(), 1u) << "the cold rebuild was not offered";
 
             scene.ReleaseTlasChannel(channel);
         }
@@ -33516,7 +38146,7 @@ RayTracedShadowFrame ExecuteRayTracedShadowFrame(IDevice& device, SceneAccelerat
     service.Schedule(frame, 1);
     RenderGraph::RGTexture mask{};
     RenderGraph::RGResourceId mapId{};
-    if (service.CanDeclareMaskPass())
+    if (service.CanDeclareMaskPass(frame))
     {
         const auto depth = frame.CreateTexture("RTShadow.Rebuild.Depth", DepthTargetDesc());
         frame.AddPass(
@@ -33553,7 +38183,8 @@ RayTracedShadowFrame ExecuteRayTracedShadowFrame(IDevice& device, SceneAccelerat
             map.SamplesV = 8.0f;
         }
         mask = service.DeclareMaskPass(frame, 1, depth, camera, lightTowardLight, 100.0f, 0.1f, 0.5f, false,
-                                       Components::RayTracedShadowQuality::Performance, terrain ? &map : nullptr);
+                                       Components::RayTracedShadowQuality::Performance, Rendering::ViewDesc{},
+                                       terrain ? &map : nullptr);
         if (mask.IsValid())
             frame.MarkOutput(mask);
         mapId = map.Map.IsValid() ? map.Map.Id : mapId;
@@ -33748,30 +38379,43 @@ struct GrassRootsRead
 {
     bool Requested = false;
     size_t Lines = 0;
+    std::string RootLog;
 };
 
-// Reads `blades` from a host-written instance buffer through `roots` over two graph frames: the first frame
-// asks for the copy and the second logs the roots once they landed.
+BufferHandle GrassRootUpload(IDevice& device, const char* name, const void* data, size_t size)
+{
+    const BufferHandle buffer = device.CreateUploadBuffer(size, name);
+    if (!buffer.IsValid())
+        return {};
+    void* mapped = device.MapBuffer(buffer);
+    if (!mapped)
+    {
+        device.DestroyBuffer(buffer);
+        return {};
+    }
+    std::memcpy(mapped, data, size);
+    device.UnmapBuffer(buffer);
+    return buffer;
+}
+
+// The first graph frame copies the sample. The second logs it.
 GrassRootsRead ReadGrassRoots(TerrainFixture& f, TerrainGrass::TerrainGrassRootsReadback& roots,
-                              const TerrainGrass::GrassBladeInstanceGPU (&blades)[3], uint64_t firstGraphFrame)
+                              const TerrainGrass::GrassBladeInstanceGPU (&blades)[3], uint64_t firstGraphFrame,
+                              uint32 nearCount = 3u)
 {
     GrassRootsRead out;
-    BufferDesc desc{};
-    desc.size = sizeof(blades);
-    desc.usage = static_cast<uint32>(BufferUsage::TransferSrc);
-    desc.memoryUsage = BufferMemoryUsage::Upload;
-    desc.debugName = "GrassRootsRebuild.Instances";
-    const BufferHandle instances = f.Device->CreateBuffer(desc);
+    const auto instances = GrassRootUpload(*f.Device, "GrassRootsRebuild.Instances", blades, sizeof(blades));
     if (!instances.IsValid())
         return out;
-    void* mapped = f.Device->MapBuffer(instances);
-    if (!mapped)
+    TerrainGrass::GrassIndirectBlockGPU args{};
+    args.Draws[0].InstanceCount = nearCount;
+    args.Draws[1].InstanceCount = 3u - nearCount;
+    const auto draws = GrassRootUpload(*f.Device, "GrassRootsRebuild.Draws", &args, sizeof(args));
+    if (!draws.IsValid())
     {
         f.Device->DestroyBuffer(instances);
         return out;
     }
-    std::memcpy(mapped, blades, sizeof(blades));
-    f.Device->UnmapBuffer(instances);
 
     std::vector<std::string> lines;
     {
@@ -33783,7 +38427,8 @@ GrassRootsRead ReadGrassRoots(TerrainFixture& f, TerrainGrass::TerrainGrassRoots
             frame.BeginFrame(firstGraphFrame + i);
             const RenderGraph::RGBuffer instancesRG =
                 frame.ImportExternalBuffer("GrassRootsRebuild.Instances", instances);
-            roots.Tick(frame, f.Device, instancesRG, 1u, 3u);
+            const auto argsRG = frame.ImportExternalBuffer("GrassRootsRebuild.Draws", draws);
+            roots.Tick(frame, f.Device, instancesRG, argsRG, 1u);
             const RenderGraph::RGGraph& graph = frame.Graph();
             for (RenderGraph::RGPassId p = 0; i == 0u && p < graph.PassCount(); ++p)
                 out.Requested |= std::string_view(graph.PassName(p)) == "RGReadback.TerrainGrass.Roots";
@@ -33793,16 +38438,46 @@ GrassRootsRead ReadGrassRoots(TerrainFixture& f, TerrainGrass::TerrainGrassRoots
         }
         Logger::Log::Flush();
     }
+    f.Device->DestroyBuffer(draws);
     f.Device->DestroyBuffer(instances);
-    out.Lines = static_cast<size_t>(std::count_if(lines.begin(), lines.end(), [](const std::string& line)
-                                                  { return line.find("TerrainGrass.Roots view=") != std::string::npos; }));
+    for (const auto& line : lines)
+    {
+        if (line.find("TerrainGrass.Roots view=") == std::string::npos)
+            continue;
+        ++out.Lines;
+        out.RootLog += line;
+    }
     return out;
 }
 } // namespace
 
-// GE_TERRAIN_GRASS_DEBUG's roots readback keeps one ticket in flight. A device rebuild consumes that ticket
-// for good, so the readback must drop it and read again on the new device, and the first read there prints
-// although the roots did not move. The node reads the switch once per process, so this drives the readback.
+TEST(RenderPipelineDeclareTests, GrassRootsReadbackOnlyReportsLiveSlotsInTheNearDraw)
+{
+    TerrainFixture f;
+    if (!f.Up(TerrainFixtureDevice::Own))
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        auto& grass = f.Rs->EnsureFeature<TerrainGrass::TerrainGrassRenderFeature>();
+        TerrainGrass::GrassBladeInstanceGPU blades[3]{};
+        // The first slot is rejected. The third still holds a live blade from a longer near draw.
+        blades[0].RootY = -999.0f;
+        blades[1].BladeHeight = 0.5f;
+        blades[1].BladeWidth = 0.02f;
+        blades[2] = blades[1];
+        blades[1].RootY = 13.0f;
+        blades[2].RootY = -888.0f;
+        const auto sample = ReadGrassRoots(f, grass.RootsReadback(), blades, 0u, 2u);
+        EXPECT_TRUE(sample.Requested);
+        EXPECT_EQ(sample.Lines, 1u);
+        EXPECT_NE(sample.RootLog.find("i1=(0,0,13)"), std::string::npos);
+        EXPECT_EQ(sample.RootLog.find("-999"), std::string::npos);
+        EXPECT_EQ(sample.RootLog.find("-888"), std::string::npos);
+    }
+    f.Down();
+}
+
+// A device rebuild consumes both tickets. The first sample on the new device
+// must print even when the roots have not moved.
 TEST(RenderPipelineDeclareTests, GrassRootsReadbackReadsAgainAfterADeviceRebuild)
 {
     const ScopedForcedDeviceLoss loss;
@@ -33818,6 +38493,8 @@ TEST(RenderPipelineDeclareTests, GrassRootsReadbackReadsAgainAfterADeviceRebuild
             blades[i].WorldZ = 2.0f * static_cast<float>(i);
             blades[i].RootY = 0.75f;
         }
+        blades[0].BladeHeight = 0.5f;
+        blades[0].BladeWidth = 0.02f;
         // EXPECT (not ASSERT) from here: an early return would skip f.Down().
         const GrassRootsRead before = ReadGrassRoots(f, grass.RootsReadback(), blades, 0u);
         EXPECT_TRUE(before.Requested) << "the readback asks for the roots";
@@ -33830,6 +38507,117 @@ TEST(RenderPipelineDeclareTests, GrassRootsReadbackReadsAgainAfterADeviceRebuild
         EXPECT_EQ(after.Lines, 1u) << "the first read on the new device prints the same roots";
     }
     f.Down();
+}
+
+// An in-place device rebuild frees every device object the grass keeps across frames. The feature sweep must leave
+// each handle empty and reset each placement slot whole, as EnsurePlacementBuffers does. The frames after it, the
+// slot that placed before the loss among them, must make everything again on the new device and place.
+TEST(RenderPipelineDeclareTests, GrassPlacesAgainOnLiveHandlesAfterADeviceRebuild)
+{
+    // Its own device: the device reads the forced loss when it is created, and the loss rebuilds it.
+    const ScopedForcedDeviceLoss loss;
+    TerrainFixture f;
+    if (!f.Up(TerrainFixtureDevice::Own))
+        GTEST_SKIP() << "No Vulkan device available";
+    struct Down
+    {
+        TerrainFixture& Fixture;
+        ~Down() { Fixture.Down(); }
+    } down{f};
+    using Access = TerrainGrass::TerrainGrassRenderFeatureTestAccess;
+    auto& terrain = f.Rs->EnsureFeature<TerrainECS::TerrainRenderFeature>();
+    ASSERT_TRUE(terrain.Initialize(f.Device));
+    LookDownAtFlatGrassCentre(f);
+    const ViewId view = f.AddView("GrassRebuildView", 1u);
+    ASSERT_TRUE(f.Registry.Register(
+        "TerrainGrass", [] { return std::make_unique<TerrainGrass::TerrainGrassRenderNode>(); }, true));
+    ASSERT_TRUE(f.Registry.Register("WorldRender", [] { return std::make_unique<Nodes::WorldRenderNode>(); }, true));
+    RenderPipelineInstance instance(*f.Rs, f.Registry);
+    instance.SetBlueprint(GrassAndWorldBlueprint("GrassRebuildTest"));
+
+    // These frames neither begin nor present, so the armed loss waits and every frame runs on one frame slot: the
+    // slot places, then is visited again with the same inputs, so the last visit elides its placement.
+    uint32 graphFrame = 0;
+    uint32 slot = 0;
+    bool lastPlaced = true;
+    {
+        FramePools pools(f.Device);
+        RenderGraph::RGFrame frame(f.Device, &pools.Persistent, &pools.Transient, &pools.Ring);
+        for (uint32 i = 0; i < 2u * IDevice::kMaxSupportedFramesInFlight + 1u; ++i)
+            lastPlaced = RunFlatGrassViewFrame(f, terrain, instance, frame, view, graphFrame, slot);
+    }
+    const uint32 placedSlot = slot;
+    const auto* grass = f.Rs->GetFeature<TerrainGrass::TerrainGrassRenderFeature>();
+    ASSERT_NE(grass, nullptr);
+    EXPECT_FALSE(lastPlaced) << "control: the last frame repeats a settled visit, so its placement is elided";
+    EXPECT_GT(Access::SlotsRememberingAPlacement(*grass, view), 0u) << "control: the slots remember their placement";
+    size_t heldBefore = 0;
+    for (const Access::HeldObject& object : Access::HeldDeviceObjects(*grass, *f.Device))
+    {
+        heldBefore += object.Held ? 1u : 0u;
+        EXPECT_TRUE(!object.IsPipeline || !object.Held || object.PipelineAlive)
+            << "control: before the loss the device reports the grass's " << object.Name << " freed";
+    }
+    EXPECT_GT(heldBefore, 0u) << "control: the grass holds device objects before the loss";
+    ASSERT_EQ(f.Device->GetDeviceRebuildGeneration(), 0u) << "the loss fired before the grass settled";
+
+    ASSERT_TRUE(RunUntilDeviceRebuilt(*f.Device)) << "injected loss should rebuild the device in place";
+
+    // Before the first frame on the new device: the rebuild freed every object the grass held, so the grass holds
+    // no handle, and no slot remembers what it seeded or what its gate compared.
+    bool holdsFreedObject = false;
+    for (const Access::HeldObject& object : Access::HeldDeviceObjects(*grass, *f.Device))
+    {
+        EXPECT_FALSE(object.Held) << "the rebuild left the grass holding a freed " << object.Name;
+        holdsFreedObject |= object.Held;
+    }
+    EXPECT_EQ(Access::SlotsRememberingAPlacement(*grass, view), 0u)
+        << "a placement slot kept its seeded constants or its gate record over the rebuild";
+    // A frame would bind the freed objects; the failures above say which.
+    if (holdsFreedObject)
+        return;
+
+    // Each frame begins and presents, as the frame orchestrator's frames do, so the frame slots cycle and the slot
+    // that placed before the loss comes round. A frame-slotted buffer takes host writes only after BeginFrame.
+    std::vector<std::string> errors;
+    std::array<bool, IDevice::kMaxSupportedFramesInFlight> visited{};
+    {
+        FramePools pools(f.Device);
+        RenderGraph::RGFrame frame(f.Device, &pools.Persistent, &pools.Transient, &pools.Ring);
+        GameEngine::TestLog::ScopedEngineLogCapture capture(&errors, Logger::LogLevel::Error);
+        Logger::Log::Error(kRebuildCaptureSentinel);
+        for (uint32 i = 0; i < IDevice::kMaxSupportedFramesInFlight + 1u; ++i)
+        {
+            ASSERT_TRUE(f.Device->BeginFrame()) << "the rebuilt device begins frame " << i;
+            const bool placed = RunFlatGrassViewFrame(f, terrain, instance, frame, view, graphFrame, slot);
+            f.Device->Present();
+            ASSERT_LT(slot, visited.size());
+            // Nothing a slot placed before the rebuild survived it, so its first visit after it places.
+            if (!visited[slot])
+                EXPECT_TRUE(placed) << "the first visit of slot " << slot << " after the rebuild elided its placement";
+            visited[slot] = true;
+        }
+        Logger::Log::Flush();
+    }
+    EXPECT_TRUE(visited[placedSlot]) << "control: the frames after the rebuild visit slot " << placedSlot
+                                     << ", the slot that placed before the loss";
+    ExpectNoDroppedDescriptorWrites(errors);
+    for (const std::string& line : errors)
+        EXPECT_EQ(line.find("no compute pipeline bound"), std::string::npos) << line;
+
+    for (const Access::HeldObject& object : Access::HeldDeviceObjects(*grass, *f.Device))
+    {
+        if (object.Slot == Access::kNoSlot || visited[object.Slot])
+            EXPECT_TRUE(object.Held && (!object.IsPipeline || object.PipelineAlive))
+                << "after the rebuild the grass has no live " << object.Name;
+        else
+            EXPECT_FALSE(object.Held) << "after the rebuild the grass holds a freed " << object.Name;
+    }
+    for (uint32 s = 0; s < visited.size(); ++s)
+    {
+        if (visited[s])
+            EXPECT_TRUE(Access::SlotIsSeeded(*grass, view, s)) << "slot " << s << " did not seed its indirect constants";
+    }
 }
 
 namespace
@@ -34156,6 +38944,93 @@ TEST(RenderPipelineDeclareTests, DefaultSizeTiledTerrainExtractionUploadsTheReso
     ExpectTheResolvedGrassRootColorIsUploaded(authored);
 }
 
+TEST(RenderPipelineDeclareTests, RemovingTheGlobalVolumeLeavesTheGrassResponseInStillAir)
+{
+    TerrainFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        auto& terrain = f.Rs->EnsureFeature<TerrainECS::TerrainRenderFeature>();
+        ASSERT_TRUE(terrain.Initialize(f.Device));
+        ECS::World world(nullptr);
+        auto entity = world.Create();
+        entity.Set(Components::WorldTransform{});
+        Components::Terrain authored{};
+        authored.SizeX = authored.SizeZ = 64.0f;
+        authored.SamplesPerMeter = 1.0f;
+        entity.Set(authored);
+        Components::TerrainGrass grass{};
+        grass.WindStrength = 0.28f;
+        entity.Set(grass);
+        Components::WindVolume scene{};
+        scene.IsGlobal = true;
+        scene.DirectionX = 0.0f;
+        scene.DirectionZ = 1.0f;
+        scene.Speed = 4.0f;
+        scene.GustScale = 40.0f;
+        scene.GustSeed = 7.0f;
+        world.ProcessCommands();
+        WindECS::SceneWindSystem wind;
+        wind.Update(world, 0.0f);
+        TerrainECS::TerrainExtractionSystem extraction(f.Rs.get());
+        extraction.Update(world, 1.0f / 60.0f);
+        TerrainECS::TerrainModifierSystem modifiers;
+        modifiers.Update(world, 1.0f / 60.0f);
+        auto row = ExtractFirstTerrainParams(f, terrain, extraction, world);
+        ASSERT_TRUE(Terrain::TerrainGrassRowPlaces(row));
+        EXPECT_EQ(row.GrassWindStrength, grass.WindStrength);
+
+        const auto sceneWind = [&] {
+            return terrain.GrassWindVolumes().SceneWind(terrain.GetLastTerrainParamsSlot());
+        };
+        EXPECT_EQ(sceneWind().GustScale, 0.0f);
+        entity.Set(scene);
+        world.ProcessCommands();
+        wind.Update(world, 0.0f);
+        row = ExtractFirstTerrainParams(f, terrain, extraction, world);
+        ASSERT_TRUE(Terrain::TerrainGrassRowPlaces(row));
+        EXPECT_NEAR(sceneWind().Profile[0].x, 0.0f, 1e-5f);
+        EXPECT_NEAR(sceneWind().Profile[0].y, 4.0f, 1e-5f);
+        EXPECT_NEAR(sceneWind().GustScale, 0.025f, 1e-6f);
+        EXPECT_EQ(sceneWind().Seed, 7.0f);
+        EXPECT_EQ(row.GrassWindStrength, grass.WindStrength);
+        // The profile changes independently of the blade response.
+        scene.DirectionX = -1.0f;
+        scene.DirectionZ = 0.0f;
+        scene.GustSeed = 41.0f;
+        scene.GustScale = 12.0f;
+        entity.Set(scene);
+        world.ProcessCommands();
+        wind.Update(world, 0.0f);
+        row = ExtractFirstTerrainParams(f, terrain, extraction, world);
+        EXPECT_EQ(row.GrassWindRestingLean, grass.WindRestingLean);
+        EXPECT_EQ(row.GrassWindFlutterAmount, grass.WindFlutterAmount);
+        EXPECT_EQ(row.GrassWindFlutterSpeed, grass.WindFlutterSpeed);
+        EXPECT_NEAR(sceneWind().Profile[0].x, -4.0f, 1e-5f);
+        EXPECT_EQ(sceneWind().Seed, 41.0f);
+        EXPECT_FLOAT_EQ(sceneWind().GustScale, 1.0f / 12.0f);
+        scene.Speed = 0.0f;
+        entity.Set(scene);
+        world.ProcessCommands();
+        wind.Update(world, 0.0f);
+        row = ExtractFirstTerrainParams(f, terrain, extraction, world);
+        EXPECT_GT(sceneWind().GustScale, 0.0f);
+        EXPECT_EQ(sceneWind().Profile[0].x, 0.0f);
+        EXPECT_EQ(sceneWind().Profile[0].y, 0.0f);
+        EXPECT_EQ(row.GrassWindStrength, grass.WindStrength);
+        entity.Remove<Components::WindVolume>();
+        world.ProcessCommands();
+        wind.Update(world, 0.0f);
+        row = ExtractFirstTerrainParams(f, terrain, extraction, world);
+        EXPECT_EQ(row.GrassWindStrength, grass.WindStrength);
+        EXPECT_EQ(sceneWind().GustScale, 0.0f);
+        EXPECT_EQ(terrain.GrassWindVolumes().Count(terrain.GetLastTerrainParamsSlot()), 0u);
+        EXPECT_FLOAT_EQ(sceneWind().TravelX, 0.0f);
+        EXPECT_FLOAT_EQ(sceneWind().TravelZ, 0.0f);
+    }
+    f.Down();
+}
+
 // The five blade-shape dials reach the terrain's GPU row through the extraction, clamped to their
 // ranges, and the row's canopy depth is the one its own density, width, height and Canopy Shade give.
 // The terrain's grass field is composed first, as the modifier system does on the update after the
@@ -34207,6 +39082,76 @@ TEST(RenderPipelineDeclareTests, ExtractionUploadsTheBladeShapeDialsClampedToThe
         world.ProcessCommands();
         EXPECT_EQ(ExtractFirstTerrainParams(f, terrain, extraction, world).GrassCanopyOcclusion, 0.0f)
             << "Canopy Shade 0 still shades the ground under the grass";
+    }
+    f.Down();
+}
+
+TEST(RenderPipelineDeclareTests, GrassDensityScaleThinsOnlyTheDrawAndZeroClearsTheCanopy)
+{
+    TerrainFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        auto& terrain = f.Rs->EnsureFeature<TerrainECS::TerrainRenderFeature>();
+        ASSERT_TRUE(terrain.Initialize(f.Device));
+        for (const auto& [text, expected] : {std::pair{"0.5", 0.5f}, {"0", 0.0f}, {"1", 1.0f}, {"0.5x", 1.0f},
+                                             {"-1", 1.0f}, {"1.1", 1.0f}, {"NaN", 1.0f},
+                                             {"-1e-60", 1.0f}, {"+-0", 1.0f}, {"1e-60", 1.0f},
+                                             {" +5e-1 ", 0.5f}})
+        {
+            SCOPED_TRACE(text);
+            const Rendering::Tests::ScopedEnvVar scale("GE_TERRAIN_GRASS_DENSITY_SCALE", text);
+            ECS::World world(nullptr);
+            auto entity = world.Create();
+            entity.Set(Components::WorldTransform{});
+            Components::Terrain authored{};
+            authored.SizeX = authored.SizeZ = 64.0f;
+            authored.SamplesPerMeter = 1.0f;
+            entity.Set(authored);
+            Components::TerrainGrass grass{};
+            grass.BladesPerSquareMeter = 128.0f;
+            grass.BladeHeight = 0.5f;
+            grass.BladeWidth = 0.032f;
+            grass.CanopyShade = 0.85f;
+            entity.Set(grass);
+            world.ProcessCommands();
+            std::vector<std::string> log;
+            GameEngine::TestLog::ScopedEngineLogCapture capture(&log, Logger::LogLevel::Warning);
+            TerrainECS::TerrainExtractionSystem extraction(f.Rs.get());
+            Logger::Log::Flush();
+            const auto warnings = GameEngine::TestLog::CountLinesContaining(log, "GE_TERRAIN_GRASS_DENSITY_SCALE");
+            const bool rejected = expected == 1.0f && std::string_view(text) != "1";
+            EXPECT_EQ(warnings, rejected ? 1u : 0u);
+            if (rejected)
+            {
+                const auto line = GameEngine::TestLog::FirstLineContaining(log, "GE_TERRAIN_GRASS_DENSITY_SCALE");
+                EXPECT_NE(line.find(text), std::string::npos);
+                EXPECT_NE(line.find("0 to 1"), std::string::npos);
+                EXPECT_NE(line.find("using 1"), std::string::npos);
+            }
+            extraction.Update(world, 1.0f / 60.0f);
+            TerrainECS::TerrainModifierSystem modifiers;
+            modifiers.Update(world, 1.0f / 60.0f);
+            auto row = ExtractFirstTerrainParams(f, terrain, extraction, world);
+            EXPECT_FLOAT_EQ(row.GrassDensity, 128.0f * expected);
+            EXPECT_EQ(Terrain::TerrainGrassRowPlaces(row), expected > 0.0f);
+            EXPECT_NEAR(row.GrassCanopyOcclusion, expected > 0.0f ? 0.34816f : 0.0f, 1e-6f);
+
+            grass.BladesPerSquareMeter = 64.0f;
+            entity.Set(grass);
+            world.ProcessCommands();
+            row = ExtractFirstTerrainParams(f, terrain, extraction, world);
+            EXPECT_NEAR(row.GrassCanopyOcclusion, expected > 0.0f ? 0.17408f : 0.0f, 1e-6f);
+
+            grass.TextureGrass = true;
+            grass.TextureCardsPerSquareMeter = 3.0f;
+            entity.Set(grass);
+            world.ProcessCommands();
+            row = ExtractFirstTerrainParams(f, terrain, extraction, world);
+            EXPECT_FLOAT_EQ(Terrain::TerrainGrassNearDensity(row), 3.0f * expected);
+            EXPECT_EQ((row.GrassEnabled & Terrain::kTerrainGrassBitEnabled) != 0u, expected > 0.0f);
+            EXPECT_EQ(row.GrassCanopyOcclusion, 0.0f);
+        }
     }
     f.Down();
 }
@@ -34336,7 +39281,7 @@ TEST(RenderPipelineDeclareTests, TerrainFeatureForgetsEveryDeviceObjectAtARebuil
             EXPECT_TRUE(terrain.EnsureFieldTexture(TerrainField::GrassControl, handle, map, 16u, 16u));
         const Rendering::WindVolumeGPU volume{};
         for (uint32 slot = 0; slot < GrassWindVolumeRing::kSlots; ++slot)
-            terrain.GrassWindVolumes().Upload(*f.Device, slot, &volume, 1u);
+            terrain.GrassWindVolumes().Upload(*f.Device, slot, &volume, 1u, GrassSceneWind{});
         FlushTerrainUploads(f, terrain);
         for (const auto& [name, valid] : TerrainDeviceObjectsValid(terrain, handle))
             EXPECT_TRUE(valid) << name << " was not created before the loss";
@@ -34494,6 +39439,200 @@ TEST(RenderPipelineDeclareTests, DdgiTraceDeclaresItsSkyIrradianceRead)
     device->Shutdown();
 }
 
+// The trace samples the irradiance and depth atlases as the previous field for its
+// bounce. On the first tick of a new grid no upload has written them yet, so a pass
+// recorded before each trace must write them, or the bounce reads unwritten memory.
+TEST(RenderPipelineDeclareTests, DdgiFirstTraceSamplesAtlasesThatAClearWrote)
+{
+    // Its own device asks for the validation layer. Only the error count needs it.
+    auto device = CreateRayQueryDevice(true);
+    if (!device)
+        GTEST_SKIP() << "No ray query device";
+    {
+        RenderServices rs;
+        ASSERT_TRUE(rs.Initialize(device.get()));
+        ASSERT_TRUE(rs.EnsureFeature<ImageBasedLightingFeature>().Initialize(device.get()));
+        {
+            SceneAccelerationStructureService scene(device.get(), &rs.GetMeshGPURegistry(),
+                                                     rs.GetGPUScene());
+            DDGIProbeFeature feature;
+            ASSERT_TRUE(feature.Initialize(device.get(), &scene, rs.GetGPUScene(), &rs.GetMeshGPURegistry(),
+                                           &rs.Materials()));
+            DDGIVolumeDesc volume{};
+            volume.Enabled = true;
+            volume.EnableFineCascade = true;
+            feature.SetActiveVolume(volume);
+
+            FramePools pools(device.get());
+            RenderGraph::RGFrame frame(device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+            frame.BeginFrame(0);
+            scene.BeginFrame();
+            feature.DeclareProbePasses(frame, rs, 1.0f / 60.0f, false);
+
+            const std::pair<const char*, TextureHandle> atlases[] = {
+                {"C0 irradiance", feature.GetIrradianceAtlas()},
+                {"C0 depth", feature.GetDepthAtlas()},
+                {"C1 irradiance", feature.GetIrradianceAtlasFine()},
+                {"C1 depth", feature.GetDepthAtlasFine()}};
+            std::vector<std::pair<const char*, RenderGraph::RGResourceId>> ids;
+            for (const auto& [label, atlas] : atlases)
+            {
+                ASSERT_TRUE(atlas.IsValid()) << label << " atlas was not allocated";
+                // Imports dedup by physical, so this returns the resource the passes declared.
+                ids.emplace_back(label, frame.ImportExternalTexture(label, atlas, ResourceState::UnorderedAccess).Id);
+            }
+            const auto& graph = frame.Graph();
+            uint32_t sampledReads = 0;
+            for (RenderGraph::RGPassId trace = 0; trace < graph.PassCount(); ++trace)
+            {
+                const std::string_view name = graph.PassName(trace) ? graph.PassName(trace) : "";
+                if (!name.ends_with(".TraceHW") && !name.ends_with(".TraceSW"))
+                    continue;
+                for (const auto& [label, id] : ids)
+                {
+                    if (!graph.HasReadAccess(trace, id))
+                        continue;
+                    ++sampledReads;
+                    // A write recorded before a read of the same resource is a read-after-write
+                    // edge (hazards derive from declared accesses in recording order).
+                    bool writtenBefore = false;
+                    for (RenderGraph::RGPassId pass = 0; pass < trace; ++pass)
+                        writtenBefore = writtenBefore || graph.HasWriteAccess(pass, id);
+                    EXPECT_TRUE(writtenBefore) << name << " samples the " << label << " atlas before any pass writes it";
+                }
+            }
+            EXPECT_EQ(sampledReads, 4u) << "each cascade's trace must sample its own two atlases";
+
+            device->ResetValidationStats();
+            frame.Execute();
+            device->WaitForIdle();
+            const ValidationStats stats = device->GetValidationStats();
+            if (stats.Enabled)
+            {
+                std::string vuids;
+                for (const auto& entry : stats.Vuids)
+                    vuids += entry.Vuid + " ";
+                EXPECT_EQ(stats.ErrorCount, 0u) << vuids;
+            }
+        }
+        rs.Shutdown();
+    }
+    device->Shutdown();
+}
+
+// The first trace of a new grid samples its own atlases for the bounce. Every new target
+// starts as NaN here, and a triangle inside the volume makes rays hit and sample, so the
+// rays stay finite only when the atlas clear ran before the trace.
+TEST(RenderPipelineDeclareTests, DdgiFirstTraceOfANanFilledFieldWritesFiniteRays)
+{
+    const GameEngine::Rendering::Tests::ScopedEnvVar fill("GE_VK_FILL_NEW_TARGETS_NAN", "1");
+    // Its own device: the device reads GE_VK_FILL_NEW_TARGETS_NAN when it is created.
+    auto device = CreateRayQueryDevice(true);
+    if (!device)
+        GTEST_SKIP() << "No ray query device";
+    if (device->GetAPI() != GraphicsAPI::Vulkan)
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "Only the Vulkan device fills new targets with NaN";
+    }
+    {
+        RenderServices rs;
+        ASSERT_TRUE(rs.Initialize(device.get()));
+        ASSERT_TRUE(rs.EnsureFeature<ImageBasedLightingFeature>().Initialize(device.get()));
+        {
+            SceneAccelerationStructureService scene(device.get(), &rs.GetMeshGPURegistry(),
+                                                     rs.GetGPUScene());
+            const MeshGPUEntry* entry = rs.GetMeshGPURegistry().Find(RegisterTestTriangle(rs, false));
+            ASSERT_NE(entry, nullptr);
+            ASSERT_EQ(BuildPendingSceneAsBlases(*device, scene), 1u);
+            // The triangle, scaled to 8 x 8 units, splits the volume at z = 0.
+            GPUInstance triangle{};
+            triangle.transform = Mathematics::MakeScale(Mathematics::Vector3(4.0f, 4.0f, 4.0f));
+            triangle.prevTransform = triangle.transform;
+            triangle.normalMatrixCol0 = Mathematics::Vector3(1.0f, 0.0f, 0.0f);
+            triangle.normalMatrixCol1 = Mathematics::Vector4(0.0f, 1.0f, 0.0f, 0.0f);
+            triangle.normalMatrixCol2 = Mathematics::Vector4(0.0f, 0.0f, 1.0f, 0.0f);
+            triangle.renderLayerMask = 1u;
+            triangle.meshIndex = entry->gpuMeshIndex;
+            triangle.boundingRadius = 6.0f;
+            rs.GetGPUScene()->AddInstance(triangle);
+            if (rs.GetGPUScene()->IsDirty())
+                rs.GetGPUScene()->FlushGPUBuffers();
+
+            DDGIProbeFeature feature;
+            ASSERT_TRUE(feature.Initialize(device.get(), &scene, rs.GetGPUScene(), &rs.GetMeshGPURegistry(),
+                                           &rs.Materials()));
+            constexpr int32_t kRaysPerProbe = 64;
+            DDGIVolumeDesc volume{};
+            volume.Enabled = true;
+            volume.EnableFineCascade = false;
+            volume.RaysPerProbe = kRaysPerProbe;
+            volume.GridMinWS = Mathematics::Vector3(-4.0f, -4.0f, -4.0f);
+            volume.GridSizeWS = Mathematics::Vector3(8.0f, 8.0f, 8.0f);
+            feature.SetActiveVolume(volume);
+
+            FramePools pools(device.get());
+            RenderGraph::RGFrame frame(device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+            frame.BeginFrame(0);
+            scene.BeginFrame();
+            feature.DeclareProbePasses(frame, rs, 1.0f / 60.0f, false);
+
+            // The ray buffer clear imports the buffer first, so the resource has its name.
+            const RenderGraph::RGBuffer rays = frame.FindBuffer("DDGI.C0.Clear.RayBuffer");
+            ASSERT_TRUE(rays.IsValid()) << "the first tick declared no ray buffer clear";
+            // The irradiance atlas holds 8 x 8 texels for each probe.
+            constexpr uint32_t kProbeTileTexels = 8;
+            uint32_t atlasWidth = 0;
+            uint32_t atlasHeight = 0;
+            device->GetTextureSize(feature.GetIrradianceAtlas(), atlasWidth, atlasHeight);
+            const uint64_t probeCount = static_cast<uint64_t>(atlasWidth / kProbeTileTexels) *
+                                        static_cast<uint64_t>(atlasHeight / kProbeTileTexels);
+            const uint64_t bytes = probeCount * kRaysPerProbe * 4u * sizeof(float);
+            ASSERT_GT(bytes, 0u);
+            const BufferHandle readback = device->CreateReadbackBuffer(bytes, "DDGI.Test.RayRead");
+            ASSERT_TRUE(readback.IsValid());
+            const auto readbackRG = frame.ImportExternalBuffer("DDGI.Test.RayRead", readback, bytes);
+            frame.AddPass(
+                "DDGI.Test.ReadRays", 0,
+                [rays, readbackRG](RenderGraph::RGPassBuilder& p)
+                {
+                    p.Read(rays, RenderGraph::RGBufferRead::CopySrc);
+                    p.Write(readbackRG, RenderGraph::RGBufferWrite::CopyDst);
+                    p.PreventCulling();
+                },
+                [rays, readback, bytes](RenderGraph::RGContext& ctx)
+                {
+                    if (ctx.Cmd)
+                        ctx.Cmd->CopyBuffer(ctx.GetBuffer(rays), readback, bytes, 0, 0);
+                });
+            device->ResetValidationStats();
+            frame.Execute();
+            device->WaitForIdle();
+
+            const auto* values = static_cast<const float*>(device->MapBuffer(readback));
+            ASSERT_NE(values, nullptr);
+            const uint64_t rayCount = bytes / (4u * sizeof(float));
+            uint64_t hits = 0;
+            uint64_t nonFinite = 0;
+            for (uint64_t ray = 0; ray < rayCount; ++ray)
+            {
+                hits += values[ray * 4u + 3u] >= 0.0f ? 1u : 0u;
+                for (uint32_t channel = 0; channel < 4u; ++channel)
+                    nonFinite += std::isfinite(values[ray * 4u + channel]) ? 0u : 1u;
+            }
+            device->UnmapBuffer(readback);
+            device->DestroyBuffer(readback);
+            EXPECT_GT(hits, 0u) << "no ray hit the triangle, so no ray sampled the atlases; the check is void";
+            EXPECT_EQ(nonFinite, 0u) << "the first trace bounced off atlases that no pass wrote";
+            const ValidationStats stats = device->GetValidationStats();
+            if (stats.Enabled)
+                EXPECT_EQ(stats.ErrorCount, 0u);
+        }
+        rs.Shutdown();
+    }
+    device->Shutdown();
+}
+
 // The trace and classify passes ray-query the TLAS that DDGI.ASBuild builds in the
 // same frame. With no resource connecting them the graph was free to schedule a
 // trace ahead of the build, and the first traces after a scene opened traversed a
@@ -34552,29 +39691,166 @@ TEST(RenderPipelineDeclareTests, DdgiTlasReadersReadWhatTheBuildWrites)
     device->Shutdown();
 }
 
+// The hardware trace and classify kernels read the GPUScene instance buffer (DDGIInstanceBuffer).
+// So each of these passes must declare a read of the frame's "GPUScene.Instances" import.
+TEST(RenderPipelineDeclareTests, DdgiHardwareKernelsReadTheGPUSceneInstances)
+{
+    auto device = CreateRayQueryDevice();
+    if (!device)
+        GTEST_SKIP() << "No device with ray query and an acceleration-structure backend";
+    {
+        RenderServices rs;
+        ASSERT_TRUE(rs.Initialize(device.get()));
+        {
+            SceneAccelerationStructureService scene(device.get(), &rs.GetMeshGPURegistry(),
+                                                     rs.GetGPUScene());
+            DDGIProbeFeature feature;
+            ASSERT_TRUE(feature.Initialize(device.get(), &scene, rs.GetGPUScene(), &rs.GetMeshGPURegistry(),
+                                           &rs.Materials()));
+            DDGIVolumeDesc volume{};
+            volume.Enabled = true;
+            volume.EnableFineCascade = true;
+            feature.SetActiveVolume(volume);
+
+            FramePools pools(device.get());
+            RenderGraph::RGFrame frame(device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+            frame.BeginFrame(0);
+            scene.BeginFrame();
+            feature.DeclareProbePasses(frame, rs, 1.0f / 60.0f, false);
+
+            // Imports dedup by physical, so this returns the resource the DDGI passes declared.
+            const auto instances = rs.GetGPUScene()->ImportFrameResources(frame).Instances;
+            const auto& graph = frame.Graph();
+            uint32_t readers = 0;
+            for (uint32_t p = 0; p < graph.PassCount(); ++p)
+            {
+                const std::string_view name = graph.PassName(p) ? graph.PassName(p) : "";
+                if (!name.ends_with(".TraceHW") && !name.ends_with(".Classify"))
+                    continue;
+                ++readers;
+                EXPECT_TRUE(graph.HasReadAccess(p, instances.Id)) << name << " binds an instance buffer it does not read";
+            }
+            EXPECT_EQ(readers, 4u) << "both cascades must declare a hardware trace and a hardware classify";
+        }
+        rs.Shutdown();
+    }
+    device->Shutdown();
+}
+
+namespace GameEngine::CBTTerrainECS
+{
+// Renames a binding of the paged bake kernel's reflected set 0, as a package staged by another build names it,
+// so that the bake's pass finds no image to bind when it records.
+struct TerrainShadowBakeTestAccess
+{
+    static bool RenamePagedBinding(TerrainShadowBake& bake, std::string_view from, std::string_view to)
+    {
+        if (!bake.m_PagedSteps.Store.Kernel.Meta)
+            return false;
+        for (Rendering::DescriptorSetMeta& set : bake.m_PagedSteps.Store.Kernel.Meta->Sets)
+            for (Rendering::DescriptorBindingMeta& binding : set.Bindings)
+                if (binding.Name == from)
+                {
+                    binding.Name = std::string(to);
+                    return true;
+                }
+        return false;
+    }
+    // Whether the last declared bakes have not reported yet, and whether the bake into the published set bakes every
+    // line in one frame.
+    static bool HasPendingBake(const TerrainShadowBake& bake)
+    {
+        return bake.m_PendingPublished.has_value() || bake.m_PendingPart.has_value();
+    }
+    static bool PendingBakeIsFull(const TerrainShadowBake& bake)
+    {
+        return bake.m_PendingPublished.has_value() && bake.m_PendingPublished->AllLines;
+    }
+    // The lines that the bakes declared in the last frame bake, and whether the bake made its second set of maps.
+    static uint32_t DeclaredLines(const TerrainShadowBake& bake)
+    {
+        return (bake.m_PendingPublished ? bake.m_PendingPublished->Lines.Count : 0u) +
+               (bake.m_PendingPart ? bake.m_PendingPart->Lines.Count : 0u);
+    }
+    static bool HasSpreadSet(const TerrainShadowBake& bake) { return bake.m_SpreadSetMade; }
+    // The grid that the receivers read in the last frame, and whether that frame declared a spread's first part.
+    static CBTTerrain::TerrainShadowGrid PublishedGrid(const TerrainShadowBake& bake) { return bake.m_Frame.Grid; }
+    static bool StartedSpread(const TerrainShadowBake& bake)
+    {
+        return bake.m_PendingPart.has_value() && bake.m_PendingPart->Lines.First == 0u;
+    }
+    // The lit fields' rebuilds that the last frame recorded (both sets), and the published field.
+    static uint64_t FieldLitWorkgroups(const TerrainShadowBake& bake)
+    {
+        return bake.m_Sets[0].FieldLit.m_LastRecorded.Workgroups + bake.m_Sets[1].FieldLit.m_LastRecorded.Workgroups;
+    }
+    static uint32_t FieldLitDispatches(const TerrainShadowBake& bake)
+    {
+        return bake.m_Sets[0].FieldLit.m_LastRecorded.Dispatches + bake.m_Sets[1].FieldLit.m_LastRecorded.Dispatches;
+    }
+    static bool FieldLitWasFull(const TerrainShadowBake& bake)
+    {
+        return bake.m_Sets[bake.m_Published].FieldLit.m_LastRecorded.Full;
+    }
+    static void ReleaseFieldLit(TerrainShadowBake& bake, Engine::Renderer::RenderServices& rs)
+    {
+        bake.m_Sets[bake.m_Published].FieldLit.Release(rs);
+    }
+    static bool RenameFieldLitBinding(TerrainShadowBake& bake, std::string_view from, std::string_view to)
+    {
+        if (!bake.m_FieldLitKernel.Meta)
+            return false;
+        for (Rendering::DescriptorSetMeta& set : bake.m_FieldLitKernel.Meta->Sets)
+            for (Rendering::DescriptorBindingMeta& binding : set.Bindings)
+                if (binding.Name == from)
+                {
+                    binding.Name = std::string(to);
+                    return true;
+                }
+        return false;
+    }
+};
+} // namespace GameEngine::CBTTerrainECS
+
 namespace
 {
 // The shadow test terrain's lattice: 65 x 65 samples over 512 m, 8 m a sample.
 constexpr uint32 kShadowTestSamples = 65u;
 
-// A kShadowTestSamples-square R32F height texture holding `heights` (normalized, row-major in z),
-// uploaded and in ShaderResource, with its bindless index (0 when the device has no bindless: the
-// caller skips).
-uint32 UploadShadowTestHeightTexture(TerrainFixture& f, const std::vector<float>& heights, TextureHandle& out)
+enum class ShadowHeightUploadMode
 {
-    constexpr uint32 kDim = kShadowTestSamples;
-    TextureDesc desc{};
-    desc.width = kDim;
-    desc.height = kDim;
-    desc.depth = 1;
-    desc.mipLevels = 1;
-    desc.arrayLayers = 1;
-    desc.format = static_cast<uint32_t>(TextureFormat::R32_FLOAT);
-    desc.usage = static_cast<uint32_t>(TextureUsage::ShaderResource | TextureUsage::TransferDst);
-    desc.debugName = "TerrainShadowTest.Heights";
-    out = f.Device->CreateTexture(desc);
-    if (!out.IsValid())
+    Create,
+    UpdateExisting,
+};
+
+// Uploads `heights` (normalized, row-major in z) into a `side`-square R32F height texture in ShaderResource
+// and returns its bindless index (0 when creation or bindless fails). Creates a new texture in `out` when
+// `mode` is Create; updates `out` in place when `mode` is UpdateExisting.
+uint32 UploadShadowTestHeightTexture(TerrainFixture& f, const std::vector<float>& heights, TextureHandle& out,
+                                     uint32 side = kShadowTestSamples,
+                                     ShadowHeightUploadMode mode = ShadowHeightUploadMode::Create)
+{
+    const bool create = mode == ShadowHeightUploadMode::Create;
+    if (create)
+    {
+        TextureDesc desc{};
+        desc.width = side;
+        desc.height = side;
+        desc.depth = 1;
+        desc.mipLevels = 1;
+        desc.arrayLayers = 1;
+        desc.format = static_cast<uint32_t>(TextureFormat::R32_FLOAT);
+        desc.usage = static_cast<uint32_t>(TextureUsage::ShaderResource | TextureUsage::TransferDst);
+        desc.debugName = "TerrainShadowTest.Heights";
+        out = f.Device->CreateTexture(desc);
+        if (!out.IsValid())
+            return 0u;
+    }
+    else if (!out.IsValid())
+    {
+        ADD_FAILURE() << "ShadowHeightUploadMode::UpdateExisting requires a valid target texture";
         return 0u;
+    }
     const size_t bytes = heights.size() * sizeof(float);
     const BufferHandle upload = f.Device->CreateUploadBuffer(bytes, "TerrainShadowTest.Upload");
     if (!upload.IsValid())
@@ -34582,8 +39858,9 @@ uint32 UploadShadowTestHeightTexture(TerrainFixture& f, const std::vector<float>
     f.Device->UpdateBuffer(upload, 0, bytes, heights.data());
     auto cl = f.Device->CreateCommandList(IDevice::QueueType::Graphics);
     cl->Begin();
-    cl->Barrier(ResourceBarrier::CreateTextureBarrier(out, ResourceState::Undefined, ResourceState::CopyDest));
-    cl->CopyBufferToTextureSubresource(upload, out, 0, 0, kDim, kDim, 0, kDim * sizeof(float));
+    const ResourceState before = create ? ResourceState::Undefined : ResourceState::ShaderResource;
+    cl->Barrier(ResourceBarrier::CreateTextureBarrier(out, before, ResourceState::CopyDest));
+    cl->CopyBufferToTextureSubresource(upload, out, 0, 0, side, side, 0, side * sizeof(float));
     cl->Barrier(ResourceBarrier::CreateTextureBarrier(out, ResourceState::CopyDest, ResourceState::ShaderResource));
     cl->End();
     f.Device->ExecuteCommandLists({cl.get()});
@@ -34592,15 +39869,14 @@ uint32 UploadShadowTestHeightTexture(TerrainFixture& f, const std::vector<float>
     return f.Rs->Textures().GetBindlessIndex(out);
 }
 
-// The shadow test terrain's height texture holding a ridge along z: 0.5 at x = 256 m, 0 elsewhere.
-uint32 UploadRidgeHeightTexture(TerrainFixture& f, TextureHandle& out)
+// The shadow test terrain's height texture (`side` samples square) holding a ridge along z: 0.5 at x = 256 m, 0
+// elsewhere.
+uint32 UploadRidgeHeightTexture(TerrainFixture& f, TextureHandle& out, uint32 side = kShadowTestSamples)
 {
-    constexpr uint32 kDim = kShadowTestSamples;
-    std::vector<float> heights(static_cast<size_t>(kDim) * kDim);
-    for (uint32 z = 0; z < kDim; ++z)
-        for (uint32 x = 0; x < kDim; ++x)
-            heights[static_cast<size_t>(z) * kDim + x] = x == kDim / 2u ? 0.5f : 0.0f;
-    return UploadShadowTestHeightTexture(f, heights, out);
+    std::vector<float> heights(static_cast<size_t>(side) * side);
+    for (uint32 z = 0; z < side; ++z)
+        heights[static_cast<size_t>(z) * side + side / 2u] = 0.5f;
+    return UploadShadowTestHeightTexture(f, heights, out, side);
 }
 
 // The terrain ActivateCbtTerrain brings up, with the ridge as its height source.
@@ -34634,6 +39910,8 @@ struct TerrainShadowFrame
     bool Published = false;
     size_t BakeOrder = SIZE_MAX;
     size_t WorldOrder = SIZE_MAX;
+    // The place of the lit field's rebuild pass, SIZE_MAX when the frame declared none.
+    size_t FieldLitOrder = SIZE_MAX;
     // The map as the GPU baked it (MapSide x MapSide clearances and occluder distances), when the frame
     // read it back.
     std::vector<float> Map;
@@ -34667,6 +39945,14 @@ struct TerrainShadowFrame
     float ShadowDataExtentZ = 0.0f;
     float HeightSpanX = 0.0f;
     float HeightSpanZ = 0.0f;
+    // tan of the sun's elevation in the published map and in ShadowData (terrainShadowGrid2.x), -1 without a map.
+    float PublishedTanElevation = -1.0f;
+    float ShadowDataTanElevation = -1.0f;
+    // Lit-field rebuild stats recorded during the frame, and raw RG16F mip bytes when readAllFieldMips is true.
+    uint64_t FieldWorkgroups = 0;
+    uint32 FieldDispatches = 0;
+    bool FieldWasFull = false;
+    std::vector<std::vector<uint8_t>> FieldMipBytes;
 };
 
 // The terrain shadow frames' sun disc (degrees, full): the bake follows its lower edge too. Wide, so that
@@ -34675,11 +39961,24 @@ struct TerrainShadowFrame
 // 5 degrees that band falls off the terrain's edge.
 constexpr float kTerrainShadowSunDiameterDeg = 4.0f;
 
+// The direction in which the terrain shadow frames' sun light travels, for the sun at `elevationDeg` and `azimuthDeg`
+// (0: the sun on +X).
+GameEngine::Mathematics::Vector3 TerrainShadowTestLightDirection(float elevationDeg, float azimuthDeg)
+{
+    const float e = elevationDeg * GameEngine::Mathematics::Pi / 180.0f;
+    const float az = azimuthDeg * GameEngine::Mathematics::Pi / 180.0f;
+    return GameEngine::Mathematics::Vector3(-std::cos(e) * std::cos(az), -std::sin(e),
+                                            azimuthDeg == 0.0f ? 0.0f : -std::cos(e) * std::sin(az));
+}
+
 // `pools` outlives the frames: the map is a persistent pool texture, and a new pool would hand out a
-// fresh one (and a full bake) every frame.
+// fresh one (and a full bake) every frame. `lightDirection`, when set, replaces the sun of `sunElevationDeg` and
+// `sunAzimuthDeg`.
 TerrainShadowFrame DeclareTerrainShadowFrame(TerrainFixture& f, FramePools& pools, RenderPipelineInstance& instance,
                                              ViewId v, TerrainECS::TerrainRenderFeature& terrain, uint32 frameIndex,
-                                             float sunElevationDeg, bool readMap = false)
+                                             float sunElevationDeg, bool readMap = false, float sunAzimuthDeg = 0.0f,
+                                             bool readAllFieldMips = false,
+                                             const GameEngine::Mathematics::Vector3* lightDirection = nullptr)
 {
     // The bake publishes to the shadow feature, which must exist when the frame is declared.
     auto& shadows = f.Rs->EnsureFeature<ShadowMapRenderFeature>();
@@ -34694,10 +39993,11 @@ TerrainShadowFrame DeclareTerrainShadowFrame(TerrainFixture& f, FramePools& pool
     sun.type = GameEngine::Components::LightType::Directional;
     sun.castsShadows = 1;
     sun.castsLight = 1;
-    const float e = sunElevationDeg * GameEngine::Mathematics::Pi / 180.0f;
-    sun.directionWS[0] = -std::cos(e); // the sun on the +X side, its light travelling toward -X
-    sun.directionWS[1] = -std::sin(e);
-    sun.directionWS[2] = 0.0f;
+    const GameEngine::Mathematics::Vector3 direction =
+        lightDirection ? *lightDirection : TerrainShadowTestLightDirection(sunElevationDeg, sunAzimuthDeg);
+    sun.directionWS[0] = direction.x;
+    sun.directionWS[1] = direction.y;
+    sun.directionWS[2] = direction.z;
     sun.shadowAngularDiameter = kTerrainShadowSunDiameterDeg;
     f.Rs->SubmitLight(0u, sun);
     const std::vector<ViewTargetsRG> targets = {ViewTargetsRG{v, color, depth, {}}};
@@ -34709,17 +40009,21 @@ TerrainShadowFrame DeclareTerrainShadowFrame(TerrainFixture& f, FramePools& pool
     out.Published = published != nullptr;
     if (published)
     {
+        out.MapSide = published->MapSide;
+        out.FieldSide = published->MapSide / 2u;
+        out.FieldLevels = published->FieldLitLevels;
         out.HeightSpanX = published->HeightSpanX;
         out.HeightSpanZ = published->HeightSpanZ;
+        out.PublishedTanElevation = published->TanElevation;
     }
     std::shared_ptr<Rendering::RGReadbackTicket> mapTicket;
     std::shared_ptr<Rendering::RGReadbackTicket> groundTicket;
     std::shared_ptr<Rendering::RGReadbackTicket> fieldTicket;
+    std::vector<std::shared_ptr<Rendering::RGReadbackTicket>> fieldMipTickets;
     if (readMap && published)
     {
         mapTicket = Rendering::RequestTextureReadbackRG(f.Device, frame, published->Map, "TerrainShadowTest.Map");
         groundTicket = Rendering::RequestTextureReadbackRG(f.Device, frame, published->Ground, "TerrainShadowTest.Ground");
-        out.MapSide = published->MapSide;
         out.SamplesU = static_cast<uint32>(published->SamplesU);
         out.SamplesV = static_cast<uint32>(published->SamplesV);
         out.UMin = published->UMin;
@@ -34730,14 +40034,29 @@ TerrainShadowFrame DeclareTerrainShadowFrame(TerrainFixture& f, FramePools& pool
         {
             fieldTicket =
                 Rendering::RequestTextureReadbackRG(f.Device, frame, published->FieldLit, "TerrainShadowTest.FieldLit");
-            out.FieldSide = published->MapSide / 2u;
-            out.FieldLevels = published->FieldLitLevels;
+        }
+    }
+    if (readAllFieldMips && published && published->FieldLit.IsValid())
+    {
+        fieldMipTickets.reserve(published->FieldLitLevels);
+        for (uint32 mip = 0; mip < published->FieldLitLevels; ++mip)
+        {
+            const std::string label = "TerrainShadowTest.FieldLit.Mip" + std::to_string(mip);
+            fieldMipTickets.push_back(Rendering::RequestTextureSubresourceReadbackRG(
+                f.Device, frame, published->FieldLit, mip, 0, 0, 0, 0, 0, label.c_str()));
         }
     }
     frame.Execute();
-    if (mapTicket || groundTicket || fieldTicket)
+    if (mapTicket || groundTicket || fieldTicket || !fieldMipTickets.empty())
         Rendering::OnFrameSubmittedReadbacksRG(frame, frame.SubmissionToken());
     f.Device->WaitForIdle();
+    if (auto* cbt = f.Rs->GetFeature<CBTTerrainECS::CBTRenderFeature>())
+    {
+        const auto& bake = cbt->GetTerrainShadowBake();
+        out.FieldWorkgroups = CBTTerrainECS::TerrainShadowBakeTestAccess::FieldLitWorkgroups(bake);
+        out.FieldDispatches = CBTTerrainECS::TerrainShadowBakeTestAccess::FieldLitDispatches(bake);
+        out.FieldWasFull = CBTTerrainECS::TerrainShadowBakeTestAccess::FieldLitWasFull(bake);
+    }
     Rendering::ViewReadbackResult mapResult{};
     if (mapTicket && mapTicket->TryGet(mapResult) && mapResult.pixels.size() >= size_t(out.MapSide) * out.MapSide * 4u)
     {
@@ -34772,6 +40091,16 @@ TerrainShadowFrame DeclareTerrainShadowFrame(TerrainFixture& f, FramePools& pool
             out.FieldOctaves[i] = GameEngine::Mathematics::HalfToFloat(bits[1]);
         }
     }
+    if (!fieldMipTickets.empty())
+    {
+        out.FieldMipBytes.resize(fieldMipTickets.size());
+        for (size_t mip = 0; mip < fieldMipTickets.size(); ++mip)
+        {
+            Rendering::ViewReadbackResult res{};
+            if (fieldMipTickets[mip] && fieldMipTickets[mip]->TryGet(res))
+                out.FieldMipBytes[mip] = std::move(res.pixels);
+        }
+    }
     if (const auto* resources = instance.FrameResourcesFor(&frame))
     {
         const auto binding = resources->Buffers.find({v, "ShadowData"});
@@ -34787,6 +40116,7 @@ TerrainShadowFrame DeclareTerrainShadowFrame(TerrainFixture& f, FramePools& pool
                 out.ShadowDataFieldLevels = data.terrainShadowField[1];
                 out.ShadowDataExtentX = data.terrainShadowGrid1[0];
                 out.ShadowDataExtentZ = data.terrainShadowGrid1[1];
+                out.ShadowDataTanElevation = data.terrainShadowGrid2[0];
                 f.Device->UnmapBuffer(binding->second.Buffer);
             }
         }
@@ -34800,17 +40130,182 @@ TerrainShadowFrame DeclareTerrainShadowFrame(TerrainFixture& f, FramePools& pool
             continue;
         if (std::string_view(name) == "TerrainShadow.Bake")
             out.BakeOrder = k;
+        if (std::string_view(name) == "TerrainShadow.FieldLit")
+            out.FieldLitOrder = k;
         if (std::string_view(name).starts_with("RenderEntities[") && out.WorldOrder == SIZE_MAX)
             out.WorldOrder = k;
     }
     out.Baked = out.BakeOrder != SIZE_MAX;
     return out;
 }
-// The clearance the bake must store for UploadRidgeHeightTexture's terrain (512 m, 64 cells, the ridge 32 m
+
+void ExpectFieldMipsBitEqual(const std::vector<std::vector<uint8_t>>& actual,
+                             const std::vector<std::vector<uint8_t>>& expected, uint32 mapSide, const char* label)
+{
+    const uint32 levels = CBTTerrain::TerrainShadowFieldLevels(mapSide);
+    const uint32 side0 = CBTTerrain::TerrainShadowFieldSide(mapSide);
+    EXPECT_EQ(actual.size(), levels) << label;
+    EXPECT_EQ(expected.size(), levels) << label;
+    for (uint32 mip = 0; mip < std::min(actual.size(), expected.size()); ++mip)
+    {
+        const uint32 levelSide = std::max(side0 >> mip, 1u);
+        const size_t expectedBytes = static_cast<size_t>(levelSide) * levelSide * 4u; // RG16F
+        EXPECT_EQ(actual[mip].size(), expectedBytes) << label << " mip " << mip;
+        EXPECT_EQ(expected[mip].size(), expectedBytes) << label << " mip " << mip;
+        if (actual[mip].size() == expectedBytes && expected[mip].size() == expectedBytes)
+        {
+            size_t differingTexels = 0;
+            for (size_t i = 0; i < expectedBytes; i += 4u)
+                if (std::memcmp(actual[mip].data() + i, expected[mip].data() + i, 4u) != 0)
+                    ++differingTexels;
+            EXPECT_EQ(differingTexels, 0u) << label << ": mip " << mip << " (" << levelSide << "x" << levelSide
+                                           << ") differs from fresh full rebuild at " << differingTexels << " texel(s)";
+        }
+    }
+}
+
+std::vector<uint16_t> FillClearanceMap(uint32 mapSide, float clearance, float distance)
+{
+    const uint16_t r = GameEngine::Mathematics::FloatToHalf(clearance);
+    const uint16_t g = GameEngine::Mathematics::FloatToHalf(distance);
+    std::vector<uint16_t> buf(static_cast<size_t>(mapSide) * mapSide * 2u);
+    for (size_t i = 0; i < static_cast<size_t>(mapSide) * mapSide; ++i)
+    {
+        buf[i * 2u] = r;
+        buf[i * 2u + 1u] = g;
+    }
+    return buf;
+}
+
+bool RunExplicitFieldLitFrame(TerrainFixture& f, FramePools& pools, CBTTerrainECS::TerrainShadowFieldLit& fieldLit,
+                              uint32 frameIndex, uint32 mapSide, const CBTTerrain::TerrainShadowGrid& grid,
+                              const std::vector<uint16_t>& clearanceRG16F, CBTTerrain::TerrainShadowLines bakedLines,
+                              bool fullRebuild, std::vector<std::vector<uint8_t>>& outMips)
+{
+    RenderGraph::RGFrame frame(f.Device, &pools.Persistent, &pools.Transient, &pools.Ring);
+    frame.BeginFrame(frameIndex);
+    TextureDesc mapDesc{};
+    mapDesc.width = mapSide;
+    mapDesc.height = mapSide;
+    mapDesc.depth = 1;
+    mapDesc.mipLevels = 1;
+    mapDesc.arrayLayers = 1;
+    mapDesc.sampleCount = 1;
+    mapDesc.format = static_cast<uint32_t>(TextureFormat::R16G16_FLOAT);
+    mapDesc.usage = static_cast<uint32_t>(TextureUsage::UnorderedAccess | TextureUsage::ShaderResource |
+                                          TextureUsage::TransferSrc | TextureUsage::TransferDst);
+    mapDesc.sampledInGeneralLayout = true;
+    mapDesc.initialState = ResourceState::UnorderedAccess;
+    mapDesc.debugName = "TerrainShadowBandEdge.Clearance";
+    bool freshMap = false;
+    const RenderGraph::RGTexture map =
+        frame.ImportPersistentTexture("TerrainShadowBandEdge.Clearance", mapDesc, &freshMap);
+    if (!map.IsValid())
+        return false;
+
+    const size_t bytes = clearanceRG16F.size() * sizeof(uint16_t);
+    const auto upload = frame.AllocUpload(bytes);
+    if (!upload.Valid())
+        return false;
+    std::memcpy(upload.Ptr, clearanceRG16F.data(), bytes);
+    frame.AddPass(
+        "TerrainShadowBandEdge.Upload", PassPhase::kEarlySetup + 2,
+        [&](RenderGraph::RGPassBuilder& p) { p.Write(map, RenderGraph::RGTextureWrite::CopyDst); },
+        [map, upload, mapSide](RenderGraph::RGContext& ctx)
+        {
+            ctx.Cmd->CopyBufferToTextureSubresource(upload.Buffer, ctx.GetTexture(map), 0, 0, mapSide, mapSide,
+                                                    upload.Offset, static_cast<size_t>(mapSide) * 4u, 1u, 0u, 0u, 0u,
+                                                    ResourceState::CopyDest);
+        });
+    if (freshMap)
+        frame.MarkPersistentTextureInitialized(map);
+
+    if (!fieldLit.Declare(*f.Rs, frame, map, mapSide, grid, bakedLines, fullRebuild) || !fieldLit.Field().IsValid())
+        return false;
+
+    std::vector<std::shared_ptr<Rendering::RGReadbackTicket>> tickets;
+    tickets.reserve(fieldLit.Levels());
+    for (uint32 mip = 0; mip < fieldLit.Levels(); ++mip)
+    {
+        const std::string label = "TerrainShadowBandEdge.Mip" + std::to_string(mip);
+        tickets.push_back(Rendering::RequestTextureSubresourceReadbackRG(
+            f.Device, frame, fieldLit.Field(), mip, 0, 0, 0, 0, 0, label.c_str()));
+    }
+    frame.Execute();
+    Rendering::OnFrameSubmittedReadbacksRG(frame, frame.SubmissionToken());
+    f.Device->WaitForIdle();
+
+    outMips.clear();
+    outMips.resize(tickets.size());
+    for (size_t mip = 0; mip < tickets.size(); ++mip)
+    {
+        Rendering::ViewReadbackResult res{};
+        if (!tickets[mip] || !tickets[mip]->TryGet(res))
+            return false;
+        outMips[mip] = std::move(res.pixels);
+    }
+    return true;
+}
+
+void ExpectFieldBandRewrite(const std::vector<std::vector<uint8_t>>& before,
+                            const std::vector<std::vector<uint8_t>>& after, uint32 mapSide, uint32 samplesU,
+                            CBTTerrain::TerrainShadowLines bakedLines, const char* label)
+{
+    const uint32 side0 = CBTTerrain::TerrainShadowFieldSide(mapSide);
+    const uint32 levels = CBTTerrain::TerrainShadowFieldLevels(mapSide);
+    ASSERT_EQ(before.size(), levels) << label;
+    ASSERT_EQ(after.size(), levels) << label;
+    for (uint32 l = 0; l < levels; ++l)
+    {
+        const uint32 levelSide = std::max(side0 >> l, 1u);
+        const size_t expectedBytes = static_cast<size_t>(levelSide) * levelSide * 4u;
+        ASSERT_EQ(before[l].size(), expectedBytes) << label << " level " << l;
+        ASSERT_EQ(after[l].size(), expectedBytes) << label << " level " << l;
+        const auto xRange = CBTTerrain::TerrainShadowFieldDirtyRange(mapSide, {0u, samplesU}, l);
+        const auto yRange = CBTTerrain::TerrainShadowFieldDirtyRange(mapSide, bakedLines, l);
+        size_t missedInBand = 0;
+        size_t touchedOutside = 0;
+        uint32 firstMissX = 0, firstMissY = 0;
+        uint32 firstOutsideX = 0, firstOutsideY = 0;
+        for (uint32 y = 0; y < levelSide; ++y)
+            for (uint32 x = 0; x < levelSide; ++x)
+            {
+                const size_t off = (static_cast<size_t>(y) * levelSide + x) * 4u;
+                const bool changed = std::memcmp(before[l].data() + off, after[l].data() + off, 4u) != 0;
+                const bool inBand = x >= xRange.First && x < xRange.End && y >= yRange.First && y < yRange.End;
+                if (inBand && !changed)
+                {
+                    if (missedInBand++ == 0u)
+                    {
+                        firstMissX = x;
+                        firstMissY = y;
+                    }
+                }
+                else if (!inBand && changed)
+                {
+                    if (touchedOutside++ == 0u)
+                    {
+                        firstOutsideX = x;
+                        firstOutsideY = y;
+                    }
+                }
+            }
+        EXPECT_EQ(missedInBand, 0u) << label << ": level " << l << " missed " << missedInBand
+                                    << " in-band texel(s), first at (" << firstMissX << "," << firstMissY
+                                    << ") inside x=[" << xRange.First << "," << xRange.End << ") y=[" << yRange.First
+                                    << "," << yRange.End << ")";
+        EXPECT_EQ(touchedOutside, 0u) << label << ": level " << l << " modified " << touchedOutside
+                                      << " out-of-band texel(s), first at (" << firstOutsideX << "," << firstOutsideY
+                                      << ") outside x=[" << xRange.First << "," << xRange.End << ") y=["
+                                      << yRange.First << "," << yRange.End << ")";
+    }
+}
+// The clearance the bake must store for UploadRidgeHeightTexture's terrain (512 m, `cells` cells, the ridge 32 m
 // high along x = 256) and a sun `sunElevationDeg` up on the +X side: a brute-force maximum over the casters
 // upwind of each grid sample, independent of the kernel's runs and scan. NaN marks a sample whose sign the
-// comparison skips (within 0.5 m of zero, or next to a sample of the other sign: the edge). `outDistances`
-// holds the distance to the caster that attains the maximum, NaN where a second caster comes within 1 cm.
+// comparison skips (within a sixteenth of a texel of zero, or next to a sample of the other sign: the edge).
+// `outDistances` holds the distance to the caster that attains the maximum, NaN where a second caster comes within
+// 1 cm.
 // `outLit` holds, for a clearly lit sample, what the bake stores there: the margin under the centre ray and
 // the distance of the caster that blocks the sun disc's lower edge most (an independent maximum along the
 // slope TanLowerEdge), and whether that caster differs from the centre ray's; NaN elsewhere.
@@ -34820,22 +40315,23 @@ struct RidgeLitReference
     std::vector<float> Distance;
     std::vector<uint8_t> OtherCaster;
 };
-std::vector<float> ReferenceRidgeClearanceSigns(float sunElevationDeg, uint32& outSide, std::vector<float>& outDistances,
-                                                RidgeLitReference& outLit)
+std::vector<float> ReferenceRidgeClearanceSigns(float sunElevationDeg, uint32 cells, uint32& outSide,
+                                                std::vector<float>& outDistances, RidgeLitReference& outLit)
 {
     const float e = sunElevationDeg * GameEngine::Mathematics::Pi / 180.0f;
     const Mathematics::Vector3 towardSun(std::cos(e), std::sin(e), 0.0f);
-    const CBTTerrain::TerrainShadowExtent extent{512.0f, 512.0f, 64u, 64u};
+    const CBTTerrain::TerrainShadowExtent extent{512.0f, 512.0f, cells, cells};
     const CBTTerrain::TerrainShadowGrid grid = *CBTTerrain::ComputeTerrainShadowGrid(
         extent, towardSun, ResolveShadowTanHalfAngle(kTerrainShadowSunDiameterDeg));
     outSide = CBTTerrain::TerrainShadowMapSide(extent);
-    auto ground = [](float x, float z)
+    const float cellsF = static_cast<float>(cells);
+    auto ground = [cellsF](float x, float z)
     {
-        const float lx = Math::Clamp01(x / 512.0f) * 64.0f;
+        const float lx = Math::Clamp01(x / 512.0f) * cellsF;
         (void)z; // the ridge does not vary along z
-        const float i = std::floor(std::min(lx, 63.0f));
+        const float i = std::floor(std::min(lx, cellsF - 1.0f));
         const float fx = lx - i;
-        auto h = [](float column) { return column == 32.0f ? 32.0f : 0.0f; };
+        auto h = [cellsF](float column) { return column == 0.5f * cellsF ? 32.0f : 0.0f; };
         return h(i) + (h(i + 1.0f) - h(i)) * fx;
     };
     const float tanE = grid.TanElevation;
@@ -34845,9 +40341,9 @@ std::vector<float> ReferenceRidgeClearanceSigns(float sunElevationDeg, uint32& o
     outLit.Distance.assign(clearance.size(), std::nanf(""));
     outLit.OtherCaster.assign(clearance.size(), 0u);
     const float tanL = grid.TanLowerEdge;
+    std::vector<float> caster(grid.SamplesU), base(grid.SamplesU), lastCaster, lastBase;
     for (uint32 line = 0; line < grid.SamplesV; ++line)
     {
-        std::vector<float> caster(grid.SamplesU), base(grid.SamplesU);
         for (uint32 k = 0; k < grid.SamplesU; ++k)
         {
             const float u = grid.UMin + float(k) * grid.Texel;
@@ -34858,6 +40354,21 @@ std::vector<float> ReferenceRidgeClearanceSigns(float sunElevationDeg, uint32& o
             const bool onTerrain = x >= 0.0f && x <= 512.0f && z >= 0.0f && z <= 512.0f;
             caster[k] = onTerrain ? base[k] : -1.0e30f;
         }
+        if (caster == lastCaster && base == lastBase)
+        {
+            // Equal casters over equal ground have equal maxima: every line of the ridge at azimuth 0.
+            const size_t row = size_t(line) * outSide;
+            const auto copyLastLine = [&](auto& values)
+            { std::copy_n(values.begin() + (row - outSide), grid.SamplesU, values.begin() + row); };
+            copyLastLine(clearance);
+            copyLastLine(outDistances);
+            copyLastLine(outLit.Margin);
+            copyLastLine(outLit.Distance);
+            copyLastLine(outLit.OtherCaster);
+            continue;
+        }
+        lastCaster = caster;
+        lastBase = base;
         for (uint32 k = 0; k < grid.SamplesU; ++k)
         {
             float top = -1.0e30f;
@@ -34908,12 +40419,15 @@ std::vector<float> ReferenceRidgeClearanceSigns(float sunElevationDeg, uint32& o
         }
     }
     std::vector<float> signs(clearance.size(), std::nanf(""));
+    // Lit ground beside its caster clears the sun by a texel times tan(elevation), so the skipped margin follows the
+    // texel: 0.5 m on the lattice of 64 cells.
+    const float skippedMargin = grid.Texel / 16.0f;
     for (uint32 line = 1; line + 1 < grid.SamplesV; ++line)
     {
         for (uint32 k = 1; k + 1 < grid.SamplesU; ++k)
         {
             const float c = clearance[size_t(line) * outSide + k];
-            if (std::abs(c) < 0.5f)
+            if (std::abs(c) < skippedMargin)
                 continue;
             bool edge = false;
             for (int dl = -1; dl <= 1; ++dl)
@@ -34930,13 +40444,14 @@ std::vector<float> ReferenceRidgeClearanceSigns(float sunElevationDeg, uint32& o
 // distance to the ridge that sizes the penumbra; on lit samples the margin and distance of the caster that
 // blocks the sun disc's lower edge most, at least `minLitOtherCaster` of them where that caster is not the
 // centre ray's (the ridge's lit penumbra band, where a bake that follows the centre ray twice differs).
-void ExpectBakedRidgeMatchesReference(const TerrainShadowFrame& frame, float sunElevationDeg, size_t minLitOtherCaster)
+void ExpectBakedRidgeMatchesReference(const TerrainShadowFrame& frame, float sunElevationDeg, size_t minLitOtherCaster,
+                                      uint32 cells = kShadowTestSamples - 1u)
 {
     uint32 referenceSide = 0;
     std::vector<float> referenceDistances;
     RidgeLitReference lit;
     const std::vector<float> reference =
-        ReferenceRidgeClearanceSigns(sunElevationDeg, referenceSide, referenceDistances, lit);
+        ReferenceRidgeClearanceSigns(sunElevationDeg, cells, referenceSide, referenceDistances, lit);
     EXPECT_EQ(frame.MapSide, referenceSide);
     ASSERT_EQ(frame.Map.size(), reference.size()) << "the baked map was read back";
     size_t compared = 0, shadowed = 0, mismatches = 0;
@@ -34983,6 +40498,26 @@ void ExpectBakedRidgeMatchesReference(const TerrainShadowFrame& frame, float sun
                                                  << "is not the centre ray's (of " << litCompared << " lit)";
     EXPECT_EQ(litMismatches, 0u) << sunElevationDeg << " degrees: " << litMismatches << " of " << litCompared
                                  << " lit samples store another lower-edge occluder";
+}
+
+// With the sun at 45 degrees, opposite grid corners lie on the extension of the 32 m ridge
+// at x = 256. Both are outside the terrain in z. Receivers still need the edge height there.
+void ExpectClampedRidgeGround(const TerrainShadowFrame& frame)
+{
+    ASSERT_TRUE(frame.Baked);
+    ASSERT_TRUE(frame.Published);
+    ASSERT_GT(frame.SamplesU, 1u);
+    ASSERT_EQ(frame.SamplesU, frame.SamplesV);
+    ASSERT_LE(frame.SamplesU, frame.MapSide);
+    ASSERT_EQ(frame.Ground.size(), size_t(frame.MapSide) * frame.MapSide);
+
+    const uint32 last = frame.SamplesU - 1u;
+    const float firstZ = 256.0f + (frame.UMin + frame.VMin) / std::sqrt(2.0f);
+    const float lastZ = firstZ + std::sqrt(2.0f) * float(last) * frame.MapTexel;
+    ASSERT_LT(firstZ, 0.0f);
+    ASSERT_GT(lastZ, 512.0f);
+    EXPECT_NEAR(frame.Ground.front(), 32.0f, 0.01f);
+    EXPECT_NEAR(frame.Ground[size_t(last) * frame.MapSide + last], 32.0f, 0.01f);
 }
 } // namespace
 
@@ -35036,8 +40571,8 @@ TEST(RenderPipelineDeclareTests, TerrainShadowBakesOnlyWhenTheSunOrTheHeightsCha
         EXPECT_TRUE(first.Published);
         EXPECT_LT(first.BakeOrder, first.WorldOrder) << "the bake runs before the world pass samples the map";
 
-        // The GPU kernel's own result equals a brute-force maximum over the casters upwind (the kernel's runs,
-        // their combination and the walk all reach it); at 15 degrees the shadow spans one or two runs.
+        // The GPU's own result equals a brute-force maximum over the casters upwind (the first step's runs, their
+        // combination and the second step's tiles all reach it); at 15 degrees the shadow spans one or two runs.
         ExpectBakedRidgeMatchesReference(first, 15.0f, 20u);
 
         for (uint32 i = 0; i < 3u; ++i, ++frameIndex)
@@ -35048,7 +40583,7 @@ TEST(RenderPipelineDeclareTests, TerrainShadowBakesOnlyWhenTheSunOrTheHeightsCha
         }
 
         // A sun step bakes again. At 5 degrees the ridge's shadow runs about 46 samples downwind, across
-        // several of the kernel's 16-sample runs, so every run must take the casters of all runs upwind.
+        // several of the first step's 16-sample runs, so every run must take the casters of all runs upwind.
         const TerrainShadowFrame step = DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex++, 5.0f, true);
         EXPECT_TRUE(step.Baked) << "a sun step bakes the map again";
         ExpectBakedRidgeMatchesReference(step, 5.0f, 0u);
@@ -35080,37 +40615,1279 @@ TEST(RenderPipelineDeclareTests, TerrainShadowBakesOnlyWhenTheSunOrTheHeightsCha
         const TerrainShadowFrame edited = DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex++, 5.0f);
         EXPECT_TRUE(edited.Baked) << "an edit bakes the lines crossing its rect";
 
+        ExpectClampedRidgeGround(
+            DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex, 15.0f, true, 45.0f));
+
         f.Device->DestroyTexture(heights);
     }
     f.Down();
 }
 
-namespace GameEngine::CBTTerrainECS
+#ifdef GE_TERRAIN_SHADOW_BAKE_RENAMED_BINDING_PKG
+namespace
 {
-// Renames a binding of the paged bake kernel's reflected set 0, as a package staged by another build names it,
-// so that the bake's pass finds no image to bind when it records.
-struct TerrainShadowBakeTestAccess
+// Resolves the terrain shadow bake's package to the build with uGround renamed, and every other package as
+// the suite does.
+std::filesystem::path ResolveRenamedBakeBinding(const std::filesystem::path& relativePath)
 {
-    static bool RenamePagedBinding(TerrainShadowBake& bake, std::string_view from, std::string_view to)
-    {
-        if (!bake.m_PagedKernel.Meta)
-            return false;
-        for (Rendering::DescriptorSetMeta& set : bake.m_PagedKernel.Meta->Sets)
-            for (Rendering::DescriptorBindingMeta& binding : set.Bindings)
-                if (binding.Name == from)
-                {
-                    binding.Name = std::string(to);
-                    return true;
-                }
-        return false;
-    }
-};
-} // namespace GameEngine::CBTTerrainECS
+    if (relativePath.filename() == "terrain_shadow_bake.shaderpkg")
+        return std::filesystem::path(GE_TERRAIN_SHADOW_BAKE_RENAMED_BINDING_PKG);
+    return GameEngine::Testing::EngineTestShaderPathResolver(relativePath);
+}
+} // namespace
+#endif
 
-// A paged step terrain (32 m east of x = 256 m, 28.8 m west of it; 0 west of it in the height texture), sun 15
-// degrees in the east: the ground 32 to 96 m west of the step is lit by its flat-ground margin, -8 m x tan 15
-// degrees, its stored ground is the drawn 28.8 m, and a change of the pages alone bakes the lines that cross it.
-TEST(RenderPipelineDeclareTests, TerrainShadowOfAPagedTerrainReadsTheGroundItDraws)
+// A terrain shadow bake package that reflects no binding the bake binds by name (the kernel built with uGround
+// renamed, as a package of another build) is refused at load: one Error line names the binding and the fix, and
+// no frame bakes or publishes a map, so every receiver stays lit.
+TEST(RenderPipelineDeclareTests, TerrainShadowBakeRefusesAPackageThatLacksABakeBinding)
+{
+#ifndef GE_TERRAIN_SHADOW_BAKE_RENAMED_BINDING_PKG
+    GTEST_SKIP() << "configured without glslc, so the renamed-binding package is not built";
+#else
+    ASSERT_TRUE(std::filesystem::exists(GE_TERRAIN_SHADOW_BAKE_RENAMED_BINDING_PKG))
+        << "TerrainShadowBakeRenamedBindingShader builds " << GE_TERRAIN_SHADOW_BAKE_RENAMED_BINDING_PKG;
+    TerrainFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        auto& terrain = f.Rs->EnsureFeature<TerrainECS::TerrainRenderFeature>();
+        const ViewId v = f.AddView("TerrainShadowView", 1u);
+        if (!ActivateCbtTerrain(f, terrain))
+        {
+            f.Down();
+            GTEST_SKIP() << "staged shader sources or CBT kernels unavailable";
+        }
+        TextureHandle heights{};
+        const uint32 heightIndex = UploadRidgeHeightTexture(f, heights);
+        if (heightIndex == 0u)
+        {
+            f.Down();
+            GTEST_SKIP() << "the device has no bindless textures";
+        }
+        SetShadowTestTerrain(terrain, heights, heightIndex, true);
+        const RenderPipelineBlueprint bp = CompileTestBlueprint(f, R"json({
+          "schemaVersion": 2, "pipelineName": "TerrainShadowTest",
+          "passes": [
+            { "id": "Upload", "type": "TerrainUpload" },
+            { "id": "Terrain", "type": "CBTRender" },
+            { "id": "Prepass", "type": "DepthPrepass", "clearDepthValue": 0.0 },
+            { "id": "World", "type": "WorldRender" }
+          ]
+        })json", "terrain_shadow.rendergraph");
+        EXPECT_FALSE(bp.HasErrors());
+        RenderPipelineInstance instance(*f.Rs, f.Registry);
+        instance.SetBlueprint(bp);
+        FramePools pools(f.Device);
+
+        // EXPECT (not ASSERT) from here: an early return would skip f.Down().
+        std::vector<std::string> errors;
+        bool baked = false;
+        bool published = false;
+        {
+            const ScopedShaderEnvironment environment(&ResolveRenamedBakeBinding);
+            GameEngine::TestLog::ScopedEngineLogCapture capture(&errors, Logger::LogLevel::Error);
+            for (uint32 frameIndex = 0u; frameIndex < 16u; ++frameIndex)
+            {
+                const TerrainShadowFrame frame =
+                    DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex, 15.0f);
+                baked |= frame.Baked;
+                published |= frame.Published;
+            }
+            Logger::Log::Flush();
+        }
+        EXPECT_FALSE(baked) << "a refused package bakes no map";
+        EXPECT_FALSE(published) << "a refused package publishes no map, so every receiver stays lit";
+        const auto refusal = [](std::string_view line)
+        { return line.find("terrain_shadow_bake.shaderpkg") != std::string_view::npos &&
+                 line.find("'uGround'") != std::string_view::npos; };
+        const auto refusals = std::ranges::count_if(errors, refusal);
+        EXPECT_EQ(refusals, 1) << "one Error line names the missing binding: " << Joined(errors);
+        const auto line = std::ranges::find_if(errors, refusal);
+        if (line != errors.end())
+            EXPECT_NE(line->find("CompileShaderPkgs"), std::string::npos) << "the line states the fix: " << *line;
+
+        f.Device->DestroyTexture(heights);
+    }
+    f.Down();
+#endif
+}
+
+// The terrain's own shadow keeps its baked sun while a turning sun moves the ridge's shadow by less than
+// kTerrainShadowHoldTexels of a map texel: no bake, and every reader gets the baked grid. An edit in that time
+// bakes its lines on the held grid; a larger turn bakes every line for the new sun.
+TEST(RenderPipelineDeclareTests, TerrainShadowHoldsItsBakedSunUntilTheShadowMovesAPartOfATexel)
+{
+    TerrainFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        auto& terrain = f.Rs->EnsureFeature<TerrainECS::TerrainRenderFeature>();
+        const ViewId v = f.AddView("TerrainShadowHoldView", 1u);
+        if (!ActivateCbtTerrain(f, terrain))
+        {
+            f.Down();
+            GTEST_SKIP() << "staged shader sources or CBT kernels unavailable";
+        }
+        TextureHandle heights{};
+        const uint32 heightIndex = UploadRidgeHeightTexture(f, heights);
+        if (heightIndex == 0u)
+        {
+            f.Down();
+            GTEST_SKIP() << "the device has no bindless textures";
+        }
+        SetShadowTestTerrain(terrain, heights, heightIndex, true);
+        EXPECT_TRUE(f.Registry.Register("ShadowMap", [] { return std::make_unique<Nodes::ShadowMapNode>(); }, true));
+        const RenderPipelineBlueprint bp = CompileTestBlueprint(f, R"json({
+          "schemaVersion": 2, "pipelineName": "TerrainShadowHoldTest",
+          "passes": [
+            { "id": "Upload", "type": "TerrainUpload" },
+            { "id": "CSM", "type": "ShadowMap", "buffer": "ShadowData" },
+            { "id": "Terrain", "type": "CBTRender" },
+            { "id": "Prepass", "type": "DepthPrepass", "clearDepthValue": 0.0 },
+            { "id": "World", "type": "WorldRender" }
+          ]
+        })json", "terrain_shadow_hold.rendergraph");
+        EXPECT_FALSE(bp.HasErrors());
+        RenderPipelineInstance instance(*f.Rs, f.Registry);
+        instance.SetBlueprint(bp);
+        FramePools pools(f.Device);
+        using CBTTerrainECS::TerrainShadowBakeTestAccess;
+        auto& cbt = f.Rs->EnsureFeature<CBTTerrainECS::CBTRenderFeature>();
+        const auto& bake = cbt.GetTerrainShadowBake();
+
+        // The ridge is 64 m high, the map texel 8 m, the sun disc's lower edge 2 degrees under its centre. At 15
+        // degrees the lower edge's shadow tip moves 64 m / sin^2(13 deg) = 1265 m per radian of elevation: 0.02
+        // degrees moves it 0.44 m (0.06 texel), 0.04 degrees 0.88 m (0.11 texel), 0.5 degrees 11 m (1.4 texels).
+        constexpr float kBakedDeg = 15.0f;
+        constexpr float kHeldDeg = 15.02f;
+        constexpr float kEditedDeg = 15.04f;
+        constexpr float kMovedDeg = 15.5f;
+        const float bakedTan = std::tan(kBakedDeg * GameEngine::Mathematics::Pi / 180.0f);
+        const float movedTan = std::tan(kMovedDeg * GameEngine::Mathematics::Pi / 180.0f);
+
+        // EXPECT (not ASSERT) from here: an early return would skip f.Down().
+        uint32 frameIndex = 0u;
+        TerrainShadowFrame first{};
+        for (; frameIndex < 16u && !first.Baked; ++frameIndex)
+            first = DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex, kBakedDeg);
+        EXPECT_TRUE(first.Baked);
+        EXPECT_NEAR(first.PublishedTanElevation, bakedTan, 1.0e-6f);
+
+        const TerrainShadowFrame held =
+            DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex++, kHeldDeg);
+        EXPECT_FALSE(held.Baked) << "a turn that moves the shadow by less than the hold bakes nothing";
+        EXPECT_TRUE(held.Published);
+        EXPECT_EQ(held.PublishedTanElevation, first.PublishedTanElevation) << "the map is published with its baked sun";
+        EXPECT_EQ(held.ShadowDataTanElevation, first.PublishedTanElevation) << "the receivers read the baked sun";
+
+        CBTTerrain::CBTClassifyDesc edit{};
+        edit.TexelCells.Mark(Mathematics::Rect::FromEdges(0.40f, 0.40f, 0.45f, 0.45f));
+        edit.PageCells.Mark(Mathematics::Rect::FromEdges(0.40f, 0.40f, 0.45f, 0.45f));
+        cbt.SetActive(true, edit, 8.0f, Components::kNoTerrainSeaLevel, CBTTerrainECS::CBTRenderFeature::DomainConfig{},
+                      0u);
+        const TerrainShadowFrame edited =
+            DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex++, kEditedDeg);
+        EXPECT_TRUE(edited.Baked) << "an edit during a hold bakes the lines crossing its rect";
+        EXPECT_TRUE(TerrainShadowBakeTestAccess::HasPendingBake(bake));
+        EXPECT_FALSE(TerrainShadowBakeTestAccess::PendingBakeIsFull(bake)) << "only the edit's lines";
+        EXPECT_EQ(edited.PublishedTanElevation, first.PublishedTanElevation) << "the edit's lines use the held grid";
+        EXPECT_EQ(edited.ShadowDataTanElevation, first.PublishedTanElevation);
+
+        const TerrainShadowFrame moved =
+            DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex++, kMovedDeg);
+        EXPECT_TRUE(moved.Baked) << "a turn past the hold bakes again";
+        EXPECT_TRUE(TerrainShadowBakeTestAccess::PendingBakeIsFull(bake)) << "every line, for the new sun";
+        EXPECT_NEAR(moved.PublishedTanElevation, movedTan, 1.0e-6f);
+        EXPECT_EQ(moved.ShadowDataTanElevation, moved.PublishedTanElevation);
+
+        f.Device->DestroyTexture(heights);
+    }
+    f.Down();
+}
+
+namespace
+{
+// The ridge terrain's shadow extent (65 x 65 samples over 512 m, 64 m of height): SetShadowTestTerrain.
+CBTTerrain::TerrainShadowExtent RidgeShadowExtent()
+{
+    return CBTTerrain::TerrainShadowExtent{512.0f, 512.0f, kShadowTestSamples - 1u, kShadowTestSamples - 1u, 64.0f};
+}
+
+// The grid that DeclareTerrainShadowFrame's sun at `elevationDeg` (azimuth 0) gives the ridge terrain.
+CBTTerrain::TerrainShadowGrid RidgeShadowGrid(float elevationDeg)
+{
+    const float e = elevationDeg * GameEngine::Mathematics::Pi / 180.0f;
+    return *CBTTerrain::ComputeTerrainShadowGrid(RidgeShadowExtent(), Mathematics::Vector3(std::cos(e), std::sin(e), 0.0f),
+                                                 ResolveShadowTanHalfAngle(kTerrainShadowSunDiameterDeg));
+}
+
+// The values of `values` (row stride `side`) in the samples that a grid of `samplesU` x `samplesV` uses: the rest
+// of a map holds what the pool left.
+std::vector<float> UsedSamples(const std::vector<float>& values, uint32 side, uint32 samplesU, uint32 samplesV)
+{
+    std::vector<float> used;
+    if (values.size() < size_t(side) * samplesV)
+        return used;
+    used.reserve(size_t(samplesU) * samplesV);
+    for (uint32 line = 0; line < samplesV; ++line)
+        for (uint32 k = 0; k < samplesU; ++k)
+            used.push_back(values[size_t(line) * side + k]);
+    return used;
+}
+
+std::vector<uint32_t> BitsOf(const std::vector<float>& values)
+{
+    std::vector<uint32_t> bits(values.size());
+    std::memcpy(bits.data(), values.data(), values.size() * sizeof(float));
+    return bits;
+}
+
+// The used samples of two published maps (clearance, occluder distance and ground) and every level of their lit
+// fields are equal bit for bit. Both frames read the map and every field level back.
+void ExpectSameMapBits(const TerrainShadowFrame& actual, const TerrainShadowFrame& expected, const char* label)
+{
+    EXPECT_EQ(actual.MapSide, expected.MapSide) << label;
+    EXPECT_EQ(actual.SamplesU, expected.SamplesU) << label;
+    EXPECT_EQ(actual.SamplesV, expected.SamplesV) << label;
+    const uint32 side = expected.MapSide;
+    const uint32 u = expected.SamplesU;
+    const uint32 v = expected.SamplesV;
+    EXPECT_FALSE(UsedSamples(expected.Map, side, u, v).empty()) << label << ": the reference map was read back";
+    EXPECT_EQ(BitsOf(UsedSamples(actual.Map, side, u, v)), BitsOf(UsedSamples(expected.Map, side, u, v)))
+        << label << ": clearance";
+    EXPECT_EQ(BitsOf(UsedSamples(actual.Distances, side, u, v)), BitsOf(UsedSamples(expected.Distances, side, u, v)))
+        << label << ": occluder distance";
+    EXPECT_EQ(BitsOf(UsedSamples(actual.Ground, side, u, v)), BitsOf(UsedSamples(expected.Ground, side, u, v)))
+        << label << ": ground";
+    ExpectFieldMipsBitEqual(actual.FieldMipBytes, expected.FieldMipBytes, expected.MapSide, label);
+}
+
+constexpr const char* kTerrainShadowSpreadBlueprint = R"json({
+  "schemaVersion": 2, "pipelineName": "TerrainShadowSpreadTest",
+  "passes": [
+    { "id": "Upload", "type": "TerrainUpload" },
+    { "id": "Terrain", "type": "CBTRender" },
+    { "id": "Prepass", "type": "DepthPrepass", "clearDepthValue": 0.0 },
+    { "id": "World", "type": "WorldRender" }
+  ]
+})json";
+
+// At 15 degrees the sun disc's lower edge moves the ridge's shadow tip 1265 m per radian of elevation (64 m /
+// sin^2(13 deg)), 22 m per degree: 0.12 degrees moves it 0.33 of an 8 m texel (past the hold, short of the jump),
+// 0.2 degrees 0.55 texel (past the jump).
+constexpr float kSpreadBakedDeg = 15.0f;
+constexpr float kSpreadStepDeg = 15.12f;
+constexpr float kSpreadJumpDeg = 15.2f;
+// Still frames after a bake: the sun history then holds only the still sun and the step.
+constexpr uint32 kSpreadStillFrames = CBTTerrain::kTerrainShadowSunHistory;
+
+// What the bake receives as the direction toward the sun of DeclareTerrainShadowFrame's light.
+GameEngine::Mathematics::Vector3 TerrainShadowTestTowardSun(float elevationDeg, float azimuthDeg)
+{
+    const GameEngine::Mathematics::Vector3 light = TerrainShadowTestLightDirection(elevationDeg, azimuthDeg);
+    return GameEngine::Mathematics::Vector3(-light.x, -light.y, -light.z);
+}
+
+// The parts of the spread that a step from kSpreadBakedDeg to kSpreadStepDeg starts after kSpreadStillFrames still
+// frames: the step has no lead, and its parts keep the published map within the jump bound until the swap.
+uint32 RidgeStepSpreadParts()
+{
+    std::vector<CBTTerrain::TerrainShadowSunSample> history;
+    for (uint32 frame = 0; frame + 1u < CBTTerrain::kTerrainShadowSunHistory; ++frame)
+        history.push_back({TerrainShadowTestTowardSun(kSpreadBakedDeg, 0.0f), frame});
+    history.push_back({TerrainShadowTestTowardSun(kSpreadStepDeg, 0.0f), CBTTerrain::kTerrainShadowSunHistory - 1u});
+    const CBTTerrain::TerrainShadowBakePlan plan =
+        CBTTerrain::PlanTerrainShadowBake(history, RidgeShadowGrid(kSpreadBakedDeg), RidgeShadowExtent(),
+                                          ResolveShadowTanHalfAngle(kTerrainShadowSunDiameterDeg));
+    EXPECT_EQ(plan.Action, CBTTerrain::TerrainShadowBakeAction::Spread);
+    return std::max(plan.Parts, 1u);
+}
+
+// The lines that one part of the step's spread bakes: ceil(SamplesV / RidgeStepSpreadParts()).
+uint32 RidgeSpreadPartLines(float elevationDeg)
+{
+    const uint32 samplesV = RidgeShadowGrid(elevationDeg).SamplesV;
+    const uint32 parts = RidgeStepSpreadParts();
+    return (samplesV + parts - 1u) / parts;
+}
+} // namespace
+
+// A line of 513 samples is 33 runs of the bake's first step and nine tiles of its second. The ridge's shadow, 366 m
+// long at 5 degrees, crosses more than eight runs and reaches tiles that need the carry of a tile past the second, so
+// the GPU's map equals the brute-force maximum only when both steps combine the whole line.
+TEST(RenderPipelineDeclareTests, TerrainShadowOfALineOfManyTilesMatchesTheReference)
+{
+    TerrainFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        constexpr uint32 kSamples = 513u;
+        auto& terrain = f.Rs->EnsureFeature<TerrainECS::TerrainRenderFeature>();
+        const ViewId v = f.AddView("TerrainShadowManyTilesView", 1u);
+        if (!ActivateCbtTerrain(f, terrain))
+        {
+            f.Down();
+            GTEST_SKIP() << "staged shader sources or CBT kernels unavailable";
+        }
+        TextureHandle heights{};
+        const uint32 heightIndex = UploadRidgeHeightTexture(f, heights, kSamples);
+        if (heightIndex == 0u)
+        {
+            f.Down();
+            GTEST_SKIP() << "the device has no bindless textures";
+        }
+        SetShadowTestTerrain(terrain, heights, heightIndex, true);
+        const RenderPipelineBlueprint bp =
+            CompileTestBlueprint(f, kTerrainShadowSpreadBlueprint, "terrain_shadow_many_tiles.rendergraph");
+        EXPECT_FALSE(bp.HasErrors());
+        RenderPipelineInstance instance(*f.Rs, f.Registry);
+        instance.SetBlueprint(bp);
+        FramePools pools(f.Device);
+
+        // EXPECT (not ASSERT) from here: an early return would skip f.Down().
+        uint32 frameIndex = 0u;
+        TerrainShadowFrame high{};
+        for (; frameIndex < 16u && !high.Baked; ++frameIndex)
+            high = DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex, 15.0f, true);
+        EXPECT_TRUE(high.Baked);
+        EXPECT_EQ(high.SamplesU, kSamples);
+        ExpectBakedRidgeMatchesReference(high, 15.0f, kSamples, kSamples - 1u);
+
+        const TerrainShadowFrame low =
+            DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex, 5.0f, true);
+        EXPECT_TRUE(low.Baked);
+        ExpectBakedRidgeMatchesReference(low, 5.0f, 0u, kSamples - 1u);
+
+        f.Device->DestroyTexture(heights);
+    }
+    f.Down();
+}
+
+// Until a spread bake is complete the receivers read the last complete map, bit for bit, with its sun. Then the
+// spread publishes the map, the ground and the lit field that a one-frame bake gives for the sun it started with.
+TEST(RenderPipelineDeclareTests, TerrainShadowSpreadPublishesTheMapOfAOneFrameBake)
+{
+    TerrainFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        auto& terrain = f.Rs->EnsureFeature<TerrainECS::TerrainRenderFeature>();
+        const ViewId v = f.AddView("TerrainShadowSpreadView", 1u);
+        if (!ActivateCbtTerrain(f, terrain))
+        {
+            f.Down();
+            GTEST_SKIP() << "staged shader sources or CBT kernels unavailable";
+        }
+        TextureHandle heights{};
+        const uint32 heightIndex = UploadRidgeHeightTexture(f, heights);
+        if (heightIndex == 0u)
+        {
+            f.Down();
+            GTEST_SKIP() << "the device has no bindless textures";
+        }
+        SetShadowTestTerrain(terrain, heights, heightIndex, true);
+        const RenderPipelineBlueprint bp =
+            CompileTestBlueprint(f, kTerrainShadowSpreadBlueprint, "terrain_shadow_spread.rendergraph");
+        EXPECT_FALSE(bp.HasErrors());
+        RenderPipelineInstance instance(*f.Rs, f.Registry);
+        instance.SetBlueprint(bp);
+        FramePools pools(f.Device);
+        using CBTTerrainECS::TerrainShadowBakeTestAccess;
+        const auto& bake = f.Rs->EnsureFeature<CBTTerrainECS::CBTRenderFeature>().GetTerrainShadowBake();
+
+        // EXPECT (not ASSERT) from here: an early return would skip f.Down().
+        uint32 frameIndex = 0u;
+        TerrainShadowFrame first{};
+        for (; frameIndex < 16u && !first.Baked; ++frameIndex)
+            first = DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex, kSpreadBakedDeg, true, 0.0f,
+                                              true);
+        EXPECT_TRUE(first.Baked);
+        for (uint32 i = 0; i < kSpreadStillFrames; ++i, ++frameIndex)
+            EXPECT_FALSE(DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex, kSpreadBakedDeg).Baked);
+
+        TerrainShadowFrame spread{};
+        uint32 spreadFrames = 0u;
+        for (; spreadFrames < 2u * CBTTerrain::kTerrainShadowSpreadMaxParts;)
+        {
+            spread = DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex++, kSpreadStepDeg, true, 0.0f,
+                                               true);
+            ++spreadFrames;
+            if (spread.PublishedTanElevation != first.PublishedTanElevation)
+                break;
+            EXPECT_TRUE(spread.Baked) << "spread frame " << spreadFrames;
+            ExpectSameMapBits(spread, first, "the published map during a spread against the last complete bake");
+        }
+        EXPECT_EQ(spreadFrames, RidgeStepSpreadParts());
+        EXPECT_NEAR(spread.PublishedTanElevation, RidgeShadowGrid(kSpreadStepDeg).TanElevation, 1.0e-6f);
+        EXPECT_FALSE(TerrainShadowBakeTestAccess::PendingBakeIsFull(bake)) << "the last part bakes some lines";
+        ExpectBakedRidgeMatchesReference(spread, kSpreadStepDeg, 0u);
+
+        // The same sun on new pools: a first bake, in one frame.
+        FramePools referencePools(f.Device);
+        const TerrainShadowFrame reference = DeclareTerrainShadowFrame(f, referencePools, instance, v, terrain,
+                                                                       frameIndex++, kSpreadStepDeg, true, 0.0f, true);
+        EXPECT_TRUE(TerrainShadowBakeTestAccess::PendingBakeIsFull(bake));
+        ExpectSameMapBits(spread, reference, "the spread against a one-frame bake");
+
+        f.Device->DestroyTexture(heights);
+    }
+    f.Down();
+}
+
+// A sun that moves the shadow by kTerrainShadowJumpTexels or more since the published map bakes every line in that
+// frame and publishes it there, also while a spread runs, which it ends: no receiver reads a shadow that far behind.
+TEST(RenderPipelineDeclareTests, TerrainShadowBakesASunJumpInOneFrame)
+{
+    TerrainFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        auto& terrain = f.Rs->EnsureFeature<TerrainECS::TerrainRenderFeature>();
+        const ViewId v = f.AddView("TerrainShadowJumpView", 1u);
+        if (!ActivateCbtTerrain(f, terrain))
+        {
+            f.Down();
+            GTEST_SKIP() << "staged shader sources or CBT kernels unavailable";
+        }
+        TextureHandle heights{};
+        const uint32 heightIndex = UploadRidgeHeightTexture(f, heights);
+        if (heightIndex == 0u)
+        {
+            f.Down();
+            GTEST_SKIP() << "the device has no bindless textures";
+        }
+        SetShadowTestTerrain(terrain, heights, heightIndex, true);
+        const RenderPipelineBlueprint bp =
+            CompileTestBlueprint(f, kTerrainShadowSpreadBlueprint, "terrain_shadow_spread.rendergraph");
+        EXPECT_FALSE(bp.HasErrors());
+        RenderPipelineInstance instance(*f.Rs, f.Registry);
+        instance.SetBlueprint(bp);
+        FramePools pools(f.Device);
+        using CBTTerrainECS::TerrainShadowBakeTestAccess;
+        const auto& bake = f.Rs->EnsureFeature<CBTTerrainECS::CBTRenderFeature>().GetTerrainShadowBake();
+
+        constexpr float kFartherJumpDeg = kSpreadJumpDeg + 0.1f;
+        EXPECT_LT(CBTTerrain::TerrainShadowTipMoveTexels(RidgeShadowGrid(kSpreadBakedDeg), RidgeShadowGrid(kSpreadStepDeg),
+                                                         RidgeShadowExtent()),
+                  CBTTerrain::kTerrainShadowJumpTexels);
+        EXPECT_GE(CBTTerrain::TerrainShadowTipMoveTexels(RidgeShadowGrid(kSpreadBakedDeg), RidgeShadowGrid(kSpreadJumpDeg),
+                                                         RidgeShadowExtent()),
+                  CBTTerrain::kTerrainShadowJumpTexels);
+        const float bakedTan = RidgeShadowGrid(kSpreadBakedDeg).TanElevation;
+
+        // EXPECT (not ASSERT) from here: an early return would skip f.Down().
+        uint32 frameIndex = 0u;
+        TerrainShadowFrame first{};
+        for (; frameIndex < 16u && !first.Baked; ++frameIndex)
+            first = DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex, kSpreadBakedDeg);
+        for (uint32 i = 0; i < kSpreadStillFrames; ++i, ++frameIndex)
+            DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex, kSpreadBakedDeg);
+
+        // A jump with no spread running.
+        const TerrainShadowFrame jumped =
+            DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex++, kSpreadJumpDeg);
+        EXPECT_TRUE(TerrainShadowBakeTestAccess::PendingBakeIsFull(bake)) << "every line in the frame of the jump";
+        EXPECT_NEAR(jumped.PublishedTanElevation, RidgeShadowGrid(kSpreadJumpDeg).TanElevation, 1.0e-6f);
+
+        // Back to the first sun, past the jump bound again; then a step that starts a spread.
+        for (uint32 i = 0; i < kSpreadStillFrames; ++i, ++frameIndex)
+            DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex, kSpreadBakedDeg);
+        const TerrainShadowFrame started =
+            DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex++, kSpreadStepDeg);
+        EXPECT_TRUE(started.Baked);
+        EXPECT_FALSE(TerrainShadowBakeTestAccess::PendingBakeIsFull(bake)) << "a step past the hold starts a spread";
+        EXPECT_EQ(TerrainShadowBakeTestAccess::DeclaredLines(bake), RidgeSpreadPartLines(kSpreadStepDeg));
+        EXPECT_NEAR(started.PublishedTanElevation, bakedTan, 1.0e-6f) << "the receivers keep the complete map";
+
+        // A jump during the spread.
+        const TerrainShadowFrame jumpedDuringSpread =
+            DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex++, kFartherJumpDeg);
+        EXPECT_TRUE(TerrainShadowBakeTestAccess::PendingBakeIsFull(bake)) << "every line in the frame of the jump";
+        EXPECT_NEAR(jumpedDuringSpread.PublishedTanElevation, RidgeShadowGrid(kFartherJumpDeg).TanElevation, 1.0e-6f);
+        const TerrainShadowFrame after =
+            DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex++, kFartherJumpDeg);
+        EXPECT_FALSE(after.Baked) << "the jump ended the spread";
+
+        f.Device->DestroyTexture(heights);
+    }
+    f.Down();
+}
+
+// A change of the heights during a spread bakes its lines in the published map at once, and the spread bakes again
+// from the first of them: the spread publishes the map of a one-frame bake of its sun over the new heights.
+TEST(RenderPipelineDeclareTests, TerrainShadowSpreadBakesAgainTheLinesOfAHeightEdit)
+{
+    TerrainFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        auto& terrain = f.Rs->EnsureFeature<TerrainECS::TerrainRenderFeature>();
+        const ViewId v = f.AddView("TerrainShadowSpreadEditView", 1u);
+        if (!ActivateCbtTerrain(f, terrain))
+        {
+            f.Down();
+            GTEST_SKIP() << "staged shader sources or CBT kernels unavailable";
+        }
+        constexpr uint32 kDim = kShadowTestSamples;
+        std::vector<float> heightsData(static_cast<size_t>(kDim) * kDim, 0.0f);
+        for (uint32 z = 0; z < kDim; ++z)
+            heightsData[static_cast<size_t>(z) * kDim + kDim / 2u] = 0.5f;
+        TextureHandle heights{};
+        const uint32 heightIndex = UploadShadowTestHeightTexture(f, heightsData, heights);
+        if (heightIndex == 0u)
+        {
+            f.Down();
+            GTEST_SKIP() << "the device has no bindless textures";
+        }
+        SetShadowTestTerrain(terrain, heights, heightIndex, true);
+        const RenderPipelineBlueprint bp =
+            CompileTestBlueprint(f, kTerrainShadowSpreadBlueprint, "terrain_shadow_spread.rendergraph");
+        EXPECT_FALSE(bp.HasErrors());
+        RenderPipelineInstance instance(*f.Rs, f.Registry);
+        instance.SetBlueprint(bp);
+        FramePools pools(f.Device);
+        using CBTTerrainECS::TerrainShadowBakeTestAccess;
+        auto& cbt = f.Rs->EnsureFeature<CBTTerrainECS::CBTRenderFeature>();
+        const auto& bake = cbt.GetTerrainShadowBake();
+
+        constexpr uint32 kPartsBeforeEdit = 3u;
+        const float bakedTan = RidgeShadowGrid(kSpreadBakedDeg).TanElevation;
+        const uint32 perPart = RidgeSpreadPartLines(kSpreadStepDeg);
+
+        // EXPECT (not ASSERT) from here: an early return would skip f.Down().
+        uint32 frameIndex = 0u;
+        TerrainShadowFrame first{};
+        for (; frameIndex < 16u && !first.Baked; ++frameIndex)
+            first = DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex, kSpreadBakedDeg);
+        for (uint32 i = 0; i < kSpreadStillFrames; ++i, ++frameIndex)
+            DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex, kSpreadBakedDeg);
+        for (uint32 i = 0; i < kPartsBeforeEdit; ++i, ++frameIndex)
+            EXPECT_NEAR(DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex, kSpreadStepDeg)
+                            .PublishedTanElevation,
+                        bakedTan, 1.0e-6f);
+
+        // A 26 m block east of the ridge, on lines that the spread has baked (lines along z, 8 m apart).
+        const float minU = 0.60f, maxU = 0.65f, minV = 0.05f, maxV = 0.10f;
+        const CBTTerrain::TerrainShadowLines editLines = CBTTerrain::TerrainShadowDirtyLines(
+            RidgeShadowGrid(kSpreadStepDeg), RidgeShadowExtent(), minU, minV, maxU, maxV);
+        EXPECT_GT(editLines.Count, 0u);
+        EXPECT_LT(editLines.First + editLines.Count, kPartsBeforeEdit * perPart) << "the spread has baked the lines";
+        for (uint32 z = static_cast<uint32>(std::ceil(minV * (kDim - 1u))); z <= uint32(maxV * (kDim - 1u)); ++z)
+            for (uint32 x = static_cast<uint32>(std::ceil(minU * (kDim - 1u))); x <= uint32(maxU * (kDim - 1u)); ++x)
+                heightsData[static_cast<size_t>(z) * kDim + x] = 0.8f;
+        EXPECT_NE(UploadShadowTestHeightTexture(f, heightsData, heights, kDim, ShadowHeightUploadMode::UpdateExisting),
+                  0u);
+        CBTTerrain::CBTClassifyDesc edit{};
+        edit.TexelCells.Mark(Mathematics::Rect::FromEdges(minU, minV, maxU, maxV));
+        edit.PageCells.Mark(Mathematics::Rect::FromEdges(minU, minV, maxU, maxV));
+        cbt.SetActive(true, edit, 8.0f, Components::kNoTerrainSeaLevel, CBTTerrainECS::CBTRenderFeature::DomainConfig{},
+                      0u);
+        const TerrainShadowFrame edited =
+            DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex++, kSpreadStepDeg);
+        EXPECT_NEAR(edited.PublishedTanElevation, bakedTan, 1.0e-6f);
+        EXPECT_GT(TerrainShadowBakeTestAccess::DeclaredLines(bake), perPart)
+            << "the published map bakes the edit's lines beside the spread's part";
+        cbt.SetActive(true, CBTTerrain::CBTClassifyDesc{}, 8.0f, Components::kNoTerrainSeaLevel,
+                      CBTTerrainECS::CBTRenderFeature::DomainConfig{}, 0u);
+
+        TerrainShadowFrame spread{};
+        for (uint32 i = 0; i < 4u * CBTTerrain::kTerrainShadowSpreadMaxParts; ++i)
+        {
+            spread = DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex++, kSpreadStepDeg, true, 0.0f,
+                                               true);
+            if (spread.PublishedTanElevation != edited.PublishedTanElevation)
+                break;
+        }
+        EXPECT_NEAR(spread.PublishedTanElevation, RidgeShadowGrid(kSpreadStepDeg).TanElevation, 1.0e-6f);
+
+        FramePools referencePools(f.Device);
+        const TerrainShadowFrame reference = DeclareTerrainShadowFrame(f, referencePools, instance, v, terrain,
+                                                                       frameIndex++, kSpreadStepDeg, true, 0.0f, true);
+        ExpectSameMapBits(spread, reference, "a spread with an edit against a one-frame bake");
+
+        f.Device->DestroyTexture(heights);
+    }
+    f.Down();
+}
+
+// The second set of maps exists only from the first bake that takes more than one frame: a sun that stands, and a
+// sun so fast that each bake takes one frame, bake the published set in place and make no second set.
+TEST(RenderPipelineDeclareTests, TerrainShadowMakesItsSecondMapSetAtTheFirstSpread)
+{
+    TerrainFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        auto& terrain = f.Rs->EnsureFeature<TerrainECS::TerrainRenderFeature>();
+        const ViewId v = f.AddView("TerrainShadowSpreadSetView", 1u);
+        if (!ActivateCbtTerrain(f, terrain))
+        {
+            f.Down();
+            GTEST_SKIP() << "staged shader sources or CBT kernels unavailable";
+        }
+        TextureHandle heights{};
+        const uint32 heightIndex = UploadRidgeHeightTexture(f, heights);
+        if (heightIndex == 0u)
+        {
+            f.Down();
+            GTEST_SKIP() << "the device has no bindless textures";
+        }
+        SetShadowTestTerrain(terrain, heights, heightIndex, true);
+        const RenderPipelineBlueprint bp =
+            CompileTestBlueprint(f, kTerrainShadowSpreadBlueprint, "terrain_shadow_spread.rendergraph");
+        EXPECT_FALSE(bp.HasErrors());
+        RenderPipelineInstance instance(*f.Rs, f.Registry);
+        instance.SetBlueprint(bp);
+        FramePools pools(f.Device);
+        using CBTTerrainECS::TerrainShadowBakeTestAccess;
+        const auto& bake = f.Rs->EnsureFeature<CBTTerrainECS::CBTRenderFeature>().GetTerrainShadowBake();
+
+        // EXPECT (not ASSERT) from here: an early return would skip f.Down().
+        uint32 frameIndex = 0u;
+        TerrainShadowFrame first{};
+        for (; frameIndex < 16u && !first.Baked; ++frameIndex)
+            first = DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex, kSpreadBakedDeg);
+        EXPECT_TRUE(first.Baked);
+
+        // From the first bake on, a degree of azimuth a frame moves the shadow by two holds or more in each frame (0.6
+        // texel: the lower edge's shadow is 277 m long): every bake takes one part.
+        constexpr float kFastStepDeg = 1.0f;
+        constexpr uint32 kFastFrames = 20u;
+        uint32 fullBakes = 0u;
+        for (uint32 i = 1u; i <= kFastFrames; ++i, ++frameIndex)
+        {
+            const float azimuth = kFastStepDeg * static_cast<float>(i);
+            const auto before = CBTTerrain::ComputeTerrainShadowGrid(
+                RidgeShadowExtent(), TerrainShadowTestTowardSun(kSpreadBakedDeg, azimuth - kFastStepDeg),
+                ResolveShadowTanHalfAngle(kTerrainShadowSunDiameterDeg));
+            const auto now = CBTTerrain::ComputeTerrainShadowGrid(
+                RidgeShadowExtent(), TerrainShadowTestTowardSun(kSpreadBakedDeg, azimuth),
+                ResolveShadowTanHalfAngle(kTerrainShadowSunDiameterDeg));
+            EXPECT_TRUE(before && now);
+            if (before && now)
+                EXPECT_GE(CBTTerrain::TerrainShadowTipMoveTexels(*before, *now, RidgeShadowExtent()),
+                          CBTTerrain::kTerrainShadowJumpTexels)
+                    << "frame " << i;
+            DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex, kSpreadBakedDeg, false, azimuth);
+            fullBakes += TerrainShadowBakeTestAccess::PendingBakeIsFull(bake) ? 1u : 0u;
+        }
+        EXPECT_EQ(fullBakes, kFastFrames) << "each bake of a sun that moves two holds a frame takes one frame";
+        EXPECT_FALSE(TerrainShadowBakeTestAccess::HasSpreadSet(bake)) << "a sun that moves two holds a frame";
+
+        // Back to the first sun (a jump, in one part), and a sun that stands.
+        for (uint32 i = 0; i < 2u * kSpreadStillFrames; ++i, ++frameIndex)
+            DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex, kSpreadBakedDeg);
+        EXPECT_FALSE(TerrainShadowBakeTestAccess::HasSpreadSet(bake)) << "a sun that stands";
+
+        DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex++, kSpreadStepDeg);
+        EXPECT_FALSE(TerrainShadowBakeTestAccess::PendingBakeIsFull(bake));
+        EXPECT_TRUE(TerrainShadowBakeTestAccess::HasSpreadSet(bake)) << "the first spread makes the second set";
+
+        f.Device->DestroyTexture(heights);
+    }
+    f.Down();
+}
+
+// After a spread made the second set of maps, a still sun over still terrain rests: no frame declares a bake pass or
+// a lit-field pass or bakes a line, and the spread's map stays published.
+TEST(RenderPipelineDeclareTests, TerrainShadowRestsAfterItsSecondMapSetExists)
+{
+    TerrainFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        auto& terrain = f.Rs->EnsureFeature<TerrainECS::TerrainRenderFeature>();
+        const ViewId v = f.AddView("TerrainShadowRestView", 1u);
+        if (!ActivateCbtTerrain(f, terrain))
+        {
+            f.Down();
+            GTEST_SKIP() << "staged shader sources or CBT kernels unavailable";
+        }
+        TextureHandle heights{};
+        const uint32 heightIndex = UploadRidgeHeightTexture(f, heights);
+        if (heightIndex == 0u)
+        {
+            f.Down();
+            GTEST_SKIP() << "the device has no bindless textures";
+        }
+        SetShadowTestTerrain(terrain, heights, heightIndex, true);
+        const RenderPipelineBlueprint bp =
+            CompileTestBlueprint(f, kTerrainShadowSpreadBlueprint, "terrain_shadow_spread.rendergraph");
+        EXPECT_FALSE(bp.HasErrors());
+        RenderPipelineInstance instance(*f.Rs, f.Registry);
+        instance.SetBlueprint(bp);
+        FramePools pools(f.Device);
+        using CBTTerrainECS::TerrainShadowBakeTestAccess;
+        const auto& bake = f.Rs->EnsureFeature<CBTTerrainECS::CBTRenderFeature>().GetTerrainShadowBake();
+
+        // EXPECT (not ASSERT) from here: an early return would skip f.Down().
+        uint32 frameIndex = 0u;
+        TerrainShadowFrame first{};
+        for (; frameIndex < 16u && !first.Baked; ++frameIndex)
+            first = DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex, kSpreadBakedDeg);
+        EXPECT_TRUE(first.Baked);
+        for (uint32 i = 0; i < kSpreadStillFrames; ++i, ++frameIndex)
+            DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex, kSpreadBakedDeg);
+
+        // The step's spread, to the frame of its swap. Each part also declares the lit field's band.
+        uint32 spreadFrames = 0u;
+        uint32 fieldPasses = 0u;
+        while (spreadFrames < 2u * CBTTerrain::kTerrainShadowSpreadMaxParts)
+        {
+            const TerrainShadowFrame spread =
+                DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex++, kSpreadStepDeg);
+            ++spreadFrames;
+            fieldPasses += spread.FieldLitOrder != SIZE_MAX ? 1u : 0u;
+            if (spread.PublishedTanElevation != first.PublishedTanElevation)
+                break;
+        }
+        EXPECT_EQ(spreadFrames, RidgeStepSpreadParts());
+        EXPECT_EQ(fieldPasses, spreadFrames) << "the detector of a lit-field pass reads each part's band";
+        EXPECT_TRUE(TerrainShadowBakeTestAccess::HasSpreadSet(bake));
+
+        for (uint32 i = 0; i < kSpreadStillFrames; ++i, ++frameIndex)
+        {
+            const TerrainShadowFrame rest =
+                DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex, kSpreadStepDeg);
+            EXPECT_FALSE(rest.Baked) << "a bake pass at rest (frame " << i << ")";
+            EXPECT_EQ(rest.FieldLitOrder, SIZE_MAX) << "a lit-field pass at rest (frame " << i << ")";
+            EXPECT_EQ(TerrainShadowBakeTestAccess::DeclaredLines(bake), 0u) << "lines at rest (frame " << i << ")";
+            EXPECT_TRUE(rest.Published) << "frame " << i;
+            EXPECT_NEAR(rest.PublishedTanElevation, RidgeShadowGrid(kSpreadStepDeg).TanElevation, 1.0e-6f)
+                << "the spread's map stays published (frame " << i << ")";
+        }
+        EXPECT_TRUE(TerrainShadowBakeTestAccess::HasSpreadSet(bake)) << "the second set stays at rest";
+
+        f.Device->DestroyTexture(heights);
+    }
+    f.Down();
+}
+
+namespace
+{
+// The stepped sun of the spread rate tests: 15 degrees high, turning in azimuth, so that the ridge's shadow tip moves
+// the same texels in every frame of a constant step.
+constexpr float kRateElevationDeg = 15.0f;
+// The tip rates, in texels a frame: below and above 0.125 texel a frame, and below the bound of two holds a frame.
+constexpr std::array<float, 5> kSteadyTipRates = {0.07f, 0.11f, 0.2f, 0.3f, 0.4f};
+// The steps of the uneven phase, against the mean step: +-10 %.
+constexpr std::array<float, 5> kUnevenSteps = {0.9f, 1.1f, 1.0f, 0.95f, 1.05f};
+constexpr float kUnevenStepDeviation = 0.1f;
+// Frames after a jump before the sun history is full; then even steps, then uneven steps.
+constexpr uint32 kRateWarmFrames = CBTTerrain::kTerrainShadowSunHistory;
+constexpr uint32 kRateEvenFrames = 32u;
+constexpr uint32 kRateUnevenFrames = 32u;
+// The rate whose spread the test compares with a one-frame bake at the sun the plan names: 3 parts.
+constexpr size_t kComparedRate = 2u;
+
+GameEngine::Mathematics::Vector3 RateTowardSun(float azimuthDeg)
+{
+    return TerrainShadowTestTowardSun(kRateElevationDeg, azimuthDeg);
+}
+
+CBTTerrain::TerrainShadowGrid RateGrid(float azimuthDeg)
+{
+    return *CBTTerrain::ComputeTerrainShadowGrid(RidgeShadowExtent(), RateTowardSun(azimuthDeg),
+                                                 ResolveShadowTanHalfAngle(kTerrainShadowSunDiameterDeg));
+}
+
+// The parts of a spread of a sun at `rate` texels a frame: the frames that a map stays within the hold, at most
+// kTerrainShadowSpreadMaxParts.
+uint32 SteadySpreadParts(float rate)
+{
+    const uint32 life = 1u + static_cast<uint32>(std::floor(2.0f * CBTTerrain::kTerrainShadowHoldTexels / rate));
+    return std::min(life, CBTTerrain::kTerrainShadowSpreadMaxParts);
+}
+
+// What one rate's frames showed.
+struct SpreadRateRecord
+{
+    uint32 WholeBakes = 0;
+    uint32 MaxLines = 0;
+    uint64_t Lines = 0;
+    uint64_t MaxFieldWorkgroups = 0;
+    uint64_t FieldWorkgroups = 0;
+    uint32 Publishes = 0;
+    uint32 Frames = 0;
+    float MaxError = 0.0f;
+    std::vector<uint32> Parts;
+};
+
+void RecordSpreadRate(const std::string& name, const SpreadRateRecord& record)
+{
+    using ::testing::Test;
+    const std::string prefix = "Rate" + name;
+    const uint64_t frames = std::max(record.Frames, 1u);
+    Test::RecordProperty(prefix + "WholeBakes", static_cast<int>(record.WholeBakes));
+    Test::RecordProperty(prefix + "MaxLines", static_cast<int>(record.MaxLines));
+    Test::RecordProperty(prefix + "MeanLinesX100", static_cast<int>(record.Lines * 100u / frames));
+    Test::RecordProperty(prefix + "MaxFieldWorkgroups", static_cast<int>(record.MaxFieldWorkgroups));
+    Test::RecordProperty(prefix + "MeanFieldWorkgroupsX100", static_cast<int>(record.FieldWorkgroups * 100u / frames));
+    Test::RecordProperty(prefix + "Publishes", static_cast<int>(record.Publishes));
+    Test::RecordProperty(prefix + "MaxErrorX1000", static_cast<int>(record.MaxError * 1000.0f));
+    const std::vector<uint64_t> parts(record.Parts.begin(), record.Parts.end());
+    Test::RecordProperty(prefix + "Parts", JoinedCounts(parts));
+}
+} // namespace
+
+// A sun that moves the ridge's shadow steadily below two holds a frame, in even or uneven steps, bakes one part a frame
+// once its history is full, in spreads of its rate's parts, and the receivers' map is never a jump from the sun. A
+// jump bakes every line at once; a spread publishes a one-frame bake's map at the sun that the plan names.
+TEST(RenderPipelineDeclareTests, TerrainShadowSpreadsEverySteadySunRateBelowTwoHoldsAFrame)
+{
+    TerrainFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        auto& terrain = f.Rs->EnsureFeature<TerrainECS::TerrainRenderFeature>();
+        const ViewId v = f.AddView("TerrainShadowRateView", 1u);
+        if (!ActivateCbtTerrain(f, terrain))
+        {
+            f.Down();
+            GTEST_SKIP() << "staged shader sources or CBT kernels unavailable";
+        }
+        TextureHandle heights{};
+        const uint32 heightIndex = UploadRidgeHeightTexture(f, heights);
+        if (heightIndex == 0u)
+        {
+            f.Down();
+            GTEST_SKIP() << "the device has no bindless textures";
+        }
+        SetShadowTestTerrain(terrain, heights, heightIndex, true);
+        const RenderPipelineBlueprint bp =
+            CompileTestBlueprint(f, kTerrainShadowSpreadBlueprint, "terrain_shadow_spread.rendergraph");
+        EXPECT_FALSE(bp.HasErrors());
+        RenderPipelineInstance instance(*f.Rs, f.Registry);
+        instance.SetBlueprint(bp);
+        FramePools pools(f.Device);
+        using CBTTerrainECS::TerrainShadowBakeTestAccess;
+        const auto& bake = f.Rs->EnsureFeature<CBTTerrainECS::CBTRenderFeature>().GetTerrainShadowBake();
+        const CBTTerrain::TerrainShadowExtent extent = RidgeShadowExtent();
+        const float tanHalfAngle = ResolveShadowTanHalfAngle(kTerrainShadowSunDiameterDeg);
+        // At 15 degrees the lower edge's shadow is 277 m long: an azimuth turn moves its tip 0.6 texel a degree.
+        constexpr float kProbeDeg = 0.01f;
+        const float texelsPerDegree =
+            CBTTerrain::TerrainShadowTipMoveTexels(RateGrid(0.0f), RateGrid(kProbeDeg), extent) / kProbeDeg;
+        EXPECT_GT(texelsPerDegree, 0.5f);
+
+        // EXPECT (not ASSERT) from here: an early return would skip f.Down().
+        uint32 frameIndex = 0u;
+        float azimuth = 0.0f;
+        bool compared = false;
+        TerrainShadowFrame comparedFrame{};
+        GameEngine::Mathematics::Vector3 comparedSun{};
+        for (size_t rateIndex = 0; rateIndex < kSteadyTipRates.size(); ++rateIndex)
+        {
+            const float rate = kSteadyTipRates[rateIndex];
+            const float stepDeg = rate / texelsPerDegree;
+            const uint32 parts = SteadySpreadParts(rate);
+            const std::string name = std::to_string(static_cast<int>(rate * 100.0f + 0.5f));
+
+            // A jump back to azimuth 0 (the first rate: the first bake) bakes every line and publishes there.
+            azimuth = 0.0f;
+            DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex++, kRateElevationDeg, false, azimuth);
+            EXPECT_TRUE(TerrainShadowBakeTestAccess::PendingBakeIsFull(bake)) << "rate " << rate << ": the jump";
+            EXPECT_EQ(TerrainShadowBakeTestAccess::PublishedGrid(bake), RateGrid(azimuth)) << "rate " << rate;
+
+            std::vector<CBTTerrain::TerrainShadowSunSample> history = {{RateTowardSun(azimuth), frameIndex - 1u}};
+            SpreadRateRecord record{};
+            CBTTerrain::TerrainShadowGrid published = TerrainShadowBakeTestAccess::PublishedGrid(bake);
+            // The spread that runs since the warm-up: its first frame, whether uneven steps planned it, its lines and its
+            // largest part.
+            uint32 spreadStart = 0u;
+            bool spreadRunning = false;
+            bool spreadUneven = false;
+            uint32 spreadLines = 0u;
+            uint32 spreadMaxPart = 0u;
+            bool comparing = false;
+            constexpr uint32 kFrames = kRateWarmFrames + kRateEvenFrames + kRateUnevenFrames;
+            for (uint32 i = 1u; i <= kFrames; ++i, ++frameIndex)
+            {
+                const bool uneven = i > kRateWarmFrames + kRateEvenFrames;
+                azimuth += stepDeg * (uneven ? kUnevenSteps[i % kUnevenSteps.size()] : 1.0f);
+                history.push_back({RateTowardSun(azimuth), frameIndex});
+                if (history.size() > CBTTerrain::kTerrainShadowSunHistory)
+                    history.erase(history.begin());
+                const CBTTerrain::TerrainShadowGrid before = published;
+                const bool readMap = comparing;
+                const TerrainShadowFrame frame = DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex,
+                                                                           kRateElevationDeg, readMap, azimuth, readMap);
+                published = TerrainShadowBakeTestAccess::PublishedGrid(bake);
+                const float error = CBTTerrain::TerrainShadowTipMoveTexels(published, RateGrid(azimuth), extent);
+                EXPECT_LT(error, CBTTerrain::kTerrainShadowJumpTexels) << "rate " << rate << ", frame " << i;
+                const bool started = TerrainShadowBakeTestAccess::StartedSpread(bake);
+                if (started && !compared && rateIndex == kComparedRate && uneven && !comparing)
+                {
+                    // The sun that the plan names from this frame's history and the map that the receivers read.
+                    const auto plan = CBTTerrain::PlanTerrainShadowBake(history, before, extent, tanHalfAngle);
+                    EXPECT_EQ(plan.Action, CBTTerrain::TerrainShadowBakeAction::Spread);
+                    EXPECT_EQ(plan.Parts, parts);
+                    comparedSun = plan.TowardSun;
+                    comparing = true;
+                }
+                if (published != before && comparing && readMap)
+                {
+                    comparedFrame = frame;
+                    compared = true;
+                    comparing = false;
+                }
+                if (i <= kRateWarmFrames)
+                    continue;
+
+                // The frames after the warm-up: no whole bake, one part a frame, the parts of the rate.
+                const uint32 lines = TerrainShadowBakeTestAccess::DeclaredLines(bake);
+                const bool whole = TerrainShadowBakeTestAccess::PendingBakeIsFull(bake);
+                ++record.Frames;
+                record.WholeBakes += whole ? 1u : 0u;
+                record.MaxLines = std::max(record.MaxLines, lines);
+                record.Lines += lines;
+                record.MaxFieldWorkgroups = std::max(record.MaxFieldWorkgroups, frame.FieldWorkgroups);
+                record.FieldWorkgroups += frame.FieldWorkgroups;
+                record.MaxError = std::max(record.MaxError, error);
+                EXPECT_FALSE(whole) << "rate " << rate << ", frame " << i << ": a frame bakes every line";
+                if (started)
+                {
+                    spreadStart = i;
+                    spreadRunning = true;
+                    spreadUneven = uneven;
+                    spreadLines = 0u;
+                    spreadMaxPart = 0u;
+                }
+                spreadLines += lines;
+                spreadMaxPart = std::max(spreadMaxPart, lines);
+                if (published != before)
+                {
+                    ++record.Publishes;
+                    if (spreadRunning)
+                    {
+                        // Each spread bakes every line of its grid once, in parts of at most ceil(lines / parts).
+                        const uint32 spreadParts = i - spreadStart + 1u;
+                        record.Parts.push_back(spreadParts);
+                        // Even steps give the parts of the rate. Uneven steps change the faster half's rate, and the
+                        // fit can shorten a spread, but never to one part.
+                        if (spreadUneven)
+                            EXPECT_GE(spreadParts, 2u) << "rate " << rate << ", frame " << i;
+                        else
+                            EXPECT_EQ(spreadParts, parts) << "rate " << rate << ", frame " << i;
+                        EXPECT_EQ(spreadLines, published.SamplesV) << "rate " << rate << ", frame " << i;
+                        EXPECT_LE(spreadMaxPart, (published.SamplesV + spreadParts - 1u) / spreadParts)
+                            << "rate " << rate << ", frame " << i;
+                    }
+                    spreadRunning = false;
+                }
+            }
+            RecordSpreadRate(name, record);
+            EXPECT_EQ(record.WholeBakes, 0u) << "rate " << rate;
+            EXPECT_GE(record.Publishes, (kRateEvenFrames + kRateUnevenFrames) / (2u * parts) + 1u) << "rate " << rate;
+            // The hold, and the uneven steps' deviation at the newest sun and in the lead.
+            EXPECT_LE(record.MaxError, CBTTerrain::kTerrainShadowHoldTexels + 2.0f * kUnevenStepDeviation * rate)
+                << "rate " << rate;
+        }
+
+        // A jump during the last rate's spread bakes every line in that frame and publishes its sun.
+        azimuth += 10.0f;
+        DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex++, kRateElevationDeg, false, azimuth);
+        EXPECT_TRUE(TerrainShadowBakeTestAccess::PendingBakeIsFull(bake)) << "the jump during a spread";
+        EXPECT_EQ(TerrainShadowBakeTestAccess::PublishedGrid(bake), RateGrid(azimuth));
+
+        // The sun stops: no frame shows a sun a jump away, and the map settles within the hold of it.
+        float stoppedError = 0.0f;
+        for (uint32 i = 0; i < 2u * CBTTerrain::kTerrainShadowSunHistory; ++i, ++frameIndex)
+        {
+            DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex, kRateElevationDeg, false, azimuth);
+            stoppedError = CBTTerrain::TerrainShadowTipMoveTexels(TerrainShadowBakeTestAccess::PublishedGrid(bake),
+                                                                  RateGrid(azimuth), extent);
+            EXPECT_LT(stoppedError, CBTTerrain::kTerrainShadowJumpTexels) << "stopped frame " << i;
+        }
+        EXPECT_LT(stoppedError, CBTTerrain::kTerrainShadowHoldTexels);
+
+        // The compared spread against a one-frame bake on new pools at the sun the plan named.
+        EXPECT_TRUE(compared) << "a spread of the compared rate was published";
+        if (compared)
+        {
+            const GameEngine::Mathematics::Vector3 light(-comparedSun.x, -comparedSun.y, -comparedSun.z);
+            FramePools referencePools(f.Device);
+            const TerrainShadowFrame reference = DeclareTerrainShadowFrame(
+                f, referencePools, instance, v, terrain, frameIndex++, kRateElevationDeg, true, 0.0f, true, &light);
+            EXPECT_TRUE(TerrainShadowBakeTestAccess::PendingBakeIsFull(bake));
+            ExpectSameMapBits(comparedFrame, reference, "a spread against a one-frame bake at the planned sun");
+        }
+
+        f.Device->DestroyTexture(heights);
+    }
+    f.Down();
+}
+
+// The sun turns back while a spread bakes: its tip goes from the published map's 0 to +0.32 texel, which starts a
+// spread for +0.32, and then to -0.23 texel. The spread's map is 0.55 texel from the sun at its last part, so the map
+// that the receivers read after that frame is never the spread's map, and no frame bakes every line.
+TEST(RenderPipelineDeclareTests, TerrainShadowSpreadThatEndsAJumpFromTheSunIsNotPublished)
+{
+    TerrainFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        auto& terrain = f.Rs->EnsureFeature<TerrainECS::TerrainRenderFeature>();
+        const ViewId v = f.AddView("TerrainShadowReversalView", 1u);
+        if (!ActivateCbtTerrain(f, terrain))
+        {
+            f.Down();
+            GTEST_SKIP() << "staged shader sources or CBT kernels unavailable";
+        }
+        TextureHandle heights{};
+        const uint32 heightIndex = UploadRidgeHeightTexture(f, heights);
+        if (heightIndex == 0u)
+        {
+            f.Down();
+            GTEST_SKIP() << "the device has no bindless textures";
+        }
+        SetShadowTestTerrain(terrain, heights, heightIndex, true);
+        const RenderPipelineBlueprint bp =
+            CompileTestBlueprint(f, kTerrainShadowSpreadBlueprint, "terrain_shadow_spread.rendergraph");
+        EXPECT_FALSE(bp.HasErrors());
+        RenderPipelineInstance instance(*f.Rs, f.Registry);
+        instance.SetBlueprint(bp);
+        FramePools pools(f.Device);
+        using CBTTerrainECS::TerrainShadowBakeTestAccess;
+        const auto& bake = f.Rs->EnsureFeature<CBTTerrainECS::CBTRenderFeature>().GetTerrainShadowBake();
+        const CBTTerrain::TerrainShadowExtent extent = RidgeShadowExtent();
+        const float tanHalfAngle = ResolveShadowTanHalfAngle(kTerrainShadowSunDiameterDeg);
+        constexpr float kProbeDeg = 0.01f;
+        const float texelsPerDegree =
+            CBTTerrain::TerrainShadowTipMoveTexels(RateGrid(0.0f), RateGrid(kProbeDeg), extent) / kProbeDeg;
+        constexpr float kOutTexels = 0.32f;
+        constexpr float kBackTexels = -0.23f;
+        const float outDeg = kOutTexels / texelsPerDegree;
+        const float backDeg = kBackTexels / texelsPerDegree;
+
+        // EXPECT (not ASSERT) from here: an early return would skip f.Down().
+        uint32 frameIndex = 0u;
+        std::vector<CBTTerrain::TerrainShadowSunSample> history;
+        for (uint32 i = 0; i <= kSpreadStillFrames; ++i, ++frameIndex)
+        {
+            DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex, kRateElevationDeg, false, 0.0f);
+            history.push_back({RateTowardSun(0.0f), frameIndex});
+            if (history.size() > CBTTerrain::kTerrainShadowSunHistory)
+                history.erase(history.begin());
+        }
+        const CBTTerrain::TerrainShadowGrid still = TerrainShadowBakeTestAccess::PublishedGrid(bake);
+        EXPECT_EQ(still, RateGrid(0.0f));
+
+        // The step out starts a spread for the sun at +0.32 texel (a step has no lead) over more than two parts.
+        history.push_back({RateTowardSun(outDeg), frameIndex});
+        history.erase(history.begin());
+        const auto plan = CBTTerrain::PlanTerrainShadowBake(history, still, extent, tanHalfAngle);
+        EXPECT_EQ(plan.Action, CBTTerrain::TerrainShadowBakeAction::Spread);
+        EXPECT_GT(plan.Parts, 2u);
+        const CBTTerrain::TerrainShadowGrid out = RateGrid(outDeg);
+        EXPECT_LT(CBTTerrain::TerrainShadowTipMoveTexels(
+                      *CBTTerrain::ComputeTerrainShadowGrid(extent, plan.TowardSun, tanHalfAngle), out, extent),
+                  0.01f);
+        DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex++, kRateElevationDeg, false, outDeg);
+        EXPECT_TRUE(TerrainShadowBakeTestAccess::StartedSpread(bake));
+        EXPECT_FALSE(TerrainShadowBakeTestAccess::PendingBakeIsFull(bake));
+
+        // The sun turns back and stays there past the spread's last part and a whole spread more.
+        const CBTTerrain::TerrainShadowGrid back = RateGrid(backDeg);
+        EXPECT_GE(CBTTerrain::TerrainShadowTipMoveTexels(out, back, extent), CBTTerrain::kTerrainShadowJumpTexels);
+        uint32 wholeBakes = 0u;
+        uint32 publishes = 0u;
+        uint64_t lines = TerrainShadowBakeTestAccess::DeclaredLines(bake);
+        float maxError = 0.0f;
+        CBTTerrain::TerrainShadowGrid published = still;
+        for (uint32 i = 1u; i <= 2u * CBTTerrain::kTerrainShadowSpreadMaxParts; ++i, ++frameIndex)
+        {
+            DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex, kRateElevationDeg, false, backDeg);
+            const CBTTerrain::TerrainShadowGrid before = published;
+            published = TerrainShadowBakeTestAccess::PublishedGrid(bake);
+            const float error = CBTTerrain::TerrainShadowTipMoveTexels(published, back, extent);
+            maxError = std::max(maxError, error);
+            wholeBakes += TerrainShadowBakeTestAccess::PendingBakeIsFull(bake) ? 1u : 0u;
+            lines += TerrainShadowBakeTestAccess::DeclaredLines(bake);
+            if (published != before)
+                ++publishes;
+            // The map that is current after this frame, also when the sets swapped in it.
+            EXPECT_LT(error, CBTTerrain::kTerrainShadowJumpTexels) << "frame " << i << " after the turn";
+            EXPECT_NE(published, out) << "frame " << i << " after the turn";
+        }
+        using ::testing::Test;
+        Test::RecordProperty("ReversalWholeBakes", static_cast<int>(wholeBakes));
+        Test::RecordProperty("ReversalPublishes", static_cast<int>(publishes));
+        Test::RecordProperty("ReversalLines", static_cast<int>(lines));
+        Test::RecordProperty("ReversalMaxErrorX1000", static_cast<int>(maxError * 1000.0f));
+        EXPECT_EQ(wholeBakes, 0u);
+        // The published map at 0 is within the hold of the sun at -0.23 texel: it stays.
+        EXPECT_EQ(published, still);
+        EXPECT_LT(CBTTerrain::TerrainShadowTipMoveTexels(published, back, extent), CBTTerrain::kTerrainShadowHoldTexels);
+
+        f.Device->DestroyTexture(heights);
+    }
+    f.Down();
+}
+
+namespace
+{
+// The Vulkan command list keeps the newest markers in a process-wide ring of 128 strings (kDiagMarkerRingSize).
+// A marker longer than its slot's capacity grows the slot, so a frame that records other markers than the frame
+// before can request memory until every slot has held a long marker.
+constexpr uint32_t kDiagnosticMarkerRingSlots = 128u;
+constexpr const char* kLongDiagnosticMarker = "TerrainShadowTest.MarkerRingWarm.MarkerRingWarm.MarkerRingWarm.";
+
+// Declares a pass that records a long marker into each slot of the marker ring.
+void DeclareMarkerRingWarmPass(RenderGraph::RGFrame& frame)
+{
+    frame.AddComputePass(
+        "TerrainShadowTest.MarkerRingWarm", PassPhase::kDefault,
+        [](RenderGraph::RGPassBuilder& pass) { pass.PreventCulling(); },
+        [](RenderGraph::RGContext& ctx) {
+            for (uint32_t slot = 0u; slot < kDiagnosticMarkerRingSlots; ++slot)
+                ctx.Cmd->SetMarker(kLongDiagnosticMarker);
+        });
+}
+} // namespace
+
+// A warm frame of a spread bake (its part, the lit field's band, the swap of the sets) and a warm frame with no bake
+// request no memory. Neither does the declaration of a spread after a rest longer than the pool keeps a resource that
+// no frame imports: the bake finds its carry buffer again.
+TEST(RenderPipelineDeclareTests, TerrainShadowSpreadFramesRequestNoMemory)
+{
+    TerrainFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    std::vector<uint64_t> stillFrames;
+    std::vector<uint64_t> spreadFrames;
+    std::vector<uint64_t> spreadDeclaresAfterRest;
+    uint32 longestRest = 0u;
+    {
+        auto& terrain = f.Rs->EnsureFeature<TerrainECS::TerrainRenderFeature>();
+        const ViewId v = f.AddView("TerrainShadowSpreadAllocView", 1u);
+        if (!ActivateCbtTerrain(f, terrain))
+        {
+            f.Down();
+            GTEST_SKIP() << "staged shader sources or CBT kernels unavailable";
+        }
+        TextureHandle heights{};
+        const uint32 heightIndex = UploadRidgeHeightTexture(f, heights);
+        if (heightIndex == 0u)
+        {
+            f.Down();
+            GTEST_SKIP() << "the device has no bindless textures";
+        }
+        SetShadowTestTerrain(terrain, heights, heightIndex, true);
+        const RenderPipelineBlueprint bp =
+            CompileTestBlueprint(f, kTerrainShadowSpreadBlueprint, "terrain_shadow_spread.rendergraph");
+        EXPECT_FALSE(bp.HasErrors());
+        RenderPipelineInstance instance(*f.Rs, f.Registry);
+        instance.SetBlueprint(bp);
+        FramePools pools(f.Device);
+        using CBTTerrainECS::TerrainShadowBakeTestAccess;
+        f.Rs->EnsureFeature<ShadowMapRenderFeature>();
+        const auto& bake = f.Rs->EnsureFeature<CBTTerrainECS::CBTRenderFeature>().GetTerrainShadowBake();
+
+        RenderGraph::RGFrame frame(f.Device, &pools.Persistent, &pools.Transient, &pools.Ring);
+        const std::vector<Rendering::ViewDesc> views(f.Rs->Views().GetViews().begin(), f.Rs->Views().GetViews().end());
+        std::vector<ViewTargetsRG> targets;
+        targets.reserve(1);
+        // A step of 0.12 degrees per spread; each step waits until the last spread is published and the sun history
+        // holds only the still sun.
+        constexpr uint32 kWarmFrames = 40u;
+        constexpr float kStepDeg = kSpreadStepDeg - kSpreadBakedDeg;
+        constexpr uint32 kStepFrames = 2u * CBTTerrain::kTerrainShadowSpreadMaxParts + 1u;
+        constexpr uint32 kSteppedFrames = kWarmFrames + 3u * kStepFrames;
+        // Then a rest, with one spread at its end.
+        constexpr uint32 kRestEnd =
+            kSteppedFrames + static_cast<uint32>(RenderGraph::RGFrame::kPersistentMaxIdleFrames) + kStepFrames;
+        float elevation = kSpreadBakedDeg;
+        uint32 lastBake = 0u;
+        for (uint32 index = 0u; index < kRestEnd + kStepFrames; ++index)
+        {
+            if (index < kSteppedFrames ? index % kStepFrames == kStepFrames - 1u : index == kRestEnd)
+                elevation += kStepDeg;
+            ExtractedLight sun{};
+            sun.type = GameEngine::Components::LightType::Directional;
+            sun.castsShadows = 1;
+            sun.castsLight = 1;
+            const float e = elevation * GameEngine::Mathematics::Pi / 180.0f;
+            sun.directionWS[0] = -std::cos(e);
+            sun.directionWS[1] = -std::sin(e);
+            sun.directionWS[2] = 0.0f;
+            sun.shadowAngularDiameter = kTerrainShadowSunDiameterDeg;
+            UploadCbtTerrainParams(terrain, index);
+            // A device frame rewinds the per-frame descriptor sets of the frame that used its slot before.
+            ASSERT_TRUE(f.Device->BeginFrame()) << "frame " << index;
+            frame.BeginFrame(index);
+            const RenderGraph::RGTexture color = frame.ImportPersistentTexture("TS.Color", ColorTargetDesc());
+            const RenderGraph::RGTexture depth = frame.ImportPersistentTexture("TS.Depth", DepthTargetDesc());
+            targets.clear();
+            targets.push_back(ViewTargetsRG{v, color, depth, {}});
+            f.Rs->BeginWorldDrawFrame();
+            f.Rs->BuildWorldBatchKeys();
+            f.Rs->SubmitLight(0u, sun);
+            if (index == 0u)
+                DeclareMarkerRingWarmPass(frame);
+            uint64_t declareCount = 0;
+            uint64_t count = 0;
+            {
+                // The render graph declares and records on this thread.
+                const Memory::AllocationCountScope declareAndExecute(Memory::CountWindow::ThisThread);
+                instance.Declare(frame, targets, views);
+                declareCount = declareAndExecute.Count();
+                frame.MarkOutput(color);
+                frame.Execute();
+                count = declareAndExecute.Count();
+            }
+            f.Device->Present();
+            f.Device->WaitForIdle();
+            const bool baked = TerrainShadowBakeTestAccess::DeclaredLines(bake) > 0u;
+            if (baked)
+            {
+                longestRest = std::max(longestRest, index - lastBake);
+                lastBake = index;
+            }
+            if (index < kWarmFrames)
+                continue;
+            // After the rest the declaration alone counts. The recording also makes the draws' descriptor sets again: a
+            // bake moves their upload offsets, and the device drops a set that no frame used for a few frames.
+            if (!baked)
+                stillFrames.push_back(count);
+            else if (index < kRestEnd)
+                spreadFrames.push_back(count);
+            else
+                spreadDeclaresAfterRest.push_back(declareCount);
+        }
+        // A presented frame leaves no frame acquired: the next user of the shared device expects one begun.
+        EXPECT_TRUE(f.Device->BeginFrame());
+        f.Device->DestroyTexture(heights);
+    }
+    f.Down();
+    if (HasFatalFailure())
+        return;
+    RecordProperty("StillFrames", JoinedCounts(stillFrames));
+    RecordProperty("SpreadFrames", JoinedCounts(spreadFrames));
+    RecordProperty("SpreadDeclaresAfterRest", JoinedCounts(spreadDeclaresAfterRest));
+    EXPECT_GT(longestRest, RenderGraph::RGFrame::kPersistentMaxIdleFrames + 1u)
+        << "the rest is long enough for the pool to drop a buffer";
+    EXPECT_GE(spreadFrames.size(), 2u * CBTTerrain::kTerrainShadowSpreadMaxParts) << "the counted frames hold spreads";
+    EXPECT_FALSE(stillFrames.empty());
+    EXPECT_FALSE(spreadDeclaresAfterRest.empty());
+    if (spreadFrames.empty() || stillFrames.empty() || spreadDeclaresAfterRest.empty())
+        return;
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+    EXPECT_EQ(std::ranges::max(spreadFrames), 0u) << "a warm spread frame requests memory";
+    EXPECT_EQ(std::ranges::max(spreadDeclaresAfterRest), 0u)
+        << "a spread after a long rest makes its carry buffer again";
+    EXPECT_EQ(std::ranges::max(stillFrames), 0u) << "a warm frame with no bake requests memory";
+}
+
+enum class PagedShadowShape
+{
+    Step,
+    Ridge
+};
+
+static void CheckPagedTerrainShadow(PagedShadowShape shape)
 {
     TerrainFixture f;
     if (!f.Up())
@@ -35139,7 +41916,7 @@ TEST(RenderPipelineDeclareTests, TerrainShadowOfAPagedTerrainReadsTheGroundItDra
         }
         SetShadowTestTerrain(terrain, heights, heightIndex, true);
 
-        // The height pages of the same terrain (SetShadowTestTerrain's handle and lattice), the whole step.
+        // Only the pages hold the ridge. The fallback texture contains a step in both cases.
         auto& pageFeature = f.Rs->EnsureFeature<TerrainECS::TerrainPageFeature>();
         PageStreaming::GeneratedHeightLattice lattice;
         lattice.Source = PageStreaming::GeneratedHeightSource::Function;
@@ -35147,17 +41924,22 @@ TEST(RenderPipelineDeclareTests, TerrainShadowOfAPagedTerrainReadsTheGroundItDra
         lattice.TileSamples = kShadowTestSamples;
         lattice.TilesX = 1;
         lattice.TilesZ = 1;
-        lattice.FunctionIdentity = 1u;
-        lattice.FunctionRow = [](float32, std::span<const float32> localX, float32, std::span<float32> out)
+        lattice.FunctionIdentity = shape == PagedShadowShape::Ridge ? 2u : 1u;
+        lattice.FunctionRow = [shape](float32, std::span<const float32> localX, float32, std::span<float32> out)
         {
             for (size_t i = 0; i < localX.size(); ++i)
-                out[i] = localX[i] >= kStepX ? kHigh : kLow;
+            {
+                if (shape == PagedShadowShape::Ridge)
+                    out[i] = localX[i] == kStepX ? kHigh : 0.0f;
+                else
+                    out[i] = localX[i] >= kStepX ? kHigh : kLow;
+            }
             return true;
         };
         TerrainECS::PagedTerrainRequest request;
         request.Terrain = 3u;
         request.TerrainGeneration = 1u;
-        request.SourceIdentity = 1u;
+        request.SourceIdentity = lattice.FunctionIdentity;
         request.Source.Generated = std::make_shared<const PageStreaming::GeneratedHeightPageProvider>(lattice);
         request.Shape.LatticeSizeX = 512.0f;
         request.Shape.LatticeSizeZ = 512.0f;
@@ -35196,7 +41978,6 @@ TEST(RenderPipelineDeclareTests, TerrainShadowOfAPagedTerrainReadsTheGroundItDra
         FramePools pools(f.Device);
 
         // The pages become readable a frame after the upload pass that writes them; the last frame reads the map.
-        // EXPECT (not ASSERT) from here: an early return would skip f.Down().
         constexpr uint32 kFrames = 8u;
         TerrainShadowFrame frame{};
         for (uint32 frameIndex = 0u; frameIndex < kFrames; ++frameIndex)
@@ -35204,6 +41985,18 @@ TEST(RenderPipelineDeclareTests, TerrainShadowOfAPagedTerrainReadsTheGroundItDra
         EXPECT_TRUE(frame.Published);
         EXPECT_TRUE(pageFeature.CacheTexture().IsValid()) << "the height pages never became readable: the test is void";
         ASSERT_EQ(frame.Map.size(), size_t(frame.MapSide) * frame.MapSide) << "the map was not read back";
+
+        if (shape == PagedShadowShape::Ridge)
+        {
+            ExpectBakedRidgeMatchesReference(frame, 15.0f, 20u);
+            const TerrainShadowFrame lowSun =
+                DeclareTerrainShadowFrame(f, pools, instance, v, terrain, kFrames, 5.0f, true);
+            EXPECT_TRUE(lowSun.Published);
+            EXPECT_TRUE(lowSun.Baked);
+            ExpectBakedRidgeMatchesReference(lowSun, 5.0f, 0u);
+            f.Device->DestroyTexture(heights);
+            return;
+        }
 
         // The sun lies along +X, so u runs along x and v along z from the grid's center (256, 256).
         size_t compared = 0, shadowed = 0, groundOff = 0;
@@ -35225,16 +42018,54 @@ TEST(RenderPipelineDeclareTests, TerrainShadowOfAPagedTerrainReadsTheGroundItDra
                                  ? 0u
                                  : 1u;
             }
-        RecordProperty("ComparedSamples", static_cast<int>(compared));
-        RecordProperty("NotLitByOneMeter", static_cast<int>(shadowed));
-        RecordProperty("HighestClearance", std::to_string(highest));
-        RecordProperty("GroundNotDrawnGround", static_cast<int>(groundOff));
+        ::testing::Test::RecordProperty("ComparedSamples", static_cast<int>(compared));
+        ::testing::Test::RecordProperty("NotLitByOneMeter", static_cast<int>(shadowed));
+        ::testing::Test::RecordProperty("HighestClearance", std::to_string(highest));
+        ::testing::Test::RecordProperty("GroundNotDrawnGround", static_cast<int>(groundOff));
         EXPECT_GE(compared, 20u) << "the ground west of the step is not in the map: the test cannot tell";
         EXPECT_EQ(shadowed, 0u) << shadowed << " of " << compared << " samples west of the step are not lit by 1 m "
                                 << "(highest clearance " << highest << " m): the bake read another ground than the "
                                 << "pages the terrain draws";
         EXPECT_EQ(groundOff, 0u) << groundOff << " of " << compared << " samples west of the step store a ground other "
                                  << "than the drawn 28.8 m, which the receivers measure their height from";
+
+        // The paged draw has the level rule of its page lattice, the rule its pages are requested by, so far paged
+        // ground reads the lit field in both modes: the surface from the draw-level block, the ray-traced mask from
+        // the scale the map is published with (#6843).
+        {
+            const auto& levelRule = f.Rs->EnsureFeature<CBTTerrainECS::CBTRenderFeature>();
+            const Rendering::CameraData camera = f.Rs->Views().ResolveCameraData(v);
+            const TerrainECS::PageLevelView view =
+                TerrainECS::MakePageLevelView(TerrainECS::kPageLevelReferenceRows,
+                                              2.0f * std::atan(1.0f / std::abs(camera.proj[1][1])),
+                                              levelRule.GetTargetPixelError());
+            constexpr float kFar = 1000.0f;
+            const float level0Texel = 512.0f / static_cast<float>(kShadowTestSamples - 1u);
+            const float requested = TerrainECS::GeometryPageLevel(kFar, level0Texel, view);
+            const float drawn = levelRule.GetDrawLevelScale() > 0.0f
+                                    ? std::log2(kFar * levelRule.GetDrawLevelScale())
+                                    : -std::numeric_limits<float>::infinity();
+            EXPECT_NEAR(drawn, requested, 1.0e-4f) << "the paged draw has no level rule of its pages, so its far ground "
+                                                   << "sets no receiver and never reads the lit field";
+            EXPECT_EQ(frame.DrawLevelScale, levelRule.GetDrawLevelScale())
+                << "the map is published without the paged draw's level scale, so the ray-traced mask's far paged "
+                << "ground never reads the lit field";
+
+            // The block the paged draw binds: a level rule, and no height or normal chain. The vertex modifier keeps
+            // the cached corners on lattice 0, and ground with no resident page sets no receiver, as on a draw
+            // without a level rule.
+            const std::vector<DrawCommand> draws = TerrainForwardDraws(*f.Rs, v);
+            EXPECT_EQ(draws.size(), 1u) << "the view draws the terrain once";
+            const std::optional<CBTTerrain::CBTDrawLevelParams> bound =
+                draws.empty() ? std::nullopt : ReadCbtDrawLevel(*f.Device, draws[0]);
+            EXPECT_TRUE(bound.has_value()) << "the paged draw binds no draw-level block";
+            if (bound)
+            {
+                EXPECT_GT(bound->Eye[3], 0.0f) << "the paged draw binds no level rule";
+                EXPECT_EQ(bound->Lattice[0], 0u) << "the paged draw reads a height chain built for no lattice";
+                EXPECT_EQ(bound->Lattice[1], 0u) << "the paged draw reads a normal chain it does not provision";
+            }
+        }
 
         // At rest no line bakes; a change of the pages alone (an assign, a release, a fade step) bakes the lines
         // that cross it.
@@ -35316,6 +42147,82 @@ TEST(RenderPipelineDeclareTests, TerrainShadowOfAPagedTerrainReadsTheGroundItDra
         EXPECT_GT(skippedCompared, 0u) << "the new image was not read back";
         EXPECT_EQ(skippedUndefined, 0u) << skippedUndefined << " of " << skippedCompared << " samples of a new image "
                                         << "whose bake did not run hold another value than no terrain shadow";
+
+        f.Device->DestroyTexture(heights);
+    }
+    f.Down();
+}
+
+// A paged step terrain (32 m east of x = 256 m, 28.8 m west of it; 0 west of it in the height texture), sun 15
+// degrees in the east: the ground 32 to 96 m west of the step is lit by its flat-ground margin, -8 m x tan 15
+// degrees, its stored ground is the drawn 28.8 m, and a change of the pages alone bakes the lines that cross it.
+TEST(RenderPipelineDeclareTests, TerrainShadowOfAPagedTerrainReadsTheGroundItDraws)
+{
+    CheckPagedTerrainShadow(PagedShadowShape::Step);
+}
+
+TEST(RenderPipelineDeclareTests, PagedTerrainShadowMatchesTheRidgeAtTwoSunElevations)
+{
+    CheckPagedTerrainShadow(PagedShadowShape::Ridge);
+}
+
+// A unified terrain without a height chain (2 x 2 samples: no coarser level to store) has no normal chain, so its
+// surface sets no shadow receiver. Its draw publishes no level rule, so the ray-traced mask, which reads the scale
+// the map is published with, reads the terrain shadow on the same receiver as the raster surface.
+TEST(RenderPipelineDeclareTests, TerrainShadowOfAUnifiedTerrainWithoutAHeightChainHasNoDrawLevel)
+{
+    TerrainFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        constexpr uint32 kSide = 2u;
+        static_assert(CBTTerrain::CBTHeightChainTopLevel(kSide, kSide) == 0u, "the lattice must have no height chain");
+        auto& terrain = f.Rs->EnsureFeature<TerrainECS::TerrainRenderFeature>();
+        const ViewId v = f.AddView("TerrainShadowChainlessView", 1u);
+        if (!ActivateCbtTerrain(f, terrain))
+        {
+            f.Down();
+            GTEST_SKIP() << "staged shader sources or CBT kernels unavailable";
+        }
+        TextureHandle heights{};
+        const uint32 heightIndex =
+            UploadShadowTestHeightTexture(f, std::vector<float>(size_t(kSide) * kSide, 0.5f), heights, kSide);
+        if (heightIndex == 0u)
+        {
+            f.Down();
+            GTEST_SKIP() << "the device has no bindless textures";
+        }
+        SetShadowTestTerrain(terrain, heights, heightIndex, true);
+        const RenderPipelineBlueprint bp = CompileTestBlueprint(f, R"json({
+          "schemaVersion": 2, "pipelineName": "TerrainShadowChainlessTest",
+          "passes": [
+            { "id": "Upload", "type": "TerrainUpload" },
+            { "id": "Terrain", "type": "CBTRender" },
+            { "id": "Prepass", "type": "DepthPrepass", "clearDepthValue": 0.0 },
+            { "id": "World", "type": "WorldRender" }
+          ]
+        })json", "terrain_shadow_chainless.rendergraph");
+        EXPECT_FALSE(bp.HasErrors());
+        RenderPipelineInstance instance(*f.Rs, f.Registry);
+        instance.SetBlueprint(bp);
+        FramePools pools(f.Device);
+        const TerrainShadowFrame frame = DeclareTerrainShadowFrame(f, pools, instance, v, terrain, 0u, 15.0f, true);
+        EXPECT_TRUE(frame.Published) << "the terrain shadow was not published: the test cannot tell";
+
+        const std::vector<DrawCommand> draws = TerrainForwardDraws(*f.Rs, v);
+        EXPECT_EQ(draws.size(), 1u) << "the view draws the terrain once";
+        const std::optional<CBTTerrain::CBTDrawLevelParams> uploaded =
+            draws.empty() ? std::nullopt : ReadCbtDrawLevel(*f.Device, draws[0]);
+        EXPECT_TRUE(uploaded.has_value()) << "the unified draw binds no draw-level block";
+        if (uploaded)
+        {
+            EXPECT_EQ(uploaded->Lattice[0], 0u) << "the draw reads a height chain its lattice does not have";
+            EXPECT_EQ(uploaded->Lattice[1], 0u) << "the draw reads a normal chain its lattice does not have";
+            EXPECT_EQ(uploaded->Eye[3], 0.0f) << "the draw has a level rule its surface does not use";
+        }
+        EXPECT_EQ(frame.DrawLevelScale, 0.0f)
+            << "the map is published with a draw level scale, so the ray-traced mask reads the lit field where the "
+            << "raster surface sets no receiver";
 
         f.Device->DestroyTexture(heights);
     }
@@ -35440,6 +42347,94 @@ TEST(RenderPipelineDeclareTests, TheTerrainShadowCastersEndAtTheAuthoredSize)
     EXPECT_FLOAT_EQ(none.CasterSizeZ, 600.0f);
 }
 
+// A line of the largest map (4,096 samples, 256 runs of the first step and 64 tiles of the second) is baked over its
+// whole width: a wall near the terrain's sunward end shades nearly all of it, so the last doubling step of the runs
+// counts. The clearance's sign and the distance are compared with the wall's shadow on flat ground.
+TEST(RenderPipelineDeclareTests, TerrainShadowBakesTheWidestLine)
+{
+    TerrainFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No GPU device available";
+    {
+        auto& terrain = f.Rs->EnsureFeature<TerrainECS::TerrainRenderFeature>();
+        const ViewId v = f.AddView("TerrainShadowView", 1u);
+        if (!ActivateCbtTerrain(f, terrain))
+        {
+            f.Down();
+            GTEST_SKIP() << "staged shader sources or CBT kernels unavailable";
+        }
+        // 2,896 heights over 512 m: the diagonal holds 4,096 samples. The wall is 32 m high and eight cells thick.
+        constexpr uint32 kDim = 2896u;
+        constexpr float kSide = 512.0f;
+        constexpr float kCell = kSide / float(kDim - 1u);
+        constexpr uint32 kWall = 2534u;
+        constexpr uint32 kWallEnd = kWall + 8u;
+        std::vector<float> field(size_t(kDim) * kDim);
+        for (uint32 z = 0; z < kDim; ++z)
+            std::fill_n(field.begin() + std::ptrdiff_t(size_t(z) * kDim + kWall), kWallEnd - kWall + 1u, 0.5f);
+        TextureHandle heights{};
+        const uint32 heightIndex = UploadShadowTestHeightTexture(f, field, heights, kDim);
+        if (heightIndex == 0u)
+        {
+            f.Down();
+            GTEST_SKIP() << "the device has no bindless textures";
+        }
+        SetShadowTestTerrain(terrain, heights, heightIndex, true);
+        const RenderPipelineBlueprint bp =
+            CompileTestBlueprint(f, kTerrainShadowSpreadBlueprint, "terrain_shadow_widest_line.rendergraph");
+        EXPECT_FALSE(bp.HasErrors());
+        RenderPipelineInstance instance(*f.Rs, f.Registry);
+        instance.SetBlueprint(bp);
+        FramePools pools(f.Device);
+        constexpr float kSunDeg = 3.0f;
+        TerrainShadowFrame frame{};
+        for (uint32 i = 0; i < 16u && !frame.Baked; ++i)
+            frame = DeclareTerrainShadowFrame(f, pools, instance, v, terrain, i, kSunDeg, true, 45.0f);
+        EXPECT_TRUE(frame.Baked);
+        EXPECT_EQ(frame.SamplesU, CBTTerrain::kTerrainShadowMaxSide);
+        EXPECT_EQ(frame.Map.size(), size_t(frame.MapSide) * frame.MapSide) << "the map was not read back";
+
+        const float tanSun = std::tan(kSunDeg * GameEngine::Mathematics::Pi / 180.0f);
+        const float across = std::sqrt(0.5f);
+        size_t shadowed = 0, lit = 0, wrongSign = 0, wrongDistance = 0;
+        uint32 firstShadowed = frame.SamplesU, lastShadowed = 0;
+        for (uint32 line = 0; !frame.Map.empty() && line < frame.SamplesV; ++line)
+            for (uint32 k = 0; k < frame.SamplesU; ++k)
+            {
+                const float along = frame.UMin + float(k) * frame.MapTexel;
+                const float side = frame.VMin + float(line) * frame.MapTexel;
+                const float x = 0.5f * kSide + (along - side) * across;
+                const float z = 0.5f * kSide + (along + side) * across;
+                const float distance = (float(kWall) * kCell - x) / across;
+                // Flat ground on the terrain, before the wall, whose light passes the wall's line on the terrain.
+                if (x < 0.0f || z < 0.0f || distance < 2.0f || z + distance * across > kSide)
+                    continue;
+                const float clearance = 32.0f - distance * tanSun;
+                if (std::fabs(clearance) < 0.5f)
+                    continue;
+                const size_t at = size_t(line) * frame.MapSide + k;
+                wrongSign += (frame.Map[at] > 0.0f) != (clearance > 0.0f) ? 1u : 0u;
+                if (clearance < 0.0f)
+                {
+                    ++lit;
+                    continue;
+                }
+                ++shadowed;
+                // RG16F holds a distance of up to 1,024 m to half a meter.
+                wrongDistance += std::fabs(frame.Distances[at] - distance) <= 1.0f ? 0u : 1u;
+                firstShadowed = std::min(firstShadowed, k);
+                lastShadowed = std::max(lastShadowed, k);
+            }
+        EXPECT_GT(shadowed, 1'000'000u);
+        EXPECT_GT(lit, 1'000u);
+        EXPECT_GT(lastShadowed - firstShadowed, 3'300u) << "the shadow spans most of the map's runs";
+        EXPECT_EQ(wrongSign, 0u) << "of " << shadowed + lit << " samples";
+        EXPECT_EQ(wrongDistance, 0u) << "of " << shadowed << " samples in the wall's shadow";
+        f.Device->DestroyTexture(heights);
+    }
+    f.Down();
+}
+
 // The terrain shadow's lit field (TerrainShadowFieldLit): a far terrain pixel reads the share of the map's
 // samples it covers that see the sun and how far their occluders lie, so its level 0 must be exactly that
 // share over each 2 x 2 samples of the baked map (a sample is lit when its clearance is at most 0 or it lies
@@ -35532,6 +42527,369 @@ TEST(RenderPipelineDeclareTests, TerrainShadowLitFieldAveragesTheMapsSamples)
         EXPECT_GT(octavesMax, 1.0f) << "the ridge's shadow casters are not in the field: the test cannot tell the octaves";
         EXPECT_EQ(octavesMismatched, 0u) << "the lit field's occluder octaves are not the mean over the map's samples";
         f.Device->DestroyTexture(heights);
+    }
+    f.Down();
+}
+
+// After a partial dirty-line bake, TerrainShadowFieldLit rebuilds only the dirty band at every mip level
+// (including odd dimensions, consecutive edits, and boundary edits) to match a fresh full rebuild byte for byte,
+// and falls back to a full rebuild when the field is fresh or a prior record failed.
+TEST(RenderPipelineDeclareTests, TerrainShadowLitFieldPartialBakeRebuildsOnlyDirtyBandBitExactAcrossAllMips)
+{
+    TerrainFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No GPU device available";
+    {
+        auto& terrain = f.Rs->EnsureFeature<TerrainECS::TerrainRenderFeature>();
+        const ViewId v = f.AddView("TerrainShadowDirtyBandView", 1u);
+        if (!ActivateCbtTerrain(f, terrain))
+        {
+            f.Down();
+            GTEST_SKIP() << "staged shader sources or CBT kernels unavailable";
+        }
+
+        // 129 x 129 height lattice over 512 m (128 cells -> mapSide = 183, odd; field side = 91, odd;
+        // 7 mip levels: 91, 45, 22, 11, 5, 2, 1) so odd-to-even and odd-to-odd mip transitions are exercised.
+        constexpr uint32 kDim = 129u;
+        std::vector<float> heightsData(static_cast<size_t>(kDim) * kDim, 0.0f);
+        for (uint32 z = 0; z < kDim; ++z)
+            for (uint32 x = 0; x < kDim; ++x)
+            {
+                const float u = static_cast<float>(x) / static_cast<float>(kDim - 1u);
+                const float w = static_cast<float>(z) / static_cast<float>(kDim - 1u);
+                // Baseline relief across the terrain so every quadrant has non-trivial shadows and octaves.
+                float h = 0.0f;
+                if (x == kDim / 2u)
+                    h = 0.45f;
+                else if (x == kDim / 4u && z >= kDim / 6u && z <= (5u * kDim) / 6u)
+                    h = 0.30f;
+                h += 0.08f * std::sin(u * 12.0f) * std::cos(w * 10.0f);
+                heightsData[static_cast<size_t>(z) * kDim + x] = std::max(h, 0.0f);
+            }
+
+        TextureHandle heights{};
+        const uint32 heightIndex = UploadShadowTestHeightTexture(f, heightsData, heights, kDim);
+        if (heightIndex == 0u)
+        {
+            f.Down();
+            GTEST_SKIP() << "the device has no bindless textures";
+        }
+        SetShadowTestTerrain(terrain, heights, heightIndex, true);
+
+        const RenderPipelineBlueprint bp = CompileTestBlueprint(f, R"json({
+          "schemaVersion": 2, "pipelineName": "TerrainShadowDirtyBandTest",
+          "passes": [
+            { "id": "Upload", "type": "TerrainUpload" },
+            { "id": "Terrain", "type": "CBTRender" },
+            { "id": "Prepass", "type": "DepthPrepass", "clearDepthValue": 0.0 },
+            { "id": "World", "type": "WorldRender" }
+          ]
+        })json", "terrain_shadow_dirty_band.rendergraph");
+        EXPECT_FALSE(bp.HasErrors());
+        RenderPipelineInstance instance(*f.Rs, f.Registry);
+        instance.SetBlueprint(bp);
+        FramePools pools(f.Device);
+
+        auto& cbt = f.Rs->EnsureFeature<CBTTerrainECS::CBTRenderFeature>();
+        auto& bake = cbt.GetTerrainShadowBake();
+        using CBTTerrainECS::TerrainShadowBakeTestAccess;
+
+        // Angled sun azimuth (25 deg) so dirty rects span diagonal strips rather than pure axis-aligned rows.
+        constexpr float kSunAzimuthDeg = 25.0f;
+        constexpr float kSunElevationDeg = 15.0f;
+
+        // 1. Initial full bake + full lit field build.
+        uint32 frameIndex = 0u;
+        TerrainShadowFrame initial{};
+        for (; frameIndex < 16u && !initial.Baked; ++frameIndex)
+            initial = DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex, kSunElevationDeg, false,
+                                                kSunAzimuthDeg, true);
+        EXPECT_TRUE(initial.Baked);
+        EXPECT_TRUE(initial.Published);
+        EXPECT_EQ(initial.MapSide, 183u) << "odd map side exercises odd-to-even and odd-to-odd mip levels";
+        EXPECT_EQ(initial.FieldLevels, 7u);
+        EXPECT_TRUE(initial.FieldWasFull);
+        const uint64_t fullWorkgroups = initial.FieldWorkgroups;
+        EXPECT_EQ(fullWorkgroups, 196u); // 12^2 + 6^2 + 3^2 + 2^2 + 1^2 + 1^2 + 1^2
+
+        // 2. Steady-state frame: no edit -> no bake, no lit-field rebuild.
+        const TerrainShadowFrame steady = DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex++,
+                                                                    kSunElevationDeg, false, kSunAzimuthDeg, false);
+        EXPECT_FALSE(steady.Baked);
+        EXPECT_EQ(steady.FieldWorkgroups, 0u);
+        EXPECT_EQ(steady.FieldDispatches, 0u);
+
+        // 3. Sculpt a small interior peak (UV [0.39, 0.42] x [0.39, 0.42]) and run a partial bake.
+        auto sculptBox = [&](float minU, float minV, float maxU, float maxV, float peakHeight)
+        {
+            const uint32 x0 = static_cast<uint32>(std::ceil(minU * static_cast<float>(kDim - 1u)));
+            const uint32 x1 = static_cast<uint32>(std::floor(maxU * static_cast<float>(kDim - 1u)));
+            const uint32 z0 = static_cast<uint32>(std::ceil(minV * static_cast<float>(kDim - 1u)));
+            const uint32 z1 = static_cast<uint32>(std::floor(maxV * static_cast<float>(kDim - 1u)));
+            for (uint32 z = z0; z <= z1 && z < kDim; ++z)
+                for (uint32 x = x0; x <= x1 && x < kDim; ++x)
+                    heightsData[static_cast<size_t>(z) * kDim + x] = peakHeight;
+            EXPECT_NE(UploadShadowTestHeightTexture(f, heightsData, heights, kDim,
+                                                    ShadowHeightUploadMode::UpdateExisting),
+                      0u);
+            CBTTerrain::CBTClassifyDesc edit{};
+            edit.TexelCells.Mark(Mathematics::Rect::FromEdges(minU, minV, maxU, maxV));
+            edit.PageCells.Mark(Mathematics::Rect::FromEdges(minU, minV, maxU, maxV));
+            cbt.SetActive(true, edit, 8.0f, Components::kNoTerrainSeaLevel,
+                          CBTTerrainECS::CBTRenderFeature::DomainConfig{}, 0u);
+        };
+
+        auto expectedBandWorkgroups = [&](float minU, float minV, float maxU, float maxV) -> uint64_t
+        {
+            const float az = kSunAzimuthDeg * GameEngine::Mathematics::Pi / 180.0f;
+            const float el = kSunElevationDeg * GameEngine::Mathematics::Pi / 180.0f;
+            const Mathematics::Vector3 towardSun(std::cos(el) * std::cos(az), std::sin(el),
+                                                 std::cos(el) * std::sin(az));
+            const CBTTerrain::TerrainShadowExtent extent{512.0f, 512.0f, kDim - 1u, kDim - 1u, 64.0f};
+            const auto grid = CBTTerrain::ComputeTerrainShadowGrid(
+                extent, towardSun, ResolveShadowTanHalfAngle(kTerrainShadowSunDiameterDeg));
+            const uint32 mapSide = CBTTerrain::TerrainShadowMapSide(extent);
+            if (!grid || mapSide < 2u)
+                return 0u;
+            const CBTTerrain::TerrainShadowLines lines =
+                CBTTerrain::TerrainShadowDirtyLines(*grid, extent, minU, minV, maxU, maxV);
+            const uint32 levels = CBTTerrain::TerrainShadowFieldLevels(mapSide);
+            uint64_t groups = 0;
+            for (uint32 l = 0u; l < levels; ++l)
+            {
+                const auto xRange = CBTTerrain::TerrainShadowFieldDirtyRange(mapSide, {0u, grid->SamplesU}, l);
+                const auto yRange = CBTTerrain::TerrainShadowFieldDirtyRange(mapSide, lines, l);
+                if (xRange.Empty() || yRange.Empty())
+                    break;
+                const uint32 gx = (xRange.Count() + 7u) / 8u;
+                const uint32 gy = (yRange.Count() + 7u) / 8u;
+                groups += static_cast<uint64_t>(gx) * gy;
+            }
+            return groups;
+        };
+
+        sculptBox(0.39f, 0.39f, 0.42f, 0.42f, 0.95f);
+        const TerrainShadowFrame partial1 = DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex++,
+                                                                      kSunElevationDeg, false, kSunAzimuthDeg, true);
+        EXPECT_TRUE(partial1.Baked);
+        EXPECT_FALSE(TerrainShadowBakeTestAccess::PendingBakeIsFull(bake)) << "sculpt must trigger a partial bake";
+        EXPECT_FALSE(partial1.FieldWasFull) << "partial bake must not rebuild the whole lit field";
+        const uint64_t expectedPartial1 = expectedBandWorkgroups(0.39f, 0.39f, 0.42f, 0.42f);
+        EXPECT_EQ(partial1.FieldWorkgroups, expectedPartial1);
+        EXPECT_GT(partial1.FieldWorkgroups, 0u);
+        EXPECT_LT(partial1.FieldWorkgroups * 3u, fullWorkgroups)
+            << "partial lit-field rebuild dispatched " << partial1.FieldWorkgroups << " workgroups vs "
+            << fullWorkgroups << " full";
+        RecordProperty("FullWorkgroups", static_cast<int>(fullWorkgroups));
+        RecordProperty("Partial1Workgroups", static_cast<int>(partial1.FieldWorkgroups));
+        RecordProperty("Partial1Dispatches", static_cast<int>(partial1.FieldDispatches));
+
+        // Prove the sculpt actually altered the lit field (otherwise parity would be vacuous).
+        EXPECT_EQ(partial1.FieldMipBytes.size(), initial.FieldMipBytes.size());
+        if (!partial1.FieldMipBytes.empty() && !initial.FieldMipBytes.empty())
+            EXPECT_NE(partial1.FieldMipBytes[0], initial.FieldMipBytes[0]) << "the sculpt must change the lit field";
+
+        // 4. Consecutive partial edit near the top-right corner (boundary lines).
+        sculptBox(0.95f, 0.95f, 0.99f, 0.99f, 0.90f);
+        const TerrainShadowFrame partial2 = DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex++,
+                                                                      kSunElevationDeg, false, kSunAzimuthDeg, true);
+        EXPECT_TRUE(partial2.Baked);
+        EXPECT_FALSE(partial2.FieldWasFull);
+        const uint64_t expectedPartial2 = expectedBandWorkgroups(0.95f, 0.95f, 0.99f, 0.99f);
+        EXPECT_EQ(partial2.FieldWorkgroups, expectedPartial2);
+        EXPECT_LT(partial2.FieldWorkgroups * 3u, fullWorkgroups)
+            << "boundary partial rebuild dispatched " << partial2.FieldWorkgroups << " workgroups vs "
+            << fullWorkgroups << " full";
+        RecordProperty("Partial2Workgroups", static_cast<int>(partial2.FieldWorkgroups));
+
+        // Clear pending edit for the reference full rebuild.
+        cbt.SetActive(true, CBTTerrain::CBTClassifyDesc{}, 8.0f, Components::kNoTerrainSeaLevel,
+                      CBTTerrainECS::CBTRenderFeature::DomainConfig{}, 0u);
+
+        // 5. Fresh full rebuild on a separate persistent pool with the same modified heightfield:
+        //    the field equals a full rebuild at every level, byte for byte.
+        {
+            FramePools referencePools(f.Device);
+            const TerrainShadowFrame reference = DeclareTerrainShadowFrame(
+                f, referencePools, instance, v, terrain, frameIndex++, kSunElevationDeg, false, kSunAzimuthDeg, true);
+            EXPECT_TRUE(reference.Baked);
+            EXPECT_TRUE(reference.FieldWasFull);
+            EXPECT_EQ(reference.FieldWorkgroups, fullWorkgroups);
+            ExpectFieldMipsBitEqual(partial2.FieldMipBytes, reference.FieldMipBytes, partial2.MapSide,
+                                    "consecutive partial dirty-band rebuilds");
+        }
+
+        // 6. Fresh-field + partial-bake edge case: restore steady state on `pools`, release only the lit field
+        //    (so the lit field is fresh while the clearance map stays persistent), then sculpt a few lines.
+        //    Must rebuild the full lit field (all workgroups) and match a fresh full reference bit-for-bit.
+        const TerrainShadowFrame settleOnMainPools = DeclareTerrainShadowFrame(
+            f, pools, instance, v, terrain, frameIndex++, kSunElevationDeg, false, kSunAzimuthDeg, false);
+        EXPECT_TRUE(settleOnMainPools.Baked); // pool switched back from referencePools -> full bake
+        TerrainShadowBakeTestAccess::ReleaseFieldLit(bake, *f.Rs);
+        sculptBox(0.18f, 0.72f, 0.21f, 0.75f, 0.85f);
+        const TerrainShadowFrame freshDuringPartial = DeclareTerrainShadowFrame(
+            f, pools, instance, v, terrain, frameIndex++, kSunElevationDeg, false, kSunAzimuthDeg, true);
+        EXPECT_TRUE(freshDuringPartial.Baked);
+        EXPECT_FALSE(TerrainShadowBakeTestAccess::PendingBakeIsFull(bake)) << "clearance map ran a partial bake";
+        EXPECT_TRUE(freshDuringPartial.FieldWasFull) << "fresh lit field during a partial bake must rebuild in full";
+        EXPECT_EQ(freshDuringPartial.FieldWorkgroups, fullWorkgroups);
+
+        cbt.SetActive(true, CBTTerrain::CBTClassifyDesc{}, 8.0f, Components::kNoTerrainSeaLevel,
+                      CBTTerrainECS::CBTRenderFeature::DomainConfig{}, 0u);
+        {
+            FramePools referencePools2(f.Device);
+            const TerrainShadowFrame reference2 = DeclareTerrainShadowFrame(
+                f, referencePools2, instance, v, terrain, frameIndex++, kSunElevationDeg, false, kSunAzimuthDeg, true);
+            EXPECT_TRUE(reference2.Baked);
+            EXPECT_TRUE(reference2.FieldWasFull);
+            ExpectFieldMipsBitEqual(freshDuringPartial.FieldMipBytes, reference2.FieldMipBytes,
+                                    freshDuringPartial.MapSide, "fresh lit field during partial bake");
+
+            // A turn toward the axis shrinks both grid dimensions. Clear the old shadow, keep the padding lit
+            // and restore the original field when the sun turns back, all on the same persistent texture.
+            auto turn = [&](FramePools& target, float azimuth)
+            {
+                return DeclareTerrainShadowFrame(f, target, instance, v, terrain, frameIndex++, kSunElevationDeg,
+                                                 false, azimuth, true);
+            };
+            const TerrainShadowFrame smaller = turn(referencePools2, 0.0f);
+            EXPECT_TRUE(smaller.Baked);
+            EXPECT_GT(smaller.FieldWorkgroups, 0u);
+            EXPECT_LT(smaller.FieldWorkgroups, fullWorkgroups);
+            RecordProperty("ShrinkingGridWorkgroups", static_cast<int>(smaller.FieldWorkgroups));
+            const TerrainShadowFrame held = turn(referencePools2, 0.0f);
+            EXPECT_FALSE(held.Baked);
+            EXPECT_EQ(held.FieldWorkgroups, 0u);
+            const TerrainShadowFrame restored = turn(referencePools2, kSunAzimuthDeg);
+            EXPECT_TRUE(restored.Baked);
+            EXPECT_LT(restored.FieldWorkgroups, fullWorkgroups);
+            ExpectFieldMipsBitEqual(restored.FieldMipBytes, reference2.FieldMipBytes, restored.MapSide,
+                                    "grid expanded after the height edit");
+
+            const TerrainShadowFrame fresh = turn(pools, 0.0f);
+            EXPECT_TRUE(fresh.FieldWasFull);
+            EXPECT_EQ(fresh.FieldWorkgroups, fullWorkgroups);
+            ExpectFieldMipsBitEqual(smaller.FieldMipBytes, fresh.FieldMipBytes, smaller.MapSide, "grid shrank");
+            ExpectFieldMipsBitEqual(held.FieldMipBytes, fresh.FieldMipBytes, held.MapSide, "sun held after the turn");
+        }
+
+        // 7. Failed-record recovery: when a partial lit-field rebuild fails to record while the clearance bake
+        //    succeeds, the next steady frame (with no new bake) must detect the unsettled serial and rebuild
+        //    the full lit field to match a fresh full reference bit-for-bit across every mip level.
+        const TerrainShadowFrame settleBeforeFail = DeclareTerrainShadowFrame(
+            f, pools, instance, v, terrain, frameIndex++, kSunElevationDeg, false, kSunAzimuthDeg, false);
+        EXPECT_TRUE(settleBeforeFail.Baked);
+        sculptBox(0.22f, 0.22f, 0.25f, 0.25f, 0.88f);
+        EXPECT_TRUE(TerrainShadowBakeTestAccess::RenameFieldLitBinding(bake, "uTarget", "uTargetMissing"));
+        {
+            std::vector<std::string> errors;
+            GameEngine::TestLog::ScopedEngineLogCapture capture(&errors, Logger::LogLevel::Error);
+            const TerrainShadowFrame skippedField = DeclareTerrainShadowFrame(
+                f, pools, instance, v, terrain, frameIndex++, kSunElevationDeg, false, kSunAzimuthDeg, false);
+            EXPECT_TRUE(skippedField.Baked) << "clearance map baked normally";
+            EXPECT_EQ(skippedField.FieldWorkgroups, 0u) << "lit-field record skipped on missing binding";
+        }
+        EXPECT_TRUE(TerrainShadowBakeTestAccess::RenameFieldLitBinding(bake, "uTargetMissing", "uTarget"));
+        cbt.SetActive(true, CBTTerrain::CBTClassifyDesc{}, 8.0f, Components::kNoTerrainSeaLevel,
+                      CBTTerrainECS::CBTRenderFeature::DomainConfig{}, 0u);
+        const TerrainShadowFrame recovered = DeclareTerrainShadowFrame(f, pools, instance, v, terrain, frameIndex++,
+                                                                       kSunElevationDeg, false, kSunAzimuthDeg, true);
+        EXPECT_FALSE(recovered.Baked) << "clearance map already settled; only the lit field must self-heal";
+        EXPECT_TRUE(recovered.FieldWasFull) << "unsettled lit-field rebuild must recover with a full rebuild";
+        EXPECT_EQ(recovered.FieldWorkgroups, fullWorkgroups);
+        {
+            FramePools referencePools3(f.Device);
+            const TerrainShadowFrame reference3 = DeclareTerrainShadowFrame(
+                f, referencePools3, instance, v, terrain, frameIndex++, kSunElevationDeg, false, kSunAzimuthDeg, true);
+            EXPECT_TRUE(reference3.Baked);
+            EXPECT_TRUE(reference3.FieldWasFull);
+            ExpectFieldMipsBitEqual(recovered.FieldMipBytes, reference3.FieldMipBytes, recovered.MapSide,
+                                    "recovered full rebuild after skipped partial record");
+        }
+
+        f.Device->DestroyTexture(heights);
+    }
+    f.Down();
+}
+
+// Explicit clearance rows hitting the exact first and last rows of the dirty band must rewrite every in-band
+// texel at every mip level to match a full rebuild byte for byte, while leaving out-of-band texels untouched
+// even when clearance data outside the band changes.
+TEST(RenderPipelineDeclareTests, TerrainShadowLitFieldPartialRebuildRewritesExactBandEdgesAcrossAllMips)
+{
+    TerrainFixture f;
+    if (!f.Up())
+        GTEST_SKIP() << "No GPU device available";
+    {
+        if (!f.Rs->Textures().IsBindlessEnabled())
+        {
+            f.Down();
+            GTEST_SKIP() << "the device has no bindless textures";
+        }
+
+        constexpr uint32 kMapSide = 183u; // odd: 7 levels (91, 45, 22, 11, 5, 2, 1)
+        CBTTerrain::TerrainShadowGrid grid{};
+        grid.SamplesU = 139u; // odd < kMapSide so column end is also strictly interior
+        grid.SamplesV = kMapSide;
+        grid.Texel = 4.0f;
+        // Clearance rows [21, 31): level-0 yRange is [10, 16), with both row 10 and row 15 straddling the edge.
+        constexpr CBTTerrain::TerrainShadowLines kBakedLines{21u, 10u};
+
+        FramePools pools(f.Device);
+        CBTTerrainECS::TerrainShadowFieldLit::Kernel fieldKernel;
+        CBTTerrainECS::TerrainShadowFieldLit fieldLit(fieldKernel, "TerrainShadowTest.FieldLit");
+        uint32 frameIndex = 0u;
+
+        // 1. Baseline full rebuild from an all-lit clearance map.
+        std::vector<uint16_t> clearance = FillClearanceMap(kMapSide, -1.0f, 0.0f);
+        std::vector<std::vector<uint8_t>> baselineMips;
+        if (!RunExplicitFieldLitFrame(f, pools, fieldLit, frameIndex++, kMapSide, grid, clearance,
+                                      {0u, grid.SamplesV}, true, baselineMips))
+        {
+            fieldLit.Release(*f.Rs);
+            f.Down();
+            GTEST_SKIP() << "terrain_shadow_field_lit.shaderpkg unavailable";
+        }
+
+        // 2. Shadow every active sample in kBakedLines (reaching the exact first and last rows of the band)
+        //    and run a partial rebuild; every in-band texel at every level must change and match a full rebuild.
+        const uint16_t shadowR = GameEngine::Mathematics::FloatToHalf(1.0f);
+        const uint16_t shadowG = GameEngine::Mathematics::FloatToHalf(4.0f * grid.Texel);
+        for (uint32 y = kBakedLines.First; y < kBakedLines.First + kBakedLines.Count; ++y)
+            for (uint32 x = 0; x < grid.SamplesU; ++x)
+            {
+                const size_t idx = (static_cast<size_t>(y) * kMapSide + x) * 2u;
+                clearance[idx] = shadowR;
+                clearance[idx + 1u] = shadowG;
+            }
+        std::vector<std::vector<uint8_t>> partialMips;
+        ASSERT_TRUE(RunExplicitFieldLitFrame(f, pools, fieldLit, frameIndex++, kMapSide, grid, clearance, kBakedLines,
+                                             false, partialMips));
+        ExpectFieldBandRewrite(baselineMips, partialMips, kMapSide, grid.SamplesU, kBakedLines,
+                               "partial rebuild over exact band edges");
+
+        {
+            FramePools refPools(f.Device);
+            CBTTerrainECS::TerrainShadowFieldLit::Kernel refFieldKernel;
+            CBTTerrainECS::TerrainShadowFieldLit refFieldLit(refFieldKernel, "TerrainShadowTest.FieldLit");
+            std::vector<std::vector<uint8_t>> referenceMips;
+            ASSERT_TRUE(RunExplicitFieldLitFrame(f, refPools, refFieldLit, frameIndex++, kMapSide, grid, clearance,
+                                                 {0u, grid.SamplesV}, true, referenceMips));
+            ExpectFieldMipsBitEqual(partialMips, referenceMips, kMapSide, "explicit band-edge partial rebuild");
+            refFieldLit.Release(*f.Rs);
+        }
+
+        // 3. Overwrite the entire clearance map (including rows outside kBakedLines in the same 8 x 8 workgroups)
+        //    with a distinct occluder distance and run a partial rebuild over kBakedLines: every in-band texel
+        //    must update to the new distance while every out-of-band texel stays byte-for-byte untouched.
+        const std::vector<uint16_t> sentinelClearance = FillClearanceMap(kMapSide, 1.0f, 16.0f * grid.Texel);
+        std::vector<std::vector<uint8_t>> sentinelMips;
+        ASSERT_TRUE(RunExplicitFieldLitFrame(f, pools, fieldLit, frameIndex++, kMapSide, grid, sentinelClearance,
+                                             kBakedLines, false, sentinelMips));
+        ExpectFieldBandRewrite(partialMips, sentinelMips, kMapSide, grid.SamplesU, kBakedLines,
+                               "partial rebuild preserves out-of-band texels");
+
+        fieldLit.Release(*f.Rs);
     }
     f.Down();
 }
@@ -35932,8 +43290,8 @@ TEST(RenderPipelineDeclareTests, TerrainCastShadowRendersWithoutMeshShadowCaster
 // the terrain's height texture. The bake forgets them (CBTRenderFeature::OnDeviceRebuilt, through the
 // RenderServices feature sweep the rebuild runs), so on the rebuilt device the map is created again, bakes
 // in full with the same sun and heights, matches the brute-force reference and reaches ShadowData, and no
-// write to the bake's descriptor set names a handle of the old device. The test re-uploads the heights
-// itself after the rebuild, in place of the terrain's missing rebuild hook. The check is scoped to that set:
+// write to the bake's two descriptor sets names a handle of the old device. The test re-uploads the heights
+// itself after the rebuild, in place of the terrain's missing rebuild hook. The check is scoped to those sets:
 // TerrainECS::TerrainRenderFeature has no rebuild hook, so the terrain surface's material-table binding
 // drops its write on the rebuilt device independently of the shadow.
 TEST(RenderPipelineDeclareTests, TerrainShadowRebakesOnTheRebuiltDevice)
@@ -35997,6 +43355,8 @@ TEST(RenderPipelineDeclareTests, TerrainShadowRebakesOnTheRebuiltDevice)
             // The height texture died with the old device. Production does not re-upload it: the terrain has
             // no rebuild hook (#2867). The test re-uploads the heights itself in that hook's place, so it
             // proves the bake's own recovery, not the live path.
+            // Clear the lost-device handle before creating heights on the rebuilt device.
+            heights = {};
             heightIndex = UploadRidgeHeightTexture(f, heights);
             EXPECT_NE(heightIndex, 0u);
             SetShadowTestTerrain(terrain, heights, heightIndex, true);
@@ -36020,8 +43380,10 @@ TEST(RenderPipelineDeclareTests, TerrainShadowRebakesOnTheRebuiltDevice)
                                     [](const std::string& line)
                                     { return line.find(kRebuildCaptureSentinel) != std::string::npos; }),
                       1) << "the error capture was not live";
+            // The names of the two steps' sets (TerrainShadowBake::EnsureSteps); the prefixes cover the paged names.
             for (const std::string& line : errors)
-                EXPECT_EQ(line.find("set='TerrainShadow.Bake.Set0'"), std::string::npos) << line;
+                for (const char* set : {"set='TerrainShadow.Scan", "set='TerrainShadow.Bake"})
+                    EXPECT_EQ(line.find(set), std::string::npos) << line;
         }
         f.Device->DestroyTexture(heights);
     }
@@ -36317,4 +43679,1217 @@ TEST(RenderPipelineDeclareTests, AWarmFrameBuildsAPassResourceTableWithoutAlloca
             GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
         EXPECT_EQ(warmAllocations, 0u) << "the table builds of two warm frames";
     }
+}
+
+namespace
+{
+RenderPipelineBlueprint MakeSpineShadowBlueprint()
+{
+    RenderPipelineBlueprint blueprint{};
+    blueprint.schemaVersion = 2u;
+    blueprint.pipelineName = "SpineShadowResolutionSwap";
+    blueprint.sourcePath = "<test>";
+    blueprint.contentHash = 0x5AD00000ull;
+
+    RenderPipelineBlueprint::Pass shadowPass{};
+    shadowPass.id = "CSM";
+    shadowPass.type = "ShadowMap";
+    shadowPass.enabled = true;
+    shadowPass.perView = true;
+    shadowPass.passJson = R"({"id":"CSM","type":"ShadowMap","cascades":1,"buffer":"ShadowData"})";
+    blueprint.passes.push_back(std::move(shadowPass));
+    return blueprint;
+}
+
+bool GraphHasCascadePass(const RenderGraph::RGGraph& graph, std::string_view token)
+{
+    for (size_t passIndex = 0u; passIndex < graph.PassCount(); ++passIndex)
+    {
+        const char* passName = graph.PassName(static_cast<RenderGraph::RGPassId>(passIndex));
+        if (passName != nullptr && std::string_view(passName).find(token) != std::string_view::npos)
+            return true;
+    }
+    return false;
+}
+
+void BuildSpineFrame(RenderServices& renderServices, RenderGraph::RGFrame& frame, ViewId viewId, uint64_t worldId,
+                     const WorldSubmissionRecord& submission, const ExtractedLight& sun, uint64_t frameIndex)
+{
+    renderServices.BeginWorldDrawFrame();
+    renderServices.SubmitWorldSubmissions(std::span<const WorldSubmissionRecord>(&submission, 1u));
+    renderServices.BuildWorldBatchKeys();
+    renderServices.SubmitLight(worldId, sun);
+    renderServices.FinalizeWorldLights(worldId);
+
+    frame.BeginFrame(frameIndex);
+    const RenderGraph::RGTexture color = frame.ImportPersistentTexture("SpineResSwap.Color", ColorTargetDesc());
+    const RenderGraph::RGTexture depth = frame.ImportPersistentTexture("SpineResSwap.Depth", DepthTargetDesc());
+    const ViewTargetsRG viewTargets{viewId, color, depth, {}};
+    RenderServices::FrameGraphBuildParamsRG buildParams{};
+    buildParams.ViewTargets = std::span<const ViewTargetsRG>(&viewTargets, 1u);
+    renderServices.Spine().BuildFrameGraph(frame, buildParams);
+}
+} // namespace
+
+// Drives the production FrameOrchestrator order: a project shadow map size applied
+// between two frames must refuse cached cascade cull skipping on the next frame.
+TEST(RenderPipelineDeclareTests, FrameSpineProjectResolutionChangeDisablesCascadeCullSkipOnChangeFrame)
+{
+    auto* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        RenderServices renderServices;
+        ASSERT_TRUE(renderServices.Initialize(device));
+        GameEngine::Rendering::DirectionalShadowProjectSettings projectSettings;
+        projectSettings.Resolution = 1024u;
+        projectSettings.ApplyTo(renderServices);
+        renderServices.Spine().SetActiveRenderPipelineBlueprint(MakeSpineShadowBlueprint());
+
+        const CameraId cameraId = renderServices.Views().AllocateCamera("SpineResSwapCam");
+        CameraData cameraData{};
+        cameraData.view = Mathematics::MakeLookAtLH(Mathematics::Vector3{0.0f, 5.0f, -10.0f},
+                                                    Mathematics::Vector3{0.0f, 0.0f, 0.0f},
+                                                    Mathematics::Vector3{0.0f, 1.0f, 0.0f});
+        cameraData.viewRel = cameraData.view;
+        cameraData.proj = Mathematics::MakePerspectiveLH_ZO_ReverseZ(1.0472f, 16.0f / 9.0f, 0.1f, 500.0f);
+        cameraData.viewProj = cameraData.proj * cameraData.view;
+        cameraData.viewProjRel = cameraData.viewProj;
+        SetCameraEye(cameraData, Mathematics::WorldPosition{0.0, 5.0, -10.0});
+        renderServices.Views().SetCameraData(cameraId, cameraData, Rendering::CameraRanges{0.1f, 500.0f});
+
+        const ViewId viewId = renderServices.Views().AllocateView("SpineResSwapView", cameraId);
+        renderServices.Views().SetViewRenderLayerMask(viewId, Rendering::RenderLayerMask::Default());
+        Rendering::ViewClearConfig clearConfig{};
+        clearConfig.clearColor = true;
+        clearConfig.clearDepth = true;
+        renderServices.Views().SetViewTargets(viewId, 0, 0, 0, clearConfig);
+        const Rendering::ViewDesc* viewDesc = renderServices.Views().FindViewDesc(viewId);
+        ASSERT_NE(viewDesc, nullptr);
+        const uint64_t worldId = viewDesc->worldId;
+
+        GameEngine::Mesh mesh{};
+        mesh.Name = "SpineResSwapTri";
+        GameEngine::Vertex vertex0{};
+        GameEngine::Vertex vertex1{};
+        GameEngine::Vertex vertex2{};
+        vertex0.Position[1] = 1.0f;
+        vertex1.Position[0] = -1.0f;
+        vertex1.Position[1] = -1.0f;
+        vertex2.Position[0] = 1.0f;
+        vertex2.Position[1] = -1.0f;
+        vertex0.Normal[2] = vertex1.Normal[2] = vertex2.Normal[2] = 1.0f;
+        mesh.Vertices = {vertex0, vertex1, vertex2};
+        mesh.Indices = {0u, 1u, 2u};
+        const Rendering::MeshGPUHandle meshHandle =
+            renderServices.GetMeshGPURegistry().RegisterSubmesh({GameEngine::GUID::Generate(), 0}, mesh, false);
+        const auto* meshEntry = renderServices.GetMeshGPURegistry().Find(meshHandle);
+        ASSERT_NE(meshEntry, nullptr);
+
+        ASSERT_NE(renderServices.GetGPUScene(), nullptr);
+        Rendering::GPUInstance instance{};
+        instance.transform = Mathematics::Matrix4x4::Identity();
+        instance.boundingRadius = 2.0f;
+        instance.meshIndex = meshEntry->gpuMeshIndex;
+        instance.flags = kSubmissionFlagCastShadows;
+        renderServices.GetGPUScene()->AddInstance(instance);
+
+        Material material = Material::TestFactory::Create(GameEngine::GUID::Generate(), "SpineResSwapMat", 32u);
+        Material::TestFactory::SetGraphicsPipelineId(material, Rendering::GraphicsPipelineId{1u});
+        Material::TestFactory::SetGpuSceneMaterialIndex(material, 1u);
+
+        WorldSubmissionRecord submission{};
+        submission.viewId = viewId;
+        submission.meshHandle = meshHandle;
+        submission.material = &material;
+        submission.renderLayerMask = Rendering::RenderLayerMask::Default();
+        submission.flags = kSubmissionFlagCastShadows;
+
+        ExtractedLight sun{};
+        sun.type = GameEngine::Components::LightType::Directional;
+        sun.castsShadows = 1;
+        sun.castsLight = 1;
+        sun.directionWS[0] = 0.0f;
+        sun.directionWS[1] = -0.8f;
+        sun.directionWS[2] = 0.6f;
+        sun.cascadeCount = 1;
+
+        FramePools pools(device);
+        RenderGraph::RGFrame frame(device, &pools.Persistent, &pools.Transient, &pools.Ring);
+        GameEngine::Testing::ScopedPipelineFrame frameRegistration(renderServices.Spine(), frame);
+
+        uint64_t nextFrameIndex = 1u;
+        bool settledBeforeSwap = false;
+        ShadowMapRenderFeature* shadowFeature = nullptr;
+        constexpr uint64_t kMaxSettleFrames = 24u;
+        for (uint64_t step = 0u; step < kMaxSettleFrames; ++step)
+        {
+            BuildSpineFrame(renderServices, frame, viewId, worldId, submission, sun, nextFrameIndex++);
+            shadowFeature = renderServices.GetFeature<ShadowMapRenderFeature>();
+            const bool cullSkipped = shadowFeature != nullptr && shadowFeature->IsCascadeCullSkipped(viewId, 0u);
+            frame.Execute();
+            device->WaitForIdle();
+            if (cullSkipped)
+            {
+                settledBeforeSwap = true;
+                break;
+            }
+        }
+        ASSERT_NE(shadowFeature, nullptr);
+        ASSERT_EQ(shadowFeature->GetConfig().Resolution, 1024u);
+        ASSERT_TRUE(settledBeforeSwap) << "positive control: cascade 0 must engage cull skip once settled at 1024";
+
+        // The settings page's apply, between two frames.
+        projectSettings.Resolution = 2048u;
+        projectSettings.ApplyTo(renderServices);
+
+        {
+            BuildSpineFrame(renderServices, frame, viewId, worldId, submission, sun, nextFrameIndex++);
+            EXPECT_FALSE(shadowFeature->IsCascadeCullSkipped(viewId, 0u))
+                << "a project shadow map size change must disable cascade cull skip on the change frame";
+            EXPECT_EQ(shadowFeature->GetConfig().Resolution, 2048u);
+            EXPECT_TRUE(GraphHasCascadePass(frame.Graph(), "Cascade0"))
+                << "cascade 0 must declare on the swap frame";
+            EXPECT_EQ(renderServices.DepthUnderDraw().Peek(static_cast<uint32_t>(viewId),
+                                                           static_cast<uint8_t>(DepthPassType::ShadowCascade), 0u),
+                      DepthUnderDrawKind::None)
+                << "swap frame must cull normally without triggering a mid-frame cull-skip miss";
+            frame.Execute();
+            device->WaitForIdle();
+        }
+
+        // Positive control: cascade 0 re-engages cull skip after settling at 256.
+        bool settledAfterSwap = false;
+        for (uint64_t step = 0u; step < kMaxSettleFrames; ++step)
+        {
+            BuildSpineFrame(renderServices, frame, viewId, worldId, submission, sun, nextFrameIndex++);
+            const bool cullSkipped = shadowFeature->IsCascadeCullSkipped(viewId, 0u);
+            frame.Execute();
+            device->WaitForIdle();
+            if (cullSkipped)
+            {
+                settledAfterSwap = true;
+                break;
+            }
+        }
+        EXPECT_TRUE(settledAfterSwap) << "cascade 0 must re-engage cull skip after settling at 2048";
+        renderServices.Shutdown();
+    }
+}
+
+// A sun shadow map that the GPU does not allocate gets one error that names the smaller setting. The view draws no
+// cascade into it, and its world pass binds the lit fallback with no error of its own. A smaller size (1024, so the
+// test allocates little) brings the cascade back. The refused size is over the device's limit, so the device refuses
+// it without an allocation.
+TEST(RenderPipelineDeclareTests, ASunShadowMapThatTheGpuDoesNotAllocateIsNamedWithTheFix)
+{
+    auto* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        RenderServices renderServices;
+        ScopedRenderServicesShutdown shutdownServices{renderServices};
+        ASSERT_TRUE(renderServices.Initialize(device));
+        shutdownServices.Active = true;
+        RenderPipelineBlueprint blueprint = MakeSpineShadowBlueprint();
+        RenderPipelineBlueprint::Pass worldPass{};
+        worldPass.id = "World";
+        worldPass.type = "WorldRender";
+        worldPass.enabled = true;
+        worldPass.perView = true;
+        worldPass.passJson = R"({"id":"World","type":"WorldRender","keywords":["Shadows"]})";
+        blueprint.passes.push_back(std::move(worldPass));
+        renderServices.Spine().SetActiveRenderPipelineBlueprint(blueprint);
+        renderServices.EnsureFeature<ShadowMapRenderFeature>().SetResolution(
+            device->GetCapabilities().maxTextureDimension2D * 2u);
+
+        const CameraId cameraId = renderServices.Views().AllocateCamera("SpineNoMapCam");
+        CameraData cameraData{};
+        cameraData.view = Mathematics::MakeLookAtLH(Mathematics::Vector3{0.0f, 5.0f, -10.0f},
+                                                    Mathematics::Vector3{0.0f, 0.0f, 0.0f},
+                                                    Mathematics::Vector3{0.0f, 1.0f, 0.0f});
+        cameraData.viewRel = cameraData.view;
+        cameraData.proj = Mathematics::MakePerspectiveLH_ZO_ReverseZ(1.0472f, 16.0f / 9.0f, 0.1f, 500.0f);
+        cameraData.viewProj = cameraData.proj * cameraData.view;
+        cameraData.viewProjRel = cameraData.viewProj;
+        SetCameraEye(cameraData, Mathematics::WorldPosition{0.0, 5.0, -10.0});
+        renderServices.Views().SetCameraData(cameraId, cameraData, Rendering::CameraRanges{0.1f, 500.0f});
+
+        const ViewId viewId = renderServices.Views().AllocateView("SpineNoMapView", cameraId);
+        renderServices.Views().SetViewRenderLayerMask(viewId, Rendering::RenderLayerMask::Default());
+        Rendering::ViewClearConfig clearConfig{};
+        clearConfig.clearColor = true;
+        clearConfig.clearDepth = true;
+        renderServices.Views().SetViewTargets(viewId, 0, 0, 0, clearConfig);
+        const Rendering::ViewDesc* viewDesc = renderServices.Views().FindViewDesc(viewId);
+        ASSERT_NE(viewDesc, nullptr);
+        const uint64_t worldId = viewDesc->worldId;
+
+        GameEngine::Mesh mesh{};
+        mesh.Name = "SpineNoMapTri";
+        GameEngine::Vertex vertex0{};
+        GameEngine::Vertex vertex1{};
+        GameEngine::Vertex vertex2{};
+        vertex0.Position[1] = 1.0f;
+        vertex1.Position[0] = -1.0f;
+        vertex1.Position[1] = -1.0f;
+        vertex2.Position[0] = 1.0f;
+        vertex2.Position[1] = -1.0f;
+        vertex0.Normal[2] = vertex1.Normal[2] = vertex2.Normal[2] = 1.0f;
+        mesh.Vertices = {vertex0, vertex1, vertex2};
+        mesh.Indices = {0u, 1u, 2u};
+        const Rendering::MeshGPUHandle meshHandle =
+            renderServices.GetMeshGPURegistry().RegisterSubmesh({GameEngine::GUID::Generate(), 0}, mesh, false);
+        const auto* meshEntry = renderServices.GetMeshGPURegistry().Find(meshHandle);
+        ASSERT_NE(meshEntry, nullptr);
+
+        ASSERT_NE(renderServices.GetGPUScene(), nullptr);
+        Rendering::GPUInstance instance{};
+        instance.transform = Mathematics::Matrix4x4::Identity();
+        instance.boundingRadius = 2.0f;
+        instance.meshIndex = meshEntry->gpuMeshIndex;
+        instance.flags = kSubmissionFlagCastShadows;
+        renderServices.GetGPUScene()->AddInstance(instance);
+
+        Material material = Material::TestFactory::Create(GameEngine::GUID::Generate(), "SpineNoMapMat", 32u);
+        Material::TestFactory::SetGraphicsPipelineId(material, Rendering::GraphicsPipelineId{1u});
+        Material::TestFactory::SetGpuSceneMaterialIndex(material, 1u);
+
+        WorldSubmissionRecord submission{};
+        submission.viewId = viewId;
+        submission.meshHandle = meshHandle;
+        submission.material = &material;
+        submission.renderLayerMask = Rendering::RenderLayerMask::Default();
+        submission.flags = kSubmissionFlagCastShadows;
+
+        ExtractedLight sun{};
+        sun.type = GameEngine::Components::LightType::Directional;
+        sun.castsShadows = 1;
+        sun.castsLight = 1;
+        sun.directionWS[0] = 0.0f;
+        sun.directionWS[1] = -0.8f;
+        sun.directionWS[2] = 0.6f;
+        sun.cascadeCount = 1;
+
+        std::vector<std::string> lines;
+        GameEngine::TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+        Logger::Log::Error("ASunShadowMapThatTheGpuDoesNotAllocate: the capture is live");
+
+        FramePools pools(device);
+        RenderGraph::RGFrame frame(device, &pools.Persistent, &pools.Transient, &pools.Ring);
+        GameEngine::Testing::ScopedPipelineFrame frameRegistration(renderServices.Spine(), frame);
+        for (uint64_t frameIndex = 1u; frameIndex <= 3u; ++frameIndex)
+        {
+            BuildSpineFrame(renderServices, frame, viewId, worldId, submission, sun, frameIndex);
+            EXPECT_FALSE(GraphHasCascadePass(frame.Graph(), "Cascade0"))
+                << "frame " << frameIndex << ": a cascade drew into a shadow map that the GPU did not allocate";
+            frame.Execute();
+            device->WaitForIdle();
+        }
+        Logger::Log::Flush();
+
+        using GameEngine::TestLog::CountLinesContaining;
+        ASSERT_EQ(CountLinesContaining(lines, "the capture is live"), 1u) << "the capture saw nothing; the check is void";
+        constexpr const char* kFix =
+            "Set Shadow Resolution to 8192 in Project Settings > Rendering > Directional Shadows";
+        EXPECT_EQ(CountLinesContaining(lines, kFix), 1u) << "the error is missing, or repeats each frame";
+        EXPECT_EQ(CountLinesContaining(lines, "[Shadows] view"), 0u)
+            << "the world pass reported the refused shadow map as a missing one";
+
+        renderServices.EnsureFeature<ShadowMapRenderFeature>().SetResolution(1024u);
+        BuildSpineFrame(renderServices, frame, viewId, worldId, submission, sun, 4u);
+        EXPECT_TRUE(GraphHasCascadePass(frame.Graph(), "Cascade0")) << "a smaller size did not bring the cascade back";
+        frame.Execute();
+        device->WaitForIdle();
+    }
+}
+
+// A color map of see-through casters that the GPU does not allocate gets one error that names the smaller setting,
+// and no tint pass draws into it. The cascade array of the frame keeps its size; the color map then asks for a size
+// over the device's limit, so the device refuses it without an allocation.
+TEST(RenderPipelineDeclareTests, ASeeThroughCasterColorMapThatTheGpuDoesNotAllocateIsNamedWithTheFix)
+{
+    auto* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        RenderServices rs;
+        ScopedRenderServicesShutdown shutdownServices{rs};
+        ASSERT_TRUE(rs.Initialize(device));
+        shutdownServices.Active = true;
+        const CameraId camId = rs.Views().AllocateCamera("TintNoMapCam");
+        const ViewId viewId = rs.Views().AllocateView("TintNoMapView", camId);
+        auto& feature = rs.EnsureFeature<ShadowMapRenderFeature>();
+        CascadedShadowConfig cfg{};
+        cfg.NumCascades = 1;
+        cfg.Resolution = 256;
+        ASSERT_TRUE(feature.Initialize(device, cfg));
+        CascadeFrameData fd{};
+        fd.NumCascades = 1;
+        feature.CacheFrameData(viewId, fd);
+
+        std::vector<std::string> lines;
+        GameEngine::TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+        Logger::Log::Error("ASeeThroughCasterColorMapThatTheGpuDoesNotAllocate: the capture is live");
+
+        FramePools pools(device);
+        RenderGraph::RGFrame frame(device, &pools.Persistent, &pools.Transient, &pools.Ring);
+        frame.BeginFrame(0);
+        FeatureDeclareContext ctx = rs.MakeFeatureDeclareContext(frame, viewId, cfg.NumCascades, cfg.Resolution,
+                                                                  nullptr, {});
+        ctx.ViewNeedsCascades = true;
+        ctx.HasTransmissiveCaster = true;
+        EXPECT_TRUE(feature.DeclareCascadePass(frame, rs, ctx, 0, "Cascade0").IsValid());
+        feature.SetResolution(device->GetCapabilities().maxTextureDimension2D * 2u);
+        const Mathematics::Vector3 lightDirection(0.0f, -1.0f, 0.0f);
+        EXPECT_FALSE(feature.DeclareTransmittancePass(frame, rs, ctx, 0, lightDirection, "GlassTint0").IsValid())
+            << "a tint pass drew into a color map that the GPU did not allocate";
+        frame.Execute();
+        device->WaitForIdle();
+        Logger::Log::Flush();
+
+        using GameEngine::TestLog::CountLinesContaining;
+        ASSERT_EQ(CountLinesContaining(lines, "the capture is live"), 1u) << "the capture saw nothing; the check is void";
+        EXPECT_EQ(CountLinesContaining(lines, "the color map of see-through shadow casters"), 1u);
+        EXPECT_EQ(CountLinesContaining(lines, "Set Shadow Resolution to 8192 in Project Settings"), 1u);
+    }
+}
+
+// A depth pyramid of the soft shadow filter that the GPU does not allocate gets one error that names the smaller
+// setting, and the filter gets no pyramid. The cascade array is small; the pyramid's size comes from a shadow map size
+// whose quarter is over the device's limit, so the device refuses it without an allocation.
+TEST(RenderPipelineDeclareTests, ASoftShadowPyramidThatTheGpuDoesNotAllocateIsNamedWithTheFix)
+{
+    auto* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    {
+        RenderServices rs;
+        ScopedRenderServicesShutdown shutdownServices{rs};
+        ASSERT_TRUE(rs.Initialize(device));
+        shutdownServices.Active = true;
+        rs.EnsureFeature<ShadowMapRenderFeature>();
+        ShadowMinMaxPyramid pyramid;
+        FramePools pools(device);
+        RenderGraph::RGFrame frame(device, &pools.Persistent, &pools.Transient, &pools.Ring);
+
+        std::vector<std::string> lines;
+        GameEngine::TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+        Logger::Log::Error("ASoftShadowPyramidThatTheGpuDoesNotAllocate: the capture is live");
+
+        const uint32_t refusedResolution = device->GetCapabilities().maxTextureDimension2D * 8u;
+        for (uint64_t frameIndex = 0; frameIndex < 2u; ++frameIndex)
+        {
+            frame.BeginFrame(frameIndex);
+            TextureDesc depthDesc{};
+            depthDesc.width = 64;
+            depthDesc.height = 64;
+            depthDesc.arrayLayers = 4;
+            depthDesc.format = static_cast<uint32_t>(TextureFormat::R32_FLOAT);
+            depthDesc.flags = TextureCreateFlags::ForceArrayView;
+            depthDesc.usage = static_cast<uint32_t>(TextureUsage::ShaderResource);
+            const auto depth = frame.CreateTexture("PyramidNoMap.Depth", depthDesc);
+            EXPECT_TRUE(depth.IsValid());
+            EXPECT_FALSE(pyramid.Declare(frame, rs, 1u, depth, refusedResolution, 4u, 60.0f, true, {}).IsValid())
+                << "frame " << frameIndex << ": the filter got a pyramid that the GPU did not allocate";
+            frame.Execute();
+            device->WaitForIdle();
+        }
+        Logger::Log::Flush();
+
+        using GameEngine::TestLog::CountLinesContaining;
+        ASSERT_EQ(CountLinesContaining(lines, "the capture is live"), 1u) << "the capture saw nothing; the check is void";
+        EXPECT_EQ(CountLinesContaining(lines, "the depth pyramid of the soft shadow filter"), 1u)
+            << "the error is missing, or repeats each frame";
+        EXPECT_EQ(CountLinesContaining(lines, "Set Shadow Resolution to 8192 in Project Settings"), 1u);
+    }
+}
+
+namespace
+{
+RenderPipelineBlueprint MakeSpineDdgiBlueprint()
+{
+    RenderPipelineBlueprint blueprint{};
+    blueprint.schemaVersion = 2u;
+    blueprint.pipelineName = "SpineDdgiNoVolume";
+    blueprint.sourcePath = "<test>";
+    blueprint.contentHash = 0xDD610000ull;
+
+    RenderPipelineBlueprint::Pass ddgiPass{};
+    ddgiPass.id = "DDGIGen";
+    ddgiPass.type = "DDGIGen";
+    ddgiPass.enabled = true;
+    ddgiPass.perView = false;
+    ddgiPass.passJson = R"({"id":"DDGIGen","type":"DDGIGen"})";
+    blueprint.passes.push_back(std::move(ddgiPass));
+    return blueprint;
+}
+} // namespace
+
+// A default-pipeline frame (with DDGIGen enabled) and no active DDGIVolume must neither
+// instantiate GITraceSceneService nor run GIStaticSetTracker::Update.
+TEST(RenderPipelineDeclareTests, DefaultPipelineWithoutGIVolumeSkipsGITraceSceneService)
+{
+    auto device = CreateRayQueryDevice(/*enableVulkanValidation=*/true);
+    if (!device)
+        GTEST_SKIP() << "No ray-query device available";
+    if (device->GetAPI() == GraphicsAPI::Vulkan && !device->GetValidationStats().Enabled)
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "Vulkan validation layer unavailable";
+    }
+    device->ResetValidationStats();
+    {
+        RenderServices rs;
+        ASSERT_TRUE(rs.Initialize(device.get()));
+        rs.Spine().SetActiveRenderPipelineBlueprint(MakeSpineDdgiBlueprint());
+
+        const CameraId cameraId = rs.Views().AllocateCamera("NoGIVolumeCam");
+        CameraData cameraData{};
+        cameraData.view = Mathematics::Matrix4x4::Identity();
+        cameraData.proj = Mathematics::Matrix4x4::Identity();
+        cameraData.viewProj = Mathematics::Matrix4x4::Identity();
+        SetCameraEye(cameraData, Mathematics::WorldPosition{0.0, 2.0, -5.0});
+        rs.Views().SetCameraData(cameraId, cameraData, Rendering::CameraRanges{0.1f, 500.0f});
+        const ViewId viewId = rs.Views().AllocateView("NoGIVolumeView", cameraId, Rendering::ViewPurpose::Game);
+        rs.Views().SetViewRenderLayerMask(viewId, Rendering::RenderLayerMask::Default());
+
+        FramePools pools(device.get());
+        RenderGraph::RGFrame frame(device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+        GameEngine::Testing::ScopedPipelineFrame frameRegistration(rs.Spine(), frame);
+
+        GPUScene* gpuScene = rs.GetGPUScene();
+        ASSERT_NE(gpuScene, nullptr);
+        EXPECT_FALSE(gpuScene->IsChangedSlotLogEnabled());
+        EXPECT_EQ(Rendering::GPUSceneTestAccess::ChangedSlotLogCapacity(*gpuScene), 0u);
+
+        GPUInstance noVolumeInst{};
+        noVolumeInst.boundingRadius = 1.0f;
+        const uint32_t noVolumeSlot = gpuScene->AddInstance(noVolumeInst);
+        ASSERT_NE(noVolumeSlot, GPUScene::kInvalidInstanceIndex);
+
+        // Run 4 owner frames with DDGIGen active (so SceneAS is created on frame 1) and NO DDGIVolume.
+        for (uint64_t frameIndex = 1u; frameIndex <= 4u; ++frameIndex)
+        {
+            noVolumeInst.transform[3][0] = static_cast<float>(frameIndex);
+            gpuScene->UpdateInstance(noVolumeSlot, noVolumeInst);
+            rs.BeginWorldDrawFrame();
+            frame.BeginFrame(frameIndex);
+            const RenderGraph::RGTexture color = frame.ImportPersistentTexture("NoGI.Color", ColorTargetDesc());
+            const RenderGraph::RGTexture depth = frame.ImportPersistentTexture("NoGI.Depth", DepthTargetDesc());
+            const ViewTargetsRG viewTargets{viewId, color, depth, {}};
+            RenderServices::FrameGraphBuildParamsRG buildParams{};
+            buildParams.ViewTargets = std::span<const ViewTargetsRG>(&viewTargets, 1u);
+            rs.Spine().BuildFrameGraph(frame, buildParams);
+            frame.Execute();
+            device->WaitForIdle();
+
+            EXPECT_EQ(rs.GetFeature<GITraceSceneService>(), nullptr)
+                << "default pipeline without a GI volume must not instantiate GITraceSceneService (frame "
+                << frameIndex << ")";
+            EXPECT_EQ(rs.GetFeature<GIWorldRadianceCache>(), nullptr)
+                << "default pipeline without a GI volume must not instantiate GIWorldRadianceCache (frame "
+                << frameIndex << ")";
+            for (uint32_t pi = 0u; pi < frame.Graph().PassCount(); ++pi)
+            {
+                const std::string passName(frame.Graph().PassName(static_cast<RenderGraph::RGPassId>(pi)));
+                EXPECT_EQ(passName.rfind("GI.Cache", 0u), std::string::npos)
+                    << "default pipeline without a GI volume must declare zero GI.Cache* passes, saw " << passName;
+            }
+            EXPECT_FALSE(gpuScene->IsChangedSlotLogEnabled());
+            EXPECT_EQ(Rendering::GPUSceneTestAccess::ChangedSlotLogCapacity(*gpuScene), 0u)
+                << "changed-slot ring must hold zero storage without a claimed GI viewpoint";
+            EXPECT_EQ(gpuScene->GetChangedInstanceSlotCount(), 0u);
+        }
+
+        struct ScopedRestoreCacheEnabled
+        {
+            bool Previous = GIWorldRadianceCache::IsEnabled();
+            ~ScopedRestoreCacheEnabled() { GIWorldRadianceCache::SetEnabled(Previous); }
+        } restoreEnabled;
+        EXPECT_FALSE(GIWorldRadianceCache::IsEnabled()) << "GIWorldRadianceCache must default disabled";
+
+        // Enabling a DDGIVolume claims viewpoint 0 and ticks the tracker; with GIWorldRadianceCache
+        // off by default it must stay uninstantiated and declare zero GI.Cache* passes.
+        auto* ddgi = rs.GetFeature<DDGIProbeFeature>();
+        ASSERT_NE(ddgi, nullptr);
+        ASSERT_TRUE(rs.EnsureFeature<ImageBasedLightingFeature>().Initialize(device.get()));
+        DDGIVolumeDesc volume{};
+        volume.Enabled = true;
+        volume.ProbesLongAxis = 4;
+        volume.RaysPerProbe = 32;
+        volume.EnableFineCascade = false;
+        ddgi->SetActiveVolume(volume);
+
+        for (uint64_t frameIndex = 5u; frameIndex <= 7u; ++frameIndex)
+        {
+            rs.BeginWorldDrawFrame();
+            frame.BeginFrame(frameIndex);
+            const RenderGraph::RGTexture color = frame.ImportPersistentTexture("NoGI.Color", ColorTargetDesc());
+            const RenderGraph::RGTexture depth = frame.ImportPersistentTexture("NoGI.Depth", DepthTargetDesc());
+            const ViewTargetsRG viewTargets{viewId, color, depth, {}};
+            RenderServices::FrameGraphBuildParamsRG buildParams{};
+            buildParams.ViewTargets = std::span<const ViewTargetsRG>(&viewTargets, 1u);
+            rs.Spine().BuildFrameGraph(frame, buildParams);
+            for (uint32_t pi = 0u; pi < frame.Graph().PassCount(); ++pi)
+            {
+                const std::string passName(frame.Graph().PassName(static_cast<RenderGraph::RGPassId>(pi)));
+                EXPECT_EQ(passName.rfind("GI.Cache", 0u), std::string::npos)
+                    << "default-disabled GIWorldRadianceCache must declare zero GI.Cache* passes, saw " << passName;
+            }
+            frame.Execute();
+            device->WaitForIdle();
+            EXPECT_EQ(rs.GetFeature<GIWorldRadianceCache>(), nullptr)
+                << "default-disabled GIWorldRadianceCache must remain uninstantiated even with an active GI volume "
+                   "(frame "
+                << frameIndex << ")";
+        }
+        auto* traceScene = rs.GetFeature<GITraceSceneService>();
+        ASSERT_NE(traceScene, nullptr);
+        EXPECT_TRUE(traceScene->IsViewpointClaimed(0u));
+        EXPECT_TRUE(gpuScene->IsChangedSlotLogEnabled());
+        EXPECT_GE(Rendering::GPUSceneTestAccess::ChangedSlotLogCapacity(*gpuScene),
+                  GPUScene::kChangedSlotLogRetention)
+            << "claiming a GI viewpoint must allocate the changed-slot ring";
+        EXPECT_GT(GIStaticSetTrackerTestAccess::UpdateCount(traceScene->StaticSet()), 0u);
+
+        // Explicitly enabling GIWorldRadianceCache activates the full cache lifecycle; disabling the
+        // GI volume releases world bytes back to 0 and stops tracker ticks.
+        GIWorldRadianceCache::SetEnabled(true);
+        bool sawCacheIngest = false;
+        bool sawCacheEvict = false;
+        bool sawCacheSplit = false;
+        bool sawCacheShade = false;
+        bool sawCacheCommit = false;
+        for (uint64_t frameIndex = 8u; frameIndex <= 10u; ++frameIndex)
+        {
+            rs.BeginWorldDrawFrame();
+            frame.BeginFrame(frameIndex);
+            const RenderGraph::RGTexture color = frame.ImportPersistentTexture("NoGI.Color", ColorTargetDesc());
+            const RenderGraph::RGTexture depth = frame.ImportPersistentTexture("NoGI.Depth", DepthTargetDesc());
+            const ViewTargetsRG viewTargets{viewId, color, depth, {}};
+            RenderServices::FrameGraphBuildParamsRG buildParams{};
+            buildParams.ViewTargets = std::span<const ViewTargetsRG>(&viewTargets, 1u);
+            rs.Spine().BuildFrameGraph(frame, buildParams);
+            if (frameIndex == 10u)
+            {
+                for (uint32_t pi = 0u; pi < frame.Graph().PassCount(); ++pi)
+                {
+                    const std::string passName(frame.Graph().PassName(static_cast<RenderGraph::RGPassId>(pi)));
+                    if (passName == "GI.CacheIngestRequests")
+                        sawCacheIngest = true;
+                    else if (passName == "GI.CacheEvict")
+                        sawCacheEvict = true;
+                    else if (passName == "GI.CacheSplit")
+                        sawCacheSplit = true;
+                    else if (passName == "GI.CacheShade")
+                        sawCacheShade = true;
+                    else if (passName == "GI.CacheShadeCommit")
+                        sawCacheCommit = true;
+                }
+            }
+            frame.Execute();
+            device->WaitForIdle();
+        }
+        auto* radianceCache = rs.GetFeature<GIWorldRadianceCache>();
+        ASSERT_NE(radianceCache, nullptr);
+        EXPECT_GT(GIWorldRadianceCacheTestAccess::GetFrameIndex(*radianceCache, 0u), 0u);
+        EXPECT_GT(radianceCache->GetTotalGpuBytes(), 0u);
+        EXPECT_TRUE(sawCacheIngest);
+        EXPECT_TRUE(sawCacheEvict);
+        EXPECT_TRUE(sawCacheSplit);
+        EXPECT_TRUE(sawCacheShade);
+        EXPECT_TRUE(sawCacheCommit);
+
+        volume.Enabled = false;
+        ddgi->SetActiveVolume(volume);
+        // One frame for DDGIProbeFeature::DeclareProbePasses to release viewpoint 0, then verify 0 tracker updates.
+        rs.BeginWorldDrawFrame();
+        frame.BeginFrame(11u);
+        {
+            const RenderGraph::RGTexture color = frame.ImportPersistentTexture("NoGI.Color", ColorTargetDesc());
+            const RenderGraph::RGTexture depth = frame.ImportPersistentTexture("NoGI.Depth", DepthTargetDesc());
+            const ViewTargetsRG viewTargets{viewId, color, depth, {}};
+            RenderServices::FrameGraphBuildParamsRG buildParams{};
+            buildParams.ViewTargets = std::span<const ViewTargetsRG>(&viewTargets, 1u);
+            rs.Spine().BuildFrameGraph(frame, buildParams);
+        }
+        frame.Execute();
+        device->WaitForIdle();
+        EXPECT_FALSE(traceScene->IsViewpointClaimed(0u));
+        EXPECT_EQ(GIWorldRadianceCacheTestAccess::GetWorldCount(*radianceCache), 0u);
+        EXPECT_EQ(radianceCache->GetTotalGpuBytes(), 0u);
+
+        const uint64_t updatesAfterDisable = GIStaticSetTrackerTestAccess::UpdateCount(traceScene->StaticSet());
+        for (uint64_t frameIndex = 12u; frameIndex <= 17u; ++frameIndex)
+        {
+            rs.BeginWorldDrawFrame();
+            frame.BeginFrame(frameIndex);
+            const RenderGraph::RGTexture color = frame.ImportPersistentTexture("NoGI.Color", ColorTargetDesc());
+            const RenderGraph::RGTexture depth = frame.ImportPersistentTexture("NoGI.Depth", DepthTargetDesc());
+            const ViewTargetsRG viewTargets{viewId, color, depth, {}};
+            RenderServices::FrameGraphBuildParamsRG buildParams{};
+            buildParams.ViewTargets = std::span<const ViewTargetsRG>(&viewTargets, 1u);
+            rs.Spine().BuildFrameGraph(frame, buildParams);
+            frame.Execute();
+            device->WaitForIdle();
+        }
+        EXPECT_EQ(GIStaticSetTrackerTestAccess::UpdateCount(traceScene->StaticSet()), updatesAfterDisable)
+            << "disabling the GI volume must stop GIStaticSetTracker::Update immediately";
+
+        rs.Shutdown();
+    }
+    if (device->GetAPI() == GraphicsAPI::Vulkan)
+    {
+        ASSERT_TRUE(device->GetValidationStats().Enabled);
+        EXPECT_EQ(device->GetValidationStats().ErrorCount, 0u);
+    }
+    device->Shutdown();
+}
+
+// End-to-end production wiring: TerrainExtractionSystem -> GITerrainBlasRings -> FrameOrchestrator ->
+// DDGINode -> GITraceSceneService (Class 0 when GI off, live BLAS + auto TLAS consumption + edit invalidation
+// when GI on, and clean unclaim + retired-buffer drain when GI turns back off).
+TEST(RenderPipelineDeclareTests, GITerrainBlasProductionWiringAndClass0Gate)
+{
+    auto device = CreateRayQueryDevice(/*enableVulkanValidation=*/true);
+    if (!device)
+        GTEST_SKIP() << "No ray-query device available";
+    if (device->GetAPI() == GraphicsAPI::Vulkan && !device->GetValidationStats().Enabled)
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "Vulkan validation layer unavailable";
+    }
+    device->ResetValidationStats();
+    TerrainECS::TerrainService::Initialize();
+    {
+        RenderServices rs;
+        ASSERT_TRUE(rs.Initialize(device.get()));
+        rs.Spine().SetActiveRenderPipelineBlueprint(MakeSpineDdgiBlueprint());
+
+        const CameraId cameraId = rs.Views().AllocateCamera("GITerrainProdCam");
+        CameraData cameraData{};
+        cameraData.view = Mathematics::Matrix4x4::Identity();
+        cameraData.proj = Mathematics::Matrix4x4::Identity();
+        cameraData.viewProj = Mathematics::Matrix4x4::Identity();
+        SetCameraEye(cameraData, Mathematics::WorldPosition{32.0, 5.0, 32.0});
+        rs.Views().SetCameraData(cameraId, cameraData, Rendering::CameraRanges{0.1f, 500.0f});
+        const ViewId viewId = rs.Views().AllocateView("GITerrainProdView", cameraId, Rendering::ViewPurpose::Game);
+        rs.Views().SetViewRenderLayerMask(viewId, Rendering::RenderLayerMask::Default());
+
+        auto& terrainRender = rs.EnsureFeature<TerrainECS::TerrainRenderFeature>();
+        ASSERT_TRUE(terrainRender.Initialize(device.get()));
+
+        ECS::World world(nullptr);
+        auto entity = world.Create();
+        entity.Set(Components::WorldTransform{});
+        Components::Terrain authored{};
+        authored.SizeX = 64.0f;
+        authored.SizeZ = 64.0f;
+        authored.HeightScale = 12.0f;
+        authored.SamplesPerMeter = 1.0f;
+        entity.Set(authored);
+        world.ProcessCommands();
+
+        TerrainECS::TerrainExtractionSystem extraction(&rs);
+
+        FramePools pools(device.get());
+        RenderGraph::RGFrame frame(device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+        GameEngine::Testing::ScopedPipelineFrame frameRegistration(rs.Spine(), frame);
+
+        uint64_t frameIndex = 1u;
+        // Phase 1 (Class 0): GI off -> TerrainExtractionSystem must NOT instantiate GITerrainBlasRings.
+        for (uint32_t step = 0u; step < 3u; ++step)
+        {
+            extraction.Update(world, 1.0f / 60.0f);
+            rs.BeginWorldDrawFrame();
+            frame.BeginFrame(frameIndex++);
+            const RenderGraph::RGTexture color = frame.ImportPersistentTexture("GITerrainProd.Color", ColorTargetDesc());
+            const RenderGraph::RGTexture depth = frame.ImportPersistentTexture("GITerrainProd.Depth", DepthTargetDesc());
+            const ViewTargetsRG viewTargets{viewId, color, depth, {}};
+            RenderServices::FrameGraphBuildParamsRG buildParams{};
+            buildParams.ViewTargets = std::span<const ViewTargetsRG>(&viewTargets, 1u);
+            rs.Spine().BuildFrameGraph(frame, buildParams);
+            frame.Execute();
+            rs.Spine().OnFrameSubmittedRG(frame, device->LastGraphicsSubmissionToken());
+            device->WaitForIdle();
+
+            EXPECT_EQ(rs.GetFeature<GITerrainBlasRings>(), nullptr)
+                << "GI-off frame must not allocate GITerrainBlasRings";
+        }
+
+        // Phase 2: Enable GI -> production wiring publishes terrain, builds BLAS on owner spine, and feeds VP0 TLAS.
+        auto* ddgi = rs.GetFeature<DDGIProbeFeature>();
+        ASSERT_NE(ddgi, nullptr);
+        ASSERT_TRUE(rs.EnsureFeature<ImageBasedLightingFeature>().Initialize(device.get()));
+        DDGIVolumeDesc volume{};
+        volume.Enabled = true;
+        volume.ProbesLongAxis = 4;
+        volume.RaysPerProbe = 32;
+        volume.EnableFineCascade = false;
+        ddgi->SetActiveVolume(volume);
+
+        for (uint32_t step = 0u; step < 6u; ++step)
+        {
+            extraction.Update(world, 1.0f / 60.0f);
+            rs.BeginWorldDrawFrame();
+            frame.BeginFrame(frameIndex++);
+            const RenderGraph::RGTexture color = frame.ImportPersistentTexture("GITerrainProd.Color", ColorTargetDesc());
+            const RenderGraph::RGTexture depth = frame.ImportPersistentTexture("GITerrainProd.Depth", DepthTargetDesc());
+            const ViewTargetsRG viewTargets{viewId, color, depth, {}};
+            RenderServices::FrameGraphBuildParamsRG buildParams{};
+            buildParams.ViewTargets = std::span<const ViewTargetsRG>(&viewTargets, 1u);
+            rs.Spine().BuildFrameGraph(frame, buildParams);
+            frame.Execute();
+            rs.Spine().OnFrameSubmittedRG(frame, device->LastGraphicsSubmissionToken());
+            device->WaitForIdle();
+        }
+
+        auto* traceScene = rs.GetFeature<GITraceSceneService>();
+        auto* terrainRings = rs.GetFeature<GITerrainBlasRings>();
+        ASSERT_NE(traceScene, nullptr);
+        ASSERT_NE(terrainRings, nullptr);
+        EXPECT_TRUE(terrainRings->IsInitialized());
+        EXPECT_TRUE(terrainRings->IsClaimed());
+        EXPECT_GT(terrainRings->GetLiveBlasCount(), 0u);
+        EXPECT_FALSE(terrainRings->GetTlasRows().empty());
+        EXPECT_GE(GITraceSceneServiceTestAccess::GetBuiltInstanceCount(*traceScene, 0u),
+                  static_cast<uint32_t>(terrainRings->GetTlasRows().size()))
+            << "GITraceSceneService VP0 must automatically consume GITerrainBlasRings TLAS rows";
+
+        // Phase 3: Tiled planar overlay edit flows through PlanarHeightfieldEditCursor -> InvalidateWorldRect.
+        const auto* terrainComp = world.GetComponent<Components::Terrain>(entity.GetHandle());
+        ASSERT_NE(terrainComp, nullptr);
+        const TerrainECS::TiledTerrainHandle tiledHandle{terrainComp->TiledTerrainHandle,
+                                                         terrainComp->TiledTerrainGeneration};
+        auto* tiledData = TerrainECS::TerrainService::Get().GetTiledTerrainData(tiledHandle);
+        ASSERT_NE(tiledData, nullptr);
+        const uint64_t createsBeforeEdit = GITerrainBlasRingsTestAccess::GetTotalBlasCreateCount(*terrainRings);
+        tiledData->PageOverlayChanged = PageStreaming::PageSampleRect{8u, 8u, 24u, 24u};
+        tiledData->PageOverlayChangedSince = tiledData->PageOverlayVersion;
+        tiledData->PageOverlayVersion += 1u;
+
+        for (uint32_t step = 0u; step < 3u; ++step)
+        {
+            extraction.Update(world, 1.0f / 60.0f);
+            rs.BeginWorldDrawFrame();
+            frame.BeginFrame(frameIndex++);
+            const RenderGraph::RGTexture color = frame.ImportPersistentTexture("GITerrainProd.Color", ColorTargetDesc());
+            const RenderGraph::RGTexture depth = frame.ImportPersistentTexture("GITerrainProd.Depth", DepthTargetDesc());
+            const ViewTargetsRG viewTargets{viewId, color, depth, {}};
+            RenderServices::FrameGraphBuildParamsRG buildParams{};
+            buildParams.ViewTargets = std::span<const ViewTargetsRG>(&viewTargets, 1u);
+            rs.Spine().BuildFrameGraph(frame, buildParams);
+            frame.Execute();
+            rs.Spine().OnFrameSubmittedRG(frame, device->LastGraphicsSubmissionToken());
+            device->WaitForIdle();
+        }
+        EXPECT_GT(GITerrainBlasRingsTestAccess::GetTotalBlasCreateCount(*terrainRings), createsBeforeEdit)
+            << "heightfield edit must invalidate and rebuild intersecting terrain BLAS tile";
+
+        // Phase 4: Disable GI -> extraction unclaims GITerrainBlasRings and owner spine drains retired buffers.
+        volume.Enabled = false;
+        ddgi->SetActiveVolume(volume);
+        for (uint32_t step = 0u; step < 6u; ++step)
+        {
+            extraction.Update(world, 1.0f / 60.0f);
+            rs.BeginWorldDrawFrame();
+            frame.BeginFrame(frameIndex++);
+            const RenderGraph::RGTexture color = frame.ImportPersistentTexture("GITerrainProd.Color", ColorTargetDesc());
+            const RenderGraph::RGTexture depth = frame.ImportPersistentTexture("GITerrainProd.Depth", DepthTargetDesc());
+            const ViewTargetsRG viewTargets{viewId, color, depth, {}};
+            RenderServices::FrameGraphBuildParamsRG buildParams{};
+            buildParams.ViewTargets = std::span<const ViewTargetsRG>(&viewTargets, 1u);
+            rs.Spine().BuildFrameGraph(frame, buildParams);
+            frame.Execute();
+            rs.Spine().OnFrameSubmittedRG(frame, device->LastGraphicsSubmissionToken());
+            device->WaitForIdle();
+        }
+        EXPECT_FALSE(terrainRings->IsClaimed());
+        EXPECT_FALSE(terrainRings->HasPendingRetiredBuffers());
+        EXPECT_EQ(terrainRings->GetLiveBlasCount(), 0u);
+        EXPECT_EQ(terrainRings->GetStagingBufferBytes(), 0u);
+        EXPECT_EQ(terrainRings->GetSharedIndexBufferBytes(), 0u);
+
+        rs.Shutdown();
+    }
+    TerrainECS::TerrainService::Shutdown();
+    if (device->GetAPI() == GraphicsAPI::Vulkan)
+    {
+        ASSERT_TRUE(device->GetValidationStats().Enabled);
+        EXPECT_EQ(device->GetValidationStats().ErrorCount, 0u);
+    }
+    device->Shutdown();
+}
+
+// Two worlds sharing one RenderServices (World A with planar terrain, World B without): ticking both
+// TerrainExtractionSystem instances in either order must never clobber World A's terrain BLAS tiles.
+TEST(RenderPipelineDeclareTests, GITerrainBlasTwoWorldPublicationNoClobber)
+{
+    auto device = CreateRayQueryDevice(/*enableVulkanValidation=*/true);
+    if (!device)
+        GTEST_SKIP() << "No ray-query device available";
+    if (device->GetAPI() == GraphicsAPI::Vulkan && !device->GetValidationStats().Enabled)
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "Vulkan validation layer unavailable";
+    }
+    device->ResetValidationStats();
+    TerrainECS::TerrainService::Initialize();
+    {
+        RenderServices rs;
+        ASSERT_TRUE(rs.Initialize(device.get()));
+        rs.Spine().SetActiveRenderPipelineBlueprint(MakeSpineDdgiBlueprint());
+
+        const CameraId cameraId = rs.Views().AllocateCamera("GITerrainTwoWorldCam");
+        CameraData cameraData{};
+        cameraData.view = Mathematics::Matrix4x4::Identity();
+        cameraData.proj = Mathematics::Matrix4x4::Identity();
+        cameraData.viewProj = Mathematics::Matrix4x4::Identity();
+        SetCameraEye(cameraData, Mathematics::WorldPosition{32.0, 5.0, 32.0});
+        rs.Views().SetCameraData(cameraId, cameraData, Rendering::CameraRanges{0.1f, 500.0f});
+        const ViewId viewId = rs.Views().AllocateView("GITerrainTwoWorldView", cameraId, Rendering::ViewPurpose::Game);
+        rs.Views().SetViewRenderLayerMask(viewId, Rendering::RenderLayerMask::Default());
+
+        auto& terrainRender = rs.EnsureFeature<TerrainECS::TerrainRenderFeature>();
+        ASSERT_TRUE(terrainRender.Initialize(device.get()));
+        ASSERT_TRUE(rs.EnsureFeature<ImageBasedLightingFeature>().Initialize(device.get()));
+
+        ECS::World worldA(nullptr);
+        auto terrainEntity = worldA.Create();
+        terrainEntity.Set(Components::WorldTransform{});
+        Components::Terrain authored{};
+        authored.SizeX = 64.0f;
+        authored.SizeZ = 64.0f;
+        authored.HeightScale = 12.0f;
+        authored.SamplesPerMeter = 1.0f;
+        terrainEntity.Set(authored);
+        worldA.ProcessCommands();
+
+        // World B has no terrain at all, mirroring a secondary editor/preview world ticking alongside World A.
+        ECS::World worldB(nullptr);
+        worldB.ProcessCommands();
+
+        TerrainECS::TerrainExtractionSystem extractionA(&rs);
+        TerrainECS::TerrainExtractionSystem extractionB(&rs);
+
+        FramePools pools(device.get());
+        RenderGraph::RGFrame frame(device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+        GameEngine::Testing::ScopedPipelineFrame frameRegistration(rs.Spine(), frame);
+
+        uint64_t frameIndex = 1u;
+        auto runFrame = [&](bool aFirst)
+        {
+            if (aFirst)
+            {
+                extractionA.Update(worldA, 1.0f / 60.0f);
+                extractionB.Update(worldB, 1.0f / 60.0f);
+            }
+            else
+            {
+                extractionB.Update(worldB, 1.0f / 60.0f);
+                extractionA.Update(worldA, 1.0f / 60.0f);
+            }
+            rs.BeginWorldDrawFrame();
+            frame.BeginFrame(frameIndex++);
+            const RenderGraph::RGTexture color =
+                frame.ImportPersistentTexture("GITerrainTwoWorld.Color", ColorTargetDesc());
+            const RenderGraph::RGTexture depth =
+                frame.ImportPersistentTexture("GITerrainTwoWorld.Depth", DepthTargetDesc());
+            const ViewTargetsRG viewTargets{viewId, color, depth, {}};
+            RenderServices::FrameGraphBuildParamsRG buildParams{};
+            buildParams.ViewTargets = std::span<const ViewTargetsRG>(&viewTargets, 1u);
+            rs.Spine().BuildFrameGraph(frame, buildParams);
+            frame.Execute();
+            rs.Spine().OnFrameSubmittedRG(frame, device->LastGraphicsSubmissionToken());
+            device->WaitForIdle();
+        };
+
+        // Prime DDGI probe feature, then enable GI.
+        runFrame(/*aFirst=*/true);
+        auto* ddgi = rs.GetFeature<DDGIProbeFeature>();
+        ASSERT_NE(ddgi, nullptr);
+        DDGIVolumeDesc volume{};
+        volume.Enabled = true;
+        volume.ProbesLongAxis = 4;
+        volume.RaysPerProbe = 32;
+        volume.EnableFineCascade = false;
+        ddgi->SetActiveVolume(volume);
+
+        // Order 1: World A (terrain) then World B (empty) — tiles must settle Ready and compacted with zero thrash.
+        for (uint32_t step = 0u; step < 12u; ++step)
+            runFrame(/*aFirst=*/true);
+
+        auto* terrainRings = rs.GetFeature<GITerrainBlasRings>();
+        ASSERT_NE(terrainRings, nullptr);
+        EXPECT_TRUE(terrainRings->IsClaimed());
+        EXPECT_GT(terrainRings->GetLiveBlasCount(), 0u);
+        EXPECT_EQ(GITerrainBlasRingsTestAccess::GetReadyTileCount(*terrainRings), terrainRings->GetLiveBlasCount());
+        EXPECT_EQ(GITerrainBlasRingsTestAccess::GetCompactedTileCount(*terrainRings), terrainRings->GetLiveBlasCount());
+
+        const uint64_t createsAfterOrder1 = GITerrainBlasRingsTestAccess::GetTotalBlasCreateCount(*terrainRings);
+        const uint64_t destroysAfterOrder1 = GITerrainBlasRingsTestAccess::GetTotalBlasDestroyCount(*terrainRings);
+        for (uint32_t step = 0u; step < 4u; ++step)
+            runFrame(/*aFirst=*/true);
+        EXPECT_EQ(GITerrainBlasRingsTestAccess::GetTotalBlasCreateCount(*terrainRings), createsAfterOrder1)
+            << "non-publishing World B ticking after World A must not evict/rebuild World A's tiles";
+        EXPECT_EQ(GITerrainBlasRingsTestAccess::GetTotalBlasDestroyCount(*terrainRings), destroysAfterOrder1);
+
+        // Order 2: World B (empty) then World A (terrain) — tiles must remain Ready with zero eviction thrash.
+        for (uint32_t step = 0u; step < 6u; ++step)
+            runFrame(/*aFirst=*/false);
+        EXPECT_TRUE(terrainRings->IsClaimed());
+        EXPECT_GT(terrainRings->GetLiveBlasCount(), 0u);
+        EXPECT_EQ(GITerrainBlasRingsTestAccess::GetReadyTileCount(*terrainRings), terrainRings->GetLiveBlasCount());
+        EXPECT_EQ(GITerrainBlasRingsTestAccess::GetTotalBlasCreateCount(*terrainRings), createsAfterOrder1)
+            << "non-publishing World B ticking before World A must not evict/rebuild World A's tiles";
+        EXPECT_EQ(GITerrainBlasRingsTestAccess::GetTotalBlasDestroyCount(*terrainRings), destroysAfterOrder1);
+
+        // Removing terrain from World A leaves no publishing world -> owner spine unclaims and releases GPU resources.
+        terrainEntity.Destroy();
+        worldA.ProcessCommands();
+        for (uint32_t step = 0u; step < 6u; ++step)
+            runFrame(/*aFirst=*/true);
+        EXPECT_FALSE(terrainRings->IsClaimed());
+        EXPECT_FALSE(terrainRings->HasPendingRetiredBuffers());
+        EXPECT_EQ(terrainRings->GetLiveBlasCount(), 0u);
+        EXPECT_EQ(terrainRings->GetStagingBufferBytes(), 0u);
+        EXPECT_EQ(terrainRings->GetSharedIndexBufferBytes(), 0u);
+
+        rs.Shutdown();
+    }
+    TerrainECS::TerrainService::Shutdown();
+    if (device->GetAPI() == GraphicsAPI::Vulkan)
+    {
+        ASSERT_TRUE(device->GetValidationStats().Enabled);
+        EXPECT_EQ(device->GetValidationStats().ErrorCount, 0u);
+    }
+    device->Shutdown();
+}
+
+// Two worlds that BOTH have planar terrains (PIE Game view vs EditorScene view) sharing one RenderServices:
+// (a) Game view wins regardless of tick order and EditorScene edits never clobber or invalidate Game tiles,
+// (b) when Game stops and EditorScene takes over with matching footprint/cell size, owner change invalidates
+//     stale BLASes so EditorScene rebuilds its own heightfield cleanly, and
+// (c) when Game restarts, it reclaims priority and rebuilds its heightfield cleanly.
+TEST(RenderPipelineDeclareTests, GITerrainBlasTwoPlanarWorldsGamePriorityAndTakeover)
+{
+    if (!ShaderCompileService::IsCompilerAvailable())
+        GTEST_SKIP() << "Shader compiler unavailable";
+
+    auto device = CreateRayQueryDevice(/*enableVulkanValidation=*/true);
+    if (!device)
+        GTEST_SKIP() << "No ray-query device available";
+    if (device->GetAPI() == GraphicsAPI::Vulkan && !device->GetValidationStats().Enabled)
+    {
+        device->Shutdown();
+        GTEST_SKIP() << "Vulkan validation layer unavailable";
+    }
+    device->ResetValidationStats();
+    TerrainECS::TerrainService::Initialize();
+    {
+        RenderServices rs;
+        ASSERT_TRUE(rs.Initialize(device.get()));
+        rs.Spine().SetActiveRenderPipelineBlueprint(MakeSpineDdgiBlueprint());
+        ASSERT_TRUE(rs.EnsureFeature<ImageBasedLightingFeature>().Initialize(device.get()));
+
+        auto makePlanarWorld = [](ECS::World& world, float32 normalizedHeight) -> TerrainECS::TerrainHandle
+        {
+            const Terrain::TerrainConfig cfg = Terrain::TerrainConfig::FromSamplesPerMeter(64.0f, 64.0f, 50.0f, 1.0f);
+            const TerrainECS::TerrainHandle handle = TerrainECS::TerrainService::Get().CreateTerrain(cfg);
+            auto* data = TerrainECS::TerrainService::Get().GetTerrainData(handle);
+            if (data)
+            {
+                float32* samples = data->Heightfield.GetMutableSamples();
+                std::fill(samples, samples + data->Heightfield.GetSampleCount(), normalizedHeight);
+                data->MarkFullDirty();
+            }
+            auto entity = world.Create();
+            entity.Set(Components::WorldTransform{});
+            Components::Terrain authored{};
+            authored.SizeX = 64.0f;
+            authored.SizeZ = 64.0f;
+            authored.HeightScale = 50.0f;
+            authored.SamplesPerMeter = 1.0f;
+            authored.TerrainDataHandle = handle.Index;
+            authored.TerrainDataGeneration = handle.Generation;
+            entity.Set(authored);
+            world.ProcessCommands();
+            return handle;
+        };
+
+        // Identical footprint [-32, 32]^2, cell size 1 m, and camera anchor; only height differs:
+        // Game world = 40 m (0.8 * 50), EditorScene world = 10 m (0.2 * 50).
+        ECS::World worldGame(nullptr);
+        ECS::World worldEditor(nullptr);
+        const TerrainECS::TerrainHandle gameTerrainHandle = makePlanarWorld(worldGame, 0.8f);
+        const TerrainECS::TerrainHandle editorTerrainHandle = makePlanarWorld(worldEditor, 0.2f);
+        ASSERT_NE(gameTerrainHandle.Generation, 0u);
+        ASSERT_NE(editorTerrainHandle.Generation, 0u);
+
+        CameraData cameraData{};
+        cameraData.view = Mathematics::Matrix4x4::Identity();
+        cameraData.proj = Mathematics::Matrix4x4::Identity();
+        cameraData.viewProj = Mathematics::Matrix4x4::Identity();
+        SetCameraEye(cameraData, Mathematics::WorldPosition{0.0, 80.0, 0.0});
+
+        const CameraId editorCamId = rs.Views().AllocateCamera("GITerrainTwoPlanarEditorCam");
+        rs.Views().SetCameraData(editorCamId, cameraData, Rendering::CameraRanges{0.1f, 500.0f});
+        const ViewId editorViewId =
+            rs.Views().AllocateView("GITerrainTwoPlanarEditorView", editorCamId, Rendering::ViewPurpose::EditorScene);
+        rs.Views().SetViewWorldId(editorViewId, worldEditor.GetWorldId());
+        rs.Views().SetViewRenderLayerMask(editorViewId, Rendering::RenderLayerMask::Default());
+
+        const CameraId gameCamId = rs.Views().AllocateCamera("GITerrainTwoPlanarGameCam");
+        rs.Views().SetCameraData(gameCamId, cameraData, Rendering::CameraRanges{0.1f, 500.0f});
+        ViewId gameViewId =
+            rs.Views().AllocateView("GITerrainTwoPlanarGameView", gameCamId, Rendering::ViewPurpose::Game);
+        rs.Views().SetViewWorldId(gameViewId, worldGame.GetWorldId());
+        rs.Views().SetViewRenderLayerMask(gameViewId, Rendering::RenderLayerMask::Default());
+
+        TerrainECS::TerrainExtractionSystem extractionGame(&rs);
+        TerrainECS::TerrainExtractionSystem extractionEditor(&rs);
+
+        FramePools pools(device.get());
+        RenderGraph::RGFrame frame(device.get(), &pools.Persistent, &pools.Transient, &pools.Ring);
+        GameEngine::Testing::ScopedPipelineFrame frameRegistration(rs.Spine(), frame);
+
+        uint64_t frameIndex = 1u;
+        auto runFrame = [&](bool gameFirst, bool includeGameView)
+        {
+            if (gameFirst)
+            {
+                extractionGame.Update(worldGame, 1.0f / 60.0f);
+                extractionEditor.Update(worldEditor, 1.0f / 60.0f);
+            }
+            else
+            {
+                extractionEditor.Update(worldEditor, 1.0f / 60.0f);
+                extractionGame.Update(worldGame, 1.0f / 60.0f);
+            }
+            rs.BeginWorldDrawFrame();
+            frame.BeginFrame(frameIndex++);
+            const RenderGraph::RGTexture editorColor =
+                frame.ImportPersistentTexture("GITerrainTwoPlanar.E.Color", ColorTargetDesc());
+            const RenderGraph::RGTexture editorDepth =
+                frame.ImportPersistentTexture("GITerrainTwoPlanar.E.Depth", DepthTargetDesc());
+            std::vector<ViewTargetsRG> targets;
+            targets.push_back(ViewTargetsRG{editorViewId, editorColor, editorDepth, {}});
+            if (includeGameView)
+            {
+                const RenderGraph::RGTexture gameColor =
+                    frame.ImportPersistentTexture("GITerrainTwoPlanar.G.Color", ColorTargetDesc());
+                const RenderGraph::RGTexture gameDepth =
+                    frame.ImportPersistentTexture("GITerrainTwoPlanar.G.Depth", DepthTargetDesc());
+                targets.push_back(ViewTargetsRG{gameViewId, gameColor, gameDepth, {}});
+            }
+            RenderServices::FrameGraphBuildParamsRG buildParams{};
+            buildParams.ViewTargets = targets;
+            rs.Spine().BuildFrameGraph(frame, buildParams);
+            frame.Execute();
+            rs.Spine().OnFrameSubmittedRG(frame, device->LastGraphicsSubmissionToken());
+            device->WaitForIdle();
+        };
+
+        // Prime DDGI probe feature, then enable GI.
+        runFrame(/*gameFirst=*/true, /*includeGameView=*/true);
+        auto* ddgi = rs.GetFeature<DDGIProbeFeature>();
+        ASSERT_NE(ddgi, nullptr);
+        DDGIVolumeDesc volume{};
+        volume.Enabled = true;
+        volume.ProbesLongAxis = 4;
+        volume.RaysPerProbe = 32;
+        volume.EnableFineCascade = false;
+        ddgi->SetActiveVolume(volume);
+
+        // Order 1 (Game then EditorScene): Game wins and settles at Y = 40 m.
+        for (uint32_t step = 0u; step < 12u; ++step)
+            runFrame(/*gameFirst=*/true, /*includeGameView=*/true);
+
+        auto* traceScene = rs.GetFeature<GITraceSceneService>();
+        auto* terrainRings = rs.GetFeature<GITerrainBlasRings>();
+        ASSERT_NE(traceScene, nullptr);
+        ASSERT_NE(terrainRings, nullptr);
+        ASSERT_TRUE(terrainRings->IsClaimed());
+        ASSERT_GT(terrainRings->GetLiveBlasCount(), 0u);
+        ASSERT_EQ(GITerrainBlasRingsTestAccess::GetCompactedTileCount(*terrainRings), terrainRings->GetLiveBlasCount());
+
+        RayQueryTest::RayQueryHarness harness = RayQueryTest::CreateMaskedRayQueryHarness(
+            *device, 1u, "GITerrainTwoPlanarRay", "gi-terrain-two-planar.comp", "gi-terrain-two-planar-spv");
+        const std::vector<RayQueryTest::MaskedRayInputGPU> probeRay{
+            RayQueryTest::MaskedRayInputGPU{Mathematics::Vector3{0.5f, 100.0f, 0.5f}, 0.01f,
+                                            Mathematics::Vector3{0.0f, -1.0f, 0.0f}, 200.0f, kGITraceMaskTerrain, 0u,
+                                            0u, 0u},
+        };
+        auto traceHeightY = [&](const char* label) -> double
+        {
+            const std::vector<RayQueryTest::RayOutputGPU> hits = RayQueryTest::TraceMaskedRays(
+                *device, harness, traceScene->GetTlasSlot(0u), probeRay, label);
+            EXPECT_EQ(hits.size(), 1u);
+            if (hits.empty() || hits[0].Hit != 1u)
+                return std::numeric_limits<double>::quiet_NaN();
+            return 100.0 - static_cast<double>(hits[0].HitT);
+        };
+
+        EXPECT_NEAR(traceHeightY("GITerrainTwoPlanar.GameFirst"), 40.0, 0.5)
+            << "Game view terrain (Y = 40 m) must win when ticking before EditorScene";
+
+        // Order 2 (EditorScene then Game) + live edits on EditorScene world: Game stays winner with zero churn.
+        const uint64_t createsSteadyGame = GITerrainBlasRingsTestAccess::GetTotalBlasCreateCount(*terrainRings);
+        const uint64_t destroysSteadyGame = GITerrainBlasRingsTestAccess::GetTotalBlasDestroyCount(*terrainRings);
+
+        auto* editorData = TerrainECS::TerrainService::Get().GetTerrainData(editorTerrainHandle);
+        ASSERT_NE(editorData, nullptr);
+        float32* editorSamples = editorData->Heightfield.GetMutableSamples();
+        std::fill(editorSamples, editorSamples + editorData->Heightfield.GetSampleCount(), 0.5f);  // Y = 25 m
+        editorData->MarkRegionDirty(0, 0, static_cast<int32>(editorData->Heightfield.GetWidth()),
+                                    static_cast<int32>(editorData->Heightfield.GetHeight()));
+
+        for (uint32_t step = 0u; step < 3u; ++step)
+            runFrame(/*gameFirst=*/false, /*includeGameView=*/true);
+        for (uint32_t step = 0u; step < 3u; ++step)
+            runFrame(/*gameFirst=*/true, /*includeGameView=*/true);
+
+        EXPECT_EQ(GITerrainBlasRingsTestAccess::GetTotalBlasCreateCount(*terrainRings), createsSteadyGame)
+            << "EditorScene edits and alternate tick order must not invalidate or rebuild Game terrain BLASes";
+        EXPECT_EQ(GITerrainBlasRingsTestAccess::GetTotalBlasDestroyCount(*terrainRings), destroysSteadyGame);
+        EXPECT_NEAR(traceHeightY("GITerrainTwoPlanar.EditorEditedWhileGameWins"), 40.0, 0.5)
+            << "Game view terrain (Y = 40 m) must keep serving rays regardless of tick order or EditorScene edits";
+
+        // Stop PIE (release Game view): EditorScene takes over with matching footprint/cell size and must
+        // invalidate stale Game BLASes so rays reflect EditorScene's updated height (Y = 25 m).
+        ASSERT_TRUE(rs.Views().ReleaseView(gameViewId));
+        gameViewId = 0u;
+        for (uint32_t step = 0u; step < 8u; ++step)
+            runFrame(/*gameFirst=*/true, /*includeGameView=*/false);
+
+        EXPECT_GT(GITerrainBlasRingsTestAccess::GetTotalBlasCreateCount(*terrainRings), createsSteadyGame)
+            << "publisher handoff from Game to EditorScene must invalidate stale BLASes even on matching footprint";
+        EXPECT_NEAR(traceHeightY("GITerrainTwoPlanar.EditorTakeover"), 25.0, 0.5)
+            << "EditorScene takeover must rebuild tiles from EditorScene's heightfield (Y = 25 m)";
+
+        // Restart PIE (re-allocate Game view): Game reclaims priority over EditorScene even ticking second.
+        const uint64_t createsBeforeGameResume = GITerrainBlasRingsTestAccess::GetTotalBlasCreateCount(*terrainRings);
+        gameViewId = rs.Views().AllocateView("GITerrainTwoPlanarGameView2", gameCamId, Rendering::ViewPurpose::Game);
+        rs.Views().SetViewWorldId(gameViewId, worldGame.GetWorldId());
+        rs.Views().SetViewRenderLayerMask(gameViewId, Rendering::RenderLayerMask::Default());
+
+        for (uint32_t step = 0u; step < 8u; ++step)
+            runFrame(/*gameFirst=*/false, /*includeGameView=*/true);
+
+        EXPECT_GT(GITerrainBlasRingsTestAccess::GetTotalBlasCreateCount(*terrainRings), createsBeforeGameResume)
+            << "publisher handoff back to Game must invalidate EditorScene's BLASes";
+        EXPECT_NEAR(traceHeightY("GITerrainTwoPlanar.GameResume"), 40.0, 0.5)
+            << "Game view resuming after EditorScene must serve Game terrain height (Y = 40 m)";
+
+        RayQueryTest::DestroyRayQueryHarness(*device, harness);
+        rs.Shutdown();
+    }
+    TerrainECS::TerrainService::Shutdown();
+    if (device->GetAPI() == GraphicsAPI::Vulkan)
+    {
+        ASSERT_TRUE(device->GetValidationStats().Enabled);
+        EXPECT_EQ(device->GetValidationStats().ErrorCount, 0u);
+    }
+    device->Shutdown();
 }

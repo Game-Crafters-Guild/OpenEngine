@@ -13,9 +13,11 @@
 #include "Rendering/Materials/Shader/ShaderCompileService.h"
 #include "Rendering/Materials/Shader/ShaderProfileDefines.h"
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
+#include "FragmentDiscardOrder.h"
 #include "ScopedCompatShaderProfile.h"
 #include "Source/Materials/Shader/SpirvInstructions.h"
 #include "StagedTestPaths.h"
+#include "TerrainGrass/GrassMaterialKeywords.h"
 #include "TestUtils.h"
 
 #if defined(__APPLE__)
@@ -89,8 +91,9 @@ bool StageShaderRoot(const fs::path& moduleShaders, const std::string& mountName
 TEST(ShippedSurfaceCompose, UnlitSolidComposesThroughRealPipeline)
 {
     const fs::path materialsDir = TestPaths::StagedEngineAssetsDir() / "Materials";
-    ASSERT_TRUE(fs::exists(materialsDir / "Surfaces" / "unlit_solid.glsl"))
-        << "shipped surface not found under " << materialsDir.string();
+    const fs::path shadersDir = TestPaths::StagedRenderingShadersDir();
+    ASSERT_TRUE(fs::exists(shadersDir / "Surfaces" / "unlit_solid.glsl"))
+        << "shipped surface not found under " << shadersDir.string();
 
     MaterialDocument doc{};
     doc.materialName = "Unlit White (M0)";
@@ -330,14 +333,12 @@ struct GrassComposeOutcome
 // costs early-Z exactly as much as one that is: branching around it buys nothing back. That makes
 // the compiled module — not the GLSL source, and not the runtime branch — the only place a
 // "this variant earns early-Z" claim can be settled.
-constexpr uint32_t kSpvOpKill = 252u;                  // `discard`, SPIR-V <= 1.5
-constexpr uint32_t kSpvOpTerminateInvocation = 4416u;  // `discard`, SPIR-V >= 1.6
 constexpr uint32_t kSpvDecorationNoContraction = 42u; // a `precise` operation
 
 struct SpvFragmentScan
 {
     bool Valid = false;            // the module parsed as SPIR-V from magic to last instruction
-    bool HasKill = false;          // ... and carried OpKill / OpTerminateInvocation
+    bool HasKill = false;          // ... and carried a discard
     bool HasPrecise = false;       // ... and decorated an operation NoContraction
     std::string Error;
 };
@@ -348,7 +349,7 @@ struct FragmentScanCollector
 
     bool Visit(uint32_t opcode, std::span<const uint32_t> operands)
     {
-        if (opcode == kSpvOpKill || opcode == kSpvOpTerminateInvocation)
+        if (GameEngine::Rendering::Tests::IsDiscard(opcode))
             Scan.HasKill = true;
         if (opcode == Spirv::kOpDecorate && operands.size() >= 2u && operands[1] == kSpvDecorationNoContraction)
             Scan.HasPrecise = true;
@@ -429,7 +430,8 @@ TEST(ShippedSurfaceCompose, CbtTerrainFragmentCompilesToMetalWithoutAFunctionCal
 // default (nullptr keyword), or the GRASS_DITHER / GRASS_A2C Opaque documents — each compiles a
 // different surface alpha path, so each needs its own gate.
 GrassComposeOutcome ComposeTerrainGrassSurface(bool withVertexModifier, const char* userKeyword,
-                                               MaterialAlphaMode alphaMode)
+                                               MaterialAlphaMode alphaMode,
+                                               MaterialKeyword keywords = TerrainGrass::kGrassMaterialKeywords)
 {
     GrassComposeOutcome out;
     const fs::path grassShaders = fs::path(TERRAIN_GRASS_SHADER_SOURCE_DIR);
@@ -477,10 +479,8 @@ GrassComposeOutcome ComposeTerrainGrassSurface(bool withVertexModifier, const ch
     ctx.PackageShaderDirs = {shaderRoot};
     ctx.CacheRoot = MakeTempCacheRoot();
 
-    MaterialKeyword keywords = MaterialKeyword::ForwardPlus | MaterialKeyword::Shadows |
-                               MaterialKeyword::Instanced | MaterialKeyword::IBL;
-    if (withVertexModifier)
-        keywords = keywords | MaterialKeyword::ProceduralVertexOutput;
+    if (!withVertexModifier)
+        keywords = keywords & ~MaterialKeyword::ProceduralVertexOutput;
 
     const auto result = BuildMaterialToShaderPackage(
         doc, shaderRoot / "TerrainGrass.material", "TerrainGrass", ctx, ShaderSourceKind::SpirV, keywords);
@@ -509,10 +509,7 @@ GrassComposeOutcome ComposeTerrainGrassSurface(bool withVertexModifier, const ch
     return out;
 }
 
-// The gate that covers the grass FRAGMENT surface, which is where its terrain blend lives. The
-// surface composes without its vertex modifier for the reason given above — with the modifier
-// attached the vertex stage fails first and the fragment stage is never compiled, so this is what
-// actually holds terrain_grass_surface.glsl and the shared blend resolve it includes to compiling.
+// Compile the surface alone so vertex errors cannot hide fragment errors.
 TEST(ShippedSurfaceCompose, TerrainGrassSurfaceFragmentComposesThroughRealPipeline)
 {
     const GrassComposeOutcome out = ComposeTerrainGrassSurface(
@@ -523,6 +520,19 @@ TEST(ShippedSurfaceCompose, TerrainGrassSurfaceFragmentComposesThroughRealPipeli
         ADD_FAILURE() << "Build error: " << e;
     ASSERT_TRUE(out.success);
     EXPECT_FALSE(out.fsEmpty) << "the grass surface produced no fragment SPIR-V";
+}
+
+TEST(ShippedSurfaceCompose, TerrainGrassFragmentAlsoCompilesWithoutDiffuseTransmission)
+{
+    const GrassComposeOutcome out = ComposeTerrainGrassSurface(
+        /*withVertexModifier=*/false, /*userKeyword=*/nullptr, MaterialAlphaMode::Blend,
+        TerrainGrass::kGrassMaterialKeywords & ~MaterialKeyword::DiffuseTransmission);
+    if (out.shadercMissing)
+        GTEST_SKIP() << "shaderc not built into this target";
+    for (const auto& error : out.errors)
+        ADD_FAILURE() << "Build error: " << error;
+    ASSERT_TRUE(out.success);
+    EXPECT_FALSE(out.fsEmpty);
 }
 
 // The dither-mode grass documents (TerrainGrassRenderFeature registers them beside the Blend
@@ -575,7 +585,7 @@ TEST(ShippedSurfaceCompose, TerrainGrassOpaqueSurfaceCompilesNoFragmentKill)
     const SpvFragmentScan scan = ScanFragmentModule(out.fsSpv);
     ASSERT_TRUE(scan.Valid) << "could not parse the fragment module: " << scan.Error;
     EXPECT_FALSE(scan.HasKill)
-        << "the GRASS_OPAQUE fragment module still carries OpKill/OpTerminateInvocation, so the "
+        << "the GRASS_OPAQUE fragment module still carries a discard, so the "
            "hardware keeps it on late-Z and the opaque draw mode earns no early-Z";
 }
 
@@ -600,6 +610,31 @@ TEST(ShippedSurfaceCompose, TerrainGrassDefaultSurfaceStillCompilesTheCardCutout
     EXPECT_TRUE(scan.HasKill)
         << "the keyword-free grass surface compiled no fragment kill: either the card cutout has "
            "left every variant, or this scan is not detecting one";
+}
+
+// A discard is another instruction in each SPIR-V target, and a device made earlier in the process sets the target of
+// every later compile. The scan finds the card cutout in both targets and no kill in the opaque surface.
+TEST(ShippedSurfaceCompose, TheGrassCutoutIsFoundInBothSpirvTargets)
+{
+    using Target = ShaderCompileService::SpirvTarget;
+    for (const Target target : {Target::Spirv_1_5, Target::Spirv_1_6})
+    {
+        SCOPED_TRACE(target == Target::Spirv_1_6 ? "SPIR-V 1.6" : "SPIR-V 1.5");
+        const Target previous = ShaderCompileService::MaxSupportedSpirv();
+        ShaderCompileService::SetMaxSupportedSpirv(target);
+        const GrassComposeOutcome cutout = ComposeTerrainGrassSurface(false, nullptr, MaterialAlphaMode::Blend);
+        const GrassComposeOutcome opaque =
+            ComposeTerrainGrassSurface(false, "GRASS_OPAQUE", MaterialAlphaMode::Opaque);
+        ShaderCompileService::SetMaxSupportedSpirv(previous);
+        if (cutout.shadercMissing)
+            GTEST_SKIP() << "shaderc not built into this target";
+        ASSERT_TRUE(cutout.success && opaque.success);
+        const SpvFragmentScan cutoutScan = ScanFragmentModule(cutout.fsSpv);
+        const SpvFragmentScan opaqueScan = ScanFragmentModule(opaque.fsSpv);
+        ASSERT_TRUE(cutoutScan.Valid && opaqueScan.Valid) << cutoutScan.Error << opaqueScan.Error;
+        EXPECT_TRUE(cutoutScan.HasKill);
+        EXPECT_FALSE(opaqueScan.HasKill);
+    }
 }
 
 // The shipped document, vertex modifier included — the variant TerrainGrassRenderFeature actually
@@ -692,38 +727,13 @@ TEST(ShippedSurfaceCompose, StylizedWaterExampleComposesInBothProfiles)
     }
 }
 
-// unlit_solid.glsl is staged from two roots (project-side Assets/Materials and
-// the engine shader tree); which copy resolves depends on the resolution root.
-// The 2026-07 boot failure was exactly these drifting apart — one copy fixed,
-// the other still declaring its own layout() binding. Pin them byte-identical.
-TEST(ShippedSurfaceCompose, UnlitSolidCopiesAreIdentical)
-{
-    const fs::path assetsCopy =
-        TestPaths::StagedEngineAssetsDir() / "Materials" / "Surfaces" / "unlit_solid.glsl";
-    const fs::path engineCopy =
-        TestPaths::StagedRenderingShadersDir() / "Surfaces" / "unlit_solid.glsl";
-    ASSERT_TRUE(fs::exists(assetsCopy));
-    ASSERT_TRUE(fs::exists(engineCopy));
-    EXPECT_EQ(ReadWholeFile(assetsCopy), ReadWholeFile(engineCopy))
-        << "the two staged unlit_solid.glsl copies have drifted";
-}
-
-// The placement compute was the one grass shader NOTHING compiled until an editor booted. The two
-// suites on this module's map row reach the other two: this file composes the surface and the
-// vertex modifier through the real pipeline, and CBTLayoutTests PARSES all three for std430 parity
-// — parsing a struct out of a file is not compiling the file. So a syntax error, an undeclared
-// identifier or a bad include in terrain_grass_place.comp was a green build and a runtime
-// "placement shader compile failed" warning, after which the field silently has no grass.
-//
-// The request below mirrors TerrainGrassRenderFeature's own, including the three include roots it
-// passes: the staged Assets/Shaders root (for "TerrainGrass/..." and "Includes/..."), the CBT
-// directory (cbt_atlas.glsl is included BARE, which is why it needs its own root), and the grass
-// directory itself (grass_placement.glsl, likewise bare).
-TEST(ShippedSurfaceCompose, TerrainGrassPlacementComputeCompilesThroughRealPipeline)
+// Compile both grass kernels with the three include roots used by TerrainGrassRenderFeature.
+// Pin each workgroup size because the four-way reduction needs a power of four.
+static void CheckGrassCompute(const char* name, uint32_t lanes)
 {
     const fs::path grassShaders = fs::path(TERRAIN_GRASS_SHADER_SOURCE_DIR);
-    ASSERT_TRUE(fs::exists(grassShaders / "terrain_grass_place.comp"))
-        << "placement compute not found under " << grassShaders.string();
+    ASSERT_TRUE(fs::exists(grassShaders / (std::string(name) + ".comp")))
+        << name << " not found under " << grassShaders.string();
 
     std::vector<std::string> errors;
     const fs::path shaderRoot = MakeTempCacheRoot() / "Shaders";
@@ -731,13 +741,13 @@ TEST(ShippedSurfaceCompose, TerrainGrassPlacementComputeCompilesThroughRealPipel
         << (errors.empty() ? std::string("staging failed") : errors.front());
 
     ShaderProgramCompileRequest req{};
-    req.debugName = "terrain_grass_place";
+    req.debugName = name;
     req.baseDirectory = shaderRoot / "TerrainGrass";
     req.cacheRoot = MakeTempCacheRoot();
     req.includeDirs = {shaderRoot, fs::path(CBT_SHADER_SOURCE_DIR), shaderRoot / "TerrainGrass"};
     ShaderStageCompileSpec stage{};
     stage.stage = "cs";
-    stage.sourcePath = "terrain_grass_place.comp";
+    stage.sourcePath = std::string(name) + ".comp";
     stage.entryPoint = "main";
     req.stages.push_back(std::move(stage));
 
@@ -751,10 +761,29 @@ TEST(ShippedSurfaceCompose, TerrainGrassPlacementComputeCompilesThroughRealPipel
 
     if (!ok && compileError.find("shaderc is not available") != std::string::npos)
         GTEST_SKIP() << "shaderc not built into this target";
-    ASSERT_TRUE(ok) << "placement compute failed to compile: " << compileError;
+    ASSERT_TRUE(ok) << name << " failed to compile: " << compileError;
     const auto it = result.stageBytes.find("cs");
     ASSERT_NE(it, result.stageBytes.end()) << "no compute stage in the compiled program";
-    EXPECT_FALSE(it->second.empty()) << "the placement compute produced no SPIR-V";
+    EXPECT_FALSE(it->second.empty()) << name << " produced no SPIR-V";
+
+    // The four-way sum requires a one-dimensional group with a power of four lanes.
+    const auto cs = result.meta.Stages.find("cs");
+    ASSERT_NE(cs, result.meta.Stages.end());
+    const auto& size = cs->second.ComputeLocalSize;
+    ASSERT_TRUE(size.has_value());
+    EXPECT_EQ(size->X, lanes);
+    EXPECT_EQ(size->Y, 1u);
+    EXPECT_EQ(size->Z, 1u);
+}
+
+TEST(ShippedSurfaceCompose, TerrainGrassPlacementComputeCompilesThroughRealPipeline)
+{
+    CheckGrassCompute("terrain_grass_place", 64u);
+}
+
+TEST(ShippedSurfaceCompose, TerrainGrassPlanningComputeCompilesThroughRealPipeline)
+{
+    CheckGrassCompute("terrain_grass_plan", 256u);
 }
 
 namespace
@@ -855,8 +884,8 @@ TEST(ShippedSurfaceCompose, ShadowedSurfaceCompilesBothBlockerSearchForms)
         ASSERT_NE(result->package, nullptr);
     }
     EXPECT_TRUE(FragmentNames(perPixel, "GE_BlockerSearch"));
-    EXPECT_FALSE(FragmentNames(perPixel, "GE_QuadBlockerSearch"));
-    EXPECT_TRUE(FragmentNames(quadShared, "GE_QuadBlockerSearch"));
+    EXPECT_FALSE(FragmentNames(perPixel, "GE_QuadSearchAverageBlocker"));
+    EXPECT_TRUE(FragmentNames(quadShared, "GE_QuadSearchAverageBlocker"));
     // The quad's lanes add what they found after the search loop, so only the shared form maximally reconverges.
     EXPECT_FALSE(FragmentMaximallyReconverges(perPixel));
     EXPECT_TRUE(FragmentMaximallyReconverges(quadShared));
@@ -878,4 +907,55 @@ TEST(ShippedSurfaceCompose, ShadowedSurfaceCompilesBothBlockerSearchForms)
     EXPECT_NE(translation.Msl.find("quad_shuffle_xor"), std::string::npos);
     EXPECT_NE(translation.Msl.find("simd_ballot"), std::string::npos);
 #endif
+}
+
+namespace
+{
+// The triplanar surface in a world pass with `passKeywords`. The Forward+ lit arm of the forward adapter reads the
+// render origin from the view parameters; the depth-only arm reads it from the camera block.
+MaterialBuildResult ComposeTriplanarSurface(MaterialKeyword passKeywords)
+{
+    MaterialDocument doc{};
+    doc.materialName = "TriplanarProbe";
+    doc.lightingModel = "StandardPBR";
+    doc.surfaceShader = "Surfaces/triplanar_pbr.glsl";
+
+    MaterialBuildContext ctx{};
+    ctx.AdapterShaderDir = GameEngine::Rendering::Tests::GetAdapterShaderDir();
+    ctx.CacheRoot = MakeTempCacheRoot();
+    auto result = BuildMaterialToShaderPackage(
+        doc, TestPaths::StagedEngineAssetsDir() / "Materials" / "TriplanarProbe.material", "TriplanarProbe", ctx,
+        ShaderSourceKind::SpirV, MaterialKeyword::Instanced | passKeywords);
+    std::error_code ec;
+    fs::remove_all(ctx.CacheRoot, ec);
+    return result;
+}
+} // namespace
+
+// The triplanar surface adds the pattern coordinate of its pass's sector in both arms of the forward adapter, in
+// both profiles.
+TEST(ShippedSurfaceCompose, TriplanarSurfaceComposesInBothProfiles)
+{
+    constexpr MaterialKeyword kLit = MaterialKeyword::ForwardPlus | MaterialKeyword::Shadows | MaterialKeyword::IBL;
+    std::vector<MaterialBuildResult> results;
+    for (const bool compatProfile : {false, true})
+    {
+        std::optional<TestSupport::ScopedCompatShaderProfile> compat;
+        if (compatProfile)
+            compat.emplace();
+        results.push_back(ComposeTriplanarSurface(kLit));
+        results.push_back(ComposeTriplanarSurface(MaterialKeyword::DepthOnlyFragment));
+    }
+    for (const MaterialBuildResult& result : results)
+    {
+        for (const auto& e : result.errors)
+        {
+            if (e.find("shaderc is not available") != std::string::npos)
+                GTEST_SKIP() << "shaderc not built into this target";
+            ADD_FAILURE() << "Build error: " << e;
+        }
+        ASSERT_TRUE(result.success);
+        ASSERT_NE(result.package, nullptr);
+        EXPECT_TRUE(FragmentNames(result, "GE_SectorOriginPatternCoordinate"));
+    }
 }

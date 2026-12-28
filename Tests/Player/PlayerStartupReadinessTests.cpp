@@ -18,6 +18,7 @@
 #include "Engine/Loading/SceneLoader.h"
 #include "NativeScripting/UserSystemRegistry.h"
 #include "Scripting/ScriptsConfig.h"
+#include "TestUserSystem.h"
 
 #include <cmath>
 #include <filesystem>
@@ -46,7 +47,7 @@ TEST(PlayerStartupReadiness, TheSceneIsReadyWhenItIsRevealedAndTheRecipesAreSett
     PlayerStartupReadiness readiness;
     readiness.Begin();
 
-    EXPECT_FALSE(readiness.Update(/*revealed=*/false, /*recipesSettled=*/true, kFrameSeconds));
+    EXPECT_FALSE(readiness.Update(/*sceneLoadsEnded=*/false, /*recipesSettled=*/true, kFrameSeconds));
     EXPECT_FALSE(readiness.Update(true, false, kFrameSeconds));
     EXPECT_TRUE(readiness.IsPending());
     EXPECT_TRUE(readiness.Update(true, true, kFrameSeconds));
@@ -71,7 +72,7 @@ TEST(PlayerStartupReadiness, TheRecipeWaitEndsOnlyWhenTheRecipesSettle)
 }
 
 // The world first draws when the startup scene is ready to show: the Player reveals the load at Ready,
-// and SceneLoaderTests prove what PauseWorldDrawing does to the cameras.
+// and SceneLoaderTests prove what PauseWorldDrawing does to the world.
 TEST(PlayerStartupReadiness, TheStartupLoadPausesWorldDrawingUntilTheSceneIsReadyToShow)
 {
     const SceneLoadRequest request = MakeStartupSceneLoadRequest("Scenes/Main.scene", [](SceneLoadInstantiated&) {});
@@ -118,7 +119,6 @@ class StartTickProbe final : public NativeScripting::IUserSystem
     void OnStart(ECS::World& world) override { StartTick = world.GetSimulationClock().GetTick(); }
     void OnUpdate(ECS::World&, float) override {}
     void OnDestroy(ECS::World&) override {}
-    const char* Name() const override { return "PlayerStartupReadinessTests.StartTickProbe"; }
 
     std::optional<uint64> StartTick;
 };
@@ -180,7 +180,6 @@ class PlayerStartupSceneTick : public ::testing::TestWithParam<StartupTickCase>
     fs::path m_Root;
     std::unique_ptr<StartupTestApplication> m_Application;
     std::unique_ptr<RuntimeHost> m_Host;
-    // A member, so that TearDown's StopUserSystems calls OnDestroy on a live object.
     StartTickProbe m_Game;
 };
 
@@ -189,7 +188,8 @@ TEST_P(PlayerStartupSceneTick, TheStartupSceneStartsTheClockAtTickZeroHoweverMan
     Engine::Renderer::RenderingLoop* loop = EngineCore::GetInstance().GetRenderingLoop();
     ASSERT_NE(loop, nullptr);
     SceneTickProbe* probe = loop->GetSystemManager()->AddSystem<SceneTickProbe>();
-    ASSERT_TRUE(NativeScripting::RegisterUserSystem(&m_Game));
+    const NativeScripting::ScopedUserSystem registration(
+        m_Game, {.Name = "PlayerStartupReadinessTests.StartTickProbe"});
     for (int frame = 0; frame < GetParam().FramesBefore; ++frame)
         m_Application->Tick();
 
@@ -219,6 +219,33 @@ TEST_P(PlayerStartupSceneTick, TheStartupSceneStartsTheClockAtTickZeroHoweverMan
 INSTANTIATE_TEST_SUITE_P(FramesBeforeTheScene, PlayerStartupSceneTick,
                          ::testing::Values(StartupTickCase{2, 60.0}, StartupTickCase{9, 60.0},
                                            StartupTickCase{2, 144.0}, StartupTickCase{5, 144.0}));
+
+// A headless host draws no frame, so its world keeps no step poses: through the startup scene's steps the
+// world has no step hooks.
+class PlayerHeadlessStepPoses : public PlayerStartupSceneTick
+{
+};
+
+TEST_P(PlayerHeadlessStepPoses, AHeadlessHostInstallsNoStepHooks)
+{
+    Engine::Renderer::RenderingLoop* loop = EngineCore::GetInstance().GetRenderingLoop();
+    ASSERT_NE(loop, nullptr);
+    SceneTickProbe* probe = loop->GetSystemManager()->AddSystem<SceneTickProbe>();
+    SceneLoadOperation load = EngineCore::GetInstance().GetSceneLoader().Load(
+        MakeStartupSceneLoadRequest("Scenes/Startup.scene", [](SceneLoadInstantiated&) {}));
+    for (int frame = 0; frame < kFrameCap && !probe->FirstTick; ++frame)
+        m_Application->Tick();
+    for (int frame = 0; frame < 8; ++frame)
+        m_Application->Tick();
+
+    ASSERT_TRUE(probe->FirstTick) << "no simulation step saw the startup scene in " << kFrameCap << " frames";
+    ECS::World* world = EngineCore::GetInstance().GetPrimaryWorld();
+    ASSERT_NE(world, nullptr);
+    EXPECT_FALSE(world->GetSimulationClock().GetDrawBetweenSteps());
+    EXPECT_EQ(world->GetStepHooks().EndStep, nullptr);
+}
+
+INSTANTIATE_TEST_SUITE_P(OneRate, PlayerHeadlessStepPoses, ::testing::Values(StartupTickCase{2, 144.0}));
 
 } // namespace
 } // namespace GameEngine

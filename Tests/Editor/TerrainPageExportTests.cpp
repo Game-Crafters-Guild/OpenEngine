@@ -233,7 +233,7 @@ TEST_F(TerrainPageExportTests, ALeftoverOfAWriterThatNoLongerRunsDoesNotHoldBack
     WriteFillerFile(cache / (stem + "splat-00000000000000aa.gepage"), 1000u);
     WriteFillerFile(cache / (stem + "normal-00000000000000bb.gepage"), 1000u);
     // No process has this id (FileSystemTests uses the same one for a writer that is gone).
-    const std::filesystem::path leftover = cache / (stem + "grass-00000000000000cc.gepage.2147483600-77-0.tmp");
+    const std::filesystem::path leftover = cache / (stem + "grass-00000000000000cc.gepage.ge-2147483600-77-0.tmp");
     WriteFillerFile(leftover, 1000u);
 
     AssetManifest manifest;

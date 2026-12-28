@@ -1,20 +1,32 @@
+#include "UndoRedo/History/CompoundHistoryCommand.h"
 #include "UndoRedo/UndoRedoService.h"
 #include "Mathematics/Quaternion.h"
+#include "Memory/Testing/ScopedAllocationFault.h"
 #include "Mathematics/Vector3.h"
 #include "Types/Color.h"
+#include "Types/PathUtils.h"
 #include "Panels/Script/ScriptTextEditCommand.h"
+#include "UndoRedo/History/HistoryReplayScope.h"
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <memory>
+#include <new>
+#include <optional>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using GameEngine::Editor::EditChangeKind;
+using GameEngine::Editor::HistorySnapshotTarget;
+using GameEngine::Editor::ReplayResult;
 using GameEngine::Editor::UndoRedoService;
 
 namespace
@@ -66,6 +78,13 @@ std::string DescribeInteger(const IntegerState&, const Snapshot& before, const S
     return std::to_string(oldValue) + " -> " + std::to_string(newValue);
 }
 
+Snapshot IntegerSnapshot(int value)
+{
+    Snapshot bytes(sizeof(value));
+    std::memcpy(bytes.data(), &value, sizeof(value));
+    return bytes;
+}
+
 UndoRedoService::SnapshotTarget IntegerTarget(IntegerState state)
 {
     return UndoRedoService::SnapshotTarget(state, &CaptureInteger, &ApplyInteger, &NotifyInteger);
@@ -90,6 +109,25 @@ void SetDocumentValue(UndoRedoService& history, const void* document, int& value
     edit.Preview([&value, after] { value = after; });
     edit.Commit();
 }
+
+class SelectionStep final : public GameEngine::Editor::IEditorCommand
+{
+public:
+    const char* GetName() const override { return "Select"; }
+    const char* GetTypeName() const override { return GameEngine::Editor::kSelectionStepTypeName; }
+    void Do() override {}
+    void Undo() override {}
+};
+
+// A step that keeps the text of a file.
+class FileStep final : public GameEngine::Editor::IEditorCommand
+{
+public:
+    const char* GetName() const override { return "Create File"; }
+    bool HoldsFileContent() const override { return true; }
+    void Do() override {}
+    void Undo() override {}
+};
 
 void SetValue(UndoRedoService& history, int& value, int after, const char* name)
 {
@@ -327,6 +365,111 @@ TEST(UndoHistory, AStepIsPassedOverOnlyWhenEveryTargetInItIsGone)
     EXPECT_TRUE(history.GetHistoryNodes().front().PassedOver);
 }
 
+// A byte that another program can change, as a file.
+struct SharedByte
+{
+    std::uint8_t* Value;
+};
+constexpr std::uint8_t kFileIsGone = 255;
+
+HistorySnapshotTarget SharedTarget(std::uint8_t& shared)
+{
+    return HistorySnapshotTarget(
+        SharedByte{&shared},
+        +[](const SharedByte& state, HistorySnapshotTarget::Snapshot& out)
+        {
+            out = {*state.Value};
+            return *state.Value != kFileIsGone;
+        },
+        +[](const SharedByte& state, const void* step, HistorySnapshotTarget::Snapshot& left,
+            const HistorySnapshotTarget::Snapshot& entered, std::string& skipReason)
+        {
+            // The cancel of an edit, which saved nothing.
+            if (!step)
+                return ReplayResult::PassedOver;
+            if (*state.Value != left.front())
+            {
+                skipReason = "in Wall.material: another file has its name now";
+                return ReplayResult::PassedOver;
+            }
+            *state.Value = entered.front();
+            return ReplayResult::Written;
+        });
+}
+
+// Another program writes a file while an edit of it is open, such as a color window. That write is never a part of a step
+// of the user: an edit that ends without a save records nothing, and one that saves starts at the file as it is then.
+TEST(UndoHistory, AnOpenEditOfAFileRecordsOnlyItsOwnSave)
+{
+    enum class End
+    {
+        AnotherAction,
+        Save,
+        SaveAfterAnotherAction,
+        RefusedSave,
+        SaveOfAFileThatIsGone,
+    };
+    for (const End end : {End::AnotherAction, End::Save, End::SaveAfterAnotherAction, End::RefusedSave,
+                          End::SaveOfAFileThatIsGone})
+    {
+        SCOPED_TRACE(static_cast<int>(end));
+        UndoRedoService history;
+        std::uint8_t file = 1;
+        auto edit = history.BeginInteractiveEdit("Color", SharedTarget(file));
+        file = end == End::SaveOfAFileThatIsGone ? kFileIsGone : 7;
+        if (end == End::AnotherAction || end == End::SaveAfterAnotherAction)
+        {
+            const std::uint64_t changes = history.GetChangeCount();
+            history.CommitPendingEdit();
+            EXPECT_EQ(history.GetChangeCount(), changes + 1u);
+        }
+        EXPECT_EQ(history.GetUndoCount(), 0u) << "the write of the other program is a step of the user";
+        if (end == End::AnotherAction)
+            continue;
+        const bool isSaved = end != End::RefusedSave;
+        EXPECT_EQ(edit.CommitSave([&file, isSaved]
+        {
+            if (isSaved)
+                file = 8;
+            return isSaved;
+        }), isSaved);
+        const bool isStep = isSaved && end != End::SaveOfAFileThatIsGone;
+        EXPECT_EQ(history.GetUndoCount(), isStep ? 1u : 0u);
+        history.Undo();
+        EXPECT_EQ(file, end == End::SaveOfAFileThatIsGone ? 8 : 7) << "the undo wrote a content that nobody left";
+    }
+}
+
+// Another program changed one of the two things that a step changed. The undo writes the other one, and the user still
+// reads what it skipped.
+TEST(UndoHistory, AStepThatSkipsAPartTellsTheUser)
+{
+    UndoRedoService history;
+    std::vector<std::string> notices;
+    history.SetSkippedStepNotice([&notices](const std::string& sentence) { notices.push_back(sentence); });
+    std::uint8_t shared = 0;
+    int own = 0;
+    history.BeginCompound("Paint Wall");
+    auto ownEdit = history.BeginInteractiveEdit("Own", IntegerTarget(IntegerState{&own}));
+    ownEdit.Preview([&own] { own = 1; });
+    ownEdit.Commit();
+    auto sharedEdit = history.BeginInteractiveEdit("Shared", SharedTarget(shared));
+    sharedEdit.CommitSave([&shared]
+    {
+        shared = 1;
+        return true;
+    });
+    history.EndCompound();
+
+    shared = 7;
+    history.Undo();
+    EXPECT_EQ(own, 0);
+    EXPECT_EQ(shared, 7);
+    EXPECT_EQ(notices, (std::vector<std::string>{
+                           "Undo skipped a part of \"Paint Wall\" in Wall.material: another file has its name now."}));
+    EXPECT_FALSE(history.GetHistoryNodes().front().PassedOver) << "a part of the step was undone";
+}
+
 TEST(UndoHistory, FailedBranchTraversalRestoresTheStartingState)
 {
     UndoRedoService history;
@@ -347,6 +490,75 @@ TEST(UndoHistory, FailedBranchTraversalRestoresTheStartingState)
     EXPECT_EQ(value, 3);
     EXPECT_EQ(history.GetCurrentNodeId(), current);
     EXPECT_FALSE(history.GetLastError().empty());
+}
+
+namespace
+{
+// A history of three steps that set Value to 1, 2 and 3. While Refuse is true, no step can write the value. Announced
+// counts the replays that the editor hears of.
+struct ThreeStepHistory
+{
+    ThreeStepHistory()
+    {
+        IntegerState state{&Value};
+        state.RefuseApply = &Refuse;
+        state.Observe = &Observe;
+        for (int next = 1; next <= 3; ++next)
+        {
+            auto edit = History.BeginInteractiveEdit("Value", IntegerTarget(state));
+            edit.Preview([this, next] { Value = next; });
+            edit.Commit();
+        }
+    }
+
+    UndoRedoService History;
+    int Value = 0;
+    bool Refuse = false;
+    int Announced = 0;
+    std::function<void(EditChangeKind)> Observe = [this](EditChangeKind kind)
+    { Announced += kind == EditChangeKind::UndoRedo ? 1 : 0; };
+};
+} // namespace
+
+// The jump undoes the third step, the second one refuses, and then the third one refuses the way back. The history
+// stays where the document is, says so, and goes on from there.
+TEST(UndoHistory, AJumpThatIsRefusedOnItsWayBackStaysAtTheStepThatItReached)
+{
+    ThreeStepHistory steps;
+    UndoRedoService& history = steps.History;
+    const auto second = history.GetUndoPath()[1];
+    {
+        const auto refuseAfterOneStep = history.StepReplayed().Subscribe([&steps] { steps.Refuse = true; });
+        EXPECT_FALSE(history.Checkout(history.GetRootNodeId()));
+    }
+    EXPECT_EQ(steps.Value, 2);
+    EXPECT_EQ(history.GetCurrentNodeId(), second);
+    EXPECT_NE(history.GetLastError().find("The history is now at the marked step."), std::string::npos)
+        << history.GetLastError();
+    EXPECT_EQ(steps.Announced, 1) << "the editor hears of the step that stays undone, and of no other";
+
+    steps.Refuse = false;
+    history.Undo();
+    EXPECT_EQ(steps.Value, 1);
+    history.Redo();
+    history.Redo();
+    EXPECT_EQ(steps.Value, 3);
+}
+
+// An exception stops the jump after its first step. The editor hears of that step and of the new current revision.
+TEST(UndoHistory, AJumpThatThrowsTellsTheEditorWhatItChanged)
+{
+    ThreeStepHistory steps;
+    UndoRedoService& history = steps.History;
+    const auto second = history.GetUndoPath()[1];
+    int changed = 0;
+    const auto countChanges = history.HistoryChanged().Subscribe([&changed] { ++changed; });
+    const auto throwAfterOneStep = history.StepReplayed().Subscribe([] { throw std::bad_alloc(); });
+    EXPECT_THROW((void)history.Checkout(history.GetRootNodeId()), std::bad_alloc);
+    EXPECT_EQ(steps.Value, 2);
+    EXPECT_EQ(history.GetCurrentNodeId(), second);
+    EXPECT_EQ(steps.Announced, 1);
+    EXPECT_EQ(changed, 1);
 }
 
 TEST(UndoHistory, DetachedHistoryPreservesBranchesAndNodeIds)
@@ -384,6 +596,32 @@ TEST(UndoHistory, RetentionKeepsEveryRemainingRevisionReachable)
     while (history.CanRedo())
         history.Redo();
     EXPECT_EQ(value, 5);
+}
+
+// The trim removes a branch from its end: a step whose last child went is the next end. The path then keeps the oldest
+// steps that the limit allows.
+TEST(UndoHistory, RetentionRemovesAWholeBranchBeforeAStepOfThePath)
+{
+    UndoRedoService history({3});
+    int value = 0;
+    SetValue(history, value, 1, "A");
+    const auto first = history.GetCurrentNodeId();
+    SetValue(history, value, 2, "B");
+    SetValue(history, value, 3, "C");
+    history.Undo();
+    history.Undo();
+    SetValue(history, value, 4, "D");
+    SetValue(history, value, 5, "E");
+    ASSERT_EQ(history.GetHistoryNodes().size(), 3u);
+    EXPECT_EQ(history.GetHistoryNodes().front().Id, first) << "a step of the path went before a step of the branch";
+
+    SetValue(history, value, 6, "F");
+    EXPECT_EQ(history.GetHistoryNodes().size(), 3u);
+    EXPECT_EQ(history.GetRootNodeId(), first);
+    for (int step = 0; step < 3; ++step)
+        history.Undo();
+    EXPECT_EQ(value, 1);
+    EXPECT_FALSE(history.CanUndo());
 }
 
 // The trim removes the branch that redo follows; redo then follows the remaining branch.
@@ -637,6 +875,85 @@ TEST(UndoHistory, SavedRevisionsFollowTheirDetachedDocumentHistory)
     history.Undo();
     EXPECT_EQ(value, 0);
     EXPECT_TRUE(history.IsAtSavedRevision(&document));
+}
+
+// What a Clear removes beside the applied steps of one document.
+TEST(UndoHistory, WorkOutsideADocumentIsEachStepOfAnotherOneAndEachStepThatIsNotApplied)
+{
+    const int scene = 0;
+    const int material = 0;
+    int value = 0;
+    UndoRedoService history;
+    EXPECT_FALSE(history.HoldsWorkOutside(&scene)) << "an empty history";
+    SetDocumentValue(history, &scene, value, 1);
+    SetDocumentValue(history, &scene, value, 2);
+    history.Execute(std::make_unique<SelectionStep>());
+    EXPECT_FALSE(history.HoldsWorkOutside(&scene)) << "steps of the document and a selection";
+
+    history.Undo();
+    EXPECT_FALSE(history.HoldsWorkOutside(&scene)) << "an undone selection";
+    history.Undo();
+    EXPECT_TRUE(history.HoldsWorkOutside(&scene)) << "a step to redo";
+    SetDocumentValue(history, &scene, value, 3);
+    EXPECT_TRUE(history.HoldsWorkOutside(&scene)) << "a branch beside the applied one";
+
+    history.Clear();
+    SetDocumentValue(history, &material, value, 4);
+    EXPECT_TRUE(history.HoldsWorkOutside(&scene)) << "a step of another document";
+
+    history.Clear();
+    auto both = std::make_unique<GameEngine::Editor::CompoundHistoryCommand>("Apply to Prefab");
+    both->Add(std::make_unique<FileStep>());
+    history.CommitAlreadyApplied(std::move(both), [&history, &scene] { history.MarkDocumentChanged(&scene); });
+    EXPECT_TRUE(history.HoldsWorkOutside(&scene)) << "a step of the document that also holds a file";
+}
+
+// "Create Terrain Material" edits a library file and the scene in one step, and "Apply Play Mode Changes" runs each step of
+// Play again inside one step, also a joined one. The step has the only copy of the old content of the file.
+TEST(UndoHistory, AJoinedStepWithAnEditOfAFileIsWorkOutsideADocument)
+{
+    const int scene = 0;
+    int value = 0;
+    std::uint8_t file = 0;
+    UndoRedoService history;
+    for (const bool hasFile : {false, true})
+    {
+        SCOPED_TRACE(hasFile ? "with a file" : "the scene alone");
+        const auto editBoth = [&](UndoRedoService& target)
+        {
+            SetDocumentValue(target, &scene, value, value + 1);
+            if (!hasFile)
+                return;
+            EXPECT_TRUE(target.BeginInteractiveEdit("Roughness", SharedTarget(file)).CommitSave([&file]
+            {
+                ++file;
+                return true;
+            }));
+        };
+        history.Clear();
+        history.BeginCompound("Create Terrain Material");
+        editBoth(history);
+        history.EndCompound();
+        ASSERT_EQ(history.GetUndoCount(), 1u);
+        EXPECT_EQ(history.HoldsWorkOutside(&scene), hasFile) << "one step";
+
+        const auto part = [](UndoRedoService::SnapshotTarget target, Snapshot before, Snapshot after)
+        {
+            return std::make_unique<GameEngine::Editor::HistorySnapshotCommand>("Part", std::move(target),
+                                                                                std::move(before), std::move(after));
+        };
+        auto stepOfPlay = std::make_unique<GameEngine::Editor::CompoundHistoryCommand>("Create Terrain Material");
+        stepOfPlay->Add(part(DocumentIntegerTarget(history, &scene, value), IntegerSnapshot(value),
+                             IntegerSnapshot(value + 1)));
+        if (hasFile)
+            stepOfPlay->Add(part(SharedTarget(file), Snapshot{file}, Snapshot{static_cast<std::uint8_t>(file + 1)}));
+        history.Clear();
+        history.BeginCompound("Apply Play Mode Changes");
+        history.Execute(std::move(stepOfPlay));
+        history.EndCompound();
+        ASSERT_EQ(history.GetUndoCount(), 1u);
+        EXPECT_EQ(history.HoldsWorkOutside(&scene), hasFile) << "a joined step that runs again";
+    }
 }
 
 TEST(UndoHistory, ClearingHistoryKeepsAnUnsavedDocumentUnsaved)
@@ -931,6 +1248,375 @@ private:
 };
 } // namespace
 
+namespace
+{
+// Sets a value, which is a document too, and tells `listener`.
+class AnnouncedValueCommand final : public GameEngine::Editor::IEditorCommand
+{
+public:
+    AnnouncedValueCommand(UndoRedoService& history, int& value, int after, std::function<void()> listener = {})
+        : m_History(history), m_Value(value), m_Before(value), m_After(after), m_Listener(std::move(listener))
+    {
+    }
+
+    const char* GetName() const override { return "Announced Value"; }
+    void Do() override
+    {
+        m_Value = m_After;
+        m_History.MarkDocumentChanged(&m_Value);
+        if (m_Listener)
+            m_Listener();
+    }
+    void Undo() override { m_Value = m_Before; }
+
+private:
+    UndoRedoService& m_History;
+    int& m_Value;
+    int m_Before;
+    int m_After;
+    std::function<void()> m_Listener;
+};
+
+// A change that its creator made already. The next one joins it while it is the pending command.
+class ScrubCommand final : public GameEngine::Editor::IEditorCommand
+{
+public:
+    ScrubCommand(int& value, int after, const char* typeName = "Scrub")
+        : m_Value(value), m_Before(value), m_After(after), m_TypeName(typeName)
+    {
+        m_Value = after;
+    }
+    const char* GetName() const override { return "Scrub"; }
+    const char* GetTypeName() const override { return m_TypeName; }
+    void Do() override { m_Value = m_After; }
+    void Undo() override { m_Value = m_Before; }
+    bool IsContinuous() const override { return true; }
+    bool CanMergeWith(const IEditorCommand& next) const override
+    {
+        return dynamic_cast<const ScrubCommand*>(&next) != nullptr;
+    }
+    bool MergeWith(const IEditorCommand& next) override
+    {
+        m_After = static_cast<const ScrubCommand&>(next).m_After;
+        return true;
+    }
+
+private:
+    int& m_Value;
+    int m_Before;
+    int m_After;
+    const char* m_TypeName;
+};
+} // namespace
+
+// The command is no step then, and what it changed is in no file. The next command has its own step.
+TEST(UndoHistory, ACommandThatThrowsKeepsNoCompoundOpen)
+{
+    for (const bool opensCompound : {false, true})
+    {
+        SCOPED_TRACE(opensCompound ? "the listener opened a compound" : "the listener threw at once");
+        UndoRedoService history;
+        int scene = 0;
+        history.MarkSaved(&scene, UndoRedoService::RevisionScope::Document);
+        const auto listener = [&history, opensCompound]
+        {
+            if (opensCompound)
+                history.BeginCompound("Listener");
+            throw std::runtime_error("a listener");
+        };
+        EXPECT_THROW(history.Execute(std::make_unique<AnnouncedValueCommand>(history, scene, 1, listener)),
+                     std::runtime_error);
+        EXPECT_FALSE(history.HasOpenCompound());
+        EXPECT_EQ(history.GetUndoCount(), 0u);
+        EXPECT_FALSE(history.IsAtSavedRevision(&scene)) << "the scene has a change that no save wrote";
+
+        history.Execute(std::make_unique<AnnouncedValueCommand>(history, scene, 2));
+        EXPECT_EQ(history.GetUndoCount(), 1u);
+        history.Undo();
+        EXPECT_EQ(scene, 1);
+    }
+}
+
+// The command ends between its write and its announcement, so the history does not hear which document it changed.
+TEST(UndoHistory, ACommandThatThrowsBeforeItsAnnouncementLeavesTheDocumentUnsaved)
+{
+    class ThrowingCommand final : public GameEngine::Editor::IEditorCommand
+    {
+    public:
+        explicit ThrowingCommand(const char* typeName) : m_TypeName(typeName) {}
+        const char* GetName() const override { return "Throwing"; }
+        const char* GetTypeName() const override { return m_TypeName; }
+        void Do() override { throw std::runtime_error("before the announcement"); }
+        void Undo() override {}
+
+    private:
+        const char* m_TypeName;
+    };
+    for (const bool isSelection : {false, true})
+    {
+        SCOPED_TRACE(isSelection ? "a selection step changes no document" : "an edit");
+        UndoRedoService history;
+        int scene = 0;
+        history.MarkSaved(&scene, UndoRedoService::RevisionScope::Document);
+        const std::uint64_t changes = history.GetChangeCount();
+        EXPECT_THROW(history.Execute(std::make_unique<ThrowingCommand>(
+                         isSelection ? GameEngine::Editor::kSelectionStepTypeName : "Edit")),
+                     std::runtime_error);
+        EXPECT_EQ(history.IsAtSavedRevision(&scene), isSelection);
+        EXPECT_GT(history.GetChangeCount(), changes) << "no listener heard of it";
+    }
+}
+
+// The listener that names the document is not the first one that hears of a change. The step is there, and the save of
+// the document before the change no longer counts.
+TEST(UndoHistory, AnAppliedChangeWhoseAnnouncementThrowsLeavesTheDocumentUnsaved)
+{
+    const std::function<void()> throwing = [] { throw std::runtime_error("a listener"); };
+    const std::function<void(EditChangeKind)> throwingAtCommit = [](EditChangeKind kind)
+    {
+        if (kind == EditChangeKind::Commit)
+            throw std::runtime_error("a listener");
+    };
+    enum class Way
+    {
+        Command,
+        MergedCommand,
+        Drag
+    };
+    for (const Way way : {Way::Command, Way::MergedCommand, Way::Drag})
+    {
+        SCOPED_TRACE(way == Way::Command         ? "an applied command"
+                     : way == Way::MergedCommand ? "a command that joins the pending one"
+                                                 : "a drag");
+        UndoRedoService history;
+        int scene = 0;
+        if (way == Way::MergedCommand)
+            history.CommitAlreadyApplied(std::make_unique<ScrubCommand>(scene, 1));
+        history.MarkSaved(&scene, UndoRedoService::RevisionScope::Document);
+        const std::uint64_t changes = history.GetChangeCount();
+        if (way == Way::Drag)
+        {
+            IntegerState state{&scene};
+            state.Observe = &throwingAtCommit;
+            auto drag = history.BeginInteractiveEdit("Drag", IntegerTarget(state));
+            drag.Preview([&scene] { scene = 2; });
+            EXPECT_THROW(drag.Commit(), std::runtime_error);
+        }
+        else
+        {
+            EXPECT_THROW(history.CommitAlreadyApplied(std::make_unique<ScrubCommand>(scene, 2), throwing),
+                         std::runtime_error);
+        }
+        EXPECT_FALSE(history.IsAtSavedRevision(&scene));
+        EXPECT_GT(history.GetChangeCount(), changes) << "no listener of the history heard of it";
+        EXPECT_EQ(history.GetUndoCount(), 1u);
+        history.CommitPendingEdit();
+        history.MarkSaved(&scene, UndoRedoService::RevisionScope::Document);
+        EXPECT_TRUE(history.IsAtSavedRevision(&scene));
+        history.Undo();
+        EXPECT_EQ(scene, 0);
+        EXPECT_FALSE(history.IsAtSavedRevision(&scene)) << "the file holds the change that the undo took back";
+    }
+}
+
+// The command wrote its value and then threw, so the document is at no revision of the history.
+TEST(UndoHistory, AReplayThatThrowsLeavesTheDocumentUnsavedAndTheHistoryUsable)
+{
+    class ThrowingReplayCommand final : public GameEngine::Editor::IEditorCommand
+    {
+    public:
+        ThrowingReplayCommand(int& value, const bool& throws) : m_Value(value), m_Throws(throws) {}
+        const char* GetName() const override { return "Throwing Replay"; }
+        void Do() override { Set(1); }
+        void Undo() override { Set(0); }
+
+    private:
+        void Set(int value)
+        {
+            m_Value = value;
+            if (m_Throws)
+                throw std::runtime_error("after the write");
+        }
+
+        int& m_Value;
+        const bool& m_Throws;
+    };
+    const struct
+    {
+        const char* Name;
+        bool IsUndone;
+        std::function<void(UndoRedoService&)> Replay;
+    } ways[] = {{"undo", false, [](UndoRedoService& history) { history.Undo(); }},
+                {"redo", true, [](UndoRedoService& history) { history.Redo(); }},
+                {"jump", false, [](UndoRedoService& history) { (void)history.Checkout(history.GetRootNodeId()); }}};
+    for (const auto& way : ways)
+    {
+        SCOPED_TRACE(way.Name);
+        UndoRedoService history;
+        int scene = 0;
+        bool throws = false;
+        history.Execute(std::make_unique<ThrowingReplayCommand>(scene, throws));
+        if (way.IsUndone)
+            history.Undo();
+        history.MarkSaved(&scene, UndoRedoService::RevisionScope::Document);
+        throws = true;
+        EXPECT_THROW(way.Replay(history), std::runtime_error);
+        EXPECT_FALSE(history.IsAtSavedRevision(&scene));
+        EXPECT_FALSE(history.GetAnnouncedEditEntryId().has_value());
+        throws = false;
+        way.Replay(history);
+        EXPECT_EQ(history.GetUndoCount(), way.IsUndone ? 1u : 0u) << "the history takes no step after the exception";
+        EXPECT_EQ(scene, way.IsUndone ? 1 : 0);
+    }
+}
+
+TEST(UndoHistory, ASelectionStepWhoseAnnouncementThrowsLeavesTheDocumentSaved)
+{
+    UndoRedoService history;
+    int scene = 0;
+    int selection = 0;
+    history.MarkSaved(&scene, UndoRedoService::RevisionScope::Document);
+    EXPECT_THROW(history.CommitAlreadyApplied(
+                     std::make_unique<ScrubCommand>(selection, 1, GameEngine::Editor::kSelectionStepTypeName),
+                     [] { throw std::runtime_error("a panel"); }),
+                 std::runtime_error);
+    EXPECT_TRUE(history.IsAtSavedRevision(&scene));
+}
+
+// A guard of the UI stops an exception between the two calls of a listener, and the command goes on.
+TEST(UndoHistory, ACompoundThatAListenerLeavesOpenJoinsTheStep)
+{
+    UndoRedoService history;
+    int value = 0;
+    int other = 0;
+    history.Execute(std::make_unique<AnnouncedValueCommand>(history, value, 1,
+                                                            [&history, &other]
+                                                            {
+                                                                history.BeginCompound("Listener");
+                                                                SetValue(history, other, 1, "Record");
+                                                            }));
+    EXPECT_FALSE(history.HasOpenCompound());
+    EXPECT_EQ(history.GetUndoCount(), 1u);
+    history.Undo();
+    EXPECT_EQ(value, 0);
+    EXPECT_EQ(other, 0);
+}
+
+TEST(UndoHistory, ACommandWithoutAChangeKeepsTheStepOfItsListener)
+{
+    class NothingCommand final : public GameEngine::Editor::IEditorCommand
+    {
+    public:
+        explicit NothingCommand(std::function<void()> listener) : m_Listener(std::move(listener)) {}
+        const char* GetName() const override { return "Nothing"; }
+        bool IsNoOp() const override { return true; }
+        void Do() override { m_Listener(); }
+        void Undo() override {}
+
+    private:
+        std::function<void()> m_Listener;
+    };
+    UndoRedoService history;
+    int other = 0;
+    history.Execute(std::make_unique<NothingCommand>([&history, &other] { SetValue(history, other, 1, "Record"); }));
+    EXPECT_EQ(history.GetUndoCount(), 1u);
+    history.Undo();
+    EXPECT_EQ(other, 0);
+}
+
+TEST(UndoHistory, ACommandThatThrowsLeavesTheCompoundOfItsCallerOpen)
+{
+    UndoRedoService history;
+    int value = 0;
+    history.BeginCompound("Caller");
+    EXPECT_THROW(history.Execute(std::make_unique<AnnouncedValueCommand>(
+                     history, value, 1, [] { throw std::runtime_error("a listener"); })),
+                 std::runtime_error);
+    EXPECT_TRUE(history.HasOpenCompound());
+    history.Execute(std::make_unique<AnnouncedValueCommand>(history, value, 2));
+    history.EndCompound();
+    EXPECT_EQ(history.GetUndoCount(), 1u);
+}
+
+// The memory ends when the command has made its change.
+TEST(UndoHistory, AChangeGetsItsStepWithoutMemory)
+{
+    const struct
+    {
+        const char* Name;
+        bool IsInCompound;
+        bool IsListenerRecording;
+    } ways[] = {{"alone", false, false}, {"in a compound", true, false}, {"with a step of the listener", false, true}};
+    for (const auto& way : ways)
+    {
+        SCOPED_TRACE(way.Name);
+        UndoRedoService history;
+        int value = 0;
+        int other = 0;
+        history.MarkSaved(&value, UndoRedoService::RevisionScope::Document);
+        std::optional<GameEngine::Memory::Testing::ScopedAllocationFault> fault;
+        const auto listener = [&]
+        {
+            if (way.IsListenerRecording)
+                SetValue(history, other, 1, "Listener");
+            fault.emplace(0, 1u, GameEngine::Memory::Testing::FaultRepeat::Every);
+        };
+        auto command = std::make_unique<AnnouncedValueCommand>(history, value, 1, listener);
+        if (way.IsInCompound)
+            history.BeginCompound("Caller");
+        try
+        {
+            history.Execute(std::move(command));
+        }
+        catch (const std::bad_alloc&)
+        {
+        }
+        fault.reset();
+        if (way.IsInCompound)
+            history.EndCompound();
+
+        EXPECT_EQ(history.GetUndoCount(), 1u);
+        EXPECT_FALSE(history.IsAtSavedRevision(&value));
+        history.Undo();
+        EXPECT_EQ(value, 0);
+        EXPECT_EQ(other, 0);
+    }
+}
+
+// Its creator made the change already, so the step waits until there is memory.
+TEST(UndoHistory, AnAppliedCommandStaysPendingWithoutMemory)
+{
+    UndoRedoService history;
+    int value = 0;
+    auto command = std::make_unique<AnnouncedValueCommand>(history, value, 1);
+    value = 1;
+    std::optional<GameEngine::Memory::Testing::ScopedAllocationFault> fault;
+    const std::function<void()> notify = [&fault]
+    { fault.emplace(0, 1u, GameEngine::Memory::Testing::FaultRepeat::Every); };
+    EXPECT_THROW(history.CommitAlreadyApplied(std::move(command), notify), std::bad_alloc);
+    fault.reset();
+
+    EXPECT_EQ(history.GetUndoCount(), 1u);
+    history.Undo();
+    EXPECT_EQ(value, 0);
+}
+
+TEST(UndoHistory, AListenerOfTheHistoryThatThrowsLosesNoStep)
+{
+    UndoRedoService history;
+    int value = 0;
+    bool throws = true;
+    const auto subscription = history.HistoryChanged().Subscribe(
+        [&throws]
+        {
+            if (std::exchange(throws, false))
+                throw std::runtime_error("a panel");
+        });
+    EXPECT_THROW(history.Execute(std::make_unique<AnnouncedValueCommand>(history, value, 1)), std::runtime_error);
+    history.Execute(std::make_unique<AnnouncedValueCommand>(history, value, 2));
+    EXPECT_EQ(history.GetUndoCount(), 2u);
+}
+
 TEST(UndoHistory, ByteBudgetEvictsOldestStepsAndKeepsAtLeastTheNewestStep)
 {
     constexpr std::size_t kStepBytes = 1024u;
@@ -951,17 +1637,17 @@ TEST(UndoHistory, ByteBudgetEvictsOldestStepsAndKeepsAtLeastTheNewestStep)
 
     ASSERT_EQ(history.GetUndoCount(), 3u);
     EXPECT_EQ(history.GetRedoCount(), 0u);
-    EXPECT_EQ(history.GetUndoEntryIdAt(0), stepIds[3]);
-    EXPECT_EQ(history.GetUndoEntryIdAt(1), stepIds[4]);
-    EXPECT_EQ(history.GetUndoEntryIdAt(2), stepIds[5]);
+    EXPECT_EQ(history.GetUndoPath().at(0), stepIds[3]);
+    EXPECT_EQ(history.GetUndoPath().at(1), stepIds[4]);
+    EXPECT_EQ(history.GetUndoPath().at(2), stepIds[5]);
 
     while (history.CanUndo())
         history.Undo();
     EXPECT_EQ(value, 3);
     EXPECT_EQ(history.GetUndoCount(), 0u);
     EXPECT_EQ(history.GetRedoCount(), 3u);
-    EXPECT_EQ(history.GetRedoEntryIdAt(0), stepIds[3]);
-    EXPECT_EQ(history.GetRedoEntryIdAt(2), stepIds[5]);
+    EXPECT_EQ(history.GetRedoPath().at(0), stepIds[3]);
+    EXPECT_EQ(history.GetRedoPath().at(2), stepIds[5]);
 
     while (history.CanRedo())
         history.Redo();
@@ -974,7 +1660,7 @@ TEST(UndoHistory, ByteBudgetEvictsOldestStepsAndKeepsAtLeastTheNewestStep)
     const UndoRedoService::NodeId giantId = history.GetCurrentNodeId();
     EXPECT_TRUE(history.CanUndo());
     ASSERT_EQ(history.GetUndoCount(), 1u);
-    EXPECT_EQ(history.GetUndoEntryIdAt(0), giantId);
+    EXPECT_EQ(history.GetUndoPath().at(0), giantId);
 
     history.Undo();
     EXPECT_EQ(value, 6);
@@ -985,12 +1671,12 @@ TEST(UndoHistory, ByteBudgetEvictsOldestStepsAndKeepsAtLeastTheNewestStep)
     history.Execute(std::make_unique<SizedValueCommand>(&value, 7, 8, kStepBytes));
     const UndoRedoService::NodeId afterGiantId = history.GetCurrentNodeId();
     ASSERT_EQ(history.GetUndoCount(), 1u);
-    EXPECT_EQ(history.GetUndoEntryIdAt(0), afterGiantId);
+    EXPECT_EQ(history.GetUndoPath().at(0), afterGiantId);
 
     // A second normal step fits beside it now that the oversized step is gone.
     history.Execute(std::make_unique<SizedValueCommand>(&value, 8, 9, kStepBytes));
     ASSERT_EQ(history.GetUndoCount(), 2u);
-    EXPECT_EQ(history.GetUndoEntryIdAt(0), afterGiantId);
+    EXPECT_EQ(history.GetUndoPath().at(0), afterGiantId);
 }
 
 TEST(UndoHistory, ByteBudgetEvictsOffPathBranchesBeforeActiveUndoSteps)
@@ -1007,15 +1693,15 @@ TEST(UndoHistory, ByteBudgetEvictsOffPathBranchesBeforeActiveUndoSteps)
     history.Undo();
     EXPECT_EQ(history.GetUndoCount(), 1u);
     EXPECT_EQ(history.GetRedoCount(), 1u);
-    EXPECT_EQ(history.GetRedoEntryIdAt(0), branchAId);
+    EXPECT_EQ(history.GetRedoPath().at(0), branchAId);
 
     history.Execute(std::make_unique<SizedValueCommand>(&value, 1, 3, kStepBytes));
     const UndoRedoService::NodeId branchBId = history.GetCurrentNodeId();
     EXPECT_EQ(history.GetHistoryNodes().size(), 2u);
     ASSERT_EQ(history.GetUndoCount(), 2u);
     EXPECT_EQ(history.GetRedoCount(), 0u);
-    EXPECT_EQ(history.GetUndoEntryIdAt(0), firstId);
-    EXPECT_EQ(history.GetUndoEntryIdAt(1), branchBId);
+    EXPECT_EQ(history.GetUndoPath().at(0), firstId);
+    EXPECT_EQ(history.GetUndoPath().at(1), branchBId);
     EXPECT_EQ(history.FindHistoryNode(branchAId), nullptr);
 
     history.Undo();
@@ -1078,14 +1764,14 @@ TEST(UndoHistory, CompoundJoinedAndMergedCommandsKeepTrackedBytesExact)
     second = 3;
     history.CommitJoiningTop(std::make_unique<SizedValueCommand>(&second, 2, 3, kJoinBytes));
     ASSERT_EQ(history.GetUndoCount(), 1u);
-    EXPECT_EQ(history.GetUndoEntryIdAt(0), compoundId);
+    EXPECT_EQ(history.GetUndoPath().at(0), compoundId);
 
     // 900 + 100 == kBudgetBytes fits exactly.
     history.Execute(std::make_unique<SizedValueCommand>(&first, 1, 2, 100u));
     const UndoRedoService::NodeId edgeId = history.GetCurrentNodeId();
     ASSERT_EQ(history.GetUndoCount(), 2u);
-    EXPECT_EQ(history.GetUndoEntryIdAt(0), compoundId);
-    EXPECT_EQ(history.GetUndoEntryIdAt(1), edgeId);
+    EXPECT_EQ(history.GetUndoPath().at(0), compoundId);
+    EXPECT_EQ(history.GetUndoPath().at(1), edgeId);
 
     // Detach and re-attach keep the tracked sum: one more byte pushes the total past kBudgetBytes.
     auto detached = history.DetachHistory();
@@ -1096,8 +1782,8 @@ TEST(UndoHistory, CompoundJoinedAndMergedCommandsKeepTrackedBytesExact)
     history.Execute(std::make_unique<SizedValueCommand>(&first, 2, 3, 1u));
     const UndoRedoService::NodeId overflowId = history.GetCurrentNodeId();
     ASSERT_EQ(history.GetUndoCount(), 2u);
-    EXPECT_EQ(history.GetUndoEntryIdAt(0), edgeId);
-    EXPECT_EQ(history.GetUndoEntryIdAt(1), overflowId);
+    EXPECT_EQ(history.GetUndoPath().at(0), edgeId);
+    EXPECT_EQ(history.GetUndoPath().at(1), overflowId);
 
     // Clear resets the tracked sum so a fresh pair of 500-byte steps fits cleanly.
     history.Clear();
@@ -1119,7 +1805,7 @@ TEST(UndoHistory, CompoundJoinedAndMergedCommandsKeepTrackedBytesExact)
     history.CommitPendingEdit();
     const UndoRedoService::NodeId scriptId = history.GetCurrentNodeId();
     ASSERT_EQ(history.GetUndoCount(), 1u);
-    EXPECT_EQ(history.GetUndoEntryIdAt(0), scriptId);
+    EXPECT_EQ(history.GetUndoPath().at(0), scriptId);
     EXPECT_EQ(history.FindHistoryNode(baseId), nullptr);
 
     // Joining onto the newest step triggers byte-budget eviction when the combined total exceeds the budget.
@@ -1131,13 +1817,13 @@ TEST(UndoHistory, CompoundJoinedAndMergedCommandsKeepTrackedBytesExact)
     second = 6;
     history.CommitJoiningTop(std::make_unique<SizedValueCommand>(&second, 5, 6, 200u));
     ASSERT_EQ(history.GetUndoCount(), 1u);
-    EXPECT_EQ(history.GetUndoEntryIdAt(0), joinedStepId);
+    EXPECT_EQ(history.GetUndoPath().at(0), joinedStepId);
     EXPECT_EQ(history.FindHistoryNode(oldStepId), nullptr);
 
     // After eviction, tracked bytes equal the surviving 500-byte joined step, so a 500-byte step fits beside it.
     history.Execute(std::make_unique<SizedValueCommand>(&first, 6, 7, 500u));
     ASSERT_EQ(history.GetUndoCount(), 2u);
-    EXPECT_EQ(history.GetUndoEntryIdAt(0), joinedStepId);
+    EXPECT_EQ(history.GetUndoPath().at(0), joinedStepId);
 }
 
 TEST(UndoHistory, ZeroByteBudgetDisablesByteEviction)
@@ -1154,8 +1840,8 @@ TEST(UndoHistory, ZeroByteBudgetDisablesByteEviction)
     }
 
     ASSERT_EQ(history.GetUndoCount(), 5u);
-    EXPECT_EQ(history.GetUndoEntryIdAt(0), stepIds[0]);
-    EXPECT_EQ(history.GetUndoEntryIdAt(4), stepIds[4]);
+    EXPECT_EQ(history.GetUndoPath().at(0), stepIds[0]);
+    EXPECT_EQ(history.GetUndoPath().at(4), stepIds[4]);
 }
 
 namespace
@@ -1220,4 +1906,449 @@ TEST(UndoHistory, SnapshotTargetEqualPredicateSuppressesNoOpRevision)
     history.Redo();
     EXPECT_EQ(payload.Value, 77);
     EXPECT_EQ(payload.Tag, kChangedTag);
+}
+
+namespace
+{
+// The end of a held gesture that wrote `value` from `before` to `after` at once: it records that step.
+void RecordHeldStep(UndoRedoService& history, int& value, int before, int after, int& ends)
+{
+    ++ends;
+    history.CommitAlreadyApplied(std::make_unique<SizedValueCommand>(&value, before, after, 0u));
+}
+} // namespace
+
+// Undo, Redo and Checkout end a held gesture first, so its step is recorded and they move from it.
+TEST(UndoHistory, UndoRedoAndCheckoutEndTheHeldGestureFirstAndMoveFromItsStep)
+{
+    UndoRedoService history;
+    int value = 0;
+    int ends = 0;
+    SetValue(history, value, 1, "First");
+    const UndoRedoService::NodeId first = history.GetCurrentNodeId();
+
+    value = 2;
+    GameEngine::Editor::HeldGesture gesture =
+        history.OpenHeldGesture([&history, &value, &ends] { RecordHeldStep(history, value, 1, 2, ends); });
+    history.Undo();
+    EXPECT_EQ(ends, 1);
+    EXPECT_EQ(value, 1) << "the undo did not undo the held gesture's step";
+    history.Redo();
+    EXPECT_EQ(value, 2);
+
+    value = 3;
+    gesture = history.OpenHeldGesture([&history, &value, &ends] { RecordHeldStep(history, value, 2, 3, ends); });
+    history.Redo();
+    EXPECT_EQ(ends, 2) << "the redo did not end the held gesture";
+    EXPECT_EQ(history.GetUndoCount(), 3u);
+
+    value = 4;
+    gesture = history.OpenHeldGesture([&history, &value, &ends] { RecordHeldStep(history, value, 3, 4, ends); });
+    ASSERT_TRUE(history.Checkout(first));
+    EXPECT_EQ(ends, 3) << "the checkout did not end the held gesture";
+    EXPECT_EQ(value, 1);
+
+    // A gesture that the tool closed itself is not ended again.
+    gesture = history.OpenHeldGesture([&ends] { ++ends; });
+    gesture.Close();
+    history.Undo();
+    EXPECT_EQ(ends, 3);
+    EXPECT_EQ(value, 0);
+}
+
+// A tool that only stays open is no gesture in the hand, so a dialog can come. An undo ends it first as every other one.
+TEST(UndoHistory, AToolThatStaysOpenIsNotHeldAndAnUndoEndsItFirst)
+{
+    using GameEngine::Editor::GestureHold;
+    UndoRedoService history;
+    int value = 1;
+    int ends = 0;
+    GameEngine::Editor::HeldGesture gesture = history.OpenHeldGesture([] {});
+    EXPECT_TRUE(history.HasHeldGesture());
+    gesture = history.OpenHeldGesture([&history, &value, &ends] { RecordHeldStep(history, value, 0, 1, ends); },
+                                      GestureHold::OpenTool);
+    EXPECT_FALSE(history.HasHeldGesture());
+    history.Undo();
+    EXPECT_EQ(ends, 1);
+    EXPECT_EQ(value, 0) << "the undo did not undo the step of the tool";
+}
+
+// Play mode detaches the history at enter and at exit: a held gesture ends first, so its step goes with the detached
+// history. At Play enter that is the history of the scene's state; at Play exit the gesture ends after the restore.
+TEST(UndoHistory, DetachHistoryEndsTheHeldGestureFirstAndItsStepGoesWithTheDetachedHistory)
+{
+    UndoRedoService history;
+    int value = 0;
+    int ends = 0;
+    SetValue(history, value, 1, "First");
+
+    value = 2;
+    GameEngine::Editor::HeldGesture gesture =
+        history.OpenHeldGesture([&history, &value, &ends] { RecordHeldStep(history, value, 1, 2, ends); });
+    UndoRedoService::History detached = history.DetachHistory();
+    EXPECT_EQ(ends, 1) << "the detach did not end the held gesture";
+    EXPECT_EQ(history.GetUndoCount(), 0u) << "the held gesture's step went into the history left behind";
+
+    history.AttachHistory(std::move(detached));
+    EXPECT_EQ(history.GetUndoCount(), 2u) << "the detached history does not hold the held gesture's step";
+    history.Undo();
+    EXPECT_EQ(value, 1);
+}
+
+// A gesture that is still open ends, and records its step, before the next gesture opens.
+TEST(UndoHistory, ASecondHeldGestureEndsTheOpenOneFirst)
+{
+    UndoRedoService history;
+    int value = 1;
+    int ends = 0;
+    GameEngine::Editor::HeldGesture first =
+        history.OpenHeldGesture([&history, &value, &ends] { RecordHeldStep(history, value, 0, 1, ends); });
+
+    value = 2;
+    GameEngine::Editor::HeldGesture second =
+        history.OpenHeldGesture([&history, &value, &ends] { RecordHeldStep(history, value, 1, 2, ends); });
+    EXPECT_EQ(ends, 1) << "the second gesture did not end the first";
+    EXPECT_EQ(history.GetUndoCount(), 1u);
+    history.Undo();
+    EXPECT_EQ(ends, 2);
+    EXPECT_EQ(value, 1) << "the undo did not undo the second gesture's step";
+}
+
+// A script without unsaved edits took the text that a pull brought. An undo of the edit from before would put the old
+// text back, and the next save would write it. Undo Anyway does it, for the change that the user saw, and a redo brings
+// the pulled text back.
+TEST(UndoHistory, AnUndoKeepsATextThatCameFromOutsideUntilTheUserGivesItUp)
+{
+    using GameEngine::Editor::ScriptHistoryDocument;
+    UndoRedoService history;
+    auto script = ScriptHistoryDocument::Open("history-pulled.cs", "one");
+    EditScript(history, script, "two");
+    script->MarkSaved();
+    script->ReconcileDiskText("pulled");
+    ASSERT_EQ(script->GetText(), "pulled");
+    std::vector<UndoRedoService::ReplayRefusal> told;
+    const auto subscription = history.ReplayRefused().Subscribe(
+        [&told](const UndoRedoService::ReplayRefusal& refusal) { told.push_back(refusal); });
+
+    EXPECT_FALSE(history.Undo());
+    EXPECT_EQ(script->GetText(), "pulled");
+    EXPECT_EQ(history.GetUndoCount(), 1u);
+    ASSERT_EQ(told.size(), 1u);
+    EXPECT_EQ(told[0].Text, "'history-pulled.cs' changed since this step. Undo would take that change away.");
+    EXPECT_EQ(told[0].AnywayLabel, "Undo Anyway");
+    EXPECT_EQ(history.GetLastError(), told[0].Text);
+
+    script->ReconcileDiskText("pulled again");
+    EXPECT_FALSE(history.ReplayAnyway(told[0])) << "the user did not see the second pull";
+    EXPECT_EQ(script->GetText(), "pulled again");
+    ASSERT_EQ(told.size(), 2u);
+    EXPECT_EQ(told[1].AnywayLabel, "Undo Anyway");
+    EXPECT_TRUE(history.ReplayAnyway(told[1]));
+    EXPECT_EQ(script->GetText(), "one");
+    EXPECT_FALSE(history.GetRefusal().has_value());
+
+    EXPECT_TRUE(history.Redo());
+    EXPECT_EQ(script->GetText(), "pulled again");
+    EXPECT_EQ(told.size(), 2u);
+}
+
+// The notice of a refused undo stays for some seconds. When another edit came in that time, its button does nothing and
+// says why.
+TEST(UndoHistory, UndoAnywayAfterANewerEditSaysWhyNothingWasUndone)
+{
+    using GameEngine::Editor::ScriptHistoryDocument;
+    UndoRedoService history;
+    auto pulled = ScriptHistoryDocument::Open("history-late-pulled.cs", "one");
+    auto other = ScriptHistoryDocument::Open("history-late-other.cs", "one");
+    EditScript(history, pulled, "two");
+    pulled->MarkSaved();
+    pulled->ReconcileDiskText("pulled");
+    ASSERT_FALSE(history.Undo());
+    const UndoRedoService::ReplayRefusal refusal = *history.GetRefusal();
+    EditScript(history, other, "two");
+    history.CommitPendingEdit();
+
+    EXPECT_FALSE(history.ReplayAnyway(refusal));
+    EXPECT_EQ(pulled->GetText(), "pulled");
+    EXPECT_EQ(other->GetText(), "two");
+    EXPECT_FALSE(history.GetRefusal().has_value());
+    EXPECT_EQ(history.GetLastError(),
+              "The history changed since that message, so nothing was undone or redone. Go to the step again.");
+}
+
+// An undo is refused, and the redo after it throws. The refusal goes, so nobody is asked about the older undo.
+TEST(UndoHistory, AReplayThatThrowsEndsTheRefusalOfTheOneBefore)
+{
+    using GameEngine::Editor::ScriptHistoryDocument;
+    UndoRedoService history;
+    auto pulled = ScriptHistoryDocument::Open("history-throw-pulled.cs", "one");
+    EditScript(history, pulled, "two");
+    int value = 0;
+    std::function<void(EditChangeKind)> observe;
+    IntegerState state{&value};
+    state.Observe = &observe;
+    auto edit = history.BeginInteractiveEdit("Value", IntegerTarget(state));
+    edit.Preview([&value] { value = 1; });
+    edit.Commit();
+    EXPECT_TRUE(history.Undo());
+    pulled->MarkSaved();
+    pulled->ReconcileDiskText("pulled");
+    EXPECT_FALSE(history.Undo());
+    ASSERT_TRUE(history.GetRefusal().has_value());
+
+    observe = [](EditChangeKind) { throw std::runtime_error("a listener"); };
+    EXPECT_THROW(history.Redo(), std::runtime_error);
+    EXPECT_FALSE(history.GetRefusal().has_value());
+}
+
+// A jump over two scripts stops at the one that a pull changed. Then the other one is as it was too.
+TEST(UndoHistory, AJumpThatATextFromOutsideStopsChangesNoOtherText)
+{
+    using GameEngine::Editor::ScriptHistoryDocument;
+    UndoRedoService history;
+    auto pulled = ScriptHistoryDocument::Open("history-jump-pulled.cs", "one");
+    auto other = ScriptHistoryDocument::Open("history-jump-other.cs", "one");
+    EditScript(history, pulled, "two");
+    EditScript(history, other, "two");
+    history.CommitPendingEdit();
+    pulled->MarkSaved();
+    pulled->ReconcileDiskText("pulled");
+
+    EXPECT_FALSE(history.Checkout(history.GetRootNodeId()));
+    EXPECT_EQ(pulled->GetText(), "pulled");
+    EXPECT_EQ(other->GetText(), "two");
+    ASSERT_TRUE(history.GetRefusal().has_value());
+    EXPECT_EQ(history.GetRefusal()->AnywayLabel, "Go Anyway");
+    EXPECT_TRUE(history.ReplayAnyway(*history.GetRefusal()));
+    EXPECT_EQ(pulled->GetText(), "one");
+    EXPECT_EQ(other->GetText(), "one");
+}
+
+// The user gave up the pulled text, and then another target of the step does not take its value. The user hears of that
+// cause, and not the question that is answered already.
+TEST(UndoHistory, AReplayThatFailsAfterTheUserAgreedDoesNotAskAgain)
+{
+    using GameEngine::Editor::ScriptHistoryDocument;
+    UndoRedoService history;
+    int value = 0;
+    bool refuse = false;
+    IntegerState state{&value};
+    state.RefuseApply = &refuse;
+    auto script = ScriptHistoryDocument::Open("history-agreed.cs", "one");
+    history.BeginCompound("Two Targets");
+    auto edit = history.BeginInteractiveEdit("Value", IntegerTarget(state));
+    edit.Preview([&value] { value = 1; });
+    edit.Commit();
+    EditScript(history, script, "two");
+    history.EndCompound();
+    script->MarkSaved();
+    script->ReconcileDiskText("pulled");
+    int asked = 0;
+    const auto subscription =
+        history.ReplayRefused().Subscribe([&asked](const UndoRedoService::ReplayRefusal&) { ++asked; });
+    ASSERT_FALSE(history.Undo());
+    ASSERT_EQ(asked, 1);
+    const UndoRedoService::ReplayRefusal refusal = *history.GetRefusal();
+
+    refuse = true;
+    EXPECT_FALSE(history.ReplayAnyway(refusal));
+    EXPECT_EQ(asked, 1);
+    EXPECT_FALSE(history.GetRefusal().has_value());
+    EXPECT_EQ(history.GetLastError(),
+              "Undo failed: a change could not be written back. The current step was kept.");
+    EXPECT_EQ(script->GetText(), "pulled") << "the refused step changes nothing";
+    EXPECT_EQ(value, 1);
+
+    refuse = false;
+    EXPECT_TRUE(history.Undo()) << "the user gave this text up already";
+    EXPECT_EQ(script->GetText(), "one");
+    EXPECT_TRUE(history.Redo());
+    EXPECT_EQ(script->GetText(), "pulled");
+}
+
+// The user gives a pulled text up, and the jump stops at another step, so that text is back. A second pull is another
+// change: the undo asks about it.
+TEST(UndoHistory, AYesOfAJumpThatStoppedIsNoneForALaterPull)
+{
+    using GameEngine::Editor::ScriptHistoryDocument;
+    UndoRedoService history;
+    int value = 0;
+    bool refuse = false;
+    IntegerState state{&value};
+    state.RefuseApply = &refuse;
+    auto edit = history.BeginInteractiveEdit("Value", IntegerTarget(state));
+    edit.Preview([&value] { value = 1; });
+    edit.Commit();
+    auto script = ScriptHistoryDocument::Open("history-second-pull.cs", "one");
+    EditScript(history, script, "two");
+    history.CommitPendingEdit();
+    script->MarkSaved();
+    script->ReconcileDiskText("pulled");
+    ASSERT_FALSE(history.Checkout(history.GetRootNodeId()));
+    ASSERT_TRUE(history.GetRefusal().has_value());
+    refuse = true;
+    EXPECT_FALSE(history.ReplayAnyway(*history.GetRefusal()));
+    ASSERT_EQ(script->GetText(), "pulled");
+
+    script->ReconcileDiskText("pulled again");
+    EXPECT_FALSE(history.Undo()) << "nobody gave the second pull up";
+    EXPECT_EQ(script->GetText(), "pulled again");
+    EXPECT_EQ(history.GetLastError(),
+              "'history-second-pull.cs' changed since this step. Undo would take that change away.");
+}
+
+// Two scripts of one step were pulled. The second question names only the one that the user was not asked about.
+TEST(UndoHistory, ASecondQuestionNamesOnlyTheChangeThatIsNew)
+{
+    using GameEngine::Editor::ScriptHistoryDocument;
+    UndoRedoService history;
+    auto first = ScriptHistoryDocument::Open("history-two-first.cs", "one");
+    auto second = ScriptHistoryDocument::Open("history-two-second.cs", "one");
+    history.BeginCompound("Two Scripts");
+    EditScript(history, first, "two");
+    EditScript(history, second, "two");
+    history.EndCompound();
+    for (const auto& script : {first, second})
+    {
+        script->MarkSaved();
+        script->ReconcileDiskText("pulled");
+    }
+    ASSERT_FALSE(history.Undo());
+    EXPECT_EQ(history.GetLastError(), "'history-two-second.cs' changed since this step. Undo would take that change away.");
+    ASSERT_FALSE(history.ReplayAnyway(*history.GetRefusal()));
+    EXPECT_EQ(history.GetLastError(),
+              "'history-two-first.cs' changed since this step. Undo would take that change away.");
+    ASSERT_TRUE(history.GetRefusal().has_value());
+    EXPECT_TRUE(history.ReplayAnyway(*history.GetRefusal()));
+    EXPECT_EQ(first->GetText(), "one");
+    EXPECT_EQ(second->GetText(), "one");
+}
+
+// Two scripts in two folders have one name, and a pull gives both the same text. The user is asked for each of the two,
+// and the second question says which one it is about.
+TEST(UndoHistory, AYesForOneFileIsNoneForAnotherFileWithItsName)
+{
+    using GameEngine::Editor::ScriptHistoryDocument;
+    UndoRedoService history;
+    auto oak = ScriptHistoryDocument::Open("Trees/Oak/history-bark.cs", "one");
+    auto birch = ScriptHistoryDocument::Open("Trees/Birch/history-bark.cs", "one");
+    EditScript(history, oak, "two");
+    EditScript(history, birch, "two");
+    history.CommitPendingEdit();
+    for (const auto& script : {oak, birch})
+    {
+        script->MarkSaved();
+        script->ReconcileDiskText("pulled");
+    }
+
+    EXPECT_FALSE(history.Checkout(history.GetRootNodeId()));
+    EXPECT_EQ(history.GetLastError(),
+              "'history-bark.cs' changed since this step. Going to that step would take that change away.");
+    ASSERT_TRUE(history.GetRefusal().has_value());
+    EXPECT_FALSE(history.ReplayAnyway(*history.GetRefusal())) << "nobody was asked about the script in Oak";
+    EXPECT_EQ(oak->GetText(), "pulled");
+    EXPECT_EQ(birch->GetText(), "pulled");
+    const std::string second = GameEngine::PathToNativeUtf8(std::filesystem::path("Oak") / "history-bark.cs");
+    EXPECT_EQ(history.GetLastError(),
+              "'" + second + "' changed since this step. Going to that step would take that change away.");
+    ASSERT_TRUE(history.GetRefusal().has_value());
+    EXPECT_TRUE(history.ReplayAnyway(*history.GetRefusal()));
+    EXPECT_EQ(oak->GetText(), "one");
+    EXPECT_EQ(birch->GetText(), "one");
+}
+
+// One step writes three files, and two of them have one name. The question tells the two apart.
+TEST(UndoHistory, TheChangedFilesWithOneNameAreNamedWithTheirFolders)
+{
+    using GameEngine::Editor::HistoryReplayScope;
+    HistoryReplayScope scope{GameEngine::Editor::ReplayConsent{}};
+    const std::array<std::filesystem::path, 3> files{"Trees/Oak/Bark.material", "Trees/Birch/Bark.material",
+                                                     "Trees/Oak/Leaf.material"};
+    for (const std::filesystem::path& file : files)
+        EXPECT_EQ(HistoryReplayScope::Ask(
+                      {.Step = &file, .File = file, .Current = "pulled", .Expected = "two", .Shown = "one"}),
+                  GameEngine::Editor::TextReplayAnswer::Refuse);
+
+    std::vector<std::filesystem::path> names;
+    for (const GameEngine::Editor::ChangedSinceStep& change : scope.GetStoppingChanges())
+        names.push_back(GameEngine::PathFromUtf8(change.Name));
+    EXPECT_EQ(names,
+              (std::vector<std::filesystem::path>{"Oak/Bark.material", "Birch/Bark.material", "Leaf.material"}));
+}
+
+// Git gives a script other line ends, and no text changed.
+TEST(UndoHistory, OtherLineEndsStopNoUndo)
+{
+    using GameEngine::Editor::ScriptHistoryDocument;
+    UndoRedoService history;
+    auto script = ScriptHistoryDocument::Open("history-line-ends.cs", "one\n");
+    EditScript(history, script, "one\ntwo\n");
+    script->MarkSaved();
+    script->ReconcileDiskText("one\r\ntwo\r\n");
+    EXPECT_TRUE(history.Undo());
+    EXPECT_EQ(script->GetText(), "one\n");
+}
+
+// A pull took the saved edit out again. The undo then has nothing to write, and the edit stays in the step for the redo.
+TEST(UndoHistory, AnUndoToTheTextThatAPullBroughtKeepsTheEditForTheRedo)
+{
+    using GameEngine::Editor::ScriptHistoryDocument;
+    for (const char* pulled : {"one\n", "one\r\n"})
+    {
+        SCOPED_TRACE(pulled);
+        UndoRedoService history;
+        auto script = ScriptHistoryDocument::Open("history-pulled-back.cs", "one\n");
+        EditScript(history, script, "two\n");
+        script->MarkSaved();
+        script->ReconcileDiskText(pulled);
+
+        EXPECT_TRUE(history.Undo()) << history.GetLastError();
+        EXPECT_EQ(script->GetText(), pulled);
+        EXPECT_EQ(history.GetUndoCount(), 0u);
+        EXPECT_TRUE(history.Redo()) << history.GetLastError();
+        EXPECT_EQ(script->GetText(), "two\n");
+    }
+}
+
+// A step of an animation window can change the selection and not the text. Its replay is not left out.
+TEST(UndoHistory, AStepWithOneTextOnBothSidesIsReplayed)
+{
+    using GameEngine::Editor::HistoryReplayScope;
+    using GameEngine::Editor::TextReplayAnswer;
+    const int step = 0;
+    const HistoryReplayScope scope{GameEngine::Editor::ReplayConsent{}};
+    EXPECT_EQ(HistoryReplayScope::Ask(
+                  {.Step = &step, .File = "Walk.anim", .Current = "one", .Expected = "one", .Shown = "one"}),
+              TextReplayAnswer::Write);
+    EXPECT_EQ(HistoryReplayScope::Ask(
+                  {.Step = &step, .File = "Walk.anim", .Current = "one", .Expected = "two", .Shown = "one"}),
+              TextReplayAnswer::Nothing);
+}
+
+// The jump passes a step that needs no write first and is then refused by another one. Its way back writes nothing into
+// the first script either: the pulled text is still there.
+TEST(UndoHistory, TheWayBackOfARefusedJumpKeepsATextThatNeededNoWrite)
+{
+    using GameEngine::Editor::ScriptHistoryDocument;
+    UndoRedoService history;
+    auto changed = ScriptHistoryDocument::Open("history-way-back-changed.cs", "one");
+    auto pulledBack = ScriptHistoryDocument::Open("history-way-back-pulled.cs", "one");
+    EditScript(history, changed, "two");
+    EditScript(history, pulledBack, "two");
+    history.CommitPendingEdit();
+    changed->MarkSaved();
+    changed->ReconcileDiskText("pulled");
+    pulledBack->MarkSaved();
+    pulledBack->ReconcileDiskText("one");
+
+    EXPECT_FALSE(history.Checkout(history.GetRootNodeId()));
+    EXPECT_EQ(changed->GetText(), "pulled");
+    EXPECT_EQ(pulledBack->GetText(), "one") << "the way back took the pulled text away";
+
+    ASSERT_TRUE(history.GetRefusal().has_value());
+    EXPECT_TRUE(history.ReplayAnyway(*history.GetRefusal()));
+    EXPECT_TRUE(history.Redo());
+    EXPECT_EQ(changed->GetText(), "pulled");
+    EXPECT_TRUE(history.Redo());
+    EXPECT_EQ(pulledBack->GetText(), "two");
 }

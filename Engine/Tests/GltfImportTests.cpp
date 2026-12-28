@@ -3,9 +3,10 @@
 // than they declare), how morph targets, base attributes and indices import through the sparse unpack
 // and what it refuses, the per-file budget on the arrays that primitives and clip channels sharing an
 // accessor size, which animation channel paths the glTF clip path keeps, and which nodes a skin's
-// skeleton counts, which objects' extras a model keeps within its bounds, what an animation's clip
-// schema sets on its clip and when it is refused, what a material's emission imports as, and where
-// each node that draws a shared mesh places it. Every document is built here; none is licensed content.
+// skeleton counts, which key selects each node, which objects' extras a model keeps within its bounds,
+// what an animation's clip schema sets on its clip and when it is refused, what a material's emission
+// imports as, and where each node that draws a shared mesh places it. Every document is built here; none
+// is licensed content.
 
 #include <gtest/gtest.h>
 
@@ -13,25 +14,36 @@
 #include "AnimationClipSchema.h"
 #include "Assets/AssetDecodeInputFiles.h"
 #include "Assets/FbxLoaderOptions.h"
+#include "Assets/ImportedMaterialCache.h"
+#include "Assets/MaterialAsset.h"
 #include "Assets/ModelAsset.h"
 #include "Assets/ModelExtras.h"
+#include "Engine/Rendering/AnimationSampling.h"
+#include "Engine/Rendering/ClipMorphTargetsTable.h"
 #include "Engine/Rendering/ModelMaterialBridge.h"
 #include "AssetCore/GUID.h"
 #include "ECSModules/Rendering/ClipStore.h"
 #include "ECSModules/Rendering/SkeletonStore.h"
 #include "EngineLogCapture.h"
+#include "FileSystem/SharedFileRead.h"
 #include "GltfAccessorUnpack.h"
 #include "GltfAllocationBudget.h"
 #include "GltfTestFiles.h"
+#include "Engine/Build/MaterialVariantCookTool.h"
 #include "Mathematics/Vector3.h"
 #include "MeshWindingSummary.h"
+#include "UnitCubeFaces.h"
 #include "ModelAssetFbxTestAccess.h"
 #include "ModelAssetLoadGltf.h"
 #include "StagedTestPaths.h"
+#include "UndrivenMorphDefaults.h"
 #include "Types/Fnv1a.h"
 #include "Types/PathUtils.h"
+#include "Types/StringId.h"
+#include "Types/StringUtils.h"
 
 #include <cgltf.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
@@ -41,6 +53,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <memory>
 #include <fstream>
 #include <iterator>
@@ -62,6 +75,7 @@ using Animation::AnimChannel;
 using Animation::AnimationClip;
 using Animation::AnimationClipSettings;
 using Animation::AnimationEvent;
+using Animation::AnimInterp;
 using Animation::AnimPath;
 using Animation::ClipTranslationMode;
 
@@ -135,6 +149,43 @@ Mesh LoadOnlyMesh(std::string_view json, const std::filesystem::path& name)
     EXPECT_TRUE(ModelAssetFbxTestAccess::LoadGltf(asset, Bytes(json), FbxLoaderOptions{}));
     EXPECT_EQ(asset.GetMeshCount(), 1u);
     return asset.GetMeshCount() == 1u ? asset.GetMesh(0) : Mesh{};
+}
+
+// A triangle on node 0 of root nodes that carry `names`; an empty name gives a node with no name.
+std::string TriangleOnNamedNodes(const std::vector<std::string>& names)
+{
+    std::string nodes;
+    std::string sceneNodes;
+    for (size_t index = 0; index < names.size(); ++index)
+    {
+        std::vector<std::string> members;
+        if (index == 0)
+            members.push_back(R"("mesh": 0)");
+        if (!names[index].empty())
+            members.push_back(R"("name": ")" + names[index] + "\"");
+        nodes += (index > 0 ? ",{" : "{") + Join(members, ", ") + "}";
+        sceneNodes += (index > 0 ? "," : "") + std::to_string(index);
+    }
+    return R"({
+  "asset": {"version": "2.0"},
+  "scene": 0, "scenes": [{"nodes": [)" + sceneNodes + R"(]}],
+  "nodes": [)" + nodes + R"(],
+  "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+  "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                 "min": [0, 0, 0], "max": [1, 1, 1]}],
+  "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}],
+  "buffers": [{"byteLength": 36, "uri": "data:application/octet-stream;base64,AACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/"}]
+})";
+}
+
+// The node skeleton of `json` imported as `name`.
+const Animation::SkeletonData& ImportNodeSkeleton(ModelAsset& asset, std::string_view json)
+{
+    EXPECT_TRUE(ModelAssetFbxTestAccess::LoadGltf(asset, Bytes(json), FbxLoaderOptions{}));
+    static const Animation::SkeletonData kNoSkeleton;
+    const auto* skeleton = Engine::Renderer::SkeletonStore::Instance().Get(asset.GetSkeletonId());
+    EXPECT_NE(skeleton, nullptr);
+    return skeleton ? *skeleton : kNoSkeleton;
 }
 
 // A triangle on node 0 at the bottom of a reversed parent chain of `depth` nodes: node i is the
@@ -216,11 +267,11 @@ constexpr std::string_view kRequiresMeshQuantization = R"({
   "buffers": [{"byteLength": 24, "uri": "data:application/octet-stream;base64,AQAAAAAAAAAAAAEAAAAAAAAAAAABAAAA"}]
 })";
 
-// A valid triangle whose file uses, without requiring, one extension the engine ignores and one it
+// A valid triangle whose file uses, without requiring, one extension the engine ignores and two it
 // implements.
 constexpr std::string_view kUsesOptionalExtensions = R"({
   "asset": {"version": "2.0"},
-  "extensionsUsed": ["KHR_materials_sheen", "MSFT_lod"],
+  "extensionsUsed": ["KHR_materials_dispersion", "KHR_materials_sheen", "MSFT_lod"],
   "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
   "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
   "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
@@ -1279,6 +1330,43 @@ TEST(GltfImport, ExternalBuffersShareOneFileWithIndependentDeclaredLengths)
     }
 }
 
+// A buffer's URI names its file with its JSON escapes decoded, then its percent escapes, in the load and in the list
+// of files that the dependency scan and the export read. A data URI names no file.
+TEST(GltfImport, ABufferUriWithAJsonEscapeNamesItsFile)
+{
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() / ("gltf-escaped-buffer-" + GUID::Generate().ToString());
+    std::filesystem::create_directories(root);
+    const std::filesystem::path bufferFile = root / PathFromUtf8("Caf\xC3\xA9 one.bin");
+    const float positions[] = {7.0f, 8.0f, 9.0f};
+    std::ofstream(bufferFile, std::ios::binary).write(reinterpret_cast<const char*>(positions), sizeof(positions));
+    const auto json = Bytes(R"({"asset": {"version": "2.0"},
+  "buffers": [{"byteLength": 12, "uri": "Caf\u00e9%20one.bin"},
+              {"byteLength": 36, "uri": "data:application/octet-stream;base64,AACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/"}],
+  "bufferViews": [{"buffer": 0, "byteLength": 12}, {"buffer": 1, "byteLength": 12}],
+  "accessors": [{"bufferView": 0, "componentType": 5126, "count": 1, "type": "VEC3"},
+                {"bufferView": 1, "componentType": 5126, "count": 1, "type": "VEC3"}]})");
+    std::string parseFailure;
+    const std::optional<GltfFileReferences> references =
+        ReadGltfFileReferences(json, root / "escaped.gltf", parseFailure);
+    std::string refusal;
+    const auto document = OpenGltfDocument(json, root / "escaped.gltf", &refusal);
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+
+    ASSERT_TRUE(references) << parseFailure;
+    ASSERT_EQ(references->BufferFiles.size(), 1u);
+    EXPECT_EQ(references->BufferFiles[0], bufferFile.lexically_normal());
+    ASSERT_TRUE(document) << refusal;
+    const float expected[2][3] = {{7.0f, 8.0f, 9.0f}, {1.0f, 0.0f, 0.0f}};
+    for (size_t accessor = 0; accessor < 2; ++accessor) {
+        float position[3]{};
+        ASSERT_TRUE(cgltf_accessor_read_float(&document->accessors[accessor], 0, position, 3));
+        for (size_t component = 0; component < 3; ++component)
+            EXPECT_FLOAT_EQ(position[component], expected[accessor][component]);
+    }
+}
+
 TEST(GltfImport, SmallExternalBuffersKeepOnlyOneDeclaredPrefixOfALargeFile)
 {
     const std::filesystem::path root =
@@ -1319,8 +1407,8 @@ TEST(GltfImport, SmallExternalBuffersKeepOnlyOneDeclaredPrefixOfALargeFile)
 }
 
 // Inside a decode, the bytes the load's steps read for a glTF's external buffer and image are the only
-// copy: every document opened on the file (the model's, then a clip's) views the buffer's bytes,
-// and the model takes the image's. A second image that names the same file copies the first's.
+// copy: every document opened on the file views the buffer's bytes, and the model takes the image's. A second image
+// that names the same file copies the first's.
 TEST(GltfImport, DecodeViewsTheExternalBufferAndTakesTheImageItWasHanded)
 {
     const std::filesystem::path root =
@@ -1526,10 +1614,11 @@ TEST(GltfImport, OptionalExtensionsTheEngineIgnoresAreListedOnce)
     }
     ASSERT_EQ(TestLog::CountLinesContaining(lines, "sink is live"), 1u);
     EXPECT_TRUE(loaded);
-    ASSERT_EQ(TestLog::CountLinesContaining(lines, "KHR_materials_sheen"), 1u);
-    const std::string listed = TestLog::FirstLineContaining(lines, "KHR_materials_sheen");
+    ASSERT_EQ(TestLog::CountLinesContaining(lines, "KHR_materials_dispersion"), 1u);
+    const std::string listed = TestLog::FirstLineContaining(lines, "KHR_materials_dispersion");
     EXPECT_NE(listed.find("optional_extensions.gltf"), std::string::npos) << listed;
     EXPECT_EQ(listed.find("MSFT_lod"), std::string::npos) << listed;
+    EXPECT_EQ(listed.find("KHR_materials_sheen"), std::string::npos) << listed;
 }
 
 TEST(GltfImport, SkeletonCountsTheJointClosureNotEveryNode)
@@ -1542,6 +1631,76 @@ TEST(GltfImport, SkeletonCountsTheJointClosureNotEveryNode)
     // Armature, Hip, Spine, Head: the joints and their one ancestor that is not a joint, a level each.
     EXPECT_EQ(skeleton->JointClosure, (std::vector<uint32>{1, 2, 3, 4}));
     EXPECT_EQ(skeleton->JointClosureLevelOffsets, (std::vector<uint32>{0, 1, 2, 3, 4}));
+}
+
+// The second node of a name and an unnamed node get keys of their own, and the import says once how sockets
+// select them.
+TEST(GltfImport, DuplicateAndUnnamedNodesGetDerivedKeys)
+{
+    ModelAsset asset(GUID::Generate(), "Mill.gltf");
+    std::vector<std::string> lines;
+    std::vector<std::string> keys;
+    {
+        TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Info);
+        keys = ImportNodeSkeleton(asset, TriangleOnNamedNodes({"Blade", "Blade", ""})).BoneKeys;
+        Logger::Log::Flush();
+    }
+    EXPECT_EQ(keys, (std::vector<std::string>{"Blade", "Blade#2", "Node#2"}));
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "Model 'Mill': 2 nodes have no unique name. Sockets select them "
+                                                   "as 'Blade#2', 'Node#2'. A key of this kind can change when a new "
+                                                   "export adds, removes, renames or reorders nodes"),
+              1u);
+}
+
+// An authored name that no other node has keeps its own text, so a derived key steps past it.
+TEST(GltfImport, AnAuthoredUniqueNameKeepsItsKeyAgainstADerivedKey)
+{
+    ModelAsset asset(GUID::Generate(), "mill.gltf");
+    const Animation::SkeletonData& skeleton =
+        ImportNodeSkeleton(asset, TriangleOnNamedNodes({"Blade", "Blade", "Blade#2"}));
+    EXPECT_EQ(skeleton.BoneKeys, (std::vector<std::string>{"Blade", "Blade#2@1", "Blade#2"}));
+    EXPECT_EQ(skeleton.FindBoneByKey("Blade#2"), 2u);
+    EXPECT_EQ(skeleton.FindBoneByKey("blade"), UINT32_MAX) << "keys are case-sensitive";
+}
+
+// A name longer than a socket holds gets a key that fits, and every key of a file is the same on two imports.
+TEST(GltfImport, ALongNodeNameGetsAKeyThatFitsTheSocket)
+{
+    const std::string longName = "Blade_" + std::string(84, 'x');
+    ASSERT_EQ(longName.size(), 90u);
+    const std::string json = TriangleOnNamedNodes({longName, "Hub", "Hub", ""});
+    ModelAsset first(GUID::Generate(), "mill.gltf");
+    ModelAsset second(GUID::Generate(), "mill.gltf");
+    const Animation::SkeletonData& firstSkeleton = ImportNodeSkeleton(first, json);
+    const std::vector<std::string> firstKeys = firstSkeleton.BoneKeys;
+    ASSERT_EQ(firstKeys.size(), 4u);
+    EXPECT_EQ(firstSkeleton.FindBoneByKey(firstKeys[0]), 0u);
+    EXPECT_EQ(firstKeys[0].size(), Animation::SkeletonData::kMaxBoneKeyBytes);
+    EXPECT_EQ(firstKeys[0].substr(0, 55), longName.substr(0, 54) + "~");
+    EXPECT_EQ(ImportNodeSkeleton(second, json).BoneKeys, firstKeys);
+}
+
+// A long name of characters of two bytes is cut between two characters.
+TEST(GltfImport, ALongMultiByteNodeNameGetsAKeyCutBetweenCharacters)
+{
+    std::string name = "a";
+    for (int character = 0; character < 40; ++character)
+        name += "\xC3\xA9";
+    ModelAsset asset(GUID::Generate(), "accents.gltf");
+    const std::string key = ImportNodeSkeleton(asset, TriangleOnNamedNodes({name})).BoneKeys.at(0);
+    EXPECT_LE(key.size(), Animation::SkeletonData::kMaxBoneKeyBytes);
+    EXPECT_TRUE(IsValidUtf8(key)) << key;
+    EXPECT_EQ(key.substr(0, 54), name.substr(0, 53) + "~") << "byte 54 is inside a character";
+}
+
+// Keys leave the authored names alone, so a clip channel binds by the name that the file gives.
+TEST(GltfImport, AuthoredBoneNamesStayForClipBinding)
+{
+    ModelAsset asset(GUID::Generate(), "mill.gltf");
+    const Animation::SkeletonData& skeleton = ImportNodeSkeleton(asset, TriangleOnNamedNodes({"Blade", "Blade", ""}));
+    EXPECT_EQ(skeleton.BoneNames, (std::vector<std::string>{"Blade", "Blade", ""}));
+    EXPECT_EQ(skeleton.BoneNameLookup.size(), 1u);
+    EXPECT_EQ(skeleton.ResolveBoneIndex(HashStringId("Blade"), UINT32_MAX), 0u);
 }
 
 // The loaders write a model's skeleton in place on a reload, and an adopted reload copies the staged skeleton into the
@@ -1607,12 +1766,355 @@ TEST(GltfImport, MorphTargetsImportInFileOrderWithEmptyTargetsKept)
     EXPECT_EQ(frown.NormalDeltas, (Vector<float>{0.0f, 0.0f, 0.0f, 0.0f, 0.25f, -0.25f}));
 }
 
+// kThreeSparseMorphTargets with its one node replaced by `nodes` (a JSON array of `nodeCount` scene roots).
+std::string ThreeSparseMorphTargetsOnNodes(std::string_view nodes, size_t nodeCount)
+{
+    std::string json(kThreeSparseMorphTargets);
+    constexpr std::string_view kOneNode = R"("scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],)";
+    const size_t at = json.find(kOneNode);
+    EXPECT_NE(at, std::string::npos);
+    std::string roots;
+    for (size_t node = 0; node < nodeCount; ++node)
+        roots += (node == 0 ? "" : ", ") + std::to_string(node);
+    json.replace(at, kOneNode.size(), std::format(R"("scenes": [{{"nodes": [{}]}}], "nodes": {},)", roots, nodes));
+    return json;
+}
+
+// A node's weights are the default weights of the mesh as that node draws it, before the mesh's own (glTF 2.0,
+// Meshes, Morph Targets).
+TEST(GltfImport, TheWeightsOfTheNodeThatDrawsAMeshAreItsDefaults)
+{
+    const Mesh mesh = LoadOnlyMesh(ThreeSparseMorphTargetsOnNodes(R"([{"mesh": 0, "weights": [0, 1, 0]}])", 1u),
+                                   "node_weights.gltf");
+    EXPECT_EQ(mesh.MorphTargetDefaultWeights, (Vector<float>{0.0f, 1.0f, 0.0f}));
+}
+
+// The nodes that draw a mesh with its first node's default weights share the mesh; the nodes that draw it with
+// other weights share a copy with those weights, stored after the file's own meshes.
+TEST(GltfImport, NodesThatDrawAMeshWithOtherWeightsShareACopyWithThoseWeights)
+{
+    constexpr std::string_view kNodes = R"([{"name": "Plain", "mesh": 0},
+        {"name": "Open", "mesh": 0, "weights": [1, 0, 0.5], "translation": [2, 0, 0]},
+        {"name": "Same", "mesh": 0, "translation": [4, 0, 0]},
+        {"name": "AlsoOpen", "mesh": 0, "weights": [1, 0, 0.5], "translation": [6, 0, 0]}])";
+    ModelAsset asset(GUID::Generate(), "nodes_with_weights.gltf");
+    ASSERT_TRUE(ModelAssetFbxTestAccess::LoadGltf(asset, Bytes(ThreeSparseMorphTargetsOnNodes(kNodes, 4u)),
+                                                  FbxLoaderOptions{}));
+    ASSERT_EQ(asset.GetMeshCount(), 2u);
+
+    const Mesh& plain = asset.GetMesh(0);
+    EXPECT_EQ(plain.SourceNodeIndex, 0);
+    EXPECT_EQ(plain.MorphTargetDefaultWeights, (Vector<float>{0.25f, 0.5f, 0.75f}));
+    ASSERT_EQ(plain.ExtraPlacements.size(), 1u);
+    EXPECT_EQ(plain.ExtraPlacements[0].SourceNodeIndex, 2);
+
+    // The default import mirrors X: the node "Open" sits at -2 on X, "AlsoOpen" at -6.
+    const Mesh& open = asset.GetMesh(1);
+    EXPECT_EQ(open.SourceNodeIndex, 1);
+    EXPECT_EQ(open.SourceNodeName, "Open");
+    EXPECT_FLOAT_EQ(open.SourceNodeTransform[12], -2.0f);
+    EXPECT_EQ(open.MorphTargetDefaultWeights, (Vector<float>{1.0f, 0.0f, 0.5f}));
+    ASSERT_EQ(open.ExtraPlacements.size(), 1u);
+    EXPECT_EQ(open.ExtraPlacements[0].SourceNodeIndex, 3);
+    EXPECT_FLOAT_EQ(open.ExtraPlacements[0].SourceNodeTransform[12], -6.0f);
+    EXPECT_EQ(open.Vertices.size(), plain.Vertices.size());
+    EXPECT_EQ(open.MorphTargets.size(), plain.MorphTargets.size());
+}
+
 TEST(GltfImport, MorphTargetTangentDeltasAreKept)
 {
     const Mesh mesh = LoadOnlyMesh(kThreeSparseMorphTargets, "three_sparse_morph_targets.gltf");
     ASSERT_EQ(mesh.MorphTargets.size(), 3u);
     EXPECT_TRUE(mesh.MorphTargets[0].TangentDeltas.empty());
     EXPECT_EQ(mesh.MorphTargets[2].TangentDeltas, (Vector<float>{-0.125f, 0.0f, 0.0f, 0.0f, 0.5f, 0.0f}));
+}
+
+// A GLB of `meshCount` meshes, each a triangle at (0,0,0), (1,0,0), (0,1,0) with `targetCount` morph targets
+// named "shape<i>": target `movedTarget` moves vertex 0 by (0, 0, 1), every other target moves nothing, and
+// mesh.weights gives `movedTarget` the default `defaultWeight` and every other target 0. One node draws each mesh;
+// with `nodeFields`, one node for each entry draws mesh 0 with the entry's further JSON fields instead.
+std::string TrianglesWithMorphTargets(size_t meshCount, size_t targetCount, size_t movedTarget, float defaultWeight,
+                                      const std::vector<std::string>& nodeFields = {})
+{
+    std::string targets;
+    std::string weights;
+    std::string names;
+    for (size_t i = 0; i < targetCount; ++i)
+    {
+        const std::string separator = i == 0 ? "" : ", ";
+        targets += separator + (i == movedTarget ? R"({"POSITION": 2})" : R"({"POSITION": 1})");
+        // A weight that is not finite is written as a JSON number past a float's range.
+        const std::string weight = std::isfinite(defaultWeight) ? std::to_string(defaultWeight) : "1e999";
+        weights += separator + (i == movedTarget ? weight : std::string("0"));
+        names += separator + "\"shape" + std::to_string(i) + "\"";
+    }
+    std::string nodes;
+    std::string sceneNodes;
+    std::string meshes;
+    const size_t nodeCount = nodeFields.empty() ? meshCount : nodeFields.size();
+    for (size_t n = 0; n < nodeCount; ++n)
+    {
+        const std::string separator = n == 0 ? "" : ", ";
+        nodes += separator + R"({"mesh": )" + (nodeFields.empty() ? std::to_string(n) + "}" : "0" + nodeFields[n] + "}");
+        sceneNodes += separator + std::to_string(n);
+    }
+    for (size_t m = 0; m < meshCount; ++m)
+    {
+        const std::string separator = m == 0 ? "" : ", ";
+        meshes += separator + R"({"primitives": [{"attributes": {"POSITION": 0}, "targets": [)" + targets +
+                  R"(]}], "weights": [)" + weights + R"(], "extras": {"targetNames": [)" + names + "]}}";
+    }
+    const std::string json =
+        R"({"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [)" + sceneNodes + R"(]}], "nodes": [)" +
+        nodes + R"(], "meshes": [)" + meshes +
+        R"(], "accessors": [)"
+        R"({"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},)"
+        R"({"componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [0, 0, 0]},)"
+        R"({"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [0, 0, 1]}],)"
+        R"("bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}, {"buffer": 0, "byteOffset": 36, "byteLength": 36}],)"
+        R"("buffers": [{"byteLength": 72}]})";
+    std::string bin;
+    for (const Mathematics::Vector3& value : {Mathematics::Vector3(0.0f, 0.0f, 0.0f), Mathematics::Vector3(1.0f, 0.0f, 0.0f),
+                                              Mathematics::Vector3(0.0f, 1.0f, 0.0f), Mathematics::Vector3(0.0f, 0.0f, 1.0f),
+                                              Mathematics::Vector3(0.0f, 0.0f, 0.0f), Mathematics::Vector3(0.0f, 0.0f, 0.0f)})
+        TestFiles::AppendVector3Bytes(bin, value);
+    return TestFiles::BinaryGltf(json, std::move(bin));
+}
+
+struct MorphTriangleLoad
+{
+    Vector<Mesh> Meshes;
+    std::vector<std::string> Lines;
+    uint64 ParseOptionsHash = 0;
+};
+
+MorphTriangleLoad LoadMorphTriangles(size_t meshCount, size_t targetCount, size_t movedTarget, float defaultWeight,
+                                     const std::vector<std::string>& nodeFields = {})
+{
+    MorphTriangleLoad result;
+    ModelAsset asset(GUID::Generate(), "many_shapes.glb");
+    {
+        TestLog::ScopedEngineLogCapture capture(&result.Lines, Logger::LogLevel::Warning);
+        Logger::Log::Warning("GltfImportTests sink is live");
+        EXPECT_TRUE(ModelAssetFbxTestAccess::LoadGltf(
+            asset, Bytes(TrianglesWithMorphTargets(meshCount, targetCount, movedTarget, defaultWeight, nodeFields)),
+            FbxLoaderOptions{}));
+        Logger::Log::Flush();
+    }
+    result.Meshes = asset.GetMeshes();
+    result.ParseOptionsHash = ModelAssetFbxTestAccess::ParseOptionsHash(asset);
+    return result;
+}
+
+size_t LinesNamingUndrivenTargets(const std::vector<std::string>& lines)
+{
+    return static_cast<size_t>(std::count_if(lines.begin(), lines.end(), [](const std::string& line) {
+        return line.find("more morph targets than") != std::string::npos;
+    }));
+}
+
+uint64 UnsaltedGltfParseOptionsHash()
+{
+    return Hashing::Fnv1a64Value(HashFbxLoaderOptions(FbxLoaderOptions{}), kGltfImportGeometryVersion);
+}
+
+// A target past the 64 an entity drives shows its default weight through the base shape: the import looks as
+// the morph system shows the same delta at default 1 on target 63, and the targets stay as they are.
+TEST(GltfImport, ADefaultWeightPastTheDrivenTargetsIsInTheBaseShape)
+{
+    const MorphTriangleLoad past = LoadMorphTriangles(1u, 70u, 69u, 1.0f);
+    const MorphTriangleLoad driven = LoadMorphTriangles(1u, 70u, 63u, 1.0f);
+    ASSERT_EQ(past.Meshes.size(), 1u);
+    ASSERT_EQ(driven.Meshes.size(), 1u);
+    const Mesh& pastMesh = past.Meshes[0];
+    ASSERT_EQ(pastMesh.MorphTargets.size(), 70u);
+    EXPECT_EQ(pastMesh.MorphTargets[69].Name, "shape69");
+    EXPECT_EQ(pastMesh.MorphTargets[69].PositionDeltas, (Vector<float>{0.0f, 0.0f, 1.0f}));
+    EXPECT_FLOAT_EQ(pastMesh.Vertices[0].Position[2], 1.0f);
+    EXPECT_FLOAT_EQ(pastMesh.Vertices[1].Position[2], 0.0f);
+    EXPECT_EQ(pastMesh.MorphTargetDefaultWeights[69], 0.0f);
+
+    const Mesh& drivenMesh = driven.Meshes[0];
+    EXPECT_EQ(drivenMesh.MorphTargetDefaultWeights[63], 1.0f);
+    EXPECT_FLOAT_EQ(drivenMesh.Vertices[0].Position[2], 0.0f);
+    const Mesh shown = CreateMorphedMesh(drivenMesh, drivenMesh.MorphTargetDefaultWeights.data(), 64u);
+    ASSERT_EQ(shown.Vertices.size(), pastMesh.Vertices.size());
+    EXPECT_EQ(std::memcmp(shown.Vertices.data(), pastMesh.Vertices.data(), sizeof(Vertex) * shown.Vertices.size()), 0);
+    for (int c = 0; c < 3; ++c)
+    {
+        EXPECT_EQ(shown.MinBounds[c], pastMesh.MinBounds[c]);
+        EXPECT_EQ(shown.MaxBounds[c], pastMesh.MaxBounds[c]);
+    }
+
+    // A default below 0 moves the base the other way, and the driven targets keep their defaults.
+    const MorphTriangleLoad below = LoadMorphTriangles(1u, 70u, 69u, -0.5f);
+    ASSERT_EQ(below.Meshes.size(), 1u);
+    EXPECT_FLOAT_EQ(below.Meshes[0].Vertices[0].Position[2], -0.5f);
+    Mesh bothDefaults = drivenMesh;
+    bothDefaults.MorphTargetDefaultWeights[69] = 0.5f;
+    EXPECT_TRUE(BakeUndrivenMorphDefaults(bothDefaults, 64u));
+    EXPECT_EQ(bothDefaults.MorphTargetDefaultWeights[63], 1.0f);
+
+    ASSERT_EQ(LinesNamingUndrivenTargets(past.Lines), 1u);
+    EXPECT_NE(past.ParseOptionsHash, UnsaltedGltfParseOptionsHash());
+    EXPECT_EQ(driven.ParseOptionsHash, UnsaltedGltfParseOptionsHash());
+}
+
+// The further JSON fields of a node whose weights give target `target` of `targetCount` the default `weight` and
+// every other target 0.
+std::string NodeWeightsFields(size_t targetCount, size_t target, float weight)
+{
+    std::string weights;
+    for (size_t i = 0; i < targetCount; ++i)
+        weights += (i == 0 ? "" : ", ") + (i == target ? std::to_string(weight) : std::string("0"));
+    return R"(, "weights": [)" + weights + "]";
+}
+
+// A node that gives a target past the driven ones another default than its mesh bakes another base shape, so its
+// cooked key is not the key of the mesh's own defaults. A node with the mesh's defaults keeps that key.
+TEST(GltfImport, ANodeDefaultPastTheDrivenTargetsHasItsOwnCookedKey)
+{
+    const MorphTriangleLoad meshDefaults = LoadMorphTriangles(1u, 70u, 69u, 1.0f);
+    const MorphTriangleLoad nodeDefaults = LoadMorphTriangles(1u, 70u, 69u, 1.0f, {NodeWeightsFields(70u, 69u, 0.5f)});
+    const MorphTriangleLoad sameDefaults = LoadMorphTriangles(1u, 70u, 69u, 1.0f, {NodeWeightsFields(70u, 69u, 1.0f)});
+    ASSERT_EQ(nodeDefaults.Meshes.size(), 1u);
+    EXPECT_FLOAT_EQ(nodeDefaults.Meshes[0].Vertices[0].Position[2], 0.5f);
+    EXPECT_NE(nodeDefaults.ParseOptionsHash, meshDefaults.ParseOptionsHash);
+    EXPECT_EQ(sameDefaults.ParseOptionsHash, meshDefaults.ParseOptionsHash);
+}
+
+// Two nodes that give a mesh other defaults past the driven targets draw two base shapes: the mesh and its copy
+// each bake the defaults of their own nodes, from the shape the file gives.
+TEST(GltfImport, NodesWithOtherDefaultsPastTheDrivenTargetsEachBakeTheirOwnBaseShape)
+{
+    const MorphTriangleLoad load = LoadMorphTriangles(1u, 70u, 69u, 1.0f, {"", NodeWeightsFields(70u, 69u, 0.5f)});
+    ASSERT_EQ(load.Meshes.size(), 2u);
+    EXPECT_FLOAT_EQ(load.Meshes[0].Vertices[0].Position[2], 1.0f);
+    EXPECT_FLOAT_EQ(load.Meshes[1].Vertices[0].Position[2], 0.5f);
+    EXPECT_EQ(load.Meshes[0].MorphTargetDefaultWeights[69], 0.0f);
+    EXPECT_EQ(load.Meshes[1].MorphTargetDefaultWeights[69], 0.0f);
+}
+
+// A GLB whose mesh 0 is a triangle with one morph target, drawn by one node for each entry of `nodeFields` (the
+// node's further JSON fields), and `staticCount` triangles without targets after it, each drawn by a node of its own.
+std::string MorphTriangleBesideStaticTriangles(const std::vector<std::string>& nodeFields, size_t staticCount)
+{
+    std::string nodes;
+    std::string sceneNodes;
+    for (size_t n = 0; n < nodeFields.size() + staticCount; ++n)
+    {
+        const std::string separator = n == 0 ? "" : ", ";
+        const size_t mesh = n < nodeFields.size() ? 0u : n - nodeFields.size() + 1u;
+        nodes += separator + R"({"mesh": )" + std::to_string(mesh) + (n < nodeFields.size() ? nodeFields[n] : "") + "}";
+        sceneNodes += separator + std::to_string(n);
+    }
+    std::string meshes = R"({"primitives": [{"attributes": {"POSITION": 0}, "targets": [{"POSITION": 1}]}]})";
+    for (size_t m = 0; m < staticCount; ++m)
+        meshes += R"(, {"primitives": [{"attributes": {"POSITION": 0}}]})";
+    const std::string json =
+        R"({"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [)" + sceneNodes + R"(]}], "nodes": [)" +
+        nodes + R"(], "meshes": [)" + meshes +
+        R"(], "accessors": [)"
+        R"({"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},)"
+        R"({"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [0, 0, 1]}],)"
+        R"("bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}, {"buffer": 0, "byteOffset": 36, "byteLength": 36}],)"
+        R"("buffers": [{"byteLength": 72}]})";
+    std::string bin;
+    for (const Mathematics::Vector3& value : {Mathematics::Vector3(0.0f, 0.0f, 0.0f), Mathematics::Vector3(1.0f, 0.0f, 0.0f),
+                                              Mathematics::Vector3(0.0f, 1.0f, 0.0f), Mathematics::Vector3(0.0f, 0.0f, 1.0f),
+                                              Mathematics::Vector3(0.0f, 0.0f, 0.0f), Mathematics::Vector3(0.0f, 0.0f, 0.0f)})
+        TestFiles::AppendVector3Bytes(bin, value);
+    return TestFiles::BinaryGltf(json, std::move(bin));
+}
+
+// The meshes that the import of MorphTriangleBesideStaticTriangles(`nodeFields`, 32) gives, in mesh number order.
+Vector<Mesh> LoadMorphTriangleBesideStaticTriangles(const std::vector<std::string>& nodeFields)
+{
+    ModelAsset asset(GUID::Generate(), "copy_beside_merged.glb");
+    EXPECT_TRUE(ModelAssetFbxTestAccess::LoadGltf(asset, Bytes(MorphTriangleBesideStaticTriangles(nodeFields, 32u)),
+                                                  FbxLoaderOptions{}));
+    Vector<Mesh> meshes;
+    for (uint32 meshId = 0; meshId < asset.GetMeshCount(); ++meshId)
+        meshes.push_back(asset.GetMesh(meshId));
+    return meshes;
+}
+
+// A copy for a node with other default weights comes after the meshes of the merge of static primitives: every other
+// mesh has the number it has in the same file without node weights, so a saved MeshRenderer.meshId names it still.
+TEST(GltfImport, ACopyForOtherDefaultWeightsKeepsTheNumbersOfTheMergedMeshes)
+{
+    const Vector<Mesh> plain = LoadMorphTriangleBesideStaticTriangles({"", R"(, "translation": [2, 0, 0])"});
+    const Vector<Mesh> withCopy =
+        LoadMorphTriangleBesideStaticTriangles({"", R"(, "translation": [2, 0, 0], "weights": [1])"});
+    ASSERT_EQ(plain.size(), 2u) << "the 32 static triangles did not merge into one mesh";
+    ASSERT_EQ(withCopy.size(), plain.size() + 1u);
+    for (size_t meshId = 0; meshId < plain.size(); ++meshId)
+    {
+        EXPECT_EQ(withCopy[meshId].Name, plain[meshId].Name) << "mesh " << meshId;
+        EXPECT_EQ(withCopy[meshId].Vertices.size(), plain[meshId].Vertices.size()) << "mesh " << meshId;
+        EXPECT_EQ(withCopy[meshId].SourceNodeIndex, plain[meshId].SourceNodeIndex) << "mesh " << meshId;
+    }
+    EXPECT_EQ(withCopy.back().SourceNodeIndex, 1);
+    EXPECT_EQ(withCopy.back().MorphTargetDefaultWeights, (Vector<float>{1.0f}));
+}
+
+// A default weight that is not finite (1e999 in the file) imports as 0, for a driven target and for one past the
+// limit alike: the base shape and the cooked key stay as they are, and one line names the mesh's first such target.
+TEST(GltfImport, ADefaultWeightThatIsNotFiniteImportsAsZero)
+{
+    for (const size_t movedTarget : {size_t{63}, size_t{69}})
+    {
+        const MorphTriangleLoad load =
+            LoadMorphTriangles(1u, 70u, movedTarget, std::numeric_limits<float>::infinity());
+        ASSERT_EQ(load.Meshes.size(), 1u);
+        const Mesh& mesh = load.Meshes[0];
+        EXPECT_EQ(mesh.MorphTargetDefaultWeights[movedTarget], 0.0f) << "target " << movedTarget;
+        EXPECT_FLOAT_EQ(mesh.Vertices[0].Position[2], 0.0f) << "target " << movedTarget;
+        EXPECT_EQ(load.ParseOptionsHash, UnsaltedGltfParseOptionsHash()) << "target " << movedTarget;
+        const std::string name = "'shape" + std::to_string(movedTarget) + "'";
+        EXPECT_EQ(std::count_if(load.Lines.begin(), load.Lines.end(), [&name](const std::string& line) {
+                      return line.find("not a finite number") != std::string::npos &&
+                             line.find(name) != std::string::npos;
+                  }),
+                  1)
+            << "target " << movedTarget;
+    }
+}
+
+// A file whose targets past the limit have no default weight keeps its base shape and its cooked key, and its
+// meshes past the limit are reported in one line for the file.
+TEST(GltfImport, TargetsPastTheLimitWithNoDefaultWeightAreReportedOnceForTheFile)
+{
+    const MorphTriangleLoad load = LoadMorphTriangles(2u, 70u, 69u, 0.0f);
+    ASSERT_EQ(load.Meshes.size(), 2u);
+    for (const Mesh& mesh : load.Meshes)
+    {
+        EXPECT_EQ(mesh.MorphTargets.size(), 70u);
+        EXPECT_FLOAT_EQ(mesh.Vertices[0].Position[2], 0.0f);
+    }
+    EXPECT_EQ(load.ParseOptionsHash, UnsaltedGltfParseOptionsHash());
+
+    ASSERT_EQ(LinesNamingUndrivenTargets(load.Lines), 1u);
+    const auto line = std::find_if(load.Lines.begin(), load.Lines.end(), [](const std::string& text) {
+        return text.find("more morph targets than") != std::string::npos;
+    });
+    EXPECT_NE(line->find("many_shapes.glb"), std::string::npos) << *line;
+    EXPECT_NE(line->find("2 meshes"), std::string::npos) << *line;
+    EXPECT_NE(line->find("64"), std::string::npos) << *line;
+    EXPECT_NE(line->find("70"), std::string::npos) << *line;
+    EXPECT_NE(line->find("'shape64'"), std::string::npos) << *line;
+}
+
+// 64 targets are all driven: the default weight stays a weight, the base shape and the cooked key do not change,
+// and nothing is reported.
+TEST(GltfImport, SixtyFourTargetsKeepTheirDefaultWeightsAndAreNotReported)
+{
+    const MorphTriangleLoad load = LoadMorphTriangles(1u, 64u, 63u, 1.0f);
+    ASSERT_EQ(load.Meshes.size(), 1u);
+    EXPECT_EQ(load.Meshes[0].MorphTargetDefaultWeights[63], 1.0f);
+    EXPECT_FLOAT_EQ(load.Meshes[0].Vertices[0].Position[2], 0.0f);
+    EXPECT_EQ(load.ParseOptionsHash, UnsaltedGltfParseOptionsHash());
+    EXPECT_EQ(LinesNamingUndrivenTargets(load.Lines), 0u);
 }
 
 TEST(GltfImport, MorphTargetWhoseDataDoesNotLoadIsRefused)
@@ -1792,6 +2294,148 @@ TEST(GltfImport, GeneratedTangentsAgreeWithTheAuthoredTangentsOfTheSameMesh)
     EXPECT_GT(directionDotSum / count, 0.95) << "mean cosine between the generated and authored tangent";
 }
 
+// The clear coat normal map reads the same tangent frame as the base normal map.
+TEST(GltfImport, ACoatNormalMappedPrimitiveWithoutTangentsGetsAGeneratedFrame)
+{
+    const Mesh mesh = LoadOnlyMesh(
+        TriangleWithoutTangents(R"({"extensions": {"KHR_materials_clearcoat":
+            {"clearcoatFactor": 1.0, "clearcoatNormalTexture": {"index": 0}}}})"),
+        "coat_normal_mapped.gltf");
+    ASSERT_EQ(mesh.Vertices.size(), 3u);
+    for (const Vertex& vertex : mesh.Vertices)
+        EXPECT_NEAR(vertex.Tangent[0], -1.0f, 1e-5f);
+}
+
+// The anisotropy direction is measured from the tangent, so an anisotropic primitive needs a frame.
+TEST(GltfImport, AnAnisotropicPrimitiveWithoutTangentsGetsAGeneratedFrame)
+{
+    const Mesh mesh = LoadOnlyMesh(
+        TriangleWithoutTangents(R"({"extensions": {"KHR_materials_anisotropy": {"anisotropyStrength": 0.5}}})"),
+        "anisotropic.gltf");
+    ASSERT_EQ(mesh.Vertices.size(), 3u);
+    for (const Vertex& vertex : mesh.Vertices)
+        EXPECT_NEAR(vertex.Tangent[0], -1.0f, 1e-5f);
+}
+
+// A GLB of the normal-mapped triangle of TriangleWithoutTangents with `targetCount` morph targets named
+// "shape<i>": target 0 and target `movedTarget` move vertex 0 by (0, 0, 1), every other target moves nothing,
+// and mesh.weights gives `movedTarget` the default `defaultWeight`. `pointsFirst` puts a points primitive with
+// the same targets before the triangle.
+std::string NormalMappedTriangleWithMorphTargets(size_t targetCount, size_t movedTarget, float defaultWeight,
+                                                 bool pointsFirst = false)
+{
+    std::string targets;
+    std::string weights;
+    std::string names;
+    for (size_t i = 0; i < targetCount; ++i)
+    {
+        const std::string separator = i == 0 ? "" : ", ";
+        targets += separator + (i == 0 || i == movedTarget ? R"({"POSITION": 4})" : R"({"POSITION": 3})");
+        weights += separator + (i == movedTarget ? std::to_string(defaultWeight) : std::string("0"));
+        names += separator + "\"shape" + std::to_string(i) + "\"";
+    }
+    const std::string triangle =
+        R"({"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}, "material": 0, "targets": [)" + targets + "]}";
+    const std::string points = R"({"attributes": {"POSITION": 0}, "mode": 0, "targets": [)" + targets + "]}, ";
+    const std::string json =
+        R"({"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],)"
+        R"("meshes": [{"primitives": [)" + (pointsFirst ? points : std::string()) + triangle + R"(], "weights": [)" +
+        weights + R"(], "extras": {"targetNames": [)" + names + "]}}],"
+        R"("materials": [{"normalTexture": {"index": 0}}], "images": [{"uri": "data:image/png;base64,AA=="}],)"
+        R"("textures": [{"source": 0}], "accessors": [)"
+        R"({"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},)"
+        R"({"bufferView": 0, "byteOffset": 36, "componentType": 5126, "count": 3, "type": "VEC3"},)"
+        R"({"bufferView": 0, "byteOffset": 72, "componentType": 5126, "count": 3, "type": "VEC2"},)"
+        R"({"componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [0, 0, 0]},)"
+        R"({"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [0, 0, 1]}],)"
+        R"("bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 96}, {"buffer": 0, "byteOffset": 96, "byteLength": 36}],)"
+        R"("buffers": [{"byteLength": 132}]})";
+    std::string bin;
+    auto appendFloat = [&bin](float value) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        TestFiles::AppendUint32(bin, bits);
+    };
+    for (const float value : {0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f,  // positions
+                              0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f,  // normals
+                              0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f,                    // UVs
+                              0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}) // the moving target
+        appendFloat(value);
+    return TestFiles::BinaryGltf(json, std::move(bin));
+}
+
+// The morph system draws a weighted mesh through CreateMorphedMesh (MorphTargetSystem), which makes the tangent
+// frame again from the moved positions. The frame keeps the handedness the mesh had: a glTF frame's (the
+// generator's negated, as GeneratedTangentsAgreeWithTheAuthoredTangentsOfTheSameMesh needs) and a frame in the
+// generator's own handedness (FBX's generated frames) alike. A flipped one reads the normal map's green inverted.
+TEST(GltfImport, AMorphedMeshKeepsTheHandednessOfItsTangents)
+{
+    const Mesh loaded =
+        LoadOnlyMesh(NormalMappedTriangleWithMorphTargets(70u, 69u, 0.0f), "normal_mapped_shapes.glb");
+    ASSERT_EQ(loaded.MorphTargets.size(), 70u);
+    Mesh generatorFrame = loaded;
+    GenerateMeshTangents(generatorFrame, true);
+    ASSERT_NE(generatorFrame.Vertices[0].Tangent[3], loaded.Vertices[0].Tangent[3]) << "the two conventions";
+
+    for (const Mesh* source : {&loaded, static_cast<const Mesh*>(&generatorFrame)})
+    {
+        for (const float weight : {1.0f, 0.0f})
+        {
+            Vector<float> weights(source->MorphTargets.size(), 0.0f);
+            weights[0] = weight;
+            const Mesh morphed = CreateMorphedMesh(*source, weights.data(), weights.size());
+            ASSERT_EQ(morphed.Vertices.size(), source->Vertices.size());
+            EXPECT_EQ(morphed.Vertices[0].Position[2] != source->Vertices[0].Position[2], weight != 0.0f);
+            for (size_t i = 0; i < source->Vertices.size(); ++i)
+            {
+                ASSERT_NE(source->Vertices[i].Tangent[3], 0.0f);
+                EXPECT_EQ(morphed.Vertices[i].Tangent[3], source->Vertices[i].Tangent[3])
+                    << "vertex " << i << " at weight " << weight
+                    << (source == &loaded ? " of the glTF frame" : " of the generator's frame");
+            }
+        }
+    }
+}
+
+// Two triangles, the second with mirrored UVs: its U runs the other way, so its frame has the other handedness.
+// Each vertex of a morphed mesh keeps its own source handedness, in either convention.
+TEST(GltfImport, EachVertexOfAMorphedMeshWithMirroredUVsKeepsItsOwnHandedness)
+{
+    Mesh generatorFrame;
+    const float positions[6][2] = {{0, 0}, {1, 0}, {0, 1}, {2, 0}, {3, 0}, {2, 1}};
+    const float uvs[6][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 0}, {0, 0}, {1, 1}};
+    for (uint32 i = 0; i < 6u; ++i)
+    {
+        Vertex vertex;
+        vertex.Position[0] = positions[i][0];
+        vertex.Position[1] = positions[i][1];
+        vertex.Normal[2] = 1.0f;
+        vertex.TexCoords[0] = uvs[i][0];
+        vertex.TexCoords[1] = uvs[i][1];
+        generatorFrame.Vertices.push_back(vertex);
+        generatorFrame.Indices.push_back(i);
+    }
+    GenerateMeshTangents(generatorFrame, true);
+    ASSERT_EQ(generatorFrame.Vertices[0].Tangent[3], -generatorFrame.Vertices[3].Tangent[3]) << "the mirror";
+    MorphTarget lift;
+    lift.VertexIndices = {0u, 3u};
+    lift.PositionDeltas = {0.0f, 0.0f, 0.25f, 0.0f, 0.0f, 0.25f};
+    generatorFrame.MorphTargets.push_back(lift);
+    Mesh gltfFrame = generatorFrame;
+    for (Vertex& vertex : gltfFrame.Vertices)
+        vertex.Tangent[3] = -vertex.Tangent[3];
+
+    const float weight = 1.0f;
+    for (const Mesh* source : {static_cast<const Mesh*>(&gltfFrame), static_cast<const Mesh*>(&generatorFrame)})
+    {
+        const Mesh morphed = CreateMorphedMesh(*source, &weight, 1u);
+        ASSERT_NE(morphed.Vertices[0].Position[2], source->Vertices[0].Position[2]);
+        for (size_t i = 0; i < source->Vertices.size(); ++i)
+            EXPECT_EQ(morphed.Vertices[i].Tangent[3], source->Vertices[i].Tangent[3])
+                << "vertex " << i << (source == &gltfFrame ? " of the glTF frame" : " of the generator's frame");
+    }
+}
+
 TEST(GltfImport, APrimitiveWithoutANormalMapGetsNoTangents)
 {
     const Mesh mesh = LoadOnlyMesh(TriangleWithoutTangents(R"({"name": "Plain"})"), "plain.gltf");
@@ -1799,6 +2443,43 @@ TEST(GltfImport, APrimitiveWithoutANormalMapGetsNoTangents)
     // A zero tangent direction is what keeps the stream off the mesh (MeshGPURegistry).
     for (const Vertex& vertex : mesh.Vertices)
         EXPECT_EQ(Vector<float>(vertex.Tangent, vertex.Tangent + 3), (Vector<float>{0.0f, 0.0f, 0.0f}));
+}
+
+// A default weight past the driven targets goes into the base shape through CreateMorphedMesh, and the base
+// keeps the handedness of the frame the import gave it: the same as with that default at 0.
+TEST(GltfImport, ADefaultWeightInTheBaseShapeKeepsTheHandednessOfItsTangents)
+{
+    const Mesh baked = LoadOnlyMesh(NormalMappedTriangleWithMorphTargets(70u, 69u, 1.0f), "baked_shape.glb");
+    const Mesh unbaked = LoadOnlyMesh(NormalMappedTriangleWithMorphTargets(70u, 69u, 0.0f), "unbaked_shape.glb");
+    ASSERT_EQ(baked.Vertices.size(), unbaked.Vertices.size());
+    ASSERT_NE(baked.Vertices[0].Position[2], unbaked.Vertices[0].Position[2]) << "the default weight moves vertex 0";
+    for (size_t i = 0; i < baked.Vertices.size(); ++i)
+    {
+        ASSERT_NE(unbaked.Vertices[i].Tangent[3], 0.0f);
+        EXPECT_EQ(baked.Vertices[i].Tangent[3], unbaked.Vertices[i].Tangent[3]) << "vertex " << i;
+    }
+}
+
+// A glTF mesh whose first primitive the import skips (points, not triangles) is still counted and named in the
+// file's line for targets past the limit.
+TEST(GltfImport, AMeshWhoseFirstPrimitiveIsSkippedIsReportedForItsTargetsPastTheLimit)
+{
+    std::vector<std::string> lines;
+    ModelAsset asset(GUID::Generate(), "points_first.glb");
+    {
+        TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+        Logger::Log::Warning("GltfImportTests sink is live");
+        EXPECT_TRUE(ModelAssetFbxTestAccess::LoadGltf(
+            asset, Bytes(NormalMappedTriangleWithMorphTargets(70u, 69u, 0.0f, true)), FbxLoaderOptions{}));
+        Logger::Log::Flush();
+    }
+    ASSERT_EQ(asset.GetMeshCount(), 1u);
+    ASSERT_EQ(LinesNamingUndrivenTargets(lines), 1u);
+    const auto line = std::find_if(lines.begin(), lines.end(), [](const std::string& text) {
+        return text.find("more morph targets than") != std::string::npos;
+    });
+    EXPECT_NE(line->find("1 mesh holds"), std::string::npos) << *line;
+    EXPECT_NE(line->find("'shape64'"), std::string::npos) << *line;
 }
 
 TEST(GltfImport, SparseJointsImportTheAppliedValues)
@@ -2345,7 +3026,7 @@ TEST(GltfImport, GetExtrasRacesNoReloadSwap)
     EXPECT_EQ(torn.load(), 0);
 }
 
-TEST(GltfImport, WeightsChannelIsSkippedNotMappedToTranslation)
+TEST(GltfImport, AWeightsChannelMakesAMorphWeightChannelBesideTheTranslation)
 {
     AnimationClip clip(GUID::Generate(), "blink.gltf");
     std::vector<std::string> lines;
@@ -2358,14 +3039,322 @@ TEST(GltfImport, WeightsChannelIsSkippedNotMappedToTranslation)
     }
     ASSERT_EQ(TestLog::CountLinesContaining(lines, "sink is live"), 1u);
     ASSERT_TRUE(loaded);
+    ASSERT_EQ(clip.GetChannels().size(), 2u);
+    const AnimChannel& weight = clip.GetChannels()[0];
+    EXPECT_EQ(weight.targetName, "morph_0");
+    EXPECT_EQ(weight.path, AnimPath::MorphWeight);
+    EXPECT_EQ(weight.boneIndex, 0u);
+    const AnimChannel& translation = clip.GetChannels()[1];
+    EXPECT_EQ(translation.targetName, "Mover");
+    EXPECT_EQ(translation.path, AnimPath::Translation);
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "skipped"), 0u);
+}
+
+namespace
+{
+
+// Writes a GLB of one animation that moves node "Mover" over `keyCount` keys to `path`. The animation's name has the
+// five letters of "Swing", so the JSON chunk keeps the length that its header gives.
+void WriteNamedClipGlb(const std::filesystem::path& path, size_t keyCount, std::string_view name)
+{
+    std::string glb = TestFiles::ClipGlb(keyCount, 10.0f, "{}");
+    const size_t at = glb.find("\"Swing\"");
+    ASSERT_NE(at, std::string::npos);
+    ASSERT_EQ(name.size(), 5u);
+    glb.replace(at + 1u, name.size(), name);
+    std::ofstream(path, std::ios::binary).write(glb.data(), static_cast<std::streamsize>(glb.size()));
+}
+
+} // namespace
+
+TEST(GltfImport, AClipLoadedAgainAfterAnUnloadReadsTheEditedFile)
+{
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() / ("gltf-clip-edit-" + GUID::Generate().ToString());
+    std::filesystem::create_directories(root);
+    const std::filesystem::path clipPath = root / "clip.glb";
+    WriteNamedClipGlb(clipPath, 3u, "Swing");
+
+    AnimationClip clip(GUID::Generate(), clipPath);
+    ASSERT_TRUE(clip.Load());
     ASSERT_EQ(clip.GetChannels().size(), 1u);
-    const AnimChannel& channel = clip.GetChannels()[0];
-    EXPECT_EQ(channel.targetName, "Mover");
-    EXPECT_EQ(channel.path, AnimPath::Translation);
-    ASSERT_EQ(TestLog::CountLinesContaining(lines, "weights"), 1u);
-    const std::string skipped = TestLog::FirstLineContaining(lines, "weights");
-    EXPECT_NE(skipped.find("Body"), std::string::npos) << skipped;
-    EXPECT_NE(skipped.find("Blink"), std::string::npos) << skipped;
+    EXPECT_EQ(clip.GetChannels()[0].keys.size(), 3u);
+    EXPECT_EQ(clip.EnumerateAnimationNames(), std::vector<std::string>{"Swing"});
+
+    WriteNamedClipGlb(clipPath, 5u, "Lunge");
+    clip.Unload();
+    ASSERT_TRUE(clip.Load());
+    ASSERT_EQ(clip.GetChannels().size(), 1u);
+    EXPECT_EQ(clip.GetChannels()[0].keys.size(), 5u);
+    EXPECT_EQ(clip.EnumerateAnimationNames(), std::vector<std::string>{"Lunge"});
+
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+}
+
+TEST(GltfImport, AClipKeepsTheNamesOfItsFileAfterTheLoad)
+{
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() / ("gltf-clip-names-" + GUID::Generate().ToString());
+    std::filesystem::create_directories(root);
+    const std::filesystem::path clipPath = root / "clip.glb";
+    WriteNamedClipGlb(clipPath, 3u, "Swing");
+
+    AnimationClip clip(GUID::Generate(), clipPath);
+    ASSERT_TRUE(clip.Load());
+    std::error_code ignored;
+    std::filesystem::remove_all(root, ignored);
+
+    // The names come from the load's parse, not from a read when asked.
+    EXPECT_EQ(clip.EnumerateAnimationNames(), std::vector<std::string>{"Swing"});
+}
+
+namespace
+{
+
+// One mesh of two primitives with two unnamed morph targets, drawn by the nodes A (1) and B (2). Animation 0, Step,
+// keys the weights on B (0.25, 0.5 at 0 s; 0.75, 1 at 1 s) and then on A. Animation 1, CubicSpline, keys them on A
+// with values 0.1, 0.2 at 0 s and 0.3, 0.4 at 1 s; the out-tangents at 0 s are 2, -1 and the in-tangents at 1 s
+// are -3, 4 (the unused in-tangents at 0 s and out-tangents at 1 s are 9).
+constexpr std::string_view kSharedMorphMeshClips = R"({
+  "asset": {"version": "2.0"},
+  "scene": 0, "scenes": [{"nodes": [0, 1, 2]}],
+  "nodes": [{"name": "Other"}, {"name": "A", "mesh": 0}, {"name": "B", "mesh": 0}],
+  "meshes": [{"name": "Face", "primitives": [
+    {"attributes": {"POSITION": 0}, "targets": [{"POSITION": 1}, {"POSITION": 1}]},
+    {"attributes": {"POSITION": 0}, "targets": [{"POSITION": 1}, {"POSITION": 1}]}]}],
+  "animations": [
+    {"name": "Step", "samplers": [{"input": 2, "output": 3, "interpolation": "STEP"}],
+     "channels": [{"sampler": 0, "target": {"node": 2, "path": "weights"}},
+                  {"sampler": 0, "target": {"node": 1, "path": "weights"}}]},
+    {"name": "Cubic", "samplers": [{"input": 2, "output": 4, "interpolation": "CUBICSPLINE"}],
+     "channels": [{"sampler": 0, "target": {"node": 1, "path": "weights"}}]}],
+  "accessors": [
+    {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
+    {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"},
+    {"bufferView": 2, "componentType": 5126, "count": 2, "type": "SCALAR", "min": [0], "max": [1]},
+    {"bufferView": 3, "componentType": 5126, "count": 4, "type": "SCALAR"},
+    {"bufferView": 4, "componentType": 5126, "count": 12, "type": "SCALAR"}
+  ],
+  "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36},
+                  {"buffer": 0, "byteOffset": 36, "byteLength": 36},
+                  {"buffer": 0, "byteOffset": 72, "byteLength": 8},
+                  {"buffer": 0, "byteOffset": 80, "byteLength": 16},
+                  {"buffer": 0, "byteOffset": 96, "byteLength": 48}],
+  "buffers": [{"byteLength": 144, "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAgD8AAIA+AAAAPwAAQD8AAIA/AAAQQQAAEEHNzMw9zcxMPgAAAEAAAIC/AABAwAAAgECamZk+zczMPgAAEEEAABBB"}]
+})";
+
+} // namespace
+
+// Each target gets a channel named as the model names it and bound to the mesh's first node, which every primitive
+// of the mesh carries; the second node's channel for the same targets is dropped with one line.
+TEST(GltfImport, AWeightsChannelOnASharedMeshDrivesEachTargetOfEveryPrimitive)
+{
+    ModelAsset asset(GUID::Generate(), "shared_morph.gltf");
+    ASSERT_TRUE(ModelAssetFbxTestAccess::LoadGltf(asset, Bytes(kSharedMorphMeshClips), FbxLoaderOptions{}));
+    ASSERT_EQ(asset.GetMeshCount(), 2u);
+    AnimationClip clip(GUID::Generate(), "shared_morph.gltf");
+    std::vector<std::string> lines;
+    bool loaded = false;
+    {
+        TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+        Logger::Log::Warning("GltfImportTests sink is live");
+        loaded = clip.LoadFromData(Bytes(kSharedMorphMeshClips));
+        Logger::Log::Flush();
+    }
+    ASSERT_EQ(TestLog::CountLinesContaining(lines, "sink is live"), 1u);
+    ASSERT_TRUE(loaded);
+
+    const std::vector<AnimChannel>& channels = clip.GetChannels();
+    ASSERT_EQ(channels.size(), 2u);
+    for (uint32 meshIndex = 0; meshIndex < asset.GetMeshCount(); ++meshIndex)
+    {
+        const Mesh& mesh = asset.GetMesh(meshIndex);
+        ASSERT_EQ(mesh.MorphTargets.size(), 2u);
+        EXPECT_EQ(mesh.SourceNodeIndex, 1);
+        for (size_t target = 0; target < channels.size(); ++target)
+        {
+            EXPECT_EQ(channels[target].targetName, mesh.MorphTargets[target].Name);
+            EXPECT_EQ(channels[target].boneIndex, 1u);
+            EXPECT_EQ(channels[target].interp, AnimInterp::Step);
+        }
+    }
+    EXPECT_FLOAT_EQ(Engine::Renderer::SampleMorphWeight(channels[0], 0.5f), 0.25f);
+    EXPECT_FLOAT_EQ(Engine::Renderer::SampleMorphWeight(channels[1], 0.5f), 0.5f);
+    EXPECT_FLOAT_EQ(Engine::Renderer::SampleMorphWeight(channels[0], 1.5f), 0.75f);
+    EXPECT_FLOAT_EQ(Engine::Renderer::SampleMorphWeight(channels[1], 1.5f), 1.0f);
+    ASSERT_EQ(TestLog::CountLinesContaining(lines, "from a second node"), 1u);
+    const std::string dropped = TestLog::FirstLineContaining(lines, "from a second node");
+    EXPECT_NE(dropped.find("mesh 'Face'"), std::string::npos) << dropped;
+    EXPECT_NE(dropped.find("that channel is dropped"), std::string::npos) << dropped;
+}
+
+namespace
+{
+
+// glTF 2.0, Appendix C, cubic spline: p(t) = (2t^3 - 3t^2 + 1) v_k + t_d (t^3 - 2t^2 + t) b_k + (-2t^3 + 3t^2) v_k+1
+// + t_d (t^3 - t^2) a_k+1. v are values, b out-tangents, a in-tangents, t_d the segment's seconds, t in [0, 1].
+float GltfCubicSpline(float vk, float bk, float vk1, float ak1, float td, float t)
+{
+    const float t2 = t * t;
+    const float t3 = t2 * t;
+    return (2.0f * t3 - 3.0f * t2 + 1.0f) * vk + td * (t3 - 2.0f * t2 + t) * bk + (-2.0f * t3 + 3.0f * t2) * vk1 +
+           td * (t3 - t2) * ak1;
+}
+
+constexpr float kCubicTolerance = 1e-4f;
+
+} // namespace
+
+// Each target of a CubicSpline weights sampler plays its own value and tangents, which the output interleaves per key
+// as in-tangents, values, out-tangents of all targets.
+TEST(GltfImport, ACubicWeightsChannelPlaysEachTargetsOwnTangents)
+{
+    AnimationClip clip(GUID::Generate(), "shared_morph.gltf");
+    clip.SetSelectedAnimationIndex(1u);
+    ASSERT_TRUE(clip.LoadFromData(Bytes(kSharedMorphMeshClips)));
+    const std::vector<AnimChannel>& channels = clip.GetChannels();
+    ASSERT_EQ(channels.size(), 2u);
+    EXPECT_EQ(channels[0].interp, AnimInterp::CubicSpline);
+    EXPECT_NEAR(Engine::Renderer::SampleMorphWeight(channels[0], 0.25f),
+                GltfCubicSpline(0.1f, 2.0f, 0.3f, -3.0f, 1.0f, 0.25f), kCubicTolerance);
+    EXPECT_NEAR(Engine::Renderer::SampleMorphWeight(channels[1], 0.25f),
+                GltfCubicSpline(0.2f, -1.0f, 0.4f, 4.0f, 1.0f, 0.25f), kCubicTolerance);
+    EXPECT_FLOAT_EQ(Engine::Renderer::SampleMorphWeight(channels[0], 1.0f), 0.3f);
+    EXPECT_FLOAT_EQ(Engine::Renderer::SampleMorphWeight(channels[1], 1.0f), 0.4f);
+}
+
+namespace
+{
+
+// Keys at 0, 2 and 3 s; per key an in-tangent, a value and an out-tangent, as a glTF CUBICSPLINE output stores them.
+// The second rotation key has a negative w and a length of 1.5.
+constexpr float kCurveTimes[3] = {0.0f, 2.0f, 3.0f};
+constexpr float kCurveTranslation[3][3][3] = {{{0, 0, 0}, {0, 0, 0}, {3, -2, 1}},
+                                              {{-1, 4, 2}, {1, 2, -1}, {2, 0, -3}},
+                                              {{0, 1, 5}, {2, 1, 0}, {0, 0, 0}}};
+constexpr float kCurveRotation[3][3][4] = {{{0, 0, 0, 0}, {0, 0, 0, 1}, {0.4f, 0.2f, -0.3f, 0}},
+                                           {{0.3f, -0.5f, 0.2f, 0.1f}, {0, 0.9f, 0, -1.2f}, {-0.2f, 0.1f, 0.4f, 0.3f}},
+                                           {{0.1f, 0.2f, 0.3f, -0.2f}, {0.6f, 0, 0, 0.8f}, {0, 0, 0, 0}}};
+constexpr float kCurveScale[3][3][3] = {{{0, 0, 0}, {1, 1, 1}, {0.5f, -0.25f, 1}},
+                                        {{1, 0.5f, -0.5f}, {2, 1.5f, 0.5f}, {-1, 0, 0.75f}},
+                                        {{0.25f, 0.5f, 0}, {1, 2, 1}, {0, 0, 0}}};
+constexpr float kCurveWeight[3][3][1] = {{{0}, {0}, {2}}, {{-1}, {1}, {0.5f}}, {{3}, {0.25f}, {0}}};
+
+// Component `component` of `track` at `time`, between the first and the last key, by the glTF formula.
+template <size_t N>
+float GltfCurveAt(const float (&track)[3][3][N], size_t component, float time)
+{
+    const size_t key = time < kCurveTimes[1] ? 0u : 1u;
+    const float td = kCurveTimes[key + 1] - kCurveTimes[key];
+    return GltfCubicSpline(track[key][1][component], track[key][2][component], track[key + 1][1][component],
+                           track[key + 1][0][component], td, (time - kCurveTimes[key]) / td);
+}
+
+template <typename T>
+void AppendFloats(std::string& bin, const T& values)
+{
+    bin.append(reinterpret_cast<const char*>(&values), sizeof(values));
+}
+
+// Node "Mover" (0) has CUBICSPLINE translation, rotation and scale; node "Face" (1) draws a mesh of one morph target
+// and has a CUBICSPLINE weights channel. Every track uses kCurveTimes.
+std::string CubicCurvesGlb()
+{
+    constexpr float kPositions[3][3] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+    constexpr float kTargetOffsets[3][3] = {{0, 0, 1}, {0, 0, 1}, {0, 0, 1}};
+    std::string bin;
+    AppendFloats(bin, kPositions);        // byte 0, 36 bytes
+    AppendFloats(bin, kTargetOffsets);    // byte 36, 36 bytes
+    AppendFloats(bin, kCurveTimes);       // byte 72, 12 bytes
+    AppendFloats(bin, kCurveTranslation); // byte 84, 108 bytes
+    AppendFloats(bin, kCurveRotation);    // byte 192, 144 bytes
+    AppendFloats(bin, kCurveScale);       // byte 336, 108 bytes
+    AppendFloats(bin, kCurveWeight);      // byte 444, 36 bytes
+    constexpr std::string_view kJson = R"({
+  "asset": {"version": "2.0"},
+  "scene": 0, "scenes": [{"nodes": [0, 1]}],
+  "nodes": [{"name": "Mover"}, {"name": "Face", "mesh": 0}],
+  "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "targets": [{"POSITION": 1}]}]}],
+  "animations": [{"name": "Curves",
+    "samplers": [{"input": 2, "output": 3, "interpolation": "CUBICSPLINE"},
+                 {"input": 2, "output": 4, "interpolation": "CUBICSPLINE"},
+                 {"input": 2, "output": 5, "interpolation": "CUBICSPLINE"},
+                 {"input": 2, "output": 6, "interpolation": "CUBICSPLINE"}],
+    "channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}},
+                 {"sampler": 1, "target": {"node": 0, "path": "rotation"}},
+                 {"sampler": 2, "target": {"node": 0, "path": "scale"}},
+                 {"sampler": 3, "target": {"node": 1, "path": "weights"}}]}],
+  "accessors": [
+    {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
+    {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"},
+    {"bufferView": 2, "componentType": 5126, "count": 3, "type": "SCALAR", "min": [0], "max": [3]},
+    {"bufferView": 3, "componentType": 5126, "count": 9, "type": "VEC3"},
+    {"bufferView": 4, "componentType": 5126, "count": 9, "type": "VEC4"},
+    {"bufferView": 5, "componentType": 5126, "count": 9, "type": "VEC3"},
+    {"bufferView": 6, "componentType": 5126, "count": 9, "type": "SCALAR"}],
+  "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36},
+                  {"buffer": 0, "byteOffset": 36, "byteLength": 36},
+                  {"buffer": 0, "byteOffset": 72, "byteLength": 12},
+                  {"buffer": 0, "byteOffset": 84, "byteLength": 108},
+                  {"buffer": 0, "byteOffset": 192, "byteLength": 144},
+                  {"buffer": 0, "byteOffset": 336, "byteLength": 108},
+                  {"buffer": 0, "byteOffset": 444, "byteLength": 36}],
+  "buffers": [{"byteLength": 480}]
+})";
+    return TestFiles::BinaryGltf(std::string(kJson), bin);
+}
+
+} // namespace
+
+// A CUBICSPLINE clip moves position, rotation, scale and weights along the glTF spline of its values and tangents,
+// under the default Mirror X: engine x is -x, and a rotation keeps x and w and negates y and z.
+TEST(GltfImport, ACubicClipPlaysTheGltfSplineOfItsValuesAndTangents)
+{
+    const std::string glb = CubicCurvesGlb();
+    AnimationClip clip(GUID::Generate(), "curves.glb");
+    ASSERT_TRUE(clip.LoadFromData(Bytes(glb)));
+    const std::vector<AnimChannel>& channels = clip.GetChannels();
+    ASSERT_EQ(channels.size(), 4u);
+    ASSERT_EQ(channels[3].path, AnimPath::MorphWeight);
+    for (const AnimChannel& channel : channels)
+        EXPECT_EQ(channel.interp, AnimInterp::CubicSpline);
+    EXPECT_EQ(channels[1].keys[1].outTangentType[2], Animation::AnimTangentType::Custom) << "an Editor edit keeps the file's";
+
+    Animation::SkeletonData rig;
+    rig.BoneCount = 1;
+    rig.Parent = {-1};
+    rig.RestTranslation = {0.0f, 0.0f, 0.0f};
+    rig.RestRotation = {0.0f, 0.0f, 0.0f, 1.0f};
+    rig.RestScale = {1.0f, 1.0f, 1.0f};
+    const std::vector<uint32> channelBones = {0u, 0u, 0u, UINT32_MAX};
+    Engine::Renderer::PoseSampleWorkspace workspace;
+    for (const float time : {0.5f, 1.0f, 1.5f, 2.25f, 2.75f})
+    {
+        Engine::Renderer::SampleLocalAnimationPose(rig, &clip, channelBones, time, workspace);
+        const auto& pose = workspace.Pose[0];
+        EXPECT_NEAR(pose.t.x, -GltfCurveAt(kCurveTranslation, 0, time), kCubicTolerance) << time;
+        EXPECT_NEAR(pose.t.y, GltfCurveAt(kCurveTranslation, 1, time), kCubicTolerance) << time;
+        EXPECT_NEAR(pose.t.z, GltfCurveAt(kCurveTranslation, 2, time), kCubicTolerance) << time;
+        EXPECT_NEAR(pose.s.x, GltfCurveAt(kCurveScale, 0, time), kCubicTolerance) << time;
+        EXPECT_NEAR(pose.s.y, GltfCurveAt(kCurveScale, 1, time), kCubicTolerance) << time;
+        EXPECT_NEAR(pose.s.z, GltfCurveAt(kCurveScale, 2, time), kCubicTolerance) << time;
+        float rotation[4] = {};
+        float lengthSquared = 0.0f;
+        for (size_t component = 0; component < 4; ++component)
+        {
+            rotation[component] = GltfCurveAt(kCurveRotation, component, time);
+            lengthSquared += rotation[component] * rotation[component];
+        }
+        const float length = std::sqrt(lengthSquared);
+        EXPECT_NEAR(pose.r.x, rotation[0] / length, kCubicTolerance) << time;
+        EXPECT_NEAR(pose.r.y, -rotation[1] / length, kCubicTolerance) << time;
+        EXPECT_NEAR(pose.r.z, -rotation[2] / length, kCubicTolerance) << time;
+        EXPECT_NEAR(pose.r.w, rotation[3] / length, kCubicTolerance) << time;
+        EXPECT_NEAR(Engine::Renderer::SampleMorphWeight(channels[3], time), GltfCurveAt(kCurveWeight, 0, time),
+                    kCubicTolerance)
+            << time;
+    }
 }
 
 TEST(GltfImport, ChannelWithoutATargetNodeIsSkipped)
@@ -2431,8 +3420,7 @@ TEST(GltfImport, PrimitivesSharingAPositionWithoutAViewPastTheBudgetAreRefused)
     // The tenth primitive: 10 x 524288 x 52 bytes, past the budget of a file of under 2 KB.
     EXPECT_NE(refusal.find("With this copy, the file is charged 272629760 bytes."), std::string::npos) << refusal;
     EXPECT_NE(refusal.find("No import setting changes this budget."), std::string::npos) << refusal;
-    EXPECT_NE(refusal.find("reads its own accessor, or merge the primitives that share an accessor. Engine issue "
-                           "#2469 removes the copies."),
+    EXPECT_NE(refusal.find("reads its own accessor, or merge the primitives that share an accessor."),
               std::string::npos)
         << refusal;
 }
@@ -2496,7 +3484,7 @@ TEST(GltfImport, UnsharedAccessorPastTheBytesEarlierChargesLeftIsRefusedWithBoth
     EXPECT_NE(refusal.find("Other arrays of the file already charge "), std::string::npos) << refusal;
     EXPECT_NE(refusal.find("To load the file, re-export it so that each primitive, morph target and animation channel "
                            "reads its own accessor, and each accessor declares no more elements than the file holds "
-                           "data for. Engine issue #2469 removes the copies of shared accessors."),
+                           "data for."),
               std::string::npos)
         << refusal;
     EXPECT_EQ(refusal.find("this accessor declares no more elements"), std::string::npos) << refusal;
@@ -3154,6 +4142,115 @@ TEST(GltfImport, EveryNodeThatDrawsAMeshPlacesIt)
     EXPECT_NEAR(maximum[2], 1.0f, 1e-6f);
 }
 
+// Three meshes with the triangle of kTwoNodesShareOneMesh. One node moved 10 along +X uses 'Body'. No node uses
+// 'Hair' or 'Cape'. NODES is replaced by the nodes of the file.
+constexpr std::string_view kMeshesThatNoNodeUses = R"({
+  "asset": {"version": "2.0"},
+  NODES
+  "meshes": [{"name": "Hair", "primitives": [{"attributes": {"POSITION": 0}}]},
+             {"name": "Body", "primitives": [{"attributes": {"POSITION": 0}}]},
+             {"name": "Cape", "primitives": [{"attributes": {"POSITION": 0}}]}],
+  "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                 "min": [0, 0, 0], "max": [1, 1, 1]}],
+  "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}],
+  "buffers": [{"byteLength": 36, "uri": "data:application/octet-stream;base64,AACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/"}]
+})";
+
+struct InfoLoad
+{
+    ModelAsset Asset{GUID::Generate(), "no_node.gltf"};
+    bool Loaded = false;
+    std::vector<std::string> Lines;
+};
+
+// Loads `json` as "no_node.gltf" with default import options, and keeps the lines logged at Info and above.
+void LoadWithInfoLines(std::string_view json, InfoLoad& load)
+{
+    TestLog::ScopedEngineLogCapture capture(&load.Lines, Logger::LogLevel::Info);
+    Logger::Log::Info("GltfImportTests sink is live");
+    load.Loaded = ModelAssetFbxTestAccess::LoadGltf(load.Asset, Bytes(json), FbxLoaderOptions{});
+    Logger::Log::Flush();
+}
+
+// glTF draws a mesh only where a node uses it. The meshes that no node uses are not imported, so nothing is
+// drawn at the origin of the model, and one line names the file, their count and the first of them.
+TEST(GltfImport, MeshesThatNoNodeUsesAreLeftOutAndNamedOnce)
+{
+    InfoLoad load;
+    LoadWithInfoLines(ReplacePlaceholder(kMeshesThatNoNodeUses, "NODES",
+                                         R"("scene": 0, "scenes": [{"nodes": [0]}],
+                                            "nodes": [{"mesh": 1, "translation": [10, 0, 0]}],)"),
+                      load);
+    ASSERT_EQ(TestLog::CountLinesContaining(load.Lines, "sink is live"), 1u);
+    ASSERT_TRUE(load.Loaded);
+    ASSERT_EQ(load.Asset.GetMeshCount(), 1u);
+    EXPECT_EQ(load.Asset.GetMesh(0).Name, "Body");
+    EXPECT_EQ(load.Asset.GetMesh(0).SourceNodeIndex, 0);
+
+    // Mirror X puts the node at -10: the box is the triangle there alone, [-11, -10] on X.
+    float minimum[3];
+    float maximum[3];
+    load.Asset.GetBoundingBox(minimum, maximum);
+    EXPECT_NEAR(minimum[0], -11.0f, 1e-6f);
+    EXPECT_NEAR(maximum[0], -10.0f, 1e-6f);
+
+    ASSERT_EQ(TestLog::CountLinesContaining(load.Lines, "of its meshes"), 1u);
+    const std::string line = TestLog::FirstLineContaining(load.Lines, "of its meshes");
+    EXPECT_NE(line.find("glTF 'no_node.gltf': no node uses 2 of its meshes, the first mesh 0 ('Hair')"),
+              std::string::npos)
+        << line;
+    EXPECT_NE(ModelAssetFbxTestAccess::ParseOptionsHash(load.Asset), UnsaltedGltfParseOptionsHash());
+}
+
+// A file in which no node uses a mesh keeps every mesh at the origin of the model: nothing else can be meant.
+TEST(GltfImport, AFileInWhichNoNodeUsesAMeshKeepsEveryMesh)
+{
+    for (const std::string_view nodes : {std::string_view{}, std::string_view{R"("nodes": [{"name": "Empty"}],)"}})
+    {
+        SCOPED_TRACE(nodes);
+        InfoLoad load;
+        LoadWithInfoLines(ReplacePlaceholder(kMeshesThatNoNodeUses, "NODES", nodes), load);
+        ASSERT_EQ(TestLog::CountLinesContaining(load.Lines, "sink is live"), 1u);
+        ASSERT_TRUE(load.Loaded);
+        ASSERT_EQ(load.Asset.GetMeshCount(), 3u);
+        EXPECT_EQ(load.Asset.GetMesh(0).Name, "Hair");
+        EXPECT_EQ(load.Asset.GetMesh(2).Name, "Cape");
+        EXPECT_EQ(TestLog::CountLinesContaining(load.Lines, "of its meshes"), 0u);
+        EXPECT_EQ(ModelAssetFbxTestAccess::ParseOptionsHash(load.Asset), UnsaltedGltfParseOptionsHash());
+    }
+}
+
+// A mesh that no node uses is not charged to the file's budget: its POSITION of 2^26 elements without a buffer
+// view would be refused, but the node uses only the three elements of mesh 0.
+TEST(GltfImport, AMeshThatNoNodeUsesIsNotChargedToTheBudget)
+{
+    std::string json = PrimitivesSharingASparsePosition(1u, 67108864u);
+    const std::string_view meshes = R"("meshes": [)";
+    const size_t at = json.find(meshes);
+    ASSERT_NE(at, std::string::npos);
+    json.insert(at + meshes.size(), R"({"name": "Body", "primitives": [{"attributes": {"POSITION": 1}}]}, )");
+    const std::string_view accessors = R"("accessors": [)";
+    const size_t accessorsAt = json.find(accessors);
+    ASSERT_NE(accessorsAt, std::string::npos);
+    const std::string_view accessorsEnd = "\n  }]";
+    const size_t firstEnd = json.find(accessorsEnd, accessorsAt);
+    ASSERT_NE(firstEnd, std::string::npos);
+    json.insert(firstEnd + accessorsEnd.size() - 1, R"(, {"componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 0, 0],
+      "sparse": {"count": 1, "indices": {"bufferView": 0, "componentType": 5121}, "values": {"bufferView": 1}}})");
+    const ModelLoad load = LoadModel(json, "unused_past_the_budget.gltf");
+    ASSERT_EQ(TestLog::CountLinesContaining(load.Lines, "sink is live"), 1u);
+    EXPECT_TRUE(load.Loaded) << TestLog::FirstLineContaining(load.Lines, "unused_past_the_budget.gltf");
+
+    // Control: the same file with a second node that uses mesh 1 is refused by the budget.
+    const ModelLoad used = LoadModel(ReplacePlaceholder(json, R"("nodes": [{"mesh": 0}])", R"("nodes": [{"mesh": 0}, {"mesh": 1}])"),
+                                     "used_past_the_budget.gltf");
+    EXPECT_FALSE(used.Loaded);
+    const std::string refusal = TestLog::FirstLineContaining(used.Lines, "used_past_the_budget.gltf");
+    EXPECT_NE(refusal.find("primitive 0 of mesh 1 has an accessor for POSITION (accessor 0) whose 67108864 elements"),
+              std::string::npos)
+        << refusal;
+}
+
 
 // A reversed parent chain one level past the depth limit, and the 2 MB chain of 100 000 levels, are
 // refused by depth before cgltf_validate walks every node's ancestors, naming the file and the limit.
@@ -3255,6 +4352,74 @@ TEST(AnimationClipEditableData, AnUnreadableAnimFileIsRefusedNamingThePlaceOrThe
         << field;
 }
 
+// An .anim keyframe's tangentBroken field is a uint8 bitmask: out-of-range integers, negative
+// values, fractional or float-formatted numbers, and non-numbers are refused with the field named,
+// while omitted and 0..255 whole-number masks load and round-trip intact.
+TEST(AnimationClipEditableData, InvalidTangentBrokenValuesAreRefusedAndValidByteMasksLoad)
+{
+    struct InvalidCase
+    {
+        std::string_view JsonValue;
+        std::string_view ExpectedRefusal;
+    };
+    const InvalidCase invalidCases[] = {
+        {"256", "'channels[0].keys[0].tangentBroken' is 256; write it as a whole number from 0 to 255"},
+        {"65535", "'channels[0].keys[0].tangentBroken' is 65535; write it as a whole number from 0 to 255"},
+        {"-1", "'channels[0].keys[0].tangentBroken' is -1; write it as a whole number from 0 to 255"},
+        {"1.5",
+         "'channels[0].keys[0].tangentBroken' is 1.5; write it as a whole number with no decimal point or exponent, "
+         "from 0 to 255"},
+        {"1.0",
+         "'channels[0].keys[0].tangentBroken' is 1.0; write it as a whole number with no decimal point or exponent, "
+         "from 0 to 255"},
+        {"1e2",
+         "'channels[0].keys[0].tangentBroken' is 100.0; write it as a whole number with no decimal point or exponent, "
+         "from 0 to 255"},
+        {"true", "'channels[0].keys[0].tangentBroken' is true or false; write it as a whole number from 0 to 255"},
+        {R"("1")", "'channels[0].keys[0].tangentBroken' is a string; write it as a whole number from 0 to 255"},
+        {"null", "'channels[0].keys[0].tangentBroken' is null; write it as a whole number from 0 to 255"},
+        {"[]", "'channels[0].keys[0].tangentBroken' is an array; write it as a whole number from 0 to 255"},
+        {"{}", "'channels[0].keys[0].tangentBroken' is an object; write it as a whole number from 0 to 255"},
+    };
+    for (const InvalidCase& invalidCase : invalidCases)
+    {
+        SCOPED_TRACE(std::string(invalidCase.JsonValue));
+        const std::string json = R"({"channels": [{"keys": [{"time": 0, "tangentBroken": )" +
+                                 std::string(invalidCase.JsonValue) + R"(}]}]})";
+        const ClipLoad load = LoadClip(json, "Clips/BadTangentBroken.anim");
+        EXPECT_FALSE(load.Loaded);
+        EXPECT_TRUE(load.Clip->GetChannels().empty());
+        const std::string refusal = TestLog::FirstLineContaining(load.Lines, "BadTangentBroken.anim");
+        EXPECT_NE(refusal.find(invalidCase.ExpectedRefusal), std::string::npos) << refusal;
+    }
+
+    const ClipLoad omitted = LoadClip(R"({"channels": [{"keys": [{"time": 0}]}]})", "Clips/DefaultTangentBroken.anim");
+    ASSERT_TRUE(omitted.Loaded);
+    ASSERT_EQ(omitted.Clip->GetChannels().size(), 1u);
+    ASSERT_EQ(omitted.Clip->GetChannels()[0].keys.size(), 1u);
+    EXPECT_EQ(omitted.Clip->GetChannels()[0].keys[0].tangentBroken, uint8{0});
+
+    for (const uint8 expectedMask : {uint8{0}, uint8{15}, uint8{255}})
+    {
+        SCOPED_TRACE(static_cast<unsigned>(expectedMask));
+        const std::string json = R"({"channels": [{"keys": [{"time": 0, "tangentBroken": )" +
+                                 std::to_string(expectedMask) + R"(}]}]})";
+        const ClipLoad load = LoadClip(json, "Clips/ValidTangentBroken.anim");
+        ASSERT_TRUE(load.Loaded);
+        ASSERT_EQ(load.Clip->GetChannels().size(), 1u);
+        ASSERT_EQ(load.Clip->GetChannels()[0].keys.size(), 1u);
+        EXPECT_EQ(load.Clip->GetChannels()[0].keys[0].tangentBroken, expectedMask);
+
+        Vector<uint8> saved;
+        ASSERT_TRUE(load.Clip->SaveToData(saved));
+        AnimationClip reloaded(GUID::Generate(), "Clips/ValidTangentBroken.anim");
+        ASSERT_TRUE(reloaded.LoadFromData(saved));
+        ASSERT_EQ(reloaded.GetChannels().size(), 1u);
+        ASSERT_EQ(reloaded.GetChannels()[0].keys.size(), 1u);
+        EXPECT_EQ(reloaded.GetChannels()[0].keys[0].tangentBroken, expectedMask);
+    }
+}
+
 // A pose clip has one key per channel at time 0. The model load registers it as a clip of length 0.
 TEST(GltfImport, PoseClipWithOneKeyAtTimeZeroIsRegistered)
 {
@@ -3293,6 +4458,114 @@ TEST(GltfImport, PoseClipWithOneKeyAtTimeZeroIsRegistered)
     EXPECT_FLOAT_EQ(clip->GetChannels()[0].keys[0].translation[1], 0.5f);
 }
 
+namespace
+{
+// Three clips move one node along X and Y by 1, 2 and 3. The node's name is not UTF-8.
+constexpr std::string_view kThreeClips = R"({"asset": {"version": "2.0"},
+  "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"name": "Hips\ud800", "mesh": 0}],
+  "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+  "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 1]},
+                {"bufferView": 1, "componentType": 5126, "count": 2, "type": "SCALAR", "min": [0], "max": [1]},
+                {"bufferView": 2, "componentType": 5126, "count": 2, "type": "VEC3"},
+                {"bufferView": 2, "byteOffset": 24, "componentType": 5126, "count": 2, "type": "VEC3"},
+                {"bufferView": 2, "byteOffset": 48, "componentType": 5126, "count": 2, "type": "VEC3"}],
+  "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}, {"buffer": 0, "byteOffset": 36, "byteLength": 8},
+                  {"buffer": 0, "byteOffset": 44, "byteLength": 72}],
+  "buffers": [{"byteLength": 116, "uri": "data:application/octet-stream;base64,AACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AACAPwAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAEBAAABAQAAAAAA="}],
+  "animations": [{"name": "Hop", "samplers": [{"input": 1, "output": 2}],
+                  "channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}}]},
+                 {"name": "Skip", "samplers": [{"input": 1, "output": 3}],
+                  "channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}}]},
+                 {"name": "Jump", "samplers": [{"input": 1, "output": 4}],
+                  "channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}}]}]})";
+
+// The clip that the load of `model` stored for the animation at `index`; null when there is none.
+std::shared_ptr<AnimationClip> StoredClip(const ModelAsset& model, uint32 index)
+{
+    auto& clips = Engine::Renderer::ClipStore::Instance();
+    const uint32 clipIndex = clips.GetIndexIfPresent(ModelAsset::DeriveEmbeddedClipGuid(model.GetGUID(), index));
+    return clipIndex != 0u ? clips.Get(clipIndex) : nullptr;
+}
+} // namespace
+
+// Each time the file is opened, one warning names the node whose name is not UTF-8.
+TEST(GltfImport, AModelLoadOpensItsFileOnceForAllItsClips)
+{
+    ModelAsset asset(GUID::Generate(), "three_clips.gltf");
+    std::vector<std::string> lines;
+    {
+        TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+        Logger::Log::Warning("GltfImportTests sink is live");
+        ASSERT_TRUE(ModelAssetFbxTestAccess::LoadGltf(asset, Bytes(kThreeClips), FbxLoaderOptions{}));
+        Logger::Log::Flush();
+    }
+    ASSERT_EQ(TestLog::CountLinesContaining(lines, "sink is live"), 1u);
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "are not UTF-8"), 1u) << "a clip opened the file again";
+
+    // Each clip lifts the node to its own height.
+    uint64 lastStamp = 0u;
+    for (uint32 index = 0; index < 3u; ++index)
+    {
+        const std::shared_ptr<AnimationClip> clip = StoredClip(asset, index);
+        ASSERT_NE(clip, nullptr) << "clip " << index;
+        EXPECT_EQ(clip->GetState(), AssetState::Loaded);
+        EXPECT_EQ(clip->GetSelectedAnimationIndex(), index);
+        ASSERT_EQ(clip->GetChannels().size(), 1u) << "clip " << index;
+        ASSERT_EQ(clip->GetChannels()[0].keys.size(), 2u) << "clip " << index;
+        EXPECT_FLOAT_EQ(clip->GetChannels()[0].keys[1].translation[1], static_cast<float>(index + 1u));
+        // The tables that bind a clip to a rig read it again when its stamp changes.
+        EXPECT_NE(clip->GetChannelsStamp(), 0u) << "clip " << index;
+        EXPECT_NE(clip->GetChannelsStamp(), lastStamp) << "clip " << index;
+        lastStamp = clip->GetChannelsStamp();
+    }
+}
+
+// A clip that keeps the default axes moves its node away from a mesh that the import turned.
+TEST(GltfImport, TheClipsOfAModelTakeTheImportAxesOfTheModel)
+{
+    FbxLoaderOptions mirrored;
+    mirrored.Axis.MirrorAxis[0] = true;
+    FbxLoaderOptions unmirrored;
+    unmirrored.Axis.MirrorAxis[0] = false;
+    ModelAsset mirroredModel(GUID::Generate(), "mirrored_clips.gltf");
+    ModelAsset unmirroredModel(GUID::Generate(), "unmirrored_clips.gltf");
+    ASSERT_TRUE(ModelAssetFbxTestAccess::LoadGltf(mirroredModel, Bytes(kThreeClips), mirrored));
+    ASSERT_TRUE(ModelAssetFbxTestAccess::LoadGltf(unmirroredModel, Bytes(kThreeClips), unmirrored));
+    for (uint32 index = 0; index < 3u; ++index)
+    {
+        const std::shared_ptr<AnimationClip> mirroredClip = StoredClip(mirroredModel, index);
+        const std::shared_ptr<AnimationClip> unmirroredClip = StoredClip(unmirroredModel, index);
+        ASSERT_TRUE(mirroredClip && unmirroredClip) << "clip " << index;
+        const float distance = static_cast<float>(index + 1u);
+        EXPECT_FLOAT_EQ(std::abs(mirroredClip->GetChannels()[0].keys[1].translation[0]), distance);
+        EXPECT_FLOAT_EQ(mirroredClip->GetChannels()[0].keys[1].translation[0],
+                        -unmirroredClip->GetChannels()[0].keys[1].translation[0])
+            << "clip " << index;
+    }
+}
+
+// A channel with no target node gives its clip nothing to move.
+TEST(GltfImport, AModelLoadsWithoutTheClipThatHasNoChannel)
+{
+    constexpr std::string_view kTarget = R"("target": {"node": 0, "path")";
+    std::string json(kThreeClips);
+    const size_t second = json.find(kTarget, json.find(kTarget) + 1u);
+    ASSERT_NE(second, std::string::npos);
+    json.replace(second, kTarget.size(), R"("target": {"path")");
+    ModelAsset asset(GUID::Generate(), "clip_without_a_channel.gltf");
+    std::vector<std::string> lines;
+    {
+        TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+        ASSERT_TRUE(ModelAssetFbxTestAccess::LoadGltf(asset, Bytes(json), FbxLoaderOptions{}));
+        Logger::Log::Flush();
+    }
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "failed to load embedded glTF clip"), 1u);
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "failed to load embedded glTF clip 1"), 1u);
+    EXPECT_NE(StoredClip(asset, 0u), nullptr);
+    EXPECT_EQ(StoredClip(asset, 1u), nullptr);
+    EXPECT_NE(StoredClip(asset, 2u), nullptr);
+}
+
 // An animation with no key has no length. The model load refuses it and says why and what to do.
 TEST(GltfImport, AnimationWithNoKeyIsRefusedWithItsCause)
 {
@@ -3324,6 +4597,105 @@ TEST(GltfImport, AnimationWithNoKeyIsRefusedWithItsCause)
     EXPECT_EQ(Engine::Renderer::ClipStore::Instance().GetIndexIfPresent(
                   ModelAsset::DeriveEmbeddedClipGuid(asset.GetGUID(), 0)),
               0u);
+}
+
+namespace
+{
+
+// The text of an authored model of the capture project, from its staged mirror (StageTestAssets).
+std::string ReadAuthoredClipModel(std::string_view fileName)
+{
+    const std::filesystem::path file = GameEngine::TestPaths::StagedRoot() /
+                                       "Tests/EditorHarness/rg2-gate1-content/Assets/Models/AuthoredClips" / fileName;
+    String text;
+    EXPECT_TRUE(ReadFileTextShared(file, text)) << file;
+    return text;
+}
+
+} // namespace
+
+// The rigid model of the bone socket captures: four nodes with no skin (Base holds Arm and Lid, Arm holds Claw), one
+// mesh each, and two node clips. Swing turns Arm and Claw; Lift moves Lid alone.
+TEST(GltfImport, TheAuthoredRigidNodeClipsModelHasFourNodesAndTwoNodeClips)
+{
+    ModelAsset asset(GUID::Generate(), "RigidNodeClips.gltf");
+    const Animation::SkeletonData& skeleton = ImportNodeSkeleton(asset, ReadAuthoredClipModel("RigidNodeClips.gltf"));
+    EXPECT_EQ(skeleton.BoneKeys, (std::vector<std::string>{"Base", "Arm", "Claw", "Lid"}));
+    EXPECT_EQ(skeleton.Parent, (std::vector<int32>{-1, 0, 1, 0}));
+    EXPECT_EQ(skeleton.SkinJointCount, 0u);
+    EXPECT_EQ(asset.GetMeshCount(), 4u);
+
+    struct ExpectedClip
+    {
+        float Duration;
+        std::vector<std::pair<std::string, AnimPath>> Channels;
+    };
+    const std::vector<ExpectedClip> expected = {
+        {2.0f, {{"Arm", AnimPath::Rotation}, {"Claw", AnimPath::Rotation}}},
+        {1.0f, {{"Lid", AnimPath::Translation}}},
+    };
+    ASSERT_EQ(asset.GetEmbeddedClipGuids().size(), expected.size());
+    auto& clips = Engine::Renderer::ClipStore::Instance();
+    for (uint32 index = 0; index < expected.size(); ++index)
+    {
+        const uint32 clipIndex = clips.GetIndexIfPresent(ModelAsset::DeriveEmbeddedClipGuid(asset.GetGUID(), index));
+        ASSERT_NE(clipIndex, 0u) << "clip " << index;
+        const auto clip = clips.Get(clipIndex);
+        ASSERT_NE(clip, nullptr);
+        EXPECT_FLOAT_EQ(clip->GetDuration(), expected[index].Duration) << "clip " << index;
+        std::vector<std::pair<std::string, AnimPath>> channels;
+        for (const AnimChannel& channel : clip->GetChannels())
+            channels.emplace_back(channel.targetName, channel.path);
+        EXPECT_EQ(channels, expected[index].Channels) << "clip " << index;
+    }
+}
+
+// The morph model of the bone socket guard captures: one quad with the morph target Bulge (its two top vertices move
+// 0.5 along +Y) at weight 0, and the clip Pulse, which keys the target's weight.
+TEST(GltfImport, TheAuthoredMorphWeightClipModelHasOneMorphTargetAndAWeightsClip)
+{
+    ModelAsset asset(GUID::Generate(), "MorphWeightClip.gltf");
+    std::vector<std::string> lines;
+    {
+        TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+        Logger::Log::Warning("GltfImportTests sink is live");
+        ASSERT_TRUE(ModelAssetFbxTestAccess::LoadGltf(asset, Bytes(ReadAuthoredClipModel("MorphWeightClip.gltf")),
+                                                      FbxLoaderOptions{}));
+        Logger::Log::Flush();
+    }
+    ASSERT_EQ(TestLog::CountLinesContaining(lines, "sink is live"), 1u);
+    ASSERT_EQ(asset.GetMeshCount(), 1u);
+    const Mesh& mesh = asset.GetMesh(0);
+    ASSERT_EQ(mesh.MorphTargets.size(), 1u);
+    EXPECT_EQ(mesh.MorphTargets[0].Name, "Bulge");
+    EXPECT_EQ(mesh.MorphTargets[0].VertexIndices, (Vector<uint32>{2u, 3u}));
+    EXPECT_EQ(mesh.MorphTargets[0].PositionDeltas, (Vector<float>{0.0f, 0.5f, 0.0f, 0.0f, 0.5f, 0.0f}));
+    EXPECT_EQ(mesh.MorphTargetDefaultWeights, (Vector<float>{0.0f}));
+    EXPECT_EQ(asset.GetAnimationNames(), (Vector<String>{"Pulse"}));
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "skipped"), 0u);
+}
+
+// Pulse keys Bulge 0, 1, 0 at 0, 0.5 and 1 s. Its channel binds to the node and the name of the model's target, and
+// plays the authored weights between the keys too.
+TEST(GltfImport, TheAuthoredPulseClipPlaysBulgeAtItsWeights)
+{
+    const Vector<uint8> bytes = Bytes(ReadAuthoredClipModel("MorphWeightClip.gltf"));
+    ModelAsset asset(GUID::Generate(), "MorphWeightClip.gltf");
+    ASSERT_TRUE(ModelAssetFbxTestAccess::LoadGltf(asset, bytes, FbxLoaderOptions{}));
+    AnimationClip clip(GUID::Generate(), "MorphWeightClip.gltf");
+    ASSERT_TRUE(clip.LoadFromData(bytes));
+
+    ASSERT_EQ(clip.GetChannels().size(), 1u);
+    const AnimChannel& bulge = clip.GetChannels()[0];
+    const Mesh& mesh = asset.GetMesh(0);
+    EXPECT_EQ(bulge.path, AnimPath::MorphWeight);
+    EXPECT_EQ(bulge.targetName, mesh.MorphTargets[0].Name);
+    EXPECT_EQ(bulge.targetNameId, HashStringId(mesh.MorphTargets[0].Name));
+    EXPECT_EQ(static_cast<int32>(bulge.boneIndex), mesh.SourceNodeIndex);
+    EXPECT_FLOAT_EQ(clip.GetDuration(), 1.0f);
+    EXPECT_FLOAT_EQ(Engine::Renderer::SampleMorphWeight(bulge, 0.0f), 0.0f);
+    EXPECT_FLOAT_EQ(Engine::Renderer::SampleMorphWeight(bulge, 0.25f), 0.5f);
+    EXPECT_FLOAT_EQ(Engine::Renderer::SampleMorphWeight(bulge, 0.5f), 1.0f);
 }
 
 namespace
@@ -3576,6 +4948,875 @@ TEST(GltfImport, LanternFixtureTriangleWindingMatchesAuthoredNormals)
         TestUtils::ExpectTrianglesFaceVertexNormals(
             asset.GetMesh(0), mirrorX ? "lantern fixture (MirrorX on)" : "lantern fixture (MirrorX off)");
     }
+}
+
+namespace
+{
+
+// The material document the one material of `materialJson` converts to.
+MaterialDocument ImportOnlyDocument(std::string_view materialJson)
+{
+    return Engine::Renderer::ModelMaterialBridge::Convert(GUID::Generate(), 0, ImportOnlyMaterial(materialJson))
+        .document;
+}
+
+std::optional<float> FloatProperty(const MaterialDocument& doc, const std::string& name)
+{
+    const auto it = doc.properties.find(name);
+    if (it == doc.properties.end() || !std::holds_alternative<float>(it->second))
+        return std::nullopt;
+    return std::get<float>(it->second);
+}
+
+std::optional<bool> BoolProperty(const MaterialDocument& doc, const std::string& name)
+{
+    const auto it = doc.properties.find(name);
+    if (it == doc.properties.end() || !std::holds_alternative<bool>(it->second))
+        return std::nullopt;
+    return std::get<bool>(it->second);
+}
+
+std::vector<float> VectorProperty(const MaterialDocument& doc, const std::string& name)
+{
+    const auto it = doc.properties.find(name);
+    if (it == doc.properties.end() || !std::holds_alternative<std::vector<float>>(it->second))
+        return {};
+    return std::get<std::vector<float>>(it->second);
+}
+
+void ExpectFloatProperty(const MaterialDocument& doc, const std::string& name, float expected)
+{
+    const std::optional<float> value = FloatProperty(doc, name);
+    ASSERT_TRUE(value.has_value()) << name;
+    EXPECT_FLOAT_EQ(*value, expected) << name;
+}
+
+void ExpectVectorProperty(const MaterialDocument& doc, const std::string& name, std::vector<float> expected)
+{
+    const std::vector<float> value = VectorProperty(doc, name);
+    ASSERT_EQ(value.size(), expected.size()) << name;
+    for (size_t i = 0; i < expected.size(); ++i)
+        EXPECT_FLOAT_EQ(value[i], expected[i]) << name << "[" << i << "]";
+}
+
+// The properties that only a glTF material extension writes.
+constexpr std::array<std::string_view, 26> kExtensionProperties = {
+    "enableClearCoat", "clearCoat", "clearCoatRoughness", "enableCoatNormal",
+    "enableSheen", "sheenColor", "sheenRoughness",
+    "enableTransmission", "transmissionWeight", "transmissionColor",
+    "enableTransmissionThick", "refractionDistance", "attenuationColor", "attenuationDistance",
+    "specularIor", "specularWeight", "specularColor",
+    "enableAnisotropy", "anisotropy", "anisotropyRotation",
+    "enableIridescence", "thinFilmWeight", "thinFilmIor", "thinFilmThickness",
+    "clearCoatIor", "diffuseRoughness",
+};
+
+// The eight material extensions the importer reads.
+constexpr std::string_view kReadMaterialExtensions =
+    R"("KHR_materials_clearcoat", "KHR_materials_sheen", "KHR_materials_transmission", "KHR_materials_volume",
+       "KHR_materials_ior", "KHR_materials_specular", "KHR_materials_anisotropy", "KHR_materials_iridescence")";
+
+} // namespace
+
+TEST(GltfImport, ClearcoatImportsAsTheCoatLobe)
+{
+    const MaterialDocument doc = ImportOnlyDocument(
+        R"({"extensions": {"KHR_materials_clearcoat": {"clearcoatFactor": 0.7, "clearcoatRoughnessFactor": 0.2}}})");
+    EXPECT_EQ(BoolProperty(doc, "enableClearCoat"), std::optional<bool>(true));
+    ExpectFloatProperty(doc, "clearCoat", 0.7f);
+    ExpectFloatProperty(doc, "clearCoatRoughness", 0.2f);
+}
+
+// An extension that sets nothing takes the specification's defaults, not the engine's, and a
+// lobe whose strength is 0 is not compiled in.
+TEST(GltfImport, ClearcoatWithoutFactorsTakesTheSpecificationDefaults)
+{
+    const MaterialDocument doc = ImportOnlyDocument(R"({"extensions": {"KHR_materials_clearcoat": {}}})");
+    EXPECT_EQ(BoolProperty(doc, "enableClearCoat"), std::optional<bool>(false));
+    ExpectFloatProperty(doc, "clearCoat", 0.0f);
+    ExpectFloatProperty(doc, "clearCoatRoughness", 0.0f);
+}
+
+// The sheen lobe reads its roughness as alpha (standard_pbr.glsl, GE_CharlieLobe); glTF gives
+// the perceptual roughness, whose square is alpha.
+TEST(GltfImport, SheenImportsWithItsRoughnessSquared)
+{
+    const MaterialDocument doc = ImportOnlyDocument(
+        R"({"extensions": {"KHR_materials_sheen": {"sheenColorFactor": [0.2, 0.4, 0.6], "sheenRoughnessFactor": 0.5}}})");
+    EXPECT_EQ(BoolProperty(doc, "enableSheen"), std::optional<bool>(true));
+    ExpectVectorProperty(doc, "sheenColor", {0.2f, 0.4f, 0.6f});
+    ExpectFloatProperty(doc, "sheenRoughness", 0.25f);
+}
+
+TEST(GltfImport, SheenWithoutFactorsTakesTheSpecificationDefaults)
+{
+    const MaterialDocument doc = ImportOnlyDocument(R"({"extensions": {"KHR_materials_sheen": {}}})");
+    EXPECT_EQ(BoolProperty(doc, "enableSheen"), std::optional<bool>(false));
+    ExpectVectorProperty(doc, "sheenColor", {0.0f, 0.0f, 0.0f});
+    ExpectFloatProperty(doc, "sheenRoughness", 0.0f);
+}
+
+// glTF tints the transmitted light with the base color; the engine's glass tints it with
+// transmissionColor. The volume's thickness is the thick path's length.
+TEST(GltfImport, TransmissionAndVolumeImportAsThickGlass)
+{
+    const MaterialDocument doc = ImportOnlyDocument(R"({
+        "pbrMetallicRoughness": {"baseColorFactor": [0.9, 0.8, 0.7, 1.0]},
+        "extensions": {"KHR_materials_transmission": {"transmissionFactor": 0.8},
+                       "KHR_materials_volume": {"thicknessFactor": 0.5, "attenuationColor": [0.5, 0.6, 0.7],
+                                                "attenuationDistance": 2.0}}})");
+    EXPECT_EQ(BoolProperty(doc, "enableTransmission"), std::optional<bool>(true));
+    ExpectFloatProperty(doc, "transmissionWeight", 0.8f);
+    ExpectVectorProperty(doc, "transmissionColor", {0.9f, 0.8f, 0.7f});
+    EXPECT_EQ(BoolProperty(doc, "enableTransmissionThick"), std::optional<bool>(true));
+    ExpectFloatProperty(doc, "refractionDistance", 0.5f);
+    ExpectVectorProperty(doc, "attenuationColor", {0.5f, 0.6f, 0.7f});
+    ExpectFloatProperty(doc, "attenuationDistance", 2.0f);
+}
+
+// Without a volume the glass is thin-walled; an attenuation distance the file leaves out is
+// infinite, which the engine writes as 0 (no absorption).
+TEST(GltfImport, TransmissionWithoutAVolumeIsThinAndAVolumeWithoutADistanceAbsorbsNothing)
+{
+    const MaterialDocument thin = ImportOnlyDocument(
+        R"({"extensions": {"KHR_materials_transmission": {"transmissionFactor": 1.0}}})");
+    EXPECT_EQ(BoolProperty(thin, "enableTransmission"), std::optional<bool>(true));
+    EXPECT_EQ(BoolProperty(thin, "enableTransmissionThick"), std::optional<bool>(false));
+
+    const MaterialDocument thick = ImportOnlyDocument(
+        R"({"extensions": {"KHR_materials_transmission": {"transmissionFactor": 1.0},
+                           "KHR_materials_volume": {"thicknessFactor": 1.5}}})");
+    EXPECT_EQ(BoolProperty(thick, "enableTransmissionThick"), std::optional<bool>(true));
+    ExpectFloatProperty(thick, "attenuationDistance", 0.0f);
+    ExpectVectorProperty(thick, "attenuationColor", {1.0f, 1.0f, 1.0f});
+}
+
+TEST(GltfImport, IorImportsAsTheSpecularIor)
+{
+    const MaterialDocument doc = ImportOnlyDocument(R"({"extensions": {"KHR_materials_ior": {"ior": 1.33}}})");
+    ExpectFloatProperty(doc, "specularIor", 1.33f);
+}
+
+// KHR_materials_ior 0 is an infinite index: the dielectric F0 is the specular color, not 0.
+TEST(GltfImport, IorZeroImportsAsAMirrorFresnel)
+{
+    const MaterialDocument doc = ImportOnlyDocument(R"({"extensions": {"KHR_materials_ior": {"ior": 0}}})");
+    const std::optional<float> ior = FloatProperty(doc, "specularIor");
+    ASSERT_TRUE(ior.has_value());
+    // As GE_DielectricF0Scalar reads it: an index under 1 is taken as 1.
+    const float shaded = std::max(*ior, 1.0f);
+    const float reflectance = (shaded - 1.0f) / (shaded + 1.0f);
+    EXPECT_GT(reflectance * reflectance, 0.999f) << *ior;
+}
+
+// An imported material with a lobe gives the export a set that the cook makes programs for; one without
+// a lobe draws with the stand-in of its alpha mode.
+TEST(GltfImport, AnImportedSheenMaterialGivesTheCookASet)
+{
+    const std::vector<MaterialDocument> documents = {
+        ImportOnlyDocument(R"({"extensions": {"KHR_materials_sheen": {"sheenColorFactor": [1, 1, 1]}}})"),
+        ImportOnlyDocument(R"({"name": "Plain"})")};
+    EXPECT_EQ(ImportedMeshMaterialName(documents[1]), ImportedMeshMaterialName(documents[1].alphaMode));
+    const std::filesystem::path folder = std::filesystem::temp_directory_path() /
+                                         ("gltf_material_sets_" + std::string(GUID::Generate().ToString().c_str()));
+    std::string error;
+    ASSERT_EQ(WriteImportedMaterialTargets(folder, documents, error), folder) << error;
+    std::vector<std::string> names;
+    for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(folder))
+        names.push_back(PathToUtf8(entry.path().filename()));
+    std::error_code removeError;
+    std::filesystem::remove_all(folder, removeError);
+    EXPECT_EQ(names, std::vector<std::string>{ImportedMeshMaterialName(documents[0]) + ".material"});
+}
+
+TEST(GltfImport, SpecularImportsAsTheSpecularWeightAndColor)
+{
+    const MaterialDocument doc = ImportOnlyDocument(
+        R"({"extensions": {"KHR_materials_specular": {"specularFactor": 0.5, "specularColorFactor": [1.0, 0.5, 0.25]}}})");
+    ExpectFloatProperty(doc, "specularWeight", 0.5f);
+    ExpectVectorProperty(doc, "specularColor", {1.0f, 0.5f, 0.25f});
+}
+
+TEST(GltfImport, AnisotropyImportsItsStrengthAndRotation)
+{
+    const MaterialDocument doc = ImportOnlyDocument(
+        R"({"extensions": {"KHR_materials_anisotropy": {"anisotropyStrength": 0.6, "anisotropyRotation": 0.5}}})");
+    EXPECT_EQ(BoolProperty(doc, "enableAnisotropy"), std::optional<bool>(true));
+    ExpectFloatProperty(doc, "anisotropy", 0.6f);
+    ExpectFloatProperty(doc, "anisotropyRotation", 0.5f);
+}
+
+// Without a thickness texture glTF's film is iridescenceThicknessMaximum thick.
+TEST(GltfImport, IridescenceImportsAsTheThinFilm)
+{
+    const MaterialDocument doc = ImportOnlyDocument(R"({"extensions": {"KHR_materials_iridescence":
+        {"iridescenceFactor": 0.9, "iridescenceIor": 1.4, "iridescenceThicknessMaximum": 500.0}}})");
+    EXPECT_EQ(BoolProperty(doc, "enableIridescence"), std::optional<bool>(true));
+    ExpectFloatProperty(doc, "thinFilmWeight", 0.9f);
+    ExpectFloatProperty(doc, "thinFilmIor", 1.4f);
+    ExpectFloatProperty(doc, "thinFilmThickness", 500.0f);
+
+    const MaterialDocument defaults =
+        ImportOnlyDocument(R"({"extensions": {"KHR_materials_iridescence": {"iridescenceFactor": 1.0}}})");
+    ExpectFloatProperty(defaults, "thinFilmIor", 1.3f);
+    ExpectFloatProperty(defaults, "thinFilmThickness", 400.0f);
+}
+
+TEST(GltfImport, ClearcoatNormalTextureImportsAsTheCoatNormalMap)
+{
+    const MaterialDocument doc = ImportOnlyDocument(R"({"extensions": {"KHR_materials_clearcoat":
+        {"clearcoatFactor": 1.0, "clearcoatNormalTexture": {"index": 0}}}})");
+    EXPECT_EQ(BoolProperty(doc, "enableCoatNormal"), std::optional<bool>(true));
+    const auto map = doc.textures.find("coatNormalMap");
+    ASSERT_NE(map, doc.textures.end());
+    EXPECT_EQ(map->second, "__embedded:0");
+}
+
+// The textures of read extensions that have no slot in the engine's material are named in one line for the
+// model, with their materials.
+TEST(GltfImport, AnExtensionTextureWithoutASlotIsReported)
+{
+    ModelAsset asset(GUID::Generate(), "sheen_texture.gltf");
+    std::vector<std::string> lines;
+    {
+        TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Info);
+        Logger::Log::Info("GltfImportTests sink is live");
+        ASSERT_TRUE(ModelAssetFbxTestAccess::LoadGltf(
+            asset,
+            Bytes(TriangleWithMaterial(R"({"name": "Velvet", "extensions": {"KHR_materials_sheen":
+                {"sheenColorFactor": [1, 1, 1], "sheenColorTexture": {"index": 0}}}},
+                {"name": "Satin", "extensions": {"KHR_materials_sheen": {"sheenColorTexture": {"index": 0}}}})")),
+            FbxLoaderOptions{}));
+        Logger::Log::Flush();
+    }
+    ASSERT_EQ(TestLog::CountLinesContaining(lines, "sink is live"), 1u);
+    ASSERT_EQ(TestLog::CountLinesContaining(lines, "sheenColorTexture"), 1u);
+    const std::string line = TestLog::FirstLineContaining(lines, "sheenColorTexture");
+    EXPECT_NE(line.find("Velvet"), std::string::npos) << line;
+    EXPECT_NE(line.find("Satin"), std::string::npos) << line;
+}
+
+// A file that requires the read material extensions loads.
+TEST(GltfImport, RequiredMaterialExtensionsLoad)
+{
+    const std::string json = ReplacePlaceholder(
+        TriangleWithMaterial(R"({"extensions": {"KHR_materials_clearcoat": {"clearcoatFactor": 1.0}}})"),
+        R"("extensionsUsed": ["KHR_materials_emissive_strength"],)",
+        std::string(R"("extensionsUsed": [)") + std::string(kReadMaterialExtensions) +
+            R"(], "extensionsRequired": [)" + std::string(kReadMaterialExtensions) + "],");
+    ModelAsset asset(GUID::Generate(), "requires_material_extensions.gltf");
+    EXPECT_TRUE(ModelAssetFbxTestAccess::LoadGltf(asset, Bytes(json), FbxLoaderOptions{}));
+}
+
+// The derived record keeps every extension, so the shader warm-up that reads it compiles the
+// variants the imported material uses.
+TEST(GltfImport, TheDerivedMaterialRecordKeepsTheExtensions)
+{
+    const ImportedMaterialData material = ImportOnlyMaterial(R"({"extensions": {
+        "KHR_materials_clearcoat": {"clearcoatFactor": 0.5, "clearcoatNormalTexture": {"index": 0}},
+        "KHR_materials_sheen": {"sheenColorFactor": [0.1, 0.2, 0.3]},
+        "KHR_materials_transmission": {"transmissionFactor": 0.4},
+        "KHR_materials_volume": {"thicknessFactor": 0.2},
+        "KHR_materials_ior": {"ior": 1.2},
+        "KHR_materials_specular": {"specularFactor": 0.7},
+        "KHR_materials_anisotropy": {"anisotropyStrength": 0.3},
+        "KHR_materials_iridescence": {"iridescenceFactor": 0.6}}})");
+    const std::filesystem::path file = std::filesystem::temp_directory_path() /
+                                       ("gltf_material_record_" + std::string(GUID::Generate().ToString().c_str()) + ".json");
+    ASSERT_EQ(WriteImportedMaterialCache(file, {material}), ImportedMaterialCacheWrite::Written);
+    const std::optional<Vector<ImportedMaterialData>> read = ReadImportedMaterialCache(file);
+    std::error_code removeError;
+    std::filesystem::remove(file, removeError);
+    ASSERT_TRUE(read.has_value());
+    ASSERT_EQ(read->size(), 1u);
+    const auto convert = [](const ImportedMaterialData& data) {
+        return SerializeMaterialDocument(Engine::Renderer::ModelMaterialBridge::Convert(GUID::Null(), 0, data).document)
+            .dump(2);
+    };
+    EXPECT_EQ(convert((*read)[0]), convert(material));
+}
+
+namespace
+{
+// A version 4 derived material record of one material, "Old", with `extensions` after its last key.
+std::optional<Vector<ImportedMaterialData>> ReadDerivedRecord(const std::string& extensions)
+{
+    const std::string transform = "[1, 1, 0, 0, 1, 1, 0, 0]";
+    const std::string record = R"({"version": 4, "materials": [{"name": "Old", "diffuseTexture": "",
+        "normalTexture": "", "specularTexture": "", "emissiveTexture": "", "occlusionTexture": "",
+        "roughnessTexture": "", "metallicTexture": "", "diffuseTextureTransform": )" + transform +
+        R"(, "normalTextureTransform": )" + transform + R"(, "specularTextureTransform": )" + transform +
+        R"(, "emissiveTextureTransform": )" + transform + R"(, "occlusionTextureTransform": )" + transform +
+        R"(, "roughnessTextureTransform": )" + transform + R"(, "metallicTextureTransform": )" + transform +
+        R"(, "diffuseColor": [1, 0, 0, 1], "specularColor": [1, 1, 1], "emissiveColor": [0, 0, 0],
+        "shininess": 0, "metallic": 0, "roughness": 0.5, "doubleSided": false, "alphaMode": 0,
+        "alphaCutoff": 0.5, "alphaModeInferred": false, "ignoresVertexColor": false)" + extensions + "}]}";
+    const std::filesystem::path file = std::filesystem::temp_directory_path() /
+                                       ("gltf_old_record_" + std::string(GUID::Generate().ToString().c_str()) + ".json");
+    {
+        std::ofstream out(file, std::ios::binary);
+        out << record;
+    }
+    std::optional<Vector<ImportedMaterialData>> read = ReadImportedMaterialCache(file);
+    std::error_code removeError;
+    std::filesystem::remove(file, removeError);
+    return read;
+}
+
+void ExpectColor(const Mathematics::Vector3& actual, const Mathematics::Vector3& expected)
+{
+    EXPECT_FLOAT_EQ(actual.x, expected.x);
+    EXPECT_FLOAT_EQ(actual.y, expected.y);
+    EXPECT_FLOAT_EQ(actual.z, expected.z);
+}
+} // namespace
+
+// A record written before the extensions were kept has no "extensions" key and still reads.
+TEST(GltfImport, ADerivedMaterialRecordWithoutExtensionsReads)
+{
+    const std::optional<Vector<ImportedMaterialData>> read = ReadDerivedRecord("");
+    ASSERT_TRUE(read.has_value());
+    ASSERT_EQ(read->size(), 1u);
+    EXPECT_EQ(std::string((*read)[0].Name.c_str()), "Old");
+    EXPECT_FALSE((*read)[0].ClearCoat.has_value());
+    EXPECT_FALSE((*read)[0].Volume.has_value());
+    EXPECT_TRUE((*read)[0].CoatNormalTexture.empty());
+}
+
+// The record names each extension value; a value it does not hold takes the specification's default.
+TEST(GltfImport, ADerivedMaterialRecordReadsNamedExtensionValues)
+{
+    const std::optional<Vector<ImportedMaterialData>> read = ReadDerivedRecord(R"(, "extensions": {
+        "volume": {"thickness": 0.2}, "sheen": {"roughness": 0.4}, "iridescence": {"factor": 0.6},
+        "specular": {"color": [1, 0.5, 0.25]}})");
+    ASSERT_TRUE(read.has_value());
+    ASSERT_EQ(read->size(), 1u);
+    const ImportedMaterialData& material = (*read)[0];
+    ASSERT_TRUE(material.Volume && material.Sheen && material.Iridescence && material.Specular);
+    EXPECT_FLOAT_EQ(material.Volume->Thickness, 0.2f);
+    ExpectColor(material.Volume->AttenuationColor, {1.0f, 1.0f, 1.0f});
+    EXPECT_TRUE(std::isinf(material.Volume->AttenuationDistance));
+    EXPECT_FLOAT_EQ(material.Sheen->Roughness, 0.4f);
+    ExpectColor(material.Sheen->Color, {0.0f, 0.0f, 0.0f});
+    EXPECT_FLOAT_EQ(material.Iridescence->Factor, 0.6f);
+    EXPECT_FLOAT_EQ(material.Iridescence->Ior, 1.3f);
+    EXPECT_FLOAT_EQ(material.Iridescence->ThicknessMax, 400.0f);
+    EXPECT_FLOAT_EQ(material.Specular->Factor, 1.0f);
+    ExpectColor(material.Specular->Color, {1.0f, 0.5f, 0.25f});
+    EXPECT_FALSE(material.ClearCoat.has_value());
+}
+
+namespace
+{
+constexpr std::array<float, 8> kIdentityUvTransform = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+
+// The document the bridge derives from `material`.
+MaterialDocument DerivedDocument(const ImportedMaterialData& material)
+{
+    return Engine::Renderer::ModelMaterialBridge::Convert(GUID::Null(), 0, material).document;
+}
+
+void ExpectUvTransform(const std::array<float, 8>& actual, const std::array<float, 8>& expected)
+{
+    for (size_t i = 0; i < expected.size(); ++i)
+        EXPECT_NEAR(actual[i], expected[i], 1e-6f) << "element " << i;
+}
+
+// The transform of `texture` in `doc`; identity when the document carries none.
+std::array<float, 8> DocumentUvTransform(const MaterialDocument& doc, const std::string& texture)
+{
+    const auto it = doc.textureTransforms.find(texture);
+    return it == doc.textureTransforms.end() ? kIdentityUvTransform : it->second;
+}
+} // namespace
+
+// A brick wall tiled 8 times on every map: each slot of the material holds the tiling, and the
+// derived material carries it on each of its textures.
+TEST(GltfImport, ATextureTransformOnEverySlotImportsOnEachSlot)
+{
+    const std::string tiled = R"("extensions": {"KHR_texture_transform": {"scale": [8, 8]}})";
+    const ImportedMaterialData material = ImportOnlyMaterial(
+        R"({"name": "Bricks", "pbrMetallicRoughness": {"baseColorTexture": {"index": 0, )" + tiled +
+        R"(}, "metallicRoughnessTexture": {"index": 0, )" + tiled + R"(}}, "normalTexture": {"index": 0, )" + tiled +
+        R"(}, "emissiveTexture": {"index": 0, )" + tiled + R"(}, "occlusionTexture": {"index": 0, )" + tiled + "}}");
+    const std::array<float, 8> scale8 = {8.0f, 0.0f, 0.0f, 0.0f, 0.0f, 8.0f, 0.0f, 0.0f};
+    EXPECT_EQ(material.DiffuseTextureTransform, scale8);
+    EXPECT_EQ(material.NormalTextureTransform, scale8);
+    EXPECT_EQ(material.SpecularTextureTransform, scale8);
+    EXPECT_EQ(material.EmissiveTextureTransform, scale8);
+    EXPECT_EQ(material.OcclusionTextureTransform, scale8);
+    const MaterialDocument doc = DerivedDocument(material);
+    for (const char* texture : {"albedoMap", "normalMap", "metallicRoughnessMap", "emissiveMap", "aoMap"})
+        EXPECT_EQ(DocumentUvTransform(doc, texture), scale8) << texture;
+}
+
+// Each slot keeps its own transform; an offset alone leaves the scale at 1.
+TEST(GltfImport, DifferentTextureTransformsImportPerSlot)
+{
+    const ImportedMaterialData material = ImportOnlyMaterial(R"({"name": "Mixed",
+        "pbrMetallicRoughness": {"baseColorTexture": {"index": 0,
+            "extensions": {"KHR_texture_transform": {"scale": [2, 2], "offset": [0.5, 0]}}}},
+        "normalTexture": {"index": 0, "extensions": {"KHR_texture_transform": {"scale": [4, 4]}}},
+        "occlusionTexture": {"index": 0, "extensions": {"KHR_texture_transform": {"offset": [0.25, 0.75]}}}})");
+    EXPECT_EQ(material.DiffuseTextureTransform, (std::array<float, 8>{2.0f, 0.0f, 0.5f, 0.0f, 0.0f, 2.0f, 0.0f, 0.0f}));
+    EXPECT_EQ(material.NormalTextureTransform, (std::array<float, 8>{4.0f, 0.0f, 0.0f, 0.0f, 0.0f, 4.0f, 0.0f, 0.0f}));
+    EXPECT_EQ(material.OcclusionTextureTransform,
+              (std::array<float, 8>{1.0f, 0.0f, 0.25f, 0.0f, 0.0f, 1.0f, 0.75f, 0.0f}));
+    EXPECT_EQ(material.SpecularTextureTransform, kIdentityUvTransform);
+    EXPECT_EQ(material.EmissiveTextureTransform, kIdentityUvTransform);
+}
+
+// glTF composes offset * rotation * scale with the UV origin at the top left: a quarter turn with
+// scale (2, 3) gives u' = 3 v + 0.25 and v' = -2 u + 0.5.
+TEST(GltfImport, ARotatedTextureTransformImportsAsItsMatrix)
+{
+    const ImportedMaterialData material = ImportOnlyMaterial(R"({"name": "Turned",
+        "pbrMetallicRoughness": {"baseColorTexture": {"index": 0, "extensions": {"KHR_texture_transform":
+            {"rotation": 1.5707963, "scale": [2, 3], "offset": [0.25, 0.5]}}}}})");
+    ExpectUvTransform(material.DiffuseTextureTransform, {0.0f, 3.0f, 0.25f, 0.0f, -2.0f, 0.0f, 0.5f, 0.0f});
+    ExpectUvTransform(DocumentUvTransform(DerivedDocument(material), "albedoMap"),
+                      {0.0f, 3.0f, 0.25f, 0.0f, -2.0f, 0.0f, 0.5f, 0.0f});
+}
+
+// An alpha-tested leaf in one cell of an atlas. The depth prepass and the shadow cascades cut it out
+// with the albedo's opacity sampled through the albedo slot's rows (standard_pbr.glsl), so the cell
+// must reach the derived material on albedoMap together with the Mask mode.
+TEST(GltfImport, AnAlphaTestedLeafInAnAtlasCellCarriesTheCellToItsAlbedo)
+{
+    const ImportedMaterialData material = ImportOnlyMaterial(R"({"name": "Leaf", "alphaMode": "MASK",
+        "pbrMetallicRoughness": {"baseColorTexture": {"index": 0, "extensions": {"KHR_texture_transform":
+            {"scale": [0.25, 0.25], "offset": [0.5, 0.25]}}}}})");
+    const std::array<float, 8> cell = {0.25f, 0.0f, 0.5f, 0.0f, 0.0f, 0.25f, 0.25f, 0.0f};
+    EXPECT_EQ(material.DiffuseTextureTransform, cell);
+    const MaterialDocument doc = DerivedDocument(material);
+    EXPECT_EQ(doc.alphaMode, MaterialAlphaMode::Mask);
+    EXPECT_EQ(DocumentUvTransform(doc, "albedoMap"), cell);
+}
+
+// A material without the extension imports every transform as the identity, absent slots included,
+// and derives a document without a transform.
+TEST(GltfImport, AMaterialWithoutTheTextureTransformImportsIdentityTransforms)
+{
+    const ImportedMaterialData material = ImportOnlyMaterial(
+        R"({"name": "Plain", "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}},
+            "extensions": {"KHR_materials_clearcoat": {"clearcoatFactor": 1, "clearcoatNormalTexture": {"index": 0}}}})");
+    for (const std::array<float, 8>* transform :
+         {&material.DiffuseTextureTransform, &material.NormalTextureTransform, &material.SpecularTextureTransform,
+          &material.EmissiveTextureTransform, &material.OcclusionTextureTransform, &material.RoughnessTextureTransform,
+          &material.MetallicTextureTransform, &material.CoatNormalTextureTransform})
+        EXPECT_EQ(std::memcmp(transform->data(), kIdentityUvTransform.data(), sizeof(kIdentityUvTransform)), 0);
+    EXPECT_TRUE(DerivedDocument(material).textureTransforms.empty());
+}
+
+// The clear coat normal map keeps its tiling through the derived material record.
+TEST(GltfImport, AClearCoatNormalTransformImportsAndTheRecordKeepsIt)
+{
+    const ImportedMaterialData material = ImportOnlyMaterial(R"({"name": "Paint", "extensions": {
+        "KHR_materials_clearcoat": {"clearcoatFactor": 1, "clearcoatNormalTexture": {"index": 0,
+            "extensions": {"KHR_texture_transform": {"scale": [3, 3]}}}}}})");
+    const std::array<float, 8> scale3 = {3.0f, 0.0f, 0.0f, 0.0f, 0.0f, 3.0f, 0.0f, 0.0f};
+    EXPECT_EQ(material.CoatNormalTextureTransform, scale3);
+    EXPECT_EQ(DocumentUvTransform(DerivedDocument(material), "coatNormalMap"), scale3);
+
+    const std::filesystem::path file = std::filesystem::temp_directory_path() /
+                                       ("gltf_coat_transform_" + std::string(GUID::Generate().ToString().c_str()) + ".json");
+    ASSERT_EQ(WriteImportedMaterialCache(file, {material}), ImportedMaterialCacheWrite::Written);
+    const std::optional<Vector<ImportedMaterialData>> read = ReadImportedMaterialCache(file);
+    std::error_code removeError;
+    std::filesystem::remove(file, removeError);
+    ASSERT_TRUE(read.has_value());
+    ASSERT_EQ(read->size(), 1u);
+    EXPECT_EQ((*read)[0].CoatNormalTextureTransform, scale3);
+}
+
+// A file that requires KHR_texture_transform loads, and the import does not list it as ignored.
+TEST(GltfImport, RequiredTextureTransformLoadsAndIsNotListedAsIgnored)
+{
+    const std::string json = ReplacePlaceholder(
+        TriangleWithMaterial(R"({"pbrMetallicRoughness": {"baseColorTexture": {"index": 0,
+            "extensions": {"KHR_texture_transform": {"scale": [2, 2]}}}}})"),
+        R"("extensionsUsed": ["KHR_materials_emissive_strength"])",
+        R"("extensionsUsed": ["KHR_texture_transform"], "extensionsRequired": ["KHR_texture_transform"])");
+    ModelAsset asset(GUID::Generate(), "required_texture_transform.gltf");
+    std::vector<std::string> lines;
+    bool loaded = false;
+    {
+        TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Info);
+        Logger::Log::Info("GltfImportTests sink is live");
+        loaded = ModelAssetFbxTestAccess::LoadGltf(asset, Bytes(json), FbxLoaderOptions{});
+        Logger::Log::Flush();
+    }
+    ASSERT_EQ(TestLog::CountLinesContaining(lines, "sink is live"), 1u);
+    EXPECT_TRUE(loaded);
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "KHR_texture_transform"), 0u);
+}
+
+// A texture on another UV set, with a transform's texCoord or the view's own, is sampled on TEXCOORD_0,
+// the only set the loader reads; one warning for the model names each material and texture.
+TEST(GltfImport, ATextureOnAnotherUvSetIsReportedOnce)
+{
+    ModelAsset asset(GUID::Generate(), "uv_set_transform.gltf");
+    std::vector<std::string> lines;
+    {
+        TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Info);
+        Logger::Log::Info("GltfImportTests sink is live");
+        ASSERT_TRUE(ModelAssetFbxTestAccess::LoadGltf(
+            asset,
+            Bytes(TriangleWithMaterial(R"({"name": "Decal", "pbrMetallicRoughness": {"baseColorTexture": {"index": 0,
+                "extensions": {"KHR_texture_transform": {"scale": [2, 2], "texCoord": 1}}}}},
+                {"name": "Trim", "normalTexture": {"index": 0, "texCoord": 1,
+                "extensions": {"KHR_texture_transform": {"offset": [0.5, 0]}}}},
+                {"name": "Baked", "occlusionTexture": {"index": 0, "texCoord": 1}})")),
+            FbxLoaderOptions{}));
+        Logger::Log::Flush();
+    }
+    ASSERT_EQ(TestLog::CountLinesContaining(lines, "sink is live"), 1u);
+    ASSERT_EQ(TestLog::CountLinesContaining(lines, "UV set this engine does not read"), 1u);
+    const std::string line = TestLog::FirstLineContaining(lines, "UV set this engine does not read");
+    EXPECT_NE(line.find("uv_set_transform.gltf"), std::string::npos) << line;
+    EXPECT_NE(line.find("'Decal' (baseColorTexture (TEXCOORD_1))"), std::string::npos) << line;
+    EXPECT_NE(line.find("'Trim' (normalTexture (TEXCOORD_1))"), std::string::npos) << line;
+    EXPECT_NE(line.find("'Baked' (occlusionTexture (TEXCOORD_1))"), std::string::npos) << line;
+    ASSERT_EQ(asset.GetMaterials().size(), 3u);
+    EXPECT_EQ(asset.GetMaterials()[0].DiffuseTextureTransform[0], 2.0f);
+}
+
+// A material without an extension converts to a document with no property an extension writes,
+// and keeps the bytes it had before the extensions were read (each fixture's hash is recorded in
+// the result file for a comparison across builds).
+TEST(GltfImport, MaterialsWithoutExtensionsWriteNoExtensionProperty)
+{
+    const std::filesystem::path fixtures = GameEngine::TestPaths::StagedRoot() / "Engine/Tests/Fixtures";
+    const std::array<std::filesystem::path, 6> files = {
+        fixtures / "authored_lod_cube.gltf",       fixtures / "lantern_body_tangents.gltf",
+        fixtures / "msft_lod_cube.gltf",           fixtures / "msft_lod_cube_dualtag.gltf",
+        fixtures / "msft_lod_cube_nocoverage.gltf", fixtures / "HandleFrameBench/Assets/Models/Fox/Fox.glb",
+    };
+    size_t documents = 0;
+    for (const std::filesystem::path& file : files)
+    {
+        std::ifstream input(file, std::ios::binary);
+        ASSERT_TRUE(input.is_open()) << file;
+        const std::string bytes((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+        ModelAsset asset(GUID::Generate(), file.filename());
+        ASSERT_TRUE(ModelAssetFbxTestAccess::LoadGltf(asset, Bytes(bytes), FbxLoaderOptions{})) << file;
+        std::string serialized;
+        for (uint32_t i = 0; i < asset.GetMaterials().size(); ++i)
+        {
+            const MaterialDocument doc = Engine::Renderer::ModelMaterialBridge::Convert(
+                GUID::Null(), i, asset.GetMaterials()[i]).document;
+            for (const std::string_view name : kExtensionProperties)
+                EXPECT_FALSE(doc.properties.contains(std::string(name))) << file << " " << name;
+            serialized += SerializeMaterialDocument(doc).dump(2);
+            ++documents;
+        }
+        ::testing::Test::RecordProperty(file.filename().string(), std::to_string(Hashing::Fnv1a64(serialized)));
+    }
+    EXPECT_GT(documents, 0u);
+}
+
+namespace
+{
+
+// The FBX form of MorphWeightClip.gltf, in centimeters: the quad "Blob" with the blend channel "Bulge" (its two top
+// vertices move 50 cm along +Y), keyed 0, 100, 0 percent at 0, 0.5 and 1 s.
+constexpr std::string_view kPulseFbx = R"(; FBX 7.5.0 project file
+FBXHeaderExtension:  {
+	FBXHeaderVersion: 1003
+	FBXVersion: 7500
+}
+Objects:  {
+	Geometry: 4000, "Geometry::BlobQuad", "Mesh" {
+		Vertices: *12 { a: -50,0,0,50,0,0,50,100,0,-50,100,0 }
+		PolygonVertexIndex: *4 { a: 0,1,2,-4 }
+		GeometryVersion: 124
+	}
+	Model: 4001, "Model::Blob", "Mesh" {
+		Version: 232
+	}
+	Geometry: 4002, "Geometry::Bulge", "Shape" {
+		Version: 100
+		Indexes: *2 { a: 2,3 }
+		Vertices: *6 { a: 0,50,0,0,50,0 }
+	}
+	Deformer: 4003, "Deformer::Morpher", "BlendShape" {
+		Version: 100
+	}
+	Deformer: 4004, "SubDeformer::Bulge", "BlendShapeChannel" {
+		Version: 100
+		DeformPercent: 0
+		FullWeights: *1 { a: 100 }
+		Properties70:  {
+			P: "DeformPercent", "Number", "", "A",0
+		}
+	}
+	AnimationStack: 3100, "AnimStack::Pulse", "" {
+		Properties70:  {
+			P: "LocalStop", "KTime", "Time", "",46186158000
+			P: "ReferenceStop", "KTime", "Time", "",46186158000
+		}
+	}
+	AnimationLayer: 3101, "AnimLayer::Pulse", "" {
+	}
+	AnimationCurveNode: 3108, "AnimCurveNode::DeformPercent", "" {
+		Properties70:  {
+			P: "d|DeformPercent", "Number", "", "A",0
+		}
+	}
+	AnimationCurve: 3109, "AnimCurve::", "" {
+		Default: 0
+		KeyVer: 4000
+		KeyTime: *3 { a: 0,23093079000,46186158000 }
+		KeyValueFloat: *3 { a: 0,100,0 }
+		KeyAttrFlags: *1 { a: 24840 }
+		KeyAttrDataFloat: *4 { a: 0,0,0,0 }
+		KeyAttrRefCount: *1 { a: 3 }
+	}
+}
+Connections:  {
+	C: "OO",4001,0
+	C: "OO",4000,4001
+	C: "OO",4003,4000
+	C: "OO",4004,4003
+	C: "OO",4002,4004
+	C: "OO",3101,3100
+	C: "OO",3108,3101
+	C: "OP",3108,4004, "DeformPercent"
+	C: "OP",3109,3108, "d|DeformPercent"
+}
+)";
+
+// The channel of `clip` that drives target `targetName` of the first mesh of `model`, bound as AnimationSystem binds
+// it; null if none.
+const AnimChannel* MorphChannelOf(const AnimationClip& clip, const ModelAsset& model, std::string_view targetName)
+{
+    const Mesh& mesh = model.GetMesh(0);
+    for (const auto& target : Engine::Renderer::BindClipMorphTargets(model, 0, clip).Targets)
+    {
+        if (mesh.MorphTargets[target.Weight].Name == targetName)
+            return &clip.GetChannels()[target.Channel];
+    }
+    return nullptr;
+}
+
+} // namespace
+
+// The same face clip authored as glTF and as FBX gives the model's target the same weights at every time.
+TEST(GltfImport, AWeightsClipPlaysAsTheSameBlendClipFromAnFbxFile)
+{
+    const Vector<uint8> gltfBytes = Bytes(ReadAuthoredClipModel("MorphWeightClip.gltf"));
+    ModelAsset gltfModel(GUID::Generate(), "MorphWeightClip.gltf");
+    ASSERT_TRUE(ModelAssetFbxTestAccess::LoadGltf(gltfModel, gltfBytes, FbxLoaderOptions{}));
+    AnimationClip gltfClip(GUID::Generate(), "MorphWeightClip.gltf");
+    ASSERT_TRUE(gltfClip.LoadFromData(gltfBytes));
+
+    const Vector<uint8> fbxBytes = Bytes(kPulseFbx);
+    ModelAsset fbxModel(GUID::Generate(), "pulse.fbx");
+    ASSERT_TRUE(ModelAssetFbxTestAccess::Load(fbxModel, fbxBytes, FbxLoaderOptions{}));
+    AnimationClip fbxClip(GUID::Generate(), "pulse.fbx");
+    ASSERT_TRUE(fbxClip.LoadFromData(fbxBytes));
+
+    ASSERT_EQ(gltfModel.GetMeshCount(), 1u);
+    ASSERT_EQ(fbxModel.GetMeshCount(), 1u);
+    const AnimChannel* fromGltf = MorphChannelOf(gltfClip, gltfModel, "Bulge");
+    const AnimChannel* fromFbx = MorphChannelOf(fbxClip, fbxModel, "Bulge");
+    ASSERT_NE(fromGltf, nullptr);
+    ASSERT_NE(fromFbx, nullptr);
+    for (const float time : {0.0f, 0.25f, 0.5f, 0.75f, 1.0f})
+    {
+        EXPECT_NEAR(Engine::Renderer::SampleMorphWeight(*fromGltf, time),
+                    Engine::Renderer::SampleMorphWeight(*fromFbx, time), 1.0e-4f)
+            << "at " << time << " s";
+    }
+}
+
+namespace
+{
+
+// A mesh named `name` of one primitive over accessor `accessor`: 0 holds one triangle, 1 two.
+std::string LodSceneMesh(std::string_view name, int accessor)
+{
+    return R"({"name": ")" + std::string(name) + R"(", "primitives": [{"attributes": {"POSITION": )" +
+           std::to_string(accessor) + "}}]}";
+}
+
+// A node that draws mesh `mesh` and, when `lowerNodes` is not empty, carries MSFT_lod with those ids.
+std::string LodSceneNode(int mesh, std::string_view lowerNodes = {})
+{
+    std::string node = R"({"mesh": )" + std::to_string(mesh);
+    if (!lowerNodes.empty())
+        node += R"(, "extensions": {"MSFT_lod": {"ids": [)" + std::string(lowerNodes) + "]}}";
+    return node + "}";
+}
+
+// A glTF of the root nodes `nodes` over the meshes `meshes`.
+std::string LodScene(const std::vector<std::string>& nodes, const std::vector<std::string>& meshes)
+{
+    std::string sceneNodes;
+    for (size_t index = 0; index < nodes.size(); ++index)
+        sceneNodes += (index > 0 ? "," : "") + std::to_string(index);
+    return R"({
+  "asset": {"version": "2.0"},
+  "extensionsUsed": ["MSFT_lod"],
+  "scene": 0, "scenes": [{"nodes": [)" + sceneNodes + R"(]}],
+  "nodes": [)" + Join(nodes, ", ") + R"(],
+  "meshes": [)" + Join(meshes, ", ") + R"(],
+  "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                 "min": [0, 0, 0], "max": [1, 1, 1]},
+                {"bufferView": 0, "componentType": 5126, "count": 6, "type": "VEC3",
+                 "min": [0, 0, 0], "max": [2, 2, 2]}],
+  "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 72}],
+  "buffers": [{"byteLength": 72, "uri": "data:application/octet-stream;base64,AACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABA"}]
+})";
+}
+
+struct LodSceneLoad
+{
+    Vector<Mesh> Meshes;
+    std::vector<std::string> Lines;
+};
+
+// Loads `json` through the glTF loader, capturing the engine's warnings.
+LodSceneLoad LoadLodScene(std::string_view json)
+{
+    LodSceneLoad result;
+    ModelAsset asset(GUID::Generate(), "lod_scene.gltf");
+    {
+        TestLog::ScopedEngineLogCapture capture(&result.Lines, Logger::LogLevel::Warning);
+        Logger::Log::Warning("GltfImportTests sink is live");
+        EXPECT_TRUE(ModelAssetFbxTestAccess::LoadGltf(asset, Bytes(json), FbxLoaderOptions{}));
+        Logger::Log::Flush();
+    }
+    for (uint32 index = 0; index < asset.GetMeshCount(); ++index)
+        result.Meshes.push_back(asset.GetMesh(index));
+    return result;
+}
+
+// The mesh named `name` that its own node `node` draws, or null.
+const Mesh* LodSceneMeshAt(const LodSceneLoad& load, std::string_view name, int32 node)
+{
+    for (const Mesh& mesh : load.Meshes)
+        if (mesh.Name == name && mesh.SourceNodeIndex == node)
+            return &mesh;
+    return nullptr;
+}
+
+size_t LinesSayingANodeOwnsNoSubmeshes(const LodSceneLoad& load)
+{
+    return static_cast<size_t>(std::count_if(load.Lines.begin(), load.Lines.end(), [](const std::string& line)
+                                             { return line.find("owns no submeshes") != std::string::npos; }));
+}
+
+} // namespace
+
+TEST(GltfImport, TwoTreesThatShareOneBillboardMeshEachTakeItAsTheirLowerLevel)
+{
+    const LodSceneLoad load = LoadLodScene(LodScene(
+        {LodSceneNode(0, "2"), LodSceneNode(1, "3"), LodSceneNode(2), LodSceneNode(2)},
+        {LodSceneMesh("Oak", 0), LodSceneMesh("Pine", 0), LodSceneMesh("Card", 0)}));
+
+    ASSERT_EQ(load.Meshes.size(), 2u);
+    for (const char* tree : {"Oak", "Pine"})
+    {
+        const Mesh* mesh = LodSceneMeshAt(load, tree, tree[0] == 'O' ? 0 : 1);
+        ASSERT_NE(mesh, nullptr) << tree;
+        EXPECT_TRUE(mesh->HasAuthoredLODs()) << tree;
+        ASSERT_EQ(mesh->ExtraLODVertices.size(), 1u) << tree;
+        EXPECT_EQ(mesh->ExtraLODVertices[0].size(), 3u) << tree;
+        EXPECT_TRUE(mesh->ExtraPlacements.empty()) << tree;
+    }
+    EXPECT_EQ(LinesSayingANodeOwnsNoSubmeshes(load), 0u);
+}
+
+TEST(GltfImport, ALevelsMeshThatAnotherNodeDrawsPlainlyStaysAtThatNodeOnly)
+{
+    // The plain node comes before the level node, then after it.
+    const LodSceneLoad plainFirst = LoadLodScene(LodScene(
+        {LodSceneNode(1), LodSceneNode(0, "2"), LodSceneNode(1)},
+        {LodSceneMesh("Tree", 0), LodSceneMesh("Rock", 0)}));
+    const LodSceneLoad levelFirst = LoadLodScene(LodScene(
+        {LodSceneNode(0, "1"), LodSceneNode(1), LodSceneNode(1)},
+        {LodSceneMesh("Tree", 0), LodSceneMesh("Rock", 0)}));
+
+    for (const auto& [load, treeNode, rockNode] : {std::tuple{&plainFirst, 1, 0}, std::tuple{&levelFirst, 0, 2}})
+    {
+        ASSERT_EQ(load->Meshes.size(), 2u) << "rock node " << rockNode;
+        const Mesh* tree = LodSceneMeshAt(*load, "Tree", treeNode);
+        ASSERT_NE(tree, nullptr) << "rock node " << rockNode;
+        EXPECT_EQ(tree->ExtraLODVertices.size(), 1u) << "rock node " << rockNode;
+        const Mesh* rock = LodSceneMeshAt(*load, "Rock", rockNode);
+        ASSERT_NE(rock, nullptr) << "rock node " << rockNode;
+        EXPECT_TRUE(rock->ExtraPlacements.empty()) << "rock node " << rockNode;
+        EXPECT_FALSE(rock->Vertices.empty()) << "rock node " << rockNode;
+    }
+}
+
+// A mesh carries one chain, so the second tree takes the levels of the first, says so, and draws none of its own
+// level beside it.
+TEST(GltfImport, ATreePlacedTwiceWithTwoChainsKeepsTheFirstChainAndSaysSo)
+{
+    const LodSceneLoad load = LoadLodScene(LodScene(
+        {LodSceneNode(0, "2"), LodSceneNode(0, "3"), LodSceneNode(1), LodSceneNode(2)},
+        {LodSceneMesh("Tree", 0), LodSceneMesh("Card", 0), LodSceneMesh("WideCard", 1)}));
+
+    ASSERT_EQ(load.Meshes.size(), 1u);
+    const Mesh& tree = load.Meshes[0];
+    EXPECT_EQ(tree.Name, "Tree");
+    EXPECT_EQ(tree.SourceNodeIndex, 0);
+    ASSERT_EQ(tree.ExtraPlacements.size(), 1u);
+    EXPECT_EQ(tree.ExtraPlacements[0].SourceNodeIndex, 1);
+    ASSERT_EQ(tree.ExtraLODVertices.size(), 1u);
+    EXPECT_EQ(TestLog::CountLinesContaining(load.Lines, "the mesh keeps those at both nodes"), 1u);
+}
+
+TEST(GltfImport, ATreePlacedTwiceWithOneBillboardMeshSharesOneChain)
+{
+    const LodSceneLoad load = LoadLodScene(LodScene(
+        {LodSceneNode(0, "2"), LodSceneNode(0, "3"), LodSceneNode(1), LodSceneNode(1)},
+        {LodSceneMesh("Tree", 0), LodSceneMesh("Card", 0)}));
+
+    ASSERT_EQ(load.Meshes.size(), 1u);
+    const Mesh& tree = load.Meshes[0];
+    EXPECT_EQ(tree.SourceNodeIndex, 0);
+    ASSERT_EQ(tree.ExtraPlacements.size(), 1u);
+    EXPECT_EQ(tree.ExtraPlacements[0].SourceNodeIndex, 1);
+    EXPECT_EQ(tree.ExtraLODVertices.size(), 1u);
+    EXPECT_EQ(LinesSayingANodeOwnsNoSubmeshes(load), 0u);
+    EXPECT_EQ(TestLog::CountLinesContaining(load.Lines, "the mesh keeps those at both nodes"), 0u);
+}
+
+TEST(GltfImport, ALevelNodeThatDrawsTheLod0MeshKeepsTheMeshWholeAndStopsDrawingIt)
+{
+    const LodSceneLoad load = LoadLodScene(LodScene({LodSceneNode(0, "1"), LodSceneNode(0)},
+                                                    {LodSceneMesh("Tree", 0)}));
+
+    ASSERT_EQ(load.Meshes.size(), 1u);
+    const Mesh& tree = load.Meshes[0];
+    EXPECT_EQ(tree.SourceNodeIndex, 0);
+    EXPECT_TRUE(tree.ExtraPlacements.empty());
+    EXPECT_FALSE(tree.Vertices.empty());
+    EXPECT_FALSE(tree.HasAuthoredLODs());
+}
+
+TEST(GltfImport, TwoGroupsThatNameEachOtherAsALevelKeepTheFirstChain)
+{
+    const LodSceneLoad load = LoadLodScene(LodScene({LodSceneNode(0, "1"), LodSceneNode(1, "0")},
+                                                    {LodSceneMesh("Tree", 0), LodSceneMesh("Card", 0)}));
+
+    ASSERT_EQ(load.Meshes.size(), 1u);
+    EXPECT_EQ(load.Meshes[0].Name, "Tree");
+    EXPECT_FALSE(load.Meshes[0].Vertices.empty());
+    EXPECT_EQ(load.Meshes[0].ExtraLODVertices.size(), 1u);
+}
+
+TEST(GltfImport, AGroupThatNamesItsOwnNodeAsALevelKeepsItsMeshAtThatNode)
+{
+    const LodSceneLoad load = LoadLodScene(LodScene({LodSceneNode(0, "0")}, {LodSceneMesh("Tree", 0)}));
+
+    ASSERT_EQ(load.Meshes.size(), 1u);
+    EXPECT_EQ(load.Meshes[0].SourceNodeIndex, 0);
+    EXPECT_FALSE(load.Meshes[0].Vertices.empty());
+    EXPECT_FALSE(load.Meshes[0].HasAuthoredLODs());
 }
 
 } // namespace GameEngine

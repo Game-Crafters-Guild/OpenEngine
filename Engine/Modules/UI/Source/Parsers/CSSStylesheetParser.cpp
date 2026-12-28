@@ -197,6 +197,9 @@ static void ApplyPropertyToOverrides(StyleDeclaration& overrides, const StylePro
     case StylePropertyId::BackgroundPosition: overrides.SetById(prop.PropertyId, StyleValue{GetValue<BackgroundPositionValue>(prop)}, impact); break;
     case StylePropertyId::Transform:       overrides.SetById(prop.PropertyId, StyleValue{GetValue<TransformValue>(prop)}, impact); break;
     case StylePropertyId::TransformOrigin: overrides.SetById(prop.PropertyId, StyleValue{GetValue<TransformOriginValue>(prop)}, impact); break;
+    case StylePropertyId::ShapeJoin:       overrides.SetById(prop.PropertyId, StyleValue{GetValue<ShapeJoinValue>(prop)}, impact); break;
+    case StylePropertyId::ShapePart:       overrides.SetById(prop.PropertyId, StyleValue{GetValue<ShapePartValue>(prop)}, impact); break;
+    case StylePropertyId::ShapeGroup:      overrides.SetById(prop.PropertyId, StyleValue{GetValue<ShapeGroupMode>(prop)}, impact); break;
     case StylePropertyId::BackgroundRepeat: overrides.SetById(prop.PropertyId, StyleValue{GetValue<BackgroundRepeat>(prop)}, impact); break;
     case StylePropertyId::BackgroundTint:  overrides.SetById(prop.PropertyId, StyleValue{GetValue<uint32_t>(prop)}, impact); break;
     case StylePropertyId::BackgroundImageSaturation: overrides.SetById(prop.PropertyId, StyleValue{GetValue<float>(prop)}, impact); break;
@@ -929,9 +932,8 @@ static bool ParseStylesLexbor(const std::string& cssText, Stylesheet& outSheet)
 
 bool CSSParser::ParseStylesFromString(const std::string& cssText, Stylesheet& outSheet)
 {
-    // Keep logs quiet by default
-    bool ok = ParseStylesLexbor(cssText, outSheet);
-    return ok;
+    CSSDetail::ForgetRefusals();
+    return ParseStylesLexbor(cssText, outSheet);
 }
 
 // CSS properties this engine has decided not to implement. They are still

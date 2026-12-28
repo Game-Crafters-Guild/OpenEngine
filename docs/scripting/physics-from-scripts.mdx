@@ -1,6 +1,6 @@
 ---
 title: Physics from scripts
-description: Cast a ray, find every body along a ray or in a box, move a body, drive a character controller, and receive contact and trigger events from a C# script, with the thread and hot reload rules.
+description: Cast a ray, find every body along a ray or in a box, move a body, drive a character controller and move it to a place, and receive contact and trigger events from a C# script, with the thread and hot reload rules.
 sidebar:
   order: 12
 ---
@@ -123,8 +123,10 @@ The view is a value. A call on it goes to the engine at once, and the view keeps
 
 | Call | What it does |
 |---|---|
-| `SetDesiredVelocity(v)`, `GetDesiredVelocity()` | The velocity the entity's `CharacterController` moves at. X and Z replace the motion every physics step. A Y above 0 is a jump at that speed. |
+| `SetDesiredVelocity(v)`, `GetDesiredVelocity()` | The velocity the entity's `CharacterController` moves at, relative to the ground under it. X and Z replace the motion every physics step. A Y above 0 is a jump at that speed. |
+| `GetGroundVelocity()` | The velocity that the ground gives the character, at its feet. See [Stand on a moving ground](#stand-on-a-moving-ground). |
 | `IsGrounded()` | True while the controller stands on ground. |
+| `SetCharacterPosition(position)` | Moves the character to a place at once. To push the character, use `SetDesiredVelocity` instead. See [Move a character to a place](#move-a-character-to-a-place) and [Push a character](#push-a-character). |
 
 ```csharp title="Walk and jump"
 Vector3 move = new Vector3(input.X * speed, 0f, input.Y * speed);
@@ -132,6 +134,150 @@ if (jumpPressed && player.Physics.IsGrounded())
     move.Y = jumpSpeed;
 player.Physics.SetDesiredVelocity(move);
 ```
+
+A kinematic character with a desired velocity of zero and no root motion stands still. On ground that does not move, its position stays exactly the same after it has settled. This holds on uneven ground, on a slope up to the controller's maximum slope angle, on stairs, and on the edge of a ledge. A body that pushes the character still moves it. Ground that is raised by less than about 0.5 mm, for example by a slow terrain edit, does not lift it. The character slides where its capsule touches the ground at a steeper angle than this one: on a steeper slope, or on an edge that is far from the middle of the capsule.
+
+A kinematic character walks up curbs and stairs by itself. It is not faster there than the velocity that you ask for: most stairs take a tenth to a quarter of it. An edge can be a little higher than the step height and the character still gets over it, because its lower end is round. To stop it, make the edge at least `step height + radius × (1 − cos(maximum slope angle)) + 0.08 m` high. For a maximum slope angle under 45 degrees, use 45. With the default values this is 0.6 m. This is for a character that moves at most 0.15 m in a step: 9 m/s at the default 60 steps in a second. A faster character can get over such an edge from the top of a low curb. Measure from the highest place in front of the edge that the character can step on, for example the top of a curb or of a narrow ledge.
+
+A kinematic character that walks against a light loose body pushes it away at about its own speed. A body that meets the character a second time can get up to about twice this speed.
+
+In a step, a character's `Transform` holds its pose after the last step. In a frame system it holds the pose that the renderer draws, which can trail that one by up to one step ([Which pose to read](time-and-the-simulation-clock.mdx#which-pose-to-read)). So decide in a step, and draw in a frame. In a frame system, a native module reads the physics pose with `PhysicsWorld::GetCharacterTransform` and the controller's `character` handle. C# has no call for it there.
+
+### Stand on a moving ground
+
+A character goes with the ground that it stands on: a lift, a ferry, a turntable, a raft. There is no switch for it, and a script does nothing for it.
+
+- The desired velocity is relative to the ground. With zero, the character stands still at its place on the deck, on uneven ground too. With 2 m/s, it walks at 2 m/s over the deck, at each speed of the ferry. X and Z go along the axes of the world, also on a deck that has turned.
+- Do not add the velocity of the ground to the desired velocity or to a jump. The character then gets it twice.
+- `GetGroundVelocity()` gives the velocity of the ground at the feet of the character, and in the air the velocity of the ground that it left, less the part that a wall stopped. Add it to the velocity of a ball or a bullet that starts from a ferry.
+- When the ground turns about the up axis, the character turns with it. The rotation of the character's `Transform` keeps this turn after the character leaves the ground. To turn a child model to a direction of the world, take the rotation of the character's `Transform` out of it first.
+- A slope that moves takes the character along when the character can stand on it. On a slope steeper than the controller's maximum slope angle, the character slides down, and the slope does not take it along.
+- On a loose ramp, or at the rim of a loose raft, a character can slide a little. Where it must keep its place, give the ground a kinematic body and move it from a script.
+- In the air, the character keeps the speed that its ground had when it left. A jump off the side of a ferry goes on with the speed of the ferry until the character lands or meets a wall. A jump straight up lands at the same place of the deck when the ferry moves in the fixed step; see below.
+- A jump on a lift is as high over the lift as a jump on fixed ground, while the lift keeps its speed.
+- A wall or a ceiling stops the character, and the ground goes on under it. Along a wall, the character still goes with the ground.
+- Below a ceiling, a lift can leave less room than the character needs. When there is a free place over the same lift, less than a meter to the side, such as an opening in the ceiling, the character goes there and rides on. A wall or a rail of the lift stops it. The seams of a lift floor and a curb that is lower than the step height do not. Between a wall of the lift and the edge of the shaft, leave at least 5 cm more than the width of the character. Without a free place, the lift goes through the character, and the character can fall below it.
+- A body with the motion type `Kinematic` does not stop at a character. When a lift comes down on the character, or a wall pushes it against another wall, the character has no way out, and the body goes through it. The body does not lift the character and does not put it at another place. While the body is in the character, the character can walk out on each side. Near an edge of a body that stopped, the body pushes the character out once, to the side to which it walks and by at most its radius. A body that a game creates in the character, or makes larger there, does not push the character out either. When the deck of the lift is down and is no higher than the step height, the character stands on it. In a higher block, the character stands on the ground inside the block. This is the rule for the motor `Kinematic`. A character with the motor `Dynamic` can still go up through a deck that comes down on it.
+- A moving ground can take the character up on a wall that is a little higher than its step height. With the default step height of 0.4 m, radius and slope limit, a wall that has to stop the character needs a height of 0.6 m.
+- A lift that stops at once does not throw the character up, and a lift that starts to go down at once takes it along.
+- The character does not push a loose raft or a cart that it stands on, neither with its steps nor against a rail of it.
+
+If your game carries its characters itself, remove this code, or the character moves twice: the ground velocity that you add to the velocity of the character, and a `SetCharacterPosition` that you call only in some frames.
+
+A script can also place a character on its ground itself. Then call `SetCharacterPosition` in each frame: a move of the ground that you write in the same frame does not move the character, so it stays at the place that you give.
+
+A ground that a script puts to another place does not take the character along. To take it along, write the `Transform` of the ground, and call `SetCharacterPosition` one frame after. In the same frame, a floor or a wall of the ground can still pass through the new place on its way. Take the new place from the ground and not from the character, because a short move has taken the character along. In a C# `GameSystem`, do this in `OnUpdate` and not in `OnFixedUpdate`: there the ground moves one step after the character. The engine takes a move for a jump to another place when it changes the velocity of the ground by more than 20 m/s and by more than three times its speed. From rest, at 60 steps in a second, this is 0.33 m in one step.
+
+Move the ground in the fixed step where you can: in `OnFixedUpdate` of a C++ system, or through a `ref Transform` parameter of a C# `[SimulationSystem]`. See [How a body moves](../physics/body-motion.mdx). A script that writes the ground once in each drawn frame also takes the character along. But when a frame is not a whole number of steps, the ground is faster in one step and slower in the next one. A character that jumps in between keeps the speed of this one step, and lands beside its place.
+
+`StandsOn` holds the ground. The engine adds this component to each entity with a `CharacterController`, and each physics step writes it. `Ground` is the entity of the body under the character, or no entity in the air. `SetCharacterPosition` finds the new ground before it returns.
+
+To find out that a character stepped on or off something, compare `Ground` with the value that you kept. `Ground` changes only when the character comes to another ground. A native query with `Changed<StandsOn>` skips the chunks in which no character did, but it finds each character of the other chunks.
+
+### Push a character
+
+To push a character by a short way, for example after a hit, add the push to its desired velocity for one step. The character then keeps its place on a ground that moves, and a wall stops it. The velocity stays until you give another one, so the next step must give it without the push:
+
+:::::tabs
+::::tab[C++]
+
+```cpp title="Push the player for one step"
+void WalkSystem::OnFixedUpdate(ECS::World& world, float dt)
+{
+    // m_Push is a way in meters, such as (0.05, 0, 0). The hit sets it.
+    PhysicsECS::Script::SetDesiredVelocity(world, m_Player, m_Walk + m_Push / dt);
+    m_Push = {};
+}
+```
+
+::::
+::::tab[C#]
+
+```csharp title="Push the player for one step"
+public override void OnFixedUpdate(float fixedDeltaTime)
+{
+    // m_Push is a way in meters, such as (0.05, 0, 0). The hit sets it.
+    m_Player.Physics.SetDesiredVelocity(m_Walk + m_Push / fixedDeltaTime);
+    m_Push = Vector3.Zero;
+}
+```
+
+::::
+:::::
+
+Do this in a step, and not in `OnUpdate`: a frame can have no step or several, and the push would be lost or count more than once. For a longer push, divide the way over some steps.
+
+Keep the Y of the push at 0. A Y above 0 does not move the character up by a way: it is a jump at that speed.
+
+### Move a character to a place
+
+The physics writeback writes the character's pose over its `Transform` after each step, so a write to the `Transform` does not move a character. `SetCharacterPosition` moves it, for a respawn or a teleport:
+
+- Do not push a character with this call, for example after a hit. A move of the ground in the same frame does not take the character along, so a character on a ferry would fall behind. See [Push a character](#push-a-character).
+- The position is a `WorldPosition` at the bottom of the capsule, where the `Transform` is.
+- The character moves at once. When the call returns, the `Transform` and the `WorldTransform` hold the new place.
+- The character stops: its fall or jump speed becomes zero. The desired velocity stays, so a character that walks walks on from the new place. A jump asked this frame happens at the new place. To cancel it, call `SetDesiredVelocity` with zero first.
+- The character finds its ground at the new place, so `IsGrounded()` tells the new place when the call returns.
+- The character does not show between its old and its new place: the engine blends a character's drawn pose between physics steps, and the blend after the move starts at the new place.
+- The call returns false and changes nothing for an entity with no `CharacterController`, `Transform` or `WorldTransform`, for an entity that also has a `PhysicsBody`, for an entity with a parent (a character under a parent is not supported yet), for a position that is NaN, infinite or more than about 2.2e12 m from the world origin on an axis, and outside play mode. In play mode, the first false for an entity and a reason logs a warning that names the reason and the fix.
+- Call it on the main thread, outside a job, as every call of the view ([Threads](#threads)). A native module calls it on the main thread too.
+
+:::::tabs
+::::tab[C++]
+
+```cpp title="PhysicsECS/PhysicsScriptApi.h"
+bool SetCharacterPosition(ECS::World& world, ECS::EntityHandle entity, Mathematics::WorldPosition position);
+```
+
+::::
+::::tab[C#]
+
+```csharp title="GameEngine.Scripting.Bindings"
+public bool SetCharacterPosition(WorldPosition position); // player.Physics.SetCharacterPosition(spawn)
+```
+
+::::
+:::::
+
+Give a free place. The call does not test the place: a capsule placed inside geometry is pushed out over the next steps. Cast a ray down at the place and put the character where the ray hits the ground.
+
+A streamed terrain keeps its ground colliders only near the cameras, the ground streaming sources, the dynamic bodies and the characters. A character asks for ground only where it is. After a move far from all of these, the ground under the new place gets its collider a few frames later. A character that would fall in those frames keeps its place, and a dynamic body does too. Both continue when the collider is there. The hold starts one frame after the move, so the character can fall about 3 cm before it at the default 60 steps in a second. What a floor, a lift or a road carries goes on.
+
+To land with no wait, add a Ground Streaming Source at the target some frames before the move ([Ground collision at a place](../terrain/ground-height.mdx#ground-collision-at-a-place)). Move the character when a ray cast down at the target hits the ground.
+
+:::::tabs
+::::tab[C++]
+
+```cpp title="Put a fallen character back at its spawn point"
+#include "PhysicsECS/PhysicsScriptApi.h"
+#include "PhysicsECS/PhysicsWorldService.h"
+
+using namespace GameEngine::PhysicsECS::Script;
+
+void Respawn(ECS::World& world, ECS::EntityHandle player, Mathematics::WorldPosition spawn)
+{
+    Physics::PhysicsWorld* physics = PhysicsECS::PhysicsWorldService::TryGet(); // null outside play mode
+    const Mathematics::WorldPosition above = spawn + Mathematics::Vector3(0.0f, 2.0f, 0.0f);
+    RayHit ground;
+    if (physics && RayCast(*physics, above, Mathematics::Vector3(0.0f, -1.0f, 0.0f), ground, 10.0f, kAllLayers, true))
+        SetCharacterPosition(world, player, ground.point);
+}
+```
+
+::::
+::::tab[C#]
+
+```csharp title="Put a fallen character back at its spawn point"
+void Respawn(Entity player, WorldPosition spawn)
+{
+    WorldPosition above = spawn + new Vector3(0f, 2f, 0f);
+    if (Physics.RayCast(above, -Vector3.UnitY, out RayHit ground, maxDistance: 10f, ignoreTriggers: true))
+        player.Physics.SetCharacterPosition(ground.Point);
+}
+```
+
+::::
+:::::
 
 ## Contact and trigger events
 
@@ -183,6 +329,7 @@ public sealed class BrickScore : GameSystem
 The rules of an event:
 
 - **When.** The handler runs on the main thread inside the physics step, after the bodies moved. A handler may call any physics function, also on the entity it handles. It may also add or remove handlers. A handler that is removed while an event is delivered is not called again, also not later in the same step.
+- **Order.** Inside one physics step, the events come in no fixed order, and the order can differ from run to run ([The order of events](../physics/physics-events.mdx#the-order-of-events)).
 - **Exceptions.** An exception the handler throws is reported on the console. It does not reach the physics step or the other handlers.
 - **Removing.** `-=` removes the newest subscription of the same handler on the same event of the same entity, as a C# event does. A `-=` of a handler that is not subscribed does nothing.
 

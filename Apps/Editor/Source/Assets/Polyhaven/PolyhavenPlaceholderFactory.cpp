@@ -7,8 +7,8 @@
 #include "Components/PolyhavenPlaceholder.h"
 #include "Components/Rendering/MeshRenderer.h"
 #include "Components/Transform.h"
+#include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
-#include "Editor/Hierarchy/HierarchyOrdering.h"
 #include "Engine/Rendering/MeshGPURegistry.h"
 #include "Engine/Rendering/PrimitiveGenerator.h"
 #include "Engine/Rendering/RenderServices.h"
@@ -143,11 +143,7 @@ PolyhavenPlaceholderFactory::PlaceholderResult PolyhavenPlaceholderFactory::Crea
         return result;
 
     // Name: "<slug> (downloading...)"
-    Components::Name nm{};
-    std::memset(nm.value, 0, sizeof(nm.value));
-    std::string displayName = slug + " (downloading...)";
-    std::strncpy(nm.value, displayName.c_str(), sizeof(nm.value) - 1);
-    world.AddComponentImmediate(e, nm);
+    world.AddComponentImmediate(e, Components::MakeName(slug + " (downloading...)"));
 
     // Compute aspect-ratio scale from the thumbnail image.
     float scaleX = 1.0f, scaleY = 1.0f;
@@ -202,10 +198,6 @@ PolyhavenPlaceholderFactory::PlaceholderResult PolyhavenPlaceholderFactory::Crea
         std::strncpy(placeholder.assetType, assetType.c_str(), sizeof(placeholder.assetType) - 1);
         world.AddComponentImmediate(e, placeholder);
     }
-
-    // A new placeholder lands at the bottom of the hierarchy; the real model
-    // that replaces it inherits this order (ReplacePlaceholder copies it).
-    world.AddComponentImmediate(e, Editor::NextHierarchyOrderAtBottom(&world));
 
     // Parent if specified
     if (parent.IsValid())

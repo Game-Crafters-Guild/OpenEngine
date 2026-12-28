@@ -1,6 +1,7 @@
 #include "UI/EditorSearchBars.h"
 
 #include "Editor/Settings/SettingsStore.h"
+#include "Events/Event.h"
 #include "UI/UIElement.h"
 #include "UI/UIManager.h"
 
@@ -53,6 +54,11 @@ void EditorSearchBars::SetAccentFocusOutline(bool enabled)
     s_AccentFocusOutline = enabled;
     s_Loaded = true;
     SaveToPreferences();
+    ApplyFocusOutlineToAll();
+}
+
+void EditorSearchBars::ApplyFocusOutlineToAll()
+{
     Remove(s_FocusTargets, nullptr);
 
     for (const ElementRef& ref : s_FocusTargets)
@@ -68,6 +74,11 @@ void EditorSearchBars::SetAtTop(bool atTop)
     s_AtTop = atTop;
     s_Loaded = true;
     SaveToPreferences();
+    ApplyPlacementToAll();
+}
+
+void EditorSearchBars::ApplyPlacementToAll()
+{
     Remove(s_Bars, nullptr);
 
     std::vector<UIManager*> managersToRefresh;
@@ -164,6 +175,14 @@ void EditorSearchBars::Unregister(UIElement* searchBar)
 
 void EditorSearchBars::LoadFromPreferences()
 {
+    static const EventSubscription s_PreferencesRepaired = Editor::SubscribePreferencesRepaired(
+        []
+        {
+            LoadFromPreferences();
+            ApplyFocusOutlineToAll();
+            ApplyPlacementToAll();
+        });
+
     auto prefs = Editor::OpenEditorPreferences();
     std::string err;
     prefs.Load(&err);

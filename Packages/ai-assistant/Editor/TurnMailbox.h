@@ -31,7 +31,7 @@ struct SessionListUpdate
     CliSessionList List;
 };
 
-/// Carries a turn's reports from the turn thread, and a session list from the thread
+/// Carries a turn's reports from the turn's job, and a session list from the job
 /// that read it, to the UI thread. Reports coalesce
 /// per turn: however many deltas and tool calls arrive between two drains, the UI
 /// receives one TurnUpdate per turn, so nothing is ever dropped and the mailbox never

@@ -132,6 +132,7 @@ if(BUILD_TESTING)
         set(_ge_twin_config "$<CONFIG>")
         set(_ge_twin_stamp "${CMAKE_CURRENT_BINARY_DIR}/AiBenchmarkTwin.$<CONFIG>.stamp")
         file(GLOB _ge_twin_sources CONFIGURE_DEPENDS "${_ge_twin_dir}/*.cs" "${_ge_twin_dir}/*.csproj")
+        ge_track_file_list(_ge_twin_sources ai-benchmark-twin)
         add_custom_command(
             OUTPUT "${_ge_twin_stamp}"
             COMMAND ${CMAKE_COMMAND} -E env --unset=TargetName --unset=Platform

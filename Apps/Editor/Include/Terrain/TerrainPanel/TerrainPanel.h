@@ -46,6 +46,9 @@ struct TerrainPanelServices
     /// a modifier, its world transform or an effect changed, also with no editor notification (a scene load, a
     /// script).
     std::function<uint64()> BakeRevision;
+    /// Changes when a terrain stored a new measure of its flatten walls (TerrainECS::FlattenWallRevision): the rows in
+    /// view bind their wall marks again, and the list is not read again.
+    std::function<uint64()> WallRevision;
 };
 
 /// The Terrain panel: the modifiers that reach the shown terrain, the last applied on top, in the shared ListView
@@ -62,7 +65,7 @@ class TerrainPanel final : public AssetBoundDockPanel
     ~TerrainPanel() override;
 
     /// Follows the selection and reads the list again when a notification or a new bake revision marked it out of
-    /// date. Runs on the UI's periodic refresh.
+    /// date; binds the rows in view again at a new wall revision. Runs on the UI's periodic refresh.
     void Refresh();
 
     void OnOwnerManagerChanged(UIManager* owner) override;
@@ -96,6 +99,8 @@ class TerrainPanel final : public AssetBoundDockPanel
     void BindRow(UIElement* row, int index);
     // Marks the lines of the entity the editor selected last, and binds the rows in view again.
     void ShowSelection();
+    // Binds the rows in view again in place: a new measure of the walls changes only their marks.
+    void RebindRows();
     void PickTerrain(int index);
     void SelectRow(ListId id, bool frame);
     void OnRowSwitched(const TerrainModifierRow& row, bool enabled);
@@ -120,6 +125,8 @@ class TerrainPanel final : public AssetBoundDockPanel
     bool m_RefreshPosted = false;
     // The bake revision the list was last read at.
     uint64 m_ShownBakeRevision = 0;
+    // The wall revision the rows were last bound at.
+    uint64 m_ShownWallRevision = 0;
 
     std::unique_ptr<RowProvider> m_RowProvider;
     std::unique_ptr<UI::Interaction::SelectionModel> m_Selection;

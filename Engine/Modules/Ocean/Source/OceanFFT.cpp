@@ -31,10 +31,10 @@ namespace
 {
 
 constexpr double kTwoPi = 2.0 * static_cast<double>(Mathematics::Pi);
-// The next three constants must match ocean_fft_common.glsl and ocean_fft_spectrum_init.comp.
-// The init keeps only texels with max(|x|, |y|) < GE_WAVE_SAMPLE_FACTOR (8) from the cascade
-// center, so the largest wavenumber of each cascade is at (7, 7).
-constexpr double kLargestBandCoord = 7.0;
+// Match GE_FFT_BAND_SIZE in ocean_fft_common.glsl. The init keeps |x| and |y| < 8.
+// Store [-8, 7] on each axis so the zero edge completes the 8x8 workgroups.
+constexpr uint32 kSpectrumSide = 16u;
+constexpr double kLargestBandCoord = kSpectrumSide / 2u - 1u;
 // OceanPiersonMoskowitzWindTerm: peak = 0.87 g / U and wind term = exp(-1.291 (peak / w)^4).
 constexpr double kPiersonMoskowitzPeakScale = 0.87;
 constexpr double kPiersonMoskowitzExponentScale = 1.291;
@@ -82,9 +82,12 @@ void GenerateButterflyTable(uint32 resolution, uint32 passes, std::vector<float>
     }
 }
 
-DescriptorSetLayoutDesc MakeComputeLayout(const char* name, std::initializer_list<uint32> storageImageBindings)
+DescriptorSetDesc MakeComputeSetDesc(const char* name, std::initializer_list<uint32> storageImageBindings)
 {
-    DescriptorSetLayoutDesc layout{};
+    DescriptorSetDesc setDesc{};
+    setDesc.transient = true;
+    setDesc.debugName = "OceanFFT_DS";
+    auto& layout = setDesc.layout;
     layout.debugName = name;
 
     DescriptorBinding ub{};
@@ -103,7 +106,7 @@ DescriptorSetLayoutDesc MakeComputeLayout(const char* name, std::initializer_lis
         si.shaderStages = kShaderStageCompute;
         layout.bindings.push_back(si);
     }
-    return layout;
+    return setDesc;
 }
 
 // Makes the storage writes to `texture` complete before the next pass reads them.
@@ -150,11 +153,11 @@ bool OceanFFT::Initialize(IDevice* device)
 
 bool OceanFFT::CreateTextures()
 {
-    auto makeArray = [&](TextureFormat fmt, const char* name,
+    auto makeArray = [&](const char* name, uint32 width, uint32 height, TextureFormat fmt,
                          ResourceState initialState) -> TextureHandle {
         TextureDesc d{};
-        d.width = kOceanFFTResolution;
-        d.height = kOceanFFTResolution;
+        d.width = width;
+        d.height = height;
         d.arrayLayers = kOceanFFTCascades;
         d.mipLevels = 1;
         d.format = static_cast<uint32>(fmt);
@@ -166,19 +169,20 @@ bool OceanFFT::CreateTextures()
         return m_Device->CreateTexture(d);
     };
 
-    // Internals never leave this class; they live in UnorderedAccess and get
-    // their first-use init inside RecordDispatch. The displacement is the module
-    // output: created at ShaderResource so it RESTS at the state the render
-    // graph import claims (same contract as OceanCascadeArray).
-    m_H0 = makeArray(TextureFormat::R32G32B32A32_FLOAT, "Ocean_FFT_H0", ResourceState::Undefined);
-    m_SpecH = makeArray(TextureFormat::R32G32B32A32_FLOAT, "Ocean_FFT_SpecH", ResourceState::Undefined);
-    m_SpecX = makeArray(TextureFormat::R32G32B32A32_FLOAT, "Ocean_FFT_SpecX", ResourceState::Undefined);
-    m_SpecZ = makeArray(TextureFormat::R32G32B32A32_FLOAT, "Ocean_FFT_SpecZ", ResourceState::Undefined);
-    m_TmpH = makeArray(TextureFormat::R32G32B32A32_FLOAT, "Ocean_FFT_TmpH", ResourceState::Undefined);
-    m_TmpX = makeArray(TextureFormat::R32G32B32A32_FLOAT, "Ocean_FFT_TmpX", ResourceState::Undefined);
-    m_TmpZ = makeArray(TextureFormat::R32G32B32A32_FLOAT, "Ocean_FFT_TmpZ", ResourceState::Undefined);
-    m_Displacement = makeArray(TextureFormat::R16G16B16A16_FLOAT, "Ocean_FFT_Displacement",
-                               ResourceState::ShaderResource);
+    // Each pass expands only the axis it transforms. The column pass writes
+    // the full displacement that the render graph imports as ShaderResource.
+    auto workArray = [&](const char* name, uint32 width) {
+        return makeArray(name, width, kSpectrumSide, TextureFormat::R32G32B32A32_FLOAT, ResourceState::Undefined);
+    };
+    m_H0 = workArray("Ocean_FFT_H0", kSpectrumSide);
+    m_SpecH = workArray("Ocean_FFT_SpecH", kSpectrumSide);
+    m_SpecX = workArray("Ocean_FFT_SpecX", kSpectrumSide);
+    m_SpecZ = workArray("Ocean_FFT_SpecZ", kSpectrumSide);
+    m_TmpH = workArray("Ocean_FFT_TmpH", kOceanFFTResolution);
+    m_TmpX = workArray("Ocean_FFT_TmpX", kOceanFFTResolution);
+    m_TmpZ = workArray("Ocean_FFT_TmpZ", kOceanFFTResolution);
+    m_Displacement = makeArray("Ocean_FFT_Displacement", kOceanFFTResolution, kOceanFFTResolution,
+                               TextureFormat::R16G16B16A16_FLOAT, ResourceState::ShaderResource);
 
     m_Sampler = m_Device->CreateSampler(SamplerDesc::MaterialLinearRepeat("Ocean_FFT_Sampler"));
 
@@ -272,26 +276,26 @@ bool OceanFFT::CompilePipelines()
     if (!initBytes || !updateBytes || !fftHBytes || !fftVBytes)
         return false;
 
-    m_InitLayout = MakeComputeLayout("OceanFFT_Init_Set0", {1});
-    m_UpdateLayout = MakeComputeLayout("OceanFFT_Update_Set0", {1, 2, 3, 4});
-    m_FFTHLayout = MakeComputeLayout("OceanFFT_FFTH_Set0", {1, 2, 3, 4, 5, 6, 7});
-    m_FFTVLayout = MakeComputeLayout("OceanFFT_FFTV_Set0", {1, 2, 3, 4, 5});
+    m_InitSetDesc = MakeComputeSetDesc("OceanFFT_Init_Set0", {1});
+    m_UpdateSetDesc = MakeComputeSetDesc("OceanFFT_Update_Set0", {1, 2, 3, 4});
+    m_FFTHSetDesc = MakeComputeSetDesc("OceanFFT_FFTH_Set0", {1, 2, 3, 4, 5, 6, 7});
+    m_FFTVSetDesc = MakeComputeSetDesc("OceanFFT_FFTV_Set0", {1, 2, 3, 4, 5});
 
-    auto intern = [&](const CompiledStage& stage, DescriptorSetLayoutDesc& layout,
+    auto intern = [&](const CompiledStage& stage, DescriptorSetDesc& setDesc,
                       const char* dbg) -> ComputePipelineId {
         ComputePipelineDesc cd{};
         cd.ComputeShader = stage.ShaderBytes;
         // The cascades are rgba32f 2D arrays, which a WebGPU layout must state.
-        Rendering::ApplyMetaImageShapeToLayout(stage.Meta, layout);
-        cd.DescriptorSetLayouts.push_back(m_Device->InternDescriptorSetLayout(layout));
+        Rendering::ApplyMetaImageShapeToLayout(stage.Meta, setDesc.layout);
+        cd.DescriptorSetLayouts.push_back(m_Device->InternDescriptorSetLayout(setDesc.layout));
         cd.DebugName = dbg;
         return m_Device->InternComputePipeline(cd);
     };
 
-    m_InitPipe = intern(initBytes, m_InitLayout, "OceanFFT_Init");
-    m_UpdatePipe = intern(updateBytes, m_UpdateLayout, "OceanFFT_Update");
-    m_FFTHPipe = intern(fftHBytes, m_FFTHLayout, "OceanFFT_FFTH");
-    m_FFTVPipe = intern(fftVBytes, m_FFTVLayout, "OceanFFT_FFTV");
+    m_InitPipe = intern(initBytes, m_InitSetDesc, "OceanFFT_Init");
+    m_UpdatePipe = intern(updateBytes, m_UpdateSetDesc, "OceanFFT_Update");
+    m_FFTHPipe = intern(fftHBytes, m_FFTHSetDesc, "OceanFFT_FFTH");
+    m_FFTVPipe = intern(fftVBytes, m_FFTVSetDesc, "OceanFFT_FFTV");
 
     return m_InitPipe.IsValid() && m_UpdatePipe.IsValid() && m_FFTHPipe.IsValid() && m_FFTVPipe.IsValid();
 }
@@ -340,16 +344,17 @@ void OceanFFT::SetParams(const OceanFFTParamsGPU& params, bool spectrumDirty)
         m_SpectrumDirty = true;
 }
 
-void OceanFFT::FillParams(OceanFFTParamsGPU& out)
+uint32 OceanFFT::FillParams(OceanFFTParamsGPU& out)
 {
     out = m_Params;
     // The count and the init of a spectrum change read the same params.
     if (m_SpectrumDirty)
         m_CascadesWithEnergy = CascadesWithEnergy(m_Params);
+    return GetLayersToSum();
 }
 
 bool OceanFFT::TryRecordPass(IDevice* device, CommandList* cl, ComputePipelineId pipeline,
-                             const DescriptorSetLayoutDesc& layout, BufferHandle paramsBuffer,
+                             const DescriptorSetDesc& setDesc, BufferHandle paramsBuffer,
                              uint64 paramsOffset, const TextureHandle* images, const uint32* slots,
                              uint32 imageCount, uint32 groupsX, uint32 groupsY, uint32 groupsZ)
 {
@@ -362,11 +367,9 @@ bool OceanFFT::TryRecordPass(IDevice* device, CommandList* cl, ComputePipelineId
 
     cl->SetPipeline(pipe);
 
-    DescriptorSetDesc dsDesc{};
-    dsDesc.layout = layout;
-    dsDesc.transient = true;
-    dsDesc.debugName = "OceanFFT_DS";
-    DescriptorSetHandle ds = device->CreateDescriptorSet(dsDesc);
+    DescriptorSetHandle ds = device->CreateDescriptorSet(setDesc);
+    if (!ds.IsValid())
+        return false;
 
     device->UpdateBufferBinding(ds, 0, paramsBuffer, paramsOffset, sizeof(OceanFFTParamsGPU));
     for (uint32 i = 0; i < imageCount; ++i)
@@ -399,44 +402,44 @@ void OceanFFT::RecordDispatch(IDevice* device, CommandList* cl, BufferHandle par
     }
 
     const uint32 res = kOceanFFTResolution;
-    const uint32 g8 = (res + 7u) / 8u;
+    const uint32 spectrumGroups = (kSpectrumSide + 7u) / 8u;
 
     // A spectrum change runs every cascade once. The cascades without energy then hold the
     // zeros that each later run would write, so later frames skip them.
-    // While the device gives no init pipeline, each frame runs every cascade and asks for it again.
-    m_DispatchedCascades = m_SpectrumDirty ? kOceanFFTCascades : m_CascadesWithEnergy;
+    // The old displacement can still contain waves until all four passes have recorded.
+    m_DispatchedCascades = GetLayersToSum();
+    bool complete = true;
 
     // 1. Spectrum init (H0) — only when the spectrum changed.
     if (m_SpectrumDirty)
     {
         const TextureHandle imgs[] = {m_H0};
         const uint32 slots[] = {1};
-        // Without the init pipeline the change stays pending, so a later frame runs the init.
-        if (TryRecordPass(device, cl, m_InitPipe, m_InitLayout, paramsBuffer, paramsOffset, imgs, slots, 1,
-                          g8, g8, layers))
-        {
+        complete = TryRecordPass(device, cl, m_InitPipe, m_InitSetDesc, paramsBuffer, paramsOffset,
+                                 imgs, slots, 1, spectrumGroups, spectrumGroups, layers);
+        if (complete)
             BarrierAfterStorageWrite(*cl, m_H0, layers);
-            m_SpectrumDirty = false;
-        }
     }
 
     // 2. Spectrum update (time evolution -> spectral H/X/Z).
     {
         const TextureHandle imgs[] = {m_H0, m_SpecH, m_SpecX, m_SpecZ};
         const uint32 slots[] = {1, 2, 3, 4};
-        TryRecordPass(device, cl, m_UpdatePipe, m_UpdateLayout, paramsBuffer, paramsOffset, imgs, slots,
-                      4, g8, g8, m_DispatchedCascades);
+        if (!TryRecordPass(device, cl, m_UpdatePipe, m_UpdateSetDesc, paramsBuffer, paramsOffset,
+                           imgs, slots, 4, spectrumGroups, spectrumGroups, m_DispatchedCascades))
+            complete = false;
         BarrierAfterStorageWrite(*cl, m_SpecH, layers);
         BarrierAfterStorageWrite(*cl, m_SpecX, layers);
         BarrierAfterStorageWrite(*cl, m_SpecZ, layers);
     }
 
-    // 3. FFT horizontal (rows): one workgroup per row.
+    // 3. FFT horizontal (rows): one workgroup per stored spectrum row.
     {
         const TextureHandle imgs[] = {m_SpecH, m_SpecX, m_SpecZ, m_Butterfly, m_TmpH, m_TmpX, m_TmpZ};
         const uint32 slots[] = {1, 2, 3, 4, 5, 6, 7};
-        TryRecordPass(device, cl, m_FFTHPipe, m_FFTHLayout, paramsBuffer, paramsOffset, imgs, slots, 7,
-                      1, res, m_DispatchedCascades);
+        if (!TryRecordPass(device, cl, m_FFTHPipe, m_FFTHSetDesc, paramsBuffer, paramsOffset,
+                           imgs, slots, 7, 1, kSpectrumSide, m_DispatchedCascades))
+            complete = false;
         BarrierAfterStorageWrite(*cl, m_TmpH, layers);
         BarrierAfterStorageWrite(*cl, m_TmpX, layers);
         BarrierAfterStorageWrite(*cl, m_TmpZ, layers);
@@ -446,10 +449,13 @@ void OceanFFT::RecordDispatch(IDevice* device, CommandList* cl, BufferHandle par
     {
         const TextureHandle imgs[] = {m_TmpH, m_TmpX, m_TmpZ, m_Butterfly, m_Displacement};
         const uint32 slots[] = {1, 2, 3, 4, 5};
-        TryRecordPass(device, cl, m_FFTVPipe, m_FFTVLayout, paramsBuffer, paramsOffset, imgs, slots, 5,
-                      res, 1, m_DispatchedCascades);
+        if (!TryRecordPass(device, cl, m_FFTVPipe, m_FFTVSetDesc, paramsBuffer, paramsOffset,
+                           imgs, slots, 5, res, 1, m_DispatchedCascades))
+            complete = false;
     }
 
+    if (complete)
+        m_SpectrumDirty = false;
     m_DisplacementWritten = true;
 }
 

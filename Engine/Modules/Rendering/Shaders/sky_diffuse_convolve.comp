@@ -1,6 +1,7 @@
 #version 450
 
 #include "Includes/compat_profile.glsl"
+#include "Includes/ibl_sampling.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -16,21 +17,6 @@ const float PI = 3.14159265359;
 // 8x8 face, already heavily blurred yet still carrying the sky's directional shape.
 const uint  SAMPLE_COUNT = 128u;
 layout(constant_id = 0) const uint kEnvCaptureSizeBits = 256u;
-
-float RadicalInverse_VdC(uint bits)
-{
-    bits = (bits << 16u) | (bits >> 16u);
-    bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
-    bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
-    bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
-    bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
-    return float(bits) * 2.3283064365386963e-10; // / 0x100000000
-}
-
-vec2 Hammersley(uint i, uint N)
-{
-    return vec2(float(i) / float(N), RadicalInverse_VdC(i));
-}
 
 vec3 CubemapDirection(int face, vec2 uv)
 {

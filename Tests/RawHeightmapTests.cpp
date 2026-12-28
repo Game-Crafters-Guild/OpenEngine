@@ -2,10 +2,8 @@
 
 #include "Terrain/Heightfield.h"
 #include "TerrainECS/RawHeightmap.h"
-#include "TestTempDir.h"
 
-#include <filesystem>
-#include <fstream>
+#include <cstring>
 #include <optional>
 #include <string>
 #include <vector>
@@ -15,18 +13,17 @@ namespace
 using namespace GameEngine;
 using namespace GameEngine::TerrainECS;
 
-// A .r32 of `width` x `height` samples whose value names its own position: row * width + column.
-// Read on the wrong grid, a sample reports the position it was really written at.
-void WriteIndexedR32(const std::filesystem::path& path, uint32 width, uint32 height)
+// The bytes of a .r32 of `width` x `height` samples whose value names its own position: row * width +
+// column. Read on the wrong grid, a sample reports the position it was really written at.
+std::vector<uint8> IndexedR32Bytes(uint32 width, uint32 height)
 {
-    std::vector<float32> row(width);
-    std::ofstream file(path, std::ios::binary | std::ios::trunc);
-    for (uint32 z = 0; z < height; ++z)
+    std::vector<uint8> bytes(static_cast<std::size_t>(width) * height * sizeof(float32));
+    for (std::size_t index = 0; index < static_cast<std::size_t>(width) * height; ++index)
     {
-        for (uint32 x = 0; x < width; ++x)
-            row[x] = static_cast<float32>(static_cast<uint64>(z) * width + x);
-        file.write(reinterpret_cast<const char*>(row.data()), static_cast<std::streamsize>(width * sizeof(float32)));
+        const auto value = static_cast<float32>(index);
+        std::memcpy(bytes.data() + index * sizeof(float32), &value, sizeof(float32));
     }
+    return bytes;
 }
 
 // The user's case: a 16384 x 4096 DEM holds 8192^2 samples, so with no declared grid it decodes as
@@ -37,14 +34,12 @@ TEST(RawHeightmap, ANonSquareGridDecodesOnTheGridItsImportSettingsDeclare)
 {
     constexpr uint32 kWidth = 16384;
     constexpr uint32 kHeight = 4096;
-    const TestUtils::ScopedTempDir dir(TestUtils::MakeUniqueTempDirectory("ge_raw_heightmap"));
-    const std::filesystem::path path = dir.Path() / "16384x4096.r32";
-    WriteIndexedR32(path, kWidth, kHeight);
+    const std::vector<uint8> bytes = IndexedR32Bytes(kWidth, kHeight);
 
     Terrain::HeightfieldData declared;
-    const std::string declaredError = DecodeRawHeightmap(path, kWidth, kHeight, declared);
+    const std::string declaredError = DecodeRawHeightmap(bytes, sizeof(float32), kWidth, kHeight, declared);
     Terrain::HeightfieldData undeclared;
-    const std::string undeclaredError = DecodeRawHeightmap(path, 0, 0, undeclared);
+    const std::string undeclaredError = DecodeRawHeightmap(bytes, sizeof(float32), 0, 0, undeclared);
 
     ASSERT_TRUE(declaredError.empty()) << declaredError;
     ASSERT_EQ(declared.GetWidth(), kWidth);
@@ -156,14 +151,13 @@ TEST(RawHeightmap, StoredSettingsReachTheDecode)
 {
     constexpr uint32 kWidth = 256;
     constexpr uint32 kHeight = 64; // 128^2 samples: square-shaped by count
-    const TestUtils::ScopedTempDir dir(TestUtils::MakeUniqueTempDirectory("ge_raw_heightmap_settings"));
-    const std::filesystem::path path = dir.Path() / "256x64.r32";
-    WriteIndexedR32(path, kWidth, kHeight);
+    const std::vector<uint8> bytes = IndexedR32Bytes(kWidth, kHeight);
 
     RawHeightmapLayout declared;
     ASSERT_TRUE(ResolveDeclaredRawHeightmapLayout({std::string("256"), std::string("64")}, declared).empty());
     Terrain::HeightfieldData decoded;
-    const std::string decodeError = DecodeRawHeightmap(path, declared.Width, declared.Height, decoded);
+    const std::string decodeError =
+        DecodeRawHeightmap(bytes, sizeof(float32), declared.Width, declared.Height, decoded);
 
     RawHeightmapLayout malformed;
     const std::string malformedError =

@@ -24,6 +24,7 @@
 #include "Editor/Shortcuts/EditorShortcuts.h"
 #include "EditorContextMenu/UIContextMenu.h"
 #include "Platform/ContextMenu.h"
+#include "Platform/KeyStroke.h"
 #include "Platform/Window.h"
 #include "Scripting/EditorScriptMenuRegistry.h"
 #include "UI/Controls/SceneViewToolbar.h"
@@ -1356,6 +1357,8 @@ void SceneViewPanel::PushMeasureSettings()
 
 namespace
 {
+constexpr const char* kMeasureButtons[] = {"MeasureToolBtn", "InlineMeasureBtn"};
+
 // Runs the managed method a script registered for a Scene View context menu command.
 void InvokeScriptMenuCommand(uint32_t command)
 {
@@ -1407,11 +1410,40 @@ bool SceneViewPanel::ShowViewportContextMenu(const Mathematics::Vector2& positio
 
 // ─── Scene Tool Overlay (floating over viewport) ────────────────────────────
 
+void SceneViewPanel::UpdateToolTooltips()
+{
+    static constexpr struct { const char* Button; const char* Text; const char* Shortcut; const char* Hint; } kTooltips[] = {
+        {"SelectionToolBtn",   "Select",                 "Select Mode",        ""},
+        {"SelectModeBtn",      "Select",                 "Select Mode",        " — drag to move toolbar. Right-click for options."},
+        {"InlineSelectBtn",    "Select",                 "Select Mode",        " — right-click for options."},
+        {"TranslateModeBtn",   "Translate",              "Translate Mode",     ""},
+        {"InlineTranslateBtn", "Translate",              "Translate Mode",     ""},
+        {"RotateModeBtn",      "Rotate",                 "Rotate Mode",        ""},
+        {"InlineRotateBtn",    "Rotate",                 "Rotate Mode",        ""},
+        {"ScaleModeBtn",       "Scale",                  "Scale Mode",         ""},
+        {"InlineScaleBtn",     "Scale",                  "Scale Mode",         ""},
+        {"ToolSpaceToggle",    "Toggle Transform Space", "Toggle World/Local", ""},
+    };
+    for (const auto& tooltip : kTooltips)
+        if (UIElement* button = FindById(HashStringId(tooltip.Button)))
+            button->SetTooltip(tooltip.Text + Editor::CatalogShortcutInParentheses("Transform Tool", tooltip.Shortcut) + tooltip.Hint);
+
+    const std::string ruler = "Ruler Mode (" + Editor::FormatShortcutBinding(Input::kKeyCode_M, 0) +
+                              "): drag to measure. Right-click for options.";
+    for (const char* id : kMeasureButtons)
+        if (UIElement* button = FindById(HashStringId(id)))
+            button->SetTooltip(ruler);
+}
+
 void SceneViewPanel::WireToolOverlay()
 {
     if (!GetActiveViewportElement() || !m_Controller)
         return;
 
+    UpdateToolTooltips();
+    m_ShortcutBindingsSaved = Editor::ShortcutBindingsSaved().Subscribe(
+        [this](const Editor::ShortcutCatalogEntry&, const std::vector<Editor::ShortcutBinding>&) { UpdateToolTooltips(); });
+    m_KeyboardLayoutChanged = Platform::KeyboardLayoutChanged().Subscribe([this] { UpdateToolTooltips(); });
     ApplySceneToolIconBackgrounds();
     PopulateRegisteredToolStripEntries();
     PrepareToolOverlayReveal();
@@ -1423,7 +1455,6 @@ void SceneViewPanel::WireToolOverlay()
     // Wire selection tool button (Q)
     if (auto* btn = dynamic_cast<Button*>(FindById("SelectionToolBtn"_sid)))
     {
-        btn->SetTooltip("Select (Q)");
         btn->SetTooltipPlacement(UIElement::TooltipPlacement::Right);
         btn->RegisterEventHandler(kEventButtonClick, [this](UIEvent&) {
             if (m_Controller)
@@ -1439,18 +1470,17 @@ void SceneViewPanel::WireToolOverlay()
     using Mode = Editor::SceneTools::TransformMode;
 
     // Wire mode buttons (translate / rotate / scale)
-    static const struct { const char* id; Mode mode; const char* tooltip; } kModeButtons[] = {
-        {"SelectModeBtn",    Mode::Select,    "Select (Q) — drag to move toolbar. Right-click for options."},
-        {"TranslateModeBtn", Mode::Translate, "Translate (W)"},
-        {"RotateModeBtn",    Mode::Rotate,    "Rotate (E)"},
-        {"ScaleModeBtn",     Mode::Scale,     "Scale (R)"},
+    static const struct { const char* id; Mode mode; } kModeButtons[] = {
+        {"SelectModeBtn",    Mode::Select},
+        {"TranslateModeBtn", Mode::Translate},
+        {"RotateModeBtn",    Mode::Rotate},
+        {"ScaleModeBtn",     Mode::Scale},
     };
 
     for (const auto& entry : kModeButtons)
     {
         if (auto* btn = dynamic_cast<Button*>(FindById(HashStringId(entry.id))))
         {
-            btn->SetTooltip(entry.tooltip);
             btn->SetTooltipPlacement(UIElement::TooltipPlacement::Right);
             btn->RegisterEventHandler(kEventButtonClick, [this, mode = entry.mode](UIEvent&) {
                 // Swallow the click that would otherwise fire at the end of a
@@ -1646,18 +1676,17 @@ void SceneViewPanel::WireToolOverlay()
     }
 
     // Wire inline toolbar mode buttons (mirrors of overlay buttons)
-    static const struct { const char* id; Mode mode; const char* tooltip; } kInlineButtons[] = {
-        {"InlineSelectBtn",    Mode::Select,    "Select (Q) — right-click for options."},
-        {"InlineTranslateBtn", Mode::Translate, "Translate (W)"},
-        {"InlineRotateBtn",    Mode::Rotate,    "Rotate (E)"},
-        {"InlineScaleBtn",     Mode::Scale,     "Scale (R)"},
+    static const struct { const char* id; Mode mode; } kInlineButtons[] = {
+        {"InlineSelectBtn",    Mode::Select},
+        {"InlineTranslateBtn", Mode::Translate},
+        {"InlineRotateBtn",    Mode::Rotate},
+        {"InlineScaleBtn",     Mode::Scale},
     };
 
     for (const auto& entry : kInlineButtons)
     {
         if (auto* btn = dynamic_cast<Button*>(FindById(HashStringId(entry.id))))
         {
-            btn->SetTooltip(entry.tooltip);
             btn->RegisterEventHandler(kEventButtonClick, [this, mode = entry.mode](UIEvent&) {
                 if (m_Controller)
                 {
@@ -1670,15 +1699,10 @@ void SceneViewPanel::WireToolOverlay()
         }
     }
 
-    static const char* kMeasureButtons[] = {
-        "MeasureToolBtn",
-        "InlineMeasureBtn"
-    };
     for (const char* id : kMeasureButtons)
     {
         if (auto* btn = dynamic_cast<Button*>(FindById(HashStringId(id))))
         {
-            btn->SetTooltip("Ruler Mode (M): drag to measure. Right-click for options.");
             if (std::string_view(id) == "MeasureToolBtn")
                 btn->SetTooltipPlacement(UIElement::TooltipPlacement::Right);
             btn->RegisterEventHandler(kEventButtonClick, [this](UIEvent&) {
@@ -1703,7 +1727,6 @@ void SceneViewPanel::WireToolOverlay()
     // Wire space toggle button (in horizontal toolbar)
     if (auto* btn = dynamic_cast<Button*>(FindById("ToolSpaceToggle"_sid)))
     {
-        btn->SetTooltip("Toggle Transform Space (X)");
         UpdateToolOverlaySpaceButton();
         btn->RegisterEventHandler(kEventButtonClick, [this](UIEvent&) {
             if (m_Controller)
@@ -2510,6 +2533,8 @@ void SceneViewPanel::PublishOverlayLayer(UIElement& viewport)
             const UIElement* element = pane.Get();
             return element ? GetSceneControllerForViewport(*element) : nullptr;
         });
+    if (auto* pane = dynamic_cast<SceneViewport*>(&viewport); pane && layer)
+        pane->WatchOverlayLayer(*layer);
     m_PublishedOverlayViewport = MakeWeakRef(&viewport);
     // The pills follow the drag across the panes, so their host is the element that holds every pane: a pane clips
     // its children to its own box. The post-drop pills stack under the overlay layer's column.

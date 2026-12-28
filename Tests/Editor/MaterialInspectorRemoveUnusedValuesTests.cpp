@@ -2,6 +2,8 @@
 // exactly the values the shader does not use out of the material file, followed by undo and redo.
 // The fixture runs the rendering loop; Tests/Editor/CMakeLists.txt says why it is registered late.
 
+#include "Assets/AssetManager.h"
+#include "Assets/AssetRegistry.h"
 #include "Assets/MaterialAsset.h"
 #include "Core/Application.h"
 #include "Core/Engine.h"
@@ -261,6 +263,29 @@ TEST_F(MaterialInspectorRemoveUnusedValuesTests, RemoveKeepsAnEditMadeOnDiskSinc
     m_History.CommitPendingEdit();
     EXPECT_NE(ReadText(m_Path).find(R"("tint": [0.5, 0.5, 0.5])"), std::string::npos)
         << "Remove wrote the loaded document over an edit made on disk";
+}
+
+// The file of the material was deleted, and another material got its name: Remove takes no value out of the other file.
+TEST_F(MaterialInspectorRemoveUnusedValuesTests, RemoveStaysOutOfTheFileThatTookTheNameOfADeletedMaterial)
+{
+    Button* remove = FindRemove();
+    ASSERT_NE(remove, nullptr);
+    AssetMetadata metadata{};
+    metadata.Guid = GUID::Generate();
+    metadata.Type = AssetType::Material;
+    metadata.Name = m_Path.stem().string();
+    metadata.Extension = m_Path.extension().string();
+    metadata.Path = m_Path;
+    AssetRegistry& registry = EngineCore::GetInstance().GetAssetManager().GetRegistry();
+    ASSERT_TRUE(registry.RegisterAssetMetadata(metadata)) << "the asset that has the path now";
+    ErrorLineCounter errors("another file has its name now");
+
+    SendClick(*remove);
+    m_History.CommitPendingEdit();
+    registry.UnregisterAsset(metadata.Guid);
+    EXPECT_EQ(ReadText(m_Path), kAuthoredFile);
+    EXPECT_EQ(m_History.GetUndoCount(), 0u);
+    EXPECT_EQ(errors.Lines(), 1);
 }
 
 // A file that cannot be written: Remove records no undo step, the line stays, and the log holds one

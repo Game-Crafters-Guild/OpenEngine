@@ -42,9 +42,8 @@ struct UIScaleProjectSettings
     // Writes every key into a "uiScale" object.
     static void WriteTo(const UI::UIScaleSettings& settings, nlohmann::json& uiScale);
 
-    // Read-only load from <workspaceRoot>/.Editor/ProjectSettings.json — the
-    // editor's game UI hosts and the build pipeline's cook. The WRITE side is
-    // Editor::SaveUIScaleProjectSettings; the settings page is the only writer.
+    // Reads <workspaceRoot>/.Editor/ProjectSettings.json for tests. The editor reads through
+    // Editor::LoadUIScaleProjectSettings, which also knows a broken file.
     static UI::UIScaleSettings Load(const std::filesystem::path& workspaceRoot);
 };
 

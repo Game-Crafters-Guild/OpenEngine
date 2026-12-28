@@ -4,9 +4,9 @@ star-look-physical.png comes from a 3067 x 900 frame; the other five pictures co
 cut at the same corners.
 
 Scene: Main.scene of the Basic3D project template. Sky Environment: TimeOfDayHours 23, MoonArcPosition 0
-(no moon), AutoMoonArc false, AnimateTimeOfDay false; the global Post Process Volume as the template
-ships it. Scene View camera: position (0, 2, 0), yaw 90, pitch 50, vertical field of view 60 degrees,
-the view's default auto exposure.
+(no moon), AutoMoonArc false, AnimateTimeOfDay false, IblIntensity 1; on the global Post Process Volume
+remove Volumetric Clouds and Color Grade and reset Bloom Effect to its defaults. Scene View camera:
+position (0, 2, 0), yaw 90, pitch 50, vertical field of view 60 degrees, the view's default auto exposure.
 
 The look pictures, star-look-<look>.png, are one window of the frame: a 48 x 32 crop with its top-left
 corner at (1606, 270), a bright blue-white star with an orange and a blue star beside it, scaled 3x

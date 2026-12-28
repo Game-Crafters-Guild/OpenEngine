@@ -136,7 +136,7 @@ private:
     bool m_Ready = false;
 
     ::GameEngine::Rendering::ComputePipelineId m_Pipe{};
-    ::GameEngine::Rendering::DescriptorSetLayoutDesc m_Layout;
+    ::GameEngine::Rendering::DescriptorSetDesc m_SetDesc;
 
     // Tile origin and its anchor stamped when the bake is recorded; the CPU sample window must
     // match the tile the slot was BAKED for, not the current camera tile.
@@ -175,6 +175,8 @@ private:
     };
     static_assert(sizeof(DisplacementSample) == sizeof(float) * 4,
                   "OceanHeightField::DisplacementSample must match a std430 vec4");
+
+    float MeasureMaxVerticalDisplacement() const;
 
     // CPU-side cache of the last successfully-read slot. Written by RecordDispatch
     // (render thread), read by Sample (ECS/physics thread) — guarded by m_Mutex.

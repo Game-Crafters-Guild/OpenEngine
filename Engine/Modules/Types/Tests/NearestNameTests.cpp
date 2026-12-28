@@ -68,3 +68,12 @@ TEST(NearestNameTests, TiesResolveToTheFirstCandidate)
     const std::vector<std::string> candidates = {"CAT", "COT"};
     EXPECT_EQ(NearestName("CUT", candidates), "CAT");
 }
+
+// A caller that acts on one name sees the tie that NearestName breaks by order.
+TEST(NearestNameTests, NearestNamesListsEveryNameOfATieInRangeOrder)
+{
+    const std::vector<std::string> candidates = {"CAT", "CUTE", "COT", "TRIPLANAR"};
+    EXPECT_EQ(NearestNames("CUT", candidates), (std::vector<std::string>{"CAT", "CUTE", "COT"}));
+    EXPECT_EQ(NearestNames("CAT", candidates), (std::vector<std::string>{"CAT"})) << "a nearer name ends the tie";
+    EXPECT_TRUE(NearestNames("COMPLETELYDIFFERENT", candidates).empty());
+}

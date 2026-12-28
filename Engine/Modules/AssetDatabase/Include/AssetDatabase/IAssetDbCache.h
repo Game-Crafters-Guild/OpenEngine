@@ -82,6 +82,25 @@ class IAssetDbCache
         bool HasFingerprint = false;
     };
 
+    // A file that a scan registered without a store row, until a reconcile has compared it with the absentees: the
+    // file can be one of them under a new path. The row keeps the mark, so a scan that was stopped before its
+    // reconcile leaves the comparison to the next one.
+    struct UnpairedFile
+    {
+        /// Derived (path-hash) GUID the file registered under.
+        GUID Guid;
+        /// Canonical path relative to the mount root.
+        std::string CanonicalRel;
+        int64_t Size = 0;
+        int64_t Mtime = 0;
+        /// OS file identity (volume+index / dev+inode); empty when unavailable.
+        std::string FileId;
+        /// Partial/sparse content hash; empty when the compute failed.
+        std::string ContentHash;
+        /// GetSessionCounter() of the session whose scan registered the file.
+        int64_t UnpairedSinceSession = 0;
+    };
+
     // One asset row + optional fingerprint for UpsertAssetBatch. Batching
     // exists for the cold-import fan-in: per-call statement prepare plus
     // one implicit transaction per row costs ~17µs each (F.2 measurement);
@@ -94,6 +113,8 @@ class IAssetDbCache
         int64_t Size = 0;
         std::string ContentHash;
         std::string FileId;
+        // Marks the row for EnumerateUnpairedFiles, with the present session. False leaves a mark as it is.
+        bool Unpaired = false;
     };
 
     virtual ~IAssetDbCache() = default;
@@ -109,7 +130,7 @@ class IAssetDbCache
     // rebuild. Either way every derived index starts empty, so a reader must
     // treat "no rows" as "nothing has been measured yet" rather than as an
     // observation about the project. Anything destructive gated on a derived
-    // index MUST consult this first â dependency edges in particular are built
+    // index MUST consult this first -- dependency edges in particular are built
     // lazily on first query and are NOT repopulated by a scan, so an empty
     // dependents count is silence, not evidence of no references.
     virtual bool WasSchemaReset() const = 0;
@@ -133,6 +154,10 @@ class IAssetDbCache
     // leave it flagged nowhere.
     virtual bool MirrorJournalRecord(const AssetRecord& record, std::string* outError = nullptr) = 0;
     virtual bool RemoveAsset(const GUID& guid, std::string* outError = nullptr) = 0;
+    // RemoveAsset for a GUID whose redirect leads to `successor`, the GUID that its file has now. The edges that the
+    // asset owns go to the successor. The edges of the files that still name the GUID stay: through them an export
+    // finds the asset, and AssetRegistry::FixUpRedirects the files to rewrite.
+    virtual bool RemoveRedirectedAsset(const GUID& guid, const GUID& successor, std::string* outError = nullptr) = 0;
     virtual bool TryGetAsset(const GUID& guid, AssetRecord& outRecord) const = 0;
     virtual std::optional<GUID> LookupGuidByPath(const std::string& canonicalPath) const = 0;
     // All GUIDs whose asset row carries missing=true. For derived-identity
@@ -160,6 +185,10 @@ class IAssetDbCache
     // critical path and is served by a covering partial index; this one reads
     // extra columns and runs only when a retention policy is armed.
     virtual std::vector<GhostRow> EnumerateGhostRows() const = 0;
+
+    virtual std::vector<UnpairedFile> EnumerateUnpairedFiles() const = 0;
+    // Removes the marks of `files` in one transaction. A file that a scan marks meanwhile keeps its mark.
+    virtual bool MarkFilesPaired(const std::vector<UnpairedFile>& files, std::string* outError = nullptr) = 0;
 
     // Per-machine monotonic session counter, incremented once per cache open.
     // Ghost age is (current - MissingSinceSession) sessions. Session count,

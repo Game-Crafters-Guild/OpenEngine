@@ -5,7 +5,8 @@
 
 #include "PhysicsECS/Components/PhysicsWorldSettingsComponent.h"
 
-#include "ECS/Query.h"
+#include "Components/OneOfMany.h"
+#include "ECS/ECSTemplates.h"
 #include "Logger/Logger.h"
 
 namespace GameEngine::PhysicsECS
@@ -16,23 +17,14 @@ void PhysicsWorldBootstrapSystem::Update(ECS::World& world, float32 /*deltaTime*
         return;
 
     Physics::PhysicsWorldSettings settings{};
-    bool foundSettings = false;
-    int settingsCount = 0;
+    const Components::OneOfMany found = Components::FindOneOfMany<Components::PhysicsWorldSettingsComponent>(world);
+    if (const auto* component = world.GetComponent<Components::PhysicsWorldSettingsComponent>(found.Entity()))
+        settings = component->settings;
 
-    world.Query<ECS::Read<GameEngine::Components::PhysicsWorldSettingsComponent>>().Each(
-        [&](ECS::EntityHandle /*e*/, const GameEngine::Components::PhysicsWorldSettingsComponent& c)
-        {
-            ++settingsCount;
-            if (!foundSettings)
-            {
-                settings = c.settings;
-                foundSettings = true;
-            }
-        });
-
-    if (settingsCount > 1)
+    if (found.Count() > 1)
     {
-        Logger::Log::Warning("[PhysicsECS] Multiple PhysicsWorldSettingsComponent found ({}); using the first one encountered", settingsCount);
+        Logger::Log::Warning("[PhysicsECS] {}",
+                             Components::OneOfManyWarning(world, found, "Physics World Settings components are on"));
     }
 
     PhysicsWorldService::Initialize(settings, world.GetJobSystem());

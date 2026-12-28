@@ -1,12 +1,13 @@
 // The Wind script API through its generated table, as a C# script calls it, on a headless engine's
-// primary world: both reads answer with the wind that SceneWindSystem built from the scene's SceneWind.
-#include "Components/SceneWind.h"
+// primary world: both reads answer with the wind that SceneWindSystem built from the global Wind Volume.
+#include "Components/Rendering/WindVolume.h"
 #include "Core/Application.h"
 #include "Core/Engine.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h"
 #include "Scripting/ScriptingABI.h"
 #include "Scripting/ScriptsConfig.h"
+#include "Engine/Rendering/WindField.h"
 #include "WindECS/Systems/SceneWindSystem.h"
 #include "scripting/Wind.script.gen.h"
 
@@ -70,16 +71,36 @@ class WindScriptApiTest : public ::testing::Test
 
 } // namespace
 
+TEST_F(WindScriptApiTest, NoWindVolumeMeansCalmBeforeAndAfterPublication)
+{
+    const Mathematics::WorldPosition point{17.0, 20.0, 8.0};
+    WindECS::SceneWindSystem system;
+    for (bool publish : {false, true})
+    {
+        if (publish)
+            system.Update(*m_World, 0.0f);
+        WindECS::Script::WindSample mean;
+        ASSERT_EQ(Table().SampleMean(&point, &mean), GE_Result_Ok);
+        EXPECT_FLOAT_EQ(mean.Velocity.Length(), 0.0f);
+        EXPECT_FLOAT_EQ(mean.Gustiness, 0.0f);
+        Mathematics::Vector3 now;
+        ASSERT_EQ(Table().SampleNow(&point, &now), GE_Result_Ok);
+        EXPECT_FLOAT_EQ(now.Length(), 0.0f);
+    }
+}
+
 TEST_F(WindScriptApiTest, BothReadsAnswerWithTheScenesWind)
 {
-    Components::SceneWind wind;
-    wind.BlowsToward = 90.0f;
+    Components::WindVolume wind;
+    wind.IsGlobal = true;
+    wind.DirectionX = 0.0f;
+    wind.DirectionZ = 1.0f;
     wind.Speed = 11.0f;
-    wind.Gustiness = 0.5f;
+    wind.Turbulence = 0.5f;
     m_World->AddComponentImmediate(m_World->CreateEntity(), wind);
     WindECS::SceneWindSystem system;
     system.Update(*m_World, 0.0f);
-    const Wind::WindQuery query = WindECS::SceneWindQuery(*m_World);
+    const auto query = Engine::Renderer::WindField::Read(*m_World);
 
     const Mathematics::WorldPosition point{1.5e5, 12.0, -3.25e4};
     WindECS::Script::WindSample mean;
@@ -96,4 +117,48 @@ TEST_F(WindScriptApiTest, BothReadsAnswerWithTheScenesWind)
     EXPECT_EQ(now.y, expected.y);
     EXPECT_EQ(now.z, expected.z);
     EXPECT_NE(now.z, mean.Velocity.z) << "the wind now carries the gust";
+}
+
+TEST_F(WindScriptApiTest, AdditiveGustinessStaysWithinTheScriptRangeAndShelterStopsIt)
+{
+    Components::WindVolume wind;
+    wind.IsGlobal = true;
+    wind.Speed = 8.0f;
+    wind.Turbulence = 0.8f;
+    m_World->AddComponentImmediate(m_World->CreateEntity(), wind);
+    wind.Priority = 1;
+    wind.BlendMode = Components::WindVolumeBlendMode::Additive;
+    auto entity = m_World->CreateEntity();
+    m_World->AddComponentImmediate(entity, wind);
+    WindECS::SceneWindSystem system;
+    Mathematics::WorldPosition point{};
+    WindECS::Script::WindSample mean;
+    system.Update(*m_World, 0.0f);
+    ASSERT_EQ(Table().SampleMean(&point, &mean), GE_Result_Ok);
+    EXPECT_FLOAT_EQ(mean.Gustiness, 0.8f);
+    EXPECT_NEAR(mean.Velocity.Length(), 16.0f, 1.0e-5f);
+
+    wind.DirectionX = -wind.DirectionX;
+    wind.DirectionZ = -wind.DirectionZ;
+    wind.Turbulence = 0.4f;
+    *m_World->GetComponentForWrite<Components::WindVolume>(entity) = wind;
+    system.Update(*m_World, 0.0f);
+    ASSERT_EQ(Table().SampleMean(&point, &mean), GE_Result_Ok);
+    EXPECT_NEAR(mean.Velocity.Length(), 0.0f, 1.0e-5f);
+    EXPECT_NEAR(mean.Gustiness, 0.6f, 1.0e-5f);
+
+    wind.Speed = 0.0f;
+    wind.Weight = 0.5f;
+    *m_World->GetComponentForWrite<Components::WindVolume>(entity) = wind;
+    system.Update(*m_World, 0.0f);
+    ASSERT_EQ(Table().SampleMean(&point, &mean), GE_Result_Ok);
+    EXPECT_NEAR(mean.Velocity.Length(), 4.0f, 1.0e-5f);
+    EXPECT_FLOAT_EQ(mean.Gustiness, 0.8f);
+    wind.Weight = 1.0f;
+    wind.BlendMode = Components::WindVolumeBlendMode::Override;
+    *m_World->GetComponentForWrite<Components::WindVolume>(entity) = wind;
+    system.Update(*m_World, 0.0f);
+    ASSERT_EQ(Table().SampleMean(&point, &mean), GE_Result_Ok);
+    EXPECT_FLOAT_EQ(mean.Gustiness, 0.0f);
+    EXPECT_FLOAT_EQ(mean.Velocity.Length(), 0.0f);
 }

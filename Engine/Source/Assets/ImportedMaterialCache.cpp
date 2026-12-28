@@ -8,7 +8,6 @@
 #include <nlohmann/json.hpp>
 
 #include <cmath>
-#include <fstream>
 #include <limits>
 #include <span>
 #include <stdexcept>
@@ -21,7 +20,9 @@ namespace {
 // Bump when the record layout or what a field means changes; a reader rejects
 // any other version and the next model load rewrites the record. Version 3
 // preserves the imported material's vertex-color policy for project warm-up.
-constexpr int kImportedMaterialCacheVersion = 3;
+// Version 4 holds a glTF material's name decoded (DecodeGltfNames), and the texture of an image whose URI has
+// escapes (ExternalGltfImageFile).
+constexpr int kImportedMaterialCacheVersion = 4;
 constexpr const char* kImportedMaterialCacheDirectory = "ModelMaterials";
 
 // JSON has no NaN or infinity (a writer emits null), so a non-finite value is
@@ -66,9 +67,118 @@ void FloatsFromJson(const nlohmann::json& value, std::span<float> out)
         out[i] = FloatFromJson(value[i]);
 }
 
+nlohmann::json ColorToJson(const Mathematics::Vector3& color)
+{
+    const float values[3] = {color.x, color.y, color.z};
+    return FloatsToJson(values);
+}
+
+Mathematics::Vector3 ColorFromJson(const nlohmann::json& value)
+{
+    float values[3] = {};
+    FloatsFromJson(value, values);
+    return {values[0], values[1], values[2]};
+}
+
+// The glTF material extensions of `material`, one key for each it uses; empty when it uses none,
+// so the record of a material without one keeps its form. Each value is an object with named keys.
+nlohmann::json ExtensionsToJson(const ImportedMaterialData& material)
+{
+    nlohmann::json out = nlohmann::json::object();
+    if (const auto& coat = material.ClearCoat)
+        out["clearCoat"] = {{"factor", FloatToJson(coat->Factor)}, {"roughness", FloatToJson(coat->Roughness)}};
+    if (!material.CoatNormalTexture.empty())
+        out["coatNormalTexture"] = material.CoatNormalTexture;
+    if (material.CoatNormalTextureTransform != ImportedMaterialData{}.CoatNormalTextureTransform)
+        out["coatNormalTextureTransform"] = FloatsToJson(material.CoatNormalTextureTransform);
+    if (const auto& sheen = material.Sheen)
+        out["sheen"] = {{"color", ColorToJson(sheen->Color)}, {"roughness", FloatToJson(sheen->Roughness)}};
+    if (material.Transmission)
+        out["transmission"] = {{"factor", FloatToJson(*material.Transmission)}};
+    if (const auto& volume = material.Volume)
+        out["volume"] = {{"thickness", FloatToJson(volume->Thickness)},
+                         {"attenuationColor", ColorToJson(volume->AttenuationColor)},
+                         {"attenuationDistance", FloatToJson(volume->AttenuationDistance)}};
+    if (material.Ior)
+        out["ior"] = {{"ior", FloatToJson(*material.Ior)}};
+    if (const auto& specular = material.Specular)
+        out["specular"] = {{"factor", FloatToJson(specular->Factor)}, {"color", ColorToJson(specular->Color)}};
+    if (const auto& anisotropy = material.Anisotropy)
+        out["anisotropy"] = {{"strength", FloatToJson(anisotropy->Strength)},
+                             {"rotation", FloatToJson(anisotropy->Rotation)}};
+    if (const auto& film = material.Iridescence)
+        out["iridescence"] = {{"factor", FloatToJson(film->Factor)}, {"ior", FloatToJson(film->Ior)},
+                              {"thicknessMax", FloatToJson(film->ThicknessMax)}};
+    return out;
+}
+
+// `value[key]` when the key is present, else `fallback`: the specification's default for a missing value.
+float FloatOr(const nlohmann::json& value, const char* key, float fallback)
+{
+    const auto it = value.find(key);
+    return it == value.end() ? fallback : FloatFromJson(*it);
+}
+
+Mathematics::Vector3 ColorOr(const nlohmann::json& value, const char* key, const Mathematics::Vector3& fallback)
+{
+    const auto it = value.find(key);
+    return it == value.end() ? fallback : ColorFromJson(*it);
+}
+
+// Reads what ExtensionsToJson writes. A missing value takes the default of its record, the specification's.
+void ExtensionsFromJson(const nlohmann::json& value, ImportedMaterialData& material)
+{
+    if (const auto it = value.find("clearCoat"); it != value.end())
+    {
+        ImportedClearCoat& coat = material.ClearCoat.emplace();
+        coat.Factor = FloatOr(*it, "factor", coat.Factor);
+        coat.Roughness = FloatOr(*it, "roughness", coat.Roughness);
+    }
+    if (value.contains("coatNormalTexture"))
+        material.CoatNormalTexture = value["coatNormalTexture"].get<String>();
+    if (const auto it = value.find("coatNormalTextureTransform"); it != value.end())
+        FloatsFromJson(*it, material.CoatNormalTextureTransform);
+    if (const auto it = value.find("sheen"); it != value.end())
+    {
+        ImportedSheen& sheen = material.Sheen.emplace();
+        sheen.Color = ColorOr(*it, "color", sheen.Color);
+        sheen.Roughness = FloatOr(*it, "roughness", sheen.Roughness);
+    }
+    if (const auto it = value.find("transmission"); it != value.end())
+        material.Transmission = FloatOr(*it, "factor", 0.0f);
+    if (const auto it = value.find("volume"); it != value.end())
+    {
+        ImportedVolume& volume = material.Volume.emplace();
+        volume.Thickness = FloatOr(*it, "thickness", volume.Thickness);
+        volume.AttenuationColor = ColorOr(*it, "attenuationColor", volume.AttenuationColor);
+        volume.AttenuationDistance = FloatOr(*it, "attenuationDistance", volume.AttenuationDistance);
+    }
+    if (const auto it = value.find("ior"); it != value.end())
+        material.Ior = FloatOr(*it, "ior", 1.5f);
+    if (const auto it = value.find("specular"); it != value.end())
+    {
+        ImportedSpecular& specular = material.Specular.emplace();
+        specular.Factor = FloatOr(*it, "factor", specular.Factor);
+        specular.Color = ColorOr(*it, "color", specular.Color);
+    }
+    if (const auto it = value.find("anisotropy"); it != value.end())
+    {
+        ImportedAnisotropy& anisotropy = material.Anisotropy.emplace();
+        anisotropy.Strength = FloatOr(*it, "strength", anisotropy.Strength);
+        anisotropy.Rotation = FloatOr(*it, "rotation", anisotropy.Rotation);
+    }
+    if (const auto it = value.find("iridescence"); it != value.end())
+    {
+        ImportedIridescence& film = material.Iridescence.emplace();
+        film.Factor = FloatOr(*it, "factor", film.Factor);
+        film.Ior = FloatOr(*it, "ior", film.Ior);
+        film.ThicknessMax = FloatOr(*it, "thicknessMax", film.ThicknessMax);
+    }
+}
+
 nlohmann::json MaterialToJson(const ImportedMaterialData& material)
 {
-    return {
+    nlohmann::json out = {
         {"name", material.Name},
         {"diffuseTexture", material.DiffuseTexture},
         {"normalTexture", material.NormalTexture},
@@ -96,6 +206,9 @@ nlohmann::json MaterialToJson(const ImportedMaterialData& material)
         {"alphaModeInferred", material.AlphaModeInferred},
         {"ignoresVertexColor", material.IgnoresVertexColor},
     };
+    if (nlohmann::json extensions = ExtensionsToJson(material); !extensions.empty())
+        out["extensions"] = std::move(extensions);
+    return out;
 }
 
 ImportedMaterialData MaterialFromJson(const nlohmann::json& value)
@@ -130,6 +243,8 @@ ImportedMaterialData MaterialFromJson(const nlohmann::json& value)
     material.AlphaCutoff = FloatFromJson(value.at("alphaCutoff"));
     material.AlphaModeInferred = value.at("alphaModeInferred").get<bool>();
     material.IgnoresVertexColor = value.at("ignoresVertexColor").get<bool>();
+    if (value.contains("extensions"))
+        ExtensionsFromJson(value["extensions"], material);
     return material;
 }
 
@@ -168,18 +283,9 @@ ImportedMaterialCacheWrite WriteImportedMaterialCache(const std::filesystem::pat
         return ImportedMaterialCacheWrite::Unchanged;
 
     std::error_code ec;
-    std::filesystem::create_directories(file.parent_path(), ec);
-    const std::filesystem::path temp = FileSystem::MakeTemporarySiblingPath(file);
-    {
-        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-        if (!out)
-            return ImportedMaterialCacheWrite::Failed;
-        out.write(contents.data(), static_cast<std::streamsize>(contents.size()));
-        if (!out)
-            return ImportedMaterialCacheWrite::Failed;
-    }
-    return FileSystem::PublishFile(temp, file) ? ImportedMaterialCacheWrite::Written
-                                               : ImportedMaterialCacheWrite::Failed;
+    std::filesystem::create_directories(FileSystem::ExtendedLengthPath(file.parent_path()), ec);
+    return FileSystem::ReplaceFileContents(file, contents) ? ImportedMaterialCacheWrite::Written
+                                                           : ImportedMaterialCacheWrite::Failed;
 }
 
 void RemoveImportedMaterialCache(const AssetRegistry& registry, const std::filesystem::path& modelPath,

@@ -19,6 +19,39 @@ namespace
 // The scale of the height fog's density noise from one octave to the next (GE_HeightFogFbm,
 // height_fog_term.glsl: the fp32 literal 2.03).
 constexpr float kHeightFogNoiseLacunarity = 2.03f;
+
+// GE_HeightFogMaxOpticalDepth (height_fog_term.glsl): the optical depth of the fog at maxDistance.
+float HeightFogMaxOpticalDepth(float density)
+{
+    const float d = Math::Clamp01(density);
+    return d * d * 4.0f;
+}
+
+// GE_HeightFogSurface (height_fog_term.glsl) gives no fog at or below this extinction.
+constexpr float kHeightFogNoFogExtinction = 1e-7f;
+
+// The distance term of GE_HeightFogSurface (height_fog_term.glsl) for a surface at or past maxDistance, with its
+// no-fog exit. The shader owns the rule; TheSkyHorizonDepthIsTheSurfaceFogsFarLimit compares the two on the GPU.
+float HeightFogFarDistanceOpticalDepth(const HeightFogParamsUBO& params)
+{
+    const float extinction = HeightFogMaxOpticalDepth(params.density) / std::max(params.maxDistance, 1.0f);
+    if (extinction <= kHeightFogNoFogExtinction)
+        return 0.0f;
+    const float segmentLength = std::max(params.maxDistance, 0.01f);
+    const float smoothLength = std::max(params.smoothLength, 0.0001f);
+    const float x = std::max(0.0f, segmentLength - std::max(params.minDistance, 0.0f));
+    float depth = 0.0f;
+    if (x < smoothLength)
+    {
+        const float invS = 1.0f / smoothLength;
+        depth = invS * invS * x * x * x - 0.5f * invS * invS * invS * x * x * x * x;
+    }
+    else
+    {
+        depth = (x - smoothLength) + 0.5f * smoothLength;
+    }
+    return depth * extinction;
+}
 } // namespace
 
 void FillHeightFogParamsUBO(const PostProcessSettings& settings, HeightFogParamsUBO& out)
@@ -86,6 +119,15 @@ void FillHeightFogParamsUBO(const PostProcessSettings& settings, HeightFogParams
     out.noiseFadeEnd = settings.HeightFogNoiseFadeEnd;
     out.skyHorizonOffset = settings.HeightFogSkyHorizonOffset;
     out.skyBottomStrength = settings.HeightFogSkyBottomStrength;
+    out.skyHorizonOpticalDepth = HeightFogSkyHorizonOpticalDepth(out);
+}
+
+float HeightFogSkyHorizonOpticalDepth(const HeightFogParamsUBO& params)
+{
+    // The height term along the horizon depends on the eye's height, so it gives no single far limit.
+    const bool distanceOnly = (params.flags & HeightFogFlagDistanceEnabled) != 0 &&
+                              (params.flags & HeightFogFlagHeightEnabled) == 0;
+    return distanceOnly ? HeightFogFarDistanceOpticalDepth(params) : HeightFogMaxOpticalDepth(params.density);
 }
 
 void SetHeightFogRenderOrigin(const Mathematics::Vector3Int& sector, HeightFogParamsUBO& out)

@@ -77,7 +77,22 @@ MeshPicking::MeshView ViewFromMesh(const Mesh& mesh)
 
 using BvhPtr = std::shared_ptr<const MeshPicking::MeshBvh>;
 
-// Where a build reads and writes the disk cache: the project's cache root, which only the
+// The folder that holds the disk cache of a registered asset, or nullopt when it has none. A source that
+// cooks on a miss owns a writable cache root. The cache root of any other source is its shipped content (a
+// packaged game's install folder), which the engine only reads, so its files go to the workspace's cache.
+std::optional<std::filesystem::path> FindDiskCacheRoot(const GUID& guid)
+{
+    EngineCore& engine = EngineCore::GetInstance();
+    const AssetRegistry& registry = engine.GetAssetManager().GetRegistry();
+    std::optional<std::filesystem::path> sourceRoot = registry.TryGetCacheRoot(guid);
+    if (!sourceRoot || registry.GetDerivedArtifactPolicy(guid).CooksOnMiss)
+        return sourceRoot;
+    if (engine.GetWorkspaceRoot().empty() || engine.IsWorkspaceRootFallback())
+        return std::nullopt;
+    return engine.GetWorkspaceRoot() / ".Cache";
+}
+
+// Where a build reads and writes the disk cache: the root that FindDiskCacheRoot gives, which only the
 // thread that asks for the build resolves, because it reads the asset registry. The build
 // itself touches no engine service. The file's key is the geometry itself (ComputeGeometryHash),
 // computed by the build.
@@ -96,11 +111,11 @@ DiskPlan PlanDisk(const GUID& guid, uint32 submesh, const Mesh& source)
     // MeshBvhDiskFormat.h forces a re-bake.
     if (!view.IsValid())
         return plan;
-    const auto root = EngineCore::GetInstance().GetAssetManager().GetRegistry().TryGetCacheRoot(guid);
+    const auto root = FindDiskCacheRoot(guid);
     if (!root.has_value())
     {
         Logger::Log::Info("[MeshBvh] disk skipped {} submesh {}: no cache root "
-                          "(likely a primitive or unregistered asset)",
+                          "(a primitive, an unregistered asset, or packaged content with no project open)",
                           guid.ToString(), submesh);
         return plan;
     }
@@ -440,17 +455,15 @@ void MeshBvhCache::InvalidateAsset(const GUID& guid,
         std::erase_if(impl.InFlight, [&guid](const auto& entry) { return entry.first.Guid == guid; });
     }
 
-    // Disk cleanup. The AssetDestroyed event arrives after the GUID has
-    // been erased from m_Assets, so TryGetCacheRoot(guid) returns nullopt
-    // for it. Fall through to the path-based overload, which only needs
-    // the source's root containment to resolve.
-    auto& mgr = EngineCore::GetInstance().GetAssetManager();
-    auto& registry = mgr.GetRegistry();
-    auto root = registry.TryGetCacheRoot(guid);
-    if (!root.has_value() && !assetPath.empty())
+    // Disk cleanup. AssetDestroyed arrives after the GUID has left the registry, so only the path names the source.
+    // A source that accepts no derived records has a fixed set of assets, so none of them is destroyed. Its cache
+    // root can be a packaged game's install folder, where the engine deletes nothing.
+    const AssetRegistry& registry = EngineCore::GetInstance().GetAssetManager().GetRegistry();
+    auto root = FindDiskCacheRoot(guid);
+    if (!root.has_value() && registry.AcceptsDerivedRecords(assetPath))
         root = registry.TryGetCacheRoot(assetPath);
     if (!root.has_value())
-        return;  // Source can't be resolved; orphan stays for startup sweep.
+        return; // No mounted source owns the asset: its cached files stay.
     InvalidateBvhCacheFiles(*root, guid);
 }
 

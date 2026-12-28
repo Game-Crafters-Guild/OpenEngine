@@ -64,6 +64,21 @@
     },
     {
       "enabled": true,
+      "id": "HZBBuild",
+      "type": "HZBBuild"
+    },
+    {
+      "enabled": true,
+      "id": "OcclusionCullP2",
+      "type": "OcclusionCullP2"
+    },
+    {
+      "enabled": true,
+      "id": "ScatterB",
+      "type": "ScatterB"
+    },
+    {
+      "enabled": true,
       "id": "DepthResolve",
       "type": "DepthResolve"
     },
@@ -109,223 +124,6 @@
       ],
       "targetBuffer": "DepthMinMaxBuffer",
       "type": "ComputeShader"
-    },
-    {
-      "buffer": "ShadowData",
-      "cascades": 4,
-      "depthBias": 0.0001,
-      "enabled": true,
-      "id": "CascadedShadowMap",
-      "maxShadowDistance": 200.0,
-      "normalBias": 0.5,
-      "resolution": 2048,
-      "splitLambda": 0.75,
-      "type": "ShadowMap"
-    },
-    {
-      "bufferUsages": {
-        "ClusterBuffer": "StorageWrite",
-        "ClusterParams": "Sampled",
-        "DepthMinMaxBuffer": "StorageRead",
-        "LightBuffer": "StorageRead",
-        "LightIndexBuffer": "StorageWrite",
-        "ViewParams": "ConstantBuffer"
-      },
-      "buffers": {
-        "ClusterBuffer": "ClusterBuffer",
-        "ClusterParams": "ClusterParams",
-        "DepthMinMaxBuffer": "DepthMinMaxBuffer",
-        "LightBuffer": "LightBuffer",
-        "LightIndexBuffer": "LightIndexBuffer",
-        "ViewParams": "ViewParams"
-      },
-      "dispatch": {
-        "x": "ceil(renderWidth / 32)",
-        "y": "ceil(renderHeight / 32)",
-        "z": 24
-      },
-      "enabled": true,
-      "id": "ClusteredLightCull",
-      "idleElide": true,
-      "requiresLights": true,
-      "shaderPkg": "Shaders/clustered_light_cull.shaderpkg",
-      "targetBuffer": "LightIndexBuffer",
-      "type": "ComputeShader",
-      "uniformWrites": {
-        "ClusterParams": {
-          "u32x4": [
-            32,
-            32,
-            24,
-            32
-          ]
-        }
-      }
-    },
-    {
-      "enabled": true,
-      "id": "Sky",
-      "output": "View.Color",
-      "type": "SkyRender"
-    },
-    {
-      "enabled": true,
-      "id": "IBLGen",
-      "type": "IBLGen"
-    },
-    {
-      "enabled": true,
-      "id": "DDGI",
-      "type": "DDGIGen"
-    },
-    {
-      "enabled": true,
-      "id": "Ocean",
-      "type": "OceanRender"
-    },
-    {
-      "colorResolveTarget": "SceneColor",
-      "enabled": true,
-      "id": "World",
-      "keywords": [
-        "ForwardPlus",
-        "Instanced",
-        "Shadows",
-        "IBL"
-      ],
-      "type": "WorldRender"
-    },
-    {
-      "enabled": true,
-      "id": "HZBBuild",
-      "type": "HZBBuild"
-    },
-    {
-      "enabled": true,
-      "id": "OcclusionCullP2",
-      "type": "OcclusionCullP2"
-    },
-    {
-      "enabled": true,
-      "id": "ScatterB",
-      "type": "ScatterB"
-    },
-    {
-      "enabled": true,
-      "id": "SortedTransparent",
-      "keywords": [
-        "ForwardPlus",
-        "Instanced",
-        "Shadows",
-        "IBL"
-      ],
-      "type": "SortedTransparent"
-    },
-    {
-      "enabled": true,
-      "id": "OceanUnderwater",
-      "mode": "underwater",
-      "type": "OceanRender"
-    },
-    {
-      "draws": [
-        "glass"
-      ],
-      "enabled": true,
-      "id": "Transmissive",
-      "keywords": [
-        "ForwardPlus",
-        "Instanced",
-        "Shadows",
-        "IBL"
-      ],
-      "type": "TransmissiveRender"
-    },
-    {
-      "enabled": true,
-      "id": "ScreenSpaceReflections",
-      "input": "SceneColor",
-      "output": "HDRSSSR",
-      "type": "ScreenSpaceReflections"
-    },
-    {
-      "alphaBlend": true,
-      "bufferUsages": {
-        "ClusterBuffer": "StorageRead",
-        "ClusterParams": "Sampled",
-        "LightIndexBuffer": "StorageRead",
-        "uExposure": "Storage"
-      },
-      "buffers": {
-        "ClusterBuffer": "ClusterBuffer",
-        "ClusterParams": "ClusterParams",
-        "LightIndexBuffer": "LightIndexBuffer",
-        "uExposure": "ExposureHistory"
-      },
-      "enabled": false,
-      "id": "ClusterDebugOverlay",
-      "output": "View.Color",
-      "shaderPkg": "Shaders/cluster_debug_overlay.shaderpkg",
-      "type": "FullscreenShader"
-    },
-    {
-      "enabled": true,
-      "id": "AtmosphericCloudLayer",
-      "inputGates": {
-        "uSkyBackdrop": "heightFogSkyColorActive"
-      },
-      "inputs": {
-        "uSceneColor": "HDRSSSR",
-        "uDepth": "View.DepthResolved",
-        "uSkyBackdrop": "SkyBackdrop"
-      },
-      "inputUsages": {
-        "uDepth": "Sampled"
-      },
-      "buffers": {
-        "uExposure": "ExposureHistory",
-        "ViewParams": "ViewParams",
-        "HeightFogParams": "HeightFogParams"
-      },
-      "bufferUsages": {
-        "uExposure": "Storage",
-        "ViewParams": "ConstantBuffer",
-        "HeightFogParams": "ConstantBuffer"
-      },
-      "output": "AtmosphericCloudLayer",
-      "passthroughInput": "uSceneColor",
-      "ppOverrides": true,
-      "pushConstants": {
-        "atmosSkyFill": 0.0,
-        "atmosVaporMass": 0.0,
-        "atmosCloudColorR": 1.0,
-        "atmosCloudColorG": 1.0,
-        "atmosCloudColorB": 1.0,
-        "atmosOpacity": 1.0,
-        "atmosFloorHeight": 900.0,
-        "atmosLayerDepth": 1800.0,
-        "atmosBodyFrequency": 0.72,
-        "atmosEdgeFrequency": 3.2,
-        "atmosEdgeBreakup": 0.58,
-        "atmosDriftAngle": 24.0,
-        "atmosDriftRate": 0.08,
-        "atmosSunFade": 0.55,
-        "atmosSkyBounce": 0.32,
-        "atmosRimBoost": 0.42,
-        "atmosOcclusion": 0.55,
-        "atmosHistoryWeight": 0.9,
-        "atmosPixelScale": 0.75
-      },
-      "samplers": {
-        "uDepth": "LinearClamp",
-        "uSceneColor": "LinearClamp",
-        "uSkyBackdrop": "LinearRepeat"
-      },
-      "shaderPkg": "Shaders/atmospheric_cloud_layer.shaderpkg",
-      "skipWhen": {
-        "atmosphericCloudActive": 0.0
-      },
-      "type": "FullscreenShader"
     },
     {
       "enabled": true,
@@ -425,15 +223,212 @@
     },
     {
       "enabled": true,
+      "id": "VolumetricCloudsShadow",
+      "shapeNoise": "CloudShapeNoise",
+      "detailNoise": "CloudDetailNoise",
+      "type": "VolumetricCloudsShadow"
+    },
+    {
+      "buffer": "ShadowData",
+      "cascades": 4,
+      "depthBias": 0.0001,
+      "enabled": true,
+      "id": "CascadedShadowMap",
+      "maxShadowDistance": 200.0,
+      "normalBias": 0.5,
+      "punctualResolution": 2048,
+      "splitLambda": 0.75,
+      "type": "ShadowMap"
+    },
+    {
+      "bufferUsages": {
+        "ClusterBuffer": "StorageWrite",
+        "ClusterParams": "Sampled",
+        "DepthMinMaxBuffer": "StorageRead",
+        "LightBuffer": "StorageRead",
+        "LightIndexBuffer": "StorageWrite",
+        "ViewParams": "ConstantBuffer"
+      },
+      "buffers": {
+        "ClusterBuffer": "ClusterBuffer",
+        "ClusterParams": "ClusterParams",
+        "DepthMinMaxBuffer": "DepthMinMaxBuffer",
+        "LightBuffer": "LightBuffer",
+        "LightIndexBuffer": "LightIndexBuffer",
+        "ViewParams": "ViewParams"
+      },
+      "dispatch": {
+        "x": "ceil(renderWidth / 32)",
+        "y": "ceil(renderHeight / 32)",
+        "z": 24
+      },
+      "enabled": true,
+      "id": "ClusteredLightCull",
+      "idleElide": true,
+      "requiresLights": true,
+      "shaderPkg": "Shaders/clustered_light_cull.shaderpkg",
+      "targetBuffer": "LightIndexBuffer",
+      "type": "ComputeShader",
+      "uniformWrites": {
+        "ClusterParams": {
+          "u32x4": [
+            32,
+            32,
+            24,
+            32
+          ]
+        }
+      }
+    },
+    {
+      "enabled": true,
+      "id": "Sky",
+      "output": "View.Color",
+      "type": "SkyRender"
+    },
+    {
+      "enabled": true,
+      "id": "IBLGen",
+      "type": "IBLGen"
+    },
+    {
+      "enabled": true,
+      "id": "DDGI",
+      "type": "DDGIGen"
+    },
+    {
+      "enabled": true,
+      "id": "Ocean",
+      "type": "OceanRender"
+    },
+    {
+      "colorResolveTarget": "SceneColor",
+      "enabled": true,
+      "id": "World",
+      "keywords": [
+        "ForwardPlus",
+        "Instanced",
+        "Shadows",
+        "IBL"
+      ],
+      "type": "WorldRender"
+    },
+    {
+      "enabled": true,
+      "id": "SortedTransparent",
+      "keywords": [
+        "ForwardPlus",
+        "Instanced",
+        "Shadows",
+        "IBL"
+      ],
+      "type": "SortedTransparent"
+    },
+    {
+      "enabled": true,
+      "id": "OceanUnderwater",
+      "mode": "underwater",
+      "type": "OceanRender"
+    },
+    {
+      "enabled": true,
+      "id": "ScreenSpaceReflections",
+      "input": "SceneColor",
+      "output": "HDRSSSR",
+      "type": "ScreenSpaceReflections"
+    },
+    {
+      "alphaBlend": true,
+      "bufferUsages": {
+        "ClusterBuffer": "StorageRead",
+        "ClusterParams": "Sampled",
+        "LightIndexBuffer": "StorageRead",
+        "uExposure": "Storage"
+      },
+      "buffers": {
+        "ClusterBuffer": "ClusterBuffer",
+        "ClusterParams": "ClusterParams",
+        "LightIndexBuffer": "LightIndexBuffer",
+        "uExposure": "ExposureHistory"
+      },
+      "enabled": false,
+      "id": "ClusterDebugOverlay",
+      "output": "View.Color",
+      "shaderPkg": "Shaders/cluster_debug_overlay.shaderpkg",
+      "type": "FullscreenShader"
+    },
+    {
+      "enabled": true,
+      "id": "AtmosphericCloudLayer",
+      "inputGates": {
+        "uSkyBackdrop": "heightFogSkyColorActive"
+      },
+      "inputs": {
+        "uSceneColor": "HDRSSSR",
+        "uDepth": "View.DepthResolved",
+        "uSkyBackdrop": "SkyBackdrop"
+      },
+      "inputUsages": {
+        "uDepth": "Sampled"
+      },
+      "buffers": {
+        "uExposure": "ExposureHistory",
+        "ViewParams": "ViewParams",
+        "HeightFogParams": "HeightFogParams"
+      },
+      "bufferUsages": {
+        "uExposure": "Storage",
+        "ViewParams": "ConstantBuffer",
+        "HeightFogParams": "ConstantBuffer"
+      },
+      "output": "AtmosphericCloudLayer",
+      "passthroughInput": "uSceneColor",
+      "ppOverrides": true,
+      "pushConstants": {
+        "atmosSkyFill": 0.0,
+        "atmosVaporMass": 0.0,
+        "atmosCloudColorR": 1.0,
+        "atmosCloudColorG": 1.0,
+        "atmosCloudColorB": 1.0,
+        "atmosOpacity": 1.0,
+        "atmosFloorHeight": 900.0,
+        "atmosLayerDepth": 1800.0,
+        "atmosBodyFrequency": 0.72,
+        "atmosEdgeFrequency": 3.2,
+        "atmosEdgeBreakup": 0.58,
+        "atmosDriftAngle": 24.0,
+        "atmosDriftRate": 0.08,
+        "atmosSunFade": 0.55,
+        "atmosSkyBounce": 0.32,
+        "atmosRimBoost": 0.42,
+        "atmosOcclusion": 0.55,
+        "atmosHistoryWeight": 0.9,
+        "atmosPixelScale": 0.75
+      },
+      "samplers": {
+        "uDepth": "LinearClamp",
+        "uSceneColor": "LinearClamp",
+        "uSkyBackdrop": "LinearRepeat"
+      },
+      "shaderPkg": "Shaders/atmospheric_cloud_layer.shaderpkg",
+      "skipWhen": {
+        "atmosphericCloudActive": 0.0
+      },
+      "type": "FullscreenShader"
+    },
+    {
+      "enabled": true,
       "id": "VolumetricCloudsParamsUpload",
       "buffer": "CloudParams",
+      "skyIrradiance": "CloudSkyIrradiance",
+      "sceneDepth": "CloudSceneDepth",
       "type": "VolumetricCloudsParamsUpload"
     },
     {
       "enabled": true,
       "id": "VolumetricCloudsMarch",
       "inputs": {
-        "uDepth": "View.DepthResolved",
+        "uDepth": "CloudSceneDepth",
         "uShapeNoise": "CloudShapeNoise",
         "uDetailNoise": "CloudDetailNoise"
       },
@@ -482,7 +477,11 @@
       "enabled": true,
       "id": "VolumetricCloudsResolve",
       "inputs": {
-        "uMarch": "CloudMarch"
+        "uMarch": "CloudMarch",
+        "uDepth": "CloudSceneDepth"
+      },
+      "inputUsages": {
+        "uDepth": "Sampled"
       },
       "buffers": {
         "ViewParams": "ViewParams",
@@ -498,6 +497,7 @@
       },
       "samplers": {
         "uMarch": "LinearClamp",
+        "uDepth": "LinearClamp",
         "uHistory": "LinearClamp"
       },
       "temporalHistory": {
@@ -520,8 +520,9 @@
       "inputs": {
         "uSceneColor": "AtmosphericCloudLayer",
         "uClouds": "CloudResolve",
-        "uDepth": "View.DepthResolved",
-        "uSkyBackdrop": "SkyBackdrop"
+        "uDepth": "CloudSceneDepth",
+        "uSkyBackdrop": "SkyBackdrop",
+        "uSkyIrradiance": "CloudSkyIrradiance"
       },
       "inputUsages": {
         "uDepth": "Sampled"
@@ -544,7 +545,8 @@
         "uClouds": "LinearClamp",
         "uDepth": "LinearClamp",
         "uSceneColor": "LinearClamp",
-        "uSkyBackdrop": "LinearRepeat"
+        "uSkyBackdrop": "LinearRepeat",
+        "uSkyIrradiance": "LinearClamp"
       },
       "shaderPkg": "Shaders/volumetric_clouds_composite.shaderpkg",
       "skipWhen": {
@@ -561,6 +563,7 @@
     {
       "clouds": "CloudResolve",
       "draws": [
+        "glass",
         "lateTransparents"
       ],
       "enabled": true,
@@ -865,6 +868,8 @@
         "ViewParams": "ViewParams",
         "uExposure": "ExposureHistory"
       },
+      "asyncCompute": false,
+      "dispatch": { "x": "targetWidth / 8", "y": "targetHeight / 8" },
       "enabled": true,
       "id": "BloomThreshold",
       "inputs": {
@@ -876,7 +881,7 @@
         "uDepth": "Sampled"
       },
       "optionalInputs": [ "uSampleDelta" ],
-      "output": "BloomA",
+      "targetTexture": "BloomA",
       "ppOverrides": true,
       "pushConstants": {
         "bloomAntiFlicker": 1,
@@ -890,16 +895,11 @@
         "useAutoExposure": 0,
         "thresholdFree": 0
       },
-      "samplers": {
-        "uDepth": "PointClamp",
-        "uHDR": "LinearClamp",
-        "uSampleDelta": "LinearClamp"
-      },
       "shaderPkg": "Shaders/bloom_threshold.shaderpkg",
       "skipWhen": {
         "bloomHighlightsActive": 0.0
       },
-      "type": "FullscreenShader"
+      "type": "ComputeShader"
     },
     {
       "enabled": true,
@@ -1123,6 +1123,8 @@
         "ViewParams": "ViewParams",
         "uExposure": "ExposureHistory"
       },
+      "asyncCompute": false,
+      "dispatch": { "x": "targetWidth / 8", "y": "targetHeight / 8" },
       "enabled": true,
       "id": "ScatteringThreshold",
       "inputs": {
@@ -1134,7 +1136,7 @@
         "uDepth": "Sampled"
       },
       "optionalInputs": [ "uSampleDelta" ],
-      "output": "ScatteringA",
+      "targetTexture": "ScatteringA",
       "ppOverrides": true,
       "pushConstants": {
         "bloomAntiFlicker": 1,
@@ -1148,16 +1150,11 @@
         "useAutoExposure": 0,
         "thresholdFree": 1
       },
-      "samplers": {
-        "uDepth": "PointClamp",
-        "uHDR": "LinearClamp",
-        "uSampleDelta": "LinearClamp"
-      },
       "shaderPkg": "Shaders/bloom_threshold.shaderpkg",
       "skipWhen": {
         "bloomScatteringActive": 0.0
       },
-      "type": "FullscreenShader"
+      "type": "ComputeShader"
     },
     {
       "enabled": true,
@@ -2130,6 +2127,12 @@
       "zeroOnCreate": true
     },
     "CloudMarch": {
+      "extent": {
+        "scale": [
+          0.5,
+          0.5
+        ]
+      },
       "format": "R16G16B16A16_FLOAT",
       "kind": "Texture",
       "scope": "PerView",
@@ -2196,7 +2199,7 @@
         "variables": {}
       },
       "usage": [
-        "RenderTarget",
+        "Storage",
         "ShaderResource"
       ]
     },
@@ -2885,7 +2888,7 @@
         "variables": {}
       },
       "usage": [
-        "RenderTarget",
+        "Storage",
         "ShaderResource"
       ]
     },

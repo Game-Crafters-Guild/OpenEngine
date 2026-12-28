@@ -6,6 +6,8 @@
 #include "Rendering/Materials/MaterialDocument.h"
 #include "Rendering/Materials/Shader/ShaderVariantKey.h"
 
+#include <optional>
+
 namespace GameEngine::Engine::Renderer
 {
 class Material;
@@ -33,6 +35,15 @@ MaterialDocument BuildCBTTerrainMaterialDocument();
 
 /// The pass keywords the feature registers with: lit Forward+ with shadows and IBL.
 Rendering::MaterialKeyword CBTTerrainMaterialKeywords();
+
+/// The keywords of the probe face material: none of the lighting keywords. A variant ORs the material's
+/// keywords into its pass keywords, so the face's world pass alone decides the light, as for a mesh there.
+Rendering::MaterialKeyword CBTTerrainProbeFaceMaterialKeywords();
+
+/// The pass keywords of the terrain's camera prepass head in a view whose world pass has `worldPassKeywords`
+/// (none when the view recorded no world pass). The feature draws the head with them, and the cook cooks them.
+Rendering::MaterialKeyword CBTTerrainPrepassHeadKeywords(
+    const std::optional<Rendering::MaterialKeyword>& worldPassKeywords);
 
 /// The camera prepass head of the terrain draw: the material's depth variant with no fragment stage,
 /// culled with the renderer's front face, as the color draw is. Null while the variant compiles.

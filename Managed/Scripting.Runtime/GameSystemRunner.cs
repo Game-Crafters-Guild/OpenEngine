@@ -47,10 +47,13 @@ namespace GameEngine.Scripting.Runtime
             public readonly string[]? RunAfter;
             public readonly string[]? RunBefore;
             public readonly AssemblyLoadContext? Owner;
+            public readonly SystemCadence Cadence;
+            public readonly SystemRate Rate;
 
             public EntitySystemRegistration(string name, int order,
                 Action<ulong, float> execute, Action destroy,
-                string[]? runAfter, string[]? runBefore, AssemblyLoadContext? owner)
+                string[]? runAfter, string[]? runBefore, AssemblyLoadContext? owner,
+                SystemCadence cadence, SystemRate rate)
             {
                 Name = name;
                 Order = order;
@@ -59,6 +62,8 @@ namespace GameEngine.Scripting.Runtime
                 RunAfter = runAfter;
                 RunBefore = runBefore;
                 Owner = owner;
+                Cadence = cadence;
+                Rate = rate;
             }
         }
 
@@ -91,18 +96,147 @@ namespace GameEngine.Scripting.Runtime
             string[]? RunAfter { get; }
             string[]? RunBefore { get; }
             AssemblyLoadContext? Owner { get; }
-            void Execute(ulong worldHandle, float deltaTime);
+            void Execute(ulong worldHandle, float gameplayDeltaTime, float realDeltaTime);
+            void ExecuteFixed(ulong worldHandle, ulong tick, double fixedDeltaSeconds);
             void Destroy();
+        }
+
+        // Matches native ECS::SimulationClock::kMaxFrameDeltaSeconds and ECS::AdvanceFixedStepAccumulator.
+        private const double kMaxFrameDeltaSeconds = 0.25;
+        private const double kFixedStepTolerance = 1.0e-5;
+
+        // The runs of a simulation system in the step `tick`, from 1. Mirrors ECS::SimulationRateStep in
+        // Engine/Modules/ECS/Include/ECS/RateSchedule.h: they come from the tick alone.
+        private static uint SimulationRuns(SystemRate rate, ulong tick, double fixedDeltaSeconds, out float stepDelta,
+            out bool losesTime)
+        {
+            losesTime = false;
+            stepDelta = (float)fixedDeltaSeconds;
+            if (rate.Kind == SystemRateKind.EveryRun)
+                return 1u;
+            if (rate.Kind == SystemRateKind.EveryNRuns)
+            {
+                stepDelta *= rate.Divisor;
+                return tick % rate.Divisor == 0ul ? 1u : 0u;
+            }
+
+            stepDelta = (float)(1.0 / rate.RateHz);
+            double periodsPerStep = fixedDeltaSeconds * rate.RateHz;
+            double runs = Math.Floor(tick * periodsPerStep + kFixedStepTolerance)
+                - Math.Floor((tick - 1.0) * periodsPerStep + kFixedStepTolerance);
+            if (!(runs >= 1.0))
+                return 0u;
+            losesTime = runs > rate.MaxCatchUp;
+            return losesTime ? rate.MaxCatchUp : (uint)runs;
+        }
+
+        // What to change in a rate that a system of the cadence cannot have, for the log; null when it can have the rate.
+        // Mirrors ECS::RateFault in Engine/Modules/ECS/Include/ECS/RateSchedule.h.
+        private static string? RateFault(SystemRate rate, SystemCadence cadence)
+        {
+            if (!rate.IsValid)
+                return "pass a finite positive RateHz with MaxCatchUp >= 1, or Divisor >= 1";
+            if (cadence == SystemCadence.Simulation && rate.Kind == SystemRateKind.Hz && rate.Time == SystemTime.Real)
+                return "a simulation system always uses the fixed step; remove SystemTime.Real";
+            return null;
+        }
+
+        private static void LogLostTime(string system, SystemRate rate, double fixedDeltaSeconds)
+        {
+            Console.Error.WriteLine(
+                $"[GameSystemRunner] System '{system}' at {rate.RateHz} Hz has more than {rate.MaxCatchUp} runs in a fixed step of {fixedDeltaSeconds} s, and the runs over that number are lost; lower the rate, or raise maxCatchUp.");
+        }
+
+        // The rate of one frame system. Frames have no number of their own, so it counts them and their time.
+        private struct RateState
+        {
+            private ulong m_counter;
+            private double m_accum; // the seconds of the frames that no run has had yet
+            private bool m_isRealTime; // the clock of m_accum
+
+            public uint ComputeSteps(SystemRate rate, float inputDt, bool isRealTime, out float stepDelta)
+            {
+                if (isRealTime != m_isRealTime)
+                {
+                    m_isRealTime = isRealTime;
+                    m_accum = 0.0;
+                }
+                if (rate.Kind == SystemRateKind.EveryRun)
+                {
+                    // Frames wait for a run only after another kind of rate.
+                    stepDelta = m_accum > 0.0 ? (float)(m_accum + inputDt) : inputDt;
+                    m_accum = 0.0;
+                    return 1u;
+                }
+                if (rate.Kind == SystemRateKind.EveryNRuns)
+                {
+                    if (float.IsFinite(inputDt) && inputDt > 0.0f)
+                        m_accum += inputDt;
+                    uint divisor = rate.Divisor > 1u ? rate.Divisor : 1u;
+                    ulong count = m_counter++;
+                    if ((count % divisor) != 0ul)
+                    {
+                        stepDelta = 0.0f;
+                        return 0u;
+                    }
+                    stepDelta = (float)m_accum;
+                    m_accum = 0.0;
+                    return 1u;
+                }
+                if (rate.Kind == SystemRateKind.Hz && rate.IsValid)
+                {
+                    // Mirrors ECS::AdvanceFixedStepAccumulator in Engine/Modules/ECS/Include/ECS/RateSchedule.h.
+                    double period = 1.0 / rate.RateHz;
+                    double threshold = period * (1.0 - kFixedStepTolerance);
+                    uint maxCatchUp = rate.MaxCatchUp > 0u ? rate.MaxCatchUp : 1u;
+                    if (float.IsFinite(inputDt) && inputDt > 0.0f)
+                        m_accum += isRealTime ? Math.Min((double)inputDt, kMaxFrameDeltaSeconds) : (double)inputDt;
+                    if (!double.IsFinite(m_accum) || m_accum < 0.0)
+                        m_accum = 0.0;
+                    uint steps = 0u;
+                    while (m_accum >= threshold && steps < maxCatchUp)
+                    {
+                        m_accum -= period;
+                        ++steps;
+                    }
+                    if (steps < maxCatchUp)
+                    {
+                        if (m_accum < 0.0 || m_accum >= period)
+                            m_accum = 0.0;
+                        stepDelta = (float)period;
+                        return steps;
+                    }
+                    double ratio = m_accum / period + kFixedStepTolerance;
+                    if (!double.IsFinite(ratio))
+                    {
+                        m_accum = 0.0;
+                    }
+                    else
+                    {
+                        double over = Math.Max(0.0, Math.Floor(ratio));
+                        double rem = m_accum - over * period;
+                        m_accum = (double.IsFinite(rem) && rem > 0.0 && rem < period) ? rem : 0.0;
+                    }
+                    stepDelta = (float)period;
+                    return steps;
+                }
+                stepDelta = 0.0f;
+                return 0u;
+            }
         }
 
         /// <summary>
         /// Wraps a <see cref="GameSystem"/> instance as a unified system entry.
-        /// Manages the full lifecycle: OnCreate, OnEnable, OnUpdate, OnDisable, OnDestroy.
+        /// Manages the full lifecycle: OnCreate, OnEnable, OnUpdate, OnFixedUpdate, OnDisable, OnDestroy.
         /// </summary>
         private sealed class GameSystemEntry : ISystemEntry
         {
             private readonly GameSystem m_system;
             private bool m_created;
+            private RateState m_frameRate;
+            private bool m_loggedInvalidFrameRate;
+            private bool m_loggedInvalidFixedRate;
+            private bool m_loggedLostTime;
 
             public GameSystemEntry(GameSystem system, string[]? runAfter = null, string[]? runBefore = null)
             {
@@ -157,9 +291,47 @@ namespace GameEngine.Scripting.Runtime
                     m_system.OnEnable();
             }
 
-            public void Execute(ulong worldHandle, float deltaTime)
+            public void Execute(ulong worldHandle, float gameplayDeltaTime, float realDeltaTime)
             {
-                m_system.OnUpdate(deltaTime);
+                SystemRate rate = m_system.UpdateRate;
+                if (RateFault(rate, SystemCadence.Frame) is string fault)
+                {
+                    if (!m_loggedInvalidFrameRate)
+                    {
+                        m_loggedInvalidFrameRate = true;
+                        Console.Error.WriteLine(
+                            $"[GameSystemRunner] System '{Name}' returned an invalid UpdateRate; falling back to EveryRun: {fault}.");
+                    }
+                    rate = SystemRate.EveryRun;
+                }
+                bool isRealTime = rate.Kind == SystemRateKind.Hz && rate.Time == SystemTime.Real;
+                float inputDt = isRealTime ? realDeltaTime : gameplayDeltaTime;
+                uint steps = m_frameRate.ComputeSteps(rate, inputDt, isRealTime, out float stepDt);
+                for (uint i = 0; i < steps; i++)
+                    m_system.OnUpdate(stepDt);
+            }
+
+            public void ExecuteFixed(ulong worldHandle, ulong tick, double fixedDeltaSeconds)
+            {
+                SystemRate rate = m_system.FixedUpdateRate;
+                if (RateFault(rate, SystemCadence.Simulation) is string fault)
+                {
+                    if (!m_loggedInvalidFixedRate)
+                    {
+                        m_loggedInvalidFixedRate = true;
+                        Console.Error.WriteLine(
+                            $"[GameSystemRunner] System '{Name}' returned an invalid FixedUpdateRate; falling back to EveryRun: {fault}.");
+                    }
+                    rate = SystemRate.EveryRun;
+                }
+                uint steps = SimulationRuns(rate, tick, fixedDeltaSeconds, out float stepDt, out bool losesTime);
+                if (losesTime && !m_loggedLostTime)
+                {
+                    m_loggedLostTime = true;
+                    LogLostTime(Name, rate, fixedDeltaSeconds);
+                }
+                for (uint i = 0; i < steps; i++)
+                    m_system.OnFixedUpdate(stepDt);
             }
 
             public void Destroy()
@@ -185,10 +357,15 @@ namespace GameEngine.Scripting.Runtime
             private readonly int m_order;
             private readonly Action<ulong, float> m_execute;
             private readonly Action m_destroy;
+            private readonly SystemCadence m_cadence;
+            private readonly SystemRate m_rate;
+            private RateState m_rateState;
+            private bool m_loggedLostTime;
             private bool m_enabled = true;
 
             public EntitySystemEntry(string name, int order, Action<ulong, float> execute, Action destroy,
-                AssemblyLoadContext? owner, string[]? runAfter = null, string[]? runBefore = null)
+                AssemblyLoadContext? owner, string[]? runAfter = null, string[]? runBefore = null,
+                SystemCadence cadence = SystemCadence.Frame, SystemRate rate = default)
             {
                 m_name = name;
                 m_order = order;
@@ -197,6 +374,17 @@ namespace GameEngine.Scripting.Runtime
                 Owner = owner;
                 RunAfter = runAfter;
                 RunBefore = runBefore;
+                m_cadence = cadence;
+                if (RateFault(rate, cadence) is string fault)
+                {
+                    Console.Error.WriteLine(
+                        $"[GameSystemRunner] Entity system '{name}' registered an invalid SystemRate; falling back to EveryRun: {fault}.");
+                    m_rate = SystemRate.EveryRun;
+                }
+                else
+                {
+                    m_rate = rate;
+                }
             }
 
             public string Name => m_name;
@@ -206,9 +394,27 @@ namespace GameEngine.Scripting.Runtime
             public string[]? RunBefore { get; }
             public AssemblyLoadContext? Owner { get; }
 
-            public void Execute(ulong worldHandle, float deltaTime)
+            public void Execute(ulong worldHandle, float gameplayDeltaTime, float realDeltaTime)
             {
-                m_execute(worldHandle, deltaTime);
+                if (m_cadence != SystemCadence.Frame) return;
+                bool isRealTime = m_rate.Kind == SystemRateKind.Hz && m_rate.Time == SystemTime.Real;
+                float inputDt = isRealTime ? realDeltaTime : gameplayDeltaTime;
+                uint steps = m_rateState.ComputeSteps(m_rate, inputDt, isRealTime, out float stepDt);
+                for (uint i = 0; i < steps; i++)
+                    m_execute(worldHandle, stepDt);
+            }
+
+            public void ExecuteFixed(ulong worldHandle, ulong tick, double fixedDeltaSeconds)
+            {
+                if (m_cadence != SystemCadence.Simulation) return;
+                uint steps = SimulationRuns(m_rate, tick, fixedDeltaSeconds, out float stepDt, out bool losesTime);
+                if (losesTime && !m_loggedLostTime)
+                {
+                    m_loggedLostTime = true;
+                    LogLostTime(m_name, m_rate, fixedDeltaSeconds);
+                }
+                for (uint i = 0; i < steps; i++)
+                    m_execute(worldHandle, stepDt);
             }
 
             public void Destroy()
@@ -218,10 +424,23 @@ namespace GameEngine.Scripting.Runtime
         }
 
         /// <summary>
-        /// Registers a source-generated IEntitySystem.
+        /// Registers a source-generated IEntitySystem with default Frame cadence and EveryRun rate.
+        /// Kept free of <see cref="SystemCadence"/>/<see cref="SystemRate"/> parameters so assemblies
+        /// referencing only <c>GameEngine.Scripting.Runtime</c> never require <c>GameEngine.Scripting.ABI</c>.
+        /// </summary>
+        public static void RegisterEntitySystem(string name, int order, Action<ulong, float> execute, Action destroy,
+            string[]? runAfter = null, string[]? runBefore = null)
+        {
+            RegisterEntitySystem(name, order, execute, destroy, SystemCadence.Frame, SystemRate.EveryRun,
+                runAfter, runBefore);
+        }
+
+        /// <summary>
+        /// Registers a source-generated IEntitySystem with an explicit cadence and rate.
         /// Called by generated [ModuleInitializer] methods when the assembly loads.
         /// </summary>
         public static void RegisterEntitySystem(string name, int order, Action<ulong, float> execute, Action destroy,
+            SystemCadence cadence, SystemRate rate = default,
             string[]? runAfter = null, string[]? runBefore = null)
         {
             var owner = ResolveOwner(execute);
@@ -232,13 +451,15 @@ namespace GameEngine.Scripting.Runtime
                 // [ModuleInitializer] runs once per assembly load, not per play-mode enter.
                 // Deduplicate by name to prevent accumulation across hot-reload cycles.
                 RemoveRegistrationByName(s_entitySystemRegistrations, name, static r => r.Name);
-                s_entitySystemRegistrations.Add(new EntitySystemRegistration(name, order, execute, destroy, runAfter, runBefore, owner));
+                s_entitySystemRegistrations.Add(new EntitySystemRegistration(
+                    name, order, execute, destroy, runAfter, runBefore, owner, cadence, rate));
                 // Also add to active list if already initialized (hot-reload during play).
                 if (s_initialized)
                 {
                     // Remove existing entry with same name to prevent duplicate execution.
                     RemoveActiveSystemByNameLocked(name);
-                    s_systems.Add(new EntitySystemEntry(name, order, execute, destroy, owner, runAfter, runBefore));
+                    s_systems.Add(new EntitySystemEntry(
+                        name, order, execute, destroy, owner, runAfter, runBefore, cadence, rate));
                     SortSystemsLocked();
                 }
             }
@@ -452,7 +673,9 @@ namespace GameEngine.Scripting.Runtime
                 // Shutdown() calls between play-mode cycles.
                 foreach (var reg in s_entitySystemRegistrations)
                 {
-                    s_systems.Add(new EntitySystemEntry(reg.Name, reg.Order, reg.Execute, reg.Destroy, reg.Owner, reg.RunAfter, reg.RunBefore));
+                    s_systems.Add(new EntitySystemEntry(
+                        reg.Name, reg.Order, reg.Execute, reg.Destroy, reg.Owner,
+                        reg.RunAfter, reg.RunBefore, reg.Cadence, reg.Rate));
                 }
 
                 // Create GameSystem instances from source-generated registrations.
@@ -542,11 +765,11 @@ namespace GameEngine.Scripting.Runtime
         }
 
         /// <summary>
-        /// Called once per frame from native ManagedSystemBridge.
-        /// Executes all enabled systems in order.
-        /// Structural changes are deferred during execution and flushed at the end.
+        /// Called once per frame from native ManagedSystemBridge with distinct scaled gameplay
+        /// and unscaled real-time deltas so <see cref="SystemTime.Real"/> rates advance while paused
+        /// or time-scaled.
         /// </summary>
-        public static void Tick(float deltaTime)
+        public static void Tick(float gameplayDeltaTime, float realDeltaTime)
         {
             if (!s_initialized) return;
 
@@ -556,7 +779,8 @@ namespace GameEngine.Scripting.Runtime
 
             // Defer structural changes so Span<T> pointers remain valid
             // during IEntitySystem chunk iteration.
-            ECS.Internal.ChunkQueryNative.SetDeferStructuralChanges(s_worldHandle, true);
+            if (s_worldHandle != 0)
+                ECS.Internal.ChunkQueryNative.SetDeferStructuralChanges(s_worldHandle, true);
             try
             {
                 for (int i = 0; i < systems.Length; i++)
@@ -565,7 +789,7 @@ namespace GameEngine.Scripting.Runtime
                     if (!entry.Enabled) continue;
                     try
                     {
-                        entry.Execute(s_worldHandle, deltaTime);
+                        entry.Execute(s_worldHandle, gameplayDeltaTime, realDeltaTime);
                     }
                     catch (Exception ex)
                     {
@@ -580,8 +804,39 @@ namespace GameEngine.Scripting.Runtime
             {
                 // Flush deferred commands (entity create/destroy, component add/remove)
                 // and reset the deferral flag so structural changes outside Tick work normally.
-                ECS.Internal.ChunkQueryNative.FlushDeferredCommands(s_worldHandle);
-                ECS.Internal.ChunkQueryNative.SetDeferStructuralChanges(s_worldHandle, false);
+                if (s_worldHandle != 0)
+                {
+                    ECS.Internal.ChunkQueryNative.FlushDeferredCommands(s_worldHandle);
+                    ECS.Internal.ChunkQueryNative.SetDeferStructuralChanges(s_worldHandle, false);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Called once per fixed SimulationClock step from native ManagedSimulationBridge, with the number of the
+        /// step, from 1, and its length. Executes GameSystem.OnFixedUpdate and Simulation-cadence IEntitySystem
+        /// instances in order; a rate counts from <paramref name="tick"/>.
+        /// The caller, ManagedRunnerLink, holds structural changes back while the systems run, and the
+        /// scheduler applies them at the end of the step.
+        /// </summary>
+        public static void TickSimulation(ulong tick, double fixedDeltaSeconds)
+        {
+            if (!s_initialized) return;
+
+            var systems = System.Threading.Volatile.Read(ref s_executionOrder);
+            for (int i = 0; i < systems.Length; i++)
+            {
+                var entry = systems[i];
+                if (!entry.Enabled) continue;
+                try
+                {
+                    entry.ExecuteFixed(s_worldHandle, tick, fixedDeltaSeconds);
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine(
+                        $"[GameSystemRunner] System '{entry.Name}' (order={entry.Order}) OnFixedUpdate threw: {ex}");
+                }
             }
         }
 
@@ -645,16 +900,10 @@ namespace GameEngine.Scripting.Runtime
 
             var worldHandle = new WorldHandle(s_worldHandle);
 
-            // Last-wins by full name: a stale assembly pending GC after hot-reload can
-            // still appear in AppDomain.GetAssemblies() next to its replacement; later
-            // load order wins so the fresh copy is the one instantiated.
             var candidates = new Dictionary<string, Type>(StringComparer.Ordinal);
 
-            foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+            foreach (var asm in ScriptAssemblies.GetLoaded())
             {
-                if (asm == null) continue;
-                if (!IsCandidateAssembly(asm)) continue;
-
                 Type[] types;
                 try { types = asm.GetTypes(); }
                 catch (ReflectionTypeLoadException e)
@@ -727,25 +976,6 @@ namespace GameEngine.Scripting.Runtime
             system.World = world;
         }
 
-        private static bool IsCandidateAssembly(Assembly a)
-        {
-            try
-            {
-                var name = a.GetName().Name ?? "";
-                if (name.StartsWith("System.", StringComparison.Ordinal)) return false;
-                if (name.StartsWith("Microsoft.", StringComparison.Ordinal)) return false;
-                if (name.StartsWith("netstandard", StringComparison.Ordinal)) return false;
-                if (name.StartsWith("mscorlib", StringComparison.Ordinal)) return false;
-                if (name.StartsWith("GameEngine.CoreBridge", StringComparison.Ordinal)) return false;
-                if (name.StartsWith("GameEngine.Editor.Managed", StringComparison.Ordinal)) return false;
-                if (name.StartsWith("GameEngine.HotReload", StringComparison.Ordinal)) return false;
-                if (name.StartsWith("GameEngine.Scripting.Runtime", StringComparison.Ordinal)) return false;
-                if (name.EndsWith(".ABI", StringComparison.Ordinal)) return false;
-                return true;
-            }
-            catch { return false; }
-        }
-
         private static void SortSystemsLocked()
         {
             SortSystemListLocked();
@@ -809,8 +1039,8 @@ namespace GameEngine.Scripting.Runtime
                         }
                         else
                         {
-                            Console.Error.WriteLine(
-                                $"[GameSystemRunner] System '{entry.Name}' declares [After(typeof({depName}))] but '{depName}' is not registered.");
+                            Console.WriteLine(
+                                $"[GameSystemRunner] System '{entry.Name}' declares [After(typeof({depName}))] but '{depName}' is not registered; the system runs without this constraint.");
                         }
                     }
                 }
@@ -827,8 +1057,8 @@ namespace GameEngine.Scripting.Runtime
                         }
                         else
                         {
-                            Console.Error.WriteLine(
-                                $"[GameSystemRunner] System '{entry.Name}' declares [Before(typeof({depName}))] but '{depName}' is not registered.");
+                            Console.WriteLine(
+                                $"[GameSystemRunner] System '{entry.Name}' declares [Before(typeof({depName}))] but '{depName}' is not registered; the system runs without this constraint.");
                         }
                     }
                 }

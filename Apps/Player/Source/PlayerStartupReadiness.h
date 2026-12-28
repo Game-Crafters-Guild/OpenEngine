@@ -18,16 +18,17 @@ struct SceneLoadRequest;
 SceneLoadRequest MakeStartupSceneLoadRequest(std::filesystem::path scene,
                                              std::function<void(SceneLoadInstantiated&)> onInstantiated);
 
-/// Whether the Player's startup scene is ready for its startup line and its --screenshot
-/// capture: the scene loader revealed it and its spline recipes are settled. The wait has no
-/// clock: each recipe's own hold budget bounds it.
+/// Whether the Player's start has ended, for its startup line and its --screenshot capture: the scene
+/// loads of the start have ended and the spline recipes are settled. The wait has no clock: each
+/// recipe's own hold budget bounds it.
 class PlayerStartupReadiness
 {
 public:
     /// Starts the wait for the startup scene that just opened.
     void Begin();
-    /// Advances the wait by one frame. Returns true on the frame the scene becomes ready.
-    bool Update(bool revealed, bool recipesSettled, float64 deltaSeconds);
+    /// Advances the wait by one frame. `sceneLoadsEnded`: the startup load has ended, and the game replaces no scene.
+    /// Returns true on the frame the start ends.
+    bool Update(bool sceneLoadsEnded, bool recipesSettled, float64 deltaSeconds);
 
     [[nodiscard]] bool IsPending() const;
     [[nodiscard]] uint32 Frames() const;

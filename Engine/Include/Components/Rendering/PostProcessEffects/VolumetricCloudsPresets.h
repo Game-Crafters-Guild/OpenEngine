@@ -16,11 +16,33 @@ namespace Components {
 //     0.6 gives the small tiled cells of a mackerel sky.
 //   DensityOffset — coverage. The shape noise must clear -DensityOffset*0.1, so
 //     less negative = more sky covered.
-//   AbsorptionTowardSun + DarknessThreshold — how dark the undersides go. A
-//     thunderhead is mostly this pair.
+//   AbsorptionTowardSun — how dark the undersides go. A thunderhead is mostly
+//     this one. DarknessThreshold is their floor where MultipleScattering is
+//     below 1.
+//   BaseBrightness — 0.3 is about white paper in the same sun; well above it the
+//     sunlit side reaches white and loses its shape.
 inline void ApplyVolumetricCloudsPreset(VolumetricClouds& c, VolumetricCloudsPreset preset)
 {
     c.Preset = preset;
+    if (preset == VolumetricCloudsPreset::Custom)
+        return;
+
+    // Start from the defaults, so a preset gives one sky whatever the clouds held. What names no sky stays: on or
+    // off, the shadows on the world, the scroll offsets, and the speed of the clouds' clock.
+    const VolumetricClouds before = c;
+    c = VolumetricClouds{};
+    c.Preset = preset;
+    c.Enabled = before.Enabled;
+    c.CastShadows = before.CastShadows;
+    c.ShadowStrength = before.ShadowStrength;
+    c.ShadowDistance = before.ShadowDistance;
+    c.TimeScale = before.TimeScale;
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        c.ShapeOffset[axis] = before.ShapeOffset[axis];
+        c.DetailOffset[axis] = before.DetailOffset[axis];
+    }
+
     switch (preset)
     {
     case VolumetricCloudsPreset::Custom:
@@ -37,7 +59,7 @@ inline void ApplyVolumetricCloudsPreset(VolumetricClouds& c, VolumetricCloudsPre
         c.LightAbsorptionThroughCloud = 1.0f;
         c.LightAbsorptionTowardSun = 1.0f;
         c.DarknessThreshold = 0.2f;
-        c.BaseBrightness = 0.8f;
+        c.BaseBrightness = 0.4f;
         c.BaseSpeed = 0.25f;
         return;
 
@@ -53,7 +75,7 @@ inline void ApplyVolumetricCloudsPreset(VolumetricClouds& c, VolumetricCloudsPre
         c.LightAbsorptionThroughCloud = 0.8f;
         c.LightAbsorptionTowardSun = 0.7f;
         c.DarknessThreshold = 0.35f;
-        c.BaseBrightness = 0.9f;
+        c.BaseBrightness = 0.4f;
         c.BaseSpeed = 0.35f;
         return;
 
@@ -74,7 +96,7 @@ inline void ApplyVolumetricCloudsPreset(VolumetricClouds& c, VolumetricCloudsPre
         c.LightAbsorptionThroughCloud = 0.8f;
         c.LightAbsorptionTowardSun = 1.2f;
         c.DarknessThreshold = 0.3f;
-        c.BaseBrightness = 0.72f;
+        c.BaseBrightness = 0.4f;
         c.PhaseFactor = 0.1f;
         c.StepSize = 14.0f;
         c.BaseSpeed = 0.15f;
@@ -90,12 +112,12 @@ inline void ApplyVolumetricCloudsPreset(VolumetricClouds& c, VolumetricCloudsPre
         c.DensityOffset = -4.6f;
         c.DetailNoiseWeight = 0.15f;
         c.LightAbsorptionThroughCloud = 1.15f;
-        c.LightAbsorptionTowardSun = 1.9f;
-        // Deep enough to go dark, but a threshold of 0.16 keeps the bases grey
-        // rather than crushing them to black.
+        c.LightAbsorptionTowardSun = 1.3f;
+        // The floor for single scattering alone; with it the sky's light keeps
+        // the bases grey.
         c.DarknessThreshold = 0.16f;
         c.ForwardScattering = 0.9f;
-        c.BaseBrightness = 0.6f;
+        c.BaseBrightness = 0.35f;
         c.StepSize = 18.0f; // the deck is deep; keep the march affordable
         c.BaseSpeed = 0.2f;
         return;
@@ -115,7 +137,7 @@ inline void ApplyVolumetricCloudsPreset(VolumetricClouds& c, VolumetricCloudsPre
         c.LightAbsorptionThroughCloud = 0.45f;
         c.LightAbsorptionTowardSun = 0.35f;
         c.DarknessThreshold = 0.65f;
-        c.BaseBrightness = 1.0f;
+        c.BaseBrightness = 0.4f;
         c.StepSize = 14.0f;
         c.BaseSpeed = 0.5f;
         return;
@@ -130,10 +152,29 @@ inline void ApplyVolumetricCloudsPreset(VolumetricClouds& c, VolumetricCloudsPre
         c.DensityOffset = -5.4f;
         c.DetailNoiseWeight = 0.25f;
         c.LightAbsorptionThroughCloud = 1.2f;
-        c.LightAbsorptionTowardSun = 1.8f;
+        c.LightAbsorptionTowardSun = 1.5f;
         c.DarknessThreshold = 0.14f;
-        c.BaseBrightness = 0.7f;
+        c.BaseBrightness = 0.4f;
         c.BaseSpeed = 0.3f;
+        return;
+
+    // Many small ragged cumulus in a layer wide enough to come down toward the horizon: the clouds of a new scene.
+    // The step is long for the size of the clouds; the strong fine erosion and the steadier history cover it.
+    case VolumetricCloudsPreset::CumulusField:
+        c.Radius = 24000.0f;
+        c.Altitude = 1600.0f;
+        c.Thickness = 1600.0f;
+        c.CloudScale = 0.11f;
+        c.DensityMultiplier = 0.35f;
+        c.DensityOffset = -5.0f;
+        c.DetailNoiseScale = 22.0f;
+        c.DetailNoiseWeight = 2.5f;
+        c.LightAbsorptionThroughCloud = 0.7f;
+        c.LightAbsorptionTowardSun = 0.7f;
+        c.BaseBrightness = 0.2f;
+        c.NumStepsLight = 3;
+        c.StepSize = 40.0f;
+        c.HistoryWeight = 0.94f;
         return;
     }
 }

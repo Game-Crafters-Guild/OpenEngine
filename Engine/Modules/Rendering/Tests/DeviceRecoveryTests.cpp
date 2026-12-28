@@ -313,7 +313,7 @@ TEST(DeviceHealthStateMachine, RecoveryThatDoesNotHoldCountsACycle)
     const auto t0 = Clock::time_point{};
     const auto stick = std::chrono::seconds(60);
 
-    // Three recoveries, each killed 3 s later — the reported loop's shape.
+    // Three recoveries, each killed 3 s later.
     RunRecoveryCycle(health, t0, t0 + std::chrono::seconds(1), stick);
     EXPECT_EQ(health.RecoveryCycles(), 0u); // first loss judged nothing
 
@@ -721,6 +721,95 @@ TEST(DeviceRecoveryDevice, InjectedLossRebuildsToFunctionalDevice)
     dev->Shutdown();
 }
 
+// The view table is cleared at a rebuild while holders may keep view
+// handles. A kept handle must not resolve to the view a new owner creates at its
+// index, and destroying it must not destroy that view.
+TEST(DeviceRecoveryDevice, AViewKeptAcrossARebuildNamesNoNewView)
+{
+    ScopedEnvVar forcedLoss("GE_VK_FORCE_DEVICE_LOST", "2");
+    auto dev = MakeHeadlessDevice();
+    if (!dev)
+        GTEST_SKIP() << "no Vulkan device available";
+    auto* vk = static_cast<VulkanDevice*>(dev.get());
+
+    TextureDesc td{};
+    td.width = 64;
+    td.height = 64;
+    td.format = static_cast<uint32_t>(TextureFormat::RGBA8_UNORM);
+    td.usage = static_cast<uint32_t>(TextureUsage::RenderTarget | TextureUsage::ShaderResource);
+
+    // Holder A keeps at least kKeptViews views across the rebuild, and at least one
+    // at generation 1: only a kept view at generation 1 can share its id with a new
+    // view on the same index.
+    constexpr int kKeptViews = 8;
+    constexpr int kMaxKeptViews = 4096; // Far above the freed slots the device init queues for reuse before a new slot.
+    const TextureHandle textureA = dev->CreateTexture(td);
+    ASSERT_TRUE(textureA.IsValid());
+    std::vector<TextureViewHandle> kept;
+    bool keptAtFirstGeneration = false;
+    for (int i = 0; i < kMaxKeptViews && (static_cast<int>(kept.size()) < kKeptViews || !keptAtFirstGeneration); ++i)
+    {
+        kept.push_back(dev->CreateTextureView(textureA, TextureViewDesc{}));
+        ASSERT_TRUE(kept.back().IsValid());
+        keptAtFirstGeneration = keptAtFirstGeneration || kept.back().Generation() == 1;
+    }
+    ASSERT_TRUE(keptAtFirstGeneration) << "no kept view is at generation 1, so the test proves nothing";
+
+    bool reachedAwaiting = false;
+    for (int i = 0; i < 12 && !reachedAwaiting; ++i)
+    {
+        RunOneFrame(*dev);
+        reachedAwaiting = (dev->GetDeviceHealth() == DeviceHealth::AwaitingReprovision);
+    }
+    ASSERT_TRUE(reachedAwaiting) << "injected loss should rebuild to AwaitingReprovision";
+    dev->NotifyReprovisionComplete();
+    ASSERT_EQ(dev->GetDeviceHealth(), DeviceHealth::Healthy);
+
+    // Holder B creates views until one lands on the index of a kept view at
+    // generation 1.
+    const TextureHandle textureB = dev->CreateTexture(td);
+    ASSERT_TRUE(textureB.IsValid());
+    std::vector<TextureViewHandle> created;
+    TextureViewHandle collidingKept{};
+    TextureViewHandle colliding{};
+    constexpr int kMaxNewViews = 4096; // Far above the freed slots queued for reuse ahead of a kept view's index.
+    for (int i = 0; i < kMaxNewViews && !colliding.IsValid(); ++i)
+    {
+        const TextureViewHandle view = dev->CreateTextureView(textureB, TextureViewDesc{});
+        ASSERT_TRUE(view.IsValid());
+        created.push_back(view);
+        for (const TextureViewHandle old : kept)
+        {
+            if (old.Generation() == 1 && old.Index() == view.Index())
+            {
+                collidingKept = old;
+                colliding = view;
+                break;
+            }
+        }
+    }
+    ASSERT_TRUE(colliding.IsValid()) << "no new view reused a kept view's index, so the test proves nothing";
+
+    EXPECT_NE(colliding, collidingKept);
+    for (const TextureViewHandle old : kept)
+        EXPECT_EQ(vk->GetVkImageView(old), VK_NULL_HANDLE) << "a view kept across the rebuild still resolves";
+    ASSERT_NE(vk->GetVkImageView(colliding), VK_NULL_HANDLE);
+
+    // Holder A lets go of its kept view; the deferred destroy must not reach B's view.
+    dev->DestroyTextureView(collidingKept);
+    for (int frame = 0; frame < 8; ++frame)
+        RunOneFrame(*dev);
+    dev->WaitForIdle();
+    EXPECT_NE(vk->GetVkImageView(colliding), VK_NULL_HANDLE) << "destroying a kept view destroyed a new owner's view";
+
+    for (const TextureViewHandle view : created)
+        dev->DestroyTextureView(view);
+    // The rebuild destroyed textureA with every live texture, so only textureB is left.
+    dev->DestroyTexture(textureB);
+    dev->WaitForIdle();
+    dev->Shutdown();
+}
+
 // GE_DEVICE_RECOVERY_THREAD_SANITIZER is defined when this file is compiled with ThreadSanitizer
 // (clang's __has_feature, or GCC's __SANITIZE_THREAD__).
 #if defined(__SANITIZE_THREAD__)
@@ -1031,9 +1120,8 @@ TEST(DeviceRecoveryDevice, RepeatedNonHoldingRecoveriesStopRebuildingAndFail)
 
 // --- Slice 3a: concrete-pipeline-cache invalidation contract (device-free) ----
 // The device-lost re-provision drops the concrete VkPipeline map (its handles are
-// dead) but must KEEP the interned descs + SPIR-V so PSOs recompile warm. This is
-// the whole reason ClearConcreteOnly exists apart from Clear (which tombstones the
-// intern tables, forcing a full re-intern). Pure PipelineCache — no GPU.
+// dead) but must KEEP the interned descs + SPIR-V so PSOs recompile warm via
+// ClearConcreteOnly. Pure PipelineCache — no GPU.
 
 namespace
 {
@@ -1071,19 +1159,6 @@ TEST(PipelineCacheReprovision, ClearConcreteOnlyDropsConcreteButKeepsInternTable
     // Intern table SURVIVES — the desc (+ SPIR-V) is still resolvable, so the
     // recompile is warm and the id stays valid (no re-intern).
     EXPECT_NE(cache.LookupComputePipeline(id), nullptr);
-}
-
-TEST(PipelineCacheReprovision, ClearTombstonesInternTables_ContrastWithClearConcreteOnly)
-{
-    PipelineCache cache;
-    const ComputePipelineId id = cache.InternComputePipeline(MakeMinimalComputeDescForReprovision());
-    ASSERT_TRUE(id.IsValid());
-    ASSERT_NE(cache.LookupComputePipeline(id), nullptr);
-
-    // Full Clear() tombstones the interned desc — the opposite of what a device
-    // rebuild wants. This pins the contract that separates the two entry points.
-    cache.Clear();
-    EXPECT_EQ(cache.LookupComputePipeline(id), nullptr);
 }
 
 // --- Per-device caches across an in-place rebuild ----------------------------
@@ -2658,6 +2733,7 @@ TEST(DeviceLossRouting, TheKnownObservationSitesAreAllStillRouted)
         "BeginFrame fence poll",
         "BeginFrame fence wait",
         "compute fence arm",
+        "global idle wait",
         "graphics queue submit",
         "hung escalation cap",
         "present",

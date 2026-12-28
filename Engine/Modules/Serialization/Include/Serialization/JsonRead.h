@@ -3,12 +3,17 @@
 #include "Mathematics/Quaternion.h"
 #include "Mathematics/Vector3.h"
 #include "Mathematics/Vector4.h"
+#include "Types/NearestName.h"
+#include "Types/ParseNumber.h"
+#include "Types/StringUtils.h"
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <format>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -19,8 +24,7 @@
 
 // Reading authored JSON without throwing. A decode reports a file it cannot read by refusing it,
 // with the reason, and never by throwing: the web build links without exception catching, so a
-// throw there aborts the module. These read what nlohmann::json's parse() and value() read and
-// refuse exactly what those throw on.
+// throw there aborts the module.
 
 namespace GameEngine::Serialization
 {
@@ -43,13 +47,23 @@ inline std::string Quoted(std::string_view text)
     return std::format("{}... ({} bytes)", JsonStringLiteral(text.substr(0, kQuotedTextLimit)), text.size());
 }
 
+/// Whether `// ...` and `/* ... */` may stand in a JSON text.
+enum class JsonComments : uint8_t
+{
+    Refused,
+    Ignored,
+};
+
 /// Parses `text` as JSON without throwing. Returns false when it is not JSON, with `outError`
 /// naming where and why ("parse error at line 3, column 7: syntax error ..."), the text it last
 /// read quoted and bounded. A syntax error quotes the last bytes it read, which end where the parse
 /// stopped; a number overflow quotes the start of the number.
-inline bool ParseJson(std::string_view text, nlohmann::json& outDocument, std::string& outError)
+inline bool ParseJson(std::string_view text, nlohmann::json& outDocument, std::string& outError,
+                      JsonComments comments = JsonComments::Refused)
 {
-    outDocument = nlohmann::json::parse(text.begin(), text.end(), nullptr, /*allow_exceptions=*/false);
+    const bool ignoresComments = comments == JsonComments::Ignored;
+    outDocument =
+        nlohmann::json::parse(text.begin(), text.end(), nullptr, /*allow_exceptions=*/false, ignoresComments);
     if (!outDocument.is_discarded())
         return true;
 
@@ -134,7 +148,8 @@ inline bool ParseJson(std::string_view text, nlohmann::json& outDocument, std::s
         std::string_view m_Text;
     };
     ParseErrorRecorder recorder(text);
-    nlohmann::json::sax_parse(text.begin(), text.end(), &recorder);
+    nlohmann::json::sax_parse(text.begin(), text.end(), &recorder, nlohmann::json::input_format_t::json,
+                              /*strict=*/true, ignoresComments);
     outError = recorder.Error.empty() ? std::string("the text is not JSON") : std::move(recorder.Error);
     outDocument = nlohmann::json();
     return false;
@@ -177,11 +192,11 @@ enum class FieldPresence : uint8_t
 /**
  * @brief Reads the fields of JSON objects into C++ values without throwing.
  *
- * A value of a type the field cannot hold is refused: the field keeps its value, and the first
- * refusal is kept for the caller to report ("'globals.maxDistance' is a string; write it as a
- * number"). A field takes what nlohmann::json's value() takes: a std::string takes a string,
- * a bool takes true or false, and an arithmetic field takes a number or true or false, converted
- * as value() converts it.
+ * A value the field cannot hold is refused: the field keeps its value, and the first refusal is
+ * kept for the caller to report ("'globals.maxDistance' is a string; write it as a number").
+ * Strings take strings, booleans take true or false, integers take JSON integers, written with no
+ * decimal point or exponent, within the type's range, and floating-point fields take JSON numbers
+ * that round to a finite value.
  */
 class JsonFieldReader
 {
@@ -222,13 +237,57 @@ class JsonFieldReader
             else
                 RefuseValue(value, name, "true or false");
         }
+        else if constexpr (std::is_floating_point_v<T>)
+        {
+            if (!value.is_number())
+            {
+                RefuseValue(value, name, "a number");
+                return;
+            }
+            const double number = value.get<double>();
+            if constexpr (std::is_same_v<T, float>)
+            {
+                if (RoundsToFiniteFloat(number))
+                    out = static_cast<float>(number);
+                else
+                    RefuseNumber(value, name, FloatRangeForm());
+            }
+            else
+            {
+                if (std::isfinite(number))
+                    out = static_cast<T>(number);
+                else
+                    RefuseNumber(value, name, "a finite number");
+            }
+        }
         else
         {
-            static_assert(std::is_arithmetic_v<T>, "JsonFieldReader reads strings, booleans and numbers");
-            if (value.is_number() || value.is_boolean())
-                out = value.get<T>();
+            static_assert(kIsIntegerType<T>, "JsonFieldReader reads strings, booleans and numbers");
+            if (value.is_number_unsigned())
+            {
+                if (const uint64_t number = value.get<uint64_t>(); std::in_range<T>(number))
+                {
+                    out = static_cast<T>(number);
+                    return;
+                }
+            }
+            else if (value.is_number_integer())
+            {
+                if (const int64_t number = value.get<int64_t>(); std::in_range<T>(number))
+                {
+                    out = static_cast<T>(number);
+                    return;
+                }
+            }
+            if (value.is_number())
+            {
+                const bool explainIntegerForm = value.is_number_float() && std::isfinite(value.get<double>());
+                RefuseNumber(value, name, WholeNumberRangeForm<T>(explainIntegerForm));
+            }
             else
-                RefuseValue(value, name, "a number");
+            {
+                RefuseValue(value, name, WholeNumberRangeForm<T>());
+            }
         }
     }
 
@@ -267,6 +326,28 @@ class JsonFieldReader
         return Mathematics::Quaternion(components[0], components[1], components[2], components[3]);
     }
 
+    /// Refuses the first field of `object` that the list `allowed` does not name, for a format that has no place for
+    /// other fields. `kind` says what the object is ("a clip"). `object` itself is refused when it is not a JSON object.
+    template <typename Range>
+    void RefuseUnknownFields(const nlohmann::json& object, const Range& allowed, std::string_view kind)
+    {
+        if (!object.is_object())
+        {
+            Refuse(std::format("{} is {}; write it as an object", ContextName(), DescribeJsonValue(object)));
+            return;
+        }
+        for (const auto& item : object.items())
+        {
+            const std::string& key = item.key();
+            if (std::find(allowed.begin(), allowed.end(), key) != allowed.end())
+                continue;
+            const std::string where = m_Context.empty() ? std::string() : " in " + ContextName();
+            Refuse(std::format("{}{} is not a field of {}{}; the fields are: {}", Quoted(key), where, kind,
+                               NearestNameSuffix(key, allowed), Join(allowed, ", ")));
+            return;
+        }
+    }
+
     /// Refuses `value`, named `name` after the context, with `expected` as the form to write. For a
     /// field whose caller checks the value's type itself, such as one that takes several types.
     void RefuseValue(const nlohmann::json& value, std::string_view name, std::string_view expected)
@@ -274,10 +355,69 @@ class JsonFieldReader
         Refuse(std::format("{} is {}; write it as {}", QualifiedName(name), DescribeJsonValue(value), expected));
     }
 
+    /// Refuses `text`, the value of the string field `name` after the context, for a word that the field does not take. The
+    /// refusal quotes it.
+    void RefuseText(std::string_view text, std::string_view name, std::string_view expected)
+    {
+        Refuse(std::format("{} is {}; write it as {}", QualifiedName(name), Quoted(text), expected));
+    }
+
     bool Refused() const { return !m_Refusal.empty(); }
     const std::string& Refusal() const { return m_Refusal; }
 
   private:
+    /// True when `T` is a signed or unsigned integer type accepted by std::in_range.
+    template <typename T>
+    static constexpr bool kIsIntegerType =
+        std::is_integral_v<T> && !std::is_same_v<T, bool> && !std::is_same_v<T, char> &&
+        !std::is_same_v<T, wchar_t> && !std::is_same_v<T, char8_t> && !std::is_same_v<T, char16_t> &&
+        !std::is_same_v<T, char32_t>;
+
+    /// The expected range phrasing for an integer field of type `T`. When `explainIntegerForm` is
+    /// true (the input was a finite JSON float such as 4.0 or 1e2), also states how to write it.
+    template <typename T>
+    static std::string WholeNumberRangeForm(bool explainIntegerForm = false)
+    {
+        const std::string_view kind =
+            explainIntegerForm ? "a whole number with no decimal point or exponent, from" : "a whole number from";
+        if constexpr (std::is_signed_v<T>)
+        {
+            return std::format("{} {} to {}", kind,
+                               static_cast<int64_t>(std::numeric_limits<T>::min()),
+                               static_cast<int64_t>(std::numeric_limits<T>::max()));
+        }
+        else
+        {
+            return std::format("{} {} to {}", kind,
+                               static_cast<uint64_t>(std::numeric_limits<T>::min()),
+                               static_cast<uint64_t>(std::numeric_limits<T>::max()));
+        }
+    }
+
+    /// Refuses a JSON number `value`, named `name` after the context, showing the number as the JSON library prints it
+    /// (1e2 prints as 100.0), or "a non-finite number" for an in-memory infinity or NaN, which JSON prints as null.
+    void RefuseNumber(const nlohmann::json& value, std::string_view name, std::string_view expected)
+    {
+        Refuse(std::format("{} is {}; write it as {}", QualifiedName(name), DescribeNumber(value), expected));
+    }
+
+    /// How a refusal names a JSON number: its text when finite, or "a non-finite number" when an
+    /// in-memory document holds infinity or NaN (nlohmann::json::dump writes those as "null").
+    static std::string DescribeNumber(const nlohmann::json& value)
+    {
+        if (value.is_number_float() && !std::isfinite(value.get<double>()))
+            return "a non-finite number";
+        return value.dump();
+    }
+
+    /// The expected range phrasing for a 32-bit float field.
+    static std::string FloatRangeForm()
+    {
+        return std::format("a number from {:.1e} to {:.1e}",
+                           std::numeric_limits<float>::lowest(),
+                           std::numeric_limits<float>::max());
+    }
+
     /// Field `key` of `object` when it is an array of at least `minimumSize` elements; null when
     /// `object` is not an object or the field is absent. A field of another shape, or an absent
     /// Required one, is refused, with `expected` as the form to write, and gives null.

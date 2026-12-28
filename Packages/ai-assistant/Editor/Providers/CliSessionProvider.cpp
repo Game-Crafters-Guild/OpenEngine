@@ -128,19 +128,6 @@ std::vector<Platform::EnvironmentEdit> StrippedEnvironment()
     return edits;
 }
 
-// On Windows, a .cmd or .bat script runs through cmd.exe, which reparses every argument;
-// npm's `claude.cmd` shim is one. Other platforms run no such scripts.
-bool IsCommandScript(const std::string& executable)
-{
-#if defined(_WIN32)
-    const std::string extension = std::filesystem::path(executable).extension().string();
-    return EqualsIgnoreCase(extension, ".cmd") || EqualsIgnoreCase(extension, ".bat");
-#else
-    (void)executable;
-    return false;
-#endif
-}
-
 // The last non-empty line of `text`, cut at kMaxQuotedStderrChars.
 std::string LastLine(std::string_view text)
 {
@@ -308,6 +295,18 @@ std::vector<SetupStep> CliSessionProvider::SetupPlan() const
     return {{.Name = program, .Found = "Finds " + program + " and reads its version."},
             {.Name = std::string(kLoggedInStep),
              .Found = "Checks your " + program + " login."}};
+}
+
+// On Windows, a .cmd or .bat script runs through cmd.exe, which reparses every argument;
+// npm's `claude.cmd` shim is one. Other platforms run no such scripts.
+bool CliSessionProvider::IsCommandScript(std::string_view executable)
+{
+#if defined(_WIN32)
+    return EndsWithIgnoreCase(executable, ".cmd") || EndsWithIgnoreCase(executable, ".bat");
+#else
+    (void)executable;
+    return false;
+#endif
 }
 
 SetupStep CliSessionProvider::PlannedToolsStep()
@@ -481,7 +480,7 @@ CliSessionProvider::CommandOutput CliSessionProvider::RunProgram(const std::stri
     output.FirstOutput = FirstNonEmptyLine(output.Stdout);
     if (output.FirstOutput.empty())
         output.FirstOutput = FirstNonEmptyLine(output.Stderr);
-    const std::string command = std::filesystem::path(executable).stem().string() + " " + Join(arguments, " ");
+    const std::string command = PathToUtf8(PathFromUtf8(executable).stem()) + " " + Join(arguments, " ");
     if (run.cancelled && cancel.IsCancelled())
     {
         output.Failure = "Stopped";
@@ -513,7 +512,7 @@ std::string CliSessionProvider::ProgramFix(SetupSurface surface) const
     case SetupSurface::SettingsPage:
         return "Click Find it or Browse to pick " + ProgramToPick() + ", or " + InstallSource() + ".";
     case SetupSurface::PanelNotice:
-        return "Click Set up to find it, or " + InstallSource() + ", then click Check.";
+        return "Click Open settings to find it, or " + InstallSource() + ", then click Check setup.";
     case SetupSurface::Panel:
         break;
     }
@@ -529,7 +528,7 @@ std::string CliSessionProvider::ProgramFile() const
 std::string CliSessionProvider::TerminalFix(std::string_view command, SetupSurface surface)
 {
     const char* then = surface == SetupSurface::SettingsPage  ? "click Check again"
-                       : surface == SetupSurface::PanelNotice ? "click Check"
+                       : surface == SetupSurface::PanelNotice ? "click Check setup"
                                                               : "send the prompt again";
     return "Run \"" + std::string(command) + "\" in a terminal, then " + then + ".";
 }

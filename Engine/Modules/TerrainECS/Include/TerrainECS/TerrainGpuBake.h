@@ -3,34 +3,22 @@
 #include "ECS/ECS.h"
 #include "Types/Types.h"
 
-#include <cstdlib>
 #include <vector>
 
-// The CPU side of the GPU terrain height bake: the kill switch, the rows the kernel
-// (terrain_height_bake.comp) reads, and the report of why a bake stays on the CPU. A bake that holds
-// one modifier or tile the kernel cannot express runs whole on the CPU.
+// The CPU side of the GPU terrain height bake: the rows the kernel (terrain_height_bake.comp) reads, and
+// the report of why a bake stays on the CPU. A bake that holds one modifier or tile the kernel cannot
+// express runs whole on the CPU.
 
 namespace GameEngine::TerrainECS
 {
 
-// Kill switch: GE_TERRAIN_GPU_BAKE arms the planar GPU height bake, default ON (=0 disables).
-// Defined in TerrainGpuBake.cpp (not header-inline) so the test override below is one instance across the
-// Engine-dll / test-exe boundary — a DATA symbol does not export reliably under the auto-export.
-bool IsGpuHeightBakeEnabled();
-
-// Test seam for the GPU eval-skip oracles: force the gate on/off (state 0/1) or clear back to the
-// env (state -1). The env gate caches on first read, so a test can't arm the path by setting the
-// env after the first Update() already latched it off — this drives it deterministically instead.
-void SetGpuHeightBakeEnabledForTests(int state);
-
 // Why a tiled terrain's height bake runs on the CPU instead of the GPU kernel. The order of the
-// enumerators is not the check order: the terrain gates (Disabled, TextureLayout, BaseSource,
-// HeightScale) are checked first, then each modifier in priority order (PackModifiersForGpuBake).
+// enumerators is not the check order: the terrain gates (TextureLayout, BaseSource, HeightScale) are
+// checked first, then each modifier in priority order (PackModifiersForGpuBake).
 enum class GpuHeightBakeRefusalReason : uint8
 {
     None,
     // Terrain gates.
-    Disabled,              // GE_TERRAIN_GPU_BAKE=0
     TextureLayout,         // the heights are not in an atlas that holds every tile (Single, Unified)
     BaseSource,            // the base is not the procedural noise the kernel composes
     HeightScale,           // a height scale the bake cannot divide by: 0, subnormal, infinite or NaN

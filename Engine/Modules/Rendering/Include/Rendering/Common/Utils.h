@@ -52,15 +52,17 @@ namespace Rendering {
 
         // File utilities
         bool FileExists(const std::string& path) noexcept;
-        [[nodiscard]] std::vector<uint8_t> ReadFile(const std::string& path);
+        // The bytes of the file at `path`: a file of the game's mounted content comes from it (a packed file
+        // included), any other from the disk. Empty when neither has it. Pass a path, not its narrow text.
+        [[nodiscard]] std::vector<uint8_t> ReadFile(const std::filesystem::path& path);
         [[nodiscard]] bool WriteFile(const std::string& path, const std::vector<uint8_t>& data);
 
         // Shader / binary utilities. An absent shader is reported as an empty
         // blob and an error log, never a throw: callers treat empty as "this
         // shader is unavailable" and degrade.
         [[nodiscard]] std::vector<uint8_t> LoadShaderFile(const char* name);
-        // Resolve a shader file path (SPIR-V or source) from common runtime locations.
-        [[nodiscard]] std::string ResolveShaderPath(const char* name);
+        // Resolve a shader file path (SPIR-V or source) from common runtime locations. Empty when no file is there.
+        [[nodiscard]] std::filesystem::path ResolveShaderPath(const char* name);
 
         // Alignment utilities
         constexpr size_t AlignUp(size_t value, size_t alignment) {

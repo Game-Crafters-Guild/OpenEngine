@@ -12,6 +12,7 @@
 #include "UI/ResolvedStyle.h"
 #include "UI/StyleProperties.h"
 #include "UI/Controls/Button.h"
+#include "UI/Controls/FloatField.h"
 #include "UI/Controls/Label.h"
 #include "UI/Controls/Slider.h"
 #include "UI/Controls/TextField.h"
@@ -21,6 +22,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -45,6 +47,8 @@ constexpr size_t kPaletteIconsPerRow = 19;
 constexpr size_t kPaletteMaxRows = 4;
 constexpr size_t kPaletteMaxSlots = kPaletteIconsPerRow * kPaletteMaxRows;
 constexpr float kEyedropperIconSizePx = 20.0f; // square aspect ratio
+// Where the HDR intensity slider ends for every color that is not brighter.
+constexpr float kUsualIntensityEnd = 8.0f;
 
 // Default palette: preset colors at startup (black, white, gray + spectrum) - 19 colors for one row
 std::vector<uint32_t> DefaultPalette()
@@ -687,14 +691,14 @@ void ValueBarElement::OnGeneratePrimitives(UI::PrimitiveEmitContext& ctx, const 
 // ColorPicker
 // -----------------------------------------------------------------------------
 
-ColorPicker::ColorPicker()
+void ColorPicker::LoadPaletteFromPreferences()
 {
-    AddClass("colorpicker-view");
     m_PaletteColors = DefaultPalette();
     // Load saved custom palette from editor preferences (always keep at least one row)
     auto prefs = Editor::OpenEditorPreferences();
     std::string err;
-    if (prefs.Load(&err) && prefs.Contains("colorpicker.palette"))
+    (void)prefs.Load(&err);
+    if (prefs.Contains("colorpicker.palette"))
     {
         const auto& j = prefs.Json();
         const auto it = j.find("colorpicker.palette");
@@ -737,25 +741,37 @@ ColorPicker::ColorPicker()
     // Always ensure at least one row so the palette is visible
     if (m_PaletteColors.size() < kPaletteIconsPerRow)
         m_PaletteColors.resize(kPaletteIconsPerRow, kPaletteEmptySlot);
+}
+
+ColorPicker::ColorPicker()
+{
+    AddClass("colorpicker-view");
+    LoadPaletteFromPreferences();
     
     // Restore persisted picker mode when available.
     {
         auto modePrefs = Editor::OpenEditorPreferences();
         std::string modeErr;
-        if (modePrefs.Load(&modeErr))
+        (void)modePrefs.Load(&modeErr);
+        int64_t modeRaw = static_cast<int64_t>(m_Mode);
+        if (modePrefs.TryGetInt64("colorpicker.mode", modeRaw))
         {
-            int64_t modeRaw = static_cast<int64_t>(m_Mode);
-            if (modePrefs.TryGetInt64("colorpicker.mode", modeRaw))
-            {
-                if (modeRaw == static_cast<int64_t>(ColorPickerMode::WheelTriangle))
-                    m_Mode = ColorPickerMode::WheelTriangle;
-                else if (modeRaw == static_cast<int64_t>(ColorPickerMode::BoxHueBar))
-                    m_Mode = ColorPickerMode::BoxHueBar;
-            }
+            if (modeRaw == static_cast<int64_t>(ColorPickerMode::WheelTriangle))
+                m_Mode = ColorPickerMode::WheelTriangle;
+            else if (modeRaw == static_cast<int64_t>(ColorPickerMode::BoxHueBar))
+                m_Mode = ColorPickerMode::BoxHueBar;
         }
     }
     
     BuildUI();
+
+    // A save writes the whole palette, so it starts from the one of the repaired file.
+    m_PreferencesRepaired = Editor::SubscribePreferencesRepaired([this]
+    {
+        LoadPaletteFromPreferences();
+        m_CanUndoPaletteReset = false;
+        RebuildPaletteUI();
+    });
 }
 
 void ColorPicker::SetValue(const ColorPickerValue& value)
@@ -1009,18 +1025,21 @@ void ColorPicker::BuildUI()
         .Set(Style::Color, (uint32_t)0xFFFFFFFF)
         .Set(Style::FontSize, StyleLength::Px(13.0f));
     hdrLabelRow->AddChild(std::move(intensityLabel));
-    auto intensityValueLabel = std::make_unique<Label>();
-    intensityValueLabel->SetId("colorpicker-hdr-value");
-    intensityValueLabel->Style()
-        .Set(Style::Color, (uint32_t)0xFFFFFFFF)
-        .Set(Style::FontSize, StyleLength::Px(13.0f));
-    m_IntensityValueLabel = intensityValueLabel.get();
-    hdrLabelRow->AddChild(std::move(intensityValueLabel));
+    auto intensityField = std::make_unique<FloatField>();
+    intensityField->SetId("colorpicker-hdr-value");
+    intensityField->SetTooltip("How many times brighter than the color itself, from 1 up. "
+                               "Type a number above the end of the slider to move the end out.");
+    intensityField->Style().Set(Style::Width, StyleLength::Px(72.0f));
+    intensityField->SetValueRange(1.0f, std::numeric_limits<float>::max());
+    intensityField->SetOnValueChanging([this](const float& i) { OnIntensityFieldChanging(i); });
+    intensityField->SetOnValueChanged([this](const float& i) { OnIntensityFieldChanged(i); });
+    m_IntensityField = intensityField.get();
+    hdrLabelRow->AddChild(std::move(intensityField));
     rightCol->AddChild(std::move(hdrLabelRow));
     
     auto intensitySlider = std::make_unique<Slider>();
     intensitySlider->SetMin(1.0f);
-    intensitySlider->SetMax(kColorPickerMaxIntensity);
+    intensitySlider->SetMax(kUsualIntensityEnd);
     intensitySlider->SetValue(m_Value.intensity);
     intensitySlider->SetOnValueChanging([this](const float& i) { OnIntensitySliderChange(i); });
     intensitySlider->SetOnValueChanged([this](const float& i) { OnIntensitySliderChange(i); });
@@ -1323,7 +1342,13 @@ void ColorPicker::SyncFromValue()
     if (m_AlphaSlider)
         m_AlphaSlider->SetValue(m_Value.hsv.a);
     if (m_IntensitySlider)
+    {
+        // The slider clamps its value and reports it back, so its end moves out to a brighter color first.
+        m_IntensitySlider->SetMax(std::max(m_IntensitySlider->GetMax(), m_Value.intensity));
         m_IntensitySlider->SetValue(m_Value.intensity);
+    }
+    if (m_IntensityField)
+        m_IntensityField->SetValueWithoutNotify(m_Value.intensity);
     UpdateSwatchAndFields();
 }
 
@@ -1404,10 +1429,6 @@ void ColorPicker::UpdateSwatchAndFields()
     // Alpha value label
     if (m_AlphaValueLabel)
         m_AlphaValueLabel->SetText(FormatFixed(m_Value.hsv.a * 100.0f, 0) + "%");
-    
-    // HDR value label
-    if (m_IntensityValueLabel)
-        m_IntensityValueLabel->SetText(FormatFixedPlaces(m_Value.intensity, 2));
 }
 
 void ColorPicker::OnWheelChange(float h, float s)
@@ -1459,7 +1480,25 @@ void ColorPicker::OnAlphaSliderChange(float alpha)
 void ColorPicker::OnIntensitySliderChange(float intensity)
 {
     m_Value.intensity = intensity;
+    if (m_IntensityField)
+        m_IntensityField->SetValueWithoutNotify(intensity);
     UpdateSwatchAndFields();
+    NotifyChange();
+}
+
+void ColorPicker::OnIntensityFieldChanging(float intensity)
+{
+    m_Value.intensity = intensity;
+    // The end of the slider waits for the finished number: the digits of 146 also read 1 and 14.
+    m_IntensitySlider->SetValueWithoutNotify(intensity);
+    UpdateSwatchAndFields();
+    NotifyChange();
+}
+
+void ColorPicker::OnIntensityFieldChanged(float intensity)
+{
+    m_Value.intensity = intensity;
+    SyncFromValue();
     NotifyChange();
 }
 

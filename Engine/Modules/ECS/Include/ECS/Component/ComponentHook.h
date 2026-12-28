@@ -5,7 +5,7 @@
 namespace GameEngine::ECS
 {
 
-enum class ComponentHookKind : std::uint8_t { Add, Set, Remove };
+enum class ComponentHookKind : std::uint8_t { Add, Set, Remove, Capture };
 
 // Identifies one registration, including replacement by the same callback.
 // Discarding a token does not unregister: RegisterOn* remains persistent.

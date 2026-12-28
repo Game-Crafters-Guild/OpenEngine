@@ -1,0 +1,19 @@
+#version 450
+
+// Test-only probe for GlassOcclusionShaderTests: evaluates Includes/glass_occlusion.glsl on the device, so the tests
+// measure the shipped GLSL.
+
+#include "Includes/glass_occlusion.glsl"
+
+layout(local_size_x = 1) in;
+
+// x = the opaque surface's raw depth, y = the glass's raw depth, z = 1 where the opaque surface hides the glass, else 0.
+layout(set = 0, binding = 0) buffer ProbeData { vec4 values[]; } uData;
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    vec4 value = uData.values[i];
+    value.z = GE_OpaqueHidesGlass(value.x, value.y) ? 1.0 : 0.0;
+    uData.values[i] = value;
+}

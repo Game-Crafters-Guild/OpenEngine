@@ -26,9 +26,10 @@
     </Button>
     <Button id="import-reference-option" class="project-import-option selected">
       <UIElement class="project-import-option-indicator" />
-      <Label class="project-import-option-label" text="Reference in place - keep the project where it is" />
+      <Label id="import-reference-label" class="project-import-option-label"
+             text="Reference in place - keep the project where it is" />
     </Button>
-    <Button class="project-import-option disabled">
+    <Button id="import-copy-option" class="project-import-option disabled">
       <UIElement class="project-import-option-indicator" />
       <Label class="project-import-option-label" text="Copy into workspace - unavailable in this build" />
     </Button>

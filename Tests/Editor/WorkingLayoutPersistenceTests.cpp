@@ -5,12 +5,14 @@
 #include "Docking/WorkingLayoutPersistence.h"
 
 #include "Editor/Registries/EditorPanelRegistry.h"
+#include "Editor/Settings/SettingsFiles.h"
 #include "Editor/Settings/SettingsStore.h"
 #include "EditorDockNodeJson.h"
 #include "Logger/CallbackSink.h"
 #include "Logger/Logger.h"
 #include "ScopedEditorUserDataRoot.h"
 #include "TestTempDir.h"
+#include "Types/PathUtils.h"
 #include "UI/Layout/Docking.h"
 #include "UI/UIElement.h"
 
@@ -113,6 +115,43 @@ TEST_F(WorkingLayoutPersistenceTest, AMovedTabSurvivesASaveAndARestore)
 
     auto nextSession = MakeDocking();
     std::unique_ptr<DockNode> restored = WorkingLayoutPersistence::Load(m_Project, *nextSession);
+
+    ASSERT_NE(restored, nullptr);
+    EXPECT_EQ(DockNodeToJson(restored.get()), moved);
+}
+
+// The user data folder's name holds a Greek and a Hebrew letter: the saved layout restores.
+TEST_F(WorkingLayoutPersistenceTest, ALayoutSavedUnderAUserDataFolderWithLettersOutsideTheCodePageRestores)
+{
+    const ScopedEditorUserDataRoot userData(m_Root.Path() / GameEngine::PathFromUtf8("\xCE\xA9\xD7\x90"));
+    auto session = MakeDocking();
+    ASSERT_TRUE(session->RemoveTabForDockMove("Log"));
+    session->GetRoot()->First()->AddTab("Log");
+    const nlohmann::json moved = DockNodeToJson(session->GetRoot());
+    WorkingLayoutPersistence::Save(m_Project, session->GetRoot(), *session, {});
+
+    auto nextSession = MakeDocking();
+    std::unique_ptr<DockNode> restored;
+    ASSERT_NO_THROW(restored = WorkingLayoutPersistence::Load(m_Project, *nextSession));
+
+    ASSERT_NE(restored, nullptr);
+    EXPECT_EQ(DockNodeToJson(restored.get()), moved);
+}
+
+// The file does not parse, so the layout waits in memory. The next restore in this session gets it.
+TEST_F(WorkingLayoutPersistenceTest, ALayoutThatWaitsForTheRepairOfTheFileRestores)
+{
+    const std::filesystem::path file = Editor::OpenUserProjectSettings(m_Project).GetFilePath();
+    std::filesystem::create_directories(file.parent_path());
+    std::ofstream(file) << "{ \"zoom\": 1.5";
+    auto session = MakeDocking();
+    ASSERT_TRUE(session->RemoveTabForDockMove("Log"));
+    session->GetRoot()->First()->AddTab("Log");
+    const nlohmann::json moved = DockNodeToJson(session->GetRoot());
+    WorkingLayoutPersistence::Save(m_Project, session->GetRoot(), *session, {});
+
+    std::unique_ptr<DockNode> restored = WorkingLayoutPersistence::Load(m_Project, *session);
+    Editor::SettingsFiles::ForgetBroken();
 
     ASSERT_NE(restored, nullptr);
     EXPECT_EQ(DockNodeToJson(restored.get()), moved);

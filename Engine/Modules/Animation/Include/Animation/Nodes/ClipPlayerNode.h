@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Animation/AnimGraphNode.h"
+#include "Animation/Skeleton/ClipChannelBones.h"
 #include "AssetCore/GUID.h"
 
 #include <memory>
@@ -33,7 +34,12 @@ public:
     void Evaluate(EvaluationContext& ctx, AnimationPose& outPose) override;
 
 private:
+    // Finds the bones of the clip's channels on the context's skeleton when that skeleton or the clip changed.
+    void BindChannels(const EvaluationContext& ctx);
+
     std::shared_ptr<AnimationClip> m_Clip;
+    ClipChannelBones m_ChannelBones;
+    uint32 m_BoundSkeletonId = 0;
     GUID m_ClipGuid{};
     float m_Time = 0.0f;
     float m_Speed = 1.0f;

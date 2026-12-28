@@ -51,24 +51,17 @@ Three storage worlds exist: **the package itself**, **the consuming project**, a
 
 ### A packaged (shipped) game
 
-```text title="A packaged game"
-<game>/
-  Assets/ + .assetmanifest              project content + its GUID↔path manifest
-  Packages/packages.index               the mount list (the staged layout IS the resolution — no re-resolve at boot)
-  Packages/<alias>/Assets/ + .assetmanifest   per-package content, each an independent GUID namespace
-  Packages/<alias>/NativeScripts/       native module DLL + relative record + engine-ABI marker
-  Managed/Packages/<Asm>.dll            package C# (managed builds; AOT compiles sources into the single lib)
-```
+A game holds the project's content and the content and the runtime modules of each package that ships something. Each of these sources keeps its own GUID namespace, and the game reads the GUIDs that the export wrote. The game does not resolve packages when it starts: the export writes the list of packages that the game mounts. The export stages no package Editor module.
 
-A Mac game is a `.app` bundle whose `Contents/Resources` is this `<game>/` folder. Its code lives in `Contents/Frameworks`, where the bundle's signature covers it: each package's native module is in `Contents/Frameworks/Packages/<alias>/`, and the record in `Packages/<alias>/NativeScripts/` points there. The export stages no package Editor module.
+Do not depend on the place of a file in an exported game: a later version of the engine can use other places. Read the files through the engine, as [game content files](../scripting/game-content-files.mdx) shows.
 
-A packaged game does not write its log into this folder. Each run writes `game-<process id>.log` into a `<GameName>/Logs` folder in the user's data folder. [Player writable files](../scripting/paths-and-settings.mdx#player-writable-files) gives that folder for each platform.
+A packaged game does not write its log into its own folder. Each run writes `game-<process id>.log` into a `<GameName>/Logs` folder in the user's data folder. [Player writable files](../scripting/paths-and-settings.mdx#player-writable-files) gives that folder for each platform.
 
 ## Adding an asset to a package outside the editor
 
 :::tip[Embedded and `file:` packages: yes, it just works]
 
-Drop `coral.png` into `my-pack/Assets/Textures/` with Explorer while the editor runs (or before opening it): the package mount is **watched**, the watcher registers the file, the GUID derives deterministically from `hash(package-alias + relative-path)`. No editor round-trip is needed to "assign" it, because derived identity means the GUID is a pure function of where the file sits. The metadata record (type, KV) is written to **the package's own `AssetDatabase.assetdb`**, never the consuming project's, so when the package author commits their package folder, the metadata travels with it. There are no `.meta` sidecar files anywhere in this engine: identity needs no per-file sidecar, which is exactly why out-of-editor adds are safe. Same story for edits and deletes (watched → re-fingerprinted / tombstoned in the package DB).
+Drop `coral.png` into `my-pack/Assets/Textures/` with Explorer while the editor runs (or before opening it): the package mount is **watched**, the watcher registers the file, the GUID derives deterministically from `hash(package-alias + relative-path)`. No editor round-trip is needed to "assign" it, because derived identity means the GUID is a pure function of where the file sits. [Asset identity](../assets/asset-identity.mdx#derive-an-identity-in-a-tool) gives the exact steps. The metadata record (type, KV) is written to **the package's own `AssetDatabase.assetdb`**, never the consuming project's, so when the package author commits their package folder, the metadata travels with it. There are no `.meta` sidecar files anywhere in this engine: identity needs no per-file sidecar, which is exactly why out-of-editor adds are safe. Same story for edits and deletes (watched → re-fingerprinted / tombstoned in the package DB).
 
 :::
 
@@ -153,7 +146,37 @@ When a module includes a header of a package that is not in a public include fol
 | **Derived** (default) | `hash(alias + canonical-relative-path)`: deterministic, no stored state needed at all | project mount, embedded/file: packages, manifest-less git packages | fresh checkouts, machine moves, cache wipes: anything except renaming the package or moving the file |
 | **Stored** | read verbatim from a shipped `.assetmanifest` (JSONL, committed/published with the package) | packaged games (always), git packages that publish a manifest, the extraction route above | everything, including package renames and file moves: the manifest IS the identity |
 
+A rename in the editor changes the package's `AssetDatabase.assetdb` and not its `.assetmanifest`. To give the rename to other people, add `AssetDatabase.assetdb` to version control. When an update of the package brings the file again under its old name, your scenes keep the renamed file, and the new one is an asset of its own.
+
+Give each update of a package a new `version` in its `package.json`. The editor tells an update from your own changes by this number and by the names in the `.assetmanifest`. When two files exchanged their names in your project, an update without a new number leaves them so, and what uses one file shows the other.
+
 Cross-package references are plain GUID references and work in both modes because every mount is an **independent GUID namespace** (per-alias namespace hash: collisions between sources are impossible by construction).
+
+### Publish a package
+
+A publish writes `Assets/.assetmanifest`: the GUID, the path, the type and the import settings of each asset. Commit it with the package. From then on each asset has the same GUID in every project, also after a rename. When you add, rename or delete assets or change their import settings, give the package a new `version` first, and then publish again.
+
+Publish in a project that has the folder of the package, embedded or by a `file:` path. An agent or a script calls the editor's tool `publish_package`:
+
+```bash title="First show what changes, then write it"
+node mcp/ge.mjs publish_package --package my-pack
+node mcp/ge.mjs publish_package --package my-pack --write
+```
+
+The first call writes nothing. It lists what the people who use the package get: assets that are added, removed or renamed, and assets with other import settings. What uses a removed asset loses it.
+
+The open project takes the GUIDs of the package from the manifest at once, and not only after the next start. Before the first publish, a renamed file gets another GUID, and a redirect leads the old one to it. From the first publish on, a file keeps its GUID when you rename it.
+
+What used a file under its GUID from before a rename still finds it, because the manifest also holds the redirects of the package.
+
+The editor writes nothing, and says what to do, when:
+
+- it has not read a file of the package yet, so the file has no GUID;
+- another author's manifest came into the open project, for example by a pull. Open the project again first, else what they published loses its GUIDs;
+- an asset has the GUID of a file in another package or in the project, for example because you copied the folder of a package to start a new one. The message says how the files of the copy get GUIDs of their own. They then have the default import settings, and a scene, prefab or material in the copy uses the files of the first package until you assign those of the copy;
+- the package comes from git. Its authors publish it.
+
+An editor that was built from the engine's source also publishes the engine's own packages. It writes the manifest in the source tree, and the next build copies it beside the editor.
 
 ## What compiles or derives where
 
@@ -165,4 +188,4 @@ Cross-package references are plain GUID references and work in both modes becaus
 | Native module builds | ✔ `.Cache/NativeScripts/<configuration>` (mutable) | — | ✔ `.native/<entry>` (git) | per-package caching without touching pristine payloads |
 | Dependency pins | `package.json` declares ranges | ✔ manifest + lock (committed) | — | the project owns what it depends on |
 | Prebuilt C# assemblies | ✔ the declared `prebuilt` dir | ✔ copied to `ScriptAssemblies/Packages/` | ✔ (inside the entry) | used only when the module has no sources; ship-without-compile |
-| Prebuilt native binaries | ✔ `Binaries/<platform-fingerprint>/` | — | ✔ (inside the entry) | ship-without-toolchain; fingerprint-gated |
+| Prebuilt native binaries | ✔ `Binaries/<platform-fingerprint>/` | — | ✔ (inside the entry) | ship-without-toolchain; used only when the toolchain and the engine version match. Build them again for each engine version whose public headers changed: a module of another version is refused, and the message names the package |

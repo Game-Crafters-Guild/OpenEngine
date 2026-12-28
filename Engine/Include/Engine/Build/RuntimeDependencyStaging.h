@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace GameEngine {
@@ -29,6 +30,12 @@ struct RuntimeDependency
 /// BuildPipeline::ResolvePackagedEngineRuntime takes a directory as an engine runtime when it holds
 /// every one of them.
 std::span<const RuntimeDependency> EngineRuntimeLibrarySet();
+
+/// True when `fileName` names a shared library: `.dll`, `.so`, `.dylib`, or a versioned `.so.N` with digits after
+/// `.so.` (libgame.so.3; not data.so.notes.json).
+/// The suffix's letter case is ignored, but `.so.` in a versioned name must be lowercase: pass a lowercase name to
+/// ignore case there too.
+bool IsSharedLibraryFileName(std::string_view fileName);
 
 /// Engine.dll's import closure (engine + transitive vcpkg runtime deps, derived
 /// from the binaries' PE import tables) plus the platform loader set. Needed by

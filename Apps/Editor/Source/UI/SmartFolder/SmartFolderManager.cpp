@@ -1,5 +1,6 @@
 #include "UI/SmartFolder/SmartFolderManager.h"
 #include "Editor/EditorPaths.h"
+#include "Editor/Settings/SettingsFiles.h"
 #include "Editor/Settings/SettingsStore.h"
 #include "Logger/Logger.h"
 
@@ -77,7 +78,16 @@ SmartFolder SmartFolderFromJson(const nlohmann::json& j, bool isGlobal)
 
 } // anonymous namespace
 
-SmartFolderManager::SmartFolderManager() = default;
+SmartFolderManager::SmartFolderManager()
+    : m_RepairedSubscription(Editor::SettingsFiles::Repaired().Subscribe(
+          [this](const std::filesystem::path& file)
+          {
+              if (file == GetGlobalStoragePath() || file == GetProjectStoragePath())
+                  Load();
+          }))
+{
+}
+
 SmartFolderManager::~SmartFolderManager() = default;
 
 void SmartFolderManager::SetProjectRoot(const std::filesystem::path& projectRoot)
@@ -133,11 +143,7 @@ void SmartFolderManager::LoadFromFile(const std::filesystem::path& path, bool is
     }
     
     Editor::SettingsStore store(path);
-    std::string err;
-    if (!store.Load(&err)) {
-        // Normal case for new projects/users; keep it quiet unless there's a hard failure to parse.
-        return;
-    }
+    (void)store.Load(); // a broken file gives the changes that wait for its repair
     
     try {
         const auto& root = store.Json();

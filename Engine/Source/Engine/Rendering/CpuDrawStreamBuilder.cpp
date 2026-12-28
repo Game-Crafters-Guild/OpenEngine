@@ -1,6 +1,7 @@
 #include "Engine/Rendering/CpuDrawStreamBuilder.h"
 
 #include "Engine/Rendering/Material.h"
+#include "Engine/Rendering/MaterialDeformationMargins.h"
 #include "Engine/Rendering/MeshGPURegistry.h"
 #include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/ViewRegistry.h"
@@ -196,7 +197,7 @@ void CpuDrawStreamBuilder::ResolveAndCullRange(CullInputs inputs, Candidate* can
             inst.boundingCenter, inst.sectorPacked[0], inst.sectorPacked[1], inputs.OriginSector);
         out.State = kResolvedBit;
         if (Rendering::InstanceInColorPass(rec.flags, inputs.DropEditorHidden) &&
-            Rendering::TestSphereFrustum(center, inst.boundingRadius, inputs.Planes))
+            Rendering::TestSphereFrustum(center, DeformedCullRadius(inst, {}), inputs.Planes))
             out.State |= kVisibleBit;
         if (Rendering::InstanceInShadowPass(rec.flags, inputs.DropEditorHidden))
             out.State |= kCasterBit;
@@ -238,7 +239,8 @@ uint32_t CpuDrawStreamBuilder::EmitLists(ViewLists& view, InstanceSet set,
             if (entries[keyEnd].Instance != entries[keyEnd - 1].Instance)
                 view.Indices.push_back(entries[keyEnd].Instance);
         }
-        index.emplace(key, InstanceList{first, static_cast<uint32_t>(view.Indices.size()) - first});
+        index.push_back(
+            KeyedList{key, InstanceList{first, static_cast<uint32_t>(view.Indices.size()) - first}});
         ++batches;
         keyBegin = keyEnd;
     }
@@ -252,10 +254,12 @@ CpuDrawStreamBuilder::InstanceList CpuDrawStreamBuilder::GetInstances(
     if (itView == m_ByView.end())
         return {};
     const auto& index = itView->second.Index[static_cast<size_t>(set)];
-    auto itKey = index.find(MakeBatchKey(materialIndex, meshIndex));
-    if (itKey == index.end())
+    const uint64_t key = MakeBatchKey(materialIndex, meshIndex);
+    auto itKey = std::lower_bound(index.begin(), index.end(), key,
+                                  [](const KeyedList& list, uint64_t k) { return list.Key < k; });
+    if (itKey == index.end() || itKey->Key != key)
         return {};
-    return itKey->second;
+    return itKey->Instances;
 }
 
 std::span<const uint32_t> CpuDrawStreamBuilder::GetIndexList(Rendering::ViewId viewId) const

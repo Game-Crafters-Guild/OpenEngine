@@ -7,16 +7,21 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <filesystem>
 #include <mutex>
+#include <string>
 #include <thread>
+#include <vector>
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+
+#include <intrin.h> // _ReturnAddress
 
 using GameEngine::TestUtils::MakeUniqueTempDirectory;
 using GameEngine::TestUtils::ScopedTempDir;
@@ -44,7 +49,31 @@ __declspec(noinline) int WalkFromHere(std::array<std::uint64_t, kFrameCapacity>&
     ::RtlCaptureContext(&context);
     return Logger::CaptureBacktraceFromContext(context, frames);
 }
+
+// Its return address lies in the caller, on the line of the call.
+__declspec(noinline) std::uint64_t ReturnAddressOfThisCall()
+{
+    return reinterpret_cast<std::uint64_t>(_ReturnAddress());
+}
 } // namespace
+
+TEST(ResolveBacktrace, NamesTheFunctionAndTheLineOfEachCall)
+{
+    const int line = __LINE__ + 1;
+    const std::uint64_t caller = ReturnAddressOfThisCall();
+    const std::uint64_t failed = reinterpret_cast<std::uint64_t>(&::GetCurrentProcessId);
+
+    const std::vector<Logger::BacktraceFrame> frames = Logger::ResolveBacktrace(std::array{failed, caller});
+
+    ASSERT_GE(frames.size(), 2u);
+    EXPECT_FALSE(frames.front().Module.empty());
+    const auto isTheCall = [=](const Logger::BacktraceFrame& frame) {
+        return frame.Line == line && frame.File.ends_with("/CrashReportTests.cpp") &&
+               frame.Symbol.find("NamesTheFunctionAndTheLineOfEachCall") != std::string::npos;
+    };
+    EXPECT_TRUE(std::ranges::any_of(frames, isTheCall)) << frames.back().Symbol << " " << frames.back().File << ":"
+                                                        << frames.back().Line;
+}
 
 TEST(CaptureBacktraceFromContext, WalksFromTheContextIntoTheCallersOfThisModule)
 {

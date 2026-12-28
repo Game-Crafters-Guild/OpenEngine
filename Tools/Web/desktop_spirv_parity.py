@@ -48,6 +48,8 @@ kFlagsByName = {
     "rt_shadow_mask.comp": (kVulkan13, kRenderingShaders),
     "ddgi_trace_hw.comp": (kVulkan13, kRenderingShaders),
     "ddgi_classify.comp": (kVulkan13, kRenderingShaders),
+    "gi_cache_split.comp": (kVulkan13, kRenderingShaders),
+    "gi_cache_shade.comp": (kVulkan13, kRenderingShaders),
     "cbt_kernels.comp": (kVulkan13, "Engine/Modules/CBTTerrain/Shaders"),
 }
 

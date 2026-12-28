@@ -3,8 +3,9 @@
    TerrainModifierRow.uxml. */
 
 /* One line with the Hierarchy's row plates (theme/views.css .tree-title). The shape column and the effects have
-   fixed widths, so each starts at one x; the name takes the rest. TerrainModifierRow::OnPostLayout reads these
-   widths and hides whole parts of a narrow row: the effects first, then the shape's word. */
+   fixed widths, so each starts at one x; the name cell (the name and the wall mark) takes the rest.
+   TerrainModifierRow::OnPostLayout reads these widths and hides whole parts of a narrow row: the effects first, then
+   the shape's word. */
 .terrain-modifier-row {
 	flex-direction: row;
 	align-items: center;
@@ -47,12 +48,24 @@
 	opacity: 0.55;
 }
 
-/* The name grows from no width into what the other parts leave. */
-.terrain-modifier-row-name {
+/* The name and the wall mark grow from no width into what the other parts leave, so the columns after them start at
+   one x in every row. */
+.terrain-modifier-row-name-cell {
+	flex-direction: row;
 	flex-grow: 1;
 	flex-shrink: 1;
 	flex-basis: 0;
 	min-width: 80px;
+	align-items: center;
+	gap: 4px;
+}
+
+/* The name gives up its width first: a row with the wall mark cuts its name before the mark. */
+.terrain-modifier-row-name {
+	flex-grow: 1;
+	flex-shrink: 1;
+	flex-basis: 0;
+	min-width: 0;
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
@@ -82,6 +95,20 @@
    and the Log. */
 .terrain-modifier-row-skipped-icon {
 	background-image: url("editor:Icons/alert-circle.svg");
+	background-image-tint: var(--ui_color_warning_text);
+}
+
+/* A row whose flatten makes a wall too steep for the terrain shows this mark at the end of its name cell, in the
+   warning color. Its tooltip says the fix. It shows at every width. */
+.terrain-modifier-row-wall-mark {
+	width: 16px;
+	height: 16px;
+	min-width: 16px;
+	flex-shrink: 0;
+	background-image: url("editor:Icons/alert-circle.svg");
+	background-size: contain;
+	background-repeat: no-repeat;
+	background-position: center;
 	background-image-tint: var(--ui_color_warning_text);
 }
 

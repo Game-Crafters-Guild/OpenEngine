@@ -36,25 +36,25 @@ public:
         if (TryRedo() == ReplayResult::Written)
             NotifyReplay();
     }
-    ReplayResult TryUndo() override { return Write(m_Before); }
-    ReplayResult TryRedo() override { return Write(m_After); }
+    ReplayResult TryUndo() override { return Write(m_After, m_Before); }
+    ReplayResult TryRedo() override { return Write(m_Before, m_After); }
     void NotifyReplay() override { m_Target.Notify(EditChangeKind::UndoRedo); }
+    std::string GetSkipReason() const override { return m_SkipReason; }
     std::size_t EstimateMemoryBytes() const override { return m_Before.size() + m_After.size(); }
+    bool HoldsFileContent() const override { return m_Target.CanChangeOutsideTheEditor(); }
 
 private:
-    // A target that is gone (it cannot be read) takes no write, and the step is passed over.
-    // A target that exists and refuses the write fails the step, so the replay restores where it started.
-    ReplayResult Write(const HistorySnapshotTarget::Snapshot& snapshot)
+    ReplayResult Write(HistorySnapshotTarget::Snapshot& left, HistorySnapshotTarget::Snapshot& entered)
     {
-        if (m_Target.Apply(snapshot))
-            return ReplayResult::Written;
-        HistorySnapshotTarget::Snapshot probe;
-        return m_Target.Capture(probe) ? ReplayResult::Refused : ReplayResult::PassedOver;
+        m_SkipReason.clear();
+        m_Target.Refresh(left, entered);
+        return m_Target.Replace(this, left, entered, m_SkipReason);
     }
 
     std::string m_Name;
     std::string m_Description;
     std::string m_Title;
+    std::string m_SkipReason;
     HistorySnapshotTarget m_Target;
     HistorySnapshotTarget::Snapshot m_Before;
     HistorySnapshotTarget::Snapshot m_After;

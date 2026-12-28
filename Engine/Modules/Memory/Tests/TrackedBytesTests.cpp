@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <latch>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -45,10 +46,11 @@ constexpr int kRegistrationThreads = 8;
 constexpr int kRecordsPerThread = 2000;
 constexpr std::string_view kWorkerPrefix = "Tests.Registry.Worker";
 
-/// Registers and unregisters one record after another under a name of its own, then reports
-/// that it is done.
-void RegisterAndUnregisterRepeatedly(int thread, std::atomic<int>& runningWorkers)
+/// Waits until the reader has taken its first snapshot, registers and unregisters one record
+/// after another under a name of its own, then reports that it is done.
+void RegisterAndUnregisterRepeatedly(int thread, std::latch& firstSnapshot, std::atomic<int>& runningWorkers)
 {
+    firstSnapshot.wait();
     const std::string name = std::string(kWorkerPrefix) + std::to_string(thread);
     for (int record = 0; record < kRecordsPerThread; ++record)
     {
@@ -128,11 +130,16 @@ TEST(StatsRegistryTests, ConcurrentRegistrationNeverHidesALiveRecord)
     TrackedBytes permanent("Tests.Registry.Permanent", Residency::Cpu);
     permanent.Add(42);
 
+    // The workers hold until the first snapshot: workers that end before the reader's first check leave it none.
+    std::latch firstSnapshot(1);
     std::atomic<int> runningWorkers{kRegistrationThreads};
     std::vector<std::thread> workers;
     workers.reserve(kRegistrationThreads);
     for (int thread = 0; thread < kRegistrationThreads; ++thread)
-        workers.emplace_back(RegisterAndUnregisterRepeatedly, thread, std::ref(runningWorkers));
+    {
+        workers.emplace_back(RegisterAndUnregisterRepeatedly, thread, std::ref(firstSnapshot),
+                             std::ref(runningWorkers));
+    }
 
     int snapshots = 0;
     int snapshotsMissingThePermanentRecord = 0;
@@ -141,6 +148,8 @@ TEST(StatsRegistryTests, ConcurrentRegistrationNeverHidesALiveRecord)
     {
         const std::vector<StatsEntry> entries = SnapshotStats();
         ++snapshots;
+        if (snapshots == 1)
+            firstSnapshot.count_down();
         bool sawPermanent = false;
         for (const StatsEntry& entry : entries)
         {

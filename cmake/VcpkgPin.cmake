@@ -137,7 +137,7 @@ function(ge_vcpkg_clone_pin cloneDir repository)
             "fetch. Run CMake again to use that checkout.")
     endif()
     if(rc STREQUAL "0")
-        file(RENAME "${stagingDir}" "${cloneDir}" RESULT rc)
+        z_ge_vcpkg_rename_staging(rc "${stagingDir}" "${cloneDir}")
         if(NOT rc STREQUAL "0")
             string(CONCAT err "Could not rename ${stagingDir} to ${cloneDir}: ${rc}. Run CMake again. "
                 "On Windows, a program that scans new files can hold one of them for a short time.")
@@ -212,23 +212,14 @@ endfunction()
 # cache: a path outside the downloads root is a system tool of some other
 # version, and names the reason every archive missed.
 #
-# Runs before any installer and at most once per configure. vcpkg's own manifest
-# install at project() is one of those installers and takes no arguments from
+# Call before project(): vcpkg's manifest install there takes no arguments from
 # this build, so the seeding is done to the downloads root that install reads
-# rather than passed on a command line.
+# rather than passed on a command line. The global properties GE_VCPKG_PINNED_TOOLS and
+# GE_VCPKG_UNPINNED_TOOL hold the paths and the tool, if any, that is not the pinned one.
 function(ge_seed_vcpkg_pinned_tools vcpkgExe)
-    get_property(alreadyResolved GLOBAL PROPERTY GE_VCPKG_TOOLS_RESOLVED)
-    if(alreadyResolved)
-        return()
-    endif()
-
-    # Claim the one shot only once there is something to resolve with, so a call
-    # made before vcpkg is bootstrapped cannot consume it and leave the real
-    # call a silent no-op.
     if(NOT EXISTS "${vcpkgExe}")
         return()
     endif()
-    set_property(GLOBAL PROPERTY GE_VCPKG_TOOLS_RESOLVED TRUE)
     cmake_path(GET vcpkgExe PARENT_PATH vcpkgDir)
 
     set(downloads "$ENV{VCPKG_DOWNLOADS}")
@@ -271,7 +262,11 @@ function(ge_seed_vcpkg_pinned_tools vcpkgExe)
             z_ge_vcpkg_path_is_under(pinned "${path}" "${downloads}")
         endif()
 
+        if(NOT pinned)
+            set_property(GLOBAL PROPERTY GE_VCPKG_UNPINNED_TOOL "${tool}")
+        endif()
         if(pinned)
+            set_property(GLOBAL APPEND PROPERTY GE_VCPKG_PINNED_TOOLS "${path}")
             message(STATUS "vcpkg tool ${tool}: ${path}")
         elseif(path STREQUAL "")
             message(WARNING
@@ -331,4 +326,12 @@ function(z_ge_vcpkg_path_is_under outVar path prefix)
     endif()
     cmake_path(IS_PREFIX prefix "${path}" NORMALIZE under)
     set(${outVar} "${under}" PARENT_SCOPE)
+endfunction()
+
+# Renames ${stagingDir} onto ${cloneDir} and returns file(RENAME)'s RESULT ("0"
+# on success, an error string on failure) in ${outVar}. Kept as a function so
+# tests can force a rename failure on every host.
+function(z_ge_vcpkg_rename_staging outVar stagingDir cloneDir)
+    file(RENAME "${stagingDir}" "${cloneDir}" RESULT result)
+    set(${outVar} "${result}" PARENT_SCOPE)
 endfunction()

@@ -43,7 +43,7 @@ TEST(HotReloadPipelineCompileServerIntegration, TheDefaultCompilerBuildsThroughT
     JobSystem::JobChannel compiles(*pool, JobSystem::JobChannelDesc{.Name = "Script compiles", .MaxRunning = 1});
     HotReloadPipeline pipeline(*pool, compiles);
 
-    auto result = pipeline.ExecuteAsync(assemblyPath.string());
+    auto result = pipeline.ExecuteAsync(assemblyPath);
     auto status = result.wait_for(std::chrono::seconds(30));
     ASSERT_EQ(status, std::future_status::ready) << "Pipeline did not complete in time";
 

@@ -13,6 +13,8 @@
 #include "Rendering/Core/RendererProfile.h"
 #include "Rendering/Materials/Shader/ShaderCompileService.h"
 
+#include <algorithm>
+#include <utility>
 #include <chrono>
 #include <cstring>
 #include <dlfcn.h>
@@ -26,6 +28,20 @@ namespace Rendering
 
 namespace
 {
+MTL::ResidencySet* NewAddressSet(MTL::Device* device)
+{
+    MTL::ResidencySetDescriptor* desc = MTL::ResidencySetDescriptor::alloc()->init();
+    NS::Error* error = nullptr;
+    MTL::ResidencySet* set = device->newResidencySet(desc, &error);
+    desc->release();
+    if (set == nullptr)
+    {
+        Logger::Log::Error("MetalDevice: cannot create a device address residency set: {}",
+                           error != nullptr ? error->localizedDescription()->utf8String() : "unknown error");
+    }
+    return set;
+}
+
 // GE_FRAME_TRACE: log each frame's waits and each command buffer enqueued between frames.
 bool IsFrameTraceEnabled()
 {
@@ -115,24 +131,17 @@ bool MetalDevice::Initialize(const DeviceDesc& desc)
     m_ComputeSubmitQueue.Start(m_ComputeQueue);
     m_TransferSubmitQueue.Start(m_TransferQueue);
 
-    // Residency set and fence for the BDA registry (macOS 15+): the device-address buffers are resident once on the
-    // queues, and a fence orders compute before draw (a residency set has no hazard tracking). GE_METAL_RESIDENCY_SET is
-    // on by default; when it is off, or the set or the fence is null, each render and compute encoder calls useResources.
+    // Without both a set and a fence, each encoder declares the address buffers with useResources.
     if (Platform::EnvironmentSwitchEnabled("GE_METAL_RESIDENCY_SET", true))
     {
-        MTL::ResidencySetDescriptor* rsDesc = MTL::ResidencySetDescriptor::alloc()->init();
-        NS::Error* rsError = nullptr;
-        MTL::ResidencySet* set = m_Device->newResidencySet(rsDesc, &rsError);
-        rsDesc->release();
+        MTL::ResidencySet* set = NewAddressSet(m_Device);
         MTL::Fence* fence = m_Device->newFence();
         if (set != nullptr && fence != nullptr)
         {
             m_BdaResidencySet = set;
             m_GpuDrivenFence = fence;
             m_GpuDrivenFence->setLabel(NS::String::string("GE BDA Compute->Draw Fence", NS::UTF8StringEncoding));
-            m_GraphicsQueue->addResidencySet(m_BdaResidencySet);
-            m_ComputeQueue->addResidencySet(m_BdaResidencySet);
-            m_TransferQueue->addResidencySet(m_BdaResidencySet);
+            m_AddressSetUnpublished = true;
             m_UseResidencySet = true;
             Logger::Log::Info("MetalDevice: residency-set + fence path enabled (GE_METAL_RESIDENCY_SET)");
         }
@@ -145,7 +154,7 @@ bool MetalDevice::Initialize(const DeviceDesc& desc)
     }
 
     m_IndirectCountResources = std::make_shared<MetalIndirectCountResources>(m_Device);
-    if (!m_IndirectCountResources->Initialize({m_GraphicsQueue, m_ComputeQueue, m_TransferQueue}))
+    if (!m_IndirectCountResources->Initialize())
     {
         m_IndirectCountResources.reset();
     }
@@ -167,8 +176,8 @@ bool MetalDevice::Initialize(const DeviceDesc& desc)
     m_Capabilities.supportsBindlessResources = true;
     m_Capabilities.maxBindlessTextures = 16384;
     m_Capabilities.maxBindlessBuffers = 16384;
-    // MTLBuffer::gpuAddress + per-encoder useResource residency (see
-    // DeclareDeviceAddressResidency) back the engine's BDA contract.
+    // Each command buffer binds a residency set for buffers read through GPU addresses.
+    // If the set or fence is unavailable, each encoder declares those buffers instead.
     m_Capabilities.supportsBufferDeviceAddress = true;
     // Each colour attachment of a Metal pipeline carries its own blend and write mask.
     m_Capabilities.supportsIndependentBlend = true;
@@ -198,12 +207,18 @@ bool MetalDevice::Initialize(const DeviceDesc& desc)
     // layer, which picks a block-compressed cook artifact and the BC7 Basis
     // transcode target only when it is true.
     m_Capabilities.supportsTextureCompressionBC = m_Device->supportsBCTextureCompression();
+    // Linear filtering on 32-bit float textures is queried directly from the Metal device.
+    m_Capabilities.supportsFilterableFloat32 = m_Device->supports32BitFloatFiltering();
     // SPIRV-Cross translates interpolateAtOffset and its kin to MSL pull-model interpolation
     // (MSL 2.3 and later), so the device's own answer for that feature is the gate.
     m_Capabilities.supportsInterpolationFunctions = m_Device->supportsPullModelInterpolation();
     // SPIRV-Cross writes gl_ClipDistance as an MSL [[clip_distance]] output, which every Metal device
     // the engine runs on (MSL 3.0) accepts. The desktop cook keys its programs with clip distances on.
     m_Capabilities.supportsShaderClipDistance = true;
+    // SPIRV-Cross translates vertex gl_Layer to MSL [[render_target_array_index]], which requires
+    // Apple GPU family 5 or later, or Mac2.
+    m_Capabilities.supportsShaderOutputLayer =
+        m_Device->supportsFamily(MTL::GPUFamilyApple5) || m_Device->supportsFamily(MTL::GPUFamilyMac2);
     // SPIRV-Cross writes subgroup quad swaps as quad_shuffle_xor and a ballot as simd_ballot: SIMD-group
     // functions, which the Apple6 and later and the Mac2 GPU families have.
     m_Capabilities.supportsFragmentQuadOperations =
@@ -257,6 +272,7 @@ bool MetalDevice::Initialize(const DeviceDesc& desc)
         m_Device->supportsFamily(MTL::GPUFamilyApple3) || m_Device->supportsFamily(MTL::GPUFamilyMac2);
     m_Capabilities.maxTextureDimension2D = wide2DTextures ? 16384u : 8192u;
     m_Capabilities.maxTextureArrayLayers = 2048u;
+    m_Capabilities.maxRenderTargetArrayLayers = 2048u;
     m_Capabilities.maxTextureDimension3D = 2048u;
     m_Capabilities.maxMSAASamples = 1;
     for (uint32_t samples : {2u, 4u, 8u})
@@ -288,12 +304,6 @@ bool MetalDevice::Initialize(const DeviceDesc& desc)
     }
 
     m_Capabilities.minStorageBufferOffsetAlignment = 16;
-    m_Capabilities.supportedDepthResolveModes =
-        ResolveModeToBit(RenderPassDesc::ResolveMode::SampleZero) |
-        ResolveModeToBit(RenderPassDesc::ResolveMode::Average) |
-        ResolveModeToBit(RenderPassDesc::ResolveMode::Min) |
-        ResolveModeToBit(RenderPassDesc::ResolveMode::Max);
-    m_Capabilities.supportedStencilResolveModes = ResolveModeToBit(RenderPassDesc::ResolveMode::SampleZero);
     m_Capabilities.preferredDepthAndStencilFormat = TextureFormat::D32_SFLOAT_S8_UINT;
 
     // GE_FORCE_COMPAT=1: clamp to the WebGPU-class subset here too. Metal is the
@@ -316,26 +326,23 @@ void MetalDevice::Shutdown()
     const StageLibraryCounts stageCounts = GetStageLibraryCounts();
     if (stageCounts.Shipped + stageCounts.Compiled > 0)
     {
-        Logger::Log::Info("MetalDevice: {} shader stages from shipped libraries, {} compiled at run time",
-                          stageCounts.Shipped, stageCounts.Compiled);
+        Logger::Log::Info("MetalDevice: {} shader stages from shipped libraries, {} compiled at run time, "
+                          "{} vertex functions reused",
+                          stageCounts.Shipped, stageCounts.Compiled, stageCounts.ReusedVertices);
     }
 
     // Let subsystems drop their per-device caches while the objects those handles
     // name are still alive, before the backend tears down Metal objects.
     InvokePerDeviceCacheCleanups();
+    m_VertexFunctions.Clear();
 
     m_GraphicsSubmitQueue.Stop();
     m_ComputeSubmitQueue.Stop();
     m_TransferSubmitQueue.Stop();
 
     m_QueryPool.reset();
-    // Command lists and completion handlers may still hold the indirect-count
-    // pool; detach its residency set from the queues while they exist.
-    if (m_IndirectCountResources != nullptr)
-    {
-        m_IndirectCountResources->Shutdown();
-        m_IndirectCountResources.reset();
-    }
+    // A completion handler owns the pool until it returns its arena.
+    m_IndirectCountResources.reset();
     // Ahead of the resource pools below: its destructor releases Metal
     // acceleration structures and returns scratch/staging buffers.
     m_AccelerationStructures.reset();
@@ -364,7 +371,7 @@ void MetalDevice::Shutdown()
             {
                 object->release();
             }
-            slot.clear();
+            slot.Clear();
         }
 
         m_Buffers.ForEach([](Handle, MetalBuffer& buffer) {
@@ -375,6 +382,12 @@ void MetalDevice::Shutdown()
             }
         });
         m_Buffers.Clear();
+        m_DeviceAddressBuffers.clear();
+        for (std::vector<MTL::Buffer*>& retired : m_RetiredAddressBuffers)
+        {
+            retired.clear();
+        }
+        m_IndirectArgumentBuffers.clear();
 
         m_Textures.ForEach([](Handle, MetalTexture& texture) {
             for (const MetalAttachmentView& kept : texture.attachmentViews)
@@ -495,11 +508,10 @@ void MetalDevice::Shutdown()
 
     if (m_BdaResidencySet != nullptr)
     {
-        if (m_GraphicsQueue != nullptr) m_GraphicsQueue->removeResidencySet(m_BdaResidencySet);
-        if (m_ComputeQueue != nullptr) m_ComputeQueue->removeResidencySet(m_BdaResidencySet);
-        if (m_TransferQueue != nullptr) m_TransferQueue->removeResidencySet(m_BdaResidencySet);
         m_BdaResidencySet->release();
         m_BdaResidencySet = nullptr;
+        m_UseResidencySet = false;
+        m_AddressSetUnpublished = false;
     }
     if (m_GpuDrivenFence != nullptr)
     {
@@ -609,19 +621,52 @@ void MetalDevice::SetVsync(bool vsync)
     });
 }
 
-void MetalDevice::CommitResidencyIfDirty()
+bool MetalDevice::IsPresentDisplayPaced() const
 {
-    if (m_BdaResidencySet == nullptr)
+    const MetalSwapchain* swapchain = GetSwapchain(m_ActiveWindowTarget);
+    return swapchain != nullptr && swapchain->IsDisplaySynced();
+}
+
+bool MetalDevice::PrepareAddressSetChange()
+{
+    if (!m_UseResidencySet || m_AddressSetUnpublished)
+    {
+        return true;
+    }
+    MTL::ResidencySet* next = NewAddressSet(m_Device);
+    if (next == nullptr)
+    {
+        return false;
+    }
+    m_BdaResidencySet->release();
+    m_BdaResidencySet = next;
+    m_AddressSetUnpublished = true;
+    return true;
+}
+
+void MetalDevice::BindAddressSet(MTL::CommandBuffer* buffer)
+{
+    if (!m_UseResidencySet)
     {
         return;
     }
     std::lock_guard<std::recursive_mutex> lock(m_ResourceMutex);
-    if (m_ResidencyDirty)
+    if (m_DeviceAddressBuffers.empty())
     {
-        m_ResidencyDirty = false;
-        m_BdaResidencySet->commit();
-        m_BdaResidencySet->requestResidency();
+        return;
     }
+    if (m_AddressSetUnpublished)
+    {
+        for (MTL::Buffer* allocation : m_DeviceAddressBuffers)
+        {
+            m_BdaResidencySet->addAllocation(allocation);
+        }
+        m_BdaResidencySet->commit();
+        m_AddressSetUnpublished = false;
+    }
+    // A submit can wait in MetalSubmitQueue while a later submit replaces the registry.
+    // Metal retains this set and its allocations until the command buffer completes.
+    buffer->useResidencySet(m_BdaResidencySet);
 }
 
 void MetalDevice::TrackFrameCommandBuffer(MTL::CommandBuffer* buffer)
@@ -630,10 +675,7 @@ void MetalDevice::TrackFrameCommandBuffer(MTL::CommandBuffer* buffer)
     {
         return;
     }
-    // A buffer added to the residency set since the last commit is not resident
-    // until commit()+requestResidency() runs. Every enqueue path funnels here,
-    // so commit any pending membership change before this CB reaches the GPU.
-    CommitResidencyIfDirty();
+    BindAddressSet(buffer);
     const uint32_t slot = m_FrameIndex.load(std::memory_order_relaxed);
     const bool onGraphicsQueue = buffer->commandQueue() == m_GraphicsQueue;
     m_SlotInFlightCbs[slot].fetch_add(1, std::memory_order_acq_rel);
@@ -739,7 +781,18 @@ MetalDescriptorSet* MetalDevice::GetMetalDescriptorSetAndResidentsVersion(Descri
     std::lock_guard<std::recursive_mutex> lock(m_ResourceMutex);
     ++m_ResourceLookupCount;
     MetalDescriptorSet* set = m_DescriptorSets.Get(ToGenerationalHandle<::GenerationalVector::Handle>(handle));
-    residentsVersion = set != nullptr ? set->residentsVersion : 0;
+    if (set == nullptr)
+    {
+        residentsVersion = 0;
+        return nullptr;
+    }
+    // Rebuilt under the writers' lock. Without it, a write during the walk is missed, and the end of the walk clears
+    // the mark that the write set: no later bind then declares the written resource.
+    if (set->residentsDirty)
+    {
+        set->RebuildCompactResidents();
+    }
+    residentsVersion = set->residentsVersion;
     return set;
 }
 
@@ -777,7 +830,7 @@ void MetalDevice::DeferRelease(NS::Object* object)
         return;
     }
     std::lock_guard<std::recursive_mutex> lock(m_ResourceMutex);
-    m_DeferredReleases[m_FrameIndex.load(std::memory_order_relaxed)].push_back(object);
+    m_DeferredReleases[m_FrameIndex.load(std::memory_order_relaxed)].PushBack(object);
 }
 
 void MetalDevice::ScrubResidency(MTL::Resource* resource)
@@ -808,15 +861,29 @@ void MetalDevice::MarkResidentsChangedLocked(MetalDescriptorSet& set)
 
 void MetalDevice::DrainDeferredReleases(uint32_t slot)
 {
-    std::vector<NS::Object*> pending;
     {
         std::lock_guard<std::recursive_mutex> lock(m_ResourceMutex);
-        pending.swap(m_DeferredReleases[slot]);
+        // The slot gets the drain list's storage back, so a frame that retires no more objects than earlier ones
+        // allocates nothing.
+        std::swap(m_DrainingReleases, m_DeferredReleases[slot]);
+        std::vector<MTL::Buffer*>& retired = m_RetiredAddressBuffers[slot];
+        if (!retired.empty())
+        {
+            std::sort(retired.begin(), retired.end());
+            std::erase_if(m_DeviceAddressBuffers, [&retired](MTL::Buffer* buffer) {
+                return std::binary_search(retired.begin(), retired.end(), buffer);
+            });
+            retired.clear();
+            // If Metal refuses a new set, the old set safely retains a superset until the next change.
+            PrepareAddressSetChange();
+        }
     }
-    for (NS::Object* object : pending)
+    for (NS::Object* object : m_DrainingReleases)
     {
         object->release();
     }
+    // The next drain hands this list to its slot, which must start empty.
+    m_DrainingReleases.Clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -927,20 +994,36 @@ bool MetalDevice::QueueSubmit(QueueType queue,
             }
         }
     }
+    InlineVector<uint64_t, 4> compactionBatches;
     for (CommandList* list : cmdLists)
     {
         if (list == nullptr)
         {
             continue;
         }
-        MTL::CommandBuffer* cb = static_cast<MetalCommandList*>(list)->Detach();
+        auto* metalList = static_cast<MetalCommandList*>(list);
+        const uint64_t compactionBatch = metalList->GetCompactionRecordBatch();
+        MTL::CommandBuffer* cb = metalList->Detach();
         if (cb != nullptr)
         {
+            if (compactionBatch != 0u)
+            {
+                compactionBatches.PushBack(compactionBatch);
+            }
             TrackFrameCommandBuffer(cb);
             submit.Buffers.PushBack(cb);
         }
     }
-    submitQueue->Enqueue(std::move(submit));
+    const uint64_t timelineValue = submitQueue->Enqueue(std::move(submit));
+    if (!compactionBatches.Empty() && queue == QueueType::Graphics && timelineValue != 0u
+        && m_AccelerationStructures != nullptr)
+    {
+        const GpuSyncToken token{m_GraphicsTimeline, timelineValue};
+        for (uint64_t batchId : compactionBatches)
+        {
+            m_AccelerationStructures->OnCompactionSubmitted(batchId, token);
+        }
+    }
     return true;
 }
 
@@ -1167,8 +1250,7 @@ MTL::SamplerState* MetalDevice::GetMipBlitSampler()
 void MetalDevice::DeclareDeviceAddressResidency(MTL::RenderCommandEncoder* encoder,
                                                 FastHashMap<MTL::Resource*, MTL::ResourceUsage>& residentCache)
 {
-    // Residency-set path declares residency once per frame on the queue and
-    // orders compute->draw with the fence; the per-encoder blanket is skipped.
+    // The command buffer binds the address set at submission. The fence orders compute before draw.
     if (m_UseResidencySet)
     {
         return;
@@ -1408,6 +1490,7 @@ void MetalDevice::ExecuteCommandLists(const std::vector<CommandList*>& commandLi
             continue;
         }
         auto* metalList = static_cast<MetalCommandList*>(list);
+        const uint64_t compactionBatch = metalList->GetCompactionRecordBatch();
         MTL::CommandBuffer* cb = metalList->Detach();
         if (cb == nullptr)
         {
@@ -1416,7 +1499,13 @@ void MetalDevice::ExecuteCommandLists(const std::vector<CommandList*>& commandLi
         TrackFrameCommandBuffer(cb);
         MetalSubmitQueue::Submit submit;
         submit.Buffers.PushBack(cb);
-        GetSubmitQueue(metalList->GetQueueType())->Enqueue(std::move(submit));
+        const uint64_t timelineValue = GetSubmitQueue(metalList->GetQueueType())->Enqueue(std::move(submit));
+        if (compactionBatch != 0u && metalList->GetQueueType() == QueueType::Graphics && timelineValue != 0u
+            && m_AccelerationStructures != nullptr)
+        {
+            m_AccelerationStructures->OnCompactionSubmitted(compactionBatch,
+                                                            GpuSyncToken{m_GraphicsTimeline, timelineValue});
+        }
     }
 }
 
@@ -1538,7 +1627,7 @@ void MetalDevice::ReportSkippedIndirectDraws()
     }
     const uint64_t recordSlots = m_SkippedIndirectRecordSlots.load(std::memory_order_relaxed);
     Logger::Log::Warning("MetalDevice: {} indirect-count draws were skipped in whole or in part last frame, {} record "
-                         "slots: Metal refused the memory for their indirect commands, or the indirect-count "
+                         "slots: Metal refused the memory for their translation, or the indirect-count "
                          "resources are unavailable",
                          draws - m_ReportedSkippedIndirectDraws, recordSlots - m_ReportedSkippedIndirectRecordSlots);
     m_ReportedSkippedIndirectDraws = draws;

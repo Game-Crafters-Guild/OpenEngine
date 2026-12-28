@@ -15,7 +15,7 @@ In this version you write a prefab file by hand and place it with a `[prefab]` s
 
 ## The prefab file
 
-A prefab is a text file, `Name.prefab`, in the scene file's form: a `[prefab version=1]` header, then `[include]`, `[resource]`, `[embed]`, `[entity]` and `[prefab]` sections. The file name is the prefab's name. In an `[entity]` section, as in a scene, a component with no fields is written and read as its bare name.
+A prefab is a text file, `Name.prefab`, in the scene file's form: a `[prefab version=1]` header, then `[include]`, `[resource]`, `[embed]`, `[entity]` and `[prefab]` sections. The file name is the prefab's name. In an `[entity]` section, as in a scene, a component with no fields is written and read as its bare name. A text in quotes is as you write it, so a backslash is a backslash. A text with a line break has an `e` in front, as in `e"Line one\nLine two"`: there, `\n` and `\r` are a line break, `\"` is a quote, and `\\` is a backslash. The texts of a [world mark-up](../editor/world-markups.mdx) have these escapes without the `e`.
 
 ```ini title="Props/Crate.prefab"
 [prefab version=1]
@@ -38,10 +38,10 @@ Name.value = "Handle"
 Transform.position = (-0.5, 0, 0)
 ```
 
-The rules a load checks, each refused with the line and the fix:
+The rules a load checks. A file that breaks one does not load, and the message has the line and the fix:
 
 - **One root.** Exactly one section has no `parent`, and its id is `root`: an `[entity id="root"]`, or a `[prefab id="root" source=...]` for a variant.
-- **Ids.** Every entity has an id, unique in its file. An id never holds `.`, `/` or `~` (in a scene or a prefab): `.` joins ids into a path, `/` separates an address from its component line, and `~` marks a long scene identity. An id in a prefab file is at most 46 characters.
+- **Ids.** Every entity has an id, unique in its file. An id never holds `.`, `/` or `~` (in a scene or a prefab): `.` joins ids into a path, `/` separates an address from its component line, and `~` is kept for marks of the file format.
 - **No subscene.** A prefab holds entities and prefab instances; a subscene goes in a scene. A mark-up goes in a scene too.
 - **No cycle.** A prefab that holds itself through other prefabs is refused, with the chain in the message.
 
@@ -75,6 +75,8 @@ An embed with a line that does not load is refused whole. The load report names 
 
 The rest of the file loads, and the entity draws without the embedded material.
 
+A save keeps the section and the `#red_paint` line, also under a new name. Only a file that holds or includes the section can use the material. To use it in another file, for example in a prefab that you make from the entity, copy the `[embed]` section to that file, leave out its `guid`, and write `#red_paint` in the entity's line there. Two sections with one `guid` are one material: the first one that loads gives its values to both. A scene that you save under a new name has such a section too: delete the `guid` in the new file before you change the lines of its material.
+
 ## Sections from another file
 
 An `[include]` section merges the `[resource]` and `[embed]` sections of another file into the file that holds the line. Several prefabs and scenes can then share one list of resources and materials. A scene, a subscene, and a prefab file read an `[include]` in the same way.
@@ -94,7 +96,7 @@ Name.value = "Cart"
 [resource id="wheel" path="Props/Wheel.prefab"]
 ```
 
-- **Path.** The path of an `[include]` is relative to the file that holds the line.
+- **Path.** The path of an `[include]` is relative to the file that holds the line. Save As to another folder writes the path that leads to the same file from there. Save As over a file that the open scene reads stops and writes nothing: the new scene would use itself. A move or a rename of a file does not change the paths: correct them in a text editor.
 - **Where.** The included file must be in the project's assets or in a mounted package, after `..` and links resolve: an export ships only those files, and the editor watches only those for changes. An include of any other file stops the load: move the file into the project's assets or into a package, or remove the line.
 - **What merges.** An include merges only `[resource]` and `[embed]` sections. An included file with an `[entity]`, `[prefab]` or `[subscene]` section is refused.
 - **Nesting.** An included file can include other files, up to 32 files in one chain. A file that two includes name is merged once.
@@ -124,7 +126,7 @@ RigidBody.mass = 12
 Name.value = "Rope"
 ```
 
-An override line starts with an address, then `/`, then a component line. The address is the ids from the instance's root down to the entity, joined by `.`; it crosses a nested instance the same way (`wheel_l.hub`). A line with no address is the root's. The root's `Transform`, `Name` and `HierarchyOrder` lines place the instance in the scene and are written on every instance.
+An override line starts with an address, then `/`, then a component line. The address is the ids from the instance's root down to the entity, joined by `.`; it crosses a nested instance the same way (`wheel_l.hub`). A line with no address is the root's. The root's `Transform` and `Name` lines place the instance in the scene and are written on every instance. Its `HierarchyOrder` line is there only when the instance does not directly follow, in the Hierarchy, the sibling whose section is before its own; the same is true for an `[entity]` section. An object under an instance or under a part of it always has one: the number is 10 times the count of the rows above it under the same parent. An object behind all parts has 1000000 or more, so it stays behind them when the prefab gets more parts.
 
 | Line | What it says |
 |---|---|
@@ -134,11 +136,21 @@ An override line starts with an address, then `/`, then a component line. The ad
 | `-entity lid.handle` | The instance removes the entity `handle` under `lid`, and everything under it. A field of the instance that names a removed entity is empty. |
 | `[entity id="rope" parent="crate2.lid"]` | An entity added on the instance: a scene entity whose `parent` is the instance id, `.`, and the address. |
 
-Each kind has one spelling. A component name on a line of its own is refused (write `+Component`), and so is a section that adds and removes the same component at one address.
+Each kind has one spelling. The name of a component on a line of its own changes nothing, and the load report names the line: write `+Component` to add the component. A section that adds and removes the same component at one address is refused. When two components of the project have the same name, a line has the full name, as in `-lid/Combat::Health` ([The name of a component in a scene file](../scripting/native-cpp-scripting.mdx#the-name-of-a-component-in-a-scene-file)).
 
-The scene saves only overrides. A save compares each entity of an instance with the prefab, field by field as the file writes them, and writes a line for each override, so a diff of a scene shows what each instance changes. A field you override stays an override when you set it back to the prefab's value in the Inspector or when the prefab later takes that value. The Overrides list then shows its value followed by "same as the prefab". **Revert to prefab value** in the field's menu, or **Revert** in the Overrides list, makes the field follow the prefab again; **Apply to prefab** gives the prefab the value. A `Transform` block holds its basis in one of two forms: a rotation and a scale, or a basis with a shear ([Transform in a scene or prefab file](../scripting/transform-hierarchy.mdx#transform-in-a-scene-or-prefab-file)). When the instance and the prefab hold different forms, **Apply to prefab** writes the instance's whole form, and **Revert** gives the instance the prefab's whole form. After either, no field of that form is an override. A reference the instance clears writes its clear form, as in `lid/MeshRenderer.material = 0`. On a model's part, a cleared material makes the part draw its model's material for that part (see [Model materials](model-materials.mdx#the-material-a-part-draws)). A child's order under its parent is the prefab's; it is never an override.
+The scene saves only overrides. A save compares each entity of an instance with the prefab, field by field as the file writes them, and writes a line for each override, so a diff of a scene shows what each instance changes. A field you override stays an override when you set it back to the prefab's value in the Inspector or when the prefab later takes that value. The Overrides list then shows its value followed by "same as the prefab". The switch of a component is the exception: a component that is on has no line, so an instance that you switch off and on again follows the prefab from the next open of the scene on. **Revert to prefab value** in the field's menu, or **Revert** in the Overrides list, makes the field follow the prefab again; **Apply to prefab** gives the prefab the value. **Revert all** takes back each override that it can, and a notice names the ones that stay. A `Transform` block holds its basis in one of two forms: a rotation and a scale, or a basis with a shear ([Transform in a scene or prefab file](../scripting/transform-hierarchy.mdx#transform-in-a-scene-or-prefab-file)). When the instance and the prefab hold different forms, **Apply to prefab** writes the instance's whole form, and **Revert** gives the instance the prefab's whole form. After either, no field of that form is an override. A reference the instance clears writes its clear form, as in `lid/MeshRenderer.material = 0`. A link of a part to an object that you delete is saved as an empty link, as in `lid/Lever.Target = ""`. On a model's part, a cleared material makes the part draw its model's material for that part (see [Model materials](model-materials.mdx#the-material-a-part-draws)). A child's order under its parent is the prefab's; it is never an override.
+
+A missing asset that the prefab names is not an override. The instance names the same missing asset, and takes the new one when you give the prefab an asset that the project has. When the file of the missing asset comes back at its path, each instance takes it, also in an open scene.
+
+A prefab whose file is missing or does not load does not stop the scene. Each instance of it has its root alone, at its place, and its row in the Hierarchy and the Inspector say why. A save keeps every line of the instance, and writes a new place, name, parent, switch or component of the root. Repair the prefab and open the scene again: the parts are back, with their overrides. A prefab that has the fault through a prefab in it loses all its parts. An object under a part of such an instance is switched off, because its place is relative to that part, and is back at the next load that has the part.
 
 An override whose address names nothing in the prefab (the prefab no longer has that entity) does not stop the load: it is a row in the load report, with the line and the fix. A save does not keep it. The removal of a component no loaded module registers, or of one the entity does not have, is a row too.
+
+An object under a part that the prefab no longer has stays in the scene. It goes under the nearest part above the lost one, at the end the root of the instance, and the load report has a row that names both parts. Its `Transform` stays as the file writes it, so its place in the world can be wrong. Move it where it belongs, or put the part back in the prefab and open the scene again before you save: a save writes the new parent. When a prefab loses the part while the scene is open, the object moves to the same parent, keeps its place in the world, and a line in the log names it. A field that named the part is empty then, and the log has its line.
+
+An object of a prefab under a part of a nested instance goes to the nearest part too. It keeps its `Transform`, also in an open scene, and it keeps its address: `west.door.plank` has the same address after the nested prefab loses `door`. So the overrides of each scene still reach the object, and it goes back under `door` when the part comes back. Each scene with the outer prefab has the row of the parent at each load. To end it, write another parent for the object in the file of the outer prefab, for example `parent="west"`, and set its `Transform`. The object then has the address of its new place, for example `west.plank`. An open scene keeps its overrides of the object. In a scene that opens later, an override line with the old address is a row in the load report.
+
+Some components require others: a collider requires a `Transform`, and a collider shape requires a `PhysicsCollider`. An instance can remove a component and the components it requires in one section, in any order of the lines. A removal of a component that another component of the entity still requires (for example `-lid/Transform` while `lid` holds a collider) does not stop the load: the entity keeps the component, and the load report has a row that names both components. Delete the line to fix it. A save does not keep the line.
 
 ## Nesting and variants
 
@@ -159,17 +171,24 @@ Name.value = "Moss"
 
 ## Scene identity
 
-Each entity of an instance has a scene identity: the instance id and the entity's address, joined by `.` (`crate2.lid`, `house_01.porch.lamp`). It is unique in the scene, so two instances of one prefab give their entities two identities, and what keys on an identity (the navigation bake's files, the level of detail bake's members) tells them apart. An identity longer than 63 characters is written as 16 hex digits of its hash, `~` and the entity's own id (`3f9a1c77e02b5d41~lamp`); two that hash alike are refused, and the fix is to shorten an id in one of the chains.
+Each entity of an instance has a scene identity: the instance id and the entity's address, joined by `.` (`crate2.lid`, `house_01.porch.lamp`). It is unique in the scene, so two instances of one prefab give their entities two identities, and what keys on an identity (the navigation bake's files, the level of detail bake's members) tells them apart. An identity can have any length.
 
-An entity dragged out of an instance, or from one instance into another, is saved as an entity added on the instance it is under, with a scene id of its own from its name.
+What comes from the prefab file is a part of the instance, and what you put there is an entity of the scene. So an entity dragged out of an instance, or from one instance into another, is saved as an entity added on the instance it is under, with a scene id of its own from its name. This is also true when you drag it to the place of a part that you deleted: it does not become that part, and it does not follow the prefab file. To get the deleted part back, undo the deletion, or close the scene and delete its `-entity` line in the scene file.
 
-## Converting scene blueprints
+## Converting an older project
 
-A project with `.blueprint` files or `[blueprint]` sections converts with one script; the scene loader refuses such a file with a message that names it. The script renames every `.blueprint` to `.prefab`, rewrites the headers, the `[blueprint]` sections and the `.blueprint` paths of every scene and prefab, and gives each entry of `AssetDatabase.assetdb` the new path and the prefab type, so each prefab keeps its GUID. Close the editor on the project first: an open editor writes `AssetDatabase.assetdb` and can write the old entries back.
+One script brings the scenes and prefabs of an older project to the form that this engine reads. The load of a scene that needs it stops with a message that names the script. Close the editor on the project first: an open editor writes `AssetDatabase.assetdb` and can write the old entries back.
 
 ```sh title="Convert a project, after a dry run"
-python Tools/Scripts/migrate_blueprints_to_prefabs.py --dry-run MyGame
-python Tools/Scripts/migrate_blueprints_to_prefabs.py MyGame
+python Tools/Scripts/convert_project.py --dry-run MyGame
+python Tools/Scripts/convert_project.py MyGame
 ```
 
-It refuses a project folder with uncommitted changes, so the conversion is one change you review and can revert, and it prints each file it changes. Files it does not edit that still mention `.blueprint` (your own scripts and documents) are listed at the end. Running it twice changes nothing.
+It converts two old forms:
+
+- **Scene blueprints.** Every `.blueprint` file gets the extension `.prefab`. The headers, the `[blueprint]` sections and the `.blueprint` paths of every scene and prefab change with it, and each entry of `AssetDatabase.assetdb` gets the new path and the prefab type, so each prefab keeps its GUID.
+- **Names of 63 characters at most.** An older engine wrote a hash (`3f9a1c77e02b5d41~lid`) for a part of a prefab with a longer path, and the start of the path for another object of a subscene. The script finds the object in the prefabs and scenes of the project and of its packages, and writes its path. Before the conversion, an object whose parent is a hash stops the load of its file, and a field with such a name is empty.
+
+It also lists each scene whose sea, grass or trees stand still because it has no wind. `--add-wind` gives them their wind back. It lists each Wind Volume of an older engine too, because its speed had another unit: see [Move wind settings to a Wind Volume](../scripting/scene-wind.mdx#move-wind-settings-to-a-wind-volume).
+
+The script refuses a project folder with uncommitted changes, so the conversion is one change you review and can revert. It prints each file it changes, and every other byte of a file stays. It writes all of the files or none, also when you stop it. When it cannot convert one place, for example because a prefab no longer has the part that an object is under, it prints the file and the line and changes no file. A field that names no object stays as it is, and the script lists it. When a prefab is in a folder that the script does not know, run it again with `--packages` and that folder. Files it does not edit that still mention `.blueprint` (your own scripts and documents) are listed at the end. Running it twice changes nothing.

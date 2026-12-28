@@ -117,6 +117,71 @@ namespace GameEngine.ManagedInteropTests
             }
         }
 
+        private const int kGeLogInfo = 2;
+        private const int kGeLogError = 4;
+
+        /// <summary>
+        /// Installs the writers over a recording binding.Log, runs <paramref name="write"/> with
+        /// <paramref name="marker"/>, and returns the level of the record that holds the marker (-1 if none).
+        /// </summary>
+        private static int LevelOfWrite(string marker, Action<string> write)
+        {
+            var logWriterType = GetLogWriterType();
+            CallLogWriterUninstall(logWriterType);
+
+            var ctx = new EngineInstanceContext(nativePath: "unused-native-path");
+            var binding = new EngineNativeBinding();
+            int markerLevel = -1;
+            binding.Log = (level, msg, len) =>
+            {
+                if (msg != 0 && len > 0)
+                {
+                    var bytes = new byte[len];
+                    Marshal.Copy(msg, bytes, 0, (int)len);
+                    if (Encoding.UTF8.GetString(bytes).Contains(marker))
+                        markerLevel = level;
+                }
+                return 0;
+            };
+            typeof(EngineInstanceContext).GetField("m_binding", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(ctx, binding);
+
+            var instanceField = GetEngineInstanceField();
+            var prevInstance = instanceField.GetValue(null);
+            instanceField.SetValue(null, ctx);
+            try
+            {
+                CallLogWriterInstall(logWriterType);
+                write(marker);
+            }
+            finally
+            {
+                CallLogWriterUninstall(logWriterType);
+                instanceField.SetValue(null, prevInstance);
+            }
+            return markerLevel;
+        }
+
+        /// <summary>
+        /// A line written to Console.Error reaches the native log at GE_Log_Error, so an error filter shows it.
+        /// </summary>
+        [Test]
+        public void ErrorStreamLogsAtErrorLevel()
+        {
+            int level = LevelOfWrite("[RoutingTest] Error stream", text => Console.Error.WriteLine(text));
+            Assert.That(level, Is.EqualTo(kGeLogError));
+        }
+
+        /// <summary>
+        /// A line written to Console.Out reaches the native log at GE_Log_Info.
+        /// </summary>
+        [Test]
+        public void OutputStreamLogsAtInfoLevel()
+        {
+            int level = LevelOfWrite("[RoutingTest] Output stream", text => Console.Out.WriteLine(text));
+            Assert.That(level, Is.EqualTo(kGeLogInfo));
+        }
+
         /// <summary>
         /// When no engine instance is registered, EngineLogWriter should fall back to calling
         /// GE_Log via the native P/Invoke path and mark the one-time fallback flag.

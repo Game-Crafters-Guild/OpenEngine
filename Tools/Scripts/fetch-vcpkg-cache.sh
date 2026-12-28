@@ -6,7 +6,7 @@ set -euo pipefail
 # clear;default,readwrite plus any sources the machine environment adds):
 # $VCPKG_DEFAULT_BINARY_CACHE if set, else $XDG_CACHE_HOME/vcpkg/archives,
 # else ~/.cache/vcpkg/archives. Shared by every clone and worktree.
-# Requires GitHub CLI (gh) and authentication (private repo):
+# Requires GitHub CLI (gh) and a login:
 #   gh auth login
 
 tag="vcpkg-cache"

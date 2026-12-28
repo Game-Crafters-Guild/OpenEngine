@@ -156,7 +156,7 @@ void LayoutPresetToolbar::RebuildNow()
                         {
                             // Ctrl/Cmd+click on non-default presets overwrites with current layout.
                             const int mods = e.Mods;
-                            if (i > 0 && Input::IsPrimaryShortcutModifier(mods))
+                            if (i > 0 && Input::IsPrimaryModifierHeld(mods))
                             {
                                 this->PostAction([this, i]()
                                                  {

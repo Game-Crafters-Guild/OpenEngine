@@ -22,6 +22,9 @@ class CachedQuery
                 std::vector<ComponentTypeId> required,
                 std::vector<ComponentTypeId> excluded);
 
+    // Visit the entities and the components that are switched off too, as Query::IncludeDisabled does.
+    void IncludeDisabled();
+
     // Re-scan archetypes if the world has undergone structural changes since last refresh.
     void Refresh();
 
@@ -51,7 +54,7 @@ class CachedQuery
 
     // True if the archetype at the given index carries the component and it is
     // not switched off there: the managed Optional<T> reads a disabled T as
-    // absent, as the native Optional does.
+    // absent, as the native Optional does. After IncludeDisabled, a disabled T counts.
     bool ArchetypeHasComponent(std::size_t archetypeIndex, ComponentTypeId typeId) const;
 
     // Populate a scratch buffer with entity IDs (the handles' Bits()) for a given archetype
@@ -76,6 +79,7 @@ class CachedQuery
     // requires one of them) plus each required type's ComponentDisabled tag,
     // minus the required types themselves.
     DenseSignature m_DisabledExclude;
+    bool m_IncludesDisabled = false;
     std::vector<Archetype*> m_CachedArchetypes;
     std::size_t m_CachedVersion = 0;
     bool m_HasRefreshed = false;

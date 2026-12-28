@@ -2,7 +2,9 @@
 
 #include "Processors/ParticleBuiltInProcessors.h"
 
+#include <algorithm>
 #include <cmath>
+#include <limits>
 
 GE_REFLECT(GameEngine::Particles::ParticleEmitBurstParameters, Time, Count, RepeatInterval);
 
@@ -43,6 +45,16 @@ double Emit(const ParticleEmissionContext& context)
     }
     return count;
 }
+
+// The time of the next burst. A burst whose time passed is due at once: Emit counts it as fired.
+double NextEmission(const ParticleEmissionContext& context)
+{
+    const auto& parameters = *static_cast<const Parameters*>(context.Parameters);
+    const double fired = context.State[0];
+    if (fired > 0.0 && parameters.RepeatInterval <= 0.0f)
+        return std::numeric_limits<double>::infinity();
+    return std::max(context.Begin, parameters.Time + fired * parameters.RepeatInterval);
+}
 } // namespace
 
 ParticleProcessorDescriptor MakeEmitBurstProcessorDescriptor()
@@ -57,6 +69,7 @@ ParticleProcessorDescriptor MakeEmitBurstProcessorDescriptor()
     descriptor.Stages = StageBit(ParticleStage::Emission);
     descriptor.DefaultStage = ParticleStage::Emission;
     descriptor.Emit = Emit;
+    descriptor.NextEmission = NextEmission;
     BindParticleParameters<Parameters>(descriptor, kFields);
     return descriptor;
 }

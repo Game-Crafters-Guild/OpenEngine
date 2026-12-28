@@ -2,6 +2,7 @@
 #include "FileSystem/SharedFileRead.h"
 #include "Assets/AssetManager.h"
 #include "Logger/Logger.h"
+#include "Types/PathUtils.h"
 
 namespace GameEngine {
 
@@ -20,10 +21,10 @@ bool BinaryAsset::Load() {
     }
 
     SetState(AssetState::Loading);
-    Logger::Log::Info("Loading binary asset: {}", GetPath().string());
+    Logger::Log::Info("Loading binary asset: {}", PathToNativeUtf8(GetPath()));
 
     if (!Exists()) {
-        Logger::Log::Error("Binary file does not exist: {}", GetPath().string());
+        Logger::Log::Error("Binary file does not exist: {}", PathToNativeUtf8(GetPath()));
         SetState(AssetState::Failed);
         return false;
     }
@@ -31,7 +32,7 @@ bool BinaryAsset::Load() {
     // Read file data
     ByteBuffer fileData;
     if (!ReadFileBytesShared(GetPath(), fileData)) {
-        Logger::Log::Error("Failed to read binary file: {}", GetPath().string());
+        Logger::Log::Error("Failed to read binary file: {}", PathToNativeUtf8(GetPath()));
         SetState(AssetState::Failed);
         return false;
     }

@@ -48,10 +48,18 @@ constexpr float kLayoutTolerance = 0.5f;
 using InspectorLayoutTesting::FindByClass;
 using InspectorLayoutTesting::InspectorLayoutFixture;
 
+InspectorSection* AddSection(UIElement& root, const std::string& title)
+{
+    auto section = std::make_unique<InspectorSection>(title);
+    InspectorSection* raw = section.get();
+    root.AddChild(std::move(section));
+    return raw;
+}
+
 } // namespace
 
-// The defect #1457 reported: every sub-heading in every component inspector laid out at height 0,
-// so the user saw "Moon size / Moon exposure" with no "Moon" over them.
+// A sub-heading of a component inspector has a height above 0, so "Moon" stands over
+// "Moon size / Moon exposure".
 TEST(InspectorSectionHeaderLayout, ASubHeadingInASectionBodyHasAHeight)
 {
     auto root = std::make_unique<UIElement>();
@@ -122,10 +130,41 @@ TEST(InspectorSectionHeaderLayout, TheComponentTitleStillFillsItsHeaderRow)
         << "the title overruns the options affordance beside it";
 }
 
+// The title of a component that shares its name has the namespace too, and can be wider than a narrow Inspector.
+// It keeps to the one line that its fixed-height header has, and the options button stays in its place.
+TEST(InspectorSectionHeaderLayout, ALongTitleKeepsToTheOneLineOfItsHeader)
+{
+    auto root = std::make_unique<UIElement>();
+    InspectorSection* shortSection = AddSection(*root, "Light");
+    InspectorSection* longSection = AddSection(*root, "Armor Plate (LongDistanceTransportVehicles)");
+
+    InspectorLayoutFixture fixture;
+    fixture.ViewportW = 240;
+    if (!fixture.Build(std::move(root)))
+        GTEST_SKIP() << fixture.Diagnostic;
+
+    const UIElement* shortTitle = FindByClass(shortSection, "inspector-section-header");
+    const UIElement* shortOptions = FindByClass(shortSection, "inspector-section-header-options");
+    const UIElement* longTitle = FindByClass(longSection, "inspector-section-header");
+    const UIElement* longOptions = FindByClass(longSection, "inspector-section-header-options");
+    ASSERT_NE(shortTitle, nullptr);
+    ASSERT_NE(shortOptions, nullptr);
+    ASSERT_NE(longTitle, nullptr);
+    ASSERT_NE(longOptions, nullptr);
+    ASSERT_GT(shortTitle->GetLayoutHeight(), 0.0f) << "the title measured no height; this test is vacuous";
+
+    EXPECT_NEAR(longTitle->GetLayoutHeight(), shortTitle->GetLayoutHeight(), kLayoutTolerance)
+        << "the title has more lines than its header, so it covers the rows above and below";
+    EXPECT_NEAR(longOptions->GetLayoutX(), shortOptions->GetLayoutX(), kLayoutTolerance)
+        << "the long title moves the options button";
+    EXPECT_LE(longTitle->GetLayoutX() + longTitle->GetLayoutWidth(), longOptions->GetLayoutX())
+        << "the title runs into the options button";
+}
+
 // A header badge sits after the title's text, never over it, and a badged title keeps to one line of
-// the fixed-height header. At 360 px a long title such as "Navigation Surface" runs past the 37% value
-// column the badge starts on when the title is short; at 260 px it no longer fits beside its badge
-// and ends in an ellipsis rather than wrapping onto a second line the header clips. The title's text
+// the fixed-height header. A long title such as "Navigation Surface" can run past the label column's
+// share, where the badge starts when the title is short; where it no longer fits beside its badge it
+// ends in an ellipsis rather than wrapping onto a second line the header clips. The title's text
 // width is measured on a content-sized label carrying the title's own class beside the section.
 TEST(InspectorSectionHeaderLayout, AHeaderBadgeFollowsTheTitleOnOneLineAtNarrowInspectors)
 {

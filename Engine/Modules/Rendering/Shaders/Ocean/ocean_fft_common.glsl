@@ -33,6 +33,11 @@ const int   GE_SPECTRUM_OCTAVES        = 14;
 const float GE_SPECTRUM_SMALLEST_WL_P2 = -4.0;
 const float GE_WAVE_SAMPLE_FACTOR      = 8.0;
 
+// Only the central band can have energy. Store [-8, 7] on each axis, including
+// the zero edge at -8 for whole 8x8 groups. Keep in sync with OceanFFT.cpp.
+const int GE_FFT_BAND_SIZE = 2 * int(GE_WAVE_SAMPLE_FACTOR);
+const int GE_FFT_BAND_BEGIN = (GE_FFT_SIZE - GE_FFT_BAND_SIZE) / 2;
+
 // Per-frame FFT parameters. std140 layout must match OceanFFTParamsGPU in C++.
 layout(std140, set = 0, binding = 0) uniform OceanFFTParams
 {

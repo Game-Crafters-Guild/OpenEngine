@@ -119,22 +119,21 @@ TEST_F(VideoPlayerTest, FramesAdvanceWithoutAnyCallFromTheCaller)
         << "no frame was decoded while the caller was idle";
 }
 
-// A paused player must cost nothing: no decoding, so no publication.
+// A paused player must cost nothing: no decoding, so no publication. The 60 fps fixture publishes about 24 frames in
+// the window when it does not pause.
 TEST_F(VideoPlayerTest, PausedPlaybackPublishesNothing)
 {
-    LoadVideo();
+    LoadVideo(StagedPacingVideo());
     if (IsSkipped() || HasFatalFailure()) return;
 
     m_Player.Play();
     ASSERT_TRUE(m_Player.WaitForFrame(kFirstFrameTimeoutSeconds));
     m_Player.Pause();
 
-    // Drain the frame that may have been published between the pause request and
-    // the decode thread observing it.
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    // The decode thread can be inside one frame at the pause. It publishes that frame at any later time, and no other.
     const uint64_t before = m_Player.GetPublishedFrameCount();
     std::this_thread::sleep_for(kObservationWindow);
-    EXPECT_EQ(m_Player.GetPublishedFrameCount(), before)
+    EXPECT_LE(m_Player.GetPublishedFrameCount(), before + 1)
         << "a paused player is still decoding";
 }
 

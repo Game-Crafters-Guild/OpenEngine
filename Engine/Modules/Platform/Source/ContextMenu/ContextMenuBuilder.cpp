@@ -7,6 +7,20 @@ namespace GameEngine {
 
 namespace {
 
+// The ids of rows that only say something. A menu gives an icon and a tooltip to the row of an id, and 0 is no row.
+// No command has an id from here up.
+constexpr uint32_t kFirstLabelRowId = 0xFFFF0000u;
+
+// Whether the path of another row continues `path`.
+bool HasRowBelow(const std::vector<ContextMenuItemDesc>& items, const std::string& path)
+{
+    const auto continues = [&path](const ContextMenuItemDesc& item)
+    {
+        return item.Path.size() > path.size() && item.Path[path.size()] == '/' && item.Path.starts_with(path);
+    };
+    return std::ranges::any_of(items, continues);
+}
+
 struct PathParts {
     std::vector<std::string> segments;
 };
@@ -48,6 +62,7 @@ void BuildContextMenuFromPaths(
     }
 
     std::unordered_map<std::string, uint32_t> prefixToMenuId;
+    uint32_t nextLabelRowId = kFirstLabelRowId;
 
     for (const ContextMenuItemDesc& desc : sorted) {
         if (desc.Path.empty()) {
@@ -87,20 +102,21 @@ void BuildContextMenuFromPaths(
                     menu->AddSeparator(parentId);
                     continue;
                 }
-                // Leaf: either a command item or an explicit non-clickable node.
-                if (desc.CommandId != 0) {
-                    menu->AddItem(parentId, segment, desc.CommandId, desc.Flags);
+                // Leaf: a command, a row that only says something, or the submenu that other paths continue.
+                const bool isLabel = desc.CommandId == 0 && !HasRowBelow(sorted, prefix);
+                if (desc.CommandId != 0 || isLabel) {
+                    const uint32_t rowId = isLabel ? nextLabelRowId++ : desc.CommandId;
+                    menu->AddItem(parentId, segment, rowId, isLabel ? desc.Flags | MenuItemFlag_Disabled : desc.Flags);
                     if (!desc.IconPath.empty()) {
-                        menu->SetItemIcon(desc.CommandId, desc.IconPath);
+                        menu->SetItemIcon(rowId, desc.IconPath);
                     }
                     if (!desc.Shortcut.empty()) {
-                        menu->SetItemShortcut(desc.CommandId, desc.Shortcut);
+                        menu->SetItemShortcut(rowId, desc.Shortcut);
                     }
                     if (!desc.Tooltip.empty()) {
-                        menu->SetItemTooltip(desc.CommandId, desc.Tooltip);
+                        menu->SetItemTooltip(rowId, desc.Tooltip);
                     }
                 } else {
-                    // Ensure the submenu exists, ignore flags for now.
                     uint32_t menuId = 0;
                     if (it == prefixToMenuId.end()) {
                         menuId = menu->AddSubMenu(parentId, segment);

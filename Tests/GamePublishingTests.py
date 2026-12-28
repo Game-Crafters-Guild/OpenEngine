@@ -4,6 +4,7 @@ import copy
 import io
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 import struct
@@ -34,6 +35,67 @@ def binary(platform="linux", arch="x64"):
         data[:4] = b"\xcf\xfa\xed\xfe"
         struct.pack_into("<I", data, 4, 0x1000007 if arch == "x64" else 0x100000c)
     return data
+
+
+# The files that main's export moves into Content.gepak.
+kPackedFiles = ("Assets/Scenes/Start.scene", "Assets/RenderPipelines/Game.rendergraph", "Assets/Shaders/main.shaderpkg")
+
+
+def fnv1a64(data):
+    value = 0xCBF29CE484222325
+    for byte in data:
+        value = ((value ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return value
+
+
+def content_archive(files, storage=0, decoded=None):
+    """A Content.gepak that holds `files` ({path: bytes}), one part a file, in the layout of
+    Engine/Modules/FileSystem/Source/ContentArchive/ContentArchiveFormat.h (version 3). Each part has the storage
+    `storage` and decodes to `decoded` bytes, or to its stored bytes; the tool decodes nothing, so a compressed
+    part's stored bytes need not be a zstd frame."""
+    stored, parts, records = bytearray(), bytearray(), bytearray()
+    for number, (path, data) in enumerate(sorted(files.items(), key=lambda item: item[0].lower())):
+        size = len(data) if decoded is None else decoded
+        parts += struct.pack("<3QB", 76 + len(stored), len(data), size, storage)
+        name = path.encode("utf-8")
+        records += struct.pack("<I", len(name)) + name + struct.pack("<IQII", 0, size, 1, number)
+        stored += data
+    index = bytes(parts + records)
+    header = struct.pack("<8s3I3Q", b"GEPAK\0\0\0", pub.ARCHIVE_VERSION, len(files), len(files), 76 + len(stored), len(index),
+                         fnv1a64(index)) + bytes(32)
+    return header + bytes(stored) + index
+
+
+def pack(content, *names):
+    """Move the files `names` (relative to `content`) into `content`/Content.gepak, as the export does."""
+    files = {name: (content / name).read_bytes() for name in names}
+    for name in names:
+        (content / name).unlink()
+    (content / "Content.gepak").write_bytes(content_archive(files))
+
+
+class PackedFormatTests(unittest.TestCase):
+    def test_the_tool_reads_the_format_that_the_engine_writes(self):
+        """The release tool keeps its own copy of the packed file's format: each number equals the engine's header."""
+        header = (Path(__file__).resolve().parents[1] /
+                  "Engine/Modules/FileSystem/Source/ContentArchive/ContentArchiveFormat.h").read_text(encoding="utf-8")
+        engine = {}
+        for name, text in re.findall(r"inline constexpr std::\w+ (k\w+) = ([^;]+);", header):
+            expression = re.sub(r"std::\w+\{(\d+)\}", r"\1", text)
+            self.assertRegex(expression, r"^[\d\s()<\-u]+$", name)
+            engine[name] = eval(re.sub(r"(\d)u", r"\1", expression))
+        tool = {"kVersion": pub.ARCHIVE_VERSION, "kHeaderBytes": pub.ARCHIVE_HEADER.size,
+                "kPartRecordBytes": pub.ARCHIVE_PART.size, "kMinFileRecordBytes": pub.ARCHIVE_MIN_FILE_RECORD_BYTES,
+                "kStoredAsIs": pub.ARCHIVE_STORED_AS_IS, "kStoredAsZstdFrame": pub.ARCHIVE_STORED_AS_ZSTD_FRAME,
+                "kMaxFileBytes": pub.ARCHIVE_MAX_FILE_BYTES, "kMaxFileParts": pub.ARCHIVE_MAX_FILE_PARTS,
+                "kPartBytes": pub.ARCHIVE_PART_BYTES, "kMaxIndexBytes": pub.ARCHIVE_MAX_INDEX_BYTES}
+        for name in ("kVersion", "kHeaderBytes", "kPartRecordBytes", "kMinFileRecordBytes", "kStoredAsIs",
+                     "kMaxFileBytes", "kMaxFileParts", "kMaxIndexBytes"):
+            self.assertIn(name, engine)
+        for name, value in engine.items():
+            if name in tool:
+                self.assertEqual(tool[name], value, name)
+            self.assertFalse(name.startswith("kStoredAs") and name not in tool, f"{name}: a storage the tool refuses")
 
 
 class PublishingTests(unittest.TestCase):
@@ -255,6 +317,135 @@ class PublishingTests(unittest.TestCase):
         with self.assertRaisesRegex(pub.ReleaseError, "Incomplete staged package"):
             pub.validate_payload(self.source, self.target)
 
+    def native_package(self, content, recorded, module, data):
+        """Stage the package 'eztree' in `content` with the native module 'Eztree', whose record names `recorded`, and
+        write `data` to `module`."""
+        package = content / "Packages/eztree"
+        (package / "Assets").mkdir(parents=True)
+        (package / "Assets/.assetmanifest").write_text("{}\n", encoding="utf-8")
+        (package / "NativeScripts").mkdir()
+        (package / "NativeScripts/last_build.txt").write_text(f"digest\n{recorded}\n", encoding="utf-8")
+        pub.write_json(content / "Packages/packages.index",
+                       {"packages": [{"name": "eztree", "alias": "eztree", "nativeModules": ["Eztree"]}]})
+        module.parent.mkdir(parents=True, exist_ok=True)
+        module.write_bytes(data)
+
+    def test_mac_native_package_module_in_frameworks(self):
+        # The export moves the module into Contents/Frameworks and records it from the package's folder.
+        root, content, target = self.mac_bundle()
+        self.native_package(content, "../../../Frameworks/Packages/eztree/Eztree.dylib",
+                            root / "Game.app/Contents/Frameworks/Packages/eztree/Eztree.dylib", binary("macos", "arm64"))
+        pub.validate_payload(root, target)
+
+    def test_native_package_module_stays_inside_the_export(self):
+        layouts = {"windows": (self.windows_export(), "Eztree.dll", binary("windows")),
+                   "macos": (self.mac_bundle(), "Eztree.dylib", binary("macos", "arm64")),
+                   "linux": ((self.source, self.source, self.target), "Eztree.so", binary())}
+        for platform, ((root, content, target), name, data) in layouts.items():
+            with self.subTest(platform=platform):
+                package = content / "Packages/eztree"
+                self.native_package(content, f"NativeScripts/{name}", package / "NativeScripts" / name, data)
+                pub.validate_payload(root, target)
+                outside = self.root / f"Outside-{platform}" / name
+                outside.parent.mkdir()
+                outside.write_bytes(data)
+                for recorded, message in ((os.path.relpath(outside, package).replace(os.sep, "/"), "leaves the export"),
+                                          ("NativeScripts/Missing" + name, "Missing native package module")):
+                    (package / "NativeScripts/last_build.txt").write_text(f"digest\n{recorded}\n",
+                                                                          encoding="utf-8")
+                    with self.assertRaisesRegex(pub.ReleaseError, message):
+                        pub.validate_payload(root, target)
+
+    def test_native_package_module_through_an_outside_symlink_is_refused(self):
+        outside = self.root / "Outside"
+        outside.mkdir()
+        (outside / "Eztree.so").write_bytes(binary())
+        self.native_package(self.source, "NativeScripts/Link/Eztree.so", outside / "Eztree.so", binary())
+        try:
+            (self.source / "Packages/eztree/NativeScripts/Link").symlink_to(outside, target_is_directory=True)
+        except OSError:
+            self.skipTest("this host cannot create symbolic links")
+        with self.assertRaisesRegex(pub.ReleaseError, "leaves the export"):
+            pub.validate_payload(self.source, self.target)
+
+    def windows_export(self):
+        root = self.root / "Windows"
+        shutil.copytree(self.source, root)
+        (root / "Player").unlink()
+        (root / "Player.exe").write_bytes(binary("windows"))
+        (root / "Player.exe").chmod(0o755)
+        return root, root, {**self.target, "platform": "windows", "executable": "Player.exe"}
+
+    def test_packed_export_is_accepted_on_each_layout(self):
+        layouts = {"windows": self.windows_export(), "macos": self.mac_bundle(),
+                   "linux": (self.source, self.source, self.target)}
+        for platform, (root, content, target) in layouts.items():
+            with self.subTest(platform=platform):
+                pack(content, *kPackedFiles)
+                pub.validate_payload(root, target)
+
+    def test_packed_lookup_ignores_ascii_letter_case(self):
+        pack(self.source, *kPackedFiles)
+        config = pub.read_json(self.source / "game.config")
+        config["startupScene"] = "scenes/START.scene"
+        pub.write_json(self.source / "game.config", config)
+        pub.validate_payload(self.source, self.target)
+
+    def test_packed_export_without_a_piece_is_refused(self):
+        messages = {"Assets/Scenes/Start.scene": "Missing startupScene asset",
+                    "Assets/RenderPipelines/Game.rendergraph": "Missing renderPipeline asset",
+                    "Assets/Shaders/main.shaderpkg": "No compiled shader packages"}
+        for missing, message in messages.items():
+            with self.subTest(missing=missing):
+                export = self.root / Path(missing).stem
+                shutil.copytree(self.source, export)
+                pack(export, *(name for name in kPackedFiles if name != missing))
+                (export / missing).unlink()
+                with self.assertRaisesRegex(pub.ReleaseError, message):
+                    pub.validate_payload(export, self.target)
+
+    def test_packed_gameplay_sources_cannot_silently_lose_scripts(self):
+        (self.source / "Assets/Game.cs").write_text("class Game {}")
+        pack(self.source, *kPackedFiles, "Assets/Game.cs")
+        with self.assertRaisesRegex(pub.ReleaseError, "no compiled gameplay"):
+            pub.validate_payload(self.source, self.target)
+
+    def test_damaged_packed_content_is_refused_with_its_reason(self):
+        # The loose files stay beside the packed file: a damaged packed file is refused, never read past.
+        good = content_archive({name: (self.source / name).read_bytes() for name in kPackedFiles})
+        newer, older = pub.ARCHIVE_VERSION + 1, pub.ARCHIVE_VERSION - 1
+        reads_version = f", but this tool reads version {pub.ARCHIVE_VERSION}"
+        cases = {"is shorter than its header": good[:40],
+                 "is not a .gepak file": b"NOTAPAK\0" + good[8:],
+                 f"has format version {newer}{reads_version}": good[:8] + struct.pack("<I", newer) + good[12:],
+                 f"has format version {older}{reads_version}; prepare the release with the publish_game.py":
+                     good[:8] + struct.pack("<I", older) + good[12:],
+                 "is truncated": good[:-1],
+                 r"its index does not match its hash": good[:-1] + bytes([good[-1] ^ 1])}
+        for reason, data in cases.items():
+            with self.subTest(reason=reason):
+                (self.source / "Content.gepak").write_bytes(data)
+                with self.assertRaisesRegex(pub.ReleaseError, reason):
+                    pub.validate_payload(self.source, self.target)
+
+    def test_compressed_packed_content_is_checked_by_its_sizes(self):
+        # A part stored as one zstd frame (storage 1) decodes to 1 to 2^20 bytes from at most 2^20 stored bytes.
+        files = {name: (self.source / name).read_bytes() for name in kPackedFiles}
+        for name in kPackedFiles:
+            (self.source / name).unlink()
+        (self.source / "Content.gepak").write_bytes(content_archive(files, storage=1, decoded=1 << 20))
+        pub.validate_payload(self.source, self.target)
+        cases = {r"\(storage 2\)": content_archive(files, storage=2),
+                 "compressed part decodes to 0 bytes": content_archive(files, storage=1, decoded=0),
+                 "compressed part decodes to 1048577 bytes": content_archive(files, storage=1, decoded=(1 << 20) + 1),
+                 "compressed part is stored in 1048577 bytes": content_archive(
+                     {name: bytes((1 << 20) + 1) for name in files}, storage=1, decoded=1 << 20)}
+        for reason, data in cases.items():
+            with self.subTest(reason=reason):
+                (self.source / "Content.gepak").write_bytes(data)
+                with self.assertRaisesRegex(pub.ReleaseError, reason):
+                    pub.validate_payload(self.source, self.target)
+
     def test_invalid_ssh_host_cannot_be_an_option(self):
         for host in ("-oProxyCommand=evil", "deck@host;echo evil", "deck@host\n"):
             with self.assertRaises(pub.ReleaseError):
@@ -362,7 +553,75 @@ class PublishingTests(unittest.TestCase):
                        env={**os.environ, "HOME": str(self.root)}, capture_output=True, check=True)
         self.assertEqual(os.readlink(self.root / "deck/current"), "releases/v1")
 
-    def install_on_stand_in_deck(self, *args, rsync_host=""):
+    def engine_line(self, source, start, *values):
+        """The line that the engine file `source` logs with a text that starts with `start`, for `values`. Only the levels
+        that the Player logs count, and a text ends here at its first quotation mark."""
+        code = (Path(__file__).resolve().parents[1] / source).read_text(encoding="utf-8")
+        texts = {text for text in re.findall(r'Logger::Log::(?:Info|Warning|Error)\("([^"\\]*)', code) if text.startswith(start)}
+        self.assertEqual(len(texts), 1, f"{source} must log one text that starts with {start!r}, as Info or above. "
+                                        "When that text changes, change startup_failure in publish_game.py with it")
+        return "[12:00:00.000] [INFO] " + texts.pop().format(*values).rstrip() + "\n"
+
+    def player_logs(self):
+        """Logs in the engine's own words of a Player that the check stops after 1 s, as (name, log, what the end of the
+        failure must be or None for a good start)."""
+        loader, player = "Engine/Source/Engine/Loading/SceneLoader.cpp", "Apps/Player/Source/PlayerApplication.cpp"
+        scene, limit = "Assets/Scenes/Start.scene", " (the check stopped the Player after 1 s; --seconds takes up to 60)"
+        started = self.engine_line(player, "Player: Initialized successfully", "Game")
+        refused = self.engine_line(player, "Player: cannot start. ", "Export the game again")
+        no_scene = self.engine_line(player, "Player: this run has no startup scene")
+        loading = self.engine_line(loader, "SceneLoad: loading", scene)
+        shown = self.engine_line(loader, "SceneLoad: '{}' revealed", scene, 1.25)
+        failed = self.engine_line(loader, "SceneLoad: cannot load", scene, "the file is not a scene")
+        replaced = self.engine_line(loader, "SceneLoad: '{}' cancelled", scene, "a newer load")
+        stopped = self.engine_line(loader, "SceneLoad: '{}' cancelled", scene, "CancelAll()")
+        return (("the scene is shown", started + loading + shown, None),
+                ("a newer load replaces the first", started + loading + replaced + loading + shown, None),
+                ("the scene does not load", started + loading + failed, f"SceneLoad: cannot load '{scene}': the file is not a scene"),
+                ("a later scene does not load", started + loading + shown + loading + failed, "the file is not a scene"),
+                ("the load is stopped", started + loading + stopped, "cancelled by CancelAll()" + limit),
+                ("the load does not end", started + loading, f"SceneLoad: loading '{scene}'" + limit),
+                ("no scene is asked for", started, "no scene load started"),
+                ("the game names no scene", no_scene + started, no_scene.split("] ")[-1].rstrip()),
+                ("the Player refuses to start", refused, "Player: cannot start. Export the game again"),
+                ("the Player does not start", "Vulkan: no device\n", "did not report that it started" + limit))
+
+    def test_deck_start_check_reads_the_lines_that_the_engine_writes(self):
+        for name, log, reason in self.player_logs():
+            with self.subTest(name):
+                failure = pub.startup_failure(log, 1)
+                if reason is None:
+                    self.assertIsNone(failure)
+                else:
+                    self.assertTrue((failure or "").endswith(reason), failure)
+
+    @unittest.skipIf(os.name == "nt", "The start check runs on SteamOS")
+    def test_deck_start_check_runs_the_player_and_names_the_failure(self):
+        release, tools = self.root / "deck/releases/v1", self.root / "tools"
+        release.mkdir(parents=True)
+        tools.mkdir()
+        (self.root / "deck/current").symlink_to("releases/v1")
+        for script, body in ((tools / "ldd", ""), (release / "launch.sh", "cat player.txt\nexec sleep 60\n")):
+            script.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+            script.chmod(0o755)
+        env = {**os.environ, "HOME": str(self.root), "PATH": str(tools) + os.pathsep + os.environ["PATH"]}
+        for name, log, reason in self.player_logs():
+            with self.subTest(name):
+                (release / "player.txt").write_text(log, encoding="utf-8")
+                result = subprocess.run([sys.executable, "-c", pub.REMOTE_SMOKE, "deck", "launch.sh", "1"],
+                                        env=env, capture_output=True, text=True)
+                if reason is None:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertTrue(result.stderr.rstrip().endswith(reason), result.stderr)
+        with self.subTest("the Player ends by itself, so more time does not help"):
+            (release / "launch.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            result = subprocess.run([sys.executable, "-c", pub.REMOTE_SMOKE, "deck", "launch.sh", "10"],
+                                    env=env, capture_output=True, text=True)
+            self.assertTrue(result.stderr.rstrip().endswith("did not report that it started"), result.stderr)
+
+    def install_on_stand_in_deck(self, *args, rsync_host="", launcher="Tower", write_launcher=True):
         """Runs deploy-steamdeck.sh with stand-in ssh and rsync. The stand-in ssh runs each remote
         command with bash in a temporary Deck home, as the Deck user's login shell does."""
         script = Path(pub.__file__).parent / "deploy-steamdeck.sh"
@@ -399,14 +658,14 @@ class PublishingTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("#!/usr/bin/env bash\n" + body, encoding="utf-8")
             path.chmod(0o755)
+        # The package's desktop entry names its launcher on the Exec= line, as the exporter writes it.
         package = self.root / "package 'x'"
-        if not package.is_dir():
-            package.mkdir()
-            for name in ("Player", "launch.sh", "icon.png"):
-                (package / name).write_text("#!/bin/sh\n", encoding="utf-8")
-            (package / "gameengine-player.desktop").write_text(
-                "[Desktop Entry]\nName=__APP_NAME__\nExec=\"__INSTALL_DIR__/__APP_NAME__\"\n"
-                "Path=__INSTALL_DIR__\nIcon=__INSTALL_DIR__/icon.png\n", encoding="utf-8")
+        package.mkdir(exist_ok=True)
+        for name in ("Player", "launch.sh", "icon.png") + ((launcher,) if write_launcher else ()):
+            (package / name).write_text("#!/bin/sh\n", encoding="utf-8")
+        (package / "gameengine-player.desktop").write_text(
+            "[Desktop Entry]\nName=__APP_NAME__\nExec=\"__INSTALL_DIR__/" + launcher + "\"\n"
+            "Path=__INSTALL_DIR__\nIcon=__INSTALL_DIR__/icon.png\n", encoding="utf-8")
         env = {key: value for key, value in os.environ.items() if not key.startswith("GE_STEAMDECK_")}
         env.update({"PATH": str(self.root / "deploy bin") + os.pathsep + os.environ["PATH"],
                     "HOME": str(self.root / "host home"), "GE_DEPLOY_RECORD": str(deck / "remote calls"),
@@ -423,14 +682,19 @@ class PublishingTests(unittest.TestCase):
         key = self.root / "keys/deck's key"
         key.parent.mkdir()
         key.write_text("stand-in key\n", encoding="utf-8")
-        # Each name, its Name= value and its Exec= argument as the Desktop Entry Specification writes them.
-        for name, name_value, exec_name in (
-                ("Rogue's Tower", "Rogue's Tower", "Rogue's Tower"),
+        # The launcher's file name keeps what a file-safe game name can hold.
+        hostile_file = "Tower $5 'a$(touch ${GE_DEPLOY_MARK})b' & x & %OS% `touch ${GE_DEPLOY_MARK}`"
+        # Each name, its Name= value, the package's launcher and its Exec= argument as the Desktop Entry Specification
+        # writes them.
+        for name, name_value, launcher_name, exec_name in (
+                ("Rogue's Tower", "Rogue's Tower", "Rogue's Tower", "Rogue's Tower"),
                 (hostile, r"""Tower $5 'a$(touch ${GE_DEPLOY_MARK})b' & x & %OS% "q" |&\\ `touch ${GE_DEPLOY_MARK}`""",
-                 r"""Tower \\$5 'a\\$(touch \\${GE_DEPLOY_MARK})b' & x & %%OS%% \\"q\\" |&\\\\ \\`touch \\${GE_DEPLOY_MARK}\\`"""),
-                (" A\tB\rC\nD", r"\sA\tB\rC\nD", r" A\tB\rC\nD")):
+                 hostile_file, r"""Tower \\$5 'a\\$(touch \\${GE_DEPLOY_MARK})b' & x & %%OS%% \\`touch \\${GE_DEPLOY_MARK}\\`"""),
+                (" A\tB\rC\nD", r"\sA\tB\rC\nD", "A B", "A B"),
+                ("Château Ω", "Château Ω", "Château Ω", "Château Ω")):
             with self.subTest(name=name):
-                deck, result = self.install_on_stand_in_deck("--app-name", name, "--ssh-key", str(key), "--launch")
+                deck, result = self.install_on_stand_in_deck("--app-name", name, "--ssh-key", str(key), "--launch",
+                                                             launcher=launcher_name)
                 self.assertFalse((deck / "mark").exists(), "the name ran a command on the Deck")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 calls = [call.split(b"\0") for call in (deck / "remote calls").read_bytes().split(b"\0\n") if call]
@@ -439,7 +703,7 @@ class PublishingTests(unittest.TestCase):
                 for call in ssh_calls:
                     self.assertEqual(call[call.index(b"-i") + 1].decode(), str(key))
                 self.assertEqual((deck / "launched").read_bytes().split(b"\0")[0].decode(), name)
-                launcher = deck / "game" / name
+                launcher = deck / "game" / launcher_name
                 self.assertTrue(os.access(launcher, os.X_OK))
                 entry = (deck / "home/.local/share/applications/gameengine-player.desktop").read_text(encoding="utf-8")
                 self.assertIn("\nName=" + name_value + "\n", entry)
@@ -497,21 +761,45 @@ class PublishingTests(unittest.TestCase):
     def test_deck_install_takes_a_folder_under_the_deck_users_home(self):
         deck, result = self.install_on_stand_in_deck("--remote-dir", "~/game")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertTrue(os.access(deck / "home/game/Open Engine Player", os.X_OK))
+        self.assertTrue(os.access(deck / "home/game/Tower", os.X_OK))
         entry = (deck / "home/.local/share/applications/gameengine-player.desktop").read_text(encoding="utf-8")
         self.assertIn("\nPath=" + str(deck / "home/game") + "\n", entry)
 
     @unittest.skipIf(os.name == "nt", "The Deck install script runs from macOS and Linux hosts")
     def test_deck_install_keeps_a_placeholder_word_inside_a_name_or_folder(self):
-        for args, folder, name in ((("--app-name", "a__INSTALL_DIR__b"), "game", "a__INSTALL_DIR__b"),
-                                   (("--remote-dir", "~/g__APP_NAME__"), "home/g__APP_NAME__", "Open Engine Player")):
+        for args, folder, name, launcher in (
+                (("--app-name", "a__INSTALL_DIR__b"), "game", "a__INSTALL_DIR__b", "a__INSTALL_DIR__b"),
+                (("--remote-dir", "~/g__APP_NAME__"), "home/g__APP_NAME__", "Open Engine Player", "Tower")):
             with self.subTest(args=args):
-                deck, result = self.install_on_stand_in_deck(*args)
+                deck, result = self.install_on_stand_in_deck(*args, launcher=launcher)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 entry = (deck / "home/.local/share/applications/gameengine-player.desktop").read_text(encoding="utf-8")
                 self.assertIn("\nName=" + name + "\n", entry)
-                self.assertIn('\nExec="' + str(deck / folder / name) + '"\n', entry)
+                self.assertIn('\nExec="' + str(deck / folder / launcher) + '"\n', entry)
                 self.assertIn("\nPath=" + str(deck / folder) + "\nIcon=" + str(deck / folder / "icon.png") + "\n", entry)
+
+    @unittest.skipIf(os.name == "nt", "The Deck install script runs from macOS and Linux hosts")
+    def test_deck_install_runs_the_launcher_that_the_package_names(self):
+        # A game named "Player" has the launcher "Player game": the menu entry and the shortcut must not run the
+        # program without launch.sh.
+        deck, result = self.install_on_stand_in_deck("--app-name", "Player", launcher="Player game")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        launcher = deck / "game/Player game"
+        self.assertTrue(os.access(launcher, os.X_OK))
+        entry = (deck / "home/.local/share/applications/gameengine-player.desktop").read_text(encoding="utf-8")
+        self.assertIn("\nName=Player\n", entry)
+        self.assertIn('\nExec="' + str(launcher) + '"\n', entry)
+        shortcut = (deck / "shortcut").read_bytes().split(b"\0")
+        self.assertEqual(shortcut[shortcut.index(b"--command") + 1].decode(), str(launcher))
+
+    @unittest.skipIf(os.name == "nt", "The Deck install script runs from macOS and Linux hosts")
+    def test_deck_install_stops_on_a_package_that_names_no_launcher(self):
+        for launcher, write_launcher in (("__APP_NAME__", False), ("Tower", False), ("../Tower", True)):
+            with self.subTest(launcher=launcher, write_launcher=write_launcher):
+                deck, result = self.install_on_stand_in_deck(launcher=launcher, write_launcher=write_launcher)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("Export the game again", result.stderr)
+                self.assertFalse((deck / "remote calls").exists())
 
 
 if __name__ == "__main__":

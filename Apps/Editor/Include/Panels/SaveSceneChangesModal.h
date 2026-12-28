@@ -10,6 +10,7 @@
 namespace GameEngine
 {
 
+class Button;
 class MarkdownText;
 class ScrollView;
 
@@ -21,14 +22,16 @@ struct SaveSceneChangesModalLabels
     std::string Save = "Save";
     std::string DontSave = "Don't Save";
     std::string Cancel = "Cancel";
+    /// Save loses something that no undo brings back. Enter then answers Cancel, not Save, and the accent is there.
+    bool SaveLosesData = false;
 };
 
 // Simple modal prompt: Save / Don't Save / Cancel.
 class SaveSceneChangesModal final : public UIElement
 {
   public:
-    /// `idPrefix` names the owner. The prompt's ids are "<idPrefix>-save-changes-save" and so on, so each
-    /// prompt in the window has its own ids.
+    /// `idPrefix` names the owner. The prompt's ids are "<idPrefix>-save-changes-save" and so on. When another
+    /// prompt in the window has the same prefix, Show gives the parts that can have the focus ids of their own.
     explicit SaveSceneChangesModal(std::string_view idPrefix);
 
     enum class MessageFormat : uint8_t
@@ -68,9 +71,11 @@ class SaveSceneChangesModal final : public UIElement
     ScrollView* m_ScrollView = nullptr;
     UIElement* m_Message = nullptr;
     MarkdownText* m_Markdown = nullptr;
-    UIElement* m_SaveButton = nullptr;
-    UIElement* m_DontSaveButton = nullptr;
-    UIElement* m_CancelButton = nullptr;
+    Button* m_SaveButton = nullptr;
+    Button* m_DontSaveButton = nullptr;
+    Button* m_CancelButton = nullptr;
+    // The button that Enter presses. It has the accent, and no other button has it.
+    Button* m_EnterButton = nullptr;
 
     bool m_Visible = false;
 

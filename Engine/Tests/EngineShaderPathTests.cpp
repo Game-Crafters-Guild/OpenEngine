@@ -2,11 +2,14 @@
 
 #include "../Source/Core/EngineShaderPath.h"
 #include "Assets/RenderPipelineAsset.h"
+#include "Engine/Build/PackagedGameLayout.h"
+#include "EngineLogCapture.h"
 #include "Engine/Rendering/Pipeline/RenderPipeline.h"
 #include "Engine/Rendering/Pipeline/RenderPipelineNodes.h"
 #include "Rendering/Common/Utils.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
+#include "ScopedShippedContent.h"
 #include <fstream>
 #include <nlohmann/json.hpp>
 
@@ -61,6 +64,23 @@ class EngineShaderPath : public testing::Test
         Assets.Shutdown();
         std::error_code ec;
         fs::remove_all(Root, ec);
+    }
+    // The asset manager again, mounted as the Player mounts it: 'editor' is what BuildPlayerEditorSourceDesc gives
+    // for `stagedAssets` (none when it is empty), and the package source as before.
+    void StartAs(const fs::path& stagedAssets)
+    {
+        Assets.Shutdown();
+        ASSERT_TRUE(Assets.Initialize(Root / "Project", nullptr, Root / "registry.assetdb", Root / "Cache"));
+        if (!stagedAssets.empty())
+        {
+            const auto editorSource = BuildPlayerEditorSourceDesc(Root / "Project", stagedAssets);
+            ASSERT_TRUE(editorSource.has_value());
+            ASSERT_TRUE(Assets.RegisterSource(*editorSource));
+        }
+        AssetSourceDesc source{};
+        source.Alias = "nature-pack";
+        source.Root = Root / "Package";
+        ASSERT_TRUE(Assets.RegisterSource(source));
     }
     fs::path File(const char* source, const char* name)
     {
@@ -329,17 +349,59 @@ TEST_F(EngineShaderPath, MissingOrUnknownAuthoredSourceNeverFallsBackToEditor)
     EXPECT_TRUE(Compile("unknown:Shaders/editor_only.shaderpkg").HasErrors());
 }
 
-TEST_F(EngineShaderPath, EditorlessAndAbsoluteResolutionKeepTheirExistingBehavior)
+// An export: no 'editor' source (BuildPlayerEditorSourceDesc gives none for a packaged game), and the export copies
+// the engine's shaders into the game's Assets/Shaders. A plain name is the file there, loose or only in the packed
+// file, and never a file of another source.
+TEST_F(EngineShaderPath, InAnExportAPlainNameIsTheEngineFileInTheGameAssets)
 {
-    const auto project = File("Project", "Shaders/shared.shaderpkg");
+    const auto engine = File("Project", "Shaders/shared.shaderpkg");
     const auto absolute = File("Package", "Shaders/absolute.shaderpkg");
+    File("Package", "Shaders/package_only.shaderpkg");
     EXPECT_EQ(Resolve(absolute), absolute);
-    Assets.Shutdown();
-    ASSERT_TRUE(Assets.Initialize(Root / "Project", nullptr, Root / "registry.assetdb", Root / "Cache"));
+    StartAs({});
     ASSERT_TRUE(Assets.GetSourceRoot("editor").empty());
-    EXPECT_EQ(Resolve("Shaders/shared.shaderpkg"), project);
-    EXPECT_EQ(Resolve("project:Shaders/shared.shaderpkg"), project);
+    EXPECT_EQ(Resolve("Shaders/shared.shaderpkg"), engine);
+    EXPECT_EQ(Resolve("project:Shaders/shared.shaderpkg"), engine);
+    EXPECT_TRUE(Resolve("Shaders/package_only.shaderpkg").empty());
+    EXPECT_TRUE(Resolve("Shaders/export_missing.shaderpkg").empty());
     EXPECT_TRUE(Resolve("unknown:Shaders/shared.shaderpkg").empty());
+
+    const FileSystem::ScopedShippedContent content(Root / "Content.gepak", Root,
+                                                   {{"Project/Shaders/export_packed.shaderpkg", {1, 2, 3, 4}}});
+    EXPECT_EQ(Resolve("Shaders/export_packed.shaderpkg"), Root / "Project" / "Shaders" / "export_packed.shaderpkg");
+}
+
+// A development Player: BuildPlayerEditorSourceDesc mounts the staged engine Assets as 'editor'. A plain name is the
+// staged engine file; a game file of the same name does not win, and a game's own file is found only by its source.
+TEST_F(EngineShaderPath, InAPlayerAPlainNameIsTheStagedEngineFileAndAGameNamesItsOwnBySource)
+{
+    const auto engine = File("Staged", "Shaders/engine.shaderpkg");
+    const auto gameCopy = File("Project", "Shaders/engine.shaderpkg");
+    const auto gameOwn = File("Project", "Shaders/game_only.shaderpkg");
+    StartAs(Root / "Staged");
+    ASSERT_FALSE(Assets.GetSourceRoot("editor").empty());
+    EXPECT_EQ(Resolve("Shaders/engine.shaderpkg"), engine);
+    EXPECT_TRUE(Resolve("Shaders/game_only.shaderpkg").empty());
+    EXPECT_EQ(Resolve("project:Shaders/engine.shaderpkg"), gameCopy);
+    EXPECT_EQ(Resolve("project:Shaders/game_only.shaderpkg"), gameOwn);
+    EXPECT_TRUE(Resolve("project:Shaders/player_missing.shaderpkg").empty());
+}
+
+// A name that resolves to nothing gives one line, once: the place that was asked and the spelling of a game's file.
+TEST_F(EngineShaderPath, ANameNotFoundGivesOneLineWithThePathAndTheGameSpelling)
+{
+    std::vector<std::string> lines;
+    {
+        const TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Warning);
+        EXPECT_TRUE(Resolve("Shaders/line_probe.shaderpkg").empty());
+        EXPECT_TRUE(Resolve("Shaders/line_probe.shaderpkg").empty());
+        Logger::Log::Flush();
+    }
+    const auto mentions = [](const std::string& line) { return line.find("line_probe") != std::string::npos; };
+    ASSERT_EQ(std::ranges::count_if(lines, mentions), 1);
+    const std::string& line = *std::ranges::find_if(lines, mentions);
+    EXPECT_NE(line.find(PathToUtf8(Root / "Editor" / "Shaders" / "line_probe.shaderpkg")), std::string::npos) << line;
+    EXPECT_NE(line.find("'project:Shaders/line_probe.shaderpkg'"), std::string::npos) << line;
 }
 
 TEST_F(EngineShaderPath, ExplicitAssetSourceArgumentRemainsAuthoritative)
@@ -349,5 +411,17 @@ TEST_F(EngineShaderPath, ExplicitAssetSourceArgumentRemainsAuthoritative)
     EXPECT_EQ(Assets.ResolveAssetPath("Shaders/shared.shaderpkg", "editor"), expected);
     EXPECT_NE(Assets.ResolveAssetPath("project:Shaders/shared.shaderpkg", "editor"),
               Root / "Project/Shaders/shared.shaderpkg");
+}
+
+// An engine shader and a shader named with a source alias resolve when only the game's packed file holds them.
+TEST_F(EngineShaderPath, AShaderOnlyInThePackedFileResolves)
+{
+    const FileSystem::ScopedShippedContent content(
+        Root / "Content.gepak", Root,
+        {{"Editor/Shaders/packed.shaderpkg", {1, 2, 3, 4}}, {"Package/Shaders/aliased.shaderpkg", {5, 6, 7, 8}}});
+
+    EXPECT_EQ(Resolve("Shaders/packed.shaderpkg"), Root / "Editor" / "Shaders" / "packed.shaderpkg");
+    EXPECT_EQ(Resolve("nature-pack:Shaders/aliased.shaderpkg"), Root / "Package" / "Shaders" / "aliased.shaderpkg");
+    EXPECT_TRUE(Resolve("Shaders/missing.shaderpkg").empty());
 }
 } // namespace

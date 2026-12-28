@@ -21,6 +21,7 @@
 //     registered command with no gtest flag, refuses a filter, and reads as its exit
 //     code and its last output lines;
 //   * a registered variant that is not built names its suite's build target;
+//   * when a program cannot list its cases, the refusal names it, the result and its build target;
 //   * the registered environment reaches the process run_tests starts;
 //   * a build log reads as the error and warning counts with the first ten unique
 //     error lines, and the summary of a log with many errors stays under 2 KB;
@@ -46,7 +47,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const dist = path.join(repoRoot, 'mcp', 'dist');
 
-const prebuild = spawnSync(process.execPath, [path.join(repoRoot, 'mcp', 'ge.mjs'), '--help'],
+const prebuild = spawnSync(process.execPath, [path.join(repoRoot, 'mcp', 'ge.mjs'), 'list'],
                            { cwd: repoRoot, stdio: ['ignore', 'ignore', 'inherit'] });
 if (prebuild.status !== 0 || !fs.existsSync(path.join(dist, 'tools', 'index.js'))) {
     console.error(`could not build ${dist} (ge.mjs exit ${prebuild.status})`);
@@ -226,7 +227,7 @@ try {
     // CTest registrations: one through the run script, one per test case with an
     // environment, a dotnet test and a node gate with their arguments, and suites that
     // are registered but not built.
-    const { resolveSuiteRun, suiteArguments } = await import(pathToFileURL(path.join(dist, 'build', 'ctest-registry.js')).href);
+    const { explainFailedListing, resolveSuiteRun, suiteArguments } = await import(pathToFileURL(path.join(dist, 'build', 'ctest-registry.js')).href);
     const registrations = { tests: [
         { name: 'EditorTests', command: ['C:/CMake/bin/cmake.exe', '-DTEST_EXE=C:/b/bin/DebugFast/Tests/EditorTests.exe',
                                          '-DTEST_WORKING_DIR=C:/b/bin/DebugFast/Tests', '-P', 'C:/src/cmake/RunTestExecutable.cmake'],
@@ -291,6 +292,17 @@ try {
     const unknown = resolveSuiteRun(registrations, 'Physics');
     check('ctest: an unknown suite names the close matches',
           unknown.kind === 'unknown' && unknown.closeMatches.includes('PhysicsTests'), JSON.stringify(unknown));
+    const listingError = [
+        'CMake Error at C:/CMake/share/cmake/Modules/GoogleTestAddTests.cmake:235 (message):', '  Error running test executable.', '',
+        "    Path: 'C:/b/bin/DebugFast/Tests/AudioECSTests.exe'", "    Working directory: 'C:/b/Tests/Audio'",
+        '    Result: Process terminated due to timeout', '    Output:', ''].join('\r\n');
+    const badProgram = explainFailedListing?.('C:/b', 'Command failed: ctest', listingError) ?? '';
+    check('ctest: a program that cannot list its cases is named, with the result and its target',
+          badProgram.includes('C:/b/bin/DebugFast/Tests/AudioECSTests.exe did not list its cases (Process terminated due to timeout)')
+              && badProgram.includes('build_engine target=AudioECSTests.') && !badProgram.includes('BUILD_TESTING'), badProgram);
+    const noTests = explainFailedListing?.('C:/b', 'Command failed: ctest', '') ?? '';
+    check('ctest: another failure of the listing asks for a build with tests',
+          noTests.includes('(Command failed: ctest)') && noTests.includes('BUILD_TESTING=ON'), noTests);
 
     // A registration that is not a gtest suite reads as its exit code and its last lines.
     const longOutput = Array.from({ length: 400 }, (_, i) => `line ${i} ${'x'.repeat(60)}`).join('\n') + '\nPassed!  - Failed: 0, Passed: 45';

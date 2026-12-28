@@ -1,8 +1,8 @@
 // Package Manager panel actions (Add / Remove / Re-pin / Relocate) against
 // real temp manifests + lock files: exact JSON out for the mutation helpers,
 // flow-level validation (name matching, duplicate guards, git-vs-file
-// classification), and one env-gated LIVE git end-to-end against the real
-// GameEngine-Packages repo.
+// classification), and one env-gated LIVE git end-to-end against a real
+// repository (LivePackageRepository.h).
 
 #include "Assets/Packages/PackageGitFetcher.h"
 #include "Assets/Packages/PackageManagementActions.h"
@@ -10,6 +10,7 @@
 #include "Assets/Packages/PackageResolver.h"
 #include "Assets/Packages/PackagesLockFile.h"
 #include "Assets/Packages/ProjectPackagesManifest.h"
+#include "LivePackageRepository.h"
 #include "TestTempDir.h"
 
 #include <gtest/gtest.h>
@@ -242,13 +243,13 @@ TEST(PackageRepin, SwapsRefPreservesSubdirAndDropsPin)
     const fs::path root = TestUtils::MakeUniqueTempDirectory("pkgrepin");
     const fs::path project = root / "project";
     const std::string spec =
-        "git+https://github.com/Lunarsong/GameEngine-Packages.git#v0.1.0&path=packages/sample-water";
+        "git+https://example.com/studio/packages.git#v0.1.0&path=packages/sample-water";
     WriteTextFile(ManifestOf(project),
                   "{ \"dependencies\": { \"sample-water\": \"" + spec + "\" } }");
     PackagesLock lock;
     PackagesLockEntry entry;
     entry.Spec = spec;
-    entry.Url = "https://github.com/Lunarsong/GameEngine-Packages.git";
+    entry.Url = "https://example.com/studio/packages.git";
     entry.Ref = "v0.1.0";
     entry.Commit = "0123456789abcdef0123456789abcdef01234567";
     entry.Version = "0.1.0";
@@ -262,7 +263,7 @@ TEST(PackageRepin, SwapsRefPreservesSubdirAndDropsPin)
     ProjectPackagesManifest manifest;
     ASSERT_TRUE(TryLoadProjectPackagesManifest(ManifestOf(project), manifest, error)) << error;
     EXPECT_EQ(manifest.Dependencies.at("sample-water"),
-              "git+https://github.com/Lunarsong/GameEngine-Packages.git#v0.2.1"
+              "git+https://example.com/studio/packages.git#v0.2.1"
               "&path=packages/sample-water");
 
     PackagesLock after;
@@ -390,6 +391,13 @@ TEST(PackagesLockEntryEdit, UpsertAndRemoveRoundTrip)
     ASSERT_TRUE(TryLoadPackagesLock(lockFile, after, error)) << error;
     EXPECT_TRUE(after.Packages.empty());
 
+    // An entry that cannot be read goes with its package, and the other one stays.
+    WriteTextFile(lockFile, "{\"packages\": {\"kept\": 7, \"p\": 7}}");
+    ASSERT_TRUE(RemovePackagesLockEntry(lockFile, "p", error)) << error;
+    ASSERT_TRUE(TryLoadPackagesLock(lockFile, after, error)) << error;
+    ASSERT_EQ(after.Unread.size(), 1u);
+    EXPECT_EQ(after.Unread.front().Name, "kept");
+
     std::error_code ec;
     fs::remove_all(root, ec);
 }
@@ -409,17 +417,53 @@ TEST(GitRemoteRefQuery, FullShaIsItsOwnPin)
     EXPECT_EQ(commit, sha);
 }
 
+// The update check names a lock entry that it cannot read, and the check writes nothing. A full
+// sha ref is its own remote commit, so the check stays off the network.
+TEST(PackageCheckUpdates, NamesALockEntryThatCannotBeRead)
+{
+    std::string gitExe;
+    std::string error;
+    if (!TryFindGitExecutable(gitExe, error))
+        GTEST_SKIP() << error;
+
+    const fs::path root = TestUtils::MakeUniqueTempDirectory("pkgcheck_unread");
+    const fs::path project = root / "project";
+    const std::string sha = "0123456789abcdef0123456789abcdef01234567";
+    const std::string spec = "git+https://example.invalid/repo.git#" + sha;
+    const std::string goodSpec = "git+https://example.invalid/good.git#" + sha;
+    WriteTextFile(ManifestOf(project), "{ \"dependencies\": { \"git-pack\": \"" + spec +
+                                           "\", \"good-pack\": \"" + goodSpec + "\" } }");
+    const std::string lockText = "{\n  \"packages\": {\n    \"git-pack\": {\"spec\": \"" + spec +
+                                 "\", \"version\": \"1.0.0\"},\n    \"good-pack\": {\"spec\": \"" + goodSpec +
+                                 "\", \"commit\": \"" + sha + "\", \"version\": \"1.0.0\"}\n  },\n  \"version\": 1\n}\n";
+    WriteTextFile(LockOf(project), lockText);
+
+    // The good entry keeps its pin.
+    std::string status;
+    ASSERT_TRUE(CheckGitPackageForUpdates(project, "good-pack", status, error)) << error;
+    EXPECT_NE(status.find("good-pack: up to date"), std::string::npos) << status;
+
+    ASSERT_TRUE(CheckGitPackageForUpdates(project, "git-pack", status, error)) << error;
+    EXPECT_NE(status.find("git-pack: its lock entry cannot be read: "), std::string::npos) << status;
+    EXPECT_NE(status.find("entry 'git-pack' needs at least"), std::string::npos) << status;
+    EXPECT_EQ(status.find("no lock pin yet"), std::string::npos) << status;
+    EXPECT_EQ(ReadTextFile(LockOf(project)), lockText);
+
+    std::error_code ec;
+    fs::remove_all(root, ec);
+}
+
 // ---------------------------------------------------------------------------
-// LIVE git end-to-end (opt-in: set GE_GIT_E2E=1; requires git + network):
+// LIVE git end-to-end (opt-in: LivePackageRepository.h; requires git + network):
 // add by tag -> lock pinned + offline re-resolve -> check-updates says up to
 // date on the tag -> re-pin to an older tag -> resolve moves the pin.
 // ---------------------------------------------------------------------------
 
-TEST(PackageManagementLive, AddRepinCheckAgainstGameEnginePackagesRepo)
+TEST(PackageManagementLive, AddRepinCheckAgainstAGitRepository)
 {
-    const char* enabled = std::getenv("GE_GIT_E2E");
-    if (!enabled || std::string(enabled) != "1")
-        GTEST_SKIP() << "set GE_GIT_E2E=1 to run the live git end-to-end test";
+    const std::string repo = TestUtils::LivePackageRepository();
+    if (repo.empty())
+        GTEST_SKIP() << TestUtils::kLivePackageRepositoryHelp;
 
     const fs::path root = TestUtils::MakeUniqueTempDirectory("pkgmgmt_live");
     const fs::path cacheDir = root / "cache";
@@ -427,7 +471,6 @@ TEST(PackageManagementLive, AddRepinCheckAgainstGameEnginePackagesRepo)
     ScopedPackageCacheDir scoped(cacheDir);
     fs::create_directories(project / "Packages");
 
-    const std::string repo = "https://github.com/Lunarsong/GameEngine-Packages.git";
     const std::string spec = "git+" + repo + "#v0.2.1&path=packages/sample-water";
 
     // Add learns the name from the fetched package.json and pins the lock.

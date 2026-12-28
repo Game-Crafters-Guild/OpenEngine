@@ -99,7 +99,7 @@ private:
     ::GameEngine::Rendering::SamplerHandle m_Sampler; // linear/clamp for surface read
 
     ::GameEngine::Rendering::ComputePipelineId m_Pipe{};
-    ::GameEngine::Rendering::DescriptorSetLayoutDesc m_Layout;
+    ::GameEngine::Rendering::DescriptorSetDesc m_SetDesc;
 
     OceanCombineParamsGPU m_Params;
 

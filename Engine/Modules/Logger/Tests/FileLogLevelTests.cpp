@@ -81,7 +81,7 @@ class FileLogLevelTest : public ::testing::Test
     void AttachFileSinkAtResolvedLevel()
     {
         FileSink::Config cfg;
-        cfg.filename = m_Path.string();
+        cfg.path = m_Path;
         cfg.append = false;
         cfg.minLevel = ResolveFileLogLevel().level;
         Log::AddSink(std::make_unique<FileSink>(cfg));

@@ -3,6 +3,7 @@
 #include "AiProgramAccess.h"
 #include "AssetCore/AssetTypes.h"
 #include "AssetCore/GUID.h"
+#include "ECS/Component/ComponentFieldRegistry.h"
 #include "ECS/ECSTemplates.h"
 #include "Logger/Logger.h"
 #include "Scene/AiSceneText.h"
@@ -12,6 +13,7 @@
 #include "Scene/SceneValue.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <filesystem>
 #include <limits>
 #include <mutex>
@@ -49,14 +51,20 @@ bool ReadBool(std::string_view value, bool& out, std::string* outError)
 }
 
 // The program of either kind whose stable id the quoted GUID names, through the scene's asset resolver
-// (AiProgramAccess::FindOrReserveProgram).
+// (AiProgramAccess::FindOrReserveProgram). An empty text gives no program.
 bool ReadProgram(const Scene::SceneReadContext& ctx, std::string_view value, uint16& out, std::string* outError)
 {
     std::string text;
-    if (!Scene::ParseQuotedString(value, text) || !Scene::IsGuidText(text))
+    const bool quoted = Scene::ParseQuotedString(value, text);
+    if (quoted && text.empty())
+    {
+        out = Components::AiAgent::kNoProgram;
+        return true;
+    }
+    if (!quoted || !Scene::IsGuidText(text))
     {
         if (outError)
-            *outError = "expected the quoted GUID of an AI program asset (.scribe or .aioptions)";
+            *outError = "expected the quoted GUID of an AI program asset (.scribe or .aioptions), or \"\" for no program";
         return false;
     }
     const Scene::ISceneAssetResolver* resolver = ctx.Resolver;
@@ -81,7 +89,7 @@ bool ReadPathProgram(const Scene::SceneReadContext& ctx, std::string_view value,
     uint16 program = Components::AiAgent::kNoProgram;
     if (!ReadProgram(ctx, value, program, outError))
         return false;
-    if ((program & Components::AiAgent::kStateTreeProgramBit) != 0)
+    if (program != Components::AiAgent::kNoProgram && (program & Components::AiAgent::kStateTreeProgramBit) != 0)
     {
         if (outError)
             *outError = "the line names a state-tree program, and this line keeps the active option of a utility "
@@ -147,6 +155,13 @@ class AiAgentSceneSchema final : public Scene::ISceneComponentSchema
 {
   public:
     std::string_view GetComponentName() const override { return "AiAgent"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::AiAgent>();
+    }
+
+    // The group line names an entity.
+    bool LinesFollowComponentBytes() const override { return false; }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity, const Scene::SceneWriteContext& ctx,
                    std::vector<std::string>& outLines) const override
@@ -160,9 +175,13 @@ class AiAgentSceneSchema final : public Scene::ISceneComponentSchema
             outLines.push_back("AiAgent.program = " + Scene::FormatQuoted(programId.ToString()));
         else if (registry.FindProgram(agent->Program) != nullptr || registry.FindStateTree(agent->Program) != nullptr)
             ReportProgramWithNoStableId(agent->Program);
+        else if (agent->Program == Components::AiAgent::kNoProgram && ctx.WriteEveryField)
+            outLines.push_back("AiAgent.program = \"\"");
         const AiProgram* pathProgram = registry.FindProgram(agent->PathProgram);
         if (pathProgram != nullptr && !pathProgram->StableId.IsNull())
             outLines.push_back("AiAgent.pathProgram = " + Scene::FormatQuoted(pathProgram->StableId.ToString()));
+        else if (agent->PathProgram == Components::AiAgent::kNoProgram && ctx.WriteEveryField)
+            outLines.push_back("AiAgent.pathProgram = \"\"");
         outLines.push_back("AiAgent.cadence = " + std::to_string(agent->Cadence));
         outLines.push_back("AiAgent.nextTick = " + std::to_string(agent->NextTick));
         outLines.push_back("AiAgent.enteredTick = " + std::to_string(agent->EnteredTick));
@@ -172,10 +191,8 @@ class AiAgentSceneSchema final : public Scene::ISceneComponentSchema
             outLines.push_back("AiAgent.activePath = " + FormatPath(*agent));
         outLines.push_back(std::string("AiAgent.scheduled = ") + (agent->Scheduled ? "true" : "false"));
         outLines.push_back(std::string("AiAgent.decideWithGroup = ") + (agent->DecideWithGroup ? "true" : "false"));
-        if (std::string group = Scene::FormatEntityReferenceForSave(ctx, agent->Group); !group.empty())
+        if (std::string group = Scene::FormatEntityFieldForSave(ctx, agent->Group); !group.empty())
             outLines.push_back("AiAgent.group = " + group);
-        else if (!agent->Group.IsValid() && ctx.WriteEveryField)
-            outLines.push_back("AiAgent.group = \"\"");
     }
 
     bool ApplyProperty(ECS::World& world, ECS::EntityHandle entity, const Scene::SceneReadContext& ctx,
@@ -257,6 +274,55 @@ class AiAgentSceneSchema final : public Scene::ISceneComponentSchema
     mutable std::mutex m_ReportedMutex;
     mutable std::vector<uint16> m_ReportedPrograms;
 };
+
+// A copy or a clone names the copied group only when Group is in the type's field table. The table has a row for every
+// byte, hidden from the Inspector, because a comparison of two agents reads the rows and nothing else. The ids of the two
+// programs and the byte of the bit-fields have row names of their own: a file writes something else for them.
+constexpr ECS::FieldInfo kCopiedFields[] = {
+    {"NextTick", offsetof(Components::AiAgent, NextTick), sizeof(Components::AiAgent::NextTick),
+     ECS::FieldTypeId::UInt32, 0, ECS::FieldFlags::Hidden},
+    {"EnteredTick", offsetof(Components::AiAgent, EnteredTick), sizeof(Components::AiAgent::EnteredTick),
+     ECS::FieldTypeId::UInt32, 0, ECS::FieldFlags::Hidden},
+    {"ActiveScore", offsetof(Components::AiAgent, ActiveScore), sizeof(Components::AiAgent::ActiveScore),
+     ECS::FieldTypeId::Float, 0, ECS::FieldFlags::Hidden},
+    {"DrawSeed", offsetof(Components::AiAgent, DrawSeed), sizeof(Components::AiAgent::DrawSeed),
+     ECS::FieldTypeId::UInt32, 0, ECS::FieldFlags::Hidden},
+    {"ProgramId", offsetof(Components::AiAgent, Program), sizeof(Components::AiAgent::Program),
+     ECS::FieldTypeId::UInt16, 0, ECS::FieldFlags::Hidden},
+    {"Cadence", offsetof(Components::AiAgent, Cadence), sizeof(Components::AiAgent::Cadence), ECS::FieldTypeId::UInt16,
+     0, ECS::FieldFlags::Hidden},
+    {"ActivePath", offsetof(Components::AiAgent, ActivePath), sizeof(Components::AiAgent::ActivePath),
+     ECS::FieldTypeId::UInt16, 0, ECS::FieldFlags::Hidden},
+    {"PathDepth", offsetof(Components::AiAgent, PathDepth), sizeof(Components::AiAgent::PathDepth),
+     ECS::FieldTypeId::UInt8, 0, ECS::FieldFlags::Hidden},
+    {"DecisionFlags", offsetof(Components::AiAgent, PathDepth) + 1, 1, ECS::FieldTypeId::UInt8, 0,
+     ECS::FieldFlags::Hidden},
+    {"PathProgramId", offsetof(Components::AiAgent, PathProgram), sizeof(Components::AiAgent::PathProgram),
+     ECS::FieldTypeId::UInt16, 0, ECS::FieldFlags::Hidden},
+    {"Group", offsetof(Components::AiAgent, Group), sizeof(Components::AiAgent::Group), ECS::FieldTypeId::EntityHandle,
+     0, ECS::FieldFlags::Hidden},
+};
+
+constexpr bool RowsHoldEveryByte()
+{
+    size_t end = 0;
+    for (const ECS::FieldInfo& field : kCopiedFields)
+    {
+        if (field.Offset != end)
+            return false;
+        end += field.Size;
+    }
+    return end == sizeof(Components::AiAgent);
+}
+static_assert(RowsHoldEveryByte(), "kCopiedFields has a row for each field of AiAgent, in the order of the struct");
+
+bool RegisterCopiedFields()
+{
+    ECS::ComponentFieldRegistry::Register(ECS::GetComponentTypeId<Components::AiAgent>(), kCopiedFields);
+    return true;
+}
+
+[[maybe_unused]] const bool kCopiedFieldsRegistered = RegisterCopiedFields();
 
 } // namespace
 

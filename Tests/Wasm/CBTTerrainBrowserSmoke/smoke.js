@@ -26,8 +26,15 @@ try {
   });
   const poolSize = 1 << 20,
     bitfieldWords = poolSize / 32,
-    sumTreeBlocks = bitfieldWords / 4,
-    sumTreeWords = sumTreeBlocks + 2 * bitfieldWords - 1;
+    sumTreeWords = 2 * bitfieldWords - 1;
+  // Binding 14 has kCBTFrameParamsRing slots, each kCBTFrameSlotBytes including the height cells.
+  const frameSlots = 4,
+    frameWords = 11744 / Float32Array.BYTES_PER_ELEMENT,
+    params = new Float32Array(frameSlots * frameWords);
+  // WQElementCount includes the counters, three queues, the census and the split admission bins.
+  const censusWords = 2 * 64 + 6,
+    splitBins = 64 * 16,
+    queueWords = 25 + poolSize * 3 + censusWords + splitBins;
   const sizes = {
     0: poolSize * 8,
     1: poolSize * 16,
@@ -35,15 +42,15 @@ try {
     3: poolSize * 32,
     4: bitfieldWords * 4,
     5: sumTreeWords * 4,
-    6: (16 + poolSize * 3) * 4,
+    6: queueWords * 4,
     7: 36,
-    8: 60,
+    8: 6 * 5 * 4, // Three mesh streams and three extra cull views.
     9: poolSize * 4,
     10: poolSize * 4,
     11: poolSize * 4,
     12: poolSize * 96,
     13: 64,
-    14: 1808 * 4,
+    14: params.byteLength,
     16: 4,
     17: 16,
     20: 4,
@@ -74,7 +81,7 @@ try {
     pcLayouts = {},
     emptySets = {};
   await Promise.all(
-    [...Array(17).keys(), 20, 21].map(async (k) => {
+    [...Array(16).keys(), 19, 20].map(async (k) => {
       const code = await (
         await fetch(`Shaders/cbt_kernels_${k}.comp.wgsl`)
       ).text();
@@ -120,10 +127,10 @@ try {
     }),
   );
   log("Production pipelines ready.");
-  const params = new Float32Array(1808);
-  for (let f = 0; f < 4; f++) {
-    params[f * 452 + 24] = 1;
-    params[f * 452 + 25] = 1;
+  for (let f = 0; f < frameSlots; f++) {
+    params[f * frameWords + 24] = 1;
+    params[f * frameWords + 25] = 1;
+    params.set([2, 2], f * frameWords + 100); // Unclipped SurfaceExtent at byte 400.
   }
   if (screenMode) {
     const eye = [0, 60, -320],
@@ -157,11 +164,11 @@ try {
       for (let r = 0; r < 4; r++)
         for (let k = 0; k < 4; k++)
           vp[c * 4 + r] += proj[k * 4 + r] * view[c * 4 + k];
-    for (let slot = 0; slot < 4; slot++) {
-      const b = slot * 452;
+    for (let slot = 0; slot < frameSlots; slot++) {
+      const b = slot * frameWords;
       params.set(vp, b);
       params.set([...eye, 1], b + 16);
-      params.set([1600, 900, 24, 12], b + 20);
+      params.set([2560, 1440, 24, 12], b + 20);
       params.set([500, 500, 0, 0], b + 24);
       params.set([-250, -250, 16, 0], b + 28);
     }
@@ -227,19 +234,19 @@ try {
     rb.destroy();
     return data;
   }
-  const pc = new Uint32Array(21);
+  const pc = new Uint32Array(23);
   pc[1] = 1;
   pc[2] = poolSize;
   pc[3] = poolSize;
   pc[4] = 1;
+  pc[5] = 0xffffffff; // kFocusRootAll
   pc[6] = screenMode ? 16 : 19;
   pc[8] = screenMode ? 1 : 0;
-  pc[17] = 1;
-  pc[18] = 1;
+  pc[15] = 1; // NearFieldGate
+  pc[17] = 1; // PoolPressure
   encoder = device.createCommandEncoder();
-  dispatch(10, pc, sumTreeBlocks / 64);
-  dispatch(11, pc, bitfieldWords / 64);
-  dispatch(12, pc, 1);
+  dispatch(10, pc, bitfieldWords / 64);
+  dispatch(11, pc, 1);
   device.queue.submit([encoder.finish()]);
   await device.queue.onSubmittedWorkDone();
   let live = 0,
@@ -248,9 +255,9 @@ try {
   for (let frame = 0; frame < (screenMode ? 80 : 40); frame++) {
     if (screenMode && frame === 40) {
       // Relax screen-space detail to exercise Simplify and its scatter writes.
-      for (let slot = 0; slot < 4; slot++) {
-        params[slot * 452 + 22] = 96;
-        params[slot * 452 + 23] = 48;
+      for (let slot = 0; slot < frameSlots; slot++) {
+        params[slot * frameWords + 22] = 96;
+        params[slot * frameWords + 23] = 48;
       }
       device.queue.writeBuffer(buffers[14], 0, params);
     }
@@ -265,15 +272,15 @@ try {
     };
     // Reset, validate compact lists, then evaluate demand on the current mesh.
     dispatch(0, pc, 1);
-    dispatch(21, pc, null, 1);
-    if (frame === 0 || screenMode) dispatch(16, pc, null, 1);
+    dispatch(20, pc, null, 1);
+    if (frame === 0 || screenMode) dispatch(15, pc, null, 1);
     dispatch(1, pc, null);
     // Split -> allocate -> copy neighbors -> bisect -> propagate.
     prep(2);
     dispatch(3, pc, null);
     prep(4);
     dispatch(4, pc, null);
-    dispatch(20, pc, null, 1);
+    dispatch(19, pc, null, 1);
     dispatch(5, pc, null);
     prep(5);
     dispatch(6, pc, null);
@@ -285,13 +292,12 @@ try {
     prep(6);
     dispatch(9, pc, null);
     // Rebuild the free-slot tree, compact indices, evaluate vertices and validate.
-    dispatch(10, pc, sumTreeBlocks / 64);
-    dispatch(11, pc, bitfieldWords / 64);
-    dispatch(12, pc, 1);
-    dispatch(13, pc, poolSize / 64);
-    dispatch(14, pc, 1);
-    dispatch(16, pc, null);
-    dispatch(15, pc, poolSize / 64);
+    dispatch(10, pc, bitfieldWords / 64);
+    dispatch(11, pc, 1);
+    dispatch(12, pc, poolSize / 64);
+    dispatch(13, pc, 1);
+    dispatch(15, pc, null);
+    dispatch(14, pc, poolSize / 64);
     device.queue.submit([encoder.finish()]);
     const v = await readSummary();
     live = v[16] / 3;
@@ -306,7 +312,7 @@ try {
   }
   if (gpuError) throw gpuError;
   if (peakLive < (screenMode ? 10000 : 200000))
-    throw Error("Terrain did not refine: only " + live + " live triangles");
+    throw Error("Terrain did not refine: peak of " + peakLive + " live triangles");
   if (screenMode && (merges === 0 || live >= peakLive))
     throw Error("Terrain did not coarsen after relaxing screen-space detail");
   log("PASS: CBT " + (screenMode ? "screen-space" : "depth") + " topology");

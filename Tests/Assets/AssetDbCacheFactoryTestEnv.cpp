@@ -1,12 +1,6 @@
-// Registers the SQLite-backed AssetDbCache factory for the AssetSystemTests binary,
-// the same way the editor does in Apps/Editor/Source/main.cpp.
-//
-// AssetRegistry now creates its derived cache through AssetRegistry::SetAssetDbCacheFactory
-// so the shared Engine.dll and the Player ship no SQL. The factory is per-binary, so a test
-// executable that doesn't register one gets a null cache from AssetRegistry::Initialize —
-// which makes the registry-backed hardening tests (e.g. AssetDbHardeningTests, which assert
-// on pinned->Cache) fail. A GTest global environment registers it once before any test runs,
-// restoring the SQLite-backed behavior these tests intend to exercise.
+// Gives a test program the cache of the asset database, as Apps/Editor/Source/main.cpp gives it to the editor. The
+// engine library has no SQL, so each program registers the factory itself. A project opens its cache only when its
+// database file is there: EarlierProjectSession.h.
 #include "Assets/AssetRegistry.h"
 #include "AssetDatabase/AssetDbCache_Sqlite.h"
 

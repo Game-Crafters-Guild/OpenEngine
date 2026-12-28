@@ -333,7 +333,7 @@ class AiNestedProgramTests : public testing::Test
     // Saves `text` as the file of `asset` and reloads the asset.
     static void Rewrite(AIECS::AiStateTreeAsset& asset, const std::string& text)
     {
-        std::ofstream(asset.GetPath(), std::ios::binary | std::ios::trunc) << text;
+        std::ofstream(asset.GetPath().OnDisk(), std::ios::binary | std::ios::trunc) << text;
         ASSERT_EQ(asset.Reload(), ReloadOutcome::Reloaded);
     }
 

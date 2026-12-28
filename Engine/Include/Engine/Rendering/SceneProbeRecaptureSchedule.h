@@ -12,9 +12,10 @@ class RenderServices;
 /// The epochs a scene reflection probe capture can see move between bakes
 /// that its own input digest leaves out: moved or edited renderables, shadow
 /// casters, lights, dynamic depth (terrain, ocean, grass, playing characters),
-/// material properties, and draws that were skipped while their pipelines
-/// built. Shader-time animation, playing video textures and blend-only forward
-/// producers such as particles move none of them.
+/// material properties, draws that were skipped while their pipelines built,
+/// and the content of features such as the terrain. Shader-time animation,
+/// playing video textures and blend-only forward producers such as particles
+/// move none of them.
 struct SceneProbeWorldEpochs
 {
     uint64_t RenderContent = 0;
@@ -34,6 +35,10 @@ struct SceneProbeWorldEpochs
     /// lands; how long the build took (shader bytes, cache state, machine) then
     /// decided what the probe keeps.
     uint64_t Pipelines = 0;
+    /// Global: RenderServices::FeatureContentVersion, moved when content a
+    /// feature draws outside the instance path changes (a terrain sculpt, a
+    /// load, streamed tiles or pages), never by the tessellation for the camera.
+    uint64_t FeatureContent = 0;
 
     bool operator==(const SceneProbeWorldEpochs&) const = default;
 
@@ -42,11 +47,10 @@ struct SceneProbeWorldEpochs
 
 /// When a scene reflection probe recaptures. A capture photographs a scene lit
 /// by the previous bake, so every change is followed by convergence bakes.
-/// Once probes recapture when their inputs change, or when a skipped draw has
-/// become drawable (the Pipelines epoch) and the pipeline builds have then been
-/// idle for kPipelineRestFrames with the epoch unchanged: a level's compile
-/// burst, whose landings can be further apart than any fixed window, costs one
-/// recapture after the burst, not one per landing.
+/// Once probes recapture when their inputs change, or when the FeatureContent
+/// or Pipelines epoch moved and then rested (kPipelineRestFrames; for Pipelines
+/// also with no build in flight): a burst costs one recapture after it ends.
+/// A probe's first bake takes both epochs as they are.
 /// Realtime probes also recapture while any of the world's epochs move, at most
 /// once per interval, and a world at rest is not recaptured once its
 /// convergence bakes are done.
@@ -54,9 +58,10 @@ class SceneProbeRecaptureSchedule
 {
   public:
     static constexpr uint32_t kConvergenceBakes = 2;
-    /// Frames the Pipelines epoch must stay unchanged, with no pipeline build
-    /// in flight, before a Once probe recaptures for it: the IBL rebake
-    /// throttle window (ImageBasedLightingFeature::kIblRebakeIntervalFrames).
+    /// Frames the Pipelines epoch (with no pipeline build in flight) and the
+    /// FeatureContent epoch must stay unchanged before a Once probe recaptures
+    /// for them: the IBL rebake throttle window
+    /// (ImageBasedLightingFeature::kIblRebakeIntervalFrames).
     static constexpr uint32_t kPipelineRestFrames = 8;
 
     /// Called once per frame with that frame's epochs and whether any pipeline
@@ -71,14 +76,22 @@ class SceneProbeRecaptureSchedule
     void ConsumeBake(uint64_t inputDigest, const SceneProbeWorldEpochs& epochs, bool realtime);
 
   private:
+    // The rest of one epoch: the value last observed, and the ticks it has held since it moved or a reset.
+    struct EpochRest
+    {
+        uint64_t Observed = 0;
+        uint32_t FramesRested = 0;
+
+        void Observe(uint64_t value, bool reset);
+        bool Rested() const { return FramesRested >= kPipelineRestFrames; }
+    };
+
     uint64_t m_LastInputDigest = 0;
     SceneProbeWorldEpochs m_LastEpochs{};
     uint32_t m_ConvergenceBakesRemaining = 0;
     float m_SecondsSinceBake = 0.0f;
-    uint64_t m_ObservedPipelines = 0;
-    uint32_t m_FramesPipelinesRested = 0;
-
-    bool PipelinesRested() const { return m_FramesPipelinesRested >= kPipelineRestFrames; }
+    EpochRest m_PipelinesRest;
+    EpochRest m_FeatureContentRest;
 };
 
 } // namespace Engine::Renderer

@@ -709,7 +709,7 @@ TEST(HeadlessViewShapeB, ThePolicysPublishedPairDrivesTheCompositeSpace)
 // and the mapped bytes match the pre-HUD image instead of the hand-off — not
 // a production one. Its non-redundant life begins when step 1 hands the
 // sequencing to the chain. The spec's shapes-B/C subsection names this split
-// explicitly; per landing 0's bar the local red run is still required.
+// explicitly.
 TEST(HeadlessViewShapeB, TransportAfterTheCompositeCarriesTheHudVerbatim)
 {
     HeadlessViewFixture fx;
@@ -804,8 +804,7 @@ TEST(HeadlessViewShapeB, TransportAfterTheCompositeCarriesTheHudVerbatim)
 // production overlay computes pixels. Its red arm at step 0 is a LOCAL
 // FIXTURE MUTATION — declare the overlay after the finalize, and the encode
 // gate below reads the gap between an image finalized without the ink and a
-// tap that carries it — as the spec's shapes-B/C subsection states; per
-// landing 0's bar that red run is required and was performed.
+// tap that carries it — as the spec's shapes-B/C subsection states.
 TEST(HeadlessViewShapeC, OverlayWrittenBeforeTheFinalizeIsEncodedExactlyOnce)
 {
     HeadlessViewFixture fx;

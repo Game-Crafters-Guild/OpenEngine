@@ -115,7 +115,7 @@ constexpr Pose kMidPose{"mid", kEyeX, kEyeY, kEyeZ, kYawDeg, kPitchDeg};
 constexpr Pose kWalkPose{"walk", kTerrainSizeM * 0.5f, 2.0f, 0.0f, 0.0f, 0.0f};
 constexpr Pose kPoses[] = {kMidPose, kWalkPose};
 
-// The three poses the coordinator's runtime A/B uses on ComposedIsland, at the shipped
+// The three poses of the runtime A/B on ComposedIsland, at the shipped
 // TargetPixelError. They exist because the liveCount delta CHANGES SIGN across them and the first
 // two poses in this file did not span that: a claim measured only where the sign is positive is the
 // pose-class version of measuring only on flat ground.

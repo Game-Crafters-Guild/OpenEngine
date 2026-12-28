@@ -16,7 +16,7 @@ namespace Hlod {
 
 namespace {
 
-// Bake one member's coarsest-LOD geometry into `out`, transformed by `xf`
+// Bake one member's coarsest configured LOD into `out`, transformed by `xf`
 // (column-major). Mirrors MergeStaticPrimitivesByMaterial's per-vertex math:
 // position M·p, normal inverse-transpose (renormalized), tangent R (renormalized)
 // with handedness flipped on a mirrored (det<0) transform, and index winding
@@ -33,7 +33,7 @@ void BakeMemberInto(Mesh& out, const MergeMember& member, bool outWantsColor, bo
     // An own-vertex chosen level (authored LOD or generated attribute-honest
     // sloppy shell) carries LOD-LOCAL indices into its own block — bake THAT
     // block, not src.Vertices, or the local indices would address the wrong
-    // vertices. Authored own-vertex colours use the same selected level.
+    // vertices. Authored own-vertex colours and UV1 use the same selected level.
     const bool ownVerts = member.ChosenLod >= 1u &&
                           (member.ChosenLod - 1u) < src.ExtraLODVertices.size() &&
                           !src.ExtraLODVertices[member.ChosenLod - 1u].empty();
@@ -43,7 +43,11 @@ void BakeMemberInto(Mesh& out, const MergeMember& member, bool outWantsColor, bo
         ? (member.ChosenLod - 1u < src.ExtraLODColor0.size() ? &src.ExtraLODColor0[member.ChosenLod - 1u] : nullptr)
         : &src.Color0;
     const bool srcHasColor = srcColours && srcColours->size() == srcVerts.size() * 4u;
-    const bool srcHasUv1 = !ownVerts && src.HasTexCoords1();
+    const Vector<float>* srcUv1 = ownVerts
+        ? (member.ChosenLod - 1u < src.ExtraLODStreams.size() ? &src.ExtraLODStreams[member.ChosenLod - 1u].TexCoords1
+                                                              : nullptr)
+        : &src.TexCoords1;
+    const bool srcHasUv1 = srcUv1 && srcUv1->size() == srcVerts.size() * 2u;
 
     for (size_t vi = 0; vi < srcVerts.size(); ++vi) {
         const Vertex& sv = srcVerts[vi];
@@ -88,7 +92,7 @@ void BakeMemberInto(Mesh& out, const MergeMember& member, bool outWantsColor, bo
         }
         if (outWantsUv1) {
             if (srcHasUv1) {
-                const float* uv = src.TexCoords1.data() + vi * 2u;
+                const float* uv = srcUv1->data() + vi * 2u;
                 out.TexCoords1.insert(out.TexCoords1.end(), uv, uv + 2u);
             } else {
                 out.TexCoords1.insert(out.TexCoords1.end(), {0.0f, 0.0f});

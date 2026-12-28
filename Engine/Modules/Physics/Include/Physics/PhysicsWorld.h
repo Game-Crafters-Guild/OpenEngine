@@ -70,6 +70,12 @@ public:
     /// Clears `outBodies` first.
     void GetDynamicBodiesInAABB(const WorldBox& worldBox, std::vector<BodyBounds>& outBodies) const;
 
+    /// The pose and user data of each awake body, dynamic and kinematic, then of each body that SetBodyTransform
+    /// moved since the record of moves was last cleared, asleep or static included; a body can be in both parts.
+    /// Returns the count of the awake part. One pass locks each body mutex once; MovedBodyRecord::Clear also empties
+    /// the record. Call it outside a step. It clears `outBodies` first and allocates only when it grows.
+    uint32 GetMovingBodyPoses(std::vector<BodyPose>& outBodies, MovedBodyRecord record);
+
     /// The distance in meters at which two bodies start a contact. A body placed this far above a
     /// surface comes to rest on it.
     float32 GetContactDistance() const;
@@ -78,10 +84,19 @@ public:
     // Bodies
     // ---------------------------------------------------------------------
     BodyHandle CreateBody(const BodySettings& settings);
+    /// Removes the body. The next step wakes the bodies that sleep in contact with it, so they fall. A trigger wakes
+    /// nothing, and neither does a body on a layer that does not collide with the sleeper.
     void DestroyBody(BodyHandle body);
     bool IsBodyValid(BodyHandle body) const;
 
     Transform GetBodyTransform(BodyHandle body) const;
+    /// The exact world-space bounds of the body, or an empty box at the origin when the handle names no body.
+    WorldBox GetBodyBounds(BodyHandle body) const;
+    /// Teleports the body. The world records the body until GetMovingBodyPoses clears the record, so the physics
+    /// systems draw the new pose in the frame of the move, also for a static body or a body left asleep. Safe
+    /// beside other body edits on other threads: the body's own mutex guards the move and its record. It does not
+    /// wake the bodies that sleep on it. MoveKinematic does, or call ActivateBodiesInAABB for the place it leaves, with
+    /// a box a few centimeters larger than the body on each side.
     void SetBodyTransform(BodyHandle body, const Transform& transform, ActivationMode activation = ActivationMode::Activate);
     /// Moves a kinematic body to `target` over `deltaTime` seconds of steps by giving it the velocity that
     /// reaches the pose, so the dynamic bodies it touches are pushed and carried. SetBodyTransform teleports.
@@ -115,15 +130,28 @@ public:
     bool IsCharacterValid(CharacterHandle character) const;
 
     Transform GetCharacterTransform(CharacterHandle character) const;
-    // Moves the character to `position` at once (a teleport or a respawn). The writeback writes a
-    // character's pose over its Transform, so this is how game code moves a character.
+    // Moves the character to `position` at once (a teleport or a respawn) and finds its ground there, so
+    // IsCharacterGrounded tells the new place before the next step. The velocity stays, but the velocity of the old
+    // ground does not, and the move that the ground at the new place is making, or makes before the next step, does not
+    // move the character. So a ground and a character that are put elsewhere together arrive together. Game code moves an
+    // entity's character with PhysicsECS::Script::SetCharacterPosition, which also writes its Transform. Like
+    // SetBodyTransform, it does not wake a body that sleeps on the character.
     void SetCharacterPosition(CharacterHandle character, const WorldPosition& position);
+    // Turns the character to `rotation` at once, in place. The writeback of its controller draws the new turn.
+    void SetCharacterRotation(CharacterHandle character, const Quaternion& rotation);
 
+    // Relative to the ground. A step moves the character by this velocity and by the way of its ground. In the air, the
+    // character keeps the speed of the ground that it left, until it lands.
     Vector3 GetCharacterLinearVelocity(CharacterHandle character) const;
     void SetCharacterLinearVelocity(CharacterHandle character, const Vector3& velocity);
 
     bool IsCharacterGrounded(CharacterHandle character) const;
     Vector3 GetCharacterGroundNormal(CharacterHandle character) const;
+    // The velocity that the ground gave the character in the last step. In the air, the velocity of the ground that it
+    // left, less the part that a wall stopped. With GetCharacterLinearVelocity it is the velocity in the world.
+    Vector3 GetCharacterGroundVelocity(CharacterHandle character) const;
+    // BodySettings::userData of the body that the character stands on, or 0 in the air.
+    uint64 GetCharacterGroundUserData(CharacterHandle character) const;
 
     // ---------------------------------------------------------------------
     // Queries

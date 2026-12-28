@@ -31,7 +31,6 @@ public:
     FreeTypeFace() = default;
     ~FreeTypeFace();
 
-    bool NewFace(FT_Library lib, const std::string& path);
     bool NewMemoryFace(FT_Library lib, const unsigned char* data, size_t size);
     // Like NewMemoryFace but does not copy: the caller guarantees `data`
     // outlives this face. Used for measure-face clones that alias the
@@ -42,7 +41,7 @@ public:
     FT_Face Face() const { return m_Face; }
     bool IsValid() const { return m_Face != nullptr; }
 
-    // Owned font bytes (empty for faces created via NewFace/NewMemoryFaceUnowned).
+    // Owned font bytes (empty for faces created via NewMemoryFaceUnowned).
     const unsigned char* Data() const { return m_Buffer.data(); }
     size_t Size() const { return m_Buffer.size(); }
 

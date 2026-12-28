@@ -61,7 +61,7 @@ class FileSinkFormatTest : public ::testing::Test
     FileSink::Config BaseConfig() const
     {
         FileSink::Config cfg;
-        cfg.filename = m_LogPath.string().c_str();
+        cfg.path = m_LogPath;
         cfg.append = false;
         cfg.autoFlush = true;
         cfg.maxFileSize = 0; // Rotation off: this fixture is about line content.

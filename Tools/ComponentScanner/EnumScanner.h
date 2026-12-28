@@ -38,7 +38,8 @@ struct EnumDecl
 //
 // Handles: `enum class`, `enum struct`, plain `enum`; an optional `: underlying` type;
 // implicit values (auto-increment from 0) and explicit decimal / hex (0x) literals;
-// trailing commas. An enum whose any value is a non-literal expression (`1 << 2`, `A | B`,
+// trailing commas. A last `Count` one past the enumerator before it is a sentinel and is left out of the
+// members, so no reflected table, mirror or description lists it. An enum whose any value is a non-literal expression (`1 << 2`, `A | B`,
 // `sizeof(x)`) is dropped — the caller then leaves that enum's fields as plain integers,
 // which is the right outcome for flag enums, which have no single serializable name.
 // An enum declared at namespace or class scope, with its qualified name ("GameEngine::Pathfinding::GridType")
@@ -50,11 +51,15 @@ struct ScopedEnumDecl
     std::string Scope;
 };
 
+// True when two enums have the same enumerators: the names, the values and the order.
+bool SameMembers(const EnumDecl& a, const EnumDecl& b);
+
 namespace EnumScanner
 {
 std::vector<EnumDecl> Scan(std::string_view strippedSource);
 
-// Scan's enums with their scopes; an enum inside a function body or another brace block is left out.
+// Each enum with its scope, also one that Scan drops: its Members are empty. An enum inside a function body or another
+// brace block is left out.
 std::vector<ScopedEnumDecl> ScanScoped(std::string_view strippedSource);
 }
 

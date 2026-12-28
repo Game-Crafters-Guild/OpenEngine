@@ -15,9 +15,9 @@ layout(location = 3) flat out float vGrassWindStrength;
 #else
 layout(location = 3) flat out vec4 vGrassBlade; // x = wind gate, yzw = root ground colour
 #endif
-// The field coverage at the blade's site, for the surface's canopy occlusion. Location 4 is the
-// adapter's vertex-colour slot, which procedural blades never set (HAS_COLOR).
-layout(location = 4) flat out float vGrassCoverage;
+// Blades have no vertex colors. Use that slot for the normal map's spine direction
+// and the field coverage at the root, which is identical at every vertex.
+layout(location = 4) GE_SURFACE_CENTROID out vec4 vGrassSpineAndCoverage;
 
 layout(location = 0) in vec2 aBlade; // x = side -1..1, y = height fraction 0..1
 
@@ -57,13 +57,9 @@ struct TerrainParamsEntry
     uint GrassRootColor;
     uint GrassTipColor;
     uint GrassBacklightColor;
-    float GrassWindDirection;
-    float GrassWindGustSpeed;
-    float GrassWindGustScale;
     float GrassWindRestingLean;
     float GrassWindFlutterAmount;
     float GrassWindFlutterSpeed;
-    float GrassWindSeed;
     uint GrassBladeSegments;
     uint GrassAlbedoBindless;
     uint GrassAlphaBindless;
@@ -94,6 +90,7 @@ struct TerrainParamsEntry
     float GrassGroundTintHeight;
     float LatticeOverhangX;
     float LatticeOverhangZ;
+    float GrassInvLightBlendHeight;
 };
 
 layout(std430, set = 2, binding = 1) readonly buffer TerrainParamsBuffer
@@ -135,7 +132,9 @@ layout(std430, set = 2, binding = 3) readonly buffer TerrainGrassInstances
 layout(std140, set = 2, binding = 7) uniform GrassDrawParamsBuffer
 {
     float RangeFitScale; // plan.Params.FarRadius / summary.MaxRange; 1 = the fit changed nothing
-    float _Pad0;
+    // 1 when the view's previous rendered frame is a valid previous motion endpoint
+    // (TerrainGrassRenderFeature::ResolvePreviousEndpoint); 0 refuses it.
+    uint PreviousEndpointValid;
     float _Pad1;
     float _Pad2;
 } GrassDraw;
@@ -149,7 +148,8 @@ layout(std140, set = 2, binding = 7) uniform GrassDrawParamsBuffer
 #include "TerrainGrass/grass_clump.glsl"
 #include "TerrainGrass/grass_blade_wind.glsl"
 
-// One wind record per slot of the instance pool, written this frame by terrain_grass_wind.comp.
+// One wind record per slot of the instance pool, written this frame by terrain_grass_wind.comp. It holds
+// the lean at this frame's clock and at the clock of the view's previous frame.
 // Declared nameless, so reflection reports the block name.
 layout(std430, set = 2, binding = 8) readonly buffer TerrainGrassBladeWind
 {
@@ -213,11 +213,7 @@ float sampleHeight01(TerrainParamsEntry tp, vec2 uv)
 vec3 sampleTerrainNormalWS(TerrainParamsEntry tp, vec2 uv)
 {
     if (tp.NormalmapBindless != 0u)
-    {
-        vec2 nXZ = GRASS_VTX_LATTICE_TAP(tp.NormalmapBindless, gGrassVtxNormalmap, uv).rg;
-        float ny = sqrt(max(1.0 - dot(nXZ, nXZ), 0.0));
-        return normalize(vec3(nXZ.x, ny, nXZ.y));
-    }
+        return CBT_DecodeTerrainNormal(GRASS_VTX_LATTICE_TAP(tp.NormalmapBindless, gGrassVtxNormalmap, uv).rg);
 
     if (tp.HeightmapBindless == 0u)
         return vec3(0.0, 1.0, 0.0);
@@ -349,39 +345,85 @@ float GrassBladeFacingRatio(vec3 rootSide, vec3 vertexSide, vec3 view)
 GrassBladeVertex GrassBuildBladeVertex(vec3 root, vec3 terrainNormal, vec3 bendDir, vec3 sideDir,
                                        float tilt, float bend, float twistRadians, float t,
                                        float bladeHeight, float side, float halfWidth,
-                                       GrassBladeFloor pixelFloor)
+                                       GrassBladeFloor pixelFloor, bool texturedCard)
 {
-    float angle = GrassBladeSpineAngle(tilt, bend, t);
+    float angle;
+    float width = halfWidth;
+    if (texturedCard)
+    {
+        // A card is as wide as it is tall. Keep one width from root to tip so that
+        // widening a single row for the pixel floor cannot fold it over its neighbor.
+        width = max(halfWidth, min(pixelFloor.MinHalfWidth, halfWidth * pixelFloor.MaxExpansion));
+        // The droop concentrates the turn near the tip. Above 0.4 radians, spread
+        // the extra turn evenly so the inside edge keeps advancing on a square card.
+        const float kCardCurvedBend = 0.4f;
+        float curved = min(bend, kCardCurvedBend);
+        float turn = GrassBladeSpineAngle(0.0f, curved, t) + (bend - curved) * t;
+        // A wider card sweeps a longer arc. Reduce its turn as it widens while
+        // keeping the same wind displacement at the center of every row.
+        float ratio = halfWidth / max(width, 1e-6f);
+        angle = turn * ratio * ratio;
+    }
+    else
+    {
+        angle = GrassBladeSpineAngle(tilt, bend, t);
+    }
     float chord = GrassBladeChordAngle(tilt, bend, t);
     float ca = cos(angle);
     float sa = sin(angle);
-    vec3 spine = root + (terrainNormal * cos(chord) + bendDir * sin(chord)) * (t * bladeHeight);
+    vec3 chordDir = terrainNormal * cos(chord) + bendDir * sin(chord);
+    vec3 spine = root + chordDir * (t * bladeHeight);
     vec3 tangent = terrainNormal * ca + bendDir * sa;
 
-    // The side direction bends WITH the spine: rotated about the bend axis by the spine's own
-    // angle, so it stays perpendicular to the tangent however the blade leans relative to its face.
+    // A leaf turns its width with the spine. A card uses the gentler turn above.
     vec3 axis = cross(terrainNormal, bendDir);
     vec3 bentSide = sideDir * ca + cross(axis, sideDir) * sa + axis * (dot(axis, sideDir) * (1.0f - ca));
-    // Then the leaf's torsion, about the spine.
-    float twist = twistRadians * t;
-    vec3 twistedSide = bentSide * cos(twist) + cross(tangent, bentSide) * sin(twist);
+    vec3 twistedSide = bentSide;
+    if (texturedCard)
+    {
+        // Differentiate t * chordDir. Since chord is the mean angle on [0, t],
+        // t * chord' is the end angle minus that mean. Project the slope off the
+        // actual width so widening a card cannot flatten its shading along the wind.
+        float slope = GrassBladeSpineAngle(tilt, bend, t) - chord;
+        vec3 along = chordDir + cross(axis, chordDir) * slope;
+        tangent = normalize(along - bentSide * dot(along, bentSide));
+    }
+    else
+    {
+        float twist = twistRadians * t;
+        twistedSide = bentSide * cos(twist) + cross(tangent, bentSide) * sin(twist);
+    }
     vec3 face = cross(twistedSide, tangent);
 
     float facing = GrassBladeFacingRatio(sideDir, twistedSide, spine - pixelFloor.CameraPos);
-    float floorHalf = pixelFloor.MinHalfWidth / max(facing, 1e-3f);
-    float width = max(halfWidth, min(floorHalf, halfWidth * pixelFloor.MaxExpansion));
+    if (!texturedCard)
+    {
+        float floorHalf = pixelFloor.MinHalfWidth / max(facing, 1e-3f);
+        width = max(halfWidth, min(floorHalf, halfWidth * pixelFloor.MaxExpansion));
+    }
     float pixels = pixelFloor.RootPixels > 0.0f ? pixelFloor.RootPixels * facing : 1e6f;
     float fold = kGrassBladeFoldRadians * smoothstep(kGrassFoldFadePixels0, kGrassFoldFadePixels1, pixels);
 
     GrassBladeVertex bv;
     bv.Position = spine + twistedSide * (side * width);
-    bv.Tangent = normalize(tangent);
+    bv.Tangent = texturedCard ? tangent : normalize(tangent);
     // The face normal rotated about the tangent by +fold at the edge side = -1 and by -fold at
     // side = +1: rotating `face` about the tangent by an angle f gives face cos f + twistedSide sin f.
     bv.Normal = normalize(face * cos(fold) - twistedSide * (side * sin(fold)));
     return bv;
 }
 // GE_SHARED_GRASS_BLADE_VERTEX_END
+
+#if defined(GE_MOTION_VECTORS)
+// A capped current width cannot be rescaled to recover the previous one.
+float GrassFloorScaleAtPreviousEndpoint(vec3 fromEye, vec3 dir, float bladeWidth)
+{
+    mat4 rows = transpose(MotionParams.uMotionPrevViewProj);
+    float scale = GrassPreviousWidthScale(fromEye, dir, rows[3].xyz, rows[1].xyz,
+                                          MotionParams.uMotionViewportRect.w, bladeWidth);
+    return GrassMinWidthScaleFromFlags(GrassPackFlags(0u, 0u, scale));
+}
+#endif
 
 vec3 tangentPlaneDir(vec3 dir, vec3 normalWS)
 {
@@ -401,11 +443,11 @@ void ModifyVertex(inout VertexOutput v, InstanceData inst)
     // noise reads. The condition reads only instance data, so every pass puts the blade on the same point.
     if (blade.BladeHeight <= 0.0 && blade.BladeWidth <= 0.0)
     {
-        v.position = vec3(blade.WorldX, blade.RootY, blade.WorldZ);
+        v.position = vec3(0.0);
         v.normal = vec3(0.0, 1.0, 0.0);
         v.uv0 = vec2(0.0);
         v.custom0 = vec4(0.0);
-        vGrassCoverage = 0.0;
+        vGrassSpineAndCoverage = vec4(0.0);
 #if defined(GE_COMPAT_PROFILE)
         vGrassWindStrength = 0.0;
 #else
@@ -440,10 +482,13 @@ void ModifyVertex(inout VertexOutput v, InstanceData inst)
     }
     float r = GrassUnpackRand(blade.RandAndCoverage);
     uint shape = blade.BladeShape;
-    vec3 sideDir = tangentPlaneDir(vec3(cos(blade.Yaw), 0.0, sin(blade.Yaw)), terrainNormal);
+    vec3 yawDir = vec3(cos(blade.Yaw), 0.0, sin(blade.Yaw));
+    vec3 sideDir = tangentPlaneDir(yawDir, terrainNormal);
 
     // The wind at the blade's root, resolved once per frame by terrain_grass_wind.comp. Every tier
     // reads the animated wind: a distance band with a constant lean reads as a painted backdrop.
+    // The rest of the blade is a function of its record and the camera, so the record and the camera
+    // are the only inputs that differ between two endpoints.
     GrassBladeWind bladeWind = grassBladeWinds[instanceIdx];
 
     float bladeHeight = max(0.0, blade.BladeHeight);
@@ -454,7 +499,6 @@ void ModifyVertex(inout VertexOutput v, InstanceData inst)
     // before the aspect cap, because the floor is a screen-space quantity: it is the same number of
     // world metres whichever width the blade goes on to take. 0 = no floor.
     float minWidthScale = GrassMinWidthScaleFromFlags(blade.Flags);
-    float minWidth = 0.5 * bladeWidth * minWidthScale;
     float t = clamp(aBlade.y, 0.0, 1.0);
     bool texturedCard = (tp.GrassEnabled & 4u) != 0u;
     if (texturedCard)
@@ -467,7 +511,9 @@ void ModifyVertex(inout VertexOutput v, InstanceData inst)
     // subgroup atomicAdd every frame, so anything derived from it re-rolls per frame and reads
     // as field-wide jitter on a static camera.
     float bladeLean = mix(0.96, 1.04, hash11(r + blade.Yaw * 0.37));
-    vec2 leanVec = bladeWind.Lean;
+    // The motion pass evaluates this modifier at two endpoints: the previous one takes the lean the wind
+    // pass resolved at the previous frame's clock.
+    vec2 leanVec = GE_IsPreviousMotionEndpoint() ? bladeWind.PrevLean : bladeWind.Lean;
     float leanMag = length(leanVec);
 
     // The blade's own shape, from its site: tilt and bend about the authored values, a twist in
@@ -511,22 +557,31 @@ void ModifyVertex(inout VertexOutput v, InstanceData inst)
     // The blade is built relative to the render origin, the frame of the relative eye, and moved back to
     // world meters for the adapter. The origin is a whole sector, exact in fp32 and zero in sector (0,0,0).
     vec3 originWorld = GE_RenderOriginWorld();
-    vec3 eyeRel = GE_CameraEyeRel();
+    vec3 eyeRel = GE_EndpointCameraEyeRel();
     vec3 root = vec3(worldX, rootY, worldZ) + terrainNormal * kGrassRootEmbed - originWorld;
-    // Hold the blade to a minimum projected width, per vertex, inside GrassBuildBladeVertex: the
-    // floor lifts the TAPERED width where it has gone sub-pixel, rescaled by how far that vertex's
-    // twisted face is turned toward the camera. The expansion ceiling is a multiple of the same
-    // width, which keeps the tip a point (zero times anything is zero). Where the blade already
-    // exceeds the floor, or there is no floor (minWidth 0), the width is unchanged.
+#if defined(GE_MOTION_VECTORS)
+    // The previous camera sets its own floor even if this one has none.
+    if (GE_IsPreviousMotionEndpoint() && GrassDraw.PreviousEndpointValid != 0u)
+    {
+        vec3 center = GrassWidthCenter(vec3(worldX, blade.RootY, worldZ), blade.BladeHeight, originWorld);
+        minWidthScale = GrassFloorScaleAtPreviousEndpoint(center - eyeRel, yawDir, bladeWidth);
+    }
+    // ResolvePreviousEndpoint refuses the previous endpoint: no deforming-motion pass for the view last frame, other
+    // terrain, or wind volumes the ring no longer holds.
+    if (GE_IsPreviousMotionEndpoint() && GrassDraw.PreviousEndpointValid == 0u)
+        GE_RefusePreviousMotionEndpoint();
+#endif
+    // A tapered blade takes the pixel floor per vertex, adjusted for the twisted face.
+    // A square card takes the root floor across all rows.
     GrassBladeFloor pixelFloor;
-    pixelFloor.MinHalfWidth = minWidth;
+    pixelFloor.MinHalfWidth = 0.5 * bladeWidth * minWidthScale;
     pixelFloor.MaxExpansion = kGrassMaxWidthExpansion;
     pixelFloor.RootPixels = minWidthScale > 0.0 ? kGrassMinPixelWidth / minWidthScale : 0.0;
     pixelFloor.CameraPos = eyeRel;
     GrassBladeVertex bladeVertex = GrassBuildBladeVertex(root, terrainNormal, bendDir, sideDir, tilt,
                                                          bend, twistRadians, t, bladeHeight,
-                                                         aBlade.x, width, pixelFloor);
-    vGrassCoverage = GrassUnpackCoverage(blade.RandAndCoverage);
+                                                         aBlade.x, width, pixelFloor, texturedCard);
+    vGrassSpineAndCoverage = vec4(bladeVertex.Tangent, GrassUnpackCoverage(blade.RandAndCoverage));
 #if defined(GE_COMPAT_PROFILE)
     vGrassWindStrength = windGate;
 #else

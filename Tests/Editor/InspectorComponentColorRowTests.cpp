@@ -14,7 +14,6 @@
 #include "Components/Rendering/SkyEnvironment.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
-#include "Panels/ColorPicker.h"
 #include "Types/ColorUtils.h"
 #include "UI/Controls/Label.h"
 #include "UI/StyleProperties.h"
@@ -169,7 +168,7 @@ TEST(InspectorComponentColorRow, AnAppliedColorLandsInTheMemberAndUndoRestoresIt
 TEST(InspectorComponentColorRow, TheIntensityCarriesAColorBrighterThanWhiteThroughThePicker)
 {
     constexpr ColorLinear kBright{2.0f, 1.0f, 0.5f};
-    SkyRowFixture row(&SkyEnvironment::AmbientTintSky, kBright, kColorPickerMaxIntensity);
+    SkyRowFixture row(&SkyEnvironment::AmbientTintSky, kBright, InspectorUI::kNoMaxIntensity);
     Label* value = FindValue(row.Parent, InspectorUI::FormatColorRgb(kBright.r, kBright.g, kBright.b));
     ASSERT_NE(value, nullptr) << "the row does not show the member's color";
     Press(*value);
@@ -186,11 +185,27 @@ TEST(InspectorComponentColorRow, TheIntensityCarriesAColorBrighterThanWhiteThrou
     EXPECT_NEAR(applied.b, kBright.b, kBrightByteTolerance);
 }
 
+// A color far brighter than the picker's usual range opens at its own brightness and keeps it when another hue is
+// picked.
+TEST(InspectorComponentColorRow, PickingAHueKeepsTheBrightnessOfAVeryBrightColor)
+{
+    constexpr ColorLinear kVeryBright{40.0f, 20.0f, 10.0f};
+    SkyRowFixture row(&SkyEnvironment::AmbientTintSky, kVeryBright, InspectorUI::kNoMaxIntensity);
+    Label* value = FindValue(row.Parent, InspectorUI::FormatColorRgb(kVeryBright.r, kVeryBright.g, kVeryBright.b));
+    ASSERT_NE(value, nullptr) << "the row does not show the member's color";
+    Press(*value);
+    ASSERT_TRUE(row.Picker.Callbacks.has_value()) << "a click on the value did not open the picker";
+    EXPECT_FLOAT_EQ(row.Picker.OpenedIntensity, kVeryBright.r);
+
+    row.Picker.Callbacks->onApply(kGreenArgb, row.Picker.OpenedIntensity);
+    EXPECT_EQ(row.Component().AmbientTintSky, ColorLinear(0.0f, kVeryBright.r, 0.0f));
+}
+
 // The picker opens on the color the chip shows: the sRGB encoding of the linear color.
 TEST(InspectorComponentColorRow, ThePickerOpensOnTheChipsEncoding)
 {
     constexpr ColorLinear kAuthoredTop{0.25f, 0.5f, 1.0f};
-    SkyRowFixture row(&SkyEnvironment::GradientSkyTopColor, kAuthoredTop, kColorPickerMaxIntensity);
+    SkyRowFixture row(&SkyEnvironment::GradientSkyTopColor, kAuthoredTop, InspectorUI::kNoMaxIntensity);
     Label* value = FindValue(row.Parent, InspectorUI::FormatColorRgb(kAuthoredTop.r, kAuthoredTop.g, kAuthoredTop.b));
     ASSERT_NE(value, nullptr) << "the row does not show the member's color";
     Press(*value);
@@ -226,7 +241,7 @@ TEST(InspectorComponentColorRow, TheDefaultRangeKeepsThePickedColorWithinOne)
 TEST(InspectorComponentColorRow, ADoubleClickOnTheLabelResetsTheDefaultAsOneUndoStep)
 {
     constexpr ColorLinear kAuthoredTop{0.9f, 0.1f, 0.1f};
-    SkyRowFixture row(&SkyEnvironment::GradientSkyTopColor, kAuthoredTop, kColorPickerMaxIntensity);
+    SkyRowFixture row(&SkyEnvironment::GradientSkyTopColor, kAuthoredTop, InspectorUI::kNoMaxIntensity);
     Label* name = FindName(row.Parent, "Color");
     ASSERT_NE(name, nullptr) << "the row has no label";
 

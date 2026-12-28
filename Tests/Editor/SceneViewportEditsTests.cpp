@@ -6,12 +6,14 @@
 
 #include "SceneView/SceneViewport/SceneViewportEdits.h"
 #include "UndoRedo/UndoRedoService.h"
+#include "UndoStepAt.h"
 
 #include "Components/HierarchyQueries.h"
 #include "Components/Measure/MeasureComponent.h"
 #include "Components/Name.h"
 #include "Components/Transform.h"
 #include "Core/Engine.h"
+#include "ECS/ECSTemplates.h"
 #include "ECS/Query.h"
 #include "ECS/World.h"
 #include "Mathematics/Quaternion.h"
@@ -58,7 +60,7 @@ TEST(SceneViewportEditsTests, MeasureLandsInTheBoundWorldAndTheBoundUndo)
     EXPECT_EQ(CountMeasures(second), 1u);
     EXPECT_EQ(CountMeasures(primary), primaryMeasures);
     EXPECT_EQ(secondUndo.GetUndoCount(), 1u);
-    EXPECT_STREQ(secondUndo.GetUndoNameAt(secondUndo.GetUndoCount() - 1), "Create Measure");
+    EXPECT_STREQ(NewestUndoStep(secondUndo).GetName(), "Create Measure");
     EXPECT_EQ(dirtyCount, 1);
 
     secondUndo.Undo();

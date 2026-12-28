@@ -16,6 +16,7 @@ set(SCRIPTING_SOURCES
     Source/HotReloadPipeline.cpp
     Source/HotReloadTasks.cpp
     ${CMAKE_SOURCE_DIR}/Engine/Source/Jobs/WorkspaceId.cpp
+    ${CMAKE_SOURCE_DIR}/Engine/Source/Scripting/ScriptBuildInputs.cpp
 )
 
 add_library(Scripting OBJECT ${SCRIPTING_SOURCES})
@@ -43,6 +44,10 @@ target_include_directories(Scripting
 # CompileServerClient prunes stale host pid files with Platform::IsProcessRunning:
 # header only here; Platform objects link once into Engine.
 target_include_directories(Scripting PRIVATE ${CMAKE_SOURCE_DIR}/Engine/Modules/Platform/Include)
+
+# CoreCLRHost numbers each load of the C# assemblies (ECS/ModuleRegistration.h): header only here; ECS objects link
+# once into Engine.
+target_include_directories(Scripting PRIVATE ${CMAKE_SOURCE_DIR}/Engine/Modules/ECS/Include)
 
 # Dependencies
 find_package(nlohmann_json CONFIG REQUIRED)

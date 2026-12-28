@@ -16,8 +16,8 @@ add_library(TerrainECS OBJECT
     Source/GpuSplatBakePasses.cpp
     Source/TerrainEntityProvisioning.cpp
     Source/TerrainRenderFeature.cpp
+    Source/GITerrainBlasPublisher.cpp
     Source/GrassWindVolumeRing.cpp
-    Source/GrassWindVolumeExtractor.cpp
     Source/TerrainMaterialAuthoring.cpp
     Source/TerrainMaterialLibraryCache.cpp
     Source/TerrainUploadNode.cpp
@@ -28,7 +28,8 @@ add_library(TerrainECS OBJECT
     Source/TerrainAtlas.cpp
     Source/AtlasTileNormal.cpp
     Source/TerrainSizingPlan.cpp
-    Source/RawHeightmap.cpp
+    Source/RawHeightmap/RawHeightmap.cpp
+    Source/RawHeightmap/RawHeightmapDecodes.cpp
     Source/AtlasResidencyController.cpp
     Source/PageLevelRule.cpp
     Source/Planet/PlanetPageRequester.cpp
@@ -41,7 +42,10 @@ add_library(TerrainECS OBJECT
     Source/TerrainSkyline.cpp
     Source/TerrainHeightSource.cpp
     Source/TerrainPages.cpp
+    Source/Ground/AskedHeightPages.cpp
     Source/Ground/GroundPoints.cpp
+    Source/Ground/GroundScriptApi.cpp
+    Source/Ground/TerrainPendingGround.cpp
     Source/TerrainPageFeature.cpp
     Source/TerrainPageTableRing.cpp
     Source/TerrainHeightPageDriver.cpp
@@ -68,19 +72,27 @@ add_library(TerrainECS OBJECT
     Source/TileStreamingManager.cpp
     Source/TileStreamDebug.cpp
     Source/TerrainModifierComponents.cpp
+    Source/ModifierStack/TerrainModifierHeightPools.cpp
+    Source/ModifierStack/TerrainModifierGroundDirt.cpp
     Source/ModifierStack/TerrainModifierBakeOrder.cpp
     Source/ModifierStack/TerrainModifierFootprint.cpp
+    Source/ModifierStack/TerrainModifierStack/TerrainModifierStackChange.cpp
     Source/ModifierStack/TerrainModifierStack/TerrainModifierStack.cpp
     Source/ModifierStack/TerrainModifierStack/TerrainModifierStackFrames.cpp
     Source/TerrainColorMap/TerrainColorMap.cpp
     Source/TerrainColorMap/TerrainColorMapBaker.cpp
     Source/TerrainGrass/TerrainGrassField.cpp
     Source/TerrainGrass/TerrainGrassCompose.cpp
+    Source/TerrainGrass/TerrainGrassPatches.cpp
+    Source/TerrainGrass/TerrainGrassRows.cpp
     Source/TerrainFieldUploader.cpp
+    Source/ChangedTexels.cpp
     Source/TerrainRowBands.cpp
     Source/TerrainRoutePolyline.cpp
     Source/AreaFlatten/AreaReferenceSurface.cpp
     Source/AreaFlatten/AreaReferenceSurfaceCache.cpp
+    Source/FlattenWall/FlattenWall.cpp
+    Source/FlattenWall/FlattenWallMeasure.cpp
     Source/TerrainZonePayload.cpp
     Source/TerrainZoneAuthoring.cpp
     Source/Scene/TerrainSceneSchemas.cpp
@@ -122,6 +134,7 @@ target_link_libraries(TerrainECS
         # Engine.dll links TerrainECS.lib. Headers come in via the generator
         # expression below.
         JobSystem
+        Wind
         FileSystem
         Physics
         PhysicsECS

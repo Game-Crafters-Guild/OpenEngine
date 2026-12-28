@@ -1,7 +1,6 @@
 #include "Engine/Rendering/Pipeline/Nodes/ScreenSpaceReflectionsNode.h"
 
 #include "Engine/Rendering/CameraAspectRatio.h"
-#include "Engine/Rendering/Pipeline/Nodes/PipelineNodeUtils.h"
 #include "Engine/Rendering/Pipeline/PipelineResourceNames.h"
 #include "Engine/Rendering/Pipeline/RenderPipeline.h"
 #include "Engine/Rendering/Pipeline/ViewExposureHistory.h"
@@ -9,7 +8,7 @@
 #include "Engine/Rendering/RenderOrigin.h"
 #include "Engine/Rendering/RenderServices.h"
 
-#include "Core/Time.h"
+#include "Engine/Rendering/ViewTemporalHistory.h"
 #include "Logger/Logger.h"
 #include "Mathematics/MatrixOps.h"
 #include "Rendering/Common/Math.h"
@@ -130,14 +129,9 @@ void ScreenSpaceReflectionsNode::Declare(RenderPipelineInstance& instance,
     m_TracePyramid.Declare(instance, ctx);
 }
 
-DescriptorSetHandle ScreenSpaceReflectionsNode::NewSet(IDevice* device, Program program,
-                                                        const char* debugName) const
+DescriptorSetHandle ScreenSpaceReflectionsNode::NewSet(IDevice* device, Program program) const
 {
-    DescriptorSetDesc desc{};
-    desc.layout = m_Programs[program].Set0Layout;
-    desc.transient = true;
-    desc.debugName = debugName;
-    return device->CreateDescriptorSet(desc);
+    return device->CreateDescriptorSet(m_Programs[program].Set0);
 }
 
 PipelineHandle ScreenSpaceReflectionsNode::BeginProgram(RenderGraph::RGContext& ctx,
@@ -264,11 +258,10 @@ bool ScreenSpaceReflectionsNode::DeclareChain(ViewDeclare& d)
         }
         return false;
     }
-    // The depth after its last writer: the ocean step's resolve after the water, which follows the
-    // phase-B recover, else the same copy taken here, which the fog and the exposure meter then
-    // reuse. View.DepthResolved is taken before both, so a trace from it would start at the seabed
-    // or the sky under a water pixel and miss what phase B drew. The ray origin, the march, the hit
-    // test and the composite's sky test all read this one depth.
+    // The depth after its last writer: the ocean step's resolve after the water, else the same copy
+    // taken here, which the fog and the exposure meter then reuse. View.DepthResolved is taken before
+    // the water, so a trace from it would start at the seabed or the sky under a water pixel. The ray
+    // origin, the march, the hit test and the composite's sky test all read this one depth.
     const RenderGraph::RGTexture depth = DeclarePostWorldDepth(d, m_TraceDepthResolve);
     // Nearest-surface (MAX) pyramid of that depth: the intersect's crossing test needs the tile
     // NEAREST depth, not the occlusion HZB's farthest bound (which over-steps).
@@ -328,18 +321,9 @@ bool ScreenSpaceReflectionsNode::DeclareChain(ViewDeclare& d)
     auto reprojectionParams = d.Frame.AllocUpload<ReprojectionParams>();
     if (!reprojectionParams.Valid())
         return false;
-    const ViewDeformationClock clock =
-        d.Services.TemporalHistory().ResolveDeformationClock(Time::GetCumulativeSeconds());
-    const ViewTemporalSample currentSample{d.Services.Views().ResolveCameraData(d.View.id),
-                                           clock.TimeSeconds,
-                                           d.Services.GetScrollAnimationTimeSeconds(), clock.Origin};
-    // A declare path: the rotation takes the frame stream's submitted-frame
-    // count so a declared-and-abandoned frame never becomes a later previous.
-    bool previousValid = false;
-    const auto* previousSample = d.Services.TemporalHistory().Advance(
-        d.View.id, d.Frame.FrameIndex(), currentSample, d.Frame.SubmittedFrameCount(),
-        &previousValid);
-    const Matrix4x4 previousInvVP = PreviousInverseViewProjection(currentSample.Camera, previousSample->Camera);
+    const ViewTemporalEndpoints endpoints = AdvanceViewTemporalEndpoints(d.Services, d.View.id, d.Frame);
+    const Matrix4x4 previousInvVP =
+        PreviousInverseViewProjection(endpoints.Current.Camera, endpoints.Previous->Camera);
     std::memcpy(reprojectionParams.Ptr->PrevInvViewProj, previousInvVP.Data(), sizeof(float) * 16);
 
     const uint64_t frameIndex64 = d.Frame.FrameIndex();
@@ -363,9 +347,9 @@ bool ScreenSpaceReflectionsNode::DeclareChain(ViewDeclare& d)
     const auto* viewDesc = d.Services.Views().FindViewDesc(d.View.id);
     const ViewContentStamp content =
         ViewContentStamp::Capture(d.Services, viewDesc != nullptr ? viewDesc->worldId : 0u);
-    const bool viewStill = historyRendered && previousValid &&
+    const bool viewStill = historyRendered && endpoints.PreviousValid &&
                            ViewContentStamp::ViewIsStill(
-                               vh.Content, content, previousSample->Camera, currentSample.Camera,
+                               vh.Content, content, endpoints.Previous->Camera, endpoints.Current.Camera,
                                ViewMotionVectors::ViewHasMovers(d.Services, d.View.id, content.WorldId));
     if (!viewStill)
         ++vh.NoiseFrame;
@@ -420,21 +404,26 @@ bool ScreenSpaceReflectionsNode::DeclareChain(ViewDeclare& d)
 
     TextureDesc historyDesc = workDesc;
     historyDesc.persistent = true;
-    const std::string historyBase =
-        "SSSR.View" + std::to_string(static_cast<uint32_t>(d.View.id));
+    // "SSSR.View<id>.<Plane><parity>": the view keeps each name after its first use.
+    const auto historyName = [&d](const std::array<const char*, 2>& plane, uint32_t index)
+    { return d.ViewName("SSSR.View", plane[index]).c_str(); };
+    constexpr std::array<const char*, 2> kHistoryPlane = {".History0", ".History1"};
+    constexpr std::array<const char*, 2> kMomentsPlane = {".Moments0", ".Moments1"};
+    constexpr std::array<const char*, 2> kSurfacePlane = {".Surface0", ".Surface1"};
+    constexpr std::array<const char*, 2> kScenePlane = {".Scene0", ".Scene1"};
     historyDesc.debugName = "SSSR.History";
     const auto historyWrite = d.Frame.ImportPersistentTexture(
-        (historyBase + ".History" + std::to_string(parity)).c_str(), historyDesc);
+        historyName(kHistoryPlane, parity), historyDesc);
     bool historyReadFresh = false;
     const auto historyRead = d.Frame.ImportPersistentTexture(
-        (historyBase + ".History" + std::to_string(parity ^ 1u)).c_str(), historyDesc,
+        historyName(kHistoryPlane, parity ^ 1u), historyDesc,
         &historyReadFresh);
     historyDesc.debugName = "SSSR.Moments";
     const auto momentsWrite = d.Frame.ImportPersistentTexture(
-        (historyBase + ".Moments" + std::to_string(parity)).c_str(), historyDesc);
+        historyName(kMomentsPlane, parity), historyDesc);
     bool momentsReadFresh = false;
     const auto momentsRead = d.Frame.ImportPersistentTexture(
-        (historyBase + ".Moments" + std::to_string(parity ^ 1u)).c_str(), historyDesc,
+        historyName(kMomentsPlane, parity ^ 1u), historyDesc,
         &momentsReadFresh);
     // World normal (oct), roughness and log2 linear depth. Half-float log
     // depth retains relative precision near and far at half the bandwidth of
@@ -443,20 +432,20 @@ bool ScreenSpaceReflectionsNode::DeclareChain(ViewDeclare& d)
     surfaceDesc.format = static_cast<uint32_t>(TextureFormat::R16G16B16A16_FLOAT);
     surfaceDesc.debugName = "SSSR.SurfaceHistory";
     const auto surfaceWrite = d.Frame.ImportPersistentTexture(
-        (historyBase + ".Surface" + std::to_string(parity)).c_str(), surfaceDesc);
+        historyName(kSurfacePlane, parity), surfaceDesc);
     bool surfaceReadFresh = false;
     const auto surfaceRead = d.Frame.ImportPersistentTexture(
-        (historyBase + ".Surface" + std::to_string(parity ^ 1u)).c_str(), surfaceDesc,
+        historyName(kSurfacePlane, parity ^ 1u), surfaceDesc,
         &surfaceReadFresh);
     // Previous frame's final composited color (written by Composite, read
     // reprojected by next frame's Intersect for multi-bounce). Single mip: the
     // contact-hardening LOD clamps to 0 on this path; the prefilter compensates.
     historyDesc.debugName = "SSSR.SceneHistory";
     const auto sceneHistoryWrite = d.Frame.ImportPersistentTexture(
-        (historyBase + ".Scene" + std::to_string(parity)).c_str(), historyDesc);
+        historyName(kScenePlane, parity), historyDesc);
     bool sceneHistoryReadFresh = false;
     const auto sceneHistoryRead = d.Frame.ImportPersistentTexture(
-        (historyBase + ".Scene" + std::to_string(parity ^ 1u)).c_str(), historyDesc,
+        historyName(kScenePlane, parity ^ 1u), historyDesc,
         &sceneHistoryReadFresh);
     // Reflection radiance and the composited scene, stored at the frame's pre-exposure (the
     // moments hold luminance and its square, not colour).
@@ -577,7 +566,7 @@ bool ScreenSpaceReflectionsNode::DeclareChain(ViewDeclare& d)
         {
             auto* device = ctx.GetDevice();
             if (!device || !ctx.Cmd) return;
-            auto set = NewSet(device, Classify, "SSSR.Classify.Set0");
+            auto set = NewSet(device, Classify);
             const auto& meta = *m_Programs[Classify].Meta;
             NamedDescriptorWriter writer(device, set, meta, 0);
             writer.AddCombinedImageSampler("uSpecularWeight", ctx.GetTexture(specularWeight), m_PointSampler);
@@ -593,13 +582,10 @@ bool ScreenSpaceReflectionsNode::DeclareChain(ViewDeclare& d)
             writer.AddCombinedImageSampler("uSurfaceHistory", ctx.GetTexture(surfaceRead), m_PointSampler);
             writer.AddUniformBuffer("ViewParams", viewParams.Buffer, viewParams.Offset,
                                     viewParams.Size);
+            writer.AddStorageImage("uRadiance", ctx.GetTexture(radiance));
+            writer.AddStorageImage("uHitData", ctx.GetTexture(hitData));
+            writer.AddStorageImage("uPrefiltered", ctx.GetTexture(prefiltered));
             writer.Flush();
-            Detail::BindStorageImageByName(device, set, meta, "uRadiance",
-                                           ctx.GetTexture(radiance));
-            Detail::BindStorageImageByName(device, set, meta, "uHitData",
-                                           ctx.GetTexture(hitData));
-            Detail::BindStorageImageByName(device, set, meta, "uPrefiltered",
-                                           ctx.GetTexture(prefiltered));
             if (BeginProgram(ctx, Classify, set, settings, frameIndex, historyValid, viewportRect).IsValid())
                 ctx.Cmd->Dispatch(gx, gy, 1);
         });
@@ -616,7 +602,7 @@ bool ScreenSpaceReflectionsNode::DeclareChain(ViewDeclare& d)
         {
             auto* device = ctx.GetDevice();
             if (!device || !ctx.Cmd) return;
-            auto set = NewSet(device, PrepareArgs, "SSSR.PrepareArgs.Set0");
+            auto set = NewSet(device, PrepareArgs);
             const auto& meta = *m_Programs[PrepareArgs].Meta;
             NamedDescriptorWriter writer(device, set, meta, 0);
             writer.AddStorageBuffer("Args", ctx.GetBuffer(indirectArgs), 0, kArgsBytes);
@@ -653,7 +639,7 @@ bool ScreenSpaceReflectionsNode::DeclareChain(ViewDeclare& d)
         {
             auto* device = ctx.GetDevice();
             if (!device || !ctx.Cmd) return;
-            auto set = NewSet(device, Intersect, "SSSR.Intersect.Set0");
+            auto set = NewSet(device, Intersect);
             const auto& meta = *m_Programs[Intersect].Meta;
             NamedDescriptorWriter writer(device, set, meta, 0);
             writer.AddCombinedImageSampler("uSceneColor", ctx.GetTexture(input), m_LinearSampler);
@@ -673,11 +659,9 @@ bool ScreenSpaceReflectionsNode::DeclareChain(ViewDeclare& d)
                                            m_PointSampler);
             writer.AddUniformBuffer("ViewParams", viewParams.Buffer, viewParams.Offset,
                                     viewParams.Size);
+            writer.AddStorageImage("uRadiance", ctx.GetTexture(radiance));
+            writer.AddStorageImage("uHitData", ctx.GetTexture(hitData));
             writer.Flush();
-            Detail::BindStorageImageByName(device, set, meta, "uRadiance",
-                                           ctx.GetTexture(radiance));
-            Detail::BindStorageImageByName(device, set, meta, "uHitData",
-                                           ctx.GetTexture(hitData));
             if (BeginProgram(ctx, Intersect, set, settings, frameIndex, historyValid, viewportRect)
                     .IsValid())
                 ctx.Cmd->DispatchIndirect(ctx.GetBuffer(indirectArgs), 0);
@@ -706,7 +690,7 @@ bool ScreenSpaceReflectionsNode::DeclareChain(ViewDeclare& d)
         [=, this](RenderGraph::RGContext& ctx)
         {
             auto* device = ctx.GetDevice(); if (!device || !ctx.Cmd) return;
-            auto set = NewSet(device, Reproject, "SSSR.Reproject.Set0");
+            auto set = NewSet(device, Reproject);
             const auto& meta = *m_Programs[Reproject].Meta;
             NamedDescriptorWriter writer(device, set, meta, 0);
             writer.AddCombinedImageSampler("uCurrent", ctx.GetTexture(radiance), m_PointSampler);
@@ -725,13 +709,10 @@ bool ScreenSpaceReflectionsNode::DeclareChain(ViewDeclare& d)
             writer.AddStorageBuffer("uExposure", exposure.Buffer, exposure.Offset, exposure.Size);
             writer.AddUniformBuffer("ViewParams", viewParams.Buffer, viewParams.Offset,
                                     viewParams.Size);
+            writer.AddStorageImage("uReprojected", ctx.GetTexture(reprojected));
+            writer.AddStorageImage("uReprojectedMoments", ctx.GetTexture(reprojectedMoments));
+            writer.AddStorageImage("uAvgRadiance", ctx.GetTexture(avgRadiance));
             writer.Flush();
-            Detail::BindStorageImageByName(device, set, meta, "uReprojected",
-                                           ctx.GetTexture(reprojected));
-            Detail::BindStorageImageByName(device, set, meta, "uReprojectedMoments",
-                                           ctx.GetTexture(reprojectedMoments));
-            Detail::BindStorageImageByName(device, set, meta, "uAvgRadiance",
-                                           ctx.GetTexture(avgRadiance));
             if (BeginProgram(ctx, Reproject, set, settings, frameIndex, historyValid, viewportRect).IsValid())
                 ctx.Cmd->Dispatch(gx, gy, 1);
         });
@@ -758,7 +739,7 @@ bool ScreenSpaceReflectionsNode::DeclareChain(ViewDeclare& d)
         [=, this](RenderGraph::RGContext& ctx)
         {
             auto* device = ctx.GetDevice(); if (!device || !ctx.Cmd) return;
-            auto set = NewSet(device, Prefilter, "SSSR.Prefilter.Set0");
+            auto set = NewSet(device, Prefilter);
             const auto& meta = *m_Programs[Prefilter].Meta;
             NamedDescriptorWriter writer(device, set, meta, 0);
             writer.AddCombinedImageSampler("uRadiance", ctx.GetTexture(radiance), m_PointSampler);
@@ -776,9 +757,8 @@ bool ScreenSpaceReflectionsNode::DeclareChain(ViewDeclare& d)
             writer.AddStorageBuffer("uExposure", exposure.Buffer, exposure.Offset, exposure.Size);
             writer.AddUniformBuffer("ViewParams", viewParams.Buffer, viewParams.Offset,
                                     viewParams.Size);
+            writer.AddStorageImage("uFiltered", ctx.GetTexture(prefiltered));
             writer.Flush();
-            Detail::BindStorageImageByName(device, set, meta, "uFiltered",
-                                           ctx.GetTexture(prefiltered));
             // One workgroup per denoise tile. Tiles with no reflective pixel are
             // never launched, so the cost tracks the reflective share of the frame
             // instead of its resolution.
@@ -807,7 +787,7 @@ bool ScreenSpaceReflectionsNode::DeclareChain(ViewDeclare& d)
         [=, this](RenderGraph::RGContext& ctx)
         {
             auto* device = ctx.GetDevice(); if (!device || !ctx.Cmd) return;
-            auto set = NewSet(device, Temporal, "SSSR.Temporal.Set0");
+            auto set = NewSet(device, Temporal);
             const auto& meta = *m_Programs[Temporal].Meta;
             NamedDescriptorWriter writer(device, set, meta, 0);
             writer.AddCombinedImageSampler("uCurrent", ctx.GetTexture(prefiltered), m_PointSampler);
@@ -821,13 +801,10 @@ bool ScreenSpaceReflectionsNode::DeclareChain(ViewDeclare& d)
                                            m_PointSampler);
             writer.AddUniformBuffer("ViewParams", viewParams.Buffer, viewParams.Offset,
                                     viewParams.Size);
+            writer.AddStorageImage("uHistoryOut", ctx.GetTexture(historyWrite));
+            writer.AddStorageImage("uMomentsOut", ctx.GetTexture(momentsWrite));
+            writer.AddStorageImage("uSurfaceOut", ctx.GetTexture(surfaceWrite));
             writer.Flush();
-            Detail::BindStorageImageByName(device, set, meta, "uHistoryOut",
-                                           ctx.GetTexture(historyWrite));
-            Detail::BindStorageImageByName(device, set, meta, "uMomentsOut",
-                                           ctx.GetTexture(momentsWrite));
-            Detail::BindStorageImageByName(device, set, meta, "uSurfaceOut",
-                                           ctx.GetTexture(surfaceWrite));
             if (BeginProgram(ctx, Temporal, set, settings, frameIndex, historyValid, viewportRect).IsValid())
                 ctx.Cmd->Dispatch(gx, gy, 1);
         });
@@ -848,7 +825,7 @@ bool ScreenSpaceReflectionsNode::DeclareChain(ViewDeclare& d)
         [=, this](RenderGraph::RGContext& ctx)
         {
             auto* device = ctx.GetDevice(); if (!device || !ctx.Cmd) return;
-            auto set = NewSet(device, Composite, "SSSR.Composite.Set0");
+            auto set = NewSet(device, Composite);
             const auto& meta = *m_Programs[Composite].Meta;
             NamedDescriptorWriter writer(device, set, meta, 0);
             writer.AddCombinedImageSampler("uSceneColor", ctx.GetTexture(input), m_PointSampler);
@@ -860,10 +837,9 @@ bool ScreenSpaceReflectionsNode::DeclareChain(ViewDeclare& d)
             writer.AddCombinedImageSampler("uSpecularRadiance", ctx.GetTexture(specularRadiance), m_PointSampler);
             writer.AddUniformBuffer("ViewParams", viewParams.Buffer, viewParams.Offset,
                                     viewParams.Size);
+            writer.AddStorageImage("uOutput", ctx.GetTexture(output));
+            writer.AddStorageImage("uSceneHistoryOut", ctx.GetTexture(sceneHistoryWrite));
             writer.Flush();
-            Detail::BindStorageImageByName(device, set, meta, "uOutput", ctx.GetTexture(output));
-            Detail::BindStorageImageByName(device, set, meta, "uSceneHistoryOut",
-                                           ctx.GetTexture(sceneHistoryWrite));
             if (BeginProgram(ctx, Composite, set, settings, frameIndex, historyValid, viewportRect)
                     .IsValid())
                 ctx.Cmd->Dispatch(gx, gy, 1);
@@ -896,9 +872,8 @@ void ScreenSpaceReflectionsNode::LoadShaders(IDevice* device)
         // WebGPU's float32-filterable feature. Without it the bind fails and
         // an invalid pass poisons the shared per-frame encoder — decline
         // instead (the effect stays a no-op; a persisted scene setting must
-        // not black the screen).
-        LOG_INFO("ScreenSpaceReflectionsNode: SSSR needs float32-filterable, which this "
-                 "adapter lacks; the effect stays inactive.");
+        // not black the screen). Pipeline::UndrawnEffects says so when a scene
+        // has it on.
         return;
     }
     constexpr std::array<const char*, ProgramCount> paths = {
@@ -909,6 +884,9 @@ void ScreenSpaceReflectionsNode::LoadShaders(IDevice* device)
     constexpr std::array<const char*, ProgramCount> names = {
         "SSSR_Classify",  "SSSR_PrepareArgs", "SSSR_Intersect", "SSSR_Reproject",
         "SSSR_Prefilter", "SSSR_Temporal",    "SSSR_Composite"};
+    constexpr std::array<const char*, ProgramCount> setNames = {
+        "SSSR.Classify.Set0",  "SSSR.PrepareArgs.Set0", "SSSR.Intersect.Set0", "SSSR.Reproject.Set0",
+        "SSSR.Prefilter.Set0", "SSSR.Temporal.Set0",    "SSSR.Composite.Set0"};
 
     bool ok = true;
     for (size_t i = 0; i < ProgramCount; ++i)
@@ -951,7 +929,7 @@ void ScreenSpaceReflectionsNode::LoadShaders(IDevice* device)
                     b.type == DescriptorType::Texture)
                     b.imageFilterableFloat = true;
             }
-            out.Set0Layout = layout;
+            out.Set0 = {layout, setNames[i], true};
         };
         std::string applyError;
         MaterialHelper::ApplyShaderMetaToComputeDesc(

@@ -8,9 +8,9 @@
 #include "UI/Controls/ScrollView.h"
 #include "UI/StyleUtil.h"
 #include "UI/UIEvents.h"
-#include "UI/UIManager.h"
 
 #include <array>
+#include <initializer_list>
 #include <memory>
 #include <string_view>
 
@@ -47,6 +47,7 @@ SaveSceneChangesModal::SaveSceneChangesModal(std::string_view idPrefix)
         return;
     m_Backdrop = backdrop.get();
     m_Backdrop->SetFocusable(true);
+    m_Backdrop->SetTabIndex(-1);
     m_Window = m_Backdrop->FindById("save-changes-window"_sid);
     m_Title = m_Backdrop->FindById("save-changes-title"_sid);
     m_ScrollView = dynamic_cast<ScrollView*>(m_Backdrop->FindById("save-changes-scroll"_sid));
@@ -55,11 +56,12 @@ SaveSceneChangesModal::SaveSceneChangesModal(std::string_view idPrefix)
         m_ScrollView->AddContent(m_ScrollView->TakeChild(content));
     m_Message = m_Backdrop->FindById("save-changes-message"_sid);
     m_Markdown = dynamic_cast<MarkdownText*>(m_Backdrop->FindById("save-changes-markdown"_sid));
-    m_CancelButton = m_Backdrop->FindById("save-changes-cancel"_sid);
-    m_DontSaveButton = m_Backdrop->FindById("save-changes-dont-save"_sid);
-    m_SaveButton = m_Backdrop->FindById("save-changes-save"_sid);
-    for (UIElement* element : {m_Window, m_Title, static_cast<UIElement*>(m_ScrollView), content, m_Message,
-                               static_cast<UIElement*>(m_Markdown), m_CancelButton, m_DontSaveButton, m_SaveButton})
+    m_CancelButton = dynamic_cast<Button*>(m_Backdrop->FindById("save-changes-cancel"_sid));
+    m_DontSaveButton = dynamic_cast<Button*>(m_Backdrop->FindById("save-changes-dont-save"_sid));
+    m_SaveButton = dynamic_cast<Button*>(m_Backdrop->FindById("save-changes-save"_sid));
+    for (UIElement* element : std::initializer_list<UIElement*>{m_Window, m_Title, m_ScrollView, content, m_Message,
+                                                                m_Markdown, m_CancelButton, m_DontSaveButton,
+                                                                m_SaveButton})
         if (element)
             element->SetId(std::string(idPrefix) + "-" + element->GetId());
     if (m_CancelButton)
@@ -76,7 +78,8 @@ SaveSceneChangesModal::SaveSceneChangesModal(std::string_view idPrefix)
         if (e.Key == Input::kKeyCode_Enter || e.Key == Input::kKeyCode_NumPadEnter)
         {
             e.Handled = true;
-            OnSaveClicked();
+            if (m_EnterButton)
+                m_EnterButton->TriggerClick(e.Mods);
         }
         else if (e.Key == Input::kKeyCode_Escape)
         {
@@ -100,15 +103,14 @@ void SaveSceneChangesModal::Show(const std::string& title, const std::string& me
     if (m_ScrollView)
         m_ScrollView->SetScrollY(0.0f);
     AddClass("visible");
-    if (GetOwnerManager())
+    // Each Animation window has a question with the same prefix, and Tab and a click give the focus by ID.
+    for (UIElement* const element :
+         std::initializer_list<UIElement*>{m_Markdown, m_CancelButton, m_DontSaveButton, m_SaveButton})
     {
-        UIElement* backdrop = m_Backdrop;
-        backdrop->PostSafeAction([backdrop]()
-        {
-            if (UIManager* manager = backdrop->GetOwnerManager())
-                manager->FocusElement(backdrop);
-        });
+        if (element)
+            element->GiveIdOfItsOwn();
     }
+    m_Backdrop->RequestFocus();
 }
 
 void SaveSceneChangesModal::UpdatePrompt(const std::string& message, const SaveSceneChangesModalLabels& labels,
@@ -141,13 +143,17 @@ void SaveSceneChangesModal::UpdatePrompt(const std::string& message, const SaveS
             messageLabel->RemoveClass(kHiddenClass);
         }
     }
-    // Re-applied on every call so customized wording never leaks across prompts.
-    if (auto* saveButton = dynamic_cast<Button*>(m_SaveButton))
-        saveButton->SetText(labels.Save);
-    if (auto* dontSaveButton = dynamic_cast<Button*>(m_DontSaveButton))
-        dontSaveButton->SetText(labels.DontSave);
-    if (auto* cancelButton = dynamic_cast<Button*>(m_CancelButton))
-        cancelButton->SetText(labels.Cancel);
+    // The labels, the answer of Enter and the accent are set on each call, so none of them stays from the last prompt.
+    m_EnterButton = labels.SaveLosesData ? m_CancelButton : m_SaveButton;
+    for (Button* const button : {m_SaveButton, m_CancelButton})
+        if (button)
+            UIUtil::SetButtonAccent(*button, button == m_EnterButton);
+    if (m_SaveButton)
+        m_SaveButton->SetText(labels.Save);
+    if (m_DontSaveButton)
+        m_DontSaveButton->SetText(labels.DontSave);
+    if (m_CancelButton)
+        m_CancelButton->SetText(labels.Cancel);
 }
 
 void SaveSceneChangesModal::Hide()
@@ -165,22 +171,23 @@ void SaveSceneChangesModal::SetWindowWidthClass(std::string_view widthClass)
 void SaveSceneChangesModal::OnSaveClicked()
 {
     Hide();
-    if (m_OnSave)
-        m_OnSave();
+    // The answer can open the next question in this modal, which takes other callbacks.
+    if (const std::function<void()> onSave = m_OnSave)
+        onSave();
 }
 
 void SaveSceneChangesModal::OnDontSaveClicked()
 {
     Hide();
-    if (m_OnDontSave)
-        m_OnDontSave();
+    if (const std::function<void()> onDontSave = m_OnDontSave)
+        onDontSave();
 }
 
 void SaveSceneChangesModal::OnCancelClicked()
 {
     Hide();
-    if (m_OnCancel)
-        m_OnCancel();
+    if (const std::function<void()> onCancel = m_OnCancel)
+        onCancel();
 }
 
 } // namespace GameEngine

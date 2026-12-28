@@ -176,7 +176,8 @@ void BlockingThreads::ThreadLoop(size_t index)
         m_Queue.pop_front();
         ++m_JobsRun;
         lock.unlock();
-        m_Pool.ExecuteTaskOptimized(std::move(job.Envelope), WorkStealingThreadPool::ChannelContext(job.Channel));
+        m_Pool.ExecuteTaskOptimized(std::move(job.Envelope),
+                                    WorkStealingThreadPool::ChannelContext(job.Channel, job.ChannelId));
         m_Pool.FlushPendingCleanupOnThisThread();
         lock.lock();
     }

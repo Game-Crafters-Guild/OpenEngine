@@ -55,6 +55,16 @@ public:
         // enqueue-only. Over-firing is fine at the cache layer: eviction is
         // idempotent.
         ContentEvents,
+
+        // Modified + Created only: for a cache that a DropEvents subscriber
+        // already empties, and that loads an asset again when its file is
+        // written. Fires on the watcher thread: handlers must be enqueue-only.
+        WrittenOnly,
+
+        // AssetUnloaded only — for a registration that must leave with the asset's
+        // memory but stay when the asset reloads in place or its file is deleted.
+        // Fires on the raising thread: handlers must be enqueue-only.
+        UnloadedOnly,
     };
 
     AssetReloadInvalidator() = default;
@@ -144,13 +154,15 @@ private:
         switch (type)
         {
         case AssetEventType::AssetReloaded:
-            return true;
+            return events != EventSet::WrittenOnly && events != EventSet::UnloadedOnly;
         case AssetEventType::AssetUnloaded:
+            return events != EventSet::ReloadedOnly && events != EventSet::WrittenOnly;
         case AssetEventType::AssetDestroyed:
-            return events != EventSet::ReloadedOnly;
+            return events != EventSet::ReloadedOnly && events != EventSet::WrittenOnly &&
+                   events != EventSet::UnloadedOnly;
         case AssetEventType::AssetModified:
         case AssetEventType::AssetCreated:
-            return events == EventSet::ContentEvents;
+            return events == EventSet::ContentEvents || events == EventSet::WrittenOnly;
         default:
             return false;
         }

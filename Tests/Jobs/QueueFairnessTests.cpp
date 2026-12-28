@@ -32,8 +32,7 @@ constexpr size_t kFloodThreads = 2;
 // worker (made with the pool), the flood threads, this thread (it publishes
 // the Normal hold tasks) and the probe thread.
 constexpr int64_t kLaneProducers = static_cast<int64_t>(kWorkers + kFloodThreads) + 2;
-// Items one consumer token takes from one producer before every token moves
-// one producer along the ring.
+// The default rotation quota bounds both tests. Background consumers rotate sooner.
 constexpr int64_t kRotationQuota = QueueAllocationTraits::EXPLICIT_CONSUMER_CONSUMPTION_QUOTA_BEFORE_ROTATE;
 // The most flood tasks a fair pool starts before the probe: each rotation lets
 // each worker take about kRotationQuota items, and kLaneProducers rotations
@@ -198,6 +197,28 @@ void ExpectProbeWithinFairReach(JobPriority lane)
 TEST(QueueFairnessTest, NormalTaskCompletesDuringNormalFlood)
 {
     ExpectProbeWithinFairReach(JobPriority::Normal);
+}
+
+// A background worker posts a continuation while draining tiles from another producer.
+// Model a texture read handing off to its decoder. The continuation should get a turn
+// while tiles still wait, even when the entire batch fits in the default rotation quota.
+TEST(QueueFairnessTest, ABackgroundContinuationRunsBeforeAQueueOfTilesDrains)
+{
+    constexpr int kTiles = 128;
+    std::atomic<int> built{0};
+    std::atomic<int> builtAtContinuation{-1};
+    WorkStealingThreadPool pool(1);
+    {
+        HeldWorkers held(pool);
+        pool.EnqueueWork([&] {
+            pool.EnqueueWork([&] { builtAtContinuation.store(built.load()); }, JobPriority::Background);
+        }, JobPriority::Background);
+        for (int i = 0; i < kTiles; ++i)
+            pool.EnqueueWork([&] { ++built; }, JobPriority::Background);
+    }
+    ASSERT_TRUE(WaitUntil([&] { return builtAtContinuation.load() >= 0 && built.load() == kTiles; }, kRunDeadline));
+    EXPECT_LT(builtAtContinuation.load(), kTiles);
+    pool.Shutdown();
 }
 
 // #360 pin, Background lane: the hole is producer-count-driven, not

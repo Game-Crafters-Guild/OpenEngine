@@ -5,15 +5,14 @@
 #include "UI/Interaction/DropTarget.h"
 #include "UI/Interaction/Selection.h"
 #include "UI/Interaction/Types.h"
-#include "ECS/ChangeFilter.h"
 #include "ECS/ECS.h"
 #include "Editor/Hierarchy/HierarchyEntity/HierarchyEntityRename.h"
 #include "Editor/Hierarchy/HierarchyRowActivity.h"
 #include "EditorChangeNotifications.h"
+#include "Inspectors/EditWindows/EntityEditWindows.h"
 #include "Scene/SceneDocumentManager.h"
 #include "Scene/SceneIO.h"
 #include "Types/Types.h"
-#include "VersionControl/SceneDiff/SceneDiff.h"
 
 #include <filesystem>
 #include <functional>
@@ -59,11 +58,6 @@ public:
     // Optional: target world (defaults to EngineCore::GetInstance().EnsurePrimaryWorld())
     void SetWorld(ECS::World* world);
 
-    /// Supplies the active saved scene's provider-neutral VCS diff. Entity
-    /// rows use it to display the same Added/Modified/Removed dots as assets
-    /// and Inspector properties.
-    void SetSceneDiffProvider(std::function<std::vector<Editor::SceneObjectDiff>()> provider);
-
     /// One baseline-only row to show alongside the live entities. Declared here
     /// because the data provider is an implementation detail of this panel.
     struct GhostRow
@@ -73,7 +67,6 @@ public:
         std::string Label;
     };
     void SetGhostRows(std::vector<GhostRow> rows);
-    void SetScenePathProvider(std::function<std::optional<std::filesystem::path>()> provider);
     // Lets Hierarchy Options offer the scene-diff indicator toggle. The action
     // is the host's because the preference also drives the Inspector.
     void SetSceneDiffIndicatorToggle(std::function<void()> toggle);
@@ -89,11 +82,9 @@ public:
 
     void Refresh(bool restoreHierarchyUiFromSceneAfterCommit = false);
 
-    /// Per-frame poll (wired via EditorPanelManager::RegisterUpdateCallback). Catches world
-    /// structural mutations that arrive from paths which don't emit EditorChangeNotifications —
-    /// e.g. the debug-server IPC bulk spawn, C# scripts, gameplay systems. Compares the World's
-    /// structural-change version against the last-observed value and rebuilds only when it moved,
-    /// so an idle hierarchy costs a single atomic load per frame.
+    /// Runs each frame while the panel is on screen (EditorPanelManager::RegisterUpdateCallback). Shows the
+    /// changes that come with no EditorChangeNotifications event, for example a debug-server spawn, a script or a
+    /// gameplay system, at a cost by the rows that changed. A panel that was hidden shows them when it is back.
     void Update();
 
     // Deterministic command invocation (used by UI replay automation).
@@ -122,11 +113,14 @@ public:
     // Select an entity by handle
     void SelectEntity(ECS::EntityHandle entity);
 
-    /// Select multiple entities (e.g. after multi-asset Scene View drop). Anchor is the first handle in the list.
+    /// Shows a Scene View selection of entities in the rows. Anchor is the first handle in the list.
+    /// Tells no selection listener: the Scene View is the source.
     void SelectEntities(const std::vector<ECS::EntityHandle>& entities);
 
-    /// Apply selection without recording a separate "Hierarchy Selection" undo step (caller owns undo).
-    void ApplySelectionProgrammatic(const std::vector<UI::Interaction::ItemId>& ids, UI::Interaction::ItemId anchor);
+    /// Selects `ids` with `anchor` as a click in the tree does: the selection listeners (the Scene View and the
+    /// Inspector) get the selection, and the anchor row is revealed. Records no "Hierarchy Selection" undo step:
+    /// the caller's undo step holds the selection.
+    void ApplySelection(const std::vector<UI::Interaction::ItemId>& ids, UI::Interaction::ItemId anchor);
 
     /// Scene View picking updates the inspector via SceneViewController; mirror that selection into the
     /// hierarchy SelectionModel so "Hierarchy Selection" undo entries are created (tree clicks alone do not
@@ -179,6 +173,9 @@ public:
     void SetDropPreview(const UI::Interaction::DropPreviewState& state) override;
 
 private:
+    // Applies a selection without a separate "Hierarchy Selection" undo step (the caller owns undo).
+    // Tells no selection listener.
+    void ApplySelectionProgrammatic(const std::vector<UI::Interaction::ItemId>& ids, UI::Interaction::ItemId anchor);
     // Records the entities a drop made at once as one undo step named for the user; the step's
     // undo removes them and restores the selection from before the drop.
     void CommitDropStep(const std::vector<ECS::EntityHandle>& droppedRoots,
@@ -249,49 +246,12 @@ private:
     Editor::EditorChangeNotifications::SubscriptionToken m_NameChangedSub{};
     Editor::EditorChangeNotifications::SubscriptionToken m_DecorationChangedSub{};
     bool m_RefreshQueued = false;
-    // Coalesces the Name-changed label rebuild, which deliberately bypasses m_RefreshQueued
-    // (a queued label rebuild must never swallow a pending structure refresh). Update()'s
-    // value-change scan checks both flags so it never schedules a redundant rebuild.
-    bool m_NameRebuildQueued = false;
 
-    // Last World structural-change version the provider was rebuilt against. Owned by Update():
-    // seeded in SetWorld and advanced whenever a poll observes movement, so event-driven and
-    // poll-driven refreshes never redundantly rebuild each other.
-    std::size_t m_LastWorldStructuralVersion = 0;
-
-    // LifecycleEvents (Parent) consumer bookkeeping for the incremental sync path.
-    // Reset generation (World::Clear / scene swap): change => full Rebuild fallback.
-    // Swap generation (F1 cadence guard): a gap > 1 means >=1 event window was discarded
-    // unseen (panel hidden/throttled); since a parent-component REMOVE is not rediscoverable
-    // by the identity diff or the Changed<Parent> scan, a gap heals via the full Rebuild
-    // fallback (design §2 "gap > 1 => full rebuild"). Both re-seeded on every full rebuild.
+    // The world's reset generation (World::Clear, a scene swap) that the rows were last refreshed for.
     uint64 m_LastLifecycleResetGen = 0;
-    uint64 m_LastLifecycleSwapGen = 0;
-
-    // Legacy detect-then-full-rebuild Update path, preserved verbatim for the
-    // GE_HIERARCHY_INCREMENTAL=0 kill switch (restores today's behavior exactly).
-    void UpdateLegacyFullRebuild();
-
-    // Re-seed the panel-side incremental baselines (lifecycle generations) from the current
-    // world. Called wherever a full Rebuild re-establishes provider truth (SetWorld, Refresh).
-    void ReseedIncrementalBaselines();
-
-    // Gate for Update()'s Changed<Parent>/Changed<Name> scans. A data-only Set<Parent>/
-    // Set<Name> (gameplay reparent, script rename) stamps the chunk column but bumps no
-    // structural version and emits no notification, so without this scan the tree keeps
-    // showing the old parent/name. One shared gate: both scans feed the same consumer
-    // (the provider rebuild) and always advance together (the TransformHierarchySystem
-    // m_SerialGate precedent). Every rebuild path re-arms it via ArmValueChangeGate() so
-    // notification-driven refreshes don't re-trigger the scan.
-    // Standing caveat: a system that write-grants Parent or Name columns EVERY frame
-    // (non-const Parent*/Name* in a per-frame query) would turn this detector into a
-    // full provider rebuild per frame. Nothing in-tree does; keep it that way.
-    ECS::ChangeGate m_ValueChangeGate;
-
-    /** Entry-sample the world's global system version into m_ValueChangeGate. Callers arm
-        BEFORE reading world state (ChangeGate contract): a write landing mid-rebuild then
-        compares greater on the next Update() and re-triggers a refresh instead of being lost. */
-    void ArmValueChangeGate();
+    // World lifecycle reset generation in which an explicit selection ran, so deferred scene UI
+    // restore keeps that selection instead of clearing or replacing it.
+    std::optional<uint64> m_SelectionClaimedResetGen;
 
     /** Look up the pooled row bound to `handle` and refresh its light tint (no-op if the row isn't currently bound). */
     void RefreshLightTintForEntity(ECS::EntityHandle handle);
@@ -340,6 +300,7 @@ private:
     std::unique_ptr<Editor::HierarchyRowEye> m_RowEye;
     // The inline rename on a row, while one is open.
     Editor::HierarchyEntityRename m_EntityRename;
+    Editor::EntityEditWindows m_EditWindows; // the dialogs that the menu's commands opened
 
     std::string m_CurrentSearchText;
     std::unordered_set<TreeId> m_SearchMatchIds;
@@ -381,6 +342,9 @@ private:
 
     std::optional<PlayModeSelectionStash> CaptureSelectionForPlayModeTransition() const;
     void ApplySelectionFromPlayModeStash(const PlayModeSelectionStash& stash);
+    // Brings the rows up to date with the world, and the selection and the search with the rows that differ.
+    void SyncRows();
+    bool SelectionHoldsDeadEntity() const;
     void RevalidateAndSyncSelection();
 
     std::optional<PlayModeSelectionStash> m_PlayModeSelectionStash;

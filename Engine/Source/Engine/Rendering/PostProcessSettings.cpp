@@ -1,6 +1,7 @@
 #include "Engine/Rendering/PostProcessSettings.h"
 #include "Components/Rendering/PostProcessEffects/CubeLutEffect.h"
 #include "Components/Rendering/PostProcessEffects/HeightFogEffect.h"
+#include "Components/Rendering/PostProcessEffects/ScreenSpaceReflectionsEffect.h"
 #include "Engine/Rendering/PostProcessEffectRegistry.h"
 #include "Engine/Rendering/VolumetricFogSettings.h"
 #include "Engine/Rendering/Exposure.h"
@@ -212,6 +213,18 @@ bool PostProcessSettings::IsSSSRActive(float32 epsilon) const
     return SSSRIntensity > epsilon && SSSRMaxDistance > epsilon && SSSRMaxSteps > 0;
 }
 
+void PostProcessSettings::LimitReflections(ScreenSpaceReflectionsLimit limit)
+{
+    static_assert(static_cast<int32>(ScreenSpaceReflectionsLimit::Low) - 1 ==
+                      static_cast<int32>(Components::SssrSampleQuality::Low) &&
+                  static_cast<int32>(ScreenSpaceReflectionsLimit::High) - 1 ==
+                      Components::ScreenSpaceReflectionsEffect::kSampleQualityLast);
+    if (limit == ScreenSpaceReflectionsLimit::Off)
+        SSSRIntensity = 0.0f;
+    else
+        SSSRSampleQuality = std::min(SSSRSampleQuality, static_cast<int32>(limit) - 1);
+}
+
 bool PostProcessSettings::IsVhsActive(float32 epsilon) const
 {
     return VhsIntensity > epsilon;
@@ -307,6 +320,16 @@ bool PostProcessSettings::IsDofActive(float32 epsilon) const
     return (DofIntensity > epsilon && DofMaxRadius > epsilon) || DofDebugMode != 0;
 }
 
+float32 PostProcessSettings::LargestLensBlur() const
+{
+    constexpr float32 kMillimetersPerMeter = 1000.0f;
+    constexpr float32 kNearestMm = 2.0f * kMillimetersPerMeter;
+    const float32 focusMm = std::max(DofFocusDistance * kMillimetersPerMeter, DofFocalLengthMm + 1.0f);
+    const float32 atHorizonMm = DofFocalLengthMm * DofFocalLengthMm / (DofAperture * (focusMm - DofFocalLengthMm));
+    const float32 largestMm = atHorizonMm * std::max(1.0f, std::abs(focusMm - kNearestMm) / kNearestMm);
+    return largestMm / DofSensorHeightMm;
+}
+
 bool PostProcessSettings::IsFastBlurActive(float32 epsilon) const
 {
     return FastBlurIntensity > epsilon && FastBlurMaxRadius > epsilon && FastBlurFocusRange > epsilon;
@@ -322,7 +345,7 @@ bool PostProcessSettings::IsHeatDistortionActive(float32 epsilon) const
 
 bool PostProcessSettings::IsHeightFogActive(float32 epsilon) const
 {
-    const bool distanceActive = HeightFogDistanceFogEnabled != 0 && HeightFogSmoothLength > epsilon;
+    const bool distanceActive = HeightFogDistanceFogEnabled != 0;
     const bool heightActive = HeightFogHeightFogEnabled != 0 && HeightFogTransitionLength > epsilon;
     const bool skyActive = HeightFogSkyEnabled != 0;
     return HeightFogIntensity > epsilon && HeightFogDensity > epsilon && (distanceActive || heightActive || skyActive);
@@ -349,6 +372,11 @@ bool PostProcessSettings::IsVolumetricCloudsActive(float32 epsilon) const
 {
     return CloudsDensityMultiplier > epsilon && CloudsRadius > epsilon &&
            CloudsThickness > epsilon;
+}
+
+bool PostProcessSettings::IsVolumetricCloudsShadowActive(float32 epsilon) const
+{
+    return CloudsShadowStrength > epsilon && CloudsShadowDistance > epsilon && IsVolumetricCloudsActive(epsilon);
 }
 
 // Volume-core names (authored on the PostProcessVolume itself) plus the shared
@@ -770,10 +798,17 @@ void CopySettingsGroup(PostProcessSettings& dst, const PostProcessSettings& src,
         copy(field);
 }
 
+bool DrawsVolumetricFog(const PostProcessSettings& settings, bool hasLocalVolumes)
+{
+    // Below the default limit: a haze over some kilometers has a density of less than 1/1024.
+    constexpr float32 kMinimumDensity = 0.0001f;
+    return hasLocalVolumes || settings.IsVolumetricFogActive(kMinimumDensity);
+}
+
 VolumetricFogSettings ToVolumetricFogSettings(const PostProcessSettings& settings)
 {
     VolumetricFogSettings fog{};
-    fog.enabled = settings.IsVolumetricFogActive(0.0001f);
+    fog.enabled = DrawsVolumetricFog(settings, /*hasLocalVolumes=*/false);
     fog.isGlobal = settings.VolumetricFogIsGlobal != 0;
     fog.maxDistance = std::max(settings.VolumetricFogMaxDistance, 0.01f);
     fog.xyCellSizePixels = static_cast<uint32_t>(std::max(settings.VolumetricFogXYCellSizePixels, 1));

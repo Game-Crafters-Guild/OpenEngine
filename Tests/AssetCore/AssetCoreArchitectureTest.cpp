@@ -4,6 +4,7 @@
 #include "AssetCore/GUID.h"
 #include "AssetCore/AssetEvents.h"
 #include "AssetCore/AssetRegistry.h"
+#include "AssetCore/AssetReloadInvalidator.h"
 #include <memory>
 #include <filesystem>
 
@@ -94,7 +95,7 @@ TEST_F(AssetCoreArchitectureTest, AssetBaseClassFunctionality) {
     // Test initial state
     EXPECT_EQ(asset->GetGUID(), guid);
     EXPECT_EQ(asset->GetType(), AssetType::Unknown);
-    EXPECT_EQ(asset->GetPath(), testPath);
+    EXPECT_EQ(asset->GetPath().OnDisk(), testPath);
     EXPECT_EQ(asset->GetState(), AssetState::Unloaded);
     EXPECT_FALSE(asset->IsLoaded());
     
@@ -122,7 +123,6 @@ TEST_F(AssetCoreArchitectureTest, AssetTypeRegistryFunctionality) {
         [](const AssetMetadata& metadata) -> SharedPtr<Asset> {
             return std::make_shared<TestAsset>(metadata.Guid, metadata.Path);
         },
-        "Test Asset",
         100
     );
 
@@ -181,6 +181,26 @@ TEST_F(AssetCoreArchitectureTest, AssetEventSystemFunctionality) {
     EXPECT_FALSE(eventReceived); // Should not receive event after removal
 }
 
+// A registration that leaves with the asset's memory hears AssetUnloaded only: a reload in place or a deleted
+// file keeps the asset, so either event must leave the registration alone.
+TEST_F(AssetCoreArchitectureTest, AnUnloadedOnlyInvalidatorHearsOnlyAnUnloadOfItsType) {
+    AssetEventDispatcher dispatcher;
+    std::vector<GUID> heard;
+    AssetReloadInvalidator invalidator(
+        dispatcher, AssetType::Material, [&heard](const GUID& guid) { heard.push_back(guid); },
+        AssetReloadInvalidator::EventSet::UnloadedOnly);
+
+    const GUID material = GUID::Generate();
+    for (const AssetEventType type : {AssetEventType::AssetReloaded, AssetEventType::AssetDestroyed,
+                                      AssetEventType::AssetModified, AssetEventType::AssetCreated})
+        dispatcher.DispatchEvent(AssetEvent(type, material, AssetType::Material, "m.material"));
+    dispatcher.DispatchEvent(AssetEvent(AssetEventType::AssetUnloaded, GUID::Generate(), AssetType::Model, "m.fbx"));
+    EXPECT_TRUE(heard.empty());
+
+    dispatcher.DispatchEvent(AssetEvent(AssetEventType::AssetUnloaded, material, AssetType::Material, "m.material"));
+    EXPECT_EQ(heard, std::vector<GUID>{material});
+}
+
 // Test 5: Circular Dependency Resolution Verification
 TEST_F(AssetCoreArchitectureTest, CircularDependencyResolution) {
     // This test verifies that we can use AssetCore types without any circular dependencies
@@ -198,7 +218,7 @@ TEST_F(AssetCoreArchitectureTest, CircularDependencyResolution) {
     metadata.Path = testDir / "test.asset";
     metadata.Type = AssetType::Unknown;
     
-    AssetEvent event(AssetEventType::AssetCreated, guid, AssetType::Unknown, metadata.Path.string());
+    AssetEvent event(AssetEventType::AssetCreated, guid, AssetType::Unknown, metadata.Path);
     
     // If we reach this point, the circular dependency has been successfully resolved
     EXPECT_TRUE(true);
@@ -231,7 +251,6 @@ TEST_F(AssetCoreArchitectureTest, MemoryManagementAndRAII) {
             [](const AssetMetadata& metadata) -> SharedPtr<Asset> {
                 return std::make_shared<TestAsset>(metadata.Guid, metadata.Path);
             },
-            "Test Asset",
             100
         );
         

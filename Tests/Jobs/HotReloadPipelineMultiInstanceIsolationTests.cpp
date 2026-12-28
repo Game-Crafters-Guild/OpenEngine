@@ -89,8 +89,8 @@ TEST(HotReloadPipeline_MultiInstanceIsolation, ConcurrentPipelinesUseDistinctPip
     HotReloadPipeline pipeB(*pool, pipeBCompiles);
 
     // Execute concurrently
-    auto futA = pipeA.ExecuteAsync(asmA.string());
-    auto futB = pipeB.ExecuteAsync(asmB.string());
+    auto futA = pipeA.ExecuteAsync(asmA);
+    auto futB = pipeB.ExecuteAsync(asmB);
 
     ASSERT_EQ(futA.wait_for(std::chrono::seconds(10)), std::future_status::ready);
     ASSERT_EQ(futB.wait_for(std::chrono::seconds(10)), std::future_status::ready);
@@ -189,7 +189,7 @@ TEST(HotReloadPipeline_MultiInstanceIsolation, AffectsInferenceIsolatedAcrossWor
     {
         JobSystem::JobChannel pACompiles(*pool, JobSystem::JobChannelDesc{.Name = "Script compiles", .MaxRunning = 1});
         HotReloadPipeline pA(*pool, pACompiles);
-        auto fA = pA.ExecuteAsync(asmA.string());
+        auto fA = pA.ExecuteAsync(asmA);
         ASSERT_EQ(fA.wait_for(std::chrono::seconds(10)), std::future_status::ready);
         (void)fA.get();
     }
@@ -212,7 +212,7 @@ TEST(HotReloadPipeline_MultiInstanceIsolation, AffectsInferenceIsolatedAcrossWor
     {
         JobSystem::JobChannel pBCompiles(*pool, JobSystem::JobChannelDesc{.Name = "Script compiles", .MaxRunning = 1});
         HotReloadPipeline pB(*pool, pBCompiles);
-        auto fB = pB.ExecuteAsync(asmB.string());
+        auto fB = pB.ExecuteAsync(asmB);
         ASSERT_EQ(fB.wait_for(std::chrono::seconds(10)), std::future_status::ready);
         (void)fB.get();
     }
@@ -274,7 +274,7 @@ TEST(HotReloadPipeline_MultiInstanceIsolation, MixedStrategiesIsolatedAcrossWork
     {
         JobSystem::JobChannel pCCompiles(*pool, JobSystem::JobChannelDesc{.Name = "Script compiles", .MaxRunning = 1});
         HotReloadPipeline pC(*pool, pCCompiles);
-        auto fC = pC.ExecuteAsync(asmC.string());
+        auto fC = pC.ExecuteAsync(asmC);
         ASSERT_EQ(fC.wait_for(std::chrono::seconds(10)), std::future_status::ready);
         (void)fC.get();
     }
@@ -291,7 +291,7 @@ TEST(HotReloadPipeline_MultiInstanceIsolation, MixedStrategiesIsolatedAcrossWork
     {
         JobSystem::JobChannel pDCompiles(*pool, JobSystem::JobChannelDesc{.Name = "Script compiles", .MaxRunning = 1});
         HotReloadPipeline pD(*pool, pDCompiles);
-        auto fD = pD.ExecuteAsync(asmD.string());
+        auto fD = pD.ExecuteAsync(asmD);
         ASSERT_EQ(fD.wait_for(std::chrono::seconds(10)), std::future_status::ready);
         (void)fD.get();
     }

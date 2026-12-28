@@ -1,25 +1,29 @@
 #include "Assets/AssetCreation.h"
+#include "Assets/ModelMaterialFiles.h"
 
 #include "AssetCore/Asset.h"
+#include "AssetCore/PathNormalization.h"
 #include "UndoRedo/UndoRedoService.h"
-#include "UndoRedo/CreateTextFileCommand.h"
+#include "UndoRedo/CreateAssetFileCommand.h"
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
 #include "Assets/MaterialAsset.h"
 #include "Assets/ModelAsset.h"
 #include "Assets/NavGridAsset.h"
-#include "Assets/Textures/TextureMimeType.h"
+#include "Assets/Textures/EmbeddedTextureUses.h"
 #include "Components/Rendering/MeshRenderer.h"
 #include "Editor/Entities/EntityMaterialTextureAssign.h"
+#include "Editor/Materials/MaterialFile.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/World.h"
 #include "Engine/Rendering/ModelMaterialBridge.h"
 #include "Engine/Rendering/ModelRenderSetup.h"
 #include "Core/Engine.h"
-#include "Engine/Rendering/MaterialCompiler.h"
 #include "Engine/Rendering/RenderServices.h"
+#include "FileSystem/FileSystem.h"
 #include "Logger/Logger.h"
 #include "Pathfinding/PathfindingTypes.h"
+#include "Platform/Capabilities.h"
 #include "Types/FlatMap.h"
 #include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
@@ -78,46 +82,59 @@ void BindPartsToSlotFile(const std::vector<ECS::EntityHandle>& entities, ECS::Wo
     }
 }
 
+// An entry serves only the model at `modelPath` (NormalizePathForMap). A model id can move to another file: a new
+// model at a renamed model's old path can hold the id that the renamed model had when it was exported.
 struct ModelExportCacheEntry
 {
+    std::filesystem::path modelPath;
     std::vector<ExportedMaterialMapping> materials;
 };
 
 static std::mutex s_ExportCacheMutex;
 static FlatMap<GUID, ModelExportCacheEntry> s_ExportCache;
+// Counts forgets, under s_ExportCacheMutex: an export that saw one while it ran remembers nothing.
+static uint64_t s_ExportCacheForgets = 0;
 
-static std::filesystem::path MaterialFilePathForModelSlot(const std::filesystem::path& modelFilePath,
-                                                        const ModelAsset& modelAsset,
-                                                        uint32_t slotIdx)
+// Forgets the remembered files of the model `asset`, and of each model whose slot file is `asset`. It can run on the
+// file watcher's thread: it only erases, under the mutex.
+static void ForgetExportedMaterials(const GUID& asset)
 {
-    const auto& importedMat = modelAsset.GetMaterial(slotIdx);
-    const std::string matName = importedMat.Name.empty()
-        ? (modelFilePath.stem().string() + "_material_" + std::to_string(slotIdx))
-        : std::string(importedMat.Name.c_str());
-    return modelFilePath.parent_path() / "Materials" / (matName + ".material");
+    std::lock_guard<std::mutex> lk(s_ExportCacheMutex);
+    ++s_ExportCacheForgets;
+    s_ExportCache.EraseIf([&asset](const GUID& model, const ModelExportCacheEntry& entry) {
+        return model == asset || std::ranges::any_of(entry.materials, [&asset](const ExportedMaterialMapping& mapping) {
+                   return mapping.fileBackedGuid == asset;
+               });
+    });
 }
 
-static bool IsPermutationOfSlotIndices(const std::vector<uint32_t>& order, uint32_t n)
+} // namespace
+
+ExportedMaterialsWatch WatchExportedMaterials(AssetManager& assets)
 {
-    if (order.size() != static_cast<size_t>(n))
-        return false;
-    std::vector<char> seen(n, 0);
-    for (uint32_t x : order)
-    {
-        if (x >= n)
-            return false;
-        if (seen[x])
-            return false;
-        seen[x] = 1;
-    }
-    return true;
+    // DropEvents: a deleted file raises AssetDestroyed, and a model unloaded, changed and loaded again raises no
+    // AssetReloaded.
+    // A rename keeps the id at the new path: a moved model's entry would serve a new model at its old path.
+    return {AssetReloadInvalidator(assets.GetEventDispatcher(), AssetType::Model, ForgetExportedMaterials,
+                                   AssetReloadInvalidator::EventSet::DropEvents),
+            AssetReloadInvalidator(assets.GetEventDispatcher(), AssetType::Material, ForgetExportedMaterials,
+                                   AssetReloadInvalidator::EventSet::DropEvents),
+            assets.AssetsRenamed.Subscribe([](std::span<const AssetRename> renamed) {
+                for (const AssetRename& rename : renamed)
+                    ForgetExportedMaterials(rename.Guid);
+            })};
 }
+
+namespace
+{
 
 // The title of the one-button notice that reports a failed create when no Scene View is on screen.
 constexpr const char* kFailedCreateTitle = "Create failed";
 
 constexpr const char* kFixNotAFolder = "Make the folder, or choose another one, then try again.";
-constexpr const char* kFixEveryNameTaken = "Rename or remove some of those files, then try again.";
+constexpr const char* kEveryNameTaken = "every name for it is taken, or the folder cannot be searched";
+constexpr const char* kFixEveryNameTaken =
+    "Rename or remove some of those files, or make the folder readable, then try again.";
 constexpr const char* kFixCannotWrite =
     "Make sure that you can write to the folder and that the disk has free space, then try again.";
 
@@ -128,7 +145,7 @@ void LogFailedCreate(std::string_view label, std::string_view name, const std::f
     std::string_view cause = TrimWhitespaceView(reason);
     while (cause.ends_with('.'))
         cause.remove_suffix(1);
-    Logger::Log::Error("{}: could not create \"{}\" in {}: {}. {}", label, name, folder.string(), cause, fix);
+    Logger::Log::Error("{}: could not create \"{}\" in {}: {}. {}", label, name, PathToNativeUtf8(folder), cause, fix);
 }
 
 // The system's reason for a folder that create_directories could not make, or the state of the path. The generic
@@ -141,11 +158,14 @@ std::string NotAFolderReason(const std::error_code& ec)
 } // namespace
 
 
-// True when a file is at `path` or `reserved` holds it.
+// True when an item is at `path`, also a link without its target, or `reserved` holds it, in any letter case.
 static bool IsPathTaken(const std::filesystem::path& path, std::span<const std::filesystem::path> reserved)
 {
-    std::error_code ec;
-    return std::filesystem::exists(path, ec) || std::find(reserved.begin(), reserved.end(), path) != reserved.end();
+    if (FileSystem::IsNameTaken(path))
+        return true;
+    const std::string name = PathToUtf8(path);
+    return std::ranges::any_of(reserved, [&name](const std::filesystem::path& other)
+                               { return EqualsIgnoreCase(PathToUtf8(other), name); });
 }
 
 std::filesystem::path MakeNumberedFilePath(const std::filesystem::path& dir, const std::filesystem::path& fileName,
@@ -153,30 +173,86 @@ std::filesystem::path MakeNumberedFilePath(const std::filesystem::path& dir, con
 {
     constexpr int kLastNumber = 9999;
     std::filesystem::path candidate = (dir / fileName).lexically_normal();
-    const std::string stem = fileName.stem().string();
-    const std::string extension = fileName.extension().string();
+    const std::filesystem::path stem = fileName.stem();
+    const std::filesystem::path extension = fileName.extension();
     for (int number = 1; IsPathTaken(candidate, reserved); ++number)
     {
         if (number > kLastNumber)
             return {};
-        candidate = (dir / (stem + " (" + std::to_string(number) + ")" + extension)).lexically_normal();
+        std::filesystem::path numbered = stem;
+        numbered += " (" + std::to_string(number) + ")";
+        numbered += extension;
+        candidate = (dir / numbered).lexically_normal();
     }
     return candidate;
 }
+
+bool CopyAsNewAsset(const std::filesystem::path& from, const std::filesystem::path& to, std::string* reason)
+{
+    // With no link in the copy, the date and the permissions below are those of the copy alone.
+    if (!FileSystem::CopyTree(from, to, FileSystem::ExistingFiles::Refuse, FileSystem::Links::Follow, reason))
+        return false;
+    // On the web a copy has both already, and its main thread must not walk a folder.
+    if (!Platform::SupportsSynchronousDirectoryWalk())
+        return true;
+    const std::filesystem::path target = FileSystem::ExtendedLengthPath(to);
+    std::error_code ignored; // The copy is whole also when the system refuses one of these.
+    for (const std::filesystem::path& file : std::filesystem::is_directory(target, ignored)
+                                                 ? FileSystem::ListFilesUnder(target)
+                                                 : std::vector<std::filesystem::path>{target})
+    {
+        std::filesystem::permissions(file, std::filesystem::perms::owner_write, std::filesystem::perm_options::add,
+                                     ignored);
+        std::filesystem::last_write_time(file, std::filesystem::file_time_type::clock::now(), ignored);
+    }
+    return true;
+}
+
+namespace
+{
+constexpr int kMostUniqueFiles = 4096;
+
+// The path of the first file of a stem has no number: "Stem.ext", "Stem1.ext" and on.
+std::filesystem::path UniqueCandidate(const std::filesystem::path& dir, const std::string& baseStem,
+                                      const std::string& extensionWithDot, int number)
+{
+    const std::string stem = number == 0 ? baseStem : baseStem + std::to_string(number);
+    return (dir / PathFromUtf8(stem + extensionWithDot)).lexically_normal();
+}
+} // namespace
 
 std::filesystem::path MakeUniqueFilePath(const std::filesystem::path& dir,
                                          const std::string& baseStem,
                                          const std::string& extensionWithDot)
 {
-    std::error_code ec;
-    for (int i = 0; i < 4096; ++i)
+    for (int number = 0; number < kMostUniqueFiles; ++number)
     {
-        const std::string stem = (i == 0) ? baseStem : (baseStem + std::to_string(i));
-        const std::filesystem::path candidate = (dir / PathFromUtf8(stem + extensionWithDot)).lexically_normal();
-        if (!std::filesystem::exists(candidate, ec))
+        const std::filesystem::path candidate = UniqueCandidate(dir, baseStem, extensionWithDot, number);
+        if (!FileSystem::IsNameTaken(candidate))
             return candidate;
     }
     return {};
+}
+
+std::filesystem::path CreateUniqueFile(const std::filesystem::path& dir, const std::string& baseStem,
+                                       const std::string& extensionWithDot, std::error_code& error)
+{
+    for (int number = 0; number < kMostUniqueFiles; ++number)
+    {
+        std::filesystem::path candidate = UniqueCandidate(dir, baseStem, extensionWithDot, number);
+        if (FileSystem::CreateNewFile(candidate, error))
+            return candidate;
+        if (error != std::errc::file_exists)
+            return {};
+    }
+    return {};
+}
+
+void RecordCreatedFiles(const std::string& undoLabel, std::vector<std::filesystem::path> files, UndoRedoService* undo,
+                        AssetManager* assets)
+{
+    if (undo)
+        undo->CommitAlreadyApplied(std::make_unique<CreateAssetFileCommand>(undoLabel, std::move(files), assets));
 }
 
 AssetFileResult CreateAssetFile(const std::filesystem::path& dir,
@@ -202,26 +278,24 @@ AssetFileResult CreateAssetFile(const std::filesystem::path& dir,
     const std::filesystem::path target = MakeUniqueFilePath(dir, baseName, extension);
     if (target.empty())
     {
-        LogFailedCreate(undoLabel, baseName + extension, dir, "every name for it is taken", kFixEveryNameTaken);
+        LogFailedCreate(undoLabel, baseName + extension, dir, kEveryNameTaken, kFixEveryNameTaken);
         return {};
     }
 
     // The file is written before the step is recorded, so a create that writes nothing is no undo step.
-    auto command = std::make_unique<CreateTextFileCommand>(undoLabel, target, contentFn(target.stem().string()));
     std::string reason;
-    if (!command->Write(reason))
+    if (!FileSystem::ReplaceFileContents(target, contentFn(target.stem().string()), &reason))
     {
-        LogFailedCreate(undoLabel, target.filename().string(), dir, reason, kFixCannotWrite);
+        LogFailedCreate(undoLabel, PathToUtf8(target.filename()), dir, reason, kFixCannotWrite);
         return {};
     }
-    if (undo)
-        undo->CommitAlreadyApplied(std::move(command));
+    RecordCreatedFiles(undoLabel, {target}, undo, assets);
 
     if (assets)
     {
         try
         {
-            (void)assets->GetRegistry().RegisterAsset(target);
+            (void)assets->RegisterCreatedFile(target);
         }
         catch (...)
         {
@@ -267,7 +341,7 @@ AssetFileResult CreateFolder(const std::filesystem::path& dir, std::string_view 
 
     if (!std::filesystem::create_directory(target, ec))
     {
-        LogFailedCreate(label, target.filename().string(), dir, ec.default_error_condition().message(),
+        LogFailedCreate(label, PathToUtf8(target.filename()), dir, ec.default_error_condition().message(),
                         "Make sure that you can write to the folder, then try again.");
         return {};
     }
@@ -276,7 +350,7 @@ AssetFileResult CreateFolder(const std::filesystem::path& dir, std::string_view 
 
 std::string DescribeFailedCreate(std::string_view what, const std::filesystem::path& folder)
 {
-    return std::string(what) + " was not created in the folder \"" + folder.filename().string() +
+    return std::string(what) + " was not created in the folder \"" + PathToUtf8(folder.filename()) +
            "\". The Log has the details.";
 }
 
@@ -319,7 +393,7 @@ AssetFileResult CreateDefaultNavGridFile(const std::filesystem::path& dir,
     const std::filesystem::path target = MakeUniqueFilePath(dir, baseName, ".navgrid");
     if (target.empty())
     {
-        LogFailedCreate(kLabel, name, dir, "every name for it is taken", kFixEveryNameTaken);
+        LogFailedCreate(kLabel, name, dir, kEveryNameTaken, kFixEveryNameTaken);
         return {};
     }
 
@@ -332,7 +406,7 @@ AssetFileResult CreateDefaultNavGridFile(const std::filesystem::path& dir,
     std::string reason;
     if (!NavGridAsset::SaveToFile(target, settings, costs.data(), blocked.data(), cellCount, reason))
     {
-        LogFailedCreate(kLabel, target.filename().string(), dir, reason, kFixCannotWrite);
+        LogFailedCreate(kLabel, PathToUtf8(target.filename()), dir, reason, kFixCannotWrite);
         return {};
     }
 
@@ -343,7 +417,7 @@ AssetFileResult CreateDefaultNavGridFile(const std::filesystem::path& dir,
     {
         try
         {
-            (void)assets->GetRegistry().RegisterAsset(target);
+            (void)assets->RegisterCreatedFile(target);
         }
         catch (...)
         {
@@ -351,58 +425,6 @@ AssetFileResult CreateDefaultNavGridFile(const std::filesystem::path& dir,
     }
 
     return {target};
-}
-
-// Extract embedded images from a model to disk, returning a map from
-// embedded index to the written file path (relative to the material file location).
-static FlatMap<uint32, std::filesystem::path> ExtractEmbeddedTextures(
-    const std::filesystem::path& modelFilePath,
-    const ModelAsset& modelAsset)
-{
-    FlatMap<uint32, std::filesystem::path> extracted;
-    const auto& images = modelAsset.GetEmbeddedImages();
-    if (images.empty())
-        return extracted;
-
-    // A glTF ships its external images in its own lowercase "textures/" folder.
-    // On a case-insensitive filesystem that is the same directory as the
-    // "Textures/" written here, so the extracted copies join the originals. On a
-    // case-sensitive filesystem (OPFS on web) the two names are distinct
-    // directories and the import leaves two texture folders side by side —
-    // reuse the model's existing folder so both platforms end up with one.
-    // Single exists() probes only: iterating the directory proxy-walks OPFS
-    // from the main thread and can stall the frame loop.
-    const std::filesystem::path modelDir = modelFilePath.parent_path();
-    std::error_code ec;
-    std::filesystem::path texDir = modelDir / "textures";
-    if (!std::filesystem::is_directory(texDir, ec))
-        texDir = modelDir / "Textures";
-    std::filesystem::create_directories(texDir, ec);
-
-    const std::string modelStem = modelFilePath.stem().string();
-
-    for (uint32 i = 0; i < static_cast<uint32>(images.size()); ++i)
-    {
-        const auto& img = images[i];
-        if (img.Data.Size() == 0)
-            continue;
-
-        std::string filename = modelStem + "_tex" + std::to_string(i) +
-                               std::string(TextureExtensionFromMime(img.MimeType));
-        std::filesystem::path texPath = texDir / filename;
-
-        if (!std::filesystem::exists(texPath, ec))
-        {
-            std::ofstream out(texPath, std::ios::binary | std::ios::trunc);
-            if (out.is_open())
-                out.write(reinterpret_cast<const char*>(img.Data.Data()),
-                          static_cast<std::streamsize>(img.Data.Size()));
-        }
-
-        extracted.InsertOrAssign(i, texPath);
-    }
-
-    return extracted;
 }
 
 // Rewrite "__embedded:N" texture references in a MaterialDocument to point
@@ -414,20 +436,11 @@ static void RewriteEmbeddedTexturePaths(
 {
     for (auto& [slot, texRef] : doc.textures)
     {
-        if (texRef.rfind(kEmbeddedTexturePrefix, 0) != 0)
+        const std::optional<uint32> imageIndex = EmbeddedImageIndex(texRef);
+        if (!imageIndex)
             continue;
 
-        uint32 idx = 0;
-        try
-        {
-            idx = static_cast<uint32>(std::stoul(texRef.substr(kEmbeddedTexturePrefixLen)));
-        }
-        catch (...)
-        {
-            continue;
-        }
-
-        const std::filesystem::path* extractedPath = extractedTextures.Find(idx);
+        const std::filesystem::path* extractedPath = extractedTextures.Find(*imageIndex);
         if (!extractedPath)
             continue;
 
@@ -440,6 +453,93 @@ static void RewriteEmbeddedTexturePaths(
         if (!texGuid.IsNull())
             texRef = texGuid.ToString();
     }
+}
+
+// The first model of this session that took each material file with no recorded maker, or a null id once the log
+// has named the file. The key is the file's absolute path (NormalizePathForMap): a derived id is the same for the same
+// path in each project, so it would carry one project's note into another.
+static std::mutex s_UnrecordedFileTakersMutex;
+static FlatMap<std::string, GUID> s_UnrecordedFileTakers;
+
+// Says once per file and session that a second model takes the material file `filePath`, which has no recorded maker.
+static void NoteSharedFileWithoutMaker(const std::filesystem::path& filePath, const GUID& modelGuid,
+                                       const std::filesystem::path& modelFilePath, const AssetRegistry& registry)
+{
+    const std::string fileKey = PathToUtf8(AssetPaths::NormalizePathForMap(filePath));
+    GUID firstModel;
+    {
+        std::lock_guard<std::mutex> lk(s_UnrecordedFileTakersMutex);
+        GUID* taker = s_UnrecordedFileTakers.Find(fileKey);
+        if (!taker)
+        {
+            s_UnrecordedFileTakers.InsertOrAssign(fileKey, modelGuid);
+            return;
+        }
+        if (taker->IsNull() || *taker == modelGuid)
+            return;
+        firstModel = *taker;
+        *taker = GUID::Null();
+    }
+    Logger::Log::Info("Model import: '{}' and '{}' share '{}', because the project does not record which model made "
+                      "it. To give '{}' its own material, select its parts and press New Material in the Mesh "
+                      "Renderer, or set another .material file in its Material field.",
+                      ModelFileName(MakerIdOfModel(firstModel, registry), registry),
+                      PathToUtf8(modelFilePath.filename()), PathToUtf8(filePath), PathToUtf8(modelFilePath.filename()));
+}
+
+// Reads an existing .material file once and points its "__embedded:N" texture references at the extracted textures,
+// keyed by N. The other contents of the file stay as the author wrote them. Returns the document that the file holds
+// after the call, or nothing when the file cannot be read or does not load; the log names each case.
+static std::optional<MaterialDocument> PointMaterialFileAtExtractedTextures(
+    const std::filesystem::path& materialPath,
+    const FlatMap<uint32, std::filesystem::path>& extractedTextures,
+    AssetManager& assets)
+{
+    std::vector<std::uint8_t> bytes;
+    if (!MaterialRows::ReadMaterialFileSnapshot(materialPath, bytes))
+    {
+        Logger::Log::Warning("Model import: cannot read '{}', so the file stays as it is. Check that no other program "
+                             "holds the file, then place the model again.",
+                             PathToUtf8(materialPath));
+        return std::nullopt;
+    }
+    MaterialAsset file(GUID::Null(), materialPath);
+    // The load finds the textures that the file names by path.
+    const AssetManager::ScopedThreadAssetManager loading(&assets);
+    if (!file.LoadFromData(std::span<const uint8>(bytes.data(), bytes.size())))
+    {
+        Logger::Log::Warning("Model import: '{}' does not load as a material, so the file stays as it is. Fix the file "
+                             "in a text editor, then place the model again.",
+                             PathToUtf8(materialPath));
+        return std::nullopt;
+    }
+    const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    if (text.find(kEmbeddedTexturePrefix) == std::string_view::npos)
+        return file.GetDocument();
+
+    // WriteMaterialEdit writes a file that is not a JSON object whole, so such a file is not written.
+    if (!TrimWhitespaceView(text).starts_with('{'))
+    {
+        Logger::Log::Warning("Model import: '{}' is not a JSON material file, so its embedded texture references stay. "
+                             "Point them at texture files in a text editor.",
+                             PathToUtf8(materialPath));
+        return file.GetDocument();
+    }
+
+    MaterialDocument edited = file.GetDocument();
+    RewriteEmbeddedTexturePaths(edited, extractedTextures, assets.GetRegistry());
+    for (const auto& [slot, texRef] : edited.textures)
+    {
+        if (texRef.starts_with(kEmbeddedTexturePrefix))
+            Logger::Log::Warning("Model import: the texture '{}' of '{}' stays '{}' because no texture was extracted for "
+                                 "it from the model. Assign a texture to the slot in the material's inspector.",
+                                 slot, PathToUtf8(materialPath), texRef);
+    }
+    if (edited.textures == file.GetDocument().textures)
+        return edited;
+    if (!MaterialRows::WriteMaterialEdit(file, edited))
+        return file.GetDocument();
+    return edited;
 }
 
 void ExportModelMaterials(const std::filesystem::path& modelFilePath,
@@ -462,33 +562,38 @@ void ExportModelMaterials(const std::filesystem::path& modelFilePath,
         return;
     const std::vector<GUID> slotMaterials = Engine::Renderer::ResolveModelSlotMaterials(modelGuid, *modelAsset);
 
-    // Fast path: a model exported this session skips the disk work and only binds its new parts.
+    // Fast path: a model exported this session skips the disk work and only binds its new parts. The entry is copied
+    // out, so no call below runs under the mutex that ForgetExportedMaterials takes on the file watcher's thread.
+    uint64_t forgetsAtStart = 0;
+    std::optional<ModelExportCacheEntry> remembered;
     {
         std::lock_guard<std::mutex> lk(s_ExportCacheMutex);
-        if (const ModelExportCacheEntry* found = s_ExportCache.Find(modelGuid))
+        forgetsAtStart = s_ExportCacheForgets;
+        if (const ModelExportCacheEntry* found = s_ExportCache.Find(modelGuid);
+            found && found->modelPath == AssetPaths::NormalizePathForMap(modelFilePath))
+            remembered = *found;
+    }
+    if (remembered)
+    {
+        auto& registry = assets.GetRegistry();
+        for (const auto& mapping : remembered->materials)
         {
-            const ModelExportCacheEntry& cached = *found;
-            auto& registry = assets.GetRegistry();
-            for (const auto& mapping : cached.materials)
-            {
-                // Re-assert provenance in the fast path. The durable SQLite
-                // row may have been wiped (cache rebuild after a v5->v6
-                // schema bump, manual delete of AssetDbCache.sqlite) while
-                // the in-process s_ExportCache survives — re-running the
-                // idempotent RegisterProvenance call here keeps the durable
-                // row in sync with the session cache. The wrapper validates
-                // both GUIDs are registered, so a mapping with a missing
-                // file-backed asset (file deleted off-disk between runs)
-                // fails silently rather than persisting a dangling row.
-                (void)registry.RegisterProvenance(mapping.fileBackedGuid, modelGuid, "ExportModelMaterials");
-                BindPartsToSlotFile(entities, world, modelGuid, *modelAsset, slotMaterials, mapping.materialIndex,
-                                    mapping.fileBackedGuid);
-            }
-            Logger::Log::Trace(
-                "[ModelLoad] ExportModelMaterials '{}': TOTAL {:.1f}ms (cached, swap-only)",
-                modelFilePath.filename().string(), msElapsed(tStart));
-            return;
+            // Re-assert provenance in the fast path. The durable SQLite
+            // row may have been wiped (cache rebuild after a v5->v6
+            // schema bump, manual delete of AssetDbCache.sqlite) while
+            // the in-process s_ExportCache survives — re-running the
+            // idempotent RegisterProvenance call here keeps the durable
+            // row in sync with the session cache. The wrapper validates
+            // both GUIDs are registered, so a mapping with a missing
+            // file-backed asset (file deleted off-disk between runs)
+            // fails silently rather than persisting a dangling row.
+            (void)registry.RegisterProvenance(mapping.fileBackedGuid, modelGuid, "ExportModelMaterials");
+            BindPartsToSlotFile(entities, world, modelGuid, *modelAsset, slotMaterials, mapping.materialIndex,
+                                mapping.fileBackedGuid);
         }
+        Logger::Log::Trace("[ModelLoad] ExportModelMaterials '{}': TOTAL {:.1f}ms (cached, swap-only)",
+                           modelFilePath.filename().string(), msElapsed(tStart));
+        return;
     }
 
     const auto tConvert = Clock::now();
@@ -498,20 +603,19 @@ void ExportModelMaterials(const std::filesystem::path& modelFilePath,
     if (convertedMats.empty())
         return;
 
-    // Extract embedded textures to disk so .material files can reference them.
-    const auto tExtract = Clock::now();
-    auto extractedTextures = ExtractEmbeddedTextures(modelFilePath, *modelAsset);
-    const double extractMs = msElapsed(tExtract);
+    // The files that the project records this model made, listed once for all its images and slots.
+    FilesMadeByModel madeByModel;
 
-    const auto tDirCreate = Clock::now();
-    std::filesystem::path matDir = modelFilePath.parent_path() / "Materials";
+    // Each embedded image goes to a picture file of this model, so .material files can reference it.
+    const auto tExtract = Clock::now();
+    auto extractedTextures =
+        WriteModelPictures(modelFilePath, modelGuid, modelAsset->GetEmbeddedImages(), assets, madeByModel);
+    const double extractMs = msElapsed(tExtract);
     std::error_code ec;
-    std::filesystem::create_directories(matDir, ec);
-    const double dirCreateMs = msElapsed(tDirCreate);
 
     // Register extracted textures with the asset system. Also record
     // importer-time provenance back to the model — the model.glb produced
-    // these texture files during ExtractEmbeddedTextures.
+    // these texture files during WriteModelPictures.
     const auto tTexReg = Clock::now();
     auto& registry = assets.GetRegistry();
     for (const auto& [idx, texPath] : extractedTextures)
@@ -524,7 +628,7 @@ void ExportModelMaterials(const std::filesystem::path& modelFilePath,
     }
     const double texRegMs = msElapsed(tTexReg);
 
-    double matWriteMs = 0.0;
+    double matReadWriteMs = 0.0;
     double matRegMs = 0.0;
     double matFileRegMs = 0.0;
     double entityUpdateMs = 0.0;
@@ -538,45 +642,65 @@ void ExportModelMaterials(const std::filesystem::path& modelFilePath,
 
     for (auto& cm : convertedMats)
     {
-        std::string matName = cm.document.materialName.empty()
-            ? (modelFilePath.stem().string() + "_material_" + std::to_string(cm.materialIndex))
-            : cm.document.materialName;
-
-        std::filesystem::path matPath = matDir / (matName + ".material");
-        bool needsWrite = !std::filesystem::exists(matPath, ec);
-
-        // If the file exists but still has __embedded: texture refs, rewrite it.
-        if (!needsWrite && !extractedTextures.Empty())
-        {
-            std::ifstream in(matPath);
-            if (in.is_open())
-            {
-                std::string content((std::istreambuf_iterator<char>(in)),
-                                     std::istreambuf_iterator<char>());
-                if (content.find(kEmbeddedTexturePrefix) != std::string::npos)
-                    needsWrite = true;
-            }
-        }
-
+        const ImportedMaterialData& importedMaterial = modelAsset->GetMaterial(cm.materialIndex);
+        const ModelMaterialFile file = ChooseModelMaterialFile(modelFilePath, modelGuid, cm.materialIndex,
+                                                               importedMaterial, assets, madeByModel);
+        const std::filesystem::path& matPath = file.path;
         // Save original document before rewriting paths — needed for
         // ResolveEmbeddedTextures which expects __embedded__:N references.
         const MaterialDocument originalDoc = cm.document;
 
-        if (needsWrite)
+        // An existing file belongs to the author: only its embedded texture references change, and the renderer gets
+        // what the file holds. The file is read at most once here, and only when the model has extracted textures or
+        // the renderer needs the file's document.
+        const auto tWrite = Clock::now();
+        const bool fileExisted = FileSystem::IsNameTaken(matPath);
+        std::optional<MaterialDocument> fileDocument;
+        if (fileExisted)
         {
-            const auto tWrite = Clock::now();
-            RewriteEmbeddedTexturePaths(cm.document, extractedTextures, registry);
-
-            std::ofstream out(matPath, std::ios::binary | std::ios::trunc);
-            if (out.is_open())
-                out << SerializeMaterialDocumentForSave(cm.document) << "\n";
-            matWriteMs += msElapsed(tWrite);
+            if (!extractedTextures.Empty())
+                fileDocument = PointMaterialFileAtExtractedTextures(matPath, extractedTextures, assets);
         }
+        else
+        {
+            RewriteEmbeddedTexturePaths(cm.document, extractedTextures, registry);
+            // The folder is made only for a file written into it: a model that keeps a file in another folder leaves
+            // no empty folder beside it.
+            const std::filesystem::path folder = matPath.parent_path();
+            std::error_code makeError;
+            std::filesystem::create_directories(folder, makeError);
+            if (!std::filesystem::is_directory(folder, ec))
+                Logger::Log::Error("Model import: cannot make the folder '{}' for the material '{}' of '{}': {}. If "
+                                   "a file has that name, rename or move it. Then place the model again.",
+                                   PathToUtf8(folder), PathToUtf8(matPath.filename()), PathToUtf8(modelFilePath),
+                                   NotAFolderReason(makeError));
+            else if (!FileSystem::ReplaceFileContents(matPath, SerializeMaterialDocumentForSave(cm.document) + "\n"))
+                Logger::Log::Error("Model import: cannot write the material '{}' of '{}'. Make its folder writable "
+                                   "and free space on its drive, then place the model again.",
+                                   PathToUtf8(matPath), PathToUtf8(modelFilePath));
+            else
+            {
+                // The project records the model and the slot, so a clone or a rebuilt cache finds the file again. The
+                // slot goes first: a store that refuses the records (a read-only package) leaves a file with no
+                // recorded maker.
+                const std::string_view importedName = importedMaterial.Name.c_str();
+                if (SlotRecordedByIndex(importedName))
+                    (void)registry.SetMetaValue(matPath, kModelMaterialIndexMetaKey, std::to_string(cm.materialIndex));
+                else
+                    (void)registry.SetMetaValue(matPath, kModelMaterialNameMetaKey, std::string(importedName));
+                (void)registry.SetMetaValue(matPath, kModelMaterialMakerMetaKey,
+                                            MakerIdOfModel(modelGuid, registry).ToString().c_str());
+                if (!file.takenPath.empty())
+                    Logger::Log::Info("Model import: '{}' is made for '{}' because '{}' was made from '{}'. Each "
+                                      "model keeps its own material.",
+                                      PathToUtf8(matPath), PathToUtf8(modelFilePath.filename()),
+                                      PathToUtf8(file.takenPath.filename()), ModelFileName(file.takenBy, registry));
+            }
+        }
+        matReadWriteMs += msElapsed(tWrite);
 
         const auto tMatFileReg = Clock::now();
-        // Single register-and-resolve entry point; the RegisterAsset + raw
-        // GetAssetGUID pair it replaces performed the same sequence.
-        const GUID fileMatGuid = assets.ResolveAssetGuid(matPath);
+        const GUID fileMatGuid = fileExisted ? assets.ResolveAssetGuid(matPath) : assets.RegisterCreatedFile(matPath);
         matFileRegMs += msElapsed(tMatFileReg);
         if (fileMatGuid.IsNull())
         {
@@ -585,6 +709,8 @@ void ExportModelMaterials(const std::filesystem::path& modelFilePath,
         }
 
         successfulMappings.push_back({cm.materialIndex, fileMatGuid});
+        if (file.unrecorded)
+            NoteSharedFileWithoutMaker(matPath, modelGuid, modelFilePath, registry);
 
         // Record importer-time provenance: model.glb -> material_X.material.
         // Durable lineage for delete-confirm UX, reimport flow, asset-panel
@@ -598,13 +724,20 @@ void ExportModelMaterials(const std::filesystem::path& modelFilePath,
         {
             if (!rs->Materials().Registry().Find(fileMatGuid))
             {
+                if (fileExisted && extractedTextures.Empty())
+                {
+                    const auto tRead = Clock::now();
+                    fileDocument = PointMaterialFileAtExtractedTextures(matPath, extractedTextures, assets);
+                    matReadWriteMs += msElapsed(tRead);
+                }
+                // A file that cannot be read or loaded shows the model's own material.
+                const MaterialDocument& shown = fileDocument ? *fileDocument : cm.document;
+                const MaterialDocument& placeholders = fileDocument ? *fileDocument : originalDoc;
                 const auto tReg = Clock::now();
-                auto* mat = rs->RegisterAndPrewarmMaterial(fileMatGuid, cm.document);
-                // Bind embedded textures — the document's texture refs are either
-                // __embedded__:N (pre-rewrite) or file paths (post-rewrite), neither
-                // of which RegisterMaterialFromDocument can resolve as GUIDs. Use
-                // the same embedded image upload path that CreateFromModel uses.
-                rs->Textures().ResolveEmbeddedTextures(mat, originalDoc, modelGuid,
+                auto* mat = rs->RegisterAndPrewarmMaterial(fileMatGuid, shown);
+                // Bind the "__embedded:N" references that remain through the upload path of CreateFromModel:
+                // RegisterAndPrewarmMaterial resolves only texture ids.
+                rs->Textures().ResolveEmbeddedTextures(mat, placeholders, modelGuid,
                                             modelAsset->GetEmbeddedImages());
                 matRegMs += msElapsed(tReg);
             }
@@ -620,113 +753,16 @@ void ExportModelMaterials(const std::filesystem::path& modelFilePath,
     if (exportFullySucceeded && successfulMappings.size() == convertedMats.size())
     {
         std::lock_guard<std::mutex> lk(s_ExportCacheMutex);
-        s_ExportCache.InsertOrAssign(modelGuid, ModelExportCacheEntry{std::move(successfulMappings)});
+        if (s_ExportCacheForgets == forgetsAtStart)
+            s_ExportCache.InsertOrAssign(
+                modelGuid,
+                ModelExportCacheEntry{AssetPaths::NormalizePathForMap(modelFilePath), std::move(successfulMappings)});
     }
 
     Logger::Log::Info(
-        "[ModelLoad] ExportModelMaterials '{}': TOTAL {:.1f}ms | convert {:.1f}ms | extractTex {:.1f}ms | dirCreate {:.1f}ms | texReg {:.1f}ms | matWrite {:.1f}ms | matFileReg {:.1f}ms | matRegister {:.1f}ms | entityUpdate {:.1f}ms",
+        "[ModelLoad] ExportModelMaterials '{}': TOTAL {:.1f}ms | convert {:.1f}ms | extractTex {:.1f}ms | texReg {:.1f}ms | matReadWrite {:.1f}ms | matFileReg {:.1f}ms | matRegister {:.1f}ms | entityUpdate {:.1f}ms",
         modelFilePath.filename().string(), msElapsed(tStart),
-        convertMs, extractMs, dirCreateMs, texRegMs, matWriteMs, matFileRegMs, matRegMs, entityUpdateMs);
-}
-
-bool ApplyModelMaterialSlotDisplayOrderToFiles(const std::filesystem::path& modelFilePath,
-                                               const GUID& modelGuid,
-                                               const std::vector<uint32_t>& displayOrderTopToBottom,
-                                               AssetManager& assets)
-{
-    SharedPtr<Asset> asset = assets.GetAsset(modelGuid);
-    if (!asset)
-        asset = assets.LoadAssetAsync(modelGuid, AssetLoadPriority::High).get();
-    auto* modelAsset = dynamic_cast<ModelAsset*>(asset.get());
-    if (!modelAsset || !modelAsset->IsLoaded())
-        return false;
-
-    const uint32_t n = modelAsset->GetMaterialCount();
-    if (n == 0)
-        return false;
-    if (!IsPermutationOfSlotIndices(displayOrderTopToBottom, n))
-        return false;
-
-    bool identity = true;
-    for (uint32_t i = 0; i < n; ++i)
-    {
-        if (displayOrderTopToBottom[i] != i)
-        {
-            identity = false;
-            break;
-        }
-    }
-    if (identity)
-        return true;
-
-    std::vector<std::filesystem::path> paths(n);
-    std::vector<std::optional<std::string>> oldText(n);
-    for (uint32_t i = 0; i < n; ++i)
-    {
-        paths[i] = MaterialFilePathForModelSlot(modelFilePath, *modelAsset, i);
-        std::error_code ec;
-        if (!std::filesystem::exists(paths[i], ec))
-        {
-            Logger::Log::Warning(
-                "ApplyModelMaterialSlotDisplayOrderToFiles: missing material file for slot {} (expected '{}'); "
-                "use New Material / export first",
-                i,
-                paths[i].string());
-            return false;
-        }
-        std::ifstream in(paths[i], std::ios::binary);
-        if (!in.is_open())
-        {
-            Logger::Log::Warning("ApplyModelMaterialSlotDisplayOrderToFiles: cannot read '{}'", paths[i].string());
-            return false;
-        }
-        std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        oldText[i] = std::move(content);
-    }
-
-    std::vector<std::optional<std::string>> newText(n);
-    for (uint32_t i = 0; i < n; ++i)
-        newText[i] = oldText[displayOrderTopToBottom[i]];
-
-    bool anyWrite = false;
-    for (uint32_t i = 0; i < n; ++i)
-    {
-        if (!newText[i].has_value())
-            continue;
-        if (oldText[i] == newText[i])
-            continue;
-        std::ofstream out(paths[i], std::ios::binary | std::ios::trunc);
-        if (!out.is_open())
-        {
-            Logger::Log::Warning("ApplyModelMaterialSlotDisplayOrderToFiles: failed to open '{}' for write",
-                                 paths[i].string());
-            return false;
-        }
-        out << *newText[i];
-        anyWrite = true;
-    }
-
-    if (!anyWrite)
-        return true;
-
-    for (uint32_t i = 0; i < n; ++i)
-    {
-        // Resolve through AssetManager, which registers the rewritten file when
-        // nothing has yet: a raw registry lookup finds nothing for an unregistered
-        // path, and the file would never be reloaded.
-        const GUID g = assets.ResolveAssetGuid(paths[i]);
-        if (g.IsNull())
-            continue;
-        SharedPtr<Asset> matAsset = assets.GetAsset(g);
-        if (!matAsset)
-            matAsset = assets.LoadAssetAsync(g, AssetLoadPriority::High).get();
-        if (matAsset)
-            (void)matAsset->Reload();
-        if (auto* rs = EngineCore::GetInstance().GetRenderServices())
-            rs->Materials().Compiler().Clear(g);
-    }
-
-    return true;
+        convertMs, extractMs, texRegMs, matReadWriteMs, matFileRegMs, matRegMs, entityUpdateMs);
 }
 
 } // namespace GameEngine::Editor

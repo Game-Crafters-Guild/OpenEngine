@@ -1,7 +1,7 @@
 // Packages P3 (distribution): git spec parsing, global-cache path derivation,
 // packages-lock.json round-trip, offline lock-honoring resolution against a
-// pre-populated cache, and one env-gated LIVE git end-to-end test against the
-// real GameEngine-Packages repo.
+// pre-populated cache, and one env-gated LIVE git end-to-end test against a
+// real repository (LivePackageRepository.h).
 
 #include "Assets/AssetManager.h"
 #include "Assets/Packages/PackageCodeModules.h"
@@ -12,6 +12,8 @@
 #include "Assets/Packages/PackagesLockFile.h"
 #include "Assets/Packages/ProjectPackagesManifest.h"
 #include "Engine/Build/CancellableShellProcess.h"
+#include "LivePackageRepository.h"
+#include "NativeScripting/BuildCacheRecord.h" // ToHexDigest
 #include "NativeScripting/EngineBuildIdentity.h"
 #include "TestTempDir.h"
 
@@ -118,19 +120,19 @@ TEST(GitPackageSpecParse, ParsesUrlRefAndSubdir)
     std::string error;
 
     ASSERT_TRUE(TryParseGitPackageSpec(
-        "sample-water", "git+https://github.com/Lunarsong/GameEngine-Packages.git#v0.1.0", spec,
+        "sample-water", "git+https://example.com/studio/packages.git#v0.1.0", spec,
         error))
         << error;
-    EXPECT_EQ(spec.Url, "https://github.com/Lunarsong/GameEngine-Packages.git");
+    EXPECT_EQ(spec.Url, "https://example.com/studio/packages.git");
     EXPECT_EQ(spec.Ref, "v0.1.0");
     EXPECT_TRUE(spec.Subdir.empty());
 
     ASSERT_TRUE(TryParseGitPackageSpec(
         "sample-water",
-        "git+https://github.com/Lunarsong/GameEngine-Packages.git#v0.1.0&path=packages/sample-water",
+        "git+https://example.com/studio/packages.git#v0.1.0&path=packages/sample-water",
         spec, error))
         << error;
-    EXPECT_EQ(spec.Url, "https://github.com/Lunarsong/GameEngine-Packages.git");
+    EXPECT_EQ(spec.Url, "https://example.com/studio/packages.git");
     EXPECT_EQ(spec.Ref, "v0.1.0");
     EXPECT_EQ(spec.Subdir, "packages/sample-water");
 
@@ -163,6 +165,36 @@ TEST(GitPackageSpecParse, RejectsMalformedSpecs)
     EXPECT_FALSE(
         TryParseGitPackageSpec("p", "git+https://host/r.git#main&path=../escape", spec, error));
     EXPECT_NE(error.find(".."), std::string::npos) << error;
+    for (const char* path : {"C:/escape", "\\escape"})
+    {
+        EXPECT_FALSE(TryParseGitPackageSpec("p", std::string("git+https://host/r.git#main&path=") + path, spec, error))
+            << path;
+        EXPECT_NE(error.find("inside the repository"), std::string::npos) << error;
+    }
+}
+
+// The ref is a git argument: a ref that git reads as an option, or that can
+// never name a ref, is refused when the spec is parsed.
+TEST(GitPackageSpecParse, RefusesRefsThatAreOptionsOrNoRefName)
+{
+    GitPackageSpec spec;
+    std::string error;
+    for (const char* ref : {"--upload-pack=touch", "-b", "v1..v2", "main.lock", "release/.hidden",
+                            "main:refs/heads/x", "v1^{}", "v1~1", "a*", "a[1]", "a?", "back\\slash",
+                            "bell\x07", "del\x7F", "a.lock/b", "feature/", "/main", "a//b", "v1.", "@", "x@{1}"})
+    {
+        const std::string text = std::string("git+https://host/r.git#") + ref + "&path=sub";
+        EXPECT_FALSE(TryParseGitPackageSpec("p", text, spec, error)) << ref;
+        EXPECT_NE(error.find(std::string("ref '") + ref + "'"), std::string::npos) << error;
+    }
+    for (const char* ref : {"main", "v1.0.0", "v1.0.0-rc.1", "release/1.x", "feature/a-b", "a@b",
+                            "0123456789abcdef0123456789abcdef01234567"})
+    {
+        EXPECT_TRUE(TryParseGitPackageSpec("p", std::string("git+https://host/r.git#") + ref, spec,
+                                           error))
+            << ref << ": " << error;
+        EXPECT_EQ(spec.Ref, ref);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -228,7 +260,7 @@ TEST(PackageCachePaths, CodeModuleCacheDirLeavesGitEntriesImmutable)
 
     EXPECT_EQ(modules[0].CacheDir,
               PackageCacheDerivedNativeRoot(dir, "water-pack@1.0.0-abcabcabcabc",
-                                            NativeScripting::EngineBuildIdentity()));
+                                            NativeScripting::ToHexDigest(NativeScripting::EngineInterface())));
 #if defined(__EMSCRIPTEN__)
     EXPECT_EQ(modules[0].CacheDir.parent_path(), dir / ".derived");
 #else
@@ -259,8 +291,8 @@ TEST(PackagesLockFile, RoundTripsEntries)
 
     PackagesLock lock;
     PackagesLockEntry entry;
-    entry.Spec = "git+https://github.com/Lunarsong/GameEngine-Packages.git#v0.1.0&path=packages/sample-water";
-    entry.Url = "https://github.com/Lunarsong/GameEngine-Packages.git";
+    entry.Spec = "git+https://example.com/studio/packages.git#v0.1.0&path=packages/sample-water";
+    entry.Url = "https://example.com/studio/packages.git";
     entry.Ref = "v0.1.0";
     entry.Commit = "0123456789abcdef0123456789abcdef01234567";
     entry.Version = "0.1.0";
@@ -299,8 +331,106 @@ TEST(PackagesLockFile, MissingFileIsEmptyAndMalformedFileErrors)
     EXPECT_FALSE(TryLoadPackagesLock(lockFile, lock, error));
     EXPECT_FALSE(error.empty());
 
+    // A bad entry costs only its own pin.
     WriteTextFile(lockFile, "{\"packages\": {\"p\": {\"spec\": \"x\"}}}"); // missing commit/version
+    EXPECT_TRUE(TryLoadPackagesLock(lockFile, lock, error)) << error;
+    EXPECT_TRUE(lock.Packages.empty());
+    ASSERT_EQ(lock.Unread.size(), 1u);
+    EXPECT_NE(lock.Unread.front().Reason.find("entry 'p' needs at least"), std::string::npos);
+
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+}
+
+// A lock that is there and does not read is an error, not "no lock yet": its pins are not gone. A link whose target is
+// gone stands for that: its name is taken and it gives no file.
+TEST(PackagesLockFile, ALockThatIsThereAndDoesNotReadIsNotAMissingOne)
+{
+    const fs::path dir = GameEngine::TestUtils::MakeUniqueTempDirectory("pkglock_unread");
+    const fs::path lockFile = dir / kPackagesLockFileName;
+    std::error_code ec;
+    fs::create_symlink(dir / "gone.json", lockFile, ec);
+    if (ec)
+        GTEST_SKIP() << "this user cannot create a link: " << ec.message();
+
+    PackagesLock lock;
+    std::string error;
     EXPECT_FALSE(TryLoadPackagesLock(lockFile, lock, error));
+    EXPECT_NE(error.find("cannot open file"), std::string::npos) << error;
+
+    fs::remove_all(dir, ec);
+}
+
+// The locked commit is fetched as a git argument, so the lock refuses one that
+// git reads as an option: the entry gives no pin.
+TEST(PackagesLockFile, RefusesACommitThatGitReadsAsAnOption)
+{
+    const fs::path dir = GameEngine::TestUtils::MakeUniqueTempDirectory("pkglock_option");
+    const fs::path lockFile = dir / kPackagesLockFileName;
+    WriteTextFile(lockFile, "{\"packages\": {\"p\": {\"spec\": \"git+https://host/r.git#v1\", "
+                            "\"commit\": \"--upload-pack=touch\", \"version\": \"1.0.0\"}}}");
+
+    PackagesLock lock;
+    std::string error;
+    ASSERT_TRUE(TryLoadPackagesLock(lockFile, lock, error)) << error;
+    EXPECT_TRUE(lock.Packages.empty());
+    ASSERT_EQ(lock.Unread.size(), 1u);
+    EXPECT_NE(lock.Unread.front().Reason.find("commit '--upload-pack=touch'"), std::string::npos)
+        << lock.Unread.front().Reason;
+
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+}
+
+// A lock with one bad and one good entry: the good entry keeps its pin, and a save writes the bad
+// entry back with all its values until a new pin for the same dependency replaces it.
+TEST(PackagesLockFile, ABadEntryCostsOnlyItsOwnPinAndASaveKeepsItsValues)
+{
+    const fs::path dir = GameEngine::TestUtils::MakeUniqueTempDirectory("pkglock_one_bad");
+    const fs::path lockFile = dir / kPackagesLockFileName;
+    // No 'commit', a 'url' that is a number, and a field the lock does not know.
+    const std::string badEntry =
+        R"({"note":["a",{"b":null}],"spec":"git+https://example.invalid/b.git#v2","url":7,"version":"2.0.0"})";
+    const std::string original = "{\n  \"packages\": {\n    \"bad-pack\": " + badEntry +
+                                 ",\n    \"good-pack\": {\n"
+                                 "      \"commit\": \"0123456789abcdef0123456789abcdef01234567\",\n"
+                                 "      \"integrity\": \"fnv1a64-0000000000000000\",\n"
+                                 "      \"ref\": \"v1\",\n"
+                                 "      \"spec\": \"git+https://example.invalid/g.git#v1\",\n"
+                                 "      \"url\": \"https://example.invalid/g.git\",\n"
+                                 "      \"version\": \"1.0.0\"\n"
+                                 "    }\n  },\n  \"version\": 1\n}\n";
+    WriteTextFile(lockFile, original);
+
+    PackagesLock lock;
+    std::string error;
+    ASSERT_TRUE(TryLoadPackagesLock(lockFile, lock, error)) << error;
+    ASSERT_EQ(lock.Packages.size(), 1u);
+    EXPECT_EQ(lock.Packages.at("good-pack").Commit, "0123456789abcdef0123456789abcdef01234567");
+    ASSERT_EQ(lock.Unread.size(), 1u);
+    const PackagesLockUnreadEntry& unread = lock.Unread.front();
+    EXPECT_EQ(unread.Name, "bad-pack");
+    EXPECT_NE(unread.Reason.find("packages-lock.json ("), std::string::npos) << unread.Reason;
+    EXPECT_NE(unread.Reason.find("entry 'bad-pack' needs at least"), std::string::npos) << unread.Reason;
+    EXPECT_EQ(unread.Json, badEntry);
+
+    // A new pin for another dependency keeps the bad entry's values.
+    PackagesLockEntry pin = lock.Packages.at("good-pack");
+    ASSERT_TRUE(UpsertPackagesLockEntry(lockFile, "other-pack", pin, error)) << error;
+    PackagesLock saved;
+    ASSERT_TRUE(TryLoadPackagesLock(lockFile, saved, error)) << error;
+    EXPECT_EQ(saved.Packages.size(), 2u);
+    ASSERT_EQ(saved.Unread.size(), 1u);
+    EXPECT_EQ(saved.Unread.front().Json, badEntry);
+
+    // A new pin for the same dependency replaces the bad entry.
+    pin.Spec = "git+https://example.invalid/b.git#v2";
+    ASSERT_TRUE(UpsertPackagesLockEntry(lockFile, "bad-pack", pin, error)) << error;
+    PackagesLock after;
+    ASSERT_TRUE(TryLoadPackagesLock(lockFile, after, error)) << error;
+    EXPECT_TRUE(after.Unread.empty());
+    EXPECT_EQ(after.Packages.size(), 3u);
+    EXPECT_EQ(after.Packages.at("bad-pack").Spec, pin.Spec);
 
     std::error_code ec;
     fs::remove_all(dir, ec);
@@ -381,6 +511,65 @@ TEST(PackageGitResolution, LockedSpecWithWarmCacheResolvesOffline)
     ASSERT_TRUE(
         TryLoadPackagesLock(projectRoot / "Packages" / kPackagesLockFileName, after, error));
     EXPECT_EQ(after.Packages.at("offline-pack").Commit, commit);
+
+    std::error_code ec;
+    fs::remove_all(root, ec);
+}
+
+// A bad lock entry costs the resolver only that entry's pin: the good pin resolves offline, and a
+// warning names the entry. The save that drops the dead entries keeps the bad entry of a dependency.
+TEST(PackageGitResolution, ABadLockEntryCostsOnlyItsOwnPin)
+{
+    const fs::path root = GameEngine::TestUtils::MakeUniqueTempDirectory("pkggit_one_bad");
+    const fs::path cacheDir = root / "cache";
+    const fs::path projectRoot = root / "project";
+    const fs::path lockFile = projectRoot / "Packages" / kPackagesLockFileName;
+    ScopedPackageCacheDir scoped(cacheDir);
+
+    const std::string commit = "fedcba9876543210fedcba9876543210fedcba98";
+    const std::string spec =
+        "git+https://example.invalid/does-not-exist.git#v9.9.9&path=packages/offline-pack";
+    WriteTextFile(cacheDir / PackageCacheEntryName("offline-pack", "1.2.3", commit) / "package.json",
+                  "{\n  \"name\": \"offline-pack\",\n  \"version\": \"1.2.3\"\n}\n");
+
+    PackagesLock lock;
+    PackagesLockEntry entry;
+    entry.Spec = spec;
+    entry.Commit = commit;
+    entry.Version = "1.2.3";
+    lock.Packages.emplace("offline-pack", entry);
+    lock.Packages.emplace("dead-pack", entry);
+    const std::string badEntry =
+        R"({"commit":"--upload-pack=touch","spec":"git+https://example.invalid/r.git#v1","version":"1.0.0"})";
+    lock.Unread.push_back({.Name = "bad-pack", .Reason = "", .Json = badEntry});
+    lock.Unread.push_back({.Name = "gone-pack", .Reason = "", .Json = badEntry});
+    ASSERT_TRUE(SavePackagesLock(lockFile, lock));
+    WriteTextFile(projectRoot / "Packages" / "manifest.json",
+                  // A git spec without a ref stops before git runs, so the test stays off the network.
+                  "{ \"dependencies\": { \"bad-pack\": \"git+https://example.invalid/r.git\", \"offline-pack\": \"" +
+                      spec + "\" } }");
+
+    const PackageResolution res = PackageResolver::Resolve(projectRoot);
+    ASSERT_EQ(res.MountOrder.size(), 1u);
+    EXPECT_EQ(res.MountOrder.front().GitCommit, commit);
+    EXPECT_TRUE(AnyContainsText(res.Warnings, "entry 'bad-pack' has commit '--upload-pack=touch'"));
+
+    PackagesLock after;
+    std::string error;
+    ASSERT_TRUE(TryLoadPackagesLock(lockFile, after, error)) << error;
+    EXPECT_EQ(after.Packages.count("dead-pack"), 0u);
+    EXPECT_EQ(after.Packages.at("offline-pack").Commit, commit);
+    ASSERT_EQ(after.Unread.size(), 1u);
+    EXPECT_EQ(after.Unread.front().Name, "bad-pack");
+    EXPECT_EQ(after.Unread.front().Json, badEntry);
+
+    // A dead unread entry is dropped also when no dead pin asks for the save.
+    after.Unread.push_back({.Name = "gone-pack", .Reason = "", .Json = badEntry});
+    ASSERT_TRUE(SavePackagesLock(lockFile, after));
+    EXPECT_EQ(PackageResolver::Resolve(projectRoot).MountOrder.size(), 1u);
+    ASSERT_TRUE(TryLoadPackagesLock(lockFile, after, error)) << error;
+    ASSERT_EQ(after.Unread.size(), 1u);
+    EXPECT_EQ(after.Unread.front().Name, "bad-pack");
 
     std::error_code ec;
     fs::remove_all(root, ec);
@@ -576,7 +765,13 @@ TEST(PackageGitResolution, AcquiresPackageAtRepositoryRoot)
     EXPECT_EQ(std::distance(fs::directory_iterator(acquisition.PackageDir), fs::directory_iterator{}),
               2) << "the entry holds package.json and Assets, nothing staged";
 
+    // A ref that git could read as an option reaches git as a ref: it runs no command.
+    const fs::path marker = root / "ran";
+    spec.Ref = "--upload-pack=touch " + marker.generic_string();
+    EXPECT_FALSE(AcquireGitPackage(gitExe, "option-ref", spec, root / "cache", acquisition, error));
     std::error_code ec;
+    EXPECT_FALSE(fs::exists(marker, ec));
+
     fs::remove_all(root, ec);
 }
 
@@ -630,23 +825,22 @@ TEST(ProjectPackagesManifestEdit, DisableEnableRoundTripPreservesOtherFields)
 }
 
 // ---------------------------------------------------------------------------
-// LIVE git end-to-end (opt-in: set GE_GIT_E2E=1; requires git + network).
-// Clones the real sample packages from the GameEngine-Packages repo by tag,
-// populates the global cache, writes the lock, and re-resolves offline.
+// LIVE git end-to-end (opt-in: LivePackageRepository.h; requires git + network).
+// Clones the sample packages by tag, populates the global cache, writes the
+// lock, and re-resolves offline.
 // ---------------------------------------------------------------------------
 
-TEST(PackageGitResolution, LiveEndToEndAgainstGameEnginePackagesRepo)
+TEST(PackageGitResolution, LiveEndToEndAgainstAGitRepository)
 {
-    const char* enabled = std::getenv("GE_GIT_E2E");
-    if (!enabled || std::string(enabled) != "1")
-        GTEST_SKIP() << "set GE_GIT_E2E=1 to run the live git end-to-end test";
+    const std::string repo = GameEngine::TestUtils::LivePackageRepository();
+    if (repo.empty())
+        GTEST_SKIP() << GameEngine::TestUtils::kLivePackageRepositoryHelp;
 
     const fs::path root = GameEngine::TestUtils::MakeUniqueTempDirectory("pkggit_live");
     const fs::path cacheDir = root / "cache";
     const fs::path projectRoot = root / "project";
     ScopedPackageCacheDir scoped(cacheDir);
 
-    const std::string repo = "https://github.com/Lunarsong/GameEngine-Packages.git";
     WriteTextFile(projectRoot / "Packages" / "manifest.json",
                   "{ \"dependencies\": {\n"
                   "  \"sample-water\": \"git+" + repo + "#v0.1.0&path=packages/sample-water\",\n"
@@ -754,4 +948,23 @@ TEST(PackageGitResolution, RegisteredMountUsesHostCacheOnlyWithManifest)
     }
     std::error_code ec;
     fs::remove_all(root, ec);
+}
+
+// A manifest edit puts a new file in place of the manifest and never writes into the old one, so a write that fails
+// keeps the old manifest whole. A hard link to the old file keeps its bytes.
+TEST(ProjectPackagesManifestEdit, AnEditReplacesTheManifestAndDoesNotWriteIntoIt)
+{
+    const fs::path dir = GameEngine::TestUtils::MakeUniqueTempDirectory("pkgmanifest_replace");
+    const fs::path manifestFile = dir / "Packages" / "manifest.json";
+    const std::string old = "{\n  \"dependencies\": { \"pkg-a\": \"embedded\" }\n}\n";
+    WriteTextFile(manifestFile, old);
+    fs::create_hard_link(manifestFile, dir / "Packages" / "manifest.link");
+
+    std::string error;
+    ASSERT_TRUE(SetPackageDisabledInProjectManifest(manifestFile, "pkg-a", true, error)) << error;
+
+    EXPECT_NE(ReadTextFile(manifestFile), old);
+    EXPECT_EQ(ReadTextFile(dir / "Packages" / "manifest.link"), old);
+    std::error_code ec;
+    fs::remove_all(dir, ec);
 }

@@ -25,6 +25,7 @@
 
 #include "ECS/Component/ComponentFieldRegistry.h" // ECS::ComponentTypeId
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <span>
@@ -103,6 +104,7 @@ enum class SettingsBlendGroup : std::uint8_t
     AtmosphericCloud,
     VolumetricClouds,
     FogGlow,
+    AmbientOcclusion,
 };
 
 // One member of the resolved Engine::Renderer::PostProcessSettings that this
@@ -151,6 +153,16 @@ struct PostProcessEffectDescriptor
     std::string_view IconPath{};
     std::string_view RequiredPackage{};
 
+    // What draws the effect: a pass of the render pipeline draws it when one of these is the pass's type, a skipWhen
+    // name, a push constant (of a pass with ppOverrides) or a service texture. An effect that is on and has no such
+    // pass says so in the log (Pipeline::UndrawnEffects). Required.
+    std::array<std::string_view, 3> DrawnBy{};
+    // The passes of the effect need a device that can filter 32-bit float textures.
+    bool NeedsFilterableFloat32 = false;
+    // Whether the volume `entity` has this effect and the effect is enabled. Required.
+    using IsOnFn = bool (*)(const ECS::World& world, const ECS::EntityHandle& entity);
+    IsOnFn IsOn = nullptr;
+
     // Scene-IO metadata. Effects that keep a hand-written schema register with
     // an empty FieldIO: hand schemas win name resolution in SceneSchemaRegistry,
     // so a descriptor is scene-IO-inert for them — it exists for the chrome and
@@ -185,7 +197,8 @@ class PostProcessEffectRegistry
 {
   public:
     // Register a descriptor. Non-owning: the descriptor's spans must point at
-    // static storage. Idempotent per Type (last write wins).
+    // static storage. Idempotent per Type (last write wins). A descriptor
+    // without DrawnBy or IsOn is refused, and the log says which one is missing.
     static void Register(const PostProcessEffectDescriptor& descriptor);
 
     // Descriptor for a component type, or null for non-effect components.

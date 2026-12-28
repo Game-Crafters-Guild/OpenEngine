@@ -98,17 +98,21 @@ std::string DescribeParallaxRefusal(ParallaxRefusal refusal, const std::string& 
 /// and its tolerance, and never the prepass read. The compatibility profile never carries the relief's depth: WGSL has no conservative
 /// depth, and a depth-writing fragment there would lose early depth testing. The forward volumetric fog
 /// (MaterialKeyword::VolumetricFog) reaches only blended and transmissive materials: every other
-/// surface takes the volumetric fog from its composite. The clouds in front of a far blended surface
-/// (MaterialKeyword::VolumetricClouds) reach only blended materials.
+/// surface takes the volumetric fog from its composite. The clouds in front of a far surface (MaterialKeyword::VolumetricClouds)
+/// reach the same two, in the passes that draw after the clouds' composite.
 MaterialKeyword NarrowColorPassKeywords(MaterialKeyword materialKeywords, MaterialKeyword passKeywords);
 
 /// The state of a view that adds keywords to its world pass. The renderer reads it from the view each
 /// frame (Pipeline::Nodes::ReadWorldPassViewState); the material cook gives the states it cooks for.
 struct WorldPassViewState
 {
-    /// The world pass writes the reflection slices: screen-space reflections are active, or a DDGI volume
-    /// keeps a shading-normal history (ReflectionsProvider::ContributeWorldPassTargets).
+    /// The world pass writes all three reflection slices (location 1..3): screen-space reflections are active
+    /// on a single-sample view (ReflectionsProvider::ContributeWorldPassTargets).
     bool Reflections = false;
+    /// The world pass writes the shading-normal slice alone (location 1, no specular slices): a DDGI volume
+    /// keeps a shading-normal history on a multisampled view or on a single-sample view with screen-space
+    /// reflections inactive (ReflectionsProvider::ContributeWorldPassTargets).
+    bool NormalRoughness = false;
     /// An ambient occlusion volume is active for the view.
     bool AmbientOcclusion = false;
     /// The height fog is active for the view and its parameters are published.
@@ -128,6 +132,8 @@ constexpr MaterialKeyword ComposeWorldPassViewKeywords(MaterialKeyword passKeywo
     MaterialKeyword keywords = passKeywords;
     if (state.Reflections)
         keywords |= MaterialKeyword::SSSRNormalRoughness;
+    if (state.NormalRoughness)
+        keywords |= MaterialKeyword::NormalRoughness;
     if (state.AmbientOcclusion)
         keywords |= MaterialKeyword::GTAO;
     if (state.HeightFog)
@@ -145,10 +151,11 @@ constexpr MaterialKeyword ComposeWorldPassViewKeywords(MaterialKeyword passKeywo
 
 /// The keywords that ComposeWorldPassViewKeywords sets from the view's state.
 inline constexpr MaterialKeyword kWorldPassViewStateKeywords =
-    MaterialKeyword::SSSRNormalRoughness | MaterialKeyword::GTAO | MaterialKeyword::HeightFog | MaterialKeyword::DDGI |
-    MaterialKeyword::SkyLightSphere | MaterialKeyword::SkyLightFlatHeight | MaterialKeyword::ParallaxStepsView;
+    MaterialKeyword::SSSRNormalRoughness | MaterialKeyword::NormalRoughness | MaterialKeyword::GTAO |
+    MaterialKeyword::HeightFog | MaterialKeyword::DDGI | MaterialKeyword::SkyLightSphere |
+    MaterialKeyword::SkyLightFlatHeight | MaterialKeyword::ParallaxStepsView;
 static_assert((ComposeWorldPassViewKeywords(MaterialKeyword::IBL,
-                                            {true, true, true, true,
+                                            {true, true, true, true, true,
                                              MaterialKeyword::SkyLightSphere | MaterialKeyword::SkyLightFlatHeight,
                                              true}) &
                ~MaterialKeyword::IBL) == kWorldPassViewStateKeywords,
@@ -187,6 +194,14 @@ inline std::vector<WorldPassViewState> ReachedWorldPassViewStates(const WorldPas
                                       .AmbientOcclusion = ambientOcclusion,
                                       .HeightFog = heightFog,
                                       .DDGI = ddgi});
+                    // A DDGI volume without SSR (or on a multisampled view) attaches the shading-normal
+                    // slice alone (MaterialKeyword::NormalRoughness), so cook that variant too without
+                    // widening WorldPassViewReach's serialized columns.
+                    if (ddgi && !reflections)
+                        states.push_back({.NormalRoughness = true,
+                                          .AmbientOcclusion = ambientOcclusion,
+                                          .HeightFog = heightFog,
+                                          .DDGI = true});
                 }
     return states;
 }

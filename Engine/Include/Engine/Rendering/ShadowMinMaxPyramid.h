@@ -7,6 +7,7 @@
 #include "Rendering/Materials/Shader/ShaderMeta.h"
 #include "Types/FlatMap.h"
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -28,10 +29,12 @@ class RenderServices;
 // acceleration structure behind the PCSS early-outs.
 //
 // One RG32_SFLOAT 2D-array texture per view: R = min depth, G = max depth, one
-// array layer per cascade, `LevelCount` mip levels starting at shadow
-// resolution >> kBaseDownshift. shadow_minmax_reduce.comp fills it — level 0
-// reduces a 4x4 footprint of the D32 cascade depth, each later level a 2x2
-// footprint of its predecessor.
+// array layer per layer of the cascade depth array, and the full mip chain of a
+// base level at shadow resolution >> kBaseDownshift. shadow_minmax_reduce.comp
+// fills it — level 0 reduces a 4x4 footprint of the D32 cascade depth, each
+// later level a 2x2 footprint of its predecessor. A frame reduces only the drawn
+// cascades and the levels that the widest kernel needs, so a change of either
+// keeps the texture.
 //
 // Reverse-Z: near -> 1.0, far -> 0.0, so G (max) is the NEAREST occluder in a
 // footprint and R (min) the farthest. A receiver behind every occluder in its
@@ -66,7 +69,13 @@ class ShadowMinMaxPyramid
         int32_t LayerCount;
         int32_t SrcLevel;
         int32_t Mode;
-        int32_t Pad0;
+        uint32_t LayerIndices; // One array layer per byte, in dispatch Z order.
+    };
+
+    // A set bit marks a depth layer written this frame. Default to rebuilding all layers.
+    struct CascadeUpdates
+    {
+        uint32_t Mask = ~0u;
     };
 
     // Levels a pyramid over a `baseExtent`-texel base level needs so its top
@@ -75,16 +84,17 @@ class ShadowMinMaxPyramid
     // Bounded by the base level's own mip chain; at least one level.
     static uint32_t LevelsForQuery(uint32_t baseExtent, float queryTexels);
 
-    // Declare one compute dispatch per level, covering all cascade layers in
-    // its Z workgroups, and return the pyramid texture, or an invalid handle
+    // Reduce the changed layers together in Z. On a cache miss, reduce every
+    // layer. Return the complete pyramid texture or an invalid handle
     // when the pyramid is off or its inputs are unusable. Gating is structural:
     // `enabled == false` declares NO passes at
     // all, so the disabled arm costs exactly zero GPU time — a pass that ran
     // and early-returned would still show up in an A/B measurement.
     //
     // `cascadeDepth` is the pooled D32 cascade depth array; `shadowResolution`
-    // its per-layer extent. `widestKernelTexels` is the widest PCF kernel any
-    // cascade can pick, in that cascade's texels: the levels follow it
+    // its per-layer extent; `cascadeCount` the drawn cascades, the layers this
+    // frame reduces. `widestKernelTexels` is the widest PCF kernel any
+    // cascade can pick, in that cascade's texels: the reduced levels follow it
     // (LevelsForQuery), so the PCSS lit proof always finds a level covering its
     // query. The render graph derives the level-to-level ordering from the
     // declared read/write ranges — no manual barriers.
@@ -92,7 +102,8 @@ class ShadowMinMaxPyramid
                                               RenderServices& rs, Rendering::ViewId viewId,
                                               Rendering::RenderGraph::RGTexture cascadeDepth,
                                               uint32_t shadowResolution, uint32_t cascadeCount,
-                                              float widestKernelTexels, bool enabled);
+                                              float widestKernelTexels, bool enabled,
+                                              CascadeUpdates updates);
 
     // The pyramid `viewId` has THIS frame. Everything a later phase needs to
     // publish it, answered through one lookup so the three facts can never come
@@ -104,15 +115,18 @@ class ShadowMinMaxPyramid
         // and every consumer needs the physical anyway, so the id never leaves
         // the frame that owns it.
         Rendering::TextureHandle Physical;
-        // 0 means the view has NO pyramid — publish the "no pyramid" sentinel.
-        // Never inferred from PCSS being active: PCSS is the effective quality
-        // on frames that have no pyramid at all.
+        // The levels whose content holds this frame's depth; the texture has
+        // more. 0 means the view has NO pyramid — publish the "no pyramid"
+        // sentinel. Never inferred from PCSS being active: PCSS is the
+        // effective quality on frames that have no pyramid at all.
         int Levels = 0;
-        // Cascade layers the pyramid actually has, which is not always the
-        // view's cascade count. A per-layer view built past this layer fails to
-        // create, and a failed view falls back to the whole-array view — an
-        // image2DArray bound where a sampler2D is declared.
+        // The first layers, one per drawn cascade, whose content holds this
+        // frame's depth. A publish names no other layer.
         uint32_t Layers = 0;
+        // Array layers of the texture. A per-layer view built past the last
+        // one fails to create, and a failed view falls back to the whole-array
+        // view — an image2DArray bound where a sampler2D is declared.
+        uint32_t ArrayLayers = 0;
     };
 
     // `viewId`'s pyramid as of `frame`, or a zeroed state when it has none.
@@ -135,6 +149,9 @@ class ShadowMinMaxPyramid
     FrameState StateFor(Rendering::ViewId viewId,
                         const Rendering::RenderGraph::RGFrame& frame) const;
 
+    // The reduction's pipeline, loaded at the first call. Invalid when its package did not load.
+    Rendering::ComputePipelineId EnsurePipelineId(Rendering::IDevice& device);
+
     // Drop the device-derived state a rebuild destroyed, WITHOUT destroying it —
     // the rebuild already freed the pipeline, the sampler and every pooled
     // physical. Without this the next Declare would bind a dead pipeline and a
@@ -145,14 +162,34 @@ class ShadowMinMaxPyramid
     void ReleaseView(Rendering::ViewId viewId);
 
   private:
+    friend struct ShadowMinMaxPyramidTestAccess;
+
+    // Persistent-pyramid identity paired with a view's last executed reduction.
+    struct CacheKey
+    {
+        Rendering::TextureHandle SourcePhysical;
+        Rendering::TextureHandle PyramidPhysical;
+        uint32_t BaseExtent = 0;
+        uint32_t Levels = 0;
+        uint32_t Layers = 0;
+    };
+
+    // Reduce every layer unless the previous frame completed a chain with the same key.
+    // For a matching chain, reduce only the layers whose depth changed.
+    static uint32_t ReductionMask(CascadeUpdates updates, bool needsFreshInit,
+                                  const CacheKey& previous, const CacheKey& current,
+                                  uint32_t completedLevels);
+
     void LoadShader(IDevice* device);
 
-    // One dispatch: reduce all `layers` into mip `level` of `pyramid`.
+    // One dispatch reduces the same selected layers at every level.
     // Level 0 reads `cascadeDepth`, later levels read `pyramid` at level - 1.
     void DeclareLevelPass(Rendering::RenderGraph::RGFrame& frame,
                           Rendering::RenderGraph::RGTexture cascadeDepth,
                           Rendering::RenderGraph::RGTexture pyramid, const char* passName,
-                          uint32_t layers, uint32_t level, uint32_t dstWidth, uint32_t dstHeight);
+                          PushConstants pc, uint32_t level, uint32_t dstWidth, uint32_t dstHeight,
+                          std::shared_ptr<std::atomic<uint64_t>> completion,
+                          uint64_t rebuildGeneration);
 
     bool m_LoadAttempted = false;
     ComputePipelineId m_PipelineId{};
@@ -171,6 +208,10 @@ class ShadowMinMaxPyramid
     {
         Rendering::RenderGraph::RGFrameStamp Stamp;
         FrameState State;
+        CacheKey CachedKey;
+        // Single per-view atomic packing (RebuildGeneration << 16) | completedLevels.
+        std::shared_ptr<std::atomic<uint64_t>> Completion;
+        uint64_t RebuildGeneration = 0;
         std::string PoolName;
         std::vector<std::string> LevelPassNames;
     };

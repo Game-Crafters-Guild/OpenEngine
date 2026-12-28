@@ -289,21 +289,21 @@ async function runCase({ label, createCommand, sculpt, sidecarExt }) {
 
     // Scene-load failure is silent on this engine — read the log back rather than trusting
     // the state field alone. Only genuine load failures count: a bare test project also
-    // logs "degraded reference" warnings for the default scene's material/mesh refs, which
+    // logs missing-asset warnings for the default scene's material/mesh refs, which
     // say nothing about whether the terrain loaded, so those are reported, not failed on.
-    let loadErrors = [], degraded = [];
+    let loadErrors = [], missing = [];
     try {
-        const lines = await logLines('scene|degraded reference');
+        const lines = await logLines('scene');
         loadErrors = lines.filter(l => /scene/i.test(l)
             && /(failed to load|parse error|unknown component|could not open|load failed)/i.test(l));
-        degraded = lines.filter(l => /degraded reference/i.test(l));
+        missing = lines.filter(l => /the asset .* is missing/i.test(l));
     } catch (e) {
         check(`${label}: the log is readable at all`, false, e.message);
     }
     check(`${label}: no scene-load errors in the log`, loadErrors.length === 0,
           loadErrors.slice(0, 3).join(' | ') || 'clean');
-    if (degraded.length)
-        log(`  [note] ${degraded.length} degraded asset reference(s) — expected in a bare test ` +
+    if (missing.length)
+        log(`  [note] ${missing.length} missing asset(s) — expected in a bare test ` +
             `project with no imported assets; unrelated to the terrain`);
 
     step(`${label}: verify after reload`);

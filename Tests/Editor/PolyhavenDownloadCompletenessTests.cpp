@@ -1,6 +1,7 @@
 #include "Assets/Polyhaven/PolyhavenService.h"
 
 #include "TestTempDir.h"
+#include "Types/PathUtils.h"
 
 #include <gtest/gtest.h>
 
@@ -72,6 +73,21 @@ TEST_F(PolyhavenDownloadCompletenessTests, PartialGltfIsNotMovedIntoProject)
     EXPECT_TRUE(PolyhavenService::MoveDownloadToProject(gltf, cacheDir, projectDir).empty());
     EXPECT_TRUE(std::filesystem::exists(gltf));
     EXPECT_FALSE(std::filesystem::exists(projectDir / "jacaranda_tree.gltf"));
+}
+
+// A double-click in the Assets panel asks whether the item is a Poly Haven category. A folder whose name holds Hebrew
+// letters and a CJK letter, which no single-byte Windows code page holds together, is no category and does not throw.
+TEST(PolyhavenVirtualPath, AFolderOutsideTheCodePageIsNoCategory)
+{
+    std::string type;
+    std::string category;
+    // The folder: four Hebrew letters and a CJK letter.
+    const std::filesystem::path folder =
+        std::filesystem::path("Assets") / PathFromUtf8("\xD7\x90\xD7\x91\xD7\x92\xD7\x93\xE4\xB8\xAD");
+    EXPECT_FALSE(PolyhavenService::ParseVirtualPath(folder, type, category));
+    ASSERT_TRUE(PolyhavenService::ParseVirtualPath("polyhaven://hdris/outdoor", type, category));
+    EXPECT_EQ(type, "hdris");
+    EXPECT_EQ(category, "outdoor");
 }
 
 } // namespace

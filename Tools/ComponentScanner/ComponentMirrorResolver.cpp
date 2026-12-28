@@ -211,6 +211,8 @@ class Resolver
     {
         for (ScopedEnumDecl& scoped : EnumScanner::ScanScoped(stripped))
         {
+            if (scoped.Decl.Members.empty())
+                continue;
             EnumEntry entry;
             entry.CppName = std::move(scoped.CppName);
             entry.Scope = std::move(scoped.Scope);

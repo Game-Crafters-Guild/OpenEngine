@@ -43,7 +43,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <span>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -109,6 +111,54 @@ TEST(QueryAllocationTests, FreshConstructionAllocatesNothingOnceWarm)
         << (static_cast<double>(allocations) / kMeasuredConstructions)
         << "/construction). Building the read, write or required signature per construction,"
            " or copying the matching archetypes into a buffer of the query's own, will do this.";
+}
+
+TEST(QueryAllocationTests, BatchedReadsMatchScalarReadsAcrossChunksWithoutStampsOrAllocations)
+{
+    World world(nullptr);
+    const auto rows = world.CreateBatchHandle(1024, Position{}, Velocity{});
+    ASSERT_EQ(rows.size(), 1024u);
+    const auto first = rows.front();
+    const auto last = rows.back();
+    const auto positionType = GetComponentTypeId<Position>();
+    ASSERT_NE(world.GetEntityColumnVersion(first, positionType), world.GetEntityColumnVersion(last, positionType));
+
+    const auto velocityOnly = world.CreateHandle(Velocity{});
+    const auto stale = world.CreateHandle(Velocity{});
+    world.DestroyEntityImmediate(stale);
+    const auto positionOnly = world.CreateHandle(Position{});
+    ASSERT_EQ(stale.Index, positionOnly.Index);
+    ASSERT_NE(stale.Version, positionOnly.Version);
+
+    // Reverse and duplicate rows, alternate chunks, and change archetypes at the same chunk index.
+    const std::array handles{rows[2], first, rows[2], EntityHandle{}, rows[1], last, last, first, last,
+                             velocityOnly, positionOnly, stale, positionOnly, velocityOnly};
+    using Read = std::tuple<const Velocity*, const Position*, const Velocity*>;
+    std::array<Read, handles.size()> results{};
+    const std::span<const EntityHandle> input = handles;
+    const std::span<Read> output = results;
+    world.GetComponentsBatch<Velocity, Position, Velocity>(input.first(0), output.first(0));
+    world.GetComponentsBatch<Velocity, Position, Velocity>(input.first(1), output.first(1));
+    ASSERT_EQ(results.front(), Read(world.GetComponent<Velocity>(rows[2]), world.GetComponent<Position>(rows[2]),
+                                    world.GetComponent<Velocity>(rows[2])));
+    results.fill(results.front()); // A missing column must overwrite a previous result.
+
+    const uint64 version = world.GetGlobalSystemVersion();
+    const uint64 stamps = world.GetColumnStampCount();
+    std::size_t allocations = 0;
+    {
+        const Memory::AllocationCountScope probe(Memory::CountWindow::ThisThread);
+        world.GetComponentsBatch<Velocity, Position, Velocity>(input, output);
+        allocations = probe.Count();
+    }
+    EXPECT_EQ(allocations, 0u);
+    EXPECT_EQ(world.GetGlobalSystemVersion(), version);
+    EXPECT_EQ(world.GetColumnStampCount(), stamps);
+    for (std::size_t i = 0; i < handles.size(); ++i)
+    {
+        const auto* velocity = world.GetComponent<Velocity>(handles[i]);
+        EXPECT_EQ(results[i], Read(velocity, world.GetComponent<Position>(handles[i]), velocity)) << i;
+    }
 }
 
 // A retained query — the shape GameUIHost's DocQueryCache uses — allocates nothing while

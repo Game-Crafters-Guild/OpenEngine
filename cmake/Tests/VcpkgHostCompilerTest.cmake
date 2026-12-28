@@ -2,15 +2,13 @@
 #   cmake -DSCRIPT=<module> -DWORK=<scratch dir> -P <this file>
 # vcpkg finds its compiler the way any CMake project does: by detecting one in
 # the environment it inherits. A scratch project holds the pair through the
-# module and then starts two child projects that detect a C and a C++ compiler
-# the way vcpkg's detect_compiler does: one inherits the configure's
-# environment, as the vcpkg toolchain's manifest install at project() does; the
-# other is started with the module's environment arguments from a process
-# whose environment carries a cross compiler, as the vcpkg run after project()
-# is. Each child reports what it found.
+# module and then starts a child project that detects a C and a C++ compiler
+# the way vcpkg's detect_compiler does. The child inherits the configure's
+# environment, as the vcpkg toolchain's manifest install at project() does, and
+# reports what it found.
 #
 # Covered: a re-configure with another c++ first on PATH (what xcodebuild does
-# to a configure it re-runs) hands both children the compilers the first
+# to a configure it re-runs) hands the child the compilers the first
 # configure resolved; and a CXX exported at the first configure is the one
 # held afterwards, also when a re-configure no longer exports it.
 if(NOT DEFINED SCRIPT OR NOT DEFINED WORK)
@@ -41,7 +39,6 @@ function(make_wrapper_toolchain dir)
 endfunction()
 make_wrapper_toolchain("${WORK}/xcode-toolchain")
 make_wrapper_toolchain("${WORK}/exported")
-make_wrapper_toolchain("${WORK}/cross")
 
 file(WRITE "${WORK}/detect/CMakeLists.txt" "
 cmake_minimum_required(VERSION 3.25)
@@ -54,26 +51,16 @@ cmake_minimum_required(VERSION 3.25)
 include(\"${SCRIPT}\")
 ge_vcpkg_hold_host_compilers()
 project(VcpkgHostCompilerTest NONE)
-foreach(child IN ITEMS inherited explicit)
-    file(REMOVE_RECURSE \"\${CMAKE_BINARY_DIR}/\${child}\")
-endforeach()
+file(REMOVE_RECURSE \"\${CMAKE_BINARY_DIR}/inherited\")
 execute_process(
     COMMAND \${CMAKE_COMMAND} -G \"Unix Makefiles\" -S \"${WORK}/detect\" -B \"\${CMAKE_BINARY_DIR}/inherited\"
             \"-DOUT=\${CMAKE_BINARY_DIR}/inherited.txt\"
     OUTPUT_QUIET COMMAND_ERROR_IS_FATAL ANY)
-set(ENV{CC} \"${WORK}/cross/cc\")
-set(ENV{CXX} \"${WORK}/cross/c++\")
-ge_vcpkg_host_compiler_env(environment)
-execute_process(
-    COMMAND \${CMAKE_COMMAND} -E env \${environment}
-            \${CMAKE_COMMAND} -G \"Unix Makefiles\" -S \"${WORK}/detect\" -B \"\${CMAKE_BINARY_DIR}/explicit\"
-            \"-DOUT=\${CMAKE_BINARY_DIR}/explicit.txt\"
-    OUTPUT_QUIET COMMAND_ERROR_IS_FATAL ANY)
 ")
 
 # configure(<build dir> <env arguments...>) — configures the holder project in
-# ${build} under `cmake -E env <env arguments>`, and reports what each child
-# detected as "<cc>;<c++>" in inherited and explicit.
+# ${build} under `cmake -E env <env arguments>`, and reports what the child
+# detected as "<cc>;<c++>" in inherited.
 function(configure build)
     execute_process(
         COMMAND ${CMAKE_COMMAND} -E env --unset=CC --unset=CXX ${ARGN}
@@ -84,8 +71,6 @@ function(configure build)
     endif()
     file(READ "${build}/inherited.txt" found)
     set(inherited "${found}" PARENT_SCOPE)
-    file(READ "${build}/explicit.txt" found)
-    set(explicit "${found}" PARENT_SCOPE)
 endfunction()
 
 function(expect case found expected)
@@ -98,20 +83,17 @@ set(xcodePath "PATH=${WORK}/xcode-toolchain:$ENV{PATH}")
 
 configure("${WORK}/from-shell")
 set(shellPair "${inherited}")
-if(shellPair MATCHES "xcode-toolchain|cross")
+if(shellPair MATCHES "xcode-toolchain")
     message(FATAL_ERROR "the first configure detected a scratch compiler: ${shellPair}")
 endif()
-expect("first configure, the run after project()" "${explicit}" "${shellPair}")
 
 configure("${WORK}/from-shell" "${xcodePath}")
-expect("re-configure with another c++ first on PATH, the toolchain's install" "${inherited}" "${shellPair}")
-expect("re-configure with another c++ first on PATH, the run after project()" "${explicit}" "${shellPair}")
+expect("re-configure with another c++ first on PATH" "${inherited}" "${shellPair}")
 
 set(exportedPair "${WORK}/exported/cc;${WORK}/exported/c++")
 configure("${WORK}/exported-at-first" "CC=${WORK}/exported/cc" "CXX=${WORK}/exported/c++")
 expect("first configure with CC and CXX exported" "${inherited}" "${exportedPair}")
 configure("${WORK}/exported-at-first" "${xcodePath}")
-expect("re-configure without CC and CXX, the toolchain's install" "${inherited}" "${exportedPair}")
-expect("re-configure without CC and CXX, the run after project()" "${explicit}" "${exportedPair}")
+expect("re-configure without CC and CXX" "${inherited}" "${exportedPair}")
 
 message(STATUS "VcpkgHostCompilerTest: all cases passed")

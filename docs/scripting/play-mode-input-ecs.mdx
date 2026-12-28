@@ -181,7 +181,7 @@ System.Numerics.Matrix4x4 m = transform.ToMatrix4x4(); transform.FromMatrix4x4(m
 write keep every bit, also far from the world origin. The matrix form rounds the position to floats.
 Build a rotation and scale with `Transform.FromTRS`.
 
-Inside a C# system, `ComponentType<Transform>.Set` applies when the system tick ends, after every system has run (see [Structural change fencing](./csharp-ecs-systems-architecture.mdx#structural-change-fencing)). To change the transform in place during the tick, take it as `ref Transform` in the system's `Execute`.
+Inside a C# system, `ComponentType<Transform>.Set` does not apply at once. From `OnUpdate`, it applies when all C# systems of the frame have run. From `OnFixedUpdate` or a `[SimulationSystem]`, it applies at the end of the step, after the character controller and the physics step (see [Structural change fencing](./csharp-ecs-systems-architecture.mdx#structural-change-fencing)). To change the transform at once, take it as `ref Transform` in the system's `Execute`.
 
 ### Custom ECS components from C#
 
@@ -239,7 +239,7 @@ Place your gameplay scripts under the project `Assets/` folder (e.g. `Assets/MyG
   - C# systems (`GameSystem`, `IEntitySystem`) run later in the frame, in the system pass after the engine's systems, with the gameplay delta, as in the Player. They do not run while the editor's Pause is on. Under the game's pause they run with a delta of 0.
 - Exit:
   - C# `[PlayModeExit]` invoked
-  - audio stopped (`StopAllVoices`)
+  - audio stopped (`StopAllVoices`) and the script mute cleared
   - runtime simulation systems disabled
   - world snapshot restored
   - edit-mode undo history restored

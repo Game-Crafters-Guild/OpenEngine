@@ -2,11 +2,13 @@
 // Each test declares what its jobs touch before the pool, so the pool joins its workers before that goes.
 
 #include "JobSystem/CoalescedJobs.h"
+#include "JobSystem/JobChannel.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
 #include <future>
 #include <thread>
 #include <utility>
@@ -305,6 +307,69 @@ TEST(CoalescedJobs, AnAbortedKeyStaysBusyUntilItsJobEnds)
     EXPECT_EQ(next.Built.load(), 1);
     jobs.WaitForRunningJobsForTests();
     EXPECT_EQ(Take(jobs), (Delivered{{kKey, 2}}));
+}
+
+// A job that waits on a process belongs on a channel: its blocking threads, not the pool's workers, run it.
+TEST(CoalescedJobs, AJobOfAChannelTakesNoWorkerOfThePool)
+{
+    Gate gate;
+    std::promise<void> started;
+    std::promise<void> workerRan;
+    JobSystem::WorkStealingThreadPool pool(1);
+    JobSystem::JobChannel channel(pool, {.Name = "CoalescedJobsTests", .MaxRunning = 1});
+    JobSystem::CoalescedJobs<int, int, JobSystem::JobChannel> jobs;
+    jobs.Request(channel, kKey, [&] {
+        return JobSystem::Function<int(const std::atomic<bool>&)>([&](const std::atomic<bool>&) {
+            started.set_value();
+            gate.Wait();
+            return 1;
+        });
+    });
+    started.get_future().wait();
+    pool.EnqueueWork([&workerRan] { workerRan.set_value(); });
+    workerRan.get_future().wait();
+    gate.Open();
+    jobs.WaitForRunningJobsForTests();
+    Delivered delivered;
+    jobs.TakeFinished([&delivered](const int& key, int&& value) { delivered.emplace_back(key, value); });
+    EXPECT_EQ(delivered, (Delivered{{kKey, 1}}));
+}
+
+TEST(CoalescedJobs, AbortAllAndWaitReturnsAfterTheRunningJobAndFreesTheKeys)
+{
+    Gate gate;
+    std::promise<void> started, sawAbort, returned;
+    Probe waiting, after;
+    JobSystem::WorkStealingThreadPool pool(1);
+    Jobs jobs;
+    jobs.Request(pool, kKey, [&] {
+        return Jobs::Job([&](const std::atomic<bool>& abort) {
+            started.set_value();
+            while (!abort.load()) std::this_thread::yield();
+            sawAbort.set_value();
+            gate.Wait();
+            return 1;
+        });
+    });
+    started.get_future().wait();
+    jobs.Request(pool, kKey, MakeJob(waiting, 2));
+    // The gate opens only after the call had time to return too early.
+    std::future<bool> returnedEarly = std::async(std::launch::async, [&] {
+        sawAbort.get_future().wait();
+        const bool early = returned.get_future().wait_for(std::chrono::milliseconds(100)) == std::future_status::ready;
+        gate.Open();
+        return early;
+    });
+    jobs.AbortAllAndWait();
+    returned.set_value();
+
+    EXPECT_FALSE(returnedEarly.get()) << "the job still read what its owner is about to destroy";
+    EXPECT_EQ(Take(jobs), Delivered{});
+    EXPECT_EQ(waiting.Built.load(), 0);
+    jobs.Request(pool, kKey, MakeJob(after, 3));
+    EXPECT_EQ(after.Built.load(), 1) << "the key stayed busy";
+    jobs.WaitForRunningJobsForTests();
+    EXPECT_EQ(Take(jobs), (Delivered{{kKey, 3}}));
 }
 
 // A waiting request starts at StartWaitingRequests, once its key's job ended and was taken. A request made after

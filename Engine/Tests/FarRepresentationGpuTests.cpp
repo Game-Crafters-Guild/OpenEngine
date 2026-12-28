@@ -4,6 +4,7 @@
 
 #include "FarRepresentationGpuTestFixture.h"
 
+#include "Engine/Rendering/DirectionalShadowProjectSettings.h"
 #include "Engine/Rendering/FarRepresentation/FarMatchRun.h"
 
 namespace GameEngine::Engine::Renderer
@@ -375,6 +376,8 @@ TEST_F(FarRepresentationGpu, ASlotThatNamesNoTextureIsFound)
     EXPECT_EQ(m_Services->Textures().FindMissingTextureSlot(document), "") << "a registered texture is not missing";
     document.textures["albedoMap"] = GUID::Generate().ToString();
     EXPECT_EQ(m_Services->Textures().FindMissingTextureSlot(document), "albedoMap");
+    document.textures["albedoMap"] = "Textures/lost.png";
+    EXPECT_EQ(m_Services->Textures().FindMissingTextureSlot(document), "albedoMap") << "a path that found no texture";
 }
 
 TEST_F(FarRepresentationGpu, ATextureStillBindingHoldsTheBakeUntilItIsBound)
@@ -821,6 +824,15 @@ FarFormMaps ZeroMaps(const FarFormLayout& layout, uint32 atlasSide)
     return maps;
 }
 
+// Puts a zero level of twice the side of `map`'s top level above it, as an upload keeps map 0 one level finer.
+void AddFinerTopLevel(Vector<Vector<uint8>>& map, uint32 atlasSide)
+{
+    constexpr std::size_t kWideBlockBytes = 16u;
+    const uint32 blocksPerSide = (2u * atlasSide + 3u) / 4u;
+    map.insert(map.begin(), Vector<uint8>(static_cast<std::size_t>(blocksPerSide) * blocksPerSide * kWideBlockBytes,
+                                          uint8(0)));
+}
+
 FarFormLayout SmallLayout()
 {
     FarFormLayout layout;
@@ -1026,6 +1038,30 @@ TEST_F(FarRepresentationGpu, AMapOfAnotherExtentKeepsTheFarMaterialFromRegisteri
               nullptr);
 }
 
+// Only map 0 can hold one level more than the layout, of frames twice as large: such a map 0 registers, and a map 1
+// with one level more is refused at bind time with the count of its levels.
+TEST_F(FarRepresentationGpu, OnlyMapZeroMayHoldOneLevelMoreThanTheLayout)
+{
+    const FarFormLayout layout = SmallLayout();
+    const uint32 atlasSide = layout.FrameCount * layout.FrameSize;
+    std::string error;
+    FarFormMaps finerMap0 = ZeroMaps(layout, atlasSide);
+    AddFinerTopLevel(finerMap0.Map0, atlasSide);
+    const std::unique_ptr<FarFormMaterial> registered =
+        FarFormMaterial::Create(*m_Services, m_Model, 7u, FarFormMaterialUse::Check, layout, finerMap0, error);
+    EXPECT_NE(registered, nullptr) << "a map 0 one level finer did not register: " << error;
+
+    error.clear();
+    FarFormMaps finerMap1 = ZeroMaps(layout, atlasSide);
+    AddFinerTopLevel(finerMap1.Map1, atlasSide);
+    const std::unique_ptr<FarFormMaterial> refused =
+        FarFormMaterial::Create(*m_Services, m_Model, 8u, FarFormMaterialUse::Check, layout, finerMap1, error);
+    EXPECT_EQ(refused, nullptr) << "a map 1 one level finer registered";
+    EXPECT_NE(error.find("map 1 holds"), std::string::npos) << error;
+    EXPECT_EQ(m_Services->Materials().Registry().Find(FarFormMaterial::DeriveGuid(m_Model, 8u, FarFormMaterialUse::Check)),
+              nullptr);
+}
+
 // Release unregisters the far material, then discards its maps: once the texture service drains, no slot of
 // the bindless set holds either map.
 TEST_F(FarRepresentationGpu, AReleasedFarMaterialLeavesNoSlotOfItsMaps)
@@ -1067,14 +1103,29 @@ uint64 ResidentFarFormMapBytes()
     return bytes;
 }
 
-// The GPU bytes of the maps of a NamedFarForm, which has no map 3, whose levels have frames of `frameSize` texels.
-uint64 NamedFarFormMapBytes(uint32 frameSize)
+// A NamedFarForm's file: 2 x 2 frames of 128 texels.
+constexpr uint32 kNamedFarFormFrameCount = 2u;
+constexpr uint32 kNamedFarFormFrameSize = 128u;
+
+// The bytes of a 16-byte-per-block chain (BC7 or BC5) of NamedFarForm frames of `frameSize` texels, every level.
+uint64 NamedFarFormChainBytes(uint32 frameSize)
 {
     FarFormLayout layout;
-    layout.FrameCount = 2;
+    layout.FrameCount = kNamedFarFormFrameCount;
     layout.FrameSize = frameSize;
     layout.MipCount = FarFormMipCount(frameSize);
-    return FarFormMapBytes(layout, false);
+    uint64 bytes = 0;
+    for (uint32 level = 0; level < layout.MipCount; ++level)
+        bytes += FarFormAtlasLevelBytes(layout, level);
+    return bytes;
+}
+
+// The GPU bytes of the maps of a NamedFarForm, which has no map 3, uploaded with frames of `frameSize` texels: maps 1
+// and 2 at that size, map 0 one level finer up to the baked size (FarFormMap0FrameSize).
+uint64 NamedFarFormMapBytes(uint32 frameSize)
+{
+    return NamedFarFormChainBytes(FarFormMap0FrameSize(kNamedFarFormFrameSize, frameSize)) +
+           2u * NamedFarFormChainBytes(frameSize);
 }
 
 // A far form that an admitted placement of world 1 names, with its file located, and the far form feature that
@@ -1095,8 +1146,8 @@ struct NamedFarForm
         FarFormFile far;
         far.Model = model;
         far.Combination = Combination;
-        far.Layout.FrameCount = 2;
-        far.Layout.FrameSize = 128;
+        far.Layout.FrameCount = kNamedFarFormFrameCount;
+        far.Layout.FrameSize = kNamedFarFormFrameSize;
         far.Layout.MipCount = FarFormMipCount(far.Layout.FrameSize);
         far.Layout.SphereCenter = sphereCenter;
         far.Layout.SphereRadius = sphereRadius;
@@ -2167,12 +2218,12 @@ LitFarQuad FarRepresentationGpu::RenderLitFarQuad()
     const uint32 casterMaterialIndex = caster->GetGpuSceneMaterialIndex();
     const uint32 casterFlags = ComputeInstanceFlags(
         Components::ShadowCasting::On, true, true, m_Services->Materials().GetMaterialDepthClass(casterMaterialIndex),
-        false, false, false, false, world);
+        false, false, false, false, false, false, world);
     const Mathematics::Matrix4x4 casterMatrix = Mathematics::MakeTranslation(casterCenter);
     GPUInstance casterInstance;
     BuildGpuInstancePayload(casterInstance, casterMatrix, casterMatrix, true, Mathematics::Vector3(0.0f, 0.0f, 0.0f),
-                            kLitQuadCasterRadius, casterEntry->gpuMeshIndex, casterMaterialIndex, casterFlags, 0.0f, 0u,
-                            0u, 0, 0, 0, Rendering::RenderLayerMask::Default());
+                            kLitQuadCasterRadius, casterEntry->gpuMeshIndex, casterMaterialIndex, casterFlags, 0.0f, 0.0f,
+                            0u, 0u, 0, 0, 0, Rendering::RenderLayerMask::Default());
     const uint32 casterSlot = m_Services->GetGPUScene()->AddInstance(casterInstance);
 
     namespace Pipeline = ::GameEngine::Engine::Renderer::Pipeline;
@@ -2263,28 +2314,25 @@ LitFarQuad FarRepresentationGpu::RenderLitFarQuad()
 namespace
 {
 
-// The far frame's pipeline: the cascades up to `maxShadowDistance` at `shadowResolution` texels (0: the pass's own),
-// the camera prepass, its depth copy, the world pass and, with `taa`, the temporal resolve, whose output is then the
-// frame's.
-std::string FarFramePipeline(bool taa, float maxShadowDistance, uint32 shadowResolution)
+// The far frame's pipeline: the cascades up to `maxShadowDistance`, the camera prepass, its depth copy, the world pass
+// and, with `taa`, the temporal resolve, whose output is then the frame's.
+std::string FarFramePipeline(bool taa, float maxShadowDistance)
 {
     constexpr const char* kTemporalResolve =
         R"json(,
     { "id": "TAA", "type": "TemporalAA", "input": "View.Color", "output": "HDRTemporalAA" })json";
-    const std::string resolution =
-        shadowResolution != 0u ? std::format(R"json(, "resolution": {})json", shadowResolution) : std::string{};
     return std::format(R"json({{
   "schemaVersion": 2, "pipelineName": "{}",
   "passes": [
     {{ "id": "ViewParams", "type": "ViewParamsUpload" }},
-    {{ "id": "CSM", "type": "ShadowMap", "buffer": "ShadowData", "maxShadowDistance": {}{} }},
+    {{ "id": "CSM", "type": "ShadowMap", "buffer": "ShadowData", "maxShadowDistance": {} }},
     {{ "id": "Prepass", "type": "DepthPrepass", "clearDepthValue": 0.0 }},
     {{ "id": "DepthResolve", "type": "DepthResolve" }},
     {{ "id": "World", "type": "WorldRender", "keywords": ["ForwardPlus", "Instanced", "Shadows", "IBL"] }}{}
   ],
   "outputs": {{ "FinalColor": "{}" }}
 }})json",
-                       taa ? "FarFrame" : "FarFrameNoTaa", maxShadowDistance, resolution,
+                       taa ? "FarFrame" : "FarFrameNoTaa", maxShadowDistance,
                        taa ? kTemporalResolve : "", taa ? "HDRTemporalAA" : "View.Resolve");
 }
 
@@ -2467,12 +2515,12 @@ FarFrames FarRepresentationGpu::RenderFarFrames(const FarFrameSetup& setup)
     const uint32 casterMaterialIndex = caster->GetGpuSceneMaterialIndex();
     const uint32 casterFlags = ComputeInstanceFlags(
         Components::ShadowCasting::On, true, true, m_Services->Materials().GetMaterialDepthClass(casterMaterialIndex),
-        false, false, false, false, world);
+        false, false, false, false, false, false, world);
     const Mathematics::Matrix4x4 casterMatrix = Mathematics::MakeTranslation(casterCenter);
     GPUInstance casterInstance;
     BuildGpuInstancePayload(casterInstance, casterMatrix, casterMatrix, true, Mathematics::Vector3(0.0f, 0.0f, 0.0f),
-                            kLitQuadCasterRadius, casterEntry->gpuMeshIndex, casterMaterialIndex, casterFlags, 0.0f, 0u,
-                            0u, 0, 0, 0, Rendering::RenderLayerMask::Default());
+                            kLitQuadCasterRadius, casterEntry->gpuMeshIndex, casterMaterialIndex, casterFlags, 0.0f, 0.0f,
+                            0u, 0u, 0, 0, 0, Rendering::RenderLayerMask::Default());
     const uint32 casterSlot = m_Services->GetGPUScene()->AddInstance(casterInstance);
 
     Vector<FarFrameSetup::Shape> shapes = setup.Shapes;
@@ -2520,12 +2568,12 @@ FarFrames FarRepresentationGpu::RenderFarFrames(const FarFrameSetup& setup)
             return {};
         const uint32 materialIndex = row.Material->GetGpuSceneMaterialIndex();
         row.Flags = ComputeInstanceFlags(shape.Casting, true, true,
-                                         m_Services->Materials().GetMaterialDepthClass(materialIndex), false, false,
-                                         false, false, world);
+                                         m_Services->Materials().GetMaterialDepthClass(materialIndex), false, false, false,
+                                         false, false, false, world);
         GPUInstance instance;
         BuildGpuInstancePayload(instance, shape.Matrix, shape.Matrix, true, Mathematics::Vector3(0.0f, 0.0f, 0.0f),
-                                shape.BoundRadius, entry->gpuMeshIndex, materialIndex, row.Flags, 0.0f, 0u, 0u, 0, 0, 0,
-                                Rendering::RenderLayerMask::Default());
+                                shape.BoundRadius, entry->gpuMeshIndex, materialIndex, row.Flags, 0.0f, 0.0f, 0u, 0u, 0, 0,
+                                0, Rendering::RenderLayerMask::Default());
         row.Slot = m_Services->GetGPUScene()->AddInstance(instance);
         shapeRows.push_back(row);
     }
@@ -2535,7 +2583,7 @@ FarFrames FarRepresentationGpu::RenderFarFrames(const FarFrameSetup& setup)
     if (registry == nullptr)
         return {};
     RenderPipelineAsset asset(GUID::Null(), fs::path("far_frame.rendergraph"));
-    const std::string pipelineJson = FarFramePipeline(setup.Taa, setup.MaxShadowDistance, setup.ShadowResolution);
+    const std::string pipelineJson = FarFramePipeline(setup.Taa, setup.MaxShadowDistance);
     const Vector<uint8> pipelineBytes(pipelineJson.begin(), pipelineJson.end());
     EXPECT_TRUE(asset.LoadFromData(pipelineBytes));
     Pipeline::RenderPipelineCompiler compiler;
@@ -2547,7 +2595,7 @@ FarFrames FarRepresentationGpu::RenderFarFrames(const FarFrameSetup& setup)
     sun.type = Components::LightType::Directional;
     sun.castsLight = 1u;
     sun.castsShadows = setup.SunCastsShadows ? 1u : 0u;
-    sun.intensity = 3.0f;
+    sun.intensity = setup.SunIntensity;
     sun.directionWS[0] = setup.SunDirection.x;
     sun.directionWS[1] = setup.SunDirection.y;
     sun.directionWS[2] = setup.SunDirection.z;
@@ -2563,6 +2611,9 @@ FarFrames FarRepresentationGpu::RenderFarFrames(const FarFrameSetup& setup)
     uint32 shown = 0;
     const uint32 frameCount = setup.SettleFrames + setup.KeptFrames;
     ShadowMapRenderFeature& shadowFeature = m_Services->EnsureFeature<ShadowMapRenderFeature>();
+    // Every frame sets the size: the services outlive the frame, and a size that one frame set holds until changed.
+    shadowFeature.SetResolution(setup.ShadowResolution != 0u ? setup.ShadowResolution
+                                                             : Rendering::DirectionalShadowProjectSettings::kDefaultResolution);
     for (int index = 0; index < kLitQuadFrameLimit && shown < frameCount; ++index)
     {
         if (setup.EyeStrafePerFrame.Length() > 0.0f)
@@ -2587,6 +2638,8 @@ FarFrames FarRepresentationGpu::RenderFarFrames(const FarFrameSetup& setup)
         m_Services->BuildWorldBatchKeys();
         m_Services->Materials().FinalizeFrameBuffers();
         m_Services->SubmitLight(world, sun);
+        if (setup.Water)
+            m_Services->SetWorldWaterLight(world, *setup.Water);
         m_Services->WriteViewLightBuffer(viewId);
 
         const RenderGraph::RGTexture color = frame.ImportPersistentTexture(
@@ -3877,4 +3930,216 @@ TEST_F(FarRepresentationGpu, AMatchCheckKeepsRunningForAPartWhenOnlyAnotherMater
     EXPECT_EQ(steps.Step, FarMatchRun::Step::Running)
         << "the check failed its part for another material's failure: " << steps.Failure;
     m_Services->GetMeshGPURegistry().UnregisterSubmesh({card, 0u});
+}
+
+// The composed forward shader filters the sun's light by the water above the surface that it lights: a sphere 20 m under
+// a sea keeps, in each channel, the share of the light that is left after the refracted way down. With its pixel in a
+// box of air that reaches over the surface it keeps all of it.
+TEST_F(FarRepresentationGpu, ASurfaceUnderTheSeaKeepsTheShareOfTheSunThatTheWaterLeaves)
+{
+    constexpr float kDepth = 20.0f;
+    constexpr float kAirOverWater = 1.0f / 1.333f;
+    FarFrameSetup setup;
+    setup.Taa = false;
+    setup.SunCastsShadows = false;
+    setup.SunDirection = Mathematics::Vector3(0.2f, -0.6f, 0.77f).Normalize();
+    setup.CasterCenter = LitQuadSphereCenter() + Mathematics::Vector3(6.0f, 0.0f, -2.0f);
+    const FarFrames dry = RenderFarFrames(setup);
+
+    WaterLight sea{};
+    sea.AttenuationPerMeter = Mathematics::Vector3(0.06f, 0.03f, 0.01f);
+    sea.SurfaceY = setup.CasterCenter->y + kDepth;
+    setup.Water = sea;
+    const FarFrames wet = RenderFarFrames(setup);
+    const Mathematics::Vector3 reach(4.0f, 2.0f * kDepth, 4.0f);
+    sea.DryBoxes[2] = {*setup.CasterCenter - reach, *setup.CasterCenter + reach};
+    setup.Water = sea;
+    const FarFrames inAir = RenderFarFrames(setup);
+    ASSERT_TRUE(dry.Rendered && wet.Rendered && inAir.Rendered) << "the sphere did not draw within the frame limit";
+
+    const Mathematics::Vector4 lit = dry.ColorAt(0u, dry.CasterPixel);
+    const Mathematics::Vector4 filtered = wet.ColorAt(0u, wet.CasterPixel);
+    const Mathematics::Vector4 aired = inAir.ColorAt(0u, inAir.CasterPixel);
+    const float sine = std::sqrt(1.0f - setup.SunDirection.y * setup.SunDirection.y) * kAirOverWater;
+    const float way = kDepth / std::sqrt(1.0f - sine * sine);
+    const std::array<float, 3> attenuation{0.06f, 0.03f, 0.01f};
+    for (int channel = 0; channel < 3; ++channel)
+    {
+        SCOPED_TRACE(::testing::Message() << "channel " << channel);
+        ASSERT_GT(lit[channel], 0.1f) << "the sun lights the sphere";
+        ASSERT_LT(lit[channel], 0.99f) << "the target holds the sphere's light unclipped";
+        // Two levels of the 8-bit target, and the sphere's radius of depth.
+        const float share = std::exp(-attenuation[channel] * way);
+        EXPECT_NEAR(filtered[channel], lit[channel] * share, 2.0f / 255.0f + 0.02f * lit[channel]);
+        EXPECT_NEAR(aired[channel], lit[channel], 1.0f / 255.0f);
+    }
+}
+
+namespace
+{
+
+// The light-through scene: a slab 2 x 2 m and 1 cm deep faces the eye along -Z, and the light reaches its back from
+// +Z, along the view. A box 0.3 m deep stands 0.5 m toward the light from the slab and covers the slab's left half
+// (-X) from the light; the box draws in the shadow maps only.
+constexpr float kSlabSide = 2.0f;
+constexpr float kSlabDepth = 0.01f;
+constexpr float kSlabEyeDistance = 6.0f;
+constexpr float kSlabBlockerGap = 0.5f;
+constexpr float kSlabBlockerDepth = 0.3f;
+// The box's right edge stops this far left of the slab's middle, so that its penumbra stays off the right half.
+constexpr float kSlabBlockerEdge = 0.1f;
+// The box overhangs the slab by this much on its other three sides.
+constexpr float kSlabBlockerOverhang = 0.3f;
+// The read windows: their centers this far left and right of the slab's middle, and their half side in pixels.
+constexpr float kSlabWindowOffset = 0.5f;
+constexpr uint32 kSlabWindowHalf = 4u;
+// The sun is dim enough that the glow does not clip the 8-bit target.
+constexpr float kSlabSunIntensity = 0.5f;
+// The lit sphere stands this far behind the slab (and 2.5 m below it).
+constexpr float kSlabCasterBehind = 3.0f;
+constexpr float kSlabThickness = 0.5f;
+// The smallest glow, in linear red, that the open slab must show for the bounds to mean anything (4 levels of 8 bits).
+constexpr double kSlabMinGlow = 4.0 / 255.0;
+
+MaterialDocument SlabDocument(bool subsurface)
+{
+    MaterialDocument doc = OpaqueShapeDocument();
+    doc.materialName = subsurface ? "LightThroughSlab" : "LightThroughSlabWithoutSubsurface";
+    doc.properties["baseColor"] = std::vector<float>{0.2f, 0.2f, 0.2f, 1.0f};
+    doc.properties["enableSubsurface"] = subsurface;
+    doc.properties["subsurfaceColor"] = std::vector<float>{1.0f, 0.3f, 0.2f};
+    doc.properties["thickness"] = kSlabThickness;
+    return doc;
+}
+
+// The light-through frame: the slab drawn with `slabMaterial` on the cube mesh `cube`, with or without the box.
+FarFrameSetup SlabSetup(MeshGPUHandle cube, const GUID& slabMaterial, bool blocker)
+{
+    const Mathematics::Vector3 center = LitQuadSphereCenter();
+    FarFrameSetup setup;
+    setup.Taa = false;
+    setup.DrawFarRows = false;
+    setup.PartsCast = false;
+    setup.EyeDistance = kSlabEyeDistance;
+    setup.EyeDirection = Mathematics::Vector3(0.0f, 0.0f, -1.0f);
+    setup.SunDirection = Mathematics::Vector3(0.0f, 0.0f, -1.0f);
+    // The lit sphere, which every kept frame shows, stands below the slab and out of the light that reaches it.
+    setup.CasterCenter = center + Mathematics::Vector3(0.0f, -2.5f, kSlabCasterBehind);
+    setup.SunIntensity = kSlabSunIntensity;
+
+    FarFrameSetup::Shape slab;
+    slab.Mesh = cube;
+    slab.Material = slabMaterial;
+    slab.Matrix = Mathematics::MakeTranslation(center) *
+                  Mathematics::MakeScale(Mathematics::Vector3(kSlabSide, kSlabSide, kSlabDepth));
+    setup.Shapes.push_back(slab);
+    if (blocker)
+    {
+        const float left = -0.5f * kSlabSide - kSlabBlockerOverhang;
+        const float right = -kSlabBlockerEdge;
+        FarFrameSetup::Shape box;
+        box.Mesh = cube;
+        box.Casting = Components::ShadowCasting::ShadowsOnly;
+        box.Matrix = Mathematics::MakeTranslation(
+                         center + Mathematics::Vector3(0.5f * (left + right), 0.0f,
+                                                       0.5f * kSlabDepth + kSlabBlockerGap + 0.5f * kSlabBlockerDepth)) *
+                     Mathematics::MakeScale(Mathematics::Vector3(right - left, kSlabSide + 2.0f * kSlabBlockerOverhang,
+                                                                 kSlabBlockerDepth));
+        setup.Shapes.push_back(box);
+    }
+    return setup;
+}
+
+// The mean linear red of the window about the slab's front point `offsetX` right of its middle, in the last kept frame.
+double SlabRed(const FarFrames& frames, float offsetX)
+{
+    const Mathematics::Vector3 center = LitQuadSphereCenter();
+    const Mathematics::Vector3 eye = center + Mathematics::Vector3(0.0f, 0.0f, -kSlabEyeDistance);
+    const auto pixel = LitQuadPixelOf(center + Mathematics::Vector3(offsetX, 0.0f, -0.5f * kSlabDepth), eye);
+    const std::size_t last = frames.Colors.size() - 1u;
+    double sum = 0.0;
+    uint32 count = 0;
+    for (uint32 y = pixel.second - kSlabWindowHalf; y <= pixel.second + kSlabWindowHalf; ++y)
+        for (uint32 x = pixel.first - kSlabWindowHalf; x <= pixel.first + kSlabWindowHalf; ++x)
+        {
+            sum += frames.ColorAt(last, {x, y}).x;
+            ++count;
+        }
+    return sum / count;
+}
+
+} // namespace
+
+// Light through a thin slab with Subsurface on stops at another caster: a box between the sun and the slab's left
+// half takes that half's glow, and the right half keeps its glow. The glow is the red above the same frame with
+// Subsurface off. The sun's back read takes the cascades; spot and point lights are not drawn by this frame.
+TEST_F(FarRepresentationGpu, LightThroughAThinSlabStopsAtAnotherCaster)
+{
+    MeshGPURegistry& meshes = m_Services->GetMeshGPURegistry();
+    const GUID cubeModel = GUID::Generate();
+    const MeshGPUHandle cube = meshes.RegisterSubmesh({cubeModel, 0u}, PrimitiveGenerator::GenerateCube(0.5f));
+    const GUID through = RegisterMaterial(SlabDocument(true));
+    const GUID without = RegisterMaterial(SlabDocument(false));
+    const FarFrames covered = RenderFarFrames(SlabSetup(cube, through, true));
+    const FarFrames open = RenderFarFrames(SlabSetup(cube, through, false));
+    const FarFrames off = RenderFarFrames(SlabSetup(cube, without, true));
+    FarFrameSetup unshadowedSetup = SlabSetup(cube, through, false);
+    unshadowedSetup.SunCastsShadows = false;
+    const FarFrames unshadowed = RenderFarFrames(unshadowedSetup);
+    ASSERT_TRUE(covered.Rendered && open.Rendered && off.Rendered && unshadowed.Rendered)
+        << "the slab did not draw within the frame limit";
+
+    const double offLeft = SlabRed(off, -kSlabWindowOffset);
+    const double offRight = SlabRed(off, kSlabWindowOffset);
+    const double unshadowedLeftGlow = SlabRed(unshadowed, -kSlabWindowOffset) - offLeft;
+    const double openLeftGlow = SlabRed(open, -kSlabWindowOffset) - offLeft;
+    const double openRightGlow = SlabRed(open, kSlabWindowOffset) - offRight;
+    const double coveredLeftGlow = SlabRed(covered, -kSlabWindowOffset) - offLeft;
+    const double coveredRightGlow = SlabRed(covered, kSlabWindowOffset) - offRight;
+    RecordProperty("SunUnshadowedLeftGlow", std::to_string(unshadowedLeftGlow));
+    RecordProperty("SunOpenLeftGlow", std::to_string(openLeftGlow));
+    RecordProperty("SunOpenRightGlow", std::to_string(openRightGlow));
+    RecordProperty("SunCoveredLeftGlow", std::to_string(coveredLeftGlow));
+    RecordProperty("SunCoveredRightGlow", std::to_string(coveredRightGlow));
+    ASSERT_LT(SlabRed(open, kSlabWindowOffset), 0.99) << "the target holds the glow unclipped";
+    ASSERT_GT(openLeftGlow, kSlabMinGlow) << "the open slab lets no light through: its own faces shadow the glow";
+    ASSERT_GT(openRightGlow, kSlabMinGlow) << "the open slab lets no light through: its own faces shadow the glow";
+    // The open slab glows as it does under a sun that casts no shadow: the shadow read where light enters does not
+    // see the slab itself.
+    EXPECT_NEAR(openLeftGlow, unshadowedLeftGlow, 0.05 * unshadowedLeftGlow)
+        << "the open slab's glow is not the light through the slab: its own faces shadow part of it";
+    // Dark is dark: the box's shadow takes the light through, to less than one 8-bit level of the open glow.
+    EXPECT_LT(coveredLeftGlow, openLeftGlow / 255.0)
+        << "the half behind the box glows: the light through does not take the shadow of another caster";
+    // The box takes nothing beside it: the half that it leaves open keeps the open slab's glow.
+    EXPECT_NEAR(coveredRightGlow, openRightGlow, 0.05 * openRightGlow)
+        << "the half that the box leaves open lost glow: the shadow is read outside the box's shadow";
+    meshes.UnregisterSubmesh({cubeModel, 0u});
+}
+
+// A face turned toward the sun lets no light through, also when it casts no shadow: the slab lit from the eye's side
+// and casting nothing shows the same red with Subsurface on and off. Without the rule it keeps the transmission's floor
+// (GE_SSS_AMBIENT), which a slab that casts loses to its own front.
+TEST_F(FarRepresentationGpu, AThinSlabLitOnItsFrontLetsNoLightThrough)
+{
+    constexpr float kFrontSunIntensity = 3.0f;
+    MeshGPURegistry& meshes = m_Services->GetMeshGPURegistry();
+    const GUID cubeModel = GUID::Generate();
+    const MeshGPUHandle cube = meshes.RegisterSubmesh({cubeModel, 0u}, PrimitiveGenerator::GenerateCube(0.5f));
+    const GUID through = RegisterMaterial(SlabDocument(true));
+    const GUID without = RegisterMaterial(SlabDocument(false));
+    FarFrameSetup setup = SlabSetup(cube, through, false);
+    setup.SunDirection = Mathematics::Vector3(0.0f, 0.0f, 1.0f);
+    setup.SunIntensity = kFrontSunIntensity;
+    setup.Shapes[0].Casting = Components::ShadowCasting::Off;
+    const FarFrames lit = RenderFarFrames(setup);
+    setup.Shapes[0].Material = without;
+    const FarFrames off = RenderFarFrames(setup);
+    ASSERT_TRUE(lit.Rendered && off.Rendered) << "the slab did not draw within the frame limit";
+
+    const double glow = SlabRed(lit, kSlabWindowOffset) - SlabRed(off, kSlabWindowOffset);
+    RecordProperty("FrontGlow", std::to_string(glow));
+    ASSERT_LT(SlabRed(lit, kSlabWindowOffset), 0.99) << "the target holds the lit face unclipped";
+    EXPECT_LT(std::abs(glow), kSlabMinGlow) << "the face toward the sun glows with light through it";
+    meshes.UnregisterSubmesh({cubeModel, 0u});
 }

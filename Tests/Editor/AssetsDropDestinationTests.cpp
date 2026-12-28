@@ -3,6 +3,7 @@
 #include "Assets/AssetsDropDestination.h"
 #include "Editor/DragDropPayloads.h"
 
+#include "../TestLinks.h"
 #include "../TestTempDir.h"
 
 #include <filesystem>
@@ -16,6 +17,8 @@ using GameEngine::Editor::AssetsDropDestination;
 using GameEngine::Editor::AssetsTreeDropRow;
 using GameEngine::Editor::CanPlaceAssetPathsIn;
 using GameEngine::Editor::FolderTreeDropDestination;
+using GameEngine::Editor::LinksInDrop;
+using GameEngine::FileSystem::ExistingFiles;
 using GameEngine::TestUtils::MakeUniqueTempDirectory;
 
 namespace
@@ -97,4 +100,21 @@ TEST_F(AssetsDropDestinationTest, TheRefusalOfAFolderOntoItselfOrOfAFolderCopyIs
     const auto folderCopy = CanPlaceAssetPathsIn(DragOf(m_Assets / "Props"), m_Assets / "Scenes", /*copy=*/true);
     EXPECT_FALSE(folderCopy.Allowed);
     EXPECT_EQ(folderCopy.Reason, "A folder can be moved but not copied.");
+}
+
+// A copy takes what the link points at, so an edit of the copy does not reach the original. A move takes the link.
+TEST_F(AssetsDropDestinationTest, ACopyFollowsALinkAndAMoveKeepsIt)
+{
+    const std::filesystem::path link = m_Assets / "Link";
+    std::ofstream(m_Assets / "Props" / "Rock.png") << "png";
+    ASSERT_TRUE(GameEngine::TestUtils::MakeFolderLink(link, m_Assets / "Props"));
+
+    ASSERT_TRUE(GameEngine::FileSystem::CopyTree(link, m_Assets / "Copied", ExistingFiles::Replace,
+                                                 LinksInDrop(/*copy=*/true)));
+    EXPECT_FALSE(GameEngine::FileSystem::IsLink(m_Assets / "Copied"));
+    EXPECT_TRUE(std::filesystem::exists(m_Assets / "Copied" / "Rock.png"));
+
+    ASSERT_TRUE(GameEngine::FileSystem::CopyTree(link, m_Assets / "Moved", ExistingFiles::Replace,
+                                                 LinksInDrop(/*copy=*/false)));
+    EXPECT_EQ(GameEngine::TestUtils::LinkTargetOf(m_Assets / "Moved"), m_Assets / "Props");
 }

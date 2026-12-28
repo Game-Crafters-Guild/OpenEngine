@@ -29,6 +29,7 @@
 #include "Logger/Logger.h"
 #include "Logger/CallbackSink.h"
 #include "TestTempDir.h"
+#include "Types/PathUtils.h"
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -183,6 +184,13 @@ TEST(ScriptsProjectGeneration, GeneratedProjectAnchorsPathsAndGuardsEngineBinDir
     EXPECT_NE(content.find("<AllowUnsafeBlocks>true</AllowUnsafeBlocks>"), std::string::npos) << content;
     EXPECT_NE(content.find("<ImplicitUsings>enable</ImplicitUsings>"), std::string::npos) << content;
     EXPECT_NE(content.find("<Nullable>enable</Nullable>"), std::string::npos) << content;
+
+    // A source generator that threw or did not load fails the build, as it fails the live compile. In the targets,
+    // which the csproj imports last: a WarningsAsErrors of the user's own cannot replace it.
+    const std::string targets = ReadFileText(workspaceRoot / "GameEngine.Scripts.Engine.targets");
+    EXPECT_NE(targets.find("<WarningsAsErrors>$(WarningsAsErrors);CS8032;CS8034;CS8784;CS8785</WarningsAsErrors>"),
+              std::string::npos)
+        << targets;
 
     mgr.Shutdown();
 }
@@ -632,4 +640,53 @@ TEST(ScriptsProjectGeneration, DeletedProjectIsCreatedAgainWithNotice)
     EXPECT_TRUE(warnings.AnyContains("was missing and is created again"));
 
     mgr.Shutdown();
+}
+
+namespace
+{
+// The project folder's name holds a Greek and a Hebrew letter, which no ANSI code page holds together.
+std::filesystem::path FolderWithLettersOutsideTheCodePage(const std::filesystem::path& parent)
+{
+    return parent / PathFromUtf8("\xCE\xA9\xD7\x90");
+}
+} // namespace
+
+// The scripts of a project in such a folder start, and the project files are written there.
+TEST(ScriptsProjectGeneration, AWorkspaceWithLettersOutsideTheCodePageGetsItsProject)
+{
+    const TestUtils::ScopedTempDir workspace(TestUtils::MakeUniqueTempDirectory("GE_ScriptsCsprojUtf8"));
+    const std::filesystem::path workspaceRoot = FolderWithLettersOutsideTheCodePage(workspace.Path());
+    std::error_code ec;
+    std::filesystem::create_directories(workspaceRoot / "Assets", ec);
+
+    JobSystem::WorkStealingThreadPool pool(2);
+    ScriptManager manager;
+    ASSERT_TRUE(manager.Initialize(MakeConfig(workspaceRoot), pool));
+
+    EXPECT_TRUE(std::filesystem::exists(workspaceRoot / "GameEngine.Scripts.csproj"));
+    const std::string content = EngineFilesText(workspaceRoot);
+    EXPECT_NE(content.find("<OutputPath>ScriptAssemblies/</OutputPath>"), std::string::npos) << content;
+
+    manager.Shutdown();
+}
+
+// A project switch to such a folder binds its scripts and writes its project files there.
+TEST(ScriptsProjectGeneration, ARebindToAWorkspaceWithLettersOutsideTheCodePageGetsItsProject)
+{
+    const TestUtils::ScopedTempDir workspaceA(TestUtils::MakeUniqueTempDirectory("GE_ScriptsCsprojUtf8A"));
+    const TestUtils::ScopedTempDir workspaceB(TestUtils::MakeUniqueTempDirectory("GE_ScriptsCsprojUtf8B"));
+    const std::filesystem::path workspaceRootB = FolderWithLettersOutsideTheCodePage(workspaceB.Path());
+    std::error_code ec;
+    std::filesystem::create_directories(workspaceA.Path() / "Assets", ec);
+    std::filesystem::create_directories(workspaceRootB / "Assets", ec);
+
+    JobSystem::WorkStealingThreadPool pool(2);
+    ScriptManager manager;
+    ASSERT_TRUE(manager.Initialize(MakeConfig(workspaceA.Path()), pool));
+    ASSERT_TRUE(manager.RebindProjectScripts(MakeConfig(workspaceRootB)));
+
+    EXPECT_TRUE(std::filesystem::exists(workspaceRootB / "GameEngine.Scripts.csproj"));
+    EXPECT_TRUE(std::filesystem::exists(EnginePropsPath(workspaceRootB)));
+
+    manager.Shutdown();
 }

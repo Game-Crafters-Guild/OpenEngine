@@ -84,7 +84,7 @@ public:
     bool Retire(ECS::World& world, Rendering::MeshGPURegistry* registry);
 
     // After a world reset: the chunk handles name entities of a world that no
-    // longer exists, and a version restart makes them alias live entities of
+    // longer exists, and a version restart can make them alias live entities of
     // whatever replaced it, so they are forgotten, never destroyed. The keys
     // are not handle-based and are still released.
     void DropAfterWorldReset(Rendering::MeshGPURegistry* registry);

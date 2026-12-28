@@ -202,10 +202,9 @@ TEST(SplineFillField, TheRegionBoundaryIsTheMinusEdgeDropIso)
     }
 }
 
-// The same ramp WITHOUT the downhill wall: her report's case, reduced. A flat
-// waterline over ground that keeps falling has nothing holding it up, so the
-// region must end on the ground rather than run out to the corridor and hang
-// there in mid-air.
+// The same ramp WITHOUT the downhill wall. A flat waterline over ground that
+// keeps falling has nothing holding it up, so the region must end on the ground
+// rather than run out to the corridor and hang there in mid-air.
 TEST(SplineFillField, AWaterlineOverGroundThatKeepsFallingStopsShortOfTheCorridor)
 {
     TestGround ground(81u, 21u, 0.5f, -20.0f, -5.0f,
@@ -838,9 +837,9 @@ std::vector<SplineStripStation> HairpinRun(float32 waterline)
 // synthetic configuration reproduces that here: sweeps over constant-waterline
 // hairpins (168 configurations) and descending hairpins with sinusoidal and
 // tilted inner banks (1,800+ configurations) found no containment-class pocket.
-// LIMITATION: deleting the seal leaves this whole suite green. The sole red arm
-// for the seal is WaterFillLiftRepro against ComposedIsland (env-gated, content
-// repo); this test guards the invariant itself, not the seal's presence.
+// LIMITATION: deleting the seal leaves this whole suite green; only the opt-in
+// WaterFillLiftRepro covers the seal. This test guards the invariant itself, not
+// the seal's presence.
 TEST(SplineFillField, WaterThatEnclosesDryGroundBelowItsOwnSurfaceLeavesNoPocket)
 {
     // Inner bank of the hairpin (the strip between the two legs) carries a col

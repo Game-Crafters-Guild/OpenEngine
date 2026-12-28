@@ -236,11 +236,8 @@ struct StringSerializer final : IFieldSerializer
     bool Read(std::string_view t, std::byte* f, const FieldInfo& info, const SceneReadContext&, std::string* e) const override
     {
         std::string s;
-        if (!ParseQuotedString(t, s))
-        {
-            if (e) *e = "expected quoted string";
+        if (!ParseQuotedString(t, s, e))
             return false;
-        }
         const std::size_t cap = info.Size;
         std::memset(f, 0, cap);
         if (cap > 0)
@@ -285,20 +282,17 @@ struct AssetGuidSerializer final : IFieldSerializer
     }
 };
 
-// EntityHandle field (FieldTypeId::EntityHandle, e.g. SkyEnvironment.SunLight): the 4-byte handle <->
+// EntityHandle field (FieldTypeId::EntityHandle, e.g. SkyEnvironment.SunLight): the 8-byte handle <->
 // a quoted stable entity-id string. Save maps the handle to the referenced entity's scene id via
 // ctx.EntityTagById; load resolves the id back to a live handle via ctx.EntityIdMap. An invalid or
 // unresolved handle writes an empty value (the line is omitted) and reads back invalid, so a dangling
 // link simply unlinks rather than failing the load. When the save writes every field
-// (SceneWriteContext::WriteEveryField), an invalid handle writes "", which reads back invalid.
+// (SceneWriteContext::WriteEveryField), such a handle writes "", which reads back invalid.
 struct EntityHandleSerializer final : IFieldSerializer
 {
     std::string Write(const std::byte* f, const FieldInfo&, const SceneWriteContext& ctx) const override
     {
-        const ECS::EntityHandle handle = ReadPod<ECS::EntityHandle>(f);
-        if (!handle.IsValid() && ctx.WriteEveryField)
-            return FormatQuoted({});
-        return FormatEntityReferenceForSave(ctx, handle);
+        return FormatEntityFieldForSave(ctx, ReadPod<ECS::EntityHandle>(f));
     }
     bool Read(std::string_view t, std::byte* f, const FieldInfo&, const SceneReadContext& ctx, std::string* e) const override
     {
@@ -418,7 +412,7 @@ const WorldPositionSerializer      kWorldPosition;
 const EnumNameSerializer           kEnumCodec;
 
 // Flat dispatch table indexed by FieldTypeId — replaces the old hash map + lazy seed + per-call
-// mutex. Mat4 / Bytes have no serializer yet (null -> the field is skipped with a warning). The
+// mutex. Mat4 / Bytes / Text have no serializer (null -> the field is skipped with a warning). The
 // order MUST match the FieldTypeId enum; the static_assert guards the count.
 const IFieldSerializer* const kDefaults[] = {
     nullptr,      // 0  Unknown
@@ -445,8 +439,9 @@ const IFieldSerializer* const kDefaults[] = {
     nullptr,      // 21 Bytes
     &kRenderLayerMask, // 22 RenderLayerMask
     &kWorldPosition, // 23 WorldPosition
+    nullptr,      // 24 Text
 };
-static_assert(sizeof(kDefaults) / sizeof(kDefaults[0]) == static_cast<std::size_t>(FieldTypeId::WorldPosition) + 1,
+static_assert(sizeof(kDefaults) / sizeof(kDefaults[0]) == static_cast<std::size_t>(FieldTypeId::Text) + 1,
               "kDefaults must have exactly one entry per FieldTypeId");
 
 // The codec of one element of the field: the enumerator name codec when the field names its

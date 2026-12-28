@@ -1,6 +1,7 @@
 #include "Assets/Packages/PackagesIndex.h"
 
 #include "FileSystem/SharedFileRead.h"
+#include "Types/PathUtils.h"
 
 #include <fstream>
 #include <sstream>
@@ -25,7 +26,7 @@ bool TryLoadPackagesIndex(const std::filesystem::path& indexFile,
     String text;
     if (!ReadFileTextShared(indexFile, text))
     {
-        outError = "packages.index (" + indexFile.generic_string() + "): cannot open file";
+        outError = "packages.index (" + PathToUtf8(indexFile) + "): cannot open file";
         return false;
     }
 
@@ -34,7 +35,7 @@ bool TryLoadPackagesIndex(const std::filesystem::path& indexFile,
     if (doc.is_discarded() || !doc.is_object() || !doc.contains("packages") ||
         !doc["packages"].is_array())
     {
-        outError = "packages.index (" + indexFile.generic_string() +
+        outError = "packages.index (" + PathToUtf8(indexFile) +
                    "): not a JSON object with a 'packages' array";
         return false;
     }
@@ -44,7 +45,7 @@ bool TryLoadPackagesIndex(const std::filesystem::path& indexFile,
         if (!node.is_object() || !node.contains("name") || !node["name"].is_string() ||
             !node.contains("alias") || !node["alias"].is_string())
         {
-            outError = "packages.index (" + indexFile.generic_string() +
+            outError = "packages.index (" + PathToUtf8(indexFile) +
                        "): every entry needs string 'name' and 'alias' fields";
             return false;
         }
@@ -59,7 +60,7 @@ bool TryLoadPackagesIndex(const std::filesystem::path& indexFile,
         {
             if (!node["nativeModules"].is_array())
             {
-                outError = "packages.index (" + indexFile.generic_string() +
+                outError = "packages.index (" + PathToUtf8(indexFile) +
                            "): 'nativeModules' must be an array of strings";
                 return false;
             }
@@ -67,7 +68,7 @@ bool TryLoadPackagesIndex(const std::filesystem::path& indexFile,
             {
                 if (!mod.is_string())
                 {
-                    outError = "packages.index (" + indexFile.generic_string() +
+                    outError = "packages.index (" + PathToUtf8(indexFile) +
                                "): 'nativeModules' must be an array of strings";
                     return false;
                 }

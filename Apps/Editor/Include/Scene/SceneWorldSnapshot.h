@@ -1,15 +1,16 @@
 #pragma once
 
-#include <cstdint>
-#include <vector>
+#include "Scene/WorldSnapshot.h"
 
 namespace GameEngine::Editor
 {
 /** The world that Play takes at entry and puts back at Stop, with the scene document's mark of changes
- *  outside the history at that time. An empty World is a failed capture. */
+ *  outside the history at that time. A World without bytes is a failed capture. HoldsFileContent: the scene had no change
+ *  against its file, also none that nobody reported. */
 struct SceneWorldSnapshot
 {
-    std::vector<std::uint8_t> World;
+    Scene::WorldSnapshot World;
     bool UntrackedDirty = false;
+    bool HoldsFileContent = false;
 };
 } // namespace GameEngine::Editor

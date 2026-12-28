@@ -53,19 +53,12 @@ static std::string CFStringToUtf8(CFStringRef str)
 
 } // namespace
 
-constexpr GenericFontFamily kGenericFamilies[] = {
-    {"sans-serif", "Helvetica Neue"},
-    {"sansserif", "Helvetica Neue"},
-    {"system-ui", "Helvetica Neue"},
-    {"serif", "Times New Roman"},
-    {"monospace", "Menlo"},
-    {"ui-monospace", "Menlo"},
-};
+constexpr GenericFontFaces kGenericFaces{"Helvetica Neue", "Times New Roman", "Menlo"};
 
 bool TryResolveSystemFontFile(std::string_view family, int weight, SystemFontStyle style, SystemFontFile& out)
 {
     out = {};
-    family = MapGenericFontFamily(family, kGenericFamilies);
+    family = MapGenericFontFamily(family, kGenericFaces);
 
     CFStringRef familyName = MakeCFString(family);
     if (!familyName)

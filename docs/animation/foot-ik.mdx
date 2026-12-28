@@ -28,7 +28,7 @@ void SetFootGround(GameEngine::Animation::FootIKNode& footIK, uint32_t legIndex,
 }
 ```
 
-When the mesh node has a transform of its own (for example, an axis fix on the node that holds the skinned mesh), the renderer draws the skeleton's root space at the entity's pose times the inverse of the skeleton's `MeshRootWorld`. Then the exact ground point is `MeshRootWorld` applied to the same result: `Matrix4x4::FromColumnMajor(skeleton.MeshRootWorld).TransformPoint(...)`, with the `SkeletonData` that the entity's `SkeletonRef` names.
+When the mesh node of an FBX file has a transform of its own (for example, an axis fix on the node that holds the skinned mesh), the renderer draws the skeleton's root space at the entity's pose times the inverse of the skeleton's `MeshRootWorld`. Then the exact ground point is `MeshRootWorld` applied to the same result: `Matrix4x4::FromColumnMajor(skeleton.MeshRootWorld).TransformPoint(...)`, with the `SkeletonData` that the entity's `SkeletonRef` names. In a glTF file the joints place the mesh and `MeshRootWorld` is the identity.
 
 The result is a small value, so the conversion adds no error that grows with the distance from the world origin. At 300 km, a foot that its leg can reach lands within 0.1 mm of the ground, as at the origin. Do not pass the hit's world point as a `Vector3`: the node compares it with root-space foot heights, so the feet go to the wrong height whenever the character is not at the world origin.
 

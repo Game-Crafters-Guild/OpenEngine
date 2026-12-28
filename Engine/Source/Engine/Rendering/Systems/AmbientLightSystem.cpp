@@ -1,9 +1,10 @@
 #include "ECSModules/Rendering/Systems/AmbientLightSystem.h"
 
+#include "Components/OneOfMany.h"
 #include "Components/Rendering/AmbientLight.h"
 #include "Components/Rendering/LightPhotometry.h" // kReferenceWhiteNits (the shared 203-nit anchor)
 #include "ECS/Components.h"
-#include "ECS/Query.h"
+#include "ECS/ECSTemplates.h"
 #include "Engine/Rendering/IEnvironmentSource.h" // complete type for EnsureFeature<ImageBasedLightingFeature>'s make_unique
 #include "Engine/Rendering/ImageBasedLightingFeature.h"
 #include "Engine/Rendering/RenderServices.h"
@@ -16,32 +17,21 @@ namespace GameEngine { namespace Engine::Renderer {
 
 AmbientFloorData AmbientLightSystem::ResolveActiveFloor(ECS::World& world)
 {
-    Components::AmbientLight comp{};
-    bool found = false;
-    int count = 0;
-
-    world.Query<ECS::Read<Components::AmbientLight>>()
-        .Each([&](ECS::EntityHandle /*e*/, const Components::AmbientLight& a) {
-            ++count;
-            if (found)
-                return;
-            comp = a;
-            found = true;
-        });
-
-    if (count > 1)
+    const Components::OneOfMany ambient = Components::FindOneOfMany<Components::AmbientLight>(world);
+    if (ambient.Count() > 1)
     {
         static bool warnedMultiple = false;
         if (!warnedMultiple)
         {
-            LOG_WARNING("Multiple AmbientLight components found ({}). Only the first will be used.", count);
+            LOG_WARNING("{}", Components::OneOfManyWarning(world, ambient, "Ambient Light components are on"));
             warnedMultiple = true;
         }
     }
 
     AmbientFloorData floor{}; // default: off (zero floor) -> byte-identical with no component
-    if (!found)
+    if (!ambient.Entity().IsValid())
         return floor;
+    const Components::AmbientLight& comp = *world.GetComponent<Components::AmbientLight>(ambient.Entity());
 
     // Color x Intensity / kReferenceWhiteNits puts the floor on the SAME scene-linear anchor (203
     // nits) as the physical/gradient sky, the physical-unit lights, and camera auto-exposure. The

@@ -39,13 +39,22 @@ bool TerrainMaterialLibraryParser::ExtractDependencies(const GUID& referrer,
                                                        const AssetMetadata& metadata,
                                                        DepEdgeSink& sink) const
 {
-    const std::string body = ParserExtraction::ReadFileBody(metadata.Path);
-    if (body.empty())
+    // A library that does not parse has edges that nobody knows: the sink gets the parser's error.
+    nlohmann::json doc;
+    try
+    {
+        doc = nlohmann::json::parse(ParserExtraction::ReadFileBody(metadata.Path));
+    }
+    catch (const nlohmann::json::exception& e)
+    {
+        sink.ReportParseError(e.what());
         return true;
-
-    nlohmann::json doc = nlohmann::json::parse(body, nullptr, /*allow_exceptions*/ false);
-    if (doc.is_discarded() || !doc.is_object())
+    }
+    if (!doc.is_object())
+    {
+        sink.ReportParseError("the file holds no JSON object");
         return true;
+    }
     if (!doc.contains("materials") || !doc["materials"].is_array())
         return true;
 

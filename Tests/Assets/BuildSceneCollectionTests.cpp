@@ -6,8 +6,14 @@
 #include "Assets/AssetManager.h"
 #include "Assets/AssetRegistry.h"
 #include "Engine/Build/AssetCollector.h"
+#include "Engine/Build/TexturePackageCook.h"
+#include "EngineLogCapture.h"
+#include "FileSystem/FileOpenRecorder.h"
+#include "FileSystem/FileSystem.h"
+#include "ScopedDeepTempDir.h"
 #include "TestTempDir.h"
 #include "Types/PathUtils.h"
+#include "Types/StringUtils.h"
 
 #include <gtest/gtest.h>
 
@@ -57,6 +63,24 @@ std::string Prefab(const std::string& name, const std::string& texturePath)
            "[entity id=\"root\"]\n"
            "Name.value = \"" + name + "\"\n"
            "MeshRenderer.material = [path=\"" + texturePath + "\"]\n";
+}
+
+// A GUID that no file of a test has.
+constexpr const char* kUnknownTexture = "0badc0de-0000-4000-8000-000000000003";
+
+// A material whose albedo entry names the texture `guid` and the path `texturePath`.
+std::string MaterialWithAlbedo(const std::string& guid, const std::string& texturePath)
+{
+    return R"({"schemaVersion":3,"textures":{"albedoMap":{"guid":")" + guid + R"(","path":")" + texturePath +
+           R"("}}})";
+}
+
+// A scene with one entity whose renderer names the material at `materialPath`.
+std::string SceneWithMaterial(const std::string& name, const std::string& materialPath)
+{
+    return "[scene name=\"" + name + "\" version=1]\n"
+           "[entity id=\"rock\"]\n"
+           "MeshRenderer.material = [path=\"" + materialPath + "\"]\n";
 }
 
 // How many manifest entries stage at `outputPath`.
@@ -288,6 +312,95 @@ TEST_F(BuildSceneCollection, FieldWithAStaleGuidShipsByItsPath)
     EXPECT_NE(manifest.FindByGuid(groundGuid), nullptr) << "the asset the load finds by path did not ship";
 }
 
+// A texture entry of a material whose GUID names no asset: the renderer draws the texture at the entry's path
+// (TextureService::ResolveTextureRefGuid), so the export ships it, the cook binds it, and the log says once that it
+// can be another file.
+TEST_F(BuildSceneCollection, MaterialTextureWithAnUnknownGuidShipsByItsPath)
+{
+    WriteTextFile(m_ProjectAssets / "Textures" / "Moss.png", "PNGDATA");
+    WriteTextFile(m_ProjectAssets / "Materials" / "Moss.material", MaterialWithAlbedo(kUnknownTexture, "Textures/Moss.png"));
+    WriteTextFile(m_ProjectAssets / "Scenes" / "A.scene", SceneWithMaterial("A", "Materials/Moss.material"));
+    WriteTextFile(m_ProjectAssets / "Scenes" / "B.scene", SceneWithMaterial("B", "Materials/Moss.material"));
+    Mount();
+    const GUID mossGuid = GuidOf(m_ProjectAssets / "Textures" / "Moss.png");
+    ASSERT_FALSE(mossGuid.IsNull());
+
+    std::vector<std::string> warnings;
+    AssetManifest manifest;
+    {
+        TestLog::ScopedEngineLogCapture capture(&warnings, Logger::LogLevel::Warning);
+        AssetCollector collector(m_AssetManager);
+        manifest = collector.CollectFromScenes({"Scenes/A.scene", "Scenes/B.scene"});
+        Logger::Log::Flush();
+    }
+    ASSERT_NE(manifest.FindByGuid(mossGuid), nullptr) << "the texture that the renderer finds by its path did not ship";
+    EXPECT_EQ(TestLog::CountLinesContaining(warnings, "Materials/Moss.material uses 'Textures/Moss.png' only because "
+                                                      "this file is at the saved path"),
+              1u)
+        << "one material that two scenes reach";
+    EXPECT_TRUE(manifest.unresolvedDependencies.empty()) << "the export also says that the GUID does not ship";
+    EXPECT_EQ(TestLog::CountLinesContaining(warnings, "Could not find metadata"), 0u);
+
+    // The cook reads the staged copy of each file that ships.
+    const fs::path staged = m_Root.Path() / "staged";
+    for (const AssetManifestEntry& entry : manifest.entries)
+    {
+        fs::create_directories((staged / entry.outputPath).parent_path());
+        fs::copy_file(entry.sourcePath, staged / entry.outputPath, fs::copy_options::overwrite_existing);
+    }
+    warnings.clear();
+    FlatMap<GUID, PackagedTextureBinding> bindings;
+    {
+        TestLog::ScopedEngineLogCapture capture(&warnings, Logger::LogLevel::Warning);
+        bindings = CollectPackagedTextureBindings(staged, manifest, m_AssetManager);
+        Logger::Log::Flush();
+    }
+    EXPECT_NE(bindings.Find(mossGuid), nullptr) << "the cook did not bind the texture";
+    EXPECT_EQ(TestLog::CountLinesContaining(warnings, "Unresolved texture binding"), 0u)
+        << TestLog::FirstLineContaining(warnings, "Unresolved texture binding");
+}
+
+// When the GUID of the entry names an asset again, the renderer takes that one: the next export ships it and not the
+// file at the path, and says nothing about it. A second entry whose GUID names no asset keeps the file read.
+TEST_F(BuildSceneCollection, MaterialTextureShipsByItsGuidOnceTheGuidIsKnownAgain)
+{
+    WriteTextFile(m_ProjectAssets / "Textures" / "Moss.png", "PNGDATA");
+    WriteTextFile(m_ProjectAssets / "Textures" / "Bark.png", "PNGDATA");
+    WriteTextFile(m_ProjectAssets / "Materials" / "Moss.material",
+                  R"({"schemaVersion":3,"textures":{"albedoMap":{"guid":")" + std::string(kUnknownTexture) +
+                      R"(","path":"Textures/Moss.png"},"normalMap":{"guid":"0badc0de-0000-4000-8000-000000000004",)"
+                      R"("path":"Textures/Bark.png"}}})");
+    WriteTextFile(m_ProjectAssets / "Scenes" / "A.scene", SceneWithMaterial("A", "Materials/Moss.material"));
+    Mount();
+    const GUID mossGuid = GuidOf(m_ProjectAssets / "Textures" / "Moss.png");
+    ASSERT_FALSE(mossGuid.IsNull());
+    AssetCollector collector(m_AssetManager);
+    ASSERT_NE(collector.CollectFromScenes({"Scenes/A.scene"}).FindByGuid(mossGuid), nullptr);
+
+    const fs::path fern = m_ProjectAssets / "Textures" / "Fern.png";
+    WriteTextFile(fern, "PNGDATA");
+    AssetMetadata fernRecord{};
+    fernRecord.Guid = GUID(kUnknownTexture);
+    fernRecord.Path = fern;
+    fernRecord.Name = "Fern";
+    fernRecord.Extension = ".png";
+    fernRecord.Type = AssetType::Texture;
+    ASSERT_TRUE(m_AssetManager.GetRegistry().RegisterAssetMetadata(fernRecord));
+
+    std::vector<std::string> warnings;
+    AssetManifest manifest;
+    {
+        TestLog::ScopedEngineLogCapture capture(&warnings, Logger::LogLevel::Warning);
+        manifest = collector.CollectFromScenes({"Scenes/A.scene"});
+        Logger::Log::Flush();
+    }
+    EXPECT_NE(manifest.FindByGuid(fernRecord.Guid), nullptr) << "the texture that the GUID names did not ship";
+    EXPECT_EQ(manifest.FindByGuid(mossGuid), nullptr) << "the file at the path shipped beside the texture of the GUID";
+    EXPECT_NE(manifest.FindByGuid(GuidOf(m_ProjectAssets / "Textures" / "Bark.png")), nullptr);
+    EXPECT_EQ(TestLog::CountLinesContaining(warnings, "only because this file is at the saved path"), 1u)
+        << "one line, for the entry whose GUID still names no asset";
+}
+
 TEST_F(BuildSceneCollection, InstanceOverridesBeforeAnyEntityShip)
 {
     // A scene made only of prefab instances: an override on an instance's root names
@@ -334,6 +447,255 @@ TEST_F(BuildSceneCollection, SheetImportedBesideTheImporterShips)
     const AssetManifestEntry* theme = manifest.FindByGuid(themeGuid);
     ASSERT_NE(theme, nullptr) << "the sheet Menu.css imports did not ship";
     EXPECT_EQ(theme->outputPath.generic_string(), "Assets/UI/Theme.css");
+}
+
+// A sheet names a font by family, not by file, and the game's font resolver picks the face
+// by weight and style from every face of that family. All of them ship; no other face does.
+TEST_F(BuildSceneCollection, EveryFaceOfAFamilyASheetNamesShips)
+{
+    WriteTextFile(m_ProjectAssets / "Fonts" / "GameSans-Regular.ttf", "TTFDATA");
+    WriteTextFile(m_ProjectAssets / "Fonts" / "GameSans-Bold.ttf", "TTFDATA");
+    WriteTextFile(m_ProjectAssets / "Fonts" / "Other-Regular.ttf", "TTFDATA");
+    WriteTextFile(m_ProjectAssets / "UI" / "Hud.css", ".score-value { font-family: GameSans; }\n");
+    WriteTextFile(m_ProjectAssets / "Scenes" / "Hud.scene",
+                  "[scene name=\"Hud\" version=1]\n"
+                  "[entity id=\"ui\"]\n"
+                  "Name.value = \"UI\"\n"
+                  "UIDocument.Style = [path=\"UI/Hud.css\"]\n");
+    Mount();
+    const GUID regularGuid = GuidOf(m_ProjectAssets / "Fonts" / "GameSans-Regular.ttf");
+    const GUID boldGuid = GuidOf(m_ProjectAssets / "Fonts" / "GameSans-Bold.ttf");
+    const GUID otherGuid = GuidOf(m_ProjectAssets / "Fonts" / "Other-Regular.ttf");
+    ASSERT_FALSE(regularGuid.IsNull());
+    ASSERT_FALSE(boldGuid.IsNull());
+    ASSERT_FALSE(otherGuid.IsNull());
+
+    AssetCollector collector(m_AssetManager);
+    const AssetManifest manifest = collector.CollectFromScenes({"Scenes/Hud.scene"});
+
+    const AssetManifestEntry* regular = manifest.FindByGuid(regularGuid);
+    ASSERT_NE(regular, nullptr) << "the regular face of the family the sheet names did not ship";
+    EXPECT_EQ(regular->outputPath.generic_string(), "Assets/Fonts/GameSans-Regular.ttf");
+    EXPECT_NE(manifest.FindByGuid(boldGuid), nullptr) << "the bold face of the family the sheet names did not ship";
+    EXPECT_EQ(manifest.FindByGuid(otherGuid), nullptr) << "a face of a family no sheet names shipped";
+}
+
+TEST_F(BuildSceneCollection, FamilyALayoutInlineStyleNamesShips)
+{
+    WriteTextFile(m_ProjectAssets / "Fonts" / "GameSans-Regular.ttf", "TTFDATA");
+    WriteTextFile(m_ProjectAssets / "UI" / "Hud.uxml",
+                  "<UXML>\n  <Label text=\"12,450\" style=\"font-family: 'Game Sans', serif; width: 10px\"/>\n</UXML>\n");
+    WriteTextFile(m_ProjectAssets / "Scenes" / "Hud.scene",
+                  "[scene name=\"Hud\" version=1]\n"
+                  "[entity id=\"ui\"]\n"
+                  "Name.value = \"UI\"\n"
+                  "UIDocument.Layout = [path=\"UI/Hud.uxml\"]\n");
+    Mount();
+    const GUID regularGuid = GuidOf(m_ProjectAssets / "Fonts" / "GameSans-Regular.ttf");
+    ASSERT_FALSE(regularGuid.IsNull());
+    ASSERT_FALSE(GuidOf(m_ProjectAssets / "UI" / "Hud.uxml").IsNull());
+
+    AssetCollector collector(m_AssetManager);
+    const AssetManifest manifest = collector.CollectFromScenes({"Scenes/Hud.scene"});
+    EXPECT_NE(manifest.FindByGuid(regularGuid), nullptr) << "the face of the family an inline style names did not ship";
+}
+
+// The walk reads every inline style of a layout, not only the first.
+TEST_F(BuildSceneCollection, FamilyALayoutsSecondInlineStyleNamesShips)
+{
+    WriteTextFile(m_ProjectAssets / "Fonts" / "GameSans-Regular.ttf", "TTFDATA");
+    WriteTextFile(m_ProjectAssets / "UI" / "Hud.uxml",
+                  "<UXML>\n  <Label text=\"Score\" style=\"width: 10px\"/>\n"
+                  "  <Label text=\"12,450\" style=\"font-family: GameSans\"/>\n</UXML>\n");
+    WriteTextFile(m_ProjectAssets / "Scenes" / "Hud.scene",
+                  "[scene name=\"Hud\" version=1]\n"
+                  "[entity id=\"ui\"]\n"
+                  "Name.value = \"UI\"\n"
+                  "UIDocument.Layout = [path=\"UI/Hud.uxml\"]\n");
+    Mount();
+    const GUID regularGuid = GuidOf(m_ProjectAssets / "Fonts" / "GameSans-Regular.ttf");
+    ASSERT_FALSE(regularGuid.IsNull());
+
+    AssetCollector collector(m_AssetManager);
+    const AssetManifest manifest = collector.CollectFromScenes({"Scenes/Hud.scene"});
+    EXPECT_NE(manifest.FindByGuid(regularGuid), nullptr)
+        << "the face of the family that the layout's second inline style names did not ship";
+}
+
+namespace
+{
+
+// How many times one collection of `scenes` opens the file UI/Hud.uxml.
+uint64_t LayoutOpensInACollection(AssetCollector& collector, const std::vector<std::string>& scenes)
+{
+    FileOpenRecorder::Start();
+    collector.CollectFromScenes(scenes);
+    const std::vector<RecordedFileOpen> opens = FileOpenRecorder::Stop();
+    const auto layout = std::find_if(opens.begin(), opens.end(), [](const RecordedFileOpen& open)
+                                     { return ToLowerAscii(open.Path).ends_with("/ui/hud.uxml"); });
+    return layout == opens.end() ? 0 : layout->Opens;
+}
+
+} // namespace
+
+// The families of a layout are read once a collection: the walk of a second scene that reaches the layout opens
+// no file for them.
+TEST_F(BuildSceneCollection, FamiliesOfALayoutTwoScenesReachAreReadOnce)
+{
+    WriteTextFile(m_ProjectAssets / "Fonts" / "GameSans-Regular.ttf", "TTFDATA");
+    WriteTextFile(m_ProjectAssets / "UI" / "Hud.uxml",
+                  "<UXML>\n  <Label text=\"12,450\" style=\"font-family: GameSans\"/>\n</UXML>\n");
+    for (const char* name : {"A", "B"})
+        WriteTextFile(m_ProjectAssets / "Scenes" / (std::string(name) + ".scene"),
+                      std::string("[scene name=\"") + name + "\" version=1]\n"
+                      "[entity id=\"ui\"]\n"
+                      "Name.value = \"UI\"\n"
+                      "UIDocument.Layout = [path=\"UI/Hud.uxml\"]\n");
+    Mount();
+
+    AssetCollector collector(m_AssetManager);
+    collector.CollectFromScenes({"Scenes/A.scene"}); // the registry's first read of the layout is not the walk's
+    const uint64_t oneWalk = LayoutOpensInACollection(collector, {"Scenes/A.scene"});
+    EXPECT_GE(oneWalk, 1u) << "the collection read no layout";
+    EXPECT_EQ(LayoutOpensInACollection(collector, {"Scenes/A.scene", "Scenes/B.scene"}), oneWalk)
+        << "the second walk read the layout again";
+}
+
+// A collector used again starts a new collection: a face registered since the last one ships, and the
+// last collection's warnings are gone.
+TEST_F(BuildSceneCollection, SecondCollectionSeesAFaceRegisteredSinceAndDropsTheFirstWarnings)
+{
+    WriteTextFile(m_ProjectAssets / "UI" / "Hud.css", ".score-value { font-family: Late; }\n");
+    WriteTextFile(m_ProjectAssets / "Scenes" / "Hud.scene",
+                  "[scene name=\"Hud\" version=1]\n"
+                  "[entity id=\"ui\"]\n"
+                  "Name.value = \"UI\"\n"
+                  "UIDocument.Style = [path=\"UI/Hud.css\"]\n");
+    Mount();
+
+    AssetCollector collector(m_AssetManager);
+    collector.CollectFromScenes({"Scenes/Hud.scene"});
+    ASSERT_EQ(collector.WalkWarnings().size(), 1u) << "the family has no face at the first collection";
+
+    const fs::path face = m_ProjectAssets / "Fonts" / "Late-Regular.ttf";
+    WriteTextFile(face, "TTFDATA");
+    m_AssetManager.GetRegistry().RegisterAsset(face);
+    const GUID faceGuid = GuidOf(face);
+    ASSERT_FALSE(faceGuid.IsNull());
+
+    const AssetManifest manifest = collector.CollectFromScenes({"Scenes/Hud.scene"});
+    EXPECT_NE(manifest.FindByGuid(faceGuid), nullptr) << "the second collection did not see the face registered since";
+    EXPECT_TRUE(collector.WalkWarnings().empty()) << collector.WalkWarnings().front();
+}
+
+// A later export of a session reads the references of a model from the cache of the registry. It ships the same files
+// as the first export, which read them from the model file.
+TEST_F(BuildSceneCollection, ALaterCollectionShipsTheFilesThatAModelNamesByPath)
+{
+    WriteTextFile(m_ProjectAssets / "Models" / "Hero.bin", std::string(36, 'x'));
+    WriteTextFile(m_ProjectAssets / "Models" / "Hero_albedo.png", "PNGDATA");
+    WriteTextFile(m_ProjectAssets / "Models" / "Hero.gltf",
+                  R"({"asset": {"version": "2.0"}, "buffers": [{"byteLength": 36, "uri": "Hero.bin"}],
+  "bufferViews": [{"buffer": 0, "byteLength": 36}],
+  "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                 "min": [0, 0, 0], "max": [1, 1, 0]}],
+  "images": [{"uri": "Hero_albedo.png"}], "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+  "nodes": [{"mesh": 0}], "scenes": [{"nodes": [0]}], "scene": 0})");
+    WriteTextFile(m_ProjectAssets / "Scenes" / "Field.scene",
+                  "[scene name=\"Field\" version=1]\n"
+                  "[resource id=\"hero\" path=\"Models/Hero.gltf\"]\n");
+    // The registry opens its cache only for a project that has a database, so from the second session on.
+    Mount();
+    ASSERT_TRUE(m_AssetManager.GetRegistry().SaveToFile({}));
+    m_AssetManager.Shutdown();
+    Mount();
+    const auto project = m_AssetManager.GetRegistry().ProjectSourcePinned();
+    ASSERT_TRUE(project && project->Cache) << "without the cache each collection reads the model file";
+
+    for (const char* collection : {"first", "second", "third"})
+    {
+        AssetCollector collector(m_AssetManager);
+        const AssetManifest manifest = collector.CollectFromScenes({"Scenes/Field.scene"});
+        EXPECT_EQ(ShipCount(manifest, "Assets/Models/Hero.gltf"), 1) << collection;
+        EXPECT_EQ(ShipCount(manifest, "Assets/Models/Hero.bin"), 1) << collection;
+        EXPECT_EQ(ShipCount(manifest, "Assets/Models/Hero_albedo.png"), 1) << collection;
+    }
+}
+
+// A sheet edited between two collections on one collector is read again: the second names the new family only.
+TEST_F(BuildSceneCollection, SecondCollectionReadsASheetEditedSinceTheFirst)
+{
+    WriteTextFile(m_ProjectAssets / "UI" / "Hud.css", ".score-value { font-family: Before; }\n");
+    WriteTextFile(m_ProjectAssets / "Scenes" / "Hud.scene",
+                  "[scene name=\"Hud\" version=1]\n"
+                  "[entity id=\"ui\"]\n"
+                  "Name.value = \"UI\"\n"
+                  "UIDocument.Style = [path=\"UI/Hud.css\"]\n");
+    Mount();
+
+    AssetCollector collector(m_AssetManager);
+    collector.CollectFromScenes({"Scenes/Hud.scene"});
+    ASSERT_EQ(collector.WalkWarnings().size(), 1u) << "the family has no face at the first collection";
+    EXPECT_NE(collector.WalkWarnings()[0].find("'Before'"), std::string::npos) << collector.WalkWarnings()[0];
+
+    WriteTextFile(m_ProjectAssets / "UI" / "Hud.css", ".score-value { font-family: After; }\n");
+    collector.CollectFromScenes({"Scenes/Hud.scene"});
+    ASSERT_EQ(collector.WalkWarnings().size(), 1u) << collector.WalkWarnings().size();
+    EXPECT_NE(collector.WalkWarnings()[0].find("'After'"), std::string::npos) << collector.WalkWarnings()[0];
+}
+
+TEST_F(BuildSceneCollection, FamilyWithNoFaceWarnsOnceNamingTheSheet)
+{
+    WriteTextFile(m_ProjectAssets / "UI" / "Hud.css", ".score-value { font-family: Missing, sans-serif; }\n");
+    for (const char* name : {"A", "B"})
+        WriteTextFile(m_ProjectAssets / "Scenes" / (std::string(name) + ".scene"),
+                      std::string("[scene name=\"") + name + "\" version=1]\n"
+                      "[entity id=\"ui\"]\n"
+                      "Name.value = \"UI\"\n"
+                      "UIDocument.Style = [path=\"UI/Hud.css\"]\n");
+    Mount();
+
+    std::vector<std::string> warnings;
+    {
+        TestLog::ScopedEngineLogCapture capture(&warnings, Logger::LogLevel::Warning);
+        AssetCollector collector(m_AssetManager);
+        collector.CollectFromScenes({"Scenes/A.scene", "Scenes/B.scene"});
+        Logger::Log::Flush();
+    }
+    const auto familyWarnings = std::count_if(warnings.begin(), warnings.end(), [](const std::string& warning)
+                                              { return warning.find("Font family") != std::string::npos; });
+    EXPECT_EQ(familyWarnings, 1) << "one sheet reached from two scenes";
+    const auto missing = std::find_if(warnings.begin(), warnings.end(), [](const std::string& warning)
+                                      { return warning.find("Font family 'Missing'") != std::string::npos; });
+    ASSERT_NE(missing, warnings.end());
+    EXPECT_NE(missing->find("UI/Hud.css"), std::string::npos) << *missing;
+}
+
+// The warning is once a family and a sheet: two sheets that name one missing family each get a line.
+TEST_F(BuildSceneCollection, FamilyWithNoFaceTwoSheetsNameWarnsOnceForEachSheet)
+{
+    WriteTextFile(m_ProjectAssets / "UI" / "Hud.css", ".score-value { font-family: Missing; }\n");
+    WriteTextFile(m_ProjectAssets / "UI" / "Menu.css", ".title { font-family: Missing; }\n");
+    for (const char* name : {"Hud", "Menu"})
+        WriteTextFile(m_ProjectAssets / "Scenes" / (std::string(name) + ".scene"),
+                      std::string("[scene name=\"") + name + "\" version=1]\n"
+                      "[entity id=\"ui\"]\n"
+                      "Name.value = \"UI\"\n"
+                      "UIDocument.Style = [path=\"UI/" + name + ".css\"]\n");
+    Mount();
+
+    AssetCollector collector(m_AssetManager);
+    collector.CollectFromScenes({"Scenes/Hud.scene", "Scenes/Menu.scene"});
+    const std::vector<std::string>& warnings = collector.WalkWarnings();
+    ASSERT_EQ(warnings.size(), 2u) << "one missing family that two sheets name";
+    for (const std::string sheet : {"UI/Hud.css", "UI/Menu.css"})
+    {
+        const std::string start = "Font family 'Missing' that " + sheet + " names";
+        EXPECT_EQ(std::count_if(warnings.begin(), warnings.end(),
+                                [&start](const std::string& warning) { return warning.starts_with(start); }),
+                  1)
+            << sheet;
+    }
 }
 
 TEST_F(BuildSceneCollection, SheetImportedByAssetPathFromASubfolderShips)
@@ -526,4 +888,256 @@ TEST_F(BuildSceneCollection, AResourceHeaderWithABarePathShipsItsAsset)
 
     EXPECT_NE(manifest.FindByGuid(GuidOf(m_ProjectAssets / "Textures" / "Stone.png")), nullptr)
         << "the asset a [resource] header names by a bare path did not ship";
+}
+
+TEST_F(BuildSceneCollection, AResourceHeaderWithAQuotedNonUtf8PathWarnsAndExportContinues)
+{
+    WriteTextFile(m_ProjectAssets / "Textures" / "Stone.png", "PNGDATA");
+    const fs::path scenePath = m_ProjectAssets / "Scenes" / "Main.scene";
+    WriteTextFile(scenePath,
+                  "[scene name=\"Main\" version=1]\n"
+                  "[resource id=\"bad\" path=\"Textures/\xff\xfe.png\"]\n"
+                  "[resource id=\"stone\" path=\"Textures/Stone.png\"]\n"
+                  "\n"
+                  "[entity id=\"e_1\"]\n"
+                  "MeshRenderer.material = #stone\n");
+    Mount();
+    const GUID sceneGuid = GuidOf(scenePath);
+    const GUID stoneGuid = GuidOf(m_ProjectAssets / "Textures" / "Stone.png");
+    ASSERT_FALSE(sceneGuid.IsNull());
+    ASSERT_FALSE(stoneGuid.IsNull());
+
+    AssetManifest manifest;
+    std::vector<std::string> warnings;
+    {
+        TestLog::ScopedEngineLogCapture capture(&warnings, Logger::LogLevel::Warning);
+        AssetCollector collector(m_AssetManager);
+        EXPECT_NO_THROW(manifest = collector.CollectFromScenes({"Scenes/Main.scene"}));
+        Logger::Log::Flush();
+    }
+
+    EXPECT_NE(manifest.FindByGuid(stoneGuid), nullptr) << "the valid resource asset did not ship";
+    const AssetManifestEntry* mainScene = manifest.FindByGuid(sceneGuid);
+    ASSERT_NE(mainScene, nullptr);
+    ASSERT_TRUE(mainScene->dependencyEdges.has_value());
+    EXPECT_TRUE(std::none_of(mainScene->dependencyEdges->begin(), mainScene->dependencyEdges->end(),
+                             [](const DepEdge& edge) { return edge.FieldLocator == "resources[bad]"; }))
+        << "the quoted non-UTF-8 [resource] path produced a dependency edge";
+
+    const std::string expectedFile = PathToUtf8(scenePath);
+    size_t utf8Warnings = 0;
+    for (const std::string& warning : warnings)
+    {
+        if (warning.find("not UTF-8 text") != std::string::npos)
+        {
+            ++utf8Warnings;
+            EXPECT_NE(warning.find(expectedFile), std::string::npos) << warning;
+            EXPECT_NE(warning.find("[resource id=\"bad\"]"), std::string::npos) << warning;
+            EXPECT_NE(warning.find("the scene does not use the file it names and an export does not ship it"),
+                      std::string::npos)
+                << warning;
+            EXPECT_NE(warning.find("Save the file as UTF-8 text."), std::string::npos) << warning;
+            EXPECT_TRUE(IsValidUtf8(warning)) << warning;
+            EXPECT_FALSE(ContainsControlCharacter(warning)) << warning;
+        }
+    }
+    EXPECT_EQ(utf8Warnings, 1u) << "expected one warning for the quoted non-UTF-8 [resource] header";
+
+    std::vector<DepEdge> refreshed;
+    EXPECT_NO_THROW(refreshed = m_AssetManager.GetRegistry().RefreshDependencyEdges(sceneGuid));
+    EXPECT_TRUE(std::none_of(refreshed.begin(), refreshed.end(),
+                             [](const DepEdge& edge) { return edge.FieldLocator == "resources[bad]"; }));
+}
+
+// A flare atlas whose texture is not a string is a file that does not parse: its read throws nothing.
+TEST_F(BuildSceneCollection, AFlareAtlasWhoseTextureIsNotAStringDoesNotParse)
+{
+    WriteTextFile(m_ProjectAssets / "Flares" / "Sun.flareatlas", "{ \"texture\": 5, \"sprites\": [] }\n");
+    Mount();
+    const GUID atlas = GuidOf(m_ProjectAssets / "Flares" / "Sun.flareatlas");
+    ASSERT_FALSE(atlas.IsNull());
+    EXPECT_TRUE(m_AssetManager.GetRegistry().GetDependencies(atlas).empty());
+    EXPECT_EQ(m_AssetManager.GetRegistry().GetDependencyParseError(atlas), "the field \"texture\" is not a string");
+}
+
+// A scene can name an atlas by the GUID that it had before a rename. The export asks with that GUID.
+TEST_F(BuildSceneCollection, TheOldGuidOfAFileThatDoesNotParseGivesItsError)
+{
+    const std::filesystem::path sun = m_ProjectAssets / "Flares" / "Sun.flareatlas";
+    const std::filesystem::path moon = m_ProjectAssets / "Flares" / "Moon.flareatlas";
+    WriteTextFile(sun, "{ \"texture\": 5, \"sprites\": [] }\n");
+    Mount();
+    AssetRegistry& registry = m_AssetManager.GetRegistry();
+    const GUID oldGuid = GuidOf(sun);
+    std::filesystem::rename(sun, moon);
+    ASSERT_TRUE(m_AssetManager.RenameAssetPath(sun, moon));
+    ASSERT_TRUE(registry.RegisterAsset(moon, "project"));
+    ASSERT_NE(GuidOf(moon), oldGuid) << "the registration did not give the file the GUID of its new path";
+    EXPECT_TRUE(registry.RefreshDependencies(oldGuid).empty());
+    EXPECT_EQ(registry.GetDependencyParseError(oldGuid), "the field \"texture\" is not a string");
+}
+
+// A listed scene that the project does not hold stops the export by name, also when the other listed scenes ship.
+TEST_F(BuildSceneCollection, AListedSceneThatTheProjectDoesNotHoldStopsTheExportByName)
+{
+    WriteTextFile(m_ProjectAssets / "Scenes" / "Lake.scene", "[scene name=\"Lake\" version=1]\n");
+    Mount();
+    const GUID lakeGuid = GuidOf(m_ProjectAssets / "Scenes" / "Lake.scene");
+    ASSERT_FALSE(lakeGuid.IsNull());
+
+    AssetCollector collector(m_AssetManager);
+    const AssetManifest manifest =
+        collector.CollectFromScenes({"Scenes/Lake.scene", "Scenes/Gone.scene", "Scenes/Cave.scene"});
+
+    EXPECT_NE(manifest.FindByGuid(lakeGuid), nullptr) << "control: the scene that the project holds did not ship";
+    EXPECT_EQ(collector.ShipErrors(),
+              std::vector<std::string>{"The build's scene list names scenes that are not in the project: "
+                                       "Scenes/Gone.scene, Scenes/Cave.scene. Restore them, or remove them from the "
+                                       "list, then export again."});
+}
+
+// A shipped terrain library that does not parse ships with one warning that names it and gives the parser's error.
+// The registry read the file before the export and logged nothing then; the walk serves that stored read.
+TEST_F(BuildSceneCollection, AShippedFileThatDoesNotParseWarnsByNameAndTheRegistryLogsNothing)
+{
+    WriteTextFile(m_ProjectAssets / "Textures" / "Ground.png", "PNGDATA");
+    WriteTextFile(m_ProjectAssets / "Terrain" / "Ground.terrainmatlib",
+                  "{ \"materials\": [ { \"slotId\": 0, \"albedoTexture\": \"Textures/Ground.png\" }\n");
+    WriteTextFile(m_ProjectAssets / "Scenes" / "Lake.scene",
+                  "[scene name=\"Lake\" version=1]\n"
+                  "[entity id=\"ground\"]\n"
+                  "Name.value = \"Ground\"\n"
+                  "Terrain.materialLibrary = [path=\"Terrain/Ground.terrainmatlib\"]\n");
+    Mount();
+    const GUID libraryGuid = GuidOf(m_ProjectAssets / "Terrain" / "Ground.terrainmatlib");
+    ASSERT_FALSE(libraryGuid.IsNull());
+    std::vector<std::string> registryWarnings;
+    {
+        TestLog::ScopedEngineLogCapture capture(&registryWarnings, Logger::LogLevel::Warning);
+        EXPECT_TRUE(m_AssetManager.GetRegistry().GetDependencies(libraryGuid).empty());
+        Logger::Log::Flush();
+    }
+    EXPECT_TRUE(registryWarnings.empty()) << registryWarnings.front();
+
+    AssetCollector collector(m_AssetManager);
+    const AssetManifest manifest = collector.CollectFromScenes({"Scenes/Lake.scene"});
+
+    ASSERT_NE(manifest.FindByGuid(libraryGuid), nullptr) << "the walk did not reach the library";
+    EXPECT_TRUE(collector.ShipErrors().empty()) << collector.ShipErrors().front();
+    ASSERT_EQ(collector.WalkWarnings().size(), 1u) << testing::PrintToString(collector.WalkWarnings());
+    const std::string& warning = collector.WalkWarnings().front();
+    EXPECT_TRUE(warning.starts_with("The export ships Terrain/Ground.terrainmatlib, but the file does not parse"))
+        << warning;
+    EXPECT_NE(warning.find("parse error"), std::string::npos) << "the parser's error is not in the warning: " << warning;
+}
+
+// A shipped scene that the export cannot open stops it by name. An empty scene is read. A folder in the file's
+// place fails the open on every platform.
+TEST_F(BuildSceneCollection, AnUnreadableSceneStopsTheExportByNameAndAnEmptySceneIsRead)
+{
+    WriteTextFile(m_ProjectAssets / "Materials" / "Stone.mat", "{}\n");
+    WriteTextFile(m_ProjectAssets / "Scenes" / "Empty.scene", "");
+    WriteTextFile(m_ProjectAssets / "Scenes" / "Lake.scene",
+                  "[scene name=\"Lake\" version=1]\n"
+                  "[entity id=\"rock\"]\n"
+                  "Name.value = \"Rock\"\n"
+                  "MeshRenderer.material = [path=\"Materials/Stone.mat\"]\n");
+    Mount();
+    const GUID emptyGuid = GuidOf(m_ProjectAssets / "Scenes" / "Empty.scene");
+    const GUID lakeGuid = GuidOf(m_ProjectAssets / "Scenes" / "Lake.scene");
+    const GUID stoneGuid = GuidOf(m_ProjectAssets / "Materials" / "Stone.mat");
+    ASSERT_FALSE(emptyGuid.IsNull());
+    ASSERT_FALSE(lakeGuid.IsNull());
+    ASSERT_FALSE(stoneGuid.IsNull());
+    fs::remove(m_ProjectAssets / "Scenes" / "Lake.scene");
+    fs::create_directory(m_ProjectAssets / "Scenes" / "Lake.scene");
+
+    AssetCollector collector(m_AssetManager);
+    const AssetManifest manifest = collector.CollectFromScenes({"Scenes/Empty.scene", "Scenes/Lake.scene"});
+
+    EXPECT_NE(manifest.FindByGuid(emptyGuid), nullptr) << "the empty scene did not ship";
+    const AssetManifestEntry* lake = manifest.FindByGuid(lakeGuid);
+    ASSERT_NE(lake, nullptr);
+    EXPECT_EQ(collector.ShipErrors(),
+              std::vector<std::string>{AssetCollector::DescribeUnreadable(lake->sourcePath, {})});
+    EXPECT_EQ(AssetCollector::DescribeUnreadable(lake->sourcePath, {}),
+              "The export could not read " + PathToUtf8(lake->sourcePath) +
+                  ". Close the program that locks it or make it readable, then export again.");
+}
+
+// "Gone" sends the person to look for a file that is there, in a folder deeper than a plain Windows path reaches.
+TEST(BuildUnreadableFile, AFileInADeepFolderThatDoesNotOpenIsNotCalledGone)
+{
+    const TestUtils::ScopedDeepTempDir temp{"ge_export_deep"};
+    const fs::path file = temp.Path() / TestUtils::LongRelativeFolder(280) / "Stone.mat";
+    fs::create_directories(FileSystem::ExtendedLengthPath(file)); // a folder at the name does not open as a file
+    EXPECT_TRUE(AssetCollector::DescribeUnreadable(file, {}).starts_with("The export could not read "));
+    EXPECT_TRUE(AssetCollector::DescribeUnreadable(file.parent_path() / "None.mat", {}).starts_with("The export ships "))
+        << "the control";
+}
+
+// A material that a readable scene names and the export cannot open stops it by the material's name. The walk
+// does not follow the material's stored edges, so the texture that only the material names does not ship.
+TEST_F(BuildSceneCollection, AnUnreadableMaterialStopsTheExportByName)
+{
+    WriteTextFile(m_ProjectAssets / "Textures" / "Rock.png", "PNGDATA");
+    WriteTextFile(m_ProjectAssets / "Materials" / "Stone.mat",
+                  "{ \"textures\": { \"albedoMap\": \"Textures/Rock.png\" } }\n");
+    WriteTextFile(m_ProjectAssets / "Scenes" / "Lake.scene",
+                  "[scene name=\"Lake\" version=1]\n"
+                  "[entity id=\"rock\"]\n"
+                  "Name.value = \"Rock\"\n"
+                  "MeshRenderer.material = [path=\"Materials/Stone.mat\"]\n");
+    Mount();
+    const GUID stoneGuid = GuidOf(m_ProjectAssets / "Materials" / "Stone.mat");
+    const GUID rockGuid = GuidOf(m_ProjectAssets / "Textures" / "Rock.png");
+    ASSERT_FALSE(stoneGuid.IsNull());
+    ASSERT_FALSE(rockGuid.IsNull());
+    const Vector<GUID> stored = m_AssetManager.GetRegistry().GetDependencies(stoneGuid);
+    ASSERT_NE(std::find(stored.begin(), stored.end(), rockGuid), stored.end()) << "the material stores no texture edge";
+    fs::remove(m_ProjectAssets / "Materials" / "Stone.mat");
+    fs::create_directory(m_ProjectAssets / "Materials" / "Stone.mat");
+
+    AssetCollector collector(m_AssetManager);
+    const AssetManifest manifest = collector.CollectFromScenes({"Scenes/Lake.scene"});
+
+    const AssetManifestEntry* stone = manifest.FindByGuid(stoneGuid);
+    ASSERT_NE(stone, nullptr) << "the walk did not reach the material";
+    EXPECT_EQ(collector.ShipErrors(),
+              std::vector<std::string>{AssetCollector::DescribeUnreadable(stone->sourcePath, {})});
+    EXPECT_EQ(manifest.FindByGuid(rockGuid), nullptr) << "the walk followed the stored edges of a material it could "
+                                                         "not open";
+}
+
+// A material that is gone at the export and whose row the registry still holds stops it by name, and the error
+// names the scene that uses it. The scene names it by GUID: a path edge to a gone file does not resolve.
+TEST_F(BuildSceneCollection, AGoneMaterialStopsTheExportAndNamesTheSceneThatUsesIt)
+{
+    WriteTextFile(m_ProjectAssets / "Materials" / "Stone.mat", "{}\n");
+    WriteTextFile(m_ProjectAssets / "Scenes" / "Lake.scene", "[scene name=\"Lake\" version=1]\n");
+    Mount();
+    const GUID stoneGuid = GuidOf(m_ProjectAssets / "Materials" / "Stone.mat");
+    ASSERT_FALSE(stoneGuid.IsNull());
+    WriteTextFile(m_ProjectAssets / "Scenes" / "Lake.scene",
+                  "[scene name=\"Lake\" version=1]\n"
+                  "[entity id=\"rock\"]\n"
+                  "Name.value = \"Rock\"\n"
+                  "MeshRenderer.material = [path=\"Materials/Stone.mat\" guid=\"" + stoneGuid.ToString() + "\"]\n");
+    fs::remove(m_ProjectAssets / "Materials" / "Stone.mat");
+
+    AssetCollector collector(m_AssetManager);
+    const AssetManifest manifest = collector.CollectFromScenes({"Scenes/Lake.scene"});
+
+    const AssetManifestEntry* stone = manifest.FindByGuid(stoneGuid);
+    ASSERT_NE(stone, nullptr) << "the walk did not reach the material";
+    ASSERT_EQ(collector.ShipErrors().size(), 1u) << testing::PrintToString(collector.ShipErrors());
+    const std::string& error = collector.ShipErrors().front();
+    EXPECT_TRUE(error.starts_with("The export ships " + PathToUtf8(stone->sourcePath) + ", but the file is gone (a "
+                                  "shipped asset uses it: "))
+        << error;
+    EXPECT_NE(error.find("Lake.scene -> "), std::string::npos) << error;
+    // The registry can keep a path in another case than the authored one, so the name comes from the entry.
+    EXPECT_TRUE(error.ends_with(PathToUtf8(stone->sourcePath.filename()) +
+                                "). Restore it, or remove what uses it, then export again."))
+        << error;
 }

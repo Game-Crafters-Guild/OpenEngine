@@ -12,15 +12,19 @@
 
 #include <unordered_map>
 
+namespace GameEngine::Rendering::RenderGraph
+{
+class RGFrame;
+}
+
 namespace GameEngine::Engine::Renderer
 {
+class RenderServices;
 
 // Ceiling on how far the rebased deformation lane may run from its origin
 // before the history re-anchors. fp32 spacing at the ceiling is
-// 2^12 * 2^-23 s = 0.49 ms — about 3 % of a 60 Hz frame — and the bounded
-// advance rate of the cumulative clock (kMaxAnimationDeltaSeconds per frame)
-// makes the resulting schedule predictable: one re-anchor per 68 minutes of
-// rendered time at worst, taken by every view at once.
+// 2^12 * 2^-23 s = 0.49 ms — about 3 % of a 60 Hz frame. Every view takes the
+// re-anchor at once, each 68 minutes of the world's time.
 inline constexpr double kDeformationOriginCeilingSeconds = 4096.0;
 
 // The deformation time a frame evaluates its vertex modifiers at, expressed as
@@ -56,6 +60,13 @@ struct ViewTemporalSample
     float DeformationScrollSeconds = 0.0f;
     // Origin DeformationTimeSeconds was formed against; see ViewDeformationClock.
     double DeformationOrigin = 0.0;
+    // The frame index Advance stored this sample at (RGFrame::FrameIndex of the view's frame stream).
+    // A per-frame resource that a view keeps for its previous endpoint is keyed by it.
+    uint64 FrameIndex = 0;
+    // The deforming-motion pass drew for this view in this frame (a pass reads the view's motion vectors, and the
+    // pass does not refuse the view). A producer that declares before that pass predicts this frame from the
+    // previous frame's value.
+    bool DeformationMotionDrawn = false;
 };
 
 class ViewTemporalHistory
@@ -91,6 +102,10 @@ public:
                                       uint64 frameSubmittedCount,
                                       bool* outPrevValid = nullptr);
 
+    // Records that the deforming-motion pass drew for `viewId` in frame `frameIndex` (DeformationMotionDrawn). No
+    // effect when the view's history holds another frame.
+    void MarkDeformationMotionDrawn(Rendering::ViewId viewId, uint64 frameIndex);
+
     void ReleaseView(Rendering::ViewId viewId) { m_Entries.erase(viewId); }
 
 private:
@@ -114,5 +129,20 @@ private:
     double m_DeformationOrigin = 0.0;
     bool m_OriginAnchored = false;
 };
+
+/// The two temporal endpoints of a view for one frame.
+struct ViewTemporalEndpoints
+{
+    /// The sample this frame renders: the view's camera and this frame's deformation clock.
+    ViewTemporalSample Current{};
+    /// The view's previous rendered frame, or `Current` when it has none (PreviousValid false).
+    const ViewTemporalSample* Previous = nullptr;
+    bool PreviousValid = false;
+};
+
+/// Rotates the history of view `viewId` for the frame `frame` declares (ViewTemporalHistory::Advance) and
+/// returns both endpoints. Every declare path of one frame gets the same pair, whichever calls first.
+ViewTemporalEndpoints AdvanceViewTemporalEndpoints(RenderServices& services, Rendering::ViewId viewId,
+                                                   const Rendering::RenderGraph::RGFrame& frame);
 
 } // namespace GameEngine::Engine::Renderer

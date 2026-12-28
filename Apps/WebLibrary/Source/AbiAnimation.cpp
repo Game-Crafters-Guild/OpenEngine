@@ -1,8 +1,6 @@
-// A loaded model's animation clips as a page plays them: ge_animation_clips, ge_animation_play
-// and ge_animation_pause (Apps/WebLibrary/ts/src/abi.ts). The Animator component is not in the
-// reflected registry (its asset references are templated fields), so these calls stamp its
-// playback command for the page; the next tick's animation systems apply it
-// (ProcessClipAnimatorCommands).
+// The animation calls of a page (Apps/WebLibrary/ts/src/abi.ts): clips, play, pause and time. The Animator component
+// is not reflected (its asset references are templated fields), so play and pause stamp its playback command, which
+// the next tick's animation systems apply (ProcessClipAnimatorCommands).
 
 #include "AbiEntities.h"
 #include "AbiErrors.h"
@@ -16,6 +14,7 @@
 #include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h"
 #include "ECS/World.h"
+#include "Engine/Rendering/Playback/Playback.h"
 
 #include <emscripten/emscripten.h>
 #include <nlohmann/json.hpp>
@@ -135,6 +134,36 @@ EMSCRIPTEN_KEEPALIVE int32_t ge_animation_play(uint64_t entityId, const char* cl
     animator->PlayState(name);
     animator->speedScale = speed;
     animator->loop = true;
+    return kOk;
+}
+
+/// Writes to `outSeconds` the clip time in seconds that the animated model `entityId` plays now: the
+/// time of the first part under it that plays a clip (Playback::ClipTimeOf). Fails when no part
+/// plays a clip yet.
+EMSCRIPTEN_KEEPALIVE int32_t ge_animation_time(uint64_t entityId, float* outSeconds)
+{
+    const AbiCallScope scope("ge_animation_time");
+    if (scope.Refused())
+        return kFailed;
+    if (!outSeconds)
+    {
+        SetLastError("ge_animation_time: outSeconds is null; pass a pointer to a float32.");
+        return kFailed;
+    }
+    ECS::World* world = nullptr;
+    ECS::EntityHandle entity;
+    if (!AnimatedModelClips("ge_animation_time", entityId, world, entity))
+        return kFailed;
+    // The page reads the time on the main thread only: the walk keeps its lists from one read to the next.
+    static Engine::Renderer::Playback::TimedPartScratch scratch;
+    const ECS::EntityHandle part = Engine::Renderer::Playback::TimedPartOf(*world, entity, scratch);
+    if (!part.IsValid())
+    {
+        SetLastError("ge_animation_time: entity {} plays no clip yet; call it after animation.play or a frame after "
+                     "scene.load.", entity.ToString());
+        return kFailed;
+    }
+    *outSeconds = Engine::Renderer::Playback::ClipTimeOf(*world, part);
     return kOk;
 }
 

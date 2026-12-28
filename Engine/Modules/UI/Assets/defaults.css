@@ -68,6 +68,11 @@
     --ui_color_accent_tool_active: rgba(0, 111, 255, 0.5);
     --ui_color_badge_neutral: #808080;
     --ui_color_badge_neutral_text: #000000;
+    --ui_color_badge_info: #2A4360;
+    --ui_color_badge_info_text: #D0E4FF;
+    --ui_color_badge_success: #2E5A38;
+    --ui_color_badge_success_text: #D6F5DD;
+    --ui_color_badge_warning_text: #1E1E1E;
     --ui_color_bg_grid: #222222;
     --ui_color_bg_hover: #2A2A2A;
     --ui_color_bg_item_hover: #2E2E2E;
@@ -93,6 +98,7 @@
     --ui_color_text_disabled: #666666;
     --ui_color_text_placeholder: #8C8C8C;
     --ui_color_toggle_knob_disabled: #9A9A9A;
+    --ui_color_warning_badge: #D7A13B;
     --ui_color_warning_text: #E0B050;
     /* A text field's hint insets (controls/FieldPlaceholder/FieldPlaceholder.css): an unstyled
        editor has no padding, so its text starts at the field's edge. */
@@ -197,8 +203,28 @@
     background-color: var(--ui_color_progress_fill);
 }
 
-/* The hover tooltip's bubble (TooltipOverlay). Its arrow takes the bubble's
- * background, border color and border width, so one .tooltip rule styles both. */
+/* The arrow of a popup or a tooltip (PopoverArrow): a part of its bubble's joined shape, so the
+ * bubble's fill, border and shadow go round both once. The tip is at the middle of the arrow box's
+ * far edge; the base is its near edge, which a document puts on the bubble's outer edge. */
+.popover-arrow {
+    shape-join: add;
+    shape-part: polygon(50% 0, 100% 100%, 0 100%);
+}
+
+.popover-arrow-down {
+    shape-part: polygon(0 0, 100% 0, 50% 100%);
+}
+
+.popover-arrow-left {
+    shape-part: polygon(0 50%, 100% 0, 100% 100%);
+}
+
+.popover-arrow-right {
+    shape-part: polygon(0 0, 100% 50%, 0 100%);
+}
+
+/* The hover tooltip's bubble (TooltipOverlay). Its arrow, a PopoverArrow that the overlay places,
+ * takes the bubble's background, border color and border width, so one .tooltip rule styles both. */
 .tooltip {
     background-color: var(--ui_color_tooltip);
     border-width: 1px;

@@ -1,10 +1,13 @@
 #include "UI/StyleUtil.h"
 
+#include "StyleUtilInternal.h"
+#include "Types/PathUtils.h"
 #include "UI/UIElement.h"
 
 #include <algorithm>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace GameEngine::UIUtil
@@ -32,6 +35,14 @@ std::string NormalizeCssUrlPath(std::string path)
     return path;
 }
 
+std::optional<std::filesystem::path> PathFromCssUrl(std::string url)
+{
+    const std::string normalized = NormalizeCssUrlPath(std::move(url));
+    if (normalized.empty())
+        return std::nullopt;
+    return PathFromUtf8IfValid(normalized);
+}
+
 void SetShown(UIElement& element, bool shown)
 {
     if (shown)
@@ -46,6 +57,12 @@ void SetClassPresent(UIElement& element, const std::string& className, bool pres
         element.AddClass(className);
     else
         element.RemoveClass(className);
+}
+
+void SetButtonAccent(UIElement& button, bool hasAccent)
+{
+    SetClassPresent(button, "primary", hasAccent);
+    SetClassPresent(button, "secondary", !hasAccent);
 }
 
 void ReplaceNumberedClass(UIElement& element, std::string_view prefix, const std::string& className)

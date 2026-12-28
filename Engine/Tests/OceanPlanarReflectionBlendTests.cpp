@@ -62,9 +62,41 @@ void main()
         float cover = -1.0;
         vec3 radiance = OceanPlanarReflectionRadiance(planar[i], strength[i], cover);
         float environment = -1.0;
-        emitted[i] = WaterEmittedReflection(radiance, cover, kSky, kEnvironmentShare, environment);
+        emitted[i] = WaterEmittedReflection(radiance, cover, kSky, kEnvironmentShare, 1.0, vec3(0.0), environment);
         shares[i] = vec4(cover, environment, 0.0, 0.0);
     }
+}
+)";
+
+// Runs WaterEmittedReflection with a sky share the second bounce dims and the sea's radiance for the rest, and
+// WaterSecondBounceFresnel at four reflected up components.
+constexpr uint32_t kSecondBounceCaseCount = 4;
+constexpr const char* kSecondBounceProbeSource = R"(#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "Ocean/ocean_common.glsl"
+layout(local_size_x = 1) in;
+layout(std430, set = 0, binding = 0) writeonly buffer SecondBounceProbeResult
+{
+    vec4 emitted;    // rgb = the reflection emitted per unit of reflection weight, a = its weight
+    vec4 shares;     // x = the share the environment term evaluates
+    vec4 visibility; // WaterSecondBounceFresnel at each of reflectedUp
+};
+layout(std430, set = 0, binding = 1) readonly buffer SecondBounceProbeInput
+{
+    vec4 planar;      // rgb = the premultiplied capture radiance, a = its cover
+    vec4 sea;         // rgb = the sea's radiance, a = the sky visibility
+    vec4 reflectedUp;
+    vec4 fresnel;     // x = F0, y = the Fresnel power
+};
+void main()
+{
+    const vec3 kSky = vec3(0.5, 1.0, 1.5);
+    const float kEnvironmentShare = 0.25;
+    float environment = -1.0;
+    emitted = WaterEmittedReflection(planar.rgb, planar.a, kSky, kEnvironmentShare, sea.a, sea.rgb, environment);
+    shares = vec4(environment, 0.0, 0.0, 0.0);
+    for (int i = 0; i < 4; ++i)
+        visibility[i] = WaterSecondBounceFresnel(reflectedUp[i], fresnel.x, fresnel.y);
 }
 )";
 
@@ -157,6 +189,21 @@ struct EmittedProbeResult
     Mathematics::Vector4 Shares[kCaseCount];
 };
 
+struct SecondBounceProbeInput
+{
+    Mathematics::Vector4 Planar;
+    Mathematics::Vector4 Sea;
+    Mathematics::Vector4 ReflectedUp;
+    Mathematics::Vector4 Fresnel;
+};
+
+struct SecondBounceProbeResult
+{
+    Mathematics::Vector4 Emitted;
+    Mathematics::Vector4 Shares;
+    Mathematics::Vector4 Visibility;
+};
+
 struct LookupProbeInput
 {
     Mathematics::Vector4 Blend[kLookupCaseCount];
@@ -195,13 +242,15 @@ struct JitterProbeResult
 
 // A small depth target, so the four rays of one 2x2 footprint differ by degrees, far more than the lookup's slack.
 constexpr float kFootprintDepthSize = 8.0f;
+// The far plane of the footprint view, in meters.
+constexpr float kFootprintFarPlane = 10000.0f;
 
 // The view of the footprint cases: a 60 degree square frustum, pitched 10 degrees down and rolled 20 degrees, so the
 // height of a ray changes along both screen axes. The water lies 5 m under the eye.
 struct FootprintView
 {
     Mathematics::Matrix4x4 Projection =
-        Mathematics::MakePerspectiveLH_ZO_ReverseZ(Mathematics::ToRadians(60.0f), 1.0f, 0.1f, 10000.0f);
+        Mathematics::MakePerspectiveLH_ZO_ReverseZ(Mathematics::ToRadians(60.0f), 1.0f, 0.1f, kFootprintFarPlane);
     Mathematics::Vector3 UpView{std::sin(Mathematics::ToRadians(20.0f)) * std::cos(Mathematics::ToRadians(10.0f)),
                                 std::cos(Mathematics::ToRadians(20.0f)) * std::cos(Mathematics::ToRadians(10.0f)),
                                 -std::sin(Mathematics::ToRadians(10.0f))};
@@ -427,6 +476,43 @@ TEST_F(OceanPlanarReflectionBlendTest, AnEdgeSampleAddsItsRadianceOnce)
     }
 }
 
+// A reflected ray under the rest level meets the sea again: the sea reflects WaterFresnel at the rest level of the sky
+// share up into the sky, and its own radiance takes the rest of that share. The weight is 1 at and above the level
+// and runs on with no step just under it.
+TEST_F(OceanPlanarReflectionBlendTest, TheSeaTakesTheSkyShareThatTheSecondBounceDoesNotReflect)
+{
+    constexpr Mathematics::Vector3 kPlanarRadiance{2.0f, 4.0f, 8.0f};
+    constexpr float kCover = 0.4f;
+    constexpr Mathematics::Vector3 kSeaRadiance{0.1f, 0.2f, 0.3f};
+    constexpr float kSkyVisibility = 0.25f;
+    constexpr float kF0 = 0.02f;
+    constexpr float kFresnelPower = 5.0f;
+    constexpr std::array<float, kSecondBounceCaseCount> kReflectedUp{0.0f, 0.5f, -0.34f, -1.0e-4f};
+    SecondBounceProbeInput input{};
+    input.Planar = Mathematics::Vector4(kPlanarRadiance * kCover, kCover);
+    input.Sea = Mathematics::Vector4(kSeaRadiance, kSkyVisibility);
+    input.ReflectedUp = Mathematics::Vector4(kReflectedUp[0], kReflectedUp[1], kReflectedUp[2], kReflectedUp[3]);
+    input.Fresnel = Mathematics::Vector4(kF0, kFresnelPower, 0.0f, 0.0f);
+    SecondBounceProbeResult result{};
+    Run(CompileProbe(kSecondBounceProbeSource), &input, sizeof(input), &result, sizeof(result));
+
+    const float skyShare = 1.0f - kCover;
+    const float environmentWeight = skyShare * kEnvironmentShare * kSkyVisibility;
+    const float skyWeight = skyShare * (1.0f - kEnvironmentShare) * kSkyVisibility;
+    const float seaWeight = skyShare * (1.0f - kSkyVisibility);
+    const Mathematics::Vector3 expected = kSky * skyWeight + kSeaRadiance * seaWeight + kPlanarRadiance * kCover;
+    for (uint32_t channel = 0; channel < 3; ++channel)
+        EXPECT_FLOAT_EQ(result.Emitted[channel], expected[channel]) << "channel " << channel;
+    EXPECT_FLOAT_EQ(result.Emitted.w, skyWeight + seaWeight + kCover) << "the emitted weight";
+    EXPECT_FLOAT_EQ(result.Shares.x, environmentWeight) << "the environment's share";
+
+    const float underTheLevel = kF0 + (1.0f - kF0) * std::pow(1.0f - 0.34f, kFresnelPower);
+    EXPECT_FLOAT_EQ(result.Visibility[0], 1.0f) << "at the level";
+    EXPECT_FLOAT_EQ(result.Visibility[1], 1.0f) << "above the level";
+    EXPECT_NEAR(result.Visibility[2], underTheLevel, 1e-5f) << "under the level: WaterFresnel at the rest level";
+    EXPECT_NEAR(result.Visibility[3], 1.0f, 1e-3f) << "just under the level: no step";
+}
+
 // A capture texel whose screen point is land holds the scene behind the shore and takes no weight; the texels over
 // water share the lookup. A seabed on the plane is water and a ray that misses the plane is land. On the column of
 // the dropped texels the kept texels have bilinear weight 0 and share the lookup equally.
@@ -520,6 +606,54 @@ TEST_F(OceanPlanarReflectionBlendTest, ACaptureTexelIsOverWaterOnlyWhenItsFourPi
     Run(CompileProbe(kFootprintProbeSource), &input, sizeof(input), &result, sizeof(result));
 
     constexpr std::array<float, kFootprintCaseCount> kExpected{0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+    for (uint32_t caseIndex = 0; caseIndex < kFootprintCaseCount; ++caseIndex)
+        EXPECT_EQ(result.OverWater[caseIndex], kExpected[caseIndex]) << "case " << caseIndex;
+}
+
+// From high over the sea, the water under the horizon lies past the far plane. The background depth there is no
+// opaque surface at the far plane, so the capture texel stays over water. Land and the sky still drop it.
+TEST_F(OceanPlanarReflectionBlendTest, PastTheFarPlaneTheBackgroundKeepsACaptureTexelOverWater)
+{
+    using Mathematics::Vector4;
+    constexpr int32_t kUnderHorizon = 3;
+    constexpr int32_t kTopRow = 0;
+    constexpr std::array<int32_t, 3> kUnderHorizonColumns{0, 2, 4};
+    constexpr float kLandEyeDepth = 100.0f;
+    FootprintView view;
+    view.WaterHeightOverEye = -5000.0f;
+    for (const int32_t column : kUnderHorizonColumns)
+        for (const PixelOffset offset : kGatherOffsets)
+            ASSERT_GT(view.WaterEyeDepth(column + offset.X, kUnderHorizon + offset.Y), kFootprintFarPlane)
+                << "a footprint ray meets the water in front of the far plane";
+
+    constexpr float kBackground = Rendering::ReverseZ::kClearFar;
+    const Vector4 background(kBackground, kBackground, kBackground, kBackground);
+    FootprintProbeInput input{};
+    input.InverseProjection = Mathematics::Inverse(view.Projection);
+    input.UpView = Vector4(view.UpView, view.WaterHeightOverEye);
+    // Cases 0 to 2: the background at all four pixels under the horizon.
+    for (uint32_t caseIndex = 0; caseIndex < kUnderHorizonColumns.size(); ++caseIndex)
+    {
+        input.Screen[caseIndex] = FootprintView::Screen(kUnderHorizonColumns[caseIndex], kUnderHorizon);
+        input.GatheredRawDepth[caseIndex] = background;
+    }
+    // Case 3: the background above the horizon.
+    input.Screen[3] = FootprintView::Screen(kUnderHorizon, kTopRow);
+    input.GatheredRawDepth[3] = background;
+    // Case 4: land at all four pixels; case 5: land at gather component 0, the background at the others.
+    Vector4 land;
+    for (uint32_t component = 0; component < 4; ++component)
+        land[component] = view.RawDepth(kUnderHorizon + kGatherOffsets[component].X,
+                                        kUnderHorizon + kGatherOffsets[component].Y, kLandEyeDepth);
+    input.Screen[4] = FootprintView::Screen(kUnderHorizon, kUnderHorizon);
+    input.GatheredRawDepth[4] = land;
+    input.Screen[5] = FootprintView::Screen(kUnderHorizon, kUnderHorizon);
+    input.GatheredRawDepth[5] = Vector4(land[0], kBackground, kBackground, kBackground);
+
+    FootprintProbeResult result{};
+    Run(CompileProbe(kFootprintProbeSource), &input, sizeof(input), &result, sizeof(result));
+
+    constexpr std::array<float, kFootprintCaseCount> kExpected{1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f};
     for (uint32_t caseIndex = 0; caseIndex < kFootprintCaseCount; ++caseIndex)
         EXPECT_EQ(result.OverWater[caseIndex], kExpected[caseIndex]) << "case " << caseIndex;
 }

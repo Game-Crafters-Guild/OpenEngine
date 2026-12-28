@@ -6,8 +6,13 @@
 #include <fstream>
 #include <gtest/gtest.h>
 #include <string>
+#include <string_view>
 
+#include "IsolatedUIFixture.h"
+#include "JobSystem/WorkStealingThreadPool.h"
 #include "Memory/AllocationCountScope.h"
+#include "Memory/Testing/EngineAllocationsCounted.h"
+#include "Memory/ScratchScope.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
 #include "RGPassQuery.h"
@@ -141,11 +146,11 @@ TEST(UIManagerRenderRGTests, DeclaresPassReadsAndClearAttachment)
         {
             const std::string name = frame.Graph().ResourceName(static_cast<RenderGraph::RGResourceId>(r));
             if (name == "UISdfPrims" || name == "UISdfClips" || name == "UISdfDrawOrder" ||
-                name == "UISdfTransforms")
+                name == "UISdfTransforms" || name == "UISdfShapeParts")
                 if (frame.Graph().HasReadAccess(pass, static_cast<RenderGraph::RGResourceId>(r)))
                     ++ssboReads;
         }
-        EXPECT_EQ(ssboReads, 4u) << "the four SDF SSBO ring buffers must be declared reads";
+        EXPECT_EQ(ssboReads, 5u) << "the five SDF SSBO ring buffers must be declared reads";
 
         // (4) Slot-0 color attachment: the target, Clear (the DEFAULT load-op —
         //     the UI owns/clears the target, the editor chrome contract), Store,
@@ -345,11 +350,28 @@ TEST(UIManagerRenderRGTests, StalePublishIsNeverConsumed)
             {
                 EXPECT_TRUE(name == "UISdfPrims" || name == "UISdfClips" ||
                             name == "UISdfDrawOrder" || name == "UISdfTransforms" ||
-                            name == "UISdfOpaque")
+                            name == "UISdfShapeParts" || name == "UISdfOpaque")
                     << "unexpected UI-pass read of '" << name
                     << "' — a stale publish leaked through an aliased frame-local id";
             }
         }
+        frame.Execute();
+        dev->WaitForIdle();
+
+        // Removing and re-registering within the same frame must also forget the old publication.
+        // The frame stamp still matches, so only removal can prevent a stale read here.
+        frame.BeginFrame(3);
+        const auto oldSource = frame.CreateTexture("Test.Removed", MakeTargetDesc("Test.Removed"));
+        const auto target3 = frame.CreateTexture("Test.Target", MakeTargetDesc("Test.Target"));
+        fx.Ui->PublishExternalTextureRG("test_src", frame, oldSource);
+        fx.Ui->RemoveExternalTexture("test_src");
+        fx.Ui->SetExternalTextureRG("test_src", 128, 64, UI::UITextureSpace::SrgbAuthored(),
+                                    Rendering::TextureFormat::RGBA8_SRGB);
+        fx.Ui->Update(0.0f, false);
+        ASSERT_TRUE(fx.Ui->RenderRG(frame, target3, UI::UITargetSpace::LinearSdr()));
+        const auto pass3 = RGQuery::FindDeclared(frame.Graph(), RGQuery::Exact{"UI Overlay"});
+        ASSERT_NE(pass3, RenderGraph::kInvalidId);
+        EXPECT_FALSE(frame.Graph().HasReadAccess(pass3, oldSource.Id));
         frame.Execute();
         dev->WaitForIdle();
     }
@@ -526,6 +548,96 @@ TEST(UIManagerRenderRGTests, LargeUiGrowsThePrimitiveRing)
     dev->Shutdown();
 }
 
+namespace
+{
+// Exercise the real paint walk without counting the renderer's graph and driver allocations.
+uint64_t CountPaintRequests(UIManager& ui, Memory::CountWindow window)
+{
+    Memory::AllocationCountScope requests(window);
+    UIManagerSdfRingAccess::GeneratePrimitives(ui);
+    return requests.Count();
+}
+} // namespace
+
+TEST(UIManagerRenderRGTests, WarmFullPaintReusesScratchForClipsSortedChildrenAndOverlays)
+{
+    UITesting::IsolatedUIFixture fixture;
+    const bool built = fixture.Build(1.0f, R"(
+        <uielement id="root">
+            <uielement id="first" class="box" />
+            <uielement id="second" class="box" />
+            <uielement id="popup" class="box" />
+        </uielement>)", R"(
+        #root { width: 100px; height: 100px; overflow: hidden; }
+        .box { width: 20px; height: 20px; background-color: #306090; }
+        #first { z-index: 2; }
+        #second { z-index: 1; })");
+    if (!fixture.DeviceAvailable()) GTEST_SKIP() << fixture.Diagnostic();
+    ASSERT_TRUE(built) << fixture.Diagnostic();
+    auto& ui = fixture.Manager();
+    auto* popup = fixture.Element("popup");
+    ASSERT_NE(popup, nullptr);
+    popup->SetOverlayLayer(OverlayLayer::Dropdown);
+    for (int i = 0; i < 2; ++i)
+    {
+        ui.RequestExternalTextureRefresh();
+        fixture.StepFrame();
+    }
+    ASSERT_FALSE(fixture.Primitives("popup").empty());
+    const auto idle = CountPaintRequests(ui, Memory::CountWindow::ThisThread);
+    const auto before = UIManagerSdfRingAccess::DrawOrderVersion(ui);
+    ui.RequestExternalTextureRefresh();
+    const auto full = CountPaintRequests(ui, Memory::CountWindow::ThisThread);
+    EXPECT_GT(UIManagerSdfRingAccess::DrawOrderVersion(ui), before);
+    EXPECT_EQ(full, idle);
+}
+
+TEST(UIManagerRenderRGTests, WarmParallelPaintDrainAllocatesNothing)
+{
+    // The caller can claim both warm-up tasks. Prime the helper's thread-local
+    // scratch explicitly so its first use cannot fall inside the process count.
+    JobSystem::WorkStealingThreadPool pool(1);
+    bool warmed = false;
+    auto warmup = pool.Submit([&pool, &warmed] {
+        Memory::ScratchScope scratch;
+        warmed = JobSystem::WorkStealingThreadPool::IsComputeWorkerOf(&pool);
+    });
+    warmup.Wait();
+    ASSERT_TRUE(warmed);
+
+    UITesting::IsolatedUIFixture fixture;
+    constexpr size_t kBoxes = 16;
+    std::string xml = R"(<uielement id="root">)";
+    for (size_t i = 0; i < kBoxes; ++i)
+        xml += R"(<uielement class="box" />)";
+    xml += "</uielement>";
+    const bool built = fixture.Build(1.0f, xml, R"(
+        #root { width: 200px; height: 400px; display: flex; flex-direction: column; }
+        .box { width: 20px; height: 20px; background-color: #306090; })");
+    if (!fixture.DeviceAvailable()) GTEST_SKIP() << fixture.Diagnostic();
+    ASSERT_TRUE(built) << fixture.Diagnostic();
+    auto& ui = fixture.Manager();
+    ui.SetJobSystem(&pool);
+    ui.SetUpdateProfilingEnabled(true);
+    const auto& boxes = ui.GetRootElement()->GetChildren();
+    ASSERT_EQ(boxes.size(), kBoxes);
+    for (int i = 0; i < 3; ++i)
+    {
+        for (const auto& box : boxes)
+            box->MarkDirty(UIElement::VisualDirty);
+        ui.Update(0.016f, true);
+        const auto requests = CountPaintRequests(ui, Memory::CountWindow::Process);
+        if (i == 2)
+        {
+            const auto& history = ui.GetUpdateProfilingHistory();
+            ASSERT_FALSE(history.empty());
+            EXPECT_EQ(history.back().DrainItems, kBoxes);
+            EXPECT_GE(history.back().DrainParallelTasks, 2u);
+            EXPECT_EQ(requests, 0u);
+        }
+    }
+}
+
 // Steady-frame external texture publishing (SetExternalTextureRG, PublishExternalTextureRG,
 // and idempotent SetExternalTexture) must not allocate on the heap for already-registered
 // long texture names.
@@ -564,6 +676,46 @@ TEST(UIManagerRenderRGTests, WarmExternalTexturePublishAsksNoMemory)
         warmAllocs = scope.Count();
     }
     EXPECT_EQ(warmAllocs, 0u) << "warm external texture publishing allocated on the heap";
+}
+
+// A producer can drop the previous binding before checking that this frame has a replacement.
+// Alternate equally long names so the storage must also serve a different key.
+TEST(UIManagerRenderRGTests, WarmRemoveAndRepublishReusesLongTextureNames)
+{
+    if (!Memory::Testing::kEngineAllocationsCounted)
+        GTEST_SKIP() << Memory::Testing::kEngineAllocationsNotCounted;
+#if defined(_ITERATOR_DEBUG_LEVEL) && _ITERATOR_DEBUG_LEVEL != 0
+    GTEST_SKIP() << "the count needs a standard library that makes no request when it moves a string";
+#endif
+
+    UIManager ui(/*device=*/nullptr);
+    RenderGraph::RGFrame frame(/*device=*/nullptr, nullptr, nullptr, nullptr);
+    const auto publish = [&](std::string_view name)
+    {
+        ui.SetExternalTextureRG(name, 128, 64, UI::UITextureSpace::SrgbAuthored(),
+                                Rendering::TextureFormat::RGBA8_SRGB);
+        ui.PublishExternalTextureRG(name, frame, RenderGraph::RGTexture{1u});
+    };
+    constexpr std::string_view first = "mission_minimap_visible_terrain_texture";
+    constexpr std::string_view other = "mission_minimap_visited_terrain_texture";
+    publish(first);
+    ui.RemoveExternalTexture(first);
+    publish(first);
+
+    std::uint64_t requests = 0;
+    {
+        Memory::AllocationCountScope scope(Memory::CountWindow::ThisThread);
+        for (int i = 0; i < 4; ++i)
+        {
+            ui.RemoveExternalTexture(first);
+            ui.RemoveExternalTexture(first);
+            publish(other);
+            ui.RemoveExternalTexture(other);
+            publish(first);
+        }
+        requests = scope.Count();
+    }
+    EXPECT_EQ(requests, 0u);
 }
 
 // Warm RenderRG frames with a resolved deferred binding must not allocate more

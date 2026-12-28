@@ -81,7 +81,7 @@
       "id": "CascadedShadowMap",
       "maxShadowDistance": 200.0,
       "normalBias": 0.5,
-      "resolution": 2048,
+      "punctualResolution": 2048,
       "splitLambda": 0.75,
       "type": "ShadowMap"
     },

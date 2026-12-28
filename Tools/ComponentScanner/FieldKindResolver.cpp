@@ -55,6 +55,7 @@ constexpr std::pair<std::string_view, FieldKind> kKnownTypes[] = {
     {"EntityHandle", FieldKind::EntityHandle},
     {"RenderLayerMask", FieldKind::RenderLayerMask},
     {"WorldPosition", FieldKind::WorldPosition},
+    {"ProcessLifetimeText", FieldKind::Text},
 };
 
 // Types the registry reads as several elements of a scalar kind (Components/MathReflectionTraits.h).
@@ -136,7 +137,7 @@ ResolvedKind Resolve(const ReflectedField& field, const FlatMap<std::string, std
                      const EnumTable& enums)
 {
     std::string name = Simplify(field.Type);
-    if (const EnumDecl* enumDecl = enums.Match(name))
+    if (const EnumDecl* enumDecl = field.IncludedEnum ? enums.Of(field) : enums.Match(name))
         return {ResolveScalar(enumDecl->Underlying.value_or("int"), aliases), enumDecl, name};
 
     name = Simplify(ScopeLookup::FollowAliases(name, aliases, {}));

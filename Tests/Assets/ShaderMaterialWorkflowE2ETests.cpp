@@ -52,7 +52,6 @@ static void RegisterShaderAndMaterialTypes(AssetManager& am)
             return std::static_pointer_cast<Asset>(
                 std::make_shared<MaterialAsset>(metadata.Guid, metadata.Path));
         },
-        "Material Asset",
         100);
     (void)typeRegistry.RegisterAssetType(materialRegistration);
 
@@ -62,7 +61,7 @@ static void RegisterShaderAndMaterialTypes(AssetManager& am)
         {".shader", ".vert", ".frag", ".glsl", ".hlsl", ".comp", ".geom", ".shaderpkg", ".spv"},
         [](const AssetMetadata& metadata) -> SharedPtr<Asset>
         {
-            std::string ext = metadata.Path.extension().string();
+            std::string ext = metadata.Path.OnDisk().extension().string();
             for (auto& c : ext)
                 c = (char)std::tolower((unsigned char)c);
             if (ext == ".shader")
@@ -73,7 +72,6 @@ static void RegisterShaderAndMaterialTypes(AssetManager& am)
             // Source and other shader assets are not needed for this test.
             return nullptr;
         },
-        "Shader Asset",
         100);
     (void)typeRegistry.RegisterAssetType(shaderRegistration);
 }

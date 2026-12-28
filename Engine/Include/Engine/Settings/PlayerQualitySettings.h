@@ -1,8 +1,10 @@
 #pragma once
 
+#include "Engine/Rendering/AmbientOcclusion/GtaoQuality.h"
 #include "Engine/Rendering/AntiAliasing.h"
 #include "Engine/Rendering/DynamicResolutionController.h"
 #include "Engine/Rendering/MeshLODThresholds.h"
+#include "Engine/Rendering/PostProcessSettings.h"
 
 namespace GameEngine::Settings
 {
@@ -29,6 +31,12 @@ struct PlayerQualitySettings
     bool DrawWorldAtFullDensity = false;
     /// Screen-space error in pixels before a mesh changes to a simpler level of detail.
     float LodErrorBudgetPx = Rendering::kDefaultLodErrorBudgetPx;
+    /// The most a scene may spend on screen-space reflections. Not used with 2 or more MSAA samples, which
+    /// draw without them.
+    Engine::Renderer::ScreenSpaceReflectionsLimit ReflectionsLimit =
+        Engine::Renderer::ScreenSpaceReflectionsLimit::High;
+    /// The most a scene may spend on ambient occlusion.
+    Engine::Renderer::AmbientOcclusionLimit AmbientOcclusionLimit = Engine::Renderer::AmbientOcclusionLimit::High;
 
     bool operator==(const PlayerQualitySettings&) const = default;
 };

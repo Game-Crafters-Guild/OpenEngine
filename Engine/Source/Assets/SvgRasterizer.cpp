@@ -1,7 +1,6 @@
 #include "Assets/SvgRasterizer.h"
 
 #include "Logger/Logger.h"
-#include "Platform/Capabilities.h"
 
 #include <algorithm>
 #include <atomic>
@@ -11,7 +10,6 @@
 #include <system_error>
 
 #if defined(GE_HAVE_THORVG)
-#include <thread>
 #include <thorvg.h>
 #endif
 
@@ -19,8 +17,6 @@ namespace GameEngine {
 
 namespace
 {
-constexpr uint32 kMaxThorvgThreads = 4;
-
 // Accessed from multiple threads (editor settings write, asset loaders read).
 static std::atomic<float32> s_TextureDefaultSize{256.0f};
 
@@ -29,6 +25,8 @@ static std::once_flag s_ThorvgInitFlag;
 // Relaxed ordering is safe: std::call_once provides the happens-before
 // guarantee that makes the store in the lambda visible to all readers.
 static std::atomic<bool> s_ThorvgInitResult{false};
+// Held while ThorVG builds or tears down a document: both edit its process-wide image loader list, and removal takes no lock.
+static std::mutex s_ThorvgLoaderListMutex;
 
 #if defined(TVG_VERSION_MAJOR) && TVG_VERSION_MAJOR >= 1
 struct ThorvgPaintDeleter
@@ -70,15 +68,13 @@ static bool EnsureThorvgInitialized()
 {
     std::call_once(s_ThorvgInitFlag, []()
     {
-        // ThorVG's pool is additional to the engine's reserved workers.
-        // Zero selects its synchronous rasterizer without creating pthreads.
-        const uint32 threads = Platform::SupportsAuxiliaryThreadPools()
-            ? std::min(kMaxThorvgThreads, std::max(1u, std::thread::hardware_concurrency()))
-            : 0u;
+        // Zero threads: ThorVG rasterizes on the calling thread and starts no pool.
+        // Callers spread documents over the engine's job workers.
+        constexpr uint32 kLibraryThreads = 0;
 #if defined(TVG_VERSION_MAJOR) && TVG_VERSION_MAJOR >= 1
-        const tvg::Result r = tvg::Initializer::init(threads);
+        const tvg::Result r = tvg::Initializer::init(kLibraryThreads);
 #else
-        const tvg::Result r = tvg::Initializer::init(tvg::CanvasEngine::Sw, threads);
+        const tvg::Result r = tvg::Initializer::init(tvg::CanvasEngine::Sw, kLibraryThreads);
 #endif
         if (r != tvg::Result::Success)
         {
@@ -134,6 +130,7 @@ bool GetSvgSourceSize(const std::string& svgUtf8,
     if (svgUtf8.empty() || !EnsureThorvgInitialized())
         return false;
 
+    const std::lock_guard<std::mutex> loaderListLock(s_ThorvgLoaderListMutex);
     ThorvgPicturePtr picture = MakeThorvgPicture();
     if (!picture)
         return false;
@@ -231,9 +228,10 @@ ThorvgPicturePtr LoadSvgPicture(const std::string& svgUtf8, const char* caller, 
 
 // Draw a loaded picture into a width x height RGBA8 buffer. The picture is
 // sized to the whole canvas; the SVG's own preserveAspectRatio decides how a
-// box of another aspect is filled.
+// box of another aspect is filled. The caller holds `loaderListLock`; it is
+// released only for the draw and held again when this returns.
 bool RasterizeSvgPicture(ThorvgPicturePtr picture, uint32 width, uint32 height, const char* caller,
-                         SvgRasterizedImage& outImage)
+                         std::unique_lock<std::mutex>& loaderListLock, SvgRasterizedImage& outImage)
 {
     picture->size(static_cast<float>(width), static_cast<float>(height));
 
@@ -278,14 +276,23 @@ bool RasterizeSvgPicture(ThorvgPicturePtr picture, uint32 width, uint32 height, 
         return false;
     }
 
+    // The update ends the document's scene build, so the draw touches no shared loader state.
+    const tvg::Result updateResult = canvas->update();
+    if (updateResult != tvg::Result::Success)
+    {
+        Logger::Log::Error("{}: ThorVG update failed, error {}", caller, static_cast<int>(updateResult));
+        return false;
+    }
+
+    loaderListLock.unlock();
     const tvg::Result drawResult = canvas->draw();
+    const tvg::Result syncResult = drawResult == tvg::Result::Success ? canvas->sync() : drawResult;
+    loaderListLock.lock();
     if (drawResult != tvg::Result::Success)
     {
         Logger::Log::Error("{}: ThorVG draw failed, error {}", caller, static_cast<int>(drawResult));
         return false;
     }
-
-    const tvg::Result syncResult = canvas->sync();
     if (syncResult != tvg::Result::Success)
     {
         Logger::Log::Error("{}: ThorVG sync failed, error {}", caller, static_cast<int>(syncResult));
@@ -383,6 +390,7 @@ bool RasterizeSvgToRgbaAtSize(const std::string& svgUtf8,
     constexpr const char* kCaller = "RasterizeSvgToRgbaAtSize";
     float fw = 0.0f;
     float fh = 0.0f;
+    std::unique_lock<std::mutex> loaderListLock(s_ThorvgLoaderListMutex);
     ThorvgPicturePtr picture = LoadSvgPicture(svgUtf8, kCaller, fw, fh);
     if (!picture)
         return false;
@@ -395,7 +403,7 @@ bool RasterizeSvgToRgbaAtSize(const std::string& svgUtf8,
             "RasterizeSvgToRgbaAtSize: invalid source {}x{} or target size {}", fw, fh, targetPixels);
         return false;
     }
-    return RasterizeSvgPicture(std::move(picture), width, height, kCaller, outImage);
+    return RasterizeSvgPicture(std::move(picture), width, height, kCaller, loaderListLock, outImage);
 #endif
 }
 
@@ -419,16 +427,18 @@ bool RasterizeSvgToRgbaAtDimensions(const std::string& svgUtf8,
     }
     float fw = 0.0f;
     float fh = 0.0f;
+    std::unique_lock<std::mutex> loaderListLock(s_ThorvgLoaderListMutex);
     ThorvgPicturePtr picture = LoadSvgPicture(svgUtf8, kCaller, fw, fh);
     if (!picture)
         return false;
 
     const uint32 factor = SupersampleFactor(width, height);
     if (factor == 1)
-        return RasterizeSvgPicture(std::move(picture), width, height, kCaller, outImage);
+        return RasterizeSvgPicture(std::move(picture), width, height, kCaller, loaderListLock, outImage);
     SvgRasterizedImage fine;
-    if (!RasterizeSvgPicture(std::move(picture), width * factor, height * factor, kCaller, fine))
+    if (!RasterizeSvgPicture(std::move(picture), width * factor, height * factor, kCaller, loaderListLock, fine))
         return false;
+    loaderListLock.unlock();
     BoxFilterDown(fine, factor, width, height, outImage);
     return true;
 #endif

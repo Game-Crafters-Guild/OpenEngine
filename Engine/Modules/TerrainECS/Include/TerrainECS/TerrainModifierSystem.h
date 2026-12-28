@@ -46,7 +46,7 @@
 #include <vector>
 
 namespace GameEngine { class SceneLoadTracker; }
-namespace GameEngine::Mathematics { struct AABB; }
+namespace GameEngine::Mathematics { struct AABB; struct Vector2; }
 namespace GameEngine::Components { struct WorldTransform; }
 
 namespace GameEngine::PageStreaming
@@ -69,6 +69,8 @@ struct TerrainSurfaceBakeInputs;
 struct TerrainGrassComposeRequest;
 struct TerrainGrassComposeTarget;
 class TerrainModifierStackFrames;
+struct FrameGroundDirt;
+struct GroundBox;
 
 // ---- Shape falloff ---------------------------------------------------------
 
@@ -512,6 +514,13 @@ struct ResolvedModifier
     ZoneTexelView ZoneTexels;
 };
 
+/// Two hashes of what one modifier writes, both without the version of a zone's payload.
+struct ModifierHashes
+{
+    uint64 Geometry = 0;       ///< Every input.
+    uint64 ApartFromCurve = 0; ///< Every input but the curve of a spline shape.
+};
+
 /// What one gather resolved: the stacks and all that their entries point at. Each gather makes a new one and writes it
 /// only before it gives it out, so a bake that holds it reads the same bytes while later gathers, cache evictions and
 /// scene edits run. The Terrain panel's list is another type (TerrainModifierStackEntry, CollectTerrainModifierStack).
@@ -524,6 +533,10 @@ struct ModifierStack
     std::vector<ResolvedModifier> GrassModifiers;
     std::vector<ResolvedModifier> ColorZones; ///< The colour writers, in bake order.
     uint64 ColorZonesStamp = 0;               ///< The state of every colour writer, hashed into one value.
+    /// The hashes of each entry of the three lists, in the same order. Only the gathered stack holds them.
+    std::vector<ModifierHashes> AppliedHashes;
+    std::vector<ModifierHashes> GrassHashes;
+    std::vector<ModifierHashes> ColorZoneHashes;
     /// What ResolvedSpline, the rule effects and Route point into. Deques: an append moves no earlier entry.
     std::deque<Spline::SplineData> TransformedSplines;
     std::deque<Components::TerrainSurfaceRulesEffect> ResolvedRuleBlocks;
@@ -580,34 +593,6 @@ float32 ComputeWeight(const ResolvedModifier& mod, float32 worldX, float32 world
 // The entity's yaw in radians from its world basis: atan2 of the turned +Z's X and Z, so +yaw sends
 // +Z toward +X. The bake, the footprint outline and the zone brush all read the turn through it.
 float32 ExtractYaw(const Components::WorldTransform& xf);
-
-// Per-modifier record from the last applied bake: identity, state hash, and
-// world-space bounds. Diffed against the current gather to compute the dirty
-// region (old bounds ∪ new bounds of every modifier whose state changed).
-struct ModifierBakeSnapshot
-{
-    ECS::EntityHandle Entity{};
-    ResolvedModifier::Type ModType;
-    // Geometry/param hash WITHOUT the zone payload version: a change here means
-    // the modifier moved/rotated/scaled or a parameter changed → dirty old ∪
-    // new bounds. Equal to the full state hash for non-zone modifiers.
-    uint64 GeometryHash = 0;
-    // Zone payload DataVersion (0 for non-zone modifiers). A change here with an unchanged GeometryHash
-    // is a payload change: the region diff asks the store for the texels to repair.
-    uint64 PayloadVersion = 0;
-    // The payload that PayloadVersion belongs to. A version says nothing about another payload.
-    GUID PayloadGuid{};
-    Mathematics::WorldBounds Box; // ExactModifierBox
-    // Sphere placement (spherical terrains): the modifier's exact world position + world-metre footprint
-    // radius at bake time, so the next bake's region diff can classify its OLD footprint to cube-
-    // face rects (the sphere analogue of the world-XZ Bounds above). Unused for planar terrains.
-    Mathematics::WorldPosition Position{};
-    float32 FootprintRadius = 0.0f;
-    // Recorded rather than re-derived from ModType: a volume's answer depends on
-    // its effect stack, which the snapshot deliberately does not keep.
-    bool SplatOnly = false;       // contributed nothing to the heightfield
-    bool SphereSupported = false; // had a sphere bake path
-};
 
 // The world position of each column and row of a splat grid, and the grid's spacing. A surface
 // page takes each texel's position from the tile that owns the sample, so it matches the tile bake.
@@ -781,10 +766,18 @@ public:
     /// settle bake do not raise it. Any thread.
     static uint64 GetGatherCount();
 
+    /// The Editor turns this on for its world in Edit: each tiled terrain then measures the walls of its flatten
+    /// volumes after an edit and logs them (FlattenWall.h). Off by default, so a game measures and logs nothing, and
+    /// off in the Editor's Play. A measure that runs when it turns off still lands. Main thread.
+    void SetFlattenWallsMeasured(bool measured);
+
+    // Test seam: blocks until every flatten-wall measure started so far has ended; the next Update delivers it.
+    void WaitForFlattenWallsForTests();
+
     // Test seam: the edge of one cell of GetAppliedGroundRevisionIn, in meters.
     static constexpr float32 GetAppliedGroundCellMetresForTests() { return kAppliedGroundCellMetres; }
-    // Test seam: the most cells one bake of GetAppliedGroundRevisionIn records cell by cell.
-    static constexpr int64 GetMaxAppliedGroundCellsPerBakeForTests() { return kMaxAppliedGroundCellsPerBake; }
+    // Test seam: the most cells of one changed box that GetAppliedGroundRevisionIn records cell by cell.
+    static constexpr int64 GetMaxAppliedGroundCellsPerBoxForTests() { return kMaxAppliedGroundCellsPerBox; }
     // Test seam: the most wide-bake spans GetAppliedGroundRevisionIn keeps.
     static constexpr size_t GetMaxAppliedGroundSpansForTests() { return kMaxAppliedGroundSpans; }
 
@@ -806,13 +799,15 @@ public:
     uint32 GetLastBakeBandCountForTests() const { return m_LastBakeBandCount; }
     // The work of the last CPU splat pass of a single terrain or of a tiled terrain's regions: the
     // texels it baked, the samples its rules measured, the most tile rule-height windows it held at
-    // once, and the window samples it composed rather than read from a tile. Terrain.BakeTiming reports them.
+    // once, the window samples it composed rather than read from a tile, and whether jobs of the pool baked it.
+    // Terrain.BakeTiming reports the counts.
     struct SplatBakeCounts
     {
         uint64 Texels = 0;
         uint64 MeasuredSamples = 0;
         uint32 WindowPeak = 0;
         uint64 ComposedSamples = 0;
+        bool OnPool = false;
     };
     SplatBakeCounts GetLastSplatBakeCountsForTests() const { return m_LastSplatBakeCounts; }
     // Row bands the last streamed arrival's height compose fanned out; 0 when it ran whole.
@@ -876,6 +871,29 @@ private:
                                       uint32 stride, std::size_t firstTile, std::size_t endTile,
                                       std::span<TerrainHeightRange> outTileRanges);
 
+    // The flatten volumes of `modifiers` that make too steep a wall on the terrain at `placement`, worst first
+    // (FlattenWall.h). Reads the composed ground at stations along each volume's edge (16 m apart on a spline), before
+    // the volume and after it, never at every sample. RequestFlattenWalls calls it; it takes one volume after another.
+    // Once `abort` is set, it stops between two stations or two readings and returns no walls.
+    static std::vector<FlattenWall> FindFlattenWalls(const TiledTerrainPlacement& placement, float32 heightScale,
+                                                     float32 terrainOriginY,
+                                                     const std::vector<ResolvedModifier>& modifiers,
+                                                     const std::atomic<bool>& abort);
+    // The worst wall that the flatten volume modifiers[index] makes (the widest Falloff), or none: the ground that
+    // the entries ahead of it compose against the ground with it, at its edge stations. A wall carries the Falloff that
+    // removes it, found by reading the edge again at trial Falloffs. `scratch` is a reused 2 x 2 field.
+    static std::optional<FlattenWall> MeasureFlattenWall(const TiledTerrainPlacement& placement, float32 spacing,
+                                                         float32 heightScale, float32 terrainOriginY,
+                                                         std::span<const ResolvedModifier> modifiers,
+                                                         std::size_t index, Terrain::HeightfieldData& scratch,
+                                                         const std::atomic<bool>& abort);
+    // The world Y of the ground that `modifiers` compose at each frame position of `points`, into `outHeights`, by the
+    // bake's two steps (FillTiledBaseRegion, ApplyHeightModifiers) on `scratch`, a field of one sample `spacing`.
+    static void ComposeGroundAt(const TiledTerrainPlacement& placement, float32 spacing, float32 heightScale,
+                                float32 terrainOriginY, std::span<const ResolvedModifier> modifiers,
+                                std::span<const Mathematics::Vector2> points, std::span<float32> outHeights,
+                                Terrain::HeightfieldData& scratch);
+
     // Cache lookup + synchronous decode on miss (masks are small and the
     // gather is already change-gated). Never returns null; failed decodes
     // negative-cache as flat white until the next hot-reload eviction.
@@ -909,13 +927,16 @@ private:
     //
     // `exactOrigin` is the exact world position of sample (0, 0) (Y unused): a sample past the near band
     // evaluates each modifier in its own frame from it (SampleFrameOf).
+    //
+    // `modifiers` is a run of a stack in bake order: the whole stack, or the entries ahead of one volume, which gives
+    // the ground that volume meets.
     static void ApplyHeightModifiers(Terrain::HeightfieldData& heightfield,
                                      float32 worldSizeX, float32 worldSizeZ,
                                      float32 heightScale,
                                      float32 terrainOriginX, float32 terrainOriginY,
                                      float32 terrainOriginZ,
                                      const Mathematics::WorldPosition& exactOrigin,
-                                     const std::vector<ResolvedModifier>& modifiers,
+                                     std::span<const ResolvedModifier> modifiers,
                                      int32 regionMinX, int32 regionMinZ,
                                      int32 regionMaxX, int32 regionMaxZ);
 
@@ -1003,46 +1024,6 @@ private:
     // The last gather's stack in the bake frame that `tiled` holds (TiledTerrainData::BakeFrame).
     const std::shared_ptr<const ModifierStack>& StackInFrameOf(const TiledTerrainData& tiled) const;
 
-    // Accumulated dirty bounds (union of changed modifier footprints) in one terrain's bake frame
-    // (WorldDirtyUnion::InFrame). Shared by the single-terrain and tiled bake paths.
-    struct DirtyUnion
-    {
-        float32 MinX = 0.0f, MinZ = 0.0f, MaxX = 0.0f, MaxZ = 0.0f;
-        bool Any = false;
-        void Add(float32 minX, float32 minZ, float32 maxX, float32 maxZ)
-        {
-            if (!Any)
-            {
-                MinX = minX; MinZ = minZ; MaxX = maxX; MaxZ = maxZ;
-                Any = true;
-            }
-            else
-            {
-                MinX = std::min(MinX, minX);
-                MinZ = std::min(MinZ, minZ);
-                MaxX = std::max(MaxX, maxX);
-                MaxZ = std::max(MaxZ, maxZ);
-            }
-        }
-    };
-
-    // Accumulated dirty bounds in world meters, in double (ExactModifierBox). Each terrain takes them in its frame.
-    struct WorldDirtyUnion
-    {
-        Mathematics::WorldBounds Box;
-        bool Any = false;
-        void Add(const Mathematics::WorldBounds& box)
-        {
-            Box = Any ? Mathematics::WorldBounds{Mathematics::WorldPosition::Min(Box.Min, box.Min),
-                                                 Mathematics::WorldPosition::Max(Box.Max, box.Max)}
-                      : box;
-            Any = true;
-        }
-        // The bounds in `frame`: each minus the frame's anchor, rounded outward to 32 bits. Near the origin a bound
-        // of a 32-bit box stays its own value; an infinite bound stays infinite.
-        DirtyUnion InFrame(const TerrainBakeFrame& frame) const;
-    };
-
     // Brings the tiled terrain's height page overlay (TiledTerrainData::PageOverlay) up to
     // `modifiers` after a bake: the composed height minus the base under each height modifier's
     // lattice bounds, written into the layer it holds over `heightDirty` only after an edit
@@ -1051,7 +1032,7 @@ private:
     // `readBakedTiles`: the tiles' CPU heights are current, so the overlay reads them, not composes.
     void BakeHeightPageOverlay(TiledTerrainData& tiled, float32 heightScale, float32 terrainOriginY,
                                const std::vector<ResolvedModifier>& modifiers, bool fullBake,
-                               const DirtyUnion& heightDirty, bool readBakedTiles);
+                               const FrameGroundDirt& heightDirty, bool readBakedTiles);
     // The height under `modifiers` (BuildLatticeBlock with `bakedTiles`) minus the composed base over band
     // [x0, x1] x [z0, z1] of lattice rect `write`, into `deltas` (row-major over `write`). Returns the samples
     // composed under `modifiers`; leaves `deltas` unchanged when the block does not build.
@@ -1063,13 +1044,13 @@ private:
 
     // Publishes the level-0 rect a bake of `tiled` changed on its surface (TiledTerrainData::
     // SurfaceChanged): every sample on a full bake, else the samples the height and splat dirt reach. The dirt is in
-    // the terrain's bake frame (WorldDirtyUnion::InFrame).
-    static void PublishSurfaceChanged(TiledTerrainData& tiled, bool fullBake, const DirtyUnion& heightDirty,
-                                      const DirtyUnion& splatDirty);
+    // the terrain's bake frame (GroundDirt::InFrame).
+    static void PublishSurfaceChanged(TiledTerrainData& tiled, bool fullBake,
+                                      const FrameGroundDirt& splatDirty);
     // Publishes the level-0 rect a grass compose of `tiled` changes on its grass planes
     // (TiledTerrainData::SurfaceChanged): every sample when `entire`, else the samples `dirty` reaches. `dirty` is in
     // the terrain's bake frame, as the grass compose is.
-    static void PublishGrassSurfaceChanged(TiledTerrainData& tiled, bool entire, const DirtyUnion& dirty);
+    static void PublishGrassSurfaceChanged(TiledTerrainData& tiled, bool entire, const FrameGroundDirt& dirty);
 
     // BakeHeightPageOverlay for every tiled terrain that awaits its overlay
     // (TiledTerrainData::AwaitsPageOverlay) under an unchanged modifier set, in the terrain's bake frame.
@@ -1080,10 +1061,10 @@ private:
     // global height range + paint modifiers. Records the baked range so a later
     // region bake can tell whether the range shifted. Appends each baked tile's
     // coord to outBakedTiles (the runtime debug signal prints signed pairs).
-    // gpuEvalSkip (GE_TERRAIN_GPU_BAKE, slice-1c): when true, the per-texel height
-    // evaluation + all height-derived CPU work (range, splat, quadtree, dirty marking)
-    // is SKIPPED — each affected tile is recorded into TiledTerrainData::GpuBakeBatch and
-    // the GPU produces the height, with the settle readback later refreshing the CPU store.
+    // gpuEvalSkip: when true, the per-texel height evaluation + all height-derived CPU work
+    // (range, splat, quadtree, dirty marking) is SKIPPED — each affected tile is recorded into
+    // TiledTerrainData::GpuBakeBatch and the GPU produces the height, with the settle readback
+    // later refreshing the CPU store.
     // The bake composes from the last gather's stack (m_Stack).
     void BakeTiledFull(TiledTerrainData& tiled, float32 heightScale, float32 terrainOriginY,
                        std::vector<TileCoord>& outBakedTiles, bool gpuEvalSkip);
@@ -1097,11 +1078,10 @@ private:
     // it) without re-baking any untouched heights.
     void BakeTiledRegion(TiledTerrainData& tiled, float32 heightScale, float32 terrainOriginY,
                          const std::vector<ResolvedModifier>& modifiers,
-                         const DirtyUnion& heightDirty, const DirtyUnion& splatDirty,
+                         const FrameGroundDirt& heightDirty, const FrameGroundDirt& splatDirty,
                          std::vector<TileCoord>& outBakedTiles, bool gpuEvalSkip);
 
-    // RunRowBands over m_JobPool, under the GE_TERRAIN_MODIFIER_PARALLEL switch; records the band
-    // count in m_LastBakeBandCount. Returns true when it fanned out.
+    // RunRowBands over m_JobPool; records the band count in m_LastBakeBandCount. Returns true when it fanned out.
     bool RunBakeRowBands(std::span<const BakeBandRegion> regions, int32 bandRows, ShortLastBand shortLastBand,
                          const std::function<void(std::size_t, int32, int32, int32, int32)>& rowFn);
 
@@ -1228,7 +1208,7 @@ private:
                              float32 planetRadius, const Mathematics::WorldPosition& planetCenter,
                              const Components::TerrainPlanetRelief& relief,
                              const std::vector<ResolvedModifier>& modifiers,
-                             const std::vector<uint64>& modifierGeometryHashes, bool fullBake);
+                             bool fullBake);
 
     // What the change gate saw this frame.
     enum class ChangeGateResult : uint8
@@ -1238,23 +1218,18 @@ private:
         // No input of the gather changed, but the terrain state changed, a streamed tile waits for its
         // modifier bake, or a terrain waits for its height page overlay. The bake reads the last gather.
         BakeOwed,
-        // An input of the gather changed, or the gate is off: gather again.
+        // An input of the gather changed: gather again.
         InputsChanged,
     };
 
-    // Returns InputsChanged when an input of the gather changed or gating is off, BakeOwed when only a
-    // bake is owed (the gather reads no terrain state), else Quiet. It scans the types of
-    // ModifierRootComponents and ModifierEffectComponents, so it cannot drift from GatherModifiers.
+    // Returns InputsChanged when an input of the gather changed, BakeOwed when only a bake is owed (the
+    // gather reads no terrain state), else Quiet. It scans the types of ModifierRootComponents and
+    // ModifierEffectComponents, so it cannot drift from GatherModifiers.
     ChangeGateResult ConsumeChangeGate(ECS::World& world, TerrainService& terrainService);
 
     // Hash of all state that affects a modifier's output (fields + spline
     // version + zone payload version).
     static uint64 HashModifierState(const ResolvedModifier& mod);
-
-    // Geometry/parameter hash EXCLUDING the zone payload version. Recorded in
-    // the bake snapshot so a pure brush stroke (payload-only change) is
-    // distinguishable from a move/param edit in the region diff (design §3.2).
-    static uint64 HashModifierGeometry(const ResolvedModifier& mod);
 
     // Work-stealing pool captured from the World at Update entry, used to fan the
     // large-region bake's per-tile height/splat passes across workers. Null (no
@@ -1295,29 +1270,24 @@ private:
     void AddGrassComposeTarget(TerrainGrassComposeRequest& request, TerrainGrassComposeTarget target,
                                const TerrainGrassField& field, uint32 w, uint32 h, float32 sizeX, float32 sizeZ,
                                float32 originX, float32 originZ, const Mathematics::WorldPosition& exactOrigin,
-                               bool full, const DirtyUnion& dirty) const;
-    struct GrassBakeSnapshot
-    {
-        ECS::EntityHandle Entity;
-        uint64 Hash;
-        Mathematics::WorldBounds Box; // ExactModifierBox
-    };
-    std::vector<GrassBakeSnapshot> m_LastGrassSnapshot;
-    uint64 m_LastGrassHash = 0;
-    uint64 m_LastGrassTerrainHash = 0;
-    bool m_HasGrassBaseline = false;
-    // True when m_Stack->GrassModifiers is the stack `snapshot` records, in order.
-    bool GrassStackMatches(const std::vector<GrassBakeSnapshot>& snapshot) const;
-    // The grass compose runs as a job on m_JobPool, off the frame. m_LastGrass* above is the stack
-    // the fields show; m_RequestedGrassBaseline is the one the newest request composes, and becomes
-    // m_LastGrass* when its result swaps in. A field keeps showing its last result meanwhile, and
-    // one that never had a result holds its terrain's grass back (TerrainGrassField::GatesPlacement).
+                               bool full, const FrameGroundDirt& dirty) const;
+    // A grass stack that the fields show or a request composes, and the terrain state it composes for.
     struct GrassBaseline
     {
-        std::vector<GrassBakeSnapshot> Snapshot;
-        uint64 Hash = 0;
+        // Its GrassModifiers are the grass stack. The newest gather whose grass stack is the same one, so no older
+        // gather stays alive.
+        std::shared_ptr<const ModifierStack> Stack = std::make_shared<const ModifierStack>();
+        uint64 Hash = 0; // the hashes folded into one
         uint64 TerrainHash = 0;
     };
+    GrassBaseline m_LastGrassBaseline;
+    bool m_HasGrassBaseline = false;
+    // True when m_Stack->GrassModifiers is the stack `baseline` records, in order.
+    bool GrassStackMatches(const GrassBaseline& baseline) const;
+    // The grass compose runs as a job on m_JobPool, off the frame. m_LastGrassBaseline is the stack
+    // the fields show; m_RequestedGrassBaseline is the one the newest request composes, and becomes
+    // m_LastGrassBaseline when its result swaps in. A field keeps showing its last result meanwhile, and
+    // one that never had a result holds its terrain's grass back (TerrainGrassField::GatesPlacement).
     GrassBaseline m_RequestedGrassBaseline;
     // One compose covers the grass fields of every terrain, so the grass jobs have one key.
     enum class GrassComposeKey : uint8 { EveryTerrain };
@@ -1338,6 +1308,31 @@ private:
     ComposedRangeJobs m_ComposedRanges;
     // Writes a finished range on its set while the set lives.
     static void DeliverComposedRange(TerrainService& terrainService, ComposedRangeResult&& result);
+    // The flatten walls of one tiled set, and its terrain entity, as its job gives them.
+    struct FlattenWallResult
+    {
+        TiledTerrainHandle Handle;
+        ECS::EntityHandle Terrain;
+        std::vector<FlattenWall> Walls;
+    };
+    // One flatten-wall job for each tiled set, keyed by its handle, as m_ComposedRanges.
+    using FlattenWallJobs = JobSystem::CoalescedJobs<uint64, FlattenWallResult>;
+    FlattenWallJobs m_FlattenWallJobs;
+    // SetFlattenWallsMeasured; the Editor sets it between frames, and the update reads it on its wave's thread.
+    std::atomic<bool> m_FlattenWallsMeasured{false};
+    // For each tiled set (by its job key), the volumes of the walls that its last log line counted. A world reset
+    // clears it, so the next measure logs again.
+    FlatMap<uint64, std::vector<ECS::EntityHandle>> m_FlattenWallsLogged;
+    // Asks for the walls of the set of `terrain` under `key` from the last gather's stack: a job on the pool (the
+    // newest request of a set wins and stops the running one), or on this thread with no pool. Nothing of the frame
+    // or of a bake waits for it. Asks nothing while SetFlattenWallsMeasured is off.
+    void RequestFlattenWalls(ECS::World& world, ECS::EntityHandle terrain, TiledTerrainData& tiled,
+                             TiledTerrainHandle handle, float32 heightScale, float32 terrainOriginY, uint64 key);
+    // Stores a measure's walls on its set. Logs one line for the terrain when a volume has a wall that its last line
+    // did not count: how many volumes make one, and the worst.
+    void TakeFlattenWalls(ECS::World& world, FlattenWallResult&& result, TiledTerrainData& tiled);
+    // Stores a new measure of the flatten walls of `tiled`, worst first, and moves FlattenWallRevision on.
+    static void StoreFlattenWalls(TiledTerrainData& tiled, std::vector<FlattenWall> walls);
     // The fields whose first result the newest started grass job composes. Update publishes it to
     // m_FirstGrassFieldsComposing while that job's key is busy, else 0; the load gate reads the atomic.
     uint32 m_FirstGrassFieldsInJob = 0;
@@ -1365,13 +1360,13 @@ private:
     // The world XZ cell of GetAppliedGroundRevisionIn, from the world origin, in meters. 128 m holds
     // a 16 km terrain in 16384 cells.
     static constexpr float32 kAppliedGroundCellMetres = 128.0f;
-    // The most cells one bake raises cell by cell. A bake over more cells is kept as one span.
-    static constexpr int64 kMaxAppliedGroundCellsPerBake = 1024;
-    // The most wide-bake spans kept. A new span joins each kept span it has a cell in common with. When a new
+    // The most cells one changed box raises cell by cell. A box over more cells is kept as one span.
+    static constexpr int64 kMaxAppliedGroundCellsPerBox = 1024;
+    // The most spans of wide boxes kept. A new span joins each kept span it has a cell in common with. When a new
     // span does not fit, the oldest span raises the floor.
     static constexpr size_t kMaxAppliedGroundSpans = 64;
-    // The cells [FirstX, LastX] x [FirstZ, LastZ] that hold the wide bakes, each over more than
-    // kMaxAppliedGroundCellsPerBake cells, whose cells overlap. Revision is that of the last of them.
+    // The cells [FirstX, LastX] x [FirstZ, LastZ] that hold the wide boxes, each over more than
+    // kMaxAppliedGroundCellsPerBox cells, whose cells overlap. Revision is that of the last of them.
     struct AppliedGroundSpan
     {
         int32 FirstX = 0;
@@ -1381,7 +1376,8 @@ private:
         uint64 Revision = 0;
     };
     // Records a bake that moved ground at m_AppliedGroundRevision: everywhere, or over `heightDirty`.
-    void RaiseAppliedGround(bool fullBake, const DirtyUnion& heightDirty);
+    void RaiseAppliedGround(bool fullBake, const FrameGroundDirt& heightDirty);
+    void RaiseAppliedGroundIn(const GroundBox& box);
     // The applied-ground revision of every cell, of the edited cells by packed cell coordinate, and of the
     // wide bakes, oldest first. All only rise; a tile that arrives later reads the floor, a span or a cell.
     uint64 m_AppliedGroundFloor = 0;
@@ -1410,7 +1406,8 @@ private:
     // Region diffing state: what the last applied bake looked like. A region re-bake needs a
     // baseline bake (m_HasBaselineBake); a terrain whose own state changed since its last bake
     // takes a full bake instead (m_TerrainBakeRecords).
-    std::vector<ModifierBakeSnapshot> m_LastBakeSnapshot;
+    // The newest gather whose applied modifiers are those that the ground shows, so no older gather stays alive.
+    std::shared_ptr<const ModifierStack> m_BakedStack = std::make_shared<const ModifierStack>();
     uint64 m_LastTerrainStateHash = 0;
     bool m_HasBaselineBake = false;
 
@@ -1539,8 +1536,7 @@ private:
     // so the release settle stays byte-identical to a fresh full bake of the final
     // position (settle diff = last-preview bounds ∪ final bounds). Payload edits
     // (brush strokes) are never coalesced (already sub-rect-scoped, and they need
-    // live feedback). Kill switch: GE_TERRAIN_MODIFIER_COALESCE=0 restores the
-    // per-frame bake.
+    // live feedback).
     //
     // The cadence adapts to the measured main-thread bake cost (kPreviewBudget-
     // Fraction): a cheap bake (small terrain, or a GPU-eval-skip preview that only

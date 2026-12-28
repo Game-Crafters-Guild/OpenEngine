@@ -1,6 +1,8 @@
 #pragma once
 
 #include "Jobs/IHotReloadTransport.h"
+#include <chrono>
+#include <filesystem>
 #include <string>
 
 namespace GameEngine
@@ -22,6 +24,8 @@ class PipeTransport : public IHotReloadTransport
     bool TryConnectOnce(int waitMs = 0);
     bool SendRequest(const std::string& requestJson, std::string& outResponse) override;
     void Close() override;
+    // The process id of the host that held the last request for CompileReplyLimit() with no reply, or 0.
+    int HostPastReplyLimit() const { return m_HostPastReplyLimit; }
 
 #if defined(PLATFORM_LINUX) || defined(PLATFORM_MACOS)
     // Diagnostics/testing helper: populated during Connect().
@@ -39,6 +43,28 @@ class PipeTransport : public IHotReloadTransport
 #else
 #   error "PipeTransport is not supported on this platform"
 #endif
+    int m_HostPastReplyLimit = 0;
 };
+
+// The longest a compile request waits for its reply while its host runs.
+std::chrono::milliseconds CompileReplyLimit();
+
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_MACOS)
+// How a reply read ended.
+enum class PipeReplyEnd
+{
+    Line,           // a whole line came
+    NoLine,         // end of stream, an error, or the deadline with no line
+    HostPastLimit,  // process busyPeerPid ran for CompileReplyLimit() and sent no whole line
+};
+
+// Reads one reply line from a connected socket. Ends at the line's end, at end of stream, or after
+// idleTimeoutMs (milliseconds) with no byte. While process busyPeerPid (0: none) runs, the wait goes on,
+// for CompileReplyLimit() at most.
+PipeReplyEnd ReadPipeReplyLine(int socketFd, std::string& outResponse, int idleTimeoutMs, int busyPeerPid);
+
+// The path of the Unix domain socket of a pipe.
+std::filesystem::path PipeSocketPath(const std::string& pipeNameUtf8);
+#endif
 
 } // namespace GameEngine

@@ -3,6 +3,7 @@
 #include "Engine/GameUI/GameplayUI.h"
 #include "AssetCore/Asset.h"
 #include "Components/UI/UIDocument.h"
+#include "Types/PathUtils.h"
 // JobSystem types must be fully defined before the ECS Query template (Query.h
 // uses JobSystem::TaskHandle for its parallel paths). A normal system TU gets
 // these transitively via its system header; GameUIHost has no such header.
@@ -16,7 +17,7 @@
 #include "Input/InputSystem.h" // kKeyActionRelease
 #include "Input/KeyCodes.h"
 #include "Logger/Logger.h"
-#include "Rendering/Common/Utils.h"                // Rendering::Utils::ReadFile
+#include "FileSystem/SharedFileRead.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"     // RGLoadOp, RGTexture (full)
 #include "UI/Assets/UILayoutAsset.h"
 #include "UI/Assets/UIStyleAsset.h"
@@ -32,6 +33,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace GameEngine {
@@ -113,16 +115,23 @@ std::unique_ptr<GameUIHost> GameUIHost::CreateForHost(
 
 // The default HUD font is the same ~515KB TTF for every host; read it once per
 // process and share the bytes so N hosts (Player + editor Game View + up to one
-// per Scene View pane) don't each re-read it from disk. References into the cache
+// per Scene View pane) don't each read it again. References into the cache
 // stay valid across later inserts (unordered_map never relocates elements).
-static const std::vector<uint8_t>& ReadDefaultFontBytesCached(const std::string& path)
+static const std::vector<uint8_t>& ReadDefaultFontBytesCached(const std::filesystem::path& path)
 {
     static std::mutex mutex;
     static std::unordered_map<std::string, std::vector<uint8_t>> cache;
     std::lock_guard<std::mutex> lock(mutex);
-    auto it = cache.find(path);
+    const std::string key = PathToUtf8(path);
+    auto it = cache.find(key);
     if (it == cache.end())
-        it = cache.emplace(path, Rendering::Utils::ReadFile(path.c_str())).first;
+    {
+        ByteBuffer bytes;
+        std::vector<uint8_t> fontBytes;
+        if (ReadFileBytesShared(path, bytes))
+            fontBytes.assign(bytes.begin(), bytes.end());
+        it = cache.emplace(key, std::move(fontBytes)).first;
+    }
     return it->second;
 }
 
@@ -136,10 +145,9 @@ void GameUIHost::ConfigureFonts()
     if (!reg.IsAssetRegistered(fontPath))
         reg.RegisterAsset(fontPath);
     const GUID fontGuid = reg.GetAssetGUID(fontPath);
-    const std::string fontPathString = fontPath.string();
-    const std::vector<uint8_t>& bytes = ReadDefaultFontBytesCached(fontPathString);
+    const std::vector<uint8_t>& bytes = ReadDefaultFontBytesCached(fontPath);
     if (!m_UI->SetDefaultFontBytes(bytes, fontGuid))
-        Logger::Log::Warning("Game UI: failed to install default font '{}'", fontPath.string());
+        Logger::Log::Warning("Game UI: failed to install default font '{}'", PathToNativeUtf8(fontPath));
 
     // With a job system the faces are read on the engine's file read queue.
     FileSystem::FileReadQueue* fileReads = m_JobSystem ? EngineCore::GetInstance().GetFileReadQueue() : nullptr;
@@ -510,7 +518,10 @@ bool GameUIHost::OnMouseButton(int button, bool pressed, int mods)
     // The click's mask is live platform state, and it is the only report of a
     // modifier that was already held when the window took focus.
     m_UI->ReconcileModifierKeys(mods);
-    return DispatchMouseButton(button, pressed);
+    const bool consumed = DispatchMouseButton(button, pressed);
+    if (consumed && pressed)
+        ++m_TakenPressCount;
+    return consumed;
 }
 
 bool GameUIHost::DispatchMouseButton(int button, bool pressed)
@@ -578,7 +589,7 @@ void GameUIHost::CancelPointer(PrimaryButtonState primary)
         EndPointerStream();
 }
 
-bool GameUIHost::OnKey(int key, int action, int mods)
+bool GameUIHost::OnKey(const Platform::KeyStroke& key, int action, int mods)
 {
     if (!m_UI)
         return false;
@@ -589,7 +600,7 @@ bool GameUIHost::OnKey(int key, int action, int mods)
     // the world, and until then every movement key is still the field's. The
     // field's own Escape has already run, so the answer above is unchanged: an
     // Escape nothing acted on still travels on to the game.
-    if (action != Input::kKeyActionRelease && key == Input::kKeyCode_Escape)
+    if (action != Input::kKeyActionRelease && key.Place == Input::kKeyCode_Escape)
         m_UI->ClearFocus();
     return consumed;
 }

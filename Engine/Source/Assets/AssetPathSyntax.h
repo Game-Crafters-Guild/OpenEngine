@@ -11,6 +11,32 @@
 // Shared source-private spelling of authored asset source URLs.
 namespace GameEngine::AssetPathSyntax
 {
+/// True when `assetPath` has a ':' after its first part or two ':' in its first part, as `Assets/C:x` or `pkg:C:D:x`.
+/// On Windows such a ':' starts a drive (the join leaves the root) or a file stream, so the resolver refuses the path.
+inline bool HasColonAfterPrefix(const std::filesystem::path& assetPath)
+{
+    using Char = std::filesystem::path::value_type;
+    const Char separators[] = {Char('/'), std::filesystem::path::preferred_separator, Char(0)};
+    const auto& text = assetPath.native();
+    const size_t colon = text.find(Char(':'));
+    if (colon == text.npos)
+        return false;
+    return text.find_first_of(separators) < colon || text.find(Char(':'), colon + 1) != text.npos;
+}
+
+/// Logs one Warning for each distinct refused path, the first time it is refused. Any thread.
+void WarnRefusedColonPath(const std::filesystem::path& assetPath);
+
+/// HasColonAfterPrefix, and the Warning for a refused path. Ask it before an authored relative path is joined to a
+/// folder: a refused path names no file, and no fallback joins it.
+inline bool WarnIfColonAfterPrefix(const std::filesystem::path& assetPath)
+{
+    if (!HasColonAfterPrefix(assetPath))
+        return false;
+    WarnRefusedColonPath(assetPath);
+    return true;
+}
+
 inline std::filesystem::path NormalizeRelativeAssetPath(std::filesystem::path relativeAssetPath)
 {
     // On Windows a path beginning with a separator has a root-directory but no
@@ -44,7 +70,8 @@ inline std::filesystem::path NormalizeRelativeAssetPath(std::filesystem::path re
     {
         stripped /= *it;
     }
-    return stripped.empty() ? relativeAssetPath : stripped;
+    // A bare "Assets" names the root, as "Assets/x" names root/x.
+    return stripped.empty() ? std::filesystem::path(".") : stripped;
 }
 
 inline bool TrySplitAssetSourcePrefix(const std::filesystem::path& assetPath,
@@ -53,7 +80,7 @@ inline bool TrySplitAssetSourcePrefix(const std::filesystem::path& assetPath,
 {
     outSourceAlias.clear();
     outRelativeAssetPath.clear();
-    if (assetPath.empty() || assetPath.is_absolute())
+    if (assetPath.empty() || assetPath.is_absolute() || HasColonAfterPrefix(assetPath))
         return false;
 
     // UTF-8 on every platform, with no second copy: a game splits a constant path each frame.

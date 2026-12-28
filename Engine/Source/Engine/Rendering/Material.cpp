@@ -2,15 +2,19 @@
 // CPU cache management, and GPU upload.
 
 #include "Engine/Rendering/Material.h"
-#include "Rendering/Materials/MaterialParamsLayout.h"
 #include "Logger/Logger.h"
+#include "Mathematics/Vector4.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Geometry/VertexLayoutBuilder.h"
+#include "Rendering/Materials/LegacyMaterialLanes.h"
+#include "Rendering/Materials/MaterialParamsLayout.h"
+#include "Rendering/Materials/Shader/ShaderComposer.h"
 #include "Types/FlatSet.h"
+#include "Types/PathUtils.h"
 
-#include <atomic>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 
 namespace GameEngine
@@ -284,63 +288,41 @@ void Material::SetDeformationEnvelope(const Rendering::DeformationEnvelopeDeclar
     MarkDirty();
 }
 
-void Material::SetDeclaredProperties(std::shared_ptr<const Rendering::ShaderPropertyTable> table)
+namespace
 {
-    m_DeclaredProperties = std::move(table);
-    m_PropertyLayouts.Clear();
-    // Rebuild the block from scratch, then dirty only if the bytes moved: the
-    // per-frame re-registration path replays this for unchanged documents.
-    const size_t blockBytes = std::min<size_t>(kMaterialParamBlockBytes, m_CpuCache.size());
-    std::array<uint8_t, kMaterialParamBlockBytes> before{};
-    std::copy_n(m_CpuCache.begin(), blockBytes, before.begin());
-    std::fill_n(m_CpuCache.begin(), blockBytes, uint8_t{0});
-    if (m_DeclaredProperties)
+
+bool OverlapsDeclaredLane(const Rendering::ShaderPropertyTable& table, uint32_t offset, uint32_t size)
+{
+    for (const Rendering::ShaderProperty& property : table.Properties)
     {
-        for (const Rendering::ShaderProperty& p : m_DeclaredProperties->Properties)
-        {
-            if (!p.HasLane)
-                continue;
-            m_PropertyLayouts.InsertOrAssign(HashStringId(p.Name), {p.ByteOffset, p.ByteSize});
-            WriteDeclaredComponents(p, p.Default.data(), p.ComponentCount());
-        }
-        for (const auto& [name, value] : m_AuthoredProperties)
-            SetDeclaredPropertyValue(name, value);
+        if (!property.HasLane)
+            continue;
+        if (offset < property.ByteOffset + property.ByteSize && property.ByteOffset < offset + size)
+            return true;
     }
-    if (!std::equal(before.begin(), before.begin() + static_cast<std::ptrdiff_t>(blockBytes), m_CpuCache.begin()))
-        MarkDirty();
+    return false;
 }
 
-bool Material::SetDeclaredPropertyValue(std::string_view name, const MaterialValue& value)
+bool WriteDeclaredIntToCache(std::vector<uint8_t>& cpuCache, const Rendering::ShaderProperty& property, int32_t value)
 {
-    if (!m_DeclaredProperties)
+    if (property.ByteOffset > cpuCache.size() || cpuCache.size() - property.ByteOffset < sizeof(value))
         return false;
-    const Rendering::ShaderProperty* p = m_DeclaredProperties->Find(name);
-    if (!p || !p->HasLane)
+    uint8_t* destination = cpuCache.data() + property.ByteOffset;
+    if (std::memcmp(destination, &value, sizeof(value)) == 0)
         return false;
-
-    std::array<float, 4> components = p->Default;
-    if (const float* f = std::get_if<float>(&value))
-        components[0] = *f;
-    else if (const int32_t* i = std::get_if<int32_t>(&value))
-        components[0] = static_cast<float>(*i);
-    else if (const bool* b = std::get_if<bool>(&value))
-        components[0] = *b ? 1.0f : 0.0f;
-    else if (const std::vector<float>* v = std::get_if<std::vector<float>>(&value))
-    {
-        const size_t n = std::min<size_t>(v->size(), p->ComponentCount());
-        std::copy(v->begin(), v->begin() + static_cast<std::ptrdiff_t>(n), components.begin());
-    }
-    WriteDeclaredComponents(*p, components.data(), p->ComponentCount());
+    std::memcpy(destination, &value, sizeof(value));
     return true;
 }
 
-void Material::WriteDeclaredComponents(const Rendering::ShaderProperty& property, const float* components,
-                                       uint32_t componentCount)
+bool WriteDeclaredComponentsToCache(std::vector<uint8_t>& cpuCache, const Rendering::ShaderProperty& property,
+                                    const float* components, uint32_t componentCount)
 {
-    if (property.ByteOffset + componentCount * sizeof(float) > m_CpuCache.size())
-        return;
-    uint8_t* dst = m_CpuCache.data() + property.ByteOffset;
-    for (uint32_t i = 0; i < componentCount; ++i)
+    if (property.ByteOffset > cpuCache.size() ||
+        static_cast<size_t>(componentCount) * sizeof(float) > cpuCache.size() - property.ByteOffset)
+        return false;
+    uint8_t* destination = cpuCache.data() + property.ByteOffset;
+    bool changed = false;
+    for (uint32_t component = 0; component < componentCount; ++component)
     {
         std::array<uint8_t, 4> bytes{};
         switch (property.Type)
@@ -348,22 +330,122 @@ void Material::WriteDeclaredComponents(const Rendering::ShaderProperty& property
         case Rendering::ShaderPropertyType::Int:
         case Rendering::ShaderPropertyType::Enum:
         {
-            const int32_t v = static_cast<int32_t>(components[i]);
-            std::memcpy(bytes.data(), &v, sizeof(v));
+            const int32_t intValue = Rendering::FloatToInt32Clamped(components[component]);
+            std::memcpy(bytes.data(), &intValue, sizeof(intValue));
             break;
         }
         case Rendering::ShaderPropertyType::Bool:
         {
-            const float v = components[i] != 0.0f ? 1.0f : 0.0f;
-            std::memcpy(bytes.data(), &v, sizeof(v));
+            const float boolFloat = components[component] != 0.0f ? 1.0f : 0.0f;
+            std::memcpy(bytes.data(), &boolFloat, sizeof(boolFloat));
             break;
         }
         default:
-            std::memcpy(bytes.data(), &components[i], sizeof(float));
+            std::memcpy(bytes.data(), &components[component], sizeof(float));
             break;
         }
-        std::memcpy(dst + i * sizeof(float), bytes.data(), bytes.size());
+        uint8_t* target = destination + component * sizeof(float);
+        if (std::memcmp(target, bytes.data(), bytes.size()) != 0)
+        {
+            std::memcpy(target, bytes.data(), bytes.size());
+            changed = true;
+        }
     }
+    return changed;
+}
+
+bool ApplyDeclaredPropertyToCache(std::vector<uint8_t>& cpuCache, const Rendering::ShaderPropertyTable* table,
+                                  std::string_view name, const MaterialValue& value, bool& changed)
+{
+    changed = false;
+    if (!table)
+        return false;
+    const Rendering::ShaderProperty* property = table->Find(name);
+    if (!property || !property->HasLane)
+        return false;
+
+    if (property->Type == Rendering::ShaderPropertyType::Int ||
+        property->Type == Rendering::ShaderPropertyType::Enum)
+    {
+        // Store int32_t directly so values above 2^24 keep their low bits and values near
+        // INT32_MAX do not round to 2^31 in float.
+        const int32_t intValue = Rendering::CoerceDeclaredIntValue(value, property->Default[0]);
+        changed = WriteDeclaredIntToCache(cpuCache, *property, intValue);
+        return true;
+    }
+
+    Mathematics::Vector4 components(property->Default[0], property->Default[1], property->Default[2],
+                                    property->Default[3]);
+    if (const float* floatValue = std::get_if<float>(&value))
+        components[0] = *floatValue;
+    else if (const int32_t* intValue = std::get_if<int32_t>(&value))
+        components[0] = static_cast<float>(*intValue);
+    else if (const bool* boolValue = std::get_if<bool>(&value))
+        components[0] = *boolValue ? 1.0f : 0.0f;
+    else if (const std::vector<float>* vectorValue = std::get_if<std::vector<float>>(&value))
+    {
+        const size_t count = std::min<size_t>(vectorValue->size(), property->ComponentCount());
+        for (size_t component = 0; component < count; ++component)
+            components[component] = (*vectorValue)[component];
+    }
+    changed = WriteDeclaredComponentsToCache(cpuCache, *property, components.v, property->ComponentCount());
+    return true;
+}
+
+} // namespace
+
+void Material::InstallLegacyPropertyLayouts()
+{
+    const bool filterOverlappingGeneric = m_DeclaredProperties && !m_DeclaredProperties->HasSurfaceDeclarations;
+    for (const Rendering::LegacyMaterialLane& lane : Rendering::kLegacyMaterialLanes)
+    {
+        const uint32_t offset = Rendering::LegacyLaneByteOffset(lane);
+        const uint32_t size = Rendering::LegacyLaneByteSize(lane);
+        if (filterOverlappingGeneric && lane.Lane >= Rendering::kGenericLaneFirst &&
+            OverlapsDeclaredLane(*m_DeclaredProperties, offset, size))
+            continue;
+        m_PropertyLayouts.InsertOrAssign(HashStringId(lane.Name), {offset, size});
+    }
+}
+
+void Material::SetDeclaredProperties(std::shared_ptr<const Rendering::ShaderPropertyTable> table)
+{
+    m_DeclaredProperties = std::move(table);
+    const bool overlayFixedLanes = m_DeclaredProperties && !m_DeclaredProperties->HasSurfaceDeclarations;
+    m_PropertyLayouts.Clear();
+    // Rebuild the affected layout and dirty only if bytes move: re-registration
+    // replays this for unchanged documents.
+    const size_t blockBytes = std::min<size_t>(kMaterialParamBlockBytes, m_CpuCache.size());
+    std::array<uint8_t, kMaterialParamBlockBytes> before{};
+    std::copy_n(m_CpuCache.begin(), blockBytes, before.begin());
+    if (!overlayFixedLanes)
+        std::fill_n(m_CpuCache.begin(), blockBytes, uint8_t{0});
+    if (m_DeclaredProperties)
+    {
+        if (overlayFixedLanes)
+            InstallLegacyPropertyLayouts();
+        for (const Rendering::ShaderProperty& property : m_DeclaredProperties->Properties)
+        {
+            if (!property.HasLane)
+                continue;
+            m_PropertyLayouts.InsertOrAssign(HashStringId(property.Name), {property.ByteOffset, property.ByteSize});
+            WriteDeclaredComponentsToCache(m_CpuCache, property, property.Default.data(), property.ComponentCount());
+        }
+        bool unusedChanged = false;
+        for (const auto& [name, value] : m_AuthoredProperties)
+            ApplyDeclaredPropertyToCache(m_CpuCache, m_DeclaredProperties.get(), name, value, unusedChanged);
+    }
+    if (!std::equal(before.begin(), before.begin() + static_cast<std::ptrdiff_t>(blockBytes), m_CpuCache.begin()))
+        MarkDirty();
+}
+
+bool Material::SetDeclaredPropertyValue(std::string_view name, const MaterialValue& value)
+{
+    bool changed = false;
+    const bool found = ApplyDeclaredPropertyToCache(m_CpuCache, m_DeclaredProperties.get(), name, value, changed);
+    if (changed)
+        MarkDirty();
+    return found;
 }
 
 std::vector<std::string_view> Material::GetTextureSlotNames() const
@@ -380,20 +462,22 @@ std::vector<std::string_view> Material::GetTextureSlotNames() const
     return names;
 }
 
-void Material::SetTextureSlotMap(std::vector<std::pair<std::string, uint8_t>> slots)
+void Material::SetTextureSlotMap(const Rendering::TextureSlotResolution& slots)
 {
+    // Read only by the texture bind, which tags the texture; the packed material row does not change.
+    m_LinearDataSlots = slots.LinearDataSlots;
     // The map decides which ordinal a name resolves to, so a different map is
     // content (IsTextureAwaited by name reads through it). Re-registration
     // installs the same map every time; that replay is no edit.
     const auto previousSlotMap = std::move(m_UserTextureSlotMap);
     m_UserTextureSlotMap.Clear();
-    m_UserTextureSlotMap.Reserve(slots.size());
+    m_UserTextureSlotMap.Reserve(slots.DeclaredSlots.size());
     m_UserTextureSlotNames.clear();
-    m_UserTextureSlotNames.reserve(slots.size());
-    for (auto& [name, ordinal] : slots)
+    m_UserTextureSlotNames.reserve(slots.DeclaredSlots.size());
+    for (const auto& [name, ordinal] : slots.DeclaredSlots)
     {
         m_UserTextureSlotMap.InsertOrAssign(HashStringId(name), ordinal);
-        m_UserTextureSlotNames.push_back(std::move(name));
+        m_UserTextureSlotNames.push_back(name);
     }
     // Both maps are sorted by key, so equal ranges mean equal maps.
     if (!std::ranges::equal(m_UserTextureSlotMap, previousSlotMap))
@@ -418,6 +502,12 @@ void Material::SetTextureSlotMap(std::vector<std::pair<std::string, uint8_t>> sl
             m_NormalVarianceIndex = m_DefaultBlackIndex;
         MarkDirty();
     }
+}
+
+bool Material::DeclaresLinearData(StringId name) const
+{
+    const uint32_t ordinal = ResolveTextureSlotOrdinal(name);
+    return ordinal < kTextureSlotArraySize && ((m_LinearDataSlots >> ordinal) & 1u) != 0;
 }
 
 bool Material::IsUserOwnedSlot(StringId name, uint8_t ordinal) const
@@ -473,9 +563,15 @@ bool Material::ValidateDocumentTextureKey(std::string_view key)
         "its default. Fix the key in the .material document to one of: {}. (Or declare it in the "
         "surface shader with '// @texture {}'.)",
         m_Name,
-        m_MaterialAssetPath.empty() ? m_Guid.ToString() : m_MaterialAssetPath.string(),
+        m_MaterialAssetPath.empty() ? m_Guid.ToString() : PathToNativeUtf8(m_MaterialAssetPath),
         key, candidates, key);
     return false;
+}
+
+// The entry of WarnTexturePathNotFound among the reported keys.
+static StringId TexturePathWarningKey(std::string_view slot, std::string_view path)
+{
+    return Hashing::HashCombine(HashStringId(slot), HashStringId(path));
 }
 
 void Material::PruneTextureKeyWarnings(const std::unordered_map<std::string, std::string>& documentTextures)
@@ -483,11 +579,26 @@ void Material::PruneTextureKeyWarnings(const std::unordered_map<std::string, std
     if (m_WarnedUnknownTextureKeys.empty())
         return;
     FlatSet<StringId> documentKeys;
-    documentKeys.Reserve(documentTextures.size());
-    for (const auto& [name, _] : documentTextures)
+    documentKeys.Reserve(documentTextures.size() * 2);
+    for (const auto& [name, value] : documentTextures)
+    {
         documentKeys.Insert(HashStringId(name));
+        documentKeys.Insert(TexturePathWarningKey(name, value));
+    }
     std::erase_if(m_WarnedUnknownTextureKeys,
                   [&documentKeys](StringId key) { return !documentKeys.Contains(key); });
+}
+
+void Material::WarnTexturePathNotFound(std::string_view slot, std::string_view path)
+{
+    if (!m_WarnedUnknownTextureKeys.insert(TexturePathWarningKey(slot, path)).second)
+        return;
+    Logger::Log::Warning("Material '{}' ({}): no texture is at '{}', the path of '{}', so the slot keeps its default. "
+                         "Correct the path in the .material file (it starts at the Assets folder), or give the slot a "
+                         "texture in the Inspector.",
+                         m_Name,
+                         m_MaterialAssetPath.empty() ? m_Guid.ToString() : PathToNativeUtf8(m_MaterialAssetPath), path,
+                         slot);
 }
 
 void Material::SetBindlessTextureIndex(StringId name, uint32_t descriptorIndex)
@@ -583,12 +694,13 @@ void Material::SetTextureTransform(StringId name, const std::array<float, 8>& ma
     SetTextureTransform(static_cast<TextureSlot>(slot), matrixRows);
 }
 
-void Material::GetTextureTransform(TextureSlot slot, float& scaleX, float& scaleY, float& offsetX, float& offsetY) const
+std::array<float, 8> Material::GetTextureTransformRows(TextureSlot slot) const
 {
+    std::array<float, 8> rows{1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
     const uint32_t idx = static_cast<uint32_t>(slot);
-    if (idx >= kTextureSlotArraySize) { scaleX = 1; scaleY = 1; offsetX = 0; offsetY = 0; return; }
-    const float* st = &m_TextureTransforms[idx * 8];
-    scaleX = st[0]; scaleY = st[5]; offsetX = st[2]; offsetY = st[6];
+    if (idx < kTextureSlotArraySize)
+        std::memcpy(rows.data(), &m_TextureTransforms[idx * 8], sizeof(rows));
+    return rows;
 }
 
 const float (&Material::GetTextureTransforms() const)[kTextureSlotArraySize * 8]
@@ -601,12 +713,10 @@ void Material::InitBindlessDefaults(uint32_t whiteIdx, uint32_t flatNormalIdx, u
     // Every slot the adapter declares must be initialised to a valid bindless
     // descriptor. Bindless index 0 is the engine-wide "not set" sentinel
     // (BindlessResourceManager hands out indices starting at 1), and the
-    // bindless texture array's descriptor[0] is never written. Sampling
-    // ge_BindlessTextures[0] in the surface shader returns undefined data —
-    // NVIDIA drivers tend to alias the most recently written descriptor,
-    // producing the "stale texture leaks onto a plane that has none" symptom
-    // for any material that uses an extended PBR surface (which unconditionally
-    // samples AO / coat normal / separate roughness / separate metallic).
+    // bindless texture array's descriptor[0] shows the default white texture.
+    // A slot left at 0 samples white, not its own default (flat normal, black),
+    // and an extended PBR surface samples AO / coat normal / separate roughness /
+    // separate metallic unconditionally.
     for (uint32_t ordinal = 0; ordinal < kTextureSlotArraySize; ++ordinal)
     {
         switch (UnassignedSlotDefault(static_cast<TextureSlot>(ordinal)))
@@ -663,12 +773,10 @@ Rendering::GraphicsPipelineId Material::GetGraphicsPipelineIdForFlags(
             return *cached;
     }
 
-    const Rendering::GraphicsPipelineDesc* baseDesc =
-        device->LookupGraphicsPipeline(m_GraphicsPipelineId);
-    if (!baseDesc)
+    Rendering::GraphicsPipelineDesc variant;
+    if (!device->CopyGraphicsPipeline(m_GraphicsPipelineId, variant))
         return {};
 
-    Rendering::GraphicsPipelineDesc variant = *baseDesc;
     Rendering::BuildVertexLayoutFromFlags(flags, variant);
     Rendering::GraphicsPipelineId variantId =
         device->InternGraphicsPipeline(std::move(variant));

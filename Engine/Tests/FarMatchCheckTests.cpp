@@ -496,6 +496,55 @@ TEST(FarMatchCheck, TheFoldKeepsTheLargestDensityAndTheLowestThinShare)
     EXPECT_EQ(size.ThinPartsKeptDirection, 5u);
 }
 
+// A check adds the scores of its passes in the order that their scoring jobs end. Two directions with the same scores
+// tie on every measure: the record keeps the lower direction in either order, so two bakes write the same record.
+TEST(FarMatchCheck, TheFoldKeepsTheLowerOfTwoTiedDirectionsInEitherOrder)
+{
+    constexpr uint32 kCovered = 100u;
+    constexpr uint32 kLower = 2u;
+    constexpr uint32 kHigher = 67u;
+    FarMatchScore tied = ScoreOf(kCovered, 0.9f, 0.8f, 0.05f);
+    tied.ReferenceCoverage = 100.0f;
+    tied.CandidateCoverage = 94.0f;
+    tied.ThinPartsKept = 0.7f;
+
+    FarMatchSizeRecord lowerFirst;
+    EXPECT_TRUE(FoldFarMatchScore(lowerFirst, tied, kLower));
+    EXPECT_TRUE(FoldFarMatchScore(lowerFirst, tied, kHigher));
+    FarMatchSizeRecord higherFirst;
+    EXPECT_TRUE(FoldFarMatchScore(higherFirst, tied, kHigher));
+    EXPECT_TRUE(FoldFarMatchScore(higherFirst, tied, kLower));
+
+    EXPECT_EQ(lowerFirst, higherFirst) << "the record depends on the order of the folds";
+    EXPECT_EQ(higherFirst.TolerantOverlapDirection, kLower);
+    EXPECT_EQ(higherFirst.OverlapDirection, kLower);
+    EXPECT_EQ(higherFirst.LuminanceDirection, kLower);
+    EXPECT_EQ(higherFirst.DensityDirection, kLower);
+    EXPECT_EQ(higherFirst.ThinPartsKeptDirection, kLower);
+}
+
+// M4 keeps the response of the largest magnitude. Two directions whose responses have the same magnitude and opposite
+// signs tie: the lower direction and its sign stay in either order.
+TEST(FarMatchCheck, TheNormalResponseFoldKeepsTheLowerOfTwoTiedDirectionsInEitherOrder)
+{
+    constexpr float kResponse = 0.04f;
+    constexpr uint32 kLower = 5u;
+    constexpr uint32 kHigher = 40u;
+    FarMatchRecord lowerFirst;
+    FoldFarMatchNormalResponse(lowerFirst, 0.01f, 1u);
+    FoldFarMatchNormalResponse(lowerFirst, -kResponse, kLower);
+    FoldFarMatchNormalResponse(lowerFirst, kResponse, kHigher);
+    FarMatchRecord higherFirst;
+    FoldFarMatchNormalResponse(higherFirst, kResponse, kHigher);
+    FoldFarMatchNormalResponse(higherFirst, -kResponse, kLower);
+    FoldFarMatchNormalResponse(higherFirst, 0.01f, 1u);
+
+    EXPECT_EQ(lowerFirst.NormalResponse, -kResponse);
+    EXPECT_EQ(lowerFirst.NormalResponseDirection, kLower);
+    EXPECT_EQ(higherFirst.NormalResponse, -kResponse);
+    EXPECT_EQ(higherFirst.NormalResponseDirection, kLower);
+}
+
 // One record, three presets: each looser preset reads a match size at least as large, with no bake.
 TEST(FarMatchCheck, LooserThresholdsReadALargerMatchSizeFromOneRecord)
 {

@@ -18,6 +18,7 @@
 #include "Memory/AllocationCountScope.h"
 
 #include <glm/glm.hpp>
+#include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
 
 #include <array>
@@ -129,6 +130,35 @@ void PopulateRig(HumanoidRig& rig,
     tb.clear();
     tb.push_back(translationBone);
     rig.ProportionsMutable().HipHeight = hipHeight;
+}
+
+// The hips as retarget_full.comp writes them from the export: up the exported source
+// ancestors with the clip's local rotations and rest scales, then the exported target map.
+Vector3 ExportedHips(const RetargetNode::GPUExport& exported, const AnimationPose& clip, Vector3 hips)
+{
+    for (size_t i = 0; i < exported.HipSourceAncestors.size(); ++i)
+    {
+        const Vector3& scale = exported.HipSourceAncestorScales[i];
+        hips = clip.Rotations[exported.HipSourceAncestors[i]].Normalized().Rotate(
+            Vector3(hips.x * scale.x, hips.y * scale.y, hips.z * scale.z));
+    }
+    return exported.HipModelToTargetParents.Transform(hips);
+}
+
+// The model-space linear part (rotation and scale) of the parent of `bone`, with the
+// clip's local rotations and the skeleton's rest scales.
+glm::mat3 ParentModelLinear(const SkeletonData& skel, const AnimationPose& clip, uint32_t bone)
+{
+    std::vector<uint32_t> ancestors;
+    for (int32 a = skel.Parent[bone]; a >= 0; a = skel.Parent[static_cast<size_t>(a)])
+        ancestors.push_back(static_cast<uint32_t>(a));
+    glm::mat4 world(1.0f);
+    for (auto it = ancestors.rbegin(); it != ancestors.rend(); ++it)
+    {
+        const glm::vec3 scale(skel.RestScale[*it * 3 + 0], skel.RestScale[*it * 3 + 1], skel.RestScale[*it * 3 + 2]);
+        world = world * glm::mat4_cast(clip.Rotations[*it].GetGLM()) * glm::scale(glm::mat4(1.0f), scale);
+    }
+    return glm::mat3(world);
 }
 
 EvaluationContext MakeCtx(PoseStack& stack)
@@ -362,6 +392,72 @@ TEST(RetargetNodeTests, CrossRig_5DegXTilt_TargetPreservesSourceAuthoredVisual)
         EXPECT_LT(err, kCrossRigToleranceDeg)
             << "bone " << b << " err=" << err << " deg";
     }
+}
+
+// A source that keys nothing: every bone at the rest of the skeleton that the context names, as a clip player gives.
+class RestOfContextNode : public AnimGraphNode
+{
+public:
+    uint32_t Bones = 0;
+    void Evaluate(EvaluationContext& ctx, AnimationPose& outPose) override
+    {
+        outPose.Resize(Bones);
+        for (uint32_t b = 0; b < Bones; ++b)
+        {
+            const float* r = ctx.TargetSkeleton ? &ctx.TargetSkeleton->RestRotation[b * 4u] : nullptr;
+            outPose.Rotations[b] = r ? Quaternion(r[3], r[0], r[1], r[2]) : Quaternion::Identity();
+        }
+    }
+};
+
+// The retarget's source is played on the source skeleton: a source bone that no key moves stands at the source's rest,
+// so the target shows the source's rest (5 degrees per bone), not the target's rest taken as a source pose. A node that
+// cannot evaluate gives the target's rest in every bone.
+TEST(RetargetNodeTests, TheSourceIsPlayedOnTheSourceSkeleton)
+{
+    const Quaternion tilt5 = AxisAngleDeg({1, 0, 0}, 5.0f);
+    const SkeletonData srcSkel = MakeChain({tilt5, tilt5, tilt5});
+    const SkeletonData tgtSkel = MakeChain(std::vector<Quaternion>(3, Quaternion::Identity()));
+    HumanoidChain spineChain;
+    spineChain.Kind = ChainKind::Spine;
+    spineChain.IncludeBones = {HumanBone::Hips, HumanBone::Spine, HumanBone::Head};
+    const std::vector<HumanBone> canon = {HumanBone::Hips, HumanBone::Spine, HumanBone::Head};
+    HumanoidRig srcRig(GUID(), std::filesystem::path("test://srcRig.humanoidrig.json"));
+    PopulateRig(srcRig, canon, std::vector<Quaternion>(3, Inverse(tilt5)), {spineChain});
+    HumanoidRig tgtRig(GUID(), std::filesystem::path("test://tgtRig.humanoidrig.json"));
+    PopulateRig(tgtRig, canon, std::vector<Quaternion>(3, Quaternion::Identity()), {spineChain});
+    RetargetMap map(GUID(), std::filesystem::path("test://map.retargetmap.json"));
+    ChainPairing pairing;
+    pairing.Kind = ChainKind::Spine;
+    pairing.FK.RotationMode = FKRotationMode::OneToOne;
+    pairing.FK.RotationAlpha = 1.0f;
+    map.ChainMapMutable().push_back(pairing);
+    RestOfContextNode source;
+    source.Bones = 3;
+    RetargetNode node;
+    node.Configure(&source, &srcRig, &tgtRig, &map);
+    ASSERT_TRUE(node.Build(srcSkel, tgtSkel));
+
+    PoseStack stack;
+    stack.Reserve(8);
+    EvaluationContext ctx = MakeCtx(stack);
+    ctx.SourceSkeleton = &srcSkel;
+    ctx.TargetSkeleton = &tgtSkel;
+    AnimationPose out;
+    node.Evaluate(ctx, out);
+    ASSERT_EQ(out.BoneCount, 3u);
+    for (uint32_t b = 0; b < 3; ++b)
+        EXPECT_LT(DegBetween(out.Rotations[b], tilt5), kCrossRigToleranceDeg) << "bone " << b;
+    EXPECT_EQ(ctx.TargetSkeleton, &tgtSkel);
+
+    ctx.ScratchStack = nullptr;
+    for (uint32_t b = 0; b < 3; ++b)
+        out.Positions[b] = Vector3(7.0f, 7.0f, 7.0f);
+    node.Evaluate(ctx, out);
+    ASSERT_EQ(out.BoneCount, 3u);
+    EXPECT_FLOAT_EQ(out.Positions[0].x, 0.0f);
+    EXPECT_FLOAT_EQ(out.Positions[1].x, 1.0f);
+    EXPECT_FLOAT_EQ(out.Positions[1].y, 0.0f);
 }
 
 // Determinism: two evaluations on identical inputs produce bit-exact poses.
@@ -677,9 +773,55 @@ TEST(RetargetNodeTests, Stage3_TranslationScales_HipHeightRatio)
     EXPECT_NEAR(out.Positions[1].z, 0.0f, 1e-5f);
 }
 
+// The travel of the target's root bone is the travel of the source bone that gives it its translation, scaled as that
+// translation. A target bone that keeps its rest translation has no travel.
+TEST(RetargetNodeTests, RootTravel_FollowsTheSourceBoneOfTheTargetsRoot)
+{
+    // The clip's rig has a root above the hips; the character's hips are its first bone.
+    const SkeletonData srcSkel = MakeChain(std::vector<Quaternion>(4, Quaternion::Identity()));
+    const SkeletonData tgtSkel = MakeChain(std::vector<Quaternion>(3, Quaternion::Identity()));
+    HumanoidChain chain;
+    chain.Kind = ChainKind::Spine;
+    chain.IncludeBones = {HumanBone::Hips, HumanBone::Spine, HumanBone::Chest};
+    HumanoidRig srcRig(GUID(), std::filesystem::path("test://srcRig.humanoidrig.json"));
+    PopulateRig(srcRig, {HumanBone::None, HumanBone::Hips, HumanBone::Spine, HumanBone::Chest},
+                std::vector<Quaternion>(4, Quaternion::Identity()), {chain}, HumanBone::Hips, 1.0f);
+    HumanoidRig tgtRig(GUID(), std::filesystem::path("test://tgtRig.humanoidrig.json"));
+    PopulateRig(tgtRig, {HumanBone::Hips, HumanBone::Spine, HumanBone::Chest},
+                std::vector<Quaternion>(3, Quaternion::Identity()), {chain}, HumanBone::Hips, 1.5f);
+    RetargetMap map(GUID(), std::filesystem::path("test://map.retargetmap.json"));
+    ChainPairing p; p.Kind = ChainKind::Spine; p.FK.RotationMode = FKRotationMode::OneToOne;
+    map.ChainMapMutable().push_back(p);
+
+    // Its pose travels by 2 m when the graph asks for the travel of the hips.
+    struct TravellingHips : AnimGraphNode
+    {
+        void Evaluate(EvaluationContext& ctx, AnimationPose& outPose) override
+        {
+            outPose.Resize(4);
+            outPose.RootTravel = Vector3(ctx.RootBone == 1u ? 2.0f : 0.0f, 0.0f, 0.0f);
+        }
+    } source;
+    RetargetNode node;
+    node.Configure(&source, &srcRig, &tgtRig, &map);
+    ASSERT_TRUE(node.Build(srcSkel, tgtSkel));
+
+    PoseStack stack; stack.Reserve(8);
+    EvaluationContext ctx = MakeCtx(stack);
+    AnimationPose out;
+    ctx.RootBone = 0u;
+    node.Evaluate(ctx, out);
+    EXPECT_NEAR(out.RootTravel.x, 2.0f * 1.5f, 1e-5f);
+    EXPECT_EQ(ctx.RootBone, 0u);
+
+    ctx.RootBone = 1u;
+    node.Evaluate(ctx, out);
+    EXPECT_EQ(out.RootTravel.x, 0.0f);
+}
+
 // Each rig is root -> hips -> spine -> chest. The rig's hip height is in model space, so it
-// includes the root's rest scale. The hips' translation scales by the ratio of the heights in
-// the hips' parent space (1.5 in every case), so the root's scale applies once.
+// includes the root's rest scale. The hips' model-space place scales by the ratio of the model
+// hip heights, so the root's scale applies once and a turned target root keeps the direction.
 TEST(RetargetNodeTests, Stage3_ScaledRoots_HipTranslationScalesOnce)
 {
     struct RootCase
@@ -743,10 +885,307 @@ TEST(RetargetNodeTests, Stage3_ScaledRoots_HipTranslationScalesOnce)
         node.Evaluate(ctx, out);
 
         ASSERT_EQ(out.BoneCount, 4u);
-        constexpr float kHeightRatio = kTargetHipLocalHeight / kSourceHipLocalHeight;
-        EXPECT_NEAR(out.Positions[1].x, 0.2f * kHeightRatio, 1e-5f);
-        EXPECT_NEAR(out.Positions[1].y, 1.1f * kHeightRatio, 1e-5f);
-        EXPECT_NEAR(out.Positions[1].z, 0.3f * kHeightRatio, 1e-5f);
+        // In model space the hips move as the source hips times the model hip height ratio.
+        const Vector3 scaledLocal(out.Positions[1].x * rootCase.TargetRootScale.x,
+                                  out.Positions[1].y * rootCase.TargetRootScale.y,
+                                  out.Positions[1].z * rootCase.TargetRootScale.z);
+        const Vector3 placed = rootCase.TargetRootRotation.Rotate(scaledLocal);
+        const float modelRatio = kTargetHipLocalHeight * rootCase.TargetRootUpScale;
+        EXPECT_NEAR(placed.x / modelRatio, 0.2f / kSourceHipLocalHeight, 1e-5f);
+        EXPECT_NEAR(placed.y / modelRatio, 1.1f / kSourceHipLocalHeight, 1e-5f);
+        EXPECT_NEAR(placed.z / modelRatio, 0.3f / kSourceHipLocalHeight, 1e-5f);
+    }
+}
+
+// Each rig is root -> hips -> spine -> chest; the hips' translation is local to the root.
+// A root that rests turned (a quarter turn on X) or scaled (0.01, a centimeter file) on
+// either rig does not change where the target hips stand in model space.
+TEST(RetargetNodeTests, Stage3_TurnedRoots_HipsKeepTheirModelHeight)
+{
+    struct Root
+    {
+        Quaternion Turn;
+        float Scale;
+    };
+    const Root upright{Quaternion::Identity(), 1.0f};
+    const Root turned{AxisAngleDeg({1, 0, 0}, -90.0f), 1.0f};
+    const Root centimeter{Quaternion::Identity(), 0.01f};
+    const Root turnedCentimeter{AxisAngleDeg({1, 0, 0}, 90.0f), 0.01f};
+    const std::pair<Root, Root> sourceAndTarget[] = {
+        {upright, turned}, {turned, upright}, {centimeter, turned}, {turnedCentimeter, upright}, {turned, turnedCentimeter},
+    };
+    // Source hips in source model space at three clip times: sway, bob and forward travel.
+    const Vector3 samples[] = {{0.02f, 0.92f, 0.0f}, {0.05f, 0.95f, 0.3f}, {-0.03f, 0.89f, 0.6f}};
+    constexpr float kHipHeight = 0.92f;
+
+    HumanoidChain chain;
+    chain.Kind = ChainKind::Spine;
+    chain.IncludeBones = {HumanBone::Hips, HumanBone::Spine, HumanBone::Chest};
+    const std::vector<HumanBone> canon = {HumanBone::None, HumanBone::Hips, HumanBone::Spine, HumanBone::Chest};
+    const std::vector<Quaternion> retargetQ(4, Quaternion::Identity());
+    RetargetMap map(GUID(), std::filesystem::path("test://map.retargetmap.json"));
+    ChainPairing p; p.Kind = ChainKind::Spine; p.FK.RotationMode = FKRotationMode::OneToOne;
+    map.ChainMapMutable().push_back(p);
+    HumanoidRig srcRig(GUID(), std::filesystem::path("test://srcRig.humanoidrig.json"));
+    PopulateRig(srcRig, canon, retargetQ, {chain}, HumanBone::Hips, kHipHeight);
+    HumanoidRig tgtRig(GUID(), std::filesystem::path("test://tgtRig.humanoidrig.json"));
+    PopulateRig(tgtRig, canon, retargetQ, {chain}, HumanBone::Hips, kHipHeight);
+
+    // The hips rest with the inverse turn, so both rigs stand alike in model space.
+    const auto makeRig = [](const Root& root) {
+        SkeletonData skel = MakeChain({root.Turn, Inverse(root.Turn), Quaternion::Identity(), Quaternion::Identity()});
+        for (uint32_t axis = 0; axis < 3; ++axis)
+            skel.RestScale[axis] = root.Scale;
+        return skel;
+    };
+
+    for (size_t pairIndex = 0; pairIndex < std::size(sourceAndTarget); ++pairIndex)
+    {
+        const Root& sourceRoot = sourceAndTarget[pairIndex].first;
+        const Root& targetRoot = sourceAndTarget[pairIndex].second;
+        const SkeletonData srcSkel = makeRig(sourceRoot);
+        const SkeletonData tgtSkel = makeRig(targetRoot);
+        StaticPoseNode source;
+        source.Pose.Resize(4);
+        // The clip holds the root and the hips at their rest.
+        source.Pose.Rotations[0] = sourceRoot.Turn;
+        source.Pose.Rotations[1] = Inverse(sourceRoot.Turn);
+        RetargetNode node;
+        node.Configure(&source, &srcRig, &tgtRig, &map);
+        ASSERT_TRUE(node.Build(srcSkel, tgtSkel));
+
+        for (const Vector3& sample : samples)
+        {
+            SCOPED_TRACE(testing::Message() << "pair " << pairIndex << ", sample height " << sample.y);
+            source.Pose.Positions[1] = Inverse(sourceRoot.Turn).Rotate(sample * (1.0f / sourceRoot.Scale));
+            // The source measures the travel of the hips in its model space, which is the target's: the target's
+            // turned or scaled root adds nothing to it.
+            source.Pose.RootTravel = sample;
+            PoseStack stack; stack.Reserve(8);
+            EvaluationContext ctx = MakeCtx(stack);
+            ctx.RootBone = 1u;
+            AnimationPose out;
+            node.Evaluate(ctx, out);
+
+            ASSERT_EQ(out.BoneCount, 4u);
+            const Vector3 placed = targetRoot.Turn.Rotate(out.Positions[1] * targetRoot.Scale);
+            EXPECT_NEAR(placed.x, sample.x, 1e-5f);
+            EXPECT_NEAR(placed.y, sample.y, 1e-5f);
+            EXPECT_NEAR(placed.z, sample.z, 1e-5f);
+            EXPECT_NEAR(out.RootTravel.x, sample.x, 1e-5f);
+            EXPECT_NEAR(out.RootTravel.y, sample.y, 1e-5f);
+            EXPECT_NEAR(out.RootTravel.z, sample.z, 1e-5f);
+
+            // The graphics-card path writes the hips from the export.
+            RetargetNode::GPUExport exported;
+            node.ExportForGPU(exported);
+            const Vector3 gpuHips = ExportedHips(exported, source.Pose, source.Pose.Positions[1]);
+            EXPECT_FLOAT_EQ(gpuHips.x, out.Positions[1].x);
+            EXPECT_FLOAT_EQ(gpuHips.y, out.Positions[1].y);
+            EXPECT_FLOAT_EQ(gpuHips.z, out.Positions[1].z);
+        }
+    }
+}
+
+// Two upright rigs: the hips take the source translation times the hip height ratio, to the bit.
+TEST(RetargetNodeTests, Stage3_UprightRoots_HipTranslationKeepsItsBits)
+{
+    const SkeletonData srcSkel = MakeChain(std::vector<Quaternion>(4, Quaternion::Identity()));
+    const SkeletonData tgtSkel = MakeChain(std::vector<Quaternion>(4, Quaternion::Identity()));
+    HumanoidChain chain;
+    chain.Kind = ChainKind::Spine;
+    chain.IncludeBones = {HumanBone::Hips, HumanBone::Spine, HumanBone::Chest};
+    const std::vector<HumanBone> canon = {HumanBone::None, HumanBone::Hips, HumanBone::Spine, HumanBone::Chest};
+    const std::vector<Quaternion> retargetQ(4, Quaternion::Identity());
+    constexpr float kSourceHipHeight = 0.92f;
+    constexpr float kTargetHipHeight = 1.15f;
+    HumanoidRig srcRig(GUID(), std::filesystem::path("test://srcRig.humanoidrig.json"));
+    PopulateRig(srcRig, canon, retargetQ, {chain}, HumanBone::Hips, kSourceHipHeight);
+    HumanoidRig tgtRig(GUID(), std::filesystem::path("test://tgtRig.humanoidrig.json"));
+    PopulateRig(tgtRig, canon, retargetQ, {chain}, HumanBone::Hips, kTargetHipHeight);
+    RetargetMap map(GUID(), std::filesystem::path("test://map.retargetmap.json"));
+    ChainPairing p; p.Kind = ChainKind::Spine; p.FK.RotationMode = FKRotationMode::OneToOne;
+    map.ChainMapMutable().push_back(p);
+
+    StaticPoseNode source;
+    source.Pose.Resize(4);
+    const Vector3 hips(0.05f, 0.95f, -0.3f);
+    source.Pose.Positions[1] = hips;
+    RetargetNode node;
+    node.Configure(&source, &srcRig, &tgtRig, &map);
+    ASSERT_TRUE(node.Build(srcSkel, tgtSkel));
+
+    PoseStack stack; stack.Reserve(8);
+    EvaluationContext ctx = MakeCtx(stack);
+    AnimationPose out;
+    node.Evaluate(ctx, out);
+
+    ASSERT_EQ(out.BoneCount, 4u);
+    const Vector3 expected = hips * (kTargetHipHeight / kSourceHipHeight);
+    EXPECT_EQ(out.Positions[1].x, expected.x);
+    EXPECT_EQ(out.Positions[1].y, expected.y);
+    EXPECT_EQ(out.Positions[1].z, expected.z);
+}
+
+namespace
+{
+
+// Retarget one clip pose between two rigs that map `canon` (a spine chain of Hips, Spine
+// and Chest) with equal hip heights; the target rig lists `translationBones`. Writes the
+// graphics-card export to `exported` when it is not null.
+AnimationPose RetargetPose(const SkeletonData& srcSkel, const SkeletonData& tgtSkel, const std::vector<HumanBone>& canon,
+                           const AnimationPose& clip, const std::vector<HumanBone>& translationBones,
+                           RetargetNode::GPUExport* exported = nullptr)
+{
+    HumanoidChain chain;
+    chain.Kind = ChainKind::Spine;
+    chain.IncludeBones = {HumanBone::Hips, HumanBone::Spine, HumanBone::Chest};
+    const std::vector<Quaternion> retargetQ(canon.size(), Quaternion::Identity());
+    HumanoidRig srcRig(GUID(), std::filesystem::path("test://srcRig.humanoidrig.json"));
+    PopulateRig(srcRig, canon, retargetQ, {chain}, HumanBone::Hips, 1.0f);
+    HumanoidRig tgtRig(GUID(), std::filesystem::path("test://tgtRig.humanoidrig.json"));
+    PopulateRig(tgtRig, canon, retargetQ, {chain}, HumanBone::Hips, 1.0f);
+    tgtRig.TranslationBonesMutable() = translationBones;
+    RetargetMap map(GUID(), std::filesystem::path("test://map.retargetmap.json"));
+    ChainPairing p;
+    p.Kind = ChainKind::Spine;
+    p.FK.RotationMode = FKRotationMode::OneToOne;
+    map.ChainMapMutable().push_back(p);
+
+    StaticPoseNode source;
+    source.Pose = clip;
+    RetargetNode node;
+    node.Configure(&source, &srcRig, &tgtRig, &map);
+    EXPECT_TRUE(node.Build(srcSkel, tgtSkel));
+    PoseStack stack;
+    stack.Reserve(8);
+    EvaluationContext ctx = MakeCtx(stack);
+    AnimationPose out;
+    node.Evaluate(ctx, out);
+    if (exported)
+        node.ExportForGPU(*exported);
+    return out;
+}
+
+void ExpectNearVector(const Vector3& actual, const Vector3& expected)
+{
+    EXPECT_NEAR(actual.x, expected.x, 1e-5f);
+    EXPECT_NEAR(actual.y, expected.y, 1e-5f);
+    EXPECT_NEAR(actual.z, expected.z, 1e-5f);
+}
+
+} // namespace
+
+// Each bone in TranslationBones goes through its own parents. The source hips rest upright
+// under a root turned a quarter on X, so the spine's offset is model-aligned on both rigs.
+TEST(RetargetNodeTests, Stage3_TranslationBones_EachBoneTakesItsOwnParents)
+{
+    const Quaternion turn = AxisAngleDeg({1, 0, 0}, -90.0f);
+    const SkeletonData srcSkel = MakeChain({turn, Inverse(turn), Quaternion::Identity(), Quaternion::Identity()});
+    const SkeletonData tgtSkel = MakeChain(std::vector<Quaternion>(4, Quaternion::Identity()));
+    AnimationPose clip;
+    clip.Resize(4);
+    clip.Rotations[0] = turn;
+    clip.Rotations[1] = Inverse(turn);
+    const Vector3 hipsModel(0.02f, 0.92f, 0.1f);
+    const Vector3 spine(0.01f, 0.1f, 0.03f);
+    clip.Positions[1] = Inverse(turn).Rotate(hipsModel);
+    clip.Positions[2] = spine;
+
+    const AnimationPose out =
+        RetargetPose(srcSkel, tgtSkel, {HumanBone::None, HumanBone::Hips, HumanBone::Spine, HumanBone::Chest}, clip,
+                     {HumanBone::Hips, HumanBone::Spine});
+
+    ASSERT_EQ(out.BoneCount, 4u);
+    ExpectNearVector(out.Positions[1], hipsModel);
+    ExpectNearVector(out.Positions[2], spine);
+}
+
+// A target rig that does not list the hips in TranslationBones keeps them at their rest place
+// on both paths: the processor writes the rest, and the export names no target hips to move.
+TEST(RetargetNodeTests, Stage3_HipsNotListed_KeepTheirRestPlaceOnBothPaths)
+{
+    const SkeletonData srcSkel = MakeChain(std::vector<Quaternion>(4, Quaternion::Identity()));
+    const SkeletonData tgtSkel = MakeChain(std::vector<Quaternion>(4, Quaternion::Identity()));
+    AnimationPose clip;
+    clip.Resize(4);
+    clip.Positions[1] = Vector3(0.3f, 1.4f, 0.2f);
+
+    RetargetNode::GPUExport exported;
+    const AnimationPose out = RetargetPose(
+        srcSkel, tgtSkel, {HumanBone::None, HumanBone::Hips, HumanBone::Spine, HumanBone::Chest}, clip, {}, &exported);
+
+    ASSERT_EQ(out.BoneCount, 4u);
+    ExpectNearVector(out.Positions[1], Vector3(tgtSkel.RestTranslation[3], tgtSkel.RestTranslation[4], tgtSkel.RestTranslation[5]));
+    EXPECT_EQ(exported.TargetHipBoneIndex, ~0u);
+}
+
+// The source hips sit under two ancestors with different turns; the top one has a non-uniform
+// scale, and the clip turns the lower one away from its rest. The target hips take the model
+// place that the source's own transform chain gives.
+TEST(RetargetNodeTests, Stage3_TwoTurnedSourceAncestors_HipsTakeTheirModelPlace)
+{
+    const std::vector<Quaternion> rest = {AxisAngleDeg({1, 0, 0}, -90.0f), AxisAngleDeg({0, 1, 0}, 90.0f),
+                                          Quaternion::Identity(), Quaternion::Identity(), Quaternion::Identity()};
+    SkeletonData srcSkel = MakeChain(rest);
+    srcSkel.RestScale[0] = 1.0f;
+    srcSkel.RestScale[1] = 2.0f;
+    srcSkel.RestScale[2] = 0.5f;
+    // The target hips sit under two ancestors that rest with different turns.
+    const std::vector<Quaternion> targetRest = {AxisAngleDeg({0, 0, 1}, 60.0f), AxisAngleDeg({1, 0, 0}, 45.0f),
+                                                Quaternion::Identity(), Quaternion::Identity(), Quaternion::Identity()};
+    const SkeletonData tgtSkel = MakeChain(targetRest);
+    AnimationPose targetRestPose;
+    targetRestPose.Resize(5);
+    targetRestPose.Rotations = targetRest;
+    AnimationPose clip;
+    clip.Resize(5);
+    for (uint32_t b = 0; b < 5; ++b)
+        clip.Rotations[b] = rest[b];
+    clip.Rotations[1] = AxisAngleDeg({0, 0, 1}, 30.0f) * rest[1];
+    const Vector3 hips(0.1f, 0.4f, 0.7f);
+    clip.Positions[2] = hips;
+
+    const AnimationPose out = RetargetPose(
+        srcSkel, tgtSkel, {HumanBone::None, HumanBone::None, HumanBone::Hips, HumanBone::Spine, HumanBone::Chest}, clip,
+        {HumanBone::Hips});
+
+    ASSERT_EQ(out.BoneCount, 5u);
+    const glm::vec3 model = ParentModelLinear(srcSkel, clip, 2) * glm::vec3(hips);
+    ExpectNearVector(out.Positions[2], Vector3(glm::inverse(ParentModelLinear(tgtSkel, targetRestPose, 2)) * model));
+}
+
+// The clip, not the rest, turns the source root: a root that rests turned and that the clip
+// keys upright, and a root that rests upright and that the clip turns. The hips keep their model place.
+TEST(RetargetNodeTests, Stage3_ClipTurnsTheSourceRoot_HipsKeepTheirModelPlace)
+{
+    struct RootCase
+    {
+        Quaternion Rest;
+        Quaternion Clip;
+    };
+    const Quaternion quarter = AxisAngleDeg({1, 0, 0}, -90.0f);
+    const RootCase cases[] = {{quarter, Quaternion::Identity()}, {Quaternion::Identity(), quarter}};
+    const Vector3 hipsModel(0.02f, 0.92f, 0.1f);
+    const SkeletonData tgtSkel = MakeChain(std::vector<Quaternion>(4, Quaternion::Identity()));
+
+    for (size_t caseIndex = 0; caseIndex < std::size(cases); ++caseIndex)
+    {
+        SCOPED_TRACE(testing::Message() << "case " << caseIndex);
+        const RootCase& rootCase = cases[caseIndex];
+        const SkeletonData srcSkel =
+            MakeChain({rootCase.Rest, Inverse(rootCase.Rest), Quaternion::Identity(), Quaternion::Identity()});
+        AnimationPose clip;
+        clip.Resize(4);
+        clip.Rotations[0] = rootCase.Clip;
+        clip.Rotations[1] = Inverse(rootCase.Clip);
+        clip.Positions[1] = Inverse(rootCase.Clip).Rotate(hipsModel);
+
+        const AnimationPose out = RetargetPose(
+            srcSkel, tgtSkel, {HumanBone::None, HumanBone::Hips, HumanBone::Spine, HumanBone::Chest}, clip, {HumanBone::Hips});
+
+        ASSERT_EQ(out.BoneCount, 4u);
+        ExpectNearVector(out.Positions[1], hipsModel);
     }
 }
 
@@ -1180,4 +1619,130 @@ TEST(RetargetNodeTests, KnownAnswer_ThumbBaseAtTheHand_HandRecordsFingersWithout
                         << "across " << across;
         }
     }
+}
+
+namespace
+{
+
+// Bones of the face fixture: the mapped hips, spine and head, a lid and a cloth bone outside the map.
+constexpr uint32 kFaceHead = 2;
+constexpr uint32 kFaceLid = 3;
+constexpr uint32 kFaceCloth = 4;
+
+// Hips, spine and head in a chain with rest `headRest` on the head; a bone "lid" under `lidParent` with rest `lidRest`,
+// and a bone "cloth" under the hips. The mapped bones have the names that PopulateRig gives their rows.
+SkeletonData MakeFaceSkeleton(const Quaternion& headRest, uint32 lidParent, const Quaternion& lidRest)
+{
+    SkeletonData s = MakeChain({Quaternion::Identity(), Quaternion::Identity(), headRest, lidRest, Quaternion::Identity()});
+    s.Parent[kFaceLid] = static_cast<int32>(lidParent);
+    s.Parent[kFaceCloth] = 0;
+    s.RestTranslation[kFaceLid * 3 + 1] = 0.05f;
+    s.BoneNames[kFaceLid] = "lid";
+    s.BoneNames[kFaceCloth] = "cloth";
+    s.BuildBoneNameLookup();
+    s.ComputeTopologicalSort();
+    return s;
+}
+
+// The model-space rotation of `bone` in `pose` on `skel`.
+Quaternion ModelRotation(const SkeletonData& skel, const AnimationPose& pose, uint32 bone)
+{
+    Quaternion world = pose.Rotations[bone];
+    for (int32 a = skel.Parent[bone]; a >= 0; a = skel.Parent[static_cast<size_t>(a)])
+        world = pose.Rotations[static_cast<size_t>(a)] * world;
+    return world.Normalized();
+}
+
+// The rest pose of `skel`, with `turn` after the rest of `bone`.
+AnimationPose RestPoseWithTurn(const SkeletonData& skel, uint32 bone, const Quaternion& turn)
+{
+    AnimationPose pose;
+    pose.Resize(skel.BoneCount);
+    for (uint32 b = 0; b < skel.BoneCount; ++b)
+    {
+        const float* r = &skel.RestRotation[b * 4];
+        pose.Rotations[b] = Quaternion(glm::quat(r[3], r[0], r[1], r[2]));
+    }
+    pose.Rotations[bone] = (pose.Rotations[bone] * turn).Normalized();
+    return pose;
+}
+
+// Retargets `clip` from `srcSkel` to `tgtSkel`, both mapping hips, spine and head with no retarget rotation.
+AnimationPose RetargetFace(const SkeletonData& srcSkel, const SkeletonData& tgtSkel, const AnimationPose& clip)
+{
+    HumanoidChain chain;
+    chain.Kind = ChainKind::Spine;
+    chain.IncludeBones = {HumanBone::Hips, HumanBone::Spine, HumanBone::Head};
+    const std::vector<HumanBone> canon = {HumanBone::Hips, HumanBone::Spine, HumanBone::Head};
+    const std::vector<Quaternion> retargetQ(canon.size(), Quaternion::Identity());
+    HumanoidRig srcRig(GUID(), std::filesystem::path("test://srcFace.humanoidrig.json"));
+    PopulateRig(srcRig, canon, retargetQ, {chain});
+    HumanoidRig tgtRig(GUID(), std::filesystem::path("test://tgtFace.humanoidrig.json"));
+    PopulateRig(tgtRig, canon, retargetQ, {chain});
+    RetargetMap map(GUID(), std::filesystem::path("test://face.retargetmap.json"));
+    ChainPairing p;
+    p.Kind = ChainKind::Spine;
+    p.FK.RotationMode = FKRotationMode::OneToOne;
+    map.ChainMapMutable().push_back(p);
+
+    StaticPoseNode source;
+    source.Pose = clip;
+    RetargetNode node;
+    node.Configure(&source, &srcRig, &tgtRig, &map);
+    EXPECT_TRUE(node.Build(srcSkel, tgtSkel));
+    PoseStack stack;
+    stack.Reserve(8);
+    EvaluationContext ctx = MakeCtx(stack);
+    AnimationPose out;
+    node.Evaluate(ctx, out);
+    return out;
+}
+
+} // namespace
+
+// A lid outside both maps turns with the source lid of its name under the same head. The two lids and the two heads
+// rest on other axes, so the lid makes the source's turn in model space, not its local values.
+TEST(RetargetNodeTests, FaceBone_LidWithOtherAxes_MakesTheSameTurnInModelSpace)
+{
+    const SkeletonData srcSkel = MakeFaceSkeleton(AxisAngleDeg({1, 0, 0}, 10.0f), kFaceHead, AxisAngleDeg({0, 1, 0}, 90.0f));
+    const SkeletonData tgtSkel = MakeFaceSkeleton(Quaternion::Identity(), kFaceHead, AxisAngleDeg({0, 0, 1}, 40.0f));
+    const AnimationPose clip = RestPoseWithTurn(srcSkel, kFaceLid, AxisAngleDeg({1, 0, 0}, 30.0f));
+    const AnimationPose srcRest = RestPoseWithTurn(srcSkel, kFaceLid, Quaternion::Identity());
+    const AnimationPose tgtRest = RestPoseWithTurn(tgtSkel, kFaceLid, Quaternion::Identity());
+
+    const AnimationPose out = RetargetFace(srcSkel, tgtSkel, clip);
+
+    ASSERT_EQ(out.BoneCount, 5u);
+    const Quaternion sourceTurn =
+        (ModelRotation(srcSkel, clip, kFaceLid) * Inverse(ModelRotation(srcSkel, srcRest, kFaceLid))).Normalized();
+    const Quaternion expected = (sourceTurn * ModelRotation(tgtSkel, tgtRest, kFaceLid)).Normalized();
+    EXPECT_LT(DegBetween(ModelRotation(tgtSkel, out, kFaceLid), expected), kCrossRigToleranceDeg);
+    EXPECT_GT(DegBetween(out.Rotations[kFaceLid], tgtRest.Rotations[kFaceLid]), 1.0f);
+}
+
+// A bone of the same name under another mapped bone keeps its rest: the source lid hangs from the spine.
+TEST(RetargetNodeTests, FaceBone_SameNameUnderAnotherAnchor_KeepsItsRest)
+{
+    const SkeletonData srcSkel = MakeFaceSkeleton(Quaternion::Identity(), 1, Quaternion::Identity());
+    const SkeletonData tgtSkel = MakeFaceSkeleton(Quaternion::Identity(), kFaceHead, Quaternion::Identity());
+    const AnimationPose clip = RestPoseWithTurn(srcSkel, kFaceLid, AxisAngleDeg({1, 0, 0}, 30.0f));
+
+    const AnimationPose out = RetargetFace(srcSkel, tgtSkel, clip);
+
+    ASSERT_EQ(out.BoneCount, 5u);
+    EXPECT_LT(DegBetween(out.Rotations[kFaceLid], Quaternion::Identity()), kSameRigToleranceDeg);
+}
+
+// A bone under the hips keeps its rest although both rigs have it: only bones under the head, the jaw and the eyes
+// follow by default.
+TEST(RetargetNodeTests, FaceBone_BoneUnderTheHips_KeepsItsRest)
+{
+    const SkeletonData srcSkel = MakeFaceSkeleton(Quaternion::Identity(), kFaceHead, Quaternion::Identity());
+    const SkeletonData tgtSkel = MakeFaceSkeleton(Quaternion::Identity(), kFaceHead, Quaternion::Identity());
+    const AnimationPose clip = RestPoseWithTurn(srcSkel, kFaceCloth, AxisAngleDeg({1, 0, 0}, 30.0f));
+
+    const AnimationPose out = RetargetFace(srcSkel, tgtSkel, clip);
+
+    ASSERT_EQ(out.BoneCount, 5u);
+    EXPECT_LT(DegBetween(out.Rotations[kFaceCloth], Quaternion::Identity()), kSameRigToleranceDeg);
 }

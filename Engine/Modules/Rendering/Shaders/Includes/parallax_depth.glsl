@@ -3,8 +3,8 @@
 // prepass wrote back into that hit. Included by the forward adapter under GE_PARALLAX_RELIEF_DEPTH only.
 //
 // Reverse-Z with a D32 buffer, compare GreaterOrEqual: nearer is larger, so a point farther along the
-// ray has a depth no larger than the fragment's own, and every value written here is <= z, which is
-// what layout(depth_less) promises the driver.
+// ray has a depth no larger than the fragment's own, and every value written here is <= z, which is what
+// layout(depth_less) promises the driver, and <= the own depth of every sample of the pixel.
 //
 // The block between the GE_SHARED_PARALLAX_DEPTH markers is lifted verbatim into the host tests
 // (ExtractShaderBlock.cmake -> Tests/ParallaxOcclusionTests.cpp) and compiled as C++ through GlslShim.h.
@@ -34,24 +34,41 @@ float GE_ParallaxDepthAlongRay(float depth, float depthScale, bool perspective, 
     return shifted;
 }
 
+// The least depth that a sample of this pixel can have on the polygon. One written depth stands for every
+// sample, and an early test can reject a sample whose own depth is farther than it. sampleReach: how far a
+// sample lies from the centre along x or y, pixels; 0 in a single-sampled view, which keeps `depth`.
+float GE_ParallaxSampleFloor(float depth, vec2 depthPerPixel, float sampleReach)
+{
+    if (!(sampleReach > 0.0f))
+        return depth;
+    return max(depth - sampleReach * (abs(depthPerPixel.x) + abs(depthPerPixel.y)), 0.0f);
+}
+
+// The depth the prepass writes in a multisampled view where the hit lies above the sample floor: a hair under
+// the floor, so that the colour pass, which tests at the floor, passes whatever the last bit of its own floor.
+float GE_ParallaxStoredFloor(float depth, float sampleFloor)
+{
+    return sampleFloor < depth ? sampleFloor - sampleFloor * kParallaxDepthRelativeTolerance : depth;
+}
+
 // The depth the prepass writes, and the colour pass when it is the depth's sole writer: the hit's,
-// clamp(z', 0, z).
+// clamp(z', 0, z), and no nearer than a sample of the pixel (GE_ParallaxSampleFloor).
 float GE_ParallaxExactDepth(float depth, float depthScale, bool perspective, float offsetMetres,
-                            float eyeDistance)
+                            float eyeDistance, float sampleFloor)
 {
     return clamp(GE_ParallaxDepthAlongRay(depth, depthScale, perspective, offsetMetres, eyeDistance), 0.0f,
-                 depth);
+                 GE_ParallaxStoredFloor(depth, sampleFloor));
 }
 
 // The value a colour pass that cannot read the prepass's depth tests at: one linear step (stepMetres)
-// nearer than its own hit, plus kParallaxDepthRelativeTolerance, never above the fragment's own depth. Its
+// nearer than its own hit, plus kParallaxDepthRelativeTolerance, never above the sample floor. Its
 // pipeline writes no depth, so the prepass's exact value stays in the buffer.
 float GE_ParallaxToleratedDepth(float depth, float depthScale, bool perspective, float offsetMetres,
-                                float stepMetres, float eyeDistance)
+                                float stepMetres, float eyeDistance, float sampleFloor)
 {
     float nearer =
         GE_ParallaxDepthAlongRay(depth, depthScale, perspective, max(offsetMetres - stepMetres, 0.0f), eyeDistance);
-    return min(depth, nearer + nearer * kParallaxDepthRelativeTolerance);
+    return min(sampleFloor, nearer + nearer * kParallaxDepthRelativeTolerance);
 }
 
 // The inverse of GE_ParallaxDepthAlongRay: how far along the view ray, metres, behind a fragment of depth
@@ -67,6 +84,14 @@ float GE_ParallaxOffsetToDepth(float depth, float depthScale, bool perspective, 
                                        : (storedDepth - depth) / depthScale;
     return offset;
 }
+
+// Whether a depth that the prepass wrote is the floor of its pixel's samples and not a hit: the hit then lies
+// less deep than the pixel itself, between the polygon and the floor. Never in a single-sampled view.
+bool GE_ParallaxStoresFloor(float depth, float storedDepth, float sampleFloor)
+{
+    return sampleFloor < depth && storedDepth >= sampleFloor - 2.0f * sampleFloor * kParallaxDepthRelativeTolerance;
+}
+
 // A bound on the error of GE_ParallaxOffsetToDepth, metres. Each of the two depths it reads carries the
 // rounding of a 32-bit float, one ulp at most (2^-23 relative); the inverse divides their small
 // difference, so the error grows with the eye distance and is largest where the stored depth is close to

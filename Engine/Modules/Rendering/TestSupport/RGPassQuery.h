@@ -143,6 +143,32 @@ Rendering::RenderGraph::RGPassId FindDeclared(const Rendering::RenderGraph::RGGr
     return Rendering::RenderGraph::kInvalidId;
 }
 
+// True when `pass` declares a Sampled read of `resource`.
+inline bool ReadsSampled(const Rendering::RenderGraph::RGGraph& g, Rendering::RenderGraph::RGPassId pass,
+                         Rendering::RenderGraph::RGResourceId resource)
+{
+    for (const Rendering::RenderGraph::RGAccessRecord& access : g.Accesses())
+    {
+        if (access.Pass == pass && access.Resource == resource &&
+            access.Access == Rendering::RenderGraph::RGAccess::Sampled)
+            return true;
+    }
+    return false;
+}
+
+// Every resource that `pass` declares a Sampled read of, in declaration order.
+inline std::vector<Rendering::RenderGraph::RGResourceId> SampledReads(const Rendering::RenderGraph::RGGraph& g,
+                                                                      Rendering::RenderGraph::RGPassId pass)
+{
+    std::vector<Rendering::RenderGraph::RGResourceId> reads;
+    for (const Rendering::RenderGraph::RGAccessRecord& access : g.Accesses())
+    {
+        if (access.Pass == pass && access.Access == Rendering::RenderGraph::RGAccess::Sampled)
+            reads.push_back(access.Resource);
+    }
+    return reads;
+}
+
 // Every declared name matching q, comma-joined — failure diagnostics: a count
 // that came out wrong is unreadable without the set it counted over.
 template <class Query>

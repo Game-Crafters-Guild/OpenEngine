@@ -585,8 +585,8 @@ void UniversalSearchProvider::RebuildAssetEntries()
     {
         UniversalSearchEntry entry;
         entry.Kind = UniversalSearchKind::Asset;
-        entry.Label = metadata.Name.empty() ? metadata.Path.filename().string() : metadata.Name;
-        entry.Detail = metadata.Path.generic_string();
+        entry.Label = metadata.Name.empty() ? PathToUtf8(metadata.Path.OnDisk().filename()) : metadata.Name;
+        entry.Detail = PathToUtf8(metadata.Path);
         entry.Keywords = AssetTypeToString(metadata.Type);
         entry.Provider = "Asset Registry";
         entry.Icon = SearchIcon::FromClass(AssetSearchProvider::GetIconClassForType(metadata.Type));
@@ -594,7 +594,7 @@ void UniversalSearchProvider::RebuildAssetEntries()
         {
             // Image assets can be sampled directly, so their previews are
             // available on the first palette open without thumbnail work.
-            entry.Icon.ImagePath = metadata.Path.string();
+            entry.Icon.ImagePath = PathToUtf8(metadata.Path);
         }
         const std::filesystem::path path = metadata.Path;
         entry.Execute = [callback = m_OnAssetSelected, path]() { if (callback) callback(path); };

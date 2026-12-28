@@ -49,8 +49,8 @@ mat3 GE_ParticleBillboardBasis(mat3 axes, mat3 camera, vec3 toEye, vec3 velocity
     }
     vec3 rotatedRight = right * cos(angle) + up * sin(angle);
     vec3 rotatedUp = up * cos(angle) - right * sin(angle);
-    // World-oriented sprites keep their signed lighting axes when viewed
-    // from behind; camera-facing modes retain their viewer-facing normal.
+    // World-oriented sprites keep their axes in the world; before lighting, the forward
+    // adapter turns +Z toward the eye. Camera-facing modes keep their viewer-facing normal.
     vec3 normal = GE_SafeUnit(cross(rotatedRight, rotatedUp),
                               worldOriented ? vec3(0,0,1) : towardCamera);
     if (!worldOriented && dot(normal, towardCamera) < 0.0) normal = -normal;
@@ -96,5 +96,22 @@ float GE_ParticleNearFade(vec3 viewPosition, float radius, float nearPlane)
     float end = min(radius, 0.5 * GE_PARTICLE_NEAR_FADE_MAXIMUM_DISTANCE);
     return clamp((length(viewPosition) - nearPlane - end) / max(start - end, GE_PARTICLE_NEAR_FADE_MINIMUM_RADIUS),
                  0.0, 1.0);
+}
+
+// The height of one raster pixel at a point, in meters: `clipW` is the point's clip w, `projectionScaleY`
+// the projection's [1][1] and `rasterHeight` the raster's rows. Perspective and orthographic alike.
+float GE_ParticlePixelSize(float clipW, float projectionScaleY, float rasterHeight)
+{
+    return 2.0 * max(clipW, 0.0) / max(abs(projectionScaleY) * rasterHeight, 1e-6);
+}
+
+// The drawn size of a sprite of `size` (meters): each axis at least one pixel (`pixelSize`), so it covers a
+// pixel centre on every frame and does not flicker. `opacityScale` is true area / drawn area: under a blend
+// whose opacity carries the light, the sprite adds its true light.
+vec2 GE_ParticleHeldSize(vec2 size, float pixelSize, out float opacityScale)
+{
+    vec2 held = max(size, vec2(pixelSize));
+    opacityScale = (size.x * size.y) / max(held.x * held.y, 1e-12);
+    return held;
 }
 #endif

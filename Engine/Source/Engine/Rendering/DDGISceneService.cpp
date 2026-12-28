@@ -12,18 +12,26 @@
 #include "Engine/Rendering/Material.h"
 #include "Engine/Rendering/MaterialSystem.h"
 #include "Engine/Rendering/RenderOrigin.h"
+#include "Engine/Rendering/RenderServices.h"
+#include "Engine/Rendering/SceneAccelerationStructureService.h"
 #include "Logger/Logger.h"
+#include "Mathematics/Interpolation.h"
+#include "Mathematics/VectorOps.h"
+#include "Rendering/Core/AccelerationStructure.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Core/GPUScene.h"
 #include "Rendering/Core/CommandList.h"
 #include "Rendering/Core/PassPhase.h"
 #include "Rendering/Core/RenderGraph/RGFrame.h"
+#include "Rendering/Materials/MaterialHelper.h"
 #include "Rendering/Materials/MaterialParamsLayout.h"
+#include "Rendering/ShaderCache/ShaderPackageIO.h"
 #include "SceneBvh/MeshGeometryView.h"
 #include "SceneBvh/ThreadedBvh.h"
 #include "SceneBvh/ThreadedBvhBuilder.h"
 #include "SceneBvh/TlasPacker.h"
 #include "Types/FlatMap.h"
+#include "Types/Fnv1a.h"
 
 #include <algorithm>
 #include <cmath>
@@ -41,11 +49,6 @@ namespace
 std::atomic<uint32_t> s_SoftwareGeometryRebuilds{0};
 std::atomic<uint32_t> s_SoftwareMaterialPatches{0};
 #endif
-
-// Same sanity bound the hardware lane's instance filter uses
-// (DDGIProbeFeature.cpp) — a transform or radius past this is corrupt data,
-// not a big scene.
-constexpr float kMaxSaneWorldUnits = 1.0e6f;
 
 // A world matrix this close to singular has no usable inverse, and the packed
 // instance record IS the inverse (TlasPacker.h) — admitting one would write
@@ -65,46 +68,212 @@ constexpr uint32_t kUnresolvedMeshSlot = 0xFFFFFFFFu;
 // settles, not one per frame.
 constexpr float kStructuralIdleGateMs = 200.0f;
 
-constexpr uint64_t kFnvOffsetBasis = 1469598103934665603ull;
-constexpr uint64_t kFnvPrime       = 1099511628211ull;
-
-void HashBytes(uint64_t& hash, const void* data, size_t bytes)
+bool IsInvertibleTransform(const Mathematics::Matrix4x4& transform)
 {
-    const auto* cursor = static_cast<const uint8_t*>(data);
-    for (size_t i = 0; i < bytes; ++i)
-    {
-        hash ^= cursor[i];
-        hash *= kFnvPrime;
-    }
-}
-
-template <typename T>
-void HashValue(uint64_t& hash, const T& value)
-{
-    static_assert(std::is_trivially_copyable_v<T>, "hashed value must be trivially copyable");
-    HashBytes(hash, &value, sizeof(T));
-}
-
-bool IsSaneTransform(const Mathematics::Matrix4x4& transform, float boundingRadius)
-{
-    if (!std::isfinite(boundingRadius) || boundingRadius >= kMaxSaneWorldUnits)
-        return false;
-    const float* m = transform.Data();
-    for (int i = 0; i < 16; ++i)
-    {
-        if (!std::isfinite(m[i]) || std::fabs(m[i]) >= kMaxSaneWorldUnits)
-            return false;
-    }
     return std::fabs(glm::determinant(transform.GetGLM())) >= kMinInvertibleDeterminant;
 }
 
+void WriteRowMajor3x4(const Mathematics::Matrix4x4& transform, float (&outTransform)[12])
+{
+    const float* elements = transform.Data();
+    for (uint32_t row = 0u; row < 3u; ++row)
+    {
+        for (uint32_t col = 0u; col < 4u; ++col)
+            outTransform[row * 4u + col] = elements[col * 4u + row];
+    }
+}
 
-
+bool IsAnalyticDDGILight(const ExtractedLight& in)
+{
+    return in.type == Components::LightType::Directional ||
+           in.type == Components::LightType::Point ||
+           in.type == Components::LightType::Spot ||
+           in.type == Components::LightType::Area;
+}
 }  // namespace
+
+DDGIComputeKernel::DDGIComputeKernel() = default;
+DDGIComputeKernel::~DDGIComputeKernel() = default;
+DDGIComputeKernel::DDGIComputeKernel(DDGIComputeKernel&&) noexcept = default;
+DDGIComputeKernel& DDGIComputeKernel::operator=(DDGIComputeKernel&&) noexcept = default;
+
+bool LoadDDGIComputeKernel(Rendering::IDevice* device, const char* shaderPkgPath,
+                           DDGIComputeKernel& out, const char* debugName)
+{
+    if (out.LoadAttempted)
+        return out.PipelineId.IsValid();
+    out.LoadAttempted = true;
+    if (!device)
+        return false;
+
+    Rendering::ShaderPackage pkg{};
+    std::string loadErr;
+    if (!Rendering::LoadShaderPkg(shaderPkgPath, device->PreferredShaderSource(), pkg, &loadErr))
+    {
+        Logger::Log::Warning("DDGI: failed to load {}: {}", shaderPkgPath, loadErr);
+        return false;
+    }
+    const auto itCs = pkg.stageBytes.find("cs");
+    if (itCs == pkg.stageBytes.end() || itCs->second.empty())
+    {
+        Logger::Log::Warning("DDGI: {} missing cs stage", shaderPkgPath);
+        return false;
+    }
+
+    out.Meta = std::make_unique<Rendering::ShaderMeta>(std::move(pkg.meta));
+    Rendering::ComputePipelineDesc desc{};
+    desc.ComputeShader = std::make_shared<const std::vector<uint8_t>>(std::move(itCs->second));
+    desc.DebugName = debugName;
+
+    out.Set0Layout = Rendering::DescriptorSetLayoutDesc{};
+    std::string buildErr;
+    Rendering::MaterialHelper::ApplyShaderMetaToComputeDesc(
+        *device, *out.Meta, desc, Rendering::MaterialBuilder::MergeMode::Auto, {true, 128},
+        [&out](uint32_t setIndex, Rendering::DescriptorSetLayoutDesc& layout)
+        {
+            if (setIndex == 0u)
+                out.Set0Layout = layout;
+        },
+        &buildErr);
+    out.PipelineId = device->InternComputePipeline(std::move(desc));
+    return out.PipelineId.IsValid();
+}
+
+DDGIPackedLightGpu PackDDGIExtractedLight(const ExtractedLight& in)
+{
+    DDGIPackedLightGpu packed{};
+    packed.Type = static_cast<uint32_t>(in.type);
+    packed.CastsShadows = in.castsShadows;
+    packed.AreaShape = static_cast<uint32_t>(in.areaShape);
+    packed.CastsLight = in.castsLight;
+    const float inner = std::clamp(in.innerAngle, 0.0f, Mathematics::Pi);
+    const float outer = std::clamp(in.outerAngle, 0.0f, Mathematics::Pi);
+    packed.SpotCosInner = std::cos(std::min(inner, outer));
+    packed.SpotCosOuter = std::cos(std::max(inner, outer));
+    packed.PositionWS = in.positionWS - Mathematics::WorldPosition{};
+    packed.Range = in.range;
+    packed.DirectionWS = Mathematics::Vector3(in.directionWS[0], in.directionWS[1], in.directionWS[2]);
+    packed.AreaRightWS = Mathematics::Vector3(in.rightWS[0], in.rightWS[1], in.rightWS[2]);
+    packed.AreaUpWS = Mathematics::Vector3(in.upWS[0], in.upWS[1], in.upWS[2]);
+    packed.Intensity = in.intensity;
+    packed.Color = Mathematics::Vector3(in.color[0], in.color[1], in.color[2]);
+    packed.AreaWidth = std::max(in.areaWidth, 0.001f);
+    packed.AreaHeight = std::max(in.areaHeight, 0.001f);
+    packed.AreaRadius = std::max(in.areaRadius, 0.001f);
+    packed.FalloffMode = static_cast<float>(static_cast<uint32_t>(in.falloff));
+    packed.Decay = std::max(in.decay, 0.0f);
+    packed.FogContribution = std::max(in.fogContribution, 0.0f);
+    packed.FogDensityBoost = std::max(in.fogDensityBoost, 0.0f);
+    packed.FogOriginFade = Math::Clamp01(in.fogOriginFade);
+    packed.FogAnisotropy = std::clamp(in.fogAnisotropy, -0.95f, 0.95f);
+    return packed;
+}
+
+void PackDDGIAnalyticLights(std::span<const ExtractedLight> lights, std::vector<uint8_t>& outBytes,
+                            uint32_t& outLightCount)
+{
+    size_t count = 0u;
+    for (const ExtractedLight& in : lights)
+    {
+        if (count >= kDDGIMaxPackedLights)
+            break;
+        if (IsAnalyticDDGILight(in))
+            ++count;
+    }
+
+    outLightCount = static_cast<uint32_t>(count);
+    const size_t totalBytes =
+        sizeof(uint32_t) * 4u + std::max<size_t>(count, 1u) * sizeof(DDGIPackedLightGpu);
+    outBytes.resize(totalBytes);
+    std::memset(outBytes.data(), 0, sizeof(uint32_t) * 4u);
+    std::memcpy(outBytes.data(), &outLightCount, sizeof(outLightCount));
+    if (count == 0u)
+    {
+        std::memset(outBytes.data() + sizeof(uint32_t) * 4u, 0, sizeof(DDGIPackedLightGpu));
+        return;
+    }
+
+    size_t written = 0u;
+    for (const ExtractedLight& in : lights)
+    {
+        if (written >= count)
+            break;
+        if (!IsAnalyticDDGILight(in))
+            continue;
+        const DDGIPackedLightGpu packed = PackDDGIExtractedLight(in);
+        std::memcpy(outBytes.data() + sizeof(uint32_t) * 4u + written * sizeof(DDGIPackedLightGpu),
+                    &packed, sizeof(DDGIPackedLightGpu));
+        ++written;
+    }
+}
+
+void BuildDDGITlasInstanceRows(std::span<const Rendering::GPUInstance> instances,
+                               const SceneAccelerationStructureService& sceneAS,
+                               std::span<const DDGISkinnedGeometry::SkinnedTlasRow> skinnedRows,
+                               std::vector<Rendering::TlasInstanceData>& outRows)
+{
+    outRows.clear();
+    outRows.reserve(instances.size());
+
+    for (uint32_t i = 0u; i < instances.size(); ++i)
+    {
+        const Rendering::GPUInstance& inst = instances[i];
+        if (inst.skinPaletteOffset != 0u)
+            continue;
+        if (!DDGITracesInstance(inst))
+            continue;
+        if (!sceneAS.IsBlasReady(inst.meshIndex))
+            continue;
+        Mathematics::Matrix4x4 worldMatrix;
+        if (!ComposeTracedInstanceMatrix(inst, Mathematics::Vector3Int{}, worldMatrix))
+            continue;
+
+        const uint32_t traceMask = ClassifyGITraceMask(inst, /*isMover=*/false, /*isFoliage=*/false);
+        Rendering::TlasInstanceData row{};
+        WriteRowMajor3x4(worldMatrix, row.Transform);
+        row.CustomIndexAndMask = (i & 0x00FFFFFFu) | (traceMask << 24u);
+        row.SbtOffsetAndFlags = Rendering::kTlasInstanceFlagTriangleFacingCullDisable << 24u;
+        row.BlasAddress = sceneAS.GetBlasAddress(inst.meshIndex);
+        outRows.push_back(row);
+    }
+
+    for (const DDGISkinnedGeometry::SkinnedTlasRow& skinnedRow : skinnedRows)
+    {
+        if (skinnedRow.InstanceIndex >= instances.size())
+            continue;
+        const Rendering::GPUInstance& inst = instances[skinnedRow.InstanceIndex];
+        if (!DDGITracesInstance(inst))
+            continue;
+        Mathematics::Matrix4x4 worldMatrix;
+        if (!ComposeTracedInstanceMatrix(inst, Mathematics::Vector3Int{}, worldMatrix))
+            continue;
+
+        const uint32_t traceMask = ClassifyGITraceMask(inst, /*isMover=*/true, /*isFoliage=*/false);
+        Rendering::TlasInstanceData row{};
+        WriteRowMajor3x4(worldMatrix, row.Transform);
+        row.CustomIndexAndMask = (skinnedRow.InstanceIndex & 0x00FFFFFFu) | (traceMask << 24u);
+        row.SbtOffsetAndFlags = Rendering::kTlasInstanceFlagTriangleFacingCullDisable << 24u;
+        row.BlasAddress = skinnedRow.BlasAddress;
+        outRows.push_back(row);
+    }
+}
 
 bool DDGITracesInstance(const Rendering::GPUInstance& instance)
 {
     return (instance.flags & (Rendering::kInstanceFlagShadowsOnly | Rendering::kInstanceFlagFarQuad)) == 0u;
+}
+
+uint32_t ClassifyGITraceMask(const Rendering::GPUInstance& instance, bool isMover, bool isFoliage)
+{
+    if ((instance.flags & Rendering::kInstanceFlagTransmissive) != 0u)
+        return kGITraceMaskGlass;
+    if (instance.skinPaletteOffset != 0u)
+        return kGITraceMaskSkinned;
+    if (isFoliage)
+        return kGITraceMaskFoliage;
+    if (isMover)
+        return kGITraceMaskMover;
+    return kGITraceMaskStatic;
 }
 
 uint32_t DDGIPlanMeshIndex(const FlatMap<uint32_t, uint32_t>& sourceByDerivedIndex, uint32_t meshIndex)
@@ -142,7 +311,7 @@ DDGISceneService::~DDGISceneService()
     m_RetiredBuffers.clear();
 }
 
-bool DDGISceneService::Tick(float deltaTimeSeconds)
+bool DDGISceneService::Tick(float deltaTimeSeconds, const Mathematics::Vector3Int& frameSector)
 {
     if (!m_Device || !m_GpuScene || !m_MeshRegistry)
         return false;
@@ -158,8 +327,8 @@ bool DDGISceneService::Tick(float deltaTimeSeconds)
                       return true;
                   });
 
-    // Cheap gate first: no instance content change, no material edit and no
-    // mesh reload means the plan from the last sweep is still exact.
+    // Cheap gate first: no instance content change, no material edit, no
+    // mesh reload, and matching anchor sector means the cached plan is exact.
     const uint64_t sceneEpoch    = m_GpuScene->GetContentEpoch();
     const uint64_t materialEpoch = Material::GetGlobalContentEpoch();
     const uint64_t reloadCounter = m_ReloadCounter.load(std::memory_order_relaxed);
@@ -168,10 +337,11 @@ bool DDGISceneService::Tick(float deltaTimeSeconds)
     // texture finishing its stream-in lands through Material::SetTexture, which
     // also moves the material epoch.)
     const uint64_t atlasEpoch = m_MapAtlas ? m_MapAtlas->GetLayoutEpoch() : 0;
-    const bool signalsMoved = !m_HaveEpochs || sceneEpoch != m_LastSceneEpoch ||
-                              materialEpoch != m_LastMaterialEpoch ||
-                              reloadCounter != m_LastReloadCounter ||
-                              atlasEpoch != m_LastAtlasLayoutEpoch;
+    const bool sectorStale    = m_TraceFrame.IsStale(frameSector);
+    const bool signalsMoved   = !m_HaveEpochs || sectorStale || sceneEpoch != m_LastSceneEpoch ||
+                                materialEpoch != m_LastMaterialEpoch ||
+                                reloadCounter != m_LastReloadCounter ||
+                                atlasEpoch != m_LastAtlasLayoutEpoch;
     m_HaveEpochs            = true;
     m_LastSceneEpoch        = sceneEpoch;
     m_LastMaterialEpoch     = materialEpoch;
@@ -183,7 +353,7 @@ bool DDGISceneService::Tick(float deltaTimeSeconds)
         // The epochs over-invalidate (any content change bumps them, not just
         // the ones this lane's filter cares about); the hash is what keeps
         // those spurious bumps from reaching the GPU.
-        const PlanHashes swept = SweepScene();
+        const PlanHashes swept = SweepScene(frameSector);
         if (swept.Structure != m_Observed.Structure)
             m_IdleTimerMs = 0.0f;
         m_Observed = swept;
@@ -193,40 +363,53 @@ bool DDGISceneService::Tick(float deltaTimeSeconds)
     // the gate fires precisely when the structure has stopped moving.
     m_IdleTimerMs += std::max(deltaTimeSeconds, 0.0f) * 1000.0f;
 
-    if (m_Observed.Full == m_BuiltHash)
+    if (!sectorStale && m_Observed.Full == m_BuiltHash)
         return false;
 
     // Scalar/color changes retain the material table and instance assignments.
     // They bypass the structural idle gate and patch only changed records.
-    if (m_Observed.Structure == m_BuiltStructure &&
+    if (!sectorStale && m_Observed.Structure == m_BuiltStructure &&
         m_Observed.Transforms == m_BuiltTransforms && QueueMaterialUpdatesFromPlan())
     {
         m_BuiltHash = m_Observed.Full;
+        m_TraceFrame.Stage(frameSector);
+        m_TraceFrame.Confirm();
         return true;
     }
 
-    // Transform-only: the trees are local-space, so nothing that was built
-    // needs rebuilding. Re-pack the TLAS against the cached pool and skip the
-    // idle gate — a moving occluder's GI shadow must follow it, not wait for
-    // it to stop.
+    // Transform-only (including anchor-sector rebasing): the trees are local-space,
+    // so nothing that was built needs rebuilding. Re-pack the TLAS against the
+    // cached pool and skip the idle gate — a moving occluder's GI shadow must
+    // follow it, not wait for it to stop.
     if (m_Observed.Structure == m_BuiltStructure && RepackInstancesFromPlan())
     {
         m_BuiltHash = m_Observed.Full;
         m_BuiltTransforms = m_Observed.Transforms;
+        m_TraceFrame.Stage(frameSector);
+        m_TraceFrame.Confirm();
         return true;
     }
 
-    if (m_IdleTimerMs < kStructuralIdleGateMs)
+    if (!(sectorStale && m_Buffers.IsValid()) && m_IdleTimerMs < kStructuralIdleGateMs)
         return false;
 
-    RebuildFromPlan();
+    // A mesh of the plan can leave memory after the sweep with no signal. Then sweep again, so that it sits out as
+    // a mesh that is not loaded does.
+    if (!RebuildFromPlan())
+    {
+        m_Observed = SweepScene(frameSector);
+        if (!RebuildFromPlan())
+            return false;
+    }
     m_BuiltHash      = m_Observed.Full;
     m_BuiltStructure = m_Observed.Structure;
     m_BuiltTransforms = m_Observed.Transforms;
+    m_TraceFrame.Stage(frameSector);
+    m_TraceFrame.Confirm();
     return true;
 }
 
-DDGISceneService::PlanHashes DDGISceneService::SweepScene()
+DDGISceneService::PlanHashes DDGISceneService::SweepScene(const Mathematics::Vector3Int& frameSector)
 {
     m_PlanMeshes.clear();
     m_PlanParticipants.clear();
@@ -246,7 +429,7 @@ DDGISceneService::PlanHashes DDGISceneService::SweepScene()
         uint64_t ContentHash  = 0;
         std::shared_ptr<const GameEngine::Mesh> CpuMesh;
     };
-    std::unordered_map<uint32_t, RegistryIdentity> identityByGpuIndex;
+    FastHashMap<uint32_t, RegistryIdentity> identityByGpuIndex;
     m_MeshRegistry->ForEachKeyedEntry(
         [&](const Rendering::MeshGPUKey& key, const Rendering::MeshGPUEntry& entry)
         {
@@ -256,7 +439,7 @@ DDGISceneService::PlanHashes DDGISceneService::SweepScene()
                 RegistryIdentity{key.assetGuid, key.submeshIndex, entry.contentHash, entry.cpuMesh};
         });
 
-    std::unordered_map<uint32_t, const Material*> materialBySlot;
+    FastHashMap<uint32_t, const Material*> materialBySlot;
     if (m_Materials)
     {
         m_Materials->Registry().ForEach(
@@ -268,7 +451,7 @@ DDGISceneService::PlanHashes DDGISceneService::SweepScene()
             });
     }
 
-    AssetManager& assetManager = EngineCore::GetInstance().GetAssetManager();
+    AssetManager* assetManager = EngineCore::GetInstance().TryGetAssetManager();
 
     // Bakes a GPU-scene material slot into an uber material and returns its row
     // in the shared table, reusing an existing row whenever the bytes match.
@@ -282,8 +465,7 @@ DDGISceneService::PlanHashes DDGISceneService::SweepScene()
         const SceneBvh::UberMaterial baked = BakeUberMaterial(
             found != materialBySlot.end() ? found->second : nullptr, m_MapAtlas);
 
-        uint64_t materialHash = kFnvOffsetBasis;
-        HashBytes(materialHash, &baked, sizeof(baked));
+        const uint64_t materialHash = Hashing::Fnv1a64(&baked, sizeof(baked));
         const auto range = m_PlanMaterialSlotByHash.equal_range(materialHash);
         for (auto it = range.first; it != range.second; ++it)
         {
@@ -313,9 +495,8 @@ DDGISceneService::PlanHashes DDGISceneService::SweepScene()
         if (!DDGITracesInstance(instance))
             continue;
         const bool isSkinned = instance.skinPaletteOffset != 0u && instance.runtimeId != 0u;
-        const Mathematics::Matrix4x4 worldMatrix =
-            ComposeWorldModelMatrix(instance.transform, instance.sectorPacked[0], instance.sectorPacked[1]);
-        if (!IsSaneTransform(worldMatrix, instance.boundingRadius))
+        Mathematics::Matrix4x4 worldMatrix;
+        if (!ComposeTracedInstanceMatrix(instance, frameSector, worldMatrix) || !IsInvertibleTransform(worldMatrix))
             continue;
 
         // The material rides on the instance record, so a plan slot is per MESH
@@ -335,47 +516,76 @@ DDGISceneService::PlanHashes DDGISceneService::SweepScene()
         {
             ResolvedMesh resolved;
             resolved.GpuMeshIndex = meshIndex;
+            std::shared_ptr<const GameEngine::Mesh> geometry;
+            GUID keyGuid;
+            uint32_t keySubmesh = 0;
+            std::string_view failure =
+                "the mesh registry holds no entry for this row. Register the mesh through the mesh registry";
+            // A model's rows outlive its load: a reload or an eject leaves them while the model is not loaded.
+            constexpr std::string_view kModelNotLoaded =
+                "no model is loaded under this key. Nothing to do while the model loads; else load the model or "
+                "register the mesh with its CPU copy";
 
             const auto identity = identityByGpuIndex.find(meshIndex);
             if (identity != identityByGpuIndex.end())
             {
+                keyGuid    = identity->second.AssetGuid;
+                keySubmesh = identity->second.SubmeshIndex;
                 resolved.ContentHash = identity->second.ContentHash;
                 // Two-tier CPU geometry resolve, matching the scene raycast
                 // (SceneRaycast.cpp ResolveCpuMesh): the registry's own
                 // copy covers generated/procedural meshes that no ModelAsset
                 // backs, otherwise go through the asset. Never force-load — a
-                // mesh that is not resident yet simply sits this rebuild out,
-                // the same tolerance the hardware lane has for a BLAS that is
-                // not Ready.
+                // mesh that is not resident sits this rebuild out, the same
+                // tolerance the hardware lane has for a BLAS that is not Ready.
                 if (identity->second.CpuMesh)
                 {
-                    resolved.CpuMeshOwner = identity->second.CpuMesh;
-                    resolved.Geometry     = resolved.CpuMeshOwner.get();
+                    geometry = identity->second.CpuMesh;
                 }
-                else if (SharedPtr<Asset> asset = assetManager.GetAsset(identity->second.AssetGuid))
+                else if (SharedPtr<Asset> asset = assetManager ? assetManager->GetAsset(keyGuid) : nullptr)
                 {
                     auto* model = dynamic_cast<ModelAsset*>(asset.get());
-                    if (model && model->IsLoaded() &&
-                        identity->second.SubmeshIndex < model->GetMeshCount())
+                    if (!model)
                     {
-                        resolved.AssetOwner = asset;
-                        resolved.Geometry   = &model->GetMesh(identity->second.SubmeshIndex);
+                        failure = "the asset under this key is not a model. Register the mesh with its CPU copy";
                     }
+                    else if (!model->IsLoaded())
+                    {
+                        failure = kModelNotLoaded;
+                    }
+                    else if (keySubmesh >= model->GetMeshCount())
+                    {
+                        failure = "the model under this key has no such submesh. Reimport the model";
+                    }
+                    else
+                    {
+                        // Aliased on the asset: the mesh lives in the model.
+                        geometry = std::shared_ptr<const GameEngine::Mesh>(asset, &model->GetMesh(keySubmesh));
+                    }
+                }
+                else
+                {
+                    failure = kModelNotLoaded;
                 }
             }
 
-            if (resolved.Geometry &&
-                resolved.Geometry->PrimitiveTopology != MeshPrimitiveTopology::Triangles)
+            if (geometry && geometry->PrimitiveTopology != MeshPrimitiveTopology::Triangles)
             {
-                resolved.Geometry = nullptr;  // the BVH format is triangles only
+                geometry.reset(); // the BVH format is triangles only
+                failure = "its topology is not triangles. Convert the mesh to triangles";
             }
 
-            if (resolved.Geometry)
+            if (geometry)
             {
+                resolved.Geometry = geometry;
                 resolved.DefaultMaterialSlot = materialSlot;
                 resolved.SkinnedRuntimeId = isSkinned ? instance.runtimeId : 0u;
                 planSlot = static_cast<uint32_t>(m_PlanMeshes.size());
                 m_PlanMeshes.push_back(std::move(resolved));
+            }
+            else
+            {
+                WarnUntracedRowOnce(meshIndex, keyGuid, keySubmesh, failure);
             }
             // A skinned slot is per instance — never cached for sharing (and a
             // skinned resolve failure must not poison the static cache).
@@ -387,46 +597,46 @@ DDGISceneService::PlanHashes DDGISceneService::SweepScene()
             continue;
         m_PlanParticipants.push_back(
             Participant{worldMatrix, meshIndex, planSlot, materialSlot,
-                        (instance.flags & Rendering::kInstanceFlagGIEmitter) != 0u});
+                        (instance.flags & Rendering::kInstanceFlagGIEmitter) != 0u,
+                        (instance.flags & Rendering::kInstanceFlagDoubleSided) != 0u});
     }
 
     // Values do not affect BVH topology. Keep table layout, map bindings and
     // instance slot assignments structural so deduplication changes cannot
     // patch a record still shared by a different material.
-    uint64_t structureHash = kFnvOffsetBasis;
-    HashValue(structureHash, m_PlanMeshes.size());
-    HashValue(structureHash, m_PlanParticipants.size());
-    HashValue(structureHash, m_PlanMaterials.size());
+    uint64_t structureHash = Hashing::kFnv1a64OffsetBasis;
+    structureHash = Hashing::Fnv1a64Value(structureHash, m_PlanMeshes.size());
+    structureHash = Hashing::Fnv1a64Value(structureHash, m_PlanParticipants.size());
+    structureHash = Hashing::Fnv1a64Value(structureHash, m_PlanMaterials.size());
     for (const ResolvedMesh& mesh : m_PlanMeshes)
     {
-        HashValue(structureHash, mesh.GpuMeshIndex);
-        HashValue(structureHash, mesh.DefaultMaterialSlot);
-        HashValue(structureHash, mesh.ContentHash);
-        HashValue(structureHash, mesh.SkinnedRuntimeId);
+        structureHash = Hashing::Fnv1a64Value(structureHash, mesh.GpuMeshIndex);
+        structureHash = Hashing::Fnv1a64Value(structureHash, mesh.DefaultMaterialSlot);
+        structureHash = Hashing::Fnv1a64Value(structureHash, mesh.ContentHash);
+        structureHash = Hashing::Fnv1a64Value(structureHash, mesh.SkinnedRuntimeId);
     }
     for (const SceneBvh::UberMaterial& material : m_PlanMaterials)
     {
         const auto bindings = DDGIMaterialBindings(material);
-        HashBytes(structureHash, bindings.data(), sizeof(bindings));
+        structureHash = Hashing::Fnv1a64(bindings.data(), sizeof(bindings), structureHash);
     }
     for (const Participant& participant : m_PlanParticipants)
     {
-        HashValue(structureHash, participant.PlanMeshSlot);
-        HashValue(structureHash, participant.MaterialSlot);
-        // In the structure hash or toggling the flag never rebuilds the packed
-        // scene, and the software lane keeps shading with the stale answer.
-        HashValue(structureHash, participant.GIEmitter ? 1u : 0u);
+        structureHash = Hashing::Fnv1a64Value(structureHash, participant.PlanMeshSlot);
+        structureHash = Hashing::Fnv1a64Value(structureHash, participant.MaterialSlot);
+        // The flags are in the structure hash, so a toggle rebuilds the packed
+        // scene and the software lane never keeps a stale answer.
+        structureHash = Hashing::Fnv1a64Value(structureHash, participant.GIEmitter ? 1u : 0u);
+        structureHash = Hashing::Fnv1a64Value(structureHash, participant.DoubleSided ? 1u : 0u);
     }
 
-    // Full: the structure plus the world transforms, which is what the packed
-    // instance records actually hold.
-    uint64_t transformHash = kFnvOffsetBasis;
+    // Full: the structure plus anchor sector and anchor-relative transforms.
+    uint64_t transformHash = Hashing::Fnv1a64Value(Hashing::kFnv1a64OffsetBasis, frameSector);
     for (const Participant& participant : m_PlanParticipants)
-        HashBytes(transformHash, participant.WorldFromLocal.Data(), sizeof(float) * 16);
-    uint64_t fullHash = structureHash;
-    HashValue(fullHash, transformHash);
+        transformHash = Hashing::Fnv1a64(participant.WorldFromLocal.Data(), sizeof(float) * 16, transformHash);
+    uint64_t fullHash = Hashing::Fnv1a64Value(structureHash, transformHash);
     for (const SceneBvh::UberMaterial& material : m_PlanMaterials)
-        HashBytes(fullHash, &material, sizeof(material));
+        fullHash = Hashing::Fnv1a64(&material, sizeof(material), fullHash);
 
     // 0 is the "nothing built yet" sentinel for both built-state fields.
     return PlanHashes{structureHash == 0 ? 1ull : structureHash,
@@ -434,16 +644,33 @@ DDGISceneService::PlanHashes DDGISceneService::SweepScene()
                       fullHash == 0 ? 1ull : fullHash};
 }
 
-void DDGISceneService::RebuildFromPlan()
+void DDGISceneService::WarnUntracedRowOnce(uint32_t gpuMeshIndex, const GUID& keyGuid, uint32_t keySubmesh,
+                                           std::string_view failure)
 {
+    if (!m_WarnedUntracedRows.Insert(gpuMeshIndex))
+        return;
+    Logger::Log::Warning("DDGI: mesh row {} (key {} submesh {}) adds no bounce light: {}.", gpuMeshIndex,
+                         keyGuid.ToString(), keySubmesh, failure);
+}
+
+bool DDGISceneService::RebuildFromPlan()
+{
+    const size_t meshCount = m_PlanMeshes.size();
+    // Held until the build ends, so the model or the CPU copy is not destroyed while the build reads it.
+    std::vector<std::shared_ptr<const GameEngine::Mesh>> geometry(meshCount);
+    for (size_t m = 0; m < meshCount; ++m)
+    {
+        geometry[m] = m_PlanMeshes[m].Geometry.lock();
+        if (!geometry[m])
+            return false;
+    }
+
     m_ParticipatingInstanceCount = 0;
     if (m_PlanMeshes.empty() || m_PlanParticipants.empty())
     {
         ReleaseBuffers();
-        return;
+        return true;
     }
-
-    const size_t meshCount = m_PlanMeshes.size();
 
     // De-interleaved build inputs. ModelAsset::Mesh stores an interleaved
     // Vertex array; MeshGeometryView wants parallel flat spans. These live
@@ -455,7 +682,7 @@ void DDGISceneService::RebuildFromPlan()
     std::vector<SceneBvh::MeshGeometryView> soups(meshCount);
     for (size_t m = 0; m < meshCount; ++m)
     {
-        const GameEngine::Mesh& source = *m_PlanMeshes[m].Geometry;
+        const GameEngine::Mesh& source = *geometry[m];
         const size_t vertexCount       = source.Vertices.size();
         positions[m].resize(vertexCount * 3);
         normals[m].resize(vertexCount * 3);
@@ -480,7 +707,7 @@ void DDGISceneService::RebuildFromPlan()
     }
 
     std::vector<SceneBvh::ThreadedBvh> bvhs(meshCount);
-    SceneBvh::ThreadedBvhBuilder::BuildMany(&EngineCore::GetInstance().GetJobSystem(), soups, bvhs);
+    SceneBvh::ThreadedBvhBuilder::BuildMany(EngineCore::GetInstance().FindJobSystem(), soups, bvhs);
 
     // The shared BLAS stamps its triangles with the mesh's default material;
     // each instance then overrides it with its own slot below, so two instances
@@ -536,7 +763,7 @@ void DDGISceneService::RebuildFromPlan()
         m_BuiltBlasRanges.clear();
         m_BuiltLocalBounds.clear();
         ReleaseBuffers();
-        return;
+        return true;
     }
 
     ReleaseBuffers();
@@ -558,7 +785,7 @@ void DDGISceneService::RebuildFromPlan()
         m_BuiltBlasRanges.clear();
         m_BuiltLocalBounds.clear();
         ReleaseBuffers();
-        return;
+        return true;
     }
 
     m_Buffers.PackedSceneBytes       = packed.Buffer.size() * sizeof(float);
@@ -581,6 +808,7 @@ void DDGISceneService::RebuildFromPlan()
 #endif
     Logger::Log::Debug("DDGI: rebuilt software scene geometry ({} meshes, {} instances)",
                        meshCount, m_ParticipatingInstanceCount);
+    return true;
 }
 
 std::vector<SceneBvh::TlasInstance> DDGISceneService::BuildTlasInstances(
@@ -600,6 +828,7 @@ std::vector<SceneBvh::TlasInstance> DDGISceneService::BuildTlasInstances(
         instance.BlasEnd        = range.NodeEnd;
         instance.MaterialSlot   = participant.MaterialSlot;
         instance.GIEmitter      = participant.GIEmitter;
+        instance.DoubleSided    = participant.DoubleSided;
         tlasInstances.push_back(instance);
     }
     return tlasInstances;
@@ -735,6 +964,7 @@ void DDGISceneService::ReleaseBuffers()
             m_RetiredBuffers.push_back(RetiredBuffer{*buffer, m_FrameClock});
     }
     m_Buffers = SceneBuffers{};
+    m_TraceFrame.Reset();
     m_BuiltMaterials.clear();
     m_PendingMaterials.clear();
 }

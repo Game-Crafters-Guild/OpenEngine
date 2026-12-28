@@ -23,23 +23,16 @@ namespace GameEngine.SourceGenerators
     /// and hot-reload layout migration then treat C# components exactly like
     /// native ones.
     ///
-    /// Offset contract: emitted offsets describe the struct's MANAGED
-    /// (LayoutKind.Sequential) layout — the same bytes chunk spans and
-    /// Set/GetComponentBytes touch. That is Unsafe.ByteOffset ground truth, NOT
-    /// Marshal.OffsetOf (whose marshaled layout widens bool to 4 bytes). The walk
-    /// below reproduces the CoreCLR sequential rules for unmanaged structs:
-    /// fields in declaration order, each aligned to min(Pack, natural alignment),
-    /// total size rounded up to the struct alignment (minimum 1). A DEBUG-only
-    /// block in the hub asserts every emitted offset against Unsafe.ByteOffset at
-    /// runtime, and the registration passes Unsafe.SizeOf&lt;T&gt;() as the
-    /// authoritative size so a walk bug can never corrupt chunk strides.
+    /// Offset contract: the hub reads each offset and the size from the CLR when it registers, so they describe
+    /// the MANAGED layout that chunk spans and Set/GetComponentBytes touch, not the marshalled one (4-byte bool).
+    /// The compiler does not show the layout of every struct, so the generator computes no offset.
     /// </summary>
     internal static class ComponentSchemaPipeline
     {
         private const string IComponentFqn = "GameEngine.Scripting.IComponent";
         private const string BuiltInComponentAttributeFqn = "GameEngine.Scripting.BuiltInComponentAttribute";
         private const string StructLayoutAttributeFqn = "System.Runtime.InteropServices.StructLayoutAttribute";
-        private const string FieldOffsetAttributeFqn = "System.Runtime.InteropServices.FieldOffsetAttribute";
+        private const int kLayoutKindAuto = 3; // LayoutKind.Auto
 
         // ---------------------------------------------------------------
         // Extraction
@@ -88,96 +81,49 @@ namespace GameEngine.SourceGenerators
                 return model;
             }
 
-            var layout = ReadStructLayout(symbol);
-            if (layout.Kind == LayoutKindModel.Auto)
+            if (HasAutoLayout(symbol))
             {
-                model.SchemaUnavailable = true; // layout unpredictable — never describe it
+                model.SchemaUnavailable = true; // GE0026: a component has a declared field order
                 return model;
             }
 
-            var walk = ComputeLayout(symbol, layout);
-            if (!walk.Valid)
-            {
-                model.SchemaUnavailable = true;
-                return model;
-            }
-
-            model.ComputedSize = walk.Size;
-            model.Fields = walk.SchemaFields;
-            model.SkippedFields = walk.SkippedFields;
+            CollectFields(symbol, model);
             return model;
         }
 
         // ---------------------------------------------------------------
-        // Managed layout walk
+        // Schema fields
         // ---------------------------------------------------------------
 
-        private enum LayoutKindModel { Sequential, Explicit, Auto }
-
-        private readonly struct StructLayoutInfo
+        private static bool HasAutoLayout(INamedTypeSymbol symbol)
         {
-            public readonly LayoutKindModel Kind;
-            public readonly uint Pack;         // 0 = default (natural alignment)
-            public readonly uint ExplicitSize; // 0 = none
-
-            public StructLayoutInfo(LayoutKindModel kind, uint pack, uint explicitSize)
-            {
-                Kind = kind;
-                Pack = pack;
-                ExplicitSize = explicitSize;
-            }
-        }
-
-        private static StructLayoutInfo ReadStructLayout(INamedTypeSymbol symbol)
-        {
-            // C# structs without the attribute are Sequential in metadata.
-            var kind = LayoutKindModel.Sequential;
-            uint pack = 0;
-            uint size = 0;
             foreach (var attr in symbol.GetAttributes())
             {
-                if (attr.AttributeClass?.ToDisplayString() != StructLayoutAttributeFqn)
+                if (attr.AttributeClass?.ToDisplayString() != StructLayoutAttributeFqn
+                    || attr.ConstructorArguments.Length == 0)
                     continue;
-                if (attr.ConstructorArguments.Length > 0)
-                {
-                    var v = attr.ConstructorArguments[0].Value;
-                    int layoutValue = v is short s ? s : v is int i ? i : 0;
-                    kind = layoutValue switch
-                    {
-                        2 => LayoutKindModel.Explicit,   // LayoutKind.Explicit
-                        3 => LayoutKindModel.Auto,       // LayoutKind.Auto
-                        _ => LayoutKindModel.Sequential, // LayoutKind.Sequential == 0
-                    };
-                }
-                foreach (var named in attr.NamedArguments)
-                {
-                    if (named.Key == "Pack" && named.Value.Value is int p && p > 0)
-                        pack = (uint)p;
-                    else if (named.Key == "Size" && named.Value.Value is int sz && sz > 0)
-                        size = (uint)sz;
-                }
+                var v = attr.ConstructorArguments[0].Value;
+                int layoutValue = v is short s ? s : v is int i ? i : 0;
+                return layoutValue == kLayoutKindAuto;
             }
-            return new StructLayoutInfo(kind, pack, size);
+            return false;
         }
 
-        private readonly struct TypeLayout
+        // How a scene and the inspector see a field of one C# type.
+        private readonly struct SchemaType
         {
             public readonly uint Size;
-            public readonly uint Alignment;
             public readonly ushort FieldType; // ComponentFieldType value; 0 = not schema-representable
             public readonly ushort AssetCategory; // the AssetType an AssetGuid field names; 0 = any
-            public readonly bool Valid;
 
-            public TypeLayout(uint size, uint alignment, ushort fieldType, ushort assetCategory = 0)
+            public SchemaType(uint size, ushort fieldType, ushort assetCategory = 0)
             {
                 Size = size;
-                Alignment = alignment;
                 FieldType = fieldType;
                 AssetCategory = assetCategory;
-                Valid = true;
             }
 
-            public static readonly TypeLayout Invalid = default;
+            public static readonly SchemaType None = default;
         }
 
         // ComponentFieldType values (mirror of the native ECS FieldTypeId taxonomy).
@@ -186,154 +132,66 @@ namespace GameEngine.SourceGenerators
         private const ushort kFloat = 10, kDouble = 11;
         private const ushort kVec2 = 12, kVec3 = 13, kVec4 = 14, kQuat = 15, kColor = 17, kRenderLayerMask = 22;
         private const ushort kWorldPosition = 23;
-        private const ushort kAssetGuid = 18;
+        private const ushort kAssetGuid = 18, kEntityHandle = 19;
 
         // The engine's AssetType::Prefab, which ECSABI.h names GE_ECS_ASSET_CATEGORY_PREFAB.
         private const ushort kAssetCategoryPrefab = 42;
-        private const uint kPrefabRefSize = 16;
 
-        private static TypeLayout LayoutOfType(ITypeSymbol type)
+        private static SchemaType SchemaTypeOf(ITypeSymbol type)
         {
-            if (type is IPointerTypeSymbol || type is IFunctionPointerTypeSymbol)
-                return new TypeLayout(8, 8, 0); // occupies space; never schema-representable
-
             if (type.TypeKind == TypeKind.Enum && type is INamedTypeSymbol enumType)
             {
                 var underlying = enumType.EnumUnderlyingType;
-                return underlying != null ? LayoutOfType(underlying) : TypeLayout.Invalid;
+                return underlying != null ? SchemaTypeOf(underlying) : SchemaType.None;
             }
 
             switch (type.SpecialType)
             {
-                case SpecialType.System_Boolean: return new TypeLayout(1, 1, kBool);
-                case SpecialType.System_SByte:   return new TypeLayout(1, 1, kInt8);
-                case SpecialType.System_Byte:    return new TypeLayout(1, 1, kUInt8);
-                case SpecialType.System_Int16:   return new TypeLayout(2, 2, kInt16);
-                case SpecialType.System_UInt16:  return new TypeLayout(2, 2, kUInt16);
-                case SpecialType.System_Char:    return new TypeLayout(2, 2, kUInt16); // UTF-16 code unit
-                case SpecialType.System_Int32:   return new TypeLayout(4, 4, kInt32);
-                case SpecialType.System_UInt32:  return new TypeLayout(4, 4, kUInt32);
-                case SpecialType.System_Int64:   return new TypeLayout(8, 8, kInt64);
-                case SpecialType.System_UInt64:  return new TypeLayout(8, 8, kUInt64);
-                case SpecialType.System_Single:  return new TypeLayout(4, 4, kFloat);
-                case SpecialType.System_Double:  return new TypeLayout(8, 8, kDouble);
-                case SpecialType.System_IntPtr:
-                case SpecialType.System_UIntPtr: return new TypeLayout(8, 8, 0); // size is platform-defined; not portable schema data
+                case SpecialType.System_Boolean: return new SchemaType(1, kBool);
+                case SpecialType.System_SByte:   return new SchemaType(1, kInt8);
+                case SpecialType.System_Byte:    return new SchemaType(1, kUInt8);
+                case SpecialType.System_Int16:   return new SchemaType(2, kInt16);
+                case SpecialType.System_UInt16:  return new SchemaType(2, kUInt16);
+                case SpecialType.System_Char:    return new SchemaType(2, kUInt16); // UTF-16 code unit
+                case SpecialType.System_Int32:   return new SchemaType(4, kInt32);
+                case SpecialType.System_UInt32:  return new SchemaType(4, kUInt32);
+                case SpecialType.System_Int64:   return new SchemaType(8, kInt64);
+                case SpecialType.System_UInt64:  return new SchemaType(8, kUInt64);
+                case SpecialType.System_Single:  return new SchemaType(4, kFloat);
+                case SpecialType.System_Double:  return new SchemaType(8, kDouble);
             }
 
-            if (type is INamedTypeSymbol named && named.TypeKind == TypeKind.Struct)
+            return type.ToDisplayString() switch
             {
-                // A game sees the engine's PrefabRef as metadata, without the private bytes of its GUID, so its
-                // layout is the fixed one of the engine's type: 16 bytes, aligned to 1.
-                if (named.ToDisplayString() == "GameEngine.Scripting.PrefabRef")
-                    return new TypeLayout(kPrefabRefSize, 1, kAssetGuid, kAssetCategoryPrefab);
-                var nested = ComputeLayout(named, ReadStructLayout(named));
-                if (!nested.Valid)
-                    return TypeLayout.Invalid;
-                ushort fieldType = named.ToDisplayString() switch
-                {
-                    "System.Numerics.Vector2" => kVec2,
-                    "System.Numerics.Vector3" => kVec3,
-                    "System.Numerics.Vector4" => kVec4,
-                    "System.Numerics.Quaternion" => kQuat,
-                    "GameEngine.Scripting.RenderLayerMask" => kRenderLayerMask,
-                    "GameEngine.Scripting.WorldPosition" => kWorldPosition,
-                    _ => (ushort)0, // unknown composite: occupies space, not schema-representable
-                };
-                return new TypeLayout(nested.Size, nested.Alignment, fieldType);
-            }
-
-            return TypeLayout.Invalid;
+                "GameEngine.Entity" => new SchemaType(8, kEntityHandle),
+                "System.Numerics.Vector2" => new SchemaType(8, kVec2),
+                "System.Numerics.Vector3" => new SchemaType(12, kVec3),
+                "System.Numerics.Vector4" => new SchemaType(16, kVec4),
+                "System.Numerics.Quaternion" => new SchemaType(16, kQuat),
+                "GameEngine.Scripting.RenderLayerMask" => new SchemaType(4, kRenderLayerMask),
+                "GameEngine.Scripting.WorldPosition" => new SchemaType(24, kWorldPosition),
+                "GameEngine.Scripting.PrefabRef" => new SchemaType(16, kAssetGuid, kAssetCategoryPrefab),
+                _ => SchemaType.None,
+            };
         }
 
-        private readonly struct WalkResult
+        // Fills model.Fields with the PUBLIC plain fields of `symbol` that have a schema type. A public field of
+        // another type goes to model.SkippedFields (GE0025), so nothing is skipped silently. Non-public fields
+        // and property backing fields are not editable or persisted state.
+        private static void CollectFields(INamedTypeSymbol symbol, ComponentSchemaModel model)
         {
-            public readonly uint Size;
-            public readonly uint Alignment;
-            public readonly bool Valid;
-            public readonly List<ComponentFieldModel> SchemaFields;
-            public readonly List<SkippedFieldModel> SkippedFields;
-
-            public WalkResult(uint size, uint alignment, List<ComponentFieldModel> schemaFields,
-                              List<SkippedFieldModel> skippedFields)
-            {
-                Size = size;
-                Alignment = alignment;
-                Valid = true;
-                SchemaFields = schemaFields;
-                SkippedFields = skippedFields;
-            }
-        }
-
-        private static uint AlignUp(uint value, uint alignment)
-        {
-            return alignment == 0 ? value : (value + alignment - 1) / alignment * alignment;
-        }
-
-        private static WalkResult ComputeLayout(INamedTypeSymbol symbol, StructLayoutInfo layout)
-        {
-            var schemaFields = new List<ComponentFieldModel>();
-            var skippedFields = new List<SkippedFieldModel>();
-
-            uint offset = 0;
-            uint maxAlign = 1;
-            uint maxEnd = 0;
-
             foreach (var member in symbol.GetMembers())
             {
                 if (member is not IFieldSymbol field || field.IsStatic || field.IsConst)
                     continue;
-
-                TypeLayout fieldLayout;
-                if (field.IsFixedSizeBuffer)
-                {
-                    // fixed T buf[N]: element type behind the pointer; occupies N elements.
-                    var element = (field.Type as IPointerTypeSymbol)?.PointedAtType;
-                    var elemLayout = element != null ? LayoutOfType(element) : TypeLayout.Invalid;
-                    if (!elemLayout.Valid)
-                        return default;
-                    fieldLayout = new TypeLayout(elemLayout.Size * (uint)field.FixedSize,
-                                                 elemLayout.Alignment, 0);
-                }
-                else
-                {
-                    fieldLayout = LayoutOfType(field.Type);
-                    if (!fieldLayout.Valid)
-                        return default; // a field we cannot size: the whole layout is unknowable
-                }
-
-                uint align = fieldLayout.Alignment;
-                if (layout.Pack != 0 && align > layout.Pack)
-                    align = layout.Pack;
-                if (align > maxAlign)
-                    maxAlign = align;
-
-                uint fieldOffset;
-                if (layout.Kind == LayoutKindModel.Explicit)
-                {
-                    if (!TryGetExplicitOffset(field, out fieldOffset))
-                        return default; // Explicit layout requires [FieldOffset] on every field
-                }
-                else
-                {
-                    fieldOffset = AlignUp(offset, align);
-                    offset = fieldOffset + fieldLayout.Size;
-                }
-                if (fieldOffset + fieldLayout.Size > maxEnd)
-                    maxEnd = fieldOffset + fieldLayout.Size;
-
-                // Schema surface: PUBLIC plain fields only. Non-public fields and property
-                // backing fields still occupy layout (walked above) but are not editable /
-                // persisted state. Public fields of non-representable types are reported
-                // (GE0025) so nothing is skipped silently.
                 bool isBackingField = field.IsImplicitlyDeclared || field.AssociatedSymbol != null;
-                bool isPublicPlainField = field.DeclaredAccessibility == Accessibility.Public && !isBackingField;
-                if (!isPublicPlainField)
+                if (field.DeclaredAccessibility != Accessibility.Public || isBackingField)
                     continue;
 
-                if (fieldLayout.FieldType == 0 || field.IsFixedSizeBuffer)
+                var schemaType = field.IsFixedSizeBuffer ? SchemaType.None : SchemaTypeOf(field.Type);
+                if (schemaType.FieldType == 0)
                 {
-                    skippedFields.Add(new SkippedFieldModel
+                    model.SkippedFields.Add(new SkippedFieldModel
                     {
                         FieldName = field.Name,
                         FieldTypeName = field.IsFixedSizeBuffer
@@ -343,44 +201,14 @@ namespace GameEngine.SourceGenerators
                     continue;
                 }
 
-                schemaFields.Add(new ComponentFieldModel
+                model.Fields.Add(new ComponentFieldModel
                 {
                     Name = field.Name,
-                    Offset = fieldOffset,
-                    Size = fieldLayout.Size,
-                    FieldType = fieldLayout.FieldType,
-                    AssetCategory = fieldLayout.AssetCategory,
-                    // Fully-qualified ("global::..."; keywords for primitives) — this name is
-                    // pasted into the DEBUG offset asserts, where a bare name could bind to
-                    // the wrong namespace.
-                    FieldTypeName = field.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
+                    Size = schemaType.Size,
+                    FieldType = schemaType.FieldType,
+                    AssetCategory = schemaType.AssetCategory,
                 });
             }
-
-            uint size = layout.Kind == LayoutKindModel.Explicit ? maxEnd : offset;
-            size = AlignUp(size, maxAlign);
-            if (size == 0)
-                size = 1; // the CLR gives empty structs one byte
-            if (layout.ExplicitSize > size)
-                size = layout.ExplicitSize;
-
-            return new WalkResult(size, maxAlign, schemaFields, skippedFields);
-        }
-
-        private static bool TryGetExplicitOffset(IFieldSymbol field, out uint offset)
-        {
-            offset = 0;
-            foreach (var attr in field.GetAttributes())
-            {
-                if (attr.AttributeClass?.ToDisplayString() == FieldOffsetAttributeFqn
-                    && attr.ConstructorArguments.Length > 0
-                    && attr.ConstructorArguments[0].Value is int v && v >= 0)
-                {
-                    offset = (uint)v;
-                    return true;
-                }
-            }
-            return false;
         }
 
         // ---------------------------------------------------------------
@@ -431,104 +259,69 @@ namespace GameEngine.SourceGenerators
             sb.AppendLine("// <auto-generated/>");
             sb.AppendLine("// Per-assembly component schema registration hub. Runs once per assembly");
             sb.AppendLine("// load (including every hot-reload domain swap), so the native engine's");
-            sb.AppendLine("// ComponentFieldRegistry always describes the layout this assembly compiled");
-            sb.AppendLine("// with; a changed layout migrates placed instances at registration.");
-            sb.AppendLine("using System.Runtime.CompilerServices;");
+            sb.AppendLine("// ComponentFieldRegistry always describes the layout that the runtime gives");
+            sb.AppendLine("// this assembly's components; a changed layout migrates placed instances at registration.");
+            sb.AppendLine("#pragma warning disable // the hub names every field, also a volatile or an [Experimental] one");
             sb.AppendLine();
             sb.AppendLine("namespace GameEngine.Generated");
             sb.AppendLine("{");
+            sb.AppendLine("    // Obsolete, so the compiler lets it name a component field that is marked [Obsolete].");
+            sb.AppendLine("    [global::System.Obsolete]");
             sb.AppendLine("    internal static class __ComponentSchemaRegistration");
             sb.AppendLine("    {");
-            sb.AppendLine("        [ModuleInitializer]");
+            sb.AppendLine("        [global::System.Runtime.CompilerServices.ModuleInitializer]");
             sb.AppendLine("        internal static void __RegisterComponentSchemas()");
             sb.AppendLine("        {");
-
-            foreach (var model in components)
-            {
-                sb.Append("            GameEngine.ECS.Ecs.RegisterComponentSchema(\"");
-                sb.Append(model.FullName);
-                sb.AppendLine("\",");
-                sb.Append("                (uint)Unsafe.SizeOf<global::");
-                sb.Append(model.FullName);
-                sb.AppendLine(">(),");
-                if (model.Fields.Count == 0)
-                {
-                    sb.AppendLine("                System.Array.Empty<GameEngine.ECS.ComponentFieldDesc>());");
-                }
-                else
-                {
-                    sb.AppendLine("                new GameEngine.ECS.ComponentFieldDesc[]");
-                    sb.AppendLine("                {");
-                    foreach (var field in model.Fields)
-                    {
-                        sb.Append("                    new GameEngine.ECS.ComponentFieldDesc(\"");
-                        sb.Append(field.Name);
-                        sb.Append("\", ");
-                        sb.Append(field.Offset);
-                        sb.Append(", ");
-                        sb.Append(field.Size);
-                        sb.Append(", (GameEngine.ECS.ComponentFieldType)");
-                        sb.Append(field.FieldType);
-                        if (field.AssetCategory != 0)
-                        {
-                            sb.Append(", ");
-                            sb.Append(field.AssetCategory);
-                        }
-                        sb.AppendLine("),");
-                    }
-                    sb.AppendLine("                });");
-                }
-            }
-
-            sb.AppendLine("#if DEBUG");
-            sb.AppendLine("            __ValidateSchemaOffsets();");
-            sb.AppendLine("#endif");
+            for (int index = 0; index < components.Count; ++index)
+                sb.Append("            __Register").Append(index).AppendLine("();");
             sb.AppendLine("        }");
+
+            // A method for each component: one method would hold a value of every component on the stack.
+            for (int index = 0; index < components.Count; ++index)
+                AppendRegistration(sb, components[index], index);
+
             sb.AppendLine();
-            sb.AppendLine("#if DEBUG");
-            sb.AppendLine("        // Runtime cross-check of the generator's layout walk: every emitted offset");
-            sb.AppendLine("        // and the computed size must match the CLR's actual managed layout");
-            sb.AppendLine("        // (Unsafe.ByteOffset / Unsafe.SizeOf — NOT Marshal.OffsetOf, whose");
-            sb.AppendLine("        // marshaled layout widens bool fields).");
-            sb.AppendLine("        private static void __ValidateSchemaOffsets()");
-            sb.AppendLine("        {");
-            foreach (var model in components)
-            {
-                sb.Append("            {");
-                sb.AppendLine();
-                sb.Append("                var __probe = default(global::");
-                sb.Append(model.FullName);
-                sb.AppendLine(");");
-                sb.Append("                System.Diagnostics.Debug.Assert(");
-                sb.Append(model.ComputedSize);
-                sb.Append(" == Unsafe.SizeOf<global::");
-                sb.Append(model.FullName);
-                sb.Append(">(), \"schema size mismatch: ");
-                sb.Append(model.FullName);
-                sb.AppendLine("\");");
-                foreach (var field in model.Fields)
-                {
-                    sb.Append("                System.Diagnostics.Debug.Assert(");
-                    sb.Append(field.Offset);
-                    sb.Append(" == (int)Unsafe.ByteOffset(ref Unsafe.As<global::");
-                    sb.Append(model.FullName);
-                    sb.Append(", byte>(ref __probe), ref Unsafe.As<");
-                    sb.Append(field.FieldTypeName);
-                    sb.Append(", byte>(ref Unsafe.AsRef(in __probe.");
-                    sb.Append(field.Name);
-                    sb.Append("))), \"schema offset mismatch: ");
-                    sb.Append(model.FullName);
-                    sb.Append('.');
-                    sb.Append(field.Name);
-                    sb.AppendLine("\");");
-                }
-                sb.AppendLine("            }");
-            }
-            sb.AppendLine("        }");
-            sb.AppendLine("#endif");
+            sb.AppendLine("        // The byte offset of `field` from the first byte of its component, in the CLR's managed layout.");
+            sb.AppendLine("        private static uint __OffsetOf<TField>(ref byte component, in TField field)");
+            sb.AppendLine("            => (uint)global::System.Runtime.CompilerServices.Unsafe.ByteOffset(ref component,");
+            sb.AppendLine("                ref global::System.Runtime.CompilerServices.Unsafe.As<TField, byte>(");
+            sb.AppendLine("                    ref global::System.Runtime.CompilerServices.Unsafe.AsRef(in field)));");
             sb.AppendLine("    }");
             sb.AppendLine("}");
             return sb.ToString();
+        }
+
+        private static void AppendRegistration(StringBuilder sb, ComponentSchemaModel model, int index)
+        {
+            sb.AppendLine();
+            sb.Append("        private static void __Register").Append(index).AppendLine("()");
+            sb.AppendLine("        {");
+            if (model.Fields.Count > 0)
+            {
+                sb.Append("            var __probe = default(global::").Append(model.FullName).AppendLine(");");
+                sb.Append("            ref byte __start = ref global::System.Runtime.CompilerServices.Unsafe.As<global::").Append(model.FullName).AppendLine(", byte>(ref __probe);");
+            }
+            sb.Append("            global::GameEngine.ECS.Ecs.RegisterComponentSchema(\"").Append(model.FullName).AppendLine("\",");
+            sb.Append("                (uint)global::System.Runtime.CompilerServices.Unsafe.SizeOf<global::").Append(model.FullName).AppendLine(">(),");
+            if (model.Fields.Count == 0)
+            {
+                sb.AppendLine("                global::System.Array.Empty<global::GameEngine.ECS.ComponentFieldDesc>());");
+                sb.AppendLine("        }");
+                return;
+            }
+            sb.AppendLine("                new global::GameEngine.ECS.ComponentFieldDesc[]");
+            sb.AppendLine("                {");
+            foreach (var field in model.Fields)
+            {
+                sb.Append("                    new global::GameEngine.ECS.ComponentFieldDesc(\"").Append(field.Name);
+                sb.Append("\", __OffsetOf(ref __start, in __probe.@").Append(field.Name).Append("), ");
+                sb.Append(field.Size).Append(", (global::GameEngine.ECS.ComponentFieldType)").Append(field.FieldType);
+                if (field.AssetCategory != 0)
+                    sb.Append(", ").Append(field.AssetCategory);
+                sb.AppendLine("),");
+            }
+            sb.AppendLine("                });");
+            sb.AppendLine("        }");
         }
     }
 
@@ -541,7 +334,6 @@ namespace GameEngine.SourceGenerators
         public string FullName = "";
         public Location? Location;
         public bool SchemaUnavailable;
-        public uint ComputedSize;
         public List<ComponentFieldModel> Fields = new();
         public List<SkippedFieldModel> SkippedFields = new();
 
@@ -550,8 +342,8 @@ namespace GameEngine.SourceGenerators
             if (other is null) return false;
             if (ReferenceEquals(this, other)) return true;
             if (FullName != other.FullName
+                || !Equals(Location, other.Location)
                 || SchemaUnavailable != other.SchemaUnavailable
-                || ComputedSize != other.ComputedSize
                 || Fields.Count != other.Fields.Count
                 || SkippedFields.Count != other.SkippedFields.Count)
                 return false;
@@ -567,7 +359,6 @@ namespace GameEngine.SourceGenerators
         public override int GetHashCode()
         {
             int hash = FullName.GetHashCode();
-            hash = hash * 31 + (int)ComputedSize;
             hash = hash * 31 + Fields.Count;
             return hash;
         }
@@ -576,22 +367,19 @@ namespace GameEngine.SourceGenerators
     internal sealed class ComponentFieldModel : IEquatable<ComponentFieldModel>
     {
         public string Name = "";
-        public uint Offset;
         public uint Size;
         public ushort FieldType;
         public ushort AssetCategory;
-        public string FieldTypeName = "";
 
         public bool Equals(ComponentFieldModel? other)
         {
             if (other is null) return false;
-            return Name == other.Name && Offset == other.Offset && Size == other.Size
-                && FieldType == other.FieldType && AssetCategory == other.AssetCategory
-                && FieldTypeName == other.FieldTypeName;
+            return Name == other.Name && Size == other.Size && FieldType == other.FieldType
+                && AssetCategory == other.AssetCategory;
         }
 
         public override bool Equals(object? obj) => Equals(obj as ComponentFieldModel);
-        public override int GetHashCode() => Name.GetHashCode() * 31 + (int)Offset;
+        public override int GetHashCode() => Name.GetHashCode() * 31 + FieldType;
     }
 
     internal sealed class SkippedFieldModel : IEquatable<SkippedFieldModel>

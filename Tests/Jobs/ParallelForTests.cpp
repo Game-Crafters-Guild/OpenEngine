@@ -15,7 +15,7 @@
 #include "HeldSlabFreelist.h"
 #include "HeldWorkers.h"
 #include "JoinOnScopeExit.h"
-#include "LatencyBudget.h"
+#include "LostWakeGuard.h"
 
 #include "JobSystem/ParallelAlgorithms.h"
 #include "JobSystem/TaskSlabPool.h"
@@ -282,208 +282,194 @@ TEST(ParallelFor, StopEndsTheRunAndNoUnitStartsAfterIt)
     EXPECT_EQ(ran.load(), ranAtReturn) << "a unit started after ParallelFor returned";
 }
 
-// The first throw, from any thread, reaches the caller after every unit in
-// flight finished, and no unit starts after it. The helper's first unit throws
-// once the caller and every other helper are inside a unit; those units return
-// 50 ms after the throw, so a unit that starts after it is one the run let
-// start after the stop (the thrower's own thread claiming on, or a returning
-// unit's thread), not a claim that raced the throw.
+// The first throw reaches the caller after every unit in flight finishes, and
+// no unit starts after it. Every non-throwing party holds its first unit until
+// a probe queued by the thrower runs on the pool, proving the thrower closed
+// and left the run before any other thread can claim again; the three
+// non-throwing helpers then hold until the caller has finished its unit and
+// parked in its join.
+struct ThrowingHelperFork
+{
+    static constexpr size_t kUnits = 200;
+
+    // Declared before Pool so normal destruction joins workers before destroying state.
+    std::atomic<bool> ThrowerExitedRun{false};
+    std::atomic<bool> HelperThrew{false};
+    std::atomic<bool> ThrowerChosen{false};
+    std::atomic<bool> CallerFinishedFirstUnit{false};
+    std::atomic<uint32_t> Started{0};
+    std::atomic<uint32_t> Ready{0};
+    std::atomic<uint32_t> StartedAfterThrow{0};
+    std::atomic<uint32_t> Running{0};
+    std::thread::id Caller;
+    uint32_t Parties = 0;
+#if GE_DEBUG_INSTRUMENTATION
+    uint64_t ParksBefore = 0;
+#endif
+    std::string Thrown;
+    WorkStealingThreadPool Pool{4};
+
+    void Run()
+    {
+        Caller = std::this_thread::get_id();
+        Parties = static_cast<uint32_t>(Pool.GetWorkerCount()) + 1;
+#if GE_DEBUG_INSTRUMENTATION
+        ParksBefore = WorkStealingThreadPool::GetClaimCallerParksForTests();
+#endif
+        ParallelForOptions options;
+        options.Helpers = Pool.GetWorkerCount();
+        try
+        {
+            ParallelFor(&Pool, kUnits, [this](size_t) { return Unit(); }, options);
+        }
+        catch (const std::runtime_error& e)
+        {
+            Thrown = e.what();
+        }
+    }
+
+    bool Unit()
+    {
+        if (HelperThrew.load(std::memory_order_acquire))
+        {
+            Started.fetch_add(1);
+            StartedAfterThrow.fetch_add(1);
+            return true;
+        }
+        Started.fetch_add(1);
+        Running.fetch_add(1);
+        Ready.fetch_add(1, std::memory_order_release);
+        bool expected = false;
+        if (std::this_thread::get_id() != Caller && ThrowerChosen.compare_exchange_strong(expected, true))
+        {
+            EXPECT_TRUE(WaitUntil([this] { return Ready.load(std::memory_order_acquire) == Parties; },
+                                  std::chrono::seconds(10)))
+                << "the caller and every helper did not each start a unit";
+            Running.fetch_sub(1);
+            HelperThrew.store(true, std::memory_order_release);
+            // All workers are held in this run; this probe runs only after this helper leaves it.
+            Pool.EnqueueWork([this] {
+                ThrowerExitedRun.store(true, std::memory_order_release);
+            });
+            throw std::runtime_error("unit threw on a helper");
+        }
+        EXPECT_TRUE(WaitUntil([this] { return ThrowerExitedRun.load(std::memory_order_acquire); },
+                              std::chrono::seconds(10)))
+            << "the throwing helper did not exit the run";
+        if (std::this_thread::get_id() == Caller)
+        {
+            Running.fetch_sub(1);
+            CallerFinishedFirstUnit.store(true, std::memory_order_release);
+            return true;
+        }
+        EXPECT_TRUE(WaitUntil([this] { return CallerFinishedFirstUnit.load(std::memory_order_acquire); },
+                              std::chrono::seconds(10)))
+            << "the caller did not finish its unit";
+#if GE_DEBUG_INSTRUMENTATION
+        EXPECT_TRUE(WaitUntil(
+            [this] { return WorkStealingThreadPool::GetClaimCallerParksForTests() > ParksBefore; },
+            std::chrono::seconds(10)))
+            << "the caller did not park on the helpers in flight";
+#else
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+#endif
+        Running.fetch_sub(1);
+        return true;
+    }
+};
+
 TEST(ParallelFor, AHelperThrowIsRethrownOnTheCallerAfterTheUnitsInFlight)
 {
-    WorkStealingThreadPool pool(4);
-    constexpr size_t kUnits = 200;
-    const uint32_t parties = static_cast<uint32_t>(pool.GetWorkerCount()) + 1;
-    const std::thread::id caller = std::this_thread::get_id();
-    std::atomic<bool> helperThrew{false};
-    std::atomic<bool> throwerChosen{false};
-    std::atomic<uint32_t> started{0};
-    std::atomic<uint32_t> startedAfterThrow{0};
-    std::atomic<uint32_t> running{0};
-    std::string thrown;
-    ParallelForOptions options;
-    options.Helpers = pool.GetWorkerCount();
-    try
+    // Leaked if the caller is never woken: its thread and workers may still refer to it.
+    auto state = std::make_unique<ThrowingHelperFork>();
+    if (!ForkReturnsInTime([raw = state.get()] { raw->Run(); }))
     {
-        ParallelFor(&pool, kUnits, [&](size_t) {
-                started.fetch_add(1);
-                if (helperThrew.load())
-                {
-                    startedAfterThrow.fetch_add(1);
-                    return true;
-                }
-                running.fetch_add(1);
-                bool expected = false;
-                if (std::this_thread::get_id() != caller && throwerChosen.compare_exchange_strong(expected, true))
-                {
-                    EXPECT_TRUE(WaitUntil([&] { return started.load() >= parties; }, std::chrono::seconds(10)))
-                        << "the caller and every helper did not each start a unit";
-                    running.fetch_sub(1);
-                    helperThrew.store(true);
-                    throw std::runtime_error("unit threw on a helper");
-                }
-                WaitUntil([&] { return helperThrew.load(); }, std::chrono::seconds(10));
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                running.fetch_sub(1);
-                return true;
-            }, options);
-    }
-    catch (const std::runtime_error& e)
-    {
-        thrown = e.what();
-    }
-    EXPECT_EQ(thrown, "unit threw on a helper");
-    EXPECT_EQ(running.load(), 0u);
-    EXPECT_LT(started.load(), kUnits) << "the throw did not stop the run";
-    EXPECT_EQ(startedAfterThrow.load(), 0u) << "a unit started after the helper's throw";
-}
-
-// Runs `fork` on a thread of its own and reports whether it returned within
-// 10 s. A caller parked for good then fails the test instead of hanging the
-// run: its thread is detached, and whatever `fork` refers to must be leaked
-// with it.
-bool ForkReturnsInTime(std::function<void()> fork)
-{
-    auto returned = std::make_shared<std::atomic<bool>>(false);
-    std::thread thread([fork = std::move(fork), returned] {
-        fork();
-        returned->store(true);
-    });
-    if (!WaitUntil([&returned] { return returned->load(); }, std::chrono::seconds(10)))
-    {
-        thread.detach();
-        return false;
-    }
-    thread.join();
-    return true;
-}
-
-// The caller parks while a helper is in the middle of a chunk; the helper's
-// exit through the claim loop (nothing left to claim) wakes it.
-struct LoopingHelperFork
-{
-    WorkStealingThreadPool Pool{2};
-    std::atomic<bool> HelperStarted{false};
-    std::thread::id Caller;
-
-    void Run()
-    {
-        Caller = std::this_thread::get_id();
-        ParallelFor(&Pool, 2, [this](size_t, size_t) { Chunk(); }, 1);
-    }
-
-    // The caller's chunk returns once the helper's has started; the helper's
-    // chunk outlasts it, so the caller closes the run and parks.
-    void Chunk()
-    {
-        if (std::this_thread::get_id() == Caller)
-        {
-            EXPECT_TRUE(WaitUntil([this] { return HelperStarted.load(); }, std::chrono::seconds(10)));
-            return;
-        }
-        HelperStarted.store(true);
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
-};
-
-TEST(ParallelFor, ACallerParkedOnALoopingHelperIsWokenByItsExit)
-{
-    // Leaked if the caller is never woken: its thread still refers to it.
-    auto* fork = new LoopingHelperFork;
-#if GE_DEBUG_INSTRUMENTATION
-    const uint64_t parksBefore = WorkStealingThreadPool::GetClaimCallerParksForTests();
-#endif
-    if (!ForkReturnsInTime([fork] { fork->Run(); }))
-    {
-        ADD_FAILURE() << "the caller parked on the helper's chunk was never woken";
+        state.release();
+        ADD_FAILURE() << "the caller parked on the helpers after a throw was never woken";
         return;
     }
-    EXPECT_TRUE(fork->HelperStarted.load());
+    EXPECT_EQ(state->Thrown, "unit threw on a helper");
+    EXPECT_EQ(state->Running.load(), 0u);
+    EXPECT_EQ(state->Started.load(), state->Parties) << "the throw did not stop the run after the units in flight";
+    EXPECT_EQ(state->StartedAfterThrow.load(), 0u) << "a unit started after the helper's throw";
 #if GE_DEBUG_INSTRUMENTATION
-    EXPECT_EQ(WorkStealingThreadPool::GetClaimCallerParksForTests() - parksBefore, 1u)
-        << "the caller did not park on the helper's chunk";
+    EXPECT_EQ(WorkStealingThreadPool::GetClaimCallerParksForTests() - state->ParksBefore, 1u)
+        << "the caller did not park on the helpers in flight";
 #endif
-    delete fork;
 }
 
-// Forks in a row whose caller sleeps in its join: the helper's chunk outlasts
-// the caller's, so only the helper's exit wakes the caller. Each fork keeps the
-// time from the end of the helper's chunk to the caller's return.
-struct AsleepCallerForks
+// A fork whose caller parks while the helper is in the middle of its chunk. The
+// helper's exit through the claim loop (nothing left to claim) is the only wake.
+struct ParkedCallerFork
 {
-    static constexpr int kForks = 64;
-    // Well inside the 10 s of ForkReturnsInTime, so that a helper that never
-    // starts ends the forks with its own failure and not as a caller never woken.
-    static constexpr std::chrono::seconds kHelperStartBound{2};
-    WorkStealingThreadPool Pool{2};
     std::atomic<bool> HelperStarted{false};
-    std::atomic<bool> HelperNeverStarted{false};
-    std::atomic<int64_t> HelperEndNs{0};
+    std::atomic<bool> HelperEnded{false};
+    std::atomic<bool> CallerReturned{false};
     std::thread::id Caller;
-    double WorstWakeUs = 0.0;
-    int WorstFork = -1;
+#if GE_DEBUG_INSTRUMENTATION
+    uint64_t ParksBefore = 0;
+#endif
+    bool HelperEndedAtReturn = false;
+    // Declared last: its destructor joins the workers while the state above still exists.
+    WorkStealingThreadPool Pool{2};
 
     void Run()
     {
+        HelperStarted.store(false);
+        HelperEnded.store(false);
+        CallerReturned.store(false);
         Caller = std::this_thread::get_id();
-        for (int fork = 0; fork < kForks; ++fork)
-        {
-            HelperStarted.store(false);
-            ParallelFor(&Pool, 2, [this](size_t, size_t) { Chunk(); }, 1);
-            if (HelperNeverStarted.load())
-                return;
-            const double wakeUs = static_cast<double>(SteadyNowNs() - HelperEndNs.load()) / 1000.0;
-            if (wakeUs > WorstWakeUs)
-            {
-                WorstWakeUs = wakeUs;
-                WorstFork = fork;
-            }
-        }
+#if GE_DEBUG_INSTRUMENTATION
+        ParksBefore = WorkStealingThreadPool::GetClaimCallerParksForTests();
+#endif
+        ParallelFor(&Pool, 2, [this](size_t, size_t) { Chunk(); }, 1);
+        HelperEndedAtReturn = HelperEnded.load();
+        CallerReturned.store(true);
     }
 
     void Chunk()
     {
         if (std::this_thread::get_id() == Caller)
         {
-            if (!WaitUntil([this] { return HelperStarted.load(); }, kHelperStartBound))
-                HelperNeverStarted.store(true);
+            // The test reads HelperStarted when the fork does not return, so a timeout needs no report here.
+            WaitUntil([this] { return HelperStarted.load(); }, kHangGuard);
             return;
         }
         HelperStarted.store(true);
+#if GE_DEBUG_INSTRUMENTATION
+        // A join that returns too early never parks; its return ends this wait.
+        EXPECT_TRUE(HoldsBeforeHangGuard([this] {
+            return WorkStealingThreadPool::GetClaimCallerParksForTests() != ParksBefore || CallerReturned.load();
+        })) << "the caller did not park on the helper's chunk";
+#endif
+        // The caller counts its park just before it blocks: give it time to fall asleep.
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        HelperEndNs.store(SteadyNowNs());
+        HelperEnded.store(true);
     }
 };
 
-// A join wake that is lost or late shows only when the caller is asleep. Every
-// fork here puts it to sleep, so the wake of each fork must come within the
-// stall line that the lost-wakeup stress asserts.
+// The join has no backstop, so a lost wake shows as a caller that never returns.
 TEST(ParallelFor, ACallerAsleepInItsJoinIsWokenByEveryHelperExit)
 {
-    // Leaked if a caller is never woken: its thread still refers to it.
-    auto* forks = new AsleepCallerForks;
-#if GE_DEBUG_INSTRUMENTATION
-    const uint64_t parksBefore = WorkStealingThreadPool::GetClaimCallerParksForTests();
-#endif
-    if (!ForkReturnsInTime([forks] { forks->Run(); }))
+    constexpr int kForks = 64;
+    auto state = std::make_unique<ParkedCallerFork>();
+    for (int fork = 0; fork < kForks; ++fork)
     {
-        ADD_FAILURE() << "a caller asleep in its join was never woken";
-        return;
-    }
-    if (forks->HelperNeverStarted.load())
-    {
-        ADD_FAILURE() << "a helper did not start within " << AsleepCallerForks::kHelperStartBound.count() << " s";
-        delete forks;
-        return;
-    }
-    EXPECT_LT(forks->WorstWakeUs, kLostWakeupLineUs)
-        << "the wake of fork " << forks->WorstFork << " came late: " << forks->WorstWakeUs << " us after the helper's exit";
+        SCOPED_TRACE("fork " + std::to_string(fork));
+        if (!ForkReturnsInTime([raw = state.get()] { raw->Run(); }))
+        {
+            ADD_FAILURE() << (state->HelperStarted.load() ? "the caller asleep in its join was never woken"
+                                                          : "no helper started");
+            // Leaked: the caller's thread still refers to it.
+            state.release();
+            return;
+        }
+        ASSERT_TRUE(state->HelperEndedAtReturn) << "the join returned while the helper was in its chunk";
 #if GE_DEBUG_INSTRUMENTATION
-    const uint64_t parks = WorkStealingThreadPool::GetClaimCallerParksForTests() - parksBefore;
-    std::printf("[AsleepCaller] caller parks %llu of %d forks, worst wake %.1f us\n",
-                static_cast<unsigned long long>(parks), AsleepCallerForks::kForks, forks->WorstWakeUs);
-    EXPECT_GE(parks, static_cast<uint64_t>(AsleepCallerForks::kForks / 2)) << "the test did not park its caller";
+        ASSERT_EQ(WorkStealingThreadPool::GetClaimCallerParksForTests() - state->ParksBefore, 1u)
+            << "the caller did not park on the helper's chunk";
 #endif
-    delete forks;
+    }
 }
 
 #if GE_DEBUG_INSTRUMENTATION

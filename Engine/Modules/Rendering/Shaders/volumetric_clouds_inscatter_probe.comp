@@ -1,0 +1,34 @@
+#version 450
+
+// Test-only device coverage for GE_CloudInScatter (volumetric_clouds_inscatter.glsl): the light of one cloud point
+// per input. w = 1 marks a write.
+#extension GL_GOOGLE_include_directive : require
+#include "Includes/storage_access.glsl"
+#include "../../VolumetricClouds/Shaders/volumetric_clouds_inscatter.glsl"
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+struct InScatterInput
+{
+    vec4 point;  // sunDepth, skyDepth, localDepth, cosAngle
+    vec4 look;   // darknessThreshold, phaseForward, phaseBack, phaseBase
+    vec4 look2;  // phaseFactor, multipleScattering
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer InScatterInputs
+{
+    InScatterInput inputs[];
+};
+
+layout(std430, set = 0, binding = 1) GE_STORAGE_WRITEONLY buffer InScatterOutputs
+{
+    vec4 light[];
+};
+
+void main()
+{
+    InScatterInput i = inputs[gl_GlobalInvocationID.x];
+    CloudLightPoint point = CloudLightPoint(i.point.x, i.point.y, i.point.z, i.point.w);
+    CloudLightLook look = CloudLightLook(i.look.x, i.look.y, i.look.z, i.look.w, i.look2.x, i.look2.y);
+    light[gl_GlobalInvocationID.x] = vec4(GE_CloudInScatter(point, look), 0.0, 1.0);
+}

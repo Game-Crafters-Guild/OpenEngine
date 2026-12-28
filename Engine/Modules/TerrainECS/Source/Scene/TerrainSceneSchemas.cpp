@@ -21,6 +21,7 @@
 #include "AssetCore/GUID.h"
 #include "Logger/Logger.h"
 #include "Types/FlatSet.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <format>
@@ -37,6 +38,12 @@ namespace GameEngine::Scene
 
 namespace
 {
+
+// The scene fields that name a terrain file.
+constexpr std::string_view kHeightLayerField = "Terrain.heightLayer";
+constexpr std::string_view kSculptZoneFileField = "TerrainSculptZone.payload";
+constexpr std::string_view kPaintZoneFileField = "TerrainPaintZone.payload";
+constexpr std::string_view kColorZoneFileField = "TerrainColorZone.payload";
 
 // The channel-role -> library-slot binding key, under the current name and the one it
 // shipped under. Returns the role index, or 4 when `property` is neither.
@@ -74,7 +81,7 @@ static void WarnRetiredSmoothBlend(const SceneReadContext& ctx)
         static std::mutex mutex;
         static FlatSet<std::string> warned;
         std::lock_guard<std::mutex> lock(mutex);
-        if (!warned.Insert(ctx.SceneFile->string()))
+        if (!warned.Insert(PathToNativeUtf8(*ctx.SceneFile)))
             return;
     }
     if (ctx.SceneFile != nullptr)
@@ -82,7 +89,7 @@ static void WarnRetiredSmoothBlend(const SceneReadContext& ctx)
         Logger::Log::Warning(
             "Scene '{}': terrain blend 3 is the retired Smooth mode, which always baked as "
             "Add — loading it as Add. Re-save the scene to drop it.",
-            ctx.SceneFile->string());
+            PathToNativeUtf8(*ctx.SceneFile));
         return;
     }
     Logger::Log::Warning(
@@ -186,6 +193,16 @@ static bool ApplyPlanetReliefField(ECS::World& world, ECS::EntityHandle entity,
     return true;
 }
 
+// The line of an asset field: the quoted GUID. A null asset has a line only in a save that writes every field.
+void SerializeAssetGuid(std::vector<std::string>& outLines, const SceneWriteContext& ctx, std::string_view field,
+                        const GUID& guid)
+{
+    if (!guid.IsNull())
+        outLines.push_back(std::format("{} = {}", field, FormatQuoted(guid.ToString())));
+    else if (ctx.WriteEveryField)
+        outLines.push_back(std::format("{} = 0", field));
+}
+
 // ---------------------------------------------------------------------------
 // TerrainSchema
 // ---------------------------------------------------------------------------
@@ -194,79 +211,82 @@ class TerrainSchema final : public ISceneComponentSchema
 {
 public:
     std::string_view GetComponentName() const override { return "Terrain"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::Terrain>();
+    }
+    // The next scene save makes the library of a terrain that has none. The roles are slots of the library.
+    bool IsSavedInSettings(const ECS::World& world, ECS::EntityHandle entity, std::string_view property) const override
+    {
+        if (property == "heightlayer")
+            return false;
+        const auto* terrain = world.GetComponent<Components::Terrain>(entity);
+        const bool hasLibrary = terrain && !terrain->MaterialLibraryGuid.IsNull();
+        return hasLibrary || (property != "materiallibrary" && !property.starts_with("layerrole"));
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity,
-                   [[maybe_unused]] const SceneWriteContext& ctx,
+                   const SceneWriteContext& ctx,
                    std::vector<std::string>& outLines) const override
     {
         const auto* c = world.GetComponent<Components::Terrain>(entity);
         if (!c)
             return;
 
-        if (!c->TerrainAssetGuid.IsNull())
-        {
-            const GUID g = c->TerrainAssetGuid.ToGuid();
-            outLines.push_back(std::string(kTerrainHeightmapSceneField) + " = \"" + g.ToString() + "\"");
-        }
+        SerializeAssetGuid(outLines, ctx, kTerrainHeightmapSceneField, c->TerrainAssetGuid.ToGuid());
         outLines.push_back("Terrain.terrainAssetType = " + std::to_string(c->TerrainAssetType));
         outLines.push_back("Terrain.baseSource = " + std::to_string(static_cast<uint32>(c->BaseSource)));
-        if (c->HeightFunction[0] != '\0')
+        if (c->HeightFunction[0] != '\0' || ctx.WriteEveryField)
             outLines.push_back("Terrain.heightFunction = " + FormatQuoted(c->HeightFunction));
-        if (c->BaseSeed != 0)
+        if (c->BaseSeed != 0 || ctx.WriteEveryField)
             outLines.push_back("Terrain.baseSeed = " + std::to_string(c->BaseSeed));
         outLines.push_back("Terrain.sizeX = " + FormatFloat(c->SizeX));
         outLines.push_back("Terrain.sizeZ = " + FormatFloat(c->SizeZ));
         outLines.push_back("Terrain.heightScale = " + FormatFloat(c->HeightScale));
         outLines.push_back("Terrain.samplesPerMeter = " + FormatFloat(c->SamplesPerMeter));
-        if (c->StreamingRadius > 0.0f)
+        if (c->StreamingRadius > 0.0f || ctx.WriteEveryField)
             outLines.push_back("Terrain.streamingRadius = " + FormatFloat(c->StreamingRadius));
 
         // Domain + planet radius: only emit for a spherical terrain so planar scenes stay
         // uncluttered. The base relief lives in its own TerrainPlanetRelief block now
         // (TerrainPlanetReliefSchema), not here.
         outLines.push_back("Terrain.domain = " + std::to_string(static_cast<uint32>(c->Domain)));
-        if (c->Domain == Components::TerrainDomain::Spherical)
+        if (c->Domain == Components::TerrainDomain::Spherical || ctx.WriteEveryField)
         {
             outLines.push_back("Terrain.planetRadius = " + FormatFloat(c->PlanetRadius));
             // The mode and the value in its unit; Auto, the default, writes neither.
-            if (c->AtmosphereMode != Components::TerrainAtmosphereMode::Auto)
+            if (c->AtmosphereMode != Components::TerrainAtmosphereMode::Auto || ctx.WriteEveryField)
                 outLines.push_back("Terrain.atmosphereMode = " +
                                    std::to_string(static_cast<uint32>(c->AtmosphereMode)));
-            if (c->AtmosphereMode == Components::TerrainAtmosphereMode::ShareOfRadius)
+            if (c->AtmosphereMode == Components::TerrainAtmosphereMode::ShareOfRadius || ctx.WriteEveryField)
                 outLines.push_back("Terrain.atmosphereShare = " + FormatFloat(c->AtmosphereShare));
-            if (c->AtmosphereMode == Components::TerrainAtmosphereMode::HeightMeters)
+            if (c->AtmosphereMode == Components::TerrainAtmosphereMode::HeightMeters || ctx.WriteEveryField)
                 outLines.push_back("Terrain.atmosphereHeight = " + FormatFloat(c->AtmosphereHeight));
-            // The height layer ref, the planet analogue of a zone's payload line: the pages live
-            // in the .gepage; only the ref serializes.
-            if (!c->HeightLayerGuid.IsNull())
-                outLines.push_back(std::string("Terrain.heightLayer = \"")
-                                   + c->HeightLayerGuid.ToGuid().ToString() + "\"");
         }
+        // The sculpt of the planet; its pages are in the .gepage file. A planar terrain that was a planet keeps the
+        // reference, so the sculpt is there when it is a planet again.
+        SerializeAssetGuid(outLines, ctx, kHeightLayerField, c->HeightLayerGuid.ToGuid());
 
         // Advanced: the CBT screen-space split target. MaxDepth is auto-derived (not a
         // user field), and MaxDepthOverride and DebugView are debug-only runtime knobs —
         // none of the three serializes (DebugView is still settable, see ApplyProperty).
         outLines.push_back("Terrain.targetPixelError = " + FormatFloat(c->TargetPixelError));
         // What the terrain keeps behind the camera; the default writes nothing.
-        if (c->BehindCameraDetail != Components::TerrainBehindCameraDetail::ReleaseWhenNeeded)
+        if (c->BehindCameraDetail != Components::TerrainBehindCameraDetail::ReleaseWhenNeeded || ctx.WriteEveryField)
             outLines.push_back("Terrain.behindCameraDetail = " +
                                std::to_string(static_cast<uint32>(c->BehindCameraDetail)));
-        // The authored water surface height. Only a set level serializes: the unset sentinel is
-        // the lowest float, which would round-trip through the 6-digit formatter as a different
-        // (equally inert) value and clutter every planar scene.
-        if (c->SeaLevel > Components::kNoTerrainSeaLevel)
+        // The authored water surface height; no water, the default, writes nothing.
+        if (c->SeaLevel > Components::kNoTerrainSeaLevel || ctx.WriteEveryField)
             outLines.push_back("Terrain.seaLevel = " + FormatFloat(c->SeaLevel));
         outLines.push_back("Terrain.materialTiling = " + FormatFloat(c->MaterialTiling));
         // The material library ref. The materials themselves live in the .terrainmatlib;
         // only the reference belongs in the scene, so two terrains can share one library.
-        if (!c->MaterialLibraryGuid.IsNull())
-            outLines.push_back(std::string("Terrain.materialLibrary = \"")
-                               + c->MaterialLibraryGuid.ToGuid().ToString() + "\"");
+        SerializeAssetGuid(outLines, ctx, "Terrain.materialLibrary", c->MaterialLibraryGuid.ToGuid());
         // Which library slot each channel role binds. Only a rebound role serializes: the
         // identity default is what an unmigrated terrain carries, so its block stays as it was.
         for (uint32 i = 0; i < 4; ++i)
         {
-            if (c->LayerRoleSlot[i] != static_cast<uint8>(i))
+            if (c->LayerRoleSlot[i] != static_cast<uint8>(i) || ctx.WriteEveryField)
                 outLines.push_back("Terrain.layerRole" + std::to_string(i) + " = "
                                    + std::to_string(static_cast<uint32>(c->LayerRoleSlot[i])));
         }
@@ -275,13 +295,12 @@ public:
         for (uint32 i = 0; i < 4; ++i)
         {
             const std::string idx = std::to_string(i);
-            if (!c->LayerAlbedoTexture[i].IsNull())
-                outLines.push_back("Terrain.layerAlbedo" + idx + " = \""
-                                   + c->LayerAlbedoTexture[i].ToGuid().ToString() + "\"");
-            if (c->LayerTiling[i] != 1.0f)
+            SerializeAssetGuid(outLines, ctx, "Terrain.layerAlbedo" + idx, c->LayerAlbedoTexture[i].ToGuid());
+            if (c->LayerTiling[i] != 1.0f || ctx.WriteEveryField)
                 outLines.push_back("Terrain.layerTiling" + idx + " = " + FormatFloat(c->LayerTiling[i]));
-            if ((c->LayerHexTiling >> i) & 1u)
-                outLines.push_back("Terrain.layerHex" + idx + " = true");
+            const bool hexTiling = ((c->LayerHexTiling >> i) & 1u) != 0;
+            if (hexTiling || ctx.WriteEveryField)
+                outLines.push_back("Terrain.layerHex" + idx + (hexTiling ? " = true" : " = false"));
         }
         outLines.push_back("Terrain.renderLayers = " + FormatRenderLayerMask(c->RenderLayers));
         outLines.push_back(std::string("Terrain.castShadows = ") + (c->CastShadows ? "true" : "false"));
@@ -364,10 +383,12 @@ public:
         else if (property == "heightfunction")
         {
             std::string name;
-            if (!ParseQuotedString(value, name) || name.size() >= Components::kTerrainHeightFunctionNameCapacity)
+            if (!ParseQuotedString(value, name, outError))
+                return false;
+            if (name.size() >= Components::kTerrainHeightFunctionNameCapacity)
             {
                 if (outError)
-                    *outError = std::format("heightFunction must be a quoted name of at most {} characters",
+                    *outError = std::format("heightFunction must be a name of at most {} characters",
                                             Components::kTerrainHeightFunctionNameCapacity - 1u);
                 return false;
             }
@@ -798,6 +819,10 @@ class TerrainPlanetReliefSchema final : public ISceneComponentSchema
 {
 public:
     std::string_view GetComponentName() const override { return "TerrainPlanetRelief"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::TerrainPlanetRelief>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity,
                    [[maybe_unused]] const SceneWriteContext& ctx,
@@ -873,9 +898,17 @@ class TerrainSculptZoneSchema final : public ISceneComponentSchema
 {
 public:
     std::string_view GetComponentName() const override { return "TerrainSculptZone"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::TerrainSculptZone>();
+    }
+    bool IsSavedInSettings(const ECS::World&, ECS::EntityHandle, std::string_view property) const override
+    {
+        return property != "payload";
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity,
-                   [[maybe_unused]] const SceneWriteContext& ctx,
+                   const SceneWriteContext& ctx,
                    std::vector<std::string>& outLines) const override
     {
         const auto* c = world.GetComponent<Components::TerrainSculptZone>(entity);
@@ -885,8 +918,7 @@ public:
         outLines.push_back(std::string("TerrainSculptZone.falloff = ") + FormatFloat(c->Falloff));
         outLines.push_back(std::string("TerrainSculptZone.priority = ") + FormatFloat(c->Priority));
         outLines.push_back(std::string("TerrainSculptZone.blend = ") + std::to_string(static_cast<uint32>(c->Blend)));
-        if (!c->PayloadRef.IsNull())
-            outLines.push_back(std::string("TerrainSculptZone.payload = \"") + c->PayloadRef.ToGuid().ToString() + "\"");
+        SerializeAssetGuid(outLines, ctx, kSculptZoneFileField, c->PayloadRef.ToGuid());
     }
 
     bool ApplyProperty(ECS::World& world, ECS::EntityHandle entity, const SceneReadContext& ctx,
@@ -942,9 +974,17 @@ class TerrainPaintZoneSchema final : public ISceneComponentSchema
 {
 public:
     std::string_view GetComponentName() const override { return "TerrainPaintZone"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::TerrainPaintZone>();
+    }
+    bool IsSavedInSettings(const ECS::World&, ECS::EntityHandle, std::string_view property) const override
+    {
+        return property != "payload";
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity,
-                   [[maybe_unused]] const SceneWriteContext& ctx,
+                   const SceneWriteContext& ctx,
                    std::vector<std::string>& outLines) const override
     {
         const auto* c = world.GetComponent<Components::TerrainPaintZone>(entity);
@@ -955,8 +995,7 @@ public:
         outLines.push_back(std::string("TerrainPaintZone.priority = ") + FormatFloat(c->Priority));
         outLines.push_back(std::string("TerrainPaintZone.layerIndex = ") + std::to_string(c->LayerIndex));
         outLines.push_back(std::string("TerrainPaintZone.strength = ") + FormatFloat(c->Strength));
-        if (!c->PayloadRef.IsNull())
-            outLines.push_back(std::string("TerrainPaintZone.payload = \"") + c->PayloadRef.ToGuid().ToString() + "\"");
+        SerializeAssetGuid(outLines, ctx, kPaintZoneFileField, c->PayloadRef.ToGuid());
     }
 
     bool ApplyProperty(ECS::World& world, ECS::EntityHandle entity, const SceneReadContext& ctx,
@@ -1010,9 +1049,17 @@ class TerrainColorZoneSchema final : public ISceneComponentSchema
 {
 public:
     std::string_view GetComponentName() const override { return "TerrainColorZone"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::TerrainColorZone>();
+    }
+    bool IsSavedInSettings(const ECS::World&, ECS::EntityHandle, std::string_view property) const override
+    {
+        return property != "payload";
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity,
-                   [[maybe_unused]] const SceneWriteContext& ctx,
+                   const SceneWriteContext& ctx,
                    std::vector<std::string>& outLines) const override
     {
         const auto* c = world.GetComponent<Components::TerrainColorZone>(entity);
@@ -1021,8 +1068,7 @@ public:
         outLines.push_back(std::string("TerrainColorZone.extentZ = ") + FormatFloat(c->ExtentZ));
         outLines.push_back(std::string("TerrainColorZone.falloff = ") + FormatFloat(c->Falloff));
         outLines.push_back(std::string("TerrainColorZone.priority = ") + FormatFloat(c->Priority));
-        if (!c->PayloadRef.IsNull())
-            outLines.push_back(std::string("TerrainColorZone.payload = \"") + c->PayloadRef.ToGuid().ToString() + "\"");
+        SerializeAssetGuid(outLines, ctx, kColorZoneFileField, c->PayloadRef.ToGuid());
     }
 
     bool ApplyProperty(ECS::World& world, ECS::EntityHandle entity, const SceneReadContext& ctx,
@@ -1078,6 +1124,10 @@ class TerrainModifierVolumeSchema final : public ISceneComponentSchema
 {
 public:
     std::string_view GetComponentName() const override { return "TerrainModifierVolume"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::TerrainModifierVolume>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity,
                    [[maybe_unused]] const SceneWriteContext& ctx,
@@ -1185,11 +1235,8 @@ static bool ApplyEffectPoolGroup(TEffect& c, std::string_view value,
                                  std::string* outError)
 {
     std::string s;
-    if (!ParseQuotedString(value, s))
-    {
-        if (outError) *outError = "poolGroup must be a quoted string";
+    if (!ParseQuotedString(value, s, outError))
         return false;
-    }
     // A name longer than the field is REFUSED rather than truncated: truncation
     // would silently MERGE two pools whose first 31 characters agree, so it is
     // reported where the scene is loaded. The inspector's row refuses the same
@@ -1209,6 +1256,10 @@ class TerrainFlattenEffectSchema final : public ISceneComponentSchema
 {
 public:
     std::string_view GetComponentName() const override { return "TerrainFlattenEffect"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::TerrainFlattenEffect>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity,
                    [[maybe_unused]] const SceneWriteContext& ctx,
@@ -1273,6 +1324,10 @@ class TerrainGroundClaimEffectSchema final : public ISceneComponentSchema
 {
 public:
     std::string_view GetComponentName() const override { return "TerrainGroundClaimEffect"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::TerrainGroundClaimEffect>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity,
                    [[maybe_unused]] const SceneWriteContext& ctx,
@@ -1324,6 +1379,10 @@ class TerrainGrassEffectSchema final : public ISceneComponentSchema
 {
 public:
     std::string_view GetComponentName() const override { return "TerrainGrassEffect"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::TerrainGrassEffect>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity,
                    const SceneWriteContext&, std::vector<std::string>& outLines) const override
@@ -1380,6 +1439,10 @@ class TerrainColorEffectSchema final : public ISceneComponentSchema
 {
 public:
     std::string_view GetComponentName() const override { return "TerrainColorEffect"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::TerrainColorEffect>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity,
                    const SceneWriteContext&, std::vector<std::string>& outLines) const override
@@ -1436,6 +1499,10 @@ class TerrainHeightOffsetEffectSchema final : public ISceneComponentSchema
 {
 public:
     std::string_view GetComponentName() const override { return "TerrainHeightOffsetEffect"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::TerrainHeightOffsetEffect>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity,
                    [[maybe_unused]] const SceneWriteContext& ctx,
@@ -1498,6 +1565,10 @@ class TerrainNoiseEffectSchema final : public ISceneComponentSchema
 {
 public:
     std::string_view GetComponentName() const override { return "TerrainNoiseEffect"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::TerrainNoiseEffect>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity,
                    [[maybe_unused]] const SceneWriteContext& ctx,
@@ -1608,6 +1679,10 @@ class TerrainStampEffectSchema final : public ISceneComponentSchema
 {
 public:
     std::string_view GetComponentName() const override { return "TerrainStampEffect"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::TerrainStampEffect>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity,
                    [[maybe_unused]] const SceneWriteContext& ctx,
@@ -1700,6 +1775,10 @@ class TerrainPaintLayerEffectSchema final : public ISceneComponentSchema
 {
 public:
     std::string_view GetComponentName() const override { return "TerrainPaintLayerEffect"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::TerrainPaintLayerEffect>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity,
                    [[maybe_unused]] const SceneWriteContext& ctx,
@@ -1790,6 +1869,10 @@ class TerrainSurfaceRulesEffectSchema final : public ISceneComponentSchema
 {
 public:
     std::string_view GetComponentName() const override { return "TerrainSurfaceRulesEffect"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::TerrainSurfaceRulesEffect>();
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity,
                    [[maybe_unused]] const SceneWriteContext& ctx,
@@ -1826,15 +1909,18 @@ public:
             {
                 const Components::TerrainRuleCondition& cond = rule.Conditions[i];
                 const std::string cp = p + "condition" + std::to_string(i) + ".";
-                outLines.push_back(cp + "kind = " + std::to_string(static_cast<uint32>(cond.Kind)));
+                // A refused number is written again, so a save can tell it from a kind that the user picked.
+                const bool refused = cond.RefusedKind != 0;
+                const uint32 kind = refused ? cond.RefusedKind : static_cast<uint32>(cond.Kind);
+                outLines.push_back(cp + "kind = " + std::to_string(kind));
                 outLines.push_back(cp + "curve = "
                                    + std::to_string(static_cast<uint32>(cond.FalloffCurve)));
                 outLines.push_back(cp + "min = " + FormatFloat(cond.Min));
                 outLines.push_back(cp + "max = " + FormatFloat(cond.Max));
                 outLines.push_back(cp + "feather = " + FormatFloat(cond.Feather));
                 // Noise parameters only where they mean something, so a slope
-                // band's scene block does not carry a frequency nobody reads.
-                if (cond.Kind == Components::TerrainRuleConditionKind::Noise)
+                // band's scene block does not carry a frequency nobody reads. A refused kind can be a noise.
+                if (refused || cond.Kind == Components::TerrainRuleConditionKind::Noise)
                 {
                     outLines.push_back(cp + "noiseFrequency = " + FormatFloat(cond.NoiseFrequency));
                     outLines.push_back(cp + "noiseSeed = " + std::to_string(cond.NoiseSeed));
@@ -2074,6 +2160,16 @@ void EnsureTerrainSceneSchemasRegistered()
         RegisterIfMissing(std::make_unique<TerrainPaintZoneSchema>());
         RegisterIfMissing(std::make_unique<TerrainColorZoneSchema>());
     });
+}
+
+std::string_view TerrainFileExtensionOfSceneField(std::string_view locator)
+{
+    if (LocatesSceneField(locator, kHeightLayerField))
+        return ".gepage";
+    const bool isZone = LocatesSceneField(locator, kSculptZoneFileField)
+                        || LocatesSceneField(locator, kPaintZoneFileField)
+                        || LocatesSceneField(locator, kColorZoneFileField);
+    return isZone ? ".tzone" : std::string_view{};
 }
 
 std::string RefusedRuleConditionKindMessage(uint32 ruleIndex, uint32 conditionIndex, uint32 refusedKind)

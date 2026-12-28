@@ -18,7 +18,7 @@
 #include "Rendering/Core/Device.h"
 
 #include "EngineLogCapture.h"
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 #include <array>
 #include <cstring>
@@ -85,7 +85,7 @@ class ModelMaterialSlotFollow : public testing::Test
   protected:
     void SetUp() override
     {
-        m_Device = CreateVulkanDeviceFast();
+        m_Device = MakeHeadlessDevice();
         if (!m_Device)
             GTEST_SKIP() << "No Vulkan device available";
         m_Workspace = fs::temp_directory_path() / ("ge-model-material-slots-" + GUID::Generate().ToCompactString());
@@ -176,7 +176,7 @@ TEST_F(ModelMaterialSlotFollow, TheSlotTableReachesFollowingPartsAndAReloadReads
     // The key moves the assignment to Leaves; the model's reload builds the state again from it.
     ASSERT_TRUE(assets.GetRegistry().SetMetaValue(treePath, kModelMaterialSlotsMetaKey, SlotTable("Leaves", 1, stone)));
     assets.GetEventDispatcher().DispatchEvent(
-        AssetEvent{AssetEventType::AssetReloaded, tree, AssetType::Model, treePath.string()});
+        AssetEvent{AssetEventType::AssetReloaded, tree, AssetType::Model, treePath});
     m_Services->BeginWorldDrawFrame();
     EXPECT_EQ(FollowMaterialOf(tree, 0), ModelMaterialBridge::DeriveMaterialGuid(tree, 0));
     EXPECT_EQ(FollowMaterialOf(tree, 1), stone);

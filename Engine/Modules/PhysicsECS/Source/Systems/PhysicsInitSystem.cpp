@@ -4,6 +4,8 @@
 #include "PhysicsECS/Systems/PhysicsWorldHooks.h"
 
 #include "PhysicsECS/Components/PhysicsBody.h"
+#include "PhysicsECS/Components/CharacterController.h"
+#include "PhysicsECS/Components/PhysicsEventBuffers.h"
 #include "PhysicsECS/Components/PhysicsCollider.h"
 #include "PhysicsECS/Components/BoxColliderShape.h"
 #include "PhysicsECS/Components/CapsuleColliderShape.h"
@@ -14,9 +16,12 @@
 #include "PhysicsECS/Components/KinematicBody.h"
 #include "PhysicsECS/Components/MeshColliderShape.h"
 #include "PhysicsECS/HeightFieldDataProvider.h"
+#include "PhysicsPoseWriteback.h"
 #include "ProceduralMeshCollidersInternal.h"
 
+#include "Components/Hierarchy.h"
 #include "Components/Transform.h"
+#include "Core/CpuProfiler.h"
 #include "ECS/ChangeFilter.h"
 #include "ECS/ECSTemplates.h"
 #include "Physics/PhysicsShapes.h"
@@ -31,6 +36,7 @@
 #include <atomic>
 #include <limits>
 #include <memory>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -74,9 +80,6 @@ struct BuiltCollider
     Physics::ShapeDefinition ShapeDef{};
 };
 
-// Colliders of the bodies to build, by body entity, each list in gather order.
-using CollidersByBody = FlatMap<ECS::EntityHandle, std::vector<BuiltCollider>>;
-
 // The body a collider belongs to: its owner's body, or the collider entity itself.
 ECS::EntityHandle ResolveBodyEntity(ECS::EntityHandle colliderEntity,
                                     const GameEngine::Components::PhysicsColliderOwner* owner)
@@ -85,6 +88,12 @@ ECS::EntityHandle ResolveBodyEntity(ECS::EntityHandle colliderEntity,
     if (!bodyEntity.IsValid())
         bodyEntity = colliderEntity;
     return bodyEntity;
+}
+
+// True when `sorted`, a list of bodies sorted by id, holds `body`.
+bool HoldsBody(const std::vector<ECS::EntityHandle>& sorted, ECS::EntityHandle body)
+{
+    return std::binary_search(sorted.begin(), sorted.end(), body);
 }
 
 using ColliderOwnerQuery = ECS::Query<ECS::Read<GameEngine::Components::PhysicsColliderOwner>>;
@@ -112,21 +121,6 @@ void AddCollider(std::vector<BuiltCollider>& gathered, ECS::EntityHandle collide
     gathered.push_back(MakeBuiltCollider(colliderEntity, owner, local, collider, std::move(shapeDef)));
 }
 
-bool OwnerLess(const BuiltCollider& a, const BuiltCollider& b)
-{
-    return a.Owner < b.Owner;
-}
-
-// Moves the gathered colliders into their bodies' lists. The stable sort keeps each list in gather order,
-// and the map fills in key order, so the whole fill costs one sort.
-void GroupCollidersByBody(std::vector<BuiltCollider>& gathered, CollidersByBody& byBody)
-{
-    std::stable_sort(gathered.begin(), gathered.end(), OwnerLess);
-    for (BuiltCollider& bc : gathered)
-        byBody.GetOrInsert(bc.Owner).push_back(std::move(bc));
-    gathered.clear();
-}
-
 // Gathers a triangle mesh collider when its body is not built or its data handle changed. Returns
 // true when a changed handle must rebuild the body. A mesh needs a Static body: other motion types
 // log one warning per handle and get no collider.
@@ -151,6 +145,27 @@ bool GatherMeshCollider(const Physics::PhysicsWorld& pw, ECS::EntityHandle entit
         return false;
     meshColliders.push_back(MakeBuiltCollider(entity, nullptr, local, collider, *mesh));
     shape.BuiltMesh = shape.Mesh;
+    return changed;
+}
+
+// Gathers the mesh collider of each row of one chunk. Returns true when a row's shape changed. The shapes are written
+// under a read binding; the caller's batch stamp grants a changed chunk.
+bool GatherMeshColliderChunk(const Physics::PhysicsWorld& pw, const ECS::EntityHandle* entities,
+                             const GameEngine::Components::Transform* locals,
+                             const GameEngine::Components::PhysicsCollider* colliders,
+                             const GameEngine::Components::MeshColliderShape* shapes,
+                             const GameEngine::Components::PhysicsBody* bodies, std::size_t count,
+                             std::vector<BuiltCollider>& meshColliders, FlatSet<ECS::EntityHandle>& rebuildBodies)
+{
+    bool changed = false;
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        const GameEngine::Components::MeshColliderShape before = shapes[i];
+        auto& written = const_cast<GameEngine::Components::MeshColliderShape&>(shapes[i]);
+        if (GatherMeshCollider(pw, entities[i], locals[i], colliders[i], written, bodies[i], meshColliders))
+            rebuildBodies.Insert(entities[i]);
+        changed |= !(written == before);
+    }
     return changed;
 }
 
@@ -333,6 +348,7 @@ void ApplyLandedHeightField(ECS::EntityHandle entity,
     shape.lastBuiltVersion = landed.Version;
     shape.builtSampleCount = sampleCount;
     shape.inPlaceFailedVersion = 0;
+    shape.buildFailedVersion = 0;
 
     // The build pass leaves a valid body alone, so a replaced body is torn down and recreated here.
     if (bodyBuilt)
@@ -353,85 +369,71 @@ void ApplyLandedHeightField(ECS::EntityHandle entity,
     shape.builtMaxHeight = landed.MaxHeight;
 }
 
-// A body built this update and whether its backend body is kinematic.
-struct BuiltBody
-{
-    ECS::EntityHandle entity{};
-    bool kinematic = false;
-};
-
 // The KinematicBody tag follows the motion type of the backend body that was just built. The change is
 // deferred, because other systems may run in the same wave; the world applies it at its next
 // ProcessCommands.
-void MarkKinematicBodies(ECS::World& world, const std::vector<BuiltBody>& builtBodies)
+void MarkKinematicBody(ECS::World& world, ECS::EntityHandle entity, bool kinematic)
 {
-    for (const BuiltBody& built : builtBodies)
-    {
-        const bool tagged = world.HasComponent<GameEngine::Components::KinematicBody>(built.entity);
-        if (built.kinematic && !tagged)
-            world.AddComponent(built.entity, GameEngine::Components::KinematicBody{});
-        else if (!built.kinematic && tagged)
-            world.RemoveComponent<GameEngine::Components::KinematicBody>(built.entity);
-    }
+    const bool tagged = world.HasComponent<GameEngine::Components::KinematicBody>(entity);
+    if (kinematic && !tagged)
+        world.AddComponent(entity, GameEngine::Components::KinematicBody{});
+    else if (!kinematic && tagged)
+        world.RemoveComponent<GameEngine::Components::KinematicBody>(entity);
 }
 
-// Builds or rebuilds the backend shape and body for one entity from its gathered colliders.
-void BuildBodyFromColliders(Physics::PhysicsWorld& physicsWorld,
-                            const CollidersByBody& collidersByBody,
-                            const FlatSet<ECS::EntityHandle>& rebuildBodies,
+// True when the Transforms of a body that is built now place it, false when its WorldTransform does. The hierarchy
+// resolves the WorldTransforms once per frame, so in a step the Transforms are newer. They do not show the place of a
+// live body that is built again when the physics moved it, or when it is a root with a newer WorldTransform.
+bool IsPlacedByTransforms(ECS::World& world,
+                          const Physics::PhysicsWorld& physicsWorld,
+                          ECS::EntityHandle entity,
+                          const GameEngine::Components::WorldTransform& worldTransform,
+                          const GameEngine::Components::PhysicsBody& body,
+                          bool isStepPass)
+{
+    const auto* transform = world.GetComponent<GameEngine::Components::Transform>(entity);
+    if (transform == nullptr || !worldTransform.HoldsPose(true))
+        return transform != nullptr;
+    if (!isStepPass)
+        return false;
+    if (!physicsWorld.IsBodyValid(body.body))
+        return true;
+    const bool wasKinematic = world.HasComponent<GameEngine::Components::KinematicBody>(entity);
+    const bool isKinematic = body.motionType == Physics::MotionType::Kinematic;
+    if (!wasKinematic && !isKinematic && HoldsWrittenTransform(*transform, body.WritebackRecord))
+        return false;
+    return world.HasComponent<GameEngine::Components::Parent>(entity) || !HasNewerWorldTransform(world, entity);
+}
+
+// Builds or rebuilds the backend shape and body for one entity from its gathered colliders, of which there is at
+// least one. An unchanged heightfield or mesh collider of a body that is rebuilt is not gathered, so it drops from the
+// body. Terrain provisioning gives each body one heightfield collider. `placedByTransforms` is IsPlacedByTransforms.
+void BuildBodyFromColliders(ECS::World& world,
+                            Physics::PhysicsWorld& physicsWorld,
+                            std::span<const BuiltCollider> colliders,
                             ECS::EntityHandle entity,
                             const GameEngine::Components::WorldTransform& worldTransform,
-                            GameEngine::Components::PhysicsBody& body,
-                            std::vector<BuiltBody>& builtBodies)
+                            bool placedByTransforms,
+                            GameEngine::Components::PhysicsBody& body)
 {
-    const std::vector<BuiltCollider>* colliders = collidersByBody.Find(entity);
-    if (!colliders || colliders->empty())
-        return;
+    ReleasePhysicsBody(body);
 
-    // A forced rebuild uses only colliders gathered this update, skipping unchanged heightfield
-    // and mesh colliders. Terrain provisioning gives each body one heightfield collider; a second,
-    // unchanged one drops from the rebuilt body.
-    const bool haveValidBody = body.initialized && physicsWorld.IsBodyValid(body.body);
-    const bool haveValidShape = body.initialized && physicsWorld.IsShapeValid(body.shape);
-    const bool forceRebuild = !rebuildBodies.Empty() && rebuildBodies.Contains(entity);
-    if (haveValidBody && haveValidShape && !forceRebuild)
-        return;
-
-    // Destroy old body and shapes.
-    if (body.body.IsValid())
-    {
-        physicsWorld.DestroyBody(body.body);
-        body.body = {};
-    }
-    if (body.shape.IsValid())
-    {
-        physicsWorld.DestroyShape(body.shape);
-        body.shape = {};
-    }
-    for (uint16 childIndex = 0; childIndex < body.childShapeCount; ++childIndex)
-    {
-        if (body.childShapes[childIndex].IsValid())
-            physicsWorld.DestroyShape(body.childShapes[childIndex]);
-        body.childShapes[childIndex] = {};
-    }
-    body.childShapeCount = 0;
-
-    // Extract body pose and scale from world transform.
-    const GameEngine::Components::Transform bodyTransform = TransformFromWorld(worldTransform);
+    const GameEngine::Components::Transform bodyTransform = TransformFromWorld(
+        placedByTransforms ? ComputeStepWorldPose(world, physicsWorld, entity) : worldTransform);
     const auto bodyRotation = bodyTransform.GetRotation();
     const auto transformScale = bodyTransform.GetScale();
     const Physics::Vector3 bodyScale{transformScale.x, transformScale.y, transformScale.z};
 
     // Reduce collider state to body-level settings because the physics backend applies them per body.
-    Physics::CollisionLayer effectiveLayer = (*colliders)[0].Collider.layer;
-    Physics::CollisionGroup effectiveGroup = (*colliders)[0].Collider.collisionGroup;
+    Physics::CollisionLayer effectiveLayer = colliders[0].Collider.layer;
+    Physics::CollisionGroup effectiveGroup = colliders[0].Collider.collisionGroup;
 
     bool anyTrigger = false;
     bool anySolid = false;
     float32 effectiveFriction = body.material.friction;
     float32 effectiveRestitution = body.material.restitution;
 
-    for (const BuiltCollider& builtCollider : *colliders)
+    for (const BuiltCollider& builtCollider : colliders)
     {
         if (builtCollider.Collider.layer != effectiveLayer)
         {
@@ -468,18 +470,18 @@ void BuildBodyFromColliders(Physics::PhysicsWorld& physicsWorld,
 
     Physics::ShapeHandle rootShape{};
 
-    if (colliders->size() == 1)
+    if (colliders.size() == 1)
     {
         // Single collider: bake body scale into the shape directly.
-        rootShape = physicsWorld.CreateShape((*colliders)[0].ShapeDef, bodyScale);
+        rootShape = physicsWorld.CreateShape(colliders[0].ShapeDef, bodyScale);
     }
     else
     {
         // Multiple colliders: build a compound shape.
         Physics::CompoundShapeDef compoundShape{};
-        compoundShape.children.reserve(colliders->size());
+        compoundShape.children.reserve(colliders.size());
 
-        for (const BuiltCollider& builtCollider : *colliders)
+        for (const BuiltCollider& builtCollider : colliders)
         {
             if (body.childShapeCount >= GameEngine::Components::PhysicsBody::kMaxChildShapes)
                 break;
@@ -529,7 +531,7 @@ void BuildBodyFromColliders(Physics::PhysicsWorld& physicsWorld,
     body.shape = rootShape;
 
     Physics::BodySettings bodySettings{};
-    bodySettings.position = worldTransform.Position;
+    bodySettings.position = bodyTransform.Position;
     {
         const auto& bodyQuaternion = bodyRotation.GetGLM();
         bodySettings.rotation = Physics::Quaternion(bodyQuaternion.w, bodyQuaternion.x, bodyQuaternion.y,
@@ -564,8 +566,68 @@ void BuildBodyFromColliders(Physics::PhysicsWorld& physicsWorld,
 
     body.body = physicsWorld.CreateBody(bodySettings);
     body.initialized = body.body.IsValid();
-    if (body.initialized)
-        builtBodies.push_back({entity, body.motionType == Physics::MotionType::Kinematic});
+    // A new backend body starts with no stored pose and no writeback record: the pose of an earlier body of the
+    // entity, at another place, is not a pose of this body.
+    body.hasPrevPhysicsTransform = false;
+    body.WritebackRecord = {};
+}
+
+// The frame pass starts the counts of the frame, and each step pass adds to them.
+void ReportInitReads(uint32 bodiesChecked, uint32 collidersGathered, bool isStepPass)
+{
+    const PhysicsReadCounts before = isStepPass ? PhysicsWorldService::GetLastReadCounts() : PhysicsReadCounts{};
+    PhysicsWorldService::SetLastInitReads(before.InitBodiesChecked + bodiesChecked,
+                                          before.InitCollidersGathered + collidersGathered);
+}
+
+// Releases what the body holds in the physics world. A body that holds nothing is not marked changed.
+void ReleaseBodyThatIsOff(ECS::World& world, ECS::EntityHandle entity, const GameEngine::Components::PhysicsBody& body)
+{
+    if (HoldsBackendObjects(body))
+        ReleasePhysicsBody(*world.GetComponentForWrite<GameEngine::Components::PhysicsBody>(entity));
+}
+
+// Destroys the character of a controller that is off and drops its pending root motion, also when the character was
+// never made. A controller that holds neither is not marked changed.
+void ReleaseCharacterThatIsOff(ECS::World& world, ECS::EntityHandle entity,
+                               const GameEngine::Components::CharacterController& controller)
+{
+    const bool holdsRootMotion = controller.hasAnimationDisplacement || controller.animationTurn != 0.0f ||
+                                 controller.animationTurnSeconds != 0.0f;
+    if (controller.character.IsValid() || holdsRootMotion)
+        ReleaseCharacterController(*world.GetComponentForWrite<GameEngine::Components::CharacterController>(entity));
+}
+
+// Releases what every body and character that is off holds in the physics world. The rows of a chunk are all on or all
+// off, so a chunk that is on costs one compare.
+void ReleaseAllThatIsOff(ECS::World& world)
+{
+    using GameEngine::Components::CharacterController;
+    using GameEngine::Components::PhysicsBody;
+
+    world.Query<ECS::Read<PhysicsBody>, ECS::Optional<ECS::Disabled>, ECS::Optional<ECS::DisabledInHierarchy>,
+                ECS::Optional<ECS::ComponentDisabled<PhysicsBody>>>()
+        .IncludeDisabled()
+        .BatchEach([&world](const ECS::EntityHandle* entities, const PhysicsBody* bodies, const ECS::Disabled* disabled,
+                            const ECS::DisabledInHierarchy* inactive, const ECS::ComponentDisabled<PhysicsBody>* bodyOff,
+                            std::size_t count) {
+            if (!disabled && !inactive && !bodyOff)
+                return;
+            for (std::size_t row = 0; row < count; ++row)
+                ReleaseBodyThatIsOff(world, entities[row], bodies[row]);
+        });
+
+    world.Query<ECS::Read<CharacterController>, ECS::Optional<ECS::Disabled>, ECS::Optional<ECS::DisabledInHierarchy>,
+                ECS::Optional<ECS::ComponentDisabled<CharacterController>>>()
+        .IncludeDisabled()
+        .BatchEach([&world](const ECS::EntityHandle* entities, const CharacterController* controllers,
+                            const ECS::Disabled* disabled, const ECS::DisabledInHierarchy* inactive,
+                            const ECS::ComponentDisabled<CharacterController>* controllerOff, std::size_t count) {
+            if (!disabled && !inactive && !controllerOff)
+                return;
+            for (std::size_t row = 0; row < count; ++row)
+                ReleaseCharacterThatIsOff(world, entities[row], controllers[row]);
+        });
 }
 
 } // namespace
@@ -580,12 +642,12 @@ struct PhysicsInitSystem::WorldScratch
     {
     }
 
-    // True while no collider can have reached the bodies the last build pass left without one. A
+    // True while no collider can have reached the bodies the last pass left without one. A
     // collider reaches a body only through a structural change or a PhysicsColliderOwner write.
     // The heightfield gather runs first, so an unbuilt heightfield body still makes the frame build.
     bool CollidersUnchangedForBodiesWithoutCollider(std::size_t structuralVersion)
     {
-        return !BodiesWithoutCollider.empty() && ECS::ChangeFilter::Enabled() &&
+        return !BodiesWithoutCollider.empty() &&
                structuralVersion == BodiesWithoutColliderStructuralVersion &&
                !ColliderOwners.ColumnChangedSince<GameEngine::Components::PhysicsColliderOwner>(
                    BodiesWithoutColliderGate);
@@ -617,7 +679,10 @@ struct PhysicsInitSystem::WorldScratch
             if (landed->Source == source)
             {
                 if (!landed->Shape)
+                {
+                    shape.buildFailedVersion = landed->Version;
                     return; // The build failed and logged why; the next update retries.
+                }
                 ApplyLandedHeightField(entity, owner, local, worldTransform, collider, shape, bodyBuilt,
                                        std::move(*landed), HeightFieldColliders, RebuildBodies, RebuildWakes);
                 landedThisUpdate = true;
@@ -649,6 +714,8 @@ struct PhysicsInitSystem::WorldScratch
             if (built.Shape)
                 ApplyLandedHeightField(entity, owner, local, worldTransform, collider, shape, bodyBuilt,
                                        std::move(built), HeightFieldColliders, RebuildBodies, RebuildWakes);
+            else
+                shape.buildFailedVersion = built.Version;
             return;
         }
 
@@ -675,6 +742,236 @@ struct PhysicsInitSystem::WorldScratch
                                   });
     }
 
+    // Gathers the heightfield collider of each row of one chunk. Returns true when a row's shape changed. The shapes
+    // are written under a read binding; the caller's batch stamp grants a changed chunk.
+    bool GatherHeightFieldChunk(Physics::PhysicsWorld& physicsWorld, JobSystem::WorkStealingThreadPool* pool,
+                                HeightFieldDataProvider provider, const ECS::EntityHandle* entities,
+                                const GameEngine::Components::Transform* locals,
+                                const GameEngine::Components::WorldTransform* worldTransforms,
+                                const GameEngine::Components::PhysicsCollider* colliders,
+                                const GameEngine::Components::HeightFieldColliderShape* shapes,
+                                const GameEngine::Components::PhysicsBody* bodies,
+                                const GameEngine::Components::PhysicsColliderOwner* owners, std::size_t count)
+    {
+        bool changed = false;
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            const GameEngine::Components::HeightFieldColliderShape before = shapes[i];
+            auto& written = const_cast<GameEngine::Components::HeightFieldColliderShape&>(shapes[i]);
+            GatherHeightFieldCollider(physicsWorld, pool, provider, entities[i], locals[i], worldTransforms[i],
+                                      colliders[i], written, bodies[i], owners ? &owners[i] : nullptr);
+            changed |= !(written == before);
+        }
+        return changed;
+    }
+
+    // Gathers the triangle mesh colliders. The mesh collider entity is its own body.
+    void GatherMeshColliders(ECS::World& world, const Physics::PhysicsWorld& physicsWorld)
+    {
+        GE_CPU_PROFILE_SCOPE("Physics.InitMeshColliders");
+        ShapeChunks.clear();
+        world.Query<ECS::Read<GameEngine::Components::Transform>, ECS::Read<GameEngine::Components::PhysicsCollider>,
+                    ECS::Read<GameEngine::Components::MeshColliderShape>, ECS::Read<GameEngine::Components::PhysicsBody>>()
+            .BatchEach([this, &physicsWorld](
+                           const ECS::EntityHandle* entities, const GameEngine::Components::Transform* locals,
+                           const GameEngine::Components::PhysicsCollider* colliders,
+                           const GameEngine::Components::MeshColliderShape* shapes,
+                           const GameEngine::Components::PhysicsBody* bodies, std::size_t count) {
+                // Any row of a chunk stands for the chunk in the batch stamp.
+                if (GatherMeshColliderChunk(physicsWorld, entities, locals, colliders, shapes, bodies, count,
+                                            MeshColliders, RebuildBodies))
+                    ShapeChunks.push_back(entities[0]);
+            });
+        world.StampComponentWriteBatch(ShapeChunks.data(), ShapeChunks.size(),
+                                       ECS::GetComponentTypeId<GameEngine::Components::MeshColliderShape>());
+    }
+
+    // Finds the bodies this pass builds, in query order: each unbuilt body, and each body that a heightfield or mesh
+    // edit rebuilds. The versions are the entry samples of the pass. Returns the count of bodies it read.
+    // BodiesWithoutCollider then holds only the bodies that this pass does not try again.
+    uint32 FindBodiesToBuild(const Physics::PhysicsWorld& physicsWorld, std::size_t structuralVersion,
+                             uint64 columnVersion)
+    {
+        GE_CPU_PROFILE_SCOPE("Physics.InitFindBodies");
+        // A gathered heightfield or mesh gives a collider to a body with no structural change.
+        const bool anyShapeGathered = !HeightFieldColliders.empty() || !MeshColliders.empty() || !RebuildBodies.Empty();
+        const bool skipWithoutCollider =
+            !anyShapeGathered && CollidersUnchangedForBodiesWithoutCollider(structuralVersion);
+        const bool retryWithoutCollider = !skipWithoutCollider && !BodiesWithoutCollider.empty();
+        // Every other unbuilt body was written since the last update, so only the changed rows are read, unless a
+        // backend body went away outside the systems (the physics world holds fewer bodies than it did).
+        const bool readChangedRowsOnly = !anyShapeGathered && !retryWithoutCollider &&
+                                         physicsWorld.GetBodyCount() >= BodyCountAfterUpdate;
+        Bodies.Changed<GameEngine::Components::PhysicsBody>(readChangedRowsOnly ? ChangedBodiesGate
+                                                                                : ECS::ChangeGate{});
+        BodiesToBuild.clear();
+        uint32 bodiesRead = 0;
+        // A disabled body is not visited: it holds no backend body, and re-enabling it brings it back here like any
+        // new one.
+        Bodies.Each([this, &physicsWorld, &bodiesRead, skipWithoutCollider](
+                        ECS::EntityHandle entity, const GameEngine::Components::WorldTransform&,
+                        const GameEngine::Components::PhysicsBody& body) {
+            ++bodiesRead;
+            const bool toBuild = IsBodyBuilt(physicsWorld, body)
+                                     ? RebuildBodies.Contains(entity)
+                                     : !(skipWithoutCollider && HoldsBody(BodiesWithoutCollider, entity));
+            if (toBuild)
+                BodiesToBuild.push_back(entity);
+        });
+        SortedBodiesToBuild = BodiesToBuild;
+        std::sort(SortedBodiesToBuild.begin(), SortedBodiesToBuild.end());
+
+        ChangedBodiesGate.LastRunVersion = columnVersion;
+        if (!skipWithoutCollider)
+            BodiesWithoutCollider.clear();
+        BodiesWithoutColliderStructuralVersion = structuralVersion;
+        BodiesWithoutColliderGate.LastRunVersion = columnVersion;
+        return bodiesRead;
+    }
+
+    // True when this pass builds the body that the collider belongs to.
+    bool BuildsBodyOf(ECS::EntityHandle colliderEntity, const GameEngine::Components::PhysicsColliderOwner* owner) const
+    {
+        return HoldsBody(SortedBodiesToBuild, ResolveBodyEntity(colliderEntity, owner));
+    }
+
+    // Gathers the sphere, box, capsule and plane colliders of the bodies to build, in that order.
+    void GatherSimpleColliders(ECS::World& world)
+    {
+        // Gather sphere colliders
+        {
+            auto q = world.Query<ECS::Read<GameEngine::Components::Transform>,
+                                 ECS::Read<GameEngine::Components::PhysicsCollider>,
+                                 ECS::Read<GameEngine::Components::SphereColliderShape>,
+                                 ECS::Optional<GameEngine::Components::PhysicsColliderOwner>>();
+            q.Each([this](ECS::EntityHandle e,
+                          const GameEngine::Components::Transform& local,
+                          const GameEngine::Components::PhysicsCollider& collider,
+                          const GameEngine::Components::SphereColliderShape& shape,
+                          const GameEngine::Components::PhysicsColliderOwner* owner) {
+                if (!BuildsBodyOf(e, owner))
+                    return;
+                AddCollider(GatheredColliders, e, owner, local, collider, Physics::SphereShapeDef{shape.radius});
+            });
+        }
+
+        // Gather box colliders
+        {
+            auto q = world.Query<ECS::Read<GameEngine::Components::Transform>,
+                                 ECS::Read<GameEngine::Components::PhysicsCollider>,
+                                 ECS::Read<GameEngine::Components::BoxColliderShape>,
+                                 ECS::Optional<GameEngine::Components::PhysicsColliderOwner>>();
+            q.Each([this](ECS::EntityHandle e,
+                          const GameEngine::Components::Transform& local,
+                          const GameEngine::Components::PhysicsCollider& collider,
+                          const GameEngine::Components::BoxColliderShape& shape,
+                          const GameEngine::Components::PhysicsColliderOwner* owner) {
+                if (!BuildsBodyOf(e, owner))
+                    return;
+                const Physics::Vector3 halfExtents(shape.halfExtentsX, shape.halfExtentsY, shape.halfExtentsZ);
+                AddCollider(GatheredColliders, e, owner, local, collider, Physics::BoxShapeDef{halfExtents});
+            });
+        }
+
+        // Gather capsule colliders
+        {
+            auto q = world.Query<ECS::Read<GameEngine::Components::Transform>,
+                                 ECS::Read<GameEngine::Components::PhysicsCollider>,
+                                 ECS::Read<GameEngine::Components::CapsuleColliderShape>,
+                                 ECS::Optional<GameEngine::Components::PhysicsColliderOwner>>();
+            q.Each([this](ECS::EntityHandle e,
+                          const GameEngine::Components::Transform& local,
+                          const GameEngine::Components::PhysicsCollider& collider,
+                          const GameEngine::Components::CapsuleColliderShape& shape,
+                          const GameEngine::Components::PhysicsColliderOwner* owner) {
+                if (!BuildsBodyOf(e, owner))
+                    return;
+                Physics::CapsuleAxis axis = Physics::CapsuleAxis::Y;
+                switch (shape.axis)
+                {
+                case 0:
+                    axis = Physics::CapsuleAxis::X;
+                    break;
+                case 2:
+                    axis = Physics::CapsuleAxis::Z;
+                    break;
+                case 1:
+                default:
+                    axis = Physics::CapsuleAxis::Y;
+                    break;
+                }
+                AddCollider(GatheredColliders, e, owner, local, collider,
+                            Physics::CapsuleShapeDef{shape.radius, shape.halfHeight, axis});
+            });
+        }
+
+        // Gather plane colliders
+        {
+            auto q = world.Query<ECS::Read<GameEngine::Components::Transform>,
+                                 ECS::Read<GameEngine::Components::PhysicsCollider>,
+                                 ECS::Read<GameEngine::Components::PlaneColliderShape>,
+                                 ECS::Optional<GameEngine::Components::PhysicsColliderOwner>>();
+            q.Each([this](ECS::EntityHandle e,
+                          const GameEngine::Components::Transform& local,
+                          const GameEngine::Components::PhysicsCollider& collider,
+                          const GameEngine::Components::PlaneColliderShape& shape,
+                          const GameEngine::Components::PhysicsColliderOwner* owner) {
+                if (!BuildsBodyOf(e, owner))
+                    return;
+                AddCollider(GatheredColliders, e, owner, local, collider,
+                            Physics::PlaneShapeDef{
+                                Physics::Vector3(shape.normalX, shape.normalY, shape.normalZ),
+                                shape.d,
+                                shape.halfExtent,
+                            });
+            });
+        }
+    }
+
+    // Gathers every collider of the bodies to build. A heightfield or a mesh follows the simple shapes of its body.
+    // The stable sort by body keeps the colliders of one body in gather order.
+    void GatherColliders(ECS::World& world)
+    {
+        GE_CPU_PROFILE_SCOPE("Physics.InitGatherColliders");
+        GatherSimpleColliders(world);
+        for (BuiltCollider& bc : HeightFieldColliders)
+            GatheredColliders.push_back(std::move(bc));
+        for (BuiltCollider& bc : MeshColliders)
+            GatheredColliders.push_back(std::move(bc));
+        std::ranges::stable_sort(GatheredColliders, {}, &BuiltCollider::Owner);
+    }
+
+    // Builds each body to build that has a collider. The write grant marks its chunk only, so the next pass reads it
+    // again and tries a body that the backend refused. Adds each kinematic body that its Transforms placed to
+    // `kinematicBodiesAtTransforms`.
+    void BuildBodies(ECS::World& world, Physics::PhysicsWorld& physicsWorld, bool isStepPass,
+                     std::vector<ECS::EntityHandle>& kinematicBodiesAtTransforms)
+    {
+        GE_CPU_PROFILE_SCOPE("Physics.InitBuildBodies");
+        for (const ECS::EntityHandle entity : BodiesToBuild)
+        {
+            const std::span<const BuiltCollider> colliders =
+                std::ranges::equal_range(GatheredColliders, entity, {}, &BuiltCollider::Owner);
+            if (colliders.empty())
+            {
+                BodiesWithoutCollider.push_back(entity);
+                continue;
+            }
+            const auto& worldTransform = *world.GetComponent<GameEngine::Components::WorldTransform>(entity);
+            auto& body = *world.GetComponentForWrite<GameEngine::Components::PhysicsBody>(entity);
+            const bool placedByTransforms =
+                IsPlacedByTransforms(world, physicsWorld, entity, worldTransform, body, isStepPass);
+            BuildBodyFromColliders(world, physicsWorld, colliders, entity, worldTransform, placedByTransforms, body);
+            if (!body.initialized)
+                continue;
+            const bool isKinematic = body.motionType == Physics::MotionType::Kinematic;
+            if (isKinematic && placedByTransforms)
+                kinematicBodiesAtTransforms.push_back(entity);
+            MarkKinematicBody(world, entity, isKinematic);
+        }
+        std::sort(BodiesWithoutCollider.begin(), BodiesWithoutCollider.end());
+    }
+
     uint64 WorldId = 0;
     uint64 PhysicsWorldGeneration = 0;
     uint64 WorldResetGeneration = 0;
@@ -683,9 +980,11 @@ struct PhysicsInitSystem::WorldScratch
     HeightFieldBuildJobs HeightFieldBuilds;
     FlatMap<ECS::EntityHandle, BuiltHeightField> LandedHeightFields;
     FlatMap<ECS::EntityHandle, ActiveHeightFieldBuild> ActiveHeightFields;
-    // The simple-shape colliders gathered this frame, grouped into ByBody once every gather has run.
+    // The bodies this pass builds, in query order, and the same bodies sorted for the collider gathers.
+    std::vector<ECS::EntityHandle> BodiesToBuild;
+    std::vector<ECS::EntityHandle> SortedBodiesToBuild;
+    // The colliders of the bodies this pass builds, sorted by body once every gather has run.
     std::vector<BuiltCollider> GatheredColliders;
-    CollidersByBody ByBody;
     // Heightfield colliders gathered this frame. They follow the simple shapes in their
     // body's list, so they wait here until the simple gathers have run.
     std::vector<BuiltCollider> HeightFieldColliders;
@@ -697,49 +996,85 @@ struct PhysicsInitSystem::WorldScratch
     FlatSet<ECS::EntityHandle> RebuildBodies;
     // The heightfields rebuilt this frame with their footprints, settled once the bodies exist again.
     std::vector<RebuildWake> RebuildWakes;
-    ECS::Query<ECS::Read<GameEngine::Components::WorldTransform>, ECS::Write<GameEngine::Components::PhysicsBody>> Bodies;
-    // Bodies the last build pass found no collider for, sorted by id, with the structural version
-    // and the column write gate at the start of that frame. A body the backend refused is not
-    // here: a WorldTransform or PhysicsBody edit can fix it, so it is retried every frame.
+    // One collider row of each chunk whose shape one gather changed; each gather stamps its own list.
+    std::vector<ECS::EntityHandle> ShapeChunks;
+    // Every body with a pose. A body becomes unbuilt only by a write to its PhysicsBody (a new row, an edit, a release,
+    // a build that the backend refused), so the gate shows every unbuilt body that BodiesWithoutCollider does not hold.
+    ECS::Query<ECS::Read<GameEngine::Components::WorldTransform>, ECS::Read<GameEngine::Components::PhysicsBody>> Bodies;
+    ECS::ChangeGate ChangedBodiesGate;
+    // Bodies that no pass has found a collider for, sorted by id, with the structural version
+    // and the column write gate at the start of the last pass. A body the backend refused is not
+    // here: a WorldTransform or shape edit can fix it, so it is retried every frame.
     std::vector<ECS::EntityHandle> BodiesWithoutCollider;
     std::size_t BodiesWithoutColliderStructuralVersion = 0;
     ECS::ChangeGate BodiesWithoutColliderGate;
+    // The physics world's body count at the end of the last update.
+    uint32 BodyCountAfterUpdate = 0;
+    // The structural version at the last release in a step; no version before the first one.
+    std::size_t ReleasedStructuralVersion = std::numeric_limits<std::size_t>::max();
     ColliderOwnerQuery ColliderOwners;
 };
 
 PhysicsInitSystem::PhysicsInitSystem() = default;
 PhysicsInitSystem::~PhysicsInitSystem() = default;
 
+// Empties the events of the last frame, so a frame with no step gives a Frame reader no old event. The events of the
+// last step stay for the next step. It writes only a buffer that holds events.
+static void ClearFrameEvents(ECS::World& world)
+{
+    using GameEngine::Components::PhysicsContactEventsBuffer;
+    using GameEngine::Components::PhysicsTriggerEventsBuffer;
+
+    world.Query<ECS::Read<PhysicsContactEventsBuffer>, ECS::Read<PhysicsTriggerEventsBuffer>>().Each(
+        [&world](ECS::EntityHandle entity, const PhysicsContactEventsBuffer& contacts,
+                 const PhysicsTriggerEventsBuffer& triggers)
+        {
+            if (contacts.count != 0u)
+                world.GetComponentForWrite<PhysicsContactEventsBuffer>(entity)->ClearFrame();
+            if (triggers.count != 0u)
+                world.GetComponentForWrite<PhysicsTriggerEventsBuffer>(entity)->ClearFrame();
+        });
+}
+
 void PhysicsInitSystem::ReleaseDisabledBodies(ECS::World& world)
 {
+    const uint64 worldId = world.GetWorldId();
+    const uint64 swapGeneration = world.GetLifecycleSwapGeneration();
     // A missed window (the system was paused while the engine kept swapping)
-    // lost its transitions: sweep every body that is off and still holds a backend body.
-    if (m_SwapGuard.ConsumeAndCheckMissed(world.GetWorldId(), world.GetLifecycleSwapGeneration()))
+    // lost its transitions: sweep every body and character that is off and still holds backend state.
+    if (m_SwapGuard.ConsumeAndCheckMissed(worldId, swapGeneration))
     {
-        auto q = world.Query<ECS::Write<GameEngine::Components::PhysicsBody>,
-                             ECS::Optional<ECS::Disabled>,
-                             ECS::Optional<ECS::DisabledInHierarchy>,
-                             ECS::Optional<ECS::ComponentDisabled<GameEngine::Components::PhysicsBody>>>();
-        q.IncludeDisabled();
-        q.Each([](GameEngine::Components::PhysicsBody& body, const ECS::Disabled* disabled,
-                  const ECS::DisabledInHierarchy* inactive,
-                  const ECS::ComponentDisabled<GameEngine::Components::PhysicsBody>* bodyOff) {
-            if (HoldsBackendObjects(body) && (disabled || inactive || bodyOff))
-                ReleasePhysicsBody(body);
-        });
+        ReleaseAllThatIsOff(world);
         return;
     }
 
     for (ECS::EntityHandle e : world.GetDisabled<GameEngine::Components::PhysicsBody>())
     {
-        if (auto* body = world.GetComponentForWrite<GameEngine::Components::PhysicsBody>(e);
-            body && HoldsBackendObjects(*body))
-            ReleasePhysicsBody(*body);
+        if (const auto* body = world.GetComponent<GameEngine::Components::PhysicsBody>(e))
+            ReleaseBodyThatIsOff(world, e, *body);
+    }
+
+    for (ECS::EntityHandle e : world.GetDisabled<GameEngine::Components::CharacterController>())
+    {
+        if (const auto* cc = world.GetComponent<GameEngine::Components::CharacterController>(e))
+            ReleaseCharacterThatIsOff(world, e, *cc);
     }
 }
 
 void PhysicsInitSystem::Update(ECS::World& world, float32 /*deltaTime*/)
 {
+    InitializeBodies(world, /*isStepPass=*/false);
+}
+
+std::span<const ECS::EntityHandle> PhysicsInitSystem::InitializePendingStepBodies(ECS::World& world)
+{
+    InitializeBodies(world, /*isStepPass=*/true);
+    return m_KinematicBodiesAtTransforms;
+}
+
+void PhysicsInitSystem::InitializeBodies(ECS::World& world, bool isStepPass)
+{
+    m_KinematicBodiesAtTransforms.clear();
     auto* pw = PhysicsWorldService::TryGet();
     if (!pw)
     {
@@ -747,7 +1082,15 @@ void PhysicsInitSystem::Update(ECS::World& world, float32 /*deltaTime*/)
         return;
     }
 
-    ReleaseDisabledBodies(world);
+    // The events of the frame, the lifecycle window and the frame's characters belong to the frame: a step keeps the
+    // events of the steps before it, and above the step rate, several windows pass between two steps.
+    if (!isStepPass)
+    {
+        GE_CPU_PROFILE_SCOPE("Physics.InitFrameStart");
+        ClearFrameEvents(world);
+        ReleaseDisabledBodies(world);
+        SyncCharacterControllers(world, *pw, /*recreateExistingOnly=*/true);
+    }
 
     const uint64 physicsWorldGeneration = PhysicsWorldService::GetWorldGeneration();
     const uint64 worldResetGeneration = world.GetLifecycleResetGeneration();
@@ -758,203 +1101,96 @@ void PhysicsInitSystem::Update(ECS::World& world, float32 /*deltaTime*/)
     auto& heightFieldBuilds = m_Scratch->HeightFieldBuilds;
     auto& landedHeightFields = m_Scratch->LandedHeightFields;
     auto& activeHeightFields = m_Scratch->ActiveHeightFields;
-    auto& gathered = m_Scratch->GatheredColliders;
-    auto& byBody = m_Scratch->ByBody;
-    auto& heightFieldColliders = m_Scratch->HeightFieldColliders;
-    auto& meshColliders = m_Scratch->MeshColliders;
-    auto& rebuildBodies = m_Scratch->RebuildBodies;
     auto& rebuildWakes = m_Scratch->RebuildWakes;
-    auto& bodiesWithoutCollider = m_Scratch->BodiesWithoutCollider;
 
     // Entry samples (ChangeGate contract): a write or structural change made while this frame
     // runs is seen by the next one.
     const std::size_t structuralVersion = world.GetStructuralChangeVersion();
     const uint64 columnVersion = world.GetGlobalSystemVersion();
 
-    // Take every heightfield build that ended since the last update (with or without a result).
-    landedHeightFields.Clear();
-    if (heightFieldBuilds.TakeFinished([&landedHeightFields](const ECS::EntityHandle& entity,
-                                                             BuiltHeightField&& built) {
-            landedHeightFields.InsertOrAssign(entity, std::move(built));
-        }) > 0)
+    // What a step turned off leaves the physics world before the next solve, so the number of steps in a frame does not
+    // decide how long it collides. Each switch changes the structural version, so a world at rest pays one compare.
+    if (isStepPass && std::exchange(m_Scratch->ReleasedStructuralVersion, structuralVersion) != structuralVersion)
     {
+        GE_CPU_PROFILE_SCOPE("Physics.InitReleaseOff");
+        ReleaseAllThatIsOff(world);
+    }
+
+    // Frame updates own async heightfield builds so step-pass body creation never duplicates pool jobs.
+    if (!isStepPass)
+    {
+        GE_CPU_PROFILE_SCOPE("Physics.InitHeightFields");
+        // Take every heightfield build that ended since the last update (with or without a result).
+        landedHeightFields.Clear();
+        if (heightFieldBuilds.TakeFinished([&landedHeightFields](const ECS::EntityHandle& entity,
+                                                                 BuiltHeightField&& built) {
+                landedHeightFields.InsertOrAssign(entity, std::move(built));
+            }) > 0)
+        {
+            activeHeightFields.EraseIf([&heightFieldBuilds](const ECS::EntityHandle& entity,
+                                                            const ActiveHeightFieldBuild&) {
+                return !heightFieldBuilds.IsBusy(entity);
+            });
+        }
+
+        // Gather heightfield colliders (terrain); a collider built at the provider's version is skipped.
+        // Small dirty regions update in place; larger or new shapes build on the job pool.
+        if (const HeightFieldDataProvider provider = GetHeightFieldDataProvider())
+        {
+            WorldScratch& scratch = *m_Scratch;
+            JobSystem::WorkStealingThreadPool* pool = world.GetJobSystem();
+            auto heightFieldQuery = world.Query<ECS::Read<GameEngine::Components::Transform>,
+                                                ECS::Read<GameEngine::Components::WorldTransform>,
+                                                ECS::Read<GameEngine::Components::PhysicsCollider>,
+                                                ECS::Read<GameEngine::Components::HeightFieldColliderShape>,
+                                                ECS::Read<GameEngine::Components::PhysicsBody>,
+                                                ECS::Optional<GameEngine::Components::PhysicsColliderOwner>>();
+            scratch.ShapeChunks.clear();
+            // Disabled colliders, shapes or bodies are skipped so re-enabling rebuilds from current data.
+            heightFieldQuery.BatchEach([&scratch, pw, pool, provider](
+                                           const ECS::EntityHandle* entities,
+                                           const GameEngine::Components::Transform* locals,
+                                           const GameEngine::Components::WorldTransform* worldTransforms,
+                                           const GameEngine::Components::PhysicsCollider* colliders,
+                                           const GameEngine::Components::HeightFieldColliderShape* shapes,
+                                           const GameEngine::Components::PhysicsBody* bodies,
+                                           const GameEngine::Components::PhysicsColliderOwner* owners,
+                                           std::size_t count) {
+                // Any row of a chunk stands for the chunk in the batch stamp.
+                if (scratch.GatherHeightFieldChunk(*pw, pool, provider, entities, locals, worldTransforms, colliders,
+                                                   shapes, bodies, owners, count))
+                    scratch.ShapeChunks.push_back(entities[0]);
+            });
+            world.StampComponentWriteBatch(scratch.ShapeChunks.data(), scratch.ShapeChunks.size(),
+                                           ECS::GetComponentTypeId<GameEngine::Components::HeightFieldColliderShape>());
+        }
+
+        // Abort any active build whose collider was not visited this update, then start waiting requests.
+        landedHeightFields.Clear();
         activeHeightFields.EraseIf([&heightFieldBuilds](const ECS::EntityHandle& entity,
-                                                        const ActiveHeightFieldBuild&) {
-            return !heightFieldBuilds.IsBusy(entity);
+                                                        ActiveHeightFieldBuild& active) {
+            if (std::exchange(active.Visited, false))
+                return false;
+            heightFieldBuilds.Abort(entity);
+            return true;
         });
+        heightFieldBuilds.StartWaitingRequests();
     }
 
-    // Gather heightfield colliders (terrain); a collider built at the provider's version is skipped.
-    // Small dirty regions update in place; larger or new shapes build on the job pool.
-    if (const HeightFieldDataProvider provider = GetHeightFieldDataProvider())
+    m_Scratch->GatherMeshColliders(world, *pw);
+
+    const uint32 bodiesChecked = m_Scratch->FindBodiesToBuild(*pw, structuralVersion, columnVersion);
+    if (!m_Scratch->BodiesToBuild.empty())
     {
-        WorldScratch& scratch = *m_Scratch;
-        JobSystem::WorkStealingThreadPool* pool = world.GetJobSystem();
-        auto heightFieldQuery = world.Query<ECS::Read<GameEngine::Components::Transform>,
-                                            ECS::Read<GameEngine::Components::WorldTransform>,
-                                            ECS::Read<GameEngine::Components::PhysicsCollider>,
-                                            ECS::Write<GameEngine::Components::HeightFieldColliderShape>,
-                                            ECS::Read<GameEngine::Components::PhysicsBody>,
-                                            ECS::Optional<GameEngine::Components::PhysicsColliderOwner>>();
-        // Disabled colliders, shapes or bodies are skipped so re-enabling rebuilds from current data.
-        heightFieldQuery.Each([&scratch, pw, pool, provider](ECS::EntityHandle entity,
-                                                             const GameEngine::Components::Transform& local,
-                                                             const GameEngine::Components::WorldTransform& worldTransform,
-                                                             const GameEngine::Components::PhysicsCollider& collider,
-                                                             GameEngine::Components::HeightFieldColliderShape& shape,
-                                                             const GameEngine::Components::PhysicsBody& body,
-                                                             const GameEngine::Components::PhysicsColliderOwner* owner) {
-            scratch.GatherHeightFieldCollider(*pw, pool, provider, entity, local, worldTransform, collider, shape,
-                                              body, owner);
-        });
-    }
-
-    // Abort any active build whose collider was not visited this update, then start waiting requests.
-    landedHeightFields.Clear();
-    activeHeightFields.EraseIf([&heightFieldBuilds](const ECS::EntityHandle& entity,
-                                                    ActiveHeightFieldBuild& active) {
-        if (std::exchange(active.Visited, false))
-            return false;
-        heightFieldBuilds.Abort(entity);
-        return true;
-    });
-    heightFieldBuilds.StartWaitingRequests();
-
-    // Gather triangle mesh colliders. The mesh collider entity is its own body.
-    world.Query<ECS::Read<GameEngine::Components::Transform>, ECS::Read<GameEngine::Components::PhysicsCollider>,
-                ECS::Write<GameEngine::Components::MeshColliderShape>, ECS::Read<GameEngine::Components::PhysicsBody>>()
-        .Each([pw, &meshColliders, &rebuildBodies](ECS::EntityHandle e, const GameEngine::Components::Transform& local,
-                                                   const GameEngine::Components::PhysicsCollider& collider,
-                                                   GameEngine::Components::MeshColliderShape& shape,
-                                                   const GameEngine::Components::PhysicsBody& body) {
-            if (GatherMeshCollider(*pw, e, local, collider, shape, body, meshColliders))
-                rebuildBodies.Insert(e);
-        });
-
-    // Only a body that is not built, or one a heightfield or mesh edit rebuilds, takes colliders from
-    // the gathers below; with neither, the frame has nothing to build. A body the last build
-    // pass found no collider for is not counted while no collider can have reached it.
-    bool anyBodyToBuild = !heightFieldColliders.empty() || !meshColliders.empty() || !rebuildBodies.Empty();
-    if (!anyBodyToBuild)
-    {
-        const bool skipWithoutCollider = m_Scratch->CollidersUnchangedForBodiesWithoutCollider(structuralVersion);
-        m_Scratch->Bodies.Each([&anyBodyToBuild, pw, skipWithoutCollider, &bodiesWithoutCollider](
-                                   ECS::EntityHandle e, const GameEngine::Components::WorldTransform&,
-                                   const GameEngine::Components::PhysicsBody& body) {
-            anyBodyToBuild = anyBodyToBuild ||
-                (!IsBodyBuilt(*pw, body) &&
-                 !(skipWithoutCollider &&
-                   std::binary_search(bodiesWithoutCollider.begin(), bodiesWithoutCollider.end(), e)));
-        });
-    }
-    if (!anyBodyToBuild)
-        return;
-
-    // Gather sphere colliders
-    {
-        auto q = world.Query<ECS::Read<GameEngine::Components::Transform>,
-                             ECS::Read<GameEngine::Components::PhysicsCollider>,
-                             ECS::Read<GameEngine::Components::SphereColliderShape>,
-                             ECS::Optional<GameEngine::Components::PhysicsColliderOwner>>();
-        q.Each([&gathered](ECS::EntityHandle e,
-                         const GameEngine::Components::Transform& local,
-                         const GameEngine::Components::PhysicsCollider& collider,
-                         const GameEngine::Components::SphereColliderShape& shape,
-                         const GameEngine::Components::PhysicsColliderOwner* owner) {
-            AddCollider(gathered, e, owner, local, collider, Physics::SphereShapeDef{shape.radius});
-        });
-    }
-
-    // Gather box colliders
-    {
-        auto q = world.Query<ECS::Read<GameEngine::Components::Transform>,
-                             ECS::Read<GameEngine::Components::PhysicsCollider>,
-                             ECS::Read<GameEngine::Components::BoxColliderShape>,
-                             ECS::Optional<GameEngine::Components::PhysicsColliderOwner>>();
-        q.Each([&gathered](ECS::EntityHandle e,
-                         const GameEngine::Components::Transform& local,
-                         const GameEngine::Components::PhysicsCollider& collider,
-                         const GameEngine::Components::BoxColliderShape& shape,
-                         const GameEngine::Components::PhysicsColliderOwner* owner) {
-            const Physics::Vector3 halfExtents(shape.halfExtentsX, shape.halfExtentsY, shape.halfExtentsZ);
-            AddCollider(gathered, e, owner, local, collider, Physics::BoxShapeDef{halfExtents});
-        });
-    }
-
-    // Gather capsule colliders
-    {
-        auto q = world.Query<ECS::Read<GameEngine::Components::Transform>,
-                             ECS::Read<GameEngine::Components::PhysicsCollider>,
-                             ECS::Read<GameEngine::Components::CapsuleColliderShape>,
-                             ECS::Optional<GameEngine::Components::PhysicsColliderOwner>>();
-        q.Each([&gathered](ECS::EntityHandle e,
-                         const GameEngine::Components::Transform& local,
-                         const GameEngine::Components::PhysicsCollider& collider,
-                         const GameEngine::Components::CapsuleColliderShape& shape,
-                         const GameEngine::Components::PhysicsColliderOwner* owner) {
-            Physics::CapsuleAxis axis = Physics::CapsuleAxis::Y;
-            switch (shape.axis)
-            {
-            case 0:
-                axis = Physics::CapsuleAxis::X;
-                break;
-            case 2:
-                axis = Physics::CapsuleAxis::Z;
-                break;
-            case 1:
-            default:
-                axis = Physics::CapsuleAxis::Y;
-                break;
-            }
-            AddCollider(gathered, e, owner, local, collider,
-                        Physics::CapsuleShapeDef{shape.radius, shape.halfHeight, axis});
-        });
-    }
-
-    // Gather plane colliders
-    {
-        auto q = world.Query<ECS::Read<GameEngine::Components::Transform>,
-                             ECS::Read<GameEngine::Components::PhysicsCollider>,
-                             ECS::Read<GameEngine::Components::PlaneColliderShape>,
-                             ECS::Optional<GameEngine::Components::PhysicsColliderOwner>>();
-        q.Each([&gathered](ECS::EntityHandle e,
-                         const GameEngine::Components::Transform& local,
-                         const GameEngine::Components::PhysicsCollider& collider,
-                         const GameEngine::Components::PlaneColliderShape& shape,
-                         const GameEngine::Components::PhysicsColliderOwner* owner) {
-            AddCollider(gathered, e, owner, local, collider,
-                        Physics::PlaneShapeDef{
-                            Physics::Vector3(shape.normalX, shape.normalY, shape.normalZ),
-                            shape.d,
-                            shape.halfExtent,
-                        });
-        });
-    }
-
-    for (BuiltCollider& bc : heightFieldColliders)
-        gathered.push_back(std::move(bc));
-    for (BuiltCollider& bc : meshColliders)
-        gathered.push_back(std::move(bc));
-    GroupCollidersByBody(gathered, byBody);
-
-    // Build bodies from gathered colliders.
-    {
-        // A disabled body is not visited: ReleaseDisabledBodies tore its backend
-        // body down, and re-enabling it brings it back here like any new one.
-        std::vector<BuiltBody> builtBodies;
-        m_Scratch->Bodies.Each([pw, &byBody, &rebuildBodies, &builtBodies](
-                                   ECS::EntityHandle entity,
-                                   const GameEngine::Components::WorldTransform& worldTransform,
-                                   GameEngine::Components::PhysicsBody& body) {
-            BuildBodyFromColliders(*pw, byBody, rebuildBodies, entity, worldTransform, body, builtBodies);
-        });
-        MarkKinematicBodies(world, builtBodies);
+        m_Scratch->GatherColliders(world);
+        m_Scratch->BuildBodies(world, *pw, isStepPass, m_KinematicBodiesAtTransforms);
     }
 
     // Settle the dynamic bodies over every heightfield footprint that was rebuilt this frame (the
     // bodies now exist again, so the wake sticks): a body the new surface buried moves on top of it.
     for (const RebuildWake& wake : rebuildWakes)
     {
+        GE_CPU_PROFILE_SCOPE("Physics.InitSettleBodies");
         const auto* wt = world.GetComponent<GameEngine::Components::WorldTransform>(wake.Collider);
         const auto* shape = world.GetComponent<GameEngine::Components::HeightFieldColliderShape>(wake.Collider);
         if (wt && shape)
@@ -963,21 +1199,12 @@ void PhysicsInitSystem::Update(ECS::World& world, float32 /*deltaTime*/)
             pw->ActivateBodiesInAABB(wake.Box);
     }
 
-    bodiesWithoutCollider.clear();
-    m_Scratch->Bodies.Each([pw, &byBody, &bodiesWithoutCollider](ECS::EntityHandle e,
-                                                             const GameEngine::Components::WorldTransform&,
-                                                             const GameEngine::Components::PhysicsBody& body) {
-        if (!IsBodyBuilt(*pw, body) && !byBody.Contains(e))
-            bodiesWithoutCollider.push_back(e);
-    });
-    std::sort(bodiesWithoutCollider.begin(), bodiesWithoutCollider.end());
-    m_Scratch->BodiesWithoutColliderStructuralVersion = structuralVersion;
-    m_Scratch->BodiesWithoutColliderGate.LastRunVersion = columnVersion;
-
-    byBody.Clear();
-    heightFieldColliders.clear();
-    meshColliders.clear();
-    rebuildBodies.Clear();
+    m_Scratch->BodyCountAfterUpdate = pw->GetBodyCount();
+    ReportInitReads(bodiesChecked, static_cast<uint32>(m_Scratch->GatheredColliders.size()), isStepPass);
+    m_Scratch->GatheredColliders.clear();
+    m_Scratch->HeightFieldColliders.clear();
+    m_Scratch->MeshColliders.clear();
+    m_Scratch->RebuildBodies.Clear();
     rebuildWakes.clear();
 }
 

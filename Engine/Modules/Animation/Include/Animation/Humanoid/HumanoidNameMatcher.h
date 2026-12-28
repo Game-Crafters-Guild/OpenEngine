@@ -77,6 +77,18 @@ class HumanoidNameMatcher
     // Return true if HumanBone is a "required" body bone (Hips, Spine, Head,
     // arms, legs). Required bones drive the auto-import coverage gate.
     static bool IsRequiredBone(HumanBone bone);
+
+    /// The side of the body that a bone name states.
+    enum class NameSide : uint8
+    {
+        None, ///< The name states no side, or both sides.
+        Left,
+        Right,
+    };
+
+    /// The side that `boneName` states, read as Match reads it: a side token "l", "left", "r" or "right" in any case,
+    /// set apart by a separator or a case change ("hand_R", "LeftHand", "HandL").
+    static NameSide SideOf(std::string_view boneName);
 };
 
 } // namespace Animation

@@ -1735,16 +1735,18 @@ TEST_F(CBTPlanarDemandGate, TheCenterOfTheEditorTerrainRestsWithNoPoolPressure)
 }
 
 // The same pose in the 3.43:1 view: the tail occupancy stays in a band whose floor holds the mirrored field
-// behind the eye (with the mirror off, the tail falls to 0.58). The band tolerates the period-2 cycle of #6715.
+// behind the eye (with the mirror off, the tail falls to 0.58). The tree rests: its contention reads a latch that
+// bisects its bracket at rest and keeps the finer tree where the response steps at 0.90 of the pool.
 TEST_F(CBTPlanarDemandGate, TheCenterInThe343To1ViewKeepsTheMirroredFieldInsideTheOccupancyBand)
 {
-    constexpr double kWideTailMinOcc = 0.85; // measured 0.87 to 0.94 of the pool
+    constexpr double kWideTailMinOcc = 0.85;
     constexpr double kWideTailMaxOcc = 0.95;
     const EditorPose pose{0.0f, 0.0f, 90.0f, -10.0f};
     // The band holds the field that the behind-eye release frees, so the release is off here.
     const Census wide = ConvergeAtEditorPose(pose, kEditorWideView, BehindEyeRelease::AlwaysKeep);
     EXPECT_GE(static_cast<double>(wide.TailLiveMin) / kDefaultBisectorPoolSize, kWideTailMinOcc);
     EXPECT_LE(static_cast<double>(wide.TailLiveMax) / kDefaultBisectorPoolSize, kWideTailMaxOcc);
+    EXPECT_EQ(wide.TailLiveMin, wide.TailLiveMax) << "the tree does not rest";
 }
 
 TEST_F(CBTPlanarDemandGate, OverDemandingPlanarPoseConvergesUnderThePoolPressureScale)

@@ -147,6 +147,11 @@ struct AnimationWindowSettings {
 
 private:
     AnimationWindowSettings() { Load(); }
+
+    EventSubscription m_PreferencesRepaired = Editor::SubscribePreferencesRepaired([this] {
+        Load();
+        NotifyChanged();
+    });
 };
 
 } // namespace GameEngine

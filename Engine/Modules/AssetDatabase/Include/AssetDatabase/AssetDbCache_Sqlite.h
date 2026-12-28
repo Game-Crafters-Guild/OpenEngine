@@ -50,6 +50,7 @@ class AssetDbCache_Sqlite final : public IAssetDbCache
     bool UpsertAssetBatch(const std::vector<AssetUpsertBatchEntry>& entries, std::string* outError = nullptr) override;
     bool MirrorJournalRecord(const AssetRecord& record, std::string* outError = nullptr) override;
     bool RemoveAsset(const GUID& guid, std::string* outError = nullptr) override;
+    bool RemoveRedirectedAsset(const GUID& guid, const GUID& successor, std::string* outError = nullptr) override;
     bool TryGetAsset(const GUID& guid, AssetRecord& outRecord) const override;
     std::optional<GUID> LookupGuidByPath(const std::string& canonicalPath) const override;
     // The ghost-set query EnumerateMissingAssets runs. Exported so the
@@ -66,6 +67,8 @@ class AssetDbCache_Sqlite final : public IAssetDbCache
                          int64_t missingSinceSession,
                          std::string* outError = nullptr) override;
     std::vector<GhostRow> EnumerateGhostRows() const override;
+    std::vector<UnpairedFile> EnumerateUnpairedFiles() const override;
+    bool MarkFilesPaired(const std::vector<UnpairedFile>& files, std::string* outError = nullptr) override;
     int64_t GetSessionCounter() const override { return m_SessionCounter; }
 
     // Fingerprints (derived): used for startup reconciliation and fast change detection.
@@ -191,6 +194,7 @@ class AssetDbCache_Sqlite final : public IAssetDbCache
   private:
     bool Exec(const char* sql, std::string* outError) const;
     static std::string SqliteError(sqlite3* db);
+    bool RemoveAssetRows(const GUID& guid, const GUID* successor, std::string* outError);
 
     // Lazily prepare `sql` into `slot` (once per connection) and return it
     // reset + cleared for a fresh bind. Caller must hold m_Mutex. Returns
@@ -205,6 +209,8 @@ class AssetDbCache_Sqlite final : public IAssetDbCache
     bool StepUpdateFingerprintLocked(const GUID& guid, int64_t mtime, int64_t size,
                                      const std::string& contentHash, const std::string& fileId,
                                      std::string* outError);
+    // `session` 0 removes the mark.
+    bool StepSetUnpairedSinceLocked(const GUID& guid, int64_t session, std::string* outError);
 
     // True when `table` already declares `column`. Additive schema changes go
     // through this instead of a version bump: bumping drops every table, and
@@ -232,6 +238,7 @@ class AssetDbCache_Sqlite final : public IAssetDbCache
     mutable sqlite3_stmt* m_StmtLookupGuidByPath = nullptr;
     mutable sqlite3_stmt* m_StmtSetKeyValue = nullptr;
     mutable sqlite3_stmt* m_StmtTryGetFingerprint = nullptr;
+    mutable sqlite3_stmt* m_StmtSetUnpairedSince = nullptr;
 };
 
 } // namespace GameEngine::AssetDatabase

@@ -143,7 +143,7 @@ bool SetsNonDefaultValue(const MaterialPropertyMap& properties, const ShaderProp
 
 bool IsSurfaceDeclaration(const ShaderProperty& property)
 {
-    return property.Origin != ShaderPropertyOrigin::Adapter;
+    return property.Origin == ShaderPropertyOrigin::Surface;
 }
 
 // These keys switch transmission on (DeriveBaseVariantKey reads a bool only), so they are never unknown keys.

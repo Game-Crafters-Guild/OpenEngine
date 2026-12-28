@@ -110,7 +110,7 @@ TEST_F(MarkupSceneSchemaTest, AMarkupAndItsNotesRoundTripWithLineBreaksQuotesAnd
 
     ECS::World original;
     const ECS::EntityHandle lake = original.CreateEntity();
-    original.AddComponentImmediate(lake, Components::SceneEntityTag{"lake"});
+    original.AddComponentImmediate(lake, Components::MakeSceneEntityTag("lake"));
     Markup markup{};
     markup.Status = Components::kMarkupStatusProposed;
     markup.Color[0] = 0.25f;
@@ -255,7 +255,7 @@ TEST_F(MarkupSceneSchemaTest, AnEntrysStatusNameIsEscaped)
 
     ECS::World original;
     const ECS::EntityHandle lake = original.CreateEntity();
-    original.AddComponentImmediate(lake, Components::SceneEntityTag{"lake"});
+    original.AddComponentImmediate(lake, Components::MakeSceneEntityTag("lake"));
     original.AddComponentImmediate(lake, Markup{});
     ASSERT_TRUE(service.SetStatus(original, lake, waiting, MarkupAuthor::User, 7));
     ASSERT_TRUE(Scene::WriteSceneFile(original, PathOf("Waiting.scene")));
@@ -358,7 +358,7 @@ TEST_F(MarkupSceneSchemaTest, TheRevisionSurvivesAReopen)
     MarkupService& service = MarkupService::Get();
     ECS::World original;
     const ECS::EntityHandle lake = original.CreateEntity();
-    original.AddComponentImmediate(lake, Components::SceneEntityTag{"lake"});
+    original.AddComponentImmediate(lake, Components::MakeSceneEntityTag("lake"));
     original.AddComponentImmediate(lake, Markup{});
     for (int edit = 0; edit < 5; ++edit)
         ASSERT_TRUE(service.Touch(original, lake, MarkupAuthor::User, 10 + edit));
@@ -458,7 +458,7 @@ TEST_F(MarkupSceneSchemaTest, AnEditEntryRoundTripsItsChanges)
     MarkupService& service = MarkupService::Get();
     ECS::World original;
     const ECS::EntityHandle docks = original.CreateEntity();
-    original.AddComponentImmediate(docks, Components::SceneEntityTag{"docks"});
+    original.AddComponentImmediate(docks, Components::MakeSceneEntityTag("docks"));
     Markup colored{};
     colored.Color[0] = 242.0f / 255.0f;
     colored.Color[1] = 140.0f / 255.0f;
@@ -486,7 +486,7 @@ TEST_F(MarkupSceneSchemaTest, AnEditEntryRoundTripsItsChanges)
     // A rename keeps the name it gave in the entry's status field, escaped, and reads it back.
     ECS::World renamed;
     const ECS::EntityHandle quay = renamed.CreateEntity();
-    renamed.AddComponentImmediate(quay, Components::SceneEntityTag{"quay"});
+    renamed.AddComponentImmediate(quay, Components::MakeSceneEntityTag("quay"));
     renamed.AddComponentImmediate(quay, Markup{});
     Components::Name name{};
     std::strncpy(name.value, "Quay \"east\" | west", sizeof(name.value) - 1);
@@ -531,9 +531,7 @@ namespace
 ECS::EntityHandle AddTaggedMarkup(ECS::World& world, const char* tag, std::initializer_list<Mathematics::Vector3> knots)
 {
     const ECS::EntityHandle entity = world.CreateEntity();
-    Components::SceneEntityTag entityTag{};
-    std::strncpy(entityTag.value, tag, sizeof(entityTag.value) - 1);
-    world.AddComponentImmediate(entity, entityTag);
+    world.AddComponentImmediate(entity, Components::MakeSceneEntityTag(tag));
     world.AddComponentImmediate(entity, Markup{});
     if (knots.size() == 0)
     {
@@ -687,9 +685,7 @@ TEST_F(MarkupRegionSceneSchemaTest, APathRoundTripsAsAMarkupOnAnOpenSpline)
 {
     ECS::World original;
     const ECS::EntityHandle road = original.CreateEntity();
-    Components::SceneEntityTag entityTag{};
-    std::strncpy(entityTag.value, "road", sizeof(entityTag.value) - 1);
-    original.AddComponentImmediate(road, entityTag);
+    original.AddComponentImmediate(road, Components::MakeSceneEntityTag("road"));
     original.AddComponentImmediate(road, Markup{});
     MarkupService::Get().EnsureNotes(original, road).Description = "The way to the guards' base";
     SplineECS::SplineService& splines = SplineECS::SplineService::Get();

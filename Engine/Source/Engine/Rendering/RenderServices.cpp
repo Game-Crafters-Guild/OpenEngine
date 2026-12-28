@@ -12,13 +12,13 @@
 #include "Engine/Rendering/SceneAccelerationStructureService.h"
 #include "Engine/Rendering/SceneColorGrab.h"
 #include "Engine/Rendering/ScreenSpaceShadows/ScreenSpaceShadowPasses.h"
+#include "Types/PathUtils.h"
 
 #include "Core/DebugMetrics.h"
 #include "Engine/Rendering/Material.h"
 #include "Engine/Rendering/MaterialBinder.h"
 #include "Engine/Rendering/MaterialCompiler.h"
 #include "Engine/Rendering/ShaderGraphMaterial.h"
-#include "Engine/Rendering/MeshPoolGroupPlan.h"
 #include "Engine/Rendering/MeshReprovisionSource.h"
 #include "Engine/Rendering/ModelRenderSetup.h"
 #include "Rendering/Core/ReverseZ.h"
@@ -33,6 +33,7 @@
 #include "Assets/ModelAsset.h"
 #include "Assets/Packages/PackageResolver.h"
 #include "Assets/TextureAsset.h"
+#include "Engine/Rendering/DepthDrawPlanCache.h"
 #include "Engine/Rendering/DepthDrawRecorder.h"
 #include "Engine/Rendering/HlodRuntime.h"
 #include "Core/Application.h"
@@ -101,24 +102,11 @@ namespace Engine::Renderer
 {
 using namespace ::GameEngine::Rendering;
 
-
-
-namespace
-{
-// The pool the extraction systems that submit world draws run on. Null in a
-// host without an initialized engine (standalone render tests), which submits
-// from one thread.
-const JobSystem::WorkStealingThreadPool* EngineJobSystemOrNull()
-{
-    auto& engine = GameEngine::EngineCore::GetInstance();
-    return engine.IsInitialized() ? &engine.GetJobSystem() : nullptr;
-}
-} // namespace
-
 RenderServices::RenderServices()
     : m_DepthUnderDraw(std::make_unique<DepthUnderDrawTracker>()),
+      m_DepthDrawPlans(std::make_unique<DepthDrawPlanCache>()),
       m_HlodRuntime(std::make_unique<Hlod::HlodRuntime>()),
-      m_WorldDrawBuilder(EngineJobSystemOrNull())
+      m_WorldDrawBuilder(GameEngine::EngineCore::GetInstance().FindJobSystem())
 {
 }
 
@@ -146,7 +134,7 @@ bool RenderServices::IsPackageAvailable(std::string_view packageName) const
         return true;
 
     const std::string alias = GameEngine::SanitizePackageAlias(packageName);
-    return !assetManager->GetSourceRoot(alias).empty();
+    return assetManager->IsSourceMounted(alias);
 }
 
 std::optional<Rendering::MaterialKeyword> RenderServices::GetWorldPassKeywords(Rendering::ViewId viewId) const
@@ -172,7 +160,7 @@ static std::vector<uint8_t> LoadCullingShaderFromAssets(const char* name)
     // Shader packages are runtime artifacts, not registered assets.
     {
         std::filesystem::path p(name);
-        auto ext = p.extension().string();
+        auto ext = PathToNativeUtf8(p.extension());
         std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         if (ext == ".shaderpkg")
             return GameEngine::Rendering::Utils::LoadShaderFile(name);
@@ -298,7 +286,7 @@ bool RenderServices::Initialize(Rendering::IDevice* device)
                 "RenderServices::Initialize: GPUDrawStreamBuilder initialization failed; GPU-driven draw streams will retry lazily");
         }
         if (m_Profile.UseGpuDrivenDraws)
-            m_DrawStreamBuilder->RequestPipelinesAhead(Rendering::MeshPoolGroupPlan::ConsolidationEnabled());
+            m_DrawStreamBuilder->RequestPipelinesAhead();
     }
     catch (const std::exception& e)
     {
@@ -351,13 +339,6 @@ bool RenderServices::Initialize(Rendering::IDevice* device)
     // create its internal GPU culling compute pipeline on first use
     // without knowing about AssetManager paths or doing direct file I/O.
     Rendering::GPUScene::SetCullingShaderLoader(&LoadCullingShaderFromAssets);
-
-    // Phase 6-ii: visibility-union compute shader loader. Same package-based
-    // pattern as the other compute shader loaders above.
-    Rendering::GPUCullingPipeline::SetVisibilityUnionShaderLoader(&LoadCullingShaderFromAssets);
-
-    // Phase 6-iii: runtime visibility aggregate shader loader. Same loader.
-    Rendering::GPUCullingPipeline::SetRuntimeVisibilityShaderLoader(&LoadCullingShaderFromAssets);
 
     // R2.1 P2: two-phase HZB occlusion cull shader loader. Same loader.
     Rendering::GPUCullingPipeline::SetHzbCullingShaderLoader(&LoadCullingShaderFromAssets);
@@ -614,8 +595,9 @@ void RenderServices::CreateFallbackBuffers()
             m_FallbackBuffers[HashStringId("EnvDataUBO")] = m_FallbackBuffers[HashStringId("Env")];
         }
 
-        // MaterialParamsSSBO fallback: persistent zero-filled buffer so binding 13
-        // is always valid, even on frames before PackMaterialSSBO first runs.
+        // MaterialParamsSSBO fallback: a persistent one-row buffer so binding 13 is
+        // always valid, even on frames before PackMaterialSSBO first runs.
+        // SeedMaterialParamsFallback writes the unassigned-row defaults into it.
         {
             uint8_t zeros[kMaterialEntryStride]{};
             Rendering::BufferHandle buf{};
@@ -1030,11 +1012,10 @@ void RenderServices::OnDeviceRebuilt()
             cap = 0;
     }
 
-    // 9. GPU animation data store: persistent skeleton/clip SSBOs + the per-frame
-    //    instance ring are dead. Zero the handles (avoiding CreateOrGrowBuffer's
-    //    grow-path double-free) and re-flush from the surviving CPU mirrors. Only
-    //    non-trivial on skinned scenes, but the reset must run so the first skinned
-    //    Allocate after resume writes into a live ring, not a dangling mapped pointer.
+    // 9. GPU animation data store: the skeleton and clip buffers and the per-frame
+    //    instance ring are dead. The store forgets them, and its next frame writes the
+    //    skeletons and clips again from the CPU. The reset must run also with no skinned
+    //    body, so that the first Allocate after resume writes into a live ring.
     m_GPUAnimDataStore.ReprovisionAfterDeviceRebuild();
 
     // 9b. The scene acceleration-structure pool and the ray-traced shadow mask:
@@ -1066,8 +1047,12 @@ void RenderServices::OnDeviceRebuilt()
     //     it too: the terrain forgets every device object it holds; the fog forgets its
     //     handles and clears its init gates, so its node's next Declare runs Initialize.
     //
-    //     Ocean and TerrainGrass keep GPU resources that a rebuild leaves dead; neither
-    //     overrides this for them yet.
+    //     TerrainGrass's TerrainGrassRenderFeature forgets its blade mesh, its params buffers,
+    //     its placement pipelines and each view's placement buffers, and clears its init
+    //     gates, so its node's next Declare runs Initialize.
+    //
+    //     Ocean keeps GPU resources that a rebuild leaves dead; it does not override this
+    //     for them yet.
     ForEachFeature([&](IRenderFeature& feature) { feature.OnDeviceRebuilt(m_Device); });
 
     // 10b. Point-shadow atlas planners (RenderServices-owned, not feature-owned, so
@@ -1373,23 +1358,43 @@ void RenderServices::InstallAssetReloadInvalidators()
     // on the raising thread), and the real work destroys GPU resources and
     // mutates live material bindings — render-thread territory.
     // DrainPendingAssetInvalidations runs the work at BeginWorldDrawFrame.
-    const auto enqueue = [this](AssetType type, const GUID& guid)
+    const auto enqueue = [this](AssetType type, const GUID& guid, bool fileWritten = false)
     {
         std::lock_guard lock(m_PendingAssetInvalidationsMutex);
-        m_PendingAssetInvalidations.push_back({type, guid});
+        m_PendingAssetInvalidations.push_back({type, guid, fileWritten});
     };
 
     m_TextureReloadInvalidator = AssetReloadInvalidator(
         dispatcher, AssetType::Texture,
         [enqueue](const GUID& guid) { enqueue(AssetType::Texture, guid); });
 
+    // A texture whose load failed, or that the AssetManager does not hold (SVG, KTX2), gets no
+    // AssetReloaded: its file's creation or write loads it again.
+    m_TextureWrittenInvalidator = AssetReloadInvalidator(
+        dispatcher, AssetType::Texture,
+        [enqueue](const GUID& guid) { enqueue(AssetType::Texture, guid, /*fileWritten=*/true); },
+        AssetReloadInvalidator::EventSet::WrittenOnly);
+
     m_ModelReloadInvalidator = AssetReloadInvalidator(
         dispatcher, AssetType::Model,
         [enqueue](const GUID& guid) { enqueue(AssetType::Model, guid); });
 
+    // ContentEvents: the tables are parsed straight from the file, so a written file must reach
+    // them also when the asset is not resident.
     m_CubeLutReloadInvalidator = AssetReloadInvalidator(
         dispatcher, AssetType::CubeLut,
-        [enqueue](const GUID& guid) { enqueue(AssetType::CubeLut, guid); });
+        [enqueue](const GUID& guid) { enqueue(AssetType::CubeLut, guid); },
+        AssetReloadInvalidator::EventSet::ContentEvents);
+
+    m_AnimationReloadInvalidator = AssetReloadInvalidator(
+        dispatcher, AssetType::Animation,
+        [enqueue](const GUID& guid) { enqueue(AssetType::Animation, guid); });
+
+    // A material asset that leaves memory takes its registration along.
+    m_MaterialUnloadInvalidator = AssetReloadInvalidator(
+        dispatcher, AssetType::Material,
+        [enqueue](const GUID& guid) { enqueue(AssetType::Material, guid); },
+        AssetReloadInvalidator::EventSet::UnloadedOnly);
 
     // The .material reload subscriber (and its re-register lambda) lives on the
     // material facade now (A1.3). Installed here, alongside the other three, so
@@ -1413,21 +1418,29 @@ void RenderServices::DrainPendingAssetInvalidations()
         return;
 
     // Dedupe: an editor save can fire modify+reload bursts for one asset;
-    // evicting once per frame is enough.
+    // evicting once per frame is enough. A drop of a GUID sorts before its write.
     std::sort(pending.begin(), pending.end(),
               [](const PendingAssetInvalidation& a, const PendingAssetInvalidation& b)
-              { return a.Type != b.Type ? a.Type < b.Type : a.Guid < b.Guid; });
+              {
+                  if (a.Type != b.Type)
+                      return a.Type < b.Type;
+                  return a.Guid != b.Guid ? a.Guid < b.Guid : a.FileWritten < b.FileWritten;
+              });
     pending.erase(std::unique(pending.begin(), pending.end(),
                               [](const PendingAssetInvalidation& a, const PendingAssetInvalidation& b)
-                              { return a.Type == b.Type && a.Guid == b.Guid; }),
+                              { return a.Type == b.Type && a.Guid == b.Guid && a.FileWritten == b.FileWritten; }),
                   pending.end());
+    UnregisterLeavingMaterials(pending);
 
     for (const auto& inv : pending)
     {
         switch (inv.Type)
         {
         case AssetType::Texture:
-            m_Textures->Evict(inv.Guid);
+            if (inv.FileWritten)
+                m_Textures->OnFileWritten(inv.Guid);
+            else
+                m_Textures->OnAssetChanged(inv.Guid);
             break;
         case AssetType::Model:
             // Mesh GPU buffers are stale. Which way we heal them is decided by
@@ -1480,9 +1493,7 @@ void RenderServices::DrainPendingAssetInvalidations()
                     }
                 }
                 else
-                {
                     m_MeshGPURegistry.UnregisterModel(inv.Guid);
-                }
                 // Live materials take the reloaded images before the old
                 // textures go (no images when the model left memory).
                 m_Textures->ReloadEmbeddedForModel(
@@ -1501,8 +1512,37 @@ void RenderServices::DrainPendingAssetInvalidations()
         case AssetType::CubeLut:
             m_Textures->EvictCubeLut(inv.Guid);
             break;
+        case AssetType::Animation:
+            m_GPUAnimDataStore.ReleaseClip(inv.Guid);
+            break;
         default:
             break;
+        }
+    }
+}
+
+void RenderServices::UnregisterLeavingMaterials(const std::vector<PendingAssetInvalidation>& pending)
+{
+    GameEngine::AssetManager* assetManager = GameEngine::EngineCore::GetInstance().TryGetAssetManager();
+    for (const PendingAssetInvalidation& inv : pending)
+    {
+        if (inv.Type == AssetType::Material)
+        {
+            // A load that landed again since the event keeps the registration.
+            if ((assetManager && assetManager->IsAssetLoaded(inv.Guid)) || !m_MaterialSystem.Registry().Find(inv.Guid))
+                continue;
+            m_MaterialSystem.Registry().Unregister(inv.Guid);
+            m_MaterialsUnregistered.push_back(inv.Guid);
+        }
+        else if (inv.Type == AssetType::Model)
+        {
+            // The materials made from a model that left memory leave with it; they register again with the model.
+            // Cache-only, as in the drain: a model in memory refreshes in place and keeps them.
+            if (assetManager && dynamic_cast<const ModelAsset*>(assetManager->GetAsset(inv.Guid).get()))
+                continue;
+            if (const auto state = m_MeshGPURegistry.FindModelMaterials(inv.Guid); state && state->Converted)
+                for (const auto& converted : *state->Converted)
+                    m_MaterialSystem.Registry().Unregister(converted.derivedGuid);
         }
     }
 }
@@ -1517,6 +1557,11 @@ std::vector<GUID> RenderServices::TakeModelsInvalidated()
     return std::exchange(m_ModelsInvalidated, {});
 }
 
+std::vector<GUID> RenderServices::TakeMaterialsUnregistered()
+{
+    return std::exchange(m_MaterialsUnregistered, {});
+}
+
 void RenderServices::Shutdown()
 {
     // A rebuild from here on must not re-provision what this teardown destroys.
@@ -1527,8 +1572,11 @@ void RenderServices::Shutdown()
     // AssetReloaded fired during shutdown could call into freed members. The
     // material subscriber is detached inside ShutdownPhaseA below.
     m_TextureReloadInvalidator.Reset();
+    m_TextureWrittenInvalidator.Reset();
     m_ModelReloadInvalidator.Reset();
     m_CubeLutReloadInvalidator.Reset();
+    m_AnimationReloadInvalidator.Reset();
+    m_MaterialUnloadInvalidator.Reset();
     // Detach the pipeline reload subscriber here too — BEFORE m_FrameOrchestrator
     // .Shutdown() tears down its members — so a late AssetReloaded can't flip a
     // flag on a half-destroyed orchestrator (§0a-A7 Part 2).

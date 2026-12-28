@@ -112,11 +112,11 @@ public:
     // avoiding a temporary + copy. Preferred on hot paths (e.g. buildYoga).
     //
     // outMatchedPseudoStates (Stage 5 Block B): if non-null, receives a bitmask
-    // of UIElement::MatchedPseudoFlag bits set for every dynamic pseudo-class
-    // referenced by a rule that matched the element. Mark-dirty sites consult
-    // this to skip elements whose style cannot change for a given state flip
-    // (e.g. an element with no :hover-anchored matched rules can be skipped on
-    // hover transitions). Pass nullptr when the predicate isn't needed.
+    // of UIElement::MatchedPseudoFlag bits for every dynamic pseudo-class that a
+    // cached rule names. The cache holds each rule that can match the element in
+    // some state, not only the rules that match now. Mark-dirty sites consult
+    // this to skip elements whose style cannot change for a given state flip.
+    // Pass nullptr when the predicate isn't needed.
     static void ComputeStyleInto(ResolvedStyle& out,
                                  const UIElement& el,
                                  std::span<const Stylesheet* const> sheets,
@@ -137,22 +137,10 @@ public:
     // is empty: an empty pool proves nothing about which rules match, so the
     // cache is left invalid for the next caller that has a real pool.
     //
-    // Phase 3 callers populate the cache on demand from the cascade but
-    // don't read from it — Phase 4 wires `ComputeStyleInto` to consume
-    // the cache. This phase exists primarily so the population logic
-    // can be exercised + validated against the live matcher before flip.
+    // ComputeStyleInto builds the cache on a miss and reads its matches from it.
     static void BuildRuleCache(const UIElement& el,
                                std::span<const Stylesheet* const> sheets,
                                std::span<const StylesheetRuleIndex* const> sheetIndices);
-
-    // Cascade-memoization Phase 4/5: returns true if the rule cache is
-    // enabled for this process (env var GE_UI_RULE_CACHE evaluated at
-    // first call). Consumed by the narrowing predicate at hover/focus
-    // transition sites — narrowing is only sound when the cache is
-    // primary, because m_MatchedPseudoStates is then accumulated from
-    // structural matches (rules that COULD match) rather than filtered
-    // matches (rules currently matching).
-    static bool IsRuleCacheEnabled();
 
 #if GE_DEBUG_INSTRUMENTATION
     // Cache-correctness validator. Compiled only where the engine carries
@@ -163,8 +151,7 @@ public:
     // paths and asserts the cached match set is a superset of the
     // live-matched set, logging element + rule on divergence.
     //
-    // Useful as insurance after the GE_UI_RULE_CACHE default-on flip:
-    // any latent invalidation gap surfaces as a logged divergence rather
+    // Any latent invalidation gap surfaces as a logged divergence rather
     // than as silent stale style. Adds substantial runtime cost (every
     // cascade does two selector walks) so it must be opt-in.
     static bool IsRuleCacheValidationEnabled();

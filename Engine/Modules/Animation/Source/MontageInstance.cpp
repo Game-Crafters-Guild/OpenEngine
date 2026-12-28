@@ -97,10 +97,14 @@ void MontageInstance::Update(float deltaTime)
     }
 }
 
-void MontageInstance::EvaluatePose(float deltaTime, AnimationPose& outPose)
+void MontageInstance::EvaluatePose(const EvaluationContext& slotContext, AnimationPose& outPose)
 {
     EvaluationContext ctx;
-    ctx.DeltaTime = deltaTime;
+    ctx.DeltaTime = slotContext.DeltaTime;
+    ctx.TargetSkeleton = slotContext.TargetSkeleton;
+    ctx.TargetSkeletonId = slotContext.TargetSkeletonId;
+    ctx.TargetSkeletonStamp = slotContext.TargetSkeletonStamp;
+    ctx.StartAtRest = slotContext.StartAtRest;
     m_ClipPlayer.Evaluate(ctx, outPose);
 }
 

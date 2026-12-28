@@ -31,17 +31,24 @@ Rendering::MaterialKeyword DecideViewSkyLightKeyword(Engine::Renderer::RenderSer
                                                      Rendering::MaterialKeyword passKeywords);
 
 // The planet light's share of the sky light of view `viewId` this frame, 0 to 1, for its ViewParams (decided by
-// ImageBasedLightingFeature::DecideSkyLightViewShare in the keyword's frame, on the animation clock); 0 without
+// ImageBasedLightingFeature::DecideSkyLightViewShare in the keyword's frame, on the real clock); 0 without
 // the feature.
 float DecideViewSkyLightShare(Engine::Renderer::RenderServices& services, Rendering::ViewId viewId);
 
-// The state of `view` that adds keywords to a world pass with `passKeywords`: AO, height fog (needs
-// `heightFogParamsPublished`), DDGI and sky light (IBL passes only), and the Parallax steps view. Reflections stay
-// off: the caller sets them from the reflection slices, then forms the key with Rendering::ComposeWorldPassViewKeywords.
+// Inputs published earlier in the frame that ReadWorldPassViewState gates keywords on.
+struct WorldPassPublishedInputs
+{
+    bool HeightFogParams = false;
+    bool Gtao = false;
+};
+
+// Per-view keywords for a world pass: AO (needs `published.Gtao`), height fog (needs
+// `published.HeightFogParams`), DDGI and sky light (IBL passes), and Parallax steps view.
+// Caller sets Reflections from reflection slices, then composes via ComposeWorldPassViewKeywords.
 Rendering::WorldPassViewState ReadWorldPassViewState(Engine::Renderer::RenderServices& services,
                                                      const Rendering::ViewDesc& view,
                                                      Rendering::MaterialKeyword passKeywords,
-                                                     bool heightFogParamsPublished);
+                                                     WorldPassPublishedInputs published);
 
 // Per-view node that schedules the standard world/entities pass for each active view.
 // Parses optional "keywords" from .rendergraph JSON to inject pass-level shader

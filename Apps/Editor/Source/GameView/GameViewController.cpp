@@ -44,10 +44,11 @@ constexpr float kGameViewNoCameraClearRgb = 0.09f;
 using GameEngine::Rendering::TextureFormat;
 
 GameViewController::GameViewController(Engine::Renderer::RenderServices* renderServices,
+                                       JobSystem::JobChannel& videoEncodeChannel,
                                        Editor::EditorChangeNotifications* notifications)
     : m_RenderServices(renderServices),
       m_ChangeNotifications(notifications),
-      m_MovieCapture(renderServices)
+      m_MovieCapture(renderServices, videoEncodeChannel)
 {
     EnsureGameUI();
     if (m_ChangeNotifications)
@@ -410,8 +411,10 @@ bool GameViewController::DeclareTargetsRG(Rendering::RenderGraph::RGFrame& frame
 
     Rendering::TextureDesc depthDesc = colorDesc;
     depthDesc.format = static_cast<uint32_t>(TextureFormat::D32_FLOAT);
+    // TransferSrc: the occlusion pyramid copies this depth (HZBBuildNode).
     depthDesc.usage = static_cast<uint32_t>(Rendering::TextureUsage::DepthStencil) |
-                      static_cast<uint32_t>(Rendering::TextureUsage::ShaderResource);
+                      static_cast<uint32_t>(Rendering::TextureUsage::ShaderResource) |
+                      static_cast<uint32_t>(Rendering::TextureUsage::TransferSrc);
     depthDesc.debugName = "Editor.GameView.Depth";
 
     const RenderGraph::RGTexture color =
@@ -493,6 +496,8 @@ void GameViewController::DeclarePostPipelinePassesRG(Rendering::RenderGraph::RGF
     // The RenderGraph poll site: drains finished movie frames to the encoder. The old
     // arm polls at the top of Record; RenderGraph frames never reach it.
     m_MovieCapture.Poll();
+    // This declare runs only for a frame the device began.
+    m_MovieCapture.OnFrameRendered();
 
     if (!m_RenderServices)
         return;

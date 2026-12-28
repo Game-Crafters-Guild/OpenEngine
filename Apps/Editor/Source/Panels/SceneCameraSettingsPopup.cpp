@@ -376,14 +376,11 @@ SceneCameraSettingsPopup::SceneCameraSettingsPopup()
     AddTickStrip(*panel, "SceneCameraExposureComp", m_CompensationRow.slider,
                  {{-8.0f, "-8"}, {-4.0f, "-4"}, {0.0f, "0"}, {4.0f, "+4"}, {8.0f, "+8"}});
 
-    // The arrow points up at the toolbar button. It is the panel's last child: a press on it is
-    // inside the popup (dismissal tests tree ancestry), and it draws over the panel's top border.
+    // The arrow points up at the toolbar button. A press on it is inside the popup (dismissal
+    // tests tree ancestry). The panel paints it with its own fill, border and shadow. Its box
+    // is in .camera-popover-arrow; Place sets its left.
     auto arrow = std::make_unique<PopoverArrow>();
-    arrow->Style()
-        .Set(Style::Position, PositionType::Absolute)
-        .Set(Style::PositionTop, StyleLength::Px(-kArrowHeight))
-        .Set(Style::Width, StyleLength::Px(kArrowWidth))
-        .Set(Style::Height, StyleLength::Px(kArrowHeight));
+    arrow->AddClass("camera-popover-arrow");
     m_Arrow = arrow.get();
     panel->AddChild(std::move(arrow));
 
@@ -726,7 +723,7 @@ void SceneCameraSettingsPopup::UpdatePlacement(float anchorCenterX, float anchor
         .Set(Style::PositionLeft, StyleLength::Px(posX))
         .Set(Style::PositionTop, StyleLength::Px(posY));
     if (m_Arrow)
-        m_Arrow->Style().Set(Style::PositionLeft, StyleLength::Px(arrowX));
+        m_Arrow->PointAt(arrowX + kArrowWidth * 0.5f);
 
     // Overlay descendants need an explicit invalidation while their dock
     // ancestor is being interactively resized.

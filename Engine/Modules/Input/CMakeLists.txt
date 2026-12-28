@@ -4,7 +4,6 @@ project(Input LANGUAGES CXX)
 # Public headers and sources
 file(GLOB_RECURSE INPUT_PUBLIC_HEADERS ${CMAKE_CURRENT_SOURCE_DIR}/Include/Input/*.h)
 set(INPUT_SOURCES
-    ${CMAKE_CURRENT_SOURCE_DIR}/Source/InputScriptApi.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/InputSystem.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/Gamepad/GamepadPoller.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/Source/Gamepad/GamepadEdgeTracker.cpp
@@ -90,6 +89,7 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/GamepadPollerTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/InputScriptApiTests.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Tests/InputSystemTests.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Tests/PrintedKeyTests.cpp
     )
     # The mapping database is built only with the Windows backend. The GameInput reading's tests
     # build its state struct, so they take GameInput's header.

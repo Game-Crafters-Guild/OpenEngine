@@ -115,7 +115,9 @@ struct TileGenerationResult
 
 // Manages async tile lifecycle for every tiled terrain. All CPU-intensive work
 // (base fill, splatmap/normalmap computation) runs on job threads.
-// The main thread performs only budget-limited integration of completed results.
+// The main thread performs only budget-limited integration of completed results: a few tiles of a terrain in one Update,
+// those that finished before an earlier Update first (TerrainStream::ResultsWaiting). A tile whose finished result waits
+// keeps the data it shows.
 // GPU uploads are NOT this class's concern — it produces CPU tile data (heightfield/
 // splat/normal) that the extraction system patches into the unified GPU textures on
 // the graphics queue (C8: no per-tile textures, no transfer-queue uploads).
@@ -219,6 +221,10 @@ private:
         TiledTerrainHandle Handle;
         FlatMap<TileCoord, TileTracker> Trackers;
         std::shared_ptr<CompletedQueue> Completed = std::make_shared<CompletedQueue>();
+        // The finished results that no Update has taken yet: those of an earlier frame first, and those of one frame in
+        // streaming priority order. Each one holds a job slot and each Update takes at least one, so a result waits
+        // MaxConcurrentJobs - 1 Updates at most.
+        std::vector<std::shared_ptr<TileGenerationResult>> ResultsWaiting;
         // Set when the stream's jobs are cancelled. A running full job reads it between row bands of its compose and
         // stops, so that the pool's join at shutdown does not wait for a tile that nobody will read.
         std::shared_ptr<std::atomic<bool>> CancelRequested = std::make_shared<std::atomic<bool>>(false);
@@ -300,6 +306,10 @@ private:
                          float32 heightScale);
 
     // ---- Main-thread integration (budget-limited) ----
+    // Moves the results that finished since the last Update to the end of ResultsWaiting, in streaming priority order.
+    static void CollectCompletedResults(TerrainStream& stream);
+    // Takes results from the front of ResultsWaiting until the frame's tile budget or its time budget is spent. A result
+    // that brings no tile (its tile was unloaded or asked for again) uses no tile budget.
     void IntegrateCompletedTiles(TerrainStream& stream,
                                  TiledTerrainData& tiled,
                                  TerrainService& service,

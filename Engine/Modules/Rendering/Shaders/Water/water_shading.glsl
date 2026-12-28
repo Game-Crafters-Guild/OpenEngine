@@ -5,10 +5,16 @@
 #ifndef GE_WATER_SHADING_GLSL
 #define GE_WATER_SHADING_GLSL
 
+// The face of a water is the top of it: no water lies above a wave trough, so the light on it crossed none
+// (Includes/water_light.glsl).
+#define GE_SURFACE_IS_WATER
+
 #include "Includes/quad_any.glsl"
+#include "Includes/reverse_z.glsl"
 #include "Includes/screen_space.glsl"
 #include "Water/water_intersection_gap.glsl"
 #include "Water/water_optics.glsl"
+#include "Includes/environment_horizon.glsl"
 
 // The look of a body of water. The lanes match the look of OceanWaterMaterial (Ocean/ocean_material_profiles.glsl).
 struct WaterLook
@@ -45,12 +51,12 @@ struct WaterInputs
     bool FlowAvailable;      // true: textured foam advects along Flow in two phases
     vec4 Paint;              // rgb paint reflectance, a coverage
     vec3 SunDirection;       // unit, toward the sun
-    vec3 SunColor;           // the sun's color times its intensity; the shading reads its hue only
-    vec3 SkyBase;            // the procedural sky where the environment is faded out
+    vec3 SunColor;           // the sun's color times its intensity: its hue, and its light through the crests
+    vec3 SkyBase;            // the procedural sky where no environment source has content
     vec3 SkyTowardsSun;
     vec3 SkyAwayFromSun;
     float SkyDirectionality;
-    vec3 FallbackAmbient;    // the ambient light where the environment is faded out
+    vec3 FallbackAmbient;    // the ambient light where no environment source has content
     bool Underwater;         // the camera is under the surface: back faces shade the underside
     vec3 RipplePhase;        // rad, added last to each analytic ripple's phase; 0 near the origin
     uvec2 PatternFrames;     // the source's ids of the fragment's two pattern frames (waterPatternFrame)
@@ -163,26 +169,26 @@ vec3 WaterDepthFogAlpha(vec3 density, float waterDist, vec4 falloff)
     return vec3(1.0) - exp(-density * shapedDist);
 }
 
-// The share 0..1 of the reflected sky that the environment term supplies; the procedural sky
-// supplies the rest. The engine sets Env.iblIntensity to 0 where no environment source has content.
+// The share of the reflected sky that the environment term supplies: all of it where an environment source
+// has content, else none, and the procedural sky stands in. The term itself scales by Env.iblIntensity.
 float WaterEnvironmentReflectionShare()
 {
 #ifdef GE_IBL_ENABLED
-    return clamp(Env.iblIntensity, 0.0, 1.0);
+    return Env.iblUp.w;
 #else
     return 0.0;
 #endif
 }
 
 // The ambient of the water at `positionWS` facing `normalDir`: the environment's irradiance with the
-// point's own sky light, blended over `fallbackAmbient`.
+// point's own sky light, or `fallbackAmbient` where no environment source has content.
 vec3 WaterApplyIblAmbient(vec3 fallbackAmbient, vec3 positionWS, vec3 normalDir)
 {
 #ifdef GE_IBL_ENABLED
     // The radiometric water body opts out of the standard ambient term; foam and paint use the
     // SurfaceOutput participation flag that WaterShade sets.
     return WaterBlendIblAmbient(fallbackAmbient, GE_SkyLightIrradiance(GE_SkyLightAt(positionWS), normalDir, 0.0),
-                                Env.iblIntensity);
+                                Env.iblUp.w);
 #else
     return fallbackAmbient;
 #endif
@@ -431,6 +437,41 @@ vec3 WaterTintPositiveHighlights(vec3 factor, vec3 tint)
     return darkening + highlight * highlightTint;
 }
 
+// Foam breaks the waterline at the scene depth into bubbles and streaks.
+// Give the whole quad a gap and water depth for the fine derivatives. Disabled foam uses zeros
+// and skips the center and neighbor depth reads.
+float WaterIntersectionFoam(SurfaceInput sIn, WaterInputs inputs, WaterPatternReads patterns, bool intersectionEnabled)
+{
+    float intersection = 0.0;
+    float ifFragEye = 0.0;
+    ivec2 ifTexel = ivec2(0);
+    float ifSceneRaw = 0.0;
+    float ifGap = 0.0;
+    if (intersectionEnabled)
+    {
+        ifFragEye = GE_EyeDepthFromRaw(gl_FragCoord.z, sIn.screenUV);
+        ifTexel = GE_ScreenTexel(gl_FragCoord.xy * ge_screenSize.zw);
+        ifSceneRaw = texelFetch(ge_sceneDepth, ifTexel, 0).r;
+        float ifSceneEye = GE_EyeDepthFromRaw(ifSceneRaw, sIn.screenUV);
+        ifGap = ifSceneEye - ifFragEye;
+    }
+    vec2 ifGapDerivatives =
+        WaterIntersectionGapDerivatives(ifGap, ifFragEye, ifTexel, sIn.screenUV, intersectionEnabled);
+    if (intersectionEnabled)
+    {
+        vec2 ifProfile = WaterIntersectionFoamProfile(ifGap, ifGapDerivatives, inputs.IntersectionFoam.x);
+        float line = ifProfile.x;
+        float wash = ifProfile.y;
+
+        float breakup = smoothstep(0.18, 0.82, patterns.ContactClumps * 0.65 + patterns.ContactBubbles * 0.45);
+
+        // Mask background pixels after the quad has computed the derivatives.
+        intersection = clamp((line + wash * breakup * 0.75) * inputs.IntersectionFoam.y, 0.0, 1.0) *
+                       float(!IsBackgroundDepth(ifSceneRaw));
+    }
+    return intersection;
+}
+
 SurfaceOutput WaterShade(SurfaceInput sIn, WaterInputs inputs)
 {
     // The detailed surface (filtered normal-map ripples, foam relief, submerged
@@ -495,15 +536,20 @@ SurfaceOutput WaterShade(SurfaceInput sIn, WaterInputs inputs)
     // The engine's sun shadow darkens the scatter. The bias takes the wave normal, so the ripples
     // cannot make the shadow jitter. The receiver is relative to the render origin, the frame of the cascades.
     float shadow = 1.0;
+    float sceneShadow = 1.0;
+    float cloudShadow = 1.0;
 #ifdef HAS_SHADOWS
     shadow = GE_SampleShadow(sIn.positionRelWS, Nmacro, sIn.linearDepth, sunDir, gl_FragCoord.xy);
+    sceneShadow = ge_lastSceneShadowResult;
+    cloudShadow = ge_lastCloudShadow;
 #endif
     // Accumulated water shadows darken the shallow tint too; the engine shadow
     // alone darkens the deep scatter before the shallow mix.
     bool accumulatedShadows = inputs.AccumulatedShadowAvailable;
     if (!accumulatedShadows)
         scatter = mix(inputs.Look.Shadow.rgb, scatter, shadow);
-    shadow = WaterAccumulatedShadow(inputs.WorldXZ, shadow);
+    // The water's own field holds the scene's shadow alone; the clouds shade it in either case.
+    shadow = WaterAccumulatedShadow(inputs.WorldXZ, sceneShadow) * cloudShadow;
     // Without a bed depth (1e6) the shallow factor is 0 and the scatter stays deep.
     float seabedDepth = inputs.BedDepth;
     float shallow = pow(1.0 - clamp(seabedDepth / max(inputs.SubsurfaceDepth.x, 1e-3), 0.0, 1.0),
@@ -521,15 +567,38 @@ SurfaceOutput WaterShade(SurfaceInput sIn, WaterInputs inputs)
     float fold = crestMask;
     // Use the sun's HUE, not its raw intensity, so a bright light doesn't wash out.
     vec3 sunTint = sunCol / max(max(sunCol.r, sunCol.g), max(sunCol.b, 1e-3));
-    vec3 sss = (inputs.SubsurfaceLobe.x + inputs.SubsurfaceLobe.y * sunLobe)
-             * inputs.Look.Subsurface.rgb * mix(vec3(1.0), sunTint, 0.5)
+    // The sky ambient lights the water body and the base share of the light through the crests alike; the share
+    // toward the sun takes the sun's direct light under the water's shadow.
+    vec3 skyAmbient = WaterApplyIblAmbient(inputs.FallbackAmbient, sIn.positionWS, NmacroTop);
+    vec3 sss = WaterCrestSubsurface(inputs.Look.Subsurface.rgb, sunTint, inputs.SubsurfaceLobe.x,
+                                    inputs.SubsurfaceLobe.y, sunLobe, skyAmbient, sunCol, shadow)
              * subsurfaceStrength * (1.0 - v * v) * fold;
 
-    // --- Reflected environment: the environment, the procedural sky dome where it is faded out ---
+    // IOR-driven Schlick Fresnel: base reflectance from the air/water boundary.
+    float iorRatio = (iorAir - iorWater) / (iorAir + iorWater);
+    float R0 = iorRatio * iorRatio;
+    float fresnel = WaterFresnel(ndv, R0, inputs.Look.Bubbles.w);
+
+    // The water body: the deep colour and the scatter lit by the sky ambient, plus the subsurface term.
+    // The body is radiance and leaves through o.emissive. It never goes into o.baseColor: the lighting
+    // would multiply it by the sun's diffuse and turn it white. Only reflectances (foam, paint) go there.
+    vec3 col = (inputs.Look.Deep.rgb + scatter) * skyAmbient;
+    vec3 waterBody = col + sss;
+
+    // --- Reflected environment: the environment, or the procedural sky dome where no source has content ---
+    // Seen from above, a reflected ray under the rest level meets the sea again: the sky part reads the ray mirrored
+    // above the level at the second bounce's Fresnel, and the sea body takes the rest. Near the level both join over
+    // the lobe's width of the authored roughness (environment_horizon.glsl); the environment term joins at its own.
+    vec3 R = reflect(-V, Nreflect);
+    float topside = 1.0 - underBelow;
+    float horizonHalfWidth = GE_EnvironmentLobeHalfWidth(inputs.Look.Surface.z);
+    vec3 Rsky = normalize(GE_HorizonJoinedDirection(R, vec3(0.0, topside, 0.0), horizonHalfWidth));
+    // The second bounce's up: min(R.y, 0) joined the same way.
+    float secondBounceUp = 0.5 * (R.y - GE_HorizonJoinedUp(R.y, horizonHalfWidth));
+    float skyVisibility = mix(1.0, WaterSecondBounceFresnel(secondBounceUp, R0, inputs.Look.Bubbles.w), topside);
     // Reflected sky steered relative to the sun: blend SkyBase toward AwayFromSun
     // by the away-from-sun weight, then toward TowardsSun by towards^Directionality.
-    vec3 R = reflect(-V, Nreflect);
-    float sunUp = max(dot(R, sunDir), 0.0);
+    float sunUp = max(dot(Rsky, sunDir), 0.0);
     float away = clamp(1.0 - sunUp, 0.0, 1.0);
     float towards = pow(sunUp, max(inputs.SkyDirectionality, 1e-3));
     vec3 proceduralSky = mix(mix(inputs.SkyBase, inputs.SkyAwayFromSun, away), inputs.SkyTowardsSun, towards);
@@ -543,23 +612,10 @@ SurfaceOutput WaterShade(SurfaceInput sIn, WaterInputs inputs)
     // Per unit of reflection weight: the share the environment term evaluates, and the reflected
     // radiance this surface emits itself (the planar capture and the procedural sky).
     float environmentReflection = 0.0;
-    vec4 reflectionEmission =
-        WaterEmittedReflection(planarRadiance, planarWeight, proceduralSky, environmentShare, environmentReflection);
+    vec4 reflectionEmission = WaterEmittedReflection(planarRadiance, planarWeight, proceduralSky, environmentShare,
+                                                     skyVisibility, waterBody, environmentReflection);
     vec3 emittedSky = reflectionEmission.rgb;
     float emittedSkyWeight = reflectionEmission.a;
-
-    // IOR-driven Schlick Fresnel: base reflectance from the air/water boundary.
-    float iorRatio = (iorAir - iorWater) / (iorAir + iorWater);
-    float R0 = iorRatio * iorRatio;
-    float fresnel = R0 + (1.0 - R0) * pow(1.0 - ndv, inputs.Look.Bubbles.w);
-
-    // The water body: the deep colour and the scatter lit by the sky ambient, plus the subsurface term.
-    vec3 skyAmbient = WaterApplyIblAmbient(inputs.FallbackAmbient, sIn.positionWS, NmacroTop);
-
-    // The body is radiance and leaves through o.emissive. It never goes into o.baseColor: the lighting
-    // would multiply it by the sun's diffuse and turn it white. Only reflectances (foam, paint) go there.
-    vec3 col = (inputs.Look.Deep.rgb + scatter) * skyAmbient;
-    vec3 waterBody = col + sss;
 
     // Paint is a reflectance and leaves through o.baseColor; here its coverage only hides the body.
     vec4 albedoPaint = inputs.Paint;
@@ -589,10 +645,13 @@ SurfaceOutput WaterShade(SurfaceInput sIn, WaterInputs inputs)
         }
         float waterDist = max(sceneEye - fragEye, 0.0);
 
-        // Per-channel extinction: alpha rises with depth so the water body takes
-        // over; sky (rawDepth ~0 → huge sceneEye) reads as fully deep water.
+        // Per-channel extinction: alpha rises with depth so the water body takes over.
         vec3 fogAlpha = WaterDepthFogAlpha(inputs.Look.Fog.rgb, waterDist, inputs.DepthFogFalloff);
         fogAlpha *= WaterShallowFogScale(waterDist, underBelow, inputs.ShallowClarity.x, inputs.ShallowClarity.y);
+        // Seen from above, the background has no bed: fully deep water. Its eye depth is the far plane's,
+        // which past the far plane is not behind the surface.
+        if (underBelow == 0.0 && IsBackgroundDepth(sceneRaw))
+            fogAlpha = vec3(1.0);
         // The grab is scene colour, stored at the pre-exposure P; the water shades in absolute
         // units and the adapter stores its output at P.
         vec3 sceneColour = WaterSampleRefraction(grabUV, sceneRaw) / GE_PreExposure();
@@ -644,25 +703,14 @@ SurfaceOutput WaterShade(SurfaceInput sIn, WaterInputs inputs)
     // Shoreline foam: a band of whitecaps where the water thins to the bed, beside
     // the shore foam a simulation deposits. Zero with no bed depth (1e6).
     float shoreline = max(shoreFoam, smoothstep(inputs.ShorelineFoam.x, 0.0, seabedDepth) * inputs.ShorelineFoam.y);
-    // Intersection foam: a waterline from the eye-depth gap to the scene, which foam noise breaks into bubbles
-    // and streaks (the approach follows Wicked Engine's waterline foam). The line and the wash are averages over the
-    // pixel (Includes/contact_line.glsl). The branch tests one value per draw, so it adds no divergence.
+    // WGSL can treat the foam switch as non-uniform. Native shaders can skip the whole calculation.
+#if defined(GE_COMPAT_PROFILE)
+    float intersection = WaterIntersectionFoam(sIn, inputs, patterns, inputs.IntersectionFoam.y > 0.0);
+#else
     float intersection = 0.0;
     if (inputs.IntersectionFoam.y > 0.0)
-    {
-        float ifFragEye  = GE_EyeDepthFromRaw(gl_FragCoord.z, sIn.screenUV);
-        ivec2 ifTexel = GE_ScreenTexel(gl_FragCoord.xy * ge_screenSize.zw);
-        float ifSceneEye = GE_EyeDepthFromRaw(texelFetch(ge_sceneDepth, ifTexel, 0).r, sIn.screenUV);
-        float ifGap = ifSceneEye - ifFragEye;
-        vec2 ifGapDerivatives = WaterIntersectionGapDerivatives(ifGap, ifFragEye, ifTexel, sIn.screenUV);
-        vec2 ifProfile = WaterIntersectionFoamProfile(ifGap, ifGapDerivatives, inputs.IntersectionFoam.x);
-        float line = ifProfile.x;
-        float wash = ifProfile.y;
-
-        float breakup = smoothstep(0.18, 0.82, patterns.ContactClumps * 0.65 + patterns.ContactBubbles * 0.45);
-
-        intersection = clamp((line + wash * breakup * 0.75) * inputs.IntersectionFoam.y, 0.0, 1.0);
-    }
+        intersection = WaterIntersectionFoam(sIn, inputs, patterns, true);
+#endif
     float steepCrest = smoothstep(0.74, 0.98, crest) * smoothstep(0.0, 0.6, waveHeight);
     float coverage = max(max(max(breaking, shoreline), intersection), steepCrest) * inputs.Look.FoamDetail.x;
     if (inputs.FoamDebugMode != 0u)
@@ -692,6 +740,7 @@ SurfaceOutput WaterShade(SurfaceInput sIn, WaterInputs inputs)
             dbgColor = vec3(dbg);
 
         o.baseColor = dbgColor;
+        o.geometricNormalWS = NmacroTop;
         o.normalWS = NmacroTop;
         o.metallic = 0.0;
         o.roughness = 0.6;
@@ -776,6 +825,7 @@ SurfaceOutput WaterShade(SurfaceInput sIn, WaterInputs inputs)
     o.baseColor = baseColor;
     // The topside normal: the adapter flips it for back faces. With a detail normal it carries the
     // ripples, bent by the foam relief where a foam texture drives it.
+    o.geometricNormalWS = NmacroTop;
     o.normalWS  = detailedSurface ? normalize(mix(Ntop, foamNormal, foam)) : NmacroTop;
     o.metallic  = 0.0;
     o.roughness = clamp(mix(inputs.Look.Surface.z, texturedFoam ? inputs.Look.Bubbles.z : 0.5, foam), 0.0, 1.0);
@@ -787,6 +837,8 @@ SurfaceOutput WaterShade(SurfaceInput sIn, WaterInputs inputs)
     float openWater = 1.0 - albedoCoverage;
     o.environmentReflectionWeight = vec3(reflectionWeight * environmentReflection * openWater);
     o.emittedReflection = vec4(emittedSky, emittedSkyWeight) * (reflectionWeight * openWater);
+    // The environment term reads a ray under the rest level mirrored above it, as the sky part above does.
+    o.environmentHorizonUp = vec3(0.0, topside, 0.0);
     // The lights reflect through the adapter's standard lobe at the air/water F0 (0.02 at the defaults).
     // A boundary reflects the same from either side, so the ratio is the larger index over the smaller.
     o.specularIor = max(iorWater, iorAir) / max(min(iorWater, iorAir), 1.0);
@@ -796,13 +848,12 @@ SurfaceOutput WaterShade(SurfaceInput sIn, WaterInputs inputs)
     // reflectance covers the surface. The sun is not in it: the standard lobe reflects it.
     o.emissive = body * (1.0 - albedoCoverage);
 
-    // Seen from below, the underside glows with the shallow tint, brightest toward the refracted sun.
-    // It takes the sun's hue only: its intensity would turn the underside white.
+    // Seen from below, the underside glows with the sky's light through the shallow tint. N points down here, so
+    // window is 0 while the sun is above the horizon. The sun gives its hue only: its intensity would turn it white.
     if (underBelow > 0.0)
     {
-        float window = pow(max(dot(N, sunDir), 0.0), 3.0); // bright near the refracted sun
-        vec3 underGlow = inputs.Look.Shallow.rgb * (0.35 + 0.65 * window)
-                       + sunTint * window * 0.5;
+        float window = pow(max(dot(N, sunDir), 0.0), 3.0);
+        vec3 underGlow = WaterUndersideGlow(inputs.Look.Shallow.rgb, sunTint, window, skyAmbient);
         o.emissive += underGlow * subsurfaceStrength * (1.0 - albedoCoverage);
     }
     o.subsurfaceColor = inputs.Look.Shallow.rgb;

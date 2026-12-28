@@ -89,3 +89,5 @@ An animation with no `clip` key, or whose extras are not a JSON object, imports 
 ## Editable copies
 
 The settings and events belong to the clip read from the glTF file. An editable copy of that clip, the `.anim` file the Animation window saves when you edit an imported clip, holds its keys only: the `.anim` format has no place for the clip schema, so the copy has no settings and no events, and undo in the Animation window leaves none behind. Keep the settings and events in the glTF file.
+
+The copy is beside the model file. Its name is the name of the model file, then `_anim_` and the number of the clip in the file, counted from 0. For example, the first clip of `Walk.glb` gets `Walk_anim_0.anim`. When a file with that name exists, the copy gets the next free name, so an older copy keeps its content. To go on with an older copy, open that `.anim` file and not the model.

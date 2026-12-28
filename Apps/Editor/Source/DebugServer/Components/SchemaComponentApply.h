@@ -36,10 +36,16 @@ nlohmann::json ReadComponentViaSchema(const ECS::World& world, ECS::EntityHandle
 // not in its component bytes, so its reflected field table cannot carry them.
 bool IsSplineComponentName(std::string_view componentName);
 
-// The ECS type id of a debug-port component name: a reflected component through the field registry,
-// a schema-only one (Terrain, ...) through the ECS component-name registry ("::" suffix match), and a
-// schema token that names no component ("Spline", any case) through the type its schema owns. 0 when none matches.
+// The ECS type id of a debug-port component name: the component that the name means in a scene file (any case,
+// "Spline" and "Combat::Health" too), else one that no scene saves, through the field registry and the ECS
+// component-name registry ("::" suffix match). 0 when none matches, and for a short name that several components of
+// the game have.
 ECS::ComponentTypeId ResolveComponentTypeIdByName(const std::string& componentName);
+
+// The name of a component in an answer of the debug port, which ResolveComponentTypeIdByName takes back:
+// `registeredName` without its C++ namespaces, and the full name when that short name means another component or is
+// not clear. The name of a C# component ("Game.Combat.Health") keeps its namespaces.
+std::string DebugPortComponentName(ECS::ComponentTypeId typeId, std::string_view registeredName);
 
 // set_component for a spline, through the "Spline" scene schema: a key not named keeps its value, and
 // a refusal also puts back the knots, the type and `closed`, which are not component bytes. When the

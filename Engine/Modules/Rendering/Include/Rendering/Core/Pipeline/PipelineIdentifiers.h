@@ -153,13 +153,12 @@ enum class PipelineBuildState : uint8_t
     Failed,
 };
 
-// How soon a dispatched pipeline build must run. Load: it was asked for ahead
-// of use and waits behind other load work. Blocking: a thread waits for it, so
-// it runs on the next free worker.
+// How soon a dispatched pipeline build must run.
 enum class PipelineBuildPriority : uint8_t
 {
-    Load,
-    Blocking,
+    Background, // A frame may need it: it runs behind the load work that waits, and no load waits for it.
+    Load,       // Asked for ahead of its use: it runs in the order of the load work.
+    Blocking,   // A thread waits for it: it runs on the next free worker.
 };
 
 } // namespace GameEngine::Rendering

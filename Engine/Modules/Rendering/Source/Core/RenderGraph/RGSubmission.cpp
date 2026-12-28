@@ -1,5 +1,6 @@
 #include "Rendering/Core/RenderGraph/RGGraph.h"
 
+#include <algorithm>
 #include <cassert>
 
 namespace GameEngine::Rendering::RenderGraph
@@ -7,39 +8,26 @@ namespace GameEngine::Rendering::RenderGraph
 
 namespace
 {
-// Makes `consumer` wait for `value` on `producerQueue`, keeping one wait per foreign physical queue.
-void AddWaitValue(RGSubmission& consumer, uint32_t producerQueue, uint64_t value)
+// Passes arrive in submission order. Accesses in a submission wait at the same point and signal
+// the same value. A write waits on the last access, so it covers the last write that a read needs.
+void AddPlannedAccess(std::vector<Detail::PlannedAccess>& accesses, std::vector<uint32_t>& lastByResource,
+                      Detail::PlannedAccess access)
 {
-    if (value == 0 || producerQueue == consumer.PhysicalQueue)
-        return; // same physical queue: ordered by submission sequence
-    for (uint32_t i = 0; i < consumer.WaitCount; ++i)
+    uint32_t& last = lastByResource[access.Resource];
+    if (last != kInvalidId && accesses[last].Submission == access.Submission)
     {
-        RGSemaphoreWait& w = consumer.Waits[i];
-        if (w.Queue == producerQueue)
-        {
-            if (value > w.Value)
-                w.Value = value; // keep the latest value per producer queue
-            return;
-        }
+        accesses[last].Writes = accesses[last].Writes || access.Writes;
+        return;
     }
-    assert(consumer.WaitCount < kQueueCount && "one deduped wait per foreign physical queue");
-    consumer.Waits[consumer.WaitCount++] = RGSemaphoreWait{producerQueue, value};
+    last = static_cast<uint32_t>(accesses.size());
+    accesses.push_back(access);
 }
 } // namespace
 
-void RGGraph::AddCrossFrameWaits(RGSubmission& consumer, RGResourceId resource, bool writes)
+size_t RGGraph::PlannedImportAccessCount() const
 {
-    uint64_t values[kQueueCount];
-    m_CrossFrameAccesses.CollectWaits({m_ResourceCrossFramePhysical[resource], m_Resources[resource].Kind},
-                                      consumer.PhysicalQueue, writes, values);
-    for (uint32_t q = 0; q < kQueueCount; ++q)
-        AddWaitValue(consumer, q, values[q]);
-}
-
-void RGGraph::RecordCrossFrameAccess(RGResourceId resource, const RGSubmission& submission, bool writes)
-{
-    m_CrossFrameAccesses.Record({m_ResourceCrossFramePhysical[resource], m_Resources[resource].Kind},
-                                submission.PhysicalQueue, writes, submission.SignalValue);
+    return std::count_if(m_PlannedAccesses.begin(), m_PlannedAccesses.end(),
+                         [this](const Detail::PlannedAccess& a) { return IsImported(a.Resource); });
 }
 
 uint32_t RGGraph::WaitedSubmission(const RGSemaphoreWait& wait) const
@@ -52,7 +40,78 @@ uint32_t RGGraph::WaitedSubmission(const RGSemaphoreWait& wait) const
 
 void RGGraph::BuildSubmissionPlan(const uint8_t physicalQueueOfLogical[3])
 {
+    if (!m_SubmissionsPlanned)
+        PlanSubmissions(physicalQueueOfLogical);
+    BindSubmissionValues();
+}
+
+void RGGraph::BindSubmissionValues()
+{
+    if (m_Submissions.empty())
+        return;
+    // Timeline signal values come from PERSISTENT per-queue counters (m_QueueTimelineNext): frames
+    // overlap in flight, so restarting values per frame would collide with frame N-1's still-pending
+    // signals. On one queue, a later submission signals a larger value.
+    for (RGSubmission& s : m_Submissions)
+    {
+        s.SignalValue = ++m_QueueTimelineNext[s.PhysicalQueue];
+        s.WaitCount = 0;
+    }
+
+    // The value to wait for on each physical queue: the latest producing submission of this frame,
+    // and unfinished accesses to the same physical resources in earlier frames.
+    const uint32_t subCount = static_cast<uint32_t>(m_Submissions.size());
+    auto& waitValues = m_ScratchWaitValues;
+    waitValues.assign(static_cast<size_t>(subCount) * kQueueCount, 0);
+    for (uint32_t s = 0; s < subCount; ++s)
+        for (uint32_t q = 0; q < kQueueCount; ++q)
+            if (const uint32_t producer = m_SubmissionWaits[s].Producer[q]; producer != kInvalidId)
+                waitValues[s * kQueueCount + q] = m_Submissions[producer].SignalValue;
+    for (const Detail::PlannedAccess& access : m_PlannedAccesses)
+    {
+        const uint64_t physical = m_ResourceCrossFramePhysical[access.Resource];
+        if (!access.WaitsCrossFrame || physical == 0)
+            continue;
+        uint64_t values[kQueueCount];
+        m_CrossFrameAccesses.CollectWaits({physical, m_Resources[access.Resource].Kind},
+                                          m_Submissions[access.Submission].PhysicalQueue, access.Writes, values);
+        for (uint32_t q = 0; q < kQueueCount; ++q)
+            waitValues[access.Submission * kQueueCount + q] =
+                std::max(waitValues[access.Submission * kQueueCount + q], values[q]);
+    }
+    // One wait per foreign physical queue, in queue order. A submission on the same physical queue
+    // is ordered by submission sequence.
+    for (uint32_t s = 0; s < subCount; ++s)
+    {
+        RGSubmission& consumer = m_Submissions[s];
+        for (uint32_t q = 0; q < kQueueCount; ++q)
+        {
+            const uint64_t value = waitValues[s * kQueueCount + q];
+            if (value != 0 && q != consumer.PhysicalQueue)
+                consumer.Waits[consumer.WaitCount++] = RGSemaphoreWait{q, value};
+        }
+    }
+
+    // Record this frame's accesses to physical resources for the next frames' plans, after every wait
+    // above is derived so none of them reads this frame's own records.
+    for (const Detail::PlannedAccess& access : m_PlannedAccesses)
+    {
+        const uint64_t physical = m_ResourceCrossFramePhysical[access.Resource];
+        if (physical == 0)
+            continue;
+        const RGSubmission& submission = m_Submissions[access.Submission];
+        m_CrossFrameAccesses.Record({physical, m_Resources[access.Resource].Kind}, submission.PhysicalQueue,
+                                    access.Writes, submission.SignalValue);
+    }
+    m_CrossFrameAccesses.EndPlan();
+}
+
+void RGGraph::PlanSubmissions(const uint8_t physicalQueueOfLogical[kQueueCount])
+{
+    m_SubmissionsPlanned = true;
     m_Submissions.clear();
+    m_SubmissionWaits.clear();
+    m_PlannedAccesses.clear();
     // Frame-local by construction: rebuilt from the graph every frame, so no
     // placement state outlives a frame and none joins the device-rebuild
     // reprovision class.
@@ -68,10 +127,7 @@ void RGGraph::BuildSubmissionPlan(const uint8_t physicalQueueOfLogical[3])
 
     // 1. Partition the scheduled order into same-PHYSICAL-queue runs, maximal up
     //    to a pass that ends its submission (aliased logical queues — e.g.
-    //    MoltenVK compute==graphics — collapse into one submission). Timeline signal values come from PERSISTENT
-    //    per-queue counters (m_QueueTimelineNext) — frames overlap in flight, so
-    //    restarting values per frame would collide with frame N-1's still-pending
-    //    signals.
+    //    MoltenVK compute==graphics — collapse into one submission).
     auto& subOfSched = m_ScratchSubOfSched;
     subOfSched.assign(n, 0);
     for (uint32_t i = 0; i < n;)
@@ -92,8 +148,17 @@ void RGGraph::BuildSubmissionPlan(const uint8_t physicalQueueOfLogical[3])
         s.PhysicalQueue = phys;
         s.ScheduledFirst = first;
         s.ScheduledCount = i - first;
-        s.SignalValue = ++m_QueueTimelineNext[phys];
+        // Decide by the physical queue, not by the label: under a collapsed map a submission
+        // on the graphics queue carries the Compute label when its first pass declares compute.
+        const bool apartFromGraphics = phys != physicalQueueOfLogical[static_cast<uint32_t>(RGQueue::Graphics)];
+        for (uint32_t j = first; apartFromGraphics && j < i; ++j)
+            if (m_Passes[m_ScheduledOrder[j]].RequestsAsyncCompute)
+            {
+                s.AsyncComputeRequester = m_ScheduledOrder[j];
+                break;
+            }
         m_Submissions.push_back(s);
+        m_SubmissionWaits.emplace_back();
     }
 
     // 2. Derive waits from cross-queue producer->consumer hazards. Same-queue
@@ -115,6 +180,12 @@ void RGGraph::BuildSubmissionPlan(const uint8_t physicalQueueOfLogical[3])
         m_SubReadersSince.resize(resCount);
     for (auto& v : m_SubReadersSince)
         v.clear(); // capacity retained across frames
+
+    // The transient pool releases a resource at CPU frame end. A later frame can acquire it
+    // while another queue still uses it. On one queue the first barrier already orders reuse.
+    const bool trackTransients = physicalQueueOfLogical[0] != physicalQueueOfLogical[1] ||
+                                 physicalQueueOfLogical[0] != physicalQueueOfLogical[2];
+    m_ScratchLastPlannedAccess.assign(resCount, kInvalidId);
 
     EnsurePassAccessIndex();
 
@@ -147,12 +218,15 @@ void RGGraph::BuildSubmissionPlan(const uint8_t physicalQueueOfLogical[3])
         return false;
     };
 
+    // Keeps the latest producing submission per physical queue: its signal value is the largest
+    // (BindSubmissionValues).
     auto addWait = [&](uint32_t consumerSub, uint32_t producerSub)
     {
         if (producerSub == kInvalidId || producerSub == consumerSub)
             return;
-        const RGSubmission& prod = m_Submissions[producerSub];
-        AddWaitValue(m_Submissions[consumerSub], prod.PhysicalQueue, prod.SignalValue);
+        uint32_t& latest = m_SubmissionWaits[consumerSub].Producer[m_Submissions[producerSub].PhysicalQueue];
+        if (latest == kInvalidId || producerSub > latest)
+            latest = producerSub;
     };
 
     // Producer-tail placement for a cross-physical layout transition: the LATEST
@@ -234,11 +308,11 @@ void RGGraph::BuildSubmissionPlan(const uint8_t physicalQueueOfLogical[3])
             const RGAccessRecord& a = m_Accesses[m_PassAccIdx[k]];
             if (!IsWrite(a.Access))
             {
-                // An imported physical carries earlier frames' accesses, which still run on other
-                // queues while this frame's work starts. A read that transitions a layout writes
-                // the image.
-                if (m_ResourceCrossFramePhysical[a.Resource] != 0)
-                    AddCrossFrameWaits(m_Submissions[sub], a.Resource, readTransitionsLayout(p, a.Resource));
+                // A read that transitions a layout writes the image.
+                const bool transitionsLayout = readTransitionsLayout(p, a.Resource);
+                if (trackTransients || IsImported(a.Resource))
+                    AddPlannedAccess(m_PlannedAccesses, m_ScratchLastPlannedAccess,
+                                     {sub, a.Resource, transitionsLayout, true});
                 addWait(sub, lastWriterSub[a.Resource]); // RAW
                 // Wait on the most-recent read that TRANSITIONED this resource's
                 // layout: on a different physical queue that transition must
@@ -246,7 +320,6 @@ void RGGraph::BuildSubmissionPlan(const uint8_t physicalQueueOfLogical[3])
                 // layout. Same-physical producers are ordered by submission
                 // sequence — addWait no-ops them (closes Finding A, RAW-on-layout).
                 addWait(sub, lastLayoutProducerSub[a.Resource]);
-                const bool transitionsLayout = readTransitionsLayout(p, a.Resource);
                 if (transitionsLayout)
                 {
                     // WAR-on-layout: this read RE-TRANSITIONS the layout, so every
@@ -271,8 +344,9 @@ void RGGraph::BuildSubmissionPlan(const uint8_t physicalQueueOfLogical[3])
             const RGAccessRecord& a = m_Accesses[m_PassAccIdx[k]];
             if (IsWrite(a.Access))
             {
-                if (m_ResourceCrossFramePhysical[a.Resource] != 0)
-                    AddCrossFrameWaits(m_Submissions[sub], a.Resource, /*writes=*/true);
+                if (trackTransients || IsImported(a.Resource))
+                    AddPlannedAccess(m_PlannedAccesses, m_ScratchLastPlannedAccess,
+                                     {sub, a.Resource, /*Writes=*/true, true});
                 for (uint32_t rs : m_SubReadersSince[a.Resource])
                     addWait(sub, rs); // WAR
                 addWait(sub, lastWriterSub[a.Resource]); // WAW
@@ -366,29 +440,17 @@ void RGGraph::BuildSubmissionPlan(const uint8_t physicalQueueOfLogical[3])
         }
     }
 
-    // 5. Record this frame's accesses to imported physicals for the next frames' plans, after
-    //    every wait above is derived so none of them reads this frame's own records. An export
-    //    transition writes its image on the submission it is placed on.
-    for (uint32_t si = 0; si < n; ++si)
-    {
-        const RGPassId p = m_ScheduledOrder[si];
-        for (uint32_t k = m_PassAccOff[p]; k < m_PassAccOff[p + 1]; ++k)
-        {
-            const RGAccessRecord& a = m_Accesses[m_PassAccIdx[k]];
-            if (m_ResourceCrossFramePhysical[a.Resource] != 0)
-                RecordCrossFrameAccess(a.Resource, m_Submissions[subOfSched[si]],
-                                       IsWrite(a.Access) || readTransitionsLayout(p, a.Resource));
-        }
-    }
+    // 5. An export transition writes its image on the submission it is placed on. It waits for no
+    //    earlier frame (the accesses before it do), but the next frames order after it. Keep it
+    //    separate: merging it with a read would turn that read into a wait on earlier readers.
     if (exportBatch != nullptr)
     {
         for (uint32_t k = exportBatch->First; k < exportBatch->First + exportBatch->Count; ++k)
         {
-            if (m_ResourceCrossFramePhysical[m_Barriers[k].Resource] != 0)
-                RecordCrossFrameAccess(m_Barriers[k].Resource, m_Submissions[m_BarrierSub[k]], /*writes=*/true);
+            if (trackTransients || IsImported(m_Barriers[k].Resource))
+                m_PlannedAccesses.push_back({m_BarrierSub[k], m_Barriers[k].Resource, /*Writes=*/true, false});
         }
     }
-    m_CrossFrameAccesses.EndPlan();
 }
 
 } // namespace GameEngine::Rendering::RenderGraph

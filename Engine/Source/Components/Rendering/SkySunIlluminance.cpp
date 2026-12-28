@@ -1,6 +1,7 @@
 #include "Components/Rendering/SkySunIlluminance.h"
 
 #include "Components/Hierarchy.h"
+#include "Components/OneOfMany.h"
 #include "Components/Rendering/Light.h"
 #include "Components/Rendering/LightPhotometry.h"
 #include "Components/Rendering/SkyEnvironment.h"
@@ -48,23 +49,21 @@ ECS::EntityHandle LightSkyWouldDrive(const ECS::World& world, const SkyEnvironme
     return sky.SunLight;
 }
 
-ECS::EntityHandle RenderedSky(ECS::World& world)
+OneOfMany RenderedSkybox(ECS::World& world)
 {
-    // The same two scans, in the same order, as SkyEnvironmentSystem::Update: an HDRI skybox wins
-    // outright, else the first enabled Sky Environment the query visits.
-    bool hdriSkybox = false;
-    world.Query<ECS::Read<Skybox>>().Each([&](const Skybox& box) {
-        hdriSkybox = hdriSkybox || box.HDRIAssetGuid[0] != '\0';
-    });
-    if (hdriSkybox)
-        return {};
-
-    ECS::EntityHandle rendered{};
-    world.Query<ECS::Read<SkyEnvironment>>().Each([&](ECS::EntityHandle entity, const SkyEnvironment&) {
-        if (!rendered.IsValid())
-            rendered = entity;
+    OneOfMany rendered(world);
+    world.Query<ECS::Read<Skybox>>().Each([&rendered](ECS::EntityHandle entity, const Skybox& box) {
+        if (box.HDRIAssetGuid[0] != '\0')
+            rendered.Offer(entity);
     });
     return rendered;
+}
+
+ECS::EntityHandle RenderedSky(ECS::World& world)
+{
+    if (RenderedSkybox(world).Entity().IsValid())
+        return {};
+    return FindOneOfMany<SkyEnvironment>(world).Entity();
 }
 
 ECS::EntityHandle DrivenSunLight(ECS::World& world)
@@ -117,13 +116,15 @@ ECS::EntityHandle ResolvedSunLight(ECS::World& world, const SkyEnvironment& sky)
     //
     // Brightest by resolved ILLUMINANCE: the finalized list's contribution order weights by range
     // squared, which a directional light does not have (FinalizeWorldLights documents the residual),
-    // and the question here is which light is the sun. The first visited wins a tie.
+    // and the question here is which light is the sun. Of two equal lights the lower handle wins, as in
+    // the sort of FinalizeWorldLights, so the sky and the shadows take the same one.
     ECS::EntityHandle brightest{};
     float brightestUnitless = 0.0f;
     world.Query<ECS::Read<Light>>().Each(
         [&](ECS::EntityHandle entity, const Light& light) {
             const float unitless = SunCandidateUnitless(light);
-            if (unitless > brightestUnitless)
+            if (unitless > brightestUnitless ||
+                (brightest.IsValid() && unitless == brightestUnitless && entity < brightest))
             {
                 brightestUnitless = unitless;
                 brightest = entity;

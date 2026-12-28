@@ -36,7 +36,7 @@ MPL v2 applies to exactly these two files, which carry the SPDX identifier:
 - `Engine/Modules/TerrainECS/Source/Erosion/ErosionFilter.cpp`
 
 Every notice set carries a copy of these two files, as built: `ErosionFilter.h`
-and `ErosionFilter.cpp` in this folder, and the same text under their own
+and `ErosionFilter.cpp` in its `Runevision-Erosion-Filter/` folder, and the same text under their own
 headings in the combined `THIRD_PARTY_NOTICES.md`. The engine's public
 repository, https://github.com/Game-Crafters-Guild/OpenEngine, holds them too,
 at the two paths above.
@@ -61,11 +61,14 @@ kernel — it carries the same header.
 - **Edge rounding as a continuous knob.** Upstream's "straight gullies" is a
   discrete choice between `sign(sin)` and `sin`. Here `ErosionEdgeRounding`
   interpolates between them so the crease sharpness is authorable.
+- **The mask contribution at a gully's ridges and creases.** The post describes
+  it in prose only. Here it is `ease_out(|sin| / width)` of the gully's own
+  wave, with a width of 0.3 up to edge rounding 0.5 that widens smoothly to
+  1 at edge rounding 1. It fades the finer octaves where the sign above
+  turns their direction, so the height has no step there.
 - **Named constants.** The cell-jitter, normalisation gain, slope reference,
   and per-octave lacunarity/persistence are named constants rather than authored
   fields, per the design doc's exposure decision.
 - **Scale-free masking.** The slope mask and altitude fade target are normalised
   by the base fBM's analytic amplitude envelope so the same erosion parameters
   behave consistently across terrain height scales and world sizes.
-
-Design record: "Terrain World-Editing UX", §5.3 (c), in the support repository.

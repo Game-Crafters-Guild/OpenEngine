@@ -2,13 +2,11 @@
 // badge preferences with the editor's VCS provider registry. Lives in the
 // svn-vcs Editor-kind package module: the editor core carries no SVN code.
 
-#include "SVNCommandExecutor.h"
 #include "SVNIntegration.h"
 #include "SVNSettings.h"
 
 #include "Editor/Vcs/EditorVcsProviderRegistry.h"
 #include "Editor/Vcs/VcsSettingsUi.h"
-#include "Logger/Logger.h"
 #include "UI/Controls/Button.h"
 #include "UI/Controls/CollapsibleInfoCard.h"
 #include "UI/Controls/Label.h"
@@ -20,6 +18,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <system_error>
 
@@ -571,14 +570,14 @@ void RegisterSvnVcsProvider()
         return std::filesystem::exists(marker, ec) && std::filesystem::is_directory(marker, ec);
     };
     descriptor.Integration = []() -> IVCSIntegration& { return SVNIntegration::GetInstance(); };
-    descriptor.Initialize = [](const std::filesystem::path& projectRoot,
+    descriptor.Initialize = [](const std::filesystem::path& projectRoot, VCSStatusPollHost& statusPolls,
                                std::function<void()> statusChanged) {
         auto& svn = SVNIntegration::GetInstance();
         SVNSettings settings;
         (void)settings.Load();
 
         const std::filesystem::path exe = settings.GetSVNExecutable();
-        const bool ok = exe.empty() ? svn.Initialize(projectRoot) : svn.Initialize(projectRoot, exe);
+        const bool ok = svn.Initialize(projectRoot, statusPolls, exe);
         if (!ok)
             return false;
 
@@ -586,26 +585,8 @@ void RegisterSvnVcsProvider()
         svn.SetStatusChangedCallback(std::move(statusChanged));
         return true;
     };
-    descriptor.GetBaseContent = [](const std::filesystem::path& filePath) -> std::string {
-        auto& svn = SVNIntegration::GetInstance();
-        if (!svn.IsRepository())
-            return {};
-
-        std::error_code ec;
-        const std::filesystem::path relPath =
-            std::filesystem::relative(filePath, svn.GetRepositoryRoot(), ec);
-        if (ec)
-            return {};
-
-        const std::vector<std::string> catArgs = {"cat", "-r", "BASE", relPath.generic_string()};
-        auto result = SVNCommandExecutor::Execute(svn.GetExecutable(), svn.GetRepositoryRoot(),
-                                                  catArgs, true);
-        if (!result.success)
-        {
-            Logger::Log::Warning("SVN: cat failed for {}", relPath.string());
-            return {};
-        }
-        return result.output;
+    descriptor.GetBaseContent = [](const std::filesystem::path& filePath) -> std::optional<std::string> {
+        return SVNIntegration::GetInstance().ReadBaseContent(filePath);
     };
     descriptor.OpenExternalDiff = [](const std::filesystem::path& filePath) {
         auto& svn = SVNIntegration::GetInstance();

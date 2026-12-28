@@ -251,8 +251,8 @@ TEST(ProgramCandidatesTests, ASecondSearchFindsAProgramInstalledAfterTheFirst)
     const std::vector<ProgramCandidate> candidates = provider.FindCandidates(search.Roots, CancelToken{});
     ASSERT_EQ(candidates.size(), 1u);
     EXPECT_EQ(candidates[0].Path, Shown(program));
-    EXPECT_EQ(provider.NoCandidateText(), "Claude Code was not found on PATH or in its install folders. Install it "
-                                          "from claude.com/claude-code, then click Find it again.");
+    EXPECT_EQ(provider.NoCandidateText(), "Claude Code was not found on PATH or in its install folders. Install "
+                                          "Claude Code from claude.com/claude-code, then click Find it again.");
 }
 
 TEST(ProgramCandidatesTests, CodexIsFoundInAnEditorExtensionFolderByItsExactName)
@@ -293,7 +293,7 @@ TEST(ProgramCandidatesTests, ACommandScriptAndAnAppAliasAreRefusedWithoutStartin
     EXPECT_EQ(candidates[1].Path, Shown(cmd));
     EXPECT_FALSE(candidates[1].Usable);
     EXPECT_EQ(candidates[1].Reason,
-              "A command script, which the editor does not run. Use claude.exe; install it from "
+              "A command script, which the editor does not run. Use claude.exe; install Claude Code from "
               "claude.com/claude-code.");
     EXPECT_FALSE(std::filesystem::exists(marker)) << "Find it started the script";
 }

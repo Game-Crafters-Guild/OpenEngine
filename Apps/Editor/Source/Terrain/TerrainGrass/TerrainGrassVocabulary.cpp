@@ -1,5 +1,10 @@
 #include "Terrain/TerrainGrass/TerrainGrassVocabulary.h"
 
+#include "Types/StringUtils.h"
+
+#include <array>
+#include <format>
+
 namespace GameEngine::Editor::TerrainGrassVocabulary
 {
 
@@ -40,17 +45,22 @@ std::string RangeTooltip()
            "distance is what pays for it, so a high density spends range.";
 }
 
-std::string RangeFitNote(float authoredRange, float deliveredRange, bool textureCards)
+std::string RangeFitNote(float authoredRange, float deliveredRange, bool textureCards, float densityScale)
 {
+    if (densityScale <= 0.0f)
+        return "Grass is off for this session. Restart without GE_TERRAIN_GRASS_DENSITY_SCALE to restore it.";
+    std::string note;
+    if (densityScale < 1.0f)
+        note = std::format("GE_TERRAIN_GRASS_DENSITY_SCALE sets near density to {:g}% for this session.", densityScale * 100.0f);
     if (!(deliveredRange > 0.0f) || deliveredRange >= authoredRange - 0.5f)
-        return {};
+        return note;
     // Names the density the fit was actually run on. A card terrain is fitted on cards/m², so
     // telling its author to lower a blade density would name a dial that did not shorten anything.
-    const std::string unit = textureCards ? "Cards per m²" : "Blades per m²";
-    return "Grass reaches about " + std::to_string(static_cast<int>(deliveredRange + 0.5f)) + " m of the "
-        + std::to_string(static_cast<int>(authoredRange + 0.5f)) + " m range: the per-view instance "
-        "budget is full at this density. " + unit + " at the camera are unaffected. To reach farther, "
-        "raise Density Falloff (Advanced) or lower the density.";
+    const std::string unit = textureCards ? "cards per m²" : "blades per m²";
+    const std::string range = "Grass reaches about " + std::to_string(static_cast<int>(deliveredRange + 0.5f)) + " m of the "
+        + std::to_string(static_cast<int>(authoredRange + 0.5f)) + " m range. The per-view instance "
+        "budget limits range. To reach farther, raise Density Falloff (Advanced) or lower the density in " + unit + ".";
+    return note.empty() ? range : Join(std::array<std::string_view, 2>{note, range}, " ");
 }
 
 } // namespace GameEngine::Editor::TerrainGrassVocabulary

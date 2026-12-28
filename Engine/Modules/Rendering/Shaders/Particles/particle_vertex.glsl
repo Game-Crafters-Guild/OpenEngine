@@ -8,6 +8,7 @@ layout(location = 1) in vec3 aNormal;
 layout(location = 2) in vec2 aUV0;
 
 #include "Includes/particle_billboard.glsl"
+#include "Includes/particle_coverage.glsl"
 #include "Includes/particle_mesh_animation.glsl"
 #include "Includes/view_params.glsl"
 #if !defined(GE_USER_PARTICLE_LIT)
@@ -51,9 +52,11 @@ void ModifyVertex(inout VertexOutput v, InstanceData inst)
     v.custom0 = inst.custom0;
     v.particleAnimation = inst.particleAnimation;
 #if !defined(GE_USER_PARTICLE_LIT)
-    // Unlit colour and emission are relative to the view's exposure (particle_surface.glsl). The exposure
-    // is the same for the whole draw, so it is read here, per vertex, never per fragment.
-    v.particleColorScale = 1.0 / GE_ViewExposureScale();
+    // Unlit colour and emission take the material's exposure weight (particle_surface.glsl). The exposure
+    // is the same for the whole draw, so it is read here, per vertex, never per fragment. At the physical
+    // weight 1 the factor is exactly 1 and the exposure is not read.
+    v.particleColorScale = Props.emissiveExposureWeight < 1.0
+        ? GE_EmissiveExposureScale(Props.emissiveExposureWeight, GE_ViewExposureScale()) : 1.0;
 #endif
     if (inst.particleGeometry == 2u)
     {
@@ -103,14 +106,29 @@ void ModifyVertex(inout VertexOutput v, InstanceData inst)
         vec3 rotatedRight = basis[0], rotatedUp = basis[1];
         height += length(velocity) * max(inst.particleAnimation.z, 0.0);
         if (inst.particleGeometry == 2u) height = inst.particleAnimation.w;
+        vec3 viewCenter = (Cam.uVRel * vec4(centerRel, 1.0)).xyz;
+        // A sprite thinner than a pixel is drawn a pixel wide at the opacity of its true area (GE_ParticleHeldSize)
+        // under a blend that adds its light by area (SubpixelHold, ParticleMaterials.cpp). At 2 its colour adds
+        // light apart from the alpha and takes the true area too.
+        float holdColorScale = 1.0;
+        if (Props.subpixelHold > 0.5)
+        {
+            float pixelSize = GE_ParticlePixelSize((Cam.uP * vec4(viewCenter, 1.0)).w, Cam.uP[1][1], ge_screenSize.y);
+            float opacityScale;
+            vec2 held = GE_ParticleHeldSize(vec2(width, height), pixelSize, opacityScale);
+            width = held.x;
+            height = held.y;
+            v.custom0.a *= opacityScale;
+            holdColorScale = Props.subpixelHold > 1.5 ? opacityScale : 1.0;
+        }
         // A sprite close to the camera fades out before the near plane can cut it; at 0 its corners
         // collapse onto the centre and it rasterizes nothing. The extent multiplies the corner offsets
         // by exactly 1 otherwise, so a sprite outside the fade lands on the same pixels as without it.
         float nearFade = GE_ParticleFadesNearCamera(alignment, inst.particleAnimation.z)
-            ? GE_ParticleNearFade((Cam.uVRel * vec4(centerRel, 1.0)).xyz, 0.5 * length(vec2(width, height)), ge_viewRanges.x)
+            ? GE_ParticleNearFade(viewCenter, 0.5 * length(vec2(width, height)), ge_viewRanges.x)
             : 1.0;
         v.custom0.a *= nearFade;
-        v.particleNearFade = nearFade;
+        v.particleColorFade = GE_ParticleNearFadeColorScale(nearFade, Props.nearFadeColorExponent) * holdColorScale;
         float extent = nearFade > 0.0 ? 1.0 : 0.0;
         v.position = center + rotatedRight * (aPosition.x * width * extent) + rotatedUp * (aPosition.z * height * extent);
         v.normal = basis[2];

@@ -15,6 +15,7 @@
 #include <fstream>
 #include <map>
 #include <sstream>
+#include <string_view>
 
 namespace fs = std::filesystem;
 
@@ -46,6 +47,31 @@ std::map<std::string, std::string> JsonFiles(const fs::path& dir)
         if (it->path().extension() == ".json")
             files[Utf8Text(it->path().filename())] = ReadFile(it->path());
     return files;
+}
+
+std::string ScanProbeDescription(const std::string& headerText, const char* tag)
+{
+    GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory(tag));
+    const fs::path include = scratch.Path() / "Modules" / "Probe" / "Include" / "Probe";
+    fs::create_directories(include);
+    std::ofstream(include / "ProbeScriptApi.h", std::ios::binary) << headerText;
+    const fs::path apiDir = scratch.Path() / "engine-api";
+    std::ostringstream out;
+    std::ostringstream err;
+    const int exitCode = GameEngine::ComponentScanner::Run(
+        {"--api-modules", Utf8Text(scratch.Path() / "Modules"), "--emit-api", Utf8Text(apiDir)}, out, err);
+    EXPECT_EQ(0, exitCode) << err.str();
+    return ReadFile(apiDir / "Probe.json");
+}
+
+std::string HashFieldInJson(const std::string& json)
+{
+    constexpr std::string_view kHashKey = "\"hash\": \"";
+    const std::size_t key = json.find(kHashKey);
+    if (key == std::string::npos)
+        return {};
+    const std::size_t start = key + kHashKey.size();
+    return json.substr(start, json.find('"', start) - start);
 }
 
 struct Refusal
@@ -403,4 +429,62 @@ TEST(ScriptApi, AMarkerAboveALineOfVerticalTabsAndFormFeedsIsRefused)
     EXPECT_NE(std::string::npos, err.str().find("ProbeScriptApi.h:5: the marker has no declaration directly below it: a blank line "
                                                 "ends the run"))
         << err.str();
+}
+
+// A record field's leading /// lines reach the description as "doc", blank-line-separated and plain //
+// comments do not, undocumented fields omit "doc", and field docs do not alter the module ABI hash.
+TEST(ScriptApi, RecordFieldsCarryTheirDocInTheDescriptionAndIgnoreUnattachedComments)
+{
+    const std::string documented = ScanProbeDescription("#pragma once\n"
+                                                        "namespace GameEngine::Probe::Script\n"
+                                                        "{\n"
+                                                        "/// Distance attenuation settings.\n"
+                                                        "// @ge-script\n"
+                                                        "struct Falloff\n"
+                                                        "{\n"
+                                                        "    /// Distance in meters; finite and > 0 & < max.\n"
+                                                        "    float minDistance = 1.0f;\n"
+                                                        "    /// Steepness multiplier for the curve.\n"
+                                                        "    ///\n"
+                                                        "    /// Clamped to at least 0.\n"
+                                                        "    float rolloff = 1.0f;\n"
+                                                        "    /// Separated by a blank line.\n"
+                                                        "\n"
+                                                        "    // Plain comment.\n"
+                                                        "    bool enabled = true;\n"
+                                                        "    float weight = 0.5f;\n"
+                                                        "};\n"
+                                                        "} // namespace GameEngine::Probe::Script\n",
+                                                        "ComponentScannerFieldDoc");
+
+    const std::string undocumented = ScanProbeDescription("#pragma once\n"
+                                                          "namespace GameEngine::Probe::Script\n"
+                                                          "{\n"
+                                                          "/// Distance attenuation settings.\n"
+                                                          "// @ge-script\n"
+                                                          "struct Falloff\n"
+                                                          "{\n"
+                                                          "    float minDistance = 1.0f;\n"
+                                                          "    float rolloff = 1.0f;\n"
+                                                          "    bool enabled = true;\n"
+                                                          "    float weight = 0.5f;\n"
+                                                          "};\n"
+                                                          "} // namespace GameEngine::Probe::Script\n",
+                                                          "ComponentScannerNoFieldDoc");
+
+    EXPECT_NE(std::string::npos, documented.find("\"doc\": \"Distance in meters; finite and > 0 & < max.\"")) << documented;
+    EXPECT_NE(std::string::npos, documented.find("\"doc\": \"Steepness multiplier for the curve.\\nClamped to at least 0.\""))
+        << documented;
+    EXPECT_EQ(std::string::npos, documented.find("Separated by a blank line")) << documented;
+    EXPECT_EQ(std::string::npos, documented.find("Plain comment")) << documented;
+
+    constexpr std::string_view kDocKey = "\"doc\":";
+    std::size_t docCount = 0;
+    for (std::size_t pos = 0; (pos = documented.find(kDocKey, pos)) != std::string::npos; pos += kDocKey.size())
+        ++docCount;
+    EXPECT_EQ(3u, docCount) << "one doc on the record and two on its documented fields\n" << documented;
+
+    const std::string documentedHash = HashFieldInJson(documented);
+    ASSERT_FALSE(documentedHash.empty());
+    EXPECT_EQ(HashFieldInJson(undocumented), documentedHash) << "field docs must not change the ABI hash";
 }

@@ -218,7 +218,11 @@ namespace
     }
 } // namespace
 
-ToolbarDragDrop::ToolbarDragDrop() = default;
+ToolbarDragDrop::ToolbarDragDrop()
+    : m_PreferencesRepaired(
+          SubscribePreferencesRepaired([this] { LoadButtonOrder(m_OrderRoot.Get(), m_OrderContainers); }))
+{
+}
 ToolbarDragDrop::~ToolbarDragDrop() = default;
 
 void ToolbarDragDrop::Setup(UIElement* ghostRoot, const std::vector<ContainerConfig>& containers,
@@ -521,6 +525,8 @@ void ToolbarDragDrop::SaveButtonOrder(UIElement* container, const std::string& s
 void ToolbarDragDrop::LoadButtonOrder(UIElement* searchRoot, const std::vector<ContainerConfig>& containers)
 {
     if (!searchRoot) return;
+    m_OrderRoot = UIElement::MakeWeakRef(searchRoot);
+    m_OrderContainers = containers;
 
     SettingsStore prefs = OpenEditorPreferences();
     std::string err;

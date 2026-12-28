@@ -93,10 +93,10 @@ Private class whose working buffers belong to the solver instance; a solve never
 Wraps Recast (baking) and Detour (runtime queries) behind a Pimpl.
 
 - `Initialize(settings, layout)` -- an empty tiled dtNavMesh: tiles of `kNavMeshTileCells` (64) cells, the agent and the one `CellSize` dial in `NavMeshSettings`; every other Recast parameter is derived from them
-- `BuildTile(settings, layout, x, z, geometry)` -- the Recast pipeline for one tile (heightfield, filtering, compact heightfield, erosion, regions, contours, poly mesh, detail mesh, Detour tile data); reads only its arguments, so it runs on job threads
+- `BuildTile(settings, layout, x, z, geometry)` -- the Recast pipeline for one tile (heightfield, filtering, compact heightfield, erosion, regions, contours, poly mesh), then the heights from the tile's own triangles (`GroundDetail/`: each polygon corner on the ground under it, and a detail mesh fitted to the ground, so an agent stands at the ground's height and not at a voxel's), then the Detour tile data; reads only its arguments, so it runs on job threads
 - `AddTile` / `RemoveTile` -- swap one tile in the mesh on the querying thread
 - `FindPath` -- `dtNavMeshQuery::findPath` + `findStraightPath`, results stored in PathBuffer
-- Debug mesh extraction for visualization
+- Debug mesh extraction for visualization: the detail triangles, the surface that an agent stands on
 
 All behind `#if GE_PATHFINDING_BACKEND_DETOUR`. When disabled, all methods return false/empty.
 
@@ -109,7 +109,10 @@ Wraps Detour's `dtCrowd` for navmesh obstacle avoidance.
 - `SetAgentTarget` / `GetAgentTarget` -- destination management
 - `GetAgentPosition` / `GetAgentVelocity` -- read simulation results
 - `Update(deltaTime)` -- steps the crowd simulation
-- `GetAgentCount()` -- the active agents of the current start
+- `GetAgentCount()` -- the active agents of the current start, without the passive members
+- `AddPassiveMember` / `PlacePassiveMember` / `GetPassiveMemberSerial` -- bodies the crowd never moves (Detour agents in `DT_CROWDAGENT_STATE_INVALID`), placed by their owner before each step; the agents separate from them, avoid them and collide with them. A member joins only where the mesh has a tile under it or next to it; in a full crowd an agent takes the place of the member farthest from its nearest agent
+- `IsAgentAtTargetMember` -- the agent touches the passive member that its target lies at; on the way, it steers without separation and avoidance once that member is within its collision query range
+- A full crowd logs, once per start, the first member it refuses and the first agent it refuses
 - `GetGeneration()` -- counts the starts, so a handle from an earlier start never names a slot
 
 #### NavigationWorld

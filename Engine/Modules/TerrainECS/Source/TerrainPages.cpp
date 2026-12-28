@@ -190,6 +190,26 @@ void AppendWindowPages(const PageRequestTerrain& shape, const PageStreaming::Pag
     out.push_back(PageStreaming::PageAddress{0, 0, nearX, nearZ});
 }
 
+// The pages [First, End) of one axis.
+struct PageRange
+{
+    uint32 First = 0;
+    uint32 End = 0;
+};
+
+// The level-0 pages of one axis under `length` meters from `offset`, an offset from the footprint's corner. None beside
+// the footprint or for a degenerate placement. The last page holds the footprint's far edge too.
+PageRange PagesUnder(float64 offset, float64 length, float64 pageMeters, uint32 pages)
+{
+    const float64 first = offset / pageMeters;
+    const float64 last = (offset + length) / pageMeters;
+    if (pages == 0 || !(last >= 0.0 && first <= static_cast<float64>(pages)))
+        return {};
+    const float64 farthest = static_cast<float64>(pages - 1u);
+    return {static_cast<uint32>(std::clamp(std::floor(first), 0.0, farthest)),
+            static_cast<uint32>(std::clamp(std::floor(last), 0.0, farthest)) + 1u};
+}
+
 // Every level-0 page, when the level has at most kWholeLevel0WindowPages pages and its height pages
 // fit `cpuBytes`.
 void AppendWholeLevel0(const PageStreaming::PageStoreLevel& level0, uint64 cpuBytes,
@@ -394,6 +414,11 @@ void TerrainPages::ReportPlanetRefusal(ECS::EntityHandle planet, const std::stri
     LogChangedRefusal(m_PlanetRefusals.GetOrInsert(planet), refusal);
 }
 
+bool TerrainPages::IsPlanetRefused(ECS::EntityHandle planet) const
+{
+    return m_PlanetRefusals.Contains(planet);
+}
+
 void TerrainPages::Configure(PagedTerrain& terrain, const PagedTerrainRequest& request)
 {
     const bool sameSource = terrain.Stream != 0 && terrain.SourceIdentity == request.SourceIdentity &&
@@ -414,6 +439,7 @@ void TerrainPages::Configure(PagedTerrain& terrain, const PagedTerrainRequest& r
     if (!sameSource)
     {
         m_Residency.Configure(terrain.Stream, kHeightPageField, request.Source);
+        m_AskedPages.Forget(terrain.Stream);
         terrain.SourceIdentity = request.SourceIdentity;
     }
     terrain.Overlay = request.Overlay;
@@ -515,6 +541,7 @@ void TerrainPages::Request(const PagedTerrainRequest& request, std::span<const M
 void TerrainPages::RequestPlanet(const PlanetPagedRequest& request, std::span<const Mathematics::Vector3> cameras,
                                  const PageLevelView& view)
 {
+    m_PlanetRefusals.Erase(request.Planet);
     if (m_FramesInFlight == 0)
         return; // the field's cache is configured by the first Update
     PagedPlanet& planet = m_Planets.GetOrInsert(request.Planet);
@@ -528,6 +555,7 @@ void TerrainPages::RequestPlanet(const PlanetPagedRequest& request, std::span<co
         planet.Identity = request.SourceIdentity;
         planet.Label = request.Name.empty() ? "planet " + request.Planet.ToString() : std::string(request.Name);
         m_Residency.Configure(planet.Stream, kHeightPageField, request.Source);
+        m_AskedPages.Forget(planet.Stream);
         PlanetPageRequestTerrain shape = request.Shape;
         shape.CacheSlots = m_SlotCount;
         shape.Heights = request.Source.Generated;
@@ -582,13 +610,16 @@ void TerrainPages::RequestPlanet(const PlanetPagedRequest& request, std::span<co
     m_Cameras.clear();
     for (const Mathematics::Vector3& camera : cameras)
         m_Cameras.push_back(DiscCamera(Mathematics::WorldPosition::FromVector3(camera)));
-    planet.FitPasses = 0;
-    if (request.FitToSlots)
-        planet.FitPasses = planet.Requester.BuildWithinSlots(m_Cameras, view, m_SlotCount, m_Wants).Passes;
-    else
-        planet.Requester.Build(m_Cameras, view, m_Wants);
-    m_Residency.Request(planet.Stream, m_Wants);
-    planet.WantedPages = m_Wants;
+    PageSlotFit fit;
+    const bool built = request.FitToSlots
+                           ? planet.Requester.BuildWithinSlots(m_Cameras, view, m_SlotCount, m_Wants, fit)
+                           : planet.Requester.Build(m_Cameras, view, m_Wants);
+    if (built) // else parked cameras: the last request stands
+    {
+        planet.FitPasses = fit.Passes;
+        m_Residency.Request(planet.Stream, m_Wants);
+        planet.WantedPages = m_Wants;
+    }
     RequestPlanetCpuWindows(planet, cameras);
 }
 
@@ -619,6 +650,9 @@ void TerrainPages::RequestPlanetCpuWindows(PagedPlanet& planet, std::span<const 
         !SameBits<Mathematics::WorldPosition>(std::span(&planet.BodyPagesCenter, 1), std::span(&planet.Center, 1)))
         BuildPlanetCpuWindow(planet, cameras);
     m_Residency.RequestCpu(planet.Stream, static_cast<uint32>(planet.Requester.Levels().size()), planet.CpuWindow);
+    m_WindowPages.clear();
+    m_AskedPages.Append(planet.Stream, m_WindowPages);
+    m_Residency.RequestCpuOnWorkers(planet.Stream, m_WindowPages);
 }
 
 void TerrainPages::BuildPlanetCpuWindow(PagedPlanet& planet, std::span<const Mathematics::Vector3> cameras)
@@ -817,6 +851,7 @@ void TerrainPages::StreamCounts(std::vector<PageStreamCounts>& out) const
         counts.Planet = true;
         counts.FitPasses = planet.FitPasses;
         counts.PagesProduced = m_Residency.PagesProduced(planet.Stream);
+        counts.PagesWalked = planet.Requester.PagesWalked();
         CountWantedPages(*cache, planet.Stream, planet.WantedPages,
                          static_cast<uint32>(planet.Requester.Levels().size()), counts);
         AppendPlanetTable(planet, counts);
@@ -877,12 +912,14 @@ void TerrainPages::RequestCpuWindows(PagedTerrain& terrain, std::span<const Math
     const PageStreaming::PageStoreLevel& level0 = terrain.Table.Levels().front();
     for (const Mathematics::WorldPosition& camera : cameras)
         AppendWindowPages(terrain.Shape, level0, camera, m_WindowPages);
-    for (const Mathematics::WorldPosition& center : m_ReaderWindowCenters)
-        AppendWindowPages(terrain.Shape, level0, center, m_WindowPages);
     AppendPointWindows(terrain, cameras);
     // After the point windows: a synchronous fetch serves the pages near a camera or a ground point first.
     AppendWholeLevel0(level0, m_Profile.CpuBytes / kPointWindowBudgetDivisor, m_WindowPages);
     m_Residency.RequestCpu(terrain.Stream, terrain.Requester.FirstPinnedLevel(), m_WindowPages);
+
+    // A reader waits for its pages, so the frame does not read them.
+    m_AskedPages.Append(terrain.Stream, terrain.ReaderPages);
+    m_Residency.RequestCpuOnWorkers(terrain.Stream, terrain.ReaderPages);
 }
 
 void TerrainPages::AppendPointWindows(PagedTerrain& terrain, std::span<const Mathematics::WorldPosition> cameras)
@@ -1114,9 +1151,31 @@ void TerrainPages::SetGroundPoints(const GroundPointList& points)
         m_GroundSourceRadii.assign(m_GroundSourceCount, 0.0f);
 }
 
-void TerrainPages::RequestReaderWindow(const Mathematics::WorldPosition& center)
+bool TerrainPages::RequestFinestPages(const TerrainHandle& terrain, const Mathematics::WorldPosition& anchor,
+                                      const Mathematics::Rect& area)
 {
-    m_ReaderWindowCenters.push_back(center);
+    PagedTerrain* paged = m_Terrains.Find(terrain.Index);
+    if (!paged || paged->Generation != terrain.Generation || paged->Table.Levels().empty())
+        return true;
+    const PageStreaming::PageStoreLevel& level0 = paged->Table.Levels().front();
+    const PageRequestTerrain& shape = paged->Shape;
+    constexpr float64 kOwned = PageStreaming::kPageOwnedSamples;
+    // One sample more on each side: the normal of a hit reads the heights beside it.
+    const float64 sampleX = shape.Level0TexelX();
+    const float64 sampleZ = shape.Level0TexelZ();
+    const PageRange x = PagesUnder(anchor.X + area.X - shape.Corner.ExactX() - sampleX, area.Width + 2.0 * sampleX,
+                                   sampleX * kOwned, level0.PagesX);
+    const PageRange z = PagesUnder(anchor.Z + area.Y - shape.Corner.ExactZ() - sampleZ, area.Height + 2.0 * sampleZ,
+                                   sampleZ * kOwned, level0.PagesZ);
+    bool landed = true;
+    for (uint32 pageZ = z.First; pageZ < z.End; ++pageZ)
+        for (uint32 pageX = x.First; pageX < x.End; ++pageX)
+        {
+            const PageStreaming::PageAddress page{0, 0, pageX, pageZ};
+            landed = !m_Residency.LoadProgress(paged->Stream, page).HoldsReader() && landed;
+            paged->ReaderPages.push_back(page);
+        }
+    return landed;
 }
 
 bool TerrainPages::FetchFinestPage(const TerrainHandle& terrain, const Mathematics::WorldPosition& worldPoint)
@@ -1148,6 +1207,49 @@ std::span<const PageStreaming::PageAddress> TerrainPages::CpuWindowPages(const T
     if (!paged || paged->Generation != terrain.Generation)
         return {};
     return m_Residency.CpuWindow(paged->Stream);
+}
+
+PageStreaming::PageLoadProgress TerrainPages::LoadProgress(const TerrainHandle& terrain,
+                                                           const PageStreaming::PageAddress& page) const
+{
+    const PagedTerrain* paged = m_Terrains.Find(terrain.Index);
+    if (!paged || paged->Generation != terrain.Generation)
+        return {};
+    return m_Residency.LoadProgress(paged->Stream, page);
+}
+
+PageStreaming::PageLoadProgress TerrainPages::LoadProgress(ECS::EntityHandle planet,
+                                                           const PageStreaming::PageAddress& page) const
+{
+    const PagedPlanet* paged = m_Planets.Find(planet);
+    if (!paged || paged->Stream == 0)
+        return {};
+    return m_Residency.LoadProgress(paged->Stream, page);
+}
+
+PageStreaming::PageLoadProgress TerrainPages::AskForPage(const TerrainHandle& terrain,
+                                                         const PageStreaming::PageAddress& page)
+{
+    const PagedTerrain* paged = m_Terrains.Find(terrain.Index);
+    if (!paged || paged->Generation != terrain.Generation)
+        return {};
+    return AskForPage(paged->Stream, page);
+}
+
+PageStreaming::PageLoadProgress TerrainPages::AskForPage(ECS::EntityHandle planet,
+                                                         const PageStreaming::PageAddress& page)
+{
+    const PagedPlanet* paged = m_Planets.Find(planet);
+    if (!paged || paged->Stream == 0)
+        return {};
+    return AskForPage(paged->Stream, page);
+}
+
+PageStreaming::PageLoadProgress TerrainPages::AskForPage(uint32 stream, const PageStreaming::PageAddress& page)
+{
+    const PageStreaming::PageLoadProgress progress = m_Residency.LoadProgress(stream, page);
+    m_AskedPages.Ask(PageStreaming::CachedPage{stream, page}, progress.HoldsReader());
+    return progress;
 }
 
 void LogPageResidencyChange(std::string_view label, std::string_view stream, const PageTable& table,
@@ -1212,6 +1314,7 @@ void TerrainPages::Update(uint64 frameIndex, float32 deltaSeconds, bool teleport
         if (!terrain.Requested)
             m_Forgotten.push_back(key);
         terrain.Requested = false;
+        terrain.ReaderPages.clear(); // a reader that still waits asks again
     }
     for (uint32 key : m_Forgotten)
     {
@@ -1221,6 +1324,7 @@ void TerrainPages::Update(uint64 frameIndex, float32 deltaSeconds, bool teleport
         Logger::Log::Info("Terrain pages: {} (terrain {} generation {}) stops streaming its height pages",
                           forgotten.Label, key, forgotten.Generation);
         m_Residency.Forget(forgotten.Stream);
+        m_AskedPages.Forget(forgotten.Stream);
         m_Terrains.Erase(key);
     }
 
@@ -1236,6 +1340,7 @@ void TerrainPages::Update(uint64 frameIndex, float32 deltaSeconds, bool teleport
         PagedPlanet& forgotten = *m_Planets.Find(key);
         Logger::Log::Info("Terrain pages: {} stops streaming its height pages", forgotten.Label);
         m_Residency.Forget(forgotten.Stream);
+        m_AskedPages.Forget(forgotten.Stream);
         m_Planets.Erase(key);
     }
 
@@ -1245,7 +1350,7 @@ void TerrainPages::Update(uint64 frameIndex, float32 deltaSeconds, bool teleport
         GE_CPU_PROFILE_SCOPE("Terrain.HeightPages.Residency");
         m_Residency.Update(frameIndex, deltaSeconds, teleport);
     }
-    m_ReaderWindowCenters.clear(); // a reader still waiting asks again
+    m_AskedPages.Update(deltaSeconds, m_Residency);
     for (auto& [key, terrain] : m_Terrains)
     {
         // Also while the GPU draws the terrain's texture: its pages keep their slots, and an edit must
@@ -1536,6 +1641,22 @@ const PackedPageTable* TerrainPages::PackedTable(uint32 terrain) const
         if (planet.Published && planet.RenderTerrain == terrain)
             return &planet.Packed;
     return nullptr;
+}
+
+bool TerrainPages::HasHeightEdits(uint32 terrain) const
+{
+    if (const PagedTerrain* paged = m_Terrains.Find(terrain))
+        return paged->GpuPages && paged->Overlay && paged->Overlay->Bytes() != 0u;
+    for (const auto& [key, planet] : m_Planets)
+    {
+        if (planet.Published && planet.RenderTerrain == terrain)
+        {
+            const bool hasOverlay = planet.Overlay && planet.Overlay->Bytes() != 0u;
+            const bool hasModifiers = planet.Modifiers && planet.Modifiers->Bytes() != 0u;
+            return hasOverlay || hasModifiers;
+        }
+    }
+    return false;
 }
 
 uint64 TerrainPages::WholeTableHash(uint32 terrain) const

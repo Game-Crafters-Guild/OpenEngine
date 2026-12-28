@@ -40,7 +40,7 @@ std::vector<std::uint8_t> MaterialFile(const MaterialDescription& material)
     file["schemaVersion"] = 3;
     file["materialName"] = material.Name;
     file["lightingModel"] = "StandardPBR";
-    file["surfaceShader"] = "Surfaces/standard_pbr.glsl";
+    file["surfaceShader"] = material.SurfaceShader;
     file["alphaMode"] = MaterialAlphaModeToString(material.AlphaMode);
     file["doubleSided"] = material.DoubleSided;
     const double grey = material.Grey;

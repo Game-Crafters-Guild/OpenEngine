@@ -29,6 +29,7 @@ namespace GameEngine
 {
 
 class FileWatchSubscription; // Assets/FileWatchingService.h (full include in the cpp)
+struct ScriptBuildInputs;    // Source/Scripting/ScriptBuildInputs.h (full include in the cpp)
 
 // Use fully qualified JobSystem types to avoid conflicts
 
@@ -55,7 +56,7 @@ class ScriptManager
     ~ScriptManager();
 
     /**
-     * @brief Initialize script manager
+     * @brief Initialize script manager. Call on the owning thread.
      */
     bool Initialize(const ScriptsConfig& config, JobSystem::WorkStealingThreadPool& jobSystem);
 
@@ -74,13 +75,14 @@ class ScriptManager
      *
      * Editor scripts, CLR host, and managed state are preserved.
      * Stops the project file watcher, updates paths, restarts watcher on new directory.
-     * Then loads the new project's scripts the way Initialize does: its current
-     * ScriptAssemblies/GameEngine.Scripts.dll when that is neither a reference stub nor older
-     * than the scripting ABI, otherwise a compile (in the background when Initialize was told
-     * to defer the initial load) followed by the load. The loaded assembly replaces the
-     * previous project's.
+     * Then loads the new project's scripts the way Initialize does: its last build,
+     * ScriptAssemblies/GameEngine.Scripts.dll, when that is neither a reference stub nor older
+     * than the scripting ABI. A compile follows when no build loaded and, in a host that defers
+     * its first load or reloads in the background, also when the script files changed since the
+     * last build. The loaded assembly replaces the previous project's.
      * Reads only the path fields of newConfig; the hot-reload and project-generation policy
      * stays as Initialize set it.
+     * Call on the owning thread.
      */
     bool RebindProjectScripts(const ScriptsConfig& newConfig);
 
@@ -112,7 +114,8 @@ class ScriptManager
     bool LoadScriptAssemblyFromPath(const std::filesystem::path& assemblyPath);
 
     /**
-     * @brief Reload all script assemblies
+     * @brief Compile and reload all script assemblies. With async reload on, it returns at once and replaces a
+     * reload that runs.
      */
     bool ReloadScriptAssemblies();
 
@@ -126,7 +129,7 @@ class ScriptManager
      * @param assemblyPath Path to the assembly to reload
      * @return Future that resolves when hot-reload completes
      */
-    std::future<HotReloadPipeline::PipelineStats> RecompileAndReloadAsync(const String& assemblyPath);
+    std::future<HotReloadPipeline::PipelineStats> RecompileAndReloadAsync(const std::filesystem::path& assemblyPath);
 
     /**
      * @brief Cancel any in-progress async hot-reload operation
@@ -149,9 +152,10 @@ class ScriptManager
     String GetAsyncHotReloadStatus() const;
 
     /**
-     * @brief Why the last finished async hot reload failed; empty when it succeeded or none has
-     * finished. A reload superseded by a newer edit leaves it unchanged. The outcome is recorded
-     * when IsAsyncHotReloadInProgress sees the reload finish.
+     * @brief Why the last finished async hot reload of the bound project failed; empty when it
+     * succeeded or none has finished. A C# error of the compile server starts with its source file,
+     * relative to the project when the file is in it. A reload superseded by a newer edit leaves it
+     * unchanged. The outcome is recorded when IsAsyncHotReloadInProgress sees the reload finish.
      */
     String GetLastAsyncHotReloadError() const;
 
@@ -250,17 +254,18 @@ class ScriptManager
     void ExitHotReloadCriticalSection();
 
     /**
-     * @brief Get scripts directory
+     * @brief Get scripts directory. Safe to call from any thread; returns a copy.
      */
-    const std::filesystem::path& GetScriptsDirectory() const { return m_ScriptsDirectory; }
+    std::filesystem::path GetScriptsDirectory() const;
 
     /**
-     * @brief Get compiled assemblies directory
+     * @brief Get compiled assemblies directory. Safe to call from any thread; returns a copy.
      */
     std::filesystem::path GetAssembliesDirectory() const;
 
     /**
-     * @brief Path of the compiled project-script assembly inside GetAssembliesDirectory()
+     * @brief Get path of the compiled project-script assembly inside GetAssembliesDirectory().
+     *        Safe to call from any thread; returns a copy.
      */
     std::filesystem::path GetScriptsAssemblyPath() const;
 
@@ -281,7 +286,7 @@ class ScriptManager
     void SetPackageCodeModules(std::vector<PackageCodeModule> modules,
                                std::vector<std::string> projectDefines);
 
-    // Changes whenever SetPackageCodeModules hands over a module set, so a
+    // Changes with each module set: at SetPackageCodeModules and when a project binds. So a
     // consumer of GetCompiledAssemblyNames can poll it cheaply.
     uint64 GetPackageCodeModulesRevision() const;
 
@@ -300,7 +305,7 @@ class ScriptManager
     // workspace (project) root, so an IDE opening it defaults new files to the
     // project rather than into Assets/. The build pipeline resolves the project's
     // csproj through this SAME accessor so editor and packager can never disagree
-    // about the location.
+    // about the location. Safe to call from any thread.
     std::filesystem::path GeneratedProjectPath() const;
 
     // The generated scripts csproj inside a project root; GeneratedProjectPath()
@@ -329,16 +334,34 @@ class ScriptManager
   private:
     // The bound project's initial scripts load, shared by Initialize and RebindProjectScripts:
     // the packaged game's staged assembly, or in a dev session the editor scripts assembly
-    // (built when missing or stale) and then the project's assembly, loaded when current and
-    // otherwise compiled and loaded (in the background under deferInitialLoad). Main thread.
-    void LoadInitialScriptAssembly();
+    // (built when missing or stale) and then the project's assembly, the last good build. An assembly
+    // that cannot load is compiled here, or left to StartOpenBuild. Main thread.
+    // Returns true when the project's own assembly is loaded, or when it has no C# script and nothing was compiled.
+    bool LoadInitialScriptAssembly(bool buildInBackground);
+
+    // After LoadInitialScriptAssembly: compiles the project's scripts in the background when they are not the ones that
+    // the last build read, or when that build did not load. It is a tracked reload, so Play waits for it, and its error
+    // refuses Play. Main thread.
+    void StartOpenBuild(bool lastBuildLoaded);
+
+    // Walks the scripts root, so the build in the background asks on its worker. `otherScriptsLoaded`: the scripts of the
+    // project that was open before are still loaded.
+    bool NeedsOpenBuild(const std::filesystem::path& assembly, bool lastBuildLoaded, bool otherScriptsLoaded) const;
+
+    // The script files and the package defines of the bound project as they are now. Walks the scripts root.
+    ScriptBuildInputs ReadBuildInputs() const;
+
+    // Compiles the bound project's own scripts projects. After a success of all it records their inputs beside the
+    // assembly, which the next open compares.
+    ScriptCompilationResult CompileProjectScripts(const Vector<std::filesystem::path>& projectFiles,
+                                                  const std::atomic<bool>* cancelRequested);
 
     // A scripts assembly finished loading (any thread): queues ApplyArrivedScriptAssembly.
     void NotifyScriptAssemblyArrived();
 
     // Main thread, after every assembly load or swap: records the loaded status and applies the
     // primary world's kept components whose types the assembly registered.
-    void ApplyArrivedScriptAssembly();
+    void ApplyArrivedScriptAssembly(uint32 startedCompiles);
 
     // The async pipeline's end of a run (pipeline worker thread).
     void OnHotReloadRunCompleted(const HotReloadPipeline::PipelineStats& stats);
@@ -359,6 +382,9 @@ class ScriptManager
     // the fix, when the declared DLL is missing, is not a .NET assembly or
     // cannot be copied: the module is then not registered.
     bool ResolvePrebuiltPackageAssembly(const PackageCodeModule& module) const;
+
+    // Replaces the C# modules and the defines that the next compile reads, and watches the modules. Owning thread.
+    void StorePackageModules(std::vector<PackageCodeModule> csharpModules, std::vector<std::string> projectDefines);
 
     /**
      * @brief Handle file change events for hot reloading
@@ -385,13 +411,13 @@ class ScriptManager
     /**
      * @brief Start a reload and make it the current one, which Shutdown joins
      */
-    void StartTrackedHotReload(const String& assemblyPath);
+    void StartTrackedHotReload(const std::filesystem::path& assemblyPath);
 
     /**
      * @brief Start a reload on the async pipeline or the job system; the caller holds m_HotReloadStartMutex
      * @return Future of the reload; already Cancelled once Shutdown has started
      */
-    std::future<HotReloadPipeline::PipelineStats> StartHotReload(const String& assemblyPath);
+    std::future<HotReloadPipeline::PipelineStats> StartHotReload(const std::filesystem::path& assemblyPath);
 
     /**
      * @brief Run RecompileAndReload on the job system (async hot reload disabled);
@@ -401,6 +427,12 @@ class ScriptManager
     std::future<HotReloadPipeline::PipelineStats> SubmitSyncHotReload();
     void RunSyncHotReload(std::promise<HotReloadPipeline::PipelineStats>& promise);
     void SetCurrentAsyncFuture(std::future<HotReloadPipeline::PipelineStats> future);
+
+    /**
+     * @brief Drop the last reload error and the outcome of a reload that runs or that nobody has read,
+     *        for a project change
+     */
+    void ForgetHotReloadOutcome();
 
     /**
      * @brief Find all C# project files in scripts directory
@@ -413,13 +445,15 @@ class ScriptManager
     ScriptCompilationResult ExecuteDotNetBuild(const std::filesystem::path& projectPath,
                                                const std::filesystem::path& outputDir);
 
-    // Shared C# compile unit: compile-server round-trip for `desc`, DLL/PDB
-    // write to outDir/outDllName (supersede-gated), CLI fallback on
-    // projectPath when the server path fails and GE_ALLOW_CLI_FALLBACK=1.
+    // Shared C# compile unit: compile-server round-trip for `desc` on the pipe
+    // for `workspaceRoot` (or `desc.ProjectRoot` when empty), DLL/PDB write to
+    // outDir/outDllName (supersede-gated), CLI fallback on projectPath when the
+    // server path fails and GE_ALLOW_CLI_FALLBACK is on.
     ScriptCompilationResult CompileCsUnit(const std::filesystem::path& projectPath,
                                           const CompileServerRequestDesc& desc,
                                           const std::filesystem::path& outDir,
                                           const std::string& outDllName,
+                                          const std::filesystem::path& workspaceRoot,
                                           const std::atomic<bool>* cancelRequested);
 
     // Compile every package C# module (topo order); a failed package logs
@@ -454,10 +488,9 @@ class ScriptManager
     void ParseBuildOutput(const String& output, ScriptCompilationResult& result);
 
     /**
-     * @brief Trigger initial build if no assemblies are found
+     * @brief Compile the project's scripts on the calling thread, for a host that does not build in the background
      */
     bool TriggerInitialBuild();
-    void QueueDeferredInitialBuildIfNeeded();
     /**
      * @brief Rewrite the engine props and targets of the scripts project (the scripts root's
      *        sources, the engine references) and create the user's csproj when absent, or put
@@ -471,6 +504,10 @@ class ScriptManager
      */
     bool EnsureEditorAutoProject(std::filesystem::path& outProjectPath) const;
 
+    // Compiles the editor scripts when their assembly is missing or of an older script API. Project scripts can
+    // reference it, so this goes before their build.
+    void BuildMissingOrOldEditorScripts();
+
     /**
      * @brief Check whether the project scripts directory overlaps the editor scripts directory.
      *
@@ -480,6 +517,17 @@ class ScriptManager
      */
     bool AreScriptDirectoriesOverlapping() const;
 
+    struct ProjectPaths
+    {
+        std::filesystem::path WorkspaceRoot;
+        std::filesystem::path ScriptsDirectory;
+        std::filesystem::path AssembliesDirectory;
+        std::filesystem::path GeneratedProjectRoot;
+    };
+
+    // Copies all four rebound project paths under m_ProjectPathsMutex.
+    ProjectPaths SnapshotProjectPaths() const;
+
   private:
     // Controls whether an ephemeral .csproj is auto-generated if none are found under the scripts root
     bool m_AutoProjectGenerationEnabled = true;
@@ -488,6 +536,9 @@ class ScriptManager
     // watch subscriptions exist before Initialize sets it, so a reload start on
     // a watcher thread reads it concurrently.
     std::atomic<bool> m_Initialized;
+    // Rebound together by Initialize and RebindProjectScripts on the owning thread.
+    // Every write and every off-thread read holds m_ProjectPathsMutex (a leaf lock).
+    mutable std::mutex m_ProjectPathsMutex;
     std::filesystem::path m_WorkspaceRoot;
     std::filesystem::path m_ScriptsDirectory;
     std::filesystem::path m_AssembliesDirectory;
@@ -511,7 +562,7 @@ class ScriptManager
     Vector<FileWatchSubscription> m_ScriptsProjectWatchSubscriptions;
     UniquePtr<FileWatchSubscription> m_EditorScriptsWatchSubscription;
     // One per watched package C# module root, rebuilt from the module set by
-    // SetPackageCodeModules; same lifetime rule as the two handles above.
+    // StorePackageModules; same lifetime rule as the two handles above.
     std::vector<UniquePtr<FileWatchSubscription>> m_PackageModuleWatchSubscriptions;
 
     // Written by the setters on the owning thread. Atomic because the watch
@@ -526,8 +577,8 @@ class ScriptManager
 
     // Async hot-reload infrastructure
     // "Script compiles" (cap 1): every C# compile this manager starts off the
-    // calling thread is a job of it: the pipeline's compile stage, the deferred
-    // initial build, the package-module retry and the synchronous reload. The
+    // calling thread is a job of it: the pipeline's compile stage, the
+    // package-module retry and the synchronous reload. The
     // compile server serves one connection per workspace at a time, so a
     // second concurrent compile would only wait at its pipe (on Windows, fail
     // there or launch a second host); here it waits in the FIFO instead, and
@@ -553,11 +604,6 @@ class ScriptManager
     // us to join fire-and-forget tasks that capture `this`.
     std::atomic<bool> m_ShuttingDown{false};
 
-    // When deferInitialLoad is enabled the initial build runs in the background.
-    // This TaskHandle is used to wait for completion during shutdown so worker
-    // threads can't execute lambdas that captured `this` after destruction.
-    JobSystem::TaskHandle m_DeferredInitialBuildTask{};
-
     // Compile-channel jobs of SubmitSyncHotReload and RunCompile not yet
     // terminal; Shutdown waits on each one (a queued one can be cancelled while
     // an older one still runs, so the newest alone does not join them all).
@@ -582,15 +628,10 @@ class ScriptManager
     // m_MainThreadTasksMutex, so it lives and dies with this queue.
     bool m_ManagedPostDrainRequested = false;
 
-    // A deferred initial build is queued or running (one at a time); cleared by its main-thread
-    // completion, which reruns LoadInitialScriptAssembly when a request was refused meanwhile.
-    std::atomic<bool> m_DeferredInitialBuildQueued{false};
-    // A deferred build request was refused because one was running; that build's completion
-    // then loads the bound project. Main thread.
-    std::atomic<bool> m_InitialLoadAfterRunningBuild{false};
-    // Bumped by every RebindProjectScripts: a deferred build started under an older binding
-    // does not load its output.
-    std::atomic<uint64> m_ProjectBindGeneration{0};
+    // Compiles that the pipeline started. An arrival from before the newest one leaves the status to it.
+    std::atomic<uint32> m_StartedCompiles{0};
+    // A scripts assembly is loaded. It stays loaded across RebindProjectScripts until another one replaces it.
+    std::atomic<bool> m_HasLoadedScripts{false};
 
     // ScriptsConfig::disableClr as Initialize received it; the rebind honours it too.
     bool m_ClrDisabled = false;

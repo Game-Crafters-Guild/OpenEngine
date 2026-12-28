@@ -37,8 +37,7 @@ void EnginePluginRegistry::RegisterPlugin(IEnginePlugin& plugin)
             "the previous instance receives no further hooks (including OnRuntimeShutdown); "
             "the late-registration replay reconciles its scheduled systems onto the new instance",
             descriptor.Id);
-        existing->Plugin = &plugin;
-        existing->Module = ECS::GetActiveRegistrationModule();
+        *existing = Entry{&plugin, ECS::GetActiveRegistrationModule()};
     }
     else
     {
@@ -54,9 +53,24 @@ void EnginePluginRegistry::RegisterPlugin(IEnginePlugin& plugin)
         }
         else
         {
-            m_LateRegistrationHandler(plugin);
+            ReplayMissedHooks(plugin);
         }
     }
+}
+
+void EnginePluginRegistry::SetRuntimeInitialized(const IEnginePlugin& plugin, bool initialized)
+{
+    for (Entry& entry : m_Plugins)
+    {
+        if (entry.Plugin == &plugin)
+            entry.RuntimeInitialized = initialized;
+    }
+}
+
+void EnginePluginRegistry::ReplayMissedHooks(IEnginePlugin& plugin)
+{
+    m_LateRegistrationHandler(plugin);
+    SetRuntimeInitialized(plugin, true);
 }
 
 void EnginePluginRegistry::BeginRegistrationHold()
@@ -79,7 +93,7 @@ void EnginePluginRegistry::EndRegistrationHold()
         const bool active = std::any_of(m_Plugins.begin(), m_Plugins.end(),
                                         [plugin](const Entry& e) { return e.Plugin == plugin; });
         if (active && m_LateRegistrationHandler && IsEnabled(plugin->GetDescriptor()))
-            m_LateRegistrationHandler(*plugin);
+            ReplayMissedHooks(*plugin);
     }
 }
 
@@ -109,6 +123,23 @@ bool EnginePluginRegistry::UnregisterPlugin(IEnginePlugin& plugin)
     return true;
 }
 
+void EnginePluginRegistry::ShutDownModulePlugins(std::string_view moduleId)
+{
+    if (moduleId.empty())
+        return;
+    std::vector<IEnginePlugin*> leaving;
+    for (const Entry& entry : m_Plugins)
+    {
+        if (entry.RuntimeInitialized && entry.Module.ModuleId == moduleId)
+            leaving.push_back(entry.Plugin);
+    }
+    for (auto plugin = leaving.rbegin(); plugin != leaving.rend(); ++plugin)
+    {
+        SetRuntimeInitialized(**plugin, false);
+        (*plugin)->OnRuntimeShutdown();
+    }
+}
+
 std::size_t EnginePluginRegistry::PurgeModulePlugins(std::string_view moduleId, std::uint64_t generation)
 {
     if (moduleId.empty())
@@ -118,10 +149,8 @@ std::size_t EnginePluginRegistry::PurgeModulePlugins(std::string_view moduleId, 
     {
         if (it->Module.Matches(moduleId, generation))
         {
-            Logger::Log::Warning("[Plugins] Engine plugin '{}' purged: its module '{}' (generation {}) "
-                                 "failed to load and is being unmapped",
-                                 it->Plugin ? it->Plugin->GetDescriptor().Id : "<null>", it->Module.ModuleId,
-                                 generation);
+            Logger::Log::Info("[Plugins] Engine plugin '{}' purged: its module '{}' (generation {}) is not loaded now",
+                              it->Plugin ? it->Plugin->GetDescriptor().Id : "<null>", it->Module.ModuleId, generation);
             // A queued replay for the purged instance must never fire — the
             // handler would dispatch into the image being unmapped.
             m_HeldReplays.erase(std::remove(m_HeldReplays.begin(), m_HeldReplays.end(), it->Plugin),
@@ -241,13 +270,19 @@ void EnginePluginRegistry::RegisterRenderPipelineNodes(EnginePluginContext& cont
 void EnginePluginRegistry::OnRuntimeInitialized(EnginePluginContext& context)
 {
     for (IEnginePlugin* plugin : GetEnabledPlugins())
+    {
         plugin->OnRuntimeInitialized(context);
+        SetRuntimeInitialized(*plugin, true);
+    }
 }
 
 void EnginePluginRegistry::OnRuntimeShutdown()
 {
     for (IEnginePlugin* plugin : GetEnabledPlugins())
+    {
+        SetRuntimeInitialized(*plugin, false);
         plugin->OnRuntimeShutdown();
+    }
 }
 
 } // namespace GameEngine::Plugins

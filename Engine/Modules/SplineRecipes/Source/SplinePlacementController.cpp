@@ -18,6 +18,7 @@
 #include "SplineLayout/CenterlineSampling.h"
 #include "SplineLayout/PieceEntity.h"
 #include "SplineLayout/SeamShear.h"
+#include "SplineRecipes/SplinePieceMaterial.h"
 #include "SplineRecipes/SplineSurfaceConform.h"
 #include "SplineRecipes/RecipeBuildStates.h"
 #include "SplineLayout/TileLayout.h"
@@ -25,11 +26,11 @@
 #include "Spline/SplineEvaluator.h"
 #include "SplineECS/SplineService.h"
 #include "SplineSurfaceConformInternal.h"
-#include "Types/Fnv1a.h"
 
 #include <algorithm>
 #include <cmath>
 #include <iterator>
+#include <span>
 #include <string>
 
 namespace GameEngine::SplineRecipes
@@ -60,9 +61,11 @@ SplinePlacementController::Candidate SplinePlacementController::MakeCandidate(EC
 }
 
 void SplinePlacementController::Update(ECS::World& world,
-                                       Engine::Renderer::RenderServices& renderServices,
+                                       Engine::Renderer::RenderServices* renderServices,
+                                       Rendering::MeshGPURegistry& meshRegistry,
                                        float32 deltaSeconds,
-                                       RecipeBuildStates& states)
+                                       RecipeBuildStates& states,
+                                       RecipeSignals& signals)
 {
     auto* splineService = SplineECS::SplineService::TryGet();
     if (!splineService)
@@ -70,119 +73,146 @@ void SplinePlacementController::Update(ECS::World& world,
 
     // A world reset removes every generated tile and sends no Removed event: no snapshot or scene file
     // holds a GeneratedEntity, so each cached handle names an entity that does not exist. Drop the
-    // state here and build again; the tiles use model meshes that this controller does not register.
+    // state here and build again; the model cache owner releases headless model entries once per reset.
     const uint64 resetGeneration = world.GetLifecycleResetGeneration();
     if (resetGeneration != m_LastWorldResetGeneration)
     {
         m_LastWorldResetGeneration = resetGeneration;
         m_States.Clear();
+        m_Wakes.Reset();
     }
 
-    ++m_VisitStamp;
-
-    // Copy candidates out of the query; rebuilds mutate the world.
-    std::vector<Candidate> candidates;
-    world.Query<ECS::Read<Components::SplineComponent>,
-                ECS::Read<Components::SplinePlacement>,
-                ECS::Read<Components::WorldTransform>>()
-        .Each([&](ECS::EntityHandle e, const Components::SplineComponent& spline, const Components::SplinePlacement& placement,
-                  const Components::WorldTransform& xf)
-              { candidates.push_back(MakeCandidate(e, spline, placement, xf)); });
-
+    const bool missedModelChanged = RetryMissedModels(*m_ModelCache, m_SeenMissedModelChanges, m_States);
+    if (m_Materials.Update(renderServices))
+        WakeAll();
     bool worldDirty = false;
-
-    // One reading of the ground per frame, shared by every candidate that
-    // conforms: it is a property of the world, not of a spline. A scene where
-    // no placement recipe conforms never scans the terrains for it.
-    const bool anyConforms = std::any_of(
-        candidates.begin(), candidates.end(), [](const Candidate& c)
-        { return c.Recipe.ConformMode != Components::SplinePlacementConform::None; });
-    const uint64 surfaceRevision =
-        anyConforms ? ConformSurfaceRevision(world, /*conforms by raycast*/ nullptr, UnboundedConformRun()) : 0u;
-    // One request of the scene TLAS per frame, shared by every candidate that conforms to the scene.
-    const bool anyConformsToScene = std::any_of(
-        candidates.begin(), candidates.end(), [](const Candidate& c)
-        { return c.Recipe.ConformMode != Components::SplinePlacementConform::None &&
-                 c.Recipe.ConformTarget == Components::SplineConformTarget::Scene; });
-    Scene::SceneTlas* sceneTlas = anyConformsToScene ? &Scene::GetSceneTlas(world) : nullptr;
-    if (sceneTlas)
-        sceneTlas->RequestCurrent(world);
-
-    for (const Candidate& candidate : candidates)
+    const auto retire = [&world, &states, &worldDirty](ECS::EntityHandle recipe, PlacementState& state)
     {
-        PlacementState& state = m_States.GetOrInsert(candidate.Entity);
-        state.VisitStamp = m_VisitStamp;
-
-        ObservedState current;
-        current.Spline = ObserveSpline(*splineService, candidate.SplineDataIndex,
-                                       candidate.SplineDataGeneration, candidate.Anchor,
-                                       candidate.FrameMatrix);
-        current.Recipe = candidate.Recipe;
-        // Conforming is this recipe's only ground read — it has no width fit.
-        const bool conforms =
-            candidate.Recipe.ConformMode != Components::SplinePlacementConform::None;
-        current.SurfaceRevision = ObservedSurfaceRevision(conforms, surfaceRevision);
-
-        if (!current.Spline.Valid || Components::ActivePoolCount(current.Recipe.StraightPool) == 0u)
-        {
-            worldDirty |= RetireTiles(world, state);
-            state.Gate.MarkUnbuilt();
-            states.Set(candidate.Entity, BuildState::Failed,
-                       current.Spline.Valid ? kNoTileReason : kSplineTooShortReason);
-            continue;
-        }
-
-        const bool tilesAlive =
-            std::all_of(state.Tiles.begin(), state.Tiles.end(),
-                        [&world](ECS::EntityHandle t) { return world.IsValid(t); });
-        if (conforms && state.RunSpline != current.Spline)
-        {
-            state.RunBounds = RunFrameBounds(*splineService, candidate.SplineDataIndex, candidate.SplineDataGeneration,
-                                             candidate.FrameMatrix);
-            state.RunSpline = current.Spline;
-        }
-        // Only the terrains near this run can hold its first build. A Scene conform also reads
-        // the meshes under the run, so they join its surface term.
-        const ConformSurfaceReadiness surfaceReadiness =
-            conforms ? ConformSurfaceState(world, WorldReachOf(candidate.Anchor, state.RunBounds))
-                     : ConformSurfaceReadiness::NoSurface;
-        if (conforms && candidate.Recipe.ConformTarget == Components::SplineConformTarget::Scene)
-        {
-            RefreshSceneConformDigest(world, *sceneTlas, candidate.Anchor, state.RunBounds, state.SceneDigest);
-            current.SurfaceRevision = Hashing::Fnv1a64(&state.SceneDigest.Value, sizeof(state.SceneDigest.Value),
-                                                       current.SurfaceRevision);
-        }
-        if (!state.Gate.ShouldRebuild(current, tilesAlive, surfaceReadiness, conforms, deltaSeconds,
-                                      candidate.Entity))
-        {
-            const BuildState waiting = StateWhileGateWaits(state.Gate, current);
-            states.Set(candidate.Entity, waiting,
-                       waiting == BuildState::Held ? kHeldForTerrainReason : std::string_view());
-            continue;
-        }
-
-        state.Hold.Held = false;
-
-        if (Rebuild(world, renderServices, candidate, state))
-            worldDirty = true;
-
-        if (!state.Hold.Held)
-            state.Gate.MarkBuilt(current);
-        states.Set(candidate.Entity, state.Hold.Held ? BuildState::Held : BuildState::Built,
-                   state.Hold.Held ? kHeldForPickingDataReason : std::string_view());
-    }
-
-    // Retire tiles whose recipe entity no longer matches the query.
-    m_States.EraseIf([&](ECS::EntityHandle, PlacementState& state)
-    {
-        if (state.VisitStamp == m_VisitStamp)
-            return false;
         worldDirty |= RetireTiles(world, state);
-        return true;
-    });
+        states.Erase(RecipeKind::Placement, recipe);
+    };
+    const std::span<const ECS::EntityHandle> due = m_Wakes.CollectDue(
+        world, *splineService, m_States, signals, retire,
+        [&world](const PlacementState& state) { return TilesAlive(world, state); }, missedModelChanged,
+        [](ECS::EntityHandle, const PlacementState& state) { return state.MissesModel; });
+    for (const ECS::EntityHandle entity : due)
+    {
+        Candidate candidate = MakeCandidate(entity, *world.GetComponent<Components::SplineComponent>(entity),
+                                            *world.GetComponent<Components::SplinePlacement>(entity),
+                                            *world.GetComponent<Components::WorldTransform>(entity));
+        // A missing override reads as none: the pieces follow their models' materials.
+        candidate.Recipe.OverrideMaterial = m_Materials.Bindable(renderServices, candidate.Recipe.OverrideMaterial);
+        if (!UpdateRecipe(world, renderServices, meshRegistry, *splineService, candidate, deltaSeconds, states, signals,
+                          *m_States.Find(entity), worldDirty))
+            m_Wakes.KeepAwake(entity);
+    }
 
     if (worldDirty)
         world.ProcessCommands();
+}
+
+bool SplinePlacementController::UpdateRecipe(ECS::World& world,
+                                             Engine::Renderer::RenderServices* renderServices,
+                                             Rendering::MeshGPURegistry& meshRegistry,
+                                             const SplineECS::SplineService& splineService,
+                                             const Candidate& candidate, float32 deltaSeconds,
+                                             RecipeBuildStates& states, RecipeSignals& signals,
+                                             PlacementState& state, bool& worldDirty)
+{
+    ObservedState current;
+    current.Spline = ObserveSpline(splineService, candidate.SplineDataIndex,
+                                   candidate.SplineDataGeneration, candidate.Anchor,
+                                   candidate.FrameMatrix);
+    current.Recipe = candidate.Recipe;
+    // Conforming is this recipe's only ground read — it has no width fit.
+    const bool conforms =
+        candidate.Recipe.ConformMode != Components::SplinePlacementConform::None;
+
+    if (!current.Spline.Valid || Components::ActivePoolCount(current.Recipe.StraightPool) == 0u)
+    {
+        m_Wakes.Audit(candidate.Entity, !(current == state.Gate.LastSeen()), "Spline Placement", signals);
+        m_Wakes.SetReads(state, /*ground*/ false, /*sceneMeshes*/ false);
+        worldDirty |= RetireTiles(world, state);
+        state.Gate.MarkUnbuilt(current);
+        states.Set(RecipeKind::Placement, candidate.Entity, BuildState::Failed,
+                   current.Spline.Valid ? kNoTileReason : kSplineTooShortReason);
+        return true;
+    }
+
+    const bool tilesAlive = TilesAlive(world, state);
+    if (conforms && state.RunSpline != current.Spline)
+    {
+        state.RunBounds = RunFrameBounds(splineService, candidate.SplineDataIndex, candidate.SplineDataGeneration,
+                                         candidate.FrameMatrix);
+        state.RunSpline = current.Spline;
+    }
+    // Only the terrains near this run can hold its first build or move its ground. A Scene
+    // conform also reads the meshes under the run, so they join its surface term.
+    const Mathematics::AABB groundReach =
+        WorldReachOf(candidate.Anchor, GroundReach(state.RunBounds, PlacementGroundReach(candidate.Recipe)));
+    current.SurfaceRevision = ObservedSurfaceRevision(
+        conforms, conforms ? signals.Ground().Revision(world, state.Ground, groundReach, ConformGroundTerms::Heights) : 0u);
+    const ConformSurfaceReadiness surfaceReadiness =
+        conforms ? ConformSurfaceState(world, WorldReachOf(candidate.Anchor, state.RunBounds))
+                 : ConformSurfaceReadiness::NoSurface;
+    const bool sceneConform = conforms && candidate.Recipe.ConformTarget == Components::SplineConformTarget::Scene;
+    // With no tree in this update the digest stands, and the recipe comes back for it.
+    const bool meshesRead =
+        !sceneConform || signals.ReadMeshesUnder(candidate.Anchor, state.RunBounds, state.SceneDigest);
+    if (sceneConform)
+    {
+        current.SurfaceRevision = WithSceneDigest(state.SceneDigest.Value, current.SurfaceRevision);
+    }
+    m_Wakes.SetReads(state, conforms, sceneConform);
+    m_Wakes.Audit(candidate.Entity, !tilesAlive || !(current == state.Gate.LastSeen()), "Spline Placement", signals);
+    // The heights load on workers, also while the gate waits: a ray never reads a file.
+    const auto heightsLanded = [&]
+    {
+        return !conforms ||
+               RunHeightsLanded(world, splineService, candidate.SplineDataIndex, candidate.SplineDataGeneration,
+                                candidate.Anchor, candidate.FrameMatrix, PlacementGroundReach(candidate.Recipe));
+    };
+    if (!state.Gate.ShouldRebuild(current, tilesAlive, surfaceReadiness, conforms, deltaSeconds,
+                                  candidate.Entity))
+    {
+        const BuildState waiting = StateWhileGateWaits(state.Gate, current);
+        if (waiting != BuildState::Built)
+            (void)heightsLanded();
+        states.Set(RecipeKind::Placement, candidate.Entity, waiting,
+                   waiting == BuildState::Held ? kHeldForTerrainReason : std::string_view());
+        state.Hold = {};
+        return waiting == BuildState::Built && meshesRead;
+    }
+
+    if (!heightsLanded())
+    {
+        states.Set(RecipeKind::Placement, candidate.Entity, BuildState::Held, kHeldForGroundHeightsReason);
+        return false;
+    }
+    if (sceneConform && signals.HoldForMeshes(state.Hold))
+    {
+        ReportMeshWait(states, RecipeKind::Placement, candidate.Entity, state.Hold);
+        return false;
+    }
+    state.Hold.Held = false;
+
+    if (Rebuild(world, renderServices, meshRegistry, candidate, state))
+        worldDirty = true;
+
+    if (!state.Hold.Held)
+    {
+        state.Gate.MarkBuilt(current);
+    }
+    states.Set(RecipeKind::Placement, candidate.Entity, state.Hold.Held ? BuildState::Held : BuildState::Built,
+               state.Hold.Held ? kHeldForPickingDataReason : std::string_view());
+    // One more observation tells whether the build itself changed an input.
+    return false;
+}
+
+bool SplinePlacementController::TilesAlive(const ECS::World& world, const PlacementState& state)
+{
+    return std::all_of(state.Tiles.begin(), state.Tiles.end(),
+                       [&world](ECS::EntityHandle tile) { return world.IsValid(tile); });
 }
 
 void SplinePlacementController::Shutdown(ECS::World& world)
@@ -191,6 +221,8 @@ void SplinePlacementController::Shutdown(ECS::World& world)
     for (auto& [entity, state] : m_States)
         worldDirty |= RetireTiles(world, state);
     m_States.Clear();
+    m_Wakes.Reset();
+    m_Materials.Clear();
     if (worldDirty)
         world.ProcessCommands();
 }
@@ -212,7 +244,8 @@ bool SplinePlacementController::RetireTiles(ECS::World& world, PlacementState& s
 }
 
 bool SplinePlacementController::Rebuild(ECS::World& world,
-                                        Engine::Renderer::RenderServices& renderServices,
+                                        Engine::Renderer::RenderServices* renderServices,
+                                        Rendering::MeshGPURegistry& meshRegistry,
                                         const Candidate& candidate, PlacementState& state)
 {
     auto* splineService = SplineECS::SplineService::TryGet();
@@ -240,10 +273,6 @@ bool SplinePlacementController::Rebuild(ECS::World& world,
     if (activeStraights == 0u)
         return RetireTiles(world, state); // Update() gates on this; keep Rebuild safe alone
     const uint32 submeshIndex = 0u; // v1: first submesh; kit tiles are single-mesh
-    const bool overrideRenderable =
-        EnsureOverrideMaterialRegistered(renderServices, recipe.OverrideMaterial, m_OverrideMaterials);
-    const Components::MaterialRef boundOverride =
-        overrideRenderable ? recipe.OverrideMaterial : Components::MaterialRef{};
     struct PoolPiece
     {
         Components::LocalBounds Bounds{};
@@ -254,16 +283,9 @@ bool SplinePlacementController::Rebuild(ECS::World& world,
     for (uint32 p = 0; p < activeStraights; ++p)
     {
         const GUID modelGuid = recipe.StraightPool[p].ToGuid();
-        auto cacheIt = m_ModelCache.find(modelGuid);
-        if (cacheIt == m_ModelCache.end())
-        {
-            cacheIt = m_ModelCache
-                          .emplace(modelGuid, Engine::Renderer::RegisterModelRenderResources(
-                                                  renderServices, modelGuid))
-                          .first;
-        }
-        const auto& resources = cacheIt->second;
-        if (!resources.has_value() || !resources->modelAsset)
+        const Engine::Renderer::ModelRenderResources* resources =
+            m_ModelCache->Resolve(renderServices, meshRegistry, modelGuid);
+        if (!resources || !resources->modelAsset)
         {
             if (!failedGuids.empty())
                 failedGuids += ", ";
@@ -274,30 +296,30 @@ bool SplinePlacementController::Rebuild(ECS::World& world,
         PoolPiece& piece = pieces[p];
         const auto* gpuEntry =
             (submeshIndex < resources->meshHandles.size())
-                ? renderServices.GetMeshGPURegistry().Find(resources->meshHandles[submeshIndex])
+                ? meshRegistry.Find(resources->meshHandles[submeshIndex])
                 : nullptr;
         if (gpuEntry)
             piece.Bounds.Box = gpuEntry->bounds;
         else
             piece.Bounds = Engine::Renderer::ComputeModelBounds(*resources->modelAsset);
-        BindPieceMaterial(piece.Renderer, *resources, submeshIndex, boundOverride);
+        BindPieceMaterial(piece.Renderer, *resources, submeshIndex, recipe.OverrideMaterial);
         piece.Renderer.shadowCasting = Components::ShadowCasting::On;
         piece.Renderer.receiveShadows = true;
         piece.Renderer.motionVectors = false; // tiles only move on re-place
     }
     if (!failedGuids.empty())
     {
-        if (!state.LoadFailureLogged)
+        if (!state.MissesModel)
         {
             Logger::Log::Warning(
-                "SplinePlacement: straight-pool model(s) {} failed to load — placement for "
-                "entity {} is idle until the mesh references are fixed",
+                "SplinePlacement: straight-pool model(s) {} failed to load. The placement on entity {} has no "
+                "tiles until the files of the models are back or the mesh references are fixed",
                 failedGuids, candidate.Entity.ToString());
-            state.LoadFailureLogged = true;
+            state.MissesModel = true;
         }
         return RetireTiles(world, state);
     }
-    state.LoadFailureLogged = false;
+    state.MissesModel = false;
 
     // The spline entity's world transform: SampleUniform frames are entity-local.
     const Mathematics::Matrix4x4& placerFrame = candidate.FrameMatrix;
@@ -306,9 +328,6 @@ bool SplinePlacementController::Rebuild(ECS::World& world,
     // Tiles are children of this entity, so their Transform is parent-local
     // while everything below lays out in the build frame (SplineLayout/PieceEntity.h).
     const Mathematics::Matrix4x4 invPlacerFrame = SplineLayout::InvertPlacerWorld(candidate.FrameMatrix);
-
-    // Everything runtime-only is invisible to conform rays.
-    const std::vector<ECS::EntityHandle> ignore = CollectConformRayIgnoreList(world);
 
     // Conform misses are otherwise indistinguishable from authored altitude; tally them
     // across the whole rebuild and report once at the end.
@@ -385,8 +404,7 @@ bool SplinePlacementController::Rebuild(ECS::World& world,
             // AND lateral roll.
             Vector3 hit;
             Vector3 hitNormal;
-            if (ConformRayDown(world, candidate.Anchor, pos, ignore, hit, &hitNormal, &conformMisses,
-                               recipe.ConformTarget))
+            if (ConformRayDown(world, candidate.Anchor, pos, hit, &hitNormal, &conformMisses, recipe.ConformTarget))
             {
                 sample.Pos.y = hit.y;
                 if (recipe.ConformMode == Components::SplinePlacementConform::HeightAndSlope)
@@ -429,12 +447,12 @@ bool SplinePlacementController::Rebuild(ECS::World& world,
         // cuts every kerb, berm and crest that falls between two samples.
         const Components::SplineConformTarget conformTarget = recipe.ConformTarget;
         const Mathematics::WorldPosition anchor = candidate.Anchor;
-        layout.Probe = [&world, &ignore, &conformMisses, conformTarget, anchor](
+        layout.Probe = [&world, &conformMisses, conformTarget, anchor](
                            const Vector3& at, float32& outAltitude, Vector3& outNormal)
         {
             Vector3 hit;
             Vector3 hitNormal;
-            if (!ConformRayDown(world, anchor, at, ignore, hit, &hitNormal, &conformMisses, conformTarget))
+            if (!ConformRayDown(world, anchor, at, hit, &hitNormal, &conformMisses, conformTarget))
                 return false;
             outAltitude = hit.y;
             outNormal = hitNormal;
@@ -448,6 +466,7 @@ bool SplinePlacementController::Rebuild(ECS::World& world,
     if (HoldForPendingBvh(conformMisses, candidate.Entity, state.Hold))
         return false;
     ReportConformMisses(conformMisses, candidate.Entity, state.LoggedConformMisses);
+    state.Ground.RecordBuild(conformMisses);
     ReportTiltClamp(tiltClamp, candidate.Entity, recipe.MaxTiltDegrees,
                     state.LoggedTiltClamps);
     if (poses.empty())
@@ -495,15 +514,16 @@ bool SplinePlacementController::Rebuild(ECS::World& world,
     for (const SplineLayout::TilePose& pose : poses)
         stationIndices.push_back(pose.StationIndex);
 
-    // Count-stable update with unchanged picks: rewrite local Transforms only —
+    // Count-stable update with unchanged picks and material: rewrite local Transforms only —
     // the hierarchy system propagates to WorldTransform and bumps its Version.
     // Picks are pure in (Seed, station ordinal), so an unchanged pool, Seed and
     // ORDINAL SEQUENCE means every tile keeps the mesh it already renders. The
     // sequence is the load-bearing term: with dropout on, a rebuild can return
     // the same number of stations drawn from a different set, and comparing
     // counts alone would leave those tiles showing the previous set's meshes.
-    const bool samePicks =
+    const bool sameRenderers =
         state.Gate.AppliedOnce() &&
+        state.Gate.Applied().Recipe.OverrideMaterial == recipe.OverrideMaterial &&
         std::equal(std::begin(state.Gate.Applied().Recipe.StraightPool),
                    std::end(state.Gate.Applied().Recipe.StraightPool),
                    std::begin(recipe.StraightPool)) &&
@@ -511,7 +531,7 @@ bool SplinePlacementController::Rebuild(ECS::World& world,
         state.TileStationIndices == stationIndices;
     const bool allTilesAlive = std::all_of(state.Tiles.begin(), state.Tiles.end(),
                                            [&](ECS::EntityHandle t) { return world.IsValid(t); });
-    if (samePicks && allTilesAlive && state.Tiles.size() == poses.size())
+    if (sameRenderers && allTilesAlive && state.Tiles.size() == poses.size())
     {
         for (size_t i = 0; i < poses.size(); ++i)
         {

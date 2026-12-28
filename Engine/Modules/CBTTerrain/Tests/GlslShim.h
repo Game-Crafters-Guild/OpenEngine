@@ -49,6 +49,15 @@ struct ivec2
     friend bool operator!=(ivec2 a, ivec2 b) { return !(a == b); }
 };
 
+struct uvec2
+{
+    uint x = 0u;
+    uint y = 0u;
+
+    uvec2() = default;
+    uvec2(uint inX, uint inY) : x(inX), y(inY) {}
+};
+
 struct vec2
 {
     float x = 0.0f;
@@ -81,15 +90,44 @@ inline float length(vec2 v) { return std::sqrt(dot(v, v)); }
 
 inline ivec2::ivec2(const vec2& v) : x(static_cast<int>(v.x)), y(static_cast<int>(v.y)) {}
 
+// GLSL names a color's components r, g and b: each shares its storage with x, y or z.
 struct vec3
 {
-    float x = 0.0f;
-    float y = 0.0f;
-    float z = 0.0f;
+    union
+    {
+        float x = 0.0f;
+        float r;
+    };
+    union
+    {
+        float y = 0.0f;
+        float g;
+    };
+    union
+    {
+        float z = 0.0f;
+        float b;
+    };
 
     vec3() = default;
+    explicit vec3(float value) : x(value), y(value), z(value) {}
     vec3(float inX, float inY, float inZ) : x(inX), y(inY), z(inZ) {}
     vec3(vec2 xy, float inZ) : x(xy.x), y(xy.y), z(inZ) {}
+
+    vec3& operator-=(float s)
+    {
+        x -= s;
+        y -= s;
+        z -= s;
+        return *this;
+    }
+    vec3& operator*=(float s)
+    {
+        x *= s;
+        y *= s;
+        z *= s;
+        return *this;
+    }
 };
 inline float dot(const vec3& a, const vec3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 inline vec3 operator+(const vec3& a, const vec3& b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
@@ -100,6 +138,9 @@ inline vec3 operator*(float s, const vec3& a) { return a * s; }
 inline vec3 operator-(float s, const vec3& a) { return {s - a.x, s - a.y, s - a.z}; }
 // GLSL's vec3 * vec3 is component-wise.
 inline vec3 operator*(const vec3& a, const vec3& b) { return {a.x * b.x, a.y * b.y, a.z * b.z}; }
+inline vec3 operator+(const vec3& a, float s) { return {a.x + s, a.y + s, a.z + s}; }
+inline vec3 operator-(const vec3& a, float s) { return {a.x - s, a.y - s, a.z - s}; }
+inline vec3 operator/(const vec3& a, float s) { return {a.x / s, a.y / s, a.z / s}; }
 inline vec3 normalize(const vec3& v)
 {
     const float len = std::sqrt(dot(v, v));
@@ -162,6 +203,22 @@ struct mat2
     friend vec2 operator*(const mat2& m, vec2 v) { return {m.c0.x * v.x + m.c1.x * v.y, m.c0.y * v.x + m.c1.y * v.y}; }
 };
 
+struct mat3
+{
+    // Columns, as GLSL stores them: the constructor takes column 0 first.
+    vec3 c0;
+    vec3 c1;
+    vec3 c2;
+
+    mat3(float m00, float m01, float m02, float m10, float m11, float m12, float m20, float m21, float m22)
+        : c0(m00, m01, m02), c1(m10, m11, m12), c2(m20, m21, m22)
+    {
+    }
+
+    // GLSL mat3 * vec3: the columns weighted by the components.
+    friend vec3 operator*(const mat3& m, const vec3& v) { return m.c0 * v.x + m.c1 * v.y + m.c2 * v.z; }
+};
+
 // COLUMN-major, as GLSL stores it: m[c] is column c and m[c][r] its row r, so a column-major float[16]
 // (Mathematics::Matrix4x4::Data()) gives the columns in order. The columns must stay adjacent for (&c0)[i].
 struct mat4
@@ -209,6 +266,7 @@ inline float step(float edge, float v) { return v < edge ? 0.0f : 1.0f; }
 inline float max(float a, float b) { return a < b ? b : a; }
 // GLSL max(vec3, float) takes each component against the scalar.
 inline vec3 max(const vec3& v, float s) { return {max(v.x, s), max(v.y, s), max(v.z, s)}; }
+inline vec3 max(const vec3& a, const vec3& b) { return {max(a.x, b.x), max(a.y, b.y), max(a.z, b.z)}; }
 // GLSL max(vec4, vec4) takes each component pair.
 inline vec4 max(const vec4& a, const vec4& b) { return {max(a.x, b.x), max(a.y, b.y), max(a.z, b.z), max(a.w, b.w)}; }
 // GLSL min(a, b) is `b < a ? b : a`, the mirror of max, and likewise returns a on a NaN operand.
@@ -222,11 +280,19 @@ inline int max(int a, int b) { return a < b ? b : a; }
 inline float clamp(float v, float lo, float hi) { return min(max(v, lo), hi); }
 // GLSL clamp(vec2, vec2, vec2) clamps each component between its own bounds.
 inline vec2 clamp(vec2 v, vec2 lo, vec2 hi) { return {clamp(v.x, lo.x, hi.x), clamp(v.y, lo.y, hi.y)}; }
+inline vec3 clamp(const vec3& v, const vec3& lo, const vec3& hi)
+{
+    return {clamp(v.x, lo.x, hi.x), clamp(v.y, lo.y, hi.y), clamp(v.z, lo.z, hi.z)};
+}
+inline vec3 clamp(const vec3& v, float lo, float hi) { return {clamp(v.x, lo, hi), clamp(v.y, lo, hi), clamp(v.z, lo, hi)}; }
+inline float distance(const vec3& a, const vec3& b) { return length(a - b); }
 inline int clamp(int v, int lo, int hi) { return min(max(v, lo), hi); }
 inline float sqrt(float v) { return std::sqrt(v); }
 inline float pow(float x, float y) { return std::pow(x, y); }
+inline vec3 pow(vec3 x, vec3 y) { return {pow(x.x, y.x), pow(x.y, y.y), pow(x.z, y.z)}; }
 inline float ceil(float v) { return std::ceil(v); }
 inline float log2(float v) { return std::log2(v); }
+inline vec3 log2(const vec3& v) { return {std::log2(v.x), std::log2(v.y), std::log2(v.z)}; }
 inline float exp2(float v) { return std::exp2(v); }
 // GLSL smoothstep: the Hermite ramp over [edge0, edge1], clamped outside it.
 inline float smoothstep(float edge0, float edge1, float x)
@@ -250,8 +316,16 @@ inline float mod(float v, float m) { return v - m * std::floor(v / m); }
 inline float sin(float v) { return Math::Sin(v); }
 inline vec2 sin(vec2 v) { return {Math::Sin(v.x), Math::Sin(v.y)}; }
 inline float cos(float v) { return Math::Cos(v); }
-// GLSL floatBitsToUint: the bits of the float, unchanged.
+// GLSL floatBitsToUint / uintBitsToFloat: bit-exact reinterpretation.
 inline uint floatBitsToUint(float v) { return std::bit_cast<uint>(v); }
+inline float uintBitsToFloat(uint v) { return std::bit_cast<float>(v); }
+// GLSL unpackUnorm4x8: four unsigned bytes -> [0, 1] floats.
+inline vec4 unpackUnorm4x8(uint p)
+{
+    constexpr float kInv255 = 1.0f / 255.0f;
+    return {static_cast<float>(p & 0xFFu) * kInv255, static_cast<float>((p >> 8u) & 0xFFu) * kInv255,
+            static_cast<float>((p >> 16u) & 0xFFu) * kInv255, static_cast<float>((p >> 24u) & 0xFFu) * kInv255};
+}
 // GLSL imulExtended: the 64-bit two's complement product of two ints, as its high and low words.
 inline void imulExtended(int x, int y, int& msb, int& lsb)
 {

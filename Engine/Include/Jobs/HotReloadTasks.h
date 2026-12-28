@@ -40,6 +40,7 @@ class IAssemblyLoader;
 enum class HotReloadResult
 {
     Success = 0,
+    AlreadyCurrent = 1, // The run was not needed: it compiled and swapped nothing.
 
     // Compilation errors
     CompilationFailed = -1,
@@ -91,6 +92,8 @@ inline const char* HotReloadResultToString(HotReloadResult result)
     {
     case HotReloadResult::Success:
         return "Success";
+    case HotReloadResult::AlreadyCurrent:
+        return "Already Current";
     case HotReloadResult::CompilationFailed:
         return "Compilation Failed";
     case HotReloadResult::CompilationTimeout:
@@ -358,6 +361,7 @@ class CompilationTask : public HotReloadTask
 /**
  * @brief Read the compiled assembly's bytes and check that they start with a
  * PE signature. The compile job calls it after the compile.
+ * @param assemblyPath The assembly's path as UTF-8 text.
  * @param loader Supplies the bytes instead of the file when set (tests).
  * @return The bytes. Empty when the file cannot be read, is not an assembly,
  * or the run is cancelled; the preparation stage then reads the file itself.
@@ -537,10 +541,12 @@ class HotReloadPipeline
 
     /**
      * @brief Start a run, superseding the run in flight (last wins).
-     * @param assemblyPath Path to the assembly to reload
+     * @param assembly Path to the assembly to reload; the run's stages carry it as UTF-8 text
+     * @param isNeeded Runs first, in the compile job. When it returns false the run ends with success and
+     *                 the result AlreadyCurrent. Without it the run always compiles.
      * @return Future that resolves when the run ends
      */
-    std::future<PipelineStats> ExecuteAsync(const String& assemblyPath);
+    std::future<PipelineStats> ExecuteAsync(const std::filesystem::path& assembly, std::function<bool()> isNeeded = {});
 
     // Dependency injection hooks for tests/tools
     void SetCompilerFactory(std::function<std::unique_ptr<Jobs::ICompiler>()> factory) { m_CompilerFactory = std::move(factory); }

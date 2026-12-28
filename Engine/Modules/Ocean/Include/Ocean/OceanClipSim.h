@@ -100,6 +100,9 @@ public:
         return m_HasSpline || m_Params.SourceCount > 0 || m_Params.PolygonCount > 0;
     }
 
+    // XZ support of a single rectangle, including the clip cascade's bilinear taps.
+    bool TryGetSampledRectangle(Mathematics::Vector4& bounds) const;
+
     // The clip value used outside every source (mirrored into OceanParamsGPU so the
     // surface gate matches the bake). Authored by OceanSurface.DefaultClippingState.
     float GetDefaultClippingState() const { return m_Params.DefaultClippingState; }
@@ -151,7 +154,7 @@ private:
     ::GameEngine::Rendering::SamplerHandle m_Sampler; // linear/clamp for the surface read
 
     ::GameEngine::Rendering::ComputePipelineId m_Pipe{};
-    ::GameEngine::Rendering::DescriptorSetLayoutDesc m_Layout;
+    ::GameEngine::Rendering::DescriptorSetDesc m_SetDesc;
 
     OceanClipParamsGPU m_Params;
     bool m_HasSpline = false;

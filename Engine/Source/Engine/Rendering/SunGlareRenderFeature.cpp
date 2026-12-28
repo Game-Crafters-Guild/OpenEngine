@@ -124,7 +124,7 @@ bool SunGlareRenderFeature::Initialize(IDevice* device)
     m_CastersBinding = ResolveSet0Binding(pkg, "uCasters", 3u);
     m_ExposureBinding = ResolveSet0Binding(pkg, "uExposure", 5u);
 
-    m_Layout = LayoutFromMeta(pkg, "SunGlare.Set0");
+    m_SetDesc.layout = LayoutFromMeta(pkg, "SunGlare.Set0");
 
     m_Pipeline = {};
     m_Pipeline.type = PipelineType::Graphics;
@@ -143,7 +143,7 @@ bool SunGlareRenderFeature::Initialize(IDevice* device)
     blend.dstAlphaBlendFactor = BlendFactor::One;
     m_Pipeline.AddDynamicState(DynamicState::Viewport);
     m_Pipeline.AddDynamicState(DynamicState::Scissor);
-    m_Pipeline.descriptorSetLayouts.push_back(m_Layout);
+    m_Pipeline.descriptorSetLayouts.push_back(m_SetDesc.layout);
     m_Pipeline.debugName = "SunGlare";
 
     m_PipelineId = PipelineDescTranslator::InternGraphics(*device, m_Pipeline);
@@ -156,10 +156,10 @@ bool SunGlareRenderFeature::Initialize(IDevice* device)
 
     if (vsMS)
     {
-        m_LayoutMS = LayoutFromMeta(pkgMS, "SunGlare.Set0.MS");
+        m_SetDescMS.layout = LayoutFromMeta(pkgMS, "SunGlare.Set0.MS");
         PipelineDesc msDesc = m_Pipeline;
         msDesc.vertexShader = *vsMS;
-        msDesc.descriptorSetLayouts = {m_LayoutMS};
+        msDesc.descriptorSetLayouts = {m_SetDescMS.layout};
         msDesc.debugName = "SunGlare.MS";
         m_PipelineIdMS = PipelineDescTranslator::InternGraphics(*device, msDesc);
         if (!m_PipelineIdMS.IsValid())
@@ -238,7 +238,7 @@ void SunGlareRenderFeature::InitializeCastersPipeline(IDevice& device)
     std::string err;
     const auto keepSet0 = [this](uint32_t setIndex, DescriptorSetLayoutDesc& dsl) {
         if (setIndex == 0)
-            m_CastersLayout = dsl;
+            m_CastersSetDesc.layout = dsl;
     };
     if (!MaterialHelper::ApplyShaderMetaToComputeDesc(device, pkg.meta, cd,
                                                       MaterialBuilder::MergeMode::Auto, {true, 128},
@@ -247,9 +247,9 @@ void SunGlareRenderFeature::InitializeCastersPipeline(IDevice& device)
         Logger::Log::Warning("SunGlareRenderFeature: the cascade term is unavailable: {}", err);
         return;
     }
-    for (DescriptorBinding& b : m_CastersLayout.bindings)
+    for (DescriptorBinding& b : m_CastersSetDesc.layout.bindings)
         b.debugName = nullptr;
-    m_CastersLayout.debugName = "SunGlare.Casters.Set0";
+    m_CastersSetDesc.layout.debugName = "SunGlare.Casters.Set0";
     m_CastersPipelineId = device.InternComputePipeline(cd);
     if (!m_CastersPipelineId.IsValid())
         Logger::Log::Warning("SunGlareRenderFeature: the cascade term is unavailable, failed to "

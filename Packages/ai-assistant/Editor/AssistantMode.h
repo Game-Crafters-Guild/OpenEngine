@@ -13,8 +13,8 @@ enum class AssistantMode : uint8_t
 {
     /// Reads only: nothing changes, not even the view.
     ReadOnly,
-    /// Reads, view changes, edits the user can undo and injected input run; an action
-    /// that cannot be undone waits for the user's answer.
+    /// Reads, view changes, edits the user can undo and injected input run, whatever the
+    /// input reaches; a direct call of an action that cannot be undone waits for the user's answer.
     Auto,
     /// Reads and view changes run; every edit, injected input and action that cannot be
     /// undone waits for the user's answer.
@@ -32,7 +32,7 @@ struct AssistantModeChoice
     std::string_view Label;
     /// One word for the control on a line too narrow for Label (ModeControlLayoutFor).
     std::string_view CompactLabel;
-    /// One line under the label in the control's list.
+    /// What the mode lets the assistant do, in one line: the mode control's tooltip shows it.
     std::string_view Description;
 };
 

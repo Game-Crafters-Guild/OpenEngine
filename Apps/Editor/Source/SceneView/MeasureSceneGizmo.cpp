@@ -4,6 +4,7 @@
 #include "Components/HierarchyQueries.h"
 #include "Components/Measure/MeasureComponent.h"
 #include "Components/Transform.h"
+#include "Core/CpuProfiler.h"
 #include "Core/Engine.h"
 #include "ECS/Components.h"
 #include "ECS/ECS.h"
@@ -231,6 +232,7 @@ void MeasureSceneGizmo::SetViewportScaleCompensation(float scale)
 
 void MeasureSceneGizmo::Render(GizmoRenderContext& context)
 {
+    GE_CPU_PROFILE_SCOPE("Gizmo.Measures");
     ECS::World* world = m_World;
     if (!world)
         return;

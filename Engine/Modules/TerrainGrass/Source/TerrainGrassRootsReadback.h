@@ -3,7 +3,9 @@
 #include "Rendering/Camera/CameraTypes.h"
 #include "Types/Types.h"
 
+#include <array>
 #include <memory>
+#include <optional>
 
 namespace GameEngine::Rendering
 {
@@ -25,14 +27,17 @@ namespace GameEngine::TerrainGrass
 class TerrainGrassRootsReadback
 {
 public:
-    // Logs the roots of the last ticket once they land, then keeps one ticket in flight on `frame`.
-    // `placed` is the view's latched placed count (0xFFFFFFFF while unresolved).
+    // The near draw starts at slot zero. Read its count with the roots from the same view and frame.
     void Tick(Rendering::RenderGraph::RGFrame& frame, Rendering::IDevice* device,
-              Rendering::RenderGraph::RGBuffer instances, Rendering::ViewId viewId, uint32 placed);
+              Rendering::RenderGraph::RGBuffer instances, Rendering::RenderGraph::RGBuffer args,
+              Rendering::ViewId viewId);
 
 private:
-    std::shared_ptr<Rendering::RGBufferReadbackTicket> m_Ticket;
-    float m_LastRootY = -1e9f;
+    static constexpr uint32 kSampleCount = 3u;
+    std::shared_ptr<Rendering::RGBufferReadbackTicket> m_Roots;
+    std::shared_ptr<Rendering::RGBufferReadbackTicket> m_NearCount;
+    Rendering::ViewId m_View = 0;
+    std::array<std::optional<float>, kSampleCount> m_LastRootY{};
     bool m_Idle = false;
 };
 

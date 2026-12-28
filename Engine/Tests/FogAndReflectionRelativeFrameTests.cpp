@@ -20,6 +20,8 @@
 #include "Mathematics/Vector3Int.h"
 #include "Mathematics/Vector4.h"
 #include "Mathematics/WorldPosition.h"
+#include "Ocean/OceanAnchor.h"
+#include "Ocean/OceanClipSim.h"
 #include "Ocean/OceanPlanarReflection.h"
 #include "Rendering/Camera/CameraTypes.h"
 #include "Rendering/Core/CommandList.h"
@@ -130,7 +132,9 @@ class OceanMirrorNode final : public IRenderPipelineNode
     bool Initialize(std::string, std::string, std::string*) override { return true; }
     void DeclareForView(ViewDeclare& d) override
     {
-        m_Mirror.DeclareForView(d, m_SeaLevel, 1.0f);
+        Ocean::OceanParamsGPU params{};
+        params.SeaLevel = m_SeaLevel;
+        m_Mirror.DeclareForView(d, params, Ocean::OceanClipSim{}, {}, 1.0f);
     }
 
   private:

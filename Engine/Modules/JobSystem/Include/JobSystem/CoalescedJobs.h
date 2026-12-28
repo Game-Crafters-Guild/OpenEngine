@@ -14,16 +14,18 @@
 
 namespace JobSystem {
 
-/// @brief At most one job a key on a pool, where the newest request wins; Key is ordered by operator<. Each update
-/// calls TakeFinished first, so a result that finished before the update shows in it; then its Request and Abort
-/// calls; then StartWaitingRequests on every path out. A waiting request then starts from the update's newest inputs.
-template <typename Key, typename Result>
+/// @brief At most one job a key, where the newest request wins; Key is ordered by operator<. Each update calls
+/// TakeFinished first, so a result that finished before the update shows in it; then its Request and Abort calls; then
+/// StartWaitingRequests on every path out. A waiting request then starts from the update's newest inputs. Executor runs
+/// the jobs: a pool's workers, or a JobChannel for jobs that wait on a process or a disk.
+template <typename Key, typename Result, typename Executor = WorkStealingThreadPool>
 class CoalescedJobs
 {
   public:
     /// Threading: one caller at a time calls every member, in the order its frame sets; the thread may change. A job
-    /// runs on a pool worker and touches only its captures, its result and `abort`; it captures no pointer to the owner
-    /// of this object. Each pool outlives this object. Only WaitForRunningJobsForTests waits for a job.
+    /// runs on a thread of its executor and touches only its captures, its result and `abort`; it captures no pointer to
+    /// the owner of this object. Each executor outlives this object. Only AbortAllAndWait and
+    /// WaitForRunningJobsForTests wait for a job.
     using Job = Function<Result(const std::atomic<bool>& abort)>;
 
     CoalescedJobs() = default;
@@ -31,26 +33,27 @@ class CoalescedJobs
     CoalescedJobs& operator=(const CoalescedJobs&) = delete;
     ~CoalescedJobs() { AbortAll(); }
 
-    /// Starts a job of `key` when none runs and TakeFinished is not delivering, and drops the key's waiting request;
-    /// else replaces the waiting request. `makeJob` builds the job's inputs on the caller when the request starts and
-    /// may return an empty Job (work done in place), which leaves the key free. It must not call this object or throw.
-    void Request(WorkStealingThreadPool& pool, const Key& key, Function<Job()> makeJob)
+    /// Starts a job of `key` on `executor` when none runs and TakeFinished is not delivering, and drops the key's
+    /// waiting request; else replaces the waiting request. `makeJob` builds the job's inputs on the caller when the
+    /// request starts and may return an empty Job (work done in place), which leaves the key free. It must not call
+    /// this object or throw.
+    void Request(Executor& executor, const Key& key, Function<Job()> makeJob)
     {
         assert(!m_MakingJob && "CoalescedJobs::Request called from makeJob");
         Slot& slot = m_Slots.GetOrInsert(key);
         if (slot.Running || m_Delivering)
         {
             slot.Waiting = std::move(makeJob);
-            slot.WaitingPool = &pool;
+            slot.WaitingExecutor = &executor;
             return;
         }
         slot.Waiting = nullptr;
-        Start(slot, pool, std::move(makeJob));
+        Start(slot, executor, std::move(makeJob));
         if (!slot.Running) m_Slots.Erase(key);
     }
 
     /// Delivers each finished result of a key not aborted once and frees the key of each job that ended without one
-    /// (the pool refused it, cancelled it or it threw). It starts no request. `deliver` may call Request and Abort,
+    /// (the executor refused it, cancelled it or it threw). It starts no request. `deliver` may call Request and Abort,
     /// not TakeFinished or StartWaitingRequests; its requests wait. Idle, it costs one size check.
     /// @return The jobs that ended, with a result or without one: their keys are free unless a request waits.
     std::size_t TakeFinished(GameEngine::FunctionRef<void(const Key&, Result&&)> deliver)
@@ -89,11 +92,11 @@ class CoalescedJobs
         if (m_Slots.Empty()) return;
         for (auto& [key, slot] : m_Slots)
             if (!slot.Running && slot.Waiting)
-                Start(slot, *slot.WaitingPool, std::exchange(slot.Waiting, nullptr));
+                Start(slot, *slot.WaitingExecutor, std::exchange(slot.Waiting, nullptr));
         m_Slots.EraseIf([](const Key&, const Slot& slot) { return !slot.Running && !slot.Waiting; });
     }
 
-    /// Drops the waiting request of `key` and flags its running job, whose result is never delivered; a job the pool
+    /// Drops the waiting request of `key` and flags its running job, whose result is never delivered; a job that
     /// has not started never runs. The key frees when that job ends.
     void Abort(const Key& key)
     {
@@ -113,6 +116,17 @@ class CoalescedJobs
     {
         const Slot* slot = m_Slots.Find(key);
         return slot && (slot->Running || slot->Waiting);
+    }
+
+    /// AbortAll, then blocks until no job runs. For an owner that is about to change or destroy what the jobs read.
+    /// Never on a thread of the executor, and not from makeJob or deliver.
+    void AbortAllAndWait()
+    {
+        assert(!m_Delivering && "CoalescedJobs::AbortAllAndWait called from deliver");
+        AbortAll();
+        for (auto& [key, slot] : m_Slots)
+            if (slot.Running && slot.Task.IsValid()) slot.Task.Wait();
+        m_Slots.Clear();
     }
 
     /// Blocks until every job started so far has ended. For tests; never on a pool worker.
@@ -136,23 +150,23 @@ class CoalescedJobs
         SharedPtr<Block> Running; // null when no job of the key runs
         TaskHandle Task;
         Function<Job()> Waiting; // empty when no request waits
-        WorkStealingThreadPool* WaitingPool = nullptr;
+        Executor* WaitingExecutor = nullptr;
     };
 
-    // A job ended when it ran, or when it never will: no handle (the pool refused it), cancelled, or it threw.
+    // A job ended when it ran, or when it never will: no handle (the executor refused it), cancelled, or it threw.
     static bool HasEnded(const Slot& slot)
     {
         return slot.Running->Ran.load(std::memory_order_acquire) || slot.Task.IsDone();
     }
 
-    void Start(Slot& slot, WorkStealingThreadPool& pool, Function<Job()> makeJob)
+    void Start(Slot& slot, Executor& executor, Function<Job()> makeJob)
     {
         m_MakingJob = true;
         Job job = makeJob();
         m_MakingJob = false;
         if (!job) return;
         auto block = MakeShared<Block>();
-        slot.Task = pool.Submit([block, run = std::move(job)]() mutable {
+        slot.Task = executor.Submit([block, run = std::move(job)]() mutable {
             // A job aborted before it started does not run.
             if (!block->Abort.load(std::memory_order_relaxed)) block->Value.emplace(run(block->Abort));
             block->Ran.store(true, std::memory_order_release);

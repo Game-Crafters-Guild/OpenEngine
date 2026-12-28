@@ -297,11 +297,11 @@ std::string MoonLine(const SkySunDay& day, const SkySunNow& now)
     if (!now.MoonRises)
     {
         if (!day.CustomPath)
-            return "The moon does not rise tonight either, so there is no moonlight.";
+            return "The moon does not rise tonight, so there is no moonlight.";
         // A still sun below the horizon makes every hour night.
         return day.Kind == Editor::SkySunDayKind::StandsStill
-                   ? "The moon does not rise on this path either: there is no moonlight."
-                   : "The moon does not rise on this path either: the night has no moonlight.";
+                   ? "The moon does not rise on this path: there is no moonlight."
+                   : "The moon does not rise on this path: the night has no moonlight.";
     }
     if (now.HandoverWeight >= kFullNightWeight)
     {

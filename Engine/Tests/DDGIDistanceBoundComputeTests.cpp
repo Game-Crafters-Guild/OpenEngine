@@ -50,4 +50,31 @@ TEST(DDGIDistanceBoundComputeTest, DistanceMomentsStayLocalAsTheVolumeGrows)
         EXPECT_FLOAT_EQ(result[3], result[0]);
     }
 }
+
+TEST(DDGIDistanceBoundComputeTest, BackfaceEncodedDistancesDecodeToRealDistanceAndRespectTheBound)
+{
+    auto device = CreateVulkanDeviceFast();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    DDGICaseKernel kernel;
+    std::string error;
+    ASSERT_TRUE(kernel.Load(*device, "ddgi_distance_bound_test", error)) << error;
+
+    constexpr float kBackfaceOffset = 2.0f;
+    constexpr float kNearHit = 1.25f;
+    constexpr float kFarHit = 10000.0f;
+    constexpr float kMiss = -1.0f;
+    const std::vector<DistanceCase> cases{{
+        {10.0f, 10.0f, 10.0f, 0.0f},
+        {6, 6, 6, 0},
+        {-(kNearHit + kBackfaceOffset), -(kFarHit + kBackfaceOffset), kMiss, 0.0f},
+    }};
+    const auto results = kernel.Run(cases);
+    ASSERT_EQ(results.size(), 1u);
+    const float bound = results[0][0];
+    EXPECT_GT(bound, std::sqrt(12.0f));
+    EXPECT_NEAR(results[0][1], kNearHit, 1.0e-5f) << "near back-face hit must decode to its real distance, not miss";
+    EXPECT_FLOAT_EQ(results[0][2], bound) << "far back-face hit must still clamp to the local visibility bound";
+    EXPECT_FLOAT_EQ(results[0][3], bound) << "sky miss (-1) must remain mapped to the local visibility bound";
+}
 }  // namespace

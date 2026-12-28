@@ -10,20 +10,29 @@
 
 #include "EditorChangeNotifications.h"
 #include "Editor/Entities/EntityDisplayName.h"
+#include "UndoRedo/EntityComponentsEdit.h"
 #include "UndoRedo/History/HistoryValueFormatter.h"
 #include "UndoRedo/IEditorCommand.h"
+#include "UndoRedo/SavedReferences.h"
 
 #include "Components/Animation/SkeletonRef.h"
 #include "Components/Hierarchy.h"
 #include "Components/Rendering/MeshGPUData.h"
 #include "Components/RuntimeOnlyEntity.h"
+#include "ECS/Component/StoredComponentBytes.h"
 #include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h"
+#include "ECS/UnresolvedComponentStore.h"
 #include "ECS/World.h"
 #include "ECSModules/Rendering/SkeletonStore.h"
+#include "PathfindingECS/Components/NavigationAgentState.h"
 #include "PhysicsECS/Components/CharacterController.h"
 #include "PhysicsECS/Components/PhysicsBody.h"
-#include "PhysicsECS/PhysicsWorldService.h"
+#include "PhysicsECS/Systems/PhysicsWorldHooks.h"
+#include "Scene/ComponentLayoutMigration.h"
+#include "Scene/KeptComponentResolver.h"
+#include "Scene/PrefabAuthoring.h"
+#include "Scene/RuntimeState.h"
 #include "Types/Types.h"
 
 namespace GameEngine::Editor
@@ -31,10 +40,14 @@ namespace GameEngine::Editor
 // Delete one entity (and optionally its subtree) as a single undoable command.
 //
 // - Redo: destroys the entity handles (preserve-handle) so Undo can revive them.
-// - Undo: revives the handles and re-applies all captured component bytes.
+// - Undo: revives the handles, re-applies all captured component bytes and gives back the scene data that the world
+//   kept for the entities (UnresolvedComponentStore).
 //
 // This is designed so a single Undo brings back the full entity/entities with all
 // components and values, and a single Redo deletes them again.
+//
+// The scene id of a prefab part is not taken from the bytes: it follows from the instance, which a save can have given
+// another id since. Undo makes it again from the place of the part (Scene::RestorePartPlaces).
 //
 // Replaying component bytes only restores state the bytes fully describe. A
 // component naming a resource some system allocated does not qualify, and which
@@ -53,11 +66,16 @@ namespace GameEngine::Editor
 //   non-sentinel index as owned, so a replayed one writes whichever entity
 //   holds the slot by then. The command scrubs its snapshots to the unassigned
 //   default and extraction re-provisions on revive — see
-//   ScrubSnapshotMeshGpuBridges.
+//   ScrubWhatTheHooksFree.
 //
-// - Nothing frees it (PhysicsBody). The destroy leaves a body simulating with no
-//   entity naming it, so the command frees it and revives an entity that owns
-//   nothing — see ReleaseSnapshotPhysicsBodies.
+// - A hook frees it and its owner makes it again (NavigationAgentState). The number of an agent in its crowd has no
+//   generation of its own, so a replayed one names a free place or another agent, and the revived agent would never
+//   join the crowd. The snapshot keeps the order of the agent only, as a copy does, and navigation gives it a path and
+//   a place in the crowd again.
+//
+// - The physics world owns it (PhysicsBody, CharacterController). The remove hook
+//   reaches the live component only, so the command frees the body or the
+//   character and revives an entity that owns nothing — see ReleasePhysicsOf.
 //
 // - The owning system sweeps it (MorphTargetWeights). MorphTargetSystem keys its
 //   bake on the entity and retires entries for entities it stops visiting
@@ -67,7 +85,8 @@ namespace GameEngine::Editor
 //   only because that sweep exists, so a new field of this kind still has to be
 //   checked rather than assumed.
 //
-// The snapshot cannot arbitrate this on its own: it is taken in the constructor,
+// The snapshot cannot arbitrate this on its own: it is taken in the constructor
+// (Redo takes it again only when IsCaptureOutOfDate),
 // and the duplicate path (DuplicateEntitiesCommand) commits before the clone has
 // been provisioned at all, so by the time Redo runs the entity can own resources
 // the snapshot has never heard of.
@@ -77,7 +96,8 @@ class DeleteEntitiesCommand final : public IEditorCommand
     struct EntitySnapshot
     {
         ECS::EntityHandle entity{};
-        std::vector<std::pair<ECS::ComponentTypeId, std::vector<std::uint8_t>>> components;
+        std::vector<std::pair<ECS::ComponentTypeId, ComponentState>> components;
+        std::vector<ECS::PreservedComponent> keptComponents; // the scene data of components whose type is unknown
     };
 
     // Build a delete command for a single root entity, including all descendants
@@ -191,14 +211,18 @@ class DeleteEntitiesCommand final : public IEditorCommand
             (void)m_World->ReviveEntityImmediatePreserveHandle(snap.entity);
         }
 
+        ECS::StoredRestoreLog log{.KeepsValuesInScene = true};
+        std::vector<ECS::StoredComponent> restored;
         for (const auto& snap : m_Snapshots)
         {
             const bool revived = snap.entity.IsValid() && m_World->IsValid(snap.entity);
             if (revived)
             {
-                for (const auto& [typeId, bytes] : snap.components)
+                for (const auto& [typeId, state] : snap.components)
                 {
-                    (void)m_World->ApplyComponentBytesImmediate(snap.entity, typeId, bytes);
+                    if (ECS::ApplyStoredComponentBytes(*m_World, snap.entity, typeId, m_SnapshotLayout, state.Bytes,
+                                                       log))
+                        restored.push_back({snap.entity, typeId, m_SnapshotLayout, state.Bytes});
                 }
             }
 
@@ -210,6 +234,10 @@ class DeleteEntitiesCommand final : public IEditorCommand
                 ReleaseRuntimeRefs(snap);
         }
         m_HoldsRuntimeRefs = false;
+        Scene::RestorePartPlaces(*m_World, m_Parts);
+        const bool hasKeptData = RestoreKeptSceneData();
+        if (Scene::KeepStoredValues(*m_World, restored) || hasKeptData)
+            (void)Scene::ResolveKeptComponents(*m_World); // a reload since can have brought the type or the field
 
         NotifyWorldStructureChanged(EditorChangeNotifications::ChangeKind::Commit);
     }
@@ -219,17 +247,25 @@ class DeleteEntitiesCommand final : public IEditorCommand
         if (!m_World)
             return;
 
+        if (!m_HoldsRuntimeRefs && IsCaptureOutOfDate())
+            CaptureSnapshots();
+        for (EntitySnapshot& snap : m_Snapshots)
+        {
+            for (auto& [typeId, state] : snap.components)
+                TakeSavedReferences(*m_World, snap.entity, typeId, state.Bytes, {});
+        }
+
         // Take the references before the destroys drop them, so no runtime the
         // snapshots name can be freed (and reissued) while we can still revive.
         RetainSnapshotRuntimeRefs();
 
         // And free the ones the destroys would NOT drop.
-        ReleaseSnapshotPhysicsBodies();
-        ReleaseSnapshotCharacterControllers();
+        ReleasePhysicsOf<Components::PhysicsBody>(&PhysicsECS::ReleasePhysicsBody);
+        ReleasePhysicsOf<Components::CharacterController>(&PhysicsECS::ReleaseCharacterController);
 
-        // And un-name the one the destroys DO free but whose snapshot bytes
+        // And un-name those the destroys DO free but whose snapshot bytes
         // Undo would otherwise replay.
-        ScrubSnapshotMeshGpuBridges();
+        ScrubWhatTheHooksFree();
 
         // Generated children were deliberately left out of the snapshot (Undo must
         // not revive a stale set beside the one their generator rebuilds), but they
@@ -246,12 +282,63 @@ class DeleteEntitiesCommand final : public IEditorCommand
             if (!snap.entity.IsValid())
                 continue;
             m_World->DestroyEntityImmediatePreserveHandle(snap.entity);
+            // The snapshot has the kept scene data, so the data goes when the step goes.
+            if (m_World->TryGetUnresolvedComponents())
+                m_World->GetUnresolvedComponents().EraseEntity(snap.entity);
         }
 
         NotifyWorldStructureChanged(EditorChangeNotifications::ChangeKind::Commit);
     }
 
   private:
+    bool HasKeptSceneData() const
+    {
+        for (const EntitySnapshot& snap : m_Snapshots)
+        {
+            if (!snap.keptComponents.empty())
+                return true;
+            for (const auto& [typeId, state] : snap.components)
+            {
+                if (!state.Lines.empty())
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    // Whether something that is no step of the history can have changed the entities since the capture: a reload, or
+    // kept scene data. An Inspector row and an edit of the prefab change that data, and a resolve applies it.
+    bool IsCaptureOutOfDate() const
+    {
+        if (m_SnapshotLayout != ECS::CurrentLayoutRevision() || HasKeptSceneData())
+            return true;
+        const ECS::UnresolvedComponentStore* store = m_World->TryGetUnresolvedComponents();
+        return store && std::any_of(m_Snapshots.begin(), m_Snapshots.end(), [store](const EntitySnapshot& snap)
+                                    { return store->FieldsFor(snap.entity) || store->Map().contains(snap.entity); });
+    }
+
+    // Call it after the components of all the entities are back. False when the snapshots have no kept data.
+    bool RestoreKeptSceneData()
+    {
+        if (!HasKeptSceneData())
+            return false;
+        for (const EntitySnapshot& snap : m_Snapshots)
+        {
+            if (!snap.entity.IsValid() || !m_World->IsValid(snap.entity))
+                continue;
+            ECS::UnresolvedComponentStore& store = m_World->GetUnresolvedComponents();
+            store.EraseEntity(snap.entity);
+            for (const ECS::PreservedComponent& component : snap.keptComponents)
+                store.Add(snap.entity, component);
+            for (const auto& [typeId, state] : snap.components)
+            {
+                for (const ECS::PreservedField& line : state.Lines)
+                    ECS::RestoreKeptLine(*m_World, snap.entity, m_SnapshotLayout, line);
+            }
+        }
+        return true;
+    }
+
     // Every RuntimeOnlyEntity child of an entity this command is about to destroy.
     // CollectSubtree skipped them on the way in, so they are absent from the
     // snapshots and Undo cannot revive them; this is the matching half.
@@ -289,12 +376,12 @@ class DeleteEntitiesCommand final : public IEditorCommand
     static void ForEachSnapshotComponent(const EntitySnapshot& snap, Fn&& fn)
     {
         static const ECS::ComponentTypeId typeId = ECS::GetComponentTypeId<T>();
-        for (const auto& [id, bytes] : snap.components)
+        for (const auto& [id, state] : snap.components)
         {
-            if (id != typeId || bytes.size() != sizeof(T))
+            if (id != typeId || state.Bytes.size() != sizeof(T))
                 continue;
             T value{};
-            std::memcpy(&value, bytes.data(), sizeof(T));
+            std::memcpy(&value, state.Bytes.data(), sizeof(T));
             fn(static_cast<const T&>(value));
         }
     }
@@ -303,14 +390,14 @@ class DeleteEntitiesCommand final : public IEditorCommand
     static void MutateSnapshotComponents(EntitySnapshot& snap, Fn&& fn)
     {
         static const ECS::ComponentTypeId typeId = ECS::GetComponentTypeId<T>();
-        for (auto& [id, bytes] : snap.components)
+        for (auto& [id, state] : snap.components)
         {
-            if (id != typeId || bytes.size() != sizeof(T))
+            if (id != typeId || state.Bytes.size() != sizeof(T))
                 continue;
             T value{};
-            std::memcpy(&value, bytes.data(), sizeof(T));
+            std::memcpy(&value, state.Bytes.data(), sizeof(T));
             fn(value);
-            std::memcpy(bytes.data(), &value, sizeof(T));
+            std::memcpy(state.Bytes.data(), &value, sizeof(T));
         }
     }
 
@@ -354,101 +441,42 @@ class DeleteEntitiesCommand final : public IEditorCommand
         m_HoldsRuntimeRefs = false;
     }
 
-    // RegisterOnRemove<PhysicsBody> (PhysicsWorldHooks) also frees a destroyed
-    // body, but only the live component — it cannot reach the snapshot, and the
-    // snapshot is what Undo revives from. Scrubbing that is this function's
-    // irreducible half. The freeing half runs first and clears as it goes, so
-    // the hook finds zeroed handles and bit-guards; it also stands alone for a
-    // world that never had hooks registered.
-    //
-    // Reads the LIVE component rather than the snapshot, because the snapshot is
-    // the one thing guaranteed to be out of date here (see the class comment),
-    // then scrubs the snapshot so Undo revives an entity that owns nothing and
-    // PhysicsInitSystem provisions it fresh — the state a scene load produces.
-    //
-    // Both halves are gated on the physics world agreeing the handle is live, so
-    // this is a no-op outside Play (no world), for an entity whose body was
-    // already freed by its owning system, and for one that never had a body.
-    void ReleaseSnapshotPhysicsBodies()
+    // Frees what the physics world holds for the component T of each deleted entity: its body and shapes, or its
+    // character. `release` takes the live component, because the snapshot can be out of date (see the class comment),
+    // and also takes one that waits for its rebuild. It clears what it frees, so the remove hook then finds nothing.
+    // The snapshot gives Undo an entity that owns nothing, as a scene load does, and the physics systems build the rest.
+    template <typename T>
+    void ReleasePhysicsOf(void (*release)(T&))
     {
-        auto* physicsWorld = PhysicsECS::PhysicsWorldService::TryGet();
-
         for (auto& snap : m_Snapshots)
         {
             if (!snap.entity.IsValid() || !m_World->IsValid(snap.entity))
                 continue;
-
-            if (auto* live = m_World->GetComponentForWrite<Components::PhysicsBody>(snap.entity))
-            {
-                if (physicsWorld && live->initialized)
-                {
-                    if (physicsWorld->IsBodyValid(live->body))
-                        physicsWorld->DestroyBody(live->body);
-                    if (physicsWorld->IsShapeValid(live->shape))
-                        physicsWorld->DestroyShape(live->shape);
-                    for (std::uint16_t i = 0; i < live->childShapeCount; ++i)
-                    {
-                        if (physicsWorld->IsShapeValid(live->childShapes[i]))
-                            physicsWorld->DestroyShape(live->childShapes[i]);
-                    }
-                }
-
-                // The entity outlives this call by the rest of the destroy loop,
-                // so it must not be left naming freed handles.
-                Components::ClearPhysicsBodyRuntimeState(*live);
-            }
-
-            MutateSnapshotComponents<Components::PhysicsBody>(
-                snap, [](Components::PhysicsBody& restored)
-                { Components::ClearPhysicsBodyRuntimeState(restored); });
+            if (T* live = m_World->GetComponentForWrite<T>(snap.entity))
+                release(*live);
+            MutateSnapshotComponents<T>(snap, [](T& restored) { Scene::TakeRuntimeState(restored, T{}); });
         }
     }
 
-    // Same class as ReleaseSnapshotPhysicsBodies: a CharacterHandle is the
-    // physics world's, and the snapshot cannot own it. OnRemove frees the live
-    // component when hooks are registered; the snapshot still has to revive an
-    // entity that owns nothing so CharacterControllerSystem provisions fresh.
-    void ReleaseSnapshotCharacterControllers()
-    {
-        auto* physicsWorld = PhysicsECS::PhysicsWorldService::TryGet();
-
-        for (auto& snap : m_Snapshots)
-        {
-            if (!snap.entity.IsValid() || !m_World->IsValid(snap.entity))
-                continue;
-
-            if (auto* live = m_World->GetComponentForWrite<Components::CharacterController>(snap.entity))
-            {
-                if (physicsWorld && live->initialized)
-                {
-                    if (physicsWorld->IsCharacterValid(live->character))
-                        physicsWorld->DestroyCharacter(live->character);
-                }
-                Components::ClearCharacterControllerRuntimeState(*live);
-            }
-
-            MutateSnapshotComponents<Components::CharacterController>(
-                snap, [](Components::CharacterController& restored)
-                { Components::ClearCharacterControllerRuntimeState(restored); });
-        }
-    }
-
-    // The MeshGPUData remove hook (ReleaseMeshGpuInstance in RenderWorldHooks.cpp) frees the slot of the live component
-    // only. On Undo, a replayed snapshot index can name a slot that another entity owns, so the snapshot restores a default
-    // MeshGPUData, as a copy does (hlodEvicted false too), and extraction gives the entity a new slot through Op::Add.
-    void ScrubSnapshotMeshGpuBridges()
+    // The remove hooks free what the live component names. On Undo, the same number in a snapshot can name what another
+    // entity owns. The snapshot restores a default MeshGPUData, as a copy does (hlodEvicted false too), and extraction
+    // gives the entity a new slot through Op::Add. A NavigationAgentState keeps its order.
+    void ScrubWhatTheHooksFree()
     {
         for (auto& snap : m_Snapshots)
         {
             MutateSnapshotComponents<Components::MeshGPUData>(
                 snap, [](Components::MeshGPUData& restored)
                 { restored = Components::MeshGPUData{}; });
+            MutateSnapshotComponents<Components::NavigationAgentState>(
+                snap, &Components::ClearNavigationAgentRuntimeState);
         }
     }
 
     void CaptureSnapshots()
     {
         m_Snapshots.clear();
+        m_SnapshotLayout = ECS::CurrentLayoutRevision();
         if (!m_World)
             return;
 
@@ -457,6 +485,8 @@ class DeleteEntitiesCommand final : public IEditorCommand
         std::sort(ents.begin(), ents.end());
         ents.erase(std::unique(ents.begin(), ents.end()), ents.end());
 
+        const StepCapture step(*m_World);
+        m_Parts = Scene::CapturePartPlaces(*m_World, ents);
         for (auto& e : ents)
         {
             if (!e.IsValid() || !m_World->IsValid(e))
@@ -465,21 +495,10 @@ class DeleteEntitiesCommand final : public IEditorCommand
             EntitySnapshot snap{};
             snap.entity = e;
 
-            ECS::Archetype* a = m_World->GetEntityArchetype(e);
-            if (!a)
-                continue;
-
-            const auto typeIds = a->GetSignature().GetComponents();
-            snap.components.reserve(typeIds.size());
-            for (auto typeId : typeIds)
-            {
-                std::vector<std::uint8_t> bytes;
-                if (m_World->CaptureComponentBytes(e, typeId, bytes))
-                {
-                    snap.components.emplace_back(typeId, std::move(bytes));
-                }
-            }
-
+            // Empty for an entity without components: undo brings back its handle alone.
+            EntityComponentBytes captured = step.Entity(e);
+            snap.components = std::move(captured.Components);
+            snap.keptComponents = std::move(captured.KeptComponents);
             m_Snapshots.push_back(std::move(snap));
         }
     }
@@ -501,6 +520,8 @@ class DeleteEntitiesCommand final : public IEditorCommand
     EditorChangeNotifications* m_Notifications = nullptr; // not owned
     std::vector<ECS::EntityHandle> m_Entities;
     std::vector<EntitySnapshot> m_Snapshots;
+    std::vector<Scene::PrefabPartPlace> m_Parts; // of the prefab parts among the entities
+    ECS::ComponentLayoutRevision m_SnapshotLayout = 0; // of the bytes and the kept lines in m_Snapshots
     bool m_HoldsRuntimeRefs = false;
 };
 

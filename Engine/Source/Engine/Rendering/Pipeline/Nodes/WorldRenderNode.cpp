@@ -5,6 +5,7 @@
 #include "Engine/Rendering/IEnvironmentSource.h" // complete type for the feature's inline source members
 #include "Engine/Rendering/ImageBasedLightingFeature.h"
 #include "Engine/Rendering/Pipeline/ForwardFogKeywords.h"
+#include "Engine/Rendering/Pipeline/Nodes/AONode.h"
 #include "Engine/Rendering/Pipeline/PipelineResourceNames.h"
 #include "Engine/Rendering/Pipeline/ReflectionsProvider.h"
 #include "Engine/Rendering/Pipeline/RenderPipeline.h"
@@ -68,29 +69,30 @@ Rendering::MaterialKeyword DecideViewSkyLightKeyword(Engine::Renderer::RenderSer
     if (!ibl)
         return Rendering::MaterialKeyword::None;
     return ibl->DecideSkyLightPassKeyword(passKeywords, services.Views(), view.id, SkyLightDecisionFrame(services),
-                                          Time::GetCumulativeSeconds());
+                                          Time::GetCumulativeRealSeconds());
 }
 
 float DecideViewSkyLightShare(Engine::Renderer::RenderServices& services, Rendering::ViewId viewId)
 {
     auto* ibl = services.GetFeature<Engine::Renderer::ImageBasedLightingFeature>();
     return ibl ? ibl->DecideSkyLightViewShare(services.Views(), viewId, SkyLightDecisionFrame(services),
-                                              Time::GetCumulativeSeconds())
+                                              Time::GetCumulativeRealSeconds())
                : 0.0f;
 }
 
 Rendering::WorldPassViewState ReadWorldPassViewState(Engine::Renderer::RenderServices& services,
                                                      const Rendering::ViewDesc& view,
                                                      Rendering::MaterialKeyword passKeywords,
-                                                     bool heightFogParamsPublished)
+                                                     WorldPassPublishedInputs published)
 {
     Rendering::WorldPassViewState state;
     const PostProcessSettings& pp = services.GetEffectivePostProcessSettings(view.id, view.worldId);
-    // GTAO is consumed only when an AO PostProcessVolume is active for this view; mirror
-    // AONode's gate so the StandardPBR variant (and the ge_gtao bind) match the producer.
-    state.AmbientOcclusion = pp.IsAOActive();
+    // GTAO is consumed when View.GTAO was published ahead of this pass and AONode is active for
+    // this view (an authored AO volume or an enabled DDGI volume for this world); share AONode's
+    // gate so producer, prewarm, paused warm keys, and world-pass consumer never drift.
+    state.AmbientOcclusion = published.Gtao && AONode::IsActiveForView(services, view.id, view.worldId);
     // The height fog is evaluated in every surface's own shader (forward_fog.glsl).
-    state.HeightFog = HeightFogKeyword(pp, heightFogParamsPublished) != Rendering::MaterialKeyword::None;
+    state.HeightFog = HeightFogKeyword(pp, published.HeightFogParams) != Rendering::MaterialKeyword::None;
     // DDGI replaces the IBL diffuse term (ibl.glsl), so only an IBL pass takes it, and only while a
     // converged volume lights this view's world.
     if (HasKeyword(passKeywords, Rendering::MaterialKeyword::IBL))
@@ -160,7 +162,9 @@ void WorldRenderNode::DeclareForView(ViewDeclare& d)
                            ? Engine::Renderer::RenderServices::WorldPassDrawScope::OpaqueOnly
                            : Engine::Renderer::RenderServices::WorldPassDrawScope::All;
     Rendering::WorldPassViewState viewState = ReadWorldPassViewState(
-        d.Services, d.View, m_PassKeywords, d.ResolveBuffer(Names::Res::HeightFogParams).IsValid());
+        d.Services, d.View, m_PassKeywords,
+        {.HeightFogParams = d.ResolveBuffer(Names::Res::HeightFogParams).IsValid(),
+         .Gtao = t.GTAO.IsValid()});
     // The DDGI resolve's shading-normal history for this frame's world pass to
     // write (valid only on frames the resolve pass was declared).
     Rendering::RenderGraph::RGTexture shadingNormal{};
@@ -173,11 +177,8 @@ void WorldRenderNode::DeclareForView(ViewDeclare& d)
             // pass (which Reads its outputs). It carries the diffuse
             // irradiance and, with EnableGlossy, the two reflection lobes;
             // the forward consume has no gather of its own. Declares nothing
-            // when the view cannot feed it (MSAA depth with no resolve) — the
-            // consume then keeps the flat environment sample (the C0 UBO's
-            // uParams2.w flag stays in sync, see GlossyResolveConsumeActive).
-            // Published so the phase-B recover pass (ScatterBNode) binds the
-            // same textures.
+            // when the view cannot feed it (MSAA depth with no resolve).
+            // Published for the graph's nodes.
             const auto viewParams = d.ResolveBuffer(Names::Res::ViewParams);
             Rendering::RenderGraph::RGTexture resolveRough{};
             Rendering::RenderGraph::RGTexture resolveGlossy{};
@@ -205,16 +206,22 @@ void WorldRenderNode::DeclareForView(ViewDeclare& d)
                 d.PublishTexture(Names::View::DDGIResolveIrradiance, resolveIrradiance);
             }
         }
+        // The volume block tells every DDGI pass of the frame that the resolve is on, so a pass without
+        // the resolve would read black probe light. Without it the pass keeps the environment sample.
+        viewState.DDGI = t.HasDDGIResolve();
     }
     // Feature-owned MRT slices ride the world pass through the generic
     // extra-attachment list; each provider owns its targets and its keyword.
     // The DDGI resolve's shading-normal history is the normal slice when it
-    // exists: the provider attaches the G-buffer for it even without SSSR.
-    viewState.Reflections = ReflectionsProvider::ContributeWorldPassTargets(d, t, shadingNormal) ==
-                            Rendering::MaterialKeyword::SSSRNormalRoughness;
+    // exists: the provider attaches location 1 alone when SSSR is inactive or
+    // the view is multisampled, and all three slices when SSSR is active at 1x.
+    const Rendering::MaterialKeyword slicesKeyword =
+        ReflectionsProvider::ContributeWorldPassTargets(d, t, shadingNormal);
+    viewState.Reflections = slicesKeyword == Rendering::MaterialKeyword::SSSRNormalRoughness;
+    viewState.NormalRoughness = slicesKeyword == Rendering::MaterialKeyword::NormalRoughness;
     const Rendering::MaterialKeyword effectiveKeywords =
         Rendering::ComposeWorldPassViewKeywords(m_PassKeywords, viewState);
-    if (shadingNormal.IsValid() && viewState.Reflections)
+    if (shadingNormal.IsValid() && slicesKeyword != Rendering::MaterialKeyword::None)
     {
         if (auto* ddgi = d.Services.GetFeature<Engine::Renderer::DDGIProbeFeature>())
             ddgi->MarkGlossyResolveNormalWritten(static_cast<uint32_t>(d.View.id),

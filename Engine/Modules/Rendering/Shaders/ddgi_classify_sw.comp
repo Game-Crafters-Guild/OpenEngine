@@ -1,14 +1,8 @@
 #version 450
 
-// DDGI SOFTWARE probe-classification kernel — the portable twin of
-// ddgi_classify.comp, in exactly the same relationship ddgi_trace_sw.comp has
-// to ddgi_trace_hw.comp. Same 32-ray set with the same per-tick rotation, same
-// >25%-backface burial test, same capped relocation nudge, same
-// ge_ddgiProbeState output layout (xyz = relocation offset, w = active). The
-// ONLY difference is how a ray finds its hit: this kernel walks the CPU-built
-// threaded BVH (Engine/Modules/SceneBvh, packed and uploaded by
-// DDGISceneService) instead of GL_EXT_ray_query against a hardware
-// acceleration structure.
+// DDGI probe classification, software lane: the twin of ddgi_classify.comp with the same rays, the same rule
+// (Includes/ddgi_classify.glsl) and the same probe state layout. A ray walks the threaded BVH that
+// DDGISceneService packs, not a hardware acceleration structure.
 //
 // Plain compute, deliberately: no ray_query, no buffer_reference, no int64,
 // no subgroup ops — nothing beyond GLSL 450 / SPIR-V 1.0, so this kernel runs
@@ -39,14 +33,7 @@
 // here rather than bound and ignored.
 
 #include "Includes/ddgi_common.glsl"
-
-const uint GE_DDGI_CLASSIFY_RAYS = 32u;
-const float GE_DDGI_CLASSIFY_BURIED_FRACTION = 0.25;
-const float GE_DDGI_CLASSIFY_MAX_RELOCATE_CELL = 0.45;  // fraction of minCellWS
-// Clearance a probe wants from the nearest FRONTFACE, as a fraction of the
-// cell — the same value ddgi_classify.comp uses; the two lanes must relocate
-// identically or their probe fields stop being comparable.
-const float GE_DDGI_CLASSIFY_MIN_FRONTFACE_CELL = 0.2;
+#include "Includes/ddgi_classify.glsl"
 
 // Mirrors of the C++ wire-format strides — see ddgi_trace_sw.comp's identical
 // block for which header each one comes from.
@@ -113,13 +100,6 @@ layout(std430, set = 0, binding = 13) readonly buffer DDGISwVertexData
     float ge_ddgiSwVertexData[];
 };
 
-// xyz = hit direction (only meaningful when w < GE_DDGI_T_MAX), w = backface
-// hit distance or GE_DDGI_T_MAX as a "not a backface hit" sentinel. Each
-// invocation writes only its own slot — no race; invocation 0 reduces after
-// the barrier. Identical structure to ddgi_classify.comp's.
-shared vec4 sSlot[GE_DDGI_CLASSIFY_RAYS];    // backface hits: xyz = dir, w = t
-shared vec4 sFront[GE_DDGI_CLASSIFY_RAYS];   // frontface hits, same packing
-
 // See ddgi_trace_sw.comp's GE_DDGISwSafeInvDir: a raw 1.0/0.0 is fine for the
 // slab min/max until the origin sits exactly on a slab plane, where inf*0
 // silently NaNs the node away.
@@ -155,6 +135,8 @@ struct GE_DDGIClassifyHit
     bool Hit;
     float T;
     bool Backface;  // the ray struck the triangle from behind its winding normal
+    bool DoubleSided;  // the hit instance's material draws both faces (packed record slot 17)
+    uint Instance;     // the packed instance slot of the hit
 };
 
 // Closest-hit traversal of the pooled TLAS/BLAS, reduced to what
@@ -168,12 +150,17 @@ struct GE_DDGIClassifyHit
 // nodes, left child at cursor+1, miss link past the whole subtree — and the
 // per-level visit counters turn a corrupt link (which would otherwise spin a
 // GPU thread forever and take the device with it) into a dropped ray.
-GE_DDGIClassifyHit GE_DDGISwClassifyTrace(vec3 originWS, vec3 dirWS, float tMin, float tMax)
+// With `onlySeenBackInstances`, the ray skips the record of every instance that no short ray hit from behind
+// (GE_DDGIClassifyBackInstanceSeen), so it passes through them.
+GE_DDGIClassifyHit GE_DDGISwClassifyTrace(vec3 originWS, vec3 dirWS, float tMin, float tMax,
+                                          bool onlySeenBackInstances)
 {
     GE_DDGIClassifyHit best;
     best.Hit = false;
     best.T = tMax;
     best.Backface = false;
+    best.DoubleSided = false;
+    best.Instance = GE_DDGI_CLASSIFY_NO_INSTANCE;
 
     uint tlasNodeCount = DDGIParams.uSwScene.x;
     if (tlasNodeCount == 0u)
@@ -214,7 +201,10 @@ GE_DDGIClassifyHit GE_DDGISwClassifyTrace(vec3 originWS, vec3 dirWS, float tMin,
 
         for (uint slot = 0u; slot < instanceCount; ++slot)
         {
-            uint record = instanceBase + (instanceOffset + slot) * GE_DDGI_SW_RECORD_STRIDE;
+            uint instanceSlot = instanceOffset + slot;
+            if (onlySeenBackInstances && !GE_DDGIClassifyBackInstanceSeen(instanceSlot))
+                continue;
+            uint record = instanceBase + instanceSlot * GE_DDGI_SW_RECORD_STRIDE;
             // Three ROWS of the inverse world matrix. The local direction is
             // deliberately NOT renormalized, so `t` stays identical in local
             // and world space and best-t comparisons remain valid across
@@ -310,6 +300,8 @@ GE_DDGIClassifyHit GE_DDGISwClassifyTrace(vec3 originWS, vec3 dirWS, float tMin,
                     best.Hit = true;
                     best.T = t;
                     best.Backface = dot(nWS, dirWS) > 0.0;
+                    best.DoubleSided = ge_ddgiSwPacked[record + 17u] > 0.5;
+                    best.Instance = instanceSlot;
                 }
                 blasCursor = bMiss;
             }
@@ -366,104 +358,45 @@ void main()
     float maxDist = max(grid.minCellWS * 2.0, 1.0e-3);
 
 #if defined(GE_COMPAT_PROFILE)
-    vec4 mySlot = vec4(0.0, 0.0, 0.0, GE_DDGI_T_MAX);
-    vec4 myFront = vec4(0.0, 0.0, 0.0, GE_DDGI_T_MAX);
+    GE_DDGIClassifyHit hit;
+    hit.Hit = false;
+    hit.T = GE_DDGI_T_MAX;
+    hit.Backface = false;
+    hit.DoubleSided = false;
+    hit.Instance = GE_DDGI_CLASSIFY_NO_INSTANCE;
     if (probeActive)
-    {
-        GE_DDGIClassifyHit hit = GE_DDGISwClassifyTrace(probePosWS, dir, GE_DDGI_RAY_EPS, maxDist);
-        if (hit.Hit)
-        {
-            if (hit.Backface)
-                mySlot = vec4(dir, hit.T);
-            else
-                myFront = vec4(dir, hit.T);
-        }
-    }
-    sSlot[rayIdx] = mySlot;
-    sFront[rayIdx] = myFront;
+        hit = GE_DDGISwClassifyTrace(probePosWS, dir, GE_DDGI_RAY_EPS, maxDist, false);
+    GE_DDGIClassifyStoreHit(rayIdx, dir, hit.T, hit.Hit, !hit.Backface, hit.DoubleSided, hit.Instance);
     barrier();
 
     if (!probeActive || rayIdx != 0u)
         return;
 #else
-    GE_DDGIClassifyHit hit = GE_DDGISwClassifyTrace(probePosWS, dir, GE_DDGI_RAY_EPS, maxDist);
-
-    vec4 mySlot = vec4(0.0, 0.0, 0.0, GE_DDGI_T_MAX);
-    vec4 myFront = vec4(0.0, 0.0, 0.0, GE_DDGI_T_MAX);
-    if (hit.Hit)
-    {
-        if (hit.Backface)
-            mySlot = vec4(dir, hit.T);
-        else
-            myFront = vec4(dir, hit.T);
-    }
-    sSlot[rayIdx] = mySlot;
-    sFront[rayIdx] = myFront;
+    GE_DDGIClassifyHit hit = GE_DDGISwClassifyTrace(probePosWS, dir, GE_DDGI_RAY_EPS, maxDist, false);
+    GE_DDGIClassifyStoreHit(rayIdx, dir, hit.T, hit.Hit, !hit.Backface, hit.DoubleSided, hit.Instance);
     barrier();
 
     if (rayIdx != 0u)
         return;
 #endif
 
-    uint backfaceCount = 0u;
-    float closestT = GE_DDGI_T_MAX;
-    vec3 closestDir = vec3(0.0);
-    float closestFrontT = GE_DDGI_T_MAX;
-    vec3 closestFrontDir = vec3(0.0);
-    float farthestFrontT = 0.0;
-    vec3 farthestFrontDir = vec3(0.0);
-    for (uint i = 0u; i < GE_DDGI_CLASSIFY_RAYS; ++i)
+    GE_DDGIClassifyBackFaces backFaces = GE_DDGIClassifyFindBackFaces();
+    vec3 farSideDir;
+    bool farSideBackFace = false;
+    if (GE_DDGIClassifyNeedsFarSideRay(backFaces, farSideDir))
     {
-        vec4 f = sFront[i];
-        if (f.w < GE_DDGI_T_MAX)
-        {
-            if (f.w < closestFrontT) { closestFrontT = f.w; closestFrontDir = f.xyz; }
-            if (f.w > farthestFrontT) { farthestFrontT = f.w; farthestFrontDir = f.xyz; }
-        }
-        vec4 s = sSlot[i];
-        if (s.w >= GE_DDGI_T_MAX)
-            continue;
-        ++backfaceCount;
-        if (s.w < closestT)
-        {
-            closestT = s.w;
-            closestDir = s.xyz;
-        }
+        GE_DDGIClassifyHit farSide =
+            GE_DDGISwClassifyTrace(probePosWS, farSideDir, GE_DDGI_RAY_EPS, GE_DDGI_T_MAX, true);
+        farSideBackFace = farSide.Hit && farSide.Backface;
     }
-
-    bool buried = (float(backfaceCount) / float(GE_DDGI_CLASSIFY_RAYS)) > GE_DDGI_CLASSIFY_BURIED_FRACTION;
-    // The same three branches as ddgi_classify.comp: step out of geometry,
-    // step away from a crowding surface, or walk the offset back down once
-    // there is room.
-    float maxRelocate = grid.minCellWS * GE_DDGI_CLASSIFY_MAX_RELOCATE_CELL;
-    float minFront = grid.minCellWS * GE_DDGI_CLASSIFY_MIN_FRONTFACE_CELL;
-    vec3 newOffset = prevOffset;
-    if (buried && closestT < GE_DDGI_T_MAX)
-    {
-        newOffset += closestDir * (closestT + minFront * 0.5);
-    }
-    else if (closestFrontT < minFront)
-    {
-        if (farthestFrontT > 0.0 && dot(closestFrontDir, farthestFrontDir) <= 0.0)
-            newOffset += farthestFrontDir * min(farthestFrontT, minFront);
-    }
-    else if (closestFrontT > minFront)
-    {
-        float offsetLen = length(prevOffset);
-        if (offsetLen > 1.0e-5)
-            newOffset -= normalize(prevOffset) * min(closestFrontT - minFront, offsetLen);
-    }
-    float newLen = length(newOffset);
-    if (newLen > maxRelocate)
-        newOffset *= maxRelocate / newLen;
-
-    newOffset = GE_DDGIStableRelocation(prevOffset, newOffset, grid.minCellWS);
+    bool buried = false;
+    vec3 newOffset = GE_DDGIClassifyProposeOffset(prevOffset, grid.minCellWS, backFaces, farSideBackFace, buried);
     vec3 displacement = newOffset - prevOffset;
     float relocationDelta = length(displacement);
     bool crossedGeometry = false;
     if (relocationDelta > GE_DDGI_RAY_EPS)
         crossedGeometry = GE_DDGISwClassifyTrace(probePosWS, displacement / relocationDelta,
-                                                GE_DDGI_RAY_EPS, relocationDelta).Hit;
+                                                GE_DDGI_RAY_EPS, relocationDelta, false).Hit;
     newOffset = GE_DDGIConstrainRelocation(prevOffset, newOffset, buried, crossedGeometry);
     crossedGeometry = crossedGeometry && any(notEqual(newOffset, prevOffset));
     if (GE_DDGIResetRelocationHistory(ge_ddgiProbeState[probeIdx].w > 0.5, buried, crossedGeometry))

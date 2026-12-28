@@ -26,7 +26,9 @@
 #include "TerrainPagedField.h"
 
 #include "Components/Terrain/Terrain.h"
+#include "Components/Terrain/TerrainPlanetRelief.h"
 #include "Mathematics/WorldPosition.h"
+#include "Memory/AllocationCountScope.h"
 #include "PageStreaming/GeneratedHeightPageProvider.h"
 #include "PageStreaming/Height/HeightmapMipChain.h"
 #include "PageStreaming/Height/HeightPageLayer.h"
@@ -1248,6 +1250,27 @@ TEST_P(TerrainPageFeatureGpu, AChangeAdvancesTheChangeSerialThroughItsLastColumn
     }
 }
 
+// A Once reflection probe re-arms on the features' content versions. A committed page change of a paged
+// terrain (a sculpt, a page that streams in) moves the page feature's version; a latch that commits no
+// change leaves it.
+TEST_P(TerrainPageFeatureGpu, ACommittedPageChangeMovesTheContentVersionAndALatchWithoutOneDoesNot)
+{
+    {
+        TerrainPages pages(nullptr, HeightPageProfile{512, kDesktopHeightPages.DenseTableWords}, DesktopSurfacePageProfile());
+        TerrainPageFeature feature;
+        const uint64 before = feature.ContentVersion();
+        pages.ChangeRects().push_back(PageChangeRect{0u, ChangeGridRect(10.25f, 20.25f, 13.5f, 23.5f)});
+        feature.Publish(pages);
+        feature.Latch(*m_Device, 1, std::nullopt); // with no uploads, the latch commits the change
+        const uint64 committed = feature.ContentVersion();
+        EXPECT_GT(committed, before) << "a committed page change moves the content version";
+
+        feature.Publish(pages);
+        feature.Latch(*m_Device, 2, std::nullopt);
+        EXPECT_EQ(feature.ContentVersion(), committed) << "a latch with no change leaves the content version";
+    }
+}
+
 namespace
 {
 
@@ -2389,6 +2412,240 @@ bool SharesBorder(std::span<const float32> page, std::span<const float32> next, 
 
 } // namespace
 
+namespace
+{
+
+// A planet of the terrain extraction as RequestPlanetHeightPages reads it, and its views.
+struct DrivenPlanet
+{
+    ECS::EntityHandle Entity{7, 1};
+    uint32 RenderTerrain = 3u;
+    Mathematics::WorldPosition Center{100.0, 50.0, -200.0};
+    Components::Terrain Terrain;
+    Components::TerrainPlanetRelief Relief;
+    std::vector<Mathematics::WorldPosition> Eyes;
+    std::vector<PageRequestCamera> Views;
+    float32 FocalScale = 1.8f;
+    uint64 Frame = 2;
+
+    DrivenPlanet()
+    {
+        Terrain.Domain = Components::TerrainDomain::Spherical;
+        Terrain.PlanetRadius = 500.0f;
+        Terrain.SamplesPerMeter = 0.25f;
+        AddView(Center + Mathematics::Vector3(600.0f, 0.0f, 0.0f));
+    }
+
+    void AddView(const Mathematics::WorldPosition& eye)
+    {
+        Eyes.push_back(eye);
+        Views.push_back(PageRequestCamera{eye, {0.0f, 0.0f, 1.0f}, 0.6f, true});
+    }
+
+    void MoveView(const Mathematics::Vector3& offset)
+    {
+        Eyes[0] = Eyes[0] + offset;
+        Views[0].Position = Eyes[0];
+    }
+
+    void Request(TerrainService& service, const Rendering::IDevice& device) const
+    {
+        RequestPlanetHeightPages(service, &device, Entity, Center, RenderTerrain, "planet", Terrain, Relief, Eyes, Views, FocalScale);
+    }
+
+    void Update(TerrainPages& pages)
+    {
+        pages.Update(Frame++, 1.0f / 60.0f, false, 2);
+        pages.Uploads().clear();
+        pages.Surface().Uploads().clear();
+    }
+};
+
+// The pages that the walks of a planet's height request and of its surface request visited so far.
+struct PlanetWalks
+{
+    uint64 Height = 0;
+    uint64 Surface = 0;
+};
+
+PlanetWalks WalksOf(const TerrainPages& pages)
+{
+    std::vector<PageStreamCounts> streams;
+    pages.StreamCounts(streams);
+    PlanetWalks walks;
+    for (const PageStreamCounts& stream : streams)
+        (stream.Surface ? walks.Surface : walks.Height) = stream.PagesWalked;
+    return walks;
+}
+
+// The pages that every stream of the field wants, by stream and level.
+std::vector<uint32> WantedPagesByLevel(const TerrainPages& pages)
+{
+    std::vector<PageStreamCounts> streams;
+    pages.StreamCounts(streams);
+    std::vector<uint32> wanted;
+    for (const PageStreamCounts& stream : streams)
+        for (const PageLevelCounts& level : stream.Levels)
+            wanted.push_back(level.Wanted);
+    return wanted;
+}
+
+// Whether both streams of a planet are there and every page they want is resident.
+bool EveryWantedPageIsResident(const TerrainPages& pages)
+{
+    std::vector<PageStreamCounts> streams;
+    pages.StreamCounts(streams);
+    for (const PageStreamCounts& stream : streams)
+        for (const PageLevelCounts& level : stream.Levels)
+            if (level.Resident != level.Wanted)
+                return false;
+    return streams.size() == 2u;
+}
+
+// Runs frames of `planet` until every page it wants is resident; false when that never happens.
+bool SettlePlanet(TerrainService& service, const Rendering::IDevice& device, DrivenPlanet& planet)
+{
+    for (uint32 attempt = 0; attempt < 2000u; ++attempt)
+    {
+        planet.Request(service, device);
+        planet.Update(service.GetTerrainPages());
+        if (EveryWantedPageIsResident(service.GetTerrainPages()))
+            return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
+}
+
+// A change of a planet's inputs, and the requests that read it.
+struct PlanetWake
+{
+    const char* Name;
+    void (*Change)(DrivenPlanet&);
+    bool Height;
+    bool Surface;
+};
+
+constexpr PlanetWake kPlanetWakes[] = {
+    {"the camera moves a millimeter", [](DrivenPlanet& planet) { planet.MoveView({0.0f, 0.001f, 0.0f}); }, true, true},
+    {"the camera turns", [](DrivenPlanet& planet) { planet.Views[0].Forward = {0.0f, 1.0f, 0.0f}; }, false, true},
+    {"the field of view changes", [](DrivenPlanet& planet) { planet.FocalScale = 1.5f; }, true, true},
+    {"a second view", [](DrivenPlanet& planet) { planet.AddView(planet.Center + Mathematics::Vector3(0.0f, 600.0f, 0.0f)); },
+     true, true},
+    {"the planet moves", [](DrivenPlanet& planet) { planet.Center = planet.Center + Mathematics::Vector3(0.0f, 0.5f, 0.0f); },
+     true, true},
+    {"the terrain's Target Pixel Error", [](DrivenPlanet& planet) { planet.Terrain.TargetPixelError = 8.0f; }, true, false},
+    {"the terrain's Samples Per Meter", [](DrivenPlanet& planet) { planet.Terrain.SamplesPerMeter = 0.5f; }, true, true},
+    {"the relief's Amplitude", [](DrivenPlanet& planet) { planet.Relief.Amplitude = 40.0f; }, true, true},
+};
+
+} // namespace
+
+// The extraction's driver walks a planet's pages for the frame in which something that the walk reads changed,
+// and for no other frame: page arrivals and a lost device place the pages of the request that stands.
+TEST_P(TerrainPageFeatureGpu, APlanetWalksItsPagesOnlyInAFrameThatChangesWhatTheWalkReads)
+{
+    if (CBTTerrain::CBTDeviceRunsNarrowArm(m_Device->PreferredShaderSource() == Rendering::ShaderSourceKind::Wgsl,
+                                           m_Device->GetCapabilities().supportsShaderInt64))
+        GTEST_SKIP() << "the device runs the narrow CBT arm, which has no planet surface pages";
+    ScopedTerrainService scoped;
+    TerrainService& service = TerrainService::Get();
+    TerrainPages& pages = service.GetTerrainPages();
+    pages.Update(1, 1.0f / 60.0f, false, 2); // configures the fields
+    DrivenPlanet planet;
+    planet.Request(service, *m_Device);
+    planet.Update(pages);
+    const PlanetWalks first = WalksOf(pages);
+    ASSERT_GT(first.Height, 0u);
+    ASSERT_GT(first.Surface, 0u);
+    ASSERT_FALSE(EveryWantedPageIsResident(pages)) << "pages must still arrive for the check to mean anything";
+    ASSERT_TRUE(SettlePlanet(service, *m_Device, planet));
+    EXPECT_EQ(WalksOf(pages).Height, first.Height) << "a page arrival walked the height pages again";
+    EXPECT_EQ(WalksOf(pages).Surface, first.Surface) << "a page arrival walked the surface pages again";
+
+    pages.RestartOnDeviceEpoch(1);
+    ASSERT_FALSE(EveryWantedPageIsResident(pages));
+    ASSERT_TRUE(SettlePlanet(service, *m_Device, planet)) << "the request that stands did not place its pages again";
+    EXPECT_NE(pages.PackedTable(3u), nullptr);
+    EXPECT_EQ(WalksOf(pages).Height, first.Height);
+    EXPECT_EQ(WalksOf(pages).Surface, first.Surface);
+
+    for (const PlanetWake& wake : kPlanetWakes)
+    {
+        SCOPED_TRACE(wake.Name);
+        const PlanetWalks before = WalksOf(pages);
+        wake.Change(planet);
+        planet.Request(service, *m_Device);
+        const PlanetWalks woken = WalksOf(pages);
+        EXPECT_EQ(woken.Height != before.Height, wake.Height);
+        EXPECT_EQ(woken.Surface != before.Surface, wake.Surface);
+        planet.Update(pages);
+        planet.Request(service, *m_Device);
+        EXPECT_EQ(WalksOf(pages).Height, woken.Height) << "the next frame walked again";
+        EXPECT_EQ(WalksOf(pages).Surface, woken.Surface) << "the next frame walked again";
+        planet.Update(pages);
+    }
+}
+
+// Two planets at rest: each keeps the request of its own cameras. The driver walks both into one shared list, so a
+// request that stands must not take what the other planet's walk left there.
+TEST_P(TerrainPageFeatureGpu, TwoPlanetsAtRestKeepTheirOwnRequests)
+{
+    if (CBTTerrain::CBTDeviceRunsNarrowArm(m_Device->PreferredShaderSource() == Rendering::ShaderSourceKind::Wgsl,
+                                           m_Device->GetCapabilities().supportsShaderInt64))
+        GTEST_SKIP() << "the device runs the narrow CBT arm, which has no planet surface pages";
+    ScopedTerrainService scoped;
+    TerrainService& service = TerrainService::Get();
+    TerrainPages& pages = service.GetTerrainPages();
+    pages.Update(1, 1.0f / 60.0f, false, 2); // configures the fields
+    DrivenPlanet first;
+    DrivenPlanet second;
+    second.Entity = ECS::EntityHandle{8, 1};
+    second.RenderTerrain = 4u;
+    second.Terrain.PlanetRadius = 2.0f * first.Terrain.PlanetRadius; // a page pyramid of another height
+    second.MoveView({second.Terrain.PlanetRadius - first.Terrain.PlanetRadius, 0.0f, 0.0f}); // as high over the ground
+    first.Request(service, *m_Device);
+    second.Request(service, *m_Device);
+    const std::vector<uint32> wanted = WantedPagesByLevel(pages);
+    const std::span<const PageStreaming::PageWant> surface = pages.Surface().WantedPages(first.RenderTerrain);
+    const std::vector<PageStreaming::PageWant> firstSurface(surface.begin(), surface.end());
+    ASSERT_FALSE(firstSurface.empty());
+    ASSERT_FALSE(std::ranges::equal(pages.Surface().WantedPages(second.RenderTerrain), firstSurface))
+        << "the planets must want different pages for the check to mean anything";
+    first.Update(pages);
+    first.Request(service, *m_Device);
+    second.Request(service, *m_Device);
+    EXPECT_EQ(WantedPagesByLevel(pages), wanted) << "a planet at rest took another planet's request";
+    EXPECT_TRUE(std::ranges::equal(pages.Surface().WantedPages(first.RenderTerrain), firstSurface))
+        << "a planet at rest took another planet's surface request";
+}
+
+// A frame in which nothing changes requests a planet's pages with no heap allocation, and the frame's
+// residency update makes none either.
+TEST_P(TerrainPageFeatureGpu, APlanetAtRestRequestsItsPagesWithNoAllocation)
+{
+    if (CBTTerrain::CBTDeviceRunsNarrowArm(m_Device->PreferredShaderSource() == Rendering::ShaderSourceKind::Wgsl,
+                                           m_Device->GetCapabilities().supportsShaderInt64))
+        GTEST_SKIP() << "the device runs the narrow CBT arm, which has no planet surface pages";
+    ScopedTerrainService scoped;
+    TerrainService& service = TerrainService::Get();
+    TerrainPages& pages = service.GetTerrainPages();
+    pages.Update(1, 1.0f / 60.0f, false, 2); // configures the fields
+    DrivenPlanet planet;
+    ASSERT_TRUE(SettlePlanet(service, *m_Device, planet));
+    for (uint32 warm = 0; warm < 60u; ++warm)
+    {
+        planet.Request(service, *m_Device);
+        planet.Update(pages);
+    }
+    const Memory::AllocationCountScope allocations(Memory::CountWindow::ThisThread);
+    for (uint32 frame = 0; frame < 100u; ++frame)
+    {
+        planet.Request(service, *m_Device);
+        planet.Update(pages);
+    }
+    EXPECT_EQ(allocations.Count(), 0u);
+}
+
 // A decoded heightmap with no store, paged by the extraction's driver with a view: every page that the view wants
 // reaches the page table, holds the mip of its level within one 16-bit step, and shares its border with its neighbors.
 TEST(TerrainHeightPages, ADecodedHeightmapWithNoStoreDrawsTheHeightPagesItsViewWants)
@@ -2444,7 +2701,7 @@ TEST(TerrainHeightPages, ADecodedHeightmapWithNoStoreDrawsTheHeightPagesItsViewW
     bool settled = false;
     for (uint64 frame = 2; frame < 600 && !settled; ++frame)
     {
-        RequestTiledTerrainPages(service, *device, *tiled, extent, render, "Decoded512", 0.0f, component.HeightScale,
+        RequestTiledTerrainPages(service, device, *tiled, extent, render, "Decoded512", 0.0f, component.HeightScale,
                                  component.TargetPixelError, {&camera, 1}, {}, focalScale);
         pages.Update(frame, 1.0f / 60.0f, false, 2);
         const PageTable& table = Access::Table(pages, render.Index);

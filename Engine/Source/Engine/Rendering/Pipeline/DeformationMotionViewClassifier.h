@@ -33,9 +33,9 @@ enum class DeformationMotionRefusal : uint8_t
     /// No material in the view moves its vertices in a form the producer can
     /// follow.
     NoDeformingMaterial,
-    /// The scatter has not allocated the view's rendered level and phase
-    /// history yet, so per-instance validity cannot be read. Expected on the
-    /// frames before the allocation lands.
+    /// The view has deforming entities and the scatter has not allocated the
+    /// view's rendered level and phase history yet, so per-instance validity
+    /// cannot be read. Expected on the frames before the allocation lands.
     NoRenderedHistory,
 };
 
@@ -46,6 +46,8 @@ struct DeformationMotionViewState
     bool Letterboxed = false;
     uint32_t DepthSampleCount = 1;
     bool HasDeformingBatchKeys = false;
+    /// A forward producer emitted a motion head for the view this frame (terrain grass).
+    bool HasContributorMotionHeads = false;
     bool HasRenderedHistory = false;
 };
 

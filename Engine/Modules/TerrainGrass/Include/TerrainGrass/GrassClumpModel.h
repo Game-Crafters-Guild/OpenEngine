@@ -21,11 +21,8 @@
 // and the same arithmetic; GrassPlacementModelTests pins the CPU side against golden values, so a
 // drift in either direction reds that suite rather than silently reshaping the field.
 //
-// DETERMINISM: every value below is a pure function of (worldX, worldZ, clumpSize, seed). Nothing
-// reads an instance index, a slot, a frame counter or a camera. That is not a style preference —
-// the compacted instance slot a blade lands in is reallocated by a subgroup atomicAdd every frame,
-// so anything derived from it re-rolls per frame and reads as field-wide jitter on a static
-// camera (the defect fixed in terrain_grass_vertex_modifier.glsl's bladeLean).
+// A clump depends only on the world position, clump size and seed. Basing any draw on the
+// instance index would change a blade when the camera moves the placement window.
 namespace GameEngine::TerrainGrass
 {
 
@@ -107,6 +104,7 @@ inline GrassClumpSample GrassSampleClump(float32 worldX, float32 worldZ, float32
     const uint32 clumpSeed = seed ^ kGrassClumpSeedSalt;
 
     GrassClumpSample best;
+    uint32 bestHash = 0u;
     float32 bestDistanceSq = 3.4e38f;
     // Fixed iteration order with a strict less-than, so an exact tie always resolves to the same
     // neighbour on both mirrors rather than to whichever one the compiler evaluated last.
@@ -127,20 +125,22 @@ inline GrassClumpSample GrassSampleClump(float32 worldX, float32 worldZ, float32
             if (distanceSq < bestDistanceSq)
             {
                 bestDistanceSq = distanceSq;
-                const uint32 h2 = GrassHashNext(h1);
-                const uint32 h3 = GrassHashNext(h2);
-                const uint32 h4 = GrassHashNext(h3);
+                bestHash = h1;
                 best.CenterX = (static_cast<float32>(cellX) + jitterX) * size;
                 best.CenterZ = (static_cast<float32>(cellZ) + jitterZ) * size;
-                best.ColorRand = GrassHashToUnit(h2);
-                best.HeightRand = GrassHashToUnit(h3);
-                best.FacingRand = GrassHashToUnit(h4);
-                best.DistanceCells = std::sqrt(distanceSq);
                 best.CellX = cellX;
                 best.CellZ = cellZ;
             }
         }
     }
+    // Derive the tuft attributes once, after the nearest site is known.
+    const uint32 h2 = GrassHashNext(bestHash);
+    const uint32 h3 = GrassHashNext(h2);
+    const uint32 h4 = GrassHashNext(h3);
+    best.ColorRand = GrassHashToUnit(h2);
+    best.HeightRand = GrassHashToUnit(h3);
+    best.FacingRand = GrassHashToUnit(h4);
+    best.DistanceCells = std::sqrt(bestDistanceSq);
     return best;
 }
 

@@ -50,6 +50,9 @@ class ParticleTrailStore
     uint32 PointCount(uint32 slot) const { return m_Trails[slot].Count; }
     /// Point `index` of trail `slot`, oldest first.
     const ParticleTrailPoint& Point(uint32 slot, uint32 index) const;
+    /// Share of its stay that point `index` of trail `slot` has left at `now`, from 1 down to 0. A point leaves when it
+    /// is older than the trail's lifetime, or earlier when the newer points need its place.
+    float PointLife(uint32 slot, uint32 index, double now) const;
 
   private:
     struct Trail
@@ -58,6 +61,8 @@ class ParticleTrailStore
         uint32 Count = 0;
         uint32 ParticleId = 0;
         float Lifetime = 0.0f;
+        /// How far the newest point is on its way to a kept point, from 0 to 1.
+        float HeadProgress = 1.0f;
         bool Active = false;
         bool Owned = false;
         bool DieWithParticle = false;

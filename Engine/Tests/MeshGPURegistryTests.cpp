@@ -5,9 +5,11 @@
 #include <gtest/gtest.h>
 
 #include "Engine/Rendering/MeshGPURegistry.h"
+#include "Engine/Rendering/MeshPoolGrowth.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Assets/MeshLODGeometry.h"
 #include "Assets/ModelAsset.h"
+#include "JobSystem/WorkStealingThreadPool.h"
 #include "Logger/CallbackSink.h"
 #include "Logger/Logger.h"
 #include "Rendering/Core/CommandList.h"
@@ -16,10 +18,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <barrier>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <string_view>
 #include <thread>
 #include <unordered_set>
 #include <vector>
@@ -28,7 +32,7 @@ using namespace GameEngine;
 using namespace GameEngine::Rendering;
 using namespace GameEngine::Engine::Renderer;
 
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 // --- Unit tests using RegisterSubmesh directly (no file I/O needed) ---
 
@@ -37,19 +41,17 @@ class MeshGPURegistryTest : public ::testing::Test
   protected:
     void SetUp() override
     {
-        m_device = CreateVulkanDeviceFast();
+        m_device = SharedHeadlessDevice();
         if (!m_device)
         {
             GTEST_SKIP() << "No Vulkan device available";
         }
-        m_registry.Initialize(m_device.get());
+        m_registry.Initialize(m_device);
     }
 
     void TearDown() override
     {
         m_registry.Shutdown();
-        if (m_device)
-            m_device->Shutdown();
     }
 
     // Build a minimal test mesh with a single triangle.
@@ -123,7 +125,7 @@ class MeshGPURegistryTest : public ::testing::Test
         return m;
     }
 
-    std::unique_ptr<IDevice> m_device;
+    IDevice* m_device = nullptr;
     MeshGPURegistry m_registry;
 };
 
@@ -607,7 +609,7 @@ TEST_F(MeshGPURegistryTest, BoundsComputedCorrectly)
 TEST_F(MeshGPURegistryTest, RenderServicesOwnsRegistry)
 {
     RenderServices rs;
-    ASSERT_TRUE(rs.Initialize(m_device.get()));
+    ASSERT_TRUE(rs.Initialize(m_device));
 
     auto& reg = rs.GetMeshGPURegistry();
     EXPECT_EQ(reg.GetEntryCount(), 0u);
@@ -708,6 +710,36 @@ TEST_F(MeshGPURegistryTest, AuthoredIndexWidthKeysOnMaxPerLevelVertexCount)
     control.Indices = {0u, 1u, 2u};
     auto hc = m_registry.RegisterSubmesh({GUID::Generate(), 0}, control);
     EXPECT_EQ(m_registry.Find(hc)->indexType, static_cast<uint32_t>(IndexType::Uint32));
+}
+
+// One depth worker reads the plan stamp while another checks a mesh. A nonempty key
+// makes the second worker look in the bucket table even with no device or meshes.
+TEST(MeshGPURegistryReaders, ReadingTheContentRevisionBesideADrawLookupNeedsNoTableScope)
+{
+    MeshGPURegistry registry;
+    MeshGPUEntry entry{};
+    entry.bucketKey = VertexAttributeFlags::HasPosition;
+    const uint64_t revision = registry.GetContentRevision();
+    constexpr uint32_t kReads = 16384;
+    std::barrier start(2);
+    uint32_t unchanged = 0;
+    JobSystem::WorkStealingThreadPool pool(1);
+    JobSystem::TaskHandle worker = pool.Submit([&]
+    {
+        start.arrive_and_wait();
+        for (uint32_t i = 0; i < kReads; ++i)
+            unchanged += registry.GetContentRevision() == revision;
+    });
+    ASSERT_TRUE(worker.IsValid());
+
+    start.arrive_and_wait();
+    uint32_t drawable = 0;
+    for (uint32_t i = 0; i < kReads; ++i)
+        drawable += registry.IsEntryDrawable(entry);
+    worker.Wait();
+
+    EXPECT_EQ(unchanged, kReads);
+    EXPECT_EQ(drawable, 0u);
 }
 
 // --- Concurrent registration ---
@@ -868,8 +900,8 @@ TEST_F(MeshGPURegistryTest, ScopedLookupsAreConsistentBesideConcurrentRegistrati
 
 // GetPoolStats is the only witness to pool fragmentation, which converts into
 // GPU memory growth and extra pool groups: a failed allocation does not fail the
-// upload, it appends a sibling pool at double the capacity. The editor reads it
-// over IPC (renderServices.meshPools), so the shape it reports is a contract.
+// upload, it appends a sibling pool. The editor reads it over IPC
+// (renderServices.meshPools), so the shape it reports is a contract.
 TEST_F(MeshGPURegistryTest, PoolStatsReportOneEntryPerLivePoolWithItsOccupancy)
 {
     EXPECT_TRUE(m_registry.GetPoolStats().empty()) << "no pools exist before the first upload";
@@ -952,6 +984,81 @@ TEST_F(MeshGPURegistryTest, PoolResidencyIsLoggedAgainAfterADeviceRebuild)
            "rebuild, so where the rebuilt device's mesh pools landed is unobservable";
 
     sinkPtr->UnregisterCallback(callbackId);
+}
+
+// A cache keyed on the content revision can be filled in a source lookup, while the rebuild
+// has not yet re-uploaded or tombstoned the entries. The revision must move after the last
+// entry, so that the cache is filled again.
+TEST_F(MeshGPURegistryTest, ADeviceRebuildMovesTheContentRevisionAfterItsLastEntry)
+{
+    const Mesh mesh = MakeTriangleMesh();
+    ASSERT_TRUE(m_registry.RegisterSubmesh({GUID::Generate(), 0}, mesh).IsValid());
+
+    uint64_t revisionInLookup = 0;
+    m_registry.ReprovisionAfterDeviceRebuild(
+        [&](const MeshGPUKey&) -> MeshGPUCpuSource
+        {
+            revisionInLookup = m_registry.GetContentRevision();
+            return {&mesh, MeshGPUSourceOrigin::Asset};
+        });
+
+    ASSERT_NE(revisionInLookup, 0u) << "the rebuild never looked up a source";
+    EXPECT_NE(m_registry.GetContentRevision(), revisionInLookup)
+        << "the entry was re-uploaded after the lookup, but the revision says nothing changed";
+}
+
+// A tombstone changes an entry whose stamp is cleared already, so no residency change marks it.
+// The content revision must move for it before the next source lookup.
+TEST_F(MeshGPURegistryTest, ADeviceRebuildMovesTheContentRevisionForEachEntryItTombstones)
+{
+    const GUID guid = GUID::Generate();
+    ASSERT_TRUE(m_registry.RegisterSubmesh({guid, 0}, MakeTriangleMesh()).IsValid());
+    ASSERT_TRUE(m_registry.RegisterSubmesh({guid, 1}, MakeTriangleMesh(true, false)).IsValid());
+
+    std::vector<uint64_t> revisionInLookup;
+    m_registry.ReprovisionAfterDeviceRebuild(
+        [&](const MeshGPUKey&) -> MeshGPUCpuSource
+        {
+            revisionInLookup.push_back(m_registry.GetContentRevision());
+            return {};
+        });
+
+    ASSERT_EQ(revisionInLookup.size(), 2u) << "control: the rebuild looked up both entries";
+    EXPECT_NE(revisionInLookup[1], revisionInLookup[0])
+        << "the first entry was tombstoned between the lookups, but the revision says nothing changed";
+}
+
+// The draw builder keeps its batch keys while the row revision holds, so the revision moves for each mesh that comes,
+// goes or becomes empty, and not for new vertices under the same key.
+TEST_F(MeshGPURegistryTest, TheMeshRowRevisionMovesWithRowsAndNotWithVertices)
+{
+    const MeshGPUKey key{GUID::Generate(), 0};
+    Mesh mesh = MakeTriangleMesh();
+    uint64_t last = m_registry.GetMeshRowRevision();
+    const auto moved = [&]
+    {
+        const uint64_t before = last;
+        last = m_registry.GetMeshRowRevision();
+        return last != before;
+    };
+
+    const uint64_t contentAtStart = m_registry.GetContentRevision();
+    const MeshGPUHandle handle = m_registry.RegisterSubmesh(key, mesh);
+    EXPECT_FALSE(moved()) << "a new mesh";
+    EXPECT_NE(m_registry.GetContentRevision(), contentAtStart) << "a reader of the whole table sees the new mesh";
+
+    const uint64_t contentBefore = m_registry.GetContentRevision();
+    mesh.Vertices[0].Position[0] += 1.0f;
+    ASSERT_EQ(m_registry.RegisterSubmesh(key, mesh), handle);
+    EXPECT_FALSE(moved()) << "new vertices";
+    EXPECT_NE(m_registry.GetContentRevision(), contentBefore) << "readers of the vertices still see the change";
+
+    ASSERT_EQ(m_registry.RegisterSubmesh(key, Mesh{}), handle);
+    EXPECT_TRUE(moved()) << "a mesh that became empty";
+    ASSERT_EQ(m_registry.RegisterSubmesh(key, mesh), handle);
+    EXPECT_TRUE(moved()) << "an empty mesh that became drawable";
+    ASSERT_TRUE(m_registry.UnregisterSubmesh(key));
+    EXPECT_TRUE(moved()) << "a mesh that went";
 }
 
 // --- Uploaded bytes ---
@@ -1121,6 +1228,8 @@ TEST_F(MeshGPURegistryTest, UploadedStreamBytesMatchTheMeshLayout)
     streams.TexCoords1 = {0.5f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f};
     streams.ExtraTexCoords = {{0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f}};
     cases.push_back({"tangents, colour, UV1 and UV2", streams});
+    streams.ExtraTexCoords.resize(3u, streams.TexCoords1);
+    cases.push_back({"tangents, color and UV1 through UV4", streams});
 
     Mesh indexOnlyChain = MakeTriangleMesh();
     SetTangents(indexOnlyChain, -1.0f);
@@ -1145,6 +1254,10 @@ TEST_F(MeshGPURegistryTest, UploadedStreamBytesMatchTheMeshLayout)
 
     Mesh skinned = MakeTriangleMesh(true, true, true);
     SetTangents(skinned, 1.0f);
+    // 88 bytes per vertex. Adding the second set of influences instead of color takes 96.
+    skinned.Color0.resize(12u, 1.0f);
+    cases.push_back({"skinned, four weights and color", skinned});
+    skinned.Color0.clear();
     skinned.Joints1 = {2, 0, 0, 0, 3, 0, 0, 0, 3, 1, 0, 0};
     skinned.Weights1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.1f, 0.0f, 0.0f, 0.0f, 0.2f, 0.3f, 0.0f, 0.0f};
     cases.push_back({"skinned, eight weights", skinned});
@@ -1170,6 +1283,299 @@ TEST_F(MeshGPURegistryTest, UploadedStreamBytesMatchTheMeshLayout)
         ExpectStreamBytes(*m_device, "weights", bindings.weightsVB, entry->weightsSubAlloc, BytesOf(mesh.Weights0));
         ExpectStreamBytes(*m_device, "joints1", bindings.joints1VB, entry->joints1SubAlloc, BytesOf(mesh.Joints1));
         ExpectStreamBytes(*m_device, "weights1", bindings.weights1VB, entry->weights1SubAlloc, BytesOf(mesh.Weights1));
+    }
+
+    // All the layouts above fit in their initial pools, including the eight-weight and UV2 streams.
+    for (const MeshGPUPoolStats& pool : m_registry.GetPoolStats())
+    {
+        const std::string_view stream = pool.Stream;
+        ASSERT_EQ(pool.PoolIndex, 0u) << stream;
+        if (stream == "IB16" || stream == "IB32")
+        {
+            EXPECT_EQ(pool.Allocator.CapacityUnits, 4ull << 20) << stream;
+            continue;
+        }
+        const bool fourFloats =
+            stream == "Tangent" || stream == "Color" || stream == "Weights" || stream == "Weights1";
+        const uint64_t stride = stream == "Core" ? 32u : (fourFloats ? 16u : 8u);
+        // The eight-weight mesh and the static mesh with UV1 through UV4 each use 96 bytes per vertex.
+        const bool wideLayout = HasFlag(pool.BucketKey, VertexAttributeFlags::HasJoints1) ||
+                                HasFlag(pool.BucketKey, VertexAttributeFlags::HasUV4);
+        const uint32_t vertices = wideLayout ? 262'144u : 524'288u;
+        EXPECT_EQ(pool.Allocator.CapacityUnits, vertices * stride) << stream;
+    }
+}
+
+namespace
+{
+// A copy of `source` with vertex 0 moved, as a blend shape moves it.
+Mesh MovedCopy(const Mesh& source)
+{
+    Mesh copy = source;
+    copy.Vertices[0].Position[1] += 2.0f;
+    copy.MaxBounds[1] += 2.0f;
+    return copy;
+}
+
+uint64_t UsedIndexBytes(const MeshGPURegistry& registry)
+{
+    uint64_t bytes = 0;
+    for (const MeshGPUPoolStats& pool : registry.GetPoolStats())
+        if (std::string_view(pool.Stream).starts_with("IB"))
+            bytes += pool.Allocator.UsedUnits;
+    return bytes;
+}
+} // namespace
+
+// The index range that a morphed copy shares outlives its source, holds the source's levels while the copy moves and until
+// it leaves, and is then freed once.
+TEST_F(MeshGPURegistryTest, AMorphedCopyKeepsTheSharedIndexRangeUntilItLeaves)
+{
+    Mesh source = MakeTriangleMesh(true, true, true);
+    source.Indices = {0u, 1u, 2u, 2u, 1u, 0u};
+    source.ExtraLODs = {{1u, 2u, 0u}};
+    const MeshGPUKey sourceKey{GUID::Generate(), 0};
+    const MeshGPUKey copyKey{GUID::Generate(), 0};
+    const MeshGPUHandle sourceHandle = m_registry.RegisterSubmesh(sourceKey, source);
+    const uint64_t indexBytes = UsedIndexBytes(m_registry);
+    ASSERT_TRUE(m_registry.RegisterMorphedSubmesh(copyKey, MovedCopy(source), sourceHandle,
+                                                  ComputeMeshContentHash(source)).IsValid());
+    const Mesh movedAgain = MovedCopy(MovedCopy(source));
+    const MeshGPUHandle copyHandle = m_registry.RegisterMorphedSubmesh(copyKey, movedAgain, sourceHandle,
+                                                                       ComputeMeshContentHash(source));
+    EXPECT_EQ(UsedIndexBytes(m_registry), indexBytes);
+
+    constexpr uint64_t kPastRetirement = 100u;
+    ASSERT_TRUE(m_registry.UnregisterSubmesh(sourceKey));
+    m_registry.BeginFrame(kPastRetirement);
+    Mesh other = MakeTriangleMesh(true, true, true);
+    other.Indices = {2u, 2u, 2u, 2u, 2u, 2u};
+    other.ExtraLODs = {{2u, 2u, 2u}};
+    const MeshGPUKey otherKey{GUID::Generate(), 0};
+    ASSERT_TRUE(m_registry.RegisterSubmesh(otherKey, other).IsValid());
+
+    const MeshGPUEntry* copy = m_registry.Find(copyHandle);
+    ASSERT_NE(copy, nullptr);
+    ASSERT_EQ(copy->lodCount, 2u);
+    MeshGPUEntryBindings bindings{};
+    ASSERT_TRUE(m_registry.TryGetDrawableBindings(*copy, bindings));
+    ExpectStreamBytes(*m_device, "index", bindings.indexBuffer, copy->indexSubAlloc, ExpectedIndexBytes(source));
+    ExpectStreamBytes(*m_device, "core", bindings.coreVB, copy->coreSubAlloc, ExpectedCoreBytes(movedAgain));
+
+    ASSERT_TRUE(m_registry.UnregisterSubmesh(copyKey));
+    ASSERT_TRUE(m_registry.UnregisterSubmesh(otherKey));
+    m_registry.BeginFrame(2u * kPastRetirement);
+    EXPECT_EQ(UsedIndexBytes(m_registry), 0u);
+}
+
+// A model can reload between its GPU upload and a weight change. A copy of the new mesh then uploads its own indices: the
+// entry of the source holds the old ones.
+TEST_F(MeshGPURegistryTest, AMorphedCopyOfOtherContentUploadsItsOwnIndices)
+{
+    const Mesh uploaded = MakeTriangleMesh(true, true, true);
+    Mesh reloaded = uploaded;
+    reloaded.Indices = {2u, 1u, 0u};
+    const MeshGPUHandle sourceHandle = m_registry.RegisterSubmesh({GUID::Generate(), 0}, uploaded);
+    const MeshGPUHandle copyHandle = m_registry.RegisterMorphedSubmesh({GUID::Generate(), 0}, MovedCopy(reloaded),
+                                                                       sourceHandle, ComputeMeshContentHash(reloaded));
+    const MeshGPUEntry* copy = m_registry.Find(copyHandle);
+    ASSERT_NE(copy, nullptr);
+    MeshGPUEntryBindings bindings{};
+    ASSERT_TRUE(m_registry.TryGetDrawableBindings(*copy, bindings));
+    ExpectStreamBytes(*m_device, "index", bindings.indexBuffer, copy->indexSubAlloc, ExpectedIndexBytes(reloaded));
+}
+
+// The upload draws LOD0 only of a mesh with blend shapes and authored levels of other vertices. Its copy has no blend
+// shapes, so it draws the levels too and needs their indices.
+TEST_F(MeshGPURegistryTest, AMorphedCopyThatDrawsMoreLevelsUploadsItsOwnIndices)
+{
+    Mesh source = MakeTriangleMesh();
+    source.ExtraLODs = {{1u, 2u, 0u}};
+    source.ExtraLODVertices = {source.Vertices};
+    Mesh copyMesh = MovedCopy(source);
+    MorphTarget target;
+    target.VertexIndices = {0u};
+    target.PositionDeltas = {0.0f, 2.0f, 0.0f};
+    source.MorphTargets = {target};
+
+    const MeshGPUHandle sourceHandle = m_registry.RegisterSubmesh({GUID::Generate(), 0}, source);
+    ASSERT_EQ(m_registry.Find(sourceHandle)->lodCount, 1u);
+    const MeshGPUHandle copyHandle = m_registry.RegisterMorphedSubmesh({GUID::Generate(), 0}, copyMesh, sourceHandle,
+                                                                       ComputeMeshContentHash(source));
+    const MeshGPUEntry* copy = m_registry.Find(copyHandle);
+    ASSERT_NE(copy, nullptr);
+    ASSERT_EQ(copy->lodCount, 2u);
+    MeshGPUEntryBindings bindings{};
+    ASSERT_TRUE(m_registry.TryGetDrawableBindings(*copy, bindings));
+    ExpectStreamBytes(*m_device, "index", bindings.indexBuffer, copy->indexSubAlloc, ExpectedIndexBytes(copyMesh));
+}
+
+// A device rebuild uploads each source again into a range of its own, and no count of the old device's ranges holds it.
+TEST_F(MeshGPURegistryTest, ADeviceRebuildForgetsTheSharedIndexRanges)
+{
+    const Mesh source = MakeTriangleMesh(true, true, true);
+    const MeshGPUKey sourceKey{GUID::Generate(), 0};
+    const MeshGPUKey copyKey{GUID::Generate(), 0};
+    const MeshGPUHandle sourceHandle = m_registry.RegisterSubmesh(sourceKey, source);
+    ASSERT_TRUE(m_registry.RegisterMorphedSubmesh(copyKey, MovedCopy(source), sourceHandle,
+                                                  ComputeMeshContentHash(source)).IsValid());
+
+    m_registry.ReprovisionAfterDeviceRebuild(
+        [&](const MeshGPUKey& key) -> MeshGPUCpuSource
+        { return key == sourceKey ? MeshGPUCpuSource{&source, MeshGPUSourceOrigin::Asset} : MeshGPUCpuSource{}; });
+    ASSERT_GT(UsedIndexBytes(m_registry), 0u);
+
+    ASSERT_TRUE(m_registry.UnregisterSubmesh(copyKey));
+    ASSERT_TRUE(m_registry.UnregisterSubmesh(sourceKey));
+    m_registry.BeginFrame(100u);
+    EXPECT_EQ(UsedIndexBytes(m_registry), 0u);
+}
+
+TEST_F(MeshGPURegistryTest, TwoLargeWideMeshesStillShareTheFirstVertexGroup)
+{
+    // Each uses just over half of the smaller group. Core, tangent, color and
+    // four UV streams beyond UV0 total 96 bytes per vertex.
+    constexpr uint32_t kVertices = 131'073;
+    Mesh mesh = MakeUint32IndexMesh(kVertices, 3u);
+    mesh.Indices.back() = kVertices - 1u;
+    SetTangents(mesh, 1.0f);
+    mesh.Color0.resize(kVertices * 4u, 1.0f);
+    mesh.TexCoords1.resize(kVertices * 2u, 0.5f);
+    mesh.ExtraTexCoords.assign(3u, mesh.TexCoords1);
+
+    const GUID guid = GUID::Generate();
+    const MeshGPUEntry* first = m_registry.Find(m_registry.RegisterSubmesh({guid, 0}, mesh));
+    ASSERT_NE(first, nullptr);
+    ASSERT_EQ(first->extraUvSubAlloc[2].Size, kVertices * 8u);
+    const MeshGPUEntry* next = m_registry.Find(m_registry.RegisterSubmesh({guid, 1}, mesh));
+    ASSERT_NE(next, nullptr);
+    EXPECT_EQ(next->corePoolIndex, 0u);
+    EXPECT_EQ(next->vertexOffset, kVertices);
+    EXPECT_EQ(next->extraUvSubAlloc[2].Offset, kVertices * 8u);
+}
+
+TEST_F(MeshGPURegistryTest, AFullVertexGroupGrowsAndReusesAllStreamsTogether)
+{
+    const GUID guid = GUID::Generate();
+    // One more vertex than the initial capacity. Both streams must fit this request exactly.
+    constexpr uint32_t kVertices = 524'289;
+    {
+        Mesh full = MakeUint32IndexMesh(kVertices, 3u);
+        full.Indices[2] = kVertices - 1u;
+        full.TexCoords1.resize(kVertices * 2u);
+        full.TexCoords1.back() = 0.75f;
+        const MeshGPUEntry* entry = m_registry.Find(m_registry.RegisterSubmesh({guid, 0}, full));
+        ASSERT_NE(entry, nullptr);
+        ASSERT_EQ(entry->coreSubAlloc.Size, kVertices * 32u);
+        ASSERT_EQ(entry->uv1SubAlloc.Size, kVertices * 8u);
+        MeshGPUEntryBindings bindings{};
+        ASSERT_TRUE(m_registry.TryGetDrawableBindings(*entry, bindings));
+        ExpectStreamBytes(*m_device, "UV1", bindings.uv1VB, entry->uv1SubAlloc, BytesOf(full.TexCoords1));
+    }
+
+    Mesh triangle = MakeTriangleMesh();
+    triangle.TexCoords1.resize(6u);
+    auto expectTriangle = [&](uint32_t id, uint32_t pool, uint32_t offset)
+    {
+        const MeshGPUEntry* entry = m_registry.Find(m_registry.RegisterSubmesh({guid, id}, triangle));
+        ASSERT_NE(entry, nullptr);
+        EXPECT_EQ(entry->corePoolIndex, pool);
+        EXPECT_EQ(entry->uv1PoolIndex, pool);
+        EXPECT_EQ(entry->vertexOffset, offset);
+        EXPECT_EQ(entry->coreSubAlloc.Offset, offset * 32u);
+        EXPECT_EQ(entry->uv1SubAlloc.Offset, offset * 8u);
+    };
+    expectTriangle(1, 1, 0);
+    ASSERT_TRUE(m_registry.UnregisterSubmesh({guid, 0}));
+    expectTriangle(2, 1, 3); // The first group is still in flight.
+    m_registry.BeginFrame(IDevice::kMaxSupportedFramesInFlight);
+    expectTriangle(3, 0, 0);
+
+    for (const MeshGPUPoolStats& pool : m_registry.GetPoolStats())
+    {
+        const std::string_view stream = pool.Stream;
+        if (stream != "Core" && stream != "UV1")
+            continue;
+        const uint64_t stride = stream == "Core" ? 32u : 8u;
+        const uint64_t vertices = pool.PoolIndex == 0 ? kVertices : 2u * kVertices;
+        EXPECT_EQ(pool.Allocator.CapacityUnits, vertices * stride) << stream << " pool " << pool.PoolIndex;
+    }
+}
+
+// The last gap of an almost full pool stays free (IsMeshPoolFull), in the vertex and in the index streams.
+TEST_F(MeshGPURegistryTest, AnAlmostFullPoolTakesNoMoreMeshes)
+{
+    const GUID guid = GUID::Generate();
+    // Less than 1/256 of the first vertex group stays free, but more than a triangle needs.
+    constexpr auto kVertices = static_cast<uint32_t>(kVertexPoolSizes.First - 1'000u);
+    Mesh vertices = MakeUint32IndexMesh(kVertices, 3u);
+    ASSERT_NE(m_registry.Find(m_registry.RegisterSubmesh({guid, 0}, vertices)), nullptr);
+    const MeshGPUEntry* triangle = m_registry.Find(m_registry.RegisterSubmesh({guid, 1}, MakeTriangleMesh()));
+    ASSERT_NE(triangle, nullptr);
+    EXPECT_EQ(triangle->corePoolIndex, 1u);
+
+    // The same for the first 32-bit index pool, which holds the 3 indices of the mesh above.
+    constexpr auto kIndices = static_cast<uint32_t>(kIndexPoolSizes.First / sizeof(uint32_t) - 1'000u);
+    Mesh indices = MakeUint32IndexMesh(70'000u, kIndices);
+    ASSERT_NE(m_registry.Find(m_registry.RegisterSubmesh({guid, 2}, indices)), nullptr);
+    const MeshGPUEntry* next =
+        m_registry.Find(m_registry.RegisterSubmesh({guid, 3}, MakeUint32IndexMesh(70'000u, 3u)));
+    ASSERT_NE(next, nullptr);
+    EXPECT_EQ(next->indexPoolIndex, 1u);
+}
+
+// Vertex and index streams each stop their growth at their own largest pool (MeshPoolGrowth.h). The large mesh has more
+// index bytes than the largest index pool, and more vertices than half of the largest vertex pool.
+TEST_F(MeshGPURegistryTest, ThePoolsAfterALargeMeshStopAtTheLargestSize)
+{
+    constexpr auto kVertices = static_cast<uint32_t>(kVertexPoolSizes.Largest / 2u + 1u);
+    constexpr auto kIndices = static_cast<uint32_t>(kIndexPoolSizes.Largest / sizeof(uint32_t) + 3u);
+    const GUID guid = GUID::Generate();
+    {
+        const MeshGPUEntry* large =
+            m_registry.Find(m_registry.RegisterSubmesh({guid, 0}, MakeUint32IndexMesh(kVertices, kIndices)));
+        ASSERT_NE(large, nullptr);
+        EXPECT_EQ(large->indexCount, kIndices);
+        MeshGPUEntryBindings bindings{};
+        EXPECT_TRUE(m_registry.TryGetDrawableBindings(*large, bindings));
+    }
+    // More vertices than a 16-bit index reaches, so this mesh shares the index stream of the large one. It has more index
+    // bytes than the room in the pool of the large one.
+    constexpr auto kNextIndices = static_cast<uint32_t>(kIndexPoolSizes.Largest / 4u / sizeof(uint32_t));
+    const MeshGPUEntry* next =
+        m_registry.Find(m_registry.RegisterSubmesh({guid, 1}, MakeUint32IndexMesh(70'000u, kNextIndices)));
+    ASSERT_NE(next, nullptr);
+    EXPECT_EQ(next->corePoolIndex, 1u);
+    EXPECT_EQ(next->indexPoolIndex, 1u);
+
+    uint32_t checkedPools = 0;
+    for (const MeshGPUPoolStats& pool : m_registry.GetPoolStats())
+    {
+        const bool core = std::string_view(pool.Stream) == "Core";
+        if (!core && std::string_view(pool.Stream) != "IB32")
+            continue;
+        const uint64_t largest = core ? kVertexPoolSizes.Largest * 32u : kIndexPoolSizes.Largest;
+        const uint64_t large = core ? uint64_t{kVertices} * 32u : kIndexPoolSizes.Largest / 4u * 5u;
+        EXPECT_EQ(pool.Allocator.CapacityUnits, pool.PoolIndex == 0u ? large : largest) << pool.Stream;
+        ++checkedPools;
+    }
+    EXPECT_EQ(checkedPools, 4u);
+}
+
+// A mesh above the largest pool size that comes back a little larger fits into the pool that its version before last
+// left (NextMeshPoolSize), so the versions do not add a pool each.
+TEST_F(MeshGPURegistryTest, ALargeMeshThatGrowsAtEachUploadKeepsTwoPools)
+{
+    const MeshGPUKey key{GUID::Generate(), 0};
+    constexpr auto kIndices = static_cast<uint32_t>(kIndexPoolSizes.Largest / sizeof(uint32_t) + 3u);
+    for (uint32_t version = 0; version < 3u; ++version)
+    {
+        // The range of the version before last is free again in this frame.
+        m_registry.BeginFrame(uint64_t{version} * IDevice::kMaxSupportedFramesInFlight);
+        const MeshGPUEntry* entry =
+            m_registry.Find(m_registry.RegisterSubmesh(key, MakeUint32IndexMesh(70'000u, kIndices + 3u * version)));
+        ASSERT_NE(entry, nullptr);
+        EXPECT_EQ(entry->indexPoolIndex, version % 2u);
     }
 }
 
@@ -1207,7 +1613,7 @@ TEST_F(MeshGPURegistryTest, AReuploadKeepsTheFollowMaterial)
     EXPECT_EQ(m_registry.Find(handle)->FollowMaterial, bark);
 }
 
-// A changed follow material raises the reload event, so extraction rebuilds the parts that draw it.
+// A changed follow material raises the reload event.
 // The first write onto fresh entries raises nothing: no part has drawn them yet.
 TEST_F(MeshGPURegistryTest, AChangedFollowMaterialRaisesTheReloadEvent)
 {
@@ -1231,7 +1637,7 @@ TEST_F(MeshGPURegistryTest, AChangedFollowMaterialRaisesTheReloadEvent)
 }
 
 // An entry that had no follow material and gains one (a reload of a file that adds the material) raises the
-// reload event: a part of that submesh drew nothing and has to be rebuilt to draw.
+// reload event.
 TEST_F(MeshGPURegistryTest, AFollowMaterialGainedAfterTheFirstWriteRaisesTheReloadEvent)
 {
     const GUID model = GUID::Generate();

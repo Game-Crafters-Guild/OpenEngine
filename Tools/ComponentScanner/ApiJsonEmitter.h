@@ -20,7 +20,7 @@ namespace GameEngine::ComponentScanner
 //                      "default"?, "defaultConstant"? } ] } ],
 //     "handles":   [ { "id", "name", "cpp", "header", "line", "doc", "width" } ],
 //     "records":   [ { "id", "name", "cpp", "header", "line", "doc", "size", "align",
-//                      "fields": [ { "name", "kind", ..., "offset", "default"?,
+//                      "fields": [ { "name", "doc"?, "kind", ..., "offset", "default"?,
 //                                    "defaultConstant"? } ] } ] }
 // A type is written in place as "kind" plus "type" (the id of a marked record, enum or handle)
 // or "element" (a span's element type). Every list is sorted by name and every id is

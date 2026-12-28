@@ -1,7 +1,6 @@
 [scene name="ShadowCutRepro-live" version=1]
 
 [entity id="physics_settings"]
-HierarchyOrder.order = 0
 Name.value = "Physics Settings"
 PhysicsWorldSettingsComponent.gravity = (0, -9.81, 0)
 PhysicsWorldSettingsComponent.fixedTimeStep = 0.016666668
@@ -14,7 +13,6 @@ PhysicsWorldSettingsComponent.tempAllocatorBytes = 67108864
 PhysicsWorldSettingsComponent.numThreads = -1
 
 [entity id="directional_light"]
-HierarchyOrder.order = 10
 Light.enabled = true
 Light.type = 0
 Light.intensity = 1e+05
@@ -44,7 +42,6 @@ Transform.position = (0, 3, 0)
 Transform.scale = (0.9999992, 0.9999873, 0.9999868)
 
 [entity id="sky_environment"]
-HierarchyOrder.order = 20
 Name.value = "Sky Environment"
 SkyEnvironment.Enabled = true
 SkyEnvironment.TimeOfDayHours = 12
@@ -95,14 +92,12 @@ Camera.autoExposureMinEv = -7
 Camera.autoExposureMaxEv = 18
 Camera.autoExposureSpeedUp = 1
 Camera.autoExposureSpeedDown = 3
-HierarchyOrder.order = 30
 Name.value = "Main Camera"
 Transform.position = (0, 3, -10)
 Transform.rotation = (-0, -0, -0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="post_process_volume"]
-HierarchyOrder.order = 40
 Name.value = "Post Process Volume"
 PostProcessVolume.enabled = true
 PostProcessVolume.weight = 1
@@ -116,7 +111,6 @@ Transform.rotation = (-0, -0, -0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="plane"]
-HierarchyOrder.order = 50
 MeshRenderer.meshPrimitive = Plane
 MeshRenderer.material = [guid="9aae4628-ba39-4546-b3c7-55730e59d1ca"]
 MeshRenderer.enabled = true
@@ -157,7 +151,6 @@ Transform.rotation = (-0, -0, -0, 1)
 Transform.scale = (100, 1, 100)
 
 [entity id="sphere"]
-HierarchyOrder.order = 60
 MeshRenderer.meshPrimitive = Sphere
 MeshRenderer.material = [guid="9aae4628-ba39-4546-b3c7-55730e59d1ca"]
 MeshRenderer.enabled = true
@@ -197,7 +190,6 @@ Transform.rotation = (-0, -0, -0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="reflection_probe_test_sphere"]
-HierarchyOrder.order = 70
 MeshRenderer.meshPrimitive = Sphere
 MeshRenderer.material = [guid="61feaec8-7114-499d-93b7-7ac6603b7165"]
 MeshRenderer.enabled = true
@@ -237,7 +229,6 @@ Transform.rotation = (-0, -0, -0, 1)
 Transform.scale = (1, 1, 1)
 
 [entity id="reflection_probe"]
-HierarchyOrder.order = 80
 Name.value = "Reflection Probe"
 Transform.position = (0, 2, 0)
 Transform.rotation = (-0, -0, -0, 1)
@@ -263,62 +254,6 @@ ReflectionProbe.CapturedLayers = all
 [hierarchy_ui]
 expanded = ""
 selection = ""
-
-[editor_tilemap]
-width = 24
-height = 16
-tile_size_px = 32
-selected_tile_id = 1
-selected_tileset = 0
-active_layer = 0
-selected_tile_ids = "1"
-
-[editor_tilemap_tileset index=0 name="Meadow" tile_size_px=32]
-[editor_tilemap_tile tileset=0 id=1 name="Grass" color=4283150447 accent_color=4282220614 height=0.15 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=0 id=2 name="Dirt" color=4282740886 accent_color=4281551971 height=0.12 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=0 id=3 name="Water" color=4290347319 accent_color=4287058463 height=0.03 solid=false pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=0 id=4 name="Stone" color=4287925895 accent_color=4285293404 height=0.2 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=0 id=5 name="Tree" color=4282942518 accent_color=4281291042 height=0.62 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=0 id=6 name="Slope" color=4284462507 accent_color=4282548854 height=0.35 solid=true pixel_width=32 pixel_height=32 source_path=""]
-
-[editor_tilemap_tileset index=1 name="Dungeon" tile_size_px=32]
-[editor_tilemap_tile tileset=1 id=1 name="Floor" color=4285160539 accent_color=4282529846 height=0.16 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=1 id=2 name="Wall" color=4287265143 accent_color=4283713605 height=0.75 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=1 id=3 name="Lava" color=4281029592 accent_color=4280495226 height=0.06 solid=false pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=1 id=4 name="Rune" color=4289284717 accent_color=4285937225 height=0.18 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=1 id=5 name="Gate" color=4282403410 accent_color=4280625711 height=0.82 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=1 id=6 name="Pillar" color=4286351504 accent_color=4283323224 height=0.95 solid=true pixel_width=32 pixel_height=32 source_path=""]
-
-[editor_tilemap_tileset index=2 name="City" tile_size_px=32]
-[editor_tilemap_tile tileset=2 id=1 name="Pavement" color=4287202430 accent_color=4284438866 height=0.13 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=2 id=2 name="Road" color=4282596921 accent_color=4280820769 height=0.08 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=2 id=3 name="Curb" color=4288722359 accent_color=4285299323 height=0.22 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=2 id=4 name="Facade" color=4284182444 accent_color=4281811824 height=0.82 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=2 id=5 name="Glass" color=4289500994 accent_color=4286013479 height=0.7 solid=true pixel_width=32 pixel_height=32 source_path=""]
-[editor_tilemap_tile tileset=2 id=6 name="Roof" color=4284765256 accent_color=4282463275 height=0.55 solid=true pixel_width=32 pixel_height=32 source_path=""]
-
-[editor_tilemap_layer index=0 name="Ground" visible=true locked=false opacity=1 tileset=0]
-
-[editor_tilemap_layer index=1 name="Water" visible=true locked=false opacity=0.72 tileset=0]
-
-[editor_tilemap_layer index=2 name="Objects" visible=true locked=false opacity=1 tileset=0]
-
-[editor_tilemap_layer index=3 name="Collision" visible=false locked=true opacity=0.45 tileset=1]
-
-[editor_tilemap_placed x=3 y=10 tile=1 tileset=0 layer=0 height=0.15]
-[editor_tilemap_placed x=4 y=10 tile=1 tileset=0 layer=0 height=0.15]
-[editor_tilemap_placed x=5 y=10 tile=1 tileset=0 layer=0 height=0.15]
-[editor_tilemap_placed x=6 y=10 tile=1 tileset=0 layer=0 height=0.15]
-[editor_tilemap_placed x=7 y=10 tile=1 tileset=0 layer=0 height=0.15]
-[editor_tilemap_placed x=8 y=10 tile=1 tileset=0 layer=0 height=0.15]
-[editor_tilemap_placed x=9 y=10 tile=3 tileset=0 layer=1 height=0.03]
-[editor_tilemap_placed x=10 y=10 tile=3 tileset=0 layer=1 height=0.03]
-[editor_tilemap_placed x=11 y=10 tile=3 tileset=0 layer=1 height=0.03]
-[editor_tilemap_placed x=12 y=9 tile=4 tileset=0 layer=0 height=0.2]
-[editor_tilemap_placed x=13 y=9 tile=4 tileset=0 layer=0 height=0.2]
-[editor_tilemap_placed x=16 y=8 tile=5 tileset=0 layer=2 height=0.62]
-[editor_tilemap_placed x=17 y=8 tile=5 tileset=0 layer=2 height=0.62]
-[editor_tilemap_placed x=18 y=9 tile=2 tileset=0 layer=0 height=0.12]
 
 [editor_camera]
 pos_x = -1.02138

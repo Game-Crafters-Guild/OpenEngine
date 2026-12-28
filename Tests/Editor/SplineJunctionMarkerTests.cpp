@@ -195,8 +195,7 @@ TEST_F(SplineJunctionMarkerTests, AnEntryIntoAnAreaThatGradesItsGroundReadsPaved
     AddMember("Mill Lane", {{10.0f, 0.5f, 80.0f}, {10.0f, 0.5f, 50.0f}}, false, SplineNetworkMemberKind::Road);
     AddMember("Kiln Lane", {{50.0f, 0.5f, 80.0f}, {50.0f, 0.5f, 50.0f}}, false, SplineNetworkMemberKind::Road);
     SplineNetwork::Get().Update(*m_World);
-    const SplineRecipes::PavingWorld pavings =
-        SplineRecipes::GatherPavings(*m_World, SplineRecipes::PavingGatherDepth::Full);
+    const SplineRecipes::PavingWorld pavings = SplineRecipes::GatherPavings(*m_World);
 
     const SplineNode* graded = NodeNear(10.0f, 50.0f);
     const SplineRecipes::PavingJunctionStatus* gradedJunction = FirstJunctionOf(pavings, owns);

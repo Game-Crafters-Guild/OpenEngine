@@ -76,9 +76,9 @@
 
     <UIElement id="AnimationWindowStatsBar" class="animationwindow-stats-bar animationwindow-stats-hidden">
       <Label class="animationwindow-stats-label" text="T:" />
-      <TextField id="AnimationWindowStatsTime" class="animationwindow-stats-field" />
+      <FloatField id="AnimationWindowStatsTime" class="animationwindow-stats-field" />
       <Label class="animationwindow-stats-label" text="V:" />
-      <TextField id="AnimationWindowStatsValue" class="animationwindow-stats-field" />
+      <FloatField id="AnimationWindowStatsValue" class="animationwindow-stats-field" />
     </UIElement>
     <UIElement class="animationwindow-toolbar-spacer" />
     <Button id="AnimationWindowPreviewToggle" class="secondary icon-button anim-preview-toggle-icon" />

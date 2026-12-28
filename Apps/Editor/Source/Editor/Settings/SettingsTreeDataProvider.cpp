@@ -2,99 +2,155 @@
 
 #include "Editor/Settings/EditorSettingsRegistry.h"
 #include "Editor/Vcs/EditorVcsProviderRegistry.h"
+#include "Logger/Logger.h"
 #include "Panels/SettingsPanel.h"
 #include "Types/StringUtils.h"
 
 #include <algorithm>
+#include <cstddef>
+#include <iterator>
+#include <optional>
+#include <span>
+#include <string>
 #include <string_view>
 
 namespace GameEngine
 {
 
+namespace
+{
+
+struct BuiltInSettingsNode
+{
+    SettingsCategory Category;
+    std::string_view PageId;
+    const char* Label;
+    SettingsCategory Parent;
+    bool Expandable = false;
+};
+
+constexpr std::string_view kVcsProviderPageIdPrefix = "versionControl.";
+constexpr size_t kInitialAncestorWalkReserve = 8;
+
+// Single source of truth for hand-built Settings tree nodes and their page ids.
+// Every built-in row in the Settings tree lives here so tree layout and
+// `open_settings` page resolution cannot drift apart.
+constexpr BuiltInSettingsNode kBuiltInSettingsNodes[] = {
+    {SettingsCategory::ProjectSettings, "projectSettings", "Project Settings", SettingsCategory::Root, true},
+    {SettingsCategory::UserSettings, "userSettings", "User Settings", SettingsCategory::Root, true},
+    // Project Settings children
+    {SettingsCategory::AudioSettings, "audio", "Audio Settings", SettingsCategory::ProjectSettings, false},
+    {SettingsCategory::Camera, "sceneView", "Scene View", SettingsCategory::ProjectSettings, false},
+    {SettingsCategory::Animation, "animation", "Animation", SettingsCategory::ProjectSettings, false},
+    {SettingsCategory::Input, "input", "Input", SettingsCategory::ProjectSettings, false},
+    {SettingsCategory::Physics, "physics", "Physics", SettingsCategory::ProjectSettings, false},
+    {SettingsCategory::AssetImport, "assetImport", "Asset Import", SettingsCategory::ProjectSettings, false},
+    {SettingsCategory::Rendering, "rendering", "Rendering", SettingsCategory::ProjectSettings, false},
+    {SettingsCategory::HDROutput, "hdrOutput", "HDR Output", SettingsCategory::ProjectSettings, false},
+    {SettingsCategory::Tags, "tags", "Tags", SettingsCategory::ProjectSettings, false},
+    {SettingsCategory::VersionControl, "versionControl", "Version Control", SettingsCategory::ProjectSettings, true},
+    // User Settings children
+    {SettingsCategory::UI, "ui", "UI", SettingsCategory::UserSettings, true},
+    {SettingsCategory::Script, "script", "Script", SettingsCategory::UserSettings, false},
+    {SettingsCategory::Shortcuts, "shortcuts", "Keyboard Shortcuts", SettingsCategory::UserSettings, false},
+    {SettingsCategory::Gizmo, "gizmo", "Gizmo", SettingsCategory::UserSettings, false},
+    {SettingsCategory::GridAndSnapping, "gridAndSnapping", "Grid & Snapping", SettingsCategory::UserSettings, false},
+    {SettingsCategory::Performance, "performance", "Performance", SettingsCategory::UserSettings, false},
+    // UI children
+    {SettingsCategory::UIAppearance, "ui.appearance", "Appearance", SettingsCategory::UI, false},
+    {SettingsCategory::UIFontSizes, "ui.fontRendering", "Font Rendering", SettingsCategory::UI, false},
+    {SettingsCategory::UITrees, "ui.trees", "Trees", SettingsCategory::UI, false},
+    {SettingsCategory::UIAssets, "ui.assets", "Assets", SettingsCategory::UI, false},
+    {SettingsCategory::UIInspector, "ui.inspector", "Inspector", SettingsCategory::UI, false},
+    {SettingsCategory::UIHiDpi, "ui.hidpi", "HiDPI", SettingsCategory::UI, false},
+};
+
+SettingsCategory ResolveRegistryCategoryTarget(const Editor::SettingsCategoryDescriptor& descriptor, size_t index)
+{
+    if (descriptor.Group == Editor::SettingsCategoryGroup::VersionControl)
+        return SettingsCategory::VersionControl;
+    if (descriptor.Group == Editor::SettingsCategoryGroup::UIAppearance)
+        return SettingsCategory::UIAppearance;
+    if (descriptor.Group == Editor::SettingsCategoryGroup::SceneView)
+        return SettingsCategory::Camera;
+    return static_cast<SettingsCategory>(kRegistrySettingsCategoryBase + index);
+}
+
+TreeId FindSettingsTreeParent(const FastHashMap<TreeId, TreeId>& parentOf, TreeId id)
+{
+    const auto it = parentOf.find(id);
+    return it != parentOf.end() ? it->second : 0;
+}
+
+std::string ResolveSettingsPageIdForLog(
+    TreeId id,
+    const std::vector<Editor::SettingsCategoryDescriptor>& registered,
+    const std::vector<Editor::EditorVcsProviderDescriptor>& providers)
+{
+    const auto category = static_cast<SettingsCategory>(id);
+    if (IsRegistrySettingsCategory(category))
+    {
+        const size_t registeredCount =
+            std::min(registered.size(), static_cast<size_t>(kRegistrySettingsCategoryMaxCount));
+        const size_t index = static_cast<size_t>(id - kRegistrySettingsCategoryBase);
+        if (index < registeredCount && !registered[index].CategoryId.empty())
+            return registered[index].CategoryId;
+    }
+    for (const BuiltInSettingsNode& entry : kBuiltInSettingsNodes)
+    {
+        if (entry.Category == category)
+            return std::string(entry.PageId);
+    }
+    if (IsVcsProviderCategory(category))
+    {
+        const size_t providerCount =
+            std::min(providers.size(), static_cast<size_t>(kVcsProviderCategoryMaxCount));
+        const size_t index = static_cast<size_t>(id - kVcsProviderCategoryBase);
+        if (index < providerCount && !providers[index].TypeId.empty())
+            return std::string(kVcsProviderPageIdPrefix) + providers[index].TypeId;
+    }
+    return std::to_string(id);
+}
+
+void LogSettingsParentCycleWarning(std::span<const TreeId> cycleIds)
+{
+    if (cycleIds.empty())
+        return;
+
+    const auto registered = Editor::EditorSettingsRegistry::Get().Snapshot();
+    const auto providers = Editor::EditorVcsProviderRegistry::Get().Snapshot();
+
+    std::string chain;
+    for (TreeId cycleId : cycleIds)
+    {
+        if (!chain.empty())
+            chain += " -> ";
+        chain += ResolveSettingsPageIdForLog(cycleId, registered, providers);
+    }
+    chain += " -> ";
+    chain += ResolveSettingsPageIdForLog(cycleIds.front(), registered, providers);
+
+    Logger::Log::Warning(
+        "SettingsTreeDataProvider: parent cycle detected among settings pages: {} "
+        "(break the ParentCategoryId cycle so these pages appear in the Settings tree)",
+        chain);
+}
+
+} // namespace
+
 SettingsTreeDataProvider::SettingsTreeDataProvider()
 {
-    // Project Settings with children
-    m_Nodes[static_cast<TreeId>(SettingsCategory::ProjectSettings)] = {
-        "Project Settings",
-        {
-            static_cast<TreeId>(SettingsCategory::AudioSettings),
-            static_cast<TreeId>(SettingsCategory::Camera),
-            static_cast<TreeId>(SettingsCategory::Animation),
-            static_cast<TreeId>(SettingsCategory::Input),
-            static_cast<TreeId>(SettingsCategory::Physics),
-            static_cast<TreeId>(SettingsCategory::AssetImport),
-            static_cast<TreeId>(SettingsCategory::Rendering),
-            static_cast<TreeId>(SettingsCategory::HDROutput),
-            static_cast<TreeId>(SettingsCategory::Tags),
-            static_cast<TreeId>(SettingsCategory::VersionControl),
-        },
-        true  // has children, expandable
-    };
+    for (const BuiltInSettingsNode& entry : kBuiltInSettingsNodes)
+        m_Nodes[static_cast<TreeId>(entry.Category)] = {entry.Label, {}, entry.Expandable};
 
-    // Version Control children are dynamic: one tab per registered VCS
-    // provider (EditorVcsProviderRegistry), refreshed on every tree query so
-    // package-provided tabs appear after project open.
-    m_Nodes[static_cast<TreeId>(SettingsCategory::VersionControl)] = {
-        "Version Control",
-        {},
-        true  // has children, expandable
-    };
-    RefreshVcsProviderNodes();
-
-    // User Settings with children
-    m_Nodes[static_cast<TreeId>(SettingsCategory::UserSettings)] = {
-        "User Settings",
-        {
-            static_cast<TreeId>(SettingsCategory::UI),
-            static_cast<TreeId>(SettingsCategory::Script),
-            static_cast<TreeId>(SettingsCategory::Shortcuts),
-            static_cast<TreeId>(SettingsCategory::Gizmo),
-            static_cast<TreeId>(SettingsCategory::GridAndSnapping),
-            static_cast<TreeId>(SettingsCategory::Performance),
-        },
-        true  // has children, expandable
-    };
-
-    // Project Settings children (leaf nodes)
-    m_Nodes[static_cast<TreeId>(SettingsCategory::AudioSettings)] = {"Audio Settings", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::Physics)] = {"Physics", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::Camera)] = {"Scene View", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::Animation)] = {"Animation", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::Input)] = {"Input", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::AssetImport)] = {"Asset Import", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::Rendering)] = {"Rendering", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::HDROutput)] = {"HDR Output", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::Tags)] = {"Tags", {}, false};
-    // User Settings children
-    m_Nodes[static_cast<TreeId>(SettingsCategory::Script)] = {"Script", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::UI)] = {
-        "UI",
-        {
-            static_cast<TreeId>(SettingsCategory::UIAppearance),
-            static_cast<TreeId>(SettingsCategory::UIFontSizes),
-            static_cast<TreeId>(SettingsCategory::UITrees),
-            static_cast<TreeId>(SettingsCategory::UIAssets),
-            static_cast<TreeId>(SettingsCategory::UIInspector),
-            static_cast<TreeId>(SettingsCategory::UIHiDpi),
-        },
-        true
-    };
-    m_Nodes[static_cast<TreeId>(SettingsCategory::UIAppearance)] = {"Appearance", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::UIFontSizes)] = {"Font Rendering", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::UITrees)] = {"Trees", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::UIAssets)] = {"Assets", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::UIInspector)] = {"Inspector", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::UIHiDpi)] = {"HiDPI", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::Shortcuts)] = {"Keyboard Shortcuts", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::Gizmo)] = {"Gizmo", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::GridAndSnapping)] = {"Grid & Snapping", {}, false};
-    m_Nodes[static_cast<TreeId>(SettingsCategory::Performance)] = {"Performance", {}, false};
-
-    // Root items shown at top level of tree
-    m_Roots = {
-        static_cast<TreeId>(SettingsCategory::ProjectSettings),
-        static_cast<TreeId>(SettingsCategory::UserSettings)
-    };
+    for (const BuiltInSettingsNode& entry : kBuiltInSettingsNodes)
+    {
+        const TreeId id = static_cast<TreeId>(entry.Category);
+        if (entry.Parent == SettingsCategory::Root)
+            m_Roots.push_back(id);
+        else
+            m_Nodes[static_cast<TreeId>(entry.Parent)].Children.push_back(id);
+    }
 
     // Children and roots sort by label; under User Settings, UI stays first.
     // LabelOrder reads m_Nodes and never GetLabel, which can refresh and move the labels.
@@ -121,14 +177,84 @@ SettingsTreeDataProvider::SettingsTreeDataProvider()
 
     // Categories registered through Editor::EditorSettingsRegistry merge into
     // the root children on every refresh; capture the hand-built children
-    // first so refreshes can recompose them.
+    // first so refreshes can recompose them. RefreshVcsProviderNodes populates
+    // VersionControl's dynamic children and triggers RefreshRegistryNodes.
     m_LegacyRootChildren.InsertOrAssign(static_cast<TreeId>(SettingsCategory::ProjectSettings),
                                         m_Nodes[static_cast<TreeId>(SettingsCategory::ProjectSettings)].Children);
     m_LegacyRootChildren.InsertOrAssign(static_cast<TreeId>(SettingsCategory::UserSettings),
                                         m_Nodes[static_cast<TreeId>(SettingsCategory::UserSettings)].Children);
     m_LegacyRootChildren.InsertOrAssign(static_cast<TreeId>(SettingsCategory::UI),
                                         m_Nodes[static_cast<TreeId>(SettingsCategory::UI)].Children);
-    RefreshRegistryNodes();
+    RefreshVcsProviderNodes();
+}
+
+std::optional<SettingsCategory> SettingsTreeDataProvider::ResolvePageId(std::string_view pageId)
+{
+    if (pageId.empty())
+        return std::nullopt;
+
+    const auto registered = Editor::EditorSettingsRegistry::Get().Snapshot();
+    const size_t registeredCount =
+        std::min(registered.size(), static_cast<size_t>(kRegistrySettingsCategoryMaxCount));
+    for (size_t i = 0; i < registeredCount; ++i)
+    {
+        if (registered[i].CategoryId == pageId)
+            return ResolveRegistryCategoryTarget(registered[i], i);
+    }
+
+    for (const BuiltInSettingsNode& entry : kBuiltInSettingsNodes)
+    {
+        if (entry.PageId == pageId)
+            return entry.Category;
+    }
+
+    if (pageId.starts_with(kVcsProviderPageIdPrefix))
+    {
+        const std::string_view providerTypeId = pageId.substr(kVcsProviderPageIdPrefix.size());
+        if (!providerTypeId.empty())
+        {
+            const auto providers = Editor::EditorVcsProviderRegistry::Get().Snapshot();
+            const size_t providerCount =
+                std::min(providers.size(), static_cast<size_t>(kVcsProviderCategoryMaxCount));
+            for (size_t i = 0; i < providerCount; ++i)
+            {
+                if (providers[i].TypeId == providerTypeId)
+                    return static_cast<SettingsCategory>(kVcsProviderCategoryBase + i);
+            }
+        }
+    }
+
+    return std::nullopt;
+}
+
+std::vector<std::string> SettingsTreeDataProvider::ListPageIds()
+{
+    const auto registered = Editor::EditorSettingsRegistry::Get().Snapshot();
+    const size_t registeredCount =
+        std::min(registered.size(), static_cast<size_t>(kRegistrySettingsCategoryMaxCount));
+    const auto providers = Editor::EditorVcsProviderRegistry::Get().Snapshot();
+    const size_t providerCount =
+        std::min(providers.size(), static_cast<size_t>(kVcsProviderCategoryMaxCount));
+
+    std::vector<std::string> ids;
+    ids.reserve(std::size(kBuiltInSettingsNodes) + providerCount + registeredCount);
+
+    for (const BuiltInSettingsNode& entry : kBuiltInSettingsNodes)
+        ids.emplace_back(entry.PageId);
+    for (size_t i = 0; i < providerCount; ++i)
+    {
+        if (!providers[i].TypeId.empty())
+            ids.push_back(std::string(kVcsProviderPageIdPrefix) + providers[i].TypeId);
+    }
+    for (size_t i = 0; i < registeredCount; ++i)
+    {
+        if (!registered[i].CategoryId.empty())
+            ids.push_back(registered[i].CategoryId);
+    }
+
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    return ids;
 }
 
 int SettingsTreeDataProvider::GetRootCount() const
@@ -176,6 +302,33 @@ void SettingsTreeDataProvider::RefreshRegistryNodes() const
     const auto categories = Editor::EditorSettingsRegistry::Get().Snapshot();
     const size_t count =
         std::min(categories.size(), static_cast<size_t>(kRegistrySettingsCategoryMaxCount));
+
+    bool registryLinksChanged = (m_LastRegistryLinks.size() != count);
+    if (!registryLinksChanged)
+    {
+        for (size_t i = 0; i < count; ++i)
+        {
+            const RegistryParentLink& previous = m_LastRegistryLinks[i];
+            if (previous.CategoryId != categories[i].CategoryId ||
+                previous.ParentCategoryId != categories[i].ParentCategoryId ||
+                previous.Group != static_cast<uint32_t>(categories[i].Group))
+            {
+                registryLinksChanged = true;
+                break;
+            }
+        }
+    }
+    if (registryLinksChanged)
+    {
+        m_LastRegistryLinks.resize(count);
+        for (size_t i = 0; i < count; ++i)
+        {
+            m_LastRegistryLinks[i] = {categories[i].CategoryId,
+                                      categories[i].ParentCategoryId,
+                                      static_cast<uint32_t>(categories[i].Group)};
+        }
+        m_ReportedCycleKeys.Clear();
+    }
 
     FastHashMap<std::string_view, TreeId> idByCategoryId;
     m_RegistryRowClasses.resize(count);
@@ -320,15 +473,15 @@ bool SettingsTreeDataProvider::IsExpandable(TreeId id) const
     return it->second.Expandable;
 }
 
-FlatSet<TreeId> SettingsTreeDataProvider::GetAncestorIdsToExpandForSearch(const std::string& query) const
+FlatSet<TreeId> SettingsTreeDataProvider::CollectAncestorIdsToExpand(const FlatSet<TreeId>& nodeIds) const
 {
     FlatSet<TreeId> toExpand;
-    if (query.empty())
+    if (nodeIds.Empty())
         return toExpand;
-    const std::string lowerQuery = ToLowerAscii(query);
 
-    // Build parent map (child id -> parent id)
+    // Build parent map (child id -> parent id).
     FastHashMap<TreeId, TreeId> parentOf;
+    parentOf.reserve(m_Nodes.size());
     for (const auto& pair : m_Nodes)
     {
         for (TreeId childId : pair.second.Children)
@@ -337,29 +490,53 @@ FlatSet<TreeId> SettingsTreeDataProvider::GetAncestorIdsToExpandForSearch(const 
     for (TreeId rootId : m_Roots)
         parentOf[rootId] = 0; // roots have no parent
 
-    // Find all node ids whose label contains the query
-    std::vector<TreeId> matches;
+    std::vector<TreeId> walkPath;
+    walkPath.reserve(kInitialAncestorWalkReserve);
+    for (TreeId id : nodeIds)
+    {
+        walkPath.clear();
+        walkPath.push_back(id);
+        for (TreeId p = FindSettingsTreeParent(parentOf, id); p != 0; p = FindSettingsTreeParent(parentOf, p))
+        {
+            const auto cycleIt = std::find(walkPath.begin(), walkPath.end(), p);
+            if (cycleIt != walkPath.end())
+            {
+                toExpand.Insert(p);
+                const TreeId cycleKey = *std::min_element(cycleIt, walkPath.end());
+                if (m_ReportedCycleKeys.Insert(cycleKey))
+                    LogSettingsParentCycleWarning(std::span<const TreeId>(cycleIt, walkPath.end()));
+                break;
+            }
+            if (!toExpand.Insert(p))
+                break;
+            walkPath.push_back(p);
+        }
+    }
+    return toExpand;
+}
+
+FlatSet<TreeId> SettingsTreeDataProvider::GetAncestorIdsToExpandForSearch(const std::string& query) const
+{
+    if (query.empty())
+        return {};
+    RefreshVcsProviderNodes();
+    const std::string lowerQuery = ToLowerAscii(query);
+
+    // Find all node ids whose label contains the query.
+    FlatSet<TreeId> matches;
     for (const auto& pair : m_Nodes)
     {
         const std::string lowerLabel = ToLowerAscii(pair.second.Label);
         if (lowerLabel.find(lowerQuery) != std::string::npos)
-            matches.push_back(pair.first);
+            matches.Insert(pair.first);
     }
 
-    // For each match, add all ancestors to toExpand so the match is visible
+    FlatSet<TreeId> toExpand = CollectAncestorIdsToExpand(matches);
+    // Also expand matching nodes that have children so their children are visible.
     for (TreeId id : matches)
     {
-        for (TreeId p = parentOf.count(id) ? parentOf.find(id)->second : 0; p != 0; )
-        {
-            toExpand.Insert(p);
-            auto it = parentOf.find(p);
-            p = (it != parentOf.end()) ? it->second : 0;
-        }
-    }
-    // Also expand matching nodes that have children so their children are visible
-    for (TreeId id : matches)
-    {
-        if (IsExpandable(id))
+        const auto it = m_Nodes.find(id);
+        if (it != m_Nodes.end() && it->second.Expandable)
             toExpand.Insert(id);
     }
     return toExpand;
@@ -367,29 +544,10 @@ FlatSet<TreeId> SettingsTreeDataProvider::GetAncestorIdsToExpandForSearch(const 
 
 FlatSet<TreeId> SettingsTreeDataProvider::GetAncestorIdsToExpandForNodes(const FlatSet<TreeId>& nodeIds) const
 {
-    FlatSet<TreeId> toExpand;
     if (nodeIds.Empty())
-        return toExpand;
-    // Build parent map (child id -> parent id)
-    FastHashMap<TreeId, TreeId> parentOf;
-    for (const auto& pair : m_Nodes)
-    {
-        for (TreeId childId : pair.second.Children)
-            parentOf[childId] = pair.first;
-    }
-    for (TreeId rootId : m_Roots)
-        parentOf[rootId] = 0;
-    // For each node, add all ancestors so the node is visible
-    for (TreeId id : nodeIds)
-    {
-        for (TreeId p = parentOf.count(id) ? parentOf.find(id)->second : 0; p != 0; )
-        {
-            toExpand.Insert(p);
-            auto it = parentOf.find(p);
-            p = (it != parentOf.end()) ? it->second : 0;
-        }
-    }
-    return toExpand;
+        return {};
+    RefreshVcsProviderNodes();
+    return CollectAncestorIdsToExpand(nodeIds);
 }
 
 void SettingsTreeDataProvider::AppendCategoriesMatchingTreeLabels(const std::string& lowerQuery,

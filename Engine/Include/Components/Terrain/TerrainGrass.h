@@ -5,6 +5,8 @@
 #include "Types/Color.h"
 #include "Types/Types.h"
 
+#include <algorithm>
+#include <cmath>
 #include <type_traits>
 
 namespace GameEngine::Components
@@ -33,6 +35,15 @@ inline constexpr float32 kMinTerrainGrassRootFadeStart = -1.0f;
 // height down to the root shows a band darker than both, on any ground and at any GroundingStrength;
 // the floor only keeps smoothstep's span from being empty, as kMinTerrainGrassRootFadeSpan does.
 inline constexpr float32 kMinTerrainGrassGroundTintHeight = 0.01f;
+// The lighting ramp needs a nonzero span even when a script writes the field directly.
+inline constexpr float32 kMinTerrainGrassLightBlendHeight = 0.01f;
+inline constexpr float32 kDefaultTerrainGrassLightBlendHeight = 0.75f;
+
+inline float32 ClampTerrainGrassLightBlendHeight(float32 height)
+{
+    return std::isfinite(height) ? std::clamp(height, kMinTerrainGrassLightBlendHeight, 1.0f)
+                                 : kDefaultTerrainGrassLightBlendHeight;
+}
 
 // How blades resolve their soft alpha, which is the card texture's alpha and nothing else — a
 // blade BODY is opaque. Geometric grass binds no texture, so it has no soft alpha for either mode
@@ -194,14 +205,10 @@ struct TerrainGrass
     float32 RandomScale = 0.35f;
     uint32 LayerIndex = 0;
     float32 MaskThreshold = 0.45f;
-    float32 WindDirection = -2.5f;
-    float32 WindGustSpeed = 0.9f;
-    float32 WindGustScale = 0.05f;
     float32 WindStrength = 1.0f;
     float32 WindRestingLean = 0.12f;
     float32 WindFlutterAmount = 0.16f;
     float32 WindFlutterSpeed = 2.2f;
-    float32 WindSeed = 3.0f;
     float32 Brightness = 1.0f;
     // Per-blade value jitter: a blade's canopy is scaled by 1 +/- this. It carries the field's
     // blade-to-blade TONAL separation, which is what a noon field with the sun behind the camera has
@@ -235,17 +242,9 @@ struct TerrainGrass
     // statement about the SHIPPED palette — a bound albedo texture multiplies in before this
     // rotation, so a textured blade's hue excursion is whatever its texture makes it.
     float32 HueVariation = 0.45f;
-    // THE GROUND HANDOVER: the height fractions between which a blade leaves the ground colour it
-    // grows out of and becomes its own canopy colour. Below RootFadeStart the blade IS the terrain;
-    // from RootFadeEnd up it is entirely itself. The canopy's own RootColor-to-TipColor gradient runs
-    // the whole blade whatever this span is, so a short span cannot flatten the upper blade. A
-    // negative start begins the blend below the root, so the root already carries part of the tip
-    // colour. This is a material lever over the blade's albedo
-    // only: the shading normal still settles onto the terrain normal over the whole blade, whatever
-    // span is authored. The shipped span ends at 0.275 of the blade's height: over a shorter one
-    // the blade's face-on reflection (kGrassReflectionHandoverSharpness in
-    // terrain_grass_surface.glsl) leaves the ground's too abruptly to keep the contact.
-    //
+    // RootFadeStart and RootFadeEnd control the ground color and face-on reflection.
+    // A negative start puts some canopy color at the root. The canopy gradient
+    // runs the full height. The transition to the blade normal has its own span.
     // The ground colour is ONE colour per blade: the terrain's albedo resolved at the blade's ROOT
     // over a 1 m footprint (terrain_grass_vertex_modifier.glsl, kGrassRootGroundFootprint), carried
     // to every fragment of the blade. It cannot draw the ground's pattern up the blade. The blade's
@@ -327,6 +326,8 @@ struct TerrainGrass
     uint32 AtlasTileCount = 1u;
     float32 AlphaCutoff = 0.35f;
     float32 NormalStrength = 0.75f;
+    // @ge-tooltip Fraction of the blade's height (0.01 to 1) where ground lighting gives way to blade lighting. Lower values bring out more contrast near the roots. At 1 the blend reaches the tip for a softer field.
+    float32 LightBlendHeight = kDefaultTerrainGrassLightBlendHeight;
 };
 
 inline uint32 TerrainGrassResolvedRootColor(const TerrainGrass& grass)

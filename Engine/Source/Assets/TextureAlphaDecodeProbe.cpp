@@ -1,9 +1,9 @@
 #include "Assets/TextureAlphaDecodeProbe.h"
+#include "FileSystem/Content/ContentFileReader.h"
 
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <mutex>
 #include <vector>
 
@@ -272,9 +272,10 @@ TextureAlphaProbeResult ProbeTextureMinAlphaFromBytes(const uint8* bytes, size_t
 
 TextureAlphaProbeResult ProbeTextureMinAlphaFromFile(const std::filesystem::path& path)
 {
-    std::error_code ec;
-    const std::uintmax_t fileSize = std::filesystem::file_size(path, ec);
-    if (ec || fileSize == 0 || fileSize > kMaxProbeSourceBytes)
+    // The game's packed content first, else the disk.
+    FileSystem::ContentFileReader reader(path);
+    const int64 fileSize = reader.Size();
+    if (fileSize <= 0 || static_cast<uint64>(fileSize) > kMaxProbeSourceBytes)
         return kUnprobeable;
 
     // The slot covers the read buffer too: it is up to kMaxProbeSourceBytes
@@ -284,12 +285,8 @@ TextureAlphaProbeResult ProbeTextureMinAlphaFromFile(const std::filesystem::path
     if (!slot.Acquired())
         return kDeferred;
 
-    std::ifstream file(path, std::ios::binary);
-    if (!file)
-        return kUnprobeable;
     std::vector<uint8> buffer(static_cast<size_t>(fileSize));
-    file.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(buffer.size()));
-    if (static_cast<size_t>(file.gcount()) != buffer.size())
+    if (reader.ReadAt(0, buffer.data(), buffer.size()) != fileSize)
         return kUnprobeable;
 
     return Answered(ProbeAdmitted(buffer.data(), buffer.size()));

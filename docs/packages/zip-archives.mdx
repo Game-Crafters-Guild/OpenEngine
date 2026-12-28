@@ -86,7 +86,7 @@ bool ImportPackModels(const fs::path& packZip, const fs::path& assetsFolder)
 
 An archive with `Models/GLB format/tree.glb` and `Models/GLB format/Rocks/rock.glb` gives `Pack/tree.glb` and `Pack/Rocks/rock.glb`. The other files of the archive are not written.
 
-Make a destination path from an entry name with `PathFromUtf8`. A path made directly from a `std::string` reads it in the active code page on Windows, so a name such as `café.glb` gets other characters. To put a path in a message, use `PathToUtf8`. On Windows, `path::string()` and `path::generic_string()` throw when the active code page has no character for a name, such as `日本` on a Western system.
+Make a destination path from an entry name with `PathFromUtf8`. To put a path in a message, use `PathToUtf8`. Both are UTF-8 in every program. A path made directly from a `std::string`, `path::string()` and `path::generic_string()` use the code page of the program on Windows. From Windows 10 version 1903 on, this is UTF-8 in the editor and in an exported game, but not in each program that loads the engine: a test program has the code page of the system, where a name such as `日本` can throw.
 
 ## Untrusted archives
 

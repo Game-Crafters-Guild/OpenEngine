@@ -7,6 +7,7 @@
 #include "Assets/Parsers/ParserExtractionHelpers.h"
 #include "FileWatcher/FileWatcher.h"
 #include "Assets/FileWatchingService.h"
+#include "HangGuard.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 #include "TestTempDir.h"
 
@@ -68,14 +69,10 @@ unsigned long OpenErrorOf(const std::filesystem::path& path)
 }
 #endif
 
-// The default deadline is generous relative to the mechanism, not tuned to it:
-// a watcher-driven registration owes FileWatcher::DEBOUNCE_DELAY (100ms), plus
-// kDeletedEventHold (200ms) on the delete leg, plus service dispatch, the scan
-// handoff and the registry writer lock — all of which stretch under machine
-// load. 10s is ~30x those holds and matches the deadlines the raw-watcher test
-// below already uses.
+// By default only the hang guard ends the wait: a watcher-driven registration owes the debounce, the
+// held-delete hold, the service dispatch and the scan, and a busy machine can stretch each of them.
 bool WaitFor(const std::function<bool()>& pred,
-             std::chrono::milliseconds timeout = std::chrono::seconds(10),
+             std::chrono::milliseconds timeout = GameEngine::Tests::kHangGuard,
              std::chrono::milliseconds step = std::chrono::milliseconds(25))
 {
     const auto start = std::chrono::steady_clock::now();
@@ -194,7 +191,7 @@ TEST_F(SafeSaveRenameRegistryTest, RenameOverRegisteredTargetKeepsTargetIdentity
 
         AssetMetadata targetMd{};
         ASSERT_TRUE(reg.TryGetAssetMetadata(targetGuid, targetMd)) << "cycle " << cycle;
-        EXPECT_EQ(targetMd.Path.filename(), target.filename()) << "cycle " << cycle;
+        EXPECT_EQ(targetMd.Path.OnDisk().filename(), target.filename()) << "cycle " << cycle;
 
         AssetMetadata tempMd{};
         EXPECT_FALSE(reg.TryGetAssetMetadata(tempGuid, tempMd))
@@ -243,9 +240,9 @@ TEST_F(SafeSaveRenameRegistryTest, RegisteringARenamedAwayPathHealsTheKeptIdenti
     // Both identities resolve to their own paths.
     AssetMetadata md{};
     ASSERT_TRUE(reg.TryGetAssetMetadata(ridingGuid, md));
-    EXPECT_EQ(md.Path.filename(), oldPath.filename());
+    EXPECT_EQ(md.Path.OnDisk().filename(), oldPath.filename());
     ASSERT_TRUE(reg.TryGetAssetMetadata(renamedGuid, md));
-    EXPECT_EQ(md.Path.filename(), newPath.filename());
+    EXPECT_EQ(md.Path.OnDisk().filename(), newPath.filename());
 }
 
 // Store-backed registry fixture (authoritative DB + SQLite derived cache) —
@@ -355,7 +352,7 @@ TEST_F(SafeSaveRenameStoreBackedTest, LingeringTempRenameAfterConsumedDeleteRest
 
         AssetMetadata md{};
         ASSERT_TRUE(reg.TryGetAssetMetadata(targetGuid, md)) << "cycle " << cycle;
-        EXPECT_EQ(md.Path.filename(), target.filename()) << "cycle " << cycle;
+        EXPECT_EQ(md.Path.OnDisk().filename(), target.filename()) << "cycle " << cycle;
     }
 }
 
@@ -487,7 +484,7 @@ TEST(FileWatcherReplaceRenameTest, ReplaceRenameSuppressesTargetDeleted)
     // until the watcher answers — a single write is itself lost by the race it
     // is probing, and nothing would ever re-trigger it.
     bool armed = false;
-    const auto armDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    const auto armDeadline = std::chrono::steady_clock::now() + GameEngine::Tests::kHangGuard;
     while (!armed && std::chrono::steady_clock::now() < armDeadline)
     {
         WriteBinaryFile(dir / "armed_probe.bin", "probe");
@@ -498,10 +495,10 @@ TEST(FileWatcherReplaceRenameTest, ReplaceRenameSuppressesTargetDeleted)
     // Each write is confirmed delivered before the next step, so the replace
     // is not racing an unreported create.
     WriteBinaryFile(dir / "swap.png", "v0");
-    ASSERT_TRUE(WaitFor([&] { return sawEventFor("swap.png"); }, std::chrono::seconds(10)))
+    ASSERT_TRUE(WaitFor([&] { return sawEventFor("swap.png"); }))
         << "watcher never reported the destination's creation";
     WriteBinaryFile(dir / "swap_new.png", "v1");
-    ASSERT_TRUE(WaitFor([&] { return sawEventFor("swap_new.png"); }, std::chrono::seconds(10)))
+    ASSERT_TRUE(WaitFor([&] { return sawEventFor("swap_new.png"); }))
         << "watcher never reported the replacement's creation";
 
     // A second event on swap.png within FileWatcher::DEBOUNCE_DELAY (100ms of
@@ -514,7 +511,7 @@ TEST(FileWatcherReplaceRenameTest, ReplaceRenameSuppressesTargetDeleted)
     std::filesystem::rename(dir / "swap_new.png", dir / "swap.png", ec);
     ASSERT_FALSE(ec) << ec.message();
 
-    EXPECT_TRUE(WaitFor([&] { return sawReplaceRename(); }, std::chrono::seconds(10)))
+    EXPECT_TRUE(WaitFor([&] { return sawReplaceRename(); }))
         << "expected a paired Renamed event for the replace";
 
     // Absence has no predicate to wait on: an unsuppressed Deleted would fire
@@ -573,7 +570,7 @@ protected:
         const auto probe = root / "watcher_arm_probe.png";
 
         bool armed = false;
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        const auto deadline = std::chrono::steady_clock::now() + GameEngine::Tests::kHangGuard;
         while (!armed && std::chrono::steady_clock::now() < deadline)
         {
             WriteBinaryFile(probe, "probe");

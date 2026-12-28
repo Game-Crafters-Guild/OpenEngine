@@ -18,11 +18,9 @@
 // small-sun penumbra is not fattened into a wide one. At angular diameter 0 the
 // caller declares NO denoise pass, so a hard shadow stays byte-exact hard.
 //
-// Cost structure: an 8x8 workgroup stages its (8 + 2 * kMaxRadius)^2 footprint
-// — mask value and reconstructed view-space position — into shared memory once
-// (4 fetches per thread), then every tap is a shared-memory read. A tile whose
-// staged mask is uniform (all lit or all shadowed — most of the screen) writes
-// the mask through and skips the kernel entirely; only penumbra tiles pay it.
+// An 8x8 workgroup stages its (8 + 2 * kMaxRadius)^2 footprint into shared memory
+// once (4 entries per thread). A tile skips the filter and passes through when all
+// staged taps share one quantized R8 value, including fractional values.
 //
 // Depth reconstruction mirrors rt_shadow_mask.comp exactly (the SAME single-
 // sample depth the mask was traced from): reverse-Z raw depth unprojected through
@@ -58,8 +56,8 @@ const float kSkyTap = -1.0;
 
 shared vec3  s_TilePos[kTileCount];    // view-space position, z <= 0 = sky
 shared float s_TileMask[kTileCount];
-shared uint  s_TileHasLit;
-shared uint  s_TileHasShadow;
+shared uint  s_TileMinMask;
+shared uint  s_TileMaxMask;
 
 // View-space position from a raw reverse-Z depth at uv (rt_shadow_mask.comp /
 // gtao.comp convention).
@@ -85,15 +83,15 @@ void main()
 
     if (gl_LocalInvocationIndex == 0u)
     {
-        s_TileHasLit    = 0u;
-        s_TileHasShadow = 0u;
+        s_TileMinMask = 255u;
+        s_TileMaxMask = 0u;
     }
     barrier();
 
     // Stage the footprint: 4 entries per thread. Out-of-image taps clamp to the
     // edge (the same result PointClamp sampling gave).
-    bool sawLit    = false;
-    bool sawShadow = false;
+    uint localMin = 255u;
+    uint localMax = 0u;
     for (int i = 0; i < kTileCount / (kGroupSize * kGroupSize); ++i)
     {
         int   idx = int(gl_LocalInvocationIndex) + i * (kGroupSize * kGroupSize);
@@ -104,13 +102,14 @@ void main()
         float m   = texelFetch(uMaskIn, p, 0).r;
         s_TilePos[idx]  = (raw <= 0.0) ? vec3(0.0, 0.0, kSkyTap) : ViewPosFromRaw(uv, raw);
         s_TileMask[idx] = m;
-        sawLit    = sawLit || (m > 0.5);
-        sawShadow = sawShadow || (m <= 0.5);
+        uint quantizedMask = uint(round(clamp(m, 0.0, 1.0) * 255.0));
+        localMin = min(localMin, quantizedMask);
+        localMax = max(localMax, quantizedMask);
     }
-    if (sawLit)
-        atomicOr(s_TileHasLit, 1u);
-    if (sawShadow)
-        atomicOr(s_TileHasShadow, 1u);
+    if (localMin < 255u)
+        atomicMin(s_TileMinMask, localMin);
+    if (localMax > 0u)
+        atomicMax(s_TileMaxMask, localMax);
     barrier();
 
     if (pix.x >= size.x || pix.y >= size.y)
@@ -120,9 +119,8 @@ void main()
     float centerM = s_TileMask[TileIndex(tc)];
     vec3  centerVP = s_TilePos[TileIndex(tc)];
 
-    // Uniform tile (no penumbra anywhere in the footprint): pass through. The
-    // condition is workgroup-uniform, so no thread diverges here.
-    if (s_TileHasLit == 0u || s_TileHasShadow == 0u || centerVP.z <= 0.0)
+    // Pass through when every tap shares one quantized R8 value or the center pixel is sky.
+    if (s_TileMinMask == s_TileMaxMask || centerVP.z <= 0.0)
     {
         imageStore(uMaskOut, pix, vec4(centerM));
         return;

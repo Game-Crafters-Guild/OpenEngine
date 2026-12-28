@@ -1,0 +1,16 @@
+<!-- ShortcutConflictModal (Apps/Editor/Include/Panels/SettingsDialogs/ShortcutConflictModal.h): the question about a
+     shortcut that another action has. The ids are the contract with ShortcutConflictModal.cpp. -->
+<UIElement class="settings-dialog-window settings-dialog-window-500">
+  <UIElement class="settings-dialog-header">
+    <Label id="shortcut-conflict-title" class="settings-dialog-title" />
+  </UIElement>
+  <UIElement class="settings-dialog-content">
+    <Label id="shortcut-conflict-message" class="settings-dialog-message" />
+  </UIElement>
+  <UIElement class="settings-dialog-footer">
+    <Button id="shortcut-conflict-cancel" class="secondary" text="Cancel" />
+    <Button id="shortcut-conflict-swap" class="secondary" text="Swap" />
+    <Button id="shortcut-conflict-add" class="secondary" text="Add alternate" />
+    <Button id="shortcut-conflict-reassign" class="primary" text="Reassign" />
+  </UIElement>
+</UIElement>

@@ -63,9 +63,14 @@ GUID DrawnMaterialGuid(const Rendering::MeshGPURegistry& registry, const Compone
 
 // Load a model asset by GUID, register its GPU meshes and converted materials.
 // Returns nullopt (with warning log) if the asset fails to load or isn't a ModelAsset.
-// Waits for a model that is not resident: authoring tools only, never a frame path.
+// Spline recipes and editor tools wait here for a model that is not resident.
 std::optional<ModelRenderResources> RegisterModelRenderResources(
     RenderServices& rs, const GUID& modelGuid);
+
+// Device-free form for headless hosts: loads the ModelAsset via EngineCore::TryGetAssetManager()
+// and registers its CPU submesh metadata/bounds into `meshRegistry` without GPU uploads or materials.
+std::optional<ModelRenderResources> RegisterModelMeshesWithoutDevice(
+    Rendering::MeshGPURegistry& meshRegistry, const GUID& modelGuid);
 
 // Register an already loaded model's GPU meshes and converted materials. Never
 // loads and never waits; nullopt (with a warning) when the asset is not a loaded
@@ -122,13 +127,9 @@ Components::LocalBounds ComputeModelBounds(const ModelAsset& modelAsset);
 // open only. Every runtime path resolves through SceneResolveService.
 void ResolveModelMeshRenderers(ECS::World& world, RenderServices& rs);
 
-// Runtime bind: hands the MeshRenderers written since `gate` that still lack a
-// GPU handle or a registered standalone material to `resolves`, which binds an
-// entity of an already registered model at once and holds the rest for its
-// later steps; nothing here waits for a load. Call from the main thread
-// (RenderingLoop) before extraction waves. While the editor's scene-open build
-// runs (IsSceneBuildPumpActive) this returns without consuming the changes.
-void BindChangedMeshRenderers(ECS::World& world, RenderServices& rs, ECS::ChangeGate& gate,
+// Runtime bind: hands changed MeshRenderers to `resolves` without waiting for loads.
+// Null `renderServices` runs the headless CPU resolve path (skinning, morphs, LocalBounds).
+void BindChangedMeshRenderers(ECS::World& world, RenderServices* renderServices, ECS::ChangeGate& gate,
                               SceneResolveService& resolves);
 
 // True while the editor's scene-open build (SceneBuildPump) is mid-resolve. It is
@@ -158,8 +159,10 @@ void ResolveOneModelEntity(ECS::World& world, RenderServices& rs, ECS::EntityHan
 
 // Populate `entity`'s MeshRenderer and the components the model implies
 // (SkinnedMeshRenderer for a skinned submesh, MorphTargetWeights, LocalBounds,
-// WorldTransform) from registered resources. Never loads.
-void ApplyModelRenderResources(ECS::World& world, RenderServices& rs, ECS::EntityHandle entity,
+// WorldTransform) from registered resources. Never loads. Marks the MeshRenderer
+// changed only when its model or mesh handle changes. Null `renderServices` skips
+// GPU lookups and derives LocalBounds from ModelAsset.
+void ApplyModelRenderResources(ECS::World& world, RenderServices* renderServices, ECS::EntityHandle entity,
                                const ModelRenderResources& resources);
 
 // The .material GUIDs that MeshRenderers draw (their own, else their model's slot material)
@@ -167,9 +170,8 @@ void ApplyModelRenderResources(ECS::World& world, RenderServices& rs, ECS::Entit
 // registers the models' own materials.
 std::vector<GUID> CollectStandaloneMaterialGuids(ECS::World& world, RenderServices& rs);
 
-// Load and register one standalone .material asset, waiting for it when it is not
-// resident (authoring tools only). A GUID that resolves to a non-MaterialAsset (a
-// model-derived material) is skipped — the model pass owns it.
+// Load and register one standalone .material asset. Spline recipes and editor tools
+// wait here if it is not resident. The model pass handles model-derived materials.
 void RegisterOneStandaloneMaterial(RenderServices& rs, const GUID& materialGuid);
 
 // Register a standalone .material asset that has already loaded. Returns whether it

@@ -59,7 +59,8 @@ struct EditorComponentTraits
     // Inspector section header tooltip (empty = the built-in tooltip table).
     std::string InspectorTooltip;
     // The component gets no inspector section of its own: another component's
-    // inspector shows what an author needs of it.
+    // inspector shows what an author needs of it, or the component holds only
+    // runtime state that an author does not edit.
     bool HideInInspector = false;
     // CSS class added to the entity's hierarchy row when the component is
     // present (empty = no contribution).
@@ -109,6 +110,10 @@ struct EditorComponentTraits
     // What editor text calls an entity with this component while it has no name
     // (EntityDisplayName): "Untitled mark-up". Empty = its id (EntityIdLabel).
     std::string UntitledName;
+    // For a component whose system writes the Transform of its own entity (a bone socket): the notice that the
+    // entity's Transform section shows over its rows, which it then shows read-only. The text names what to edit
+    // instead. Unset, or an empty text, leaves the rows editable.
+    std::function<std::string(ECS::World&, ECS::EntityHandle)> TransformDrivenNotice;
     // For a component whose system writes to other entities (a sky drives its
     // linked light's color): editor code that edits without knowing the
     // component (a component's enable toggle, an entity's creation) calls
@@ -140,6 +145,10 @@ public:
     // The first UntitledName the traits of `types` set, in their order; empty for none. One
     // lookup per type under one lock, copying the name alone (EntityDisplayName's fallback).
     std::string UntitledNameOf(const std::vector<ECS::ComponentTypeId>& types) const;
+
+    // Whether the traits of `typeId` set HideInInspector; false for a type without traits. One lookup
+    // under the lock that copies no traits.
+    bool HidesInInspector(ECS::ComponentTypeId typeId) const;
 
     // The component whose traits host `hostedTypeId`'s inspector section (see
     // EditorComponentTraits::HostsInspectorSection), with its traits; false when
@@ -177,10 +186,8 @@ private:
 
     void RebuildSnapshotLocked();
 
+    // Never held while a callable of the traits runs: that is code of a module.
     mutable std::mutex m_Mutex;
-    // Held for a whole Register, so a host's claim check and its insert are one
-    // step; the claim predicates run outside m_Mutex.
-    std::mutex m_RegistrationMutex;
     FlatMap<ECS::ComponentTypeId, Entry> m_Traits;
     std::shared_ptr<const Entries> m_Snapshot = std::make_shared<const Entries>();
 };

@@ -54,6 +54,9 @@ This page describes **how editor code should mutate ECS data**. It also describe
   - New component inspectors must expose RGB-like properties as a color swatch plus color picker, following `LightInspector` and `ColorFilterEffectInspector`.
   - Do not present separate `R`, `G`, and `B` numeric rows unless the channels are intentionally independent data rather than a color.
 
+- **A window belongs to its entity**
+  - A list or a dialog that a row opens on the window root outlives the row. Ask `InspectorContext::EditWindows` for a scope when you open it: `AddCloseAction` closes the window, and `OpenCheck` says whether it can still write. `InspectorPickerButton::SetEditWindows` and `AskBeforeEdit` do both. A command of the Hierarchy menu asks `HierarchyCommandContext::EditWindows` in the same way.
+
 ## ECS and snapshot rules
 
 - Undo/redo commands must not rely on stable component pointers.

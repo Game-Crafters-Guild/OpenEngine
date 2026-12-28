@@ -4,12 +4,15 @@
 #include "Inspectors/AnimationPreviewManager.h"
 #include "EditorChangeNotifications.h"
 
+#include "Scene/SceneBackupRecovery.h"
 #include "Scene/SceneEditorController.h"
+#include "SceneView/SceneViewNoticeOverlay.h"
 #include "UndoRedo/IEditorCommand.h"
 #include "UndoRedo/UndoRedoService.h"
 
 #include "Audio/AudioSystem.h"
 #include "Components/Rendering/MeshGPUData.h"
+#include "Core/Application.h"
 #include "Core/Engine.h"
 #include "ECS/Entity.h"
 #include "ECS/Query.h"
@@ -26,13 +29,26 @@
 #include "TerrainECS/TerrainService.h"
 #include "MarkupECS/MarkupService.h"
 #include "Scene/PrefabAuthoring.h"
+#include "Scene/WorldSnapshot.h"
 #include "Scripting/CoreCLRHost.h"
 #include "Scripting/ManagedSystemBridge.h"
 #include "Scripting/PathResolver.h"
 #include "Scripting/ScriptManager.h"
+#include "Types/PathUtils.h"
+
+#include <format>
+#include <string>
+#include <utility>
 
 namespace GameEngine::Editor
 {
+// 0 in a host with no Application, where no frame starts.
+static uint64 GetFrameCountOfApplication()
+{
+    const Application* application = Application::Get();
+    return application ? application->GetFrameCount() : 0;
+}
+
 static void SetRuntimeAudioSystemsEnabled(bool enabled)
 {
     // Audio ECS systems (names come from Engine::Audio::AddAudioSystemsToSchedule).
@@ -43,6 +59,7 @@ static void SetRuntimeAudioSystemsEnabled(bool enabled)
 static void SetRuntimePhysicsSystemsEnabled(bool enabled)
 {
     // PhysicsECS systems (names come from PhysicsECS::AddPhysicsSystemsToSchedule).
+    EngineCore::GetInstance().SetRenderingSystemEnabled("StepPoseWriteback", enabled);
     EngineCore::GetInstance().SetRenderingSystemEnabled("PhysicsWorldBootstrap", enabled);
     EngineCore::GetInstance().SetRenderingSystemEnabled("PhysicsEvents", enabled);
     EngineCore::GetInstance().SetRenderingSystemEnabled("PhysicsInit", enabled);
@@ -78,6 +95,8 @@ static void SetManagedSystemBridgeEnabled(bool enabled)
         return;
     if (ManagedSystemBridge* bridge = systems->GetSystem<ManagedSystemBridge>())
         bridge->SetEnabled(enabled);
+    if (ManagedSimulationBridge* simBridge = systems->GetSystem<ManagedSimulationBridge>())
+        simBridge->SetEnabled(enabled);
 #else
     (void)enabled;
 #endif
@@ -164,9 +183,9 @@ PlayModeManager::ManagedPlayModeHooks PlayModeManager::ResolveManagedPlayModeHoo
     auto& clrHost = EngineCore::GetInstance().GetScriptManager().GetCLRHost();
     const std::string typeName = "GameEngine.Editor.Managed.PlayModeDriverExports, GameEngine.Editor.Managed";
     ManagedPlayModeHooks hooks;
-    hooks.Enter = clrHost.GetManagedFunction(dllPath.string(), typeName, "OnEnter");
-    hooks.Exit = clrHost.GetManagedFunction(dllPath.string(), typeName, "OnExit");
-    hooks.Tick = clrHost.GetManagedFunction(dllPath.string(), typeName, "OnTick");
+    hooks.Enter = clrHost.GetManagedFunction(dllPath, typeName, "OnEnter");
+    hooks.Exit = clrHost.GetManagedFunction(dllPath, typeName, "OnExit");
+    hooks.Tick = clrHost.GetManagedFunction(dllPath, typeName, "OnTick");
     return hooks;
 #else
     return {};
@@ -246,23 +265,67 @@ void PlayModeManager::TogglePause()
     }
 }
 
+std::string PlayModeManager::DescribeEntryNotStarted() const
+{
+    // A held entry starts play when the build ends, so a wait leaves no text. A refusal stops the entry before
+    // the gate, so a failed phase that the gate still keeps is old.
+    if (m_EntryGate.GetPhase() == PlayModeEntryGate::Phase::Waiting)
+        return {};
+    if (!m_EntryRefusal.empty())
+        return m_EntryRefusal;
+    if (m_EntryGate.GetPhase() != PlayModeEntryGate::Phase::Failed)
+        return {};
+
+    const ScriptBuildSnapshot& build = m_EntryGate.GetSnapshot();
+    std::string text = "The latest script build failed:";
+    for (const std::string& module : build.FailedModules)
+        text += " " + module;
+    if (!build.FirstError.empty())
+        text += " (" + build.FirstError + ")";
+    return text + ". Fix the error, then enter Play Mode when the script build succeeds.";
+}
+
+void PlayModeManager::RefuseEntry(std::string reason)
+{
+    Logger::Log::Warning("PlayMode: cannot enter. {}", reason);
+    m_EntryRefusal = std::move(reason);
+    ShowSceneViewNotice(m_EntryRefusal);
+}
+
 void PlayModeManager::EnterPlayMode()
 {
+    m_EntryRefusal.clear();
     if (m_State != PlayModeState::Edit)
         return;
 
     if (!m_World)
     {
-        Logger::Log::Warning("PlayMode: cannot enter (no world)");
+        RefuseEntry("No world is open. Open a scene, then enter Play Mode.");
         return;
     }
 
-    // A deferred scene build is still resolving entities across frames. Entering
-    // now would snapshot a half-built world (some meshes/skeletons unresolved) and
-    // the pump would keep mutating it under play mode. Refuse until it finishes.
-    if (m_SceneEditor && m_SceneEditor->IsSceneBuildInProgress())
+    // Play snapshots the world at entry. A scene build in progress gives a half-built snapshot, and an open that has
+    // not started runs in Play, so Stop puts back the replaced world under the opened scene's name.
+    if (m_SceneEditor && (m_SceneEditor->IsSceneBuildInProgress() || m_SceneEditor->IsSceneOpenPending()))
     {
-        Logger::Log::Warning("PlayMode: cannot enter while the scene is still loading");
+        RefuseEntry("The scene is still loading. Enter Play Mode when the load ends.");
+        return;
+    }
+
+    // The scene that the dialog holds has not replaced the world yet, so Play would run the outgoing world.
+    if (m_SceneEditor && !m_SceneEditor->GetOpenHeldForRecovery().empty())
+    {
+        RefuseEntry(std::format("The open of '{}' waits for an answer in the \"{}\" dialog. "
+                                "Choose Restore or Discard in the dialog, then enter Play Mode.",
+                                PathToUtf8(m_SceneEditor->GetOpenHeldForRecovery()), kSceneRecoveryPromptTitle));
+        return;
+    }
+
+    // The answer can replace the world. In Play, Stop would then put the outgoing world back under the other name.
+    if (m_SceneEditor && m_SceneEditor->IsSceneChangeAwaitingAnswer())
+    {
+        RefuseEntry("A scene change waits for an answer in the dialog on the screen. "
+                    "Answer the dialog, then enter Play Mode.");
         return;
     }
 
@@ -271,9 +334,11 @@ void PlayModeManager::EnterPlayMode()
     if (m_EntryGate.Hold([this]() { EnterPlayMode(); }))
         return;
 
+    m_StageLog.Begin("Play start", GetFrameCountOfApplication());
     if (m_UndoRedo)
         m_UndoRedo->CommitPendingEdit();
     SetState(PlayModeState::EnteringPlay);
+    m_StageLog.EndStage("entry callbacks");
 
     // Isolate undo history for play mode.
     if (m_UndoRedo)
@@ -283,6 +348,7 @@ void PlayModeManager::EnterPlayMode()
         // Start with a clean play-mode history (DetachHistory already cleared stacks).
         m_UndoStash->playHistory = {};
     }
+    m_StageLog.EndStage("undo history");
 
     // Snapshot brush-authored terrain zone payloads: edits made during Play
     // restore on Play-exit by default (edit-pipeline design §7/§10), matching
@@ -295,12 +361,13 @@ void PlayModeManager::EnterPlayMode()
     // does not carry them; the exit restore puts them back as they were.
     if (auto* markups = MarkupECS::MarkupService::TryGet(); markups && m_World)
         m_EnteredMarkupNotes = std::make_unique<MarkupECS::MarkupWorldNotes>(markups->CaptureWorld(*m_World));
+    m_StageLog.EndStage("zone and note copies");
 
     // V1 world isolation: same world snapshot/restore.
     m_EnteredSnapshot = CaptureSnapshot();
-    if (!m_EnteredSnapshot.has_value() || m_EnteredSnapshot->World.empty())
+    if (!m_EnteredSnapshot.has_value() || m_EnteredSnapshot->World.Bytes.empty())
     {
-        Logger::Log::Warning("PlayMode: failed to capture world snapshot; staying in Edit");
+        RefuseEntry("The editor could not record the world that Stop restores. Reopen the scene, then enter Play Mode.");
         m_EnteredSnapshot.reset();
         m_EnteredMarkupNotes.reset();
         // Restore undo history if we detached it.
@@ -310,8 +377,14 @@ void PlayModeManager::EnterPlayMode()
             m_UndoStash.reset();
         }
         SetState(PlayModeState::Edit);
+        m_StageLog.Cancel();
         return;
     }
+    m_StageLog.EndStage("world snapshot");
+
+    // TerrainService holds the sculpt of a planet, as it holds the zones. A refused start above keeps no copy.
+    if (auto* terrain = TerrainECS::TerrainService::TryGet())
+        terrain->SnapshotPlanetSculptForPlay();
 
     // Record which entities exist before play so the hierarchy can distinguish runtime-created ones.
     {
@@ -322,11 +395,13 @@ void PlayModeManager::EnterPlayMode()
         for (const auto& e : alive)
             m_PrePlayEntities.insert(e);
     }
+    m_StageLog.EndStage("entity set");
 
     const ECS::SimulationClock& clock = m_World->GetSimulationClock();
     m_EnteredClockSettings = {.FixedDeltaSeconds = clock.GetFixedDeltaSeconds(),
                               .MaxStepsPerFrame = clock.GetMaxStepsPerFrame(),
-                              .TimeScale = clock.GetTimeScale()};
+                              .TimeScale = clock.GetTimeScale(),
+                              .DriftDilation = clock.GetDriftDilation()};
 
     // Hot-reload is allowed during play mode: the assembly swap executes on the
     // main thread between frames, and PlayModeDriver detects the domain change
@@ -339,21 +414,28 @@ void PlayModeManager::EnterPlayMode()
     SetPlayOnlySystemsRun(true);
     // A Stop from the pause leaves the systems that the pause stopped turned off.
     SetPauseStoppedSystemsEnabled(true);
+    m_StageLog.EndStage("previews and system switches");
 
     ApplyAnimatorOnEnterPlayMode(*m_World);
+    m_StageLog.EndStage("animators");
 
     // Defer native-script rebuilds while playing: an edit during play queues until Stop instead
-    // of reloading mid-frame, which would ClearUserSystems + re-register without firing
-    // OnDestroy/OnStart (stranding the lifecycle). Flushed in ExitPlayMode.
+    // of reloading mid-play, which would end the module's systems until the next Play. Flushed in
+    // ExitPlayMode.
     if (auto* nativeScripts = EngineCore::GetInstance().GetNativeScriptManager())
         nativeScripts->SetHotReloadDeferred(true);
 
+    // A field that was set after the scene was opened names a prefab that the open did not load. A system can spawn it
+    // from its OnStart.
+    Scene::LoadNamedPrefabs(*m_World);
+    m_StageLog.EndStage("named prefabs");
     // The play session is the scene as it was at Play: a prefab file change reaches the scene at Stop.
     Scene::SetPrefabPropagationDeferred(*m_World, true);
 
-    // User C++ systems begin: OnStart on every registered system. They tick only during play,
+    // User C++ systems begin: a new object of each registered system, then OnStart. They tick only during play,
     // after the snapshot — so any entities OnStart spawns are cleaned up by the exit restore.
     GameEngine::NativeScripting::StartUserSystems(*m_World);
+    m_StageLog.EndStage("user systems");
 
     // Managed play-mode enter hook (native binds cached function pointers). A
     // failed resolve must NOT latch for the whole session: on a fresh-cache cold
@@ -383,11 +465,14 @@ void PlayModeManager::EnterPlayMode()
             Logger::Log::Warning("PlayMode: managed OnEnter returned rc={}", rc);
         }
     }
+    m_StageLog.EndStage("script enter");
 
     // The game's start hooks, native and managed, can make entities: the panels read the world again.
     NotifyWorldStructure(m_Notifications, m_World, EditorChangeNotifications::StructureChange::PlayBegan);
+    m_StageLog.EndStage("panel notice");
 
     SetState(PlayModeState::Play);
+    m_StageLog.EndStage("play callbacks");
 }
 
 void PlayModeManager::ExitPlayMode()
@@ -400,10 +485,14 @@ void PlayModeManager::ExitPlayMode()
     if (m_State == PlayModeState::ChangeReview)
         return;
 
-    if (m_UndoRedo)
-        m_UndoRedo->CommitPendingEdit();
+    m_StageLog.Begin("Stop", GetFrameCountOfApplication());
+    // The history of Play comes out before anything is put back: it ends a brush stroke that is still held, and the
+    // step of that stroke needs the terrain that the stroke changed.
+    if (m_UndoRedo && m_UndoStash)
+        m_UndoStash->playHistory = m_UndoRedo->DetachHistory();
     m_ExitRequested = false;
     SetState(PlayModeState::ExitingPlay);
+    m_StageLog.EndStage("exit callbacks");
 
     // Best-effort managed play-mode exit hook (called before tearing down runtime systems).
     EnsureManagedPlayModeBindings();
@@ -418,26 +507,31 @@ void PlayModeManager::ExitPlayMode()
             Logger::Log::Warning("PlayMode: managed OnExit returned rc={}", rc);
         }
     }
+    m_StageLog.EndStage("script exit");
 
     // Player settings and presets a game changed in Play do not stay in the editing session.
     auto& playerSettings = EngineCore::GetInstance().GetPlayerSettings();
     Settings::PlayerSettingsHost::RestoreShippedValues(playerSettings);
     playerSettings.Apply();
+    m_StageLog.EndStage("player settings");
 
     // Revert any terrain zone payloads edited during Play (design §7/§10).
     if (auto* terrain = TerrainECS::TerrainService::TryGet())
         terrain->RestoreZonePayloadsFromPlaySnapshot();
+    m_StageLog.EndStage("terrain zones");
 
     // User C++ systems end: OnDestroy on each (before the snapshot restore, so a system can tear
     // down resources it created while the play world is still live).
     if (m_World)
         GameEngine::NativeScripting::StopUserSystems(*m_World);
+    m_StageLog.EndStage("user systems");
 
     // The game's code ran for the last time above, so the clock settings that the game set end here.
     RestoreSimulationClock();
 
     // The play session's scene loads end with it, before the restore: none goes on in edit mode.
-    // After the user systems' OnDestroy: a system that ends its load subscriptions there gets no Cancelled call.
+    // After the user systems end: a load subscription that a system holds in a member, or ends in OnDestroy, gets no
+    // Cancelled call.
     EngineCore::GetInstance().GetSceneLoader().CancelAll();
 
     // Drop the play HUD subtrees (and bump the gameplay session). The next
@@ -446,6 +540,7 @@ void PlayModeManager::ExitPlayMode()
 
     // The Play-only systems stop first; the other systems, rendering among them, go on.
     SetPlayOnlySystemsRun(false);
+    m_StageLog.EndStage("scene loads and game UI");
 
     // Hard-reset the singleton physics world when leaving play.
     // Otherwise, PhysicsECS can retain bodies/contacts across sessions even after the ECS snapshot is restored,
@@ -460,23 +555,33 @@ void PlayModeManager::ExitPlayMode()
     // TerrainPhysicsSystem teardown sweep, so their slots would otherwise leak across Play sessions.
     if (auto* terrain = TerrainECS::TerrainService::TryGet())
         terrain->ReleaseAllPagePhysicsHandles();
+    m_StageLog.EndStage("physics");
 
     if (auto* audio = EngineCore::GetInstance().GetAudioSystem())
     {
         audio->StopAllVoices();
+        audio->SetScriptMuted(false);
     }
+    m_StageLog.EndStage("audio");
 
     if (m_EnteredSnapshot.has_value())
     {
-        (void)ApplySnapshot(*m_EnteredSnapshot);
+        if (ApplySnapshot(*m_EnteredSnapshot) && m_World)
+            m_StageLog.AddStage("clear", m_World->GetLatestRestoreClearNs());
+        m_StageLog.EndStage("restore");
         if (m_World)
             ResetTransientRenderState(*m_World);
+        m_StageLog.EndStage("render state");
         if (auto* markups = MarkupECS::MarkupService::TryGet(); markups && m_World && m_EnteredMarkupNotes)
             markups->RestoreWorld(*m_World, std::move(*m_EnteredMarkupNotes));
+        // After the world restore: the sculpts belong to the planets of the restored world.
+        if (auto* terrain = TerrainECS::TerrainService::TryGet())
+            terrain->RestorePlanetSculptFromPlaySnapshot();
     }
     m_EnteredSnapshot.reset();
     m_EnteredMarkupNotes.reset();
     m_PrePlayEntities.clear();
+    m_StageLog.EndStage("notes and freed copies");
 
     // The restored scene takes every prefab file change made during Play.
     if (m_World)
@@ -490,15 +595,16 @@ void PlayModeManager::ExitPlayMode()
         nativeScripts->SetHotReloadDeferred(false);
         nativeScripts->TriggerDeferredHotReloadIfPending();
     }
+    m_StageLog.EndStage("prefabs and native scripts");
 
     // The restore put the scene's entities in the place of Play's: the panels read the world again.
     if (m_World)
         NotifyWorldStructure(m_Notifications, m_World, EditorChangeNotifications::StructureChange::PlayEnded);
+    m_StageLog.EndStage("panel notice");
 
-    // Capture play-mode undo stack for future change review, then restore edit-mode history.
+    // Restore the edit-mode history. The change review shows the history of Play.
     if (m_UndoRedo && m_UndoStash)
     {
-        m_UndoStash->playHistory = m_UndoRedo->DetachHistory();
         m_UndoRedo->AttachHistory(std::move(m_UndoStash->editHistory));
 
         // Convert play undo history into pending changes (in chronological order). A selection step changes no
@@ -520,6 +626,7 @@ void PlayModeManager::ExitPlayMode()
         // Discard redo stack and release stash storage (we moved commands out).
         m_UndoStash.reset();
     }
+    m_StageLog.EndStage("undo history");
 
     if (!m_PendingChanges.empty())
     {
@@ -532,6 +639,7 @@ void PlayModeManager::ExitPlayMode()
 
     // Reset cached pointers after play mode ends; next entry will re-resolve.
     InvalidateManagedPlayModeBindings();
+    m_StageLog.EndStage("end callbacks");
 }
 
 bool PlayModeManager::HasPendingChanges() const
@@ -587,6 +695,14 @@ void PlayModeManager::DiscardPendingChanges()
     m_PendingChanges.clear();
     if (m_State == PlayModeState::ChangeReview)
         SetState(PlayModeState::Edit);
+}
+
+std::vector<std::string> PlayModeManager::ExitPlayModeWithoutReview()
+{
+    ExitPlayMode();
+    std::vector<std::string> dropped = GetPendingChangeNames();
+    DiscardPendingChanges();
+    return dropped;
 }
 
 void PlayModeManager::RequestExitPlayMode()
@@ -653,6 +769,7 @@ void PlayModeManager::RestoreSimulationClock()
     clock.SetFixedDeltaSeconds(m_EnteredClockSettings.FixedDeltaSeconds);
     clock.SetMaxStepsPerFrame(m_EnteredClockSettings.MaxStepsPerFrame);
     clock.SetTimeScale(m_EnteredClockSettings.TimeScale);
+    clock.SetDriftDilation(m_EnteredClockSettings.DriftDilation);
     // No pause exists before Play (the editor's Pause exists only in play mode, and no game code ran),
     // so there is none to put back.
     clock.Resume(ECS::SimulationClock::PauseSource::Game);
@@ -674,14 +791,14 @@ PlayModeManager::Snapshot PlayModeManager::CaptureSnapshot() const
     {
         // Prefer editor document snapshot (keeps doc manager state consistent).
         Snapshot snap = m_SceneEditor->CaptureWorldSnapshot();
-        if (!snap.World.empty())
+        if (!snap.World.Bytes.empty())
             return snap;
     }
 
     if (!m_World)
         return {};
     // No scene document: no mark of changes outside the history to carry.
-    return {.World = m_World->SerializeWorld()};
+    return {.World = Scene::CaptureWorldSnapshot(*m_World)};
 }
 
 bool PlayModeManager::ApplySnapshot(const Snapshot& snapshot) const
@@ -694,8 +811,7 @@ bool PlayModeManager::ApplySnapshot(const Snapshot& snapshot) const
 
     if (!m_World)
         return false;
-    m_World->DeserializeWorld(snapshot.World);
-    m_World->ProcessCommands();
+    Scene::RestoreWorldSnapshot(*m_World, snapshot.World);
     return true;
 }
 

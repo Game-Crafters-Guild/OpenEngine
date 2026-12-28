@@ -17,5 +17,5 @@ void main()
     vec2 screenUV = gl_FragCoord.xy * ge_screenSize.zw;
     float waterEye = texelFetch(uWaterEye, ivec2(gl_FragCoord.xy), 0).r;
     float gap = GE_EyeDepthFromRaw(texelFetch(ge_sceneDepth, texel, 0).r, screenUV) - waterEye;
-    outResult = vec4(WaterIntersectionGapDerivatives(gap, waterEye, texel, screenUV), gap, 0.0);
+    outResult = vec4(WaterIntersectionGapDerivatives(gap, waterEye, texel, screenUV, true), gap, 0.0);
 }

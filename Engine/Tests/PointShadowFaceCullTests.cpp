@@ -269,8 +269,8 @@ TEST(PointShadowFaceCull, BoundarySweepNeverPopsACulledFace)
 // HONEST SCOPE: this DOCUMENTS the invariant; it does NOT by itself falsify a
 // rebase regression. This config's faces clear the keep-bias margin by more than
 // the residual error, and MakeCameraCull's own corner extraction carries ~metre
-// error at this magnitude, so reverting the rebase still passes here (the reviewer
-// confirmed this). The rebase's real payoff is precision for SMALL-range lights,
+// error at this magnitude, so reverting the rebase still passes
+// here. The rebase's real payoff is precision for SMALL-range lights,
 // where RebasePlane's DOUBLE-accumulated w keeps the sub-metre keep-bias margin
 // meaningful; a test that falsifies THAT would need a hand-built double-precision
 // reference frustum (no MakeCameraCull extraction error) — deferred as out of

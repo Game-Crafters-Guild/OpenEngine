@@ -18,11 +18,13 @@
 #include <cstring>
 #include <future>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <typeinfo>
+#include <utility>
 #include <vector>
 
 namespace GameEngine::Audio
@@ -50,12 +52,14 @@ AudioOutput ResolveAudioOutput(AudioOutput configured, const char* environmentVa
     return configured;
 }
 
+// The mixer's model for an engine model. miniaudio's own None model skips the whole spatializer
+// (the pan, the doppler and the voice volume), so None is a linear curve that ApplyFalloff gives
+// a rolloff of 0: a gain of 1 at every distance.
 ma_attenuation_model ToMiniaudioModel(AudioAttenuationModel model)
 {
     switch (model)
     {
     case AudioAttenuationModel::None:
-        return ma_attenuation_model_none;
     case AudioAttenuationModel::Linear:
         return ma_attenuation_model_linear;
     case AudioAttenuationModel::Exponential:
@@ -66,27 +70,13 @@ ma_attenuation_model ToMiniaudioModel(AudioAttenuationModel model)
     return ma_attenuation_model_inverse;
 }
 
-AudioAttenuationModel FromMiniaudioModel(ma_attenuation_model model)
-{
-    switch (model)
-    {
-    case ma_attenuation_model_none:
-        return AudioAttenuationModel::None;
-    case ma_attenuation_model_linear:
-        return AudioAttenuationModel::Linear;
-    case ma_attenuation_model_exponential:
-        return AudioAttenuationModel::Exponential;
-    case ma_attenuation_model_inverse:
-        break;
-    }
-    return AudioAttenuationModel::Inverse;
-}
-
 // The sanitizing rules documented on AudioFalloff.
 AudioFalloff SanitizeFalloff(const AudioFalloff& falloff)
 {
     const AudioFalloff defaults{};
     AudioFalloff out = falloff;
+    if (out.model > AudioAttenuationModel::Exponential)
+        out.model = defaults.model;
     out.maxDistance = std::isnan(falloff.maxDistance)
                           ? defaults.maxDistance
                           : std::min(falloff.maxDistance, std::numeric_limits<float>::max());
@@ -101,7 +91,7 @@ void ApplyFalloff(ma_sound& sound, const AudioFalloff& falloff)
     ma_sound_set_attenuation_model(&sound, ToMiniaudioModel(f.model));
     ma_sound_set_min_distance(&sound, f.minDistance);
     ma_sound_set_max_distance(&sound, f.maxDistance);
-    ma_sound_set_rolloff(&sound, f.rolloff);
+    ma_sound_set_rolloff(&sound, f.model == AudioAttenuationModel::None ? 0.0f : f.rolloff);
 }
 
 // A non-finite volume, pitch or pan makes every sample of the mix non-finite, not only the
@@ -126,18 +116,35 @@ bool IsUsableMinDistance(float minDistance, std::uint32_t voiceIndex)
     return false;
 }
 
-// PlayOptions as a voice keeps them: a non-finite volume, pitch or pan, or (on a spatialized
-// voice) an unusable falloff minimum distance, takes its default.
+// 0.0f comes first so -0.0f becomes +0.0f (std::max returns its first argument when equal).
+float ClampVoiceVolume(float volume)
+{
+    return std::max(0.0f, volume);
+}
+
+bool IsUsablePitch(float pitch, std::uint32_t voiceIndex)
+{
+    return IsFiniteVoiceValue(pitch, "pitch", voiceIndex) && pitch > 0.0f;
+}
+
+float ClampVoicePan(float pan)
+{
+    return std::clamp(pan, -1.0f, 1.0f);
+}
+
+// PlayOptions as a voice keeps them: each value takes its setter's rule, and a non-finite value takes its default.
 PlayOptions SanitizePlayOptions(const PlayOptions& opts, bool spatialized, std::uint32_t voiceIndex)
 {
     const PlayOptions defaults{};
     PlayOptions out = opts;
-    if (!IsFiniteVoiceValue(opts.volume, "volume", voiceIndex))
-        out.volume = defaults.volume;
-    if (!IsFiniteVoiceValue(opts.pitch, "pitch", voiceIndex))
+    out.volume = IsFiniteVoiceValue(opts.volume, "volume", voiceIndex)
+                     ? ClampVoiceVolume(opts.volume)
+                     : defaults.volume;
+    if (!IsUsablePitch(opts.pitch, voiceIndex))
         out.pitch = defaults.pitch;
-    if (!IsFiniteVoiceValue(opts.pan, "pan", voiceIndex))
-        out.pan = defaults.pan;
+    out.pan = (spatialized || !IsFiniteVoiceValue(opts.pan, "pan", voiceIndex))
+                  ? defaults.pan
+                  : ClampVoicePan(opts.pan);
     if (spatialized && !IsUsableMinDistance(opts.falloff.minDistance, voiceIndex))
         out.falloff.minDistance = defaults.falloff.minDistance;
     return out;
@@ -160,8 +167,15 @@ struct AudioSystem::Impl
         std::uint32_t version = 1;
         bool alive = false;
         GUID guid{};
+        std::string name; // the asset's name; empty until the clip's data is filled
         ClipState state = ClipState::Empty;
         std::string error;
+        // Rises each time the data is filled and on each change into Failed (GetClipLoadStatus).
+        std::uint32_t loadCount = 0;
+        // Set when a looping voice of the clip ended because the clip gave no frames; cleared on a fill.
+        bool gaveNoFrames = false;
+        // The asset whose data did not fill the clip, after its one warning. The retry poll skips it.
+        std::weak_ptr<Asset> unfillableAsset;
 
         // Async load (GUID path)
         std::optional<AssetFuture> future;
@@ -177,11 +191,36 @@ struct AudioSystem::Impl
         std::vector<std::uint8_t> encodedBytes;
     };
 
+    // Sets the clip Failed. The load count rises only on the change into Failed: a retry that fails
+    // again leaves the count as it was.
+    static void MarkFailed(ClipSlot& c, std::string error)
+    {
+        if (c.state != ClipState::Failed)
+            ++c.loadCount;
+        c.state = ClipState::Failed;
+        c.error = std::move(error);
+    }
+
+    // Counts a fill of the clip's data: a voice of it can be tried again.
+    static void MarkFilled(ClipSlot& c)
+    {
+        ++c.loadCount;
+        c.gaveNoFrames = false;
+        c.unfillableAsset.reset();
+    }
+
+    // True when `asset` is the asset object that did not fill the clip.
+    static bool IsUnfillableAsset(const ClipSlot& c, const SharedPtr<Asset>& asset)
+    {
+        return !c.unfillableAsset.owner_before(asset) && !asset.owner_before(c.unfillableAsset);
+    }
+
     static bool FillFromAudioAsset(const AudioAsset& a, ClipSlot& c)
     {
         c.error.clear();
         c.pcmF32.clear();
         c.encodedBytes.clear();
+        c.name = a.GetName();
 
         c.channels = static_cast<ma_uint32>(static_cast<int>(a.GetChannels()));
         c.sampleRate = static_cast<ma_uint32>(a.GetSampleRate());
@@ -197,6 +236,7 @@ struct AudioSystem::Impl
             c.pcmFormat = ma_format_f32;
             c.frameCount = frames;
             c.state = AudioSystem::Impl::ClipState::ReadyPcm;
+            MarkFilled(c);
             return true;
         }
 
@@ -208,13 +248,13 @@ struct AudioSystem::Impl
             c.pcmFormat = ma_format_unknown;
             c.frameCount = 0;
             c.state = AudioSystem::Impl::ClipState::ReadyEncoded;
+            MarkFilled(c);
             return true;
         }
 
         c.pcmFormat = ma_format_unknown;
         c.frameCount = 0;
-        c.state = AudioSystem::Impl::ClipState::Failed;
-        c.error = "AudioAsset has no playable PCM or encoded data";
+        MarkFailed(c, "AudioAsset has no playable PCM or encoded data");
         return false;
     }
 
@@ -290,6 +330,38 @@ struct AudioSystem::Impl
         return oldest;
     }
 
+    // The live clip slot a handle names, or nullptr for an invalid or stale handle.
+    ClipSlot* FindClip(AudioClipHandle clip)
+    {
+        if (!clip.IsValid() || clip.Index() >= clips.size())
+            return nullptr;
+        ClipSlot& slot = clips[clip.Index()];
+        return (slot.alive && slot.version == clip.Version()) ? &slot : nullptr;
+    }
+
+    const ClipSlot* FindClip(AudioClipHandle clip) const
+    {
+        return const_cast<Impl*>(this)->FindClip(clip);
+    }
+
+    // The name that a log line gives a clip: its asset's name, or its GUID before its data is filled.
+    std::string ClipLabel(AudioClipHandle clip) const
+    {
+        if (!clip.IsValid() || clip.Index() >= clips.size())
+            return "<none>";
+        const ClipSlot& slot = clips[clip.Index()];
+        return slot.name.empty() ? slot.guid.ToString() : slot.name;
+    }
+
+    // The one warning for voices that a destroy or a failed reload of their clip stopped.
+    void WarnVoicesStoppedForFailedClip(AudioClipHandle clip) const
+    {
+        const ClipSlot* slot = FindClip(clip);
+        Logger::Log::Warning("Audio: clip '{}' can no longer play ({}); its voices stopped. A looping AudioEmitter "
+                             "on it starts again when the clip loads.",
+                             ClipLabel(clip), slot ? slot->error : std::string("unknown"));
+    }
+
     // Matches the MA_SOUND_FLAG_NO_SPATIALIZATION choice made when the sound starts.
     static bool IsSpatialized(const VoiceSlot& v) { return v.is3D || v.opts.spatialized; }
 
@@ -354,7 +426,7 @@ bool AudioSystem::Initialize(const AudioSystemConfig& config)
     }
 
     m_Initialized = true;
-    m_Backend->SetOutputMuted(m_MasterMuted);
+    ApplyOutputMute();
     if (m_Impl)
     {
         m_Impl->clips.reserve(256);
@@ -496,7 +568,7 @@ void AudioSystem::Update(float dt)
             if (slotIndex >= m_Impl->clips.size())
                 continue;
 
-            StopVoicesForClip(clip);
+            const bool stoppedVoices = StopVoicesForClip(clip);
 
             auto& c = m_Impl->clips[slotIndex];
             c.future.reset();
@@ -506,8 +578,10 @@ void AudioSystem::Update(float dt)
             c.channels = 0;
             c.sampleRate = 0;
             c.frameCount = 0;
-            c.state = Impl::ClipState::Failed;
-            c.error = "Audio asset destroyed";
+            c.unfillableAsset.reset();
+            Impl::MarkFailed(c, "Audio asset destroyed");
+            if (stoppedVoices)
+                m_Impl->WarnVoicesStoppedForFailedClip(clip);
         }
 
         for (const GUID& g : reloads)
@@ -521,10 +595,11 @@ void AudioSystem::Update(float dt)
             if (slotIndex >= m_Impl->clips.size())
                 continue;
 
-            StopVoicesForClip(clip);
+            const bool stoppedVoices = StopVoicesForClip(clip);
 
             auto& c = m_Impl->clips[slotIndex];
             c.future.reset();
+            c.unfillableAsset.reset();
 
             SharedPtr<Asset> base = m_Assets ? m_Assets->GetAsset(g) : nullptr;
             auto* a = base ? dynamic_cast<AudioAsset*>(base.get()) : nullptr;
@@ -536,12 +611,18 @@ void AudioSystem::Update(float dt)
                 c.channels = 0;
                 c.sampleRate = 0;
                 c.frameCount = 0;
-                c.state = Impl::ClipState::Failed;
-                c.error = "Reloaded audio asset not available/loaded";
+                Impl::MarkFailed(c, "Reloaded audio asset not available/loaded");
+                if (stoppedVoices)
+                    m_Impl->WarnVoicesStoppedForFailedClip(clip);
                 continue;
             }
 
-            (void)Impl::FillFromAudioAsset(*a, c);
+            // With no voice stopped, the retry poll gives the reload's one warning.
+            if (!Impl::FillFromAudioAsset(*a, c) && stoppedVoices)
+            {
+                c.unfillableAsset = base;
+                m_Impl->WarnVoicesStoppedForFailedClip(clip);
+            }
         }
     }
 
@@ -584,8 +665,7 @@ void AudioSystem::Update(float dt)
             
             if (!a || !a->IsLoaded())
             {
-                c.state = Impl::ClipState::Failed;
-                c.error = "Asset load failed or asset is not AudioAsset";
+                Impl::MarkFailed(c, "Asset load failed or asset is not AudioAsset");
                 Logger::Log::Warning("Audio: Async load failed for GUID={}, a={}, loaded={}", 
                     c.guid.ToString(), (a != nullptr), (a ? a->IsLoaded() : false));
                 continue;
@@ -593,7 +673,8 @@ void AudioSystem::Update(float dt)
 
             if (!Impl::FillFromAudioAsset(*a, c))
             {
-                Logger::Log::Warning("Audio: FillFromAudioAsset failed for async-loaded asset GUID={}, error='{}'", 
+                c.unfillableAsset = a;
+                Logger::Log::Warning("Audio: FillFromAudioAsset failed for async-loaded asset GUID={}, error='{}'",
                     c.guid.ToString(), c.error);
             }
             continue;
@@ -622,7 +703,7 @@ void AudioSystem::Update(float dt)
                     }
                 }
                 
-                if (a && a->IsLoaded())
+                if (a && a->IsLoaded() && !Impl::IsUnfillableAsset(c, existing))
                 {
                     Logger::Log::Debug("Audio: Retrying failed clip - asset is now loaded (GUID={})", c.guid.ToString());
                     c.error.clear();
@@ -632,7 +713,8 @@ void AudioSystem::Update(float dt)
                     }
                     else
                     {
-                        Logger::Log::Warning("Audio: Retry FillFromAudioAsset still failed for GUID={}, error='{}'", 
+                        c.unfillableAsset = existing;
+                        Logger::Log::Warning("Audio: Retry FillFromAudioAsset still failed for GUID={}, error='{}'",
                             c.guid.ToString(), c.error);
                     }
                 }
@@ -732,10 +814,17 @@ void AudioSystem::Update(float dt)
                                  ? reinterpret_cast<ma_data_source*>(&v.bufferRef)
                                  : reinterpret_cast<ma_data_source*>(&v.decoder);
 
-        const ma_result sr = ma_sound_init_from_data_source(eng, ds, flags, group, &v.sound);
+        ma_sound_config soundConfig = ma_sound_config_init_2(eng);
+        soundConfig.pDataSource = ds;
+        soundConfig.flags = flags;
+        soundConfig.pInitialAttachment = group;
+        // A volume change ramps over the time in which the spatializer ramps a distance or pan change
+        // (8 ms), so a fade of one SetVolume each frame has no steps. The start volume is not ramped.
+        soundConfig.volumeSmoothTimeInPCMFrames = eng->gainSmoothTimeInFrames;
+        const ma_result sr = ma_sound_init_ex(eng, &soundConfig, &v.sound);
         if (sr != MA_SUCCESS)
         {
-            Logger::Log::Warning("Audio: ma_sound_init_from_data_source failed (ma_result={} '{}')", (int)sr, ma_result_description(sr));
+            Logger::Log::Warning("Audio: ma_sound_init_ex failed (ma_result={} '{}')", (int)sr, ma_result_description(sr));
             Stop(vh);
             continue;
         }
@@ -782,21 +871,28 @@ void AudioSystem::Update(float dt)
         else
         {
             Logger::Log::Debug("Audio: Sound started successfully (clip={}, volume={:.2f}, loop={})", v.clip.Index(), v.opts.volume, v.opts.loop);
-            m_Backend->PeakBusMeter(v.opts.bus, v.opts.volume);
         }
         v.state = Impl::VoiceState::Playing;
         v.startSeq = m_Impl->nextVoiceStartSeq++;
     }
 
-    // 3) Reap finished voices (non-looping).
+    // 3) Reap finished voices. miniaudio stops a looping voice at its end only when its clip gives
+    // no frames to loop (two empty reads in a row); such a voice is reaped with a warning.
     for (std::uint32_t slot = 0; slot < m_Impl->voices.size(); ++slot)
     {
         auto& v = m_Impl->voices[slot];
         if (!v.alive || v.state != Impl::VoiceState::Playing || !v.soundInit || v.paused)
             continue;
 
-        if (!v.opts.loop && ma_sound_at_end(&v.sound))
+        if (ma_sound_at_end(&v.sound))
         {
+            if (v.opts.loop)
+            {
+                Logger::Log::Warning("Audio: a looping voice of clip '{}' ended: the clip gave no frames to loop",
+                                     m_Impl->ClipLabel(v.clip));
+                if (Impl::ClipSlot* clip = m_Impl->FindClip(v.clip))
+                    clip->gaveNoFrames = true;
+            }
             ma_sound_stop(&v.sound);
             ma_sound_uninit(&v.sound);
             v.soundInit = false;
@@ -857,8 +953,7 @@ AudioClipHandle AudioSystem::ResolveClip(const GUID& guid)
     // If already loaded, populate immediately; otherwise kick async load.
     if (!m_Assets)
     {
-        slot.state = Impl::ClipState::Failed;
-        slot.error = "No AssetManager";
+        Impl::MarkFailed(slot, "No AssetManager");
         return handle;
     }
 
@@ -897,8 +992,7 @@ AudioClipHandle AudioSystem::ResolveClip(const GUID& guid)
                 }
                 else
                 {
-                    slot.state = Impl::ClipState::Failed;
-                    slot.error = "Asset is not an AudioAsset";
+                    Impl::MarkFailed(slot, "Asset is not an AudioAsset");
                     const auto* existingAsset = existing.get();
                     Logger::Log::Warning("Audio: ResolveClip - Asset with GUID={} is not an AudioAsset (type={}, name={}, actual type={})", 
                         guid.ToString(), 
@@ -920,7 +1014,8 @@ AudioClipHandle AudioSystem::ResolveClip(const GUID& guid)
                 
             if (!Impl::FillFromAudioAsset(*a, slot))
             {
-                Logger::Log::Warning("Audio: ResolveClip - FillFromAudioAsset failed for GUID={}, error='{}'", 
+                slot.unfillableAsset = a;
+                Logger::Log::Warning("Audio: ResolveClip - FillFromAudioAsset failed for GUID={}, error='{}'",
                     guid.ToString(), slot.error);
             }
             else
@@ -966,6 +1061,18 @@ AudioClipHandle AudioSystem::ResolveClip(const GameEngine::AudioAsset& asset)
     }
 
     return h;
+}
+
+AudioClipLoadStatus AudioSystem::GetClipLoadStatus(AudioClipHandle clip) const
+{
+    const Impl::ClipSlot* slot = m_Impl ? m_Impl->FindClip(clip) : nullptr;
+    if (!slot)
+        return AudioClipLoadStatus{};
+    AudioClipLoadStatus status{};
+    status.LoadCount = slot->loadCount;
+    const bool filled = slot->state == Impl::ClipState::ReadyPcm || slot->state == Impl::ClipState::ReadyEncoded;
+    status.CanPlay = filled && !slot->gaveNoFrames;
+    return status;
 }
 
 AudioEmitterHandle AudioSystem::Play2D(const GUID& guid, const PlayOptions& opts)
@@ -1020,7 +1127,10 @@ AudioEmitterHandle AudioSystem::Play2D(AudioClipHandle clip, const PlayOptions& 
 
     const std::optional<std::uint32_t> slotIndex = TakeVoiceSlot();
     if (!slotIndex)
+    {
+        Logger::Log::Warning("Audio: Play2D failed - no voice slot (the voice limit is {})", m_Config.maxVoices);
         return AudioEmitterHandle{};
+    }
 
     auto& v = m_Impl->voices[*slotIndex];
     v.alive = true;
@@ -1061,7 +1171,11 @@ std::optional<std::uint32_t> AudioSystem::TakeVoiceSlot()
             victim = m_Impl->FindOldestVoice(/*allowLooping*/ true);
         if (!victim)
             return std::nullopt;
-        Stop(AudioEmitterHandle(*victim, m_Impl->voices[*victim].version));
+        const Impl::VoiceSlot& stolen = m_Impl->voices[*victim];
+        Logger::Log::Warning("Audio: the voice limit ({}) is reached; stopped the oldest {}voice (clip '{}') to start a "
+                             "new one. Stop voices that are not heard to keep the others.",
+                             m_Config.maxVoices, stolen.opts.loop ? "looping " : "", m_Impl->ClipLabel(stolen.clip));
+        Stop(AudioEmitterHandle(*victim, stolen.version));
         if (m_Impl->freeVoices.empty())
             return std::nullopt;
     }
@@ -1071,17 +1185,20 @@ std::optional<std::uint32_t> AudioSystem::TakeVoiceSlot()
     return slotIndex;
 }
 
-void AudioSystem::StopVoicesForClip(AudioClipHandle clip)
+bool AudioSystem::StopVoicesForClip(AudioClipHandle clip)
 {
     if (!clip.IsValid())
-        return;
+        return false;
+    bool stoppedAny = false;
     for (std::uint32_t slot = 0; slot < m_Impl->voices.size(); ++slot)
     {
         const Impl::VoiceSlot& voice = m_Impl->voices[slot];
         if (!voice.alive || voice.clip != clip)
             continue;
         Stop(AudioEmitterHandle(slot, voice.version));
+        stoppedAny = true;
     }
+    return stoppedAny;
 }
 
 AudioEmitterHandle AudioSystem::Play3D(const GameEngine::AudioAsset& asset,
@@ -1100,7 +1217,10 @@ AudioEmitterHandle AudioSystem::Play3D(const GUID& guid,
                                        const PlayOptions& opts)
 {
     if (!m_Initialized || !m_Backend || !m_Impl)
+    {
+        Logger::Log::Warning("Audio: Play3D failed - AudioSystem not initialized");
         return AudioEmitterHandle{};
+    }
     return Play3D(ResolveClip(guid), world, position, velocity, opts);
 }
 
@@ -1111,13 +1231,22 @@ AudioEmitterHandle AudioSystem::Play3D(AudioClipHandle clip,
                                        const PlayOptions& opts)
 {
     if (!m_Initialized || !m_Backend || !m_Impl)
+    {
+        Logger::Log::Warning("Audio: Play3D failed - AudioSystem not initialized");
         return AudioEmitterHandle{};
+    }
     if (!clip.IsValid())
+    {
+        Logger::Log::Warning("Audio: Play3D failed - invalid clip handle");
         return AudioEmitterHandle{};
+    }
 
     const std::optional<std::uint32_t> slotIndex = TakeVoiceSlot();
     if (!slotIndex)
+    {
+        Logger::Log::Warning("Audio: Play3D failed - no voice slot (the voice limit is {})", m_Config.maxVoices);
         return AudioEmitterHandle{};
+    }
 
     auto& v = m_Impl->voices[*slotIndex];
     v.alive = true;
@@ -1291,7 +1420,7 @@ void AudioSystem::SetVolume(AudioEmitterHandle emitter, float linearVolume)
     Impl::VoiceSlot* v = m_Impl ? m_Impl->FindVoice(emitter) : nullptr;
     if (!v || !IsFiniteVoiceValue(linearVolume, "volume", emitter.Index()))
         return;
-    v->opts.volume = std::max(linearVolume, 0.0f);
+    v->opts.volume = ClampVoiceVolume(linearVolume);
     if (v->soundInit)
         ma_sound_set_volume(&v->sound, v->opts.volume);
 }
@@ -1299,7 +1428,7 @@ void AudioSystem::SetVolume(AudioEmitterHandle emitter, float linearVolume)
 void AudioSystem::SetPitch(AudioEmitterHandle emitter, float pitch)
 {
     Impl::VoiceSlot* v = m_Impl ? m_Impl->FindVoice(emitter) : nullptr;
-    if (!v || !IsFiniteVoiceValue(pitch, "pitch", emitter.Index()) || !(pitch > 0.0f))
+    if (!v || !IsUsablePitch(pitch, emitter.Index()))
         return;
     v->opts.pitch = pitch;
     if (v->soundInit)
@@ -1311,7 +1440,7 @@ void AudioSystem::SetPan(AudioEmitterHandle emitter, float pan)
     Impl::VoiceSlot* v = m_Impl ? m_Impl->FindVoice(emitter) : nullptr;
     if (!v || Impl::IsSpatialized(*v) || !IsFiniteVoiceValue(pan, "pan", emitter.Index()))
         return;
-    v->opts.pan = std::clamp(pan, -1.0f, 1.0f);
+    v->opts.pan = ClampVoicePan(pan);
     if (v->soundInit)
         ma_sound_set_pan(&v->sound, v->opts.pan);
 }
@@ -1338,6 +1467,21 @@ float AudioSystem::GetPan(AudioEmitterHandle emitter) const
     if (!v)
         return 0.0f;
     return v->soundInit ? ma_sound_get_pan(&v->sound) : v->opts.pan;
+}
+
+std::uint32_t AudioSystem::GetVoiceChannelGains(AudioEmitterHandle emitter, std::span<float> gains) const
+{
+    const Impl::VoiceSlot* voice = m_Impl ? m_Impl->FindVoice(emitter) : nullptr;
+    if (!voice || !m_Backend)
+        return 0;
+    if (voice->soundInit)
+        return MiniaudioBackend::ReadChannelGains(voice->sound, gains);
+
+    // A pending voice has no sound in the mixer yet.
+    const std::uint32_t channels = ma_engine_get_channels(m_Backend->GetEngine());
+    const std::span<float> written = gains.first(std::min<std::size_t>(gains.size(), channels));
+    std::fill(written.begin(), written.end(), 0.0f);
+    return channels;
 }
 
 void AudioSystem::Pause(AudioEmitterHandle emitter)
@@ -1387,14 +1531,7 @@ AudioFalloff AudioSystem::GetFalloff(AudioEmitterHandle emitter) const
     const Impl::VoiceSlot* v = m_Impl ? m_Impl->FindVoice(emitter) : nullptr;
     if (!v || !Impl::IsSpatialized(*v))
         return {};
-    if (!v->soundInit)
-        return SanitizeFalloff(v->opts.falloff);
-    AudioFalloff f{};
-    f.model = FromMiniaudioModel(ma_sound_get_attenuation_model(&v->sound));
-    f.minDistance = ma_sound_get_min_distance(&v->sound);
-    f.maxDistance = ma_sound_get_max_distance(&v->sound);
-    f.rolloff = ma_sound_get_rolloff(&v->sound);
-    return f;
+    return SanitizeFalloff(v->opts.falloff);
 }
 
 std::size_t AudioSystem::GetAliveVoiceCount() const
@@ -1425,12 +1562,23 @@ float AudioSystem::GetBusVolume(AudioBusId bus) const
     return m_Backend->GetBusVolume(bus);
 }
 
+void AudioSystem::ApplyOutputMute()
+{
+    if (!m_Backend || !m_Initialized)
+        return;
+    m_Backend->SetOutputMuted(m_MasterMuted || m_ScriptMuted);
+}
+
 void AudioSystem::SetMasterMuted(bool muted)
 {
     m_MasterMuted = muted;
-    if (!m_Backend || !m_Initialized)
-        return;
-    m_Backend->SetOutputMuted(muted);
+    ApplyOutputMute();
+}
+
+void AudioSystem::SetScriptMuted(bool muted)
+{
+    m_ScriptMuted = muted;
+    ApplyOutputMute();
 }
 
 float AudioSystem::GetBusMeterLevel(AudioBusId bus) const

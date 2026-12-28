@@ -44,8 +44,8 @@ namespace GameEngine.HotReload
         private static readonly Dictionary<ulong, Dictionary<ulong, Func<int>>> m_TokenToMethodByDomain = new();
         private static ulong m_NextToken = 1;
         // Fast lookup indices of exports per domain (built at load/swap)
-        private static readonly Dictionary<ulong, Dictionary<string, Func<int>>> m_MethodIndexFullByDomain = new();
-        private static readonly Dictionary<ulong, Dictionary<string, Func<int>>> m_MethodIndexSimpleByDomain = new();
+        private static readonly Dictionary<ulong, Dictionary<string, MethodInfo>> m_MethodIndexFullByDomain = new();
+        private static readonly Dictionary<ulong, Dictionary<string, MethodInfo>> m_MethodIndexSimpleByDomain = new();
 
 
         // OPTIMIZATION: Pre-loaded assembly bytes for instant swapping
@@ -124,11 +124,11 @@ namespace GameEngine.HotReload
             public CollectibleAssemblyContext Context;
             public Assembly Assembly;
             public string? ContextPath;
-            public Dictionary<string, Func<int>> FullIndex;
-            public Dictionary<string, Func<int>> SimpleIndex;
+            public Dictionary<string, MethodInfo> FullIndex;
+            public Dictionary<string, MethodInfo> SimpleIndex;
             public List<System.Reflection.MethodInfo> InitOnLoadMethods;
             public PreloadResult(CollectibleAssemblyContext ctx, Assembly asm, string? path,
-                                 (Dictionary<string, Func<int>> Full, Dictionary<string, Func<int>> Simple) indices,
+                                 (Dictionary<string, MethodInfo> Full, Dictionary<string, MethodInfo> Simple) indices,
                                  List<System.Reflection.MethodInfo> init)
             {
                 Context = ctx;
@@ -858,6 +858,31 @@ namespace GameEngine.HotReload
         }
 
         /// <summary>
+        /// Has the component interface register the components that the reload keeps (those of the project's packages)
+        /// again, still inside this swap: the engine reads a reload's registrations as the components that live.
+        /// Call it after the replaced context has unloaded, so its own components are no longer in the catalog.
+        /// </summary>
+        private static void RegisterKeptComponents(CollectibleAssemblyContext? scripts)
+        {
+            try
+            {
+                Assembly? ecs = AssemblyLoadContext.Default.Assemblies.FirstOrDefault(
+                    assembly => string.Equals(assembly.GetName().Name, "GameEngine.ECS.ABI", StringComparison.Ordinal));
+                if (ecs == null)
+                    return; // a host with no component interface has no components
+                ecs.GetType("GameEngine.ECS.ComponentSchemaCatalog", throwOnError: true)!
+                    .GetMethod("RegisterKeptComponents", BindingFlags.NonPublic | BindingFlags.Static)!
+                    .Invoke(null, new object?[] { scripts });
+            }
+            catch (Exception exception)
+            {
+                Console.Error.WriteLine(
+                    "[HotReload] The components of the project's packages were not registered again: " +
+                    exception.GetBaseException().Message);
+            }
+        }
+
+        /// <summary>
         /// Initiates unload of a detached collectible context and schedules its
         /// bounded collection verification. Must be called without m_Lock held.
         /// Unload protocol (B5): [OnScriptsUnload] handlers run first (time-boxed,
@@ -927,7 +952,7 @@ namespace GameEngine.HotReload
                             if (sw.ElapsedMilliseconds > kScriptsUnloadBudgetMs)
                             {
                                 skipped++;
-                                Console.Error.WriteLine(
+                                Console.WriteLine(
                                     $"[HotReload] Domain {domainId}: OnScriptsUnload budget ({kScriptsUnloadBudgetMs}ms) exhausted; skipping '{t.FullName}.{mi.Name}'");
                                 continue;
                             }
@@ -1011,8 +1036,6 @@ namespace GameEngine.HotReload
                     if (m_CurrentContext != null) assemblies.AddRange(m_CurrentContext.Assemblies);
                 }
                 {
-                    foreach (var a in AppDomain.CurrentDomain.GetAssemblies())
-                        if (string.Equals(a.GetName().Name, "GameEngine.Scripts", StringComparison.OrdinalIgnoreCase)) assemblies.Add(a);
                     var uniqueAssemblies = new HashSet<Assembly>(assemblies);
 
                     // Local helper to invoke with signature checking
@@ -1175,7 +1198,7 @@ namespace GameEngine.HotReload
                             finalizersResponsive = waiter.Wait(kUnloadVerifyFinalizerWaitMs);
                             if (!finalizersResponsive)
                             {
-                                Console.Error.WriteLine(
+                                Console.WriteLine(
                                     $"[HotReload] Domain {domainId} ('{assemblyName ?? "<unknown>"}'): finalizer queue unresponsive after {kUnloadVerifyFinalizerWaitMs}ms; continuing verification without finalizer waits");
                             }
                         }
@@ -1397,8 +1420,9 @@ namespace GameEngine.HotReload
         }
 
         /// <summary>
-        /// Query an export (public static int with no args) by name within a domain. Returns an int ScriptingOpResult code: Ok (0) on success and assigns a stable token; negative values map to failure codes.
-        /// Common return codes: Ok(0), Fail(-1), InvalidArg(-2).
+        /// Gives the token of an export (public static, no parameters, int or void) by name. Domain 0 is the current domain.
+        /// Returns Ok (0), Fail (-1) when the domain has no such method or nothing can call it, or InvalidArg (-2) when
+        /// the domain is not loaded. The token stays the same for the life of the domain.
         /// </summary>
         public static int QueryExportInDomain(ulong domain, string methodName, ref ulong token)
         {
@@ -1407,154 +1431,134 @@ namespace GameEngine.HotReload
 #if DEBUG
                 try { Console.WriteLine($"[HRM Token] Query: dom={domain} name='{methodName}'"); } catch { }
 #endif
-                lock (m_Lock)
+                while (true)
                 {
-                    if (!m_IsInitialized && m_CurrentAssembly == null) return -1;
-
-                    // Ensure method indices exist for this domain (can be cleared during other operations).
-                    ulong domIdEnsure = (domain != 0) ? domain : (m_CurrentDomainId != 0 ? m_CurrentDomainId : 0UL);
-                    if (domIdEnsure != 0 && !m_MethodIndexFullByDomain.ContainsKey(domIdEnsure))
+                    ulong domId;
+                    MethodInfo? found;
+                    lock (m_Lock)
                     {
-                        if (m_Domains.TryGetValue(domIdEnsure, out var tupEnsure))
+                        if (!m_IsInitialized && m_CurrentAssembly == null) return -1;
+
+                        domId = (domain != 0) ? domain : m_CurrentDomainId;
+                        if (!m_Domains.TryGetValue(domId, out var entry)) { token = 0UL; return -2; }
+                        if (m_NameToTokenByDomain.TryGetValue(domId, out var known) && known.TryGetValue(methodName, out token))
                         {
-                            try { BuildDomainMethodIndex(domIdEnsure, tupEnsure.Asm); } catch { }
+                            TraceToken(domId, token);
+                            return 0;
                         }
+                        found = FindExport(domId, entry.Asm, methodName);
                     }
+                    if (found == null) { token = 0UL; return -1; }
 
-                    // Resolve target assembly
-                    Assembly asm;
-                    if (domain == 0 || !m_Domains.TryGetValue(domain, out var tuple))
+                    // Outside m_Lock (B3): the bind can run the module initializer, or wait for the thread that runs it.
+                    Func<int> call = BindExport(found);
+
+                    lock (m_Lock)
                     {
-                        if (m_CurrentDomainId != 0 && m_Domains.TryGetValue(m_CurrentDomainId, out var cur)) asm = cur.Asm;
-                        else if (m_CurrentAssembly != null) asm = m_CurrentAssembly;
-                        else return -2;
-                    }
-                    else { asm = tuple.Asm; }
-
-                    // Resolve 'Namespace.Type.Method' or simple 'Method'
-                    string simple = methodName;
-                    string? className = null;
-                    int dot = methodName.LastIndexOf('.');
-                    if (dot > 0) { className = methodName.Substring(0, dot); simple = methodName.Substring(dot + 1); }
-
-
-                    // Fast-path: use prebuilt index when available
-                    ulong domIdFast = (domain != 0) ? domain : (m_CurrentDomainId != 0 ? m_CurrentDomainId : 0UL);
-                    if (domIdFast != 0 &&
-                        m_MethodIndexFullByDomain.TryGetValue(domIdFast, out var fullIdxFast) &&
-                        m_MethodIndexSimpleByDomain.TryGetValue(domIdFast, out var simpleIdxFast))
-                    {
-                        bool hit;
-                        Func<int>? delFast;
-                        if (!string.IsNullOrEmpty(className)) { hit = fullIdxFast.TryGetValue(methodName, out delFast); }
-                        else { hit = simpleIdxFast.TryGetValue(simple, out delFast); }
-                        if (hit)
+                        if (m_Domains.ContainsKey(domId))
                         {
-                            if (!m_NameToTokenByDomain.TryGetValue(domIdFast, out Dictionary<string, ulong>? nameMapFast)) { nameMapFast = new Dictionary<string, ulong>(StringComparer.Ordinal); m_NameToTokenByDomain[domIdFast] = nameMapFast; }
-                            if (!m_TokenToMethodByDomain.TryGetValue(domIdFast, out Dictionary<ulong, Func<int>>? tokMapFast)) { tokMapFast = new Dictionary<ulong, Func<int>>(); m_TokenToMethodByDomain[domIdFast] = tokMapFast; }
-                            if (!nameMapFast.TryGetValue(methodName, out var tokFast)) { tokFast = m_NextToken++; nameMapFast[methodName] = tokFast; }
-                            tokMapFast[tokFast] = delFast!;
-                            token = tokFast;
+                            if (!m_NameToTokenByDomain.TryGetValue(domId, out var nameMap)) { nameMap = new Dictionary<string, ulong>(StringComparer.Ordinal); m_NameToTokenByDomain[domId] = nameMap; }
+                            if (!m_TokenToMethodByDomain.TryGetValue(domId, out var tokMap)) { tokMap = new Dictionary<ulong, Func<int>>(); m_TokenToMethodByDomain[domId] = tokMap; }
+                            if (!nameMap.TryGetValue(methodName, out token))
+                            {
+                                token = m_NextToken++;
+                                nameMap[methodName] = token;
+                                tokMap[token] = call;
+                            }
+                            TraceToken(domId, token);
                             return 0;
                         }
                     }
+                    // The domain unloaded during the bind. Ask again: domain 0 can be another domain now, and any other id fails.
+                }
+            }
+            catch { token = 0UL; return -1; }
+        }
 
-                    static IEnumerable<Type> SafeGetTypes(Assembly a)
+        [System.Diagnostics.Conditional("DEBUG")]
+        private static void TraceToken(ulong domId, ulong token)
+        {
+            try { Console.WriteLine($"[HRM Token] -> dom={domId} token={token}"); } catch { }
+        }
+
+        // Finds an export by 'Namespace.Type.Method' or 'Method'. Reads metadata only; call it with m_Lock held.
+        private static MethodInfo? FindExport(ulong domId, Assembly asm, string methodName)
+        {
+            // Ensure method indices exist for this domain (can be cleared during other operations).
+            if (!m_MethodIndexFullByDomain.ContainsKey(domId))
+                BuildDomainMethodIndex(domId, asm);
+
+            // Resolve 'Namespace.Type.Method' or simple 'Method'
+            string simple = methodName;
+            string? className = null;
+            int dot = methodName.LastIndexOf('.');
+            if (dot > 0) { className = methodName.Substring(0, dot); simple = methodName.Substring(dot + 1); }
+
+
+            MethodInfo? found = null;
+
+            // Fast-path: use prebuilt index when available
+            if (m_MethodIndexFullByDomain.TryGetValue(domId, out var fullIdxFast) &&
+                m_MethodIndexSimpleByDomain.TryGetValue(domId, out var simpleIdxFast))
+            {
+                if (!string.IsNullOrEmpty(className)) { fullIdxFast.TryGetValue(methodName, out found); }
+                else { simpleIdxFast.TryGetValue(simple, out found); }
+            }
+
+            static IEnumerable<Type> SafeGetTypes(Assembly a)
+            {
+                try { return a.GetTypes(); }
+                catch (ReflectionTypeLoadException ex) { return ex.Types.Where(t => t != null)!; }
+                catch { return Array.Empty<Type>(); }
+            }
+
+            static MethodInfo? PickMethod(Type t, string simpleName, string originalName)
+            {
+                var mi = t.GetMethod(simpleName, BindingFlags.Public | BindingFlags.Static)
+                      ?? t.GetMethod(simpleName, BindingFlags.Public | BindingFlags.Static | BindingFlags.IgnoreCase);
+                if (mi == null && !string.IsNullOrEmpty(originalName))
+                {
+                    // Allow full-name equality as a last resort
+                    foreach (var m in t.GetMethods(BindingFlags.Public | BindingFlags.Static))
                     {
-                        try { return a.GetTypes(); }
-                        catch (ReflectionTypeLoadException ex) { return ex.Types.Where(t => t != null)!; }
-                        catch { return Array.Empty<Type>(); }
+                        if (m.Name.Equals(originalName, StringComparison.Ordinal)) { mi = m; break; }
                     }
+                }
+                if (mi != null)
+                {
+                    var ps = mi.GetParameters();
+                    if (ps.Length == 0 && mi.IsStatic && (mi.ReturnType == typeof(int) || mi.ReturnType == typeof(void))) return mi;
+                }
+                return null;
+            }
 
-                    static MethodInfo? PickMethod(Type t, string simpleName, string originalName)
+            if (found == null && !string.IsNullOrEmpty(className))
+            {
+                var type = asm.GetType(className, throwOnError: false, ignoreCase: false)
+                       ?? asm.GetType(className, throwOnError: false, ignoreCase: true);
+                if (type == null)
+                {
+                    foreach (var t in SafeGetTypes(asm))
                     {
-                        var mi = t.GetMethod(simpleName, BindingFlags.Public | BindingFlags.Static)
-                              ?? t.GetMethod(simpleName, BindingFlags.Public | BindingFlags.Static | BindingFlags.IgnoreCase);
-                        if (mi == null && !string.IsNullOrEmpty(originalName))
-                        {
-                            // Allow full-name equality as a last resort
-                            foreach (var m in t.GetMethods(BindingFlags.Public | BindingFlags.Static))
-                            {
-                                if (m.Name.Equals(originalName, StringComparison.Ordinal)) { mi = m; break; }
-                            }
-                        }
-                        if (mi != null)
-                        {
-                            var ps = mi.GetParameters();
-                            if (ps.Length == 0 && mi.IsStatic && (mi.ReturnType == typeof(int) || mi.ReturnType == typeof(void))) return mi;
-                        }
-                        return null;
+                        if (t == null || !t.IsPublic) continue;
+                        var fn = t.FullName ?? t.Name;
+                        if (string.Equals(fn, className, StringComparison.Ordinal) || string.Equals(fn, className, StringComparison.OrdinalIgnoreCase)) { type = t; break; }
                     }
-
-                    MethodInfo? found = null;
-                    if (!string.IsNullOrEmpty(className))
-                    {
-                        var type = asm.GetType(className, throwOnError: false, ignoreCase: false)
-                               ?? asm.GetType(className, throwOnError: false, ignoreCase: true);
-                        if (type == null)
-                        {
-                            foreach (var t in SafeGetTypes(asm))
-                            {
-                                if (t == null || !t.IsPublic) continue;
-                                var fn = t.FullName ?? t.Name;
-                                if (string.Equals(fn, className, StringComparison.Ordinal) || string.Equals(fn, className, StringComparison.OrdinalIgnoreCase)) { type = t; break; }
-                            }
-                        }
-                        if (type != null && type.IsPublic) { found = PickMethod(type, simple, methodName); }
-                    }
-                    if (found == null)
-                    {
-                        // Fallback: no class specified or not found — scan all public types
-                        foreach (var t in SafeGetTypes(asm))
-                        {
-                            if (t == null || !t.IsPublic) continue;
-                            var mi = PickMethod(t, simple, methodName);
-                            if (mi != null) { found = mi; break; }
-                        }
-                    }
-
-                    if (found == null) { token = 0UL; return -1; }
-
-                    // Ensure domain ID for token tables
-                    ulong domId = (domain != 0) ? domain : (m_CurrentDomainId != 0 ? m_CurrentDomainId : 0UL);
-                    if (domId == 0) { token = 0UL; return -2; }
-
-                    if (!m_NameToTokenByDomain.TryGetValue(domId, out var nameMap)) { nameMap = new Dictionary<string, ulong>(StringComparer.Ordinal); m_NameToTokenByDomain[domId] = nameMap; }
-                    if (!m_TokenToMethodByDomain.TryGetValue(domId, out var tokMap)) { tokMap = new Dictionary<ulong, Func<int>>(); m_TokenToMethodByDomain[domId] = tokMap; }
-
-                    if (!nameMap.TryGetValue(methodName, out var tok))
-                    {
-                        tok = m_NextToken++;
-                        nameMap[methodName] = tok;
-                        Func<int> del;
-                        if (found.ReturnType == typeof(void))
-                        {
-                            try
-                            {
-                                var a = (Action)Delegate.CreateDelegate(typeof(Action), found);
-                                del = () => { a(); return 0; };
-                            }
-                            catch
-                            {
-                                del = () => { found.Invoke(null, null); return 0; };
-                            }
-                        }
-                        else
-                        {
-                            try { del = (Func<int>)Delegate.CreateDelegate(typeof(Func<int>), found); }
-                            catch { del = () => { var r = found.Invoke(null, null); return r is int i ? i : -1; }; }
-                        }
-                        tokMap[tok] = del;
-                    }
-                    token = tok;
-#if DEBUG
-                    try { Console.WriteLine($"[HRM Token] → dom={domId} token={token}"); } catch { }
-#endif
-                    return 0;
+                }
+                if (type != null && type.IsPublic) { found = PickMethod(type, simple, methodName); }
+            }
+            if (found == null)
+            {
+                // Fallback: no class specified or not found — scan all public types
+                foreach (var t in SafeGetTypes(asm))
+                {
+                    if (t == null || !t.IsPublic) continue;
+                    var mi = PickMethod(t, simple, methodName);
+                    if (mi != null) { found = mi; break; }
                 }
             }
 
-            catch { token = 0UL; return -1; }
+            return found;
         }
 
         /// <summary>Invoke a previously queried export by token within a domain. Returns the method's int result on success; on failure returns a negative ScriptingOpResult code.
@@ -1563,18 +1567,8 @@ namespace GameEngine.HotReload
         {
             try
             {
-                var fullIdx = new Dictionary<string, Func<int>>(StringComparer.Ordinal);
-                var simpleIdx = new Dictionary<string, Func<int>>(StringComparer.Ordinal);
-
-                static IEnumerable<Type> SafeGetTypes(Assembly a)
-                {
-                    try { return a.GetExportedTypes(); }
-                    catch (ReflectionTypeLoadException ex) { return ex.Types.Where(t => t != null && t.IsPublic)!; }
-                    catch { return Array.Empty<Type>(); }
-                }
-
-                // Scan main scripts assembly plus optional Editor scripts assembly loaded in the same ALC.
-                var toScan = new List<Assembly>(2) { asm };
+                // The scripts assembly, then the optional Editor scripts assembly of the same ALC.
+                var indices = BuildMethodIndicesForAssembly(asm);
                 try
                 {
                     var alc = AssemblyLoadContext.GetLoadContext(asm);
@@ -1588,49 +1582,16 @@ namespace GameEngine.HotReload
                             try { n = a.GetName().Name; } catch { n = null; }
                             if (string.Equals(n, "GameEngine.Editor", StringComparison.OrdinalIgnoreCase))
                             {
-                                toScan.Add(a);
+                                MergeMethodIndices(indices, a);
                             }
                         }
                     }
                 }
                 catch { }
 
-                foreach (var a in toScan)
-                {
-                    foreach (var t in SafeGetTypes(a))
-                    {
-                        if (t == null || !t.IsPublic) continue;
-                        foreach (var mi in t.GetMethods(BindingFlags.Public | BindingFlags.Static))
-                        {
-                            if (mi.GetParameters().Length != 0 || (mi.ReturnType != typeof(int) && mi.ReturnType != typeof(void))) continue;
-                            Func<int> del;
-                            if (mi.ReturnType == typeof(void))
-                            {
-                                try
-                                {
-                                    var act = (Action)Delegate.CreateDelegate(typeof(Action), mi);
-                                    del = () => { act(); return 0; };
-                                }
-                                catch
-                                {
-                                    del = () => { mi.Invoke(null, null); return 0; };
-                                }
-                            }
-                            else
-                            {
-                                try { del = (Func<int>)Delegate.CreateDelegate(typeof(Func<int>), mi); }
-                                catch { del = () => { var r = mi.Invoke(null, null); return r is int i ? i : -1; }; }
-                            }
-                            var fullName = ((t.FullName ?? t.Name) + "." + mi.Name);
-                            if (!fullIdx.ContainsKey(fullName)) fullIdx[fullName] = del;
-                            if (!simpleIdx.ContainsKey(mi.Name)) simpleIdx[mi.Name] = del; // first wins
-                        }
-                    }
-                }
-
-                m_MethodIndexFullByDomain[domId] = fullIdx;
-                m_MethodIndexSimpleByDomain[domId] = simpleIdx;
-                Info($"[HotReload] Indexed {fullIdx.Count} exports for domain {domId}");
+                m_MethodIndexFullByDomain[domId] = indices.Full;
+                m_MethodIndexSimpleByDomain[domId] = indices.Simple;
+                Info($"[HotReload] Indexed {indices.Full.Count} exports for domain {domId}");
 
 
             }
@@ -1673,32 +1634,23 @@ namespace GameEngine.HotReload
 
 
         /// <summary>
-        /// OPTIMIZATION: Pre-load assembly context and assembly on background thread
-        /// This performs all heavy operations (file I/O, context creation, assembly loading)
-        /// on a background thread to minimize main thread blocking during swap
+        /// A call of the export <paramref name="method"/>; a void method gives 0. CreateDelegate runs the module
+        /// initializer of the assembly, or waits for the thread that runs it: never call this in a preload or with
+        /// m_Lock held.
         /// </summary>
-        /// Returns ScriptingOpResult.Ok (0) on success; negative values map to ScriptingOpResult codes.
-
-
-        private static void PrewarmDelegates(Dictionary<string, Func<int>> full, Dictionary<string, Func<int>> simple)
+        private static Func<int> BindExport(MethodInfo method)
         {
-            try
-            {
-                foreach (var kv in full)
-                {
-                    var d = kv.Value;
-                    try { System.Runtime.CompilerServices.RuntimeHelpers.PrepareDelegate(d); } catch { }
-                    try { var mh = d.Method.MethodHandle; System.Runtime.CompilerServices.RuntimeHelpers.PrepareMethod(mh); } catch { }
-                }
-                // simple map shares same delegates; nothing extra required
-            }
-            catch { }
+            if (method.ReturnType == typeof(int))
+                return method.CreateDelegate<Func<int>>();
+            Action action = method.CreateDelegate<Action>();
+            return () => { action(); return 0; };
         }
 
-        private static (Dictionary<string, Func<int>> Full, Dictionary<string, Func<int>> Simple) BuildMethodIndicesForAssembly(Assembly asm)
+        // Reads metadata only: a preload calls this on a worker, and nothing of the assembly may run before the swap.
+        private static (Dictionary<string, MethodInfo> Full, Dictionary<string, MethodInfo> Simple) BuildMethodIndicesForAssembly(Assembly asm)
         {
-            var fullIdx = new Dictionary<string, Func<int>>(StringComparer.Ordinal);
-            var simpleIdx = new Dictionary<string, Func<int>>(StringComparer.Ordinal);
+            var fullIdx = new Dictionary<string, MethodInfo>(StringComparer.Ordinal);
+            var simpleIdx = new Dictionary<string, MethodInfo>(StringComparer.Ordinal);
 
             static IEnumerable<Type> SafeGetTypes(Assembly a)
 
@@ -1715,33 +1667,23 @@ namespace GameEngine.HotReload
                 foreach (var mi in t.GetMethods(BindingFlags.Public | BindingFlags.Static))
                 {
                     if (mi.GetParameters().Length != 0 || (mi.ReturnType != typeof(int) && mi.ReturnType != typeof(void))) continue;
-                    Func<int> del;
-                    if (mi.ReturnType == typeof(void))
-                    {
-                        try
-                        {
-                            var a = (Action)Delegate.CreateDelegate(typeof(Action), mi);
-                            del = () => { a(); return 0; };
-                        }
-                        catch
-                        {
-                            del = () => { mi.Invoke(null, null); return 0; };
-                        }
-                    }
-                    else
-                    {
-                        try { del = (Func<int>)Delegate.CreateDelegate(typeof(Func<int>), mi); }
-                        catch { del = () => { var r = mi.Invoke(null, null); return r is int i ? i : -1; }; }
-                    }
                     var fullName = ((t.FullName ?? t.Name) + "." + mi.Name);
-                    if (!fullIdx.ContainsKey(fullName)) fullIdx[fullName] = del;
-                    if (!simpleIdx.ContainsKey(mi.Name)) simpleIdx[mi.Name] = del; // first wins
-
-
+                    fullIdx.TryAdd(fullName, mi);
+                    simpleIdx.TryAdd(mi.Name, mi); // first wins
                 }
             }
 
             return (fullIdx, simpleIdx);
+        }
+
+        // Adds the exports of another assembly of the same domain; a name that is already there stays.
+        private static void MergeMethodIndices((Dictionary<string, MethodInfo> Full, Dictionary<string, MethodInfo> Simple) indices, Assembly extra)
+        {
+            var added = BuildMethodIndicesForAssembly(extra);
+            foreach (var (name, method) in added.Full)
+                indices.Full.TryAdd(name, method);
+            foreach (var (name, method) in added.Simple)
+                indices.Simple.TryAdd(name, method);
         }
 
 
@@ -1799,6 +1741,11 @@ namespace GameEngine.HotReload
             }
         }
 
+        /// <summary>
+        /// Loads the assembly, and the editor and package assemblies beside it, on a worker, so that the swap on the
+        /// main thread is short. Nothing of the loaded assemblies runs here: SwapPreloadedContext runs the first code.
+        /// Returns ScriptingOpResult.Ok (0) on success; negative values map to ScriptingOpResult codes.
+        /// </summary>
         public static int PreloadAssemblyContext(string assemblyPath)
         {
             CollectibleAssemblyContext? newContext = null;
@@ -1837,16 +1784,12 @@ namespace GameEngine.HotReload
                     newAssembly = newContext.LoadFromStream(stream);
                 }
 
-                // Step 4a: Call out type-less assemblies loudly. A raced or
-                // superseded compile can produce a valid ~4KB PE that defines no
-                // types; swapping it in "succeeds" while every system, component
-                // and [InitializeOnLoad] silently vanishes. The compile server
-                // rejects that race at the source (GE0002); a 0-type assembly
-                // reaching preload is still legal — a project with no scripts
-                // compiles to exactly this — so warn rather than fail.
+                // Step 4a: an assembly with no types runs nothing after the swap. A project with no
+                // scripts compiles to one, so the notice goes to Console.Out at Info. The compile
+                // server refuses a raced compile that makes one (GE0002).
                 if (CountDefinedTypes(newAssembly) == 0)
                 {
-                    Console.Error.WriteLine($"[HotReload] PreloadAssemblyContext: '{assemblyPath}' defines no types — nothing will run after this swap (empty project, or a stale/raced compile output)");
+                    Console.WriteLine($"[HotReload] PreloadAssemblyContext: '{assemblyPath}' defines no types - nothing will run after this swap (empty project, or a stale/raced compile output)");
                 }
 
                 // Optional: preload the Editor scripts assembly into the same collectible context so:
@@ -1896,24 +1839,10 @@ namespace GameEngine.HotReload
 
                 // Step 5: Precompute method indices for instant publish on swap
                 var indices = BuildMethodIndicesForAssembly(newAssembly);
-                void MergeIndices(Assembly extra)
-                {
-                    var idx2 = BuildMethodIndicesForAssembly(extra);
-                    foreach (var kv in idx2.Full)
-                    {
-                        if (!indices.Full.ContainsKey(kv.Key))
-                            indices.Full[kv.Key] = kv.Value;
-                    }
-                    foreach (var kv in idx2.Simple)
-                    {
-                        if (!indices.Simple.ContainsKey(kv.Key))
-                            indices.Simple[kv.Key] = kv.Value;
-                    }
-                }
                 if (editorAsm != null)
-                    MergeIndices(editorAsm);
+                    MergeMethodIndices(indices, editorAsm);
                 foreach (var (pkgAsm, _) in packageAssemblies)
-                    MergeIndices(pkgAsm);
+                    MergeMethodIndices(indices, pkgAsm);
 
                 // Step 5b: Discover [InitializeOnLoad] methods now (background thread)
                 var prebuiltInit = DiscoverInitializeOnLoadMethods(newAssembly, assemblyPath);
@@ -1945,12 +1874,6 @@ namespace GameEngine.HotReload
                         Info("[HotReload] Cleaning up previous preloaded context");
                         try { m_Preloaded.Context.Unload(); } catch { }
                         m_Preloaded = null;
-                    }
-
-                    // Optionally prewarm delegates for faster first-invoke after swap
-                    if (!string.Equals(Environment.GetEnvironmentVariable("GE_SKIP_PREWARM"), "1", StringComparison.Ordinal))
-                    {
-                        PrewarmDelegates(indices.Full, indices.Simple);
                     }
 
                     // Publish new preloaded package as a single unit
@@ -2193,10 +2116,10 @@ namespace GameEngine.HotReload
                     }
                 }
 
-                // Call out type-less assemblies loudly (see PreloadAssemblyContext(string)).
+                // Report a type-less assembly at Info (see PreloadAssemblyContext(string)).
                 if (CountDefinedTypes(newAssembly) == 0)
                 {
-                    Console.Error.WriteLine("[HotReload] PreloadAssemblyContext(bytes): assembly defines no types — nothing will run after this swap (empty project, or a stale/raced compile output)");
+                    Console.WriteLine("[HotReload] PreloadAssemblyContext(bytes): assembly defines no types - nothing will run after this swap (empty project, or a stale/raced compile output)");
                 }
 
                 // Precompute indices for instant publish on swap
@@ -2213,10 +2136,6 @@ namespace GameEngine.HotReload
                         Info("[HotReload] Cleaning up previous preloaded context");
                         try { m_Preloaded.Context.Unload(); } catch { }
                         m_Preloaded = null;
-                    }
-                    if (!string.Equals(Environment.GetEnvironmentVariable("GE_SKIP_PREWARM"), "1", StringComparison.Ordinal))
-                    {
-                        PrewarmDelegates(indices.Full, indices.Simple);
                     }
                     m_Preloaded = new PreloadResult(newContext, newAssembly, null, indices, prebuiltInit);
 
@@ -2419,6 +2338,7 @@ namespace GameEngine.HotReload
                     UnloadContext(oldContext, oldDomainId, oldAssemblyName);
                     oldContext = null;
                 }
+                RegisterKeptComponents(publishedContext);
 
 	                // After atomic swap, invoke [InitializeOnLoad] methods asynchronously outside the critical section
 	

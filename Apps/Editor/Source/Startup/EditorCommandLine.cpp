@@ -1,8 +1,8 @@
 #include "Startup/EditorCommandLine.h"
 
-#include "Types/ParseNumber.h"
+#include "Platform/WindowGeometry.h"
+#include "Types/PathUtils.h"
 
-#include <limits>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -29,51 +29,6 @@ std::optional<std::uint16_t> ParsePort(const char* text)
     return static_cast<std::uint16_t>(parsed);
 }
 
-std::optional<std::int32_t> ParseInt32(std::string_view text)
-{
-    const std::optional<std::int64_t> parsed = ParseInt(text);
-    if (!parsed || *parsed < std::numeric_limits<std::int32_t>::min() ||
-        *parsed > std::numeric_limits<std::int32_t>::max())
-        return std::nullopt;
-    return static_cast<std::int32_t>(*parsed);
-}
-
-// <W>x<H>[+<X>+<Y>]. W and H are positive; X and Y may be negative ("+-1920+0").
-bool ParseWindowGeometry(std::string_view text, Mathematics::RectInt& outRect, bool& outHasPosition)
-{
-    const std::size_t plus = text.find('+');
-    const std::string_view size = text.substr(0, plus);
-    const std::size_t times = size.find('x');
-    if (times == std::string_view::npos)
-        return false;
-    const std::optional<std::int32_t> width = ParseInt32(size.substr(0, times));
-    const std::optional<std::int32_t> height = ParseInt32(size.substr(times + 1));
-    if (!width || !height || *width <= 0 || *height <= 0)
-        return false;
-
-    outRect = {.Width = *width, .Height = *height};
-    outHasPosition = plus != std::string_view::npos;
-    if (!outHasPosition)
-        return true;
-
-    const std::string_view position = text.substr(plus + 1);
-    const std::size_t secondPlus = position.find('+');
-    if (secondPlus == std::string_view::npos)
-        return false;
-    const std::optional<std::int32_t> x = ParseInt32(position.substr(0, secondPlus));
-    const std::optional<std::int32_t> y = ParseInt32(position.substr(secondPlus + 1));
-    if (!x || !y)
-        return false;
-    outRect.X = *x;
-    outRect.Y = *y;
-    return true;
-}
-
-std::string WindowRefusal(std::string_view value)
-{
-    return "--window '" + std::string(value) +
-           "' is not valid: use --window <width>x<height>[+<x>+<y>], for example --window 1920x1080+40+40";
-}
 } // namespace
 
 EditorCommandLineArgs ParseEditorCommandLine(int argc, char** argv)
@@ -104,7 +59,7 @@ EditorCommandLineArgs ParseEditorCommandLine(int argc, char** argv)
         if (arg == "--project" && i + 1 < argc && argv[i + 1])
         {
             ++i;
-            rawProject = fs::path(argv[i]);
+            rawProject = PathFromUtf8(argv[i]);
             hasProject = !rawProject.empty();
             continue;
         }
@@ -115,7 +70,7 @@ EditorCommandLineArgs ParseEditorCommandLine(int argc, char** argv)
             std::string_view value = arg.substr(std::string_view("--project=").size());
             if (!value.empty())
             {
-                rawProject = fs::path(std::string(value));
+                rawProject = PathFromUtf8(value);
                 hasProject = !rawProject.empty();
             }
             continue;
@@ -125,7 +80,7 @@ EditorCommandLineArgs ParseEditorCommandLine(int argc, char** argv)
         if (arg == "-logfile" && i + 1 < argc && argv[i + 1])
         {
             ++i;
-            rawLog = fs::path(argv[i]);
+            rawLog = PathFromUtf8(argv[i]);
             hasLog = !rawLog.empty();
             continue;
         }
@@ -136,7 +91,7 @@ EditorCommandLineArgs ParseEditorCommandLine(int argc, char** argv)
             std::string_view value = arg.substr(std::string_view("-logfile=").size());
             if (!value.empty())
             {
-                rawLog = fs::path(std::string(value));
+                rawLog = PathFromUtf8(value);
                 hasLog = !rawLog.empty();
             }
             continue;
@@ -146,7 +101,7 @@ EditorCommandLineArgs ParseEditorCommandLine(int argc, char** argv)
         if (arg == "--ui-replay" && i + 1 < argc && argv[i + 1])
         {
             ++i;
-            rawUiReplayScenario = fs::path(argv[i]);
+            rawUiReplayScenario = PathFromUtf8(argv[i]);
             hasUiReplayScenario = !rawUiReplayScenario.empty();
             continue;
         }
@@ -157,7 +112,7 @@ EditorCommandLineArgs ParseEditorCommandLine(int argc, char** argv)
             std::string_view value = arg.substr(std::string_view("--ui-replay=").size());
             if (!value.empty())
             {
-                rawUiReplayScenario = fs::path(std::string(value));
+                rawUiReplayScenario = PathFromUtf8(value);
                 hasUiReplayScenario = !rawUiReplayScenario.empty();
             }
             continue;
@@ -167,7 +122,7 @@ EditorCommandLineArgs ParseEditorCommandLine(int argc, char** argv)
         if (arg == "--ui-replay-log" && i + 1 < argc && argv[i + 1])
         {
             ++i;
-            rawUiReplayLog = fs::path(argv[i]);
+            rawUiReplayLog = PathFromUtf8(argv[i]);
             hasUiReplayLog = !rawUiReplayLog.empty();
             continue;
         }
@@ -178,7 +133,7 @@ EditorCommandLineArgs ParseEditorCommandLine(int argc, char** argv)
             std::string_view value = arg.substr(std::string_view("--ui-replay-log=").size());
             if (!value.empty())
             {
-                rawUiReplayLog = fs::path(std::string(value));
+                rawUiReplayLog = PathFromUtf8(value);
                 hasUiReplayLog = !rawUiReplayLog.empty();
             }
             continue;
@@ -188,7 +143,7 @@ EditorCommandLineArgs ParseEditorCommandLine(int argc, char** argv)
         if (arg == "--bench-rg-csv" && i + 1 < argc && argv[i + 1])
         {
             ++i;
-            rawBenchRgCsv = fs::path(argv[i]);
+            rawBenchRgCsv = PathFromUtf8(argv[i]);
             hasBenchRgCsv = !rawBenchRgCsv.empty();
             continue;
         }
@@ -199,7 +154,7 @@ EditorCommandLineArgs ParseEditorCommandLine(int argc, char** argv)
             std::string_view value = arg.substr(std::string_view("--bench-rg-csv=").size());
             if (!value.empty())
             {
-                rawBenchRgCsv = fs::path(std::string(value));
+                rawBenchRgCsv = PathFromUtf8(value);
                 hasBenchRgCsv = !rawBenchRgCsv.empty();
             }
             continue;
@@ -325,15 +280,13 @@ EditorCommandLineArgs ParseEditorCommandLine(int argc, char** argv)
             {
                 value = arg.substr(std::string_view("--window=").size());
             }
-            Mathematics::RectInt rect;
-            bool hasPosition = false;
-            if (ParseWindowGeometry(value, rect, hasPosition))
+            if (const std::optional<Platform::WindowGeometry> geometry = Platform::ParseWindowGeometry(value))
             {
-                out.windowRect = rect;
-                out.windowHasPosition = hasPosition;
+                out.windowRect = geometry->Rect;
+                out.windowHasPosition = geometry->HasPosition;
                 continue;
             }
-            out.refusedArgs.push_back(WindowRefusal(value));
+            out.refusedArgs.push_back(Platform::WindowGeometryRefusal(value));
             continue;
         }
 
@@ -360,17 +313,24 @@ EditorCommandLineArgs ParseEditorCommandLine(int argc, char** argv)
     if (hasProject)
     {
         std::error_code ec;
-        fs::path abs = fs::absolute(rawProject, ec);
-        fs::path normalized = ec ? rawProject : abs;
-        ec.clear();
-
-        fs::path canon = fs::weakly_canonical(normalized, ec);
-        if (!ec)
+        fs::path normalized = fs::absolute(rawProject, ec);
+        if (ec)
         {
-            normalized = canon;
+            // A relative folder kept here is joined to the executable's folder later, not to the current one.
+            out.refusedArgs.push_back("--project '" + PathToUtf8(rawProject) +
+                                      "' is not valid: the current folder cannot be read (" + ec.message() +
+                                      "); give the project folder as an absolute path");
         }
+        else
+        {
+            fs::path canon = fs::weakly_canonical(normalized, ec);
+            if (!ec)
+            {
+                normalized = canon;
+            }
 
-        out.projectRoot = normalized.lexically_normal();
+            out.projectRoot = normalized.lexically_normal();
+        }
     }
 
     if (hasLog)

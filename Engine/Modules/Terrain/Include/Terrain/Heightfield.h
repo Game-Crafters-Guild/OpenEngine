@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -27,6 +28,11 @@ struct TerrainNoiseStack;
 float32 SampleWorldSpaceNoise(const TerrainNoiseFrame& frame, Mathematics::Vector2 point,
                               float32 minResolvedCellMeters = 0.0f);
 
+/// Samples one world-space noise row. The X positions may repeat or run in either direction.
+/// The spans must not overlap. Returns false without writing if their lengths differ.
+bool SampleWorldSpaceNoiseRow(const TerrainNoiseFrame& frame, std::span<const float32> worldX, float32 worldZ,
+                              float32 minResolvedCellMeters, std::span<float32> out);
+
 /// A PNG heightmap's grid, from its header.
 struct PngHeightmapSize
 {
@@ -41,6 +47,9 @@ struct PngHeightmapSize
 /// For .png files; other image formats have no such check. Returns an empty string and fills
 /// `out`, else the reason worded as the fix (export the heightmap as .r32, which has no size limit).
 std::string ResolvePngHeightmapSize(const std::filesystem::path& file, PngHeightmapSize& out);
+/// As above, for the PNG `fileBytes` read from `file`; `file` names it in the reason.
+std::string ResolvePngHeightmapSize(std::span<const uint8_t> fileBytes, const std::filesystem::path& file,
+                                    PngHeightmapSize& out);
 
 // CPU-side heightfield data stored as a flat float grid.
 // Origin is at (0,0), extending to (Width-1, Height-1) in sample space.
@@ -82,8 +91,17 @@ public:
     Mathematics::Vector3 ComputeNormal(int32 x, int32 z,
                                        float32 spacingX, float32 spacingZ) const;
 
-    // Compute normal with cross-tile neighbor data at edges.
-    // Null neighbor pointers fall back to edge clamping (same as ComputeNormal).
+    /// The slope (dh/dx, dh/dz) at integer grid position (x, z): the central difference over one sample each side,
+    /// in height units per `spacingX` and `spacingZ`. At an edge a neighbor gives the sample past it; with a null
+    /// neighbor the difference is one-sided, over one spacing.
+    Mathematics::Vector2 ComputeSlopeWithNeighbor(
+        int32 x, int32 z, float32 spacingX, float32 spacingZ,
+        const HeightfieldData* neighborLeft,
+        const HeightfieldData* neighborRight,
+        const HeightfieldData* neighborUp,
+        const HeightfieldData* neighborDown) const;
+
+    /// The unit normal normalize(-dh/dx, 1, -dh/dz) of ComputeSlopeWithNeighbor.
     Mathematics::Vector3 ComputeNormalWithNeighbor(
         int32 x, int32 z, float32 spacingX, float32 spacingZ,
         const HeightfieldData* neighborLeft,
@@ -99,15 +117,18 @@ public:
 
     // ---- I/O ----
 
-    // Load from a 16-bit grayscale PNG. Heights are normalized to [0,1].
-    bool LoadFromPNG16(const std::filesystem::path& path);
+    /// Loads the PNG image `fileBytes`, read from `path`, as 16-bit grayscale. Heights are normalized to [0,1]; `path`
+    /// names the file in a decode warning.
+    bool LoadFromPNG16(std::span<const uint8_t> fileBytes, const std::filesystem::path& path);
 
-    // Load from a raw binary file (float32 per sample, row-major).
-    bool LoadFromRawFloat(const std::filesystem::path& path, uint32 width, uint32 height);
+    // Load from the bytes of a raw file (float32 per sample, row-major). False, with the field
+    // empty, unless `bytes` holds exactly width x height samples.
+    bool LoadFromRawFloat(std::span<const uint8> bytes, uint32 width, uint32 height);
 
-    // Load from a raw binary file (uint16 per sample, little-endian, row-major).
-    // Heights are normalized [0, 65535] -> [0, 1].
-    bool LoadFromRawUInt16(const std::filesystem::path& path, uint32 width, uint32 height);
+    // Load from the bytes of a raw file (uint16 per sample, little-endian, row-major). Heights are
+    // normalized [0, 65535] -> [0, 1]. False, with the field empty, unless `bytes` holds exactly
+    // width x height samples.
+    bool LoadFromRawUInt16(std::span<const uint8> bytes, uint32 width, uint32 height);
 
     // ---- Modification ----
 

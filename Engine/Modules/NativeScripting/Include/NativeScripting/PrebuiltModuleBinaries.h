@@ -6,7 +6,6 @@
 // "Binaries/"):
 //
 //   <prebuilt>/<platform>-<fingerprint8>/<Module>.dll     (.dylib on macOS, .so on Linux)
-//   <prebuilt>/<platform>-<fingerprint8>/engine_abi.txt   (optional marker)
 //
 // The module file name is PrebuiltModuleFileName on every platform: no "lib"
 // prefix, the host's module extension. A toolchain that names its outputs
@@ -16,15 +15,15 @@
 // <platform> is e.g. "windows-x64"; <fingerprint8> is
 // ToolchainFingerprintShortHash of the GE_ToolchainFingerprint the DLL was
 // built with — compiler + CRT + STL identity, so Debug and Release CRT
-// binaries land in different dirs by construction. The optional engine_abi
-// marker pins the exact engine the DLL was compiled against; when present it
-// must match the host's ABI digest for the module. Absent a marker, the DLL's
-// own exported fingerprint handshake (LoadModule) remains the final gate.
+// binaries land in different dirs by construction. The mark in the module
+// (ModuleMark.h) says which engine it was compiled for; a module without one, or
+// with another one, is not used.
 
 #include "NativeScripting/NativeScriptingABI.h"
 
 #include <filesystem>
 #include <string>
+#include <vector>
 
 namespace GameEngine
 {
@@ -33,7 +32,7 @@ namespace NativeScripting
 
 // Stable 8-hex-char hash over the compared fingerprint fields (padding
 // excluded). Two binaries share a prebuilt dir iff their toolchains are
-// load-compatible under the LoadModule handshake.
+// load-compatible (DescribeToolchainFingerprintMismatch).
 std::string ToolchainFingerprintShortHash(const GE_ToolchainFingerprint& fingerprint);
 
 // "<platform>-<arch>-<fingerprint8>", e.g. "windows-x64-1a2b3c4d".
@@ -51,15 +50,13 @@ struct PrebuiltModuleLookup
     std::string Reason;                // why the prebuilt is unusable (for the loud fallback log)
 };
 
-// Pure filesystem decision: probe <prebuiltRoot>/<platform-dir>/ for the
-// host-fingerprint-matching module DLL and verify the optional engine_abi
-// marker against `hostEngineAbiDigest`. An empty `hostEngineAbiDigest` (an engine
-// that cannot be identified) refuses every prebuilt that ships a marker. Never loads
-// anything.
+// Pure filesystem decision: probe <prebuiltRoot>/<platform-dir>/ for the module DLL of the
+// toolchain of `host` and compare its mark with `host`. `packageDefinitions`: the definitions the
+// module must be compiled with; nullptr where the caller does not know them. Never loads anything.
 PrebuiltModuleLookup FindPrebuiltModule(const std::filesystem::path& prebuiltRoot,
-                                        const GE_ToolchainFingerprint& hostFingerprint,
+                                        const GE_ModuleMark& host,
                                         const std::string& moduleName,
-                                        const std::string& hostEngineAbiDigest);
+                                        const std::vector<std::string>* packageDefinitions);
 
 } // namespace NativeScripting
 } // namespace GameEngine

@@ -14,8 +14,6 @@ This project adopts a consistent, modern C++ naming and API style across the ent
   - Example: entityCount, chunkSize, startIndex
 - File-scope or static internal variables (module-private): s_PascalCase for static storage, camelCase for non-static
   - Example: s_ThorvgInitFlag, s_Inited, cacheSize, defaultWidth
-- Local variables: camelCase
-  - Example: entityCount, chunkSize
 - Constants: kPrefix with PascalCase, at every scope — file, class and function-local
   alike. A named constant inside a function is still a constant, not a local variable.
   - Example: kMaxJobs, kDefaultBatchSize
@@ -49,12 +47,6 @@ Prefer these PascalCase entry points. Older camelCase names may still exist inte
   - Set<T>(), Get<T>(), Has<T>(), Remove<T>()
   - Enable(), Disable(), IsEnabled()
   - Destroy(), Clone(), IsValid(), GetHandle()
-
-## Migration Guidance
-
-- Use PascalCase in all user-facing code (Examples, Tests, tools). If a PascalCase alias does not exist yet, add it alongside the existing camelCase implementation.
-- Do not maintain duplicate semantics long-term; once usage is updated and tested, remove the camelCase entry.
-- Avoid verbose logging; reserve logs for errors/warnings or debugging.
 
 ## Formatting
 
@@ -120,7 +112,7 @@ A public symbol is a promise the engine keeps for every future caller, so the sm
 - Before a new symbol: can an existing API carry it? Then that API changes, with its callers, and no twin (an immediate, fast, asynchronous or overloaded sibling) is added. Does the need come from a wrong shape (a flag threaded through, a special case, a pass-through)? Then the shape is fixed and the symbol is not needed.
 - A game-facing API (one a game or a script calls) is judged by what a game developer needs: it ships with its user documentation and a test, and "nothing subscribes yet" is not a reason to delete it.
 - The name is the caller's word for it: the verb for a function, the noun for a type, the engine's own term where it has one, in full words.
-- Every pull request carries a "Reuse and surface" table (the `change-scrutiny` skill under `.claude/skills/`): each added symbol, the engine piece it reuses or why not, whether it is public and who outside the module calls it, and a last line stating that the style pass (this whole guide read against the diff) left nothing. A reviewer reads that table first.
+- A pull request names each new public symbol in one line: its caller outside the module, and why no engine piece served.
 
 ## Nulls, Returns, and Control Flow
 
@@ -171,10 +163,6 @@ A public symbol is a promise the engine keeps for every future caller, so the sm
 
 - Prefer job system helpers and Query::Parallel/ParallelChunks for data-parallel work (synchronous — they join internally).
 - For explicit fork-join, use JobSystem::JobCounter: Run(fn, counter) to submit, Wait(counter) to join.
-
-## Error Handling
-
-- Use assertions in tests; in runtime code, prefer lightweight validation and early returns over exceptions in hot paths.
 
 ## Documentation
 

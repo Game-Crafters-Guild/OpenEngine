@@ -1,5 +1,7 @@
 #include "Thumbnails/FolderBakeReport.h"
 
+#include "Types/PathUtils.h"
+
 #include <format>
 
 namespace GameEngine
@@ -15,9 +17,9 @@ std::string NameFiles(const std::vector<std::filesystem::path>& files)
 {
     if (files.empty() || files.size() > kMaxFilesNamedInline)
         return {};
-    std::string names = files[0].filename().string();
+    std::string names = PathToUtf8(files[0].filename());
     if (files.size() == 2)
-        names += " and " + files[1].filename().string();
+        names += " and " + PathToUtf8(files[1].filename());
     return names;
 }
 

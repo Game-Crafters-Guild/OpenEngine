@@ -4,6 +4,7 @@
 #include "Mathematics/Interpolation.h"
 #include "UI/Parsers/CSSParser.h"
 #include "CSSParserDetail.h"
+#include "UI/BasicShape.h"
 #include "UI/StyleProperties.h"
 #include "UI/UIStyle.h"
 
@@ -26,7 +27,6 @@
 #include <sstream>
 #include <string>
 #include <string_view>
-#include <unordered_set>
 #include <vector>
 
 namespace GameEngine
@@ -2097,20 +2097,36 @@ static void AppendTextEffect(StylePropertyId id, StyleValue value,
     out.push_back(std::move(property));
 }
 
+// The refused declarations reported since the last stylesheet parse.
+struct RefusalReports
+{
+    std::mutex Mutex;
+    FlatSet<std::string> Reported;
+};
+
+RefusalReports& Refusals()
+{
+    static RefusalReports reports;
+    return reports;
+}
+
+// True the first time a refused `declaration` is seen since the last stylesheet parse: a var()
+// declaration is expanded again on every style compute, so its warning is written once.
+static bool IsFirstRefusal(const std::string& declaration)
+{
+    RefusalReports& reports = Refusals();
+    std::lock_guard lock(reports.Mutex);
+    return reports.Reported.Insert(declaration);
+}
+
 // A text effect value that does not parse is ignored as CSS requires, with a
-// warning that states the accepted form, once per distinct declaration: a
-// var() declaration is expanded again on every style compute.
+// warning that states the accepted form, once per distinct declaration.
 static void WarnIgnoredTextEffect(std::string_view property, const std::string& value,
                                   std::string_view form)
 {
-    static std::mutex mutex;
-    static std::unordered_set<std::string> warned;
-    std::string declaration = std::string(property) + ": " + TrimWhitespace(value);
-    {
-        std::lock_guard lock(mutex);
-        if (!warned.insert(declaration).second)
-            return;
-    }
+    const std::string declaration = std::string(property) + ": " + TrimWhitespace(value);
+    if (!IsFirstRefusal(declaration))
+        return;
     Logger::Log::Warning("UI CSS: '{}' is ignored. Write '{}: {}': every length in px (em is not accepted) and the color written out, since it does not default to the text color.",
                          declaration, property, form);
 }
@@ -2866,6 +2882,76 @@ static void ExpandOverflowValue(const std::string& value, std::vector<StylePrope
     outProps.push_back(py);
 }
 
+// --- joined shapes (ShapeJoin/ShapeParts.h) -------------------------------------------
+
+static std::string_view PropertyNameOf(StylePropertyId id);
+
+// A shape property drops a value it does not take, as every property does, and says so in one line
+// with the values it takes: the author sees no shape and needs the reason.
+static StyleValue RejectShapeValue(StylePropertyId id, const std::string& value, std::string_view takes)
+{
+    const std::string declaration = std::string(PropertyNameOf(id)) + ": " + TrimWhitespace(value);
+    if (IsFirstRefusal(declaration))
+        Logger::Log::Warning("[UI] '{}' is not a value the property takes, so the declaration is ignored. Write {}.",
+                             declaration, takes);
+    return std::monostate{};
+}
+
+// `none`, `add`, `subtract` or `intersect`, then an optional `round <length>`.
+static StyleValue ParseShapeJoinValue(const std::string& value)
+{
+    constexpr std::string_view kTakes = "none, add, subtract or intersect, then optionally 'round <length>'";
+    const std::vector<std::string> words = TokenizeWhitespaceOutsideParens(value);
+    if (words.empty() || (words.size() != 1 && words.size() != 3))
+        return RejectShapeValue(StylePropertyId::ShapeJoin, value, kTakes);
+    ShapeJoinValue join;
+    const std::string operation = ToLowerAscii(words[0]);
+    if (operation == "none")
+        join.Operation = ShapeJoinOperation::None;
+    else if (operation == "add")
+        join.Operation = ShapeJoinOperation::Add;
+    else if (operation == "subtract")
+        join.Operation = ShapeJoinOperation::Subtract;
+    else if (operation == "intersect")
+        join.Operation = ShapeJoinOperation::Intersect;
+    else
+        return RejectShapeValue(StylePropertyId::ShapeJoin, value, kTakes);
+    if (words.size() == 3)
+    {
+        bool ok = false;
+        const float round = ParseFloatPx(words[2], &ok);
+        if (!Ieq(words[1], "round") || !ok || round < 0.0f || join.Operation == ShapeJoinOperation::None)
+            return RejectShapeValue(StylePropertyId::ShapeJoin, value, kTakes);
+        join.RoundPx = round;
+    }
+    return join;
+}
+
+// `auto`, or one of polygon(), circle(), ellipse() and inset().
+static StyleValue ParseShapePartValue(const std::string& value)
+{
+    if (Ieq(TrimWhitespaceView(value), "auto"))
+        return ShapePartValue{};
+    std::optional<BasicShape> shape = ParseBasicShape(value);
+    if (!shape)
+        return RejectShapeValue(StylePropertyId::ShapePart, value,
+                                "auto, or polygon(), circle(), ellipse() or inset() with lengths in px or %");
+    return ShapePartValue{std::make_shared<const BasicShape>(std::move(*shape))};
+}
+
+// `none`, `box` or `parts`.
+static StyleValue ParseShapeGroupValue(const std::string& value)
+{
+    const std::string_view word = TrimWhitespaceView(value);
+    if (Ieq(word, "none"))
+        return ShapeGroupMode::None;
+    if (Ieq(word, "box"))
+        return ShapeGroupMode::Box;
+    if (Ieq(word, "parts"))
+        return ShapeGroupMode::Parts;
+    return RejectShapeValue(StylePropertyId::ShapeGroup, value, "none, box or parts");
+}
+
 // --- the table --------------------------------------------------------------
 
 constexpr StylePropertyId kBorderKeywordTargets[] = {
@@ -3038,6 +3124,9 @@ constexpr PropertyRow kPropertyRows[] = {
     {"selection-color", StylePropertyId::SelectionColor, &ParseColorValue},
     {"transform", StylePropertyId::Transform, &ParseTransformValue},
     {"transform-origin", StylePropertyId::TransformOrigin, &ParseTransformOriginValue},
+    {"shape-join", StylePropertyId::ShapeJoin, &ParseShapeJoinValue},
+    {"shape-part", StylePropertyId::ShapePart, &ParseShapePartValue},
+    {"shape-group", StylePropertyId::ShapeGroup, &ParseShapeGroupValue},
     {"glow", StylePropertyId::Glow, &ParseGlowValue},
     {"transition", StylePropertyId::Transition, &ParseTransitionValue},
 };
@@ -3101,6 +3190,16 @@ static_assert(EveryRowHasAParserOrExpansion(),
               "every kPropertyRows entry needs a Parse or Expand function");
 static_assert(EveryPropertyIdHasARow(),
               "every StylePropertyId needs a kPropertyRows entry (or an explicit exclusion in EveryPropertyIdHasARow)");
+
+static std::string_view PropertyNameOf(StylePropertyId id)
+{
+    for (const PropertyRow& row : kPropertyRows)
+    {
+        if (row.Id == id)
+            return row.Name;
+    }
+    return {};
+}
 
 static const PropertyRow* FindPropertyRow(const std::string& name)
 {
@@ -3285,6 +3384,13 @@ static void AppendBorderRadiusLonghands(const CornerRadiusValue& tl, const Corne
 }
 
 } // namespace
+
+void CSSDetail::ForgetRefusals()
+{
+    RefusalReports& reports = Refusals();
+    std::lock_guard lock(reports.Mutex);
+    reports.Reported.Clear();
+}
 
 std::optional<uint32_t> CSSDetail::TryParseColor(const std::string& value)
 {

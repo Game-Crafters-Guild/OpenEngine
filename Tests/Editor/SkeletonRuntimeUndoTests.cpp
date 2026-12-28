@@ -85,7 +85,7 @@ TEST_F(SkeletonRuntimeUndoTests, DeletedRuntimeIsNotReissuedWhileUndoIsPending)
 
     auto* pose = store.GetRuntime(runtimeId);
     ASSERT_NE(pose, nullptr);
-    pose->CompactSkinMatrices[13] = 4.25f; // a pose the undo should bring back
+    pose->CompactSkinMatrices.Write()[13] = 4.25f; // a pose the undo should bring back
 
     DeleteEntitiesCommand cmd("Delete", &m_World, nullptr, entities);
     cmd.Do();

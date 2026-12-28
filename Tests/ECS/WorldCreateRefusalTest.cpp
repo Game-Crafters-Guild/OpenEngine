@@ -181,7 +181,7 @@ bool CreateFromSignatureHandlePath(World& world, EntityHandle, AllocationDenial&
 bool CloneEntityPath(World& world, EntityHandle first, AllocationDenial& denial)
 {
     denial.Arm();
-    return world.CloneEntity(first).IsValid();
+    return world.CloneEntityBytes(first).IsValid();
 }
 
 bool CreateBatchHandlePath(World& world, EntityHandle, AllocationDenial& denial)
@@ -235,7 +235,7 @@ const std::vector<CreatePath>& AllCreatePaths()
         {"CreateInArchetypeHandle", false, true, &CreateInArchetypeHandlePath},
         {"CreateFromBundleHandle", false, true, &CreateFromBundleHandlePath},
         {"CreateFromSignatureHandle", false, true, &CreateFromSignatureHandlePath},
-        {"CloneEntity", false, true, &CloneEntityPath},
+        {"CloneEntityBytes", false, true, &CloneEntityPath},
         {"CreateBatchHandle", true, false, &CreateBatchHandlePath},
         {"CreateBatchHandleWithComponents", true, true, &CreateBatchHandleWithComponentsPath},
         {"CreateBatchWithInit", true, true, &CreateBatchWithInitPath},

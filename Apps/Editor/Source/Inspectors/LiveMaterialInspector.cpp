@@ -13,7 +13,7 @@ namespace
 {
 
 // The listed inspectors. UI thread: an inspector enters and leaves as it is built and destroyed, and
-// every caller of Undo and Redo, so of RebuildAll, runs there.
+// every caller of RebuildAll (Undo, Redo and a color picker) runs there.
 std::vector<LiveMaterialInspector*> s_Live;
 
 struct PendingRebuild
@@ -50,14 +50,20 @@ LiveMaterialInspector::~LiveMaterialInspector()
     s_Live.erase(std::remove(s_Live.begin(), s_Live.end(), this), s_Live.end());
 }
 
-void LiveMaterialInspector::RebuildAll(const MaterialAsset* material)
+Editor::UndoRedoService* LiveMaterialInspector::UndoOf(const UIElement* inspector)
+{
+    const auto live = std::ranges::find(s_Live, inspector, &LiveMaterialInspector::m_Inspector);
+    return live != s_Live.end() ? (*live)->m_Rebuild.Undo : nullptr;
+}
+
+void LiveMaterialInspector::RebuildAll(MaterialAsset* material, const UIElement* only)
 {
     if (!material)
         return;
     std::vector<PendingRebuild> pending;
     for (const LiveMaterialInspector* live : s_Live)
-        if (live->m_Material == material && live->m_Inspector)
-            pending.push_back({live->m_Material, live->m_Inspector, live->m_InspectorPost, live->m_Rebuild});
+        if (live->m_Inspector && (only ? live->m_Inspector == only : live->m_Material == material))
+            pending.push_back({material, live->m_Inspector, live->m_InspectorPost, live->m_Rebuild});
     for (PendingRebuild& entry : pending)
     {
         UI::UiPostHandle post = entry.InspectorPost;

@@ -8,6 +8,7 @@
 #include <GLFW/glfw3.h>
 #include <GLFW/glfw3native.h>
 #include "MenuIconBitmap_Win32.h"
+#include "Platform/WideText.h"
 #include <algorithm>
 #include <functional>
 #include <memory>
@@ -24,14 +25,6 @@ static int ParseHexChar(char c) {
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
     return 0;
-}
-
-static std::wstring ToWide(const std::string& text) {
-    if (text.empty()) return std::wstring();
-    int len = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), nullptr, 0);
-    std::wstring result(len, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), result.data(), len);
-    return result;
 }
 
 class Win32ContextMenu : public INativeContextMenu {
@@ -66,7 +59,7 @@ public:
         HMENU parent = GetNativeMenu(parentId);
         if (!parent) return 0;
         HMENU sub = CreatePopupMenu();
-        AppendMenuW(parent, MF_POPUP, reinterpret_cast<UINT_PTR>(sub), ToWide(title).c_str());
+        AppendMenuW(parent, MF_POPUP, reinterpret_cast<UINT_PTR>(sub), Platform::Utf8ToWide(title).c_str());
         uint32_t id = m_NextSubMenuId++;
         m_SubMenus[id] = sub;
         return id;
@@ -78,7 +71,7 @@ public:
         if (!parent) return;
         UINT state = MF_STRING;
         if (ItemFlags & MenuItemFlag_Disabled) state |= MF_GRAYED | MF_DISABLED;
-        AppendMenuW(parent, state, commandId, ToWide(title).c_str());
+        AppendMenuW(parent, state, commandId, Platform::Utf8ToWide(title).c_str());
         m_CommandIds.insert(commandId);
         if (ItemFlags != MenuItemFlag_None) {
             m_StaticFlags[commandId] = ItemFlags;

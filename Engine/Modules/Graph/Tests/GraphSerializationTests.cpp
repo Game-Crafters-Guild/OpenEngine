@@ -1,3 +1,4 @@
+#include "Graph/GraphAsset.h"
 #include "Graph/GraphGlslAuthoring.h"
 #include "Graph/GraphModel.h"
 #include "Graph/GraphTypeRegistry.h"
@@ -9,6 +10,8 @@
 
 #include <clocale>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <iterator>
 #include <optional>
 #include <sstream>
@@ -965,4 +968,59 @@ TEST(GraphSerializationTest, MissingPortOnLinkFailsValidate)
     link.TargetPortId = "in";
     model.Links.push_back(std::move(link));
     EXPECT_FALSE(model.Validate());
+}
+
+// A graph save puts a new file in place of the old one and never writes into it, so a save that fails keeps the old
+// graph whole: a hard link to the old file keeps its bytes. The file takes the LF line ends of the text assets.
+TEST(GraphSerializationTest, ASaveReplacesTheGraphFileAndDoesNotWriteIntoIt)
+{
+    const std::filesystem::path folder = std::filesystem::temp_directory_path() / "ge_graph_save_replaces";
+    std::error_code ec;
+    std::filesystem::remove_all(folder, ec);
+    std::filesystem::create_directories(folder);
+    const std::filesystem::path file = folder / "Logic.graph";
+    std::ofstream(file, std::ios::binary) << "old graph";
+    std::filesystem::create_hard_link(file, folder / "Logic.link");
+
+    Model model;
+    model.KindId.assign(kKindIdGameLogic);
+    ASSERT_TRUE(GameEngine::SaveGraphToPath(model, file));
+
+    std::ifstream link(folder / "Logic.link", std::ios::binary);
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(link), std::istreambuf_iterator<char>()), "old graph");
+    link.close();
+    std::ifstream saved(file, std::ios::binary);
+    const std::string text{std::istreambuf_iterator<char>(saved), std::istreambuf_iterator<char>()};
+    saved.close();
+    EXPECT_EQ(text, ToJson(model));
+    EXPECT_EQ(text.find('\r'), std::string::npos);
+    std::filesystem::remove_all(folder, ec);
+}
+
+// Some programs write the ending of a file in capitals. A material graph in such a file is the same shader text, so a
+// save does not put JSON into it, and the file loads.
+TEST(GraphSerializationTest, AMaterialGraphInAFileWithAnEndingInCapitalsStaysAShader)
+{
+    const std::filesystem::path folder = std::filesystem::temp_directory_path() / "ge_graph_ending_in_capitals";
+    std::error_code ec;
+    std::filesystem::remove_all(folder, ec);
+    std::filesystem::create_directories(folder / "Capitals");
+    std::filesystem::create_directories(folder / "Small");
+    const std::filesystem::path file = folder / "Capitals" / "Rust.GLSL";
+
+    Model model;
+    model.KindId.assign(kKindIdMaterial);
+    Node color;
+    color.Id = "node_color";
+    color.TypeId = "ColorConstant";
+    color.Ports.push_back({"result", PortDirection::Out, "float3", "Result"});
+    model.Nodes.push_back(std::move(color));
+
+    const std::optional<std::string> saved = GameEngine::SaveGraphToPath(model, file);
+    ASSERT_TRUE(saved.has_value());
+    EXPECT_EQ(saved, GameEngine::SaveGraphToPath(model, folder / "Small" / "Rust.glsl"));
+    EXPECT_NE(*saved, ToJson(model));
+    GameEngine::GraphAsset asset(GameEngine::GUID::Generate(), file);
+    EXPECT_TRUE(asset.Load());
+    std::filesystem::remove_all(folder, ec);
 }

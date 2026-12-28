@@ -20,7 +20,6 @@ namespace GameEngine
 // cook (TryLoadViaCook), so only it has cooked artifacts for the reader to read first.
 enum class TextureBytesDecoder
 {
-    Dds,
     Ktx,
     Svg,
     Source,
@@ -75,5 +74,12 @@ TextureCookResolution ResolveTextureCookPlan(const TextureMetaLookup& meta, cons
                                              const String& extensionLower,
                                              [[maybe_unused]] FunctionRef<std::optional<uint64>()> sourceHash,
                                              TextureCookPlan& plan);
+
+// The plan of the image that the model `modelGuid` embeds, whose artifacts `artifactGuid` names. A package
+// does not cook: the plan names the payload that its export wrote (StagePackagedTextureCooks).
+TextureCookResolution ResolveEmbeddedTextureCookPlan(const AssetRegistry& registry, const GUID& artifactGuid,
+                                                     const String& extensionLower, const GUID& modelGuid,
+                                                     uint64 contentHash, const TextureCookInputs& inputs,
+                                                     TextureCookPlan& plan);
 
 } // namespace GameEngine

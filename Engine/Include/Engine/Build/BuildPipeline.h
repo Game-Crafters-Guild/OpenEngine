@@ -4,15 +4,19 @@
 #include "Assets/Packages/PackageResolver.h"
 #include "Engine/Build/AssetCollector.h"
 #include "Engine/Build/CancellableShellProcess.h"
+#include "Engine/Build/EditorOnlyComponentNames.h"
 #include "Engine/Build/FarFormExport.h"
 #include "Engine/Build/GameConfig.h"
 
 #include <atomic>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace GameEngine {
@@ -29,6 +33,7 @@ class NativeScriptManager;
 
 struct ShippedScriptSources;
 struct DesktopMaterialCookInputs;
+struct ExportScriptFiles;
 class ShipRules;
 
 struct BuildSettings
@@ -114,7 +119,8 @@ struct BuildStep
 /// Orchestrates the complete game build process.
 ///
 /// Execution order (all output goes to a staging dir; renamed to final output on success):
-///  0. WaitForNativeModuleBuilds — before anything reads a native module build record
+///  0. WaitForNativeModuleBuilds — before anything reads a native module build record;
+///     then DescribeOutputFolderRefusal
 ///  1. PreparePlayerProject   — copy template if needed, generate CMakeLists.txt
 ///  2. hooks: PreCompile
 ///  3. CompilePlayer          — cmake configure + build
@@ -125,7 +131,8 @@ struct BuildStep
 ///  7. hooks: PreAssetCopy    — receives mutable AssetManifest& (baking hooks go here)
 ///  8. CopyAssets             — copies files listed in manifest
 ///  9. CopyEngineShaders      — engine shaders (not GUID-tracked)
-///     9a. CookMaterialVariants — MaterialVariantCook's packages for every material the export staged,
+///     9a. WriteExportMeshLayouts — reads each shipped model once: its mesh boxes for step 13, its layouts for 9b
+///     9b. CookMaterialVariants — MaterialVariantCook's packages for every material the export staged,
 ///     every material of its enabled packages and the engine's built-in ones into the content root's
 ///     `.Cache/Shaders`, the read-only shader cache the packaged game probes first
 /// 10. hooks: PostAssetCopy
@@ -136,7 +143,8 @@ struct BuildStep
 ///     Assets/, one per staged package) + Packages/packages.index (Player mount list),
 ///     then the texture and LOD cooks, the far forms (ExportFarForms) and every staged asset's parser cook
 /// 14. hooks: PrePackage
-/// 15. FinalizeOutput         — rename staging/ -> outputDir/ on success
+/// 15. PromoteFinishedExport  — check the output folder again, write the export record, then rename
+///     staging/ -> outputDir/ (a macOS bundle: FinalizeOutput moves only the bundle)
 class BuildPipeline
 {
 public:
@@ -147,10 +155,23 @@ public:
     /// RegisterStep hook external steps use. `nativeModuleBuilds` is the
     /// editor's native module builder that Execute waits for before it reads
     /// any build record; nullptr where no module builds run in this process
-    /// (the export then reads the records as they are).
+    /// (the export then reads the records as they are). Make the pipeline on the
+    /// main thread, when the export starts: it reads the component registries.
     explicit BuildPipeline(NativeScripting::NativeScriptManager* nativeModuleBuilds);
 
+    /// The components that this export takes out of its scenes: those of the moment when the pipeline was made, or of
+    /// the next Tick of the native module builds when they loaded a module since then. So the export's job does not
+    /// read the component registries, which the main thread changes. Null, with `outError`, when the export is
+    /// cancelled or the editor closes before that Tick. Call it on the thread of the export.
+    const EditorOnlyComponentNames* TakeEditorOnlyComponents(std::string& outError);
+
     bool Execute(const BuildSettings& settings, ProgressCallback progressCb);
+
+    /// Empty when an export may replace `settings.outputDirectory`; else the refusal, which states the fix. It refuses
+    /// the project root and its ancestors, and else asks DescribeUnrecordedEntriesRefusal (not for a macOS bundle,
+    /// which replaces only itself). Execute and the Web export refuse with it before their first step that writes,
+    /// and the Build panel asks before it starts an export.
+    static std::string DescribeOutputFolderRefusal(const BuildSettings& settings);
 
     /// Preflight for the packaged C# compile steps: resolve the dotnet
     /// executable via the engine's shared discovery (the staged SDK manifest's
@@ -194,7 +215,7 @@ public:
     /// when `linkConfig` is not `engineConfig` while the export stages native modules
     /// (`nativeModules` names them, empty for none): they are built against this editor's own
     /// configuration, so their engine classes would lay out differently from the shipped
-    /// engine's (#2806).
+    /// engine's.
     static PackagedEngineRuntime ResolvePackagedEngineRuntime(const BuildSettings& settings,
                                                               std::string_view linkConfig,
                                                               std::string_view engineConfig,
@@ -234,6 +255,10 @@ public:
 
     void RegisterStep(BuildStep step);
 
+protected:
+    // False: the export holds no cooked material programs, and says so. Only a test's own pipeline turns it off.
+    bool m_CooksMaterials = true;
+
 private:
     bool ExecuteImpl(const BuildSettings& settings);
 
@@ -269,15 +294,27 @@ private:
     // recorded stages in the same folders.
     DesktopMaterialCookInputs MakeMaterialCookInputs(const std::filesystem::path& contentRoot,
                                                      const BuildSettings& s) const;
+    // `inputs`: from MakeMaterialCookInputs, with the files of WriteExportMeshLayouts in it.
     bool CookMaterialVariants(const std::filesystem::path& contentRoot, const BuildSettings& s,
-                              const AssetManifest& manifest, const ShipRules& shipRules);
-    // Writes the (material, vertex layout) pairs the shipped meshes of `manifest` draw beyond the cook's fixed layouts,
-    // each material named as the cook of `inputs` names it, plus the union for each material `shipRules` ships always.
-    // The file it wrote; empty, and an old file removed, with no pair; empty with a warning when the write fails.
+                              const AssetManifest& manifest, DesktopMaterialCookInputs inputs);
+    // Loads each shipped model once: keeps its mesh boxes in m_ShippedMeshBounds, and writes the (material, vertex
+    // layout) pairs that the cook of inputs does not know, plus the union for each material that always ships.
+    // Returns the file: empty with no pair, or a failed write (a warning). importedMaterials gets the sets' folder.
     std::filesystem::path WriteExportMeshLayouts(const BuildSettings& s, const AssetManifest& manifest,
-                                                 const ShipRules& shipRules, const DesktopMaterialCookInputs& inputs);
-    // Writes the world passes that the graph and the staged scenes and prefabs of `manifest` reach, for the
-    // material cook. The file, or empty with a warning when the graph cannot be read.
+                                                 const ShipRules& shipRules, const DesktopMaterialCookInputs& inputs,
+                                                 std::filesystem::path& importedMaterials);
+    // The script files of this export that can name an effect's component (ExportScriptFilesToRead): the project's
+    // and each package's native module, the game's Player sources and the headers that they include, and for a
+    // development export the managed assemblies of the C# scripts and the NuGet assemblies that they link.
+    ExportScriptFiles ExportScriptFilesOf(const BuildSettings& s) const;
+    // Writes the staged textures of `manifest` with their GUIDs for the material cook (WriteMaterialCookTextures).
+    // Returns the file, or empty with a warning when it cannot be written.
+    std::filesystem::path WriteExportCookTextures(const BuildSettings& s, const std::filesystem::path& contentRoot,
+                                                  const AssetManifest& manifest);
+    // Writes the world passes that the graph, the staged scenes and prefabs of `manifest` and the game's script
+    // files reach, for the material cook. A script file that cannot be read, or a code module with no binary, adds
+    // every effect, with a warning.
+    // The file, or empty with a warning when the graph cannot be read: the cook then cooks every world pass of its table.
     std::filesystem::path WriteExportWorldPassReach(const BuildSettings& s, const AssetManifest& manifest);
     bool CompileMetalLibraries(const std::filesystem::path& contentRoot, const BuildSettings& s);
 #if defined(__APPLE__)
@@ -328,7 +365,21 @@ private:
     // Player-context (runtime-only) code modules, and the session's registered
     // package mounts (for mid-session enable/disable drift attribution).
     PackageResolution m_PackageResolution;
+    // The ship rules that the export's asset collection read. The later steps of the export use them, the package
+    // step's walk included.
+    ShipRules m_ShipRules;
+    // The boxes of each shipped model's meshes (EncodeMeshBounds), from the models that WriteExportMeshLayouts loads.
+    // The manifest ships them, so the game knows a model's size before it reads the file.
+    FlatMap<GUID, std::string> m_ShippedMeshBounds;
     std::vector<PackageCodeModule> m_PackageRuntimeModules;
+    // The reach components that the C# code of this export's NativeAOT publish names, read before the export removes
+    // the publish's scratch; `Unread` is the first file it could not read. Empty when no publish ran.
+    struct NativeAotScriptReach
+    {
+        std::unordered_set<std::string> Components;
+        std::filesystem::path Unread;
+    };
+    std::optional<NativeAotScriptReach> m_NativeAotScriptReach;
     std::vector<std::string> m_SessionMountedPackageAliases;
     // Where the packaged Engine and GameEngine.Native come from: the runtime of the
     // configuration the player links (ResolvePlayerEngineRuntime). Empty for targets
@@ -340,6 +391,8 @@ private:
     // instead of the editor's own directory. Empty for same-flavor builds.
     std::vector<std::filesystem::path> m_CrossFlavorVcpkgBinDirs;
     NativeScripting::NativeScriptManager* m_NativeModuleBuilds = nullptr;
+    EditorOnlyComponentNames m_EditorOnlyComponents;
+    std::uint64_t m_BuildsOfEditorOnlyComponents = 0; // AppliedBuildCount when they were read
     // One pipeline runs one Execute: the flag only ever goes from false to true,
     // so a cancel that lands before Execute starts is kept.
     std::atomic<bool> m_CancelRequested{false};

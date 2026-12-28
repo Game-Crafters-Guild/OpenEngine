@@ -9,10 +9,13 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 #include "Assets/FileWatchingService.h"
+#include "HangGuard.h"
 #include "TestTempDir.h"
 #include "Types/PathUtils.h"
 
@@ -20,7 +23,8 @@ using namespace GameEngine;
 
 namespace
 {
-constexpr auto kEventDeadline = std::chrono::seconds(10);
+// Only ends a wait for a result that never comes.
+constexpr auto kEventDeadline = GameEngine::Tests::kHangGuard;
 // Lets the test thread enter a blocking call before another thread releases it.
 constexpr auto kGateDelay = std::chrono::milliseconds(200);
 // A directory name with a letter that no Windows single-byte code page holds, spelled by its code point.
@@ -211,17 +215,7 @@ TEST(FileWatchingService, OneUnwatchableDirectoryDoesNotDisableTheRest)
         << "one unwatchable directory disabled watching for every other subscriber";
 
     // ...and the healthy directory actually delivers.
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    for (int revision = 0; !goodDelivered.load() &&
-                           std::chrono::steady_clock::now() < deadline; ++revision)
-    {
-        {
-            std::ofstream out(good / "probe.txt", std::ios::trunc);
-            out << "revision " << revision;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    }
-    EXPECT_TRUE(goodDelivered.load())
+    EXPECT_TRUE(RewriteUntil(good / "probe.txt", [&] { return goodDelivered.load(); }))
         << "the watchable directory delivered no events while a sibling was unwatchable";
 
     service.StopWatching();
@@ -549,6 +543,79 @@ TEST(FileWatchingService, ADirectoryWhoseNameStartsWithTwoDotsReusesItsParentsWa
         EXPECT_EQ(service.GetStats().TotalDirectories, before.TotalDirectories + 1)
             << "the subscription on the child made a watcher of its own";
     }
+}
+
+// A subscription that covers only the old path of a rename hears that the file went away. One that covers both
+// paths, or only the new one, hears the rename. The rename comes first: the owner of both must move the file before the
+// file goes away.
+TEST(FileWatchingService, AFileThatLeavesAPatternIsDeletedForItsSubscription)
+{
+    namespace fs = std::filesystem;
+
+    FileWatchingService& service = FileWatchingService::GetInstance();
+    service.StopWatching();
+
+    const TestUtils::ScopedTempDir root{TestUtils::MakeUniqueTempDirectory("ge_filewatcher_leaves")};
+    const fs::path inside = root.Path() / "scripts";
+    const fs::path outside = root.Path() / "attic";
+    ASSERT_TRUE(fs::create_directory(inside));
+    ASSERT_TRUE(fs::create_directory(outside));
+    std::ofstream(inside / "Door.cs") << "door";
+
+    std::mutex heardMutex;
+    std::vector<FileChangeEvent> heardInside;
+    std::vector<FileChangeEvent> heardEverywhere;
+    std::vector<FileChangeType> order;
+    const auto record = [&heardMutex, &order](std::vector<FileChangeEvent>& heard) {
+        return [&heardMutex, &order, &heard](const FileChangeEvent& event) {
+            std::lock_guard<std::mutex> lock(heardMutex);
+            if (event.Path.filename() != "Door.cs")
+                return;
+            heard.push_back(event);
+            order.push_back(event.Type);
+        };
+    };
+    std::atomic<int> probeCalls{0};
+    const FileWatchSubscription everywhere =
+        service.Subscribe(FilePattern(root.Path(), ".*", {".cs"}, true), record(heardEverywhere));
+    const FileWatchSubscription scripts = service.Subscribe(FilePattern(inside, ".*", {".cs"}, true), record(heardInside));
+    const FileWatchSubscription probe = service.Subscribe(FilePattern(root.Path(), ".*", {".txt"}, true),
+                                                          [&probeCalls](const FileChangeEvent&) { ++probeCalls; });
+    ASSERT_TRUE(service.StartWatching());
+    ASSERT_TRUE(RewriteUntil(root.Path() / "probe.txt", [&probeCalls] { return probeCalls.load() > 0; }));
+
+    const auto waitFor = [&heardMutex](const std::vector<FileChangeEvent>& heard, size_t count) {
+        const auto deadline = std::chrono::steady_clock::now() + kEventDeadline;
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            {
+                std::lock_guard<std::mutex> lock(heardMutex);
+                if (heard.size() >= count)
+                    return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return false;
+    };
+    fs::rename(inside / "Door.cs", outside / "Door.cs");
+    ASSERT_TRUE(waitFor(heardEverywhere, 1)) << "the rename was not reported";
+    EXPECT_TRUE(waitFor(heardInside, 1)) << "the subscription on the old folder heard nothing";
+    fs::rename(outside / "Door.cs", inside / "Door.cs");
+    ASSERT_TRUE(waitFor(heardEverywhere, 2)) << "the rename back was not reported";
+    ASSERT_TRUE(waitFor(heardInside, 2)) << "the subscription on the new folder heard nothing";
+    service.StopWatching();
+
+    ASSERT_EQ(heardEverywhere.size(), 2u);
+    EXPECT_EQ(heardEverywhere[0].Type, FileChangeType::Renamed);
+    EXPECT_EQ(heardEverywhere[1].Type, FileChangeType::Renamed);
+    ASSERT_EQ(heardInside.size(), 2u);
+    EXPECT_EQ(heardInside[0].Type, FileChangeType::Deleted);
+    EXPECT_EQ(heardInside[0].Path.parent_path().filename(), "scripts");
+    EXPECT_TRUE(heardInside[0].OldPath.empty());
+    EXPECT_EQ(heardInside[1].Type, FileChangeType::Renamed);
+    EXPECT_EQ(heardInside[1].OldPath.parent_path().filename(), "attic");
+    EXPECT_EQ(order, (std::vector<FileChangeType>{FileChangeType::Renamed, FileChangeType::Deleted,
+                                                  FileChangeType::Renamed, FileChangeType::Renamed}));
 }
 
 TEST(FileWatchingService, SubscribingUnderRecursiveAncestorReusesWatcher)

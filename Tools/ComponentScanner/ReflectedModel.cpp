@@ -5,6 +5,11 @@
 namespace GameEngine::ComponentScanner
 {
 
+const EnumDecl* EnumTable::Of(const ReflectedField& field) const
+{
+    return field.IncludedEnum ? Included.Find(*field.IncludedEnum) : Match(field.Type);
+}
+
 const EnumDecl* EnumTable::Match(std::string_view fieldType) const
 {
     if (TrimAnyOfView(fieldType, Lexical::kWhiteSpace).empty())

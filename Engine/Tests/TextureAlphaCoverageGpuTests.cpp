@@ -33,6 +33,7 @@
 #include <map>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -71,6 +72,17 @@ struct TextureCoverageUploadTestAccess
     {
         std::lock_guard lock(service.m_PendingTexturesMutex);
         ++service.m_TextureEpochByGuid[texture];
+    }
+    static void FillImageSlots(TextureService& service, TextureHandle texture)
+    {
+        BindlessTextureDesc desc{};
+        desc.textureHandle = texture;
+        desc.debugName = "Coverage";
+        const uint32_t count = service.m_Device->GetCapabilities().maxBindlessTextures;
+        const uint32_t used = service.m_Bindless->GetStats().totalBindlessTextures;
+        // Reserve the remaining slots in the manager without uploading more textures.
+        for (uint32_t slot = used + 1; slot < count; ++slot)
+            ASSERT_NE(service.m_Bindless->CreateBindlessTexture(desc), kInvalidBindlessTexture);
     }
     static bool Uploaded(TextureService& service, const GUID& texture)
     {
@@ -308,8 +320,8 @@ class TextureCoverageGPU : public testing::Test
         return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
     }
     // Binds `texture` to the albedo slot of a new material with `alphaMode` and `cutoff`, as the
-    // editor binds a material document.
-    void AssignAlbedo(const GUID& texture, MaterialAlphaMode alphaMode, float cutoff)
+    // editor binds a material document. Returns the material.
+    GUID AssignAlbedo(const GUID& texture, MaterialAlphaMode alphaMode, float cutoff)
     {
         MaterialDocument doc{};
         doc.schemaVersion = 3;
@@ -322,6 +334,31 @@ class TextureCoverageGPU : public testing::Test
         EXPECT_NE(m_Materials.Register(material, doc), nullptr);
         doc.textures["albedoMap"] = texture.ToString();
         m_Textures.UpdateMaterialTextures(material, doc);
+        return material;
+    }
+    // Uploads `texture` for the albedo slot of a new material and returns the material.
+    GUID ShowOnAMaterial(const GUID& texture)
+    {
+        const GUID material = AssignAlbedo(texture, MaterialAlphaMode::Opaque, .5f);
+        EXPECT_TRUE(WaitForUpload(texture).IsValid());
+        WaitForMaterialBinding(material);
+        return material;
+    }
+    // Feeds the asset manager and the upload drain until `done`, at most 20 s, and expects the albedo slot of
+    // `material` to show a texture that is alive after each flush.
+    template <typename Done>
+    void PumpWhileTheSlotShowsATexture(const GUID& material, Done done)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (!done() && std::chrono::steady_clock::now() < deadline)
+        {
+            EngineCore::GetInstance().GetAssetManager().Update();
+            m_Textures.FlushPendingUploads();
+            const TextureHandle shown = m_Materials.Find(material)->GetTexture(HashStringId("albedoMap"));
+            ASSERT_TRUE(shown.IsValid()) << "the slot went back to its default";
+            ASSERT_TRUE(m_Device->IsTextureAlive(shown)) << "the slot shows a destroyed texture";
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
     }
     // AssignAlbedo at the probe's cutoff, then the texture's upload once the bind has loaded it.
     TextureHandle BindAlbedo(const GUID& texture, MaterialAlphaMode alphaMode)
@@ -622,6 +659,42 @@ TEST_F(TextureCoverageGPU, AHotSwapRetiresTheOldVarianceCompanionWithTheOldTextu
     EXPECT_NE(bound->GetNormalVarianceIndex(), oldLane);
     EXPECT_FALSE(m_Device->IsTextureAlive(oldParent)) << "the swap kept the old texture alive";
     EXPECT_FALSE(m_Device->IsTextureAlive(oldCompanion)) << "the swap retired the old texture but not its companion";
+}
+
+TEST_F(TextureCoverageGPU, AHotSwapWithoutAnImageSlotKeepsTheUploadedPairAndBindsSafeDefaults)
+{
+    using Access = Engine::Renderer::TextureCoverageUploadTestAccess;
+    const GUID material = GUID::Generate();
+    GUID texture;
+    BindCookedNormalMap(material, texture);
+    if (IsSkipped() || HasFatalFailure())
+        return;
+
+    const auto* bound = m_Materials.Find(material);
+    const auto oldParent = Access::Cached(m_Textures, texture);
+    const auto oldCompanion = Access::CachedCompanion(m_Textures, texture);
+    ASSERT_TRUE(m_Device->IsTextureAlive(oldParent));
+    ASSERT_TRUE(m_Device->IsTextureAlive(oldCompanion));
+    const uint32_t flatNormal = m_Textures.DefaultFlatNormalBindlessIndex();
+    const uint32_t black = m_Textures.DefaultBlackBindlessIndex();
+    ASSERT_NE(flatNormal, 0u);
+    ASSERT_NE(black, 0u);
+    ASSERT_NE(bound->GetBindlessTextureIndex(Engine::Renderer::TextureSlot::kNormal), flatNormal);
+    ASSERT_NE(bound->GetNormalVarianceIndex(), black);
+    ASSERT_NO_FATAL_FAILURE(Access::FillImageSlots(m_Textures, oldParent));
+
+    m_Textures.RequestReupload(texture);
+    m_Textures.FlushPendingUploads();
+
+    const auto newParent = Access::Cached(m_Textures, texture);
+    const auto newCompanion = Access::CachedCompanion(m_Textures, texture);
+    EXPECT_EQ(bound->GetBindlessTextureIndex(Engine::Renderer::TextureSlot::kNormal), flatNormal);
+    EXPECT_EQ(bound->GetNormalVarianceIndex(), black);
+    EXPECT_EQ(bound->GetTexture(HashStringId("normalMap")), newParent);
+    EXPECT_TRUE(m_Device->IsTextureAlive(newParent));
+    EXPECT_TRUE(m_Device->IsTextureAlive(newCompanion));
+    EXPECT_FALSE(m_Device->IsTextureAlive(oldParent));
+    EXPECT_FALSE(m_Device->IsTextureAlive(oldCompanion));
 }
 
 // Cooks a 64x64 normal map, binds it to a new material's normal slot and waits for the bind.
@@ -1124,7 +1197,7 @@ TEST_F(TextureCoverageGPU, AMaskBindWritesNothingOnAPackageTexture)
     EXPECT_EQ(Stored(assets / "leaf.tga", kTextureAlphaCoverageMetaKey), "");
 }
 
-// The raw upload of a source the policy cannot correct (SVG here; KTX and DDS take the same
+// The raw upload of a source the policy cannot correct (SVG here; KTX takes the same
 // branch) loads under the default, which turns itself off.
 TEST_F(TextureCoverageGPU, ARawUploadThatCannotCarryCoverageLoadsUnderTheDefault)
 {
@@ -1158,6 +1231,88 @@ TEST_F(TextureCoverageGPU, AHotSwapReuploadsACookSourceFromItsResidentInstance)
     EXPECT_EQ(std::count_if(lines.begin(), lines.end(), [&](const std::string& line)
                             { return line.find(name) != std::string::npos && line.find("raw") != std::string::npos; }),
               0) << "the swap decoded the texture";
+}
+
+// A cook source that left memory loads anew for a hot swap. Its slot shows the old texture until the new upload
+// takes the place of it.
+TEST_F(TextureCoverageGPU, AHotSwapOfATextureThatLeftMemoryLandsWithItsLoad)
+{
+    using Access = Engine::Renderer::TextureCoverageUploadTestAccess;
+    const GUID texture = Register(Image(), false);
+    const GUID material = ShowOnAMaterial(texture);
+    const TextureHandle before = Access::Cached(m_Textures, texture);
+    ASSERT_TRUE(before.IsValid());
+
+    EngineCore::GetInstance().GetAssetManager().UnregisterLoadedAsset(texture);
+    m_Textures.RequestReupload(texture);
+    ASSERT_NO_FATAL_FAILURE(PumpWhileTheSlotShowsATexture(
+        material, [&] { return Access::Cached(m_Textures, texture) != before; }));
+    const TextureHandle after = Access::Cached(m_Textures, texture);
+    EXPECT_TRUE(after.IsValid());
+    EXPECT_NE(after, before) << "the new upload was dropped";
+    EXPECT_EQ(m_Materials.Find(material)->GetTexture(HashStringId("albedoMap")), after);
+    EXPECT_FALSE(m_Device->IsTextureAlive(before)) << "the old texture stayed on the GPU";
+}
+
+// When that load fails, the slot keeps the old texture and the next swap still finds it.
+TEST_F(TextureCoverageGPU, AHotSwapWhoseLoadFailsKeepsTheOldTextureAndItsSlots)
+{
+    using Access = Engine::Renderer::TextureCoverageUploadTestAccess;
+    const fs::path path = Image();
+    const GUID texture = Register(path, false);
+    const GUID material = ShowOnAMaterial(texture);
+    const TextureHandle before = Access::Cached(m_Textures, texture);
+    ASSERT_TRUE(before.IsValid());
+
+    EngineCore::GetInstance().GetAssetManager().UnregisterLoadedAsset(texture);
+    ASSERT_TRUE(fs::remove(path));
+    m_Textures.RequestReupload(texture);
+    m_Textures.FlushPendingUploads();
+    ASSERT_NO_FATAL_FAILURE(PumpWhileTheSlotShowsATexture(
+        material, [&] { return !Access::HasLoadHandle(m_Textures, texture); }));
+    EXPECT_FALSE(Access::HasLoadHandle(m_Textures, texture)) << "the load never ended";
+    EXPECT_EQ(Access::Cached(m_Textures, texture), before);
+    EXPECT_EQ(m_Textures.CountMaterialsReferencingTextureForTesting(texture), 1u);
+}
+
+// A load can also fail inside the call that asks for it: the cook reads this file type, but the asset manager has no
+// loader for it. The slot keeps the old texture, and the next swap finds the slot.
+TEST_F(TextureCoverageGPU, ALoadThatFailsInsideTheHotSwapLeavesTheSlotToTheNextSwap)
+{
+    using Access = Engine::Renderer::TextureCoverageUploadTestAccess;
+    auto& assets = EngineCore::GetInstance().GetAssetManager();
+    const fs::path source = Image();
+    const fs::path path = fs::path(source).replace_extension(".pgm");
+    fs::rename(source, path);
+    const auto id = assets.GetRegistry().RegisterAssetByPath(path);
+    ASSERT_TRUE(id.IsOk());
+    const GUID texture = id.Value();
+    // Each registration takes a new instance: UnregisterLoadedAsset frees the pixels of the old one.
+    const auto registerLoaded = [&assets, &texture, &path]
+    {
+        const auto loaded = MakeShared<TextureAsset>(texture, path);
+        ASSERT_TRUE(loaded->Load());
+        assets.RegisterLoadedAsset(texture, loaded);
+    };
+    ASSERT_NO_FATAL_FAILURE(registerLoaded());
+    const GUID material = ShowOnAMaterial(texture);
+    const TextureHandle before = Access::Cached(m_Textures, texture);
+    ASSERT_TRUE(before.IsValid());
+
+    assets.UnregisterLoadedAsset(texture);
+    m_Textures.RequestReupload(texture);
+    m_Textures.FlushPendingUploads();
+    EXPECT_EQ(Access::Cached(m_Textures, texture), before);
+    EXPECT_EQ(m_Textures.CountMaterialsReferencingTextureForTesting(texture), 1u) << "the failed load released the slot";
+
+    ASSERT_NO_FATAL_FAILURE(registerLoaded());
+    m_Textures.RequestReupload(texture);
+    m_Textures.FlushPendingUploads();
+    const TextureHandle after = Access::Cached(m_Textures, texture);
+    EXPECT_NE(after, before) << "the next swap kept the old texture";
+    EXPECT_TRUE(m_Device->IsTextureAlive(after));
+    EXPECT_EQ(m_Materials.Find(material)->GetTexture(HashStringId("albedoMap")), after)
+        << "the slot shows a texture that the swap destroyed";
 }
 
 // Switching a skybox's HDRI: the new one loads and cooks on a worker, and until it lands the sky
@@ -1238,6 +1393,113 @@ TEST_F(TextureCoverageGPU, SwitchingASkyboxHdriKeepsTheSkyOnALiveTextureUntilThe
     }
     EXPECT_TRUE(landed) << "the second HDRI never reached the sky";
     EXPECT_FALSE(Access::Uploaded(services.Textures(), first)) << "the replaced HDRI stayed on the GPU";
+}
+
+// A material that reads a known texture in a new role changes its import settings. The asset can have left memory
+// by then: every slot shows the old texture until the upload under the new settings takes its place.
+TEST_F(TextureCoverageGPU, ANewRoleKeepsTheOldTextureUntilTheNewUploadIsReady)
+{
+    using Access = Engine::Renderer::TextureCoverageUploadTestAccess;
+    const GUID texture = RegisteredSparseLeaves().second;
+    const GUID opaque = ShowOnAMaterial(texture);
+    const TextureHandle before = Access::Cached(m_Textures, texture);
+    ASSERT_TRUE(before.IsValid());
+
+    EngineCore::GetInstance().GetAssetManager().UnregisterLoadedAsset(texture);
+    // Mask opacity turns the texture's alpha coverage on.
+    const GUID masked = AssignAlbedo(texture, MaterialAlphaMode::Mask, .4f);
+    const StringId albedo = HashStringId("albedoMap");
+    EXPECT_EQ(m_Materials.Find(masked)->GetTexture(albedo), before);
+    ASSERT_NO_FATAL_FAILURE(PumpWhileTheSlotShowsATexture(
+        opaque, [&] { return Access::Cached(m_Textures, texture) != before; }));
+    const TextureHandle after = Access::Cached(m_Textures, texture);
+    EXPECT_NE(after, before) << "the new settings never reached the GPU";
+    EXPECT_EQ(m_Materials.Find(opaque)->GetTexture(albedo), after);
+    EXPECT_EQ(m_Materials.Find(masked)->GetTexture(albedo), after);
+}
+
+// Two Mask materials with different cutoffs share an image: it loads for the first cutoff, then for the lower one. Each
+// cook runs once, and the next start of the project reads both from the disk.
+TEST_F(TextureCoverageGPU, AnImageThatTwoMaterialsReadAtTwoCutoffsCooksForEachOnce)
+{
+    auto& assets = EngineCore::GetInstance().GetAssetManager();
+    const auto [path, texture] = RegisteredSparseLeaves();
+    const auto payload = [&assets, texture = texture]
+    {
+        const auto held = std::dynamic_pointer_cast<TextureAsset>(assets.GetAsset(texture));
+        return held ? held->GetPayloadName() : String();
+    };
+    std::vector<GUID> materials;
+    std::vector<std::string> lines;
+    TestLog::ScopedEngineLogCapture capture(&lines);
+    for (const char* start : {"first start", "next start"})
+    {
+        SCOPED_TRACE(start);
+        // A start holds no material and no texture, and it works the cutoff out again from the materials. The materials
+        // leave first: a texture that a material still names loads again when it is evicted.
+        for (const GUID& material : std::exchange(materials, {}))
+        {
+            m_Textures.OnMaterialUnregistered(material);
+            m_Materials.Unregister(material);
+        }
+        assets.UnregisterLoadedAsset(texture);
+        m_Textures.Evict(texture);
+        assets.GetRegistry().RemoveMetaValue(path, kTextureAlphaCutoffMetaKey);
+        assets.GetRegistry().RemoveMetaValue(path, kTextureAlphaCoverageMetaKey);
+        materials.push_back(AssignAlbedo(texture, MaterialAlphaMode::Mask, .42f));
+        ASSERT_TRUE(WaitForUpload(texture).IsValid());
+        const String first = payload();
+        ASSERT_FALSE(first.empty());
+        materials.push_back(AssignAlbedo(texture, MaterialAlphaMode::Mask, .4f));
+        WaitForMaterialBinding(materials.back());
+        ASSERT_NO_FATAL_FAILURE(
+            PumpWhileTheSlotShowsATexture(materials.back(), [&] { return payload() != first; }));
+        EXPECT_NE(payload(), first) << "the lower cutoff never arrived";
+    }
+    Logger::Log::Flush();
+    const std::string cookOfThisImage = "Texture cook: " + path.stem().string() + " -> ";
+    EXPECT_EQ(std::count_if(lines.begin(), lines.end(), [&cookOfThisImage](const std::string& line)
+                            { return line.find(cookOfThisImage) != std::string::npos &&
+                                     line.find(" started") != std::string::npos; }),
+              2) << "a cook ran again";
+}
+
+// A reload of a loaded texture reaches the frame with no frame in between that has no texture for a system that asks
+// for it by GUID. A texture whose asset leaves memory goes with it.
+TEST_F(TextureCoverageGPU, AReloadedTextureIsReplacedInItsFrameAndAnUnloadedOneIsEvicted)
+{
+    using Access = Engine::Renderer::TextureCoverageUploadTestAccess;
+    auto& assets = EngineCore::GetInstance().GetAssetManager();
+    Engine::Renderer::RenderServices services;
+    ASSERT_TRUE(services.Initialize(m_Device.get()));
+    // Shut down on every exit, a failed ASSERT included: the services hold device resources.
+    struct ServicesShutdown
+    {
+        Engine::Renderer::RenderServices& Services;
+        ~ServicesShutdown() { Services.Shutdown(); }
+    } shutdown{services};
+    const fs::path path = Image();
+    const GUID texture = Register(path, false);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (!services.Textures().GetOrUpload(texture).IsValid() && std::chrono::steady_clock::now() < deadline)
+    {
+        assets.Update();
+        services.Textures().FlushPendingUploads();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const TextureHandle before = services.Textures().GetOrUpload(texture);
+    ASSERT_TRUE(before.IsValid());
+
+    assets.GetEventDispatcher().DispatchEvent(AssetEvents::AssetReloaded(texture, AssetType::Texture, path));
+    services.BeginWorldDrawFrame();
+    const TextureHandle after = services.Textures().GetOrUpload(texture);
+    EXPECT_TRUE(after.IsValid()) << "the reload left the frame with no texture";
+    EXPECT_NE(after, before) << "the reload kept the old texture";
+
+    assets.UnregisterLoadedAsset(texture);
+    assets.GetEventDispatcher().DispatchEvent(AssetEvents::AssetUnloaded(texture, AssetType::Texture, path));
+    services.BeginWorldDrawFrame();
+    EXPECT_FALSE(Access::Uploaded(services.Textures(), texture)) << "the texture outlived its asset";
 }
 
 // The texture service and the debug texture lists on a headless Metal device, the device whose

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Editor/Settings/SettingsStore.h"
+#include "Events/Event.h"
 
 namespace GameEngine
 {
@@ -105,6 +106,8 @@ private:
     float    m_HoverResetDelaySeconds = 0.5f;
     bool     m_Enabled         = true;
     bool     m_MiddleMouseShow = false;
+
+    EventSubscription m_PreferencesRepaired = SubscribePreferencesRepaired([this] { Load(); });
 };
 
 } // namespace Editor

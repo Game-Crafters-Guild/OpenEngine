@@ -5,11 +5,10 @@
 //   * per-character palette emit ns
 //   * per-character resident RAM (the "Animation.RetargetGPUData" stats
 //     record plus the CPU path's estimate, EstimateCrowdResidentBytes)
-// Records baselines to Engine/Tests/Baselines/Retarget/ on first run
-// and compares against the recorded baseline on subsequent runs with the
-// 20% tolerance band per round-3 audit ("20% threshold initial 4 weeks,
-// ratchet to 10% after baselines"). The 100-char workload is the gate;
-// the 500-char stretch is informational.
+// Compares against a host- and configuration-keyed baseline under
+// Engine/Tests/Baselines/Retarget/ with a 20% tolerance band, and skips when
+// no matching baseline exists unless GE_RETARGET_BASELINE_REFRESH=1 is set.
+// The 100-char workload is the gate; the 500-char stretch is informational.
 //
 // CPU-only by design: the GPU path requires a Vulkan device + render-graph
 // extraction wiring. The CPU baseline still validates LOD distribution,
@@ -45,19 +44,45 @@
 #include "AssetCore/GUID.h"
 #include "Mathematics/Quaternion.h"
 #include "Mathematics/Vector3.h"
+#include "Platform/Environment.h"
+#include "Serialization/JsonRead.h"
+#include "TestTempDir.h"
+#include "Types/PathUtils.h"
+#include "Types/StringUtils.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstdlib>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <optional>
 #include <span>
-#include <sstream>
 #include <string>
+#include <string_view>
+#include <system_error>
+#include <thread>
 #include <vector>
+
+#include <nlohmann/json.hpp>
+
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#  if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+#    include <intrin.h>
+#  endif
+#elif defined(__APPLE__)
+#  include <sys/sysctl.h>
+#endif
 
 using namespace GameEngine;
 using namespace GameEngine::Animation;
@@ -187,7 +212,7 @@ uint32 CreateBenchSkeleton()
 
 void PopulateBenchRig(HumanoidRig& rig)
 {
-    rig.SetProfileRef(GUID::Generate());
+    rig.SetProfileRef(::GameEngine::GUID::Generate());
     auto& bm = rig.BoneMapMutable();
 
     // Map a meaningful subset to canonical slots so AutoCreateRetargetMap
@@ -259,7 +284,7 @@ void PopulateBenchRig(HumanoidRig& rig)
 
 uint32 RegisterBenchClip()
 {
-    GUID g = GUID::Generate();
+    ::GameEngine::GUID g = ::GameEngine::GUID::Generate();
     auto clip = MakeShared<AnimationClip>(g, std::filesystem::path("synthetic://benchClip"));
     std::vector<AnimChannel> channels;
     // Hip translation cycle + Spine X-rotation cycle gives the FK + Translate
@@ -307,9 +332,9 @@ struct CrowdSetup
     std::vector<uint32> TgtSkelIds;
     std::vector<uint32> TgtRuntimeIds;
     CrowdSetup()
-        : SrcRig(GUID::Generate(), std::filesystem::path("test://benchSrc.json"))
-        , TgtRig(GUID::Generate(), std::filesystem::path("test://benchTgt.json"))
-        , Map(GUID::Generate(), std::filesystem::path("test://benchMap.json"))
+        : SrcRig(::GameEngine::GUID::Generate(), std::filesystem::path("test://benchSrc.json"))
+        , TgtRig(::GameEngine::GUID::Generate(), std::filesystem::path("test://benchTgt.json"))
+        , Map(::GameEngine::GUID::Generate(), std::filesystem::path("test://benchMap.json"))
     {}
 };
 
@@ -477,11 +502,11 @@ CrowdMeasurement RunCrowdWorkload(uint32 charCount,
     return m;
 }
 
-// Resolve the baseline JSON path. DEV-TREE EXEMPTION (deliberate, visible):
-// the bench WRITES baselines that get committed, so they must land in the
-// source tree at Engine/Tests/Baselines/Retarget/ — not in the staged
-// build output. GE_DEV_SOURCE_TREE_DIR is the self-declaring dev-only stamp;
-// builds without a source tree fall back to <cwd>/Baselines.
+// Resolve the baseline JSON directory. DEV-TREE EXEMPTION (deliberate, visible):
+// committed baselines live in Engine/Tests/Baselines/Retarget/ and are written
+// there only when GE_RETARGET_BASELINE_REFRESH=1 is set. GE_DEV_SOURCE_TREE_DIR
+// is the self-declaring dev-only stamp; builds without a source tree fall back to
+// <cwd>/Baselines.
 std::filesystem::path BaselinesDir()
 {
 #ifdef GE_DEV_SOURCE_TREE_DIR
@@ -491,36 +516,431 @@ std::filesystem::path BaselinesDir()
 #endif
 }
 
-bool WriteBaselineJSON(const std::filesystem::path& path, const CrowdMeasurement& m)
+struct BaselineHostIdentity
 {
-    std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
-    std::ofstream out(path);
-    if (!out) return false;
-    out << "{\n"
-        << "  \"charCount\": "      << m.CharCount       << ",\n"
-        << "  \"medianFrameMs\": "  << m.MedianFrameMs   << ",\n"
-        << "  \"p95FrameMs\": "     << m.P95FrameMs      << ",\n"
-        << "  \"meanPerCharUs\": "  << m.MeanPerCharUs   << ",\n"
-        << "  \"residentRamBytes\": " << m.ResidentRamBytes << ",\n"
-        << "  \"hardware\": \"modern desktop CPU 8+ cores AVX2 (per plan §6)\",\n"
-        << "  \"buildConfig\": \"Debug\",\n"
-        << "  \"toleranceFrac\": "  << kGateTolerance    << "\n"
-        << "}\n";
-    return out.good();
+    std::string Platform;
+    std::string Arch;
+    std::string Hardware;
+    std::string BuildConfig;
+
+    bool operator==(const BaselineHostIdentity&) const = default;
+};
+
+struct BaselineRecord
+{
+    uint32_t CharCount = 0;
+    double MedianFrameMs = 0.0;
+    double P95FrameMs = 0.0;
+    double MeanPerCharUs = 0.0;
+    uint64_t ResidentRamBytes = 0;
+    BaselineHostIdentity Identity;
+};
+
+enum class BaselineMatchStatus : uint8_t
+{
+    Matched,
+    MissingBaseline,
+    ReadFailed,
+    MalformedBaseline,
+    MismatchedIdentity,
+    Refreshed,
+    WriteFailed,
+};
+
+struct BaselineResolution
+{
+    BaselineMatchStatus Status = BaselineMatchStatus::MissingBaseline;
+    std::filesystem::path Path;
+    BaselineRecord Record;
+    std::string Detail;
+};
+
+struct PerfGateVerdict
+{
+    bool Passed = false;
+    double AllowedMaxMs = 0.0;
+};
+
+std::string_view CurrentPlatformName()
+{
+#if defined(_WIN32)
+    return "windows";
+#elif defined(__APPLE__)
+    return "macos";
+#elif defined(__linux__)
+    return "linux";
+#else
+    return "unknown";
+#endif
 }
 
-bool ReadBaselineDouble(const std::filesystem::path& path, const std::string& key, double& out)
+std::string_view CurrentArchName()
 {
-    std::ifstream in(path);
-    if (!in) return false;
-    std::stringstream ss; ss << in.rdbuf();
-    const std::string text = ss.str();
-    const std::string needle = "\"" + key + "\":";
-    const auto pos = text.find(needle);
-    if (pos == std::string::npos) return false;
-    out = std::strtod(text.c_str() + pos + needle.size(), nullptr);
+#if defined(_M_X64) || defined(__x86_64__)
+    return "x64";
+#elif defined(_M_ARM64) || defined(__aarch64__)
+    return "arm64";
+#elif defined(_M_IX86) || defined(__i386__)
+    return "x86";
+#else
+    return "unknown";
+#endif
+}
+
+std::string_view CurrentBuildConfigName()
+{
+#if !defined(GE_BUILD_CONFIG)
+#  error "Engine/CMakeLists.txt must define GE_BUILD_CONFIG for HumanoidRetargetCrowdBench"
+#endif
+    return GE_BUILD_CONFIG;
+}
+
+std::string DetectCpuBrandString()
+{
+#if defined(__APPLE__)
+    char buffer[256] = {};
+    size_t size = sizeof(buffer) - 1u;
+    if (::sysctlbyname("machdep.cpu.brand_string", buffer, &size, nullptr, 0) == 0)
+    {
+        buffer[sizeof(buffer) - 1u] = '\0';
+        std::string trimmed = TrimWhitespace(RemoveControlCharacters(FixedStringView(buffer)));
+        if (!trimmed.empty())
+            return trimmed;
+    }
+    return {};
+#elif defined(_WIN32)
+#  if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+    int leafInfo[4] = {};
+    __cpuid(leafInfo, static_cast<int>(0x80000000u));
+    const uint32_t maxExtendedLeaf = static_cast<uint32_t>(leafInfo[0]);
+    if (maxExtendedLeaf >= 0x80000004u)
+    {
+        char brand[49] = {};
+        for (uint32_t leaf = 0; leaf < 3u; ++leaf)
+        {
+            int regs[4] = {};
+            __cpuid(regs, static_cast<int>(0x80000002u + leaf));
+            std::memcpy(brand + static_cast<size_t>(leaf) * 16u, regs, 16u);
+        }
+        std::string trimmed = TrimWhitespace(RemoveControlCharacters(FixedStringView(brand)));
+        if (!trimmed.empty())
+            return trimmed;
+    }
+#  endif
+    char buffer[256] = {};
+    DWORD size = static_cast<DWORD>(sizeof(buffer));
+    const LSTATUS status = ::RegGetValueA(
+        HKEY_LOCAL_MACHINE,
+        "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
+        "ProcessorNameString",
+        RRF_RT_REG_SZ,
+        nullptr,
+        buffer,
+        &size);
+    if (status == ERROR_SUCCESS)
+    {
+        std::string trimmed = TrimWhitespace(RemoveControlCharacters(FixedStringView(buffer)));
+        if (!trimmed.empty())
+            return trimmed;
+    }
+    return {};
+#elif defined(__linux__)
+    std::ifstream cpuinfo("/proc/cpuinfo");
+    if (!cpuinfo)
+        return {};
+    std::string fallbackName;
+    std::string line;
+    while (std::getline(cpuinfo, line))
+    {
+        const size_t colon = line.find(':');
+        if (colon == std::string::npos)
+            continue;
+        const std::string_view lineView(line);
+        const std::string_view key = TrimWhitespaceView(lineView.substr(0u, colon));
+        const std::string_view value = TrimWhitespaceView(lineView.substr(colon + 1u));
+        if (value.empty())
+            continue;
+        if (key == "model name")
+        {
+            std::string trimmed = TrimWhitespace(RemoveControlCharacters(value));
+            if (!trimmed.empty())
+                return trimmed;
+        }
+        if (fallbackName.empty() && (key == "Model" || key == "Hardware"))
+        {
+            std::string trimmed = TrimWhitespace(RemoveControlCharacters(value));
+            if (!trimmed.empty())
+                fallbackName = std::move(trimmed);
+        }
+    }
+    return fallbackName;
+#else
+    return {};
+#endif
+}
+
+std::string FormatHardwareDescription(std::string_view cpuBrand, std::string_view arch, uint32_t logicalThreads)
+{
+    std::string name = TrimWhitespace(RemoveControlCharacters(cpuBrand));
+    if (name.empty())
+        name = std::string(arch);
+    if (logicalThreads > 0u)
+        name += " (" + std::to_string(logicalThreads) + " threads)";
+    return name;
+}
+
+BaselineHostIdentity CurrentHostIdentity()
+{
+    const std::string_view arch = CurrentArchName();
+    BaselineHostIdentity id;
+    id.Platform = std::string(CurrentPlatformName());
+    id.Arch = std::string(arch);
+    id.Hardware = FormatHardwareDescription(DetectCpuBrandString(), arch, std::thread::hardware_concurrency());
+    id.BuildConfig = std::string(CurrentBuildConfigName());
+    return id;
+}
+
+std::filesystem::path BaselinePathFor(const std::filesystem::path& dir, const BaselineHostIdentity& identity)
+{
+    return dir / ("humanoid_retarget_100char_" + identity.Platform + "-" + identity.Arch + "_" +
+                  identity.BuildConfig + ".json");
+}
+
+std::string FormatIdentityField(std::string_view value)
+{
+    return value.empty() ? std::string("<missing>") : ("\"" + std::string(value) + "\"");
+}
+
+std::string FormatIdentity(const BaselineHostIdentity& identity)
+{
+    return "platform=" + FormatIdentityField(identity.Platform) +
+           ", arch=" + FormatIdentityField(identity.Arch) +
+           ", buildConfig=" + FormatIdentityField(identity.BuildConfig) +
+           ", hardware=" + FormatIdentityField(identity.Hardware);
+}
+
+bool WriteBaselineJSON(const std::filesystem::path& path,
+                       const CrowdMeasurement& m,
+                       const BaselineHostIdentity& identity)
+{
+    std::error_code ec;
+    if (path.has_parent_path())
+        std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec)
+        return false;
+
+    const nlohmann::json doc = {
+        {"charCount", m.CharCount},
+        {"medianFrameMs", m.MedianFrameMs},
+        {"p95FrameMs", m.P95FrameMs},
+        {"meanPerCharUs", m.MeanPerCharUs},
+        {"residentRamBytes", m.ResidentRamBytes},
+        {"platform", identity.Platform},
+        {"arch", identity.Arch},
+        {"hardware", identity.Hardware},
+        {"buildConfig", identity.BuildConfig},
+        {"toleranceFrac", kGateTolerance},
+    };
+
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out)
+        return false;
+    out << doc.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) << '\n';
+    out.flush();
+    out.close();
+    return static_cast<bool>(out);
+}
+
+bool ReadOptionalJsonString(const nlohmann::json& doc,
+                            const char* key,
+                            std::string& outField,
+                            std::string& outError)
+{
+    const auto it = doc.find(key);
+    if (it == doc.end())
+        return true;
+    if (!it->is_string())
+    {
+        outError = std::string("'") + key + "' must be a string";
+        return false;
+    }
+    outField = it->get_ref<const std::string&>();
     return true;
+}
+
+bool ReadBaselineJSON(const std::filesystem::path& path, BaselineRecord& outRecord, std::string& outError)
+{
+    outRecord = {};
+    outError.clear();
+
+    std::ifstream in(path, std::ios::binary);
+    if (!in)
+    {
+        outError = "failed to open baseline file";
+        return false;
+    }
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (in.bad())
+    {
+        outError = "failed while reading baseline file";
+        return false;
+    }
+
+    nlohmann::json doc;
+    if (!GameEngine::Serialization::ParseJson(text, doc, outError))
+        return false;
+    if (!doc.is_object())
+    {
+        outError = "baseline JSON root must be an object";
+        return false;
+    }
+
+    const auto medianIt = doc.find("medianFrameMs");
+    if (medianIt == doc.end() || !medianIt->is_number())
+    {
+        outError = "missing or non-numeric 'medianFrameMs'";
+        return false;
+    }
+    const double medianMs = medianIt->get<double>();
+    if (!std::isfinite(medianMs) || medianMs <= 0.0)
+    {
+        outError = "'medianFrameMs' must be a finite positive number";
+        return false;
+    }
+    outRecord.MedianFrameMs = medianMs;
+
+    if (const auto it = doc.find("charCount"); it != doc.end() && it->is_number_unsigned())
+        outRecord.CharCount = it->get<uint32_t>();
+    if (const auto it = doc.find("p95FrameMs"); it != doc.end() && it->is_number())
+        outRecord.P95FrameMs = it->get<double>();
+    if (const auto it = doc.find("meanPerCharUs"); it != doc.end() && it->is_number())
+        outRecord.MeanPerCharUs = it->get<double>();
+    if (const auto it = doc.find("residentRamBytes"); it != doc.end() && it->is_number_unsigned())
+        outRecord.ResidentRamBytes = it->get<uint64_t>();
+
+    if (!ReadOptionalJsonString(doc, "platform", outRecord.Identity.Platform, outError) ||
+        !ReadOptionalJsonString(doc, "arch", outRecord.Identity.Arch, outError) ||
+        !ReadOptionalJsonString(doc, "hardware", outRecord.Identity.Hardware, outError) ||
+        !ReadOptionalJsonString(doc, "buildConfig", outRecord.Identity.BuildConfig, outError))
+    {
+        return false;
+    }
+
+    return true;
+}
+
+bool EvaluateBaselineIdentityMatch(const BaselineHostIdentity& expected,
+                                   const BaselineHostIdentity& recorded,
+                                   std::string& outMismatch)
+{
+    std::vector<std::string_view> mismatchedFields;
+    if (expected.Platform.empty() || recorded.Platform.empty() || recorded.Platform != expected.Platform)
+        mismatchedFields.push_back("platform");
+    if (expected.Arch.empty() || recorded.Arch.empty() || recorded.Arch != expected.Arch)
+        mismatchedFields.push_back("arch");
+    if (expected.BuildConfig.empty() || recorded.BuildConfig.empty() || recorded.BuildConfig != expected.BuildConfig)
+        mismatchedFields.push_back("buildConfig");
+    if (expected.Hardware.empty() || recorded.Hardware.empty() || recorded.Hardware != expected.Hardware)
+        mismatchedFields.push_back("hardware");
+
+    if (mismatchedFields.empty())
+    {
+        outMismatch.clear();
+        return true;
+    }
+
+    outMismatch = "Baseline identity mismatch (" + Join(mismatchedFields, ", ") + "); expected [" +
+                  FormatIdentity(expected) + "], recorded [" + FormatIdentity(recorded) + "]";
+    return false;
+}
+
+BaselineResolution EvaluateBaselineForHost(const std::filesystem::path& baselineDir,
+                                           const BaselineHostIdentity& currentIdentity)
+{
+    BaselineResolution result;
+    result.Path = BaselinePathFor(baselineDir, currentIdentity);
+
+    std::error_code ec;
+    const bool exists = std::filesystem::exists(result.Path, ec);
+    if (ec)
+    {
+        result.Status = BaselineMatchStatus::ReadFailed;
+        result.Detail = "Failed to inspect baseline " + PathToUtf8(result.Path) + ": " + ec.message();
+        return result;
+    }
+    if (!exists)
+    {
+        result.Status = BaselineMatchStatus::MissingBaseline;
+        result.Detail = "No baseline recorded for " + PathToUtf8(result.Path.filename()) + " (" +
+                        FormatIdentity(currentIdentity) +
+                        "). Re-run with GE_RETARGET_BASELINE_REFRESH=1 to record one.";
+        return result;
+    }
+
+    std::string parseError;
+    if (!ReadBaselineJSON(result.Path, result.Record, parseError))
+    {
+        result.Status = BaselineMatchStatus::MalformedBaseline;
+        result.Detail = "Failed to parse baseline " + PathToUtf8(result.Path) + ": " + parseError;
+        return result;
+    }
+
+    std::string mismatch;
+    if (!EvaluateBaselineIdentityMatch(currentIdentity, result.Record.Identity, mismatch))
+    {
+        result.Status = BaselineMatchStatus::MismatchedIdentity;
+        result.Detail = mismatch + " in " + PathToUtf8(result.Path.filename()) +
+                        ". Re-run with GE_RETARGET_BASELINE_REFRESH=1 to record a baseline for this host.";
+        return result;
+    }
+
+    result.Status = BaselineMatchStatus::Matched;
+    return result;
+}
+
+BaselineResolution ResolveOrRefreshBaseline(const std::filesystem::path& baselineDir,
+                                            const BaselineHostIdentity& currentIdentity,
+                                            const CrowdMeasurement& measurement,
+                                            bool refreshRequested)
+{
+    if (!refreshRequested)
+        return EvaluateBaselineForHost(baselineDir, currentIdentity);
+
+    BaselineResolution result;
+    result.Path = BaselinePathFor(baselineDir, currentIdentity);
+    if (!WriteBaselineJSON(result.Path, measurement, currentIdentity))
+    {
+        result.Status = BaselineMatchStatus::WriteFailed;
+        result.Detail = "Failed to write baseline " + PathToUtf8(result.Path);
+        return result;
+    }
+
+    result.Status = BaselineMatchStatus::Refreshed;
+    result.Record.CharCount = measurement.CharCount;
+    result.Record.MedianFrameMs = measurement.MedianFrameMs;
+    result.Record.P95FrameMs = measurement.P95FrameMs;
+    result.Record.MeanPerCharUs = measurement.MeanPerCharUs;
+    result.Record.ResidentRamBytes = measurement.ResidentRamBytes;
+    result.Record.Identity = currentIdentity;
+    result.Detail = "Refreshed baseline " + PathToUtf8(result.Path) + " (" + FormatIdentity(currentIdentity) + ")";
+    return result;
+}
+
+PerfGateVerdict EvaluatePerfGateTolerance(double measuredMedianMs,
+                                          double baselineMedianMs,
+                                          double toleranceFrac)
+{
+    PerfGateVerdict verdict;
+    if (!std::isfinite(measuredMedianMs) || !std::isfinite(baselineMedianMs) ||
+        !std::isfinite(toleranceFrac) || baselineMedianMs <= 0.0 || toleranceFrac < 0.0)
+    {
+        verdict.Passed = false;
+        verdict.AllowedMaxMs = 0.0;
+        return verdict;
+    }
+    verdict.AllowedMaxMs = baselineMedianMs * (1.0 + toleranceFrac);
+    verdict.Passed = (measuredMedianMs <= verdict.AllowedMaxMs);
+    return verdict;
 }
 
 } // namespace
@@ -645,61 +1065,287 @@ TEST(HumanoidRetargetCrowdBench, DestroyingAStoreWithoutShutdownReleasesItsResid
 }
 
 // =====================================================================
-// CI perf gate. 100-char median frame compared against a recorded baseline
-// JSON in Engine/Tests/Baselines/Retarget/. First run records the
-// baseline; subsequent runs compare with 20% tolerance.
+// Perf gate. Compares 100-char median frame time against a host- and
+// build-config-keyed baseline in Engine/Tests/Baselines/Retarget/ with
+// a 20% tolerance band. Skips when no matching baseline exists unless
+// GE_RETARGET_BASELINE_REFRESH=1 is set.
 // =====================================================================
 TEST(HumanoidRetargetPerfGateTests, OneHundredCharacterMedian_WithinTolerance)
 {
-    auto m = RunCrowdWorkload(100u,
-                              ::GameEngine::Components::HumanoidRetargetLOD::Full,
-                              /*useLODOverride=*/false);
+    const BaselineHostIdentity currentIdentity = CurrentHostIdentity();
+    const std::filesystem::path baselineDir = BaselinesDir();
+    const bool refreshFlag =
+        GameEngine::Platform::EnvironmentSwitchEnabled("GE_RETARGET_BASELINE_REFRESH", false);
 
-    const std::filesystem::path baselineDir  = BaselinesDir();
-    const std::filesystem::path baselinePath = baselineDir / "humanoid_retarget_100char_Debug.json";
-    std::error_code ec;
-    if (!std::filesystem::exists(baselinePath, ec))
-    {
-        ASSERT_TRUE(WriteBaselineJSON(baselinePath, m))
-            << "Failed to write fresh baseline: " << baselinePath;
-        std::printf("[PERF-GATE] Wrote fresh baseline at %s\n",
-                    baselinePath.string().c_str());
-        SUCCEED() << "Recorded fresh baseline; future runs compare against it.";
-        return;
-    }
-
-    double baselineMs = 0.0;
-    ASSERT_TRUE(ReadBaselineDouble(baselinePath, "medianFrameMs", baselineMs))
-        << "Failed to parse medianFrameMs from baseline JSON";
-
-    const double tolerance = baselineMs * (1.0 + kGateTolerance);
-    std::printf("[PERF-GATE] median=%.3fms baseline=%.3fms tolerance=%.3fms (+%.0f%%)\n",
-                m.MedianFrameMs, baselineMs, tolerance, kGateTolerance * 100.0);
-
-    // Allow a refresh path: the `GE_RETARGET_BASELINE_REFRESH=1` env var
-    // overwrites the baseline rather than gating against it. Useful when
-    // hardware changes invalidate the baseline.
-#if defined(_WIN32)
-    char* refresh = nullptr; size_t len = 0;
-    bool refreshFlag = false;
-    if (_dupenv_s(&refresh, &len, "GE_RETARGET_BASELINE_REFRESH") == 0 && refresh)
-    {
-        refreshFlag = (len > 1 && refresh[0] == '1');
-        free(refresh);
-    }
-#else
-    const char* refresh = std::getenv("GE_RETARGET_BASELINE_REFRESH");
-    const bool refreshFlag = (refresh && refresh[0] == '1');
-#endif
     if (refreshFlag)
     {
-        ASSERT_TRUE(WriteBaselineJSON(baselinePath, m));
-        std::printf("[PERF-GATE] Refreshed baseline.\n");
-        SUCCEED() << "Refresh requested; baseline overwritten.";
+        const CrowdMeasurement m = RunCrowdWorkload(
+            100u, ::GameEngine::Components::HumanoidRetargetLOD::Full, /*useLODOverride=*/false);
+        const BaselineResolution refreshed =
+            ResolveOrRefreshBaseline(baselineDir, currentIdentity, m, /*refreshRequested=*/true);
+        ASSERT_EQ(refreshed.Status, BaselineMatchStatus::Refreshed) << refreshed.Detail;
+        std::printf("[PERF-GATE] %s\n", refreshed.Detail.c_str());
+        SUCCEED() << refreshed.Detail;
         return;
     }
 
-    EXPECT_LE(m.MedianFrameMs, tolerance)
-        << "100-char median frame regressed beyond " << (kGateTolerance * 100.0)
-        << "% of baseline (" << baselineMs << " ms).";
+    const BaselineResolution resolution = EvaluateBaselineForHost(baselineDir, currentIdentity);
+    if (resolution.Status == BaselineMatchStatus::MissingBaseline ||
+        resolution.Status == BaselineMatchStatus::MismatchedIdentity)
+    {
+        GTEST_SKIP() << resolution.Detail;
+    }
+    ASSERT_EQ(resolution.Status, BaselineMatchStatus::Matched) << resolution.Detail;
+
+    const CrowdMeasurement m = RunCrowdWorkload(
+        100u, ::GameEngine::Components::HumanoidRetargetLOD::Full, /*useLODOverride=*/false);
+    const PerfGateVerdict verdict =
+        EvaluatePerfGateTolerance(m.MedianFrameMs, resolution.Record.MedianFrameMs, kGateTolerance);
+
+    std::printf("[PERF-GATE] median=%.3fms baseline=%.3fms tolerance=%.3fms (+%.0f%%) [%s/%s/%s]\n",
+                m.MedianFrameMs, resolution.Record.MedianFrameMs, verdict.AllowedMaxMs,
+                kGateTolerance * 100.0, currentIdentity.Platform.c_str(),
+                currentIdentity.Arch.c_str(), currentIdentity.BuildConfig.c_str());
+
+    EXPECT_TRUE(verdict.Passed)
+        << "100-char median frame (" << m.MedianFrameMs << " ms) regressed beyond "
+        << (kGateTolerance * 100.0) << "% of baseline (" << resolution.Record.MedianFrameMs
+        << " ms; max " << verdict.AllowedMaxMs << " ms) for " << FormatIdentity(currentIdentity) << ".";
+}
+
+TEST(HumanoidRetargetPerfGateTests, BaselineIdentityMatchesCurrentBuildAndHost)
+{
+    const BaselineHostIdentity current = CurrentHostIdentity();
+
+#if defined(_WIN32)
+    EXPECT_EQ(current.Platform, "windows");
+#elif defined(__APPLE__)
+    EXPECT_EQ(current.Platform, "macos");
+#elif defined(__linux__)
+    EXPECT_EQ(current.Platform, "linux");
+#else
+    EXPECT_EQ(current.Platform, "unknown");
+#endif
+
+#if defined(_M_X64) || defined(__x86_64__)
+    EXPECT_EQ(current.Arch, "x64");
+#elif defined(_M_ARM64) || defined(__aarch64__)
+    EXPECT_EQ(current.Arch, "arm64");
+#elif defined(_M_IX86) || defined(__i386__)
+    EXPECT_EQ(current.Arch, "x86");
+#else
+    EXPECT_EQ(current.Arch, "unknown");
+#endif
+
+    EXPECT_FALSE(current.BuildConfig.empty());
+    EXPECT_EQ(current.BuildConfig, GE_BUILD_CONFIG);
+#if defined(GE_DEBUGFAST) && GE_DEBUGFAST
+    EXPECT_EQ(current.BuildConfig, "DebugFast");
+#else
+    EXPECT_NE(current.BuildConfig, "DebugFast");
+#endif
+
+    EXPECT_FALSE(current.Hardware.empty());
+    EXPECT_EQ(current.Hardware.find("modern desktop CPU"), std::string::npos);
+    EXPECT_EQ(current.Hardware, TrimWhitespace(current.Hardware));
+
+    EXPECT_EQ(FormatHardwareDescription("  Apple M5 Pro \t\n", "arm64", 18u), "Apple M5 Pro (18 threads)");
+    EXPECT_EQ(FormatHardwareDescription("   ", "arm64", 12u), "arm64 (12 threads)");
+    EXPECT_EQ(FormatHardwareDescription("", "x64", 0u), "x64");
+
+    const std::filesystem::path dir("Baselines");
+    const std::filesystem::path winX64Debug =
+        BaselinePathFor(dir, {"windows", "x64", "CPU", "Debug"});
+    const std::filesystem::path winX64DebugFast =
+        BaselinePathFor(dir, {"windows", "x64", "CPU", "DebugFast"});
+    const std::filesystem::path winX64RelWithDebInfo =
+        BaselinePathFor(dir, {"windows", "x64", "CPU", "RelWithDebInfo"});
+    const std::filesystem::path winX64Release =
+        BaselinePathFor(dir, {"windows", "x64", "CPU", "Release"});
+    const std::filesystem::path winX64MinSizeRel =
+        BaselinePathFor(dir, {"windows", "x64", "CPU", "MinSizeRel"});
+    const std::filesystem::path winArm64DebugFast =
+        BaselinePathFor(dir, {"windows", "arm64", "CPU", "DebugFast"});
+    const std::filesystem::path macArm64DebugFast =
+        BaselinePathFor(dir, {"macos", "arm64", "CPU", "DebugFast"});
+
+    EXPECT_EQ(winX64Debug.filename(), "humanoid_retarget_100char_windows-x64_Debug.json");
+    EXPECT_EQ(winX64DebugFast.filename(), "humanoid_retarget_100char_windows-x64_DebugFast.json");
+    EXPECT_EQ(winX64RelWithDebInfo.filename(), "humanoid_retarget_100char_windows-x64_RelWithDebInfo.json");
+    EXPECT_EQ(winX64Release.filename(), "humanoid_retarget_100char_windows-x64_Release.json");
+    EXPECT_EQ(winX64MinSizeRel.filename(), "humanoid_retarget_100char_windows-x64_MinSizeRel.json");
+    EXPECT_EQ(winArm64DebugFast.filename(), "humanoid_retarget_100char_windows-arm64_DebugFast.json");
+    EXPECT_EQ(macArm64DebugFast.filename(), "humanoid_retarget_100char_macos-arm64_DebugFast.json");
+
+    EXPECT_NE(winX64Debug, winX64DebugFast);
+    EXPECT_NE(winX64DebugFast, winX64RelWithDebInfo);
+    EXPECT_NE(winX64RelWithDebInfo, winX64Release);
+    EXPECT_NE(winX64Release, winX64MinSizeRel);
+    EXPECT_NE(winX64DebugFast, winArm64DebugFast);
+    EXPECT_NE(winArm64DebugFast, macArm64DebugFast);
+    EXPECT_NE(BaselinePathFor(dir, current).filename(), "humanoid_retarget_100char_Debug.json");
+}
+
+TEST(HumanoidRetargetPerfGateTests, BaselineWriteReadAndMatchRejectsMismatchedConfigOrHardware)
+{
+    const GameEngine::TestUtils::ScopedTempDir tempDir(
+        GameEngine::TestUtils::MakeUniqueTempDirectory("ge_retarget_bench_baseline_match"));
+    ASSERT_TRUE(std::filesystem::exists(tempDir.Path()));
+
+    const BaselineHostIdentity host = {
+        "macos",
+        "arm64",
+        R"(Apple "M5" Pro \ Rev1 (18 threads))",
+        "DebugFast",
+    };
+    const CrowdMeasurement sample = {
+        100u,
+        24.5,
+        27.25,
+        245.0,
+        1622960u,
+    };
+
+    const std::filesystem::path expectedPath = BaselinePathFor(tempDir.Path(), host);
+
+    // An unkeyed Debug baseline alongside the keyed path must be ignored.
+    const std::filesystem::path unkeyedDebugPath = tempDir.Path() / "humanoid_retarget_100char_Debug.json";
+    {
+        std::ofstream out(unkeyedDebugPath, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.good());
+        out << R"({"charCount":100,"medianFrameMs":28.6568,"buildConfig":"Debug","hardware":"modern desktop CPU"})";
+    }
+
+    // Missing baseline must skip cleanly without creating any file on disk.
+    const BaselineResolution missing =
+        ResolveOrRefreshBaseline(tempDir.Path(), host, sample, /*refreshRequested=*/false);
+    EXPECT_EQ(missing.Status, BaselineMatchStatus::MissingBaseline);
+    EXPECT_EQ(missing.Path, expectedPath);
+    EXPECT_FALSE(std::filesystem::exists(expectedPath));
+    EXPECT_NE(missing.Detail.find("GE_RETARGET_BASELINE_REFRESH=1"), std::string::npos);
+
+    // Explicit refresh writes the file and round-trips every field including escaped characters.
+    const BaselineResolution refreshed =
+        ResolveOrRefreshBaseline(tempDir.Path(), host, sample, /*refreshRequested=*/true);
+    ASSERT_EQ(refreshed.Status, BaselineMatchStatus::Refreshed) << refreshed.Detail;
+    ASSERT_TRUE(std::filesystem::exists(expectedPath));
+
+    BaselineRecord readBack;
+    std::string parseError;
+    ASSERT_TRUE(ReadBaselineJSON(expectedPath, readBack, parseError)) << parseError;
+    EXPECT_EQ(readBack.CharCount, sample.CharCount);
+    EXPECT_DOUBLE_EQ(readBack.MedianFrameMs, sample.MedianFrameMs);
+    EXPECT_DOUBLE_EQ(readBack.P95FrameMs, sample.P95FrameMs);
+    EXPECT_DOUBLE_EQ(readBack.MeanPerCharUs, sample.MeanPerCharUs);
+    EXPECT_EQ(readBack.ResidentRamBytes, sample.ResidentRamBytes);
+    EXPECT_EQ(readBack.Identity, host);
+
+    {
+        std::ifstream rawIn(expectedPath, std::ios::binary);
+        ASSERT_TRUE(rawIn.good());
+        const std::string rawText((std::istreambuf_iterator<char>(rawIn)), std::istreambuf_iterator<char>());
+        nlohmann::json writtenDoc;
+        std::string rawParseError;
+        ASSERT_TRUE(GameEngine::Serialization::ParseJson(rawText, writtenDoc, rawParseError)) << rawParseError;
+        ASSERT_TRUE(writtenDoc.contains("toleranceFrac"));
+        EXPECT_DOUBLE_EQ(writtenDoc.at("toleranceFrac").get<double>(), kGateTolerance);
+    }
+
+    // Exact host/config match resolves as Matched.
+    const BaselineResolution matched = EvaluateBaselineForHost(tempDir.Path(), host);
+    EXPECT_EQ(matched.Status, BaselineMatchStatus::Matched);
+    EXPECT_DOUBLE_EQ(matched.Record.MedianFrameMs, sample.MedianFrameMs);
+
+    // Mismatched buildConfig, arch, platform, and hardware are rejected.
+    std::string mismatch;
+    BaselineHostIdentity wrongConfig = host;
+    wrongConfig.BuildConfig = "Debug";
+    EXPECT_FALSE(EvaluateBaselineIdentityMatch(host, wrongConfig, mismatch));
+    EXPECT_NE(mismatch.find("buildConfig"), std::string::npos);
+
+    BaselineHostIdentity wrongArch = host;
+    wrongArch.Arch = "x64";
+    EXPECT_FALSE(EvaluateBaselineIdentityMatch(host, wrongArch, mismatch));
+    EXPECT_NE(mismatch.find("arch"), std::string::npos);
+
+    BaselineHostIdentity wrongPlatform = host;
+    wrongPlatform.Platform = "windows";
+    EXPECT_FALSE(EvaluateBaselineIdentityMatch(host, wrongPlatform, mismatch));
+    EXPECT_NE(mismatch.find("platform"), std::string::npos);
+
+    // Overwrite the host-keyed file with mismatched buildConfig and verify disk check rejects it.
+    ASSERT_TRUE(WriteBaselineJSON(expectedPath, sample, wrongConfig));
+    const BaselineResolution configMismatch = EvaluateBaselineForHost(tempDir.Path(), host);
+    EXPECT_EQ(configMismatch.Status, BaselineMatchStatus::MismatchedIdentity);
+    EXPECT_NE(configMismatch.Detail.find("buildConfig"), std::string::npos);
+
+    // Overwrite the host-keyed file with mismatched hardware (x64 AVX2) and verify disk check rejects it.
+    BaselineHostIdentity wrongHardware = host;
+    wrongHardware.Hardware = "modern desktop CPU 8+ cores AVX2 (per plan §6)";
+    ASSERT_TRUE(WriteBaselineJSON(expectedPath, sample, wrongHardware));
+    const BaselineResolution hardwareMismatch = EvaluateBaselineForHost(tempDir.Path(), host);
+    EXPECT_EQ(hardwareMismatch.Status, BaselineMatchStatus::MismatchedIdentity);
+    EXPECT_NE(hardwareMismatch.Detail.find("hardware"), std::string::npos);
+
+    // Missing identity fields (such as an unkeyed file lacking platform/arch) are rejected as mismatch.
+    {
+        std::ofstream out(expectedPath, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.good());
+        out << R"({"charCount":100,"medianFrameMs":28.65,"buildConfig":"DebugFast","hardware":"Apple M5 Pro"})";
+    }
+    const BaselineResolution missingFields = EvaluateBaselineForHost(tempDir.Path(), host);
+    EXPECT_EQ(missingFields.Status, BaselineMatchStatus::MismatchedIdentity);
+    EXPECT_NE(missingFields.Detail.find("platform"), std::string::npos);
+    EXPECT_NE(missingFields.Detail.find("arch"), std::string::npos);
+
+    // Malformed JSON is reported as MalformedBaseline rather than silently skipped.
+    {
+        std::ofstream out(expectedPath, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.good());
+        out << "{not valid json";
+    }
+    const BaselineResolution malformed = EvaluateBaselineForHost(tempDir.Path(), host);
+    EXPECT_EQ(malformed.Status, BaselineMatchStatus::MalformedBaseline);
+
+    // Unwritable destinations (regular file used as parent dir, or target path occupied by a dir) report WriteFailed.
+    const std::filesystem::path blockingFile = tempDir.Path() / "not_a_directory";
+    {
+        std::ofstream out(blockingFile, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.good());
+        out << "block";
+    }
+    const BaselineResolution parentBlocked =
+        ResolveOrRefreshBaseline(blockingFile, host, sample, /*refreshRequested=*/true);
+    EXPECT_EQ(parentBlocked.Status, BaselineMatchStatus::WriteFailed);
+
+    const std::filesystem::path dirOccupiedRoot = tempDir.Path() / "dir_occupied";
+    std::error_code dirEc;
+    ASSERT_TRUE(std::filesystem::create_directories(BaselinePathFor(dirOccupiedRoot, host), dirEc));
+    const BaselineResolution fileIsDir =
+        ResolveOrRefreshBaseline(dirOccupiedRoot, host, sample, /*refreshRequested=*/true);
+    EXPECT_EQ(fileIsDir.Status, BaselineMatchStatus::WriteFailed);
+}
+
+TEST(HumanoidRetargetPerfGateTests, PerfGateEvaluationEnforcesToleranceWhenBaselineMatches)
+{
+    const PerfGateVerdict faster = EvaluatePerfGateTolerance(20.0, 25.0, kGateTolerance);
+    EXPECT_TRUE(faster.Passed);
+    EXPECT_NEAR(faster.AllowedMaxMs, 30.0, 1e-9);
+
+    const PerfGateVerdict equal = EvaluatePerfGateTolerance(25.0, 25.0, kGateTolerance);
+    EXPECT_TRUE(equal.Passed);
+
+    const PerfGateVerdict atLimit = EvaluatePerfGateTolerance(30.0, 25.0, kGateTolerance);
+    EXPECT_TRUE(atLimit.Passed);
+
+    const PerfGateVerdict overLimit = EvaluatePerfGateTolerance(30.01, 25.0, kGateTolerance);
+    EXPECT_FALSE(overLimit.Passed);
+    EXPECT_NEAR(overLimit.AllowedMaxMs, 30.0, 1e-9);
+
+    const PerfGateVerdict regressed = EvaluatePerfGateTolerance(40.0, 25.0, kGateTolerance);
+    EXPECT_FALSE(regressed.Passed);
+
+    EXPECT_FALSE(EvaluatePerfGateTolerance(10.0, 0.0, kGateTolerance).Passed);
+    EXPECT_FALSE(EvaluatePerfGateTolerance(10.0, -5.0, kGateTolerance).Passed);
+    EXPECT_FALSE(EvaluatePerfGateTolerance(10.0, 25.0, -0.1).Passed);
 }

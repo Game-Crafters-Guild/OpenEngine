@@ -16,9 +16,16 @@
 #include "Engine/Rendering/MeshLODThresholds.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Engine/Rendering/ViewLodPolicy.h"
+#include "MeshLevelZeroBox.h"
 #include "Rendering/Camera/CameraTypes.h"
+#include "Rendering/Core/GPUScene.h"
 
 #include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <iterator>
 
 namespace gr = GameEngine::Rendering;
 using GameEngine::Engine::Renderer::RenderServices;
@@ -75,6 +82,84 @@ TEST(LodViewBudgetResolve, PercentClampsToTheSupportedRange)
     budget.BudgetPercent = 100000.0f; // above kMaxLodBudgetPercent
     EXPECT_FLOAT_EQ(gr::ResolveLodBudgetPx(10.0f, budget),
                     10.0f * gr::kMaxLodBudgetPercent / 100.0f);
+}
+
+// --- Where a level starts -----------------------------------------------------
+
+// A unit-radius chain with an extent of 2: LOD3's switch point clamps to half of LOD2's and LOD4's to half of that.
+// The sizes are written out from 2 * budget * switch point; at 400 rows (under the mesh's break-even height of 500)
+// the mesh's coverage cap holds, 0.02 * 2 of the height per unit of switch point.
+TEST(LodLevelStart, EachLevelStartsAtItsClampedSwitchPointAtTheGlobalBias)
+{
+    gr::GPUMesh row{};
+    row.lodCount = 5u;
+    row.lodFlags = 0xFu;
+    row.lodCoverageScale = 0.5f; // a culling sphere twice as wide as LOD0's
+    row.lodSseScaleCeil = gr::LodSseScaleCeil(1.0f, 2.0f);
+    const float switchPoints[] = {12.5f, 5.0f, 2.5f, 2.5f};
+    std::copy(std::begin(switchPoints), std::end(switchPoints), row.lodThreshold);
+
+    GameEngine::Engine::Renderer::ViewLodPolicy policy;
+    policy.SetDensityBudget(0.0f);
+    const auto start = [&](uint32_t level, uint32_t heightPx) {
+        return policy.LevelStartDiameterPx(
+            row, level, heightPx, policy.SseScales(gr::LodSelectionMode::Sse, heightPx, 10.0f, 0.75f));
+    };
+    constexpr float kTolerancePx = 0.01f;
+    EXPECT_NEAR(start(1u, 1080u), 250.0f, kTolerancePx);
+    EXPECT_NEAR(start(2u, 1080u), 100.0f, kTolerancePx);
+    EXPECT_NEAR(start(3u, 1080u), 50.0f, kTolerancePx);
+    EXPECT_NEAR(start(4u, 1080u), 25.0f, kTolerancePx);
+    EXPECT_NEAR(start(4u, 400u), 1.25f * 0.04f * 400.0f, kTolerancePx);
+    EXPECT_EQ(start(5u, 1080u), 0.0f) << "the row holds no LOD5";
+
+    policy.SetGlobalBias(1.0f);
+    EXPECT_NEAR(start(4u, 1080u), 12.5f, kTolerancePx) << "a bias of 1 holds detail to half the size";
+}
+
+// A pose can let an inner layer show through a thinned outer one, and the generator measures the bind pose. So LOD2 and
+// LOD3 of a skinned chain start at a fixed share of their size, however small their error and dense their triangles.
+TEST(LodLevelStart, ASkinnedChainStartsItsFarLevelsWhereAPoseHidesTheirLoss)
+{
+    constexpr uint32_t kHeightPx = 1080;
+    constexpr float kTolerancePx = 0.01f;
+    constexpr float kSmallError = 0.001f;
+    constexpr uint32_t kLevelTriangles[] = {40000, 20000, 10000, 4000};
+    GameEngine::Mesh mesh;
+    mesh.Vertices.resize(3);
+    mesh.Vertices[1].Position[0] = 1.0f;
+    mesh.Vertices[2].Position[1] = 1.0f;
+    const auto triangles = [](uint32_t count) {
+        GameEngine::Vector<uint32_t> indices(count * 3u);
+        for (uint32_t index = 0; index < indices.size(); ++index)
+            indices[index] = index % 3u;
+        return indices;
+    };
+    mesh.Indices = triangles(kLevelTriangles[0]);
+    for (uint32_t level = 1; level < std::size(kLevelTriangles); ++level)
+    {
+        mesh.ExtraLODs.push_back(triangles(kLevelTriangles[level]));
+        mesh.ExtraLODErrors.push_back(kSmallError);
+        mesh.ExtraLODSloppy.push_back(0u);
+    }
+    GameEngine::TestUtils::SetLevelZeroBox(mesh);
+    const float diameterPerExtent = std::sqrt(2.0f); // of the sphere about a unit square
+
+    const GameEngine::Engine::Renderer::ViewLodPolicy policy;
+    const auto start = [&](uint32_t level) {
+        const gr::GPUMesh row = gr::MeshGPURegistry::BuildSelectionRow(mesh, gr::LodSelectionMode::Sse);
+        return policy.LevelStartDiameterPx(
+            row, level, kHeightPx, policy.SseScales(gr::LodSelectionMode::Sse, kHeightPx, 10.0f, 0.75f));
+    };
+    const float staticStartPx[] = {start(1u), start(2u), start(3u)};
+    EXPECT_GT(staticStartPx[1], 100.0f) << "the triangles must start LOD2 early, or this proves nothing";
+
+    mesh.Skinned = true;
+    mesh.Joints0.assign(mesh.Vertices.size() * 4u, 0u);
+    mesh.Weights0.assign(mesh.Vertices.size() * 4u, 0.25f);
+    EXPECT_NEAR(start(1u), 7.5f / 0.04f * diameterPerExtent, kTolerancePx);
+    EXPECT_NEAR(start(2u), 7.5f / 0.16f * diameterPerExtent, kTolerancePx);
+    EXPECT_NEAR(start(3u), 7.5f / 0.64f * diameterPerExtent, kTolerancePx);
 }
 
 // --- Through ComputeViewSseScales -------------------------------------------

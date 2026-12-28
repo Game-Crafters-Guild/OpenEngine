@@ -1,0 +1,66 @@
+#version 450
+
+// The shadow map of the volumetric clouds: per texel the share of the sun's light that passes through the layer along
+// the sun ray that meets the layer's floor there (1 = no cloud). A texel is a fixed place of the world
+// (ComputeCloudShadowProjection), and a receiver under the layer finds its ray by its height (cloud_shadow.glsl).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler3D uShapeNoise;
+layout(set = 0, binding = 1) uniform sampler3D uDetailNoise;
+
+layout(set = 0, binding = 2, std140) uniform ViewParamsBlock
+{
+#define GE_VP_MAT4(name) mat4 name;
+#define GE_VP_VEC4(name) vec4 name;
+#include "../../Rendering/Shaders/Includes/view_params_fields.glsl"
+#undef GE_VP_VEC4
+#undef GE_VP_MAT4
+} ViewParams;
+#include "../../Rendering/Shaders/Includes/view_origin.glsl"
+
+layout(set = 0, binding = 3, std140) uniform CloudParamsBlock
+{
+#include "volumetric_clouds_params_fields.glsl"
+} CloudParams;
+
+layout(set = 0, binding = 4, r16f) uniform writeonly image2D uTransmittance;
+
+// Mirror of CloudShadowPushConstants (VolumetricCloudsShadowNode.cpp).
+layout(push_constant) uniform CloudsShadowPC
+{
+    float shaderAnimationTime;
+    float span;          // meters the map covers along one axis of the floor
+    vec2 centerRel;      // the map's center on the floor, relative to the render origin
+    vec2 shear;          // horizontal meters of the sun ray per meter of height
+    float pathPerHeight; // meters along the sun ray per meter of height
+    int steps;
+} pc;
+
+#include "volumetric_clouds_density.glsl"
+
+// Optical depth past which the rest of a ray changes nothing that shows: 0.7 % of the light is left.
+const float kOpaqueDepth = 5.0;
+
+void main()
+{
+    ivec2 texel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(uTransmittance);
+    if (any(greaterThanEqual(texel, size)))
+        return;
+
+    vec2 uv = (vec2(texel) + 0.5) / vec2(size);
+    vec2 floorXZ = pc.centerRel + (uv - 0.5) * pc.span;
+    float floorRel = CloudFloorRel();
+    float stepHeight = max(CloudParams.thickness, 1.0) / float(max(pc.steps, 1));
+    float stepDepth = stepHeight * pc.pathPerHeight * CloudParams.lightAbsorptionTowardSun;
+
+    float depth = 0.0;
+    for (int i = 0; i < pc.steps && depth < kOpaqueDepth; ++i)
+    {
+        float height = (float(i) + 0.5) * stepHeight;
+        vec2 xz = floorXZ + pc.shear * height;
+        depth += max(0.0, SampleDensity(vec3(xz.x, floorRel + height, xz.y), true)) * stepDepth;
+    }
+    imageStore(uTransmittance, texel, vec4(exp(-depth)));
+}

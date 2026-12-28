@@ -35,7 +35,6 @@ struct FeatureCullingContext
     // Submit* (CSM) don't need it — they go through the culling backend.
     GameEngine::Rendering::RenderGraph::RGFrame* Frame = nullptr;
     GameEngine::Rendering::GPUCullingPipeline* CullingPipeline = nullptr;
-    GameEngine::Rendering::GPUScene* Scene = nullptr;
     // The services the frame is scheduled on: what a feature reads to build its
     // submissions from this frame's state (lights, settings, cameras).
     RenderServices* Services = nullptr;
@@ -65,6 +64,11 @@ class IRenderFeature
     // idle elision re-runs every depth-derived family (depth min/max, clustered
     // light culling, SDSM, HZB). Read once per frame on the render thread.
     virtual bool WritesDynamicDepth() const { return false; }
+
+    // A monotonic count that moves when content the feature draws outside the GPU-driven instance path
+    // changes (a terrain sculpt, a load, streamed tiles or pages), never with the tessellation for the camera.
+    // Read on the render thread. A Once reflection probe recaptures after the sum over features moves and rests.
+    virtual uint64_t ContentVersion() const { return 0; }
 
     // RenderGraph declaration hook. A feature that owns render targets declares
     // the passes that write them here — driven per (feature, view) by the

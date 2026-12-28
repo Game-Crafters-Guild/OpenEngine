@@ -16,7 +16,9 @@
 #include "ECS/ECSTemplates.h"
 #include "ECS/Entity.h"
 #include "ECS/World.h"
+#include "PhysicsECS/Components/PhysicsBody.h"
 #include "Scene/SceneSchemaRegistry.h"
+#include "ScopedGameModule.h"
 #include "Spline/SplineData.h"
 #include "SplineECS/SplineService.h"
 #include "TerrainECS/Scene/TerrainSceneSchemas.h"
@@ -362,7 +364,7 @@ TEST(SchemaComponentApplyTests, EverySchemaReadWrittenBackKeepsTheStoredTailByte
     for (const Scene::ISceneComponentSchema* schema : Scene::SceneSchemaRegistry::GetAllSorted())
     {
         const std::string name(schema->GetComponentName());
-        const ECS::ComponentTypeId typeId = Scene::SceneSchemaRegistry::ComponentTypeForSchema(*schema);
+        const ECS::ComponentTypeId typeId = schema->GetOwnedComponentType();
         const ECS::ComponentRegistry::ComponentInfo* info =
             typeId != 0 ? ECS::ComponentRegistry::GetComponentInfo(typeId) : nullptr;
         if (info == nullptr)
@@ -673,6 +675,50 @@ TEST_F(SplineComponentWrite, TheSchemaTokenResolvesToTheSplineComponentType)
     EXPECT_EQ(Editor::ResolveComponentTypeIdByName("Spline"), spline);
     EXPECT_EQ(Editor::ResolveComponentTypeIdByName("spline"), spline);
     EXPECT_EQ(Editor::ResolveComponentTypeIdByName("NoSuchComponent"), ECS::ComponentTypeId{0});
+}
+
+// A name of the debug port means what it means in a scene file.
+TEST(SchemaComponentApplyTests, ANameOfTwoGameComponentsResolvesOnlyAsAFullName)
+{
+    Scene::EnsureBuiltInSchemasRegistered();
+    const TestUtils::ScopedGameModule game;
+    const ECS::ComponentTypeId combat = game.AddComponent("ApplyCombat::ApplyHealth").Id();
+    EXPECT_EQ(Editor::ResolveComponentTypeIdByName("ApplyHealth"), combat);
+    const ECS::ComponentTypeId vehicles = game.AddComponent("ApplyVehicles::ApplyHealth").Id();
+    EXPECT_EQ(Editor::ResolveComponentTypeIdByName("ApplyHealth"), ECS::ComponentTypeId{0});
+    EXPECT_EQ(Editor::ResolveComponentTypeIdByName("ApplyCombat::ApplyHealth"), combat);
+    EXPECT_EQ(Editor::ResolveComponentTypeIdByName("ApplyVehicles::ApplyHealth"), vehicles);
+
+    (void)game.AddComponent("ApplyCombat::PhysicsBody");
+    EXPECT_EQ(Editor::ResolveComponentTypeIdByName("PhysicsBody"), ECS::GetComponentTypeId<Components::PhysicsBody>());
+}
+
+// get_entity_components gives each component a key of its own, and set_component takes that key back.
+TEST(SchemaComponentApplyTests, TheKeyOfAComponentLeadsBackToIt)
+{
+    Scene::EnsureBuiltInSchemasRegistered();
+    const TestUtils::ScopedGameModule game;
+    const TestUtils::ScopedGameModule scripts(ECS::kManagedModuleId);
+    const struct
+    {
+        const char* RegisteredName;
+        const char* Key;
+        ECS::ComponentTypeId Type;
+    } components[] = {
+        {"KeyCombat::KeyHealth", "KeyCombat::KeyHealth", game.AddComponent("KeyCombat::KeyHealth").Id()},
+        {"KeyVehicles::KeyHealth", "KeyVehicles::KeyHealth", game.AddComponent("KeyVehicles::KeyHealth").Id()},
+        {"KeyCombat::KeyArmor", "KeyArmor", game.AddComponent("KeyCombat::KeyArmor").Id()},
+        {"KeyGame::Camera", "KeyGame::Camera", game.AddComponent("KeyGame::Camera").Id()},
+        {"KeyScripts.Combat.KeyShield", "KeyScripts.Combat.KeyShield",
+         scripts.AddComponent("KeyScripts.Combat.KeyShield").Id()},
+        {"GameEngine::Components::Camera", "Camera", ECS::GetComponentTypeId<Components::Camera>()},
+        {"GameEngine::Components::PhysicsBody", "PhysicsBody", ECS::GetComponentTypeId<Components::PhysicsBody>()},
+    };
+    for (const auto& component : components)
+    {
+        EXPECT_EQ(Editor::DebugPortComponentName(component.Type, component.RegisteredName), component.Key);
+        EXPECT_EQ(Editor::ResolveComponentTypeIdByName(component.Key), component.Type) << component.Key;
+    }
 }
 
 // A knot's Bezier tangents land as written, and no other knot field changes.

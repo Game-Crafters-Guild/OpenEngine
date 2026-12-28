@@ -13,6 +13,7 @@
 #include "UI/Controls/Toggle.h"
 #include "UI/UiContext.h"
 #include "UI/UiDispatcher.h"
+#include "UndoStepAt.h"
 
 using namespace GameEngine;
 using namespace GameEngine::Editor;
@@ -236,7 +237,7 @@ TEST_F(DayCycleEditorTests, TheDescriptionCommitsWhenTheFocusLeaves)
     ASSERT_NE(profile, nullptr) << error;
     EXPECT_EQ(profile->GetData().Description, text);
     EXPECT_TRUE(profile->IsDirty());
-    EXPECT_STREQ(Undo.GetUndoNameAt(Undo.GetUndoCount() - 1), "Edit the Day Cycle profile's description");
+    EXPECT_STREQ(NewestUndoStep(Undo).GetName(), "Edit the Day Cycle profile's description");
 }
 
 // Escape in the Name field cancels the rename: the profile keeps its name and the history gains nothing.

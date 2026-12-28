@@ -204,6 +204,8 @@ void Log::Initialize(const Config& config)
         SetInitialized(state, true);
         try
         {
+            // A thread of its own, not a job: Logger sits below the job system, and the pool logs through
+            // it. As a job, the drain could not run while the pool stalls.
             state.DrainThread = std::thread(&Log::DrainThreadFunc);
         }
         catch (const std::exception&)

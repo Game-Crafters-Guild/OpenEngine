@@ -37,6 +37,11 @@ public:
     bool UpdateHeightFieldRegion(BodyHandle, ShapeHandle, const float32*, uint32, uint32, uint32, uint32, uint32) override { return true; }
     void ActivateBodiesInAABB(const WorldBox&) override {}
     void GetDynamicBodiesInAABB(const WorldBox&, std::vector<BodyBounds>& outBodies) const override { outBodies.clear(); }
+    uint32 GetMovingBodyPoses(std::vector<BodyPose>& outBodies, MovedBodyRecord) override
+    {
+        outBodies.clear();
+        return 0;
+    }
     float32 GetContactDistance() const override { return 0.0f; }
 
     BodyHandle CreateBody(const BodySettings&) override { return {}; }
@@ -44,6 +49,7 @@ public:
     bool IsBodyValid(BodyHandle body) const override { return body.IsValid(); }
 
     Transform GetBodyTransform(BodyHandle) const override { return {}; }
+    WorldBox GetBodyBounds(BodyHandle) const override { return {}; }
     void SetBodyTransform(BodyHandle, const Transform&, ActivationMode) override {}
     void MoveKinematic(BodyHandle, const Transform&, float32) override {}
 
@@ -68,12 +74,15 @@ public:
 
     Transform GetCharacterTransform(CharacterHandle) const override { return {}; }
     void SetCharacterPosition(CharacterHandle, const WorldPosition&) override {}
+    void SetCharacterRotation(CharacterHandle, const Quaternion&) override {}
 
     Vector3 GetCharacterLinearVelocity(CharacterHandle) const override { return {}; }
     void SetCharacterLinearVelocity(CharacterHandle, const Vector3&) override {}
 
     bool IsCharacterGrounded(CharacterHandle) const override { return false; }
     Vector3 GetCharacterGroundNormal(CharacterHandle) const override { return Vector3(0.0f, 1.0f, 0.0f); }
+    Vector3 GetCharacterGroundVelocity(CharacterHandle) const override { return {}; }
+    uint64 GetCharacterGroundUserData(CharacterHandle) const override { return 0u; }
 
     bool RayCast(const RayCastQuery&, RayCastResult&) const override { return false; }
     bool RayCastAll(const RayCastQuery&, std::vector<RayCastResult>& outResults, uint32) const override
@@ -186,6 +195,14 @@ void PhysicsWorld::GetDynamicBodiesInAABB(const WorldBox& worldBox, std::vector<
         outBodies.clear();
 }
 
+uint32 PhysicsWorld::GetMovingBodyPoses(std::vector<BodyPose>& outBodies, MovedBodyRecord record)
+{
+    if (m_Backend)
+        return m_Backend->GetMovingBodyPoses(outBodies, record);
+    outBodies.clear();
+    return 0;
+}
+
 float32 PhysicsWorld::GetContactDistance() const
 {
     return m_Backend ? m_Backend->GetContactDistance() : 0.0f;
@@ -218,6 +235,11 @@ bool PhysicsWorld::IsBodyValid(BodyHandle body) const
 Transform PhysicsWorld::GetBodyTransform(BodyHandle body) const
 {
     return m_Backend ? m_Backend->GetBodyTransform(body) : Transform{};
+}
+
+WorldBox PhysicsWorld::GetBodyBounds(BodyHandle body) const
+{
+    return m_Backend ? m_Backend->GetBodyBounds(body) : WorldBox{};
 }
 
 void PhysicsWorld::SetBodyTransform(BodyHandle body, const Transform& transform, ActivationMode activation)
@@ -320,6 +342,12 @@ void PhysicsWorld::SetCharacterPosition(CharacterHandle character, const WorldPo
         m_Backend->SetCharacterPosition(character, position);
 }
 
+void PhysicsWorld::SetCharacterRotation(CharacterHandle character, const Quaternion& rotation)
+{
+    if (m_Backend)
+        m_Backend->SetCharacterRotation(character, rotation);
+}
+
 Vector3 PhysicsWorld::GetCharacterLinearVelocity(CharacterHandle character) const
 {
     return m_Backend ? m_Backend->GetCharacterLinearVelocity(character) : Vector3{};
@@ -339,6 +367,16 @@ bool PhysicsWorld::IsCharacterGrounded(CharacterHandle character) const
 Vector3 PhysicsWorld::GetCharacterGroundNormal(CharacterHandle character) const
 {
     return m_Backend ? m_Backend->GetCharacterGroundNormal(character) : Vector3(0.0f, 1.0f, 0.0f);
+}
+
+Vector3 PhysicsWorld::GetCharacterGroundVelocity(CharacterHandle character) const
+{
+    return m_Backend ? m_Backend->GetCharacterGroundVelocity(character) : Vector3{};
+}
+
+uint64 PhysicsWorld::GetCharacterGroundUserData(CharacterHandle character) const
+{
+    return m_Backend ? m_Backend->GetCharacterGroundUserData(character) : 0u;
 }
 
 bool PhysicsWorld::RayCast(const RayCastQuery& query, RayCastResult& outResult) const

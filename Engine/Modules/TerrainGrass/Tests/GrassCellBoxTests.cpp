@@ -254,7 +254,7 @@ GlslShim::vec3 BladeVertex(const GlslShim::vec3& root, const GlslShim::vec3& ben
     noFloor.MaxExpansion = 1.0f;
     const GlslShim::vec3 embedded(root.x, root.y + GrassCellBoxBladeShader::kGrassRootEmbed, root.z);
     return GrassCellBoxBladeShader::GrassBuildBladeVertex(embedded, up, bendDir, sideDir, tilt, 0.0f, 0.0f, t, height,
-                                                          side, halfWidth, noFloor)
+                                                          side, halfWidth, noFloor, false)
         .Position;
 }
 

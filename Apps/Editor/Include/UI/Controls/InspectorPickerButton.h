@@ -9,6 +9,10 @@
 
 namespace GameEngine
 {
+namespace Editor
+{
+class EditWindowScope;
+}
 class SearchDialog;
 struct ISearchProvider;
 struct SearchDialogFilterOption;
@@ -34,6 +38,10 @@ class InspectorPickerButton final : public Button
 
     /// The picker's width in logical pixels. The picker is centered under the button.
     void SetPopupWidth(float widthPx);
+
+    /// The scope that closes the picker (InspectorContext::EditWindows). The button asks for it when it
+    /// opens the picker, and a null scope keeps the picker shut.
+    void SetEditWindows(std::function<Editor::EditWindowScope*()> editWindows);
 
     /// The filter choices beside the picker's search field.
     void SetFilterOptions(std::vector<SearchDialogFilterOption> options);

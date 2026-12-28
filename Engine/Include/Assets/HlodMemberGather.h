@@ -5,7 +5,7 @@
 // mirrors the RenderExtractionSystem eligibility query, resolves each eligible
 // static MeshRenderer's identity + spatial + C3 bake-key inputs (stable GUID,
 // resolved material GUID, model+submesh selector, content hash, world AABB,
-// coarsest LOD) and its CPU source geometry, and emits the parallel MemberInput
+// coarsest configured LOD) and its CPU source geometry, and emits the parallel MemberInput
 // + Mesh* arrays BakeScene consumes.
 //
 // Model geometry is resolved through a caller-supplied ModelResolver rather than

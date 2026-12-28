@@ -35,4 +35,12 @@ float GE_GtaoDepthWeight(float raw, float predictedRaw, float centerDepth)
     return 1.0 - smoothstep(0.0, 3.0, error);
 }
 
+// Reject taps across geometric creases so bent normals and visibility stay on their
+// own face at shared-depth corners. Matches the temporal pass's 0.9 cosine threshold
+// at full weight and drops to zero by 60 degrees (0.5 cosine).
+float GE_GtaoNormalWeight(vec3 centerNormal, vec3 tapNormal)
+{
+    return smoothstep(0.5, 0.9, dot(centerNormal, tapNormal));
+}
+
 #endif

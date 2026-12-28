@@ -37,15 +37,16 @@ float PhysicalIlluminanceLux(const SkyEnvironment& sky, float sunLux, float hour
 // day hands over); true with 0 and 24 when it never drops below it.
 bool SunOnlyHours(const SkyEnvironment& sky, float& outStart, float& outEnd);
 
+// A copy of `sky` with AerosolPreset and AerosolOpticalDepth set to CrispDay.
+SkyEnvironment ClearDaySky(const SkyEnvironment& sky);
+
 // The physical curve sampled every 15 minutes over the day, 97 samples from 00:00 to 24:00, for a
 // read-only preview drawn behind the authored curve.
 std::vector<Math::CurveKey> PhysicalCurveSamples(const SkyEnvironment& sky, float sunLux);
 
-// A curve that follows the physical model for the sky's path and a clear, overhead sun of `sunLux`:
-// keys where the sun crosses -6, -4, -2, -1, 0, 1, 2, 5, 10, 20, 35 and 55 degrees on either side of
-// noon (those it reaches), plus noon and midnight, then refined, up to the curve's 32 keys, until it
-// is within half a stop of the model wherever the model gives more than 0.01 lx. Hourly keys on a day
-// whose sun never rises or never sets. Linear segments below 5 degrees, smooth ones above.
+// A curve following the Crisp-day physical model for the sky's path and a clear, overhead sun of
+// `sunLux`: keyed at fixed sun elevations (or hourly without sunrise/sunset) and refined up to 32
+// keys within half a stop of the model above 0.01 lx, linear below 5 degrees and smooth above.
 Math::Curve PhysicalSeedCurve(const SkyEnvironment& sky, float sunLux);
 
 // The curve a sky holds until an author edits it: the physical curve of the default sky (40 degrees
@@ -62,18 +63,20 @@ bool IsDefaultSunIlluminanceCurve(const Math::Curve& curve);
 // light at every hour. A curve anyone has authored is kept. True when it seeded.
 bool SeedCurveIfUnauthored(SkyEnvironment& sky, float sunLux);
 
-// The sky's brightness reference while the curve drives the light, in lux (R): the curve's value at
-// solar noon with the model's noon extinction undone, so the sky's own sun delivers the curve's noon.
-// The extinction is floored at its value for a sun 1.15 degrees up, where the handover to the moon
-// begins, which keeps the reference continuous as the noon sun sinks toward polar night.
+// The sky's brightness reference while the curve drives the light, in lux (R): the curve's solar-noon
+// value with Crisp day's noon extinction undone (floored at 1.15 degrees where moon handover starts),
+// so handing back to the light preserves noon illuminance under any aerosol.
 float NoonReferenceLux(const SkyEnvironment& sky);
 
-// The sky's own sun while the curve drives the light, in lux, at `hours`: a clear sun
-// (kClearNoonSunIlluminanceLux) scaled by the curve over the physical model at that hour, so the
-// dome delivers what the curve delivers now, at every hour of a curve of any shape. Outside the
-// hours the sun alone holds the light (SunOnlyHours) the ratio is held at the nearer of their ends,
-// where the model still gives light; a day with no such hours takes NoonReferenceLux.
+// The sky's own sun while the curve drives the light, in lux, at `hours`: kClearNoonSunIlluminanceLux
+// scaled by the curve over the Crisp-day physical model at that hour. Outside SunOnlyHours the ratio
+// holds at the nearer end; a day with no such hours returns NoonReferenceLux.
 float SkySourceLux(const SkyEnvironment& sky, float hours);
+
+// The factor the sky's authored aerosol applies to a clear-day sun illuminance curve at `sunUpDot`
+// (sine of sun elevation) with `sunTint`: ground luminance under the sky's aerosol divided by
+// Crisp day's ground luminance, held at the horizon when below it (exact 1 on Crisp day).
+float CurveAerosolAttenuation(const SkyEnvironment& sky, const ColorLinear& sunTint, float sunUpDot);
 
 // The illuminance the moon delivers to a surface facing it, in lux (M(t)), when its direction has
 // `moonUpDot` as its up component: the sky's Moonlight times the phase (MoonArcPosition, Krisciunas
@@ -93,6 +96,10 @@ float MoonlightRatio(const SkyEnvironment& sky);
 // The sky's Moonlight sanitised: a non-finite value is the default, then clamped to
 // [0, kMoonlightIlluminanceMaxLux].
 float SanitisedMoonlightLux(float lux);
+
+// The sky's Moon arc position as the sky draws the moon: clamped to [0, 1], so 1.25 reads as 1, a
+// new moon. Every reader of the field takes it through here.
+float SanitisedMoonArcPosition(float arcPosition);
 
 } // namespace SkySunDrive
 } // namespace GameEngine::Components

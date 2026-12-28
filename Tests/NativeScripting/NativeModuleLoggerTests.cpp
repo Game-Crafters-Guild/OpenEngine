@@ -5,6 +5,7 @@
 #include "NativeScripting/BuildCacheRecord.h"
 #include "NativeScripting/EngineBuildIdentity.h"
 #include "NativeScripting/NativeScriptManager.h"
+#include "Types/PathUtils.h"
 #include <gtest/gtest.h>
 #include <windows.h>
 #include <cstdio>
@@ -43,8 +44,7 @@ void RejectLoggingModule(bool drainFirst, bool logOnDetach)
     const auto root =
         fs::temp_directory_path() / ("ge_logger_module_" + std::to_string(::GetCurrentProcessId()));
     Check(ns::WriteBuildCacheRecord(ns::NativeModuleCacheDir(root, ns::EngineBuildConfiguration()) / "build",
-                                    ns::BuildCacheRecord{"logger-test", dll.generic_string(), "",
-                                                         ns::EngineBuildIdentity()}),
+                                    ns::BuildCacheRecord{"logger-test", GameEngine::PathToUtf8(dll)}),
           "could not create isolated build record");
 
     Logger::Log::RedirectToSharedState(GameEngine::GetEngineLoggerState());
@@ -78,7 +78,7 @@ void RejectLoggingModule(bool drainFirst, bool logOnDetach)
         }
     };
     manager.SetModuleImageObserver(std::move(observer));
-    Check(!manager.LoadPrebuiltUserModule(root, "LoggerProbe"), "missing-ABI module was accepted");
+    Check(!manager.LoadPrebuiltUserModule(root, "LoggerProbe"), "a module that refuses its registration was accepted");
     Check(manager.LoadedModuleImageCount() == 0, "rejected module was retained");
     HMODULE owner = nullptr;
     Check(mappedBase && !::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
@@ -97,7 +97,7 @@ void RejectLoggingModule(bool drainFirst, bool logOnDetach)
         if (message.Message == "detach log 71")
             ++detachMessages;
         rejectionSeen |=
-            message.Message.find("missing GE_UserModule_AbiVersion_v1 export") != std::string::npos;
+            message.Message.find("GE_UserModule_Register_v1 returned 17") != std::string::npos;
     }
     Check(probeMessages == 1 && stats.Formatted == 1 && stats.LiveArguments == 0,
           "module log was lost or retained module-defined arguments");

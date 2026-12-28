@@ -1,5 +1,7 @@
 #include "UnityImportModal.h"
 
+#include "AssetDatabase/AssetStore_TextJsonl.h"
+#include "Core/Engine.h"
 #include "Editor/Assets/UnityImportHostedConverter.h"
 
 #include "Platform/Shell.h"
@@ -21,6 +23,7 @@
 #include <chrono>
 #include <set>
 #include <system_error>
+#include <thread>
 
 namespace GameEngine {
 
@@ -91,10 +94,26 @@ UnityImportModal::UnityImportModal() {
 
 UnityImportModal::~UnityImportModal() {
     // Ask a still-running hosted conversion to unwind at its next output line
-    // so teardown doesn't wait out a long import.
-    m_CancelRequested.store(true);
-    if (m_Worker.joinable())
-        m_Worker.join();
+    // so teardown doesn't wait out a long import, then wait for the phase in
+    // flight: it writes into this window and runs this module's code.
+    m_Jobs.CancelAndWait();
+}
+
+void UnityImportModal::OnPhaseFailed(const std::string& reason) {
+    Logger::Log::Error("UnityImport: an import step failed: {}", reason);
+    this->PostAction([this, reason]() {
+        m_Busy.store(false);
+        ShowError("The import stopped because a step failed:\n\n" + reason);
+    });
+}
+
+bool UnityImportModal::StartPhase(std::function<void()> phase) {
+    if (m_Jobs.Start(EngineCore::GetInstance().GetJobSystem(), std::move(phase),
+                     [this](const std::string& reason) { OnPhaseFailed(reason); }))
+        return true;
+    m_Busy.store(false);
+    ShowError("The import could not start because the editor is shutting down.");
+    return false;
 }
 
 void UnityImportModal::SetProjectContext(std::filesystem::path defaultDestination,
@@ -264,6 +283,8 @@ void UnityImportModal::BuildUI() {
             browse->SetText("Browse…");
             browse->AddClass("secondary");
             browse->RegisterEventHandler(kEventButtonClick, [this](UIEvent&) { OnBrowseDestination(); });
+            if (!Platform::SupportsFolderPicker(Platform::FolderPurpose::Location))
+                browse->Style().Set(Style::Display, DisplayMode::None);
             r->AddChild(std::move(browse));
             group->AddChild(std::move(r));
             section->AddChild(std::move(group));
@@ -448,6 +469,7 @@ void UnityImportModal::Show() {
     }
 
     ShowSection(State::Config);
+    if (m_BundleField) m_BundleField->RequestFocus();
 }
 
 void UnityImportModal::Hide() {
@@ -474,7 +496,7 @@ void UnityImportModal::OnBrowseBundle() {
 }
 
 void UnityImportModal::OnBrowseDestination() {
-    const std::filesystem::path picked = Platform::SelectFolder(DestinationDir());
+    const std::filesystem::path picked = Platform::SelectFolder(Platform::FolderPurpose::Location, DestinationDir());
     if (picked.empty()) return;
     if (m_DestField) m_DestField->SetValue(PathToUtf8(picked));
 }
@@ -490,20 +512,18 @@ std::filesystem::path UnityImportModal::DestinationDir() const {
 void UnityImportModal::StartListScenes(const std::filesystem::path& bundle) {
     if (m_ConverterDll.empty() || !std::filesystem::exists(m_ConverterDll)) return;
     if (m_Busy.exchange(true)) return;
-    if (m_Worker.joinable()) m_Worker.join();
-    m_CancelRequested.store(false);
 
     if (m_SceneHeaderLabel) m_SceneHeaderLabel->SetText("Reading bundle…");
     if (m_SceneListContainer) m_SceneListContainer->RemoveAllChildren();
     m_SceneRows.clear();
 
     const std::filesystem::path dll = m_ConverterDll;
-    m_Worker = std::thread([this, dll, bundle]() {
+    StartPhase([this, dll, bundle]() {
         std::string stdoutAll;
         ConverterRunResult res = RunConverterHosted(
             dll, {"--list-scenes", PathToUtf8(bundle)},
             [&stdoutAll](const std::string& line) { stdoutAll += line; },
-            m_CancelRequested);
+            m_Jobs.CancelRequested());
         std::string tail = res.StderrTail;
         const bool ok = res.Spawned && res.ExitCode == 0;
         this->PostAction([this, ok, stdoutAll, tail]() {
@@ -630,6 +650,12 @@ void UnityImportModal::StartConversion(const std::vector<std::string>& sceneArgs
                   "program. Rename that folder, then import again.");
         return;
     }
+    // The converter reads the file itself, and git can bring a newer one into the open project.
+    using AssetDatabase::AssetStore_TextJsonl;
+    if (AssetStore_TextJsonl::IsFileOfNewerVersion(m_AssetDbPath)) {
+        ShowError(AssetStore_TextJsonl::DescribeNewerVersion(m_AssetDbPath));
+        return;
+    }
     std::error_code ec;
     std::filesystem::create_directories(m_StageDir, ec);
     if (ec) {
@@ -679,11 +705,9 @@ void UnityImportModal::StartConversion(const std::vector<std::string>& sceneArgs
     ShowSection(State::Busy);
 
     if (m_Busy.exchange(true)) return;
-    if (m_Worker.joinable()) m_Worker.join();
-    m_CancelRequested.store(false);
 
     const std::filesystem::path dll = m_ConverterDll;
-    m_Worker = std::thread([this, dll, args]() {
+    StartPhase([this, dll, args]() {
         ConverterRunResult res = RunConverterHosted(dll, args, [this](const std::string& line) {
             if (line.empty()) return;
             json obj;
@@ -746,7 +770,7 @@ void UnityImportModal::StartConversion(const std::vector<std::string>& sceneArgs
                 }
             }
             this->PostAction([this]() { ApplyProgressToUI(); });
-        }, m_CancelRequested);
+        }, m_Jobs.CancelRequested());
 
         {
             std::lock_guard<std::mutex> lock(m_Mutex);
@@ -817,7 +841,7 @@ void UnityImportModal::OnConversionFinished() {
         return;
     }
     // m_Busy stays true through the finalize chain (scan/move/cleanup/register
-    // on the worker); the terminal PostActions clear it.
+    // on import jobs); the terminal PostActions clear it.
     CollisionCheckAndMove();
 }
 
@@ -836,9 +860,9 @@ std::filesystem::path UnityImportModal::RemapStagePath(const std::string& absPat
 }
 
 void UnityImportModal::CollisionCheckAndMove() {
-    // UI thread: snapshot what the worker chain needs (DestinationDir reads a
+    // UI thread: snapshot what the job chain needs (DestinationDir reads a
     // TextField; the stage members are stable while Busy), then hand every
-    // filesystem phase to the worker. These phases are unbounded IO — run on
+    // filesystem phase to an import job. These phases are unbounded IO — run on
     // the UI thread they starve the message pump for the import's whole tail
     // (Windows AppHangTransient class).
     const std::filesystem::path dest = DestinationDir();
@@ -853,19 +877,25 @@ void UnityImportModal::CollisionCheckAndMove() {
 
     if (m_PhaseLabel) m_PhaseLabel->SetText("Checking destination for existing files…");
 
-    if (m_Worker.joinable()) m_Worker.join();
-    m_Worker = std::thread([this, dest, stageAssets, outputs = std::move(outputs),
-                            scenes = std::move(scenes)]() mutable {
-        // Overwrite-collision check against the destination (worker thread).
+    StartPhase([this, dest, stageAssets, outputs = std::move(outputs),
+                scenes = std::move(scenes)]() mutable {
+        // Overwrite-collision check against the destination (import job).
         const auto tScan0 = std::chrono::steady_clock::now();
         std::vector<std::filesystem::path> collisions;
         for (const auto& o : outputs) {
             if (o.Path.empty()) continue;
             std::filesystem::path finalPath = RemapStagePath(o.Path, stageAssets, dest);
-            if (std::filesystem::exists(LongPathSafe(finalPath)))
+            // A path the scan cannot read (a permission error) counts as a collision, so the
+            // overwrite prompt names it before the move pass writes there.
+            std::error_code ec;
+            const bool exists = std::filesystem::exists(LongPathSafe(finalPath), ec);
+            if (ec)
+                Logger::Log::Warning("UnityImport: could not check '{}' at the destination ({})",
+                                     PathToUtf8(finalPath), ec.message());
+            if (exists || ec)
                 collisions.push_back(std::move(finalPath));
         }
-        Logger::Log::Info("UnityImport: collision scan {} output(s) in {:.0f}ms (worker thread)",
+        Logger::Log::Info("UnityImport: collision scan {} output(s) in {:.0f}ms (import job)",
                           outputs.size(),
                           std::chrono::duration<double, std::milli>(
                               std::chrono::steady_clock::now() - tScan0)
@@ -899,8 +929,7 @@ void UnityImportModal::OnCollisionScanDone(std::filesystem::path dest,
         if (choice != 0) {
             // Discard the staged conversion off-thread too — the stage can be
             // ~1 GB of extracted package.
-            if (m_Worker.joinable()) m_Worker.join();
-            m_Worker = std::thread([this]() {
+            StartPhase([this]() {
                 CleanupStage();
                 this->PostAction([this]() {
                     m_Busy.store(false);
@@ -913,9 +942,8 @@ void UnityImportModal::OnCollisionScanDone(std::filesystem::path dest,
 
     if (m_PhaseLabel) m_PhaseLabel->SetText("Moving files into the project…");
 
-    if (m_Worker.joinable()) m_Worker.join();
-    m_Worker = std::thread([this, dest = std::move(dest), stageAssets = std::move(stageAssets),
-                            outputs = std::move(outputs), scenes = std::move(scenes)]() mutable {
+    StartPhase([this, dest = std::move(dest), stageAssets = std::move(stageAssets),
+                outputs = std::move(outputs), scenes = std::move(scenes)]() mutable {
         FinalizeMoveAndRegister(std::move(dest), std::move(stageAssets), std::move(outputs),
                                 std::move(scenes));
     });
@@ -925,7 +953,7 @@ void UnityImportModal::FinalizeMoveAndRegister(std::filesystem::path dest,
                                                std::filesystem::path stageAssets,
                                                std::vector<UnityImportOutput> outputs,
                                                std::vector<UnityImportSceneResult> scenes) {
-    // WORKER THREAD.
+    // IMPORT JOB (the import channel's blocking thread).
     //
     // One move pass: stage -> destination, preserving the relative layout so
     // the scenes' relative material/texture references still resolve. All
@@ -1000,12 +1028,12 @@ void UnityImportModal::FinalizeMoveAndRegister(std::filesystem::path dest,
         return std::chrono::duration<double, std::milli>(b - a).count();
     };
     Logger::Log::Info("UnityImport: moved {} output file(s) into {}", movedFiles.size(), PathToUtf8(dest));
-    Logger::Log::Info("UnityImport: finalize timings (worker thread) — movePass={:.0f}ms "
+    Logger::Log::Info("UnityImport: finalize timings (import job) — movePass={:.0f}ms "
                       "cleanupStage={:.0f}ms ({} outputs, {} unmoved)",
                       ms(tMove0, tMove1), ms(tMove1, tClean1), outputs.size(), unmovedOutputs);
 
     // Import-quiescence gate: register the moved files with the AssetRegistry
-    // still on this worker thread and hold the "Open scene" buttons back until
+    // still on this import job and hold the "Open scene" buttons back until
     // it completes, so the scenes' path-form references (seeded Models_Unity
     // FBX, staged source textures) resolve deterministically at open instead
     // of racing the FileWatcher debounce. Honest scope: this waits for
@@ -1014,7 +1042,7 @@ void UnityImportModal::FinalizeMoveAndRegister(std::filesystem::path dest,
     // design. ShowComplete lands first (with the "Registering…" note) so the
     // summary is visible while registration runs.
     const bool doRegister =
-        m_OnAssetsChanged && !movedFiles.empty() && !m_CancelRequested.load();
+        m_OnAssetsChanged && !movedFiles.empty() && !m_Jobs.CancelRequested().load();
     this->PostAction([this, unmovedOutputs, doRegister]() {
         m_RegistrationPending = doRegister;
         ShowComplete(unmovedOutputs);
@@ -1022,13 +1050,13 @@ void UnityImportModal::FinalizeMoveAndRegister(std::filesystem::path dest,
 
     if (doRegister) {
         // Registration stats files after the move; a TOCTOU vanish or disk
-        // error throws, and an uncaught exception on a raw thread is
-        // std::terminate. The gate must always clear.
+        // error throws, and an uncaught exception ends the job before the
+        // last PostAction. The gate must always clear.
         const auto tReg0 = std::chrono::steady_clock::now();
         try {
             m_OnAssetsChanged(movedFiles);
             Logger::Log::Info(
-                "UnityImport: registered {} file(s) on worker thread in {:.0f}ms",
+                "UnityImport: registered {} file(s) on the import job in {:.0f}ms",
                 movedFiles.size(),
                 std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - tReg0)

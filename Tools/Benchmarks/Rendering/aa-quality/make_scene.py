@@ -89,10 +89,7 @@ def generate(project):
     lines.extend(['[entity id="light"]', 'Name.value = "Light"',
                   'Light.enabled = true', 'Light.type = 0', 'Light.intensity = 8000',
                   'Light.color = (1, 1, 1)', 'Light.castsShadows = false',
-                  'Transform.rotation = (0.2, 0.3, 0, 0.9327379)', '',
-                  '[entity id="post"]', 'Name.value = "Controlled Post"',
-                  'PostProcessVolume.enabled = true', 'PostProcessVolume.isGlobal = true',
-                  'PostProcessVolume.weight = 1', 'PostProcessVolume.look = Filmic', '',
+                  'Transform.rotation = (0.2, 0.3, 0, 0.9327379)', ''])
     (assets / "Scenes/AAQuality.scene").write_text('\n'.join(lines))
 
 

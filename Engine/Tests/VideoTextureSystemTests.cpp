@@ -24,6 +24,7 @@
 #include "Engine/Video/VideoTextureSystem.h"
 #include "Rendering/Core/Device.h"
 #include "Rendering/Materials/MaterialDocument.h"
+#include "Types/PathUtils.h"
 #include "Video/VideoPlayer.h"
 
 #include <chrono>
@@ -213,6 +214,31 @@ TEST_F(VideoTextureSystemTest, UnloadablePathRestoresTheMaterialSlot)
     EXPECT_EQ(mat->GetBindlessTextureIndex(slot), defaultIdx);
 
     m_rs->Textures().FlushPendingUploads();
+}
+
+// A video in a folder named "Café" loads and binds. The code page spells this name, but videoPath is
+// UTF-8 text. This test is red only on a machine whose code page is not UTF-8.
+TEST_F(VideoTextureSystemTest, AVideoInAFolderTheCodePageSpellsBinds)
+{
+    std::string video;
+    RequireDecodableSample(video);
+    if (IsSkipped() || HasFatalFailure()) return;
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() / ("ge_video_cafe_" + GUID::Generate().ToString());
+    const std::filesystem::path copy = root / PathFromUtf8("Caf\xC3\xA9") / "sample.mp4";
+    std::filesystem::create_directories(copy.parent_path());
+    std::filesystem::copy_file(StagedSampleVideo(), copy);
+    const GUID matGuid = GUID::Generate();
+    Material* mat = MakeMaterial(matGuid);
+    ASSERT_NE(mat, nullptr);
+
+    ECS::World world;
+    MakeVideoEntity(world, matGuid, PathToUtf8(copy));
+    EXPECT_GT(TickUntilBound(world, mat, "albedoMap"_sid), 0);
+
+    m_rs->Textures().FlushPendingUploads();
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
 }
 
 // A disabled entity must cost nothing: the query must not reach it at all. The

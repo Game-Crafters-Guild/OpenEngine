@@ -56,9 +56,9 @@ class BackgroundImageCache
     BackgroundImageCache(const BackgroundImageCache&) = delete;
     BackgroundImageCache& operator=(const BackgroundImageCache&) = delete;
 
-    /// Resolve a CSS background-image path to an asset GUID. A non-empty
-    /// `sourceAlias` ("editor", "project") looks up under exactly that source,
-    /// as `url("editor:path")` does; empty falls back to source priority.
+    /// Resolve a CSS background-image path, UTF-8 text, to an asset GUID; text that is not UTF-8 resolves to
+    /// nothing. A non-empty `sourceAlias` ("editor", "project") looks up under exactly that source, as
+    /// `url("editor:path")` does; empty falls back to source priority.
     GUID ResolvePath(const std::string& path, const std::string& sourceAlias = {});
     /// Upload the asset's own raster now when it is loaded, else start its load.
     void EnsureUploaded(const GUID& guid);

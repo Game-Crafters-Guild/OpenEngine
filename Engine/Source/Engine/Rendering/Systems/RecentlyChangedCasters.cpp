@@ -1,5 +1,6 @@
 #include "ECSModules/Rendering/Systems/RecentlyChangedCasters.h"
 
+#include "Engine/Rendering/ShadowCasterChanges.h"
 #include "Rendering/Core/GPUInstanceDepthClass.h"
 #include "Rendering/Core/GPUInstanceWorldKey.h"
 #include "Rendering/Core/GPUScene.h"
@@ -7,16 +8,19 @@
 namespace GameEngine::Engine::Renderer
 {
 
-bool RecentlyChangedCasters::MarkChanged(Rendering::GPUInstance& row)
+bool RecentlyChangedCasters::MarkChanged(Rendering::GPUInstance& row, const Rendering::GPUInstance* previous)
 {
     if (!Rendering::IsStaticShadowCaster(row.flags))
+        return false;
+    // Only a static previous row can be equal here: the row carries no dynamic flag yet.
+    if (previous && SameCasterRow(*previous, row))
         return false;
     row.flags |= Rendering::kInstanceFlagShadowDynamic;
     return true;
 }
 
 void RecentlyChangedCasters::TrackWrite(uint32 slot, bool changed, const Rendering::GPUInstance& previous,
-                                        RowWrite write)
+                                        bool keepsCasterInputs, RowWrite write)
 {
     if (slot >= m_State.size())
     {
@@ -24,6 +28,12 @@ void RecentlyChangedCasters::TrackWrite(uint32 slot, bool changed, const Renderi
         m_ChangeRun.resize(m_State.size(), 0u);
     }
     uint8& state = m_State[slot];
+    // With the same caster inputs, a waiting caster keeps its change run and a static caster keeps its join
+    // state. A caster that was dynamic by itself and is static now starts to wait at this run.
+    const bool waits = changed && (state & kWaitsToJoin) != 0u;
+    const bool staysStatic = !changed && Rendering::IsStaticShadowCaster(previous.flags);
+    if (write == RowWrite::Update && (waits || staysStatic) && keepsCasterInputs)
+        return;
     // A new row takes no backoff from the last caster in its slot. Keep the waits bit, so that a slot that is
     // already in m_Waiting is not pushed again below.
     if (write == RowWrite::Add)

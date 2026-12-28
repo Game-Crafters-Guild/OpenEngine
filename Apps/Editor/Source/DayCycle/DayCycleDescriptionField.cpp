@@ -21,6 +21,7 @@ void DayCycleDescriptionField::OnFocusChanged(bool focused)
     TextArea::OnFocusChanged(focused);
     if (focused)
         return;
+    MarkTextCommitted();
     const std::function<void(const std::string&)> commit = m_Commit;
     commit(GetValue());
 }

@@ -1,11 +1,13 @@
 #include "Prefabs/PrefabInstanceDescriptions.h"
 
+#include "Editor/Entities/EntityDisplayName.h"
 #include "EditorChangeNotifications.h"
 #include "InspectorRegistry.h"
 #include "Prefabs/ApplyRevert/ApplyPrefabOverrideCommand.h"
 #include "Prefabs/PrefabHierarchyRows.h"
 #include "Prefabs/PrefabOverrideRecordsCommand.h"
 #include "SceneView/SceneViewNoticeOverlay.h"
+#include "Terrain/GroundFile.h"
 #include "UI/EditorIcons.h"
 #include "UndoRedo/EntityComponentsEdit.h"
 #include "UndoRedo/UndoRedoService.h"
@@ -19,6 +21,7 @@
 #include <algorithm>
 #include <functional>
 #include <format>
+#include <iterator>
 #include <memory>
 #include <span>
 #include <string>
@@ -65,7 +68,7 @@ std::string DescribeTarget(const OverrideMenuTarget& target)
         return target.Label;
     if (!target.Field.empty())
         return IdentifierToWords(target.Field);
-    return IdentifierToWords(Scene::SceneSchemaRegistry::SchemaTokenForComponentType(target.Component));
+    return ComponentNameInFileAsWords(Scene::SceneSchemaRegistry::SchemaTokenForComponentType(target.Component));
 }
 
 // The component of the first override of `entity` among `targets`; 0 when no loaded module registers it.
@@ -77,7 +80,7 @@ ECS::ComponentTypeId ComponentTypeOfTargets(std::span<const Scene::PrefabOverrid
         if (target.Entity != entity)
             continue;
         if (const Scene::ISceneComponentSchema* schema = Scene::SceneSchemaRegistry::Find(target.Override.Component))
-            return Scene::SceneSchemaRegistry::ComponentTypeForSchema(*schema);
+            return schema->GetOwnedComponentType();
     }
     return 0;
 }
@@ -106,6 +109,24 @@ void RevertOverrides(const OverrideMenuTarget& target, const std::vector<Scene::
         return;
     RevertPrefabOverridesAsOneStep(*target.World, TargetsOf(target, overrides), target.Undo, target.Notifications,
                                    "Revert " + DescribeTarget(target));
+}
+
+bool IsOfTerrain(const Scene::PrefabOverrideTarget& target)
+{
+    return EqualsIgnoreCase(target.Override.Component, "Terrain");
+}
+
+// The refusals of a revert as one notice. Each names its row; after three, the notice gives the number of the others.
+std::string DescribeRefusedReverts(const std::vector<std::string>& refusals, bool isAnyReverted)
+{
+    constexpr std::size_t kNamedRefusals = 3;
+    const std::size_t named = std::min(refusals.size(), kNamedRefusals);
+    std::string text = Join(std::span(refusals).first(named), " ");
+    if (refusals.size() > named)
+        text += std::format(" {} more did not go back.", refusals.size() - named);
+    if (isAnyReverted)
+        text += " The other overrides went back to the prefab.";
+    return text;
 }
 
 // Announces the revert of `entity`'s fields while the edit is the step being recorded.
@@ -195,10 +216,30 @@ void RevertPrefabOverridesAsOneStep(ECS::World& world, std::span<const Scene::Pr
         undo->CommitPendingEdit();
     if (targets.empty())
         return;
-    std::string error;
+    // A refused override stays as it is, and the others go back. Another height layer drops the strokes that are not
+    // saved, so the whole terrain of such a planet stays.
+    std::vector<std::string> refusals;
+    std::vector<ECS::EntityHandle> unsavedSculpts;
+    for (const Scene::PrefabOverrideTarget& target : targets)
+    {
+        if (!IsOfTerrain(target) || !EqualsIgnoreCase(target.Override.Field, "heightLayer"))
+            continue;
+        if (std::string refusal = UnsavedSculptRefusal(world, target.Entity); !refusal.empty())
+        {
+            refusals.push_back(std::move(refusal));
+            unsavedSculpts.push_back(target.Entity);
+        }
+    }
+    std::vector<Scene::PrefabOverrideTarget> allowed;
+    std::ranges::remove_copy_if(targets, std::back_inserter(allowed),
+                                [&unsavedSculpts](const Scene::PrefabOverrideTarget& target)
+                                {
+                                    return IsOfTerrain(target) &&
+                                           std::ranges::find(unsavedSculpts, target.Entity) != unsavedSculpts.end();
+                                });
     // One edit for each entity and the records the revert drops, in one compound step.
     std::vector<ECS::EntityHandle> entities;
-    for (const Scene::PrefabOverrideTarget& target : targets)
+    for (const Scene::PrefabOverrideTarget& target : allowed)
         if (std::find(entities.begin(), entities.end(), target.Entity) == entities.end())
             entities.push_back(target.Entity);
     if (undo)
@@ -209,18 +250,24 @@ void RevertPrefabOverridesAsOneStep(ECS::World& world, std::span<const Scene::Pr
     {
         if (!world.IsValid(entity))
             continue;
-        const auto revert = [&world, entity, targets, &reverted, &error]()
+        const auto revert = [&world, entity, &allowed, &reverted, &refusals]()
         {
-            for (const Scene::PrefabOverrideTarget& target : targets)
+            bool isAnyReverted = false;
+            for (const Scene::PrefabOverrideTarget& target : allowed)
             {
                 if (target.Entity != entity)
                     continue;
                 // The records of the other fields of a whole form that the revert drops join the step too.
-                if (!Scene::RevertPrefabOverride(world, entity, target.Override, reverted, error))
-                    return false;
-                reverted.push_back(target);
+                std::string refusal;
+                if (Scene::RevertPrefabOverride(world, entity, target.Override, reverted, refusal))
+                {
+                    reverted.push_back(target);
+                    isAnyReverted = true;
+                }
+                else
+                    refusals.push_back(std::move(refusal));
             }
-            return true;
+            return isAnyReverted;
         };
         bool announced = false;
         const bool applied = CommitEntityComponentsEdit(world, entity, undo, notifications, undoName, revert,
@@ -247,8 +294,8 @@ void RevertPrefabOverridesAsOneStep(ECS::World& world, std::span<const Scene::Pr
         announceUnchanged();
     if (undo)
         undo->EndCompound();
-    if (!error.empty())
-        ShowSceneViewNotice(std::move(error));
+    if (!refusals.empty())
+        ShowSceneViewNotice(DescribeRefusedReverts(refusals, !reverted.empty()));
 }
 
 } // namespace GameEngine::Editor

@@ -4,6 +4,9 @@ project(VCSIntegration LANGUAGES CXX)
 
 set(VCSINTEGRATION_SOURCES
     Source/VCSCommandExecutor.cpp
+    Source/VCSExternalDiff.cpp
+    Source/VCSOperationHelpers.cpp
+    Source/VCSStatusPollHost.cpp
     Source/VCSStatusPoller.cpp
 )
 
@@ -22,7 +25,8 @@ target_include_directories(VCSIntegration
 # Dependencies
 target_link_libraries(VCSIntegration
     PUBLIC Logger Types
-    PRIVATE Platform
+    # JobSystem: the status polls run on the module's blocking channel.
+    PRIVATE Platform JobSystem
 )
 
 if(MSVC)

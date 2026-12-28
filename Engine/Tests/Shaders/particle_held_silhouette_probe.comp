@@ -1,0 +1,33 @@
+#version 450
+
+// Test-only probe (ParticleSubpixelHoldTests): each invocation evaluates ParticleHeldAxes and
+// GPUFogHeldSilhouette for one pixel centre inside a quad on the device, so the test measures the shipped GLSL.
+
+#include "Includes/gpu_fog_silhouette.glsl"
+
+layout(local_size_x = 64) in;
+
+// Three vec4 per sample. First (in): xy = the pixel centre's centred UV in the quad (-1 to 1), z = 1 when the
+// quad is held along x, w = 1 when it is held along y. Second (in): xy = the quad's drawn size in pixels. Third
+// (out): x = the silhouette the pixel shows, y and z = 1 where ParticleHeldAxes holds the drawn quad along u, v.
+layout(set = 0, binding = 0) buffer ProbeSamples { vec4 samples[]; } uSamples;
+
+layout(push_constant) uniform ProbePC
+{
+    // x = sample count, y = the radial mask power, z = the edge softness; w unused.
+    vec4 params;
+} pc;
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(pc.params.x))
+        return;
+    vec4 pixel = uSamples.samples[3u * i];
+    vec2 drawnPixels = uSamples.samples[3u * i + 1u].xy;
+    bvec2 held = greaterThan(pixel.zw, vec2(0.5));
+    // An axis-aligned quad: its UV runs 0 to 1 across its drawn size along each screen axis.
+    bvec2 heldAxes = ParticleHeldAxes(vec2(1.0 / drawnPixels.x, 0.0), vec2(0.0, 1.0 / drawnPixels.y));
+    uSamples.samples[3u * i + 2u] =
+        vec4(GPUFogHeldSilhouette(pixel.xy, held, pc.params.y, pc.params.z), vec2(heldAxes), 0.0);
+}

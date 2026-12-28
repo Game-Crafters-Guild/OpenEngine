@@ -20,6 +20,7 @@
 #include "Components/Name.h"
 #include "Components/Navigation/NavigationSurface.h"
 #include "Components/SceneEntityTag.h"
+#include "Components/SceneSubsceneInstance.h"
 #include "Components/Transform.h"
 #include "Core/Engine.h"
 #include "ECS/ECSTemplates.h"
@@ -45,12 +46,11 @@
 #include "UI/UIElement.h"
 
 #include <algorithm>
-#include <cctype>
 #include <chrono>
-#include <cstring>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -255,6 +255,19 @@ SaveSceneAsModal* FindSaveSceneAsModal(UIElement& root)
     return nullptr;
 }
 
+// Saves the open scene as "<scene>.scene" in `folder` through the Save As dialog that is on the screen.
+void CommitSaveAs(UIElement& root, const std::filesystem::path& folder, const std::string& scene)
+{
+    SaveSceneAsModal* saveAs = FindSaveSceneAsModal(root);
+    ASSERT_NE(saveAs, nullptr);
+    saveAs->Show(folder);
+    auto* name = dynamic_cast<TextField*>(saveAs->FindById("save-scene-as-name"_sid));
+    auto* save = dynamic_cast<Button*>(saveAs->FindById("save-scene-as-save"_sid));
+    ASSERT_TRUE(name && save);
+    name->SetValue(scene);
+    save->TriggerClick();
+}
+
 std::string NoBreakCount(std::string_view text)
 {
     return ReplaceAll(std::string(text), " ", kNoBreakSpace);
@@ -266,20 +279,6 @@ void ResetRecordedSceneViewNotices()
     Editor::TestStubs::LastSceneViewNoticeAction() = {};
     Editor::TestStubs::SceneViewNoticeCount() = 0;
 }
-
-class ScopedSceneViewOnScreen
-{
-public:
-    explicit ScopedSceneViewOnScreen(bool onScreen) : m_Previous(Editor::TestStubs::SceneViewOnScreen())
-    {
-        Editor::TestStubs::SceneViewOnScreen() = onScreen;
-    }
-
-    ~ScopedSceneViewOnScreen() { Editor::TestStubs::SceneViewOnScreen() = m_Previous; }
-
-private:
-    bool m_Previous = true;
-};
 
 std::string TwoDigitIndex(size_t index)
 {
@@ -329,10 +328,10 @@ public:
         m_Handle = m_Assets.GetEventDispatcher().AddCallback(
             [this](const AssetEvent& event)
             {
-                if (LowerCaseExtension(PathFromUtf8(event.AssetPath)) != ".navsurface")
+                if (LowerCaseExtension(event.AssetPath) != ".navsurface")
                     return;
                 std::lock_guard<std::mutex> lock(m_Mutex);
-                m_Paths.push_back(event.AssetPath);
+                m_Paths.push_back(PathToUtf8(event.AssetPath));
                 m_Types.push_back(event.EventType);
             });
     }
@@ -386,6 +385,31 @@ TEST_F(NavigationBakedDataSaveTest, ACopiedSurfaceSavesToItsOwnFile)
     EXPECT_TRUE(std::filesystem::exists(FileOf(second)));
 }
 
+// The registry's key folds the letter case in any alphabet. A save of a scene with a capital letter outside ASCII in
+// its name still finds the files of the save before, and leaves no old ones beside the scene. No Windows code page
+// spells the two letters of the second name.
+TEST_F(NavigationBakedDataSaveTest, ASecondSaveKeepsTheFilesOfASceneWithAnyLettersInItsName)
+{
+    AssetManager& assets = EngineCore::GetInstance().GetAssetManager();
+    for (const std::string name : {"\xC3\x9C" "bung", "\xCE\xA9\xD7\x90"})
+    {
+        SCOPED_TRACE(name);
+        const std::filesystem::path folder = sceneDirectory / PathFromUtf8(name);
+        std::filesystem::create_directories(folder);
+        const std::filesystem::path scene = folder / PathFromUtf8(name + ".scene");
+        EXPECT_EQ(Editor::WriteNavigationBakedDataForSave(*world, scene, assets).WrittenCount, 2u);
+        const std::filesystem::path firstFile = FileOf(first);
+        const std::filesystem::path secondFile = FileOf(second);
+
+        (void)Editor::WriteNavigationBakedDataForSave(*world, scene, assets);
+
+        EXPECT_EQ(FileOf(first), firstFile);
+        EXPECT_EQ(FileOf(second), secondFile);
+        const std::filesystem::directory_iterator files(folder);
+        EXPECT_EQ(std::distance(begin(files), end(files)), 2) << "a save left an old file beside the scene";
+    }
+}
+
 // Saving the scene under a new name gives its surfaces files named after the new scene; the old
 // scene's files stay as they are.
 TEST_F(NavigationBakedDataSaveTest, SaveAsWritesFilesOfTheNewScene)
@@ -397,11 +421,50 @@ TEST_F(NavigationBakedDataSaveTest, SaveAsWritesFilesOfTheNewScene)
     (void)Editor::WriteNavigationBakedDataForSave(*world, sceneDirectory / "Copy.scene", assets);
 
     EXPECT_NE(FileOf(first), original);
-    // The registry may report the path case-folded.
-    std::string name = FileOf(first).filename().string();
-    std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    EXPECT_TRUE(name.starts_with("copy-")) << name;
+    const std::string name = FileOf(first).filename().string();
+    EXPECT_TRUE(name.starts_with("Copy-")) << name;
     EXPECT_TRUE(std::filesystem::exists(original));
+}
+
+// The name of one scene can be the start of the name of another. After "Level-", the file of the longer name has 36
+// characters here, as many as a GUID.
+TEST_F(NavigationBakedDataSaveTest, SaveAsUnderTheStartOfTheNameLeavesTheFileOfTheOtherScene)
+{
+    AssetManager& assets = EngineCore::GetInstance().GetAssetManager();
+    world->AddComponentImmediate(first, Components::MakeSceneEntityTag("plaza"));
+    (void)Editor::WriteNavigationBakedDataForSave(*world, sceneDirectory / "Level-with-more-furniture.scene", assets);
+    const std::filesystem::path original = FileOf(first);
+
+    (void)Editor::WriteNavigationBakedDataForSave(*world, sceneDirectory / "Level.scene", assets);
+    const std::filesystem::path ofLevel = FileOf(first);
+    EXPECT_NE(ofLevel, original) << "the next save of Level writes over the file of the other scene";
+
+    (void)Editor::WriteNavigationBakedDataForSave(*world, sceneDirectory / "Level.scene", assets);
+    EXPECT_EQ(FileOf(first), ofLevel);
+    EXPECT_TRUE(std::filesystem::exists(original));
+}
+
+// A save writes no reference into a subscene, so no scene would name a new file of its surface. The surface keeps the
+// file of its own scene, and a save does not ask the user to wait for its bake.
+TEST_F(NavigationBakedDataSaveTest, ASurfaceOfASubsceneKeepsTheFileOfItsOwnScene)
+{
+    AssetManager& assets = EngineCore::GetInstance().GetAssetManager();
+    world->AddComponentImmediate(first, Components::MakeSceneEntityTag("yard.plaza"));
+    (void)Editor::WriteNavigationBakedDataForSave(*world, sceneDirectory / "Yard.scene", assets);
+    const std::filesystem::path ofYard = FileOf(first);
+    ASSERT_FALSE(ofYard.empty());
+
+    const ECS::EntityHandle yard = world->CreateEntity();
+    world->AddComponentImmediate(yard, Components::SceneSubsceneInstance{});
+    world->AddComponentImmediate(yard, Components::MakeSceneEntityTag("yard"));
+    const std::filesystem::path outer = sceneDirectory / "Outer.scene";
+    EXPECT_EQ(Editor::WriteNavigationBakedDataForSave(*world, outer, assets).WrittenCount, 1u);
+    EXPECT_EQ(FileOf(first), ofYard);
+    EXPECT_NE(FileOf(second), ofYard);
+
+    world->GetComponentForWrite<NavigationSurface>(first)->BakePhase = Components::NavigationBakePhase::Baking;
+    EXPECT_EQ(Editor::FormatBakingNavigationPromptMarkdown(*world, "Save the scene?"), "");
+    EXPECT_EQ(Editor::WriteNavigationBakedDataForSave(*world, outer, assets).PassiveNotice, "");
 }
 
 // Saving the scene while a mesh surface is still baking skips writing its baked data, logs a
@@ -558,7 +621,7 @@ TEST_F(NavigationBakedDataSaveTest, AutosaveBackupKeepsLastSaveWarnings)
     // Also verify blocking write-failure warnings survive a background autosave backup.
     bakingSurface->BakePhase = Components::NavigationBakePhase::Baked;
     bakingSurface->BakeDone = 4;
-    const std::filesystem::path target = FileSystem::PathAsOnDisk(FileOf(first));
+    const std::filesystem::path target = FileOf(first);
     ASSERT_FALSE(target.empty());
     {
         std::ofstream stale(target, std::ios::binary | std::ios::trunc);
@@ -592,7 +655,7 @@ TEST_F(NavigationBakedDataSaveTest, WriteFailureLogsWarningAndShowsSaveNotice)
     ASSERT_NE(doc, nullptr);
     ASSERT_TRUE(doc->SaveAs(sceneDirectory / "WriteFailure.scene"));
 
-    const std::filesystem::path target = FileSystem::PathAsOnDisk(FileOf(first));
+    const std::filesystem::path target = FileOf(first);
     ASSERT_FALSE(target.empty());
     ASSERT_TRUE(std::filesystem::exists(target));
     {
@@ -686,7 +749,7 @@ TEST_F(NavigationBakedDataSaveTest, SecondSaveOnCleanSceneAfterWriteFailureWrite
     ASSERT_NE(doc, nullptr);
     ASSERT_TRUE(doc->SaveAs(sceneDirectory / "RetrySaveOnClean.scene"));
 
-    const std::filesystem::path target = FileSystem::PathAsOnDisk(FileOf(first));
+    const std::filesystem::path target = FileOf(first);
     ASSERT_FALSE(target.empty());
     ASSERT_TRUE(std::filesystem::exists(target));
     std::vector<uint8> expectedBytes;
@@ -807,7 +870,7 @@ TEST_F(NavigationBakedDataSaveTest, MultipleSaveWarningsAreSeparatedByBlankLineI
     ASSERT_NE(doc, nullptr);
     ASSERT_TRUE(doc->SaveAs(sceneDirectory / "MultiWarnings.scene"));
 
-    const std::filesystem::path target = FileSystem::PathAsOnDisk(FileOf(first));
+    const std::filesystem::path target = FileOf(first);
     ASSERT_FALSE(target.empty());
     ASSERT_TRUE(std::filesystem::exists(target));
     {
@@ -874,8 +937,8 @@ TEST_F(NavigationBakedDataSaveTest, MultipleWriteFailuresAreGroupedIntoOneNotice
     ASSERT_NE(doc, nullptr);
     ASSERT_TRUE(doc->SaveAs(sceneDirectory / "TwoWriteFailures.scene"));
 
-    const std::filesystem::path firstTarget = FileSystem::PathAsOnDisk(FileOf(first));
-    const std::filesystem::path secondTarget = FileSystem::PathAsOnDisk(FileOf(second));
+    const std::filesystem::path firstTarget = FileOf(first);
+    const std::filesystem::path secondTarget = FileOf(second);
     ASSERT_FALSE(firstTarget.empty());
     ASSERT_FALSE(secondTarget.empty());
     for (const std::filesystem::path& targetPath : {firstTarget, secondTarget})
@@ -939,7 +1002,7 @@ TEST_F(NavigationBakedDataSaveTest, MixedNoticeCapsDisplayedBakingSurfacesAtSix)
     ASSERT_NE(doc, nullptr);
     ASSERT_TRUE(doc->SaveAs(sceneDirectory / "CappedMixedNotice.scene"));
 
-    const std::filesystem::path target = FileSystem::PathAsOnDisk(FileOf(first));
+    const std::filesystem::path target = FileOf(first);
     ASSERT_FALSE(target.empty());
     {
         std::ofstream stale(target, std::ios::binary | std::ios::trunc);
@@ -1048,7 +1111,7 @@ TEST_F(NavigationBakedDataSaveTest, SurfaceNameWithApostropheAndMarkdownCharsRen
     EXPECT_NE(loggedLine.find("(1,269 of 3,969 tiles)"), std::string::npos) << loggedLine;
 
     // Mixed write-failure + baking save renders the name verbatim through MarkdownText.
-    const std::filesystem::path target = FileSystem::PathAsOnDisk(FileOf(first));
+    const std::filesystem::path target = FileOf(first);
     ASSERT_FALSE(target.empty());
     {
         std::ofstream stale(target, std::ios::binary | std::ios::trunc);
@@ -1127,7 +1190,7 @@ TEST_F(NavigationBakedDataSaveTest, SaveUnderSymlinkedProjectRootDoesNotReTrigge
         EXPECT_EQ(linkedAssetsManager.GetRegistry().GetAssetGUID(firstMeta.Path), firstGuid);
         EXPECT_NE(ToLowerAscii(PathToUtf8(firstMeta.Path)).find("linkedproject"), std::string::npos)
             << PathToUtf8(firstMeta.Path);
-        const std::string firstName = PathToUtf8(FileSystem::PathAsOnDisk(firstMeta.Path).filename());
+        const std::string firstName = PathToUtf8(firstMeta.Path.OnDisk().filename());
         EXPECT_TRUE(firstName.starts_with("LinkedLevel-")) << firstName;
 
         ASSERT_TRUE(WaitForWitness(witness))
@@ -1187,7 +1250,7 @@ TEST_F(NavigationBakedDataSaveTest, SaveDuringActiveBakeOpensDialogFallbackWhenN
     bakingSurface->BakeTotal = 4;
     doc->MarkDirty();
 
-    const ScopedSceneViewOnScreen noSceneView(false);
+    const Editor::TestStubs::ScopedSceneViewOnScreen noSceneView(false);
     ResetRecordedSceneViewNotices();
     controller.RequestSaveScene();
 
@@ -1239,7 +1302,7 @@ TEST_F(NavigationBakedDataSaveTest, EightWriteFailuresCapNoticeListAtSixAndLogEv
     readOnlyGuards.reserve(surfaces.size());
     for (const ECS::EntityHandle entity : surfaces)
     {
-        const std::filesystem::path target = FileSystem::PathAsOnDisk(FileOf(entity));
+        const std::filesystem::path target = FileOf(entity);
         ASSERT_FALSE(target.empty());
         ASSERT_TRUE(std::filesystem::exists(target));
         {
@@ -1307,7 +1370,7 @@ TEST_F(NavigationBakedDataSaveTest, SaveBeforeQuitShowsFailureNoticeBeforeRunnin
     ASSERT_NE(doc, nullptr);
     ASSERT_TRUE(doc->SaveAs(sceneDirectory / "QuitWriteFailure.scene"));
 
-    const std::filesystem::path target = FileSystem::PathAsOnDisk(FileOf(first));
+    const std::filesystem::path target = FileOf(first);
     ASSERT_FALSE(target.empty());
     {
         std::ofstream stale(target, std::ios::binary | std::ios::trunc);
@@ -1367,7 +1430,7 @@ TEST_F(NavigationBakedDataSaveTest, SaveBeforeProjectSwitchShowsFailureNoticeBef
     ASSERT_NE(doc, nullptr);
     ASSERT_TRUE(doc->SaveAs(sceneDirectory / "ProjectSwitchWriteFailure.scene"));
 
-    const std::filesystem::path target = FileSystem::PathAsOnDisk(FileOf(first));
+    const std::filesystem::path target = FileOf(first);
     ASSERT_FALSE(target.empty());
     {
         std::ofstream stale(target, std::ios::binary | std::ios::trunc);
@@ -1420,7 +1483,7 @@ TEST_F(NavigationBakedDataSaveTest, SaveBeforeSceneChangeShowsFailureNoticeBefor
     const std::filesystem::path originalScene = sceneDirectory / "SceneChangeWriteFailure.scene";
     ASSERT_TRUE(doc->SaveAs(originalScene));
 
-    const std::filesystem::path target = FileSystem::PathAsOnDisk(FileOf(first));
+    const std::filesystem::path target = FileOf(first);
     ASSERT_FALSE(target.empty());
     {
         std::ofstream stale(target, std::ios::binary | std::ios::trunc);
@@ -1445,6 +1508,7 @@ TEST_F(NavigationBakedDataSaveTest, SaveBeforeSceneChangeShowsFailureNoticeBefor
     // Ticking while the failure notice is open must keep the current scene until OK closes it.
     controller.Update(nullptr);
     ASSERT_EQ(controller.GetActiveModalKind(), "notice");
+    EXPECT_TRUE(controller.IsSceneChangeAwaitingAnswer()) << "Play Mode starts, and OK replaces the world of the game";
     ASSERT_TRUE(controller.GetActiveScenePath().has_value());
     EXPECT_EQ(controller.GetActiveScenePath()->filename(), originalScene.filename());
 
@@ -1483,7 +1547,7 @@ TEST_F(NavigationBakedDataSaveTest, EscapeOnFailureNoticeRunsTheHeldQuitOnce)
     ASSERT_NE(doc, nullptr);
     ASSERT_TRUE(doc->SaveAs(sceneDirectory / "QuitEscape.scene"));
 
-    const std::filesystem::path target = FileSystem::PathAsOnDisk(FileOf(first));
+    const std::filesystem::path target = FileOf(first);
     ASSERT_FALSE(target.empty());
     {
         std::ofstream stale(target, std::ios::binary | std::ios::trunc);
@@ -1513,9 +1577,7 @@ TEST_F(NavigationBakedDataSaveTest, EscapeOnFailureNoticeRunsTheHeldQuitOnce)
 TEST_F(NavigationBakedDataSaveTest, SaveAsInSaveBeforeQuitShowsFailureNoticeBeforeRunningQuitAction)
 {
     constexpr std::string_view kTag = "harbor-nav";
-    Components::SceneEntityTag tag{};
-    std::strncpy(tag.value, kTag.data(), sizeof(tag.value) - 1);
-    world->AddComponentImmediate(first, tag);
+    world->AddComponentImmediate(first, Components::MakeSceneEntityTag(kTag));
     world->AddComponentImmediate(first, Components::Name("Harbor Nav"));
     world->ProcessCommands();
 
@@ -1542,15 +1604,7 @@ TEST_F(NavigationBakedDataSaveTest, SaveAsInSaveBeforeQuitShowsFailureNoticeBefo
     std::string error;
     ASSERT_TRUE(controller.RespondToActiveModal("save", &error)) << error;
     ASSERT_EQ(controller.GetActiveModalKind(), "saveAs");
-    SaveSceneAsModal* saveAs = FindSaveSceneAsModal(root);
-    ASSERT_NE(saveAs, nullptr);
-    saveAs->Show(sceneDirectory);
-    auto* nameField = dynamic_cast<TextField*>(saveAs->FindById("save-scene-as-name"_sid));
-    ASSERT_NE(nameField, nullptr);
-    nameField->SetValue("UntitledQuit");
-    auto* commitButton = dynamic_cast<Button*>(saveAs->FindById("save-scene-as-save"_sid));
-    ASSERT_NE(commitButton, nullptr);
-    commitButton->TriggerClick();
+    ASSERT_NO_FATAL_FAILURE(CommitSaveAs(root, sceneDirectory, "UntitledQuit"));
 
     ASSERT_TRUE(doc->HasScenePath());
     EXPECT_EQ(proceeded, 0) << "quit must wait until the user acknowledges the failed .navsurface write";
@@ -1562,4 +1616,39 @@ TEST_F(NavigationBakedDataSaveTest, SaveAsInSaveBeforeQuitShowsFailureNoticeBefo
     ASSERT_TRUE(controller.RespondToActiveModal("ok", &error)) << error;
     EXPECT_EQ(proceeded, 1);
     EXPECT_TRUE(controller.GetActiveModalKind().empty());
+}
+
+// The same way for a scene change: it waits in the Save As and in the notice, and Play Mode does not start.
+TEST_F(NavigationBakedDataSaveTest, SaveAsBeforeASceneChangeHoldsTheChangeUntilTheNoticeCloses)
+{
+    constexpr std::string_view kTag = "harbor-nav";
+    world->AddComponentImmediate(first, Components::MakeSceneEntityTag(kTag));
+    world->AddComponentImmediate(first, Components::Name("Harbor Nav"));
+    world->ProcessCommands();
+
+    // The file that a Save As to "UntitledChange.scene" writes for the tagged surface, read-only.
+    const std::filesystem::path target =
+        sceneDirectory / ("UntitledChange-" + std::format("{:016x}", Hashing::Fnv1a64(kTag)) + ".navsurface");
+    std::ofstream(target, std::ios::binary | std::ios::trunc) << "stale-navsurface-bytes";
+    const ScopedReadOnlyFile readOnlyTarget(target);
+
+    Editor::EditorChangeNotifications notifications;
+    UIElement root("TestRoot");
+    Editor::SceneEditorController controller;
+    controller.AttachToRoot(root, *world, notifications, nullptr);
+    controller.MarkSceneDirty();
+    controller.RequestNewScene();
+    controller.Update(nullptr);
+    std::string error;
+    ASSERT_TRUE(controller.RespondToActiveModal("save", &error)) << error;
+    ASSERT_EQ(controller.GetActiveModalKind(), "saveAs");
+    EXPECT_TRUE(controller.IsSceneChangeAwaitingAnswer()) << "in the Save As";
+
+    ASSERT_NO_FATAL_FAILURE(CommitSaveAs(root, sceneDirectory, "UntitledChange"));
+    ASSERT_EQ(controller.GetActiveModalKind(), "notice");
+    EXPECT_TRUE(controller.IsSceneChangeAwaitingAnswer()) << "in the notice";
+    ASSERT_TRUE(controller.RespondToActiveModal("ok", &error)) << error;
+    controller.Update(nullptr);
+    EXPECT_FALSE(controller.IsSceneChangeAwaitingAnswer());
+    EXPECT_FALSE(controller.GetActiveScenePath().has_value()) << "the new scene did not open";
 }

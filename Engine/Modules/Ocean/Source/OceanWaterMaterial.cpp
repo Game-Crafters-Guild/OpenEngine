@@ -45,9 +45,13 @@ void SortOceanWaterMaterials(std::span<OceanWaterMaterialGPU> materials, std::sp
     ApplyMaterialOrder(materials, order);
 }
 
-OceanWaterMaterialGPU BuildOceanWaterMaterial(const Components::OceanSurface &s)
+OceanWaterMaterialGPU BuildOceanWaterMaterial(const Components::OceanSurface &s, uint32 foamIndex, uint32 normalIndex)
 {
     OceanWaterMaterialGPU m{};
+    if (foamIndex != 0u)
+        m.FoamTexture = foamIndex;
+    if (normalIndex != 0u)
+        m.NormalTexture = normalIndex;
     m.Deep = s.DeepColor;
     m.Diffuse = s.Diffuse;
     m.Grazing = s.DiffuseGrazing;

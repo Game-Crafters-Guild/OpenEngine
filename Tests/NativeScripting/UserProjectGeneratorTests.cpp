@@ -5,11 +5,13 @@
 // baked only as a last-known-good default; a dead baked root must be refreshed (with
 // a diagnostic) on the next engine touch; out-of-SDK layouts keep absolute paths.
 
+#include "NativeScripting/ModuleMark.h" // JoinPackageDefinitions
 #include "NativeScripting/NativeBuildConfig.h"
 #include "NativeScripting/SdkManifest.h"
 #include "NativeScripting/UserProjectGenerator.h"
 #include "EngineLogCapture.h"
 #include "../TestTempDir.h"
+#include "FakeModule.h"
 #include "Types/PathUtils.h"
 
 #include <gtest/gtest.h>
@@ -17,6 +19,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <regex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -86,7 +89,8 @@ std::string GenerateFromSdkManifest(const fs::path& sdkRoot, const std::string& 
     fs::create_directories(sdkRoot / "nativescripting", ec);
     {
         std::ofstream manifest(sdkRoot / "nativescripting" / "manifest.txt");
-        manifest << "includedir=include\nimportlib=lib/Engine.lib\nenginebinary=lib/Engine.bin\n" << extraLines;
+        manifest << "includedir=include\nimportlib=lib/Engine.lib\ninterface=EngineInterface.h\n" << extraLines;
+        std::ofstream(sdkRoot / "EngineInterface.h") << ns::Testing::EngineInterfaceText();
     }
     ns::NativeBuildConfig config;
     std::string error;
@@ -122,6 +126,75 @@ TEST(UserProjectGenerator, SdkPathsGoThroughVariableWithLastKnownGoodDefault)
     // dir itself, and no build folder is named (the scan step writes into the build tree).
     EXPECT_NE(content.find("\"${CMAKE_CURRENT_SOURCE_DIR}\""), std::string::npos);
     EXPECT_EQ(content.find("/geproj"), std::string::npos) << "project paths must not be baked absolute";
+}
+
+// The entry source compiles the mark of the module: the hash of its package definitions, and the editor's number in a
+// module for the editor. The sources of the module do not see these two definitions.
+TEST(UserProjectGenerator, TheEntrySourceKnowsThePackagesAndTheKindOfTheModule)
+{
+    ns::NativeBuildConfig config = MakeSdkConfig("/geproj", "/editor/SDK");
+    ns::AppendPackageDefines(config, {"GE_PACKAGE_A", "GE_PACKAGE_B"});
+    const std::string entry = "set_source_files_properties(\"${GAMEENGINE_SDK_DIR}/nativescripting/UserModuleEntry.cpp\" "
+                              "PROPERTIES SKIP_PRECOMPILE_HEADERS ON\n    COMPILE_DEFINITIONS "
+                              "\"GE_MODULE_PACKAGE_DEFINITIONS=\\\"" +
+                              ns::JoinPackageDefinitions({"GE_PACKAGE_A", "GE_PACKAGE_B"}) + "\\\"";
+    const std::string runtime = GeneratedText(config);
+    EXPECT_NE(runtime.find(entry + "\")"), std::string::npos) << runtime;
+
+    EXPECT_NE(runtime.find("target_compile_definitions(UserScripts PRIVATE GE_NO_HOST_INTERFACE)"), std::string::npos)
+        << "each source that includes Core/Application.h compiles again for each engine version";
+
+    config.EditorImportLib = "/editor/SDK/lib/Debug/EditorSDK.lib";
+    const std::string editor = GeneratedText(config);
+    EXPECT_NE(editor.find(entry + ";GE_EDITOR_KIND_MODULE\")"), std::string::npos) << editor;
+}
+
+// The headers of an engine that is installed over another one can be older than the objects of a module. Each compile
+// command then names the engine, so that they all compile again. The SDK of an engine build sets new times itself.
+TEST(UserProjectGenerator, OnlyTheModulesOfAnInstalledEngineNameItInEachCommand)
+{
+    ns::NativeBuildConfig config = MakeSdkConfig("/geproj", "/editor/SDK");
+    config.Interface = ns::SdkInterface{.Engine = 0x1234u, .Editor = 0x5678u};
+    EXPECT_EQ(GeneratedText(config).find("GE_INSTALLED_ENGINE"), std::string::npos);
+
+    config.InstalledSdk = true;
+    const std::string installed = GeneratedText(config);
+    EXPECT_NE(installed.find("target_compile_definitions(UserScripts PRIVATE "
+                             "GE_INSTALLED_ENGINE=00000000000012340000000000005678)"),
+              std::string::npos)
+        << installed;
+}
+
+// The manifest names the header with the numbers of the engine. An SDK without it is not complete, and an SDK that is
+// not in the folder where the engine build put it is an installed one.
+TEST(SdkManifest, TellsTheNumbersOfTheEngineAndWhetherItIsInstalled)
+{
+    const GameEngine::TestUtils::ScopedTempDir folder(GameEngine::TestUtils::MakeUniqueTempDirectory("ge_sdk_numbers"));
+    const auto writeSdk = [&folder](const char* name, const fs::path& stagedAt) {
+        const fs::path sdk = folder.Path() / name;
+        fs::create_directories(sdk / "nativescripting");
+        std::ofstream(sdk / "nativescripting" / "manifest.txt")
+            << "includedir=include\nimportlib=lib/Engine.lib\ninterface=EngineInterface.h\nsdkfolder="
+            << GameEngine::PathToUtf8(stagedAt) << "\n";
+        std::ofstream(sdk / "EngineInterface.h") << ns::Testing::EngineInterfaceText();
+        return sdk;
+    };
+    const fs::path built = writeSdk("built", folder.Path() / "built");
+    const fs::path installed = writeSdk("installed", folder.Path() / "built");
+
+    ns::NativeBuildConfig config;
+    std::string error;
+    ASSERT_TRUE(ns::LoadSdkManifest(built, config, error)) << error;
+    EXPECT_EQ(config.Interface.Engine, ns::EngineInterface());
+    EXPECT_EQ(config.Interface.Editor, 1u);
+    EXPECT_FALSE(config.InstalledSdk);
+    ASSERT_TRUE(ns::LoadSdkManifest(installed, config, error)) << error;
+    EXPECT_TRUE(config.InstalledSdk);
+
+    fs::remove(built / "EngineInterface.h");
+    EXPECT_FALSE(ns::LoadSdkManifest(built, config, error));
+    EXPECT_NE(error.find("are not complete"), std::string::npos) << error;
+    EXPECT_NE(error.find("Build the Editor to its end"), std::string::npos) << error;
 }
 
 TEST(UserProjectGenerator, NonDebugConfigsCarryDebugInfoFlags)
@@ -270,28 +343,127 @@ TEST(UserProjectGenerator, EditorModuleConfigLinksEditorSdk)
     EXPECT_EQ(runtimeContent.find("include-editor"), std::string::npos);
 }
 
-// The module's own public folders and the public folders of each module it includes are on the
-// compile line, in that order; the source root of an included module is not.
-TEST(UserProjectGenerator, PublicFoldersOfTheModuleAndOfTheModulesItIncludesAreOnTheIncludePath)
+// The compile and the component scan read one list of include folders: the module's own public folders, the public
+// folders of each module it includes, then the engine's. The source root of an included module is not public.
+TEST(UserProjectGenerator, TheCompileAndTheComponentScanHaveTheSameIncludeFolders)
 {
     auto config = MakeSdkConfig("/geproj", "/editor/SDK");
+    config.ComponentScannerExe = config.SdkRoot / "tools" / "ComponentScanner";
+    config.EditorIncludeDirs = {config.SdkRoot / "include-editor"};
     config.PublicIncludeDirs = {fs::path("/geproj/Assets/Include")};
     config.Dependencies = {ns::NativeModuleDependency{"SimCore", "sim-core", fs::path("/packs/sim-core/Native"),
                                                       fs::path("/packs/sim-core"),
                                                       {fs::path("/packs/sim-core/Native/Include")}}};
     const std::string content = GeneratedText(config);
 
-    const std::size_t includes = content.find("target_include_directories(UserScripts PRIVATE\n");
-    ASSERT_NE(includes, std::string::npos);
-    const std::size_t end = content.find(")\n", includes);
-    const std::size_t own = content.find("    \"/geproj/Assets/Include\"\n", includes);
-    const std::size_t dependency = content.find("    \"/packs/sim-core/Native/Include\"\n", includes);
-    ASSERT_NE(own, std::string::npos) << content;
-    ASSERT_NE(dependency, std::string::npos) << content;
-    EXPECT_LT(own, dependency);
-    EXPECT_LT(dependency, end);
-    EXPECT_EQ(content.find("    \"/packs/sim-core/Native\"\n"), std::string::npos)
-        << "the source root of an included module is not public";
+    EXPECT_NE(content.find("set(_ge_include_folders\n"
+                           "    \"/geproj/Assets/Include\"\n"
+                           "    \"/packs/sim-core/Native/Include\"\n"
+                           "    \"${GAMEENGINE_SDK_DIR}/include\"\n"
+                           "    \"${GAMEENGINE_SDK_DIR}/vcpkg-include\"\n"
+                           "    \"${GAMEENGINE_SDK_DIR}/include-editor\"\n"
+                           ")\n"),
+              std::string::npos)
+        << content;
+    EXPECT_NE(content.find("target_include_directories(UserScripts PRIVATE\n"
+                           "    \"${GAMEENGINE_USER_SOURCE_DIR}\"\n"
+                           "    ${_ge_include_folders}\n"
+                           ")\n"),
+              std::string::npos)
+        << content;
+    EXPECT_NE(content.find("list(JOIN _ge_include_folders \"\\n\" _ge_include_folder_lines)\n"
+                           "file(GENERATE OUTPUT \"${_ge_generated_dir}/include_folders.txt\" CONTENT "
+                           "\"${_ge_include_folder_lines}\\n\")\n"),
+              std::string::npos)
+        << content;
+}
+
+// The component scan runs again for an edit of a header that it read in another module or in the engine, and for a
+// change of the include folders. DEPFILE needs CMake 3.21 with the Visual Studio generators.
+TEST(UserProjectGenerator, TheComponentScanRunsAgainForAHeaderThatItReadThroughAnInclude)
+{
+    auto config = MakeSdkConfig("/geproj", "/editor/SDK");
+    config.ComponentScannerExe = config.SdkRoot / "tools" / "ComponentScanner";
+    const std::string content = GeneratedText(config);
+
+    EXPECT_NE(content.find("cmake_minimum_required(VERSION 3.21)\n"), std::string::npos);
+    const std::size_t scan = content.find("add_custom_command(OUTPUT \"${_ge_generated_dir}/UserComponentReflection.gen.cpp\"\n");
+    ASSERT_NE(scan, std::string::npos) << content;
+    const std::string command = content.substr(scan, content.find("VERBATIM)", scan) - scan);
+    EXPECT_NE(command.find("--enum-include-root-list \"${_ge_generated_dir}/include_folders.txt\"\n"), std::string::npos) << command;
+    EXPECT_NE(command.find("--depfile \"${_ge_generated_dir}/UserComponentReflection.gen.d\"\n"), std::string::npos) << command;
+    EXPECT_NE(command.find("    DEPFILE \"${_ge_generated_dir}/UserComponentReflection.gen.d\"\n"), std::string::npos) << command;
+    EXPECT_NE(command.find("/ComponentScanner\"\n        \"${_ge_generated_dir}/include_folders.txt\" "
+                           "\"${_ge_generated_dir}/shared_headers.txt\"\n"),
+              std::string::npos)
+        << command;
+}
+
+// The folder of the sources can hold files that the build leaves out. Both scans get the list of the files that it keeps, and
+// run again when that list or the list of the other files changes.
+TEST(UserProjectGenerator, TheScansGetTheListOfTheFilesOfTheBuild)
+{
+    auto config = MakeSdkConfig("/geproj", "/editor/SDK");
+    config.ComponentScannerExe = config.SdkRoot / "tools" / "ComponentScanner";
+    const std::string content = GeneratedText(config);
+
+    EXPECT_NE(content.find("        list(APPEND _ge_kept_relative \"${_ge_relative}\")\n"), std::string::npos) << content;
+    EXPECT_NE(content.find("list(JOIN _ge_kept_relative \"\\n\" _ge_build_file_lines)\n"
+                           "file(GENERATE OUTPUT \"${_ge_generated_dir}/build_files.txt\" CONTENT \"${_ge_build_file_lines}\\n\")\n"),
+              std::string::npos)
+        << content;
+    EXPECT_NE(content.find("    elseif(NOT _ge_relative_lower MATCHES \"/\\\\.[^/]*/\")\n"
+                           "        list(APPEND _ge_left_out_relative \"${_ge_relative}\")\n"),
+              std::string::npos)
+        << content;
+    EXPECT_NE(content.find("list(JOIN _ge_left_out_relative \"\\n\" _ge_left_out_lines)\n"
+                           "file(GENERATE OUTPUT \"${_ge_generated_dir}/left_out_files.txt\" CONTENT \"${_ge_left_out_lines}\\n\")\n"),
+              std::string::npos)
+        << content;
+    for (const std::string output : {"UserComponentReflection.gen", "UserSystemRegistration.gen"})
+    {
+        const std::size_t scan = content.find("add_custom_command(OUTPUT \"${_ge_generated_dir}/" + output + ".cpp\"\n");
+        ASSERT_NE(scan, std::string::npos) << content;
+        const std::string command = content.substr(scan, content.find("VERBATIM)", scan) - scan);
+        EXPECT_NE(command.find("--build-file-list \"${_ge_generated_dir}/build_files.txt\"\n"), std::string::npos) << command;
+        EXPECT_NE(command.find("\"${_ge_generated_dir}/build_files.txt\"\n", command.find("DEPENDS")), std::string::npos) << command;
+        EXPECT_NE(command.find("\"${_ge_generated_dir}/left_out_files.txt\"", command.find("DEPENDS")), std::string::npos) << command;
+        // A scan also reads files that the list leaves out, and names them there.
+        EXPECT_NE(command.find("--depfile \"${_ge_generated_dir}/" + output + ".d\"\n"), std::string::npos) << command;
+        EXPECT_NE(command.find("    DEPFILE \"${_ge_generated_dir}/" + output + ".d\"\n"), std::string::npos) << command;
+    }
+}
+
+// A header that comes into a public folder of the module, or of a module that it includes, runs the component scan again.
+// The engine's folders are not in the list.
+TEST(UserProjectGenerator, TheComponentScanRunsAgainForAHeaderThatComesIntoAPublicFolder)
+{
+    auto config = MakeSdkConfig("/geproj", "/editor/SDK");
+    config.ComponentScannerExe = config.SdkRoot / "tools" / "ComponentScanner";
+    config.PublicIncludeDirs = {fs::path("/geproj/Assets/Include")};
+    config.Dependencies = {ns::NativeModuleDependency{"SimCore", "sim-core", fs::path("/packs/sim-core/Native"),
+                                                      fs::path("/packs/sim-core"),
+                                                      {fs::path("/packs/sim-core/Native/Include")}}};
+    const std::string content = GeneratedText(config);
+
+    EXPECT_NE(content.find("file(GLOB_RECURSE _ge_shared_headers CONFIGURE_DEPENDS\n"
+                           "    \"/geproj/Assets/Include/*.h\"\n"
+                           "    \"/geproj/Assets/Include/*.hpp\"\n"
+                           "    \"/geproj/Assets/Include/*.hxx\"\n"
+                           "    \"/geproj/Assets/Include/*.hh\"\n"
+                           "    \"/packs/sim-core/Native/Include/*.h\"\n"
+                           "    \"/packs/sim-core/Native/Include/*.hpp\"\n"
+                           "    \"/packs/sim-core/Native/Include/*.hxx\"\n"
+                           "    \"/packs/sim-core/Native/Include/*.hh\")\n"
+                           "list(JOIN _ge_shared_headers \"\\n\" _ge_shared_header_lines)\n"
+                           "file(GENERATE OUTPUT \"${_ge_generated_dir}/shared_headers.txt\" CONTENT "
+                           "\"${_ge_shared_header_lines}\\n\")\n"),
+              std::string::npos)
+        << content;
+
+    config.PublicIncludeDirs.clear();
+    config.Dependencies.clear();
+    EXPECT_NE(GeneratedText(config).find("\nset(_ge_shared_headers)\n"), std::string::npos) << "a search with no folder";
 }
 
 // A project and a package whose paths hold characters that the Windows code page cannot hold
@@ -509,24 +681,33 @@ TEST(UserProjectGenerator, PackageModuleAtThePackageRootSkipsThePackagesTestsFol
 {
     // A module whose root is the package root globs everything under it, so the
     // package's top-level Tests folder must be excluded by name here as it is in
-    // discovery; a module rooted below the package root never reaches it.
+    // discovery; a module rooted below the package root never reaches it. The two
+    // scans of the module walk the folder on their own and skip the same one.
     auto config = MakeSdkConfig("/geproj", "/editor/SDK");
+    config.ComponentScannerExe = config.SdkRoot / "tools" / "ComponentScanner";
+    const auto scansThatSkipTests = [](const std::string& content) {
+        const std::regex option(R"(build_files\.txt"\n        --skip-folder "tests"\n)");
+        return std::distance(std::sregex_iterator(content.begin(), content.end(), option), std::sregex_iterator());
+    };
     config.PackageRootDir = "/packages/helper-pack";
     config.SourceDir = config.PackageRootDir;
     const std::string atRoot = GeneratedText(config);
     // The default prefixes are the tool output folders directly under the source root.
     const std::string defaultPrefixes = R"( "bin/" "build/" "generated/" "library/" "obj/" "out/")";
     EXPECT_EQ(LoopItems(atRoot, "_ge_ignored_path_prefix"), defaultPrefixes + R"( "tests/")");
+    EXPECT_EQ(scansThatSkipTests(atRoot), 2) << atRoot;
 
     config.SourceDir = config.PackageRootDir / "Editor";
     const std::string belowRoot = GeneratedText(config);
     EXPECT_EQ(LoopItems(belowRoot, "_ge_ignored_path_prefix"), defaultPrefixes);
+    EXPECT_EQ(belowRoot.find("--skip-folder"), std::string::npos) << belowRoot;
 
     config.PackageRootDir.clear();
     config.SourceDir = "/geproj/Assets";
     const std::string projectScripts = GeneratedText(config);
     EXPECT_EQ(LoopItems(projectScripts, "_ge_ignored_path_prefix"), defaultPrefixes)
         << "a project's own Tests folder is its business";
+    EXPECT_EQ(projectScripts.find("--skip-folder"), std::string::npos) << projectScripts;
 }
 
 TEST(UserProjectGenerator, OutOfSdkLayoutKeepsAbsolutePathsAndNoSdkBlock)
@@ -613,8 +794,8 @@ TEST(UserProjectGenerator, TheWriteRemovesOnlyTheStaleTemporarySiblingOfItsOwnFi
     config.ProjectDir = scratch.Path();
     fs::create_directories(config.SourceDir);
     // A writer number that no running process has.
-    const fs::path ownSibling = scratch.Path() / "CMakeLists.txt.2147483600-77-0.tmp";
-    const fs::path longerSibling = scratch.Path() / "ToolsCMakeLists.txt.2147483600-77-0.tmp";
+    const fs::path ownSibling = scratch.Path() / "CMakeLists.txt.ge-2147483600-77-0.tmp";
+    const fs::path longerSibling = scratch.Path() / "ToolsCMakeLists.txt.ge-2147483600-77-0.tmp";
     std::ofstream(ownSibling, std::ios::binary) << "x";
     std::ofstream(longerSibling, std::ios::binary) << "x";
 
@@ -679,7 +860,7 @@ TEST(UserProjectGenerator, DeadBakedSdkDirIsRefreshedOnNextGenerate)
 
     // The engine touches the project again from the SDK's new home: the file must be
     // rewritten with the new last-known-good (Generate also fires the ERROR diagnostic
-    // naming the dead dir — message discipline pinned by review, not asserted here).
+    // naming the dead dir, which is not asserted here).
     const fs::path newSdk = root / "NewEditor" / "SDK";
     config = MakeSdkConfig(root / "Project", newSdk);
     fs::create_directories(newSdk, ec);

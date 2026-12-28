@@ -223,6 +223,17 @@ resolved frame with its CPU time (`cpuMs`) and GPU time (`gpuSpanMs`). Call it
 once with `{"enabled": true}` to start the timestamps; the rows arrive a few
 frames later.
 
+`queue` is the queue that ran the pass: `Graphics`, `Compute` or `Copy`. It can
+differ from the queue that the pass declares. A compute pass runs on the
+graphics queue when the GPU has no separate compute queue, when
+`GE_ASYNC_COMPUTE=0`, when no pass of its compute run asked for the compute
+queue (`RequestAsyncCompute`), or when no graphics work can run beside it in
+that frame.
+
+`gpuSpanMs` is the GPU wall time from the pass's first command to its last
+command, so it can hold work that another queue runs at the same time: a span
+is not the pass's own cost.
+
 `lastFrame.frame` is the number of the frame that recorded the rows: the render
 graph's frame count, not the frame in which the call arrived. Two replies with
 the same `frame` describe the same frame, so a tool that reads many times counts

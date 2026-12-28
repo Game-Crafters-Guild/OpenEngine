@@ -32,7 +32,6 @@ struct LodAssetSettings {
     float  TargetRatios[4] = {1.0f, 0.5f, 0.25f, 0.10f};
     float  TargetError[4]  = {0.0f, 0.06f, 0.16f, 0.35f};
     MeshLODBorderRule BorderRule = MeshLODBorderRule::SeamPlanes; // see MeshLODConfig
-    bool   GenerateSkinned = false;                 // skinned skip-by-default
     // The model's Impostor switch: its marked placements ask for their impostors. Per model, also
     // when UseGlobal is on; the project has no value of its own.
     bool   Impostor = false;
@@ -44,7 +43,6 @@ struct LodAssetSettings {
     static constexpr const char* kRatiosKey = kLodRatiosMetaKey;
     static constexpr const char* kErrorsKey = kLodErrorsMetaKey;
     static constexpr const char* kBorderRuleKey = kLodBorderRuleMetaKey;
-    static constexpr const char* kSkinnedKey = kLodSkinnedMetaKey;
 
     // Map the per-asset override fields to a generator config. AllowSloppy /
     // SloppyRatioThreshold / attribute weights stay at engine defaults (not
@@ -73,7 +71,6 @@ struct LodAssetSettings {
 // Config resolved for a single asset: per-asset kv layered over the global tier.
 struct ResolvedLodSettings {
     bool          Generate = false;
-    bool          GenerateSkinned = false;
     MeshLODConfig Config{};
 };
 

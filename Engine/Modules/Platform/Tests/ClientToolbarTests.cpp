@@ -1,5 +1,6 @@
 #include "Toolbar/ClientToolbar.h"
 #include "RecordingPopup.h"
+#include "Platform/KeyStroke.h"
 #include "Platform/Window.h"
 
 #include <memory>
@@ -11,6 +12,17 @@
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
+
+namespace GameEngine
+{
+struct ClientToolbarTestAccess
+{
+    static bool Press(ClientToolbar& toolbar, Platform::KeyStroke key, int mods)
+    {
+        return toolbar.HandleKey(key, GLFW_PRESS, mods);
+    }
+};
+} // namespace GameEngine
 
 namespace
 {
@@ -192,6 +204,19 @@ TEST_F(ClientToolbarTests, ReinstallDiscardsOldCaptionBoundsAndMenus)
     EXPECT_EQ(m_Record->Shows, 0);
 }
 
+// A Dvorak keyboard prints F at the place Y, and U at the place F. It prints L at the place P, and N at the place L.
+TEST_F(ClientToolbarTests, ALetterOpensTheMenuAndTheItemThatStartWithThePrintedLetter)
+{
+    uint32_t received = 0;
+    m_Toolbar.SetCommandHandler([&received](uint32_t command) { received = command; });
+    EXPECT_FALSE(ClientToolbarTestAccess::Press(m_Toolbar, {GLFW_KEY_F, GLFW_KEY_U}, GLFW_MOD_ALT));
+    EXPECT_TRUE(ClientToolbarTestAccess::Press(m_Toolbar, {GLFW_KEY_Y, GLFW_KEY_F}, GLFW_MOD_ALT));
+    EXPECT_EQ(m_Toolbar.GetOpenMenu(), m_File);
+
+    EXPECT_TRUE(ClientToolbarTestAccess::Press(m_Toolbar, {GLFW_KEY_L, GLFW_KEY_N}, 0));
+    EXPECT_EQ(received, kNewCommand);
+}
+
 TEST_F(ClientToolbarTests, KeyboardRoutingKeepsTheOriginalCallbackAndRestoresItOnUninstall)
 {
     ASSERT_TRUE(Platform::Window::Initialize());
@@ -202,7 +227,7 @@ TEST_F(ClientToolbarTests, KeyboardRoutingKeepsTheOriginalCallbackAndRestoresItO
     description.Title = "Client toolbar keyboard test";
     ASSERT_TRUE(m_Window.Create(description));
     int originalCalls = 0;
-    m_Window.SetKeyHandler([&originalCalls](int, int, int) { ++originalCalls; });
+    m_Window.SetKeyHandler([&originalCalls](const Platform::KeyStroke&, int, int) { ++originalCalls; });
     ASSERT_TRUE(m_Toolbar.Install(&m_Window));
     const auto file = m_Toolbar.AddMenu("File");
     m_Toolbar.AddItem(file, "Save Scene", kSaveCommand);

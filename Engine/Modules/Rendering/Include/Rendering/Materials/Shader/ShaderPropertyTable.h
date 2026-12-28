@@ -106,8 +106,9 @@ struct ShaderPropertyTable
     std::vector<ShaderProperty> Properties; // declaration order
     std::vector<ShaderPropertyDiagnostic> Errors;
     std::vector<ShaderPropertyDiagnostic> Warnings;
-    // True when the surface or the vertex modifier declared at least one
-    // property. False for a legacy surface that still reads lanes by name.
+    // True when the surface itself declared at least one property and replaces
+    // the fixed lane map. False when the surface reads lanes by name, even when
+    // a vertex modifier declares properties.
     bool HasSurfaceDeclarations = false;
     uint32_t LanesUsed = 0;
     // The vertex modifier's @deformationEnvelope, its scaledBy checked against
@@ -130,18 +131,31 @@ struct ShaderPropertySource
 // Errors; nothing is packed.
 ShaderPropertyTable ParseDeclaredProperties(const ShaderPropertySource& source);
 
-// Parse every producer, merge same-name declarations (same type shares one
-// slot at the first declaration's position; a type conflict is an error) and
-// pack lanes greedy first-fit in adapter -> surface -> vertex-modifier order:
-// vec4 on a lane boundary, vec3 on .xyz (a following scalar may take .w),
-// vec2 on an 8-byte pair, scalars in the next free component.
+// Parse producers, merge same-name declarations (type conflicts error), and pack lanes first-fit.
+// Without surface declarations, lanes before kGenericLaneFirst stay fixed, matching float names
+// share their fixed lane, and other modifier properties pack from kGenericLaneFirst.
 ShaderPropertyTable BuildShaderPropertyTable(const std::vector<ShaderPropertySource>& sources);
+
+/// Convert a float to int32_t by truncating toward zero without undefined behavior:
+/// NaN maps to 0 and values outside the int32_t range saturate to INT32_MIN / INT32_MAX.
+int32_t FloatToInt32Clamped(float value);
 
 /// The current value of a declared property: the material's value when `properties` holds
 /// the key (coerced to the declared width), otherwise the declared default. Returns true
 /// when the material sets the key.
 bool ReadDeclaredValue(const MaterialPropertyMap& properties,
                        const ShaderProperty& property, Mathematics::Vector4& out);
+
+/// Coerce a single material value to int32_t for a declared int or enum property,
+/// matching the runtime GPU parameter cache. Falls back to FloatToInt32Clamped(defaultFloat)
+/// when the variant carries no scalar (e.g. an empty float vector).
+int32_t CoerceDeclaredIntValue(const MaterialValue& value, float defaultFloat);
+
+/// The current int32_t value of a declared int or enum property: preserves authored int32_t
+/// bits above 2^24 and converts authored floats or defaults via FloatToInt32Clamped.
+/// Returns true when `properties` sets the key.
+bool ReadDeclaredIntValue(const MaterialPropertyMap& properties,
+                          const ShaderProperty& property, int32_t& out);
 
 /// Whether a declared property's row shows for `document`: `expression` is its visibleIf,
 /// `name`, `name=value` or `name!=value`. `name` resolves against the declared properties,

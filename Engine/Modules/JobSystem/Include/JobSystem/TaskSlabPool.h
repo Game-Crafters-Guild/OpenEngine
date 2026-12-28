@@ -62,20 +62,11 @@ void* AcquireTaskSlab();
 void AcquireTaskSlabsBulk(void** slabs, size_t count);
 
 /**
- * @brief Return a slab to the freelist; falls back to ::operator delete when
- * the freelist is at capacity. noexcept — called from worker threads,
- * including during static destruction. A thread's first release builds its
- * producer in the freelist, once per thread; every later release allocates
- * nothing (try_enqueue).
+ * @brief Return a slab to the freelist, or to the heap when the freelist is full. noexcept: worker threads call it,
+ * also during static destruction. A thread without a freelist producer makes one on its first release (two
+ * allocations, one more when the producer table grows); pool threads and a pool's constructing thread already have one.
  */
 void ReleaseTaskSlab(void* slab) noexcept;
-
-/**
- * @brief Add `count` fresh heap slabs to the freelist, up to its retention
- * cap. A pool provisions the slabs its ParallelFor helpers can hold at once,
- * so its forks take no heap allocation once it exists.
- */
-void ProvisionTaskSlabs(size_t count);
 
 /** Test hooks (PoolReuseChurn / microbench). Counters are process-global. */
 struct TaskSlabStatsSnapshot

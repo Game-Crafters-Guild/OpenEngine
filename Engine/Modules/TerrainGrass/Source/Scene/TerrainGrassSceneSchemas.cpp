@@ -17,13 +17,15 @@ namespace GameEngine::Scene
 namespace
 {
 
-static void SerializeGuid(std::vector<std::string>& outLines,
+// A null asset has a line only in a save that writes every field.
+static void SerializeGuid(std::vector<std::string>& outLines, const SceneWriteContext& ctx,
                           std::string_view property,
                           const GUID& guid)
 {
-    if (guid.IsNull())
-        return;
-    outLines.push_back(std::string(property) + " = &{" + guid.ToString() + "}");
+    if (!guid.IsNull())
+        outLines.push_back(std::string(property) + " = &{" + guid.ToString() + "}");
+    else if (ctx.WriteEveryField)
+        outLines.push_back(std::string(property) + " = \"\"");
 }
 
 static bool ParseGuid(std::string_view value, GUID& outGuid, std::string* outError)
@@ -31,6 +33,13 @@ static bool ParseGuid(std::string_view value, GUID& outGuid, std::string* outErr
     SceneValue v{};
     if (!ParseValue(value, v, outError))
         return false;
+
+    // The integer 0 clears the reference, as for every asset field.
+    if (long long clearSentinel = 0; TryReadIntValue(v, clearSentinel) && clearSentinel == 0)
+    {
+        outGuid = GUID::Null();
+        return true;
+    }
 
     std::string guidText;
     if (v.Kind == SceneValueKind::GuidRef)
@@ -122,9 +131,28 @@ class TerrainGrassSchema final : public ISceneComponentSchema
 {
 public:
     std::string_view GetComponentName() const override { return "TerrainGrass"; }
+    ECS::ComponentTypeId GetOwnedComponentType() const override
+    {
+        return ECS::GetComponentTypeId<Components::TerrainGrass>();
+    }
+
+    void EnumerateAssetReferences(const ECS::World& world, ECS::EntityHandle entity,
+                                  const AssetRefVisitor& visitor) const override
+    {
+        const auto* c = world.GetComponent<Components::TerrainGrass>(entity);
+        if (!c || !visitor)
+            return;
+
+        if (!c->AlbedoTextureAssetGuid.IsNull())
+            visitor(c->AlbedoTextureAssetGuid.ToGuid(), AssetType::Texture, std::string_view{}, "albedotexture");
+        if (!c->AlphaTextureAssetGuid.IsNull())
+            visitor(c->AlphaTextureAssetGuid.ToGuid(), AssetType::Texture, std::string_view{}, "alphatexture");
+        if (!c->NormalTextureAssetGuid.IsNull())
+            visitor(c->NormalTextureAssetGuid.ToGuid(), AssetType::Texture, std::string_view{}, "normaltexture");
+    }
 
     void Serialize(const ECS::World& world, ECS::EntityHandle entity,
-                   [[maybe_unused]] const SceneWriteContext& ctx,
+                   const SceneWriteContext& ctx,
                    std::vector<std::string>& outLines) const override
     {
         const auto* c = world.GetComponent<Components::TerrainGrass>(entity);
@@ -156,14 +184,10 @@ public:
         outLines.push_back("TerrainGrass.randomScale = " + FormatFloat(c->RandomScale));
         outLines.push_back("TerrainGrass.layerIndex = " + std::to_string(c->LayerIndex));
         outLines.push_back("TerrainGrass.maskThreshold = " + FormatFloat(c->MaskThreshold));
-        outLines.push_back("TerrainGrass.windDirection = " + FormatFloat(c->WindDirection));
-        outLines.push_back("TerrainGrass.windGustSpeed = " + FormatFloat(c->WindGustSpeed));
-        outLines.push_back("TerrainGrass.windGustScale = " + FormatFloat(c->WindGustScale));
         outLines.push_back("TerrainGrass.windStrength = " + FormatFloat(c->WindStrength));
         outLines.push_back("TerrainGrass.windRestingLean = " + FormatFloat(c->WindRestingLean));
         outLines.push_back("TerrainGrass.windFlutterAmount = " + FormatFloat(c->WindFlutterAmount));
         outLines.push_back("TerrainGrass.windFlutterSpeed = " + FormatFloat(c->WindFlutterSpeed));
-        outLines.push_back("TerrainGrass.windSeed = " + FormatFloat(c->WindSeed));
         outLines.push_back("TerrainGrass.brightness = " + FormatFloat(c->Brightness));
         outLines.push_back("TerrainGrass.randomBrightness = " + FormatFloat(c->RandomBrightness));
         outLines.push_back("TerrainGrass.hueVariation = " + FormatFloat(c->HueVariation));
@@ -171,6 +195,7 @@ public:
         outLines.push_back("TerrainGrass.rootFadeEnd = " + FormatFloat(c->RootFadeEnd));
         outLines.push_back("TerrainGrass.groundingStrength = " + FormatFloat(c->GroundingStrength));
         outLines.push_back("TerrainGrass.groundTintHeight = " + FormatFloat(c->GroundTintHeight));
+        outLines.push_back("TerrainGrass.lightBlendHeight = " + FormatFloat(c->LightBlendHeight));
         outLines.push_back("TerrainGrass.canopyShade = " + FormatFloat(c->CanopyShade));
         outLines.push_back("TerrainGrass.groundDarkening = " + FormatFloat(c->GroundDarkening));
         outLines.push_back("TerrainGrass.translucency = " + FormatFloat(c->Translucency));
@@ -182,9 +207,9 @@ public:
         outLines.push_back("TerrainGrass.tipColor = " + std::to_string(c->TipColor));
         outLines.push_back("TerrainGrass.backlightColor = " + std::to_string(c->BacklightColor));
         outLines.push_back("TerrainGrass.soilColor = " + std::to_string(c->SoilColor));
-        SerializeGuid(outLines, "TerrainGrass.albedoTexture", c->AlbedoTextureAssetGuid.ToGuid());
-        SerializeGuid(outLines, "TerrainGrass.alphaTexture", c->AlphaTextureAssetGuid.ToGuid());
-        SerializeGuid(outLines, "TerrainGrass.normalTexture", c->NormalTextureAssetGuid.ToGuid());
+        SerializeGuid(outLines, ctx, "TerrainGrass.albedoTexture", c->AlbedoTextureAssetGuid.ToGuid());
+        SerializeGuid(outLines, ctx, "TerrainGrass.alphaTexture", c->AlphaTextureAssetGuid.ToGuid());
+        SerializeGuid(outLines, ctx, "TerrainGrass.normalTexture", c->NormalTextureAssetGuid.ToGuid());
         outLines.push_back("TerrainGrass.atlasColumns = " + std::to_string(c->AtlasColumns));
         outLines.push_back("TerrainGrass.atlasRows = " + std::to_string(c->AtlasRows));
         outLines.push_back("TerrainGrass.atlasTileCount = " + std::to_string(c->AtlasTileCount));
@@ -224,14 +249,10 @@ public:
         else if (property == "randomscale") { if (!ParseFiniteFloat(value, c.RandomScale, outError)) return false; }
         else if (property == "layerindex") { if (!ParseInteger(value, c.LayerIndex, outError)) return false; }
         else if (property == "maskthreshold") { if (!ParseFiniteFloat(value, c.MaskThreshold, outError)) return false; }
-        else if (property == "winddirection") { if (!ParseFloat(value, c.WindDirection, outError)) return false; }
-        else if (property == "windgustspeed") { if (!ParseFiniteFloat(value, c.WindGustSpeed, outError)) return false; }
-        else if (property == "windgustscale") { if (!ParseFiniteFloat(value, c.WindGustScale, outError)) return false; }
         else if (property == "windstrength") { if (!ParseFiniteFloat(value, c.WindStrength, outError)) return false; }
         else if (property == "windrestinglean") { if (!ParseFloat(value, c.WindRestingLean, outError)) return false; }
         else if (property == "windflutteramount") { if (!ParseFiniteFloat(value, c.WindFlutterAmount, outError)) return false; }
         else if (property == "windflutterspeed") { if (!ParseFiniteFloat(value, c.WindFlutterSpeed, outError)) return false; }
-        else if (property == "windseed") { if (!ParseFloat(value, c.WindSeed, outError)) return false; }
         else if (property == "brightness") { if (!ParseFiniteFloat(value, c.Brightness, outError)) return false; }
         else if (property == "randombrightness") { if (!ParseFiniteFloat(value, c.RandomBrightness, outError)) return false; }
         else if (property == "huevariation") { if (!ParseFiniteFloat(value, c.HueVariation, outError)) return false; }
@@ -239,6 +260,7 @@ public:
         else if (property == "rootfadeend") { if (!ParseFiniteFloat(value, c.RootFadeEnd, outError)) return false; }
         else if (property == "groundingstrength") { if (!ParseFiniteFloat(value, c.GroundingStrength, outError)) return false; }
         else if (property == "groundtintheight") { if (!ParseFiniteFloat(value, c.GroundTintHeight, outError)) return false; }
+        else if (property == "lightblendheight") { if (!ParseFiniteFloat(value, c.LightBlendHeight, outError)) return false; }
         else if (property == "canopyshade") { if (!ParseFiniteFloat(value, c.CanopyShade, outError)) return false; }
         else if (property == "grounddarkening") { if (!ParseFiniteFloat(value, c.GroundDarkening, outError)) return false; }
         else if (property == "translucency") { if (!ParseFiniteFloat(value, c.Translucency, outError)) return false; }

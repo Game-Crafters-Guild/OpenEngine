@@ -1,19 +1,9 @@
 #include "Engine/Rendering/CompileConcurrencyGate.h"
 
+#include "JobSystem/ProcessorCores.h"
+
 #include <algorithm>
 #include <cstdlib>
-#include <thread>
-
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <vector>
-#endif
 
 namespace GameEngine
 {
@@ -28,39 +18,6 @@ constexpr uint32_t kMinCompileCap = 2;
 // Pool workers the gate never fills, so the frame's fork-join jobs run while compiles hold the rest.
 constexpr size_t kReservedWorkersForFrame = 2;
 
-uint32_t QueryPhysicalCoreCount()
-{
-#if defined(_WIN32)
-    DWORD length = 0;
-    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &length);
-    if (length == 0)
-        return 0;
-    std::vector<uint8_t> buffer(length);
-    if (!GetLogicalProcessorInformationEx(
-            RelationProcessorCore,
-            reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data()), &length))
-        return 0;
-
-    uint32_t cores = 0;
-    size_t offset = 0;
-    while (offset < buffer.size())
-    {
-        auto* info =
-            reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data() + offset);
-        if (info->Relationship == RelationProcessorCore)
-            ++cores;
-        offset += info->Size;
-    }
-    return cores;
-#else
-    // No portable physical-core query. hardware_concurrency reports logical
-    // processors; assume 2-way SMT (the common desktop case) and halve. The env
-    // override exists for machines where this estimate is wrong.
-    const uint32_t logical = std::thread::hardware_concurrency();
-    return logical > 1 ? logical / 2 : logical;
-#endif
-}
-
 // The cap from the cores: the env override, else the physical cores minus the frame's reserve.
 uint32_t ComputeCoreBoundCompileCap()
 {
@@ -71,18 +28,15 @@ uint32_t ComputeCoreBoundCompileCap()
             return static_cast<uint32_t>(parsed);
     }
 
-    uint32_t physical = QueryPhysicalCoreCount();
-    if (physical == 0)
-    {
-        // Detection failed — fall back to a conservative logical-core estimate.
-        const uint32_t logical = std::thread::hardware_concurrency();
-        physical = logical > 1 ? logical / 2 : 1;
-    }
-
+    const uint32_t physical = JobSystem::ProcessorCores::Query().Physical;
     return std::max(kMinCompileCap,
                     physical > kReservedCoresForFrame ? physical - kReservedCoresForFrame
                                                       : kMinCompileCap);
 }
+
+// Waiting tasks a pending queue holds before its storage grows. A larger backlog grows the
+// storage to its peak once, and the gate keeps that storage until Close.
+constexpr size_t kReservedPendingTasks = 64;
 } // namespace
 
 uint32_t ComputeShaderCompileConcurrencyCap(size_t workerCount)
@@ -94,8 +48,42 @@ uint32_t ComputeShaderCompileConcurrencyCap(size_t workerCount)
     return static_cast<uint32_t>(std::min<size_t>(coreCap, poolCap));
 }
 
-void CompileConcurrencyGate::Submit(std::function<void()> work, JobSystem::JobPriority priority)
+void CompileConcurrencyGate::PendingQueue::Push(std::function<void()> work)
 {
+    if (Tasks.size() == Tasks.capacity() && Head != 0)
+    {
+        Tasks.erase(Tasks.begin(), Tasks.begin() + static_cast<std::ptrdiff_t>(Head));
+        Head = 0;
+    }
+    Tasks.push_back(std::move(work));
+}
+
+std::function<void()> CompileConcurrencyGate::PendingQueue::Pop()
+{
+    std::function<void()> work = std::move(Tasks[Head]);
+    ++Head;
+    if (Head == Tasks.size())
+    {
+        Tasks.clear();
+        Head = 0;
+    }
+    return work;
+}
+
+CompileConcurrencyGate::CompileConcurrencyGate(uint32_t cap, DispatchFn dispatch)
+    : m_Cap(cap == 0 ? 1 : cap), m_Dispatch(std::move(dispatch)), m_RunningWork(m_Cap)
+{
+    m_FreeSlots.reserve(m_Cap);
+    for (uint32_t slot = m_Cap; slot > 0; --slot)
+        m_FreeSlots.push_back(slot - 1);
+    m_PendingCompiles.Tasks.reserve(kReservedPendingTasks);
+    m_PendingBuilds.Tasks.reserve(kReservedPendingTasks);
+    m_PendingBackground.Tasks.reserve(kReservedPendingTasks);
+}
+
+void CompileConcurrencyGate::Submit(std::function<void()> work, JobSystem::JobPriority priority, CompileGateWork kind)
+{
+    uint32_t slot = 0;
     {
         std::lock_guard lock(m_Mutex);
         // Closed: `work` is destroyed unrun when this function returns, after the unlock.
@@ -103,19 +91,22 @@ void CompileConcurrencyGate::Submit(std::function<void()> work, JobSystem::JobPr
             return;
         if (priority != JobSystem::JobPriority::Awaited)
         {
-            // A slot is free only when running < cap; the pump keeps running == cap
-            // while a pending lane is not empty, so a free slot here implies empty
-            // lanes and admitting directly cannot reorder ahead of queued work.
-            if (m_Running >= m_Cap)
+            // A slot is free only when no Normal work waits: OnJobFinished hands a freed slot to a
+            // pending task first. So admitting here cannot reorder queued Normal work.
+            const bool isBackground = priority == JobSystem::JobPriority::Background;
+            if (m_FreeSlots.empty() || (isBackground && !AdmitsBackgroundLocked(m_FreeSlots.size())))
             {
-                if (priority == JobSystem::JobPriority::Background)
-                    m_PendingBackground.push_back(std::move(work));
+                if (isBackground)
+                    m_PendingBackground.Push(std::move(work));
+                else if (kind == CompileGateWork::PipelineBuild)
+                    m_PendingBuilds.Push(std::move(work));
                 else
-                    m_PendingNormal.push_back(std::move(work));
+                    m_PendingCompiles.Push(std::move(work));
                 return;
             }
-            ++m_Running;
-            m_HighWater = std::max(m_HighWater, m_Running);
+            slot = m_FreeSlots.back();
+            m_FreeSlots.pop_back();
+            m_HighWater = std::max(m_HighWater, m_Cap - static_cast<uint32_t>(m_FreeSlots.size()));
         }
     }
 
@@ -125,57 +116,92 @@ void CompileConcurrencyGate::Submit(std::function<void()> work, JobSystem::JobPr
         m_Dispatch(std::move(work), priority);
         return;
     }
+    m_RunningWork[slot] = std::move(work);
     try
     {
-        DispatchTracked(std::move(work), priority);
+        DispatchSlot(slot, priority);
     }
     catch (...)
     {
-        // The executor could not enqueue the task (task-envelope / queue
-        // allocation failure — the pool's F13c contract self-drains inline on
-        // shutdown and never throws there). The task never ran. Release the slot
-        // AND pump: a concurrent Submit may have stranded a job in a lane between
-        // our unlock above and this throw, and OnJobFinished decrements the slot
-        // and promotes it. Then propagate the allocation failure to the caller.
-        OnJobFinished();
+        // The executor could not enqueue the task, so it never ran: destroy it, free the slot, admit
+        // a task that a concurrent Submit queued in the meantime, and rethrow.
+        m_RunningWork[slot] = nullptr;
+        OnJobFinished(slot);
         throw;
     }
 }
 
 size_t CompileConcurrencyGate::Close()
 {
-    std::deque<std::function<void()>> canceledBackground;
-    std::deque<std::function<void()>> canceledNormal;
+    std::vector<std::function<void()>> canceledCompiles;
+    std::vector<std::function<void()>> canceledBuilds;
+    std::vector<std::function<void()>> canceledBackground;
+    size_t canceled = 0;
     {
         std::lock_guard lock(m_Mutex);
         m_Closed = true;
-        canceledBackground.swap(m_PendingBackground);
-        canceledNormal.swap(m_PendingNormal);
+        canceled = m_PendingCompiles.Size() + m_PendingBuilds.Size() + m_PendingBackground.Size();
+        canceledCompiles.swap(m_PendingCompiles.Tasks);
+        canceledBuilds.swap(m_PendingBuilds.Tasks);
+        canceledBackground.swap(m_PendingBackground.Tasks);
+        m_PendingCompiles.Head = 0;
+        m_PendingBuilds.Head = 0;
+        m_PendingBackground.Head = 0;
     }
     // The closures are destroyed here, outside the lock: their guards can take other locks.
-    return canceledBackground.size() + canceledNormal.size();
+    return canceled;
 }
 
-void CompileConcurrencyGate::DispatchTracked(std::function<void()> work,
-                                             JobSystem::JobPriority priority)
+bool CompileConcurrencyGate::PopNextLocked(std::function<void()>& next, JobSystem::JobPriority& priority)
 {
-    m_Dispatch(
-        [this, work = std::move(work)]() mutable
-        {
-            struct Finisher
-            {
-                CompileConcurrencyGate* Gate;
-                ~Finisher() { Gate->OnJobFinished(); }
-            } finisher{this};
-            work();
-        },
-        priority);
+    const bool buildWaits = !m_PendingBuilds.Empty();
+    if (!m_PendingCompiles.Empty() && (!buildWaits || m_BuildPassOvers < kMaxBuildPassOvers))
+    {
+        next = m_PendingCompiles.Pop();
+        priority = JobSystem::JobPriority::Normal;
+        m_BuildPassOvers = buildWaits ? m_BuildPassOvers + 1 : 0;
+        return true;
+    }
+    if (buildWaits)
+    {
+        next = m_PendingBuilds.Pop();
+        priority = JobSystem::JobPriority::Normal;
+        m_BuildPassOvers = 0;
+        return true;
+    }
+    // The caller holds one slot beside the free ones.
+    if (!m_PendingBackground.Empty() && AdmitsBackgroundLocked(m_FreeSlots.size() + 1))
+    {
+        next = m_PendingBackground.Pop();
+        priority = JobSystem::JobPriority::Background;
+        return true;
+    }
+    return false;
 }
 
-void CompileConcurrencyGate::OnJobFinished() noexcept
+void CompileConcurrencyGate::DispatchSlot(uint32_t slot, JobSystem::JobPriority priority)
 {
-    // Release the finished job's slot and promote the next pending job. Normal goes
-    // before Background, as in the pool.
+    // The job holds the slot index, not the task, so the dispatched closure fits the small buffer
+    // of std::function and the gate allocates nothing per task.
+    m_Dispatch([this, slot]() { RunSlot(slot); }, priority);
+}
+
+void CompileConcurrencyGate::RunSlot(uint32_t slot)
+{
+    std::function<void()> work = std::move(m_RunningWork[slot]);
+    // Destroyed before `work`: the slot goes to the next task before the task's guards release.
+    struct Finisher
+    {
+        CompileConcurrencyGate* Gate;
+        uint32_t Slot;
+        ~Finisher() { Gate->OnJobFinished(Slot); }
+    } finisher{this, slot};
+    work();
+}
+
+void CompileConcurrencyGate::OnJobFinished(uint32_t slot) noexcept
+{
+    // Hand the finished task's slot to the next pending task, or free it.
     // Loop only to skip a job whose dispatch fails: drop it and try the next so the slot is never leaked.
     for (;;)
     {
@@ -183,38 +209,24 @@ void CompileConcurrencyGate::OnJobFinished() noexcept
         JobSystem::JobPriority priority = JobSystem::JobPriority::Normal;
         {
             std::lock_guard lock(m_Mutex);
-            --m_Running;
-            if (!m_PendingNormal.empty())
+            if (!PopNextLocked(next, priority))
             {
-                next = std::move(m_PendingNormal.front());
-                m_PendingNormal.pop_front();
-                priority = JobSystem::JobPriority::Normal;
-            }
-            else if (!m_PendingBackground.empty())
-            {
-                next = std::move(m_PendingBackground.front());
-                m_PendingBackground.pop_front();
-                priority = JobSystem::JobPriority::Background;
-            }
-            else
-            {
+                // Within the reserved capacity: the slot came from this vector.
+                m_FreeSlots.push_back(slot);
                 return;
             }
-            ++m_Running;
-            m_HighWater = std::max(m_HighWater, m_Running);
         }
+        m_RunningWork[slot] = std::move(next);
         try
         {
-            DispatchTracked(std::move(next), priority);
+            DispatchSlot(slot, priority);
             return;
         }
         catch (...)
         {
-            // Dispatch failed (task-envelope allocation failure — not shutdown;
-            // the pool's F13c contract never throws on teardown). The promoted
-            // job never ran; its captured accounting guard balances when its
-            // closure is destroyed here. Loop to release its slot and try the
-            // next so the slot is never leaked.
+            // The executor could not enqueue the promoted task, so it never ran: destroying it here
+            // releases its accounting guard. Loop to the next task so the slot is never leaked.
+            m_RunningWork[slot] = nullptr;
             continue;
         }
     }

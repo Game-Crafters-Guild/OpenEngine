@@ -907,7 +907,7 @@ void ScriptTextArea::OnPointerDown(float mouseX, float mouseY,
     if (UIManager* owner = GetOwnerManager())
         mods = owner->GetModifierKeys();
     const bool shiftHeld = (mods & Input::kModShift) != 0;
-    const bool primaryMod = Input::IsPrimaryShortcutModifier(mods);
+    const bool primaryMod = Input::IsPrimaryModifierHeld(mods);
     const bool altMod = (mods & Input::kModAlt) != 0;
     const bool addCursor = inTextColumn && !shiftHeld && (primaryMod || altMod);
 

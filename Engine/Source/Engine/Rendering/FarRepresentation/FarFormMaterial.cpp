@@ -14,6 +14,7 @@
 #include "Rendering/Utils/TextureUploadHelpers.h"
 
 #include <array>
+#include <bit>
 #include <format>
 
 namespace GameEngine::Engine::Renderer
@@ -32,11 +33,6 @@ constexpr Rendering::MaterialKeyword kFarMaterialKeywords = Rendering::MaterialK
 // The number of maps that every far form has; map 3 is the transmission map of a form that lets light through.
 constexpr uint32 kRequiredMapCount = 3u;
 
-bool IsPowerOfTwo(uint32 value)
-{
-    return value != 0u && (value & (value - 1u)) == 0u;
-}
-
 // The formats of maps 0 to 3.
 constexpr std::array<TextureFormat, 4> kMapFormats = {TextureFormat::BC7_SRGB, TextureFormat::BC7_UNORM,
                                                       TextureFormat::BC5_UNORM, TextureFormat::BC4_UNORM};
@@ -47,27 +43,36 @@ std::array<const Vector<Vector<uint8>>*, 4> MapLevelsOf(const FarFormMaps& maps)
     return {&maps.Map0, &maps.Map1, &maps.Map2, &maps.Map3};
 }
 
-// One map's levels as a mip chain: level `level` of the layout is (N * F) >> level texels on a side.
-Vector<Rendering::TextureMipUploadEntry> MapLevels(const FarFormLayout& layout, const Vector<Vector<uint8>>& levels)
+// One map's levels as a mip chain of `frameCount` x `frameCount` frames of `frameSize` texels: level `level` is
+// (frameCount * frameSize) >> level texels on a side.
+Vector<Rendering::TextureMipUploadEntry> MapLevels(uint32 frameCount, uint32 frameSize,
+                                                   const Vector<Vector<uint8>>& levels)
 {
     Vector<Rendering::TextureMipUploadEntry> entries;
     entries.reserve(levels.size());
     for (uint32 level = 0; level < levels.size(); ++level)
     {
-        const uint32 side = (layout.FrameCount * layout.FrameSize) >> level;
+        const uint32 side = (frameCount * frameSize) >> level;
         entries.push_back({levels[level].data(), levels[level].size(), side, side});
     }
     return entries;
 }
 
+// The frame side of map `map` of `maps`. Map 0 holds the layout's chain, or one level more above it: an upload keeps
+// map 0 one level finer than maps 1 to 3 (FarFormMap0FrameSize).
+uint32 MapFrameSize(const FarFormLayout& layout, const FarFormMaps& maps, uint32 map)
+{
+    return map == 0u && maps.Map0.size() == layout.MipCount + 1u ? 2u * layout.FrameSize : layout.FrameSize;
+}
+
 // The bind-time validation of 4e: a layout the impostor surface can read, and maps whose levels are the mip
-// chain of the layout in their format. Empty when the maps match the layout.
+// chain of the layout in their format, map 0 one level finer or not. Empty when the maps match the layout.
 std::string ValidateMaps(const FarFormLayout& layout, const FarFormMaps& maps)
 {
     if (layout.FrameCount < 2u || layout.FrameCount > kFarFormFrameCount)
         return std::format("its layout has {} frames per side, and a far form has 2 to {}", layout.FrameCount,
                            kFarFormFrameCount);
-    if (!IsPowerOfTwo(layout.FrameSize) || layout.FrameSize < kFarFormSmallestFrameSize ||
+    if (!std::has_single_bit(layout.FrameSize) || layout.FrameSize < kFarFormSmallestFrameSize ||
         layout.FrameSize > kFarFormLargestFrameSize)
         return std::format("its frames are {} texels, and a frame is a power of two from {} to {}", layout.FrameSize,
                            kFarFormSmallestFrameSize, kFarFormLargestFrameSize);
@@ -81,22 +86,31 @@ std::string ValidateMaps(const FarFormLayout& layout, const FarFormMaps& maps)
     {
         if (map >= kRequiredMapCount && levels[map]->empty())
             continue;
-        if (levels[map]->size() != layout.MipCount)
-            return std::format("map {} holds {} levels, and the layout has {}", map, levels[map]->size(),
-                               layout.MipCount);
-        const Rendering::MipChainRefusal refusal =
-            Rendering::RefuseMipChain(kMapFormats[map], MapLevels(layout, *levels[map]));
+        const uint32 frameSize = MapFrameSize(layout, maps, map);
+        if (frameSize > kFarFormLargestFrameSize)
+            return std::format("map {} has frames of {} texels, and a frame is at most {}", map, frameSize,
+                               kFarFormLargestFrameSize);
+        if (levels[map]->size() != FarFormMipCount(frameSize))
+            return map == 0u ? std::format("map 0 holds {} levels, and the layout has {}, or {} for a map 0 one level "
+                                           "finer",
+                                           levels[map]->size(), layout.MipCount, layout.MipCount + 1u)
+                             : std::format("map {} holds {} levels, and the layout has {}", map, levels[map]->size(),
+                                           layout.MipCount);
+        const Rendering::MipChainRefusal refusal = Rendering::RefuseMipChain(
+            kMapFormats[map], MapLevels(layout.FrameCount, frameSize, *levels[map]));
         if (!refusal.Cause.empty())
             return std::format("in map {}, {}", map, refusal.Cause);
     }
     return {};
 }
 
-// Map `map` as a texture of the texture service, every level of the layout.
-TextureHandle CreateMapTexture(TextureService& textures, const FarFormLayout& layout, const Vector<Vector<uint8>>& levels,
+// Map `map` of `maps` as a texture of the texture service, every level it holds.
+TextureHandle CreateMapTexture(TextureService& textures, const FarFormLayout& layout, const FarFormMaps& maps,
                                uint32 map, const std::string& debugName, std::string& refusal)
 {
-    return textures.CreateTextureFromMips(kMapFormats[map], MapLevels(layout, levels), debugName.c_str(), refusal);
+    return textures.CreateTextureFromMips(
+        kMapFormats[map], MapLevels(layout.FrameCount, MapFrameSize(layout, maps, map), *MapLevelsOf(maps)[map]),
+        debugName.c_str(), refusal);
 }
 
 // The far material's document: the impostor surface, masked at the coverage the bake preserves, read through
@@ -160,7 +174,7 @@ std::unique_ptr<FarFormMaterial> FarFormMaterial::Create(RenderServices& service
     {
         if (map >= kRequiredMapCount && levels[map]->empty())
             continue;
-        created[map] = CreateMapTexture(textures, layout, *levels[map], map, stem + std::format("Map{}", map), refusal);
+        created[map] = CreateMapTexture(textures, layout, maps, map, stem + std::format("Map{}", map), refusal);
         if (created[map].IsValid())
             continue;
         for (uint32 made = 0; made < map; ++made)
@@ -237,12 +251,14 @@ bool FarFormMaterial::ComputeCaptureProgramKey(RenderServices& services, const G
 
 FarFormMaterial::FarFormMaterial(CreateKey, RenderServices& services, const GUID& guid,
                                  const std::array<TextureHandle, kMapCount>& maps)
-    : m_Services(services), m_Guid(guid), m_Maps(maps)
+    : m_Services(services), m_ServicesAlive(services.LifetimeToken()), m_Guid(guid), m_Maps(maps)
 {
 }
 
 FarFormMaterial::~FarFormMaterial()
 {
+    if (!RenderServices::IsAlive(m_ServicesAlive) || !m_Services.GetDevice())
+        return;
     m_Services.Materials().Registry().Unregister(m_Guid);
     for (const TextureHandle map : m_Maps)
         if (map.IsValid())

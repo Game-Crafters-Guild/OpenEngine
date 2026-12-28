@@ -60,6 +60,7 @@ AddTagModal::AddTagModal()
         return;
     m_Backdrop = backdrop.get();
     backdrop->SetFocusable(true);
+    backdrop->SetTabIndex(-1);
     backdrop->RegisterEventHandler(kEventMouseDown, [this](UIEvent& e) {
         if (e.Button == 0 && e.Target == m_Backdrop && !IsWindowDragging())
             OnBackdropClicked();

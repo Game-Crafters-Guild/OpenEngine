@@ -45,7 +45,7 @@ public:
 
 private:
     /** Shared commit for picker and drag-drop: stores the sampler name and the
-        asset-root-relative path in one undo-scoped mutate. */
+        asset-root-relative path, UTF-8 text, in one undo-scoped mutate. */
     void AssignTexture(const std::string& texturePath);
     void OpenTexturePicker();
     void CloseTexturePicker();

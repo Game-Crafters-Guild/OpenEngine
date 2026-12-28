@@ -6,7 +6,7 @@
 #include "UI/Controls/FloatField.h"
 #include "UI/Controls/TextArea.h"
 #include "UI/Controls/TextField.h"
-#include "UI/Interaction/FocusQueries.h"
+#include "UI/Interaction/InputQueries.h"
 #include "UI/UIElement.h"
 #include "UI/UIManager.h"
 

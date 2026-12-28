@@ -45,6 +45,11 @@ struct HeightFieldColliderShape
     // build of that version fails, the next update builds again without first
     // trying the same version in place.
     uint64 inPlaceFailedVersion = 0;
+
+    // Version whose build failed last, or 0 once a shape is built. The build is tried again at each update.
+    uint64 buildFailedVersion = 0;
+
+    bool operator==(const HeightFieldColliderShape&) const = default;
 };
 
 static_assert(std::is_trivially_copyable_v<HeightFieldColliderShape>,

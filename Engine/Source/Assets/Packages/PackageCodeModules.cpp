@@ -3,6 +3,7 @@
 #include "Assets/Packages/PackageCodeDiscovery.h"
 #include "Assets/Packages/PackageGitSource.h"
 #include "AssetCore/EditorOnlyAssetPath.h"
+#include "NativeScripting/BuildCacheRecord.h" // ToHexDigest
 #include "NativeScripting/EngineBuildIdentity.h"
 #include "NativeScripting/NativeBuildConfig.h"
 #include "Logger/Logger.h"
@@ -146,15 +147,16 @@ std::vector<std::filesystem::path> PublicIncludeDirsOf(const ResolvedPackage& pk
     {
         if (IsEditorOnlyAssetPath(folder) != editorHalf)
             continue;
-        // The digest and the watcher of a dependent cover the module root only (NativeSourceTree).
+        // The digest and the watcher of a dependent cover the module root, and outside it only the files that
+        // a Ninja build of the dependent listed (NativeSourceTree).
         std::filesystem::path dir = UnderModuleRoot(NormalizeDirectory(pkg.RootDir / folder), module.RootDir);
         if (dir.empty())
         {
             const std::string moduleRoot = PathToUtf8(module.RootDir.lexically_relative(pkg.RootDir));
             Logger::Log::Error("[Packages] package '{}': the public include folder '{}' is not inside the folder of "
-                               "its C++ module, '{}', so an edit of its headers would not rebuild the modules that "
-                               "include them. Move the folder into '{}', or remove it from \"publicInclude\" in "
-                               "package.json. The folder is not used.",
+                               "its C++ module, '{}'. An edit of its headers rebuilds the modules that include them "
+                               "only when their builds run with Ninja. Move the folder into '{}', or remove it from "
+                               "\"publicInclude\" in package.json. The folder is not used.",
                                pkg.Manifest.Name, folder, moduleRoot, moduleRoot);
             continue;
         }
@@ -275,14 +277,14 @@ std::vector<PackageCodeModule> CollectPackageCodeModules(const PackageResolution
             module.SourceKind = pkg.SourceKind;
             // Git entries and installed Engine packages are immutable. Their
             // generated projects and binaries use the managed native cache,
-            // isolated by package/cache identity and the running Engine build.
+            // isolated by package/cache identity and the running engine's interface.
             // Its Windows root stays short independently of LOCALAPPDATA depth.
             module.CacheDir =
                 pkg.SourceKind == PackageSourceKind::Git ||
                         pkg.SourceKind == PackageSourceKind::Engine
                     ? PackageCacheDerivedNativeRoot(GlobalPackageCacheRoot(),
                                                     pkg.RootDir.filename().string(),
-                                                    NativeScripting::EngineBuildIdentity())
+                                                    NativeScripting::ToHexDigest(NativeScripting::EngineInterface()))
                     : pkg.RootDir / ".Cache";
 #if !defined(__EMSCRIPTEN__)
             module.UsesManagedNativeCache =

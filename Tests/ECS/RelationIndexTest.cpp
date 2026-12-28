@@ -7,18 +7,16 @@
 #include "ECS/EntityRemap.h"
 #include "ECS/RelationIndex.h"
 #include "ECS/World.h"
+#include "EndsInTime.h"
 #include "Memory/AllocationCountScope.h"
 #include "TestComponents.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <future>
 #include <memory>
 #include <optional>
 #include <random>
-#include <thread>
 #include <utility>
 
 namespace GameEngine::ECS {
@@ -440,7 +438,7 @@ TEST(RelationIndex, ChildMadeByBatchFromBundleIsSeen) {
 TEST(RelationIndex, ChildMadeByCloneIsSeen) {
     LoneChildTree t;
     t.w.DestroyEntityImmediate(t.lone);
-    const auto made = t.w.CloneEntity(t.b);
+    const auto made = t.w.CloneEntityBytes(t.b);
 
     t.ExpectReplacedBy(made);
 }
@@ -619,21 +617,6 @@ HookRead g_HookRead;
 
 void CountSourcesInHook(EntityHandle, Parent&) {
     g_HookRead.Count = g_HookRead.Index->CountSources(*g_HookRead.Owner, g_HookRead.Target);
-}
-
-// False when `write` did not end in time. The worker then holds the World's lock
-// for good, so the caller must not destroy that World.
-template <class Write>
-bool EndsInTime(Write write) {
-    std::packaged_task<void()> task(std::move(write));
-    std::future<void> done = task.get_future();
-    std::thread worker(std::move(task));
-    if (done.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
-        worker.detach();
-        return false;
-    }
-    worker.join();
-    return true;
 }
 } // namespace
 

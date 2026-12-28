@@ -5,7 +5,24 @@ sidebar:
   order: 2
 ---
 
-This guide summarizes the recommended usage patterns for hot reload, to keep iteration fast and reloads stable. The compile server compiles scripts, outside the editor process: see [Compile server](../contributing/compile-server.mdx). A project's scripts load when the project opens (the assembly last compiled into its `ScriptAssemblies/` folder, or a fresh compile when there is none or it is older than the editor) and again after every save of a `.cs` file. A scene opened before they arrive gets its C# components when they do.
+This guide summarizes the recommended usage patterns for hot reload, to keep iteration fast and reloads stable. The compile server compiles scripts, outside the editor process: see [Compile server](../contributing/compile-server.mdx). A project's scripts load when the project opens and again after every save of a `.cs` file. A scene opened before they arrive gets its C# components when they do.
+
+Play runs the scripts that are on disk, or says why not:
+
+- An open loads the assembly last compiled into the project's `ScriptAssemblies/` folder. It then compares the path, the size and the write time of each script with those of that compile, and the packages of the project. When one differs, or there is no assembly, the scripts compile in the background. A copy or a checkout that gives a script a new write time costs one compile.
+- While the scripts compile, the status bar says so, and Play starts when the compile ends.
+- When the compile fails, Play does not start, and the window names the file and the line. The last good assembly stays loaded for the edit mode.
+- A project without C# scripts compiles nothing, and needs no .NET SDK when it is the first project of the session.
+
+## What a reload keeps
+
+| State | C++ module | Where it is described |
+|---|---|---|
+| Component data | Kept: the engine moves it to the new layout. The open scene keeps the value of a removed field for when the field is back. | [Reloading](./native-cpp-scripting.mdx#reloading) |
+| Members of a native user system | Not kept. They start fresh at each Play, with or without a reload. | [The life of a system](./native-user-systems.mdx#the-life-of-a-system) |
+| Statics of the module | Not kept: the new module has its own. | [The life of a system](./native-user-systems.mdx#the-life-of-a-system) |
+
+The editor holds back a rebuild of a C++ module while a scene plays, and loads it after Stop.
 
 ## Public export shape for fast invocation
 
@@ -35,7 +52,7 @@ For the fastest swaps:
 1. `PreloadAssemblyContext(byte[] asm, byte[]? pdb)`
 2. `SwapPreloadedContext()`
 
-Preloading does all the heavy work (context creation, load) off the main thread. The swap is atomic and fast. Loading by file path is supported, but loading from a stream or bytes avoids file locks.
+Preloading does all the heavy work (context creation, load) off the main thread. It runs no code of the new assembly: module initializers, and with them the registration of components and systems, run at the swap, on the thread that swaps. The swap is atomic and fast. Loading by file path is supported, but loading from a stream or bytes avoids file locks.
 
 ## Environment flags
 

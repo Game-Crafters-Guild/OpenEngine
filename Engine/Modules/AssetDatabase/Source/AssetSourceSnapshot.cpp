@@ -271,7 +271,7 @@ bool AssetSourceSnapshot::Save(const std::filesystem::path& snapshotFile,
             WriteString(os, r->TypeId);
         }
 
-        // v5 trailer: per-directory mtime entries. Filter out empty paths
+        // The trailer: per-directory mtime entries. Filter out empty paths
         // for symmetry with the records section (empty dir paths are
         // ambiguous: caller might mean "mount root itself" but the loader
         // can't tell that from "missing"; producers should use a sentinel
@@ -475,8 +475,7 @@ bool AssetSourceSnapshot::Load(const std::filesystem::path& snapshotFile,
         }
     }
 
-    // v5 trailer: per-directory mtimes. Small (~16-50 entries even at
-    // 50K records); stay sequential.
+    // The folder times: one entry for each folder of the source; stay sequential.
     uint64_t directoryCount = 0;
     if (!ReadScalarFromBuffer(data, size, cursor, directoryCount))
     {

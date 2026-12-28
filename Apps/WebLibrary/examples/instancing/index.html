@@ -26,11 +26,11 @@
 <label class="check turntable"><input type="checkbox" name="turn" disabled> Turning</label>
 <button type="button" name="fps" disabled>Frame rate <kbd>F</kbd></button>
 <output name="status">Loading the engine...</output>
-<p class="hint turntable">Turning: one query walks every copy's Transform each frame, a chunk of copies per engine call. It starts off: every turned copy is moved again in the engine's transforms and upload, about 45 ms a frame at 100,000 copies.</p>
+<p class="hint turntable">Turning: one query walks every copy's Transform each frame, a chunk of copies per engine call. It starts off: the engine moves and uploads every turned copy again in each frame, so the cost grows with the count.</p>
 </details>
 <div class="fps" hidden></div>
-<!-- The turning switch and its hint are on the page only with ?turntable=1, while the per-frame cost of
-     100,000 moving copies is brought down; without it the copies stay at rest. -->
+<!-- The turning switch and its hint are on the page only with ?turntable=1, because
+     turning moves every copy again in each frame; without it the copies stay at rest. -->
 <script>if (new URLSearchParams(location.search).get('turntable') !== '1') for (const part of document.querySelectorAll('.turntable')) part.remove();</script>
 <!-- On a narrow page the panel is a strip over the lower canvas: it starts collapsed there. -->
 <script>if (matchMedia('(max-width: 600px)').matches) document.querySelector('.panel').open = false;</script>

@@ -11,6 +11,7 @@
 #include "Rendering/Core/ReverseZ.h"
 #include "Rendering/Geometry/VertexLayoutBuilder.h"
 #include "Rendering/Materials/MaterialHelper.h"
+#include "Engine/Rendering/DDGIProbeFeature.h"
 #include "Engine/Rendering/LensFlareRenderFeature.h"
 #include "Rendering/ShaderCache/ShaderPackageIO.h"
 #include "Rendering/Sky/SkyRenderer.h"
@@ -1917,7 +1918,7 @@ TEST(WebGpuDeviceSmoke, DepthMinMaxComputePackagesBuildAndReduceDepth)
 }
 
 // copy.shaderpkg samples through the split layout on native WebGPU; depth_resolve (multisampled)
-// and visibility_union (write-only storage buffer) build with no WebGPU error.
+// and frustum_culling (write-only storage buffer) build with no WebGPU error.
 TEST(WebGpuDeviceSmoke, CombinedImageSamplerSpirvPackagesBuildAndSampleOnNativeWebGpu)
 {
     auto device = CreateWebGpuDevice();
@@ -2026,7 +2027,7 @@ TEST(WebGpuDeviceSmoke, CombinedImageSamplerSpirvPackagesBuildAndSampleOnNativeW
         device->DestroyDescriptorSet(set);
 
         // Multisampled combined sampler (sampler2DMS) and write-only storage buffer packages build cleanly.
-        for (const char* packagePath : {"Shaders/depth_resolve.shaderpkg", "Shaders/visibility_union.shaderpkg"})
+        for (const char* packagePath : {"Shaders/depth_resolve.shaderpkg", "Shaders/frustum_culling.shaderpkg"})
         {
             SCOPED_TRACE(packagePath);
             ShaderPackage package{};
@@ -2050,5 +2051,78 @@ TEST(WebGpuDeviceSmoke, CombinedImageSamplerSpirvPackagesBuildAndSampleOnNativeW
     device->DestroyBuffer(uploadBuffer);
     device->DestroyTexture(targetTexture);
     device->DestroyTexture(sourceTexture);
+    device->Shutdown();
+}
+
+namespace
+{
+// Submits an empty command list, which publishes every persistent mapping the way a frame does.
+void SubmitMappedWrites(IDevice& device)
+{
+    auto commandList = device.CreateCommandList(IDevice::QueueType::Graphics);
+    commandList->Begin();
+    commandList->End();
+    std::vector<CommandList*> lists{commandList.get()};
+    device.ExecuteCommandLists(lists);
+    device.WaitForIdle();
+}
+} // namespace
+
+// The volume block stays mapped across frames, so each write after the first submit must declare its range.
+// The flush audit reports an undeclared write; the control buffer shows that the audit is on.
+TEST(WebGpuDeviceSmoke, DDGIVolumeDataDeclaresEveryWriteAfterItsFirstSubmit)
+{
+    const ScopedEnvironmentVariable audit("GE_WEBGPU_FLUSH_AUDIT", "1");
+    auto device = CreateWebGpuDevice();
+    ASSERT_NE(device, nullptr);
+
+    // Any size: the audit compares the control buffer page by page.
+    constexpr size_t kControlBytes = 256;
+    BufferDesc controlDesc{};
+    controlDesc.size = kControlBytes;
+    controlDesc.usage = static_cast<uint32_t>(BufferUsage::Uniform);
+    controlDesc.memoryUsage = BufferMemoryUsage::Upload;
+    controlDesc.flags = BufferCreateFlags::PersistentlyMapped;
+    controlDesc.debugName = "WebGpuSmoke.UndeclaredControl";
+    const BufferHandle control = device->CreateBuffer(controlDesc);
+    ASSERT_TRUE(control.IsValid());
+    auto* controlMapped = static_cast<uint32_t*>(device->MapBuffer(control));
+    ASSERT_NE(controlMapped, nullptr);
+
+    std::vector<std::string> lines;
+    {
+        Engine::Renderer::DDGIProbeFeature ddgi;
+        ddgi.OnDeviceRebuilt(device.get());
+        Engine::Renderer::DDGIVolumeDesc volume{};
+        volume.Enabled = true;
+        ddgi.SetActiveVolume(volume);
+        // One write per ring slot of each cascade, so every slot exists before the first submit.
+        constexpr int kWritesPerRound = 3;
+        for (int write = 0; write < kWritesPerRound; ++write)
+        {
+            EXPECT_TRUE(ddgi.UploadVolumeData(device.get()).IsValid());
+            EXPECT_TRUE(ddgi.UploadVolumeDataFine(device.get()).IsValid());
+        }
+        controlMapped[0] = 1u;
+        SubmitMappedWrites(*device);
+
+        volume.DebugView = Components::DDGIDebugView::ProbeState;
+        ddgi.SetActiveVolume(volume);
+        TestLog::ScopedEngineLogCapture capture(&lines, Logger::LogLevel::Error);
+        for (int write = 0; write < kWritesPerRound; ++write)
+        {
+            ddgi.UploadVolumeData(device.get());
+            ddgi.UploadVolumeDataFine(device.get());
+        }
+        controlMapped[0] = 2u;
+        SubmitMappedWrites(*device);
+        Logger::Log::Flush();
+    }
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "'WebGpuSmoke.UndeclaredControl' changed"), 1u)
+        << "the flush audit did not run, so this test proves nothing";
+    EXPECT_EQ(TestLog::CountLinesContaining(lines, "VolumeData' changed"), 0u)
+        << TestLog::FirstLineContaining(lines, "VolumeData' changed");
+
+    device->DestroyBuffer(control);
     device->Shutdown();
 }

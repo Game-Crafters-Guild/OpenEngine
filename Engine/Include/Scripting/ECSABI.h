@@ -53,7 +53,9 @@ extern "C" {
 // position in double, and SpawnPrefab takes it; GetTransform and SetTransform are deleted: a script reads and
 // writes the transform as a component (ComponentType<Transform>.Get and Set). A managed assembly built for an
 // earlier major (2.x or 3.x) is refused and must be built again.
-static const uint32_t GE_ECS_ABI_VERSION_CURRENT = GE_ECS_ABI_VERSION_ENCODE(4u, 0u);
+// v4.2 (minor, appended): CachedQueryIncludeDisabled — the query visits what is switched off too
+// ([IncludeDisabled] on an IEntitySystem). The managed side refuses two tables of one size with different versions.
+static const uint32_t GE_ECS_ABI_VERSION_CURRENT = GE_ECS_ABI_VERSION_ENCODE(4u, 2u);
 
 // Component type identity: the engine's 64-bit ComponentTypeId (the FNV-1a hash
 // of the normalized type name). 0 is reserved to mean "none/invalid".
@@ -240,6 +242,10 @@ typedef GE_Result (GE_CDECL *GE_ECSABI_SpawnPrefab_Fn)(GE_Handle world, const ui
 // from another thread gives GE_Result_Fail and the last error.
 typedef GE_Result (GE_CDECL *GE_ECSABI_DespawnPrefab_Fn)(GE_Handle world, GE_ECS_Entity root);
 
+// v4.2: The query visits the entities and the components that are switched off too, from its next reset
+// (CachedQuery::IncludeDisabled).
+typedef GE_Result (GE_CDECL *GE_ECSABI_CachedQueryIncludeDisabled_Fn)(GE_Handle query);
+
 // v1.7: Change-signaling chunk enumeration (design M11/Q7).
 // outChunkVersion (nullable) receives the requested component column's
 // write-grant version for the chunk — a uint64 monotonic stamp to compare
@@ -354,6 +360,9 @@ typedef struct GE_ECS_Interface_v4
     // v2.5: an instance of a resident prefab (Scene::SpawnPrefab), and its removal (Scene::DespawnPrefab)
     GE_ECSABI_SpawnPrefab_Fn   SpawnPrefab;
     GE_ECSABI_DespawnPrefab_Fn DespawnPrefab;
+
+    // v4.2: a query that visits what is switched off too
+    GE_ECSABI_CachedQueryIncludeDisabled_Fn CachedQueryIncludeDisabled;
 } GE_ECS_Interface_v4;
 
 // Bootstrap entry: returns a pointer to the requested ECS interface version.
@@ -427,6 +436,7 @@ GE_API GE_Result GE_CDECL GE_ECSABI_CachedQueryCreate(GE_Handle world,
                                                        uint32_t excludedCount,
                                                        GE_Handle* outQuery);
 GE_API GE_Result GE_CDECL GE_ECSABI_CachedQueryDestroy(GE_Handle query);
+GE_API GE_Result GE_CDECL GE_ECSABI_CachedQueryIncludeDisabled(GE_Handle query);
 GE_API GE_Result GE_CDECL GE_ECSABI_CachedQueryReset(GE_Handle query,
                                                       uint32_t* outArchetypeCount);
 GE_API GE_Result GE_CDECL GE_ECSABI_CachedQueryGetArchetypeInfo(GE_Handle query,

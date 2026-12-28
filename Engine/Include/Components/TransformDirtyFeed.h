@@ -9,7 +9,7 @@
 // Components/Transform.h) requires `++wt.Version` after in-place matrix
 // mutation. This helper fuses the bump with feed emission so the two cannot
 // silently fork: a direct writer that bumps without emitting would freeze
-// feed consumers (Scene TLAS refit) on that entity. Use it INSIDE your
+// feed consumers (RenderExtractionSystem::PatchDirtyInstances) on that entity. Use it INSIDE your
 // change gate — no bump and no emission for unchanged bytes.
 //
 // It does NOT stamp the write grant that Changed<WorldTransform> consumers filter on: its callers reach `wt`

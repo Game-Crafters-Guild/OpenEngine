@@ -6,15 +6,14 @@
 namespace GameEngine::Ocean
 {
 
-/// Running maximum of a sampled value over at least the last `Window`: two
-/// back-to-back buckets of one window each, so Get() covers between one and two
-/// windows of samples without storing them. A gap longer than two windows
-/// forgets everything older.
+/// Running maximum of a sampled value over the last one to two windows, in two back-to-back buckets of one window
+/// each, with no stored samples. A gap longer than two windows forgets everything older.
 class OceanRecentMaximum
 {
 public:
     using Clock = std::chrono::steady_clock;
-    static constexpr Clock::duration Window = std::chrono::seconds(1);
+
+    explicit OceanRecentMaximum(Clock::duration window = std::chrono::seconds(1)) : m_Window(window) {}
 
     void Add(float value, Clock::time_point now)
     {
@@ -41,15 +40,16 @@ private:
             m_BucketStart = now;
             return;
         }
-        if (now - m_BucketStart < Window)
+        if (now - m_BucketStart < m_Window)
             return;
-        const bool adjacent = now - m_BucketStart < 2 * Window;
+        const bool adjacent = now - m_BucketStart < 2 * m_Window;
         m_Previous = adjacent ? m_Current : 0.0f;
         m_HasSamples = adjacent;
         m_Current = 0.0f;
         m_BucketStart = now;
     }
 
+    Clock::duration m_Window;
     Clock::time_point m_BucketStart{};
     float m_Current = 0.0f;
     float m_Previous = 0.0f;

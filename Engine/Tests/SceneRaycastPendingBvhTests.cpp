@@ -3,14 +3,23 @@
 // when the bounds fallback is on; once the job publishes, rays hit triangles, and the published
 // BVH is the one a synchronous build makes. An invalidated build never publishes. A shadows-only
 // mesh draws in no color pass, so no ray hits it. With WaitForMeshBvh the first ray gets the BVH and hits.
+// The BVH of a packaged model is cached on the disk in the workspace, never in the install folder.
 
+#include "Assets/AssetRegistry.h"
 #include "JobSystem/WorkStealingThreadPool.h"
 
+#include "Editor/SharedEditorEngineTest.h"
+#include "EngineLogCapture.h"
 #include "PendingBvhGrid.h"
+#include "TestTempDir.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <future>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -25,6 +34,73 @@ namespace
 {
 class SceneRaycastPendingBvhTests : public PendingBvhGridTest
 {
+};
+
+// The model of the test, mounted from the manifest of a packaged game's `Install/Assets` folder. The mount and
+// the folder are gone after each test.
+class PackagedModelBvhCacheTests : public PendingBvhGridTest
+{
+  protected:
+    static constexpr const char* kMountAlias = "packagedbvhmodel";
+
+    void SetUp() override
+    {
+        PendingBvhGridTest::SetUp();
+        std::filesystem::create_directories(m_InstallRoot / "Assets");
+        std::ofstream(m_InstallRoot / "Assets" / ".assetmanifest")
+            << R"({"format":"assetmanifest","version":2})" << '\n'
+            << R"({"guid":")" << m_Guid.ToString() << R"(","path":"grid.glb","type":"Model"})" << '\n';
+    }
+
+    void TearDown() override
+    {
+        // First, while the mount still names the model: it deletes the model's cached files.
+        PendingBvhGridTest::TearDown();
+        GameEngine::EditorTesting::UnmountAssetSource(kMountAlias);
+    }
+
+    GameEngine::AssetSourceDesc PackagedMount() const
+    {
+        return GameEngine::MakePackageMount(kMountAlias, m_InstallRoot / "Assets");
+    }
+
+    static bool Mount(const GameEngine::AssetSourceDesc& source)
+    {
+        return EngineCore::GetInstance().GetAssetManager().RegisterSource(source);
+    }
+
+    // The folder of the model's cached BVH files under `cacheRoot`.
+    std::filesystem::path CachedFilesUnder(const std::filesystem::path& cacheRoot) const
+    {
+        return cacheRoot / "MeshBvh" / m_Guid.ToCompactString();
+    }
+
+    static std::filesystem::path WorkspaceCacheRoot()
+    {
+        return EngineCore::GetInstance().GetWorkspaceRoot() / ".Cache";
+    }
+
+    GameEngine::TestUtils::ScopedTempDir m_Temporary{GameEngine::TestUtils::MakeUniqueTempDirectory("packaged_bvh")};
+    const std::filesystem::path m_InstallRoot = m_Temporary.Path() / "Install";
+};
+
+// The packaged model in an engine with no project open. Only Initialize marks the workspace as the fallback, so the
+// suite starts an engine of its own; the next suite starts the usual one again.
+class PackagedModelWithoutAProjectBvhTests : public PackagedModelBvhCacheTests
+{
+  protected:
+    static void SetUpTestSuite()
+    {
+        EngineCore::GetInstance().Shutdown();
+        GameEngine::ApplicationConfig config{};
+        config.AssetDirectory = ".";
+        config.WorkspaceDirectory = ".";
+        config.WorkspaceDirectoryIsFallback = true;
+        config.EnableEditor = true;
+        ASSERT_TRUE(EngineCore::GetInstance().Initialize(config));
+    }
+
+    static void TearDownTestSuite() { EngineCore::GetInstance().Shutdown(); }
 };
 } // namespace
 
@@ -241,4 +317,91 @@ TEST_F(SceneRaycastPendingBvhTests, WithWaitForMeshBvhTheFirstRayHitsTheSurface)
     EXPECT_FALSE(RaycastSceneAll(ray, m_World, hits, options)) << "the first ray after a reload is pending";
     ASSERT_EQ(hits.size(), 1u);
     EXPECT_EQ(hits[0].Kind, PickableKind::Mesh);
+}
+
+// The install folder of a packaged game can be read-only, is shared by the users of the machine, and is signed on
+// macOS. So the cache file goes to the workspace, and the next build of the same mesh loads it from there.
+TEST_F(PackagedModelBvhCacheTests, ThePackagedModelsBvhIsCachedInTheWorkspaceAndNotInTheInstallFolder)
+{
+    ASSERT_TRUE(Mount(PackagedMount()));
+    ASSERT_NE(MeshBvhCache::Instance().GetOrBuild(m_Guid, 0, Grid()), nullptr);
+    EXPECT_FALSE(std::filesystem::exists(m_InstallRoot / "MeshBvh")) << "the cache wrote into the install folder";
+    EXPECT_TRUE(std::filesystem::exists(CachedFilesUnder(WorkspaceCacheRoot())));
+
+    MeshBvhCache::Instance().Clear();
+    std::vector<std::string> lines;
+    {
+        const GameEngine::TestLog::ScopedEngineLogCapture capture(&lines);
+        ASSERT_NE(MeshBvhCache::Instance().GetOrBuild(m_Guid, 0, Grid()), nullptr);
+        Logger::Log::Flush();
+    }
+    const std::string diskHit = "disk hit " + std::string(m_Guid.ToString());
+    EXPECT_TRUE(std::ranges::any_of(lines, [&diskHit](const std::string& line)
+                                    { return line.find(diskHit) != std::string::npos; }))
+        << "the second build did not load the cached file";
+}
+
+TEST_F(PackagedModelBvhCacheTests, InvalidatingAPackagedModelDeletesItsCachedFilesFromTheWorkspace)
+{
+    ASSERT_TRUE(Mount(PackagedMount()));
+    ASSERT_NE(MeshBvhCache::Instance().GetOrBuild(m_Guid, 0, Grid()), nullptr);
+    ASSERT_TRUE(std::filesystem::exists(CachedFilesUnder(WorkspaceCacheRoot())));
+
+    MeshBvhCache::Instance().InvalidateAsset(m_Guid);
+    EXPECT_FALSE(std::filesystem::exists(CachedFilesUnder(WorkspaceCacheRoot())));
+}
+
+// A development host gives a package a writable cache of its own; the BVH stays beside the package's other
+// derived files there.
+TEST_F(PackagedModelBvhCacheTests, APackageThatCooksOnAMissKeepsItsOwnCacheRoot)
+{
+    const std::filesystem::path hostCache = m_Temporary.Path() / "HostCache";
+    GameEngine::AssetSourceDesc source = PackagedMount();
+    source.CooksDerivedArtifactsOnMiss = true;
+    source.CacheRoot = hostCache / "AssetDatabase";
+    ASSERT_TRUE(Mount(source));
+
+    ASSERT_NE(MeshBvhCache::Instance().GetOrBuild(m_Guid, 0, Grid()), nullptr);
+    EXPECT_TRUE(std::filesystem::exists(CachedFilesUnder(hostCache)));
+    EXPECT_FALSE(std::filesystem::exists(CachedFilesUnder(WorkspaceCacheRoot())));
+}
+
+// The event of a destroyed asset arrives when the registry has no record of its GUID any more: the path names the
+// project, and the asset's files in the project's own cache go.
+TEST_F(PackagedModelBvhCacheTests, ADestroyedAssetOfAProjectTakesItsCachedFilesWithIt)
+{
+    const std::filesystem::path project = m_Temporary.Path() / "Project";
+    std::filesystem::create_directories(project / "Assets");
+    GameEngine::AssetSourceDesc source;
+    source.Alias = kMountAlias;
+    source.Root = project / "Assets";
+    source.AuthoritativeDbFile = project / "AssetDatabase.assetdb";
+    source.CacheRoot = project / ".Cache" / "AssetDatabase";
+    source.RequiresScan = false;
+    source.RegisterFileWatcher = false;
+    ASSERT_TRUE(Mount(source));
+    const GUID destroyed = GUID::Generate();
+    const std::filesystem::path cached = project / ".Cache" / "MeshBvh" / destroyed.ToCompactString();
+    std::filesystem::create_directories(cached);
+    std::ofstream(cached / "sm0.meshbvh") << "cached";
+
+    MeshBvhCache::Instance().InvalidateAsset(destroyed, source.Root / "destroyed.glb");
+    EXPECT_FALSE(std::filesystem::exists(cached)) << "the files of the destroyed asset stayed in the project's cache";
+}
+
+// With no project open, the packaged model has no folder for its BVH: the build writes neither to the fallback
+// workspace nor to the install folder, and an invalidation by the model's path deletes no file of the install folder.
+TEST_F(PackagedModelWithoutAProjectBvhTests, ThePackagedModelsBvhStaysInMemoryAndTheInstallFolderAsItWas)
+{
+    ASSERT_TRUE(EngineCore::GetInstance().IsWorkspaceRootFallback());
+    ASSERT_TRUE(Mount(PackagedMount()));
+    const std::filesystem::path shipped = CachedFilesUnder(m_InstallRoot) / "shipped.meshbvh";
+    std::filesystem::create_directories(shipped.parent_path());
+    std::ofstream(shipped) << "shipped";
+
+    ASSERT_NE(MeshBvhCache::Instance().GetOrBuild(m_Guid, 0, Grid()), nullptr);
+    EXPECT_FALSE(std::filesystem::exists(CachedFilesUnder(WorkspaceCacheRoot())));
+
+    MeshBvhCache::Instance().InvalidateAsset(m_Guid, m_InstallRoot / "Assets" / "grid.glb");
+    EXPECT_TRUE(std::filesystem::exists(shipped)) << "the invalidation deleted a file of the install folder";
 }

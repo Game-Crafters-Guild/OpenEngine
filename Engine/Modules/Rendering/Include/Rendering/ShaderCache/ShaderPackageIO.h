@@ -64,7 +64,7 @@ ShaderPackageReadResult ParseShaderPkgFromBytes(const std::vector<uint8_t>& byte
 
 // Resolve a package path from either an absolute/relative path or a bare name.
 // If extension is missing, ".shaderpkg" is tried.
-std::string ResolveShaderPkgPath(const std::string& pathOrName);
+std::filesystem::path ResolveShaderPkgPath(const std::string& pathOrName);
 
 // Host-provided rebuild action for a package this build refuses because it was
 // written in another format version. Given the name the loader was called with,
@@ -105,6 +105,14 @@ bool LoadShaderPkg(const std::string& pathOrName,
                    ShaderSourceKind kind,
                    ShaderPackage& out,
                    std::string* outError = nullptr);
+
+// Read the .shaderpkg file at `path`, with no name resolution, serving each stage in `kind`. The path
+// stays a path, so a folder whose name the system code page cannot spell reads. `outError` names the
+// path as UTF-8, and a package of another format version is refused as in LoadShaderPkg.
+bool LoadShaderPkgFile(const std::filesystem::path& path,
+                       ShaderSourceKind kind,
+                       ShaderPackage& out,
+                       std::string* outError = nullptr);
 
 // Load a .shaderpkg and extract its compute ("cs") stage in `kind`. Uses the
 // injected `loader` when provided, otherwise falls back to the module-local

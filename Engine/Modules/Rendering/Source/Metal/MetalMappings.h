@@ -195,6 +195,27 @@ inline MTL::PrimitiveType ToMTLPrimitiveType(PrimitiveTopology topology)
     }
 }
 
+inline MTL::PrimitiveTopologyClass ToMTLPrimitiveTopologyClass(PrimitiveTopology topology)
+{
+    switch (topology)
+    {
+    case PrimitiveTopology::PointList:
+        return MTL::PrimitiveTopologyClassPoint;
+    case PrimitiveTopology::LineList:
+    case PrimitiveTopology::LineStrip:
+    case PrimitiveTopology::LineListWithAdjacency:
+    case PrimitiveTopology::LineStripWithAdjacency:
+        return MTL::PrimitiveTopologyClassLine;
+    case PrimitiveTopology::TriangleList:
+    case PrimitiveTopology::TriangleStrip:
+    case PrimitiveTopology::TriangleListWithAdjacency:
+    case PrimitiveTopology::TriangleStripWithAdjacency:
+    case PrimitiveTopology::PatchList:
+        return MTL::PrimitiveTopologyClassTriangle;
+    }
+    return MTL::PrimitiveTopologyClassTriangle;
+}
+
 inline MTL::CullMode ToMTLCullMode(CullModeFlags cullMode)
 {
     if (cullMode & CullModeFlagBits::Back)

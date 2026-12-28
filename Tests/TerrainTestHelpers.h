@@ -1,7 +1,6 @@
 #pragma once
 
 #include "Core/CpuProfiler.h"
-#include "TerrainECS/TerrainGpuBake.h"
 #include "Types/Types.h"
 
 #include <string_view>
@@ -21,6 +20,7 @@ struct EntityHandle;
 namespace GameEngine::TerrainECS
 {
 class TerrainService;
+struct StreamingConfig;
 struct TiledTerrainBase;
 struct TiledTerrainData;
 struct TiledTerrainHandle;
@@ -56,6 +56,10 @@ void PlaceTiledTerrainCorner(TerrainECS::TiledTerrainData& tiled, float64 corner
 /// The base of a tiled test terrain under a Generated noise effect: the default stack, as the bake reads it.
 TerrainECS::TiledTerrainBase GeneratedNoiseBase();
 
+/// Tile streaming with a time budget that no update spends: the tile budget alone ends each update, however slow the
+/// machine is.
+TerrainECS::StreamingConfig StreamingConfigBoundByTilesOnly();
+
 /// The transform of the entity of `terrain` with its corner on the corner of the tiled set `handle`: the position is
 /// the terrain's center. The modifier system writes the set's corner from it, and gets back the corner the set holds.
 Components::WorldTransform TransformOfATerrainWithItsCornerAt(TerrainECS::TiledTerrainHandle handle,
@@ -83,16 +87,5 @@ ProfiledFrame EndProfiledFrame();
 
 /// The sample of scope `name` in `frame`, or null when the scope did not run in that frame.
 const Profiling::CpuProfiler::Sample* FindScope(const ProfiledFrame& frame, std::string_view name);
-
-/// Forces the GPU height-bake test gate to `state` for the enclosing scope and clears the override on exit.
-class ScopedGpuBakeOverride
-{
-public:
-    explicit ScopedGpuBakeOverride(int state) { TerrainECS::SetGpuHeightBakeEnabledForTests(state); }
-    ~ScopedGpuBakeOverride() { TerrainECS::SetGpuHeightBakeEnabledForTests(-1); }
-
-    ScopedGpuBakeOverride(const ScopedGpuBakeOverride&) = delete;
-    ScopedGpuBakeOverride& operator=(const ScopedGpuBakeOverride&) = delete;
-};
 
 } // namespace GameEngine::TerrainTests

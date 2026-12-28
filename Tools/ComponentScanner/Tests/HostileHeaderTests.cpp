@@ -6,6 +6,7 @@
 #include "Lexical.h"
 
 #include "TestTempDir.h"
+#include "Types/PathUtils.h"
 
 #include <gtest/gtest.h>
 
@@ -165,14 +166,32 @@ TEST(HostileHeader, MarkerWarningsNameTheFileAndLine)
     EXPECT_NE(std::string::npos, result.Err.find("A.h:4: a marker in a documentation comment")) << result.Err;
 }
 
-TEST(HostileHeader, ComponentWithANonAsciiNameIsSkippedWithTheReason)
+TEST(HostileHeader, ComponentWithANonAsciiNameIsAnErrorWithTheFix)
 {
     const ScanResult result = ScanHeader("struct Gr\xC3\xBC\xC3\x9F" "e : GameEngine::ECS::ComponentBase { float Wert = 0.0f; };\n"
                                          "struct Good : GameEngine::ECS::ComponentBase { float X = 0.0f; };\n");
 
-    EXPECT_EQ(0, result.ExitCode) << result.Err;
-    EXPECT_NE(std::string::npos, result.Out.find("ComponentScanner.summary reflected=1 skipped=1")) << result.Out;
-    EXPECT_NE(std::string::npos, result.Out.find("Gr\xC3\xBC\xC3\x9F" "e [A.h] -- its name is not ASCII")) << result.Out;
+    EXPECT_EQ(1, result.ExitCode) << result.Err;
+    EXPECT_NE(std::string::npos, result.Err.find("A.h:1: the component 'Gr\xC3\xBC\xC3\x9F" "e' is not registered, because its name is "
+                                                 "not ASCII. Fix: rename it with ASCII letters, digits and underscores.")) << result.Err;
+}
+
+// No scene and no page can hold an address, so the field needs the marker that says so.
+TEST(HostileHeader, AnAddressWithoutDoNotSerializeIsAnErrorWithTheFix)
+{
+    const ScanResult result = ScanHeader("struct Sign : GameEngine::ECS::ComponentBase\n"
+                                         "{\n"
+                                         "    GameEngine::Memory::ProcessLifetimeText Key; // [DoNotSerialize]\n"
+                                         "    Memory::ProcessLifetimeText Line;\n"
+                                         "};\n");
+
+    EXPECT_EQ(1, result.ExitCode) << result.Err;
+    EXPECT_NE(std::string::npos,
+              result.Err.find("A.h:4: the field 'Line' of the component 'Sign' is an address that only this run of the engine can "
+                              "read, so no scene saves it. Fix: write // [DoNotSerialize] above the field, or use a type that a "
+                              "scene saves, such as `char Text[64]`."))
+        << result.Err;
+    EXPECT_EQ(std::string::npos, result.Err.find("'Key'")) << result.Err;
 }
 
 // Every byte value: a name starts with an ASCII letter or '_' and goes on with those and the ASCII digits, the bytes
@@ -187,5 +206,35 @@ TEST(HostileHeader, ANameIsAsciiLettersDigitsAndUnderscoreForEveryByte)
         const bool digit = byte >= '0' && byte <= '9';
         EXPECT_EQ(Lexical::IsIdentifierStart(c), letter || c == '_') << byte;
         EXPECT_EQ(Lexical::IsIdentifierChar(c), letter || digit || c == '_') << byte;
+    }
+}
+
+// A header that its author saves half written: the text ends inside a parameter list.
+TEST(HostileHeader, AHeaderThatEndsInAParameterListIsScanned)
+{
+    const ScanResult result = ScanHeader("struct Doors : ECS::SystemBase {\n    void OnUpdate(\n");
+
+    EXPECT_EQ(0, result.ExitCode) << result.Err;
+}
+
+// Both scans of a module read a header that ends at any place.
+TEST(HostileHeader, AHeaderThatEndsAtAnyPlaceIsScanned)
+{
+    const std::string header = "namespace G {\nenum class Mode { Shut, Open = 0x2 };\n"
+                               "struct Door final : ECS::ComponentBase { Mode State{Mode::Shut}; // @ge-label \"A \\\"b\\\"\"\n};\n"
+                               "struct Shut : ECS::SystemBase {: public:: GAME_BODY(Shut) AABB Box };\n"
+                               "struct Doors : ECS::SystemBase {\n    void OnUpdate( ECS::World& w, float) { Tick(w); }\n"
+                               "    void (*Call)(int);\n    friend void Tick( int);\n#define M() \\\n x\n};\n}\n/* a */ auto T = R\"x(a)x\";\n";
+    const GameEngine::TestUtils::ScopedTempDir scratch(GameEngine::TestUtils::MakeUniqueTempDirectory("ComponentScannerCut"));
+    const std::string root = GameEngine::PathToUtf8(scratch.Path());
+    for (std::size_t length = 0; length <= header.size(); ++length)
+    {
+        std::ofstream(scratch.Path() / "A.h", std::ios::binary) << header.substr(0, length);
+        std::ostringstream out;
+        std::ostringstream err;
+        EXPECT_EQ(0, GameEngine::ComponentScanner::Run({"--in", root, "--dry-run", "--detect-base", "ComponentBase"}, out, err))
+            << header.substr(0, length) << err.str();
+        EXPECT_EQ(0, GameEngine::ComponentScanner::Run({"--in", root, "--dry-run", "--detect-system-base", "SystemBase"}, out, err))
+            << header.substr(0, length) << err.str();
     }
 }

@@ -4,6 +4,7 @@
 
 #include "SplineRecipes/RecipeEditJournal.h"
 #include "SplineRecipes/SplineGroundEdit.h"
+#include "SplineRecipes/Wake/RecipeSignals.h"
 
 #include "Components/Spline/SplineComponent.h"
 #include "Components/Spline/SplineNetworkMember.h"
@@ -19,6 +20,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <format>
 #include <memory>
 #include <optional>
 #include <string>
@@ -113,14 +115,87 @@ void WriteMarker(ECS::World& world, ECS::EntityHandle entity,
 // Removes `Piece` from `entity` when the recipe made it (`owned`) and it is there; adds `name` to
 // `removed` when it does.
 template <typename Piece>
-bool RemoveOwned(ECS::World& world, ECS::EntityHandle entity, bool owned, std::string_view name,
+void RemoveOwned(ECS::World& world, ECS::EntityHandle entity, bool owned, std::string_view name,
                  std::vector<std::string_view>& removed)
 {
     if (!owned || world.GetComponent<Piece>(entity) == nullptr)
-        return false;
+        return;
     world.RemoveComponentImmediate<Piece>(entity);
     removed.push_back(name);
-    return true;
+}
+
+void AddFlatten(ECS::World& world, ECS::EntityHandle entity, const GroundPlan& plan)
+{
+    Components::TerrainFlattenEffect fx{};
+    fx.Blend = Components::TerrainModifierBlend::Average;
+    WritePoolGroup(fx, plan.Group);
+    fx.RespectClaims = plan.RespectClaims;
+    world.AddComponentImmediate<Components::TerrainFlattenEffect>(entity, fx);
+}
+
+// The pieces that an update keeps on the entity of a recipe.
+struct KeptGroundPieces
+{
+    bool Flatten = false;
+    bool Claim = false;
+
+    bool Any() const { return Flatten || Claim; }
+};
+
+// The Flatten and the Ground Claim that the recipe made and that `plan` still wants. A volume, a grass or a paint piece
+// that the author deletes stays away.
+KeptGroundPieces KeptPieces(const ECS::World& world, ECS::EntityHandle entity, const GroundPlan& plan)
+{
+    const auto* owned = world.GetComponent<Components::SplineGroundProvisioned>(entity);
+    if (!owned)
+        return {};
+    return {.Flatten = plan.GradesGround && owned->Flatten, .Claim = plan.Claim && owned->Claim};
+}
+
+// The kept pieces that are gone. A piece that is switched off is there.
+KeptGroundPieces LostPieces(const ECS::World& world, ECS::EntityHandle entity, const GroundPlan& plan)
+{
+    const KeptGroundPieces kept = KeptPieces(world, entity, plan);
+    return {.Flatten = kept.Flatten && !world.GetComponent<Components::TerrainFlattenEffect>(entity),
+            .Claim = kept.Claim && !world.GetComponent<Components::TerrainGroundClaimEffect>(entity)};
+}
+
+// What an author does with a kept piece in place of a delete, with nothing left to do for one that is off. The Inspector
+// and the log show the same words.
+std::string KeptPieceAdvice(TerrainVolumeShape shape, bool isOn = true)
+{
+    return std::format("Made by the {}. {}",
+                       shape == TerrainVolumeShape::SplineArea ? "Spline Paving" : "Spline Extrude",
+                       isOn ? "Switch it off with the dot in the header instead." : "It is off, so it has no effect.");
+}
+
+template <typename EffectT>
+bool IsSwitchedOff(const ECS::World& world, ECS::EntityHandle entity)
+{
+    const auto* effect = world.GetComponent<EffectT>(entity);
+    return effect && !effect->Enabled;
+}
+
+void LogRestoredPiece(ECS::EntityHandle entity, std::string_view piece, TerrainVolumeShape shape)
+{
+    Logger::Log::Info("SplineGroundAuthority: the {} of entity {} was removed and came back with default fields. {}",
+                      piece, entity.ToString(), KeptPieceAdvice(shape));
+}
+
+// Adds the pieces of LostPieces again, with their default fields.
+void RestoreLostPieces(ECS::World& world, ECS::EntityHandle entity, const GroundPlan& plan)
+{
+    const KeptGroundPieces lost = LostPieces(world, entity, plan);
+    if (lost.Flatten)
+    {
+        AddFlatten(world, entity, plan);
+        LogRestoredPiece(entity, "Flatten", plan.Shape);
+    }
+    if (lost.Claim)
+    {
+        world.AddComponentImmediate(entity, Components::TerrainGroundClaimEffect{});
+        LogRestoredPiece(entity, "Ground Claim", plan.Shape);
+    }
 }
 
 // Hands what one sweep did to `entity` to the undo journal, so one undo reverts it with the edit
@@ -135,11 +210,53 @@ void Record(ECS::World& world, RecipeEditJournal* journal, ECS::EntityHandle ent
 
 } // namespace
 
-void SplineGroundAuthorityController::SweepRecipe(ECS::World& world, const Pending& recipe,
+std::optional<SplineGroundAuthorityController::Pending>
+SplineGroundAuthorityController::AskOf(const ECS::World& world, ECS::EntityHandle entity)
+{
+    // An entity that carries a paving as well keeps the extrude's authority: one volume per entity.
+    if (const auto* run = world.GetComponent<Components::SplineExtrude>(entity))
+    {
+        // A run saved with the retired Rectangle profile reads as a path here. Its author drew a wall,
+        // so the ground under it stays as it is.
+        if (CarriesRetiredWallProfile(world, entity))
+            return std::nullopt;
+        const bool fixedWidthBevelOnAuto = run->Profile == Components::SplineExtrudeProfile::Bevel
+                                           && run->WidthMode == Components::SplineExtrudeWidthMode::Channel
+                                           && run->GroundAuthority == SplineGroundAuthority::Auto;
+        return Pending{entity, Components::ResolveGroundAuthority(*run), TerrainVolumeShape::SplinePath,
+                       fixedWidthBevelOnAuto};
+    }
+    // A paving on a Road paves the road's junctions, and the road's extrude owns that ground.
+    const auto* paving = world.GetComponent<Components::SplinePaving>(entity);
+    const auto* member = world.GetComponent<Components::SplineNetworkMember>(entity);
+    if (!paving || !member || member->Kind != Components::SplineNetworkMemberKind::Area)
+        return std::nullopt;
+    return Pending{entity, Components::ResolveGroundAuthority(*paving), TerrainVolumeShape::SplineArea};
+}
+
+std::string SplineGroundAuthorityController::RemovalAdvice(const ECS::World& world, ECS::EntityHandle entity,
+                                                           ECS::ComponentTypeId piece)
+{
+    // An update visits only a recipe that has its spline.
+    const std::optional<Pending> recipe =
+        world.GetComponent<Components::SplineComponent>(entity) ? AskOf(world, entity) : std::nullopt;
+    if (!recipe)
+        return {};
+    const KeptGroundPieces kept = KeptPieces(world, entity, PlanFor(recipe->Authority, recipe->Shape));
+    if (kept.Flatten && piece == ECS::GetComponentTypeId<Components::TerrainFlattenEffect>())
+        return KeptPieceAdvice(recipe->Shape, !IsSwitchedOff<Components::TerrainFlattenEffect>(world, entity));
+    if (kept.Claim && piece == ECS::GetComponentTypeId<Components::TerrainGroundClaimEffect>())
+        return KeptPieceAdvice(recipe->Shape, !IsSwitchedOff<Components::TerrainGroundClaimEffect>(world, entity));
+    return {};
+}
+
+void SplineGroundAuthorityController::SweepRecipe(ECS::World& world, ECS::EntityHandle entity,
                                                   std::vector<Pending>& pending)
 {
-    const ECS::EntityHandle entity = recipe.Entity;
-    const SplineGroundAuthority resolved = recipe.Authority;
+    const std::optional<Pending> recipe = AskOf(world, entity);
+    if (!recipe)
+        return;
+    const SplineGroundAuthority resolved = recipe->Authority;
     const bool firstSight = !m_Provisioned.Contains(entity);
     Provisioned& record = m_Provisioned.GetOrInsert(entity);
     record.SeenGeneration = m_SweepGeneration;
@@ -148,68 +265,83 @@ void SplineGroundAuthorityController::SweepRecipe(ECS::World& world, const Pendi
     // column, so a scene open does not re-bake every road. The pieces a recipe made are on the
     // entity's SplineGroundProvisioned marker, which the scene saves.
     if (firstSight && world.GetComponent<Components::TerrainFlattenEffect>(entity) != nullptr)
-    {
         record.Authority = resolved;
-        return;
-    }
-    if (record.Authority == resolved)
+    const bool authorityStands = record.Authority == resolved;
+    if (authorityStands && !LostPieces(world, entity, PlanFor(resolved, recipe->Shape)).Any())
         return; // Steady state: no write, so no re-bake.
 
-    pending.push_back(recipe);
+    pending.push_back(*recipe);
+    pending.back().RestoresLostPieces = authorityStands;
 }
 
-void SplineGroundAuthorityController::SweepExtrude(ECS::World& world, ECS::EntityHandle entity,
-                                                   const Components::SplineExtrude& recipe,
-                                                   std::vector<Pending>& pending)
+void SplineGroundAuthorityController::Audit(const ECS::World& world, RecipeSignals& signals)
 {
-    // A run saved with the retired Rectangle profile reads as a path here. Its author drew a wall,
-    // so the ground under it stays as it is.
-    if (CarriesRetiredWallProfile(world, entity))
+    const size_t index = signals.TakeAuditTurn(m_Provisioned.Size());
+    if (index == m_Provisioned.Size())
         return;
-    const bool fixedWidthBevelOnAuto = recipe.Profile == Components::SplineExtrudeProfile::Bevel
-                                       && recipe.WidthMode == Components::SplineExtrudeWidthMode::Channel
-                                       && recipe.GroundAuthority == SplineGroundAuthority::Auto;
-    SweepRecipe(world,
-                {entity, Components::ResolveGroundAuthority(recipe), TerrainVolumeShape::SplinePath,
-                 fixedWidthBevelOnAuto},
-                pending);
+    const auto& [entity, record] = *(m_Provisioned.begin() + static_cast<std::ptrdiff_t>(index));
+    const std::optional<Pending> recipe = AskOf(world, entity);
+    const bool missed = recipe && (recipe->Authority != record.Authority ||
+                                   LostPieces(world, entity, PlanFor(recipe->Authority, recipe->Shape)).Any());
+    signals.RecordAudit(entity, missed, "ground authority");
+    if (missed)
+        m_Swept = false;
 }
 
-void SplineGroundAuthorityController::SweepPaving(ECS::World& world, ECS::EntityHandle entity,
-                                                  const Components::SplinePaving& paving,
-                                                  const Components::SplineNetworkMember& member,
-                                                  std::vector<Pending>& pending)
+bool SplineGroundAuthorityController::RecipesChanged(ECS::World& world)
 {
-    // A paving on a Road paves the road's junctions, and the road's extrude owns that ground. An
-    // entity that carries an extrude as well keeps the extrude's authority: one volume per entity.
-    if (member.Kind != Components::SplineNetworkMemberKind::Area
-        || world.GetComponent<Components::SplineExtrude>(entity) != nullptr)
-        return;
-    SweepRecipe(world, {entity, Components::ResolveGroundAuthority(paving), TerrainVolumeShape::SplineArea},
-                pending);
+    // Sampled before the reads: a write during this sweep is seen on the next update.
+    const uint64 entryVersion = world.GetGlobalSystemVersion();
+    const uint64 resetGeneration = world.GetLifecycleResetGeneration();
+    auto runs = world.Query<ECS::Read<Components::SplineComponent>, ECS::Read<Components::SplineExtrude>>();
+    auto areas = world.Query<ECS::Read<Components::SplineComponent>, ECS::Read<Components::SplinePaving>,
+                             ECS::Read<Components::SplineNetworkMember>>();
+    // A recipe that leaves writes no column. One that comes, or that gains or loses a component, writes its row.
+    const size_t runCount = runs.Count();
+    const size_t areaCount = areas.Count();
+    const bool changed =
+        !m_Swept || resetGeneration != m_WorldResetGeneration || runCount != m_Runs || areaCount != m_Areas ||
+        runs.ColumnChangedSince<Components::SplineExtrude>(m_Gate) ||
+        areas.ColumnChangedSince<Components::SplinePaving, Components::SplineNetworkMember>(m_Gate);
+    m_Gate.LastRunVersion = entryVersion;
+    m_WorldResetGeneration = resetGeneration;
+    m_Runs = runCount;
+    m_Areas = areaCount;
+    m_Swept = true;
+    return changed;
 }
 
 void SplineGroundAuthorityController::Update(ECS::World& world, RecipeEditJournal* journal)
 {
+    if (!RecipesChanged(world))
+        return;
     ++m_SweepGeneration;
 
     std::vector<Pending> pending;
     world.Query<ECS::Read<Components::SplineComponent>,
                 ECS::Read<Components::SplineExtrude>>()
         .Each([this, &world, &pending](ECS::EntityHandle entity, const Components::SplineComponent&,
-                                       const Components::SplineExtrude& recipe)
-              { SweepExtrude(world, entity, recipe, pending); });
+                                       const Components::SplineExtrude&) { SweepRecipe(world, entity, pending); });
     world.Query<ECS::Read<Components::SplineComponent>, ECS::Read<Components::SplinePaving>,
                 ECS::Read<Components::SplineNetworkMember>>()
         .Each([this, &world, &pending](ECS::EntityHandle entity, const Components::SplineComponent&,
-                                       const Components::SplinePaving& paving,
-                                       const Components::SplineNetworkMember& member)
-              { SweepPaving(world, entity, paving, member, pending); });
+                                       const Components::SplinePaving&, const Components::SplineNetworkMember&)
+              {
+                  // The first query swept a paving that shares its entity with an extrude.
+                  if (!world.GetComponent<Components::SplineExtrude>(entity))
+                      SweepRecipe(world, entity, pending);
+              });
 
     for (const Pending& p : pending)
     {
         const GroundPlan plan = PlanFor(p.Authority, p.Shape);
         const SplineGroundPieces before = SplineGroundPieces::Read(world, p.Entity);
+        if (p.RestoresLostPieces)
+        {
+            RestoreLostPieces(world, p.Entity, plan);
+            Record(world, journal, p.Entity, before);
+            continue;
+        }
 
         // A Bevel on the Channel path is a FOOTPATH as far as the recipe can
         // tell, and so is a stream authored at a fixed width. The second one gets
@@ -343,11 +475,7 @@ void SplineGroundAuthorityController::Update(ECS::World& world, RecipeEditJourna
         }
         else
         {
-            Components::TerrainFlattenEffect fx{};
-            fx.Blend = Components::TerrainModifierBlend::Average;
-            WritePoolGroup(fx, plan.Group);
-            fx.RespectClaims = plan.RespectClaims;
-            world.AddComponentImmediate<Components::TerrainFlattenEffect>(p.Entity, fx);
+            AddFlatten(world, p.Entity, plan);
             owned.Flatten = true;
         }
 
@@ -380,27 +508,30 @@ void SplineGroundAuthorityController::Update(ECS::World& world, RecipeEditJourna
             owned.Paint = true;
         }
 
-        WriteMarker(world, p.Entity, owned);
-
-        // Recipe-created pieces the new plan does not want: the claim, the grass and the paint.
+        // Recipe-created pieces the new plan does not want: the claim, the grass and the paint. The marker forgets one
+        // that the author deleted too.
         const bool handClaimConflict = !plan.Claim && !owned.Claim
                                        && world.GetComponent<Components::TerrainGroundClaimEffect>(p.Entity) != nullptr;
-        Components::SplineGroundProvisioned after = owned;
         std::vector<std::string_view> droppedNames;
-        if (!plan.Claim
-            && RemoveOwned<Components::TerrainGroundClaimEffect>(world, p.Entity, owned.Claim, "ground claim",
-                                                                droppedNames))
-            after.Claim = false;
-        if (!plan.Grass
-            && RemoveOwned<Components::TerrainGrassEffect>(world, p.Entity, owned.Grass, "grass", droppedNames))
-            after.Grass = false;
-        if (!plan.Paint
-            && RemoveOwned<Components::TerrainPaintLayerEffect>(world, p.Entity, owned.Paint, "paint", droppedNames))
-            after.Paint = false;
+        if (!plan.Claim)
+        {
+            RemoveOwned<Components::TerrainGroundClaimEffect>(world, p.Entity, owned.Claim, "ground claim",
+                                                              droppedNames);
+            owned.Claim = false;
+        }
+        if (!plan.Grass)
+        {
+            RemoveOwned<Components::TerrainGrassEffect>(world, p.Entity, owned.Grass, "grass", droppedNames);
+            owned.Grass = false;
+        }
+        if (!plan.Paint)
+        {
+            RemoveOwned<Components::TerrainPaintLayerEffect>(world, p.Entity, owned.Paint, "paint", droppedNames);
+            owned.Paint = false;
+        }
+        WriteMarker(world, p.Entity, owned);
         if (!droppedNames.empty())
         {
-            WriteMarker(world, p.Entity, after);
-            owned = after;
             Logger::Log::Info(
                 "SplineGroundAuthority: entity {} moved to authority {}, which keeps the "
                 "grade but does not own the ground; removed the recipe-created {}. Undo "
@@ -441,6 +572,7 @@ void SplineGroundAuthorityController::Update(ECS::World& world, RecipeEditJourna
 void SplineGroundAuthorityController::Shutdown()
 {
     m_Provisioned.Clear();
+    m_Swept = false;
     m_FixedWidthBevelWarned.Clear();
     m_HandAuthoredConflictWarned.Clear();
 }

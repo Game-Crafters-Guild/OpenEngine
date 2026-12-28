@@ -3,6 +3,7 @@
 #include "FileSystem/SharedFileRead.h"
 #include "Logger/Logger.h"
 #include "Serialization/JsonRead.h"
+#include "Types/PathUtils.h"
 
 #include <format>
 
@@ -50,7 +51,7 @@ int32_t FlareAtlasAsset::FindSprite(const std::string& name) const
 
 bool FlareAtlasAsset::Refuse(std::string_view reason)
 {
-    Logger::Log::Error("FlareAtlasAsset: '{}' is not loaded: {}", GetPath().generic_string(), reason);
+    Logger::Log::Error("FlareAtlasAsset: '{}' is not loaded: {}", PathToUtf8(GetPath()), reason);
     m_TextureRef.clear();
     m_Sprites.clear();
     return false;

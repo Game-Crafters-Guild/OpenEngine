@@ -1,7 +1,7 @@
 {
   "format": 1,
   "name": "Physics",
-  "hash": "0x1dad1e799464748c",
+  "hash": "0x49abcb658467d94b",
   "constants": [
     {
       "id": "Physics.kAllLayers",
@@ -19,7 +19,7 @@
       "id": "Physics.ContactBegin",
       "name": "ContactBegin",
       "header": "PhysicsECS/PhysicsScriptApi.h",
-      "line": 144,
+      "line": 158,
       "doc": "Calls the handler when a solid body of the entity starts to touch another.",
       "scope": {
         "kind": "Entity"
@@ -33,7 +33,7 @@
       "id": "Physics.ContactEnd",
       "name": "ContactEnd",
       "header": "PhysicsECS/PhysicsScriptApi.h",
-      "line": 152,
+      "line": 166,
       "doc": "Calls the handler when a solid body of the entity stops touching another.",
       "scope": {
         "kind": "Entity"
@@ -47,7 +47,7 @@
       "id": "Physics.TriggerEnter",
       "name": "TriggerEnter",
       "header": "PhysicsECS/PhysicsScriptApi.h",
-      "line": 160,
+      "line": 174,
       "doc": "Calls the handler when a body enters a trigger, for the trigger's entity and for the body's.",
       "scope": {
         "kind": "Entity"
@@ -61,7 +61,7 @@
       "id": "Physics.TriggerExit",
       "name": "TriggerExit",
       "header": "PhysicsECS/PhysicsScriptApi.h",
-      "line": 168,
+      "line": 182,
       "doc": "Calls the handler when a body leaves a trigger, for the trigger's entity and for the body's.",
       "scope": {
         "kind": "Entity"
@@ -193,8 +193,27 @@
       "name": "GetDesiredVelocity",
       "cpp": "GameEngine::PhysicsECS::Script::GetDesiredVelocity",
       "header": "PhysicsECS/PhysicsScriptApi.h",
-      "line": 132,
-      "doc": "The velocity the entity's CharacterController moves at: X and Z replace the motion every physics step, and a Y above 0 is a jump at that speed. Zero for an entity with no CharacterController.",
+      "line": 133,
+      "doc": "The velocity the entity's CharacterController moves at, along the axes of the world: X and Z replace the motion every physics step, and a Y above 0 is a jump at that speed. The physics step adds the motion of the ground under the character, and in the air the speed of the ground that it left. Zero for an entity with no CharacterController.",
+      "thread": "main",
+      "context": "ECS::World",
+      "returns": {
+        "kind": "Vec3"
+      },
+      "params": [
+        {
+          "name": "entity",
+          "kind": "Entity"
+        }
+      ]
+    },
+    {
+      "id": "Physics.GetGroundVelocity",
+      "name": "GetGroundVelocity",
+      "cpp": "GameEngine::PhysicsECS::Script::GetGroundVelocity",
+      "header": "PhysicsECS/PhysicsScriptApi.h",
+      "line": 144,
+      "doc": "The velocity that the ground gives the entity's character, at its feet. In the air, the velocity of the ground that it left, less the part that a wall stopped. Add it to the velocity of a thing that the character throws. Zero for an entity with no CharacterController, and outside play mode.",
       "thread": "main",
       "context": "ECS::World",
       "returns": {
@@ -231,7 +250,7 @@
       "name": "IsGrounded",
       "cpp": "GameEngine::PhysicsECS::Script::IsGrounded",
       "header": "PhysicsECS/PhysicsScriptApi.h",
-      "line": 140,
+      "line": 148,
       "doc": "True while the entity's CharacterController stands on ground.",
       "thread": "main",
       "context": "ECS::World",
@@ -363,12 +382,35 @@
       ]
     },
     {
+      "id": "Physics.SetCharacterPosition",
+      "name": "SetCharacterPosition",
+      "cpp": "GameEngine::PhysicsECS::Script::SetCharacterPosition",
+      "header": "PhysicsECS/PhysicsScriptApi.h",
+      "line": 154,
+      "doc": "Moves the entity's character at once to position, the bottom of its capsule: it stops, finds its ground there, and the Transform holds the place on return. Main thread only. Returns false, with no change, outside play mode, for an entity without a CharacterController or Transform, with a PhysicsBody or a Parent, or for a NaN or far position.",
+      "thread": "main",
+      "context": "ECS::World",
+      "returns": {
+        "kind": "Bool"
+      },
+      "params": [
+        {
+          "name": "entity",
+          "kind": "Entity"
+        },
+        {
+          "name": "position",
+          "kind": "WorldPosition"
+        }
+      ]
+    },
+    {
       "id": "Physics.SetDesiredVelocity",
       "name": "SetDesiredVelocity",
       "cpp": "GameEngine::PhysicsECS::Script::SetDesiredVelocity",
       "header": "PhysicsECS/PhysicsScriptApi.h",
-      "line": 136,
-      "doc": "Sets the velocity the entity's CharacterController moves at.",
+      "line": 138,
+      "doc": "Sets the velocity the entity's CharacterController moves at. Do not add the velocity of the ground: the physics step does it.",
       "thread": "main",
       "context": "ECS::World",
       "returns": {

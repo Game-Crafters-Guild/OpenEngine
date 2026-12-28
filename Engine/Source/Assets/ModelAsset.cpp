@@ -2,7 +2,9 @@
 #include "Assets/ImportedMaterialCache.h"
 #include "Assets/MeshLODGeometry.h"
 #include "FileSystem/Content/ContentSources.h"
+#include "FileSystem/FileReadQueue.h"
 #include "FileSystem/SharedFileRead.h"
+#include "Types/ByteBuffer.h"
 #include "AssetCore/SubassetDeriveKeys.h"
 #include "Assets/AnimationClip.h"
 #include "Assets/AssetDecodeCancellation.h"
@@ -14,6 +16,8 @@
 #include "Assets/LodAssetSettings.h"
 #include "Assets/ModelAssetSettings.h"
 #include "ModelImageReference.h"
+#include "UndrivenMorphDefaults.h"
+#include "Components/Rendering/MorphTargetWeights.h"
 #include "Assets/MeshLODCache.h"
 #include "Assets/MeshLODGenerator.h"
 #include "Logger/Logger.h"
@@ -75,46 +79,73 @@ static glm::vec3 BuildFallbackTangent(const glm::vec3& n)
     return SafeNormalize(glm::cross(axis, n), glm::vec3(1.0f, 0.0f, 0.0f));
 }
 
-void GenerateMeshTangents(Mesh& mesh, bool forceRegenerate)
+// The tangent and bitangent directions of the triangle that starts at `first` in the index list. False when an
+// index is past the vertices or the triangle has no area in UV space.
+static bool TriangleFrameDirections(const Mesh& mesh, size_t first, glm::vec3& sdir, glm::vec3& tdir)
 {
-    if (mesh.Vertices.empty() || mesh.Indices.size() < 3)
-        return;
-    if (!forceRegenerate && MeshHasTangents(mesh))
-        return;
+    const uint32 i0 = mesh.Indices[first + 0];
+    const uint32 i1 = mesh.Indices[first + 1];
+    const uint32 i2 = mesh.Indices[first + 2];
+    if (i0 >= mesh.Vertices.size() || i1 >= mesh.Vertices.size() || i2 >= mesh.Vertices.size())
+        return false;
 
-    std::vector<glm::vec3> tangent(mesh.Vertices.size(), glm::vec3(0.0f));
-    std::vector<glm::vec3> bitangent(mesh.Vertices.size(), glm::vec3(0.0f));
+    const Vertex& v0 = mesh.Vertices[i0];
+    const Vertex& v1 = mesh.Vertices[i1];
+    const Vertex& v2 = mesh.Vertices[i2];
+    const glm::vec3 p0(v0.Position[0], v0.Position[1], v0.Position[2]);
+    const glm::vec3 p1(v1.Position[0], v1.Position[1], v1.Position[2]);
+    const glm::vec3 p2(v2.Position[0], v2.Position[1], v2.Position[2]);
+    const glm::vec2 uv0(v0.TexCoords[0], v0.TexCoords[1]);
+    const glm::vec2 uv1(v1.TexCoords[0], v1.TexCoords[1]);
+    const glm::vec2 uv2(v2.TexCoords[0], v2.TexCoords[1]);
+
+    const glm::vec3 e1 = p1 - p0;
+    const glm::vec3 e2 = p2 - p0;
+    const glm::vec2 d1 = uv1 - uv0;
+    const glm::vec2 d2 = uv2 - uv0;
+    const float det = d1.x * d2.y - d1.y * d2.x;
+    if (std::abs(det) <= 1e-12f)
+        return false;
+
+    const float r = 1.0f / det;
+    sdir = (e1 * d2.y - e2 * d1.y) * r;
+    tdir = (e2 * d1.x - e1 * d2.x) * r;
+    return true;
+}
+
+// Writes the frame of `v` from its summed directions, made orthogonal to its normal.
+static void WriteVertexFrame(Vertex& v, const glm::vec3& tangentSum, const glm::vec3& bitangentSum)
+{
+    glm::vec3 n(v.Normal[0], v.Normal[1], v.Normal[2]);
+    n = SafeNormalize(n, glm::vec3(0.0f, 1.0f, 0.0f));
+
+    glm::vec3 t = tangentSum - n * glm::dot(n, tangentSum);
+    t = SafeNormalize(t, BuildFallbackTangent(n));
+
+    const float handedness = glm::dot(glm::cross(n, t), bitangentSum) < 0.0f ? -1.0f : 1.0f;
+    v.Tangent[0] = t.x;
+    v.Tangent[1] = t.y;
+    v.Tangent[2] = t.z;
+    v.Tangent[3] = handedness;
+}
+
+// Makes the tangent frame of every vertex from the triangles. `tangent` and `bitangent` are sum arrays that
+// keep their capacity between calls. The mesh has vertices and at least one triangle.
+static void WriteMeshTangents(Mesh& mesh, Vector<glm::vec3>& tangent, Vector<glm::vec3>& bitangent)
+{
+    tangent.assign(mesh.Vertices.size(), glm::vec3(0.0f));
+    bitangent.assign(mesh.Vertices.size(), glm::vec3(0.0f));
     bool anyAccumulated = false;
 
     for (size_t i = 0; i + 2 < mesh.Indices.size(); i += 3)
     {
+        glm::vec3 sdir;
+        glm::vec3 tdir;
+        if (!TriangleFrameDirections(mesh, i, sdir, tdir))
+            continue;
         const uint32 i0 = mesh.Indices[i + 0];
         const uint32 i1 = mesh.Indices[i + 1];
         const uint32 i2 = mesh.Indices[i + 2];
-        if (i0 >= mesh.Vertices.size() || i1 >= mesh.Vertices.size() || i2 >= mesh.Vertices.size())
-            continue;
-
-        const Vertex& v0 = mesh.Vertices[i0];
-        const Vertex& v1 = mesh.Vertices[i1];
-        const Vertex& v2 = mesh.Vertices[i2];
-        const glm::vec3 p0(v0.Position[0], v0.Position[1], v0.Position[2]);
-        const glm::vec3 p1(v1.Position[0], v1.Position[1], v1.Position[2]);
-        const glm::vec3 p2(v2.Position[0], v2.Position[1], v2.Position[2]);
-        const glm::vec2 uv0(v0.TexCoords[0], v0.TexCoords[1]);
-        const glm::vec2 uv1(v1.TexCoords[0], v1.TexCoords[1]);
-        const glm::vec2 uv2(v2.TexCoords[0], v2.TexCoords[1]);
-
-        const glm::vec3 e1 = p1 - p0;
-        const glm::vec3 e2 = p2 - p0;
-        const glm::vec2 d1 = uv1 - uv0;
-        const glm::vec2 d2 = uv2 - uv0;
-        const float det = d1.x * d2.y - d1.y * d2.x;
-        if (std::abs(det) <= 1e-12f)
-            continue;
-
-        const float r = 1.0f / det;
-        const glm::vec3 sdir = (e1 * d2.y - e2 * d1.y) * r;
-        const glm::vec3 tdir = (e2 * d1.x - e1 * d2.x) * r;
         tangent[i0] += sdir; tangent[i1] += sdir; tangent[i2] += sdir;
         bitangent[i0] += tdir; bitangent[i1] += tdir; bitangent[i2] += tdir;
         anyAccumulated = true;
@@ -124,33 +155,167 @@ void GenerateMeshTangents(Mesh& mesh, bool forceRegenerate)
         return;
 
     for (size_t i = 0; i < mesh.Vertices.size(); ++i)
+        WriteVertexFrame(mesh.Vertices[i], tangent[i], bitangent[i]);
+}
+
+static bool AnyTriangleHasUVArea(const Mesh& mesh)
+{
+    glm::vec3 sdir;
+    glm::vec3 tdir;
+    for (size_t i = 0; i + 2 < mesh.Indices.size(); i += 3)
     {
-        Vertex& v = mesh.Vertices[i];
-        glm::vec3 n(v.Normal[0], v.Normal[1], v.Normal[2]);
-        n = SafeNormalize(n, glm::vec3(0.0f, 1.0f, 0.0f));
-
-        glm::vec3 t = tangent[i] - n * glm::dot(n, tangent[i]);
-        t = SafeNormalize(t, BuildFallbackTangent(n));
-
-        const float handedness = glm::dot(glm::cross(n, t), bitangent[i]) < 0.0f ? -1.0f : 1.0f;
-        v.Tangent[0] = t.x;
-        v.Tangent[1] = t.y;
-        v.Tangent[2] = t.z;
-        v.Tangent[3] = handedness;
+        if (TriangleFrameDirections(mesh, i, sdir, tdir))
+            return true;
     }
+    return false;
+}
+
+// What a morph did to a vertex, one byte per vertex in MorphedMeshBuffers::VertexMarks.
+constexpr uint8 kPositionMoved = 1u;
+constexpr uint8 kNormalMoved = 2u;
+constexpr uint8 kFrameRemade = 4u;
+
+// Remakes the frame of each moved vertex and of each vertex that shares a triangle with a moved position, with the
+// bits WriteMeshTangents gives it: its sums run over all its triangles in index order. Every other vertex keeps its
+// frame. On return every vertex with a remade frame has a nonzero mark.
+static void WriteMovedTangents(Mesh& mesh, Vector<uint8>& marks, Vector<glm::vec3>& tangent,
+                               Vector<glm::vec3>& bitangent)
+{
+    const size_t vertexCount = mesh.Vertices.size();
+    const Vector<uint32>& indices = mesh.Indices;
+    for (size_t i = 0; i + 2 < indices.size(); i += 3)
+    {
+        const uint32 i0 = indices[i + 0];
+        const uint32 i1 = indices[i + 1];
+        const uint32 i2 = indices[i + 2];
+        if (i0 >= vertexCount || i1 >= vertexCount || i2 >= vertexCount)
+            continue;
+        if (((marks[i0] | marks[i1] | marks[i2]) & kPositionMoved) != 0)
+        {
+            marks[i0] |= kFrameRemade;
+            marks[i1] |= kFrameRemade;
+            marks[i2] |= kFrameRemade;
+        }
+    }
+
+    tangent.resize(vertexCount);
+    bitangent.resize(vertexCount);
+    for (size_t v = 0; v < vertexCount; ++v)
+    {
+        if (marks[v] == 0)
+            continue;
+        tangent[v] = glm::vec3(0.0f);
+        bitangent[v] = glm::vec3(0.0f);
+    }
+
+    bool anyAccumulated = false;
+    for (size_t i = 0; i + 2 < indices.size(); i += 3)
+    {
+        const uint32 i0 = indices[i + 0];
+        const uint32 i1 = indices[i + 1];
+        const uint32 i2 = indices[i + 2];
+        if (i0 >= vertexCount || i1 >= vertexCount || i2 >= vertexCount || (marks[i0] | marks[i1] | marks[i2]) == 0)
+            continue;
+        glm::vec3 sdir;
+        glm::vec3 tdir;
+        if (!TriangleFrameDirections(mesh, i, sdir, tdir))
+            continue;
+        for (const uint32 corner : {i0, i1, i2})
+        {
+            if (marks[corner] == 0)
+                continue;
+            tangent[corner] += sdir;
+            bitangent[corner] += tdir;
+        }
+        anyAccumulated = true;
+    }
+
+    // The whole pass leaves every frame as it is when no triangle of the mesh has UV area.
+    if (!anyAccumulated && !AnyTriangleHasUVArea(mesh))
+        return;
+
+    for (size_t v = 0; v < vertexCount; ++v)
+    {
+        if (marks[v] != 0)
+            WriteVertexFrame(mesh.Vertices[v], tangent[v], bitangent[v]);
+    }
+}
+
+void GenerateMeshTangents(Mesh& mesh, bool forceRegenerate)
+{
+    if (mesh.Vertices.empty() || mesh.Indices.size() < 3)
+        return;
+    if (!forceRegenerate && MeshHasTangents(mesh))
+        return;
+
+    Vector<glm::vec3> tangent;
+    Vector<glm::vec3> bitangent;
+    WriteMeshTangents(mesh, tangent, bitangent);
+}
+
+// Copies every field of `source` but its morph targets, and leaves `out` with none. A copy into a mesh whose
+// streams have the same sizes reuses their storage.
+static void CopyMeshWithoutMorphTargets(const Mesh& source, Mesh& out)
+{
+    out.Name = source.Name;
+    out.Vertices = source.Vertices;
+    out.Indices = source.Indices;
+    out.ExtraLODs = source.ExtraLODs;
+    out.ExtraLODErrors = source.ExtraLODErrors;
+    out.ExtraLODSloppy = source.ExtraLODSloppy;
+    out.ContinuationLODCount = source.ContinuationLODCount;
+    out.ErrorOnlyLODCount = source.ErrorOnlyLODCount;
+    out.ExtraLODVertices = source.ExtraLODVertices;
+    out.ExtraLODColor0 = source.ExtraLODColor0;
+    out.ExtraLODStreams = source.ExtraLODStreams;
+    out.AuthoredLODs = source.AuthoredLODs;
+    out.ExtraLODCoverage = source.ExtraLODCoverage;
+    out.Color0 = source.Color0;
+    out.TexCoords1 = source.TexCoords1;
+    out.ExtraTexCoords = source.ExtraTexCoords;
+    out.MorphTargets.clear();
+    out.MorphTargetDefaultWeights = source.MorphTargetDefaultWeights;
+    out.MaterialIndex = source.MaterialIndex;
+    out.PrimitiveTopology = source.PrimitiveTopology;
+    out.SourceNodeIndex = source.SourceNodeIndex;
+    out.SourceNodeParentIndex = source.SourceNodeParentIndex;
+    out.SourceNodeName = source.SourceNodeName;
+    std::copy(std::begin(source.SourceNodeTransform), std::end(source.SourceNodeTransform),
+              std::begin(out.SourceNodeTransform));
+    std::copy(std::begin(source.SourceNodeLocalTransform), std::end(source.SourceNodeLocalTransform),
+              std::begin(out.SourceNodeLocalTransform));
+    out.ExtraPlacements = source.ExtraPlacements;
+    out.CopyOfNodeIndex = source.CopyOfNodeIndex;
+    out.Skinned = source.Skinned;
+    out.Joints0 = source.Joints0;
+    out.Weights0 = source.Weights0;
+    out.Joints1 = source.Joints1;
+    out.Weights1 = source.Weights1;
+    std::copy(std::begin(source.MinBounds), std::end(source.MinBounds), std::begin(out.MinBounds));
+    std::copy(std::begin(source.MaxBounds), std::end(source.MaxBounds), std::begin(out.MaxBounds));
 }
 
 Mesh CreateMorphedMesh(const Mesh& sourceMesh, const float* weights, size_t weightCount)
 {
-    Mesh out = sourceMesh;
-    out.MorphTargets.clear();
+    MorphedMeshBuffers buffers;
+    MorphMeshInto(sourceMesh, weights, weightCount, buffers);
+    return std::move(buffers.Output);
+}
+
+size_t MorphMeshInto(const Mesh& sourceMesh, const float* weights, size_t weightCount, MorphedMeshBuffers& buffers)
+{
+    Mesh& out = buffers.Output;
+    CopyMeshWithoutMorphTargets(sourceMesh, out);
 
     if (!weights || weightCount == 0 || sourceMesh.MorphTargets.empty() || sourceMesh.Vertices.empty())
-        return out;
+        return 0;
 
     const size_t vertexCount = sourceMesh.Vertices.size();
     const bool hadTangents = MeshHasTangents(sourceMesh);
+    Vector<uint8>& marks = buffers.VertexMarks;
+    marks.assign(vertexCount, uint8{0});
     bool normalsChanged = false;
+    size_t appliedTargets = 0;
     const size_t targetCount = std::min(weightCount, sourceMesh.MorphTargets.size());
 
     for (size_t targetIndex = 0; targetIndex < targetCount; ++targetIndex)
@@ -158,6 +323,7 @@ Mesh CreateMorphedMesh(const Mesh& sourceMesh, const float* weights, size_t weig
         const float weight = weights[targetIndex];
         if (std::abs(weight) <= 1e-6f)
             continue;
+        ++appliedTargets;
 
         // A delta array applies only when it holds three floats per listed vertex; a listed vertex
         // past the mesh is skipped.
@@ -175,6 +341,8 @@ Mesh CreateMorphedMesh(const Mesh& sourceMesh, const float* weights, size_t weig
                 v.Position[0] += delta[0] * weight;
                 v.Position[1] += delta[1] * weight;
                 v.Position[2] += delta[2] * weight;
+                if (delta[0] != 0.0f || delta[1] != 0.0f || delta[2] != 0.0f)
+                    marks[vertexIndex] |= kPositionMoved;
             }
         }
         if (!target.NormalDeltas.empty() && target.NormalDeltas.size() == listedCount * 3u)
@@ -190,14 +358,19 @@ Mesh CreateMorphedMesh(const Mesh& sourceMesh, const float* weights, size_t weig
                 v.Normal[0] += delta[0] * weight;
                 v.Normal[1] += delta[1] * weight;
                 v.Normal[2] += delta[2] * weight;
+                if (delta[0] != 0.0f || delta[1] != 0.0f || delta[2] != 0.0f)
+                    marks[vertexIndex] |= kNormalMoved;
             }
         }
     }
 
     if (normalsChanged)
     {
-        for (Vertex& v : out.Vertices)
+        for (size_t vertexIndex = 0; vertexIndex < vertexCount; ++vertexIndex)
         {
+            if ((marks[vertexIndex] & kNormalMoved) == 0)
+                continue;
+            Vertex& v = out.Vertices[vertexIndex];
             const float len2 = v.Normal[0] * v.Normal[0] + v.Normal[1] * v.Normal[1] + v.Normal[2] * v.Normal[2];
             if (len2 > 1e-12f)
             {
@@ -209,8 +382,19 @@ Mesh CreateMorphedMesh(const Mesh& sourceMesh, const float* weights, size_t weig
         }
     }
 
-    if (hadTangents)
-        GenerateMeshTangents(out, true);
+    // Only the frames that a moved position or normal reaches are made again, in the generator's handedness; every
+    // other vertex keeps the source's frame. A remade frame keeps the handedness of its source frame (a glTF frame
+    // has the generator's negated), so that a weight does not turn the normal map's green channel over.
+    if (hadTangents && out.Indices.size() >= 3)
+    {
+        WriteMovedTangents(out, marks, buffers.TangentSums, buffers.BitangentSums);
+        for (size_t vertexIndex = 0; vertexIndex < vertexCount; ++vertexIndex)
+        {
+            const float sourceHandedness = sourceMesh.Vertices[vertexIndex].Tangent[3];
+            if (marks[vertexIndex] != 0 && sourceHandedness != 0.0f)
+                out.Vertices[vertexIndex].Tangent[3] = sourceHandedness;
+        }
+    }
 
     out.MinBounds[0] = out.MinBounds[1] = out.MinBounds[2] = std::numeric_limits<float>::max();
     out.MaxBounds[0] = out.MaxBounds[1] = out.MaxBounds[2] = std::numeric_limits<float>::lowest();
@@ -223,7 +407,68 @@ Mesh CreateMorphedMesh(const Mesh& sourceMesh, const float* weights, size_t weig
         }
     }
 
-    return out;
+    return appliedTargets;
+}
+
+bool BakeUndrivenMorphDefaults(Mesh& mesh, size_t drivenTargetCount)
+{
+    const size_t targetCount = std::min(mesh.MorphTargets.size(), mesh.MorphTargetDefaultWeights.size());
+    if (targetCount <= drivenTargetCount)
+        return false;
+
+    // CreateMorphedMesh skips a weight at or under this magnitude.
+    constexpr float kNoWeight = 1e-6f;
+    Vector<float> undrivenWeights(targetCount, 0.0f);
+    bool anyWeight = false;
+    for (size_t targetIndex = drivenTargetCount; targetIndex < targetCount; ++targetIndex)
+    {
+        const float weight = mesh.MorphTargetDefaultWeights[targetIndex];
+        if (std::abs(weight) <= kNoWeight)
+            continue;
+        undrivenWeights[targetIndex] = weight;
+        anyWeight = true;
+    }
+    if (!anyWeight)
+        return false;
+
+    Mesh baked = CreateMorphedMesh(mesh, undrivenWeights.data(), undrivenWeights.size());
+    mesh.Vertices = std::move(baked.Vertices);
+    std::copy(std::begin(baked.MinBounds), std::end(baked.MinBounds), std::begin(mesh.MinBounds));
+    std::copy(std::begin(baked.MaxBounds), std::end(baked.MaxBounds), std::begin(mesh.MaxBounds));
+    std::fill(mesh.MorphTargetDefaultWeights.begin() + static_cast<std::ptrdiff_t>(drivenTargetCount),
+              mesh.MorphTargetDefaultWeights.end(), 0.0f);
+    return true;
+}
+
+void BakeAndNoteUndrivenMorphTargets(Mesh& mesh, size_t sourceMeshIndex, UndrivenMorphTargets& undriven)
+{
+    constexpr size_t kDriven = Components::MorphTargetWeights::kMaxWeights;
+    if (mesh.MorphTargets.size() <= kDriven)
+        return;
+    undriven.BaseShapeChanged = BakeUndrivenMorphDefaults(mesh, kDriven) || undriven.BaseShapeChanged;
+    if (undriven.LastCountedSourceMesh == sourceMeshIndex)
+        return;
+    undriven.LastCountedSourceMesh = sourceMeshIndex;
+    ++undriven.MeshCount;
+    undriven.MostTargets = std::max(undriven.MostTargets, mesh.MorphTargets.size());
+    for (size_t targetIndex = kDriven;
+         targetIndex < mesh.MorphTargets.size() && undriven.NamesListed < UndrivenMorphTargets::kNamesShown;
+         ++targetIndex, ++undriven.NamesListed)
+        undriven.FirstNames += (undriven.NamesListed == 0 ? "'" : ", '") + mesh.MorphTargets[targetIndex].Name + "'";
+}
+
+void ReportUndrivenMorphTargets(std::string_view format, const std::filesystem::path& path,
+                                const UndrivenMorphTargets& undriven)
+{
+    if (undriven.MeshCount == 0)
+        return;
+    const size_t driven = Components::MorphTargetWeights::kMaxWeights;
+    Logger::Log::Warning("{} '{}': {} {} more morph targets than the {} an entity drives (up to {}); the targets "
+                         "after the first {} cannot be driven, and their default weights are in the base shape. "
+                         "The first of them: {}.",
+                         format, PathToUtf8(path), undriven.MeshCount,
+                         undriven.MeshCount == 1 ? "mesh holds" : "meshes hold", driven, undriven.MostTargets, driven,
+                         undriven.FirstNames);
 }
 
 uint64 ComputeMeshContentHash(const Mesh& mesh)
@@ -247,6 +492,9 @@ uint64 ComputeMeshContentHash(const Mesh& mesh)
     h = Fnv1a64Values(h, mesh.ExtraLODErrors);
     if (!mesh.ExtraLODSloppy.empty())
         h = Fnv1a64(mesh.ExtraLODSloppy.data(), mesh.ExtraLODSloppy.size() * sizeof(uint8), h);
+    // The error-only count sets which levels the density need reaches.
+    h = Fnv1a64Value(h, mesh.ContinuationLODCount);
+    h = Fnv1a64Value(h, mesh.ErrorOnlyLODCount);
     // AuthoredLODs selects the threshold table, so equal bytes with a different provenance do not match.
     h = Fnv1a64Value(h, mesh.AuthoredLODs);
     h = Fnv1a64Value(h, static_cast<uint64>(mesh.ExtraLODVertices.size()));
@@ -272,8 +520,29 @@ uint64 ComputeMeshContentHash(const Mesh& mesh)
     h = Fnv1a64Values(h, mesh.Weights0);
     h = Fnv1a64Values(h, mesh.Joints1);
     h = Fnv1a64Values(h, mesh.Weights1);
+    // A mesh with no level streams adds nothing here, as with ExtraLODColor0.
+    if (!mesh.ExtraLODStreams.empty())
+        h = Fnv1a64Value(h, static_cast<uint64>(mesh.ExtraLODStreams.size()));
+    for (const MeshLevelStreams& level : mesh.ExtraLODStreams)
+    {
+        h = Fnv1a64Values(h, level.Joints0);
+        h = Fnv1a64Values(h, level.Weights0);
+        h = Fnv1a64Values(h, level.Joints1);
+        h = Fnv1a64Values(h, level.Weights1);
+        h = Fnv1a64Values(h, level.TexCoords1);
+        h = Fnv1a64Value(h, static_cast<uint64>(level.ExtraTexCoords.size()));
+        for (const auto& uv : level.ExtraTexCoords)
+            h = Fnv1a64Values(h, uv);
+    }
     h = Fnv1a64Value(h, mesh.Skinned);
     h = Fnv1a64Value(h, static_cast<uint64>(mesh.MorphTargets.size()));
+    // A held blend shape is a copy that MorphMeshInto makes from these arrays, so a change to them alone makes it again.
+    for (const MorphTarget& target : mesh.MorphTargets)
+    {
+        h = Fnv1a64Values(h, target.VertexIndices);
+        h = Fnv1a64Values(h, target.PositionDeltas);
+        h = Fnv1a64Values(h, target.NormalDeltas);
+    }
     return h;
 }
 
@@ -358,6 +627,8 @@ void ModelAsset::PersistSubassetDeriveKeys()
 
 ModelAsset::~ModelAsset() {
     Unload();
+    if (m_SkeletonId != 0)
+        Engine::Renderer::SkeletonStore::Instance().ReleaseModelSkeleton(GetGUID(), m_SkeletonId);
 }
 
 Animation::SkeletonData* ModelAsset::RetainOrCreateSkeleton(uint32 boneCount)
@@ -381,7 +652,7 @@ void ModelAsset::StageOrPublishRuntimeClip(const GUID& guid, std::shared_ptr<Ani
     if (guid.IsNull() || !clip)
         return;
     auto& store = Engine::Renderer::ClipStore::Instance();
-    if (store.TryInsertRuntimeClip(guid, clip) != 0)
+    if (store.TryInsertRuntimeClip(guid, clip, GetGUID()) != 0)
         return;
     m_PendingRuntimeClips.emplace_back(guid, std::move(clip));
 }
@@ -390,8 +661,14 @@ void ModelAsset::PublishPendingRuntimeClips()
 {
     auto& store = Engine::Renderer::ClipStore::Instance();
     for (auto& entry : m_PendingRuntimeClips)
-        store.RegisterRuntimeClip(entry.first, std::move(entry.second));
+        store.RegisterRuntimeClip(entry.first, std::move(entry.second), GetGUID());
     m_PendingRuntimeClips.clear();
+}
+
+void ModelAsset::MeshesReplaced()
+{
+    static std::atomic<uint64> s_LastStamp{0};
+    m_MeshesStamp.store(s_LastStamp.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_release);
 }
 
 bool ModelAsset::Load() {
@@ -400,6 +677,7 @@ bool ModelAsset::Load() {
     }
 
     SetState(AssetState::Loading);
+    MeshesReplaced();
     Logger::Log::Debug("Loading model: {}", PathToUtf8(GetPath()));
     // A synchronous load reads its own inputs; one nested in a decode must not take the
     // decode's (ScopedAssetDecodeInputFiles).
@@ -431,10 +709,11 @@ bool ModelAsset::LoadFromData(std::span<const uint8> data) {
 
     // Staging async clones construct with m_SkeletonId == 0; in-place
     // Unload+Load keeps the live slot. Only the live slot publishes
-    // ClipStore replacements (a dropped generation must not clobber).
-    const bool publishClipReplacements = m_SkeletonId != 0;
+    // ClipStore replacements and syncs live skeleton runtimes.
+    const bool reloadingLiveSlot = m_SkeletonId != 0;
 
     SetState(AssetState::Loading);
+    MeshesReplaced();
     Logger::Log::Info("Loading model from memory data: {}", GetName());
     m_LoadFailure.clear();
 
@@ -508,11 +787,14 @@ bool ModelAsset::LoadFromData(std::span<const uint8> data) {
             SetState(AssetState::Failed);
             return false;
     }
-    // A reload writes the bones and joint counts of the skeleton that live runtimes and animation systems use.
-    if (m_SkeletonId != 0)
+    // An in-place reload refills the skeleton that live runtimes and animation systems use.
+    if (reloadingLiveSlot && m_SkeletonId != 0)
         Engine::Renderer::SkeletonStore::Instance().SkeletonWritten(m_SkeletonId);
 
     if (success) {
+        // A model that is read again takes a skeleton id that an ended object of it had, when the bones are equal.
+        if (!reloadingLiveSlot && m_SkeletonId != 0)
+            m_SkeletonId = Engine::Renderer::SkeletonStore::Instance().KeepModelSkeleton(GetGUID(), m_SkeletonId);
         // Fold `_LOD<N>` submesh families into authored LOD chains before bounds /
         // counts so both reflect the consumed submesh array (format-agnostic — it
         // operates on the assembled submesh names every loader produced).
@@ -523,7 +805,7 @@ bool ModelAsset::LoadFromData(std::span<const uint8> data) {
         CalculateCounts();
         SetState(AssetState::Loaded);
         PersistSubassetDeriveKeys();
-        if (publishClipReplacements)
+        if (reloadingLiveSlot)
             PublishPendingRuntimeClips();
         Logger::Log::Info("Model loaded successfully: {} ({} meshes, {} vertices, {} indices)",
                     GetName(), m_Meshes.size(), m_TotalVertexCount, m_TotalIndexCount);
@@ -555,7 +837,7 @@ void ModelAssetFbxTestAccess::DemoteMasks(ModelAsset& asset, Vector<Mesh> meshes
 
 bool ModelAssetFbxTestAccess::Load(ModelAsset& asset, const Vector<uint8>& data, const FbxLoaderOptions& options)
 {
-    const bool publishClipReplacements = asset.m_SkeletonId != 0;
+    const bool reloadingLiveSlot = asset.m_SkeletonId != 0;
     asset.m_Format = ModelFormat::FBX;
     asset.m_SourceContentHash = ComputeLodSourceHash(data.data(), data.size());
     asset.m_SubassetDeriveKeys.clear();
@@ -563,7 +845,7 @@ bool ModelAssetFbxTestAccess::Load(ModelAsset& asset, const Vector<uint8>& data,
     asset.m_AnimationNames.clear();
     asset.m_EmbeddedClipGuids.clear();
     const bool loaded = asset.LoadFBX(data, asset.GetPath(), options);
-    if (asset.m_SkeletonId != 0)
+    if (reloadingLiveSlot && asset.m_SkeletonId != 0)
         Engine::Renderer::SkeletonStore::Instance().SkeletonWritten(asset.m_SkeletonId);
     if (!loaded)
     {
@@ -575,14 +857,14 @@ bool ModelAssetFbxTestAccess::Load(ModelAsset& asset, const Vector<uint8>& data,
     asset.CalculateCounts();
     asset.SetState(AssetState::Loaded);
     asset.PersistSubassetDeriveKeys();
-    if (publishClipReplacements)
+    if (reloadingLiveSlot)
         asset.PublishPendingRuntimeClips();
     return true;
 }
 
 bool ModelAssetFbxTestAccess::LoadGltf(ModelAsset& asset, const Vector<uint8>& data, const FbxLoaderOptions& options)
 {
-    const bool publishClipReplacements = asset.m_SkeletonId != 0;
+    const bool reloadingLiveSlot = asset.m_SkeletonId != 0;
     asset.m_Format = ModelFormat::GLTF;
     if (data.size() >= 4 && std::memcmp(data.data(), "glTF", 4) == 0)
         asset.m_Format = ModelFormat::GLB;
@@ -592,7 +874,7 @@ bool ModelAssetFbxTestAccess::LoadGltf(ModelAsset& asset, const Vector<uint8>& d
     asset.m_AnimationNames.clear();
     asset.m_EmbeddedClipGuids.clear();
     const bool loaded = asset.LoadGLTF(data, options);
-    if (asset.m_SkeletonId != 0)
+    if (reloadingLiveSlot && asset.m_SkeletonId != 0)
         Engine::Renderer::SkeletonStore::Instance().SkeletonWritten(asset.m_SkeletonId);
     if (!loaded)
     {
@@ -604,7 +886,7 @@ bool ModelAssetFbxTestAccess::LoadGltf(ModelAsset& asset, const Vector<uint8>& d
     asset.CalculateCounts();
     asset.SetState(AssetState::Loaded);
     asset.PersistSubassetDeriveKeys();
-    if (publishClipReplacements)
+    if (reloadingLiveSlot)
         asset.PublishPendingRuntimeClips();
     return true;
 }
@@ -616,7 +898,7 @@ uint64 ModelAssetFbxTestAccess::ParseOptionsHash(const ModelAsset& asset)
 
 bool ModelAssetFbxTestAccess::LoadBlend(ModelAsset& asset, const Vector<uint8>& data, const FbxLoaderOptions& options)
 {
-    const bool publishClipReplacements = asset.m_SkeletonId != 0;
+    const bool reloadingLiveSlot = asset.m_SkeletonId != 0;
     asset.m_Format = ModelFormat::BLEND;
     asset.m_SourceContentHash = ComputeLodSourceHash(data.data(), data.size());
     asset.m_SubassetDeriveKeys.clear();
@@ -624,7 +906,7 @@ bool ModelAssetFbxTestAccess::LoadBlend(ModelAsset& asset, const Vector<uint8>& 
     asset.m_AnimationNames.clear();
     asset.m_EmbeddedClipGuids.clear();
     const bool loaded = asset.LoadFromBlendData(data, asset.GetPath(), options);
-    if (asset.m_SkeletonId != 0)
+    if (reloadingLiveSlot && asset.m_SkeletonId != 0)
         Engine::Renderer::SkeletonStore::Instance().SkeletonWritten(asset.m_SkeletonId);
     if (!loaded)
     {
@@ -636,7 +918,7 @@ bool ModelAssetFbxTestAccess::LoadBlend(ModelAsset& asset, const Vector<uint8>& 
     asset.CalculateCounts();
     asset.SetState(AssetState::Loaded);
     asset.PersistSubassetDeriveKeys();
-    if (publishClipReplacements)
+    if (reloadingLiveSlot)
         asset.PublishPendingRuntimeClips();
     return true;
 }
@@ -703,15 +985,20 @@ std::filesystem::path PlayerLodCacheFile(AssetManager* assetManager, const GUID&
 LodCacheStatus ReadPlayerLodCache(const FileSystem::ContentSources& content, const std::filesystem::path& file,
                                   Vector<Mesh>& meshes, std::string& error)
 {
-    std::vector<std::uint8_t> bytes;
-    switch (content.ReadFile(file, bytes, error))
+    ByteBuffer bytes;
+    FileSystem::FileFacts facts;
+    switch (content.ReadRange(file, 0, FileSystem::FileRead::kToEnd, bytes, facts, error))
     {
     case FileSystem::ContentSources::Read::Done:
-        return ReadLodCacheBytesInto(bytes, nullptr, meshes);
+        return ReadLodCacheBytesInto({bytes.Data(), bytes.Size()}, nullptr, meshes);
     case FileSystem::ContentSources::Read::Outside:
-        return ReadLodCacheInto(file, nullptr, meshes);
+    {
+        const LodCacheStatus status = ReadLodCacheInto(file, nullptr, meshes);
+        if (status != LodCacheStatus::Hit)
+            error = content.MessageFor(FileSystem::ContentSources::Read::Outside, file);
+        return status;
+    }
     case FileSystem::ContentSources::Read::Missing:
-        error.clear();
         return LodCacheStatus::Missing;
     case FileSystem::ContentSources::Read::Failed:
         break;
@@ -764,7 +1051,7 @@ void ReportShippedLodCacheUnreadOnce(const std::filesystem::path& modelPath, con
 {
     static std::mutex s_ReportedMutex;
     static FastHashSet<std::string> s_Reported;
-    const std::string cacheText = cacheFile.generic_string();
+    const std::string cacheText = PathToUtf8(cacheFile);
     {
         std::lock_guard<std::mutex> lock(s_ReportedMutex);
         if (!s_Reported.insert(cacheText).second)
@@ -772,13 +1059,13 @@ void ReportShippedLodCacheUnreadOnce(const std::filesystem::path& modelPath, con
     }
     Logger::Log::Error("ModelAsset '{}': its LOD cache '{}' in the game's content is {}{}, so the model draws without "
                        "LODs. Verify or reinstall the game's files, or export the game again (developer).",
-                       modelPath.generic_string(), cacheText, DescribeLodCacheMiss(status),
+                       PathToUtf8(modelPath), cacheText, DescribeLodCacheMiss(status),
                        readError.empty() ? std::string() : " (" + readError + ")");
 }
 
 } // namespace
 
-uint32 ModelAsset::GenerateLODs(const MeshLODConfig& config, bool generateSkinned) {
+uint32 ModelAsset::GenerateLODs(const MeshLODConfig& config) {
     m_MeshContentHashes.clear(); // the meshes change, so a registration hashes them itself
     const auto lodStart = std::chrono::steady_clock::now();
     uint32 maxLods = 1;
@@ -793,20 +1080,9 @@ uint32 ModelAsset::GenerateLODs(const MeshLODConfig& config, bool generateSkinne
         sourceTris += mesh.Indices.size() / 3;
         if (mesh.HasAuthoredLODs()) {
             // Authored-wins (amendment #2a): an artist-supplied chain owns this
-            // submesh. Skip generation and, unlike the skinned-skip below, leave
-            // its parse-supplied ExtraLODs / ExtraLODVertices / ExtraLODCoverage
-            // intact — clearing them would destroy the authored geometry.
-            maxLods = std::max(maxLods, mesh.LODCount());
-            continue;
-        }
-        if (!ShouldGenerateLODsForMesh(mesh, generateSkinned)) {
-            // Skinned mesh skipped: drop any stale LODs so a regenerate after
-            // toggling the option off leaves the mesh at LOD0-only.
-            mesh.ExtraLODs.clear();
-            mesh.ExtraLODErrors.clear();
-            mesh.ExtraLODSloppy.clear();
-            mesh.ExtraLODVertices.clear();
-            mesh.ExtraLODColor0.clear();
+            // submesh. Skip generation and leave its parse-supplied ExtraLODs /
+            // ExtraLODVertices / ExtraLODCoverage intact — clearing them would
+            // destroy the authored geometry.
             maxLods = std::max(maxLods, mesh.LODCount());
             continue;
         }
@@ -826,13 +1102,23 @@ uint32 ModelAsset::GenerateLODs(const MeshLODConfig& config, bool generateSkinne
     return maxLods;
 }
 
-uint64 ModelAsset::CookLODCache(const MeshLODConfig& config, bool generateSkinned,
+void ModelAsset::AppendExplicitLodSlots(AssetManager* assetManager) {
+    m_AuthoredSlotSourceHash =
+        ResolveExplicitLodSlots(m_Meshes, assetManager, GetPath(), GetGUID(),
+                                Engine::Renderer::SkeletonStore::Instance().Get(m_SkeletonId))
+            .SourceHash;
+}
+
+uint64 ModelAsset::CookLODCache(AssetManager* assetManager, const MeshLODConfig& config,
                                 const std::filesystem::path& outFile) {
-    GenerateLODs(config, generateSkinned);
+    // The run-time load resolves the slots before it reads the cache, and refuses a cache
+    // whose authored submeshes are not the ones it has.
+    AppendExplicitLodSlots(assetManager);
+    GenerateLODs(config);
 
     const LodCacheKey key{m_SourceContentHash,
                           FoldSlotSourceIntoConfigHash(
-                              ComputeLodConfigHash(config, generateSkinned, m_ParseOptionsHash),
+                              ComputeLodConfigHash(config, m_ParseOptionsHash),
                               m_AuthoredSlotSourceHash)};
     if (!WriteLodCache(outFile, key, ComputeGeneratedLodHash(m_Meshes), m_Meshes))
         return 0;
@@ -842,16 +1128,15 @@ uint64 ModelAsset::CookLODCache(const MeshLODConfig& config, bool generateSkinne
     return ec ? 0u : static_cast<uint64>(bytes);
 }
 
-void ModelAsset::LoadOrGenerateLODs(AssetManager* assetManager,
-                                    const MeshLODConfig& config, bool generateSkinned) {
-    // configHash folds the LOD config, generateSkinned, the meshopt/generator
-    // versions, AND the resolved parse-options hash (F1): FBX geometry depends on
+void ModelAsset::LoadOrGenerateLODs(AssetManager* assetManager, const MeshLODConfig& config) {
+    // configHash folds the LOD config, the meshopt/generator versions,
+    // AND the resolved parse-options hash (F1): FBX geometry depends on
     // loader options, so a cook keyed only on {source, LOD config} could be
     // consumed against differently-parsed geometry. Baking the options into the
     // key makes a parse-option change a clean miss.
     const LodCacheKey key{m_SourceContentHash,
                           FoldSlotSourceIntoConfigHash(
-                              ComputeLodConfigHash(config, generateSkinned, m_ParseOptionsHash),
+                              ComputeLodConfigHash(config, m_ParseOptionsHash),
                               m_AuthoredSlotSourceHash)};
 
     // A cooked file whose bytes fail validation (truncated, or parsed geometry
@@ -876,7 +1161,7 @@ void ModelAsset::LoadOrGenerateLODs(AssetManager* assetManager,
             return;
         }
         logRejection(status, *editorFile);
-        GenerateLODs(config, generateSkinned);
+        GenerateLODs(config);
         // A cancelled generation stops partway, so the chain is short by design.
         // Caching it would key a TRUNCATED chain to the full config and serve it
         // as a hit on every later load — a permanent silent LOD loss.
@@ -913,7 +1198,7 @@ void ModelAsset::LoadOrGenerateLODs(AssetManager* assetManager,
     }
 
     // A run that is not shipped generates the LODs a cooked file does not give.
-    GenerateLODs(config, generateSkinned);
+    GenerateLODs(config);
 }
 
 void ModelAsset::PostLoad() {
@@ -927,13 +1212,11 @@ void ModelAsset::PostLoad() {
     // skips the slot-authored submeshes, and BEFORE the cache key is built so the
     // slot identity is folded in. Independent of the generate policy — an artist
     // assembling a chain by hand does not need auto-generation on.
-    const LodSlotResolution slots =
-        ResolveExplicitLodSlots(m_Meshes, assetMgr, GetPath(), GetGUID());
-    m_AuthoredSlotSourceHash = slots.SourceHash;
+    AppendExplicitLodSlots(assetMgr);
 
     const ResolvedLodSettings lod = ResolveLodSettings(assetMgr, GetPath());
     if (lod.Generate)
-        LoadOrGenerateLODs(assetMgr, lod.Config, lod.GenerateSkinned);
+        LoadOrGenerateLODs(assetMgr, lod.Config);
     else
         CalculateBoundingBox(); // explicit slots also apply with generation disabled
 
@@ -979,6 +1262,7 @@ void ModelAsset::PublishHumanoidRig(AssetManager& assetManager)
         assetManager.RetireLoadedAsset(rigGuid);
         return;
     }
+    rig->HashContent();
     assetManager.RegisterLoadedAsset(rigGuid, std::move(rig));
 }
 
@@ -1041,22 +1325,6 @@ std::shared_ptr<Animation::HumanoidRig> ModelAsset::WorkOutHumanoidRig(AssetMana
     return automatic;
 }
 
-static void CopySkeletonStoreEntry(uint32 dstId, uint32 srcId)
-{
-    if (dstId == 0 || srcId == 0 || dstId == srcId)
-        return;
-    auto& store = Engine::Renderer::SkeletonStore::Instance();
-    const Animation::SkeletonData* src = store.Get(srcId);
-    if (!src)
-        return;
-    store.EnsureSizes(dstId, src->BoneCount);
-    Animation::SkeletonData* dst = store.Get(dstId);
-    if (!dst)
-        return;
-    *dst = *src;
-    store.SkeletonWritten(dstId);
-}
-
 bool ModelAsset::AdoptReloadedPayload(Asset& staged) {
     auto* other = dynamic_cast<ModelAsset*>(&staged);
     if (!other || !other->IsLoaded()) {
@@ -1074,6 +1342,7 @@ bool ModelAsset::AdoptReloadedPayload(Asset& staged) {
     std::swap(m_Format, other->m_Format);
     std::swap(m_Meshes, other->m_Meshes);
     std::swap(m_MeshContentHashes, other->m_MeshContentHashes);
+    MeshesReplaced();
     std::swap(m_Materials, other->m_Materials);
     std::swap(m_EmbeddedImages, other->m_EmbeddedImages);
     std::swap(m_Cameras, other->m_Cameras);
@@ -1101,7 +1370,11 @@ bool ModelAsset::AdoptReloadedPayload(Asset& staged) {
     if (liveSkeletonId != 0)
     {
         m_SkeletonId = liveSkeletonId;
-        CopySkeletonStoreEntry(liveSkeletonId, stagedSkeletonId);
+        auto& store = Engine::Renderer::SkeletonStore::Instance();
+        store.ReplaceSkeleton(liveSkeletonId, stagedSkeletonId);
+        // Nothing read a staged id that the store does not keep for the staged model: only that object knew it.
+        if (stagedSkeletonId != liveSkeletonId && store.ReturnUnseenSkeleton(other->GetGUID(), stagedSkeletonId))
+            other->m_SkeletonId = 0;
     }
     else
     {
@@ -1122,8 +1395,57 @@ void ModelAsset::SetExtras(std::shared_ptr<const ModelExtras> extras) {
     m_Extras = std::move(extras);
 }
 
+namespace
+{
+// The allocated bytes of one array: its capacity, not its size.
+template <typename T>
+size_t ArrayBytes(const Vector<T>& array)
+{
+    return array.capacity() * sizeof(T);
+}
+
+template <typename T>
+size_t NestedArrayBytes(const Vector<Vector<T>>& arrays)
+{
+    size_t bytes = ArrayBytes(arrays);
+    for (const Vector<T>& array : arrays)
+        bytes += ArrayBytes(array);
+    return bytes;
+}
+
+size_t MeshArrayBytes(const Mesh& mesh)
+{
+    size_t bytes = ArrayBytes(mesh.Vertices) + ArrayBytes(mesh.Indices) + NestedArrayBytes(mesh.ExtraLODs) +
+                   ArrayBytes(mesh.ExtraLODErrors) + ArrayBytes(mesh.ExtraLODSloppy) +
+                   NestedArrayBytes(mesh.ExtraLODVertices) + NestedArrayBytes(mesh.ExtraLODColor0) +
+                   ArrayBytes(mesh.ExtraLODCoverage) + ArrayBytes(mesh.Color0) + ArrayBytes(mesh.TexCoords1) +
+                   NestedArrayBytes(mesh.ExtraTexCoords) + ArrayBytes(mesh.MorphTargets) +
+                   ArrayBytes(mesh.MorphTargetDefaultWeights) + ArrayBytes(mesh.ExtraPlacements) +
+                   ArrayBytes(mesh.Joints0) + ArrayBytes(mesh.Weights0) + ArrayBytes(mesh.Joints1) +
+                   ArrayBytes(mesh.Weights1) + ArrayBytes(mesh.ExtraLODStreams);
+    for (const MorphTarget& target : mesh.MorphTargets)
+        bytes += ArrayBytes(target.VertexIndices) + ArrayBytes(target.PositionDeltas) +
+                 ArrayBytes(target.NormalDeltas) + ArrayBytes(target.TangentDeltas);
+    for (const MeshLevelStreams& level : mesh.ExtraLODStreams)
+        bytes += ArrayBytes(level.Joints0) + ArrayBytes(level.Weights0) + ArrayBytes(level.Joints1) +
+                 ArrayBytes(level.Weights1) + ArrayBytes(level.TexCoords1) + NestedArrayBytes(level.ExtraTexCoords);
+    return bytes;
+}
+} // namespace
+
+size_t ModelAsset::GetMemoryUsage() const {
+    // A clip waiting in m_PendingRuntimeClips is only in a staged reload copy, which is not resident.
+    size_t bytes = ArrayBytes(m_Meshes);
+    for (const Mesh& mesh : m_Meshes)
+        bytes += MeshArrayBytes(mesh);
+    for (const EmbeddedImage& image : m_EmbeddedImages)
+        bytes += image.Data.Size();
+    return bytes;
+}
+
 void ModelAsset::Unload() {
     m_Meshes.clear();
+    MeshesReplaced();
     m_MeshContentHashes.clear();
     m_Materials.clear();
     m_EmbeddedImages.clear();
@@ -1337,7 +1659,10 @@ void ModelAsset::CalculateBoundingBox() {
         const auto bounds = geometry.Bounds.ToAABB();
         const float minimum[3] = {bounds.min.x, bounds.min.y, bounds.min.z};
         const float maximum[3] = {bounds.max.x, bounds.max.y, bounds.max.z};
-        if (mesh.SourceNodeIndex >= 0)
+        // Only FBX writes scene nodes; their helpers carry a skinned mesh's node. glTF draws a skinned mesh where its
+        // joints put it, and its import moves the bind vertices there when one placement explains every joint.
+        const bool placedByItsNode = !mesh.IsSkinned() || !m_SceneNodes.empty();
+        if (mesh.SourceNodeIndex >= 0 && placedByItsNode)
         {
             // The mesh's box at each node that draws it, so the aggregate
             // bounding box accounts for submesh placement within the model.

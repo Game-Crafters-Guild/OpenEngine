@@ -52,7 +52,7 @@ struct ProbePC
     float columns[4];
 };
 
-// SkyRenderer::FillDefaultAtmosphere's Earth-scale shell, which is the scale the cancellation
+// SkyRenderer::FillAtmosphere's Earth-scale shell, which is the scale the cancellation
 // needs: at R = 6.36e6 the exact difference of the squares is what a contracted FMA destroys.
 constexpr double kPlanetRadius = 6360000.0;
 constexpr double kAtmosphereRadius = 6460000.0;

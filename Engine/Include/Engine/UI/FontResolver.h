@@ -85,6 +85,10 @@ class FontFamilyIndex
                                  std::string* outDebugName = nullptr,
                                  GUID* outAssetGuid = nullptr) const;
 
+    // Every face TryResolveFontAssetPath can pick for `family`, as asset ids in index order.
+    // Empty for a family with no registered face, and before the first Rebuild.
+    std::vector<GUID> FindFamilyFaces(const std::string& family) const;
+
   private:
     struct Candidate
     {

@@ -184,6 +184,37 @@ TEST(MeshGPUResidencyTest, ResetAfterDeviceRebuildDiscardsTheWholeTable)
     EXPECT_EQ(residency.WindowExhaustedCount(), 0u);
 }
 
+// A cache of IsResident answers keys on the revision, so each writer that changes the table moves it,
+// and a read or a call that changes nothing does not.
+TEST(MeshGPUResidencyTest, EveryWriterMovesTheRevisionAndAReadDoesNot)
+{
+    MeshGPUResidency residency(kTinyWindow);
+    uint64_t last = residency.Revision();
+    const auto moved = [&residency, &last] {
+        const bool changed = residency.Revision() != last;
+        last = residency.Revision();
+        return changed;
+    };
+
+    const uint64_t seq = residency.BeginUpload();
+    ASSERT_NE(seq, 0u);
+    EXPECT_TRUE(moved()) << "BeginUpload";
+    (void)residency.IsResident(seq);
+    EXPECT_FALSE(moved()) << "IsResident";
+    residency.EndUpload(seq);
+    EXPECT_TRUE(moved()) << "EndUpload";
+
+    const uint64_t cancelled = residency.BeginUpload();
+    ASSERT_TRUE(moved());
+    residency.CancelRecordsFor(cancelled);
+    EXPECT_TRUE(moved()) << "CancelRecordsFor";
+    residency.CancelRecordsFor(0u);
+    EXPECT_FALSE(moved()) << "CancelRecordsFor of the sentinel";
+
+    residency.ResetAfterDeviceRebuild();
+    EXPECT_TRUE(moved()) << "ResetAfterDeviceRebuild";
+}
+
 // The window is rounded up to a power of two so the slot index can be a mask,
 // and clamped so a degenerate request still leaves room to advance.
 TEST(MeshGPUResidencyTest, WindowIsRoundedToAPowerOfTwoAndClamped)

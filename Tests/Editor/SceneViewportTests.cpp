@@ -1,11 +1,14 @@
 // One Scene View pane: its place in the live list while it is bound, the slot ids of the children its layout
 // builds, its overlays bound to its controller, the hover actions it sends to its host, the pointer inside its
-// bounds, the end of its camera drag, the host label over it, no activation while another pane drags, and the
-// active tool's turn at a key before the camera keys.
+// bounds, the end of its camera drag, the host label over it, no activation while another pane drags, the
+// active tool's turn at a key before the camera keys, and the end of the tool's hover when the pointer goes onto a
+// control over the pane or out of the pane with no press held.
 
 #include <gtest/gtest.h>
 
+#include "Input/InputSystem.h"
 #include "Input/KeyCodes.h"
+#include "Mathematics/Vector2.h"
 #include "SceneView/SceneViewController.h"
 #include "SceneView/SceneViewTools.h"
 #include "SceneView/SceneViewport/SceneViewport.h"
@@ -18,16 +21,24 @@
 #include "UI/Controls/Widgets/SceneView/SceneViewRulerOverlay.h"
 #include "UI/Controls/Widgets/ViewportRotationGizmo.h"
 #include "UI/Internal/LayoutAccess.h"
+#include "UI/StyleProperties.h"
 #include "UI/UIEvents.h"
+#include "UI/UIManager.h"
+#include "UI/UIStyle.h"
+#include "UI/ViewOverlay/ViewOverlay.h"
+#include "UI/ViewOverlay/ViewOverlayHost.h"
 
 #include "SceneViewportLeafStubs.h"
+#include "SharedHeadlessDevice.h"
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <iterator>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace
@@ -369,6 +380,25 @@ TEST(SceneViewportTests, AMoveInsideThePaneBoundsIsInsideAndAMoveOutsideIsNot)
     EXPECT_FLOAT_EQ(pane.GetPointerLocalPosition().x, 50.0f);
 }
 
+TEST(SceneViewportTests, ADragWithAltAndThePrimaryModifierPans)
+{
+    SceneViewport pane;
+    pane.Bind(BindingTo(ZeroedController()));
+    UIEvent press;
+    press.Id = GameEngine::kEventMouseDown;
+    press.Button = GameEngine::Input::kMouseButton_Left;
+    press.Mods = GameEngine::Input::kModAlt | GameEngine::Input::kModControl;
+    press.Target = &pane;
+    pane.DispatchEvent(press);
+    EXPECT_TRUE(pane.GetCameraGesture().Panning);
+
+    UIEvent move = MouseMoveAt(60.0f, 50.0f);
+    move.Target = &pane;
+    move.Mods = press.Mods;
+    pane.DispatchEvent(move);
+    EXPECT_TRUE(pane.GetCameraGesture().Panning) << "each move reads the modifiers again";
+}
+
 TEST(SceneViewportTests, AReleaseOrACancelOfTheDragButtonEndsTheCameraDrag)
 {
     SceneViewport pane;
@@ -475,8 +505,8 @@ TEST(SceneViewportTests, TheHostDragsWhileAPaneOfThatHostDragsAndNotForAnotherHo
     EXPECT_FALSE(SceneViewport::IsHostDragging(host, nullptr));
 }
 
-/// A tool that uses one key, as the Terrain Brush uses [ and ]: it records each key it is offered and the phase
-/// of each pointer event it gets.
+/// A tool that uses one key, as the Terrain Brush uses [ and ]: it records each key it is offered, the phase
+/// of each pointer event it gets and how many times its hover ended.
 class OneKeyTool final : public GameEngine::Editor::SceneTools::ISceneTool
 {
 public:
@@ -487,6 +517,7 @@ public:
     {
         Phases.push_back(event.phase);
     }
+    void OnPointerLeft() override { ++HoverEnds; }
     bool OnKeyEvent(const GameEngine::Editor::SceneTools::SceneKeyEvent& event) override
     {
         if (event.pressed)
@@ -497,6 +528,7 @@ public:
 
     std::vector<int> Offered;
     std::vector<GameEngine::Editor::SceneTools::PointerPhase> Phases;
+    int HoverEnds = 0;
 
 private:
     int m_UsedKey = 0;
@@ -558,6 +590,255 @@ TEST(SceneViewportTests, ACancelledLeftPressReachesTheActiveToolAsARelease)
     cancel.Button = GameEngine::Input::kMouseButton_Right;
     pane.DispatchEvent(cancel);
     EXPECT_EQ(tool.Phases.size(), 1u) << "a cancelled camera press reached the tool";
+
+    controller->GetToolContext().SetActiveTool(nullptr);
+}
+
+// A pointer move that the UI manager bubbles up from `target`, a control over the pane, or from the pane itself.
+UIEvent MouseMoveOn(GameEngine::UIElement& target, float x, float y)
+{
+    UIEvent move = MouseMoveAt(x, y);
+    move.Target = &target;
+    return move;
+}
+
+constexpr float kFrameSeconds = 1.0f / 60.0f;
+constexpr float kControlledPaneWidth = 400.0f;
+constexpr float kControlledPaneHeight = 200.0f;
+constexpr float kOverlayLayerHeight = 40.0f;
+constexpr float kControlSize = 30.0f;
+// A point on the pane clear of both controls.
+const GameEngine::Mathematics::Vector2 kOnThePane{150.0f, 150.0f};
+
+GameEngine::Mathematics::Vector2 CenterOf(const GameEngine::UIElement& element)
+{
+    return {element.GetLayoutX() + 0.5f * element.GetLayoutWidth(),
+            element.GetLayoutY() + 0.5f * element.GetLayoutHeight()};
+}
+
+/// A bound pane under a real UI manager, with a control on the overlay layer that ViewOverlayHost adds (the brush
+/// bar: the layer stops each move on it) and a control on the pane (the rotation gizmo: it passes its moves on).
+/// The pointer styles copy ViewOverlayLayer.css and TerrainBrushBar.css: the layer takes no pointer input.
+struct PaneUnderControls
+{
+    explicit PaneUnderControls(GameEngine::Rendering::IDevice* device) : Ui(device) {}
+
+    void Mount(SceneViewController* controller)
+    {
+        using namespace GameEngine;
+        Ui.SetLayoutSizeOverride(static_cast<uint32_t>(kControlledPaneWidth),
+                                 static_cast<uint32_t>(kControlledPaneHeight));
+        auto root = std::make_unique<UIElement>();
+        root->Style()
+            .Set(Style::Width, StyleLength::Px(kControlledPaneWidth))
+            .Set(Style::Height, StyleLength::Px(kControlledPaneHeight));
+        auto pane = std::make_unique<SceneViewport>();
+        Pane = pane.get();
+        Pane->Style()
+            .Set(Style::Width, StyleLength::Px(kControlledPaneWidth))
+            .Set(Style::Height, StyleLength::Px(kControlledPaneHeight));
+        auto paneControl = std::make_unique<UIElement>();
+        PaneControl = paneControl.get();
+        PaneControl->Style()
+            .Set(Style::Position, PositionType::Absolute)
+            .Set(Style::PositionRight, StyleLength::Px(0.0f))
+            .Set(Style::PositionBottom, StyleLength::Px(0.0f))
+            .Set(Style::Width, StyleLength::Px(kControlSize))
+            .Set(Style::Height, StyleLength::Px(kControlSize));
+        Pane->AddChild(std::move(paneControl));
+
+        UIElement* layer = Overlays.PublishViewport(Editor::ViewOverlayView::Scene, *Pane, {});
+        layer->Style()
+            .Set(Style::Position, PositionType::Absolute)
+            .Set(Style::PositionLeft, StyleLength::Px(0.0f))
+            .Set(Style::PositionTop, StyleLength::Px(0.0f))
+            .Set(Style::Width, StyleLength::Px(kControlledPaneWidth))
+            .Set(Style::Height, StyleLength::Px(kOverlayLayerHeight))
+            .Set(Style::PointerEvents, false);
+        auto overlayControl = std::make_unique<UIElement>();
+        OverlayControl = overlayControl.get();
+        OverlayControl->Style()
+            .Set(Style::Width, StyleLength::Px(kControlSize))
+            .Set(Style::Height, StyleLength::Px(kControlSize))
+            .Set(Style::PointerEvents, true);
+        layer->AddChild(std::move(overlayControl));
+        Pane->WatchOverlayLayer(*layer);
+
+        Pane->Bind(BindingTo(controller));
+        root->AddChild(std::move(pane));
+        Ui.SetRoot(std::move(root));
+        Ui.Update(0.0f, /*interactive=*/false);
+    }
+
+    void MoveTo(const GameEngine::Mathematics::Vector2& point)
+    {
+        Ui.OnMouseMove(point.x, point.y);
+        Ui.Update(kFrameSeconds, /*interactive=*/true);
+    }
+
+    void SetLeftButton(bool down)
+    {
+        Ui.OnMouseButton(0, down);
+        Ui.Update(kFrameSeconds, /*interactive=*/true);
+    }
+
+    GameEngine::UIManager Ui;
+    // Declared after the manager, so it is destroyed first: it holds the layer weakly.
+    GameEngine::Editor::ViewOverlayHost Overlays;
+    SceneViewport* Pane = nullptr;
+    GameEngine::UIElement* OverlayControl = nullptr;
+    GameEngine::UIElement* PaneControl = nullptr;
+};
+
+// A press on either control does not reach the tool, so a move onto it ends the tool's hover, through the overlay
+// layer for the brush bar and through the pane's own move for the rotation gizmo. A move back onto the pane hovers.
+TEST(SceneViewportTests, AMoveOntoAControlOverThePaneEndsTheToolsHoverAndAMoveBackOntoThePaneHoversAgain)
+{
+    using GameEngine::Editor::SceneTools::PointerPhase;
+    GameEngine::Rendering::IDevice* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "no Vulkan device";
+    SceneViewController* controller = ZeroedController();
+    PaneUnderControls view(device);
+    view.Mount(controller);
+    OneKeyTool tool(0);
+    controller->GetToolContext().SetActiveTool(&tool);
+
+    view.MoveTo(kOnThePane);
+    ASSERT_EQ(tool.Phases, (std::vector<PointerPhase>{PointerPhase::Move}))
+        << "the test's move on the pane does not hover";
+    const std::pair<const GameEngine::UIElement*, const char*> controls[] = {
+        {view.OverlayControl, "the overlay layer's control"},
+        {view.PaneControl, "the pane's control"},
+    };
+    for (const auto& [control, name] : controls)
+    {
+        tool.Phases.clear();
+        tool.HoverEnds = 0;
+        view.MoveTo(CenterOf(*control));
+        EXPECT_EQ(tool.HoverEnds, 1) << "a move onto " << name << " did not end the tool's hover";
+        EXPECT_TRUE(tool.Phases.empty()) << "a move onto " << name << " reached the tool as a hover";
+
+        const int hoverEndsOnControl = tool.HoverEnds;
+        view.MoveTo(kOnThePane);
+        EXPECT_EQ(tool.Phases, (std::vector<PointerPhase>{PointerPhase::Move}))
+            << "a move from " << name << " back onto the pane did not hover";
+        EXPECT_EQ(tool.HoverEnds, hoverEndsOnControl)
+            << "a move from " << name << " back onto the pane ended the hover";
+    }
+
+    controller->GetToolContext().SetActiveTool(nullptr);
+}
+
+// The pane captures its press, so a press that the pointer carries onto the overlay layer's control stays the tool's
+// drag: the move and the release there reach the tool, and the layer does not end the hover. After the release, the
+// pointer rests on the control and the hover ends.
+TEST(SceneViewportTests, AHeldPressDraggedOntoAnOverlayControlStaysTheToolsDragAndItsReleaseThereEndsTheHover)
+{
+    using GameEngine::Editor::SceneTools::PointerPhase;
+    GameEngine::Rendering::IDevice* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "no Vulkan device";
+    SceneViewController* controller = ZeroedController();
+    PaneUnderControls view(device);
+    view.Mount(controller);
+    OneKeyTool tool(0);
+    controller->GetToolContext().SetActiveTool(&tool);
+
+    view.MoveTo(kOnThePane);
+    view.SetLeftButton(true);
+    ASSERT_EQ(std::count(tool.Phases.begin(), tool.Phases.end(), PointerPhase::Down), 1)
+        << "the test's press on the pane does not reach the tool";
+    // Each interactive frame sends the captured pane a move, so the press's own frame can add one: count from here.
+    const auto phasesSince = [&tool](std::size_t start) {
+        return std::vector<PointerPhase>(tool.Phases.begin() + static_cast<std::ptrdiff_t>(start), tool.Phases.end());
+    };
+    const std::size_t beforeDrag = tool.Phases.size();
+    view.MoveTo(CenterOf(*view.OverlayControl));
+    EXPECT_EQ(phasesSince(beforeDrag), (std::vector<PointerPhase>{PointerPhase::Move}))
+        << "a held press dragged onto the overlay layer's control did not reach the tool as its drag";
+    EXPECT_EQ(tool.HoverEnds, 0) << "a held press dragged onto the overlay layer's control ended the tool's hover";
+
+    const std::size_t beforeRelease = tool.Phases.size();
+    view.SetLeftButton(false);
+    EXPECT_EQ(phasesSince(beforeRelease), (std::vector<PointerPhase>{PointerPhase::Up}))
+        << "the release on the overlay layer's control did not reach the tool";
+    EXPECT_EQ(tool.HoverEnds, 1) << "the pointer rests on the overlay layer's control after the release and the "
+                                    "tool's hover stays";
+
+    controller->GetToolContext().SetActiveTool(nullptr);
+}
+
+// A quad view publishes a pane's overlay layer again each time the pane becomes active. A second watch of the same
+// layer adds no handler, so a move onto the layer's control ends the tool's hover once.
+TEST(SceneViewportTests, ASecondWatchOfTheSameOverlayLayerEndsTheToolsHoverOnceOnAMoveOntoItsControl)
+{
+    GameEngine::Rendering::IDevice* device = SharedHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "no Vulkan device";
+    SceneViewController* controller = ZeroedController();
+    PaneUnderControls view(device);
+    view.Mount(controller);
+    view.Pane->WatchOverlayLayer(*view.OverlayControl->GetParent());
+    OneKeyTool tool(0);
+    controller->GetToolContext().SetActiveTool(&tool);
+
+    view.MoveTo(kOnThePane);
+    tool.HoverEnds = 0;
+    view.MoveTo(CenterOf(*view.OverlayControl));
+    EXPECT_EQ(tool.HoverEnds, 1) << "a second watch of the same overlay layer added a handler";
+
+    controller->GetToolContext().SetActiveTool(nullptr);
+}
+
+TEST(SceneViewportTests, ThePointerLeavingThePaneEndsTheToolsHover)
+{
+    SceneViewController* controller = ZeroedController();
+    SceneViewport pane;
+    pane.Bind(BindingTo(controller));
+    OneKeyTool tool(0);
+    controller->GetToolContext().SetActiveTool(&tool);
+
+    UIEvent leave;
+    leave.Id = GameEngine::kEventMouseLeave;
+    pane.DispatchEvent(leave);
+    EXPECT_EQ(tool.HoverEnds, 1) << "the pointer left the pane and the tool's hover stays";
+
+    controller->GetToolContext().SetActiveTool(nullptr);
+}
+
+// A held press that leaves the pane keeps the tool's pointer: a leave of the pane does not end the hover, and the
+// captured move outside the pane and the release reach the tool.
+TEST(SceneViewportTests, AHeldPressDraggedOutOfThePaneStaysTheToolsDrag)
+{
+    using GameEngine::Editor::SceneTools::PointerPhase;
+    SceneViewController* controller = ZeroedController();
+    SceneViewport pane;
+    GameEngine::UILayoutAccess::SetLastLayoutRect(pane, 0.0f, 0.0f, 200.0f, 100.0f);
+    pane.Bind(BindingTo(controller));
+    OneKeyTool tool(0);
+    controller->GetToolContext().SetActiveTool(&tool);
+
+    UIEvent press;
+    press.Id = GameEngine::kEventMouseDown;
+    press.Button = GameEngine::Input::kMouseButton_Left;
+    press.X = 60.0f;
+    press.Y = 50.0f;
+    press.Target = &pane;
+    pane.DispatchEvent(press);
+    UIEvent outside = MouseMoveOn(pane, 60.0f, 150.0f);
+    pane.DispatchEvent(outside);
+    UIEvent leave;
+    leave.Id = GameEngine::kEventMouseLeave;
+    pane.DispatchEvent(leave);
+    UIEvent release;
+    release.Id = GameEngine::kEventMouseUp;
+    release.Button = GameEngine::Input::kMouseButton_Left;
+    pane.DispatchEvent(release);
+
+    EXPECT_EQ(tool.Phases, (std::vector<PointerPhase>{PointerPhase::Down, PointerPhase::Move, PointerPhase::Up}))
+        << "a held press dragged out of the pane did not reach the tool as its drag";
+    EXPECT_EQ(tool.HoverEnds, 0) << "a held press ended the tool's hover";
 
     controller->GetToolContext().SetActiveTool(nullptr);
 }

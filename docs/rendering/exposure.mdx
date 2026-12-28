@@ -7,9 +7,20 @@ Lights in this engine use physical units: the sun is about 100,000 lux, a lamp a
 
 ## What the sun's lux means
 
-A directional light's illuminance is what it delivers on the ground when it is straight overhead: a light at 100,000 lux puts 100,000 lux on a surface facing it with the sun straight overhead. While the sky drives the light (the default), the light's color carries the extra air a lower sun shines through, so it turns warmer and dimmer as the sun sinks. Leave the intensity at its overhead value. A directional light that no sky drives keeps the color you give it. The physical sky lights its atmosphere from that same number. It lifts the value to what arrives above the atmosphere and scatters it from there, so the sun drawn in the sky delivers exactly the light's lux overhead, and the sky's own light adds to it. With the default atmosphere, a 100,000 lux sun at 60 degrees gives about 84,000 lux of direct light and 13,000 lux of skylight on the ground.
+A directional light's illuminance is what it delivers on the ground when it is straight overhead on a **Crisp day**: a light at 100,000 lux puts 100,000 lux on a surface facing it with the sun straight overhead under the default **Crisp day** atmosphere. While the sky drives the light (the default), the light's color carries the extra air a lower sun or hazier preset shines through, so it turns warmer and dimmer as the sun sinks or haze increases. Leave the intensity at its overhead Crisp day value. A directional light that no sky drives keeps the color you give it. The physical sky lights its atmosphere from that same number. It lifts the value to what arrives above a Crisp day atmosphere and scatters it from there, so the sun drawn in the sky delivers the light's lux overhead on a Crisp day, and the sky's own light adds to it. With the default atmosphere, a 100,000 lux sun at 60 degrees gives about 84,000 lux of direct light and 13,000 lux of skylight on the ground.
 
-The default atmosphere is a crisp clear day: a deep blue zenith over a light haze that pales the sky toward the horizon and fills shadows with skylight. The ground below the horizon reflects light back into the sky too, by the sky's **Ground albedo ramp**. The atmosphere has no other settings yet, so **Compensation** is the way to brighten or darken it. A camera on **Manual** or **Physical** exposure keeps its number when the sky changes, and the **Lights** meter counts the skylight it measures: a scene exposed by hand against an earlier, brighter sky reads darker without notice. To re-meter it, switch the camera to **Auto**, note the metered EV it settles on, and type that number back into **Manual EV100**.
+The default atmosphere is **Crisp day**: a deep blue zenith over a light haze that pales the sky toward the horizon and fills shadows with skylight. The ground below the horizon reflects light back into the sky too, by the sky's **Ground albedo ramp**.
+
+You can adjust how clear or hazy the sky is in the **Sky Environment** component's **Physical** section under **Atmosphere**. Choose one of four presets from **Preset**, or drag **Optical depth** (`0.005` is clean mountain air, `1.0` is dense haze) to switch **Preset** to **Custom**. More haze makes the sky paler and brighter, fills the shadows, and makes the sun dimmer and redder. Authored sun lux, whether typed on the directional light or set in a **Custom illuminance curve**, is calibrated for a **Crisp day**, so hazier presets dim the direct sun below its authored lux. The presets change the sky and the light, not how far you can see across geometry. Distance haze over terrain and objects comes from the Height Fog Effect. The table below lists the zenith luminance and blue-to-red radiance ratio for each preset at 40 degrees north on the March equinox under a 100,000 lux sun (10:00 and 12:00 local solar time):
+
+| Preset | Optical depth (550 nm) | Zenith at 10:00 (nits) | Blue-to-red at 10:00 | Zenith at 12:00 (nits) | Blue-to-red at 12:00 | Look |
+|---|---|---|---|---|---|---|
+| **Pristine** | `0.0053` | 1,462 | `4.97:1` | 1,662 | `4.84:1` | High-altitude clean air with minimal haze and a deep blue zenith. |
+| **Crisp day** (default) | `0.06` | 2,095 | `3.55:1` | 2,575 | `3.32:1` | Clear day with a deep blue zenith and light horizon haze. |
+| **Typical day** | `0.15` | 3,017 | `2.48:1` | 3,906 | `2.30:1` | Global mean daytime air with noticeable horizon brightening and softer sky color. |
+| **Hazy** | `0.30` | 4,225 | `1.80:1` | 5,660 | `1.68:1` | Continental haze with a pale bright sky and strong sunset reddening. |
+
+In a scene file, the preset is stored by name as `SkyEnvironment.AerosolPreset = Pristine`, `CrispDay`, `TypicalDay`, `Hazy`, or `Custom`. When set to `Custom`, `SkyEnvironment.AerosolOpticalDepth` stores the authored optical depth. Under **Auto** exposure (the default), the camera adapts so the ground does not get darker under a hazier preset. Instead, you see a paler, warmer sky and softer, weaker shadows. A camera on **Manual** or **Physical** exposure keeps its number when the atmosphere changes, and the **Lights** meter counts the skylight it measures. To re-meter a manual camera after changing the atmosphere, switch the camera to **Auto**, note the metered EV it settles on, and type that number back into **Manual EV100**.
 
 ## Exposure modes
 
@@ -47,7 +58,7 @@ The reading changes only when a directional light or the sky changes (time of da
 
 A meter alone exposes every scene to middle gray, so a moonlit night would come out like a dull day. Auto exposure keeps a night dark with the **Compensation Curve**: the stops added to the exposure at each scene brightness the meter reads. Its horizontal axis is the metered EV100, dark on the left and bright on the right. Its vertical axis is the compensation in stops; a negative value darkens the picture.
 
-The default curve leaves day, dusk and lamp-lit interiors as metered and darkens a moonlit night. The readings below are the Picture meter's on the Basic 3D template (equinox, latitude 40, a full moon):
+The default curve leaves day, dusk and lamp-lit interiors as metered and darkens a moonlit night. The readings below are the Picture meter's on the Basic 3D template under a clear sky with **IBL intensity** 1 (equinox, latitude 40, a full moon):
 
 | Scene | Picture meter reads | Curve | What you see |
 |---|---|---|---|
@@ -107,6 +118,8 @@ What lands at middle gray is the average of the world in view (the middle 80 % o
 | **Auto Speed Up** | 1 | How fast the picture brightens when the scene gets darker (stops per second, roughly). |
 | **Auto Speed Down** | 3 | How fast the picture darkens when the scene gets brighter. |
 | **Compensation Curve** | 0 from EV100 0.5 up, -2.5 from -4.25 down | Stops added at each metered scene EV100. With the Lights meter, the inspector's graph marks the light on the scene now. See [How a night stays dark](#how-a-night-stays-dark). |
+
+The adaptation starts at the first frame that the player sees with every draw ready. When a scene is revealed, or a camera shows its first complete frame, its exposure is set to that frame's reading at once. If a draw keeps waiting (for example, its shader does not compile), the adaptation starts after 1 second of shown frames. From then on, **Auto Speed Up** and **Auto Speed Down** carry it.
 
 In a scene file the meter is written by name: `Camera.autoExposureMeter = picture` or `lights`. The curve is one line of keys separated by `;`, each `EV100,stops,in tangent,out tangent,interpolation,tangent mode`, where interpolation 0 is Linear, 1 Smooth and 2 Step, and tangent mode 0 is Auto and 1 Flat. The default is `Camera.autoExposureCompensationCurve = -4.25,-2.5,0,0,1,1;0.5,0,0,0,1,1`.
 

@@ -41,7 +41,11 @@ const char* kOptionIconStylesheet = "Assets/UI/theme/dropdown-option-icons.css";
 // Every "dropdown-icon--..." spelled in the given text, whatever it spells it for.
 std::set<std::string> IconClassesIn(const std::string& text)
 {
-    static const std::regex pattern(R"(dropdown-icon--[a-z0-9-]+)");
+    constexpr char prefix[] = "dropdown-icon--";
+    if (text.find(prefix) == std::string::npos)
+        return {};
+
+    static const std::regex pattern(std::string(prefix) + "[a-z0-9-]+");
     std::set<std::string> found;
     for (auto it = std::sregex_iterator(text.begin(), text.end(), pattern);
          it != std::sregex_iterator(); ++it)

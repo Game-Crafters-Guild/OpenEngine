@@ -13,9 +13,14 @@
 #include "ECS/ECS.h"
 #include "EditorChangeNotifications.h"
 #include "InspectorRegistry.h"
+#include "Inspectors/EditWindows/EntityEditWindows.h"
 #include "Inspectors/InspectorEntityActivity.h"
+#include "Inspectors/SavedComponentSettings/FirstShownValues.h"
+#include "Inspectors/SavedComponentSettings/SavedComponentSettings.h"
+#include "Panels/Inspector/InspectorComponentSignature.h"
+#include "Panels/Inspector/InspectorFrameChecks.h"
+#include "Panels/Inspector/InspectorSearchFilter.h"
 #include "Types/Types.h"
-#include "VersionControl/SceneDiff/SceneDiff.h"
 
 #include "UI/Controls/DockPanel.h"
 #include "Audio/AudioHandles.h"
@@ -49,10 +54,11 @@ class SmartFolderManager;
 class SmartFolderInspector;
 class SearchDialog;
 class ComponentPresetSearchProvider;
-class ConfirmActionModal;
 
 namespace ECS { class World; struct EntityHandle; }
 namespace Editor { class InspectorVcsController; class UndoRedoService; class EditorChangeNotifications; }
+namespace Editor { class SceneDocumentManager; }
+namespace Editor { class FollowedAssetPath; }
 
 struct InspectorSelectionHistoryEntry {
     enum class Kind { Empty, Entity, Entities, Assets, Script, SmartFolder };
@@ -67,18 +73,6 @@ struct InspectorSelectionHistoryEntry {
     SmartFolderManager* SmartFolderMgr = nullptr;
 
     bool Equals(const InspectorSelectionHistoryEntry& o) const;
-};
-
-struct MaterialSlotOrderKey {
-    ECS::EntityHandle Entity{};
-    GUID ModelGuid{};
-    bool operator==(const MaterialSlotOrderKey& o) const
-    {
-        return Entity == o.Entity && ModelGuid == o.ModelGuid;
-    }
-};
-struct MaterialSlotOrderKeyHash {
-    std::size_t operator()(const MaterialSlotOrderKey& k) const;
 };
 
 class InspectorPanel : public DockPanel {
@@ -111,10 +105,6 @@ public:
     // coalesced into one deferred rebuild.
     void RequestRefreshForInspectorModule(std::string_view moduleId);
 
-    // Supplies the active saved scene's VCS diff for in-place entity/property
-    // decoration. The callback is evaluated when entity Inspector UI is built.
-    void SetSceneDiffProvider(std::function<std::vector<Editor::SceneObjectDiff>()> provider);
-
     // Re-applies only the scene-diff markers. Cheaper than RefreshCurrentTarget
     // and, unlike it, keeps focus, scroll and in-progress edits intact.
     void RefreshSceneDiffDecorations();
@@ -132,11 +122,15 @@ public:
     // GraphPanel deselected it or swapped graphs, so the rows would edit a
     // node the canvas no longer has. Any other content stays untouched.
     void ClearGraphNodeIfShown();
+    bool ShowsGraphNode() const { return m_ShowingGraphNode; }
 
     // Custom tool inspection API
     void ShowCustomInspector(const std::string& title,
                              const std::string& iconClass,
                              std::function<void(UIElement*)> buildContent);
+    // Shows "Nothing selected" in place of what ShowCustomInspector built, also while the Inspector is locked. Any other
+    // content stays.
+    void ClearCustomInspectorIfShown();
 
     bool IsLocked() const { return m_Locked; }
     void SetLocked(bool locked);
@@ -202,6 +196,11 @@ public:
     void SetChangeNotifications(Editor::EditorChangeNotifications* notifications) { m_ChangeNotifications = notifications; }
     void SetGetSelectedAssetPaths(std::function<std::vector<std::filesystem::path>()> cb) { m_GetSelectedAssetPaths = std::move(cb); }
     void SetOpenColorPickerWindow(OpenColorPickerWindowFn fn) { m_OpenColorPickerWindow = std::move(fn); }
+    // The document of the open scene, or null.
+    void SetGetSceneDocument(std::function<const Editor::SceneDocumentManager*()> cb)
+    {
+        m_GetSceneDocument = std::move(cb);
+    }
     void SetOnGraphNodeParameterChanged(std::function<void(const std::string& nodeId,
                                                            const std::string& key,
                                                            const std::string& value,
@@ -264,7 +263,7 @@ private:
     friend class Editor::InspectorVcsController;
     void ClearContent();
     // Snapshots the inspected entity's sorted, inspector-visible component signature into
-    // m_LastComponentSignature. Hidden components (ECS::Disabled, Name, WorldTransform, …)
+    // m_ComponentSignature. Hidden components (ECS::Disabled, Name, WorldTransform, …)
     // are excluded: they render no section, so their add/remove must not trip a rebuild —
     // the entity enable toggle and the lazy Name-add on first rename keystroke both depend
     // on that.
@@ -274,10 +273,8 @@ private:
     // header says so (m_EntityActivity). Keyed on the entity's own state and its derived state
     // together, so a switch that leaves one of them unchanged still redraws.
     void SyncEntityActivityPresentation();
-    // Rebuild only the named component's section body in place (header, collapse state,
-    // and every other section keep their widgets). Used for ChangeKind::InspectorRebuild,
-    // whose contract is "scene data unchanged, this component's rows changed shape".
-    // Returns false when no such section exists; the caller falls back to a full rebuild.
+    // Rebuilds the body of one component's section in place, for ChangeKind::InspectorRebuild and
+    // RequestSectionRefresh. False when the section cannot be rebuilt alone; the caller then rebuilds them all.
     bool RebuildComponentSection(ECS::ComponentTypeId typeId);
     // Shows the component's current on/off state on its section's dot, with no rebuild and no notify. A commit that
     // another part of the editor makes for the shown entity reaches the section only through this.
@@ -288,11 +285,14 @@ private:
     // Populate a section's body for the inspected entity by dispatching to the registered
     // inspector fn or the reflection-driven default inspector.
     void BuildComponentSectionBody(InspectorSection* section, ECS::ComponentTypeId typeId);
+    // Shows the same asset again, with what it holds now, also in a locked panel: the lock keeps the target.
     void RefreshCurrentAssetInspector();
     // Rebuilds the inspected entity's sections at the next posted action, once however
     // often it is asked. A section's refresh callback asks for it while the panel runs
     // the callbacks the rebuild destroys, so the rebuild never runs inside that call.
     void RequestEntityRefresh();
+    // The same for one component's section, through RebuildComponentSection.
+    void RequestSectionRefresh(ECS::ComponentTypeId typeId);
     // Asks for RequestEntityRefresh once no text field of the panel has the focus, so the rebuild
     // never ends an edit.
     void RequestEntityRefreshAfterTextEdit();
@@ -325,41 +325,32 @@ private:
     void CancelScriptVariableDrag(UIEvent& e, const std::string& varName, TextField* field, UIElement* label);
     void WireSoloHandlersForSections();
     void ExecuteRemoveComponent(ECS::ComponentTypeId typeId);
-    void EnsurePostProcessVolumeRemoveModal();
-    void CaptureLoadedComponentValues(ECS::World* world,
-                                      ECS::EntityHandle entity,
-                                      const std::vector<ECS::ComponentTypeId>& componentTypeIds);
-    bool TryGetLoadedComponentValues(ECS::World* world,
-                                     ECS::EntityHandle entity,
-                                     ECS::ComponentTypeId componentTypeId,
-                                     std::vector<uint8_t>& outBytes) const;
+    void AskBeforeRemovingPostProcessVolume(ECS::ComponentTypeId typeId);
+    void CloseAddComponentDialog();
     void ToggleComponentSectionSelection(ECS::ComponentTypeId typeId);
     void SelectComponentSectionRange(ECS::ComponentTypeId typeId);
     void SelectSingleComponentSection(ECS::ComponentTypeId typeId);
     void RefreshComponentSectionSelectionVisuals();
     std::vector<ECS::ComponentTypeId> GetContextCopySelection() const;
-    void EnsureComponentSettingsStorageLoaded();
-    void SaveComponentSettingsToProject();
+    // These commands work on the component whose header menu is open.
+    void SaveCurrentSettings();
+    void RestoreSavedSettings(const Editor::ComponentSettings& settings);
+    void ResetContextComponentValues();
+    void PasteComponents();
 
     /// Reuses the InspectorSection header drag pipeline (ghost, drop indicator, DOM reorder).
     void BindSectionHeaderDragReorder(InspectorSection* section,
                                       UIElement* reorderRoot,
-                                      bool restrictToMaterialSlotSections,
                                       std::function<void(UIElement* reorderedRoot)> onPersistOrder);
     /// Rebuilds m_ComponentOrder from the section DOM (top-level sections plus
     /// effects nested under the Post Process Volume section) and syncs the
     /// reorderable LDR post-FX StackOrder values to the visual order.
     void PersistComponentOrderFromSections();
-    void WireMaterialSlotSectionDrag(InspectorSection* slotSection,
-                                     UIElement* slotsContainer,
-                                     uint32_t modelSlotIndex,
-                                     const GUID& modelGuid,
-                                     ECS::EntityHandle entityForOrder);
     
     // Search functionality
     void ApplySearchFilter(const std::string& searchText);
-    void ClearSearchHighlights();
-    std::string m_SearchFieldScope{"all"};
+    // Gives rows that were built in place the active search and the version-control markers with their column.
+    void OnRowsChanged();
 
     // Inspector selection history — every state change (entity, asset, script, smart folder, empty)
     // is recorded; back/forward navigate through all of them.
@@ -376,6 +367,7 @@ private:
                               const std::string& iconClass = {},
                               std::function<void(const std::string&)> onTitleChanging = {},
                               std::function<void(const std::string&)> onTitleChanged = {});
+    void BuildNothingSelected();
 
     /// Apply an asset-specific background (thumbnail if available) to the header icon host
     /// created by BuildSimpleTopHeader. Caller passes the pointer returned via m_HeaderIconHost.
@@ -392,12 +384,12 @@ private:
     UIElement* m_BottomRoot = nullptr;  // fixed bottom area (outside scroll viewport)
     SearchDialog* m_AddComponentDialog = nullptr; // non-owning; lives in root overlay
     std::shared_ptr<ComponentPresetSearchProvider> m_AddComponentProvider;
-    ConfirmActionModal* m_RemovePostProcessConfirmModal = nullptr; // non-owning; child of UI root/panel
-    ECS::ComponentTypeId m_PendingRemoveComponentTypeId{};
+    Editor::EntityEditWindows m_EditWindows; // after the dialog and its provider: its end closes the dialog
     UIElement* m_SearchBar = nullptr; // owned by UI tree
     TextField* m_SearchField = nullptr; // owned by UI tree
     ECS::World* m_World = nullptr;
     ECS::EntityHandle m_Entity{};
+    ECS::EntityHandleRun m_ShownHandleRun; // the run that m_Entity was shown in; in another run it can be another entity
     std::vector<ECS::EntityHandle> m_Entities; // all selected entities (multi-edit)
     // Shows the selected asset once its pending load has landed; drops the load when the
     // inspector has moved on to something else.
@@ -431,18 +423,18 @@ private:
     // Each returns whether it handled the reload; empty, or one answering false,
     // means the panel rebuilds instead. Cleared with the tree they point into.
     std::vector<std::function<bool()>> m_AssetReloadedCallbacks;
-    // What the current asset inspector checks each frame (InspectorContext::FrameRefreshCallbacks). Cleared
-    // with the tree they point into.
-    std::vector<std::function<void()>> m_AssetFrameRefreshCallbacks;
-    // Moves each time the asset's frame checks are cleared, so a frame stops running the checks of a gone tree.
-    uint64 m_AssetFrameRefreshGeneration = 0;
+    // What the current asset inspector checks each frame. Cleared with the tree they point into.
+    Editor::InspectorFrameChecks m_AssetFrameChecks;
     std::vector<std::filesystem::path> m_LastSelectedAssetPaths;
+    // The same files, followed through renames and moves: a refresh shows them where they are then.
+    std::vector<Editor::FollowedAssetPath> m_ShownAssets;
     std::function<std::vector<std::filesystem::path>()> m_GetSelectedAssetPaths;
     std::unique_ptr<Editor::InspectorVcsController> m_VcsController;
 
     Editor::UndoRedoService* m_Undo = nullptr;
     Editor::EditorChangeNotifications* m_ChangeNotifications = nullptr;
     OpenColorPickerWindowFn m_OpenColorPickerWindow;
+    std::function<const Editor::SceneDocumentManager*()> m_GetSceneDocument;
     std::function<void(const std::string& nodeId, const std::string& key, const std::string& value, bool commitUndo)> m_OnGraphNodeParameterChanged;
     std::function<void(const std::string& variableName, const std::string& value, bool commitUndo)> m_OnGraphVariableValueChanged;
     std::function<void(const std::string& linkId, const GraphTransitionDesc& desc, bool commitUndo)> m_OnGraphTransitionChanged;
@@ -468,7 +460,7 @@ private:
     Editor::EditorChangeNotifications::SubscriptionToken m_ComponentSub{};
     Editor::EditorChangeNotifications::SubscriptionToken m_StructureSub{};
     // Inspector-visible signature only (see RefreshTrackedComponentSignature).
-    std::vector<ECS::ComponentTypeId> m_LastComponentSignature;
+    Editor::InspectorComponentSignature m_ComponentSignature;
 
     // Raw pointer to the entity enable/disable toggle (owned by UI tree).
     Toggle* m_EntityToggle = nullptr;
@@ -499,6 +491,8 @@ private:
     bool m_PendingShowKeepMultiSelection = true;
     bool m_ModuleInspectorRefreshPending = false;
     bool m_EntityRefreshPosted = false;
+    // The sections that RequestSectionRefresh waits to rebuild. ShowEntity empties it: it builds them all.
+    std::vector<ECS::ComponentTypeId> m_SectionsToRefresh;
     bool m_SectionDotsRefreshPosted = false;
     bool m_EntityRefreshAfterTextEdit = false;
     // The entity header and its name field of a single selection, for the in-place name mark and a
@@ -542,10 +536,7 @@ private:
     // Smart folder inspector widget (owned by UI tree when added)
     SmartFolderInspector* m_SmartFolderInspector = nullptr;
     
-    // Search state
-    std::string m_CurrentSearchText;
-    std::vector<UIElement*> m_SearchHighlightedElements;
-    std::vector<UIElement*> m_SearchFilteredElements;
+    Editor::InspectorSearchFilter m_SearchFilter;
 
     // Audio asset preview: stop when inspector focus is lost (selection changes).
     Audio::AudioEmitterHandle m_AudioPreviewHandle{};
@@ -587,22 +578,14 @@ private:
     std::vector<ECS::ComponentTypeId> m_ComponentSectionOrder;
     ECS::ComponentTypeId m_ComponentSelectionAnchor{};
 
-    struct SavedComponentSettings
-    {
-        std::string Name;
-        std::vector<uint8_t> Bytes;
-    };
-    std::unordered_map<ECS::ComponentTypeId, std::vector<SavedComponentSettings>> m_SavedComponentSettingsByType;
+    Editor::SavedComponentSettings m_SavedComponentSettings;
     // Maps dynamic context menu command offsets to saved setting slot indices.
     std::vector<size_t> m_ContextSavedSettingsMenuIndices;
     // The override entries of the open component header menu, by command offset.
     std::vector<OverrideMenuEntry> m_ContextOverrideMenuEntries;
-    bool m_ComponentSettingsLoaded = false;
-    std::filesystem::path m_ComponentSettingsWorkspaceRoot;
 
-    // Baseline captured the first time a loaded scene component is inspected.
-    // Context-menu Reset restores this imported/loaded state instead of the
-    // component type's generic constructor defaults.
+    Editor::FirstShownValues m_FirstShownValues;
+
     struct EntityComponentStateKey
     {
         uint64_t WorldId = 0;
@@ -625,24 +608,21 @@ private:
             return hash;
         }
     };
-    std::unordered_map<EntityComponentStateKey,
-                       std::vector<uint8_t>,
-                       EntityComponentStateKeyHash> m_LoadedComponentValues;
 
     // Persisted section collapse states across inspector rebuilds without leaking
     // one entity's section choices into another entity that shares the component.
     std::unordered_map<EntityComponentStateKey, bool, EntityComponentStateKeyHash> m_SectionCollapseStates;
 
-    std::unordered_map<InspectorSection*, uint32_t> m_MaterialSlotSectionIndices;
-    std::unordered_map<MaterialSlotOrderKey, std::vector<uint32_t>, MaterialSlotOrderKeyHash> m_MeshRendererMaterialSlotDisplayOrder;
 
     // Lock: keeps the current inspected object when selection changes elsewhere.
     bool m_Locked = false;
     UIElement* m_LockButton = nullptr;
 
     // True while the content is a graph node (set by ShowGraphNode, dropped by
-    // every ClearContent) — the gate for ClearGraphNodeIfShown.
+    // every ClearContent) — ShowsGraphNode.
     bool m_ShowingGraphNode = false;
+    // The same for the content of ShowCustomInspector and ClearCustomInspectorIfShown.
+    bool m_ShowingCustomInspector = false;
 
     // Id used by the dockspace for tab:<id>. Set by EditorApplication after RegisterPanel.
     std::string m_DockTabPanelId;

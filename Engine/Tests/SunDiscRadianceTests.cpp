@@ -75,8 +75,7 @@ constexpr float kSunAngularRadius = 0.004651f;
 // Above-atmosphere irradiance of a 100 klx sun on the engine's unitless scale, as the sky uploads it:
 // 100000 / 203 (LightPhotometry.h) times the sky's ground-to-top-of-atmosphere lift.
 const float kShippedSunIrradiance =
-    100000.0f / Components::kReferenceWhiteNits *
-    Rendering::SkySourceIlluminanceScale(Rendering::ScatteringAtmosphere());
+    100000.0f / Components::kReferenceWhiteNits * Rendering::SkySourceIlluminanceScale();
 // The profile is exactly zero past the outside of the limb, at (1 + GE_SUN_DISC_LIMB_FRACTION)
 // R = 1.25 R, so a 2 R sweep captures all of it and leaves margin to see that it stays zero.
 // Sweeping further buys nothing and costs limb resolution: at 2 R the samples below resolve

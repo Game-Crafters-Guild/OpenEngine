@@ -1,12 +1,15 @@
 #include "Rendering/ShaderGraph/SgGraphFileIO.h"
 
-#include "Rendering/Core/HotReloadIntegration.h"
+#include "FileSystem/Content/ContentSources.h"
+#include "FileSystem/FileSystem.h"
+#include "FileSystem/SharedFileRead.h"
+
+#include "Rendering/Materials/Shader/ShaderCompileService.h"
 #include "Rendering/ShaderGraph/SgGraphCompiler.h"
 #include "Rendering/ShaderGraph/SgNodeReflector.h"
 #include "Rendering/ShaderGraph/SgPseudoNodes.h"
 #include "Rendering/ShaderGraph/SgTagParser.h"
 
-#include <fstream>
 #include <mutex>
 
 #if defined(__APPLE__)
@@ -72,39 +75,33 @@ std::string SerializeGraphFileText(const SgGraphDocument& doc, const std::string
     return serialized;
 }
 
-bool WriteGraphFileTextIfChanged(const std::filesystem::path& path, const std::string& text)
+bool WriteGraphFileTextIfChanged(const std::filesystem::path& path, const std::string& text, std::string* reason)
 {
     try
     {
-        // Text-mode read matches the text-mode write below (CRLF-normalized on
-        // Windows), so an unchanged file compares equal on every platform.
-        std::ifstream in(path);
-        if (in)
-        {
-            const std::string existing((std::istreambuf_iterator<char>(in)),
-                                       std::istreambuf_iterator<char>());
-            if (existing == text)
-                return true;
-        }
-
-        {
-            std::ofstream out(path);
-            out << text;
-        }
+        String existing;
+        if (ReadFileTextShared(path, existing) && existing == text)
+            return true;
+        // A new file takes the place of the old one, so a write that fails keeps the old surface whole.
+        if (!FileSystem::ReplaceFileContents(path, text, reason))
+            return false;
         // Generated surfaces live under the shader cache root, which no file watcher
         // reports, so the writer announces its own edit to the compile path's source cache.
         Rendering::NotifyShaderSourcesChanged();
         return true;
     }
-    catch (...)
+    catch (const std::exception& error)
     {
+        if (reason)
+            *reason = error.what();
         return false;
     }
 }
 
-bool SaveGraphFile(const std::filesystem::path& path, const SgGraphDocument& doc, const std::string& body)
+bool SaveGraphFile(const std::filesystem::path& path, const SgGraphDocument& doc, const std::string& body,
+                   std::string* reason)
 {
-    return WriteGraphFileTextIfChanged(path, SerializeGraphFileText(doc, body));
+    return WriteGraphFileTextIfChanged(path, SerializeGraphFileText(doc, body), reason);
 }
 
 bool SaveCompiledGraphFile(const std::filesystem::path& path, const SgGraphDocument& doc,
@@ -135,6 +132,10 @@ std::filesystem::path GetExecutableDirectoryForGraphNodes()
     if (len == 0 || len >= MAX_PATH)
         return {};
     return std::filesystem::path(buffer).parent_path();
+#elif defined(__linux__)
+    std::error_code ec;
+    const std::filesystem::path exePath = std::filesystem::read_symlink("/proc/self/exe", ec);
+    return ec ? std::filesystem::path{} : exePath.parent_path();
 #else
     return {};
 #endif
@@ -184,8 +185,8 @@ std::filesystem::path GetEngineGraphNodesRoot()
 
     const std::filesystem::path nodesRoot =
         (InstallAssetsRootForGraphNodes(exeDir) / "Shaders" / "Graph" / "Nodes").lexically_normal();
-    std::error_code ec;
-    return std::filesystem::exists(nodesRoot, ec) ? nodesRoot : std::filesystem::path{};
+    // A packed node tree is found in the game's mounted content; a folder outside it is asked on disk.
+    return FileSystem::ContentOrDiskHasFolder(nodesRoot) ? nodesRoot : std::filesystem::path{};
 }
 
 std::filesystem::path GetDefaultNodeLibraryCachePath(const std::filesystem::path& projectRoot)

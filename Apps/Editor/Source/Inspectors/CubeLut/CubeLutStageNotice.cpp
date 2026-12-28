@@ -10,6 +10,7 @@
 #include "Components/Rendering/PostProcessEffects/CubeLutEffect.h"
 #include "Core/Engine.h"
 #include "Rendering/Utils/CubeLut/CubeLutColorDomain.h"
+#include "Types/PathUtils.h"
 #include "UI/Controls/InspectorNotice.h"
 
 #include <cstdio>
@@ -58,8 +59,7 @@ void AddCubeLutStageNotice(const InspectorContext& ctx, const GUID& lutGuid, Cub
     {
         const CubeLutInputEncoding encoding =
             ResolveCubeLutColorSettings(assets.GetRegistry(), asset->GetPath(), asset->GetProposal()).InputEncoding;
-        // GetName keeps the file's spelling; the path is the registry's case-folded key.
-        const std::string fileName = asset->GetName() + asset->GetPath().extension().string();
+        const std::string fileName = PathToUtf8(asset->GetPath().OnDisk().filename());
         const std::string text = CubeLutStageNoticeText(fileName, encoding, asset->GetHeader().InputMax, stage);
         if (text.empty() || !ctx.Parent)
             return;

@@ -7,6 +7,7 @@
 #include "Engine/Rendering/PrimitiveGenerator.h"
 #include "Thumbnails/IThumbnailProvider.h"
 #include "Editor/DragDropPayloads.h"
+#include "Types/PathUtils.h"
 #include "Types/StringUtils.h"
 #include "UI/Controls/SearchDialog.h"
 #include "UI/Layout/ElementOverrideHelpers.h"
@@ -26,8 +27,7 @@ constexpr const char* kMissingAssetText = "Missing asset";
 // The model thumbnail's requested edge, in pixels.
 constexpr int kModelThumbnailSize = 64;
 
-// The name's tooltip for a registry asset: its file name as spelled on disk, then its GUID.
-// The registry path is a lookup key, case-folded on a case-insensitive volume: do not show it.
+// The name's tooltip for a registry asset: its name, its whole registered extension in lower case, then its GUID.
 std::string ResolvedAssetTooltip(const AssetMetadata& meta)
 {
     return std::format("{}{}\nGUID {}", meta.Name, meta.Extension, meta.Guid.ToString());
@@ -71,9 +71,17 @@ void AssetField::SetAssetRegistry(AssetRegistry* registry)
 
 void AssetField::SetValue(const GUID& guid)
 {
-    if (m_Value == guid && !ResolutionChanged())
+    if (m_Value == guid && m_MissingPath.empty() && !ResolutionChanged())
         return;
+    m_MissingPath.clear();
     m_Value = guid;
+    UpdateDisplay();
+}
+
+void AssetField::SetMissingPath(std::string path)
+{
+    m_Value = GUID::Null();
+    m_MissingPath = std::move(path);
     UpdateDisplay();
 }
 
@@ -84,7 +92,7 @@ bool AssetField::ResolutionChanged() const
     AssetMetadata meta;
     if (!m_Registry || !m_Registry->TryGetAssetMetadata(m_Value, meta))
         return !m_ResolvedPath.empty();
-    return meta.Path != m_ResolvedPath || meta.Name != m_ResolvedName;
+    return meta.Path.OnDisk() != m_ResolvedPath || meta.Name != m_ResolvedName;
 }
 
 void AssetField::Clear()
@@ -94,8 +102,9 @@ void AssetField::Clear()
 
 void AssetField::ApplyValue(const GUID& guid)
 {
-    if (m_Value == guid)
+    if (m_Value == guid && m_MissingPath.empty())
         return;
+    m_MissingPath.clear();
     m_Value = guid;
     UpdateDisplay();
     if (m_OnValueChanged)
@@ -134,7 +143,11 @@ void AssetField::UpdateDisplay()
     {
         ClearModelPreviewStrip();
         SetIconClass({});
-        ShowEmpty();
+        if (m_MissingPath.empty())
+            ShowEmpty();
+        else
+            ShowMissing(kMissingAssetText, std::format("No asset is at {}. Choose another asset or clear the field.",
+                                                       m_MissingPath));
         return;
     }
 
@@ -151,7 +164,7 @@ void AssetField::UpdateDisplay()
             // A texture is its own thumbnail: the strip draws the file directly, and the
             // UI texture cache shares it with larger previews of the same file.
             ++m_ModelPreviewRequestGen; // invalidate any in-flight model thumb
-            UI::Layout::SetBackgroundPath(*m_Preview, meta.Path.string());
+            UI::Layout::SetBackgroundPath(*m_Preview, PathToUtf8(meta.Path));
             m_Preview->RemoveClass("hidden");
             SetIconClass({});
         }

@@ -1,0 +1,2 @@
+<!-- The button that deletes the selected point (Inspectors/Spline/PointList/SplinePointFields.cpp). -->
+<Button class="inspector-button small spline-point-delete-button" text="Delete Point" />

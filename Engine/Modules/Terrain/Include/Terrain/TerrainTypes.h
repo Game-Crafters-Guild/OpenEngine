@@ -183,7 +183,7 @@ static constexpr uint32 kTerrainGrassBitAlphaNeeded = 16u;
 static constexpr uint32 kTerrainGrassBitAutoRootColor = 32u;
 
 // Per-terrain GPU constants stored in an SSBO array (one entry per terrain).
-// 280 bytes (70 words). Lighting is in the View UBO, not here; the per-material shading inputs
+// Lighting is in the View UBO. The per-material shading inputs
 // are in the material table (TerrainMaterialRecord), which this buffer only points into.
 struct TerrainGPUParams
 {
@@ -232,13 +232,9 @@ struct TerrainGPUParams
     uint32 GrassRootColor = 0xFF4E6130u; // resolved root color, sRGB ARGB: the default tip at 0.4 of its linear luminance
     uint32 GrassTipColor = 0xFF79954Du; // tip color, sRGB ARGB (the surface decodes it to linear)
     uint32 GrassBacklightColor = 0xFFBCCE61u;// the colour of the light through a blade, sRGB ARGB
-    float32 GrassWindDirection = -2.5f; // radians
-    float32 GrassWindGustSpeed = 0.9f;
-    float32 GrassWindGustScale = 0.05f;
     float32 GrassWindRestingLean = 0.12f;
     float32 GrassWindFlutterAmount = 0.16f;
     float32 GrassWindFlutterSpeed = 2.2f;
-    float32 GrassWindSeed = 3.0f;
     uint32 GrassBladeSegments = 5u;     // shared blade mesh segment request
     uint32 GrassAlbedoBindless = 0u;    // optional grass color/atlas texture
     uint32 GrassAlphaBindless = 0u;     // optional separate grass alpha texture
@@ -279,9 +275,11 @@ struct TerrainGPUParams
     // WorldSizeX/Z covers whole tiles. Its ground ends at WorldSize - LatticeOverhang.
     float32 LatticeOverhangX = 0.0f;
     float32 LatticeOverhangZ = 0.0f;
+    // Reciprocal of Light Blend Height. Compute once per terrain so each fragment only multiplies.
+    float32 GrassInvLightBlendHeight = 1.0f / 0.75f;
 };
 
-static_assert(sizeof(TerrainGPUParams) == 296, "TerrainGPUParams must be 296 bytes");
+static_assert(sizeof(TerrainGPUParams) == 284, "TerrainGPUParams must be 284 bytes");
 
 // Blades per square metre at the camera for this row, in the units the row's mode actually places:
 // cards for a texture-card terrain, blades otherwise. The placement kernels select the same way, so

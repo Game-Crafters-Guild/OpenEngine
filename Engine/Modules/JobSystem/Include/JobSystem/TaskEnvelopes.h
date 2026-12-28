@@ -34,6 +34,7 @@ class HandleTask : public TaskBase
 {
   public:
     const TaskHandle::TaskDataRef& GetTaskData() const { return m_Data; }
+    void SetChannelId(uint64 channelId) { m_Data->ChannelId = channelId; }
 
   protected:
     HandleTask(TaskId taskId, TaskHandle::TaskDataRef data)

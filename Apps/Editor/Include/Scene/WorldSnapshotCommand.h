@@ -2,8 +2,12 @@
 
 #include "EditorChangeNotifications.h"
 #include "UndoRedo/IEditorCommand.h"
+#include "UndoRedo/SavedReferences.h"
 
+#include "ECS/Component/StoredComponentBytes.h"
 #include "ECS/Entity.h"
+#include "Scene/ComponentLayoutMigration.h"
+#include "Scene/KeptComponentResolver.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -38,8 +42,8 @@ class WorldSnapshotCommand final : public IEditorCommand
 
     void Undo() override { if (TryUndo() == ReplayResult::Written) NotifyReplay(); }
     void Redo() override { if (TryRedo() == ReplayResult::Written) NotifyReplay(); }
-    ReplayResult TryUndo() override { return Apply(m_Before) ? ReplayResult::Written : ReplayResult::Refused; }
-    ReplayResult TryRedo() override { return Apply(m_After) ? ReplayResult::Written : ReplayResult::Refused; }
+    ReplayResult TryUndo() override { return Apply(m_After, m_Before) ? ReplayResult::Written : ReplayResult::Refused; }
+    ReplayResult TryRedo() override { return Apply(m_Before, m_After) ? ReplayResult::Written : ReplayResult::Refused; }
     std::size_t EstimateMemoryBytes() const override { return m_Before.size() + m_After.size(); }
 
     void NotifyReplay() override
@@ -54,12 +58,16 @@ class WorldSnapshotCommand final : public IEditorCommand
     }
 
   private:
-    bool Apply(const std::vector<std::uint8_t>& snapshot)
+    bool Apply(std::vector<std::uint8_t>& left, std::vector<std::uint8_t>& entered)
     {
         if (!m_World)
             return false;
-        m_World->DeserializeWorld(snapshot);
+        TakeSavedReferencesOfWorld(*m_World, left, entered);
+        std::vector<ECS::StoredComponent> changed;
+        m_World->DeserializeWorld(entered, &changed);
         m_World->ProcessCommands();
+        (void)Scene::KeepStoredValues(*m_World, changed);
+        (void)Scene::ResolveKeptComponents(*m_World); // a reload since can have brought the field of a kept line
         return true;
     }
 

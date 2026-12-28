@@ -6,7 +6,10 @@
 #include "Source/Vulkan/VulkanCommandList.h"
 #include "Source/Vulkan/VulkanDevice/VulkanDevice.h"
 
+#include <cstdint>
 #include <memory>
+#include <thread>
+#include <vector>
 
 using namespace GameEngine::Rendering;
 
@@ -108,4 +111,81 @@ TEST(ThreadCommandPoolDeviceIdentity, SubmitOnTheSecondDeviceWhileTheFirstIsAliv
     deviceB->WaitForIdle();
 
     SUCCEED();
+}
+
+// A list that one thread made and submitted can be begun again on another thread: the render
+// graph keeps its per-pass lists across frames and lets any job worker record one. Begin takes
+// a buffer from the pool of the thread that calls it, so the list must give the buffer back to
+// that pool. A buffer given back to the first thread's pool would be reset and recorded there
+// while the second thread records other buffers of its own pool.
+TEST(ThreadCommandPoolDeviceIdentity, AListBegunOnAnotherThreadUsesThatThreadsPool)
+{
+    auto device = MakeHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+
+    auto list = device->CreateCommandList(IDevice::QueueType::Graphics);
+    ASSERT_TRUE(list);
+    list->Begin();
+    list->End();
+    device->ExecuteCommandLists(std::vector<CommandList*>{list.get()});
+    device->WaitForIdle();
+    const void* firstOwner = PoolOwnerOf(list.get());
+
+    const void* workerOwner = nullptr;
+    const void* ownerAfterBegin = nullptr;
+    std::thread worker(
+        [&]()
+        {
+            auto workerList = device->CreateCommandList(IDevice::QueueType::Graphics);
+            if (!workerList)
+                return;
+            workerOwner = PoolOwnerOf(workerList.get());
+            list->Begin();
+            ownerAfterBegin = PoolOwnerOf(list.get());
+            list->End();
+            device->ExecuteCommandLists(std::vector<CommandList*>{list.get()});
+            device->WaitForIdle();
+        });
+    worker.join();
+
+    ASSERT_NE(workerOwner, nullptr) << "the worker thread could not make a command list";
+    EXPECT_NE(workerOwner, firstOwner) << "two threads share one command pool";
+    EXPECT_EQ(ownerAfterBegin, workerOwner) << "the list kept the pool of the thread that made it";
+    list.reset();
+    device->WaitForIdle();
+}
+
+// A command buffer is recorded with ONE_TIME_SUBMIT, so the GPU must never get the same recording twice. A submit
+// takes the buffer from the list, and a list without a buffer sends nothing until its next Begin.
+TEST(ThreadCommandPoolDeviceIdentity, ASubmittedListSendsNothingUntilItsNextBegin)
+{
+    auto device = MakeHeadlessDevice();
+    if (!device)
+        GTEST_SKIP() << "No Vulkan device available";
+    if (!static_cast<VulkanDevice&>(*device).HasGraphicsTimelineSemaphore())
+        GTEST_SKIP() << "the submits are counted on the graphics timeline, and this device has none";
+
+    auto list = device->CreateCommandList(IDevice::QueueType::Graphics);
+    ASSERT_TRUE(list);
+    const std::vector<CommandList*> lists{list.get()};
+    const auto submittedValue = [&device] { return device->LastGraphicsSubmissionToken().value; };
+
+    list->Begin();
+    list->End();
+    const uint64_t beforeFirst = submittedValue();
+    device->ExecuteCommandLists(lists);
+    const uint64_t afterFirst = submittedValue();
+    ASSERT_GT(afterFirst, beforeFirst) << "the first submit did not reach the queue";
+    EXPECT_EQ(HandleOf(list.get()), VK_NULL_HANDLE) << "a submitted list kept its command buffer";
+
+    device->ExecuteCommandLists(lists);
+    EXPECT_TRUE(device->QueueSubmit(IDevice::QueueType::Graphics, lists, {}, {}));
+    EXPECT_EQ(submittedValue(), afterFirst) << "a recording reached the queue twice";
+
+    list->Begin();
+    list->End();
+    EXPECT_TRUE(device->QueueSubmit(IDevice::QueueType::Graphics, lists, {}, {}));
+    EXPECT_GT(submittedValue(), afterFirst) << "a list that was begun again did not reach the queue";
+    device->WaitForIdle();
 }

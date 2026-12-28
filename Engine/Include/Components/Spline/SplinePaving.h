@@ -90,7 +90,7 @@ struct SplinePaving
     // @ge-label Corner
     // @ge-tooltip How the curb turns where the edge turns: on one sharp edge (Miter) or on a rounded outside (Round).
     SplineWallCorner BorderCorner = SplineWallCorner::Miter;
-    // @ge-tooltip What the paving does to the terrain under it. Auto is Owns: the terrain is graded to the rim, its grass is cleared and the ground is painted Dirt, and the ground is claimed, so other grading stops at its edge. On a sloped rim the ground steps along the plaza's diagonals. Grades grades the terrain and does not claim it. None leaves the terrain as it is and lays the paving on it. A change removes only the effects that this field added, and you can undo it.
+    // @ge-tooltip What the paving does to the terrain under it. Auto is Owns: the terrain is graded to the rim, its grass is cleared and the ground is painted Dirt, and the ground is claimed, so other grading stops at its edge. On a sloped rim the ground steps along the plaza's diagonals. Grades grades the terrain and does not claim it. None leaves the terrain as it is and lays the paving on it. A change removes only the effects that this field added, and you can undo it. You cannot remove a Flatten or Ground Claim that this field added while the paving grades; switch it off with the dot in the header instead.
     SplineGroundAuthority GroundAuthority = SplineGroundAuthority::Auto;
     // @ge-tooltip What the paving lies on: the terrain only, so props on the square never lift it (Terrain Only), or any surface, such as a bridge deck (Scene).
     SplineConformTarget ConformTarget = SplineConformTarget::TerrainOnly;

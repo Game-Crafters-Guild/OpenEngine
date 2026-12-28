@@ -2,25 +2,36 @@ cmake_minimum_required(VERSION 3.20)
 
 project(FileSystem LANGUAGES CXX)
 
-# File copying, publication, the advisory file lock, the shared-mode reader, a file's identity and facts
-# and the content archive, on the standard library, Logger, Types and the header-only Platform process
-# identity and sleep. Native copies keep permissions through the platform's copy_file; the browser
-# streams and publishes without a rename.
+# File copying, publication, the file lock, the shared-mode reader, a file's identity and facts and the content
+# archive, on the standard library, Logger, Types, zstd and the header-only Platform process identity and sleep.
+# Native copies keep permissions through copy_file; the browser streams the bytes.
 set(FILESYSTEM_CORE_SOURCES
+    Source/ConflictMarkers.cpp
     Source/ContentArchive/ContentArchive.cpp
     Source/ContentArchive/ContentArchiveWriter.cpp
+    Source/Content/ContentFileReader.cpp
     Source/Content/ContentSources.cpp
     Source/FileIdentity.cpp
     Source/FileOpenRecorder.cpp
+    Source/FileRestorePoint.cpp
     Source/FileSystem.cpp
+    Source/MarkedCopy.cpp
     Source/RenameWithRetry.cpp
+    Source/ReplacementFile.cpp
     Source/NoFileIoScope.cpp
     Source/SharedFileRead.cpp
+    Source/TemporarySiblingName.cpp
 )
 if(EMSCRIPTEN)
-    list(APPEND FILESYSTEM_CORE_SOURCES Source/FileSystemCore_Web.cpp Source/ScopedFileLock_Web.cpp)
+    list(APPEND FILESYSTEM_CORE_SOURCES
+        Source/AsyncFileLock_Web.cpp Source/FileSystemCore_Web.cpp Source/ScopedFileLock_Web.cpp)
 else()
-    list(APPEND FILESYSTEM_CORE_SOURCES Source/FileSystemCore_Native.cpp Source/ScopedFileLock_Native.cpp)
+    list(APPEND FILESYSTEM_CORE_SOURCES
+        Source/FileSystemCore_Native.cpp Source/ScopedFileLock_Native.cpp)
+endif()
+
+if(WIN32)
+    list(APPEND FILESYSTEM_CORE_SOURCES Source/FileHolders_Win32.cpp)
 endif()
 
 add_library(FileSystemCore OBJECT ${FILESYSTEM_CORE_SOURCES})
@@ -30,8 +41,13 @@ target_compile_features(FileSystemCore PUBLIC cxx_std_20)
 target_include_directories(FileSystemCore
     PUBLIC ${CMAKE_SOURCE_DIR}/Engine/Modules/FileSystem/Include
     PRIVATE ${CMAKE_SOURCE_DIR}/Engine/Modules/Platform/Include ${CMAKE_SOURCE_DIR}/Engine/Include)
-# Types: SharedFileRead.h takes a ByteBuffer and the engine's integer aliases.
-target_link_libraries(FileSystemCore PUBLIC Logger Types)
+# Types: SharedFileRead.h takes a ByteBuffer and the engine's integer aliases. zstd is PUBLIC so that every target
+# that takes the core objects (FileSystemObjects, Engine, ContentArchiveTool) links the library they call.
+target_link_libraries(FileSystemCore PUBLIC Logger Types zstd::libzstd)
+if(WIN32)
+    # NtQueryInformationFile gives the programs that have a file open (FileHolders_Win32.cpp).
+    target_link_libraries(FileSystemCore PUBLIC ntdll)
+endif()
 
 # Tree removal and the project-library root differ by platform: the browser
 # build deletes OPFS entries with the browser's own API and confines projects
@@ -77,9 +93,15 @@ endif()
 if(BUILD_TESTING)
     find_package(GTest REQUIRED)
 
+    # TestSupport/ScopedShippedContent.h: a packed file mounted alone, for the tests of every module that reads the
+    # game's content. INTERFACE = include dir only: each test target links the module itself.
+    add_library(FileSystemTestSupport INTERFACE)
+    target_include_directories(FileSystemTestSupport INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/TestSupport)
+
     add_executable(FileSystemTests
         Tests/ContentArchiveTests.cpp
         Tests/ContentSourcesTests.cpp
+        Tests/ConflictMarkersTests.cpp
         Tests/FileSystemTests.cpp
         Tests/FileOpenRecorderTests.cpp
         Tests/FileReadQueueTests.cpp

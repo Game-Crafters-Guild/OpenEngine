@@ -30,7 +30,6 @@
 #include <mutex>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -359,6 +358,55 @@ TEST(TextureCookKey, TheRegistrysWholeFileHashIsTheBytesHash)
     EXPECT_EQ(registry.TryGetWholeFileHash(file), std::optional<uint64_t>(0x301b23bcec777fd6ull));
     std::filesystem::remove(file);
     EXPECT_EQ(registry.TryGetWholeFileHash(file), std::nullopt);
+}
+
+// A written cook removes every file of another source, and of its own source and output all but the last ones written,
+// with their companions. The same source's cook to another output and another texture's files stay.
+TEST(TextureCookFiles, ACookKeepsTheLastOnesOfItsSourceAndNoneOfAnother)
+{
+    namespace fs = std::filesystem;
+    const fs::path folder = fs::path(testing::TempDir()) / GUID::Generate().ToString();
+    ASSERT_TRUE(fs::create_directories(folder));
+    const GUID texture = GUID::Generate();
+    const auto now = fs::file_time_type::clock::now();
+    // An artifact and its companion, written `age` minutes ago; the cutoff tells the settings apart.
+    const auto write = [&](const GUID& guid, uint64 source, TextureCookOutput output, int age)
+    {
+        TextureCookInputs inputs;
+        inputs.Settings.PreserveAlphaCoverage = true;
+        inputs.Settings.AlphaCoverageCutoff = float(age) / 100.0f;
+        const fs::path artifact = folder / TextureCookArtifactName(guid, source, inputs, output);
+        for (const fs::path& file : {artifact, TextureCookVarianceCompanionPath(artifact)})
+        {
+            std::ofstream(file) << "cook";
+            fs::last_write_time(file, now - std::chrono::minutes(age));
+        }
+        return artifact;
+    };
+    constexpr uint64 kSource = 2, kOldSource = 1;
+    // The new cook has the oldest time: it stays whatever the clock says.
+    const fs::path kept = write(texture, kSource, TextureCookOutput::BC7, 90);
+    const std::pair<fs::path, bool> others[] = {
+        {write(texture, kSource, TextureCookOutput::BC7, 5), false},
+        {write(texture, kSource, TextureCookOutput::BC7, 1), true},
+        {write(texture, kSource, TextureCookOutput::BC7, 4), false},
+        {write(texture, kSource, TextureCookOutput::BC7, 2), true},
+        {write(texture, kSource, TextureCookOutput::BC7, 3), true},
+        {write(texture, kSource, TextureCookOutput::BC4, 80), true},
+        {write(texture, kOldSource, TextureCookOutput::BC7, 0), false},
+        {write(texture, kOldSource, TextureCookOutput::BC4, 0), false},
+        {write(GUID::Generate(), kOldSource, TextureCookOutput::BC7, 80), true},
+    };
+    RemoveSupersededTextureCookArtifacts(kept, texture, TextureCookOutput::BC7);
+    EXPECT_TRUE(fs::exists(kept));
+    EXPECT_TRUE(fs::exists(TextureCookVarianceCompanionPath(kept)));
+    for (const auto& [artifact, stays] : others)
+    {
+        SCOPED_TRACE(artifact.filename().string());
+        EXPECT_EQ(fs::exists(artifact), stays);
+        EXPECT_EQ(fs::exists(TextureCookVarianceCompanionPath(artifact)), stays);
+    }
+    fs::remove_all(folder);
 }
 
 #if defined(GE_HAVE_KTX)
@@ -1462,93 +1510,38 @@ TEST(TextureCookCancel, UnsetFlagCooksIdenticallyToNoFlag)
     EXPECT_EQ(std::memcmp(withFlag.data(), withoutFlag.data(), withFlag.size()), 0);
 }
 
-// The band poll is what bounds a cancel's wait once a single large level is
-// under way — the case the whole banding change exists for (a 2048x2048 BC7 base
-// level is one opaque Compress otherwise). With mips OFF there is exactly one
-// level, so the per-level poll fires once before the encode starts and a cancel
-// arriving later can ONLY be seen between bands. Cancel partway in and require
-// the cook to stop well short of an uncancelled control measured here, on this
-// machine and build.
+// The band poll bounds a cancel's wait once a single large level is under way. With mips OFF there
+// is one level, so the cook asks once before the decode, once before the level and then once per
+// band. The cancel is counted, not timed: half of the control's polls falls between two bands.
 TEST(TextureCookCancel, PreemptsEncodeInProgress)
 {
     if (!IsTextureCookEncoderAvailable())
         GTEST_SKIP() << "no BC encoder compiled in";
 
-    // BC7, the costliest format per block, and sized so the encode dwarfs the
-    // source decode and runs long enough to discriminate (65536 blocks, 128 bands
-    // of kTextureCookBandBlocks), so the cancel below lands inside the encode
-    // rather than ahead of it — which is what makes this a test of the BAND poll
-    // and not of the per-level one.
-    const std::vector<uint8> tga = GradientTga(1024);
+    // 64 x 64 blocks: 8 bands of kTextureCookBandBlocks.
+    const std::vector<uint8> tga = GradientTga(256);
     const TextureCookInputs in = MakeInputs(TextureCookUsage::Color, TextureColorSpace::Linear,
                                             /*mips=*/false);
-
-    const auto timedCook = [&](const std::shared_ptr<std::atomic<bool>>& cancel, bool& okOut,
-                               std::string& errorOut) {
-        std::vector<uint8> cooked;
-        const auto start = std::chrono::steady_clock::now();
-        okOut = CookTexture(tga.data(), tga.size(), "fixture.tga", ".tga", in, TextureCookOutput::BC7, cooked,
-                            errorOut, [cancel]() { return cancel && cancel->load(); });
-        const double ms =
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
-                .count();
-        if (!okOut)
-        {
-            EXPECT_TRUE(cooked.empty());
-        }
-        return ms;
-    };
-
-    bool controlOk = false;
-    std::string controlError;
-    const double controlMs = timedCook(std::make_shared<std::atomic<bool>>(false), controlOk,
-                                       controlError);
-    ASSERT_TRUE(controlOk) << controlError;
-    // Instrument check: with a control this short there is no room to tell
-    // "stopped at a band" from "ran to the end", so a pass would mean nothing.
-    // A fast config (Release, or a faster machine) is not a defect in the
-    // cook, so skip rather than fail — the reading, not the code, is what the
-    // configuration invalidated.
-    if (controlMs <= 40.0)
-        GTEST_SKIP() << "uncancelled control too short to discriminate: " << controlMs << "ms";
-
-    // Cancel an eighth of the way in: comfortably after the pre-encode poll,
-    // comfortably before the level would finish. Spin to the deadline instead of
-    // sleeping — sleep_for's granularity overruns a sub-100ms target.
-    const double delayMs = controlMs / 8.0;
-    auto cancel = std::make_shared<std::atomic<bool>>(false);
-    std::thread canceller([cancel, delayMs] {
-        const auto deadline = std::chrono::steady_clock::now() +
-                              std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                                  std::chrono::duration<double, std::milli>(delayMs));
-        while (std::chrono::steady_clock::now() < deadline)
-            std::this_thread::yield();
-        cancel->store(true, std::memory_order_release);
-    });
-
-    bool ok = true;
+    std::vector<uint8> cooked;
     std::string error;
-    const double cancelledMs = timedCook(cancel, ok, error);
-    canceller.join();
 
-    // With one level there are exactly two polls outside the band loop — before
-    // the decode and at the top of the level loop — and both run within a few ms
-    // of the start, far ahead of the cancel. So a cancelled result here can only
-    // have come from a band poll; the timings below corroborate that and pin the
-    // latency, but the discrimination does not rest on them.
-    EXPECT_FALSE(ok);
+    int controlPolls = 0;
+    ASSERT_TRUE(CookTexture(tga.data(), tga.size(), "fixture.tga", ".tga", in, TextureCookOutput::BC7, cooked, error,
+                            [&controlPolls]()
+                            {
+                                ++controlPolls;
+                                return false;
+                            }))
+        << error;
+    ASSERT_GE(controlPolls, 8) << "the cook must ask between the bands of its one level";
+
+    const int cancelAt = controlPolls / 2;
+    int polls = 0;
+    EXPECT_FALSE(CookTexture(tga.data(), tga.size(), "fixture.tga", ".tga", in, TextureCookOutput::BC7, cooked, error,
+                             [&polls, cancelAt]() { return ++polls >= cancelAt; }));
     EXPECT_EQ(error, std::string(kTextureCookCancelledError));
-    // Ran until the cancel, so it was preempted mid-encode rather than at one of
-    // those two early polls...
-    EXPECT_GE(cancelledMs, delayMs * 0.9);
-    // ...and stopped a band in, not a level in. Measured 2026-10-14 (DebugFast,
-    // Ryzen 9 9950X3D): 20ms against a 149ms control, i.e. 13%; with the band poll
-    // deleted the cook runs the control's full duration and returns true.
-    EXPECT_LT(cancelledMs, controlMs * 0.7)
-        << "cancel did not preempt the level: " << cancelledMs << "ms vs " << controlMs
-        << "ms uncancelled";
-    RecordProperty("controlMs", static_cast<int>(controlMs));
-    RecordProperty("cancelledMs", static_cast<int>(cancelledMs));
+    EXPECT_TRUE(cooked.empty());
+    EXPECT_EQ(polls, cancelAt) << "the cook went on to another band after the cancel";
 }
 
 // ── One texture's bands spread across workers ────────────────────────────────

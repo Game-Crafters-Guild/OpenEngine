@@ -3,6 +3,9 @@
 #include "Mathematics/Easing.h"
 #include "Mathematics/Interpolation.h"
 
+#include <algorithm>
+#include <bit>
+#include <cmath>
 #include <limits>
 
 using namespace GameEngine::Math;
@@ -373,4 +376,60 @@ TEST(MathInterpolation, TryFloorToIntegerGivesZeroForNegativeZero)
     EXPECT_EQ(signedOut, -2);
     EXPECT_TRUE(TryCeilToInteger(2.1f, unsignedOut));
     EXPECT_EQ(unsignedOut, 3u);
+}
+
+// ---------------------------------------------------------------------------
+// WeightedKeyBezier
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+// The players' formula before it had one home (AnimationSampling.cpp, ClipPlayerNode.cpp), clamp as glm::clamp.
+float FormerKeyBezier(float v0, float outTangent, float outWeight, float v1, float inTangent, float inWeight, float dt,
+                      float alpha)
+{
+    const float c0dt = dt * std::min(std::max(outWeight, 0.05f), 0.49f);
+    const float c1dt = dt * std::min(std::max(inWeight, 0.05f), 0.49f);
+    const float c0 = v0 + outTangent * c0dt;
+    const float c1 = v1 - inTangent * c1dt;
+    const float u2 = alpha * alpha;
+    const float u3 = u2 * alpha;
+    const float inv = 1.0f - alpha;
+    const float inv2 = inv * inv;
+    const float inv3 = inv2 * inv;
+    return inv3 * v0 + 3.0f * inv2 * alpha * c0 + 3.0f * inv * u2 * c1 + u3 * v1;
+}
+
+} // namespace
+
+// The one key curve gives the bits the players gave, over values, both slopes, weights in and out of the limit, and
+// times.
+TEST(MathInterpolation, WeightedKeyBezierKeepsThePlayersBits)
+{
+    const float values[] = {-3.5f, 0.0f, 0.7071068f, 2.0f};
+    const float slopes[] = {-4.0f, 0.0f, 0.333f, 1.5f};
+    const float weights[] = {-1.0f, 0.0f, 0.02f, 0.05f, 1.0f / 3.0f, 0.49f, 0.7f, 2.0f};
+    const float durations[] = {0.016f, 0.4f, 3.0f};
+    uint32_t compared = 0;
+    for (float v0 : values)
+        for (float v1 : values)
+            for (float outSlope : slopes)
+                for (float inSlope : slopes)
+                    for (float outWeight : weights)
+                        for (float inWeight : weights)
+                            for (float dt : durations)
+                                for (uint32_t step = 0; step <= 16u; ++step)
+                                {
+                                    const float alpha = static_cast<float>(step) / 16.0f;
+                                    const float expected =
+                                        FormerKeyBezier(v0, outSlope, outWeight, v1, inSlope, inWeight, dt, alpha);
+                                    const float actual =
+                                        WeightedKeyBezier(v0, outSlope, outWeight, v1, inSlope, inWeight, dt, alpha);
+                                    ASSERT_EQ(std::bit_cast<uint32_t>(actual), std::bit_cast<uint32_t>(expected))
+                                        << v0 << " " << v1 << " " << outSlope << " " << inSlope << " " << outWeight
+                                        << " " << inWeight << " " << dt << " " << alpha;
+                                    ++compared;
+                                }
+    EXPECT_EQ(compared, 4u * 4u * 4u * 4u * 8u * 8u * 3u * 17u);
 }

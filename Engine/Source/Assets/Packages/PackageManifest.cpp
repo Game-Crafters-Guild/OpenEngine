@@ -1,6 +1,7 @@
 #include "Assets/Packages/PackageManifest.h"
 
 #include "FileSystem/SharedFileRead.h"
+#include "Types/PathUtils.h"
 
 #include <cctype>
 #include <fstream>
@@ -20,7 +21,7 @@ std::string MakeError(const std::filesystem::path& manifestPath,
                       std::string_view field,
                       std::string_view why)
 {
-    std::string msg = "package.json (" + manifestPath.generic_string() + ")";
+    std::string msg = "package.json (" + PathToUtf8(manifestPath) + ")";
     if (!field.empty())
     {
         msg += ": field '";
@@ -477,7 +478,7 @@ bool TryLoadPackageManifest(const std::filesystem::path& manifestFile,
     String text;
     if (!ReadFileTextShared(manifestFile, text))
     {
-        outError = "package.json (" + manifestFile.generic_string() + "): cannot open file";
+        outError = "package.json (" + PathToUtf8(manifestFile) + "): cannot open file";
         return false;
     }
     return TryParsePackageManifest(text, manifestFile, out, outError);

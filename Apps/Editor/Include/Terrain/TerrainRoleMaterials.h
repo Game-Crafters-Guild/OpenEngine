@@ -45,6 +45,8 @@ TerrainMaterialLibraryAsset* ResolveLibrary(const Components::Terrain& terrain);
 // The terrain does not repaint until the file watcher reloads the asset: extraction shades from a
 // cached PARSE of the library, which the reload event drops. That is the same latency a .material
 // edit has, and it is why the mutation is written rather than only applied in memory.
+//
+// An edit whose save fails takes no undo step: the library reads its file again, and the user sees one notice.
 void EditLibraryUndoable(TerrainMaterialLibraryAsset* library, UndoRedoService* undo,
                          const std::string& label, const std::function<void()>& requestRefresh,
                          const std::function<void(std::vector<TerrainMaterialEntry>&)>& mutate);

@@ -12,7 +12,8 @@ namespace GameEngine::Editor::SceneTools
 // each enabled Light's position so users can locate lights even when the
 // entity has no mesh, plus a direction arrow and a volume wireframe (sphere
 // for point, cone for spot) so the influence region and aim are visible.
-// Selected and hovered lights are drawn with brighter alpha and thicker lines.
+// Selected and hovered lights are drawn with brighter alpha. Every light is
+// one instance for each shape it shows; a light outside the view draws none.
 class LightGizmo : public IGizmo
 {
 public:

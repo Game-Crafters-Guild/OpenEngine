@@ -29,6 +29,7 @@
 
 
 // Asset type includes
+#include "AssetDatabase/AssetStore_TextJsonl.h"
 #include "Assets/AssetRegistry.h"
 #include "Assets/AudioAsset.h"
 #include "Assets/CoreAssetRegistrations.h"
@@ -42,6 +43,7 @@
 
 #include "Memory/FrameJoinedScope.h"
 #include "Memory/ImagePins.h"
+#include "NativeScripting/EngineBuildIdentity.h"
 #include "NativeScripting/NativeScriptManager.h"
 #include "UI/ModuleOwnedHandlers.h"
 
@@ -56,14 +58,14 @@
 #include "Rendering/ShaderGraph/SgGraphFileIO.h"
 #include "Types/PathUtils.h"
 
-// Rendering hot-reload bridge (Engine side)
-#include "Engine/RenderingHotReloadBridge.h"
-
 // Scene module (TLAS lifecycle release on World destruction)
 #include "Scene/SceneTlas.h"
 // Optional engine-owned rendering loop
+#include "ECSModules/Rendering/ClipStore.h"
 #include "ECSModules/Rendering/RenderingLoop.h"
 #include "ECSModules/Rendering/SkeletonStore.h"
+#include "ECSModules/Rendering/Systems/BoneSocketResolveSystem.h"
+#include "Engine/Rendering/MeshGPURegistry.h"
 
 // Audio
 #include "Audio/AudioSystem.h"
@@ -81,6 +83,8 @@
 #include "TerrainECS/Systems/TerrainWorldHooks.h"
 #include "CBTTerrainECS/Systems/RegisterCBTSystems.h"
 #include "TerrainGrass/RegisterTerrainGrass.h"
+#include "AssetCore/AssetReloadInvalidator.h"
+#include "Ocean/OceanRenderFeature.h"
 #include "Ocean/Systems/RegisterOceanSystems.h"
 #include "MarkupECS/MarkupService.h"
 #include "SplineECS/SplineNetwork.h"
@@ -98,7 +102,7 @@
 #include "Components/Components.h"
 #include "Components/Audio/AudioEmitter.h"
 #include "Engine/Rendering/FarRepresentation/FarRepresentationPlacement.h"
-#include "Components/Hierarchy.h" // Components::Parent — lifecycle-event subscription (hierarchy incremental sync)
+#include "ECS/Component/ComponentFactory.h"
 #include "ECS/Component/ComponentFieldRegistry.h" // C12 load-abort purge
 #include "ECS/Component/ComponentRegistry.h"
 #include "Particles/ParticleProcessor/ParticleProcessorRegistry.h" // C12 load-abort purge, unload ledger
@@ -205,9 +209,9 @@ std::filesystem::path ResolveWorkspaceRoot(const std::filesystem::path& director
     return root.lexically_normal();
 }
 
-std::filesystem::path ConfiguredOrDefault(const String& configured, const char* fallback)
+std::filesystem::path ConfiguredOrDefault(const std::filesystem::path& configured, const char* fallback)
 {
-    return configured.empty() ? std::filesystem::path(fallback) : std::filesystem::path(configured);
+    return configured.empty() ? std::filesystem::path(fallback) : configured;
 }
 
 std::filesystem::path ResolveUnderWorkspace(const std::filesystem::path& workspaceRoot,
@@ -265,31 +269,48 @@ static void ApplyPrecompiledShaderFiles(const std::filesystem::path& bundleCache
 }
 
 // Mounts the content root's archive when the root holds one: a shipped game (DetectPackagedGameLayout) reads the
-// archive only, a development run reads a loose file first. Returns the content root's shader cache folder, or the
-// bundled one when no archive is mounted.
-static std::filesystem::path MountGameContent()
+// archive only, a development run reads a loose file first. `contentDirectory` is the root; empty: the install's root
+// beside the executable. Returns the root's shader cache folder, or the bundled one when the root holds no archive.
+// An archive that is there and does not open logs one error and returns no value: the game cannot start.
+static std::optional<std::filesystem::path> MountGameContent(const std::filesystem::path& contentDirectory)
 {
     const std::filesystem::path contentRoot =
-        ApplicationPaths::InstallContentRootFor(ApplicationPaths::GetExecutableDirectory());
+        contentDirectory.empty() ? ApplicationPaths::InstallContentRootFor(ApplicationPaths::GetExecutableDirectory())
+                                 : contentDirectory;
     const std::filesystem::path archive = contentRoot / FileSystem::kContentArchiveFileName;
     FileSystem::MountContent({});
+    if (contentRoot.empty())
+        return ApplicationPaths::GetBundledShaderCacheRoot();
+    // Only "not found" means no archive: a root that cannot be searched may hold one.
     std::error_code ec;
     std::filesystem::path extendedArchive;
-    if (contentRoot.empty() ||
-        !std::filesystem::is_regular_file(FileSystem::SystemPathOf(archive, extendedArchive), ec))
+    const std::filesystem::file_type type =
+        std::filesystem::status(FileSystem::SystemPathOf(archive, extendedArchive), ec).type();
+    if (type == std::filesystem::file_type::not_found)
         return ApplicationPaths::GetBundledShaderCacheRoot();
     const bool shipped = DetectPackagedGameLayout(contentRoot, {}, {}).IsPackaged;
     FileSystem::ContentSources sources;
     if (!shipped)
         sources.AddFolder(contentRoot);
     std::string error;
-    if (!sources.AddArchive(archive, contentRoot, error))
+    const bool isFile = type == std::filesystem::file_type::regular;
+    if (!isFile || !sources.AddArchive(archive, contentRoot, error))
     {
-        Logger::Log::Error("Game content: {}", error);
-        return ApplicationPaths::GetBundledShaderCacheRoot();
+        if (!isFile)
+            error = "'" + PathToUtf8(archive) + "' cannot be read as the content archive (" +
+                    (ec ? ec.message() : std::string("it is not a file")) + ")";
+        // The refusal names the file and the reason, the archive's own also a developer's fix; a player's fix follows.
+        Logger::Log::Error("Game content: {}. The game cannot start. To play it, reinstall the game or verify its files.", error);
+        return std::nullopt;
     }
+    const std::size_t files = sources.ArchiveFileCount();
     FileSystem::MountContent(std::move(sources));
-    Logger::Log::Info("Game content: reading '{}' ({} run)", PathToUtf8(archive), shipped ? "shipped" : "development");
+    // A development run reads the loose copy of a file first, so the system's calls miss a file only when shipped.
+    Logger::Log::Info("Game content: reading '{}' ({} run), {} file(s) in it.{} Read them with ReadFileBytesShared, "
+                      "ReadFileTextShared or GameContent.ReadFile, and list them with ListContentOrDiskFolder or "
+                      "GameContent.ListFolder.",
+                      PathToUtf8(archive), shipped ? "shipped" : "development", files,
+                      shipped ? " std::ifstream, directory_iterator and System.IO do not see them." : "");
     return contentRoot / PathFromUtf8(Rendering::kShaderCacheEntryPrefix);
 }
 
@@ -300,7 +321,7 @@ static std::vector<uint8_t> EngineShaderBytecodeLoaderFromAssets(const char* nam
     auto resolved = ResolveEngineShaderPath(name);
     if (resolved.empty())
         return {};
-    return Rendering::Utils::ReadFile(resolved.string());
+    return Rendering::Utils::ReadFile(resolved);
 }
 // Frames named when Initialize is refused; the chain through CoreCLR into a GE_*
 // entry point and back is deeper than the logger's default backtrace.
@@ -411,6 +432,21 @@ std::string DescribeArenaImagePins(uint64 base, uint64 size)
 
 } // namespace
 
+struct EngineCore::HeadlessRuntimeState
+{
+    struct PendingModelInvalidationQueue
+    {
+        mutable std::mutex Mutex;
+        std::vector<GUID> Models;
+    };
+
+    // Registries declared before ModelReloadInvalidator so callbacks detach before destruction.
+    UniquePtr<Rendering::MeshGPURegistry> MeshRegistry;
+    UniquePtr<Ocean::OceanRenderFeature> OceanFeature;
+    std::shared_ptr<PendingModelInvalidationQueue> PendingInvalidations;
+    AssetReloadInvalidator ModelReloadInvalidator;
+};
+
 class EngineCore::InitializeTransaction
 {
   public:
@@ -426,10 +462,14 @@ class EngineCore::InitializeTransaction
         m_Engine.DiscardAudioInitAfterFailedInitialize();
         m_Engine.m_StartupChannel.reset();
         m_Engine.m_FileReadQueue.reset();
+        m_Engine.m_VideoEncodeChannel.reset();
         m_Engine.m_StartupJobsHook = nullptr;
         m_Engine.m_ShaderHookState.reset();
         // The manager this Initialize may have opened the gate on is never pumped.
         m_Engine.SetPostGate(PostGate::ShutDown);
+        m_Engine.m_Headless.store(false, std::memory_order_release);
+        if (m_Engine.m_PrimaryWorld)
+            m_Engine.m_PrimaryWorld->SetHeadless(false);
         m_Engine.m_InitializingThread.store(std::thread::id{}, std::memory_order_release);
         m_Engine.m_Lifecycle.store(EngineLifecycleState::Uninitialized, std::memory_order_release);
     }
@@ -525,9 +565,17 @@ void EngineCore::SetStartupJobsHook(std::function<void(JobSystem::JobChannel&)> 
 
 bool EngineCore::Initialize(const ApplicationConfig& config)
 {
-    // Layout agreement before anything reads a shared object. The host filled
+    // Layout agreement before anything reads a shared object. The host filled HostInterface and
     // HostDebugInstrumentation from its own compile of the engine headers; this
-    // translation unit is inside the engine. When the two differ, every engine
+    // translation unit is inside the engine.
+    if (config.HostInterface != kNoHostInterface && config.HostInterface != NativeScripting::EngineInterface())
+    {
+        Logger::Log::Error("EngineCore::Initialize refused: this program was built for another engine version. Configure "
+                           "and build it again with the SDK of the engine that it runs with.");
+        m_StartupJobsHook = nullptr;
+        return false;
+    }
+    // When the two differ, every engine
     // class the host touches has members at offsets the engine does not use,
     // and the first symptom is plausible-looking garbage rather than a fault —
     // refuse here, where the cause is still nameable.
@@ -562,6 +610,7 @@ bool EngineCore::Initialize(const ApplicationConfig& config)
     // that can run a script, so the scripting ABI's thread predicates answer from the start.
     m_MainThreadId.store(std::this_thread::get_id(), std::memory_order_release);
     m_StandaloneHosted.store(config.StandaloneHosted, std::memory_order_release);
+    m_Headless.store(config.Headless, std::memory_order_release);
     InitializeTransaction transaction(*this);
 
     // Unreachable by construction: Shutdown() and the Initialize rollback both join
@@ -633,27 +682,16 @@ bool EngineCore::Initialize(const ApplicationConfig& config)
     m_AssetDbCacheRoot = projectPaths.AssetDatabaseCacheRoot;
 
     // Initialize job system for async operations
-    size_t numThreads = Platform::RecommendedWorkerCount();
-    bool numThreadsFromEnv = false;
+    const Platform::WorkerPoolUse poolUse = config.EnableEditor ? Platform::WorkerPoolUse::Editor
+                                            : config.Headless   ? Platform::WorkerPoolUse::Headless
+                                                                : Platform::WorkerPoolUse::Runtime;
+    size_t numThreads = Platform::RecommendedWorkerCount(poolUse);
     if (const char* env = std::getenv("GE_JOB_THREADS"))
     {
         char* end = nullptr;
         const unsigned long v = std::strtoul(env, &end, 10);
         if (end != env && v > 0)
-        {
             numThreads = static_cast<size_t>(v);
-            numThreadsFromEnv = true;
-        }
-    }
-
-    if (!numThreadsFromEnv)
-    {
-        // Creating a very large worker pool can dominate startup time on Windows (thread creation + scheduler warmup),
-        // especially in headless tools/tests. Clamp by default (Editor can override via config/env later if needed).
-        if (!config.EnableEditor)
-        {
-            numThreads = std::min<size_t>(numThreads, 8);
-        }
     }
     auto tPhase = std::chrono::high_resolution_clock::now();
     m_JobSystem = MakeUnique<JobSystem::WorkStealingThreadPool>(numThreads, Platform::BlockingThreadBudget());
@@ -667,15 +705,28 @@ bool EngineCore::Initialize(const ApplicationConfig& config)
     // editor hit exactly that order, and the old engine-pool fallback
     // ladders masked it (found by the wiring arc's A/B bench — TLAS refit
     // silently serial, 3.4 -> 8.1 ms @ 10k movers).
-    if (m_PrimaryWorld && !m_PrimaryWorld->GetJobSystem())
+    if (m_PrimaryWorld)
     {
-        m_PrimaryWorld->SetJobSystem(m_JobSystem.get());
-        Logger::Log::Info("[Startup] Primary world pool: backfilled (world predates JobSystem)");
+        m_PrimaryWorld->SetHeadless(config.Headless);
+        if (!m_PrimaryWorld->GetJobSystem())
+        {
+            m_PrimaryWorld->SetJobSystem(m_JobSystem.get());
+            Logger::Log::Info("[Startup] Primary world pool: backfilled (world predates JobSystem)");
+        }
     }
 
     m_StartupChannel = MakeUnique<JobSystem::JobChannel>(
         *m_JobSystem, JobSystem::JobChannelDesc{.Name = "Engine startup", .MaxRunning = 2});
+    // The game's content is mounted before the read queue exists, so the first read (a startup job's, the asset
+    // scan's) finds a packed file. The shader cache roots below take the root this returns. A packed file that does not
+    // open stops the start, as the asset manager's failure below does.
+    std::optional<std::filesystem::path> shaderCacheRoot = MountGameContent(config.ContentDirectory);
+    if (!shaderCacheRoot)
+        return false;
+    m_BundledShaderCacheRoot = std::move(*shaderCacheRoot);
     m_FileReadQueue = MakeUnique<FileSystem::FileReadQueue>(*m_JobSystem);
+    m_VideoEncodeChannel = MakeUnique<JobSystem::JobChannel>(
+        *m_JobSystem, JobSystem::JobChannelDesc{.Name = "Video encode", .MaxRunning = 1});
     if (m_StartupJobsHook)
     {
         const std::function<void(JobSystem::JobChannel&)> hook = std::move(m_StartupJobsHook);
@@ -699,13 +750,24 @@ bool EngineCore::Initialize(const ApplicationConfig& config)
         Logger::Log::Error("Exception registering core asset types: {}", e.what());
     }
 
+    // Each editor of this computer starts in the fallback folder, also an older one. No project is open there, so the
+    // start goes without a table that it cannot read.
+    const bool startsWithoutTable =
+        config.WorkspaceDirectoryIsFallback &&
+        AssetDatabase::AssetStore_TextJsonl::IsFileOfNewerVersion(projectPaths.AssetDatabaseFile);
+    if (startsWithoutTable)
+        Logger::Log::Warning("The start folder opens without its asset table, and keeps no import settings. {}",
+                             AssetDatabase::AssetStore_TextJsonl::DescribeNewerVersion(projectPaths.AssetDatabaseFile));
+
     // Initialize the asset manager with the file read queue and its job system
-    if (!m_AssetManager->Initialize(resolvedAssetRoot, m_FileReadQueue.get(), projectPaths.AssetDatabaseFile,
+    if (!m_AssetManager->Initialize(resolvedAssetRoot, m_FileReadQueue.get(),
+                                    startsWithoutTable ? std::filesystem::path() : projectPaths.AssetDatabaseFile,
                                     projectPaths.AssetDatabaseCacheRoot))
     {
         Logger::Log::Error("Failed to initialize asset manager");
         return false;
     }
+    Engine::Renderer::ClipStore::Instance().AttachAssetEvents(*m_AssetManager);
     Logger::Log::Info("[Startup] AssetManager: {:.1f}ms", MsSince(tPhase));
     m_PrefabLibrary = MakeUnique<Scene::PrefabLibrary>(*m_AssetManager);
     m_AiProgramLoader = MakeUnique<AIECS::AiProgramLoader>(AIECS::AiRegistry::Get(), *m_AssetManager);
@@ -720,17 +782,24 @@ bool EngineCore::Initialize(const ApplicationConfig& config)
         Logger::Log::Error("Failed to initialize native script manager");
         return false;
     }
-    // C12 load-abort purge: a module DLL refused by the load handshake already
-    // ran its registrars; drop everything stamped with that load's generation
-    // from the registries the manager itself cannot see, before the image is
-    // unmapped. (Engine plugins + user systems are purged by the manager
-    // directly; the schedule purge is belt-and-braces — the registration hold
-    // keeps an aborted load from ever replaying systems into the model.)
+    // C12 module purge: a module DLL that the load handshake refused already ran
+    // its registrars and is unmapped next, and a project switch retires the
+    // modules of the other project. Drop everything stamped with that load's
+    // generation from the registries the manager itself cannot see.
+    // (Engine plugins + user systems are purged by the manager directly.)
     m_ModulePurgeSubscription = m_NativeScriptManager->AddModuleRegistrationPurgeHandler(
         [this](std::string_view moduleId, uint64 generation)
         {
+            // The systems first: the destructor of a system can name a component type, which registers it again.
+            if (m_RenderingLoop)
+            {
+                auto& schedule = m_RenderingLoop->GetScheduleBuilder();
+                if (auto* systemManager = m_RenderingLoop->GetSystemManager())
+                    schedule.PurgeModuleRegistrations(*systemManager, moduleId, generation);
+            }
             ECS::ComponentRegistry::PurgeModuleComponents(moduleId, generation);
             ECS::ComponentFieldRegistry::PurgeModuleFieldTables(moduleId, generation);
+            ECS::ComponentFactory::PurgeModuleTypes(moduleId, generation);
             Scene::SceneSchemaRegistry::PurgeModuleSchemas(moduleId, generation);
             Scene::PurgeModuleDrivenFieldListers(moduleId, generation);
             Particles::ParticleProcessorRegistry::PurgeModuleProcessors(moduleId, generation);
@@ -738,12 +807,6 @@ bool EngineCore::Initialize(const ApplicationConfig& config)
             TerrainECS::TerrainService::RevokeHeightFunctions(moduleId, generation, generation + 1u);
             if (m_RenderServices)
                 m_RenderServices->Spine().PurgeModulePipelineNodes(moduleId, generation);
-            if (m_RenderingLoop)
-            {
-                auto& schedule = m_RenderingLoop->GetScheduleBuilder();
-                if (auto* systemManager = m_RenderingLoop->GetSystemManager())
-                    schedule.PurgeModuleRegistrations(*systemManager, moduleId, generation);
-            }
         });
 
     // C12 unload quiesce ledger: after a successful reload, the superseded
@@ -841,12 +904,13 @@ bool EngineCore::Initialize(const ApplicationConfig& config)
         return observer;
     }());
 
-    // Reload reconcile: retire the AI entries, pipeline-node factories and terrain height functions
-    // that the new load did not register, and rebuild live pipelines, before the unload decision.
-    // A terrain regenerates from the new load's height function.
+    // Reload reconcile: retire the component creators, AI entries, pipeline-node factories and terrain height
+    // functions that the new load did not register, and rebuild live pipelines, before the unload decision.
+    // A terrain regenerates from the new load's height function. A module that leaves has no new load.
     m_NativeScriptManager->SetModuleReloadReconcileHandler(
         [this](std::string_view moduleId, uint64 generation)
         {
+            ECS::ComponentFactory::RetireSupersededModuleCreators(moduleId, generation);
             AIECS::AiRegistry::Get().RetireSupersededModuleRegistrations(moduleId, generation);
             TerrainECS::TerrainService::RevokeHeightFunctions(moduleId, 0u, generation);
             if (m_RenderServices)
@@ -862,7 +926,6 @@ bool EngineCore::Initialize(const ApplicationConfig& config)
         // The cooked cache a runtime ships is probed before the workspace's own, so a persisted
         // workspace cache never shadows it; a program it lacks compiles into the workspace.
         ShaderCacheRoots shaderCacheRoots;
-        m_BundledShaderCacheRoot = MountGameContent();
         if (!m_BundledShaderCacheRoot.empty())
             shaderCacheRoots.ReadOnly.push_back(m_BundledShaderCacheRoot);
         shaderCacheRoots.Writable = resolvedWorkspaceRoot / PathFromUtf8(Rendering::kShaderCacheEntryPrefix);
@@ -1068,6 +1131,7 @@ GameEngine::ECS::World* GameEngine::EngineCore::EnsurePrimaryWorld()
         // pointer — never &GetJobSystem(), which derefs a null unique_ptr in
         // that window (UB) — and let Initialize backfill post-pool-creation.
         m_PrimaryWorld = GameEngine::MakeUnique<ECS::World>(m_JobSystem.get());
+        m_PrimaryWorld->SetHeadless(IsHeadless());
 
         // Component teardown is registered by the module that owns the resource,
         // never enumerated here: each registrar releases its own component types
@@ -1075,6 +1139,7 @@ GameEngine::ECS::World* GameEngine::EngineCore::EnsurePrimaryWorld()
         // remove alike.
         Engine::Renderer::RegisterRenderWorldHooks(*m_PrimaryWorld);
         TerrainECS::RegisterTerrainWorldHooks(*m_PrimaryWorld);
+        SplineECS::SplineService::RegisterWorldHooks(*m_PrimaryWorld);
         PhysicsECS::RegisterPhysicsWorldHooks(*m_PrimaryWorld);
         PathfindingECS::RegisterNavigationWorldHooks(*m_PrimaryWorld);
         AIECS::RegisterAiWorldHooks(*m_PrimaryWorld);
@@ -1094,11 +1159,8 @@ GameEngine::ECS::World* GameEngine::EngineCore::EnsurePrimaryWorld()
         // unsubscribed, so recording there is one empty signature check.
         // First consumer: AudioEmitterSystem (event-driven voice teardown).
         m_PrimaryWorld->EnableLifecycleEvents<Components::AudioEmitter>();
-        // Consumer: editor HierarchyPanel incremental sync — Removed<Parent> is the
-        // only detector for a parent-component REMOVE (the entity leaves the Parent
-        // archetype, so the Changed<Parent> scan can't see it); Added<Parent> backs
-        // the value-write scan for component ADDs.
-        m_PrimaryWorld->EnableLifecycleEvents<Components::Parent>();
+        // The bone socket resolve pass owns the types it subscribes.
+        Engine::Renderer::EnableBoneSocketLifecycleEvents(*m_PrimaryWorld);
         // Consumer: TerrainModifierSystem change gating — Removed<T> is the only
         // detector for a modifier remove/destroy (the entity leaves the modifier
         // archetype, invisible to the Changed<T> scans); Added<T> covers spawns.
@@ -1213,6 +1275,7 @@ void EngineCore::Shutdown()
         Logger::Log::Info("Primary ECS world destroyed");
     }
 
+    m_Headless.store(false, std::memory_order_release);
     ShutdownWorldServices();
 
     // Shutdown the shared physics world after worlds/systems are torn down.
@@ -1259,33 +1322,7 @@ void EngineCore::Shutdown()
     m_AiProgramLoader.reset();
     if (m_AssetManager)
     {
-        // If we registered the rendering hot-reload bridge, unregister it before tearing down assets
-        if (m_ShaderHotReloadHandle != 0)
-        {
-            try
-            {
-                EngineIntegration::UnregisterShaderHotReloadBridge(m_AssetManager->GetEventDispatcher(), m_ShaderHotReloadHandle);
-            }
-            catch (const std::exception& e)
-            {
-                Logger::Log::Warning("Failed to unregister shader hot-reload bridge: {}", e.what());
-            }
-            m_ShaderHotReloadHandle = 0;
-        }
-
-        // Unregister core engine asset types
-        try
-        {
-            auto& typeRegistry = m_AssetManager->GetAssetTypeRegistry();
-            typeRegistry.UnregisterAssetType(AssetType::Audio);
-            typeRegistry.UnregisterAssetType(AssetType::Model);
-            Logger::Log::Info("Core asset types unregistered");
-        }
-        catch (const std::exception& e)
-        {
-            Logger::Log::Error("Exception unregistering core asset types: {}", e.what());
-        }
-
+        Engine::Renderer::ClipStore::Instance().DetachAssetEvents();
         m_AssetManager->Shutdown();
         m_AssetManager.reset();
 
@@ -1300,6 +1337,7 @@ void EngineCore::Shutdown()
     // EngineCore) and everything ticking worlds stopped at DisableRenderingLoop().
     // The worlds and their page stores are destroyed above, so nothing submits a read to the queue here.
     m_FileReadQueue.reset();
+    m_VideoEncodeChannel.reset();
     if (m_JobSystem)
     {
         m_JobSystem.reset();
@@ -1478,55 +1516,11 @@ EngineCore& EngineCore::GetInstance()
     return *s_Instance;
 }
 
-void EngineCore::EnableRenderingHotReload(Rendering::IDevice& device)
-{
-    if (!m_AssetManager)
-    {
-        Logger::Log::Warning("EnableRenderingHotReload called but AssetManager is not initialized");
-        return;
-    }
-    if (m_ShaderHotReloadHandle != 0)
-    {
-        Logger::Log::Info("Rendering hot-reload bridge already registered (handle={})", m_ShaderHotReloadHandle);
-        return;
-    }
-    try
-    {
-        m_ShaderHotReloadHandle = EngineIntegration::RegisterShaderHotReloadBridge(device, m_AssetManager->GetEventDispatcher());
-        Logger::Log::Info("Rendering hot-reload bridge registered (handle={})", m_ShaderHotReloadHandle);
-    }
-    catch (const std::exception& e)
-    {
-        Logger::Log::Error("Failed to register rendering hot-reload bridge: {}", e.what());
-        m_ShaderHotReloadHandle = 0;
-    }
-}
-
-void EngineCore::DisableRenderingHotReload()
-{
-    if (!m_AssetManager)
-    {
-        return;
-    }
-
-    if (m_ShaderHotReloadHandle != 0)
-    {
-        try
-        {
-            EngineIntegration::UnregisterShaderHotReloadBridge(m_AssetManager->GetEventDispatcher(), m_ShaderHotReloadHandle);
-            Logger::Log::Info("Rendering hot-reload bridge unregistered (handle={})", m_ShaderHotReloadHandle);
-        }
-        catch (const std::exception& e)
-        {
-            Logger::Log::Warning("Failed to unregister rendering hot-reload bridge: {}", e.what());
-        }
-        m_ShaderHotReloadHandle = 0;
-    }
-}
-
 void EngineCore::AddModuleSystemsToSchedule(ECS::SystemScheduleBuilder& schedule,
                                             Engine::Renderer::RenderServices* renderServices,
-                                            Audio::AudioSystem* audioSystem)
+                                            Audio::AudioSystem* audioSystem,
+                                            Rendering::MeshGPURegistry* headlessMeshRegistry,
+                                            Ocean::OceanRenderFeature* headlessOceanFeature)
 {
     if (audioSystem)
     {
@@ -1535,7 +1529,7 @@ void EngineCore::AddModuleSystemsToSchedule(ECS::SystemScheduleBuilder& schedule
     PhysicsECS::AddPhysicsSystemsToSchedule(schedule);
     TerrainECS::AddTerrainSystemsToSchedule(schedule, renderServices);
     CBTTerrainECS::AddCBTSystemsToSchedule(schedule, renderServices);
-    Ocean::AddOceanSystemsToSchedule(schedule, renderServices);
+    Ocean::AddOceanSystemsToSchedule(schedule, renderServices, headlessOceanFeature);
     // After the late hierarchy pass: a flare on a lamp under a moved body follows the lamp in the frame.
     schedule.Add<Engine::Renderer::LensFlareExtractionSystem>(
         "LensFlareExtraction", ECS::SystemPhase::Extraction, 7,
@@ -1547,11 +1541,32 @@ void EngineCore::AddModuleSystemsToSchedule(ECS::SystemScheduleBuilder& schedule
         {"RenderExtraction", "TerrainExtraction"},
         renderServices ? renderServices->GetDevice() : nullptr, renderServices);
     SplineECS::AddSplineSystemsToSchedule(schedule);
-    SplineRecipes::AddSplineRecipeSystemsToSchedule(schedule, renderServices);
+    if (Rendering::MeshGPURegistry* recipeMeshRegistry =
+            renderServices ? &renderServices->GetMeshGPURegistry() : headlessMeshRegistry)
+    {
+        SplineRecipes::AddSplineRecipeSystemsToSchedule(schedule, renderServices, *recipeMeshRegistry);
+    }
+    else
+    {
+        Logger::Log::Info("AddModuleSystemsToSchedule: omitting SplineRecipes (no RenderServices or headless MeshGPURegistry)");
+    }
     PathfindingECS::AddPathfindingSystemsToSchedule(schedule);
     SpatialGridECS::AddSpatialGridSystemsToSchedule(schedule);
     WindECS::AddWindSystemsToSchedule(schedule);
     AIECS::AiRegistry::Get().AddSystemsToSchedule(schedule);
+}
+
+void EngineCore::ResetHeadlessRuntimeState()
+{
+    if (!m_HeadlessState)
+        return;
+    m_HeadlessState->ModelReloadInvalidator = {};
+    if (m_HeadlessState->PendingInvalidations)
+    {
+        std::lock_guard<std::mutex> lock(m_HeadlessState->PendingInvalidations->Mutex);
+        m_HeadlessState->PendingInvalidations->Models.clear();
+    }
+    m_HeadlessState.reset();
 }
 
 namespace
@@ -1597,11 +1612,35 @@ bool EngineCore::EnableRenderingLoop(Engine::Renderer::RenderServices* renderSer
     try
     {
         m_RenderServices = renderServices;
+        ResetHeadlessRuntimeState();
+        if (!renderServices)
+        {
+            m_HeadlessState = MakeUnique<HeadlessRuntimeState>();
+            m_HeadlessState->MeshRegistry = MakeUnique<Rendering::MeshGPURegistry>();
+            m_HeadlessState->OceanFeature = MakeUnique<Ocean::OceanRenderFeature>();
+            m_HeadlessState->OceanFeature->SetDeterministicCpuOnly(true);
+            m_HeadlessState->PendingInvalidations =
+                std::make_shared<HeadlessRuntimeState::PendingModelInvalidationQueue>();
+            if (m_AssetManager)
+            {
+                std::shared_ptr<HeadlessRuntimeState::PendingModelInvalidationQueue> pendingInvalidations =
+                    m_HeadlessState->PendingInvalidations;
+                // Queue on whichever thread fired the asset event; RenderingLoop drains on the main thread.
+                m_HeadlessState->ModelReloadInvalidator = AssetReloadInvalidator(
+                    m_AssetManager->GetEventDispatcher(), AssetType::Model,
+                    [pendingInvalidations](const GUID& guid)
+                    {
+                        std::lock_guard<std::mutex> lock(pendingInvalidations->Mutex);
+                        pendingInvalidations->Models.push_back(guid);
+                    });
+            }
+        }
         m_RenderingLoop = MakeUnique<Engine::Renderer::RenderingLoop>();
         if (!m_RenderingLoop->Initialize(renderServices))
         {
             Logger::Log::Error("EnableRenderingLoop: initialization failed");
             m_RenderingLoop.reset();
+            ResetHeadlessRuntimeState();
             m_RenderingLoopEnabled = false;
             m_RenderServices = nullptr;
             return false;
@@ -1622,13 +1661,13 @@ bool EngineCore::EnableRenderingLoop(Engine::Renderer::RenderServices* renderSer
         // Initialize world services and register module pipeline node types.
         InitializeWorldServices();
         ApplyTerrainPageStoreLocation();
-        // A headless host passes no render services: there are no pipeline node types
-        // to register, and every scheduled system skips its render work, including the
-        // render-side systems that also produce terrain height and ocean buoyancy.
+        // A headless host passes no render services: there are no pipeline node types to
+        // register and GPU passes are skipped, while CPU terrain height pages, deterministic
+        // ocean buoyancy/flow, CPU skeleton/animation resolution, and CPU spline recipes run.
         if (!renderServices)
         {
-            Logger::Log::Info("EnableRenderingLoop: no render services (headless); the schedule "
-                              "runs without render work");
+            Logger::Log::Info("EnableRenderingLoop: no render services (headless); running CPU "
+                              "simulation, terrain pages, ocean, animation, and spline recipes without GPU passes");
         }
         else if (auto* nodeTypes = renderServices->Spine().GetPipelineNodeRegistry())
         {
@@ -1647,7 +1686,10 @@ bool EngineCore::EnableRenderingLoop(Engine::Renderer::RenderServices* renderSer
         Plugins::EnginePluginRegistry::Get().RegisterRenderPipelineNodes(pluginContext);
 
         auto& schedule = m_RenderingLoop->GetScheduleBuilder();
-        AddModuleSystemsToSchedule(schedule, renderServices, m_AudioSystem.get());
+        AddModuleSystemsToSchedule(
+            schedule, renderServices, m_AudioSystem.get(),
+            m_HeadlessState ? m_HeadlessState->MeshRegistry.get() : nullptr,
+            m_HeadlessState ? m_HeadlessState->OceanFeature.get() : nullptr);
         // Associate contributions with their plugin so reload reconciliation
         // can replace or retire that plugin's systems.
         for (Plugins::IEnginePlugin* plugin :
@@ -1675,6 +1717,7 @@ bool EngineCore::EnableRenderingLoop(Engine::Renderer::RenderServices* renderSer
         Logger::Log::Error("EnableRenderingLoop exception: {}", e.what());
         Plugins::EnginePluginRegistry::Get().SetLateRegistrationHandler({});
         m_RenderingLoop.reset();
+        ResetHeadlessRuntimeState();
         m_RenderingLoopEnabled = false;
         m_RenderServices = nullptr;
         return false;
@@ -1684,10 +1727,28 @@ bool EngineCore::EnableRenderingLoop(Engine::Renderer::RenderServices* renderSer
         Logger::Log::Error("EnableRenderingLoop unknown exception");
         Plugins::EnginePluginRegistry::Get().SetLateRegistrationHandler({});
         m_RenderingLoop.reset();
+        ResetHeadlessRuntimeState();
         m_RenderingLoopEnabled = false;
         m_RenderServices = nullptr;
         return false;
     }
+}
+
+Rendering::MeshGPURegistry* EngineCore::GetMeshRegistry() const
+{
+    if (m_RenderServices)
+        return &m_RenderServices->GetMeshGPURegistry();
+    return m_HeadlessState ? m_HeadlessState->MeshRegistry.get() : nullptr;
+}
+
+std::vector<GUID> EngineCore::TakeHeadlessModelsInvalidated()
+{
+    if (!m_HeadlessState || !m_HeadlessState->PendingInvalidations)
+        return {};
+    std::lock_guard<std::mutex> lock(m_HeadlessState->PendingInvalidations->Mutex);
+    std::vector<GUID> invalidated;
+    invalidated.swap(m_HeadlessState->PendingInvalidations->Models);
+    return invalidated;
 }
 
 void EngineCore::SetRenderingLoopAutoDrive(bool enabled)
@@ -1712,6 +1773,7 @@ void EngineCore::DisableRenderingLoop()
     Plugins::EnginePluginRegistry::Get().OnRuntimeShutdown();
     m_RenderingLoopEnabled = false;
     m_RenderingLoop.reset();
+    ResetHeadlessRuntimeState();
     m_RenderServices = nullptr;
     Logger::Log::Info("Engine-managed rendering loop disabled");
 }

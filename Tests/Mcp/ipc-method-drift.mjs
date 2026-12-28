@@ -2,8 +2,8 @@
 // registry. The C++ side (Apps/Editor/Source/DebugServer/**/*.cpp, RegisterHandler)
 // is authoritative; mcp/src/tools/**/*.ts is what MCP and the CLI expose.
 //
-// Both sides are read as TEXT, never imported or executed, so this runs in CI
-// before anything is built. That works only because ToolDef carries ipcMethod
+// Both sides are read as TEXT, never imported or executed, so this needs no
+// build. That works only because ToolDef carries ipcMethod
 // as a literal data field rather than a value computed inside run().
 //
 // A handler with no tool is not a bug by itself — some are deliberately

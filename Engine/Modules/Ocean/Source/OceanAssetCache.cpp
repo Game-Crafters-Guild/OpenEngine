@@ -7,11 +7,13 @@
 #include "Components/Rendering/Ocean.h"
 #include "Core/Engine.h"
 #include "Logger/Logger.h"
+#include "Ocean/OceanCpuTexture.h"
 #include "Ocean/OceanDepthCacheAsset.h"
 #include "Ocean/OceanFFTCollisionAsset.h"
 #include "Ocean/OceanPreset/OceanPresetAsset.h"
 #include "Ocean/OceanSettingsAsset.h"
 #include "Ocean/OceanTypes.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <string>
@@ -37,16 +39,25 @@ struct OceanAssetKind
     }
 };
 
-// A flow-map or wave-mask texture: the texture asset itself.
+// A flow-map or wave-mask texture: a CPU copy of its red and green channels. The renderer draws the same asset, so it
+// stays pinned.
 template <>
-struct OceanAssetKind<TextureAsset>
+struct OceanAssetKind<OceanCpuTextureRG>
 {
     static constexpr AssetType kType = AssetType::Texture;
     static constexpr const char* kNoun = "Ocean texture";
     static constexpr AssetResidency kResidency = AssetResidency::Pinned;
-    static std::shared_ptr<const TextureAsset> Take(const SharedPtr<Asset>& asset)
+    static std::shared_ptr<const OceanCpuTextureRG> Take(const SharedPtr<Asset>& asset)
     {
-        return std::dynamic_pointer_cast<const TextureAsset>(asset);
+        const SharedPtr<const TextureAsset> texture = std::dynamic_pointer_cast<const TextureAsset>(asset);
+        if (!texture)
+            return nullptr;
+        auto copy = std::make_shared<const OceanCpuTextureRG>(MakeOceanCpuTextureRG(*texture));
+        if (!copy->IsValid())
+            Logger::Log::Warning("Ocean texture '{}' gives buoyancy and water queries no flow and no wave mask: the CPU "
+                                 "cannot read its pixels. Set its Compression to Uncompressed",
+                                 PathToNativeUtf8(texture->GetPath()));
+        return copy;
     }
 };
 
@@ -100,9 +111,6 @@ bool TryParseOceanWaveSpectrumJson(const std::string& body,
     if (!doc.is_object())
         return false;
 
-    out.WindSpeed = JsonFloat(doc, "WindSpeed", out.WindSpeed);
-    out.WindSpeed = ClampNonNegativeFinite(out.WindSpeed);
-    out.WindDirectionDegrees = JsonFloat(doc, "WindDirectionDegrees", out.WindDirectionDegrees);
     out.Turbulence = JsonFloat(doc, "Turbulence", out.Turbulence);
     out.Multiplier = JsonFloat(doc, "Multiplier", out.Multiplier);
     out.Chop = JsonFloat(doc, "Chop", out.Chop);
@@ -155,11 +163,13 @@ namespace
 template <typename TData>
 std::unique_ptr<AssetLoadHandle> StartLoad(const GUID& guid)
 {
-    AssetManager& manager = EngineCore::GetInstance().GetAssetManager();
+    AssetManager* manager = EngineCore::GetInstance().TryGetAssetManager();
+    if (!manager)
+        return nullptr;
     AssetLoadRequest request;
-    request.AssetGuid = manager.GetRegistry().ResolveGuid(guid);
+    request.AssetGuid = manager->GetRegistry().ResolveGuid(guid);
     request.Residency = OceanAssetKind<TData>::kResidency;
-    auto handle = std::make_unique<AssetLoadHandle>(manager.LoadAsset(request));
+    auto handle = std::make_unique<AssetLoadHandle>(manager->LoadAsset(request));
     return handle->Future ? std::move(handle) : nullptr;
 }
 } // namespace
@@ -231,12 +241,23 @@ std::shared_ptr<const TData> OceanAssetCache<TData>::Find(const GUID& guid)
         entry.Changed = false;
         // A resident asset holds its reloaded data. Any other asset is requested again: its load failed,
         // or it left memory.
-        if (EngineCore::GetInstance().GetAssetManager().IsAssetLoaded(guid))
+        AssetManager* manager = EngineCore::GetInstance().TryGetAssetManager();
+        if (manager && manager->IsAssetLoaded(guid))
             TakeResident(guid, entry);
         else
             Request(guid, entry);
     }
     return entry.Data;
+}
+
+template <typename TData>
+std::shared_ptr<const TData> OceanAssetCache<TData>::Keep(const GUID& guid)
+{
+    Entry* entry = m_Entries.Find(guid);
+    if (!entry)
+        return nullptr;
+    entry->Asked = true;
+    return entry->Data;
 }
 
 template <typename TData>
@@ -249,6 +270,12 @@ template <typename TData>
 uint32 OceanAssetCache<TData>::TakeChangeLockCount()
 {
     return std::exchange(m_ChangeLocks, 0u);
+}
+
+template <typename TData>
+bool OceanAssetCache<TData>::HoldsReleasableEntries() const
+{
+    return OceanAssetKind<TData>::kResidency == AssetResidency::Transient && !m_Entries.Empty();
 }
 
 template <typename TData>
@@ -277,9 +304,11 @@ void OceanAssetCache<TData>::ReleaseUnasked(float32 deltaSeconds)
     if (m_Unasked.empty())
         return;
     // The asset manager keeps an asset that another user pinned.
-    AssetManager& manager = EngineCore::GetInstance().GetAssetManager();
-    for (const GUID& guid : m_Unasked)
-        manager.ReleaseTransientAsset(guid);
+    if (AssetManager* manager = EngineCore::GetInstance().TryGetAssetManager())
+    {
+        for (const GUID& guid : m_Unasked)
+            manager->ReleaseTransientAsset(guid);
+    }
 }
 
 template <typename TData>
@@ -350,7 +379,7 @@ template class OceanAssetCache<OceanPresetAsset>;
 template class OceanAssetCache<OceanSettingsAsset>;
 template class OceanAssetCache<OceanDepthCacheAsset>;
 template class OceanAssetCache<OceanFFTCollisionAsset>;
-template class OceanAssetCache<TextureAsset>;
+template class OceanAssetCache<OceanCpuTextureRG>;
 template class OceanAssetCache<Components::OceanWaveSpectrum>;
 
 } // namespace GameEngine::Ocean

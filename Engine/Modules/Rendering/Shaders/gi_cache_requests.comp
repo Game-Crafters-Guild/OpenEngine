@@ -1,0 +1,124 @@
+#version 460
+
+// Ingests the previous frame's GICacheRequests ring, reads the mipmapped diffuse material atlas once,
+// inserts cells via 32-bit atomicCompSwap, marks untestedSplit, and updates HAS_SIBLING on siblings.
+
+#define GE_GI_CACHE_PARAMS_BINDING 0
+#define GE_GI_CACHE_CHECK_BINDING 1
+#define GE_GI_CACHE_PAYLOAD_BINDING 2
+#define GE_GI_CACHE_REQUESTS_BINDING 3
+#define GE_GI_CACHE_REQUESTS_READONLY
+#define GE_GI_CACHE_WORKLIST_BINDING 4
+#define GE_GI_CACHE_GENCELLS_BINDING 5
+#include "Includes/gi_cache_common.glsl"
+#define GE_DDGI_NO_BUFFER_REFERENCE 1
+#include "Includes/ddgi_trace_common.glsl"
+#include "Includes/surface_io.glsl"
+
+// Material params, map table, and mipmapped diffuse/emissive atlas (read once at cell creation).
+layout(std430, set = 0, binding = 6) readonly buffer DDGIMaterialBuffer
+{
+    GE_DDGIMaterialData ge_ddgiMaterials[];
+};
+#include "Includes/material_row_index.glsl"
+
+layout(std430, set = 0, binding = 7) readonly buffer DDGIMapTable
+{
+    GE_DDGIMaterialMapRecord ge_ddgiMapTable[];
+};
+
+layout(set = 0, binding = 8) uniform sampler2DArray ge_ddgiMapAtlas;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main()
+{
+    uint reqIdx = gl_GlobalInvocationID.x;
+    uint readSlot = GICacheParams.uMisc.y & 1u;
+    uint count = min(ge_giCacheReqHeader[0][readSlot], GICacheParams.uConfig.y);
+    if (reqIdx >= count)
+        return;
+
+    uint capacity = GICacheParams.uConfig.x;
+    uint cBase = (GICacheParams.uStateFlags.w & 1u) * GE_GI_COUNTER_SLOT_STRIDE;
+    atomicAdd(ge_giCacheWorklists[cBase + GE_GI_CNT_REQUESTS_INGESTED], 1u);
+
+    GE_GICacheRequest req = ge_giCacheRequests[reqIdx];
+    vec3 posRelAnchor = req.PosAndNormalBody.xyz;
+    vec3 normalWS;
+    uint bodyId;
+    GE_GICacheUnpackNormalBody(floatBitsToUint(req.PosAndNormalBody.w), normalWS, bodyId);
+
+    uint metaY = req.Meta.y;
+    uint level = metaY & 0xFu;
+    uint subBit = (metaY & GE_GI_REQ_SUB_BIT) != 0u ? 1u : 0u;
+    bool isPrebaked = (metaY & GE_GI_REQ_PREBAKED_BIT) != 0u;
+    bool isEmitter = (metaY & GE_GI_REQ_EMITTER_BIT) != 0u;
+
+    vec3 diffuse = vec3(0.5);
+    vec3 emission = vec3(0.0);
+    if (isPrebaked)
+    {
+        uint rgb24 = (metaY >> 8u) & 0xFFFFFFu;
+        diffuse = vec3(float(rgb24 & 0xFFu), float((rgb24 >> 8u) & 0xFFu), float((rgb24 >> 16u) & 0xFFu)) *
+                  (1.0 / 255.0);
+        emission = GE_UnpackRGB9E5(req.Meta.w);
+    }
+    else
+    {
+        uint matIdx = (metaY >> 8u) & 0xFFFFFFu;
+        GE_DDGIMaterialData mat = ge_ddgiMaterials[GE_MATERIAL_ROW_INDEX(ge_ddgiMaterials, matIdx)];
+        GE_DDGIMaterialMapRecord maps = ge_ddgiMapTable[GE_MATERIAL_ROW_INDEX(ge_ddgiMapTable, matIdx)];
+        float cellSize = max(uintBitsToFloat(req.Meta.w), GE_GI_CACHE_FINEST_CELL_SIZE);
+        vec2 hitUV = unpackHalf2x16(req.Meta.z);
+        GE_DDGIResolveMaterialSurface(ge_ddgiMapAtlas, mat, maps, hitUV, cellSize, isEmitter,
+                                      diffuse, emission);
+    }
+
+    uint h1, chk;
+    ivec3 secOff, keySecOff;
+    vec3 locInSec, keyLocInSec;
+    uvec3 locCell;
+    GE_GICacheComputeKeyFullFromAnchor(posRelAnchor, GICacheParams.uPrevAnchorSector.xyz, normalWS, level,
+                                       bodyId, subBit, h1, chk, secOff, locInSec, keySecOff, keyLocInSec,
+                                       locCell);
+
+    if (any(lessThan(secOff, ivec3(-512))) || any(greaterThan(secOff, ivec3(511))))
+    {
+        atomicAdd(ge_giCacheWorklists[cBase + GE_GI_CNT_FAILED_INSERTS], 1u);
+        return;
+    }
+
+    bool inserted = false;
+    uint slot = GE_GICacheFindOrInsertSlot(h1, chk, capacity, inserted);
+    if (slot == GE_GI_CACHE_INVALID_SLOT)
+    {
+        atomicAdd(ge_giCacheWorklists[cBase + GE_GI_CNT_FAILED_INSERTS], 1u);
+        return;
+    }
+    if (!inserted)
+        return;
+
+    ivec3 storeAbsSector = GICacheParams.uOriginSector.xyz + secOff;
+    uint gen8 = GE_GICacheResolveGeneration(storeAbsSector, locInSec) & 0xFFu;
+    uint flags4 = ((subBit == 0u) ? GE_GI_CELL_FLAG_UNTESTED_SPLIT : 0u) |
+                  (isEmitter ? GE_GI_CELL_FLAG_IS_EMITTER : 0u);
+    GE_GICacheWriteNewCell(slot, capacity, secOff, locInSec, normalWS, bodyId, diffuse, emission, level,
+                           flags4, gen8, vec3(0.0), GICacheParams.uMisc.x, 0u);
+    atomicAdd(ge_giCacheWorklists[cBase + GE_GI_CNT_REQUESTS_INSERTED], 1u);
+
+    // Sibling creation stamps HAS_SIBLING on an already-published primary entry for telemetry.
+    if (subBit == 1u)
+    {
+        uint primH1, primChk;
+        ivec3 keyAbsSector = GICacheParams.uOriginSector.xyz + keySecOff;
+        uvec4 primKw = GE_GICachePackKeyWords(bodyId, level, GE_GICacheNormalBin(normalWS), 0u, keyAbsSector, locCell);
+        GE_GICacheHashKey(primKw, primH1, primChk);
+        uint primSlot = GE_GICacheFindSlot(primH1, primChk, capacity);
+        if (primSlot != GE_GI_CACHE_INVALID_SLOT &&
+            (atomicOr(ge_giCachePayload[6u * capacity + primSlot], 0u) & GE_GI_P6_PAYLOAD_READY) != 0u)
+        {
+            atomicOr(ge_giCachePayload[4u * capacity + primSlot], GE_GI_CELL_FLAG_HAS_SIBLING << 28u);
+        }
+    }
+}

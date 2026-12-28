@@ -455,7 +455,7 @@ void ScrollView::ScrollTowardPointerNearEdge(Mathematics::Vector2 pointer, std::
 	{
     if (e.Id == kEventScroll && e.CurrentTarget == this)
     {
-        if (Input::IsPrimaryShortcutModifier(e.Mods))
+        if (Input::IsPrimaryModifierHeld(e.Mods))
         {
             const ResolvedStyle& rs = GetResolvedStyle();
             if (rs.GetCustomNumber(HashStringId("--ui_scrollview_primary_modifier_passthrough")).value_or(0.0f) > 0.0f)

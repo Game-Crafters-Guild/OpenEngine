@@ -1,6 +1,7 @@
 #include "ECS/Component/ComponentRegistry.h"
 #include "ECS/BlobComponent.h"
 #include "ECS/Component/ComponentFactory.h"
+#include "ECS/Component/ComponentFieldRegistry.h"
 #include "ECS/ECS.h"
 #include "ECS/Entity.h"  // For World class definition
 #include "ECS/World.h"   // For Archetype class definition
@@ -9,6 +10,8 @@
 #include "Types/StringUtils.h"
 
 #include <atomic>
+#include <mutex>
+#include <utility>
 
 namespace GameEngine {
 namespace ECS {
@@ -25,9 +28,33 @@ using ComponentsMap   = std::unordered_map<ComponentTypeId, ComponentRegistry::C
 using NamesMap        = std::unordered_map<std::string, ComponentTypeId>;
 using HandlersMap     = std::unordered_map<ComponentTypeId, std::unique_ptr<IComponentHandler>>;
 
-static std::atomic<ComponentsMap*> g_externalComponents{nullptr};
-static std::atomic<NamesMap*>      g_externalNames{nullptr};
-static std::atomic<HandlersMap*>   g_externalHandlers{nullptr};
+// A registration that a purge dropped.
+struct PurgedComponent
+{
+    ComponentRegistry::ComponentInfo Info;
+    bool DoNotSerialize = false; // no file holds the type by its name, so its loss stops no save
+};
+
+// Holds the component maps and the mutex of `Map` together so GetComponentsPtr redirects them across modules.
+struct ComponentsStorage
+{
+    ComponentsMap Map;
+    std::unordered_map<ComponentTypeId, PurgedComponent> Purged; // main thread only, as every use of a purge
+    std::mutex Mutex;
+};
+
+static std::atomic<ComponentsStorage*> g_externalComponents{nullptr};
+static std::atomic<NamesMap*>          g_externalNames{nullptr};
+static std::atomic<HandlersMap*>       g_externalHandlers{nullptr};
+
+ComponentsStorage& GetComponentsStorage()
+{
+    auto* ext = g_externalComponents.load(std::memory_order_acquire);
+    if (ext)
+        return *ext;
+    static ComponentsStorage s_Components;
+    return s_Components;
+}
 
 // Only this handler's dispatch belongs to the engine rather than a native
 // module. GetHandler handles absent registrations; dynamic_cast also accepts
@@ -51,10 +78,12 @@ BlobComponentHandler* FindEngineOwnedBlobHandler(ComponentTypeId typeId)
 // ---------------------------------------------------------------------------
 std::unordered_map<ComponentTypeId, ComponentRegistry::ComponentInfo>& ComponentRegistry::GetComponents()
 {
-    auto* ext = g_externalComponents.load(std::memory_order_acquire);
-    if (ext) return *ext;
-    static ComponentsMap s_Components;
-    return s_Components;
+    return GetComponentsStorage().Map;
+}
+
+std::mutex& ComponentRegistry::GetComponentsMutex()
+{
+    return GetComponentsStorage().Mutex;
 }
 
 std::unordered_map<std::string, ComponentTypeId>& ComponentRegistry::GetNameToTypeId()
@@ -76,13 +105,13 @@ std::unordered_map<ComponentTypeId, std::unique_ptr<IComponentHandler>>& Compone
 // ---------------------------------------------------------------------------
 // Public cross-module state sharing API
 // ---------------------------------------------------------------------------
-void* ComponentRegistry::GetComponentsPtr()   { return &GetComponents(); }
+void* ComponentRegistry::GetComponentsPtr()   { return &GetComponentsStorage(); }
 void* ComponentRegistry::GetNameToTypeIdPtr()  { return &GetNameToTypeId(); }
 void* ComponentRegistry::GetHandlersPtr()      { return &GetHandlers(); }
 
 void ComponentRegistry::SetExternalRegistryState(void* components, void* nameToTypeId, void* handlers)
 {
-    g_externalComponents.store(static_cast<ComponentsMap*>(components), std::memory_order_release);
+    g_externalComponents.store(static_cast<ComponentsStorage*>(components), std::memory_order_release);
     g_externalNames.store(static_cast<NamesMap*>(nameToTypeId), std::memory_order_release);
     g_externalHandlers.store(static_cast<HandlersMap*>(handlers), std::memory_order_release);
 }
@@ -128,6 +157,7 @@ ComponentTypeId ComponentRegistry::FindByName(std::string_view name)
 {
     if (name.empty())
         return 0;
+    std::lock_guard<std::mutex> lock(GetComponentsMutex());
     for (const auto& [typeId, info] : GetComponents())
     {
         const std::string_view canonical = info.Name;
@@ -154,6 +184,13 @@ ComponentTypeId ComponentRegistry::RegisterBlobComponent(const std::string& name
         auto infoIt = GetComponents().find(existingId);
         if (infoIt != GetComponents().end())
         {
+            // The typed handler of a type that came back after a purge is of code outside the module. A blob takes its
+            // place, because only a blob gets another size when the layout migrates.
+            if (!infoIt->second.Module.IsSet() && ActiveLoadReplaces(infoIt->second))
+            {
+                infoIt->second.Size = sizeBytes;
+                GetHandlers()[existingId] = std::make_unique<BlobComponentHandler>(existingId, name, sizeBytes);
+            }
             if (infoIt->second.Size != sizeBytes)
             {
                 // Two definitions of the same component name with different layouts:
@@ -170,7 +207,7 @@ ComponentTypeId ComponentRegistry::RegisterBlobComponent(const std::string& name
             // A C++ handler may still view the old module's table; its typed
             // registrar must replace that view before clearing the pin.
             const bool hasEngineOwnedDispatch = FindEngineOwnedBlobHandler(existingId) != nullptr;
-            if (GetActiveRegistrationModule().Supersedes(infoIt->second.Module) && hasEngineOwnedDispatch)
+            if (ActiveLoadReplaces(infoIt->second) && hasEngineOwnedDispatch)
                 infoIt->second.Module = GetActiveRegistrationModule();
         }
         return existingId;
@@ -198,7 +235,10 @@ ComponentTypeId ComponentRegistry::RegisterBlobComponent(const std::string& name
     info.TypeId = typeId;
     info.Module = GetActiveRegistrationModule();
 
-    GetComponents()[typeId] = info;
+    {
+        std::lock_guard<std::mutex> lock(GetComponentsMutex());
+        GetComponents().emplace(typeId, std::move(info));
+    }
     GetNameToTypeId()[name] = typeId;
     GetHandlers()[typeId] = std::make_unique<BlobComponentHandler>(typeId, name, sizeBytes);
 
@@ -214,7 +254,10 @@ bool ComponentRegistry::UnregisterComponentForTests(ComponentTypeId typeId)
         return false;
     GetNameToTypeId().erase(infoIt->second.Name);
     GetHandlers().erase(typeId);
-    comps.erase(infoIt);
+    {
+        std::lock_guard<std::mutex> lock(GetComponentsMutex());
+        comps.erase(infoIt);
+    }
     return true;
 }
 
@@ -228,12 +271,20 @@ std::size_t ComponentRegistry::PurgeModuleComponents(std::string_view moduleId, 
     {
         if (it->second.Module.Matches(moduleId, generation))
         {
-            Logger::Log::Warning("[ECS] Component '{}' purged: its module '{}' (generation {}) failed to "
-                                 "load and is being unmapped",
-                                 it->second.Name, it->second.Module.ModuleId, generation);
+            Logger::Log::Info("[ECS] Component '{}' purged: its module '{}' (generation {}) is not loaded now",
+                              it->second.Name, it->second.Module.ModuleId, generation);
             GetNameToTypeId().erase(it->second.Name);
             GetHandlers().erase(it->first);
-            it = comps.erase(it);
+            {
+                std::lock_guard<std::mutex> lock(GetComponentsMutex());
+                // A module can be the first that names the enable-state tag of an engine component. A file holds the
+                // state as the "enabled" line of that component.
+                const bool doNotSerialize =
+                    IsEnableStateTag(it->first) || ComponentFieldRegistry::IsComponentDoNotSerialize(it->first);
+                GetComponentsStorage().Purged.insert_or_assign(it->first,
+                                                               PurgedComponent{std::move(it->second), doNotSerialize});
+                it = comps.erase(it);
+            }
             ++purged;
         }
         else
@@ -242,6 +293,41 @@ std::size_t ComponentRegistry::PurgeModuleComponents(std::string_view moduleId, 
         }
     }
     return purged;
+}
+
+const ComponentRegistry::ComponentInfo* ComponentRegistry::GetPurgedComponentInfo(ComponentTypeId typeId)
+{
+    const auto& purged = GetComponentsStorage().Purged;
+    const auto it = purged.find(typeId);
+    if (it == purged.end() || it->second.DoNotSerialize)
+        return nullptr;
+    // Code outside the module that only names the type registers it with no owner and no fields, so no save writes it.
+    const ComponentInfo* registered = GetComponentInfo(typeId);
+    const bool isSaved = registered && (registered->Module.IsSet() ||
+                                        !ComponentFieldRegistry::GetCanonicalName(typeId).empty());
+    return isSaved ? nullptr : &it->second.Info;
+}
+
+bool ComponentRegistry::ActiveLoadReplaces(const ComponentInfo& existing)
+{
+    const ModuleRegistrationStamp& active = GetActiveRegistrationModule();
+    if (existing.Module.IsSet())
+        return active.Supersedes(existing.Module);
+    const auto& purged = GetComponentsStorage().Purged;
+    const auto it = purged.find(existing.TypeId);
+    return it != purged.end() && active.Supersedes(it->second.Info.Module);
+}
+
+void ComponentRegistry::Clear()
+{
+    {
+        std::lock_guard<std::mutex> lock(GetComponentsMutex());
+        GetComponents().clear();
+    }
+    GetComponentsStorage().Purged.clear();
+    GetNameToTypeId().clear();
+    GetHandlers().clear();
+    Logger::Log::Debug("[ECS] Component registry cleared");
 }
 
 std::size_t ComponentRegistry::CountSupersededModuleComponents(std::string_view moduleId,
@@ -275,17 +361,20 @@ void ComponentRegistry::RecordModuleComponentDefaults(ComponentTypeId typeId, co
     ComponentFactory::RegisterDefaultBytes(typeId, defaultBytes, size, /*addable=*/false);
 }
 
-bool ComponentRegistry::UpdateBlobComponentSize(ComponentTypeId typeId, std::size_t newSize)
+bool ComponentRegistry::UpdateComponentLayout(ComponentTypeId typeId, std::span<const std::uint8_t> newDefaults)
 {
     auto& comps = GetComponents();
     auto infoIt = comps.find(typeId);
     if (infoIt == comps.end())
         return false;
 
-    infoIt->second.Size = newSize;
+    ComponentInfo& info = infoIt->second;
+    info.Size = newDefaults.size();
+    if (!info.RequirementDefault.empty())
+        info.RequirementDefault.assign(newDefaults.begin(), newDefaults.end());
 
     if (auto* blob = FindEngineOwnedBlobHandler(typeId))
-        blob->SetSize(newSize);
+        blob->SetSize(newDefaults.size());
     return true;
 }
 

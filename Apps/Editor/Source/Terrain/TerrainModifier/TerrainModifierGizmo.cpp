@@ -4,6 +4,7 @@
 #include <cmath>
 #include <vector>
 
+#include "Core/CpuProfiler.h"
 #include "Terrain/TerrainModifier/TerrainModifierGizmoGeometry.h"
 #include "TerrainECS/SurfaceHeightQuery.h"
 
@@ -17,6 +18,7 @@
 #include "Core/Engine.h"
 #include "ECS/Components.h"
 #include "ECS/ECS.h"
+#include "ECS/ECSTemplates.h"
 #include "ECS/Query.h"
 #include "Engine/Rendering/RenderServices.h"
 #include "Scene/TerrainPicking.h"
@@ -360,6 +362,7 @@ void TerrainModifierGizmo::SetHovered(GameEngine::ECS::EntityHandle entity)
 
 void TerrainModifierGizmo::Render(GizmoRenderContext& context)
 {
+    GE_CPU_PROFILE_SCOPE("Gizmo.TerrainModifiers");
     if (m_SelectedEntities.empty() && !m_HoveredEntity.IsValid())
         return;
 

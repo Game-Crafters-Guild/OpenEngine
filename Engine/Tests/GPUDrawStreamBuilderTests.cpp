@@ -16,7 +16,7 @@
 #include "BatchTableTesting.h"
 #include "Source/Core/RowPathLimits.h"
 #include "Source/Core/ScatterStatsReadback.h"
-#include "TestDeviceHelper.h"
+#include "SharedHeadlessDevice.h"
 
 #include <cstdint>
 #include <cstring>
@@ -68,7 +68,7 @@ class GPUDrawStreamBuilderTest : public ::testing::Test
   protected:
     void SetUp() override
     {
-        m_Device = CreateVulkanDeviceFast();
+        m_Device = MakeHeadlessDevice();
         if (!m_Device)
             GTEST_SKIP() << "No Vulkan device available";
 
@@ -121,6 +121,31 @@ TEST(GPUDrawStreamShadowSurvivors, LookupMatchesViewCascadePhaseElseUnknown)
     EXPECT_EQ(GPUDrawStreamBuilder::LookupShadowSurvivors(stats, 3u, 1u, Phase::A), kUnknown);
     EXPECT_EQ(GPUDrawStreamBuilder::LookupShadowSurvivors(stats, 9u, 0u, Phase::A), kUnknown);
     EXPECT_EQ(GPUDrawStreamBuilder::LookupShadowSurvivors({}, 3u, 0u, Phase::A), kUnknown);
+}
+
+// A cascade's static count sums the split phases of its slices. A deferred phase or a phase that did not split adds
+// nothing, and a cascade with no split phase reads as unknown.
+TEST(GPUDrawStreamShadowSurvivors, StaticCasterLookupSumsTheSplitPhasesOfOneCascade)
+{
+    using Stat = GPUDrawStreamBuilder::ShadowArcSliceStat;
+    const uint32_t kUnknown = GPUDrawStreamBuilder::kShadowSurvivorsUnknown;
+    Stat splitA{3u, 1u, 0u, 50u, 0u};
+    splitA.staticCasters = 30u;
+    Stat splitB{3u, 1u, 1u, 9u, 0u};
+    splitB.staticCasters = 4u;
+    const Stat headsOnly{3u, 2u, 0u, 20u, 0u};
+    Stat deferred{3u, 3u, 0u, 0u, 0u};
+    deferred.staticCasters = 7u;
+    deferred.deferred = true;
+    Stat emptySplit{3u, 0u, 0u, 0u, 0u};
+    emptySplit.staticCasters = 0u;
+    const std::vector<Stat> stats{splitA, splitB, headsOnly, deferred, emptySplit};
+
+    EXPECT_EQ(GPUDrawStreamBuilder::LookupShadowStaticCasters(stats, 3u, 1u), 34u);
+    EXPECT_EQ(GPUDrawStreamBuilder::LookupShadowStaticCasters(stats, 3u, 0u), 0u) << "a split with no static record";
+    EXPECT_EQ(GPUDrawStreamBuilder::LookupShadowStaticCasters(stats, 3u, 2u), kUnknown) << "a heads-only scatter";
+    EXPECT_EQ(GPUDrawStreamBuilder::LookupShadowStaticCasters(stats, 3u, 3u), kUnknown) << "a deferred slice";
+    EXPECT_EQ(GPUDrawStreamBuilder::LookupShadowStaticCasters(stats, 4u, 1u), kUnknown);
 }
 
 TEST(GPUDrawStreamBuilderBarrierTest, StreamReadyBarrierIncludesTransferZeroFillAndComputeWrites)
@@ -217,7 +242,6 @@ TEST_F(GPUDrawStreamBuilderTest, ShutdownClearsArenaState)
     m_Builder->Shutdown();
     EXPECT_EQ(m_Builder->GetPendingSliceCount(), 0u);
     EXPECT_EQ(m_Builder->GetRangeCount(), 0u);
-    EXPECT_EQ(m_Builder->GetSharedIndirectionAddress(), 0ull);
 }
 
 // Mechanism anchor for the macOS/MoltenVK ghost-draw bug (`1f185dea`): on
@@ -678,8 +702,7 @@ TEST(BuildColorBatchTableDeathTest, DomainDisjointnessAssertFiresOnAliasingClass
 // ---- Grouped tables (draw consolidation) -----------------------------------
 // The meshPoolGroup span remaps the mesh axis to geometry-bind group ids,
 // merging rows across meshes that share pools. Σ capacities is invariant; the
-// empty span keeps today's per-mesh tables bit-for-bit (the
-// GE_DRAW_CONSOLIDATION=0 contract).
+// empty span keeps the per-mesh tables.
 
 TEST(BuildGroupedTables, MergesRowsAcrossMeshesSharingPoolGroup)
 {
@@ -995,12 +1018,35 @@ TEST(GPUDrawStreamScatterLayout, HasSixteenStorageBufferBindings)
     EXPECT_NE(layout.bindings[15].flags & kDescriptorBindingReadOnlyStorage, 0u);
 }
 
-static_assert(sizeof(GPUDrawStreamBuilder::ScatterPushConstants) == 100,
-              "the PC block is 100 B of a 128 B limit (Metal and WebGPU): 10 arena/eye/routing words + the "
+// An entry for each row, each block of 128 rows and each group of 128 blocks.
+TEST(GPUDrawStreamRowSums, SlotsCoverTheRowsTheirBlocksAndTheGroupsOfBlocks)
+{
+    EXPECT_EQ(GPUDrawStreamBuilder::RowSumSlots(0u), 0u);
+    EXPECT_EQ(GPUDrawStreamBuilder::RowSumSlots(1u), 1u + 1u + 1u);
+    EXPECT_EQ(GPUDrawStreamBuilder::RowSumSlots(128u), 128u + 1u + 1u);
+    EXPECT_EQ(GPUDrawStreamBuilder::RowSumSlots(129u), 129u + 2u + 1u);
+    EXPECT_EQ(GPUDrawStreamBuilder::RowSumSlots(16384u), 16384u + 128u + 1u);
+    EXPECT_EQ(GPUDrawStreamBuilder::RowSumSlots(16385u), 16385u + 129u + 2u);
+}
+
+TEST(GPUDrawStreamRowPassLayout, OnlyTheTableAndTheRowRunsAreReadOnly)
+{
+    const auto layout = GPUDrawStreamBuilder::MakeRowPassDescriptorSetLayout();
+    ASSERT_EQ(layout.bindings.size(), 6u);
+    for (const auto& binding : layout.bindings)
+    {
+        // Includes/draw_stream_row_passes.glsl has the batch table at 0; draw_stream_group_compact.comp the row runs at 1.
+        const bool readOnly = (binding.flags & kDescriptorBindingReadOnlyStorage) != 0;
+        EXPECT_EQ(readOnly, binding.binding < 2u) << "binding " << binding.binding;
+    }
+}
+
+static_assert(sizeof(GPUDrawStreamBuilder::ScatterPushConstants) == 112,
+              "the PC block is 112 B of a 128 B limit (Metal and WebGPU): 10 arena/eye/routing words + the "
               "per-slice statsBase + the consolidation meshGroupMode + the five LOD crossfade words (clock, "
               "1/duration, tail-active, tail cursor base, tail record base) + the rendered level and phase "
-              "history gate + the three origin sector words + the four caster class block bases; the other "
-              "level inputs are the slice's ScatterSliceLevel record; must match "
+              "history gate + three origin sector words + four caster class block bases + three draw plane words. "
+              "The block must match "
               "draw_command_scatter.comp's push_constant block");
 static_assert(GPUDrawStreamBuilder::kClassModeOff == 0u
                   && GPUDrawStreamBuilder::kClassModeShadow == 1u

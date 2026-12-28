@@ -534,6 +534,75 @@ std::shared_ptr<const std::vector<uint8_t>> CompileStage(const char* source, sha
 
 } // namespace
 
+// Both pipelines need their own state and fragment function. Their vertex input is identical.
+TEST(MetalShippedLibraries, RuntimeVertexFunctionSurvivesAPassFormatChange)
+{
+    ScopedPrecompiledShaderFiles files({});
+    auto device = CreateHeadlessMetalDevice();
+    ASSERT_NE(device, nullptr);
+    auto& metal = static_cast<MetalDevice&>(*device);
+    GraphicsPipelineDesc desc{};
+    desc.Kind = GraphicsPipelineKind::VertexFragment;
+    desc.VertexShader = CompileStage(kVertex, shaderc_vertex_shader, "pass.vert");
+    desc.PixelShader = CompileStage(kFragment, shaderc_fragment_shader, "pass.frag");
+    PipelineFormatKey formats{};
+    formats.ColorCount = 1;
+    const auto before = metal.GetStageLibraryCounts();
+    for (TextureFormat color : {TextureFormat::BGRA8_UNORM, TextureFormat::R16G16B16A16_FLOAT})
+    {
+        formats.ColorFormats[0] = color;
+        const PipelineHandle pipeline = metal.CreateConcreteGraphicsPipeline(desc, formats);
+        ASSERT_TRUE(pipeline.IsValid());
+        metal.DestroyPipeline(pipeline);
+    }
+    const auto after = metal.GetStageLibraryCounts();
+    EXPECT_EQ(after.Shipped, before.Shipped);
+    EXPECT_EQ(after.Compiled - before.Compiled, 3u);
+    EXPECT_EQ(after.ReusedVertices - before.ReusedVertices, 1u);
+}
+
+// Use one real Metal function under synthetic keys so exercising both limits needs just one compile.
+TEST(MetalShippedLibraries, RuntimeVerticesCheckBothInputsAndReleaseTheLeastRecentEntries)
+{
+    auto device = CreateHeadlessMetalDevice();
+    ASSERT_NE(device, nullptr);
+    auto* gpu = static_cast<MetalDevice&>(*device).GetMTLDevice();
+    const auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+    const auto options = NS::TransferPtr(MakeMetalCompileOptions());
+    NS::Error* error = nullptr;
+    const auto* source = NS::String::string("#include <metal_stdlib>\nvertex float4 vert() { return float4(0); }",
+                                            NS::UTF8StringEncoding);
+    const auto library = NS::TransferPtr(gpu->newLibrary(source, options.get(), &error));
+    ASSERT_NE(library.get(), nullptr);
+    auto fn = NS::TransferPtr(library->newFunction(NS::String::string("vert", NS::UTF8StringEncoding)));
+    ASSERT_NE(fn.get(), nullptr);
+    MetalVertexFunctions cache;
+    for (unsigned i = 0; i < 64; ++i)
+        cache.Remember(std::to_string(i), "vert", fn.get());
+    EXPECT_EQ(cache.Acquire("0", "name"), nullptr);
+    EXPECT_EQ(cache.Acquire("x", "vert"), nullptr);
+    const auto held = NS::TransferPtr(cache.Acquire("0", "vert"));
+    ASSERT_EQ(held.get(), fn.get());
+    cache.Remember("64", "vert", fn.get());
+    EXPECT_EQ(cache.Acquire("1", "vert"), nullptr);
+    EXPECT_EQ(NS::TransferPtr(cache.Acquire("0", "vert")).get(), fn.get());
+
+    cache.Clear();
+    EXPECT_EQ(cache.Acquire("0", "vert"), nullptr);
+    const std::string large(600u * 1024u, 'a');
+    cache.Remember(std::string(large), "vert", fn.get());
+    ASSERT_EQ(NS::TransferPtr(cache.Acquire(large, "vert")).get(), fn.get());
+    cache.Remember(std::string(large.size(), 'b'), "vert", fn.get());
+    EXPECT_EQ(cache.Acquire(large, "vert"), nullptr);
+    cache.Remember(std::string(2u << 20, 'c'), "vert", fn.get());
+    EXPECT_EQ(cache.Acquire(std::string(2u << 20, 'c'), "vert"), nullptr);
+    EXPECT_EQ(NS::TransferPtr(cache.Acquire(std::string(large.size(), 'b'), "vert")).get(), fn.get());
+
+    fn.reset();
+    cache.Clear();
+    EXPECT_EQ(held->functionType(), MTL::FunctionTypeVertex);
+}
+
 // A development run records every stage of a graphics pipeline: vertex and fragment, and mesh and task.
 TEST(MetalShippedLibraries, DevelopmentRunRecordsEveryGraphicsStage)
 {
@@ -607,6 +676,53 @@ TEST(MetalShippedLibraries, RecordedStageInALooseSpirvFileBakes)
     EXPECT_EQ(bake.RecordedStages, 1u);
     EXPECT_EQ(bake.ResolvedStages, 1u);
     EXPECT_EQ(bake.CompiledStages, 1u);
+}
+
+// The bake takes stages and compiled libraries byte for byte. A line end, a zero byte or a 0x1A, which ends a
+// text file on some systems, neither changes nor ends the bytes.
+TEST(MetalShippedLibraries, BytesThatATextReaderChangesPassTheBakeUnchanged)
+{
+    const std::string textBytes{'\r', '\n', '\0', '\x1A'};
+    // The added constant puts the same four bytes into the stage's SPIR-V.
+    std::string source = kKernel;
+    source.replace(source.find("7u"), 2, "0x1A000A0Du");
+    Kernel kernel = MakeKernel();
+    kernel.Spirv =
+        std::make_shared<const std::vector<uint8_t>>(CompileGlsl(source.c_str(), shaderc_compute_shader, "k.comp"));
+    ASSERT_NE(std::search(kernel.Spirv->begin(), kernel.Spirv->end(), textBytes.begin(), textBytes.end()),
+              kernel.Spirv->end());
+
+    const std::filesystem::path dir = TestDirectory("bytes");
+    std::ofstream(dir / "ShaderStages.txt", std::ios::binary)
+        << FormatShaderStageRecord(MakeShaderStageRecord(*kernel.Spirv, "comp", std::span(&kernel.Layout, 1), nullptr))
+        << '\n';
+    std::vector<uint8_t> package;
+    const ShaderPackageChunkSource chunk{"cs-spv", *kernel.Spirv};
+    ASSERT_TRUE(WriteShaderPackageContainer(std::span(&chunk, 1), package));
+    const std::pair<const char*, std::span<const uint8_t>> files[] = {{"kernel.shaderpkg", package},
+                                                                      {"kernel.comp.spv", *kernel.Spirv}};
+    const std::string library = "library" + textBytes + textBytes;
+    for (const auto& [name, bytes] : files)
+    {
+        SCOPED_TRACE(name);
+        const std::filesystem::path roots[] = {dir / std::filesystem::path(name).extension().string().substr(1)};
+        std::filesystem::create_directories(roots[0]);
+        std::ofstream(roots[0] / name, std::ios::binary)
+            .write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        const MetalLibraryBake bake = BakeMetalLibraries(
+            dir / "ShaderStages.txt", roots, dir / "Work",
+            [&library](std::span<const MetalLibraryCompileJob> jobs, std::span<const std::string>) {
+                for (const MetalLibraryCompileJob& job : jobs)
+                    std::ofstream(job.Library, std::ios::binary) << library;
+            });
+        EXPECT_EQ(bake.ResolvedStages, 1u);
+        uint64_t optionsHash = 0;
+        std::vector<MetalLibraryArchiveEntry> entries;
+        std::string error;
+        ASSERT_TRUE(ReadMetalLibraryArchive(bake.Archive, optionsHash, entries, error)) << error;
+        ASSERT_EQ(entries.size(), 1u);
+        EXPECT_EQ(std::string(entries[0].Library.begin(), entries[0].Library.end()), library);
+    }
 }
 
 // A recorded stage that did not translate or compile is named, so that an export can say which stage the

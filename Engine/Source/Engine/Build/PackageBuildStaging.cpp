@@ -7,7 +7,7 @@
 #include "NativeScripting/BuildCacheRecord.h"
 #include "NativeScripting/EngineBuildIdentity.h"
 #include "NativeScripting/PrebuiltModuleBinaries.h"
-#include "NativeScripting/ToolchainFingerprint.h"
+#include "Types/PathUtils.h"
 
 #include <algorithm>
 #include <system_error>
@@ -40,22 +40,17 @@ std::vector<const PackageCodeModule*> CppRuntimeModulesOf(
 }
 
 // P3: stage a package's SHIPPED prebuilt binary instead of the editor build
-// cache when it is provably valid for the shipping engine: host toolchain
-// fingerprint dir present AND an engine_abi marker that matches the current
-// digest. A marker-less prebuilt cannot be verified at build time, so it
-// falls back to the source-built cache (loud INFO) — the dev-time loader can
-// still use it, where the DLL's own exported handshake gates the load.
+// cache when its mark fits the engine that ships.
 bool TryStagePrebuiltPackageModule(const fs::path& stagedPackageRoot,
                                    const PackageCodeModule& module,
-                                   const EngineAbiDigestSet& engineAbiDigests, bool includeDebugSymbols)
+                                   const ShippedModuleNeeds& needs, bool includeDebugSymbols)
 {
     namespace ns = NativeScripting;
-    if (module.PrebuiltDir.empty())
+    if (module.PrebuiltDir.empty() || !needs.Engine)
         return false;
 
     const ns::PrebuiltModuleLookup lookup =
-        ns::FindPrebuiltModule(module.PrebuiltDir, ns::HostToolchainFingerprint(),
-                               module.AssemblyName, engineAbiDigests.Current);
+        ns::FindPrebuiltModule(module.PrebuiltDir, *needs.Engine, module.AssemblyName, &needs.PackageDefinitions);
     if (lookup.Dll.empty())
     {
         Logger::Log::Info("Build: package '{}' prebuilt binaries unusable — {}; staging the "
@@ -63,25 +58,16 @@ bool TryStagePrebuiltPackageModule(const fs::path& stagedPackageRoot,
                           module.PackageName, lookup.Reason);
         return false;
     }
-    if (ns::ReadEngineAbiMarker(lookup.PlatformDir).empty())
-    {
-        Logger::Log::Info("Build: package '{}' prebuilt '{}' ships no engine_abi marker — cannot "
-                          "verify it against the shipping engine at build time; staging the "
-                          "editor-built module instead",
-                          module.PackageName, lookup.Dll.generic_string());
-        return false;
-    }
-
-    const std::string dllName = lookup.Dll.filename().string();
+    const std::string dllName = PathToNativeUtf8(lookup.Dll.filename());
     const fs::path destDir = stagedPackageRoot / "NativeScripts";
     std::error_code ec;
     fs::create_directories(destDir, ec);
-    fs::copy_file(lookup.Dll, destDir / dllName, fs::copy_options::overwrite_existing, ec);
+    fs::copy_file(lookup.Dll, destDir / PathFromUtf8(dllName), fs::copy_options::overwrite_existing, ec);
     if (ec)
     {
         Logger::Log::Warning("Build: failed to stage prebuilt '{}' ({}); staging the editor-built "
                              "module instead",
-                             lookup.Dll.generic_string(), ec.message());
+                             PathToUtf8(lookup.Dll), ec.message());
         return false;
     }
     const fs::path pdb = lookup.PlatformDir / (module.AssemblyName + ".pdb");
@@ -91,14 +77,9 @@ bool TryStagePrebuiltPackageModule(const fs::path& stagedPackageRoot,
         fs::copy_file(pdb, destDir / pdb.filename(), fs::copy_options::overwrite_existing, pdbEc);
     }
 
-    // Same relocatable record + marker contract as the editor-built staging
-    // path (LoadPrebuiltUserModule reads both). The full digest is synthetic —
-    // a packaged game never recomputes it.
-    if (!ns::WriteBuildCacheRecord(destDir,
-                                   ns::BuildCacheRecord{"prebuilt", "NativeScripts/" + dllName,
-                                                        engineAbiDigests.Current,
-                                                        /*engineBuildId=*/{}}) ||
-        !ns::WriteEngineAbiMarker(destDir, engineAbiDigests.Current))
+    // Same relocatable record as the editor-built staging path (LoadPrebuiltUserModule reads it).
+    // The full digest is synthetic — a packaged game never recomputes it.
+    if (!ns::WriteBuildCacheRecord(destDir, ns::BuildCacheRecord{"prebuilt", "NativeScripts/" + dllName}))
     {
         Logger::Log::Warning("Build: failed to write the prebuilt record for package '{}'; "
                              "staging the editor-built module instead",
@@ -131,11 +112,11 @@ void MapPackageTreeGuids(const ResolvedPackage& package,
         if (entryEc || rel.empty())
             continue;
         const GUID guid =
-            AssetRegistry::DeriveGuidForSourcePath(package.Alias, rel.generic_string());
+            AssetRegistry::DeriveGuidForSourcePath(package.Alias, PathToUtf8(rel));
         if (!guid.IsNull())
             outOwners.emplace(guid,
                               package.Manifest.Name + "' (" + package.Alias + "/" +
-                                  rel.generic_string() + ")");
+                                  PathToUtf8(rel) + ")");
     }
 }
 
@@ -196,7 +177,7 @@ bool ValidatePackagedBuild(const AssetManifest& manifest,
     // GUIDs and compiled scripts with its defines, while THIS build excludes it
     // — its assets silently vanish from staging with no collected
     // entry or unresolved GUID for the reference nets below to attribute, and
-    // the first failure would otherwise be the native ABI define gate, long
+    // the first failure would otherwise be the definitions of a native module, long
     // after the drop and far less actionable. Fail here, attributed, before
     // any asset is copied.
     for (const ResolvedPackage& package : resolution.Disabled)
@@ -233,7 +214,7 @@ bool ValidatePackagedBuild(const AssetManifest& manifest,
                 continue;
             // outputPath is "Packages/<alias>/Assets/<rel>" for package
             // entries; strip the mount prefix for the attribution.
-            std::string rel = entry.outputPath.generic_string();
+            std::string rel = PathToUtf8(entry.outputPath);
             const std::string prefix = "Packages/" + entry.sourceAlias + "/Assets/";
             if (rel.starts_with(prefix))
                 rel.erase(0, prefix.size());
@@ -322,7 +303,7 @@ bool ValidatePackagedBuild(const AssetManifest& manifest,
         {
             errors.push_back("package '" + module.PackageName + "' native module '" +
                              module.AssemblyName + "' has neither sources ('" +
-                             module.RootDir.generic_string() +
+                             PathToUtf8(module.RootDir) +
                              "') nor prebuilt binaries for this platform — nothing to package");
         }
     }
@@ -378,7 +359,7 @@ bool StagePackageNativeModules(
     const fs::path& contentRoot,
     const PackageResolution& resolution,
     const std::vector<PackageCodeModule>& runtimeModules,
-    const std::function<EngineAbiDigestSet(const PackageCodeModule&)>& engineAbiDigestsForModule,
+    const std::function<ShippedModuleNeeds(const PackageCodeModule&)>& needsOfModule,
     std::vector<std::string>& errors, bool includeDebugSymbols)
 {
     bool ok = true;
@@ -392,15 +373,14 @@ bool StagePackageNativeModules(
         // the "project root" LoadPrebuiltUserModule resolves the relative record
         // against; the editor's build cache lives under the module's writable
         // cache dir (the package's .Cache, or the managed .native cache under
-        // TEMP on Windows for git and engine entries). The digest is per-module — its
-        // defines are digest inputs.
+        // TEMP on Windows for git and engine entries).
         const fs::path stagedPackageRoot = contentRoot / kPackagesStagingDirName / package.Alias;
         if (TryStagePrebuiltPackageModule(stagedPackageRoot, *cppModules.front(),
-                                          engineAbiDigestsForModule(*cppModules.front()), includeDebugSymbols))
+                                          needsOfModule(*cppModules.front()), includeDebugSymbols))
             continue;
         const NativeScriptStageOutcome outcome = StageNativeUserScriptsForPackage(
             cppModules.front()->CacheDir, stagedPackageRoot,
-            engineAbiDigestsForModule(*cppModules.front()), errors, includeDebugSymbols);
+            needsOfModule(*cppModules.front()), errors, includeDebugSymbols);
 
         if (outcome == NativeScriptStageOutcome::Failed)
         {
@@ -413,9 +393,8 @@ bool StagePackageNativeModules(
             errors.push_back("package '" + package.Manifest.Name +
                              "' declares native module '" + cppModules.front()->AssemblyName +
                              "' but no built module was found under '" +
-                             NativeScripting::NativeModuleCacheDir(cppModules.front()->CacheDir,
-                                                                   NativeScripting::EngineBuildConfiguration())
-                                 .generic_string() +
+                             PathToUtf8(NativeScripting::NativeModuleCacheDir(
+                                 cppModules.front()->CacheDir, NativeScripting::EngineBuildConfiguration())) +
                              "' — open the project in the editor (which builds package native "
                              "modules) and package again");
             ok = false;
@@ -448,7 +427,7 @@ bool StagePackageManagedAssemblies(const fs::path& assembliesPackagesDir,
     if (ec)
     {
         errors.push_back("Failed to create staged package assembly dir '" +
-                         destDir.generic_string() + "': " + ec.message());
+                         PathToUtf8(destDir) + "': " + ec.message());
         return false;
     }
 
@@ -466,9 +445,9 @@ bool StagePackageManagedAssemblies(const fs::path& assembliesPackagesDir,
             // No sources: the editor stages the declared prebuilt assembly
             // there when the package mounts (ScriptManager::SetPackageCodeModules).
             errors.push_back("package '" + module.PackageName + "' runtime assembly '" + dllName +
-                             "' has no prebuilt assembly staged (expected at '" + src.generic_string() +
+                             "' has no prebuilt assembly staged (expected at '" + PathToUtf8(src) +
                              "', copied from '" +
-                             (module.PrebuiltDir / dllName).generic_string() +
+                             PathToUtf8(module.PrebuiltDir / dllName) +
                              "') — put the DLL in the package's declared prebuilt directory, open the "
                              "project in the editor so it is staged, then package again");
             ok = false;
@@ -477,7 +456,7 @@ bool StagePackageManagedAssemblies(const fs::path& assembliesPackagesDir,
         if (!fs::exists(src, ec))
         {
             errors.push_back("package '" + module.PackageName + "' runtime assembly '" + dllName +
-                             "' was never compiled (expected at '" + src.generic_string() +
+                             "' was never compiled (expected at '" + PathToUtf8(src) +
                              "') — open the project in the editor so package scripts compile, "
                              "then package again");
             ok = false;
@@ -542,11 +521,11 @@ bool StagePackagesIndex(const fs::path& contentRoot,
         contentRoot / kPackagesStagingDirName / kPackagesIndexFileName;
     if (!SavePackagesIndex(indexFile, index))
     {
-        errors.push_back("Failed to write '" + indexFile.generic_string() +
+        errors.push_back("Failed to write '" + PathToUtf8(indexFile) +
                          "' — the packaged game would mount no packages");
         return false;
     }
-    Logger::Log::Info("Build: wrote {} ({} package(s))", indexFile.generic_string(),
+    Logger::Log::Info("Build: wrote {} ({} package(s))", PathToUtf8(indexFile),
                       index.Packages.size());
     return true;
 }

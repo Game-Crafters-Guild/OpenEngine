@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
@@ -16,6 +17,8 @@
 #include <vector>
 
 #include "Rendering/Core/Handle.h"
+#include "Rendering/Core/IPipelineCache.h"
+#include "Rendering/Core/Pipeline/FramePipelineWork.h"
 #include "Rendering/Core/Pipeline/PipelineIdentifiers.h"
 #include "Types/Color.h"
 #include "Types/ScopedSubscription.h"
@@ -933,6 +936,10 @@ struct RenderingDeviceCapabilities
     // Vulkan with shaderClipDistance enabled (support == enabled), Metal always ([[clip_distance]]).
     // RendererProfile maps it to UseClipDistance.
     bool supportsShaderClipDistance = false;
+    // True when vertex shaders can write gl_Layer into a multi-layer 2D-array attachment:
+    // Vulkan 1.2 shaderOutputLayer (with dynamic rendering), Metal Apple5+ or Mac2 via
+    // [[render_target_array_index]]. WebGPU and the compatibility profile report false.
+    bool supportsShaderOutputLayer = false;
     // True when fragment shaders can run subgroup quad swaps and ballots, and the quad's lanes run together again after
     // a loop: Vulkan with the fragment stage, the basic, ballot and quad operations and shaderMaximalReconvergence
     // enabled; Metal with SIMD-group functions. RendererProfile maps it to UseFragmentQuadOperations.
@@ -941,6 +948,10 @@ struct RenderingDeviceCapabilities
     // whose invocations fetch the texels themselves: Metal on an Apple GPU. Vulkan does not set it.
     // TemporalAANode reads it to choose the TAA upscaling resolve (TemporalAANode::UpscaleResolvePackage).
     bool prefersSharedMemoryNeighborhoods = false;
+    // True when the render graph may record a pass into its own primary command list on a job
+    // worker and submit it among the frame thread's lists: Vulkan with dynamic rendering. Metal and
+    // WebGPU report false, and the render graph records every pass inline there.
+    bool supportsPassRecordingOnWorkers = false;
 
     uint32_t maxBindlessTextures = 0;
     uint32_t maxBindlessBuffers = 0;
@@ -969,6 +980,9 @@ struct RenderingDeviceCapabilities
     // maxTextureArrayLayers). A device-wide upper bound: a format's own limit can be lower. CreateTexture refuses
     // more. Every backend fills it; the default is WebGPU's core floor.
     uint32_t maxTextureArrayLayers = 256;
+    // Most array layers a single layered render pass can target (Vulkan min(maxImageArrayLayers,
+    // maxFramebufferLayers), Metal 2048, WebGPU 1). Default is WebGPU's single-layer render-attachment limit.
+    uint32_t maxRenderTargetArrayLayers = 1;
     // Largest width, height and depth of a 3D texture (Vulkan maxImageDimension3D, WebGPU maxTextureDimension3D).
     // A device-wide upper bound: a format's own limit can be lower. CreateTexture refuses a texture over it. Every
     // backend fills it; the default is WebGPU's core floor.
@@ -1071,13 +1085,6 @@ struct RenderingDeviceCapabilities
     // "the device has no device-local memory". Consumers must handle the
     // disengaged case explicitly; there is no safe default to read through.
     std::optional<DeviceMemoryTopology> memoryTopology;
-
-    // Resolve mode capabilities (bitmask of supported depth/stencil resolve modes in engine-defined bit positions).
-    // Backends map these engine-level bits to their native resolve flags.
-    uint32_t supportedDepthResolveModes = 0;
-    uint32_t supportedStencilResolveModes = 0;
-    // True when the device can resolve depth and stencil independently according to its native API.
-    bool supportsIndependentStencilResolve = false;
 
     // Preferred default depth (+optional stencil) attachment format for this device.
     // Backends are responsible for populating this based on native format support.
@@ -1798,9 +1805,9 @@ struct PipelineDesc
  * - Offscreen (no swapchain): prefer calling FinalizeFrame() to signal the per-frame fence and rotate the frame index.
  *   Present() will forward to the same behavior when no swapchain is active.
  *
- * .shaderdesc usage:
- * - Backends do not perform file IO for metadata. Callers should load/apply .shaderdesc via MaterialHelper before creating pipelines.
- * - The helper uses ReflectionCache and prefers .shaderdesc when available; fall back to reflection in dev builds as needed.
+ * Shader metadata:
+ * - Backends read no metadata file. Apply the ShaderMeta of the .shaderpkg through MaterialHelper before you create a
+ *   pipeline.
  */
 
 // Backend-agnostic push constant info for introspection
@@ -2204,18 +2211,6 @@ class IDevice
     // Command list creation (queue-specific)
     virtual std::unique_ptr<CommandList> CreateCommandList(QueueType queue) = 0;
 
-    // Secondary command list creation for parallel recording (Phase 4).
-    // Returns a command list that must be begun with BeginSecondary() and
-    // executed via primary->ExecuteSecondary(). Default returns nullptr
-    // (backend does not support secondary command lists).
-    virtual std::unique_ptr<CommandList> CreateSecondaryCommandList(QueueType queue);
-
-    // Mark secondary command lists as submitted so their underlying GPU
-    // resources are tracked for frame-based recycling. Must be called after
-    // ExecuteSecondary() and before the unique_ptrs are destroyed.
-    // Default is a no-op (each CL destructor handles its own cleanup).
-    virtual void RetireSecondaryCommandLists(CommandList* const* lists, uint32_t count) { (void)lists; (void)count; }
-
     // Timeline semaphore (opaque) management – default no-op for backends without support
     virtual SemaphoreHandle CreateTimelineSemaphore(uint64_t initialValue = 0)
     {
@@ -2511,12 +2506,17 @@ class IDevice
     virtual WindowTargetHandle GetActiveWindowTarget() const = 0;
     virtual bool RecreateWindowTargetSwapchain(WindowTargetHandle target, uint32_t width, uint32_t height) = 0;
     virtual bool GetWindowTargetSize(WindowTargetHandle target, uint32_t& outWidth, uint32_t& outHeight) const = 0;
-    // Toggle vsync at runtime. Recreates the swapchain with the appropriate present mode.
+    // Toggle vsync at runtime. The swapchain takes the matching present mode, on some backends by a
+    // recreation. Call it outside a frame: between Present and the next BeginFrame.
     virtual void SetVsync(bool /*vsync*/) {}
-    // The vsync state actually in effect (reflects startup config + any env
-    // override + runtime SetVsync), so UI can show what the device is doing
-    // rather than a possibly-stale saved preference.
+    // The vsync state the device was last asked for (startup config + any env
+    // override + runtime SetVsync), so UI can show it rather than a
+    // possibly-stale saved preference.
     virtual bool IsVsyncEnabled() const { return false; }
+    // True when the active window target's swapchain, as it is now, shows each frame at a refresh of the
+    // display. It differs from IsVsyncEnabled until the swapchain has followed a change, and where the
+    // surface has no mode without VSync.
+    virtual bool IsPresentDisplayPaced() const { return IsVsyncEnabled(); }
     bool RecreateActiveWindowTargetSwapchain(uint32_t width, uint32_t height)
     {
         WindowTargetHandle target = GetActiveWindowTarget();
@@ -2796,8 +2796,8 @@ class IDevice
     DescriptorSetLayoutId InternDescriptorSetLayout(const DescriptorSetLayoutDesc& desc);
 
     // Read back the interned desc behind an id (nullptr if invalid/freed).
-    // Used by callers that want to derive variants of an interned desc
-    // (e.g. swapping vertex layout per-draw).
+    // The pointer is valid only while no other thread interns. To derive a
+    // variant of an interned desc, use the Copy* functions below.
     const GraphicsPipelineDesc*    LookupGraphicsPipeline(GraphicsPipelineId id) const;
     const ComputePipelineDesc*     LookupComputePipeline(ComputePipelineId id) const;
     const DescriptorSetLayoutDesc* LookupDescriptorSetLayout(DescriptorSetLayoutId id) const;
@@ -2807,6 +2807,9 @@ class IDevice
     // lookup and use (shader translation/compilation) must copy instead.
     bool CopyDescriptorSetLayout(DescriptorSetLayoutId id, DescriptorSetLayoutDesc& outDesc) const;
     bool CopyGraphicsPipeline(GraphicsPipelineId id, GraphicsPipelineDesc& outDesc) const;
+    // The count of descriptor set layouts of an interned graphics pipeline, read
+    // under the cache mutex. 0 for an invalid or freed id.
+    uint32_t GetGraphicsPipelineSetLayoutCount(GraphicsPipelineId id) const;
 
     // Lookup-or-create against the cache; each key builds once. Where CallerMayWait
     // is true, a worker builds a miss at Blocking priority and this thread waits.
@@ -2826,17 +2829,21 @@ class IDevice
     // it is cached; otherwise the first request hands one build to the pipeline
     // build dispatcher and every request reads Pending until it lands, then Warm
     // (fetch the handle with TryGetWarm*) or Failed. A Failed pipeline is not
-    // built again until the pipeline cache is invalidated (hot reload) or the
-    // device is rebuilt. With no dispatcher installed, or on a device that
-    // cannot create resources off its owning thread, the build runs inline and
-    // the result is Warm or Failed on return. Thread-safe.
-    PipelineBuildState RequestGraphicsPipeline(GraphicsPipelineId id, const PipelineFormatKey& fk);
-    PipelineBuildState RequestComputePipeline(ComputePipelineId id);
+    // built again until a device rebuild clears the pipeline cache. With no
+    // dispatcher installed, or on a device that cannot create resources off its
+    // owning thread, the build runs inline and the result is Warm or Failed on
+    // return. Thread-safe.
+    // `priority` is Load, or Background for a pipeline that a frame may need: no load
+    // waits for that build. A later Load request or first use moves it ahead.
+    PipelineBuildState RequestGraphicsPipeline(GraphicsPipelineId id, const PipelineFormatKey& fk,
+                                               PipelineBuildPriority priority = PipelineBuildPriority::Load);
+    PipelineBuildState RequestComputePipeline(ComputePipelineId id,
+                                              PipelineBuildPriority priority = PipelineBuildPriority::Load);
     // True when Request*Pipeline hands a build to the pipeline build dispatcher, false when it
     // builds on the calling thread. An owner that asks ahead of a pipeline's use asks only when true.
     bool BuildsPipelineRequestsOffCallingThread() const;
 
-    // Counts the lookups that found their pipeline still building: Request*Pipeline answers of Pending, and
+    // Counts the lookups that found their pipeline still building: Request*Pipeline answers of Pending at Load, and
     // TryGetWarm* misses while the build is queued or running. A caller that draws skips the draw or binds an
     // older pipeline (the variant cache). A prewarm request or a state query skips nothing. It only grows. Thread-safe.
     uint64_t GetBuildingPipelineLookupCount() const;
@@ -2846,10 +2853,11 @@ class IDevice
     // owner removes it before it stops accepting jobs.
     struct PipelineBuildDispatcher
     {
-        // Called once per build. The job may run inline or on any thread, or be
-        // destroyed unrun; a destroyed job releases its request. A job held past
-        // device shutdown builds nothing.
-        std::function<void(std::function<void()> job, PipelineBuildPriority priority)> Dispatch;
+        // Called once per build of the pipeline with the debug name `pipeline`, and again when a request raises
+        // its priority. The job may run inline or on any thread, or be destroyed unrun; a destroyed job releases
+        // its request. A job held past device shutdown builds nothing.
+        std::function<void(std::function<void()> job, PipelineBuildPriority priority, std::string_view pipeline)>
+            Dispatch;
         // True on a thread that may wait for a Blocking job. It must be false on
         // a thread that runs the dispatched jobs, so a wait never holds the
         // worker its build needs. Empty: every thread builds its misses itself.
@@ -2867,9 +2875,8 @@ class IDevice
 
     PipelineCacheStats GetPipelineCacheStats() const;
 
-    // Direct access to the pipeline cache. Used by hot-reload paths that need
-    // tag-based invalidation; production draw paths should go through the
-    // helpers above (`Intern* / GetOrCreate* / Prewarm*`).
+    // Direct access to the pipeline cache: the device rebuild's clear and the pins of kept pass pipelines.
+    // Draw paths use the helpers above (Intern* / GetOrCreate* / Prewarm*).
     PipelineCache& GetMutablePipelineCache() { return *m_PipelineCache; }
     const PipelineCache& GetPipelineCache() const { return *m_PipelineCache; }
     std::string GetLastGraphicsPipelineFailure() const;
@@ -2883,6 +2890,18 @@ class IDevice
     {
         return {};
     }
+
+    // The counts of the pipeline cache that the device keeps on disk: pipelines created since the
+    // device started, and of them the ones that the driver reports as served by the cache. Zeros
+    // on a backend with no such cache. Thread-safe.
+    virtual IPipelineCache::Statistics GetDiskPipelineCacheStatistics() const
+    {
+        return {};
+    }
+    // Hands one save of the disk pipeline cache to the pipeline build dispatcher at Background priority, so a
+    // process that ends without Shutdown keeps the pipelines it built. Shutdown saves too, so this does nothing
+    // while a save is queued or runs, and with no dispatcher. Thread-safe.
+    void RequestDiskPipelineCacheSave();
 
     // Optional lightweight per-frame bind counters for tests/diagnostics
     struct DebugBindCounters
@@ -3205,11 +3224,12 @@ class IDevice
     // calls land on live objects. Kept, not cleared: a session can kill a device
     // more than once (rebuild, rebuild again, then shut down). It first cancels
     // the queued pipeline builds and waits for the running ones, so no build is
-    // inside a backend create call while the objects it uses are destroyed.
+    // inside a backend create call while the objects it uses are destroyed. The save of
+    // the disk pipeline cache (RequestDiskPipelineCacheSave) ends the same way.
     void InvokePerDeviceCacheCleanups();
-    // Advance the descriptor-set cache one frame and destroy the sets not used for more than
-    // kFramesKeptAfterLastUse frames. Backends call this once a frame, when the slot's previous frame is done: Metal
-    // at a frame's end, WebGPU in BeginFrame after transient-set recycle, and Vulkan after the slot fence.
+    // Advance the descriptor cache and retire live and evicted sets on their separate schedules.
+    // Metal ages the cache at frame end, WebGPU after transient set recycling in BeginFrame,
+    // and Vulkan after the frame slot fence.
     void AgeCachedDescriptorSets();
     // Stop returning the cached sets that bind this resource. Backends call these first in
     // each Destroy* of a resource that a set can bind.
@@ -3243,7 +3263,9 @@ class IDevice
         uint32_t PipelineIdValue = 0;
         PipelineFormatKey FormatKey{};
     };
-    PipelineBuildState RequestPipelineBuild(const PipelineBuildRequest& request);
+    PipelineBuildState RequestPipelineBuild(const PipelineBuildRequest& request, PipelineBuildPriority priority);
+    // The debug name in the interned desc of `request`, empty without one. It copies the desc: for a build only.
+    std::string PipelineNameOf(const PipelineBuildRequest& request) const;
     // The cache probe of the device's own lookups, by cache key. It does not count a miss, because
     // these lookups start or wait for the build themselves.
     PipelineHandle ProbeWarmPipeline(uint64_t key) const;
@@ -3252,8 +3274,19 @@ class IDevice
     // Every synchronous miss: a worker build this thread waits for when the
     // dispatcher allows it, else BuildPipelineOnCallingThread.
     PipelineHandle GetOrBuildPipeline(const PipelineBuildRequest& request);
+    // Counts a build of `request` that this thread ran or waited for since `start` in FramePipelineWork, when a
+    // frame waits for this thread.
+    void CountBuildOfTheFrame(const PipelineBuildRequest& request, std::chrono::steady_clock::time_point start,
+                              FramePipelineWork::BuildKind kind) const;
     // The dispatcher when the calling thread may wait for a Blocking build.
     std::shared_ptr<const PipelineBuildDispatcher> DispatcherForWaitingCaller() const;
+    // Writes the disk pipeline cache when its data changed. Runs on a worker, never twice at once; the backend
+    // calls InvokePerDeviceCacheCleanups, which waits for it, before it destroys the cache.
+    virtual void SaveDiskPipelineCache() {}
+    // The save whose job claimed `ticket` in m_DiskPipelineCacheSave. It always ends the row: the device waits for it.
+    void RunClaimedDiskPipelineCacheSave(uint64_t ticket);
+    // The installed dispatcher, or null.
+    std::shared_ptr<const PipelineBuildDispatcher> InstalledDispatcher() const;
     // Hands the build of the request queued under `ticket` to the dispatcher.
     void DispatchQueuedPipelineBuild(const PipelineBuildDispatcher& dispatcher, const PipelineBuildRequest& request,
                                      uint64_t ticket, uint64_t invalidationEpoch, PipelineBuildPriority priority);
@@ -3278,6 +3311,8 @@ class IDevice
     // claiming its row: Shutdown cancels the queued rows, so a job that outlives
     // the device touches the table alone.
     std::shared_ptr<PipelineBuildTable> m_PipelineBuilds;
+    // The save of the disk pipeline cache: one row while it is queued or runs, with the lifetime rules of the builds.
+    std::shared_ptr<PipelineBuildTable> m_DiskPipelineCacheSave;
     // GetBuildingPipelineLookupCount. Mutable: the const TryGetWarm* probes count.
     mutable std::atomic<uint64_t> m_BuildingPipelineLookups{0};
     mutable std::mutex m_PipelineBuildDispatcherMutex;

@@ -25,6 +25,7 @@ class TemporaryWorkspaceEngineFixture : public testing::Test
         m_WorkingDirectory = fs::current_path();
         m_Root = fs::temp_directory_path() / ("engine-test-workspace-" + GUID::Generate().ToString());
         fs::create_directories(m_Root / "Assets");
+        WriteWorkspaceFiles();
         ScriptsConfig scripts{};
         scripts.disableClr = true;
         scripts.enableHotReload = false;
@@ -48,6 +49,9 @@ class TemporaryWorkspaceEngineFixture : public testing::Test
         std::filesystem::current_path(m_WorkingDirectory, error);
         std::filesystem::remove_all(m_Root, error);
     }
+
+    // Writes the files that the engine finds in m_Root when it starts.
+    virtual void WriteWorkspaceFiles() {}
 
     std::filesystem::path m_WorkingDirectory;
     std::filesystem::path m_Root;

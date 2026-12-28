@@ -546,7 +546,7 @@ TEST_P(FlexBoxModelInFlex, AsymmetricContainerInsetsMatchChromePerEdge)
 // grid (YogaAdapter::SetContentScale), 28.5 is exactly representable on it, and
 // so the grid neither causes this gap nor closes it. Closing it means flooring
 // the used border-width to whole device px in resolved style, before any number
-// reaches Yoga - a fix lane's call, not this file's.
+// reaches Yoga.
 //
 // This test asserts the ENGINE's arithmetic, so it goes red the moment that
 // floor lands, and the comment carries what Chrome does meanwhile.

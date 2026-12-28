@@ -6,6 +6,31 @@ namespace GameEngine { namespace Engine { namespace Renderer {
 
 using namespace GameEngine::Rendering;
 
+namespace
+{
+constexpr uint32_t kBonePaletteBinding = 3u;
+
+DescriptorSetDesc MakeRetargetFullSetDesc()
+{
+    // Descriptor set: 4 storage buffers (clip, rig, chars, atlas).
+    DescriptorSetDesc desc{};
+    desc.transient = true;
+    desc.debugName = "RetargetFull_DS0";
+    desc.layout.debugName = "RetargetFull_Set0";
+    desc.layout.bindings.resize(4);
+    for (uint32_t i = 0; i < desc.layout.bindings.size(); ++i)
+    {
+        DescriptorBinding& b = desc.layout.bindings[i];
+        b.binding = i;
+        b.type = DescriptorType::StorageBuffer;
+        b.count = 1;
+        b.shaderStages = kShaderStageCompute;
+        b.flags = i == kBonePaletteBinding ? 0u : kDescriptorBindingReadOnlyStorage;
+    }
+    return desc;
+}
+} // namespace
+
 void RetargetFullPass::Declare(RenderGraph::RGFrame& frame, RenderGraph::RGBuffer atlas) {
     if (!m_DataStore || m_ComputeShader.empty() || !atlas.IsValid()) return;
     if (m_DataStore->GetActiveCharacterCount() == 0) return;
@@ -25,27 +50,17 @@ void RetargetFullPass::RecordDispatch(IDevice* dev, CommandList* cl,
 
     if (!cl || !dev) return;
 
-    // Flush any per-frame uploads (charsBuf at minimum). Asset-load buffers
-    // are only re-uploaded when their dirty bit fires.
+    m_DataStore->FlushUploads(*cl);
     m_DataStore->FlushIfDirty();
 
-    // Descriptor set: 4 storage buffers (clip, rig, chars, atlas).
-    DescriptorSetLayoutDesc set0{};
-    set0.debugName = "RetargetFull_Set0";
-    for (uint32_t i = 0; i < 4; ++i) {
-        DescriptorBinding b{};
-        b.binding = i;
-        b.type = DescriptorType::StorageBuffer;
-        b.count = 1;
-        b.shaderStages = kShaderStageCompute;
-        set0.bindings.push_back(b);
-    }
+    // Only the description is shared. The bindings belong to a fresh transient set per dispatch.
+    static const DescriptorSetDesc dsDesc = MakeRetargetFullSetDesc();
 
     if (!m_PipelineId.IsValid())
     {
         ::GameEngine::Rendering::ComputePipelineDesc cd{};
         cd.ComputeShader = std::make_shared<const std::vector<uint8_t>>(m_ComputeShader);
-        cd.DescriptorSetLayouts.push_back(dev->InternDescriptorSetLayout(set0));
+        cd.DescriptorSetLayouts.push_back(dev->InternDescriptorSetLayout(dsDesc.layout));
         cd.PushConstants.Size      = sizeof(uint32_t);
         cd.PushConstants.StageMask = kShaderStageCompute;
         cd.DebugName = "RetargetFull_Compute";
@@ -56,10 +71,6 @@ void RetargetFullPass::RecordDispatch(IDevice* dev, CommandList* cl,
 
     cl->SetPipeline(pipe);
 
-    DescriptorSetDesc dsDesc{};
-    dsDesc.layout = set0;
-    dsDesc.transient = true;
-    dsDesc.debugName = "RetargetFull_DS0";
     DescriptorSetHandle ds = dev->CreateDescriptorSet(dsDesc);
 
     auto clipBuf  = m_DataStore->GetClipBuffer();
@@ -76,8 +87,9 @@ void RetargetFullPass::RecordDispatch(IDevice* dev, CommandList* cl,
     // because the pass's `ComputeTarget` declaration tracks its full extent.
     dev->UpdateStorageBufferBinding(ds, 0, clipBuf,  0, m_DataStore->GetClipUsedBytes());
     dev->UpdateStorageBufferBinding(ds, 1, rigBuf,   0, m_DataStore->GetRigUsedBytes());
-    dev->UpdateStorageBufferBinding(ds, 2, charsBuf, 0, characterCount * sizeof(GPURetargetCharacterParams));
-    dev->UpdateStorageBufferBinding(ds, 3, atlasBuf, 0, 0);
+    dev->UpdateStorageBufferBinding(ds, 2, charsBuf, m_DataStore->GetCharsOffset(),
+                                    characterCount * sizeof(GPURetargetCharacterParams));
+    dev->UpdateStorageBufferBinding(ds, kBonePaletteBinding, atlasBuf, 0, 0);
 
     cl->BindDescriptorSet(0, ds, pipe);
     cl->SetPushConstants(characterCount);

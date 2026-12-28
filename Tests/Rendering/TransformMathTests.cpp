@@ -9,6 +9,7 @@
 #include <limits>
 #include <memory>
 #include <random>
+#include <utility>
 #include <vector>
 
 #include "Components/Transform.h"
@@ -476,10 +477,45 @@ TEST(TransformMathTests, TransformTRSRoundTrip_SmallAngles_NonUniformScale)
 		    }
 		}
 
-// Cached topology must make ordinary transform edits proportional to the
-// affected subtrees, including multi-selection-style batches. A parent and
-// child edited in the same frame overlap and therefore traverse their branch
-// only once; independent branches remain independent dirty roots.
+// A moving group has several parts and some groups have lights. The hierarchy visits the
+// children by parent, interleaving the two tables. Every child still needs its new world pose.
+TEST(TransformMathTests, MovingFamiliesStampEachWorldColumnOnce)
+{
+    ECS::World world(nullptr);
+    std::vector<ECS::EntityHandle> roots, parts, lights;
+    for (int i = 0; i < 94; ++i)
+    {
+        const auto root = world.Create(Transform{}).GetHandle();
+        roots.push_back(root);
+        for (int j = 0; j < (i < 8 ? 3 : 2); ++j)
+            parts.push_back(world.Create(Transform{}, Parent{root}).GetHandle());
+        if (i < 45)
+            lights.push_back(world.Create(Transform{}, Parent{root}, Light{}).GetHandle());
+    }
+    world.ProcessCommands();
+    Engine::Renderer::TransformHierarchySystem hierarchy;
+    hierarchy.Update(world, 0.0f);
+    hierarchy.Update(world, 0.0f);
+    const auto chunks = [&](ECS::EntityHandle entity)
+    {
+        const ECS::Archetype* archetype = world.GetEntityArchetype(entity);
+        return archetype->GetTable().GetChunkCount();
+    };
+    const auto columns = chunks(roots.front()) + chunks(parts.front()) + chunks(lights.front());
+    for (auto root : roots)
+        world.GetComponentForWrite<Transform>(root)->Translate(1.0f, 0.0f, 0.0f);
+    const auto before = world.GetColumnStampCount();
+    hierarchy.Update(world, 0.0f);
+    const auto stamps = world.GetColumnStampCount() - before;
+    RecordProperty("worldColumnStamps", static_cast<int>(stamps));
+    EXPECT_EQ(stamps, columns);
+    for (const auto* group : {&roots, &parts, &lights})
+        for (auto entity : *group)
+            EXPECT_DOUBLE_EQ(world.GetComponent<WorldTransform>(entity)->Position.X, 1.0);
+}
+
+// An edited parent and child share one traversal of their branch. Independent
+// branches remain separate dirty roots in the cached topology.
 TEST(TransformMathTests, Hierarchy_CachedTopologyPropagatesCollapsedDirtySubtrees)
 {
     ECS::World world(nullptr);
@@ -559,6 +595,44 @@ TEST(TransformMathTests, Hierarchy_CachedTopologyPropagatesCollapsedDirtySubtree
     world.ProcessCommands();
     hierarchy.Update(world, 0.0f);
     EXPECT_EQ(hierarchy.GetTopologyBuildCount(), 3u);
+}
+
+// A child can have the same local pose as its parent, or differ from its sibling only in the last basis entry.
+TEST(TransformMathTests, Hierarchy_EqualSiblingsKeepIndependentWorldPoses)
+{
+    ECS::World world(nullptr);
+    const auto root = world.Create(Transform{}).GetHandle();
+    const Transform local = Transform::FromTRS({0.0, 2.0, 0.0}, Quaternion{}, {1, 1, 2});
+    const auto branch = world.Create(local, Parent{root}).GetHandle();
+    const auto first = world.Create(local, Parent{branch}).GetHandle();
+    const auto second = world.Create(local, Parent{branch}).GetHandle();
+    world.ProcessCommands();
+    Engine::Renderer::TransformHierarchySystem hierarchy;
+    const auto check = [&] {
+        hierarchy.Update(world, 0.0f);
+        for (auto entity : {branch, first, second})
+        {
+            const auto parent = world.GetComponent<Parent>(entity)->Entity;
+            WorldTransform expected;
+            ComposeWorldPose(*world.GetComponent<WorldTransform>(parent), *world.GetComponent<Transform>(entity), expected);
+            const auto* actual = world.GetComponent<WorldTransform>(entity);
+            EXPECT_EQ(std::memcmp(actual, &expected, kTransformPoseBytes), 0);
+            EXPECT_NE(actual->Version, 0u);
+        }
+    };
+    check();
+    const auto move = [&] { world.GetComponentForWrite<Transform>(root)->Translate(1.0f, 0.0f, 0.0f); };
+    move();
+    world.GetComponentForWrite<Transform>(second)->Basis.Data()[8] = -2.0f;
+    check();
+    move();
+    *world.GetComponentForWrite<Transform>(second) = local;
+    check();
+
+    const auto version = world.GetComponent<WorldTransform>(second)->Version;
+    world.GetComponentForWrite<Transform>(first)->Position.X += 0.5;
+    check();
+    EXPECT_EQ(world.GetComponent<WorldTransform>(second)->Version, version);
 }
 
 // A Transform brings its WorldTransform at creation (Version 0: not resolved
@@ -749,14 +823,9 @@ TEST(TransformMathTests, Hierarchy_UnparentedSpawnsKeepTheTopologyAndResolveOnly
     world.GetComponentForWrite<Transform>(parent.GetHandle())->Translate(0.0f, 0.0f, 3.0f);
     hierarchy.Update(world, 0.0f);
 
-    // The counts rest on the change filter's gates; with GE_ECS_CHANGE_FILTER=0
-    // every frame resolves everything by design, and only the poses are checked.
-    if (ECS::ChangeFilter::Enabled())
-    {
-        EXPECT_EQ(hierarchy.GetTopologyBuildCount(), builds) << "an unparented spawn rebuilt the topology";
-        EXPECT_LT(hierarchy.GetLastFlatResolvedCount(), static_cast<size_t>(kFlat / 2))
-            << "the flat pass re-resolved the world after a spawn of " << kSpawned;
-    }
+    EXPECT_EQ(hierarchy.GetTopologyBuildCount(), builds) << "an unparented spawn rebuilt the topology";
+    EXPECT_LT(hierarchy.GetLastFlatResolvedCount(), static_cast<size_t>(kFlat / 2))
+        << "the flat pass re-resolved the world after a spawn of " << kSpawned;
     const WorldTransform* childWorld = world.GetComponent<WorldTransform>(child.GetHandle());
     ASSERT_NE(childWorld, nullptr);
     EXPECT_DOUBLE_EQ(childWorld->Position.X, 1.0);
@@ -769,6 +838,66 @@ TEST(TransformMathTests, Hierarchy_UnparentedSpawnsKeepTheTopologyAndResolveOnly
         EXPECT_DOUBLE_EQ(spawnedWorld->Position.X, -static_cast<double>(i + 1));
         EXPECT_DOUBLE_EQ(spawnedWorld->Position.Y, 5.0);
     }
+}
+
+// A structural change that touches no parented entity compares only the roots with children, whichever pass sees
+// it first, and no later pass compares them again.
+TEST(TransformMathTests, Hierarchy_AnUnparentedSpawnTestsOnlyTheRootsWithChildren)
+{
+    constexpr int kChildren = 20000;
+    ECS::World world(nullptr);
+    const auto slot = std::make_shared<Engine::Renderer::TransformHierarchySlot>();
+    Engine::Renderer::TransformHierarchySystem hierarchy(slot);
+    Engine::Renderer::TransformHierarchyLateSystem late(slot);
+    ECS::Entity root = world.Create(Transform{});
+    ECS::EntityHandle lastChild;
+    for (int i = 0; i < kChildren; ++i)
+        lastChild = world.Create(Transform::FromTRS({0.0, 1.0, 0.0}, Quaternion{}, {1, 1, 1}), Parent{root.GetHandle()}).GetHandle();
+    hierarchy.Update(world, 0.0f);
+    hierarchy.Update(world, 0.0f);
+    const size_t builds = hierarchy.GetTopologyBuildCount();
+
+    world.Create(Transform{});
+    hierarchy.Update(world, 0.0f);
+    const size_t testedByUpdate = hierarchy.GetLastTestedNodeCount();
+    late.Update(world, 0.0f);
+    const size_t testedByLateAfterUpdate = hierarchy.GetLastTestedNodeCount();
+
+    world.Create(Transform{});
+    late.Update(world, 0.0f);
+    const size_t testedByLate = hierarchy.GetLastTestedNodeCount();
+    root.GetForWrite<Transform>()->Position.Y = 5.0;
+    hierarchy.Update(world, 0.0f);
+    const size_t testedByUpdateAfterLate = hierarchy.GetLastTestedNodeCount();
+    EXPECT_DOUBLE_EQ(world.GetComponent<WorldTransform>(lastChild)->Position.Y, 6.0);
+
+    RecordProperty("testedByUpdate", static_cast<int>(testedByUpdate));
+    RecordProperty("testedByLate", static_cast<int>(testedByLate));
+    EXPECT_EQ(testedByUpdate, 1u) << "the update tested parented nodes";
+    EXPECT_EQ(testedByLateAfterUpdate, 0u) << "the late pass tested what the update had tested";
+    EXPECT_EQ(testedByLate, 1u) << "the late pass tested parented nodes";
+    EXPECT_EQ(testedByUpdateAfterLate, 0u) << "the update tested what the late pass had tested";
+    EXPECT_EQ(hierarchy.GetTopologyBuildCount(), builds) << "an unparented spawn rebuilt the topology";
+}
+
+// A child that is alone in its archetype chunk leaves no stamp when it dies, also when it is disabled: only the
+// lower count of parented rows shows the loss.
+TEST(TransformMathTests, Hierarchy_ADestroyedDisabledChildRebuildsTheTopology)
+{
+    ECS::World world(nullptr);
+    ECS::Entity root = world.Create(Transform{});
+    ECS::Entity child = world.Create(Transform::FromTRS({0.0, 1.0, 0.0}, Quaternion{}, {1, 1, 1}), Parent{root.GetHandle()});
+    ECS::Entity disabled = world.Create(Transform{}, Parent{root.GetHandle()}, ECS::Disabled{});
+    Engine::Renderer::TransformHierarchySystem hierarchy;
+    hierarchy.Update(world, 0.0f);
+    hierarchy.Update(world, 0.0f);
+    const size_t builds = hierarchy.GetTopologyBuildCount();
+
+    world.DestroyEntityImmediate(disabled.GetHandle());
+    root.GetForWrite<Transform>()->Position.Y = 5.0;
+    hierarchy.Update(world, 0.0f);
+    EXPECT_EQ(hierarchy.GetTopologyBuildCount(), builds + 1u) << "the topology kept a destroyed child";
+    EXPECT_DOUBLE_EQ(child.Get<WorldTransform>()->Position.Y, 6.0);
 }
 
 // A cached node whose components move without any Parent edit still carries
@@ -821,9 +950,7 @@ TEST(TransformMathTests, Hierarchy_NodeMovedByAnUnrelatedStructuralChangeStillCa
 }
 
 // A Parent-holder spawned beside a cached hierarchy is resolved under its
-// parent on its first frame. With GE_ECS_CHANGE_FILTER=0 (the ctest entry
-// TransformMathTests_ChangeFilterOff) no Parent column gate reports it, so the
-// structural change itself has to rebuild the topology.
+// parent on its first frame.
 TEST(TransformMathTests, Hierarchy_ParentHolderSpawnedBesideACachedHierarchyResolves)
 {
     ECS::World world(nullptr);
@@ -1050,8 +1177,9 @@ TEST(TransformMathTests, Hierarchy_SplitPathsMatchTheSerialPathOnRandomForests)
 
 // P2 (S8c): with unparented entities spawned and destroyed beside the forest
 // every frame (they share archetype chunks with the forest's flat-owned roots,
-// so destroys swap-move those roots), the split paths still match the serial
-// seam bitwise, frame by frame.
+// so destroys swap-move those roots), and a component that comes and goes on
+// parented entities, the split paths still match the serial seam bitwise, frame
+// by frame.
 TEST(TransformMathTests, Hierarchy_SplitPathsMatchTheSerialPathWithSpawnsAndDestroys)
 {
     constexpr int kForest = 1500;
@@ -1091,6 +1219,19 @@ TEST(TransformMathTests, Hierarchy_SplitPathsMatchTheSerialPathWithSpawnsAndDest
         }
         splitWorld.ProcessCommands();
         serialWorld.ProcessCommands();
+        for (int c = 0; c < 10; ++c)
+        {
+            const int i = pick(rng);
+            if (spec.parentOf[i] == -1)
+                continue;
+            for (auto [world, handle] : {std::pair{&splitWorld, splitHandles[i]}, std::pair{&serialWorld, serialHandles[i]}})
+            {
+                if (world->HasComponent<HierarchyOrder>(handle))
+                    world->RemoveComponentImmediate<HierarchyOrder>(handle);
+                else
+                    world->AddComponentImmediate(handle, HierarchyOrder{});
+            }
+        }
         for (int m = 0; m < 20; ++m)
         {
             const int i = pick(rng);
@@ -1447,8 +1588,8 @@ TEST(TransformMathTests, Hierarchy_LatePassWritesNothingWhenNoRootMoved)
     EXPECT_TRUE(EntitiesStampedSince(world, gate).empty()) << "the late pass stamped a WorldTransform chunk";
 }
 
-// A root that moved only before the update: the flat pass's own stamps do not open the late pass, so it reads no
-// row. With the change filter off it reads every root by design, and only the pose is checked.
+// A root that moved only before the update: the flat pass's own stamps do not open the late pass, so it
+// reads no row.
 TEST(TransformMathTests, Hierarchy_LatePassReadsNoRowWhenARootMovedOnlyBeforeTheUpdate)
 {
     ECS::World world;
@@ -1460,30 +1601,8 @@ TEST(TransformMathTests, Hierarchy_LatePassReadsNoRowWhenARootMovedOnlyBeforeThe
     hierarchy.Update(world, 0.0f);
     late.Update(world, 0.0f);
 
-    if (ECS::ChangeFilter::Enabled())
-        EXPECT_EQ(hierarchy.GetLastLateReadCount(), 0u) << "the flat pass's stamps opened the late pass";
+    EXPECT_EQ(hierarchy.GetLastLateReadCount(), 0u) << "the flat pass's stamps opened the late pass";
     EXPECT_DOUBLE_EQ(chain.grandchild.Get<WorldTransform>()->Position.Y, 8.0);
-}
-
-// With the change filter off the late pass trusts no gate: it reads every root, and it composes the children of a
-// root that moved after the update.
-TEST(TransformMathTests, Hierarchy_LatePassReadsEveryRootWithTheChangeFilterOff)
-{
-    if (ECS::ChangeFilter::Enabled())
-        GTEST_SKIP() << "Runs with GE_ECS_CHANGE_FILTER=0, in the ctest entry TransformMathTests_ChangeFilterOff.";
-    ECS::World world;
-    const auto slot = std::make_shared<Engine::Renderer::TransformHierarchySlot>();
-    Engine::Renderer::TransformHierarchySystem hierarchy(slot);
-    Engine::Renderer::TransformHierarchyLateSystem late(slot);
-    LatePassChain chain(world, hierarchy);
-    hierarchy.Update(world, 0.0f);
-    late.Update(world, 0.0f);
-    EXPECT_EQ(hierarchy.GetLastLateReadCount(), 1u) << "the late pass trusted its gate with the change filter off";
-
-    chain.MoveRootDirectly(world, 8.0);
-    late.Update(world, 0.0f);
-    EXPECT_DOUBLE_EQ(chain.child.Get<WorldTransform>()->Position.Y, 9.0);
-    EXPECT_DOUBLE_EQ(chain.grandchild.Get<WorldTransform>()->Position.Y, 11.0);
 }
 
 // A Parent edit after the update leaves the cached topology stale, so the late pass leaves the moved
@@ -1531,6 +1650,158 @@ TEST(TransformMathTests, Hierarchy_LatePassLeavesAMovedRowToTheNextUpdate)
 
     hierarchy.Update(world, 0.0f);
     EXPECT_DOUBLE_EQ(chain.child.Get<WorldTransform>()->Position.Y, 9.0);
+}
+
+// After the update one child dies and another is created, so the count of parented rows is the same. The late pass
+// reads the Parent stamps first and leaves the subtree to the next update.
+TEST(TransformMathTests, Hierarchy_LatePassLeavesAReplacedChildToTheNextUpdate)
+{
+    ECS::World world;
+    const auto slot = std::make_shared<Engine::Renderer::TransformHierarchySlot>();
+    Engine::Renderer::TransformHierarchySystem hierarchy(slot);
+    Engine::Renderer::TransformHierarchyLateSystem late(slot);
+    LatePassChain chain(world, hierarchy);
+
+    world.DestroyEntityImmediate(chain.grandchild.GetHandle());
+    auto replacement = world.Create(Transform::FromTRS({0.0, 4.0, 0.0}, Quaternion{}, {1, 1, 1}),
+                                    Parent{chain.child.GetHandle()});
+    chain.MoveRootDirectly(world, 8.0);
+    late.Update(world, 0.0f);
+    EXPECT_DOUBLE_EQ(chain.child.Get<WorldTransform>()->Position.Y, 1.0) << "the late pass walked a stale topology";
+
+    hierarchy.Update(world, 0.0f);
+    EXPECT_DOUBLE_EQ(chain.child.Get<WorldTransform>()->Position.Y, 9.0);
+    EXPECT_DOUBLE_EQ(replacement.Get<WorldTransform>()->Position.Y, 13.0);
+}
+
+// The serial seam learns of a new entity only from the structural change itself. A late pass that sees the change
+// first leaves it to the next update, which resolves the entity.
+TEST(TransformMathTests, Hierarchy_LatePassKeepsASpawnForTheNextUpdate)
+{
+    for (const bool forceSerial : {false, true})
+    {
+        SCOPED_TRACE(forceSerial ? "serial seam" : "split paths");
+        ECS::World world;
+        Engine::Renderer::TransformHierarchySystem hierarchy(forceSerial);
+        LatePassChain chain(world, hierarchy);
+        auto root = world.Create(Transform::FromTRS({0.0, 7.0, 0.0}, Quaternion{}, {1, 1, 1}));
+        hierarchy.ResolveMovedRoots(world);
+        hierarchy.Update(world, 0.0f);
+        EXPECT_DOUBLE_EQ(root.Get<WorldTransform>()->Position.Y, 7.0) << "the spawned root was not resolved";
+
+        auto child = world.Create(Transform::FromTRS({0.0, 1.0, 0.0}, Quaternion{}, {1, 1, 1}), Parent{root.GetHandle()});
+        hierarchy.ResolveMovedRoots(world);
+        hierarchy.Update(world, 0.0f);
+        EXPECT_DOUBLE_EQ(child.Get<WorldTransform>()->Position.Y, 8.0) << "the spawned child was not resolved";
+    }
+}
+
+// A component added to a parented entity, or removed from it, moves its row and the row that fills its place. The
+// pass that sees the change first reads only the rows of those two chunks again and keeps the topology.
+TEST(TransformMathTests, Hierarchy_AComponentOnAParentedEntityKeepsTheTopology)
+{
+    constexpr int kSiblings = 2000; // many chunks
+    ECS::World world(nullptr);
+    const auto slot = std::make_shared<Engine::Renderer::TransformHierarchySlot>();
+    Engine::Renderer::TransformHierarchySystem hierarchy(slot);
+    Engine::Renderer::TransformHierarchyLateSystem late(slot);
+    LatePassChain chain(world, hierarchy);
+    ECS::EntityHandle sibling;
+    for (int i = 0; i < kSiblings; ++i)
+        sibling = world.Create(Transform{}, Parent{chain.root.GetHandle()}).GetHandle();
+    ECS::Entity lastSibling(&world, sibling);
+    hierarchy.Update(world, 0.0f);
+    const size_t builds = hierarchy.GetTopologyBuildCount();
+
+    double height = 0.0;
+    for (const bool lateSeesIt : {false, true})
+    {
+        for (const bool added : {true, false})
+        {
+            SCOPED_TRACE(testing::Message() << (lateSeesIt ? "late pass, " : "update, ") << (added ? "added" : "removed"));
+            const Transform* rowBefore = chain.child.Get<Transform>();
+            if (added)
+                world.AddComponentImmediate(chain.child.GetHandle(), HierarchyOrder{7});
+            else
+                world.RemoveComponentImmediate<HierarchyOrder>(chain.child.GetHandle());
+            ASSERT_NE(chain.child.Get<Transform>(), rowBefore) << "the row did not move; the case is not exercised";
+
+            height += 4.0;
+            chain.MoveRootDirectly(world, height);
+            if (lateSeesIt)
+                late.Update(world, 0.0f);
+            if (!lateSeesIt)
+                hierarchy.Update(world, 0.0f);
+            const size_t tested = hierarchy.GetLastTestedNodeCount();
+            EXPECT_DOUBLE_EQ(chain.child.Get<WorldTransform>()->Position.Y, height + 1.0);
+            EXPECT_DOUBLE_EQ(chain.grandchild.Get<WorldTransform>()->Position.Y, height + 3.0);
+            EXPECT_DOUBLE_EQ(lastSibling.Get<WorldTransform>()->Position.Y, height);
+
+            // The rows that moved are read at their new addresses.
+            chain.child.GetForWrite<Transform>()->Position.X += 1.0;
+            lastSibling.GetForWrite<Transform>()->Position.X += 1.0;
+            hierarchy.Update(world, 0.0f);
+            EXPECT_DOUBLE_EQ(chain.grandchild.Get<WorldTransform>()->Position.X, chain.child.Get<Transform>()->Position.X);
+            EXPECT_DOUBLE_EQ(lastSibling.Get<WorldTransform>()->Position.X, lastSibling.Get<Transform>()->Position.X);
+
+            EXPECT_GT(tested, 0u);
+            EXPECT_LT(tested, static_cast<size_t>(kSiblings / 4)) << "the pass read rows of chunks that did not change";
+            EXPECT_EQ(hierarchy.GetLastTestedNodeCount(), 0u) << "the next update read the rows again";
+            EXPECT_EQ(hierarchy.GetTopologyBuildCount(), builds) << "the component rebuilt the topology";
+        }
+    }
+}
+
+// Three changes after which each row of the stamped Parent chunks is a known entity under the parent it had, and only
+// a rebuild gives the right poses.
+TEST(TransformMathTests, Hierarchy_AParentedRowThatDidMoreThanMoveRebuildsTheTopology)
+{
+    const Transform oneUp = Transform::FromTRS({0.0, 1.0, 0.0}, Quaternion{}, {1, 1, 1});
+    const Transform fiveUp = Transform::FromTRS({0.0, 5.0, 0.0}, Quaternion{}, {1, 1, 1});
+    {
+        SCOPED_TRACE("the parent gets the Transform that it lacked, and the child gets a component");
+        ECS::World world(nullptr);
+        ECS::Entity parent = world.Create();
+        ECS::Entity child = world.Create(oneUp, Parent{parent.GetHandle()});
+        Engine::Renderer::TransformHierarchySystem hierarchy;
+        hierarchy.Update(world, 0.0f);
+        ASSERT_DOUBLE_EQ(child.Get<WorldTransform>()->Position.Y, 1.0);
+        world.AddComponentImmediate(parent.GetHandle(), fiveUp);
+        world.AddComponentImmediate(child.GetHandle(), HierarchyOrder{});
+        hierarchy.Update(world, 0.0f);
+        EXPECT_DOUBLE_EQ(child.Get<WorldTransform>()->Position.Y, 6.0);
+    }
+    {
+        SCOPED_TRACE("the child loses its Transform and gets the same one again");
+        ECS::World world(nullptr);
+        ECS::Entity parent = world.Create(fiveUp);
+        ECS::Entity child = world.Create(oneUp, Parent{parent.GetHandle()});
+        Engine::Renderer::TransformHierarchySystem hierarchy;
+        hierarchy.Update(world, 0.0f);
+        world.RemoveComponentImmediate<Transform>(child.GetHandle());
+        world.RemoveComponentImmediate<WorldTransform>(child.GetHandle());
+        world.AddComponentImmediate(child.GetHandle(), oneUp);
+        ASSERT_EQ(child.Get<WorldTransform>()->Version, 0u);
+        hierarchy.Update(world, 0.0f);
+        EXPECT_DOUBLE_EQ(child.Get<WorldTransform>()->Position.Y, 6.0);
+    }
+    {
+        SCOPED_TRACE("a root gets a Parent with an unset handle while another entity loses its Parent");
+        ECS::World world(nullptr);
+        ECS::Entity root = world.Create(Transform{});
+        ECS::Entity child = world.Create(oneUp, Parent{root.GetHandle()});
+        ECS::Entity leaves = world.Create(oneUp, Parent{root.GetHandle()});
+        Engine::Renderer::TransformHierarchySystem hierarchy;
+        hierarchy.Update(world, 0.0f);
+        world.RemoveComponentImmediate<Parent>(leaves.GetHandle());
+        world.AddComponentImmediate(root.GetHandle(), Parent{});
+        hierarchy.Update(world, 0.0f);
+        *root.GetForWrite<Transform>() = fiveUp;
+        hierarchy.Update(world, 0.0f);
+        EXPECT_DOUBLE_EQ(root.Get<WorldTransform>()->Position.Y, 5.0);
+        EXPECT_DOUBLE_EQ(child.Get<WorldTransform>()->Position.Y, 6.0);
+        EXPECT_DOUBLE_EQ(leaves.Get<WorldTransform>()->Position.Y, 1.0);
+    }
 }
 
 // One hierarchy can serve two worlds in turn. The late pass for the second world leaves the cache of the first

@@ -25,6 +25,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 #include <cstdint>
@@ -80,14 +81,11 @@ class ModelThumbnailHandler : public AssetThumbnailHandler
     // handler-owned device texture). A window ticks on exactly one arm.
     void TickRenderRG(uint64_t windowId, Rendering::RenderGraph::RGFrame& frame) override;
 
-    // RenderGraph-mode binding. Pure frames (pureFrame != null): per-frame
-    // SetExternalTextureRG + PublishExternalTextureRG of every ready slot —
-    // the UI pass's declared read is the producer→sampler edge. Hybrid frames
-    // (pureFrame == null): stable device-handle binds; the RenderGraph frame executes
-    // before the old graph on the same queue with the slot exported
-    // ShaderReadOnly, so the old UI's descriptor-direct sample is ordered.
+    // Per-frame SetExternalTextureRG + PublishExternalTextureRG of every ready render-target
+    // slot: the UI pass's declared read is the producer-to-sampler edge. A slot that shows a
+    // baked PNG is a static texture and binds through the device route once.
     bool RegisterReadyThumbnailsRG(uint64_t windowId, class UIManager* ui,
-                                   Rendering::RenderGraph::RGFrame* pureFrame) override;
+                                   Rendering::RenderGraph::RGFrame& frame) override;
 
     // Called when the editor switches projects / reinitializes AssetManager.
     // Keeps GPU resources alive but drops GUID mappings and pending work so we
@@ -184,6 +182,9 @@ class ModelThumbnailHandler : public AssetThumbnailHandler
     static std::string GetOrRequestByGuid(const GUID& guid, bool listStatic);
 
   private:
+    // Tests put a ready slot in a window without a render (ThumbnailUiBindingTests).
+    friend struct ModelThumbnailHandlerTestAccess;
+
     static std::string MakeEngineThumbnailId(const GUID& guid, bool listStatic);
 
     struct PendingThumbRequest
@@ -444,7 +445,7 @@ class ModelThumbnailHandler : public AssetThumbnailHandler
         }
 
         // UIManager external-texture keys evicted from slots since the last
-        // RegisterReadyThumbnails call (includes list vs rotating suffix).
+        // RegisterReadyThumbnailsRG call (includes list vs rotating suffix).
         std::vector<std::string> evictedUiKeys;
 
         // Latched on the first TickRenderRG: this window's slots are device
@@ -563,6 +564,8 @@ class ModelThumbnailHandler : public AssetThumbnailHandler
     // Detaches on destruction, so a publish arriving after this handler dies
     // cannot reach a freed static.
     EventSubscription m_VariantPublishedSub;
+    // The AssetManager's FilesChanged, which fires on the main thread; the handle is inert when the manager dies first.
+    EventSubscription m_FilesChangedSub;
     // Deadline until which the queue lanes hold; see NoteAssetListScrollActivity.
     static inline std::chrono::steady_clock::time_point s_ListRenderHeldUntil{};
     // Counts browser scroll events. Requests made since the latest scroll are
@@ -675,6 +678,9 @@ class ModelThumbnailHandler : public AssetThumbnailHandler
     std::shared_ptr<ModelAsset> AcquireSlotModel(Slot& slot, const GUID& guid);
     static std::shared_ptr<ModelAsset> ImportedSlotModel(const Slot& slot);
     static bool IsSlotModelImporting(const Slot& slot);
+    // Starts the failed model imports again whose file is in `changedFiles`, once for each change. A file that
+    // stays missing or broken is asked for only when it changes.
+    void RetryFailedImports(std::span<const GUID> changedFiles);
     // Lets go of the slot's model import and asks the AssetManager to unload
     // it. Idle lanes that still show the model tear it down first; a lane that
     // renders it postpones the release (returns false).

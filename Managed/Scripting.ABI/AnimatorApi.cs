@@ -12,7 +12,8 @@ namespace GameEngine.Scripting
     /// <see cref="PlayState"/> (hard cut) and <see cref="CrossFadeSeconds"/>
     /// (wall-clock seconds, not normalized to the clip's length).
     /// Graph parameters are StringId-hashed names; getters never invent a 0 default.
-    /// The events playback fires arrive through <see cref="PollEvents"/>.
+    /// The events playback fires arrive through <see cref="PollEvents"/>, and the world pose of a bone that a bone socket
+    /// watches through <see cref="GetBoneWorldTransform"/>.
     /// </summary>
     public static class AnimatorApi
     {
@@ -55,6 +56,23 @@ namespace GameEngine.Scripting
         public static void Seek(WorldHandle world, Entity entity, float timeSeconds)
         {
             ThrowIfFailed(Native.SeekOnEntity(world.Handle, entity.Bits, timeSeconds), "Seek");
+        }
+
+        /// <summary>
+        /// The clip time in seconds that <paramref name="entity"/> plays now: of its own <c>AnimatorRef</c>, or of the
+        /// first animated mesh under its Animator. The engine computes it from the playback clock at each call. To move
+        /// the time, call <see cref="Seek"/>. Call it on the main thread, where a C# system runs.
+        /// </summary>
+        /// <exception cref="InvalidOperationException">
+        /// The entity plays no clip, is not alive, or the call came from another thread than the main thread. The text
+        /// names the fix.
+        /// </exception>
+        public static float GetTime(WorldHandle world, Entity entity)
+        {
+            int rc = Native.GetTimeOnEntity(world.Handle, entity.Bits, out float timeSeconds);
+            if (rc != (int)NativeResult.Ok)
+                throw new InvalidOperationException(ScriptLastError.Read());
+            return timeSeconds;
         }
 
         public static void PlayGraph(WorldHandle world, Entity entity, Guid graphGuid)
@@ -118,6 +136,29 @@ namespace GameEngine.Scripting
         /// </summary>
         public static ulong EventNameId(string name) => StringIds.Hash(name);
 
+        /// <summary>
+        /// The world pose of the bone with the key <paramref name="boneKey"/> on <paramref name="character"/> (the entity
+        /// with the skeleton, or the root of its model): the frame of the last animation update, or the bind pose before
+        /// the first one, under the character's current pose, with no scale. A bone's key is the text that
+        /// <see cref="BoneSocket.BoneName"/> holds. Only a bone that a <see cref="BoneSocket"/> of the character watches
+        /// answers: give the character a socket for each bone that a script asks about, best in its prefab, and ask once
+        /// the socket's <see cref="BoneSocketStatus"/> is <see cref="BoneSocketState.Attached"/>. Call it on the main
+        /// thread, where a C# system runs.
+        /// </summary>
+        /// <exception cref="InvalidOperationException">
+        /// No socket watches the bone, the character has no skeleton or no bone with the key (the text names the closest
+        /// key or each key of a tie, never a bone whose name states the other side), its model is still loading, the
+        /// character is not alive, or the call came from another thread than the main thread. The text names the fix.
+        /// </exception>
+        public static BonePose GetBoneWorldTransform(WorldHandle world, Entity character, string boneKey)
+        {
+            byte[] utf8 = Encode(boneKey);
+            int rc = Native.GetBoneWorldTransformOnEntity(world.Handle, character.Bits, utf8, (uint)utf8.Length, out BonePose pose);
+            if (rc != (int)NativeResult.Ok)
+                throw new InvalidOperationException(ScriptLastError.Read());
+            return pose;
+        }
+
         private static byte[] Encode(string value) =>
             string.IsNullOrEmpty(value) ? Array.Empty<byte>() : Encoding.UTF8.GetBytes(value);
 
@@ -152,6 +193,9 @@ namespace GameEngine.Scripting
             [DllImport(DllName, EntryPoint = "GE_Animator_SeekOnEntity", CallingConvention = CallingConvention.Cdecl)]
             public static extern int SeekOnEntity(ulong worldHandle, ulong entityId, float timeSeconds);
 
+            [DllImport(DllName, EntryPoint = "GE_Animator_GetTimeOnEntity", CallingConvention = CallingConvention.Cdecl)]
+            public static extern int GetTimeOnEntity(ulong worldHandle, ulong entityId, out float timeSeconds);
+
             [DllImport(DllName, EntryPoint = "GE_Animator_PlayGraphOnEntity", CallingConvention = CallingConvention.Cdecl)]
             public static extern int PlayGraphOnEntity(ulong worldHandle, ulong entityId, byte[] graphGuidBytes);
 
@@ -166,6 +210,9 @@ namespace GameEngine.Scripting
 
             [DllImport(DllName, EntryPoint = "GE_Animator_PollEventsOnEntity", CallingConvention = CallingConvention.Cdecl)]
             public static extern unsafe int PollEventsOnEntity(ulong worldHandle, ulong entityId, AnimationEventRecord* records, int recordCapacity, out int count);
+
+            [DllImport(DllName, EntryPoint = "GE_Animator_GetBoneWorldTransformOnEntity", CallingConvention = CallingConvention.Cdecl)]
+            public static extern int GetBoneWorldTransformOnEntity(ulong worldHandle, ulong characterId, byte[] boneKeyUtf8, uint boneKeyLength, out BonePose pose);
         }
     }
 }

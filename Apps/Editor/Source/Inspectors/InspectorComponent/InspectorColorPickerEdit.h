@@ -27,7 +27,7 @@ public:
         std::function<Editor::HistorySnapshotTarget()> MakeTarget;
         std::function<void(std::uint32_t, float, Editor::EditChangeKind)> Write;
         std::function<void(Editor::EditChangeKind)> Changed;
-        // Persist asset previews before the committed snapshot is captured.
+        // Writes the previewed color to the asset's file. Empty for a component.
         std::function<bool()> Persist;
         std::function<void()> Applied;
     };
@@ -160,7 +160,7 @@ private:
     {
         if (!WriteValue(argb, intensity, Editor::EditChangeKind::Commit))
             return;
-        if (m_Binding.Persist && !m_Binding.Persist())
+        if (m_Binding.Persist && !m_Edit.CommitSave(m_Binding.Persist))
         {
             Cancel();
             return;

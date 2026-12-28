@@ -47,7 +47,7 @@ Step mcp-server cmake --build build/linux-x64 --target McpServer
 Step cli cmake --build build/linux-x64 --target GameEngineCli
 echo "build total: $(( SECONDS - start )) s"
 if [ -n "${GE_PACKAGER:-}" ]; then
-    Step package python3 -I "$GE_PACKAGER" --platform linux-x64 --worktree /src --version "$(cat VERSION)" \
+    Step package python3 -I "$GE_PACKAGER" --preset linux-x64 --worktree /src --version "$(cat VERSION)" \
         --readme /readme.txt --out /out --cli build/linux-x64/bin/Release/gameenginecli
     chown -R "$GE_HOST_UID:$GE_HOST_GID" /out
 fi

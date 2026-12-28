@@ -20,6 +20,9 @@ constexpr uint32_t kNativeMenuCmdLast = 0x6FFFu;
 // Folder context-menu items: next to the native range, clear of the same users.
 constexpr uint32_t kDirectoryMenuCmdFirst = 0x7000u;
 constexpr uint32_t kDirectoryMenuCmdLast = 0x70FFu;
+// Asset menu items: next to the folder range.
+constexpr uint32_t kAssetMenuCmdFirst = 0x7100u;
+constexpr uint32_t kAssetMenuCmdLast = 0x71FFu;
 } // namespace
 
 EditorMenuRegistry& EditorMenuRegistry::Get()
@@ -178,11 +181,77 @@ bool EditorMenuRegistry::TryInvokeDirectoryItem(
     // The Action can register items, which moves the entries: copy what is needed before it runs.
     const std::string itemPath = it->Descriptor.Path;
     const auto action = it->Descriptor.Action;
-    const EditorDirectoryItemOutcome outcome = action(folder);
+    const EditorMenuItemOutcome outcome = action(folder);
     if (outcome.IsCreateFailed())
     {
         if (reportCreateFailed)
             reportCreateFailed(itemPath, folder);
+    }
+    else if (!outcome.GetCreatedFile().empty() && revealCreated)
+    {
+        revealCreated(outcome.GetCreatedFile());
+    }
+    return true;
+}
+
+void EditorMenuRegistry::RegisterAssetMenuItem(EditorAssetMenuItemDescriptor descriptor)
+{
+    if (descriptor.Path.empty() || !descriptor.Action || !descriptor.AppliesTo)
+    {
+        Logger::Log::Error("EditorMenuRegistry: rejecting asset menu item registration without {}",
+                           descriptor.Path.empty() ? "a Path"
+                           : !descriptor.Action    ? ("an Action ('" + descriptor.Path + "')")
+                                                   : ("an AppliesTo ('" + descriptor.Path + "')"));
+        return;
+    }
+    const auto existing = std::find_if(m_AssetItems.begin(), m_AssetItems.end(),
+                                       [&descriptor](const AssetEntry& e) { return e.Descriptor.Path == descriptor.Path; });
+    if (existing != m_AssetItems.end())
+    {
+        existing->Descriptor = std::move(descriptor);
+        existing->Module = ECS::GetActiveRegistrationModule();
+        return;
+    }
+    const uint32_t id = kAssetMenuCmdFirst + static_cast<uint32_t>(m_AssetItems.size());
+    if (id > kAssetMenuCmdLast)
+    {
+        Logger::Log::Error("EditorMenuRegistry: asset menu command range exhausted ({} items); '{}' not registered",
+                           m_AssetItems.size(), descriptor.Path);
+        return;
+    }
+    m_AssetItems.push_back(AssetEntry{std::move(descriptor), id, ECS::GetActiveRegistrationModule()});
+}
+
+std::vector<EditorAssetMenuItemSnapshot>
+EditorMenuRegistry::AssetMenuSnapshot(std::span<const std::filesystem::path> files) const
+{
+    std::vector<EditorAssetMenuItemSnapshot> out;
+    for (const AssetEntry& entry : m_AssetItems)
+    {
+        if (entry.Descriptor.Action && entry.Descriptor.AppliesTo(files))
+            out.push_back(EditorAssetMenuItemSnapshot{entry.CommandId, entry.Descriptor.Path,
+                                                      entry.Descriptor.Priority, entry.Descriptor.Icon});
+    }
+    return out;
+}
+
+bool EditorMenuRegistry::TryInvokeAssetItem(
+    uint32_t commandId, std::span<const std::filesystem::path> files, UndoRedoService* undo,
+    const std::function<void(const std::filesystem::path& created)>& revealCreated,
+    const std::function<void(std::string_view itemPath, const std::filesystem::path& folder)>& reportCreateFailed) const
+{
+    const auto it = std::find_if(m_AssetItems.begin(), m_AssetItems.end(),
+                                 [commandId](const AssetEntry& e) { return e.CommandId == commandId; });
+    if (it == m_AssetItems.end() || !it->Descriptor.Action)
+        return false;
+    // The Action can register items, which moves the entries: copy what is needed before it runs.
+    const std::string itemPath = it->Descriptor.Path;
+    const auto action = it->Descriptor.Action;
+    const EditorMenuItemOutcome outcome = action(files, undo);
+    if (outcome.IsCreateFailed())
+    {
+        if (reportCreateFailed)
+            reportCreateFailed(itemPath, files.empty() ? std::filesystem::path() : files.front().parent_path());
     }
     else if (!outcome.GetCreatedFile().empty() && revealCreated)
     {
@@ -201,12 +270,13 @@ void EditorMenuRegistry::RegisterCommand(EditorCommandDescriptor descriptor)
         return;
     }
     if ((descriptor.CommandId >= kNativeMenuCmdFirst && descriptor.CommandId <= kNativeMenuCmdLast) ||
-        (descriptor.CommandId >= kDirectoryMenuCmdFirst && descriptor.CommandId <= kDirectoryMenuCmdLast))
+        (descriptor.CommandId >= kDirectoryMenuCmdFirst && descriptor.CommandId <= kAssetMenuCmdLast))
     {
         Logger::Log::Error("EditorMenuRegistry: command id {:#x} lies in a range the registry assigns "
-                           "({:#x}-{:#x} menu items, {:#x}-{:#x} folder menu items); pick an id outside them",
+                           "({:#x}-{:#x} menu items, {:#x}-{:#x} folder menu items, {:#x}-{:#x} asset menu items); "
+                           "pick an id outside them",
                            descriptor.CommandId, kNativeMenuCmdFirst, kNativeMenuCmdLast, kDirectoryMenuCmdFirst,
-                           kDirectoryMenuCmdLast);
+                           kDirectoryMenuCmdLast, kAssetMenuCmdFirst, kAssetMenuCmdLast);
         return;
     }
 
@@ -263,6 +333,16 @@ std::size_t EditorMenuRegistry::PurgeModuleRegistrations(std::string_view module
             ++purged;
         }
     }
+    for (AssetEntry& entry : m_AssetItems)
+    {
+        if (entry.Descriptor.Action && entry.Module.Matches(moduleId, generation))
+        {
+            entry.Descriptor.Action = nullptr;
+            entry.Descriptor.AppliesTo = nullptr;
+            entry.Module = {};
+            ++purged;
+        }
+    }
     purged += std::erase_if(m_Commands, [moduleId, generation](const CommandEntry& entry)
                             { return entry.Module.Matches(moduleId, generation); });
     return purged;
@@ -282,6 +362,11 @@ void EditorMenuRegistry::AppendModulePins(std::string_view moduleId,
     {
         if (entry.Module.ModuleId == moduleId)
             outPins.push_back("folder menu item '" + entry.Descriptor.Path + "'");
+    }
+    for (const AssetEntry& entry : m_AssetItems)
+    {
+        if (entry.Module.ModuleId == moduleId)
+            outPins.push_back("asset menu item '" + entry.Descriptor.Path + "'");
     }
     for (const CommandEntry& entry : m_Commands)
     {

@@ -23,11 +23,16 @@ TexturePreparingCounts ReadEngineCounts()
         counts.AwaitedByMaterials = renderServices->Textures().PendingMaterialTextureCount();
     return counts;
 }
+
+size_t PreparingCount(const TexturePreparingCounts& counts)
+{
+    return std::max(counts.Cooking, counts.AwaitedByMaterials);
+}
 } // namespace
 
 StatusBarItemDisplay TexturePreparingStatusDisplay(const TexturePreparingCounts& counts)
 {
-    const size_t preparing = std::max(counts.Cooking, counts.AwaitedByMaterials);
+    const size_t preparing = PreparingCount(counts);
     if (preparing == 0)
         return {};
     const std::string textures =
@@ -37,8 +42,16 @@ StatusBarItemDisplay TexturePreparingStatusDisplay(const TexturePreparingCounts&
 
 StatusBarItem MakeTexturePreparingStatusItem(std::function<TexturePreparingCounts()> counts)
 {
+    // The kept display holds the text for `shown` textures (none at the first poll), so an
+    // unchanged count leaves it as it is and asks for no memory.
     return StatusBarItem{"TexturesPreparing",
-                         [counts = std::move(counts)]() { return TexturePreparingStatusDisplay(counts()); }};
+                         [counts = std::move(counts), shown = size_t{0}](StatusBarItemDisplay& display) mutable {
+                             const TexturePreparingCounts now = counts();
+                             if (PreparingCount(now) == shown)
+                                 return;
+                             shown = PreparingCount(now);
+                             display = TexturePreparingStatusDisplay(now);
+                         }};
 }
 
 void RegisterTexturePreparingStatusItem(StatusBarItemRegistry& registry)

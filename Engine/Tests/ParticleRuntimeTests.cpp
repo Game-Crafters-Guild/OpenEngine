@@ -14,7 +14,9 @@
 #include "Particles/ParticleStack/ParticleStackAuthoring.h"
 #include "Particles/ParticleStack/ParticleStackBinary.h"
 #include "Particles/ParticleStack/ParticleStackDocument.h"
+#include "Particles/ParticleTrailStore.h"
 #include "Particles/Processors/ParticleAccelerationProcessor.h"
+#include "Particles/Processors/ParticleAttractProcessor.h"
 #include "Particles/Processors/ParticleCollisionProcessor.h"
 #include "Particles/Processors/ParticleDragProcessor.h"
 #include "Particles/Processors/ParticleEmitBurstProcessor.h"
@@ -30,6 +32,7 @@
 #include "Particles/Processors/ParticleVelocityConeProcessor.h"
 #include "Types/StringId.h"
 #include "Memory/AllocationCountScope.h"
+#include "ParticleRuntimeTestSupport.h"
 
 #include <gtest/gtest.h>
 
@@ -39,6 +42,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <map>
 #include <new>
 #include <optional>
 #include <string>
@@ -58,22 +62,27 @@ struct GustySpinParameters
     float Rate = 1.0f;
     float Gust = 0.0f;
 };
+
+/// Parameters of an emission processor type the particle module does not define.
+struct EachTickParameters
+{
+    float Count = 1.0f;
+};
 } // namespace ParticleRuntimeTestTypes
 
 GE_REFLECT(ParticleRuntimeTestTypes::SpinParameters, Rate);
 GE_REFLECT(ParticleRuntimeTestTypes::GustySpinParameters, Rate, Gust);
+GE_REFLECT(ParticleRuntimeTestTypes::EachTickParameters, Count);
 
 using namespace GameEngine;
 using namespace GameEngine::Particles;
+using namespace GameEngine::Testing;
 using Mathematics::Matrix4x4;
 using Mathematics::Vector3;
 using Mathematics::Vector4;
 
 namespace
 {
-constexpr double kFrame = 1.0 / 60.0;
-constexpr uint32 kSeed = 42;
-
 constexpr ParticleParameterField kSpinFields[] = {
     {.Name = "Rate", .Label = "Spin Rate", .Tooltip = "Radians per second", .Kind = ParticleParameterKind::Float, .Minimum = 0.0f},
 };
@@ -110,49 +119,6 @@ const ParticleProcessorDescriptor& RegisterSpinProcessor()
     return *registered;
 }
 
-std::string Describe(const std::vector<StackDiagnostic>& diagnostics)
-{
-    std::string text;
-    for (const auto& diagnostic : diagnostics)
-        text += diagnostic.Path + ": " + diagnostic.Message + "\n";
-    return text;
-}
-
-template <typename T>
-ParticleProcessorInstance Processor(const ParticleProcessorDescriptor& descriptor, const T& parameters,
-                                    std::optional<ParticleStage> stage = {})
-{
-    auto processor = MakeProcessorInstance(descriptor);
-    processor.Params<T>() = parameters;
-    if (stage)
-        processor.Stage = *stage;
-    return processor;
-}
-
-uint32 Append(StackDocument& document, ParticleProcessorInstance processor, uint32 phase = 1)
-{
-    uint32 id = 0;
-    std::string error;
-    EXPECT_TRUE(AddProcessor(document, phase, std::move(processor), id, error)) << error;
-    return id;
-}
-
-StackDocument EmptyStack(float lifetime)
-{
-    StackDocument document;
-    document.Lifetime = lifetime;
-    document.Phases.emplace_back();
-    return document;
-}
-
-ParticlePropertyParameters SetVector(ParticleAttribute target, const Vector3& value)
-{
-    ParticlePropertyParameters parameters{.Target = target, .Operation = ParticleOperation::Set};
-    for (uint32 component = 0; component < 3; ++component)
-        parameters.Value[component] = value[component];
-    return parameters;
-}
-
 ParticlePropertyParameters Scalar(ParticleAttribute target, ParticleOperation operation, ParticleBasis basis,
                                   ParticleValue value)
 {
@@ -177,71 +143,6 @@ StackDocument Fountain()
     Append(document, Processor(ParticleDragProcessor(), ParticleDragParameters{.Drag = 0.3f}));
     Append(document, Processor(ParticleNoiseProcessor(), ParticleNoiseParameters{.Strength = 0.5f}));
     return document;
-}
-
-std::shared_ptr<const CompiledParticleStack> Compile(const StackDocument& document)
-{
-    std::vector<StackDiagnostic> diagnostics;
-    auto compiled = CompileParticleStack(std::make_shared<const StackDocument>(document), diagnostics);
-    EXPECT_NE(compiled, nullptr) << Describe(diagnostics);
-    return compiled;
-}
-
-ParticleSimulationInput Input()
-{
-    ParticleSimulationInput input;
-    input.Seed = kSeed;
-    input.FixedFps = 60;
-    return input;
-}
-
-void AdvanceFrames(ParticleRuntime& runtime, const ParticleSimulationInput& input, int frames)
-{
-    for (int frame = 0; frame < frames; ++frame)
-        runtime.Advance(input, kFrame);
-}
-
-struct ParticleState
-{
-    uint32 Spawn = 0;
-    float Age = 0.0f;
-    Vector3 Position{};
-    Vector3 Velocity{};
-    float Size = 0.0f;
-};
-
-std::vector<ParticleState> Snapshot(const ParticleRuntime& runtime)
-{
-    const auto& channels = runtime.Channels();
-    std::vector<ParticleState> particles(runtime.Count());
-    for (uint32 index = 0; index < runtime.Count(); ++index)
-        particles[index] = {channels.SpawnIndices()[index], channels.Ages()[index], channels.Positions()[index],
-                            channels.Velocities()[index], channels.Sizes()[index]};
-    std::sort(particles.begin(), particles.end(),
-              [](const ParticleState& a, const ParticleState& b)
-              { return a.Spawn < b.Spawn; });
-    return particles;
-}
-
-void ExpectSameParticles(const std::vector<ParticleState>& actual, const std::vector<ParticleState>& expected)
-{
-    ASSERT_EQ(actual.size(), expected.size());
-    for (size_t index = 0; index < actual.size(); ++index)
-    {
-        EXPECT_EQ(actual[index].Spawn, expected[index].Spawn);
-        EXPECT_FLOAT_EQ(actual[index].Age, expected[index].Age);
-        EXPECT_FLOAT_EQ(actual[index].Size, expected[index].Size);
-        for (uint32 axis = 0; axis < 3; ++axis)
-        {
-            EXPECT_FLOAT_EQ(actual[index].Position[axis], expected[index].Position[axis]);
-            EXPECT_FLOAT_EQ(actual[index].Velocity[axis], expected[index].Velocity[axis]);
-        }
-    }
-}
-
-void ExpectSameParticles(const ParticleRuntime& actual, const ParticleRuntime& expected)
-{
-    ExpectSameParticles(Snapshot(actual), Snapshot(expected));
 }
 
 // A floor the physics collision queries: every segment ending within `radius` of it hits it.
@@ -336,13 +237,32 @@ StackDocument EveryBuiltInProcessor()
                                ParticleVelocityConeParameters{.Space = ParticleSpace::World, .Direction = {1.0f, 0.0f, 0.0f}, .Spread = 60.0f, .Speed = 4.0f, .InheritEmitterVelocity = 0.25f}));
     Append(document, Processor(ParticleLimitSpeedProcessor(), ParticleLimitSpeedParameters{.Speed = 7.0f}));
     Append(document, Processor(ParticleOrbitProcessor(),
-                               ParticleOrbitParameters{.Axis = {0.0f, 0.0f, 1.0f}, .Radial = {-1.0f, 1.0f}, .Tangential = 2.0f}));
+                               ParticleOrbitParameters{.Axis = {0.0f, 0.0f, 1.0f},
+                                                       .Radial = {-1.0f, 1.0f},
+                                                       .Tangential = 2.0f,
+                                                       .Axial = 1.5f,
+                                                       .Anchor = ParticleAnchor::Target2,
+                                                       .Center = {0.0f, 1.0f, 0.5f}}));
+    Append(document, Processor(ParticleAttractProcessor(),
+                               ParticleAttractParameters{.Anchor = ParticleAnchor::World,
+                                                         .Shape = ParticleAttractShape::Line,
+                                                         .Center = {4.0f, 0.0f, -4.0f},
+                                                         .Axis = {1.0f, 0.0f, 0.0f},
+                                                         .Strength = {-3.0f, 9.0f},
+                                                         .Falloff = ParticleFalloff::InverseSquare,
+                                                         .Radius = 12.0f,
+                                                         .CoreRadius = 0.75f}));
     Append(document, Processor(ParticleNoiseProcessor(),
                                ParticleNoiseParameters{.Algorithm = ParticleNoiseAlgorithm::Gradient,
                                                        .Octaves = 3,
                                                        .Axes = {1.0f, 0.5f, 1.0f}}));
     Append(document, Processor(ParticleCollisionProcessor(),
                                ParticleCollisionParameters{.PlaneNormal = {0.0f, 0.0f, 1.0f}, .PlaneOffset = 2.0f, .Bounce = 0.3f}));
+    Append(document, Processor(ParticleCollisionProcessor(),
+                               ParticleCollisionParameters{.Source = ParticleCollisionSource::Sphere,
+                                                           .Anchor = ParticleAnchor::Target4,
+                                                           .Center = {0.0f, 0.5f, 0.0f},
+                                                           .SphereRadius = 1.25f}));
     Append(document, Processor(ParticleLightProcessor(), ParticleLightParameters{.Intensity = 2.0f, .Range = 3.0f}));
     Append(document, Processor(ParticleTrailProcessor(), ParticleTrailParameters{.Points = 32, .Spacing = 0.1f}));
     Append(document, Processor(ParticleEventProcessor(),
@@ -587,6 +507,44 @@ TEST(ParticleRuntime, APerParticleScrollWrapsTheFieldClockAsASharedOneDoes)
     EXPECT_LT(widest, 1e-4f) << "a per-particle scroll moved the cloud up to " << widest << " away from a shared one";
 }
 
+// A wavelength that every particle shares places the field once for the batch; one that each particle picks places it
+// per particle. A range of one value gives the bits of the constant, in each octave of both fields and far from the
+// world origin.
+TEST(ParticleRuntime, AConstantWavelengthGivesTheBitsOfAPerParticleOne)
+{
+    constexpr uint32 kCloud = 64;
+    constexpr float kWavelength = 3.7f;
+    auto input = Input();
+    input.SimulationOrigin = Mathematics::WorldPosition{300032.0, 512.0, -5120.0};
+    for (const auto algorithm : {ParticleNoiseAlgorithm::Analytic, ParticleNoiseAlgorithm::Gradient})
+    {
+        const auto cloud = [algorithm](const ParticleValue& wavelength)
+        {
+            auto document = EmptyStack(20.0f);
+            Append(document, Processor(ParticleEmitBurstProcessor(), ParticleEmitBurstParameters{.Count = kCloud}));
+            Append(document, Processor(ParticleShapeProcessor(), ParticleShapeParameters{.Radius = 3.0f}));
+            ParticleNoiseParameters noise{.Algorithm = algorithm, .Octaves = 3, .OctaveScale = 2.3f};
+            noise.Wavelength = wavelength;
+            Append(document, Processor(ParticleNoiseProcessor(), noise));
+            return Compile(document);
+        };
+        ParticleRuntime shared;
+        shared.Bind(cloud(ParticleValue{kWavelength}), kCloud);
+        ParticleRuntime perParticle;
+        perParticle.Bind(cloud(ParticleValue{kWavelength, kWavelength}), kCloud);
+        AdvanceFrames(shared, input, 1);
+        const Vector3 start = shared.Channels().Positions()[0];
+        AdvanceFrames(shared, input, 59);
+        AdvanceFrames(perParticle, input, 60);
+        ASSERT_EQ(shared.Count(), kCloud);
+        ASSERT_EQ(perParticle.Count(), kCloud);
+        const auto positions = shared.Channels().Positions();
+        EXPECT_GT((positions[0] - start).Length(), 0.01f) << "positive control: the noise moves the cloud";
+        EXPECT_EQ(std::memcmp(positions.data(), perParticle.Channels().Positions().data(), kCloud * sizeof(Vector3)), 0)
+            << "algorithm " << static_cast<int>(algorithm);
+    }
+}
+
 namespace
 {
 // A rotation about +Y by `degrees`, at `translationX` along X.
@@ -671,6 +629,34 @@ TEST(ParticleRuntime, ATeleportedEmitterDoesNotSpawnAlongTheJump)
     const auto [bornInMove, betweenMove] = bornBetween(10.0f);
     ASSERT_GT(bornInMove, 10u);
     EXPECT_GT(betweenMove, bornInMove / 2) << "a 10-unit move in one frame is motion, and lays its particles along the path";
+}
+
+// A cut move (a held torch picked up, dropped or teleported) is a jump at any distance: the frame's particles are born
+// where the emitter arrived, also for a move short enough to be motion without the cut.
+TEST(ParticleRuntime, ACutEmitterDoesNotSpawnAlongAShortMove)
+{
+    auto document = EmptyStack(5.0f);
+    Append(document, Processor(ParticleEmitRateProcessor(), ParticleEmitRateParameters{.Rate = 600.0f}));
+    ParticleRuntime runtime;
+    runtime.Bind(Compile(document), 4096);
+    Mathematics::Matrix4x4 matrix;
+    auto input = Input();
+    input.Transform = &matrix;
+    for (int frame = 0; frame < 10; ++frame)
+        runtime.Advance(input, 1.0 / 30.0);
+    const uint32 before = runtime.Count();
+    constexpr float kDestination = 2.0f;
+    matrix[3].x = kDestination;
+    input.MotionCut = true;
+    runtime.Advance(input, 1.0 / 30.0);
+    ASSERT_GT(runtime.Count() - before, 10u);
+    uint32 between = 0;
+    for (uint32 index = before; index < runtime.Count(); ++index)
+    {
+        const float x = runtime.Channels().Positions()[index].x;
+        between += (x > 0.01f * kDestination && x < 0.99f * kDestination) ? 1u : 0u;
+    }
+    EXPECT_EQ(between, 0u) << "a cut move of " << kDestination << " units laid particles along it";
 }
 
 namespace
@@ -939,6 +925,48 @@ TEST(ParticleRuntime, PrewarmSpreadsOverFramesAndEndsWhereASeekWould)
     ExpectSameParticles(prewarmed, sought);
 }
 
+// A prewarm ends the emitter's phase ahead of the time that the prewarm left over: the clock holds both. The next tick
+// comes less than one tick early and gives the bits that it gives without a phase.
+TEST(ParticleRuntime, APrewarmEndsItsTickPhaseAheadOfTheTimeItLeftOver)
+{
+    constexpr double kTick = 1.0 / 12.0;
+    constexpr double kLeftOver = 0.48;
+    constexpr double kShortFrame = 0.01 * kTick;
+    const auto stack = Compile(Fountain());
+    auto input = Input();
+    input.FixedFps = 12;
+    input.PrewarmSeconds = (12.0 + kLeftOver) * kTick;
+    const auto prewarm = [&stack, &input](ParticleRuntime& runtime, double phase)
+    {
+        input.TickPhase = phase;
+        runtime.Bind(stack, 512);
+        do
+            runtime.Advance(input, kFrame);
+        while (runtime.IsPrewarming());
+    };
+    ParticleRuntime unphased;
+    ParticleRuntime quarterAhead;
+    ParticleRuntime overATick;
+    prewarm(unphased, 0.0);
+    prewarm(quarterAhead, 0.25);
+    prewarm(overATick, 0.6);
+    EXPECT_NEAR(unphased.Interpolation(), kLeftOver, 1e-6);
+    EXPECT_NEAR(quarterAhead.Interpolation(), kLeftOver + 0.25, 1e-6);
+    EXPECT_EQ(overATick.Interpolation(), 1.0f) << "the clock holds more than a tick, and the newest state shows";
+    ExpectSameParticles(overATick, unphased);
+
+    for (ParticleRuntime* runtime : {&unphased, &quarterAhead, &overATick})
+        runtime->Advance(input, kShortFrame);
+    EXPECT_EQ(unphased.StepsLastFrame(), 0u);
+    EXPECT_EQ(quarterAhead.StepsLastFrame(), 0u);
+    EXPECT_EQ(overATick.StepsLastFrame(), 1u);
+    EXPECT_NEAR(overATick.Interpolation(), kLeftOver + 0.6 + 0.01 - 1.0, 1e-6);
+
+    unphased.Advance(input, (1.0 - kLeftOver) * kTick);
+    ASSERT_EQ(unphased.StepsLastFrame(), 1u);
+    ExpectSameParticles(overATick, unphased);
+}
+
 TEST(ParticleRuntime, BurstsFireOnTheirScheduleUntilTheEmitterRestarts)
 {
     auto once = EmptyStack(5.0f);
@@ -1157,6 +1185,335 @@ TEST(ParticleRuntime, OneFrameWithEmittingOffFiresTheBurstsAgainAtEveryFrameLeng
     const auto stack = Compile(document);
     EXPECT_EQ(CountAfterOneFrameOff(stack, kFrame, 10, 1u), 8u) << "an off frame that ran a tick";
     EXPECT_EQ(CountAfterOneFrameOff(stack, kFrame / 2.0, 10, 0u), 8u) << "an off frame that ran no tick";
+}
+
+namespace
+{
+constexpr float kShortLife = 0.2f;
+
+// A stack whose particles live kShortLife seconds, from `emission`.
+template <typename T>
+std::shared_ptr<const CompiledParticleStack> ShortLived(const ParticleProcessorDescriptor& emission, const T& parameters)
+{
+    auto document = EmptyStack(kShortLife);
+    Append(document, Processor(emission, parameters));
+    return Compile(document);
+}
+
+// Advances `runtime` past its first frame until its particles are gone, then one frame more, which rests.
+void AdvanceUntilEmpty(ParticleRuntime& runtime, const ParticleSimulationInput& input)
+{
+    runtime.Advance(input, kFrame);
+    for (int frame = 0; frame < 120 && runtime.Count() > 0; ++frame)
+        runtime.Advance(input, kFrame);
+    ASSERT_EQ(runtime.Count(), 0u);
+    runtime.Advance(input, kFrame);
+    ASSERT_EQ(runtime.StepsLastFrame(), 0u) << "the emitter did not rest";
+}
+} // namespace
+
+// An emitter with no particle and no emission due runs no tick: its particles cannot change, so its revision
+// holds, while its clock moves on as the ticks would move it.
+TEST(ParticleRuntime, AnEmptyEmitterWithNothingDueRunsNoTick)
+{
+    ParticleRuntime spent;
+    spent.Bind(ShortLived(ParticleEmitBurstProcessor(), ParticleEmitBurstParameters{.Count = 4}), 64);
+    ParticleRuntime off;
+    off.Bind(ShortLived(ParticleEmitRateProcessor(), ParticleEmitRateParameters{.Rate = 30.0f}), 64);
+    auto offInput = Input();
+    offInput.Emitting = false;
+    for (auto [runtime, input] : {std::pair{&spent, Input()}, std::pair{&off, offInput}})
+    {
+        AdvanceFrames(*runtime, input, 30);
+        ASSERT_EQ(runtime->Count(), 0u);
+        const uint64 revision = runtime->Revision();
+        const double elapsed = runtime->Elapsed();
+        uint32 ticks = 0;
+        for (int frame = 0; frame < 30; ++frame)
+        {
+            runtime->Advance(input, kFrame);
+            ticks += runtime->StepsLastFrame();
+        }
+        EXPECT_EQ(ticks, 0u) << "an emitter with nothing to do ran ticks";
+        EXPECT_EQ(runtime->Revision(), revision);
+        EXPECT_NEAR(runtime->Elapsed(), elapsed + 30 * kFrame, 1e-6) << "the clock stopped";
+    }
+}
+
+// Wakes an emitter at rest, row 1: a burst comes due in the frame whose ticks reach its time.
+TEST(ParticleRuntime, ARestingEmitterWakesWhenABurstComesDue)
+{
+    ParticleRuntime runtime;
+    runtime.Bind(ShortLived(ParticleEmitBurstProcessor(), ParticleEmitBurstParameters{.Count = 3, .RepeatInterval = 1.0f}), 64);
+    const auto input = Input();
+    AdvanceUntilEmpty(runtime, input);
+    uint32 frames = 0;
+    while (runtime.StepsLastFrame() == 0 && frames < 120)
+    {
+        runtime.Advance(input, kFrame);
+        ++frames;
+    }
+    EXPECT_EQ(runtime.Count(), 3u);
+    // The waking tick is the one whose emission window holds the burst time.
+    EXPECT_GE(runtime.Elapsed(), 1.0 - 1e-6) << "the burst at 1 s woke the emitter early";
+    EXPECT_LT(runtime.Elapsed() - kFrame, 1.0) << "the burst at 1 s woke the emitter late";
+}
+
+// Wakes an emitter at rest, row 2: an edit raises its spawn rate above 0.
+TEST(ParticleRuntime, ARestingEmitterWakesWhenAnEditRaisesItsRateAboveZero)
+{
+    ParticleRuntime runtime;
+    runtime.Bind(ShortLived(ParticleEmitRateProcessor(), ParticleEmitRateParameters{.Rate = 0.0f}), 64);
+    const auto input = Input();
+    AdvanceUntilEmpty(runtime, input);
+    ASSERT_TRUE(runtime.Rebind(ShortLived(ParticleEmitRateProcessor(), ParticleEmitRateParameters{.Rate = 60.0f})));
+    runtime.Advance(input, kFrame);
+    EXPECT_EQ(runtime.StepsLastFrame(), 1u);
+    EXPECT_EQ(runtime.Count(), 1u);
+}
+
+// Wakes an emitter at rest, row 3: play, by switching it on or restarting it.
+TEST(ParticleRuntime, ARestingEmitterWakesWhenItIsSwitchedOnOrRestarted)
+{
+    ParticleRuntime switched;
+    switched.Bind(ShortLived(ParticleEmitRateProcessor(), ParticleEmitRateParameters{.Rate = 60.0f}), 64);
+    auto input = Input();
+    input.Emitting = false;
+    AdvanceUntilEmpty(switched, input);
+    input.Emitting = true;
+    switched.Advance(input, kFrame);
+    EXPECT_EQ(switched.StepsLastFrame(), 1u) << "switched on";
+    EXPECT_EQ(switched.Count(), 1u) << "switched on";
+
+    ParticleRuntime restarted;
+    restarted.Bind(ShortLived(ParticleEmitBurstProcessor(), ParticleEmitBurstParameters{.Count = 3}), 64);
+    AdvanceUntilEmpty(restarted, input);
+    restarted.Reset(kSeed);
+    restarted.Advance(input, kFrame);
+    EXPECT_EQ(restarted.StepsLastFrame(), 1u) << "restarted";
+    EXPECT_EQ(restarted.Count(), 3u) << "restarted";
+}
+
+// Wakes an emitter at rest, row 4: another emitter spawns particles into it.
+TEST(ParticleRuntime, ARestingEmitterWakesWhenAnotherEmitterSpawnsIntoIt)
+{
+    ParticleRuntime runtime;
+    runtime.Bind(ShortLived(ParticleEmitBurstProcessor(), ParticleEmitBurstParameters{.Count = 1}), 64);
+    const auto input = Input();
+    AdvanceUntilEmpty(runtime, input);
+    ASSERT_TRUE(runtime.QueueSpawn(ParticleSpawnRequest{.Count = 2}));
+    runtime.Advance(input, kFrame);
+    EXPECT_EQ(runtime.StepsLastFrame(), 1u);
+    EXPECT_EQ(runtime.Count(), 2u);
+}
+
+namespace
+{
+constexpr ParticleParameterField kEachTickFields[] = {
+    {.Name = "Count", .Label = "Count", .Tooltip = "Particles per tick", .Kind = ParticleParameterKind::Float, .Minimum = 0.0f},
+};
+
+// Spawns Count particles in each tick.
+double EmitEachTick(const ParticleEmissionContext& context)
+{
+    return static_cast<const ParticleRuntimeTestTypes::EachTickParameters*>(context.Parameters)->Count;
+}
+
+// A faulty schedule: the next emission time is not a number.
+double NextEmissionNotANumber(const ParticleEmissionContext&)
+{
+    return std::numeric_limits<double>::quiet_NaN();
+}
+
+const ParticleProcessorDescriptor& RegisterEachTickWithNotANumber()
+{
+    static const ParticleProcessorDescriptor* registered = []
+    {
+        ParticleProcessorDescriptor descriptor;
+        descriptor.Id = "test.emitEachTickNaN";
+        descriptor.DisplayName = "Test Emit Each Tick";
+        descriptor.Category = "Tests";
+        descriptor.Role = ParticleProcessorRole::Emission;
+        descriptor.Stages = StageBit(ParticleStage::Emission);
+        descriptor.DefaultStage = ParticleStage::Emission;
+        descriptor.Emit = EmitEachTick;
+        descriptor.NextEmission = NextEmissionNotANumber;
+        BindParticleParameters<ParticleRuntimeTestTypes::EachTickParameters>(descriptor, kEachTickFields);
+        ParticleProcessorRegistry::Register(descriptor);
+        return ParticleProcessorRegistry::Find("test.emitEachTickNaN");
+    }();
+    return *registered;
+}
+} // namespace
+
+// A NextEmission that returns a value that is not a number counts as due now: the emitter does not rest, and its
+// processor spawns in each tick.
+TEST(ParticleRuntime, ANextEmissionThatIsNotANumberKeepsTheEmitterAwake)
+{
+    ParticleRuntime runtime;
+    runtime.Bind(ShortLived(RegisterEachTickWithNotANumber(), ParticleRuntimeTestTypes::EachTickParameters{}), 64);
+    const auto input = Input();
+    for (int frame = 0; frame < 5; ++frame)
+    {
+        runtime.Advance(input, kFrame);
+        EXPECT_EQ(runtime.StepsLastFrame(), 1u) << "frame " << frame;
+    }
+    EXPECT_EQ(runtime.Count(), 5u);
+}
+
+namespace
+{
+// What reaches an emitter in display frame `frame`: its input, where it stands, and requests from outside.
+using RestScript =
+    std::function<void(int frame, ParticleSimulationInput& input, Matrix4x4& transform, ParticleRuntime& runtime)>;
+
+// Display frames of many lengths, so that ticks end at many places inside them.
+constexpr double kRestFrameSeconds[] = {1.0 / 144.0, 1.0 / 60.0, 1.0 / 30.0, 1.0 / 50.5, 0.1, 1.0 / 90.0};
+
+void ExpectSameState(const ParticleRuntime& actual, const ParticleRuntime& expected, int frame)
+{
+    SCOPED_TRACE("display frame " + std::to_string(frame));
+    EXPECT_EQ(actual.Elapsed(), expected.Elapsed());
+    EXPECT_EQ(actual.Interpolation(), expected.Interpolation());
+    EXPECT_EQ(actual.DroppedTime(), expected.DroppedTime());
+    EXPECT_EQ(actual.LastTickSeconds(), expected.LastTickSeconds());
+    EXPECT_EQ(actual.SpawnEvents().size(), expected.SpawnEvents().size());
+    const auto particles = Snapshot(actual);
+    const auto reference = Snapshot(expected);
+    ASSERT_EQ(particles.size(), reference.size());
+    for (size_t index = 0; index < particles.size(); ++index)
+    {
+        EXPECT_EQ(particles[index].Spawn, reference[index].Spawn);
+        EXPECT_EQ(particles[index].Age, reference[index].Age);
+        EXPECT_EQ(particles[index].Size, reference[index].Size);
+        for (uint32 axis = 0; axis < 3; ++axis)
+        {
+            EXPECT_EQ(particles[index].Position[axis], reference[index].Position[axis]);
+            EXPECT_EQ(particles[index].Velocity[axis], reference[index].Velocity[axis]);
+        }
+    }
+}
+
+// Runs `stack` under `script` beside a reference that never rests: a spawn request of no particle makes each of
+// its ticks run. The two hold equal values after every frame. Returns the frames the emitter rested in while the
+// reference ran a tick.
+uint32 RunBesideATickingReference(const StackDocument& document, const ParticleSimulationInput& base, int frames,
+                                  const RestScript& script)
+{
+    const auto stack = Compile(document);
+    ParticleRuntime resting;
+    ParticleRuntime ticking;
+    resting.Bind(stack, 256);
+    ticking.Bind(stack, 256);
+    Matrix4x4 restingTransform;
+    Matrix4x4 tickingTransform;
+    uint32 rested = 0;
+    for (int frame = 0; frame < frames && !::testing::Test::HasFailure(); ++frame)
+    {
+        auto restingInput = base;
+        auto tickingInput = base;
+        restingInput.Transform = &restingTransform;
+        tickingInput.Transform = &tickingTransform;
+        script(frame, restingInput, restingTransform, resting);
+        script(frame, tickingInput, tickingTransform, ticking);
+        ticking.QueueSpawn(ParticleSpawnRequest{.Count = 0});
+        const double seconds = kRestFrameSeconds[frame % std::size(kRestFrameSeconds)];
+        resting.Advance(restingInput, seconds);
+        ticking.Advance(tickingInput, seconds);
+        if (resting.StepsLastFrame() == 0 && ticking.StepsLastFrame() > 0)
+            ++rested;
+        ExpectSameState(resting, ticking, frame);
+    }
+    return rested;
+}
+
+// A stack whose short-lived particles start on a sphere with a random velocity, from `emission`.
+StackDocument RandomShortLived(ParticleProcessorInstance emission, float inheritEmitterVelocity = 0.0f)
+{
+    auto document = EmptyStack(kShortLife);
+    Append(document, Processor(ParticleShapeProcessor(), ParticleShapeParameters{.Radius = 0.5f}));
+    Append(document, Processor(ParticleVelocityConeProcessor(),
+                               ParticleVelocityConeParameters{.Spread = 30.0f, .Speed = ParticleValue(1.0f, 3.0f),
+                                                              .InheritEmitterVelocity = inheritEmitterVelocity}));
+    Append(document, std::move(emission));
+    return document;
+}
+
+// The emitter walks along X at a speed that changes with the frame.
+void Walk(int frame, Matrix4x4& transform)
+{
+    transform[3].x = 0.03f * static_cast<float>(frame) + 0.01f * static_cast<float>(frame % 7);
+}
+} // namespace
+
+// Ticks at rest are left out, not approximated: beside a reference that never rests, every value that a later
+// tick reads is equal after each frame, for the emission clock, a switch, prewarm, the variable step, spawns and
+// events from outside, a moved origin and a cut, and the random stream.
+TEST(ParticleRuntime, TicksAtRestMoveWhatALaterTickReadsAsTheTicksWould)
+{
+    const auto repeatingBurst = Processor(ParticleEmitBurstProcessor(),
+                                          ParticleEmitBurstParameters{.Time = 0.3f, .Count = 5, .RepeatInterval = 0.7f});
+    const RestScript walk = [](int frame, ParticleSimulationInput&, Matrix4x4& transform, ParticleRuntime&)
+    { Walk(frame, transform); };
+    {
+        SCOPED_TRACE("a repeating burst by time, fixed ticks");
+        EXPECT_GT(RunBesideATickingReference(RandomShortLived(repeatingBurst), Input(), 400, walk), 50u);
+    }
+    {
+        SCOPED_TRACE("a repeating burst by time, the variable step");
+        auto variable = Input();
+        variable.FixedFps = 0;
+        EXPECT_GT(RunBesideATickingReference(RandomShortLived(repeatingBurst), variable, 400, walk), 50u);
+    }
+    {
+        SCOPED_TRACE("an emission window that opens late and closes");
+        auto window = Processor(ParticleEmitRateProcessor(), ParticleEmitRateParameters{.Rate = 40.0f});
+        window.Start = 0.6f;
+        window.End = 0.9f;
+        EXPECT_GT(RunBesideATickingReference(RandomShortLived(window), Input(), 200, walk), 50u);
+    }
+    {
+        SCOPED_TRACE("switched on after a move while off, inheriting the emitter's velocity");
+        const auto rate = Processor(ParticleEmitRateProcessor(), ParticleEmitRateParameters{.Rate = 50.0f});
+        const RestScript toggle = [](int frame, ParticleSimulationInput& input, Matrix4x4& transform, ParticleRuntime&)
+        {
+            Walk(frame, transform);
+            input.Emitting = (frame / 40) % 2 == 1;
+        };
+        EXPECT_GT(RunBesideATickingReference(RandomShortLived(rate, 1.0f), Input(), 400, toggle), 50u);
+    }
+    {
+        SCOPED_TRACE("prewarm, then a repeating burst");
+        auto prewarmed = Input();
+        prewarmed.PrewarmSeconds = 1.0;
+        EXPECT_GT(RunBesideATickingReference(RandomShortLived(repeatingBurst), prewarmed, 400, walk), 50u);
+    }
+    {
+        SCOPED_TRACE("spawns and events from outside while at rest");
+        const auto once = Processor(ParticleEmitBurstProcessor(), ParticleEmitBurstParameters{.Count = 2});
+        const RestScript outside = [](int frame, ParticleSimulationInput&, Matrix4x4& transform, ParticleRuntime& runtime)
+        {
+            Walk(frame, transform);
+            if (frame % 37 == 20)
+                runtime.QueueSpawn(ParticleSpawnRequest{.Position = {1.0f, 0.0f, 0.0f}, .Count = 3, .Lifetime = 0.1f});
+            if (frame % 23 == 3)
+                runtime.SendEvent("Flash"_sid);
+        };
+        EXPECT_GT(RunBesideATickingReference(RandomShortLived(once), Input(), 400, outside), 50u);
+    }
+    {
+        SCOPED_TRACE("a moved simulation origin and a cut while at rest");
+        const RestScript rebase = [](int frame, ParticleSimulationInput& input, Matrix4x4& transform, ParticleRuntime&)
+        {
+            Walk(frame, transform);
+            if (frame >= 100)
+                input.SimulationOrigin = Mathematics::WorldPosition{1024.0, 0.0, -2048.0};
+            if (frame >= 160)
+                transform[3].z = 50.0f;
+            input.MotionCut = frame == 160;
+        };
+        EXPECT_GT(RunBesideATickingReference(RandomShortLived(repeatingBurst), Input(), 400, rebase), 50u);
+    }
 }
 
 TEST(ParticleRuntime, ViewDepthDoesNotConfuseSidewaysDistanceWithDepth)
@@ -1406,6 +1763,54 @@ TEST(ParticleRuntime, TrailsStayWithinTheirPointBudgetAndFollowTheirParticle)
     AdvanceFrames(runtime, stopped, 150);
     EXPECT_EQ(runtime.Count(), 0u);
     EXPECT_EQ(runtime.Trails().ActiveCount(), 0u);
+}
+
+// Whether its age or the newer points end it, a point fades to nothing before it leaves, and evenly: also while the ring
+// fills up, and between two kept points of a trail with a spacing.
+TEST(ParticleTrailStore, APointFadesEvenlyUntilItLeaves)
+{
+    constexpr uint32 kPoints = 16;
+    constexpr double kTick = 1.0 / 30.0;
+    constexpr float kStep = 0.04f;
+    for (const float lifetime : {0.3f, 2.0f})
+        for (const float spacing : {0.0f, 0.1f})
+        {
+            SCOPED_TRACE("lifetime " + std::to_string(lifetime) + ", spacing " + std::to_string(spacing));
+            ParticleTrailStore trails;
+            trails.Configure(1, kPoints);
+            const uint32 handle = trails.Acquire(1, lifetime, false);
+            // In a tick a point ages, or it moves on by as much of a place as the head travels toward the next kept point.
+            const float places = spacing > 0.0f ? kStep / spacing : 1.0f;
+            const float mostPerTick = std::max(static_cast<float>(kTick) / lifetime, places / (kPoints - 1)) + 1e-4f;
+            std::map<double, float> before; // the life of each point, by its time
+            uint32 left = 0;
+            for (uint32 tick = 0; tick < 120; ++tick)
+            {
+                const double now = tick * kTick;
+                trails.Record(handle, {.Position = {kStep * tick, 0.0f, 0.0f}, .Time = now}, spacing);
+                trails.Expire(now);
+                std::map<double, float> lives;
+                for (uint32 index = 0; index < trails.PointCount(0); ++index)
+                    lives[trails.Point(0, index).Time] = trails.PointLife(0, index, now);
+                EXPECT_FLOAT_EQ(lives.rbegin()->second, 1.0f) << "the newest point is whole";
+                for (const auto& [time, life] : before)
+                {
+                    const auto kept = lives.find(time);
+                    if (kept != lives.end())
+                    {
+                        EXPECT_LE(kept->second, life + 1e-4f);
+                        EXPECT_GE(kept->second, life - mostPerTick);
+                    }
+                    else if (time < lives.begin()->first)
+                    {
+                        EXPECT_LE(life, mostPerTick) << "the point of " << time << " s left at " << now << " s";
+                        ++left;
+                    }
+                }
+                before = std::move(lives);
+            }
+            EXPECT_GT(left, 10u) << "positive control: points leave the trail";
+        }
 }
 
 TEST(ParticleRuntime, LongTrailsKeepTheirWholeHistory)
@@ -1948,6 +2353,42 @@ TEST(ParticleStack, DistanceEventsLandAtEverySpacingAcrossTicks)
         EXPECT_NEAR(landed[index], 0.2f * static_cast<float>(index + 1), 1e-4f);
 }
 
+TEST(ParticleStack, AChangeOfTriggerSelectsTheNewRulesForLiveParticles)
+{
+    auto document = EmptyStack(5.0f);
+    Append(document, Processor(ParticleEmitBurstProcessor(), ParticleEmitBurstParameters{.Count = 3}));
+    const auto plain = Compile(document);
+    ASSERT_NE(plain, nullptr);
+    EXPECT_FALSE(plain->HasMotionRules);
+    EXPECT_FALSE(plain->HasAgeRules);
+
+    ParticleEventParameters rule{.Trigger = ParticleEventTrigger::Interval, .Action = ParticleEventAction::Emit};
+    Append(document, Processor(ParticleEventProcessor(), rule));
+    const auto repeating = Compile(document);
+    ASSERT_NE(repeating, nullptr);
+    EXPECT_TRUE(repeating->HasMotionRules);
+    EXPECT_FALSE(repeating->HasAgeRules);
+    ParticleRuntime runtime;
+    runtime.Bind(repeating, 8);
+    runtime.Step(Input());
+    ASSERT_EQ(runtime.Count(), 3u);
+
+    auto edited = document;
+    auto& event = edited.Phases[0].Processors.back().Params<ParticleEventParameters>();
+    event.Trigger = ParticleEventTrigger::Age;
+    event.Seconds = 0.01f;
+    ASSERT_TRUE(HaveSameStructure(document, edited));
+    const auto once = Compile(edited);
+    ASSERT_NE(once, nullptr);
+    EXPECT_FALSE(once->HasMotionRules);
+    EXPECT_TRUE(once->HasAgeRules);
+    ASSERT_TRUE(runtime.Rebind(once));
+    runtime.Step(Input());
+    EXPECT_EQ(runtime.SpawnEvents().size(), 3u);
+    runtime.Step(Input());
+    EXPECT_TRUE(runtime.SpawnEvents().empty());
+}
+
 TEST(ParticleStack, ParameterEditsRebindWithoutRestarting)
 {
     const auto document = Fountain();
@@ -2348,6 +2789,56 @@ TEST(ParticleProcessorRegistry, TheRevisionGrowsWhenAnIdAnAbortedLoadDroppedIsRe
     }
     ASSERT_NE(ParticleProcessorRegistry::Find("test.revision.purged"), nullptr);
     EXPECT_GT(ParticleProcessorRevision(), afterPurge);
+}
+
+// A module leaves after a load that gave its processor other code: no load is left to serve the processor.
+TEST(ParticleProcessorRegistry, AModuleThatLeavesTakesItsReloadedProcessorAway)
+{
+    for (const uint64 generation : {30u, 31u})
+    {
+        ModuleLoadScope load(generation);
+        ASSERT_TRUE(ParticleProcessorRegistry::Register(ReloadedSpin("test.leaves.spin", SpinAtGenerationOne)));
+    }
+    EXPECT_EQ(ParticleProcessorRegistry::PurgeModuleProcessors(kReloadModule, 31), 1u);
+    EXPECT_EQ(ParticleProcessorRegistry::PurgeModuleProcessors(kReloadModule, 30), 1u);
+    EXPECT_EQ(ParticleProcessorRegistry::Find("test.leaves.spin"), nullptr);
+}
+
+// The module comes back and leaves again. Its second visit starts from nothing: the entry of the first visit gives the
+// new one no parameter struct and does not come back.
+TEST(ParticleProcessorRegistry, AProcessorOfAModuleThatCameBackLeavesWithItAgain)
+{
+    {
+        ModuleLoadScope load(40);
+        ASSERT_TRUE(ParticleProcessorRegistry::Register(ReloadedSpin("test.visits.spin", SpinAtGenerationOne)));
+    }
+    ASSERT_EQ(ParticleProcessorRegistry::PurgeModuleProcessors(kReloadModule, 40), 1u);
+
+    {
+        ModuleLoadScope load(42);
+        ParticleProcessorDescriptor gusty = ReloadedSpin("test.visits.spin", SpinAtGenerationTwo);
+        BindParticleParameters<ParticleRuntimeTestTypes::GustySpinParameters>(gusty, kGustySpinFields);
+        EXPECT_TRUE(ParticleProcessorRegistry::Register(gusty)) << "the first visit decides the parameters";
+    }
+    ParticleProcessorRegistry::PurgeModuleProcessors(kReloadModule, 42);
+    EXPECT_EQ(ParticleProcessorRegistry::Find("test.visits.spin"), nullptr);
+}
+
+// The load of a game module can be the first use of the registry. The built-in processors stay when that module leaves,
+// or no effect of the next project loads. A new process gives the test a registry that nothing used before.
+TEST(ParticleProcessorRegistry, TheBuiltInsStayWhenTheModuleOfTheFirstUseLeaves)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(
+        {
+            {
+                ModuleLoadScope load(50);
+                ParticleProcessorRegistry::Register(ReloadedSpin("test.first.spin", SpinAtGenerationOne));
+            }
+            const std::size_t purged = ParticleProcessorRegistry::PurgeModuleProcessors(kReloadModule, 50);
+            std::exit(purged == 1u && ParticleProcessorRegistry::Find("emitBurst") ? 0 : 1);
+        },
+        ::testing::ExitedWithCode(0), "");
 }
 
 #if !defined(NDEBUG)

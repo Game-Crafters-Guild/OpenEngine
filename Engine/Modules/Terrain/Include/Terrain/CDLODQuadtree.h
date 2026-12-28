@@ -37,15 +37,8 @@ public:
                      int32 minSampleX, int32 minSampleZ,
                      int32 maxSampleX, int32 maxSampleZ);
 
-    // Global height range read from the root node's min/max (O(1)). Valid only
-    // when the finest level tiles the heightfield exactly
-    // (finestNodes * samplesPerNode == dim-1 on both axes — the standard config
-    // invariant): otherwise the root omits the uncovered edge samples. Returns
-    // false when the tree isn't built or coverage is incomplete (a resolution
-    // clamped below the LOD-implied size), so the caller falls back to a
-    // full-sample scan for the exact range.
-    bool TryGetGlobalHeightRange(uint32 heightfieldWidth, uint32 heightfieldHeight,
-                                 float32& outMin, float32& outMax) const;
+    // The range of every sample of the field at the last Build or PatchRegion (O(1)). False when the tree is not built.
+    bool TryGetGlobalHeightRange(float32& outMin, float32& outMax) const;
 
     // ---- Queries ----
 
@@ -71,15 +64,13 @@ private:
     // Allocate the node structure for `numLevels`, every node at min=0, max=0.
     void AllocateLevels(uint32 numLevels);
 
-    void SetNodeMinMax(uint32 level, uint32 x, uint32 z,
-                       float32 minHeight, float32 maxHeight);
+    // Reads the samples of a finest node, shared edges included. The last node of an axis reads to the end of the
+    // field, and a node past the field reads the last sample, so the finest nodes hold every sample.
+    void ReadFinestNode(const HeightfieldData& heightfield, uint32 x, uint32 z);
 
     // Build every level above the finest one by merging 2x2 children:
     //   parent.MinHeight = min(children), parent.MaxHeight = max(children).
     void BuildCoarseLevelsFromChildren();
-
-    void BuildLevel(const HeightfieldData& heightfield, uint32 level,
-                    uint32 samplesPerNodeX, uint32 samplesPerNodeZ);
 
     uint32 m_NumLevels = 0;
     std::vector<uint32> m_LevelOffsets; // start index in m_Nodes for each level
